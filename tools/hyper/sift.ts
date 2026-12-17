@@ -5,7 +5,15 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const ROOT = resolve(import.meta.dir, "../..");
-export const DEFAULT_CRATES = ["horizon-mmt", "horizon-mmt-assets", "horizon-mmt-aot", "horizon-mmt-cli"];
+export const DEFAULT_CRATES = [
+  "horizon-mmt",
+  "horizon-mmt-assets",
+  "horizon-mmt-aot",
+  "horizon-mmt-net",
+  "horizon-mmt-render",
+  "horizon-mmt-runtime",
+  "horizon-mmt-cli",
+];
 // Heavy crates must never be built locally; route them via remote-run.ts / compute.
 export const FORBIDDEN_LOCAL_CRATES = ["horizon-client", "horizon-game"];
 const MAX_STDOUT_BYTES = 2048;
