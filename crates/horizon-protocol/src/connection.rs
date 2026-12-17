@@ -354,9 +354,10 @@ impl Connection {
         })
     }
     /// Speak to a server of `version` from now on (before the handshake): packets are renumbered both
-    /// ways (crate::adapter). The pinned version needs nothing.
+    /// ways (crate::adapter). The pinned version needs nothing unless a modded payload hook is active.
     pub fn adapt(&mut self, version: crate::adapter::ServerVersion) {
-        let session = (version != crate::adapter::ServerVersion::Current)
+        let session = (version != crate::adapter::ServerVersion::Current
+            || crate::adapter::session::modded_payload_hook().is_some())
             .then(|| Arc::new(crate::adapter::Session::new(version)));
         self.reader.adapter = session.clone();
         self.writer.adapter = session;
@@ -396,7 +397,9 @@ impl Connection {
         self.writer.send(body)
     }
     pub fn recv(&mut self) -> Result<(i32, Vec<u8>)> {
-        self.reader.recv()
+        self.reader
+            .recv_with_writer(false, Some(&mut self.writer))
+            .map(|(id, payload, _)| (id, payload))
     }
     pub fn split(self) -> (ConnReader, ConnWriter) {
         (self.reader, self.writer)
@@ -499,6 +502,13 @@ impl ConnReader {
     /// [`Self::recv`], keeping a compressed frame's contents when `keep_frame`
     /// is set and no adapter renumbers what arrives.
     fn recv_with(&mut self, keep_frame: bool) -> Result<Packet> {
+        self.recv_with_writer(keep_frame, None)
+    }
+    fn recv_with_writer(
+        &mut self,
+        keep_frame: bool,
+        mut writer: Option<&mut ConnWriter>,
+    ) -> Result<Packet> {
         if let Some((id, payload)) = self.adapter.as_ref().and_then(|a| a.next_incoming()) {
             return Ok((id, payload, None));
         }
@@ -521,7 +531,13 @@ impl ConnReader {
                 Next::Packet(packet) => match &self.adapter {
                     None => return Ok(packet),
                     Some(a) => {
-                        if let Some((id, payload)) = a.clientbound(packet.0, packet.1)? {
+                        let out = a.clientbound(packet.0, packet.1)?;
+                        if let Some(writer) = writer.as_deref_mut() {
+                            for body in a.take_outgoing() {
+                                writer.send_contents(&writer.contents(&body)?)?;
+                            }
+                        }
+                        if let Some((id, payload)) = out {
                             return Ok((id, payload, None));
                         }
                         if let Some((id, payload)) = a.next_incoming() {

@@ -45,6 +45,31 @@ pub struct ContentMod {
     pub jars: Vec<JarRef>,
 }
 
+/// IoC provider supplying extra [`ContentMod`] overlays given the base resource root.
+pub type ExtraContentModsProvider = fn(&Path) -> Vec<ContentMod>;
+
+static EXTRA_CONTENT_MODS: std::sync::Mutex<Vec<ExtraContentModsProvider>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Registers an extra [`ContentMod`] provider consulted when assembling content overlays.
+pub fn register_extra_content_mods(provider: ExtraContentModsProvider) {
+    EXTRA_CONTENT_MODS.lock().unwrap_or_else(|e| e.into_inner()).push(provider);
+}
+
+/// Collects extra [`ContentMod`] overlays from registered providers, deduplicated by mod id.
+pub fn extra_content_mods(base: &Path) -> Vec<ContentMod> {
+    let providers = EXTRA_CONTENT_MODS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (mut out, mut seen) = (Vec::new(), BTreeSet::new());
+    for provider in providers {
+        for content_mod in provider(base) {
+            if seen.insert(content_mod.id.clone()) {
+                out.push(content_mod);
+            }
+        }
+    }
+    out
+}
+
 /// Leaves out a mod with an item whose `crafting_remainder` names an item the mod does not have:
 /// a file item that named a code-declared one the declaration check then refused. Left in, the
 /// overlay would fail on it and no content mod at all would load. Returns what was left out.
@@ -4068,3 +4093,42 @@ fn stamp(
 #[cfg(test)]
 #[path = "mod_content_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod extra_content_mods_tests {
+    use super::*;
+
+    fn empty_mod(id: &str) -> ContentMod {
+        ContentMod {
+            id: id.to_owned(),
+            content: horizon_mod_package::Content::declared(id),
+            jars: Vec::new(),
+        }
+    }
+
+    fn provider_a(_base: &Path) -> Vec<ContentMod> {
+        vec![empty_mod("alpha_jar"), empty_mod("shared_jar")]
+    }
+
+    fn provider_b(_base: &Path) -> Vec<ContentMod> {
+        vec![empty_mod("shared_jar"), empty_mod("beta_jar")]
+    }
+
+    #[test]
+    fn extra_content_mods_registers_and_deduplicates_by_id() {
+        let mut guard = EXTRA_CONTENT_MODS.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::mem::take(&mut *guard);
+        drop(guard);
+
+        assert!(extra_content_mods(Path::new(".")).is_empty());
+        register_extra_content_mods(provider_a);
+        register_extra_content_mods(provider_b);
+        let ids: Vec<String> = extra_content_mods(Path::new("."))
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec!["alpha_jar", "shared_jar", "beta_jar"]);
+
+        *EXTRA_CONTENT_MODS.lock().unwrap_or_else(|e| e.into_inner()) = saved;
+    }
+}

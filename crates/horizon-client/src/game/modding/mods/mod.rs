@@ -959,6 +959,19 @@ pub(super) fn content_overlay(
             Err(e) => log::warn!("Horizon: mod {} content not loaded: {e}", m.id),
         }
     }
+    for extra in mod_content::extra_content_mods(root) {
+        if mods.iter().any(|existing| existing.id == extra.id) {
+            continue;
+        }
+        let known = match &mut known {
+            Some(types) => types,
+            None => known.insert(mod_content::known_components(root)?),
+        };
+        let extra_id = extra.id.clone();
+        if let Err(e) = mod_content::accept_mod(&mut mods, extra, known) {
+            log::warn!("Horizon: extra content mod {extra_id} not loaded: {e}");
+        }
+    }
     let NativeDeclared {
         errors,
         blocks,
