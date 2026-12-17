@@ -129,7 +129,7 @@ fn detect_launcher_metadata(game_dir: &Path) -> (String, Option<String>, Option<
         let loader_name = val
             .pointer("/baseModLoader/name")
             .and_then(|v| v.as_str())
-            .map(|s| normalize_loader(s));
+            .map(normalize_loader);
         return ("curseforge".to_string(), mc, loader_name);
     }
 
