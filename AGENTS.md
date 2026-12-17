@@ -1,3 +1,7 @@
+# MC Client Hyper (Horizon + MMT Fork)
+
+Open-source LGPL-3.0 fork of `horizon-rust/horizon` integrating `../modding-accelerator/crates/mmt-layer` directly inside Horizon (`crates/horizon-mmt*`, `tools/hyper/`). Read [docs/MC_CLIENT_HYPER.md](docs/MC_CLIENT_HYPER.md) for fork architecture and fast `bun tools/hyper/*` commands. Upstream Horizon rules follow below.
+
 # Horizon
 
 Minecraft: Java Edition 26.3 in Rust (wgpu). Vanilla is the spec; internal perf changes stay vanilla-compatible ([CONTRIBUTING.md](CONTRIBUTING.md#when-it-doesnt-have-to-be-11)).
