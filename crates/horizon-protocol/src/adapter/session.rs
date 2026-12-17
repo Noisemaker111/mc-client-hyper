@@ -8,10 +8,34 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
+
+/// IoC hook for modded Login/Configuration custom payloads and dynamic registry ID remapping.
+pub trait ModdedPayloadHook: Send + Sync {
+    fn on_login_custom_query(&self, _: ServerVersion, _: i32, _: &str, _: &[u8]) -> Option<Option<Vec<u8>>> { None }
+    fn on_config_custom_payload(&self, _: ServerVersion, _: &str, _: &[u8]) -> Option<(String, Vec<u8>)> { None }
+    fn remap_registry_id(&self, _: ServerVersion, _: &str, _: i32) -> Option<i32> { None }
+}
+
+static MODDED_PAYLOAD_HOOK: RwLock<Option<Arc<dyn ModdedPayloadHook>>> = RwLock::new(None);
+
+/// Registers the active [`ModdedPayloadHook`].
+pub fn register_modded_payload_hook(hook: Arc<dyn ModdedPayloadHook>) {
+    *MODDED_PAYLOAD_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+/// Returns the active [`ModdedPayloadHook`], if any.
+pub fn modded_payload_hook() -> Option<Arc<dyn ModdedPayloadHook>> {
+    MODDED_PAYLOAD_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Remaps a dynamic modded registry ID through the registered hook, or keeps `id` unchanged.
+pub fn remap_modded_registry_id(version: ServerVersion, registry: &str, id: i32) -> i32 {
+    modded_payload_hook().and_then(|h| h.remap_registry_id(version, registry, id)).unwrap_or(id)
+}
 
 use super::{ServerVersion, translate};
 use crate::{
@@ -179,6 +203,9 @@ impl Session {
             }
             _ => {}
         }
+        if self.handle_modded_payload(state, pinned, &payload) {
+            return Ok(None);
+        }
         // A packet the translation can't read goes on as it came, as an unknown packet would: Horizon's
         // own reader then skips it or reports it, rather than the connection dropping here.
         let translated = match translate::clientbound(self, state, pinned, &payload) {
@@ -249,6 +276,45 @@ impl Session {
     /// Bodies the translation added after the packet just sent, in the server's numbering.
     pub fn take_outgoing(&self) -> Vec<Vec<u8>> {
         std::mem::take(&mut *self.outgoing.lock().unwrap())
+    }
+
+    fn handle_modded_payload(&self, state: State, pinned: i32, payload: &[u8]) -> bool {
+        let Some(hook) = modded_payload_hook() else { return false };
+        match (state, pinned) {
+            (State::Login, ids::login::clientbound::CUSTOM_QUERY) => {
+                let Ok(crate::packets::login::Clientbound::CustomQuery(q)) =
+                    crate::packets::login::Clientbound::decode(pinned, payload)
+                else { return false };
+                let Some(reply) = hook.on_login_custom_query(self.version, q.transaction, &q.channel, &q.data) else {
+                    return false;
+                };
+                if let Some(mapped) = self.version.serverbound_id(State::Login, ids::login::serverbound::CUSTOM_QUERY_ANSWER) {
+                    let mut w = Writer::new();
+                    w.varint(mapped);
+                    w.varint(q.transaction);
+                    w.bool(reply.is_some());
+                    if let Some(bytes) = reply { w.bytes(&bytes); }
+                    self.outgoing.lock().unwrap().push(w.data);
+                }
+                true
+            }
+            (State::Configuration, ids::configuration::clientbound::CUSTOM_PAYLOAD) => {
+                let mut r = Reader::new(payload);
+                let Ok(channel) = r.string(32_767) else { return false };
+                let Some((reply_ch, reply_data)) = hook.on_config_custom_payload(self.version, &channel, r.rest()) else {
+                    return false;
+                };
+                if let Some(mapped) = self.version.serverbound_id(State::Configuration, ids::configuration::serverbound::CUSTOM_PAYLOAD) {
+                    let mut w = Writer::new();
+                    w.varint(mapped);
+                    w.string(&reply_ch);
+                    w.bytes(&reply_data);
+                    self.outgoing.lock().unwrap().push(w.data);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The handshake states this server's protocol, and its intent moves both directions on.
@@ -614,5 +680,98 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sent, vec![49, 7]);
+    }
+
+    #[test]
+    fn modded_payload_hook_handles_login_config_and_registry_remap() {
+        struct TestHook;
+        impl ModdedPayloadHook for TestHook {
+            fn on_login_custom_query(
+                &self,
+                _version: ServerVersion,
+                _transaction: i32,
+                channel: &str,
+                data: &[u8],
+            ) -> Option<Option<Vec<u8>>> {
+                (channel == "mmt_test:login").then(|| Some([b"ack:", data].concat()))
+            }
+            fn on_config_custom_payload(
+                &self,
+                _version: ServerVersion,
+                channel: &str,
+                data: &[u8],
+            ) -> Option<(String, Vec<u8>)> {
+                (channel == "mmt_test:config")
+                    .then(|| ("mmt_test:config_ack".to_owned(), data.to_vec()))
+            }
+            fn remap_registry_id(
+                &self,
+                _version: ServerVersion,
+                registry: &str,
+                id: i32,
+            ) -> Option<i32> {
+                (registry == "minecraft:block" && id >= 50_000).then_some(id + 100)
+            }
+        }
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                *MODDED_PAYLOAD_HOOK
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _guard = ResetGuard;
+        register_modded_payload_hook(Arc::new(TestHook));
+
+        assert_eq!(
+            remap_modded_registry_id(ServerVersion::Current, "minecraft:block", 50_005),
+            50_105
+        );
+        assert_eq!(
+            remap_modded_registry_id(ServerVersion::Current, "minecraft:block", 12),
+            12
+        );
+
+        let s = Session::new(ServerVersion::Current);
+        s.set_reading(State::Login);
+        let mut q = Writer::new();
+        q.varint(9);
+        q.string("mmt_test:login");
+        q.bytes(b"hi");
+        assert_eq!(
+            s.clientbound(ids::login::clientbound::CUSTOM_QUERY, q.data)
+                .unwrap(),
+            None
+        );
+        let replies = s.take_outgoing();
+        assert_eq!(replies.len(), 1);
+        let mut r = Reader::new(&replies[0]);
+        assert_eq!(
+            r.varint().unwrap(),
+            ids::login::serverbound::CUSTOM_QUERY_ANSWER
+        );
+        assert_eq!(r.varint().unwrap(), 9);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.rest(), b"ack:hi");
+
+        s.set_reading(State::Configuration);
+        let mut cfg = Writer::new();
+        cfg.string("mmt_test:config");
+        cfg.bytes(&[1, 2, 3]);
+        assert_eq!(
+            s.clientbound(ids::configuration::clientbound::CUSTOM_PAYLOAD, cfg.data)
+                .unwrap(),
+            None
+        );
+        let cfg_replies = s.take_outgoing();
+        assert_eq!(cfg_replies.len(), 1);
+        let mut r = Reader::new(&cfg_replies[0]);
+        assert_eq!(
+            r.varint().unwrap(),
+            ids::configuration::serverbound::CUSTOM_PAYLOAD
+        );
+        assert_eq!(r.string(256).unwrap(), "mmt_test:config_ack");
+        assert_eq!(r.rest(), &[1, 2, 3]);
     }
 }
