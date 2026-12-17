@@ -6,9 +6,14 @@
 pub mod atlas;
 pub mod cache;
 pub mod model;
+pub mod per_jar;
 pub mod recipes;
 
 pub use atlas::{AtlasEntry, AtlasPlan, SpriteSpec};
 pub use cache::{BakeOutcome, BakedPackBundle, PackAssetCache, PackBakeStats};
 pub use model::{BakedModel, BakedQuad, FaceDir, RawModelJson};
+pub use per_jar::{
+    BakedBlockModel, JarRef, MmtBridge, PerJarContentMod, QuadParity, RouteHop, mount_pack,
+    write_oracle_outputs,
+};
 pub use recipes::{BakedRecipeEntry, RecipeIndex};
