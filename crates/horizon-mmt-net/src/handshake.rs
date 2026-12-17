@@ -1,0 +1,522 @@
+//! NeoForge 1.21.1 / FML / Fabric login & configuration custom-payload
+//! handshake state machine.
+//!
+//! Vanilla-era flow mirrored here (1.20.2+ configuration phase, carried into
+//! 1.21.1):
+//! `Handshake -> Login (login custom queries) -> Configuration
+//! (c:register / minecraft:register / neoforge:register channel lists,
+//! fml:handshake for legacy FML) -> Play`.
+//! Channel negotiation itself is delegated to
+//! `horizon_protocol::payload_negotiation` (`Negotiation`/`Manifest`), so a
+//! Horizon peer and a modded peer freeze the same accepted entry set.
+//! `PacketDistributor`-style routing is modelled by [`DistributorTarget`]:
+//! a payload may only be routed on a channel registered for that direction.
+
+use std::collections::BTreeMap;
+
+use horizon_protocol::State;
+use horizon_protocol::adapter::ServerVersion;
+use horizon_protocol::adapter::Session;
+use horizon_protocol::buf::{Reader, Writer};
+use horizon_protocol::payload_negotiation::{
+    Control, Flow, Manifest, Negotiation, Phase, RegistrationPhase,
+};
+use serde::{Serialize, Deserialize};
+
+use crate::extractor::JarWireSurface;
+
+/// Legacy Forge channel-list channel (`c:register`).
+pub const CHANNEL_REGISTER_C: &str = "c:register";
+/// Vanilla/Fabric channel-list channel.
+pub const CHANNEL_REGISTER_MINECRAFT: &str = "minecraft:register";
+/// NeoForge channel-list channel.
+pub const CHANNEL_REGISTER_NEOFORGE: &str = "neoforge:register";
+/// Legacy FML handshake channel (login phase).
+pub const CHANNEL_FML_HANDSHAKE: &str = "fml:handshake";
+/// Fabric registry sync channel (configuration phase).
+pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync";
+
+/// Mod loader whose login handshake this client speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModLoader {
+    NeoForge121,
+    Fabric,
+    /// 1.20-era FML (`fml:handshake` login queries, `neoforge:register` absent).
+    FmlLegacy,
+}
+
+/// Handshake progression, mirroring `horizon_protocol::State` boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum HandshakePhase {
+    /// Before the login custom-query exchange.
+    Init,
+    /// `State::Login`: `fml:handshake` / custom queries in flight.
+    Login,
+    /// `State::Configuration`: channel lists + payload negotiation.
+    Configuration,
+    /// `State::Play`: frozen; distributor routing allowed.
+    Play,
+}
+
+impl HandshakePhase {
+    pub fn protocol_state(self) -> State {
+        match self {
+            Self::Init => State::Handshake,
+            Self::Login => State::Login,
+            Self::Configuration => State::Configuration,
+            Self::Play => State::Play,
+        }
+    }
+}
+
+/// One registered custom-payload channel (a `PayloadRegistrar` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRegistration {
+    pub channel: String,
+    pub phase: Phase,
+    pub flow: Flow,
+    pub version: String,
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeError {
+    WrongPhase { expected: HandshakePhase, actual: HandshakePhase },
+    DuplicateChannel { channel: String },
+    InvalidChannel { channel: String },
+    UnknownChannel { channel: String },
+    DirectionMismatch { channel: String },
+    Codec(String),
+    Negotiation(String),
+}
+
+impl std::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongPhase { expected, actual } => {
+                write!(f, "handshake phase: wanted {expected:?}, in {actual:?}")
+            }
+            Self::DuplicateChannel { channel } => write!(f, "duplicate channel {channel}"),
+            Self::InvalidChannel { channel } => write!(f, "invalid channel id {channel}"),
+            Self::UnknownChannel { channel } => write!(f, "unregistered channel {channel}"),
+            Self::DirectionMismatch { channel } => {
+                write!(f, "channel {channel} not registered for this direction")
+            }
+            Self::Codec(m) => write!(f, "handshake codec: {m}"),
+            Self::Negotiation(m) => write!(f, "negotiation: {m}"),
+        }
+    }
+}
+impl std::error::Error for HandshakeError {}
+
+/// `PacketDistributor` analogue: where a payload is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DistributorTarget {
+    AllPlayers,
+    TrackingPlayers(i32),
+    Player(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectedPacket {
+    pub target: DistributorTarget,
+    pub channel: String,
+    pub payload: Vec<u8>,
+}
+
+/// Encode a `minecraft:register`-style channel list: identifiers joined by
+/// a single NUL byte, no trailing separator (vanilla `register` payloads).
+pub fn encode_channel_register(channels: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, c) in channels.iter().enumerate() {
+        if i > 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(c.as_bytes());
+    }
+    out
+}
+
+/// Decode a channel-list payload; empty payload yields no channels.
+pub fn decode_channel_register(bytes: &[u8]) -> Result<Vec<String>, HandshakeError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| HandshakeError::Codec(e.to_string()))?;
+    Ok(text.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
+}
+
+fn valid_channel_id(id: &str) -> bool {
+    id.split_once(':')
+        .is_some_and(|(ns, path)| !ns.is_empty() && !path.is_empty())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | '/' | ':'))
+}
+
+/// Multi-era modded negotiation state machine for one connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModdedHandshake {
+    pub loader: ModLoader,
+    pub server_version: ServerVersion,
+    pub phase: HandshakePhase,
+    channels: BTreeMap<(String, Phase), ChannelRegistration>,
+    /// Channels the peer announced on a `*:register` payload.
+    peer_channels: Vec<String>,
+    login_queries: Vec<String>,
+    /// Deterministic event log, encoded by [`Self::encode_transcript`].
+    transcript: Vec<String>,
+}
+
+impl ModdedHandshake {
+    pub fn new(loader: ModLoader, server_version: ServerVersion) -> Self {
+        Self {
+            loader,
+            server_version,
+            phase: HandshakePhase::Init,
+            channels: BTreeMap::new(),
+            peer_channels: Vec::new(),
+            login_queries: Vec::new(),
+            transcript: Vec::new(),
+        }
+    }
+
+    /// The version-aware session this handshake rides on, if the caller wants
+    /// packet-id translation alongside channel negotiation.
+    pub fn session(&self) -> Session {
+        Session::new(self.server_version)
+    }
+
+    pub fn channels(&self) -> impl Iterator<Item = &ChannelRegistration> {
+        self.channels.values()
+    }
+
+    pub fn peer_channels(&self) -> &[String] {
+        &self.peer_channels
+    }
+
+    pub fn transcript(&self) -> &[String] {
+        &self.transcript
+    }
+
+    /// `PayloadRegistrar` registration: declare one channel.
+    pub fn register_channel(
+        &mut self,
+        channel: &str,
+        phase: Phase,
+        flow: Flow,
+        version: &str,
+        optional: bool,
+    ) -> Result<(), HandshakeError> {
+        if !valid_channel_id(channel) {
+            return Err(HandshakeError::InvalidChannel {
+                channel: channel.to_string(),
+            });
+        }
+        if self.phase == HandshakePhase::Play {
+            return Err(HandshakeError::WrongPhase {
+                expected: HandshakePhase::Configuration,
+                actual: self.phase,
+            });
+        }
+        let key = (channel.to_string(), phase);
+        if self.channels.contains_key(&key) {
+            return Err(HandshakeError::DuplicateChannel {
+                channel: channel.to_string(),
+            });
+        }
+        self.channels.insert(
+            key,
+            ChannelRegistration {
+                channel: channel.to_string(),
+                phase,
+                flow,
+                version: version.to_string(),
+                optional,
+            },
+        );
+        self.transcript
+            .push(format!("register {channel} {phase:?} {flow:?} v={version} optional={optional}"));
+        Ok(())
+    }
+
+    /// Register every channel discovered from a jar's wire surface.
+    /// Channel ids come from the surface namespace + payload owner names —
+    /// no per-mod knowledge is baked in.
+    pub fn register_from_surface(&mut self, surface: &JarWireSurface) -> Result<usize, HandshakeError> {
+        let mut n = 0;
+        for channel in surface.discovered_channels() {
+            // Already-registered duplicates from a re-scan are idempotent here.
+            match self.register_channel(&channel, Phase::Play, Flow::Bidirectional, "1", true) {
+                Ok(()) => n += 1,
+                Err(HandshakeError::DuplicateChannel { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(n)
+    }
+
+    fn expect(&self, expected: HandshakePhase) -> Result<(), HandshakeError> {
+        if self.phase != expected {
+            Err(HandshakeError::WrongPhase {
+                expected,
+                actual: self.phase,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Handshake intent received: enter login.
+    pub fn begin_login(&mut self) -> Result<(), HandshakeError> {
+        self.expect(HandshakePhase::Init)?;
+        self.phase = HandshakePhase::Login;
+        self.transcript.push("login-begin".to_string());
+        Ok(())
+    }
+
+    /// A login-phase custom query arrived (`fml:handshake` on legacy FML,
+    /// loader-specific ids on NeoForge/Fabric).
+    pub fn on_login_custom_query(&mut self, channel: &str) -> Result<(), HandshakeError> {
+        self.expect(HandshakePhase::Login)?;
+        self.login_queries.push(channel.to_string());
+        self.transcript.push(format!("login-query {channel}"));
+        Ok(())
+    }
+
+    /// Login finished: enter configuration, where channel lists flow.
+    pub fn begin_configuration(&mut self) -> Result<(), HandshakeError> {
+        self.expect(HandshakePhase::Login)?;
+        self.phase = HandshakePhase::Configuration;
+        self.transcript.push("configuration-begin".to_string());
+        Ok(())
+    }
+
+    /// A `c:register` / `minecraft:register` / `neoforge:register` payload
+    /// from the peer: a NUL-separated channel list.
+    pub fn on_register_payload(&mut self, list_channel: &str, bytes: &[u8]) -> Result<Vec<String>, HandshakeError> {
+        self.expect(HandshakePhase::Configuration)?;
+        if !matches!(
+            list_channel,
+            CHANNEL_REGISTER_C | CHANNEL_REGISTER_MINECRAFT | CHANNEL_REGISTER_NEOFORGE
+        ) {
+            return Err(HandshakeError::InvalidChannel {
+                channel: list_channel.to_string(),
+            });
+        }
+        let channels = decode_channel_register(bytes)?;
+        self.peer_channels.extend(channels.iter().cloned());
+        self.transcript
+            .push(format!("register-payload {list_channel} {}", channels.join(",")));
+        Ok(channels)
+    }
+
+    /// Build the `horizon_protocol` negotiation manifest from local channels.
+    pub fn manifest(&self) -> Result<Manifest, HandshakeError> {
+        let mut b = Manifest::builder();
+        for reg in self.channels.values() {
+            let phase = match reg.phase {
+                Phase::Configuration => RegistrationPhase::Configuration,
+                Phase::Play => RegistrationPhase::Play,
+            };
+            b.register(phase, &reg.channel, reg.flow, &reg.version, reg.optional)
+                .map_err(|e| HandshakeError::Negotiation(e.to_string()))?;
+        }
+        b.finish().map_err(|e| HandshakeError::Negotiation(e.to_string()))
+    }
+
+    /// Drive one `payload_negotiation` control exchange.
+    pub fn negotiate(
+        &mut self,
+        negotiation: &mut Negotiation,
+        control: Control,
+    ) -> Result<Option<Control>, HandshakeError> {
+        self.expect(HandshakePhase::Configuration)?;
+        negotiation
+            .receive(control)
+            .map_err(|e| HandshakeError::Negotiation(e.to_string()))
+    }
+
+    /// Finish configuration: freeze channels and enter play.
+    pub fn finish_configuration(&mut self, negotiation: &mut Negotiation) -> Result<Vec<String>, HandshakeError> {
+        self.expect(HandshakePhase::Configuration)?;
+        negotiation
+            .finish_without_offer()
+            .map_err(|e| HandshakeError::Negotiation(e.to_string()))?;
+        let accepted: Vec<String> = negotiation
+            .accepted()
+            .map(|entries| entries.iter().map(|e| e.id().to_string()).collect())
+            .unwrap_or_default();
+        self.phase = HandshakePhase::Play;
+        self.transcript
+            .push(format!("configuration-finish accepted={}", accepted.join(",")));
+        Ok(accepted)
+    }
+
+    /// `PacketDistributor` routing: only channels registered for the
+    /// direction of travel may carry play payloads.
+    pub fn route(
+        &self,
+        target: &DistributorTarget,
+        channel: &str,
+        payload: Vec<u8>,
+        to_client: bool,
+    ) -> Result<DirectedPacket, HandshakeError> {
+        self.expect(HandshakePhase::Play)?;
+        let phase = Phase::Play;
+        let reg = self
+            .channels
+            .get(&(channel.to_string(), phase))
+            .ok_or_else(|| HandshakeError::UnknownChannel {
+                channel: channel.to_string(),
+            })?;
+        let allowed = matches!(
+            (to_client, reg.flow),
+            (true, Flow::ToClient | Flow::Bidirectional)
+                | (false, Flow::ToServer | Flow::Bidirectional)
+        );
+        if !allowed {
+            return Err(HandshakeError::DirectionMismatch {
+                channel: channel.to_string(),
+            });
+        }
+        Ok(DirectedPacket {
+            target: target.clone(),
+            channel: channel.to_string(),
+            payload,
+        })
+    }
+
+    /// Deterministic transcript encoding: VarInt event count, then each
+    /// event as a length-prefixed string. `decode_transcript` inverts it.
+    pub fn encode_transcript(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(self.transcript.len() as i32);
+        for e in &self.transcript {
+            w.string(e);
+        }
+        w.data
+    }
+
+    pub fn decode_transcript(bytes: &[u8]) -> Result<Vec<String>, HandshakeError> {
+        let mut r = Reader::new(bytes);
+        let count = r.varint().map_err(|e| HandshakeError::Codec(e.to_string()))?;
+        if count < 0 {
+            return Err(HandshakeError::Codec("negative event count".to_string()));
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            out.push(r.string(32767).map_err(|e| HandshakeError::Codec(e.to_string()))?);
+        }
+        if r.remaining() != 0 {
+            return Err(HandshakeError::Codec("trailing transcript bytes".to_string()));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn neoforge_handshake() -> ModdedHandshake {
+        let mut h = ModdedHandshake::new(ModLoader::NeoForge121, ServerVersion::V1_21_1);
+        h.register_channel("demo_mod:teleport", Phase::Play, Flow::Bidirectional, "1", false)
+            .unwrap();
+        h.register_channel("demo_mod:config_sync", Phase::Configuration, Flow::ToClient, "2", true)
+            .unwrap();
+        h
+    }
+
+    fn drive_to_play(h: &mut ModdedHandshake) {
+        h.begin_login().unwrap();
+        h.on_login_custom_query("neoforge:register").unwrap();
+        h.begin_configuration().unwrap();
+        let list = encode_channel_register(&["demo_mod:teleport".to_string(), "c:register".to_string()]);
+        h.on_register_payload(CHANNEL_REGISTER_C, &list).unwrap();
+        let manifest = h.manifest().unwrap();
+        let mut neg = Negotiation::new(manifest);
+        neg.receive(Control::Query).unwrap();
+        // Peer offers the same manifest back.
+        let peer = h.manifest().unwrap();
+        h.negotiate(&mut neg, Control::Offer(peer)).unwrap();
+        h.finish_configuration(&mut neg).unwrap();
+    }
+
+    #[test]
+    fn neoforge_handshake_round_trip_and_distributor_routing() {
+        let mut h = neoforge_handshake();
+        drive_to_play(&mut h);
+        assert_eq!(h.phase, HandshakePhase::Play);
+        assert_eq!(h.peer_channels(), ["demo_mod:teleport", "c:register"]);
+
+        let pkt = h
+            .route(&DistributorTarget::AllPlayers, "demo_mod:teleport", vec![1, 2, 3], true)
+            .unwrap();
+        assert_eq!(pkt.payload, vec![1, 2, 3]);
+        assert!(matches!(
+            h.route(&DistributorTarget::AllPlayers, "demo_mod:missing", vec![], true),
+            Err(HandshakeError::UnknownChannel { .. })
+        ));
+        assert!(matches!(
+            h.route(&DistributorTarget::AllPlayers, "demo_mod:config_sync", vec![], true),
+            Err(HandshakeError::UnknownChannel { .. })
+        ));
+
+        // Transcript conservation: encode -> decode == original events.
+        let decoded = ModdedHandshake::decode_transcript(&h.encode_transcript()).unwrap();
+        assert_eq!(decoded, h.transcript().to_vec());
+    }
+
+    #[test]
+    fn channel_register_codec_round_trips() {
+        let channels = vec![
+            "c:register".to_string(),
+            "neoforge:register".to_string(),
+            "demo_mod:teleport".to_string(),
+        ];
+        assert_eq!(decode_channel_register(&encode_channel_register(&channels)).unwrap(), channels);
+        assert_eq!(decode_channel_register(&[]).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wrong_phase_and_bad_channel_are_refused() {
+        let mut h = neoforge_handshake();
+        assert!(matches!(
+            h.on_register_payload(CHANNEL_REGISTER_C, b"demo_mod:teleport"),
+            Err(HandshakeError::WrongPhase { .. })
+        ));
+        assert!(matches!(
+            h.register_channel("no-colon", Phase::Play, Flow::Bidirectional, "1", false),
+            Err(HandshakeError::InvalidChannel { .. })
+        ));
+        assert!(matches!(
+            h.register_channel("demo_mod:teleport", Phase::Play, Flow::Bidirectional, "1", false),
+            Err(HandshakeError::DuplicateChannel { .. })
+        ));
+    }
+
+    #[test]
+    fn direction_mismatch_is_refused_in_play() {
+        let mut h = ModdedHandshake::new(ModLoader::Fabric, ServerVersion::V1_21_1);
+        h.register_channel("demo_mod:push", Phase::Play, Flow::ToClient, "1", false).unwrap();
+        drive_to_play(&mut h);
+        assert!(matches!(
+            h.route(&DistributorTarget::Player("Sam".into()), "demo_mod:push", vec![], false),
+            Err(HandshakeError::DirectionMismatch { .. })
+        ));
+        assert!(h.route(&DistributorTarget::Player("Sam".into()), "demo_mod:push", vec![9], true).is_ok());
+    }
+
+    #[test]
+    fn fabric_and_legacy_fml_loaders_drive_same_machine() {
+        for loader in [ModLoader::Fabric, ModLoader::FmlLegacy] {
+            let mut h = ModdedHandshake::new(loader, ServerVersion::V1_20_6);
+            h.register_channel("demo_mod:thing", Phase::Play, Flow::Bidirectional, "1", true).unwrap();
+            drive_to_play(&mut h);
+            assert_eq!(h.phase, HandshakePhase::Play, "{loader:?}");
+            // Session tracks the same multi-era version.
+            assert_eq!(h.session().version, ServerVersion::V1_20_6);
+        }
+    }
+}
