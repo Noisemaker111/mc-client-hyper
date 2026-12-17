@@ -40,6 +40,63 @@ fn from_u8(v: u8) -> State {
     }
 }
 
+/// IoC seam for modded network negotiation (none registered: vanilla behavior identical).
+/// Callbacks see pinned ids in `state` for login/configuration/play custom-payload and
+/// query packets and may edit `payload` in place. `remap_registry_id` answers a modded
+/// registry id above vanilla's pinned range, or `None` for the vanilla mapping.
+pub trait ModdedPayloadHook: Send + Sync {
+    fn on_clientbound(&self, _state: State, _packet_id: i32, _payload: &mut Vec<u8>) {}
+    fn on_serverbound(&self, _state: State, _packet_id: i32, _payload: &mut Vec<u8>) {}
+    fn remap_registry_id(&self, _registry: &str, _server_id: i32) -> Option<i32> {
+        None
+    }
+}
+static MODDED_PAYLOAD_HOOKS: Mutex<Vec<Arc<dyn ModdedPayloadHook>>> = Mutex::new(Vec::new());
+pub fn register_modded_payload_hook(hook: Arc<dyn ModdedPayloadHook>) {
+    MODDED_PAYLOAD_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push(hook);
+}
+fn modded_payload_hooks() -> Vec<Arc<dyn ModdedPayloadHook>> {
+    MODDED_PAYLOAD_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+pub fn has_modded_payload_hooks() -> bool {
+    !MODDED_PAYLOAD_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+pub fn remap_modded_registry_id(registry: &str, server_id: i32) -> Option<i32> {
+    modded_payload_hooks()
+        .iter()
+        .find_map(|hook| hook.remap_registry_id(registry, server_id))
+}
+fn is_clientbound_modded(state: State, id: i32) -> bool {
+    matches!(
+        (state, id),
+        (State::Login, ids::login::clientbound::CUSTOM_QUERY)
+            | (State::Configuration, ids::configuration::clientbound::CUSTOM_PAYLOAD)
+            | (State::Play, ids::play::clientbound::CUSTOM_PAYLOAD)
+    )
+}
+fn is_serverbound_modded(state: State, id: i32) -> bool {
+    matches!(
+        (state, id),
+        (State::Login, ids::login::serverbound::CUSTOM_QUERY_ANSWER)
+            | (State::Configuration, ids::configuration::serverbound::CUSTOM_PAYLOAD)
+            | (State::Play, ids::play::serverbound::CUSTOM_PAYLOAD)
+    )
+}
+pub fn apply_clientbound_hook(state: State, id: i32, payload: &mut Vec<u8>) {
+    if is_clientbound_modded(state, id) {
+        for hook in &modded_payload_hooks() {
+            hook.on_clientbound(state, id, payload);
+        }
+    }
+}
+pub fn apply_serverbound_hook(state: State, id: i32, payload: &mut Vec<u8>) {
+    if is_serverbound_modded(state, id) {
+        for hook in &modded_payload_hooks() {
+            hook.on_serverbound(state, id, payload);
+        }
+    }
+}
+
 /// Shared by a connection's reader and writer.
 pub struct Session {
     pub version: ServerVersion,
@@ -181,7 +238,7 @@ impl Session {
         }
         // A packet the translation can't read goes on as it came, as an unknown packet would: Horizon's
         // own reader then skips it or reports it, rather than the connection dropping here.
-        let translated = match translate::clientbound(self, state, pinned, &payload) {
+        let mut translated = match translate::clientbound(self, state, pinned, &payload) {
             Ok(Some((id, Some(translated)))) => Some((id, translated)),
             Ok(Some((id, None))) => Some((id, payload)),
             Ok(None) => None,
@@ -200,6 +257,9 @@ impl Session {
         {
             self.login_requires_authentication
                 .store(hello.should_authenticate, Ordering::Release);
+        }
+        if let Some((pid, payload)) = &mut translated {
+            apply_clientbound_hook(state, *pid, payload);
         }
         if self.version.at_most(ServerVersion::V1_21_1)
             && state == State::Play
@@ -233,9 +293,10 @@ impl Session {
             }
             _ => {}
         }
-        let Some((mapped, payload)) = translate::serverbound(self, state, id, payload)? else {
+        let Some((mapped, mut payload)) = translate::serverbound(self, state, id, payload)? else {
             return Ok(None);
         };
+        apply_serverbound_hook(state, id, &mut payload);
         let mut w = Writer::new();
         w.varint(mapped);
         w.bytes(&payload);
@@ -614,5 +675,48 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sent, vec![49, 7]);
+    }
+
+    // Sentinel-gated: registered process-wide, it must not perturb parallel tests.
+    struct Mark;
+    impl ModdedPayloadHook for Mark {
+        fn on_clientbound(&self, _s: State, _id: i32, payload: &mut Vec<u8>) {
+            if *payload == [1] {
+                payload.push(7);
+            }
+        }
+        fn on_serverbound(&self, _s: State, _id: i32, payload: &mut Vec<u8>) {
+            if *payload == [1] {
+                payload.push(9);
+            }
+        }
+        fn remap_registry_id(&self, registry: &str, server_id: i32) -> Option<i32> {
+            (registry == "test:reg").then_some(server_id + 1000)
+        }
+    }
+
+    #[test]
+    fn modded_hook_inspects_config_payloads_and_remaps_registry_ids() {
+        register_modded_payload_hook(Arc::new(Mark));
+        assert_eq!(remap_modded_registry_id("test:reg", 5), Some(1005));
+        assert_eq!(remap_modded_registry_id("vanilla:other", 5), None);
+        let s = Session::new(ServerVersion::V26_2);
+        s.set_reading(State::Configuration);
+        s.set_writing(State::Configuration);
+        let pinned = ids::configuration::clientbound::CUSTOM_PAYLOAD;
+        let wire = (0..64)
+            .find(|&id| s.version.clientbound_id(State::Configuration, id) == Some(pinned))
+            .unwrap();
+        let (id, mut payload) = s.clientbound(wire, vec![1]).unwrap().unwrap();
+        assert_eq!(id, pinned);
+        assert_eq!(payload.pop(), Some(7));
+        payload.clear();
+        apply_clientbound_hook(State::Play, 0, &mut payload);
+        assert!(payload.is_empty(), "non-custom packets are untouched");
+        let sent = s
+            .serverbound(&body(ids::configuration::serverbound::CUSTOM_PAYLOAD, &[1]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.last(), Some(&9));
     }
 }

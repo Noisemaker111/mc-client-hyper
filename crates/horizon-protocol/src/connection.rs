@@ -146,6 +146,7 @@ pub struct ConnReader {
     adapter: Option<Arc<crate::adapter::Session>>,
     /// Set on a server for a client of an older release: what arrives is renumbered.
     older_client: Option<Arc<crate::adapter::ClientSession>>,
+    state: crate::State,
     /// The moment reads give up by, and the read timeout outside it ([`Self::set_deadline`]).
     deadline: Option<(Instant, Duration)>,
 }
@@ -160,6 +161,27 @@ impl Closer {
 /// What a server-side mod changes in one connection's outgoing play packets: a per-player view of the
 /// level, a filter. It runs on the connection's network thread, as each packet is framed; the places a
 /// packet names are in reach through [`crate::places::places_mut`].
+/// Next tracked state on a plain (pinned) connection, for the modded payload hook:
+/// the login/configuration switches, as `adapter::Session` follows them.
+fn next_reading(state: crate::State, id: i32) -> crate::State {
+    use crate::{State, ids};
+    match (state, id) {
+        (State::Handshake | State::Login, ids::login::clientbound::LOGIN_FINISHED) => State::Configuration,
+        (State::Configuration, ids::configuration::clientbound::FINISH_CONFIGURATION) => State::Play,
+        (State::Play, ids::play::clientbound::START_CONFIGURATION) => State::Configuration,
+        _ => state,
+    }
+}
+fn next_writing(state: crate::State, id: i32) -> crate::State {
+    use crate::{State, ids};
+    match (state, id) {
+        (State::Handshake | State::Login, ids::login::serverbound::LOGIN_ACKNOWLEDGED) => State::Configuration,
+        (State::Configuration, ids::configuration::serverbound::FINISH_CONFIGURATION) => State::Play,
+        (State::Play, ids::play::serverbound::CONFIGURATION_ACKNOWLEDGED) => State::Configuration,
+        _ => state,
+    }
+}
+
 pub trait ClientboundRewriter: Send + Sync {
     /// Whether this rewriter looks at play packets of type `id` at all: only those are decoded.
     fn wants(&self, id: i32) -> bool;
@@ -177,6 +199,7 @@ pub struct ConnWriter {
     adapter: Option<Arc<crate::adapter::Session>>,
     /// Set on a server for a client of an older release: what is sent is renumbered.
     older_client: Option<Arc<crate::adapter::ClientSession>>,
+    state: crate::State,
     /// Set on a server by a mod (`ClientboundRewriter`): what is sent is rewritten or dropped first.
     rewriter: Option<Arc<dyn ClientboundRewriter>>,
     /// The payload codecs the rewriter decodes custom payloads with (registered channels may
@@ -338,6 +361,7 @@ impl Connection {
                 counters: counters.clone(),
                 adapter: None,
                 older_client: None,
+                state: crate::State::Login,
                 deadline: None,
             },
             writer: ConnWriter {
@@ -348,6 +372,7 @@ impl Connection {
                 counters,
                 adapter: None,
                 older_client: None,
+                state: crate::State::Login,
                 rewriter: None,
                 rewriter_codecs: None,
             },
@@ -519,7 +544,14 @@ impl ConnReader {
                     }
                 }
                 Next::Packet(packet) => match &self.adapter {
-                    None => return Ok(packet),
+                    None => {
+                        let (id, mut payload, frame) = packet;
+                        if crate::adapter::session::has_modded_payload_hooks() {
+                            crate::adapter::session::apply_clientbound_hook(self.state, id, &mut payload);
+                        }
+                        self.state = next_reading(self.state, id);
+                        return Ok((id, payload, frame));
+                    }
                     Some(a) => {
                         if let Some((id, payload)) = a.clientbound(packet.0, packet.1)? {
                             return Ok((id, payload, None));
@@ -561,7 +593,14 @@ impl ConnReader {
                         return Ok(Some((id, payload, None)));
                     }
                 }
-                Next::Packet(packet) => return Ok(Some(packet)),
+                Next::Packet(packet) => {
+                    let (id, mut payload, frame) = packet;
+                    if crate::adapter::session::has_modded_payload_hooks() {
+                        crate::adapter::session::apply_clientbound_hook(self.state, id, &mut payload);
+                    }
+                    self.state = next_reading(self.state, id);
+                    return Ok(Some((id, payload, frame)));
+                }
                 Next::Empty => {}
                 Next::Partial(_) => return Ok(None),
             }
@@ -764,6 +803,7 @@ impl ConnWriter {
             counters: self.counters.clone(),
             adapter: None,
             older_client: None,
+            state: crate::State::Handshake,
             rewriter: None,
             rewriter_codecs: None,
         };
@@ -958,6 +998,17 @@ impl ConnWriter {
                 self.send_contents(&self.contents(&body)?)?;
             }
             return Ok(());
+        }
+        if crate::adapter::session::has_modded_payload_hooks() {
+            let mut r = Reader::new(body);
+            let id = r.varint()?;
+            let mut payload = r.rest().to_vec();
+            crate::adapter::session::apply_serverbound_hook(self.state, id, &mut payload);
+            self.state = next_writing(self.state, id);
+            let mut out = Vec::with_capacity(payload.len() + 5);
+            crate::buf::write_varint(&mut out, id);
+            out.extend_from_slice(&payload);
+            return self.send_contents(&self.contents(&out)?);
         }
         self.send_contents(&self.contents(body)?)
     }
@@ -1457,6 +1508,7 @@ mod tests {
             counters: Arc::default(),
             adapter: None,
             older_client: None,
+            state: crate::State::Handshake,
             rewriter: None,
             rewriter_codecs: None,
         }

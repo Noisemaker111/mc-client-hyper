@@ -45,6 +45,30 @@ pub struct ContentMod {
     pub jars: Vec<JarRef>,
 }
 
+/// IoC seam: a platform host registers providers of extra per-jar content mods, invoked
+/// where the game's mod list is assembled. No provider means exactly the native mods.
+pub type ExtraContentModsProvider = fn(&Path) -> Vec<ContentMod>;
+static EXTRA_CONTENT_MODS: std::sync::Mutex<Vec<ExtraContentModsProvider>> =
+    std::sync::Mutex::new(Vec::new());
+pub fn register_extra_content_mods(provider: ExtraContentModsProvider) {
+    EXTRA_CONTENT_MODS.lock().unwrap_or_else(|e| e.into_inner()).push(provider);
+}
+/// Appends `extras`, skipping any whose mod id is already present (native wins).
+pub fn append_extra_content_mods(mods: &mut Vec<ContentMod>, extras: Vec<ContentMod>) {
+    for extra in extras {
+        if !mods.iter().any(|m| m.id == extra.id) {
+            mods.push(extra);
+        }
+    }
+}
+/// Invokes every registered provider against `root` and appends new mods to `mods`.
+pub fn mount_extra_content_mods(mods: &mut Vec<ContentMod>, root: &Path) {
+    let providers = EXTRA_CONTENT_MODS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for provider in providers {
+        append_extra_content_mods(mods, provider(root));
+    }
+}
+
 /// Leaves out a mod with an item whose `crafting_remainder` names an item the mod does not have:
 /// a file item that named a code-declared one the declaration check then refused. Left in, the
 /// overlay would fail on it and no content mod at all would load. Returns what was left out.
@@ -4063,6 +4087,34 @@ fn stamp(
         hasher.update(part.as_bytes());
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+    fn provider(root: &Path) -> Vec<ContentMod> {
+        if root != Path::new(".") {
+            return Vec::new();
+        }
+        vec![ContentMod {
+            id: "hyper:jar".into(),
+            content: Content::declared("hyper:jar"),
+            jars: Vec::new(),
+        }]
+    }
+    #[test]
+    fn extra_mods_mount_alongside_native_and_dedup_by_id() {
+        register_extra_content_mods(provider);
+        let mut mods = vec![ContentMod {
+            id: "native:one".into(),
+            content: Content::declared("native:one"),
+            jars: Vec::new(),
+        }];
+        mount_extra_content_mods(&mut mods, Path::new("."));
+        mount_extra_content_mods(&mut mods, Path::new("."));
+        let ids: Vec<_> = mods.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["native:one", "hyper:jar"]);
+    }
 }
 
 #[cfg(test)]

@@ -959,6 +959,7 @@ pub(super) fn content_overlay(
             Err(e) => log::warn!("Horizon: mod {} content not loaded: {e}", m.id),
         }
     }
+    mod_content::mount_extra_content_mods(&mut mods, root);
     let NativeDeclared {
         errors,
         blocks,
