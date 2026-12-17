@@ -83,7 +83,7 @@ fn run_dropin_launcher_shim(args: &[String], json_mode: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let cache_root = inst.game_dir.join(".mc-client-hyper-cache");
+    let cache_root = hyper_cache_root(&inst.game_dir);
     let asset_cache = PackAssetCache::new(cache_root.join("assets"));
     let baked = match asset_cache.load_or_bake_pack(
         &snap,
@@ -157,6 +157,121 @@ fn run_dropin_launcher_shim(args: &[String], json_mode: bool) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+/// Stable FNV-1a 64-bit hash of `path` (lexically absolutized), hex-encoded.
+/// Deliberately not `DefaultHasher`, whose keys are not stable across runs.
+pub fn stable_path_hash(path: &Path) -> String {
+    let mut buf = absolute_lexical(path).to_string_lossy().into_owned();
+    if cfg!(windows) {
+        buf.make_ascii_lowercase();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in buf.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // Mix in the length so trailing-slash variants of different paths diverge.
+    hash ^= buf.len() as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    format!("{hash:016x}")
+}
+
+/// Lexically absolutize + normalize `.`/`..` without touching the filesystem.
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_str_key(p: &Path) -> String {
+    let s = absolute_lexical(p).to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn is_inside_or_equal(child: &Path, parent: &Path) -> bool {
+    let (c, p) = (path_str_key(child), path_str_key(parent));
+    let p = p.trim_end_matches(['/', '\\']);
+    c == p
+        || c.starts_with(&format!("{p}/"))
+        || c.starts_with(&format!("{p}\\"))
+}
+
+/// Pure cache-root resolution (testable without env mutation):
+/// `explicit` (`$HORIZON_HYPER_CACHE`) wins, then the OS local cache root,
+/// then the OS temp dir. A base inside `game_dir` is rejected and the next
+/// candidate is tried, so the result is strictly outside `game_dir` and
+/// keyed by a stable hash of it.
+pub fn resolve_hyper_cache_root(
+    game_dir: &Path,
+    explicit: Option<&Path>,
+    os_cache_root: Option<&Path>,
+) -> PathBuf {
+    let key = stable_path_hash(game_dir);
+    for base in [explicit, os_cache_root] {
+        if let Some(base) = base.filter(|b| !b.as_os_str().is_empty()) {
+            let candidate = base.join("mc-client-hyper").join("cache").join(&key);
+            // Accept an explicit base that already names the cache dir as-is
+            // only via the join above; the containment check is what matters.
+            if !is_inside_or_equal(&candidate, game_dir) {
+                return candidate;
+            }
+        }
+    }
+    let fallback = env::temp_dir()
+        .join("mc-client-hyper")
+        .join("cache")
+        .join(&key);
+    debug_assert!(!is_inside_or_equal(&fallback, game_dir));
+    fallback
+}
+
+fn os_cache_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(x) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(x));
+        }
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache"))
+    }
+}
+
+/// Cache root for a drop-in run: `$HORIZON_HYPER_CACHE`, else the OS local
+/// cache (`LOCALAPPDATA` on Windows, `XDG_CACHE_HOME`/`~/.cache` otherwise),
+/// keyed by a stable hash of `game_dir`. Never inside `game_dir`.
+pub fn hyper_cache_root(game_dir: &Path) -> PathBuf {
+    let explicit = env::var_os("HORIZON_HYPER_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_hyper_cache_root(game_dir, explicit.as_deref(), os_cache_root().as_deref())
 }
 
 fn print_help() {
@@ -573,5 +688,101 @@ mod tests {
         assert_eq!(on_disk.namespaces, vec!["demo_mod".to_string()]);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn snapshot_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if path.is_dir() {
+                    out.push((format!("{rel}/"), Vec::new()));
+                    walk(&path, root, out);
+                } else {
+                    out.push((rel, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if root.exists() {
+            walk(root, root, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn hyper_cache_root_is_outside_and_leaves_game_dir_untouched() {
+        let base = env::temp_dir().join(format!(
+            "horizon-mmt-cli-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let game_dir = base.join("instance");
+        let outside = base.join("outside-cache");
+        fs::create_dir_all(game_dir.join("mods")).unwrap();
+        fs::create_dir_all(game_dir.join("config")).unwrap();
+        fs::write(game_dir.join("mods/demo.jar"), b"demo-jar").unwrap();
+        fs::write(game_dir.join("options.txt"), b"fov:90\n").unwrap();
+        let before = snapshot_tree(&game_dir);
+
+        // Explicit override inside game_dir must be rejected for the OS root.
+        let rejected = resolve_hyper_cache_root(
+            &game_dir,
+            Some(game_dir.join("sneaky-cache").as_path()),
+            Some(outside.as_path()),
+        );
+        assert!(
+            !is_inside_or_equal(&rejected, &game_dir),
+            "cache root must be outside game_dir: {}",
+            rejected.display()
+        );
+        assert!(rejected.starts_with(&outside), "falls back to OS cache root");
+
+        // Explicit override outside game_dir wins; hash is stable + keyed.
+        let root = resolve_hyper_cache_root(&game_dir, Some(outside.as_path()), None);
+        assert_eq!(
+            root,
+            resolve_hyper_cache_root(&game_dir, Some(outside.as_path()), None),
+            "hash of game_dir must be stable across calls"
+        );
+        assert_ne!(
+            root,
+            resolve_hyper_cache_root(&base.join("other"), Some(outside.as_path()), None),
+            "different game_dirs must key differently"
+        );
+        assert!(root.ends_with(stable_path_hash(&game_dir).as_str()));
+
+        // Mimic the drop-in shim's writes, then prove game_dir is untouched.
+        for sub in ["assets", "aot", "hmod"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        fs::write(root.join("aot/demo.o"), b"object").unwrap();
+
+        let after = snapshot_tree(&game_dir);
+        assert_eq!(before, after, "game_dir must be untouched before/after");
+        assert_eq!(
+            snapshot_tree(&game_dir),
+            before,
+            "no cache artifacts may appear under game_dir"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hyper_cache_root_falls_back_when_no_override_or_os_root() {
+        let base = env::temp_dir().join("horizon-mmt-cli-cache-fallback");
+        let root = resolve_hyper_cache_root(&base, None, None);
+        assert!(!is_inside_or_equal(&root, &base));
+        assert!(root.ends_with(stable_path_hash(&base).as_str()));
     }
 }
