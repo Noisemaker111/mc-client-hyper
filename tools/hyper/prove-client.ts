@@ -62,13 +62,28 @@ function run(argv: string[], stdin?: string): { exitCode: number; out: string; e
   return { exitCode: proc.exitCode ?? 1, out: proc.stdout.toString(), err: proc.stderr.toString() };
 }
 
-/** Parse the last JSON object printed by a hyper tool (stdout may carry noise). */
+/** Parse the JSON object printed by a hyper tool (stdout may carry noise lines;
+ *  pack-bake-bucket --json is pretty-printed multi-line, sift is single-line). */
 function parseToolJson(out: string): Record<string, unknown> | null {
+  const tryParse = (s: string): Record<string, unknown> | null => {
+    try {
+      const v = JSON.parse(s);
+      return v && typeof v === "object" ? (v as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  };
+  const whole = tryParse(out.trim());
+  if (whole) return whole;
+  const first = out.indexOf("{"), last = out.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    const blob = tryParse(out.slice(first, last + 1));
+    if (blob) return blob;
+  }
   const lines = out.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith("{") && l.endsWith("}"));
   for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      return JSON.parse(lines[i]!) as Record<string, unknown>;
-    } catch {}
+    const v = tryParse(lines[i]!);
+    if (v) return v;
   }
   return null;
 }
@@ -198,6 +213,8 @@ function main(): void {
   // --- optional off-PC Rung-3 ---
   let rung3Markers: Record<string, string> | null = null;
   let bootLogHasSession = false;
+  let bootSessionSkippedZip = false;
+  let bootResourcesMissing = false;
   if (args.rung3) {
     const script = buildRung3Script();
     const remote = run(["compute", "--need", "cpu", "--file", "-"], script);
@@ -205,6 +222,8 @@ function main(): void {
     writeFileSync(join(ROOT, ".tmp", "hyper-prove-rung3.log"), combined);
     rung3Markers = parseRung3Markers(combined);
     bootLogHasSession = /mcclient-hyper: \[/.test(combined) && !/MMT session preparation skipped/.test(combined);
+    bootSessionSkippedZip = combined.includes("MMT session preparation skipped") && combined.includes("invalid Zip archive");
+    bootResourcesMissing = combined.includes("horizon-resources.json");
     if (remote.exitCode !== 0 && !rung3Markers.RUNG3_DONE) {
       rung3Markers.RUNG3_ERROR = `compute exit=${remote.exitCode} (see .tmp/hyper-prove-rung3.log)`;
     }
@@ -222,7 +241,7 @@ function main(): void {
     pillar: "1. sift layers+tests + mmt-layer 1.7.10->26.3 routing",
     status: layersOk && testOk && routingOk ? "GREEN" : "RED",
     detail:
-      `layers=${layersOk ? "ok" : `FAIL(exit=${layersRun.exitCode})`} tests=${testOk ? "ok" : `FAIL(errors=${test?.totalErrors ?? "?"})`} ` +
+      `layers=${layersOk ? "ok" : `FAIL(exit=${layersRun.exitCode}${Array.isArray(layers?.steps) ? `: ${(layers.steps as { step: string; ok: boolean }[]).filter((s) => !s.ok).map((s) => s.step).join(",") || "?"}` : ""}; see .tmp/hyper-sift-layers.log)`} tests=${testOk ? "ok" : `FAIL(errors=${test?.totalErrors ?? "?"},exit=${testRun.exitCode}; build-env failures carry 0 parsed errors — see .tmp/hyper-sift-test.log tail)`} ` +
       `routing=${routingOk ? `ok hops=${hops}->${targetMc}` : `unproven (tier0 pass=${bucketPass}, hops=${hops ?? "?"}, target=${targetMc ?? "?"})`}`,
   });
 
@@ -262,7 +281,7 @@ function main(): void {
       status: buildOk && inspectOk && readonlyOk && bootOk ? "GREEN" : "RED",
       detail:
         `off-PC build=${m.BUILD_EXIT ?? "?"} bin=${m.BIN_BUILT ?? "?"} ctl=${m.CTL_BUILT ?? "?"} inspect=${m.INSPECT_ASSERTS ?? `exit=${m.INSPECT_EXIT ?? "?"}`} ` +
-        `readonly=${readonlyOk ? "ok" : "FAIL"} boot_exit=${m.BOOT_EXIT ?? "?"} (0=clean,124=alive@25s) session_mounted=${bootLogHasSession} boot_readonly=${m.BOOT_READONLY_OK ?? "?"}; full: .tmp/hyper-prove-rung3.log`,
+        `readonly=${readonlyOk ? "ok" : "FAIL"} boot_exit=${m.BOOT_EXIT ?? "?"} (0=clean,124=alive@25s) session_mounted=${bootLogHasSession}${bootSessionSkippedZip ? " (skipped: placeholder jars invalid Zip)" : ""}${bootResourcesMissing ? " boot_blocker: missing horizon-resources.json (needs horizon-prepare/--resources)" : ""} boot_readonly=${m.BOOT_READONLY_OK ?? "?"}; full: .tmp/hyper-prove-rung3.log`,
     });
   }
 
