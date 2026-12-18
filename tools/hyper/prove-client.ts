@@ -7,7 +7,7 @@
  *   --rung3   also run the off-PC Rung-3 proof (`compute --need cpu --file -`,
  *             shared CARGO_TARGET_DIR=$HOME/.cache/mc-client-hyper/cargo-target):
  *             build `mcclient-hyper-game` + `horizon-ctl`, `--inspect-launch --json`
- *             on a temp CurseForge-style Tier-1-named pack with before/after
+ *             on a temp CurseForge-style synthetic content pack with before/after
  *             SHA-256 snapshot (read-only check), then a headless boot attempt
  *             (isolated HORIZON_HOME, --game-dir, HORIZON_NO_AUDIO=1, --offscreen
  *             --control) via `timeout`.
@@ -17,13 +17,13 @@
  * interactive proof exists — a headless CPU boot never turns them GREEN.
  */
 
+import { emitTierOne } from "./emit-tier-one.ts";
 import { needsCompute } from "./sift.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const ROOT = resolve(import.meta.dir, "../..");
 const MAX_BYTES = 2048;
-const TIERS = ["elevatorid-neoforge-1.21.1-1.11.4", "pipez-neoforge-1.21.1-1.2.31", "torchmaster-neoforge-1.21.1-21.1.13"];
 
 export interface PillarResult {
   pillar: string;
@@ -108,17 +108,14 @@ export function buildRung3Script(): string {
     "cat > \"$PACK/minecraftinstance.json\" <<'JSON'",
     '{"gameVersion":"1.21.1","baseModLoader":{"name":"neoforge-21.1.172","minecraftVersion":"1.21.1"}}',
     "JSON",
-    // Placeholder jars: --inspect-launch reads only launcher metadata, never
-    // jar bytes. Named exactly like the real Tier-1 jars (fixtures/golden/tier1
-    // manifest); mount/boot steps report honestly if these synthetic bytes fail.
-    ...TIERS.map((n) => `printf 'synthetic-tier1-placeholder-${n}\\n' > "$PACK/mods/${n}.jar"`),
+    'python3 tools/hyper/boot_inputs.py fixture "$PACK" || exit 1',
     'snapshot() { (cd "$PACK" && find . -type f | LC_ALL=C sort | xargs -r sha256sum); }',
     'BEFORE="$(snapshot)"',
     'echo "RUNG3_WORK=$WORK"',
     'echo "RUNG3_PACK=$PACK"',
-    'cargo build -p horizon-mmt-bin -p horizon-ctl >"$WORK/build.log" 2>&1',
-    'echo "BUILD_EXIT=$?"',
-    'tail -n 5 "$WORK/build.log"',
+    'cargo build -p horizon-mmt-bin -p horizon-ctl -p horizon-prepare >"$WORK/build.log" 2>&1',
+    'built=$?; echo "BUILD_EXIT=$built"',
+    'if [ "$built" != 0 ]; then tail -n 30 "$WORK/build.log"; exit "$built"; fi',
     'BIN="$CARGO_TARGET_DIR/debug/mcclient-hyper-game"',
     'CTL="$CARGO_TARGET_DIR/debug/horizon-ctl"',
     '[ -x "$BIN" ] && echo "BIN_BUILT=1" || echo "BIN_BUILT=0"',
@@ -139,12 +136,12 @@ export function buildRung3Script(): string {
     'AFTER="$(snapshot)"',
     'if [ "$BEFORE" = "$AFTER" ]; then echo "READONLY_OK=1"; else echo "READONLY_OK=0"; diff <(printf \'%s\\n\' "$BEFORE") <(printf \'%s\\n\' "$AFTER") | head -20; fi',
     'if [ -x "$BIN" ]; then',
-    '  HORIZON_HOME="$HH" HORIZON_HYPER_CACHE="$CACHE" timeout 25 "$BIN" --game-dir "$PACK" --offscreen --control >"$WORK/boot.log" 2>&1',
+    readFileSync(join(ROOT, "tools/hyper/boot-proof.sh"), "utf8").replaceAll("\r", ""),
     '  echo "BOOT_EXIT=$?"',
     '  grep -E "mcclient-hyper:|panicked|RUST_BACKTRACE|error\\[" "$WORK/boot.log" | head -8',
     '  echo "BOOT_LOG_TAIL_BEGIN"; tail -n 8 "$WORK/boot.log"; echo "BOOT_LOG_TAIL_END"',
     '  BAFTER="$(snapshot)"',
-    '  if [ "$AFTER" = "$BAFTER" ]; then echo "BOOT_READONLY_OK=1"; else echo "BOOT_READONLY_OK=0 (boot wrote inside pack; inspect itself stayed read-only iff READONLY_OK=1)"; fi',
+    '  if [ "$AFTER" = "$BAFTER" ]; then echo "BOOT_READONLY_OK=1"; else echo BOOT_READONLY_OK=0; diff <(echo "$AFTER") <(echo "$BAFTER") | head -20; fi',
     "fi",
     'echo "RUNG3_DONE=1"',
     "",
@@ -154,7 +151,7 @@ export function buildRung3Script(): string {
 export function parseRung3Markers(text: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of text.split(/\r?\n/)) {
-    const m = line.trim().match(/^(BUILD_EXIT|BIN_BUILT|CTL_BUILT|INSPECT_EXIT|INSPECT_ASSERTS|READONLY_OK|BOOT_EXIT|BOOT_READONLY_OK|RUNG3_DONE)=(.*)$/);
+    const m = line.trim().match(/^(CONTROL_READY|PREPARE_EXIT|BUILD_EXIT|BIN_BUILT|CTL_BUILT|INSPECT_EXIT|INSPECT_ASSERTS|READONLY_OK|BOOT_EXIT|BOOT_READONLY_OK|RUNG3_DONE)=(.*)$/);
     if (m) out[m[1]!] = m[2]!.trim();
   }
   return out;
@@ -206,7 +203,14 @@ function main(): void {
   const hops = bucket?.hmod?.mmt_route_hops;
   const targetMc = bucket?.hmod?.horizon_target_mc;
 
-  const oracleRun = run(["bun", "tools/hyper/oracle-diff.ts", "--all", "--tier", "1", "--json"]);
+  let oracleError = "";
+  let oracleRun = {exitCode: 1, out: "", err: ""};
+  try {
+    const out = emitTierOne();
+    oracleRun = run(["bun", "tools/hyper/oracle-diff.ts", "--all", "--tier", "1", "--json", "--out", out]);
+  } catch (error) {
+    oracleError = String(error);
+  }
   const oracle = parseToolJson(oracleRun.out);
   const oracleOk = oracleRun.exitCode === 0 && oracle?.ok === true;
   const divergences = typeof oracle?.totalDivergences === "number" ? oracle.totalDivergences : "unknown";
@@ -250,7 +254,7 @@ function main(): void {
   pillars.push({
     pillar: "2. pack-bake tier0 + oracle-diff tier1 (ATM10 Tier-1 golden)",
     status: bucketPass && oracleOk ? "GREEN" : "RED",
-    detail: `tier0=${bucketPass ? "pass" : "FAIL"}; tier1 missing outputs=${Array.isArray(oracle?.missingOutputs) ? oracle.missingOutputs.join(",") || "none" : "unknown"}; measured divergences=${divergences} (see .tmp/oracle-diff.log)`,
+    detail: oracleError || `tier0=${bucketPass ? "pass" : "FAIL"}; tier1 missing outputs=${Array.isArray(oracle?.missingOutputs) ? oracle.missingOutputs.join(",") || "none" : "unknown"}; measured divergences=${divergences} (see .tmp/oracle-diff.log)`,
   });
 
   // Pillar 3: engine ContentMod seam + host install + off-PC build/inspect/boot.
@@ -271,16 +275,14 @@ function main(): void {
     const buildOk = m.BUILD_EXIT === "0" && m.BIN_BUILT === "1";
     const inspectOk = m.INSPECT_EXIT === "0" && (m.INSPECT_ASSERTS ?? "").startsWith("PASS");
     const readonlyOk = m.READONLY_OK === "1";
-    // Boot evidence: clean exit (0) or still-alive at timeout (124) with the
-    // MMT session line logged and no panic — a bare exit code proves nothing.
-    const bootAlive = m.BOOT_EXIT === "0" || m.BOOT_EXIT === "124";
-    const bootOk = bootAlive && bootLogHasSession && m.CTL_BUILT === "1";
+    const bootOk = m.BOOT_EXIT === "0" && m.CONTROL_READY === "1" && m.PREPARE_EXIT === "0"
+      && m.BOOT_READONLY_OK === "1" && bootLogHasSession && m.CTL_BUILT === "1";
     pillars.push({
       pillar: "3. ContentMod + horizon-mmt-host seam + mcclient-hyper-game boot/inspect",
       status: buildOk && inspectOk && readonlyOk && bootOk ? "GREEN" : "RED",
       detail:
         `off-PC build=${m.BUILD_EXIT ?? "?"} bin=${m.BIN_BUILT ?? "?"} ctl=${m.CTL_BUILT ?? "?"} inspect=${m.INSPECT_ASSERTS ?? `exit=${m.INSPECT_EXIT ?? "?"}`} ` +
-        `readonly=${readonlyOk ? "ok" : "FAIL"} boot_exit=${m.BOOT_EXIT ?? "?"} (0=clean,124=alive@25s) session_mounted=${bootLogHasSession}${bootSessionSkippedZip ? " (skipped: placeholder jars invalid Zip)" : ""}${bootResourcesMissing ? " boot_blocker: missing horizon-resources.json (needs horizon-prepare/--resources)" : ""} boot_readonly=${m.BOOT_READONLY_OK ?? "?"}; full: .tmp/hyper-prove-rung3.log`,
+        `readonly=${readonlyOk ? "ok" : "FAIL"} boot_exit=${m.BOOT_EXIT ?? "?"} prepare=${m.PREPARE_EXIT ?? "?"} control=${m.CONTROL_READY ?? "?"} session_mounted=${bootLogHasSession}${bootSessionSkippedZip ? " (skipped: placeholder jars invalid Zip)" : ""}${bootResourcesMissing ? " boot_blocker: missing horizon-resources.json (needs horizon-prepare/--resources)" : ""} boot_readonly=${m.BOOT_READONLY_OK ?? "?"}; full: .tmp/hyper-prove-rung3.log`,
     });
   }
 
