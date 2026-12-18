@@ -83,9 +83,9 @@ export function buildRemoteScript(plan: RemotePlan): string {
   return [...head, batched, ""].join("\n");
 }
 
-/** The off-PC invocation: `compute --need cpu bash -lc <script>` (run = compute's default verb). */
-export function buildComputeCommand(plan: RemotePlan): string[] {
-  return ["compute", "--need", "cpu", "bash", "-lc", buildRemoteScript(plan)];
+/** The off-PC invocation: `compute --need cpu --file -` (stdin carries the bash script, avoiding Windows cmd multiline quoting). */
+export function buildComputeCommand(_plan: RemotePlan): string[] {
+  return ["compute", "--need", "cpu", "--file", "-"];
 }
 
 function emit(obj: Record<string, unknown>): void {
@@ -133,7 +133,14 @@ function main(): void {
   const logPath = join(ROOT, ".tmp", "hyper-remote-run.log");
   const scriptPath = join(ROOT, ".tmp", "hyper-remote-run.sh");
   writeFileSync(scriptPath, buildRemoteScript(plan));
-  const proc = Bun.spawnSync(computeCmd, { cwd: ROOT, stdout: "pipe", stderr: "pipe", windowsHide: true });
+  const script = buildRemoteScript(plan);
+  const proc = Bun.spawnSync(computeCmd, {
+    cwd: ROOT,
+    stdin: new TextEncoder().encode(script),
+    stdout: "pipe",
+    stderr: "pipe",
+    windowsHide: true,
+  });
   const elapsedMs = Math.round(performance.now() - started);
   const stdout = proc.stdout.toString();
   const stderr = proc.stderr.toString();

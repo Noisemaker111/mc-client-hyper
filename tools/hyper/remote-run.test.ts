@@ -27,10 +27,10 @@ describe("remote-run planning", () => {
   });
 
   test("compute command is a single --need cpu invocation", () => {
-    const cmd = buildComputeCommand(parseRemoteArgs(["prove"]));
-    expect(cmd.slice(0, 4)).toEqual(["compute", "--need", "cpu", "bash"]);
-    expect(cmd[4]).toBe("-lc");
-    expect(cmd[5]).toContain("prove-client.ts");
+    const plan = parseRemoteArgs(["prove"]);
+    const cmd = buildComputeCommand(plan);
+    expect(cmd).toEqual(["compute", "--need", "cpu", "--file", "-"]);
+    expect(buildRemoteScript(plan)).toContain("prove-client.ts");
   });
 
   test("rejects unknown arguments", () => {
