@@ -416,12 +416,10 @@ impl UiState {
     }
 
     /// The state a window starts with: the chat remembers the commands kept
-    /// in the game folder (`ChatComponent`'s constructor).
+    /// in the player folder (`ChatComponent`'s constructor).
     pub fn new() -> Self {
         let mut ui = Self::default();
-        if let Ok(dir) = std::env::current_dir() {
-            ui.chat.load_history(&dir);
-        }
+        ui.chat.load_history(&horizon_client::logging::player_dir());
         ui
     }
 }

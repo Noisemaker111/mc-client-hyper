@@ -180,7 +180,7 @@ impl Game<'_> {
             connection.push(("Server type".into(), server_type.into()));
             connection.push(("Server brand".into(), remote.brand.clone()));
         }
-        let game_dir = std::env::current_dir().unwrap_or_default();
+        let game_dir = horizon_client::logging::player_dir();
         let report = horizon_client::crash::save_disconnect_report(
             &game_dir,
             error,
