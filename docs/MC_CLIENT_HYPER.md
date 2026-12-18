@@ -1,8 +1,8 @@
 # MC Client Hyper — Integrated Horizon + MMT Fork
 
-MC Client Hyper is an open-source `LGPL-3.0-or-later` fork of `horizon-rust/horizon` (`upstream` remote) that integrates `modding-accelerator` (`mmt-layer`) and Cranelift AOT Java-mod execution directly inside Horizon's native Rust engine. It ships as a single drop-in `mcclient-hyper` runtime file for existing CurseForge, Prism, Modrinth, and vanilla Minecraft instances, never asking players to switch launchers or rebuild their modpacks.
+MC Client Hyper is an open-source `LGPL-3.0-or-later` fork of `horizon-rust/horizon` (`upstream` remote) that integrates `modding-accelerator` (`mmt-layer`) and Cranelift AOT Java-mod execution directly inside Horizon's native Rust engine. The delivery target is a single drop-in `mcclient-hyper` runtime file for existing CurseForge, Prism, Modrinth, and vanilla Minecraft instances, never asking players to switch launchers or rebuild their modpacks.
 
-## Drop-in UX (zero new launcher)
+## Intended drop-in UX (zero new launcher)
 
 - Players point their existing CurseForge, Prism, Modrinth, or vanilla instance's Java executable setting at `mcclient-hyper` (or drop it into the instance folder).
 - `mcclient-hyper` intercepts standard launcher `javaw.exe` invocations (`-Xmx...`, `--gameDir`, `--assetsDir`, `--version`, `--username`, `--accessToken`), auto-reads CurseForge `minecraftinstance.json`, Modrinth `profile.json`, or Prism `mmc-pack.json`, ignores JVM heap/GC flags, bakes assets once into a cache keyed by `(pack + MMT fingerprint)`, and launches straight into the integrated Horizon runtime using the player's existing `mods/`, `saves/`, `config/`, `kubejs/`, `resourcepacks/`, and `options.txt` in place.

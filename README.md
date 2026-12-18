@@ -1,3 +1,13 @@
+# MC Hyper client
+
+This is the Rust client for MC Hyper, built on Horizon under LGPL-3.0-or-later. The fork reads MMT knowledge and aims to open an existing launcher profile, join the Rust server and preserve the original pack.
+
+Run `bun tools/hyper/list.ts` to discover fork tools. Use `bun tools/hyper/prove-client.ts` to separate launcher inspection, mod processing and actual play. Missing comparison files are reported separately from measured mismatches. The live join and desktop checks currently always report red. They still need a way to verify real session evidence. Use disposable profiles for experiments.
+
+[Integration design](docs/MC_CLIENT_HYPER.md) describes the intended launcher experience. The original Horizon documentation follows and describes upstream features independently of fork compatibility.
+
+## Upstream Horizon
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/title-dark.png">

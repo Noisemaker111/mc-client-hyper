@@ -1,15 +1,17 @@
 # MC Client Hyper
 
-Open-source `LGPL-3.0-or-later` fork of `horizon-rust/horizon` integrating `modding-accelerator`'s shared `mmt-layer` and Cranelift AOT Java-mod execution directly inside Horizon's native Rust engine. Ships as a single drop-in `mcclient-hyper` runtime for existing CurseForge, Prism, Modrinth, and vanilla launchers (intercepting `javaw.exe` flags in place, never asking players to switch launchers).
+Open-source `LGPL-3.0-or-later` fork of `horizon-rust/horizon` integrating `modding-accelerator`'s shared `mmt-layer` and Cranelift AOT Java-mod execution directly inside Horizon's native Rust engine. The target is a single drop-in `mcclient-hyper` runtime for existing CurseForge, Prism, Modrinth, and vanilla launchers (intercepting `javaw.exe` flags in place, never asking players to switch launchers).
 
 Fork architecture and verified Horizon seams: [docs/MC_CLIENT_HYPER.md](docs/MC_CLIENT_HYPER.md). Upstream Horizon crate map: [docs/architecture.md](docs/architecture.md).
+
+The shared goal is a real join, craft and reconnect against the MC Hyper Rust server. Pin the version and MMT fingerprint. A successful pack scan only proves discovery. Check the push destination because upstream belongs to Horizon.
 
 ## Commands
 
 - Discover fork tools: `bun tools/hyper/list.ts`
 - Fast inner loop (`horizon-mmt*` crates only): `bun tools/hyper/sift.ts test` and `bun tools/hyper/sift.ts clippy`
-- Tier-0 bake cache + real `horizon-mod-package` validation: `bun tools/hyper/pack-bake-bucket.ts --tier 0`
-- Honest end-to-end parity status: `bun tools/hyper/prove-client.ts`
+- On Windows without MSVC, the parity report routes the bake and scoped Cargo checks through Compute. Check that the worker can read MMT before interpreting a failed bake.
+- Client parity gaps: `bun tools/hyper/prove-client.ts`
 - Fast fork pothole check: `repo-check --potholes .`
 
 ## Fork and MMT boundaries

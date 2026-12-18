@@ -112,6 +112,8 @@ function main() {
     if (sel.length > 0) pillars = sel;
   }
 
+  const local = loadLocal(outDir);
+  const missingOutputs = pillars.filter(p => local[p] === undefined);
   const results: Partial<Record<Pillar, PillarResult>> = {};
   {
     const goldenDir = path.join(ROOT, "fixtures", "golden", `tier${tier}`);
@@ -123,11 +125,11 @@ function main() {
     const wireT = JSON.parse(readFileSync(path.join(goldenDir, "wire-transcript.json"), "utf8"));
     const shimT = JSON.parse(readFileSync(path.join(goldenDir, "shim-transcript.json"), "utf8"));
     const golden: Golden = { blocks: facts.blocks ?? {}, items: facts.items ?? {}, wire: wireT.entries ?? [], shims: shimT.entries ?? [] };
-    Object.assign(results, comparePillars(golden, loadLocal(outDir), pillars));
+    Object.assign(results, comparePillars(golden, local, pillars.filter(p => local[p] !== undefined)));
   }
 
   const totalDivergences = Object.values(results).reduce((n, r) => n + (r?.divergences ?? 0), 0);
-  const ok = totalDivergences === 0;
+  const ok = missingOutputs.length === 0 && totalDivergences === 0;
   const elapsedMs = Math.round(performance.now() - started);
   const first: string[] = [];
   for (const p of pillars) { for (const d of results[p]?.first ?? []) if (first.length < 8) first.push(`${p}: ${d}`); }
@@ -135,12 +137,12 @@ function main() {
   for (const p of pillars) if (results[p]) summary[p] = { expected: results[p]!.expected, divergences: results[p]!.divergences };
 
   mkdirSync(path.join(ROOT, ".tmp"), { recursive: true });
-  writeFileSync(path.join(ROOT, ".tmp", "oracle-diff.log"), JSON.stringify({ tier, ok, elapsedMs, outDir, pillars: results, first }, null, 2));
+  writeFileSync(path.join(ROOT, ".tmp", "oracle-diff.log"), JSON.stringify({ tier, ok, missingOutputs, elapsedMs, outDir, pillars: results, first }, null, 2));
 
   if (jsonMode) {
-    console.log(JSON.stringify({ tier, ok, elapsedMs, totalDivergences, pillars: summary, first }));
+    console.log(JSON.stringify({ tier, ok, missingOutputs, elapsedMs, totalDivergences, pillars: summary, first }));
   } else {
-    console.log(`oracle-diff tier=${tier} [${ok ? "GREEN" : "RED"}] divergences=${totalDivergences} ${elapsedMs}ms (full: .tmp/oracle-diff.log)`);
+    console.log(`oracle-diff tier=${tier} [${ok ? "GREEN" : "RED"}] missingOutputs=${missingOutputs.join(",") || "none"} divergences=${totalDivergences} ${elapsedMs}ms (full: .tmp/oracle-diff.log)`);
     for (const p of pillars) { const r = results[p]; if (r) console.log(`  ${p.padEnd(9)} expected=${r.expected} divergences=${r.divergences}`); }
     for (const d of first) console.log(`  ! ${d.length > 110 ? d.slice(0, 107) + "..." : d}`);
   }

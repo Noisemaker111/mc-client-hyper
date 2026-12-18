@@ -58,6 +58,11 @@ export function cargoCommand(mode: string, crates: string[]): string[] {
     : ["cargo", mode, ...flags, "--message-format=json"];
 }
 
+// The Windows xwin linker alone cannot compile native C dependencies.
+export function needsCompute(): boolean {
+  return process.platform === "win32" && !process.env.CC && !Bun.which("cl.exe") && !!Bun.which("compute");
+}
+
 function truncate(s: string, n: number): string {
   return s.length <= n ? s : s.slice(0, n - 1) + "…";
 }
@@ -122,7 +127,7 @@ function main(): void {
   }
 
   const cmd = cargoCommand(mode, crates);
-  const r = run(cmd, ROOT);
+  const r = run(needsCompute() ? ["compute", ...cmd] : cmd, ROOT);
   const elapsedMs = Math.round(performance.now() - started);
   const logPath = join(ROOT, ".tmp", `hyper-sift-${mode}.log`);
   writeFileSync(logPath, r.stdout + "\n--- STDERR ---\n" + r.stderr);
@@ -144,6 +149,10 @@ function main(): void {
     } catch {}
   }
   const ok = r.exitCode === 0;
+  if (!ok && !errors.length) {
+    const reason = r.stderr.match(/failed to find tool [^\r\n]+|^error: .+$/m)?.[0];
+    errors.push({ code: "BUILD", file: logPath, message: truncate(reason ?? "Cargo exited without a structured diagnostic", 160) });
+  }
   if (json) {
     emitSummary({ ok, mode, crates, elapsedMs, totalErrors: errors.length, errors: errors.slice(0, 8), logPath });
   } else if (ok) {

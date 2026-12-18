@@ -17,6 +17,7 @@
  * interactive proof exists — a headless CPU boot never turns them GREEN.
  */
 
+import { needsCompute } from "./sift.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -199,7 +200,7 @@ function main(): void {
   const test = parseToolJson(testRun.out);
   const testOk = testRun.exitCode === 0 && test?.ok === true;
 
-  const bucketRun = run(["bun", "tools/hyper/pack-bake-bucket.ts", "--tier", "0", "--json"]);
+  const bucketRun = run([...(needsCompute() ? ["compute"] : []), "bun", "tools/hyper/pack-bake-bucket.ts", "--tier", "0", "--json"]);
   const bucket = parseToolJson(bucketRun.out) as Record<string, any> | null;
   const bucketPass = bucketRun.exitCode === 0 && bucket?.pass === true;
   const hops = bucket?.hmod?.mmt_route_hops;
@@ -241,7 +242,7 @@ function main(): void {
     pillar: "1. sift layers+tests + mmt-layer 1.7.10->26.3 routing",
     status: layersOk && testOk && routingOk ? "GREEN" : "RED",
     detail:
-      `layers=${layersOk ? "ok" : `FAIL(exit=${layersRun.exitCode}${Array.isArray(layers?.steps) ? `: ${(layers.steps as { step: string; ok: boolean }[]).filter((s) => !s.ok).map((s) => s.step).join(",") || "?"}` : ""}; see .tmp/hyper-sift-layers.log)`} tests=${testOk ? "ok" : `FAIL(errors=${test?.totalErrors ?? "?"},exit=${testRun.exitCode}; build-env failures carry 0 parsed errors — see .tmp/hyper-sift-test.log tail)`} ` +
+      `layers=${layersOk ? "ok" : `FAIL(exit=${layersRun.exitCode}${Array.isArray(layers?.steps) ? `: ${(layers.steps as { step: string; ok: boolean }[]).filter((s) => !s.ok).map((s) => s.step).join(",") || "?"}` : ""}; see .tmp/hyper-sift-layers.log)`} tests=${testOk ? "ok" : `FAIL(errors=${test?.totalErrors ?? "?"},exit=${testRun.exitCode}; see .tmp/hyper-sift-test.log)`} ` +
       `routing=${routingOk ? `ok hops=${hops}->${targetMc}` : `unproven (tier0 pass=${bucketPass}, hops=${hops ?? "?"}, target=${targetMc ?? "?"})`}`,
   });
 
@@ -249,9 +250,7 @@ function main(): void {
   pillars.push({
     pillar: "2. pack-bake tier0 + oracle-diff tier1 (ATM10 Tier-1 golden)",
     status: bucketPass && oracleOk ? "GREEN" : "RED",
-    detail: oracleOk
-      ? `tier0 pass; oracle-diff tier1 divergences=0`
-      : `tier0=${bucketPass ? "pass" : "FAIL"}; oracle-diff tier1 divergences=${divergences} (no matching local Tier-1 outputs under .tmp/horizon-mmt-out; exact first diffs in .tmp/oracle-diff.log)`,
+    detail: `tier0=${bucketPass ? "pass" : "FAIL"}; tier1 missing outputs=${Array.isArray(oracle?.missingOutputs) ? oracle.missingOutputs.join(",") || "none" : "unknown"}; measured divergences=${divergences} (see .tmp/oracle-diff.log)`,
   });
 
   // Pillar 3: engine ContentMod seam + host install + off-PC build/inspect/boot.
