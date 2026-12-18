@@ -113,10 +113,8 @@ function main() {
   }
 
   const results: Partial<Record<Pillar, PillarResult>> = {};
-  if (tier === 2) {
-    for (const p of pillars) results[p] = { expected: 0, divergences: 1, first: [`tier-2: no golden fixture under fixtures/golden/tier2/`] };
-  } else {
-    const goldenDir = path.join(ROOT, "fixtures", "golden", "tier1");
+  {
+    const goldenDir = path.join(ROOT, "fixtures", "golden", `tier${tier}`);
     const facts = JSON.parse(readFileSync(path.join(goldenDir, "facts.json"), "utf8"));
     const wireT = JSON.parse(readFileSync(path.join(goldenDir, "wire-transcript.json"), "utf8"));
     const shimT = JSON.parse(readFileSync(path.join(goldenDir, "shim-transcript.json"), "utf8"));
