@@ -4,6 +4,7 @@
 //! into a content-addressed cache, and validates every staged `horizon-mod.toml` through
 //! Horizon's own `horizon_mod_package::Manifest::parse` parser.
 
+mod emit_oracle;
 mod launcher_shim;
 
 use std::collections::BTreeSet;
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         "mmt-info" => run_mmt_info(json_mode),
         "bake-pack" => run_bake_pack(&args[2..], json_mode),
         "emit-hmod" => run_emit_hmod(&args[2..], json_mode),
+        "emit-oracle" => emit_oracle::run(&args[2..], json_mode),
         "dropin-inspect" => run_dropin_launcher_shim(&args[2..], json_mode),
         other => {
             eprintln!("unknown subcommand '{other}'. Run `mcclient-hyper --help`.");
@@ -280,7 +282,8 @@ fn print_help() {
          Subcommands:\n  \
            mmt-info [--json]                                                   Inspect live upstream modding-accelerator layer\n  \
            bake-pack --pack <dir> --cache <dir> --mc <v> --loader <l> [--json] Read-only pack asset bake + AOT plan\n  \
-           emit-hmod --pack <dir> --cache <dir> --out <dir> --name <n> --mc <v> --loader <l> [--json]\n                                                                       Stage & validate Horizon api 0.2 .hmod via horizon-mod-package"
+           emit-hmod --pack <dir> --cache <dir> --out <dir> --name <n> --mc <v> --loader <l> [--json]\n                                                                       Stage & validate Horizon api 0.2 .hmod via horizon-mod-package\n  \
+           emit-oracle --jars <dir> --out <dir> [--mc <v>] [--json]            Read-only per-jar oracle emission (registry/models/wire/shims)"
     );
 }
 
