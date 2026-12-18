@@ -159,6 +159,12 @@ def run(work, game, ctl, binary, pack, *display, removed=False):
                     if "minecraft:diamond" not in inv or "minecraft:oak_planks" not in inv:
                         raise RuntimeError("Fabric did not accept result")
                     print("FABRIC_RECIPE=1", flush=True)
+                    from sugar import sugar
+                    sugar(query)
+                    command("data get entity HorizonProbe Inventory")
+                    result = expect("HorizonProbe has the following entity data")
+                    if not all(token in result for token in ("count: 6", "minecraft:sugar", "count: 2", "minecraft:glass_bottle")):
+                        raise RuntimeError("Fabric rejected sugar inventory")
             query("quit")
             if client.wait(timeout=20):
                 raise RuntimeError("Game failed on shutdown")

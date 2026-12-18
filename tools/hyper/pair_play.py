@@ -152,6 +152,9 @@ def play(work, game, ctl, binary, pack, *display):
                 actual = query("inventory")["counts"]
                 if actual != expected_counts:
                     raise RuntimeError("Unexpected close inventory " + str(actual))
+                if mode == "recipe":
+                    from sugar import sugar
+                    sugar(query)
             if vanilla:
                 server.stdin.write("data get entity HorizonProbe Inventory\n"
                                    "execute if block 0 91 2 minecraft:oak_planks run say placement-confirmed\n")

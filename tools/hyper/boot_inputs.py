@@ -53,6 +53,11 @@ def fixture(pack):
             "key": {"P": {"item": "minecraft:oak_planks"}},
             "result": {"id": "minecraft:diamond", "count": 1},
         }))
+        jar.writestr("data/hyperprobe/recipe/bottles.json", json.dumps({
+            "type": "minecraft:crafting_shapeless",
+            "ingredients": [{"item": "minecraft:diamond"}, {"item": "minecraft:oak_planks"}],
+            "result": {"id": "minecraft:honey_bottle", "count": 2},
+        }))
         jar.writestr("assets/hyperprobe/lang/en_us.json", '{"hyperprobe.name":"Hyper probe"}')
 
 
