@@ -124,26 +124,74 @@ pub struct DirectedPacket {
     pub payload: Vec<u8>,
 }
 
-/// Encode a `minecraft:register`-style channel list: identifiers joined by
-/// a single NUL byte, no trailing separator (vanilla `register` payloads).
+/// NeoForge MinecraftRegisterPayload terminates every identifier, including the last.
 pub fn encode_channel_register(channels: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
-    for (i, c) in channels.iter().enumerate() {
-        if i > 0 {
-            out.push(0);
-        }
+    for c in channels {
         out.extend_from_slice(c.as_bytes());
+        out.push(0);
     }
     out
 }
 
+fn read_count(reader: &mut Reader<'_>) -> Result<usize, HandshakeError> {
+    let count = reader.varint().map_err(|e| HandshakeError::Codec(e.to_string()))?;
+    usize::try_from(count).ok().filter(|n| *n <= reader.remaining())
+        .ok_or_else(|| HandshakeError::Codec("invalid list size".into()))
+}
+
+fn common_register(channels: &[String]) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.varint(1);
+    writer.string("play");
+    writer.varint(i32::try_from(channels.len()).expect("bounded channel registry"));
+    for channel in channels {
+        writer.string(channel);
+    }
+    writer.data
+}
+
+fn common_channels(bytes: &[u8]) -> Result<Vec<String>, HandshakeError> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.varint().map_err(|e| HandshakeError::Codec(e.to_string()))?;
+    let protocol = reader.string(32767).map_err(|e| HandshakeError::Codec(e.to_string()))?;
+    if version != 1 || protocol != "play" {
+        return Err(HandshakeError::Codec("unsupported common registration".into()));
+    }
+    let count = read_count(&mut reader)?;
+    let mut channels = Vec::new();
+    for _ in 0..count {
+        let id = reader.string(32767).map_err(|e| HandshakeError::Codec(e.to_string()))?;
+        if !valid_channel_id(&id) {
+            return Err(HandshakeError::InvalidChannel { channel: id });
+        }
+        channels.push(id);
+    }
+    if reader.remaining() != 0 {
+        return Err(HandshakeError::Codec("trailing common registration bytes".into()));
+    }
+    Ok(channels)
+}
+
 /// Decode a channel-list payload; empty payload yields no channels.
 pub fn decode_channel_register(bytes: &[u8]) -> Result<Vec<String>, HandshakeError> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
+    // NeoForge parses each field separately as a ResourceLocation. Invalid
+    // fields are skipped without discarding valid neighbors.
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for field in bytes.split(|b| *b == 0).filter(|field| !field.is_empty()) {
+        let Ok(text) = std::str::from_utf8(field) else { continue };
+        let (namespace, path) = text.split_once(':').unwrap_or(("", text));
+        let namespace = if namespace.is_empty() { "minecraft" } else { namespace };
+        let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.');
+        if namespace.bytes().all(allowed) && path.bytes().all(|b| allowed(b) || b == b'/') {
+            let id = format!("{namespace}:{path}");
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
     }
-    let text = std::str::from_utf8(bytes).map_err(|e| HandshakeError::Codec(e.to_string()))?;
-    Ok(text.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
+    Ok(ids)
 }
 
 fn valid_channel_id(id: &str) -> bool {
@@ -163,6 +211,8 @@ pub struct ModdedHandshake {
     channels: BTreeMap<(String, Phase), ChannelRegistration>,
     /// Channels the peer announced on a `*:register` payload.
     peer_channels: Vec<String>,
+    adhoc: Vec<String>,
+    common_play: Vec<String>,
     login_queries: Vec<String>,
     /// Deterministic event log, encoded by [`Self::encode_transcript`].
     transcript: Vec<String>,
@@ -176,6 +226,8 @@ impl ModdedHandshake {
             phase: HandshakePhase::Init,
             channels: BTreeMap::new(),
             peer_channels: Vec::new(),
+            adhoc: Vec::new(),
+            common_play: Vec::new(),
             login_queries: Vec::new(),
             transcript: Vec::new(),
         }
@@ -292,8 +344,46 @@ impl ModdedHandshake {
         Ok(())
     }
 
-    /// A `c:register` / `minecraft:register` / `neoforge:register` payload
-    /// from the peer: a NUL-separated channel list.
+    /// Reply to the common networking exchange using the local, optional clientbound play set.
+    pub fn configuration_reply(&mut self, channel: &str, bytes: &[u8]) -> Result<Vec<u8>, HandshakeError> {
+        self.expect(HandshakePhase::Configuration)?;
+        if channel == "c:version" {
+            let mut reader = Reader::new(bytes);
+            let mut compatible = false;
+            for _ in 0..read_count(&mut reader)? {
+                compatible |= reader.varint().map_err(|e| HandshakeError::Codec(e.to_string()))? == 1;
+            }
+            if !compatible || reader.remaining() != 0 {
+                return Err(HandshakeError::Codec("incompatible common version".into()));
+            }
+            self.transcript.push("common-version 1".into());
+            return Ok(vec![1, 1]);
+        }
+        self.on_register_payload(channel, bytes)?;
+        let local: Vec<_> = self.channels().filter(|entry| channel != CHANNEL_REGISTER_C
+            || (entry.optional && entry.phase == Phase::Play && entry.flow != Flow::ToServer))
+            .map(|entry| entry.channel.clone()).collect();
+        Ok(if channel == CHANNEL_REGISTER_C {
+            common_register(&local)
+        } else {
+            encode_channel_register(&local)
+        })
+    }
+
+    fn refresh_peer_channels(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.peer_channels = self.adhoc.iter().chain(&self.common_play)
+            .filter(|id| seen.insert(*id)).cloned().collect();
+    }
+
+    pub fn unregister_adhoc(&mut self, bytes: &[u8]) -> Result<(), HandshakeError> {
+        let removed: std::collections::HashSet<_> = decode_channel_register(bytes)?.into_iter().collect();
+        self.adhoc.retain(|id| !removed.contains(id));
+        self.refresh_peer_channels();
+        Ok(())
+    }
+
+    /// Decode the format selected by the channel before committing any peer state.
     pub fn on_register_payload(&mut self, list_channel: &str, bytes: &[u8]) -> Result<Vec<String>, HandshakeError> {
         self.expect(HandshakePhase::Configuration)?;
         if !matches!(
@@ -304,8 +394,20 @@ impl ModdedHandshake {
                 channel: list_channel.to_string(),
             });
         }
-        let channels = decode_channel_register(bytes)?;
-        self.peer_channels.extend(channels.iter().cloned());
+        let channels = if list_channel == CHANNEL_REGISTER_C {
+            common_channels(bytes)?
+        } else {
+            decode_channel_register(bytes)?
+        };
+        // NetworkRegistry replaces common channels per protocol, independently of ad hoc registrations.
+        if list_channel == CHANNEL_REGISTER_C {
+            self.common_play.clone_from(&channels);
+        } else {
+            self.adhoc.extend(channels.iter().cloned());
+            let mut seen = std::collections::HashSet::new();
+            self.adhoc.retain(|id| seen.insert(id.clone()));
+        }
+        self.refresh_peer_channels();
         self.transcript
             .push(format!("register-payload {list_channel} {}", channels.join(",")));
         Ok(channels)
@@ -432,7 +534,7 @@ mod tests {
         h.begin_login().unwrap();
         h.on_login_custom_query("neoforge:register").unwrap();
         h.begin_configuration().unwrap();
-        let list = encode_channel_register(&["demo_mod:teleport".to_string(), "c:register".to_string()]);
+        let list = common_register(&["demo_mod:teleport".to_string(), "c:register".to_string()]);
         h.on_register_payload(CHANNEL_REGISTER_C, &list).unwrap();
         let manifest = h.manifest().unwrap();
         let mut neg = Negotiation::new(manifest);
@@ -441,6 +543,27 @@ mod tests {
         let peer = h.manifest().unwrap();
         h.negotiate(&mut neg, Control::Offer(peer)).unwrap();
         h.finish_configuration(&mut neg).unwrap();
+    }
+
+    #[test]
+    fn common_replacement_preserves_independent_adhoc_channels() {
+        let mut h = ModdedHandshake::new(ModLoader::NeoForge121, ServerVersion::V1_21_1);
+        h.begin_login().unwrap();
+        h.begin_configuration().unwrap();
+        for _ in 0..2 {
+            h.configuration_reply(CHANNEL_REGISTER_MINECRAFT, b"a:one\0a:two\0").unwrap();
+        }
+        h.configuration_reply(CHANNEL_REGISTER_C, &common_register(&["a:two".into(), "a:three".into()])).unwrap();
+        assert_eq!(h.peer_channels(), ["a:one", "a:two", "a:three"]);
+        h.unregister_adhoc(b"a:two\0").unwrap();
+        assert_eq!(h.peer_channels(), ["a:one", "a:two", "a:three"]);
+        h.configuration_reply(CHANNEL_REGISTER_C, &common_register(&["a:four".into()])).unwrap();
+        assert_eq!(encode_channel_register(h.peer_channels()), b"a:one\0a:four\0");
+        for invalid in [&[1, 2][..], &[1, 1, 0], &[2, 1]] {
+            let before = h.clone();
+            assert!(h.configuration_reply("c:version", invalid).is_err());
+            assert_eq!(before, h);
+        }
     }
 
     #[test]
