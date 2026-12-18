@@ -12362,7 +12362,7 @@ pub(crate) fn run_with(
     // Only the caches: before the start's own marks in options.txt, so the player's first
     // launch still is one.
     if options.prepare_caches {
-        let cache_dir = std::env::current_dir()?.join(".horizon-cache");
+        let cache_dir = crate::derived_cache(&std::env::current_dir()?);
         horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
         Behaviours::set_cache_dir(cache_dir);
         let settings = Settings::load(&Game::options_path());
@@ -12402,7 +12402,7 @@ pub(crate) fn run_with(
     activity::client_started(&options);
     // Snapshots of derived tables live in the game folder, never beside the
     // shared resources.
-    let cache_dir = std::env::current_dir()?.join(".horizon-cache");
+    let cache_dir = crate::derived_cache(&std::env::current_dir()?);
     horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
     horizon_client::hud::decode_cache::set_cache_dir(&cache_dir);
     Behaviours::set_cache_dir(cache_dir);

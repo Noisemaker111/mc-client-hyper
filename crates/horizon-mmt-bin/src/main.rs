@@ -34,6 +34,7 @@ fn main() {
     // failure here (e.g. a missing live mmt-layer checkout) must never
     // stop Horizon from opening: warn and continue vanilla.
     let inst = &inspection.instance;
+    horizon_game::set_derived_cache(cwd.join(&inspection.cache_root).join("engine"));
     match horizon_mmt_host::prepare_and_install_session(
         &inst.game_dir,
         &inspection.cache_root,

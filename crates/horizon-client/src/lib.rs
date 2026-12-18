@@ -8,6 +8,19 @@ pub use horizon_client_lib::*;
 #[doc(hidden)]
 pub mod entry;
 
+/// Optional launcher-owned location for derived data, set before startup.
+static DERIVED_CACHE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Redirect generated caches when the game directory must stay read-only.
+pub fn set_derived_cache(path: std::path::PathBuf) {
+    assert!(path.is_absolute());
+    DERIVED_CACHE.set(path).expect("cache already configured");
+}
+
+pub(crate) fn derived_cache(game: &std::path::Path) -> std::path::PathBuf {
+    DERIVED_CACHE.get().cloned().unwrap_or_else(|| game.join(".horizon-cache"))
+}
+
 // The game's allocator lives in the library, not the executable: the prebuilt game (arismoko/horizon#589) is this crate as a
 // dylib, and the allocator must be the one its code and the mods' executable share. The Windows and macOS archives
 // build with `system-allocator`: their loaders bind each library to std's own allocator, which everything then
