@@ -33,8 +33,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ids = version.ids().unwrap().item;
     let path = std::env::args_os().nth(1).ok_or("expected stock vectors")?;
     let mut cases = 0;
+    let mut menus = 0;
     for row in std::fs::read_to_string(path)?.lines() {
         let fields = row.split_ascii_whitespace().collect::<Vec<_>>();
+        if let ["content", window, index, item, source, moved] = fields.as_slice() {
+            let index: usize = index.parse()?;
+            let item: i32 = item.parse()?;
+            for (state, encoded) in [(127, source), (128, moved)] {
+                let (id, body) = session
+                    .clientbound(0x13, bytes(encoded))?
+                    .ok_or("content dropped")?;
+                let play::Clientbound::ContainerSetContent(p) =
+                    play::Clientbound::decode(id, &body)?
+                else {
+                    return Err("wrong full inventory packet".into());
+                };
+                assert_eq!(
+                    (p.container, p.state, p.items.len()),
+                    (window.parse()?, state, 46)
+                );
+                assert!(
+                    p.items
+                        .iter()
+                        .enumerate()
+                        .all(|(i, s)| i == index || s.is_none())
+                );
+                let (stack, empty) = if state == 127 {
+                    (&p.items[index], &p.carried)
+                } else {
+                    (&p.carried, &p.items[index])
+                };
+                assert!(empty.is_none());
+                let stack = stack.as_ref().ok_or("missing full inventory item")?;
+                assert_eq!((ids.down(stack.item), stack.count), (Some(item), 1));
+            }
+            menus += 1;
+            continue;
+        }
         let ["slot", window, index, item, source, cleared] = fields.as_slice() else {
             continue;
         };
@@ -74,7 +109,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         cases += 1;
     }
-    assert!(cases > 0);
+    assert!(cases > 0 && menus > 0);
+    println!("{menus} full inventory transfers passed through Horizon");
     println!("{cases} stock slot updates and clears passed through Horizon");
     Ok(())
 }
