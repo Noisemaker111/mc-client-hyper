@@ -5,6 +5,7 @@
 
 pub mod atlas;
 pub mod cache;
+pub mod dynamic_models;
 pub mod model;
 pub mod per_jar;
 pub mod recipes;

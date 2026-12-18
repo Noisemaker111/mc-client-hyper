@@ -4,6 +4,8 @@
 //! Intentionally depends on zero GPU/windowing crates (`wgpu`, `winit`) so local
 //! builds stay sub-second; Wave 2 binds `RenderFramePlan` into Horizon's GPU sink.
 
+pub mod ber_entity;
+
 use serde::{Deserialize, Serialize};
 
 /// Mirrors `horizon_mod_render::render::RenderNeeds`: declares what optional

@@ -3,7 +3,9 @@
 //! subsystems (`Level`, `KeyMapping`, `Screen`/`GuiGraphics`, `CustomPacketPayload`,
 //! and `horizon-mmt-render`).
 
+pub mod gui_shims;
 pub mod host_abi;
+pub mod lifecycle_shims;
 pub mod shim_resolver;
 
 pub use host_abi::{
