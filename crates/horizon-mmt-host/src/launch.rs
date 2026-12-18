@@ -168,7 +168,7 @@ pub fn translated_horizon_args(instance: &DetectedInstance) -> Vec<String> {
         instance.game_dir.display().to_string(),
     ];
     if let Some(username) = &instance.username {
-        out.push("--username".to_string());
+        out.push("--name".to_string());
         out.push(username.clone());
     }
     out
@@ -417,7 +417,7 @@ mod tests {
         let joined = inspection.horizon_args.join(" ");
         assert!(!joined.contains("secret-session-token"));
         assert!(joined.contains("--game-dir"));
-        assert!(joined.contains("--username"));
+        assert!(joined.contains("--name Jon"));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,0 +1,183 @@
+"""Desktop client, Rust host, Rust restart and independent stock reopen."""
+import base64
+import json
+import math
+from pathlib import Path
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import zipfile
+
+from boot_inputs import download
+
+
+def play(work, game, ctl, binary, pack, *display):
+    host = work / "host"
+    world = host / "stock"
+    sha = "59353fb40c36d304f2035d51e7d6e6baa98dc05c"
+    jar = download(f"https://piston-data.mojang.com/v1/objects/{sha}/server.jar",
+                   game / "stock-1.21.1.jar", sha)
+    libraries = world / "libraries"
+    libraries.mkdir()
+    with zipfile.ZipFile(jar) as bundle:
+        (libraries / "server-mojang.jar").write_bytes(bundle.read("META-INF/versions/1.21.1/server-1.21.1.jar"))
+    (world / "eula.txt").write_text("eula=true\n")
+    (work / "player/options.txt").write_text("onboardAccessibility:false\nrenderDistance:4\n")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    address = f"127.0.0.1:{port}"
+    (world / "server.properties").write_text(
+        f"server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nlevel-seed=4242\n"
+        "view-distance=4\nsimulation-distance=4\nspawn-protection=0\nlevel-name=world\n"
+        "enforce-secure-profile=false\n")
+    modes = ["craft", "rejoin", "rollback"]
+    if os.environ.get("RECIPE_PROBE") == "1":
+        modes[2:2] = ["recipe", "removed"]
+    original = world
+    for mode in modes:
+        world = original
+        if mode in ("recipe", "removed"):
+            world = host / mode
+            shutil.copytree(original, world)
+            if mode == "recipe":
+                (world / "mods").mkdir(exist_ok=True)
+                shutil.copyfile(Path(pack) / "mods/hyperprobe.jar", world / "mods/hyperprobe.jar")
+        print("PHASE=" + mode, flush=True)
+        control = work / (mode + ".sock")
+        server_log = work / (mode + ".log")
+        vanilla = mode == "rollback"
+        command = (["java", "-Xmx2G", "-jar", str(jar), "nogui"] if vanilla else
+                   [str(host / "mchyper-server"), "--serve", "--pack", ".", "--vanilla",
+                    "--multiplayer", "--bind", address] + (["--save-world"] if mode == "craft" else []))
+        with server_log.open("w") as stream:
+            server = subprocess.Popen(command, cwd=world, stdin=subprocess.PIPE,
+                                      stdout=stream, stderr=subprocess.STDOUT, text=True)
+        client = None
+
+        def wait_for(test, seconds=90):
+            end = time.monotonic() + seconds
+            while server.poll() is None and time.monotonic() < end:
+                if client and client.poll() is not None:
+                    break
+                if test():
+                    return
+                time.sleep(.25)
+            raise RuntimeError(f"{mode} timed out or exited: " + server_log.read_text()[-1200:])
+
+        def query(*args):
+            reply = subprocess.run([ctl, "--socket", str(control), *args], capture_output=True,
+                                   text=True, timeout=65)
+            if reply.returncode:
+                raise RuntimeError(f"{args}: {reply.stdout} {reply.stderr}")
+            return json.loads(reply.stdout)
+
+        try:
+            wait_for(lambda: ("Done (" if vanilla else "listening on") in server_log.read_text())
+            with (work / "boot.log").open("a") as log:
+                client = subprocess.Popen([*display, binary, "--player-dir", str(work / "player"),
+                    "--resources", str(work / "resources"), "--game-dir", pack, "--offscreen",
+                    "--width", "640", "--height", "360", "--control-socket", str(control),
+                    "--server", address, "--name", "HorizonProbe"], stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=True)
+            wait_for(control.exists)
+            query("wait-ready", "45")
+            print("CONTROL_READY=1", flush=True)
+            position = query("state")["player"]["position"]
+            print("POSITION=" + json.dumps(position), flush=True)
+            if mode == "craft":
+                if math.dist(position, [.5, 90, .5]) > .05:
+                    raise RuntimeError("Unexpected starting position")
+                query("goto", "1.5", "90", "0.5", "--near", "0.3", "--timeout", "15")
+                query("wait", "12")
+                moved = query("state")["player"]["position"]
+                print("MOVED=" + json.dumps(moved), flush=True)
+                if math.dist(moved, [1.5, 90, .5]) > .5 or math.dist(moved, position) < .5:
+                    raise RuntimeError("Walk failed")
+            elif math.dist(moved, position) > .05:
+                raise RuntimeError("Position diverged after restart")
+            counts = query("inventory")["counts"]
+            print("counts", counts, flush=True)
+            if mode == "craft":
+                if counts != {"minecraft:oak_log": 1}:
+                    raise RuntimeError("Invalid initial inventory")
+                print("RUST_INVENTORY=1", flush=True)
+                query("open-inventory")
+                for slot in ("0", "100", "200", "0"):
+                    print("click", slot, query("click-slot", slot), flush=True)
+                    query("wait", "4")
+                    print("counts", query("inventory")["counts"], flush=True)
+                query("close")
+                query("wait", "5")
+                if query("inventory")["counts"] != {"minecraft:oak_planks": 4}:
+                    raise RuntimeError("Crafting diverged")
+                print("RUST_CRAFT=1", flush=True)
+                print(query("place", "0", "91", "2", "--item", "oak_planks"), flush=True)
+                query("wait", "5")
+                frame = work / "placement.png"
+                query("screenshot", str(frame))
+                wait_for(lambda: frame.exists() and frame.stat().st_size > 1000)
+                print("FRAME=" + base64.b64encode(frame.read_bytes()).decode(), flush=True)
+                query("chat", "/save-all")
+                query("wait-for", "chat", "saved chunks=1 blocks=1", "--timeout", "15")
+            block = query("block", "0", "91", "2")
+            print("BLOCK=" + json.dumps(block), flush=True)
+            if (not block["loaded"] or block["block"] != "minecraft:oak_planks"
+                    or query("inventory")["counts"] != {"minecraft:oak_planks": 3}):
+                raise RuntimeError("Block or inventory mismatch at " + mode)
+            if mode in ("recipe", "removed"):
+                query("open-inventory")
+                for action in [("0",), ("100", "right"), ("103", "right"), ("0",)]:
+                    query("click-slot", *action)
+                    query("wait", "5")
+                slots = {s["slot"]: s for s in query("screen")["slots"]}
+                print("GRID=" + json.dumps([slots[i] for i in (100, 103, 200)]), flush=True)
+                for i in (100, 103):
+                    if slots[i]["item"] != "minecraft:oak_planks" or slots[i]["count"] != 1:
+                        raise RuntimeError("Diagonal ingredients missing")
+                expected = "minecraft:diamond" if mode == "recipe" else None
+                if slots[200]["item"] != expected:
+                    raise RuntimeError("Unexpected recipe output")
+                if mode == "recipe":
+                    query("click-slot", "200")
+                    query("wait", "5")
+                    query("click-slot", "1")
+                query("close")
+                query("wait", "6")
+                expected_counts = ({"minecraft:oak_planks": 1, "minecraft:diamond": 1}
+                                   if mode == "recipe" else {"minecraft:oak_planks": 3})
+                actual = query("inventory")["counts"]
+                if actual != expected_counts:
+                    raise RuntimeError("Unexpected close inventory " + str(actual))
+            if vanilla:
+                server.stdin.write("data get entity HorizonProbe Inventory\n"
+                                   "execute if block 0 91 2 minecraft:oak_planks run say placement-confirmed\n")
+                server.stdin.flush()
+                wait_for(lambda: "[Server] placement-confirmed" in server_log.read_text())
+                inv = next(line for line in server_log.read_text().splitlines() if "following entity data" in line)
+                print(inv, flush=True)
+                if not all(token in inv for token in ("Slot: 0b", "minecraft:oak_planks", "count: 3")):
+                    raise RuntimeError("Stock rejected inventory")
+            query("quit")
+            if client.wait(timeout=25):
+                raise RuntimeError("Horizon exit failed")
+            print({"craft":"RUST_PLACE=1", "rejoin":"RUST_REJOIN=1", "rollback":"ROLLBACK=1",
+                   "recipe":"MOD_RECIPE=1", "removed":"MOD_REMOVED=1"}[mode], flush=True)
+        finally:
+            if client and client.poll() is None:
+                os.killpg(client.pid, 15)
+                client.wait(timeout=20)
+            if server.poll() is None:
+                if vanilla:
+                    server.stdin.write("stop\n")
+                    server.stdin.flush()
+                else:
+                    server.terminate()
+                server.wait(timeout=45)
+
+
+if __name__ == "__main__":
+    play(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])

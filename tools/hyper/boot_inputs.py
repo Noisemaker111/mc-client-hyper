@@ -39,9 +39,20 @@ def inputs(root):
 
 
 def fixture(pack):
+    (pack / "options.txt").write_text("onboardAccessibility:false\nrenderDistance:4\n")
+    (pack / "command_history.txt").write_text("/help\n")
     with zipfile.ZipFile(pack / "mods/hyperprobe.jar", "w") as jar:
         jar.writestr("META-INF/neoforge.mods.toml", 'modLoader="lowcodefml"\nloaderVersion="[1,)"\nlicense="MIT"\n'
                      '[[mods]]\nmodId="hyperprobe"\nversion="1.0"\ndisplayName="Hyper probe"\n')
+        jar.writestr("fabric.mod.json", json.dumps({
+            "schemaVersion": 1, "id": "hyperprobe", "version": "1.0.0", "name": "Hyper probe",
+            "environment": "*", "depends": {"minecraft": "1.21.1"},
+        }))
+        jar.writestr("data/hyperprobe/recipe/diagonal.json", json.dumps({
+            "type": "minecraft:crafting_shaped", "pattern": ["P ", " P"],
+            "key": {"P": {"item": "minecraft:oak_planks"}},
+            "result": {"id": "minecraft:diamond", "count": 1},
+        }))
         jar.writestr("assets/hyperprobe/lang/en_us.json", '{"hyperprobe.name":"Hyper probe"}')
 
 

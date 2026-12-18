@@ -1,6 +1,7 @@
 # Sourced by the disposable Compute proof, with WORK, PACK, BIN and CTL set.
 GAME="$HOME/.cache/mc-client-hyper/boot-inputs"
 export HORIZON_HOME="$HH" HORIZON_HYPER_CACHE="$CACHE"
+if [ "$PAIR" = 1 ]; then source tools/hyper/build-pair.sh; fi
 java -version
 javac -version
 python3 tools/hyper/boot_inputs.py inputs "$GAME" &&
@@ -21,7 +22,18 @@ if [ "$ready" = 0 ]; then
       apt-cache policy xvfb xauth mesa-vulkan-drivers | head -24
     fi
   fi
-  if [ "$STOCK_PLAY" = 1 ]; then
+  if [ "$PAIR" = 1 ]; then
+    python3 tools/hyper/pair_play.py "$WORK" "$GAME" "$CTL" "$BIN" "$PACK" "${display[@]}"
+  elif [ "$STOCK_PLAY" = 1 ]; then
+    if [ "$FABRIC_REFERENCE" = 1 ]; then
+      # 0.16.7's ASM cannot read Java 25 JDK classes during resource-loader mixins.
+      jre=zulu21.54.201-ca-jre21.0.13.1-linux_x64
+      curl -fsSL --retry 2 "https://cdn.azul.com/zulu/bin/$jre.tar.gz" -o "$WORK/java.tar.gz" &&
+        echo "f38eaca721b30cf779c745999b8320aa4ac5660c261a6b87bd7b953d1b59f63b  $WORK/java.tar.gz" | sha256sum -c - &&
+        tar -xzf "$WORK/java.tar.gz" -C "$WORK" || exit 1
+      export PATH="$WORK/$jre/bin:$PATH"
+      java -version
+    fi
     python3 tools/hyper/stock_play.py "$WORK" "$GAME" "$CTL" "$BIN" "$PACK" "${display[@]}"
   else
   timeout 90 "${display[@]}" "$BIN" --player-dir "$WORK/player" --name HorizonProbe --resources "$WORK/resources" --game-dir "$PACK" --offscreen --control --control-socket "$WORK/game.sock" >"$WORK/boot.log" 2>&1 &

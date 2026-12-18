@@ -2,8 +2,9 @@
 /**
  * Honest executable parity proof for MC Client Hyper (Horizon + MMT fork).
  *
- * Usage: bun tools/hyper/prove-client.ts [--json] [--rung3]
+ * Usage: bun tools/hyper/prove-client.ts [--json] [--rung3 | --fabric]
  *   default   local pillars only (sift layers+test, tier-0 bucket, tier-1 oracle-diff)
+ *   --fabric  run the full game against Fabric 0.16.7 with and without a content recipe
  *   --rung3   also run the off-PC Rung-3 proof (`compute --need cpu --file -`,
  *             shared CARGO_TARGET_DIR=$HOME/.cache/mc-client-hyper/cargo-target):
  *             build `mcclient-hyper-game` + `horizon-ctl`, `--inspect-launch --json`
@@ -34,17 +35,20 @@ export interface PillarResult {
 export interface ProveArgs {
   json: boolean;
   rung3: boolean;
+  fabric: boolean;
 }
 
 export function parseProveArgs(args: string[]): ProveArgs {
   let json = false;
   let rung3 = false;
+  let fabric = false;
   for (const a of args) {
     if (a === "--json") json = true;
+    else if (a === "--fabric") fabric = true;
     else if (a === "--rung3") rung3 = true;
-    else throw new Error(`unknown argument '${a}' (usage: prove-client.ts [--json] [--rung3])`);
+    else throw new Error(`unknown argument '${a}' (usage: prove-client.ts [--json] [--rung3 | --fabric])`);
   }
-  return { json, rung3 };
+  return { json, rung3: rung3 || fabric, fabric };
 }
 
 function trunc(s: string, n: number): string {
@@ -151,10 +155,17 @@ export function buildRung3Script(): string {
 export function parseRung3Markers(text: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of text.split(/\r?\n/)) {
-    const m = line.trim().match(/^(CONTROL_READY|PREPARE_EXIT|BUILD_EXIT|BIN_BUILT|CTL_BUILT|INSPECT_EXIT|INSPECT_ASSERTS|READONLY_OK|BOOT_EXIT|BOOT_READONLY_OK|RUNG3_DONE)=(.*)$/);
+    const m = line.trim().match(/^(FABRIC_RECIPE|FABRIC_REMOVED|STOCK_CRAFT|STOCK_PLACE|CONTROL_READY|PREPARE_EXIT|BUILD_EXIT|BIN_BUILT|CTL_BUILT|INSPECT_EXIT|INSPECT_ASSERTS|READONLY_OK|BOOT_EXIT|BOOT_READONLY_OK|RUNG3_DONE)=(.*)$/);
     if (m) out[m[1]!] = m[2]!.trim();
   }
   return out;
+}
+
+export function fabricPassed(m: Record<string, string>): boolean {
+  return m.FABRIC_RECIPE === "1" && m.FABRIC_REMOVED === "1"
+    && m.STOCK_CRAFT === "1" && m.STOCK_PLACE === "1"
+    && m.BOOT_EXIT === "0" && m.BOOT_READONLY_OK === "1"
+    && m.RUNG3_DONE === "1" && !m.RUNG3_ERROR;
 }
 
 function seamPresent(rel: string, needle: string): boolean {
@@ -221,7 +232,7 @@ function main(): void {
   let bootSessionSkippedZip = false;
   let bootResourcesMissing = false;
   if (args.rung3) {
-    const script = buildRung3Script();
+    const script = (args.fabric ? "export FABRIC_REFERENCE=1 STOCK_PLAY=1\n" : "") + buildRung3Script();
     const remote = run(["compute", "--need", "cpu", "--file", "-"], script);
     const combined = remote.out + "\n--- STDERR ---\n" + remote.err;
     writeFileSync(join(ROOT, ".tmp", "hyper-prove-rung3.log"), combined);
@@ -229,7 +240,7 @@ function main(): void {
     bootLogHasSession = /mcclient-hyper: \[/.test(combined) && !/MMT session preparation skipped/.test(combined);
     bootSessionSkippedZip = combined.includes("MMT session preparation skipped") && combined.includes("invalid Zip archive");
     bootResourcesMissing = combined.includes("horizon-resources.json");
-    if (remote.exitCode !== 0 && !rung3Markers.RUNG3_DONE) {
+    if (remote.exitCode !== 0) {
       rung3Markers.RUNG3_ERROR = `compute exit=${remote.exitCode} (see .tmp/hyper-prove-rung3.log)`;
     }
   }
@@ -264,7 +275,7 @@ function main(): void {
       status: "RED",
       detail: `not verified this run (seams in source: contentmod=${contentModSeam} host=${hostSeam}; source != boot proof) — rerun with --rung3 for off-PC build+inspect+boot`,
     });
-  } else if (rung3Markers?.RUNG3_ERROR && !rung3Markers.RUNG3_DONE) {
+  } else if (rung3Markers?.RUNG3_ERROR) {
     pillars.push({
       pillar: "3. ContentMod + horizon-mmt-host seam + mcclient-hyper-game boot/inspect",
       status: "RED",
@@ -286,11 +297,14 @@ function main(): void {
     });
   }
 
-  // Pillar 4: protocol hook exists, but only a real live join can turn this GREEN.
+  const joined = args.fabric && protocolSeam && hostSeam && pillars[2]?.status === "GREEN"
+    && fabricPassed(rung3Markers ?? {});
   pillars.push({
-    pillar: "4. horizon-protocol ModdedPayloadHook + live modded server join",
-    status: "RED",
-    detail: `hook seam present=${protocolSeam} + host-registered=${hostSeam}, but NO real modded NeoForge/Fabric server join has succeeded — stays RED until one does`,
+    pillar: "4. Live Fabric server join and content recipe",
+    status: joined ? "GREEN" : "RED",
+    detail: joined
+      ? "1.21.1 Fabric 0.16.7 gave a diamond only with the recipe installed. Custom payload behavior remains untested."
+      : "Needs a fresh --fabric run with successful crafting, placement, recipe removal and unchanged instance.",
   });
 
   // Pillar 5: needs a real GPU + interactive session; headless CPU boot cannot pass.

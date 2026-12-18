@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+mod launcher;
+
 use std::path::PathBuf;
 
 /// The game identity marker for launcher imports, retained by `main`.
@@ -28,6 +30,16 @@ fn main() {
     if args.iter().any(|a| a == "--inspect-launch") {
         print_inspection(&inspection, args.iter().any(|a| a == "--json"));
         return;
+    }
+
+    if horizon_mmt_host::launch::looks_like_launcher_invocation(&args) {
+        match launcher::run(&inspection, &args) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("mcclient-hyper: launcher handoff failed: {error}");
+                std::process::exit(2);
+            }
+        }
     }
 
     // Best-effort MMT session preparation into the managed cache. A
