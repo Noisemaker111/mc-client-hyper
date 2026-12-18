@@ -606,7 +606,7 @@ pub fn write_oracle_outputs(mods: &[PerJarContentMod], out_dir: &Path) -> Result
     Ok(())
 }
 
-fn normalize_id(id: &str) -> String {
+pub(crate) fn normalize_id(id: &str) -> String {
     if id.contains(':') {
         id.to_string()
     } else {
@@ -640,7 +640,7 @@ fn collect_ingredient_strings(value: &Value, out: &mut Vec<String>) {
 
 /// Canonical vanilla model parents, synthesised only when no mounted jar
 /// provides them. Geometry mirrors vanilla's own templates.
-const VANILLA_PARENT_MODELS: &[(&str, &str)] = &[
+pub(crate) const VANILLA_PARENT_MODELS: &[(&str, &str)] = &[
     ("minecraft:block/block", "{}"),
     (
         "minecraft:block/cube_all",

@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use horizon_assets::zip::Zip;
 use horizon_mmt::{MmtSnapshot, client_cache_key, sha256};
 use serde::{Deserialize, Serialize};
 
@@ -167,6 +168,10 @@ fn scan_pack_read_only(pack_dir: &Path) -> Result<PackScan, String> {
     }
 
     let mut hasher = sha256::Sha256::new();
+    // Older caches hashed jar files but never read the resources inside them.
+    hasher.update(b"pack-jar-resources-v1");
+    let mut raw_models = BTreeMap::new();
+    let mut recipes = BTreeMap::new();
     let mut mod_jar_count = 0usize;
 
     // Hash mod jars deterministically (sorted by filename).
@@ -183,13 +188,28 @@ fn scan_pack_read_only(pack_dir: &Path) -> Result<PackScan, String> {
             let bytes = fs::read(&jar).map_err(|e| format!("read {}: {e}", jar.display()))?;
             hasher.update(&bytes);
             hasher.update(b"\0");
+            let Ok(zip) = Zip::from_bytes(bytes) else {
+                eprintln!("Ignoring unreadable resource archive {}", jar.display());
+                continue;
+            };
+            for entry in zip.names().filter(|entry| entry.ends_with(".json")) {
+                if let Some(id) = entry.strip_prefix("assets/").and_then(rel_to_model_id) {
+                    let bytes = zip.read_limited(entry, 16 << 20).map_err(|e| format!("{name} {entry}: {e}"))?;
+                    if let Ok(model) = serde_json::from_slice(&bytes) {
+                        raw_models.insert(id, model);
+                    }
+                } else if let Some(id) = entry.strip_prefix("data/").and_then(recipe_id) {
+                    let bytes = zip.read_limited(entry, 16 << 20).map_err(|e| format!("{name} {entry}: {e}"))?;
+                    if let Some(recipe) = recipe_entry(&id, &bytes) {
+                        recipes.insert(id, recipe);
+                    }
+                }
+            }
         }
     }
 
     // Load loose model JSON files under assets/<ns>/models/*.json if present.
-    let mut raw_models: BTreeMap<String, RawModelJson> = BTreeMap::new();
     let mut sprites: Vec<SpriteSpec> = Vec::new();
-    let mut recipes: Vec<BakedRecipeEntry> = Vec::new();
 
     let assets_dir = pack_dir.join("assets");
     if assets_dir.is_dir() {
@@ -211,15 +231,6 @@ fn scan_pack_read_only(pack_dir: &Path) -> Result<PackScan, String> {
             if let Some(model_id) = rel_to_model_id(&rel)
                 && let Ok(parsed) = serde_json::from_slice::<RawModelJson>(&bytes)
             {
-                for tex in parsed.textures.values() {
-                    if !tex.starts_with('#') {
-                        sprites.push(SpriteSpec {
-                            id: tex.clone(),
-                            width: 16,
-                            height: 16,
-                        });
-                    }
-                }
                 raw_models.insert(model_id, parsed);
             }
         }
@@ -243,26 +254,25 @@ fn scan_pack_read_only(pack_dir: &Path) -> Result<PackScan, String> {
             hasher.update(&bytes);
             hasher.update(b"\0");
 
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                let output = val
-                    .get("result")
-                    .and_then(|r| r.get("id").or_else(|| r.get("item")))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                if let Some(output_item) = output {
-                    let recipe_type = val
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    recipes.push(BakedRecipeEntry {
-                        id: rel.trim_end_matches(".json").to_string(),
-                        recipe_type,
-                        output_item,
-                        inputs: Vec::new(),
-                    });
-                }
+            if let Some(id) = recipe_id(&rel)
+                && let Some(recipe) = recipe_entry(&id, &bytes)
+            {
+                recipes.insert(id, recipe);
             }
+        }
+    }
+
+    for (id, json) in crate::per_jar::VANILLA_PARENT_MODELS {
+        raw_models.entry((*id).to_string()).or_insert_with(|| {
+            serde_json::from_str(json).expect("built-in vanilla parent parses")
+        });
+    }
+    for raw in raw_models.values_mut() {
+        if let Some(parent) = &mut raw.parent {
+            *parent = crate::per_jar::normalize_id(parent);
+        }
+        for tex in raw.textures.values().filter(|t| !t.starts_with('#')) {
+            sprites.push(SpriteSpec { id: tex.clone(), width: 16, height: 16 });
         }
     }
 
@@ -270,7 +280,50 @@ fn scan_pack_read_only(pack_dir: &Path) -> Result<PackScan, String> {
     sprites.sort_by(|a, b| a.id.cmp(&b.id));
     sprites.dedup_by(|a, b| a.id == b.id);
 
-    Ok((hasher.finalize_hex(), mod_jar_count, raw_models, sprites, recipes))
+    Ok((hasher.finalize_hex(), mod_jar_count, raw_models, sprites, recipes.into_values().collect()))
+}
+
+fn recipe_id(rel: &str) -> Option<String> {
+    let mut parts = rel.splitn(3, '/');
+    let namespace = parts.next()?;
+    if !matches!(parts.next()?, "recipe" | "recipes") { return None; }
+    Some(format!("{namespace}:{}", parts.next()?.strip_suffix(".json")?))
+}
+
+fn recipe_entry(id: &str, bytes: &[u8]) -> Option<BakedRecipeEntry> {
+    use serde_json::Value;
+    fn collect(value: &Value, inputs: &mut Vec<String>) {
+        match value {
+            Value::String(s) => inputs.push(s.clone()),
+            Value::Array(values) => {
+                for v in values { collect(v, inputs); }
+            }
+            Value::Object(map) => {
+                if let Some(item) = map.get("item").and_then(Value::as_str) {
+                    inputs.push(item.to_string());
+                } else if let Some(tag) = map.get("tag").and_then(Value::as_str) {
+                    inputs.push(format!("#{tag}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let result = value.get("result")?;
+    let output = result.as_str().or_else(|| result.get("id").or_else(|| result.get("item"))?.as_str())?;
+    let mut inputs = Vec::new();
+    if let Some(key) = value.get("key").and_then(Value::as_object) {
+        for ingredient in key.values() { collect(ingredient, &mut inputs); }
+    }
+    for field in ["ingredients", "ingredient", "base", "addition", "template"] {
+        if let Some(ingredient) = value.get(field) { collect(ingredient, &mut inputs); }
+    }
+    Some(BakedRecipeEntry {
+        id: id.to_owned(),
+        recipe_type: value.get("type")?.as_str()?.to_owned(),
+        output_item: output.to_owned(),
+        inputs,
+    })
 }
 
 fn rel_to_model_id(rel: &str) -> Option<String> {
@@ -304,6 +357,49 @@ fn collect_files(dir: &Path, ext: &str) -> Result<Vec<PathBuf>, String> {
 mod tests {
     use super::*;
     use horizon_mmt::{MmtRoot, RuntimeSide, load_client_layer};
+
+    #[test]
+    fn jar_only_pack_bakes_parent_geometry_and_invalidates_on_removal() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("jar-bake-{}", std::process::id()));
+        let pack = base.join("pack");
+        let mods = pack.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let path = mods.join("probe.jar");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for (entry, value) in [
+            ("assets/probe/models/block/panel.json",
+             r#"{"parent":"block/cube_all","textures":{"all":"probe:block/tile"}}"#),
+            ("data/probe/recipe/nested/panel.json",
+             r#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"probe:tile"}],"result":{"id":"probe:panel"}}"#),
+            ("data/probe/advancement/ignored.json",
+             r#"{"type":"unrelated","result":{"id":"probe:panel"}}"#),
+        ] {
+            writer.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(value.as_bytes()).unwrap();
+        }
+        drop(writer.finish().unwrap());
+        let snap = load_client_layer(None).unwrap();
+        let cache = PackAssetCache::new(base.join("cache"));
+        let bake = || cache.load_or_bake_pack(&snap, &pack, "1.21.1", "neoforge").unwrap();
+        let cold = bake();
+        let model = cold.bundle.models.iter().find(|m| m.id == "probe:block/panel").unwrap();
+        assert_eq!(model.quads.len(), 6);
+        assert!(model.quads.iter().all(|q| q.texture_id == "probe:block/tile"));
+        let found = cold.bundle.recipes.find_by_output("probe:panel");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "probe:nested/panel");
+        assert_eq!(found[0].inputs, ["probe:tile"]);
+        let warm = bake();
+        assert!(warm.stats.cache_hit);
+        assert_eq!(warm.bundle, cold.bundle);
+        fs::remove_file(path).unwrap();
+        let removed = bake();
+        assert_ne!(removed.bundle.cache_key, cold.bundle.cache_key);
+        assert!(removed.bundle.recipes.is_empty());
+        assert!(removed.bundle.models.iter().all(|m| m.id != "probe:block/panel"));
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn cold_bake_then_warm_hit_then_invalidation_on_mmt_update() {
