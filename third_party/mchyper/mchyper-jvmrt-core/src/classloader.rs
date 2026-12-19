@@ -264,6 +264,9 @@ pub struct BootstrapMethod {
 /// One parsed `.class` file plus its computed layout/dispatch data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedClass {
+    /// Class-level attributes retain their original constant-pool indices.
+    pub(crate) visible_annotations: Vec<u8>,
+    pub(crate) visible_type_annotations: Vec<u8>,
     pub(crate) module_providers: Vec<(String, String)>,
     annotation_defaults: BTreeMap<String, AnnVal>,
     /// Internal name (e.g. `mod/FastMachine`).
@@ -576,6 +579,10 @@ pub const SHIM_CLASS_ENUMERATION: ClassId = ClassId(1041);
 pub const SHIM_CLASS_RESOURCE_URL: ClassId = ClassId(1042);
 /// Application and platform class loader handles.
 pub const SHIM_CLASS_CLASS_LOADER: ClassId = ClassId(1040);
+/// Bridge for jdk/internal/reflect/ConstantPool.
+pub const SHIM_CLASS_CONSTANT_POOL: ClassId = ClassId(1044);
+/// Bridge for java/lang/invoke/VarHandle.
+pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -757,7 +764,7 @@ fn method_param_count(descriptor: &str) -> Result<usize, ClassLoadError> {
 
 /// Parameter type substrings of a method descriptor (e.g. `I`, `J`,
 /// `Ljava/lang/String;`), for bit-decoding trampoline arguments.
-fn descriptor_param_types(descriptor: &str) -> Result<Vec<String>, ClassLoadError> {
+pub(crate) fn descriptor_param_types(descriptor: &str) -> Result<Vec<String>, ClassLoadError> {
     let bytes = descriptor.as_bytes();
     if bytes.first() != Some(&b'(') {
         return Err(invalid(format!("bad method descriptor: {descriptor}")));
@@ -1088,6 +1095,8 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         });
     }
     let mut bootstrap_methods: Vec<BootstrapMethod> = Vec::new();
+    let mut visible_annotations = Vec::new();
+    let mut visible_type_annotations = Vec::new();
     let mut mod_annotation_id: Option<String> = None;
     let mut module_providers = Vec::new();
     let class_attr_count = cur.u16()?;
@@ -1131,11 +1140,11 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
                     arguments,
                 });
             }
-        } else if attr_name == "RuntimeVisibleAnnotations"
-            && mod_annotation_id.is_none()
-            && let Some(id) = parse_mod_annotation_id(payload, &cp)
-        {
-            mod_annotation_id = Some(id);
+        } else if attr_name == "RuntimeVisibleAnnotations" {
+            visible_annotations = payload.to_vec();
+            mod_annotation_id = parse_mod_annotation_id(payload, &cp);
+        } else if attr_name == "RuntimeVisibleTypeAnnotations" {
+            visible_type_annotations = payload.to_vec();
         }
     }
     let mut instance_field_slots = BTreeMap::new();
@@ -1156,6 +1165,8 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         }
     }
     Ok(LoadedClass {
+        visible_annotations,
+        visible_type_annotations,
         module_providers,
         annotation_defaults,
         name,
@@ -1307,6 +1318,7 @@ struct LayoutEntry {
 
 /// Lazy resolver for an external static field (e.g. `Direction.NORTH`).
 pub type StaticFieldShimFn = Arc<dyn Fn(&mut McRuntime) -> JValue + Send + Sync>;
+type ContextFieldShimFn = Arc<dyn Fn(&mut ModClassLoader, &mut McRuntime) -> JValue + Send + Sync>;
 
 /// Owned, re-entrancy-safe native callable returned by
 /// [`NativeMethodExecutor::prepare_method`] so `&mut NativeMethodExecutor`
@@ -1672,8 +1684,9 @@ pub struct ModClassLoader {
     /// (e.g. an enum instantiating anonymous subclasses during `<clinit>`)
     /// succeeds immediately instead of reporting a superclass cycle.
     in_clinit_body: BTreeSet<String>,
+    pub(crate) field_handles: BTreeMap<ObjHandle, crate::mod_shims::field_handles::FieldHandle>,
     lambdas: BTreeMap<ObjHandle, CapturedLambda>,
-    static_field_shims: BTreeMap<(String, String, String), StaticFieldShimFn>,
+    static_field_shims: BTreeMap<(String, String, String), ContextFieldShimFn>,
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
     class_objects: BTreeMap<ObjHandle, String>,
     annotation_values: BTreeMap<ObjHandle, BTreeMap<String, AnnVal>>,
@@ -1944,7 +1957,17 @@ impl ModClassLoader {
         owner: &str,
         name: &str,
         descriptor: &str,
-        factory: Arc<dyn Fn(&mut McRuntime) -> JValue + Send + Sync>,
+        factory: StaticFieldShimFn,
+    ) {
+        self.register_context_field(owner, name, descriptor, Arc::new(move |_, rt| factory(rt)));
+    }
+
+    pub(crate) fn register_context_field(
+        &mut self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        factory: ContextFieldShimFn,
     ) {
         self.static_field_shims.insert(
             (owner.to_owned(), name.to_owned(), descriptor.to_owned()),
@@ -1965,7 +1988,7 @@ impl ModClassLoader {
             return Some(value);
         }
         if let Some(factory) = self.static_field_shims.get(&key).cloned() {
-            let value = factory(rt);
+            let value = factory(self, rt);
             self.resolved_static_fields.insert(key, value);
             return Some(value);
         }
@@ -1978,7 +2001,7 @@ impl ModClassLoader {
             .find(|(key_owner, key_name, _)| key_owner == owner && key_name == name)
             .cloned()?;
         let factory = self.static_field_shims.get(&matched_key)?.clone();
-        let value = factory(rt);
+        let value = factory(self, rt);
         self.resolved_static_fields.insert(key, value);
         Some(value)
     }
@@ -2134,6 +2157,8 @@ impl ModClassLoader {
             SHIM_CLASS_ENUMERATION => "java/util/Enumeration",
             SHIM_CLASS_RESOURCE_URL => "java/net/URL",
             SHIM_CLASS_CLASS_LOADER => "java/lang/ClassLoader",
+            SHIM_CLASS_CONSTANT_POOL => "jdk/internal/reflect/ConstantPool",
+            SHIM_CLASS_FIELD_HANDLE => "java/lang/invoke/VarHandle",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
@@ -2330,7 +2355,7 @@ impl ModClassLoader {
 
     /// `instanceof` name check: loaded-class hierarchy (superclass
     /// chain + interfaces) or the well-known/shim heap class mapping.
-    fn is_instance_of_name(
+    pub(crate) fn is_instance_of_name(
         &self,
         handle: ObjHandle,
         target: &str,
@@ -2629,7 +2654,7 @@ impl ModClassLoader {
                     .get(defining_class)
                     .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
                 let text = cp_utf8(&class.const_pool, string_index)?;
-                Ok(i64::from(rt.heap.alloc_string(text).0))
+                Ok(i64::from(rt.heap.intern_string(text, None).0))
             }
             other => Err(invalid(format!(
                 "const_string index {cp_idx} is not a String constant: {other:?}"
@@ -3784,6 +3809,8 @@ impl ModClassLoader {
             SHIM_CLASS_ENUMERATION => &["java/util/Enumeration"],
             SHIM_CLASS_RESOURCE_URL => &["java/net/URL"],
             SHIM_CLASS_CLASS_LOADER => &["java/lang/ClassLoader"],
+            SHIM_CLASS_CONSTANT_POOL => &["jdk/internal/reflect/ConstantPool"],
+            SHIM_CLASS_FIELD_HANDLE => &["java/lang/invoke/VarHandle"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[
@@ -4207,6 +4234,26 @@ impl ModClassLoader {
         frame_class: Option<&str>,
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
+        // MethodHandles.lookup is caller-sensitive. Use the actual invoking
+        // class instead of the generic reflection fallback's Object mirror.
+        if kind == InvokeKind::Static && owner == "java/lang/invoke/MethodHandles"
+            && name == "lookup" && descriptor == "()Ljava/lang/invoke/MethodHandles$Lookup;"
+            && let Some(caller) = frame_class
+            && self.ensure_class_loaded(owner)
+        {
+            self.ensure_for_access(owner, frame_class, rt)?;
+            let lookup = "java/lang/invoke/MethodHandles$Lookup";
+            let handle = self.new_instance(lookup, rt)?;
+            let class = self.class_object_for_name(caller, rt);
+            self.invoke_constructor(handle, lookup, "(Ljava/lang/Class;)V", &[class], rt)?;
+            return Ok(Some(JValue::Ref(handle)));
+        }
+        if owner == "java/lang/invoke/VarHandle" && kind == InvokeKind::Virtual
+            && let Some(JValue::Ref(handle)) = receiver
+            && let Some(field) = self.field_handles.get(&handle).cloned()
+        {
+            return field.invoke(self, rt, name, descriptor, &args);
+        }
         // JDK 21's caller-sensitive overload takes its defining loader
         // from the invoking frame, including when the target is absent.
         if kind == InvokeKind::Static && owner == "java/lang/Class" && name == "forName"
@@ -5869,7 +5916,7 @@ impl ModClassLoader {
             Some(CpEntry::Float(value)) => Ok(JValue::F64(f64::from(*value))),
             Some(CpEntry::String { string_index }) => {
                 let text = cp_utf8(cp, *string_index)?;
-                Ok(JValue::Ref(rt.heap.alloc_string(text)))
+                Ok(JValue::Ref(rt.heap.intern_string(text, None)))
             }
             Some(CpEntry::Class { name_index }) => {
                 let class_name = cp_utf8(cp, *name_index)?;

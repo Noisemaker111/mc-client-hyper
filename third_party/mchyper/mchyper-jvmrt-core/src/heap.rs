@@ -285,6 +285,7 @@ pub struct GcStats {
 pub struct ObjectHeap {
     slots: Vec<Option<HeapObject>>,
     freelist: Vec<usize>,
+    interned_strings: HashMap<String, ObjHandle>,
     live: usize,
 }
 
@@ -361,6 +362,17 @@ impl ObjectHeap {
             class_id,
             fields: vec![JValue::Null; field_count],
         })
+    }
+
+    /// Shared by ldc, native constant loads, reflection and String.intern.
+    /// Ordinary Java allocations retain distinct identities.
+    pub(crate) fn intern_string(&mut self, text: String, existing: Option<ObjHandle>) -> ObjHandle {
+        if let Some(handle) = self.interned_strings.get(&text) {
+            return *handle;
+        }
+        let handle = existing.unwrap_or_else(|| self.alloc_string(text.clone()));
+        self.interned_strings.insert(text, handle);
+        handle
     }
 
     /// Allocates a `java.lang.String` object.
@@ -629,6 +641,7 @@ impl ObjectHeap {
                 freed += 1;
             }
         }
+        self.interned_strings.retain(|_, h| marked.contains(&h.0));
         self.live -= freed;
         GcStats {
             freed,

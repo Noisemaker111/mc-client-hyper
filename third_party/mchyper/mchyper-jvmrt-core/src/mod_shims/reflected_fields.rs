@@ -108,15 +108,12 @@ const TYPE: usize = 2;
 const MODIFIERS: usize = 3;
 
 pub(super) fn mirror(
-    state: &Arc<Mutex<ShimState>>,
+    _state: &Arc<Mutex<ShimState>>,
     rt: &mut McRuntime,
     owner: ObjHandle,
     (field, ty): (FieldMeta, JValue),
 ) -> Result<JValue, ClassLoadError> {
-    let name = *lock(state)
-        .interned_strings
-        .entry(field.name.clone())
-        .or_insert_with(|| rt.heap.alloc_string(field.name));
+    let name = rt.heap.intern_string(field.name, None);
     let values = [
         JValue::Ref(owner),
         JValue::Ref(name),

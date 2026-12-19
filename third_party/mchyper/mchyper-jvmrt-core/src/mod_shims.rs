@@ -10,8 +10,11 @@
 mod block_properties;
 mod class_initialization;
 mod class_loading;
+mod constant_pool;
 mod data_component_type;
+mod deferred_helpers;
 mod directories;
+pub(crate) mod field_handles;
 mod java_logging;
 mod location_methods;
 mod mod_metadata;
@@ -72,8 +75,6 @@ struct ShimState {
     /// (`AbstractQueuedSynchronizer` / `ReentrantLock`) recognize the
     /// owning thread via reference identity (`current == exclusiveOwnerThread`).
     main_thread: Option<ObjHandle>,
-    /// Canonical `String.intern()` table (`str -> ObjHandle`).
-    interned_strings: HashMap<String, ObjHandle>,
     optionals: HashMap<i32, Option<JValue>>,
     locations: HashMap<i32, (String, String)>,
     block_positions: HashMap<i32, (i32, i32, i32)>,
@@ -4379,7 +4380,10 @@ fn register_default_mod_shims_with_state(
     block_properties::register(loader, &state, &mut count);
     class_initialization::register(loader, &state, &mut count);
     class_loading::register(loader, &state, &mut count);
+    constant_pool::register(loader, &state, &mut count);
     data_component_type::register(loader, &state, &mut count);
+    deferred_helpers::register(loader, &state, &mut count);
+    field_handles::register(loader, &state, &mut count);
     java_logging::register(loader, &state, &mut count);
     location_methods::register(loader, &state, &mut count);
     payload_type::register(loader, &state, &mut count);
@@ -8051,8 +8055,6 @@ fn register_default_mod_shims_with_state(
         ("getDeclaringClass0", "()Ljava/lang/Class;"),
         ("getSimpleBinaryName0", "()Ljava/lang/String;"),
         ("getGenericSignature0", "()Ljava/lang/String;"),
-        ("getRawAnnotations", "()[B"),
-        ("getRawTypeAnnotations", "()[B"),
     ] {
         reg(loader, &state, &mut count, "java/lang/Class", method, desc, |_, _, _| Ok(Some(JValue::Null)));
     }
@@ -8111,6 +8113,19 @@ fn register_default_mod_shims_with_state(
             .or_default()
             .insert("jdk_unsafe".to_owned(), JValue::Ref(handle));
         Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "objectFieldOffset0", "(Ljava/lang/reflect/Field;)J", |loader, _, rt, args| {
+        let field = recv_handle(&args[1..])?;
+        let (owner, name) = reflected_fields::identity(loader, rt, field)?;
+        let Some(meta) = loader.loaded_class(&owner).and_then(|c| c.fields.iter().find(|f| f.name == name)) else {
+            return Err(ClassLoadError::FieldNotFound(format!("{owner}.{name}")));
+        };
+        if meta.is_static {
+            return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
+        }
+        let slot = loader.field_slot(&owner, &name, &meta.descriptor)
+            .ok_or_else(|| ClassLoadError::FieldNotFound(format!("{owner}.{name}")))?;
+        Ok(Some(JValue::I64(slot as i64)))
     });
     reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "objectFieldOffset", "(Ljava/lang/Class;Ljava/lang/String;)J", |loader, _, rt, args| {
         let cls = args.get(1).and_then(|v| v.as_ref());
@@ -8288,13 +8303,12 @@ fn register_default_mod_shims_with_state(
         });
         Ok(Some(JValue::Ref(handle)))
     });
-    reg(loader, &state, &mut count, "java/lang/String", "intern", "()Ljava/lang/String;", |state, rt, args| {
+    reg(loader, &state, &mut count, "java/lang/String", "intern", "()Ljava/lang/String;", |_, rt, args| {
         let handle = recv_handle(args)?;
         let Some(text) = heap_string(rt, JValue::Ref(handle)) else {
             return Ok(Some(JValue::Ref(handle)));
         };
-        let mut st = lock(state);
-        let canonical = *st.interned_strings.entry(text).or_insert(handle);
+        let canonical = rt.heap.intern_string(text, Some(handle));
         Ok(Some(JValue::Ref(canonical)))
     });
     reg(loader, &state, &mut count, "java/lang/Thread", "isVirtual", "()Z", |_, _, _| {
@@ -8422,6 +8436,16 @@ fn register_default_mod_shims_with_state(
     });
     reg(loader, &state, &mut count, "jdk/internal/misc/CDS", "getRandomSeedForDumping", "()J", |_, _, _| {
         Ok(Some(JValue::I64(0)))
+    });
+    // HotSpot initializes Reference at VM startup. For a lazy JDK index,
+    // run its original initializer before the first shared-service read.
+    reg_ctx(loader, &state, &mut count, "jdk/internal/access/SharedSecrets", "getJavaLangRefAccess", "()Ljdk/internal/access/JavaLangRefAccess;", |loader, _, rt, _| {
+        loader.ensure_initialized("jdk/internal/access/SharedSecrets", rt)?;
+        loader.ensure_initialized("java/lang/ref/Reference", rt)?;
+        let access = loader.get_static("jdk/internal/access/SharedSecrets", "javaLangRefAccess")
+            .filter(|v| v.as_ref().is_some())
+            .ok_or_else(|| "Reference did not install JavaLangRefAccess".to_owned())?;
+        Ok(Some(access))
     });
     reg_ctx(loader, &state, &mut count, "java/lang/ref/Reference", "get0", "()Ljava/lang/Object;", |loader, _, rt, args| {
         let handle = recv_handle(args)?;
@@ -13388,12 +13412,8 @@ fn register_pack4_shims(
         ("java/lang/Character", "TYPE", "char"),
         ("java/lang/Void", "TYPE", "void"),
     ] {
-        let name_owned = name.to_owned();
-        loader.register_static_field_factory(owner, field, "Ljava/lang/Class;", Arc::new(move |rt| {
-            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 1);
-            let name_handle = rt.heap.alloc_string(name_owned.clone());
-            mirror_field(rt, handle, 0, JValue::Ref(name_handle));
-            JValue::Ref(handle)
+        loader.register_context_field(owner, field, "Ljava/lang/Class;", Arc::new(move |loader, rt| {
+            loader.class_object_for_name(name, rt)
         }));
     }
     {

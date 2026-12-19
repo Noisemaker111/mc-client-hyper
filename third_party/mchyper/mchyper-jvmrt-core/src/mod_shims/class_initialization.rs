@@ -4,7 +4,7 @@ use super::*;
 const UNSAFE: &str = "jdk/internal/misc/Unsafe";
 
 // A descriptor letter can also name an ordinary class. Prefer its bytecode.
-fn primitive(loader: &mut ModClassLoader, name: &str) -> bool {
+pub(super) fn primitive(loader: &mut ModClassLoader, name: &str) -> bool {
     match name {
         "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void" => {
             true
