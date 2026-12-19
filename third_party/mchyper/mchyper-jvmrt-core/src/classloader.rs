@@ -581,6 +581,8 @@ pub const SHIM_CLASS_RESOURCE_URL: ClassId = ClassId(1042);
 pub const SHIM_CLASS_CLASS_LOADER: ClassId = ClassId(1040);
 /// Bridge for jdk/internal/reflect/ConstantPool.
 pub const SHIM_CLASS_CONSTANT_POOL: ClassId = ClassId(1044);
+/// FML's per-thread loading context.
+pub const SHIM_CLASS_MOD_CONTEXT: ClassId = ClassId(1045);
 /// Bridge for java/lang/invoke/VarHandle.
 pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
 /// `BlockEntity` model / BakedModel handle.
@@ -2158,6 +2160,7 @@ impl ModClassLoader {
             SHIM_CLASS_RESOURCE_URL => "java/net/URL",
             SHIM_CLASS_CLASS_LOADER => "java/lang/ClassLoader",
             SHIM_CLASS_CONSTANT_POOL => "jdk/internal/reflect/ConstantPool",
+            SHIM_CLASS_MOD_CONTEXT => "net/neoforged/fml/ModLoadingContext",
             SHIM_CLASS_FIELD_HANDLE => "java/lang/invoke/VarHandle",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
@@ -3810,6 +3813,7 @@ impl ModClassLoader {
             SHIM_CLASS_RESOURCE_URL => &["java/net/URL"],
             SHIM_CLASS_CLASS_LOADER => &["java/lang/ClassLoader"],
             SHIM_CLASS_CONSTANT_POOL => &["jdk/internal/reflect/ConstantPool"],
+            SHIM_CLASS_MOD_CONTEXT => &["net/neoforged/fml/ModLoadingContext"],
             SHIM_CLASS_FIELD_HANDLE => &["java/lang/invoke/VarHandle"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],

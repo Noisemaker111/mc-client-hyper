@@ -220,10 +220,27 @@ pub(super) fn register(
             method,
             desc,
             move |loader, state, rt, _| {
-                let id = rt
-                    .active_mod_id
-                    .clone()
-                    .ok_or_else(|| "no active mod identity".to_owned())?;
+                // NeoForge ModLoadingContext outside a mod callback reads
+                // the game container from ModList. The namespace is a
+                // literal even when the container is unavailable.
+                let id = match rt.active_mod_id.clone() {
+                    Some(id) => id,
+                    None if method == "getActiveNamespace" => {
+                        return Ok(Some(JValue::Ref(
+                            rt.heap.intern_string("minecraft".into(), None),
+                        )));
+                    }
+                    None if loader.mod_versions.contains_key("minecraft") => "minecraft".to_owned(),
+                    None => {
+                        return Err(reflected_fields::exception(
+                            loader,
+                            state,
+                            rt,
+                            "java/lang/RuntimeException",
+                            "Where is minecraft???!",
+                        ));
+                    }
+                };
                 let mut st = lock(state);
                 let handle = container(loader, &mut st, rt, &id, None)?;
                 Ok(Some(if method == "getActiveContainer" {
@@ -304,6 +321,53 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
+    }
+
+    #[test]
+    fn loading_context_uses_the_installed_game_outside_mod_callbacks() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let context = loader
+            .invoke_static(
+                CONTEXT,
+                "get",
+                "()Lnet/neoforged/fml/ModLoadingContext;",
+                &[],
+                &mut rt,
+            )
+            .unwrap()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let namespace = get(&mut loader, &mut rt, context, "getActiveNamespace", STRING);
+        assert_eq!(rt.heap.java_string(namespace).unwrap(), "minecraft");
+        let desc = "()Lnet/neoforged/fml/ModContainer;";
+        let absent = loader.invoke_virtual(context, "getActiveContainer", desc, &[], &mut rt);
+        assert!(
+            matches!(absent, Err(ClassLoadError::JavaException { class, description, .. })
+            if class == "java/lang/RuntimeException" && description.ends_with("Where is minecraft???!"))
+        );
+        loader.install_mod_versions([
+            ("minecraft".into(), "1.21.1".into()),
+            ("other".into(), "2.3".into()),
+        ]);
+        let game = get(&mut loader, &mut rt, context, "getActiveContainer", desc);
+        assert_eq!(game, loader.mod_container_for("minecraft", &mut rt));
+        let info = get(&mut loader, &mut rt, game, "getModInfo", GET_INFO);
+        let version = get(&mut loader, &mut rt, info, "getVersion", GET_VERSION);
+        let text = get(&mut loader, &mut rt, version, "toString", STRING);
+        assert_eq!(rt.heap.java_string(text).unwrap(), "1.21.1");
+        rt.active_mod_id = Some("other".into());
+        let other = get(&mut loader, &mut rt, context, "getActiveContainer", desc);
+        assert_ne!(game, other);
+        let namespace = get(&mut loader, &mut rt, context, "getActiveNamespace", STRING);
+        assert_eq!(rt.heap.java_string(namespace).unwrap(), "other");
+        rt.active_mod_id = None;
+        assert_eq!(
+            game,
+            get(&mut loader, &mut rt, context, "getActiveContainer", desc)
+        );
     }
 
     #[test]

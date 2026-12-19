@@ -12482,7 +12482,7 @@ fn register_pack4_shims(
         if let Some(existing) = st.object_props.get(&0).and_then(|p| p.get("mod_loading_context")).copied() {
             return Ok(Some(existing));
         }
-        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_MOD_CONTEXT, 0);
         st.object_props.entry(0).or_default().insert("mod_loading_context".to_owned(), JValue::Ref(handle));
         st.object_props.entry(handle.0).or_default();
         Ok(Some(JValue::Ref(handle)))
