@@ -38,7 +38,7 @@ for (const run of runs) {
       assert.equal(p.success, !failure, log);
       if (failure) assert.match(log, failure);
       else {
-        assert(log.includes("matched " + (receipt.stockCalls + receipt.fixtureCalls) + " compiled calls"), log);
+        assert(log.includes("matched " + (receipt.stockCalls + receipt.fixtureCalls + (receipt.predicateCalls ?? 0)) + " compiled calls"), log);
         console.log(receipt.side, log.split(/\r?\n/).filter(s => /^(matched |compiled methods=)/.test(s)).join(", "));
       }
     }
@@ -49,6 +49,7 @@ for (const run of runs) {
     if (receipt.controls.includes("repeated comparison")) replay("repeated-comparison", jar, /state mismatch/);
     if (receipt.stockCalls) replay("wrong-receiver", jar, /state mismatch/);
     if (receipt.controls.includes("wrong stack")) replay("wrong-stack", jar, /first mismatch/);
+    if (receipt.controls.includes("wrong predicate")) replay("wrong-predicate", jar, /first mismatch/);
     const incomplete = pack("missing", files.filter(name => name !== "StateFixture$Provider.class"));
     replay("missing-provider", incomplete, /(?:ClassNotFound|MethodNotFound).*StateFixture\$Provider/);
     console.log("Rejected changed results, exception, state and missing provider");

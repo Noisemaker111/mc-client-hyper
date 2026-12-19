@@ -8993,60 +8993,20 @@ fn register_default_mod_shims_with_state(
                 }),
             );
         }
-        for name in [
-            "AIR",
-            "WHITE_CONCRETE",
-            "QUARTZ_BLOCK",
-            "COMPARATOR",
-            "ENCHANTED_BOOK",
-            "IRON_NUGGET",
-            "REPEATER",
-            "OBSIDIAN",
-            "OAK_PLANKS",
-            "PAPER",
-            "EMERALD",
-            "DIAMOND",
-            "COPPER_INGOT",
-            "COPPER_BLOCK",
-            "REDSTONE",
-            "REDSTONE_BLOCK",
-            "NETHERITE_UPGRADE_SMITHING_TEMPLATE",
-            "NETHERITE_INGOT",
-            "HOPPER",
-            "POINTED_DRIPSTONE",
-            "LAVA_BUCKET",
-            "CAULDRON",
-            "WATER_BUCKET",
-            "BUCKET",
-            "GLOWSTONE_DUST",
-            "GLOWSTONE",
-            "MELON_SLICE",
-            "MELON",
-            "QUARTZ",
-            "ICE",
-            "PACKED_ICE",
-            "BLUE_ICE",
-            "AMETHYST_SHARD",
-            "AMETHYST_BLOCK",
-            "ELYTRA",
-            "SHIELD",
-            "FISHING_ROD",
-            "FLINT_AND_STEEL",
-            "SHEARS",
-            "BRUSH",
-        ] {
+        // Stock public static final Item identities, checked by StackFixture.
+        // The table only supplies identity. Item-specific behavior is separate.
+        for name in include_str!("item_fields_1_21_1.txt").lines() {
             let captured = state.clone();
-            let name_owned = (*name).to_owned();
             loader.register_static_field_factory(
                 "net/minecraft/world/item/Items",
                 name,
                 "Lnet/minecraft/world/item/Item;",
                 Arc::new(move |rt| {
-                    if name_owned == "AIR" {
+                    if name == "AIR" {
                         return air_item(rt, &mut lock(&captured));
                     }
                     let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_ITEM, 0);
-                    lock(&captured).data_components.insert(handle.0, format!("item:{}", name_owned));
+                    lock(&captured).data_components.insert(handle.0, format!("item:{name}"));
                     JValue::Ref(handle)
                 }),
             );
@@ -15175,6 +15135,27 @@ mod tests {
             .invoke_static("demo/StreamProbe", "probeJoin", "()Ljava/lang/String;", &[], &mut rt)
             .expect("probe stream join");
         assert_eq!(str_value(&rt, joined), "a!,b!");
+    }
+
+    #[test]
+    fn stock_item_fields_are_distinct_and_stable() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let mut item = |name| loader.resolve_static_field_shim(
+            "net/minecraft/world/item/Items",
+            name,
+            "Lnet/minecraft/world/item/Item;",
+            &mut rt,
+        );
+        let mut identities = std::collections::HashSet::new();
+        for field in include_str!("item_fields_1_21_1.txt").lines() {
+            let value = item(field).unwrap();
+            assert!(identities.insert(value.as_ref().unwrap().0), "{field}");
+            assert_eq!(item(field), Some(value));
+        }
+        assert_ne!(item("BOOK"), item("ENCHANTED_BOOK"));
+        assert_eq!(item("UNDECLARED_ITEM"), None);
     }
 
     #[test]
