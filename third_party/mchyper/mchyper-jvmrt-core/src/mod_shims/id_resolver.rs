@@ -311,14 +311,24 @@ mod tests {
         let mut loader = ModClassLoader::new();
         register_default_mod_shims(&mut loader);
         loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(libs)));
-        let game = PlatformClassIndex::from_jars(vec![game]);
-        loader
-            .define_class_bytes(
-                &game
-                    .load_class_bytes("net/minecraft/util/ExtraCodecs$2")
-                    .unwrap(),
-            )
-            .unwrap();
+        let game = Arc::new(PlatformClassIndex::from_jars(vec![game]));
+        loader.set_enum_index(game.clone());
+        loader.set_declaration_index(game.clone());
+        for name in [
+            "net/minecraft/network/chat/Style",
+            "net/minecraft/network/chat/Style$1",
+            "net/minecraft/network/chat/TextColor",
+            "net/minecraft/util/ByIdMap",
+            "net/minecraft/util/ExtraCodecs$2",
+            "net/minecraft/util/FastColor$ARGB32",
+            "net/minecraft/util/StringRepresentable",
+            "net/minecraft/util/StringRepresentable$EnumCodec",
+            "net/minecraft/util/StringRepresentable$StringRepresentableCodec",
+        ] {
+            loader
+                .define_class_bytes(&game.load_class_bytes(name).unwrap())
+                .unwrap();
+        }
         loader
             .define_class_bytes(&fs::read(temp.join("IdCalls.class")).unwrap())
             .unwrap();

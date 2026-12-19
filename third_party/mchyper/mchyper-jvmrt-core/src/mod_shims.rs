@@ -101,6 +101,7 @@ struct ShimState {
     nbt_tags: HashMap<i32, NbtTag>,
     nbt_files: HashMap<String, JValue>,
     boxed: HashMap<i32, JValue>,
+    boolean_constants: [Option<JValue>; 2],
     sets: HashMap<i32, Vec<JValue>>,
     enums: HashMap<i32, (String, i32)>,
     directions: HashMap<i32, (String, i32, i32, i32, i32)>,
@@ -1035,6 +1036,17 @@ fn alloc_optional(
     JValue::Ref(handle)
 }
 
+// Both the no-loader native bridge and getstatic must see the same objects.
+fn boolean_constant(rt: &mut McRuntime, state: &mut ShimState, value: bool) -> JValue {
+    let slot = usize::from(value);
+    if let Some(existing) = state.boolean_constants[slot] {
+        return existing;
+    }
+    let boxed = alloc_boxed(rt, state, SHIM_CLASS_BOOLEAN, JValue::I32(i32::from(value)));
+    state.boolean_constants[slot] = Some(boxed);
+    boxed
+}
+
 fn alloc_boxed(
     rt: &mut McRuntime,
     state: &mut ShimState,
@@ -1074,6 +1086,25 @@ fn alloc_direction(rt: &mut McRuntime, state: &mut ShimState, name: &str) -> JVa
 
 fn direction_of(state: &ShimState, handle: ObjHandle) -> Option<(String, i32, i32, i32, i32)> {
     state.directions.get(&handle.0).cloned()
+}
+
+fn component_style(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    handle: ObjHandle,
+) -> Result<JValue, ClassLoadError> {
+    if rt.heap.class_id_of(handle) != Some(SHIM_CLASS_COMPONENT) {
+        return Err("expected a lightweight text component".to_owned().into());
+    }
+    let style = object_prop_get(&lock(state), handle, "style");
+    if !is_null_value(style) {
+        return Ok(style);
+    }
+    const STYLE: &str = "net/minecraft/network/chat/Style";
+    loader.ensure_initialized(STYLE, rt)?;
+    loader.get_static(STYLE, "EMPTY").filter(|v| !is_null_value(*v))
+        .ok_or_else(|| ClassLoadError::FieldNotFound(format!("{STYLE}.EMPTY")))
 }
 
 fn alloc_component(rt: &mut McRuntime, text: String, state: &mut ShimState) -> JValue {
@@ -4108,9 +4139,7 @@ fn register_default_mod_shims_with_state(
         Ok(Some(JValue::I32(i64_arg(args, 0)?.cmp(&i64_arg(args, 1)?) as i32)))
     });
     reg(loader, &state, &mut count, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", |state, rt, args| {
-        let mut st = lock(state);
-        let inner = JValue::I32(i32::from(i32_arg(args, 0)? != 0));
-        Ok(Some(alloc_boxed(rt, &mut st, SHIM_CLASS_BOOLEAN, inner)))
+        Ok(Some(boolean_constant(rt, &mut lock(state), i32_arg(args, 0)? != 0)))
     });
     reg(loader, &state, &mut count, "java/lang/Boolean", "booleanValue", "()Z", |state, rt, args| {
         let st = lock(state);
@@ -5842,6 +5871,26 @@ fn register_default_mod_shims_with_state(
             Ok(Some(JValue::Ref(handle)))
         });
     }
+
+    // The lightweight text receiver keeps its own style, but precedence,
+    // inheritance and empty-style identity belong to the game's Style.applyTo.
+    for owner in ["net/minecraft/network/chat/Component", "net/minecraft/network/chat/MutableComponent"] {
+        reg_ctx(loader, &state, &mut count, owner, "getStyle", "()Lnet/minecraft/network/chat/Style;", |loader, state, rt, args| {
+            component_style(loader, state, rt, recv_handle(args)?).map(Some)
+        });
+    }
+    reg_ctx(loader, &state, &mut count, "net/minecraft/network/chat/MutableComponent", "withStyle",
+        "(Lnet/minecraft/network/chat/Style;)Lnet/minecraft/network/chat/MutableComponent;", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let current = component_style(loader, state, rt, handle)?;
+            let overlay = args[1].as_ref().filter(|h| !h.is_null())
+                .ok_or_else(|| loader.implicit_exception("java/lang/NullPointerException", rt))?;
+            let merged = loader.invoke_virtual(overlay, "applyTo",
+                "(Lnet/minecraft/network/chat/Style;)Lnet/minecraft/network/chat/Style;", &[current], rt)?
+                .ok_or("Style.applyTo returned void".to_owned())?;
+            set_object_prop(&mut lock(state), handle, "style", merged);
+            Ok(Some(JValue::Ref(handle)))
+        });
 
     // ---- Shim Pack #2: BlockEntity ----
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "<init>", "()V", |state, _, args| {
@@ -8875,7 +8924,7 @@ fn register_default_mod_shims_with_state(
                 "Ljava/lang/Boolean;",
                 Arc::new(move |rt| {
                     let mut st = lock(&captured);
-                    alloc_boxed(rt, &mut st, SHIM_CLASS_BOOLEAN, JValue::I32(truth))
+                    boolean_constant(rt, &mut st, truth != 0)
                 }),
             );
         }
@@ -16180,6 +16229,24 @@ mod tests {
             )
             .expect("record equals diff");
         assert_eq!(equal_diff, Some(JValue::I32(0)));
+    }
+
+    #[test]
+    fn boolean_fields_and_boxing_share_identity_and_property_labels() {
+        let mut loader = ModClassLoader::new();
+        let (_, state) = register_default_mod_shims_with_state(&mut loader);
+        let mut rt = McRuntime::new();
+        const BOOL: &str = "java/lang/Boolean";
+        const DESC: &str = "Ljava/lang/Boolean;";
+        // Read TRUE first. Resolve FALSE after boxing to exercise both orders.
+        let yes = loader.resolve_static_field_shim(BOOL, "TRUE", DESC, &mut rt).unwrap();
+        for (n, field, text) in [(0, "FALSE", "false"), (1, "TRUE", "true")] {
+            let boxed = call_shim(&mut loader, &mut rt, BOOL, "valueOf",
+                "(Z)Ljava/lang/Boolean;", &[JValue::I32(n)]).unwrap();
+            assert_eq!(Some(boxed), loader.resolve_static_field_shim(BOOL, field, DESC, &mut rt));
+            assert_eq!(boxed == yes, n == 1);
+            assert_eq!(property_value_name(&rt, &lock(&state), boxed), text);
+        }
     }
 
     #[test]

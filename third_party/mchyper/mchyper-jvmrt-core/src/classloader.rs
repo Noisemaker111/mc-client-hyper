@@ -3406,13 +3406,16 @@ impl ModClassLoader {
             {
                 continue;
             }
-            if (candidate == "java/util/Enumeration" && class_id != Some(SHIM_CLASS_ENUMERATION))
+            if (candidate == "java/util/Map$Entry" && class_id != Some(SHIM_CLASS_MAP_ENTRY))
+                || (candidate == "java/util/Enumeration" && class_id != Some(SHIM_CLASS_ENUMERATION))
                 || (candidate == "java/net/URL" && class_id != Some(SHIM_CLASS_RESOURCE_URL))
                 || (candidate == "java/lang/ClassLoader" && class_id != Some(SHIM_CLASS_CLASS_LOADER))
             {
                 continue;
             }
-            if candidate == "java/util/stream/Stream" && class_id != Some(SHIM_CLASS_STREAM) {
+            if (candidate == "java/util/stream/Stream" && class_id != Some(SHIM_CLASS_STREAM))
+                || (candidate == "java/util/stream/IntStream" && class_id != Some(SHIM_CLASS_INT_STREAM))
+            {
                 continue;
             }
             if matches!(
@@ -3446,6 +3449,18 @@ impl ModClassLoader {
         args: &[JValue],
         rt: &mut McRuntime,
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        if self.use_platform_range(owner, name) {
+            return None;
+        }
+        // A full component stores Style in its Java fields. The text adapter
+        // is only for components constructed by the external factories.
+        if matches!(name, "getStyle" | "withStyle")
+            && matches!(owner, "net/minecraft/network/chat/Component" | "net/minecraft/network/chat/MutableComponent")
+            && args.first().and_then(|v| v.as_ref()).and_then(|h| rt.heap.class_id_of(h))
+                != Some(SHIM_CLASS_COMPONENT)
+        {
+            return None;
+        }
         // A lifted enum has its own name field. Only external Direction
         // constants need the binding, for both direct and interface calls.
         if owner == "net/minecraft/core/Direction"
@@ -3942,6 +3957,14 @@ impl ModClassLoader {
         Err(invalid(format!("unknown heap class id {}", class_id.0)))
     }
 
+    // Keep JDK ranges lazy and preserve their real spliterator, including
+    // splitting, characteristics, and the stream's single-use checks.
+    fn use_platform_range(&self, owner: &str, name: &str) -> bool {
+        owner == "java/util/stream/IntStream"
+            && matches!(name, "range" | "rangeClosed")
+            && self.platform_index.as_ref().is_some_and(|index| index.contains(owner))
+    }
+
     fn call_shim(
         &mut self,
         owner: &str,
@@ -3950,12 +3973,19 @@ impl ModClassLoader {
         args: &[JValue],
         rt: &mut McRuntime,
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        if self.use_platform_range(owner, name) {
+            return None;
+        }
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
         if let Some(shim) = self.context_shims.get(&key).cloned() {
             return Some(shim(self, rt, args));
         }
         if let Some(shim) = self.shims.get(&key).cloned() {
             return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
+        }
+        // Formatting, Style and function overloads have different semantics.
+        if owner == "net/minecraft/network/chat/MutableComponent" && name == "withStyle" {
+            return None;
         }
         // Descriptor-tolerant fallback when exactly one shim exists for
         // this `(owner, name)`: the API contract is identified by the
