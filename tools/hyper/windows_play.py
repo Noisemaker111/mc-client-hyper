@@ -72,7 +72,11 @@ def check_engine_content(work):
     """The pre-registration bake also succeeds on a vanilla fallback."""
     import re
     facts = json.loads((ROOT / "fixtures/golden/tier1/facts.json").read_text())
-    report, = (work / "cache").glob("**/engine/mod-content/*/registries.json")
+    reports = [p for p in (work / "cache").glob("**/engine/mod-content/*/registries.json")
+               if not p.parent.name.endswith("-tables")]
+    if len(reports) != 1:
+        raise RuntimeError(f"Expected one completed engine registry, found {len(reports)}")
+    report, = reports
     registry = json.loads(report.read_bytes())
     items = json.loads(report.with_name("items.json").read_bytes())
     tabs = json.loads(report.with_name("creative-inventory.json").read_bytes())["tabs"]
