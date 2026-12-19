@@ -15,6 +15,7 @@ from boot_inputs import download
 
 
 def play(work, game, ctl, binary, pack, *display):
+    gpu = os.environ.get("HYPER_GPU_PROOF") == "1"
     host = work / "host"
     world = host / "stock"
     sha = "59353fb40c36d304f2035d51e7d6e6baa98dc05c"
@@ -51,8 +52,8 @@ def play(work, game, ctl, binary, pack, *display):
         server_log = work / (mode + ".log")
         vanilla = mode == "rollback"
         command = (["java", "-Xmx2G", "-jar", str(jar), "nogui"] if vanilla else
-                   [str(host / "mchyper-server"), "--serve", "--pack", ".", "--vanilla",
-                    "--multiplayer", "--bind", address] + (["--save-world"] if mode == "craft" else []))
+                   [str(host / ("mchyper-server.exe" if os.name == "nt" else "mchyper-server")), "--serve", "--pack", ".", "--vanilla",
+                    "--multiplayer", "--aot-cache", str(work / "aot"), "--bind", address] + (["--save-world"] if mode == "craft" else []))
         with server_log.open("w") as stream:
             server = subprocess.Popen(command, cwd=world, stdin=subprocess.PIPE,
                                       stdout=stream, stderr=subprocess.STDOUT, text=True)
@@ -66,6 +67,8 @@ def play(work, game, ctl, binary, pack, *display):
                 if test():
                     return
                 time.sleep(.25)
+            if client and (work / "boot.log").is_file():
+                print((work / "boot.log").read_text(errors="replace")[-1200:], flush=True)
             raise RuntimeError(f"{mode} timed out or exited: " + server_log.read_text()[-1200:])
 
         def query(*args):
@@ -83,9 +86,15 @@ def play(work, game, ctl, binary, pack, *display):
                     "--width", "640", "--height", "360", "--control-socket", str(control),
                     "--server", address, "--name", "HorizonProbe"], stdout=log, stderr=subprocess.STDOUT,
                     start_new_session=True)
-            wait_for(control.exists)
+            wait_for(control.exists, 900 if gpu else 90)
             query("wait-ready", "45")
             print("CONTROL_READY=1", flush=True)
+            if gpu:
+                renderer = query("status")["renderer"]
+                print("RENDERER=" + json.dumps(renderer), flush=True)
+                if renderer["device_type"] not in ("integrated", "discrete"):
+                    raise RuntimeError("A physical graphics adapter is required")
+                (work / (mode + "-renderer.json")).write_text(json.dumps(renderer))
             position = query("state")["player"]["position"]
             print("POSITION=" + json.dumps(position), flush=True)
             if mode == "craft":
@@ -115,14 +124,21 @@ def play(work, game, ctl, binary, pack, *display):
                 if query("inventory")["counts"] != {"minecraft:oak_planks": 4}:
                     raise RuntimeError("Crafting diverged")
                 print("RUST_CRAFT=1", flush=True)
+                if gpu:
+                    query("screenshot", str(work / "before.png"))
                 print(query("place", "0", "91", "2", "--item", "oak_planks"), flush=True)
                 query("wait", "5")
                 frame = work / "placement.png"
                 query("screenshot", str(frame))
                 wait_for(lambda: frame.exists() and frame.stat().st_size > 1000)
-                print("FRAME=" + base64.b64encode(frame.read_bytes()).decode(), flush=True)
-                query("chat", "/save-all")
-                query("wait-for", "chat", "saved chunks=1 blocks=1", "--timeout", "15")
+                if not gpu:
+                    print("FRAME=" + base64.b64encode(frame.read_bytes()).decode(), flush=True)
+                print("PLACEMENT_STATE=", query("block", "0", "91", "2"), query("inventory")["counts"], flush=True)
+                print("SAVE_COMMAND=", query("chat", "/save-all"), flush=True)
+                query("wait", "10")
+                print("SAVE_REPLY=", query("chat-log"), flush=True)
+                wait_for(lambda: any("saved chunks=1 blocks=1" in line
+                                     for line in query("chat-log")["chat"]), 15)
             block = query("block", "0", "91", "2")
             print("BLOCK=" + json.dumps(block), flush=True)
             if (not block["loaded"] or block["block"] != "minecraft:oak_planks"
@@ -171,7 +187,10 @@ def play(work, game, ctl, binary, pack, *display):
                    "recipe":"MOD_RECIPE=1", "removed":"MOD_REMOVED=1"}[mode], flush=True)
         finally:
             if client and client.poll() is None:
-                os.killpg(client.pid, 15)
+                if os.name == "nt":
+                    client.terminate()
+                else:
+                    os.killpg(client.pid, 15)
                 client.wait(timeout=20)
             if server.poll() is None:
                 if vanilla:

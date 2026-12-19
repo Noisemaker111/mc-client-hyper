@@ -2,7 +2,7 @@
 /**
  * Honest executable parity proof for MC Client Hyper (Horizon + MMT fork).
  *
- * Usage: bun tools/hyper/prove-client.ts [--json] [--rung3 | --fabric]
+ * Usage: bun tools/hyper/prove-client.ts [--json] [--rung3 | --fabric] [--gpu-baseline=RUN --instance=PATH]
  *   default   local pillars only (sift layers+test, tier-0 bucket, tier-1 oracle-diff)
  *   --fabric  run the full game against Fabric 0.16.7 with and without a content recipe
  *   --rung3   also run the off-PC Rung-3 proof (`compute --need cpu --file -`,
@@ -36,19 +36,25 @@ export interface ProveArgs {
   json: boolean;
   rung3: boolean;
   fabric: boolean;
+  baseline?: string;
+  instance?: string;
 }
 
 export function parseProveArgs(args: string[]): ProveArgs {
   let json = false;
   let rung3 = false;
   let fabric = false;
+  let baseline, instance;
   for (const a of args) {
     if (a === "--json") json = true;
+    else if (a.startsWith("--gpu-baseline=")) baseline = a.slice("--gpu-baseline=".length);
+    else if (a.startsWith("--instance=")) instance = a.slice("--instance=".length);
     else if (a === "--fabric") fabric = true;
     else if (a === "--rung3") rung3 = true;
-    else throw new Error(`unknown argument '${a}' (usage: prove-client.ts [--json] [--rung3 | --fabric])`);
+    else throw new Error(`unknown argument '${a}' (usage: prove-client.ts [--json] [--rung3 | --fabric] [--gpu-baseline=RUN --instance=PATH])`);
   }
-  return { json, rung3: rung3 || fabric, fabric };
+  if (!!baseline !== !!instance) throw new Error("--gpu-baseline and --instance must be supplied together");
+  return { json, rung3: rung3 || fabric, fabric, baseline, instance };
 }
 
 function trunc(s: string, n: number): string {
@@ -159,6 +165,12 @@ export function parseRung3Markers(text: string): Record<string, string> {
     if (m) out[m[1]!] = m[2]!.trim();
   }
   return out;
+}
+
+export function gpuPassed(exit: number, output: string): boolean {
+  const lines = new Set(output.split(/\r?\n/));
+  return exit === 0 && ["ATM10_PACK", "ENGINE_TIER1_CONTENT", "FRAME_CHANGE", "RUST_CRAFT", "RUST_PLACE",
+    "RUST_REJOIN", "ROLLBACK", "BOOT_READONLY_OK", "GPU_PAIR"].every(key => lines.has(key + "=1"));
 }
 
 export function fabricPassed(m: Record<string, string>): boolean {
@@ -307,11 +319,19 @@ function main(): void {
       : "Needs a fresh --fabric run with successful crafting, placement, recipe removal and unchanged instance.",
   });
 
-  // Pillar 5: needs a real GPU + interactive session; headless CPU boot cannot pass.
+  let gpu = false;
+  if (args.baseline && args.instance) {
+    const result = run(["python", "-u", "tools/hyper/windows_play.py", args.baseline,
+      "--instance", args.instance, "--atm10"]);
+    writeFileSync(join(ROOT, ".tmp", "gpu-pair.log"), result.out + result.err);
+    gpu = gpuPassed(result.exitCode, result.out);
+  }
   pillars.push({
-    pillar: "5. Real ATM10 GPU frame + horizon-ctl GUI/block/save conservation",
-    status: "RED",
-    detail: "no real ATM10 GPU screenshot diff + horizon-ctl interactive input/block/save proof in this run (off-PC rung3 is headless CPU only) — stays RED until that passes",
+    pillar: "5. ATM10 client copy on physical GPU with vanilla Rust host and stock rollback",
+    status: gpu ? "GREEN" : "RED",
+    detail: gpu ? "Pack models and recipes checked. Rendered placement, restart and stock reopen passed. NeoForge server join remains untested."
+      : args.baseline ? "GPU or pack comparison failed. See .tmp/gpu-pair.log."
+      : "Requires a fresh Windows run with --gpu-baseline=RUN and --instance=PATH.",
   });
 
   const elapsedMs = Math.round(performance.now() - started);
