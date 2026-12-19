@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -68,15 +69,33 @@ def check_frames(work):
         print("FRAME_CHANGE=1", flush=True)
 
 
-def check_engine_content(work):
+def active_reports(work, expected_sessions):
+    # A cache copied from another profile can contain complete but unused tables.
+    # Only the root reported by this launch is evidence of what the player loaded.
+    reports = []
+    cache = None
+    for line in (work / "boot.log").read_text(errors="replace").splitlines():
+        if line.startswith("mcclient-hyper: ["):
+            if cache is not None:
+                raise RuntimeError("Pack launch did not install content")
+            cache = Path(line.rsplit(" | cache ", 1)[-1]).resolve()
+            if not cache.is_relative_to((work / "cache").resolve()):
+                raise RuntimeError("Content cache outside isolated run")
+        match = re.fullmatch(r"Horizon: content from [1-9][0-9]* mod\(s\) in (.+)", line)
+        if match and cache is not None:
+            root = Path(match.group(1)).resolve()
+            if root.parent != cache / "engine/mod-content" or root.name.endswith("-tables"):
+                raise RuntimeError("Content root mismatch or incomplete staging")
+            reports.append(root / "registries.json")
+            cache = None
+    if cache is not None or len(reports) != expected_sessions:
+        raise RuntimeError(f"Expected {expected_sessions} completed engine launches, found {len(reports)}")
+    return set(reports)
+
+
+def check_engine_content(report):
     """The pre-registration bake also succeeds on a vanilla fallback."""
-    import re
     facts = json.loads((ROOT / "fixtures/golden/tier1/facts.json").read_text())
-    reports = [p for p in (work / "cache").glob("**/engine/mod-content/*/registries.json")
-               if not p.parent.name.endswith("-tables")]
-    if len(reports) != 1:
-        raise RuntimeError(f"Expected one completed engine registry, found {len(reports)}")
-    report, = reports
     registry = json.loads(report.read_bytes())
     items = json.loads(report.with_name("items.json").read_bytes())
     tabs = json.loads(report.with_name("creative-inventory.json").read_bytes())["tabs"]
@@ -109,9 +128,10 @@ def check_atm10(work):
     if len(sessions) != 3 or any("[curseforge] neoforge 1.21.1" not in line
                                  or "| jars 494 |" not in line for line in sessions):
         raise RuntimeError("Expected the full pack on every launch")
-    bundle, = (work / "cache").rglob("pack-*.json")
-    check_pack(pack / "mods", bundle)
-    check_engine_content(work)
+    for report in active_reports(work, 3):
+        bundle, = (report.parents[3] / "assets").glob("pack-*.json")
+        check_pack(pack / "mods", bundle)
+        check_engine_content(report)
     print("ATM10_PACK=1", flush=True)
 
 

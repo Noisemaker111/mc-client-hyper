@@ -61,7 +61,11 @@ def play(work, game, ctl, binary, pack, *display):
 
         def wait_for(test, seconds=90):
             end = time.monotonic() + seconds
+            heartbeat = time.monotonic() + 60
             while server.poll() is None and time.monotonic() < end:
+                if gpu and client and time.monotonic() >= heartbeat:
+                    print(f"STARTUP phase={mode} pid={client.pid} remaining={int(end-time.monotonic())}s", flush=True)
+                    heartbeat = time.monotonic() + 60
                 if client and client.poll() is not None:
                     break
                 if test():
@@ -69,7 +73,12 @@ def play(work, game, ctl, binary, pack, *display):
                 time.sleep(.25)
             if client and (work / "boot.log").is_file():
                 print((work / "boot.log").read_text(errors="replace")[-1200:], flush=True)
-            raise RuntimeError(f"{mode} timed out or exited: " + server_log.read_text()[-1200:])
+            reason = f"deadline {seconds}s"
+            if server.poll() is not None:
+                reason = f"server exited {server.returncode}"
+            elif client and client.poll() is not None:
+                reason = f"client exited {client.returncode}"
+            raise RuntimeError(f"{mode} {reason}: " + server_log.read_text()[-1200:])
 
         def query(*args):
             reply = subprocess.run([ctl, "--socket", str(control), *args], capture_output=True,
@@ -86,7 +95,7 @@ def play(work, game, ctl, binary, pack, *display):
                     "--width", "640", "--height", "360", "--control-socket", str(control),
                     "--server", address, "--name", "HorizonProbe"], stdout=log, stderr=subprocess.STDOUT,
                     start_new_session=True)
-            wait_for(control.exists, 900 if gpu else 90)
+            wait_for(control.exists, 2400 if gpu else 90)
             query("wait-ready", "45")
             print("CONTROL_READY=1", flush=True)
             if gpu:
