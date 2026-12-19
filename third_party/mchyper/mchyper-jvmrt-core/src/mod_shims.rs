@@ -6247,6 +6247,11 @@ fn register_default_mod_shims_with_state(
             data.order.push(id.clone());
             data.by_value.insert(object.0, id.clone());
             data.entries.insert(id.clone(), *value);
+            match data.id.as_str() {
+                "minecraft:block" => { rt.direct_blocks.insert(object.0, id.clone()); }
+                "minecraft:item" => { rt.direct_items.insert(id.clone(), object.0); }
+                _ => {}
+            }
             rt.registry_writes.push((data.id.clone(), id));
             Ok(Some(*value))
         });
@@ -7587,7 +7592,23 @@ fn register_default_mod_shims_with_state(
         lock(state).object_props.insert(handle.0, props);
         Ok(None)
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "<init>", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", |_, _, _| Ok(None));
+    reg(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "<init>", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", |state, rt, args| {
+        let item = recv_handle(args)?;
+        let block = args.get(1).and_then(|v| v.as_ref()).filter(|h| !h.is_null())
+            .ok_or_else(|| "BlockItem requires a block".to_owned())?;
+        let mut st = lock(state);
+        let props = args.get(2).and_then(|v| v.as_ref())
+            .and_then(|h| st.object_props.get(&h.0).cloned()).unwrap_or_default();
+        st.object_props.insert(item.0, props);
+        rt.block_item_targets.insert(item.0, block.0);
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "getBlock", "()Lnet/minecraft/world/level/block/Block;", |_, rt, args| {
+        let item = recv_handle(args)?;
+        let block = rt.block_item_targets.get(&item.0)
+            .ok_or_else(|| "BlockItem has no block".to_owned())?;
+        Ok(Some(JValue::Ref(ObjHandle(*block))))
+    });
 
     // ---- Shim Pack #3: DataComponentType builder / TagKey / tags ----
     reg(loader, &state, &mut count, "net/minecraft/tags/TagKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/tags/TagKey;", |state, rt, args| {

@@ -31,7 +31,11 @@ impl ConnectionHook {
         }
     }
 
-    fn bind(&self, items: &frozen::Snapshot) -> Result<(), String> {
+    fn bind(
+        &self,
+        items: &frozen::Snapshot,
+        blocks: Option<&frozen::Snapshot>,
+    ) -> Result<(), String> {
         let mut table = RegistryOverrides::default();
         let mut local = None;
         for (server, name) in &items.ids {
@@ -54,6 +58,9 @@ impl ConnectionHook {
             if !table.bind_item(*server, id) {
                 return Err(format!("Conflicting registry binding for {name}"));
             }
+        }
+        if let Some(blocks) = blocks {
+            fabric::bind_blocks(&self.root, blocks, &mut table)?;
         }
         *self
             .overrides
@@ -138,7 +145,9 @@ impl ModdedPayloadHook for ConnectionHook {
                 self.fabric
                     .lock()
                     .ok()?
-                    .receive(payload, |items| self.bind(items))
+                    .receive(payload, |tables| {
+                        self.bind(&tables.items, Some(&tables.blocks))
+                    })
                     .then(|| (fabric::COMPLETE.to_owned(), Vec::new()))
             }
             frozen::START | frozen::SNAPSHOT | frozen::COMPLETE
@@ -148,7 +157,7 @@ impl ModdedPayloadHook for ConnectionHook {
                 if !sync.receive(channel, payload).ok()? {
                     return None;
                 }
-                self.bind(sync.active().get("minecraft:item")?).ok()?;
+                self.bind(sync.active().get("minecraft:item")?, None).ok()?;
                 Some((channel.to_owned(), Vec::new()))
             }
             "c:version" | "c:register" | "neoforge:register" => Some((

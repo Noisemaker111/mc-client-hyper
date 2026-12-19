@@ -56,9 +56,12 @@ def play(work, game, ctl, binary, pack, *display):
     modes = ["craft", "rejoin", "rollback"]
     if os.environ.get("RECIPE_PROBE") == "1":
         modes[2:2] = ["recipe", "removed"]
-    provider = host / "provider.jar"
+    placeable = (host / "placeable.jar").is_file()
+    provider = host / ("placeable.jar" if placeable else "provider.jar")
     if provider.is_file() and "recipe" in modes:
         modes.insert(modes.index("recipe") + 1, "item_rejoin")
+        if placeable:
+            modes.insert(modes.index("item_rejoin") + 1, "fabric_reopen")
     original = world
     for mode in modes:
         world = original
@@ -74,7 +77,21 @@ def play(work, game, ctl, binary, pack, *display):
         control = work / (mode + ".sock")
         server_log = work / (mode + ".log")
         vanilla = mode == "rollback"
-        command = (["java", "-Xmx2G", "-jar", str(jar), "nogui"] if vanilla else
+        stock = vanilla or mode == "fabric_reopen"
+        launch = jar
+        java = "java"
+        if mode == "fabric_reopen":
+            from fabric_reference import install
+            world = host / mode
+            world.mkdir()
+            for name in ("eula.txt", "server.properties"):
+                shutil.copyfile(original / name, world / name)
+            shutil.copytree(host / "recipe/world", world / "world")
+            launch = install(world, game, jar, Path(pack) / "mods/hyperprobe.jar",
+                             registry_api=Path.home() / ".mmt/mappings/fabric-api-0.116.18+1.21.1.jar")
+            shutil.copyfile(provider, world / "mods/registered.jar")
+            java = os.environ.get("FABRIC_JAVA", "java")
+        command = ([java, "-Xmx2G", "-jar", str(launch), "nogui"] if stock else
                    [str(host / ("mchyper-server.exe" if os.name == "nt" else "mchyper-server")), "--serve", "--pack", ".", "--vanilla",
                     "--multiplayer", "--aot-cache", str(work / "aot"), "--bind", address] + (["--save-world"] if mode == "craft" else []))
         registered = provider.is_file() and mode in ("recipe", "item_rejoin", "removed")
@@ -118,7 +135,7 @@ def play(work, game, ctl, binary, pack, *display):
             return json.loads(reply.stdout)
 
         try:
-            wait_for(lambda: ("Done (" if vanilla else "listening on") in server_log.read_text())
+            wait_for(lambda: ("Done (" if stock else "listening on") in server_log.read_text())
             with (work / "boot.log").open("a") as log:
                 client = subprocess.Popen([*display, binary, "--player-dir", str(work / "player"),
                     "--resources", str(work / "resources"), "--game-dir", pack, "--offscreen",
@@ -181,14 +198,31 @@ def play(work, game, ctl, binary, pack, *display):
             block = query("block", "0", "91", "2")
             print("BLOCK=" + json.dumps(block), flush=True)
             expected = {"minecraft:oak_planks": 3}
-            if mode == "item_rejoin":
+            if mode in ("item_rejoin", "fabric_reopen"):
                 expected = saved_items
-                check_direct_sync(server_log)
+                if mode == "item_rejoin":
+                    check_direct_sync(server_log)
                 if (world / "mods" / "registered.jar").read_bytes() != provider.read_bytes():
                     raise RuntimeError("The installed server provider changed across restart")
             if (not block["loaded"] or block["block"] != "minecraft:oak_planks"
                     or query("inventory")["counts"] != expected):
                 raise RuntimeError("Block or inventory mismatch at " + mode)
+            if placeable and mode in ("item_rejoin", "fabric_reopen"):
+                restored = query("block", "1", "91", "2")
+                print("RESTORED_BLOCK=", restored, flush=True)
+                if not restored["loaded"] or restored["block"] != "probe:switch":
+                    raise RuntimeError("Registered block lost across " + mode)
+                query("screenshot", str(work / (mode + ".png")))
+                if mode == "fabric_reopen":
+                    server.stdin.write("data get entity HorizonProbe Inventory\n"
+                                       "execute if block 1 91 2 probe:switch run say custom-confirmed\n")
+                    server.stdin.flush()
+                    wait_for(lambda: "[Server] custom-confirmed" in server_log.read_text(), 15)
+                    inventory = next(line for line in server_log.read_text().splitlines()
+                                     if "following entity data" in line)
+                    if "probe:switch" not in inventory or "probe:other" not in inventory:
+                        raise RuntimeError("Fabric rejected registered inventory")
+                    print("FABRIC_SAVED_ITEMS=", inventory, flush=True)
             if mode in ("recipe", "removed"):
                 query("open-inventory")
                 for action in [("0",), ("100", "right"), ("103", "right"), ("0",)]:
@@ -228,8 +262,26 @@ def play(work, game, ctl, binary, pack, *display):
                         if counts != {**before, "probe:other": 3}:
                             raise RuntimeError("Registered item did not reach the live inventory")
                         saved_items = counts
+                        if placeable:
+                            target = ("1", "91", "2")
+                            empty = query("block", *target)
+                            if not empty["loaded"] or empty["block"] != "minecraft:air":
+                                raise RuntimeError("Block target was not empty")
+                            query("chat", "/give probe:switch 3")
+                            wait_for(lambda: query("inventory")["counts"] == {**counts, "probe:switch": 3}, 15)
+                            query("screenshot", str(work / "custom-before.png"))
+                            print("CUSTOM_PLACE=", query("place", *target, "--item", "probe:switch"), flush=True)
+                            query("wait", "10")
+                            placed = query("block", *target)
+                            saved_items = {**counts, "probe:switch": 2}
+                            actual = query("inventory")["counts"]
+                            print("CUSTOM_AFTER=", placed, actual, flush=True)
+                            query("screenshot", str(work / "custom-after.png"))
+                            if not placed["loaded"] or placed["block"] != "probe:switch" or actual != saved_items:
+                                raise RuntimeError("Registered placement or consumption failed")
                         query("chat", "/save-all")
                         wait_for(lambda: any("saved chunks=" in line and "players=1" in line
+                                             and (not placeable or "blocks=1 " in line)
                                              for line in query("chat-log")["chat"]), 15)
                     elif ("channel=fabric:registry/sync/complete" in server_log.read_text()
                           or counts != before or not any("invalid item" in line for line in reply)):
@@ -247,7 +299,7 @@ def play(work, game, ctl, binary, pack, *display):
             if client.wait(timeout=25):
                 raise RuntimeError("Horizon exit failed")
             print({"craft":"RUST_PLACE=1", "rejoin":"RUST_REJOIN=1", "rollback":"ROLLBACK=1",
-                   "recipe":"MOD_RECIPE=1", "removed":"MOD_REMOVED=1", "item_rejoin":"ITEM_REJOIN=1"}[mode], flush=True)
+                   "fabric_reopen":"FABRIC_BLOCK_REOPEN=1", "recipe":"MOD_RECIPE=1", "removed":"MOD_REMOVED=1", "item_rejoin":"ITEM_REJOIN=1"}[mode], flush=True)
         finally:
             if client and client.poll() is None:
                 if os.name == "nt":
@@ -256,7 +308,7 @@ def play(work, game, ctl, binary, pack, *display):
                     os.killpg(client.pid, 15)
                 client.wait(timeout=20)
             if server.poll() is None:
-                if vanilla:
+                if stock:
                     server.stdin.write("stop\n")
                     server.stdin.flush()
                 else:

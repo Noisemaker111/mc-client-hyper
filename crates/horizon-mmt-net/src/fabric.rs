@@ -4,6 +4,12 @@ use crate::frozen::Snapshot;
 use horizon_protocol::buf::Reader;
 use std::collections::BTreeSet;
 
+#[derive(Default)]
+pub(crate) struct Registries {
+    pub items: Snapshot,
+    pub blocks: Snapshot,
+}
+
 pub const COMPLETE: &str = "fabric:registry/sync/complete";
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -30,7 +36,7 @@ impl Transfer {
     pub fn receive(
         &mut self,
         payload: &[u8],
-        bind: impl FnOnce(&Snapshot) -> Result<(), String>,
+        bind: impl FnOnce(&Registries) -> Result<(), String>,
     ) -> bool {
         if self.error.is_some() {
             return false;
@@ -39,7 +45,7 @@ impl Transfer {
             let bytes = std::mem::take(&mut self.bytes);
             self.error = decode(&bytes)
                 .ok_or_else(|| "Invalid or unsupported Fabric registry transfer".to_owned())
-                .and_then(|items| bind(&items))
+                .and_then(|registries| bind(&registries))
                 .err();
             return self.error.is_none();
         }
@@ -72,10 +78,9 @@ fn part(r: &mut Reader<'_>, namespace: bool) -> Option<String> {
     .then_some(value)
 }
 
-fn decode(bytes: &[u8]) -> Option<Snapshot> {
+fn decode(bytes: &[u8]) -> Option<Registries> {
     let mut r = Reader::new(bytes);
-    let mut items = Snapshot::default();
-    let mut names = BTreeSet::new();
+    let mut tables = Registries::default();
     let mut registries = BTreeSet::new();
     // One namespace can prefix every key in a run. Bound expanded strings
     // and map entries independently of the encoded transfer size.
@@ -90,13 +95,17 @@ fn decode(bytes: &[u8]) -> Option<Snapshot> {
             if !registries.insert(format!("{registry_ns}:{path}")) {
                 return None;
             }
-            let item = registry_ns == "minecraft" && path == "item";
+            let mut names = BTreeSet::new();
+            let mut table = match (registry_ns.as_str(), path.as_str()) {
+                ("minecraft", "item") => Some(&mut tables.items),
+                ("minecraft", "block") => Some(&mut tables.blocks),
+                _ => None,
+            };
             let mut previous = 0i32;
             for _ in 0..count(&mut r)? {
                 let ns = part(&mut r, true)?;
-                // The live adapter has an item binding only. Never acknowledge
-                // a missing modded block/state or other unsupported binding.
-                if !item && ns != "minecraft" {
+                // Never acknowledge an unsupported modded registry.
+                if table.is_none() && ns != "minecraft" {
                     return None;
                 }
                 for _ in 0..count(&mut r)? {
@@ -109,10 +118,11 @@ fn decode(bytes: &[u8]) -> Option<Snapshot> {
                     for offset in 0..len {
                         previous = start.checked_add(i32::try_from(offset).ok()?)?;
                         let key = part(&mut r, false)?;
-                        if item {
+                        if let Some(snapshot) = table.as_deref_mut() {
                             remaining = remaining.checked_sub(ns.len() + 1 + key.len())?;
                             let id = format!("{ns}:{key}");
-                            if !names.insert(id.clone()) || items.ids.insert(previous, id).is_some()
+                            if !names.insert(id.clone())
+                                || snapshot.ids.insert(previous, id).is_some()
                             {
                                 return None;
                             }
@@ -123,8 +133,95 @@ fn decode(bytes: &[u8]) -> Option<Snapshot> {
         }
     }
     // Fabric 0.116.18 sends the entire backing array, including zero padding.
-    if !r.rest().iter().all(|&b| b == 0) || items.ids.is_empty() {
+    if !r.rest().iter().all(|&b| b == 0)
+        || (tables.items.ids.is_empty() && tables.blocks.ids.is_empty())
+    {
         return None;
     }
-    Some(items)
+    Some(tables)
+}
+
+// Fabric synchronizes block ids, not state ids. In 1.21.1 the state table
+// appends each block's states in raw block order. Only the one-state case
+// has an unambiguous order without a property layout comparison.
+pub(crate) fn bind_blocks(
+    root: &std::path::Path,
+    blocks: &Snapshot,
+    table: &mut horizon_protocol::adapter::ids::RegistryOverrides,
+) -> Result<(), String> {
+    use horizon_protocol::{
+        adapter::{ServerVersion, ids::Remap},
+        registry::Builtin,
+    };
+    use serde::de::IgnoredAny;
+    use std::collections::HashMap;
+
+    #[derive(serde::Deserialize)]
+    struct Facts {
+        defaults: HashMap<String, i32>,
+        states: Vec<(String, IgnoredAny, IgnoredAny, IgnoredAny, IgnoredAny)>,
+    }
+
+    let mut custom = blocks
+        .ids
+        .iter()
+        .filter(|(_, name)| !name.starts_with("minecraft:"))
+        .peekable();
+    if custom.peek().is_none() {
+        return Ok(());
+    }
+    let ids = ServerVersion::V1_21_1
+        .ids()
+        .ok_or("Missing 1.21.1 adapter")?;
+    let Remap::Runs { up, .. } = ids.block else {
+        return Err("Missing 1.21.1 block range".into());
+    };
+    let &(last, _, len) = up.last().ok_or("Empty block range")?;
+    let mut next_block = i32::from(last) + i32::from(len);
+    let mut next_state = ids.states.0 as i32;
+    let path = (!root.as_os_str().is_empty())
+        .then(|| Builtin::find(root))
+        .flatten()
+        .ok_or("Missing prepared client registries")?;
+    let local = Builtin::load(&path).map_err(|e| e.to_string())?;
+    let registry = local
+        .get("minecraft:block")
+        .ok_or("Missing client block registry")?;
+    let bytes = std::fs::read(path.with_file_name("facts.json"))
+        .map_err(|e| format!("Reading client block states: {e}"))?;
+    let facts: Facts =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Reading client block states: {e}"))?;
+    let mut counts = HashMap::new();
+    for (name, ..) in &facts.states {
+        *counts.entry(name).or_insert(0usize) += 1;
+    }
+    for (&server, name) in custom {
+        if server != next_block {
+            return Err(format!(
+                "Unsupported Fabric block order at {name}: expected {next_block}, got {server}"
+            ));
+        }
+        let block = registry
+            .id(name)
+            .ok_or_else(|| format!("Missing client block {name}"))?;
+        let state = facts
+            .defaults
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("Missing state for {name}"))?;
+        if state < ids.states.1 as i32
+            || counts.get(name) != Some(&1)
+            || facts.states.get(state as usize).map(|s| &s.0) != Some(name)
+        {
+            return Err(format!(
+                "Unsupported or inconsistent state layout for {name}"
+            ));
+        }
+        if !table.bind_single_state_block(server, block, next_state, state) {
+            return Err(format!("Conflicting Fabric block registration for {name}"));
+        }
+        next_block += 1;
+        next_state += 1;
+    }
+    Ok(())
 }

@@ -259,9 +259,25 @@ pub enum Way {
 pub struct RegistryOverrides {
     items_up: HashMap<i32, i32>,
     items_down: HashMap<i32, i32>,
+    blocks_up: HashMap<i32, i32>,
+    states_up: HashMap<i32, i32>,
 }
 
 impl RegistryOverrides {
+    /// The block registry and the baked state registry are numbered independently.
+    pub fn bind_single_state_block(&mut self, block: i32, local: i32, state: i32, local_state: i32) -> bool {
+        if [block, local, state, local_state].iter().any(|id| *id < 0)
+            || self.blocks_up.contains_key(&block) || self.states_up.contains_key(&state)
+            || self.blocks_up.values().any(|id| *id == local)
+            || self.states_up.values().any(|id| *id == local_state)
+        {
+            return false;
+        }
+        self.blocks_up.insert(block, local);
+        self.states_up.insert(state, local_state);
+        true
+    }
+
     pub fn bind_item(&mut self, server: i32, local: i32) -> bool {
         if server < 0 || local < 0 || self.items_up.contains_key(&server) || self.items_down.contains_key(&local) {
             return false;
@@ -473,9 +489,26 @@ pub fn dropped_component(id: i32) -> Option<&'static str> {
 pub fn particle(id: i32) -> i32 {
     apply(id, |ids| ids.particle_type)
 }
+impl Ids {
+    pub(super) fn state_up(&self, id: i32) -> Option<i32> {
+        self.block_state.up(id).or_else(|| {
+            OVERRIDES.with_borrow(|t| t.as_ref()?.states_up.get(&id).copied())
+        })
+    }
+
+    pub(super) fn block_up(&self, id: i32) -> Option<i32> {
+        self.block.up(id).or_else(|| {
+            OVERRIDES.with_borrow(|t| t.as_ref()?.blocks_up.get(&id).copied())
+        })
+    }
+}
+
 /// A block state id as read or about to be written on this thread.
 pub fn block_state(id: i32) -> i32 {
-    apply(id, |ids| ids.block_state)
+    match ACTIVE.get() {
+        Some((ids, Way::Up)) => ids.state_up(id).unwrap_or(-1),
+        _ => apply(id, |ids| ids.block_state),
+    }
 }
 /// An entity type id as read or about to be written on this thread.
 pub fn entity_type(id: i32) -> i32 {
@@ -487,7 +520,10 @@ pub fn block_entity_type(id: i32) -> i32 {
 }
 /// A block id as read or about to be written on this thread.
 pub fn block(id: i32) -> i32 {
-    apply(id, |ids| ids.block)
+    match ACTIVE.get() {
+        Some((ids, Way::Up)) => ids.block_up(id).unwrap_or(-1),
+        _ => apply(id, |ids| ids.block),
+    }
 }
 /// A custom stat id as read or about to be written on this thread.
 pub fn custom_stat(id: i32) -> i32 {

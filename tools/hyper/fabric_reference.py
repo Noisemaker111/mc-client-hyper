@@ -1,4 +1,5 @@
 """Build an isolated Fabric reference from the exact installed 0.16.7 artifacts."""
+import hashlib
 import shutil
 import zipfile
 
@@ -16,7 +17,7 @@ LIBRARIES = {
 }
 
 
-def install(server, cache, game_jar, mod):
+def install(server, cache, game_jar, mod, *, registry_api=None):
     names = []
     for path, sha in LIBRARIES.items():
         artifact = download("https://maven.fabricmc.net/" + path, cache / "fabric" / path, sha)
@@ -26,13 +27,24 @@ def install(server, cache, game_jar, mod):
         names.append("libraries/" + path)
     shutil.copyfile(game_jar, server / "server.jar")
     (server / "mods").mkdir()
-    version = "0.116.5+1.21.1"
-    api = download(f"https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/{version}/fabric-api-{version}.jar",
-                   cache / f"fabric-api-{version}.jar", "75f198a62690829b4bf38fc5cab80e04001a26f6")
+    modules = ["fabric-api-base", "fabric-resource-loader-v0"]
+    if registry_api is not None:
+        api = registry_api
+        with api.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != (
+                    "1cb46442dda6d3be9979a2619610eb1c1f6641cd7ed7cb3eec058589ce9eed46"):
+                raise ValueError("Fabric API differs from the registry encoder reference")
+        release = "0.116.18"
+        modules += ["fabric-networking-api-v1", "fabric-registry-sync-v0"]
+    else:
+        release = "0.116.5"
+        version = release + "+1.21.1"
+        api = download(f"https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/{version}/fabric-api-{version}.jar",
+                       cache / f"fabric-api-{version}.jar", "75f198a62690829b4bf38fc5cab80e04001a26f6")
     with zipfile.ZipFile(api) as bundle:
-        for module in ("fabric-api-base", "fabric-resource-loader-v0"):
+        for module in modules:
             (server / "mods" / (module + ".jar")).write_bytes(
-                bundle.read(f"META-INF/jars/{module}-0.116.5.jar"))
+                bundle.read(f"META-INF/jars/{module}-{release}.jar"))
     if mod:
         shutil.copyfile(mod, server / "mods/hyperprobe.jar")
     launch = server / "fabric-server-launch.jar"

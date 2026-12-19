@@ -287,7 +287,7 @@ pub fn clientbound(
                 session.legacy_metadata.lock().unwrap().forget(e.id);
                 let falling_block = ids.entity_type.down(packet_ids_entity::FALLING_BLOCK);
                 if Some(e.kind) == falling_block {
-                    e.data = ids.block_state.up(e.data).unwrap_or(0);
+                    e.data = ids.state_up(e.data).unwrap_or(0);
                 }
                 let Some(kind) = ids.entity_type.up(e.kind) else {
                     return Ok(None);
@@ -313,14 +313,14 @@ pub fn clientbound(
         (State::Play, cb::BLOCK_UPDATE) => {
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::BlockUpdate(b) = &mut p {
-                b.state = ids.block_state.up(b.state).unwrap_or(0);
+                b.state = ids.state_up(b.state).unwrap_or(0);
             }
             strip_id(p.encode())
         }
         (State::Play, cb::BLOCK_EVENT) => {
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::BlockEvent(e) = &mut p {
-                e.block = ids.block.up(e.block).unwrap_or(0);
+                e.block = ids.block_up(e.block).unwrap_or(0);
             }
             strip_id(p.encode())
         }
@@ -328,7 +328,7 @@ pub fn clientbound(
             let mut p = decode_play(ids, id, payload)?;
             if let play::Clientbound::SectionBlocksUpdate(s) = &mut p {
                 for change in &mut s.changes {
-                    let state = ids.block_state.up((*change >> 12) as i32).unwrap_or(0);
+                    let state = ids.state_up((*change >> 12) as i32).unwrap_or(0);
                     *change = i64::from(state) << 12 | (*change & 0xfff);
                 }
             }
@@ -339,7 +339,7 @@ pub fn clientbound(
             if let play::Clientbound::LevelEvent(e) = &mut p {
                 // LevelEvent.PARTICLES_DESTROY_BLOCK and the brush's BLOCK_FINISHED_BRUSHING carry a state.
                 if matches!(e.kind, 2001 | 3008) {
-                    e.data = ids.block_state.up(e.data).unwrap_or(0);
+                    e.data = ids.state_up(e.data).unwrap_or(0);
                 }
             }
             strip_id(p.encode())
@@ -957,7 +957,7 @@ pub(super) fn light_update(payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn renumber_states(ids: &Ids, states: &Paletted, new_bits: u8) -> Paletted {
-    let up = |id: i32| ids.block_state.up(id).unwrap_or(0);
+    let up = |id: i32| ids.state_up(id).unwrap_or(0);
     if !states.palette.is_empty() {
         // A palette: renumbering its entries is enough.
         let mut out = states.clone();

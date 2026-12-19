@@ -179,6 +179,11 @@ pub struct McRuntime {
     /// Successful direct Registry.register writes (registry, location) in
     /// call order. Deferred suppliers have not yet registered their values.
     pub registry_writes: Vec<(String, String)>,
+    /// Direct registrations can occur in either order. Join BlockItem's
+    /// constructor argument to the registered block by object identity.
+    pub direct_blocks: HashMap<i32, String>,
+    pub direct_items: BTreeMap<String, i32>,
+    pub block_item_targets: HashMap<i32, i32>,
     /// `(block_id, supplier)` pairs captured from `DeferredRegister`
     /// block registrations so block constructors and
     /// `createBlockStateDefinition` can be materialized after `<clinit>`.
@@ -222,6 +227,9 @@ impl McRuntime {
             registered_server_configs: Vec::new(),
             registered_mod_entries: Vec::new(),
             registry_writes: Vec::new(),
+            direct_blocks: HashMap::new(),
+            direct_items: BTreeMap::new(),
+            block_item_targets: HashMap::new(),
             registered_block_suppliers: Vec::new(),
             registered_block_states: BTreeMap::new(),
             property_possible_values: HashMap::new(),

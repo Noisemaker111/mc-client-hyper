@@ -93,9 +93,9 @@ def active_reports(work, expected_sessions):
     return set(reports)
 
 
-def check_registered_content(work):
+def check_registered_content(work, placeable=False):
     """Require the packaged initializer's declarations in each launched game's own tables."""
-    reports = active_reports(work, 6)
+    reports = active_reports(work, 7 if placeable else 6)
     for report in reports:
         registry = json.loads(report.read_bytes())
         items = registry["minecraft:item"]["entries"]
@@ -155,9 +155,12 @@ def main():
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--instance", type=Path)
     parser.add_argument("--registered", type=Path, help="Trusted registry-calls Fabric evidence directory")
+    parser.add_argument("--placeable", action="store_true", help="Place a real BlockItem and reopen its save in Fabric")
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--atm10", action="store_true")
     args = parser.parse_args()
+    if args.placeable and not args.registered:
+        parser.error("--placeable requires --registered")
     if args.registered and args.instance:
         parser.error("--registered supplies its own isolated instance")
     if args.atm10 and not args.instance:
@@ -181,6 +184,10 @@ def main():
         # Packaged full, reduced and throwing jars precede the four Java source pins.
         if [digest(jar), digest(provider)] != receipt[-7:-5]:
             raise ValueError("Packaged probe differs from the Java reference run")
+        if args.placeable:
+            jar = provider = run / "intermediary/placeable.jar"
+            if digest(jar) != receipt[5]:
+                raise ValueError("BlockItem jar differs from the registry reference run")
         pack = stage(work, None)
         shutil.copyfile(jar, pack / "mods/registry.jar")
         (pack / "minecraftinstance.json").write_text(json.dumps({
@@ -203,7 +210,7 @@ def main():
     shutil.copy2(MMT / "knowledge/crafting-remainders-1.21.1.json", host)
     shutil.copy2(SERVER / "target/debug/mchyper-server.exe", host)
     if args.registered:
-        shutil.copyfile(provider, host / "provider.jar")
+        shutil.copyfile(provider, host / ("placeable.jar" if args.placeable else "provider.jar"))
     os.environ.update(HORIZON_HOME=str(work / "home"), HORIZON_HYPER_CACHE=str(work / "cache"),
                       HORIZON_NO_AUDIO="1", HYPER_GPU_PROOF="1", MMT_ROOT=str(MMT),
                       RECIPE_PROBE="1" if args.registered else "0")
@@ -215,7 +222,7 @@ def main():
         play(work, GAME, BIN / "horizon-ctl.exe", BIN / "mcclient-hyper-game.exe", pack)
         check_frames(work)
         if args.registered:
-            check_registered_content(work)
+            check_registered_content(work, args.placeable)
         if args.atm10:
             check_atm10(work)
     finally:
