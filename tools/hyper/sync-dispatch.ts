@@ -2,7 +2,7 @@
 import { dirname, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "01111d79f11ca7f01655b97a405f0f57355b0882";
+const pin = "3bcece13da982e1c6bfc5f23fdb8869460cb6274";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -10,6 +10,7 @@ const files = [
   "mchyper-aot/src/cranelift_jit.rs",
   "mchyper-aot/src/real_mod_aot.rs",
   "mchyper-ir/src/classfile.rs",
+  "mchyper-jvmrt/src/builtin_entries_1_21_1.tsv",
   "mchyper-jvmrt/src/builtin_registries_1_21_1.tsv",
   "mchyper-jvmrt/src/classloader.rs",
   "mchyper-jvmrt/src/creative_tabs_1_21_1.tsv",
@@ -26,8 +27,12 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/data_component_type.rs",
   "mchyper-jvmrt/src/mod_shims/deferred_helpers.rs",
   "mchyper-jvmrt/src/mod_shims/directories.rs",
+  "mchyper-jvmrt/src/mod_shims/directories/channels.rs",
   "mchyper-jvmrt/src/mod_shims/directories/tests.rs",
+  "mchyper-jvmrt/src/mod_shims/directories/tests/comparison.rs",
   "mchyper-jvmrt/src/mod_shims/field_handles.rs",
+  "mchyper-jvmrt/src/mod_shims/heap_buffer.rs",
+  "mchyper-jvmrt/src/mod_shims/id_resolver.rs",
   "mchyper-jvmrt/src/mod_shims/java_logging.rs",
   "mchyper-jvmrt/src/mod_shims/location_methods.rs",
   "mchyper-jvmrt/src/mod_shims/mod_metadata.rs",
@@ -37,6 +42,7 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/public_fields.rs",
   "mchyper-jvmrt/src/mod_shims/reflected_factory.rs",
   "mchyper-jvmrt/src/mod_shims/reflected_fields.rs",
+  "mchyper-jvmrt/src/mod_shims/registry_holders.rs",
   "mchyper-jvmrt/src/mod_shims/registry_set_builder.rs",
   "mchyper-jvmrt/src/mod_shims/service_loader.rs",
   "mchyper-jvmrt/src/mod_shims/string_construction.rs",

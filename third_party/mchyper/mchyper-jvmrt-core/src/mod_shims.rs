@@ -15,6 +15,8 @@ mod data_component_type;
 mod deferred_helpers;
 mod directories;
 pub(crate) mod field_handles;
+mod heap_buffer;
+mod id_resolver;
 mod java_logging;
 mod location_methods;
 mod mod_metadata;
@@ -24,9 +26,21 @@ mod platform_properties;
 mod public_fields;
 mod reflected_factory;
 pub(crate) mod reflected_fields;
+mod registry_holders;
 mod registry_set_builder;
 mod service_loader;
 mod string_construction;
+
+#[cfg(test)]
+fn oracle_source(name: &str) -> String {
+    let mmt = std::env::var_os("MMT_ROOT").map(std::path::PathBuf::from).or_else(|| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors()
+            .map(|dir| dir.join("modding-accelerator"))
+            .find(|path| path.join("bench/oracle/parity").is_dir())
+    }).expect("set MMT_ROOT to a checkout containing bench/oracle/parity");
+    let path = mmt.join("bench/oracle/parity").join(format!("{name}.java"));
+    std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+}
 
 use crate::classloader::{
     ClassLoadError, ContextShimFn, ModClassLoader, SHIM_CLASS_BLOCK, SHIM_CLASS_BLOCK_ENTITY,
@@ -71,6 +85,7 @@ struct ShimState {
     /// maintain exact JVM reference identity (`==`) for enums, `Direction`,
     /// `Block`, `ResourceLocation`, etc.
     map_keys: HashMap<i32, HashMap<String, JValue>>,
+    map_order: HashMap<i32, MapOrder>,
     /// Singleton `Thread.currentThread()` handle so re-entrant locks
     /// (`AbstractQueuedSynchronizer` / `ReentrantLock`) recognize the
     /// owning thread via reference identity (`current == exclusiveOwnerThread`).
@@ -196,6 +211,7 @@ struct RegistryData {
     by_value: HashMap<i32, String>,
     entries: HashMap<String, JValue>,
     order: Vec<String>,
+    holders: registry_holders::Holders,
 }
 
 #[derive(Clone)]
@@ -794,8 +810,10 @@ fn values_equal(rt: &McRuntime, state: &ShimState, lhs: JValue, rhs: JValue) -> 
             if let (Some(pos_a), Some(pos_b)) = (pos_of(rt, state, a), pos_of(rt, state, b)) {
                 return pos_a == pos_b;
             }
-            if let (Some(ea), Some(eb)) = (state.enums.get(&a.0), state.enums.get(&b.0)) {
-                return ea == eb;
+            if state.enums.contains_key(&a.0) && state.enums.contains_key(&b.0) {
+                // Identical handles already returned true. Distinct enum
+                // classes can have the same constant name and ordinal.
+                return false;
             }
             if let (Some(da), Some(db)) = (state.directions.get(&a.0), state.directions.get(&b.0)) {
                 return da.0 == db.0;
@@ -2699,14 +2717,54 @@ fn decode_map_key(rt: &mut McRuntime, state: &mut ShimState, key: &str) -> JValu
     }
 }
 
+/// JDK HashMap visits buckets in index order, retaining insertion order
+/// within ordinary chains. LinkedHashMap instead traverses its linked list.
+/// Track default constructed maps separately from other Map implementations.
+struct MapOrder {
+    linked: bool,
+    capacity: usize,
+    entries: Vec<String>,
+}
+
+fn note_key(st: &mut ShimState, handle: ObjHandle, key: &str) {
+    if st.maps.get(&handle.0).is_some_and(|m| m.contains_key(key)) { return; }
+    if let Some(order) = st.map_order.get_mut(&handle.0) {
+        order.entries.push(key.to_owned());
+        if order.entries.len() > order.capacity * 3 / 4 {
+            order.capacity *= 2;
+        }
+    }
+}
+
+fn ordered_keys(st: &ShimState, handle: ObjHandle, map: &HashMap<String, JValue>) -> Vec<String> {
+    if let Some(order) = st.map_order.get(&handle.0)
+        && order.entries.len() == map.len()
+        && order.entries.iter().all(|k| map.contains_key(k))
+    {
+        if order.linked {
+            return order.entries.clone();
+        }
+        if order.entries.iter().all(|key| key.starts_with("s:")) {
+            let mut keys = order.entries.clone();
+            keys.sort_by_key(|key| {
+                let h = java_hash(&key[2..]) as u32;
+                (h ^ (h >> 16)) as usize & (order.capacity - 1)
+            });
+            return keys;
+        }
+    }
+    let mut keys: Vec<_> = map.keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
 fn map_key_values_for(
     rt: &mut McRuntime,
     state: &mut ShimState,
     handle: ObjHandle,
     map: &HashMap<String, JValue>,
 ) -> Vec<JValue> {
-    let mut keys: Vec<String> = map.keys().cloned().collect();
-    keys.sort();
+    let keys = ordered_keys(state, handle, map);
     let preserved = state.map_keys.get(&handle.0).cloned();
     keys.iter()
         .map(|key| {
@@ -2724,10 +2782,9 @@ fn map_entry_values_for(
     handle: ObjHandle,
     map: &HashMap<String, JValue>,
 ) -> Vec<JValue> {
-    let mut pairs: Vec<(String, JValue)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let pairs = ordered_keys(state, handle, map).into_iter().map(|k| (k.clone(), map[&k]));
     let preserved = state.map_keys.get(&handle.0).cloned();
-    let mut out = Vec::with_capacity(pairs.len());
+    let mut out = Vec::with_capacity(map.len());
     for (key, value) in pairs {
         let decoded = preserved
             .as_ref()
@@ -3021,6 +3078,10 @@ fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'static str) ->
     }
     let value = alloc_registry(rt, st, id.to_owned());
     st.builtins.insert(id, value);
+    if id != "minecraft:root" {
+        let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+        data.holders = registry_holders::Holders::builtin(id, false);
+    }
     if id == "minecraft:root" {
         // The two root fields alias one registry. Its entries are the very
         // same objects exposed by the remaining static fields.
@@ -3114,34 +3175,8 @@ fn register_deferred_holder(
     if let Some(data) = state.deferred_registers.get_mut(&register.0) {
         data.entries.push(holder);
     }
-    let key_text = format!("{namespace}:{path}");
-    let mut found = false;
-    if let Some(id) = builtin_id(&registry_id) {
-        builtin_registry(rt, state, id);
-    }
-    for registry in state.registries.values_mut() {
-        if registry.id == registry_id {
-            registry.order.push(key_text.clone());
-            registry
-                .entries
-                .insert(key_text.clone(), JValue::Ref(holder));
-            found = true;
-        }
-    }
-    if !found {
-        let mut entries = HashMap::new();
-        entries.insert(key_text.clone(), JValue::Ref(holder));
-        let registry_handle = rt.heap.alloc_instance(SHIM_CLASS_REGISTRY, 0);
-        state.registries.insert(
-            registry_handle.0,
-            RegistryData {
-                id: registry_id,
-                entries,
-                order: vec![key_text],
-                ..RegistryData::default()
-            },
-        );
-    }
+    // DeferredRegister owns pending suppliers. They are observable via
+    // getEntries, but do not become registry values before registration.
     Ok(JValue::Ref(holder))
 }
 
@@ -3824,6 +3859,24 @@ fn register_default_mod_shims_with_state(
     sb_append(loader, &mut count, "(Z)Ljava/lang/StringBuilder;", 3);
     sb_append(loader, &mut count, "(C)Ljava/lang/StringBuilder;", 4);
     sb_append(loader, &mut count, "(Ljava/lang/Object;)Ljava/lang/StringBuilder;", 5);
+    for desc in ["([C)Ljava/lang/StringBuilder;", "([CII)Ljava/lang/StringBuilder;"] {
+        reg_ctx(loader, &state, &mut count, "java/lang/StringBuilder", "append", desc, |loader, state, rt, args| {
+            let target = recv_handle(args)?;
+            let source = args[1].as_ref().filter(|h| !h.is_null())
+                .ok_or_else(|| loader.implicit_exception("java/lang/NullPointerException", rt))?;
+            let len = array_len_of(rt, source).ok_or_else(|| "expected char array".to_owned())?;
+            let (offset, count) = if args.len() == 4 { (i32_arg(args, 2)?, i32_arg(args, 3)?) } else { (0, len as i32) };
+            if offset < 0 || count < 0 || offset as usize + count as usize > len {
+                return Err(loader.implicit_exception("java/lang/IndexOutOfBoundsException", rt));
+            }
+            let units = (offset as usize..offset as usize + count as usize)
+                .map(|i| array_elem_of(rt, source, i).and_then(JValue::as_i32).map(|v| v as u16)
+                    .ok_or_else(|| "invalid char array".to_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
+            lock(state).builders.entry(target.0).or_default().extend(units);
+            Ok(Some(JValue::Ref(target)))
+        });
+    }
     reg_ctx(loader, &state, &mut count, "java/lang/StringBuilder", "append", "(Ljava/lang/CharSequence;II)Ljava/lang/StringBuilder;", |loader, state, rt, args| {
         let target = recv_handle(args)?;
         let start = i32_arg(args, 2)?;
@@ -4384,12 +4437,15 @@ fn register_default_mod_shims_with_state(
     data_component_type::register(loader, &state, &mut count);
     deferred_helpers::register(loader, &state, &mut count);
     field_handles::register(loader, &state, &mut count);
+    heap_buffer::register(loader, &state, &mut count);
+    id_resolver::register(loader, &state, &mut count);
     java_logging::register(loader, &state, &mut count);
     location_methods::register(loader, &state, &mut count);
     payload_type::register(loader, &state, &mut count);
     public_fields::register(loader, &state, &mut count);
     reflected_factory::register(loader, &state, &mut count);
     reflected_fields::register(loader, &state, &mut count);
+    registry_holders::register(loader, &state, &mut count);
     registry_set_builder::register(loader, &state, &mut count);
     reg_ctx(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |loader, state, rt, args| {
         let namespace = str_arg(rt, args, 0)?;
@@ -5751,15 +5807,8 @@ fn register_default_mod_shims_with_state(
         });
     }
 
-    // ---- Shim Pack #2: java/util/function/* (lambda fallbacks; loader intercepts lambda handles) ----
-    // Supplier.get is abstract. A platform interface shim here masks real
-    // implementations (including memoizing suppliers) and returns a fake null.
-    reg(loader, &state, &mut count, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", |_, _, args| Ok(Some(args.get(1).copied().unwrap_or(JValue::Null))));
-    reg(loader, &state, &mut count, "java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V", |_, _, _| Ok(None));
-    reg(loader, &state, &mut count, "java/util/function/Predicate", "test", "(Ljava/lang/Object;)Z", |_, _, _| Ok(Some(JValue::I32(0))));
-    reg(loader, &state, &mut count, "java/util/function/BiFunction", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |_, _, _| Ok(Some(JValue::Null)));
-    reg(loader, &state, &mut count, "java/util/function/Runnable", "run", "()V", |_, _, _| Ok(None));
-
+    // Abstract functional interfaces have no fallback implementation.
+    // Dispatch concrete receivers and captured lambdas in the loader.
 
     // ---- Shim Pack #2: Component / MutableComponent ----
     reg(loader, &state, &mut count, "net/minecraft/network/chat/Component", "literal", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", |state, rt, args| {
@@ -5823,23 +5872,19 @@ fn register_default_mod_shims_with_state(
             let handle = recv_handle(args)?;
             let mut st = lock(state);
             st.exceptions.insert(handle.0, (class_name.to_owned(), String::new()));
-            let msg = rt.heap.alloc_string(String::new());
-            mirror_field(rt, handle, 0, JValue::Ref(msg));
+            set_object_prop(&mut st, handle, "detailMessage", JValue::Null);
+            mirror_field(rt, handle, 0, JValue::Null);
             Ok(None)
         });
         reg(loader, &state, &mut count, owner, "<init>", "(Ljava/lang/String;)V", move |state, rt, args| {
             let handle = recv_handle(args)?;
             let message = exception_message_arg(rt, args, 1);
             let mut st = lock(state);
-            st.exceptions.insert(handle.0, (class_name.to_owned(), message.clone()));
-            let msg = rt.heap.alloc_string(message);
-            mirror_field(rt, handle, 0, JValue::Ref(msg));
+            st.exceptions.insert(handle.0, (class_name.to_owned(), message));
+            let detail = args.get(1).copied().unwrap_or(JValue::Null);
+            set_object_prop(&mut st, handle, "detailMessage", detail);
+            mirror_field(rt, handle, 0, detail);
             Ok(None)
-        });
-        reg(loader, &state, &mut count, owner, "getMessage", "()Ljava/lang/String;", move |state, rt, args| {
-            let handle = recv_handle(args)?;
-            let message = lock(state).exceptions.get(&handle.0).map_or_else(String::new, |e| e.1.clone());
-            Ok(Some(JValue::Ref(rt.heap.alloc_string(message))))
         });
     }
 
@@ -6460,6 +6505,13 @@ fn register_default_mod_shims_with_state(
             let Some(object) = handle(*value) else {
                 return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
             };
+            if !st.registries.contains_key(&registry.0) {
+                return Err("unbound registry".to_owned().into());
+            }
+            if let Err(refusal) = registry_holders::bind_registration(rt, &mut st, registry, &ns, &path, *value) {
+                drop(st);
+                return Err(registry_holders::refusal_error(loader, rt, refusal));
+            }
             let data = st.registries.get_mut(&registry.0).ok_or_else(|| "unbound registry".to_owned())?;
             let id = format!("{ns}:{path}");
             data.order.push(id.clone());
@@ -6491,9 +6543,15 @@ fn register_default_mod_shims_with_state(
             let data = st.resource_keys.get(&key.0)
                 .ok_or_else(|| "MappedRegistry invalid key".to_owned())?;
             let id = format!("{}:{}", data.namespace, data.path);
+            let intrusive = matches!(args.get(3), Some(JValue::I32(flag)) if *flag != 0);
             st.registries.insert(receiver.0, RegistryData {
                 id,
                 key: Some(JValue::Ref(key)),
+                holders: if intrusive {
+                    registry_holders::Holders::intrusive()
+                } else {
+                    registry_holders::Holders::default()
+                },
                 ..RegistryData::default()
             });
             let props = st.object_props.entry(receiver.0).or_default();
@@ -7688,14 +7746,23 @@ fn register_default_mod_shims_with_state(
         Ok(Some(JValue::I32(i32::from(is_digit))))
     });
     reg_ctx(loader, &state, &mut count, "java/lang/Enum", "valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;", |loader, _state, rt, args| {
-        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Enum.valueOf class missing".to_owned())?;
+        if args.iter().any(|v| is_null_value(*v)) {
+            return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+        }
+        let class_handle = recv_handle(args)?;
         let name = str_arg(rt, args, 1)?;
         let class_name = loader.class_name_of_object(class_handle).ok_or_else(|| "Enum.valueOf on non-Class".to_owned())?.to_owned();
-        loader.ensure_initialized(&class_name, rt).map_err(|err| err.to_string())?;
-        match loader.get_static(&class_name, &name) {
-            Some(value) => Ok(Some(value)),
-            None => Err(format!("Enum constant {class_name}.{name} not found").into()),
+        loader.ensure_initialized(&class_name, rt)?;
+        let constant = loader.loaded_class(&class_name).is_some_and(|c| {
+            c.super_name.as_deref() == Some("java/lang/Enum")
+                && c.fields.iter().any(|f| f.name == name && f.is_static
+                    && f.descriptor == format!("L{class_name};")
+                    && (c.access_flags & 0x4000 == 0 || f.access_flags & 0x4000 != 0))
+        });
+        if constant && let Some(value) = loader.get_static(&class_name, &name) {
+            return Ok(Some(value));
         }
+        Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt))
     });
 
     // ---- Shim Pack #3: Optional higher-order methods ----
@@ -8439,6 +8506,18 @@ fn register_default_mod_shims_with_state(
     });
     // HotSpot initializes Reference at VM startup. For a lazy JDK index,
     // run its original initializer before the first shared-service read.
+    // The embedded VM starts after System.initPhase1. Install the JDK's own
+    // accessor lazily, preserving an already installed provider.
+    reg_ctx(loader, &state, &mut count, "jdk/internal/access/SharedSecrets", "getJavaLangAccess", "()Ljdk/internal/access/JavaLangAccess;", |loader, _, rt, _| {
+        let owner = "jdk/internal/access/SharedSecrets";
+        loader.ensure_initialized(owner, rt)?;
+        if loader.get_static(owner, "javaLangAccess").is_none_or(is_null_value) {
+            loader.invoke_static("java/lang/System", "setJavaLangAccess", "()V", &[], rt)?;
+        }
+        let access = loader.get_static(owner, "javaLangAccess").filter(|v| !is_null_value(*v))
+            .ok_or_else(|| "System.setJavaLangAccess did not install a provider".to_owned())?;
+        Ok(Some(access))
+    });
     reg_ctx(loader, &state, &mut count, "jdk/internal/access/SharedSecrets", "getJavaLangRefAccess", "()Ljdk/internal/access/JavaLangRefAccess;", |loader, _, rt, _| {
         loader.ensure_initialized("jdk/internal/access/SharedSecrets", rt)?;
         loader.ensure_initialized("java/lang/ref/Reference", rt)?;
@@ -9683,7 +9762,26 @@ fn register_wave2_shims(
             Ok(None)
         },
     );
+    for owner in ["java/lang/Throwable", "java/lang/Exception", "java/lang/RuntimeException", "java/lang/IllegalArgumentException", "java/lang/IllegalStateException"] {
+        reg(loader, state, count, owner, "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V", move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            st.exceptions.insert(handle.0, (owner.to_owned(), exception_message_arg(rt, args, 1)));
+            set_object_prop(&mut st, handle, "detailMessage", args[1]);
+            set_object_prop(&mut st, handle, "cause", args[2]);
+            Ok(None)
+        });
+    }
+    let init_error = "java/lang/ExceptionInInitializerError";
+    reg(loader, state, count, init_error, "<init>", "(Ljava/lang/Throwable;)V", |state, _, args| {
+        set_object_prop(&mut lock(state), recv_handle(args)?, "cause", args[1]);
+        Ok(None)
+    });
+    reg(loader, state, count, init_error, "getException", "()Ljava/lang/Throwable;", |state, _, args| {
+        Ok(Some(object_prop_get(&lock(state), recv_handle(args)?, "cause")))
+    });
     for owner in [
+        init_error,
         "java/lang/Throwable",
         "java/lang/Exception",
         "java/lang/RuntimeException",
@@ -9693,22 +9791,19 @@ fn register_wave2_shims(
         "java/lang/AssertionError",
         "java/lang/MatchException",
     ] {
-        reg(
-            loader,
-            state,
-            count,
-            owner,
-            "getMessage",
-            "()Ljava/lang/String;",
-            |state, rt, args| {
-                let handle = recv_handle(args)?;
-                let message = lock(state)
-                    .exceptions
-                    .get(&handle.0)
-                    .map_or_else(String::new, |entry| entry.1.clone());
-                Ok(Some(JValue::Ref(rt.heap.alloc_string(message))))
-            },
-        );
+        reg_ctx(loader, state, count, owner, "getMessage", "()Ljava/lang/String;", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            // A missing message is null. Preserve an explicitly supplied empty
+            // string (and its identity) as well as real JDK throwable fields.
+            if let Some(detail) = st.object_props.get(&handle.0).and_then(|p| p.get("detailMessage")) {
+                return Ok(Some(*detail));
+            }
+            if let Some((_, message)) = st.exceptions.get(&handle.0) {
+                return Ok(Some(JValue::Ref(rt.heap.alloc_string(message.clone()))));
+            }
+            Ok(Some(loader.get_instance_field_by_name(handle, "detailMessage", rt).unwrap_or(JValue::Null)))
+        });
         reg(
             loader,
             state,
@@ -10448,8 +10543,19 @@ fn register_pack4_shims(
                 additions.push(array_elem_of(rt, array, index).unwrap_or(JValue::Null));
             }
         }
-        let changed = !additions.is_empty();
-        lock(state).lists.entry(handle.0).or_default().extend(additions);
+        let mut st = lock(state);
+        let mut changed = false;
+        if st.sets.contains_key(&handle.0) {
+            for value in additions {
+                if !st.sets[&handle.0].iter().any(|v| values_equal(rt, &st, *v, value)) {
+                    st.sets.entry(handle.0).or_default().push(value);
+                    changed = true;
+                }
+            }
+        } else {
+            changed = !additions.is_empty();
+            st.lists.entry(handle.0).or_default().extend(additions);
+        }
         Ok(Some(JValue::I32(i32::from(changed))))
     });
 
@@ -10726,9 +10832,15 @@ fn register_pack4_shims(
         "java/util/concurrent/ConcurrentHashMap",
     ];
     for owner in map_owners {
-        reg(loader, state, count, owner, "<init>", "()V", |state, _, args| {
+        reg(loader, state, count, owner, "<init>", "()V", move |state, _, args| {
             let handle = recv_handle(args)?;
-            lock(state).maps.insert(handle.0, HashMap::new());
+            let mut st = lock(state);
+            st.maps.insert(handle.0, HashMap::new());
+            if matches!(owner, "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/concurrent/ConcurrentHashMap") {
+                st.map_order.insert(handle.0, MapOrder {
+                    linked: owner == "java/util/LinkedHashMap", capacity: 16, entries: Vec::new(),
+                });
+            }
             Ok(None)
         });
         reg(loader, state, count, owner, "<init>", "(I)V", |state, _, args| {
@@ -10757,6 +10869,7 @@ fn register_pack4_shims(
                 let value = args.get(2).copied().unwrap_or(JValue::Null);
                 let mut st = lock(state);
                 let key = key_of(rt, &st, key_value);
+                note_key(&mut st, handle, &key);
                 st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
                 let old = st.maps.entry(handle.0).or_default().insert(key, value);
                 Ok(Some(old.unwrap_or(JValue::Null)))
@@ -10768,6 +10881,7 @@ fn register_pack4_shims(
             let value = args.get(2).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
             let key = key_of(rt, &st, key_value);
+            note_key(&mut st, handle, &key);
             st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
             let old = st.maps.entry(handle.0).or_default().insert(key, value);
             Ok(Some(old.unwrap_or(JValue::Null)))
@@ -10808,6 +10922,7 @@ fn register_pack4_shims(
             if let Some(kmap) = st.map_keys.get_mut(&handle.0) {
                 kmap.remove(&key);
             }
+            if let Some(order) = st.map_order.get_mut(&handle.0) { order.entries.retain(|k| k != &key); }
             let old = st.maps.get_mut(&handle.0).and_then(|map| map.remove(&key));
             Ok(Some(old.unwrap_or(JValue::Null)))
         });
@@ -10821,6 +10936,7 @@ fn register_pack4_shims(
             let old = match existing {
                 Some(existing) if !is_null_value(existing) => existing,
                 _ => {
+                    note_key(&mut st, handle, &key);
                     st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
                     st.maps.entry(handle.0).or_default().insert(key, value);
                     JValue::Null
@@ -10842,6 +10958,11 @@ fn register_pack4_shims(
                 })
                 .unwrap_or_default();
             let mut st = lock(state);
+            if let Some(src) = args[1].as_ref() {
+                for key in ordered_keys(&st, src, &source) {
+                    note_key(&mut st, handle, &key);
+                }
+            }
             st.maps.entry(handle.0).or_default().extend(source);
             st.map_keys.entry(handle.0).or_default().extend(source_keys);
             Ok(None)
@@ -10861,6 +10982,7 @@ fn register_pack4_shims(
             let mut st = lock(state);
             if let Some(map) = st.maps.get_mut(&handle.0) {
                 map.clear();
+                if let Some(order) = st.map_order.get_mut(&handle.0) { order.entries.clear(); }
             }
             if let Some(kmap) = st.map_keys.get_mut(&handle.0) {
                 kmap.clear();
@@ -10886,9 +11008,7 @@ fn register_pack4_shims(
             let mut st = lock(state);
             let values: Vec<JValue> = {
                 let map = st.maps.get(&handle.0).cloned().unwrap_or_default();
-                let mut pairs: Vec<(String, JValue)> = map.into_iter().collect();
-                pairs.sort_by(|a, b| a.0.cmp(&b.0));
-                pairs.into_iter().map(|(_, value)| value).collect()
+                ordered_keys(&st, handle, &map).into_iter().map(|k| map[&k]).collect()
             };
             let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
             st.lists.insert(list_handle.0, values);
@@ -10904,9 +11024,9 @@ fn register_pack4_shims(
                     st.map_keys.get(&handle.0).cloned().unwrap_or_default(),
                 )
             };
-            let mut pairs: Vec<(String, JValue)> = map.into_iter().collect();
-            pairs.sort_by(|a, b| a.0.cmp(&b.0));
-            for (key, value) in pairs {
+            let keys = ordered_keys(&lock(state), handle, &map);
+            for key in keys {
+                let value = map[&key];
                 let key_value = preserved
                     .get(&key)
                     .copied()
@@ -10932,6 +11052,7 @@ fn register_pack4_shims(
             let computed = invoke_function(loader, rt, function, key_value)?;
             if !is_null_value(computed) {
                 let mut st = lock(state);
+                note_key(&mut st, handle, &key);
                 st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
                 st.maps.entry(handle.0).or_default().insert(key, computed);
             }
@@ -10955,12 +11076,14 @@ fn register_pack4_shims(
                 let mut st = lock(state);
                 if let Some(map) = st.maps.get_mut(&handle.0) {
                     map.remove(&key);
+                    if let Some(order) = st.map_order.get_mut(&handle.0) { order.entries.retain(|k| k != &key); }
                 }
                 if let Some(kmap) = st.map_keys.get_mut(&handle.0) {
                     kmap.remove(&key);
                 }
             } else {
                 let mut st = lock(state);
+                note_key(&mut st, handle, &key);
                 st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
                 st.maps.entry(handle.0).or_default().insert(key, merged);
             }
@@ -12642,8 +12765,9 @@ fn register_pack4_shims(
         }));
     }
 
-    // DynamicOps JsonOps/NbtOps static instances
-    for (owner, field) in [("net/minecraft/nbt/NbtOps", "INSTANCE"), ("com/mojang/serialization/JsonOps", "INSTANCE"), ("com/mojang/serialization/JsonOps", "COMPRESSED")] {
+    // JsonOps uses the executable DFU provider, including its compression flag.
+    {
+        let (owner, field) = ("net/minecraft/nbt/NbtOps", "INSTANCE");
         let captured = state.clone();
         loader.register_static_field_factory(owner, field, "Lcom/mojang/serialization/DynamicOps;", Arc::new(move |rt| {
             let handle = rt.heap.alloc_instance(SHIM_CLASS_DYNAMIC_OPS, 0);
@@ -12672,22 +12796,13 @@ fn register_pack4_shims(
         lock(state).constructors.insert(constructor.0, class_name);
         Ok(Some(JValue::Ref(constructor)))
     });
-    reg_ctx(loader, state, count, "java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", |loader, state, rt, args| {
-        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getEnumConstants class missing".to_owned())?;
-        let class_name = loader
-            .class_name_of_object(class_handle)
-            .map(str::to_owned)
-            .unwrap_or_else(|| "java/lang/Object".to_owned());
-        let values_desc = format!("()[L{class_name};");
-        let values = loader
-            .invoke_static(&class_name, "values", &values_desc, &[], rt)
-            .ok()
-            .flatten();
-        if let Some(JValue::Ref(array)) = values {
-            return Ok(Some(JValue::Ref(array)));
+    reg_ctx(loader, state, count, "java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", |loader, _, rt, args| {
+        let mirror = recv_handle(args)?;
+        let owner = loader.class_name_of_object(mirror).ok_or_else(|| "invalid Class receiver".to_owned())?.to_owned();
+        if !loader.ensure_class_loaded(&owner) || !loader.is_enum(&owner) {
+            return Ok(Some(JValue::Null));
         }
-        let _ = state;
-        Ok(Some(alloc_object_array(rt, &[])))
+        loader.invoke_static(&owner, "values", &format!("()[L{owner};"), &[], rt)
     });
     {
         let owner = "java/lang/reflect/Field";

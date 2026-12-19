@@ -1,7 +1,9 @@
-//! A directory-only namespace for isolated mod execution. File and NIO
-//! share it. Unmounted access and unsupported options must stay visible.
+//! An in-memory namespace for isolated mod execution. File and NIO share
+//! its directories and regular files; nothing reaches the host disk.
+//! Unmounted access and unsupported options must stay visible.
 use super::*;
 use crate::classloader::{SHIM_CLASS_DIRECTORY_ATTRIBUTES, SHIM_CLASS_DIRECTORY_PROVIDER};
+use channels::{EXISTS, IsolatedFile};
 use std::path::{Component, Path, PathBuf};
 
 const WINDOWS: &str = "java/io/WinNTFileSystem";
@@ -12,6 +14,7 @@ const CHANNEL: &str = "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attri
 const MISSING: &str = "java/nio/file/NoSuchFileException";
 const OPEN_OPTION: &str = "java/nio/file/StandardOpenOption";
 
+mod channels;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +23,17 @@ pub(super) struct Directories {
     provider: Option<ObjHandle>,
     file_path_slot: Option<usize>,
     entries: HashMap<PathBuf, PathBuf>,
+    files: HashMap<PathBuf, IsolatedFile>,
+    channels: HashMap<ObjHandle, channels::Channel>,
+    /// Attribute snapshots of regular files and the size they reported.
+    file_attributes: HashMap<ObjHandle, u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Missing,
+    Directory,
+    File,
 }
 
 fn key(path: &Path) -> PathBuf {
@@ -58,16 +72,30 @@ impl Directories {
                 }
                 _ => return Err("path escapes isolated game directory".into()),
             }
-            if let Some(canonical) = self.entries.get(&key(&result)) {
+            let name = key(&result);
+            if let Some(canonical) = self.entries.get(&name) {
                 result = canonical.clone();
+            } else if let Some(file) = self.files.get(&name) {
+                result = file.path.clone();
             }
         }
         Ok(result)
     }
 
+    fn kind(&self, path: &Path) -> Kind {
+        let name = key(path);
+        if self.entries.contains_key(&name) {
+            Kind::Directory
+        } else if self.files.contains_key(&name) {
+            Kind::File
+        } else {
+            Kind::Missing
+        }
+    }
+
     fn create(&mut self, path: PathBuf) -> Result<(), &'static str> {
-        if self.entries.contains_key(&key(&path)) {
-            return Err("java/nio/file/FileAlreadyExistsException");
+        if self.kind(&path) != Kind::Missing {
+            return Err(EXISTS);
         }
         if !path
             .parent()
@@ -114,38 +142,6 @@ fn nio_path(
     resolve_path(st, loader, rt, args)
 }
 
-fn check_open_options(
-    loader: &mut ModClassLoader,
-    rt: &mut McRuntime,
-    options: &[JValue],
-) -> Result<(), ClassLoadError> {
-    // Files.readAllBytes uses Collections.emptySet(). Only a known empty
-    // set or an explicit READ can be treated as an ordinary read.
-    if options.is_empty() {
-        return Ok(());
-    }
-    if options.iter().copied().any(is_null_value) {
-        return Err(exception(loader, rt, "java/lang/NullPointerException"));
-    }
-    let has = |name| {
-        loader
-            .get_static(OPEN_OPTION, name)
-            .is_some_and(|v| options.contains(&v))
-    };
-    if has("APPEND") && (has("READ") || has("TRUNCATE_EXISTING")) {
-        return Err(exception(loader, rt, "java/lang/IllegalArgumentException"));
-    }
-    if options.len() == 1 && has("READ") {
-        return Ok(());
-    }
-    if has("WRITE") || has("APPEND") {
-        return Err("isolated directory provider cannot open writable channels"
-            .to_owned()
-            .into());
-    }
-    Err("unsupported isolated channel options".to_owned().into())
-}
-
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
@@ -169,6 +165,7 @@ pub(super) fn register(
     for (method, desc) in [
         ("getBooleanAttributes0", "(Ljava/io/File;)I"),
         ("createDirectory0", "(Ljava/io/File;)Z"),
+        ("checkAccess0", "(Ljava/io/File;I)Z"),
     ] {
         reg_ctx(
             loader,
@@ -194,12 +191,13 @@ pub(super) fn register(
                     return Ok(Some(JValue::I32(0)));
                 }
                 let path = dirs.resolve(loader, &value)?;
-                let result = if method == "createDirectory0" {
-                    i32::from(dirs.create(path).is_ok())
-                } else if dirs.entries.contains_key(&key(&path)) {
-                    1 | 4 // BA_EXISTS | BA_DIRECTORY
-                } else {
-                    0
+                let result = match (method, dirs.kind(&path)) {
+                    ("createDirectory0", _) => i32::from(dirs.create(path).is_ok()),
+                    // Every mounted entry is readable, writable and executable.
+                    ("checkAccess0", kind) => i32::from(kind != Kind::Missing),
+                    (_, Kind::Directory) => 1 | 4, // BA_EXISTS | BA_DIRECTORY
+                    (_, Kind::File) => 1 | 2,      // BA_EXISTS | BA_REGULAR
+                    (_, Kind::Missing) => 0,
                 };
                 Ok(Some(JValue::I32(result)))
             },
@@ -263,11 +261,12 @@ pub(super) fn register(
                     return Err("unsupported isolated access mode".to_owned().into());
                 }
             }
-            // All mounted directories are readable, writable and traversable.
-            // An empty mode array is the ancestor probe in createDirectories.
+            // All mounted entries are readable, writable and traversable.
+            // An empty mode array is the existence probe in createDirectories
+            // and Files.notExists.
             let mut st = lock(state);
             let path = resolve_path(&mut st, loader, rt, args)?;
-            if !st.directories.entries.contains_key(&key(&path)) {
+            if st.directories.kind(&path) == Kind::Missing {
                 return Err(exception(loader, rt, MISSING));
             }
             Ok(None)
@@ -284,21 +283,21 @@ pub(super) fn register(
             if args[1..].iter().copied().any(is_null_value) {
                 return Err(exception(loader, rt, "java/lang/NullPointerException"));
             }
-            let mut st = lock(state);
             let set = recv_handle(&args[2..])?;
-            let options = st
+            let options = lock(state)
                 .sets
                 .get(&set.0)
+                .cloned()
                 .ok_or_else(|| "untracked channel option set".to_owned())?;
-            check_open_options(loader, rt, options)?;
-            let path = nio_path(&mut st, loader, rt, args)?;
-            let class = if st.directories.entries.contains_key(&key(&path)) {
-                // Windows refuses a directory handle for an ordinary file read.
-                "java/nio/file/AccessDeniedException"
-            } else {
-                MISSING
-            };
-            Err(exception(loader, rt, class))
+            let options = channels::parse_options(loader, rt, &options)?;
+            let path = nio_path(&mut lock(state), loader, rt, args)?;
+            let planned = lock(state).directories.plan(path, options);
+            let plan = planned.map_err(|class| exception(loader, rt, class))?;
+            let handle = channels::alloc_channel(loader, rt)?;
+            let mut st = lock(state);
+            let channel = st.directories.apply(plan);
+            st.directories.channels.insert(handle, channel);
+            Ok(Some(JValue::Ref(handle)))
         },
     );
     reg_ctx(
@@ -312,7 +311,7 @@ pub(super) fn register(
             let mut st = lock(state);
             let path = nio_path(&mut st, loader, rt, args)?;
             Ok(Some(JValue::I32(i32::from(
-                st.directories.entries.contains_key(&key(&path)),
+                st.directories.kind(&path) != Kind::Missing,
             ))))
         },
     );
@@ -349,15 +348,17 @@ pub(super) fn register(
                 }
                 let mut st = lock(state);
                 let path = nio_path(&mut st, loader, rt, args)?;
-                if !st.directories.entries.contains_key(&key(&path)) {
+                if st.directories.kind(&path) == Kind::Missing {
                     if method == "readAttributesIfExists" {
                         return Ok(Some(JValue::Null));
                     }
                     return Err(exception(loader, rt, MISSING));
                 }
-                Ok(Some(JValue::Ref(
-                    rt.heap.alloc_instance(SHIM_CLASS_DIRECTORY_ATTRIBUTES, 0),
-                )))
+                let attributes = rt.heap.alloc_instance(SHIM_CLASS_DIRECTORY_ATTRIBUTES, 0);
+                if let Some(size) = st.directories.size_of(&path) {
+                    st.directories.file_attributes.insert(attributes, size);
+                }
+                Ok(Some(JValue::Ref(attributes)))
             },
         );
     }
@@ -369,13 +370,42 @@ pub(super) fn register(
             ATTRS,
             method,
             "()Z",
-            move |_, rt, args| {
-                if rt.heap.class_id_of(recv_handle(args)?) != Some(SHIM_CLASS_DIRECTORY_ATTRIBUTES)
-                {
-                    return Err("unsupported attributes receiver".into());
-                }
-                Ok(Some(JValue::I32(i32::from(method == "isDirectory"))))
+            move |state, rt, args| {
+                let file = attributes(state, rt, args)?.is_some();
+                let kind = if file { "isRegularFile" } else { "isDirectory" };
+                Ok(Some(JValue::I32(i32::from(method == kind))))
             },
         );
     }
+    reg(
+        loader,
+        state,
+        count,
+        ATTRS,
+        "size",
+        "()J",
+        |state, rt, args| {
+            let size = attributes(state, rt, args)?
+                .ok_or_else(|| "isolated directories do not report a size".to_owned())?;
+            Ok(Some(JValue::I64(size as i64)))
+        },
+    );
+    channels::register(loader, state, count);
+}
+
+/// The reported size of a regular file snapshot, or `None` for a directory.
+fn attributes(
+    state: &Arc<Mutex<ShimState>>,
+    rt: &McRuntime,
+    args: &[JValue],
+) -> Result<Option<u64>, String> {
+    let handle = recv_handle(args)?;
+    if rt.heap.class_id_of(handle) != Some(SHIM_CLASS_DIRECTORY_ATTRIBUTES) {
+        return Err("unsupported attributes receiver".into());
+    }
+    Ok(lock(state)
+        .directories
+        .file_attributes
+        .get(&handle)
+        .copied())
 }

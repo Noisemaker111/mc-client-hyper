@@ -9,6 +9,18 @@ const TWO: &str = "(FF)Lnet/minecraft/world/level/block/state/BlockBehaviour$Pro
 const SOUND: &str = "(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
 const COLOR: &str = "(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
 const FUNCTION: &str = "(Ljava/util/function/Function;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+const LIGHT: &str = "(Ljava/util/function/ToIntFunction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+const PREDICATE: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$StatePredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+const SPAWN: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$StateArgumentPredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+const CALLBACKS: [(&str, &str, &str); 7] = [
+    ("emissiveRendering", PREDICATE, "emissiveRendering"),
+    ("hasPostProcess", PREDICATE, "hasPostProcess"),
+    ("isRedstoneConductor", PREDICATE, "isRedstoneConductor"),
+    ("isSuffocating", PREDICATE, "isSuffocating"),
+    ("isValidSpawn", SPAWN, "isValidSpawn"),
+    ("isViewBlocking", PREDICATE, "isViewBlocking"),
+    ("lightLevel", LIGHT, "lightEmission"),
+];
 const APPLY: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
 const FLAG: &str = "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
 const PUSH: &str = "(Lnet/minecraft/world/level/material/PushReaction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
@@ -111,6 +123,17 @@ pub(super) fn register(
             },
         );
     }
+    reg_ctx(
+        loader,
+        state,
+        count,
+        OWNER,
+        "instabreak",
+        FLAG,
+        |loader, _, rt, args| {
+            loader.invoke_virtual(recv_handle(args)?, "strength", ONE, &[JValue::F64(0.0)], rt)
+        },
+    );
     for (descriptor, resistance_index) in [(ONE, 1), (TWO, 2)] {
         reg_ctx(
             loader,
@@ -174,7 +197,10 @@ pub(super) fn register(
         ("mapColor", FUNCTION, "mapColor"),
         ("sound", SOUND, "soundType"),
         ("pushReaction", PUSH, "pushReaction"),
-    ] {
+    ]
+    .into_iter()
+    .chain(CALLBACKS)
+    {
         reg_ctx(
             loader,
             state,
@@ -260,6 +286,72 @@ mod tests {
                 Some(value),
                 "{field}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires MCHYPER_MAPPED_SERVER_JAR and MCHYPER_CONSTRUCTOR_RUN"]
+    fn callback_setters_match_original_field_writes() {
+        use crate::platform_loader::PlatformClassIndex;
+        let jar = std::env::var_os("MCHYPER_MAPPED_SERVER_JAR").unwrap();
+        let index = PlatformClassIndex::from_jars(vec![jar.into()]);
+        let run = std::path::PathBuf::from(std::env::var_os("MCHYPER_CONSTRUCTOR_RUN").unwrap());
+        let libraries = std::fs::read_to_string(run.join("libraries.tsv")).unwrap();
+        let platform = Arc::new(PlatformClassIndex::from_jars(
+            libraries
+                .lines()
+                .map(|row| std::path::PathBuf::from(row.split_once('\t').unwrap().1))
+                .collect::<Vec<_>>(),
+        ));
+        for original in [true, false] {
+            let mut loader = ModClassLoader::new();
+            let (_, probe) = register_default_mod_shims_with_probe(&mut loader);
+            let mut rt = McRuntime::new();
+            loader.set_platform_index(platform.clone());
+            let p = if original {
+                // Explicit definitions execute the original methods. Allocate
+                // only the receiver so construction cannot mask a setter error.
+                loader
+                    .define_class_bytes(&index.load_class_bytes(OWNER).unwrap())
+                    .unwrap();
+                loader.new_instance(OWNER, &mut rt).unwrap()
+            } else {
+                properties(&mut loader, &mut rt)
+            };
+            let read = |loader: &ModClassLoader, rt: &McRuntime, field: &str| {
+                if original {
+                    loader.get_instance_field_by_name(p, field, rt).unwrap()
+                } else {
+                    probe.object_prop(p, field)
+                }
+            };
+            let mut stored = Vec::new();
+            for (method, desc, field) in CALLBACKS {
+                let callback = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+                assert_eq!(
+                    loader.invoke_virtual(p, method, desc, &[callback], &mut rt),
+                    Ok(Some(JValue::Ref(p)))
+                );
+                stored.push((field, callback));
+            }
+            loader
+                .invoke_virtual(p, "strength", ONE, &[JValue::F64(7.0)], &mut rt)
+                .unwrap();
+            assert_eq!(read(&loader, &rt, "explosionResistance"), JValue::F64(7.0));
+            assert_eq!(
+                loader.invoke_virtual(p, "instabreak", FLAG, &[], &mut rt),
+                Ok(Some(JValue::Ref(p)))
+            );
+            for (field, value) in stored {
+                assert_eq!(
+                    read(&loader, &rt, field),
+                    value,
+                    "{field} original={original}"
+                );
+            }
+            for field in ["explosionResistance", "destroyTime"] {
+                assert_eq!(read(&loader, &rt, field), JValue::F64(0.0));
+            }
         }
     }
 

@@ -1,6 +1,13 @@
 use super::*;
+use channels::Options;
 
 const CREATE: &str = "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)V";
+const NOT_WRITABLE: &str = "java/nio/channels/NonWritableChannelException";
+const NOT_READABLE: &str = "java/nio/channels/NonReadableChannelException";
+const CLOSED: &str = "java/nio/channels/ClosedChannelException";
+const ILLEGAL: &str = "java/lang/IllegalArgumentException";
+
+mod comparison;
 
 fn mounted() -> (ModClassLoader, McRuntime, Arc<Mutex<ShimState>>, ObjHandle) {
     let mut loader = ModClassLoader::new();
@@ -20,6 +27,15 @@ fn thrown(result: Result<Option<JValue>, ClassLoadError>, expected: &str) {
     match result {
         Err(ClassLoadError::JavaException { class, .. }) => assert_eq!(class, expected),
         other => panic!("expected {expected}, received {other:?}"),
+    }
+}
+
+fn bridge(result: Result<Option<JValue>, ClassLoadError>, expected: &str) {
+    match result {
+        Err(ClassLoadError::NativeBridgeError(reason)) => {
+            assert!(reason.contains(expected), "{reason}");
+        }
+        other => panic!("expected bridge error {expected}, received {other:?}"),
     }
 }
 
@@ -54,18 +70,196 @@ fn parent_probe_tracks_directory_creation_and_missing_children() {
     assert_eq!(call("checkAccess", ACCESS, child, empty).unwrap(), None);
 }
 
+// Expected values are the JDK 21 Windows results recorded by comparison.rs.
 #[test]
-fn channel_reads_distinguish_missing_from_directory_and_never_fake_writes() {
+fn channels_create_write_truncate_append_and_reopen_one_file() {
+    let (loader, mut rt, ..) = mounted();
+    let mut dirs = Directories::default();
+    let path = dirs.resolve(&loader, "config/seek.bin").unwrap();
+    let mut open = |dirs: &mut Directories, o: Options| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+        let channel = dirs.open(path.clone(), o)?;
+        dirs.channels.insert(handle, channel);
+        Ok::<_, &str>(handle)
+    };
+    let rw = Options {
+        read: true,
+        write: true,
+        create_new: true,
+        ..Options::default()
+    };
+    let ch = open(&mut dirs, rw).unwrap();
+    assert_eq!(dirs.kind(&path), Kind::File);
+    assert_eq!(dirs.write(ch, &[1, 2, 3, 4, 5]).unwrap(), 5);
+    assert_eq!(dirs.position(ch, None).unwrap(), Ok(5));
+    dirs.position(ch, Some(i64::MAX)).unwrap().unwrap();
+    assert_eq!(dirs.write(ch, &[]).unwrap(), 0);
+    assert!(dirs.write(ch, &[9]).is_err());
+    assert_eq!(dirs.position(ch, None).unwrap(), Ok(i64::MAX as u64));
+    assert_eq!(dirs.size(ch).unwrap(), Ok(5));
+    assert_eq!(dirs.position(ch, Some(8)).unwrap(), Ok(8));
+    dirs.write(ch, &[9]).unwrap();
+    assert_eq!(dirs.size(ch).unwrap(), Ok(9));
+    dirs.position(ch, Some(1)).unwrap().unwrap();
+    assert_eq!(dirs.read(ch, 4).unwrap(), Some(vec![2, 3, 4, 5]));
+    assert_eq!(dirs.truncate(ch, 3).unwrap(), Ok(()));
+    assert_eq!(
+        (dirs.size(ch).unwrap(), dirs.position(ch, None).unwrap()),
+        (Ok(3), Ok(3))
+    );
+    assert_eq!(dirs.truncate(ch, 10).unwrap(), Ok(()));
+    assert_eq!(dirs.size(ch).unwrap(), Ok(3));
+    dirs.position(ch, Some(7)).unwrap().unwrap();
+    dirs.truncate(ch, 5).unwrap().unwrap();
+    assert_eq!(dirs.position(ch, None).unwrap(), Ok(5));
+    dirs.position(ch, Some(20)).unwrap().unwrap();
+    assert_eq!(dirs.read(ch, 2).unwrap(), None);
+    dirs.position(ch, Some(0)).unwrap().unwrap();
+    dirs.write(ch, &[8, 9]).unwrap();
+    assert_eq!(dirs.position(ch, Some(-1)).unwrap(), Err(ILLEGAL));
+    assert_eq!(dirs.truncate(ch, -1).unwrap(), Err(ILLEGAL));
+    dirs.close(ch).unwrap();
+    dirs.close(ch).unwrap();
+    assert!(!dirs.is_open(ch).unwrap());
+    assert_eq!(dirs.size(ch).unwrap(), Err(CLOSED));
+    assert_eq!(dirs.check(ch, true).unwrap(), Err(CLOSED));
+    assert_eq!(dirs.position(ch, None).unwrap(), Err(CLOSED));
+
+    let reader = open(&mut dirs, Options::default()).unwrap();
+    assert_eq!(dirs.read(reader, 8).unwrap(), Some(vec![8, 9, 3]));
+    assert_eq!(dirs.check(reader, true).unwrap(), Err(NOT_WRITABLE));
+    assert_eq!(dirs.truncate(reader, 1).unwrap(), Err(NOT_WRITABLE));
+    let append = Options {
+        append: true,
+        ..Options::default()
+    };
+    let appender = open(&mut dirs, append).unwrap();
+    assert_eq!(dirs.position(appender, None).unwrap(), Ok(3));
+    dirs.position(appender, Some(1)).unwrap().unwrap();
+    dirs.write(appender, &[6]).unwrap();
+    assert_eq!(dirs.position(appender, None).unwrap(), Ok(4));
+    assert_eq!(dirs.check(appender, false).unwrap(), Err(NOT_READABLE));
+    // The earlier reader shares the file and sees the appended byte.
+    assert_eq!(dirs.read(reader, 8).unwrap(), Some(vec![6]));
+    let truncating = Options {
+        write: true,
+        create: true,
+        truncate: true,
+        ..Options::default()
+    };
+    let writer = open(&mut dirs, truncating).unwrap();
+    assert_eq!(dirs.size(writer).unwrap(), Ok(0));
+    assert_eq!(dirs.size_of(&path), Some(0));
+}
+
+#[test]
+fn channel_opens_reject_directories_duplicates_and_invalid_combinations() {
+    let (loader, ..) = mounted();
+    let mut dirs = Directories::default();
+    let file = dirs.resolve(&loader, "config/a.txt").unwrap();
+    let config = dirs.resolve(&loader, "config").unwrap();
+    let opts = |read, write, append, truncate, create, create_new| Options {
+        read,
+        write,
+        append,
+        truncate,
+        create,
+        create_new,
+    };
+    let fail = |dirs: &mut Directories, path: &PathBuf, o| dirs.open(path.clone(), o).unwrap_err();
+    assert_eq!(
+        fail(
+            &mut dirs,
+            &file,
+            opts(false, false, false, false, false, false)
+        ),
+        MISSING
+    );
+    // CREATE only applies to writers.
+    assert_eq!(
+        fail(
+            &mut dirs,
+            &file,
+            opts(true, false, false, false, true, false)
+        ),
+        MISSING
+    );
+    assert_eq!(
+        fail(
+            &mut dirs,
+            &file,
+            opts(false, true, false, false, false, false)
+        ),
+        MISSING
+    );
+    assert_eq!(dirs.kind(&file), Kind::Missing);
+    let nested = dirs.resolve(&loader, "config/none/x.txt").unwrap();
+    assert_eq!(
+        fail(
+            &mut dirs,
+            &nested,
+            opts(false, true, false, true, true, false)
+        ),
+        MISSING
+    );
+    for o in [
+        opts(true, false, true, false, false, false),
+        opts(false, false, true, true, false, false),
+    ] {
+        assert_eq!(fail(&mut dirs, &file, o), ILLEGAL);
+    }
+    for o in [
+        opts(false, false, false, false, false, false),
+        opts(false, true, false, false, true, false),
+        opts(false, true, false, false, false, true),
+    ] {
+        assert_eq!(fail(&mut dirs, &config, o), channels::DENIED);
+    }
+    dirs.open(file.clone(), opts(false, true, false, false, false, true))
+        .unwrap();
+    assert_eq!(
+        fail(
+            &mut dirs,
+            &file,
+            opts(false, true, false, false, false, true)
+        ),
+        EXISTS
+    );
+    // A file blocks a directory of the same name and children below it.
+    assert_eq!(dirs.create(file.clone()), Err(EXISTS));
+    let child = dirs.resolve(&loader, "config/a.txt/child.txt").unwrap();
+    assert_eq!(
+        fail(
+            &mut dirs,
+            &child,
+            opts(false, true, false, false, false, true)
+        ),
+        MISSING
+    );
+    assert_eq!(dirs.create(child), Err(MISSING));
+}
+
+#[test]
+fn channel_provider_reports_failures_before_creating_anything() {
     let (mut loader, mut rt, state, provider) = mounted();
     let path = path_operations::alloc_path(&mut lock(&state), &mut rt, "config/test.toml".into());
     let attrs = alloc_object_array(&mut rt, &[]);
-    let [read, append, create, write] = ["READ", "APPEND", "CREATE_NEW", "WRITE"].map(|name| {
+    let names = [
+        "READ",
+        "WRITE",
+        "APPEND",
+        "CREATE",
+        "TRUNCATE_EXISTING",
+        "DELETE_ON_CLOSE",
+    ];
+    let [read, write, append, create, truncate, delete] = names.map(|name| {
         let option = JValue::Ref(rt.heap.alloc_string(name));
         loader.set_static(OPEN_OPTION, name, option);
         option
     });
-    let unknown = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0));
-    // Use the JDK entry points selected by Files.readAllBytes and Files.createFile.
+    let foreign = JValue::Ref(rt.heap.alloc_string("NOFOLLOW_LINKS"));
+    let untracked = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0));
+    // Files.readAllBytes passes Collections.emptySet().
     let default = loader
         .invoke_static(
             "java/util/Collections",
@@ -76,19 +270,14 @@ fn channel_reads_distinguish_missing_from_directory_and_never_fake_writes() {
         )
         .unwrap()
         .unwrap();
-    let writable = loader
-        .invoke_static(
-            "java/util/Set",
-            "of",
-            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;",
-            &[create, write],
-            &mut rt,
-        )
-        .unwrap()
-        .unwrap();
     let mut set = |items| alloc_hash_set(&mut rt, &mut lock(&state), items);
     let explicit = set(vec![read]);
-    let invalid = set(vec![read, append]);
+    let read_append = set(vec![read, append]);
+    let append_truncate = set(vec![append, truncate]);
+    let nulls = set(vec![write, JValue::Null]);
+    let deleting = set(vec![write, create, delete]);
+    let linked = set(vec![read, foreign]);
+    let writer = set(vec![write, create, truncate]);
     let mut open = |options| {
         loader.invoke_virtual(
             provider,
@@ -100,14 +289,25 @@ fn channel_reads_distinguish_missing_from_directory_and_never_fake_writes() {
     };
     thrown(open(default), MISSING);
     thrown(open(explicit), MISSING);
-    thrown(open(invalid), "java/lang/IllegalArgumentException");
-    assert!(
-        matches!(open(unknown), Err(ClassLoadError::NativeBridgeError(reason)) if reason.contains("untracked"))
-    );
-    assert!(
-        matches!(open(writable), Err(ClassLoadError::NativeBridgeError(reason)) if reason.contains("writable"))
-    );
-    thrown(open(default), MISSING);
+    thrown(open(read_append), ILLEGAL);
+    thrown(open(append_truncate), ILLEGAL);
+    thrown(open(nulls), "java/lang/NullPointerException");
+    bridge(open(untracked), "untracked");
+    bridge(open(deleting), "DELETE_ON_CLOSE");
+    bridge(open(linked), "unsupported isolated channel option");
+    // Without an indexed JDK there is no FileChannel to return. The open
+    // must fail before the namespace changes.
+    bridge(open(writer), "indexed JDK");
+    let exists = loader
+        .invoke_virtual(
+            provider,
+            "exists",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            &[path, attrs],
+            &mut rt,
+        )
+        .unwrap();
+    assert_eq!(exists, Some(JValue::I32(0)));
     loader
         .invoke_virtual(provider, "createDirectory", CREATE, &[path, attrs], &mut rt)
         .unwrap();
@@ -119,6 +319,6 @@ fn channel_reads_distinguish_missing_from_directory_and_never_fake_writes() {
             &[path, default, attrs],
             &mut rt,
         ),
-        "java/nio/file/AccessDeniedException",
+        channels::DENIED,
     );
 }

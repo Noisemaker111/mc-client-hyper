@@ -264,6 +264,8 @@ pub struct BootstrapMethod {
 /// One parsed `.class` file plus its computed layout/dispatch data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedClass {
+    /// JVMS class access flags, independent of field flags.
+    pub access_flags: u16,
     /// Class-level attributes retain their original constant-pool indices.
     pub(crate) visible_annotations: Vec<u8>,
     pub(crate) visible_type_annotations: Vec<u8>,
@@ -1014,7 +1016,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
             cp.push(CpEntry::Unused);
         }
     }
-    cur.u16()?; // access flags
+    let access_flags = cur.u16()?;
     let this_index = cur.u16()?;
     let super_index = cur.u16()?;
     let name = cp_class_name(&cp, this_index)?;
@@ -1167,6 +1169,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         }
     }
     Ok(LoadedClass {
+        access_flags,
         visible_annotations,
         visible_type_annotations,
         module_providers,
@@ -1516,7 +1519,7 @@ pub extern "C" fn live_put_field(user: *mut (), obj: i32, field_cp: i32, val_bit
 
 /// `getstatic` trampoline callback for live native execution.
 pub extern "C" fn live_get_static(user: *mut (), _obj: i32, field_cp: i32, _val: i64) -> i64 {
-    with_live_field_ctx(user, |loader, rt, defining| {
+    with_live_native_ctx(user, |loader, rt, defining| {
         loader.native_get_static(defining, field_cp, rt)
     })
     .unwrap_or(0)
@@ -1696,6 +1699,8 @@ pub struct ModClassLoader {
     intermediary: Option<Arc<intermediary::Intermediary>>,
     application_index: Option<Arc<PlatformClassIndex>>,
     declaration_index: Option<Arc<PlatformClassIndex>>,
+    enum_index: Option<Arc<PlatformClassIndex>>,
+    enum_failures: BTreeMap<String, ClassLoadError>,
     reflected_classes: BTreeMap<String, LoadedClass>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
@@ -1747,6 +1752,34 @@ impl ModClassLoader {
     pub fn set_declaration_index(&mut self, index: Arc<PlatformClassIndex>) {
         self.reflected_classes.clear();
         self.declaration_index = Some(index);
+    }
+
+    /// Optional executable fallback, independent of reflection declarations.
+    pub fn set_enum_index(&mut self, index: Arc<PlatformClassIndex>) {
+        self.enum_index = Some(index);
+    }
+
+    fn load_enum(&mut self, name: &str) -> bool {
+        let Some(bytes) = self.enum_index.as_ref().and_then(|i| i.load_class_bytes(name)) else {
+            return false;
+        };
+        let Ok(class) = parse_jvm_class(&bytes) else { return false };
+        if class.name != name || class.access_flags & 0x4000 == 0 {
+            return false;
+        }
+        // Constant-specific anonymous subclasses have an enum superclass
+        // already being initialized. Never lift an ordinary sibling.
+        let Some(parent) = class.super_name.as_deref() else { return false };
+        if parent != "java/lang/Enum" && !self.is_enum(parent) {
+            return false;
+        }
+        self.install_class(class).is_ok()
+    }
+
+    pub(crate) fn is_enum(&self, owner: &str) -> bool {
+        self.classes.get(owner).is_some_and(|c| {
+            c.access_flags & 0x4000 != 0 && c.super_name.as_deref() == Some("java/lang/Enum")
+        })
     }
 
     pub(crate) fn declared_class(&mut self, name: &str) -> Option<&LoadedClass> {
@@ -1876,7 +1909,10 @@ impl ModClassLoader {
     /// class id, seeding its static defaults, and rebuilding every
     /// loaded class's inherited field layout / vtable.
     pub fn define_class_bytes(&mut self, bytes: &[u8]) -> Result<String, ClassLoadError> {
-        let mut parsed = parse_jvm_class(bytes)?;
+        self.install_class(parse_jvm_class(bytes)?)
+    }
+
+    fn install_class(&mut self, mut parsed: LoadedClass) -> Result<String, ClassLoadError> {
         if let Some(names) = &self.intermediary {
             names.link(&mut parsed)?;
         }
@@ -1891,6 +1927,7 @@ impl ModClassLoader {
         }
         let super_name = parsed.super_name.clone();
         self.initialized.remove(&name);
+        self.enum_failures.remove(&name);
         self.platform_loaded.remove(&name);
         self.classes.insert(name.clone(), parsed);
         if let Some(sup) = super_name {
@@ -2413,6 +2450,14 @@ impl ModClassLoader {
         if self.initialized.contains(class_name) {
             return Ok(());
         }
+        if let Some(failure) = self.enum_failures.get(class_name) {
+            return Err(match failure {
+                ClassLoadError::JavaException { .. } => {
+                    self.implicit_exception("java/lang/NoClassDefFoundError", rt)
+                }
+                other => other.clone(),
+            });
+        }
         if self.init_stack.iter().any(|name| name == class_name) {
             if from_super && !self.in_clinit_body.contains(class_name) {
                 return Err(ClassLoadError::ClinitCycle(class_name.to_owned()));
@@ -2460,7 +2505,31 @@ impl ModClassLoader {
         if let Some(pos) = self.init_stack.iter().rposition(|name| name == class_name) {
             self.init_stack.remove(pos);
         }
-        if result.is_ok() {
+        if let Err(error) = &result {
+            if self.is_enum(class_name) {
+                self.enum_failures.insert(class_name.to_owned(), error.clone());
+                if let ClassLoadError::JavaException { class, object, .. } = error
+                    && !crate::mod_shims::class_name_is_assignable(self, class, "java/lang/Error")
+                {
+                    let wrapper = self.implicit_exception("java/lang/ExceptionInInitializerError", rt);
+                    if let ClassLoadError::JavaException { object: handle, .. } = &wrapper {
+                        // Root the cause in the wrapper while the exception unwinds.
+                        rt.heap.set_field(*handle, 0, JValue::Ref(*object))
+                            .map_err(|_| invalid("missing initializer cause slot"))?;
+                        if let Some(bound) = self.call_exact_shim(
+                            "java/lang/ExceptionInInitializerError",
+                            "<init>",
+                            "(Ljava/lang/Throwable;)V",
+                            &[JValue::Ref(*handle), JValue::Ref(*object)],
+                            rt,
+                        ) {
+                            bound?;
+                        }
+                    }
+                    return Err(wrapper);
+                }
+            }
+        } else {
             self.initialized.insert(class_name.to_owned());
         }
         result
@@ -2503,7 +2572,7 @@ impl ModClassLoader {
                 } else {
                     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
                 };
-                let arr = self.alloc_array(rt, bytes.len(), JValue::I32(0));
+                let arr = self.alloc_typed_array(rt, CLASS_ARRAY_BYTE, bytes.len(), JValue::I32(0));
                 for (i, &b) in bytes.iter().enumerate() {
                     let _ = self.array_set(rt, arr, i, JValue::I32(i32::from(b as i8)));
                 }
@@ -2586,27 +2655,27 @@ impl ModClassLoader {
         defining_class: &str,
         field_cp: i32,
         rt: &mut McRuntime,
-    ) -> i64 {
+    ) -> Result<i64, ClassLoadError> {
         let Some((owner, name, descriptor)) = self.native_field_ref(defining_class, field_cp)
         else {
-            return 0;
+            return Err(invalid("getstatic without a field reference"));
         };
         let _ = self.ensure_class_loaded(&owner);
         if self.platform_loaded.contains(&owner)
             && let Some(value) = self.resolve_static_field_shim(&owner, &name, &descriptor, rt)
         {
-            return encode_jvalue_bits(value);
+            return Ok(encode_jvalue_bits(value));
         }
         if self.classes.contains_key(&owner) && !self.initialized.contains(&owner) {
-            let _ = self.ensure_initialized(&owner, rt);
+            self.ensure_initialized(&owner, rt)?;
         }
         if let Some(value) = self.get_static(&owner, &name) {
-            return encode_jvalue_bits(value);
+            return Ok(encode_jvalue_bits(value));
         }
         if let Some(value) = self.resolve_static_field_shim(&owner, &name, &descriptor, rt) {
-            return encode_jvalue_bits(value);
+            return Ok(encode_jvalue_bits(value));
         }
-        encode_jvalue_bits(default_value(&descriptor))
+        Err(ClassLoadError::FieldNotFound(format!("{owner}.{name}:{descriptor}")))
     }
 
     /// Writes a static field for a native setter trampoline.
@@ -3243,20 +3312,21 @@ impl ModClassLoader {
         }
         if !self.classes.contains_key(class_name) {
             let application = self.application_index.as_ref().filter(|i| i.contains(class_name));
-            let Some(bytes) = application
+            let platform = application.is_none();
+            if let Some(bytes) = application
                 .or(self.platform_index.as_ref())
                 .and_then(|index| index.load_class_bytes(class_name))
-            else {
+            {
+                if self.define_class_bytes(&bytes).is_err() {
+                    visiting.remove(class_name);
+                    return false;
+                }
+                if platform {
+                    self.platform_loaded.insert(class_name.to_owned());
+                }
+            } else if !self.load_enum(class_name) {
                 visiting.remove(class_name);
                 return false;
-            };
-            let platform = application.is_none();
-            if self.define_class_bytes(&bytes).is_err() {
-                visiting.remove(class_name);
-                return false;
-            }
-            if platform {
-                self.platform_loaded.insert(class_name.to_owned());
             }
             self.lazy_loaded_count += 1;
         }
@@ -4130,18 +4200,9 @@ impl ModClassLoader {
             if self.classes.contains_key(&lambda.owner) {
                 self.ensure_initialized(&lambda.owner, rt)?;
                 let handle = self.allocate_loaded(&lambda.owner, rt)?;
-                let Some((defining, method)) =
-                    self.find_method(&lambda.owner, "<init>", &lambda.descriptor)
-                else {
-                    return Err(ClassLoadError::MethodNotFound(format!(
-                        "{}.<init>{}",
-                        lambda.owner, lambda.descriptor
-                    )));
-                };
-                let mut locals = Vec::with_capacity(combined.len() + 1);
-                locals.push(JValue::Ref(handle));
-                locals.extend(combined);
-                self.execute_method(&defining, &method, &locals, rt)?;
+                // Constructor references and invokespecial must initialize
+                // the same representation even after a platform class loads.
+                self.invoke_constructor(handle, &lambda.owner, &lambda.descriptor, &combined, rt)?;
                 return Ok(Some(JValue::Ref(handle)));
             }
             if self.has_shim_init(&lambda.owner) {
@@ -4803,9 +4864,9 @@ impl ModClassLoader {
         {
             eprintln!("unwinding {} {defining_class}.{}{}", self.exec_depth, method.name, method.descriptor);
         }
-        if let Err(ClassLoadError::NativeBridgeError(message)) = &result
+        if let Err(message) = &result
             && let Ok(filter) = std::env::var("MCHYPER_TRACE_BRIDGE")
-            && message.contains(&filter)
+            && message.to_string().contains(&filter)
         {
             eprintln!("bridge: {defining_class}.{}{}: {message}", method.name, method.descriptor);
         }
@@ -5263,6 +5324,9 @@ impl ModClassLoader {
                 0xB2 | 0xB3 => {
                     let index = read_u16(&code, &mut pc)?;
                     let (ref_class, field_name, descriptor) = cp_member_ref(&cp, index)?;
+                    if self.enum_index.is_some() && descriptor == format!("L{ref_class};") {
+                        self.ensure_class_loaded(&ref_class);
+                    }
                     let mut owner = self.static_owner(&ref_class, &field_name, &descriptor);
                     if owner.is_none() {
                         if op == 0xB2
@@ -5361,8 +5425,12 @@ impl ModClassLoader {
                             continue;
                         }
                     }
-                    self.ensure_for_access(&ref_class, Some(defining_class), rt)
-                        .or_else(|_| self.ensure_for_access(&owner, Some(defining_class), rt))?;
+                    // Initialize the declaring class once. A second attempt
+                    // can repeat writes and mask the original exception.
+                    if let Err(error) = self.ensure_for_access(&owner, Some(defining_class), rt) {
+                        pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
+                        continue;
+                    }
                     if op == 0xB2 {
                         let value = self
                             .statics
@@ -5660,11 +5728,16 @@ impl ModClassLoader {
                                 invalid("StringConcatFactory missing recipe string")
                             })?;
                         let mut out = String::new();
-                        let mut arg_iter = idy_args.iter();
+                        let types = descriptor_param_types(&idy_descriptor)?;
+                        let mut arg_iter = idy_args.iter().zip(types);
                         for ch in recipe.chars() {
                             if ch == '\u{1}' {
-                                if let Some(value) = arg_iter.next() {
-                                    out.push_str(&indy_arg_string(*value, rt));
+                                if let Some((value, ty)) = arg_iter.next() {
+                                    match (ty.as_str(), *value) {
+                                        ("Z", JValue::I32(v)) => out.push_str(if v == 0 { "false" } else { "true" }),
+                                        ("C", JValue::I32(v)) => out.push_str(&String::from_utf16_lossy(&[v as u16])),
+                                        _ => out.push_str(&indy_arg_string(*value, rt)),
+                                    }
                                 }
                             } else {
                                 out.push(ch);
@@ -5824,7 +5897,7 @@ impl ModClassLoader {
                     let array = pop(&mut stack)?;
                     let handle = match array {
                         JValue::Ref(handle) => handle,
-                        _ => return Err(invalid("arraylength on non-reference")),
+                        _ => return Err(invalid(format!("arraylength on {array:?} at {opcode_pc} in {defining_class}.{frame_name}{frame_desc}"))),
                     };
                     let len = self.array_len(rt, handle)?;
                     stack.push(JValue::I32(len as i32));
