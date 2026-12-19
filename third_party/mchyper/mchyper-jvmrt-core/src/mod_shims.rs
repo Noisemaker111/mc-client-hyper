@@ -3103,6 +3103,16 @@ fn builtin_id(id: &str) -> Option<&'static str> {
         .find(|name| *name == id)
 }
 
+// Generated in registry order by MMT StockRegistries after stock bootstrap.
+fn stock_blocks() -> impl Iterator<Item = (&'static str, &'static str, &'static str, bool)> {
+    include_str!("block_fields_1_21_1.tsv").lines().map(|row| {
+        let (field, rest) = row.split_once('\t').expect("block field");
+        let (descriptor, rest) = rest.split_once('\t').expect("block type");
+        let (id, air) = rest.split_once('\t').expect("block id");
+        (field, descriptor, id, air.parse().expect("block air flag"))
+    })
+}
+
 fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'static str) -> JValue {
     if let Some(value) = st.builtins.get(id) {
         return *value;
@@ -3112,6 +3122,16 @@ fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'static str) ->
     if id != "minecraft:root" {
         let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
         data.holders = registry_holders::Holders::builtin(id, false);
+    }
+    if id == "minecraft:block" {
+        let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+        for (_, _, key, air) in stock_blocks() {
+            let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0);
+            st.blocks_air.insert(handle.0, air);
+            data.order.push(key.to_owned());
+            data.entries.insert(key.to_owned(), JValue::Ref(handle));
+            data.by_value.insert(handle.0, key.to_owned());
+        }
     }
     if id == "minecraft:root" {
         // The two root fields alias one registry. Its entries are the very
@@ -9050,19 +9070,6 @@ fn register_default_mod_shims_with_state(
                 }),
             );
         }
-        for (block_name, is_air) in [("AIR", true), ("STONE", false), ("DIRT", false)] {
-            let captured = state.clone();
-            loader.register_static_field_factory(
-                "net/minecraft/world/level/block/Blocks",
-                block_name,
-                "Lnet/minecraft/world/level/block/Block;",
-                Arc::new(move |rt| {
-                    let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0);
-                    lock(&captured).blocks_air.insert(handle.0, is_air);
-                    JValue::Ref(handle)
-                }),
-            );
-        }
         let captured = state.clone();
         loader.register_static_field_factory(
             "net/minecraft/world/level/block/state/properties/BlockStateProperties",
@@ -9145,48 +9152,24 @@ fn register_default_mod_shims_with_state(
                 );
             }
         }
-        for name in [
-            "AIR",
-            "STONE",
-            "IRON_BLOCK",
-            "PISTON",
-            "OAK_PLANKS",
-            "STONE_BRICKS",
-            "ENDER_CHEST",
-            "OAK_LOG",
-            "SPRUCE_LOG",
-            "SPRUCE_PLANKS",
-            "BIRCH_LOG",
-            "BIRCH_PLANKS",
-            "JUNGLE_LOG",
-            "JUNGLE_PLANKS",
-            "ACACIA_LOG",
-            "ACACIA_PLANKS",
-            "DARK_OAK_LOG",
-            "DARK_OAK_PLANKS",
-            "CRIMSON_STEM",
-            "CRIMSON_PLANKS",
-            "WARPED_STEM",
-            "WARPED_PLANKS",
-            "MANGROVE_LOG",
-            "MANGROVE_PLANKS",
-            "CHERRY_LOG",
-            "CHERRY_PLANKS",
-            "BARRIER",
-        ] {
+        // The field and both registry lookup directions share one per-heap identity.
+        for (name, descriptor, id, _) in stock_blocks() {
             let captured = state.clone();
-            let is_air = name == "AIR";
             loader.register_static_field_factory(
-                "net/minecraft/world/level/block/Blocks",
-                name,
-                "Lnet/minecraft/world/level/block/Block;",
+                "net/minecraft/world/level/block/Blocks", name, descriptor,
                 Arc::new(move |rt| {
-                    let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0);
-                    lock(&captured).blocks_air.insert(handle.0, is_air);
-                    JValue::Ref(handle)
+                    let mut st = lock(&captured);
+                    let registry = builtin_registry(rt, &mut st, "minecraft:block").as_ref().unwrap();
+                    st.registries[&registry.0].entries[id]
                 }),
             );
         }
+        let captured = state.clone();
+        loader.register_static_field_factory(
+            "net/minecraft/core/registries/Registries", "ROOT_REGISTRY_NAME",
+            "Lnet/minecraft/resources/ResourceLocation;",
+            Arc::new(move |rt| alloc_location(rt, &mut lock(&captured), "minecraft".into(), "root".into())),
+        );
         // Stock public static final Item identities, checked by StackFixture.
         // The table only supplies identity. Item-specific behavior is separate.
         for name in include_str!("item_fields_1_21_1.txt").lines() {
@@ -15357,6 +15340,32 @@ mod tests {
                 "minecraft:creative_mode_tab".to_owned(), ns, path);
             assert_eq!(key, expected);
         }
+    }
+
+    #[test]
+    fn stock_block_fields_share_registry_order_and_reverse_lookup() {
+        let mut loader = ModClassLoader::new();
+        let (_, state) = register_default_mod_shims_with_state(&mut loader);
+        let mut rt = McRuntime::new();
+        let owner = "net/minecraft/world/level/block/Blocks";
+        let registry = loader.resolve_static_field_shim("net/minecraft/core/registries/BuiltInRegistries",
+            "BLOCK", "Lnet/minecraft/core/DefaultedRegistry;", &mut rt).unwrap().as_ref().unwrap();
+        let mut handles = std::collections::HashSet::new();
+        for (index, (field, descriptor, id, air)) in stock_blocks().enumerate() {
+            let value = loader.resolve_static_field_shim(owner, field, descriptor, &mut rt).unwrap();
+            let handle = value.as_ref().unwrap().0;
+            assert!(handles.insert(handle));
+            let st = lock(&state);
+            let data = &st.registries[&registry.0];
+            assert_eq!(data.order[index], id);
+            assert_eq!(data.entries[id], value);
+            assert_eq!(data.by_value[&handle], id);
+            assert_eq!(st.blocks_air[&handle], air);
+        }
+        assert_eq!(handles.len(), 1060);
+        assert_eq!(loader.resolve_static_field_shim(owner, "WHEAT", "Ljava/lang/Object;", &mut rt), None);
+        assert_eq!(loader.resolve_static_field_shim(owner, "UNDECLARED", "Lnet/minecraft/world/level/block/Block;", &mut rt), None);
+        assert!(rt.registered_mod_entries.is_empty());
     }
 
     #[test]
