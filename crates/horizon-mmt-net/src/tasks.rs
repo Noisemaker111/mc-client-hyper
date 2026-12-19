@@ -25,13 +25,12 @@ struct Contract {
 impl ModdedHandshake {
     pub fn install_neoforge_configuration(&mut self) -> Result<(), String> {
         let layer = horizon_mmt::load_client_layer(None).map_err(|e| e.to_string())?;
-        let data = std::fs::read(
-            layer
-                .root
-                .knowledge_dir()
-                .join("neoforge-network-1.21.1.json"),
-        )
-        .map_err(|e| e.to_string())?;
+        self.install_neoforge_from(&layer.root)
+    }
+
+    pub fn install_neoforge_from(&mut self, root: &horizon_mmt::MmtRoot) -> Result<(), String> {
+        let path = root.knowledge_dir().join("neoforge-network-1.21.1.json");
+        let data = std::fs::read(&path).map_err(|e| format!("MMT contract {}: {e}", path.display()))?;
         let mut contract: Contract = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
         if contract.minecraft != "1.21.1"
             || contract.protocol != 767

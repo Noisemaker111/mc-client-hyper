@@ -57,6 +57,7 @@ pub struct SessionSummary {
     pub total_blocks: usize,
     pub total_items: usize,
     pub wire_channels_registered: usize,
+    pub play_declarations: usize,
     pub payload_types_resolved: usize,
     pub remap_entries: usize,
 }
@@ -83,6 +84,7 @@ pub struct ModpackSession {
     /// One per source jar, never merged (see `horizon-mmt-assets`).
     pub content_mods: Vec<PerJarContentMod>,
     pub wire_surfaces: Vec<JarWireSurface>,
+    pub play_declarations: Vec<horizon_mmt_aot::payload::registration::Declaration>,
     pub declared_payloads: BTreeSet<String>,
     /// Only actual registered handlers are eligible for negotiation.
     pub handshake: ModdedHandshake,
@@ -121,6 +123,7 @@ impl ModpackSession {
             total_blocks,
             total_items,
             wire_channels_registered: self.handshake.channels().count(),
+            play_declarations: self.play_declarations.len(),
             payload_types_resolved: self.declared_payloads.len(),
             remap_entries: 0, // network ids belong to each connection, never the pack
         }
@@ -205,8 +208,9 @@ pub fn prepare_modpack_session_with_snapshot(
     let mut handshake =
         ModdedHandshake::new(mod_loader_for(loader), server_version_for_mc(mc_version));
     if mc_version == "1.21.1" && loader.to_ascii_lowercase().contains("neoforge") {
-        handshake.install_neoforge_configuration()?;
+        handshake.install_neoforge_from(&snapshot.root)?;
     }
+    let mut play_declarations=Vec::new();
     let mut declared_payloads = BTreeSet::new();
     let mut wire_surfaces = Vec::with_capacity(content_mods.len());
     for m in &content_mods {
@@ -215,6 +219,9 @@ pub fn prepare_modpack_session_with_snapshot(
         declared_payloads.extend(surface.resolve_payloads(&m.jar.path, |owner, read| {
             horizon_mmt_aot::payload::payload_id(owner, read)
         }).map_err(|e| format!("payload types {}: {e}", m.jar.file_name))?);
+        play_declarations.extend(surface.registrations(&m.jar.path, |bytes, read| {
+            horizon_mmt_aot::payload::registration::declarations(bytes,read)
+        }).map_err(|e|format!("registration events {}: {e}",m.jar.file_name))?);
         wire_surfaces.push(surface);
     }
 
@@ -231,6 +238,7 @@ pub fn prepare_modpack_session_with_snapshot(
         aot_plan,
         content_mods,
         wire_surfaces,
+        play_declarations,
         declared_payloads,
         handshake,
     })
@@ -473,6 +481,8 @@ mod tests {
             .expect("prepare session");
         let summary = session.summary();
         assert_eq!(summary.content_jars, 1);
+        assert_eq!(summary.wire_channels_registered, 9);
+        assert_eq!(summary.play_declarations, 0);
         assert_eq!(summary.total_blocks, 1);
         assert_eq!(summary.total_items, 2, "{summary:?}");
         assert_eq!(summary.aot_total_jars, 1);

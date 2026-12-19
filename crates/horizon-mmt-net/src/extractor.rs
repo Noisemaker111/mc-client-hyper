@@ -40,7 +40,9 @@ pub struct JarWireSurface {
     pub source_mc_version: Option<String>,
     /// Sorted unique filtered constant-pool refs (UTF8 constants + `Class` names).
     pub references: Vec<String>,
-    /// `CustomPacketPayload$Type<...>` owner classes found in generic signatures/descriptors.
+    /// Classes with a registration event descriptor. Calls still need bytecode validation.
+    pub registration_owners: Vec<String>,
+    /// Payload type owners found in generic signatures and descriptors.
     pub payload_type_owners: Vec<String>,
     /// Raw `CustomPacketPayload$Type` descriptors (with or without a generic owner).
     pub payload_types: Vec<String>,
@@ -51,6 +53,21 @@ pub struct JarWireSurface {
 }
 
 impl JarWireSurface {
+    pub fn registrations<T>(&self, jar:&Path, mut decode:impl FnMut(&[u8],&mut dyn FnMut(&str)->Option<Vec<u8>>)->Vec<T>) -> Result<Vec<T>,ExtractorError> {
+        let mut entries=Vec::new();
+        if self.registration_owners.is_empty(){return Ok(entries)}
+        let mut zip=zip::ZipArchive::new(File::open(jar)?).map_err(|e|ExtractorError::Zip(e.to_string()))?;
+        let mut read=|name:&str| {
+            let mut bytes=Vec::new();
+            zip.by_name(&format!("{name}.class")).ok()?.take(16<<20).read_to_end(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        for owner in &self.registration_owners {
+            if let Some(bytes)=read(owner){entries.extend(decode(&bytes,&mut read));}
+        }
+        Ok(entries)
+    }
+
     /// Golden-transcript entries: `"<namespace>:<ref>"` for every reference.
     pub fn wire_entries(&self) -> Vec<String> {
         self.references
@@ -301,6 +318,7 @@ pub fn extract_wire_surface_from_reader<R: Read + Seek>(
     let mut loader = JarLoader::Unknown;
     let mut source_mc_version: Option<String> = None;
     let mut refs: BTreeSet<String> = BTreeSet::new();
+    let mut registration_owners = BTreeSet::new();
     let mut classes_scanned = 0usize;
 
     let mut names: Vec<String> = Vec::new();
@@ -351,6 +369,12 @@ pub fn extract_wire_surface_from_reader<R: Read + Seek>(
         }
         classes_scanned += 1;
         if let Ok(class_refs) = parse_class_refs(&bytes) {
+            if class_refs.iter().any(|s|s=="(Lnet/neoforged/neoforge/network/event/RegisterPayloadHandlersEvent;)V") {
+                let file = zip.by_index(idx).map_err(|e| ExtractorError::Zip(e.to_string()))?;
+                if let Ok(name) = file.name() && !name.starts_with("META-INF/") {
+                    registration_owners.insert(name.trim_end_matches(".class").to_owned());
+                }
+            }
             for r in class_refs {
                 if is_wire_ref(&r) {
                     refs.insert(r);
@@ -371,6 +395,7 @@ pub fn extract_wire_surface_from_reader<R: Read + Seek>(
         uses_payload_registrar: refs.iter().any(|r| r.contains("PayloadRegistrar")),
         uses_packet_distributor: refs.iter().any(|r| r.contains("PacketDistributor")),
         references: refs.into_iter().collect(),
+        registration_owners:registration_owners.into_iter().collect(),
         payload_type_owners,
         payload_types,
         classes_scanned,

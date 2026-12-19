@@ -66,8 +66,8 @@ fn main() {
                 inspection.cache_root.display(),
             );
             eprintln!(
-                "mcclient-hyper: resolved {} payload types, {} registered channels",
-                summary.payload_types_resolved, summary.wire_channels_registered
+                "mcclient-hyper: resolved {} payload types, {} play declarations, {} registered channels",
+                summary.payload_types_resolved, summary.play_declarations, summary.wire_channels_registered
             );
             if std::env::var("HORIZON_HYPER_COMPILE_AOT").as_deref() == Ok("1") {
                 match horizon_mmt_host::compile_installed_aot(256) {

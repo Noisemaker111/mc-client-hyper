@@ -91,3 +91,6 @@ pub fn payload_id(owner: &str, mut read: impl FnMut(&str) -> Option<Vec<u8>>) ->
     let (target, _, desc) = class.member_ref(operand(&mut code, 0xb3)?)?;
     (target == owner && desc == format!("L{TYPE};")).then_some(id)
 }
+
+#[path = "registration.rs"]
+pub mod registration;
