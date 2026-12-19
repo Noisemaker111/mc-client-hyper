@@ -59,6 +59,8 @@ struct ShimState {
     optionals: HashMap<i32, Option<JValue>>,
     locations: HashMap<i32, (String, String)>,
     block_positions: HashMap<i32, (i32, i32, i32)>,
+    air_item: Option<ObjHandle>,
+    empty_stack: Option<ObjHandle>,
     item_stacks: HashMap<i32, i32>,
     item_ids: HashMap<i32, JValue>,
     item_components: HashMap<i32, HashMap<String, JValue>>,
@@ -869,13 +871,27 @@ fn mirror_field(rt: &mut McRuntime, handle: ObjHandle, slot: usize, value: JValu
     }
 }
 
-fn clamp_count(count: i32) -> i32 {
-    count.clamp(0, 64)
+fn air_item(rt: &mut McRuntime, state: &mut ShimState) -> JValue {
+    let handle = *state.air_item.get_or_insert_with(|| rt.heap.alloc_instance(SHIM_CLASS_ITEM, 0));
+    state.data_components.entry(handle.0).or_insert_with(|| "item:AIR".to_owned());
+    JValue::Ref(handle)
+}
+
+fn stack_item(rt: &mut McRuntime, state: &mut ShimState, handle: ObjHandle) -> JValue {
+    if item_count(rt, state, handle) == 0 {
+        return air_item(rt, state);
+    }
+    state.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null)
 }
 
 fn item_count(rt: &McRuntime, state: &ShimState, handle: ObjHandle) -> i32 {
+    if state.empty_stack == Some(handle)
+        || state.air_item.is_some_and(|air| state.item_ids.get(&handle.0) == Some(&JValue::Ref(air)))
+    {
+        return 0;
+    }
     if let Some(count) = state.item_stacks.get(&handle.0) {
-        return *count;
+        return (*count).max(0);
     }
     rt.heap
         .get_field(handle, 1)
@@ -885,9 +901,9 @@ fn item_count(rt: &McRuntime, state: &ShimState, handle: ObjHandle) -> i32 {
 }
 
 fn set_item_count(rt: &mut McRuntime, state: &mut ShimState, handle: ObjHandle, count: i32) {
-    let clamped = clamp_count(count);
-    state.item_stacks.insert(handle.0, clamped);
-    mirror_field(rt, handle, 1, JValue::I32(clamped));
+    // Inventory limits constrain insertion. ItemStack itself stores the raw Java int.
+    state.item_stacks.insert(handle.0, count);
+    mirror_field(rt, handle, 1, JValue::I32(count));
 }
 
 fn alloc_block_pos(
@@ -3386,7 +3402,10 @@ fn item_stack_copy(
     state: &mut ShimState,
     source: ObjHandle,
 ) -> JValue {
-    let count = state.item_stacks.get(&source.0).copied().unwrap_or(0);
+    let count = item_count(rt, state, source);
+    if count == 0 {
+        return empty_item_stack(rt, state);
+    }
     let item = state.item_ids.get(&source.0).copied().unwrap_or(JValue::Null);
     let components = state
         .item_components
@@ -3409,17 +3428,20 @@ fn alloc_item_stack_with(
     count: i32,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(crate::heap::CLASS_ITEM_STACK, 2);
-    let clamped = clamp_count(count);
-    state.item_stacks.insert(handle.0, clamped);
+    set_item_count(rt, state, handle, count);
     state.item_ids.insert(handle.0, item);
     state.item_components.insert(handle.0, HashMap::new());
     mirror_field(rt, handle, 0, item);
-    mirror_field(rt, handle, 1, JValue::I32(clamped));
     JValue::Ref(handle)
 }
 
 fn empty_item_stack(rt: &mut McRuntime, state: &mut ShimState) -> JValue {
-    alloc_item_stack_with(rt, state, JValue::Null, 0)
+    if let Some(handle) = state.empty_stack {
+        return JValue::Ref(handle);
+    }
+    let empty = alloc_item_stack_with(rt, state, JValue::Null, 0);
+    state.empty_stack = empty.as_ref();
+    empty
 }
 
 fn handler_slot_limit(_slot: i32) -> i32 {
@@ -4370,36 +4392,19 @@ fn register_default_mod_shims_with_state(
         st.item_components.insert(handle.0, HashMap::new());
         Ok(None)
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "<init>", "(Lnet/minecraft/world/item/Item;)V", |state, rt, args| {
-        let handle = recv_handle(args)?;
-        let item = args.get(1).copied().unwrap_or(JValue::Null);
-        let mut st = lock(state);
-        set_item_count(rt, &mut st, handle, 1);
-        st.item_ids.insert(handle.0, item);
-        st.item_components.insert(handle.0, HashMap::new());
-        mirror_field(rt, handle, 0, item);
-        Ok(None)
-    });
-    reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "<init>", "(Lnet/minecraft/world/item/Item;I)V", |state, rt, args| {
-        let handle = recv_handle(args)?;
-        let item = args.get(1).copied().unwrap_or(JValue::Null);
-        let count_value = i32_arg(args, 2)?;
-        let mut st = lock(state);
-        set_item_count(rt, &mut st, handle, count_value);
-        st.item_ids.insert(handle.0, item);
-        st.item_components.insert(handle.0, HashMap::new());
-        mirror_field(rt, handle, 0, item);
-        Ok(None)
-    });
-    for item_like_desc in [
+    for desc in [
+        "(Lnet/minecraft/world/item/Item;)V",
+        "(Lnet/minecraft/world/item/Item;I)V",
         "(Lnet/minecraft/world/level/ItemLike;)V",
+        "(Lnet/minecraft/world/level/ItemLike;I)V",
         "(Lnet/minecraft/core/Holder;)V",
     ] {
-        reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "<init>", item_like_desc, |state, rt, args| {
+        reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "<init>", desc, |state, rt, args| {
             let handle = recv_handle(args)?;
             let item = args.get(1).copied().unwrap_or(JValue::Null);
+            let count = if args.len() > 2 { i32_arg(args, 2)? } else { 1 };
             let mut st = lock(state);
-            set_item_count(rt, &mut st, handle, 1);
+            set_item_count(rt, &mut st, handle, count);
             st.item_ids.insert(handle.0, item);
             st.item_components.insert(handle.0, HashMap::new());
             mirror_field(rt, handle, 0, item);
@@ -4428,7 +4433,7 @@ fn register_default_mod_shims_with_state(
         let delta = i32_arg(args, 1)?;
         let mut st = lock(state);
         let current = item_count(rt, &st, handle);
-        set_item_count(rt, &mut st, handle, current.saturating_add(delta));
+        set_item_count(rt, &mut st, handle, current.wrapping_add(delta));
         Ok(None)
     });
     reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "shrink", "(I)V", |state, rt, args| {
@@ -4436,7 +4441,7 @@ fn register_default_mod_shims_with_state(
         let delta = i32_arg(args, 1)?;
         let mut st = lock(state);
         let current = item_count(rt, &st, handle);
-        set_item_count(rt, &mut st, handle, current.saturating_sub(delta));
+        set_item_count(rt, &mut st, handle, current.wrapping_sub(delta));
         Ok(None)
     });
     reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", |state, _, args| {
@@ -4451,10 +4456,9 @@ fn register_default_mod_shims_with_state(
             .unwrap_or(64);
         Ok(Some(JValue::I32(max_stack)))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", |state, _, args| {
+    reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let item = lock(state).item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
-        Ok(Some(item))
+        Ok(Some(stack_item(rt, &mut lock(state), handle)))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "copy", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
         let handle = recv_handle(args)?;
@@ -4466,7 +4470,9 @@ fn register_default_mod_shims_with_state(
         let count_value = i32_arg(args, 1)?;
         let mut st = lock(state);
         let copied = item_stack_copy(rt, &mut st, handle);
-        if let Some(copied_handle) = copied.as_ref() {
+        if let Some(copied_handle) = copied.as_ref()
+            && Some(copied_handle) != st.empty_stack
+        {
             set_item_count(rt, &mut st, copied_handle, count_value);
         }
         Ok(Some(copied))
@@ -4474,8 +4480,8 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "is", "(Lnet/minecraft/world/item/Item;)Z", |state, rt, args| {
         let handle = recv_handle(args)?;
         let item = args.get(1).copied().unwrap_or(JValue::Null);
-        let st = lock(state);
-        let own = st.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let own = stack_item(rt, &mut st, handle);
         let equal = item_identity(rt, &st, own) == item_identity(rt, &st, item);
         Ok(Some(JValue::I32(i32::from(equal))))
     });
@@ -8674,11 +8680,7 @@ fn register_default_mod_shims_with_state(
             "Lnet/minecraft/world/item/ItemStack;",
             Arc::new(move |rt| {
                 let mut st = lock(&captured);
-                let handle = rt.heap.alloc_instance(crate::heap::CLASS_ITEM_STACK, 2);
-                st.item_stacks.insert(handle.0, 0);
-                st.item_ids.insert(handle.0, JValue::Null);
-                st.item_components.insert(handle.0, HashMap::new());
-                JValue::Ref(handle)
+                empty_item_stack(rt, &mut st)
             }),
         );
         for (name, truth) in [("TRUE", 1), ("FALSE", 0)] {
@@ -9040,6 +9042,9 @@ fn register_default_mod_shims_with_state(
                 name,
                 "Lnet/minecraft/world/item/Item;",
                 Arc::new(move |rt| {
+                    if name_owned == "AIR" {
+                        return air_item(rt, &mut lock(&captured));
+                    }
                     let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_ITEM, 0);
                     lock(&captured).data_components.insert(handle.0, format!("item:{}", name_owned));
                     JValue::Ref(handle)
