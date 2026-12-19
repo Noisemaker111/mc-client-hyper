@@ -70,9 +70,13 @@ impl ModdedPayloadHook for MmtPayloadHook {
     ) -> Option<(String, Vec<u8>)> {
         let mut state = shared().lock();
         let session = state.session.as_mut()?;
+        if channel == "minecraft:unregister" {
+            let _ = session.handshake.unregister_adhoc(payload);
+            return None;
+        }
         if matches!(
             channel,
-            CHANNEL_REGISTER_C | CHANNEL_REGISTER_MINECRAFT | CHANNEL_REGISTER_NEOFORGE
+            "c:version" | CHANNEL_REGISTER_C | CHANNEL_REGISTER_MINECRAFT | CHANNEL_REGISTER_NEOFORGE
         ) {
             if session.handshake.phase == HandshakePhase::Init {
                 let _ = session.handshake.begin_login();
@@ -80,13 +84,8 @@ impl ModdedPayloadHook for MmtPayloadHook {
             if session.handshake.phase == HandshakePhase::Login {
                 let _ = session.handshake.begin_configuration();
             }
-            let _ = session.handshake.on_register_payload(channel, payload);
-            let channels: Vec<String> = session
-                .handshake
-                .channels()
-                .map(|c| c.channel.clone())
-                .collect();
-            return Some((channel.to_string(), encode_channel_register(&channels)));
+            let response = session.handshake.configuration_reply(channel, payload).ok()?;
+            return Some((channel.to_string(), response));
         }
         None
     }
