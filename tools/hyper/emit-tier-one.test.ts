@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { verifyJar } from "./emit-tier-one.ts";
@@ -21,7 +21,26 @@ test("reject a same-size jar substitution before comparison", () => {
 });
 
 test("offscreen boot prepares resources and checks the live game", () => {
-  const script = buildRung3Script();
+  const root = mkdtempSync(join(tmpdir(), "hyper-mmt-"));
+  let script: string;
+  try {
+    const dir = join(root, "knowledge");
+    mkdirSync(dir);
+    for (const kind of ["crafting-remainders", "registry"]) {
+      writeFileSync(join(dir, kind + "-1.21.1.json"), "{}");
+    }
+    const contract = "neoforge-network-1.21.1.json";
+    expect(() => buildRung3Script(root)).toThrow(contract);
+    writeFileSync(join(dir, contract), '{"wire":300}');
+    script = buildRung3Script(root);
+    const digest = createHash("sha256").update('{"wire":300}').digest("hex");
+    expect(script.indexOf(digest)).toBeGreaterThan(script.indexOf("cargo build"));
+    expect(script.indexOf(digest)).toBeLessThan(script.indexOf("--inspect-launch"));
+    writeFileSync(join(dir, contract), '{"wire":301}');
+    expect(buildRung3Script(root)).not.toContain(digest);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
   expect(script).toContain("horizon-prepare");
   expect(script).toContain("CONTROL_READY=1");
   expect(script).not.toContain("synthetic-tier1-placeholder");

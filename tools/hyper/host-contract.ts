@@ -1,26 +1,43 @@
-/** Test the host with unpublished MMT knowledge, without editing the worker's Cargo checkout. */
+/** Stage the local version contracts over the worker's pinned MMT checkout, without modifying it. */
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-const root = process.env.MMT_ROOT ?? resolve(import.meta.dir, "../../../modding-accelerator");
-const contract = await Bun.file(resolve(root, "knowledge/neoforge-network-1.21.1.json")).bytes();
-const digest = new Bun.CryptoHasher("sha256").update(contract).digest("hex");
-const script = `set -eu
-base=$(python3 - <<'PY'
-import os,pathlib,tomllib
-cargo=pathlib.Path(os.environ.get("CARGO_HOME",pathlib.Path.home()/".cargo"))
-rev=next(p["source"].split("#")[1] for p in tomllib.loads(pathlib.Path("Cargo.lock").read_text())["package"] if p["name"]=="mmt-layer")
-print(next(p for p in (cargo/"git/checkouts").glob("*/*") if rev.startswith(p.name) and (p/"crates/mmt-layer/Cargo.toml").exists()))
-PY
-)
-export MMT_ROOT=$(mktemp -d)
-ln -s "$base/coverage" "$MMT_ROOT/coverage"
-mkdir "$MMT_ROOT/knowledge"
-for file in "$base"/knowledge/*; do
-  if [ "$(basename "$file")" != neoforge-network-1.21.1.json ]; then ln -s "$file" "$MMT_ROOT/knowledge/"; fi
-done
-target="$MMT_ROOT/knowledge/neoforge-network-1.21.1.json"
-echo '${Buffer.from(contract).toString("base64")}' | base64 -d > "$target"
-echo "${digest}  $target" | sha256sum -c -
+
+export function hostContracts(root = process.env.MMT_ROOT ?? resolve(import.meta.dir, "../../../modding-accelerator")) {
+  const inputs = ["crafting-remainders", "neoforge-network", "registry"].map(kind => {
+    const name = kind + "-1.21.1.json";
+    const bytes = readFileSync(resolve(root, "knowledge", name));
+    const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+    return [name, digest, bytes.toString("base64")];
+  });
+  return `export MMT_ROOT="$WORK/mmt"
+python3 - <<'PY' || exit 1
+import base64, hashlib, os, pathlib, tomllib
+cargo = pathlib.Path(os.environ.get("CARGO_HOME", pathlib.Path.home()/".cargo"))
+rev = next(p["source"].split("#")[1] for p in tomllib.loads(pathlib.Path("Cargo.lock").read_text())["package"] if p["name"] == "mmt-layer")
+base = next(p for p in (cargo/"git/checkouts").glob("*/*") if rev.startswith(p.name) and (p/"crates/mmt-layer/Cargo.toml").exists())
+root = pathlib.Path(os.environ["MMT_ROOT"])
+knowledge = root/"knowledge"
+knowledge.mkdir(parents=True)
+(root/"coverage").symlink_to(base/"coverage")
+for name, digest, encoded in ${JSON.stringify(inputs)}:
+    data = base64.b64decode(encoded, validate=True)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("MMT contract differs: " + name)
+    (knowledge/name).write_bytes(data)
+    print("MMT_CONTRACT", name, digest)
+for path in (base/"knowledge").iterdir():
+    target = knowledge/path.name
+    if not target.exists():
+        target.symlink_to(path)
+PY`;
+}
+
+if (import.meta.main) {
+  const script = `set -eu
+WORK=$(mktemp -d)
+${hostContracts()}
 cargo test --locked -p horizon-mmt-host --lib
 `;
-const result = Bun.spawnSync(["compute","--need","cpu","--file","-"],{stdin:Buffer.from(script),stdout:"inherit",stderr:"inherit"});
-process.exit(result.exitCode);
+  const result = Bun.spawnSync(["compute","--need","cpu","--file","-"],{stdin:Buffer.from(script),stdout:"inherit",stderr:"inherit"});
+  process.exit(result.exitCode);
+}

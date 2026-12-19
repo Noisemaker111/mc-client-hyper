@@ -18,6 +18,7 @@
  * interactive proof exists — a headless CPU boot never turns them GREEN.
  */
 
+import { hostContracts } from "./host-contract.ts";
 import { emitTierOne } from "./emit-tier-one.ts";
 import { needsCompute } from "./sift.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -105,7 +106,7 @@ function parseToolJson(out: string): Record<string, unknown> | null {
  * and boot were impossible, never silently pass. Marker lines (`KEY=value`)
  * are parsed back by `parseRung3Markers`.
  */
-export function buildRung3Script(): string {
+export function buildRung3Script(mmtRoot?: string): string {
   return [
     "set +e",
     'export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/mc-client-hyper/cargo-target}"',
@@ -126,6 +127,7 @@ export function buildRung3Script(): string {
     'cargo build -p horizon-mmt-bin -p horizon-ctl -p horizon-prepare >"$WORK/build.log" 2>&1',
     'built=$?; echo "BUILD_EXIT=$built"',
     'if [ "$built" != 0 ]; then tail -n 30 "$WORK/build.log"; exit "$built"; fi',
+    hostContracts(mmtRoot),
     'BIN="$CARGO_TARGET_DIR/debug/mcclient-hyper-game"',
     'CTL="$CARGO_TARGET_DIR/debug/horizon-ctl"',
     '[ -x "$BIN" ] && echo "BIN_BUILT=1" || echo "BIN_BUILT=0"',
