@@ -4786,11 +4786,19 @@ impl ModClassLoader {
         }
         self.total_exec_steps = self.total_exec_steps.saturating_add(1);
         if self.exec_depth >= MAX_EXEC_DEPTH || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS {
+            if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
+                eprintln!("method limit depth={} total={} at {defining_class}.{}{}", self.exec_depth, self.total_exec_steps, method.name, method.descriptor);
+            }
             return Err(ClassLoadError::StepLimitExceeded);
         }
         self.exec_depth += 1;
         let result = self.execute_method_inner(defining_class, method, args_in, rt);
         self.exec_depth -= 1;
+        if matches!(result, Err(ClassLoadError::StepLimitExceeded))
+            && std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some()
+        {
+            eprintln!("unwinding {} {defining_class}.{}{}", self.exec_depth, method.name, method.descriptor);
+        }
         if let Err(ClassLoadError::NativeBridgeError(message)) = &result
             && let Ok(filter) = std::env::var("MCHYPER_TRACE_BRIDGE")
             && message.contains(&filter)

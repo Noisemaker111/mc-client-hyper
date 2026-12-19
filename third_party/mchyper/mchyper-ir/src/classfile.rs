@@ -737,6 +737,28 @@ fn is_terminating_opcode(op: u8) -> bool {
         || matches!(op, 0xa9 | 0xac..=0xb1 | 0xbf) // ret + returns + athrow
 }
 
+// A local-to-local copy emits no instruction. Both source values may
+// dominate a join even though the slot has a different meaning on each
+// incoming edge. Remember that distinction until a read or overwrite.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Local {
+    Unset,
+    Value(IrValue),
+    Merged(IrValue),
+}
+
+impl Local {
+    fn join(&mut self, incoming: Self) {
+        if *self != incoming {
+            *self = match (*self, incoming) {
+                (Self::Unset, Self::Unset) => Self::Unset,
+                (Self::Value(v) | Self::Merged(v), _)
+                | (_, Self::Value(v) | Self::Merged(v)) => Self::Merged(v),
+            };
+        }
+    }
+}
+
 struct Lifter<'a> {
     class: &'a ParsedClass,
     code: &'a [u8],
@@ -750,7 +772,8 @@ struct Lifter<'a> {
     /// (long/double) JVM value. Drives correct `dup*`/`pop2`/`swap`
     /// unit semantics.
     cats: Vec<bool>,
-    locals: Vec<Option<IrValue>>,
+    locals: Vec<Local>,
+    forward_locals: HashMap<u32, Vec<Local>>,
     pc_to_block: HashMap<usize, u32>,
     leaders: HashSet<usize>,
     /// Exception-handler entry pcs; entering one resets the abstract
@@ -763,11 +786,11 @@ struct Lifter<'a> {
     /// would otherwise underflow; the first recorded snapshot restores
     /// the deeper branch-edge stack on linear arrival.
     branch_snapshots: HashMap<u32, (Vec<IrValue>, Vec<bool>)>,
-    /// True when two CFG edges merge into a leader block with different
+    /// True when reading a divergent local or when two CFG edges have different
     /// non-empty operand stacks (e.g. Java ternary `c ? a : b` or `&&`/`||`),
     /// which requires SSA block-parameter phis and must not be natively
     /// compiled by a non-phi single-pass backend.
-    has_stack_merge: bool,
+    needs_phi: bool,
     ret_ty: IrType,
 }
 
@@ -981,14 +1004,19 @@ impl<'a> Lifter<'a> {
 
     fn ensure_locals(&mut self, slot: usize) {
         while self.locals.len() <= slot {
-            self.locals.push(None);
+            self.locals.push(Local::Unset);
         }
     }
 
     fn local_get(&mut self, slot: usize, ty: IrType, _pc: usize) -> IrValue {
         self.ensure_locals(slot);
-        if let Some(value) = self.locals[slot] {
-            return value;
+        match self.locals[slot] {
+            Local::Value(value) => return value,
+            Local::Merged(value) => {
+                self.needs_phi = true;
+                return value;
+            }
+            Local::Unset => {}
         }
         let value = match ty {
             IrType::Bool => self.emit_value(IrOp::ConstBool(false), ty),
@@ -997,13 +1025,13 @@ impl<'a> Lifter<'a> {
             IrType::Ref => self.emit_value(IrOp::ConstNull, ty),
             _ => self.emit_value(IrOp::ConstI32(0), ty),
         };
-        self.locals[slot] = Some(value);
+        self.locals[slot] = Local::Value(value);
         value
     }
 
     fn local_set(&mut self, slot: usize, value: IrValue) {
         self.ensure_locals(slot);
-        self.locals[slot] = Some(value);
+        self.locals[slot] = Local::Value(value);
     }
 
     fn block_for(&self, pc: usize) -> Result<u32, ClassError> {
@@ -1051,12 +1079,29 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    // The existing native loop guard handles back-edges. Keep only
+    // outstanding forward targets and trim unassigned trailing slots.
+    fn snapshot_locals(&mut self, target: u32) {
+        if target <= self.current {
+            return;
+        }
+        let Some(frame) = self.forward_locals.get_mut(&target) else {
+            self.forward_locals.insert(target, self.locals.clone());
+            return;
+        };
+        frame.resize(frame.len().max(self.locals.len()), Local::Unset);
+        for (slot, local) in frame.iter_mut().enumerate() {
+            local.join(self.locals.get(slot).copied().unwrap_or(Local::Unset));
+        }
+    }
+
     /// Records the current abstract stack as the branch-edge stack for
     /// `target` (first recording wins), for merge-block restoration.
     fn snapshot_to(&mut self, target: u32) {
+        self.snapshot_locals(target);
         if let Some((prev_values, _)) = self.branch_snapshots.get(&target) {
             if (!prev_values.is_empty() || !self.stack.is_empty()) && *prev_values != self.stack {
-                self.has_stack_merge = true;
+                self.needs_phi = true;
             }
             return;
         }
@@ -1081,6 +1126,7 @@ impl<'a> Lifter<'a> {
         let target = self.block_for(branch_targets(self.code, pc).into_iter().next().unwrap_or(usize::MAX))?;
         let fallthrough = self.block_for(next_pc)?;
         self.snapshot_to(target);
+        self.snapshot_locals(fallthrough);
         let cond = self.emit_value(cmp, IrType::Bool);
         self.emit_term(IrOp::BranchIf { cond, then_block: target, else_block: fallthrough });
         Ok(())
@@ -1164,7 +1210,13 @@ impl<'a> Lifter<'a> {
         while pc < code.len() {
             if pc != 0 && self.leaders.contains(&pc) {
                 let fell_through = !self.terminated;
+                if fell_through {
+                    self.snapshot_locals(self.block_for(pc)?);
+                }
                 self.switch_to(pc)?;
+                if let Some(locals) = self.forward_locals.remove(&self.current) {
+                    self.locals = locals;
+                }
                 if !self.handler_pcs.contains(&pc)
                     && let Some((values, cats)) = self.branch_snapshots.get(&self.current)
                 {
@@ -1172,7 +1224,7 @@ impl<'a> Lifter<'a> {
                         && (!values.is_empty() || !self.stack.is_empty())
                         && *values != self.stack
                     {
-                        self.has_stack_merge = true;
+                        self.needs_phi = true;
                     }
                     if values.len() > self.stack.len() {
                         // Merge block: restore the deeper branch-edge stack
@@ -2368,12 +2420,13 @@ fn lift_selected_class_method(
         terminated: false,
         stack: Vec::new(),
         cats: Vec::new(),
-        locals: vec![None; max_locals],
+        locals: Vec::with_capacity(max_locals),
+        forward_locals: HashMap::new(),
         pc_to_block,
         leaders: sorted_leaders.iter().copied().collect(),
         handler_pcs: code_attr.exception_handler_pcs.iter().copied().collect(),
         branch_snapshots: HashMap::new(),
-        has_stack_merge: false,
+        needs_phi: false,
         ret_ty: info.ret,
     };
 
@@ -2397,9 +2450,9 @@ fn lift_selected_class_method(
         param_index += 1;
     }
     lifter.run()?;
-    let has_stack_merge = lifter.has_stack_merge;
+    let needs_phi = lifter.needs_phi;
     let mut func = lifter.func;
-    if has_stack_merge && let Some(entry) = func.blocks.first_mut() {
+    if needs_phi && let Some(entry) = func.blocks.first_mut() {
         let insert_at = entry
             .insts
             .iter()

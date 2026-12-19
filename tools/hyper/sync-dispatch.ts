@@ -2,13 +2,14 @@
 import { dirname, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "edf00ec6e1f88199c7daea25b7569589db94efab";
+const pin = "384ac5d5902dd4472e714c29f558a4ae5367aef0";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
   "tools/parity/compare.rs",
   "mchyper-aot/src/cranelift_jit.rs",
   "mchyper-aot/src/real_mod_aot.rs",
+  "mchyper-ir/src/classfile.rs",
   "mchyper-jvmrt/src/builtin_registries_1_21_1.tsv",
   "mchyper-jvmrt/src/classloader.rs",
   "mchyper-jvmrt/src/creative_tabs_1_21_1.tsv",
