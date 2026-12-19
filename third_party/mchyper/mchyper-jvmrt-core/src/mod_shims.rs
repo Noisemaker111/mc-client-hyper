@@ -7,6 +7,7 @@
 //! shared [`ShimState`] keyed by heap handle; strings live on the
 //! runtime heap as usual.
 
+pub mod block_entity_level;
 mod block_properties;
 mod class_initialization;
 mod class_loading;
@@ -19,6 +20,7 @@ mod heap_buffer;
 mod id_resolver;
 mod java_logging;
 mod location_methods;
+mod logger_identity;
 mod mod_metadata;
 mod path_operations;
 mod payload_type;
@@ -165,6 +167,7 @@ struct ShimState {
     class_loaders: class_loading::Loaders,
     initialization_failures: HashMap<String, ClassLoadError>,
     logging: java_logging::Logging,
+    logger_identity: logger_identity::Loggers,
 }
 
 #[derive(Clone)]
@@ -7662,7 +7665,7 @@ fn register_default_mod_shims_with_state(
         st.block_states.entry(handle.0).or_insert_with(|| BlockStateData { block: pos, air: true, props: Vec::new() });
         Ok(Some(alloc_block_state(rt, &mut st, pos, true, Vec::new())))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "getLevel", "()Lnet/minecraft/world/level/Level;", |_, _, _| Ok(Some(JValue::Null)));
+    block_entity_level::register(loader, &state, &mut count);
 
     // ---- Shim Pack #3: FriendlyByteBuf / RegistryFriendlyByteBuf ----
     for owner in [
@@ -8742,27 +8745,7 @@ fn register_default_mod_shims_with_state(
         lock(state).sets.insert(set.0, Vec::new());
         Ok(Some(JValue::Ref(set)))
     });
-    for desc in [
-        "()Lorg/apache/logging/log4j/Logger;",
-        "(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;",
-        "(Ljava/lang/Class;)Lorg/apache/logging/log4j/Logger;",
-        "(Ljava/lang/Object;)Lorg/apache/logging/log4j/Logger;",
-    ] {
-        reg(loader, &state, &mut count, "org/apache/logging/log4j/LogManager", "getLogger", desc, |_, rt, _| {
-            Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
-        });
-    }
-    reg(loader, &state, &mut count, "com/mojang/logging/LogUtils", "getLogger", "()Lorg/slf4j/Logger;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
-    });
-    for desc in [
-        "(Ljava/lang/String;)Lorg/slf4j/Logger;",
-        "(Ljava/lang/Class;)Lorg/slf4j/Logger;",
-    ] {
-        reg(loader, &state, &mut count, "org/slf4j/LoggerFactory", "getLogger", desc, |_, rt, _| {
-            Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
-        });
-    }
+    logger_identity::register(loader, &state, &mut count);
     for (field, relative) in [
         ("CONFIGDIR", "config"),
         ("DEFAULTCONFIGSDIR", "defaultconfigs"),
@@ -9153,6 +9136,7 @@ fn register_default_mod_shims_with_state(
             }
         }
         // The field and both registry lookup directions share one per-heap identity.
+        loader.require_exact_fields("net/minecraft/world/level/block/Blocks");
         for (name, descriptor, id, _) in stock_blocks() {
             let captured = state.clone();
             loader.register_static_field_factory(
@@ -10864,6 +10848,32 @@ fn register_pack4_shims(
         "java/util/concurrent/ConcurrentHashMap",
     ];
     for owner in map_owners {
+        if matches!(owner, "java/util/HashMap" | "java/util/LinkedHashMap") {
+            // Keep construction and mutation on the same backing store.
+            // JDK putMapEntries cannot use a shim-initialized loadFactor.
+            reg_ctx(loader, state, count, owner, "<init>", "(Ljava/util/Map;)V", move |loader, state, rt, args| {
+                let dest = recv_handle(args)?;
+                let value = args.get(1).copied().ok_or("missing map source".to_owned())?;
+                if is_null_value(value) {
+                    return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+                }
+                let src = value.as_ref().ok_or("invalid map source".to_owned())?;
+                let mut st = lock(state);
+                let entries = st.maps.get(&src.0).ok_or("unsupported map copy source".to_owned())?;
+                let order = ordered_keys(&st, src, entries);
+                let capacity = (entries.len() * 4).div_ceil(3).max(1).next_power_of_two();
+                let entries = entries.clone();
+                let keys = st.map_keys.get(&src.0).cloned().unwrap_or_default();
+                st.maps.insert(dest.0, entries);
+                st.map_keys.insert(dest.0, keys);
+                st.map_order.insert(dest.0, MapOrder {
+                    linked: owner == "java/util/LinkedHashMap",
+                    capacity: if order.is_empty() { 16 } else { capacity },
+                    entries: order,
+                });
+                Ok(None)
+            });
+        }
         reg(loader, state, count, owner, "<init>", "()V", move |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
@@ -11909,13 +11919,6 @@ fn register_pack4_shims(
             st.levels.entry(handle.0).or_default().day_time = day_time;
             Ok(None)
         });
-        reg(loader, state, count, owner, "getEntitiesOfClass", "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;", |state, rt, args| {
-            let handle = recv_handle(args)?;
-            let entities = lock(state).levels.get(&handle.0).map(|level| level.entities.clone()).unwrap_or_default();
-            let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-            lock(state).lists.insert(list.0, entities);
-            Ok(Some(JValue::Ref(list)))
-        });
     }
     for (method, desc) in [
         ("sendParticles", "(Lnet/minecraft/core/particles/ParticleOptions;DDDIDDDD)I"),
@@ -12932,7 +12935,6 @@ fn register_pack4_shims(
         st.lists.insert(list.0, vec![component]);
         Ok(Some(JValue::Ref(list)))
     });
-    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "hasFoil", "()Z", |_, _, _| Ok(Some(JValue::I32(0))));
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "isDamageableItem", "()Z", |state, _, args| {
         let handle = recv_handle(args)?;
         let item = lock(state).item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
@@ -12942,24 +12944,7 @@ fn register_pack4_shims(
         };
         Ok(Some(JValue::I32(i32::from(damage > 0))))
     });
-    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "isEnchantable", "()Z", |state, _, args| {
-        let handle = recv_handle(args)?;
-        let count = lock(state).item_stacks.get(&handle.0).copied().unwrap_or(0);
-        Ok(Some(JValue::I32(i32::from(count == 1))))
-    });
-    reg(loader, state, count, "net/minecraft/world/level/chunk/ChunkSource", "getChunkNow", "(II)Lnet/minecraft/world/level/chunk/LevelChunk;", |state, rt, _| {
-        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-        lock(state).object_props.entry(out.0).or_default();
-        Ok(Some(JValue::Ref(out)))
-    });
     // Level / server / player residuals
-    reg(loader, state, count, "net/minecraft/world/level/Level", "getEntitiesOfClass", "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;", |state, rt, args| {
-        let handle = recv_handle(args)?;
-        let entities = lock(state).levels.get(&handle.0).map(|level| level.entities.clone()).unwrap_or_default();
-        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        lock(state).lists.insert(list.0, entities);
-        Ok(Some(JValue::Ref(list)))
-    });
     reg(loader, state, count, "net/minecraft/world/level/Level", "getRecipeManager", "()Lnet/minecraft/world/item/crafting/RecipeManager;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let existing = object_prop_get(&lock(state), handle, "recipe_manager");
@@ -15339,6 +15324,62 @@ mod tests {
             let expected = alloc_resource_key(&mut rt, &mut lock(&state),
                 "minecraft:creative_mode_tab".to_owned(), ns, path);
             assert_eq!(key, expected);
+        }
+    }
+
+    #[test]
+    fn game_queries_require_the_provider_and_preserve_its_answer() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let stack = "net/minecraft/world/item/ItemStack";
+        let entities = "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;";
+        // The default table is consulted even before lazy platform loading.
+        for (owner, name, desc) in [
+            (stack, "hasFoil", "()Z"),
+            (stack, "isEnchantable", "()Z"),
+            ("net/minecraft/world/level/chunk/ChunkSource", "getChunkNow", "(II)Lnet/minecraft/world/level/chunk/LevelChunk;"),
+            ("net/minecraft/world/level/Level", "getEntitiesOfClass", entities),
+            ("net/minecraft/server/level/ServerLevel", "getEntitiesOfClass", entities),
+        ] {
+            assert!(!loader.registered_shim_keys().contains(&(owner.into(), name.into(), desc.into())));
+            assert!(matches!(loader.new_instance(owner, &mut rt), Err(ClassLoadError::ClassNotFound(_))));
+        }
+        let mut cp = CpBuilder::new();
+        let bytes = build_class(&mut cp, stack, "java/lang/Object", vec![], vec![
+            MethodSpec { access: 1, name: "hasFoil", descriptor: "()Z", max_stack: 1,
+                max_locals: 1, code: vec![0x04, 0xac] },
+            MethodSpec { access: 1, name: "isEnchantable", descriptor: "()Z", max_stack: 1,
+                max_locals: 1, code: vec![0x03, 0xac] },
+        ], vec![]);
+        loader.define_class_bytes(&bytes).unwrap();
+        let handle = loader.new_instance(stack, &mut rt).unwrap();
+        for (method, expected) in [("hasFoil", 1), ("isEnchantable", 0)] {
+            assert_eq!(loader.invoke_virtual(handle, method, "()Z", &[], &mut rt).unwrap(),
+                Some(JValue::I32(expected)));
+        }
+    }
+
+    #[test]
+    fn no_argument_loggers_use_the_java_caller_and_restore_the_frame() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        for (owner, expected) in [("demo/First", "demo.First"), ("demo/Second", "demo.Second")] {
+            let mut cp = CpBuilder::new();
+            let get = cp.methodref("org/apache/logging/log4j/LogManager", "getLogger",
+                "()Lorg/apache/logging/log4j/Logger;");
+            let name = cp.interface_methodref("org/apache/logging/log4j/Logger", "getName",
+                "()Ljava/lang/String;");
+            let bytes = build_class(&mut cp, owner, "java/lang/Object", vec![], vec![MethodSpec {
+                access: 0x0009, name: "read", descriptor: "()Ljava/lang/String;",
+                max_stack: 1, max_locals: 0,
+                code: cat(&[ref_code(0xb8, get), iface_code(name, 1), vec![0xb0]]),
+            }], vec![]);
+            loader.define_class_bytes(&bytes).unwrap();
+            let value = loader.invoke_static(owner, "read", "()Ljava/lang/String;", &[], &mut rt).unwrap().unwrap();
+            assert_eq!(heap_string(&rt, value).as_deref(), Some(expected));
+            assert_eq!(loader.caller_class(), None);
         }
     }
 

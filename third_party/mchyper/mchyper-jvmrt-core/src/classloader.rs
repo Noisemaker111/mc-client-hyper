@@ -300,7 +300,45 @@ pub struct LoadedClass {
 
 /// Per-frame bytecode step budget; exceeding it fails closed.
 const STEP_LIMIT: u64 = 2_000_000;
-/// First class id handed to loader-defined classes.
+
+// A guest slot is a full JValue, even in a byte array. Bound one allocation
+// instruction before touching the arena, including every nested array header.
+// This is a host resource failure, not a catchable exception or a JIT retry.
+fn check_array_size(dims: &[i32], owner: &str) -> Result<(), ClassLoadError> {
+    const MAX_BYTES: usize = 256 * 1024 * 1024;
+    let mut bytes = 0usize;
+    let mut arrays = 1usize;
+    for &dim in dims {
+        let len = usize::try_from(dim).map_err(|_| invalid(format!("negative array length {dim}")))?;
+        let slots = arrays.saturating_mul(len);
+        bytes = bytes.saturating_add(arrays.saturating_mul(size_of::<Option<crate::heap::HeapObject>>()))
+            .saturating_add(slots.saturating_mul(size_of::<JValue>()));
+        if bytes > MAX_BYTES {
+            return Err(format!("array allocation exceeds {MAX_BYTES} bytes in {owner}: {dims:?}").into());
+        }
+        arrays = slots;
+    }
+    Ok(())
+}
+
+#[test]
+fn guest_array_budget_rejects_oversized_shapes_before_writing_the_heap() {
+    let mut loader = ModClassLoader::new();
+    let mut rt = McRuntime::new();
+    let array = loader.native_new_array(10, 3, &mut rt).unwrap() as i32;
+    loader.native_array_set(array, 1, 71, 2, &mut rt).unwrap();
+    let live = rt.heap.live_count();
+    for kind in [0, 8] {
+        let error = loader.native_new_array(kind, 1 << 30, &mut rt).unwrap_err();
+        assert!(matches!(error, ClassLoadError::NativeBridgeError(_)));
+    }
+    assert!(check_array_size(&[8192, 8192], "test").is_err());
+    assert!(check_array_size(&[1 << 24, 0], "test").is_err());
+    assert!(check_array_size(&[3, 0, i32::MAX], "test").is_ok());
+    assert_eq!(rt.heap.live_count(), live);
+    assert_eq!(loader.native_array_get(array, 1, 2, &rt).unwrap(), 71);
+}
+
 /// Primitive-array `ClassId`s so JVM `instanceof [B` / `[S` / `[I` / `[J`
 /// (e.g. Guava `CompactHashing`, JDK `Arrays`) distinguish array element types.
 const CLASS_ARRAY_BOOL: ClassId = ClassId(801);
@@ -1692,6 +1730,7 @@ pub struct ModClassLoader {
     pub(crate) field_handles: BTreeMap<ObjHandle, crate::mod_shims::field_handles::FieldHandle>,
     lambdas: BTreeMap<ObjHandle, CapturedLambda>,
     static_field_shims: BTreeMap<(String, String, String), ContextFieldShimFn>,
+    exact_field_owners: BTreeSet<&'static str>,
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
     class_objects: BTreeMap<ObjHandle, String>,
     annotation_values: BTreeMap<ObjHandle, BTreeMap<String, AnnVal>>,
@@ -1710,6 +1749,8 @@ pub struct ModClassLoader {
     native_executor: Option<Box<dyn NativeMethodExecutor>>,
     native_invoke_depth: u32,
     exec_depth: u32,
+    // Defining class of the Java frame currently calling into host shims.
+    active_owner: Option<ClassId>,
     total_exec_steps: u64,
 }
 
@@ -2014,6 +2055,12 @@ impl ModClassLoader {
         );
     }
 
+    /// Generated tables have exact descriptors from Java, unlike partial
+    /// host bindings that sometimes supply only the base type.
+    pub(crate) fn require_exact_fields(&mut self, owner: &'static str) {
+        self.exact_field_owners.insert(owner);
+    }
+
     /// Resolves a registered external static field, if any.
     pub fn resolve_static_field_shim(
         &mut self,
@@ -2023,6 +2070,9 @@ impl ModClassLoader {
         rt: &mut McRuntime,
     ) -> Option<JValue> {
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
+        if self.exact_field_owners.contains(owner) && !self.static_field_shims.contains_key(&key) {
+            return None;
+        }
         if let Some(value) = self.resolved_static_fields.get(&key).copied() {
             return Some(value);
         }
@@ -2420,6 +2470,11 @@ impl ModClassLoader {
     /// The loaded class with this internal name, if any.
     pub fn loaded_class(&self, name: &str) -> Option<&LoadedClass> {
         self.classes.get(name)
+    }
+
+    pub(crate) fn caller_class(&self) -> Option<&str> {
+        let owner = self.active_owner?;
+        self.class_ids.iter().find_map(|(name, id)| (*id == owner).then_some(name.as_str()))
     }
 
     /// The heap class id assigned to a loaded class, if any.
@@ -2876,6 +2931,7 @@ impl ModClassLoader {
             11 => JValue::I64(0),
             other => return Err(invalid(format!("newarray bad atype {other}"))),
         };
+        check_array_size(&[len], self.caller_class().unwrap_or("native"))?;
         let handle = self.alloc_array(rt, count, default);
         Ok(i64::from(handle.0))
     }
@@ -4887,7 +4943,10 @@ impl ModClassLoader {
             return Err(ClassLoadError::StepLimitExceeded);
         }
         self.exec_depth += 1;
+        let previous = self.active_owner;
+        self.active_owner = self.class_id_of(defining_class);
         let result = self.execute_method_inner(defining_class, method, args_in, rt);
+        self.active_owner = previous;
         self.exec_depth -= 1;
         if matches!(result, Err(ClassLoadError::StepLimitExceeded))
             && std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some()
@@ -5910,6 +5969,7 @@ impl ModClassLoader {
                             return Err(invalid(format!("newarray bad atype {other}")));
                         }
                     };
+                    check_array_size(&[count], defining_class)?;
                     let handle =
                         self.alloc_typed_array(rt, array_class, count as usize, default);
                     stack.push(JValue::Ref(handle));
@@ -5920,6 +5980,7 @@ impl ModClassLoader {
                     if count < 0 {
                         return Err(invalid(format!("anewarray negative count {count}")));
                     }
+                    check_array_size(&[count], defining_class)?;
                     let handle = self.alloc_array(rt, count as usize, JValue::Null);
                     stack.push(JValue::Ref(handle));
                 }
@@ -6000,6 +6061,7 @@ impl ModClassLoader {
                         dims.push(pop_i32(&mut stack)?);
                     }
                     dims.reverse();
+                    check_array_size(&dims, defining_class)?;
                     let handle = self.alloc_multianewarray(rt, &dims)?;
                     stack.push(JValue::Ref(handle));
                 }
