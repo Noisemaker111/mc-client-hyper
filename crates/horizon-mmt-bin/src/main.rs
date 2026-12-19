@@ -42,9 +42,7 @@ fn main() {
         }
     }
 
-    // Best-effort MMT session preparation into the managed cache. A
-    // failure here (e.g. a missing live mmt-layer checkout) must never
-    // stop Horizon from opening: warn and continue vanilla.
+    // Never open a modded world after a failed pack preparation.
     let inst = &inspection.instance;
     horizon_game::set_derived_cache(cwd.join(&inspection.cache_root).join("engine"));
     match horizon_mmt_host::prepare_and_install_session(
@@ -67,6 +65,10 @@ fn main() {
                 summary.content_jars,
                 inspection.cache_root.display(),
             );
+            eprintln!(
+                "mcclient-hyper: resolved {} payload types, {} registered channels",
+                summary.payload_types_resolved, summary.wire_channels_registered
+            );
             if std::env::var("HORIZON_HYPER_COMPILE_AOT").as_deref() == Ok("1") {
                 match horizon_mmt_host::compile_installed_aot(256) {
                     Ok(outcome) => eprintln!(
@@ -79,6 +81,10 @@ fn main() {
             }
         }
         Err(e) => {
+            if inst.game_dir.join("mods").is_dir() {
+                eprintln!("mcclient-hyper: pack preparation failed before launch: {e}");
+                std::process::exit(2);
+            }
             eprintln!("mcclient-hyper: MMT session preparation skipped: {e}");
         }
     }

@@ -253,7 +253,35 @@ pub enum Way {
     Down,
 }
 
+/// Non-vanilla ids joined by resource name against the active client report.
+/// Never infer a mod id from declaration order or the vanilla registry size.
+#[derive(Debug, Default)]
+pub struct RegistryOverrides {
+    items_up: HashMap<i32, i32>,
+    items_down: HashMap<i32, i32>,
+}
+
+impl RegistryOverrides {
+    pub fn bind_item(&mut self, server: i32, local: i32) -> bool {
+        if server < 0 || local < 0 || self.items_up.contains_key(&server) || self.items_down.contains_key(&local) {
+            return false;
+        }
+        self.items_up.insert(server, local);
+        self.items_down.insert(local, server);
+        true
+    }
+}
+
+pub(super) struct RegistryScope(Option<Arc<RegistryOverrides>>);
+pub(super) fn registry_scope(value: Option<Arc<RegistryOverrides>>) -> RegistryScope {
+    RegistryScope(OVERRIDES.replace(value))
+}
+impl Drop for RegistryScope {
+    fn drop(&mut self) { OVERRIDES.replace(self.0.take()); }
+}
+
 thread_local! {
+    static OVERRIDES: RefCell<Option<Arc<RegistryOverrides>>> = const { RefCell::new(None) };
     static ACTIVE: Cell<Option<(&'static Ids, Way)>> = const { Cell::new(None) };
     static TRIM_PATTERNS: RefCell<HashMap<i32,i32>> = RefCell::new(HashMap::new());
     static LEGACY_REGISTRIES: RefCell<Option<Arc<LegacyRegistries>>> = const { RefCell::new(None) };
@@ -402,6 +430,17 @@ fn apply(id: i32, pick: impl Fn(&Ids) -> Remap) -> i32 {
 /// An item id as read or about to be written on this thread. Written for an older client, an item it
 /// lacks becomes its stand-in.
 pub fn item(id: i32) -> i32 {
+    if let Some((_, way)) = ACTIVE.get()
+        && let Some(mapped) = OVERRIDES.with_borrow(|table| {
+            let table = table.as_ref()?;
+            match way {
+                Way::Up => table.items_up.get(&id).copied(),
+                Way::Down => table.items_down.get(&id).copied(),
+            }
+        })
+    {
+        return mapped;
+    }
     match ACTIVE.get() {
         Some((ids, Way::Down)) => {
             down_or_substitute(ids.item, ids.substitutes.item, id).unwrap_or(-1)

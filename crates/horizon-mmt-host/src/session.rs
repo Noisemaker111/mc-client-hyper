@@ -4,8 +4,8 @@
 //! [`prepare_modpack_session`] runs the whole read-only pipeline for one
 //! player pack: load the live `MmtSnapshot`, bake pack assets into the
 //! managed cache, plan cached AOT compilation per jar, mount one
-//! `PerJarContentMod` per jar, extract each jar's wire surface into a
-//! modded-handshake channel table, and seed the dynamic registry remap
+//! `PerJarContentMod` per jar, resolve payload declarations independently
+//! of registered handlers, and seed the dynamic registry remap
 //! from discovered content. Nothing is ever written inside `game_dir`;
 //! every artifact lands under the caller-supplied managed `cache_root`
 //! (which must also be outside `game_dir`).
@@ -26,7 +26,7 @@ use horizon_mmt_aot::{
 };
 use horizon_mmt_assets::{BakeOutcome, JarRef, PackAssetCache, PerJarContentMod, mount_pack};
 use horizon_mmt_net::{
-    JarWireSurface, ModLoader, ModdedHandshake, ModdedRegistryRemap, RegistryEntry, RegistryKind,
+    JarWireSurface, ModLoader, ModdedHandshake,
     extract_wire_surface,
 };
 use horizon_protocol::adapter::ServerVersion;
@@ -57,6 +57,7 @@ pub struct SessionSummary {
     pub total_blocks: usize,
     pub total_items: usize,
     pub wire_channels_registered: usize,
+    pub payload_types_resolved: usize,
     pub remap_entries: usize,
 }
 
@@ -82,13 +83,10 @@ pub struct ModpackSession {
     /// One per source jar, never merged (see `horizon-mmt-assets`).
     pub content_mods: Vec<PerJarContentMod>,
     pub wire_surfaces: Vec<JarWireSurface>,
-    /// Handshake with every discovered wire channel pre-registered.
+    pub declared_payloads: BTreeSet<String>,
+    /// Only actual registered handlers are eligible for negotiation.
     pub handshake: ModdedHandshake,
-    /// Registry remap seeded from discovered content. Server ids are
-    /// sequential placeholders above the vanilla range until a real
-    /// synced-registry announcement replaces them (Wave 2 glue); the
-    /// local allocation order is already the deterministic server-id order.
-    pub remap: ModdedRegistryRemap,
+
 }
 
 impl ModpackSession {
@@ -123,7 +121,8 @@ impl ModpackSession {
             total_blocks,
             total_items,
             wire_channels_registered: self.handshake.channels().count(),
-            remap_entries: self.remap.len(),
+            payload_types_resolved: self.declared_payloads.len(),
+            remap_entries: 0, // network ids belong to each connection, never the pack
         }
     }
 
@@ -205,17 +204,21 @@ pub fn prepare_modpack_session_with_snapshot(
 
     let mut handshake =
         ModdedHandshake::new(mod_loader_for(loader), server_version_for_mc(mc_version));
+    if mc_version == "1.21.1" && loader.to_ascii_lowercase().contains("neoforge") {
+        handshake.install_neoforge_configuration()?;
+    }
+    let mut declared_payloads = BTreeSet::new();
     let mut wire_surfaces = Vec::with_capacity(content_mods.len());
     for m in &content_mods {
         let surface = extract_wire_surface(&m.jar.path)
             .map_err(|e| format!("wire surface {}: {e}", m.jar.path.display()))?;
-        handshake
-            .register_from_surface(&surface)
-            .map_err(|e| format!("handshake channels {}: {e}", m.jar.file_name))?;
+        declared_payloads.extend(surface.resolve_payloads(&m.jar.path, |owner, read| {
+            horizon_mmt_aot::payload::payload_id(owner, read)
+        }).map_err(|e| format!("payload types {}: {e}", m.jar.file_name))?);
         wire_surfaces.push(surface);
     }
 
-    let remap = seed_remap_from_content(&content_mods, server_version_for_mc(mc_version))?;
+
 
     Ok(ModpackSession {
         snapshot: snapshot.clone(),
@@ -228,8 +231,8 @@ pub fn prepare_modpack_session_with_snapshot(
         aot_plan,
         content_mods,
         wire_surfaces,
+        declared_payloads,
         handshake,
-        remap,
     })
 }
 
@@ -276,36 +279,6 @@ fn list_pack_jars(pack_dir: &Path) -> Result<Vec<JarRef>, String> {
     }
     paths.sort();
     paths.iter().map(|p| JarRef::from_path(p)).collect()
-}
-
-/// Seed the dynamic registry remap from discovered content: block and item
-/// ids (deduplicated, name-sorted) get sequential server ids above the
-/// vanilla range, so local allocation is deterministic per kind.
-fn seed_remap_from_content(
-    content_mods: &[PerJarContentMod],
-    server_version: ServerVersion,
-) -> Result<ModdedRegistryRemap, String> {
-    let mut blocks: BTreeSet<String> = BTreeSet::new();
-    let mut items: BTreeSet<String> = BTreeSet::new();
-    for m in content_mods {
-        blocks.extend(m.block_ids());
-        items.extend(m.item_ids());
-    }
-    // Placeholder server ids start well above any vanilla count; Wave 2
-    // glue replaces these with the ids a real server announces.
-    const SERVER_ID_BASE: i32 = 100_000;
-    let mut entries: Vec<RegistryEntry> = Vec::new();
-    for (kind, ids) in [(RegistryKind::Block, &blocks), (RegistryKind::Item, &items)] {
-        for (idx, id) in ids.iter().enumerate() {
-            entries.push(RegistryEntry {
-                kind,
-                name: id.clone(),
-                server_id: SERVER_ID_BASE + idx as i32,
-            });
-        }
-    }
-    ModdedRegistryRemap::build(server_version, entries)
-        .map_err(|e| format!("seed registry remap: {e}"))
 }
 
 fn mod_loader_for(loader: &str) -> ModLoader {
@@ -508,20 +481,8 @@ mod tests {
         assert!(summary.mmt_route_hops > 0, "{summary:?}");
         assert_eq!(session.content_mods[0].info.mod_id, "synth");
         assert_eq!(session.content_mods[0].block_ids(), ["synth:widget"]);
-        // Remap seeded from content: 1 block + 2 items, deterministically.
-        assert_eq!(summary.remap_entries, 3);
-        assert!(
-            session
-                .remap
-                .local_id_of(RegistryKind::Block, "synth:widget")
-                .is_ok()
-        );
-        assert!(
-            session
-                .remap
-                .local_id_of(RegistryKind::Item, "synth:gem")
-                .is_ok()
-        );
+        // Offline inspection must never manufacture server ids for local content.
+        assert_eq!(summary.remap_entries, 0);
 
         // Second prepare: asset bake is a warm hit, pack still untouched.
         let warm = prepare_modpack_session(&game_dir, &cache_root, "1.21.1", "neoforge").unwrap();

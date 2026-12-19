@@ -59,16 +59,22 @@ impl JarWireSurface {
             .collect()
     }
 
-    /// Channel descriptors derived generically from payload type owners:
-    /// `<namespace>:<simple-owner-name-lowercased>`. Used to register channels
-    /// in the handshake state machine without any per-mod knowledge.
-    pub fn discovered_channels(&self) -> Vec<String> {
-        let mut out = BTreeSet::new();
-        for owner in &self.payload_type_owners {
-            let simple = owner.rsplit('/').next().unwrap_or(owner);
-            out.insert(format!("{}:{}", self.namespace, simple.to_ascii_lowercase()));
-        }
-        out.into_iter().collect()
+    /// Read only the classes referenced by payload declarations and their
+    /// factories. Class names are never themselves network identifiers.
+    pub fn resolve_payloads(
+        &self, jar: &Path,
+        mut resolve: impl FnMut(&str, &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<String>,
+    ) -> Result<Vec<String>, ExtractorError> {
+        if self.payload_type_owners.is_empty() { return Ok(Vec::new()); }
+        let mut zip = zip::ZipArchive::new(File::open(jar)?)
+            .map_err(|e| ExtractorError::Zip(e.to_string()))?;
+        let mut read = |owner: &str| {
+            let mut bytes = Vec::new();
+            zip.by_name(&format!("{owner}.class")).ok()?.take(16 << 20).read_to_end(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        Ok(self.payload_type_owners.iter().filter_map(|owner| resolve(owner, &mut read))
+            .collect::<BTreeSet<_>>().into_iter().collect())
     }
 }
 

@@ -1,13 +1,11 @@
-//! Live Tier-1 proof: extractor + handshake on the three real ATM10 jars.
+//! Live Tier-1 proof: wire extractor on the three real ATM10 jars.
 //! Skips cleanly when the jars are absent (e.g. CI); on this PC it asserts
 //! byte-for-byte equality with the frozen golden wire transcript.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use horizon_mmt_net::{ModLoader, ModdedHandshake, extract_wire_surface};
-use horizon_protocol::adapter::ServerVersion;
-use horizon_protocol::payload_negotiation::{Control, Negotiation};
+use horizon_mmt_net::extract_wire_surface;
 
 const TIER1_JARS: [&str; 3] = [
     "elevatorid-neoforge-1.21.1-1.11.4.jar",
@@ -32,14 +30,8 @@ fn tier1_jars_extract_to_golden_wire_transcript() {
     let mut entries: BTreeSet<String> = BTreeSet::new();
     for jar_name in TIER1_JARS {
         let surface = extract_wire_surface(&mods_dir.join(jar_name)).unwrap();
-        let mut h = ModdedHandshake::new(ModLoader::NeoForge121, ServerVersion::V1_21_1);
-        h.register_from_surface(&surface).unwrap();
-        h.begin_login().unwrap();
-        h.begin_configuration().unwrap();
-        let peer = h.manifest().unwrap();
-        let mut neg = Negotiation::new(h.manifest().unwrap());
-        h.negotiate(&mut neg, Control::Offer(peer)).unwrap();
-        h.finish_configuration(&mut neg).unwrap();
+        // Class references cannot prove that a handler was registered.
+        assert!(surface.classes_scanned > 0);
         entries.extend(surface.wire_entries());
     }
 

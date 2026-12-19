@@ -5,10 +5,6 @@
 
 use std::sync::Arc;
 
-use horizon_mmt_net::{
-    CHANNEL_FML_HANDSHAKE, CHANNEL_REGISTER_C, CHANNEL_REGISTER_MINECRAFT,
-    CHANNEL_REGISTER_NEOFORGE, HandshakePhase, RegistryKind, encode_channel_register,
-};
 use horizon_protocol::adapter::{
     ServerVersion,
     session::{ModdedPayloadHook, register_modded_payload_hook},
@@ -18,105 +14,123 @@ use crate::shared;
 
 struct MmtPayloadHook;
 
-fn parse_registry_kind(name: &str) -> Option<RegistryKind> {
-    let trimmed = name.strip_prefix("minecraft:").unwrap_or(name);
-    match trimmed {
-        "block" => Some(RegistryKind::Block),
-        "block_state" => Some(RegistryKind::BlockState),
-        "item" => Some(RegistryKind::Item),
-        "entity_type" => Some(RegistryKind::EntityType),
-        "menu" => Some(RegistryKind::Menu),
-        "block_entity_type" => Some(RegistryKind::BlockEntityType),
-        "mob_effect" => Some(RegistryKind::MobEffect),
-        "sound_event" => Some(RegistryKind::SoundEvent),
-        _ => None,
+impl ModdedPayloadHook for MmtPayloadHook {
+    fn connection(
+        &self,
+        version: ServerVersion,
+        root: &std::path::Path,
+    ) -> Option<Arc<dyn ModdedPayloadHook>> {
+        let state = shared().lock();
+        let mut handshake = state.session.as_ref()?.handshake.clone();
+        handshake.server_version = version;
+        Some(Arc::new(horizon_mmt_net::connection::ConnectionHook::new(
+            handshake, root,
+        )))
     }
 }
 
-impl ModdedPayloadHook for MmtPayloadHook {
-    fn on_login_custom_query(
-        &self,
-        _version: ServerVersion,
-        _tx_id: i32,
-        channel: &str,
-        _payload: &[u8],
-    ) -> Option<Option<Vec<u8>>> {
-        let mut state = shared().lock();
-        let session = state.session.as_mut()?;
-        if session.handshake.phase == HandshakePhase::Init {
-            let _ = session.handshake.begin_login();
+// Resource packs can replace existing models in another namespace. Registry
+// entries are unique by resource location, independent of the number of jars
+// supplying art. Prefer the namespace owner over a compatibility overlay.
+#[derive(Default)]
+struct Declarations {
+    blocks: std::collections::BTreeMap<String, (bool, horizon_mod_package::content::Block)>,
+    items: std::collections::BTreeMap<String, (bool, horizon_mod_package::content::Item)>,
+}
+
+impl Declarations {
+    fn add(
+        &mut self,
+        owner: &str,
+        blocks: &[horizon_mod_package::content::Block],
+        items: &[horizon_mod_package::content::Item],
+        base: &horizon_protocol::registry::Builtin,
+    ) {
+        let existing = |kind, key: &str| base.get(kind).and_then(|ids| ids.id(key)).is_some();
+        for b in blocks {
+            if existing("minecraft:block", &b.id) {
+                continue;
+            }
+            let owned = b.id.split_once(':').is_some_and(|(ns, _)| ns == owner);
+            let entry = self
+                .blocks
+                .entry(b.id.clone())
+                .or_insert_with(|| (owned, b.clone()));
+            let item = (entry.1.item || b.item) && !existing("minecraft:item", &b.id);
+            if owned && !entry.0 {
+                *entry = (true, b.clone());
+            }
+            entry.1.item = item;
         }
-        if channel == CHANNEL_FML_HANDSHAKE
-            || channel.starts_with("fml:")
-            || channel.starts_with("neoforge:")
-            || channel.starts_with("fabric:")
-        {
-            let _ = session.handshake.on_login_custom_query(channel);
-            let channels: Vec<String> = session
-                .handshake
-                .channels()
-                .map(|c| c.channel.clone())
-                .collect();
-            return Some(Some(encode_channel_register(&channels)));
+        for item in items {
+            if existing("minecraft:item", &item.id) {
+                continue;
+            }
+            let owned = item.id.split_once(':').is_some_and(|(ns, _)| ns == owner);
+            let entry = self
+                .items
+                .entry(item.id.clone())
+                .or_insert_with(|| (owned, item.clone()));
+            if owned && !entry.0 {
+                *entry = (true, item.clone());
+            }
         }
-        None
     }
 
-    fn on_config_custom_payload(
-        &self,
-        _version: ServerVersion,
-        channel: &str,
-        payload: &[u8],
-    ) -> Option<(String, Vec<u8>)> {
-        let mut state = shared().lock();
-        let session = state.session.as_mut()?;
-        if channel == "minecraft:unregister" {
-            let _ = session.handshake.unregister_adhoc(payload);
-            return None;
+    fn group(
+        mut self,
+    ) -> std::collections::BTreeMap<String, horizon_mod_package::content::Content> {
+        use horizon_mod_package::content::Content;
+        let mut groups = std::collections::BTreeMap::new();
+        for (key, (_, mut block)) in self.blocks {
+            let Some((ns, _)) = key.split_once(':') else {
+                continue;
+            };
+            block.item |= self.items.remove(&key).is_some();
+            groups
+                .entry(ns.to_owned())
+                .or_insert_with(|| Content::declared(ns))
+                .blocks
+                .push(block);
         }
-        if matches!(
-            channel,
-            "c:version" | CHANNEL_REGISTER_C | CHANNEL_REGISTER_MINECRAFT | CHANNEL_REGISTER_NEOFORGE
-        ) {
-            if session.handshake.phase == HandshakePhase::Init {
-                let _ = session.handshake.begin_login();
-            }
-            if session.handshake.phase == HandshakePhase::Login {
-                let _ = session.handshake.begin_configuration();
-            }
-            let response = session.handshake.configuration_reply(channel, payload).ok()?;
-            return Some((channel.to_string(), response));
+        for (key, (_, item)) in self.items {
+            let Some((ns, _)) = key.split_once(':') else {
+                continue;
+            };
+            groups
+                .entry(ns.to_owned())
+                .or_insert_with(|| Content::declared(ns))
+                .items
+                .push(item);
         }
-        None
-    }
-
-    fn remap_registry_id(&self, _version: ServerVersion, registry: &str, id: i32) -> Option<i32> {
-        let kind = parse_registry_kind(registry)?;
-        let state = shared().lock();
-        let session = state.session.as_ref()?;
-        session.remap.to_local(kind, id).ok()
+        groups
     }
 }
 
 #[cfg(feature = "client-seam")]
-fn extra_content_mods_provider(_base: &std::path::Path) -> Vec<horizon_client::mod_content::ContentMod> {
+fn extra_content_mods_provider(
+    base: &std::path::Path,
+) -> Vec<horizon_client::mod_content::ContentMod> {
+    use horizon_protocol::registry::Builtin;
     let state = shared().lock();
     let Some(session) = state.session.as_ref() else {
         return Vec::new();
     };
-    session
-        .content_mods
-        .iter()
-        .filter_map(|per_jar| {
-            let primary_ns = per_jar.namespaces.first()?.clone();
-            let mut content = horizon_mod_package::content::Content::declared(&primary_ns);
-            content.blocks = per_jar.blocks.clone();
-            content.items = per_jar.items.clone();
-            Some(horizon_client::mod_content::ContentMod {
-                id: primary_ns,
-                content,
-                jars: Vec::new(),
-            })
+    let Some(path) = Builtin::find(base) else {
+        return Vec::new();
+    };
+    let registry = Builtin::load(&path).expect("prepared registry report");
+    let mut entries = Declarations::default();
+    for jar in &session.content_mods {
+        entries.add(&jar.info.mod_id, &jar.blocks, &jar.items, &registry);
+    }
+    entries
+        .group()
+        .into_iter()
+        .map(|(id, content)| horizon_client::mod_content::ContentMod {
+            id,
+            content,
+            jars: Vec::new(),
         })
         .collect()
 }
@@ -135,11 +149,67 @@ mod tests {
     use horizon_protocol::adapter::session::modded_payload_hook;
 
     #[test]
+    fn resource_overrides_do_not_create_duplicate_registry_entries() {
+        use horizon_mod_package::content::{Block, Item};
+        let base = horizon_protocol::registry::Builtin::parse(
+            r#"{
+            "minecraft:block":{"entries":{"minecraft:brewing_stand":{"protocol_id":1}}},
+            "minecraft:item":{"entries":{"minecraft:boots":{"protocol_id":2}}}
+        }"#,
+        )
+        .unwrap();
+        for reverse in [false, true] {
+            let mut entries = Declarations::default();
+            let overlay = [
+                Block {
+                    id: "minecraft:brewing_stand".into(),
+                    ..Default::default()
+                },
+                Block {
+                    id: "demo:block".into(),
+                    template: "minecraft:dirt".into(),
+                    ..Default::default()
+                },
+            ];
+            let items = [
+                Item {
+                    id: "minecraft:boots".into(),
+                    ..Default::default()
+                },
+                Item {
+                    id: "demo:block".into(),
+                    ..Default::default()
+                },
+                Item {
+                    id: "second:gem".into(),
+                    ..Default::default()
+                },
+            ];
+            let source = [Block {
+                id: "demo:block".into(),
+                template: "minecraft:stone".into(),
+                ..Default::default()
+            }];
+            if reverse {
+                entries.add("demo", &source, &[], &base);
+            }
+            entries.add("other", &overlay, &items, &base);
+            if !reverse {
+                entries.add("demo", &source, &[], &base);
+            }
+            let groups = entries.group();
+            assert!(!groups.contains_key("minecraft"));
+            assert_eq!(groups["demo"].blocks.len(), 1);
+            assert_eq!(groups["demo"].blocks[0].template, "minecraft:stone");
+            assert!(groups["demo"].blocks[0].item);
+            assert!(groups["demo"].items.is_empty());
+            assert_eq!(groups["second"].items[0].id, "second:gem");
+        }
+    }
+
+    #[test]
     fn install_engine_seams_registers_protocol_hook() {
         install_engine_seams();
         assert!(modded_payload_hook().is_some());
-        assert_eq!(parse_registry_kind("minecraft:block"), Some(RegistryKind::Block));
-        assert_eq!(parse_registry_kind("item"), Some(RegistryKind::Item));
-        assert_eq!(parse_registry_kind("unknown"), None);
     }
 }

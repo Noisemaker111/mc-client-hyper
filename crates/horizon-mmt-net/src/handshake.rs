@@ -4,7 +4,7 @@
 //! Vanilla-era flow mirrored here (1.20.2+ configuration phase, carried into
 //! 1.21.1):
 //! `Handshake -> Login (login custom queries) -> Configuration
-//! (c:register / minecraft:register / neoforge:register channel lists,
+//! (common and Minecraft registrations, NeoForge network queries,
 //! fml:handshake for legacy FML) -> Play`.
 //! Channel negotiation itself is delegated to
 //! `horizon_protocol::payload_negotiation` (`Negotiation`/`Manifest`), so a
@@ -23,7 +23,7 @@ use horizon_protocol::payload_negotiation::{
 };
 use serde::{Serialize, Deserialize};
 
-use crate::extractor::JarWireSurface;
+
 
 /// Legacy Forge channel-list channel (`c:register`).
 pub const CHANNEL_REGISTER_C: &str = "c:register";
@@ -205,6 +205,7 @@ fn valid_channel_id(id: &str) -> bool {
 /// Multi-era modded negotiation state machine for one connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModdedHandshake {
+    pub(crate) builtin: Vec<String>,
     pub loader: ModLoader,
     pub server_version: ServerVersion,
     pub phase: HandshakePhase,
@@ -224,6 +225,7 @@ impl ModdedHandshake {
             loader,
             server_version,
             phase: HandshakePhase::Init,
+            builtin: Vec::new(),
             channels: BTreeMap::new(),
             peer_channels: Vec::new(),
             adhoc: Vec::new(),
@@ -292,22 +294,6 @@ impl ModdedHandshake {
         Ok(())
     }
 
-    /// Register every channel discovered from a jar's wire surface.
-    /// Channel ids come from the surface namespace + payload owner names —
-    /// no per-mod knowledge is baked in.
-    pub fn register_from_surface(&mut self, surface: &JarWireSurface) -> Result<usize, HandshakeError> {
-        let mut n = 0;
-        for channel in surface.discovered_channels() {
-            // Already-registered duplicates from a re-scan are idempotent here.
-            match self.register_channel(&channel, Phase::Play, Flow::Bidirectional, "1", true) {
-                Ok(()) => n += 1,
-                Err(HandshakeError::DuplicateChannel { .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(n)
-    }
-
     fn expect(&self, expected: HandshakePhase) -> Result<(), HandshakeError> {
         if self.phase != expected {
             Err(HandshakeError::WrongPhase {
@@ -347,6 +333,32 @@ impl ModdedHandshake {
     /// Reply to the common networking exchange using the local, optional clientbound play set.
     pub fn configuration_reply(&mut self, channel: &str, bytes: &[u8]) -> Result<Vec<u8>, HandshakeError> {
         self.expect(HandshakePhase::Configuration)?;
+        if channel == CHANNEL_REGISTER_NEOFORGE {
+            // The server sends an empty ModdedNetworkQueryPayload map, not a channel list.
+            if bytes != [0] {
+                return Err(HandshakeError::Codec("expected empty NeoForge query".into()));
+            }
+            let mut writer = Writer::new();
+            writer.varint(2);
+            for (ordinal, phase) in [(1, Phase::Play), (4, Phase::Configuration)] {
+                let entries: Vec<_> = self.channels().filter(|c| c.phase == phase).collect();
+                writer.varint(ordinal);
+                writer.varint(i32::try_from(entries.len()).expect("bounded registry"));
+                for entry in entries {
+                    writer.string(&entry.channel);
+                    writer.string(&entry.version);
+                    writer.bool(entry.flow != Flow::Bidirectional);
+                    match entry.flow {
+                        Flow::ToClient => writer.varint(1),
+                        Flow::ToServer => writer.varint(0),
+                        Flow::Bidirectional => {}
+                    }
+                    writer.bool(entry.optional);
+                }
+            }
+            self.transcript.push("neoforge-query".into());
+            return Ok(writer.data);
+        }
         if channel == "c:version" {
             let mut reader = Reader::new(bytes);
             let mut compatible = false;
@@ -388,7 +400,7 @@ impl ModdedHandshake {
         self.expect(HandshakePhase::Configuration)?;
         if !matches!(
             list_channel,
-            CHANNEL_REGISTER_C | CHANNEL_REGISTER_MINECRAFT | CHANNEL_REGISTER_NEOFORGE
+            CHANNEL_REGISTER_C | CHANNEL_REGISTER_MINECRAFT
         ) {
             return Err(HandshakeError::InvalidChannel {
                 channel: list_channel.to_string(),

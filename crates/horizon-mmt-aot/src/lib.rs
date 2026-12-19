@@ -4,6 +4,7 @@
 //! methods through `mchyper-ir`, and emits native `.o` / JIT code via `mchyper-aot`.
 
 pub mod compiler;
+pub mod payload;
 
 use std::fs;
 use std::path::{Path, PathBuf};

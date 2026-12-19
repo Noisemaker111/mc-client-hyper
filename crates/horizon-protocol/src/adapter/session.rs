@@ -15,6 +15,9 @@ use std::{
 
 /// IoC hook for modded Login/Configuration custom payloads and dynamic registry ID remapping.
 pub trait ModdedPayloadHook: Send + Sync {
+    /// A fresh handshake and registry generation for this connection.
+    fn connection(&self, _: ServerVersion, _: &std::path::Path) -> Option<Arc<dyn ModdedPayloadHook>> { None }
+    fn registry_overrides(&self) -> Option<Arc<super::ids::RegistryOverrides>> { None }
     fn on_login_custom_query(&self, _: ServerVersion, _: i32, _: &str, _: &[u8]) -> Option<Option<Vec<u8>>> { None }
     fn on_config_custom_payload(&self, _: ServerVersion, _: &str, _: &[u8]) -> Option<(String, Vec<u8>)> { None }
     fn remap_registry_id(&self, _: ServerVersion, _: &str, _: i32) -> Option<i32> { None }
@@ -66,6 +69,7 @@ fn from_u8(v: u8) -> State {
 
 /// Shared by a connection's reader and writer.
 pub struct Session {
+    hook: Option<Arc<dyn ModdedPayloadHook>>,
     pub version: ServerVersion,
     /// Dimension of the last play login or respawn, for older packets with only a local block position.
     pub(super) dimension: Mutex<String>,
@@ -97,7 +101,12 @@ pub struct Session {
 
 impl Session {
     pub fn new(version: ServerVersion) -> Self {
+        Self::with_resources(version, std::path::Path::new(""))
+    }
+
+    pub fn with_resources(version: ServerVersion, root: &std::path::Path) -> Self {
         Self {
+            hook: modded_payload_hook().map(|hook| hook.connection(version, root).unwrap_or(hook)),
             version,
             dimension: Mutex::new("minecraft:overworld".into()),
             local_player: Mutex::new(None),
@@ -167,6 +176,7 @@ impl Session {
     /// A packet the server sent, as the pinned version numbers and lays it out. `None` drops it: Horizon
     /// knows no such packet.
     pub fn clientbound(&self, id: i32, payload: Vec<u8>) -> Result<Option<(i32, Vec<u8>)>> {
+        let _registry = super::ids::registry_scope(self.hook.as_ref().and_then(|h| h.registry_overrides()));
         let state = self.reading();
         let recipe_book = if self.version.at_most(ServerVersion::V1_20_3) {
             63
@@ -240,6 +250,7 @@ impl Session {
     /// A packet body (VarInt id + payload) Horizon sends, as this server numbers and lays it out. `None`:
     /// the server has no such packet, so nothing is sent.
     pub fn serverbound(&self, body: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _registry = super::ids::registry_scope(self.hook.as_ref().and_then(|h| h.registry_overrides()));
         let state = self.writing();
         let mut r = Reader::new(body);
         let id = r.varint()?;
@@ -279,7 +290,7 @@ impl Session {
     }
 
     fn handle_modded_payload(&self, state: State, pinned: i32, payload: &[u8]) -> bool {
-        let Some(hook) = modded_payload_hook() else { return false };
+        let Some(hook) = self.hook.as_ref() else { return false };
         match (state, pinned) {
             (State::Login, ids::login::clientbound::CUSTOM_QUERY) => {
                 let Ok(crate::packets::login::Clientbound::CustomQuery(q)) =

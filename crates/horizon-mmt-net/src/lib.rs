@@ -18,9 +18,12 @@
 //! The `mmt-layer` route (1.7.10 -> 26.3) is available through the
 //! `horizon-mmt` dependency for cache-key/version derivation by callers.
 
+pub mod connection;
 pub mod extractor;
+pub mod frozen;
 pub mod handshake;
 pub mod remap;
+pub mod tasks;
 
 pub use extractor::{
     ExtractorError, JarLoader, JarWireSurface, WIRE_PATTERNS, extract_wire_surface,

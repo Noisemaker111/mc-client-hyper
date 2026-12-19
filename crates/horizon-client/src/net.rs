@@ -1363,6 +1363,7 @@ enum LoginAttempt {
 /// in place. `rate_limit_waits` counts the waits already made for this
 /// login, across attempts.
 fn login_once(
+    resources: &std::path::Path,
     local: Option<horizon_protocol::connection::Pipe>,
     address: &str,
     name: &str,
@@ -1429,7 +1430,7 @@ fn login_once(
             && let Some(version) = older_server(address)
         {
             log::info!("Joining {address} as a {} server", version.name());
-            c.adapt(version);
+            c.adapt_with_resources(version, resources);
         }
         (host, port, c)
     };
@@ -1618,6 +1619,7 @@ fn run(
             return Err(aborted(lang));
         }
         match login_once(
+            resources.root(),
             local.take(),
             address,
             name,

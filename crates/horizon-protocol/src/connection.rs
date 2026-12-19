@@ -356,9 +356,12 @@ impl Connection {
     /// Speak to a server of `version` from now on (before the handshake): packets are renumbered both
     /// ways (crate::adapter). The pinned version needs nothing unless a modded payload hook is active.
     pub fn adapt(&mut self, version: crate::adapter::ServerVersion) {
+        self.adapt_with_resources(version, std::path::Path::new(""));
+    }
+    pub fn adapt_with_resources(&mut self, version: crate::adapter::ServerVersion, root: &std::path::Path) {
         let session = (version != crate::adapter::ServerVersion::Current
             || crate::adapter::session::modded_payload_hook().is_some())
-            .then(|| Arc::new(crate::adapter::Session::new(version)));
+            .then(|| Arc::new(crate::adapter::Session::with_resources(version, root)));
         self.reader.adapter = session.clone();
         self.writer.adapter = session;
     }

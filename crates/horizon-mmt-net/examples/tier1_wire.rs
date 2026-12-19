@@ -1,4 +1,4 @@
-//! Tier-1 live helper: run the extractor + handshake state machine on the
+//! Tier-1 live helper: run the wire extractor on the
 //! three real ATM10 Tier-1 jars and write `.tmp/w1-2-out/wire.json`
 //! (`{"entries":[...]}`), ready for
 //! `bun tools/hyper/oracle-diff.ts --wire --out .tmp/w1-2-out`.
@@ -9,11 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use horizon_mmt_net::{
-    ModLoader, ModdedHandshake, extract_wire_surface,
-};
-use horizon_protocol::adapter::ServerVersion;
-use horizon_protocol::payload_negotiation::{Control, Negotiation};
+use horizon_mmt_net::extract_wire_surface;
 
 const TIER1_JARS: [&str; 3] = [
     "elevatorid-neoforge-1.21.1-1.11.4.jar",
@@ -50,21 +46,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             surface.payload_type_owners.len()
         );
 
-        // Drive the discovered channels through the negotiation machine.
-        let mut h = ModdedHandshake::new(ModLoader::NeoForge121, ServerVersion::V1_21_1);
-        h.register_from_surface(&surface)?;
-        h.begin_login()?;
-        h.begin_configuration()?;
-        let manifest = h.manifest()?;
-        let peer = h.manifest()?;
-        let mut neg = Negotiation::new(manifest);
-        h.negotiate(&mut neg, Control::Offer(peer))?;
-        h.finish_configuration(&mut neg)?;
-        assert_eq!(h.phase, horizon_mmt_net::HandshakePhase::Play);
-        // Transcript must round-trip deterministically.
-        let decoded = ModdedHandshake::decode_transcript(&h.encode_transcript())?;
-        assert_eq!(decoded, h.transcript().to_vec());
-
+        // Class references cannot prove that a handler was registered.
+        assert!(surface.classes_scanned > 0);
         entries.extend(surface.wire_entries());
     }
 
