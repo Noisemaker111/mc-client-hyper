@@ -4,14 +4,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use horizon_mmt::{MmtSnapshot, client_cache_key, hash_file_sha256};
+use horizon_mmt::{MmtSnapshot, hash_file_sha256};
 use mchyper_aot::cranelift_jit::{CompiledNativeFn, CraneliftCompiler};
 use mchyper_aot::object_aot::{AotObjectCompiler, is_valid_object_magic};
 use mchyper_aot::real_mod_aot::{RealJarAotReport, compile_and_verify_jar_aot};
 use mchyper_ir::classfile::{
     extract_jar_classes, lift_class_method_with_descriptor, parse_class,
 };
-use mchyper_ir::{IrFunc, IrType};
+use mchyper_ir::{IrFunc, IrOp, IrType};
 use serde::{Deserialize, Serialize};
 
 const ACC_STATIC: u16 = 0x0008;
@@ -43,6 +43,8 @@ pub struct LiftedMethod {
 pub struct LiftedJarBatch {
     pub jar_classes: usize,
     pub methods_inspected: usize,
+    /// Inspected methods excluded because scalar code cannot propagate Java exceptions.
+    pub requires_unwinding: usize,
     pub methods: Vec<LiftedMethod>,
 }
 
@@ -57,9 +59,13 @@ pub struct ClientAotCompileReceipt {
     pub cache_hit: bool,
     pub jar_classes: usize,
     pub methods_inspected: usize,
+    /// Inspected methods excluded because scalar code cannot propagate Java exceptions.
+    pub requires_unwinding: usize,
     pub methods_lifted: usize,
     pub methods_compiled: usize,
     pub object_bytes: usize,
+    pub object_sha256: String,
+    pub method_limit: usize,
     pub symbols: Vec<CompiledMethodSymbol>,
 }
 
@@ -130,6 +136,15 @@ fn sanitize_symbol(class_name: &str, method_name: &str, idx: usize) -> String {
     out
 }
 
+// Integer division by zero in the scalar ABI produces a sentinel. Letting
+// it escape as a Java result can commit changes after a failed operation.
+fn needs_java_arithmetic(func: &IrFunc) -> bool {
+    func.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        matches!(inst.op, IrOp::Div(..) | IrOp::Rem(..))
+            && matches!(inst.ty, IrType::I32 | IrType::I64)
+    })
+}
+
 /// Structurally extracts `.class` files from `jar_bytes` and lifts concrete
 /// JVM methods to verified `mchyper-ir` SSA functions.
 pub fn lift_jar_methods(jar_bytes: &[u8], max_methods: usize) -> Result<LiftedJarBatch, String> {
@@ -137,6 +152,7 @@ pub fn lift_jar_methods(jar_bytes: &[u8], max_methods: usize) -> Result<LiftedJa
     let mut batch = LiftedJarBatch {
         jar_classes: classes.len(),
         methods_inspected: 0,
+        requires_unwinding: 0,
         methods: Vec::new(),
     };
 
@@ -160,10 +176,18 @@ pub fn lift_jar_methods(jar_bytes: &[u8], max_methods: usize) -> Result<LiftedJa
                 continue;
             };
             batch.methods_inspected += 1;
+            if method.code.as_ref().is_some_and(|code| !code.exception_handler_pcs.is_empty()) {
+                batch.requires_unwinding += 1;
+                continue;
+            }
             if let Ok(func) =
                 lift_class_method_with_descriptor(&parsed, &method.name, &method.descriptor)
                 && func.verify().is_ok()
             {
+                if needs_java_arithmetic(&func) {
+                    batch.requires_unwinding += 1;
+                    continue;
+                }
                 batch.methods.push(LiftedMethod {
                     class_name: parsed.name.clone(),
                     method_name: method.name.clone(),
@@ -178,11 +202,36 @@ pub fn lift_jar_methods(jar_bytes: &[u8], max_methods: usize) -> Result<LiftedJa
     Ok(batch)
 }
 
+// Planning and execution must agree on cache eligibility. A filename,
+// object header or matching size cannot establish which code was emitted.
+pub(crate) fn validated_object(
+    path: &Path,
+    key: &str,
+    jar_sha256: &str,
+) -> Option<ClientAotCompileReceipt> {
+    let metadata = fs::read(path.with_extension("meta.json")).ok()?;
+    let mut receipt: ClientAotCompileReceipt = serde_json::from_slice(&metadata).ok()?;
+    if receipt.cache_key != key || receipt.jar_sha256 != jar_sha256
+        || receipt.methods_compiled == 0 || receipt.symbols.len() != receipt.methods_compiled
+    {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if receipt.object_bytes != bytes.len() || !is_valid_object_magic(&bytes)
+        || receipt.object_sha256 != horizon_mmt::sha256::sha256_hex(&bytes)
+    {
+        return None;
+    }
+    receipt.cache_hit = true;
+    receipt.object_path = path.to_owned();
+    Some(receipt)
+}
+
 /// Compiles lifted JVM methods from `jar_path` into a real native `.o` object file
 /// (COFF on Windows, ELF on Linux) stored under `object_cache_dir` keyed by
 /// `(jar_sha256, mmt_fingerprint, mc_version, loader)`.
 ///
-/// Warm cache hits validate the cached object magic and return immediately without
+/// Warm cache hits validate the complete object against its receipt and return without
 /// touching the modpack directory.
 pub fn compile_jar_to_cached_object(
     snapshot: &MmtSnapshot,
@@ -198,36 +247,15 @@ pub fn compile_jar_to_cached_object(
         .unwrap_or_default()
         .to_string();
     let jar_sha256 = hash_file_sha256(jar_path).map_err(|e| e.to_string())?;
-    let cache_key = client_cache_key(snapshot, &jar_sha256, mc_version, loader);
+    let cache_key = crate::object_cache_key(snapshot, &jar_sha256, mc_version, loader);
     let object_path = object_cache_dir.join(format!("{cache_key}.o"));
     let meta_path = object_cache_dir.join(format!("{cache_key}.meta.json"));
 
-    if object_path.is_file() {
-        let bytes = fs::read(&object_path)
-            .map_err(|e| format!("read cached object {}: {e}", object_path.display()))?;
-        if is_valid_object_magic(&bytes) {
-            if let Ok(meta_str) = fs::read_to_string(&meta_path)
-                && let Ok(mut cached) = serde_json::from_str::<ClientAotCompileReceipt>(&meta_str)
-            {
-                cached.cache_hit = true;
-                cached.object_path = object_path;
-                cached.object_bytes = bytes.len();
-                return Ok(cached);
-            }
-            return Ok(ClientAotCompileReceipt {
-                jar_name,
-                jar_sha256,
-                cache_key,
-                object_path,
-                cache_hit: true,
-                jar_classes: 0,
-                methods_inspected: 0,
-                methods_lifted: 0,
-                methods_compiled: 0,
-                object_bytes: bytes.len(),
-                symbols: Vec::new(),
-            });
-        }
+    if let Some(mut cached) = validated_object(&object_path, &cache_key, &jar_sha256)
+        && cached.method_limit == max_methods
+    {
+        cached.jar_name = jar_name;
+        return Ok(cached);
     }
 
     let jar_bytes =
@@ -250,11 +278,12 @@ pub fn compile_jar_to_cached_object(
 
     if compilable.is_empty() {
         return Err(format!(
-            "no compilable methods found in {} (classes={}, inspected={}, lifted={})",
+            "no compilable methods found in {} (classes={}, inspected={}, lifted={}, requires_unwinding={})",
             jar_name,
             batch.jar_classes,
             batch.methods_inspected,
-            batch.methods.len()
+            batch.methods.len(),
+            batch.requires_unwinding
         ));
     }
 
@@ -300,15 +329,18 @@ pub fn compile_jar_to_cached_object(
         cache_hit: false,
         jar_classes: batch.jar_classes,
         methods_inspected: batch.methods_inspected,
+        requires_unwinding: batch.requires_unwinding,
         methods_lifted: batch.methods.len(),
         methods_compiled: symbols.len(),
         object_bytes: obj_bytes.len(),
+        object_sha256: horizon_mmt::sha256::sha256_hex(&obj_bytes),
+        method_limit: max_methods,
         symbols,
     };
 
-    if let Ok(meta_json) = serde_json::to_string_pretty(&receipt) {
-        let _ = fs::write(&meta_path, meta_json);
-    }
+    let metadata = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
+    fs::write(&meta_path, metadata)
+        .map_err(|e| format!("write object metadata {}: {e}", meta_path.display()))?;
 
     Ok(receipt)
 }
@@ -320,6 +352,9 @@ pub fn compile_ir_jit_with_hooks(
     param_count: usize,
     hooks: Vec<(u32, *const u8)>,
 ) -> Result<CompiledNativeFn, String> {
+    if needs_java_arithmetic(func) {
+        return Err("integer division and remainder require Java exception handling".to_owned());
+    }
     let compiler = CraneliftCompiler::with_host_hooks(hooks);
     compiler
         .compile_with_ctx(func, param_count)

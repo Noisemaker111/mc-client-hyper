@@ -41,6 +41,11 @@ pub struct AotPlan {
     pub units: Vec<ModCompileUnit>,
 }
 
+// Invalidate pre-guard objects without deleting the previous release's cache.
+fn object_cache_key(snapshot: &MmtSnapshot, sha: &str, mc: &str, loader: &str) -> String {
+    format!("{}-unwind-v1", client_cache_key(snapshot, sha, mc, loader))
+}
+
 pub fn plan_client_aot(
     snapshot: &MmtSnapshot,
     mods_dir: &Path,
@@ -73,9 +78,9 @@ pub fn plan_client_aot(
             .unwrap_or_default()
             .to_string();
         let jar_sha256 = hash_file_sha256(&jar).map_err(|e| e.to_string())?;
-        let cache_key = client_cache_key(snapshot, &jar_sha256, mc_version, loader);
+        let cache_key = object_cache_key(snapshot, &jar_sha256, mc_version, loader);
         let object_path = object_cache_dir.join(format!("{cache_key}.o"));
-        let cache_hit = object_path.is_file();
+        let cache_hit = compiler::validated_object(&object_path, &cache_key, &jar_sha256).is_some();
         if cache_hit {
             cache_hits += 1;
         } else {
@@ -109,6 +114,10 @@ mod tests {
     /// Builds a valid JVM 17 `.class` file containing:
     /// `public static int compute(int a, int b) { return (a + b) * 3; }`
     fn build_sample_class_bytes() -> Vec<u8> {
+        build_math_class("example/MathHelper", 0x60, false)
+    }
+
+    fn build_math_class(name: &str, operation: u8, handler: bool) -> Vec<u8> {
         let mut out = Vec::new();
         let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_be_bytes());
         let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
@@ -120,7 +129,7 @@ mod tests {
 
         push_u32(&mut out, 0xCAFE_BABE);
         push_u16(&mut out, 0); // minor
-        push_u16(&mut out, 61); // major (Java 17)
+        push_u16(&mut out, if handler { 49 } else { 61 }); // pre-stack-map verifier for handler fixture
 
         // Constant pool: 7 entries (count = 8)
         // 1: Utf8 "example/MathHelper"
@@ -131,7 +140,7 @@ mod tests {
         // 6: Utf8 "(II)I"
         // 7: Utf8 "Code"
         push_u16(&mut out, 8);
-        push_utf8(&mut out, "example/MathHelper");
+        push_utf8(&mut out, name);
         out.push(7);
         push_u16(&mut out, 1);
         push_utf8(&mut out, "java/lang/Object");
@@ -154,16 +163,23 @@ mod tests {
         push_u16(&mut out, 6); // desc: (II)I
         push_u16(&mut out, 1); // attributes_count: Code
 
-        // Bytecode: iload_0 (0x1a), iload_1 (0x1b), iadd (0x60), iconst_3 (0x06), imul (0x68), ireturn (0xac)
-        let code: &[u8] = &[0x1a, 0x1b, 0x60, 0x06, 0x68, 0xac];
+        let mut code = vec![0x1a, 0x1b, operation, 0x06, 0x68, 0xac];
+        if handler {
+            code.extend_from_slice(&[0x57, 0x02, 0xac]); // pop throwable and return -1
+        }
         push_u16(&mut out, 7); // "Code"
-        let attr_len = 2 + 2 + 4 + code.len() + 2 + 2;
+        let attr_len = 2 + 2 + 4 + code.len() + 2 + 2 + if handler { 8 } else { 0 };
         push_u32(&mut out, attr_len as u32);
         push_u16(&mut out, 4); // max_stack
         push_u16(&mut out, 2); // max_locals
         push_u32(&mut out, code.len() as u32);
-        out.extend_from_slice(code);
-        push_u16(&mut out, 0); // exception_table_length
+        out.extend_from_slice(&code);
+        push_u16(&mut out, u16::from(handler));
+        if handler {
+            for value in [0, 5, 6, 0] { // protect [0,5), catch all at 6
+                push_u16(&mut out, value);
+            }
+        }
         push_u16(&mut out, 0); // code_attributes_count
 
         push_u16(&mut out, 0); // class attributes_count
@@ -236,7 +252,10 @@ mod tests {
         let cache = base.join("aot-cache");
         fs::create_dir_all(&mods).unwrap();
         fs::create_dir_all(&cache).unwrap();
-        fs::write(mods.join("pipez.jar"), b"pipez-jar-bytes").unwrap();
+        let class = build_sample_class_bytes();
+        let jar = build_stored_jar(&[("example/MathHelper.class", &class)]);
+        let jar_path = mods.join("input.jar");
+        fs::write(&jar_path, &jar).unwrap();
 
         let snap = load_client_layer(None).unwrap();
         let cold = plan_client_aot(&snap, &mods, &cache, "1.21.1", "neoforge").unwrap();
@@ -244,12 +263,61 @@ mod tests {
         assert_eq!(cold.cache_misses, 1);
         assert_eq!(cold.cache_hits, 0);
 
-        fs::write(&cold.units[0].object_path, b"elf-bytes").unwrap();
+        let unit = &cold.units[0];
+        let old_key = client_cache_key(&snap, &unit.jar_sha256, "1.21.1", "neoforge");
+        fs::write(cache.join(format!("{old_key}.o")), b"legacy").unwrap();
+        fs::write(&unit.object_path, b"elf-bytes").unwrap();
+        let invalid = plan_client_aot(&snap, &mods, &cache, "1.21.1", "neoforge").unwrap();
+        assert_eq!(invalid.cache_hits, 0);
+        let built = compile_jar_to_cached_object(&snap, &jar_path, &cache, "1.21.1", "neoforge", 64).unwrap();
+        assert!(!built.cache_hit);
         let warm = plan_client_aot(&snap, &mods, &cache, "1.21.1", "neoforge").unwrap();
         assert_eq!(warm.cache_hits, 1);
         assert_eq!(warm.cache_misses, 0);
+        let mut corrupt = fs::read(&unit.object_path).unwrap();
+        *corrupt.last_mut().unwrap() ^= 1;
+        fs::write(&unit.object_path, &corrupt).unwrap();
+        let invalid = plan_client_aot(&snap, &mods, &cache, "1.21.1", "neoforge").unwrap();
+        assert_eq!(invalid.cache_hits, 0);
+        let repaired = compile_jar_to_cached_object(&snap, &jar_path, &cache, "1.21.1", "neoforge", 64).unwrap();
+        assert!(!repaired.cache_hit);
+        assert_eq!(fs::read(&jar_path).unwrap(), jar);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scalar_compiler_must_not_replace_java_throws_with_zero() {
+        // Before this gate, the production JIT returned 0 for (7 / 0) * 3.
+        for opcode in [0x6c, 0x70] {
+            let class = build_math_class("example/MathHelper", opcode, false);
+            let jar = build_stored_jar(&[("example/MathHelper.class", &class)]);
+            let batch = lift_jar_methods(&jar, 1).unwrap();
+            assert_eq!(batch.requires_unwinding, 1);
+            assert!(batch.methods.is_empty());
+
+            let parsed = mchyper_ir::classfile::parse_class(&class).unwrap();
+            let raw = mchyper_ir::classfile::lift_class_method_with_descriptor(&parsed, "compute", "(II)I").unwrap();
+            assert!(compile_ir_jit_with_hooks(&raw, 2, Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn retain_safe_peer_when_a_method_has_a_handler() {
+        let guarded = build_math_class("example/Guarded", 0x60, true);
+        let safe = build_sample_class_bytes();
+        let jar = build_stored_jar(&[
+            ("example/Guarded.class", &guarded),
+            ("example/MathHelper.class", &safe),
+        ]);
+        let batch = lift_jar_methods(&jar, 2).unwrap();
+        assert_eq!(batch.methods_inspected, 2);
+        assert_eq!(batch.requires_unwinding, 1);
+        assert_eq!(batch.methods.len(), 1);
+        let method = &batch.methods[0];
+        assert_eq!(method.class_name, "example/MathHelper");
+        let native = compile_ir_jit_with_hooks(&method.func, 2, Vec::new()).unwrap();
+        assert_eq!(native.call_ctx_2(std::ptr::null_mut(), 7, 5).unwrap(), 36);
     }
 
     #[test]
@@ -276,6 +344,11 @@ mod tests {
         assert_eq!(cold.jar_classes, 1);
         assert_eq!(cold.methods_compiled, 1);
         assert!(cold.object_bytes > 0);
+        let plan = plan_client_aot(&snap, &mods, &cache, "1.21.1", "neoforge").unwrap();
+        assert_eq!(plan.units[0].object_path, cold.object_path);
+        assert_eq!(cold.requires_unwinding, 0);
+        let old_key = client_cache_key(&snap, &cold.jar_sha256, "1.21.1", "neoforge");
+        assert_ne!(cold.cache_key, old_key);
         let obj_bytes = fs::read(&cold.object_path).unwrap();
         assert!(is_valid_object_magic(&obj_bytes));
 
