@@ -12,6 +12,7 @@ The shared goal is a real join, craft and reconnect against the MC Hyper Rust se
 - Fast inner loop (`horizon-mmt*` crates only): `bun tools/hyper/sift.ts test` and `bun tools/hyper/sift.ts clippy`
 - On Windows without MSVC, the parity report routes the bake and scoped Cargo checks through Compute. Check that the worker can read MMT before interpreting a failed bake.
 - Client parity gaps: `bun tools/hyper/prove-client.ts`
+- Compare shared API behavior with compiled calls. Reuse a verified transcript with `bun tools/hyper/dispatch-proof.ts RUN`. Keep full-pack scans explicit and use isolated inputs. A native fallback must run original bytecode before any write in the frame, preserve exceptions and state, and never retry an executed frame. Model files alone do not prove registration.
 - Fast fork pothole check: `repo-check --potholes .`
 
 ## Fork and MMT boundaries

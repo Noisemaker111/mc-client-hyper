@@ -15,6 +15,14 @@ For Fabric, installation runs class-based default `main` initializers before `cl
 
 Run `bun tools/hyper/sift.ts test --crate horizon-mmt-runtime` with a JDK to compare two compiled jars against Java. To reuse isolated Minecraft calls, run `bun tools/hyper/dispatch-proof.ts COMPILED_RUN` with one or more output directories from the server's `compiled-proof.ts`. The checker verifies the transcript digest and runs mutated result, exception, state and absent-provider controls. Only use trusted local probe output.
 
+## Publishing registrations
+
+For Fabric initializers in the supported named API, direct registry writes select which mounted block and item declarations reach the content provider. The host validates all required declarations before replacing the installed session. A model alone cannot publish an entry in a namespace with an executed initializer. A registered block can exist without its inventory item. Missing content declarations fail installation with the unresolved key. Discovery reports still describe available assets. A namespace outside this execution path retains the existing asset-based behavior.
+
+Run `bun tools/registry-calls.ts --horizon` in the sibling server checkout for the offline comparison. To replay one trusted output directory from here, run `cargo run --locked -p horizon-mmt-cli --example registry_calls -- RUN`. This tests the inputs to the content provider. Deferred suppliers, intermediary-name translation, custom state behavior, server IDs and desktop gameplay are separate boundaries.
+
+Routine checks run synthetic model and renderer cases. To run the two full archive checks, set `HORIZON_MMT_ATM10_MODS` to an isolated mods directory and run `cargo test -p horizon-mmt-assets -p horizon-mmt-render live_atm10_ -- --ignored`. The small reference comparison remains part of the default client report.
+
 ## Shared MMT layer architecture
 
 ```

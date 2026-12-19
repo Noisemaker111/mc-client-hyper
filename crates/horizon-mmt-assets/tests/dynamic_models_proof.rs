@@ -1,6 +1,6 @@
 //! Proof for dynamic/multipart/OBJ/CTM/fluid extraction and baking (Wave 3-2).
 //! Synthetic multipart/OBJ/CTM/fluid jars are built and asserted on every run;
-//! the live ATM10 scan skips cleanly where the instance is absent.
+//! the full archive scan requires an explicit isolated input directory.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -207,16 +207,11 @@ fn extract_from_entries_needs_no_jar_on_disk() {
 }
 
 #[test]
+#[ignore = "full archive scan requires HORIZON_MMT_ATM10_MODS"]
 fn live_atm10_jars_extract_dynamic_models_when_present() {
-    let mods_dir = std::env::var_os("HORIZON_MMT_ATM10_MODS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(r"C:\Users\you\curseforge\minecraft\Instances\All the Mods 10 - ATM10\mods")
-        });
-    if !mods_dir.is_dir() {
-        eprintln!("ATM10 mods dir absent under {} — skipping live scan", mods_dir.display());
-        return;
-    }
+    let mods_dir = PathBuf::from(
+        std::env::var_os("HORIZON_MMT_ATM10_MODS").expect("set the isolated mods directory"),
+    );
     let mut jars: Vec<PathBuf> = std::fs::read_dir(&mods_dir)
         .expect("read ATM10 mods dir")
         .filter_map(|e| e.ok().map(|e| e.path()))

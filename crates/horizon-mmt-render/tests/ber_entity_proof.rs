@@ -1,7 +1,7 @@
 //! Proof for the BlockEntity/Entity renderer command bridge (Wave 3-2):
 //! PoseStack math, VertexConsumer assembly, MultiBufferSource flushing into
 //! `RenderFramePlan`, registry dispatch with camera-relative + partial-tick
-//! interpolation, and a live ATM10 jar census (skipped where absent).
+//! interpolation, and an explicit full-pack jar census.
 
 use horizon_mmt_render::ber_entity::*;
 use horizon_mmt_render::{HandPassCmd, RenderFramePlan, RenderTypeKind, WorldPassCmd};
@@ -212,18 +212,11 @@ fn registries_dispatch_camera_relative_with_partial_tick_interpolation() {
 }
 
 #[test]
+#[ignore = "full archive census requires HORIZON_MMT_ATM10_MODS"]
 fn live_atm10_jar_census_drives_registry_dispatch() {
-    let mods_dir = std::env::var_os("HORIZON_MMT_ATM10_MODS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(
-                r"C:\Users\you\curseforge\minecraft\Instances\All the Mods 10 - ATM10\mods",
-            )
-        });
-    if !mods_dir.is_dir() {
-        eprintln!("ATM10 mods dir absent under {} — skipping live census", mods_dir.display());
-        return;
-    }
+    let mods_dir = std::path::PathBuf::from(
+        std::env::var_os("HORIZON_MMT_ATM10_MODS").expect("set the isolated mods directory"),
+    );
     let mut stems: Vec<String> = std::fs::read_dir(&mods_dir)
         .expect("read ATM10 mods dir")
         .filter_map(|e| e.ok())
