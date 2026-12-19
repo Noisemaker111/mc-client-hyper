@@ -26,13 +26,13 @@ pub type NativeShimFn =
 /// the live [`ModClassLoader`] so it can re-enter captured lambdas,
 /// run class lookups, or dispatch interface calls (streams, holders).
 pub type ContextShimFn = Arc<
-    dyn Fn(&mut ModClassLoader, &mut McRuntime, &[JValue]) -> Result<Option<JValue>, String>
+    dyn Fn(&mut ModClassLoader, &mut McRuntime, &[JValue]) -> Result<Option<JValue>, ClassLoadError>
         + Send
         + Sync,
 >;
 
-/// Why loading, linking, or executing a class failed. Every variant
-/// fails closed: no partial state is committed on the failing path.
+/// Why loading, linking, or executing a class failed. Mutations before a
+/// Java throw remain observable by the handler, even in a different frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClassLoadError {
     /// The named class is not loaded.
@@ -48,11 +48,24 @@ pub enum ClassLoadError {
     /// A registered native shim returned an error.
     NativeBridgeError(String),
     /// An uncaught Java exception reached the frame boundary.
-    JavaException(String),
+    JavaException {
+        /// Original reference, including fields and identity, for catch/rethrow.
+        object: ObjHandle,
+        /// JVM internal class name without message text.
+        class: String,
+        /// Diagnostic detail for the host.
+        description: String,
+    },
     /// The operand stack was empty when a value was required.
     StackUnderflow,
     /// Execution exceeded the per-frame step budget.
     StepLimitExceeded,
+}
+
+impl From<String> for ClassLoadError {
+    fn from(error: String) -> Self {
+        Self::NativeBridgeError(error)
+    }
 }
 
 impl std::fmt::Display for ClassLoadError {
@@ -64,7 +77,7 @@ impl std::fmt::Display for ClassLoadError {
             Self::InvalidBytecode(msg) => write!(f, "invalid bytecode: {msg}"),
             Self::ClinitCycle(name) => write!(f, "class initialization cycle: {name}"),
             Self::NativeBridgeError(msg) => write!(f, "native bridge error: {msg}"),
-            Self::JavaException(msg) => write!(f, "java exception: {msg}"),
+            Self::JavaException { description, .. } => write!(f, "java exception: {description}"),
             Self::StackUnderflow => write!(f, "operand stack underflow"),
             Self::StepLimitExceeded => write!(f, "step limit exceeded"),
         }
@@ -199,6 +212,13 @@ pub struct CapturedLambda {
     pub name: String,
     /// Target method descriptor.
     pub descriptor: String,
+    /// Single-abstract-method name declared by the `invokedynamic` call site.
+    pub sam_name: String,
+    /// Single-abstract-method descriptor from `LambdaMetafactory` bootstrap arg 0
+    /// (e.g. `()Ljava/lang/Object;`), used for spec-compliant primitive boxing/unboxing.
+    pub sam_descriptor: String,
+    /// Functional interface internal name returned by the `invokedynamic` call site.
+    pub interface_name: String,
     /// Method-handle reference kind byte.
     pub ref_kind: u8,
     /// Arguments captured by the `invokedynamic` site.
@@ -263,7 +283,7 @@ pub struct LoadedClass {
 }
 
 /// Per-frame bytecode step budget; exceeding it fails closed.
-const STEP_LIMIT: u64 = 1_000_000;
+const STEP_LIMIT: u64 = 2_000_000;
 /// First class id handed to loader-defined classes.
 /// Primitive-array `ClassId`s so JVM `instanceof [B` / `[S` / `[I` / `[J`
 /// (e.g. Guava `CompactHashing`, JDK `Arrays`) distinguish array element types.
@@ -503,6 +523,12 @@ pub const SHIM_CLASS_HOLDER: ClassId = ClassId(1013);
 pub const SHIM_CLASS_RANDOM_SOURCE: ClassId = ClassId(1014);
 /// `Player` handle.
 pub const SHIM_CLASS_PLAYER: ClassId = ClassId(1015);
+/// NeoForge `ModContainer` / `FMLModContainer` handle.
+pub const SHIM_CLASS_MOD_CONTAINER: ClassId = ClassId(1016);
+/// `java/lang/Thread` handle.
+pub const SHIM_CLASS_THREAD: ClassId = ClassId(1017);
+/// `java/nio/file/FileSystem` handle.
+pub const SHIM_CLASS_FILE_SYSTEM: ClassId = ClassId(1018);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -595,6 +621,47 @@ fn bind_locals(
         return Err(invalid(format!("unterminated descriptor: {descriptor}")));
     }
     Ok(locals)
+}
+
+/// Parses parameter field descriptors out of a JVM method descriptor.
+fn parse_descriptor_param_types(descriptor: &str) -> Vec<String> {
+    let bytes = descriptor.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 1_usize;
+    while i < bytes.len() && bytes[i] != b')' {
+        let start = i;
+        match bytes[i] {
+            b'[' => {
+                while i < bytes.len() && bytes[i] == b'[' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'L' {
+                    while i < bytes.len() && bytes[i] != b';' {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'L' => {
+                while i < bytes.len() && bytes[i] != b';' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+        if let Ok(slice) = std::str::from_utf8(&bytes[start..i]) {
+            out.push(slice.to_owned());
+        }
+    }
+    out
 }
 
 /// Number of argument values in a method descriptor (wide types are
@@ -1051,26 +1118,44 @@ fn parse_one_annotation(
     );
     let pair_count = cur.u16().ok()?;
     let mut found_id: Option<String> = None;
+    let mut dist_values: Option<Vec<String>> = None;
     for _ in 0..pair_count {
         let name_idx = cur.u16().ok()?;
         let elem_name = cp_utf8(cp, name_idx).ok()?;
-        let val_str = parse_element_value(cur, cp, depth + 1)?;
+        let val = parse_element_value(cur, cp, depth + 1)?;
         if is_mod_ann
             && elem_name == "value"
-            && let Some(id) = val_str
+            && let AnnVal::Str(ref id) = val
             && !id.is_empty()
         {
-            found_id = Some(id);
+            found_id = Some(id.clone());
+        } else if is_mod_ann
+            && elem_name == "dist"
+            && let AnnVal::Enums(vals) = val
+        {
+            dist_values = Some(vals);
         }
     }
+    if let Some(ref dists) = dist_values
+        && !dists.is_empty()
+        && !dists.iter().any(|d| d == "DEDICATED_SERVER")
+    {
+        return Some(None);
+    }
     Some(found_id)
+}
+
+enum AnnVal {
+    Str(String),
+    Enums(Vec<String>),
+    Other,
 }
 
 fn parse_element_value(
     cur: &mut Cursor<'_>,
     cp: &[CpEntry],
     depth: u8,
-) -> Option<Option<String>> {
+) -> Option<AnnVal> {
     if depth > 10 {
         return None;
     }
@@ -1078,27 +1163,38 @@ fn parse_element_value(
     match tag {
         b's' => {
             let idx = cur.u16().ok()?;
-            Some(cp_utf8(cp, idx).ok())
+            Some(cp_utf8(cp, idx).ok().map_or(AnnVal::Other, AnnVal::Str))
         }
         b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b'c' => {
             let _ = cur.u16().ok()?;
-            Some(None)
+            Some(AnnVal::Other)
         }
         b'e' => {
-            let _ = cur.u16().ok()?;
-            let _ = cur.u16().ok()?;
-            Some(None)
+            let _type_idx = cur.u16().ok()?;
+            let const_idx = cur.u16().ok()?;
+            Some(
+                cp_utf8(cp, const_idx)
+                    .ok()
+                    .map_or(AnnVal::Other, |name| AnnVal::Enums(vec![name])),
+            )
         }
         b'@' => {
             let _ = parse_one_annotation(cur, cp, depth + 1)?;
-            Some(None)
+            Some(AnnVal::Other)
         }
         b'[' => {
             let n = cur.u16().ok()?;
+            let mut enums = Vec::new();
             for _ in 0..n {
-                let _ = parse_element_value(cur, cp, depth + 1)?;
+                if let AnnVal::Enums(mut more) = parse_element_value(cur, cp, depth + 1)? {
+                    enums.append(&mut more);
+                }
             }
-            Some(None)
+            if enums.is_empty() {
+                Some(AnnVal::Other)
+            } else {
+                Some(AnnVal::Enums(enums))
+            }
         }
         _ => None,
     }
@@ -1121,8 +1217,15 @@ struct LayoutEntry {
 /// Lazy resolver for an external static field (e.g. `Direction.NORTH`).
 pub type StaticFieldShimFn = Arc<dyn Fn(&mut McRuntime) -> JValue + Send + Sync>;
 
+/// Owned, re-entrancy-safe native callable returned by
+/// [`NativeMethodExecutor::prepare_method`] so `&mut NativeMethodExecutor`
+/// is released BEFORE native machine code executes.
+pub type PreparedNativeCall = Box<
+    dyn FnOnce(&[JValue], Option<*mut ()>) -> Result<Option<JValue>, ClassLoadError>,
+>;
+
 /// Native-first executor attached to [`ModClassLoader`]. Called at the
-/// top of static method frames; returning `Some` bypasses the bytecode
+/// top of method frames; returning `Some` bypasses the bytecode
 /// interpreter entirely (returning `None` falls back to bytecode).
 pub trait NativeMethodExecutor: Send {
     /// Attempts to execute a static method natively from raw class
@@ -1156,6 +1259,28 @@ pub trait NativeMethodExecutor: Send {
         field_ctx: Option<*mut ()>,
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
         self.try_execute_static(class_name, class_bytes, method_name, descriptor, args)
+    }
+
+    /// Whether this executor supports [`Self::prepare_method`] (preferred,
+    /// releasing `&mut self` before native code runs so re-entrant
+    /// `invoke_method` trampolines never alias `&mut NativeMethodExecutor`).
+    fn supports_prepared(&self) -> bool {
+        false
+    }
+
+    /// Compiles/looks up a method and returns an owned callable that can
+    /// execute after `&mut self` is dropped. Returns `None` to fall back
+    /// cleanly to the bytecode interpreter.
+    #[allow(unused_variables)]
+    fn prepare_method(
+        &mut self,
+        class_name: &str,
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+        has_field_ctx: bool,
+    ) -> Option<PreparedNativeCall> {
+        None
     }
 
     /// Returns `(compiled_methods, native_hits, fallback_misses)`.
@@ -1230,6 +1355,11 @@ fn with_live_field_ctx<R>(
     // loader for the duration of this native call; the loader itself
     // is not otherwise borrowed while native code runs.
     let ctx = unsafe { &mut *user.cast::<LiveFieldCtx>() };
+    // The native caller is unwinding. Never perform a later callback or
+    // commit writes after the first failed call returned its ABI sentinel.
+    if ctx.error.is_some() {
+        return None;
+    }
     let defining = ctx.defining_class.clone();
     let loader = unsafe { &mut *ctx.loader };
     let runtime = unsafe { &mut *ctx.runtime };
@@ -1306,6 +1436,11 @@ fn with_live_native_ctx<R>(
     // SAFETY: as `with_live_field_ctx`; the error slot lives in the
     // same live context, so recording is race-free on this thread.
     let ctx = unsafe { &mut *user.cast::<LiveFieldCtx>() };
+    // The native caller is unwinding. Never perform a later callback or
+    // commit writes after the first failed call returned its ABI sentinel.
+    if ctx.error.is_some() {
+        return None;
+    }
     let defining = ctx.defining_class.clone();
     let loader = unsafe { &mut *ctx.loader };
     let runtime = unsafe { &mut *ctx.runtime };
@@ -1426,6 +1561,10 @@ pub extern "C" fn live_invoke_method(
 #[derive(Default)]
 pub struct ModClassLoader {
     classes: BTreeMap<String, LoadedClass>,
+    /// Direct loaded subclasses per superclass name (`super -> [sub...]`)
+    /// so defining a class refreshes only itself and its loaded
+    /// descendants in O(descendants) instead of rebuilding all N classes.
+    subclasses: std::collections::HashMap<String, Vec<String>>,
     statics: BTreeMap<(String, String), JValue>,
     shims: BTreeMap<(String, String, String), NativeShimFn>,
     context_shims: BTreeMap<(String, String, String), ContextShimFn>,
@@ -1444,12 +1583,28 @@ pub struct ModClassLoader {
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
     class_objects: BTreeMap<ObjHandle, String>,
     class_object_by_name: BTreeMap<String, ObjHandle>,
+    application_index: Option<Arc<PlatformClassIndex>>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
     lazy_loaded_count: usize,
     native_executor: Option<Box<dyn NativeMethodExecutor>>,
     native_invoke_depth: u32,
     exec_depth: u32,
+    total_exec_steps: u64,
+}
+
+/// Descriptors from javap -s for the bootstraps handled by ModClassLoader.
+/// A constant-pool entry alone does not mean that the call site ran.
+pub fn bootstrap_keys() -> impl Iterator<Item = (String, String, String)> {
+    let prefix = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;";
+    let varargs = format!("{prefix}[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;");
+    [
+        ("java/lang/invoke/LambdaMetafactory", "metafactory", format!("{prefix}Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")),
+        ("java/lang/invoke/LambdaMetafactory", "altMetafactory", varargs.clone()),
+        ("java/lang/invoke/StringConcatFactory", "makeConcatWithConstants", format!("{prefix}Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")),
+        ("java/lang/runtime/ObjectMethods", "bootstrap", "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;".into()),
+        ("java/lang/runtime/SwitchBootstraps", "typeSwitch", varargs),
+    ].into_iter().map(|(owner, name, desc)| (owner.to_owned(), name.to_owned(), desc))
 }
 
 impl ModClassLoader {
@@ -1461,10 +1616,28 @@ impl ModClassLoader {
         }
     }
 
+    /// Lazily define selected mod jars with the same strict initialization
+    /// rules as explicit classes. Application entries precede platform libraries.
+    pub fn set_application_index(&mut self, index: Arc<PlatformClassIndex>) {
+        self.application_index = Some(index);
+    }
+
     /// Attaches a lazy multi-jar class index used as a fallback for
     /// external owners that have no registered native shim.
     pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
         self.platform_index = Some(index);
+    }
+
+    /// Resolves `META-INF/services/<service_binary_name>` provider internal
+    /// class names from the attached [`PlatformClassIndex`].
+    pub fn service_providers(&self, service_binary_name: &str) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        self.application_index
+            .iter()
+            .chain(&self.platform_index)
+            .flat_map(|index| index.service_providers(service_binary_name))
+            .filter(|provider| seen.insert(provider.clone()))
+            .collect()
     }
 
     /// Attaches the native-first static method executor.
@@ -1480,13 +1653,13 @@ impl ModClassLoader {
             .map_or((0, 0, 0), |exec| exec.stats())
     }
 
-    /// Number of classes pulled lazily from the attached platform
+    /// Number of classes pulled lazily from either attached class
     /// index (never counts classes defined explicitly).
     pub fn lazy_loaded_class_count(&self) -> usize {
         self.lazy_loaded_count
     }
 
-    /// Lazily loads `class_name` from the attached platform index on
+    /// Lazily loads `class_name` from the attached indexes on
     /// demand, then lazily loads its superclass chain as well.
     /// Returns whether the class is loaded afterwards.
     pub fn ensure_class_loaded(&mut self, class_name: &str) -> bool {
@@ -1508,10 +1681,17 @@ impl ModClassLoader {
                     .or_insert_with(|| default_value(&field.descriptor));
             }
         }
+        let super_name = parsed.super_name.clone();
         self.initialized.remove(&name);
         self.platform_loaded.remove(&name);
         self.classes.insert(name.clone(), parsed);
-        self.refresh_all();
+        if let Some(sup) = super_name {
+            let subs = self.subclasses.entry(sup).or_default();
+            if !subs.iter().any(|s| s == &name) {
+                subs.push(name.clone());
+            }
+        }
+        self.refresh_subtree(&name);
         Ok(name)
     }
 
@@ -1734,6 +1914,9 @@ impl ModClassLoader {
             SHIM_CLASS_DATA_RESULT => "com/mojang/serialization/DataResult",
             SHIM_CLASS_PAIR => "com/mojang/datafixers/util/Pair",
             SHIM_CLASS_PLAYER => "net/minecraft/world/entity/player/Player",
+            SHIM_CLASS_MOD_CONTAINER => "net/neoforged/fml/javafmlmod/FMLModContainer",
+            SHIM_CLASS_THREAD => "java/lang/Thread",
+            SHIM_CLASS_FILE_SYSTEM => "java/nio/file/FileSystem",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
@@ -1745,7 +1928,7 @@ impl ModClassLoader {
         if let Some(handle) = self.class_object_by_name.get(class_name).copied() {
             return JValue::Ref(handle);
         }
-        let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 1);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 32);
         let name_handle = rt.heap.alloc_string(class_name.to_owned());
         let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
         self.class_objects.insert(handle, class_name.to_owned());
@@ -1767,6 +1950,11 @@ impl ModClassLoader {
             }
         }
         (ok, skipped)
+    }
+
+    /// Structural inventory only. Listing factories must not initialize fields.
+    pub fn registered_static_field_keys(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
+        self.static_field_shims.keys().cloned()
     }
 
     /// Every registered shim key `(owner, name, descriptor)`, sorted,
@@ -1896,33 +2084,14 @@ impl ModClassLoader {
         if target == "java/lang/Object" {
             return true;
         }
-        let mut candidates: Vec<String> = Vec::new();
-        if let Ok(concrete) = self.concrete_class_of(handle, rt) {
-            candidates.extend(self.chain_top_down(&concrete));
-        }
-        if let Some(class_id) = rt.heap.class_id_of(handle) {
-            candidates.extend(
-                Self::shim_class_names(class_id)
-                    .iter()
-                    .map(|name| (*name).to_owned()),
-            );
-        }
-        let mut idx = 0_usize;
-        while idx < candidates.len() {
-            let name = candidates[idx].clone();
-            if name == target {
-                return true;
-            }
-            if let Some(class) = self.classes.get(&name) {
-                for interface in &class.interfaces {
-                    if !candidates.contains(interface) {
-                        candidates.push(interface.clone());
-                    }
-                }
-            }
-            idx += 1;
-        }
-        false
+        // Reflection, catch matching and instanceof must cross the same
+        // boundary from a loaded subclass to a library-provided superclass.
+        let matches = |name: &str| crate::mod_shims::class_name_is_assignable(self, name, target);
+        self.concrete_class_of(handle, rt).is_ok_and(|name| matches(&name))
+            || self.lambdas.get(&handle).is_some_and(|lambda| matches(&lambda.interface_name))
+            || rt.heap.class_id_of(handle).is_some_and(|id| {
+                Self::shim_class_names(id).iter().any(|name| matches(name))
+            })
     }
 
     /// The loaded class with this internal name, if any.
@@ -2128,6 +2297,11 @@ impl ModClassLoader {
             return 0;
         };
         let _ = self.ensure_class_loaded(&owner);
+        if self.platform_loaded.contains(&owner)
+            && let Some(value) = self.resolve_static_field_shim(&owner, &name, &descriptor, rt)
+        {
+            return encode_jvalue_bits(value);
+        }
         if self.classes.contains_key(&owner) && !self.initialized.contains(&owner) {
             let _ = self.ensure_initialized(&owner, rt);
         }
@@ -2154,15 +2328,15 @@ impl ModClassLoader {
         };
         let _ = rt;
         let value = decode_bits_jvalue(&descriptor, val_bits);
-        if self.static_owner(&owner, &name, &descriptor).is_none()
+        if (self.static_owner(&owner, &name, &descriptor).is_none()
+            || self.platform_loaded.contains(&owner))
             && self
                 .static_field_shims
                 .keys()
                 .any(|(o, n, _)| o == &owner && n == &name)
         {
             self.resolved_static_fields
-                .insert((owner, name, descriptor), value);
-            return;
+                .insert((owner.clone(), name.clone(), descriptor), value);
         }
         self.set_static(&owner, &name, value);
     }
@@ -2356,9 +2530,16 @@ impl ModClassLoader {
         rt: &mut McRuntime,
     ) -> Result<i64, ClassLoadError> {
         const MAX_NATIVE_INVOKE_DEPTH: u32 = 64;
-        if self.native_invoke_depth >= MAX_NATIVE_INVOKE_DEPTH {
+        const MAX_TOTAL_EXEC_STEPS: u64 = 5_000_000;
+        self.total_exec_steps = self.total_exec_steps.saturating_add(1);
+        if self.native_invoke_depth >= MAX_NATIVE_INVOKE_DEPTH
+            || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS
+        {
             if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
-                eprintln!("native_invoke_depth limit in {defining_class} cp={method_cp}");
+                eprintln!(
+                    "native_invoke_depth/budget limit in {defining_class} cp={method_cp} depth={} total_steps={}",
+                    self.native_invoke_depth, self.total_exec_steps
+                );
             }
             return Err(ClassLoadError::StepLimitExceeded);
         }
@@ -2736,19 +2917,22 @@ impl ModClassLoader {
             return self.classes.contains_key(class_name);
         }
         if !self.classes.contains_key(class_name) {
-            let Some(bytes) = self
-                .platform_index
-                .as_ref()
+            let application = self.application_index.as_ref().filter(|i| i.contains(class_name));
+            let Some(bytes) = application
+                .or(self.platform_index.as_ref())
                 .and_then(|index| index.load_class_bytes(class_name))
             else {
                 visiting.remove(class_name);
                 return false;
             };
+            let platform = application.is_none();
             if self.define_class_bytes(&bytes).is_err() {
                 visiting.remove(class_name);
                 return false;
             }
-            self.platform_loaded.insert(class_name.to_owned());
+            if platform {
+                self.platform_loaded.insert(class_name.to_owned());
+            }
             self.lazy_loaded_count += 1;
         }
         let super_name = self
@@ -2822,11 +3006,22 @@ impl ModClassLoader {
             // with shimmed `<init>` like `HashMap`/`HashSet`/`EnumMap`); real
             // lifted maps/sets/iterators (Guava `CompactHashMap`, `KeySet`,
             // FastUtil) carry real JVM fields and must run their own bytecode.
-            if candidate == "java/util/Iterator" && class_id != Some(SHIM_CLASS_ITERATOR) {
+            if matches!(candidate, "java/util/Iterator" | "java/util/ListIterator")
+                && class_id != Some(SHIM_CLASS_ITERATOR)
+            {
                 continue;
             }
-            if matches!(candidate, "java/util/Map" | "java/util/Set")
-                && class_id.is_some_and(|id| id.0 >= FIRST_CUSTOM_CLASS_ID)
+            if candidate == "java/util/stream/Stream" && class_id != Some(SHIM_CLASS_STREAM) {
+                continue;
+            }
+            if matches!(
+                candidate,
+                "java/util/Map"
+                    | "java/util/Set"
+                    | "java/util/Collection"
+                    | "java/util/List"
+                    | "java/lang/Iterable"
+            ) && class_id.is_some_and(|id| id.0 >= FIRST_CUSTOM_CLASS_ID)
                 && !self.has_shim_init(concrete)
             {
                 continue;
@@ -2852,9 +3047,7 @@ impl ModClassLoader {
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
         if let Some(shim) = self.context_shims.get(&key).cloned() {
-            return Some(
-                shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
-            );
+            return Some(shim(self, rt, args));
         }
         if let Some(shim) = self.shims.get(&key).cloned() {
             return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
@@ -2915,10 +3108,20 @@ impl ModClassLoader {
         entries
     }
 
-    fn refresh_all(&mut self) {
-        let names: Vec<String> = self.classes.keys().cloned().collect();
-        for name in names {
+    fn refresh_subtree(&mut self, root: &str) {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        visited.insert(root.to_owned());
+        queue.push_back(root.to_owned());
+        while let Some(name) = queue.pop_front() {
             self.refresh_class(&name);
+            if let Some(subs) = self.subclasses.get(&name).cloned() {
+                for sub in subs {
+                    if visited.insert(sub.clone()) {
+                        queue.push_back(sub);
+                    }
+                }
+            }
         }
     }
 
@@ -2987,6 +3190,42 @@ impl ModClassLoader {
         None
     }
 
+    /// Finds a concrete (non-abstract) default method across `start_class`,
+    /// its superclasses, and all transitively implemented interfaces.
+    fn find_interface_default_method(
+        &mut self,
+        start_class: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<(String, MethodCode)> {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        queue.push_back(start_class.to_owned());
+        while let Some(class_name) = queue.pop_front() {
+            if !visited.insert(class_name.clone()) {
+                continue;
+            }
+            let _ = self.ensure_class_loaded(&class_name);
+            let Some(class) = self.classes.get(&class_name) else {
+                continue;
+            };
+            if let Some(method) = class
+                .methods
+                .iter()
+                .find(|m| m.name == method_name && m.descriptor == descriptor && !m.code.is_empty())
+            {
+                return Some((class_name, method.clone()));
+            }
+            if let Some(super_name) = &class.super_name {
+                queue.push_back(super_name.clone());
+            }
+            for interface in &class.interfaces {
+                queue.push_back(interface.clone());
+            }
+        }
+        None
+    }
+
     fn static_owner_by_name(&self, class_name: &str, field_name: &str) -> Option<String> {
         for owner in self.chain_top_down(class_name).into_iter().rev() {
             if let Some(class) = self.classes.get(&owner)
@@ -3039,7 +3278,8 @@ impl ModClassLoader {
         false
     }
 
-    fn field_slot(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<usize> {
+    /// Returns the heap field slot for `(class_name, field_name, descriptor)`.
+    pub fn field_slot(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<usize> {
         // The declaring class's own segment wins (hidden fields):
         // searching its full layout from the end picks its own field.
         self.layout_entries(class_name)
@@ -3068,7 +3308,7 @@ impl ModClassLoader {
             CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
             CLASS_LEVEL => &["net/minecraft/world/level/Level"],
             SHIM_CLASS_OPTIONAL => &["java/util/Optional"],
-            SHIM_CLASS_ITERATOR => &["java/util/Iterator"],
+            SHIM_CLASS_ITERATOR => &["java/util/ListIterator", "java/util/Iterator"],
             SHIM_CLASS_RESOURCE_LOCATION => &["net/minecraft/resources/ResourceLocation"],
             SHIM_CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
             SHIM_CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
@@ -3208,6 +3448,12 @@ impl ModClassLoader {
             SHIM_CLASS_GUI_GRAPHICS => &["net/minecraft/client/gui/GuiGraphics"],
             SHIM_CLASS_FILE => &["java/io/File"],
             SHIM_CLASS_PATH => &["java/nio/file/Path"],
+            SHIM_CLASS_MOD_CONTAINER => &[
+                "net/neoforged/fml/javafmlmod/FMLModContainer",
+                "net/neoforged/fml/ModContainer",
+            ],
+            SHIM_CLASS_THREAD => &["java/lang/Thread"],
+            SHIM_CLASS_FILE_SYSTEM => &["java/nio/file/FileSystem"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[
@@ -3275,9 +3521,7 @@ impl ModClassLoader {
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
         if let Some(shim) = self.context_shims.get(&key).cloned() {
-            return Some(
-                shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
-            );
+            return Some(shim(self, rt, args));
         }
         if let Some(shim) = self.shims.get(&key).cloned() {
             return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
@@ -3298,9 +3542,7 @@ impl ModClassLoader {
         };
         if let Some(matched) = context_key
             && let Some(shim) = self.context_shims.get(&matched).cloned() {
-                return Some(
-                    shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
-                );
+                return Some(shim(self, rt, args));
             }
         let shim_key = {
             let mut matches = self
@@ -3363,8 +3605,151 @@ impl ModClassLoader {
         Ok(handle)
     }
 
+    /// Boxes a primitive value into its JDK wrapper per `LambdaMetafactory` adaptation.
+    fn box_primitive_for_lambda(
+        &mut self,
+        prim_ty: &str,
+        value: JValue,
+        rt: &mut McRuntime,
+    ) -> Result<JValue, ClassLoadError> {
+        if matches!(value, JValue::Ref(_) | JValue::Null) {
+            return Ok(value);
+        }
+        let Some((cls, desc)) = (match prim_ty {
+            "Z" => Some(("java/lang/Boolean", "(Z)Ljava/lang/Boolean;")),
+            "B" => Some(("java/lang/Byte", "(B)Ljava/lang/Byte;")),
+            "S" => Some(("java/lang/Short", "(S)Ljava/lang/Short;")),
+            "C" => Some(("java/lang/Character", "(C)Ljava/lang/Character;")),
+            "I" => Some(("java/lang/Integer", "(I)Ljava/lang/Integer;")),
+            "J" => Some(("java/lang/Long", "(J)Ljava/lang/Long;")),
+            "F" => Some(("java/lang/Float", "(F)Ljava/lang/Float;")),
+            "D" => Some(("java/lang/Double", "(D)Ljava/lang/Double;")),
+            _ => None,
+        }) else {
+            return Ok(value);
+        };
+        Ok(self
+            .dispatch_invoke(
+                InvokeKind::Static,
+                cls,
+                "valueOf",
+                desc,
+                None,
+                vec![value],
+                None,
+                rt,
+            )?
+            .unwrap_or(value))
+    }
+
+    /// Unboxes a JDK wrapper reference into a primitive per `LambdaMetafactory` adaptation.
+    fn unbox_primitive_for_lambda(
+        &mut self,
+        prim_ty: &str,
+        value: JValue,
+        rt: &mut McRuntime,
+    ) -> Result<JValue, ClassLoadError> {
+        let JValue::Ref(_) = value else {
+            return Ok(value);
+        };
+        let Some((cls, method, desc)) = (match prim_ty {
+            "Z" => Some(("java/lang/Boolean", "booleanValue", "()Z")),
+            "B" => Some(("java/lang/Byte", "byteValue", "()B")),
+            "S" => Some(("java/lang/Short", "shortValue", "()S")),
+            "C" => Some(("java/lang/Character", "charValue", "()C")),
+            "I" => Some(("java/lang/Integer", "intValue", "()I")),
+            "J" => Some(("java/lang/Long", "longValue", "()J")),
+            "F" => Some(("java/lang/Float", "floatValue", "()F")),
+            "D" => Some(("java/lang/Double", "doubleValue", "()D")),
+            _ => None,
+        }) else {
+            return Ok(value);
+        };
+        Ok(self
+            .dispatch_invoke(
+                InvokeKind::Virtual,
+                cls,
+                method,
+                desc,
+                Some(value),
+                Vec::new(),
+                None,
+                rt,
+            )?
+            .unwrap_or(value))
+    }
+
+    /// Adapts a lambda return value between `impl_desc` and `sam_desc`
+    /// (auto-boxing primitive returns when SAM expects a reference, or unboxing).
+    fn adapt_lambda_return(
+        &mut self,
+        impl_desc: &str,
+        sam_desc: &str,
+        result: Option<JValue>,
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        let Some(val) = result else {
+            return Ok(None);
+        };
+        if sam_desc.is_empty() {
+            return Ok(Some(val));
+        }
+        let impl_ret = impl_desc.rsplit_once(')').map_or("V", |(_, r)| r);
+        let sam_ret = sam_desc.rsplit_once(')').map_or("V", |(_, r)| r);
+        if sam_ret == "V" {
+            return Ok(None);
+        }
+        let impl_is_prim = matches!(impl_ret, "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
+        let sam_is_ref = sam_ret.starts_with('L') || sam_ret.starts_with('[');
+        if impl_is_prim && sam_is_ref {
+            return Ok(Some(self.box_primitive_for_lambda(impl_ret, val, rt)?));
+        }
+        let sam_is_prim = matches!(sam_ret, "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
+        if sam_is_prim && matches!(val, JValue::Ref(_)) {
+            return Ok(Some(self.unbox_primitive_for_lambda(sam_ret, val, rt)?));
+        }
+        Ok(Some(val))
+    }
+
     /// Invokes a captured lambda's target with captured + call args.
     fn invoke_captured_lambda(
+        &mut self,
+        lambda: CapturedLambda,
+        mut call_args: Vec<JValue>,
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        let impl_desc = lambda.descriptor.clone();
+        let sam_desc = lambda.sam_descriptor.clone();
+        // Adapt call_args between SAM parameter types and impl parameter types
+        // (boxing primitive SAM args for reference impl params, unboxing vice versa).
+        if !call_args.is_empty() && !sam_desc.is_empty() {
+            let sam_params = parse_descriptor_param_types(&sam_desc);
+            let impl_params = parse_descriptor_param_types(&impl_desc);
+            let impl_offset = impl_params.len().saturating_sub(call_args.len());
+            for (idx, arg) in call_args.iter_mut().enumerate() {
+                let Some(sam_ty) = sam_params.get(idx) else {
+                    continue;
+                };
+                let Some(impl_ty) = impl_params.get(impl_offset + idx) else {
+                    continue;
+                };
+                let sam_is_prim =
+                    matches!(sam_ty.as_str(), "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
+                let impl_is_prim =
+                    matches!(impl_ty.as_str(), "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
+                if impl_is_prim && matches!(*arg, JValue::Ref(_)) {
+                    *arg = self.unbox_primitive_for_lambda(impl_ty, *arg, rt)?;
+                } else if sam_is_prim && !impl_is_prim && !matches!(*arg, JValue::Ref(_) | JValue::Null) {
+                    *arg = self.box_primitive_for_lambda(sam_ty, *arg, rt)?;
+                }
+            }
+        }
+        let raw = self.invoke_captured_lambda_raw(lambda, call_args, rt)?;
+        self.adapt_lambda_return(&impl_desc, &sam_desc, raw, rt)
+    }
+
+    /// Dispatches the underlying lambda target before SAM return adaptation.
+    fn invoke_captured_lambda_raw(
         &mut self,
         lambda: CapturedLambda,
         call_args: Vec<JValue>,
@@ -3499,7 +3884,71 @@ impl ModClassLoader {
             && let Some(JValue::Ref(handle)) = receiver
             && let Some(lambda) = self.lambdas.get(&handle).cloned()
         {
-            return self.invoke_captured_lambda(lambda, args, rt);
+            if lambda.sam_name.is_empty() || name == lambda.sam_name {
+                return self.invoke_captured_lambda(lambda, args, rt);
+            }
+            // Non-SAM method on a lambda (e.g., interface default methods like
+            // `Pattern$CharPredicate.union`, `Predicate.and`/`negate`,
+            // `Function.andThen`, `Comparator.thenComparing`): execute the real
+            // lifted default method bytecode with `this = handle`.
+            for iface in [lambda.interface_name.as_str(), owner] {
+                if iface.is_empty() || iface == "java/lang/Object" {
+                    continue;
+                }
+                if let Some((defining, method)) =
+                    self.find_interface_default_method(iface, name, descriptor)
+                {
+                    self.ensure_for_access(&defining, frame_class, rt)?;
+                    let mut locals = Vec::with_capacity(args.len() + 1);
+                    locals.push(JValue::Ref(handle));
+                    locals.extend(args);
+                    return self.execute_method(&defining, &method, &locals, rt);
+                }
+            }
+        }
+        if matches!(
+            owner,
+            "java/lang/invoke/VarHandle" | "java/lang/invoke/VarHandleReferences$Array"
+        ) && matches!(kind, InvokeKind::Virtual | InvokeKind::Special)
+            && let Some(JValue::Ref(vh_handle)) = receiver
+            && self.concrete_class_of(vh_handle, rt).ok().as_deref()
+                == Some("java/lang/invoke/VarHandleReferences$Array")
+            && let Some(arr) = args.first().and_then(|v| v.as_ref())
+            && let Some(idx) = args.get(1).and_then(|v| v.as_i32())
+            && let Ok(i) = usize::try_from(idx)
+        {
+            match name {
+                "get" | "getVolatile" | "getAcquire" | "getOpaque" => {
+                    let val = rt.heap.get_field(arr, i).unwrap_or(JValue::Null);
+                    return Ok(Some(val));
+                }
+                "set" | "setVolatile" | "setRelease" | "setOpaque" => {
+                    let val = args.get(2).copied().unwrap_or(JValue::Null);
+                    let _ = rt.heap.set_field(arr, i, val);
+                    return Ok(None);
+                }
+                "getAndSet" | "getAndSetAcquire" | "getAndSetRelease" => {
+                    let new_val = args.get(2).copied().unwrap_or(JValue::Null);
+                    let old = rt.heap.get_field(arr, i).unwrap_or(JValue::Null);
+                    let _ = rt.heap.set_field(arr, i, new_val);
+                    return Ok(Some(old));
+                }
+                "compareAndSet"
+                | "weakCompareAndSet"
+                | "weakCompareAndSetPlain"
+                | "weakCompareAndSetAcquire"
+                | "weakCompareAndSetRelease" => {
+                    let expected = args.get(2).copied().unwrap_or(JValue::Null);
+                    let new_val = args.get(3).copied().unwrap_or(JValue::Null);
+                    let cur = rt.heap.get_field(arr, i).unwrap_or(JValue::Null);
+                    let ok = cur == expected;
+                    if ok {
+                        let _ = rt.heap.set_field(arr, i, new_val);
+                    }
+                    return Ok(Some(JValue::I32(i32::from(ok))));
+                }
+                _ => {}
+            }
         }
         if owner.starts_with('[')
             && matches!(kind, InvokeKind::Virtual | InvokeKind::Interface)
@@ -3774,24 +4223,7 @@ impl ModClassLoader {
         if matches!(catch, "java/lang/Throwable" | "java/lang/Object") {
             return true;
         }
-        let name = self.exception_name_of(thrown, rt);
-        if name == catch {
-            return true;
-        }
-        if let JValue::Ref(handle) = thrown
-            && self.is_instance_of_name(handle, catch, rt)
-        {
-            return true;
-        }
-        let runtime_family = matches!(
-            name.as_str(),
-            "java/lang/IllegalArgumentException"
-                | "java/lang/IllegalStateException"
-                | "java/lang/NullPointerException"
-                | "java/lang/RuntimeException"
-        );
-        (catch == "java/lang/RuntimeException" && runtime_family)
-            || (catch == "java/lang/Exception" && runtime_family)
+        crate::mod_shims::class_name_is_assignable(self, &self.exception_name_of(thrown, rt), catch)
     }
 
     fn describe_exception(&self, thrown: JValue, rt: &McRuntime) -> String {
@@ -3804,6 +4236,50 @@ impl ModClassLoader {
             return format!("{name}: {text}");
         }
         name
+    }
+
+    pub(crate) fn thrown(&self, object: ObjHandle, rt: &McRuntime) -> ClassLoadError {
+        let value = JValue::Ref(object);
+        ClassLoadError::JavaException {
+            object,
+            class: self.exception_name_of(value, rt),
+            description: self.describe_exception(value, rt),
+        }
+    }
+
+    pub(crate) fn implicit_exception(&mut self, class: &str, rt: &mut McRuntime) -> ClassLoadError {
+        let object = rt.heap.alloc_instance(self.ensure_class_id(class), 1);
+        self.thrown(object, rt)
+    }
+
+    // Use the *throwing instruction's* PC, including the caller's invoke
+    // instruction. The first matching handler receives only the throwable.
+    fn catch_at(
+        &self,
+        error: ClassLoadError,
+        method: &MethodCode,
+        opcode_pc: usize,
+        stack: &mut Vec<JValue>,
+        rt: &McRuntime,
+    ) -> Result<usize, ClassLoadError> {
+        let ClassLoadError::JavaException { object, .. } = &error else {
+            return Err(error);
+        };
+        let thrown = JValue::Ref(*object);
+        let Some(handler) = method.exception_table.iter().find(|h| {
+            usize::from(h.start_pc) <= opcode_pc
+                && opcode_pc < usize::from(h.end_pc)
+                && self.exception_matches(thrown, h.catch_type.as_deref(), rt)
+        }) else {
+            return Err(error);
+        };
+        let target = usize::from(handler.handler_pc);
+        if target >= method.code.len() {
+            return Err(invalid(format!("exception handler {target} out of range")));
+        }
+        stack.clear();
+        stack.push(thrown);
+        Ok(target)
     }
 
     fn clone_array_value(
@@ -3870,7 +4346,12 @@ impl ModClassLoader {
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
         const MAX_EXEC_DEPTH: u32 = 96;
-        if self.exec_depth >= MAX_EXEC_DEPTH {
+        const MAX_TOTAL_EXEC_STEPS: u64 = 5_000_000;
+        if self.exec_depth == 0 {
+            self.total_exec_steps = 0;
+        }
+        self.total_exec_steps = self.total_exec_steps.saturating_add(1);
+        if self.exec_depth >= MAX_EXEC_DEPTH || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS {
             return Err(ClassLoadError::StepLimitExceeded);
         }
         self.exec_depth += 1;
@@ -3918,52 +4399,81 @@ impl ModClassLoader {
                 method.name, method.descriptor
             )));
         }
-        // Native-first for BOTH static and instance methods: take the
-        // executor out so a live field ctx (raw loader/runtime
-        // pointers) can be handed to native code while it runs, then
-        // restore it before interpreting or returning.
+        // Native-first for BOTH static and instance methods.
+        // Preferred zero-aliasing path: `prepare_method` clones an
+        // `Arc<CompiledNativeFn>` and drops `&mut self.native_executor`
+        // BEFORE native machine code executes, so re-entrant
+        // `invoke_method` trampolines never alias `&mut NativeMethodExecutor`
+        // under LLVM LTO (`noalias`).
         let raw_bytes = self
             .classes
             .get(defining_class)
             .and_then(|class| class.raw_bytes.clone());
-        let mut executor_opt = self.native_executor.take();
-        if let (Some(raw_bytes), Some(_)) = (&raw_bytes, &executor_opt) {
-            let raw_bytes: Arc<[u8]> = raw_bytes.clone();
-            let loader_ptr: *mut ModClassLoader = self;
-            let runtime_ptr: *mut McRuntime = rt;
-            let mut field_ctx = LiveFieldCtx::with_executor_slot(
-                loader_ptr,
-                runtime_ptr,
-                defining_class,
-                std::ptr::from_mut(&mut executor_opt),
-            );
-            let result = executor_opt
-                .as_deref_mut()
-                .expect("checked above")
-                .try_execute_method(
-                    defining_class,
-                    &raw_bytes,
-                    &method.name,
-                    &method.descriptor,
-                    args_in,
-                    Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
-                );
-            let recorded_error = field_ctx.error().cloned();
-            drop(field_ctx);
-            if executor_opt.is_some() {
-                self.native_executor = executor_opt;
+        if let Some(raw_bytes) = raw_bytes {
+            let uses_prepared = self
+                .native_executor
+                .as_ref()
+                .is_some_and(|exec| exec.supports_prepared());
+            if uses_prepared {
+                let prepared = self.native_executor.as_deref_mut().and_then(|exec| {
+                    exec.prepare_method(
+                        defining_class,
+                        &raw_bytes,
+                        &method.name,
+                        &method.descriptor,
+                        true,
+                    )
+                });
+                if let Some(call) = prepared {
+                    let loader_ptr: *mut ModClassLoader = self;
+                    let runtime_ptr: *mut McRuntime = rt;
+                    let mut field_ctx = LiveFieldCtx::new(loader_ptr, runtime_ptr, defining_class);
+                    let result = call(
+                        args_in,
+                        Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
+                    );
+                    let recorded_error = field_ctx.error().cloned();
+                    drop(field_ctx);
+                    if let Some(err) = recorded_error {
+                        return Err(err);
+                    }
+                    return result;
+                }
+            } else {
+                let mut executor_opt = self.native_executor.take();
+                if executor_opt.is_some() {
+                    let loader_ptr: *mut ModClassLoader = self;
+                    let runtime_ptr: *mut McRuntime = rt;
+                    let mut field_ctx = LiveFieldCtx::with_executor_slot(
+                        loader_ptr,
+                        runtime_ptr,
+                        defining_class,
+                        std::ptr::from_mut(&mut executor_opt),
+                    );
+                    let result = executor_opt
+                        .as_deref_mut()
+                        .expect("checked above")
+                        .try_execute_method(
+                            defining_class,
+                            &raw_bytes,
+                            &method.name,
+                            &method.descriptor,
+                            args_in,
+                            Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
+                        );
+                    let recorded_error = field_ctx.error().cloned();
+                    drop(field_ctx);
+                    if executor_opt.is_some() {
+                        self.native_executor = executor_opt;
+                    }
+                    if let Some(err) = recorded_error {
+                        return Err(err);
+                    }
+                    if let Some(result) = result {
+                        return result;
+                    }
+                }
             }
-            // A trampoline failure (NPE / bounds / unshimmed call) is
-            // recorded on the live context: fail closed with that
-            // error instead of trusting the native result bits.
-            if let Some(err) = recorded_error {
-                return Err(err);
-            }
-            if let Some(result) = result {
-                return result;
-            }
-        } else if executor_opt.is_some() {
-            self.native_executor = executor_opt;
         }
         let (cp, bootstrap_methods): (Vec<CpEntry>, Vec<BootstrapMethod>) = self
             .classes
@@ -3971,7 +4481,6 @@ impl ModClassLoader {
             .map(|class| (class.const_pool.clone(), class.bootstrap_methods.clone()))
             .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
         let code = method.code.clone();
-        let exception_table = method.exception_table.clone();
         let frame_desc = method.descriptor.clone();
         let frame_name = method.name.clone();
         let mut locals = bind_locals(
@@ -3984,7 +4493,9 @@ impl ModClassLoader {
         let mut pc = 0_usize;
         let mut steps: u64 = 0;
         loop {
-            if steps >= STEP_LIMIT {
+            const MAX_TOTAL_EXEC_STEPS: u64 = 5_000_000;
+            self.total_exec_steps = self.total_exec_steps.saturating_add(1);
+            if steps >= STEP_LIMIT || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS {
                 if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
                     let fields_dbg = locals
                         .first()
@@ -3992,7 +4503,7 @@ impl ModClassLoader {
                         .and_then(|h| rt.heap.object(h).ok())
                         .map(|o| format!("{o:?}"))
                         .unwrap_or_default();
-                    eprintln!("STEP_LIMIT in {defining_class}.{frame_name}{frame_desc} pc={pc} locals={locals:?} this={fields_dbg}");
+                    eprintln!("STEP_LIMIT in {defining_class}.{frame_name}{frame_desc} pc={pc} steps={steps} total_steps={} locals={locals:?} this={fields_dbg}", self.total_exec_steps);
                 }
                 return Err(ClassLoadError::StepLimitExceeded);
             }
@@ -4162,7 +4673,9 @@ impl ModClassLoader {
                     stack.swap(top, top - 1);
                 }
                 0x60..=0x73 => {
-                    self.exec_arith(op, &mut stack)?;
+                    if let Err(error) = self.exec_arith(op, &mut stack, rt) {
+                        pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
+                    }
                 }
                 0x74 => {
                     let value = pop_i32(&mut stack)?;
@@ -4173,7 +4686,7 @@ impl ModClassLoader {
                     stack.push(JValue::I64(value.wrapping_neg()));
                 }
                 0x76 | 0x77 => {
-                    self.exec_arith(op, &mut stack)?;
+                    self.exec_arith(op, &mut stack, rt)?;
                 }
                 0x78..=0x83 => {
                     self.exec_bitwise(op, &mut stack)?;
@@ -4389,9 +4902,10 @@ impl ModClassLoader {
                         {
                             let value = pop(&mut stack)?;
                             self.resolved_static_fields.insert(
-                                (ref_class, field_name, descriptor),
+                                (ref_class, field_name.clone(), descriptor),
                                 value,
                             );
+                            self.statics.insert((owner, field_name), value);
                             continue;
                         }
                     }
@@ -4489,7 +5003,7 @@ impl ModClassLoader {
                         0xB8 => InvokeKind::Static,
                         _ => InvokeKind::Interface,
                     };
-                    let result = self.dispatch_invoke(
+                    let result = match self.dispatch_invoke(
                         kind,
                         &owner,
                         &name,
@@ -4498,7 +5012,13 @@ impl ModClassLoader {
                         call_args,
                         Some(defining_class),
                         rt,
-                    )?;
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
+                            continue;
+                        }
+                    };
                     if method_return_type(&descriptor)? != 'V' {
                         match result {
                             Some(value) => stack.push(value),
@@ -4642,6 +5162,22 @@ impl ModClassLoader {
                         }
                         stack.push(JValue::I32(matched));
                     } else if let Some((t_owner, t_name, t_desc, kind)) = lambda_target {
+                        let interface_name = idy_descriptor
+                            .rsplit_once(')')
+                            .and_then(|(_, ret)| {
+                                ret.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+                            })
+                            .unwrap_or("")
+                            .to_owned();
+                        let sam_descriptor = bootstrap
+                            .and_then(|entry| entry.arguments.first().copied())
+                            .and_then(|arg_index| match cp.get(usize::from(arg_index)) {
+                                Some(CpEntry::MethodType { descriptor_index }) => {
+                                    cp_utf8(&cp, *descriptor_index).ok()
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
                         let handle = rt.heap.alloc_instance(SHIM_CLASS_LAMBDA, 0);
                         self.lambdas.insert(
                             handle,
@@ -4649,6 +5185,9 @@ impl ModClassLoader {
                                 owner: t_owner,
                                 name: t_name,
                                 descriptor: t_desc,
+                                sam_name: idy_name.clone(),
+                                sam_descriptor,
+                                interface_name,
                                 ref_kind: kind,
                                 captured: idy_args.clone(),
                             },
@@ -4857,34 +5396,12 @@ impl ModClassLoader {
                     }
                 }
                 0xBF => {
-                    let thrown = pop(&mut stack)?;
-                    let handler = exception_table.iter().find(|handler| {
-                        usize::from(handler.start_pc) <= opcode_pc
-                            && opcode_pc < usize::from(handler.end_pc)
-                            && self.exception_matches(
-                                thrown,
-                                handler.catch_type.as_deref(),
-                                rt,
-                            )
-                    });
-                    match handler {
-                        Some(handler) => {
-                            let target = usize::from(handler.handler_pc);
-                            if target > code.len() {
-                                return Err(invalid(format!(
-                                    "athrow handler {target} out of range"
-                                )));
-                            }
-                            stack.clear();
-                            stack.push(thrown);
-                            pc = target;
-                        }
-                        None => {
-                            return Err(ClassLoadError::JavaException(
-                                self.describe_exception(thrown, rt),
-                            ));
-                        }
-                    }
+                    let error = match pop(&mut stack)? {
+                        JValue::Ref(handle) if !handle.is_null() => self.thrown(handle, rt),
+                        JValue::Null | JValue::Ref(_) => self.implicit_exception("java/lang/NullPointerException", rt),
+                        _ => return Err(invalid("athrow requires an object")),
+                    };
+                    pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
                 }
                 0xC4 => {
                     let wide_op = read_u8(&code, &mut pc)?;
@@ -4964,7 +5481,7 @@ impl ModClassLoader {
                 if let Some(handle) = self.class_object_by_name.get(&class_name).copied() {
                     return Ok(JValue::Ref(handle));
                 }
-                let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 1);
+                let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 32);
                 let name_handle = rt.heap.alloc_string(class_name.clone());
                 let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
                 self.class_objects.insert(handle, class_name.clone());
@@ -5133,7 +5650,7 @@ impl ModClassLoader {
         Ok(())
     }
 
-    fn exec_arith(&self, op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
+    fn exec_arith(&mut self, op: u8, stack: &mut Vec<JValue>, rt: &mut McRuntime) -> Result<(), ClassLoadError> {
         if matches!(op, 0x76 | 0x77) {
             let value = pop_f64(stack)?;
             stack.push(JValue::F64(-value));
@@ -5163,12 +5680,11 @@ impl ModClassLoader {
                 0x61 => lhs.wrapping_add(rhs),
                 0x65 => lhs.wrapping_sub(rhs),
                 0x69 => lhs.wrapping_mul(rhs),
-                0x6D => lhs
-                    .checked_div(rhs)
-                    .ok_or_else(|| invalid("long division by zero"))?,
-                _ => lhs
-                    .checked_rem(rhs)
-                    .ok_or_else(|| invalid("long remainder by zero"))?,
+                0x6D | 0x71 if rhs == 0 => {
+                    return Err(self.implicit_exception("java/lang/ArithmeticException", rt));
+                }
+                0x6D => lhs.wrapping_div(rhs),
+                _ => lhs.wrapping_rem(rhs),
             };
             stack.push(JValue::I64(value));
             return Ok(());
@@ -5179,12 +5695,11 @@ impl ModClassLoader {
             0x60 => lhs.wrapping_add(rhs),
             0x64 => lhs.wrapping_sub(rhs),
             0x68 => lhs.wrapping_mul(rhs),
-            0x6C => lhs
-                .checked_div(rhs)
-                .ok_or_else(|| invalid("integer division by zero"))?,
-            0x70 => lhs
-                .checked_rem(rhs)
-                .ok_or_else(|| invalid("integer remainder by zero"))?,
+            0x6C | 0x70 if rhs == 0 => {
+                return Err(self.implicit_exception("java/lang/ArithmeticException", rt));
+            }
+            0x6C => lhs.wrapping_div(rhs),
+            0x70 => lhs.wrapping_rem(rhs),
             _ => {
                 return Err(invalid(format!("unsupported arithmetic opcode 0x{op:02x}")));
             }

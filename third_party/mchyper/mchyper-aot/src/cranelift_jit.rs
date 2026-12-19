@@ -620,7 +620,10 @@ pub struct CompiledNativeFn {
 // SAFETY: a `CompiledNativeFn` owns finalized, immutable JIT code and
 // its `JITModule` (whose executable memory provider is itself `Send`).
 // Moving the value between threads is sound; calls only read the code.
+// SAFETY: JITModule's finalized code buffer is immutable RX memory and
+// contains no thread-local mutable state during execution.
 unsafe impl Send for CompiledNativeFn {}
+unsafe impl Sync for CompiledNativeFn {}
 
 impl fmt::Debug for CompiledNativeFn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

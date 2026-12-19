@@ -151,10 +151,12 @@ pub enum ClassByteSource {
     },
 }
 
-/// Index over every `.class` entry in a tree of jar/jmod files.
+/// Index over every `.class` entry and `META-INF/services/*` provider file
+/// in a tree of jar/jmod files.
 #[derive(Debug, Default, Clone)]
 pub struct PlatformClassIndex {
     entries: HashMap<String, ClassByteSource>,
+    services: HashMap<String, Vec<ClassByteSource>>,
     jar_paths: Vec<PathBuf>,
 }
 
@@ -178,8 +180,15 @@ impl PlatformClassIndex {
                 }
             }
         }
+        Self::from_jars(jar_paths)
+    }
+
+    /// Index an already resolved, ordered classpath. A session must never
+    /// discover extra archives by walking the parents of selected jars.
+    pub fn from_jars(jar_paths: Vec<PathBuf>) -> Self {
         let mut index = Self {
             entries: HashMap::new(),
+            services: HashMap::new(),
             jar_paths,
         };
         if index.jar_paths.is_empty() {
@@ -245,6 +254,9 @@ impl PlatformClassIndex {
                 for (class_name, source) in scanned.entries {
                     index.entries.entry(class_name).or_insert(source);
                 }
+                for (service_name, source) in scanned.services {
+                    index.services.entry(service_name).or_default().push(source);
+                }
             }
         } else {
             let nested_workers = std::thread::available_parallelism()
@@ -253,21 +265,28 @@ impl PlatformClassIndex {
                 .clamp(1, 16)
                 .min(nested_jobs.len());
             let next_job = std::sync::atomic::AtomicUsize::new(0);
-            let PlatformClassIndex { entries, jar_paths } = &mut index;
+            let PlatformClassIndex {
+                entries,
+                services,
+                jar_paths,
+            } = &mut index;
             let jar_paths_ref: &[PathBuf] = jar_paths;
             let jobs = &nested_jobs;
             let next = &next_job;
+            let mut collected_services: Vec<(usize, Vec<(String, ClassByteSource)>)> = Vec::new();
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for _ in 0..nested_workers {
                     handles.push(scope.spawn(move || {
                         let mut local = Vec::new();
+                        let mut local_services = Vec::new();
                         loop {
                             let job_idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(job) = jobs.get(job_idx) else {
                                 break;
                             };
                             let mut nested_entries = Vec::new();
+                            let mut nested_services = Vec::new();
                             if let Some(path) = jar_paths_ref.get(job.outer_jar_idx)
                                 && let Ok(mut file) = File::open(path)
                                 && let Some(inner_bytes) =
@@ -278,11 +297,15 @@ impl PlatformClassIndex {
                                     job.outer_jar_idx,
                                     job.inner_entry_loc,
                                     &mut nested_entries,
+                                    &mut nested_services,
                                 );
                             }
                             local.push((job_idx, nested_entries));
+                            if !nested_services.is_empty() {
+                                local_services.push((job_idx, nested_services));
+                            }
                         }
-                        local
+                        (local, local_services)
                     }));
                 }
                 // Merge direct archive entries while nested jars inflate
@@ -291,13 +314,23 @@ impl PlatformClassIndex {
                     for (class_name, source) in scanned.entries {
                         entries.entry(class_name).or_insert(source);
                     }
+                    for (service_name, source) in scanned.services {
+                        services.entry(service_name).or_default().push(source);
+                    }
                 }
                 for handle in handles {
-                    if let Ok(local) = handle.join() {
+                    if let Ok((local, local_services)) = handle.join() {
                         collected.extend(local);
+                        collected_services.extend(local_services);
                     }
                 }
             });
+            collected_services.sort_by_key(|(job_idx, _)| *job_idx);
+            for (_, nested_svcs) in collected_services {
+                for (service_name, source) in nested_svcs {
+                    services.entry(service_name).or_default().push(source);
+                }
+            }
         }
         collected.sort_by_key(|(job_idx, _)| *job_idx);
         for (job_idx, nested_entries) in collected {
@@ -321,11 +354,7 @@ impl PlatformClassIndex {
         index
     }
 
-    /// Lazily reads and decodes one `.class` entry by seeking directly
-    /// to its local file header in the owning archive (or inner nested
-    /// jar entry).
-    pub fn load_class_bytes(&self, class_name: &str) -> Option<Vec<u8>> {
-        let source = *self.entries.get(class_name)?;
+    fn read_source(&self, source: ClassByteSource) -> Option<Vec<u8>> {
         match source {
             ClassByteSource::JarEntry {
                 jar_path_idx,
@@ -346,6 +375,42 @@ impl PlatformClassIndex {
                 read_entry_from_slice(&inner_bytes, class_entry_loc)
             }
         }
+    }
+
+    /// Lazily reads and decodes one `.class` entry by seeking directly
+    /// to its local file header in the owning archive (or inner nested
+    /// jar entry).
+    pub fn load_class_bytes(&self, class_name: &str) -> Option<Vec<u8>> {
+        let source = *self.entries.get(class_name)?;
+        self.read_source(source)
+    }
+
+    /// Resolves `META-INF/services/<service_binary_name>` provider class
+    /// names across every indexed jar in precedence order (returned as
+    /// JVM internal names with `/` separators, deduplicated).
+    pub fn service_providers(&self, service_binary_name: &str) -> Vec<String> {
+        let Some(sources) = self.services.get(service_binary_name) else {
+            return Vec::new();
+        };
+        let mut providers = Vec::new();
+        let mut seen = HashSet::new();
+        for &source in sources {
+            let Some(bytes) = self.read_source(source) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            for raw_line in text.lines() {
+                let line = raw_line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let internal = line.replace('.', "/");
+                if seen.insert(internal.clone()) {
+                    providers.push(internal);
+                }
+            }
+        }
+        providers
     }
 
     /// Number of indexed class entries.
@@ -471,6 +536,7 @@ fn parse_central_directory(
     is_jmod: bool,
     mut emit_class: impl FnMut(String, JarEntryLoc),
     mut emit_nested_jar: impl FnMut(JarEntryLoc),
+    mut emit_service: impl FnMut(String, JarEntryLoc),
 ) {
     let mut cursor = 0_usize;
     for _ in 0..count {
@@ -527,6 +593,15 @@ fn parse_central_directory(
             emit_nested_jar(loc);
             continue;
         }
+        if !is_jmod
+            && let Some(service_bytes) = name_bytes.strip_prefix(b"META-INF/services/")
+            && !service_bytes.is_empty()
+            && !service_bytes.contains(&b'/')
+            && let Ok(service_name) = std::str::from_utf8(service_bytes)
+        {
+            emit_service(service_name.to_owned(), loc);
+            continue;
+        }
         let class_path = if is_jmod {
             let Some(rest) = name_bytes.strip_prefix(b"classes/") else {
                 continue;
@@ -565,6 +640,7 @@ fn scan_nested_jar_bytes(
     jar_idx: usize,
     inner_entry_loc: JarEntryLoc,
     out: &mut Vec<(String, ClassByteSource)>,
+    out_services: &mut Vec<(String, ClassByteSource)>,
 ) {
     if bytes.len() < 22 {
         return;
@@ -617,12 +693,23 @@ fn scan_nested_jar_bytes(
             ));
         },
         |_nested| {},
+        |service_name, class_entry_loc| {
+            out_services.push((
+                service_name,
+                ClassByteSource::NestedJarEntry {
+                    outer_jar_idx: jar_idx,
+                    inner_entry_loc,
+                    class_entry_loc,
+                },
+            ));
+        },
     );
 }
 
 #[derive(Default)]
 struct ScannedJar {
     entries: Vec<(String, ClassByteSource)>,
+    services: Vec<(String, ClassByteSource)>,
     nested_locs: Vec<JarEntryLoc>,
 }
 
@@ -711,6 +798,17 @@ fn scan_jar(path: &Path, jar_idx: usize) -> ScannedJar {
             inner_entry_loc.local_header_offset =
                 inner_entry_loc.local_header_offset.saturating_add(zip_base);
             scanned.nested_locs.push(inner_entry_loc);
+        },
+        |service_name, mut entry_loc| {
+            entry_loc.local_header_offset =
+                entry_loc.local_header_offset.saturating_add(zip_base);
+            scanned.services.push((
+                service_name,
+                ClassByteSource::JarEntry {
+                    jar_path_idx: jar_idx,
+                    entry_loc,
+                },
+            ));
         },
     );
     scanned
