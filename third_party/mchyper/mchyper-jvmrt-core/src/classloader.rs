@@ -185,6 +185,10 @@ pub enum CpEntry {
 /// One declared field of a loaded class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldMeta {
+    /// Raw RuntimeVisibleAnnotations, interpreted only on reflection.
+    pub(crate) visible_annotations: Vec<u8>,
+    /// Raw JVM access bits used by java.lang.reflect.Field.
+    pub access_flags: u16,
     /// Field name.
     pub name: String,
     /// Field descriptor (e.g. `I`, `Ljava/lang/String;`).
@@ -231,6 +235,8 @@ pub struct CapturedLambda {
 /// One declared method's bytecode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MethodCode {
+    /// JVM ACC_PUBLIC bit for reflective access checks.
+    pub is_public: bool,
     /// Method name (`<init>` / `<clinit>` for constructors).
     pub name: String,
     /// Method descriptor (e.g. `(II)I`).
@@ -258,6 +264,8 @@ pub struct BootstrapMethod {
 /// One parsed `.class` file plus its computed layout/dispatch data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedClass {
+    pub(crate) module_providers: Vec<(String, String)>,
+    annotation_defaults: BTreeMap<String, AnnVal>,
     /// Internal name (e.g. `mod/FastMachine`).
     pub name: String,
     /// Superclass internal name, if any.
@@ -532,6 +540,28 @@ pub const SHIM_CLASS_MOD_CONTAINER: ClassId = ClassId(1016);
 pub const SHIM_CLASS_THREAD: ClassId = ClassId(1017);
 /// `java/nio/file/FileSystem` handle.
 pub const SHIM_CLASS_FILE_SYSTEM: ClassId = ClassId(1018);
+/// NeoForge physical distribution enum.
+pub const SHIM_CLASS_DIST: ClassId = ClassId(1019);
+/// java.lang.reflect.Method for supported static factories.
+pub const SHIM_CLASS_METHOD: ClassId = ClassId(1020);
+/// Class path service factory.
+pub const SHIM_CLASS_SERVICE_PROVIDER: ClassId = ClassId(1021);
+/// Service loader with a private instance cache.
+pub const SHIM_CLASS_SERVICE_LOADER: ClassId = ClassId(1022);
+/// Mutable data component builder.
+pub const SHIM_CLASS_DATA_COMPONENT_BUILDER: ClassId = ClassId(1023);
+/// Immutable codec pair captured by DataComponentType.Builder.build.
+pub const SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE: ClassId = ClassId(1024);
+/// Deferred registry bootstrap record.
+pub const SHIM_CLASS_REGISTRY_STUB: ClassId = ClassId(1026);
+/// NeoForge configuration scope.
+pub const SHIM_CLASS_CONFIG_TYPE: ClassId = ClassId(1031);
+/// Reflected declared field.
+pub const SHIM_CLASS_FIELD: ClassId = ClassId(1027);
+/// Isolated directory provider.
+pub const SHIM_CLASS_DIRECTORY_PROVIDER: ClassId = ClassId(1029);
+/// Attributes from a directory lookup.
+pub const SHIM_CLASS_DIRECTORY_ATTRIBUTES: ClassId = ClassId(1030);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -873,14 +903,18 @@ impl<'a> Cursor<'a> {
         ]))
     }
 
-    fn skip_attributes(&mut self) -> Result<(), ClassLoadError> {
+    fn field_annotations(&mut self, cp: &[CpEntry]) -> Result<Vec<u8>, ClassLoadError> {
         let count = self.u16()?;
+        let mut annotations = Vec::new();
         for _ in 0..count {
-            self.u16()?;
+            let name = cp_utf8(cp, self.u16()?)?;
             let len = self.u32()? as usize;
-            self.take(len)?;
+            let payload = self.take(len)?;
+            if name == "RuntimeVisibleAnnotations" {
+                annotations = payload.to_vec();
+            }
         }
-        Ok(())
+        Ok(annotations)
     }
 }
 
@@ -977,14 +1011,16 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         let access = cur.u16()?;
         let field_name = cp_utf8(&cp, cur.u16()?)?;
         let descriptor = cp_utf8(&cp, cur.u16()?)?;
-        cur.skip_attributes()?;
         fields.push(FieldMeta {
+            visible_annotations: cur.field_annotations(&cp)?,
+            access_flags: access,
             name: field_name,
             descriptor,
             is_static: access & 0x0008 != 0,
         });
     }
     let mut methods = Vec::new();
+    let mut annotation_defaults = BTreeMap::new();
     let method_count = usize::from(cur.u16()?);
     for _ in 0..method_count {
         let access = cur.u16()?;
@@ -998,7 +1034,10 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
             let attr_name = cp_utf8(&cp, cur.u16()?)?;
             let len = cur.u32()? as usize;
             let payload = cur.take(len)?;
-            if attr_name == "Code" {
+            if attr_name == "AnnotationDefault" {
+                let value = parse_element_value(&mut Cursor::new(payload), &cp, 0).unwrap_or(AnnVal::Other);
+                annotation_defaults.insert(method_name.clone(), value);
+            } else if attr_name == "Code" {
                 let mut code_cur = Cursor::new(payload);
                 code_cur.u16()?; // max_stack
                 max_locals = code_cur.u16()?;
@@ -1025,6 +1064,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
             }
         }
         methods.push(MethodCode {
+            is_public: access & 0x0001 != 0,
             name: method_name,
             descriptor,
             is_static: access & 0x0008 != 0,
@@ -1035,12 +1075,34 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
     }
     let mut bootstrap_methods: Vec<BootstrapMethod> = Vec::new();
     let mut mod_annotation_id: Option<String> = None;
+    let mut module_providers = Vec::new();
     let class_attr_count = cur.u16()?;
     for _ in 0..class_attr_count {
         let attr_name = cp_utf8(&cp, cur.u16()?)?;
         let len = cur.u32()? as usize;
         let payload = cur.take(len)?;
-        if attr_name == "BootstrapMethods" {
+        if attr_name == "Module" {
+            // JVMS 4.7.25. Only provides entries participate in discovery.
+            let mut module = Cursor::new(payload);
+            module.take(6)?;
+            let requires = usize::from(module.u16()?);
+            module.take(requires * 6)?;
+            for _ in 0..2 {
+                for _ in 0..module.u16()? {
+                    module.take(4)?;
+                    let targets = usize::from(module.u16()?);
+                    module.take(targets * 2)?;
+                }
+            }
+            let uses = usize::from(module.u16()?);
+            module.take(uses * 2)?;
+            for _ in 0..module.u16()? {
+                let service = cp_class_name(&cp, module.u16()?)?;
+                for _ in 0..module.u16()? {
+                    module_providers.push((service.clone(), cp_class_name(&cp, module.u16()?)?));
+                }
+            }
+        } else if attr_name == "BootstrapMethods" {
             let mut boot_cur = Cursor::new(payload);
             let boot_count = boot_cur.u16()?;
             for _ in 0..boot_count {
@@ -1080,6 +1142,8 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         }
     }
     Ok(LoadedClass {
+        module_providers,
+        annotation_defaults,
         name,
         super_name,
         interfaces,
@@ -1132,11 +1196,12 @@ fn parse_one_annotation(
             && !id.is_empty()
         {
             found_id = Some(id.clone());
-        } else if is_mod_ann
-            && elem_name == "dist"
-            && let AnnVal::Enums(vals) = val
-        {
-            dist_values = Some(vals);
+        } else if is_mod_ann && elem_name == "dist" {
+            dist_values = match val {
+                AnnVal::Enum(_, name) => Some(vec![name]),
+                AnnVal::Enums(names) => Some(names),
+                _ => None,
+            };
         }
     }
     if let Some(ref dists) = dist_values
@@ -1148,7 +1213,11 @@ fn parse_one_annotation(
     Some(found_id)
 }
 
+#[derive(Clone, Debug, PartialEq)]
 enum AnnVal {
+    Class(String),
+    Enum(String, String),
+    Int(i32),
     Str(String),
     Enums(Vec<String>),
     Other,
@@ -1168,18 +1237,21 @@ fn parse_element_value(
             let idx = cur.u16().ok()?;
             Some(cp_utf8(cp, idx).ok().map_or(AnnVal::Other, AnnVal::Str))
         }
-        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b'c' => {
+        b'B' | b'C' | b'I' | b'S' | b'Z' => {
+            match cp.get(usize::from(cur.u16().ok()?))? {
+                CpEntry::Integer(value) => Some(AnnVal::Int(*value)),
+                _ => None,
+            }
+        }
+        b'c' => Some(AnnVal::Class(cp_utf8(cp, cur.u16().ok()?).ok()?)),
+        b'D' | b'F' | b'J' => {
             let _ = cur.u16().ok()?;
             Some(AnnVal::Other)
         }
         b'e' => {
-            let _type_idx = cur.u16().ok()?;
+            let type_idx = cur.u16().ok()?;
             let const_idx = cur.u16().ok()?;
-            Some(
-                cp_utf8(cp, const_idx)
-                    .ok()
-                    .map_or(AnnVal::Other, |name| AnnVal::Enums(vec![name])),
-            )
+            Some(AnnVal::Enum(cp_utf8(cp, type_idx).ok()?, cp_utf8(cp, const_idx).ok()?))
         }
         b'@' => {
             let _ = parse_one_annotation(cur, cp, depth + 1)?;
@@ -1189,8 +1261,10 @@ fn parse_element_value(
             let n = cur.u16().ok()?;
             let mut enums = Vec::new();
             for _ in 0..n {
-                if let AnnVal::Enums(mut more) = parse_element_value(cur, cp, depth + 1)? {
-                    enums.append(&mut more);
+                match parse_element_value(cur, cp, depth + 1)? {
+                    AnnVal::Enum(_, name) => enums.push(name),
+                    AnnVal::Enums(mut more) => enums.append(&mut more),
+                    _ => {}
                 }
             }
             if enums.is_empty() {
@@ -1585,12 +1659,16 @@ pub struct ModClassLoader {
     static_field_shims: BTreeMap<(String, String, String), StaticFieldShimFn>,
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
     class_objects: BTreeMap<ObjHandle, String>,
+    annotation_values: BTreeMap<ObjHandle, BTreeMap<String, AnnVal>>,
     class_object_by_name: BTreeMap<String, ObjHandle>,
     intermediary: Option<Arc<intermediary::Intermediary>>,
     application_index: Option<Arc<PlatformClassIndex>>,
+    declaration_index: Option<Arc<PlatformClassIndex>>,
+    reflected_classes: BTreeMap<String, LoadedClass>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
     platform_init_errors: Option<Vec<(String, String)>>,
+    pub(crate) isolated_root: Option<std::path::PathBuf>,
     lazy_loaded_count: usize,
     native_executor: Option<Box<dyn NativeMethodExecutor>>,
     native_invoke_depth: u32,
@@ -1632,15 +1710,46 @@ impl ModClassLoader {
         self.application_index = Some(index);
     }
 
+    /// A mapped reference jar can supply field declarations for host-backed
+    /// types. Never install its methods, static values or class initializers.
+    pub fn set_declaration_index(&mut self, index: Arc<PlatformClassIndex>) {
+        self.reflected_classes.clear();
+        self.declaration_index = Some(index);
+    }
+
+    pub(crate) fn declared_class(&mut self, name: &str) -> Option<&LoadedClass> {
+        if self.ensure_class_loaded(name) {
+            return self.classes.get(name);
+        }
+        if !self.reflected_classes.contains_key(name) {
+            let bytes = self.declaration_index.as_ref()?.load_class_bytes(name)?;
+            let parsed = parse_jvm_class(&bytes).ok()?;
+            if parsed.name != name { return None; }
+            self.reflected_classes.insert(name.to_owned(), parsed);
+        }
+        self.reflected_classes.get(name)
+    }
+
     /// Attaches a lazy multi-jar class index used as a fallback for
     /// external owners that have no registered native shim.
     pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
         self.platform_index = Some(index);
     }
 
+    pub(crate) fn java_home(&self) -> Option<&std::path::Path> {
+        self.platform_index.as_ref()?.java_home()
+    }
+
     /// Opt in to observing suppressed platform failures without changing dispatch.
     pub fn capture_platform_init_errors(&mut self) {
         self.platform_init_errors = Some(Vec::new());
+    }
+
+    /// Opt into an empty, per-loader game directory with mods and config
+    /// subdirectories. No host filesystem reads or writes are forwarded.
+    pub fn use_isolated_game_directory(&mut self, root: std::path::PathBuf) {
+        assert!(root.is_absolute() && self.isolated_root.is_none());
+        self.isolated_root = Some(root);
     }
 
     /// Failed platform initializers in completion order since capture began.
@@ -1658,6 +1767,15 @@ impl ModClassLoader {
             .flat_map(|index| index.service_providers(service_binary_name))
             .filter(|provider| seen.insert(provider.clone()))
             .collect()
+    }
+
+    /// Installed services are supplied by the selected JDK modules only.
+    pub(crate) fn installed_providers(&self, service: &str) -> Result<Vec<String>, ClassLoadError> {
+        let platform = self.platform_index.as_ref().ok_or_else(|| invalid("missing platform service index"))?;
+        if platform.invalid_module {
+            return Err(invalid("unreadable platform service declarations"));
+        }
+        Ok(platform.installed.get(service).cloned().unwrap_or_default())
     }
 
     /// Attaches the native-first static method executor.
@@ -1818,6 +1936,12 @@ impl ModClassLoader {
         self.lambdas.get(&handle)
     }
 
+    pub(crate) fn capture_lambda(&mut self, lambda: CapturedLambda, rt: &mut McRuntime) -> ObjHandle {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_LAMBDA, 0);
+        self.lambdas.insert(handle, lambda);
+        handle
+    }
+
     /// The internal class name behind a `java/lang/Class` handle.
     pub fn class_name_of_object(&self, handle: ObjHandle) -> Option<&str> {
         self.class_objects.get(&handle).map(String::as_str)
@@ -1940,10 +2064,62 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_CONTAINER => "net/neoforged/fml/javafmlmod/FMLModContainer",
             SHIM_CLASS_THREAD => "java/lang/Thread",
             SHIM_CLASS_FILE_SYSTEM => "java/nio/file/FileSystem",
+            SHIM_CLASS_DIST => "net/neoforged/api/distmarker/Dist",
+            SHIM_CLASS_METHOD => "java/lang/reflect/Method",
+            SHIM_CLASS_SERVICE_PROVIDER => "java/util/ServiceLoader$Provider",
+            SHIM_CLASS_SERVICE_LOADER => "java/util/ServiceLoader",
+            SHIM_CLASS_DATA_COMPONENT_BUILDER => "net/minecraft/core/component/DataComponentType$Builder",
+            SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE => "net/minecraft/core/component/DataComponentType$Builder$SimpleType",
+            SHIM_CLASS_REGISTRY_STUB => "net/minecraft/core/RegistrySetBuilder$RegistryStub",
+            SHIM_CLASS_CONFIG_TYPE => "net/neoforged/fml/config/ModConfig$Type",
+            SHIM_CLASS_FIELD => "java/lang/reflect/Field",
+            SHIM_CLASS_DIRECTORY_PROVIDER => "java/nio/file/spi/FileSystemProvider",
+            SHIM_CLASS_DIRECTORY_ATTRIBUTES => "java/nio/file/attribute/BasicFileAttributes",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
         Some(name.to_owned())
+    }
+
+    /// Read a field annotation without initializing either declaring class.
+    /// Value pairs in the use site override defaults from the annotation type.
+    pub(crate) fn field_annotation(
+        &mut self,
+        owner: &str,
+        field: &str,
+        annotation: &str,
+        rt: &mut McRuntime,
+    ) -> Result<JValue, ClassLoadError> {
+        let class = self.declared_class(owner).ok_or_else(|| ClassLoadError::ClassNotFound(owner.into()))?;
+        let data = &class.fields.iter().find(|f| f.name == field)
+            .ok_or_else(|| invalid("unknown reflected field"))?.visible_annotations;
+        if data.is_empty() {
+            return Ok(JValue::Null);
+        }
+        let mut input = Cursor::new(data);
+        let cp = &class.const_pool;
+        let target = format!("L{annotation};");
+        for _ in 0..input.u16()? {
+            let desc = cp_utf8(cp, input.u16()?)?;
+            let mut pairs = BTreeMap::new();
+            for _ in 0..input.u16()? {
+                let name = cp_utf8(cp, input.u16()?)?;
+                let value = parse_element_value(&mut input, cp, 0)
+                    .ok_or_else(|| invalid("malformed field annotation"))?;
+                pairs.insert(name, value);
+            }
+            if desc == target {
+                if !self.ensure_class_loaded(annotation) {
+                    return Err(ClassLoadError::ClassNotFound(annotation.to_owned()));
+                }
+                let mut values = self.classes[annotation].annotation_defaults.clone();
+                values.extend(pairs);
+                let handle = rt.heap.alloc_instance(self.ensure_class_id(annotation), 0);
+                self.annotation_values.insert(handle, values);
+                return Ok(JValue::Ref(handle));
+            }
+        }
+        Ok(JValue::Null)
     }
 
     /// Returns a cached `java/lang/Class` handle for an internal class name.
@@ -2233,14 +2409,20 @@ impl ModClassLoader {
         let text = rt.heap.java_string(handle).ok()?.to_owned();
         Some(match field_name {
             "value" => {
-                let bytes = text.as_bytes();
+                // JDK compact strings use one byte per Latin-1 code unit,
+                // otherwise UTF-16 in the byte order exposed by StringUTF16.
+                let bytes: Vec<u8> = if text.chars().all(|c| c <= '\u{ff}') {
+                    text.chars().map(|c| c as u8).collect()
+                } else {
+                    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                };
                 let arr = self.alloc_array(rt, bytes.len(), JValue::I32(0));
                 for (i, &b) in bytes.iter().enumerate() {
                     let _ = self.array_set(rt, arr, i, JValue::I32(i32::from(b as i8)));
                 }
                 JValue::Ref(arr)
             }
-            "coder" => JValue::I32(0),
+            "coder" => JValue::I32(i32::from(text.chars().any(|c| c > '\u{ff}'))),
             "hash" => {
                 let mut h: i32 = 0;
                 for ch in text.encode_utf16() {
@@ -3519,6 +3701,17 @@ impl ModClassLoader {
             ],
             SHIM_CLASS_THREAD => &["java/lang/Thread"],
             SHIM_CLASS_FILE_SYSTEM => &["java/nio/file/FileSystem"],
+            SHIM_CLASS_DIST => &["net/neoforged/api/distmarker/Dist", "java/lang/Enum"],
+            SHIM_CLASS_METHOD => &["java/lang/reflect/Method", "java/lang/reflect/AccessibleObject"],
+            SHIM_CLASS_SERVICE_PROVIDER => &["java/util/ServiceLoader$Provider", "java/util/function/Supplier"],
+            SHIM_CLASS_SERVICE_LOADER => &["java/util/ServiceLoader", "java/lang/Iterable"],
+            SHIM_CLASS_DATA_COMPONENT_BUILDER => &["net/minecraft/core/component/DataComponentType$Builder"],
+            SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE => &["net/minecraft/core/component/DataComponentType$Builder$SimpleType", "net/minecraft/core/component/DataComponentType"],
+            SHIM_CLASS_REGISTRY_STUB => &["net/minecraft/core/RegistrySetBuilder$RegistryStub"],
+            SHIM_CLASS_CONFIG_TYPE => &["net/neoforged/fml/config/ModConfig$Type", "java/lang/Enum"],
+            SHIM_CLASS_FIELD => &["java/lang/reflect/Field", "java/lang/reflect/AccessibleObject", "java/lang/reflect/Member", "java/lang/reflect/AnnotatedElement"],
+            SHIM_CLASS_DIRECTORY_PROVIDER => &["java/nio/file/spi/FileSystemProvider"],
+            SHIM_CLASS_DIRECTORY_ATTRIBUTES => &["java/nio/file/attribute/BasicFileAttributes"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[
@@ -3671,7 +3864,7 @@ impl ModClassLoader {
     }
 
     /// Boxes a primitive value into its JDK wrapper per `LambdaMetafactory` adaptation.
-    fn box_primitive_for_lambda(
+    pub(crate) fn box_primitive(
         &mut self,
         prim_ty: &str,
         value: JValue,
@@ -3767,7 +3960,7 @@ impl ModClassLoader {
         let impl_is_prim = matches!(impl_ret, "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
         let sam_is_ref = sam_ret.starts_with('L') || sam_ret.starts_with('[');
         if impl_is_prim && sam_is_ref {
-            return Ok(Some(self.box_primitive_for_lambda(impl_ret, val, rt)?));
+            return Ok(Some(self.box_primitive(impl_ret, val, rt)?));
         }
         let sam_is_prim = matches!(sam_ret, "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
         if sam_is_prim && matches!(val, JValue::Ref(_)) {
@@ -3805,7 +3998,7 @@ impl ModClassLoader {
                 if impl_is_prim && matches!(*arg, JValue::Ref(_)) {
                     *arg = self.unbox_primitive_for_lambda(impl_ty, *arg, rt)?;
                 } else if sam_is_prim && !impl_is_prim && !matches!(*arg, JValue::Ref(_) | JValue::Null) {
-                    *arg = self.box_primitive_for_lambda(sam_ty, *arg, rt)?;
+                    *arg = self.box_primitive(sam_ty, *arg, rt)?;
                 }
             }
         }
@@ -4172,6 +4365,50 @@ impl ModClassLoader {
         frame_class: Option<&str>,
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
+        if let Some(values) = self.annotation_values.get(&handle)
+            && args.is_empty()
+        {
+            if name == "annotationType" && descriptor == "()Ljava/lang/Class;" {
+                return Ok(Some(self.class_object_for_name(concrete, rt)));
+            }
+            if let Some(value) = values.get(name) {
+                if let AnnVal::Class(desc) = value && descriptor == "()Ljava/lang/Class;" {
+                    let desc = desc.clone();
+                    let (class, component) = if desc == "V" {
+                        ("void", None)
+                    } else {
+                        crate::mod_shims::reflected_fields::field_type(&desc)?
+                    };
+                    if let Some(name) = component
+                        && !matches!(name, "java/lang/String" | "java/lang/Object" | "java/lang/Class")
+                        && self.declared_class(name).is_none()
+                    {
+                        return Err(self.implicit_exception("java/lang/TypeNotPresentException", rt));
+                    }
+                    return Ok(Some(self.class_object_for_name(class, rt)));
+                }
+                if let AnnVal::Enum(ty, constant) = value
+                    && descriptor.strip_prefix("()") == Some(ty.as_str())
+                {
+                    let (ty, constant) = (ty.clone(), constant.clone());
+                    let owner = ty.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+                        .ok_or_else(|| invalid("invalid annotation enum descriptor"))?;
+                    if let Some(value) = self.resolve_static_field_shim(owner, &constant, &ty, rt) {
+                        return Ok(Some(value));
+                    }
+                    self.ensure_initialized(owner, rt)?;
+                    let value = self.get_static(owner, &constant)
+                        .filter(|v| v.as_ref().is_some_and(|h| !h.is_null()))
+                        .ok_or_else(|| self.implicit_exception("java/lang/EnumConstantNotPresentException", rt))?;
+                    return Ok(Some(value));
+                }
+                return match (value, descriptor) {
+                    (AnnVal::Str(text), "()Ljava/lang/String;") => Ok(Some(JValue::Ref(rt.heap.alloc_string(text.clone())))),
+                    (AnnVal::Int(value), "()Z" | "()B" | "()C" | "()I" | "()S") => Ok(Some(JValue::I32(*value))),
+                    _ => Err(invalid(format!("unsupported annotation element {concrete}.{name}{descriptor}"))),
+                };
+            }
+        }
         let _ = self.ensure_class_loaded(concrete);
         self.ensure_hierarchy_loaded(concrete);
         let _ = self.ensure_class_loaded(owner);
@@ -4422,6 +4659,12 @@ impl ModClassLoader {
         self.exec_depth += 1;
         let result = self.execute_method_inner(defining_class, method, args_in, rt);
         self.exec_depth -= 1;
+        if let Err(ClassLoadError::NativeBridgeError(message)) = &result
+            && let Ok(filter) = std::env::var("MCHYPER_TRACE_BRIDGE")
+            && message.contains(&filter)
+        {
+            eprintln!("bridge: {defining_class}.{}{}: {message}", method.name, method.descriptor);
+        }
         result
     }
 
@@ -5246,9 +5489,7 @@ impl ModClassLoader {
                                 _ => None,
                             })
                             .unwrap_or_default();
-                        let handle = rt.heap.alloc_instance(SHIM_CLASS_LAMBDA, 0);
-                        self.lambdas.insert(
-                            handle,
+                        let handle = self.capture_lambda(
                             CapturedLambda {
                                 owner: t_owner,
                                 name: t_name,
@@ -5259,6 +5500,7 @@ impl ModClassLoader {
                                 ref_kind: kind,
                                 captured: idy_args.clone(),
                             },
+                            rt,
                         );
                         stack.push(JValue::Ref(handle));
                     } else if is_concat {

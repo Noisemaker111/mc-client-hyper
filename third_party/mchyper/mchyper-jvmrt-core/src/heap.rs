@@ -368,6 +368,21 @@ impl ObjectHeap {
         self.store(HeapObject::JavaString(value.into()))
     }
 
+    /// Finish a String allocated by JVM new without invalidating dup aliases.
+    pub(crate) fn initialize_string(
+        &mut self,
+        handle: ObjHandle,
+        expected: ClassId,
+        text: String,
+    ) -> Result<(), HeapError> {
+        let slot = self.object_mut(handle)?;
+        if !matches!(slot, HeapObject::Instance { class_id, .. } if *class_id == expected) {
+            return Err(HeapError::WrongObjectKind(handle.0));
+        }
+        *slot = HeapObject::JavaString(text);
+        Ok(())
+    }
+
     /// Allocates an empty `java.util.HashMap` object.
     pub fn alloc_hash_map(&mut self) -> ObjHandle {
         self.store(HeapObject::JavaHashMap(HashMap::new()))
