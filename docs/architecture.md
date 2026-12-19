@@ -165,7 +165,7 @@ Game workspace (root `Cargo.toml`); `launcher/` and `crates/horizon-telemetry-se
 | `horizon-mod-dimension-game` | Test game with one native mod (`dimprobe`) that adds levels, for `tools/mod_dimensions_e2e.py` |
 | `horizon-hot-paths-game` | The game as `tools/hot_paths.py` measures it, optionally with a no-op native hook-listener mod |
 | `horizon-mod-api-gen-tests` | Generated mod API dispatch contract tests (package in `crates/horizon-mod-api-gen/dispatch-tests`) |
-| `horizon-mod-wasm-wire-loopback` | Loopback tests of the generated wasm wire proxies and service without wasm; one module per `tests/wire_loopback/` file |
+| `horizon-mod-wasm-wire-loopback` | Loopback tests of the generated wasm wire proxies and service without wasm, one module per [test](../crates/horizon-mod-wasm/wire-loopback/tests/wire_loopback/) file |
 | `launcher/` | GPUI launcher: `main.rs` (UI), `backend.rs` (installs, updates), `cli.rs`, `mcp.rs`, `*_page.rs` |
 
 Other top-level folders: `tools/` (harnesses and dev scripts), `tests/` (Python unit tests: `python3 -m unittest discover -s tests`), `mods/horizon/src/test/java/dev/horizonlab/parity/` (Java oracles), `docs/`, `.github/workflows/`. The website (playhorizon.dev) is the private `horizon-rust/horizon-site`: its build reads `README.md`, `launcher/links.json`, `docs/api/`, `roadmap/roadmap.json` and `crates/horizon-theme/tokens.css` from main.

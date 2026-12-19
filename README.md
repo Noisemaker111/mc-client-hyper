@@ -1,10 +1,27 @@
-# MC Hyper client
+# MC Hyper client for Horizon
 
-This is the Rust client for MC Hyper, built on Horizon under LGPL-3.0-or-later. The fork reads MMT knowledge and aims to open an existing launcher profile, join the Rust server and preserve the original pack.
+Open the Java Edition instance you already play, join a server and see the blocks your mods added. This fork of [Horizon](https://github.com/horizon-rust/horizon) is building a Rust client that can run existing Java mods from the player's launcher profile. The goal is to keep the original jars, settings, resource packs and saves usable when switching back.
 
-Run `bun tools/hyper/list.ts` to discover fork tools. Use `bun tools/hyper/prove-client.ts` to separate launcher inspection, mod processing and actual play. Missing comparison files are reported separately from measured mismatches. The live join and desktop checks currently always report red. They still need a way to verify real session evidence. Use disposable profiles for experiments.
+**Experimental.** A controlled Fabric 1.21.1 desktop test has shown a registered block in the hotbar, hand and world, then checked the placed block after a server restart and on a stock Fabric copy. That is a small test pack. It leaves full modpack startup, custom renderers and general launcher compatibility open.
 
-[Integration design](docs/MC_CLIENT_HYPER.md) describes the intended launcher experience. The original Horizon documentation follows and describes upstream features independently of fork compatibility.
+## What the fork adds
+
+Consider a mod that registers a switch. Horizon needs more than the texture to make it playable.
+
+1. The client discovers installed jars and runs supported common and client entrypoints. Cranelift and the Rust interpreter share the same Java objects within the session.
+2. Executed registrations tell the client which content exists. It prepares models, textures and recipes, with caches tied to the pack and Minecraft Modding Tools (MMT) inputs.
+3. During login, the client maps the server's numeric IDs to local items and block states. A placement update and the chunk received after reconnect must resolve to the same switch.
+4. Horizon draws the result. Its renderer can use Vulkan through wgpu. The fork has interfaces for world, hand and GUI drawing. Mods that issue raw OpenGL calls, inject into another renderer or assume a specific shader pipeline still need separate compatibility work.
+
+## Work on the client
+
+Use the fork's local `main`. Check for [the client host](crates/horizon-mmt-host/src/lib.rs) before building. A checkout based only on upstream Horizon can have the same branch name and lack the Java mod integration.
+
+- [Client integration guide](docs/MC_CLIENT_HYPER.md) covers launcher input, Java execution, registrations and the desktop test.
+- `bun tools/hyper/list.ts` lists fork tools. `bun tools/hyper/prove-client.ts` reports which client checks have evidence.
+- With `mc-hyper` and `modding-accelerator` as sibling checkouts, run `bun tools/hyper/oracle.ts check` to replay the same Java reference on Horizon and the Rust server. MMT owns the [shared comparison suite](https://github.com/Noisemaker111/minecraft-modding-tools/blob/main/bench/oracle/README.md).
+
+The [LGPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md) apply. The following material describes upstream Horizon. Its downloads, native mod API and benchmarks have their own scope.
 
 ## Upstream Horizon
 

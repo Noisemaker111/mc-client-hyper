@@ -1,32 +1,22 @@
-# MC Client Hyper
+# MC Hyper client for Horizon
 
-Open-source `LGPL-3.0-or-later` fork of `horizon-rust/horizon` integrating `modding-accelerator`'s shared `mmt-layer` and Cranelift AOT Java-mod execution directly inside Horizon's native Rust engine. The target is a single drop-in `mcclient-hyper` runtime for existing CurseForge, Prism, Modrinth, and vanilla launchers (intercepting `javaw.exe` flags in place, never asking players to switch launchers).
+Run existing Java Edition mods inside Horizon while preserving the player's launcher and pack. Verify that a registered block looks right in the hand and world, changes the server's state and survives reconnect. See [the fork guide](docs/MC_CLIENT_HYPER.md).
 
-Fork architecture and verified Horizon seams: [docs/MC_CLIENT_HYPER.md](docs/MC_CLIENT_HYPER.md). Upstream Horizon crate map: [docs/architecture.md](docs/architecture.md).
+## Check the checkout
 
-The shared goal is a real join, craft and reconnect against the MC Hyper Rust server. Pin the version and MMT fingerprint. A successful pack scan only proves discovery. Check the push destination because upstream belongs to Horizon.
+- Verify local `main` contains `crates/horizon-mmt-host` and `tools/hyper/list.ts`. An upstream-only checkout lacks the fork. Inspect remotes before publishing. The `upstream` remote belongs to Horizon.
+- Discover commands with `bun tools/hyper/list.ts`. Start with `bun tools/hyper/sift.ts test` or `bun tools/hyper/sift.ts clippy`. Route full client builds through Compute. Verify the worker can read MMT before diagnosing a bake failure.
+- Keep integration in the Horizon MMT crates, fork tools and narrow engine hooks. Preserve upstream licenses, notices, symlinks and skills. Put fork skills under `.agents/skills/`.
 
-## Commands
+## Keep the runtimes aligned
 
-- Discover fork tools: `bun tools/hyper/list.ts`
-- Fast inner loop (`horizon-mmt*` crates only): `bun tools/hyper/sift.ts test` and `bun tools/hyper/sift.ts clippy`
-- On Windows without MSVC, the parity report routes the bake and scoped Cargo checks through Compute. Check that the worker can read MMT before interpreting a failed bake.
-- Client parity gaps: `bun tools/hyper/prove-client.ts`
-- Compare shared API behavior with compiled calls. Reuse a verified transcript with `bun tools/hyper/dispatch-proof.ts RUN`. Keep full-pack scans explicit and use isolated inputs. A native fallback must run original bytecode before any write in the frame, preserve exceptions and state, and never retry an executed frame. Model files alone do not prove registration.
-- Fast fork pothole check: `repo-check --potholes .`
+- MC Hyper owns server simulation and the shared Java execution source. Horizon builds a pinned mirror of the world-independent subset. Check `bun tools/hyper/sync-dispatch.ts --check` against the sibling server. Review the pin and file list when adopting shared fixes.
+- MMT owns version data, loader rules and Java references. Keep the Git dependency and lockfile. `MMT_ROOT` selects knowledge files at runtime. Verify the revision and fingerprint against the server. Avoid copied tables and local path dependencies.
+- Replay a trusted Java transcript with `bun tools/hyper/dispatch-proof.ts RUN`. Decide on native fallback before entering the frame. Preserve exceptions and writes without re-executing the frame.
+- Require actual registrations, matching server IDs and visible results. Check live placement and reconnect independently. A model file, channel declaration or draw command alone cannot establish play. Use `bun tools/hyper/prove-client.ts` for coverage gaps and the fork guide for desktop evidence.
 
-## Fork and MMT boundaries
+## Protect the player and the fork
 
-- Keep fork code inside `crates/horizon-mmt*`, `tools/hyper/`, and thin Horizon seam hooks so `git fetch upstream && git merge upstream/main` stays nearly conflict-free.
-- Preserve upstream `LICENSE`, `THIRD_PARTY_NOTICES.md`, `CLAUDE.md` symlink, and `.claude/skills/` untouched to avoid upstream merge conflicts; add fork skills under `.agents/skills/`.
-- Ingest `mmt-layer` live from `Noisemaker111/minecraft-modding-tools` (set `MMT_ROOT=../modding-accelerator` at runtime for uncommitted local edits). Never copy MMT JSON tables into this repo or switch `Cargo.toml` to a local `path` dependency.
-- Never mutate a player's modpack directory (`mods/`, `saves/`, `config/`, `options.txt`); write baked assets, staged `.hmod` bundles, and AOT objects only under managed cache paths keyed by `(artifact_sha256, mmt_fingerprint)`.
-- Keep heavy full `horizon-client` and `horizon-game` Rust builds off this PC via `compute` (`compute run --need cpu`); local inner loops stay scoped to `horizon-mmt*` via `bun tools/hyper/sift.ts`.
-
-## Upstream Horizon invariants
-
-- Never commit Mojang game jars, assets, or decompiled source (`tools/check_public_tree.py`).
-- Isolate game runs with fresh `HORIZON_HOME`, `--game-dir`, `HORIZON_NO_AUDIO=1`, and `--offscreen` so tests never touch user profiles or grab focus.
-- Respect Horizon crate layers (`tools/check_layers.py`): engine uses engine, platform uses engine + platform, Horizon uses platform + Horizon only.
-- Match vanilla math and RNG draw order through `horizon_core::jmath` and `horizon_core::random` when touching gameplay or worldgen crates.
-- Keep user-facing strings localized (`Text::tr` / `lang::get`) and controller/HDR changes compliant with [docs/hdr-passes.md](docs/hdr-passes.md) when editing upstream client UI or rendering crates.
+- Keep original profiles and saves read-only. Put staged bundles, baked assets and compiled objects in managed caches keyed by artifact and MMT inputs. Use fresh `HORIZON_HOME` and `--game-dir` for tests, with `HORIZON_NO_AUDIO=1` and `--offscreen` for unattended checks. Keep launcher credentials out of logs.
+- Keep Mojang jars, assets and decompiled source out of commits. Run `python tools/check_public_tree.py` and respect the crate boundaries checked by `tools/check_layers.py`. See [upstream architecture](docs/architecture.md).
+- Match vanilla math and random draw order with `horizon_core::jmath` and `horizon_core::random`. Localize UI with `Text::tr` or `lang::get`, preserve controller access and follow [HDR pass rules](docs/hdr-passes.md).
