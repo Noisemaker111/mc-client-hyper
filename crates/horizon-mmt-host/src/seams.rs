@@ -110,21 +110,19 @@ impl Declarations {
 #[cfg(feature = "client-seam")]
 fn extra_content_mods_provider(
     base: &std::path::Path,
-) -> Vec<horizon_client::mod_content::ContentMod> {
+) -> Result<Vec<horizon_client::mod_content::ContentMod>, String> {
     use horizon_protocol::registry::Builtin;
     let state = shared().lock();
     let Some(session) = state.session.as_ref() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Some(path) = Builtin::find(base) else {
-        return Vec::new();
-    };
-    let registry = Builtin::load(&path).expect("prepared registry report");
+    let path = Builtin::find(base).ok_or_else(|| format!("missing registry report in {}", base.display()))?;
+    let registry = Builtin::load(&path).map_err(|e| format!("registry {}: {e}",path.display()))?;
     let mut entries = Declarations::default();
     for jar in &session.content_mods {
         entries.add(&jar.info.mod_id, &jar.blocks, &jar.items, &registry);
     }
-    entries
+    Ok(entries
         .group()
         .into_iter()
         .map(|(id, content)| horizon_client::mod_content::ContentMod {
@@ -132,7 +130,7 @@ fn extra_content_mods_provider(
             content,
             jars: Vec::new(),
         })
-        .collect()
+        .collect())
 }
 
 /// Register MC Client Hyper's live protocol & content-mod providers with Horizon's

@@ -46,7 +46,7 @@ pub struct ContentMod {
 }
 
 /// IoC provider supplying extra [`ContentMod`] overlays given the base resource root.
-pub type ExtraContentModsProvider = fn(&Path) -> Vec<ContentMod>;
+pub type ExtraContentModsProvider = fn(&Path) -> std::result::Result<Vec<ContentMod>, String>;
 
 static EXTRA_CONTENT_MODS: std::sync::Mutex<Vec<ExtraContentModsProvider>> =
     std::sync::Mutex::new(Vec::new());
@@ -57,17 +57,17 @@ pub fn register_extra_content_mods(provider: ExtraContentModsProvider) {
 }
 
 /// Collects extra [`ContentMod`] overlays from registered providers, deduplicated by mod id.
-pub fn extra_content_mods(base: &Path) -> Vec<ContentMod> {
+pub fn extra_content_mods(base: &Path) -> std::result::Result<Vec<ContentMod>, String> {
     let providers = EXTRA_CONTENT_MODS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (mut out, mut seen) = (Vec::new(), BTreeSet::new());
     for provider in providers {
-        for content_mod in provider(base) {
+        for content_mod in provider(base)? {
             if seen.insert(content_mod.id.clone()) {
                 out.push(content_mod);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Leaves out a mod with an item whose `crafting_remainder` names an item the mod does not have:
@@ -4106,12 +4106,12 @@ mod extra_content_mods_tests {
         }
     }
 
-    fn provider_a(_base: &Path) -> Vec<ContentMod> {
-        vec![empty_mod("alpha_jar"), empty_mod("shared_jar")]
+    fn provider_a(_base: &Path) -> std::result::Result<Vec<ContentMod>, String> {
+        Ok(vec![empty_mod("alpha_jar"), empty_mod("shared_jar")])
     }
 
-    fn provider_b(_base: &Path) -> Vec<ContentMod> {
-        vec![empty_mod("shared_jar"), empty_mod("beta_jar")]
+    fn provider_b(_base: &Path) -> std::result::Result<Vec<ContentMod>, String> {
+        Ok(vec![empty_mod("shared_jar"), empty_mod("beta_jar")])
     }
 
     #[test]
@@ -4120,15 +4120,17 @@ mod extra_content_mods_tests {
         let saved = std::mem::take(&mut *guard);
         drop(guard);
 
-        assert!(extra_content_mods(Path::new(".")).is_empty());
+        assert!(extra_content_mods(Path::new(".")).unwrap().is_empty());
         register_extra_content_mods(provider_a);
         register_extra_content_mods(provider_b);
-        let ids: Vec<String> = extra_content_mods(Path::new("."))
+        let ids: Vec<String> = extra_content_mods(Path::new(".")).unwrap()
             .into_iter()
             .map(|m| m.id)
             .collect();
         assert_eq!(ids, vec!["alpha_jar", "shared_jar", "beta_jar"]);
 
+        register_extra_content_mods(|_| Err("missing registry report".into()));
+        assert!(matches!(extra_content_mods(Path::new(".")), Err(e) if e == "missing registry report"));
         *EXTRA_CONTENT_MODS.lock().unwrap_or_else(|e| e.into_inner()) = saved;
     }
 }
