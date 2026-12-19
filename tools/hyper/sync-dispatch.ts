@@ -1,8 +1,8 @@
 // Refresh only the shared world-free Java dispatch files. Builds use the checked-in mirror.
-import { resolve } from "node:path";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "ed376d0033c9851b905e9ceba641386bcea635ab";
+const pin = "03675b42270ffb3c31dc1d9af1cc265935ca513a";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -14,6 +14,7 @@ const files = [
   "mchyper-jvmrt/src/item_fields_1_21_1.txt",
   "mchyper-jvmrt/src/mc_thunks.rs",
   "mchyper-jvmrt/src/mod_shims.rs",
+  "mchyper-jvmrt/src/mod_shims/location_methods.rs",
   "mchyper-jvmrt/src/platform_loader.rs",
   "mchyper-jvmrt/src/registry_keys_1_21_1.tsv",
   "mchyper-server/src/mod_be_ticker/names.rs",
@@ -33,5 +34,6 @@ const updates = files.map(path => {
 for (const { dest, code } of updates) {
   if (existsSync(dest) && readFileSync(dest, "utf8").replaceAll("\r\n", "\n") === code) continue;
   if (Bun.argv.includes("--check")) throw Error("Dispatch mirror differs at " + dest);
+  mkdirSync(dirname(dest), { recursive: true });
   writeFileSync(dest, code);
 }

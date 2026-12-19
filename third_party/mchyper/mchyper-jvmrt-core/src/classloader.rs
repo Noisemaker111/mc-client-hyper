@@ -1590,6 +1590,7 @@ pub struct ModClassLoader {
     application_index: Option<Arc<PlatformClassIndex>>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
+    platform_init_errors: Option<Vec<(String, String)>>,
     lazy_loaded_count: usize,
     native_executor: Option<Box<dyn NativeMethodExecutor>>,
     native_invoke_depth: u32,
@@ -1635,6 +1636,16 @@ impl ModClassLoader {
     /// external owners that have no registered native shim.
     pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
         self.platform_index = Some(index);
+    }
+
+    /// Opt in to observing suppressed platform failures without changing dispatch.
+    pub fn capture_platform_init_errors(&mut self) {
+        self.platform_init_errors = Some(Vec::new());
+    }
+
+    /// Failed platform initializers in completion order since capture began.
+    pub fn platform_init_errors(&self) -> &[(String, String)] {
+        self.platform_init_errors.as_deref().unwrap_or_default()
     }
 
     /// Resolves `META-INF/services/<service_binary_name>` provider internal
@@ -2173,6 +2184,9 @@ impl ModClassLoader {
                 if let Err(err) = &result
                     && self.platform_loaded.contains(class_name)
                 {
+                    if let Some(errors) = &mut self.platform_init_errors {
+                        errors.push((class_name.to_owned(), err.to_string()));
+                    }
                     if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
                         eprintln!("platform <clinit> {class_name}: {err}");
                     }

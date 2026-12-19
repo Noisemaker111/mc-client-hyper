@@ -7,6 +7,8 @@
 //! shared [`ShimState`] keyed by heap handle; strings live on the
 //! runtime heap as usual.
 
+mod location_methods;
+
 use crate::classloader::{
     ClassLoadError, ContextShimFn, ModClassLoader, SHIM_CLASS_BLOCK, SHIM_CLASS_BLOCK_ENTITY,
     SHIM_CLASS_BLOCK_POS, SHIM_CLASS_BLOCK_STATE, SHIM_CLASS_BOOLEAN,
@@ -162,6 +164,8 @@ struct ResourceKeyData {
 #[derive(Default)]
 struct RegistryData {
     id: String,
+    key: Option<JValue>,
+    sync: bool,
     // Java uses reference identity for the reverse lookup.
     by_value: HashMap<i32, String>,
     entries: HashMap<String, JValue>,
@@ -2958,9 +2962,7 @@ fn alloc_registry(
         handle.0,
         RegistryData {
             id,
-            by_value: HashMap::new(),
-            entries: HashMap::new(),
-            order: Vec::new(),
+            ..RegistryData::default()
         },
     );
     JValue::Ref(handle)
@@ -3044,9 +3046,9 @@ fn register_deferred_holder(
             registry_handle.0,
             RegistryData {
                 id: registry_id,
-                by_value: HashMap::new(),
                 entries,
                 order: vec![key_text],
+                ..RegistryData::default()
             },
         );
     }
@@ -4219,6 +4221,7 @@ fn register_default_mod_shims_with_state(
     });
 
     // ---- net/minecraft/resources/ResourceLocation ----
+    location_methods::register(loader, &state, &mut count);
     reg_ctx(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |loader, state, rt, args| {
         let namespace = str_arg(rt, args, 0)?;
         let path = str_arg(rt, args, 1)?;
@@ -6301,7 +6304,62 @@ fn register_default_mod_shims_with_state(
             Ok(Some(*value))
         });
     }
-    for owner in ["net/minecraft/core/Registry", "net/minecraft/core/DefaultedRegistry"] {
+    // NeoForge's RegistryBuilder constructs the receiver before setting sync
+    // and tracking its key. Separate constructions can have the same key.
+    let mapped = "net/minecraft/core/MappedRegistry";
+    let base = "net/neoforged/neoforge/registries/BaseMappedRegistry";
+    for descriptor in [
+        "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Lifecycle;)V",
+        "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Lifecycle;Z)V",
+    ] {
+        reg(loader, &state, &mut count, mapped, "<init>", descriptor, |state, _, args| {
+            let receiver = recv_handle(args)?;
+            let key = args.get(1).and_then(|value| value.as_ref())
+                .ok_or_else(|| "MappedRegistry missing key".to_owned())?;
+            let lifecycle = args.get(2).copied().ok_or_else(|| "MappedRegistry missing lifecycle".to_owned())?;
+            let mut st = lock(state);
+            let data = st.resource_keys.get(&key.0)
+                .ok_or_else(|| "MappedRegistry invalid key".to_owned())?;
+            let id = format!("{}:{}", data.namespace, data.path);
+            st.registries.insert(receiver.0, RegistryData {
+                id,
+                key: Some(JValue::Ref(key)),
+                ..RegistryData::default()
+            });
+            let props = st.object_props.entry(receiver.0).or_default();
+            props.insert("registryLifecycle".to_owned(), lifecycle);
+            props.insert("intrusiveHolders".to_owned(), args.get(3).copied().unwrap_or(JValue::I32(0)));
+            Ok(None)
+        });
+    }
+    for owner in [mapped, base] {
+        reg(loader, &state, &mut count, owner, "setSync", "(Z)V", |state, _, args| {
+            let receiver = recv_handle(args)?;
+            let sync = i32_arg(args, 1)? != 0;
+            lock(state).registries.get_mut(&receiver.0)
+                .ok_or_else(|| "setSync on unbound registry".to_owned())?.sync = sync;
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "doesSync", "()Z", |state, _, args| {
+            let receiver = recv_handle(args)?;
+            let sync = lock(state).registries.get(&receiver.0)
+                .ok_or_else(|| "doesSync on unbound registry".to_owned())?.sync;
+            Ok(Some(JValue::I32(i32::from(sync))))
+        });
+    }
+    for owner in [mapped, base, "net/minecraft/core/Registry", "net/minecraft/core/DefaultedRegistry"] {
+        reg(loader, &state, &mut count, owner, "key", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let data = st.registries.get(&handle.0).ok_or_else(|| "key on unbound registry".to_owned())?;
+            if let Some(key) = data.key {
+                return Ok(Some(key));
+            }
+            let (ns, path) = parse_location(&data.id);
+            Ok(Some(alloc_resource_key(rt, &mut st, "minecraft:root".to_owned(), ns, path)))
+        });
+    }
+    for owner in ["net/minecraft/core/Registry", "net/minecraft/core/DefaultedRegistry", mapped] {
         reg(loader, &state, &mut count, owner, "get", "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;", |state, _rt, args| {
             let registry = recv_handle(args)?;
             let location = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "Registry.get location missing".to_owned())?;
@@ -6371,13 +6429,6 @@ fn register_default_mod_shims_with_state(
         reg(loader, &state, &mut count, owner, "wrapAsHolder", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;", |_, _, args| {
             Ok(Some(args.get(1).copied().unwrap_or(JValue::Null)))
         });
-        reg(loader, &state, &mut count, owner, "key", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
-            let registry = recv_handle(args)?;
-            let id = lock(state).registries.get(&registry.0).map(|reg| reg.id.clone()).unwrap_or_else(|| "minecraft:registry".to_owned());
-            let (ns, path) = id.split_once(':').map(|(ns, path)| (ns.to_owned(), path.to_owned())).unwrap_or(("minecraft".to_owned(), id));
-            let mut st = lock(state);
-            Ok(Some(alloc_resource_key(rt, &mut st, "minecraft:root".to_owned(), ns, path)))
-        });
     }
     reg(loader, &state, &mut count, "net/minecraft/core/DefaultedRegistry", "getTagOrEmpty", "(Lnet/minecraft/tags/TagKey;)Ljava/lang/Iterable;", |state, rt, _| {
         let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
@@ -6413,7 +6464,8 @@ fn register_default_mod_shims_with_state(
         let registry = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "DeferredRegister.create registry missing".to_owned())?;
         let namespace = str_arg(rt, args, 1)?;
         let mut st = lock(state);
-        let registry_id = st.registries.get(&registry.0).map(|reg| reg.id.clone()).unwrap_or_else(|| "minecraft:registry".to_owned());
+        let registry_id = st.registries.get(&registry.0).map(|reg| reg.id.clone())
+            .ok_or_else(|| "DeferredRegister.create unbound registry".to_owned())?;
         Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, registry_id)))
     });
     reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "create", "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;", |state, rt, args| {
@@ -7865,7 +7917,6 @@ fn register_default_mod_shims_with_state(
                 .map(|opt| Some(opt.unwrap_or(JValue::Null)))
         });
     }
-    reg(loader, &state, &mut count, "net/minecraft/core/MappedRegistry", "setSync", "(Z)V", |_, _, _| Ok(None));
     for method in ["newInstance", "newArray"] {
         reg(loader, &state, &mut count, "java/lang/reflect/Array", method, "(Ljava/lang/Class;I)Ljava/lang/Object;", |_, rt, args| {
             let len = i32_arg(args, 1)?.max(0) as usize;
@@ -15205,6 +15256,40 @@ mod tests {
         }
         assert_ne!(item("BOOK"), item("ENCHANTED_BOOK"));
         assert_eq!(item("UNDECLARED_ITEM"), None);
+    }
+
+    #[test]
+    fn mapped_registry_retains_its_own_key_sync_and_entries() {
+        let mut loader = ModClassLoader::new();
+        let (_, state) = register_default_mod_shims_with_state(&mut loader);
+        let mut rt = McRuntime::new();
+        let mapped = "net/minecraft/core/MappedRegistry";
+        let base = "net/neoforged/neoforge/registries/BaseMappedRegistry";
+        let key = alloc_resource_key(&mut rt, &mut lock(&state),
+            "minecraft:root".into(), "test".into(), "things".into());
+        let first = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_REGISTRY, 0));
+        let other = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_REGISTRY, 0));
+        for receiver in [first, other] {
+            call_shim(&mut loader, &mut rt, mapped, "<init>",
+                "(Lnet/minecraft/resources/ResourceKey;Lcom/mojang/serialization/Lifecycle;Z)V",
+                &[receiver, key, JValue::Null, JValue::I32(0)]);
+        }
+        call_shim(&mut loader, &mut rt, base, "setSync", "(Z)V", &[first, JValue::I32(1)]);
+        let id = alloc_location(&mut rt, &mut lock(&state), "demo".into(), "entry".into());
+        let value = jstr(&mut rt, "unique");
+        let saved = call_shim(&mut loader, &mut rt, "net/minecraft/core/Registry", "register",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[first, id, value]);
+        assert_eq!(saved, Some(value));
+        assert_eq!(rt.registry_writes, vec![("test:things".to_owned(), "demo:entry".to_owned())]);
+        for (receiver, sync, expected) in [(first, 1, value), (other, 0, JValue::Null)] {
+            assert_eq!(call_shim(&mut loader, &mut rt, base, "doesSync", "()Z", &[receiver]),
+                Some(JValue::I32(sync)));
+            assert_eq!(call_shim(&mut loader, &mut rt, base, "key",
+                "()Lnet/minecraft/resources/ResourceKey;", &[receiver]), Some(key));
+            assert_eq!(call_shim(&mut loader, &mut rt, mapped, "get",
+                "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;", &[receiver, id]), Some(expected));
+        }
     }
 
     #[test]
