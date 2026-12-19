@@ -8,6 +8,16 @@ fn main() {
     let hook = ConnectionHook::new(h, Path::new(""));
     let mut args = std::env::args_os().skip(1);
     let file = args.next().unwrap();
+    if file == "--stdio" {
+        use std::io::{BufRead, Write};
+        for line in std::io::stdin().lock().lines() {
+            let (id, bytes): (String, Vec<u8>) = serde_json::from_str(&line.unwrap()).unwrap();
+            let reply = hook.on_config_custom_payload(version, &id, &bytes);
+            println!("{}", serde_json::to_string(&reply).unwrap());
+            std::io::stdout().flush().unwrap();
+        }
+        return;
+    }
     let Some(capture) = args.next() else {
         let (_, offer) = hook
             .on_config_custom_payload(version, "neoforge:register", &[0])
