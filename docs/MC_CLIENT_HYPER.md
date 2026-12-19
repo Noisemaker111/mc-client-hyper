@@ -7,6 +7,14 @@ MC Client Hyper is an open-source `LGPL-3.0-or-later` fork of `horizon-rust/hori
 - Players point their existing CurseForge, Prism, Modrinth, or vanilla instance's Java executable setting at `mcclient-hyper` (or drop it into the instance folder).
 - `mcclient-hyper` intercepts standard launcher `javaw.exe` invocations (`-Xmx...`, `--gameDir`, `--assetsDir`, `--version`, `--username`, `--accessToken`), auto-reads CurseForge `minecraftinstance.json`, Modrinth `profile.json`, or Prism `mmc-pack.json`, ignores JVM heap/GC flags, bakes assets once into a cache keyed by `(pack + MMT fingerprint)`, and launches straight into the integrated Horizon runtime using the player's existing `mods/`, `saves/`, `config/`, `kubejs/`, `resourcepacks/`, and `options.txt` in place.
 
+## Running Java methods in Horizon
+
+Inspection and cache planning execute no Java methods. Installation creates a fresh method dispatcher for the selected jars. The first call indexes their archives, loads classes on demand and uses one heap for both Cranelift JIT and Rust bytecode execution. The loader decides before entering each frame. A Java throw returns to the matching handler without replaying writes. A missing provider fails the call even under a Java catch-all. Cached object receipts remain a separate build artifact.
+
+For Fabric, installation runs class-based default `main` initializers before `client` initializers. Server-only jars are excluded from that classpath. Unsupported adapters and method references in those phases fail launch before a world opens. Discovery order is the session's jar order within each phase. Full loader dependency resolution, other startup phases, NeoForge event dispatch and live world bindings remain unverified. A successful method replay does not establish gameplay compatibility.
+
+Run `bun tools/hyper/sift.ts test --crate horizon-mmt-runtime` with a JDK to compare two compiled jars against Java. To reuse isolated Minecraft calls, run `bun tools/hyper/dispatch-proof.ts COMPILED_RUN` with one or more output directories from the server's `compiled-proof.ts`. The checker verifies the transcript digest and runs mutated result, exception, state and absent-provider controls. Only use trusted local probe output.
+
 ## Shared MMT layer architecture
 
 ```

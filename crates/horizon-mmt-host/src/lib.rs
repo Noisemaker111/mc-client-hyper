@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use horizon_mmt_render::{FrameCameraState, GuiDrawCmd, RectCmd, TextCmd};
 use horizon_mmt_runtime::ClientHostAbi;
+use horizon_mmt_runtime::dispatch::ClientMethods;
 use mod_api::{
     ClientHost, ContainerMouseInput, Flow, Hooks, KeyConflictContext, KeyRegistration, ModEntry,
     Registrar, RegistrationContext, RenderFramePreEvent, ScreenKeyPressedPostEvent,
@@ -101,6 +102,7 @@ pub fn legacy_preferences(
 
 struct HostState {
     session: Option<ModpackSession>,
+    methods: Option<ClientMethods>,
     overlay_visible: bool,
 }
 
@@ -135,6 +137,7 @@ fn shared() -> &'static Arc<HostShared> {
         Arc::new(HostShared {
             state: Mutex::new(HostState {
                 session: None,
+                methods: None,
                 overlay_visible: true,
             }),
         })
@@ -142,11 +145,26 @@ fn shared() -> &'static Arc<HostShared> {
 }
 
 /// Install a prepared session into the shared host state the hooks read.
-/// This is the plug point Wave 2 engine glue calls after preparation.
-pub fn install_session(session: ModpackSession) {
+/// Run initializers outside the host lock. A failure keeps the previous
+/// session and its heap intact and the launcher aborts before opening a world.
+pub fn install_session(session: ModpackSession) -> Result<(), String> {
+    let methods = ClientMethods::start(
+        &session.loader,
+        session.content_mods.iter().zip(&session.wire_surfaces).map(|(m, surface)| {
+            (m.jar.path.as_path(), surface.fabric_descriptor.as_deref())
+        }),
+    )?;
     let mut state = shared().lock();
     state.session = Some(session);
+    state.methods = Some(methods);
     state.overlay_visible = true;
+    Ok(())
+}
+
+/// Access the same heap and dispatch cache used by initializers. The closure
+/// must not re-enter the host while it holds the session lock.
+pub fn with_installed_methods<R>(f: impl FnOnce(&mut ClientMethods) -> R) -> Option<R> {
+    shared().lock().methods.as_mut().map(f)
 }
 
 /// Prepare a modpack session from `game_dir` (read-only; artifacts under
@@ -160,7 +178,7 @@ pub fn prepare_and_install_session(
 ) -> Result<SessionSummary, String> {
     let session = prepare_modpack_session(game_dir, cache_root, mc_version, loader)?;
     let summary = session.summary();
-    install_session(session);
+    install_session(session)?;
     Ok(summary)
 }
 

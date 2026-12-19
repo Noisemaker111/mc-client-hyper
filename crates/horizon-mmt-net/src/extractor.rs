@@ -36,6 +36,9 @@ pub struct JarWireSurface {
     /// Mod namespace (`modId`), or a sanitised jar stem when metadata is absent.
     pub namespace: String,
     pub loader: JarLoader,
+    /// Root descriptor retained for launch so the host need not reopen the jar.
+    #[serde(skip)]
+    pub fabric_descriptor: Option<String>,
     /// Minecraft version range declared for the `minecraft` dependency, if parseable.
     pub source_mc_version: Option<String>,
     /// Sorted unique filtered constant-pool refs (UTF8 constants + `Class` names).
@@ -316,6 +319,7 @@ pub fn extract_wire_surface_from_reader<R: Read + Seek>(
     let mut zip = zip::ZipArchive::new(&mut reader).map_err(|e| ExtractorError::Zip(e.to_string()))?;
     let mut namespace: Option<String> = None;
     let mut loader = JarLoader::Unknown;
+    let mut fabric_descriptor = None;
     let mut source_mc_version: Option<String> = None;
     let mut refs: BTreeSet<String> = BTreeSet::new();
     let mut registration_owners = BTreeSet::new();
@@ -343,15 +347,15 @@ pub fn extract_wire_surface_from_reader<R: Read + Seek>(
                     source_mc_version = toml_minecraft_range(&text);
                 }
             }
-        } else if lower.ends_with("fabric.mod.json") {
+        } else if name == "fabric.mod.json" {
             loader = JarLoader::Fabric;
-            if let Ok(mut f) = zip.by_name(name) {
-                let mut text = String::new();
-                let _ = f.read_to_string(&mut text);
-                if namespace.is_none() {
-                    namespace = fabric_id(&text);
-                }
+            let mut f = zip.by_name(name).map_err(|e| ExtractorError::Zip(e.to_string()))?;
+            let mut text = String::new();
+            f.read_to_string(&mut text)?;
+            if namespace.is_none() {
+                namespace = fabric_id(&text);
             }
+            fabric_descriptor = Some(text);
         }
     }
     for idx in 0..zip.len() {
@@ -391,6 +395,7 @@ pub fn extract_wire_surface_from_reader<R: Read + Seek>(
     Ok(JarWireSurface {
         namespace,
         loader,
+        fabric_descriptor,
         source_mc_version,
         uses_payload_registrar: refs.iter().any(|r| r.contains("PayloadRegistrar")),
         uses_packet_distributor: refs.iter().any(|r| r.contains("PacketDistributor")),
@@ -476,6 +481,27 @@ mod tests {
         let refs = parse_class_refs(&synthetic_class()).unwrap();
         assert!(refs.contains(&"(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;".to_string()), "{refs:?}");
         assert!(refs.contains(&"net/minecraft/network/protocol/common/custom/CustomPacketPayload".to_string()), "{refs:?}");
+    }
+
+    #[test]
+    fn only_root_fabric_descriptor_can_supply_launch_entries() {
+        let root = r#"{"id":"active","entrypoints":{"client":["sample.Start"]}}"#;
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            for (name, json) in [
+                ("example/fabric.mod.json", r#"{"id":"example"}"#),
+                ("fabric.mod.json", root),
+                ("docs/fabric.mod.json", r#"{"id":"docs"}"#),
+            ] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(json.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let surface = extract_wire_surface_from_bytes(buf.get_ref()).unwrap();
+        assert_eq!(surface.namespace, "active");
+        assert_eq!(surface.fabric_descriptor.as_deref(), Some(root));
     }
 
     fn synthetic_jar() -> Vec<u8> {
