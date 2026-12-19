@@ -4108,6 +4108,30 @@ fn register_default_mod_shims_with_state(
         });
     }
 
+    for owner in ["java/util/ArrayList", "java/util/List"] {
+        reg_ctx(loader, &state, &mut count, owner, "indexOf", "(Ljava/lang/Object;)I", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let needle = *args.get(1).ok_or_else(|| "indexOf missing argument".to_owned())?;
+            let len = lock(state).lists.get(&handle.0).ok_or_else(|| "indexOf on non-list".to_owned())?.len();
+            for index in 0..len {
+                // Release the lock before equals. It can re-enter the list and
+                // replace a later element, which the next comparison must see.
+                let item = lock(state).lists.get(&handle.0)
+                    .and_then(|list| list.get(index)).copied().unwrap_or(JValue::Null);
+                let matched = if is_null_value(needle) {
+                    is_null_value(item)
+                } else {
+                    let receiver = needle.as_ref().ok_or_else(|| "indexOf expected an object".to_owned())?;
+                    loader.invoke_equals(receiver, item, rt)?
+                };
+                if matched {
+                    return Ok(Some(JValue::I32(index as i32)));
+                }
+            }
+            Ok(Some(JValue::I32(-1)))
+        });
+    }
+
     // ---- java/util/Iterator + java/util/ListIterator ----
     for iter_owner in ["java/util/Iterator", "java/util/ListIterator"] {
         reg(loader, &state, &mut count, iter_owner, "hasNext", "()Z", |state, _, args| {

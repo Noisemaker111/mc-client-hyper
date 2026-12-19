@@ -2852,6 +2852,36 @@ impl ModClassLoader {
         }
     }
 
+    /// Dispatch a collection's equals callback. Resolve before executing so a
+    /// missing method *inside* an override cannot trigger a second comparison.
+    pub(crate) fn invoke_equals(
+        &mut self,
+        receiver: ObjHandle,
+        other: JValue,
+        rt: &mut McRuntime,
+    ) -> Result<bool, ClassLoadError> {
+        const DESC: &str = "(Ljava/lang/Object;)Z";
+        let concrete = self.concrete_class_of(receiver, rt)?;
+        self.ensure_hierarchy_loaded(&concrete);
+        let result = match self.resolve_virtual(&concrete, "equals", DESC) {
+            Ok(_) if !self.lambdas.contains_key(&receiver) => {
+                self.invoke_virtual(receiver, "equals", DESC, &[other], rt)?
+            }
+            // A lambda inherits Object.equals, never its functional method.
+            Ok(_) | Err(ClassLoadError::ClassNotFound(_) | ClassLoadError::MethodNotFound(_)) => {
+                let args = [JValue::Ref(receiver), other];
+                self.call_exact_shim(&concrete, "equals", DESC, &args, rt)
+                    .or_else(|| self.call_exact_shim("java/lang/Object", "equals", DESC, &args, rt))
+                    .ok_or_else(|| ClassLoadError::MethodNotFound(format!("{concrete}.equals{DESC}")))??
+            }
+            Err(err) => return Err(err),
+        };
+        match result {
+            Some(JValue::I32(value)) => Ok(value != 0),
+            _ => Err(invalid("equals did not return a boolean")),
+        }
+    }
+
     /// Invokes a virtual method on a heap object, dispatching to
     /// the concrete class's override.
     pub fn invoke_virtual(

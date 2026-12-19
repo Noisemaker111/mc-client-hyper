@@ -19,7 +19,7 @@ for (const run of runs) {
   const cases = await Bun.file(join(run, "calls.tsv")).bytes();
   assert.equal(new Bun.CryptoHasher("sha256").update(cases).digest("hex"), receipt.oracleSha256);
   const classes = join(run, "classes");
-  const files = readdirSync(classes).filter(name => /^(DispatchFixture|StateFixture|Isolated)(\$\w+)?\.class$/.test(name));
+  const files = readdirSync(classes).filter(name => /^(DispatchFixture|StateFixture|IndexOfFixture|Isolated)(\$\w+)?\.class$/.test(name));
   const temp = mkdtempSync(join(tmpdir(), "horizon-replay-"));
   try {
     function pack(name: string, entries: string[]) {
@@ -46,6 +46,7 @@ for (const run of runs) {
     replay("wrong-return", jar, /first mismatch/);
     replay("wrong-exception", jar, /first mismatch/);
     replay("wrong-trace", jar, /state mismatch/);
+    if (receipt.controls.includes("repeated comparison")) replay("repeated-comparison", jar, /state mismatch/);
     if (receipt.stockCalls) replay("wrong-receiver", jar, /state mismatch/);
     const incomplete = pack("missing", files.filter(name => name !== "StateFixture$Provider.class"));
     replay("missing-provider", incomplete, /(?:ClassNotFound|MethodNotFound).*StateFixture\$Provider/);
