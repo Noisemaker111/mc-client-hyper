@@ -50,6 +50,7 @@ for (const run of runs) {
     if (receipt.stockCalls) replay("wrong-receiver", jar, /state mismatch/);
     if (receipt.controls.includes("wrong stack")) replay("wrong-stack", jar, /first mismatch/);
     if (receipt.controls.includes("wrong key")) replay("wrong-key", jar, /first mismatch/);
+    if (receipt.controls.includes("repeated callback")) replay("repeated-callback", jar, /state mismatch/);
     if (receipt.controls.includes("wrong predicate")) replay("wrong-predicate", jar, /first mismatch/);
     const incomplete = pack("missing", files.filter(name => name !== "StateFixture$Provider.class"));
     replay("missing-provider", incomplete, /(?:ClassNotFound|MethodNotFound).*StateFixture\$Provider/);

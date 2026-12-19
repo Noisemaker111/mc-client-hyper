@@ -4200,7 +4200,24 @@ fn register_default_mod_shims_with_state(
         Ok(Some(JValue::I32(idx)))
     });
 
-    // ---- java/util/HashMap + java/util/Map ----
+    // Util.make invokes the supplied code exactly once. Keep exceptions and
+    // partial mutations visible, including those from a captured lambda.
+    reg_ctx(loader, &state, &mut count, "net/minecraft/Util", "make", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", |loader, _, rt, args| {
+        let [supplier] = args else { return Err("Util.make requires a supplier".to_owned().into()); };
+        let Some(handle) = supplier.as_ref().filter(|h| !h.is_null()) else {
+            return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+        };
+        loader.invoke_virtual(handle, "get", "()Ljava/lang/Object;", &[], rt)
+    });
+    reg_ctx(loader, &state, &mut count, "net/minecraft/Util", "make", "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;", |loader, _, rt, args| {
+        let [value, consumer] = args else { return Err("Util.make requires an object and consumer".to_owned().into()); };
+        if is_null_value(*consumer) {
+            return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+        }
+        invoke_consumer(loader, rt, *consumer, *value)?;
+        Ok(Some(*value))
+    });
+
     // ---- net/minecraft/resources/ResourceLocation ----
     reg_ctx(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |loader, state, rt, args| {
         let namespace = str_arg(rt, args, 0)?;
