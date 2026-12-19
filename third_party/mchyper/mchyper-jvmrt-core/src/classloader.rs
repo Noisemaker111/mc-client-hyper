@@ -299,7 +299,7 @@ const STEP_LIMIT: u64 = 2_000_000;
 /// Primitive-array `ClassId`s so JVM `instanceof [B` / `[S` / `[I` / `[J`
 /// (e.g. Guava `CompactHashing`, JDK `Arrays`) distinguish array element types.
 const CLASS_ARRAY_BOOL: ClassId = ClassId(801);
-const CLASS_ARRAY_BYTE: ClassId = ClassId(802);
+pub(crate) const CLASS_ARRAY_BYTE: ClassId = ClassId(802);
 const CLASS_ARRAY_CHAR: ClassId = ClassId(803);
 const CLASS_ARRAY_SHORT: ClassId = ClassId(804);
 const CLASS_ARRAY_INT: ClassId = ClassId(805);
@@ -562,6 +562,20 @@ pub const SHIM_CLASS_FIELD: ClassId = ClassId(1027);
 pub const SHIM_CLASS_DIRECTORY_PROVIDER: ClassId = ClassId(1029);
 /// Attributes from a directory lookup.
 pub const SHIM_CLASS_DIRECTORY_ATTRIBUTES: ClassId = ClassId(1030);
+/// JDK logger.
+pub const SHIM_CLASS_JAVA_LOGGER: ClassId = ClassId(1032);
+/// JDK logging level.
+pub const SHIM_CLASS_LOG_LEVEL: ClassId = ClassId(1033);
+/// Installed mod information.
+pub const SHIM_CLASS_MOD_INFO: ClassId = ClassId(1035);
+/// Installed artifact version.
+pub const SHIM_CLASS_ARTIFACT_VERSION: ClassId = ClassId(1036);
+/// Classpath resource java/util/Enumeration handle.
+pub const SHIM_CLASS_ENUMERATION: ClassId = ClassId(1041);
+/// Classpath resource java/net/URL handle.
+pub const SHIM_CLASS_RESOURCE_URL: ClassId = ClassId(1042);
+/// Application and platform class loader handles.
+pub const SHIM_CLASS_CLASS_LOADER: ClassId = ClassId(1040);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -1637,6 +1651,9 @@ pub extern "C" fn live_invoke_method(
 /// shims, and initialization state.
 #[derive(Default)]
 pub struct ModClassLoader {
+    pub(crate) mod_versions: BTreeMap<String, String>,
+    ambiguous_mod_ids: BTreeSet<String>,
+    pub(crate) mod_containers: BTreeMap<String, ObjHandle>,
     classes: BTreeMap<String, LoadedClass>,
     /// Direct loaded subclasses per superclass name (`super -> [sub...]`)
     /// so defining a class refreshes only itself and its loaded
@@ -1738,6 +1755,41 @@ impl ModClassLoader {
 
     pub(crate) fn java_home(&self) -> Option<&std::path::Path> {
         self.platform_index.as_ref()?.java_home()
+    }
+
+    /// Install descriptor identities before invoking any constructors. An
+    /// unresolved version still means the mod is present, but cannot supply
+    /// a version. Multiple providers of one ID have no unambiguous identity.
+    pub fn install_mod_versions(&mut self, versions: impl IntoIterator<Item = (String, String)>) {
+        for (id, version) in versions {
+            if self.ambiguous_mod_ids.contains(&id) {
+                continue;
+            }
+            if self.mod_versions.remove(&id).is_some() {
+                self.ambiguous_mod_ids.insert(id);
+            } else {
+                self.mod_versions.insert(id, version);
+            }
+        }
+    }
+
+    /// Allocate a stable constructor receiver even if a lookup by another
+    /// mod predated this constructor or its first access is deferred.
+    pub fn mod_container_for(&mut self, id: &str, rt: &mut McRuntime) -> ObjHandle {
+        *self.mod_containers.entry(id.to_owned()).or_insert_with(|| {
+            rt.heap.alloc_instance(SHIM_CLASS_MOD_CONTAINER, 0)
+        })
+    }
+
+    pub(crate) fn resource_indices(&self) -> impl Iterator<Item = &Arc<PlatformClassIndex>> {
+        self.application_index.iter().chain(self.platform_index.iter())
+    }
+
+    pub(crate) fn jdk_module(&self, class: &str) -> Option<&str> {
+        if self.application_index.as_ref().is_some_and(|index| index.contains(class)) {
+            return None;
+        }
+        self.platform_index.as_ref()?.module_for(class)
     }
 
     /// Opt in to observing suppressed platform failures without changing dispatch.
@@ -2075,6 +2127,13 @@ impl ModClassLoader {
             SHIM_CLASS_FIELD => "java/lang/reflect/Field",
             SHIM_CLASS_DIRECTORY_PROVIDER => "java/nio/file/spi/FileSystemProvider",
             SHIM_CLASS_DIRECTORY_ATTRIBUTES => "java/nio/file/attribute/BasicFileAttributes",
+            SHIM_CLASS_JAVA_LOGGER => "java/util/logging/Logger",
+            SHIM_CLASS_LOG_LEVEL => "java/util/logging/Level",
+            SHIM_CLASS_MOD_INFO => "net/neoforged/fml/loading/moddiscovery/ModInfo",
+            SHIM_CLASS_ARTIFACT_VERSION => "org/apache/maven/artifact/versioning/DefaultArtifactVersion",
+            SHIM_CLASS_ENUMERATION => "java/util/Enumeration",
+            SHIM_CLASS_RESOURCE_URL => "java/net/URL",
+            SHIM_CLASS_CLASS_LOADER => "java/lang/ClassLoader",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
@@ -3249,6 +3308,12 @@ impl ModClassLoader {
             {
                 continue;
             }
+            if (candidate == "java/util/Enumeration" && class_id != Some(SHIM_CLASS_ENUMERATION))
+                || (candidate == "java/net/URL" && class_id != Some(SHIM_CLASS_RESOURCE_URL))
+                || (candidate == "java/lang/ClassLoader" && class_id != Some(SHIM_CLASS_CLASS_LOADER))
+            {
+                continue;
+            }
             if candidate == "java/util/stream/Stream" && class_id != Some(SHIM_CLASS_STREAM) {
                 continue;
             }
@@ -3712,6 +3777,13 @@ impl ModClassLoader {
             SHIM_CLASS_FIELD => &["java/lang/reflect/Field", "java/lang/reflect/AccessibleObject", "java/lang/reflect/Member", "java/lang/reflect/AnnotatedElement"],
             SHIM_CLASS_DIRECTORY_PROVIDER => &["java/nio/file/spi/FileSystemProvider"],
             SHIM_CLASS_DIRECTORY_ATTRIBUTES => &["java/nio/file/attribute/BasicFileAttributes"],
+            SHIM_CLASS_JAVA_LOGGER => &["java/util/logging/Logger"],
+            SHIM_CLASS_LOG_LEVEL => &["java/util/logging/Level", "java/io/Serializable"],
+            SHIM_CLASS_MOD_INFO => &["net/neoforged/fml/loading/moddiscovery/ModInfo", "net/neoforged/neoforgespi/language/IModInfo"],
+            SHIM_CLASS_ARTIFACT_VERSION => &["org/apache/maven/artifact/versioning/DefaultArtifactVersion", "org/apache/maven/artifact/versioning/ArtifactVersion"],
+            SHIM_CLASS_ENUMERATION => &["java/util/Enumeration"],
+            SHIM_CLASS_RESOURCE_URL => &["java/net/URL"],
+            SHIM_CLASS_CLASS_LOADER => &["java/lang/ClassLoader"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[
@@ -4135,6 +4207,19 @@ impl ModClassLoader {
         frame_class: Option<&str>,
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
+        // JDK 21's caller-sensitive overload takes its defining loader
+        // from the invoking frame, including when the target is absent.
+        if kind == InvokeKind::Static && owner == "java/lang/Class" && name == "forName"
+            && descriptor == "(Ljava/lang/String;)Ljava/lang/Class;"
+            && let (Some(caller), [text]) = (frame_class, args.as_slice())
+        {
+            let mirror = self.class_object_for_name(caller, rt);
+            if let Some(result) = self.call_exact_shim(owner, name,
+                "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Class;", &[*text, mirror], rt)
+            {
+                return result;
+            }
+        }
         if name == "<init>" && owner == "java/lang/Object" {
             return Ok(None);
         }

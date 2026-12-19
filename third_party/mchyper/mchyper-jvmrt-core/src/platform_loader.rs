@@ -158,11 +158,22 @@ pub struct PlatformClassIndex {
     pub(crate) installed: HashMap<String, Vec<String>>,
     pub(crate) invalid_module: bool,
     entries: HashMap<String, ClassByteSource>,
+    resources: Vec<(Box<str>, ClassByteSource)>,
     services: HashMap<String, Vec<ClassByteSource>>,
     jar_paths: Vec<PathBuf>,
 }
 
 impl PlatformClassIndex {
+    /// Only entries from the selected JDK modules belong to the boot or
+    /// platform loader. The supporting library index also contains mod jars.
+    pub(crate) fn module_for(&self, class: &str) -> Option<&str> {
+        let ClassByteSource::JarEntry { jar_path_idx, .. } = self.entries.get(class)? else {
+            return None;
+        };
+        let file = self.jar_paths.get(*jar_path_idx)?;
+        file.file_name()?.to_str()?.strip_suffix(".jmod")
+    }
+
     /// The JDK supplying platform classes takes precedence over a different
     /// Java installation used to build or inspect the pack.
     pub(crate) fn java_home(&self) -> Option<&Path> {
@@ -195,6 +206,18 @@ impl PlatformClassIndex {
     /// Index an already resolved, ordered classpath. A session must never
     /// discover extra archives by walking the parents of selected jars.
     pub fn from_jars(jar_paths: Vec<PathBuf>) -> Self {
+        Self::from_jars_with_resources(jar_paths, &[], 0, |_, _| {})
+    }
+
+    /// Read selected root resources while scanning the classpath. Deliver
+    /// each archive separately in classpath order. Nested jars never supply
+    /// root metadata. Bound compressed and expanded sizes before allocating.
+    pub fn from_jars_with_resources(
+        jar_paths: Vec<PathBuf>,
+        names: &[&str],
+        limit: usize,
+        mut visit: impl FnMut(&Path, &[(String, Vec<u8>)]),
+    ) -> Self {
         let mut index = Self {
             entries: HashMap::new(),
             services: HashMap::new(),
@@ -222,7 +245,7 @@ impl PlatformClassIndex {
                         let mut chunk_entries = Vec::with_capacity(chunk.len());
                         for (offset, path) in chunk.iter().enumerate() {
                             let jar_idx = start + offset;
-                            chunk_entries.push((jar_idx, scan_jar(path, jar_idx)));
+                            chunk_entries.push((jar_idx, scan_jar(path, jar_idx, names, limit)));
                         }
                         chunk_entries
                     }));
@@ -243,6 +266,7 @@ impl PlatformClassIndex {
             let Some(scanned) = scanned else {
                 continue;
             };
+            visit(&index.jar_paths[jar_idx], &scanned.resources);
             if let Some(source) = scanned.module_info {
                 if let Some(module) = index.read_source(source)
                     .and_then(|bytes| crate::classloader::parse_jvm_class(&bytes).ok())
@@ -270,6 +294,9 @@ impl PlatformClassIndex {
         index
             .entries
             .reserve(direct_total + nested_jobs.len().saturating_mul(256));
+        for jar in scanned_by_jar.iter_mut().flatten() {
+            index.resources.append(&mut jar.resource_names);
+        }
         let mut collected: Vec<(usize, Vec<(String, ClassByteSource)>)> = Vec::new();
         if nested_jobs.is_empty() {
             for scanned in scanned_by_jar.into_iter().flatten() {
@@ -290,6 +317,7 @@ impl PlatformClassIndex {
             let PlatformClassIndex {
                 entries,
                 services,
+                resources,
                 jar_paths,
                 ..
             } = &mut index;
@@ -303,6 +331,7 @@ impl PlatformClassIndex {
                     handles.push(scope.spawn(move || {
                         let mut local = Vec::new();
                         let mut local_services = Vec::new();
+                        let mut local_resources = Vec::new();
                         loop {
                             let job_idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(job) = jobs.get(job_idx) else {
@@ -321,6 +350,7 @@ impl PlatformClassIndex {
                                     job.inner_entry_loc,
                                     &mut nested_entries,
                                     &mut nested_services,
+                                    &mut local_resources,
                                 );
                             }
                             local.push((job_idx, nested_entries));
@@ -328,7 +358,7 @@ impl PlatformClassIndex {
                                 local_services.push((job_idx, nested_services));
                             }
                         }
-                        (local, local_services)
+                        (local, local_services, local_resources)
                     }));
                 }
                 // Merge direct archive entries while nested jars inflate
@@ -342,7 +372,8 @@ impl PlatformClassIndex {
                     }
                 }
                 for handle in handles {
-                    if let Ok((local, local_services)) = handle.join() {
+                    if let Ok((local, local_services, local_resources)) = handle.join() {
+                        resources.extend(local_resources);
                         collected.extend(local);
                         collected_services.extend(local_services);
                     }
@@ -374,10 +405,23 @@ impl PlatformClassIndex {
                 }
             }
         }
+        index.resources.sort_unstable_by(|(a, first), (b, second)| {
+            a.cmp(b).then_with(|| resource_order(first).cmp(&resource_order(second)))
+        });
         index
     }
 
-    fn read_source(&self, source: ClassByteSource) -> Option<Vec<u8>> {
+    /// Classpath resources can occur in multiple archives. A lookup must
+    /// preserve the same root-before-nested order as class resolution.
+    pub(crate) fn resources_named(&self, name: &str) -> impl Iterator<Item = (&Path, ClassByteSource)> {
+        let start = self.resources.partition_point(|(key, _)| key.as_ref() < name);
+        let end = self.resources.partition_point(|(key, _)| key.as_ref() <= name);
+        self.resources[start..end].iter().map(|(_, source)| {
+            (self.jar_paths[source_precedence(source).0].as_path(), *source)
+        })
+    }
+
+    pub(crate) fn read_source(&self, source: ClassByteSource) -> Option<Vec<u8>> {
         match source {
             ClassByteSource::JarEntry {
                 jar_path_idx,
@@ -455,6 +499,15 @@ impl PlatformClassIndex {
     pub fn jar_count(&self) -> usize {
         self.jar_paths.len()
     }
+}
+
+fn resource_order(source: &ClassByteSource) -> (usize, u8, u64) {
+    let (jar, nested) = source_precedence(source);
+    let offset = match source {
+        ClassByteSource::JarEntry { entry_loc, .. } => entry_loc.local_header_offset,
+        ClassByteSource::NestedJarEntry { inner_entry_loc, .. } => inner_entry_loc.local_header_offset,
+    };
+    (jar, nested, offset)
 }
 
 fn source_precedence(source: &ClassByteSource) -> (usize, u8) {
@@ -560,6 +613,7 @@ fn parse_central_directory(
     mut emit_class: impl FnMut(String, JarEntryLoc),
     mut emit_nested_jar: impl FnMut(JarEntryLoc),
     mut emit_service: impl FnMut(String, JarEntryLoc),
+    mut emit_resource: impl FnMut(&[u8], JarEntryLoc),
 ) {
     let mut cursor = 0_usize;
     for _ in 0..count {
@@ -612,6 +666,11 @@ fn parse_central_directory(
             uncompressed_size,
             compression_method: method,
         };
+        if !is_jmod {
+            emit_resource(name_bytes, loc);
+        } else if let Some(resource) = name_bytes.strip_prefix(b"classes/") {
+            emit_resource(resource, loc);
+        }
         if is_nested_jar_entry(name_bytes) {
             emit_nested_jar(loc);
             continue;
@@ -667,6 +726,7 @@ fn scan_nested_jar_bytes(
     inner_entry_loc: JarEntryLoc,
     out: &mut Vec<(String, ClassByteSource)>,
     out_services: &mut Vec<(String, ClassByteSource)>,
+    resources: &mut Vec<(Box<str>, ClassByteSource)>,
 ) {
     if bytes.len() < 22 {
         return;
@@ -729,11 +789,20 @@ fn scan_nested_jar_bytes(
                 },
             ));
         },
+        |name, class_entry_loc| {
+            if let Ok(name) = std::str::from_utf8(name) {
+                resources.push((name.into(), ClassByteSource::NestedJarEntry {
+                    outer_jar_idx: jar_idx, inner_entry_loc, class_entry_loc,
+                }));
+            }
+        },
     );
 }
 
 #[derive(Default)]
 struct ScannedJar {
+    resource_names: Vec<(Box<str>, ClassByteSource)>,
+    resources: Vec<(String, Vec<u8>)>,
     module_info: Option<ClassByteSource>,
     entries: Vec<(String, ClassByteSource)>,
     services: Vec<(String, ClassByteSource)>,
@@ -745,7 +814,7 @@ struct NestedJarJob {
     inner_entry_loc: JarEntryLoc,
 }
 
-fn scan_jar(path: &Path, jar_idx: usize) -> ScannedJar {
+fn scan_jar(path: &Path, jar_idx: usize, names: &[&str], limit: usize) -> ScannedJar {
     let Ok(mut file) = File::open(path) else {
         return ScannedJar::default();
     };
@@ -840,6 +909,28 @@ fn scan_jar(path: &Path, jar_idx: usize) -> ScannedJar {
                     entry_loc,
                 },
             ));
+        },
+        |bytes, mut loc| {
+            loc.local_header_offset = loc.local_header_offset.saturating_add(zip_base);
+            if let Ok(name) = std::str::from_utf8(bytes) {
+                scanned.resource_names.push((name.into(), ClassByteSource::JarEntry {
+                    jar_path_idx: jar_idx, entry_loc: loc,
+                }));
+            }
+            if names.is_empty() || bytes.ends_with(b".class") {
+                return;
+            }
+            if let Some(name) = names.iter().find(|n| bytes.eq_ignore_ascii_case(n.as_bytes())) {
+                // One second occurrence is enough to mark a duplicate.
+                if scanned.resources.iter().filter(|(n, _)| n == *name).count() >= 2 {
+                    return;
+                }
+                if loc.uncompressed_size as usize <= limit && loc.compressed_size as usize <= limit
+                    && let Some(data) = read_entry_from_file(&mut file, loc)
+                {
+                    scanned.resources.push((name.to_string(), data));
+                }
+            }
         },
     );
     scanned

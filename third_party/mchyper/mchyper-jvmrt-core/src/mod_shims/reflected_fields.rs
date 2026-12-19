@@ -30,7 +30,7 @@ pub(crate) fn field_type(desc: &str) -> Result<(&str, Option<&str>), ClassLoadEr
     Ok((ty, component.starts_with('L').then_some(name)))
 }
 
-fn exception(
+pub(super) fn exception(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
     rt: &mut McRuntime,
@@ -49,7 +49,7 @@ fn exception(
     loader.thrown(object, rt)
 }
 
-fn declared(
+pub(super) fn declared(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
     rt: &mut McRuntime,
@@ -107,7 +107,7 @@ const NAME: usize = 1;
 const TYPE: usize = 2;
 const MODIFIERS: usize = 3;
 
-fn mirror(
+pub(super) fn mirror(
     state: &Arc<Mutex<ShimState>>,
     rt: &mut McRuntime,
     owner: ObjHandle,

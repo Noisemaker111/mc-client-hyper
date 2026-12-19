@@ -14,7 +14,7 @@ fn primitive(loader: &mut ModClassLoader, name: &str) -> bool {
     }
 }
 
-fn array_descriptor(name: &str) -> bool {
+pub(super) fn array_descriptor(name: &str) -> bool {
     let element = name.trim_start_matches('[');
     (1..=255).contains(&(name.len() - element.len()))
         && (matches!(element, "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D")
@@ -44,14 +44,51 @@ fn initialize(
     Ok(())
 }
 
+// Unsafe and Class.forName must share failures. A second request must
+// not repeat writes made before a throwing initializer.
+pub(super) fn initialize_once(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    name: String,
+) -> Result<(), ClassLoadError> {
+    let previous = lock(state).initialization_failures.get(&name).cloned();
+    if let Some(previous) = previous {
+        return Err(match previous {
+            ClassLoadError::JavaException { .. } => {
+                loader.implicit_exception("java/lang/NoClassDefFoundError", rt)
+            }
+            other => other,
+        });
+    }
+    if !loader.ensure_class_loaded(&name) {
+        return Err(ClassLoadError::ClassNotFound(name));
+    }
+    let Err(error) = initialize(loader, &name, rt) else {
+        return Ok(());
+    };
+    lock(state)
+        .initialization_failures
+        .insert(name, error.clone());
+    // JVMS 5.5: propagate Error unchanged and retain the original
+    // throwable as the cause when wrapping a non-Error exception.
+    if let ClassLoadError::JavaException { class, object, .. } = &error
+        && !class_name_is_assignable(loader, class, "java/lang/Error")
+    {
+        let wrapper = loader.implicit_exception("java/lang/ExceptionInInitializerError", rt);
+        if let ClassLoadError::JavaException { object: handle, .. } = &wrapper {
+            set_object_prop(&mut lock(state), *handle, "cause", JValue::Ref(*object));
+        }
+        return Err(wrapper);
+    }
+    Err(error)
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
     count: &mut usize,
 ) {
-    // The loader remembers successes, but a failed <clinit> must not be entered
-    // again by a second native call. Never hold this lock across Java code.
-    let failures = Mutex::new(HashMap::<String, ClassLoadError>::new());
     reg_ctx(
         loader,
         state,
@@ -86,34 +123,8 @@ pub(super) fn register(
             if array_descriptor(&name) || primitive(loader, &name) {
                 return Ok(None);
             }
-            if let Some(previous) = failures.lock().unwrap().get(&name).cloned() {
-                return Err(match previous {
-                    ClassLoadError::JavaException { .. } => {
-                        loader.implicit_exception("java/lang/NoClassDefFoundError", rt)
-                    }
-                    other => other,
-                });
-            }
-            if !loader.ensure_class_loaded(&name) {
-                return Err(ClassLoadError::ClassNotFound(name));
-            }
-            let Err(error) = initialize(loader, &name, rt) else {
-                return Ok(None);
-            };
-            failures.lock().unwrap().insert(name, error.clone());
-            // JVMS 5.5: propagate Error unchanged and retain the original
-            // throwable as the cause when wrapping a non-Error exception.
-            if let ClassLoadError::JavaException { class, object, .. } = &error
-                && !class_name_is_assignable(loader, class, "java/lang/Error")
-            {
-                let wrapper =
-                    loader.implicit_exception("java/lang/ExceptionInInitializerError", rt);
-                if let ClassLoadError::JavaException { object: handle, .. } = &wrapper {
-                    set_object_prop(&mut lock(state), *handle, "cause", JValue::Ref(*object));
-                }
-                return Err(wrapper);
-            }
-            Err(error)
+            initialize_once(loader, state, rt, name)?;
+            Ok(None)
         },
     );
 }

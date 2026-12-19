@@ -9,12 +9,16 @@
 
 mod block_properties;
 mod class_initialization;
+mod class_loading;
 mod data_component_type;
 mod directories;
+mod java_logging;
 mod location_methods;
+mod mod_metadata;
 mod path_operations;
 mod payload_type;
 mod platform_properties;
+mod public_fields;
 mod reflected_factory;
 pub(crate) mod reflected_fields;
 mod registry_set_builder;
@@ -137,9 +141,13 @@ struct ShimState {
     default_file_system: Option<ObjHandle>,
     directories: directories::Directories,
     system_properties: Option<ObjHandle>,
+    boot_properties: Option<ObjHandle>,
     distributions: [Option<ObjHandle>; 2],
     methods: HashMap<i32, reflected_factory::Method>,
     services: service_loader::Services,
+    class_loaders: class_loading::Loaders,
+    initialization_failures: HashMap<String, ClassLoadError>,
+    logging: java_logging::Logging,
 }
 
 #[derive(Clone)]
@@ -852,6 +860,10 @@ fn block_pos_hash(x: i32, y: i32, z: i32) -> i32 {
     hash.wrapping_mul(31).wrapping_add(z)
 }
 
+fn string_key(text: &str) -> String {
+    format!("s:{text}")
+}
+
 fn key_of(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
     match value {
         JValue::Null => "n:".to_owned(),
@@ -860,7 +872,7 @@ fn key_of(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
         JValue::F64(float_value) => format!("f:{}", float_value.to_bits()),
         JValue::Ref(handle) => {
             if let Some(text) = heap_string(rt, value) {
-                return format!("s:{text}");
+                return string_key(&text);
             }
             if let Some(inner) = state.boxed.get(&handle.0) {
                 return key_of(rt, state, *inner);
@@ -950,9 +962,14 @@ fn system_properties(loader: &ModClassLoader, st: &mut ShimState, rt: &mut McRun
     }
     let mut values = HashMap::new();
     for (key, value) in platform_properties::snapshot(loader.java_home())? {
-        values.insert(format!("str:{key}"), JValue::Ref(rt.heap.alloc_string(value)));
+        values.insert(string_key(key), JValue::Ref(rt.heap.alloc_string(value)));
     }
     let handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+    // The JDK keeps a private startup copy even when code changes System
+    // properties before the first lazy VM access.
+    let saved = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+    st.maps.insert(saved.0, values.clone());
+    st.boot_properties = Some(saved);
     st.maps.insert(handle.0, values);
     st.system_properties = Some(handle);
     Ok(handle)
@@ -3545,7 +3562,7 @@ fn register_component_key(
             return format!("prop:{name}");
         }
         if let Some(text) = heap_string(rt, component) {
-            return format!("s:{text}");
+            return string_key(&text);
         }
         if let Some(fallback) = fallback {
             return format!("{fallback}:{}", handle.0);
@@ -4361,9 +4378,12 @@ fn register_default_mod_shims_with_state(
     // ---- net/minecraft/resources/ResourceLocation ----
     block_properties::register(loader, &state, &mut count);
     class_initialization::register(loader, &state, &mut count);
+    class_loading::register(loader, &state, &mut count);
     data_component_type::register(loader, &state, &mut count);
+    java_logging::register(loader, &state, &mut count);
     location_methods::register(loader, &state, &mut count);
     payload_type::register(loader, &state, &mut count);
+    public_fields::register(loader, &state, &mut count);
     reflected_factory::register(loader, &state, &mut count);
     reflected_fields::register(loader, &state, &mut count);
     registry_set_builder::register(loader, &state, &mut count);
@@ -8194,6 +8214,32 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/Double", "longBitsToDouble", "(J)D", |_, _, args| {
         Ok(Some(JValue::F64(f64::from_bits(i64_arg(args, 0)? as u64))))
     });
+    // This runtime enters through mod code without System.initPhase1. At
+    // the VM's native bootstrap boundary publish its private property map
+    // for the original VM.getSavedProperty/getSavedProperties bytecode.
+    reg_ctx(loader, &state, &mut count, "jdk/internal/misc/VM", "initialize", "()V", |loader, state, rt, _| {
+        let mut st = lock(state);
+        system_properties(loader, &mut st, rt)?;
+        let saved = st.boot_properties.ok_or_else(|| "missing VM startup properties".to_owned())?;
+        loader.set_static("jdk/internal/misc/VM", "savedProps", JValue::Ref(saved));
+        Ok(None)
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/System", "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |loader, state, rt, args| {
+        if is_null_value(args[0]) {
+            return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+        }
+        let key = str_arg(rt, args, 0)?;
+        if key.is_empty() {
+            return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
+        }
+        if is_null_value(args[1]) {
+            return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+        }
+        let mut st = lock(state);
+        let handle = system_properties(loader, &mut st, rt)?;
+        let map = st.maps.get_mut(&handle.0).ok_or_else(|| "missing System properties".to_owned())?;
+        Ok(Some(map.insert(string_key(&key), args[1]).unwrap_or(JValue::Null)))
+    });
     reg_ctx(loader, &state, &mut count, "java/lang/System", "getProperties", "()Ljava/util/Properties;", |loader, state, rt, _| {
         Ok(Some(JValue::Ref(system_properties(loader, &mut lock(state), rt)?)))
     });
@@ -8211,21 +8257,21 @@ fn register_default_mod_shims_with_state(
             }
             let mut st = lock(state);
             let handle = system_properties(loader, &mut st, rt)?;
-            let value = st.maps[&handle.0].get(&format!("str:{key}")).copied();
+            let value = st.maps[&handle.0].get(&string_key(&key)).copied();
             Ok(Some(value.or_else(|| args.get(1).copied()).unwrap_or(JValue::Null)))
         });
     }
     reg(loader, &state, &mut count, "java/util/Properties", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = heap_string(rt, args.get(1).copied().unwrap_or(JValue::Null)).unwrap_or_default();
-        let val = lock(state).maps.get(&handle.0).and_then(|m| m.get(&format!("str:{key}")).copied());
+        let val = lock(state).maps.get(&handle.0).and_then(|m| m.get(&string_key(&key)).copied());
         Ok(Some(val.unwrap_or(JValue::Null)))
     });
     reg(loader, &state, &mut count, "java/util/Properties", "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = heap_string(rt, args.get(1).copied().unwrap_or(JValue::Null)).unwrap_or_default();
         let default = args.get(2).copied().unwrap_or(JValue::Null);
-        let val = lock(state).maps.get(&handle.0).and_then(|m| m.get(&format!("str:{key}")).copied());
+        let val = lock(state).maps.get(&handle.0).and_then(|m| m.get(&string_key(&key)).copied());
         Ok(Some(val.unwrap_or(default)))
     });
     reg(loader, &state, &mut count, "java/lang/Runtime", "availableProcessors", "()I", |_, _, _| {
@@ -8260,9 +8306,6 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/Thread", "getName", "()Ljava/lang/String;", |_, rt, _| {
         Ok(Some(JValue::Ref(rt.heap.alloc_string("main"))))
     });
-    reg(loader, &state, &mut count, "java/lang/Thread", "getContextClassLoader", "()Ljava/lang/ClassLoader;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0))))
-    });
     for desc in [
         "(I)Ljava/lang/Class;",
         "(Ljava/lang/String;)Ljava/lang/Class;",
@@ -8273,9 +8316,6 @@ fn register_default_mod_shims_with_state(
             Ok(Some(loader.class_object_for_name("java/lang/Object", rt)))
         });
     }
-    reg(loader, &state, &mut count, "org/apache/logging/log4j/util/StackLocatorUtil", "getCallerClassLoader", "(I)Ljava/lang/ClassLoader;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0))))
-    });
     for desc in [
         "(Z)Lorg/apache/logging/log4j/spi/LoggerContext;",
         "(Ljava/lang/ClassLoader;Z)Lorg/apache/logging/log4j/spi/LoggerContext;",
@@ -8294,16 +8334,6 @@ fn register_default_mod_shims_with_state(
             Ok(None)
         });
     }
-    reg_ctx(loader, &state, &mut count, "java/lang/Class", "forName0", "(Ljava/lang/String;ZLjava/lang/ClassLoader;Ljava/lang/Class;)Ljava/lang/Class;", |loader, _, rt, args| {
-        let name = str_arg(rt, args, 0)?;
-        let internal = name.replace('.', "/");
-        let _ = loader.ensure_class_loaded(&internal);
-        let initialize = args.get(1).and_then(|v| v.as_i32()).unwrap_or(0) != 0;
-        if initialize {
-            let _ = loader.ensure_initialized(&internal, rt);
-        }
-        Ok(Some(loader.class_object_for_name(&internal, rt)))
-    });
     service_loader::register(loader, &state, &mut count);
     reg(loader, &state, &mut count, "java/nio/file/Path", "getFileSystem", "()Ljava/nio/file/FileSystem;", |state, rt, _| {
         let mut st = lock(state);
@@ -8520,22 +8550,6 @@ fn register_default_mod_shims_with_state(
             st.mod_list = Some(JValue::Ref(handle));
         }
         Ok(Some(st.mod_list.unwrap_or(JValue::Null)))
-    });
-    reg(loader, &state, &mut count, "net/neoforged/fml/ModList", "isLoaded", "(Ljava/lang/String;)Z", |_, rt, args| {
-        let _ = args;
-        let _ = rt;
-        Ok(Some(JValue::I32(1)))
-    });
-    reg(loader, &state, &mut count, "net/neoforged/fml/ModList", "getModContainerById", "(Ljava/lang/String;)Ljava/util/Optional;", |state, rt, args| {
-        let mod_id = str_arg(rt, args, 1).unwrap_or_else(|_| "mod".to_owned());
-        let container = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_MOD_CONTAINER, 0);
-        let id_str = rt.heap.alloc_string(mod_id);
-        let mut st = lock(state);
-        st.object_props
-            .entry(container.0)
-            .or_default()
-            .insert("mod_id".to_owned(), JValue::Ref(id_str));
-        Ok(Some(alloc_optional(rt, &mut st, Some(JValue::Ref(container)))))
     });
     reg(loader, &state, &mut count, "net/neoforged/fml/ModList", "getAllScanData", "()Ljava/util/List;", |state, rt, _| {
         let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
@@ -9065,6 +9079,7 @@ fn register_default_mod_shims_with_state(
 
     register_pack4_shims(loader, &state, &mut count);
     register_wave2_shims(loader, &state, &mut count);
+    mod_metadata::register(loader, &state, &mut count);
 
     (count, state)
 }
@@ -12447,40 +12462,6 @@ fn register_pack4_shims(
         st.object_props.entry(0).or_default().insert("mod_loading_context".to_owned(), JValue::Ref(handle));
         st.object_props.entry(handle.0).or_default();
         Ok(Some(JValue::Ref(handle)))
-    });
-    reg(loader, state, count, "net/neoforged/fml/ModLoadingContext", "getActiveContainer", "()Lnet/neoforged/fml/ModContainer;", |state, rt, _| {
-        let mut st = lock(state);
-        if let Some(existing) = st.object_props.get(&0).and_then(|p| p.get("active_container")).copied() {
-            return Ok(Some(existing));
-        }
-        let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_MOD_CONTAINER, 0);
-        st.event_bus_listeners.entry(handle.0).or_default();
-        st.object_props.entry(0).or_default().insert("active_container".to_owned(), JValue::Ref(handle));
-        st.object_props.entry(handle.0).or_default();
-        Ok(Some(JValue::Ref(handle)))
-    });
-    reg(loader, state, count, "net/neoforged/fml/ModLoadingContext", "getActiveNamespace", "()Ljava/lang/String;", |state, rt, _| {
-        if let Some(id) = rt.active_mod_id.clone() {
-            return Ok(Some(JValue::Ref(rt.heap.alloc_string(id))));
-        }
-        let id = lock(state)
-            .object_props
-            .get(&0)
-            .and_then(|p| p.get("active_container"))
-            .and_then(|v| v.as_ref())
-            .and_then(|h| object_prop_get(&lock(state), h, "mod_id").as_ref())
-            .and_then(|h| heap_string(rt, JValue::Ref(h)))
-            .unwrap_or_else(|| "mod".to_owned());
-        Ok(Some(JValue::Ref(rt.heap.alloc_string(id))))
-    });
-    reg(loader, state, count, "net/neoforged/fml/ModContainer", "getModId", "()Ljava/lang/String;", |state, rt, args| {
-        let handle = recv_handle(args)?;
-        let id = object_prop_get(&lock(state), handle, "mod_id")
-            .as_ref()
-            .and_then(|h| heap_string(rt, JValue::Ref(h)))
-            .or_else(|| rt.active_mod_id.clone())
-            .unwrap_or_else(|| "mod".to_owned());
-        Ok(Some(JValue::Ref(rt.heap.alloc_string(id))))
     });
     let dist = "net/neoforged/api/distmarker/Dist";
     for (owner, field, ordinal) in [

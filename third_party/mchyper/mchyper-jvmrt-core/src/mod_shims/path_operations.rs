@@ -222,7 +222,7 @@ fn working_directory(st: &ShimState, rt: &McRuntime) -> Result<String, String> {
         return st
             .maps
             .get(&props.0)
-            .and_then(|m| m.get("str:user.dir"))
+            .and_then(|m| m.get(&string_key("user.dir")))
             .and_then(|v| heap_string(rt, *v))
             .ok_or_else(|| "missing user.dir".to_owned());
     }
@@ -500,7 +500,7 @@ mod tests {
         let props = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
         st.system_properties = Some(props);
         st.maps.entry(props.0).or_default().insert(
-            "str:user.dir".to_owned(),
+            string_key("user.dir"),
             JValue::Ref(rt.heap.alloc_string(dir)),
         );
         assert_eq!(working_directory(&st, &rt).unwrap(), dir);
