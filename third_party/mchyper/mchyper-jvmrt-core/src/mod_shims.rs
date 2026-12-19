@@ -79,6 +79,7 @@ struct ShimState {
     deferred_registers: HashMap<i32, DeferredRegisterData>,
     deferred_holders: HashMap<i32, DeferredHolderData>,
     resource_keys: HashMap<i32, ResourceKeyData>,
+    interned_keys: HashMap<ResourceKeyData, ObjHandle>,
     registries: HashMap<i32, RegistryData>,
     item_handlers: HashMap<i32, Vec<JValue>>,
     block_states: HashMap<i32, BlockStateData>,
@@ -151,7 +152,7 @@ struct DeferredHolderData {
     bound: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ResourceKeyData {
     registry: String,
     namespace: String,
@@ -2937,15 +2938,13 @@ fn alloc_resource_key(
     namespace: String,
     path: String,
 ) -> JValue {
+    let key = ResourceKeyData { registry, namespace, path };
+    if let Some(&handle) = state.interned_keys.get(&key) {
+        return JValue::Ref(handle);
+    }
     let handle = rt.heap.alloc_instance(SHIM_CLASS_RESOURCE_KEY, 0);
-    state.resource_keys.insert(
-        handle.0,
-        ResourceKeyData {
-            registry,
-            namespace,
-            path,
-        },
-    );
+    state.interned_keys.insert(key.clone(), handle);
+    state.resource_keys.insert(handle.0, key);
     JValue::Ref(handle)
 }
 
@@ -6207,13 +6206,14 @@ fn register_default_mod_shims_with_state(
         let location = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "createRegistryKey location missing".to_owned())?;
         let mut st = lock(state);
         let (namespace, path) = st.locations.get(&location.0).cloned().ok_or_else(|| "createRegistryKey on non-ResourceLocation".to_owned())?;
-        Ok(Some(alloc_resource_key(rt, &mut st, format!("{namespace}:{path}"), namespace, path)))
+        Ok(Some(alloc_resource_key(rt, &mut st, "minecraft:root".to_owned(), namespace, path)))
     });
     reg(loader, &state, &mut count, "net/minecraft/resources/ResourceKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
         let registry_key = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "ResourceKey.create registry key missing".to_owned())?;
         let location = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "ResourceKey.create location missing".to_owned())?;
         let mut st = lock(state);
-        let registry = st.resource_keys.get(&registry_key.0).map(|key| format!("{}:{}", key.namespace, key.path)).unwrap_or_default();
+        let registry = st.resource_keys.get(&registry_key.0).map(|key| format!("{}:{}", key.namespace, key.path))
+            .ok_or_else(|| "ResourceKey.create on non-ResourceKey".to_owned())?;
         let (namespace, path) = st.locations.get(&location.0).cloned().ok_or_else(|| "ResourceKey.create location not ResourceLocation".to_owned())?;
         Ok(Some(alloc_resource_key(rt, &mut st, registry, namespace, path)))
     });
@@ -6222,6 +6222,28 @@ fn register_default_mod_shims_with_state(
         let mut st = lock(state);
         let (namespace, path) = st.resource_keys.get(&handle.0).map(|key| (key.namespace.clone(), key.path.clone())).ok_or_else(|| "location on non-ResourceKey".to_owned())?;
         Ok(Some(alloc_location(rt, &mut st, namespace, path)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/resources/ResourceKey", "registry", "()Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let key = st.resource_keys.get(&handle.0).ok_or_else(|| "registry on non-ResourceKey".to_owned())?;
+        let (namespace, path) = parse_location(&key.registry);
+        Ok(Some(alloc_location(rt, &mut st, namespace, path)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/resources/ResourceKey", "registryKey", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let key = st.resource_keys.get(&handle.0).ok_or_else(|| "registryKey on non-ResourceKey".to_owned())?;
+        let (namespace, path) = parse_location(&key.registry);
+        Ok(Some(alloc_resource_key(rt, &mut st, "minecraft:root".to_owned(), namespace, path)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/resources/ResourceKey", "isFor", "(Lnet/minecraft/resources/ResourceKey;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let key = st.resource_keys.get(&handle.0).ok_or_else(|| "isFor on non-ResourceKey".to_owned())?;
+        let other = args.get(1).and_then(|v| v.as_ref()).and_then(|h| st.resource_keys.get(&h.0))
+            .ok_or_else(|| "isFor missing registry key".to_owned())?;
+        Ok(Some(JValue::I32(i32::from(key.registry == format!("{}:{}", other.namespace, other.path)))))
     });
     for key_type in ["java/lang/String", "net/minecraft/resources/ResourceKey", "net/minecraft/resources/ResourceLocation"] {
         let descriptor = format!("(Lnet/minecraft/core/Registry;L{key_type};Ljava/lang/Object;)Ljava/lang/Object;");
@@ -6337,7 +6359,7 @@ fn register_default_mod_shims_with_state(
             let id = lock(state).registries.get(&registry.0).map(|reg| reg.id.clone()).unwrap_or_else(|| "minecraft:registry".to_owned());
             let (ns, path) = id.split_once(':').map(|(ns, path)| (ns.to_owned(), path.to_owned())).unwrap_or(("minecraft".to_owned(), id));
             let mut st = lock(state);
-            Ok(Some(alloc_resource_key(rt, &mut st, format!("{ns}:{path}"), ns, path)))
+            Ok(Some(alloc_resource_key(rt, &mut st, "minecraft:root".to_owned(), ns, path)))
         });
     }
     reg(loader, &state, &mut count, "net/minecraft/core/DefaultedRegistry", "getTagOrEmpty", "(Lnet/minecraft/tags/TagKey;)Ljava/lang/Iterable;", |state, rt, _| {
@@ -6355,11 +6377,7 @@ fn register_default_mod_shims_with_state(
             let key = args.get(1).and_then(|value| value.as_ref()).ok_or_else(|| "RegistryAccess.registryOrThrow key missing".to_owned())?;
             let mut st = lock(state);
             let key_data = st.resource_keys.get(&key.0).cloned().ok_or_else(|| "RegistryAccess.registryOrThrow key not ResourceKey".to_owned())?;
-            let registry_id = if key_data.registry.is_empty() {
-                format!("{}:{}", key_data.namespace, key_data.path)
-            } else {
-                key_data.registry
-            };
+            let registry_id = format!("{}:{}", key_data.namespace, key_data.path);
             let prop_key = format!("registry:{registry_id}");
             if let Some(existing) = st.object_props.get(&access.0).and_then(|props| props.get(&prop_key)).copied() {
                 return Ok(Some(existing));
@@ -6385,7 +6403,8 @@ fn register_default_mod_shims_with_state(
         let resource_key = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "DeferredRegister.create key missing".to_owned())?;
         let namespace = str_arg(rt, args, 1)?;
         let mut st = lock(state);
-        let registry_id = st.resource_keys.get(&resource_key.0).map(|key| key.registry.clone()).unwrap_or_else(|| "minecraft:registry".to_owned());
+        let registry_id = st.resource_keys.get(&resource_key.0).map(|key| format!("{}:{}", key.namespace, key.path))
+            .ok_or_else(|| "DeferredRegister.create invalid registry key".to_owned())?;
         Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, registry_id)))
     });
     reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "create", "(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;", |state, rt, args| {
@@ -8752,43 +8771,25 @@ fn register_default_mod_shims_with_state(
                 }),
             );
         }
-        for path in [
-            "item",
-            "block",
-            "fluid",
-            "entity_type",
-            "block_entity_type",
-            "menu",
-            "recipe_type",
-            "recipe_serializer",
-            "data_component_type",
-            "creative_mode_tab",
-            "sound_event",
-            "mob_effect",
-            "particle_type",
-            "attribute",
-            "command_argument_type",
-            "loot_condition_type",
-            "loot_function_type",
-            "trigger_type",
-            "custom_stat",
-            "potion",
-        ] {
-            let field_name = path.to_uppercase();
+        // Field names do not determine paths (e.g. BIOME is worldgen/biome).
+        // Verify the complete table against bootstrapped stock Java in StackFixture.
+        for row in include_str!("registry_keys_1_21_1.tsv").lines() {
+            let (field_name, rest) = row.split_once('\t').expect("registry field");
+            let (registry, id) = rest.split_once('\t').expect("registry id");
+            let (namespace, path) = id.split_once(':').expect("namespaced key");
             let captured = state.clone();
-            let path_owned = path.to_owned();
             loader.register_static_field_factory(
                 "net/minecraft/core/registries/Registries",
-                &field_name,
+                field_name,
                 "Lnet/minecraft/resources/ResourceKey;",
                 Arc::new(move |rt| {
                     let mut st = lock(&captured);
                     alloc_resource_key(
                         rt,
                         &mut st,
-                        format!("minecraft:{}", path_owned),
-                        "minecraft".to_owned(),
-                        path_owned.clone(),
+                        registry.to_owned(),
+                        namespace.to_owned(),
+                        path.to_owned(),
                     )
                 }),
             );
@@ -15135,6 +15136,37 @@ mod tests {
             .invoke_static("demo/StreamProbe", "probeJoin", "()Ljava/lang/String;", &[], &mut rt)
             .expect("probe stream join");
         assert_eq!(str_value(&rt, joined), "a!,b!");
+    }
+
+    #[test]
+    fn registry_fields_preserve_aliases_paths_and_lookup_identity() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let mut keys = std::collections::BTreeMap::new();
+        for row in include_str!("registry_keys_1_21_1.tsv").lines() {
+            let (name, _) = row.split_once('\t').unwrap();
+            let key = loader.resolve_static_field_shim(
+                "net/minecraft/core/registries/Registries", name,
+                "Lnet/minecraft/resources/ResourceKey;", &mut rt,
+            ).unwrap();
+            assert!(keys.insert(name, key).is_none());
+        }
+        assert_eq!(keys["DIMENSION"], keys["LEVEL_STEM"]);
+        assert_ne!(keys["BIOME"], keys["BIOME_SOURCE"]);
+        let biome = call_shim(&mut loader, &mut rt, "net/minecraft/resources/ResourceKey",
+            "location", "()Lnet/minecraft/resources/ResourceLocation;", &[keys["BIOME"]]).unwrap();
+        let text = call_shim(&mut loader, &mut rt, "net/minecraft/resources/ResourceLocation",
+            "toString", "()Ljava/lang/String;", &[biome]).unwrap();
+        assert_eq!(str_value(&rt, Some(text)), "minecraft:worldgen/biome");
+        let restored = call_shim(&mut loader, &mut rt, "net/minecraft/resources/ResourceKey",
+            "createRegistryKey", "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+            &[biome]).unwrap();
+        assert_eq!(restored, keys["BIOME"]);
+        assert_eq!(loader.resolve_static_field_shim(
+            "net/minecraft/core/registries/Registries", "UNDECLARED_REGISTRY",
+            "Lnet/minecraft/resources/ResourceKey;", &mut rt,
+        ), None);
     }
 
     #[test]

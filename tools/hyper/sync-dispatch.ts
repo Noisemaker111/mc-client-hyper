@@ -2,7 +2,7 @@
 import { resolve } from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "d79e1986357880ea702febb670caac15b1188051";
+const pin = "53661c0d52e5a19a910eb31d88010863507e2118";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -15,6 +15,7 @@ const files = [
   "mchyper-jvmrt/src/mc_thunks.rs",
   "mchyper-jvmrt/src/mod_shims.rs",
   "mchyper-jvmrt/src/platform_loader.rs",
+  "mchyper-jvmrt/src/registry_keys_1_21_1.tsv",
   "mchyper-server/src/mod_be_ticker/names.rs",
 ];
 const updates = files.map(path => {
