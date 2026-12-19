@@ -290,17 +290,13 @@ impl PerJarContentMod {
             model_ids.sort();
 
             let block_name = block_id.split(':').nth(1).unwrap_or(block_id);
-            let properties = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .map(|v| carry::properties(&v))
-                .unwrap_or_default();
-            let template = carry::template(block_name, &properties)
-                .unwrap_or("minecraft:stone")
-                .to_string();
+            let state = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+            let (template, state_properties) = variant_template(block_name, &state);
             let has_item = item_model_ids.contains_key(block_id);
             blocks.push(Block {
                 id: block_id.clone(),
-                template,
+                template: template.to_owned(),
+                state_properties,
                 item: has_item,
                 ..Default::default()
             });
@@ -688,10 +684,178 @@ pub(crate) const VANILLA_PARENT_MODELS: &[(&str, &str)] = &[
     ),
 ];
 
+// A superset template multiplies unrelated states into the registry. Keep
+// horizontal facing on a four-state base and add only proven boolean axes.
+// Variant keys are render evidence, not proof of a Java default or behavior.
+fn variant_template(
+    name: &str,
+    state: &Value,
+) -> (
+    &'static str,
+    BTreeMap<String, horizon_mod_package::content::StateProperty>,
+) {
+    let fallback = carry::block_template(name, state).unwrap_or("minecraft:stone");
+    let unchanged = || (fallback, BTreeMap::new());
+    let Some(rows) = state["variants"].as_object() else {
+        return unchanged();
+    };
+    if state.get("multipart").is_some()
+        || !matches!(
+            fallback,
+            "minecraft:oak_stairs"
+                | "minecraft:oak_trapdoor"
+                | "minecraft:oak_door"
+                | "minecraft:oak_fence_gate"
+                | "minecraft:oak_button"
+        )
+    {
+        return unchanged();
+    }
+    let keys = carry::properties(state);
+    if !keys.contains("facing")
+        || keys.len() < 2
+        || keys.len() > 5
+        || rows.len() != 4 << (keys.len() - 1)
+    {
+        return unchanged();
+    }
+    let mut seen = BTreeSet::new();
+    for key in rows.keys() {
+        let mut row = BTreeMap::new();
+        for pair in key.split(',') {
+            let Some((k, v)) = pair.split_once('=') else {
+                return unchanged();
+            };
+            if !keys.contains(k) || row.insert(k, v).is_some() {
+                return unchanged();
+            }
+            let valid = if k == "facing" {
+                matches!(v, "east" | "west" | "north" | "south")
+            } else {
+                matches!(v, "true" | "false")
+            };
+            if !valid {
+                return unchanged();
+            }
+        }
+        if row.len() != keys.len() || !seen.insert(row) {
+            return unchanged();
+        }
+    }
+    let extra = keys
+        .into_iter()
+        .filter(|k| k != "facing")
+        .map(|k| (k, horizon_mod_package::content::StateProperty::Boolean))
+        .collect();
+    ("minecraft:carved_pumpkin", extra)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn complete_horizontal_variants_do_not_inherit_trapdoor_half_or_power() {
+        let mut state = serde_json::json!({"variants":{}});
+        for facing in ["east", "west", "north", "south"] {
+            for open in [true, false] {
+                for water in [true, false] {
+                    state["variants"][format!("facing={facing},open={open},waterlogged={water}")] =
+                        serde_json::json!({"model":"demo:block/case"});
+                }
+            }
+        }
+        let (template, axes) = variant_template("case", &state);
+        assert_eq!(template, "minecraft:carved_pumpkin");
+        assert_eq!(
+            axes.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["open", "waterlogged"]
+        );
+        assert_eq!(
+            4 * axes.values().map(|p| p.values().len()).product::<usize>(),
+            16
+        );
+        state["multipart"] = serde_json::json!([]);
+        assert!(variant_template("case", &state).1.is_empty());
+        state.as_object_mut().unwrap().remove("multipart");
+        state["variants"]
+            .as_object_mut()
+            .unwrap()
+            .remove("facing=east,open=true,waterlogged=true");
+        assert_eq!(variant_template("case", &state).0, "minecraft:oak_trapdoor");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated pack at MMT_VARIANT_MODS"]
+    fn verify_pack_variant_grids() {
+        let mut matched = BTreeMap::new();
+        for jar in fs::read_dir(std::env::var_os("MMT_VARIANT_MODS").unwrap()).unwrap() {
+            let path = jar.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "jar") {
+                continue;
+            }
+            let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+            let names: Vec<_> = zip
+                .file_names()
+                .map(|v| v.unwrap().into_owned())
+                .filter(|name| {
+                    name.starts_with("assets/")
+                        && name.contains("/blockstates/")
+                        && name.ends_with(".json")
+                })
+                .collect();
+            for name in names {
+                let Ok(state) = serde_json::from_reader::<_, Value>(zip.by_name(&name).unwrap())
+                else {
+                    continue;
+                };
+                let (template, axes) = variant_template(&name, &state);
+                if axes.is_empty() {
+                    continue;
+                }
+                let expected = state["variants"].as_object().unwrap();
+                assert_eq!(template, "minecraft:carved_pumpkin");
+                let mut actual = vec![BTreeMap::new()];
+                for (key, values) in axes
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.values()))
+                    .chain([("facing", vec!["north", "south", "east", "west"])])
+                {
+                    actual = actual
+                        .into_iter()
+                        .flat_map(|row| {
+                            values.iter().map(move |&value| {
+                                let mut next = row.clone();
+                                next.insert(key, value);
+                                next
+                            })
+                        })
+                        .collect();
+                }
+                let source: BTreeSet<_> = expected
+                    .keys()
+                    .map(|k| {
+                        k.split(',')
+                            .map(|p| p.split_once('=').unwrap())
+                            .collect::<BTreeMap<_, _>>()
+                    })
+                    .collect();
+                assert_eq!(
+                    actual.iter().cloned().collect::<BTreeSet<_>>(),
+                    source,
+                    "{name}"
+                );
+                matched.insert(name, actual.len());
+            }
+        }
+        assert!(!matched.is_empty());
+        println!(
+            "{} blockstate paths, {} exact variant combinations",
+            matched.len(),
+            matched.values().sum::<usize>()
+        );
+    }
 
     fn synthetic_jar(path: &Path) {
         let mut writer =
