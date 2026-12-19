@@ -69,6 +69,33 @@ def check_frames(work):
         print("FRAME_CHANGE=1", flush=True)
 
 
+def check_registered_frames(work):
+    """The fixture references emerald_block. Stone templates and missing textures must fail."""
+    from PIL import Image
+
+    def green(frame, area):
+        pixels = frame.crop(area).convert("RGB")
+        data = pixels.get_flattened_data() if hasattr(pixels, "get_flattened_data") else pixels.getdata()
+        return sum(g > r + 22 and g > b + 8 for r, g, b in data) / (
+            pixels.width * pixels.height)
+
+    world = (182, 113, 314, 245)
+    with Image.open(work / "custom-before.png") as before:
+        if green(before, world) > .1:
+            raise RuntimeError("Custom model already visible before placement")
+    for tag in ("custom-after", "item_rejoin", "fabric_reopen"):
+        with Image.open(work / (tag + ".png")) as frame:
+            block = green(frame, world)
+            # The correctly transformed item sits below the horizon, unlike
+            # the large missing-model cube. Sample the interior below its top edge.
+            held = green(frame, (434, 296, 605, 344))
+            hotbar = green(frame, (292, 342, 307, 356))
+            print(f"ART {tag} world={block:.3f} held={held:.3f} slot={hotbar:.3f}", flush=True)
+            if block < .8 or held < .8 or hotbar < .4:
+                raise RuntimeError("Jar model missing from world, hand or hotbar at " + tag)
+    print("REGISTERED_ART=1", flush=True)
+
+
 def active_reports(work, expected_sessions):
     # A cache copied from another profile can contain complete but unused tables.
     # Only the root reported by this launch is evidence of what the player loaded.
@@ -223,6 +250,8 @@ def main():
         check_frames(work)
         if args.registered:
             check_registered_content(work, args.placeable)
+        if args.placeable:
+            check_registered_frames(work)
         if args.atm10:
             check_atm10(work)
     finally:

@@ -3,6 +3,7 @@
 //! client launches stream ready-to-upload binary assets straight to the GPU instead
 //! of repeating NeoForge's 2-minute / 10+ GB RAM startup grind.
 
+pub mod artwork;
 pub mod atlas;
 pub mod cache;
 pub mod dynamic_models;

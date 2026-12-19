@@ -115,7 +115,20 @@ fn extra_content_mods_provider(
     let Some(session) = state.session.as_ref() else {
         return Ok(Vec::new());
     };
-    content_for_jars(base, &session.content_mods)
+    let mut mods = content_for_jars(base, &session.content_mods)?;
+    if let Some(methods) = &state.methods {
+        let cache = session.cache_root.join("artwork");
+        for m in &mut mods {
+            if methods.registry_writes().iter().any(|(_, name)| {
+                name.split_once(':').is_some_and(|(ns, _)| ns == m.id)
+            }) {
+                horizon_mmt_assets::artwork::attach(
+                    &cache, &session.content_mods, &m.id, &mut m.content,
+                )?;
+            }
+        }
+    }
+    Ok(mods)
 }
 
 /// Group mounted, registration-filtered declarations against this base report.

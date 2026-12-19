@@ -223,6 +223,22 @@ def play(work, game, ctl, binary, pack, *display):
                     if "probe:switch" not in inventory or "probe:other" not in inventory:
                         raise RuntimeError("Fabric rejected registered inventory")
                     print("FABRIC_SAVED_ITEMS=", inventory, flush=True)
+                    # Place against the reopened block. This exercises the independent
+                    # server's real BlockItem as well as its saved-state decoder.
+                    target = ("1", "91", "1")
+                    empty = query("block", *target)
+                    if not empty["loaded"] or empty["block"] != "minecraft:air":
+                        raise RuntimeError("Expected air in front of the restored block")
+                    print("STOCK_BLOCK_USE=", query("place", *target, "--item", "probe:switch"), flush=True)
+                    query("wait", "10")
+                    server.stdin.write("execute if block 1 91 1 probe:switch run say second-confirmed\n")
+                    server.stdin.flush()
+                    wait_for(lambda: "[Server] second-confirmed" in server_log.read_text(), 15)
+                    if (query("block", *target)["block"] != "probe:switch"
+                            or query("inventory")["counts"] != {**saved_items, "probe:switch": 1}):
+                        raise RuntimeError("Stock Fabric placement or item consumption diverged")
+                    query("screenshot", str(work / "stock-placement.png"))
+                    print("FABRIC_BLOCK_PLACE=1", flush=True)
             if mode in ("recipe", "removed"):
                 query("open-inventory")
                 for action in [("0",), ("100", "right"), ("103", "right"), ("0",)]:
@@ -286,6 +302,14 @@ def play(work, game, ctl, binary, pack, *display):
                     elif ("channel=fabric:registry/sync/complete" in server_log.read_text()
                           or counts != before or not any("invalid item" in line for line in reply)):
                         raise RuntimeError("Missing server provider still supplied the item")
+                    elif placeable:
+                        query("chat", "/give probe:switch 3")
+                        wait_for(lambda: any("invalid item 'probe:switch'" in line
+                                             for line in query("chat-log")["chat"]), 15)
+                        if (query("inventory")["counts"] != before
+                                or query("block", "1", "91", "2")["block"] != "minecraft:air"):
+                            raise RuntimeError("Block or item appeared without the provider")
+                        print("BLOCK_REMOVED=1", flush=True)
             if vanilla:
                 server.stdin.write("data get entity HorizonProbe Inventory\n"
                                    "execute if block 0 91 2 minecraft:oak_planks run say placement-confirmed\n")

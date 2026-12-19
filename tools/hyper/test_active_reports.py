@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from windows_play import active_reports
+from windows_play import active_reports, check_registered_frames
 
 
 class ActiveReports(unittest.TestCase):
@@ -27,6 +27,36 @@ class ActiveReports(unittest.TestCase):
                 log.write_text(wrong)
                 with self.assertRaises(RuntimeError):
                     active_reports(work, 1)
+
+
+class RegisteredFrames(unittest.TestCase):
+    def test_every_view_is_required(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            sky = Image.new("RGB", (640, 360), "skyblue")
+            sky.save(work / "custom-before.png")
+            model = sky.copy()
+            areas = [(180, 110, 320, 250), (430, 290, 610, 345), (290, 340, 310, 360)]
+            for area in areas:
+                model.paste("green", area)
+            files = [work / (tag + ".png") for tag in ("custom-after", "item_rejoin", "fabric_reopen")]
+            for file in files:
+                model.save(file)
+            check_registered_frames(work)
+            for file in files:
+                for area in areas:
+                    with self.subTest(file=file.name, area=area):
+                        broken = model.copy()
+                        broken.paste("magenta", area)
+                        broken.save(file)
+                        with self.assertRaisesRegex(RuntimeError, "Jar model missing"):
+                            check_registered_frames(work)
+                model.save(file)
+            model.save(work / "custom-before.png")
+            with self.assertRaisesRegex(RuntimeError, "already visible"):
+                check_registered_frames(work)
 
 
 if __name__ == "__main__":

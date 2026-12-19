@@ -924,6 +924,37 @@ mod tests {
     }
 
     #[test]
+    fn registered_artwork_tracks_enabled_items_and_preserves_input() {
+        let dir = std::env::temp_dir().join(format!("java-art-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("synth.jar");
+        synthetic_jar(&path);
+        let jar = PerJarContentMod::mount(JarRef::from_path(&path).unwrap(), None, "1.21.1").unwrap();
+        let before = fs::read(&path).unwrap();
+        let layer = |gem| {
+            let mut content = horizon_mod_package::content::Content::declared("synth");
+            content.blocks = jar.blocks.clone();
+            if gem {
+                content.items = jar.items.clone();
+            }
+            crate::artwork::attach(&dir, std::slice::from_ref(&jar), "synth", &mut content).unwrap();
+            assert_eq!(content.blocks[0].id, "synth:widget");
+            assert!(!content.files.iter().any(|p| p.starts_with("data/")));
+            let read = |name| serde_json::from_slice::<Value>(&content.file(name).unwrap()).unwrap();
+            assert_eq!(read("assets/synth/items/widget.json")["model"]["model"], "synth:item/widget");
+            assert_eq!(read("assets/synth/models/item/widget.json")["parent"], "synth:block/widget");
+            assert_eq!(read("assets/synth/models/block/widget.json")["textures"]["all"], "synth:block/widget");
+            assert_eq!(content.file("assets/synth/items/gem.json").is_ok(), gem);
+            content.source().to_owned()
+        };
+        let full = layer(true);
+        assert_eq!(full, layer(true));
+        assert_ne!(full, layer(false));
+        assert_eq!(before, fs::read(&path).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn mounts_a_synthetic_jar_per_jar_with_quad_parity() {
         let dir = std::env::temp_dir()
             .join(format!("mcclient-perjar-test-{}", std::process::id()));
