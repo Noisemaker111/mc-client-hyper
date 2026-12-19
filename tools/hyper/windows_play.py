@@ -93,6 +93,21 @@ def active_reports(work, expected_sessions):
     return set(reports)
 
 
+def check_registered_content(work):
+    """Require the packaged initializer's declarations in each launched game's own tables."""
+    reports = active_reports(work, 6)
+    for report in reports:
+        registry = json.loads(report.read_bytes())
+        items = registry["minecraft:item"]["entries"]
+        blocks = registry["minecraft:block"]["entries"]
+        if ("probe:switch" not in blocks or "probe:switch" not in items
+                or "probe:other" not in items or "probe:decoy" in items):
+            raise RuntimeError("Active registry disagrees with the packaged initializer")
+        if items["probe:switch"]["protocol_id"] == items["probe:other"]["protocol_id"]:
+            raise RuntimeError("Registered item IDs collided")
+    print("REGISTERED_CONTENT=1", flush=True)
+
+
 def check_engine_content(report):
     """The pre-registration bake also succeeds on a vanilla fallback."""
     facts = json.loads((ROOT / "fixtures/golden/tier1/facts.json").read_text())
@@ -139,9 +154,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--instance", type=Path)
+    parser.add_argument("--registered", type=Path, help="Trusted registry-calls Fabric evidence directory")
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--atm10", action="store_true")
     args = parser.parse_args()
+    if args.registered and args.instance:
+        parser.error("--registered supplies its own isolated instance")
     if args.atm10 and not args.instance:
         parser.error("--atm10 requires --instance")
     baseline = (SERVER / args.baseline).resolve()
@@ -155,7 +173,21 @@ def main():
     CACHE.mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="desktop-", dir=CACHE))
     print("EVIDENCE=" + str(work), flush=True)
-    pack = stage(work, args.instance)
+    if args.registered:
+        run = args.registered.resolve()
+        jar = run / "intermediary/full.jar"
+        provider = run / "intermediary/reduced.jar"
+        receipt = json.loads((run / "registry-replay.json").read_text())
+        # Packaged full, reduced and throwing jars precede the four Java source pins.
+        if [digest(jar), digest(provider)] != receipt[-7:-5]:
+            raise ValueError("Packaged probe differs from the Java reference run")
+        pack = stage(work, None)
+        shutil.copyfile(jar, pack / "mods/registry.jar")
+        (pack / "minecraftinstance.json").write_text(json.dumps({
+            "gameVersion": "1.21.1", "baseModLoader": {"name": "fabric", "minecraftVersion": "1.21.1"}
+        }))
+    else:
+        pack = stage(work, args.instance)
     before = snapshot(pack)
     (work / "instance.json").write_text(json.dumps(before, sort_keys=True))
     if args.instance and any(digest(args.instance / name) != sha for name, sha in before.items()):
@@ -170,8 +202,11 @@ def main():
     shutil.copyfile(baseline / "generated/reports/items.json", host / "1.21.1.items.json")
     shutil.copy2(MMT / "knowledge/crafting-remainders-1.21.1.json", host)
     shutil.copy2(SERVER / "target/debug/mchyper-server.exe", host)
+    if args.registered:
+        shutil.copyfile(provider, host / "provider.jar")
     os.environ.update(HORIZON_HOME=str(work / "home"), HORIZON_HYPER_CACHE=str(work / "cache"),
-                      HORIZON_NO_AUDIO="1", HYPER_GPU_PROOF="1", MMT_ROOT=str(MMT), RECIPE_PROBE="0")
+                      HORIZON_NO_AUDIO="1", HYPER_GPU_PROOF="1", MMT_ROOT=str(MMT),
+                      RECIPE_PROBE="1" if args.registered else "0")
     inputs(GAME)
     prep = BIN / "horizon-prepare.exe"
     subprocess.run([prep, "--prepare", "--minecraft-dir", GAME, "--server-jar", GAME / "server.jar",
@@ -179,6 +214,8 @@ def main():
     try:
         play(work, GAME, BIN / "horizon-ctl.exe", BIN / "mcclient-hyper-game.exe", pack)
         check_frames(work)
+        if args.registered:
+            check_registered_content(work)
         if args.atm10:
             check_atm10(work)
     finally:

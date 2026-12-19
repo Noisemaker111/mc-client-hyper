@@ -14,6 +14,24 @@ import zipfile
 from boot_inputs import download
 
 
+def check_direct_sync(log):
+    """The desktop reader must send its offer before the server's pong barrier."""
+    events = (
+        "config_custom_payload channel=minecraft:register len=27 ",
+        "recv phase=AwaitKnownPacks id=0x05 len=4 ",
+        "config_custom_payload channel=fabric:registry/sync/complete len=0 ",
+        "phase AwaitKnownPacks -> AwaitFinishAck ",
+        "phase AwaitFinishAck -> Play ",
+    )
+    trace = log.read_text()
+    offset = 0
+    for event in events:
+        found = trace.find(event, offset)
+        if found < 0:
+            raise RuntimeError(f"Missing or out-of-order event in {log.name}: {event}")
+        offset = found + len(event)
+
+
 def play(work, game, ctl, binary, pack, *display):
     gpu = os.environ.get("HYPER_GPU_PROOF") == "1"
     host = work / "host"
@@ -38,9 +56,14 @@ def play(work, game, ctl, binary, pack, *display):
     modes = ["craft", "rejoin", "rollback"]
     if os.environ.get("RECIPE_PROBE") == "1":
         modes[2:2] = ["recipe", "removed"]
+    provider = host / "provider.jar"
+    if provider.is_file() and "recipe" in modes:
+        modes.insert(modes.index("recipe") + 1, "item_rejoin")
     original = world
     for mode in modes:
         world = original
+        if mode == "item_rejoin":
+            world = host / "recipe"
         if mode in ("recipe", "removed"):
             world = host / mode
             shutil.copytree(original, world)
@@ -54,8 +77,14 @@ def play(work, game, ctl, binary, pack, *display):
         command = (["java", "-Xmx2G", "-jar", str(jar), "nogui"] if vanilla else
                    [str(host / ("mchyper-server.exe" if os.name == "nt" else "mchyper-server")), "--serve", "--pack", ".", "--vanilla",
                     "--multiplayer", "--aot-cache", str(work / "aot"), "--bind", address] + (["--save-world"] if mode == "craft" else []))
+        registered = provider.is_file() and mode in ("recipe", "item_rejoin", "removed")
+        if registered and mode != "removed":
+            command.extend(["--mod-jar", str(provider)])
+            if mode == "recipe":
+                command.append("--save-world")
         with server_log.open("w") as stream:
             server = subprocess.Popen(command, cwd=world, stdin=subprocess.PIPE,
+                                      env=dict(os.environ, MCHYPER_TRACE_WIRE="1") if registered else None,
                                       stdout=stream, stderr=subprocess.STDOUT, text=True)
         client = None
 
@@ -150,8 +179,12 @@ def play(work, game, ctl, binary, pack, *display):
                                      for line in query("chat-log")["chat"]), 15)
             block = query("block", "0", "91", "2")
             print("BLOCK=" + json.dumps(block), flush=True)
+            expected = {"minecraft:oak_planks": 3}
+            if mode == "item_rejoin":
+                expected = saved_items
+                check_direct_sync(server_log)
             if (not block["loaded"] or block["block"] != "minecraft:oak_planks"
-                    or query("inventory")["counts"] != {"minecraft:oak_planks": 3}):
+                    or query("inventory")["counts"] != expected):
                 raise RuntimeError("Block or inventory mismatch at " + mode)
             if mode in ("recipe", "removed"):
                 query("open-inventory")
@@ -180,6 +213,24 @@ def play(work, game, ctl, binary, pack, *display):
                 if mode == "recipe":
                     from sugar import sugar
                     sugar(query)
+                if registered:
+                    before = query("inventory")["counts"]
+                    query("chat", "/give probe:other 3")
+                    wait_for(lambda: any("/give" in line for line in query("chat-log")["chat"]), 15)
+                    reply = query("chat-log")["chat"]
+                    counts = query("inventory")["counts"]
+                    print("DIRECT_ITEM=", reply, counts, flush=True)
+                    if mode == "recipe":
+                        check_direct_sync(server_log)
+                        if counts != {**before, "probe:other": 3}:
+                            raise RuntimeError("Registered item did not reach the live inventory")
+                        saved_items = counts
+                        query("chat", "/save-all")
+                        wait_for(lambda: any("saved chunks=" in line and "players=1" in line
+                                             for line in query("chat-log")["chat"]), 15)
+                    elif ("channel=fabric:registry/sync/complete" in server_log.read_text()
+                          or counts != before or not any("invalid item" in line for line in reply)):
+                        raise RuntimeError("Missing server provider still supplied the item")
             if vanilla:
                 server.stdin.write("data get entity HorizonProbe Inventory\n"
                                    "execute if block 0 91 2 minecraft:oak_planks run say placement-confirmed\n")
@@ -193,7 +244,7 @@ def play(work, game, ctl, binary, pack, *display):
             if client.wait(timeout=25):
                 raise RuntimeError("Horizon exit failed")
             print({"craft":"RUST_PLACE=1", "rejoin":"RUST_REJOIN=1", "rollback":"ROLLBACK=1",
-                   "recipe":"MOD_RECIPE=1", "removed":"MOD_REMOVED=1"}[mode], flush=True)
+                   "recipe":"MOD_RECIPE=1", "removed":"MOD_REMOVED=1", "item_rejoin":"ITEM_REJOIN=1"}[mode], flush=True)
         finally:
             if client and client.poll() is None:
                 if os.name == "nt":
