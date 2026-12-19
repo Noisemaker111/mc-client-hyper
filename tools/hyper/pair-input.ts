@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { ROOT } from "./prove-client.ts";
 
 export function stagePair(dir: string) {
-  const server = resolve(ROOT, "../mc-hyper");
+  const server = resolve(process.env.MC_HYPER_ROOT ?? resolve(ROOT, "../mc-hyper"));
+  const mmt = resolve(process.env.MMT_ROOT ?? resolve(ROOT, "../modding-accelerator"));
   const run = realpathSync(resolve(server, dir));
   if (dirname(run) !== realpathSync(join(server,".runs")) || !/^registry-[\w-]+$/.test(basename(run))
     || !existsSync(join(run,"craft-setup.json"))) throw Error("Expected a registry-proof --join --craft baseline");
@@ -19,7 +20,11 @@ export function stagePair(dir: string) {
   assert.equal(receipt.server.wire, 300);
   assert.equal(receipt.rejected, 301);
   assert.match(receipt.server.mmt, /^[0-9a-f]{64}$/);
-  const fixture = readFileSync(resolve(ROOT, "../modding-accelerator/knowledge/registry-1.21.1.json"));
+  if ("inputs" in receipt) {
+    const { checkContracts } = require(resolve(mmt, "bench/oracle/evidence.ts"));
+    checkContracts(receipt.inputs, mmt);
+  } else console.warn("Legacy stock receipt without contract pins. Only the registry fixture is verified.");
+  const fixture = readFileSync(resolve(mmt, "knowledge/registry-1.21.1.json"));
   assert.equal(createHash("sha256").update(fixture).digest("hex"), receipt.server.fixture);
   const name = "pair-" + randomUUID();
   const stage = join(ROOT,name);
@@ -32,7 +37,7 @@ export function stagePair(dir: string) {
       return p.stdout.toString().trim();
     };
     const residue = "crafting-remainders-1.21.1.json";
-    copyFileSync(resolve(ROOT, "../modding-accelerator/knowledge", residue), join(stage, residue));
+    copyFileSync(resolve(mmt, "knowledge", residue), join(stage, residue));
     const rev = command("git","rev-parse","HEAD");
     command("git","archive","--format=tar.gz","-o",join(stage,"server.tgz"),rev,"Cargo.toml","Cargo.lock","native","crates");
     command("tar","-czf",join(stage,"base.tgz"),"-C",run,"inline.bin","generated/reports/items.json",

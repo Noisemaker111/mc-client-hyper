@@ -14,7 +14,7 @@ from pair_play import play
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT.parent / "mc-hyper"
-MMT = ROOT.parent / "modding-accelerator"
+MMT = Path(os.environ.get("MMT_ROOT", ROOT.parent / "modding-accelerator")).resolve()
 CACHE = ROOT / ".tmp"
 BIN = CACHE / "windows"
 GAME = CACHE / "windows-game"
@@ -196,6 +196,10 @@ def main():
     if baseline.parent != (SERVER / ".runs").resolve() or not baseline.name.startswith("registry-"):
         raise ValueError("Expected registry-proof --join --craft")
     receipt = json.loads((baseline / "receipt.json").read_text())
+    if "inputs" in receipt:
+        subprocess.run(["bun", str(MMT / "bench/oracle/run.ts"), "verify-inputs", str(baseline / "receipt.json")], check=True)
+    else:
+        print("Legacy stock receipt without contract pins. Only the registry fixture is verified.")
     if (receipt["client"] != receipt["server"] or receipt["server"]["protocol"] != 767
             or receipt["server"]["fixture"] != digest(MMT / "knowledge/registry-1.21.1.json")
             or receipt["rejected"] != 301 or not (baseline / "craft-setup.json").is_file()):
@@ -207,6 +211,9 @@ def main():
         run = args.registered.resolve()
         jar = run / "intermediary/full.jar"
         provider = run / "intermediary/reduced.jar"
+        pins = run / "registry-contracts.json"
+        if pins.is_file():
+            subprocess.run(["bun", str(MMT / "bench/oracle/run.ts"), "verify-inputs", str(pins)], check=True)
         receipt = json.loads((run / "registry-replay.json").read_text())
         # Packaged full, reduced and throwing jars precede the four Java source pins.
         if [digest(jar), digest(provider)] != receipt[-7:-5]:

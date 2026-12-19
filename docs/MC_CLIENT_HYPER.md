@@ -60,6 +60,8 @@ Routine checks run synthetic model and renderer cases. To run the two full archi
 
 ## Toolshed commands
 
+Use `bun tools/hyper/oracle.ts check` to run the shared Java transcript through the server and Horizon. The [MMT guide](../../modding-accelerator/bench/oracle/README.md) owns the replay formats, controls and scenario commands.
+
 Run `bun tools/hyper/list.ts` to auto-discover every fork tool directly from source headers:
 
 - `bun tools/hyper/sift.ts check|test|clippy`: fast structured Rust check/test/clippy scoped to `horizon-mmt*` crates (`--json`).
