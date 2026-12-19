@@ -12,6 +12,7 @@ import time
 import zipfile
 
 from boot_inputs import download
+from stock_inventory import check_inventory
 
 
 def check_direct_sync(log):
@@ -220,8 +221,7 @@ def play(work, game, ctl, binary, pack, *display):
                     wait_for(lambda: "[Server] custom-confirmed" in server_log.read_text(), 15)
                     inventory = next(line for line in server_log.read_text().splitlines()
                                      if "following entity data" in line)
-                    if "probe:switch" not in inventory or "probe:other" not in inventory:
-                        raise RuntimeError("Fabric rejected registered inventory")
+                    check_inventory(inventory, saved_items)
                     print("FABRIC_SAVED_ITEMS=", inventory, flush=True)
                     # Place against the reopened block. This exercises the independent
                     # server's real BlockItem as well as its saved-state decoder.
@@ -317,8 +317,7 @@ def play(work, game, ctl, binary, pack, *display):
                 wait_for(lambda: "[Server] placement-confirmed" in server_log.read_text())
                 inv = next(line for line in server_log.read_text().splitlines() if "following entity data" in line)
                 print(inv, flush=True)
-                if not all(token in inv for token in ("Slot: 0b", "minecraft:oak_planks", "count: 3")):
-                    raise RuntimeError("Stock rejected inventory")
+                check_inventory(inv, {"minecraft:oak_planks": 3}, slot_zero=("minecraft:oak_planks", 3))
             query("quit")
             if client.wait(timeout=25):
                 raise RuntimeError("Horizon exit failed")

@@ -10,6 +10,7 @@ import threading
 import time
 
 from boot_inputs import download
+from stock_inventory import check_inventory
 
 
 def run(work, game, ctl, binary, pack, *display, removed=False):
@@ -108,16 +109,14 @@ def run(work, game, ctl, binary, pack, *display, removed=False):
             query("close")
             command("data get entity HorizonProbe Inventory")
             result = expect("HorizonProbe has the following entity data")
-            if "oak_planks" not in result or "count: 4" not in result:
-                raise RuntimeError("Stock rejected crafting")
+            check_inventory(result, {"minecraft:oak_planks": 4})
             print("STOCK_CRAFT=1", flush=True)
             print(query("place", "0", "91", "2", "--item", "oak_planks"), flush=True)
             command("execute if block 0 91 2 minecraft:oak_planks run say placement-confirmed")
             expect("[Server] placement-confirmed")
             command("data get entity HorizonProbe Inventory")
             result = expect("HorizonProbe has the following entity data")
-            if "oak_planks" not in result or "count: 3" not in result:
-                raise RuntimeError("Stock inventory mismatch")
+            check_inventory(result, {"minecraft:oak_planks": 3})
             print("STOCK_PLACE=1", flush=True)
             if fabric:
                 command("recipe give HorizonProbe hyperprobe:diagonal")
@@ -156,15 +155,13 @@ def run(work, game, ctl, binary, pack, *display, removed=False):
                     query("wait", "6")
                     command("data get entity HorizonProbe Inventory")
                     inv = expect("HorizonProbe has the following entity data")
-                    if "minecraft:diamond" not in inv or "minecraft:oak_planks" not in inv:
-                        raise RuntimeError("Fabric did not accept result")
+                    check_inventory(inv, {"minecraft:diamond": 1, "minecraft:oak_planks": 1})
                     print("FABRIC_RECIPE=1", flush=True)
                     from sugar import sugar
                     sugar(query)
                     command("data get entity HorizonProbe Inventory")
                     result = expect("HorizonProbe has the following entity data")
-                    if not all(token in result for token in ("count: 6", "minecraft:sugar", "count: 2", "minecraft:glass_bottle")):
-                        raise RuntimeError("Fabric rejected sugar inventory")
+                    check_inventory(result, {"minecraft:sugar": 6, "minecraft:glass_bottle": 2})
             query("quit")
             if client.wait(timeout=20):
                 raise RuntimeError("Game failed on shutdown")
