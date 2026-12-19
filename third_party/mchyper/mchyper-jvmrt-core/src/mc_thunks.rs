@@ -176,6 +176,9 @@ pub struct McRuntime {
     /// `(registry_kind, namespace, path)` triples recorded when mods
     /// register deferred entries (blocks, items, block entities, menus).
     pub registered_mod_entries: Vec<(String, String, String)>,
+    /// Successful direct Registry.register writes (registry, location) in
+    /// call order. Deferred suppliers have not yet registered their values.
+    pub registry_writes: Vec<(String, String)>,
     /// `(block_id, supplier)` pairs captured from `DeferredRegister`
     /// block registrations so block constructors and
     /// `createBlockStateDefinition` can be materialized after `<clinit>`.
@@ -218,6 +221,7 @@ impl McRuntime {
             gameplay_table: GameplayTable::new(),
             registered_server_configs: Vec::new(),
             registered_mod_entries: Vec::new(),
+            registry_writes: Vec::new(),
             registered_block_suppliers: Vec::new(),
             registered_block_states: BTreeMap::new(),
             property_possible_values: HashMap::new(),

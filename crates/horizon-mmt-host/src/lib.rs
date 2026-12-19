@@ -148,17 +148,27 @@ fn shared() -> &'static Arc<HostShared> {
 /// Run initializers outside the host lock. A failure keeps the previous
 /// session and its heap intact and the launcher aborts before opening a world.
 pub fn install_session(session: ModpackSession) -> Result<(), String> {
+    activate(session).map(|_| ())
+}
+
+fn activate(mut session: ModpackSession) -> Result<SessionSummary, String> {
     let methods = ClientMethods::start(
         &session.loader,
         session.content_mods.iter().zip(&session.wire_surfaces).map(|(m, surface)| {
             (m.jar.path.as_path(), surface.fabric_descriptor.as_deref())
         }),
     )?;
+    horizon_mmt_assets::registrations::apply(
+        &mut session.content_mods,
+        methods.managed_namespaces(),
+        methods.registry_writes(),
+    )?;
+    let summary = session.summary();
     let mut state = shared().lock();
     state.session = Some(session);
     state.methods = Some(methods);
     state.overlay_visible = true;
-    Ok(())
+    Ok(summary)
 }
 
 /// Access the same heap and dispatch cache used by initializers. The closure
@@ -177,9 +187,7 @@ pub fn prepare_and_install_session(
     loader: &str,
 ) -> Result<SessionSummary, String> {
     let session = prepare_modpack_session(game_dir, cache_root, mc_version, loader)?;
-    let summary = session.summary();
-    install_session(session)?;
-    Ok(summary)
+    activate(session)
 }
 
 /// The installed session's summary, if a session is installed.

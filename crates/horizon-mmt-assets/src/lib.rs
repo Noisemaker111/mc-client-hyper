@@ -9,6 +9,7 @@ pub mod dynamic_models;
 pub mod model;
 pub mod per_jar;
 pub mod recipes;
+pub mod registrations;
 
 pub use atlas::{AtlasEntry, AtlasPlan, SpriteSpec};
 pub use cache::{BakeOutcome, BakedPackBundle, PackAssetCache, PackBakeStats};

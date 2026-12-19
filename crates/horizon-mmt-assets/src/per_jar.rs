@@ -904,6 +904,26 @@ mod tests {
     }
 
     #[test]
+    fn execution_filters_unregistered_models_without_publishing_partial_content() {
+        let path = std::env::temp_dir().join(format!("registration-{}.jar", std::process::id()));
+        synthetic_jar(&path);
+        let jar = JarRef::from_path(&path).unwrap();
+        let mut content = [PerJarContentMod::mount(jar, None, "1.21.1").unwrap()];
+        let owners = BTreeSet::from(["synth".to_owned()]);
+        let block = ("minecraft:block".to_owned(), "synth:widget".to_owned());
+        let missing = ("minecraft:item".to_owned(), "synth:absent".to_owned());
+        let bad = [block.clone(), missing];
+        assert!(crate::registrations::apply(&mut content, &owners, &bad).is_err());
+        assert_eq!(content[0].item_ids(), ["synth:gem", "synth:widget"]);
+        crate::registrations::apply(&mut content, &owners, &[block]).unwrap();
+        assert_eq!(content[0].block_ids(), ["synth:widget"]);
+        assert!(content[0].item_ids().is_empty());
+        crate::registrations::apply(&mut content, &owners, &[]).unwrap();
+        assert!(content[0].block_ids().is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn mounts_a_synthetic_jar_per_jar_with_quad_parity() {
         let dir = std::env::temp_dir()
             .join(format!("mcclient-perjar-test-{}", std::process::id()));

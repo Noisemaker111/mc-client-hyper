@@ -1,6 +1,7 @@
 //! One Java heap, method cache and loader per installed client session.
 //! The executor chooses native code before entering a frame. A throw from
 //! an entered frame must never cause it to be retried in the interpreter.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ impl Machine {
 /// handles, static fields, exception objects and generated native code together.
 pub struct ClientMethods {
     jars: Vec<PathBuf>,
+    managed: BTreeSet<String>,
     machine: Option<Box<Machine>>,
 }
 
@@ -42,6 +44,7 @@ impl ClientMethods {
     pub fn new(jars: Vec<PathBuf>) -> Self {
         Self {
             jars,
+            managed: BTreeSet::new(),
             machine: None,
         }
     }
@@ -92,6 +95,18 @@ impl ClientMethods {
             .map_or((0, 0, 0), |m| m.loader.native_exec_stats())
     }
 
+    /// Namespace owners with executed entrypoints or explicitly server-only code.
+    pub fn managed_namespaces(&self) -> &BTreeSet<String> {
+        &self.managed
+    }
+
+    /// Direct writes only. Discovering a supplier cannot publish a value.
+    pub fn registry_writes(&self) -> &[(String, String)] {
+        self.machine
+            .as_ref()
+            .map_or(&[], |m| &m.runtime.registry_writes)
+    }
+
     /// Called once at installation, never by inspection or cache planning.
     /// Validate declarations before running any constructors. A failed launch
     /// drops this entire session, including partially initialized classes.
@@ -100,6 +115,7 @@ impl ClientMethods {
         jars: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
     ) -> Result<Self, String> {
         let mut paths = Vec::new();
+        let mut managed = BTreeSet::new();
         let mut main = Vec::new();
         let mut client = Vec::new();
         for (path, metadata) in jars {
@@ -108,7 +124,15 @@ impl ClientMethods {
             {
                 let spec: FabricMod =
                     serde_json::from_str(json).map_err(|e| format!("{}: {e}", path.display()))?;
-                if spec.environment.as_deref() == Some("server") {
+                let server_only = spec.environment.as_deref() == Some("server");
+                if (server_only
+                    || !spec.entrypoints.main.is_empty()
+                    || !spec.entrypoints.client.is_empty())
+                    && let Some(id) = spec.id
+                {
+                    managed.insert(id);
+                }
+                if server_only {
                     continue;
                 }
                 for (declarations, targets) in [
@@ -126,6 +150,7 @@ impl ClientMethods {
             paths.push(path.to_owned());
         }
         let mut methods = Self::new(paths);
+        methods.managed = managed;
         // Fabric invokes all common initializers before any client initializer.
         for (name, owners) in [("onInitialize", main), ("onInitializeClient", client)] {
             for owner in owners {
@@ -141,6 +166,7 @@ impl ClientMethods {
 
 #[derive(Deserialize)]
 struct FabricMod {
+    id: Option<String>,
     environment: Option<String>,
     #[serde(default)]
     entrypoints: Initializers,

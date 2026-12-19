@@ -159,6 +159,8 @@ struct ResourceKeyData {
 #[derive(Default)]
 struct RegistryData {
     id: String,
+    // Java uses reference identity for the reverse lookup.
+    by_value: HashMap<i32, String>,
     entries: HashMap<String, JValue>,
     order: Vec<String>,
 }
@@ -899,6 +901,16 @@ fn alloc_block_pos(
     mirror_field(rt, handle, 1, JValue::I32(coords.1));
     mirror_field(rt, handle, 2, JValue::I32(coords.2));
     handle
+}
+
+fn parse_location(text: &str) -> (String, String) {
+    let (ns, path) = text.split_once(':').unwrap_or(("minecraft", text));
+    (if ns.is_empty() { "minecraft" } else { ns }.to_owned(), path.to_owned())
+}
+
+fn valid_location(ns: &str, path: &str) -> bool {
+    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-');
+    ns.bytes().all(valid) && path.bytes().all(|c| c == b'/' || valid(c))
 }
 
 fn alloc_location(
@@ -1914,6 +1926,7 @@ fn builtin_supertypes(name: &str) -> &'static [&'static str] {
         | "java/lang/ArithmeticException"
         | "java/lang/IndexOutOfBoundsException"
         | "java/util/NoSuchElementException"
+        | "net/minecraft/ResourceLocationException"
         | "java/lang/IllegalArgumentException"
         | "java/lang/IllegalStateException"
         | "java/lang/NullPointerException" => &[
@@ -2928,6 +2941,7 @@ fn alloc_registry(
         handle.0,
         RegistryData {
             id,
+            by_value: HashMap::new(),
             entries: HashMap::new(),
             order: Vec::new(),
         },
@@ -3013,6 +3027,7 @@ fn register_deferred_holder(
             registry_handle.0,
             RegistryData {
                 id: registry_id,
+                by_value: HashMap::new(),
                 entries,
                 order: vec![key_text],
             },
@@ -4140,18 +4155,20 @@ fn register_default_mod_shims_with_state(
 
     // ---- java/util/HashMap + java/util/Map ----
     // ---- net/minecraft/resources/ResourceLocation ----
-    reg(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
+    reg_ctx(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |loader, state, rt, args| {
         let namespace = str_arg(rt, args, 0)?;
         let path = str_arg(rt, args, 1)?;
+        if !valid_location(&namespace, &path) {
+            return Err(loader.implicit_exception("net/minecraft/ResourceLocationException", rt));
+        }
         let mut st = lock(state);
         Ok(Some(alloc_location(rt, &mut st, namespace, path)))
     });
-    reg(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "parse", "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
-        let text = str_arg(rt, args, 0)?;
-        let (namespace, path) = match text.split_once(':') {
-            Some((ns, path)) => (ns.to_owned(), path.to_owned()),
-            None => ("minecraft".to_owned(), text),
-        };
+    reg_ctx(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "parse", "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |loader, state, rt, args| {
+        let (namespace, path) = parse_location(&str_arg(rt, args, 0)?);
+        if !valid_location(&namespace, &path) {
+            return Err(loader.implicit_exception("net/minecraft/ResourceLocationException", rt));
+        }
         let mut st = lock(state);
         Ok(Some(alloc_location(rt, &mut st, namespace, path)))
     });
@@ -6164,6 +6181,40 @@ fn register_default_mod_shims_with_state(
         let (namespace, path) = st.resource_keys.get(&handle.0).map(|key| (key.namespace.clone(), key.path.clone())).ok_or_else(|| "location on non-ResourceKey".to_owned())?;
         Ok(Some(alloc_location(rt, &mut st, namespace, path)))
     });
+    for key_type in ["java/lang/String", "net/minecraft/resources/ResourceKey", "net/minecraft/resources/ResourceLocation"] {
+        let descriptor = format!("(Lnet/minecraft/core/Registry;L{key_type};Ljava/lang/Object;)Ljava/lang/Object;");
+        reg_ctx(loader, &state, &mut count, "net/minecraft/core/Registry", "register", &descriptor, move |loader, state, rt, args| {
+            let [registry, key, value] = args else {
+                return Err("Registry.register requires registry, key and value".to_owned().into());
+            };
+            let handle = |v: JValue| v.as_ref().filter(|h| !h.is_null());
+            let Some((registry, key)) = handle(*registry).zip(handle(*key)) else {
+                return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+            };
+            let mut st = lock(state);
+            let (ns, path) = match key_type {
+                "java/lang/String" => parse_location(&str_arg(rt, args, 1)?),
+                "net/minecraft/resources/ResourceKey" => {
+                    let data = st.resource_keys.get(&key.0).ok_or_else(|| "invalid registry key".to_owned())?;
+                    (data.namespace.clone(), data.path.clone())
+                }
+                _ => st.locations.get(&key.0).cloned().ok_or_else(|| "invalid registry location".to_owned())?,
+            };
+            if !valid_location(&ns, &path) {
+                return Err(loader.implicit_exception("net/minecraft/ResourceLocationException", rt));
+            }
+            let Some(object) = handle(*value) else {
+                return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+            };
+            let data = st.registries.get_mut(&registry.0).ok_or_else(|| "unbound registry".to_owned())?;
+            let id = format!("{ns}:{path}");
+            data.order.push(id.clone());
+            data.by_value.insert(object.0, id.clone());
+            data.entries.insert(id.clone(), *value);
+            rt.registry_writes.push((data.id.clone(), id));
+            Ok(Some(*value))
+        });
+    }
     for owner in ["net/minecraft/core/Registry", "net/minecraft/core/DefaultedRegistry"] {
         reg(loader, &state, &mut count, owner, "get", "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;", |state, _rt, args| {
             let registry = recv_handle(args)?;
@@ -6195,9 +6246,9 @@ fn register_default_mod_shims_with_state(
             let needle = args.get(1).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
             let key_text = st.registries.get(&registry.0).and_then(|reg| {
-                reg.order.iter().find(|key| {
-                    reg.entries.get(*key).is_some_and(|value| values_equal(rt, &st, *value, needle))
-                }).cloned()
+                needle.as_ref().and_then(|h| reg.by_value.get(&h.0)).cloned().or_else(|| {
+                    reg.order.iter().find(|key| reg.entries.get(*key) == Some(&needle)).cloned()
+                })
             });
             match key_text {
                 Some(text) => {
@@ -7471,6 +7522,16 @@ fn register_default_mod_shims_with_state(
 
 
 
+    reg(loader, &state, &mut count, "net/minecraft/world/item/Item$Properties", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("max_stack_size".to_owned(), JValue::I32(64));
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_BLOCK_PROPERTIES, 0);
+        lock(state).object_props.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
     reg(loader, &state, &mut count, "net/minecraft/world/item/Item", "<init>", "(Lnet/minecraft/world/item/Item$Properties;)V", |state, _, args| {
         let handle = recv_handle(args)?;
         let props = args
