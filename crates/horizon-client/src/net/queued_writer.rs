@@ -270,16 +270,22 @@ impl QueuedWriter {
         self.sender.lock().unwrap().take();
     }
     pub(crate) fn send(&self, body: &[u8]) -> Result<()> {
+        self.enqueue(body.to_vec(), WriteJob::Packet)
+    }
+    /// The adapter has already translated this reply to the wire version.
+    pub(crate) fn send_translated(&self, body: Vec<u8>) -> Result<()> {
+        self.enqueue(self.framing.contents_owned(body)?, WriteJob::Contents)
+    }
+    fn enqueue(&self, owned: Vec<u8>, job: fn(Vec<u8>) -> WriteJob) -> Result<()> {
         if !self.alive.load(Ordering::Acquire) {
             return Err(Error::new("client writer disconnected"));
         }
-        let owned = body.to_vec();
         let capacity = owned.capacity();
         let sender = self.sender.lock().unwrap();
         let Some(sender) = sender.as_ref() else {
             return Err(Error::new("writer retired"));
         };
-        match sender.try_send(WriteJob::Packet(owned), capacity) {
+        match sender.try_send(job(owned), capacity) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.alive.store(false, Ordering::Release);

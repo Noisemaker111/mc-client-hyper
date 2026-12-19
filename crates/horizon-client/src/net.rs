@@ -2282,7 +2282,13 @@ fn configure(
     // or by identifying itself as Horizon via minecraft:brand) so vanilla servers receive
     // no unsolicited extension traffic.
     loop {
-        let (id, payload) = reader.recv().map_err(|e| connection_lost(e, lang))?;
+        let (id, payload) = reader
+            .recv_with_replies(|body| {
+                writer.lock().unwrap().as_ref()
+                    .ok_or_else(|| horizon_protocol::Error::new("Disconnected"))?
+                    .send_translated(body)
+            })
+            .map_err(|e| connection_lost(e, lang))?;
         match cfg::Clientbound::decode_with_payload_codecs(id, &payload, &payloads.local.codecs)
             .map_err(|e| connection_lost(e, lang))?
         {

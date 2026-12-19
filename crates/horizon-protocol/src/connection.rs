@@ -400,9 +400,10 @@ impl Connection {
         self.writer.send(body)
     }
     pub fn recv(&mut self) -> Result<(i32, Vec<u8>)> {
-        self.reader
-            .recv_with_writer(false, Some(&mut self.writer))
-            .map(|(id, payload, _)| (id, payload))
+        let writer = &mut self.writer;
+        self.reader.recv_with_replies(|body| {
+            writer.send_contents(&writer.contents(&body)?)
+        })
     }
     pub fn split(self) -> (ConnReader, ConnWriter) {
         (self.reader, self.writer)
@@ -507,10 +508,21 @@ impl ConnReader {
     fn recv_with(&mut self, keep_frame: bool) -> Result<Packet> {
         self.recv_with_writer(keep_frame, None)
     }
+
+    /// A split reader must publish replies to consumed configuration packets
+    /// before waiting for another frame. Bodies already use the peer's IDs.
+    pub fn recv_with_replies(
+        &mut self,
+        mut reply: impl FnMut(Vec<u8>) -> Result<()>,
+    ) -> Result<(i32, Vec<u8>)> {
+        self.recv_with_writer(false, Some(&mut reply))
+            .map(|(id, payload, _)| (id, payload))
+    }
+
     fn recv_with_writer(
         &mut self,
         keep_frame: bool,
-        mut writer: Option<&mut ConnWriter>,
+        mut reply: Option<&mut dyn FnMut(Vec<u8>) -> Result<()>>,
     ) -> Result<Packet> {
         if let Some((id, payload)) = self.adapter.as_ref().and_then(|a| a.next_incoming()) {
             return Ok((id, payload, None));
@@ -535,9 +547,9 @@ impl ConnReader {
                     None => return Ok(packet),
                     Some(a) => {
                         let out = a.clientbound(packet.0, packet.1)?;
-                        if let Some(writer) = writer.as_deref_mut() {
+                        if let Some(reply) = reply.as_deref_mut() {
                             for body in a.take_outgoing() {
-                                writer.send_contents(&writer.contents(&body)?)?;
+                                reply(body)?;
                             }
                         }
                         if let Some((id, payload)) = out {

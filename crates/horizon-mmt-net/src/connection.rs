@@ -124,7 +124,8 @@ impl ModdedPayloadHook for ConnectionHook {
                 {
                     return Some((
                         channel.to_owned(),
-                        encode_channel_register(&[CHANNEL_FABRIC_REGISTRY_SYNC.to_owned()]),
+                        // Fabric separates channels with NUL, with no terminator.
+                        CHANNEL_FABRIC_REGISTRY_SYNC.as_bytes().to_vec(),
                     ));
                 }
                 None
