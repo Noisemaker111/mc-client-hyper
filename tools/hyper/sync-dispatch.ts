@@ -2,7 +2,7 @@
 import { resolve } from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "af0973bc387525fe25032966ce841c5b162d0be4";
+const pin = "94619afe66d8724bb0709aab6b3907d1b9146623";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [

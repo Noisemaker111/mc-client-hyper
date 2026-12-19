@@ -961,7 +961,9 @@ fn alloc_direction(rt: &mut McRuntime, state: &mut ShimState, name: &str) -> JVa
         .find(|entry| entry.0 == name)
         .copied()
         .unwrap_or(DIRECTIONS[2]);
-    let handle = rt.heap.alloc_instance(SHIM_CLASS_DIRECTION, 1);
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_DIRECTION, 2);
+    let label = rt.heap.alloc_string(entry.0.to_owned());
+    mirror_field(rt, handle, 1, JValue::Ref(label));
     state
         .directions
         .insert(handle.0, (entry.0.to_owned(), entry.1, entry.2, entry.3, entry.4));
@@ -4278,6 +4280,16 @@ fn register_default_mod_shims_with_state(
         ));
         Ok(Some(JValue::Ref(moved)))
     });
+    // EnumProperty calls StringRepresentable through an interface. External
+    // direction constants keep a stable name alongside the numeric id.
+    for method in ["getName", "getSerializedName"] {
+        reg(loader, &state, &mut count, "net/minecraft/core/Direction", method, "()Ljava/lang/String;", |_, rt, args| {
+            let direction = recv_handle(args)?;
+            let label = rt.heap.get_field(direction, 1)
+                .map_err(|err| format!("missing direction name: {err:?}"))?;
+            Ok(Some(label))
+        });
+    }
     reg(loader, &state, &mut count, "net/minecraft/core/BlockPos", "relative", "(Lnet/minecraft/core/Direction;)Lnet/minecraft/core/BlockPos;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let dir_handle = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "relative direction missing".to_owned())?;
@@ -7551,8 +7563,17 @@ fn register_default_mod_shims_with_state(
         lock(state).object_props.entry(handle.0).or_default().insert("max_stack_size".to_owned(), JValue::I32(64));
         Ok(None)
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", |state, rt, _| {
-        let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_BLOCK_PROPERTIES, 0);
+    reg_ctx(loader, &state, &mut count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", |loader, state, rt, _| {
+        // The 1.21.1 factory constructs a new Properties. Compiled setters
+        // access its real instance fields, including constructor defaults.
+        let owner = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
+        let handle = if loader.ensure_class_loaded(owner) {
+            let instance = loader.new_instance(owner, rt)?;
+            loader.invoke_constructor(instance, owner, "()V", &[], rt)?;
+            instance
+        } else {
+            rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_BLOCK_PROPERTIES, 0)
+        };
         lock(state).object_props.entry(handle.0).or_default();
         Ok(Some(JValue::Ref(handle)))
     });
@@ -15663,6 +15684,14 @@ mod tests {
                 &mut rt,
             )
             .expect("Direction.UP");
+        for (value, label) in [(north, "north"), (up, "up")] {
+            let mut read = |method| loader.invoke_virtual(
+                value.as_ref().unwrap(), method, "()Ljava/lang/String;", &[], &mut rt,
+            ).unwrap();
+            let name = read("getName");
+            assert_eq!(read("getSerializedName"), name);
+            assert_eq!(str_value(&rt, name), label);
+        }
         let moved = call_shim(
             &mut loader,
             &mut rt,

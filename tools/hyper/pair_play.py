@@ -78,10 +78,11 @@ def play(work, game, ctl, binary, pack, *display):
                    [str(host / ("mchyper-server.exe" if os.name == "nt" else "mchyper-server")), "--serve", "--pack", ".", "--vanilla",
                     "--multiplayer", "--aot-cache", str(work / "aot"), "--bind", address] + (["--save-world"] if mode == "craft" else []))
         registered = provider.is_file() and mode in ("recipe", "item_rejoin", "removed")
-        if registered and mode != "removed":
-            command.extend(["--mod-jar", str(provider)])
-            if mode == "recipe":
-                command.append("--save-world")
+        if registered and mode == "recipe":
+            # Use the same ordinary server folder on both launches. Never
+            # supply a jar path to the host, including on the warm restart.
+            shutil.copyfile(provider, world / "mods" / "registered.jar")
+            command.append("--save-world")
         with server_log.open("w") as stream:
             server = subprocess.Popen(command, cwd=world, stdin=subprocess.PIPE,
                                       env=dict(os.environ, MCHYPER_TRACE_WIRE="1") if registered else None,
@@ -183,6 +184,8 @@ def play(work, game, ctl, binary, pack, *display):
             if mode == "item_rejoin":
                 expected = saved_items
                 check_direct_sync(server_log)
+                if (world / "mods" / "registered.jar").read_bytes() != provider.read_bytes():
+                    raise RuntimeError("The installed server provider changed across restart")
             if (not block["loaded"] or block["block"] != "minecraft:oak_planks"
                     or query("inventory")["counts"] != expected):
                 raise RuntimeError("Block or inventory mismatch at " + mode)

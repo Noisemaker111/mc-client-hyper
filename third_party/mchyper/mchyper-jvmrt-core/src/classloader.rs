@@ -3087,6 +3087,15 @@ impl ModClassLoader {
         args: &[JValue],
         rt: &mut McRuntime,
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        // A lifted enum has its own name field. Only external Direction
+        // constants need the binding, for both direct and interface calls.
+        if owner == "net/minecraft/core/Direction"
+            && matches!(name, "getName" | "getSerializedName")
+            && args.first().and_then(|v| v.as_ref()).and_then(|h| rt.heap.class_id_of(h))
+                != Some(SHIM_CLASS_DIRECTION)
+        {
+            return None;
+        }
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
         if let Some(shim) = self.context_shims.get(&key).cloned() {
             return Some(shim(self, rt, args));
@@ -5015,7 +5024,10 @@ impl ModClassLoader {
                         })?;
                         rt.heap
                             .set_field(handle, slot, value)
-                            .map_err(|err| invalid(format!("putfield {err:?}")))?;
+                            .map_err(|err| {
+                                let concrete = self.concrete_class_of_maybe(JValue::Ref(handle), rt);
+                                invalid(format!("putfield {ref_class}.{field_name}:{descriptor} on {concrete:?}: {err:?}"))
+                            })?;
                     }
                 }
                 0xB6..=0xB9 => {
