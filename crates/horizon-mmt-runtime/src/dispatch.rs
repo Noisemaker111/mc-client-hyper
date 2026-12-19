@@ -114,6 +114,14 @@ impl ClientMethods {
         loader: &str,
         jars: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
     ) -> Result<Self, String> {
+        Self::start_version(loader, "", jars)
+    }
+
+    pub fn start_version<'a>(
+        loader: &str,
+        version: &str,
+        jars: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
+    ) -> Result<Self, String> {
         let mut paths = Vec::new();
         let mut managed = BTreeSet::new();
         let mut main = Vec::new();
@@ -151,6 +159,11 @@ impl ClientMethods {
         }
         let mut methods = Self::new(paths);
         methods.managed = managed;
+        if (!main.is_empty() || !client.is_empty())
+            && let Some(table) = crate::names::load(version)?
+        {
+            methods.machine().loader.set_intermediary(Arc::new(table));
+        }
         // Fabric invokes all common initializers before any client initializer.
         for (name, owners) in [("onInitialize", main), ("onInitializeClient", client)] {
             for owner in owners {

@@ -34,7 +34,7 @@ pub const CHANNEL_REGISTER_NEOFORGE: &str = "neoforge:register";
 /// Legacy FML handshake channel (login phase).
 pub const CHANNEL_FML_HANDSHAKE: &str = "fml:handshake";
 /// Fabric registry sync channel (configuration phase).
-pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync";
+pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync/direct";
 
 /// Mod loader whose login handshake this client speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ pub struct ModdedHandshake {
 
 impl ModdedHandshake {
     pub fn new(loader: ModLoader, server_version: ServerVersion) -> Self {
-        Self {
+        let mut handshake = Self {
             loader,
             server_version,
             phase: HandshakePhase::Init,
@@ -232,7 +232,12 @@ impl ModdedHandshake {
             common_play: Vec::new(),
             login_queries: Vec::new(),
             transcript: Vec::new(),
+        };
+        if loader == ModLoader::Fabric && server_version == ServerVersion::V1_21_1 {
+            handshake.register_channel(CHANNEL_FABRIC_REGISTRY_SYNC, Phase::Configuration, Flow::ToClient, "1", true)
+                .expect("valid built-in Fabric configuration channel");
         }
+        handshake
     }
 
     /// The version-aware session this handshake rides on, if the caller wants

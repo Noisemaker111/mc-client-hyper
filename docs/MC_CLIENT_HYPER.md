@@ -19,7 +19,13 @@ Run `bun tools/hyper/sift.ts test --crate horizon-mmt-runtime` with a JDK to com
 
 For Fabric initializers in the supported named API, direct registry writes select which mounted block and item declarations reach the content provider. The host validates all required declarations before replacing the installed session. A model alone cannot publish an entry in a namespace with an executed initializer. A registered block can exist without its inventory item. Missing content declarations fail installation with the unresolved key. Discovery reports still describe available assets. A namespace outside this execution path retains the existing asset-based behavior.
 
-Run `bun tools/registry-calls.ts --horizon` in the sibling server checkout for the offline comparison. To replay one trusted output directory from here, run `cargo run --locked -p horizon-mmt-cli --example registry_calls -- RUN`. This tests the inputs to the content provider. Deferred suppliers, intermediary-name translation, custom state behavior, server IDs and desktop gameplay are separate boundaries.
+Run `bun tools/registry-calls.ts --horizon` in the sibling server checkout for the offline comparison. To replay one trusted output directory from here, run `cargo run --locked -p horizon-mmt-cli --example registry_calls -- RUN`. This tests the inputs to the content provider.
+
+For Fabric 1.21.1, a versioned session uses the local MMT VersionMap snapshot selected by the exact mappings path, version manifest and intermediary archive metadata. A fresh installation still needs that snapshot provisioned. The loader translates exact references and descriptors. Inherited member discovery, mixins, reflection and deferred suppliers remain open.
+
+Generate the named and packaged cases together with `bun tools/registry-calls.ts --fabric --horizon` in the server checkout. Repeat with `bun tools/registry-calls.ts --replay RUN --horizon` after Rust changes. The test feeds Fabric API 0.116.18 direct sync packets to two 1.21.1 connections and checks both slot updates and creative writes. The local registry report uses the initializer's item names with deliberately different test IDs. Missing names, invalid transfers and incomplete synchronization block play. Modded non-item registry entries still require additional bindings.
+
+Use `bun tools/registry-calls.ts --replay RUN --client-stacks` in that checkout to exercise the game item decoder on Compute. The remaining boundary is a live inventory backed by the game's generated registry report. Crafting, placing, saving, rejoining and rollback require separate evidence.
 
 Routine checks run synthetic model and renderer cases. To run the two full archive checks, set `HORIZON_MMT_ATM10_MODS` to an isolated mods directory and run `cargo test -p horizon-mmt-assets -p horizon-mmt-render live_atm10_ -- --ignored`. The small reference comparison remains part of the default client report.
 

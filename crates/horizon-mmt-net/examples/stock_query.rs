@@ -1,3 +1,5 @@
+#[path = "support/slots.rs"]
+mod slots;
 use horizon_mmt_net::{ModLoader, ModdedHandshake};
 use horizon_protocol::{
     adapter::ServerVersion,
@@ -148,9 +150,8 @@ fn packet_probe(run: &Value, items: &horizon_mmt_net::frozen::Snapshot) {
     use horizon_protocol::{
         State,
         adapter::{Session, session::register_modded_payload_hook},
-        buf::{Codec, Reader, Writer},
+        buf::{Reader, Writer},
         ids,
-        packets::{Empty, configuration, handshake, login, play},
     };
     let version = ServerVersion::V1_21_1;
     let entries: Vec<_> = items
@@ -181,33 +182,7 @@ fn packet_probe(run: &Value, items: &horizon_mmt_net::frozen::Snapshot) {
         s.clientbound(version.clientbound_id_down(state, id).unwrap(), payload)
             .unwrap()
     };
-    s.serverbound(
-        &handshake::Serverbound::Intention(handshake::Intention {
-            protocol: version.protocol(),
-            host: "localhost".into(),
-            port: 25565,
-            intent: handshake::LOGIN,
-        })
-        .encode(),
-    )
-    .unwrap();
-    let mut success = Writer::new();
-    login::GameProfile::write(
-        &login::GameProfile {
-            uuid: 1,
-            name: "Probe".into(),
-            properties: Vec::new(),
-        },
-        &mut success,
-    );
-    success.bool(false);
-    send(
-        State::Login,
-        ids::login::clientbound::LOGIN_FINISHED,
-        success.data,
-    );
-    s.serverbound(&login::Serverbound::LoginAcknowledged(Empty).encode())
-        .unwrap();
+    slots::login(&s);
     for packet in run["packets"].as_array().unwrap() {
         let channel = packet["channel"].as_str().unwrap();
         if !channel.starts_with("neoforge:frozen_registry") {
@@ -231,57 +206,9 @@ fn packet_probe(run: &Value, items: &horizon_mmt_net::frozen::Snapshot) {
         horizon_mmt_net::frozen::COMPLETE
     );
     assert_eq!(ack.remaining(), 0);
-    send(
-        State::Configuration,
-        ids::configuration::clientbound::FINISH_CONFIGURATION,
-        Vec::new(),
-    );
-    s.serverbound(&configuration::Serverbound::FinishConfiguration(Empty).encode())
-        .unwrap();
+    slots::play(&s);
     for (i, (server, key)) in entries.iter().enumerate() {
-        let mut w = Writer::new();
-        w.u8(0);
-        w.varint(300);
-        w.i16(36);
-        w.varint(3);
-        w.varint(**server);
-        w.varint(0);
-        w.varint(0);
-        let (id, body) = send(
-            State::Play,
-            ids::play::clientbound::CONTAINER_SET_SLOT,
-            w.data,
-        )
-        .unwrap();
-        let play::Clientbound::ContainerSetSlot(update) =
-            play::Clientbound::decode(id, &body).unwrap()
-        else {
-            panic!("wrong packet")
-        };
-        let stack = update.item.as_ref().unwrap();
-        assert_eq!((stack.item, stack.count), (5000 - i as i32, 3), "{key}");
-        let out = s
-            .serverbound(
-                &play::Serverbound::SetCreativeModeSlot(play::SetCreativeModeSlot {
-                    slot: 36,
-                    item: update.item,
-                })
-                .encode(),
-            )
-            .unwrap()
-            .unwrap();
-        let mut r = Reader::new(&out);
-        assert_eq!(
-            r.varint().unwrap(),
-            version
-                .serverbound_id(State::Play, ids::play::serverbound::SET_CREATIVE_MODE_SLOT)
-                .unwrap()
-        );
-        assert_eq!(
-            (r.i16().unwrap(), r.varint().unwrap(), r.varint().unwrap()),
-            (36, 3, **server)
-        );
-        assert_eq!(r.rest(), &[0, 0]);
+        slots::roundtrip(&s, **server, 5000 - i as i32, key, |_| {});
     }
     std::fs::remove_file(report).unwrap();
     std::fs::remove_dir(root).unwrap();

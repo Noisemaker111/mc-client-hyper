@@ -7,6 +7,9 @@
 //! shims registered per `(owner, name, descriptor)`; a shim runs in
 //! Rust against the live [`McRuntime`] and may mutate it.
 
+#[path = "intermediary.rs"]
+pub mod intermediary;
+
 use crate::heap::{
     ClassId, JValue, ObjHandle, CLASS_ARRAY_LIST, CLASS_BLOCK_POS, CLASS_HASH_MAP, CLASS_ITEM_STACK,
     CLASS_LEVEL, CLASS_OBJECT, CLASS_STRING,
@@ -1583,6 +1586,7 @@ pub struct ModClassLoader {
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
     class_objects: BTreeMap<ObjHandle, String>,
     class_object_by_name: BTreeMap<String, ObjHandle>,
+    intermediary: Option<Arc<intermediary::Intermediary>>,
     application_index: Option<Arc<PlatformClassIndex>>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
@@ -1614,6 +1618,11 @@ impl ModClassLoader {
             next_class_id: FIRST_CUSTOM_CLASS_ID,
             ..Self::default()
         }
+    }
+
+    /// Supply the session's MMT name table before defining any classes.
+    pub fn set_intermediary(&mut self, names: Arc<intermediary::Intermediary>) {
+        self.intermediary = Some(names);
     }
 
     /// Lazily define selected mod jars with the same strict initialization
@@ -1671,7 +1680,10 @@ impl ModClassLoader {
     /// class id, seeding its static defaults, and rebuilding every
     /// loaded class's inherited field layout / vtable.
     pub fn define_class_bytes(&mut self, bytes: &[u8]) -> Result<String, ClassLoadError> {
-        let parsed = parse_jvm_class(bytes)?;
+        let mut parsed = parse_jvm_class(bytes)?;
+        if let Some(names) = &self.intermediary {
+            names.link(&mut parsed)?;
+        }
         let name = parsed.name.clone();
         self.ensure_class_id(&name);
         for field in &parsed.fields {

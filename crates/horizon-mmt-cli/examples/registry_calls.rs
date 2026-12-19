@@ -21,6 +21,7 @@ fn main() -> Result<(), String> {
         ids
     };
     let mut baseline = None;
+    let mut providers = serde_json::Map::new();
     for name in ["full", "reduced", "broken"] {
         let path = dir.join(format!("{name}.jar"));
         let surface = extract_wire_surface(&path).map_err(|e| e.to_string())?;
@@ -32,8 +33,9 @@ fn main() -> Result<(), String> {
         let before = (content[0].block_ids(), content[0].item_ids());
         assert!(before.1.iter().any(|id| id == "probe:decoy"));
         assert_eq!(baseline.get_or_insert_with(|| before.clone()), &before);
-        let started = ClientMethods::start(
+        let started = ClientMethods::start_version(
             "fabric",
+            "1.21.1",
             [(path.as_path(), surface.fabric_descriptor.as_deref())],
         );
         if name == "broken" {
@@ -65,7 +67,12 @@ fn main() -> Result<(), String> {
             assert!(blocks.is_empty());
             assert_eq!(items, expected("REDUCED="));
         }
+        providers.insert(name.to_owned(), serde_json::json!(items));
         println!("{name} blocks={blocks:?} items={items:?}");
+    }
+    if let Some(output) = std::env::args_os().nth(2) {
+        std::fs::write(output, serde_json::to_vec(&providers).unwrap())
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

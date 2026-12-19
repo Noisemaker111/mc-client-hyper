@@ -20,6 +20,8 @@ pub trait ModdedPayloadHook: Send + Sync {
     fn registry_overrides(&self) -> Option<Arc<super::ids::RegistryOverrides>> { None }
     fn on_login_custom_query(&self, _: ServerVersion, _: i32, _: &str, _: &[u8]) -> Option<Option<Vec<u8>>> { None }
     fn on_config_custom_payload(&self, _: ServerVersion, _: &str, _: &[u8]) -> Option<(String, Vec<u8>)> { None }
+    /// Reject a failed synchronization immediately, or an incomplete one before play.
+    fn validate_configuration(&self, _finishing: bool) -> Result<()> { Ok(()) }
     fn remap_registry_id(&self, _: ServerVersion, _: &str, _: i32) -> Option<i32> { None }
 }
 
@@ -199,6 +201,9 @@ impl Session {
                 self.set_reading(State::Configuration)
             }
             (State::Configuration, ids::configuration::clientbound::FINISH_CONFIGURATION) => {
+                if let Some(hook) = &self.hook {
+                    hook.validate_configuration(true)?;
+                }
                 self.set_reading(State::Play)
             }
             (State::Play, ids::play::clientbound::START_CONFIGURATION) => {
@@ -215,6 +220,11 @@ impl Session {
         }
         if self.handle_modded_payload(state, pinned, &payload) {
             return Ok(None);
+        }
+        if state == State::Configuration && pinned == ids::configuration::clientbound::CUSTOM_PAYLOAD
+            && let Some(hook) = &self.hook
+        {
+            hook.validate_configuration(false)?;
         }
         // A packet the translation can't read goes on as it came, as an unknown packet would: Horizon's
         // own reader then skips it or reports it, rather than the connection dropping here.

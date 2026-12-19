@@ -20,6 +20,7 @@
 
 pub mod connection;
 pub mod extractor;
+pub mod fabric;
 pub mod frozen;
 pub mod handshake;
 pub mod remap;

@@ -7,6 +7,7 @@ pub mod dispatch;
 pub mod gui_shims;
 pub mod host_abi;
 pub mod lifecycle_shims;
+mod names;
 pub mod shim_resolver;
 
 pub use host_abi::{

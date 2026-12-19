@@ -2,7 +2,7 @@
 import { resolve } from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "83a2cda84a5b0bad407022aa2d06e3f06a9cd44f";
+const pin = "1684ca7261ec3cdcbe4aebad8bdc6e264664298f";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -10,6 +10,7 @@ const files = [
   "mchyper-aot/src/cranelift_jit.rs",
   "mchyper-aot/src/real_mod_aot.rs",
   "mchyper-jvmrt/src/classloader.rs",
+  "mchyper-jvmrt/src/intermediary.rs",
   "mchyper-jvmrt/src/mc_thunks.rs",
   "mchyper-jvmrt/src/mod_shims.rs",
   "mchyper-jvmrt/src/platform_loader.rs",

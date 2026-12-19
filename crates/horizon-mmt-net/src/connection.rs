@@ -1,7 +1,7 @@
 //! Connection-local loader negotiation. A reconnect must never inherit another world's network ids.
 use crate::{
-    CHANNEL_FML_HANDSHAKE, CHANNEL_REGISTER_MINECRAFT, HandshakePhase, ModdedHandshake,
-    encode_channel_register, frozen,
+    CHANNEL_FABRIC_REGISTRY_SYNC, CHANNEL_FML_HANDSHAKE, CHANNEL_REGISTER_MINECRAFT,
+    HandshakePhase, ModLoader, ModdedHandshake, encode_channel_register, fabric, frozen,
 };
 use horizon_protocol::{
     adapter::{ServerVersion, ids::RegistryOverrides, session::ModdedPayloadHook},
@@ -15,6 +15,7 @@ use std::{
 pub struct ConnectionHook {
     handshake: Mutex<ModdedHandshake>,
     sync: Mutex<frozen::FrozenSync>,
+    fabric: Mutex<fabric::Transfer>,
     root: PathBuf,
     overrides: RwLock<Option<Arc<RegistryOverrides>>>,
 }
@@ -24,13 +25,13 @@ impl ConnectionHook {
         Self {
             handshake: Mutex::new(handshake),
             sync: Mutex::default(),
+            fabric: Mutex::default(),
             root: root.to_owned(),
             overrides: RwLock::default(),
         }
     }
 
-    fn bind(&self, sync: &frozen::FrozenSync) -> Option<()> {
-        let items = sync.active().get("minecraft:item")?;
+    fn bind(&self, items: &frozen::Snapshot) -> Result<(), String> {
         let mut table = RegistryOverrides::default();
         let mut local = None;
         for (server, name) in &items.ids {
@@ -39,24 +40,39 @@ impl ConnectionHook {
                 continue;
             }
             if local.is_none() {
-                if self.root.as_os_str().is_empty() {
-                    return None;
-                }
-                local = Some(Builtin::load(&Builtin::find(&self.root)?).ok()?);
+                let path = (!self.root.as_os_str().is_empty())
+                    .then(|| Builtin::find(&self.root))
+                    .flatten()
+                    .ok_or("Missing prepared client registries")?;
+                local = Some(Builtin::load(&path).map_err(|e| e.to_string())?);
             }
-            let id = local.as_ref()?.get("minecraft:item")?.id(name)?;
+            let id = local
+                .as_ref()
+                .and_then(|builtin| builtin.get("minecraft:item"))
+                .and_then(|registry| registry.id(name))
+                .ok_or_else(|| format!("Server item {name} is missing from the client registry"))?;
             if !table.bind_item(*server, id) {
-                return None;
+                return Err(format!("Conflicting registry binding for {name}"));
             }
         }
-        *self.overrides.write().ok()? = Some(Arc::new(table));
-        Some(())
+        *self
+            .overrides
+            .write()
+            .map_err(|_| "Registry lock poisoned")? = Some(Arc::new(table));
+        Ok(())
     }
 }
 
 impl ModdedPayloadHook for ConnectionHook {
     fn registry_overrides(&self) -> Option<Arc<RegistryOverrides>> {
         self.overrides.read().ok()?.clone()
+    }
+
+    fn validate_configuration(&self, finishing: bool) -> horizon_protocol::Result<()> {
+        self.fabric
+            .lock()
+            .map_err(|_| horizon_protocol::Error::new("Registry lock poisoned"))?
+            .validate(finishing)
     }
 
     fn on_login_custom_query(
@@ -102,23 +118,45 @@ impl ModdedPayloadHook for ConnectionHook {
             }
             CHANNEL_REGISTER_MINECRAFT => {
                 h.on_register_payload(channel, payload).ok()?;
+                if h.loader == ModLoader::Fabric
+                    && version == ServerVersion::V1_21_1
+                    && !std::mem::replace(&mut self.fabric.lock().ok()?.advertised, true)
+                {
+                    return Some((
+                        channel.to_owned(),
+                        encode_channel_register(&[CHANNEL_FABRIC_REGISTRY_SYNC.to_owned()]),
+                    ));
+                }
                 None
             }
+            CHANNEL_FABRIC_REGISTRY_SYNC
+                if h.loader == ModLoader::Fabric && version == ServerVersion::V1_21_1 =>
+            {
+                // The peer cannot play on stale IDs after a new transfer begins.
+                *self.overrides.write().ok()? = None;
+                self.fabric
+                    .lock()
+                    .ok()?
+                    .receive(payload, |items| self.bind(items))
+                    .then(|| (fabric::COMPLETE.to_owned(), Vec::new()))
+            }
             frozen::START | frozen::SNAPSHOT | frozen::COMPLETE
-                if version == ServerVersion::V1_21_1 =>
+                if h.loader == ModLoader::NeoForge121 && version == ServerVersion::V1_21_1 =>
             {
                 let mut sync = self.sync.lock().ok()?;
                 if !sync.receive(channel, payload).ok()? {
                     return None;
                 }
-                self.bind(&sync)?;
+                self.bind(sync.active().get("minecraft:item")?).ok()?;
                 Some((channel.to_owned(), Vec::new()))
             }
             "c:version" | "c:register" | "neoforge:register" => Some((
                 channel.to_owned(),
                 h.configuration_reply(channel, payload).ok()?,
             )),
-            _ if version == ServerVersion::V1_21_1 && !h.builtin.is_empty() => crate::tasks::reply(&h,channel,payload),
+            _ if version == ServerVersion::V1_21_1 && !h.builtin.is_empty() => {
+                crate::tasks::reply(&h, channel, payload)
+            }
             _ => None,
         }
     }

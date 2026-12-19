@@ -152,8 +152,9 @@ pub fn install_session(session: ModpackSession) -> Result<(), String> {
 }
 
 fn activate(mut session: ModpackSession) -> Result<SessionSummary, String> {
-    let methods = ClientMethods::start(
+    let methods = ClientMethods::start_version(
         &session.loader,
+        &session.mc_version,
         session.content_mods.iter().zip(&session.wire_surfaces).map(|(m, surface)| {
             (m.jar.path.as_path(), surface.fabric_descriptor.as_deref())
         }),
