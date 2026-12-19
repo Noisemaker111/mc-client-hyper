@@ -56,7 +56,13 @@ pub fn play(s: &Session) {
     s.serverbound(&configuration::Serverbound::FinishConfiguration(Empty).encode())
         .unwrap();
 }
-pub fn roundtrip(s: &Session, server: i32, local: i32, key: &str, observe: impl FnOnce(&Stack)) {
+pub fn roundtrip(
+    s: &Session,
+    server: i32,
+    local: i32,
+    key: &str,
+    apply: impl FnOnce(play::ContainerSetSlot) -> Option<Stack>,
+) {
     let version = VERSION;
     let send = |state, id, payload| {
         s.clientbound(version.clientbound_id_down(state, id).unwrap(), payload)
@@ -83,14 +89,13 @@ pub fn roundtrip(s: &Session, server: i32, local: i32, key: &str, observe: impl 
     assert_eq!((update.container, update.slot), (0, 36));
     let stack = update.item.as_ref().unwrap();
     assert_eq!((stack.item, stack.count), (local, 3), "{key}");
-    observe(stack);
+    let item = apply(update);
+    let returned = item.as_ref().expect("inventory did not return the stack");
+    assert_eq!((returned.item, returned.count), (local, 3), "{key}");
     let out = s
         .serverbound(
-            &play::Serverbound::SetCreativeModeSlot(play::SetCreativeModeSlot {
-                slot: 36,
-                item: update.item,
-            })
-            .encode(),
+            &play::Serverbound::SetCreativeModeSlot(play::SetCreativeModeSlot { slot: 36, item })
+                .encode(),
         )
         .unwrap()
         .unwrap();

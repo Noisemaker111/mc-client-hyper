@@ -208,7 +208,7 @@ fn packet_probe(run: &Value, items: &horizon_mmt_net::frozen::Snapshot) {
     assert_eq!(ack.remaining(), 0);
     slots::play(&s);
     for (i, (server, key)) in entries.iter().enumerate() {
-        slots::roundtrip(&s, **server, 5000 - i as i32, key, |_| {});
+        slots::roundtrip(&s, **server, 5000 - i as i32, key, |update| update.item);
     }
     std::fs::remove_file(report).unwrap();
     std::fs::remove_dir(root).unwrap();

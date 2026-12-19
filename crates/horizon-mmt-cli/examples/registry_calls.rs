@@ -22,6 +22,7 @@ fn main() -> Result<(), String> {
     };
     let mut baseline = None;
     let mut providers = serde_json::Map::new();
+    let mut registrations = serde_json::Map::new();
     for name in ["full", "reduced", "broken"] {
         let path = dir.join(format!("{name}.jar"));
         let surface = extract_wire_surface(&path).map_err(|e| e.to_string())?;
@@ -67,11 +68,21 @@ fn main() -> Result<(), String> {
             assert!(blocks.is_empty());
             assert_eq!(items, expected("REDUCED="));
         }
+        registrations.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "owners": methods.managed_namespaces(), "writes": methods.registry_writes(),
+            }),
+        );
         providers.insert(name.to_owned(), serde_json::json!(items));
         println!("{name} blocks={blocks:?} items={items:?}");
     }
     if let Some(output) = std::env::args_os().nth(2) {
         std::fs::write(output, serde_json::to_vec(&providers).unwrap())
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(output) = std::env::args_os().nth(3) {
+        std::fs::write(output, serde_json::to_vec(&registrations).unwrap())
             .map_err(|e| e.to_string())?;
     }
     Ok(())

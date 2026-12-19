@@ -82,8 +82,8 @@ fn fragmented_transfer_rejects_partial_replacement_and_recovers() {
     }
     assert_eq!(receive(&[]), Some((COMPLETE.to_string(), vec![])));
     slots::play(&s);
-    slots::roundtrip(&s, 7000, 4101, "a:x", |_| {});
-    slots::roundtrip(&s, 7004, 4100, "a:y", |_| {});
+    slots::roundtrip(&s, 7000, 4101, "a:x", |update| update.item);
+    slots::roundtrip(&s, 7004, 4100, "a:y", |update| update.item);
     fs::remove_file(report).unwrap();
     fs::remove_dir(root).unwrap();
 }

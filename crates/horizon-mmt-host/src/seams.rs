@@ -111,15 +111,24 @@ impl Declarations {
 fn extra_content_mods_provider(
     base: &std::path::Path,
 ) -> Result<Vec<horizon_client::mod_content::ContentMod>, String> {
-    use horizon_protocol::registry::Builtin;
     let state = shared().lock();
     let Some(session) = state.session.as_ref() else {
         return Ok(Vec::new());
     };
+    content_for_jars(base, &session.content_mods)
+}
+
+/// Group mounted, registration-filtered declarations against this base report.
+#[cfg(feature = "client-seam")]
+pub fn content_for_jars(
+    base: &std::path::Path,
+    jars: &[horizon_mmt_assets::PerJarContentMod],
+) -> Result<Vec<horizon_client::mod_content::ContentMod>, String> {
+    use horizon_protocol::registry::Builtin;
     let path = Builtin::find(base).ok_or_else(|| format!("missing registry report in {}", base.display()))?;
     let registry = Builtin::load(&path).map_err(|e| format!("registry {}: {e}",path.display()))?;
     let mut entries = Declarations::default();
-    for jar in &session.content_mods {
+    for jar in jars {
         entries.add(&jar.info.mod_id, &jar.blocks, &jar.items, &registry);
     }
     Ok(entries
