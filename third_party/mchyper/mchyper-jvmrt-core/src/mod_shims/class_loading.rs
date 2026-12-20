@@ -4,6 +4,7 @@ use super::*;
 use crate::classloader::SHIM_CLASS_CLASS_LOADER;
 
 mod resources;
+mod value_map;
 
 const LOADER: &str = "java/lang/ClassLoader";
 const LOOKUP: &str = "(Ljava/lang/String;)Ljava/lang/Class;";
@@ -15,6 +16,7 @@ pub(super) struct Loaders {
     platform: Option<ObjHandle>,
     initiated: HashSet<(ObjHandle, String)>,
     urls: HashMap<ObjHandle, resources::Location>,
+    value_maps: HashMap<ObjHandle, ObjHandle>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -215,6 +217,7 @@ pub(super) fn register(
     count: &mut usize,
 ) {
     resources::register(loader, state, count);
+    value_map::register(loader, state, count);
     // Bind lookup natives only when the real ClassLoader initializer reaches
     // registerNatives. Dynamic class definition remains unsupported.
     reg_ctx(

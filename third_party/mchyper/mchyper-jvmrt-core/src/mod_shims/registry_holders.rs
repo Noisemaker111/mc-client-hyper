@@ -399,7 +399,7 @@ fn optional(
     alloc_optional(rt, &mut st, holder.map(JValue::Ref))
 }
 
-fn holder_slots(
+pub(super) fn holder_slots(
     rt: &McRuntime,
     args: &[JValue],
 ) -> Result<(ObjHandle, JValue, JValue, JValue), String> {

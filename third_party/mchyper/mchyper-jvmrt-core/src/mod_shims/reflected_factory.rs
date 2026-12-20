@@ -10,6 +10,10 @@
 //! dispatches through the loader, including primitive-return boxing and
 //! `InvocationTargetException` wrapping. Shapes the loader cannot execute
 //! fail explicitly instead of returning a fabricated result.
+mod constructors;
+
+pub(super) use constructors::Constructor;
+
 use super::*;
 use crate::classloader::SHIM_CLASS_METHOD;
 
@@ -95,46 +99,38 @@ fn class_mirror_fragment(name: &str) -> String {
     format!("L{internal};")
 }
 
-/// Parameter types requested by `getDeclaredMethod`: `null` array means no
-/// parameters (JDK); a `null` element can never match (JDK raises
-/// `NoSuchMethodException`, signaled here with `None`).
+/// Parameter types requested by `getDeclaredMethod` / `getConstructor` /
+/// `getDeclaredConstructor`: `null` array means no parameters (JDK); a `null`
+/// element can never match (JDK raises `NoSuchMethodException`, signaled here
+/// with `None`).
 fn requested_params(
     loader: &mut ModClassLoader,
     rt: &McRuntime,
     value: JValue,
+    caller: &str,
 ) -> Result<Option<Vec<String>>, ClassLoadError> {
     if is_null_value(value) {
         return Ok(Some(Vec::new()));
     }
     let Some(array) = value.as_ref() else {
-        return Err("getDeclaredMethod parameterTypes is not an array"
-            .to_owned()
-            .into());
+        return Err(format!("{caller} parameterTypes is not an array").into());
     };
     let Some(len) = array_len_of(rt, array) else {
-        return Err("getDeclaredMethod parameterTypes is not an array"
-            .to_owned()
-            .into());
+        return Err(format!("{caller} parameterTypes is not an array").into());
     };
     let mut out = Vec::with_capacity(len);
     for index in 0..len {
         let Some(elem) = array_elem_of(rt, array, index) else {
-            return Err("getDeclaredMethod parameterTypes is not an array"
-                .to_owned()
-                .into());
+            return Err(format!("{caller} parameterTypes is not an array").into());
         };
         if is_null_value(elem) {
             return Ok(None);
         }
         let Some(handle) = elem.as_ref() else {
-            return Err("getDeclaredMethod parameter type is not a Class"
-                .to_owned()
-                .into());
+            return Err(format!("{caller} parameter type is not a Class").into());
         };
         let Some(name) = loader.class_name_of_object(handle) else {
-            return Err("getDeclaredMethod parameter type is not a Class"
-                .to_owned()
-                .into());
+            return Err(format!("{caller} parameter type is not a Class").into());
         };
         out.push(class_mirror_fragment(name));
     }
@@ -289,30 +285,50 @@ fn convert_argument(
     Err(format!("unsupported reflective argument descriptor {formal}").into())
 }
 
-fn collect_invoke_args(rt: &McRuntime, value: JValue) -> Result<Vec<JValue>, ClassLoadError> {
+fn collect_invoke_args(
+    rt: &McRuntime,
+    value: JValue,
+    caller: &str,
+) -> Result<Vec<JValue>, ClassLoadError> {
     if is_null_value(value) {
         return Ok(Vec::new());
     }
     let Some(array) = value.as_ref() else {
-        return Err(ClassLoadError::NativeBridgeError(
-            "Method.invoke args is not an array".to_owned(),
-        ));
+        return Err(ClassLoadError::NativeBridgeError(format!(
+            "{caller} args is not an array"
+        )));
     };
     let Some(len) = array_len_of(rt, array) else {
-        return Err(ClassLoadError::NativeBridgeError(
-            "Method.invoke args is not an array".to_owned(),
-        ));
+        return Err(ClassLoadError::NativeBridgeError(format!(
+            "{caller} args is not an array"
+        )));
     };
     let mut out = Vec::with_capacity(len);
     for index in 0..len {
         let Some(elem) = array_elem_of(rt, array, index) else {
-            return Err(ClassLoadError::NativeBridgeError(
-                "Method.invoke args is not an array".to_owned(),
-            ));
+            return Err(ClassLoadError::NativeBridgeError(format!(
+                "{caller} args is not an array"
+            )));
         };
         out.push(elem);
     }
     Ok(out)
+}
+
+fn wrap_invocation_target(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    cause: ObjHandle,
+) -> ClassLoadError {
+    let error = loader.implicit_exception("java/lang/reflect/InvocationTargetException", rt);
+    if let ClassLoadError::JavaException {
+        object: wrapper, ..
+    } = &error
+    {
+        set_object_prop(&mut lock(state), *wrapper, "cause", JValue::Ref(cause));
+    }
+    error
 }
 
 pub(super) fn register(
@@ -342,7 +358,7 @@ pub(super) fn register(
                 return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
             }
             let name = str_arg(rt, args, 1)?;
-            let params = requested_params(loader, rt, args[2])?;
+            let params = requested_params(loader, rt, args[2], "getDeclaredMethod")?;
             let Some(params) = params else {
                 return Err(loader.implicit_exception("java/lang/NoSuchMethodException", rt));
             };
@@ -430,7 +446,7 @@ pub(super) fn register(
                 )
                 .into());
             };
-            let raw_args = collect_invoke_args(rt, args[2])?;
+            let raw_args = collect_invoke_args(rt, args[2], "Method.invoke")?;
             if raw_args.len() != formals.len() {
                 return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
             }
@@ -497,35 +513,30 @@ pub(super) fn register(
                     }
                 }
                 Err(ClassLoadError::JavaException { object, .. }) => {
-                    let error = loader
-                        .implicit_exception("java/lang/reflect/InvocationTargetException", rt);
-                    if let ClassLoadError::JavaException {
-                        object: wrapper, ..
-                    } = &error
-                    {
-                        set_object_prop(&mut lock(state), *wrapper, "cause", JValue::Ref(object));
-                    }
-                    Err(error)
+                    Err(wrap_invocation_target(loader, state, rt, object))
                 }
                 Err(other) => Err(other),
             }
         },
     );
-    reg(
-        loader,
-        state,
-        count,
-        "java/lang/reflect/InvocationTargetException",
-        "getCause",
-        "()Ljava/lang/Throwable;",
-        |state, _, args| {
-            Ok(Some(object_prop_get(
-                &lock(state),
-                recv_handle(args)?,
-                "cause",
-            )))
-        },
-    );
+    for method in ["getCause", "getTargetException"] {
+        reg(
+            loader,
+            state,
+            count,
+            "java/lang/reflect/InvocationTargetException",
+            method,
+            "()Ljava/lang/Throwable;",
+            |state, _, args| {
+                Ok(Some(object_prop_get(
+                    &lock(state),
+                    recv_handle(args)?,
+                    "cause",
+                )))
+            },
+        );
+    }
+    constructors::register(loader, state, count);
 }
 
 #[cfg(test)]

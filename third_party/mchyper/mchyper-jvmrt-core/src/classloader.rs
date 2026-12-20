@@ -235,6 +235,8 @@ pub struct CapturedLambda {
 /// One declared method's bytecode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MethodCode {
+    /// Original method_info flags, including constructor access and varargs.
+    pub access_flags: u16,
     /// JVM ACC_PUBLIC bit for reflective access checks.
     pub is_public: bool,
     /// Method name (`<init>` / `<clinit>` for constructors).
@@ -1146,6 +1148,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
             }
         }
         methods.push(MethodCode {
+            access_flags: access,
             is_public: access & 0x0001 != 0,
             name: method_name,
             descriptor,
@@ -2249,6 +2252,7 @@ impl ModClassLoader {
             SHIM_CLASS_FILE_SYSTEM => "java/nio/file/FileSystem",
             SHIM_CLASS_DIST => "net/neoforged/api/distmarker/Dist",
             SHIM_CLASS_METHOD => "java/lang/reflect/Method",
+            SHIM_CLASS_CONSTRUCTOR => "java/lang/reflect/Constructor",
             SHIM_CLASS_SERVICE_PROVIDER => "java/util/ServiceLoader$Provider",
             SHIM_CLASS_SERVICE_LOADER => "java/util/ServiceLoader",
             SHIM_CLASS_DATA_COMPONENT_BUILDER => "net/minecraft/core/component/DataComponentType$Builder",
@@ -3945,7 +3949,8 @@ impl ModClassLoader {
             SHIM_CLASS_DATA_COMPONENT => &["net/minecraft/core/component/DataComponentType"],
             SHIM_CLASS_VOXEL_SHAPE => &["net/minecraft/world/phys/shapes/VoxelShape"],
             SHIM_CLASS_TAG_KEY => &["net/minecraft/tags/TagKey"],
-            SHIM_CLASS_CONSTRUCTOR => &["java/lang/reflect/Constructor"],
+            SHIM_CLASS_CONSTRUCTOR => &["java/lang/reflect/Constructor", "java/lang/reflect/Executable",
+                "java/lang/reflect/AccessibleObject", "java/lang/reflect/Member", "java/lang/reflect/AnnotatedElement"],
             SHIM_CLASS_CREATIVE_TAB => &[
                 "net/minecraft/world/item/CreativeModeTab",
                 "net/minecraft/world/item/CreativeModeTab$Builder",

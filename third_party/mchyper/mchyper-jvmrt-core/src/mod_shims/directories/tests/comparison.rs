@@ -117,6 +117,20 @@ public class LegacyFileCalls {
     public static String legacyRead(String root) throws IOException {
         Path dir = Path.of(root, "config");
         Path p = dir.resolve("legacy-read.txt");
+        String original = System.getProperty("line.separator");
+        System.setProperty("line.separator", "changed");
+        try {
+            String sep = System.lineSeparator();
+            if (!original.equals(sep) || System.lineSeparator() != sep)
+                throw new AssertionError("line separator changed after property mutation");
+            try (PrintWriter out = new PrintWriter(new FileOutputStream(p.toFile()))) {
+                out.println("one");
+                out.println();
+            }
+            if (!Files.readString(p).equals("one" + sep + sep)) throw new AssertionError("bad newlines");
+        } finally {
+            System.setProperty("line.separator", original);
+        }
         Files.writeString(p, "ABCDE");
         StringBuilder out = new StringBuilder();
         FileInputStream fis = new FileInputStream(p.toFile());

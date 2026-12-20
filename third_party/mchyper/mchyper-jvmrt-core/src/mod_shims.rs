@@ -30,6 +30,7 @@ mod platform_properties;
 mod public_fields;
 mod reflected_factory;
 pub(crate) mod reflected_fields;
+mod registry_codecs;
 mod registry_holders;
 mod registry_set_builder;
 mod service_loader;
@@ -58,7 +59,7 @@ use crate::classloader::{
     SHIM_CLASS_NULL_POINTER, SHIM_CLASS_OBJECT_ARRAY, SHIM_CLASS_OPTIONAL, SHIM_CLASS_PROPERTY,
     SHIM_CLASS_REGISTRY, SHIM_CLASS_RESOURCE_KEY, SHIM_CLASS_RESOURCE_LOCATION,
     SHIM_CLASS_RUNTIME, SHIM_CLASS_STREAM, SHIM_CLASS_TAG_KEY,
-    SHIM_CLASS_CONSTRUCTOR, SHIM_CLASS_EVENT_BUS, SHIM_CLASS_MOD_LIST,
+    SHIM_CLASS_EVENT_BUS, SHIM_CLASS_MOD_LIST,
     SHIM_CLASS_LIST_TAG, SHIM_CLASS_BYTE_TAG, SHIM_CLASS_SHORT_TAG, SHIM_CLASS_INT_TAG,
     SHIM_CLASS_LONG_TAG, SHIM_CLASS_FLOAT_TAG, SHIM_CLASS_DOUBLE_TAG, SHIM_CLASS_STRING_TAG,
     SHIM_CLASS_BYTE_ARRAY_TAG, SHIM_CLASS_INT_ARRAY_TAG, SHIM_CLASS_LONG_ARRAY_TAG,
@@ -131,7 +132,7 @@ struct ShimState {
     chat_formattings: HashMap<i32, (String, i32)>,
     data_components: HashMap<i32, String>,
     tag_keys: HashMap<i32, (String, String, String)>,
-    constructors: HashMap<i32, String>,
+    constructors: HashMap<i32, reflected_factory::Constructor>,
     event_bus_listeners: HashMap<i32, Vec<JValue>>,
     minecraft_singleton: Option<JValue>,
     minecraft_objects: HashMap<String, JValue>,
@@ -4567,6 +4568,7 @@ fn register_default_mod_shims_with_state(
     public_fields::register(loader, &state, &mut count);
     reflected_factory::register(loader, &state, &mut count);
     reflected_fields::register(loader, &state, &mut count);
+    registry_codecs::register(loader, &state, &mut count);
     registry_holders::register(loader, &state, &mut count);
     sound_events::register(loader, &state, &mut count);
     registry_set_builder::register(loader, &state, &mut count);
@@ -8214,7 +8216,6 @@ fn register_default_mod_shims_with_state(
     });
     for (method, desc) in [
         ("getDeclaredMethods0", "(Z)[Ljava/lang/reflect/Method;"),
-        ("getDeclaredConstructors0", "(Z)[Ljava/lang/reflect/Constructor;"),
         ("getDeclaredClasses0", "()[Ljava/lang/Class;"),
         ("getNestMembers0", "()[Ljava/lang/Class;"),
         ("getPermittedSubclasses0", "()[Ljava/lang/Class;"),
@@ -8442,6 +8443,16 @@ fn register_default_mod_shims_with_state(
         let saved = st.boot_properties.ok_or_else(|| "missing VM startup properties".to_owned())?;
         loader.set_static("jdk/internal/misc/VM", "savedProps", JValue::Ref(saved));
         Ok(None)
+    });
+    // Java caches this at VM startup. Changing the public property must
+    // not change a later Writer.newLine() or the identity of this String.
+    reg_ctx(loader, &state, &mut count, "java/lang/System", "lineSeparator", "()Ljava/lang/String;", |loader, state, rt, _| {
+        let mut st = lock(state);
+        system_properties(loader, &mut st, rt)?;
+        let separator = st.boot_properties.and_then(|saved| st.maps.get(&saved.0))
+            .and_then(|values| values.get(&string_key("line.separator"))).copied()
+            .ok_or_else(|| "missing startup line separator".to_owned())?;
+        Ok(Some(separator))
     });
     reg_ctx(loader, &state, &mut count, "java/lang/System", "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |loader, state, rt, args| {
         if is_null_value(args[0]) {
@@ -8760,28 +8771,6 @@ fn register_default_mod_shims_with_state(
         };
         let elems = vec![default; len];
         Ok(Some(alloc_object_array(rt, &elems)))
-    });
-    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getDeclaredConstructor", "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", |loader, state, rt, args| {
-        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getDeclaredConstructor class missing".to_owned())?;
-        let class_name = loader.class_name_of_object(class_handle).ok_or_else(|| "getDeclaredConstructor on non-Class".to_owned())?.to_owned();
-        let constructor = rt.heap.alloc_instance(SHIM_CLASS_CONSTRUCTOR, 0);
-        lock(state).constructors.insert(constructor.0, class_name);
-        Ok(Some(JValue::Ref(constructor)))
-    });
-    reg_ctx(loader, &state, &mut count, "java/lang/reflect/Constructor", "newInstance", "([Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
-        let constructor_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Constructor.newInstance ctor missing".to_owned())?;
-        let class_name = lock(state).constructors.get(&constructor_handle.0).cloned().ok_or_else(|| "Constructor.newInstance on non-Constructor".to_owned())?;
-        let mut setup_args: Vec<JValue> = Vec::new();
-        if let Some(array) = args.get(1).and_then(|v| v.as_ref()) {
-            let len = array_len_of(rt, array).unwrap_or(0);
-            for index in 0..len {
-                setup_args.push(array_elem_of(rt, array, index).unwrap_or(JValue::Null));
-            }
-        }
-        let descriptor = format!("({})V", "Ljava/lang/Object;".repeat(setup_args.len()));
-        let instance = loader.new_instance(&class_name, rt)?;
-        loader.invoke_constructor(instance, &class_name, &descriptor, &setup_args, rt)?;
-        Ok(Some(JValue::Ref(instance)))
     });
     reg(loader, &state, &mut count, "net/neoforged/fml/ModList", "get", "()Lnet/neoforged/fml/ModList;", |state, rt, _| {
         let mut st = lock(state);
@@ -12902,23 +12891,6 @@ fn register_pack4_shims(
     // ---- Pack #4 residual coverage: close remaining allowed gaps ----
     // Reflection
     reg_ctx(loader, state, count, "java/lang/Class", "cast", "(Ljava/lang/Object;)Ljava/lang/Object;", |_, _, _, args| Ok(args.get(1).copied()));
-    reg_ctx(loader, state, count, "java/lang/Class", "getConstructor", "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", |loader, state, rt, args| {
-        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getConstructor class missing".to_owned())?;
-        let class_name = loader.class_name_of_object(class_handle)
-            .ok_or_else(|| "getConstructor requires class mirror".to_owned())?.to_owned();
-        if args.get(1).and_then(|a| a.as_ref()).and_then(|a| array_len_of(rt, a)).is_some_and(|n| n != 0) {
-            return Err("parameterized public constructor lookup unsupported".to_owned().into());
-        }
-        if !loader.ensure_class_loaded(&class_name) {
-            return Err(ClassLoadError::ClassNotFound(class_name));
-        }
-        if !loader.loaded_class(&class_name).is_some_and(|c| c.methods.iter().any(|m| m.name == "<init>" && m.is_public && m.descriptor == "()V")) {
-            return Err(loader.implicit_exception("java/lang/NoSuchMethodException", rt));
-        }
-        let constructor = rt.heap.alloc_instance(SHIM_CLASS_CONSTRUCTOR, 0);
-        lock(state).constructors.insert(constructor.0, class_name);
-        Ok(Some(JValue::Ref(constructor)))
-    });
     reg_ctx(loader, state, count, "java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", |loader, _, rt, args| {
         let mirror = recv_handle(args)?;
         let owner = loader.class_name_of_object(mirror).ok_or_else(|| "invalid Class receiver".to_owned())?.to_owned();

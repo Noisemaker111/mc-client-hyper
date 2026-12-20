@@ -2,7 +2,7 @@
 import { dirname, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "e2b0bc4cd45978f6c0136adefae6755ce69d942c";
+const pin = "90d3c19af215d46c8e47b9cc88f980c89bff6bc7";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -25,6 +25,7 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/class_initialization.rs",
   "mchyper-jvmrt/src/mod_shims/class_loading.rs",
   "mchyper-jvmrt/src/mod_shims/class_loading/resources.rs",
+  "mchyper-jvmrt/src/mod_shims/class_loading/value_map.rs",
   "mchyper-jvmrt/src/mod_shims/constant_pool.rs",
   "mchyper-jvmrt/src/mod_shims/data_component_type.rs",
   "mchyper-jvmrt/src/mod_shims/deferred_helpers.rs",
@@ -47,7 +48,9 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/platform_properties.rs",
   "mchyper-jvmrt/src/mod_shims/public_fields.rs",
   "mchyper-jvmrt/src/mod_shims/reflected_factory.rs",
+  "mchyper-jvmrt/src/mod_shims/reflected_factory/constructors.rs",
   "mchyper-jvmrt/src/mod_shims/reflected_fields.rs",
+  "mchyper-jvmrt/src/mod_shims/registry_codecs.rs",
   "mchyper-jvmrt/src/mod_shims/registry_holders.rs",
   "mchyper-jvmrt/src/mod_shims/registry_set_builder.rs",
   "mchyper-jvmrt/src/mod_shims/service_loader.rs",
