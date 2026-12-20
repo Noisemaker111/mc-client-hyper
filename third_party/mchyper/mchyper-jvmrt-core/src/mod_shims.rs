@@ -3761,20 +3761,45 @@ pub struct HostBoundaryProbe {
 }
 
 impl HostBoundaryProbe {
-    /// Bind the launch directory in the installed Fabric Loader before mod
-    /// entrypoints run. The loader's own setter builds both Path values.
-    pub fn bind_fabric_game_directory(
+    /// Bind the installed Fabric Loader before mod entrypoints run. Knot's
+    /// constructor installs the launcher, and the loader builds both Paths.
+    pub fn bind_fabric_profile(
         &self,
         loader: &mut ModClassLoader,
         rt: &mut McRuntime,
         game_dir: &std::path::Path,
+        side: crate::platform_loader::FabricSide,
     ) -> Result<(), ClassLoadError> {
         const FABRIC: &str = "net/fabricmc/loader/api/FabricLoader";
+        const LAUNCHER: &str = "net/fabricmc/loader/impl/launch/FabricLauncherBase";
+        const KNOT: &str = "net/fabricmc/loader/impl/launch/knot/Knot";
+        const ENV: &str = "Lnet/fabricmc/api/EnvType;";
+        const GET_LAUNCHER: &str = "()Lnet/fabricmc/loader/impl/launch/FabricLauncher;";
         if !loader.ensure_class_loaded("net/fabricmc/loader/impl/FabricLoaderImpl") {
             return Ok(());
         }
         system_streams::install(loader, rt)?;
         self.mount_game_directory(loader, game_dir)?;
+        let env_field = match side {
+            crate::platform_loader::FabricSide::Client => "CLIENT",
+            crate::platform_loader::FabricSide::Server => "SERVER",
+        };
+        let env = loader.read_platform_static("net/fabricmc/api/EnvType", env_field, ENV, rt)?;
+        if is_null_value(env) {
+            return Err(format!("Fabric environment {env_field} did not initialize").into());
+        }
+        let launcher = loader.invoke_static(LAUNCHER, "getLauncher", GET_LAUNCHER, &[], rt)?;
+        if let Some(existing) = launcher.and_then(JValue::as_ref).filter(|h| !h.is_null()) {
+            let actual = loader.invoke_virtual(
+                existing, "getEnvironmentType", "()Lnet/fabricmc/api/EnvType;", &[], rt,
+            )?;
+            if actual != Some(env) {
+                return Err(format!("Fabric launcher is already bound to a different environment than {env_field}").into());
+            }
+        } else {
+            let knot = loader.new_instance(KNOT, rt)?;
+            loader.invoke_constructor(knot, KNOT, "(Lnet/fabricmc/api/EnvType;)V", &[env], rt)?;
+        }
         let root = loader.isolated_root.as_deref().and_then(std::path::Path::to_str).map(str::to_owned)
             .ok_or_else(|| "non-Unicode Fabric game directory".to_owned())?;
         let instance = loader

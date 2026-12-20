@@ -9,6 +9,7 @@ use crate::classloader::{
 };
 
 const TYPE: &str = "net/minecraft/core/component/DataComponentType";
+const COMPONENTS: &str = "net/minecraft/core/component/DataComponents";
 const BUILDER: &str = "net/minecraft/core/component/DataComponentType$Builder";
 const SIMPLE: &str = "net/minecraft/core/component/DataComponentType$Builder$SimpleType";
 const BYTE_BUF_CODECS: &str = "net/minecraft/network/codec/ByteBufCodecs";
@@ -21,6 +22,7 @@ const FROM_CODEC: &str =
     "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;";
 const GET_CODEC: &str = "()Lcom/mojang/serialization/Codec;";
 const GET_STREAM: &str = "()Lnet/minecraft/network/codec/StreamCodec;";
+const WRAP_CODEC: &str = "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 
 // Shared prefix of the two shim layouts. The cache flag belongs to Builder only.
 const CODEC: usize = 0;
@@ -44,7 +46,7 @@ fn build(
     rt: &mut McRuntime,
     builder: ObjHandle,
 ) -> Result<JValue, ClassLoadError> {
-    let codec = read(rt, builder, CODEC)?;
+    let mut codec = read(rt, builder, CODEC)?;
     let mut stream = read(rt, builder, STREAM)?;
     if is_null_value(stream) {
         if is_null_value(codec) {
@@ -72,10 +74,16 @@ fn build(
             .ok_or_else(|| "fromCodecWithRegistries returned no stream codec".to_owned())?;
     }
     if !is_null_value(codec) && truthy(read(rt, builder, CACHE)?) {
-        // Returning the original codec would discard the requested wrapper.
-        return Err(ClassLoadError::MethodNotFound(
-            "net/minecraft/util/EncoderCache.wrap(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;".to_owned(),
-        ));
+        // The stock builder wraps only the persistent side and shares the
+        // cache that DataComponents creates for this runtime.
+        let cache = loader
+            .read_platform_static(COMPONENTS, "ENCODER_CACHE", "Lnet/minecraft/util/EncoderCache;", rt)?
+            .as_ref()
+            .filter(|handle| !handle.is_null())
+            .ok_or_else(|| loader.implicit_exception("java/lang/NullPointerException", rt))?;
+        codec = loader
+            .invoke_virtual(cache, "wrap", WRAP_CODEC, &[codec], rt)?
+            .ok_or_else(|| "EncoderCache.wrap returned no codec".to_owned())?;
     }
     let component = rt
         .heap
@@ -368,7 +376,7 @@ mod tests {
         f.set(builder, "cacheEncoding", NEW, &[]);
         assert!(
             matches!(f.loader.invoke_virtual(builder, "build", BUILD, &[], &mut f.rt),
-            Err(ClassLoadError::MethodNotFound(name)) if name.contains("EncoderCache.wrap"))
+            Err(ClassLoadError::FieldNotFound(name)) if name.contains("DataComponents.ENCODER_CACHE"))
         );
     }
 }

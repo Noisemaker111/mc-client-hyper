@@ -232,7 +232,7 @@ impl ClientMethods {
                     .collect();
                 let Machine { loader, runtime, host } = methods.machine();
                 loader.set_platform_index(Arc::new(PlatformClassIndex::from_dirs(&dirs)));
-                host.bind_fabric_game_directory(loader, runtime, game_dir)
+                host.bind_fabric_profile(loader, runtime, game_dir, FabricSide::Client)
                     .map_err(|error| error.to_string())?;
             }
         }

@@ -6,6 +6,50 @@ use std::{env, fs, process::Command};
 
 const SOURCES: [&str; 3] = ["ChannelCalls", "PinnedCalls", "LegacyFileCalls"];
 
+#[test]
+#[ignore = "requires MCHYPER_FABRIC_PROFILE with original Fabric Loader libraries and Java 21"]
+fn installed_fabric_launcher_matches_the_selected_side() {
+    use crate::platform_loader::{FabricSide, discover_jmods_dir};
+    let root = std::path::PathBuf::from(env::var_os("MCHYPER_FABRIC_PROFILE").unwrap());
+    let libs = root.join("libraries");
+    let jmods = discover_jmods_dir().expect("installed reference JDK");
+    let index = Arc::new(PlatformClassIndex::from_dirs(&[&libs, &jmods]));
+    let base = "net/fabricmc/loader/impl/launch/FabricLauncherBase";
+    let get_launcher = "()Lnet/fabricmc/loader/impl/launch/FabricLauncher;";
+    for (side, field, wrong_side) in [
+        (FabricSide::Client, "CLIENT", FabricSide::Server),
+        (FabricSide::Server, "SERVER", FabricSide::Client),
+    ] {
+        let mut loader = ModClassLoader::new();
+        let mut rt = McRuntime::new();
+        let (_, host) = register_default_mod_shims_with_probe(&mut loader);
+        loader.set_platform_index(index.clone());
+        let before = loader.invoke_static(base, "getLauncher", get_launcher, &[], &mut rt)
+            .unwrap().unwrap();
+        assert!(is_null_value(before));
+        host.bind_fabric_profile(&mut loader, &mut rt, &root, side).unwrap();
+        let launcher = loader.invoke_static(base, "getLauncher", get_launcher, &[], &mut rt)
+            .unwrap().unwrap();
+        let handle = launcher.as_ref().filter(|h| !h.is_null()).unwrap();
+        let env = loader.read_platform_static(
+            "net/fabricmc/api/EnvType", field, "Lnet/fabricmc/api/EnvType;", &mut rt,
+        ).unwrap();
+        let actual_env = loader.invoke_virtual(
+            handle, "getEnvironmentType", "()Lnet/fabricmc/api/EnvType;", &[], &mut rt,
+        ).unwrap();
+        assert_eq!(actual_env, Some(env));
+        let development = loader.invoke_virtual(handle, "isDevelopment", "()Z", &[], &mut rt)
+            .unwrap();
+        assert_eq!(development, Some(JValue::I32(0)));
+        host.bind_fabric_profile(&mut loader, &mut rt, &root, side).unwrap();
+        assert!(host.bind_fabric_profile(&mut loader, &mut rt, &root, wrong_side).is_err());
+        assert_eq!(
+            loader.invoke_static(base, "getLauncher", get_launcher, &[], &mut rt).unwrap(),
+            Some(launcher),
+        );
+    }
+}
+
 // Legacy java.io creation and streams keep their callers here rather than
 // in MMT: the expected strings are the pinned JDK 21.0.13 Windows results
 // asserted below, and the same source runs against the isolated namespace.

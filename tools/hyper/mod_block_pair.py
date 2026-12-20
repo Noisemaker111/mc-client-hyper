@@ -972,6 +972,7 @@ def check_no_stale_outputs(work: Path, *, allow_existing_host: bool) -> None:
         work / "placement.png",
         work / "rejoin.png",
         work / "stock_reopen.png",
+        work / "client-profile",
         work / "host" / "world",
         work / "host" / "stock-reopen",
     ]
@@ -1050,6 +1051,8 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
     mods_before = tree_snapshot(source_mods)
     baseline_before = tree_snapshot(baseline_world, ignore_names=("session.lock",))
     pack_before = tree_snapshot(pack_dir)
+    client_profile = work / "client-profile"
+    safe_copytree(pack_dir, client_profile, work=work)
 
     host = work / "host"
     host_bin = stage_host_binary(host, manifest)
@@ -1154,7 +1157,7 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
                             *display, str(binary),
                             "--player-dir", str(work / "player"),
                             "--resources", str(work / "resources"),
-                            "--game-dir", str(pack_dir),
+                            "--game-dir", str(client_profile),
                             "--offscreen",
                             "--width", "640", "--height", "360",
                             "--control-socket", str(control),

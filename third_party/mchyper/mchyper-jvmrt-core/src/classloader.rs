@@ -2746,6 +2746,21 @@ impl ModClassLoader {
         self.statics.get(&(owner, field_name.to_owned())).copied()
     }
 
+    /// Read a field supplied by its original class, with JVM initialization order.
+    pub(crate) fn read_platform_static(
+        &mut self,
+        class: &str,
+        field: &str,
+        descriptor: &str,
+        rt: &mut McRuntime,
+    ) -> Result<JValue, ClassLoadError> {
+        self.ensure_class_loaded(class);
+        let owner = self.static_owner(class, field, descriptor)
+            .ok_or_else(|| ClassLoadError::FieldNotFound(format!("{class}.{field}:{descriptor}")))?;
+        self.ensure_initialized(&owner, rt)?;
+        Ok(self.get_static(&owner, field).unwrap_or_else(|| default_value(descriptor)))
+    }
+
     /// Resolves a `field_cp` against the defining class constant
     /// pool to `(owner, name, descriptor)` for native trampolines.
     fn native_field_ref(
