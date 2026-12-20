@@ -2553,7 +2553,10 @@ impl ModClassLoader {
         handle
     }
 
-    fn array_len(&self, rt: &McRuntime, handle: ObjHandle) -> Result<usize, ClassLoadError> {
+    fn array_len(&mut self, rt: &mut McRuntime, handle: ObjHandle) -> Result<usize, ClassLoadError> {
+        if handle.is_null() {
+            return Err(self.implicit_exception("java/lang/NullPointerException", rt));
+        }
         if rt.heap.class_id_of(handle).is_some_and(is_heap_array_class)
             && let Ok(crate::heap::HeapObject::Instance { fields, .. }) = rt.heap.object(handle)
         {
@@ -3014,12 +3017,11 @@ impl ModClassLoader {
 
     /// `arraylength` for a native trampoline.
     pub fn native_array_len(
-        &self,
+        &mut self,
         arr: i32,
-        rt: &McRuntime,
+        rt: &mut McRuntime,
     ) -> Result<i64, ClassLoadError> {
-        let handle = Self::native_handle(arr)?;
-        let len = self.array_len(rt, handle)?;
+        let len = self.array_len(rt, ObjHandle(arr))?;
         Ok(len as i64)
     }
 
@@ -6305,10 +6307,13 @@ impl ModClassLoader {
                     let array = pop(&mut stack)?;
                     let handle = match array {
                         JValue::Ref(handle) => handle,
+                        JValue::Null => ObjHandle(0),
                         _ => return Err(invalid(format!("arraylength on {array:?} at {opcode_pc} in {defining_class}.{frame_name}{frame_desc}"))),
                     };
-                    let len = self.array_len(rt, handle)?;
-                    stack.push(JValue::I32(len as i32));
+                    match self.array_len(rt, handle) {
+                        Ok(len) => stack.push(JValue::I32(len as i32)),
+                        Err(error) => pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?,
+                    }
                 }
                 0xBB => {
                     let index = read_u16(&code, &mut pc)?;
