@@ -79,6 +79,8 @@ fn installed_codec_providers() {
             classes.push(bytes);
         }
         methods.push("text");
+        methods.push("jsonListDecode");
+        methods.push("textNestedFieldDecode");
         methods.push("textRoundTrip");
     }
 

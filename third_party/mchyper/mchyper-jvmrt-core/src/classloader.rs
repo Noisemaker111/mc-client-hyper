@@ -4556,12 +4556,21 @@ impl ModClassLoader {
         }
         // Loaded bytecode target: static or instance heuristics.
         if self.classes.contains_key(&lambda.owner)
-            && let Some((defining, method)) =
+            && let Some((_, method)) =
                 self.find_method(&lambda.owner, &lambda.name, &lambda.descriptor)
         {
             if method.is_static {
-                self.ensure_initialized(&defining, rt)?;
-                return self.execute_method(&defining, &method, &combined, rt);
+                // Direct calls and method references must use the same platform representation.
+                return self.dispatch_invoke(
+                    InvokeKind::Static,
+                    &lambda.owner,
+                    &lambda.name,
+                    &lambda.descriptor,
+                    None,
+                    combined,
+                    None,
+                    rt,
+                );
             }
             let params = method_param_count(&lambda.descriptor)?;
             if combined.len() == params + 1 {
