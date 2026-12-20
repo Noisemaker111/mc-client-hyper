@@ -7491,10 +7491,18 @@ fn register_default_mod_shims_with_state(
         Ok(Some(JValue::Ref(rt.heap.alloc_string(String::new()))))
     });
     for owner in ["net/minecraft/world/level/block/Block", "net/minecraft/world/level/block/state/BlockBehaviour"] {
-        reg_ctx(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |loader, _state, rt, args| {
-            if let Ok(handle) = recv_handle(args)
-                && let Ok(sd) = loader.new_instance("net/minecraft/world/level/block/state/StateDefinition", rt)
-            {
+        reg_ctx(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let props = args.get(1).copied().ok_or_else(|| "missing block properties".to_owned())?;
+            if is_null_value(props) {
+                return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+            }
+            if !props.as_ref().is_some_and(|h| loader.is_instance_of_name(h, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", rt)) {
+                return Err("expected BlockBehaviour.Properties".to_owned().into());
+            }
+            loader.set_instance_field_by_name(handle, "properties", props, rt);
+            lock(state).object_props.entry(handle.0).or_default().insert("properties".into(), props);
+            if let Ok(sd) = loader.new_instance("net/minecraft/world/level/block/state/StateDefinition", rt) {
                 loader.set_instance_field_by_name(handle, "stateDefinition", JValue::Ref(sd), rt);
             }
             Ok(None)

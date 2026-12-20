@@ -13,6 +13,52 @@ const FUNCTION: &str = "(Ljava/util/function/Function;)Lnet/minecraft/world/leve
 const LIGHT: &str = "(Ljava/util/function/ToIntFunction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
 const PREDICATE: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$StatePredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
 const SPAWN: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$StateArgumentPredicate;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+const INSTRUMENT: &str = "(Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+const COPY_ARG: &str = "(Lnet/minecraft/world/level/block/state/BlockBehaviour;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
+const LOOT_TABLES: &str = "net/minecraft/world/level/storage/loot/BuiltInLootTables";
+const RESOURCE_KEY: &str = "net/minecraft/resources/ResourceKey";
+const RESOURCE_KEY_DESC: &str = "Lnet/minecraft/resources/ResourceKey;";
+const RESOURCE_LOCATION: &str = "net/minecraft/resources/ResourceLocation";
+// Field order is the bytecode order of ofLegacyCopy in both the named
+// 1.21.1 jar and the patched NeoForge 21.1.268 client jar (javap -c -p
+// on BlockBehaviour$Properties; the patched copy is identical here and
+// additionally does NOT copy its lootTableSupplier field).
+const LEGACY_COPY_FIELDS: &[&str] = &[
+    "destroyTime",
+    "explosionResistance",
+    "hasCollision",
+    "isRandomlyTicking",
+    "lightEmission",
+    "mapColor",
+    "soundType",
+    "friction",
+    "speedFactor",
+    "dynamicShape",
+    "canOcclude",
+    "isAir",
+    "ignitedByLava",
+    "liquid",
+    "forceSolidOff",
+    "forceSolidOn",
+    "pushReaction",
+    "requiresCorrectToolForDrops",
+    "offsetFunction",
+    "spawnTerrainParticles",
+    "requiredFeatures",
+    "emissiveRendering",
+    "instrument",
+    "replaceable",
+];
+// The seven fields ofFullCopy layers on top of ofLegacyCopy, same order.
+const FULL_COPY_EXTRA_FIELDS: &[&str] = &[
+    "jumpFactor",
+    "isRedstoneConductor",
+    "isValidSpawn",
+    "hasPostProcess",
+    "isSuffocating",
+    "isViewBlocking",
+    "drops",
+];
 const CALLBACKS: [(&str, &str, &str); 7] = [
     ("emissiveRendering", PREDICATE, "emissiveRendering"),
     ("hasPostProcess", PREDICATE, "hasPostProcess"),
@@ -72,16 +118,28 @@ pub(super) fn item_snapshot(
     rt: &mut McRuntime,
     properties: Option<&JValue>,
 ) -> Result<HashMap<String, JValue>, ClassLoadError> {
-    let props = properties.and_then(|v| v.as_ref())
+    let props = properties
+        .and_then(|v| v.as_ref())
         .and_then(|h| lock(state).object_props.get(&h.0).cloned())
         .unwrap_or_default();
     if props.contains_key("damage")
-        && props.get("max_stack_size").and_then(|v| v.as_i32()).is_some_and(|n| n > 1)
+        && props
+            .get("max_stack_size")
+            .and_then(|v| v.as_i32())
+            .is_some_and(|n| n > 1)
     {
         let exception = rt.heap.alloc_instance(SHIM_CLASS_ILLEGAL_STATE, 1);
-        let message = JValue::Ref(rt.heap.alloc_string("Item cannot have both durability and be stackable"));
-        loader.invoke_constructor(exception, "java/lang/IllegalStateException",
-            "(Ljava/lang/String;)V", &[message], rt)?;
+        let message = JValue::Ref(
+            rt.heap
+                .alloc_string("Item cannot have both durability and be stackable"),
+        );
+        loader.invoke_constructor(
+            exception,
+            "java/lang/IllegalStateException",
+            "(Ljava/lang/String;)V",
+            &[message],
+            rt,
+        )?;
         return Err(loader.thrown(exception, rt));
     }
     Ok(props)
@@ -271,6 +329,209 @@ fn write(
     Ok(())
 }
 
+/// A static ResourceKey field: shim factory first, then the real static
+/// after initializing the owning class. Anything else is an explicit
+/// missing-provider error, never a fabricated key.
+fn static_resource_key(
+    loader: &mut ModClassLoader,
+    rt: &mut McRuntime,
+    owner: &str,
+    name: &str,
+) -> Result<JValue, ClassLoadError> {
+    if let Some(value) = loader
+        .resolve_static_field_shim(owner, name, RESOURCE_KEY_DESC, rt)
+        .filter(|value| !is_null_value(*value))
+    {
+        return Ok(value);
+    }
+    loader.ensure_initialized(owner, rt)?;
+    loader
+        .get_static(owner, name)
+        .filter(|value| !is_null_value(*value))
+        .ok_or_else(|| format!("missing {owner}.{name}").into())
+}
+
+/// `BuiltInLootTables.EMPTY`, exactly as its `<clinit>` builds it:
+/// `ResourceKey.create(Registries.LOOT_TABLE,
+/// ResourceLocation.withDefaultNamespace("empty"))` (javap on the named
+/// jar; the assignment is a direct create, not the `register(...)` path,
+/// so EMPTY is not added to LOCATIONS). Resolution order: a registered
+/// shim factory, then that `<clinit>` recipe through the loader, then
+/// the real static when the recipe cannot run but the loot-table class
+/// is loadable. Executing the real `<clinit>` is not attempted first:
+/// in the mapped-jar harness it fails inside initialization
+/// (FieldNotFound for EMPTY itself), while the recipe is the same
+/// proven construction the `<clinit>` performs.
+fn empty_loot_table(
+    loader: &mut ModClassLoader,
+    rt: &mut McRuntime,
+) -> Result<JValue, ClassLoadError> {
+    if let Some(value) = loader
+        .resolve_static_field_shim(LOOT_TABLES, "EMPTY", RESOURCE_KEY_DESC, rt)
+        .filter(|value| !is_null_value(*value))
+    {
+        return Ok(value);
+    }
+    match empty_loot_table_recipe(loader, rt) {
+        Ok(value) => Ok(value),
+        Err(_) if loader.ensure_class_loaded(LOOT_TABLES) => {
+            static_resource_key(loader, rt, LOOT_TABLES, "EMPTY")
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn empty_loot_table_recipe(
+    loader: &mut ModClassLoader,
+    rt: &mut McRuntime,
+) -> Result<JValue, ClassLoadError> {
+    let registry = static_resource_key(
+        loader,
+        rt,
+        "net/minecraft/core/registries/Registries",
+        "LOOT_TABLE",
+    )?;
+    let location = loader
+        .invoke_static(
+            RESOURCE_LOCATION,
+            "withDefaultNamespace",
+            "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+            &[JValue::Ref(rt.heap.alloc_string("empty"))],
+            rt,
+        )?
+        .filter(|value| !is_null_value(*value))
+        .ok_or_else(|| "ResourceLocation.withDefaultNamespace returned nothing".to_owned())?;
+    Ok(loader
+        .invoke_static(
+            RESOURCE_KEY,
+            "create",
+            &format!("({RESOURCE_KEY_DESC}L{RESOURCE_LOCATION};){RESOURCE_KEY_DESC}"),
+            &[registry, location],
+            rt,
+        )?
+        .filter(|value| !is_null_value(*value))
+        .ok_or_else(|| "ResourceKey.create returned nothing".to_owned())?)
+}
+
+/// Where `ofFullCopy`/`ofLegacyCopy` read the source settings from. The
+/// bytecode reads `block.properties`; a shim-mode block may carry that
+/// Properties handle under the same field name, or (lead wiring) a
+/// snapshot of the Properties values directly on the block handle.
+enum CopySource {
+    Props(ObjHandle),
+    Snapshot(ObjHandle),
+}
+
+fn copy_source(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    block: ObjHandle,
+) -> Result<CopySource, ClassLoadError> {
+    if let Some(value) = loader
+        .get_instance_field_by_name(block, "properties", rt)
+        .and_then(|value| value.as_ref())
+        .filter(|handle| !handle.is_null())
+    {
+        return Ok(CopySource::Props(value));
+    }
+    let st = lock(state);
+    if let Some(props) = st.object_props.get(&block.0) {
+        if let Some(value) = props
+            .get("properties")
+            .and_then(|value| value.as_ref())
+            .filter(|handle| !handle.is_null())
+        {
+            return Ok(CopySource::Props(value));
+        }
+        if LEGACY_COPY_FIELDS
+            .iter()
+            .chain(FULL_COPY_EXTRA_FIELDS)
+            .any(|field| props.contains_key(*field))
+        {
+            return Ok(CopySource::Snapshot(block));
+        }
+    }
+    Err(format!(
+        "{OWNER} copy source {block:?} has no readable properties \
+         (need BlockBehaviour.properties or a stored properties snapshot)"
+    )
+    .into())
+}
+
+fn read_copy_field(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    source: &CopySource,
+    field: &str,
+) -> Result<Option<JValue>, ClassLoadError> {
+    match source {
+        CopySource::Props(handle) => {
+            if rt.heap.class_id_of(*handle) == Some(SHIM_CLASS_BLOCK_PROPERTIES) {
+                return Ok(lock(state)
+                    .object_props
+                    .get(&handle.0)
+                    .and_then(|props| props.get(field))
+                    .copied());
+            }
+            if let Some(value) = loader.get_instance_field_by_name(*handle, field, rt) {
+                return Ok(Some(value));
+            }
+            if let Some(value) = lock(state)
+                .object_props
+                .get(&handle.0)
+                .and_then(|props| props.get(field))
+                .copied()
+            {
+                return Ok(Some(value));
+            }
+            Err(format!("missing {OWNER}.{field} on source properties {handle:?}").into())
+        }
+        CopySource::Snapshot(block) => Ok(lock(state)
+            .object_props
+            .get(&block.0)
+            .and_then(|props| props.get(field))
+            .copied()),
+    }
+}
+
+/// Shared body of `ofLegacyCopy` (legacy fields) and `ofFullCopy`
+/// (legacy fields plus the seven full-only fields). Java order is
+/// preserved: the destination is built by `Properties.of()` first, then
+/// the source `properties` is read, so a null source is an NPE after
+/// construction and a missing source fails explicitly instead of
+/// inventing default block data. The source is never written; each call
+/// returns a fresh Properties (shallow-copied field values, as Java).
+fn copy_properties(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    args: &[JValue],
+    full: bool,
+) -> Result<Option<JValue>, ClassLoadError> {
+    let dest = loader
+        .invoke_static(OWNER, "of", &format!("()L{OWNER};"), &[], rt)?
+        .and_then(|value| value.as_ref())
+        .filter(|handle| !handle.is_null())
+        .ok_or_else(|| format!("{OWNER}.of returned no instance"))?;
+    let Some(block) = args
+        .first()
+        .and_then(|value| value.as_ref())
+        .filter(|handle| !handle.is_null())
+    else {
+        return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+    };
+    let source = copy_source(loader, state, rt, block)?;
+    let extra: &[&str] = if full { FULL_COPY_EXTRA_FIELDS } else { &[] };
+    for field in LEGACY_COPY_FIELDS.iter().chain(extra) {
+        if let Some(value) = read_copy_field(loader, state, rt, &source, field)? {
+            write(loader, state, rt, dest, field, value)?;
+        }
+    }
+    Ok(Some(JValue::Ref(dest)))
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
@@ -422,6 +683,7 @@ pub(super) fn register(
         ("mapColor", COLOR, "mapColor"),
         ("mapColor", FUNCTION, "mapColor"),
         ("sound", SOUND, "soundType"),
+        ("instrument", INSTRUMENT, "instrument"),
         ("pushReaction", PUSH, "pushReaction"),
     ]
     .into_iter()
@@ -459,6 +721,41 @@ pub(super) fn register(
             },
         );
     }
+
+    // noLootTable: drops = BuiltInLootTables.EMPTY. The key is resolved
+    // before any write, so a missing/broken provider preserves prior drops.
+    reg_ctx(
+        loader,
+        state,
+        count,
+        OWNER,
+        "noLootTable",
+        FLAG,
+        |loader, state, rt, args| {
+            let receiver = recv_handle(args)?;
+            let empty = empty_loot_table(loader, rt)?;
+            write(loader, state, rt, receiver, "drops", empty)?;
+            Ok(Some(JValue::Ref(receiver)))
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        OWNER,
+        "ofLegacyCopy",
+        COPY_ARG,
+        |loader, state, rt, args| copy_properties(loader, state, rt, args, false),
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        OWNER,
+        "ofFullCopy",
+        COPY_ARG,
+        |loader, state, rt, args| copy_properties(loader, state, rt, args, true),
+    );
 
     // ---- Item$Properties construction setters ----
     // Every setter returns the receiver itself (builder identity), and
@@ -963,6 +1260,347 @@ mod tests {
         assert_eq!(probe.object_prop(other, "mapColor"), JValue::Null);
     }
 
+    fn expected_empty_loot_table(loader: &mut ModClassLoader, rt: &mut McRuntime) -> JValue {
+        let registry = loader
+            .resolve_static_field_shim(
+                "net/minecraft/core/registries/Registries",
+                "LOOT_TABLE",
+                RESOURCE_KEY_DESC,
+                rt,
+            )
+            .expect("LOOT_TABLE factory");
+        let location = loader
+            .invoke_static(
+                RESOURCE_LOCATION,
+                "withDefaultNamespace",
+                "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+                &[JValue::Ref(rt.heap.alloc_string("empty"))],
+                rt,
+            )
+            .unwrap()
+            .unwrap();
+        loader
+            .invoke_static(
+                RESOURCE_KEY,
+                "create",
+                &format!("({RESOURCE_KEY_DESC}L{RESOURCE_LOCATION};){RESOURCE_KEY_DESC}"),
+                &[registry, location],
+                rt,
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn instrument_and_no_loot_table_chain_on_the_same_receiver() {
+        let mut loader = ModClassLoader::new();
+        let (_, probe) = register_default_mod_shims_with_probe(&mut loader);
+        let mut rt = McRuntime::new();
+        let p = properties(&mut loader, &mut rt);
+        let other = properties(&mut loader, &mut rt);
+        let cow_bell = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        assert_eq!(
+            loader.invoke_virtual(p, "instrument", INSTRUMENT, &[cow_bell], &mut rt),
+            Ok(Some(JValue::Ref(p)))
+        );
+        assert_eq!(probe.object_prop(p, "instrument"), cow_bell);
+        assert_eq!(probe.object_prop(other, "instrument"), JValue::Null);
+        // Java stores the argument verbatim, including null.
+        assert_eq!(
+            loader.invoke_virtual(p, "instrument", INSTRUMENT, &[JValue::Null], &mut rt),
+            Ok(Some(JValue::Ref(p)))
+        );
+        assert_eq!(probe.object_prop(p, "instrument"), JValue::Null);
+        loader
+            .invoke_virtual(p, "instrument", INSTRUMENT, &[cow_bell], &mut rt)
+            .unwrap();
+        // A bad argument type errors and preserves the prior write.
+        assert!(
+            loader
+                .invoke_virtual(p, "instrument", INSTRUMENT, &[JValue::I32(3)], &mut rt)
+                .is_err()
+        );
+        assert_eq!(probe.object_prop(p, "instrument"), cow_bell);
+        let expected = expected_empty_loot_table(&mut loader, &mut rt);
+        assert_eq!(
+            loader.invoke_virtual(p, "noLootTable", FLAG, &[], &mut rt),
+            Ok(Some(JValue::Ref(p)))
+        );
+        assert_eq!(probe.object_prop(p, "drops"), expected);
+        assert_eq!(probe.object_prop(other, "drops"), JValue::Null);
+        assert_eq!(
+            loader.invoke_virtual(p, "noLootTable", FLAG, &[], &mut rt),
+            Ok(Some(JValue::Ref(p)))
+        );
+        assert_eq!(probe.object_prop(p, "drops"), expected);
+    }
+
+    #[test]
+    fn no_loot_table_missing_provider_preserves_prior_drops() {
+        // Only this module's handlers exist here: no EMPTY factory, no
+        // loot-table class, and no Registries/ResourceLocation/ResourceKey
+        // providers, so resolution must fail before touching `drops`.
+        let mut loader = ModClassLoader::new();
+        let state = Arc::new(Mutex::new(ShimState::default()));
+        let mut count = 0;
+        register(&mut loader, &state, &mut count);
+        let mut rt = McRuntime::new();
+        let p = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_PROPERTIES, 0);
+        let prior = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        set_object_prop(&mut lock(&state), p, "drops", prior);
+        assert!(
+            loader
+                .invoke_virtual(p, "noLootTable", FLAG, &[], &mut rt)
+                .is_err()
+        );
+        assert_eq!(
+            lock(&state)
+                .object_props
+                .get(&p.0)
+                .and_then(|props| props.get("drops"))
+                .copied(),
+            Some(prior)
+        );
+    }
+
+    #[test]
+    fn of_full_copy_and_legacy_copy_preserve_state_and_isolate_the_source() {
+        let mut loader = ModClassLoader::new();
+        let (_, probe) = register_default_mod_shims_with_probe(&mut loader);
+        let mut rt = McRuntime::new();
+        let src = properties(&mut loader, &mut rt);
+        let sound = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let cow_bell = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let conductor = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        loader
+            .invoke_virtual(
+                src,
+                "strength",
+                TWO,
+                &[JValue::F64(9.0), JValue::F64(8.0)],
+                &mut rt,
+            )
+            .unwrap();
+        loader
+            .invoke_virtual(src, "sound", SOUND, &[sound], &mut rt)
+            .unwrap();
+        loader
+            .invoke_virtual(src, "instrument", INSTRUMENT, &[cow_bell], &mut rt)
+            .unwrap();
+        loader
+            .invoke_virtual(src, "noOcclusion", FLAG, &[], &mut rt)
+            .unwrap();
+        loader
+            .invoke_virtual(src, "jumpFactor", ONE, &[JValue::F64(-1.5)], &mut rt)
+            .unwrap();
+        loader
+            .invoke_virtual(src, "isRedstoneConductor", PREDICATE, &[conductor], &mut rt)
+            .unwrap();
+        loader
+            .invoke_virtual(src, "noLootTable", FLAG, &[], &mut rt)
+            .unwrap();
+        // Patched NeoForge adds lootTableSupplier, but neither copy copies
+        // it (javap on the patched jar): the copy must not inherit it.
+        let supplier = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        probe.set_object_prop(src, "lootTableSupplier", supplier);
+        let block = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let init = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+        loader.invoke_static("net/minecraft/world/level/block/Block", "<init>", init,
+            &[JValue::Ref(block), JValue::Ref(src)], &mut rt).unwrap();
+        for bad in [JValue::Null, sound] {
+            assert!(loader.invoke_static("net/minecraft/world/level/block/Block", "<init>", init,
+                &[JValue::Ref(block), bad], &mut rt).is_err());
+        }
+        let copy_of = |loader: &mut ModClassLoader, rt: &mut McRuntime, method: &str| {
+            loader
+                .invoke_static(OWNER, method, COPY_ARG, &[JValue::Ref(block)], rt)
+                .unwrap()
+                .and_then(JValue::as_ref)
+                .unwrap()
+        };
+        let full = copy_of(&mut loader, &mut rt, "ofFullCopy");
+        let legacy = copy_of(&mut loader, &mut rt, "ofLegacyCopy");
+        for dest in [full, legacy] {
+            assert_ne!(dest, src);
+            assert_eq!(probe.object_prop(dest, "destroyTime"), JValue::F64(9.0));
+            assert_eq!(
+                probe.object_prop(dest, "explosionResistance"),
+                JValue::F64(8.0)
+            );
+            assert_eq!(probe.object_prop(dest, "soundType"), sound);
+            assert_eq!(probe.object_prop(dest, "instrument"), cow_bell);
+            assert_eq!(probe.object_prop(dest, "canOcclude"), JValue::I32(0));
+            assert_eq!(probe.object_prop(dest, "lootTableSupplier"), JValue::Null);
+        }
+        assert_ne!(full, legacy);
+        // Full-only fields: present in ofFullCopy, absent in ofLegacyCopy.
+        assert_eq!(probe.object_prop(full, "jumpFactor"), JValue::F64(-1.5));
+        assert_eq!(probe.object_prop(full, "isRedstoneConductor"), conductor);
+        assert_eq!(
+            probe.object_prop(full, "drops"),
+            probe.object_prop(src, "drops")
+        );
+        assert_eq!(probe.object_prop(legacy, "jumpFactor"), JValue::Null);
+        assert_eq!(
+            probe.object_prop(legacy, "isRedstoneConductor"),
+            JValue::Null
+        );
+        assert_eq!(probe.object_prop(legacy, "drops"), JValue::Null);
+        // Mutating a copy leaves the source and the other copy alone, and
+        // mutating the source leaves existing copies alone.
+        loader
+            .invoke_virtual(
+                full,
+                "strength",
+                TWO,
+                &[JValue::F64(1.0), JValue::F64(1.0)],
+                &mut rt,
+            )
+            .unwrap();
+        let basedrum = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        loader
+            .invoke_virtual(src, "instrument", INSTRUMENT, &[basedrum], &mut rt)
+            .unwrap();
+        assert_eq!(probe.object_prop(src, "destroyTime"), JValue::F64(9.0));
+        assert_eq!(probe.object_prop(legacy, "destroyTime"), JValue::F64(9.0));
+        assert_eq!(probe.object_prop(full, "instrument"), cow_bell);
+        assert_eq!(probe.object_prop(legacy, "instrument"), cow_bell);
+        assert_eq!(probe.object_prop(src, "lootTableSupplier"), supplier);
+        // A snapshot-carrier block (lead wiring stores values directly)
+        // copies exactly the keys it carries.
+        let snap_block = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        probe.set_object_prop(snap_block, "destroyTime", JValue::F64(4.0));
+        probe.set_object_prop(snap_block, "instrument", cow_bell);
+        let snap_copy = loader
+            .invoke_static(
+                OWNER,
+                "ofFullCopy",
+                COPY_ARG,
+                &[JValue::Ref(snap_block)],
+                &mut rt,
+            )
+            .unwrap()
+            .and_then(JValue::as_ref)
+            .unwrap();
+        assert_eq!(
+            probe.object_prop(snap_copy, "destroyTime"),
+            JValue::F64(4.0)
+        );
+        assert_eq!(probe.object_prop(snap_copy, "instrument"), cow_bell);
+        assert_eq!(probe.object_prop(snap_copy, "soundType"), JValue::Null);
+    }
+
+    #[test]
+    fn of_full_copy_bad_and_missing_sources_fail_explicitly() {
+        let mut loader = ModClassLoader::new();
+        let (_, probe) = register_default_mod_shims_with_probe(&mut loader);
+        let mut rt = McRuntime::new();
+        let witness = properties(&mut loader, &mut rt);
+        probe.set_object_prop(witness, "destroyTime", JValue::F64(5.0));
+        // Java dereferences the argument after building the copy: NPE.
+        assert!(matches!(
+            loader.invoke_static(OWNER, "ofFullCopy", COPY_ARG, &[JValue::Null], &mut rt),
+            Err(ClassLoadError::JavaException { class, .. })
+                if class == "java/lang/NullPointerException"
+        ));
+        assert!(
+            loader
+                .invoke_static(OWNER, "ofFullCopy", COPY_ARG, &[JValue::I32(3)], &mut rt)
+                .is_err()
+        );
+        // A block-shaped handle with no properties anywhere: stop at the
+        // unsupported dependency instead of inventing block data.
+        let bare = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        assert!(matches!(
+            loader.invoke_static(OWNER, "ofFullCopy", COPY_ARG, &[JValue::Ref(bare)], &mut rt),
+            Err(ClassLoadError::NativeBridgeError(message))
+                if message.contains("has no readable properties")
+        ));
+        assert_eq!(probe.object_prop(witness, "destroyTime"), JValue::F64(5.0));
+        assert_eq!(probe.object_prop(bare, "destroyTime"), JValue::Null);
+    }
+
+    #[test]
+    #[ignore = "requires MCHYPER_MAPPED_SERVER_JAR with Minecraft 1.21.1 mapped classes"]
+    fn mapped_instrument_no_loot_and_full_copy_match_real_layout() {
+        use crate::platform_loader::PlatformClassIndex;
+
+        let jar = std::env::var_os("MCHYPER_MAPPED_SERVER_JAR").unwrap();
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(vec![jar.into()])));
+        let mut rt = McRuntime::new();
+        // Platform-loaded (not explicitly defined) so dispatch reaches the
+        // shims, which then write the real instance layout via of()'s
+        // real <init> defaults. Explicitly defining the class would run
+        // the original bytecode instead (see
+        // callback_setters_match_original_field_writes).
+        let src = properties(&mut loader, &mut rt);
+        let block = loader
+            .new_instance(
+                "net/minecraft/world/level/block/state/BlockBehaviour",
+                &mut rt,
+            )
+            .unwrap();
+        assert!(loader.set_instance_field_by_name(block, "properties", JValue::Ref(src), &mut rt));
+        let instrument = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        for (method, desc, args, field) in [
+            ("instrument", INSTRUMENT, vec![instrument], "instrument"),
+            ("noLootTable", FLAG, vec![], "drops"),
+        ] {
+            assert_eq!(
+                loader.invoke_virtual(src, method, desc, &args, &mut rt),
+                Ok(Some(JValue::Ref(src)))
+            );
+            assert!(
+                loader
+                    .get_instance_field_by_name(src, field, &rt)
+                    .is_some_and(|value| !is_null_value(value)),
+                "{method} must write real field {field}"
+            );
+        }
+        let full = loader
+            .invoke_static(
+                OWNER,
+                "ofFullCopy",
+                COPY_ARG,
+                &[JValue::Ref(block)],
+                &mut rt,
+            )
+            .unwrap()
+            .and_then(JValue::as_ref)
+            .unwrap();
+        assert_ne!(full, src);
+        for field in ["instrument", "drops"] {
+            assert_eq!(
+                loader.get_instance_field_by_name(full, field, &rt),
+                loader.get_instance_field_by_name(src, field, &rt),
+                "{field}"
+            );
+        }
+        let legacy = loader
+            .invoke_static(
+                OWNER,
+                "ofLegacyCopy",
+                COPY_ARG,
+                &[JValue::Ref(block)],
+                &mut rt,
+            )
+            .unwrap()
+            .and_then(JValue::as_ref)
+            .unwrap();
+        assert_eq!(
+            loader.get_instance_field_by_name(legacy, "instrument", &rt),
+            loader.get_instance_field_by_name(src, "instrument", &rt)
+        );
+        assert!(
+            loader
+                .get_instance_field_by_name(legacy, "drops", &rt)
+                .is_some_and(is_null_value),
+            "ofLegacyCopy must not copy drops"
+        );
+    }
+
     fn item_properties(loader: &mut ModClassLoader, rt: &mut McRuntime) -> ObjHandle {
         let p = rt.heap.alloc_instance(SHIM_CLASS_ITEM_PROPERTIES, 0);
         loader
@@ -1077,10 +1715,17 @@ mod tests {
             .unwrap();
         assert_eq!(probe.object_prop(p, "max_stack_size"), JValue::I32(4));
         let item = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-        let result = loader.invoke_constructor(item, "net/minecraft/world/item/Item",
-            &format!("(L{ITEM_OWNER};)V"), &[JValue::Ref(p)], &mut rt);
-        assert!(matches!(result, Err(ClassLoadError::JavaException {class,..})
-            if class == "java/lang/IllegalStateException"));
+        let result = loader.invoke_constructor(
+            item,
+            "net/minecraft/world/item/Item",
+            &format!("(L{ITEM_OWNER};)V"),
+            &[JValue::Ref(p)],
+            &mut rt,
+        );
+        assert!(
+            matches!(result, Err(ClassLoadError::JavaException {class,..})
+            if class == "java/lang/IllegalStateException")
+        );
         assert_eq!(probe.object_prop(item, "max_stack_size"), JValue::Null);
         // A bad durability argument preserves all three prior writes.
         let bad = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
