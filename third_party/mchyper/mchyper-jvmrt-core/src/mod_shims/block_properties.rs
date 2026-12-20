@@ -56,11 +56,12 @@ const TYPE_DESC: &str = "Lnet/minecraft/core/component/DataComponentType;";
 const BUILDER_SET: &str = "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentMap$Builder;";
 const BUILDER_ADD_ALL: &str = "(Lnet/minecraft/core/component/DataComponentMap;)Lnet/minecraft/core/component/DataComponentMap$Builder;";
 
-fn is_item_shim(rt: &McRuntime, receiver: ObjHandle) -> bool {
-    // Item$Properties.<init> uses a zero-slot shim handle only when the
-    // game class is absent; compiled consumers of a loaded class read
-    // the real instance layout, exactly as for BlockBehaviour above.
+fn is_item_shim(loader: &ModClassLoader, rt: &McRuntime, receiver: ObjHandle) -> bool {
+    // Java new (both execution paths) gives even an unloaded, shim-only
+    // class a dynamic ID. Only a loaded class supplies real field slots.
     rt.heap.class_id_of(receiver) == Some(SHIM_CLASS_ITEM_PROPERTIES)
+        || (loader.loaded_class(ITEM_OWNER).is_none()
+            && loader.class_name_of_handle(receiver, rt).as_deref() == Some(ITEM_OWNER))
 }
 
 // Item.Properties.buildAndValidateComponents checks the completed snapshot.
@@ -193,7 +194,7 @@ fn item_component_write(
     type_value: JValue,
     value: JValue,
 ) -> Result<(), ClassLoadError> {
-    if is_item_shim(rt, receiver) {
+    if is_item_shim(loader, rt, receiver) {
         shim_item_component(state, rt, receiver, type_value, value);
         Ok(())
     } else {
@@ -211,7 +212,7 @@ fn named_item_component(
     field_name: &str,
     value: JValue,
 ) -> Result<(), ClassLoadError> {
-    if is_item_shim(rt, receiver) {
+    if is_item_shim(loader, rt, receiver) {
         match loader.resolve_static_field_shim(DATA_COMPONENTS, field_name, TYPE_DESC, rt) {
             Some(type_value) => {
                 shim_item_component(state, rt, receiver, type_value, value);
@@ -472,7 +473,7 @@ pub(super) fn register(
         |loader, state, rt, args| {
             let receiver = recv_handle(args)?;
             let limit = i32_arg(args, 1)?;
-            if is_item_shim(rt, receiver) {
+            if is_item_shim(loader, rt, receiver) {
                 set_object_prop(
                     &mut lock(state),
                     receiver,
@@ -497,7 +498,7 @@ pub(super) fn register(
         |loader, state, rt, args| {
             let receiver = recv_handle(args)?;
             let durability = i32_arg(args, 1)?;
-            if is_item_shim(rt, receiver) {
+            if is_item_shim(loader, rt, receiver) {
                 let mut st = lock(state);
                 set_object_prop(&mut st, receiver, "max_damage", JValue::I32(durability));
                 set_object_prop(&mut st, receiver, "max_stack_size", JValue::I32(1));
@@ -604,7 +605,7 @@ pub(super) fn register(
             let [_, value] = args else {
                 return Err(format!("{ITEM_OWNER}.craftRemainder requires one argument").into());
             };
-            if is_item_shim(rt, receiver) {
+            if is_item_shim(loader, rt, receiver) {
                 set_object_prop(
                     &mut lock(state),
                     receiver,
@@ -634,7 +635,7 @@ pub(super) fn register(
         &format!("(){ITEM_RET}"),
         |loader, state, rt, args| {
             let receiver = recv_handle(args)?;
-            if is_item_shim(rt, receiver) {
+            if is_item_shim(loader, rt, receiver) {
                 set_object_prop(&mut lock(state), receiver, "can_repair", JValue::I32(0));
             } else if !loader.set_instance_field_by_name(receiver, "canRepair", JValue::I32(0), rt)
             {
