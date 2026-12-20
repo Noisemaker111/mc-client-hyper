@@ -674,6 +674,11 @@ pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
 pub const SHIM_CLASS_LOG_MARKER: ClassId = ClassId(1047);
 /// SLF4J's adapter implements a different API from its Log4j delegate.
 pub const SHIM_CLASS_SLF4J_LOGGER: ClassId = ClassId(1048);
+/// Stock properties retain their concrete Java types for casts and overloads.
+pub const SHIM_CLASS_BOOLEAN_PROPERTY: ClassId = ClassId(1049);
+pub const SHIM_CLASS_INTEGER_PROPERTY: ClassId = ClassId(1050);
+pub const SHIM_CLASS_ENUM_PROPERTY: ClassId = ClassId(1051);
+pub const SHIM_CLASS_DIRECTION_PROPERTY: ClassId = ClassId(1052);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -1807,6 +1812,7 @@ pub struct ModClassLoader {
     exec_depth: u32,
     // Defining class of the Java frame currently calling into host shims.
     active_owner: Option<ClassId>,
+    parent_owner: Option<ClassId>,
     total_exec_steps: u64,
 }
 
@@ -2272,6 +2278,10 @@ impl ModClassLoader {
             SHIM_CLASS_BOOLEAN => "java/lang/Boolean",
             SHIM_CLASS_CHARACTER => "java/lang/Character",
             SHIM_CLASS_DIRECTION => "net/minecraft/core/Direction",
+            SHIM_CLASS_BOOLEAN_PROPERTY => "net/minecraft/world/level/block/state/properties/BooleanProperty",
+            SHIM_CLASS_INTEGER_PROPERTY => "net/minecraft/world/level/block/state/properties/IntegerProperty",
+            SHIM_CLASS_ENUM_PROPERTY => "net/minecraft/world/level/block/state/properties/EnumProperty",
+            SHIM_CLASS_DIRECTION_PROPERTY => "net/minecraft/world/level/block/state/properties/DirectionProperty",
             SHIM_CLASS_COMPONENT => "net/minecraft/network/chat/Component",
             SHIM_CLASS_UUID => "java/util/UUID",
             SHIM_CLASS_MAP_ENTRY => "java/util/Map$Entry",
@@ -2420,8 +2430,8 @@ impl ModClassLoader {
             return JValue::Ref(handle);
         }
         let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 32);
-        let name_handle = rt.heap.alloc_string(class_name.to_owned());
-        let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
+        // Mirror identity is maintained here. Slot zero belongs to the
+        // installed Class layout (cachedConstructor on JDK 21).
         self.class_objects.insert(handle, class_name.to_owned());
         self.class_object_by_name
             .insert(class_name.to_owned(), handle);
@@ -2588,6 +2598,13 @@ impl ModClassLoader {
     /// The loaded class with this internal name, if any.
     pub fn loaded_class(&self, name: &str) -> Option<&LoadedClass> {
         self.classes.get(name)
+    }
+
+    // StackWalker.getCallerClass skips its immediate Java caller. Track frame
+    // identity, not distinct owners: two adjacent frames may be in one class.
+    pub(crate) fn parent_class(&self) -> Option<&str> {
+        let owner = self.parent_owner?;
+        self.class_ids.iter().find_map(|(name, id)| (*id == owner).then_some(name.as_str()))
     }
 
     pub(crate) fn caller_class(&self) -> Option<&str> {
@@ -4058,10 +4075,23 @@ impl ModClassLoader {
             SHIM_CLASS_BLOCK_STATE => &["net/minecraft/world/level/block/state/BlockState"],
             SHIM_CLASS_BLOCK_ENTITY => &["net/minecraft/world/level/block/entity/BlockEntity"],
             SHIM_CLASS_CHAT_FORMATTING => &["net/minecraft/ChatFormatting"],
-            SHIM_CLASS_PROPERTY => &[
-                "net/minecraft/world/level/block/state/properties/Property",
+            SHIM_CLASS_PROPERTY => &["net/minecraft/world/level/block/state/properties/Property"],
+            SHIM_CLASS_BOOLEAN_PROPERTY => &[
                 "net/minecraft/world/level/block/state/properties/BooleanProperty",
+                "net/minecraft/world/level/block/state/properties/Property",
+            ],
+            SHIM_CLASS_INTEGER_PROPERTY => &[
+                "net/minecraft/world/level/block/state/properties/IntegerProperty",
+                "net/minecraft/world/level/block/state/properties/Property",
+            ],
+            SHIM_CLASS_ENUM_PROPERTY => &[
+                "net/minecraft/world/level/block/state/properties/EnumProperty",
+                "net/minecraft/world/level/block/state/properties/Property",
+            ],
+            SHIM_CLASS_DIRECTION_PROPERTY => &[
                 "net/minecraft/world/level/block/state/properties/DirectionProperty",
+                "net/minecraft/world/level/block/state/properties/EnumProperty",
+                "net/minecraft/world/level/block/state/properties/Property",
             ],
             SHIM_CLASS_INT_STREAM => &["java/util/stream/IntStream"],
             SHIM_CLASS_DATA_COMPONENT => &["net/minecraft/core/component/DataComponentType"],
@@ -5179,9 +5209,11 @@ impl ModClassLoader {
         }
         self.exec_depth += 1;
         let previous = self.active_owner;
+        let parent = std::mem::replace(&mut self.parent_owner, previous);
         self.active_owner = self.class_id_of(defining_class);
         let result = self.execute_method_inner(defining_class, method, args_in, rt);
         self.active_owner = previous;
+        self.parent_owner = parent;
         self.exec_depth -= 1;
         if matches!(result, Err(ClassLoadError::StepLimitExceeded))
             && std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some()
@@ -6332,15 +6364,7 @@ impl ModClassLoader {
             }
             Some(CpEntry::Class { name_index }) => {
                 let class_name = cp_utf8(cp, *name_index)?;
-                if let Some(handle) = self.class_object_by_name.get(&class_name).copied() {
-                    return Ok(JValue::Ref(handle));
-                }
-                let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 32);
-                let name_handle = rt.heap.alloc_string(class_name.clone());
-                let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
-                self.class_objects.insert(handle, class_name.clone());
-                self.class_object_by_name.insert(class_name, handle);
-                Ok(JValue::Ref(handle))
+                Ok(self.class_object_for_name(&class_name, rt))
             }
             slot => Err(invalid(format!("ldc index {index} unsupported: {slot:?}"))),
         }

@@ -9,6 +9,10 @@ const UNARY: &str = "()Ljava/nio/file/Path;";
 const STRING_ARG: &str = "(Ljava/lang/String;)Ljava/nio/file/Path;";
 const PATH_ARG: &str = "(Ljava/nio/file/Path;)Ljava/nio/file/Path;";
 const INVALID_PATH: &str = "java/nio/file/InvalidPathException";
+const REAL_PATH: &str = "([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;";
+
+#[cfg(test)]
+mod comparison;
 
 #[derive(Clone, Copy)]
 struct Syntax(char);
@@ -148,6 +152,27 @@ impl Syntax {
         }
     }
 
+    // None preserves the receiver's identity. A drive-relative prefix (C:)
+    // permits leading parents, whereas a directory-relative root (\) does not.
+    fn normalize(self, path: &str) -> Option<String> {
+        let root = self.root(path);
+        let tail = &path[root.len()..];
+        let mut names = Vec::new();
+        let mut changed = false;
+        for name in tail.split(self.0) {
+            match name {
+                "." => changed = true,
+                ".." if names.last().is_some_and(|n| *n != "..") => {
+                    names.pop();
+                    changed = true;
+                }
+                ".." if root.ends_with(self.0) => changed = true,
+                _ => names.push(name),
+            }
+        }
+        changed.then(|| format!("{root}{}", names.join(&self.0.to_string())))
+    }
+
     fn parent(self, path: &str) -> Option<&str> {
         let root = self.root(path);
         if path == root {
@@ -231,6 +256,23 @@ fn working_directory(st: &ShimState, rt: &McRuntime) -> Result<String, String> {
         .into_os_string()
         .into_string()
         .map_err(|_| "non-Unicode user.dir".to_owned())
+}
+
+pub(super) fn normalized_text(path: &str) -> String {
+    HOST.normalize(path).unwrap_or_else(|| path.to_owned())
+}
+
+fn absolute_path(
+    loader: &ModClassLoader,
+    st: &ShimState,
+    rt: &McRuntime,
+    path: &str,
+) -> Result<String, String> {
+    let cwd = match &loader.isolated_root {
+        Some(root) => root.to_str().ok_or("non-Unicode isolated root")?.to_owned(),
+        None => working_directory(st, rt)?,
+    };
+    HOST.make_absolute(path, &HOST.parse(&cwd)?)
 }
 
 /// Keep the Java text and the in-memory NBT file key in sync.
@@ -338,26 +380,27 @@ pub(super) fn register(
             Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
         },
     );
-    for name in ["getFileName", "getParent", "toAbsolutePath"] {
-        reg(
+    for name in ["getFileName", "getParent", "normalize", "toAbsolutePath"] {
+        reg_ctx(
             loader,
             state,
             count,
             PATH,
             name,
             UNARY,
-            move |state, rt, args| {
+            move |loader, state, rt, args| {
                 let mut st = lock(state);
                 let path = path_text(&st, rt, recv_handle(args)?)?;
                 let result = match name {
                     "getFileName" if path.is_empty() => return Ok(Some(args[0])),
                     "getFileName" => HOST.file_name(&path).map(str::to_owned),
                     "getParent" => HOST.parent(&path).map(str::to_owned),
+                    "normalize" => match HOST.normalize(&path) {
+                        Some(text) => Some(text),
+                        None => return Ok(Some(args[0])),
+                    },
                     _ if HOST.absolute(&path) => return Ok(Some(args[0])),
-                    _ => {
-                        let cwd = working_directory(&st, rt)?;
-                        Some(HOST.make_absolute(&path, &HOST.parse(&cwd)?)?)
-                    }
+                    _ => Some(absolute_path(loader, &st, rt, &path)?),
                 };
                 Ok(Some(
                     result.map_or(JValue::Null, |s| alloc_path(&mut st, rt, s)),
@@ -365,6 +408,59 @@ pub(super) fn register(
             },
         );
     }
+    reg_ctx(
+        loader,
+        state,
+        count,
+        PATH,
+        "toRealPath",
+        REAL_PATH,
+        |loader, state, rt, args| {
+            let [_, options] = args else {
+                return Err("Path.toRealPath requires LinkOption[]".to_owned().into());
+            };
+            if is_null_value(*options) {
+                return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+            }
+            let array = options
+                .as_ref()
+                .ok_or_else(|| "expected LinkOption[]".to_owned())?;
+            let Ok(crate::heap::HeapObject::Instance {
+                fields,
+                class_id: SHIM_CLASS_OBJECT_ARRAY | ClassId(8),
+            }) = rt.heap.object(array)
+            else {
+                return Err("expected LinkOption[]".to_owned().into());
+            };
+            for &option in fields {
+                if is_null_value(option) {
+                    return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+                }
+                if loader.get_static("java/nio/file/LinkOption", "NOFOLLOW_LINKS") != Some(option) {
+                    return Err("unsupported isolated LinkOption".to_owned().into());
+                }
+            }
+            // Only the mounted, link-free Windows namespace has verified lookup
+            // semantics. In particular, never canonicalize a host path here.
+            if !cfg!(windows) || loader.isolated_root.is_none() {
+                return Err(
+                    "Path.toRealPath requires an isolated Windows directory provider"
+                        .to_owned()
+                        .into(),
+                );
+            }
+            let st = lock(state);
+            let path = path_text(&st, rt, recv_handle(args)?)?;
+            let absolute = if HOST.absolute(&path) {
+                path
+            } else {
+                absolute_path(loader, &st, rt, &path)?
+            };
+            drop(st);
+            let text = directories::real_path(loader, state, rt, &absolute)?;
+            Ok(Some(alloc_path(&mut lock(state), rt, text)))
+        },
+    );
     for desc in [PATH_ARG, STRING_ARG] {
         reg_ctx(
             loader,
@@ -408,6 +504,103 @@ pub(super) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_keeps_relative_parents_and_stops_at_roots() {
+        let win = Syntax('\\');
+        for (path, expected) in [
+            ("", None),
+            (r"..\..", None),
+            (r".hidden\...\a.b", None),
+            (r"a\b\..\..\..", Some("..")),
+            (r"..\a\.\..\..\b", Some(r"..\..\b")),
+            (r".\a\..", Some("")),
+            (r"C:.\x", Some("C:x")),
+            (r"C:a\..\..", Some("C:..")),
+            (r"C:\..\a\..", Some(r"C:\")),
+            (r"\..\x", Some(r"\x")),
+            (r"\\server\share\..\x", Some(r"\\server\share\x")),
+        ] {
+            assert_eq!(win.normalize(path).as_deref(), expected, "{path}");
+        }
+        let unix = Syntax('/');
+        assert_eq!(unix.normalize("/a/../../b").as_deref(), Some("/b"));
+        assert_eq!(unix.normalize("C:/../b").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn normalize_preserves_identity_and_updates_file_keys_without_a_mount() {
+        let mut loader = ModClassLoader::new();
+        let (_, state) = register_default_mod_shims_with_state(&mut loader);
+        let mut rt = McRuntime::new();
+        let text = HOST.parse("unknown/./../x").unwrap();
+        let path = alloc_path(&mut lock(&state), &mut rt, text.clone());
+        let mut normalize = |p: JValue| {
+            loader
+                .invoke_virtual(p.as_ref().unwrap(), "normalize", UNARY, &[], &mut rt)
+                .unwrap()
+                .unwrap()
+        };
+        let result = normalize(path);
+        assert_ne!(result, path);
+        assert_eq!(normalize(result), result);
+        let original = path.as_ref().unwrap();
+        assert_eq!(lock(&state).files[&original.0], text);
+        assert_eq!(lock(&state).files[&result.as_ref().unwrap().0], "x");
+        let empty = alloc_object_array(&mut rt, &[]);
+        assert!(matches!(
+            loader.invoke_virtual(original, "toRealPath", REAL_PATH, &[empty], &mut rt),
+            Err(ClassLoadError::NativeBridgeError(reason)) if reason.contains("isolated")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_path_rejects_escapes_foreign_options_and_unknown_entries() {
+        let mut loader = ModClassLoader::new();
+        loader.use_isolated_game_directory(r"C:\Isolated".into());
+        let (_, state) = register_default_mod_shims_with_state(&mut loader);
+        let mut rt = McRuntime::new();
+        let empty = alloc_object_array(&mut rt, &[]);
+        let fake = JValue::Ref(rt.heap.alloc_string("NOFOLLOW_LINKS"));
+        let foreign = alloc_object_array(&mut rt, &[fake]);
+        let mut lookup = |name: &str, options| {
+            let p = alloc_path(&mut lock(&state), &mut rt, name.to_owned());
+            loader.invoke_virtual(
+                p.as_ref().unwrap(),
+                "toRealPath",
+                REAL_PATH,
+                &[options],
+                &mut rt,
+            )
+        };
+        for (name, options) in [
+            (r"..\Isolated\config", empty),
+            (r"C:\Isolated-other\config", empty),
+            (r"D:\Isolated\config", empty),
+            (r"\\server\share\config", empty),
+            ("config", foreign),
+            ("config", fake),
+        ] {
+            assert!(
+                matches!(
+                    lookup(name, options),
+                    Err(ClassLoadError::NativeBridgeError(_))
+                ),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            lookup(r"config\unmounted-link", empty),
+            Err(ClassLoadError::JavaException { class, .. }) if class == "java/nio/file/NoSuchFileException"
+        ));
+        let dir = lookup(r"c:\isolated\CONFIG", empty)
+            .unwrap()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(rendered(&mut loader, &mut rt, dir), r"C:\Isolated\config");
+    }
 
     // Microsoft JDK 21.0.13 on Windows. Exercise these vectors on Unix CI too.
     #[test]

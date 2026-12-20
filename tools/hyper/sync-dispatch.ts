@@ -2,7 +2,7 @@
 import { dirname, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "7e2f2ea6dd9bc7b5f5329b8729b045c85708bdf7";
+const pin = "8a7a718ac59c290b84f3b1ba2d0b5fa86a8f9561";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -14,6 +14,7 @@ const files = [
   "mchyper-jvmrt/src/builtin_entries_1_21_1.tsv",
   "mchyper-jvmrt/src/builtin_registries_1_21_1.tsv",
   "mchyper-jvmrt/src/classloader.rs",
+  "mchyper-jvmrt/src/component_fields_1_21_1.tsv",
   "mchyper-jvmrt/src/creative_tabs_1_21_1.tsv",
   "mchyper-jvmrt/src/heap.rs",
   "mchyper-jvmrt/src/intermediary.rs",
@@ -26,6 +27,8 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/class_loading.rs",
   "mchyper-jvmrt/src/mod_shims/class_loading/resources.rs",
   "mchyper-jvmrt/src/mod_shims/class_loading/value_map.rs",
+  "mchyper-jvmrt/src/mod_shims/codec_providers.rs",
+  "mchyper-jvmrt/src/mod_shims/codec_providers/tests.rs",
   "mchyper-jvmrt/src/mod_shims/component_formatting.rs",
   "mchyper-jvmrt/src/mod_shims/constant_pool.rs",
   "mchyper-jvmrt/src/mod_shims/data_component_type.rs",
@@ -38,13 +41,16 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/field_handles.rs",
   "mchyper-jvmrt/src/mod_shims/heap_buffer.rs",
   "mchyper-jvmrt/src/mod_shims/id_resolver.rs",
+  "mchyper-jvmrt/src/mod_shims/item_stack_set.rs",
   "mchyper-jvmrt/src/mod_shims/java_logging.rs",
   "mchyper-jvmrt/src/mod_shims/location_methods.rs",
   "mchyper-jvmrt/src/mod_shims/logger_identity.rs",
   "mchyper-jvmrt/src/mod_shims/logging_markers.rs",
   "mchyper-jvmrt/src/mod_shims/mod_metadata.rs",
   "mchyper-jvmrt/src/mod_shims/netty_maps.rs",
+  "mchyper-jvmrt/src/mod_shims/object_equality.rs",
   "mchyper-jvmrt/src/mod_shims/path_operations.rs",
+  "mchyper-jvmrt/src/mod_shims/path_operations/comparison.rs",
   "mchyper-jvmrt/src/mod_shims/payload_type.rs",
   "mchyper-jvmrt/src/mod_shims/platform_properties.rs",
   "mchyper-jvmrt/src/mod_shims/preview_tests.rs",
@@ -52,13 +58,23 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/reflected_factory.rs",
   "mchyper-jvmrt/src/mod_shims/reflected_factory/constructors.rs",
   "mchyper-jvmrt/src/mod_shims/reflected_fields.rs",
+  "mchyper-jvmrt/src/mod_shims/reflected_fields/access.rs",
+  "mchyper-jvmrt/src/mod_shims/reflected_fields/annotations.rs",
+  "mchyper-jvmrt/src/mod_shims/reflected_fields/comparison.rs",
   "mchyper-jvmrt/src/mod_shims/registry_codecs.rs",
   "mchyper-jvmrt/src/mod_shims/registry_holders.rs",
   "mchyper-jvmrt/src/mod_shims/registry_set_builder.rs",
   "mchyper-jvmrt/src/mod_shims/service_loader.rs",
   "mchyper-jvmrt/src/mod_shims/sound_events.rs",
+  "mchyper-jvmrt/src/mod_shims/stack_walker.rs",
+  "mchyper-jvmrt/src/mod_shims/state_properties.rs",
   "mchyper-jvmrt/src/mod_shims/string_construction.rs",
+  "mchyper-jvmrt/src/mod_shims/thread_groups.rs",
+  "mchyper-jvmrt/src/mod_shims/thread_groups/tests.rs",
+  "mchyper-jvmrt/src/mod_shims/voxel_shapes.rs",
   "mchyper-jvmrt/src/platform_loader.rs",
+  "mchyper-jvmrt/src/property_aliases_1_21_1.tsv",
+  "mchyper-jvmrt/src/property_fields_1_21_1.tsv",
   "mchyper-jvmrt/src/registry_keys_1_21_1.tsv",
   "mchyper-jvmrt/src/sound_fields_1_21_1.tsv",
   "mchyper-jvmrt/src/tag_fields_1_21_1.tsv",

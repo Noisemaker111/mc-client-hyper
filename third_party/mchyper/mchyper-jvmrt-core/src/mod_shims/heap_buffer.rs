@@ -7,7 +7,7 @@
 //! array, `byteOffset(index)` (= `address + index`, where `address` starts at
 //! `ARRAY_BASE_OFFSET` from `UNSAFE.arrayBaseOffset(byte[].class)`) and
 //! `bigEndian`. In this runtime `arrayBaseOffset0` returns 0 and
-//! `arrayIndexScale0` returns 1, so that offset is the plain element index;
+//! `arrayIndexScale0` returns 1 for byte[], so that offset is the plain element index;
 //! the same convention is what Netty's `PlatformDependent0` computes from its
 //! `BYTE_ARRAY_BASE_OFFSET`.
 //!
@@ -646,10 +646,10 @@ mod tests {
     // offsets add `UNSAFE.arrayBaseOffset(byte[].class)`: 16 on stock JDK
     // 21, 0 under the `arrayBaseOffset0` shim here, so both worlds address
     // the same element.
-    const PRIMITIVE_STOCK: [i32; 20] = [
+    const PRIMITIVE_STOCK: [i32; 24] = [
         67372044, 50462980, 287454020, 67372044, 43981, 1074397184, 1643, 201, 2241348, 287453952,
         67372044, 16909060, 43981, 4660, 195948557, 1145324748, -128, 287454020, 1432778632,
-        -17254,
+        -17254, 1248, 9, -1, 2,
     ];
 
     const PRIMITIVE_SOURCE: &str = r#"import java.nio.*;
@@ -697,6 +697,16 @@ class Direct {
         case 9: SCOPED.putByte(null, a, BASE + 5, (byte)0x80); return SCOPED.getByte(null, a, BASE + 5);
         case 10: SCOPED.putIntUnaligned(null, a, BASE + 8, 0x11223344, true); return UNSAFE.getShortUnaligned(a, BASE + 8, true) << 16 | UNSAFE.getShortUnaligned(a, BASE + 10, true);
         case 11: SCOPED.putIntUnaligned(null, a, BASE + 12, 0x55667788, false); return SCOPED.getIntUnaligned(null, a, BASE + 12, false);
+        case 13: return 1000*UNSAFE.arrayIndexScale(byte[].class)+100*UNSAFE.arrayIndexScale(char[].class)
+                       +10*UNSAFE.arrayIndexScale(int[].class)+UNSAFE.arrayIndexScale(long[].class);
+        case 14: {byte[] b=filled(); b[9]=0; return java.util.Arrays.mismatch(a,b);}
+        case 15: return "0123456789".compareTo("012345678:");
+        case 16: {
+            int caught=0;
+            try { UNSAFE.arrayIndexScale(String.class); } catch (NoClassDefFoundError expected) { caught++; }
+            try { UNSAFE.arrayIndexScale(null); } catch (NullPointerException expected) { caught++; }
+            return caught;
+        }
         case 12: UNSAFE.putShortUnaligned(a, BASE + 15-1, (short)0x9ABC, false); return a[14]<<8 | (a[15]&0xff);
         default: throw new AssertionError();
         }
@@ -710,7 +720,7 @@ class Direct {
 public class PrimitiveCalls {
     public static void main(String[] args) {
         for (int i=1;i<=8;i++) System.out.println(Buffer2.probe(i));
-        for (int i=1;i<=12;i++) System.out.println(Direct.probe(i));
+        for (int i=1;i<=16;i++) System.out.println(Direct.probe(i));
     }
 }
 "#;
@@ -768,7 +778,7 @@ public class PrimitiveCalls {
         let mut rt = McRuntime::new();
         let calls = (1..=8)
             .map(|step| ("Buffer2", step))
-            .chain((1..=12).map(|step| ("Direct", step)));
+            .chain((1..=16).map(|step| ("Direct", step)));
         for ((caller, step), expected) in calls.zip(PRIMITIVE_STOCK) {
             assert_eq!(
                 loader.invoke_static(caller, "probe", "(I)I", &[JValue::I32(step)], &mut rt),

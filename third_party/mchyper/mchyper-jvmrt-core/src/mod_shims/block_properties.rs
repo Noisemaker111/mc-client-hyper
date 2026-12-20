@@ -212,9 +212,9 @@ fn shim_item_component(
         st.data_components
             .get(&handle.0)
             .and_then(|name| match name.as_str() {
-                "MAX_STACK_SIZE" => Some("max_stack_size"),
-                "MAX_DAMAGE" => Some("max_damage"),
-                "DAMAGE" => Some("damage"),
+                "minecraft:max_stack_size" => Some("max_stack_size"),
+                "minecraft:max_damage" => Some("max_damage"),
+                "minecraft:damage" => Some("damage"),
                 _ => None,
             })
     });
@@ -260,8 +260,7 @@ fn item_component_write(
     }
 }
 
-/// Named component setter (`food`, `rarity`, ...): the type is known by
-/// field name, so shim mode can key it without a resolvable type handle.
+/// Resolve the same registered type as component(type, value).
 fn named_item_component(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
@@ -271,22 +270,8 @@ fn named_item_component(
     value: JValue,
 ) -> Result<(), ClassLoadError> {
     if is_item_shim(loader, rt, receiver) {
-        match loader.resolve_static_field_shim(DATA_COMPONENTS, field_name, TYPE_DESC, rt) {
-            Some(type_value) => {
-                shim_item_component(state, rt, receiver, type_value, value);
-            }
-            None => {
-                let key = format!("component:{field_name}");
-                let mut st = lock(state);
-                if is_null_value(value) {
-                    if let Some(props) = st.object_props.get_mut(&receiver.0) {
-                        props.remove(&key);
-                    }
-                } else {
-                    set_object_prop(&mut st, receiver, &key, value);
-                }
-            }
-        }
+        let type_value = item_data_type(loader, rt, field_name)?;
+        shim_item_component(state, rt, receiver, type_value, value);
         Ok(())
     } else {
         let type_value = item_data_type(loader, rt, field_name)?;
@@ -1743,17 +1728,17 @@ mod tests {
             (
                 "food",
                 "(Lnet/minecraft/world/food/FoodProperties;)Lnet/minecraft/world/item/Item$Properties;",
-                "component:FOOD",
+                "dc:minecraft:food",
             ),
             (
                 "rarity",
                 "(Lnet/minecraft/world/item/Rarity;)Lnet/minecraft/world/item/Item$Properties;",
-                "component:RARITY",
+                "dc:minecraft:rarity",
             ),
             (
                 "attributes",
                 "(Lnet/minecraft/world/item/component/ItemAttributeModifiers;)Lnet/minecraft/world/item/Item$Properties;",
-                "component:ATTRIBUTE_MODIFIERS",
+                "dc:minecraft:attribute_modifiers",
             ),
         ] {
             assert_eq!(
@@ -1807,7 +1792,7 @@ mod tests {
             ),
             Ok(Some(JValue::Ref(p)))
         );
-        assert_eq!(probe.object_prop(p, "dc:JUKEBOX_PLAYABLE"), sentinel);
+        assert_eq!(probe.object_prop(p, "dc:minecraft:jukebox_playable"), sentinel);
         // Builder.set(type, null) removes the entry.
         loader
             .invoke_virtual(
@@ -1818,7 +1803,7 @@ mod tests {
                 &mut rt,
             )
             .unwrap();
-        assert_eq!(probe.object_prop(p, "dc:JUKEBOX_PLAYABLE"), JValue::Null);
+        assert_eq!(probe.object_prop(p, "dc:minecraft:jukebox_playable"), JValue::Null);
         // Supplier overload: type is supplier.get(), evaluated at call time.
         let type_for_supplier = jukebox_type;
         reg_ctx(
@@ -1853,7 +1838,7 @@ mod tests {
             ),
             Ok(Some(JValue::Ref(p)))
         );
-        assert_eq!(probe.object_prop(p, "dc:JUKEBOX_PLAYABLE"), sentinel);
+        assert_eq!(probe.object_prop(p, "dc:minecraft:jukebox_playable"), sentinel);
         // A throwing supplier propagates its own exception and writes nothing.
         let marker = rt.heap.alloc_instance(SHIM_CLASS_ILLEGAL_STATE, 0);
         reg_ctx(
@@ -1883,7 +1868,7 @@ mod tests {
             loader.invoke_virtual(p, "component", COMPONENT_SUPPLIER, &[throwing, replacement], &mut rt),
             Err(ClassLoadError::JavaException { object, .. }) if object == marker
         ));
-        assert_eq!(probe.object_prop(p, "dc:JUKEBOX_PLAYABLE"), sentinel);
+        assert_eq!(probe.object_prop(p, "dc:minecraft:jukebox_playable"), sentinel);
         assert!(matches!(
             loader.invoke_virtual(p, "component", COMPONENT_SUPPLIER, &[JValue::Null, sentinel], &mut rt),
             Err(ClassLoadError::JavaException { class, .. }) if class == "java/lang/NullPointerException"

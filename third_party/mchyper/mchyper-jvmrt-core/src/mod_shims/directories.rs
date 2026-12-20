@@ -61,14 +61,24 @@ impl Directories {
             }
         }
         let path = Path::new(raw);
-        let relative = if path.is_absolute() {
-            path.strip_prefix(root)
-                .map_err(|_| "path outside isolated game directory")?
-        } else {
-            path
-        };
+        let mut relative = path.components();
+        if path.is_absolute() {
+            for expected in root.components() {
+                let Some(actual) = relative.next() else {
+                    return Err("path outside isolated game directory".into());
+                };
+                if actual != expected
+                    && !(cfg!(windows)
+                        && actual
+                            .as_os_str()
+                            .eq_ignore_ascii_case(expected.as_os_str()))
+                {
+                    return Err("path outside isolated game directory".into());
+                }
+            }
+        }
         let mut result = root.to_owned();
-        for part in relative.components() {
+        for part in relative {
             match part {
                 Component::Normal(name) => result.push(name),
                 Component::CurDir => continue,
@@ -111,6 +121,57 @@ impl Directories {
         self.entries.insert(key(&path), path);
         Ok(())
     }
+}
+
+// WindowsLinkSupport collapses dot segments before checking names. Resolve
+// the original spelling first so even a transient exit from the mount fails.
+pub(super) fn real_path(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    absolute: &str,
+) -> Result<String, ClassLoadError> {
+    let (class, reason) = {
+        let mut st = lock(state);
+        let dirs = &mut st.directories;
+        let path = dirs.resolve(loader, absolute)?;
+        if dirs.kind(&path) != Kind::Missing {
+            return path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "non-Unicode isolated path".to_owned().into());
+        }
+        if path.ancestors().skip(1).any(|p| dirs.kind(p) == Kind::File) {
+            (
+                "java/nio/file/FileSystemException",
+                Some("The directory name is invalid"),
+            )
+        } else {
+            (MISSING, None)
+        }
+    };
+    // Use the JDK constructor when available so callers can inspect getFile()
+    // and getReason(), without holding the namespace lock across bytecode.
+    if !loader.ensure_class_loaded(class) {
+        return Err(exception(loader, rt, class));
+    }
+    let object = loader.new_instance(class, rt)?;
+    let file = JValue::Ref(
+        rt.heap
+            .alloc_string(path_operations::normalized_text(absolute)),
+    );
+    let reason = reason.map_or(JValue::Null, |s| JValue::Ref(rt.heap.alloc_string(s)));
+    loader.invoke_constructor(
+        object,
+        class,
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        &[file, JValue::Null, reason],
+        rt,
+    )?;
+    // IOException's shim stores only text. FileSystemException.getReason()
+    // needs the original nullable reference, including a missing reason.
+    set_object_prop(&mut lock(state), object, "detailMessage", reason);
+    Err(loader.thrown(object, rt))
 }
 
 // The exception may be the first reference to its class. Materialize its

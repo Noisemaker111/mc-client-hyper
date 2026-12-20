@@ -27,6 +27,7 @@ const DECLARED_CTORS0_DESC: &str = "(Z)[Ljava/lang/reflect/Constructor;";
 const NEW_INSTANCE_DESC: &str = "([Ljava/lang/Object;)Ljava/lang/Object;";
 
 const ACC_PUBLIC: u16 = 0x0001;
+const ACC_PRIVATE: u16 = 0x0002;
 const ACC_INTERFACE: u16 = 0x0200;
 const ACC_ABSTRACT: u16 = 0x0400;
 const ACC_ENUM: u16 = 0x4000;
@@ -37,6 +38,7 @@ pub(in crate::mod_shims) struct Constructor {
     desc: String,
     modifiers: u16,
     accessible: bool,
+    shared_params: Option<JValue>,
 }
 
 fn is_constructor_less_type(name: &str) -> bool {
@@ -62,6 +64,7 @@ fn alloc_constructor(
             desc,
             modifiers,
             accessible: false,
+            shared_params: None,
         },
     );
     JValue::Ref(handle)
@@ -287,23 +290,37 @@ pub(super) fn register(
         },
     );
 
-    // ---- Constructor invocation ----
-    reg_ctx(
-        loader,
-        state,
-        count,
-        CONSTRUCTOR,
-        "newInstance",
-        NEW_INSTANCE_DESC,
-        |loader, state, rt, args| {
-            let handle = recv_handle(args)?;
-            let ctor = constructor_of(state, handle)?;
-            if ctor.modifiers & ACC_PUBLIC == 0 && !ctor.accessible {
-                return Err(loader.implicit_exception("java/lang/IllegalAccessException", rt));
+    // The Java ReflectionFactory caches this provider at construction. Bootstrap
+    // AccessibleObject before the first lookup, as the VM does during startup.
+    reg_ctx(loader, state, count, "jdk/internal/access/SharedSecrets", "getJavaLangReflectAccess",
+        "()Ljdk/internal/access/JavaLangReflectAccess;", |loader, _, rt, _| {
+            let secrets = "jdk/internal/access/SharedSecrets";
+            loader.ensure_initialized(secrets, rt)?;
+            if loader.get_static(secrets, "javaLangReflectAccess").is_none_or(is_null_value) {
+                loader.ensure_initialized(ACCESSIBLE_OBJECT, rt)?;
             }
-            if args.len() != 2 {
+            let access = loader.get_static(secrets, "javaLangReflectAccess")
+                .filter(|v| v.as_ref().is_some())
+                .ok_or_else(|| "AccessibleObject did not install JavaLangReflectAccess".to_owned())?;
+            Ok(Some(access))
+        });
+
+    for (name, descriptor, explicit) in [
+        ("newInstance", NEW_INSTANCE_DESC, false),
+        ("newInstanceWithCaller", "([Ljava/lang/Object;ZLjava/lang/Class;)Ljava/lang/Object;", true),
+    ] {
+        reg_ctx(loader, state, count, CONSTRUCTOR, name, descriptor, move |loader, state, rt, args| {
+            let ctor = constructor_of(state, recv_handle(args)?)?;
+            let arity = if explicit { 4 } else { 2 };
+            if args.len() != arity {
                 return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
             }
+            let caller = if explicit && i32_arg(args, 2)? != 0 {
+                Some(args[3].as_ref().and_then(|h| loader.class_name_of_object(h))
+                    .ok_or_else(|| "checked constructor call requires a caller class".to_owned())?.to_owned())
+            } else {
+                None
+            };
             if !loader.ensure_class_loaded(&ctor.owner) {
                 return Err(ClassLoadError::ClassNotFound(ctor.owner));
             }
@@ -314,6 +331,18 @@ pub(super) fn register(
                 )
                 .into());
             };
+            if let Some(caller) = caller {
+                let same_class = caller == ctor.owner;
+                fn package(name: &str) -> &str { name.rsplit_once('/').map_or("", |(p, _)| p) }
+                let same_package = package(&caller) == package(&ctor.owner);
+                // ReflectAccess requests a fresh access check even on an overridden mirror.
+                if !same_class && (ctor.modifiers & ACC_PRIVATE != 0 ||
+                    (!same_package && (ctor.modifiers & ACC_PUBLIC == 0 || class.access_flags & ACC_PUBLIC == 0))) {
+                    return Err(loader.implicit_exception("java/lang/IllegalAccessException", rt));
+                }
+            } else if !explicit && ctor.modifiers & ACC_PUBLIC == 0 && !ctor.accessible {
+                return Err(loader.implicit_exception("java/lang/IllegalAccessException", rt));
+            }
             if class.access_flags & ACC_ENUM != 0 {
                 return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
             }
@@ -346,8 +375,9 @@ pub(super) fn register(
                 }
                 Err(other) => Err(other),
             }
-        },
-    );
+        });
+    }
+
 
     // ---- Constructor accessibility & mirror methods ----
     reg(
@@ -457,6 +487,27 @@ pub(super) fn register(
             Ok(Some(JValue::I32(i32::from(ctor.modifiers & flag != 0))))
         });
     }
+    reg_ctx(
+        loader,
+        state,
+        count,
+        CONSTRUCTOR,
+        "getSharedParameterTypes",
+        "()[Ljava/lang/Class;",
+        |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let ctor = constructor_of(state, handle)?;
+            if let Some(params) = ctor.shared_params {
+                return Ok(Some(params));
+            }
+            let mirrors = parameter_type_mirrors(loader, rt, &ctor.desc)?;
+            let params = alloc_object_array(rt, &mirrors);
+            lock(state).constructors.get_mut(&handle.0)
+                .ok_or_else(|| "unknown reflected constructor".to_owned())?
+                .shared_params = Some(params);
+            Ok(Some(params))
+        },
+    );
     reg_ctx(
         loader,
         state,
@@ -1378,7 +1429,11 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         };
         fs::write(dir.join("CtorProbe.java"), oracle_source("CtorProbe")).unwrap();
-        run("javac", &["-proc:none", "CtorProbe.java"]);
+        fs::write(dir.join("ReflectAccessCalls.java"), oracle_source("ReflectAccessCalls")).unwrap();
+        let export = "--add-exports=java.base/jdk.internal.reflect=ALL-UNNAMED";
+        run("javac", &[export, "-proc:none", "CtorProbe.java", "ReflectAccessCalls.java"]);
+        let factory: i32 = run("java", &[export, "-cp", ".", "ReflectAccessCalls"]).trim().parse().unwrap();
+        assert_eq!(factory, 42);
         let stock: i32 = run("java", &["-cp", ".", "CtorProbe"])
             .trim()
             .parse()
@@ -1397,11 +1452,17 @@ mod tests {
             "CtorEnum",
             "CtorSample",
             "CtorProbe",
+            "ReflectAccessCalls",
+            "ReflectAccessCalls$Cached",
         ] {
             let bytes = fs::read(dir.join(format!("{name}.class"))).unwrap();
             loader.define_class_bytes(&bytes).unwrap();
         }
         let mut rt = McRuntime::new();
+        loader.capture_platform_init_errors();
+        let via_factory = loader.invoke_static("ReflectAccessCalls", "probe", "()I", &[], &mut rt);
+        assert_eq!(via_factory.unwrap(), Some(JValue::I32(factory)), "{:?}", loader.platform_init_errors());
+        assert!(loader.platform_init_errors().is_empty(), "{:?}", loader.platform_init_errors());
         let actual = loader
             .invoke_static("CtorProbe", "probe", "()I", &[], &mut rt)
             .expect("CtorProbe.probe");

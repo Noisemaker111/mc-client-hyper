@@ -3,6 +3,11 @@
 use super::*;
 use crate::classloader::{FieldMeta, SHIM_CLASS_FIELD};
 
+mod access;
+mod annotations;
+#[cfg(test)]
+mod comparison;
+
 const CLASS: &str = "java/lang/Class";
 const FIELD: &str = "java/lang/reflect/Field";
 const LOOKUP: &str = "(Ljava/lang/String;)Ljava/lang/reflect/Field;";
@@ -153,11 +158,42 @@ pub(super) fn identity(
     Ok((owner.to_owned(), str_arg(rt, values, NAME)?))
 }
 
+fn metadata(
+    loader: &mut ModClassLoader,
+    rt: &McRuntime,
+    mirror: ObjHandle,
+    owner: &str,
+    name: &str,
+) -> Result<FieldMeta, ClassLoadError> {
+    let ty = slots(rt, mirror)?[TYPE]
+        .as_ref()
+        .and_then(|h| loader.class_name_of_object(h))
+        .ok_or_else(|| "missing reflected field type".to_owned())?
+        .to_owned();
+    let class = loader
+        .declared_class(owner)
+        .ok_or_else(|| ClassLoadError::ClassNotFound(owner.to_owned()))?;
+    let mut fields = class.fields.iter().filter(|f| f.name == name);
+    let field = fields
+        .find(|f| field_type(&f.descriptor).is_ok_and(|(t, _)| t == ty))
+        .ok_or_else(|| ClassLoadError::FieldNotFound(format!("{owner}.{name}:{ty}")))?;
+    if field.is_static
+        && class.fields.iter().any(|other| {
+            other.is_static && other.name == name && other.descriptor != field.descriptor
+        })
+    {
+        return Err(format!("ambiguous static storage for {owner}.{name}").into());
+    }
+    Ok(field.clone())
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
     count: &mut usize,
 ) {
+    access::register(loader, state, count);
+    annotations::register(loader, state, count);
     for (method, desc) in [
         ("getDeclaredFields", ALL),
         ("getDeclaredFields0", "(Z)[Ljava/lang/reflect/Field;"),
