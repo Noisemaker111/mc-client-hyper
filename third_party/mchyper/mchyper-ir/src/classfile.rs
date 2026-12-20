@@ -211,6 +211,23 @@ pub struct ParsedCode {
     pub exception_handler_pcs: Vec<usize>,
 }
 
+impl ParsedCode {
+    /// Binary32 arithmetic and narrowing conversions require rounding at
+    /// this instruction, even when a later instruction widens the result.
+    pub fn needs_float_rounding(&self) -> bool {
+        let mut pc = 0;
+        while pc < self.code.len() {
+            if matches!(self.code[pc], 0x62 | 0x66 | 0x6a | 0x6e | 0x72 | 0x86 | 0x89 | 0x90) {
+                return true;
+            }
+            let Ok(len) = instr_len(&self.code, pc) else { return true };
+            if len == 0 || len > self.code.len() - pc { return true; }
+            pc += len;
+        }
+        false
+    }
+}
+
 /// A parsed class field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedField {
@@ -1334,8 +1351,9 @@ impl<'a> Lifter<'a> {
                 self.push_stack(value, false);
             }
             0x1e..=0x21 => {
-                // `lload_*` indexes category-2 local slots.
-                let slot = usize::from(op - 0x1e) * 2;
+                // JVMS 6.5: the suffix already names the first local slot.
+                // Category-2 width affects allocation, never the slot index.
+                let slot = usize::from(op - 0x1e);
                 let value = self.local_get(slot, IrType::I64, pc);
                 self.push_stack(value, true);
             }
@@ -1344,8 +1362,7 @@ impl<'a> Lifter<'a> {
                 self.push_stack(value, false);
             }
             0x26..=0x29 => {
-                // `dload_*` indexes category-2 local slots.
-                let slot = usize::from(op - 0x26) * 2;
+                let slot = usize::from(op - 0x26);
                 let value = self.local_get(slot, IrType::F64, pc);
                 self.push_stack(value, true);
             }
@@ -1377,14 +1394,13 @@ impl<'a> Lifter<'a> {
                 self.local_set(usize::from(op - 0x3b), value);
             }
             0x3f..=0x42 => {
-                // `lstore_*` indexes category-2 local slots.
-                let slot = usize::from(op - 0x3f) * 2;
+                let slot = usize::from(op - 0x3f);
                 let value = self.pop(pc)?;
                 self.local_set(slot, value);
             }
             0x43..=0x46 => {
-                // `dstore_*` indexes category-2 local slots.
-                let slot = usize::from(op - 0x43) * 2;
+                // fstore_0 through fstore_3.
+                let slot = usize::from(op - 0x43);
                 let value = self.pop(pc)?;
                 self.local_set(slot, value);
             }

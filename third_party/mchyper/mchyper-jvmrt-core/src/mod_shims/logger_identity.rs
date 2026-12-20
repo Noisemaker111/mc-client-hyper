@@ -16,7 +16,7 @@
 //! invocations have no Java frame and retain the Object fallback.
 
 use super::*;
-use crate::classloader::SHIM_CLASS_LOGGER;
+use crate::classloader::{SHIM_CLASS_LOGGER, SHIM_CLASS_SLF4J_LOGGER};
 use std::collections::HashMap;
 
 const LOG4J_LOGGER: &str = "org/apache/logging/log4j/Logger";
@@ -59,7 +59,11 @@ impl Loggers {
         if let Some(&handle) = cache.get(name) {
             return handle;
         }
-        let handle = rt.heap.alloc_instance(SHIM_CLASS_LOGGER, 0);
+        let class = match kind {
+            Kind::Log4j => SHIM_CLASS_LOGGER,
+            Kind::Slf4j => SHIM_CLASS_SLF4J_LOGGER,
+        };
+        let handle = rt.heap.alloc_instance(class, 0);
         let stored = original.unwrap_or_else(|| JValue::Ref(rt.heap.alloc_string(name.to_owned())));
         self.names.insert(handle, stored);
         cache.insert(name.to_owned(), handle);
@@ -233,6 +237,41 @@ pub(super) fn register(
                 logger.events.pop_front();
             }
             logger.events.push_back((name, severity, message));
+            Ok(None)
+        },
+    );
+    // The installed provider skips parameter conversion when debug is off.
+    // Never route this overload to the Log4j marker API.
+    reg_ctx(
+        loader,
+        state,
+        count,
+        SLF4J_LOGGER,
+        "debug",
+        "(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+        |loader, state, rt, args| {
+            let receiver = recv_handle(args)?;
+            let [_, marker, pattern, _, _] = args else {
+                return Err("invalid SLF4J debug arguments".to_owned().into());
+            };
+            if rt.heap.class_id_of(receiver) != Some(SHIM_CLASS_SLF4J_LOGGER)
+                || !is_null_value(*marker)
+                    && !marker
+                        .as_ref()
+                        .is_some_and(|h| loader.is_instance_of_name(h, "org/slf4j/Marker", rt))
+                || !is_null_value(*pattern) && heap_string(rt, *pattern).is_none()
+            {
+                return Err("invalid SLF4J debug receiver, marker or pattern"
+                    .to_owned()
+                    .into());
+            }
+            lock(state).logger_identity.name_of(receiver)?;
+            let enabled = loader.invoke_virtual(receiver, "isDebugEnabled", "()Z", &[], rt)?;
+            if enabled != Some(JValue::I32(0)) {
+                return Err("enabled SLF4J marker appender unavailable"
+                    .to_owned()
+                    .into());
+            }
             Ok(None)
         },
     );
@@ -422,6 +461,104 @@ mod tests {
     const SLF4J: &str = "org/slf4j/LoggerFactory";
     const SLF4J_STR: &str = "(Ljava/lang/String;)Lorg/slf4j/Logger;";
     const SLF4J_CLS: &str = "(Ljava/lang/Class;)Lorg/slf4j/Logger;";
+
+    #[test]
+    fn marker_debug_rejects_other_factories_and_unknown_markers() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let name = JValue::Ref(rt.heap.alloc_string("inventory"));
+        let adapted = call(&mut loader, &mut rt, SLF4J, SLF4J_STR, name);
+        let original = call(&mut loader, &mut rt, LOG4J, LOG4J_STR, name);
+        assert!(!loader.is_instance_of_name(adapted, LOG4J_LOGGER, &rt));
+        assert!(!loader.is_instance_of_name(original, SLF4J_LOGGER, &rt));
+        let desc = "(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V";
+        let args = [JValue::Null, name, name, name];
+        assert!(
+            loader
+                .invoke_virtual(original, "debug", desc, &args, &mut rt)
+                .is_err()
+        );
+        assert!(
+            loader
+                .invoke_virtual(adapted, "debug", desc, &[name; 4], &mut rt)
+                .is_err()
+        );
+        assert_eq!(
+            loader
+                .invoke_virtual(adapted, "debug", desc, &args, &mut rt)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "requires MCHYPER_CONSTRUCTOR_RUN, MMT_ROOT and MCHYPER_JDK"]
+    fn marker_debug_matches_selected_provider() {
+        use std::{fs, path::PathBuf, process::Command};
+        let run = PathBuf::from(std::env::var_os("MCHYPER_CONSTRUCTOR_RUN").unwrap());
+        let home = PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+        let libs = fs::read_to_string(run.join("libraries.tsv")).unwrap();
+        let jars: Vec<_> = libs
+            .lines()
+            .map(|l| PathBuf::from(l.split_once('\t').unwrap().1))
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("log4j-") || s.starts_with("slf4j-api-"))
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "mchyper-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("MarkerLoggerCalls.java"),
+            oracle_source("MarkerLoggerCalls"),
+        )
+        .unwrap();
+        let cp = std::env::join_paths(jars.iter().chain([&dir])).unwrap();
+        let exec = |tool: &str, args: &[&str]| {
+            let out = Command::new(
+                home.join("bin")
+                    .join(format!("{tool}{}", std::env::consts::EXE_SUFFIX)),
+            )
+            .current_dir(&dir)
+            .arg("-cp")
+            .arg(&cp)
+            .args(args)
+            .output()
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        exec("javac", &["-proc:none", "MarkerLoggerCalls.java"]);
+        let stock: i32 = exec("java", &["MarkerLoggerCalls"]).trim().parse().unwrap();
+        assert_eq!(stock, 1);
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        loader
+            .define_class_bytes(&fs::read(dir.join("MarkerLoggerCalls.class")).unwrap())
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let mut rt = McRuntime::new();
+        assert_eq!(
+            loader
+                .invoke_static("MarkerLoggerCalls", "check", "()I", &[], &mut rt)
+                .unwrap(),
+            Some(JValue::I32(stock))
+        );
+    }
 
     #[test]
     fn root_logger_aliases_only_the_empty_log4j_name() {

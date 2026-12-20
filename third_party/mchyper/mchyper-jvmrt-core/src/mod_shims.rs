@@ -27,6 +27,8 @@ mod netty_maps;
 mod path_operations;
 mod payload_type;
 mod platform_properties;
+#[cfg(test)]
+mod preview_tests;
 mod public_fields;
 mod reflected_factory;
 pub(crate) mod reflected_fields;
@@ -8633,6 +8635,9 @@ fn register_default_mod_shims_with_state(
     });
     reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "unpark", "(Ljava/lang/Object;)V", |_, _, _| {
         Ok(None)
+    });
+    reg_ctx(loader, &state, &mut count, "jdk/internal/misc/PreviewFeatures", "isPreviewEnabled", "()Z", |loader, _, _, _| {
+        Ok(Some(JValue::I32(i32::from(loader.preview_enabled()))))
     });
     reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "registerNatives", "()V", |_, _, _| {
         Ok(None)

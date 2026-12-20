@@ -427,7 +427,11 @@ fn is_native_supported_ir(
     // The scalar ABI cannot resume a Java handler. Its integer division
     // also returns a sentinel for zero, which Java callers could mistake
     // for a successful result. Use the bytecode executor for these frames.
-    if method.code.as_ref().is_none_or(|code| !code.exception_handler_pcs.is_empty()) {
+    // Scalar IR uses F64 for both floating types. Preserve Java float
+    // rounding by choosing interpretation before entering these frames.
+    if method.code.as_ref().is_none_or(|code| {
+        !code.exception_handler_pcs.is_empty() || code.needs_float_rounding()
+    }) {
         return false;
     }
     if has_loop_carried_hazard(func) {

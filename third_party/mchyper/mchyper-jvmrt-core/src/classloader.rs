@@ -266,6 +266,8 @@ pub struct BootstrapMethod {
 /// One parsed `.class` file plus its computed layout/dispatch data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedClass {
+    /// JVMS 4.1 preview classes can only execute on their own release.
+    preview_major: Option<u16>,
     /// JVMS class access flags, independent of field flags.
     pub access_flags: u16,
     /// Class-level attributes retain their original constant-pool indices.
@@ -339,6 +341,30 @@ fn guest_array_budget_rejects_oversized_shapes_before_writing_the_heap() {
     assert!(check_array_size(&[3, 0, i32::MAX], "test").is_ok());
     assert_eq!(rt.heap.live_count(), live);
     assert_eq!(loader.native_array_get(array, 1, 2, &rt).unwrap(), 71);
+}
+
+#[test]
+fn float_instructions_round_each_result_without_narrowing_double_operations() {
+    let mut loader = ModClassLoader::new();
+    let mut rt = McRuntime::new();
+    let mut run = |op, left, right| {
+        let mut stack = vec![JValue::F64(left), JValue::F64(right)];
+        loader.exec_arith(op, &mut stack, &mut rt).unwrap();
+        assert_eq!(stack.len(), 1);
+        let JValue::F64(result) = stack[0] else { panic!("expected a floating result") };
+        result
+    };
+    assert_eq!(run(0x62, 16777216.0, 1.0), 16777216.0);
+    assert_eq!(run(0x63, 16777216.0, 1.0), 16777217.0);
+    assert_eq!(run(0x66, -16777216.0, 1.0), -16777216.0);
+    assert_eq!(run(0x67, -16777216.0, 1.0), -16777217.0);
+    let max = f64::from(f32::MAX);
+    assert!(run(0x6A, max, 2.0).is_infinite());
+    assert_eq!(run(0x6B, max, 2.0), max * 2.0);
+    assert_eq!(run(0x6E, 1.0, 10.0), f64::from(0.1f32));
+    assert_eq!(run(0x6F, 1.0, 10.0), 0.1);
+    assert_eq!(run(0x72, -2.0, 1.0).to_bits(), (-0.0f64).to_bits());
+    assert!(run(0x72, 1.0, 0.0).is_nan());
 }
 
 #[test]
@@ -646,6 +672,8 @@ pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
 pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
 /// A named marker in the installed SLF4J provider.
 pub const SHIM_CLASS_LOG_MARKER: ClassId = ClassId(1047);
+/// SLF4J's adapter implements a different API from its Log4j delegate.
+pub const SHIM_CLASS_SLF4J_LOGGER: ClassId = ClassId(1048);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -1011,8 +1039,11 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
     if cur.u32()? != 0xCAFE_BABE {
         return Err(invalid("bad classfile magic"));
     }
-    cur.u16()?; // minor
-    cur.u16()?; // major
+    let minor = cur.u16()?;
+    let major = cur.u16()?;
+    if major >= 56 && !matches!(minor, 0 | u16::MAX) {
+        return Err(invalid(format!("invalid classfile version {major}.{minor}")));
+    }
     let cp_count = usize::from(cur.u16()?);
     let mut cp: Vec<CpEntry> = vec![CpEntry::Unused];
     while cp.len() < cp_count {
@@ -1229,6 +1260,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         }
     }
     Ok(LoadedClass {
+        preview_major: (major >= 56 && minor == u16::MAX).then_some(major),
         access_flags,
         visible_annotations,
         visible_type_annotations,
@@ -1728,6 +1760,7 @@ pub extern "C" fn live_invoke_method(
 /// shims, and initialization state.
 #[derive(Default)]
 pub struct ModClassLoader {
+    preview_major: Option<u16>,
     pub(crate) mod_versions: BTreeMap<String, String>,
     ambiguous_mod_ids: BTreeSet<String>,
     pub(crate) mod_containers: BTreeMap<String, ObjHandle>,
@@ -1802,6 +1835,17 @@ impl ModClassLoader {
     /// Supply the session's MMT name table before defining any classes.
     pub fn set_intermediary(&mut self, names: Arc<intermediary::Intermediary>) {
         self.intermediary = Some(names);
+    }
+
+    /// Opt in at VM creation only. The default loader rejects preview classes.
+    pub fn with_preview(java_release: u16) -> Result<Self, ClassLoadError> {
+        let major = java_release.checked_add(44).filter(|&m| m >= 56)
+            .ok_or_else(|| invalid("invalid Java release for preview features"))?;
+        Ok(Self { preview_major: Some(major), ..Self::new() })
+    }
+
+    pub(crate) fn preview_enabled(&self) -> bool {
+        self.preview_major.is_some()
     }
 
     /// Lazily define selected mod jars with the same strict initialization
@@ -1976,6 +2020,11 @@ impl ModClassLoader {
     }
 
     fn install_class(&mut self, mut parsed: LoadedClass) -> Result<String, ClassLoadError> {
+        if let Some(version) = parsed.preview_major
+            && self.preview_major != Some(version)
+        {
+            return Err(invalid(format!("preview features not enabled for classfile {version}.65535")));
+        }
         if let Some(names) = &self.intermediary {
             names.link(&mut parsed)?;
         }
@@ -2275,6 +2324,7 @@ impl ModClassLoader {
             SHIM_CLASS_SOUND_EVENT => "net/minecraft/sounds/SoundEvent",
             SHIM_CLASS_LOG_MARKER => "org/slf4j/Marker",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
+            SHIM_CLASS_SLF4J_LOGGER => "org/slf4j/Logger",
             _ => return None,
         };
         Some(name.to_owned())
@@ -2753,11 +2803,13 @@ impl ModClassLoader {
         {
             return Ok(encode_jvalue_bits(value));
         }
-        if self.classes.contains_key(&owner) && !self.initialized.contains(&owner) {
-            self.ensure_initialized(&owner, rt)?;
-        }
-        if let Some(value) = self.get_static(&owner, &name) {
-            return Ok(encode_jvalue_bits(value));
+        if let Some(declaring) = self.static_owner(&owner, &name, &descriptor) {
+            if !self.initialized.contains(&declaring) {
+                self.ensure_initialized(&declaring, rt)?;
+            }
+            if let Some(value) = self.statics.get(&(declaring, name.clone())) {
+                return Ok(encode_jvalue_bits(*value));
+            }
         }
         if let Some(value) = self.resolve_static_field_shim(&owner, &name, &descriptor, rt) {
             return Ok(encode_jvalue_bits(value));
@@ -2779,7 +2831,8 @@ impl ModClassLoader {
         };
         let _ = rt;
         let value = decode_bits_jvalue(&descriptor, val_bits);
-        if (self.static_owner(&owner, &name, &descriptor).is_none()
+        let declaring = self.static_owner(&owner, &name, &descriptor);
+        if (declaring.is_none()
             || self.platform_loaded.contains(&owner))
             && self
                 .static_field_shims
@@ -2789,7 +2842,7 @@ impl ModClassLoader {
             self.resolved_static_fields
                 .insert((owner.clone(), name.clone(), descriptor), value);
         }
-        self.set_static(&owner, &name, value);
+        self.set_static(declaring.as_deref().unwrap_or(&owner), &name, value);
     }
 
     /// Resolves a constant-pool index against the defining class.
@@ -3807,15 +3860,32 @@ impl ModClassLoader {
         None
     }
 
-    fn static_owner(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<String> {
-        for owner in self.chain_top_down(class_name).into_iter().rev() {
-            if let Some(class) = self.classes.get(&owner)
-                && class
-                    .fields
-                    .iter()
-                    .any(|f| f.is_static && f.name == field_name && f.descriptor == descriptor)
-            {
-                return Some(owner);
+    fn static_owner(&mut self, class_name: &str, field_name: &str, descriptor: &str) -> Option<String> {
+        // JVMS 5.4.3.2: search direct superinterfaces recursively before
+        // the superclass. Loading a declaration must not initialize it.
+        // Keep an unloaded symbolic owner eligible for exact host bindings.
+        let class = self.classes.get(class_name)?;
+        let matches = |f: &&FieldMeta| f.name == field_name && f.descriptor == descriptor;
+        if let Some(field) = class.fields.iter().find(matches) {
+            return field.is_static.then(|| class_name.to_owned());
+        }
+        let enqueue = |pending: &mut Vec<String>, c: &LoadedClass| {
+            if let Some(parent) = &c.super_name && parent != "java/lang/Object" {
+                pending.push(parent.clone());
+            }
+            pending.extend(c.interfaces.iter().rev().cloned());
+        };
+        let mut pending = Vec::new();
+        enqueue(&mut pending, class);
+        let mut visited = BTreeSet::from([class_name.to_owned()]);
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) { continue; }
+            self.ensure_class_loaded(&current);
+            if let Some(c) = self.classes.get(&current) {
+                if let Some(field) = c.fields.iter().find(matches) {
+                    return field.is_static.then_some(current);
+                }
+                enqueue(&mut pending, c);
             }
         }
         None
@@ -3960,7 +4030,8 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_LIST => &["net/neoforged/fml/ModList"],
             SHIM_CLASS_MENU_TYPE => &["net/minecraft/world/inventory/MenuType"],
             SHIM_CLASS_BLOCK_ENTITY_TYPE => &["net/minecraft/world/level/block/entity/BlockEntityType"],
-            SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger", "org/slf4j/Logger"],
+            SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
+            SHIM_CLASS_SLF4J_LOGGER => &["org/slf4j/Logger"],
             SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
             SHIM_CLASS_BYTE_TAG => &["net/minecraft/nbt/ByteTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
             SHIM_CLASS_SHORT_TAG => &["net/minecraft/nbt/ShortTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
@@ -6374,7 +6445,7 @@ impl ModClassLoader {
     fn exec_arith(&mut self, op: u8, stack: &mut Vec<JValue>, rt: &mut McRuntime) -> Result<(), ClassLoadError> {
         if matches!(op, 0x76 | 0x77) {
             let value = pop_f64(stack)?;
-            stack.push(JValue::F64(-value));
+            stack.push(JValue::F64(if op == 0x76 { f64::from(-(value as f32)) } else { -value }));
             return Ok(());
         }
         if matches!(
@@ -6383,12 +6454,25 @@ impl ModClassLoader {
         ) {
             let rhs = pop_f64(stack)?;
             let lhs = pop_f64(stack)?;
-            let value = match op {
-                0x62 | 0x63 => lhs + rhs,
-                0x66 | 0x67 => lhs - rhs,
-                0x6A | 0x6B => lhs * rhs,
-                0x6E | 0x6F => lhs / rhs,
-                _ => lhs % rhs,
+            // Float and double share a stack representation, but Java rounds
+            // each float operation to binary32 before the next instruction.
+            let value = if op & 1 == 0 {
+                let (lhs, rhs) = (lhs as f32, rhs as f32);
+                f64::from(match op {
+                    0x62 => lhs + rhs,
+                    0x66 => lhs - rhs,
+                    0x6A => lhs * rhs,
+                    0x6E => lhs / rhs,
+                    _ => lhs % rhs,
+                })
+            } else {
+                match op {
+                    0x63 => lhs + rhs,
+                    0x67 => lhs - rhs,
+                    0x6B => lhs * rhs,
+                    0x6F => lhs / rhs,
+                    _ => lhs % rhs,
+                }
             };
             stack.push(JValue::F64(value));
             return Ok(());

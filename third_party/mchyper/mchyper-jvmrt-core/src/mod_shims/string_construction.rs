@@ -480,6 +480,66 @@ mod tests {
         (loader, McRuntime::new())
     }
 
+    #[test]
+    #[ignore = "requires MCHYPER_JDK"]
+    fn configuration_numbers_round_trip_on_selected_jdk() {
+        let (mut loader, mut rt) = setup();
+        let home = std::path::PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+        loader.set_platform_index(Arc::new(
+            crate::platform_loader::PlatformClassIndex::from_jars(vec![
+                home.join("jmods/java.base.jmod"),
+            ]),
+        ));
+        loader.capture_platform_init_errors();
+        for (value, expected) in [
+            (1.0, "1.0"),
+            (1.5, "1.5"),
+            (0.15, "0.15"),
+            (0.25, "0.25"),
+            (-0.0, "-0.0"),
+            (0.1, "0.1"),
+            (3.5e-6, "3.5E-6"),
+        ] {
+            let string = loader
+                .invoke_static(
+                    "java/lang/Float",
+                    "toString",
+                    "(F)Ljava/lang/String;",
+                    &[JValue::F64(f64::from(value as f32))],
+                    &mut rt,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(heap_string(&rt, string).as_deref(), Some(expected));
+            let parsed = loader.invoke_static(
+                "java/lang/Float",
+                "parseFloat",
+                "(Ljava/lang/String;)F",
+                &[string],
+                &mut rt,
+            );
+            assert_eq!(parsed.unwrap(), Some(JValue::F64(f64::from(value as f32))));
+        }
+        let invalid = JValue::Ref(rt.heap.alloc_string("0.0.0"));
+        assert_java_exception(
+            loader
+                .invoke_static(
+                    "java/lang/Float",
+                    "parseFloat",
+                    "(Ljava/lang/String;)F",
+                    &[invalid],
+                    &mut rt,
+                )
+                .unwrap_err(),
+            "java/lang/NumberFormatException",
+        );
+        assert!(
+            loader.platform_init_errors().is_empty(),
+            "{:?}",
+            loader.platform_init_errors()
+        );
+    }
+
     fn array(loader: &mut ModClassLoader, rt: &mut McRuntime, values: &[i32]) -> JValue {
         let elements: Vec<JValue> = values.iter().map(|v| JValue::I32(*v)).collect();
         JValue::Ref(loader.alloc_object_array(rt, &elements))
