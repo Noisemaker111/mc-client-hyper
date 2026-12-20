@@ -2,7 +2,7 @@
 import { dirname, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "09b4a980ca565f4b3c7caa01e53cb6c3fadf1823";
+const pin = "92c66edf7501ce74448ad3793b6945b8adb6d056";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -39,7 +39,9 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/java_logging.rs",
   "mchyper-jvmrt/src/mod_shims/location_methods.rs",
   "mchyper-jvmrt/src/mod_shims/logger_identity.rs",
+  "mchyper-jvmrt/src/mod_shims/logging_markers.rs",
   "mchyper-jvmrt/src/mod_shims/mod_metadata.rs",
+  "mchyper-jvmrt/src/mod_shims/netty_maps.rs",
   "mchyper-jvmrt/src/mod_shims/path_operations.rs",
   "mchyper-jvmrt/src/mod_shims/payload_type.rs",
   "mchyper-jvmrt/src/mod_shims/platform_properties.rs",

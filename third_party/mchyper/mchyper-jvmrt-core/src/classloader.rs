@@ -642,6 +642,8 @@ pub const SHIM_CLASS_MOD_CONTEXT: ClassId = ClassId(1045);
 pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
 /// SoundEvent location and optional fixed range.
 pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
+/// A named marker in the installed SLF4J provider.
+pub const SHIM_CLASS_LOG_MARKER: ClassId = ClassId(1047);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -887,7 +889,7 @@ fn cp_utf8(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
     }
 }
 
-fn cp_class_name(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
+pub(crate) fn cp_class_name(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
     match cp.get(usize::from(index)) {
         Some(CpEntry::Class { name_index }) => cp_utf8(cp, *name_index),
         slot => Err(invalid(format!(
@@ -910,7 +912,7 @@ fn cp_name_and_type(cp: &[CpEntry], index: u16) -> Result<(String, String), Clas
 
 /// Resolves a field/method/interface-method reference pool entry to
 /// `(class name, member name, descriptor)`.
-fn cp_member_ref(cp: &[CpEntry], index: u16) -> Result<(String, String, String), ClassLoadError> {
+pub(crate) fn cp_member_ref(cp: &[CpEntry], index: u16) -> Result<(String, String, String), ClassLoadError> {
     let (class_index, nat_index) = match cp.get(usize::from(index)) {
         Some(CpEntry::Fieldref {
             class_index,
@@ -2267,6 +2269,7 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_CONTEXT => "net/neoforged/fml/ModLoadingContext",
             SHIM_CLASS_FIELD_HANDLE => "java/lang/invoke/VarHandle",
             SHIM_CLASS_SOUND_EVENT => "net/minecraft/sounds/SoundEvent",
+            SHIM_CLASS_LOG_MARKER => "org/slf4j/Marker",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
@@ -2538,6 +2541,13 @@ impl ModClassLoader {
             return Ok(());
         }
         self.init_stack.push(class_name.to_owned());
+        if self.platform_init_errors.is_some()
+            && let Ok(filter) = std::env::var("MCHYPER_TRACE_INIT")
+            && class_name.contains(&filter)
+        {
+            eprintln!("init {:?} from {:?}: {}", std::thread::current().id(),
+                self.caller_class(), self.init_stack.join(" -> "));
+        }
         let mut result: Result<(), ClassLoadError> = Ok(());
         let super_name = self
             .classes
@@ -4029,6 +4039,7 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_CONTEXT => &["net/neoforged/fml/ModLoadingContext"],
             SHIM_CLASS_FIELD_HANDLE => &["java/lang/invoke/VarHandle"],
             SHIM_CLASS_SOUND_EVENT => &["net/minecraft/sounds/SoundEvent"],
+            SHIM_CLASS_LOG_MARKER => &["org/slf4j/Marker"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[

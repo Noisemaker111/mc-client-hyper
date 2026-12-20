@@ -32,9 +32,19 @@ enum Kind {
 #[derive(Default)]
 pub(super) struct Loggers {
     by_name: [HashMap<String, ObjHandle>; 2],
+    // A bounded, per-runtime host appender. Retain values, not heap handles.
+    events: std::collections::VecDeque<(String, String, String)>,
     /// Stored `getName()` value per shim logger. The String overload keeps
     /// the caller's original string object, as the real factories do.
     names: HashMap<ObjHandle, JValue>,
+}
+
+impl HostBoundaryProbe {
+    /// Drain explicit Logger.log(Level,String) calls in delivery order.
+    /// This host sink does not configure third-party Log4j appenders.
+    pub fn drain_log4j_events(&self) -> Vec<(String, String, String)> {
+        lock(&self.state).logger_identity.events.drain(..).collect()
+    }
 }
 
 impl Loggers {
@@ -143,8 +153,18 @@ fn from_internal_class(
     from_name(state, rt, kind, name, None)
 }
 
-fn from_caller(loader: &ModClassLoader, state: &Arc<Mutex<ShimState>>, rt: &mut McRuntime, kind: Kind) -> JValue {
-    from_internal_class(state, rt, kind, loader.caller_class().unwrap_or(FALLBACK_CLASS))
+fn from_caller(
+    loader: &ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    kind: Kind,
+) -> JValue {
+    from_internal_class(
+        state,
+        rt,
+        kind,
+        loader.caller_class().unwrap_or(FALLBACK_CLASS),
+    )
 }
 
 pub(super) fn register(
@@ -152,6 +172,70 @@ pub(super) fn register(
     state: &Arc<Mutex<ShimState>>,
     count: &mut usize,
 ) {
+    reg_ctx(
+        loader,
+        state,
+        count,
+        "org/apache/logging/log4j/LogManager",
+        "getRootLogger",
+        "()Lorg/apache/logging/log4j/Logger;",
+        |_, state, rt, _| {
+            let empty = JValue::Ref(rt.heap.intern_string(String::new(), None));
+            Ok(Some(from_name(
+                state,
+                rt,
+                Kind::Log4j,
+                String::new(),
+                Some(empty),
+            )))
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        LOG4J_LOGGER,
+        "log",
+        "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;)V",
+        |loader, state, rt, args| {
+            let receiver = recv_handle(args)?;
+            let mut st = lock(state);
+            let logger = &mut st.logger_identity;
+            let name = heap_string(rt, logger.name_of(receiver)?)
+                .ok_or_else(|| "invalid logger name".to_owned())?;
+            if logger.by_name[Kind::Log4j as usize].get(&name) != Some(&receiver) {
+                return Err("Log4j log requires a Log4j receiver".to_owned().into());
+            }
+            let level = *args.get(1).ok_or_else(|| "missing log level".to_owned())?;
+            if is_null_value(level) {
+                return Ok(None);
+            }
+            let handle = level
+                .as_ref()
+                .filter(|h| {
+                    loader.class_name_of_handle(*h, rt).as_deref()
+                        == Some("org/apache/logging/log4j/Level")
+                })
+                .ok_or_else(|| "log level is not a Log4j Level".to_owned())?;
+            let severity = loader
+                .get_instance_field_by_name(handle, "name", rt)
+                .and_then(|v| heap_string(rt, v))
+                .ok_or_else(|| "uninitialized Log4j level".to_owned())?;
+            let value = *args
+                .get(2)
+                .ok_or_else(|| "missing log message".to_owned())?;
+            let message = if is_null_value(value) {
+                "null".to_owned()
+            } else {
+                heap_string(rt, value).ok_or_else(|| "log message is not a String".to_owned())?
+            };
+            if logger.events.len() == 256 {
+                logger.events.pop_front();
+            }
+            logger.events.push_back((name, severity, message));
+            Ok(None)
+        },
+    );
     // ---- Log4j: LogManager.getLogger overloads ----
     reg_ctx(
         loader,
@@ -340,6 +424,88 @@ mod tests {
     const SLF4J_CLS: &str = "(Ljava/lang/Class;)Lorg/slf4j/Logger;";
 
     #[test]
+    fn root_logger_aliases_only_the_empty_log4j_name() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let root = loader
+            .invoke_static(
+                LOG4J,
+                "getRootLogger",
+                "()Lorg/apache/logging/log4j/Logger;",
+                &[],
+                &mut rt,
+            )
+            .unwrap()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let empty = JValue::Ref(rt.heap.alloc_string(""));
+        let upper = JValue::Ref(rt.heap.alloc_string("ROOT"));
+        assert_eq!(logger_name(&mut loader, &mut rt, root), "");
+        assert_eq!(root, call(&mut loader, &mut rt, LOG4J, LOG4J_STR, empty));
+        assert_ne!(root, call(&mut loader, &mut rt, LOG4J, LOG4J_STR, upper));
+        assert_ne!(root, call(&mut loader, &mut rt, SLF4J, SLF4J_STR, empty));
+    }
+
+    #[test]
+    #[ignore = "requires MCHYPER_CONSTRUCTOR_RUN with Log4j 2.22.1 and JDK 21"]
+    fn captures_level_and_string_from_the_installed_log4j_api() {
+        use crate::platform_loader::PlatformClassIndex;
+        use std::path::PathBuf;
+        let dir = PathBuf::from(std::env::var_os("MCHYPER_CONSTRUCTOR_RUN").unwrap());
+        let libraries = std::fs::read_to_string(dir.join("libraries.tsv")).unwrap();
+        let mut loader = ModClassLoader::new();
+        let (_, probe) = register_default_mod_shims_with_probe(&mut loader);
+        loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(
+            libraries
+                .lines()
+                .map(|line| PathBuf::from(line.split_once('\t').unwrap().1))
+                .collect(),
+        )));
+        let mut rt = McRuntime::new();
+        const LEVEL: &str = "org/apache/logging/log4j/Level";
+        const LOG: &str = "(Lorg/apache/logging/log4j/Level;Ljava/lang/String;)V";
+        loader.capture_platform_init_errors();
+        loader.ensure_initialized(LEVEL, &mut rt).unwrap();
+        let alpha = JValue::Ref(rt.heap.alloc_string("alpha"));
+        let log = call(&mut loader, &mut rt, LOG4J, LOG4J_STR, alpha);
+        // Pinned core with an ALL-level appender. Both calls must be delivered once.
+        for (level, message) in [("INFO", "one"), ("TRACE", "two")] {
+            let value = loader.get_static(LEVEL, level).unwrap();
+            let text = JValue::Ref(rt.heap.alloc_string(message));
+            loader
+                .invoke_virtual(log, "log", LOG, &[value, text], &mut rt)
+                .unwrap();
+        }
+        let other = call(&mut loader, &mut rt, SLF4J, SLF4J_STR, alpha);
+        let level = loader.get_static(LEVEL, "ERROR").unwrap();
+        assert!(
+            loader
+                .invoke_virtual(other, "log", LOG, &[level, alpha], &mut rt)
+                .is_err()
+        );
+        assert!(
+            loader
+                .invoke_virtual(log, "log", LOG, &[alpha, alpha], &mut rt)
+                .is_err()
+        );
+        assert_eq!(
+            probe.drain_log4j_events(),
+            vec![
+                ("alpha".into(), "INFO".into(), "one".into()),
+                ("alpha".into(), "TRACE".into(), "two".into()),
+            ]
+        );
+        assert!(probe.drain_log4j_events().is_empty());
+        assert!(
+            loader.platform_init_errors().is_empty(),
+            "{:?}",
+            loader.platform_init_errors()
+        );
+    }
+
+    #[test]
     fn class_name_transforms_match_pinned_jars() {
         assert_eq!(
             java_name("com/example/Outer$Inner"),
@@ -496,12 +662,16 @@ mod tests {
         assert_eq!(logger_name(&mut loader, &mut rt, utils), "java.lang.Object");
 
         // SLF4J nulls throw instead of falling back.
-        assert!(loader
-            .invoke_static(SLF4J, "getLogger", SLF4J_STR, &[JValue::Null], &mut rt)
-            .is_err());
-        assert!(loader
-            .invoke_static(SLF4J, "getLogger", SLF4J_CLS, &[JValue::Null], &mut rt)
-            .is_err());
+        assert!(
+            loader
+                .invoke_static(SLF4J, "getLogger", SLF4J_STR, &[JValue::Null], &mut rt)
+                .is_err()
+        );
+        assert!(
+            loader
+                .invoke_static(SLF4J, "getLogger", SLF4J_CLS, &[JValue::Null], &mut rt)
+                .is_err()
+        );
     }
 
     #[test]
@@ -512,24 +682,32 @@ mod tests {
         let name = JValue::Ref(rt.heap.alloc_string("com.example.Z"));
 
         // Wrong argument kinds fail rather than fabricating a logger.
-        assert!(loader
-            .invoke_static(LOG4J, "getLogger", LOG4J_STR, &[JValue::I32(3)], &mut rt)
-            .is_err());
-        assert!(loader
-            .invoke_static(LOG4J, "getLogger", LOG4J_CLS, &[name], &mut rt)
-            .is_err());
-        assert!(loader
-            .invoke_static(SLF4J, "getLogger", SLF4J_CLS, &[name], &mut rt)
-            .is_err());
+        assert!(
+            loader
+                .invoke_static(LOG4J, "getLogger", LOG4J_STR, &[JValue::I32(3)], &mut rt)
+                .is_err()
+        );
+        assert!(
+            loader
+                .invoke_static(LOG4J, "getLogger", LOG4J_CLS, &[name], &mut rt)
+                .is_err()
+        );
+        assert!(
+            loader
+                .invoke_static(SLF4J, "getLogger", SLF4J_CLS, &[name], &mut rt)
+                .is_err()
+        );
         // Unsupported overloads (MessageFactory forms) stay unsupported.
         assert!(loader
             .invoke_static(LOG4J, "getLogger", "(Ljava/lang/String;Lorg/apache/logging/log4j/message/MessageFactory;)Lorg/apache/logging/log4j/Logger;", &[name, JValue::Null], &mut rt)
             .is_err());
         // getName on a logger this factory never created fails.
         let stranger = rt.heap.alloc_instance(SHIM_CLASS_LOGGER, 0);
-        assert!(loader
-            .invoke_virtual(stranger, "getName", "()Ljava/lang/String;", &[], &mut rt)
-            .is_err());
+        assert!(
+            loader
+                .invoke_virtual(stranger, "getName", "()Ljava/lang/String;", &[], &mut rt)
+                .is_err()
+        );
 
         let mut other = ModClassLoader::new();
         register_default_mod_shims(&mut other);

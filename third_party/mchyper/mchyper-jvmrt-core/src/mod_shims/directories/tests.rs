@@ -393,6 +393,126 @@ fn legacy_streams_truncate_append_write_close_and_reopen() {
     assert!(dirs.fos_sync(foreign).is_err());
 }
 
+// Expected values are the JDK 21.0.13 Windows results recorded by the
+// comparison harness (see tests/comparison.rs LegacyFileCalls read cases).
+#[test]
+fn legacy_input_streams_read_partial_eof_skip_and_shared_descriptors() {
+    let (loader, mut rt, ..) = mounted();
+    let mut dirs = Directories::default();
+    let fd = |rt: &mut McRuntime| rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+    let path = dirs.resolve(&loader, "config/in.txt").unwrap();
+    // Out-of-isolation writes never create the file an input needs.
+    assert_eq!(dirs.fis_open(fd(&mut rt), path.clone()), Err(FNF));
+    let config = dirs.resolve(&loader, "config").unwrap();
+    assert_eq!(dirs.fis_open(fd(&mut rt), config), Err(FNF));
+    // Seed the file through an output stream, then read it back through
+    // an independent descriptor.
+    let writer = fd(&mut rt);
+    dirs.fos_open(writer, path.clone(), false).unwrap();
+    dirs.fos_write(writer, b"ABCDE").unwrap().unwrap();
+    dirs.fos_close(writer).unwrap();
+
+    let reader = fd(&mut rt);
+    dirs.fis_open(reader, path.clone()).unwrap();
+    assert_eq!(dirs.fis_length(reader), Ok(Ok(5)));
+    assert_eq!(dirs.fis_position(reader), Ok(Ok(0)));
+    assert_eq!(dirs.fis_available(reader), Ok(Ok(5)));
+    let mut one = [0u8; 1];
+    assert_eq!(dirs.fis_read(reader, &mut one), Ok(Ok(1)));
+    assert_eq!(one, [65]);
+    let mut three = [0u8; 3];
+    assert_eq!(dirs.fis_read(reader, &mut three), Ok(Ok(3)));
+    assert_eq!(&three, b"BCD");
+    assert_eq!(dirs.fis_available(reader), Ok(Ok(1)));
+    // Partial bulk read at the tail, then repeated EOF.
+    let mut ten = [0u8; 10];
+    assert_eq!(dirs.fis_read(reader, &mut ten), Ok(Ok(1)));
+    assert_eq!(ten[0], b'E');
+    assert_eq!(dirs.fis_read(reader, &mut ten), Ok(Ok(-1)));
+    assert_eq!(dirs.fis_read(reader, &mut one), Ok(Ok(-1)));
+    // A zero-length read succeeds even at EOF and moves nothing.
+    assert_eq!(dirs.fis_read(reader, &mut []), Ok(Ok(0)));
+    assert_eq!(dirs.fis_available(reader), Ok(Ok(0)));
+    dirs.fos_close(reader).unwrap();
+    dirs.fos_close(reader).unwrap();
+    assert_eq!(dirs.fos_is_open(reader), Ok(false));
+    assert_eq!(dirs.fis_read(reader, &mut one), Ok(Err(IOE)));
+    assert_eq!(dirs.fis_read(reader, &mut []), Ok(Ok(0)));
+    assert_eq!(dirs.fis_available(reader), Ok(Err(IOE)));
+    assert_eq!(dirs.fis_skip(reader, 0), Ok(Err(IOE)));
+    assert_eq!(dirs.fis_length(reader), Ok(Err(IOE)));
+    assert_eq!(dirs.fis_position(reader), Ok(Err(IOE)));
+    assert_eq!(dirs.fos_sync(reader), Ok(false));
+
+    // Skip moves the shared position both ways; before-the-start fails
+    // without moving, past-the-end is allowed and reads as EOF.
+    let seeker = fd(&mut rt);
+    dirs.fis_open(seeker, path.clone()).unwrap();
+    assert_eq!(dirs.fis_skip(seeker, 2), Ok(Ok(2)));
+    assert_eq!(dirs.fis_read(seeker, &mut one), Ok(Ok(1)));
+    assert_eq!(one, [b'C']);
+    assert_eq!(dirs.fis_skip(seeker, -1), Ok(Ok(-1)));
+    assert_eq!(dirs.fis_read(seeker, &mut one), Ok(Ok(1)));
+    assert_eq!(one, [b'C']);
+    assert_eq!(dirs.fis_skip(seeker, -5), Ok(Err(IOE)));
+    assert_eq!(dirs.fis_position(seeker), Ok(Ok(3)));
+    assert_eq!(dirs.fis_skip(seeker, 100), Ok(Ok(100)));
+    assert_eq!(dirs.fis_read(seeker, &mut one), Ok(Ok(-1)));
+    assert_eq!(dirs.fis_available(seeker), Ok(Ok(0)));
+
+    // Streams sharing one descriptor share position and validity: bytes
+    // interleave through the single position, and closing through one
+    // stream invalidates reads through the other.
+    let shared = fd(&mut rt);
+    dirs.fis_open(shared, path.clone()).unwrap();
+    assert_eq!(dirs.fis_read(shared, &mut one), Ok(Ok(1)));
+    assert_eq!(one, [b'A']);
+    assert_eq!(dirs.fis_read(shared, &mut one), Ok(Ok(1)));
+    assert_eq!(one, [b'B']);
+    // An appender on a second descriptor extends the same file; the
+    // reader sees the new byte at its own position.
+    let appender = fd(&mut rt);
+    dirs.fos_open(appender, path.clone(), true).unwrap();
+    dirs.fos_write(appender, b"F").unwrap().unwrap();
+    dirs.fos_close(appender).unwrap();
+    assert_eq!(dirs.fis_read(shared, &mut ten), Ok(Ok(4)));
+    assert_eq!(&ten[..4], b"CDEF");
+    // Mode mismatches on a shared descriptor are IOException, while
+    // pointer queries still work on the write-only handle.
+    let write_only = fd(&mut rt);
+    dirs.fos_open(write_only, path.clone(), true).unwrap();
+    assert_eq!(dirs.fis_read(write_only, &mut one), Ok(Err(IOE)));
+    assert_eq!(dirs.fis_available(write_only), Ok(Ok(6)));
+    let read_only = fd(&mut rt);
+    dirs.fis_open(read_only, path.clone()).unwrap();
+    assert_eq!(dirs.fos_write(read_only, b"!"), Ok(Err(IOE)));
+    dirs.fos_close(write_only).unwrap();
+    dirs.fos_close(read_only).unwrap();
+    dirs.fos_close(shared).unwrap();
+    assert_eq!(dirs.fis_read(shared, &mut one), Ok(Err(IOE)));
+
+    // Truncation through a writer is visible at the reader's position.
+    let victim = fd(&mut rt);
+    dirs.fis_open(victim, path.clone()).unwrap();
+    dirs.fis_read(victim, &mut one).unwrap().unwrap();
+    let truncater = fd(&mut rt);
+    dirs.fos_open(truncater, path.clone(), false).unwrap();
+    dirs.fos_write(truncater, b"x").unwrap().unwrap();
+    assert_eq!(dirs.fis_length(victim), Ok(Ok(1)));
+    assert_eq!(dirs.fis_read(victim, &mut one), Ok(Ok(-1)));
+    assert_eq!(dirs.fis_available(victim), Ok(Ok(0)));
+    dirs.fos_close(victim).unwrap();
+    dirs.fos_close(truncater).unwrap();
+
+    // Untracked descriptors stay visible bridge failures.
+    let foreign = fd(&mut rt);
+    assert!(dirs.fis_read(foreign, &mut one).is_err());
+    assert!(dirs.fis_available(foreign).is_err());
+    assert!(dirs.fis_skip(foreign, 1).is_err());
+    assert!(dirs.fis_length(foreign).is_err());
+    assert!(dirs.fis_position(foreign).is_err());
+}
+
 #[test]
 fn legacy_streams_reject_directories_missing_parents_and_escapes() {
     let (loader, mut rt, ..) = mounted();

@@ -6,12 +6,17 @@
 //! `FileOutputStream.open0` without append is `CREATE_ALWAYS`
 //! (truncate at open, create when missing) and with append is
 //! `OPEN_ALWAYS`; directories and missing parents throw
-//! `FileNotFoundException`. Stream state is keyed by the stream's
-//! `FileDescriptor` handle; `close0` is the point where the descriptor
-//! stops being valid. Nothing here touches the host filesystem.
+//! `FileNotFoundException`. `FileInputStream.open0` opens `OPEN_EXISTING`
+//! for reading: only an already-isolated regular file opens, missing paths
+//! and directories throw `FileNotFoundException`, and nothing is created.
+//! Stream state is keyed by the stream's `FileDescriptor` handle, so
+//! streams sharing one descriptor share its position and validity;
+//! `close0` is the point where the descriptor stops being valid.
+//! Nothing here touches the host filesystem.
 use super::*;
 
 const FOS: &str = "java/io/FileOutputStream";
+const FIS: &str = "java/io/FileInputStream";
 const FD: &str = "java/io/FileDescriptor";
 const FNF: &str = "java/io/FileNotFoundException";
 const IOE: &str = "java/io/IOException";
@@ -21,6 +26,8 @@ const SYNC_FAILED: &str = "java/io/SyncFailedException";
 pub(super) struct Stream {
     file: PathBuf,
     append: bool,
+    readable: bool,
+    writable: bool,
     open: bool,
     position: u64,
 }
@@ -87,11 +94,153 @@ impl Directories {
             Stream {
                 file: key(&path),
                 append,
+                readable: false,
+                writable: true,
                 open: true,
                 position: 0,
             },
         );
         Ok(())
+    }
+
+    /// `FileInputStream.open0`: `OPEN_EXISTING` for reading. Only an
+    /// already-isolated regular file opens; a missing path (including a
+    /// missing parent) and a directory throw `FileNotFoundException`
+    /// and create nothing.
+    pub(super) fn fis_open(&mut self, fd: ObjHandle, path: PathBuf) -> Result<(), &'static str> {
+        if self.kind(&path) != Kind::File {
+            return Err(FNF);
+        }
+        self.streams.insert(
+            fd,
+            Stream {
+                file: key(&path),
+                append: false,
+                readable: true,
+                writable: false,
+                open: true,
+                position: 0,
+            },
+        );
+        Ok(())
+    }
+
+    fn stream_of(&self, fd: ObjHandle) -> Result<&Stream, String> {
+        self.streams
+            .get(&fd)
+            .ok_or_else(|| "FileDescriptor is not an isolated stream".to_owned())
+    }
+
+    /// Reads into `out`, returning the byte count, 0 for an empty output
+    /// (accepted even on a closed stream, as in the JDK native, which
+    /// checks bounds and length before the handle) or -1 at end of file.
+    /// Ok(Err(class)) is the Java exception to throw; Err(String) is a
+    /// bridge failure (no isolated stream for the fd).
+    pub(super) fn fis_read(
+        &mut self,
+        fd: ObjHandle,
+        out: &mut [u8],
+    ) -> Result<Result<i32, &'static str>, String> {
+        let stream = self.stream_of(fd)?;
+        if out.is_empty() {
+            return Ok(Ok(0));
+        }
+        if !stream.open || !stream.readable {
+            return Ok(Err(IOE));
+        }
+        let file_key = stream.file.clone();
+        let position = stream.position;
+        let count = {
+            let file = self
+                .files
+                .get(&file_key)
+                .ok_or_else(|| "isolated stream lost its file".to_owned())?;
+            let start = usize::try_from(position)
+                .map_err(|_| "isolated stream position overflow".to_owned())?;
+            if start >= file.data.len() {
+                return Ok(Ok(-1));
+            }
+            let count = out.len().min(file.data.len() - start);
+            out[..count].copy_from_slice(&file.data[start..start + count]);
+            count
+        };
+        // The position is shared by every stream on this descriptor.
+        self.streams
+            .get_mut(&fd)
+            .expect("stream checked above")
+            .position = position + count as u64;
+        Ok(Ok(count as i32))
+    }
+
+    /// Ok(value) is the file length; Ok(Err(IOException)) on a closed
+    /// stream; Err(String) is a bridge failure.
+    pub(super) fn fis_length(
+        &mut self,
+        fd: ObjHandle,
+    ) -> Result<Result<u64, &'static str>, String> {
+        let stream = self.stream_of(fd)?;
+        if !stream.open {
+            return Ok(Err(IOE));
+        }
+        let file = self
+            .files
+            .get(&stream.file)
+            .ok_or_else(|| "isolated stream lost its file".to_owned())?;
+        Ok(Ok(file.data.len() as u64))
+    }
+
+    /// Ok(value) is the shared file position; same error split as above.
+    pub(super) fn fis_position(
+        &mut self,
+        fd: ObjHandle,
+    ) -> Result<Result<u64, &'static str>, String> {
+        let stream = self.stream_of(fd)?;
+        if !stream.open {
+            return Ok(Err(IOE));
+        }
+        Ok(Ok(stream.position))
+    }
+
+    /// Bytes readable from the current position without blocking; 0 past
+    /// the end. Pointer queries work on write-only handles in the JDK.
+    pub(super) fn fis_available(
+        &mut self,
+        fd: ObjHandle,
+    ) -> Result<Result<i32, &'static str>, String> {
+        let stream = self.stream_of(fd)?;
+        if !stream.open {
+            return Ok(Err(IOE));
+        }
+        let file = self
+            .files
+            .get(&stream.file)
+            .ok_or_else(|| "isolated stream lost its file".to_owned())?;
+        let remaining = (file.data.len() as u64).saturating_sub(stream.position);
+        Ok(Ok(remaining.min(i32::MAX as u64) as i32))
+    }
+
+    /// Moves the shared position by `n` (either direction) and returns
+    /// the amount actually moved. Skipping forward past the end is
+    /// allowed; moving before the start throws `IOException` and
+    /// leaves the position unchanged, as the Windows native does.
+    pub(super) fn fis_skip(
+        &mut self,
+        fd: ObjHandle,
+        n: i64,
+    ) -> Result<Result<i64, &'static str>, String> {
+        let stream = self.stream_of(fd)?;
+        if !stream.open {
+            return Ok(Err(IOE));
+        }
+        let target = stream.position as i128 + n as i128;
+        if target < 0 || target > i64::MAX as i128 {
+            return Ok(Err(IOE));
+        }
+        self.streams
+            .get_mut(&fd)
+            .expect("stream checked above")
+            .position = target as u64;
+        Ok(Ok(n))
     }
 
     /// Writes to a stream. Ok(Err(class)) is the Java exception to throw;
@@ -110,7 +259,7 @@ impl Directories {
         if bytes.is_empty() {
             return Ok(Ok(()));
         }
-        if !stream.open {
+        if !stream.open || !stream.writable {
             return Ok(Err(IOE));
         }
         let file = self
@@ -170,12 +319,12 @@ impl Directories {
     }
 }
 
-fn fd_of(loader: &ModClassLoader, rt: &McRuntime, fos: ObjHandle) -> Result<ObjHandle, String> {
+fn fd_of(loader: &ModClassLoader, rt: &McRuntime, stream: ObjHandle) -> Result<ObjHandle, String> {
     loader
-        .get_instance_field_by_name(fos, "fd", rt)
+        .get_instance_field_by_name(stream, "fd", rt)
         .and_then(|value| value.as_ref())
         .filter(|handle| !handle.is_null())
-        .ok_or_else(|| "FileOutputStream.fd is missing".to_owned())
+        .ok_or_else(|| "stream fd is missing".to_owned())
 }
 
 fn write_result<T>(
@@ -351,7 +500,170 @@ pub(super) fn register(
             Ok(None)
         },
     );
-    for (owner, name, desc) in [(FOS, "initIDs", "()V"), (FD, "initIDs", "()V")] {
+    // `FileInputStream.open0` follows the same publication contract as
+    // the output-side open: validate the slots, change the namespace,
+    // then publish a valid handle (append is always false) before the
+    // constructor's later steps run.
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FIS,
+        "open0",
+        "(Ljava/lang/String;)V",
+        |loader, state, rt, args| {
+            let fis = recv_handle(args)?;
+            let fd = fd_of(loader, rt, fis)?;
+            let raw = str_arg(rt, args, 1)?;
+            if loader.field_slot_by_name(FD, "handle").is_none()
+                || loader.field_slot_by_name(FD, "append").is_none()
+            {
+                return Err(
+                    "missing FileDescriptor handle/append slots for isolated stream"
+                        .to_owned()
+                        .into(),
+                );
+            }
+            let id = {
+                let mut st = lock(state);
+                let path = st.directories.resolve(loader, &raw)?;
+                st.directories
+                    .fis_open(fd, path)
+                    .map_err(|class| exception(loader, rt, class))?;
+                st.directories.stream_ids += 1;
+                st.directories.stream_ids
+            };
+            if !loader.set_instance_field_by_name(fd, "handle", JValue::I64(id as i64), rt)
+                || !loader.set_instance_field_by_name(fd, "append", JValue::I32(0), rt)
+            {
+                return Err("could not publish isolated stream handle".to_owned().into());
+            }
+            Ok(None)
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FIS,
+        "read0",
+        "()I",
+        |loader, state, rt, args| {
+            let fis = recv_handle(args)?;
+            let fd = fd_of(loader, rt, fis)?;
+            let mut byte = [0u8; 1];
+            let result = lock(state).directories.fis_read(fd, &mut byte);
+            let count = write_result(loader, rt, result)?;
+            // A 1-byte buffer reads one byte or reports EOF (-1).
+            let value = if count == 1 {
+                i32::from(byte[0])
+            } else {
+                count
+            };
+            Ok(Some(JValue::I32(value)))
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FIS,
+        "readBytes",
+        "([BII)I",
+        |loader, state, rt, args| {
+            let fis = recv_handle(args)?;
+            let fd = fd_of(loader, rt, fis)?;
+            // The JDK native checks null and bounds before the handle, so
+            // an out-of-range read on a closed stream is
+            // IndexOutOfBounds and a zero-length read on one returns 0.
+            if args.get(1).copied().is_none_or(is_null_value) {
+                return Err(exception(loader, rt, "java/lang/NullPointerException"));
+            }
+            let array = recv_handle(&args[1..])?;
+            let off = i32_arg(args, 2)?;
+            let len = i32_arg(args, 3)?;
+            let total = array_len_of(rt, array)
+                .ok_or_else(|| "readBytes argument is not an array".to_owned())?;
+            let bad = off < 0
+                || len < 0
+                || (off as usize) > total
+                || (len as usize) > total - (off as usize);
+            if bad {
+                return Err(exception(loader, rt, IOOBE));
+            }
+            let mut bytes = vec![0u8; len as usize];
+            let count = {
+                let result = lock(state).directories.fis_read(fd, &mut bytes);
+                write_result(loader, rt, result)?
+            };
+            if count > 0 {
+                for (index, byte) in bytes[..count as usize].iter().enumerate() {
+                    set_array_elem(
+                        rt,
+                        array,
+                        off as usize + index,
+                        JValue::I32(i32::from(*byte)),
+                    );
+                }
+            }
+            Ok(Some(JValue::I32(count)))
+        },
+    );
+    for (method, desc) in [
+        ("length0", "()J"),
+        ("position0", "()J"),
+        ("available0", "()I"),
+    ] {
+        reg_ctx(
+            loader,
+            state,
+            count,
+            FIS,
+            method,
+            desc,
+            move |loader, state, rt, args| {
+                let fis = recv_handle(args)?;
+                let fd = fd_of(loader, rt, fis)?;
+                let result = {
+                    let mut st = lock(state);
+                    match method {
+                        "length0" => st
+                            .directories
+                            .fis_length(fd)
+                            .map(|r| r.map(|v| JValue::I64(v as i64))),
+                        "position0" => st
+                            .directories
+                            .fis_position(fd)
+                            .map(|r| r.map(|v| JValue::I64(v as i64))),
+                        _ => st.directories.fis_available(fd).map(|r| r.map(JValue::I32)),
+                    }
+                };
+                let value = write_result(loader, rt, result)?;
+                Ok(Some(value))
+            },
+        );
+    }
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FIS,
+        "skip0",
+        "(J)J",
+        |loader, state, rt, args| {
+            let fis = recv_handle(args)?;
+            let fd = fd_of(loader, rt, fis)?;
+            let n = i64_arg(args, 1)?;
+            let result = lock(state).directories.fis_skip(fd, n);
+            let value = write_result(loader, rt, result)?;
+            Ok(Some(JValue::I64(value)))
+        },
+    );
+    for (owner, name, desc) in [
+        (FOS, "initIDs", "()V"),
+        (FIS, "initIDs", "()V"),
+        (FD, "initIDs", "()V"),
+    ] {
         reg(loader, state, count, owner, name, desc, |_, _, _| Ok(None));
     }
     reg(

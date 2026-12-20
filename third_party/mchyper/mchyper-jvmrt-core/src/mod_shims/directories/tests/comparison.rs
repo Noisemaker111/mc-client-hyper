@@ -19,6 +19,13 @@ public class LegacyFileCalls {
         return t.getClass().getSimpleName();
     }
 
+    // Check the bytes independently of the decoded String.
+    static void appendBytes(StringBuilder out, byte[] b, int n) {
+        for (int i = 0; i < n; i++) {
+            out.append((char) b[i]);
+        }
+    }
+
     public static String legacyCreated(String root) throws IOException {
         Path dir = Path.of(root, "config");
         StringBuilder out = new StringBuilder();
@@ -107,8 +114,168 @@ public class LegacyFileCalls {
         return out.toString();
     }
 
+    public static String legacyRead(String root) throws IOException {
+        Path dir = Path.of(root, "config");
+        Path p = dir.resolve("legacy-read.txt");
+        Files.writeString(p, "ABCDE");
+        StringBuilder out = new StringBuilder();
+        FileInputStream fis = new FileInputStream(p.toFile());
+        out.append(fis.getFD().valid()).append(fis.available()).append(',');
+        out.append(fis.read()).append(fis.available()).append(',');
+        byte[] b = new byte[10];
+        int n = fis.read(b, 0, 3);
+        out.append(n);
+        appendBytes(out, b, n);
+        out.append(fis.available()).append(',');
+        n = fis.read(b);
+        out.append(n);
+        appendBytes(out, b, n);
+        out.append(',');
+        out.append(fis.read(b, 0, 5)).append(fis.read()).append(fis.read(b, 0, 0)).append(fis.available()).append(',');
+        fis.close();
+        try (FileInputStream f = new FileInputStream(p.toString())) {
+            byte[] all = f.readAllBytes();
+            appendBytes(out, all, all.length);
+            out.append(':').append(new String(all, 1, 3, StandardCharsets.UTF_8));
+            out.append(':').append(new String(all, StandardCharsets.UTF_8));
+            byte[] mixed = {88, -61, -87, -19, -96, -128, 89};
+            String decoded = new String(mixed, 1, 5, StandardCharsets.UTF_8);
+            mixed[1] = 0;
+            out.append(':').append(decoded.length()).append(':').append((int) decoded.charAt(0));
+            out.append(':').append((int) decoded.charAt(1));
+            try { new String(all, 3, 3, StandardCharsets.UTF_8); out.append("bad"); }
+            catch (StringIndexOutOfBoundsException expected) { out.append(":bounds"); }
+            out.append(f.read()).append(',');
+        }
+        try (FileInputStream f = new FileInputStream(p.toFile())) {
+            byte[] head = f.readNBytes(2);
+            appendBytes(out, head, head.length);
+            byte[] rest = f.readAllBytes();
+            appendBytes(out, rest, rest.length);
+            out.append(',');
+        }
+        try (FileInputStream f = new FileInputStream(p.toFile())) {
+            out.append(f.skip(2)).append(f.read()).append(f.skip(-1)).append(f.read()).append(f.skip(0)).append(',');
+        }
+        Path empty = dir.resolve("legacy-empty.txt");
+        Files.writeString(empty, "");
+        try (FileInputStream f = new FileInputStream(empty.toFile())) {
+            out.append(f.read()).append(f.available()).append(f.readAllBytes().length).append(',');
+        }
+        try (FileInputStream f = new FileInputStream(p.toFile())) {
+            out.append(f.read()).append(',');
+            try (FileOutputStream fos = new FileOutputStream(p.toFile(), true)) { fos.write('F'); }
+            byte[] grown = f.readAllBytes();
+            appendBytes(out, grown, grown.length);
+            out.append(',');
+            Files.writeString(p, "x");
+            out.append(f.read()).append(f.available());
+        }
+        return out.toString();
+    }
+
+    public static String legacyReadErrors(String root) throws IOException {
+        Path dir = Path.of(root, "config");
+        StringBuilder out = new StringBuilder();
+        try { new FileInputStream(dir.resolve("missing.txt").toFile()); out.append("opened"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { new FileInputStream(dir.toFile()); out.append("opened"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { new FileInputStream(dir.resolve("none").resolve("x.txt").toFile()); out.append("opened"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        Path p = dir.resolve("legacy-read-err.txt");
+        Files.writeString(p, "abc");
+        FileInputStream fis = new FileInputStream(p.toFile());
+        out.append(fis.getFD().valid());
+        byte[] b = new byte[3];
+        try { fis.read(null, 0, 1); out.append("read"); }
+        catch (NullPointerException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.read(b, -1, 1); out.append("read"); }
+        catch (IndexOutOfBoundsException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.read(b, 0, -1); out.append("read"); }
+        catch (IndexOutOfBoundsException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.read(b, 4, 0); out.append("read"); }
+        catch (IndexOutOfBoundsException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.read(b, 2, 2); out.append("read"); }
+        catch (IndexOutOfBoundsException e) { out.append(name(e)); }
+        out.append(',');
+        fis.close();
+        out.append(fis.getFD().valid());
+        try { fis.read(); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.read(b, 0, 2); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        out.append(fis.read(b, 0, 0)).append(',');
+        try { fis.read(null, 0, 0); out.append("read"); }
+        catch (NullPointerException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.read(b, -1, 0); out.append("read"); }
+        catch (IndexOutOfBoundsException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.available(); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.skip(1); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.skip(0); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.getFD().sync(); out.append("synced"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { fis.readAllBytes(); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        FileInputStream s1 = new FileInputStream(p.toFile());
+        FileInputStream s2 = new FileInputStream(s1.getFD());
+        out.append(s1.read()).append(s2.read()).append(s1.read()).append(s1.getFD().valid()).append(',');
+        s1.close();
+        out.append(s1.getFD().valid());
+        try { s2.read(); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        s2.close();
+        out.append("closed,");
+        FileOutputStream fos = new FileOutputStream(p.toFile(), true);
+        FileInputStream fr = new FileInputStream(fos.getFD());
+        try { fr.read(); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        fos.write('d');
+        fos.close();
+        try { fr.read(); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        FileInputStream fi = new FileInputStream(p.toFile());
+        FileOutputStream fo = new FileOutputStream(fi.getFD());
+        try { fo.write(88); out.append("wrote"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        fo.close();
+        try { fi.read(); out.append("read"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        FileInputStream g = new FileInputStream(p.toFile());
+        out.append(g.read()).append(',');
+        try { g.skip(-5); out.append("skipped"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',').append(g.read());
+        g.close();
+        return out.toString();
+    }
+
     public static void main(String[] args) {
-        for (String method : new String[] {"legacyCreated", "legacyStream", "legacyErrors"}) {
+        for (String method : new String[] {"legacyCreated", "legacyStream", "legacyErrors", "legacyRead", "legacyReadErrors"}) {
             String result;
             try {
                 result = (String) LegacyFileCalls.class.getMethod(method, String.class).invoke(null, args[0]);
@@ -233,6 +400,14 @@ fn isolated_channels_match_selected_jdk_and_pinned_callers() {
         stock("legacyErrors"),
         "FileNotFoundException,FileNotFoundException,FileNotFoundException,FileNotFoundException,truefalseIOException,emptyOk,IndexOutOfBoundsException,NullPointerException,SyncFailedException,abcd,synced"
     );
+    assert_eq!(
+        stock("legacyRead"),
+        "true5,654,3BCD1,1E,-1-100,ABCDE:BCD:ABCDE:2:233:65533:bounds-1,ABCDE,267-1670,-100,65,BCDEF,-10"
+    );
+    assert_eq!(
+        stock("legacyReadErrors"),
+        "FileNotFoundException,FileNotFoundException,FileNotFoundException,trueNullPointerException,IndexOutOfBoundsException,IndexOutOfBoundsException,IndexOutOfBoundsException,IndexOutOfBoundsException,falseIOException,IOException,0,NullPointerException,IndexOutOfBoundsException,IOException,IOException,IOException,SyncFailedException,IOException,979899true,falseIOException,closed,IOException,IOException,IOException,IOException,97,IOException,98"
+    );
     let classes: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -288,6 +463,9 @@ fn isolated_channels_match_selected_jdk_and_pinned_callers() {
         "legacy-created.txt",
         "legacy-out.txt",
         "legacy-err.txt",
+        "legacy-read.txt",
+        "legacy-read-err.txt",
+        "legacy-empty.txt",
     ] {
         assert!(
             st.directories
