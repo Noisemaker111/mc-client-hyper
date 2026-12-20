@@ -8060,24 +8060,18 @@ fn register_default_mod_shims_with_state(
         lock(state).object_props.entry(handle.0).or_default();
         Ok(Some(JValue::Ref(handle)))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/item/Item", "<init>", "(Lnet/minecraft/world/item/Item$Properties;)V", |state, _, args| {
+    reg_ctx(loader, &state, &mut count, "net/minecraft/world/item/Item", "<init>", "(Lnet/minecraft/world/item/Item$Properties;)V", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
-        let props = args
-            .get(1)
-            .and_then(|v| v.as_ref())
-            .and_then(|props_handle| lock(state).object_props.get(&props_handle.0).cloned())
-            .unwrap_or_default();
+        let props = block_properties::item_snapshot(loader, state, rt, args.get(1))?;
         lock(state).object_props.insert(handle.0, props);
         Ok(None)
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "<init>", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", |state, rt, args| {
+    reg_ctx(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "<init>", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", |loader, state, rt, args| {
         let item = recv_handle(args)?;
         let block = args.get(1).and_then(|v| v.as_ref()).filter(|h| !h.is_null())
             .ok_or_else(|| "BlockItem requires a block".to_owned())?;
-        let mut st = lock(state);
-        let props = args.get(2).and_then(|v| v.as_ref())
-            .and_then(|h| st.object_props.get(&h.0).cloned()).unwrap_or_default();
-        st.object_props.insert(item.0, props);
+        let props = block_properties::item_snapshot(loader, state, rt, args.get(2))?;
+        lock(state).object_props.insert(item.0, props);
         rt.block_item_targets.insert(item.0, block.0);
         Ok(None)
     });
