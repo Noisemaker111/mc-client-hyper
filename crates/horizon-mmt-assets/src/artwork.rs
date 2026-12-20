@@ -24,6 +24,7 @@ pub fn attach(
 ) -> Result<(), String> {
     let prefix = format!("assets/{namespace}/");
     content::check_path(&format!("{prefix}items/index.json"))?;
+    let blocks: BTreeSet<_> = declarations.blocks.iter().map(|block| block.id.as_str()).collect();
     let items: BTreeSet<_> = declarations
         .items
         .iter()
@@ -37,8 +38,14 @@ pub fn attach(
         )
         .collect();
     let mut key = Sha256::new();
-    key.update(b"art-v1\0");
+    key.update(b"art-v2\0");
     key.update(namespace.as_bytes());
+    key.update(b"\0blocks");
+    for id in &blocks {
+        key.update(b"\0");
+        key.update(id.as_bytes());
+    }
+    key.update(b"\0items");
     for id in &items {
         key.update(b"\0");
         key.update(id.as_bytes());
@@ -47,9 +54,6 @@ pub fn attach(
         .iter()
         .filter(|j| j.namespaces.iter().any(|ns| ns == namespace))
         .collect();
-    if sources.is_empty() {
-        return Ok(());
-    }
     key.update(b"\0");
     for jar in &sources {
         key.update(jar.jar.sha256_hex.as_bytes());
@@ -77,9 +81,6 @@ pub fn attach(
             }
             layers.push(zip);
         }
-        if files.is_empty() {
-            return Ok(());
-        }
         if files.len() > content::max_files() {
             return Err("Too many mod assets".into());
         }
@@ -105,15 +106,27 @@ pub fn attach(
                 .map_err(|e| format!("{name}: {e}"))?;
             add(name, &bytes)?;
         }
+        for id in blocks {
+            let Some((_, path)) = id.split_once(':') else {
+                continue;
+            };
+            let state = format!("{prefix}blockstates/{path}.json");
+            if !files.contains_key(&state) {
+                add(&state, br#"{"variants":{"":{"model":"minecraft:builtin/missing"}}}"#)?;
+            }
+        }
         for id in items {
             let Some((_, path)) = id.split_once(':') else {
                 continue;
             };
             let definition = format!("{prefix}items/{path}.json");
-            if !files.contains_key(&definition)
-                && files.contains_key(&format!("{prefix}models/item/{path}.json"))
-            {
-                let json = serde_json::json!({"model":{"type":"minecraft:model","model":format!("{namespace}:item/{path}")}});
+            if !files.contains_key(&definition) {
+                let model = if files.contains_key(&format!("{prefix}models/item/{path}.json")) {
+                    format!("{namespace}:item/{path}")
+                } else {
+                    "minecraft:builtin/missing".to_owned()
+                };
+                let json = serde_json::json!({"model":{"type":"minecraft:model","model":model}});
                 add(&definition, json.to_string().as_bytes())?;
             }
         }
@@ -137,4 +150,30 @@ pub fn attach(
     layer.items = std::mem::take(&mut declarations.items);
     *declarations = layer;
     Ok(())
+}
+
+#[test]
+fn registered_identity_with_no_art_uses_the_builtin_missing_model() {
+    use horizon_mod_package::content::{Block, Item};
+    let cache = std::env::temp_dir().join(format!("horizon-missing-art-{}", std::process::id()));
+    let mut declarations = Content::declared("fixture");
+    declarations.blocks.push(Block { id: "fixture:stateful".into(), ..Default::default() });
+    declarations.items.push(Item { id: "fixture:separate".into(), ..Default::default() });
+    attach(&cache, &[], "fixture", &mut declarations).unwrap();
+    let mut reader = declarations.reader().unwrap();
+    let parsed = |reader: &mut content::FileReader<'_>, path| -> serde_json::Value {
+        serde_json::from_slice(&reader.read(path).unwrap()).unwrap()
+    };
+    assert_eq!(parsed(&mut reader, "assets/fixture/blockstates/stateful.json")["variants"][""]["model"],
+        "minecraft:builtin/missing");
+    assert_eq!(parsed(&mut reader, "assets/fixture/items/separate.json")["model"]["model"],
+        "minecraft:builtin/missing");
+    assert_eq!(declarations.files, [
+        "assets/fixture/blockstates/stateful.json",
+        "assets/fixture/items/separate.json",
+    ]);
+    drop(reader);
+    assert_eq!(declarations.blocks[0].id, "fixture:stateful");
+    assert_eq!(declarations.items[0].id, "fixture:separate");
+    fs::remove_dir_all(cache).unwrap();
 }

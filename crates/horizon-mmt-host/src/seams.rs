@@ -79,14 +79,25 @@ impl Declarations {
 
     fn group(
         mut self,
+        runtime_items: &[horizon_mod_package::content::Item],
     ) -> std::collections::BTreeMap<String, horizon_mod_package::content::Content> {
         use horizon_mod_package::content::Content;
+        let registered: std::collections::BTreeSet<_> =
+            runtime_items.iter().map(|item| item.id.as_str()).collect();
         let mut groups = std::collections::BTreeMap::new();
         for (key, (_, mut block)) in self.blocks {
             let Some((ns, _)) = key.split_once(':') else {
                 continue;
             };
-            block.item |= self.items.remove(&key).is_some();
+            if registered.contains(key.as_str())
+                || self.items.get(&key).is_some_and(|(_, item)| item.block.is_some())
+            {
+                // Keep the registered item's properties and explicit target,
+                // including a plain Item with no block target.
+                block.item = false;
+            } else {
+                block.item |= self.items.remove(&key).is_some();
+            }
             groups
                 .entry(ns.to_owned())
                 .or_insert_with(|| Content::declared(ns))
@@ -115,7 +126,7 @@ fn extra_content_mods_provider(
     let Some(session) = state.session.as_ref() else {
         return Ok(Vec::new());
     };
-    let mut mods = content_for_jars(base, &session.content_mods)?;
+    let mut mods = content_with_registrations(base, &session.content_mods, &session.registered_content)?;
     if let Some(methods) = &state.methods {
         let cache = session.cache_root.join("artwork");
         for m in &mut mods {
@@ -137,6 +148,15 @@ pub fn content_for_jars(
     base: &std::path::Path,
     jars: &[horizon_mmt_assets::PerJarContentMod],
 ) -> Result<Vec<horizon_client::mod_content::ContentMod>, String> {
+    content_with_registrations(base, jars, &Default::default())
+}
+
+#[cfg(feature = "client-seam")]
+fn content_with_registrations(
+    base: &std::path::Path,
+    jars: &[horizon_mmt_assets::PerJarContentMod],
+    runtime: &crate::registered_content::RuntimeContent,
+) -> Result<Vec<horizon_client::mod_content::ContentMod>, String> {
     use horizon_protocol::registry::Builtin;
     let path = Builtin::find(base).ok_or_else(|| format!("missing registry report in {}", base.display()))?;
     let registry = Builtin::load(&path).map_err(|e| format!("registry {}: {e}",path.display()))?;
@@ -144,8 +164,9 @@ pub fn content_for_jars(
     for jar in jars {
         entries.add(&jar.info.mod_id, &jar.blocks, &jar.items, &registry);
     }
+    entries.add("", &runtime.blocks, &runtime.items, &registry);
     Ok(entries
-        .group()
+        .group(&runtime.items)
         .into_iter()
         .map(|(id, content)| horizon_client::mod_content::ContentMod {
             id,
@@ -217,13 +238,32 @@ mod tests {
             if !reverse {
                 entries.add("demo", &source, &[], &base);
             }
-            let groups = entries.group();
+            let groups = entries.group(&[]);
             assert!(!groups.contains_key("minecraft"));
             assert_eq!(groups["demo"].blocks.len(), 1);
             assert_eq!(groups["demo"].blocks[0].template, "minecraft:stone");
             assert!(groups["demo"].blocks[0].item);
             assert!(groups["demo"].items.is_empty());
             assert_eq!(groups["second"].items[0].id, "second:gem");
+        }
+    }
+
+    #[test]
+    fn installed_item_keeps_its_own_identity_when_a_block_shares_its_id() {
+        use horizon_mod_package::content::{Block, Item};
+        let base = horizon_protocol::registry::Builtin::parse("{}").unwrap();
+        for target in [None, Some("demo:other".to_owned())] {
+            let mut entries = Declarations::default();
+            let block = Block { id: "demo:shared".into(), item: true, ..Default::default() };
+            let item = Item {
+                id: block.id.clone(), block: target.clone(), max_stack_size: Some(1), ..Default::default()
+            };
+            entries.add("demo", &[block], std::slice::from_ref(&item), &base);
+            let groups = entries.group(std::slice::from_ref(&item));
+            let content = &groups["demo"];
+            assert!(!content.blocks[0].item);
+            assert_eq!(content.items[0].block, target);
+            assert_eq!(content.items[0].max_stack_size, Some(1));
         }
     }
 

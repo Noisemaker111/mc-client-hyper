@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod launch;
+mod registered_content;
 pub mod seams;
 pub mod session;
 
@@ -152,7 +153,7 @@ pub fn install_session(session: ModpackSession) -> Result<(), String> {
 }
 
 fn activate(mut session: ModpackSession) -> Result<SessionSummary, String> {
-    let methods = ClientMethods::start_profile(
+    let mut methods = ClientMethods::start_profile(
         &session.loader,
         &session.mc_version,
         &session.game_dir,
@@ -160,10 +161,16 @@ fn activate(mut session: ModpackSession) -> Result<SessionSummary, String> {
             (m.jar.path.as_path(), surface.fabric_descriptor.as_deref())
         }),
     )?;
-    horizon_mmt_assets::registrations::apply(
+    let managed = methods.managed_namespaces().clone();
+    let writes = methods.registry_writes().to_vec();
+    horizon_mmt_assets::registrations::apply_with_runtime(
         &mut session.content_mods,
-        methods.managed_namespaces(),
-        methods.registry_writes(),
+        &managed,
+        &writes,
+        |blocks, items| {
+            session.registered_content = registered_content::RuntimeContent::read(&mut methods, blocks, items)?;
+            Ok(())
+        },
     )?;
     let summary = session.summary();
     let mut state = shared().lock();

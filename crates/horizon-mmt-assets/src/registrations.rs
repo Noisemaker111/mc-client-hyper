@@ -10,6 +10,24 @@ pub fn apply(
     managed: &BTreeSet<String>,
     writes: &[(String, String)],
 ) -> Result<(), String> {
+    apply_with_runtime(jars, managed, writes, |blocks, items| {
+        for (kind, missing) in [("block", blocks), ("item", items)] {
+            if let Some(id) = missing.first() {
+                return Err(format!("registered {kind} {id} has no supported content declaration"));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Ask the installed runtime for entries that have a registry write and no
+/// asset declaration. The callback must supply the declaration or fail.
+pub fn apply_with_runtime(
+    jars: &mut [PerJarContentMod],
+    managed: &BTreeSet<String>,
+    writes: &[(String, String)],
+    resolve: impl FnOnce(&BTreeSet<&str>, &BTreeSet<&str>) -> Result<(), String>,
+) -> Result<(), String> {
     if managed.is_empty() && writes.is_empty() {
         return Ok(());
     }
@@ -29,7 +47,6 @@ pub fn apply(
         target.insert(id.as_str());
     }
 
-    // No guessed item or block template for code without a mounted declaration.
     let mut missing_blocks = blocks.clone();
     let mut missing_items = items.clone();
     for jar in jars.iter() {
@@ -43,13 +60,7 @@ pub fn apply(
             missing_items.remove(item.id.as_str());
         }
     }
-    for (kind, missing) in [("block", missing_blocks), ("item", missing_items)] {
-        if let Some(id) = missing.first() {
-            return Err(format!(
-                "registered {kind} {id} has no supported content declaration"
-            ));
-        }
-    }
+    resolve(&missing_blocks, &missing_items)?;
 
     let controlled = |id: &str| {
         id.split_once(':')

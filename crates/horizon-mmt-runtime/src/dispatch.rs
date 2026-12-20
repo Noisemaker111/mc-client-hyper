@@ -16,6 +16,9 @@ use mchyper_jvmrt_core::platform_loader::{
 };
 use serde::Deserialize;
 
+mod registered_content;
+pub use registered_content::{PlainBlock, RegisteredItem};
+
 struct Machine {
     loader: ModClassLoader,
     runtime: McRuntime,

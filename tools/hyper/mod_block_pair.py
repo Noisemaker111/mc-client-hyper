@@ -1058,6 +1058,11 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
     host_bin = stage_host_binary(host, manifest)
     original = host / "world"
     original.mkdir(parents=True, exist_ok=True)
+    # The same installed loader selection must reach the Rust pack discovery.
+    # A merged jar alone can expose several incompatible loader descriptors.
+    shutil.copyfile(client_profile / "minecraftinstance.json", original / "minecraftinstance.json")
+    if (client_profile / "config").is_dir():
+        safe_copytree(client_profile / "config", original / "config", work=work)
     libraries = template / "libraries"
     if manifest.get("fabric_loader_sha256"):
         loader_version = str(manifest["loader"]["version"])
