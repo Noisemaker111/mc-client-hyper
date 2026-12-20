@@ -48,6 +48,7 @@ fn installed_codec_providers() {
 
     let named = PlatformClassIndex::from_jars(vec![game.clone()]);
     let mut methods = vec![
+        "streamMap",
         "roundTrip",
         "decode",
         "shortList",

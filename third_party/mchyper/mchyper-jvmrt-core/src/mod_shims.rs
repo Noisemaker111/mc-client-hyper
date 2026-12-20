@@ -8,6 +8,7 @@
 //! runtime heap as usual.
 
 pub mod block_entity_level;
+pub mod block_entity_save;
 mod block_properties;
 mod class_initialization;
 mod class_loading;
@@ -47,6 +48,8 @@ mod string_construction;
 mod system_streams;
 mod thread_groups;
 mod voxel_shapes;
+
+pub use state_properties::PlacementState;
 
 #[cfg(test)]
 fn oracle_source(name: &str) -> String {
@@ -432,8 +435,8 @@ enum StreamCodecData {
     },
     Map {
         inner: i32,
-        forward: JValue,
-        backward: JValue,
+        decode: JValue,
+        encode: JValue,
     },
     MapOf {
         key_codec: i32,
@@ -2375,8 +2378,8 @@ fn stream_encode(
             }
             Ok(())
         }
-        StreamCodecData::Map { inner, forward, .. } => {
-            let mapped = invoke_function(loader, rt, forward, value)?;
+        StreamCodecData::Map { inner, encode, .. } => {
+            let mapped = invoke_function(loader, rt, encode, value)?;
             let inner_value = JValue::Ref(ObjHandle(inner));
             stream_encode(loader, state, rt, inner_value, buf_handle, mapped)
         }
@@ -2548,10 +2551,10 @@ fn stream_decode(
             )?
             .ok_or_else(|| "StreamCodec.composite constructor returned nothing".to_owned().into())
         }
-        StreamCodecData::Map { inner, backward, .. } => {
+        StreamCodecData::Map { inner, decode, .. } => {
             let inner_value = JValue::Ref(ObjHandle(inner));
             let raw = stream_decode(loader, state, rt, inner_value, buf_handle)?;
-            invoke_function(loader, rt, backward, raw)
+            invoke_function(loader, rt, decode, raw)
         }
         StreamCodecData::MapOf {
             key_codec,
@@ -7832,6 +7835,10 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "getBlockState", "()Lnet/minecraft/world/level/block/state/BlockState;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
+        let supplied = object_prop_get(&st, handle, "block_entity_state");
+        if !is_null_value(supplied) {
+            return Ok(Some(supplied));
+        }
         let pos = st.block_entity_positions.get(&handle.0).copied().unwrap_or(JValue::Null);
         st.block_states.entry(handle.0).or_insert_with(|| BlockStateData { block: pos, air: true, props: Vec::new() });
         Ok(Some(alloc_block_state(rt, &mut st, pos, true, Vec::new())))
@@ -8162,16 +8169,14 @@ fn register_default_mod_shims_with_state(
     });
     reg_ctx(loader, &state, &mut count, "net/minecraft/world/item/Item", "<init>", "(Lnet/minecraft/world/item/Item$Properties;)V", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
-        let props = block_properties::item_snapshot(loader, state, rt, args.get(1))?;
-        lock(state).object_props.insert(handle.0, props);
+        block_properties::initialize_item(loader, state, rt, handle, args.get(1))?;
         Ok(None)
     });
     reg_ctx(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "<init>", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", |loader, state, rt, args| {
         let item = recv_handle(args)?;
         let block = args.get(1).and_then(|v| v.as_ref()).filter(|h| !h.is_null())
             .ok_or_else(|| "BlockItem requires a block".to_owned())?;
-        let props = block_properties::item_snapshot(loader, state, rt, args.get(2))?;
-        lock(state).object_props.insert(item.0, props);
+        block_properties::initialize_item(loader, state, rt, item, args.get(2))?;
         rt.block_item_targets.insert(item.0, block.0);
         Ok(None)
     });
@@ -8245,7 +8250,10 @@ fn register_default_mod_shims_with_state(
         let handle = recv_handle(args)?;
         let pos = args.get(2).copied().unwrap_or(JValue::Null);
         let _ = rt;
-        lock(state).block_entity_positions.insert(handle.0, pos);
+        let mut st = lock(state);
+        st.block_entity_positions.insert(handle.0, pos);
+        set_object_prop(&mut st, handle, "block_entity_type", args.get(1).copied().unwrap_or(JValue::Null));
+        set_object_prop(&mut st, handle, "block_entity_state", args.get(3).copied().unwrap_or(JValue::Null));
         Ok(None)
     });
 
@@ -11510,10 +11518,11 @@ fn register_pack4_shims(
     });
     reg(loader, state, count, "net/minecraft/network/codec/StreamCodec", "map", "(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
         let receiver = recv_handle(args)?;
-        let forward = args.get(1).copied().unwrap_or(JValue::Null);
-        let backward = args.get(2).copied().unwrap_or(JValue::Null);
+        // StreamCodec$4 applies `to` after decoding, and `from` before encoding.
+        let decode = args.get(1).copied().unwrap_or(JValue::Null);
+        let encode = args.get(2).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
-        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Map { inner: receiver.0, forward, backward })))
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Map { inner: receiver.0, decode, encode })))
     });
     reg_ctx(loader, state, count, "net/minecraft/network/codec/StreamCodec", "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", |loader, state, rt, args| {
         let receiver = recv_handle(args)?;

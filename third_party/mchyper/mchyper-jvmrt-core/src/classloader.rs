@@ -2038,7 +2038,7 @@ impl ModClassLoader {
             return Err(invalid(format!("preview features not enabled for classfile {version}.65535")));
         }
         if let Some(names) = &self.intermediary {
-            names.link(&mut parsed)?;
+            names.link(&mut parsed, self.application_index.as_deref())?;
         }
         let name = parsed.name.clone();
         self.ensure_class_id(&name);
@@ -2478,6 +2478,34 @@ impl ModClassLoader {
             .keys()
             .chain(self.context_shims.keys())
             .any(|(owner, name, _)| owner == class_name && name == "<init>")
+    }
+
+    fn new_bytecode_object(
+        &mut self,
+        class_name: &str,
+        caller: Option<&str>,
+        rt: &mut McRuntime,
+    ) -> Result<ObjHandle, ClassLoadError> {
+        let has_shim = self.has_shim_init(class_name);
+        // These constructors write stock fields when the installed game is
+        // available. Allocate that layout even on the first call to `new`.
+        if !self.classes.contains_key(class_name)
+            && (!has_shim || matches!(class_name,
+                "net/minecraft/world/item/BlockItem" |
+                "net/minecraft/world/item/Item" |
+                "net/minecraft/world/item/Item$Properties"))
+        {
+            let _ = self.ensure_class_loaded(class_name);
+        }
+        if self.classes.contains_key(class_name) {
+            self.ensure_for_access(class_name, caller, rt)?;
+            return self.allocate_loaded(class_name, rt);
+        }
+        if !has_shim {
+            return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
+        }
+        let class_id = self.ensure_class_id(class_name);
+        Ok(rt.heap.alloc_instance(class_id, 8))
     }
 
     /// Allocates an array on `rt.heap` (`ClassId(8)` for reference arrays,
@@ -2973,20 +3001,8 @@ impl ModClassLoader {
                 .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
             cp_class_name(&class.const_pool, class_idx)?
         };
-        if !self.classes.contains_key(&class_name) && !self.has_shim_init(&class_name) {
-            let _ = self.ensure_class_loaded(&class_name);
-        }
-        if self.classes.contains_key(&class_name) {
-            self.ensure_for_access(&class_name, Some(defining_class), rt)?;
-            let handle = self.allocate_loaded(&class_name, rt)?;
-            Ok(i64::from(handle.0))
-        } else if self.has_shim_init(&class_name) {
-            let class_id = self.ensure_class_id(&class_name);
-            let handle = rt.heap.alloc_instance(class_id, 8);
-            Ok(i64::from(handle.0))
-        } else {
-            Err(ClassLoadError::ClassNotFound(class_name))
-        }
+        let handle = self.new_bytecode_object(&class_name, Some(defining_class), rt)?;
+        Ok(i64::from(handle.0))
     }
 
     fn native_handle(arr: i32) -> Result<ObjHandle, ClassLoadError> {
@@ -4565,36 +4581,16 @@ impl ModClassLoader {
     ) -> Result<Option<JValue>, ClassLoadError> {
         let mut combined = lambda.captured.clone();
         combined.extend(call_args);
+        if lambda.name == "<init>" {
+            let handle = self.new_bytecode_object(&lambda.owner, None, rt)?;
+            self.invoke_constructor(handle, &lambda.owner, &lambda.descriptor, &combined, rt)?;
+            return Ok(Some(JValue::Ref(handle)));
+        }
         if !self.classes.contains_key(&lambda.owner)
             && !self.has_shim_init(&lambda.owner)
             && !self.has_shim_symbol(&lambda.owner, &lambda.name)
         {
             let _ = self.ensure_class_loaded(&lambda.owner);
-        }
-        // Constructor method references allocate a fresh instance and
-        // run its constructor with the captured + call arguments.
-        if lambda.name == "<init>" {
-            if self.classes.contains_key(&lambda.owner) {
-                self.ensure_initialized(&lambda.owner, rt)?;
-                let handle = self.allocate_loaded(&lambda.owner, rt)?;
-                // Constructor references and invokespecial must initialize
-                // the same representation even after a platform class loads.
-                self.invoke_constructor(handle, &lambda.owner, &lambda.descriptor, &combined, rt)?;
-                return Ok(Some(JValue::Ref(handle)));
-            }
-            if self.has_shim_init(&lambda.owner) {
-                let class_id = self.ensure_class_id(&lambda.owner);
-                let handle = rt.heap.alloc_instance(class_id, 8);
-                let mut shim_args = Vec::with_capacity(combined.len() + 1);
-                shim_args.push(JValue::Ref(handle));
-                shim_args.extend(combined.iter().copied());
-                if let Some(result) =
-                    self.call_shim(&lambda.owner, "<init>", &lambda.descriptor, &shim_args, rt)
-                {
-                    result?;
-                    return Ok(Some(JValue::Ref(handle)));
-                }
-            }
         }
         // Loaded bytecode target: static or instance heuristics.
         if self.classes.contains_key(&lambda.owner)
@@ -6317,22 +6313,8 @@ impl ModClassLoader {
                 0xBB => {
                     let index = read_u16(&code, &mut pc)?;
                     let class_name = cp_class_name(&cp, index)?;
-                    if !self.classes.contains_key(&class_name)
-                        && !self.has_shim_init(&class_name)
-                    {
-                        let _ = self.ensure_class_loaded(&class_name);
-                    }
-                    if self.classes.contains_key(&class_name) {
-                        self.ensure_for_access(&class_name, Some(defining_class), rt)?;
-                        let handle = self.allocate_loaded(&class_name, rt)?;
-                        stack.push(JValue::Ref(handle));
-                    } else if self.has_shim_init(&class_name) {
-                        let class_id = self.ensure_class_id(&class_name);
-                        let handle = rt.heap.alloc_instance(class_id, 8);
-                        stack.push(JValue::Ref(handle));
-                    } else {
-                        return Err(ClassLoadError::ClassNotFound(class_name));
-                    }
+                    let handle = self.new_bytecode_object(&class_name, Some(defining_class), rt)?;
+                    stack.push(JValue::Ref(handle));
                 }
                 0xBF => {
                     let error = match pop(&mut stack)? {

@@ -93,6 +93,7 @@ const CONSTANT_APPLY: &str = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/O
 //                     the MAX_STACK_SIZE codec range (1..=99) only applies
 //                     to serialisation, never to construction.
 const ITEM_OWNER: &str = "net/minecraft/world/item/Item$Properties";
+const ITEM: &str = "net/minecraft/world/item/Item";
 const ITEM_RET: &str = "Lnet/minecraft/world/item/Item$Properties;";
 const INT_ITEM: &str = "(I)Lnet/minecraft/world/item/Item$Properties;";
 const COMPONENT: &str = "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;";
@@ -147,13 +148,53 @@ pub(super) fn item_snapshot(
     Ok(props)
 }
 
+/// Match the field writes of the named Item constructor when the game
+/// supplies real Properties and field slots. The lightweight path keeps its
+/// existing property snapshot for provider sets without the game classes.
+pub(super) fn initialize_item(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    item: ObjHandle,
+    properties: Option<&JValue>,
+) -> Result<(), ClassLoadError> {
+    let snapshot = item_snapshot(loader, state, rt, properties)?;
+    if let Some(props) = properties.and_then(|value| value.as_ref()).filter(|h| !h.is_null())
+        && !is_item_shim(loader, rt, props)
+        && loader.field_slot(ITEM, "components", "Lnet/minecraft/core/component/DataComponentMap;").is_some()
+    {
+        let map = loader.invoke_virtual(
+            props, "buildAndValidateComponents", "()Lnet/minecraft/core/component/DataComponentMap;", &[], rt,
+        )?.filter(|value| !is_null_value(*value))
+          .ok_or_else(|| "Item.Properties returned no component map".to_owned())?;
+        if !loader.set_instance_field_by_name(item, "components", map, rt) {
+            return Err("Item component map has no receiver field".to_owned().into());
+        }
+        for field in ["craftingRemainingItem", "requiredFeatures"] {
+            let value = loader.get_instance_field_by_name(props, field, rt)
+                .ok_or_else(|| format!("Item.Properties is missing {field}"))?;
+            if !loader.set_instance_field_by_name(item, field, value, rt) {
+                return Err(format!("Item is missing {field}").into());
+            }
+        }
+    }
+    lock(state).object_props.insert(item.0, snapshot);
+    Ok(())
+}
+
 /// Resolves a `DataComponents` type handle by field name: shim factory
 /// first, then the real static after initializing the owning class.
 fn item_data_type(
     loader: &mut ModClassLoader,
     rt: &mut McRuntime,
     name: &str,
+    installed: bool,
 ) -> Result<JValue, ClassLoadError> {
+    // The original initializer replaces the provisional shim handles with
+    // registered types. Resolve them only after the common map is initialized.
+    if installed {
+        loader.ensure_initialized(DATA_COMPONENTS, rt)?;
+    }
     if let Some(value) = loader.resolve_static_field_shim(DATA_COMPONENTS, name, TYPE_DESC, rt) {
         return Ok(value);
     }
@@ -272,11 +313,11 @@ fn named_item_component(
     value: JValue,
 ) -> Result<(), ClassLoadError> {
     if is_item_shim(loader, rt, receiver) {
-        let type_value = item_data_type(loader, rt, field_name)?;
+        let type_value = item_data_type(loader, rt, field_name, false)?;
         shim_item_component(state, rt, receiver, type_value, value);
         Ok(())
     } else {
-        let type_value = item_data_type(loader, rt, field_name)?;
+        let type_value = item_data_type(loader, rt, field_name, true)?;
         real_item_component(loader, rt, receiver, type_value, value)
     }
 }
@@ -770,7 +811,7 @@ pub(super) fn register(
                     JValue::I32(limit),
                 );
             } else {
-                let type_value = item_data_type(loader, rt, "MAX_STACK_SIZE")?;
+                let type_value = item_data_type(loader, rt, "MAX_STACK_SIZE", true)?;
                 let boxed = boxed_int(loader, rt, limit)?;
                 real_item_component(loader, rt, receiver, type_value, boxed)?;
             }
@@ -798,7 +839,7 @@ pub(super) fn register(
                     ("MAX_STACK_SIZE", 1),
                     ("DAMAGE", 0),
                 ] {
-                    let type_value = item_data_type(loader, rt, field)?;
+                    let type_value = item_data_type(loader, rt, field, true)?;
                     let boxed = boxed_int(loader, rt, value)?;
                     real_item_component(loader, rt, receiver, type_value, boxed)?;
                 }
@@ -1174,6 +1215,47 @@ mod tests {
             for field in ["explosionResistance", "destroyTime"] {
                 assert_eq!(read(&loader, &rt, field), JValue::F64(0.0));
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the mapped 1.21.1 game and pinned constructor libraries"]
+    fn registered_item_keeps_the_real_component_map() {
+        use crate::platform_loader::PlatformClassIndex;
+        let game = std::path::PathBuf::from(std::env::var_os("MCHYPER_MAPPED_SERVER_JAR").unwrap());
+        let run = std::path::PathBuf::from(std::env::var_os("MCHYPER_CONSTRUCTOR_RUN").unwrap());
+        let libraries = std::fs::read_to_string(run.join("libraries.tsv")).unwrap();
+        let paths = std::iter::once(game).chain(libraries.lines().map(|row| {
+            std::path::PathBuf::from(row.split_once('\t').unwrap().1)
+        })).collect::<Vec<_>>();
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(paths)));
+        let mut rt = McRuntime::new();
+        let props = loader.new_instance(ITEM_OWNER, &mut rt).unwrap();
+        loader.invoke_constructor(props, ITEM_OWNER, "()V", &[], &mut rt).unwrap();
+        loader.invoke_virtual(props, "stacksTo", INT_ITEM, &[JValue::I32(1)], &mut rt).unwrap();
+        let epic = loader.resolve_static_field_shim(
+            "net/minecraft/world/item/Rarity", "EPIC", "Lnet/minecraft/world/item/Rarity;", &mut rt,
+        ).unwrap();
+        loader.invoke_virtual(props, "rarity", "(Lnet/minecraft/world/item/Rarity;)Lnet/minecraft/world/item/Item$Properties;",
+            &[epic], &mut rt).unwrap();
+        let construct = |loader: &mut ModClassLoader, rt: &mut McRuntime, item, props| {
+            loader.invoke_constructor(item, ITEM, "(Lnet/minecraft/world/item/Item$Properties;)V", &[JValue::Ref(props)], rt)
+        };
+        let first = loader.new_instance(ITEM, &mut rt).unwrap();
+        construct(&mut loader, &mut rt, first, props).unwrap();
+        loader.invoke_virtual(props, "stacksTo", INT_ITEM, &[JValue::I32(7)], &mut rt).unwrap();
+        let second = loader.new_instance(ITEM, &mut rt).unwrap();
+        construct(&mut loader, &mut rt, second, props).unwrap();
+        for (item, size) in [(first, 1), (second, 7)] {
+            assert_eq!(loader.invoke_virtual(item, "getDefaultMaxStackSize", "()I", &[], &mut rt),
+                Ok(Some(JValue::I32(size))));
+            let components = loader.invoke_virtual(item, "components", "()Lnet/minecraft/core/component/DataComponentMap;", &[], &mut rt)
+                .unwrap().and_then(JValue::as_ref).unwrap();
+            let rarity_type = item_data_type(&mut loader, &mut rt, "RARITY", true).unwrap();
+            assert_eq!(loader.invoke_virtual(components, "get", "(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;",
+                &[rarity_type], &mut rt), Ok(Some(epic)));
         }
     }
 

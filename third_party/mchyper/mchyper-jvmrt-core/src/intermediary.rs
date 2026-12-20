@@ -1,11 +1,30 @@
 //! Read the MMT VersionMap.Table v1 snapshot once per classpath.
 //! Link symbols in parsed classes, leaving string literals and the on-disk jars alone.
-use super::{ClassLoadError, CpEntry, LoadedClass, cp_member_ref, cp_utf8, invalid};
+use super::{ClassLoadError, CpEntry, LoadedClass, cp_member_ref, cp_utf8, invalid, parse_jvm_class};
+use crate::platform_loader::PlatformClassIndex;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 type Index = HashMap<String, (u32, u32)>;
+
+struct ApplicationNames<'a> {
+    index: Option<&'a PlatformClassIndex>,
+    classes: HashMap<String, Option<Rc<LoadedClass>>>,
+    visiting: HashSet<String>,
+}
+
+fn local_member(class: &LoadedClass, name: &str, desc: &str) -> bool {
+    if desc.starts_with('(') {
+        class.methods.iter().any(|method| {
+            method.name == name && method.descriptor == desc
+                && (method.is_static || method.access_flags & 0x0002 != 0)
+        })
+    } else {
+        class.fields.iter().any(|field| field.name == name && field.descriptor == desc)
+    }
+}
 
 pub struct Intermediary {
     pool: Vec<String>,
@@ -132,20 +151,21 @@ impl Intermediary {
 
     fn inherited_member<'a>(
         &'a self,
+        application: &mut ApplicationNames<'_>,
         superclass: Option<&str>,
         interfaces: &[String],
         name: &'a str,
         desc: &str,
     ) -> &'a str {
         if let Some(parent) = superclass {
-            let mapped = self.game_member(parent, name, desc);
+            let mapped = self.linked_member(application, parent, name, desc);
             if mapped != name {
                 return mapped;
             }
         }
         let mut matches = interfaces
             .iter()
-            .map(|owner| self.game_member(owner, name, desc))
+            .map(|owner| self.linked_member(application, owner, name, desc))
             .filter(|candidate| *candidate != name);
         let first = matches.next().unwrap_or(name);
         if matches.any(|candidate| candidate != first) {
@@ -153,6 +173,34 @@ impl Intermediary {
         } else {
             first
         }
+    }
+
+    fn linked_member<'a>(
+        &'a self,
+        application: &mut ApplicationNames<'_>,
+        owner: &str,
+        name: &'a str,
+        desc: &str,
+    ) -> &'a str {
+        if self.classes.contains_key(owner) {
+            return self.game_member(owner, name, desc);
+        }
+        if !name.starts_with("method_") && !name.starts_with("field_") {
+            return name;
+        }
+        let Some(index) = application.index else { return name };
+        let class = application.classes.entry(owner.to_owned()).or_insert_with(|| {
+            let bytes = index.load_class_bytes(owner)?;
+            let class = parse_jvm_class(&bytes).ok()?;
+            (class.name == owner).then(|| Rc::new(class))
+        }).clone();
+        let Some(class) = class else { return name };
+        if local_member(&class, name, desc) || !application.visiting.insert(owner.to_owned()) {
+            return name;
+        }
+        let mapped = self.inherited_member(application, class.super_name.as_deref(), &class.interfaces, name, desc);
+        application.visiting.remove(owner);
+        mapped
     }
 
     fn game_member<'a>(&'a self, owner: &str, name: &'a str, desc: &str) -> &'a str {
@@ -204,12 +252,17 @@ impl Intermediary {
         name
     }
 
-    pub(super) fn link(&self, class: &mut LoadedClass) -> Result<(), ClassLoadError> {
+    pub(super) fn link(
+        &self,
+        class: &mut LoadedClass,
+        index: Option<&PlatformClassIndex>,
+    ) -> Result<(), ClassLoadError> {
         fn append(cp: &mut Vec<CpEntry>, entry: CpEntry) -> Result<u16, ClassLoadError> {
             let index = u16::try_from(cp.len()).map_err(|_| invalid("linked pool overflow"))?;
             cp.push(entry);
             Ok(index)
         }
+        let mut application = ApplicationNames { index, classes: HashMap::new(), visiting: HashSet::new() };
         let cp = &mut class.const_pool;
         let len = cp.len();
         // Resolve owners before mapping Class entries. One NameAndType may
@@ -231,11 +284,8 @@ impl Intermediary {
                 _ => continue,
             };
             let (owner, name, desc) = cp_member_ref(cp, i as u16)?;
-            let mapped = if self.classes.contains_key(&owner) {
-                self.game_member(&owner, &name, &desc)
-            } else if owner == class.name {
-                // javac can use the mod class as the symbolic owner of a
-                // game field or method inherited from its direct superclass.
+            let mapped = if owner == class.name && !self.classes.contains_key(&owner) {
+                // The current class may have been defined outside the jar index.
                 let declared_here = if desc.starts_with('(') {
                     class.methods.iter().any(|method| {
                         method.name == name
@@ -252,6 +302,7 @@ impl Intermediary {
                     &name
                 } else {
                     self.inherited_member(
+                        &mut application,
                         class.super_name.as_deref(),
                         &class.interfaces,
                         &name,
@@ -259,7 +310,7 @@ impl Intermediary {
                     )
                 }
             } else {
-                &name
+                self.linked_member(&mut application, &owner, &name, &desc)
             };
             if mapped == name {
                 continue;
@@ -329,6 +380,7 @@ impl Intermediary {
             if !method.is_static && method.access_flags & 0x0002 == 0 {
                 method.name = self
                     .inherited_member(
+                        &mut application,
                         class.super_name.as_deref(),
                         &class.interfaces,
                         &method.name,

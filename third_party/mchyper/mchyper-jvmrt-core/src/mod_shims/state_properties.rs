@@ -453,17 +453,23 @@ pub(super) fn initialize_block_states(
     Ok(())
 }
 
+/// The chosen state object and its persistent property values.
+pub struct PlacementState {
+    pub object: ObjHandle,
+    pub properties: Vec<(String, String)>,
+}
+
 impl HostBoundaryProbe {
     /// Execute a registered block's placement override with the player's yaw.
     /// The host context supplies horizontal direction. Other context queries
     /// still require their game bindings.
-    pub fn placement_properties(
+    pub fn placement_state(
         &self,
         loader: &mut ModClassLoader,
         rt: &mut McRuntime,
         block: ObjHandle,
         yaw: f32,
-    ) -> Result<Option<Vec<(String, String)>>, ClassLoadError> {
+    ) -> Result<Option<PlacementState>, ClassLoadError> {
         let class = loader
             .class_name_of_handle(block, rt)
             .ok_or_else(|| "missing registered block class".to_owned())?;
@@ -485,12 +491,12 @@ impl HostBoundaryProbe {
             .ok_or_else(|| "missing placement direction".to_owned())?;
         let context = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_PLACE_CONTEXT, 0);
         self.set_object_prop(context, HORIZONTAL_DIRECTION, dir);
-        let state = loader
+        let object = loader
             .invoke_virtual(block, "getStateForPlacement", PLACEMENT, &[JValue::Ref(context)], rt)?
             .and_then(JValue::as_ref)
             .ok_or_else(|| "placement returned no state".to_owned())?;
         let st = lock(&self.state);
-        let state = st.block_states.get(&state.0)
+        let state = st.block_states.get(&object.0)
             .filter(|state| state.block == JValue::Ref(block))
             .ok_or_else(|| "placement returned an unbound block state".to_owned())?;
         let properties = state.props.iter().map(|(name, property, value)| {
@@ -500,7 +506,7 @@ impl HostBoundaryProbe {
                 .unwrap_or_else(|| property_value_name(rt, &st, *value));
             (name, label)
         }).collect();
-        Ok(Some(properties))
+        Ok(Some(PlacementState { object, properties }))
     }
 }
 
