@@ -15,8 +15,6 @@ Consider a mod that registers a switch. Horizon needs more than the texture to m
 
 ## Work on the client
 
-Use the fork's local `main`. Check for [the client host](crates/horizon-mmt-host/src/lib.rs) before building. A checkout based only on upstream Horizon can have the same branch name and lack the Java mod integration.
-
 - [Client integration guide](docs/MC_CLIENT_HYPER.md) covers launcher input, Java execution, registrations and the desktop test.
 - `bun tools/hyper/list.ts` lists fork tools. `bun tools/hyper/prove-client.ts` reports which client checks have evidence.
 - With `mc-hyper` and `modding-accelerator` as sibling checkouts, run `bun tools/hyper/oracle.ts check` to replay the same Java reference on Horizon and the Rust server. MMT owns the [shared comparison suite](https://github.com/Noisemaker111/minecraft-modding-tools/blob/main/bench/oracle/README.md).
