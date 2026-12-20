@@ -270,6 +270,7 @@ pub struct LoadedClass {
     preview_major: Option<u16>,
     /// JVMS class access flags, independent of field flags.
     pub access_flags: u16,
+    pub(crate) inner_access_flags: Option<u16>,
     /// Class-level attributes retain their original constant-pool indices.
     pub(crate) visible_annotations: Vec<u8>,
     pub(crate) visible_type_annotations: Vec<u8>,
@@ -1203,6 +1204,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
     let mut visible_type_annotations = Vec::new();
     let mut mod_annotation_id: Option<String> = None;
     let mut module_providers = Vec::new();
+    let mut inner_access_flags = None;
     let class_attr_count = cur.u16()?;
     for _ in 0..class_attr_count {
         let attr_name = cp_utf8(&cp, cur.u16()?)?;
@@ -1227,6 +1229,18 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
                 let service = cp_class_name(&cp, module.u16()?)?;
                 for _ in 0..module.u16()? {
                     module_providers.push((service.clone(), cp_class_name(&cp, module.u16()?)?));
+                }
+            }
+        } else if attr_name == "InnerClasses" {
+            // Reflection uses the declaring class's InnerClasses entry for
+            // nested visibility and static, which are absent from the header.
+            let mut inner = Cursor::new(payload);
+            for _ in 0..inner.u16()? {
+                let class_index = inner.u16()?;
+                inner.take(4)?;
+                let flags = inner.u16()?;
+                if class_index == this_index {
+                    inner_access_flags = Some(flags);
                 }
             }
         } else if attr_name == "BootstrapMethods" {
@@ -1271,6 +1285,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
     Ok(LoadedClass {
         preview_major: (major >= 56 && minor == u16::MAX).then_some(major),
         access_flags,
+        inner_access_flags,
         visible_annotations,
         visible_type_annotations,
         module_providers,
@@ -2206,9 +2221,8 @@ impl ModClassLoader {
                 None
             };
         }
-        let _ = self.ensure_class_loaded(class_name);
-        self.classes
-            .get(class_name)
+        self.declared_class(class_name)
+            .filter(|cls| cls.access_flags & 0x0200 == 0)
             .and_then(|cls| cls.super_name.clone())
     }
 

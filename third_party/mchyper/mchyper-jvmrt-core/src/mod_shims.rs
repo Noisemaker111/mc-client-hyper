@@ -12,6 +12,7 @@ pub mod block_entity_save;
 mod block_properties;
 mod class_initialization;
 mod class_loading;
+mod class_modifiers;
 pub mod codec_providers;
 mod component_formatting;
 mod constant_pool;
@@ -4039,6 +4040,22 @@ fn register_default_mod_shims_with_state(
         let handle = recv_handle(args)?;
         let text = str_arg(rt, args, 1)?;
         lock(state).builders.insert(handle.0, text.encode_utf16().collect());
+        Ok(None)
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/StringBuilder", "setLength", "(I)V", |loader, state, rt, args| {
+        let builder = recv_handle(args)?;
+        let length = i32_arg(args, 1)?;
+        let Ok(length) = usize::try_from(length) else {
+            return Err(loader.implicit_exception("java/lang/StringIndexOutOfBoundsException", rt));
+        };
+        let mut st = lock(state);
+        let units = st.builders.get_mut(&builder.0)
+            .ok_or_else(|| "StringBuilder has no initialized buffer".to_owned())?;
+        if length > 128 * 1024 * 1024 || units.try_reserve(length.saturating_sub(units.len())).is_err() {
+            drop(st);
+            return Err(loader.implicit_exception("java/lang/OutOfMemoryError", rt));
+        }
+        units.resize(length, 0);
         Ok(None)
     });
     let sb_append = |loader: &mut ModClassLoader, count: &mut usize, descriptor: &str, kind: u8| {
@@ -8305,12 +8322,7 @@ fn register_default_mod_shims_with_state(
             .is_some_and(|n| n.starts_with('['));
         Ok(Some(JValue::I32(i32::from(is_arr))))
     });
-    reg_ctx(loader, &state, &mut count, "java/lang/Class", "isInterface", "()Z", |_, _, _, _| {
-        Ok(Some(JValue::I32(0)))
-    });
-    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getModifiers", "()I", |_, _, _, _| {
-        Ok(Some(JValue::I32(1)))
-    });
+    class_modifiers::register(loader, &state, &mut count);
     reg_ctx(loader, &state, &mut count, "java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z", |loader, _, _, args| {
         let target_h = args.first().and_then(|v| v.as_ref());
         let other_h = args.get(1).and_then(|v| v.as_ref());
