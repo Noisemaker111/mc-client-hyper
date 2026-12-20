@@ -176,6 +176,34 @@ pub(super) fn register(
     state: &Arc<Mutex<ShimState>>,
     count: &mut usize,
 ) {
+    // Log4j 2.22 declares fixed arities through ten, with and without a
+    // Marker. Disabled levels do not format parameters or invoke toString.
+    for (method, check) in [("trace", "isTraceEnabled"), ("debug", "isDebugEnabled")] {
+        for marked in [false, true] {
+            let marker = if marked { "Lorg/apache/logging/log4j/Marker;" } else { "" };
+            for arity in 3..=10 {
+                let desc = format!("({marker}Ljava/lang/String;{})V", "Ljava/lang/Object;".repeat(arity));
+                reg_ctx(loader, state, count, LOG4J_LOGGER, method, &desc, move |loader, state, rt, args| {
+                    let receiver = recv_handle(args)?;
+                    let pattern = 1 + usize::from(marked);
+                    if args.len() != pattern + 1 + arity
+                        || rt.heap.class_id_of(receiver) != Some(SHIM_CLASS_LOGGER)
+                        || marked && !is_null_value(args[1])
+                            && !args[1].as_ref().is_some_and(|h| loader.is_instance_of_name(h, "org/apache/logging/log4j/Marker", rt))
+                        || !is_null_value(args[pattern]) && heap_string(rt, args[pattern]).is_none()
+                        || args[pattern+1..].iter().any(|v| !is_null_value(*v) && v.as_ref().is_none())
+                    {
+                        return Err("invalid Log4j receiver or parameters".to_owned().into());
+                    }
+                    lock(state).logger_identity.name_of(receiver)?;
+                    if loader.invoke_virtual(receiver, check, "()Z", &[], rt)? != Some(JValue::I32(0)) {
+                        return Err("enabled Log4j parameterized appender unavailable".to_owned().into());
+                    }
+                    Ok(None)
+                });
+            }
+        }
+    }
     reg_ctx(
         loader,
         state,
@@ -461,6 +489,25 @@ mod tests {
     const SLF4J: &str = "org/slf4j/LoggerFactory";
     const SLF4J_STR: &str = "(Ljava/lang/String;)Lorg/slf4j/Logger;";
     const SLF4J_CLS: &str = "(Ljava/lang/Class;)Lorg/slf4j/Logger;";
+
+    #[test]
+    fn fixed_arity_logging_is_lazy_and_keeps_factory_and_descriptor_boundaries() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let name = JValue::Ref(rt.heap.alloc_string("registry"));
+        let log = call(&mut loader, &mut rt, LOG4J, LOG4J_STR, name);
+        let wrong = call(&mut loader, &mut rt, SLF4J, SLF4J_STR, name);
+        for arity in [3, 10, 11] {
+            let desc = format!("(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;{})V", "Ljava/lang/Object;".repeat(arity));
+            let mut args = vec![name; arity + 2];
+            args[0] = JValue::Null;
+            assert_eq!(loader.invoke_virtual(log, "trace", &desc, &args, &mut rt).is_ok(), arity <= 10);
+            assert!(loader.invoke_virtual(wrong, "trace", &desc, &args, &mut rt).is_err());
+            args[0] = name;
+            assert!(loader.invoke_virtual(log, "trace", &desc, &args, &mut rt).is_err());
+        }
+    }
 
     #[test]
     fn marker_debug_rejects_other_factories_and_unknown_markers() {

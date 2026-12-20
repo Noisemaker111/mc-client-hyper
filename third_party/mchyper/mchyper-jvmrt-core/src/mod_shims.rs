@@ -134,7 +134,8 @@ struct ShimState {
     properties: HashMap<i32, String>,
     chat_formattings: HashMap<i32, (String, i32)>,
     data_components: HashMap<i32, String>,
-    tag_keys: HashMap<i32, (String, String, String)>,
+    tag_keys: HashMap<i32, (ObjHandle, ObjHandle)>,
+    interned_tags: HashMap<(ObjHandle, String, String), ObjHandle>,
     constructors: HashMap<i32, reflected_factory::Constructor>,
     event_bus_listeners: HashMap<i32, Vec<JValue>>,
     minecraft_singleton: Option<JValue>,
@@ -3164,6 +3165,31 @@ fn alloc_resource_key(
     JValue::Ref(handle)
 }
 
+fn tag_key(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    registry: ObjHandle,
+    location: ObjHandle,
+) -> Result<JValue, String> {
+    if !state.resource_keys.contains_key(&registry.0) {
+        return Err("TagKey.create expected ResourceKey".to_owned());
+    }
+    let (namespace, path) = state.locations.get(&location.0).cloned()
+        .ok_or_else(|| "TagKey.create expected ResourceLocation".to_owned())?;
+    let key = (registry, namespace, path);
+    let handle = *state.interned_tags.entry(key).or_insert_with(|| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_TAG_KEY, 0);
+        state.tag_keys.insert(handle.0, (registry, location));
+        handle
+    });
+    Ok(JValue::Ref(handle))
+}
+
+fn tag_registry(rt: &mut McRuntime, state: &mut ShimState, id: &str) -> ObjHandle {
+    let (ns, path) = parse_location(id);
+    alloc_resource_key(rt, state, "minecraft:root".to_owned(), ns, path).as_ref().unwrap()
+}
+
 fn builtin_id(id: &str) -> Option<&'static str> {
     include_str!("builtin_registries_1_21_1.tsv").lines()
         .filter_map(|row| row.rsplit_once('\t').map(|(_, name)| name))
@@ -4329,6 +4355,24 @@ fn register_default_mod_shims_with_state(
             _ => Ok(args.get(1).copied()),
         }
     });
+
+    // Keep the host list and indexed writes in the same storage. The JDK
+    // ArrayList bytecode expects elementData, which host lists do not have.
+    for owner in ["java/util/ArrayList", "java/util/List"] {
+        reg_ctx(loader, &state, &mut count, owner, "add", "(ILjava/lang/Object;)V", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let index = i32_arg(args, 1)?;
+            let value = *args.get(2).ok_or_else(|| "missing list element".to_owned())?;
+            let mut st = lock(state);
+            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "indexed add on non-list".to_owned())?;
+            if index < 0 || index as usize > list.len() {
+                drop(st);
+                return Err(loader.implicit_exception("java/lang/IndexOutOfBoundsException", rt));
+            }
+            list.insert(index as usize, value);
+            Ok(None)
+        });
+    }
 
     // ---- java/util/ArrayList + java/util/List + ConcurrentLinkedQueue (VarHandle CAS native) ----
     for owner in [
@@ -6586,6 +6630,11 @@ fn register_default_mod_shims_with_state(
         Ok(Some(alloc_stream(rt, &mut st, items)))
     });
 
+    for owner in ["net/minecraft/network/chat/Component", "net/minecraft/network/chat/MutableComponent"] {
+        loader.restrict_shim_receiver(owner, &["getStyle", "setStyle", "withStyle"], SHIM_CLASS_COMPONENT);
+    }
+    loader.restrict_shim_receiver("net/minecraft/core/Direction", &["getName", "getSerializedName"], SHIM_CLASS_DIRECTION);
+
     // ---- Shim Pack #3: ResourceKey / Registry / DeferredRegister / DeferredHolder ----
     reg(loader, &state, &mut count, "net/minecraft/resources/ResourceKey", "createRegistryKey", "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
         let location = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "createRegistryKey location missing".to_owned())?;
@@ -7057,6 +7106,7 @@ fn register_default_mod_shims_with_state(
         "net/neoforged/neoforge/registries/DeferredItem",
         "net/neoforged/neoforge/registries/DeferredBlock",
     ] {
+        loader.restrict_shim_receiver(owner, &["get", "value", "isBound", "getId", "getKey"], SHIM_CLASS_DEFERRED_HOLDER);
         reg_ctx(loader, &state, &mut count, owner, "get", "()Ljava/lang/Object;", move |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let data = lock(state).deferred_holders.get(&handle.0).cloned().ok_or_else(|| format!("{owner}.get on non-holder"))?;
@@ -8101,32 +8151,28 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "net/minecraft/tags/TagKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/tags/TagKey;", |state, rt, args| {
         let registry_key = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "TagKey.create registry key missing".to_owned())?;
         let location = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "TagKey.create location missing".to_owned())?;
-        let mut st = lock(state);
-        let registry = st.resource_keys.get(&registry_key.0).map(|key| format!("{}:{}", key.namespace, key.path)).unwrap_or_else(|| "minecraft:registry".to_owned());
-        let (namespace, path) = st.locations.get(&location.0).cloned().ok_or_else(|| "TagKey.create location not ResourceLocation".to_owned())?;
-        let handle = rt.heap.alloc_instance(SHIM_CLASS_TAG_KEY, 0);
-        st.tag_keys.insert(handle.0, (registry, namespace, path));
-        Ok(Some(JValue::Ref(handle)))
+        tag_key(rt, &mut lock(state), registry_key, location).map(Some)
     });
-    reg(loader, &state, &mut count, "net/minecraft/tags/TagKey", "location", "()Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
+    reg(loader, &state, &mut count, "net/minecraft/tags/TagKey", "location", "()Lnet/minecraft/resources/ResourceLocation;", |state, _, args| {
         let handle = recv_handle(args)?;
-        let mut st = lock(state);
-        let (_, namespace, path) = st.tag_keys.get(&handle.0).cloned().ok_or_else(|| "TagKey.location on non-TagKey".to_owned())?;
-        Ok(Some(alloc_location(rt, &mut st, namespace, path)))
+        let location = lock(state).tag_keys.get(&handle.0).map(|t| t.1).ok_or_else(|| "TagKey.location on non-TagKey".to_owned())?;
+        Ok(Some(JValue::Ref(location)))
     });
-    for owner in [
-        "net/minecraft/tags/ItemTags",
-        "net/minecraft/tags/BlockTags",
-        "net/minecraft/tags/FluidTags",
+    reg(loader, &state, &mut count, "net/minecraft/tags/TagKey", "registry", "()Lnet/minecraft/resources/ResourceKey;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let registry = lock(state).tag_keys.get(&handle.0).map(|t| t.0).ok_or_else(|| "TagKey registry unavailable".to_owned())?;
+        Ok(Some(JValue::Ref(registry)))
+    });
+    for (owner, id) in [
+        ("net/minecraft/tags/ItemTags", "minecraft:item"),
+        ("net/minecraft/tags/BlockTags", "minecraft:block"),
+        ("net/minecraft/tags/FluidTags", "minecraft:fluid"),
     ] {
-        reg(loader, &state, &mut count, owner, "create", "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/tags/TagKey;", |state, rt, args| {
+        reg(loader, &state, &mut count, owner, "create", "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/tags/TagKey;", move |state, rt, args| {
             let location = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "TagKey.create location missing".to_owned())?;
             let mut st = lock(state);
-            let (namespace, path) = st.locations.get(&location.0).cloned().ok_or_else(|| "TagKey.create location not ResourceLocation".to_owned())?;
-            let registry = owner.rsplit('/').next().unwrap_or("tags").to_owned();
-            let handle = rt.heap.alloc_instance(SHIM_CLASS_TAG_KEY, 0);
-            st.tag_keys.insert(handle.0, (registry, namespace, path));
-            Ok(Some(JValue::Ref(handle)))
+            let registry = tag_registry(rt, &mut st, id);
+            tag_key(rt, &mut st, registry, location).map(Some)
         });
     }
 
@@ -9135,78 +9181,22 @@ fn register_default_mod_shims_with_state(
                 alloc_property(rt, &mut st, "waterlogged".to_owned())
             }),
         );
-        for (owner, names) in [
-            (
-                "net/minecraft/tags/ItemTags",
-                &[
-                    "PLANKS",
-                    "SWORDS",
-                    "AXES",
-                    "HOES",
-                    "PICKAXES",
-                    "SHOVELS",
-                    "HEAD_ARMOR",
-                    "CHEST_ARMOR",
-                    "LEG_ARMOR",
-                    "FOOT_ARMOR",
-                    "BOW_ENCHANTABLE",
-                    "CROSSBOW_ENCHANTABLE",
-                    "TRIDENT_ENCHANTABLE",
-                    "MACE_ENCHANTABLE",
-                ][..],
-            ),
-            (
-                "net/minecraft/tags/BlockTags",
-                &["MINEABLE_WITH_AXE", "MINEABLE_WITH_PICKAXE"][..],
-            ),
-            ("net/minecraft/tags/FluidTags", &["WATER"][..]),
-            (
-                "net/neoforged/neoforge/common/Tags$Items",
-                &[
-                    "NUGGETS_IRON",
-                    "STONES",
-                    "INGOTS_IRON",
-                    "CHESTS_WOODEN",
-                    "BUCKETS_EMPTY",
-                    "OBSIDIANS",
-                    "INGOTS_GOLD",
-                    "STORAGE_BLOCKS_GOLD",
-                    "GEMS_DIAMOND",
-                    "STORAGE_BLOCKS_DIAMOND",
-                    "INGOTS_NETHERITE",
-                    "DUSTS_REDSTONE",
-                    "CHESTS_ENDER",
-                ][..],
-            ),
-            (
-                "net/neoforged/neoforge/common/Tags$Blocks",
-                &["RELOCATION_NOT_SUPPORTED"][..],
-            ),
-        ] {
-            for name in names {
-                let captured = state.clone();
-                let registry = owner.rsplit('/').next().unwrap_or("tag").to_owned();
-                let name_owned = (*name).to_owned();
-                loader.register_static_field_factory(
-                    owner,
-                    name,
-                    "Lnet/minecraft/tags/TagKey;",
-                    Arc::new(move |rt| {
-                        let mut st = lock(&captured);
-                        let handle = rt.heap.alloc_instance(SHIM_CLASS_TAG_KEY, 0);
-                        st.tag_keys.insert(
-                            handle.0,
-                            (
-                                registry.clone(),
-                                "minecraft".to_owned(),
-                                name_owned.to_lowercase(),
-                            ),
-                        );
-                        JValue::Ref(handle)
-                    }),
-                );
-            }
+        // MMT observes the canonical registry and location after stock bootstrap.
+        for row in include_str!("tag_fields_1_21_1.tsv").lines() {
+            let (owner, rest) = row.split_once('\t').expect("tag owner");
+            let (field, rest) = rest.split_once('\t').expect("tag field");
+            let (registry, id) = rest.split_once('\t').expect("tag registry");
+            loader.require_exact_fields(owner);
+            let captured = state.clone();
+            loader.register_static_field_factory(owner, field, "Lnet/minecraft/tags/TagKey;", Arc::new(move |rt| {
+                let mut st = lock(&captured);
+                let registry = tag_registry(rt, &mut st, registry);
+                let (ns, path) = parse_location(id);
+                let location = alloc_location(rt, &mut st, ns, path).as_ref().unwrap();
+                tag_key(rt, &mut st, registry, location).expect("stock tag identity")
+            }));
         }
+        // Loader-owned tags use their original initializer and game providers.
         // The field and both registry lookup directions share one per-heap identity.
         loader.require_exact_fields("net/minecraft/world/level/block/Blocks");
         for (name, descriptor, id, _) in stock_blocks() {
@@ -12915,17 +12905,30 @@ fn register_pack4_shims(
         }
         loader.invoke_static(&owner, "values", &format!("()[L{owner};"), &[], rt)
     });
+    for owner in ["java/lang/Class", "java/lang/reflect/Field"] {
+        for method in ["getAnnotation", "getDeclaredAnnotation", "isAnnotationPresent"] {
+            let present = method == "isAnnotationPresent";
+            let desc = if present { "(Ljava/lang/Class;)Z" } else { "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;" };
+            reg_ctx(loader, state, count, owner, method, desc, move |loader, _, rt, args| {
+                let receiver = recv_handle(args)?;
+                let class = recv_handle(&args[1..]).map_err(|_| loader.implicit_exception("java/lang/NullPointerException", rt))?;
+                let annotation = loader.class_name_of_object(class).ok_or_else(|| "annotation type is not a class".to_owned())?.to_owned();
+                let (target, field) = if owner == "java/lang/reflect/Field" {
+                    let (target, name) = reflected_fields::identity(loader, rt, receiver)?;
+                    (target, Some(name))
+                } else {
+                    (loader.class_name_of_object(receiver).ok_or_else(|| "invalid Class receiver".to_owned())?.to_owned(), None)
+                };
+                let value = loader.reflected_annotation(&target, field.as_deref(), &annotation, method != "getDeclaredAnnotation", rt)?;
+                Ok(Some(if present { JValue::I32(i32::from(!is_null_value(value))) } else { value }))
+            });
+        }
+    }
     {
         let owner = "java/lang/reflect/Field";
         reg(loader, state, count, owner, "setAccessible", "(Z)V", |state, _, args| {
             set_object_prop(&mut lock(state), recv_handle(args)?, "accessible", JValue::I32(i32::from(bool_arg(args, 1))));
             Ok(None)
-        });
-        reg_ctx(loader, state, count, owner, "getAnnotation", "(Ljava/lang/Class;)Ljava/lang/annotation/Annotation;", |loader, _, rt, args| {
-            let (owner, name) = reflected_fields::identity(loader, rt, recv_handle(args)?)?;
-            let class = recv_handle(&args[1..]).map_err(|_| loader.implicit_exception("java/lang/NullPointerException", rt))?;
-            let annotation = loader.class_name_of_object(class).ok_or_else(|| "annotation type is not a class".to_owned())?.to_owned();
-            loader.field_annotation(&owner, &name, &annotation, rt).map(Some)
         });
         reg_ctx(loader, state, count, owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
             let field = recv_handle(args)?;
@@ -15335,6 +15338,43 @@ mod tests {
             .invoke_static("demo/StreamProbe", "probeJoin", "()Ljava/lang/String;", &[], &mut rt)
             .expect("probe stream join");
         assert_eq!(str_value(&rt, joined), "a!,b!");
+    }
+
+    #[test]
+    fn stock_tags_round_trip_through_registry_and_location_without_descriptor_fallback() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let mut fields = std::collections::BTreeSet::new();
+        let mut identities = std::collections::BTreeMap::new();
+        let ty = "net/minecraft/tags/TagKey";
+        let desc = "Lnet/minecraft/tags/TagKey;";
+        let create = "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/tags/TagKey;";
+        for row in include_str!("tag_fields_1_21_1.tsv").lines() {
+            let parts: Vec<_> = row.split('\t').collect();
+            let &[owner, field, registry, id] = parts.as_slice() else { panic!("bad tag row") };
+            assert!(fields.insert((owner, field)));
+            let tag = loader.resolve_static_field_shim(owner, field, desc, &mut rt).unwrap();
+            let key = call_shim(&mut loader, &mut rt, ty, "registry", "()Lnet/minecraft/resources/ResourceKey;", &[tag]).unwrap();
+            let key_id = call_shim(&mut loader, &mut rt, "net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;", &[key]).unwrap();
+            let location = call_shim(&mut loader, &mut rt, ty, "location", "()Lnet/minecraft/resources/ResourceLocation;", &[tag]).unwrap();
+            for (value, expected) in [(location, id), (key_id, registry)] {
+                let text = call_shim(&mut loader, &mut rt, "net/minecraft/resources/ResourceLocation", "toString", "()Ljava/lang/String;", &[value]);
+                assert_eq!(str_value(&rt, text), expected);
+            }
+            assert_eq!(call_shim(&mut loader, &mut rt, ty, "create", create, &[key, location]), Some(tag));
+            if let Some(previous) = identities.insert(tag.as_ref().unwrap().0, (registry, id)) {
+                assert_eq!(previous, (registry, id));
+            }
+            assert!(loader.resolve_static_field_shim(owner, field, "Ljava/lang/Object;", &mut rt).is_none());
+        }
+        assert_eq!(fields.len(), 552);
+        assert!(loader.resolve_static_field_shim("net/minecraft/tags/BlockTags", "NO_SUCH_TAG", desc, &mut rt).is_none());
+        // This real loader field is c:nuggets/iron. Without a loader the
+        // runtime cannot derive either the namespace or path from its name.
+        assert!(loader.resolve_static_field_shim("net/neoforged/neoforge/common/Tags$Items", "NUGGETS_IRON", desc, &mut rt).is_none());
+        let invalid = JValue::Ref(rt.heap.alloc_string("minecraft:block".to_owned()));
+        assert!(loader.invoke_static(ty, "create", create, &[invalid, invalid], &mut rt).is_err());
     }
 
     #[test]

@@ -4,6 +4,9 @@ Run existing Java Edition mods inside Horizon while preserving the player's laun
 
 ## Check the checkout
 
+- Treat each player journey as an acceptance check for reusable support. Share execution fixes through the pinned server mirror. Use MMT's versioned observations and the server's `docs/compatibility-workflow.md` for cross-pack measurements. Keep independent client evidence.
+- Resolve IDs from registrations and wire assignments, assets from declared resources and pack precedence, and side from loader metadata. Filenames, paths and field spellings are search hints. Never guess a binding, model, state or success from them. Exercise missing providers and changed resources on a disposable profile.
+
 - Verify local `main` contains `crates/horizon-mmt-host` and `tools/hyper/list.ts`. An upstream-only checkout lacks the fork. Inspect remotes before publishing. The `upstream` remote belongs to Horizon.
 - Discover commands with `bun tools/hyper/list.ts`. Start with `bun tools/hyper/sift.ts test` or `bun tools/hyper/sift.ts clippy`. Route full client builds through Compute. Verify the worker can read MMT before diagnosing a bake failure.
 - Keep integration in the Horizon MMT crates, fork tools and narrow engine hooks. Preserve upstream licenses, notices, symlinks and skills. Put fork skills under `.agents/skills/`.

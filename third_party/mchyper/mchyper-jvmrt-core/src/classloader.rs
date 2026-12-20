@@ -1321,7 +1321,10 @@ fn parse_one_annotation(
         } else if is_mod_ann && elem_name == "dist" {
             dist_values = match val {
                 AnnVal::Enum(_, name) => Some(vec![name]),
-                AnnVal::Enums(names) => Some(names),
+                AnnVal::Array(values) => values.into_iter().map(|v| match v {
+                    AnnVal::Enum(_, name) => Some(name),
+                    _ => None,
+                }).collect(),
                 _ => None,
             };
         }
@@ -1341,7 +1344,10 @@ enum AnnVal {
     Enum(String, String),
     Int(i32),
     Str(String),
-    Enums(Vec<String>),
+    Array(Vec<AnnVal>),
+    Long(i64),
+    Float(f32),
+    Double(f64),
     Other,
 }
 
@@ -1366,10 +1372,12 @@ fn parse_element_value(
             }
         }
         b'c' => Some(AnnVal::Class(cp_utf8(cp, cur.u16().ok()?).ok()?)),
-        b'D' | b'F' | b'J' => {
-            let _ = cur.u16().ok()?;
-            Some(AnnVal::Other)
-        }
+        b'D' | b'F' | b'J' => match (tag, cp.get(usize::from(cur.u16().ok()?))?) {
+            (b'D', CpEntry::Double(value)) => Some(AnnVal::Double(*value)),
+            (b'F', CpEntry::Float(value)) => Some(AnnVal::Float(*value)),
+            (b'J', CpEntry::Long(value)) => Some(AnnVal::Long(*value)),
+            _ => None,
+        },
         b'e' => {
             let type_idx = cur.u16().ok()?;
             let const_idx = cur.u16().ok()?;
@@ -1381,19 +1389,8 @@ fn parse_element_value(
         }
         b'[' => {
             let n = cur.u16().ok()?;
-            let mut enums = Vec::new();
-            for _ in 0..n {
-                match parse_element_value(cur, cp, depth + 1)? {
-                    AnnVal::Enum(_, name) => enums.push(name),
-                    AnnVal::Enums(mut more) => enums.append(&mut more),
-                    _ => {}
-                }
-            }
-            if enums.is_empty() {
-                Some(AnnVal::Other)
-            } else {
-                Some(AnnVal::Enums(enums))
-            }
+            (0..n).map(|_| parse_element_value(cur, cp, depth + 1))
+                .collect::<Option<Vec<_>>>().map(AnnVal::Array)
         }
         _ => None,
     }
@@ -1772,6 +1769,9 @@ pub struct ModClassLoader {
     statics: BTreeMap<(String, String), JValue>,
     shims: BTreeMap<(String, String, String), NativeShimFn>,
     context_shims: BTreeMap<(String, String, String), ContextShimFn>,
+    // Methods backed by host state must not shadow Java implementations
+    // on objects allocated and initialized by the original library.
+    shim_receivers: BTreeMap<&'static str, BTreeMap<&'static str, ClassId>>,
     class_ids: BTreeMap<String, ClassId>,
     next_class_id: u32,
     initialized: BTreeSet<String>,
@@ -1789,6 +1789,7 @@ pub struct ModClassLoader {
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
     class_objects: BTreeMap<ObjHandle, String>,
     annotation_values: BTreeMap<ObjHandle, BTreeMap<String, AnnVal>>,
+    annotation_instances: BTreeMap<(String, Option<String>, String), ObjHandle>,
     class_object_by_name: BTreeMap<String, ObjHandle>,
     intermediary: Option<Arc<intermediary::Intermediary>>,
     application_index: Option<Arc<PlatformClassIndex>>,
@@ -2330,20 +2331,18 @@ impl ModClassLoader {
         Some(name.to_owned())
     }
 
-    /// Read a field annotation without initializing either declaring class.
-    /// Value pairs in the use site override defaults from the annotation type.
-    pub(crate) fn field_annotation(
-        &mut self,
-        owner: &str,
-        field: &str,
+    fn annotation_pairs(
+        class: &LoadedClass,
+        field: Option<&str>,
         annotation: &str,
-        rt: &mut McRuntime,
-    ) -> Result<JValue, ClassLoadError> {
-        let class = self.declared_class(owner).ok_or_else(|| ClassLoadError::ClassNotFound(owner.into()))?;
-        let data = &class.fields.iter().find(|f| f.name == field)
-            .ok_or_else(|| invalid("unknown reflected field"))?.visible_annotations;
+    ) -> Result<Option<BTreeMap<String, AnnVal>>, ClassLoadError> {
+        let data = match field {
+            Some(field) => &class.fields.iter().find(|f| f.name == field)
+                .ok_or_else(|| invalid("unknown reflected field"))?.visible_annotations,
+            None => &class.visible_annotations,
+        };
         if data.is_empty() {
-            return Ok(JValue::Null);
+            return Ok(None);
         }
         let mut input = Cursor::new(data);
         let cp = &class.const_pool;
@@ -2354,19 +2353,63 @@ impl ModClassLoader {
             for _ in 0..input.u16()? {
                 let name = cp_utf8(cp, input.u16()?)?;
                 let value = parse_element_value(&mut input, cp, 0)
-                    .ok_or_else(|| invalid("malformed field annotation"))?;
+                    .ok_or_else(|| invalid("malformed runtime annotation"))?;
                 pairs.insert(name, value);
             }
             if desc == target {
-                if !self.ensure_class_loaded(annotation) {
-                    return Err(ClassLoadError::ClassNotFound(annotation.to_owned()));
-                }
-                let mut values = self.classes[annotation].annotation_defaults.clone();
+                return Ok(Some(pairs));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read retained metadata without executing either class initializer.
+    /// Only @Inherited class queries search superclasses, never interfaces.
+    pub(crate) fn reflected_annotation(
+        &mut self,
+        owner: &str,
+        field: Option<&str>,
+        annotation: &str,
+        inherited: bool,
+        rt: &mut McRuntime,
+    ) -> Result<JValue, ClassLoadError> {
+        if owner.starts_with('[') || matches!(owner, "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void") {
+            return Ok(JValue::Null);
+        }
+        let mut current = owner.to_owned();
+        let mut visited = BTreeSet::new();
+        loop {
+            if !visited.insert(current.clone()) {
+                return Err(invalid("cyclic annotation superclass chain"));
+            }
+            let key = (current.clone(), field.map(str::to_owned), annotation.to_owned());
+            if let Some(&handle) = self.annotation_instances.get(&key) {
+                return Ok(JValue::Ref(handle));
+            }
+            let class = self.declared_class(&current).ok_or_else(|| ClassLoadError::ClassNotFound(current.clone()))?;
+            let parent = class.super_name.clone();
+            if let Some(pairs) = Self::annotation_pairs(class, field, annotation)? {
+                let ty = self.declared_class(annotation)
+                    .ok_or_else(|| ClassLoadError::ClassNotFound(annotation.to_owned()))?;
+                let mut values = ty.annotation_defaults.clone();
                 values.extend(pairs);
                 let handle = rt.heap.alloc_instance(self.ensure_class_id(annotation), 0);
                 self.annotation_values.insert(handle, values);
+                self.annotation_instances.insert(key, handle);
                 return Ok(JValue::Ref(handle));
             }
+            let Some(parent) = parent else { break };
+            if field.is_some() || !inherited || parent == "java/lang/Object" {
+                break;
+            }
+            if current == owner {
+                let ty = self.declared_class(annotation)
+                    .ok_or_else(|| ClassLoadError::ClassNotFound(annotation.to_owned()))?;
+                if Self::annotation_pairs(ty, None, "java/lang/annotation/Inherited")?.is_none() {
+                    break;
+                }
+            }
+            current = parent;
         }
         Ok(JValue::Null)
     }
@@ -3524,6 +3567,23 @@ impl ModClassLoader {
         self.context_shims.contains_key(&key) || self.shims.contains_key(&key)
     }
 
+    pub(crate) fn restrict_shim_receiver(
+        &mut self,
+        owner: &'static str,
+        methods: &[&'static str],
+        id: ClassId,
+    ) {
+        let entries = self.shim_receivers.entry(owner).or_default();
+        for &name in methods {
+            entries.insert(name, id);
+        }
+    }
+
+    fn accepts_receiver(&self, owner: &str, name: &str, id: Option<ClassId>) -> bool {
+        self.shim_receivers.get(owner).and_then(|methods| methods.get(name))
+            .is_none_or(|expected| Some(*expected) == id)
+    }
+
     fn platform_shim_owner(
         &self,
         owner: &str,
@@ -3537,6 +3597,9 @@ impl ModClassLoader {
             .into_iter()
             .flatten()
         {
+            if !self.accepts_receiver(candidate, name, class_id) {
+                continue;
+            }
             // Only route `java/util/{Iterator,Map,Set}` interface shims to
             // shim-backed objects (`ClassId < FIRST_CUSTOM_CLASS_ID` or classes
             // with shimmed `<init>` like `HashMap`/`HashSet`/`EnumMap`); real
@@ -3593,22 +3656,7 @@ impl ModClassLoader {
         if self.use_platform_range(owner, name) {
             return None;
         }
-        // A full component stores Style in its Java fields. The text adapter
-        // is only for components constructed by the external factories.
-        if matches!(name, "getStyle" | "setStyle" | "withStyle")
-            && matches!(owner, "net/minecraft/network/chat/Component" | "net/minecraft/network/chat/MutableComponent")
-            && args.first().and_then(|v| v.as_ref()).and_then(|h| rt.heap.class_id_of(h))
-                != Some(SHIM_CLASS_COMPONENT)
-        {
-            return None;
-        }
-        // A lifted enum has its own name field. Only external Direction
-        // constants need the binding, for both direct and interface calls.
-        if owner == "net/minecraft/core/Direction"
-            && matches!(name, "getName" | "getSerializedName")
-            && args.first().and_then(|v| v.as_ref()).and_then(|h| rt.heap.class_id_of(h))
-                != Some(SHIM_CLASS_DIRECTION)
-        {
+        if !self.accepts_receiver(owner, name, args.first().and_then(|v| v.as_ref()).and_then(|h| rt.heap.class_id_of(h))) {
             return None;
         }
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
@@ -4189,7 +4237,9 @@ impl ModClassLoader {
         args: &[JValue],
         rt: &mut McRuntime,
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
-        if self.use_platform_range(owner, name) {
+        if self.use_platform_range(owner, name)
+            || !self.accepts_receiver(owner, name, args.first().and_then(|v| v.as_ref()).and_then(|h| rt.heap.class_id_of(h)))
+        {
             return None;
         }
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
@@ -4859,6 +4909,18 @@ impl ModClassLoader {
                     return Ok(Some(value));
                 }
                 return match (value, descriptor) {
+                    (AnnVal::Long(n), "()J") => Ok(Some(JValue::I64(*n))),
+                    (AnnVal::Float(n), "()F") => Ok(Some(JValue::F64(f64::from(*n)))),
+                    (AnnVal::Double(n), "()D") => Ok(Some(JValue::F64(*n))),
+                    (AnnVal::Array(items), "()[Ljava/lang/String;") => {
+                        // Each invocation returns a fresh array, so a caller's
+                        // edits cannot mutate the retained annotation values.
+                        let elements = items.iter().map(|item| match item {
+                            AnnVal::Str(s) => Ok(JValue::Ref(rt.heap.intern_string(s.clone(), None))),
+                            _ => Err(invalid("invalid String[] annotation element")),
+                        }).collect::<Result<Vec<_>, _>>()?;
+                        Ok(Some(JValue::Ref(self.alloc_object_array(rt, &elements))))
+                    }
                     (AnnVal::Str(text), "()Ljava/lang/String;") => Ok(Some(JValue::Ref(rt.heap.alloc_string(text.clone())))),
                     (AnnVal::Int(value), "()Z" | "()B" | "()C" | "()I" | "()S") => Ok(Some(JValue::I32(*value))),
                     _ => Err(invalid(format!("unsupported annotation element {concrete}.{name}{descriptor}"))),
