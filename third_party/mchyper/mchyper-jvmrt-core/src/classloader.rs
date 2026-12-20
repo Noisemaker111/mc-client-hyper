@@ -3180,11 +3180,6 @@ impl ModClassLoader {
         } else {
             let recv_bits = args_bits[cursor];
             cursor += 1;
-            if recv_bits == 0 {
-                return Err(invalid(format!(
-                    "invoke_method null receiver for {owner}.{name}{descriptor}"
-                )));
-            }
             Some(JValue::Ref(ObjHandle(recv_bits as i32)))
         };
         let mut call_args: Vec<JValue> = Vec::with_capacity(param_types.len());
@@ -4683,6 +4678,30 @@ impl ModClassLoader {
         frame_class: Option<&str>,
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
+        let array_clone = owner.starts_with('[')
+            && matches!(kind, InvokeKind::Virtual | InvokeKind::Interface)
+            && name == "clone"
+            && descriptor == "()Ljava/lang/Object;";
+        let null_receiver = match receiver {
+            Some(JValue::Null) => true,
+            Some(JValue::Ref(handle)) => handle.is_null(),
+            _ => false,
+        };
+        if kind != InvokeKind::Static && null_receiver {
+            // A JVM resolves the symbolic call before checking the receiver.
+            // Keep absent providers visible, including when the caller catches Throwable.
+            self.ensure_hierarchy_loaded(owner);
+            let declared = if name == "<init>" {
+                self.find_own_method(owner, name, descriptor).is_some()
+                    || (owner == "java/lang/Object" && descriptor == "()V")
+            } else {
+                self.resolve_virtual(owner, name, descriptor).is_ok()
+            };
+            if array_clone || declared || self.has_exact_shim(owner, name, descriptor) {
+                return Err(self.implicit_exception("java/lang/NullPointerException", rt));
+            }
+            return Err(ClassLoadError::MethodNotFound(format!("{owner}.{name}{descriptor}")));
+        }
         // MethodHandles.lookup is caller-sensitive. Use the actual invoking
         // class instead of the generic reflection fallback's Object mirror.
         if kind == InvokeKind::Static && owner == "java/lang/invoke/MethodHandles"
@@ -4789,12 +4808,7 @@ impl ModClassLoader {
                 _ => {}
             }
         }
-        if owner.starts_with('[')
-            && matches!(kind, InvokeKind::Virtual | InvokeKind::Interface)
-            && name == "clone"
-            && descriptor == "()Ljava/lang/Object;"
-            && let Some(JValue::Ref(handle)) = receiver
-        {
+        if array_clone && let Some(JValue::Ref(handle)) = receiver {
             let cloned = self.clone_array_value(rt, handle)?;
             return Ok(Some(JValue::Ref(cloned)));
         }

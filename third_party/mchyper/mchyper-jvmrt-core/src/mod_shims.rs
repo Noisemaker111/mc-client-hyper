@@ -3764,6 +3764,15 @@ pub struct HostBoundaryProbe {
 }
 
 impl HostBoundaryProbe {
+    /// Install Java's process output streams once for this loader and heap.
+    pub fn bind_standard_streams(
+        &self,
+        loader: &mut ModClassLoader,
+        rt: &mut McRuntime,
+    ) -> Result<(), ClassLoadError> {
+        system_streams::install(loader, rt)
+    }
+
     /// Bind the installed Fabric Loader before mod entrypoints run. Knot's
     /// constructor installs the launcher, and the loader builds both Paths.
     pub fn bind_fabric_profile(
@@ -3781,7 +3790,7 @@ impl HostBoundaryProbe {
         if !loader.ensure_class_loaded("net/fabricmc/loader/impl/FabricLoaderImpl") {
             return Ok(());
         }
-        system_streams::install(loader, rt)?;
+        self.bind_standard_streams(loader, rt)?;
         self.mount_game_directory(loader, game_dir)?;
         let env_field = match side {
             crate::platform_loader::FabricSide::Client => "CLIENT",

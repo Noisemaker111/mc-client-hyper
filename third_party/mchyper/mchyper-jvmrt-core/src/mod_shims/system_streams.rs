@@ -20,6 +20,9 @@ pub(super) fn install(
         loader.ensure_initialized(SYSTEM, rt)?;
     }
     for (name, stderr) in [("out", false), ("err", true)] {
+        if loader.resolve_static_field_shim(SYSTEM, name, STREAM, rt).is_some() {
+            continue;
+        }
         let stream = rt.heap.alloc_instance(SHIM_CLASS_SYSTEM_OUTPUT, 2);
         rt.heap.set_field(stream, STDERR, JValue::I32(i32::from(stderr))).expect("stream field");
         rt.heap.set_field(stream, TROUBLE, JValue::I32(0)).expect("stream field");
