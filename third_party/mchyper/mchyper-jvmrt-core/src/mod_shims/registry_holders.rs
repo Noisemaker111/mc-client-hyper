@@ -313,7 +313,7 @@ pub(super) fn refusal_error(
 
 /// The registered reference for `namespace:path`, or None when Java's
 /// lookup is empty. Errors where the runtime cannot decide.
-fn lookup(
+pub(super) fn lookup(
     rt: &mut McRuntime,
     st: &mut ShimState,
     registry: ObjHandle,
@@ -456,6 +456,26 @@ pub(super) fn register(
     count: &mut usize,
 ) {
     for owner in REGISTRY_OWNERS {
+        reg(
+            loader,
+            state,
+            count,
+            owner,
+            "getResourceKey",
+            "(Ljava/lang/Object;)Ljava/util/Optional;",
+            |state, rt, args| {
+                let registry = recv_handle(args)?;
+                let value = args.get(1).ok_or("missing registry value")?;
+                let mut st = lock(state);
+                let data = st.registries.get(&registry.0).ok_or("unbound registry")?;
+                // Unlike getKey on a DefaultedRegistry, this never substitutes
+                // the default key for a value absent from the identity map.
+                let entry = value.as_ref().and_then(|h| data.by_value.get(&h.0))
+                    .map(|id| (data.id.clone(), parse_location(id)));
+                let key = entry.map(|(owner, (ns, path))| alloc_resource_key(rt, &mut st, owner, ns, path));
+                Ok(Some(alloc_optional(rt, &mut st, key)))
+            },
+        );
         reg_ctx(
             loader,
             state,

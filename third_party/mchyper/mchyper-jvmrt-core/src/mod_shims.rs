@@ -31,6 +31,7 @@ pub(crate) mod reflected_fields;
 mod registry_holders;
 mod registry_set_builder;
 mod service_loader;
+mod sound_events;
 mod string_construction;
 
 #[cfg(test)]
@@ -3182,6 +3183,9 @@ fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'static str) ->
         let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
         data.holders = registry_holders::Holders::builtin(id, false);
     }
+    if id == sound_events::REGISTRY {
+        sound_events::install(rt, st, value.as_ref().unwrap());
+    }
     if id == "minecraft:block" {
         let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
         for (_, _, key, air) in stock_blocks() {
@@ -4561,6 +4565,7 @@ fn register_default_mod_shims_with_state(
     reflected_factory::register(loader, &state, &mut count);
     reflected_fields::register(loader, &state, &mut count);
     registry_holders::register(loader, &state, &mut count);
+    sound_events::register(loader, &state, &mut count);
     registry_set_builder::register(loader, &state, &mut count);
     reg_ctx(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |loader, state, rt, args| {
         let namespace = str_arg(rt, args, 0)?;

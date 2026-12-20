@@ -2,7 +2,7 @@
 import { dirname, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "0f8739aadc4bd3050d1b4ffa101ca46a56a4258d";
+const pin = "09b4a980ca565f4b3c7caa01e53cb6c3fadf1823";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -30,6 +30,7 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/deferred_helpers.rs",
   "mchyper-jvmrt/src/mod_shims/directories.rs",
   "mchyper-jvmrt/src/mod_shims/directories/channels.rs",
+  "mchyper-jvmrt/src/mod_shims/directories/legacy.rs",
   "mchyper-jvmrt/src/mod_shims/directories/tests.rs",
   "mchyper-jvmrt/src/mod_shims/directories/tests/comparison.rs",
   "mchyper-jvmrt/src/mod_shims/field_handles.rs",
@@ -48,9 +49,11 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/registry_holders.rs",
   "mchyper-jvmrt/src/mod_shims/registry_set_builder.rs",
   "mchyper-jvmrt/src/mod_shims/service_loader.rs",
+  "mchyper-jvmrt/src/mod_shims/sound_events.rs",
   "mchyper-jvmrt/src/mod_shims/string_construction.rs",
   "mchyper-jvmrt/src/platform_loader.rs",
   "mchyper-jvmrt/src/registry_keys_1_21_1.tsv",
+  "mchyper-jvmrt/src/sound_fields_1_21_1.tsv",
   "mchyper-server/src/mod_be_ticker/names.rs",
 ];
 const updates = files.map(path => {

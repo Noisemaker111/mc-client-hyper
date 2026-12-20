@@ -1,0 +1,454 @@
+//! Legacy `java.io` creation and streams (`tools/api-demand`-class failures
+//! in the pinned pack), mapped onto the same isolated namespace as the
+//! NIO channels. Windows disposition mappings follow JDK 21.0.13:
+//! `createFileExclusively0` is `CREATE_NEW` (existing file or directory
+//! returns `false`, a missing parent throws `IOException`),
+//! `FileOutputStream.open0` without append is `CREATE_ALWAYS`
+//! (truncate at open, create when missing) and with append is
+//! `OPEN_ALWAYS`; directories and missing parents throw
+//! `FileNotFoundException`. Stream state is keyed by the stream's
+//! `FileDescriptor` handle; `close0` is the point where the descriptor
+//! stops being valid. Nothing here touches the host filesystem.
+use super::*;
+
+const FOS: &str = "java/io/FileOutputStream";
+const FD: &str = "java/io/FileDescriptor";
+const FNF: &str = "java/io/FileNotFoundException";
+const IOE: &str = "java/io/IOException";
+const IOOBE: &str = "java/lang/IndexOutOfBoundsException";
+const SYNC_FAILED: &str = "java/io/SyncFailedException";
+
+pub(super) struct Stream {
+    file: PathBuf,
+    append: bool,
+    open: bool,
+    position: u64,
+}
+
+impl Directories {
+    fn parent_is_directory(&self, path: &Path) -> bool {
+        path.parent()
+            .is_some_and(|parent| self.entries.contains_key(&key(parent)))
+    }
+
+    /// `CREATE_NEW`: Ok(true) created an empty file, Ok(false) when a file
+    /// or directory already occupies the path, Err(IOException) when the
+    /// parent is missing or is a regular file.
+    pub(super) fn create_exclusively(&mut self, path: PathBuf) -> Result<bool, &'static str> {
+        match self.kind(&path) {
+            Kind::File | Kind::Directory => Ok(false),
+            Kind::Missing => {
+                if !self.parent_is_directory(&path) {
+                    return Err(IOE);
+                }
+                self.files.insert(
+                    key(&path),
+                    IsolatedFile {
+                        path,
+                        data: Vec::new(),
+                    },
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    /// `FileOutputStream.open0`: CREATE_ALWAYS when not appending (an
+    /// existing file is truncated at open), OPEN_ALWAYS when appending.
+    /// Err(FileNotFoundException) for a directory or a missing parent.
+    pub(super) fn fos_open(
+        &mut self,
+        fd: ObjHandle,
+        path: PathBuf,
+        append: bool,
+    ) -> Result<(), &'static str> {
+        match self.kind(&path) {
+            Kind::Directory => return Err(FNF),
+            Kind::File => {
+                if !append && let Some(file) = self.files.get_mut(&key(&path)) {
+                    file.data.clear();
+                }
+            }
+            Kind::Missing => {
+                if !self.parent_is_directory(&path) {
+                    return Err(FNF);
+                }
+                self.files.insert(
+                    key(&path),
+                    IsolatedFile {
+                        path: path.clone(),
+                        data: Vec::new(),
+                    },
+                );
+            }
+        }
+        self.streams.insert(
+            fd,
+            Stream {
+                file: key(&path),
+                append,
+                open: true,
+                position: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Writes to a stream. Ok(Err(class)) is the Java exception to throw;
+    /// Err(String) is a bridge failure (no isolated stream for the fd).
+    /// An empty write succeeds even on a closed stream, as in the JDK
+    /// native, which checks bounds and length before the handle.
+    pub(super) fn fos_write(
+        &mut self,
+        fd: ObjHandle,
+        bytes: &[u8],
+    ) -> Result<Result<(), &'static str>, String> {
+        let stream = self
+            .streams
+            .get_mut(&fd)
+            .ok_or_else(|| "FileOutputStream receiver is not an isolated stream".to_owned())?;
+        if bytes.is_empty() {
+            return Ok(Ok(()));
+        }
+        if !stream.open {
+            return Ok(Err(IOE));
+        }
+        let file = self
+            .files
+            .get_mut(&stream.file)
+            .ok_or_else(|| "isolated stream lost its file".to_owned())?;
+        let start = if stream.append {
+            file.data.len() as u64
+        } else {
+            stream.position
+        };
+        let start =
+            usize::try_from(start).map_err(|_| "isolated stream position overflow".to_owned())?;
+        let end = start
+            .checked_add(bytes.len())
+            .filter(|end| *end <= 64 * 1024 * 1024)
+            .ok_or_else(|| "isolated file exceeds 64 MiB".to_owned())?;
+        if file.data.len() < end {
+            file.data
+                .try_reserve_exact(end - file.data.len())
+                .map_err(|_| "isolated file allocation failed".to_owned())?;
+            file.data.resize(end, 0);
+        }
+        file.data[start..end].copy_from_slice(bytes);
+        stream.position = end as u64;
+        Ok(Ok(()))
+    }
+
+    /// Marks the stream closed. Closing twice is allowed; an fd with no
+    /// isolated stream (standard descriptors, fd-wrapped streams) stays a
+    /// visible bridge failure instead of a fabricated success.
+    pub(super) fn fos_close(&mut self, fd: ObjHandle) -> Result<(), String> {
+        let stream = self
+            .streams
+            .get_mut(&fd)
+            .ok_or_else(|| "FileDescriptor is not an isolated stream".to_owned())?;
+        stream.open = false;
+        Ok(())
+    }
+
+    /// Ok(true) runs the sync, Ok(false) reports a closed stream.
+    pub(super) fn fos_sync(&mut self, fd: ObjHandle) -> Result<bool, String> {
+        let stream = self
+            .streams
+            .get(&fd)
+            .ok_or_else(|| "FileDescriptor is not an isolated stream".to_owned())?;
+        Ok(stream.open)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fos_is_open(&mut self, fd: ObjHandle) -> Result<bool, String> {
+        let stream = self
+            .streams
+            .get(&fd)
+            .ok_or_else(|| "FileOutputStream receiver is not an isolated stream".to_owned())?;
+        Ok(stream.open)
+    }
+}
+
+fn fd_of(loader: &ModClassLoader, rt: &McRuntime, fos: ObjHandle) -> Result<ObjHandle, String> {
+    loader
+        .get_instance_field_by_name(fos, "fd", rt)
+        .and_then(|value| value.as_ref())
+        .filter(|handle| !handle.is_null())
+        .ok_or_else(|| "FileOutputStream.fd is missing".to_owned())
+}
+
+fn write_result<T>(
+    loader: &mut ModClassLoader,
+    rt: &mut McRuntime,
+    result: Result<Result<T, &'static str>, String>,
+) -> Result<T, ClassLoadError> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(class)) => Err(exception(loader, rt, class)),
+        Err(reason) => Err(reason.into()),
+    }
+}
+
+fn file_path_of(st: &ShimState, rt: &McRuntime, args: &[JValue]) -> Result<String, String> {
+    let slot = st
+        .directories
+        .file_path_slot
+        .ok_or_else(|| "uninitialized File.path slot".to_owned())?;
+    let file = recv_handle(&args[1..])?;
+    rt.heap
+        .get_field(file, slot)
+        .ok()
+        .and_then(|value| heap_string(rt, value))
+        .ok_or_else(|| "invalid File.path".to_owned())
+}
+
+pub(super) fn register(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    count: &mut usize,
+) {
+    reg_ctx(
+        loader,
+        state,
+        count,
+        WINDOWS,
+        "createFileExclusively0",
+        "(Ljava/lang/String;)Z",
+        |loader, state, rt, args| {
+            let raw = str_arg(rt, args, 1)?;
+            let mut st = lock(state);
+            let path = st.directories.resolve(loader, &raw)?;
+            let created = st
+                .directories
+                .create_exclusively(path)
+                .map_err(|class| exception(loader, rt, class))?;
+            Ok(Some(JValue::I32(i32::from(created))))
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        WINDOWS,
+        "getLength0",
+        "(Ljava/io/File;)J",
+        |loader, state, rt, args| {
+            let mut st = lock(state);
+            let value = file_path_of(&st, rt, args)?;
+            if value.is_empty() {
+                return Ok(Some(JValue::I64(0)));
+            }
+            let path = st.directories.resolve(loader, &value)?;
+            let size = st.directories.size_of(&path).unwrap_or(0);
+            Ok(Some(JValue::I64(size as i64)))
+        },
+    );
+    // The open native must publish the append flag and a valid handle on
+    // the FileDescriptor before the namespace changes, because the
+    // constructor's later steps (and FileOutputStream.write) read them
+    // back through the Java accessors. Validate the slots first.
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FOS,
+        "open0",
+        "(Ljava/lang/String;Z)V",
+        |loader, state, rt, args| {
+            let fos = recv_handle(args)?;
+            let fd = fd_of(loader, rt, fos)?;
+            let raw = str_arg(rt, args, 1)?;
+            let append = truthy(
+                *args
+                    .get(2)
+                    .ok_or_else(|| "missing append flag".to_owned())?,
+            );
+            if loader.field_slot_by_name(FD, "handle").is_none()
+                || loader.field_slot_by_name(FD, "append").is_none()
+            {
+                return Err(
+                    "missing FileDescriptor handle/append slots for isolated stream"
+                        .to_owned()
+                        .into(),
+                );
+            }
+            let id = {
+                let mut st = lock(state);
+                let path = st.directories.resolve(loader, &raw)?;
+                st.directories
+                    .fos_open(fd, path, append)
+                    .map_err(|class| exception(loader, rt, class))?;
+                st.directories.stream_ids += 1;
+                st.directories.stream_ids
+            };
+            if !loader.set_instance_field_by_name(fd, "handle", JValue::I64(id as i64), rt)
+                || !loader.set_instance_field_by_name(
+                    fd,
+                    "append",
+                    JValue::I32(i32::from(append)),
+                    rt,
+                )
+            {
+                return Err("could not publish isolated stream handle".to_owned().into());
+            }
+            Ok(None)
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FOS,
+        "write",
+        "(IZ)V",
+        |loader, state, rt, args| {
+            let fos = recv_handle(args)?;
+            let fd = fd_of(loader, rt, fos)?;
+            let byte = i32_arg(args, 1)? as u8;
+            let result = lock(state).directories.fos_write(fd, &[byte]);
+            write_result(loader, rt, result)?;
+            Ok(None)
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FOS,
+        "writeBytes",
+        "([BIIZ)V",
+        |loader, state, rt, args| {
+            let fos = recv_handle(args)?;
+            let fd = fd_of(loader, rt, fos)?;
+            // The JDK native checks null and bounds before the handle, so
+            // an out-of-range write on a closed stream is IndexOutOfBounds
+            // and a zero-length write on one is a no-op.
+            if args.get(1).copied().is_none_or(is_null_value) {
+                return Err(exception(loader, rt, "java/lang/NullPointerException"));
+            }
+            let array = recv_handle(&args[1..])?;
+            let off = i32_arg(args, 2)?;
+            let len = i32_arg(args, 3)?;
+            let total = array_len_of(rt, array)
+                .ok_or_else(|| "writeBytes argument is not an array".to_owned())?;
+            let bad = off < 0
+                || len < 0
+                || (off as usize) > total
+                || (len as usize) > total - (off as usize);
+            if bad {
+                return Err(exception(loader, rt, IOOBE));
+            }
+            let mut bytes = Vec::with_capacity(len as usize);
+            for index in off as usize..off as usize + len as usize {
+                let byte = array_elem_of(rt, array, index)
+                    .and_then(|value| value.as_i32())
+                    .ok_or_else(|| "writeBytes element outside its array".to_owned())?;
+                bytes.push(byte as u8);
+            }
+            let result = lock(state).directories.fos_write(fd, &bytes);
+            write_result(loader, rt, result)?;
+            Ok(None)
+        },
+    );
+    for (owner, name, desc) in [(FOS, "initIDs", "()V"), (FD, "initIDs", "()V")] {
+        reg(loader, state, count, owner, name, desc, |_, _, _| Ok(None));
+    }
+    reg(
+        loader,
+        state,
+        count,
+        FD,
+        "getHandle",
+        "(I)J",
+        |_, _, args| {
+            i32_arg(args, 0)?;
+            // Standard descriptors carry no isolated handle; the fd int
+            // field installed by the constructor keeps valid() true.
+            Ok(Some(JValue::I64(-1)))
+        },
+    );
+    reg(
+        loader,
+        state,
+        count,
+        FD,
+        "getAppend",
+        "(I)Z",
+        |_, _, args| {
+            i32_arg(args, 0)?;
+            Ok(Some(JValue::I32(0)))
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FD,
+        "close0",
+        "()V",
+        |loader, state, rt, args| {
+            let fd = recv_handle(args)?;
+            lock(state).directories.fos_close(fd)?;
+            if !loader.set_instance_field_by_name(fd, "handle", JValue::I64(-1), rt) {
+                return Err("could not invalidate closed stream handle"
+                    .to_owned()
+                    .into());
+            }
+            Ok(None)
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        FD,
+        "sync0",
+        "()V",
+        |loader, state, rt, args| {
+            let fd = recv_handle(args)?;
+            let open = lock(state).directories.fos_sync(fd)?;
+            if !open {
+                return Err(exception(loader, rt, SYNC_FAILED));
+            }
+            Ok(None)
+        },
+    );
+    // Phantom cleanup never runs in the interpreter and isolated files
+    // persist in the namespace, so registering one is unobservable; the
+    // explicit close above owns the validity transition.
+    reg(
+        loader,
+        state,
+        count,
+        "java/io/FileCleanable",
+        "register",
+        "(Ljava/io/FileDescriptor;)V",
+        |_, _, _| Ok(None),
+    );
+    // FileOutputStream.<clinit> stores this accessor and write() reads the
+    // append flag through it; serve the JDK's own field accessors.
+    reg_ctx(
+        loader,
+        state,
+        count,
+        "jdk/internal/access/SharedSecrets",
+        "getJavaIOFileDescriptorAccess",
+        "()Ljdk/internal/access/JavaIOFileDescriptorAccess;",
+        |loader, state, rt, _| {
+            let mut st = lock(state);
+            if let Some(handle) = st.directories.fd_access {
+                return Ok(Some(JValue::Ref(handle)));
+            }
+            let handle = loader
+                .new_instance("java/io/FileDescriptor$1", rt)
+                .map_err(|err| {
+                    ClassLoadError::NativeBridgeError(format!(
+                        "isolated streams need the indexed JDK: {err}"
+                    ))
+                })?;
+            st.directories.fd_access = Some(handle);
+            Ok(Some(JValue::Ref(handle)))
+        },
+    );
+}

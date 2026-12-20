@@ -4,7 +4,122 @@ use super::*;
 use crate::platform_loader::PlatformClassIndex;
 use std::{env, fs, process::Command};
 
-const SOURCES: [&str; 2] = ["ChannelCalls", "PinnedCalls"];
+const SOURCES: [&str; 3] = ["ChannelCalls", "PinnedCalls", "LegacyFileCalls"];
+
+// Legacy java.io creation and streams keep their callers here rather than
+// in MMT: the expected strings are the pinned JDK 21.0.13 Windows results
+// asserted below, and the same source runs against the isolated namespace.
+const LEGACY_SOURCE: &str = r##"
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+
+public class LegacyFileCalls {
+    static String name(Throwable t) {
+        return t.getClass().getSimpleName();
+    }
+
+    public static String legacyCreated(String root) throws IOException {
+        Path dir = Path.of(root, "config");
+        StringBuilder out = new StringBuilder();
+        File f = dir.resolve("legacy-created.txt").toFile();
+        out.append(f.createNewFile()).append(f.exists()).append(f.isFile()).append(f.length()).append(',');
+        out.append(f.createNewFile()).append(',');
+        try { out.append(dir.resolve("none").resolve("child.txt").toFile().createNewFile()); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { out.append(new File(f, "child.txt").createNewFile()); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',').append(dir.toFile().createNewFile()).append(',');
+        out.append(f.length()).append(Files.size(f.toPath())).append(f.isDirectory());
+        out.append(dir.resolve("missing.txt").toFile().length());
+        return out.toString();
+    }
+
+    public static String legacyStream(String root) throws IOException {
+        Path p = Path.of(root, "config", "legacy-out.txt");
+        StringBuilder out = new StringBuilder();
+        try (FileOutputStream fos = new FileOutputStream(p.toFile())) {
+            fos.write('X');
+            fos.write(new byte[] {65, 66, 67, 68}, 1, 2);
+            out.append(Files.size(p));
+        }
+        out.append(',').append(Files.readString(p)).append(',');
+        try (FileOutputStream fos = new FileOutputStream(p.toFile(), true)) {
+            fos.write("YZ".getBytes(StandardCharsets.UTF_8));
+        }
+        out.append(Files.readString(p)).append(',');
+        try (FileOutputStream fos = new FileOutputStream(p.toString())) {
+            fos.write('q');
+        }
+        out.append(Files.readString(p));
+        new FileOutputStream(p.toFile()).close();
+        out.append(',').append(Files.size(p));
+        try (FileWriter w = new FileWriter(p.toFile(), true)) { w.write("W1"); }
+        try (OutputStreamWriter w = new OutputStreamWriter(
+                new FileOutputStream(p.toFile(), true), StandardCharsets.UTF_8)) { w.write("W2"); }
+        out.append(',').append(Files.readString(p));
+        return out.toString();
+    }
+
+    public static String legacyErrors(String root) throws IOException {
+        Path dir = Path.of(root, "config");
+        StringBuilder out = new StringBuilder();
+        try { new FileOutputStream(dir.resolve("none").resolve("x.txt").toFile()); out.append("opened"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { new FileOutputStream(dir.resolve("none").resolve("x.txt").toFile(), true); out.append("opened"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { new FileOutputStream(dir.toFile()); out.append("opened"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { new FileOutputStream(dir.toFile(), true); out.append("opened"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        Path p = dir.resolve("legacy-err.txt");
+        Files.writeString(p, "abc");
+        FileOutputStream fos = new FileOutputStream(p.toFile(), true);
+        out.append(fos.getFD().valid());
+        fos.write('d');
+        fos.close();
+        fos.close();
+        out.append(fos.getFD().valid());
+        try { fos.write('?'); out.append("wrote"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { fos.write(new byte[0]); out.append("emptyOk"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',');
+        try { fos.write(new byte[] {1}, 0, 5); out.append("wrote"); }
+        catch (IndexOutOfBoundsException e) { out.append(name(e)); }
+        out.append(',');
+        try { fos.write((byte[]) null, 0, 0); out.append("wrote"); }
+        catch (NullPointerException e) { out.append(name(e)); }
+        out.append(',');
+        try { fos.getFD().sync(); out.append("synced"); }
+        catch (IOException e) { out.append(name(e)); }
+        out.append(',').append(Files.readString(p)).append(',');
+        FileOutputStream fos2 = new FileOutputStream(p.toFile(), true);
+        try { fos2.getFD().sync(); out.append("synced"); }
+        catch (IOException e) { out.append(name(e)); }
+        fos2.close();
+        return out.toString();
+    }
+
+    public static void main(String[] args) {
+        for (String method : new String[] {"legacyCreated", "legacyStream", "legacyErrors"}) {
+            String result;
+            try {
+                result = (String) LegacyFileCalls.class.getMethod(method, String.class).invoke(null, args[0]);
+            } catch (ReflectiveOperationException e) {
+                result = "!" + name(e.getCause() == null ? e : e.getCause());
+            }
+            System.out.println(method + "\t" + result.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n"));
+        }
+    }
+}
+"##;
 
 fn escape(text: &str) -> String {
     text.replace('\\', "\\\\")
@@ -64,7 +179,12 @@ fn isolated_channels_match_selected_jdk_and_pinned_callers() {
         cmd
     };
     for class in SOURCES {
-        fs::write(dir.join(format!("{class}.java")), oracle_source(class)).unwrap();
+        let source = if class == "LegacyFileCalls" {
+            LEGACY_SOURCE.to_owned()
+        } else {
+            oracle_source(class)
+        };
+        fs::write(dir.join(format!("{class}.java")), source).unwrap();
     }
     let compiled = tool("javac")
         .args(["-proc:none", "-cp"])
@@ -104,6 +224,15 @@ fn isolated_channels_match_selected_jdk_and_pinned_callers() {
     );
     assert!(stock("terrablender").contains("|WritingException<AccessDeniedException|"));
     assert!(stock("yungs").ends_with("|NoSuchFileException"));
+    assert_eq!(
+        stock("legacyCreated"),
+        "truetruetrue0,false,IOException,IOException,false,00false0"
+    );
+    assert_eq!(stock("legacyStream"), "3,XBC,XBCYZ,q,0,W1W2");
+    assert_eq!(
+        stock("legacyErrors"),
+        "FileNotFoundException,FileNotFoundException,FileNotFoundException,FileNotFoundException,truefalseIOException,emptyOk,IndexOutOfBoundsException,NullPointerException,SyncFailedException,abcd,synced"
+    );
     let classes: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -156,6 +285,9 @@ fn isolated_channels_match_selected_jdk_and_pinned_callers() {
         "yungs.json",
         "written.toml",
         "seek.bin",
+        "legacy-created.txt",
+        "legacy-out.txt",
+        "legacy-err.txt",
     ] {
         assert!(
             st.directories

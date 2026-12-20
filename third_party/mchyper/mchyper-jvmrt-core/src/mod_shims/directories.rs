@@ -15,6 +15,7 @@ const MISSING: &str = "java/nio/file/NoSuchFileException";
 const OPEN_OPTION: &str = "java/nio/file/StandardOpenOption";
 
 mod channels;
+mod legacy;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,10 @@ pub(super) struct Directories {
     channels: HashMap<ObjHandle, channels::Channel>,
     /// Attribute snapshots of regular files and the size they reported.
     file_attributes: HashMap<ObjHandle, u64>,
+    /// Legacy `FileOutputStream` sessions keyed by `FileDescriptor` handle.
+    streams: HashMap<ObjHandle, legacy::Stream>,
+    stream_ids: u64,
+    fd_access: Option<ObjHandle>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -391,6 +396,7 @@ pub(super) fn register(
         },
     );
     channels::register(loader, state, count);
+    legacy::register(loader, state, count);
 }
 
 /// The reported size of a regular file snapshot, or `None` for a directory.

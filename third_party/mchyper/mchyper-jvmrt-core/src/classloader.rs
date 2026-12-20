@@ -640,6 +640,8 @@ pub const SHIM_CLASS_CONSTANT_POOL: ClassId = ClassId(1044);
 pub const SHIM_CLASS_MOD_CONTEXT: ClassId = ClassId(1045);
 /// Bridge for java/lang/invoke/VarHandle.
 pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
+/// SoundEvent location and optional fixed range.
+pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -2264,6 +2266,7 @@ impl ModClassLoader {
             SHIM_CLASS_CONSTANT_POOL => "jdk/internal/reflect/ConstantPool",
             SHIM_CLASS_MOD_CONTEXT => "net/neoforged/fml/ModLoadingContext",
             SHIM_CLASS_FIELD_HANDLE => "java/lang/invoke/VarHandle",
+            SHIM_CLASS_SOUND_EVENT => "net/minecraft/sounds/SoundEvent",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
@@ -3686,6 +3689,60 @@ impl ModClassLoader {
         None
     }
 
+    /// A symbolic superclass can inherit the implementation of super.m()
+    /// from an interface. Search from that owner, never from the receiver:
+    /// the receiver often overrides m() with the very call being resolved.
+    fn inherited_special_method(
+        &mut self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        rt: &mut McRuntime,
+    ) -> Result<Option<(String, MethodCode)>, ClassLoadError> {
+        if name.starts_with('<') {
+            return Ok(None);
+        }
+        self.ensure_hierarchy_loaded(owner);
+        if let Some(method) = self.find_method(owner, name, descriptor) {
+            return Ok(Some(method));
+        }
+        let mut pending: Vec<_> = self.chain_top_down(owner).iter()
+            .flat_map(|class| self.classes[class].interfaces.iter().cloned())
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut declarations = Vec::new();
+        while let Some(interface) = pending.pop() {
+            if !seen.insert(interface.clone()) {
+                continue;
+            }
+            let Some(class) = self.classes.get(&interface) else { continue };
+            pending.extend(class.interfaces.iter().cloned());
+            if let Some((declaring, method)) = self.find_own_method(&interface, name, descriptor)
+                && method.is_public && !method.is_static
+            {
+                declarations.push((declaring, method));
+            }
+        }
+        // An abstract redeclaration also suppresses a parent default. Two
+        // unrelated surviving implementations cannot be resolved by order.
+        let mut selected = None;
+        for (declaring, method) in &declarations {
+            if method.code.is_empty() || declarations.iter().any(|(other, _)| {
+                other != declaring && self.is_assignable_from(declaring, other)
+            }) {
+                continue;
+            }
+            if selected.is_some() {
+                return Err(self.implicit_exception("java/lang/IncompatibleClassChangeError", rt));
+            }
+            selected = Some((declaring.clone(), method.clone()));
+        }
+        if selected.is_none() && !declarations.is_empty() {
+            return Err(self.implicit_exception("java/lang/AbstractMethodError", rt));
+        }
+        Ok(selected)
+    }
+
     /// Finds a concrete (non-abstract) default method across `start_class`,
     /// its superclasses, and all transitively implemented interfaces.
     fn find_interface_default_method(
@@ -3971,6 +4028,7 @@ impl ModClassLoader {
             SHIM_CLASS_CONSTANT_POOL => &["jdk/internal/reflect/ConstantPool"],
             SHIM_CLASS_MOD_CONTEXT => &["net/neoforged/fml/ModLoadingContext"],
             SHIM_CLASS_FIELD_HANDLE => &["java/lang/invoke/VarHandle"],
+            SHIM_CLASS_SOUND_EVENT => &["net/minecraft/sounds/SoundEvent"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[
@@ -4617,7 +4675,11 @@ impl ModClassLoader {
                 {
                     return result;
                 }
-                if let Some((defining, method)) = self.find_method(owner, name, descriptor) {
+                let target = match self.find_method(owner, name, descriptor) {
+                    Some(target) => Some(target),
+                    None => self.inherited_special_method(owner, name, descriptor, rt)?,
+                };
+                if let Some((defining, method)) = target {
                     if defining != owner
                         && self.platform_loaded.contains(&defining)
                         && let Some(result) =

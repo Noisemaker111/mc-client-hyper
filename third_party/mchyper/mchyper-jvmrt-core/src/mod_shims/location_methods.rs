@@ -98,7 +98,49 @@ pub(super) fn register(
             Ok(Some(alloc_location(rt, &mut lock(state), ns, path)))
         },
     );
-    for name in ["withPrefix", "withSuffix"] {
+    reg_ctx(
+        loader,
+        state,
+        count,
+        OWNER,
+        "isValidPath",
+        "(Ljava/lang/String;)Z",
+        |loader, _, rt, args| {
+            let path = required_string(loader, rt, args, 0)?;
+            Ok(Some(JValue::I32(i32::from(valid_location("", &path)))))
+        },
+    );
+    reg_ctx(
+        loader,
+        state,
+        count,
+        OWNER,
+        "withPath",
+        "(Ljava/util/function/UnaryOperator;)Lnet/minecraft/resources/ResourceLocation;",
+        |loader, state, rt, args| {
+            let receiver = recv_handle(args)?;
+            let operator = args
+                .get(1)
+                .copied()
+                .ok_or("missing path operator".to_owned())?;
+            if is_null_value(operator) {
+                return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+            }
+            let path = lock(state)
+                .locations
+                .get(&receiver.0)
+                .ok_or("withPath on non-ResourceLocation".to_owned())?
+                .1
+                .clone();
+            let input = JValue::Ref(rt.heap.alloc_string(path));
+            let result = invoke_function(loader, rt, operator, input)?;
+            if !is_null_value(result) && heap_string(rt, result).is_none() {
+                return Err(loader.implicit_exception("java/lang/ClassCastException", rt));
+            }
+            loader.invoke_virtual(receiver, "withPath", ONE_STRING, &[result], rt)
+        },
+    );
+    for name in ["withPrefix", "withSuffix", "withPath"] {
         reg_ctx(
             loader,
             state,
@@ -114,12 +156,16 @@ pub(super) fn register(
                     .cloned()
                     .ok_or_else(|| format!("{name} on non-ResourceLocation"))?;
                 // Java string concatenation renders an explicit null as "null".
-                let affix = if args.get(1).copied().is_some_and(is_null_value) {
+                let affix = if name == "withPath" {
+                    required_string(loader, rt, args, 1)?
+                } else if args.get(1).copied().is_some_and(is_null_value) {
                     "null".to_owned()
                 } else {
                     str_arg(rt, args, 1)?
                 };
-                let path = if name == "withPrefix" {
+                let path = if name == "withPath" {
+                    affix
+                } else if name == "withPrefix" {
                     format!("{affix}{path}")
                 } else {
                     format!("{path}{affix}")

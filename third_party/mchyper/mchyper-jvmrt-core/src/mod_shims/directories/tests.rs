@@ -322,3 +322,102 @@ fn channel_provider_reports_failures_before_creating_anything() {
         channels::DENIED,
     );
 }
+
+const FNF: &str = "java/io/FileNotFoundException";
+const IOE: &str = "java/io/IOException";
+
+// Expected values are the JDK 21.0.13 Windows results recorded by the
+// comparison harness (see tests/comparison.rs LegacyFileCalls).
+#[test]
+fn legacy_create_exclusively_matches_windows_dispositions() {
+    let (loader, ..) = mounted();
+    let mut dirs = Directories::default();
+    let file = dirs.resolve(&loader, "config/created.txt").unwrap();
+    assert_eq!(dirs.create_exclusively(file.clone()), Ok(true));
+    assert_eq!(dirs.kind(&file), Kind::File);
+    assert_eq!(dirs.size_of(&file), Some(0));
+    // Duplicate creation and a directory path both report false.
+    assert_eq!(dirs.create_exclusively(file.clone()), Ok(false));
+    let config = dirs.resolve(&loader, "config").unwrap();
+    assert_eq!(dirs.create_exclusively(config), Ok(false));
+    // Missing parent and a regular file as parent throw IOException
+    // and create nothing.
+    let nested = dirs.resolve(&loader, "config/none/child.txt").unwrap();
+    assert_eq!(dirs.create_exclusively(nested), Err(IOE));
+    let under_file = dirs
+        .resolve(&loader, "config/created.txt/child.txt")
+        .unwrap();
+    assert_eq!(dirs.create_exclusively(under_file.clone()), Err(IOE));
+    assert_eq!(dirs.kind(&under_file), Kind::Missing);
+}
+
+#[test]
+fn legacy_streams_truncate_append_write_close_and_reopen() {
+    let (loader, mut rt, ..) = mounted();
+    let mut dirs = Directories::default();
+    let fd = |rt: &mut McRuntime| rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+    let path = dirs.resolve(&loader, "config/out.txt").unwrap();
+    let data = |dirs: &Directories| dirs.files.get(&key(&path)).map(|file| file.data.clone());
+    // CREATE_ALWAYS on a missing file, sequential writes, int masking is
+    // the shim's job; here whole bytes land in order.
+    let first = fd(&mut rt);
+    dirs.fos_open(first, path.clone(), false).unwrap();
+    assert_eq!(dirs.fos_write(first, b"XBC"), Ok(Ok(())));
+    assert_eq!(dirs.fos_is_open(first), Ok(true));
+    assert_eq!(dirs.fos_sync(first), Ok(true));
+    dirs.fos_close(first).unwrap();
+    dirs.fos_close(first).unwrap();
+    assert_eq!(dirs.fos_is_open(first), Ok(false));
+    assert_eq!(dirs.fos_sync(first), Ok(false));
+    assert_eq!(data(&dirs), Some(b"XBC".to_vec()));
+    // Writes after close throw IOException, except the empty write the
+    // JDK native accepts before checking the handle.
+    assert_eq!(dirs.fos_write(first, b"?"), Ok(Err(IOE)));
+    assert_eq!(dirs.fos_write(first, &[]), Ok(Ok(())));
+    assert_eq!(data(&dirs), Some(b"XBC".to_vec()));
+    // Reopen without append truncates at open; append preserves and
+    // always lands at the end, through an independent stream position.
+    let second = fd(&mut rt);
+    dirs.fos_open(second, path.clone(), false).unwrap();
+    assert_eq!(dirs.size_of(&path), Some(0));
+    dirs.fos_write(second, b"ab").unwrap().unwrap();
+    let appender = fd(&mut rt);
+    dirs.fos_open(appender, path.clone(), true).unwrap();
+    dirs.fos_write(appender, b"c").unwrap().unwrap();
+    dirs.fos_write(second, b"Z").unwrap().unwrap();
+    assert_eq!(data(&dirs), Some(b"abZ".to_vec()));
+    // An untracked descriptor stays a visible bridge failure.
+    let foreign = fd(&mut rt);
+    assert!(dirs.fos_write(foreign, &[1]).is_err());
+    assert!(dirs.fos_close(foreign).is_err());
+    assert!(dirs.fos_sync(foreign).is_err());
+}
+
+#[test]
+fn legacy_streams_reject_directories_missing_parents_and_escapes() {
+    let (loader, mut rt, ..) = mounted();
+    let mut dirs = Directories::default();
+    let fd = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+    let config = dirs.resolve(&loader, "config").unwrap();
+    assert_eq!(dirs.fos_open(fd, config.clone(), false), Err(FNF));
+    assert_eq!(dirs.fos_open(fd, config, true), Err(FNF));
+    let nested = dirs.resolve(&loader, "config/none/x.txt").unwrap();
+    assert_eq!(dirs.fos_open(fd, nested.clone(), false), Err(FNF));
+    assert_eq!(dirs.fos_open(fd, nested.clone(), true), Err(FNF));
+    assert_eq!(dirs.kind(&nested), Kind::Missing);
+    // A regular file blocks children below it.
+    let file = dirs.resolve(&loader, "config/blocker.txt").unwrap();
+    dirs.create_exclusively(file.clone()).unwrap();
+    let under = dirs.resolve(&loader, "config/blocker.txt/x.txt").unwrap();
+    assert_eq!(dirs.fos_open(fd, under, false), Err(FNF));
+    // Traversal, parent escapes and foreign absolute paths never resolve
+    // into the namespace, so no stream can be opened on them.
+    assert!(dirs.resolve(&loader, "../escape.txt").is_err());
+    assert!(dirs.resolve(&loader, "config/../../escape.txt").is_err());
+    let foreign = if cfg!(windows) {
+        r"C:\elsewhere\x.txt"
+    } else {
+        "/elsewhere/x.txt"
+    };
+    assert!(dirs.resolve(&loader, foreign).is_err());
+}
