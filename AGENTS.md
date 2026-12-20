@@ -1,6 +1,8 @@
 # MC Hyper client for Horizon
 
-Run existing Java Edition mods inside Horizon while preserving the player's launcher and pack. Verify that a registered block looks right in the hand and world, changes the server's state and survives reconnect. See [the fork guide](docs/MC_CLIENT_HYPER.md).
+Run existing Java Edition mods inside Horizon while preserving the player's launcher and pack. **North Star:** any mod, any modpack, and any version (`1.7.10`–`26.x`) across Forge, NeoForge, Fabric, Quilt, and Paper — tracked in the unified cross-version scoreboard at `../mc-hyper/scoreboard.md`. Verify that a registered block looks right in the hand and world, changes the server's state and survives reconnect. See [the fork guide](docs/MC_CLIENT_HYPER.md).
+
+**Operating model:** Jon sets product direction (non-technical partner). Agents own implementation, proof, keeping the shared scoreboard truthful, and pushing verified trunk commits so new chats never start behind.
 
 ## Work on the client
 
