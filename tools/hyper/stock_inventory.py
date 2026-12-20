@@ -2,10 +2,12 @@
 import re
 
 
-def check_inventory(line, expected, *, slot_zero=None):
+def check_inventory(line, expected, *, slot_zero=None, player="HorizonProbe"):
     # Only accept the simple stacks supplied by the fixtures. A nested tag
     # must never satisfy a check on the enclosing stack.
-    payload = line.partition("HorizonProbe has the following entity data: ")[2].strip()
+    header = rf"^(?:\[[^\]\n]+\] )*(?:\[[^\]\n]+\]: )?{re.escape(player)} has the following entity data: "
+    match = re.match(header, line)
+    payload = line[match.end():].strip() if match else ""
     if not re.fullmatch(r"\[\s*\{[^{}]+\}(?:\s*,\s*\{[^{}]+\})*\s*\]", payload):
         raise RuntimeError("Missing or unsupported stock inventory: " + line)
     slots = {}

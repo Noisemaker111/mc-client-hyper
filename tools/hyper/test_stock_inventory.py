@@ -20,3 +20,12 @@ class StockInventory(unittest.TestCase):
         check_inventory(self.prefix + row, {"probe:switch": 1}, slot_zero=("probe:switch", 1))
         with self.assertRaises(RuntimeError):
             check_inventory(self.prefix + row.replace("0b", "1b"), {"probe:switch": 1}, slot_zero=("probe:switch", 1))
+
+    def test_inventory_belongs_to_the_requested_player(self):
+        line = self.prefix.replace("HorizonProbe", "HorizonObserver") + '[{count: 2, Slot: 0b, id: "minecraft:torch"}]'
+        check_inventory(line, {"minecraft:torch": 2}, player="HorizonObserver")
+        with self.assertRaises(RuntimeError):
+            check_inventory(line, {"minecraft:torch": 2})
+        with self.assertRaises(RuntimeError):
+            check_inventory(line.replace("HorizonObserver", "OtherHorizonObserver"),
+                            {"minecraft:torch": 2}, player="HorizonObserver")

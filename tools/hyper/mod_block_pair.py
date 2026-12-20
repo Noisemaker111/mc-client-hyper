@@ -18,6 +18,10 @@ Modes (in order):
                   stock stdin only confirm exact block state, parsed block
                   entity NBT, and stock inventory via stock_inventory.
 
+  With HYPER_SECOND_PLAYER=1, keep a second Horizon desktop connected in all
+  three phases. It observes placement and carries a distinct inventory across
+  recovery.
+
 Stock-only smoke (no Rust, no desktop client): --smoke-stock
   Copies smoke_world into a disposable stock Fabric instance using pinned JDK
   21, verifies exact block state and parsed block entity NBT via stdin only.
@@ -857,11 +861,11 @@ def stock_confirm_block_entity(server: Server, pos: list[int], manifest: dict[st
     return nbt
 
 
-def stock_confirm_inventory(server: Server, expected: dict[str, int]) -> str:
-    marker = "HorizonProbe has the following entity data: "
+def stock_confirm_inventory(server: Server, expected: dict[str, int], player: str = "HorizonProbe") -> str:
+    marker = f"{player} has the following entity data: "
     end_tok = make_nonce("MOD_INV_END")
     since = server.mark()
-    server.command("data get entity HorizonProbe Inventory")
+    server.command(f"data get entity {player} Inventory")
     server.command(f"say {end_tok}")
     server.wait_for_predicate(
         lambda line: line.rstrip().endswith(f"[Server] {end_tok}"),
@@ -872,9 +876,9 @@ def stock_confirm_inventory(server: Server, expected: dict[str, int]) -> str:
     lines = server.lines_since(since)
     inv_lines = [line.strip() for line in lines if marker in line]
     if not inv_lines:
-        raise RuntimeError(f"Stock Fabric returned no HorizonProbe inventory data; lines={lines!r}")
+        raise RuntimeError(f"Stock Fabric returned no {player} inventory data; lines={lines!r}")
     line = inv_lines[-1]
-    check_inventory(line, expected)
+    check_inventory(line, expected, player=player)
     print("STOCK_INVENTORY_OK=" + json.dumps(expected, sort_keys=True), flush=True)
     return line
 
@@ -1023,6 +1027,7 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
     baseline_world = Path(manifest["baseline_world"])
     pack_dir = Path(pack)
     java = check_java_version(manifest.get("java", "java"), int(manifest.get("expected_java_major", 21)))
+    java_home = str(Path(shutil.which(java) or java).resolve().parent.parent)
     pos = [int(v) for v in manifest["pos"]]
     support_pos = [int(v) for v in manifest.get("support_pos", [pos[0], pos[1] - 1, pos[2]])]
     item_id = str(manifest.get("item_id", manifest["block_id"]))
@@ -1035,6 +1040,8 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
             f"expected_after_place_count={after_place_count}"
         )
     gpu = os.environ.get("HYPER_GPU_PROOF") == "1"
+    two_players = os.environ.get("HYPER_SECOND_PLAYER") == "1"
+    observer_name = "HorizonObserver"
 
     ensure_disjoint(work, {
         "mods_dir": source_mods,
@@ -1075,6 +1082,9 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
     (original / "eula.txt").write_text("eula=true\n", encoding="utf-8")
     (work / "player").mkdir(parents=True, exist_ok=True)
     (work / "player" / "options.txt").write_text("onboardAccessibility:false\nrenderDistance:4\n", encoding="utf-8")
+    if two_players:
+        (work / "observer").mkdir()
+        shutil.copyfile(work / "player" / "options.txt", work / "observer" / "options.txt")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -1094,6 +1104,8 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
     give_cmd = resolve_give_command(manifest, item_id, give_count)
     saved_pos: list[float] | None = None
     expected_saved_items: dict[str, int] | None = None
+    observer_saved_pos: list[float] | None = None
+    observer_saved_items: dict[str, int] | None = None
     modes = ["place", "rejoin", "stock_reopen"]
 
     try:
@@ -1119,7 +1131,7 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
                 if mode == "place":
                     command.append("--save-world")
                 cwd = world
-                env = dict(os.environ, MCHYPER_TRACE_WIRE="1")
+                env = dict(os.environ, MCHYPER_TRACE_WIRE="1", JAVA_HOME=java_home)
 
             proc = subprocess.Popen(
                 command,
@@ -1131,51 +1143,62 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
                 env=env,
             )
             server = Server(proc, server_log, allow_stdin=stock)
-            client: subprocess.Popen[bytes] | None = None
+            clients: list[tuple[Path, subprocess.Popen[bytes]]] = []
 
             def q(*args: str) -> dict[str, Any]:
                 return query(ctl, control, *args)
 
-            def wait_client(seconds: int = 120) -> None:
-                end = time.monotonic() + seconds
-                while time.monotonic() < end:
-                    if control.exists():
-                        return
-                    if client and client.poll() is not None:
-                        raise RuntimeError(f"client exited {client.returncode}")
-                    if server.proc.poll() is not None:
-                        raise RuntimeError(f"server exited {server.proc.returncode}: {server.text()[-1200:]}")
-                    time.sleep(0.25)  # watch-run: ok — waiting for control socket file created by desktop client process
-                raise RuntimeError("control socket not ready: " + server.text()[-1200:])
+            observer_control = work / f"{mode}-observer.sock"
 
-            try:
-                needle = "Done (" if stock else "listening on"
-                server.wait_for(needle, 180)
-                client_env = dict(os.environ)
+            def observe(*args: str) -> dict[str, Any]:
+                return query(ctl, observer_control, *args)
+
+            def start_client(name: str, endpoint: Path, player: str, log: str) -> None:
+                client_env = dict(os.environ, JAVA_HOME=java_home)
                 client_env.setdefault("HORIZON_NO_AUDIO", "1")
+                if player == "observer":
+                    client_env["HORIZON_HOME"] = str(work / "observer-home")
                 popen_kwargs: dict[str, Any] = {}
                 if os.name != "nt":
                     popen_kwargs["start_new_session"] = True
-                with (work / "boot.log").open("a", encoding="utf-8") as boot:
+                with (work / log).open("a", encoding="utf-8") as boot:
                     client = subprocess.Popen(
                         [
                             *display, str(binary),
-                            "--player-dir", str(work / "player"),
+                            "--player-dir", str(work / player),
                             "--resources", str(work / "resources"),
                             "--game-dir", str(client_profile),
                             "--offscreen",
                             "--width", "640", "--height", "360",
-                            "--control-socket", str(control),
+                            "--control-socket", str(endpoint),
                             "--server", address,
-                            "--name", "HorizonProbe",
+                            "--name", name,
                         ],
                         stdout=boot,
                         stderr=subprocess.STDOUT,
                         env=client_env,
                         **popen_kwargs,
                     )
-                wait_client(2400 if gpu else 120)
-                q("wait-ready", "45")
+                clients.append((endpoint, client))
+                end = time.monotonic() + (2400 if gpu else 120)
+                while time.monotonic() < end:
+                    if endpoint.exists():
+                        query(ctl, endpoint, "wait-ready", "45")
+                        return
+                    if client.poll() is not None:
+                        raise RuntimeError(f"{name} exited {client.returncode}; see {work / log}")
+                    if server.proc.poll() is not None:
+                        raise RuntimeError(f"server exited {server.proc.returncode}: {server.text()[-1200:]}")
+                    time.sleep(0.25)  # watch-run: ok — waiting for control socket file created by desktop client process
+                raise RuntimeError(f"{name} control socket not ready: " + server.text()[-1200:])
+
+            try:
+                needle = "Done (" if stock else "listening on"
+                server.wait_for(needle, 180)
+                start_client("HorizonProbe", control, "player", "boot.log")
+                if two_players:
+                    start_client(observer_name, observer_control, "observer", "observer-boot.log")
+                    print("OBSERVER_READY=" + mode, flush=True)
                 print("CONTROL_READY=1", flush=True)
                 pos_s = [str(v) for v in pos]
                 sup_s = [str(v) for v in support_pos]
@@ -1229,6 +1252,20 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
 
                     check_support(q("block", *sup_s), support_pos)
                     check_air(q("block", *pos_s), pos)
+
+                    if two_players:
+                        check_air(observe("block", *pos_s), pos)
+                        observer_initial = dict(observe("inventory")["counts"])
+                        send_chat_and_wait(
+                            observe, "/give minecraft:torch 2",
+                            lambda line: "[MC Hyper] /give: gave 2xminecraft:torch " in line,
+                            lambda line: "[MC Hyper] /give failed:" in line,
+                            "observer inventory setup", timeout=15,
+                        )
+                        observe("wait", "10")
+                        observer_saved_items = {**observer_initial, "minecraft:torch": observer_initial.get("minecraft:torch", 0) + 2}
+                        if dict(observe("inventory")["counts"]) != observer_saved_items:
+                            raise RuntimeError("Observer inventory did not receive its own two torches")
 
                     goto = manifest.get("player_goto")
                     if goto:
@@ -1286,6 +1323,12 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
                         )
                     saved_pos = q("state")["player"]["position"]
                     print("SAVED_POSITION=" + json.dumps(saved_pos), flush=True)
+                    if two_players:
+                        observer_block = observe("block", *pos_s)
+                        check_block(observer_block, manifest, pos)
+                        observer_saved_pos = observe("state")["player"]["position"]
+                        print("OBSERVER_SAVED=" + json.dumps({"block": observer_block, "position": observer_saved_pos,
+                                                               "inventory": observer_saved_items}), flush=True)
 
                     save_reply = send_chat_and_wait(
                         q,
@@ -1298,7 +1341,7 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
                     print("SAVE_REPLY=" + save_reply, flush=True)
                     save_stats = parse_save_all_reply(save_reply)
                     print("SAVE_STATS=" + json.dumps(save_stats, sort_keys=True), flush=True)
-                    if save_stats["chunks"] < 1 or save_stats["blocks"] < 1 or save_stats["players"] < 1:
+                    if save_stats["chunks"] < 1 or save_stats["blocks"] < 1 or save_stats["players"] < len(clients):
                         raise RuntimeError(f"Insufficient /save-all counts: {save_stats}")
                     if block_entity_id and save_stats["block_entities"] < 1:
                         raise RuntimeError(
@@ -1346,9 +1389,23 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
                     q("screenshot", str(work / "stock_reopen.png"))
                     print("STOCK_REOPEN_OK=1", flush=True)
 
-                q("quit")
-                if client.wait(timeout=25):
-                    raise RuntimeError("Horizon exit failed")
+                if two_players and mode != "place":
+                    assert observer_saved_pos is not None and observer_saved_items is not None
+                    observer_block = observe("block", *pos_s)
+                    check_block(observer_block, manifest, pos)
+                    observer_pos = observe("state")["player"]["position"]
+                    observer_items = dict(observe("inventory")["counts"])
+                    if math.dist(observer_saved_pos, observer_pos) > POS_TOLERANCE or observer_items != observer_saved_items:
+                        raise RuntimeError(f"Observer state diverged at {mode}: position={observer_pos}, inventory={observer_items}")
+                    if stock:
+                        stock_confirm_inventory(server, observer_saved_items, observer_name)
+                    print("OBSERVER_RECOVERED=" + json.dumps({"phase": mode, "block": observer_block,
+                                                               "position": observer_pos, "inventory": observer_items}), flush=True)
+
+                for endpoint, client in reversed(clients):
+                    query(ctl, endpoint, "quit")
+                    if client.wait(timeout=25):
+                        raise RuntimeError(f"Horizon exit failed at {endpoint.name}")
                 print(
                     {
                         "place": "MOD_BLOCK_PLACE_OK=1",
@@ -1358,7 +1415,9 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
                     flush=True,
                 )
             finally:
-                if client and client.poll() is None:
+                for _, client in reversed(clients):
+                    if client.poll() is not None:
+                        continue
                     if os.name == "nt":
                         client.terminate()
                     else:
