@@ -265,16 +265,24 @@ pub struct RegistryOverrides {
 
 impl RegistryOverrides {
     /// The block registry and the baked state registry are numbered independently.
-    pub fn bind_single_state_block(&mut self, block: i32, local: i32, state: i32, local_state: i32) -> bool {
-        if [block, local, state, local_state].iter().any(|id| *id < 0)
-            || self.blocks_up.contains_key(&block) || self.states_up.contains_key(&state)
-            || self.blocks_up.values().any(|id| *id == local)
-            || self.states_up.values().any(|id| *id == local_state)
+    pub fn bind_block_states(&mut self, block: i32, local: i32, state: i32, local_states: &[i32]) -> bool {
+        if local_states.is_empty() || [block, local, state].iter().any(|id| *id < 0)
+            || self.blocks_up.contains_key(&block) || self.blocks_up.values().any(|id| *id == local)
         {
             return false;
         }
+        let Ok(count) = i32::try_from(local_states.len()) else { return false };
+        let Some(end) = state.checked_add(count) else { return false };
+        let mut local_ids = std::collections::HashSet::new();
+        for (wire, &id) in (state..end).zip(local_states) {
+            if id < 0 || !local_ids.insert(id) || self.states_up.contains_key(&wire)
+                || self.states_up.values().any(|local| *local == id)
+            {
+                return false;
+            }
+        }
         self.blocks_up.insert(block, local);
-        self.states_up.insert(state, local_state);
+        self.states_up.extend((state..end).zip(local_states.iter().copied()));
         true
     }
 

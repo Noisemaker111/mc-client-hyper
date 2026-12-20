@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 pub(crate) struct RuntimeContent {
     pub blocks: Vec<Block>,
     pub items: Vec<Item>,
+    pub layouts: std::sync::Arc<horizon_mmt_net::connection::BlockLayouts>,
 }
 
 impl RuntimeContent {
@@ -16,7 +17,7 @@ impl RuntimeContent {
         blocks: &BTreeSet<&str>,
         items: &BTreeSet<&str>,
     ) -> Result<Self, String> {
-        let mut content = Self::default();
+        let mut content = Self { layouts: methods.registered_block_layouts().into(), ..Default::default() };
         for &id in blocks {
             let facts = methods.plain_block(id)?;
             // The host expands a template into registry rows. Stone supplies
@@ -78,6 +79,10 @@ fn installed_profile_keeps_the_executed_content_without_assets() {
     let item = content.items.iter().find(|v| v.id == "monolib:debug_item").unwrap();
     assert!(item.block.is_none());
     assert_eq!(item.max_stack_size, Some(1));
+    let table = &content.layouts["disenchanting_table:disenchanting_table"];
+    let facings: BTreeSet<_> = table.property_domains()["facing"].iter().map(String::as_str).collect();
+    assert_eq!(facings, BTreeSet::from(["east", "north", "south", "west"]));
+    assert_eq!(table.state_count, 4);
     println!("registered blocks without artwork: {} | items without artwork: {}",
         content.blocks.len(), content.items.len());
 }

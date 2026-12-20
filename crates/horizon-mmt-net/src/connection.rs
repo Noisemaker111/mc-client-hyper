@@ -8,25 +8,34 @@ use horizon_protocol::{
     registry::Builtin,
 };
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
+
+pub type BlockLayouts = BTreeMap<String, mchyper_jvmrt_core::mc_thunks::ModdedBlockStateLayout>;
 
 pub struct ConnectionHook {
     handshake: Mutex<ModdedHandshake>,
     sync: Mutex<frozen::FrozenSync>,
     fabric: Mutex<fabric::Transfer>,
     root: PathBuf,
+    layouts: Arc<BlockLayouts>,
     overrides: RwLock<Option<Arc<RegistryOverrides>>>,
 }
 
 impl ConnectionHook {
     pub fn new(handshake: ModdedHandshake, root: &Path) -> Self {
+        Self::with_block_layouts(handshake, root, Arc::default())
+    }
+
+    pub fn with_block_layouts(handshake: ModdedHandshake, root: &Path, layouts: Arc<BlockLayouts>) -> Self {
         Self {
             handshake: Mutex::new(handshake),
             sync: Mutex::default(),
             fabric: Mutex::default(),
             root: root.to_owned(),
+            layouts,
             overrides: RwLock::default(),
         }
     }
@@ -60,7 +69,7 @@ impl ConnectionHook {
             }
         }
         if let Some(blocks) = blocks {
-            fabric::bind_blocks(&self.root, blocks, &mut table)?;
+            fabric::bind_blocks(&self.root, blocks, &self.layouts, &mut table)?;
         }
         *self
             .overrides

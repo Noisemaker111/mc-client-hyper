@@ -141,12 +141,12 @@ fn decode(bytes: &[u8]) -> Option<Registries> {
     Some(tables)
 }
 
-// Fabric synchronizes block ids, not state ids. In 1.21.1 the state table
-// appends each block's states in raw block order. Only the one-state case
-// has an unambiguous order without a property layout comparison.
+// Fabric sends block IDs. In 1.21.1 it rebuilds the state table in raw block
+// order, using each installed StateDefinition's property order.
 pub(crate) fn bind_blocks(
     root: &std::path::Path,
     blocks: &Snapshot,
+    layouts: &crate::connection::BlockLayouts,
     table: &mut horizon_protocol::adapter::ids::RegistryOverrides,
 ) -> Result<(), String> {
     use horizon_protocol::{
@@ -154,12 +154,18 @@ pub(crate) fn bind_blocks(
         registry::Builtin,
     };
     use serde::de::IgnoredAny;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
+
+    #[derive(serde::Deserialize)]
+    struct State {
+        #[serde(default)]
+        properties: BTreeMap<String, String>,
+    }
 
     #[derive(serde::Deserialize)]
     struct Facts {
         defaults: HashMap<String, i32>,
-        states: Vec<(String, IgnoredAny, IgnoredAny, IgnoredAny, IgnoredAny)>,
+        states: Vec<(String, IgnoredAny, IgnoredAny, IgnoredAny, State)>,
     }
 
     let mut custom = blocks
@@ -191,9 +197,11 @@ pub(crate) fn bind_blocks(
         .map_err(|e| format!("Reading client block states: {e}"))?;
     let facts: Facts =
         serde_json::from_slice(&bytes).map_err(|e| format!("Reading client block states: {e}"))?;
-    let mut counts = HashMap::new();
-    for (name, ..) in &facts.states {
-        *counts.entry(name).or_insert(0usize) += 1;
+    let mut state_ids = HashMap::<&str, BTreeMap<_, _>>::new();
+    for (id, (name, _, _, _, state)) in facts.states.iter().enumerate().skip(ids.states.1 as usize) {
+        if state_ids.entry(name).or_default().insert(&state.properties, id as i32).is_some() {
+            return Err(format!("Duplicate client state for {name}"));
+        }
     }
     for (&server, name) in custom {
         if server != next_block {
@@ -204,24 +212,36 @@ pub(crate) fn bind_blocks(
         let block = registry
             .id(name)
             .ok_or_else(|| format!("Missing client block {name}"))?;
-        let state = facts
+        let default = facts
             .defaults
             .get(name)
             .copied()
             .ok_or_else(|| format!("Missing state for {name}"))?;
-        if state < ids.states.1 as i32
-            || counts.get(name) != Some(&1)
-            || facts.states.get(state as usize).map(|s| &s.0) != Some(name)
-        {
-            return Err(format!(
-                "Unsupported or inconsistent state layout for {name}"
-            ));
-        }
-        if !table.bind_single_state_block(server, block, next_state, state) {
+        let local = state_ids.get(name.as_str()).ok_or_else(|| format!("Missing client states for {name}"))?;
+        let local_states = if let Some(layout) = layouts.get(name) {
+            if local.len() != layout.state_count {
+                return Err(format!("Installed state count differs from client for {name}"));
+            }
+            let ordered = (0..layout.state_count).map(|offset| {
+                let values: BTreeMap<_, _> = layout.properties_at(offset)
+                    .ok_or_else(|| format!("No installed state {offset} for {name}"))?.into_iter().collect();
+                local.get(&values).copied()
+                    .ok_or_else(|| format!("Missing client state for {name} with {values:?}"))
+            }).collect::<Result<Vec<_>, _>>()?;
+            if ordered.get(layout.default_offset) != Some(&default) {
+                return Err(format!("Installed default state differs from client for {name}"));
+            }
+            ordered
+        } else if local.len() == 1 && local.values().next() == Some(&default) {
+            vec![default]
+        } else {
+            return Err(format!("Missing installed state layout for {name}"));
+        };
+        if !table.bind_block_states(server, block, next_state, &local_states) {
             return Err(format!("Conflicting Fabric block registration for {name}"));
         }
         next_block += 1;
-        next_state += 1;
+        next_state += local_states.len() as i32;
     }
     Ok(())
 }

@@ -21,10 +21,11 @@ impl ModdedPayloadHook for MmtPayloadHook {
         root: &std::path::Path,
     ) -> Option<Arc<dyn ModdedPayloadHook>> {
         let state = shared().lock();
-        let mut handshake = state.session.as_ref()?.handshake.clone();
+        let session = state.session.as_ref()?;
+        let mut handshake = session.handshake.clone();
         handshake.server_version = version;
-        Some(Arc::new(horizon_mmt_net::connection::ConnectionHook::new(
-            handshake, root,
+        Some(Arc::new(horizon_mmt_net::connection::ConnectionHook::with_block_layouts(
+            handshake, root, session.registered_content.layouts.clone(),
         )))
     }
 }
@@ -165,8 +166,38 @@ fn content_with_registrations(
         entries.add(&jar.info.mod_id, &jar.blocks, &jar.items, &registry);
     }
     entries.add("", &runtime.blocks, &runtime.items, &registry);
-    Ok(entries
-        .group(&runtime.items)
+    let mut groups = entries.group(&runtime.items);
+    if !runtime.layouts.is_empty() {
+        use horizon_mod_package::content::StateProperty;
+        use serde::de::IgnoredAny;
+        use std::collections::{BTreeMap, HashMap};
+        #[derive(serde::Deserialize)]
+        struct Properties {
+            #[serde(default)]
+            properties: BTreeMap<String, String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Facts {
+            defaults: HashMap<String, usize>,
+            states: Vec<(IgnoredAny, IgnoredAny, IgnoredAny, IgnoredAny, Properties)>,
+        }
+        let facts: Facts = serde_json::from_slice(&std::fs::read(path.with_file_name("facts.json"))
+            .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        for block in groups.values_mut().flat_map(|content| &mut content.blocks) {
+            let Some(layout) = runtime.layouts.get(&block.id) else { continue };
+            let template = facts.defaults.get(&block.template).and_then(|&id| facts.states.get(id))
+                .ok_or_else(|| format!("No template state for {}", block.template))?;
+            let domains = layout.property_domains();
+            if template.4.properties.keys().any(|key| !domains.contains_key(key)) {
+                return Err(format!("Template {} adds states absent from {}", block.template, block.id));
+            }
+            block.state_properties = domains.iter().filter(|(key, _)| !template.4.properties.contains_key(*key))
+                .map(|(key, values)| (key.clone(), StateProperty::Enum { values: values.clone() })).collect();
+            block.default_state = layout.properties_at(layout.default_offset)
+                .ok_or_else(|| format!("Missing executed default state for {}", block.id))?.into_iter().collect();
+        }
+    }
+    Ok(groups
         .into_iter()
         .map(|(id, content)| horizon_client::mod_content::ContentMod {
             id,

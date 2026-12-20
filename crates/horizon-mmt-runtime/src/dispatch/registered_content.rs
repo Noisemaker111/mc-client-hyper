@@ -24,6 +24,10 @@ pub struct RegisteredItem {
 }
 
 impl ClientMethods {
+    pub fn registered_block_layouts(&mut self) -> std::collections::BTreeMap<String, ModdedBlockStateLayout> {
+        self.machine().runtime.registered_block_states.clone()
+    }
+
     pub fn plain_block(&mut self, id: &str) -> Result<PlainBlock, String> {
         let Machine { loader, runtime, host } = self.machine();
         let object = runtime.direct_blocks.iter()

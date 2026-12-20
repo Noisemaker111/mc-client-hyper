@@ -110,6 +110,11 @@ impl Default for ModdedBlockStateLayout {
 }
 
 impl ModdedBlockStateLayout {
+    /// Property values in their original state-definition order.
+    pub fn property_domains(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.properties
+    }
+
     /// Computes the exact state count and default-state offset from
     /// alphabetically-ordered `(property_name -> ordered_possible_values)`
     /// and the default state's `(property_name -> value_name)` assignments.
