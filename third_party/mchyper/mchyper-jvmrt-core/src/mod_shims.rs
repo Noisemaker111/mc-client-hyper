@@ -11,6 +11,7 @@ pub mod block_entity_level;
 mod block_properties;
 mod class_initialization;
 mod class_loading;
+mod component_formatting;
 mod constant_pool;
 mod data_component_type;
 mod deferred_helpers;
@@ -1107,8 +1108,8 @@ fn component_style(
     if rt.heap.class_id_of(handle) != Some(SHIM_CLASS_COMPONENT) {
         return Err("expected a lightweight text component".to_owned().into());
     }
-    let style = object_prop_get(&lock(state), handle, "style");
-    if !is_null_value(style) {
+    // Explicit setStyle(null) is distinguishable from an untouched component.
+    if let Some(style) = lock(state).object_props.get(&handle.0).and_then(|p| p.get("style")).copied() {
         return Ok(style);
     }
     const STYLE: &str = "net/minecraft/network/chat/Style";
@@ -5989,6 +5990,8 @@ fn register_default_mod_shims_with_state(
             set_object_prop(&mut lock(state), handle, "style", merged);
             Ok(Some(JValue::Ref(handle)))
         });
+
+    component_formatting::register(loader, &state, &mut count);
 
     // ---- Shim Pack #2: BlockEntity ----
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "<init>", "()V", |state, _, args| {

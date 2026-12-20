@@ -3595,7 +3595,7 @@ impl ModClassLoader {
         }
         // A full component stores Style in its Java fields. The text adapter
         // is only for components constructed by the external factories.
-        if matches!(name, "getStyle" | "withStyle")
+        if matches!(name, "getStyle" | "setStyle" | "withStyle")
             && matches!(owner, "net/minecraft/network/chat/Component" | "net/minecraft/network/chat/MutableComponent")
             && args.first().and_then(|v| v.as_ref()).and_then(|h| rt.heap.class_id_of(h))
                 != Some(SHIM_CLASS_COMPONENT)
