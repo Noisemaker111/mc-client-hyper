@@ -24,8 +24,8 @@ impl ModdedPayloadHook for MmtPayloadHook {
         let session = state.session.as_ref()?;
         let mut handshake = session.handshake.clone();
         handshake.server_version = version;
-        Some(Arc::new(horizon_mmt_net::connection::ConnectionHook::with_block_layouts(
-            handshake, root, session.registered_content.layouts.clone(),
+        Some(Arc::new(horizon_mmt_net::connection::ConnectionHook::with_installed_registries(
+            handshake, root, session.registered_content.installed.clone(),
         )))
     }
 }
@@ -167,7 +167,7 @@ fn content_with_registrations(
     }
     entries.add("", &runtime.blocks, &runtime.items, &registry);
     let mut groups = entries.group(&runtime.items);
-    if !runtime.layouts.is_empty() {
+    if !runtime.installed.layouts.is_empty() {
         use horizon_mod_package::content::StateProperty;
         use serde::de::IgnoredAny;
         use std::collections::{BTreeMap, HashMap};
@@ -184,7 +184,7 @@ fn content_with_registrations(
         let facts: Facts = serde_json::from_slice(&std::fs::read(path.with_file_name("facts.json"))
             .map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         for block in groups.values_mut().flat_map(|content| &mut content.blocks) {
-            let Some(layout) = runtime.layouts.get(&block.id) else { continue };
+            let Some(layout) = runtime.installed.layouts.get(&block.id) else { continue };
             let template = facts.defaults.get(&block.template).and_then(|&id| facts.states.get(id))
                 .ok_or_else(|| format!("No template state for {}", block.template))?;
             let domains = layout.property_domains();

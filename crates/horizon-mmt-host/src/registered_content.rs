@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 pub(crate) struct RuntimeContent {
     pub blocks: Vec<Block>,
     pub items: Vec<Item>,
-    pub layouts: std::sync::Arc<horizon_mmt_net::connection::BlockLayouts>,
+    pub installed: std::sync::Arc<horizon_mmt_net::connection::InstalledRegistries>,
 }
 
 impl RuntimeContent {
@@ -17,7 +17,13 @@ impl RuntimeContent {
         blocks: &BTreeSet<&str>,
         items: &BTreeSet<&str>,
     ) -> Result<Self, String> {
-        let mut content = Self { layouts: methods.registered_block_layouts().into(), ..Default::default() };
+        let mut content = Self {
+            installed: horizon_mmt_net::connection::InstalledRegistries {
+                layouts: methods.registered_block_layouts(),
+                entries: methods.registry_writes().iter().cloned().collect(),
+            }.into(),
+            ..Default::default()
+        };
         for &id in blocks {
             let facts = methods.plain_block(id)?;
             // The host expands a template into registry rows. Stone supplies
@@ -79,10 +85,17 @@ fn installed_profile_keeps_the_executed_content_without_assets() {
     let item = content.items.iter().find(|v| v.id == "monolib:debug_item").unwrap();
     assert!(item.block.is_none());
     assert_eq!(item.max_stack_size, Some(1));
-    let table = &content.layouts["disenchanting_table:disenchanting_table"];
+    let table = &content.installed.layouts["disenchanting_table:disenchanting_table"];
     let facings: BTreeSet<_> = table.property_domains()["facing"].iter().map(String::as_str).collect();
     assert_eq!(facings, BTreeSet::from(["east", "north", "south", "west"]));
     assert_eq!(table.state_count, 4);
+    for (registry, path) in [
+        ("block_entity_type", "disenchanting_table"),
+        ("menu", "disenchanting_table"),
+        ("menu", "disenchanting_menu"),
+    ] {
+        assert!(content.installed.entries.contains(&(format!("minecraft:{registry}"), format!("disenchanting_table:{path}"))));
+    }
     println!("registered blocks without artwork: {} | items without artwork: {}",
         content.blocks.len(), content.items.len());
 }

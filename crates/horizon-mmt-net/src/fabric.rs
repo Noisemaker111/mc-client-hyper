@@ -2,12 +2,29 @@
 //! transfer. IDs are deltas from the previous run, including across namespaces.
 use crate::frozen::Snapshot;
 use horizon_protocol::buf::Reader;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(crate) struct Registries {
     pub items: Snapshot,
     pub blocks: Snapshot,
+    providers: BTreeMap<String, Snapshot>,
+}
+
+impl Registries {
+    pub(crate) fn validate_providers(
+        &self,
+        installed: &BTreeSet<(String, String)>,
+    ) -> Result<(), String> {
+        for (registry, snapshot) in &self.providers {
+            for name in snapshot.ids.values().filter(|name| !name.starts_with("minecraft:")) {
+                if !installed.contains(&(registry.clone(), name.clone())) {
+                    return Err(format!("Missing installed provider for {name} in {registry}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub const COMPLETE: &str = "fabric:registry/sync/complete";
@@ -99,6 +116,11 @@ fn decode(bytes: &[u8]) -> Option<Registries> {
             let mut table = match (registry_ns.as_str(), path.as_str()) {
                 ("minecraft", "item") => Some(&mut tables.items),
                 ("minecraft", "block") => Some(&mut tables.blocks),
+                // Check the installed provider before acknowledging. Play
+                // handlers decide which menu and entity payloads they can decode.
+                ("minecraft", "block_entity_type" | "menu") => {
+                    Some(tables.providers.entry(format!("minecraft:{path}")).or_default())
+                }
                 _ => None,
             };
             let mut previous = 0i32;
@@ -244,4 +266,23 @@ pub(crate) fn bind_blocks(
         next_state += local_states.len() as i32;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires the saved Fabric 0.116.18 Disenchanting Table registry payload"]
+fn stock_transfer_requires_the_installed_menu_and_block_entity_providers() {
+    let path = std::env::var_os("HORIZON_FABRIC_REGISTRY_RECEIPT").unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let registries = decode(&bytes).expect("stock DirectRegistryPacketHandler payload");
+    assert_eq!(registries.blocks.ids[&1060], "disenchanting_table:disenchanting_table");
+    assert_eq!(registries.items.ids[&1333], "disenchanting_table:disenchanting_table");
+    let mut installed = BTreeSet::from([
+        ("minecraft:block_entity_type".into(), "disenchanting_table:disenchanting_table".into()),
+        ("minecraft:menu".into(), "disenchanting_table:disenchanting_table".into()),
+        ("minecraft:menu".into(), "disenchanting_table:disenchanting_menu".into()),
+    ]);
+    assert!(registries.validate_providers(&installed).is_ok());
+    installed.remove(&("minecraft:menu".into(), "disenchanting_table:disenchanting_menu".into()));
+    assert_eq!(registries.validate_providers(&installed).unwrap_err(),
+        "Missing installed provider for disenchanting_table:disenchanting_menu in minecraft:menu");
 }

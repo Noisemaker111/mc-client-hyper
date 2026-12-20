@@ -8,34 +8,45 @@ use horizon_protocol::{
     registry::Builtin,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
 
 pub type BlockLayouts = BTreeMap<String, mchyper_jvmrt_core::mc_thunks::ModdedBlockStateLayout>;
 
+/// Registry identities observed while running the installed mod entrypoints.
+#[derive(Default)]
+pub struct InstalledRegistries {
+    pub layouts: BlockLayouts,
+    pub entries: BTreeSet<(String, String)>,
+}
+
 pub struct ConnectionHook {
     handshake: Mutex<ModdedHandshake>,
     sync: Mutex<frozen::FrozenSync>,
     fabric: Mutex<fabric::Transfer>,
     root: PathBuf,
-    layouts: Arc<BlockLayouts>,
+    installed: Arc<InstalledRegistries>,
     overrides: RwLock<Option<Arc<RegistryOverrides>>>,
 }
 
 impl ConnectionHook {
     pub fn new(handshake: ModdedHandshake, root: &Path) -> Self {
-        Self::with_block_layouts(handshake, root, Arc::default())
+        Self::with_installed_registries(handshake, root, Arc::default())
     }
 
-    pub fn with_block_layouts(handshake: ModdedHandshake, root: &Path, layouts: Arc<BlockLayouts>) -> Self {
+    pub fn with_installed_registries(
+        handshake: ModdedHandshake,
+        root: &Path,
+        installed: Arc<InstalledRegistries>,
+    ) -> Self {
         Self {
             handshake: Mutex::new(handshake),
             sync: Mutex::default(),
             fabric: Mutex::default(),
             root: root.to_owned(),
-            layouts,
+            installed,
             overrides: RwLock::default(),
         }
     }
@@ -69,7 +80,7 @@ impl ConnectionHook {
             }
         }
         if let Some(blocks) = blocks {
-            fabric::bind_blocks(&self.root, blocks, &self.layouts, &mut table)?;
+            fabric::bind_blocks(&self.root, blocks, &self.installed.layouts, &mut table)?;
         }
         *self
             .overrides
@@ -155,6 +166,7 @@ impl ModdedPayloadHook for ConnectionHook {
                     .lock()
                     .ok()?
                     .receive(payload, |tables| {
+                        tables.validate_providers(&self.installed.entries)?;
                         self.bind(&tables.items, Some(&tables.blocks))
                     })
                     .then(|| (fabric::COMPLETE.to_owned(), Vec::new()))
