@@ -90,12 +90,13 @@ pub const fn pack_slot_value(slot: i32, value: i32) -> i32 {
 /// block, matching Minecraft's `ImmutableSortedMap` (alphabetical property
 /// order) Cartesian product and `NeoForgeRegistryCallbacks.BlockCallbacks`
 /// sequential `BLOCKSTATE_TO_ID_MAP` baking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModdedBlockStateLayout {
     /// Total number of `BlockState`s registered for this block (`>= 1`).
     pub state_count: usize,
     /// Zero-based index of `defaultBlockState()` within `0..state_count`.
     pub default_offset: usize,
+    properties: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for ModdedBlockStateLayout {
@@ -103,6 +104,7 @@ impl Default for ModdedBlockStateLayout {
         Self {
             state_count: 1,
             default_offset: 0,
+            properties: BTreeMap::new(),
         }
     }
 }
@@ -136,7 +138,37 @@ impl ModdedBlockStateLayout {
         Self {
             state_count: state_count.max(1),
             default_offset: default_offset.min(state_count.saturating_sub(1)),
+            properties: properties.clone(),
         }
+    }
+
+    /// Decode a negotiated state into the named values used in an Anvil palette.
+    pub fn properties_at(&self, mut offset: usize) -> Option<Vec<(String, String)>> {
+        if offset >= self.state_count {
+            return None;
+        }
+        let mut values = Vec::with_capacity(self.properties.len());
+        for (name, domain) in self.properties.iter().rev() {
+            let value = domain.get(offset % domain.len().max(1))?;
+            values.push((name.clone(), value.clone()));
+            offset /= domain.len();
+        }
+        values.reverse();
+        Some(values)
+    }
+
+    /// Encode the saved named values in this session's state ordering.
+    pub fn offset_for(&self, values: &[(String, String)]) -> Option<usize> {
+        if values.len() != self.properties.len() {
+            return None;
+        }
+        let mut offset = 0_usize;
+        for (name, domain) in &self.properties {
+            let (_, value) = values.iter().find(|(key, _)| key == name)?;
+            let digit = domain.iter().position(|candidate| candidate == value)?;
+            offset = offset.checked_mul(domain.len())?.checked_add(digit)?;
+        }
+        Some(offset)
     }
 }
 
@@ -195,6 +227,8 @@ pub struct McRuntime {
     pub property_possible_values: HashMap<i32, (String, Vec<String>)>,
     /// `StateDefinition$Builder` handle -> alphabetically sorted properties.
     pub state_def_builders: HashMap<i32, BTreeMap<String, Vec<String>>>,
+    /// Block handle -> builder used by its constructor.
+    pub block_state_builders: HashMap<i32, i32>,
     /// Block handle -> default state's `(property_name -> value_string)`.
     pub block_default_props: HashMap<i32, HashMap<String, String>>,
     /// Active `@Mod` id during structural mod entrypoint construction
@@ -234,6 +268,7 @@ impl McRuntime {
             registered_block_states: BTreeMap::new(),
             property_possible_values: HashMap::new(),
             state_def_builders: HashMap::new(),
+            block_state_builders: HashMap::new(),
             block_default_props: HashMap::new(),
             active_mod_id: None,
         }

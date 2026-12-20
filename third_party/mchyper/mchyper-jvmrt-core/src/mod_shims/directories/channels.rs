@@ -34,6 +34,7 @@ pub(super) struct Options {
 #[derive(Debug)]
 pub(super) struct Channel {
     file: PathBuf,
+    host: Option<File>,
     position: u64,
     read: bool,
     write: bool,
@@ -46,6 +47,7 @@ pub(super) struct Plan {
     path: PathBuf,
     options: Options,
     create: bool,
+    backed_file: bool,
 }
 
 impl Directories {
@@ -62,21 +64,20 @@ impl Directories {
             return Err(ILLEGAL_ARGUMENT);
         }
         let file = key(&path);
-        if self.entries.contains_key(&file) {
-            // CreateFile refuses a directory without backup semantics, even
-            // for CREATE_NEW.
-            return Err(DENIED);
-        }
         // CREATE, CREATE_NEW and TRUNCATE_EXISTING only apply to writers.
-        let create = !self.files.contains_key(&file);
+        let (create, backed_file) = match self.kind(&path) {
+            Kind::Directory => {
+                // CreateFile refuses a directory without backup semantics, even
+                // for CREATE_NEW.
+                return Err(DENIED);
+            }
+            Kind::File => (false, !self.files.contains_key(&file)),
+            Kind::Missing => (true, false),
+        };
         if !create && o.write && o.create_new {
             return Err(EXISTS);
         }
-        if create
-            && (!(o.write && (o.create || o.create_new))
-                || !path
-                    .parent()
-                    .is_some_and(|p| self.entries.contains_key(&key(p))))
+        if create && (!(o.write && (o.create || o.create_new)) || !self.parent_is_directory(&path))
         {
             return Err(MISSING);
         }
@@ -84,12 +85,14 @@ impl Directories {
             path,
             options: o,
             create,
+            backed_file,
         })
     }
 
-    pub(super) fn apply(&mut self, plan: Plan) -> Channel {
+    pub(super) fn apply_checked(&mut self, plan: Plan) -> Result<Channel, String> {
         let file = key(&plan.path);
         let o = plan.options;
+        let mut host = None;
         if plan.create {
             self.files.insert(
                 file.clone(),
@@ -98,30 +101,67 @@ impl Directories {
                     data: Vec::new(),
                 },
             );
-        } else if o.write
-            && o.truncate
-            && let Some(existing) = self.files.get_mut(&file)
-        {
-            existing.data.clear();
+        } else if o.write && o.truncate {
+            if let Some(existing) = self.files.get_mut(&file) {
+                existing.data.clear();
+            } else {
+                self.files.insert(
+                    file.clone(),
+                    IsolatedFile {
+                        path: plan.path,
+                        data: Vec::new(),
+                    },
+                );
+            }
+        } else if o.write && plan.backed_file {
+            self.materialize_if_backed(&plan.path)?;
+        } else if plan.backed_file {
+            host = self.open_backed_read(&plan.path)?;
         }
-        Channel {
+        Ok(Channel {
             file,
+            host,
             position: 0,
             read: o.read,
             write: o.write,
             append: o.append,
             open: true,
-        }
+        })
     }
 
     #[cfg(test)]
     pub(super) fn open(&mut self, path: PathBuf, o: Options) -> Result<Channel, &'static str> {
         let plan = self.plan(path, o)?;
-        Ok(self.apply(plan))
+        Ok(self.apply_checked(plan).expect("test open failed"))
     }
 
     pub(super) fn size_of(&self, path: &Path) -> Option<u64> {
-        self.files.get(&key(path)).map(|f| f.data.len() as u64)
+        if let Some(file) = self.files.get(&key(path)) {
+            return Some(file.data.len() as u64);
+        }
+        let backing = self.backing.as_ref()?;
+        match backing.host_entry(path).ok().flatten() {
+            Some((_, meta)) if meta.is_file() => Some(meta.len()),
+            _ => None,
+        }
+    }
+
+    fn channel_mut(&mut self, handle: ObjHandle) -> Result<&mut Channel, String> {
+        self.channels
+            .get_mut(&handle)
+            .ok_or_else(|| "FileChannel receiver is not an isolated channel".to_owned())
+    }
+
+    fn channel_len(&self, channel: &Channel) -> Result<u64, String> {
+        if let Some(file) = self.files.get(&channel.file) {
+            Ok(file.data.len() as u64)
+        } else if let Some(host) = channel.host.as_ref() {
+            host.metadata()
+                .map(|meta| meta.len())
+                .map_err(|error| format!("cannot stat backed file: {error}"))
+        } else {
+            Err("isolated channel lost its file".to_owned())
+        }
     }
 
     fn session(&mut self, handle: ObjHandle) -> Result<(&mut Channel, &mut IsolatedFile), String> {
@@ -142,7 +182,7 @@ impl Directories {
         handle: ObjHandle,
         write: bool,
     ) -> Result<Result<(), &'static str>, String> {
-        let (channel, _) = self.session(handle)?;
+        let channel = self.channel_mut(handle)?;
         Ok(if !channel.open {
             Err(CLOSED)
         } else if write && !channel.write {
@@ -167,7 +207,7 @@ impl Directories {
         // before a single byte can force a multi-gigabyte allocation.
         let end = start
             .checked_add(bytes.len())
-            .filter(|end| *end <= 64 * 1024 * 1024)
+            .filter(|end| *end <= MAX_FILE_BYTES)
             .ok_or_else(|| "isolated file exceeds 64 MiB".to_owned())?;
         if file.data.len() < end {
             file.data
@@ -187,14 +227,38 @@ impl Directories {
         handle: ObjHandle,
         max: usize,
     ) -> Result<Option<Vec<u8>>, String> {
-        let (channel, file) = self.session(handle)?;
-        let start = usize::try_from(channel.position).unwrap_or(usize::MAX);
-        if start >= file.data.len() {
+        let channel = self
+            .channels
+            .get_mut(&handle)
+            .ok_or_else(|| "FileChannel receiver is not an isolated channel".to_owned())?;
+        if let Some(file) = self.files.get(&channel.file) {
+            let start = usize::try_from(channel.position).unwrap_or(usize::MAX);
+            if start >= file.data.len() {
+                return Ok(None);
+            }
+            let end = file.data.len().min(start.saturating_add(max));
+            channel.position = end as u64;
+            return Ok(Some(file.data[start..end].to_vec()));
+        }
+        let Some(host) = channel.host.as_mut() else {
+            return Err("isolated channel lost its file".to_owned());
+        };
+        let len = host
+            .metadata()
+            .map(|meta| meta.len())
+            .map_err(|error| format!("cannot stat backed file: {error}"))?;
+        if channel.position >= len {
             return Ok(None);
         }
-        let end = file.data.len().min(start.saturating_add(max));
-        channel.position = end as u64;
-        Ok(Some(file.data[start..end].to_vec()))
+        let to_read = max.min((len - channel.position).min(usize::MAX as u64) as usize);
+        let mut bytes = vec![0u8; to_read];
+        let count = read_host_range(host, channel.position, &mut bytes)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        bytes.truncate(count);
+        channel.position += count as u64;
+        Ok(Some(bytes))
     }
 
     pub(super) fn position(
@@ -202,25 +266,32 @@ impl Directories {
         handle: ObjHandle,
         to: Option<i64>,
     ) -> Result<Result<u64, &'static str>, String> {
-        let (channel, file) = self.session(handle)?;
+        let channel = self
+            .channels
+            .get(&handle)
+            .ok_or_else(|| "FileChannel receiver is not an isolated channel".to_owned())?;
         if !channel.open {
             return Ok(Err(CLOSED));
         }
-        Ok(match to {
-            None if channel.append => Ok(file.data.len() as u64),
+        let result = match to {
+            None if channel.append => Ok(self.channel_len(channel)?),
             None => Ok(channel.position),
             Some(p) if p < 0 => Err(ILLEGAL_ARGUMENT),
-            Some(p) => {
-                channel.position = p as u64;
-                Ok(channel.position)
-            }
-        })
+            Some(p) => Ok(p as u64),
+        };
+        if let (Some(_), Ok(pos)) = (to, result) {
+            self.channel_mut(handle)?.position = pos;
+        }
+        Ok(result)
     }
 
     pub(super) fn size(&mut self, handle: ObjHandle) -> Result<Result<u64, &'static str>, String> {
-        let (channel, file) = self.session(handle)?;
+        let channel = self
+            .channels
+            .get(&handle)
+            .ok_or_else(|| "FileChannel receiver is not an isolated channel".to_owned())?;
         Ok(if channel.open {
-            Ok(file.data.len() as u64)
+            Ok(self.channel_len(channel)?)
         } else {
             Err(CLOSED)
         })
@@ -231,7 +302,7 @@ impl Directories {
         handle: ObjHandle,
         size: i64,
     ) -> Result<Result<(), &'static str>, String> {
-        let (channel, file) = self.session(handle)?;
+        let channel = self.channel_mut(handle)?;
         if !channel.open {
             return Ok(Err(CLOSED));
         }
@@ -241,22 +312,25 @@ impl Directories {
         if !channel.write {
             return Ok(Err(NOT_WRITABLE));
         }
+        let (_, file) = self.session(handle)?;
         let size = size as u64;
         if size < file.data.len() as u64 {
             file.data.truncate(size as usize);
         }
-        channel.position = channel.position.min(size);
+        self.channel_mut(handle)?.position = self.channel_mut(handle)?.position.min(size);
         Ok(Ok(()))
     }
 
     /// Closing twice is allowed.
     pub(super) fn close(&mut self, handle: ObjHandle) -> Result<(), String> {
-        self.session(handle)?.0.open = false;
+        let channel = self.channel_mut(handle)?;
+        channel.open = false;
+        channel.host = None;
         Ok(())
     }
 
     pub(super) fn is_open(&mut self, handle: ObjHandle) -> Result<bool, String> {
-        Ok(self.session(handle)?.0.open)
+        Ok(self.channel_mut(handle)?.open)
     }
 }
 

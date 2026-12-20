@@ -10,24 +10,32 @@ pub use mchyper_jvmrt_core::classloader::ClassLoadError;
 use mchyper_jvmrt_core::classloader::ModClassLoader;
 pub use mchyper_jvmrt_core::heap::{JValue, ObjHandle};
 use mchyper_jvmrt_core::mc_thunks::McRuntime;
-use mchyper_jvmrt_core::mod_shims::register_default_mod_shims;
-use mchyper_jvmrt_core::platform_loader::PlatformClassIndex;
+use mchyper_jvmrt_core::mod_shims::{HostBoundaryProbe, register_default_mod_shims_with_probe};
+use mchyper_jvmrt_core::platform_loader::{
+    FabricProviderReport, FabricSide, PlatformClassIndex, discover_jmods_dir,
+};
 use serde::Deserialize;
 
 struct Machine {
     loader: ModClassLoader,
     runtime: McRuntime,
+    host: HostBoundaryProbe,
 }
 
 impl Machine {
     fn new(jars: Vec<PathBuf>) -> Self {
+        Self::new_with_index(PlatformClassIndex::from_jars(jars))
+    }
+
+    fn new_with_index(index: PlatformClassIndex) -> Self {
         let mut loader = ModClassLoader::new();
-        loader.set_application_index(Arc::new(PlatformClassIndex::from_jars(jars)));
-        register_default_mod_shims(&mut loader);
+        loader.set_application_index(Arc::new(index));
+        let (_, host) = register_default_mod_shims_with_probe(&mut loader);
         loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
         Self {
             loader,
             runtime: McRuntime::new(),
+            host,
         }
     }
 }
@@ -37,6 +45,7 @@ impl Machine {
 pub struct ClientMethods {
     jars: Vec<PathBuf>,
     managed: BTreeSet<String>,
+    fabric_report: Option<FabricProviderReport>,
     machine: Option<Box<Machine>>,
 }
 
@@ -45,8 +54,15 @@ impl ClientMethods {
         Self {
             jars,
             managed: BTreeSet::new(),
+            fabric_report: None,
             machine: None,
         }
+    }
+
+    /// Resolution report for Fabric `jars[].file` providers, including
+    /// embedded entrypoints that were indexed as classes but not executed.
+    pub fn fabric_report(&self) -> Option<&FabricProviderReport> {
+        self.fabric_report.as_ref()
     }
 
     fn machine(&mut self) -> &mut Machine {
@@ -61,7 +77,7 @@ impl ClientMethods {
         descriptor: &str,
         args: &[JValue],
     ) -> Result<Option<JValue>, ClassLoadError> {
-        let Machine { loader, runtime } = self.machine();
+        let Machine { loader, runtime, .. } = self.machine();
         loader.invoke_static(owner, name, descriptor, args, runtime)
     }
 
@@ -71,7 +87,7 @@ impl ClientMethods {
         descriptor: &str,
         args: &[JValue],
     ) -> Result<ObjHandle, ClassLoadError> {
-        let Machine { loader, runtime } = self.machine();
+        let Machine { loader, runtime, .. } = self.machine();
         let handle = loader.new_instance(owner, runtime)?;
         loader.invoke_constructor(handle, owner, descriptor, args, runtime)?;
         Ok(handle)
@@ -84,7 +100,7 @@ impl ClientMethods {
         descriptor: &str,
         args: &[JValue],
     ) -> Result<Option<JValue>, ClassLoadError> {
-        let Machine { loader, runtime } = self.machine();
+        let Machine { loader, runtime, .. } = self.machine();
         loader.invoke_virtual(receiver, name, descriptor, args, runtime)
     }
 
@@ -122,14 +138,34 @@ impl ClientMethods {
         version: &str,
         jars: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
     ) -> Result<Self, String> {
+        Self::start_inner(loader, version, None, jars)
+    }
+
+    /// Install a profile with its original loader libraries available to
+    /// the classpath and its game directory available to loader entrypoints.
+    pub fn start_profile<'a>(
+        loader: &str,
+        version: &str,
+        game_dir: &Path,
+        jars: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
+    ) -> Result<Self, String> {
+        Self::start_inner(loader, version, Some(game_dir), jars)
+    }
+
+    fn start_inner<'a>(
+        loader: &str,
+        version: &str,
+        game_dir: Option<&Path>,
+        jars: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
+    ) -> Result<Self, String> {
+        let is_fabric = loader.eq_ignore_ascii_case("fabric");
         let mut paths = Vec::new();
+        let mut fabric_inputs = Vec::new();
         let mut managed = BTreeSet::new();
         let mut main = Vec::new();
         let mut client = Vec::new();
         for (path, metadata) in jars {
-            if loader.eq_ignore_ascii_case("fabric")
-                && let Some(json) = metadata
-            {
+            if is_fabric && let Some(json) = metadata {
                 let spec: FabricMod =
                     serde_json::from_str(json).map_err(|e| format!("{}: {e}", path.display()))?;
                 let server_only = spec.environment.as_deref() == Some("server");
@@ -155,14 +191,50 @@ impl ClientMethods {
                     }
                 }
             }
+            if is_fabric {
+                fabric_inputs.push((path.to_owned(), metadata.map(str::to_owned)));
+            }
             paths.push(path.to_owned());
         }
         let mut methods = Self::new(paths);
         methods.managed = managed;
+        if is_fabric && !fabric_inputs.is_empty() {
+            let (index, report) = PlatformClassIndex::from_fabric_jars_with_metadata(
+                fabric_inputs,
+                FabricSide::Client,
+            )?;
+            let unexecuted: Vec<&str> = report
+                .unexecuted_entrypoints()
+                .map(|provider| provider.id.as_str())
+                .collect();
+            if !unexecuted.is_empty() {
+                eprintln!(
+                    "fabric embedded lifecycle not executed for {} provider(s) (classes indexed only): {}",
+                    unexecuted.len(),
+                    unexecuted.join(", ")
+                );
+            }
+            methods.jars.clear();
+            methods.fabric_report = Some(report);
+            methods.machine = Some(Box::new(Machine::new_with_index(index)));
+        }
         if (!main.is_empty() || !client.is_empty())
             && let Some(table) = crate::names::load(version)?
         {
             methods.machine().loader.set_intermediary(Arc::new(table));
+        }
+        if is_fabric && let Some(game_dir) = game_dir {
+            let libraries = game_dir.join("libraries");
+            if libraries.is_dir() {
+                let jmods = discover_jmods_dir();
+                let dirs: Vec<&Path> = std::iter::once(libraries.as_path())
+                    .chain(jmods.as_deref())
+                    .collect();
+                let Machine { loader, runtime, host } = methods.machine();
+                loader.set_platform_index(Arc::new(PlatformClassIndex::from_dirs(&dirs)));
+                host.bind_fabric_game_directory(loader, runtime, game_dir)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         // Fabric invokes all common initializers before any client initializer.
         for (name, owners) in [("onInitialize", main), ("onInitializeClient", client)] {
@@ -233,7 +305,7 @@ fn compiled_transcript() {
     let jar = PathBuf::from(std::env::var_os("HORIZON_PROBE_JAR").unwrap());
     let cases = std::fs::read_to_string(std::env::var_os("HORIZON_PROBE_CASES").unwrap()).unwrap();
     let mut methods = ClientMethods::new(vec![jar]);
-    let Machine { loader, runtime } = methods.machine();
+    let Machine { loader, runtime, .. } = methods.machine();
     compare::calls(loader, runtime, &cases);
     let (compiled, hits, misses) = methods.stats();
     println!("compiled methods={compiled}, native hits={hits}, fallback requests={misses}");

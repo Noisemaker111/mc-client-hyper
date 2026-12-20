@@ -29,6 +29,7 @@ Manifest (JSON, MOD_BLOCK_MANIFEST env or <work>/mod-block-manifest.json):
   stock_template    stock Fabric server template dir (read-only)
   fabric_launcher   launcher jar filename inside stock_template (or path)
   fabric_launcher_sha256  expected sha256 of fabric_launcher
+  fabric_loader_sha256    expected sha256 of the installed Fabric Loader library
   baseline_world    clean baseline Anvil world for place mode (read-only)
   smoke_world       saved world for --smoke-stock (read-only)
   smoke_pos         [x, y, z] position checked in --smoke-stock (default: pos)
@@ -1054,6 +1055,14 @@ def play(work: Path, game: Path, ctl: Path, binary: Path, pack: str, *display: s
     host_bin = stage_host_binary(host, manifest)
     original = host / "world"
     original.mkdir(parents=True, exist_ok=True)
+    libraries = template / "libraries"
+    if manifest.get("fabric_loader_sha256"):
+        loader_version = str(manifest["loader"]["version"])
+        loader = libraries / "net" / "fabricmc" / "fabric-loader" / loader_version / f"fabric-loader-{loader_version}.jar"
+        if not loader.is_file() or file_sha256(loader) != manifest["fabric_loader_sha256"]:
+            raise RuntimeError(f"Installed Fabric Loader failed its SHA-256 pin: {loader}")
+    if libraries.is_dir():
+        safe_copytree(libraries, original / "libraries", work=work)
     ensure_server_mojang_jar(game, template, original / "libraries" / "server-mojang.jar")
     (original / "eula.txt").write_text("eula=true\n", encoding="utf-8")
     (work / "player").mkdir(parents=True, exist_ok=True)

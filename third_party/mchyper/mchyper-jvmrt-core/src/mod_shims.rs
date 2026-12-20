@@ -44,6 +44,7 @@ mod sound_events;
 mod stack_walker;
 mod state_properties;
 mod string_construction;
+mod system_streams;
 mod thread_groups;
 mod voxel_shapes;
 
@@ -138,6 +139,8 @@ struct ShimState {
     item_handlers: HashMap<i32, Vec<JValue>>,
     block_states: HashMap<i32, BlockStateData>,
     blocks_air: HashMap<i32, bool>,
+    stock_block_predicates: HashMap<&'static str, JValue>,
+    state_builder_properties: HashMap<i32, std::collections::BTreeMap<String, ObjHandle>>,
     levels: HashMap<i32, LevelData>,
     byte_bufs: HashMap<i32, ByteBufState>,
     properties: HashMap<i32, String>,
@@ -3207,7 +3210,9 @@ fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'static str) ->
     st.builtins.insert(id, value);
     if id != "minecraft:root" {
         let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
-        data.holders = registry_holders::Holders::builtin(id, false);
+        // The stock BlockEntityType constructor runs as Java bytecode and
+        // creates its reference before Registry.register binds it.
+        data.holders = registry_holders::Holders::builtin(id, id == "minecraft:block_entity_type");
     }
     if id == sound_events::REGISTRY {
         sound_events::install(rt, st, value.as_ref().unwrap());
@@ -3756,6 +3761,32 @@ pub struct HostBoundaryProbe {
 }
 
 impl HostBoundaryProbe {
+    /// Bind the launch directory in the installed Fabric Loader before mod
+    /// entrypoints run. The loader's own setter builds both Path values.
+    pub fn bind_fabric_game_directory(
+        &self,
+        loader: &mut ModClassLoader,
+        rt: &mut McRuntime,
+        game_dir: &std::path::Path,
+    ) -> Result<(), ClassLoadError> {
+        const FABRIC: &str = "net/fabricmc/loader/api/FabricLoader";
+        if !loader.ensure_class_loaded("net/fabricmc/loader/impl/FabricLoaderImpl") {
+            return Ok(());
+        }
+        system_streams::install(loader, rt)?;
+        self.mount_game_directory(loader, game_dir)?;
+        let root = loader.isolated_root.as_deref().and_then(std::path::Path::to_str).map(str::to_owned)
+            .ok_or_else(|| "non-Unicode Fabric game directory".to_owned())?;
+        let instance = loader
+            .invoke_static(FABRIC, "getInstance", "()Lnet/fabricmc/loader/api/FabricLoader;", &[], rt)?
+            .and_then(JValue::as_ref)
+            .filter(|instance| !instance.is_null())
+            .ok_or_else(|| "Fabric Loader has no installed instance".to_owned())?;
+        let path = path_operations::alloc_path(&mut lock(&self.state), rt, root);
+        loader.invoke_virtual(instance, "setGameDir", "(Ljava/nio/file/Path;)V", &[path], rt)?;
+        Ok(())
+    }
+
     /// Unfiltered insertions for checking addFreshEntity independently of
     /// the game provider's spatial and type query.
     pub fn inserted_entities(&self, level: ObjHandle) -> Vec<JValue> {
@@ -6691,7 +6722,15 @@ fn register_default_mod_shims_with_state(
             data.by_value.insert(object.0, id.clone());
             data.entries.insert(id.clone(), *value);
             match data.id.as_str() {
-                "minecraft:block" => { rt.direct_blocks.insert(object.0, id.clone()); }
+                "minecraft:block" => {
+                    rt.direct_blocks.insert(object.0, id.clone());
+                    if let Some(builder) = rt.block_state_builders.get(&object.0)
+                        && let Some(properties) = rt.state_def_builders.get(builder)
+                    {
+                        let defaults = rt.block_default_props.get(&object.0).cloned().unwrap_or_default();
+                        rt.registered_block_states.insert(id.clone(), crate::mc_thunks::ModdedBlockStateLayout::from_properties(properties, &defaults));
+                    }
+                }
                 "minecraft:item" => { rt.direct_items.insert(id.clone(), object.0); }
                 _ => {}
             }
@@ -7419,7 +7458,7 @@ fn register_default_mod_shims_with_state(
                 if let Some((prop_name, values)) =
                     rt.property_possible_values.get(&prop_handle.0).cloned()
                 {
-                    entries.push((prop_name, values));
+                    entries.push((prop_name, values, prop_handle));
                     continue;
                 }
                 // Fall back to invoking real lifted Property.getName() + getPossibleValues()
@@ -7488,27 +7527,29 @@ fn register_default_mod_shims_with_state(
                 if !values.is_empty() {
                     rt.property_possible_values
                         .insert(prop_handle.0, (prop_name.clone(), values.clone()));
-                    entries.push((prop_name, values));
+                    entries.push((prop_name, values, prop_handle));
                 }
             }
             let target = rt.state_def_builders.entry(builder.0).or_default();
-            for (prop_name, values) in entries {
+            let mut st = lock(state);
+            let captured = st.state_builder_properties.entry(builder.0).or_default();
+            for (prop_name, values, property) in entries {
+                captured.insert(prop_name.clone(), property);
                 target.insert(prop_name, values);
             }
         }
         Ok(Some(JValue::Ref(builder)))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition", "any", "()Lnet/minecraft/world/level/block/state/StateHolder;", |state, rt, _| {
-        let mut st = lock(state);
-        Ok(Some(alloc_block_state(rt, &mut st, JValue::Null, false, Vec::new())))
-    });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition", "any", "()Lnet/minecraft/world/level/block/state/BlockState;", |state, rt, _| {
-        let mut st = lock(state);
-        Ok(Some(alloc_block_state(rt, &mut st, JValue::Null, false, Vec::new())))
-    });
+    for desc in ["()Lnet/minecraft/world/level/block/state/StateHolder;", "()Lnet/minecraft/world/level/block/state/BlockState;"] {
+        reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition", "any", desc, |state, _, args| {
+            let value = object_prop_get(&lock(state), recv_handle(args)?, "first_state");
+            if is_null_value(value) { return Err("StateDefinition.any on an uninitialized definition".into()) }
+            Ok(Some(value))
+        });
+    }
     state_properties::register(loader, &state, &mut count);
     for owner in ["net/minecraft/world/level/block/Block", "net/minecraft/world/level/block/state/BlockBehaviour"] {
-        reg_ctx(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |loader, state, rt, args| {
+        reg_ctx(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", move |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let props = args.get(1).copied().ok_or_else(|| "missing block properties".to_owned())?;
             if is_null_value(props) {
@@ -7519,8 +7560,8 @@ fn register_default_mod_shims_with_state(
             }
             loader.set_instance_field_by_name(handle, "properties", props, rt);
             lock(state).object_props.entry(handle.0).or_default().insert("properties".into(), props);
-            if let Ok(sd) = loader.new_instance("net/minecraft/world/level/block/state/StateDefinition", rt) {
-                loader.set_instance_field_by_name(handle, "stateDefinition", JValue::Ref(sd), rt);
+            if owner == "net/minecraft/world/level/block/Block" && loader.is_instance_of_name(handle, owner, rt) {
+                state_properties::initialize_block_states(loader, state, rt, handle)?;
             }
             Ok(None)
         });
@@ -8596,6 +8637,7 @@ fn register_default_mod_shims_with_state(
     });
     directories::register(loader, &state, &mut count);
     path_operations::register(loader, &state, &mut count);
+    system_streams::register(loader, &state, &mut count);
     reg(loader, &state, &mut count, "java/util/concurrent/atomic/AtomicLong", "VMSupportsCS8", "()Z", |_, _, _| {
         Ok(Some(JValue::I32(1)))
     });

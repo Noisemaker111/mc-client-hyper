@@ -1,9 +1,14 @@
-//! An in-memory namespace for isolated mod execution. File and NIO share
-//! its directories and regular files; nothing reaches the host disk.
+//! An in-memory namespace for isolated mod execution, with an optional
+//! read-only, canonical-root-bounded backing for an authorized game directory.
+//! File and NIO share its directories and regular files; writes and new
+//! entries stay in the in-memory overlay and never reach the host disk.
 //! Unmounted access and unsupported options must stay visible.
 use super::*;
 use crate::classloader::{SHIM_CLASS_DIRECTORY_ATTRIBUTES, SHIM_CLASS_DIRECTORY_PROVIDER};
 use channels::{EXISTS, IsolatedFile};
+use std::collections::BTreeMap;
+use std::fs::{self, File, Metadata};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 const WINDOWS: &str = "java/io/WinNTFileSystem";
@@ -13,22 +18,31 @@ const ACCESS: &str = "(Ljava/nio/file/Path;[Ljava/nio/file/AccessMode;)V";
 const CHANNEL: &str = "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/SeekableByteChannel;";
 const MISSING: &str = "java/nio/file/NoSuchFileException";
 const OPEN_OPTION: &str = "java/nio/file/StandardOpenOption";
+pub(super) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 mod channels;
 mod legacy;
 #[cfg(test)]
 mod tests;
 
+struct Backing {
+    /// Canonical host directory used for containment checks and disk reads.
+    canonical: PathBuf,
+    /// Logical mount root matching `loader.isolated_root` (no `\\?\` prefix).
+    logical: PathBuf,
+}
+
 #[derive(Default)]
 pub(super) struct Directories {
     provider: Option<ObjHandle>,
     file_path_slot: Option<usize>,
+    backing: Option<Backing>,
     entries: HashMap<PathBuf, PathBuf>,
     files: HashMap<PathBuf, IsolatedFile>,
     channels: HashMap<ObjHandle, channels::Channel>,
     /// Attribute snapshots of regular files and the size they reported.
     file_attributes: HashMap<ObjHandle, u64>,
-    /// Legacy `FileOutputStream` sessions keyed by `FileDescriptor` handle.
+    /// Legacy `FileOutputStream` / `FileInputStream` sessions keyed by `FileDescriptor` handle.
     streams: HashMap<ObjHandle, legacy::Stream>,
     stream_ids: u64,
     fd_access: Option<ObjHandle>,
@@ -41,6 +55,21 @@ enum Kind {
     File,
 }
 
+impl HostBoundaryProbe {
+    /// Opt into a read-only, canonical-root-bounded host backing for an
+    /// authorized game directory. Writes and newly created entries stay in
+    /// the in-memory overlay and never reach the host filesystem.
+    pub fn mount_game_directory(
+        &self,
+        loader: &mut ModClassLoader,
+        game_dir: &Path,
+    ) -> Result<(), String> {
+        lock(&self.state)
+            .directories
+            .mount_backing(loader, game_dir)
+    }
+}
+
 fn key(path: &Path) -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(path.as_os_str().to_ascii_lowercase())
@@ -49,13 +78,169 @@ fn key(path: &Path) -> PathBuf {
     }
 }
 
+fn component_eq(left: Component<'_>, right: Component<'_>) -> bool {
+    left == right
+        || (cfg!(windows)
+            && left
+                .as_os_str()
+                .eq_ignore_ascii_case(right.as_os_str()))
+}
+
+fn strip_root_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    let mut parts = path.components();
+    for expected in root.components() {
+        let actual = parts.next()?;
+        if !component_eq(actual, expected) {
+            return None;
+        }
+    }
+    Some(parts.as_path())
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn normalize_logical(path: PathBuf) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in strip_verbatim(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+pub(super) fn read_host_range(
+    file: &mut File,
+    position: u64,
+    out: &mut [u8],
+) -> Result<usize, String> {
+    let len = file
+        .metadata()
+        .map_err(|error| format!("cannot stat backed file: {error}"))?
+        .len();
+    if position >= len || out.is_empty() {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::Start(position))
+        .map_err(|error| format!("cannot seek backed file: {error}"))?;
+    let mut read = 0;
+    while read < out.len() {
+        match file.read(&mut out[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("cannot read backed file: {error}")),
+        }
+    }
+    Ok(read)
+}
+
+impl Backing {
+    /// Inspect an existing path strictly inside the canonical backing root.
+    /// Returns `Ok(None)` when absent; rejects escapes, broken symlinks, and
+    /// non-regular non-directory entries.
+    fn host_entry(&self, path: &Path) -> Result<Option<(PathBuf, Metadata)>, String> {
+        let Some(rel) = strip_root_prefix(path, &self.logical) else {
+            return Err("path outside isolated game directory".into());
+        };
+        let candidate = self.canonical.join(rel);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(format!("cannot inspect backed path: {error}")),
+        }
+        let real = match fs::canonicalize(&candidate) {
+            Ok(real) => real,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err("broken symbolic link in game directory".into());
+            }
+            Err(error) => return Err(format!("cannot canonicalize backed path: {error}")),
+        };
+        if !real.starts_with(&self.canonical) {
+            return Err("path escapes isolated game directory".into());
+        }
+        let meta =
+            fs::metadata(&real).map_err(|error| format!("cannot stat backed path: {error}"))?;
+        if !meta.is_file() && !meta.is_dir() {
+            return Err("unsupported non-regular file in game directory".into());
+        }
+        Ok(Some((real, meta)))
+    }
+
+    fn resolve_existing(&self, path: &Path) -> Result<Option<(PathBuf, bool)>, String> {
+        let Some((real, meta)) = self.host_entry(path)? else {
+            return Ok(None);
+        };
+        let rel = strip_root_prefix(&real, &self.canonical)
+            .ok_or_else(|| "path escapes isolated game directory".to_owned())?;
+        Ok(Some((self.logical.join(rel), meta.is_dir())))
+    }
+}
+
 impl Directories {
+    fn mount_backing(&mut self, loader: &mut ModClassLoader, game_dir: &Path) -> Result<(), String> {
+        let canonical = fs::canonicalize(game_dir)
+            .map_err(|error| format!("cannot canonicalize game directory: {error}"))?;
+        if !canonical.is_dir() {
+            return Err("game directory mount must be a directory".into());
+        }
+        let logical = normalize_logical(
+            std::path::absolute(game_dir)
+                .map_err(|error| format!("cannot resolve game directory: {error}"))?,
+        );
+        if let Some(existing) = &loader.isolated_root {
+            if key(existing) != key(&logical) {
+                return Err("isolated game directory already bound to a different root".into());
+            }
+        } else {
+            loader.use_isolated_game_directory(logical.clone());
+        }
+        if let Some(existing) = &self.backing {
+            return if existing.canonical == canonical && key(&existing.logical) == key(&logical) {
+                Ok(())
+            } else {
+                Err("game directory backing already mounted".into())
+            };
+        }
+        self.backing = Some(Backing { canonical, logical });
+        Ok(())
+    }
+
     fn resolve(&mut self, loader: &ModClassLoader, raw: &str) -> Result<PathBuf, String> {
         let root = loader
             .isolated_root
             .as_deref()
             .ok_or("no isolated directory provider installed")?;
-        if self.entries.is_empty() {
+        if self.backing.is_none() && self.entries.is_empty() {
             for entry in [root.to_owned(), root.join("config"), root.join("mods")] {
                 self.entries.insert(key(&entry), entry);
             }
@@ -67,23 +252,21 @@ impl Directories {
                 let Some(actual) = relative.next() else {
                     return Err("path outside isolated game directory".into());
                 };
-                if actual != expected
-                    && !(cfg!(windows)
-                        && actual
-                            .as_os_str()
-                            .eq_ignore_ascii_case(expected.as_os_str()))
-                {
+                if !component_eq(actual, expected) {
                     return Err("path outside isolated game directory".into());
                 }
             }
         }
         let mut result = root.to_owned();
+        let mut on_disk = self.backing.is_some();
         for part in relative {
             match part {
                 Component::Normal(name) => result.push(name),
                 Component::CurDir => continue,
                 Component::ParentDir if result != root => {
                     result.pop();
+                    on_disk = self.backing.is_some() && !self.files.contains_key(&key(&result));
+                    continue;
                 }
                 _ => return Err("path escapes isolated game directory".into()),
             }
@@ -92,34 +275,151 @@ impl Directories {
                 result = canonical.clone();
             } else if let Some(file) = self.files.get(&name) {
                 result = file.path.clone();
+                on_disk = false;
+            } else if on_disk
+                && let Some(ref backing) = self.backing
+            {
+                if let Some((canonical, is_dir)) = backing.resolve_existing(&result)? {
+                    result = canonical;
+                    on_disk = is_dir;
+                } else {
+                    on_disk = false;
+                }
             }
         }
         Ok(result)
     }
 
-    fn kind(&self, path: &Path) -> Kind {
+    fn kind_checked(&self, path: &Path) -> Result<Kind, String> {
         let name = key(path);
         if self.entries.contains_key(&name) {
-            Kind::Directory
-        } else if self.files.contains_key(&name) {
-            Kind::File
-        } else {
-            Kind::Missing
+            return Ok(Kind::Directory);
         }
+        if self.files.contains_key(&name) {
+            return Ok(Kind::File);
+        }
+        let Some(ref backing) = self.backing else {
+            return Ok(Kind::Missing);
+        };
+        Ok(match backing.host_entry(path)? {
+            Some((_, meta)) if meta.is_dir() => Kind::Directory,
+            Some((_, meta)) if meta.is_file() => Kind::File,
+            _ => Kind::Missing,
+        })
+    }
+
+    fn kind(&self, path: &Path) -> Kind {
+        self.kind_checked(path).unwrap_or(Kind::Missing)
+    }
+
+    pub(super) fn parent_is_directory(&self, path: &Path) -> bool {
+        path.parent()
+            .is_some_and(|parent| self.kind(parent) == Kind::Directory)
+    }
+
+    pub(super) fn open_backed_read(&self, path: &Path) -> Result<Option<File>, String> {
+        if self.files.contains_key(&key(path)) {
+            return Ok(None);
+        }
+        let Some(ref backing) = self.backing else {
+            return Ok(None);
+        };
+        let Some((real, meta)) = backing.host_entry(path)? else {
+            return Ok(None);
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        File::open(&real)
+            .map(Some)
+            .map_err(|error| format!("cannot open backed file: {error}"))
+    }
+
+    /// Copy an existing backed regular file into the in-memory overlay before
+    /// a write or append that preserves its previous contents.
+    pub(super) fn materialize_if_backed(&mut self, path: &Path) -> Result<(), String> {
+        let name = key(path);
+        if self.files.contains_key(&name) {
+            return Ok(());
+        }
+        let Some(ref backing) = self.backing else {
+            return Ok(());
+        };
+        let Some((real, meta)) = backing.host_entry(path)? else {
+            return Ok(());
+        };
+        if !meta.is_file() {
+            return Ok(());
+        }
+        let len = usize::try_from(meta.len())
+            .ok()
+            .filter(|len| *len <= MAX_FILE_BYTES)
+            .ok_or_else(|| "isolated file exceeds 64 MiB".to_owned())?;
+        let mut file = File::open(&real)
+            .map_err(|error| format!("cannot open backed file: {error}"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| "isolated file allocation failed".to_owned())?;
+        file.by_ref()
+            .take((MAX_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut data)
+            .map_err(|error| format!("cannot read backed file: {error}"))?;
+        if data.len() > MAX_FILE_BYTES {
+            return Err("isolated file exceeds 64 MiB".to_owned());
+        }
+        self.files.insert(
+            name,
+            IsolatedFile {
+                path: path.to_owned(),
+                data,
+            },
+        );
+        Ok(())
     }
 
     fn create(&mut self, path: PathBuf) -> Result<(), &'static str> {
         if self.kind(&path) != Kind::Missing {
             return Err(EXISTS);
         }
-        if !path
-            .parent()
-            .is_some_and(|parent| self.entries.contains_key(&key(parent)))
-        {
+        if !self.parent_is_directory(&path) {
             return Err(MISSING);
         }
         self.entries.insert(key(&path), path);
         Ok(())
+    }
+
+    fn list_names(&self, path: &Path) -> Result<Option<Vec<String>>, String> {
+        if self.kind_checked(path)? != Kind::Directory {
+            return Ok(None);
+        }
+        let mut entries = BTreeMap::new();
+        if let Some(backing) = &self.backing
+            && let Some((real, metadata)) = backing.host_entry(path)?
+            && metadata.is_dir()
+        {
+            let Ok(children) = fs::read_dir(real) else {
+                return Ok(None);
+            };
+            for child in children {
+                let Ok(child) = child else {
+                    return Ok(None);
+                };
+                let name = child.file_name();
+                entries.insert(key(Path::new(&name)), name);
+            }
+        }
+        let parent = key(path);
+        for child in self.entries.values().chain(self.files.values().map(|file| &file.path)) {
+            if child.parent().is_some_and(|p| key(p) == parent)
+                && let Some(name) = child.file_name()
+            {
+                entries.insert(key(Path::new(name)), name.to_owned());
+            }
+        }
+        let names = entries.into_values().map(|name| {
+            name.into_string().map_err(|_| "non-Unicode game directory entry".to_owned())
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(names))
     }
 }
 
@@ -135,13 +435,20 @@ pub(super) fn real_path(
         let mut st = lock(state);
         let dirs = &mut st.directories;
         let path = dirs.resolve(loader, absolute)?;
-        if dirs.kind(&path) != Kind::Missing {
+        if dirs.kind_checked(&path)? != Kind::Missing {
             return path
                 .into_os_string()
                 .into_string()
                 .map_err(|_| "non-Unicode isolated path".to_owned().into());
         }
-        if path.ancestors().skip(1).any(|p| dirs.kind(p) == Kind::File) {
+        let mut file_parent = false;
+        for ancestor in path.ancestors().skip(1) {
+            if dirs.kind_checked(ancestor)? == Kind::File {
+                file_parent = true;
+                break;
+            }
+        }
+        if file_parent {
             (
                 "java/nio/file/FileSystemException",
                 Some("The directory name is invalid"),
@@ -257,7 +564,8 @@ pub(super) fn register(
                     return Ok(Some(JValue::I32(0)));
                 }
                 let path = dirs.resolve(loader, &value)?;
-                let result = match (method, dirs.kind(&path)) {
+                let kind = dirs.kind_checked(&path)?;
+                let result = match (method, kind) {
                     ("createDirectory0", _) => i32::from(dirs.create(path).is_ok()),
                     // Every mounted entry is readable, writable and executable.
                     ("checkAccess0", kind) => i32::from(kind != Kind::Missing),
@@ -269,6 +577,37 @@ pub(super) fn register(
             },
         );
     }
+    reg_ctx(
+        loader,
+        state,
+        count,
+        WINDOWS,
+        "list0",
+        "(Ljava/io/File;)[Ljava/lang/String;",
+        |loader, state, rt, args| {
+            let names = {
+                let mut st = lock(state);
+                let dirs = &mut st.directories;
+                let slot = dirs.file_path_slot.ok_or_else(|| "uninitialized File.path slot".to_owned())?;
+                let file = recv_handle(&args[1..])?;
+                let value = rt.heap.get_field(file, slot).ok()
+                    .and_then(|value| heap_string(rt, value))
+                    .ok_or_else(|| "invalid File.path".to_owned())?;
+                if value.is_empty() {
+                    return Ok(Some(JValue::Null));
+                }
+                let path = dirs.resolve(loader, &value)?;
+                dirs.list_names(&path)?
+            };
+            let Some(names) = names else {
+                return Ok(Some(JValue::Null));
+            };
+            let elements: Vec<_> = names.into_iter()
+                .map(|name| JValue::Ref(rt.heap.alloc_string(name)))
+                .collect();
+            Ok(Some(alloc_object_array(rt, &elements)))
+        },
+    );
     reg_ctx(
         loader,
         state,
@@ -332,7 +671,7 @@ pub(super) fn register(
             // and Files.notExists.
             let mut st = lock(state);
             let path = resolve_path(&mut st, loader, rt, args)?;
-            if st.directories.kind(&path) == Kind::Missing {
+            if st.directories.kind_checked(&path)? == Kind::Missing {
                 return Err(exception(loader, rt, MISSING));
             }
             Ok(None)
@@ -361,7 +700,7 @@ pub(super) fn register(
             let plan = planned.map_err(|class| exception(loader, rt, class))?;
             let handle = channels::alloc_channel(loader, rt)?;
             let mut st = lock(state);
-            let channel = st.directories.apply(plan);
+            let channel = st.directories.apply_checked(plan)?;
             st.directories.channels.insert(handle, channel);
             Ok(Some(JValue::Ref(handle)))
         },
@@ -377,7 +716,7 @@ pub(super) fn register(
             let mut st = lock(state);
             let path = nio_path(&mut st, loader, rt, args)?;
             Ok(Some(JValue::I32(i32::from(
-                st.directories.kind(&path) != Kind::Missing,
+                st.directories.kind_checked(&path)? != Kind::Missing,
             ))))
         },
     );
@@ -414,7 +753,7 @@ pub(super) fn register(
                 }
                 let mut st = lock(state);
                 let path = nio_path(&mut st, loader, rt, args)?;
-                if st.directories.kind(&path) == Kind::Missing {
+                if st.directories.kind_checked(&path)? == Kind::Missing {
                     if method == "readAttributesIfExists" {
                         return Ok(Some(JValue::Null));
                     }

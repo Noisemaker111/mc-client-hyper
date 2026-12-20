@@ -1,14 +1,16 @@
 //! Read the MMT VersionMap.Table v1 snapshot once per classpath.
 //! Link symbols in parsed classes, leaving string literals and the on-disk jars alone.
 use super::{ClassLoadError, CpEntry, LoadedClass, cp_member_ref, cp_utf8, invalid};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
+use std::sync::OnceLock;
 
 type Index = HashMap<String, (u32, u32)>;
 
 pub struct Intermediary {
     pool: Vec<String>,
     classes: HashMap<String, u32>,
+    named_classes: HashMap<String, String>,
     methods: Index,
     fields: Index,
 }
@@ -73,9 +75,14 @@ impl Intermediary {
         if classes.is_empty() || !data.is_empty() {
             return Err(bad());
         }
+        let named_classes = classes
+            .iter()
+            .map(|(source, &target)| (pool[target as usize].clone(), source.clone()))
+            .collect();
         Ok(Self {
             pool,
             classes,
+            named_classes,
             methods,
             fields,
         })
@@ -123,6 +130,80 @@ impl Intermediary {
         }
     }
 
+    fn inherited_member<'a>(
+        &'a self,
+        superclass: Option<&str>,
+        interfaces: &[String],
+        name: &'a str,
+        desc: &str,
+    ) -> &'a str {
+        if let Some(parent) = superclass {
+            let mapped = self.game_member(parent, name, desc);
+            if mapped != name {
+                return mapped;
+            }
+        }
+        let mut matches = interfaces
+            .iter()
+            .map(|owner| self.game_member(owner, name, desc))
+            .filter(|candidate| *candidate != name);
+        let first = matches.next().unwrap_or(name);
+        if matches.any(|candidate| candidate != first) {
+            name
+        } else {
+            first
+        }
+    }
+
+    fn game_member<'a>(&'a self, owner: &str, name: &'a str, desc: &str) -> &'a str {
+        let direct = self.member(owner, name, desc);
+        if direct != name || (!name.starts_with("method_") && !name.starts_with("field_")) {
+            return direct;
+        }
+        static HIERARCHY: OnceLock<HashMap<&str, Vec<&str>>> = OnceLock::new();
+        let hierarchy = HIERARCHY.get_or_init(|| {
+            include_str!("block_hierarchy_1_21_1.tsv")
+                .lines()
+                .map(|row| {
+                    let mut columns = row.split('\t');
+                    let owner = columns.next().expect("stock class name");
+                    (owner, columns.filter(|name| !name.is_empty()).collect())
+                })
+                .collect()
+        });
+        let Some(&named) = self.classes.get(owner) else {
+            return name;
+        };
+        let mut level = vec![self.pool[named as usize].as_str()];
+        let mut visited = HashSet::new();
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            let mut found = None;
+            for class in level {
+                if !visited.insert(class) {
+                    continue;
+                }
+                if let Some(source) = self.named_classes.get(class) {
+                    let value = self.member(source, name, desc);
+                    if value != name {
+                        if found.is_some_and(|prior| prior != value) {
+                            return name;
+                        }
+                        found = Some(value);
+                    }
+                }
+                if let Some(parents) = hierarchy.get(class) {
+                    next.extend(parents.iter().copied())
+                }
+            }
+            if let Some(value) = found {
+                return value;
+            }
+            level = next;
+        }
+        name
+    }
+
     pub(super) fn link(&self, class: &mut LoadedClass) -> Result<(), ClassLoadError> {
         fn append(cp: &mut Vec<CpEntry>, entry: CpEntry) -> Result<u16, ClassLoadError> {
             let index = u16::try_from(cp.len()).map_err(|_| invalid("linked pool overflow"))?;
@@ -150,10 +231,36 @@ impl Intermediary {
                 _ => continue,
             };
             let (owner, name, desc) = cp_member_ref(cp, i as u16)?;
-            if !self.classes.contains_key(&owner) {
-                continue;
-            }
-            let mapped = self.member(&owner, &name, &desc);
+            let mapped = if self.classes.contains_key(&owner) {
+                self.game_member(&owner, &name, &desc)
+            } else if owner == class.name {
+                // javac can use the mod class as the symbolic owner of a
+                // game field or method inherited from its direct superclass.
+                let declared_here = if desc.starts_with('(') {
+                    class.methods.iter().any(|method| {
+                        method.name == name
+                            && method.descriptor == desc
+                            && (method.is_static || method.access_flags & 0x0002 != 0)
+                    })
+                } else {
+                    class
+                        .fields
+                        .iter()
+                        .any(|field| field.name == name && field.descriptor == desc)
+                };
+                if declared_here {
+                    &name
+                } else {
+                    self.inherited_member(
+                        class.super_name.as_deref(),
+                        &class.interfaces,
+                        &name,
+                        &desc,
+                    )
+                }
+            } else {
+                &name
+            };
             if mapped == name {
                 continue;
             }
@@ -215,19 +322,29 @@ impl Intermediary {
                 _ => unreachable!(),
             }
         }
-        for name in class.super_name.iter_mut().chain(&mut class.interfaces) {
-            *name = self.class(name).to_owned();
-        }
         for field in &mut class.fields {
             field.descriptor = self.descriptor(&field.descriptor);
         }
         for method in &mut class.methods {
+            if !method.is_static && method.access_flags & 0x0002 == 0 {
+                method.name = self
+                    .inherited_member(
+                        class.super_name.as_deref(),
+                        &class.interfaces,
+                        &method.name,
+                        &method.descriptor,
+                    )
+                    .to_owned();
+            }
             method.descriptor = self.descriptor(&method.descriptor);
             for handler in &mut method.exception_table {
                 if let Some(name) = &mut handler.catch_type {
                     *name = self.class(name).to_owned();
                 }
             }
+        }
+        for name in class.super_name.iter_mut().chain(&mut class.interfaces) {
+            *name = self.class(name).to_owned();
         }
         Ok(())
     }
@@ -241,6 +358,7 @@ mod tests {
         let map = Intermediary {
             pool: vec!["api/Thing".into(), "open".into(), "(Lx;)V".into()],
             classes: HashMap::from([("x".into(), 0)]),
+            named_classes: HashMap::from([("api/Thing".into(), "x".into())]),
             methods: HashMap::from([("x.method_17".into(), (1, 2))]),
             fields: HashMap::new(),
         };

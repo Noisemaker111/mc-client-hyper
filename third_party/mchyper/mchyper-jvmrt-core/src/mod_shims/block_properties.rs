@@ -4,6 +4,8 @@
 use super::*;
 use crate::classloader::{CapturedLambda, SHIM_CLASS_BLOCK_PROPERTIES, SHIM_CLASS_ITEM_PROPERTIES};
 
+mod stock_settings;
+
 const OWNER: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
 const ONE: &str = "(F)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
 const TWO: &str = "(FF)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;";
@@ -437,6 +439,10 @@ fn copy_source(
             return Ok(CopySource::Snapshot(block));
         }
     }
+    drop(st);
+    if stock_settings::load(loader, state, rt, block)? {
+        return Ok(CopySource::Snapshot(block));
+    }
     Err(format!(
         "{OWNER} copy source {block:?} has no readable properties \
          (need BlockBehaviour.properties or a stored properties snapshot)"
@@ -522,6 +528,7 @@ pub(super) fn register(
     state: &Arc<Mutex<ShimState>>,
     count: &mut usize,
 ) {
+    stock_settings::register(loader, state, count);
     for (method, field, enabled) in [
         ("noOcclusion", "canOcclude", false),
         ("noCollission", "hasCollision", false),
@@ -984,6 +991,85 @@ mod tests {
     }
 
     #[test]
+    fn stock_block_copies_preserve_values_and_callback_identity() {
+        let mut loader = ModClassLoader::new();
+        let (_, state) = register_default_mod_shims_with_state(&mut loader);
+        let mut rt = McRuntime::new();
+        for (field, time, light, color) in [
+            ("ENCHANTING_TABLE", 5.0, 7, "COLOR_RED"),
+            ("OBSIDIAN", 50.0, 0, "COLOR_BLACK"),
+        ] {
+            let block = loader
+                .resolve_static_field_shim(
+                    "net/minecraft/world/level/block/Blocks",
+                    field,
+                    "Lnet/minecraft/world/level/block/Block;",
+                    &mut rt,
+                )
+                .unwrap();
+            let one = copy_properties(&mut loader, &state, &mut rt, &[block], true)
+                .unwrap()
+                .and_then(JValue::as_ref)
+                .unwrap();
+            let two = copy_properties(&mut loader, &state, &mut rt, &[block], true)
+                .unwrap()
+                .and_then(JValue::as_ref)
+                .unwrap();
+            assert_ne!(one, two);
+            let fields = lock(&state).object_props[&one.0].clone();
+            assert_eq!(fields, lock(&state).object_props[&two.0]);
+            assert_eq!(
+                fields.len(),
+                LEGACY_COPY_FIELDS.len() + FULL_COPY_EXTRA_FIELDS.len()
+            );
+            assert_eq!(fields["destroyTime"], JValue::F64(time));
+            assert_eq!(fields["explosionResistance"], JValue::F64(1200.0));
+            assert_eq!(fields["isViewBlocking"], fields["isSuffocating"]);
+            assert_eq!(
+                loader.invoke_virtual(
+                    fields["lightEmission"].as_ref().unwrap(),
+                    "applyAsInt",
+                    "(Ljava/lang/Object;)I",
+                    &[JValue::Null],
+                    &mut rt
+                ),
+                Ok(Some(JValue::I32(light)))
+            );
+            let color = loader
+                .resolve_static_field_shim(
+                    "net/minecraft/world/level/material/MapColor",
+                    color,
+                    "Lnet/minecraft/world/level/material/MapColor;",
+                    &mut rt,
+                )
+                .unwrap();
+            assert_eq!(
+                loader.invoke_virtual(
+                    fields["mapColor"].as_ref().unwrap(),
+                    "apply",
+                    APPLY,
+                    &[JValue::Null],
+                    &mut rt
+                ),
+                Ok(Some(color))
+            );
+            write(
+                &loader,
+                &state,
+                &mut rt,
+                one,
+                "destroyTime",
+                JValue::F64(1.0),
+            )
+            .unwrap();
+            assert_eq!(
+                lock(&state).object_props[&two.0]["destroyTime"],
+                JValue::F64(time)
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires MCHYPER_MAPPED_SERVER_JAR with Minecraft 1.21.1 mapped classes"]
     fn mapped_properties_expose_mutations_to_compiled_field_reads() {
         use crate::platform_loader::PlatformClassIndex;
@@ -1390,11 +1476,27 @@ mod tests {
         probe.set_object_prop(src, "lootTableSupplier", supplier);
         let block = rt.heap.alloc_instance(ClassId::OBJECT, 0);
         let init = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
-        loader.invoke_static("net/minecraft/world/level/block/Block", "<init>", init,
-            &[JValue::Ref(block), JValue::Ref(src)], &mut rt).unwrap();
+        loader
+            .invoke_static(
+                "net/minecraft/world/level/block/Block",
+                "<init>",
+                init,
+                &[JValue::Ref(block), JValue::Ref(src)],
+                &mut rt,
+            )
+            .unwrap();
         for bad in [JValue::Null, sound] {
-            assert!(loader.invoke_static("net/minecraft/world/level/block/Block", "<init>", init,
-                &[JValue::Ref(block), bad], &mut rt).is_err());
+            assert!(
+                loader
+                    .invoke_static(
+                        "net/minecraft/world/level/block/Block",
+                        "<init>",
+                        init,
+                        &[JValue::Ref(block), bad],
+                        &mut rt
+                    )
+                    .is_err()
+            );
         }
         let copy_of = |loader: &mut ModClassLoader, rt: &mut McRuntime, method: &str| {
             loader
@@ -1792,7 +1894,10 @@ mod tests {
             ),
             Ok(Some(JValue::Ref(p)))
         );
-        assert_eq!(probe.object_prop(p, "dc:minecraft:jukebox_playable"), sentinel);
+        assert_eq!(
+            probe.object_prop(p, "dc:minecraft:jukebox_playable"),
+            sentinel
+        );
         // Builder.set(type, null) removes the entry.
         loader
             .invoke_virtual(
@@ -1803,7 +1908,10 @@ mod tests {
                 &mut rt,
             )
             .unwrap();
-        assert_eq!(probe.object_prop(p, "dc:minecraft:jukebox_playable"), JValue::Null);
+        assert_eq!(
+            probe.object_prop(p, "dc:minecraft:jukebox_playable"),
+            JValue::Null
+        );
         // Supplier overload: type is supplier.get(), evaluated at call time.
         let type_for_supplier = jukebox_type;
         reg_ctx(
@@ -1838,7 +1946,10 @@ mod tests {
             ),
             Ok(Some(JValue::Ref(p)))
         );
-        assert_eq!(probe.object_prop(p, "dc:minecraft:jukebox_playable"), sentinel);
+        assert_eq!(
+            probe.object_prop(p, "dc:minecraft:jukebox_playable"),
+            sentinel
+        );
         // A throwing supplier propagates its own exception and writes nothing.
         let marker = rt.heap.alloc_instance(SHIM_CLASS_ILLEGAL_STATE, 0);
         reg_ctx(
@@ -1868,7 +1979,10 @@ mod tests {
             loader.invoke_virtual(p, "component", COMPONENT_SUPPLIER, &[throwing, replacement], &mut rt),
             Err(ClassLoadError::JavaException { object, .. }) if object == marker
         ));
-        assert_eq!(probe.object_prop(p, "dc:minecraft:jukebox_playable"), sentinel);
+        assert_eq!(
+            probe.object_prop(p, "dc:minecraft:jukebox_playable"),
+            sentinel
+        );
         assert!(matches!(
             loader.invoke_virtual(p, "component", COMPONENT_SUPPLIER, &[JValue::Null, sentinel], &mut rt),
             Err(ClassLoadError::JavaException { class, .. }) if class == "java/lang/NullPointerException"

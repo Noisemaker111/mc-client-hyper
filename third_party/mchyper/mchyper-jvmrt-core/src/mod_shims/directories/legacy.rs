@@ -25,6 +25,7 @@ const SYNC_FAILED: &str = "java/io/SyncFailedException";
 
 pub(super) struct Stream {
     file: PathBuf,
+    host: Option<File>,
     append: bool,
     readable: bool,
     writable: bool,
@@ -33,9 +34,16 @@ pub(super) struct Stream {
 }
 
 impl Directories {
-    fn parent_is_directory(&self, path: &Path) -> bool {
-        path.parent()
-            .is_some_and(|parent| self.entries.contains_key(&key(parent)))
+    fn stream_len(&self, stream: &Stream) -> Result<u64, String> {
+        if let Some(file) = self.files.get(&stream.file) {
+            Ok(file.data.len() as u64)
+        } else if let Some(host) = stream.host.as_ref() {
+            host.metadata()
+                .map(|meta| meta.len())
+                .map_err(|error| format!("cannot stat backed file: {error}"))
+        } else {
+            Err("isolated stream lost its file".to_owned())
+        }
     }
 
     /// `CREATE_NEW`: Ok(true) created an empty file, Ok(false) when a file
@@ -72,8 +80,19 @@ impl Directories {
         match self.kind(&path) {
             Kind::Directory => return Err(FNF),
             Kind::File => {
-                if !append && let Some(file) = self.files.get_mut(&key(&path)) {
-                    file.data.clear();
+                let name = key(&path);
+                if !append {
+                    if let Some(file) = self.files.get_mut(&name) {
+                        file.data.clear();
+                    } else {
+                        self.files.insert(
+                            name,
+                            IsolatedFile {
+                                path: path.clone(),
+                                data: Vec::new(),
+                            },
+                        );
+                    }
                 }
             }
             Kind::Missing => {
@@ -93,6 +112,7 @@ impl Directories {
             fd,
             Stream {
                 file: key(&path),
+                host: None,
                 append,
                 readable: false,
                 writable: true,
@@ -104,10 +124,15 @@ impl Directories {
     }
 
     /// `FileInputStream.open0`: `OPEN_EXISTING` for reading. Only an
-    /// already-isolated regular file opens; a missing path (including a
-    /// missing parent) and a directory throw `FileNotFoundException`
-    /// and create nothing.
-    pub(super) fn fis_open(&mut self, fd: ObjHandle, path: PathBuf) -> Result<(), &'static str> {
+    /// already-isolated or backed regular file opens; a missing path
+    /// (including a missing parent) and a directory throw
+    /// `FileNotFoundException` and create nothing.
+    pub(super) fn fis_open_with(
+        &mut self,
+        fd: ObjHandle,
+        path: PathBuf,
+        host: Option<File>,
+    ) -> Result<(), &'static str> {
         if self.kind(&path) != Kind::File {
             return Err(FNF);
         }
@@ -115,6 +140,7 @@ impl Directories {
             fd,
             Stream {
                 file: key(&path),
+                host,
                 append: false,
                 readable: true,
                 writable: false,
@@ -123,6 +149,12 @@ impl Directories {
             },
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fis_open(&mut self, fd: ObjHandle, path: PathBuf) -> Result<(), &'static str> {
+        let host = self.open_backed_read(&path).expect("test open failed");
+        self.fis_open_with(fd, path, host)
     }
 
     fn stream_of(&self, fd: ObjHandle) -> Result<&Stream, String> {
@@ -150,11 +182,7 @@ impl Directories {
         }
         let file_key = stream.file.clone();
         let position = stream.position;
-        let count = {
-            let file = self
-                .files
-                .get(&file_key)
-                .ok_or_else(|| "isolated stream lost its file".to_owned())?;
+        let count = if let Some(file) = self.files.get(&file_key) {
             let start = usize::try_from(position)
                 .map_err(|_| "isolated stream position overflow".to_owned())?;
             if start >= file.data.len() {
@@ -162,6 +190,21 @@ impl Directories {
             }
             let count = out.len().min(file.data.len() - start);
             out[..count].copy_from_slice(&file.data[start..start + count]);
+            count
+        } else {
+            let Some(host) = self
+                .streams
+                .get_mut(&fd)
+                .expect("stream checked above")
+                .host
+                .as_mut()
+            else {
+                return Err("isolated stream lost its file".to_owned());
+            };
+            let count = read_host_range(host, position, out)?;
+            if count == 0 {
+                return Ok(Ok(-1));
+            }
             count
         };
         // The position is shared by every stream on this descriptor.
@@ -182,11 +225,7 @@ impl Directories {
         if !stream.open {
             return Ok(Err(IOE));
         }
-        let file = self
-            .files
-            .get(&stream.file)
-            .ok_or_else(|| "isolated stream lost its file".to_owned())?;
-        Ok(Ok(file.data.len() as u64))
+        Ok(Ok(self.stream_len(stream)?))
     }
 
     /// Ok(value) is the shared file position; same error split as above.
@@ -211,11 +250,7 @@ impl Directories {
         if !stream.open {
             return Ok(Err(IOE));
         }
-        let file = self
-            .files
-            .get(&stream.file)
-            .ok_or_else(|| "isolated stream lost its file".to_owned())?;
-        let remaining = (file.data.len() as u64).saturating_sub(stream.position);
+        let remaining = self.stream_len(stream)?.saturating_sub(stream.position);
         Ok(Ok(remaining.min(i32::MAX as u64) as i32))
     }
 
@@ -275,7 +310,7 @@ impl Directories {
             usize::try_from(start).map_err(|_| "isolated stream position overflow".to_owned())?;
         let end = start
             .checked_add(bytes.len())
-            .filter(|end| *end <= 64 * 1024 * 1024)
+            .filter(|end| *end <= MAX_FILE_BYTES)
             .ok_or_else(|| "isolated file exceeds 64 MiB".to_owned())?;
         if file.data.len() < end {
             file.data
@@ -297,6 +332,7 @@ impl Directories {
             .get_mut(&fd)
             .ok_or_else(|| "FileDescriptor is not an isolated stream".to_owned())?;
         stream.open = false;
+        stream.host = None;
         Ok(())
     }
 
@@ -425,6 +461,9 @@ pub(super) fn register(
             let id = {
                 let mut st = lock(state);
                 let path = st.directories.resolve(loader, &raw)?;
+                if append {
+                    st.directories.materialize_if_backed(&path)?;
+                }
                 st.directories
                     .fos_open(fd, path, append)
                     .map_err(|class| exception(loader, rt, class))?;
@@ -527,8 +566,9 @@ pub(super) fn register(
             let id = {
                 let mut st = lock(state);
                 let path = st.directories.resolve(loader, &raw)?;
+                let host = st.directories.open_backed_read(&path)?;
                 st.directories
-                    .fis_open(fd, path)
+                    .fis_open_with(fd, path, host)
                     .map_err(|class| exception(loader, rt, class))?;
                 st.directories.stream_ids += 1;
                 st.directories.stream_ids

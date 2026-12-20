@@ -679,6 +679,10 @@ pub const SHIM_CLASS_BOOLEAN_PROPERTY: ClassId = ClassId(1049);
 pub const SHIM_CLASS_INTEGER_PROPERTY: ClassId = ClassId(1050);
 pub const SHIM_CLASS_ENUM_PROPERTY: ClassId = ClassId(1051);
 pub const SHIM_CLASS_DIRECTION_PROPERTY: ClassId = ClassId(1052);
+/// A placement context supplied by the game host.
+pub const SHIM_CLASS_BLOCK_PLACE_CONTEXT: ClassId = ClassId(1053);
+/// A JVM standard output or error stream backed by the host.
+pub const SHIM_CLASS_SYSTEM_OUTPUT: ClassId = ClassId(1054);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -1792,6 +1796,7 @@ pub struct ModClassLoader {
     static_field_shims: BTreeMap<(String, String, String), ContextFieldShimFn>,
     exact_field_owners: BTreeSet<&'static str>,
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
+    shim_instance_fields: BTreeMap<ObjHandle, BTreeMap<(&'static str, &'static str, &'static str), JValue>>,
     class_objects: BTreeMap<ObjHandle, String>,
     annotation_values: BTreeMap<ObjHandle, BTreeMap<String, AnnVal>>,
     annotation_instances: BTreeMap<(String, Option<String>, String), ObjHandle>,
@@ -2816,7 +2821,8 @@ impl ModClassLoader {
             return encode_jvalue_bits(val);
         }
         let Some(slot) = self.field_slot(&owner, &name, &descriptor) else {
-            return encode_jvalue_bits(default_value(&descriptor));
+            return encode_jvalue_bits(self.shim_instance_field(handle, &owner, &name, &descriptor)
+                .unwrap_or_else(|| default_value(&descriptor)));
         };
         match rt.heap.get_field(handle, slot) {
             Ok(JValue::Null) => encode_jvalue_bits(default_value(&descriptor)),
@@ -3311,6 +3317,22 @@ impl ModClassLoader {
         slot.is_some_and(|s| rt.heap.set_field(handle, s, value).is_ok())
     }
 
+    /// Store an instance field owned by a Java boundary constructor when the
+    /// declaring class has no loaded object layout.
+    pub(crate) fn set_shim_instance_field(
+        &mut self, handle: ObjHandle, field: (&'static str, &'static str, &'static str),
+        value: JValue,
+    ) {
+        self.shim_instance_fields.entry(handle).or_default().insert(field, value);
+    }
+
+    fn shim_instance_field(&mut self, handle: ObjHandle, owner: &str, name: &str, descriptor: &str) -> Option<JValue> {
+        let fields = self.shim_instance_fields.get(&handle)?;
+        let (&(declaring, _, _), &value) = fields.iter()
+            .find(|((_, key, ty), _)| *key == name && *ty == descriptor)?;
+        self.is_assignable_from(declaring, owner).then_some(value)
+    }
+
     /// Returns all explicitly loaded classes carrying `@Mod("...")`
     /// (`(class_name, mod_id, init_descriptors)`), sorted deterministically.
     pub fn mod_entrypoints(&self) -> Vec<(String, String, Vec<String>)> {
@@ -3686,7 +3708,7 @@ impl ModClassLoader {
         None
     }
 
-    fn ensure_class_id(&mut self, name: &str) -> ClassId {
+    pub(crate) fn ensure_class_id(&mut self, name: &str) -> ClassId {
         if let Some(id) = self.class_ids.get(name) {
             return *id;
         }
@@ -4108,6 +4130,11 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_LIST => &["net/neoforged/fml/ModList"],
             SHIM_CLASS_MENU_TYPE => &["net/minecraft/world/inventory/MenuType"],
             SHIM_CLASS_BLOCK_ENTITY_TYPE => &["net/minecraft/world/level/block/entity/BlockEntityType"],
+            SHIM_CLASS_BLOCK_PLACE_CONTEXT => &[
+                "net/minecraft/world/item/context/BlockPlaceContext",
+                "net/minecraft/world/item/context/UseOnContext",
+            ],
+            SHIM_CLASS_SYSTEM_OUTPUT => &["java/io/PrintStream"],
             SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
             SHIM_CLASS_SLF4J_LOGGER => &["org/slf4j/Logger"],
             SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
@@ -5819,11 +5846,14 @@ impl ModClassLoader {
                             // inherited from an external superclass whose
                             // layout is unavailable: consume the receiver
                             // (and store value) with descriptor defaults.
-                            let _receiver = pop(&mut stack)?;
+                            let receiver = pop(&mut stack)?;
                             if op == 0xB5 {
                                 let _value = pop(&mut stack)?;
                             } else {
-                                stack.push(default_value(&descriptor));
+                                let value = receiver.as_ref().and_then(|handle| self.shim_instance_field(
+                                    handle, &ref_class, &field_name, &descriptor,
+                                ));
+                                stack.push(value.unwrap_or_else(|| default_value(&descriptor)));
                             }
                             continue;
                         }

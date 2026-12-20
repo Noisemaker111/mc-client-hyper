@@ -151,6 +151,59 @@ pub enum ClassByteSource {
     },
 }
 
+/// Execution side used when filtering Fabric `fabric.mod.json` declarations
+/// and nested `jars[].file` providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FabricSide {
+    /// Server side: excludes `environment: "client"` (and legacy `side: "client"`
+    /// when `schemaVersion != 1`).
+    Server,
+    /// Client side: excludes `environment: "server"` (and legacy `side: "server"`
+    /// when `schemaVersion != 1`).
+    Client,
+}
+
+/// One selected nested Fabric provider declared via `jars[].file`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FabricNestedProvider {
+    /// Declared Fabric mod ID.
+    pub id: String,
+    /// Declared Fabric mod version string.
+    pub version: String,
+    /// Outer archive declaring this nested jar in `jars[].file`.
+    pub outer_jar: PathBuf,
+    /// Exact archive entry path from `jars[].file`.
+    pub inner_file: String,
+    /// Active-side lifecycle entrypoints declared by this embedded provider
+    /// (`main`/`server` on server, `main`/`client` on client). Recorded
+    /// explicitly because indexing provides classes/resources without running
+    /// embedded entrypoints.
+    pub active_entrypoints: Vec<(String, Vec<String>)>,
+}
+
+/// Summary of Fabric `jars[].file` provider resolution.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FabricProviderReport {
+    /// Nested providers selected into the class index in deterministic order.
+    pub selected: Vec<FabricNestedProvider>,
+    /// Declared nested jars skipped because their metadata targets the opposite side:
+    /// `(id, version, inner_file)`.
+    pub skipped_wrong_side: Vec<(String, String, String)>,
+    /// Declared nested jars shadowed by a top-level jar or a strictly higher-version
+    /// nested jar with the same mod ID: `(id, version, reason)`.
+    pub shadowed: Vec<(String, String, String)>,
+}
+
+impl FabricProviderReport {
+    /// Selected nested providers that declare active-side entrypoints which
+    /// were NOT executed during class indexing.
+    pub fn unexecuted_entrypoints(&self) -> impl Iterator<Item = &FabricNestedProvider> {
+        self.selected
+            .iter()
+            .filter(|provider| !provider.active_entrypoints.is_empty())
+    }
+}
+
 /// Index over every `.class` entry and `META-INF/services/*` provider file
 /// in a tree of jar/jmod files.
 #[derive(Debug, Default, Clone)]
@@ -409,6 +462,30 @@ impl PlatformClassIndex {
             a.cmp(b).then_with(|| resource_order(first).cmp(&resource_order(second)))
         });
         index
+    }
+
+    /// Indexes Fabric jars and only their declared `jars[].file` nested jars
+    /// for `side`, reading exact root `fabric.mod.json` directly from each
+    /// outer archive. Never stages inner jars to disk, never scans undeclared
+    /// `META-INF/jars/` or `META-INF/jarjar/` entries, and never executes
+    /// embedded lifecycle entrypoints.
+    pub fn from_fabric_jars(
+        jar_paths: Vec<PathBuf>,
+        side: FabricSide,
+    ) -> Result<(Self, FabricProviderReport), String> {
+        let jars = jar_paths.into_iter().map(|path| (path, None)).collect();
+        from_fabric_jars_inner(jars, side, true)
+    }
+
+    /// Like [`Self::from_fabric_jars`], for callers that already hold
+    /// out-of-band `fabric.mod.json` text for some jars. `Some(json)` parses
+    /// that descriptor instead of reading it from the archive; `None` treats
+    /// the archive as a plain jar with no Fabric metadata or nested jars.
+    pub fn from_fabric_jars_with_metadata(
+        jars: Vec<(PathBuf, Option<String>)>,
+        side: FabricSide,
+    ) -> Result<(Self, FabricProviderReport), String> {
+        from_fabric_jars_inner(jars, side, false)
     }
 
     /// Classpath resources can occur in multiple archives. A lookup must
@@ -720,6 +797,30 @@ fn parse_central_directory(
     }
 }
 
+fn read_nested_central_directory(bytes: &[u8]) -> Option<(&[u8], u64)> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    let tail_len = bytes.len().min(22 + 65_535);
+    let tail_start = bytes.len() - tail_len;
+    let eocd_rel = find_eocd(&bytes[tail_start..])?;
+    let eocd = tail_start + eocd_rel;
+    let count_u16 = u16le(bytes, eocd + 10)?;
+    let size_u32 = u32le(bytes, eocd + 12)?;
+    let offset_u32 = u32le(bytes, eocd + 16)?;
+    if count_u16 == 0xFFFF || size_u32 == 0xFFFF_FFFF || offset_u32 == 0xFFFF_FFFF {
+        return None;
+    }
+    let cd_size = usize::try_from(size_u32).ok()?;
+    let cd_offset = usize::try_from(offset_u32).ok()?;
+    if cd_size == 0 || cd_size > 256 * 1024 * 1024 {
+        return None;
+    }
+    let cd_end = cd_offset.checked_add(cd_size)?;
+    let cd = bytes.get(cd_offset..cd_end)?;
+    Some((cd, u64::from(count_u16)))
+}
+
 fn scan_nested_jar_bytes(
     bytes: &[u8],
     jar_idx: usize,
@@ -728,45 +829,12 @@ fn scan_nested_jar_bytes(
     out_services: &mut Vec<(String, ClassByteSource)>,
     resources: &mut Vec<(Box<str>, ClassByteSource)>,
 ) {
-    if bytes.len() < 22 {
-        return;
-    }
-    let tail_len = bytes.len().min(22 + 65_535);
-    let tail_start = bytes.len() - tail_len;
-    let Some(eocd_rel) = find_eocd(&bytes[tail_start..]) else {
-        return;
-    };
-    let eocd = tail_start + eocd_rel;
-    let Some(count_u16) = u16le(bytes, eocd + 10) else {
-        return;
-    };
-    let Some(size_u32) = u32le(bytes, eocd + 12) else {
-        return;
-    };
-    let Some(offset_u32) = u32le(bytes, eocd + 16) else {
-        return;
-    };
-    if count_u16 == 0xFFFF || size_u32 == 0xFFFF_FFFF || offset_u32 == 0xFFFF_FFFF {
-        return;
-    }
-    let Ok(cd_size) = usize::try_from(size_u32) else {
-        return;
-    };
-    let Ok(cd_offset) = usize::try_from(offset_u32) else {
-        return;
-    };
-    if cd_size == 0 || cd_size > 256 * 1024 * 1024 {
-        return;
-    }
-    let Some(cd_end) = cd_offset.checked_add(cd_size) else {
-        return;
-    };
-    let Some(cd) = bytes.get(cd_offset..cd_end) else {
+    let Some((cd, count)) = read_nested_central_directory(bytes) else {
         return;
     };
     parse_central_directory(
         cd,
-        u64::from(count_u16),
+        count,
         false,
         |class_name, class_entry_loc| {
             out.push((
@@ -799,6 +867,50 @@ fn scan_nested_jar_bytes(
     );
 }
 
+fn read_file_central_directory(file: &mut File) -> Option<(Vec<u8>, u64, u64)> {
+    let file_len = file.metadata().map(|meta| meta.len()).ok()?;
+    if file_len < 22 {
+        return None;
+    }
+    let tail_len = file_len.min(22 + 65_535) as usize;
+    let tail_start = file_len - tail_len as u64;
+    let mut tail = vec![0_u8; tail_len];
+    if file.seek(SeekFrom::Start(tail_start)).is_err() || file.read_exact(&mut tail).is_err() {
+        return None;
+    }
+    let eocd_pos = find_eocd(&tail)?;
+    let eocd_file_pos = tail_start + eocd_pos as u64;
+    let count_u16 = u16le(&tail, eocd_pos + 10)?;
+    let size_u32 = u32le(&tail, eocd_pos + 12)?;
+    let offset_u32 = u32le(&tail, eocd_pos + 16)?;
+    let mut count = u64::from(count_u16);
+    let mut cd_size = u64::from(size_u32);
+    let mut cd_offset = u64::from(offset_u32);
+    if (count_u16 == 0xFFFF || size_u32 == 0xFFFF_FFFF || offset_u32 == 0xFFFF_FFFF)
+        && let Some((zip64_count, zip64_size, zip64_offset)) =
+            read_zip64_eocd(file, eocd_file_pos)
+    {
+        count = zip64_count;
+        cd_size = zip64_size;
+        cd_offset = zip64_offset;
+    }
+    let cd_size_usize = usize::try_from(cd_size).ok()?;
+    if cd_size_usize == 0 || cd_size_usize > 256 * 1024 * 1024 {
+        return None;
+    }
+    // Real JDK `.jmod` archives prepend a 4-byte `JM\x01\x00` header before
+    // the ZIP stream, shifting both central-directory and local-header
+    // offsets by `zip_base`. Standard `.jar` files have `zip_base == 0`.
+    let zip_base = eocd_file_pos.saturating_sub(cd_offset.saturating_add(cd_size));
+    let mut cd = vec![0_u8; cd_size_usize];
+    if file.seek(SeekFrom::Start(zip_base.saturating_add(cd_offset))).is_err()
+        || file.read_exact(&mut cd).is_err()
+    {
+        return None;
+    }
+    Some((cd, count, zip_base))
+}
+
 #[derive(Default)]
 struct ScannedJar {
     resource_names: Vec<(Box<str>, ClassByteSource)>,
@@ -818,62 +930,13 @@ fn scan_jar(path: &Path, jar_idx: usize, names: &[&str], limit: usize) -> Scanne
     let Ok(mut file) = File::open(path) else {
         return ScannedJar::default();
     };
-    let Ok(file_len) = file.metadata().map(|meta| meta.len()) else {
-        return ScannedJar::default();
-    };
-    if file_len < 22 {
-        return ScannedJar::default();
-    }
     let is_jmod = path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jmod"));
-    let tail_len = file_len.min(22 + 65_535) as usize;
-    let tail_start = file_len - tail_len as u64;
-    let mut tail = vec![0_u8; tail_len];
-    if file.seek(SeekFrom::Start(tail_start)).is_err() || file.read_exact(&mut tail).is_err() {
-        return ScannedJar::default();
-    }
-    let Some(eocd_pos) = find_eocd(&tail) else {
+    let Some((cd, count, zip_base)) = read_file_central_directory(&mut file) else {
         return ScannedJar::default();
     };
-    let eocd_file_pos = tail_start + eocd_pos as u64;
-    let Some(count_u16) = u16le(&tail, eocd_pos + 10) else {
-        return ScannedJar::default();
-    };
-    let Some(size_u32) = u32le(&tail, eocd_pos + 12) else {
-        return ScannedJar::default();
-    };
-    let Some(offset_u32) = u32le(&tail, eocd_pos + 16) else {
-        return ScannedJar::default();
-    };
-    let mut count = u64::from(count_u16);
-    let mut cd_size = u64::from(size_u32);
-    let mut cd_offset = u64::from(offset_u32);
-    if (count_u16 == 0xFFFF || size_u32 == 0xFFFF_FFFF || offset_u32 == 0xFFFF_FFFF)
-        && let Some((zip64_count, zip64_size, zip64_offset)) =
-            read_zip64_eocd(&mut file, eocd_file_pos)
-    {
-        count = zip64_count;
-        cd_size = zip64_size;
-        cd_offset = zip64_offset;
-    }
-    let Ok(cd_size_usize) = usize::try_from(cd_size) else {
-        return ScannedJar::default();
-    };
-    if cd_size_usize == 0 || cd_size_usize > 256 * 1024 * 1024 {
-        return ScannedJar::default();
-    }
-    // Real JDK `.jmod` archives prepend a 4-byte `JM\x01\x00` header before
-    // the ZIP stream, shifting both central-directory and local-header
-    // offsets by `zip_base`. Standard `.jar` files have `zip_base == 0`.
-    let zip_base = eocd_file_pos.saturating_sub(cd_offset.saturating_add(cd_size));
-    let mut cd = vec![0_u8; cd_size_usize];
-    if file.seek(SeekFrom::Start(zip_base.saturating_add(cd_offset))).is_err()
-        || file.read_exact(&mut cd).is_err()
-    {
-        return ScannedJar::default();
-    }
     let mut scanned = ScannedJar::default();
     parse_central_directory(
         &cd,
@@ -988,6 +1051,638 @@ fn u64le(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))
+}
+
+use serde_json::Value;
+
+// ------------------------------------------------------- Fabric provider index
+
+const MAX_FABRIC_DESCRIPTOR_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_NESTED_JAR_BYTES: u32 = 64 * 1024 * 1024;
+
+struct FabricMeta {
+    id: Option<String>,
+    version: Option<String>,
+    schema_version: u64,
+    environment: Option<String>,
+    side: Option<String>,
+    provides: Vec<String>,
+    jars: Vec<String>,
+    active_entrypoints: Vec<(String, Vec<String>)>,
+}
+
+struct FabricNestedCandidate {
+    outer_jar_idx: usize,
+    decl_idx: usize,
+    inner_file: String,
+    inner_entry_loc: JarEntryLoc,
+    id: String,
+    version: String,
+    provides: Vec<String>,
+    active_entrypoints: Vec<(String, Vec<String>)>,
+}
+
+struct SelectedTopLevel {
+    outer_jar_idx: usize,
+    id: Option<String>,
+    provides: Vec<String>,
+}
+
+fn from_fabric_jars_inner(
+    jars: Vec<(PathBuf, Option<String>)>,
+    side: FabricSide,
+    require_descriptor: bool,
+) -> Result<(PlatformClassIndex, FabricProviderReport), String> {
+    let mut jar_paths = Vec::with_capacity(jars.len());
+    let mut overrides = Vec::with_capacity(jars.len());
+    for (path, meta) in jars {
+        jar_paths.push(path);
+        overrides.push(meta);
+    }
+    let mut index = PlatformClassIndex {
+        entries: HashMap::new(),
+        services: HashMap::new(),
+        jar_paths,
+        ..PlatformClassIndex::default()
+    };
+    let mut report = FabricProviderReport::default();
+    if index.jar_paths.is_empty() {
+        return Ok((index, report));
+    }
+
+    let mut top_level: Vec<SelectedTopLevel> = Vec::new();
+    let mut top_level_ids: HashMap<String, usize> = HashMap::new();
+    let mut nested_candidates: Vec<FabricNestedCandidate> = Vec::new();
+
+    for (jar_idx, (path, meta_override)) in index.jar_paths.iter().zip(overrides.iter()).enumerate()
+    {
+        let mut file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let (cd, count, zip_base) = read_file_central_directory(&mut file)
+            .ok_or_else(|| format!("{}: invalid or unreadable ZIP archive", path.display()))?;
+
+        let mut descriptor_locs = Vec::new();
+        let mut entry_locs: HashMap<String, Result<JarEntryLoc, String>> = HashMap::new();
+        let mut direct_entries = Vec::new();
+        let mut direct_services = Vec::new();
+        let mut direct_resources = Vec::new();
+        let mut module_info = None;
+
+        parse_central_directory(
+            &cd,
+            count,
+            false,
+            |class_name, mut entry_loc| {
+                entry_loc.local_header_offset =
+                    entry_loc.local_header_offset.saturating_add(zip_base);
+                let source = ClassByteSource::JarEntry {
+                    jar_path_idx: jar_idx,
+                    entry_loc,
+                };
+                if class_name == "module-info" {
+                    module_info = Some(source);
+                    return;
+                }
+                direct_entries.push((class_name, source));
+            },
+            |_jarjar| {},
+            |service_name, mut entry_loc| {
+                entry_loc.local_header_offset =
+                    entry_loc.local_header_offset.saturating_add(zip_base);
+                direct_services.push((
+                    service_name,
+                    ClassByteSource::JarEntry {
+                        jar_path_idx: jar_idx,
+                        entry_loc,
+                    },
+                ));
+            },
+            |bytes, mut loc| {
+                loc.local_header_offset = loc.local_header_offset.saturating_add(zip_base);
+                if let Ok(name) = std::str::from_utf8(bytes) {
+                    direct_resources.push((
+                        name.into(),
+                        ClassByteSource::JarEntry {
+                            jar_path_idx: jar_idx,
+                            entry_loc: loc,
+                        },
+                    ));
+                    if name == "fabric.mod.json" {
+                        descriptor_locs.push(loc);
+                    }
+                    if name.ends_with(".jar") {
+                        match entry_locs.get(name) {
+                            None => {
+                                entry_locs.insert(name.to_owned(), Ok(loc));
+                            }
+                            Some(Ok(_)) => {
+                                entry_locs.insert(
+                                    name.to_owned(),
+                                    Err(format!(
+                                        "{}: duplicate archive entry {name:?}",
+                                        path.display()
+                                    )),
+                                );
+                            }
+                            Some(Err(_)) => {}
+                        }
+                    }
+                }
+            },
+        );
+
+        let label = path.display().to_string();
+        let meta = if let Some(json_text) = meta_override.as_deref() {
+            Some(parse_fabric_meta(json_text.as_bytes(), side, false, &label)?)
+        } else if !descriptor_locs.is_empty() {
+            if descriptor_locs.len() > 1 {
+                return Err(format!("{label}: duplicate fabric.mod.json"));
+            }
+            let loc = descriptor_locs[0];
+            if loc.uncompressed_size > MAX_FABRIC_DESCRIPTOR_BYTES
+                || loc.compressed_size > MAX_FABRIC_DESCRIPTOR_BYTES
+            {
+                return Err(format!(
+                    "{label}: fabric.mod.json exceeds {MAX_FABRIC_DESCRIPTOR_BYTES} bytes"
+                ));
+            }
+            let json_bytes = read_entry_from_file(&mut file, loc)
+                .ok_or_else(|| format!("{label}: failed to read fabric.mod.json"))?;
+            Some(parse_fabric_meta(&json_bytes, side, false, &label)?)
+        } else if require_descriptor {
+            return Err(format!("{label}: missing fabric.mod.json"));
+        } else {
+            None
+        };
+
+        let mut outer_id = None;
+        let mut outer_provides = Vec::new();
+        let mut declared_jars = Vec::new();
+        if let Some(meta) = meta {
+            if !is_active_on_side(&meta, side) {
+                continue;
+            }
+            if let Some(ref id) = meta.id {
+                if let Some(&prev_idx) = top_level_ids.get(id) {
+                    return Err(format!(
+                        "duplicate Fabric mod id {id:?} in {} and {label}",
+                        index.jar_paths[prev_idx].display()
+                    ));
+                }
+                top_level_ids.insert(id.clone(), jar_idx);
+            }
+            outer_id = meta.id;
+            outer_provides = meta.provides;
+            declared_jars = meta.jars;
+        }
+
+        if let Some(source) = module_info {
+            if let Some(module) = index
+                .read_source(source)
+                .and_then(|bytes| crate::classloader::parse_jvm_class(&bytes).ok())
+            {
+                for (service, provider) in module.module_providers {
+                    let providers = index.installed.entry(service).or_default();
+                    if !providers.contains(&provider) {
+                        providers.push(provider);
+                    }
+                }
+            } else {
+                index.invalid_module = true;
+            }
+        }
+        for (class_name, source) in direct_entries {
+            index.entries.entry(class_name).or_insert(source);
+        }
+        for (service_name, source) in direct_services {
+            index.services.entry(service_name).or_default().push(source);
+        }
+        index.resources.extend(direct_resources);
+        top_level.push(SelectedTopLevel {
+            outer_jar_idx: jar_idx,
+            id: outer_id,
+            provides: outer_provides,
+        });
+
+        for (decl_idx, inner_file) in declared_jars.into_iter().enumerate() {
+            let loc = match entry_locs.get(&inner_file) {
+                Some(Ok(loc)) => *loc,
+                Some(Err(err)) => return Err(err.clone()),
+                None => {
+                    return Err(format!(
+                        "{label}: declared nested jar {inner_file:?} not found in archive"
+                    ));
+                }
+            };
+            if loc.uncompressed_size > MAX_NESTED_JAR_BYTES
+                || loc.compressed_size > MAX_NESTED_JAR_BYTES
+            {
+                return Err(format!(
+                    "{label}!{inner_file}: nested jar exceeds {MAX_NESTED_JAR_BYTES} bytes"
+                ));
+            }
+            let inner_bytes = read_entry_from_file(&mut file, loc).ok_or_else(|| {
+                format!("{label}!{inner_file}: failed to read declared nested jar")
+            })?;
+            let nested_label = format!("{label}!{inner_file}");
+            let inner_meta = inspect_nested_fabric_meta(&inner_bytes, side, &nested_label)?;
+            let id = inner_meta
+                .id
+                .clone()
+                .ok_or_else(|| format!("{nested_label}: missing or invalid Fabric mod id"))?;
+            let version = inner_meta
+                .version
+                .clone()
+                .ok_or_else(|| format!("{nested_label}: missing or invalid Fabric mod version"))?;
+            if !is_active_on_side(&inner_meta, side) {
+                report.skipped_wrong_side.push((id, version, inner_file));
+                continue;
+            }
+            if !inner_meta.jars.is_empty() {
+                return Err(format!(
+                    "{nested_label}: unsupported Fabric nested jar depth > 1 (declares {} nested jar(s))",
+                    inner_meta.jars.len()
+                ));
+            }
+            nested_candidates.push(FabricNestedCandidate {
+                outer_jar_idx: jar_idx,
+                decl_idx,
+                inner_file,
+                inner_entry_loc: loc,
+                id,
+                version,
+                provides: inner_meta.provides,
+                active_entrypoints: inner_meta.active_entrypoints,
+            });
+        }
+    }
+
+    // Top-level IDs override nested providers. Identical nested duplicates
+    // deduplicate; differing candidates for the same ID fail explicitly.
+    let mut winners: Vec<FabricNestedCandidate> = Vec::new();
+    let mut winner_by_id: HashMap<String, usize> = HashMap::new();
+    for candidate in nested_candidates {
+        if let Some(&top_idx) = top_level_ids.get(&candidate.id) {
+            report.shadowed.push((
+                candidate.id,
+                candidate.version,
+                format!("top-level {}", index.jar_paths[top_idx].display()),
+            ));
+            continue;
+        }
+        if let Some(&win_idx) = winner_by_id.get(&candidate.id) {
+            let existing = &winners[win_idx];
+            let same_bytes = existing.version == candidate.version
+                && read_candidate_bytes(&index.jar_paths, existing)?
+                    == read_candidate_bytes(&index.jar_paths, &candidate)?;
+            if !same_bytes {
+                return Err(format!(
+                    "ambiguous Fabric provider {:?}: {}!{} ({}) conflicts with {}!{} ({})",
+                    candidate.id,
+                    index.jar_paths[existing.outer_jar_idx].display(),
+                    existing.inner_file,
+                    existing.version,
+                    index.jar_paths[candidate.outer_jar_idx].display(),
+                    candidate.inner_file,
+                    candidate.version,
+                ));
+            }
+            report.shadowed.push((
+                candidate.id,
+                candidate.version,
+                "identical duplicate".to_owned(),
+            ));
+            continue;
+        }
+        winner_by_id.insert(candidate.id.clone(), winners.len());
+        winners.push(candidate);
+    }
+
+    // Reject `provides` alias collisions across selected providers.
+    let mut claimed: HashMap<String, String> = HashMap::new();
+    for top in &top_level {
+        if let Some(ref id) = top.id {
+            claimed.insert(id.clone(), index.jar_paths[top.outer_jar_idx].display().to_string());
+        }
+    }
+    for win in &winners {
+        claimed.insert(
+            win.id.clone(),
+            format!(
+                "{}!{}",
+                index.jar_paths[win.outer_jar_idx].display(),
+                win.inner_file
+            ),
+        );
+    }
+    for (owner, provides) in top_level
+        .iter()
+        .map(|t| (index.jar_paths[t.outer_jar_idx].display().to_string(), &t.provides))
+        .chain(winners.iter().map(|w| {
+            (
+                format!(
+                    "{}!{}",
+                    index.jar_paths[w.outer_jar_idx].display(),
+                    w.inner_file
+                ),
+                &w.provides,
+            )
+        }))
+    {
+        for alias in provides {
+            if let Some(existing) = claimed.get(alias)
+                && existing != &owner
+            {
+                return Err(format!(
+                    "ambiguous Fabric provider alias {alias:?} claimed by {existing} and {owner}"
+                ));
+            }
+            claimed.insert(alias.clone(), owner.clone());
+        }
+    }
+
+    winners.sort_by_key(|w| (w.outer_jar_idx, w.decl_idx));
+
+    // Scan winning nested jars transiently, opening each outer jar once per group.
+    let mut nested_collected = Vec::new();
+    let mut nested_services = Vec::new();
+    let mut cursor = 0_usize;
+    while cursor < winners.len() {
+        let outer_jar_idx = winners[cursor].outer_jar_idx;
+        let path = &index.jar_paths[outer_jar_idx];
+        let mut file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        while cursor < winners.len() && winners[cursor].outer_jar_idx == outer_jar_idx {
+            let win = &winners[cursor];
+            let inner_bytes = read_entry_from_file(&mut file, win.inner_entry_loc).ok_or_else(
+                || {
+                    format!(
+                        "{}!{}: failed to re-read selected nested jar",
+                        path.display(),
+                        win.inner_file
+                    )
+                },
+            )?;
+            let mut entries = Vec::new();
+            let mut services = Vec::new();
+            let mut resources = Vec::new();
+            scan_nested_jar_bytes(
+                &inner_bytes,
+                outer_jar_idx,
+                win.inner_entry_loc,
+                &mut entries,
+                &mut services,
+                &mut resources,
+            );
+            nested_collected.push((outer_jar_idx, entries));
+            nested_services.extend(services);
+            index.resources.extend(resources);
+            report.selected.push(FabricNestedProvider {
+                id: win.id.clone(),
+                version: win.version.clone(),
+                outer_jar: path.clone(),
+                inner_file: win.inner_file.clone(),
+                active_entrypoints: win.active_entrypoints.clone(),
+            });
+            cursor += 1;
+        }
+    }
+
+    for (service_name, source) in nested_services {
+        index.services.entry(service_name).or_default().push(source);
+    }
+    for (outer_jar_idx, nested_entries) in nested_collected {
+        let nested_rank = (outer_jar_idx, 1_u8);
+        for (class_name, source) in nested_entries {
+            match index.entries.get_mut(&class_name) {
+                Some(existing) => {
+                    if nested_rank < source_precedence(existing) {
+                        *existing = source;
+                    }
+                }
+                None => {
+                    index.entries.insert(class_name, source);
+                }
+            }
+        }
+    }
+    index.resources.sort_unstable_by(|(a, first), (b, second)| {
+        a.cmp(b)
+            .then_with(|| resource_order(first).cmp(&resource_order(second)))
+    });
+    Ok((index, report))
+}
+
+fn read_candidate_bytes(
+    jar_paths: &[PathBuf],
+    cand: &FabricNestedCandidate,
+) -> Result<Vec<u8>, String> {
+    let path = &jar_paths[cand.outer_jar_idx];
+    let mut file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    read_entry_from_file(&mut file, cand.inner_entry_loc).ok_or_else(|| {
+        format!(
+            "{}!{}: failed to read candidate bytes for ambiguity check",
+            path.display(),
+            cand.inner_file
+        )
+    })
+}
+
+fn inspect_nested_fabric_meta(
+    inner_bytes: &[u8],
+    side: FabricSide,
+    label: &str,
+) -> Result<FabricMeta, String> {
+    let (cd, count) = read_nested_central_directory(inner_bytes)
+        .ok_or_else(|| format!("{label}: invalid nested ZIP archive"))?;
+    let mut descriptor_locs = Vec::new();
+    parse_central_directory(
+        cd,
+        count,
+        false,
+        |_class, _loc| {},
+        |_jarjar| {},
+        |_svc, _loc| {},
+        |name, loc| {
+            if name == b"fabric.mod.json" {
+                descriptor_locs.push(loc);
+            }
+        },
+    );
+    if descriptor_locs.is_empty() {
+        return Err(format!("{label}: missing fabric.mod.json"));
+    }
+    if descriptor_locs.len() > 1 {
+        return Err(format!("{label}: duplicate fabric.mod.json"));
+    }
+    let loc = descriptor_locs[0];
+    if loc.uncompressed_size > MAX_FABRIC_DESCRIPTOR_BYTES
+        || loc.compressed_size > MAX_FABRIC_DESCRIPTOR_BYTES
+    {
+        return Err(format!(
+            "{label}: fabric.mod.json exceeds {MAX_FABRIC_DESCRIPTOR_BYTES} bytes"
+        ));
+    }
+    let json_bytes = read_entry_from_slice(inner_bytes, loc)
+        .ok_or_else(|| format!("{label}: failed to read fabric.mod.json"))?;
+    parse_fabric_meta(&json_bytes, side, true, label)
+}
+
+fn is_active_on_side(meta: &FabricMeta, side: FabricSide) -> bool {
+    let env = meta.environment.as_deref();
+    let legacy = if meta.schema_version != 1 {
+        meta.side.as_deref()
+    } else {
+        None
+    };
+    match side {
+        FabricSide::Server => env != Some("client") && legacy != Some("client"),
+        FabricSide::Client => env != Some("server") && legacy != Some("server"),
+    }
+}
+
+fn is_valid_fabric_mod_id(id: &str) -> bool {
+    (2..=64).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn validate_nested_jar_path(path: &str, label: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("{label}: invalid nested jar path {path:?}"));
+    }
+    Ok(())
+}
+
+fn parse_fabric_meta(
+    json_bytes: &[u8],
+    side: FabricSide,
+    is_nested: bool,
+    label: &str,
+) -> Result<FabricMeta, String> {
+    let spec: Value = serde_json::from_slice(json_bytes)
+        .map_err(|err| format!("{label}: invalid fabric.mod.json: {err}"))?;
+    if !spec.is_object() {
+        return Err(format!("{label}: fabric.mod.json root must be an object"));
+    }
+
+    let schema_version = match spec.get("schemaVersion") {
+        None => 0,
+        Some(v) if matches!(v.as_u64(), Some(0 | 1)) => v.as_u64().unwrap_or(0),
+        Some(v) => return Err(format!("{label}: unsupported Fabric schemaVersion {v}")),
+    };
+
+    let environment = match spec.get("environment") {
+        None => None,
+        Some(v) if matches!(v.as_str(), Some("*" | "client" | "server")) => {
+            v.as_str().map(str::to_owned)
+        }
+        Some(v) => return Err(format!("{label}: invalid Fabric environment {v}")),
+    };
+
+    let side_field = spec.get("side").and_then(Value::as_str).map(str::to_owned);
+
+    let id = match spec.get("id") {
+        None if !is_nested => None,
+        Some(v) if v.as_str().is_some_and(is_valid_fabric_mod_id) => v.as_str().map(str::to_owned),
+        _ => return Err(format!("{label}: missing or invalid Fabric mod id")),
+    };
+
+    let version = match spec.get("version") {
+        None if !is_nested => None,
+        Some(v) if v.as_str().is_some_and(|s| !s.trim().is_empty()) => {
+            v.as_str().map(str::to_owned)
+        }
+        _ => return Err(format!("{label}: missing or invalid Fabric mod version")),
+    };
+
+    let mut provides = Vec::new();
+    if let Some(val) = spec.get("provides") {
+        let items = val
+            .as_array()
+            .ok_or_else(|| format!("{label}: Fabric provides must be an array"))?;
+        for item in items {
+            let alias = item
+                .as_str()
+                .filter(|s| is_valid_fabric_mod_id(s))
+                .ok_or_else(|| format!("{label}: invalid Fabric provides id {item}"))?;
+            provides.push(alias.to_owned());
+        }
+    }
+
+    let mut jars = Vec::new();
+    let mut seen_jars = HashSet::new();
+    if let Some(val) = spec.get("jars") {
+        let items = val
+            .as_array()
+            .ok_or_else(|| format!("{label}: Fabric jars must be an array"))?;
+        for item in items {
+            let file_path = item
+                .get("file")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{label}: Fabric jars[] entry missing string \"file\""))?;
+            validate_nested_jar_path(file_path, label)?;
+            if seen_jars.insert(file_path.to_owned()) {
+                jars.push(file_path.to_owned());
+            }
+        }
+    }
+
+    let active_keys: &[&str] = match side {
+        FabricSide::Server => &["main", "server"],
+        FabricSide::Client => &["main", "client"],
+    };
+    let mut active_entrypoints = Vec::new();
+    if let Some(val) = spec.get("entrypoints") {
+        let ep_obj = val
+            .as_object()
+            .ok_or_else(|| format!("{label}: Fabric entrypoints must be an object"))?;
+        for &key in active_keys {
+            let Some(list_val) = ep_obj.get(key) else {
+                continue;
+            };
+            let items = list_val
+                .as_array()
+                .ok_or_else(|| format!("{label}: Fabric entrypoints.{key} must be an array"))?;
+            let mut declared = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    declared.push(s.to_owned());
+                } else if let Some(v) = item.get("value").and_then(Value::as_str) {
+                    let adapter = item.get("adapter").and_then(Value::as_str);
+                    if let Some(adapter) = adapter
+                        && adapter != "default"
+                    {
+                        declared.push(format!("{adapter}:{v}"));
+                    } else {
+                        declared.push(v.to_owned());
+                    }
+                }
+            }
+            if !declared.is_empty() {
+                active_entrypoints.push((key.to_owned(), declared));
+            }
+        }
+    }
+
+    Ok(FabricMeta {
+        id,
+        version,
+        schema_version,
+        environment,
+        side: side_field,
+        provides,
+        jars,
+        active_entrypoints,
+    })
 }
 
 // ------------------------------------------------------- raw DEFLATE reader
@@ -1330,5 +2025,430 @@ fn decode_compressed_block(
         } else {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let offset = out.len() as u32;
+            let len = data.len() as u32;
+            let crc = crc32(data);
+
+            out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            cd.extend_from_slice(&20_u16.to_le_bytes());
+            cd.extend_from_slice(&20_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u16.to_le_bytes());
+            cd.extend_from_slice(&0_u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "mchyper-fabric-idx-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fabric_present_absent_and_plain_jarjar_semantics() {
+        let dir = TempDir::new("present-absent");
+        let declared = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"dep_ok","version":"1.0.0","environment":"*"}"#,
+            ),
+            ("pkg/Declared.class", b"DECLARED"),
+        ]);
+        let undeclared_jars = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"dep_no","version":"1.0.0","environment":"*"}"#,
+            ),
+            ("pkg/Undeclared.class", b"UNDECLARED"),
+        ]);
+        let undeclared_jarjar = build_stored_zip(&[("pkg/JarJar.class", b"JARJAR")]);
+        let outer = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"outer_mod","version":"1.0.0","jars":[{"file":"META-INF/jars/dep_ok.jar"}]}"#,
+            ),
+            ("pkg/Outer.class", b"OUTER"),
+            ("META-INF/jars/dep_ok.jar", &declared),
+            ("META-INF/jars/dep_no.jar", &undeclared_jars),
+            ("META-INF/jarjar/extra.jar", &undeclared_jarjar),
+        ]);
+        let jar = dir.write("outer.jar", &outer);
+
+        let (fabric_idx, report) =
+            PlatformClassIndex::from_fabric_jars(vec![jar.clone()], FabricSide::Server).unwrap();
+        assert_eq!(fabric_idx.load_class_bytes("pkg/Outer"), Some(b"OUTER".to_vec()));
+        assert_eq!(
+            fabric_idx.load_class_bytes("pkg/Declared"),
+            Some(b"DECLARED".to_vec())
+        );
+        assert_eq!(fabric_idx.load_class_bytes("pkg/Undeclared"), None);
+        assert_eq!(fabric_idx.load_class_bytes("pkg/JarJar"), None);
+        assert_eq!(report.selected.len(), 1);
+        assert_eq!(report.selected[0].id, "dep_ok");
+
+        // Plain/FML index keeps META-INF/jarjar and ignores META-INF/jars.
+        let plain_idx = PlatformClassIndex::from_jars(vec![jar]);
+        assert_eq!(plain_idx.load_class_bytes("pkg/Outer"), Some(b"OUTER".to_vec()));
+        assert_eq!(plain_idx.load_class_bytes("pkg/JarJar"), Some(b"JARJAR".to_vec()));
+        assert_eq!(plain_idx.load_class_bytes("pkg/Declared"), None);
+        assert_eq!(plain_idx.load_class_bytes("pkg/Undeclared"), None);
+    }
+
+    #[test]
+    fn fabric_side_filters_and_embedded_lifecycle_is_explicit() {
+        let dir = TempDir::new("side");
+        let client_only = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"client_mod","version":"1.0.0","environment":"client","entrypoints":{"client":["pkg.ClientInit"]},"jars":[{"file":"META-INF/jars/ignored-deeper.jar"}]}"#,
+            ),
+            ("pkg/ClientOnly.class", b"C"),
+        ]);
+        let server_only = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"server_mod","version":"1.0.0","environment":"server","entrypoints":{"server":["pkg.ServerInit"]}}"#,
+            ),
+            ("pkg/ServerOnly.class", b"S"),
+        ]);
+        let legacy_client = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":0,"id":"legacy_client","version":"1.0.0","side":"client"}"#,
+            ),
+            ("pkg/LegacyClient.class", b"LC"),
+        ]);
+        let common = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"common_mod","version":"1.0.0","environment":"*","entrypoints":{"main":["pkg.CommonInit::init"],"client":["pkg.CommonClient"]}}"#,
+            ),
+            ("pkg/Common.class", b"M"),
+        ]);
+        let outer = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"bundle","version":"1.0.0","jars":[{"file":"META-INF/jars/c.jar"},{"file":"META-INF/jars/s.jar"},{"file":"META-INF/jars/lc.jar"},{"file":"META-INF/jars/m.jar"}]}"#,
+            ),
+            ("META-INF/jars/c.jar", &client_only),
+            ("META-INF/jars/s.jar", &server_only),
+            ("META-INF/jars/lc.jar", &legacy_client),
+            ("META-INF/jars/m.jar", &common),
+        ]);
+        let jar = dir.write("bundle.jar", &outer);
+
+        let (srv_idx, srv_rep) =
+            PlatformClassIndex::from_fabric_jars(vec![jar.clone()], FabricSide::Server).unwrap();
+        assert!(srv_idx.contains("pkg/ServerOnly"));
+        assert!(srv_idx.contains("pkg/Common"));
+        assert!(!srv_idx.contains("pkg/ClientOnly"));
+        assert!(!srv_idx.contains("pkg/LegacyClient"));
+        assert_eq!(srv_rep.skipped_wrong_side.len(), 2);
+        let srv_ep: Vec<&str> = srv_rep
+            .unexecuted_entrypoints()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(srv_ep, vec!["server_mod", "common_mod"]);
+        assert_eq!(
+            srv_rep
+                .selected
+                .iter()
+                .find(|p| p.id == "common_mod")
+                .unwrap()
+                .active_entrypoints,
+            vec![("main".to_owned(), vec!["pkg.CommonInit::init".to_owned()])]
+        );
+
+        // Client side hits the active-side deeper jars[] error cleanly.
+        let cli_err = PlatformClassIndex::from_fabric_jars(vec![jar], FabricSide::Client)
+            .unwrap_err();
+        assert!(cli_err.contains("depth > 1"), "{cli_err}");
+    }
+
+    #[test]
+    fn fabric_top_level_override_dedup_and_ambiguity() {
+        let dir = TempDir::new("precedence");
+        let v1 = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"shared_lib","version":"1.2.0"}"#,
+            ),
+            ("pkg/Lib.class", b"V1"),
+        ]);
+        let v2 = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"shared_lib","version":"1.10.0"}"#,
+            ),
+            ("pkg/Lib.class", b"V2"),
+        ]);
+        let v2_diff = build_stored_zip(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"shared_lib","version":"1.10.0"}"#,
+            ),
+            ("pkg/Lib.class", b"ALT"),
+        ]);
+        let a = dir.write(
+            "a.jar",
+            &build_stored_zip(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"mod_a","version":"1.0.0","jars":[{"file":"META-INF/jars/lib.jar"}]}"#,
+                ),
+                ("META-INF/jars/lib.jar", &v1),
+            ]),
+        );
+        let b = dir.write(
+            "b.jar",
+            &build_stored_zip(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"mod_b","version":"1.0.0","jars":[{"file":"META-INF/jars/lib.jar"}]}"#,
+                ),
+                ("META-INF/jars/lib.jar", &v2),
+            ]),
+        );
+
+        // Differing versions for the same nested ID fail explicitly without a resolver.
+        let err = PlatformClassIndex::from_fabric_jars(vec![a.clone(), b.clone()], FabricSide::Server)
+            .unwrap_err();
+        assert!(err.contains("ambiguous Fabric provider"), "{err}");
+
+        // Top-level overrides nested even when top-level has an older version.
+        let top = dir.write(
+            "top.jar",
+            &build_stored_zip(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"shared_lib","version":"0.1.0"}"#,
+                ),
+                ("pkg/Lib.class", b"TOP"),
+            ]),
+        );
+        let (idx_top, rep_top) = PlatformClassIndex::from_fabric_jars(
+            vec![a, b.clone(), top],
+            FabricSide::Server,
+        )
+        .unwrap();
+        assert_eq!(idx_top.load_class_bytes("pkg/Lib"), Some(b"TOP".to_vec()));
+        assert!(rep_top.selected.is_empty());
+        assert_eq!(rep_top.shadowed.len(), 2);
+
+        // Identical duplicate bytes and version deduplicate cleanly.
+        let b_copy = dir.write(
+            "b_copy.jar",
+            &build_stored_zip(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"mod_c","version":"1.0.0","jars":[{"file":"META-INF/jars/lib.jar"}]}"#,
+                ),
+                ("META-INF/jars/lib.jar", &v2),
+            ]),
+        );
+        let (idx_dup, rep_dup) =
+            PlatformClassIndex::from_fabric_jars(vec![b.clone(), b_copy], FabricSide::Server)
+                .unwrap();
+        assert_eq!(idx_dup.load_class_bytes("pkg/Lib"), Some(b"V2".to_vec()));
+        assert_eq!(rep_dup.shadowed.len(), 1);
+        assert_eq!(rep_dup.shadowed[0].2, "identical duplicate");
+
+        // Same version with different bytes fails explicitly.
+        let c = dir.write(
+            "c.jar",
+            &build_stored_zip(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"mod_d","version":"1.0.0","jars":[{"file":"META-INF/jars/lib.jar"}]}"#,
+                ),
+                ("META-INF/jars/lib.jar", &v2_diff),
+            ]),
+        );
+        let err = PlatformClassIndex::from_fabric_jars(vec![b, c], FabricSide::Server).unwrap_err();
+        assert!(err.contains("ambiguous Fabric provider"), "{err}");
+    }
+
+    #[test]
+    fn fabric_rejects_missing_duplicate_and_invalid_declarations() {
+        let dir = TempDir::new("errors");
+        let missing = dir.write(
+            "missing.jar",
+            &build_stored_zip(&[(
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"mod_m","version":"1.0.0","jars":[{"file":"META-INF/jars/nope.jar"}]}"#,
+            )]),
+        );
+        assert!(
+            PlatformClassIndex::from_fabric_jars(vec![missing], FabricSide::Server)
+                .unwrap_err()
+                .contains("not found")
+        );
+
+        let traversal = dir.write(
+            "traversal.jar",
+            &build_stored_zip(&[(
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"mod_t","version":"1.0.0","jars":[{"file":"../escape.jar"}]}"#,
+            )]),
+        );
+        assert!(
+            PlatformClassIndex::from_fabric_jars(vec![traversal], FabricSide::Server)
+                .unwrap_err()
+                .contains("invalid nested jar path")
+        );
+
+        let dup_entry_inner = build_stored_zip(&[(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"dep_d","version":"1.0.0"}"#,
+        )]);
+        let dup_entry = dir.write(
+            "dup.jar",
+            &build_stored_zip(&[
+                (
+                    "fabric.mod.json",
+                    br#"{"schemaVersion":1,"id":"mod_d","version":"1.0.0","jars":[{"file":"META-INF/jars/a.jar"}]}"#,
+                ),
+                ("META-INF/jars/a.jar", &dup_entry_inner),
+                ("META-INF/jars/a.jar", &dup_entry_inner),
+            ]),
+        );
+        assert!(
+            PlatformClassIndex::from_fabric_jars(vec![dup_entry], FabricSide::Server)
+                .unwrap_err()
+                .contains("duplicate archive entry")
+        );
+
+        let top1 = dir.write(
+            "top1.jar",
+            &build_stored_zip(&[(
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"same_id","version":"1.0.0","provides":["shared_alias"]}"#,
+            )]),
+        );
+        let top2 = dir.write(
+            "top2.jar",
+            &build_stored_zip(&[(
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"other_id","version":"1.0.0","provides":["shared_alias"]}"#,
+            )]),
+        );
+        assert!(
+            PlatformClassIndex::from_fabric_jars(vec![top1, top2], FabricSide::Server)
+                .unwrap_err()
+                .contains("ambiguous Fabric provider alias")
+        );
+    }
+
+    #[test]
+    #[ignore = "uses pinned fabric-api-0.116.18+1.21.1.jar from .runs/disenchanting-properties-64571b21"]
+    fn pinned_fabric_api_0_116_18_provider_selection() {
+        let jar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.runs/disenchanting-properties-64571b21/instance/mods/fabric-api-0.116.18+1.21.1.jar");
+        assert!(jar.is_file(), "missing pinned jar: {}", jar.display());
+
+        let (srv_idx, srv_rep) =
+            PlatformClassIndex::from_fabric_jars(vec![jar.clone()], FabricSide::Server).unwrap();
+        assert_eq!(srv_rep.selected.len(), 37);
+        assert_eq!(srv_rep.skipped_wrong_side.len(), 12);
+        assert!(srv_rep.shadowed.is_empty());
+        assert_eq!(srv_rep.unexecuted_entrypoints().count(), 13);
+        assert!(srv_idx.contains("net/fabricmc/fabric/api/itemgroup/v1/FabricItemGroup"));
+        assert!(srv_idx.contains("net/fabricmc/fabric/api/object/builder/v1/block/entity/FabricBlockEntityTypeBuilder"));
+        assert!(!srv_idx.contains("net/fabricmc/fabric/impl/client/indigo/Indigo"));
+        assert_eq!(srv_idx.len(), 1172);
+
+        let (cli_idx, cli_rep) =
+            PlatformClassIndex::from_fabric_jars(vec![jar], FabricSide::Client).unwrap();
+        assert_eq!(cli_rep.selected.len(), 49);
+        assert!(cli_rep.skipped_wrong_side.is_empty());
+        assert!(cli_rep.shadowed.is_empty());
+        assert_eq!(cli_rep.unexecuted_entrypoints().count(), 15);
+        assert!(cli_idx.contains("net/fabricmc/fabric/impl/client/indigo/Indigo"));
+        assert_eq!(cli_idx.len(), 1172 + 282);
     }
 }

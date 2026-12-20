@@ -2,7 +2,7 @@
 import { dirname, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-const pin = "ea86c4d47abb648bd515e9f02b89084cccbf9333";
+const pin = "2dfc43a536c9629afdaa834df174842e45ce5d36";
 const root = resolve(import.meta.dir, "../..");
 const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
 const files = [
@@ -11,6 +11,8 @@ const files = [
   "mchyper-aot/src/real_mod_aot.rs",
   "mchyper-ir/src/classfile.rs",
   "mchyper-jvmrt/src/block_fields_1_21_1.tsv",
+  "mchyper-jvmrt/src/block_hierarchy_1_21_1.tsv",
+  "mchyper-jvmrt/src/block_settings_1_21_1.tsv",
   "mchyper-jvmrt/src/builtin_entries_1_21_1.tsv",
   "mchyper-jvmrt/src/builtin_registries_1_21_1.tsv",
   "mchyper-jvmrt/src/classloader.rs",
@@ -23,6 +25,7 @@ const files = [
   "mchyper-jvmrt/src/mod_shims.rs",
   "mchyper-jvmrt/src/mod_shims/block_entity_level.rs",
   "mchyper-jvmrt/src/mod_shims/block_properties.rs",
+  "mchyper-jvmrt/src/mod_shims/block_properties/stock_settings.rs",
   "mchyper-jvmrt/src/mod_shims/class_initialization.rs",
   "mchyper-jvmrt/src/mod_shims/class_loading.rs",
   "mchyper-jvmrt/src/mod_shims/class_loading/resources.rs",
@@ -37,6 +40,7 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/directories/channels.rs",
   "mchyper-jvmrt/src/mod_shims/directories/legacy.rs",
   "mchyper-jvmrt/src/mod_shims/directories/tests.rs",
+  "mchyper-jvmrt/src/mod_shims/directories/tests/backed.rs",
   "mchyper-jvmrt/src/mod_shims/directories/tests/comparison.rs",
   "mchyper-jvmrt/src/mod_shims/field_handles.rs",
   "mchyper-jvmrt/src/mod_shims/heap_buffer.rs",
@@ -69,6 +73,7 @@ const files = [
   "mchyper-jvmrt/src/mod_shims/stack_walker.rs",
   "mchyper-jvmrt/src/mod_shims/state_properties.rs",
   "mchyper-jvmrt/src/mod_shims/string_construction.rs",
+  "mchyper-jvmrt/src/mod_shims/system_streams.rs",
   "mchyper-jvmrt/src/mod_shims/thread_groups.rs",
   "mchyper-jvmrt/src/mod_shims/thread_groups/tests.rs",
   "mchyper-jvmrt/src/mod_shims/voxel_shapes.rs",

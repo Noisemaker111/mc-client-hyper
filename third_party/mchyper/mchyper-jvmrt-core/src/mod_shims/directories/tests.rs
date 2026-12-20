@@ -7,6 +7,7 @@ const NOT_READABLE: &str = "java/nio/channels/NonReadableChannelException";
 const CLOSED: &str = "java/nio/channels/ClosedChannelException";
 const ILLEGAL: &str = "java/lang/IllegalArgumentException";
 
+mod backed;
 mod comparison;
 
 fn mounted() -> (ModClassLoader, McRuntime, Arc<Mutex<ShimState>>, ObjHandle) {

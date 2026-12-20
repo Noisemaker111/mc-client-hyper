@@ -2,8 +2,8 @@
 //! ("facing", "age", ...) can have different legal values and iteration order.
 use super::*;
 use crate::classloader::{
-    SHIM_CLASS_BOOLEAN_PROPERTY, SHIM_CLASS_DIRECTION_PROPERTY, SHIM_CLASS_ENUM_PROPERTY,
-    SHIM_CLASS_INTEGER_PROPERTY,
+    SHIM_CLASS_BLOCK_PLACE_CONTEXT, SHIM_CLASS_BOOLEAN_PROPERTY, SHIM_CLASS_DIRECTION_PROPERTY,
+    SHIM_CLASS_ENUM_PROPERTY, SHIM_CLASS_INTEGER_PROPERTY,
 };
 
 const FIELDS: &str = "net/minecraft/world/level/block/state/properties/BlockStateProperties";
@@ -12,6 +12,11 @@ const BOOLEAN: &str = "net/minecraft/world/level/block/state/properties/BooleanP
 const INTEGER: &str = "net/minecraft/world/level/block/state/properties/IntegerProperty";
 const ENUM: &str = "net/minecraft/world/level/block/state/properties/EnumProperty";
 const DIRECTION: &str = "net/minecraft/world/level/block/state/properties/DirectionProperty";
+const BLOCK: &str = "net/minecraft/world/level/block/Block";
+const PLACE_CONTEXT: &str = "net/minecraft/world/item/context/BlockPlaceContext";
+const USE_CONTEXT: &str = "net/minecraft/world/item/context/UseOnContext";
+const PLACEMENT: &str = "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/level/block/state/BlockState;";
+const HORIZONTAL_DIRECTION: &str = "horizontalDirection";
 
 struct Spec {
     field: &'static str,
@@ -345,11 +350,176 @@ pub(super) fn saved_label(st: &ShimState, prop: JValue, value: JValue) -> Option
         .copied()
 }
 
+pub(super) fn first_value(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    property: ObjHandle,
+) -> Result<Option<JValue>, ClassLoadError> {
+    let domain = lock(state)
+        .stock_properties
+        .by_handle
+        .get(&property)
+        .cloned();
+    let Some(domain) = domain else {
+        return Ok(None);
+    };
+    let (_, id) = domain
+        .values
+        .first()
+        .ok_or_else(|| "property has no first value".to_owned())?;
+    Ok(Some(resolve(loader, state, rt, &domain, id)?))
+}
+
+pub(super) fn initialize_block_states(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    block: ObjHandle,
+) -> Result<(), ClassLoadError> {
+    const DEFINITION: &str = "net/minecraft/world/level/block/state/StateDefinition";
+    const BUILDER: &str = "net/minecraft/world/level/block/state/StateDefinition$Builder";
+    const CREATE: &str = "(Lnet/minecraft/world/level/block/state/StateDefinition$Builder;)V";
+    let builder = rt.heap.alloc_instance(loader.ensure_class_id(BUILDER), 0);
+    let class = loader
+        .class_name_of_handle(block, rt)
+        .ok_or_else(|| "missing block class".to_owned())?;
+    // Stock Block.createBlockStateDefinition has an empty body. Run an
+    // override once, before assigning either the definition or default state.
+    if loader
+        .resolve_virtual(&class, "createBlockStateDefinition", CREATE)
+        .is_ok()
+    {
+        loader.invoke_virtual(
+            block,
+            "createBlockStateDefinition",
+            CREATE,
+            &[JValue::Ref(builder)],
+            rt,
+        )?;
+    }
+    let properties = lock(state)
+        .state_builder_properties
+        .remove(&builder.0)
+        .unwrap_or_default();
+    let mut first = Vec::new();
+    for (name, property) in properties {
+        let value = match first_value(loader, state, rt, property)? {
+            Some(value) => value,
+            None => {
+                let domain = loader
+                    .invoke_virtual(
+                        property,
+                        "getPossibleValues",
+                        "()Ljava/util/Collection;",
+                        &[],
+                        rt,
+                    )?
+                    .and_then(JValue::as_ref)
+                    .ok_or_else(|| format!("missing domain for {name}"))?;
+                let iterator = loader
+                    .invoke_virtual(domain, "iterator", "()Ljava/util/Iterator;", &[], rt)?
+                    .and_then(JValue::as_ref)
+                    .ok_or_else(|| format!("missing iterator for {name}"))?;
+                loader
+                    .invoke_virtual(iterator, "next", "()Ljava/lang/Object;", &[], rt)?
+                    .filter(|v| !is_null_value(*v))
+                    .ok_or_else(|| format!("missing initial value for {name}"))?
+            }
+        };
+        first.push((format!("prop:{name}"), JValue::Ref(property), value));
+    }
+    let definition = rt
+        .heap
+        .alloc_instance(loader.ensure_class_id(DEFINITION), 0);
+    let definition_value = JValue::Ref(definition);
+    if !loader.set_instance_field_by_name(block, "stateDefinition", definition_value, rt) {
+        loader.set_shim_instance_field(
+            block,
+            (
+                BLOCK,
+                "stateDefinition",
+                "Lnet/minecraft/world/level/block/state/StateDefinition;",
+            ),
+            definition_value,
+        );
+    }
+    rt.block_state_builders.insert(block.0, builder.0);
+    rt.state_def_builders.entry(builder.0).or_default();
+    let mut st = lock(state);
+    let initial = alloc_block_state(rt, &mut st, JValue::Ref(block), false, first);
+    set_object_prop(&mut st, definition, "first_state", initial);
+    set_object_prop(&mut st, block, "default_state", initial);
+    Ok(())
+}
+
+impl HostBoundaryProbe {
+    /// Execute a registered block's placement override with the player's yaw.
+    /// The host context supplies horizontal direction. Other context queries
+    /// still require their game bindings.
+    pub fn placement_properties(
+        &self,
+        loader: &mut ModClassLoader,
+        rt: &mut McRuntime,
+        block: ObjHandle,
+        yaw: f32,
+    ) -> Result<Option<Vec<(String, String)>>, ClassLoadError> {
+        let class = loader
+            .class_name_of_handle(block, rt)
+            .ok_or_else(|| "missing registered block class".to_owned())?;
+        match loader.resolve_virtual(&class, "getStateForPlacement", PLACEMENT) {
+            Ok(owner) if owner == BLOCK => return Ok(None),
+            Err(ClassLoadError::MethodNotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        let dir = loader
+            .invoke_static(
+                "net/minecraft/core/Direction",
+                "fromYRot",
+                "(D)Lnet/minecraft/core/Direction;",
+                &[JValue::F64(f64::from(yaw))],
+                rt,
+            )?
+            .filter(|value| !is_null_value(*value))
+            .ok_or_else(|| "missing placement direction".to_owned())?;
+        let context = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_PLACE_CONTEXT, 0);
+        self.set_object_prop(context, HORIZONTAL_DIRECTION, dir);
+        let state = loader
+            .invoke_virtual(block, "getStateForPlacement", PLACEMENT, &[JValue::Ref(context)], rt)?
+            .and_then(JValue::as_ref)
+            .ok_or_else(|| "placement returned no state".to_owned())?;
+        let st = lock(&self.state);
+        let state = st.block_states.get(&state.0)
+            .filter(|state| state.block == JValue::Ref(block))
+            .ok_or_else(|| "placement returned an unbound block state".to_owned())?;
+        let properties = state.props.iter().map(|(name, property, value)| {
+            let name = name.strip_prefix("prop:").unwrap_or(name).to_owned();
+            let label = saved_label(&st, *property, *value)
+                .map(str::to_owned)
+                .unwrap_or_else(|| property_value_name(rt, &st, *value));
+            (name, label)
+        }).collect();
+        Ok(Some(properties))
+    }
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
     count: &mut usize,
 ) {
+    for owner in [PLACE_CONTEXT, USE_CONTEXT] {
+        loader.restrict_shim_receiver(owner, &["getHorizontalDirection"], SHIM_CLASS_BLOCK_PLACE_CONTEXT);
+        reg(loader, state, count, owner, "getHorizontalDirection", "()Lnet/minecraft/core/Direction;", |state, _, args| {
+            let context = recv_handle(args)?;
+            let value = object_prop_get(&lock(state), context, HORIZONTAL_DIRECTION);
+            if is_null_value(value) {
+                return Err("placement context has no bound horizontal direction".to_owned().into());
+            }
+            Ok(Some(value))
+        });
+    }
     loader.require_exact_fields(FIELDS);
     for p in specs() {
         let captured = state.clone();
