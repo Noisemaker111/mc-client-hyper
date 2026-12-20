@@ -2708,6 +2708,62 @@ fn map_string_values(state: &ShimState, handle: ObjHandle) -> HashMap<String, JV
     state.maps.get(&handle.0).cloned().unwrap_or_default()
 }
 
+// Sources initialized by library bytecode do not have a shim backing store.
+// Visit the JDK 21 MapN table in MapNIterator order. The seed and direction
+// belong to this loader. A missing table must not silently become an empty map.
+fn immutable_map_entries(
+    loader: &ModClassLoader,
+    rt: &McRuntime,
+    source: ObjHandle,
+) -> Result<Vec<(JValue, JValue)>, String> {
+    let class = loader.class_name_of_handle(source, rt);
+    let field = |handle, name| loader.get_instance_field_by_name(handle, name, rt)
+        .ok_or_else(|| format!("missing immutable map field {name}"));
+    match class.as_deref() {
+        Some("java/util/ImmutableCollections$MapN") => {
+            let size = field(source, "size")?.as_i32().ok_or("invalid MapN size")?;
+            let table = field(source, "table")?.as_ref().ok_or("missing MapN table")?;
+            let len = array_len_of(rt, table).ok_or("invalid MapN table")?;
+            if size < 0 || len % 2 != 0 || size as usize > len / 2 {
+                return Err("invalid MapN layout".into());
+            }
+            let mut pairs = Vec::new();
+            if len != 0 {
+                let owner = "java/util/ImmutableCollections";
+                let Some(JValue::I64(salt)) = loader.get_static(owner, "SALT32L") else {
+                    return Err("missing immutable map iteration salt".into());
+                };
+                let Some(JValue::I32(reverse)) = loader.get_static(owner, "REVERSE") else {
+                    return Err("missing immutable map iteration direction".into());
+                };
+                let buckets = len / 2;
+                let mut index = ((salt as u32 as u64 * buckets as u64) >> 32) as usize;
+                for _ in 0..buckets {
+                    index = (index + if reverse != 0 { 1 } else { buckets - 1 }) % buckets;
+                    let key = array_elem_of(rt, table, index * 2).ok_or("missing MapN key")?;
+                    let value = array_elem_of(rt, table, index * 2 + 1).ok_or("missing MapN value")?;
+                    if is_null_value(key) != is_null_value(value) {
+                        return Err("incomplete MapN entry".into());
+                    }
+                    if !is_null_value(key) { pairs.push((key, value)); }
+                }
+            }
+            if pairs.len() != size as usize { return Err("incorrect MapN size".into()); }
+            Ok(pairs)
+        }
+        Some("com/google/common/collect/RegularImmutableMap") => {
+            let entries = field(source, "entries")?.as_ref().ok_or("missing immutable map entries")?;
+            let len = array_len_of(rt, entries).ok_or("invalid immutable map entries")?;
+            (0..len).map(|i| {
+                let entry = array_elem_of(rt, entries, i).and_then(|e| e.as_ref())
+                    .ok_or("missing immutable map entry")?;
+                Ok((field(entry, "key")?, field(entry, "value")?))
+            }).collect()
+        }
+        _ => Err(format!("unsupported map copy source {class:?}")),
+    }
+}
+
 /// Converts a `key_of` map key back into a runtime value on a best-effort
 /// basis. String/number keys decode to fresh string/boxed values; opaque
 /// reference keys stay null.
@@ -3682,6 +3738,13 @@ pub struct HostBoundaryProbe {
 }
 
 impl HostBoundaryProbe {
+    /// Unfiltered insertions for checking addFreshEntity independently of
+    /// the game provider's spatial and type query.
+    pub fn inserted_entities(&self, level: ObjHandle) -> Vec<JValue> {
+        lock(&self.state).levels.get(&level.0)
+            .map(|data| data.entities.clone()).unwrap_or_default()
+    }
+
     /// Reads a stored host-object property.
     pub fn object_prop(&self, handle: ObjHandle, key: &str) -> JValue {
         object_prop_get(&lock(&self.state), handle, key)
@@ -10858,12 +10921,30 @@ fn register_pack4_shims(
                     return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
                 }
                 let src = value.as_ref().ok_or("invalid map source".to_owned())?;
+                // MapNIterator reads statics from the enclosing class, which
+                // the JVM initializes lazily. Do this before taking the lock.
+                if loader.class_name_of_handle(src, rt).as_deref() == Some("java/util/ImmutableCollections$MapN") {
+                    loader.ensure_initialized("java/util/ImmutableCollections", rt)?;
+                }
                 let mut st = lock(state);
-                let entries = st.maps.get(&src.0).ok_or("unsupported map copy source".to_owned())?;
-                let order = ordered_keys(&st, src, entries);
+                let (entries, keys, order) = if let Some(entries) = st.maps.get(&src.0) {
+                    (entries.clone(), st.map_keys.get(&src.0).cloned().unwrap_or_default(),
+                        ordered_keys(&st, src, entries))
+                } else {
+                    let mut entries = HashMap::new();
+                    let mut keys = HashMap::new();
+                    let mut order = Vec::new();
+                    for (key, value) in immutable_map_entries(loader, rt, src)? {
+                        let id = key_of(rt, &st, key);
+                        if entries.insert(id.clone(), value).is_some() {
+                            return Err("ambiguous immutable map key".to_owned().into());
+                        }
+                        keys.insert(id.clone(), key);
+                        order.push(id);
+                    }
+                    (entries, keys, order)
+                };
                 let capacity = (entries.len() * 4).div_ceil(3).max(1).next_power_of_two();
-                let entries = entries.clone();
-                let keys = st.map_keys.get(&src.0).cloned().unwrap_or_default();
                 st.maps.insert(dest.0, entries);
                 st.map_keys.insert(dest.0, keys);
                 st.map_order.insert(dest.0, MapOrder {
@@ -15358,6 +15439,33 @@ mod tests {
             assert_eq!(loader.invoke_virtual(handle, method, "()Z", &[], &mut rt).unwrap(),
                 Some(JValue::I32(expected)));
         }
+    }
+
+    #[test]
+    fn immutable_table_copy_uses_the_loaded_iteration_direction_and_checks_pairs() {
+        let mut loader = ModClassLoader::new();
+        let mut rt = McRuntime::new();
+        let owner = "java/util/ImmutableCollections$MapN";
+        let statics = "java/util/ImmutableCollections";
+        let bytes = build_class(&mut CpBuilder::new(), owner, "java/lang/Object", vec![
+            FieldSpec { access: 0x10, name: "size", descriptor: "I" },
+            FieldSpec { access: 0x10, name: "table", descriptor: "[Ljava/lang/Object;" },
+        ], vec![], vec![]);
+        loader.define_class_bytes(&bytes).unwrap();
+        let map = loader.new_instance(owner, &mut rt).unwrap();
+        let x = jstr(&mut rt, "x");
+        let y = jstr(&mut rt, "y");
+        let empty = JValue::Null;
+        let table = alloc_object_array(&mut rt, &[x, y, y, x, empty, empty, empty, empty]);
+        assert!(loader.set_instance_field_by_name(map, "table", table, &mut rt));
+        assert!(loader.set_instance_field_by_name(map, "size", JValue::I32(2), &mut rt));
+        loader.set_static(statics, "SALT32L", JValue::I64(1 << 31));
+        loader.set_static(statics, "REVERSE", JValue::I32(1));
+        assert_eq!(immutable_map_entries(&loader, &rt, map).unwrap(), [(x, y), (y, x)]);
+        loader.set_static(statics, "REVERSE", JValue::I32(0));
+        assert_eq!(immutable_map_entries(&loader, &rt, map).unwrap(), [(y, x), (x, y)]);
+        rt.heap.set_field(table.as_ref().unwrap(), 1, JValue::Null).unwrap();
+        assert!(immutable_map_entries(&loader, &rt, map).is_err());
     }
 
     #[test]

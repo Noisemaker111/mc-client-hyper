@@ -251,15 +251,24 @@ fn convert_argument(
         return Ok(Some(arg));
     }
     let JValue::Ref(handle) = arg else {
-        // Raw primitives are passed through for internally built calls;
-        // typed bytecode always supplies a boxed reference here.
-        return Ok(Some(arg));
+        return Ok(None);
     };
     if formal == "Ljava/lang/Object;" {
         return Ok(Some(arg));
     }
-    let Some(concrete) = loader.class_name_of_handle(handle, rt) else {
+    let target = formal.strip_prefix('L').and_then(|t| t.strip_suffix(';')).unwrap_or(formal);
+    if loader.is_instance_of_name(handle, target, rt) {
         return Ok(Some(arg));
+    }
+    if formal.starts_with('[') {
+        if rt.heap.class_id_of(handle) == Some(crate::classloader::SHIM_CLASS_OBJECT_ARRAY)
+            && formal == "[Ljava/lang/Object;" {
+            return Ok(Some(arg));
+        }
+        return Ok(None);
+    }
+    let Some(concrete) = loader.class_name_of_handle(handle, rt) else {
+        return Err(format!("unknown reflective argument class for {formal}").into());
     };
     if let Some(target) = formal.strip_prefix('L').and_then(|t| t.strip_suffix(';')) {
         if target == "java/lang/Object" {
@@ -277,11 +286,7 @@ fn convert_argument(
         }
         return Ok(None);
     }
-    // Array formal: reject only a positively known, different array type.
-    if concrete.starts_with('[') && concrete != formal && formal != "[Ljava/lang/Object;" {
-        return Ok(None);
-    }
-    Ok(Some(arg))
+    Err(format!("unsupported reflective argument descriptor {formal}").into())
 }
 
 fn collect_invoke_args(rt: &McRuntime, value: JValue) -> Result<Vec<JValue>, ClassLoadError> {
@@ -344,7 +349,7 @@ pub(super) fn register(
             if !loader.ensure_class_loaded(&owner) {
                 return Err(ClassLoadError::ClassNotFound(owner));
             }
-            let Some(class) = loader.loaded_class(&owner).cloned() else {
+            let Some(class) = loader.loaded_class(&owner) else {
                 return Err(format!(
                     "unsupported reflective target {owner}.{name}: no loaded class"
                 )

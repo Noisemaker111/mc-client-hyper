@@ -339,6 +339,21 @@ fn guest_array_budget_rejects_oversized_shapes_before_writing_the_heap() {
     assert_eq!(loader.native_array_get(array, 1, 2, &rt).unwrap(), 71);
 }
 
+#[test]
+fn mixed_constructor_overloads_never_treat_capacity_as_a_map() {
+    let mut loader = ModClassLoader::new();
+    let mut rt = McRuntime::new();
+    let owner = "example/Container";
+    loader.register_native_shim(owner, "<init>", "(I)V", Arc::new(|_, _| Ok(None)));
+    loader.register_context_shim(owner, "<init>", "(Ljava/util/Map;)V", Arc::new(|_, _, _| {
+        panic!("wrong constructor")
+    }));
+    let receiver = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+    let args = [receiver, JValue::I32(17), JValue::F64(0.75)];
+    assert!(loader.call_shim(owner, "<init>", "(IF)V", &args, &mut rt).is_none());
+    assert!(loader.call_shim(owner, "<init>", "(I)V", &args[..2], &mut rt).unwrap().is_ok());
+}
+
 /// Primitive-array `ClassId`s so JVM `instanceof [B` / `[S` / `[I` / `[J`
 /// (e.g. Guava `CompactHashing`, JDK `Arrays`) distinguish array element types.
 const CLASS_ARRAY_BOOL: ClassId = ClassId(801);
@@ -4038,6 +4053,15 @@ impl ModClassLoader {
         }
         if let Some(shim) = self.shims.get(&key).cloned() {
             return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
+        }
+        // A context shim isn't a unique constructor if native shims also
+        // provide other overloads. In particular (IF)V must never enter
+        // the map copy constructor with an integer in place of a reference.
+        if name == "<init>"
+            && self.context_shims.keys().any(|(o, n, _)| o == owner && n == name)
+            && self.shims.keys().any(|(o, n, _)| o == owner && n == name)
+        {
+            return None;
         }
         // Formatting, Style and function overloads have different semantics.
         if owner == "net/minecraft/network/chat/MutableComponent" && name == "withStyle" {
