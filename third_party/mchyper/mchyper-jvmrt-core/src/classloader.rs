@@ -5583,6 +5583,21 @@ impl ModClassLoader {
                         stack.push(top);
                     }
                 }
+                0x5D => {
+                    let top = pop(&mut stack)?;
+                    match top {
+                        JValue::I64(_) => {
+                            let receiver = pop_dup_narrow(&mut stack)?;
+                            stack.extend([top, receiver, top]);
+                        }
+                        JValue::F64(_) => return Err(invalid("dup2_x1 needs the JVM width of a floating operand")),
+                        _ => {
+                            let second = pop_dup_narrow(&mut stack)?;
+                            let third = pop_dup_narrow(&mut stack)?;
+                            stack.extend([second, top, third, second, top]);
+                        }
+                    }
+                }
                 0x5F => {
                     if stack.len() < 2 {
                         return Err(ClassLoadError::StackUnderflow);
@@ -6674,6 +6689,15 @@ fn branch_target(code: &[u8], _opcode_pc: usize, target: usize) -> Result<usize,
         return Err(invalid(format!("branch to {target} out of range")));
     }
     Ok(target)
+}
+
+fn pop_dup_narrow(stack: &mut Vec<JValue>) -> Result<JValue, ClassLoadError> {
+    match pop(stack)? {
+        JValue::I64(_) => Err(invalid("dup2_x1 requires a category-1 operand below the duplicated values")),
+        // Both JVM float and double use F64 in the interpreter.
+        JValue::F64(_) => Err(invalid("dup2_x1 needs the JVM width of a floating operand")),
+        value => Ok(value),
+    }
 }
 
 fn pop(stack: &mut Vec<JValue>) -> Result<JValue, ClassLoadError> {
