@@ -9,63 +9,7 @@ const POS: &str = "net/minecraft/core/BlockPos";
 const COMPOUND: &str = "net/minecraft/nbt/CompoundTag";
 const REGISTRY_ACCESS: &str = "net/minecraft/core/RegistryAccess";
 
-/// Owned NBT data returned across the runtime boundary.
-#[derive(Debug)]
-pub enum SavedTag {
-    Byte(i8),
-    Short(i16),
-    Int(i32),
-    Long(i64),
-    Float(f32),
-    Double(f64),
-    ByteArray(Vec<i8>),
-    String(String),
-    List(Vec<SavedTag>),
-    Compound(Vec<(String, SavedTag)>),
-    IntArray(Vec<i32>),
-    LongArray(Vec<i64>),
-}
-
-fn snapshot(state: &ShimState, value: JValue, depth: usize) -> Result<SavedTag, ClassLoadError> {
-    if depth > 512 {
-        return Err("block entity NBT exceeds the nesting limit"
-            .to_owned()
-            .into());
-    }
-    let tag = value
-        .as_ref()
-        .and_then(|h| state.nbt_tags.get(&h.0))
-        .ok_or_else(|| "block entity NBT contains an unbacked tag".to_owned())?;
-    Ok(match tag {
-        NbtTag::End => return Err("Block entity NBT contains an End tag".to_owned().into()),
-        NbtTag::Byte(v) => SavedTag::Byte(*v),
-        NbtTag::Short(v) => SavedTag::Short(*v),
-        NbtTag::Int(v) => SavedTag::Int(*v),
-        NbtTag::Long(v) => SavedTag::Long(*v),
-        NbtTag::Float(v) => SavedTag::Float(*v),
-        NbtTag::Double(v) => SavedTag::Double(*v),
-        NbtTag::ByteArray(v) => SavedTag::ByteArray(v.clone()),
-        NbtTag::String(v) => SavedTag::String(v.clone()),
-        NbtTag::List(items) => SavedTag::List(
-            items
-                .iter()
-                .map(|v| snapshot(state, *v, depth + 1))
-                .collect::<Result<_, _>>()?,
-        ),
-        NbtTag::Compound(entries) => {
-            let mut entries: Vec<_> = entries.iter().collect();
-            entries.sort_unstable_by_key(|(key, _)| *key);
-            SavedTag::Compound(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| Ok((key.clone(), snapshot(state, *value, depth + 1)?)))
-                    .collect::<Result<_, ClassLoadError>>()?,
-            )
-        }
-        NbtTag::IntArray(v) => SavedTag::IntArray(v.clone()),
-        NbtTag::LongArray(v) => SavedTag::LongArray(v.clone()),
-    })
-}
+pub use super::nbt_bridge::SavedTag;
 
 impl HostBoundaryProbe {
     /// Save the initial state of an EntityBlock via the registered object's
@@ -130,10 +74,10 @@ impl HostBoundaryProbe {
             .ok_or_else(|| "block entity has no type handle".to_owned())?;
         let id = {
             let st = lock(&self.state);
-            st.builtins
+            st.registries.builtins
                 .get("minecraft:block_entity_type")
                 .and_then(|value| value.as_ref())
-                .and_then(|registry| st.registries.get(&registry.0))
+                .and_then(|registry| st.registries.registries.get(&registry.0))
                 .and_then(|registry| registry.by_value.get(&type_handle.0))
                 .cloned()
                 .ok_or_else(|| "block entity type was never registered".to_owned())?
@@ -156,7 +100,7 @@ impl HostBoundaryProbe {
             &[JValue::Ref(tag), registries],
             rt,
         )?;
-        let SavedTag::Compound(mut contents) = snapshot(&lock(&self.state), JValue::Ref(tag), 0)?
+        let SavedTag::Compound(mut contents) = super::nbt_bridge::saved_tag(loader, rt, JValue::Ref(tag))?
         else {
             return Err("block entity save returned a non-compound tag"
                 .to_owned()

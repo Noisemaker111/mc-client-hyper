@@ -1,6 +1,8 @@
 //! Class-path service descriptors are discovered in loader order. Stream
 //! providers are factories. Only the service iterator caches their products.
 use super::*;
+use crate::mod_shims::optional::alloc_optional;
+use crate::mod_shims::streams::alloc_stream;
 use crate::classloader::{SHIM_CLASS_SERVICE_LOADER, SHIM_CLASS_SERVICE_PROVIDER};
 
 const LOADER: &str = "java/util/ServiceLoader";
@@ -173,7 +175,7 @@ pub(super) fn register(
             let it = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
             let mut st = lock(state);
             st.services.iterators.insert(it.0);
-            st.iterators.insert(it.0, (providers, 0));
+            st.collections.iterators.insert(it.0, (providers, 0));
             Ok(Some(JValue::Ref(it)))
         },
     );

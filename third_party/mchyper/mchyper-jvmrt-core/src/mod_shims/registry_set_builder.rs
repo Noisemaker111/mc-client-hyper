@@ -32,7 +32,7 @@ pub(super) fn register(
             rt.heap
                 .set_field(receiver, 0, JValue::Ref(entries))
                 .map_err(|e| format!("cannot initialize RegistrySetBuilder.entries: {e:?}"))?;
-            lock(state).lists.insert(entries.0, Vec::new());
+            lock(state).collections.lists.insert(entries.0, Vec::new());
             Ok(None)
         },
     );
@@ -72,7 +72,7 @@ pub(super) fn register(
                 .ok_or_else(|| "uninitialized RegistrySetBuilder".to_owned())?;
             let mut st = lock(state);
             let list = st
-                .lists
+                .collections.lists
                 .get_mut(&entries.0)
                 .ok_or_else(|| "missing RegistrySetBuilder.entries list".to_owned())?;
             let stub = rt

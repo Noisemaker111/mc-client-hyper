@@ -15,6 +15,12 @@
 //! through aliases first; aliases are not modelled.
 
 use super::*;
+use crate::mod_shims::optional::alloc_optional;
+#[cfg(test)]
+use crate::mod_shims::registries::{builtin_id, builtin_registry};
+#[cfg(test)]
+use crate::mod_shims::resource_location::alloc_location;
+use crate::mod_shims::resource_location::{alloc_resource_key, parse_location};
 use crate::classloader::{SHIM_CLASS_HOLDER, SHIM_CLASS_ILLEGAL_STATE};
 
 const REGISTRY_OWNERS: [&str; 3] = [
@@ -39,7 +45,6 @@ const REGISTER_KEY: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resourc
 const REGISTER_LOCATION: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Ljava/lang/Object;";
 const FOR_HOLDER_KEY: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;";
 const FOR_HOLDER_LOCATION: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;";
-const VALUE_OF: &str = "(Ljava/lang/Object;)Ljava/lang/String;";
 const ROOT: &str = "minecraft:root";
 
 /// Registries that BuiltInRegistries 1.21.1 creates through
@@ -160,7 +165,7 @@ pub(super) fn bind_registration(
     value: JValue,
 ) -> Result<ObjHandle, Refusal> {
     let id = format!("{namespace}:{path}");
-    let data = st.registries.get(&registry.0).ok_or(Refusal::Unbound)?;
+    let data = st.registries.registries.get(&registry.0).ok_or(Refusal::Unbound)?;
     let text = key_text(&data.id, namespace, path);
     if data.holders.frozen {
         return Err(Refusal::FrozenKey(text));
@@ -194,7 +199,7 @@ pub(super) fn bind_registration(
         None => new_holder(rt, registry, key, value, false).map_err(|_| Refusal::Unbound)?,
     };
     let holders = &mut st
-        .registries
+        .registries.registries
         .get_mut(&registry.0)
         .ok_or(Refusal::Unbound)?
         .holders;
@@ -215,7 +220,7 @@ pub(super) fn create_intrusive(
     value: JValue,
 ) -> Result<ObjHandle, Refusal> {
     let holders = &mut st
-        .registries
+        .registries.registries
         .get_mut(&registry.0)
         .ok_or(Refusal::Unbound)?
         .holders;
@@ -235,15 +240,22 @@ pub(super) fn create_intrusive(
     Ok(holder)
 }
 
+/// `String.valueOf(Object)`: `"null"` or the receiver's own `toString()`.
 fn string_of(
     loader: &mut ModClassLoader,
     rt: &mut McRuntime,
     value: JValue,
 ) -> Result<String, ClassLoadError> {
+    let Some(handle) = value.as_ref().filter(|handle| !handle.is_null()) else {
+        return Ok("null".to_owned());
+    };
+    if let Some(text) = heap_string(rt, value) {
+        return Ok(text);
+    }
     let text = loader
-        .invoke_static("java/lang/String", "valueOf", VALUE_OF, &[value], rt)?
+        .invoke_virtual(handle, "toString", "()Ljava/lang/String;", &[], rt)?
         .unwrap_or(JValue::Null);
-    heap_string(rt, text).ok_or_else(|| "String.valueOf returned no string".to_owned().into())
+    heap_string(rt, text).ok_or_else(|| "toString returned no string".to_owned().into())
 }
 
 fn illegal_state(
@@ -322,11 +334,11 @@ pub(super) fn lookup(
 ) -> Result<Option<ObjHandle>, String> {
     let id = format!("{namespace}:{path}");
     let builtin = st
-        .builtins
+        .registries.builtins
         .iter()
         .any(|(name, value)| *name != ROOT && value.as_ref() == Some(registry));
     let data = st
-        .registries
+        .registries.registries
         .get(&registry.0)
         .ok_or_else(|| "getHolder on unbound registry".to_owned())?;
     if let Some(holder) = data.holders.by_id.get(&id) {
@@ -358,7 +370,7 @@ pub(super) fn lookup(
     let registry_id = data.id.clone();
     let key = alloc_resource_key(rt, st, registry_id, namespace.to_owned(), path.to_owned());
     let holder = new_holder(rt, registry, key, value, false)?;
-    st.registries
+    st.registries.registries
         .get_mut(&registry.0)
         .ok_or_else(|| "getHolder on unbound registry".to_owned())?
         .holders
@@ -374,12 +386,12 @@ fn by_key(
     key: ObjHandle,
 ) -> Result<Option<ObjHandle>, String> {
     let key = st
-        .resource_keys
+        .resource_location.resource_keys
         .get(&key.0)
         .cloned()
         .ok_or_else(|| "getHolder key is not a ResourceKey".to_owned())?;
     let data = st
-        .registries
+        .registries.registries
         .get(&registry.0)
         .ok_or_else(|| "getHolder on unbound registry".to_owned())?;
     // ResourceKey is interned and compared by identity: the same location
@@ -467,7 +479,7 @@ pub(super) fn register(
                 let registry = recv_handle(args)?;
                 let value = args.get(1).ok_or("missing registry value")?;
                 let mut st = lock(state);
-                let data = st.registries.get(&registry.0).ok_or("unbound registry")?;
+                let data = st.registries.registries.get(&registry.0).ok_or("unbound registry")?;
                 // Unlike getKey on a DefaultedRegistry, this never substitutes
                 // the default key for a value absent from the identity map.
                 let entry = value.as_ref().and_then(|h| data.by_value.get(&h.0))
@@ -508,7 +520,7 @@ pub(super) fn register(
                     // byLocation.get(null) after resolve(null) returns null.
                     None => {
                         lock(state)
-                            .registries
+                            .registries.registries
                             .get(&registry.0)
                             .ok_or_else(|| "getHolder on unbound registry".to_owned())?;
                         None
@@ -516,7 +528,7 @@ pub(super) fn register(
                     Some(location) => {
                         let mut st = lock(state);
                         let (namespace, path) =
-                            st.locations.get(&location.0).cloned().ok_or_else(|| {
+                            st.resource_location.locations.get(&location.0).cloned().ok_or_else(|| {
                                 "getHolder location is not a ResourceLocation".to_owned()
                             })?;
                         lookup(rt, &mut st, registry, &namespace, &path)?
@@ -541,9 +553,9 @@ pub(super) fn register(
                 let (found, message) = {
                     let mut st = lock(state);
                     let found = by_key(rt, &mut st, registry, key)?;
-                    let data = &st.resource_keys[&key.0];
+                    let data = &st.resource_location.resource_keys[&key.0];
                     let wanted = key_text(&data.registry, &data.namespace, &data.path);
-                    let (namespace, path) = parse_location(&st.registries[&registry.0].id);
+                    let (namespace, path) = parse_location(&st.registries.registries[&registry.0].id);
                     (
                         found,
                         format!(
@@ -609,12 +621,12 @@ pub(super) fn register(
                     .as_ref()
                     .ok_or_else(|| "registerForHolder registry missing".to_owned())?;
                 let mut st = lock(state);
-                let (namespace, path) = match key.as_ref().and_then(|h| st.resource_keys.get(&h.0))
+                let (namespace, path) = match key.as_ref().and_then(|h| st.resource_location.resource_keys.get(&h.0))
                 {
                     Some(data) => (data.namespace.clone(), data.path.clone()),
                     None => key
                         .as_ref()
-                        .and_then(|h| st.locations.get(&h.0).cloned())
+                        .and_then(|h| st.resource_location.locations.get(&h.0).cloned())
                         .ok_or_else(|| "registerForHolder key missing".to_owned())?,
                 };
                 let holder = lookup(rt, &mut st, registry, &namespace, &path)?
@@ -713,12 +725,12 @@ pub(super) fn register(
                 let st = lock(state);
                 let own = key
                     .as_ref()
-                    .and_then(|h| st.resource_keys.get(&h.0))
+                    .and_then(|h| st.resource_location.resource_keys.get(&h.0))
                     .map(|data| (data.namespace.clone(), data.path.clone()))
                     .ok_or_else(|| "Holder key is not a ResourceKey".to_owned())?;
                 let matches = other
                     .as_ref()
-                    .and_then(|h| st.locations.get(&h.0))
+                    .and_then(|h| st.resource_location.locations.get(&h.0))
                     .is_some_and(|location| *location == own);
                 Ok(Some(JValue::I32(i32::from(matches))))
             },
@@ -879,7 +891,7 @@ mod tests {
 
         fn size(&self, registry: ObjHandle) -> (usize, usize, usize) {
             let st = lock(&self.state);
-            let data = &st.registries[&registry.0];
+            let data = &st.registries.registries[&registry.0];
             (data.entries.len(), data.order.len(), data.by_value.len())
         }
     }
@@ -1105,7 +1117,7 @@ mod tests {
         let frozen_intrusive = f.registry(frozen_key, true);
         for registry in [plain, frozen_intrusive] {
             lock(&f.state)
-                .registries
+                .registries.registries
                 .get_mut(&registry.0)
                 .unwrap()
                 .holders
@@ -1243,7 +1255,7 @@ mod tests {
             Err(ClassLoadError::NativeBridgeError(message)) if message.contains("minecraft:water")
         ));
         // Without the vanilla contents nothing can be decided.
-        lock(&f.state).registries.get_mut(&fluid.0).unwrap().holders = Holders::default();
+        lock(&f.state).registries.registries.get_mut(&fluid.0).unwrap().holders = Holders::default();
         assert!(matches!(
             f.try_call(fluid, "getHolder", BY_KEY, &[milk]),
             Err(ClassLoadError::NativeBridgeError(message)) if message.contains("not installed")
@@ -1255,7 +1267,7 @@ mod tests {
             ("minecraft:fluid", false, false),
             ("minecraft:sound_event", true, false),
         ] {
-            lock(&f.state).registries.get_mut(&fluid.0).unwrap().holders =
+            lock(&f.state).registries.registries.get_mut(&fluid.0).unwrap().holders =
                 Holders::builtin(registry, bind);
             assert_eq!(
                 f.create(fluid, block).is_ok(),

@@ -1,6 +1,7 @@
 //! Keep the real DataFixerUpper codec and its dynamic operations. Only the
 //! functions which convert an element to/from its integer ID are host-backed.
 use super::*;
+use crate::mod_shims::boxed_numbers::{alloc_boxed, boxed_inner};
 use crate::classloader::CapturedLambda;
 
 const EXTRA: &str = "net/minecraft/util/ExtraCodecs";

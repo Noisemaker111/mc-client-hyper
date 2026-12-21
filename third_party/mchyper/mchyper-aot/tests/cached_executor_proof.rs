@@ -743,7 +743,6 @@ fn zero_cranelift_two_object_pack_warm_execution_500_ticks() {
             &[twin.src_pos, twin.dst_pos],
             ctx,
             &interp_hooks,
-            200_000,
         )
         .expect("eval_ir_with_ctx");
         assert_eq!(val, IrRuntimeVal::I32(expected), "tick {tick} parity");

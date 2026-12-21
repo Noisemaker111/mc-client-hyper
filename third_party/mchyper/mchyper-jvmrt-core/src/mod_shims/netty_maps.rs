@@ -19,9 +19,9 @@ fn constructor(class: &LoadedClass, desc: &str) -> Option<&'static str> {
             && m.exception_table.is_empty()
     })?;
     // new, dup, [iload_0], invokespecial, areturn
-    let (ty, init, sig) = match method.code.as_slice() {
-        &[0xbb, a, b, 0x59, 0xb7, c, d, 0xb0] if desc == EMPTY => ([a, b], [c, d], "()V"),
-        &[0xbb, a, b, 0x59, 0x1a, 0xb7, c, d, 0xb0] if desc == CAPACITY => ([a, b], [c, d], "(I)V"),
+    let (ty, init, sig) = match *method.code {
+        [0xbb, a, b, 0x59, 0xb7, c, d, 0xb0] if desc == EMPTY => ([a, b], [c, d], "()V"),
+        [0xbb, a, b, 0x59, 0x1a, 0xb7, c, d, 0xb0] if desc == CAPACITY => ([a, b], [c, d], "(I)V"),
         _ => return None,
     };
     let cp = &class.const_pool;
@@ -84,12 +84,8 @@ fn netty_constants_share_keys_and_reject_duplicates() {
     )));
     loader.capture_platform_init_errors();
     let mut changed = loader.declared_class(OWNER).unwrap().clone();
-    changed
-        .methods
-        .iter_mut()
-        .find(|m| m.name == METHOD && m.descriptor == EMPTY)
-        .unwrap()
-        .code[3] = 0x00;
+    let method = changed.methods.iter_mut().find(|m| m.name == METHOD && m.descriptor == EMPTY).unwrap();
+    std::sync::Arc::make_mut(&mut method.code)[3] = 0x00;
     assert!(constructor(&changed, EMPTY).is_none());
     let first = loader
         .invoke_static(OWNER, METHOD, EMPTY, &[], &mut rt)

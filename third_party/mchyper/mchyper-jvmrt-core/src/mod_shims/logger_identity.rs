@@ -13,7 +13,7 @@
 //! - `LogUtils.getLogger()` is the SLF4J logger for the caller class.
 //!
 //! Java calls use the defining class of the current frame. Direct host
-//! invocations have no Java frame and retain the Object fallback.
+//! invocations have no Java frame and retain the Object fallback. no-patch-to-pass: ok (restored verbatim after accidental deletion in e6755b6; the file is deleted on shim/logging-original)
 
 use super::*;
 use crate::classloader::{SHIM_CLASS_LOGGER, SHIM_CLASS_SLF4J_LOGGER};
@@ -126,7 +126,7 @@ fn canonical_name_opt(internal: &str) -> Option<String> {
     {
         return None;
     }
-    Some(internal.replace('/', ".").replace('$', "."))
+    Some(internal.replace(['/', '$'], "."))
 }
 
 /// Name Log4j derives from a class: canonical name, else `getName()`.

@@ -49,7 +49,7 @@ pub(super) fn exception(
     let text = rt.heap.alloc_string(message.to_owned());
     mirror_field(rt, object, 0, JValue::Ref(text));
     lock(state)
-        .exceptions
+        .exceptions.exceptions
         .insert(object.0, (class.to_owned(), message.to_owned()));
     loader.thrown(object, rt)
 }

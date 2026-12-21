@@ -265,8 +265,8 @@ fn dual_mod_200_tick_conservation_and_interp_twin_parity() {
     for (tick, expected) in native_returns.iter().enumerate() {
         reset_pending(&mut twin.runtime);
         let ctx = std::ptr::from_mut(&mut twin.runtime).cast::<()>();
-        let va = eval_ir_with_ctx(&func_a, &[twin.a_pos, twin.b_pos], ctx, &interp_hooks, 1_000_000).expect("interp Mod A");
-        let vb = eval_ir_with_ctx(&func_b, &[twin.b_pos, twin.c_pos], ctx, &interp_hooks, 1_000_000).expect("interp Mod B");
+        let va = eval_ir_with_ctx(&func_a, &[twin.a_pos, twin.b_pos], ctx, &interp_hooks).expect("interp Mod A");
+        let vb = eval_ir_with_ctx(&func_b, &[twin.b_pos, twin.c_pos], ctx, &interp_hooks).expect("interp Mod B");
         let (IrRuntimeVal::I32(ma), IrRuntimeVal::I32(mb)) = (va, vb) else {
             panic!("tick {tick}: interp returns must be i32");
         };

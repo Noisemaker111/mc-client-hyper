@@ -1,109 +1,103 @@
-// Refresh only the shared world-free Java dispatch files. Builds use the checked-in mirror.
+// Mirror MC Hyper's shared execution crates into third_party/mchyper from one pinned
+// server revision. Builds use the checked-in mirror.
+//
+// Every mirror file that exists on the server is copied from the pin, together with
+// the module folder of each copied file (`x.rs` brings `x/`), so a server-side split
+// into new modules is picked up and a module the server deleted is removed. Files that
+// Horizon deliberately edits are listed in `clientOwned` with the reason.
 import { dirname, resolve } from "node:path";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
-const pin = "5ae2867f5d8ea848d1073a50a7e477953bf2f679";
-const root = resolve(import.meta.dir, "../..");
-const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
-const files = [
-  "tools/parity/compare.rs",
-  "mchyper-aot/src/cranelift_jit.rs",
-  "mchyper-aot/src/real_mod_aot.rs",
-  "mchyper-ir/src/classfile.rs",
-  "mchyper-jvmrt/src/block_fields_1_21_1.tsv",
-  "mchyper-jvmrt/src/block_hierarchy_1_21_1.tsv",
-  "mchyper-jvmrt/src/block_settings_1_21_1.tsv",
-  "mchyper-jvmrt/src/builtin_entries_1_21_1.tsv",
-  "mchyper-jvmrt/src/builtin_registries_1_21_1.tsv",
-  "mchyper-jvmrt/src/classloader.rs",
-  "mchyper-jvmrt/src/component_fields_1_21_1.tsv",
-  "mchyper-jvmrt/src/creative_tabs_1_21_1.tsv",
-  "mchyper-jvmrt/src/heap.rs",
-  "mchyper-jvmrt/src/intermediary.rs",
-  "mchyper-jvmrt/src/item_fields_1_21_1.txt",
-  "mchyper-jvmrt/src/mc_thunks.rs",
-  "mchyper-jvmrt/src/mod_shims.rs",
-  "mchyper-jvmrt/src/mod_shims/block_entity_level.rs",
-  "mchyper-jvmrt/src/mod_shims/block_entity_save.rs",
-  "mchyper-jvmrt/src/mod_shims/block_properties.rs",
-  "mchyper-jvmrt/src/mod_shims/block_properties/stock_settings.rs",
-  "mchyper-jvmrt/src/mod_shims/class_initialization.rs",
-  "mchyper-jvmrt/src/mod_shims/class_loading.rs",
-  "mchyper-jvmrt/src/mod_shims/class_loading/modules.rs",
-  "mchyper-jvmrt/src/mod_shims/class_loading/modules/tests.rs",
-  "mchyper-jvmrt/src/mod_shims/class_loading/resources.rs",
-  "mchyper-jvmrt/src/mod_shims/class_loading/value_map.rs",
-  "mchyper-jvmrt/src/mod_shims/class_modifiers.rs",
-  "mchyper-jvmrt/src/mod_shims/codec_providers.rs",
-  "mchyper-jvmrt/src/mod_shims/codec_providers/tests.rs",
-  "mchyper-jvmrt/src/mod_shims/component_formatting.rs",
-  "mchyper-jvmrt/src/mod_shims/constant_pool.rs",
-  "mchyper-jvmrt/src/mod_shims/data_component_type.rs",
-  "mchyper-jvmrt/src/mod_shims/deferred_helpers.rs",
-  "mchyper-jvmrt/src/mod_shims/directories.rs",
-  "mchyper-jvmrt/src/mod_shims/directories/channels.rs",
-  "mchyper-jvmrt/src/mod_shims/directories/legacy.rs",
-  "mchyper-jvmrt/src/mod_shims/directories/tests.rs",
-  "mchyper-jvmrt/src/mod_shims/directories/tests/backed.rs",
-  "mchyper-jvmrt/src/mod_shims/directories/tests/comparison.rs",
-  "mchyper-jvmrt/src/mod_shims/field_handles.rs",
-  "mchyper-jvmrt/src/mod_shims/heap_buffer.rs",
-  "mchyper-jvmrt/src/mod_shims/id_resolver.rs",
-  "mchyper-jvmrt/src/mod_shims/item_stack_set.rs",
-  "mchyper-jvmrt/src/mod_shims/java_logging.rs",
-  "mchyper-jvmrt/src/mod_shims/location_methods.rs",
-  "mchyper-jvmrt/src/mod_shims/logger_identity.rs",
-  "mchyper-jvmrt/src/mod_shims/logging_markers.rs",
-  "mchyper-jvmrt/src/mod_shims/mod_metadata.rs",
-  "mchyper-jvmrt/src/mod_shims/netty_maps.rs",
-  "mchyper-jvmrt/src/mod_shims/object_equality.rs",
-  "mchyper-jvmrt/src/mod_shims/path_operations.rs",
-  "mchyper-jvmrt/src/mod_shims/path_operations/comparison.rs",
-  "mchyper-jvmrt/src/mod_shims/payload_type.rs",
-  "mchyper-jvmrt/src/mod_shims/platform_properties.rs",
-  "mchyper-jvmrt/src/mod_shims/preview_tests.rs",
-  "mchyper-jvmrt/src/mod_shims/public_fields.rs",
-  "mchyper-jvmrt/src/mod_shims/reflected_factory.rs",
-  "mchyper-jvmrt/src/mod_shims/reflected_factory/constructors.rs",
-  "mchyper-jvmrt/src/mod_shims/reflected_fields.rs",
-  "mchyper-jvmrt/src/mod_shims/reflected_fields/access.rs",
-  "mchyper-jvmrt/src/mod_shims/reflected_fields/annotations.rs",
-  "mchyper-jvmrt/src/mod_shims/reflected_fields/comparison.rs",
-  "mchyper-jvmrt/src/mod_shims/registry_codecs.rs",
-  "mchyper-jvmrt/src/mod_shims/registry_holders.rs",
-  "mchyper-jvmrt/src/mod_shims/registry_set_builder.rs",
-  "mchyper-jvmrt/src/mod_shims/service_loader.rs",
-  "mchyper-jvmrt/src/mod_shims/sound_events.rs",
-  "mchyper-jvmrt/src/mod_shims/stack_walker.rs",
-  "mchyper-jvmrt/src/mod_shims/state_properties.rs",
-  "mchyper-jvmrt/src/mod_shims/string_construction.rs",
-  "mchyper-jvmrt/src/mod_shims/system_streams.rs",
-  "mchyper-jvmrt/src/mod_shims/thread_groups.rs",
-  "mchyper-jvmrt/src/mod_shims/thread_groups/tests.rs",
-  "mchyper-jvmrt/src/mod_shims/voxel_shapes.rs",
-  "mchyper-jvmrt/src/platform_loader.rs",
-  "mchyper-jvmrt/src/property_aliases_1_21_1.tsv",
-  "mchyper-jvmrt/src/property_fields_1_21_1.tsv",
-  "mchyper-jvmrt/src/registry_keys_1_21_1.tsv",
-  "mchyper-jvmrt/src/sound_fields_1_21_1.tsv",
-  "mchyper-jvmrt/src/tag_fields_1_21_1.tsv",
-  "mchyper-server/src/mod_be_ticker/names.rs",
-];
-const updates = files.map(path => {
-  const source = path.startsWith("tools/") ? path : "crates/" + path;
-  const src = Bun.spawnSync(["git", "show", pin + ":" + source], { cwd: server });
-  if (!src.success) throw Error(src.stderr.toString());
-  const dest = path === "mchyper-server/src/mod_be_ticker/names.rs"
-    ? resolve(root, "crates/horizon-mmt-runtime/src/names.rs")
-    : resolve(root, "third_party/mchyper", path.replace("tools/parity/", "").replace("mchyper-jvmrt/", "mchyper-jvmrt-core/"));
-  const code = src.stdout.toString()
-    .replaceAll("mchyper_jvmrt::", "mchyper_jvmrt_core::")
-    .replaceAll("mchyper_mmt::sha256_hex", "horizon_mmt::sha256::sha256_hex");
-  return { dest, code };
-});
-for (const { dest, code } of updates) {
-  if (existsSync(dest) && readFileSync(dest, "utf8").replaceAll("\r\n", "\n") === code) continue;
-  if (Bun.argv.includes("--check")) throw Error("Dispatch mirror differs at " + dest);
-  mkdirSync(dirname(dest), { recursive: true });
-  writeFileSync(dest, code);
+export const pin = "8d0a5902d606b3cc84bc66bec2cb31d217b28661";
+/** Server crate directory -> mirror crate directory. */
+export const crates: Record<string, string> = {
+  "mchyper-aot": "mchyper-aot",
+  "mchyper-core": "mchyper-core",
+  "mchyper-ir": "mchyper-ir",
+  "mchyper-jvmrt": "mchyper-jvmrt-core",
+};
+/** Mirror paths Horizon edits on purpose; the sync leaves them alone. */
+export const clientOwned: Record<string, string> = {
+  "mchyper-jvmrt-core/src/lib.rs": "its IndexedVec test avoids the server-only mchyper_world dependency",
+};
+/** Server files that live outside the mirrored crates. */
+const extras: Record<string, string> = {
+  "crates/mchyper-server/src/mod_be_ticker/names.rs": "crates/horizon-mmt-runtime/src/names.rs",
+  "tools/parity/compare.rs": "third_party/mchyper/compare.rs",
+};
+const mirroredDirs = ["src", "tests", "examples"];
+
+const toMirror = (server: string) => {
+  const [crate, ...rest] = server.split("/");
+  return crates[crate] === undefined ? undefined : [crates[crate], ...rest].join("/");
+};
+const moduleFolder = (path: string) =>
+  path.endsWith(".rs") && !/(^|\/)(lib|main|mod)\.rs$/.test(path) ? path.slice(0, -3) + "/" : undefined;
+
+/**
+ * Decide which server files to copy and which mirror files to delete.
+ * `serverFiles` are relative to the server's `crates/`; `mirrorFiles` to `third_party/mchyper/`.
+ */
+export function planMirror(serverFiles: string[], mirrorFiles: string[]) {
+  const mirrored = new Set(mirrorFiles);
+  const copy = new Set(serverFiles.filter(path => {
+    const dest = toMirror(path);
+    return dest !== undefined && mirrored.has(dest) && !(dest in clientOwned);
+  }));
+  for (let grew = true; grew;) {
+    grew = false;
+    const folders = [...copy].map(moduleFolder).filter(folder => folder !== undefined);
+    for (const path of serverFiles) {
+      if (copy.has(path) || !folders.some(folder => path.startsWith(folder))) continue;
+      const dest = toMirror(path);
+      if (dest === undefined || dest in clientOwned) continue;
+      copy.add(path);
+      grew = true;
+    }
+  }
+  const kept = new Set([...copy].map(toMirror));
+  const prune = mirrorFiles.filter(path => !kept.has(path) && !(path in clientOwned));
+  return { copy: [...copy].sort(), prune: prune.sort() };
+}
+
+const rewrite = (code: string) => code
+  .replaceAll("mchyper_jvmrt::", "mchyper_jvmrt_core::")
+  .replaceAll("mchyper_mmt::sha256_hex", "horizon_mmt::sha256::sha256_hex");
+
+if (import.meta.main) {
+  const check = Bun.argv.includes("--check");
+  const root = resolve(import.meta.dir, "../..");
+  const server = resolve(Bun.argv.slice(2).find(arg => arg !== "--check") ?? resolve(root, "../mc-hyper"));
+  const mirror = resolve(root, "third_party/mchyper");
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync(["git", ...args], { cwd: server });
+    if (!result.success) throw Error(result.stderr.toString());
+    return result.stdout.toString();
+  };
+  const serverFiles = git("ls-tree", "-r", "--name-only", pin, ...Object.keys(crates).map(crate => "crates/" + crate))
+    .split("\n").filter(Boolean).map(path => path.slice("crates/".length));
+  const mirrorFiles = Object.values(crates).flatMap(crate => mirroredDirs.flatMap(dir => {
+    const base = resolve(mirror, crate, dir);
+    if (!existsSync(base)) return [];
+    return [...new Bun.Glob("**/*").scanSync({ cwd: base })].map(rel => `${crate}/${dir}/${rel.replaceAll("\\", "/")}`);
+  }));
+  const { copy, prune } = planMirror(serverFiles, mirrorFiles);
+  const updates = [
+    ...copy.map(path => ({ source: "crates/" + path, dest: resolve(mirror, toMirror(path)!) })),
+    ...Object.entries(extras).map(([source, dest]) => ({ source, dest: resolve(root, dest) })),
+  ];
+  const problems: string[] = [];
+  for (const path of prune) {
+    if (check) problems.push("server removed " + path);
+    else rmSync(resolve(mirror, path));
+  }
+  for (const { source, dest } of updates) {
+    const code = rewrite(git("show", pin + ":" + source));
+    if (existsSync(dest) && readFileSync(dest, "utf8").replaceAll("\r\n", "\n") === code) continue;
+    if (check) { problems.push("differs " + dest); continue; }
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, code);
+  }
+  if (problems.length) throw Error(`Mirror differs from server ${pin}:\n` + problems.join("\n"));
+  console.log(`${check ? "checked" : "synced"} ${updates.length} files from ${pin.slice(0, 10)}, ${check ? 0 : prune.length} removed`);
 }

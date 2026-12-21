@@ -80,7 +80,7 @@ fn native_cranelift_loop_parity_with_params() {
     for n in [0i32, 1, 10, 1000] {
         let expected = n * (n + 1) / 2;
         assert!(expected > 0 || n == 0, "non-trivial except n=0 edge");
-        let interp = eval_ir_with_ctx(&func, &[n], std::ptr::null_mut(), &[], 1_000_000)
+        let interp = eval_ir_with_ctx(&func, &[n], std::ptr::null_mut(), &[])
             .expect("interp sum");
         assert_eq!(interp, IrRuntimeVal::I32(expected), "interp n={n}");
         let native = compiled
@@ -451,7 +451,6 @@ fn native_host_call_visited_linear_vs_indexed_speedup() {
         &[200],
         (&mut lctx as *mut LinearCtx).cast::<()>(),
         &linear_interp_hooks(),
-        1_000_000,
     )
     .expect("linear interp");
     assert_eq!(li, IrRuntimeVal::I32(200), "linear interp n=200");
@@ -461,7 +460,6 @@ fn native_host_call_visited_linear_vs_indexed_speedup() {
         &[200],
         (&mut ictx as *mut IndexedCtx).cast::<()>(),
         &indexed_interp_hooks(),
-        1_000_000,
     )
     .expect("indexed interp");
     assert_eq!(ii, IrRuntimeVal::I32(200), "indexed interp n=200");

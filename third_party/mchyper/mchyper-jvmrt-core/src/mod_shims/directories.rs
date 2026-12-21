@@ -690,7 +690,7 @@ pub(super) fn register(
             }
             let set = recv_handle(&args[2..])?;
             let options = lock(state)
-                .sets
+                .collections.sets
                 .get(&set.0)
                 .cloned()
                 .ok_or_else(|| "untracked channel option set".to_owned())?;

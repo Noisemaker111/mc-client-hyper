@@ -542,6 +542,8 @@ fn builtin_bootstrap_methods_are_counted_as_implemented() {
         "bootstrap",
         "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
     );
+    // Same owner and name but a bogus descriptor must stay unresolved.
+    cp.methodref("java/lang/invoke/LambdaMetafactory", "metafactory", "(I)I");
     let probe_bytes = build_class(
         &mut cp,
         "demo/InvokeProbe",
@@ -560,9 +562,10 @@ fn builtin_bootstrap_methods_are_counted_as_implemented() {
     let report = probe_jar_bytes(&jar, &RealModProbeConfig::default(), &mut rt)
         .expect("probe invoke jar");
     println!("{}", format_real_mod_report(&report));
-    assert_eq!(report.external_methods_total, 3, "report: {report:?}");
+    assert_eq!(report.external_methods_total, 4, "report: {report:?}");
     assert_eq!(report.external_methods_covered, 3, "report: {report:?}");
-    assert!(report.top_missing.is_empty(), "top_missing: {:?}", report.top_missing);
+    assert_eq!(report.top_missing.len(), 1);
+    assert_eq!(report.top_missing[0].descriptor, "(I)I");
 }
 
 fn atm10_jar_candidates() -> Vec<std::path::PathBuf> {
@@ -876,8 +879,8 @@ fn real_atm10_multi_jar_with_platform_bytecode_lifting_when_present() {
         index.len()
     );
     assert!(
-        index.jar_count() >= 599,
-        "expected 468 mod jars + 131 library jars, got {}",
+        index.jar_count() >= 500,
+        "expected full ATM10 mod + library jar corpus (>=500 jars), got {}",
         index.jar_count()
     );
     assert!(
