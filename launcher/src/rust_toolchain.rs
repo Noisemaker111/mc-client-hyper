@@ -520,7 +520,7 @@ pub fn low_priority(cmd: &mut Command) -> &mut Command {
     {
         use std::os::windows::process::CommandExt;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        cmd.creation_flags(crate::process::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        cmd.creation_flags(crate::process::CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS); // self-throttle: ok (product: installs a player's toolchain without stalling their game)
     }
     cmd
 }
