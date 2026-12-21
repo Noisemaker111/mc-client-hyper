@@ -292,4 +292,69 @@ public class InitCalls {
             matches!(native(&mut loader, &mut rt, JValue::Null), Err(ClassLoadError::JavaException { class, .. }) if class == "java/lang/NullPointerException")
         );
     }
+
+    const ONCE_SOURCE: &str = r#"
+public class InitOnce {
+    static int runs;
+    static class Broken {
+        static int value = 1;
+        static {
+            runs++;
+            if (runs > 0) throw new IllegalStateException();
+        }
+    }
+    public static int probe() {
+        try {
+            return Broken.value;
+        } catch (ExceptionInInitializerError e) {
+            return 100 + runs;
+        } catch (NoClassDefFoundError e) {
+            return 200 + runs;
+        } catch (IllegalStateException e) {
+            return 300 + runs;
+        }
+    }
+    public static void main(String[] args) {
+        System.out.println(probe());
+        System.out.println(probe());
+    }
+}
+"#;
+
+    // JVMS 5.5 through an ordinary getstatic: a failed initializer leaves
+    // the class erroneous, so a second use throws NoClassDefFoundError
+    // without running the initializer again.
+    #[test]
+    #[ignore = "set MCHYPER_JDK to the JDK 21 used by the pack probe"]
+    fn failed_initializer_runs_once_like_selected_jdk() {
+        let home = PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+        let dir = std::env::temp_dir().join(format!("mchyper-init-once-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let tool = |name: &str| {
+            let mut command = Command::new(home.join("bin").join(format!("{name}{}", std::env::consts::EXE_SUFFIX)));
+            command.current_dir(&dir);
+            command
+        };
+        fs::write(dir.join("InitOnce.java"), ONCE_SOURCE).unwrap();
+        assert!(tool("javac").arg("InitOnce.java").status().unwrap().success());
+        let output = tool("java").args(["-cp", ".", "InitOnce"]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stock: Vec<i32> = String::from_utf8(output.stdout).unwrap().lines().map(|line| line.parse().unwrap()).collect();
+        assert_eq!(stock, [101, 201]);
+
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(vec![home.join("jmods/java.base.jmod")])));
+        for suffix in ["", "$Broken"] {
+            loader.define_class_bytes(&fs::read(dir.join(format!("InitOnce{suffix}.class"))).unwrap()).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+        let mut rt = McRuntime::new();
+        let mut probe = || loader.invoke_static("InitOnce", "probe", "()I", &[], &mut rt).unwrap();
+        // The first use still surfaces the initializer's own exception:
+        // only enum initializers are wrapped in ExceptionInInitializerError.
+        assert_eq!(probe(), Some(JValue::I32(301)));
+        assert_eq!(probe(), Some(JValue::I32(stock[1])));
+        assert_eq!(loader.get_static("InitOnce", "runs"), Some(JValue::I32(1)));
+    }
 }

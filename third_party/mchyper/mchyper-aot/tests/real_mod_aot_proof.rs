@@ -19,7 +19,7 @@ use mchyper_ir::classfile::{
     extract_jar_classes, lift_class_method, lift_class_method_with_descriptor, parse_class,
 };
 use mchyper_ir::IrType;
-use mchyper_jvmrt_core::classloader::ModClassLoader;
+use mchyper_jvmrt_core::classloader::{ClassLoadError, ModClassLoader};
 use mchyper_jvmrt_core::heap::JValue;
 use mchyper_jvmrt_core::mc_thunks::McRuntime;
 
@@ -217,6 +217,141 @@ fn build_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     jar.extend_from_slice(&cd_offset.to_le_bytes());
     jar.extend_from_slice(&0u16.to_le_bytes());
     jar
+}
+
+#[test]
+fn compact_local_slots_and_float_precision_survive_native_dispatch() {
+    let method = |name, descriptor, code| MethodSpec {
+        access: 0x0009, name, descriptor, max_stack: 4, max_locals: 6, code,
+    };
+    let bytes = build_class("proof/LocalSlots", &[
+        method("second", "(JJ)J", vec![0x20, 0xad]),
+        method("odd", "(ID)D", vec![0x27, 0xaf]),
+        // Store into local 3 with the compact form, reload with the generic form.
+        method("storeLong", "(J)J", vec![0x1e, 0x42, 0x16, 3, 0xad]),
+        method("storeFloat", "(F)F", vec![0x22, 0x46, 0x17, 3, 0xae]),
+        method("divide", "(FF)F", vec![0x22, 0x23, 0x6e, 0xae]),
+        method("divideDouble", "(DD)D", vec![0x26, 0x28, 0x6f, 0xaf]),
+        // bipush 98 includes the fadd opcode as data.
+        method("literal", "()I", vec![0x10, 0x62, 0xac]),
+    ]);
+    use JValue::{I32,I64,F64};
+    let mut loader = ModClassLoader::new();
+    loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
+    let class = loader.define_class_bytes(&bytes).unwrap();
+    let mut rt = McRuntime::new();
+    for (name, desc, args, expected) in [
+        ("second", "(JJ)J", vec![I64(7), I64(1 << 42)], I64(1 << 42)),
+        ("odd", "(ID)D", vec![I32(5), F64(3.25)], F64(3.25)),
+        ("storeLong", "(J)J", vec![I64(-31)], I64(-31)),
+        ("storeFloat", "(F)F", vec![F64(2.25)], F64(2.25)),
+        ("divide", "(FF)F", vec![F64(1.), F64(10.)], F64(f64::from(0.1f32))),
+        ("divideDouble", "(DD)D", vec![F64(1.), F64(10.)], F64(0.1)),
+        ("literal", "()I", vec![], I32(98)),
+    ] {
+        let before = loader.native_exec_stats();
+        let result = loader.invoke_static(&class, name, desc, &args, &mut rt).unwrap();
+        assert_eq!(result, Some(expected), "{name}");
+        let after = loader.native_exec_stats();
+        assert_eq!(after.1 > before.1, name != "divide", "{name}");
+        assert_eq!(after.2 > before.2, name == "divide", "{name}");
+    }
+}
+
+/// JVMS 6.5 idiv/irem: a nonzero constant divisor can never throw, so
+/// those frames run natively (including `MIN / -1 == MIN`); a variable
+/// divisor is decided for the bytecode executor before the frame
+/// starts, which throws `ArithmeticException` for zero.
+#[test]
+fn constant_divisors_run_natively_and_variable_divisors_throw_in_bytecode() {
+    let method = |name, descriptor, max_locals, code| MethodSpec {
+        access: 0x0009, name, descriptor, max_stack: 4, max_locals, code,
+    };
+    let bytes = build_class("proof/Division", &[
+        // iload_0, bipush 16, idiv, ireturn
+        method("byConst", "(I)I", 1, vec![0x1a, 0x10, 16, 0x6c, 0xac]),
+        // iload_0, bipush 10, irem, ireturn
+        method("remConst", "(I)I", 1, vec![0x1a, 0x10, 10, 0x70, 0xac]),
+        // iload_0, iconst_m1, idiv, ireturn
+        method("byMinusOne", "(I)I", 1, vec![0x1a, 0x02, 0x6c, 0xac]),
+        // iload_0, iload_1, idiv, ireturn
+        method("divVar", "(II)I", 2, vec![0x1a, 0x1b, 0x6c, 0xac]),
+    ]);
+    let mut loader = ModClassLoader::new();
+    loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
+    let class = loader.define_class_bytes(&bytes).unwrap();
+    let mut rt = McRuntime::new();
+    for (name, desc, args, expected, native) in [
+        ("byConst", "(I)I", vec![-33], -2, true),
+        ("remConst", "(I)I", vec![-33], -3, true),
+        ("byMinusOne", "(I)I", vec![i32::MIN], i32::MIN, true),
+        ("byMinusOne", "(I)I", vec![9], -9, true),
+        ("divVar", "(II)I", vec![i32::MIN, -1], i32::MIN, false),
+        ("divVar", "(II)I", vec![-7, 2], -3, false),
+    ] {
+        let args: Vec<JValue> = args.into_iter().map(JValue::I32).collect();
+        let before = loader.native_exec_stats();
+        let result = loader.invoke_static(&class, name, desc, &args, &mut rt).unwrap();
+        assert_eq!(result, Some(JValue::I32(expected)), "{name}{args:?}");
+        let after = loader.native_exec_stats();
+        assert_eq!(after.1 > before.1, native, "{name} native hit");
+        assert_eq!(after.2 > before.2, !native, "{name} bytecode decision");
+    }
+    let thrown = loader
+        .invoke_static(&class, "divVar", "(II)I", &[JValue::I32(7), JValue::I32(0)], &mut rt)
+        .expect_err("idiv by zero throws");
+    assert!(
+        matches!(&thrown, ClassLoadError::JavaException { class, .. } if class == "java/lang/ArithmeticException"),
+        "got {thrown:?}"
+    );
+
+    // The parity harness proves the accepted frames bit-for-bit against
+    // the interpreter (sample inputs include 0 and negatives).
+    let jar = build_jar(&[("proof/Division.class", &bytes)]);
+    let report = compile_and_verify_jar_aot(&jar, 64).expect("division jar verifies");
+    assert_eq!(report.methods_compiled_native, 3, "constant-divisor methods compile");
+    assert_eq!(report.parity_verified, 3);
+    assert_eq!(report.parity_mismatches, 0);
+}
+
+#[test]
+fn skipped_alias_copy_needs_a_phi_unless_overwritten() {
+    let method = |name, tail: &[u8]| {
+        // iload_2, ifeq join, iload_1, istore_0. Both parameters
+        // dominate the join, so instruction dominance alone cannot
+        // prove which parameter the following iload_0 should read.
+        let mut code = vec![0x1c, 0x99, 0, 5, 0x1b, 0x3b];
+        code.extend_from_slice(tail);
+        MethodSpec {
+            access: 0x0009,
+            name,
+            descriptor: "(III)I",
+            max_stack: 2,
+            max_locals: 3,
+            code,
+        }
+    };
+    let bytes = build_class("proof/LocalMerge", &[
+        method("pick", &[0x1a, 0xac]),
+        method("overwrite", &[0x1b, 0x10, 17, 0x60, 0x3b, 0x1a, 0xac]),
+    ]);
+    let mut loader = ModClassLoader::new();
+    loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
+    let class = loader.define_class_bytes(&bytes).unwrap();
+    let mut rt = McRuntime::new();
+    for (name, flag, expected) in [("pick", 0, 11), ("pick", 1, 37), ("overwrite", 0, 54)] {
+        let args = [11, 37, flag].map(JValue::I32);
+        let before = loader.native_exec_stats();
+        let result = loader.invoke_static(&class, name, "(III)I", &args, &mut rt).unwrap();
+        assert_eq!(result, Some(JValue::I32(expected)));
+        let after = loader.native_exec_stats();
+        if name == "pick" {
+            assert_eq!(after.1, before.1);
+            assert!(after.2 > before.2);
+        } else {
+            assert!(after.1 > before.1);
+        }
+    }
 }
 
 fn synthetic_class() -> Vec<u8> {

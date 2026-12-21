@@ -498,7 +498,6 @@ fn native_pipe_tick_500_ticks_exact_conservation_and_interp_twin_parity() {
             &[twin.src_pos_handle, twin.dst_pos_handle],
             ctx,
             &interp_hooks,
-            1_000_000,
         )
         .expect("interp pipe tick executes");
         assert_eq!(
@@ -625,7 +624,7 @@ fn native_string_hooks_hash_equals_concat_exact_java_parity() {
 
     // Reference interpreter agrees on the same handles.
     let hooks: Vec<(u32, HostHookFn)> = register_all_extended_hooks();
-    let interp_hash = eval_ir_with_ctx(&hash_func, &[stone], ctx, &hooks, 100_000)
+    let interp_hash = eval_ir_with_ctx(&hash_func, &[stone], ctx, &hooks)
         .expect("interp String.hashCode");
     assert_eq!(interp_hash, IrRuntimeVal::I32(-1_133_948_840));
     println!(
@@ -643,7 +642,7 @@ fn unregistered_extended_hook_fails_closed() {
         .compile_with_ctx(&func, 1)
         .expect_err("unregistered extended hook must fail closed natively");
     assert!(matches!(err, JitError::UnsupportedOp(_)), "got {err:?}");
-    let err = eval_ir_with_ctx(&func, &[1], std::ptr::null_mut(), &[], 100_000)
+    let err = eval_ir_with_ctx(&func, &[1], std::ptr::null_mut(), &[])
         .expect_err("unregistered extended hook must fail closed in interp");
     assert!(
         err.to_string().contains("not registered"),

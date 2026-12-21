@@ -23,7 +23,7 @@ use object::{
 };
 use region::{Allocation, Protection};
 
-use crate::cranelift_jit::HostHookFn;
+use crate::cranelift_jit::{HostHookFn, NativeThrow, builtin_runtime_symbol, run_native};
 
 const TRAMPOLINE_STRIDE: usize = 16;
 const MIN_SECTION_ALIGN: usize = 16;
@@ -58,6 +58,9 @@ pub enum ObjectLoadError {
     NoExecutableSections,
     /// Requested exported symbol was not found in the loaded object.
     SymbolNotFound(String),
+    /// The native call completed abruptly with a Java exception
+    /// (JVMS 2.10); no return value exists.
+    JavaThrow(NativeThrow),
 }
 
 impl fmt::Display for ObjectLoadError {
@@ -79,6 +82,7 @@ impl fmt::Display for ObjectLoadError {
                 write!(f, "object file contains no executable code sections")
             }
             Self::SymbolNotFound(sym) => write!(f, "symbol `{sym}` not found in loaded object"),
+            Self::JavaThrow(thrown) => write!(f, "java exception {thrown}"),
         }
     }
 }
@@ -122,9 +126,13 @@ impl HookSymbolTable {
         }
     }
 
-    /// Looks up a symbol pointer by exact name.
+    /// Looks up a symbol pointer by exact name. Built-in runtime
+    /// symbols (the implicit-exception exit) resolve without an entry.
     pub fn get(&self, name: &str) -> Option<*const u8> {
-        self.symbols.get(name).map(|&addr| addr as *const u8)
+        self.symbols
+            .get(name)
+            .map(|&addr| addr as *const u8)
+            .or_else(|| builtin_runtime_symbol(name))
     }
 
     /// Number of registered symbols.
@@ -848,7 +856,7 @@ impl LoadedObject {
         let ptr = self.require_ptr(name)?;
         // SAFETY: guaranteed by caller; code pages are live and READ_EXECUTE.
         let func: extern "C" fn(*mut u8) -> i64 = unsafe { std::mem::transmute(ptr) };
-        Ok(func(ctx))
+        run_native(|| func(ctx)).map_err(ObjectLoadError::JavaThrow)
     }
 
     /// Invokes an `extern "C" fn(*mut u8, i64) -> i64` symbol with `(ctx, arg1)`.
@@ -865,7 +873,7 @@ impl LoadedObject {
         let ptr = self.require_ptr(name)?;
         // SAFETY: guaranteed by caller; code pages are live and READ_EXECUTE.
         let func: extern "C" fn(*mut u8, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
-        Ok(func(ctx, arg1))
+        run_native(|| func(ctx, arg1)).map_err(ObjectLoadError::JavaThrow)
     }
 
     /// Invokes an `extern "C" fn(i32, i32) -> i32` symbol with `(a, b)`.
@@ -882,7 +890,7 @@ impl LoadedObject {
         let ptr = self.require_ptr(name)?;
         // SAFETY: guaranteed by caller; code pages are live and READ_EXECUTE.
         let func: extern "C" fn(i32, i32) -> i32 = unsafe { std::mem::transmute(ptr) };
-        Ok(func(a, b))
+        run_native(|| func(a, b)).map_err(ObjectLoadError::JavaThrow)
     }
 
     /// Invokes an `extern "C" fn(*mut u8) -> i32` symbol with `ctx`.
@@ -894,7 +902,7 @@ impl LoadedObject {
         let ptr = self.require_ptr(name)?;
         // SAFETY: guaranteed by caller; code pages are live and READ_EXECUTE.
         let func: extern "C" fn(*mut u8) -> i32 = unsafe { std::mem::transmute(ptr) };
-        Ok(func(ctx))
+        run_native(|| func(ctx)).map_err(ObjectLoadError::JavaThrow)
     }
 
     /// Invokes an `extern "C" fn(*mut u8, i32) -> i32` symbol with `(ctx, arg0)`.
@@ -911,7 +919,7 @@ impl LoadedObject {
         let ptr = self.require_ptr(name)?;
         // SAFETY: guaranteed by caller; code pages are live and READ_EXECUTE.
         let func: extern "C" fn(*mut u8, i32) -> i32 = unsafe { std::mem::transmute(ptr) };
-        Ok(func(ctx, arg0))
+        run_native(|| func(ctx, arg0)).map_err(ObjectLoadError::JavaThrow)
     }
 
     /// Invokes an `extern "C" fn(*mut u8, i32, i32) -> i32` symbol with `(ctx, arg0, arg1)`.
@@ -929,7 +937,7 @@ impl LoadedObject {
         let ptr = self.require_ptr(name)?;
         // SAFETY: guaranteed by caller; code pages are live and READ_EXECUTE.
         let func: extern "C" fn(*mut u8, i32, i32) -> i32 = unsafe { std::mem::transmute(ptr) };
-        Ok(func(ctx, arg0, arg1))
+        run_native(|| func(ctx, arg0, arg1)).map_err(ObjectLoadError::JavaThrow)
     }
 }
 

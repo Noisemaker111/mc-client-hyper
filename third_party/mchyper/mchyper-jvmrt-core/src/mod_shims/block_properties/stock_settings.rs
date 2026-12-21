@@ -70,7 +70,7 @@ fn predicate(
         field
     };
     let mut st = lock(state);
-    *st.stock_block_predicates.entry(name).or_insert_with(|| {
+    *st.block_properties.stock_block_predicates.entry(name).or_insert_with(|| {
         let (interface, descriptor) = if name == "isValidSpawn" {
             (
                 "net/minecraft/world/level/block/state/BlockBehaviour$StateArgumentPredicate",
@@ -100,10 +100,10 @@ pub(super) fn load(
 ) -> Result<bool, ClassLoadError> {
     let id = {
         let st = lock(state);
-        st.builtins
+        st.registries.builtins
             .get("minecraft:block")
             .and_then(|value| value.as_ref())
-            .and_then(|registry| st.registries.get(&registry.0))
+            .and_then(|registry| st.registries.registries.get(&registry.0))
             .and_then(|registry| registry.by_value.get(&block.0))
             .cloned()
     };
@@ -181,7 +181,7 @@ pub(super) fn register(
         "Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;",
         Arc::new(move |rt| {
             let handle = rt.heap.alloc_instance(class, 0);
-            lock(&shared).enums.insert(handle.0, ("BASEDRUM".into(), 1));
+            lock(&shared).objects.enums.insert(handle.0, ("BASEDRUM".into(), 1));
             JValue::Ref(handle)
         }),
     );

@@ -156,7 +156,7 @@ pub(super) fn register(
                 if method == "getResources" {
                     let values = matches.map(|v| url(r, v)).collect();
                     let enumeration = r.heap.alloc_instance(SHIM_CLASS_ENUMERATION, 0);
-                    lock(s).iterators.insert(enumeration.0, (values, 0));
+                    lock(s).collections.iterators.insert(enumeration.0, (values, 0));
                     return Ok(Some(JValue::Ref(enumeration)));
                 }
                 let Some(first) = matches.next() else {
@@ -185,7 +185,7 @@ pub(super) fn register(
                 let h = recv_handle(a)?;
                 let mut st = lock(s);
                 let (items, pos) = st
-                    .iterators
+                    .collections.iterators
                     .get_mut(&h.0)
                     .ok_or_else(|| "unknown resource enumeration".to_owned())?;
                 if method == "hasMoreElements" {

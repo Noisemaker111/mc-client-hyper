@@ -1,6 +1,14 @@
 //! ItemStackLinkedSet has insertion order and a strategy specific to this
 //! factory. Keep its elements and identity in the same loader as other sets.
 use super::*;
+use crate::mod_shims::collections::alloc_hash_set;
+use crate::mod_shims::item_stack::item_count;
+
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) stack_sets: std::collections::HashSet<i32>,
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,
@@ -17,7 +25,7 @@ pub(super) fn register(
         |state, rt, _| {
             let mut st = lock(state);
             let set = alloc_hash_set(rt, &mut st, Vec::new());
-            st.stack_sets.insert(set.as_ref().unwrap().0);
+            st.item_stack_set.stack_sets.insert(set.as_ref().unwrap().0);
             Ok(Some(set))
         },
     );
@@ -27,7 +35,7 @@ pub(super) fn same_stack(rt: &McRuntime, st: &ShimState, a: ObjHandle, b: ObjHan
     if a == b {
         return true;
     }
-    let (Some(left), Some(right)) = (st.item_ids.get(&a.0), st.item_ids.get(&b.0)) else {
+    let (Some(left), Some(right)) = (st.item_stack.item_ids.get(&a.0), st.item_stack.item_ids.get(&b.0)) else {
         return false;
     };
     // getItem() maps every empty stack to AIR; empty stacks ignore components.
@@ -37,8 +45,8 @@ pub(super) fn same_stack(rt: &McRuntime, st: &ShimState, a: ObjHandle, b: ObjHan
     if left != right {
         return false;
     }
-    let lhs = st.item_components.get(&a.0);
-    let rhs = st.item_components.get(&b.0);
+    let lhs = st.item_stack.item_components.get(&a.0);
+    let rhs = st.item_stack.item_components.get(&b.0);
     lhs.map_or(0, HashMap::len) == rhs.map_or(0, HashMap::len)
         && lhs.into_iter().flatten().all(|(k, v)| {
             rhs.and_then(|m| m.get(k))
@@ -47,7 +55,7 @@ pub(super) fn same_stack(rt: &McRuntime, st: &ShimState, a: ObjHandle, b: ObjHan
 }
 
 pub(super) fn equals(rt: &McRuntime, st: &ShimState, set: ObjHandle, a: JValue, b: JValue) -> bool {
-    if !st.stack_sets.contains(&set.0) {
+    if !st.item_stack_set.stack_sets.contains(&set.0) {
         return values_equal(rt, st, a, b);
     }
     match (a, b) {
@@ -59,9 +67,8 @@ pub(super) fn equals(rt: &McRuntime, st: &ShimState, set: ObjHandle, a: JValue, 
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        alloc_item_stack_with, lock as lock_state, register_default_mod_shims_with_state,
-    };
+    use super::super::{lock as lock_state, register_default_mod_shims_with_state};
+    use crate::mod_shims::item_stack::alloc_item_stack_with;
     use super::*;
     use crate::classloader::ModClassLoader;
     use crate::mc_thunks::McRuntime;
@@ -116,7 +123,7 @@ mod tests {
     ) {
         let handle = stack.as_ref().expect("stack handle");
         let mut st = lock_state(state);
-        st.item_components
+        st.item_stack.item_components
             .entry(handle.0)
             .or_default()
             .insert(key.to_owned(), value);
@@ -489,7 +496,7 @@ mod tests {
         // with the same handle still uses ordinary object identity.
         let mut ordinary = ShimState::default();
         let set_handle = set_a.as_ref().unwrap();
-        ordinary.sets.insert(set_handle.0, vec![d1]);
+        ordinary.collections.sets.insert(set_handle.0, vec![d1]);
         assert!(!equals(&rt, &ordinary, set_handle, d1, d2));
         assert!(equals(&rt, &lock_state(&state), set_handle, d1, d2));
     }

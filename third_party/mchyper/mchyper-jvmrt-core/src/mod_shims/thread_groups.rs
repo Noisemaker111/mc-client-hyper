@@ -2,6 +2,16 @@
 //! The JDK owns the group hierarchy, access checks, priority inheritance and all getters.
 use super::*;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    /// Singleton `Thread.currentThread()` handle so re-entrant locks
+    /// (`AbstractQueuedSynchronizer` / `ReentrantLock`) recognize the
+    /// owning thread via reference identity (`current == exclusiveOwnerThread`).
+    pub(super) main_thread: Option<ObjHandle>,
+    pub(super) next_thread_id: Option<i64>,
+}
+
 const THREAD: &str = "java/lang/Thread";
 const GROUP: &str = "java/lang/ThreadGroup";
 
@@ -23,7 +33,7 @@ pub(super) fn atomic_add(
         ));
     }
     let mut st = lock(state);
-    let current = st.next_thread_id.get_or_insert(2);
+    let current = st.thread_groups.next_thread_id.get_or_insert(2);
     let old = *current;
     *current = old.wrapping_add(delta);
     Ok(Some(JValue::I64(old)))
@@ -66,7 +76,7 @@ fn current(
     rt: &mut McRuntime,
     _: &[JValue],
 ) -> Result<Option<JValue>, ClassLoadError> {
-    if let Some(thread) = lock(state).main_thread {
+    if let Some(thread) = lock(state).thread_groups.main_thread {
         return Ok(Some(JValue::Ref(thread)));
     }
 
@@ -79,9 +89,9 @@ fn current(
     let thread = loader.new_instance(THREAD, rt)?;
     // Thread.<init> recognizes attachment by currentThread() == this.
     // Publish before re-entry and release the state lock across Java calls.
-    lock(state).main_thread = Some(thread);
+    lock(state).thread_groups.main_thread = Some(thread);
     if let Err(error) = attach(loader, rt, thread, main) {
-        lock(state).main_thread = None;
+        lock(state).thread_groups.main_thread = None;
         return Err(error);
     }
     Ok(Some(JValue::Ref(thread)))

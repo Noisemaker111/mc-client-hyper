@@ -1,5 +1,6 @@
 //! Field access uses the declaring class's storage, even for a hidden field.
 use super::*;
+use crate::mod_shims::boxed_numbers::boxed_inner;
 
 const BAD_ARGUMENT: &str = "java/lang/IllegalArgumentException";
 const DENIED: &str = "java/lang/IllegalAccessException";

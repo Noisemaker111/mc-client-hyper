@@ -5,7 +5,7 @@ use crate::platform_loader::PlatformClassIndex;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 type Index = HashMap<String, (u32, u32)>;
 
@@ -263,7 +263,7 @@ impl Intermediary {
             Ok(index)
         }
         let mut application = ApplicationNames { index, classes: HashMap::new(), visiting: HashSet::new() };
-        let cp = &mut class.const_pool;
+        let cp = Arc::make_mut(&mut class.const_pool);
         let len = cp.len();
         // Resolve owners before mapping Class entries. One NameAndType may
         // be shared by two owners, or its UTF8 may also back a literal.
@@ -389,7 +389,7 @@ impl Intermediary {
                     .to_owned();
             }
             method.descriptor = self.descriptor(&method.descriptor);
-            for handler in &mut method.exception_table {
+            for handler in Arc::make_mut(&mut method.exception_table) {
                 if let Some(name) = &mut handler.catch_type {
                     *name = self.class(name).to_owned();
                 }

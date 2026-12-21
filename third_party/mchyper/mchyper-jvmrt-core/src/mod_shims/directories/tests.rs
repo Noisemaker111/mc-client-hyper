@@ -1,4 +1,5 @@
 use super::*;
+use crate::mod_shims::collections::alloc_hash_set;
 use channels::Options;
 
 const CREATE: &str = "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)V";

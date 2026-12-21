@@ -1,4 +1,5 @@
-use super::{ShimState, component_style, is_null_value, lock, recv_handle, set_object_prop};
+use super::{ShimState, is_null_value, lock, recv_handle, set_object_prop};
+use super::components::component_style;
 use crate::classloader::{ClassLoadError, ModClassLoader};
 use crate::heap::JValue;
 use crate::mc_thunks::McRuntime;
@@ -35,7 +36,7 @@ fn apply_formatting(
         == Some(crate::classloader::SHIM_CLASS_CHAT_FORMATTING)
     {
         let name = lock(state)
-            .chat_formattings
+            .components.chat_formattings
             .get(&fmt_handle.0)
             .map(|(name, _)| name.clone())
             .ok_or_else(|| "unknown formatting handle".to_owned())?;

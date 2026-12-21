@@ -1,6 +1,7 @@
 //! Name-based registry codecs. DFU owns the actual codec, ops, compression
 //! and result propagation. The host supplies the registry identity lookups.
 use super::*;
+use crate::mod_shims::resource_location::{parse_location, valid_location};
 use crate::classloader::{CapturedLambda, SHIM_CLASS_HOLDER};
 
 const CODEC: &str = "com/mojang/serialization/Codec";
@@ -45,7 +46,7 @@ fn project(
     holder: bool,
 ) -> Result<Result<JValue, String>, String> {
     let data = st
-        .registries
+        .registries.registries
         .get(&registry.0)
         .ok_or_else(|| "unbound registry codec".to_owned())?;
     if decode {
@@ -86,7 +87,7 @@ fn project(
         let (_, _, key, _) = registry_holders::holder_slots(rt, &[input])?;
         let key = key
             .as_ref()
-            .and_then(|h| st.resource_keys.get(&h.0))
+            .and_then(|h| st.resource_location.resource_keys.get(&h.0))
             .ok_or_else(|| "unbound holder key".to_owned())?;
         format!("{}:{}", key.namespace, key.path)
     } else {
@@ -184,7 +185,7 @@ pub(super) fn register(
                 GET,
                 move |loader, state, rt, args| {
                     let registry = recv_handle(args)?;
-                    if !lock(state).registries.contains_key(&registry.0) {
+                    if !lock(state).registries.registries.contains_key(&registry.0) {
                         return Err("unbound registry codec".to_owned().into());
                     }
                     loader.ensure_initialized(CODEC, rt)?;

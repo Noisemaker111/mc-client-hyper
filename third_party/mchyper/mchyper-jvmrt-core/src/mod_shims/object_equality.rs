@@ -36,13 +36,13 @@ fn list_equals(
     if !loader.is_instance_of_name(other, "java/util/List", rt) {
         return Ok(false);
     }
-    let size = |h: ObjHandle| lock(state).lists.get(&h.0).map(Vec::len);
+    let size = |h: ObjHandle| lock(state).collections.lists.get(&h.0).map(Vec::len);
     let len = size(lhs).ok_or_else(|| "ArrayList.equals missing storage".to_owned())?;
     let modified = |loader: &mut ModClassLoader, rt: &mut McRuntime| {
         loader.implicit_exception("java/util/ConcurrentModificationException", rt)
     };
     let element =
-        |h: ObjHandle, i: usize| lock(state).lists.get(&h.0).and_then(|v| v.get(i)).copied();
+        |h: ObjHandle, i: usize| lock(state).collections.lists.get(&h.0).and_then(|v| v.get(i)).copied();
     // ArrayList.equalsArrayList compares sizes before invoking element equals.
     // For other implementations the JDK consumes their iterator in order.
     let iter = if let Some(n) = size(other) {

@@ -57,7 +57,7 @@ fn alloc_constructor(
     modifiers: u16,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_CONSTRUCTOR, 0);
-    lock(state).constructors.insert(
+    lock(state).reflected_factory.constructors.insert(
         handle.0,
         Constructor {
             owner,
@@ -170,7 +170,7 @@ fn lookup_constructor(
 
 fn constructor_of(state: &Arc<Mutex<ShimState>>, handle: ObjHandle) -> Result<Constructor, String> {
     lock(state)
-        .constructors
+        .reflected_factory.constructors
         .get(&handle.0)
         .cloned()
         .ok_or_else(|| "unknown reflected constructor".to_owned())
@@ -391,7 +391,7 @@ pub(super) fn register(
             let receiver = recv_handle(args)?;
             let mut st = lock(state);
             let ctor = st
-                .constructors
+                .reflected_factory.constructors
                 .get_mut(&receiver.0)
                 .ok_or_else(|| "unknown reflected constructor".to_owned())?;
             ctor.accessible = i32_arg(args, 1)? != 0;
@@ -409,7 +409,7 @@ pub(super) fn register(
             let receiver = recv_handle(args)?;
             let mut st = lock(state);
             let ctor = st
-                .constructors
+                .reflected_factory.constructors
                 .get_mut(&receiver.0)
                 .ok_or_else(|| "unknown reflected constructor".to_owned())?;
             ctor.accessible = true;
@@ -502,7 +502,7 @@ pub(super) fn register(
             }
             let mirrors = parameter_type_mirrors(loader, rt, &ctor.desc)?;
             let params = alloc_object_array(rt, &mirrors);
-            lock(state).constructors.get_mut(&handle.0)
+            lock(state).reflected_factory.constructors.get_mut(&handle.0)
                 .ok_or_else(|| "unknown reflected constructor".to_owned())?
                 .shared_params = Some(params);
             Ok(Some(params))
@@ -551,7 +551,7 @@ pub(super) fn register(
             let rhs = args
                 .get(1)
                 .and_then(|v| v.as_ref())
-                .and_then(|h| lock(state).constructors.get(&h.0).cloned());
+                .and_then(|h| lock(state).reflected_factory.constructors.get(&h.0).cloned());
             let eq = rhs.is_some_and(|r| lhs.owner == r.owner && lhs.desc == r.desc);
             Ok(Some(JValue::I32(i32::from(eq))))
         },
@@ -632,11 +632,11 @@ pub(super) fn register(
             let receiver = recv_handle(args)?;
             let flag = i32_arg(args, 1)? != 0;
             let mut st = lock(state);
-            if let Some(ctor) = st.constructors.get_mut(&receiver.0) {
+            if let Some(ctor) = st.reflected_factory.constructors.get_mut(&receiver.0) {
                 ctor.accessible = flag;
                 return Ok(None);
             }
-            if let Some(method) = st.methods.get_mut(&receiver.0) {
+            if let Some(method) = st.reflected_factory.methods.get_mut(&receiver.0) {
                 method.accessible = flag;
                 return Ok(None);
             }
@@ -657,11 +657,11 @@ pub(super) fn register(
         |state, rt, args| {
             let receiver = recv_handle(args)?;
             let mut st = lock(state);
-            if let Some(ctor) = st.constructors.get_mut(&receiver.0) {
+            if let Some(ctor) = st.reflected_factory.constructors.get_mut(&receiver.0) {
                 ctor.accessible = true;
                 return Ok(Some(JValue::I32(1)));
             }
-            if let Some(method) = st.methods.get_mut(&receiver.0) {
+            if let Some(method) = st.reflected_factory.methods.get_mut(&receiver.0) {
                 method.accessible = true;
                 return Ok(Some(JValue::I32(1)));
             }
@@ -682,10 +682,10 @@ pub(super) fn register(
         |state, rt, args| {
             let receiver = recv_handle(args)?;
             let st = lock(state);
-            if let Some(ctor) = st.constructors.get(&receiver.0) {
+            if let Some(ctor) = st.reflected_factory.constructors.get(&receiver.0) {
                 return Ok(Some(JValue::I32(i32::from(ctor.accessible))));
             }
-            if let Some(method) = st.methods.get(&receiver.0) {
+            if let Some(method) = st.reflected_factory.methods.get(&receiver.0) {
                 return Ok(Some(JValue::I32(i32::from(method.accessible))));
             }
             if rt.heap.class_id_of(receiver) == Some(SHIM_CLASS_FIELD) {
@@ -709,7 +709,7 @@ pub(super) fn register(
             let receiver = recv_handle(args)?;
             let obj = args.get(1).copied().unwrap_or(JValue::Null);
             let st = lock(state);
-            if let Some(ctor) = st.constructors.get(&receiver.0) {
+            if let Some(ctor) = st.reflected_factory.constructors.get(&receiver.0) {
                 let allowed = ctor.accessible || ctor.modifiers & ACC_PUBLIC != 0;
                 drop(st);
                 if !is_null_value(obj) {
@@ -717,7 +717,7 @@ pub(super) fn register(
                 }
                 return Ok(Some(JValue::I32(i32::from(allowed))));
             }
-            if let Some(method) = st.methods.get(&receiver.0) {
+            if let Some(method) = st.reflected_factory.methods.get(&receiver.0) {
                 let (is_static, allowed) = (method.is_static, method.accessible || method.public);
                 drop(st);
                 if is_static && !is_null_value(obj) {

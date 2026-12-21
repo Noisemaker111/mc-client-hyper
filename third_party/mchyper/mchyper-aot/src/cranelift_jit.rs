@@ -176,6 +176,94 @@ pub const RT_ARRAY_SET: &str = "mchyper_rt_array_set";
 pub const RT_NEW_ARRAY: &str = "mchyper_rt_new_array";
 /// Symbol name of the `invoke_method` runtime trampoline import.
 pub const RT_INVOKE_METHOD: &str = "mchyper_rt_invoke_method";
+/// Symbol name of the implicit-exception trampoline import
+/// ([`rt_throw`]): `(ctx, kind) -> 0`. Native code calls it and then
+/// returns at once, so nothing after the throwing instruction runs.
+pub const RT_THROW: &str = "mchyper_rt_throw";
+
+/// [`rt_throw`] kind for `java/lang/ArithmeticException` raised by
+/// `idiv`/`irem`/`ldiv`/`lrem` with a zero divisor (JVMS 6.5 idiv).
+pub const THROW_ARITHMETIC: i32 = 1;
+
+/// A Java exception raised by native code at a JVM-defined implicit
+/// throw point (JVMS 2.10). Native code cannot allocate the throwable,
+/// so it reports the exact class and the caller raises it through the
+/// same path the bytecode interpreter uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeThrow {
+    /// JVM internal class name of the throwable.
+    pub class: &'static str,
+    /// HotSpot's detail message for this throw point.
+    pub message: &'static str,
+}
+
+impl NativeThrow {
+    /// `java/lang/ArithmeticException: / by zero` (JVMS 6.5 idiv,
+    /// irem, ldiv, lrem).
+    pub const ARITHMETIC_DIV_ZERO: Self = Self {
+        class: "java/lang/ArithmeticException",
+        message: "/ by zero",
+    };
+
+    const fn from_kind(kind: i32) -> Option<Self> {
+        match kind {
+            THROW_ARITHMETIC => Some(Self::ARITHMETIC_DIV_ZERO),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for NativeThrow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.class, self.message)
+    }
+}
+
+thread_local! {
+    /// Implicit exception raised by the native frame running on this
+    /// thread (0 = none). Set by [`rt_throw`], consumed by
+    /// [`run_native`]. Re-entrant native calls are safe: a frame that
+    /// throws returns immediately, so an outer frame can never have a
+    /// pending throw while an inner call starts.
+    static PENDING_THROW: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Implicit-exception trampoline linked into native code (JIT and
+/// object AOT). Records the throw for [`run_native`]; the emitted code
+/// returns right after this call (JVMS 2.10: the throw completes the
+/// method abruptly).
+pub extern "C" fn rt_throw(_ctx: *mut (), kind: i32) -> i32 {
+    PENDING_THROW.with(|cell| cell.set(kind));
+    0
+}
+
+/// Runs one native call and reports an implicit exception the native
+/// frame raised through [`rt_throw`] instead of its sentinel return.
+pub fn run_native<R>(call: impl FnOnce() -> R) -> Result<R, NativeThrow> {
+    PENDING_THROW.with(|cell| cell.set(0));
+    let out = call();
+    let kind = PENDING_THROW.with(|cell| cell.replace(0));
+    if kind == 0 {
+        return Ok(out);
+    }
+    Err(NativeThrow::from_kind(kind)
+        .expect("rt_throw kinds come only from this crate's lowerings (NativeThrow::from_kind)"))
+}
+
+/// Built-in runtime symbols every native object resolves without a
+/// caller-provided table entry (currently [`RT_THROW`]).
+pub fn builtin_runtime_symbol(name: &str) -> Option<*const u8> {
+    (name == RT_THROW).then(|| {
+        let f: extern "C" fn(*mut (), i32) -> i32 = rt_throw;
+        f as usize as *const u8
+    })
+}
+
+/// Whether `inst` is an integer `idiv`/`irem`/`ldiv`/`lrem`, which can
+/// raise `ArithmeticException` (JVMS 6.5 idiv) and so needs [`RT_THROW`].
+pub(crate) fn needs_throw_exit(inst: &mchyper_ir::IrInst) -> bool {
+    matches!(inst.op, IrOp::Div(..) | IrOp::Rem(..)) && inst.ty != IrType::F64
+}
 
 /// `const_string` callback: `(user, cp_idx) -> handle_bits`.
 pub type ConstStringHookFn = extern "C" fn(user: *mut (), cp_idx: i32) -> i64;
@@ -323,6 +411,9 @@ fn dispatch_ctx<R: Copy + Default>(ctx: *mut (), f: impl FnOnce(&FieldRuntimeCtx
 }
 
 fn field_trampoline_ptr(name: &str) -> *const u8 {
+    if let Some(ptr) = builtin_runtime_symbol(name) {
+        return ptr;
+    }
     match name {
         RT_CONST_STRING => {
             let f: ConstStringHookFn = rt_const_string;
@@ -372,7 +463,7 @@ pub(crate) fn rt_signature(
     use cranelift_codegen::ir::types as ct;
     match name {
         RT_CONST_STRING | RT_NEW_OBJ => (vec![ct::I32], Some(ct::I64)),
-        RT_ARRAY_LEN => (vec![ct::I32], Some(ct::I32)),
+        RT_ARRAY_LEN | RT_THROW => (vec![ct::I32], Some(ct::I32)),
         RT_ARRAY_GET => (vec![ct::I32, ct::I32, ct::I32], Some(ct::I64)),
         RT_ARRAY_SET => (vec![ct::I32, ct::I32, ct::I64, ct::I32], Some(ct::I32)),
         RT_NEW_ARRAY => (vec![ct::I32, ct::I32], Some(ct::I64)),
@@ -519,6 +610,9 @@ pub enum JitError {
         /// Return type the function was compiled with.
         actual: IrType,
     },
+    /// The native call completed abruptly with a Java exception
+    /// (JVMS 2.10); no return value exists.
+    JavaThrow(NativeThrow),
 }
 
 impl fmt::Display for JitError {
@@ -534,6 +628,7 @@ impl fmt::Display for JitError {
             Self::WrongReturnType { expected, actual } => {
                 write!(f, "expected {expected:?} return, compiled as {actual:?}")
             }
+            Self::JavaThrow(thrown) => write!(f, "java exception {thrown}"),
         }
     }
 }
@@ -640,6 +735,12 @@ impl fmt::Debug for CompiledNativeFn {
     }
 }
 
+/// Runs a native call, turning an implicit exception it raised into
+/// [`JitError::JavaThrow`].
+fn native_result<R>(call: impl FnOnce() -> R) -> Result<R, JitError> {
+    run_native(call).map_err(JitError::JavaThrow)
+}
+
 impl CompiledNativeFn {
     /// The owning JIT module; it keeps the executable memory behind
     /// `code_ptr` alive for exactly this value's lifetime.
@@ -673,7 +774,7 @@ impl CompiledNativeFn {
         // SAFETY: module is alive (owned by self), code is finalized native
         // code with a SystemV i32() -> i32 signature matching the ABI.
         let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(self.code_ptr) };
-        Ok(f())
+        native_result(|| f())
     }
 
     /// Calls the native function, which must return `Bool` (ABI i8 != 0).
@@ -687,7 +788,7 @@ impl CompiledNativeFn {
         }
         // SAFETY: as call_i32; bool functions are emitted returning i8 0/1.
         let f: extern "C" fn() -> i8 = unsafe { std::mem::transmute(self.code_ptr) };
-        Ok(f() != 0)
+        native_result(|| f() != 0)
     }
 
     fn require_ctx(&self, params: usize) -> Result<(), JitError> {
@@ -718,7 +819,7 @@ impl CompiledNativeFn {
         self.require_ctx(0)?;
         // SAFETY: module alive; signature is extern "C" fn(*mut ()) -> i32.
         let f: extern "C" fn(*mut ()) -> i32 = unsafe { std::mem::transmute(self.code_ptr) };
-        Ok(f(ctx))
+        native_result(|| f(ctx))
     }
 
     /// Calls a `ctx`-signature native function with one `i32` parameter.
@@ -726,7 +827,7 @@ impl CompiledNativeFn {
         self.require_ctx(1)?;
         // SAFETY: module alive; signature is fn(*mut (), i32) -> i32.
         let f: extern "C" fn(*mut (), i32) -> i32 = unsafe { std::mem::transmute(self.code_ptr) };
-        Ok(f(ctx, p0))
+        native_result(|| f(ctx, p0))
     }
 
     /// Calls a `ctx`-signature native function with two `i32` parameters.
@@ -735,7 +836,7 @@ impl CompiledNativeFn {
         // SAFETY: module alive; signature is fn(*mut (), i32, i32) -> i32.
         let f: extern "C" fn(*mut (), i32, i32) -> i32 =
             unsafe { std::mem::transmute(self.code_ptr) };
-        Ok(f(ctx, p0, p1))
+        native_result(|| f(ctx, p0, p1))
     }
 
     /// Calls a `ctx`-signature native function with three `i32` parameters.
@@ -744,7 +845,7 @@ impl CompiledNativeFn {
         // SAFETY: module alive; signature is fn(*mut (), i32, i32, i32) -> i32.
         let f: extern "C" fn(*mut (), i32, i32, i32) -> i32 =
             unsafe { std::mem::transmute(self.code_ptr) };
-        Ok(f(ctx, p0, p1, p2))
+        native_result(|| f(ctx, p0, p1, p2))
     }
 
     /// Calls a `ctx`-signature native function with five `i32` parameters.
@@ -761,7 +862,7 @@ impl CompiledNativeFn {
         // SAFETY: module alive; signature is fn(*mut (), i32 x5) -> i32.
         let f: extern "C" fn(*mut (), i32, i32, i32, i32, i32) -> i32 =
             unsafe { std::mem::transmute(self.code_ptr) };
-        Ok(f(ctx, p0, p1, p2, p3, p4))
+        native_result(|| f(ctx, p0, p1, p2, p3, p4))
     }
 
     /// Calls a `ctx`-signature native function with four `i32` parameters.
@@ -777,7 +878,7 @@ impl CompiledNativeFn {
         // SAFETY: module alive; signature is fn(*mut (), i32, i32, i32, i32) -> i32.
         let f: extern "C" fn(*mut (), i32, i32, i32, i32) -> i32 =
             unsafe { std::mem::transmute(self.code_ptr) };
-        Ok(f(ctx, p0, p1, p2, p3))
+        native_result(|| f(ctx, p0, p1, p2, p3))
     }
 
     /// Calls a scalar-ABI native function with mixed `JValue` arguments
@@ -824,7 +925,7 @@ impl CompiledNativeFn {
         // have the fixed extern "C" signature below and finalized code.
         let f: extern "C" fn(*mut (), u64, u64, u64, u64, u64) -> u64 =
             unsafe { std::mem::transmute(self.code_ptr) };
-        let raw = f(ctx, words[0], words[1], words[2], words[3], words[4]);
+        let raw = native_result(|| f(ctx, words[0], words[1], words[2], words[3], words[4]))?;
         let result = match self.ret {
             IrType::Void => None,
             IrType::Bool => Some(JValue::I32(i32::from(raw != 0))),
@@ -1033,6 +1134,11 @@ fn analyze(func: &IrFunc) -> Result<Analysis, JitError> {
                 if !analysis.needed_field_hooks.contains(&field_hook) {
                     analysis.needed_field_hooks.push(field_hook);
                 }
+            }
+            // The throw exit takes a null ctx in ctx-less signatures, so
+            // it must not switch the function to a ctx signature.
+            if needs_throw_exit(inst) && !analysis.needed_field_hooks.contains(&RT_THROW) {
+                analysis.needed_field_hooks.push(RT_THROW);
             }
             if let Some(result) = inst.result {
                 if matches!(inst.ty, IrType::Void) {
@@ -1407,6 +1513,7 @@ impl CraneliftCompiler {
                     ret_void_zero,
                     scalar_abi,
                     param_count,
+                    pointer_ty,
                 };
                 for (block, cblock) in func.blocks.iter().zip(&ordered_blocks) {
                     lowerer.bcx.switch_to_block(*cblock);
@@ -1472,6 +1579,7 @@ struct Lowerer<'a, 'b> {
     ret_void_zero: bool,
     scalar_abi: bool,
     param_count: usize,
+    pointer_ty: types::Type,
 }
 
 impl Lowerer<'_, '_> {
@@ -1679,39 +1787,79 @@ impl Lowerer<'_, '_> {
             .ok_or_else(|| JitError::UnsupportedOp(format!("unknown block {id}")))
     }
 
-    /// Guarded signed divide/remainder: divisor 0 yields 0, and the
-    /// `MIN / -1` overflow yields `MIN` (div) or `0` (rem), matching the
-    /// reference interpreter exactly — never a native trap.
-    fn div_rem(&mut self, is_div: bool, ty: IrType, a: Value, b: Value) -> Value {
-        let (zero, one, minus_one, min) = match ty {
-            IrType::I32 => (
-                self.bcx.ins().iconst(types::I32, 0),
-                self.bcx.ins().iconst(types::I32, 1),
-                self.bcx.ins().iconst(types::I32, -1),
-                self.bcx.ins().iconst(types::I32, i64::from(i32::MIN)),
-            ),
-            _ => (
-                self.bcx.ins().iconst(types::I64, 0),
-                self.bcx.ins().iconst(types::I64, 1),
-                self.bcx.ins().iconst(types::I64, -1),
-                self.bcx.ins().iconst(types::I64, i64::MIN),
-            ),
+    /// JVMS 6.5 idiv/irem/ldiv/lrem: a zero divisor throws
+    /// `ArithmeticException`, and `MIN / -1` overflows to `MIN` with
+    /// remainder `0` (no exception). Zero branches to a cold block that
+    /// raises the throw through [`rt_throw`] and returns; otherwise a
+    /// `MIN / -1` divisor is replaced by `1`, which yields exactly
+    /// `MIN` and `0` without the native overflow trap.
+    fn div_rem(&mut self, is_div: bool, ty: IrType, a: Value, b: Value) -> Result<Value, JitError> {
+        let cty = cranelift_type(ty)?;
+        let min = match cty {
+            types::I64 => i64::MIN,
+            types::I32 => i64::from(i32::MIN),
+            other => {
+                return Err(JitError::TypeMismatch(format!("integer div/rem on {other}")));
+            }
         };
+        let zero = self.bcx.ins().iconst(cty, 0);
         let b_is_zero = self.bcx.ins().icmp(IntCC::Equal, b, zero);
-        let safe_b = self.bcx.ins().select(b_is_zero, one, b);
-        let raw = if is_div {
+        let throw_block = self.bcx.create_block();
+        let cont_block = self.bcx.create_block();
+        self.bcx.set_cold_block(throw_block);
+        self.bcx.ins().brif(b_is_zero, throw_block, &[], cont_block, &[]);
+        self.bcx.switch_to_block(throw_block);
+        self.throw_exit(THROW_ARITHMETIC)?;
+        self.bcx.switch_to_block(cont_block);
+        let one = self.bcx.ins().iconst(cty, 1);
+        let minus_one = self.bcx.ins().iconst(cty, -1);
+        let min = self.bcx.ins().iconst(cty, min);
+        let a_is_min = self.bcx.ins().icmp(IntCC::Equal, a, min);
+        let b_is_minus_one = self.bcx.ins().icmp(IntCC::Equal, b, minus_one);
+        let b_or_one = self.bcx.ins().select(b_is_minus_one, one, b);
+        let safe_b = self.bcx.ins().select(a_is_min, b_or_one, b);
+        Ok(if is_div {
             self.bcx.ins().sdiv(a, safe_b)
         } else {
             self.bcx.ins().srem(a, safe_b)
+        })
+    }
+
+    /// Raises implicit exception `kind` through [`RT_THROW`] and returns
+    /// from the function at once (JVMS 2.10 abrupt completion). The
+    /// returned word is never observed: [`run_native`] reports the throw.
+    fn throw_exit(&mut self, kind: i32) -> Result<(), JitError> {
+        let fref = self.field_refs.get(RT_THROW).copied().ok_or_else(|| {
+            JitError::UnsupportedOp(format!("runtime trampoline {RT_THROW} not declared"))
+        })?;
+        let ctx = match self.ctx_val {
+            Some(ctx) => ctx,
+            None => self.bcx.ins().iconst(self.pointer_ty, 0),
         };
-        let a_is_min = self.bcx.ins().icmp(IntCC::Equal, a, min);
-        let b_is_minus_one = self.bcx.ins().icmp(IntCC::Equal, b, minus_one);
-        // Overflow arm: div -> MIN, rem -> 0. Nested selects give the
-        // AND semantics without b1 logic ops.
-        let overflow_value = if is_div { min } else { zero };
-        let on_overflow = self.bcx.ins().select(b_is_minus_one, overflow_value, raw);
-        let guarded = self.bcx.ins().select(a_is_min, on_overflow, raw);
-        self.bcx.ins().select(b_is_zero, zero, guarded)
+        let kind = self.bcx.ins().iconst(types::I32, i64::from(kind));
+        self.bcx.ins().call(fref, &[ctx, kind]);
+        if self.scalar_abi {
+            let zero = self.bcx.ins().iconst(types::I64, 0);
+            self.bcx.ins().return_(&[zero]);
+        } else if self.ret_void_zero {
+            let zero = self.bcx.ins().iconst(types::I32, 0);
+            self.bcx.ins().return_(&[zero]);
+        } else {
+            match ret_type(self.func_ret)? {
+                None => {
+                    self.bcx.ins().return_(&[]);
+                }
+                Some(types::F64) => {
+                    let zero = self.bcx.ins().f64const(0.0);
+                    self.bcx.ins().return_(&[zero]);
+                }
+                Some(ty) => {
+                    let zero = self.bcx.ins().iconst(ty, 0);
+                    self.bcx.ins().return_(&[zero]);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Coerces an integer-like operand to `target` width (`Bool`/`I32`/
@@ -1900,7 +2048,7 @@ impl Lowerer<'_, '_> {
                     }
                     let av = self.widen_int(ta, av, compute_ty);
                     let bv = self.widen_int(tb, bv, compute_ty);
-                    let raw = self.div_rem(is_div, compute_ty, av, bv);
+                    let raw = self.div_rem(is_div, compute_ty, av, bv)?;
                     let v = self.convert_int_result(compute_ty, raw, inst.ty);
                     self.define(inst.result, v)?;
                 }

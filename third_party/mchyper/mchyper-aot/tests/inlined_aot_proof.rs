@@ -304,7 +304,7 @@ fn inlined_dot_o_is_smaller_and_executes_bit_identical_native_code() {
         let unopt_val = unsafe { unopt_loaded.call_ctx_i32_arg2(sym, std::ptr::null_mut(), x, y) }
             .expect("call unoptimized native hot_tick");
         let interp_val =
-            eval_ir_with_ctx(&f_hot, &[x, y], std::ptr::null_mut(), &interp_hooks, 10_000)
+            eval_ir_with_ctx(&f_hot, &[x, y], std::ptr::null_mut(), &interp_hooks)
                 .expect("eval unoptimized IR");
 
         assert_eq!(
@@ -747,7 +747,6 @@ fn side_effecting_host_calls_survive_optimized_aot_and_conserve_items() {
             &[twin.src_pos, twin.dst_pos],
             ctx,
             &interp_hooks,
-            50_000,
         )
         .expect("eval unoptimized item_pipe_tick");
         assert_eq!(

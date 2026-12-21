@@ -598,7 +598,6 @@ fn cached_dot_o_executes_500_tick_pipe_without_cranelift() {
             &[twin.src_pos, twin.dst_pos],
             ctx,
             &interp_hooks,
-            200_000,
         )
         .expect("eval_ir_with_ctx");
         assert_eq!(
