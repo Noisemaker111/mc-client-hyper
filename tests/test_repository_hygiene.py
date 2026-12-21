@@ -129,32 +129,6 @@ class RepositoryHygieneTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid workflow YAML", result.stderr)
 
-    @unittest.skipUnless(SH, "needs an sh on PATH to run the pre-push hook")
-    def test_hook_validates_tips_and_preserves_public_tree_ref_input(self):
-        self.write("tools/ci/check_repository_hygiene.py", SCRIPT.read_text())
-        shutil.copytree(VENDOR, self.root / "tools/ci/vendor")
-        self.write("tools/check_public_tree.py",
-                   "import pathlib, sys\npathlib.Path('forwarded.txt').write_text(sys.stdin.read())\n")
-        self.git("commit", "-qm", "hook fixture")
-        tip = self.git("rev-parse", "HEAD")
-        refs = f"refs/heads/x {tip} refs/heads/x {'0' * 40}\n"
-        hook = SCRIPT.parents[2] / ".githooks/pre-push"
-        result = subprocess.run([SH, str(hook)], cwd=self.root, input=refs,
-                                text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "forwarded.txt").read_text(), refs.rstrip("\n"))
-        (self.root / "forwarded.txt").unlink()
-        self.write("bad.md", NOTICES[0])
-        self.git("commit", "-qm", "bad tip")
-        bad = self.git("rev-parse", "HEAD")
-        self.write("bad.md", "working tree fixed\n")
-        result = subprocess.run([SH, str(hook)], cwd=self.root,
-                                input=f"refs/heads/x {bad} refs/heads/x {tip}\n",
-                                text=True, capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("bad.md:1:", result.stderr)
-        self.assertFalse((self.root / "forwarded.txt").exists())
-
     def test_removed_pattern_mutant_is_killed(self):
         # Change the real checker, then show the actual tracked-file test input
         # exposes its false negative. This is not a mock of git or the matcher.

@@ -1,0 +1,47 @@
+{
+  "format": [
+    { "name": "whitespace and conflict markers", "run": "git diff --check {base} {sha}" },
+    {
+      "name": "rustfmt (changed files)",
+      "files": "**/*.rs",
+      "skip": "third_party/**",
+      "run": "rustfmt --check --edition 2024 {files}"
+    }
+  ],
+  "lint": [
+    { "name": "no game files in the commits", "run": "python3 tools/check_public_tree.py --range {base}..{sha}" },
+    { "name": "repository hygiene", "run": "python3 tools/ci/check_repository_hygiene.py" },
+    {
+      "name": "crates follow the layers, addresses stay home",
+      "when": ["**/Cargo.toml", "**/*.rs", "tools/check_layers.py", "tools/check_addresses.py", "tools/layers*", "docs/layers.md"],
+      "run": "python3 tools/check_layers.py --base {base} && python3 tools/check_addresses.py --base {base}"
+    },
+    {
+      "name": "clippy (affected crates)",
+      "crates": true,
+      "env": { "CARGO_TARGET_DIR": "{cache}/target", "WGPU_BACKEND": "vulkan" },
+      "run": "cargo +stable clippy --locked {crates} --all-targets -- -D warnings"
+    }
+  ],
+  "tests": [
+    {
+      "name": "cargo test (affected crates)",
+      "crates": true,
+      "env": { "CARGO_TARGET_DIR": "{cache}/target", "HORIZON_NO_AUDIO": "1" },
+      "run": "cargo +stable test --locked {crates}"
+    },
+    {
+      "name": "python tests for changed tools",
+      "files": ["tools/**/*.py", "tests/**/*.py"],
+      "run": "set -- {files}; t=''; for f in \"$@\"; do case \"$f\" in tests/test_*.py) t=\"$t $f\";; *.py) c=tests/test_$(basename \"$f\"); [ -f \"$c\" ] && t=\"$t $c\";; esac; done; [ -z \"$t\" ] && exit 0; python3 -m unittest $(printf '%s\\n' $t | sort -u | sed 's#/#.#g; s#\\.py$##')"
+    }
+  ],
+  "leak": {
+    "public": true,
+    "ignore": ["Noisemaker111/mc-client-hyper"]
+  },
+  "after": [
+    { "run": "python3 tools/ci/unittest_parallel.py", "okExit": [0], "maxMinutes": 20 },
+    { "run": "CARGO_TARGET_DIR=$HOME/door/.cache/mc-client-hyper/after/target cargo +stable test --locked --workspace", "okExit": [0], "maxMinutes": 120 }
+  ]
+}

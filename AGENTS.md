@@ -18,5 +18,5 @@ Run existing Java Edition mods inside Horizon while preserving the player's laun
 ## Protect the player and the fork
 
 - Keep original profiles and saves read-only. Put staged bundles, baked assets and compiled objects in managed caches keyed by artifact and MMT inputs. Use fresh `HORIZON_HOME` and `--game-dir` for tests, with `HORIZON_NO_AUDIO=1` and `--offscreen` for unattended checks. Keep launcher credentials out of logs.
-- Keep Mojang jars, assets and decompiled source out of commits. Run `python tools/check_public_tree.py` and respect the crate boundaries checked by `tools/check_layers.py`. See [upstream architecture](docs/architecture.md).
+- Keep Mojang jars, assets and decompiled source out of commits, and respect the crate boundaries in `tools/check_layers.py`. Land with `door`, the one gate: it runs those checks, rustfmt, clippy and the tests of the crates a change touches, then fast-forwards `main`. See [upstream architecture](docs/architecture.md).
 - Match vanilla math and random draw order with `horizon_core::jmath` and `horizon_core::random`. Localize UI with `Text::tr` or `lang::get`, preserve controller access and follow [HDR pass rules](docs/hdr-passes.md).

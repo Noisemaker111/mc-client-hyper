@@ -9,8 +9,7 @@ import tempfile
 import unittest
 
 from tools.ci.source_mtimes import restore_and_snapshot
-from tests.test_ci_concurrency import ROOT, yaml
-import re
+from tests.test_ci_concurrency import ROOT
 
 
 class SourceMtimesTests(unittest.TestCase):
@@ -145,42 +144,6 @@ class SourceMtimesTests(unittest.TestCase):
         restore_and_snapshot(self.root, self.snapshot)
         self.assertIn(False, check())
         self.assertIn(False, check("--no-default-features"))
-
-
-
-# Steps that compile into the job's Cargo target: Cargo itself and the tools that run it.
-BUILDS = re.compile(r"\bcargo (\+\S+ )?(build|test|check|clippy|rustc|run|doc)\b|vanilla-data\.sh|prebuilt_game\.py|"
-                    r"ignored_tests\.py|run_test_binaries\.py")
-
-
-class BlacksmithBuildFolderTests(unittest.TestCase):
-    def test_every_verify_build_on_blacksmith_restores_its_own_disk_first(self):
-        # A build before the restore would compare against checkout dates and trust another tree's artifacts' dates;
-        # two jobs on one disk would each replace the other's build.
-        jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
-        keys, commits = [], []
-        for name, job in jobs.items():
-            steps = job.get("steps", [])
-            builds = [i for i, step in enumerate(steps) if BUILDS.search(step.get("run", ""))]
-            if not builds or "blacksmith-" not in str(job.get("runs-on")):
-                continue
-            with self.subTest(job=name):
-                mount = next(i for i, step in enumerate(steps)
-                             if step.get("uses", "").startswith("useblacksmith/stickydisk@"))
-                restore = next(i for i, step in enumerate(steps) if "tools/ci/build_folder.sh" in step.get("run", ""))
-                self.assertLess(mount, restore)
-                self.assertLess(restore, builds[0])
-                self.assertEqual(steps[restore]["run"], f"tools/ci/build_folder.sh {steps[mount]['with']['path']}")
-                self.assertEqual(steps[mount]["if"], steps[restore]["if"])
-                keys.append(steps[mount]["with"]["key"])
-                commits.append(steps[mount]["with"].get("commit"))
-        self.assertGreaterEqual(len(keys), 4)
-        self.assertEqual(len(set(keys)), len(keys))
-        for key in keys:
-            # Forks' pull requests mount main's disks too: a disk of their own was never saved (pull_request jobs
-            # cannot), so they built from scratch.
-            self.assertTrue(key.endswith("-own"), key)
-        self.assertEqual(commits, ["${{ env.SAVE_BUILD_DISK }}"] * len(keys))
 
 
 if __name__ == "__main__":

@@ -183,24 +183,6 @@ class ScopedReviewTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("not a symlink", result.stderr)
 
-    @unittest.skipUnless(POSIX_BASH, "CI step needs POSIX Bash, not a WSL launcher")
-    def test_ci_step_propagates_invalid_record_failure_with_and_without_base(self):
-        sys.path.insert(0, str(review.ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
-        import yaml
-        jobs = yaml.safe_load((review.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
-        step = next(step for step in jobs["verify-tree"]["steps"]
-                    if "check_security_review.py" in step.get("run", ""))
-        self.assertIn("verify-tree", jobs["verify"]["needs"])
-        self.assertFalse(step.get("continue-on-error", False))
-        self.commit_record({})
-        self.cli("--base", self.commit)  # Copy the real checker into the isolated candidate.
-        for base in (self.commit, "", "0" * 40):
-            with self.subTest(base=base):
-                result = subprocess.run([BASH, "-e", "-c", step["run"]], cwd=self.root,
-                                        env=dict(self.env, BASE=base), capture_output=True, text=True)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("expected fields", result.stderr)
-
     def test_exact_source_matches_without_approving_other_code(self):
         before = copy.deepcopy(self.record)
         self.assertEqual(review.verify(self.record, self.root, against="HEAD"), 1)

@@ -72,8 +72,7 @@ and compares their outputs.
 - **Everything players run is Rust.** Python and Java are fine for dev tools and harness drivers in `tools/`, never
   for player-facing code.
 - **No game files in the repo.** Never commit game files, decompiled source or prepared resources (`.local/`):
-  `tools/check_public_tree.py` rejects them (`git config core.hooksPath .githooks` runs it before every commit).
-  The pre-push hook checks the full history reachable from the branches and tags being pushed. Run
+  `tools/check_public_tree.py` rejects them; `door` runs it on every commit it lands. Run
   `python3 tools/check_public_tree.py --history` to audit the history of all local refs.
 
 ### When it doesn't have to be 1:1
