@@ -648,8 +648,8 @@ pub(crate) fn moved_cargo_home_lock(home: &Path) -> PathBuf {
 /// The moved Cargo home's lock, shared, when this build folder's builds run Cargo there now
 /// ([`cargo_home`]); None when they use the build folder's own `cargo`, which the build lease
 /// covers. `Error::Busy` while something is deleting the home.
-pub(crate) fn share_moved_cargo_home(
-) -> Result<Option<crate::native_cache::Locked>, crate::native_cache::Error> {
+pub(crate) fn share_moved_cargo_home()
+-> Result<Option<crate::native_cache::Locked>, crate::native_cache::Error> {
     match moved_cargo_home() {
         Some(home) if cargo_home() == home => hold_moved_cargo_home(&home).map(Some),
         _ => Ok(None),
@@ -1457,14 +1457,17 @@ mod tests {
             .find(|h| h.target == WINDOWS_ARM64_TARGET)
             .unwrap();
         assert!(x64.target.ends_with("-gnu"), "preserve the x64 toolchain");
-        assert!(x64
-            .components
-            .iter()
-            .any(|(name, ..)| *name == "rust-mingw"));
-        assert!(arm64
-            .components
-            .iter()
-            .any(|(name, ..)| *name == "rust-mingw"));
+        assert!(
+            x64.components
+                .iter()
+                .any(|(name, ..)| *name == "rust-mingw")
+        );
+        assert!(
+            arm64
+                .components
+                .iter()
+                .any(|(name, ..)| *name == "rust-mingw")
+        );
         // Only Windows brings a C toolchain; macOS and Linux use the system's.
         for host in HOSTS {
             assert_eq!(
@@ -2155,13 +2158,15 @@ mod tests {
             .unwrap();
         let first: Vec<PathBuf> = std::env::split_paths(path).take(2).collect();
         assert_eq!(first, [dir.join("bin"), toolchain.mingw_bin()]);
-        assert!(!cmd
-            .get_envs()
-            .any(|(key, _)| matches!(key.to_string_lossy().as_ref(), "AR" | "WINDRES")));
+        assert!(
+            !cmd.get_envs()
+                .any(|(key, _)| matches!(key.to_string_lossy().as_ref(), "AR" | "WINDRES"))
+        );
         assert!(cmd.get_args().next().is_none());
-        assert!(!cmd
-            .get_envs()
-            .any(|(key, _)| key == "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER"));
+        assert!(
+            !cmd.get_envs()
+                .any(|(key, _)| key == "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER")
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
