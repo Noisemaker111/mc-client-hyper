@@ -399,9 +399,11 @@ fn a_retry_leaves_an_earlier_stage_alone() {
     f.migrated(&moved);
     assert_eq!(snapshot(&old), staged);
     assert_eq!(kept_copies(&target, None), std::slice::from_ref(&old));
-    assert!(kept_note(&target, None)
-        .unwrap()
-        .contains(&old.display().to_string()));
+    assert!(
+        kept_note(&target, None)
+            .unwrap()
+            .contains(&old.display().to_string())
+    );
 }
 
 #[test]
@@ -863,10 +865,12 @@ fn server_runtime_moves_with_its_release() {
         canonical(root.join("releases/v1"))
     );
     // A release with a plain `.local` gets no link, and a player's own `.switching` file moves.
-    assert!(fs::read_dir(moved.join("releases/v3/.local"))
-        .unwrap()
-        .next()
-        .is_none());
+    assert!(
+        fs::read_dir(moved.join("releases/v3/.local"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
     assert_eq!(fs::read(moved.join("current.switching")).unwrap(), b"mine");
 }
 
@@ -1035,7 +1039,9 @@ fn unreadable_source_keeps_old_pointer_and_source_bytes() {
             fn geteuid() -> u32;
         }
         if unsafe { geteuid() } == 0 {
-            eprintln!("SKIP unreadable_source_keeps_old_pointer_and_source_bytes: root bypasses chmod(000); run as an unprivileged user");
+            eprintln!(
+                "SKIP unreadable_source_keeps_old_pointer_and_source_bytes: root bypasses chmod(000); run as an unprivileged user"
+            );
             return;
         }
         let guard = PermissionsGuard(path.clone(), fs::metadata(&path).unwrap().permissions());

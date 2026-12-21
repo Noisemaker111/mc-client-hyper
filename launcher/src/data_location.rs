@@ -6,8 +6,8 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -50,10 +50,18 @@ pub fn bootstrap_path() -> Result<PathBuf> {
 ///
 /// The temporary folder in its real spelling, as [`crate::backend::build_dir`] resolves it:
 /// Windows can name it by its 8.3 short form (`C:\Users\RUNNER~1\…`), so every test path
-/// compares under one spelling.
+/// compares under one spelling. One folder per test process, emptied when the process first
+/// asks: a fixed one kept what an earlier run installed (a game that never says its shader API),
+/// so on a machine that had run the tests before, a shader pack install refused even run alone.
 pub fn test_home() -> PathBuf {
+    static FRESH: std::sync::Once = std::sync::Once::new();
     let temp = std::env::temp_dir();
-    crate::backend::plain(temp.canonicalize().unwrap_or(temp)).join("horizon-launcher-lib-tests")
+    let home = crate::backend::plain(temp.canonicalize().unwrap_or(temp))
+        .join(format!("horizon-launcher-lib-tests-{}", std::process::id()));
+    FRESH.call_once(|| {
+        let _ = std::fs::remove_dir_all(&home);
+    });
+    home
 }
 
 fn overridden(name: &str) -> bool {
@@ -802,7 +810,7 @@ fn validate_roots(roots: &Roots) -> Result<Roots> {
     for root in [&roots.launcher, &roots.game, &roots.build] {
         match fs::metadata(root) {
             Ok(meta) if !meta.is_dir() => {
-                return Err(format!("Data root must be a folder: {}", root.display()))
+                return Err(format!("Data root must be a folder: {}", root.display()));
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(problem(root, e)),
             _ => {}
