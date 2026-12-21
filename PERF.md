@@ -55,7 +55,7 @@ Peak RSS during the ATM10 bench: ~400 MB (Stage A), ~300 MB (Stage B) — versus
 
 Owner there: the render thread (CPU busy ≈ frame time, GPU 20–78% busy). The 3070 is
 never the limit in these scenes; per-mob/per-block-entity CPU vertex building is.
-Full tables: `C:\Users\you\Projects\mc-hyper\PERF.md` §Client.
+Full tables: `PERF.md` §Client in the mc-hyper project.
 
 ## Physical floors vs measured
 

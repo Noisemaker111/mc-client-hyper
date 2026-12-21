@@ -1,5 +1,5 @@
 //! Call-census proof: a synthetic two-class jar with known internal and
-//! external references, plus a graceful real-ATM10 scan on build-box.
+//! external references, plus a graceful real-ATM10 scan on the Linux build server.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

@@ -379,9 +379,18 @@ mod tests {
 
     #[test]
     fn compiles_real_tier1_jar_when_present_locally() {
-        let jar = Path::new(
-            r"C:\Users\you\curseforge\minecraft\Instances\All the Mods 10 - ATM10\mods\torchmaster-neoforge-1.21.1-21.1.13.jar",
-        );
+        let jar_buf = std::env::var_os("HORIZON_MMT_TIER1_MODS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    std::env::var_os("USERPROFILE")
+                        .or_else(|| std::env::var_os("HOME"))
+                        .unwrap_or_default(),
+                )
+                .join("curseforge/minecraft/Instances/All the Mods 10 - ATM10/mods")
+            })
+            .join("torchmaster-neoforge-1.21.1-21.1.13.jar");
+        let jar = jar_buf.as_path();
         if !jar.is_file() {
             return;
         }

@@ -268,16 +268,25 @@ mod tests {
     /// `fixtures/golden/tier1/shim-transcript.json`.
     #[test]
     fn structural_jar_shim_resolver_matches_tier1_golden_and_writes_output() {
+        let mods_dir = std::env::var_os("HORIZON_MMT_TIER1_MODS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    std::env::var_os("USERPROFILE")
+                        .or_else(|| std::env::var_os("HOME"))
+                        .unwrap_or_default(),
+                )
+                .join("curseforge/minecraft/Instances/All the Mods 10 - ATM10/mods")
+            });
+        let jar_bufs = [
+            mods_dir.join("elevatorid-neoforge-1.21.1-1.11.4.jar"),
+            mods_dir.join("pipez-neoforge-1.21.1-1.2.31.jar"),
+            mods_dir.join("torchmaster-neoforge-1.21.1-21.1.13.jar"),
+        ];
         let jar_paths = [
-            Path::new(
-                r"C:\Users\you\curseforge\minecraft\Instances\All the Mods 10 - ATM10\mods\elevatorid-neoforge-1.21.1-1.11.4.jar",
-            ),
-            Path::new(
-                r"C:\Users\you\curseforge\minecraft\Instances\All the Mods 10 - ATM10\mods\pipez-neoforge-1.21.1-1.2.31.jar",
-            ),
-            Path::new(
-                r"C:\Users\you\curseforge\minecraft\Instances\All the Mods 10 - ATM10\mods\torchmaster-neoforge-1.21.1-21.1.13.jar",
-            ),
+            jar_bufs[0].as_path(),
+            jar_bufs[1].as_path(),
+            jar_bufs[2].as_path(),
         ];
         if !jar_paths.iter().all(|p| p.is_file()) {
             return;

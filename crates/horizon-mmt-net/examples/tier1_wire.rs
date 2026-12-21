@@ -25,7 +25,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mods_dir = arg(&args, "--mods-dir").unwrap_or_else(|| {
         std::env::var("HORIZON_MMT_TIER1_MODS").unwrap_or_else(|_| {
-            r"C:\Users\you\curseforge\minecraft\Instances\All the Mods 10 - ATM10\mods".to_string()
+            PathBuf::from(
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .unwrap_or_default(),
+            )
+            .join("curseforge/minecraft/Instances/All the Mods 10 - ATM10/mods")
+            .to_string_lossy()
+            .into_owned()
         })
     });
     let out_dir = PathBuf::from(arg(&args, "--out").unwrap_or_else(|| ".tmp/w1-2-out".to_string()));

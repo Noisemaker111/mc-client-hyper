@@ -1006,9 +1006,17 @@ mod tests {
         ];
         // Live instance first; staged copies under `.tmp/tier1-jars/` (the
         // compute-routed Linux runs cannot see the CurseForge tree).
-        let curseforge = Path::new(
-            "C:\\Users\\you\\curseforge\\minecraft\\Instances\\All the Mods 10 - ATM10\\mods",
-        );
+        let curseforge_buf = std::env::var_os("HORIZON_MMT_TIER1_MODS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    std::env::var_os("USERPROFILE")
+                        .or_else(|| std::env::var_os("HOME"))
+                        .unwrap_or_default(),
+                )
+                .join("curseforge/minecraft/Instances/All the Mods 10 - ATM10/mods")
+            });
+        let curseforge = curseforge_buf.as_path();
         let staged = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/tier1-jars");
         let mods_dir = if jar_names.iter().all(|n| curseforge.join(n).is_file()) {
             curseforge

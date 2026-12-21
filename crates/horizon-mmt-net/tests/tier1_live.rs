@@ -19,8 +19,11 @@ fn tier1_jars_extract_to_golden_wire_transcript() {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(
-                r"C:\Users\you\curseforge\minecraft\Instances\All the Mods 10 - ATM10\mods",
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .unwrap_or_default(),
             )
+            .join("curseforge/minecraft/Instances/All the Mods 10 - ATM10/mods")
         });
     if !TIER1_JARS.iter().all(|j| mods_dir.join(j).is_file()) {
         eprintln!("tier1 jars absent under {} — skipping live proof", mods_dir.display());

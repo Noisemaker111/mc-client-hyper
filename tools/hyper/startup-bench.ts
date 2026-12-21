@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { readFile as readFileAsync } from "node:fs/promises";
-import { availableParallelism } from "node:os";
+import { availableParallelism, homedir } from "node:os";
 import path from "node:path";
 import {
   FAMILIES,
@@ -19,7 +19,7 @@ const ROOT = path.resolve(import.meta.dir, "../..");
 const TMP = path.join(ROOT, ".tmp");
 const JSONL = path.join(TMP, "startup-bench.jsonl");
 const CACHE_FILE = path.join(TMP, "startup-bench-cache.json");
-const DEFAULT_ATM10_MODS = "C:\\Users\\you\\curseforge\\minecraft\\Instances\\All the Mods 10 - ATM10\\mods";
+const DEFAULT_ATM10_MODS = path.join(homedir(), "curseforge", "minecraft", "Instances", "All the Mods 10 - ATM10", "mods");
 
 /** Tier-1: the three-jar smoke slice (elevatorid/pipez/torchmaster, per tier2-slice.json notes). */
 export const TIER1_SUBSTRINGS = ["elevatorid", "pipez", "torchmaster"];

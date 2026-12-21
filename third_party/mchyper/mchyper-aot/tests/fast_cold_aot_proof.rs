@@ -2,7 +2,7 @@
 //! - Giant-Method Budget Guard (`max_insts_per_method`, `max_blocks_per_method`)
 //! - Fast-tier Cranelift `opt_level = "none"` vs `"speed"` + policy cache invalidation
 //! - Largest-Jar-First parallel scheduling with deterministic alphabetical `per_jar` output
-//! - Real ATM10 fast-cold benchmark hook (build-box only, skips gracefully on Windows)
+//! - Real ATM10 fast-cold benchmark hook (Linux build server only, skips gracefully on Windows)
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
