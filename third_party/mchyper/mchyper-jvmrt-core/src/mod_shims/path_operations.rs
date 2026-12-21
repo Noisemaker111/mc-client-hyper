@@ -243,9 +243,9 @@ impl Syntax {
 // Before System properties are initialized, use the same process directory
 // as the snapshot. Avoid initializing unrelated JDK metadata from disk.
 fn working_directory(st: &ShimState, rt: &McRuntime) -> Result<String, String> {
-    if let Some(props) = st.system_properties {
+    if let Some(props) = st.system.system_properties {
         return st
-            .maps
+            .collections.maps
             .get(&props.0)
             .and_then(|m| m.get(&string_key("user.dir")))
             .and_then(|v| heap_string(rt, *v))
@@ -280,7 +280,7 @@ pub(super) fn alloc_path(st: &mut ShimState, rt: &mut McRuntime, text: String) -
     let handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
     let string = rt.heap.alloc_string(text.clone());
     set_object_prop(st, handle, "path", JValue::Ref(string));
-    st.files.insert(handle.0, text);
+    st.filesystem.files.insert(handle.0, text);
     JValue::Ref(handle)
 }
 
@@ -288,7 +288,7 @@ fn path_text(st: &ShimState, rt: &McRuntime, handle: ObjHandle) -> Result<String
     if rt.heap.class_id_of(handle) != Some(SHIM_CLASS_PATH) {
         return Err("unsupported Path provider".to_owned());
     }
-    let key = st.files.get(&handle.0);
+    let key = st.filesystem.files.get(&handle.0);
     let prop = object_prop_get(st, handle, "path");
     if !is_null_value(prop) {
         let text = heap_string(rt, prop).ok_or_else(|| "Path text is not a string".to_owned())?;
@@ -313,7 +313,7 @@ fn parse_path(
         };
         let text = rt.heap.alloc_string(message.clone());
         mirror_field(rt, object, 0, JValue::Ref(text));
-        st.exceptions
+        st.exceptions.exceptions
             .insert(object.0, (INVALID_PATH.to_owned(), message));
         loader.thrown(object, rt)
     })
@@ -545,8 +545,8 @@ mod tests {
         assert_ne!(result, path);
         assert_eq!(normalize(result), result);
         let original = path.as_ref().unwrap();
-        assert_eq!(lock(&state).files[&original.0], text);
-        assert_eq!(lock(&state).files[&result.as_ref().unwrap().0], "x");
+        assert_eq!(lock(&state).filesystem.files[&original.0], text);
+        assert_eq!(lock(&state).filesystem.files[&result.as_ref().unwrap().0], "x");
         let empty = alloc_object_array(&mut rt, &[]);
         assert!(matches!(
             loader.invoke_virtual(original, "toRealPath", REAL_PATH, &[empty], &mut rt),
@@ -691,14 +691,14 @@ mod tests {
         let mut st = ShimState::default();
         let dir = if cfg!(windows) { r"C:\game" } else { "/game" };
         let props = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
-        st.system_properties = Some(props);
-        st.maps.entry(props.0).or_default().insert(
+        st.system.system_properties = Some(props);
+        st.collections.maps.entry(props.0).or_default().insert(
             string_key("user.dir"),
             JValue::Ref(rt.heap.alloc_string(dir)),
         );
         assert_eq!(working_directory(&st, &rt).unwrap(), dir);
         let legacy = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
-        st.files.insert(legacy.0, "base//leaf".to_owned());
+        st.filesystem.files.insert(legacy.0, "base//leaf".to_owned());
         assert_eq!(
             path_text(&st, &rt, legacy).unwrap(),
             ["base", "leaf"].join(std::path::MAIN_SEPARATOR_STR)
@@ -751,7 +751,7 @@ mod tests {
             .unwrap();
         let expected = ["base", "leaf", "..", "config", "item"].join(std::path::MAIN_SEPARATOR_STR);
         assert_eq!(rendered(&mut loader, &mut rt, joined), expected);
-        assert_eq!(lock(&state).files[&joined.0], expected);
+        assert_eq!(lock(&state).filesystem.files[&joined.0], expected);
 
         let mut unary = |path, name| {
             loader

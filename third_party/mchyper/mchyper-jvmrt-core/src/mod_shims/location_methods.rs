@@ -1,6 +1,7 @@
 //! ResourceLocation's nullable factories and immutable path edits.
 
 use super::*;
+use crate::mod_shims::resource_location::{alloc_location, parse_location, valid_location};
 
 const OWNER: &str = "net/minecraft/resources/ResourceLocation";
 const ONE_STRING: &str = "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;";
@@ -36,7 +37,7 @@ fn invalid_path(
     let text = rt.heap.alloc_string(message.clone());
     mirror_field(rt, object, 0, JValue::Ref(text));
     lock(state)
-        .exceptions
+        .exceptions.exceptions
         .insert(object.0, (LOCATION_EXCEPTION.to_owned(), message));
     loader.thrown(object, rt)
 }
@@ -127,7 +128,7 @@ pub(super) fn register(
                 return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
             }
             let path = lock(state)
-                .locations
+                .resource_location.locations
                 .get(&receiver.0)
                 .ok_or("withPath on non-ResourceLocation".to_owned())?
                 .1
@@ -151,7 +152,7 @@ pub(super) fn register(
             move |loader, state, rt, args| {
                 let receiver = recv_handle(args)?;
                 let (ns, path) = lock(state)
-                    .locations
+                    .resource_location.locations
                     .get(&receiver.0)
                     .cloned()
                     .ok_or_else(|| format!("{name} on non-ResourceLocation"))?;

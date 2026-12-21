@@ -1,6 +1,8 @@
 //! Bridge erased DeferredRegister receivers to NeoForge's original factory bodies.
 
 use super::*;
+use crate::mod_shims::registries::register_deferred_holder;
+use crate::mod_shims::resource_location::alloc_location;
 use crate::classloader::{CapturedLambda, SHIM_CLASS_ITEM_PROPERTIES};
 
 const BASE: &str = "net/neoforged/neoforge/registries/DeferredRegister";
@@ -105,7 +107,7 @@ pub(super) fn register(
                             // Bind the key here so the holder can call Supplier.get().
                             let mut st = lock(state);
                             let ns = st
-                                .deferred_registers
+                                .registries.deferred_registers
                                 .get(&register.0)
                                 .ok_or_else(|| "missing item register".to_owned())?
                                 .namespace

@@ -9,6 +9,16 @@
 
 #[path = "intermediary.rs"]
 pub mod intermediary;
+mod exec;
+mod parse;
+pub use parse::parse_jvm_class;
+use crate::mod_shims::shim_classes::{shim_class_name, shim_class_supertypes};
+pub use crate::mod_shims::shim_classes::*;
+use parse::{
+    AnnVal, Cursor, bind_locals, cp_name_and_type, cp_utf8, default_value, invalid,
+    method_param_count, method_return_type, parse_descriptor_param_types, parse_element_value,
+};
+pub(crate) use parse::{cp_class_name, cp_member_ref, descriptor_param_types};
 
 use crate::heap::{
     ClassId, JValue, ObjHandle, CLASS_ARRAY_LIST, CLASS_BLOCK_POS, CLASS_HASH_MAP, CLASS_ITEM_STACK,
@@ -248,9 +258,9 @@ pub struct MethodCode {
     /// `max_locals` from the `Code` attribute (0 when abstract).
     pub max_locals: u16,
     /// Raw bytecode bytes (empty when the method has no `Code`).
-    pub code: Vec<u8>,
+    pub code: Arc<[u8]>,
     /// `exception_table` entries from the `Code` attribute.
-    pub exception_table: Vec<ExceptionHandler>,
+    pub exception_table: Arc<[ExceptionHandler]>,
 }
 
 /// One `BootstrapMethods` attribute entry: a method-handle pool
@@ -283,7 +293,7 @@ pub struct LoadedClass {
     /// Direct interface internal names.
     pub interfaces: Vec<String>,
     /// Constant pool; entry `i` is at index `i` (index 0 is padding).
-    pub const_pool: Vec<CpEntry>,
+    pub const_pool: Arc<Vec<CpEntry>>,
     /// Declared fields in file order.
     pub fields: Vec<FieldMeta>,
     /// Declared methods in file order.
@@ -294,7 +304,7 @@ pub struct LoadedClass {
     /// Virtual dispatch: `(name, descriptor)` -> defining class.
     pub vtable: BTreeMap<(String, String), String>,
     /// Parsed `BootstrapMethods` class attribute (empty when absent).
-    pub bootstrap_methods: Vec<BootstrapMethod>,
+    pub bootstrap_methods: Arc<Vec<BootstrapMethod>>,
     /// Raw `.class` bytes this class was loaded from, preserved for
     /// native/AOT executors that re-lift methods on demand.
     pub raw_bytes: Option<Arc<[u8]>>,
@@ -414,1011 +424,6 @@ const fn is_heap_array_class(id: ClassId) -> bool {
 /// well above all `SHIM_CLASS_*` constants (`910..=1015`) so loading 800+
 /// platform classes can never collide with shim object `ClassId`s.
 const FIRST_CUSTOM_CLASS_ID: u32 = 10_000;
-
-/// Heap class id for shim-allocated `java/util/Optional` objects.
-pub const SHIM_CLASS_OPTIONAL: ClassId = ClassId(910);
-/// Heap class id for shim-allocated `java/util/Iterator` objects.
-pub const SHIM_CLASS_ITERATOR: ClassId = ClassId(911);
-/// Heap class id for shim-allocated `ResourceLocation` objects.
-pub const SHIM_CLASS_RESOURCE_LOCATION: ClassId = ClassId(912);
-/// Heap class id for shim-allocated `BlockPos` objects.
-pub const SHIM_CLASS_BLOCK_POS: ClassId = ClassId(913);
-/// Heap class id for shim-allocated `ItemStack` objects.
-pub const SHIM_CLASS_ITEM_STACK: ClassId = ClassId(914);
-/// Heap class id for shim-allocated `CompoundTag` objects.
-pub const SHIM_CLASS_COMPOUND_TAG: ClassId = ClassId(915);
-/// Heap class id for shim-allocated boxed `java/lang/Integer` objects.
-pub const SHIM_CLASS_INTEGER: ClassId = ClassId(919);
-/// Heap class id for shim-allocated boxed `java/lang/Long` objects.
-pub const SHIM_CLASS_LONG: ClassId = ClassId(920);
-/// Heap class id for shim-allocated boxed `java/lang/Boolean` objects.
-pub const SHIM_CLASS_BOOLEAN: ClassId = ClassId(921);
-/// Heap class id for shim-allocated lambda objects.
-pub const SHIM_CLASS_LAMBDA: ClassId = ClassId(922);
-/// Heap class id for shim-allocated `java/lang/Class` objects.
-pub const SHIM_CLASS_CLASS: ClassId = ClassId(923);
-/// Heap class id for shim-allocated `net/minecraft/core/Direction` values.
-pub const SHIM_CLASS_DIRECTION: ClassId = ClassId(924);
-/// Heap class id for shim-allocated chat `Component` values.
-pub const SHIM_CLASS_COMPONENT: ClassId = ClassId(925);
-/// Heap class id for shim-allocated object arrays (elements in fields).
-pub const SHIM_CLASS_OBJECT_ARRAY: ClassId = ClassId(926);
-/// Heap class id for shim `IllegalArgumentException` objects.
-pub const SHIM_CLASS_ILLEGAL_ARGUMENT: ClassId = ClassId(927);
-/// Heap class id for shim `IllegalStateException` objects.
-pub const SHIM_CLASS_ILLEGAL_STATE: ClassId = ClassId(928);
-/// Heap class id for shim `RuntimeException` objects.
-pub const SHIM_CLASS_RUNTIME: ClassId = ClassId(929);
-/// Heap class id for shim `NullPointerException` objects.
-pub const SHIM_CLASS_NULL_POINTER: ClassId = ClassId(930);
-/// Heap class id for shim-allocated `java/util/HashSet` objects.
-pub const SHIM_CLASS_HASH_SET: ClassId = ClassId(931);
-/// Heap class id for shim-allocated `java/util/stream/Stream` objects.
-pub const SHIM_CLASS_STREAM: ClassId = ClassId(932);
-/// Heap class id for shim-allocated `java/util/stream/Collector` objects.
-pub const SHIM_CLASS_COLLECTOR: ClassId = ClassId(933);
-/// Heap class id for shim-allocated `net/minecraft/core/NonNullList` objects.
-pub const SHIM_CLASS_NONNULL_LIST: ClassId = ClassId(934);
-/// Heap class id for shim-allocated `DeferredRegister` objects.
-pub const SHIM_CLASS_DEFERRED_REGISTER: ClassId = ClassId(935);
-/// Heap class id for shim-allocated `DeferredHolder` objects.
-pub const SHIM_CLASS_DEFERRED_HOLDER: ClassId = ClassId(936);
-/// Heap class id for shim-allocated network byte buffers.
-pub const SHIM_CLASS_BYTE_BUF: ClassId = ClassId(937);
-/// Heap class id for shim-allocated boxed `java/lang/Character` objects.
-pub const SHIM_CLASS_CHARACTER: ClassId = ClassId(938);
-/// Heap class id for shim-allocated `ResourceKey` objects.
-pub const SHIM_CLASS_RESOURCE_KEY: ClassId = ClassId(939);
-/// Heap class id for shim-allocated `Registry` objects.
-pub const SHIM_CLASS_REGISTRY: ClassId = ClassId(940);
-/// Heap class id for shim-allocated item-handler inventory objects.
-pub const SHIM_CLASS_INVENTORY_HANDLER: ClassId = ClassId(941);
-/// Heap class id for shim-allocated `Item` objects.
-pub const SHIM_CLASS_ITEM: ClassId = ClassId(942);
-/// Heap class id for shim-allocated `Block` objects.
-pub const SHIM_CLASS_BLOCK: ClassId = ClassId(943);
-/// Heap class id for shim-allocated `BlockState` objects.
-pub const SHIM_CLASS_BLOCK_STATE: ClassId = ClassId(944);
-/// Heap class id for shim-allocated `BlockEntity` objects.
-pub const SHIM_CLASS_BLOCK_ENTITY: ClassId = ClassId(945);
-/// Heap class id for shim-allocated `ChatFormatting` values.
-pub const SHIM_CLASS_CHAT_FORMATTING: ClassId = ClassId(946);
-/// Heap class id for shim-allocated block-state property objects.
-pub const SHIM_CLASS_PROPERTY: ClassId = ClassId(947);
-/// Heap class id for shim-allocated `IntStream` objects.
-pub const SHIM_CLASS_INT_STREAM: ClassId = ClassId(948);
-/// Heap class id for shim-allocated data-component type objects.
-pub const SHIM_CLASS_DATA_COMPONENT: ClassId = ClassId(949);
-/// Heap class id for shim-allocated `VoxelShape` objects.
-pub const SHIM_CLASS_VOXEL_SHAPE: ClassId = ClassId(950);
-/// Heap class id for shim-allocated `TagKey` objects.
-pub const SHIM_CLASS_TAG_KEY: ClassId = ClassId(951);
-/// Heap class id for shim-allocated `java/lang/reflect/Constructor` objects.
-pub const SHIM_CLASS_CONSTRUCTOR: ClassId = ClassId(952);
-/// Heap class id for shim-allocated creative-tab objects/builders.
-pub const SHIM_CLASS_CREATIVE_TAB: ClassId = ClassId(953);
-/// Heap class id for shim-allocated client model-location objects.
-pub const SHIM_CLASS_MODEL_LOCATION: ClassId = ClassId(954);
-/// Heap class id for shim-allocated event-bus objects.
-pub const SHIM_CLASS_EVENT_BUS: ClassId = ClassId(955);
-/// Heap class id for shim-allocated mod-list objects.
-pub const SHIM_CLASS_MOD_LIST: ClassId = ClassId(956);
-/// Heap class id for shim-allocated `MenuType` objects.
-pub const SHIM_CLASS_MENU_TYPE: ClassId = ClassId(957);
-/// Heap class id for shim-allocated `BlockEntityType` objects.
-pub const SHIM_CLASS_BLOCK_ENTITY_TYPE: ClassId = ClassId(958);
-/// Heap class id for shim-allocated logger objects.
-pub const SHIM_CLASS_LOGGER: ClassId = ClassId(959);
-/// NBT list tag objects (`ListTag`).
-pub const SHIM_CLASS_LIST_TAG: ClassId = ClassId(960);
-/// NBT `ByteTag`.
-pub const SHIM_CLASS_BYTE_TAG: ClassId = ClassId(961);
-/// NBT `ShortTag`.
-pub const SHIM_CLASS_SHORT_TAG: ClassId = ClassId(962);
-/// NBT `IntTag`.
-pub const SHIM_CLASS_INT_TAG: ClassId = ClassId(963);
-/// NBT `LongTag`.
-pub const SHIM_CLASS_LONG_TAG: ClassId = ClassId(964);
-/// NBT `FloatTag`.
-pub const SHIM_CLASS_FLOAT_TAG: ClassId = ClassId(965);
-/// NBT `DoubleTag`.
-pub const SHIM_CLASS_DOUBLE_TAG: ClassId = ClassId(966);
-/// NBT `StringTag`.
-pub const SHIM_CLASS_STRING_TAG: ClassId = ClassId(967);
-/// NBT `ByteArrayTag`.
-pub const SHIM_CLASS_BYTE_ARRAY_TAG: ClassId = ClassId(968);
-/// NBT `IntArrayTag`.
-pub const SHIM_CLASS_INT_ARRAY_TAG: ClassId = ClassId(969);
-/// NBT `LongArrayTag`.
-pub const SHIM_CLASS_LONG_ARRAY_TAG: ClassId = ClassId(970);
-/// Generic NBT `Tag` handle.
-pub const SHIM_CLASS_TAG: ClassId = ClassId(971);
-/// NeoForge `FluidStack` handle.
-pub const SHIM_CLASS_FLUID_STACK: ClassId = ClassId(972);
-/// NeoForge fluid handler (`IFluidHandler` / `FluidTank`).
-pub const SHIM_CLASS_FLUID_HANDLER: ClassId = ClassId(973);
-/// NeoForge `FluidTank`.
-pub const SHIM_CLASS_FLUID_TANK: ClassId = ClassId(974);
-/// NeoForge energy storage (`IEnergyStorage` / `EnergyStorage`).
-pub const SHIM_CLASS_ENERGY_STORAGE: ClassId = ClassId(975);
-/// Minecraft `Container` handle.
-pub const SHIM_CLASS_CONTAINER: ClassId = ClassId(976);
-/// Minecraft `SimpleContainer` handle.
-pub const SHIM_CLASS_SIMPLE_CONTAINER: ClassId = ClassId(977);
-/// Minecraft `Slot` handle.
-pub const SHIM_CLASS_SLOT: ClassId = ClassId(978);
-/// Minecraft `AbstractContainerMenu` handle.
-pub const SHIM_CLASS_MENU: ClassId = ClassId(979);
-/// `java/util/Map$Entry` handle.
-pub const SHIM_CLASS_MAP_ENTRY: ClassId = ClassId(980);
-/// `java/util/UUID` handle.
-pub const SHIM_CLASS_UUID: ClassId = ClassId(981);
-/// Minecraft `Vec3` handle.
-pub const SHIM_CLASS_VEC3: ClassId = ClassId(982);
-/// Minecraft `AABB` handle.
-pub const SHIM_CLASS_AABB: ClassId = ClassId(983);
-/// Minecraft `Vec2` handle.
-pub const SHIM_CLASS_VEC2: ClassId = ClassId(984);
-/// Mojang `Codec` handle.
-pub const SHIM_CLASS_CODEC: ClassId = ClassId(985);
-/// Mojang `MapCodec` handle.
-pub const SHIM_CLASS_MAP_CODEC: ClassId = ClassId(986);
-/// Minecraft `StreamCodec` handle.
-pub const SHIM_CLASS_STREAM_CODEC: ClassId = ClassId(987);
-/// Mojang `DataResult` handle.
-pub const SHIM_CLASS_DATA_RESULT: ClassId = ClassId(988);
-/// Mojang `Pair` handle.
-pub const SHIM_CLASS_PAIR: ClassId = ClassId(989);
-/// JOML `Vector3f` handle.
-pub const SHIM_CLASS_VECTOR3F: ClassId = ClassId(990);
-/// JOML `Vector3d` handle.
-pub const SHIM_CLASS_VECTOR3D: ClassId = ClassId(991);
-/// JOML `Quaternionf` handle.
-pub const SHIM_CLASS_QUATERNIONF: ClassId = ClassId(992);
-/// JOML `Matrix4f` handle.
-pub const SHIM_CLASS_MATRIX4F: ClassId = ClassId(993);
-/// `PoseStack` handle.
-pub const SHIM_CLASS_POSE_STACK: ClassId = ClassId(994);
-/// `VertexConsumer` / `BufferBuilder` handle.
-pub const SHIM_CLASS_VERTEX_CONSUMER: ClassId = ClassId(995);
-/// `EditBox` handle.
-pub const SHIM_CLASS_EDIT_BOX: ClassId = ClassId(996);
-/// `GuiGraphics` handle.
-pub const SHIM_CLASS_GUI_GRAPHICS: ClassId = ClassId(997);
-/// `java/io/File` handle.
-pub const SHIM_CLASS_FILE: ClassId = ClassId(998);
-/// `java/nio/file/Path` handle.
-pub const SHIM_CLASS_PATH: ClassId = ClassId(999);
-/// `BlockBehaviour$Properties` handle.
-pub const SHIM_CLASS_BLOCK_PROPERTIES: ClassId = ClassId(1000);
-/// `Item$Properties` handle.
-pub const SHIM_CLASS_ITEM_PROPERTIES: ClassId = ClassId(1001);
-/// Data-gen recipe builder handle.
-pub const SHIM_CLASS_RECIPE_BUILDER: ClassId = ClassId(1002);
-/// `SynchedEntityData` handle.
-pub const SHIM_CLASS_SYNCED_DATA: ClassId = ClassId(1003);
-/// `DynamicOps` handle.
-pub const SHIM_CLASS_DYNAMIC_OPS: ClassId = ClassId(1004);
-/// Guava `ImmutableMap` handle.
-pub const SHIM_CLASS_IMMUTABLE_MAP: ClassId = ClassId(1005);
-/// Guava `ImmutableList` handle.
-pub const SHIM_CLASS_IMMUTABLE_LIST: ClassId = ClassId(1006);
-/// Guava `ImmutableSet` handle.
-pub const SHIM_CLASS_IMMUTABLE_SET: ClassId = ClassId(1007);
-/// Guava `Multimap` handle.
-pub const SHIM_CLASS_MULTIMAP: ClassId = ClassId(1008);
-/// `ModConfigSpec` handle.
-pub const SHIM_CLASS_MOD_CONFIG_SPEC: ClassId = ClassId(1009);
-/// NeoForge event object handle.
-pub const SHIM_CLASS_EVENT: ClassId = ClassId(1010);
-/// `FluidState` handle.
-pub const SHIM_CLASS_FLUID_STATE: ClassId = ClassId(1011);
-/// `Fluid` handle.
-pub const SHIM_CLASS_FLUID: ClassId = ClassId(1012);
-/// `Holder` / `Holder$Reference` handle.
-pub const SHIM_CLASS_HOLDER: ClassId = ClassId(1013);
-/// `RandomSource` handle.
-pub const SHIM_CLASS_RANDOM_SOURCE: ClassId = ClassId(1014);
-/// `Player` handle.
-pub const SHIM_CLASS_PLAYER: ClassId = ClassId(1015);
-/// NeoForge `ModContainer` / `FMLModContainer` handle.
-pub const SHIM_CLASS_MOD_CONTAINER: ClassId = ClassId(1016);
-/// `java/lang/Thread` handle.
-pub const SHIM_CLASS_THREAD: ClassId = ClassId(1017);
-/// `java/nio/file/FileSystem` handle.
-pub const SHIM_CLASS_FILE_SYSTEM: ClassId = ClassId(1018);
-/// NeoForge physical distribution enum.
-pub const SHIM_CLASS_DIST: ClassId = ClassId(1019);
-/// java.lang.reflect.Method for supported static factories.
-pub const SHIM_CLASS_METHOD: ClassId = ClassId(1020);
-/// Class path service factory.
-pub const SHIM_CLASS_SERVICE_PROVIDER: ClassId = ClassId(1021);
-/// Service loader with a private instance cache.
-pub const SHIM_CLASS_SERVICE_LOADER: ClassId = ClassId(1022);
-/// Mutable data component builder.
-pub const SHIM_CLASS_DATA_COMPONENT_BUILDER: ClassId = ClassId(1023);
-/// Immutable codec pair captured by DataComponentType.Builder.build.
-pub const SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE: ClassId = ClassId(1024);
-/// Deferred registry bootstrap record.
-pub const SHIM_CLASS_REGISTRY_STUB: ClassId = ClassId(1026);
-/// NeoForge configuration scope.
-pub const SHIM_CLASS_CONFIG_TYPE: ClassId = ClassId(1031);
-/// Reflected declared field.
-pub const SHIM_CLASS_FIELD: ClassId = ClassId(1027);
-/// Isolated directory provider.
-pub const SHIM_CLASS_DIRECTORY_PROVIDER: ClassId = ClassId(1029);
-/// Attributes from a directory lookup.
-pub const SHIM_CLASS_DIRECTORY_ATTRIBUTES: ClassId = ClassId(1030);
-/// JDK logger.
-pub const SHIM_CLASS_JAVA_LOGGER: ClassId = ClassId(1032);
-/// JDK logging level.
-pub const SHIM_CLASS_LOG_LEVEL: ClassId = ClassId(1033);
-/// Installed mod information.
-pub const SHIM_CLASS_MOD_INFO: ClassId = ClassId(1035);
-/// Installed artifact version.
-pub const SHIM_CLASS_ARTIFACT_VERSION: ClassId = ClassId(1036);
-/// Classpath resource java/util/Enumeration handle.
-pub const SHIM_CLASS_ENUMERATION: ClassId = ClassId(1041);
-/// Classpath resource java/net/URL handle.
-pub const SHIM_CLASS_RESOURCE_URL: ClassId = ClassId(1042);
-/// Application and platform class loader handles.
-pub const SHIM_CLASS_CLASS_LOADER: ClassId = ClassId(1040);
-/// Bridge for jdk/internal/reflect/ConstantPool.
-pub const SHIM_CLASS_CONSTANT_POOL: ClassId = ClassId(1044);
-/// FML's per-thread loading context.
-pub const SHIM_CLASS_MOD_CONTEXT: ClassId = ClassId(1045);
-/// Bridge for java/lang/invoke/VarHandle.
-pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
-/// SoundEvent location and optional fixed range.
-pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
-/// A named marker in the installed SLF4J provider.
-pub const SHIM_CLASS_LOG_MARKER: ClassId = ClassId(1047);
-/// SLF4J's adapter implements a different API from its Log4j delegate.
-pub const SHIM_CLASS_SLF4J_LOGGER: ClassId = ClassId(1048);
-/// Stock properties retain their concrete Java types for casts and overloads.
-pub const SHIM_CLASS_BOOLEAN_PROPERTY: ClassId = ClassId(1049);
-pub const SHIM_CLASS_INTEGER_PROPERTY: ClassId = ClassId(1050);
-pub const SHIM_CLASS_ENUM_PROPERTY: ClassId = ClassId(1051);
-pub const SHIM_CLASS_DIRECTION_PROPERTY: ClassId = ClassId(1052);
-/// A placement context supplied by the game host.
-pub const SHIM_CLASS_BLOCK_PLACE_CONTEXT: ClassId = ClassId(1053);
-/// A JVM standard output or error stream backed by the host.
-pub const SHIM_CLASS_SYSTEM_OUTPUT: ClassId = ClassId(1054);
-/// `BlockEntity` model / BakedModel handle.
-pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
-
-fn invalid(msg: impl Into<String>) -> ClassLoadError {
-    ClassLoadError::InvalidBytecode(msg.into())
-}
-
-fn default_value(descriptor: &str) -> JValue {
-    match descriptor.chars().next() {
-        Some('Z') | Some('B') | Some('C') | Some('S') | Some('I') => JValue::I32(0),
-        Some('J') => JValue::I64(0),
-        Some('F') | Some('D') => JValue::F64(0.0),
-        _ => JValue::Null,
-    }
-}
-
-/// Places call arguments into JVM local slots: `long`/`double` values
-/// occupy two consecutive slots, matching the descriptor layout used by
-/// explicit and implicit `lload`/`dload` instructions.
-fn bind_locals(
-    descriptor: &str,
-    args: &[JValue],
-    max_locals: usize,
-    is_static: bool,
-) -> Result<Vec<JValue>, ClassLoadError> {
-    let bytes = descriptor.as_bytes();
-    if bytes.first() != Some(&b'(') {
-        return Err(invalid(format!("bad method descriptor: {descriptor}")));
-    }
-    let mut locals = vec![JValue::Null; max_locals];
-    let mut i = 1_usize;
-    let mut arg_index = 0_usize;
-    let mut slot = 0_usize;
-    if !is_static {
-        if slot >= locals.len() {
-            locals.resize(1, JValue::Null);
-        }
-        if let Some(&receiver) = args.first() {
-            locals[0] = receiver;
-        }
-        arg_index = 1;
-        slot = 1;
-    }
-    while i < bytes.len() && bytes[i] != b')' {
-        let width = match bytes[i] {
-            b'[' => {
-                while i < bytes.len() && bytes[i] == b'[' {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'L' {
-                    while i < bytes.len() && bytes[i] != b';' {
-                        i += 1;
-                    }
-                }
-                i += 1;
-                1
-            }
-            b'L' => {
-                while i < bytes.len() && bytes[i] != b';' {
-                    i += 1;
-                }
-                i += 1;
-                1
-            }
-            b'J' | b'D' => {
-                i += 1;
-                2
-            }
-            b'Z' | b'B' | b'C' | b'S' | b'I' | b'F' => {
-                i += 1;
-                1
-            }
-            other => {
-                return Err(invalid(format!(
-                    "bad descriptor byte {} in {descriptor}",
-                    other as char
-                )));
-            }
-        };
-        if slot >= locals.len() {
-            locals.resize(slot + 1, JValue::Null);
-        }
-        if let Some(&value) = args.get(arg_index) {
-            locals[slot] = value;
-        }
-        arg_index += 1;
-        slot += width;
-    }
-    if i >= bytes.len() {
-        return Err(invalid(format!("unterminated descriptor: {descriptor}")));
-    }
-    Ok(locals)
-}
-
-/// Parses parameter field descriptors out of a JVM method descriptor.
-fn parse_descriptor_param_types(descriptor: &str) -> Vec<String> {
-    let bytes = descriptor.as_bytes();
-    if bytes.first() != Some(&b'(') {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut i = 1_usize;
-    while i < bytes.len() && bytes[i] != b')' {
-        let start = i;
-        match bytes[i] {
-            b'[' => {
-                while i < bytes.len() && bytes[i] == b'[' {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'L' {
-                    while i < bytes.len() && bytes[i] != b';' {
-                        i += 1;
-                    }
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            }
-            b'L' => {
-                while i < bytes.len() && bytes[i] != b';' {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-        if let Ok(slice) = std::str::from_utf8(&bytes[start..i]) {
-            out.push(slice.to_owned());
-        }
-    }
-    out
-}
-
-/// Number of argument values in a method descriptor (wide types are
-/// one [`JValue`] word in this runtime).
-fn method_param_count(descriptor: &str) -> Result<usize, ClassLoadError> {
-    let bytes = descriptor.as_bytes();
-    if bytes.first() != Some(&b'(') {
-        return Err(invalid(format!("bad method descriptor: {descriptor}")));
-    }
-    let mut count = 0_usize;
-    let mut i = 1_usize;
-    while i < bytes.len() && bytes[i] != b')' {
-        match bytes[i] {
-            b'[' => {
-                while i < bytes.len() && bytes[i] == b'[' {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'L' {
-                    while i < bytes.len() && bytes[i] != b';' {
-                        i += 1;
-                    }
-                }
-                i += 1;
-            }
-            b'L' => {
-                while i < bytes.len() && bytes[i] != b';' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' => i += 1,
-            other => {
-                return Err(invalid(format!(
-                    "bad descriptor byte {} in {descriptor}",
-                    other as char
-                )));
-            }
-        }
-        count += 1;
-    }
-    if i >= bytes.len() {
-        return Err(invalid(format!("unterminated descriptor: {descriptor}")));
-    }
-    Ok(count)
-}
-
-/// Parameter type substrings of a method descriptor (e.g. `I`, `J`,
-/// `Ljava/lang/String;`), for bit-decoding trampoline arguments.
-pub(crate) fn descriptor_param_types(descriptor: &str) -> Result<Vec<String>, ClassLoadError> {
-    let bytes = descriptor.as_bytes();
-    if bytes.first() != Some(&b'(') {
-        return Err(invalid(format!("bad method descriptor: {descriptor}")));
-    }
-    let mut out = Vec::new();
-    let mut i = 1usize;
-    while i < bytes.len() && bytes[i] != b')' {
-        let start = i;
-        match bytes[i] {
-            b'[' => {
-                while i < bytes.len() && bytes[i] == b'[' {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'L' {
-                    while i < bytes.len() && bytes[i] != b';' {
-                        i += 1;
-                    }
-                }
-                i += 1;
-            }
-            b'L' => {
-                while i < bytes.len() && bytes[i] != b';' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' => i += 1,
-            other => {
-                return Err(invalid(format!(
-                    "bad descriptor byte {} in {descriptor}",
-                    other as char
-                )));
-            }
-        }
-        if i > bytes.len() {
-            return Err(invalid(format!("unterminated descriptor: {descriptor}")));
-        }
-        out.push(descriptor[start..i].to_owned());
-    }
-    if i >= bytes.len() {
-        return Err(invalid(format!("unterminated descriptor: {descriptor}")));
-    }
-    Ok(out)
-}
-
-fn method_return_type(descriptor: &str) -> Result<char, ClassLoadError> {
-    let ret = descriptor
-        .rsplit(')')
-        .next()
-        .and_then(|tail| tail.chars().next())
-        .ok_or_else(|| invalid(format!("bad method descriptor: {descriptor}")))?;
-    Ok(ret)
-}
-
-fn cp_utf8(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
-    match cp.get(usize::from(index)) {
-        Some(CpEntry::Utf8(text)) => Ok(text.clone()),
-        slot => Err(invalid(format!(
-            "constant pool index {index} is not Utf8: {slot:?}"
-        ))),
-    }
-}
-
-pub(crate) fn cp_class_name(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
-    match cp.get(usize::from(index)) {
-        Some(CpEntry::Class { name_index }) => cp_utf8(cp, *name_index),
-        slot => Err(invalid(format!(
-            "constant pool index {index} is not a Class: {slot:?}"
-        ))),
-    }
-}
-
-fn cp_name_and_type(cp: &[CpEntry], index: u16) -> Result<(String, String), ClassLoadError> {
-    match cp.get(usize::from(index)) {
-        Some(CpEntry::NameAndType {
-            name_index,
-            descriptor_index,
-        }) => Ok((cp_utf8(cp, *name_index)?, cp_utf8(cp, *descriptor_index)?)),
-        slot => Err(invalid(format!(
-            "constant pool index {index} is not a NameAndType: {slot:?}"
-        ))),
-    }
-}
-
-/// Resolves a field/method/interface-method reference pool entry to
-/// `(class name, member name, descriptor)`.
-pub(crate) fn cp_member_ref(cp: &[CpEntry], index: u16) -> Result<(String, String, String), ClassLoadError> {
-    let (class_index, nat_index) = match cp.get(usize::from(index)) {
-        Some(CpEntry::Fieldref {
-            class_index,
-            name_and_type_index,
-        })
-        | Some(CpEntry::Methodref {
-            class_index,
-            name_and_type_index,
-        })
-        | Some(CpEntry::InterfaceMethodref {
-            class_index,
-            name_and_type_index,
-        }) => (*class_index, *name_and_type_index),
-        slot => {
-            return Err(invalid(format!(
-                "constant pool index {index} is not a member reference: {slot:?}"
-            )));
-        }
-    };
-    let owner = cp_class_name(cp, class_index)?;
-    let (name, descriptor) = cp_name_and_type(cp, nat_index)?;
-    Ok((owner, name, descriptor))
-}
-
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ClassLoadError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| invalid("classfile length overflow"))?;
-        let slice = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or_else(|| invalid("truncated classfile"))?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> Result<u8, ClassLoadError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, ClassLoadError> {
-        let b = self.take(2)?;
-        Ok(u16::from_be_bytes([b[0], b[1]]))
-    }
-
-    fn u32(&mut self) -> Result<u32, ClassLoadError> {
-        let b = self.take(4)?;
-        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn i32(&mut self) -> Result<i32, ClassLoadError> {
-        Ok(self.u32()? as i32)
-    }
-
-    fn i64(&mut self) -> Result<i64, ClassLoadError> {
-        let b = self.take(8)?;
-        Ok(i64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn field_annotations(&mut self, cp: &[CpEntry]) -> Result<Vec<u8>, ClassLoadError> {
-        let count = self.u16()?;
-        let mut annotations = Vec::new();
-        for _ in 0..count {
-            let name = cp_utf8(cp, self.u16()?)?;
-            let len = self.u32()? as usize;
-            let payload = self.take(len)?;
-            if name == "RuntimeVisibleAnnotations" {
-                annotations = payload.to_vec();
-            }
-        }
-        Ok(annotations)
-    }
-}
-
-/// Parses a JVM `.class` file into a [`LoadedClass`]. The pool,
-/// fields, interfaces, and every method's `Code` attribute are
-/// extracted; malformed input fails closed with
-/// [`ClassLoadError::InvalidBytecode`].
-pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
-    let mut cur = Cursor::new(bytes);
-    if cur.u32()? != 0xCAFE_BABE {
-        return Err(invalid("bad classfile magic"));
-    }
-    let minor = cur.u16()?;
-    let major = cur.u16()?;
-    if major >= 56 && !matches!(minor, 0 | u16::MAX) {
-        return Err(invalid(format!("invalid classfile version {major}.{minor}")));
-    }
-    let cp_count = usize::from(cur.u16()?);
-    let mut cp: Vec<CpEntry> = vec![CpEntry::Unused];
-    while cp.len() < cp_count {
-        let entry_pos = cp.len();
-        let tag = cur.u8()?;
-        let entry = match tag {
-            1 => {
-                let len = usize::from(cur.u16()?);
-                let raw = cur.take(len)?;
-                CpEntry::Utf8(String::from_utf8_lossy(raw).into_owned())
-            }
-            3 => CpEntry::Integer(cur.i32()?),
-            4 => CpEntry::Float(f32::from_bits(cur.u32()?)),
-            5 => CpEntry::Long(cur.i64()?),
-            6 => CpEntry::Double(f64::from_bits(cur.i64()? as u64)),
-            7 => CpEntry::Class {
-                name_index: cur.u16()?,
-            },
-            8 => CpEntry::String {
-                string_index: cur.u16()?,
-            },
-            9 => CpEntry::Fieldref {
-                class_index: cur.u16()?,
-                name_and_type_index: cur.u16()?,
-            },
-            10 => CpEntry::Methodref {
-                class_index: cur.u16()?,
-                name_and_type_index: cur.u16()?,
-            },
-            11 => CpEntry::InterfaceMethodref {
-                class_index: cur.u16()?,
-                name_and_type_index: cur.u16()?,
-            },
-            12 => CpEntry::NameAndType {
-                name_index: cur.u16()?,
-                descriptor_index: cur.u16()?,
-            },
-            15 => CpEntry::MethodHandle {
-                kind: cur.u8()?,
-                index: cur.u16()?,
-            },
-            16 => CpEntry::MethodType {
-                descriptor_index: cur.u16()?,
-            },
-            17 | 18 => {
-                let bootstrap = cur.u16()?;
-                let index = cur.u16()?;
-                if tag == 17 {
-                    CpEntry::Dynamic { bootstrap, index }
-                } else {
-                    CpEntry::InvokeDynamic { bootstrap, index }
-                }
-            }
-            19 => CpEntry::Module { index: cur.u16()? },
-            20 => CpEntry::Package { index: cur.u16()? },
-            other => return Err(invalid(format!("unknown constant pool tag {other}"))),
-        };
-        cp.push(entry);
-        if matches!(cp[entry_pos], CpEntry::Long(_) | CpEntry::Double(_)) {
-            cp.push(CpEntry::Unused);
-        }
-    }
-    let access_flags = cur.u16()?;
-    let this_index = cur.u16()?;
-    let super_index = cur.u16()?;
-    let name = cp_class_name(&cp, this_index)?;
-    let super_name = if super_index == 0 {
-        None
-    } else {
-        Some(cp_class_name(&cp, super_index)?)
-    };
-    let interface_count = usize::from(cur.u16()?);
-    let mut interfaces = Vec::with_capacity(interface_count);
-    for _ in 0..interface_count {
-        interfaces.push(cp_class_name(&cp, cur.u16()?)?);
-    }
-    let mut fields = Vec::new();
-    let field_count = usize::from(cur.u16()?);
-    for _ in 0..field_count {
-        let access = cur.u16()?;
-        let field_name = cp_utf8(&cp, cur.u16()?)?;
-        let descriptor = cp_utf8(&cp, cur.u16()?)?;
-        fields.push(FieldMeta {
-            visible_annotations: cur.field_annotations(&cp)?,
-            access_flags: access,
-            name: field_name,
-            descriptor,
-            is_static: access & 0x0008 != 0,
-        });
-    }
-    let mut methods = Vec::new();
-    let mut annotation_defaults = BTreeMap::new();
-    let method_count = usize::from(cur.u16()?);
-    for _ in 0..method_count {
-        let access = cur.u16()?;
-        let method_name = cp_utf8(&cp, cur.u16()?)?;
-        let descriptor = cp_utf8(&cp, cur.u16()?)?;
-        let attr_count = usize::from(cur.u16()?);
-        let mut max_locals = 0_u16;
-        let mut code: Vec<u8> = Vec::new();
-        let mut exception_table: Vec<ExceptionHandler> = Vec::new();
-        for _ in 0..attr_count {
-            let attr_name = cp_utf8(&cp, cur.u16()?)?;
-            let len = cur.u32()? as usize;
-            let payload = cur.take(len)?;
-            if attr_name == "AnnotationDefault" {
-                let value = parse_element_value(&mut Cursor::new(payload), &cp, 0).unwrap_or(AnnVal::Other);
-                annotation_defaults.insert(method_name.clone(), value);
-            } else if attr_name == "Code" {
-                let mut code_cur = Cursor::new(payload);
-                code_cur.u16()?; // max_stack
-                max_locals = code_cur.u16()?;
-                let code_len = code_cur.u32()? as usize;
-                code = code_cur.take(code_len)?.to_vec();
-                let exc_count = usize::from(code_cur.u16()?);
-                for _ in 0..exc_count {
-                    let start_pc = code_cur.u16()?;
-                    let end_pc = code_cur.u16()?;
-                    let handler_pc = code_cur.u16()?;
-                    let catch_index = code_cur.u16()?;
-                    let catch_type = if catch_index == 0 {
-                        None
-                    } else {
-                        Some(cp_class_name(&cp, catch_index)?)
-                    };
-                    exception_table.push(ExceptionHandler {
-                        start_pc,
-                        end_pc,
-                        handler_pc,
-                        catch_type,
-                    });
-                }
-            }
-        }
-        methods.push(MethodCode {
-            access_flags: access,
-            is_public: access & 0x0001 != 0,
-            name: method_name,
-            descriptor,
-            is_static: access & 0x0008 != 0,
-            max_locals,
-            code,
-            exception_table,
-        });
-    }
-    let mut bootstrap_methods: Vec<BootstrapMethod> = Vec::new();
-    let mut visible_annotations = Vec::new();
-    let mut visible_type_annotations = Vec::new();
-    let mut mod_annotation_id: Option<String> = None;
-    let mut module_providers = Vec::new();
-    let mut inner_access_flags = None;
-    let class_attr_count = cur.u16()?;
-    for _ in 0..class_attr_count {
-        let attr_name = cp_utf8(&cp, cur.u16()?)?;
-        let len = cur.u32()? as usize;
-        let payload = cur.take(len)?;
-        if attr_name == "Module" {
-            // JVMS 4.7.25. Only provides entries participate in discovery.
-            let mut module = Cursor::new(payload);
-            module.take(6)?;
-            let requires = usize::from(module.u16()?);
-            module.take(requires * 6)?;
-            for _ in 0..2 {
-                for _ in 0..module.u16()? {
-                    module.take(4)?;
-                    let targets = usize::from(module.u16()?);
-                    module.take(targets * 2)?;
-                }
-            }
-            let uses = usize::from(module.u16()?);
-            module.take(uses * 2)?;
-            for _ in 0..module.u16()? {
-                let service = cp_class_name(&cp, module.u16()?)?;
-                for _ in 0..module.u16()? {
-                    module_providers.push((service.clone(), cp_class_name(&cp, module.u16()?)?));
-                }
-            }
-        } else if attr_name == "InnerClasses" {
-            // Reflection uses the declaring class's InnerClasses entry for
-            // nested visibility and static, which are absent from the header.
-            let mut inner = Cursor::new(payload);
-            for _ in 0..inner.u16()? {
-                let class_index = inner.u16()?;
-                inner.take(4)?;
-                let flags = inner.u16()?;
-                if class_index == this_index {
-                    inner_access_flags = Some(flags);
-                }
-            }
-        } else if attr_name == "BootstrapMethods" {
-            let mut boot_cur = Cursor::new(payload);
-            let boot_count = boot_cur.u16()?;
-            for _ in 0..boot_count {
-                let method_handle_index = boot_cur.u16()?;
-                let arg_count = usize::from(boot_cur.u16()?);
-                let mut arguments = Vec::with_capacity(arg_count);
-                for _ in 0..arg_count {
-                    arguments.push(boot_cur.u16()?);
-                }
-                bootstrap_methods.push(BootstrapMethod {
-                    method_handle_index,
-                    arguments,
-                });
-            }
-        } else if attr_name == "RuntimeVisibleAnnotations" {
-            visible_annotations = payload.to_vec();
-            mod_annotation_id = parse_mod_annotation_id(payload, &cp);
-        } else if attr_name == "RuntimeVisibleTypeAnnotations" {
-            visible_type_annotations = payload.to_vec();
-        }
-    }
-    let mut instance_field_slots = BTreeMap::new();
-    let mut slot = 0_usize;
-    for field in &fields {
-        if !field.is_static {
-            instance_field_slots.insert(field.name.clone(), slot);
-            slot += 1;
-        }
-    }
-    let mut vtable = BTreeMap::new();
-    for method in &methods {
-        if !method.is_static && method.name != "<init>" && method.name != "<clinit>" {
-            vtable.insert(
-                (method.name.clone(), method.descriptor.clone()),
-                name.clone(),
-            );
-        }
-    }
-    Ok(LoadedClass {
-        preview_major: (major >= 56 && minor == u16::MAX).then_some(major),
-        access_flags,
-        inner_access_flags,
-        visible_annotations,
-        visible_type_annotations,
-        module_providers,
-        annotation_defaults,
-        name,
-        super_name,
-        interfaces,
-        const_pool: cp,
-        fields,
-        methods,
-        instance_field_slots,
-        vtable,
-        bootstrap_methods,
-        raw_bytes: Some(Arc::from(bytes)),
-        mod_annotation_id,
-    })
-}
-
-fn parse_mod_annotation_id(payload: &[u8], cp: &[CpEntry]) -> Option<String> {
-    let mut cur = Cursor::new(payload);
-    let count = cur.u16().ok()?;
-    for _ in 0..count {
-        if let Some(found) = parse_one_annotation(&mut cur, cp, 0)? {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn parse_one_annotation(
-    cur: &mut Cursor<'_>,
-    cp: &[CpEntry],
-    depth: u8,
-) -> Option<Option<String>> {
-    if depth > 8 {
-        return None;
-    }
-    let type_idx = cur.u16().ok()?;
-    let desc = cp_utf8(cp, type_idx).ok()?;
-    let is_mod_ann = matches!(
-        desc.as_str(),
-        "Lnet/neoforged/fml/common/Mod;" | "Lnet/minecraftforge/fml/common/Mod;"
-    );
-    let pair_count = cur.u16().ok()?;
-    let mut found_id: Option<String> = None;
-    let mut dist_values: Option<Vec<String>> = None;
-    for _ in 0..pair_count {
-        let name_idx = cur.u16().ok()?;
-        let elem_name = cp_utf8(cp, name_idx).ok()?;
-        let val = parse_element_value(cur, cp, depth + 1)?;
-        if is_mod_ann
-            && elem_name == "value"
-            && let AnnVal::Str(ref id) = val
-            && !id.is_empty()
-        {
-            found_id = Some(id.clone());
-        } else if is_mod_ann && elem_name == "dist" {
-            dist_values = match val {
-                AnnVal::Enum(_, name) => Some(vec![name]),
-                AnnVal::Array(values) => values.into_iter().map(|v| match v {
-                    AnnVal::Enum(_, name) => Some(name),
-                    _ => None,
-                }).collect(),
-                _ => None,
-            };
-        }
-    }
-    if let Some(ref dists) = dist_values
-        && !dists.is_empty()
-        && !dists.iter().any(|d| d == "DEDICATED_SERVER")
-    {
-        return Some(None);
-    }
-    Some(found_id)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum AnnVal {
-    Class(String),
-    Enum(String, String),
-    Int(i32),
-    Str(String),
-    Array(Vec<AnnVal>),
-    Long(i64),
-    Float(f32),
-    Double(f64),
-    Other,
-}
-
-fn parse_element_value(
-    cur: &mut Cursor<'_>,
-    cp: &[CpEntry],
-    depth: u8,
-) -> Option<AnnVal> {
-    if depth > 10 {
-        return None;
-    }
-    let tag = cur.u8().ok()?;
-    match tag {
-        b's' => {
-            let idx = cur.u16().ok()?;
-            Some(cp_utf8(cp, idx).ok().map_or(AnnVal::Other, AnnVal::Str))
-        }
-        b'B' | b'C' | b'I' | b'S' | b'Z' => {
-            match cp.get(usize::from(cur.u16().ok()?))? {
-                CpEntry::Integer(value) => Some(AnnVal::Int(*value)),
-                _ => None,
-            }
-        }
-        b'c' => Some(AnnVal::Class(cp_utf8(cp, cur.u16().ok()?).ok()?)),
-        b'D' | b'F' | b'J' => match (tag, cp.get(usize::from(cur.u16().ok()?))?) {
-            (b'D', CpEntry::Double(value)) => Some(AnnVal::Double(*value)),
-            (b'F', CpEntry::Float(value)) => Some(AnnVal::Float(*value)),
-            (b'J', CpEntry::Long(value)) => Some(AnnVal::Long(*value)),
-            _ => None,
-        },
-        b'e' => {
-            let type_idx = cur.u16().ok()?;
-            let const_idx = cur.u16().ok()?;
-            Some(AnnVal::Enum(cp_utf8(cp, type_idx).ok()?, cp_utf8(cp, const_idx).ok()?))
-        }
-        b'@' => {
-            let _ = parse_one_annotation(cur, cp, depth + 1)?;
-            Some(AnnVal::Other)
-        }
-        b'[' => {
-            let n = cur.u16().ok()?;
-            (0..n).map(|_| parse_element_value(cur, cp, depth + 1))
-                .collect::<Option<Vec<_>>>().map(AnnVal::Array)
-        }
-        _ => None,
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InvokeKind {
@@ -1724,6 +729,18 @@ pub extern "C" fn live_new_array(user: *mut (), elem_kind: i32, len: i32) -> i64
         .unwrap_or(0)
 }
 
+/// Shim keys for one `(owner, name)`, in descriptor order, without
+/// scanning every registered shim.
+fn shim_overloads<'a, V>(
+    map: &'a BTreeMap<(String, String, String), V>,
+    owner: &'a str,
+    name: &'a str,
+) -> impl Iterator<Item = &'a (String, String, String)> + 'a {
+    map.range((owner.to_owned(), name.to_owned(), String::new())..)
+        .map(|(key, _)| key)
+        .take_while(move |(o, n, _)| o == owner && n == name)
+}
+
 /// `invoke_method` trampoline callback for live native execution.
 ///
 /// Re-entrancy: the native executor currently lives in the live
@@ -1797,6 +814,9 @@ pub struct ModClassLoader {
     // on objects allocated and initialized by the original library.
     shim_receivers: BTreeMap<&'static str, BTreeMap<&'static str, ClassId>>,
     class_ids: BTreeMap<String, ClassId>,
+    /// Reverse of `class_ids`: every dispatch on a receiver maps its heap
+    /// class id back to a name, so this must not scan all loaded classes.
+    class_names: std::collections::HashMap<ClassId, String>,
     next_class_id: u32,
     initialized: BTreeSet<String>,
     init_stack: Vec<String>,
@@ -1820,7 +840,13 @@ pub struct ModClassLoader {
     application_index: Option<Arc<PlatformClassIndex>>,
     declaration_index: Option<Arc<PlatformClassIndex>>,
     enum_index: Option<Arc<PlatformClassIndex>>,
-    enum_failures: BTreeMap<String, ClassLoadError>,
+    /// JVMS 5.5: a class whose initializer failed is erroneous, and later
+    /// initialization attempts fail at once instead of re-running it.
+    init_failures: BTreeMap<String, ClassLoadError>,
+    /// Initializers that ran out of the interpreter's step or depth budget,
+    /// with the `(steps used, depth, native depth)` they started from. Such
+    /// a failure is not a Java error: retry only with more headroom.
+    init_budget_failures: BTreeMap<String, (u64, u32, u32)>,
     reflected_classes: BTreeMap<String, LoadedClass>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
@@ -1834,7 +860,19 @@ pub struct ModClassLoader {
     active_owner: Option<ClassId>,
     parent_owner: Option<ClassId>,
     total_exec_steps: u64,
+    /// Opt-in per-method wall time, for finding interpreter hot spots.
+    method_profile: Option<Box<MethodProfile>>,
 }
+
+/// Inclusive and self wall time per executed method.
+#[derive(Debug, Default)]
+pub struct MethodProfile {
+    totals: std::collections::HashMap<String, (u64, u128, u128)>,
+    child_ns: Vec<u128>,
+}
+
+/// One profiled method: `(owner.name+descriptor, calls, inclusive ns, self ns)`.
+pub type MethodProfileRow = (String, u64, u128, u128);
 
 /// Descriptors from javap -s for the bootstraps handled by ModClassLoader.
 /// A constant-pool entry alone does not mean that the call site ran.
@@ -1857,6 +895,22 @@ impl ModClassLoader {
             next_class_id: FIRST_CUSTOM_CLASS_ID,
             ..Self::default()
         }
+    }
+
+    /// Start recording per-method wall time (inclusive and self).
+    pub fn enable_method_profile(&mut self) {
+        self.method_profile = Some(Box::default());
+    }
+
+    /// Recorded rows since the last call, sorted by self time; keeps recording.
+    pub fn take_method_profile(&mut self) -> Vec<MethodProfileRow> {
+        let Some(profile) = self.method_profile.as_mut() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<MethodProfileRow> =
+            profile.totals.drain().map(|(k, (calls, incl, own))| (k, calls, incl, own)).collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.3));
+        rows
     }
 
     /// Supply the session's MMT name table before defining any classes.
@@ -2066,12 +1120,18 @@ impl ModClassLoader {
         }
         let super_name = parsed.super_name.clone();
         self.initialized.remove(&name);
-        self.enum_failures.remove(&name);
+        self.init_failures.remove(&name);
+        self.init_budget_failures.remove(&name);
         self.platform_loaded.remove(&name);
-        self.classes.insert(name.clone(), parsed);
+        let previous = self.classes.insert(name.clone(), parsed);
         if let Some(sup) = super_name {
+            // Classes are never removed, so `name` is already listed under
+            // `sup` only when an earlier definition had the same superclass.
+            // Scanning every sibling (all of Object's) made defining N
+            // classes quadratic.
+            let listed = previous.as_ref().is_some_and(|old| old.super_name.as_ref() == Some(&sup));
             let subs = self.subclasses.entry(sup).or_default();
-            if !subs.iter().any(|s| s == &name) {
+            if !listed && (previous.is_none() || !subs.iter().any(|s| s == &name)) {
                 subs.push(name.clone());
             }
         }
@@ -2182,11 +1242,7 @@ impl ModClassLoader {
         // Descriptor-tolerant lookup: registered shims may use a base
         // type (e.g. `Codec` for `PrimitiveCodec`) while callers use a
         // narrower descriptor for the same static field.
-        let matched_key = self
-            .static_field_shims
-            .keys()
-            .find(|(key_owner, key_name, _)| key_owner == owner && key_name == name)
-            .cloned()?;
+        let matched_key = shim_overloads(&self.static_field_shims, owner, name).next().cloned()?;
         let factory = self.static_field_shims.get(&matched_key)?.clone();
         let value = factory(self, rt);
         self.resolved_static_fields.insert(key, value);
@@ -2278,84 +1334,7 @@ impl ModClassLoader {
             CLASS_BLOCK_POS => "net/minecraft/core/BlockPos",
             CLASS_ITEM_STACK => "net/minecraft/world/item/ItemStack",
             CLASS_LEVEL => "net/minecraft/world/level/Level",
-            SHIM_CLASS_OPTIONAL => "java/util/Optional",
-            SHIM_CLASS_ITERATOR => "java/util/Iterator",
-            SHIM_CLASS_RESOURCE_LOCATION => "net/minecraft/resources/ResourceLocation",
-            SHIM_CLASS_BLOCK_POS => "net/minecraft/core/BlockPos",
-            SHIM_CLASS_ITEM_STACK => "net/minecraft/world/item/ItemStack",
-            SHIM_CLASS_COMPOUND_TAG => "net/minecraft/nbt/CompoundTag",
-            SHIM_CLASS_LIST_TAG => "net/minecraft/nbt/ListTag",
-            SHIM_CLASS_BYTE_TAG => "net/minecraft/nbt/ByteTag",
-            SHIM_CLASS_SHORT_TAG => "net/minecraft/nbt/ShortTag",
-            SHIM_CLASS_INT_TAG => "net/minecraft/nbt/IntTag",
-            SHIM_CLASS_LONG_TAG => "net/minecraft/nbt/LongTag",
-            SHIM_CLASS_FLOAT_TAG => "net/minecraft/nbt/FloatTag",
-            SHIM_CLASS_DOUBLE_TAG => "net/minecraft/nbt/DoubleTag",
-            SHIM_CLASS_STRING_TAG => "net/minecraft/nbt/StringTag",
-            SHIM_CLASS_INTEGER => "java/lang/Integer",
-            SHIM_CLASS_LONG => "java/lang/Long",
-            SHIM_CLASS_BOOLEAN => "java/lang/Boolean",
-            SHIM_CLASS_CHARACTER => "java/lang/Character",
-            SHIM_CLASS_DIRECTION => "net/minecraft/core/Direction",
-            SHIM_CLASS_BOOLEAN_PROPERTY => "net/minecraft/world/level/block/state/properties/BooleanProperty",
-            SHIM_CLASS_INTEGER_PROPERTY => "net/minecraft/world/level/block/state/properties/IntegerProperty",
-            SHIM_CLASS_ENUM_PROPERTY => "net/minecraft/world/level/block/state/properties/EnumProperty",
-            SHIM_CLASS_DIRECTION_PROPERTY => "net/minecraft/world/level/block/state/properties/DirectionProperty",
-            SHIM_CLASS_COMPONENT => "net/minecraft/network/chat/Component",
-            SHIM_CLASS_UUID => "java/util/UUID",
-            SHIM_CLASS_MAP_ENTRY => "java/util/Map$Entry",
-            SHIM_CLASS_FLUID_STACK => "net/neoforged/neoforge/fluids/FluidStack",
-            SHIM_CLASS_VEC3 => "net/minecraft/world/phys/Vec3",
-            SHIM_CLASS_AABB => "net/minecraft/world/phys/AABB",
-            SHIM_CLASS_VEC2 => "net/minecraft/world/phys/Vec2",
-            SHIM_CLASS_VECTOR3F => "org/joml/Vector3f",
-            SHIM_CLASS_VECTOR3D => "org/joml/Vector3d",
-            SHIM_CLASS_QUATERNIONF => "org/joml/Quaternionf",
-            SHIM_CLASS_MATRIX4F => "org/joml/Matrix4f",
-            SHIM_CLASS_POSE_STACK => "com/mojang/blaze3d/vertex/PoseStack",
-            SHIM_CLASS_VERTEX_CONSUMER => "com/mojang/blaze3d/vertex/VertexConsumer",
-            SHIM_CLASS_EDIT_BOX => "net/minecraft/client/gui/components/EditBox",
-            SHIM_CLASS_GUI_GRAPHICS => "net/minecraft/client/gui/GuiGraphics",
-            SHIM_CLASS_FILE => "java/io/File",
-            SHIM_CLASS_PATH => "java/nio/file/Path",
-            SHIM_CLASS_BLOCK_PROPERTIES => "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
-            SHIM_CLASS_ITEM_PROPERTIES => "net/minecraft/world/item/Item$Properties",
-            SHIM_CLASS_CODEC => "com/mojang/serialization/Codec",
-            SHIM_CLASS_MAP_CODEC => "com/mojang/serialization/MapCodec",
-            SHIM_CLASS_STREAM_CODEC => "net/minecraft/network/codec/StreamCodec",
-            SHIM_CLASS_DATA_RESULT => "com/mojang/serialization/DataResult",
-            SHIM_CLASS_PAIR => "com/mojang/datafixers/util/Pair",
-            SHIM_CLASS_PLAYER => "net/minecraft/world/entity/player/Player",
-            SHIM_CLASS_MOD_CONTAINER => "net/neoforged/fml/javafmlmod/FMLModContainer",
-            SHIM_CLASS_THREAD => "java/lang/Thread",
-            SHIM_CLASS_FILE_SYSTEM => "java/nio/file/FileSystem",
-            SHIM_CLASS_DIST => "net/neoforged/api/distmarker/Dist",
-            SHIM_CLASS_METHOD => "java/lang/reflect/Method",
-            SHIM_CLASS_CONSTRUCTOR => "java/lang/reflect/Constructor",
-            SHIM_CLASS_SERVICE_PROVIDER => "java/util/ServiceLoader$Provider",
-            SHIM_CLASS_SERVICE_LOADER => "java/util/ServiceLoader",
-            SHIM_CLASS_DATA_COMPONENT_BUILDER => "net/minecraft/core/component/DataComponentType$Builder",
-            SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE => "net/minecraft/core/component/DataComponentType$Builder$SimpleType",
-            SHIM_CLASS_REGISTRY_STUB => "net/minecraft/core/RegistrySetBuilder$RegistryStub",
-            SHIM_CLASS_CONFIG_TYPE => "net/neoforged/fml/config/ModConfig$Type",
-            SHIM_CLASS_FIELD => "java/lang/reflect/Field",
-            SHIM_CLASS_DIRECTORY_PROVIDER => "java/nio/file/spi/FileSystemProvider",
-            SHIM_CLASS_DIRECTORY_ATTRIBUTES => "java/nio/file/attribute/BasicFileAttributes",
-            SHIM_CLASS_JAVA_LOGGER => "java/util/logging/Logger",
-            SHIM_CLASS_LOG_LEVEL => "java/util/logging/Level",
-            SHIM_CLASS_MOD_INFO => "net/neoforged/fml/loading/moddiscovery/ModInfo",
-            SHIM_CLASS_ARTIFACT_VERSION => "org/apache/maven/artifact/versioning/DefaultArtifactVersion",
-            SHIM_CLASS_ENUMERATION => "java/util/Enumeration",
-            SHIM_CLASS_RESOURCE_URL => "java/net/URL",
-            SHIM_CLASS_CLASS_LOADER => "java/lang/ClassLoader",
-            SHIM_CLASS_CONSTANT_POOL => "jdk/internal/reflect/ConstantPool",
-            SHIM_CLASS_MOD_CONTEXT => "net/neoforged/fml/ModLoadingContext",
-            SHIM_CLASS_FIELD_HANDLE => "java/lang/invoke/VarHandle",
-            SHIM_CLASS_SOUND_EVENT => "net/minecraft/sounds/SoundEvent",
-            SHIM_CLASS_LOG_MARKER => "org/slf4j/Marker",
-            SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
-            SHIM_CLASS_SLF4J_LOGGER => "org/slf4j/Logger",
-            _ => return None,
+            _ => shim_class_name(class_id)?,
         };
         Some(name.to_owned())
     }
@@ -2488,10 +1467,7 @@ impl ModClassLoader {
 
     /// Whether any shim is registered for `(class_name, "<init>", _)`.
     fn has_shim_init(&self, class_name: &str) -> bool {
-        self.shims
-            .keys()
-            .chain(self.context_shims.keys())
-            .any(|(owner, name, _)| owner == class_name && name == "<init>")
+        self.has_shim_symbol(class_name, "<init>")
     }
 
     fn new_bytecode_object(
@@ -2549,6 +1525,34 @@ impl ModClassLoader {
             }
         }
         handle
+    }
+
+    /// Allocates a primitive array exactly as `newarray` would (same typed
+    /// class id per JVMS §6.5 newarray) and stores `values` into it.
+    pub fn new_primitive_array(
+        &mut self,
+        rt: &mut McRuntime,
+        descriptor: &str,
+        values: &[JValue],
+    ) -> Result<ObjHandle, ClassLoadError> {
+        let (class_id, default) = match descriptor {
+            "[Z" => (CLASS_ARRAY_BOOL, JValue::I32(0)),
+            "[C" => (CLASS_ARRAY_CHAR, JValue::I32(0)),
+            "[F" => (CLASS_ARRAY_FLOAT, JValue::F64(0.0)),
+            "[D" => (CLASS_ARRAY_DOUBLE, JValue::F64(0.0)),
+            "[B" => (CLASS_ARRAY_BYTE, JValue::I32(0)),
+            "[S" => (CLASS_ARRAY_SHORT, JValue::I32(0)),
+            "[I" => (CLASS_ARRAY_INT, JValue::I32(0)),
+            "[J" => (CLASS_ARRAY_LONG, JValue::I64(0)),
+            other => return Err(invalid(format!("{other} is not a primitive array descriptor"))),
+        };
+        let handle = self.alloc_typed_array(rt, class_id, values.len(), default);
+        for (slot, value) in values.iter().enumerate() {
+            rt.heap
+                .set_field(handle, slot, *value)
+                .map_err(|err| invalid(format!("primitive array store: {err:?}")))?;
+        }
+        Ok(handle)
     }
 
     /// Allocates an object array (`SHIM_CLASS_OBJECT_ARRAY`) whose
@@ -2653,13 +1657,11 @@ impl ModClassLoader {
     // StackWalker.getCallerClass skips its immediate Java caller. Track frame
     // identity, not distinct owners: two adjacent frames may be in one class.
     pub(crate) fn parent_class(&self) -> Option<&str> {
-        let owner = self.parent_owner?;
-        self.class_ids.iter().find_map(|(name, id)| (*id == owner).then_some(name.as_str()))
+        self.class_name_of_id(self.parent_owner?)
     }
 
     pub(crate) fn caller_class(&self) -> Option<&str> {
-        let owner = self.active_owner?;
-        self.class_ids.iter().find_map(|(name, id)| (*id == owner).then_some(name.as_str()))
+        self.class_name_of_id(self.active_owner?)
     }
 
     /// The heap class id assigned to a loaded class, if any.
@@ -2690,13 +1692,19 @@ impl ModClassLoader {
         if self.initialized.contains(class_name) {
             return Ok(());
         }
-        if let Some(failure) = self.enum_failures.get(class_name) {
+        if let Some(failure) = self.init_failures.get(class_name) {
             return Err(match failure {
                 ClassLoadError::JavaException { .. } => {
                     self.implicit_exception("java/lang/NoClassDefFoundError", rt)
                 }
                 other => other.clone(),
             });
+        }
+        let headroom = (self.total_exec_steps, self.exec_depth, self.native_invoke_depth);
+        if let Some(&(steps, depth, native)) = self.init_budget_failures.get(class_name)
+            && headroom.0 >= steps && headroom.1 >= depth && headroom.2 >= native
+        {
+            return Err(ClassLoadError::StepLimitExceeded);
         }
         if self.init_stack.iter().any(|name| name == class_name) {
             if from_super && !self.in_clinit_body.contains(class_name) {
@@ -2753,28 +1761,31 @@ impl ModClassLoader {
             self.init_stack.remove(pos);
         }
         if let Err(error) = &result {
-            if self.is_enum(class_name) {
-                self.enum_failures.insert(class_name.to_owned(), error.clone());
-                if let ClassLoadError::JavaException { class, object, .. } = error
-                    && !crate::mod_shims::class_name_is_assignable(self, class, "java/lang/Error")
-                {
-                    let wrapper = self.implicit_exception("java/lang/ExceptionInInitializerError", rt);
-                    if let ClassLoadError::JavaException { object: handle, .. } = &wrapper {
-                        // Root the cause in the wrapper while the exception unwinds.
-                        rt.heap.set_field(*handle, 0, JValue::Ref(*object))
-                            .map_err(|_| invalid("missing initializer cause slot"))?;
-                        if let Some(bound) = self.call_exact_shim(
-                            "java/lang/ExceptionInInitializerError",
-                            "<init>",
-                            "(Ljava/lang/Throwable;)V",
-                            &[JValue::Ref(*handle), JValue::Ref(*object)],
-                            rt,
-                        ) {
-                            bound?;
-                        }
+            if matches!(error, ClassLoadError::StepLimitExceeded) {
+                self.init_budget_failures.insert(class_name.to_owned(), headroom);
+            } else {
+                self.init_failures.insert(class_name.to_owned(), error.clone());
+            }
+            if self.is_enum(class_name)
+                && let ClassLoadError::JavaException { class, object, .. } = error
+                && !crate::mod_shims::class_name_is_assignable(self, class, "java/lang/Error")
+            {
+                let wrapper = self.implicit_exception("java/lang/ExceptionInInitializerError", rt);
+                if let ClassLoadError::JavaException { object: handle, .. } = &wrapper {
+                    // Root the cause in the wrapper while the exception unwinds.
+                    rt.heap.set_field(*handle, 0, JValue::Ref(*object))
+                        .map_err(|_| invalid("missing initializer cause slot"))?;
+                    if let Some(bound) = self.call_exact_shim(
+                        "java/lang/ExceptionInInitializerError",
+                        "<init>",
+                        "(Ljava/lang/Throwable;)V",
+                        &[JValue::Ref(*handle), JValue::Ref(*object)],
+                        rt,
+                    ) {
+                        bound?;
                     }
-                    return Err(wrapper);
                 }
+                return Err(wrapper);
             }
         } else {
             self.initialized.insert(class_name.to_owned());
@@ -3634,10 +2645,8 @@ impl ModClassLoader {
     }
 
     fn has_shim_symbol(&self, owner: &str, name: &str) -> bool {
-        self.shims
-            .keys()
-            .chain(self.context_shims.keys())
-            .any(|(shim_owner, shim_name, _)| shim_owner == owner && shim_name == name)
+        shim_overloads(&self.shims, owner, name).next().is_some()
+            || shim_overloads(&self.context_shims, owner, name).next().is_some()
     }
 
     fn has_exact_shim(&self, owner: &str, name: &str, descriptor: &str) -> bool {
@@ -3666,7 +2675,7 @@ impl ModClassLoader {
     }
 
     fn platform_shim_owner(
-        &self,
+        &mut self,
         owner: &str,
         concrete: &str,
         defining: Option<&str>,
@@ -3674,11 +2683,24 @@ impl ModClassLoader {
         name: &str,
         descriptor: &str,
     ) -> Option<String> {
+        // JVMS §5.4.6: selection starts at the receiver's class. When a real
+        // bytecode object's own class chain declares the method below the
+        // candidate, that override is selected and a supertype shim must not
+        // preempt it (e.g. `Object.toString` on a `java/lang/Byte`).
+        let real_receiver = class_id.is_some_and(|id| id.0 >= FIRST_CUSTOM_CLASS_ID)
+            && !self.has_shim_init(concrete);
         for candidate in [Some(owner), Some(concrete), defining]
             .into_iter()
             .flatten()
         {
             if !self.accepts_receiver(candidate, name, class_id) {
+                continue;
+            }
+            if real_receiver
+                && let Some(defining) = defining
+                && defining != candidate
+                && self.is_assignable_from(candidate, defining)
+            {
                 continue;
             }
             // Only route `java/util/{Iterator,Map,Set}` interface shims to
@@ -3760,7 +2782,13 @@ impl ModClassLoader {
             .wrapping_add(1)
             .max(FIRST_CUSTOM_CLASS_ID);
         self.class_ids.insert(name.to_owned(), id);
+        self.class_names.insert(id, name.to_owned());
         id
+    }
+
+    /// The loaded class name behind a heap class id.
+    pub(crate) fn class_name_of_id(&self, id: ClassId) -> Option<&str> {
+        self.class_names.get(&id).map(String::as_str)
     }
 
     /// Loaded ancestor chain, root first, stopping at missing or
@@ -4073,232 +3101,7 @@ impl ModClassLoader {
             CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
             CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
             CLASS_LEVEL => &["net/minecraft/world/level/Level"],
-            SHIM_CLASS_OPTIONAL => &["java/util/Optional"],
-            SHIM_CLASS_ITERATOR => &["java/util/ListIterator", "java/util/Iterator"],
-            SHIM_CLASS_RESOURCE_LOCATION => &["net/minecraft/resources/ResourceLocation"],
-            SHIM_CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
-            SHIM_CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
-            SHIM_CLASS_COMPOUND_TAG => &["net/minecraft/nbt/CompoundTag"],
-            SHIM_CLASS_INTEGER => &["java/lang/Integer", "java/lang/Number"],
-            SHIM_CLASS_LONG => &["java/lang/Long", "java/lang/Number"],
-            SHIM_CLASS_BOOLEAN => &["java/lang/Boolean"],
-            SHIM_CLASS_LAMBDA => &["java/lang/Object"],
-            SHIM_CLASS_CLASS => &["java/lang/Class"],
-            SHIM_CLASS_DIRECTION => &["net/minecraft/core/Direction"],
-            SHIM_CLASS_COMPONENT => &[
-                "net/minecraft/network/chat/Component",
-                "net/minecraft/network/chat/MutableComponent",
-            ],
-            SHIM_CLASS_OBJECT_ARRAY => &["java/lang/Object"],
-            SHIM_CLASS_ILLEGAL_ARGUMENT => &[
-                "java/lang/IllegalArgumentException",
-                "java/lang/RuntimeException",
-                "java/lang/Exception",
-            ],
-            SHIM_CLASS_ILLEGAL_STATE => &[
-                "java/lang/IllegalStateException",
-                "java/lang/RuntimeException",
-                "java/lang/Exception",
-            ],
-            SHIM_CLASS_RUNTIME => &["java/lang/RuntimeException", "java/lang/Exception"],
-            SHIM_CLASS_NULL_POINTER => &[
-                "java/lang/NullPointerException",
-                "java/lang/RuntimeException",
-                "java/lang/Exception",
-            ],
-            SHIM_CLASS_HASH_SET => &["java/util/HashSet", "java/util/Set", "java/util/EnumSet"],
-            SHIM_CLASS_STREAM => &["java/util/stream/Stream"],
-            SHIM_CLASS_COLLECTOR => &["java/util/stream/Collector"],
-            SHIM_CLASS_NONNULL_LIST => &[
-                "net/minecraft/core/NonNullList",
-                "java/util/List",
-                "java/util/Collection",
-            ],
-            SHIM_CLASS_DEFERRED_REGISTER => &["net/neoforged/neoforge/registries/DeferredRegister"],
-            SHIM_CLASS_DEFERRED_HOLDER => &[
-                "net/neoforged/neoforge/registries/DeferredHolder",
-                "java/util/function/Supplier",
-            ],
-            SHIM_CLASS_BYTE_BUF => &[
-                "net/minecraft/network/FriendlyByteBuf",
-                "net/minecraft/network/RegistryFriendlyByteBuf",
-            ],
-            SHIM_CLASS_CHARACTER => &["java/lang/Character"],
-            SHIM_CLASS_RESOURCE_KEY => &["net/minecraft/resources/ResourceKey"],
-            SHIM_CLASS_REGISTRY => &[
-                "net/minecraft/core/Registry",
-                "net/minecraft/core/DefaultedRegistry",
-            ],
-            SHIM_CLASS_INVENTORY_HANDLER => &[
-                "net/neoforged/neoforge/items/IItemHandler",
-                "net/neoforged/neoforge/items/IItemHandlerModifiable",
-                "net/neoforged/neoforge/items/ItemStackHandler",
-            ],
-            SHIM_CLASS_ITEM => &["net/minecraft/world/item/Item", "net/minecraft/world/level/ItemLike"],
-            SHIM_CLASS_BLOCK => &["net/minecraft/world/level/block/Block", "net/minecraft/world/level/ItemLike"],
-            SHIM_CLASS_BLOCK_STATE => &["net/minecraft/world/level/block/state/BlockState"],
-            SHIM_CLASS_BLOCK_ENTITY => &["net/minecraft/world/level/block/entity/BlockEntity"],
-            SHIM_CLASS_CHAT_FORMATTING => &["net/minecraft/ChatFormatting"],
-            SHIM_CLASS_PROPERTY => &["net/minecraft/world/level/block/state/properties/Property"],
-            SHIM_CLASS_BOOLEAN_PROPERTY => &[
-                "net/minecraft/world/level/block/state/properties/BooleanProperty",
-                "net/minecraft/world/level/block/state/properties/Property",
-            ],
-            SHIM_CLASS_INTEGER_PROPERTY => &[
-                "net/minecraft/world/level/block/state/properties/IntegerProperty",
-                "net/minecraft/world/level/block/state/properties/Property",
-            ],
-            SHIM_CLASS_ENUM_PROPERTY => &[
-                "net/minecraft/world/level/block/state/properties/EnumProperty",
-                "net/minecraft/world/level/block/state/properties/Property",
-            ],
-            SHIM_CLASS_DIRECTION_PROPERTY => &[
-                "net/minecraft/world/level/block/state/properties/DirectionProperty",
-                "net/minecraft/world/level/block/state/properties/EnumProperty",
-                "net/minecraft/world/level/block/state/properties/Property",
-            ],
-            SHIM_CLASS_INT_STREAM => &["java/util/stream/IntStream"],
-            SHIM_CLASS_DATA_COMPONENT => &["net/minecraft/core/component/DataComponentType"],
-            SHIM_CLASS_VOXEL_SHAPE => &["net/minecraft/world/phys/shapes/VoxelShape"],
-            SHIM_CLASS_TAG_KEY => &["net/minecraft/tags/TagKey"],
-            SHIM_CLASS_CONSTRUCTOR => &["java/lang/reflect/Constructor", "java/lang/reflect/Executable",
-                "java/lang/reflect/AccessibleObject", "java/lang/reflect/Member", "java/lang/reflect/AnnotatedElement"],
-            SHIM_CLASS_CREATIVE_TAB => &[
-                "net/minecraft/world/item/CreativeModeTab",
-                "net/minecraft/world/item/CreativeModeTab$Builder",
-            ],
-            SHIM_CLASS_MODEL_LOCATION => &["net/minecraft/client/resources/model/ModelResourceLocation"],
-            SHIM_CLASS_EVENT_BUS => &["net/neoforged/bus/api/IEventBus"],
-            SHIM_CLASS_MOD_LIST => &["net/neoforged/fml/ModList"],
-            SHIM_CLASS_MENU_TYPE => &["net/minecraft/world/inventory/MenuType"],
-            SHIM_CLASS_BLOCK_ENTITY_TYPE => &["net/minecraft/world/level/block/entity/BlockEntityType"],
-            SHIM_CLASS_BLOCK_PLACE_CONTEXT => &[
-                "net/minecraft/world/item/context/BlockPlaceContext",
-                "net/minecraft/world/item/context/UseOnContext",
-            ],
-            SHIM_CLASS_SYSTEM_OUTPUT => &["java/io/PrintStream"],
-            SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
-            SHIM_CLASS_SLF4J_LOGGER => &["org/slf4j/Logger"],
-            SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
-            SHIM_CLASS_BYTE_TAG => &["net/minecraft/nbt/ByteTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_SHORT_TAG => &["net/minecraft/nbt/ShortTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_INT_TAG => &["net/minecraft/nbt/IntTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_LONG_TAG => &["net/minecraft/nbt/LongTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_FLOAT_TAG => &["net/minecraft/nbt/FloatTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_DOUBLE_TAG => &["net/minecraft/nbt/DoubleTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_STRING_TAG => &["net/minecraft/nbt/StringTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_BYTE_ARRAY_TAG => &["net/minecraft/nbt/ByteArrayTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_INT_ARRAY_TAG => &["net/minecraft/nbt/IntArrayTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_LONG_ARRAY_TAG => &["net/minecraft/nbt/LongArrayTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_TAG => &["net/minecraft/nbt/Tag"],
-            SHIM_CLASS_FLUID_STACK => &["net/neoforged/neoforge/fluids/FluidStack"],
-            SHIM_CLASS_FLUID_HANDLER => &[
-                "net/neoforged/neoforge/fluids/capability/IFluidHandler",
-                "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
-            ],
-            SHIM_CLASS_FLUID_TANK => &[
-                "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
-                "net/neoforged/neoforge/fluids/capability/IFluidHandler",
-            ],
-            SHIM_CLASS_ENERGY_STORAGE => &[
-                "net/neoforged/neoforge/energy/IEnergyStorage",
-                "net/neoforged/neoforge/energy/EnergyStorage",
-            ],
-            SHIM_CLASS_CONTAINER => &["net/minecraft/world/Container"],
-            SHIM_CLASS_SIMPLE_CONTAINER => &[
-                "net/minecraft/world/SimpleContainer",
-                "net/minecraft/world/Container",
-            ],
-            SHIM_CLASS_SLOT => &["net/minecraft/world/inventory/Slot"],
-            SHIM_CLASS_MENU => &["net/minecraft/world/inventory/AbstractContainerMenu"],
-            SHIM_CLASS_MAP_ENTRY => &["java/util/Map$Entry"],
-            SHIM_CLASS_UUID => &["java/util/UUID"],
-            SHIM_CLASS_VEC3 => &["net/minecraft/world/phys/Vec3"],
-            SHIM_CLASS_AABB => &["net/minecraft/world/phys/AABB"],
-            SHIM_CLASS_VEC2 => &["net/minecraft/world/phys/Vec2"],
-            SHIM_CLASS_CODEC => &["com/mojang/serialization/Codec"],
-            SHIM_CLASS_MAP_CODEC => &["com/mojang/serialization/MapCodec"],
-            SHIM_CLASS_STREAM_CODEC => &["net/minecraft/network/codec/StreamCodec"],
-            SHIM_CLASS_DATA_RESULT => &["com/mojang/serialization/DataResult"],
-            SHIM_CLASS_PAIR => &["com/mojang/datafixers/util/Pair"],
-            SHIM_CLASS_VECTOR3F => &["org/joml/Vector3f"],
-            SHIM_CLASS_VECTOR3D => &["org/joml/Vector3d"],
-            SHIM_CLASS_QUATERNIONF => &["org/joml/Quaternionf"],
-            SHIM_CLASS_MATRIX4F => &["org/joml/Matrix4f", "org/joml/Matrix4fStack"],
-            SHIM_CLASS_POSE_STACK => &["com/mojang/blaze3d/vertex/PoseStack"],
-            SHIM_CLASS_VERTEX_CONSUMER => &[
-                "com/mojang/blaze3d/vertex/VertexConsumer",
-                "com/mojang/blaze3d/vertex/BufferBuilder",
-            ],
-            SHIM_CLASS_EDIT_BOX => &["net/minecraft/client/gui/components/EditBox"],
-            SHIM_CLASS_GUI_GRAPHICS => &["net/minecraft/client/gui/GuiGraphics"],
-            SHIM_CLASS_FILE => &["java/io/File"],
-            SHIM_CLASS_PATH => &["java/nio/file/Path"],
-            SHIM_CLASS_MOD_CONTAINER => &[
-                "net/neoforged/fml/javafmlmod/FMLModContainer",
-                "net/neoforged/fml/ModContainer",
-            ],
-            SHIM_CLASS_THREAD => &["java/lang/Thread"],
-            SHIM_CLASS_FILE_SYSTEM => &["java/nio/file/FileSystem"],
-            SHIM_CLASS_DIST => &["net/neoforged/api/distmarker/Dist", "java/lang/Enum"],
-            SHIM_CLASS_METHOD => &["java/lang/reflect/Method", "java/lang/reflect/AccessibleObject"],
-            SHIM_CLASS_SERVICE_PROVIDER => &["java/util/ServiceLoader$Provider", "java/util/function/Supplier"],
-            SHIM_CLASS_SERVICE_LOADER => &["java/util/ServiceLoader", "java/lang/Iterable"],
-            SHIM_CLASS_DATA_COMPONENT_BUILDER => &["net/minecraft/core/component/DataComponentType$Builder"],
-            SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE => &["net/minecraft/core/component/DataComponentType$Builder$SimpleType", "net/minecraft/core/component/DataComponentType"],
-            SHIM_CLASS_REGISTRY_STUB => &["net/minecraft/core/RegistrySetBuilder$RegistryStub"],
-            SHIM_CLASS_CONFIG_TYPE => &["net/neoforged/fml/config/ModConfig$Type", "java/lang/Enum"],
-            SHIM_CLASS_FIELD => &["java/lang/reflect/Field", "java/lang/reflect/AccessibleObject", "java/lang/reflect/Member", "java/lang/reflect/AnnotatedElement"],
-            SHIM_CLASS_DIRECTORY_PROVIDER => &["java/nio/file/spi/FileSystemProvider"],
-            SHIM_CLASS_DIRECTORY_ATTRIBUTES => &["java/nio/file/attribute/BasicFileAttributes"],
-            SHIM_CLASS_JAVA_LOGGER => &["java/util/logging/Logger"],
-            SHIM_CLASS_LOG_LEVEL => &["java/util/logging/Level", "java/io/Serializable"],
-            SHIM_CLASS_MOD_INFO => &["net/neoforged/fml/loading/moddiscovery/ModInfo", "net/neoforged/neoforgespi/language/IModInfo"],
-            SHIM_CLASS_ARTIFACT_VERSION => &["org/apache/maven/artifact/versioning/DefaultArtifactVersion", "org/apache/maven/artifact/versioning/ArtifactVersion"],
-            SHIM_CLASS_ENUMERATION => &["java/util/Enumeration"],
-            SHIM_CLASS_RESOURCE_URL => &["java/net/URL"],
-            SHIM_CLASS_CLASS_LOADER => &["java/lang/ClassLoader"],
-            SHIM_CLASS_CONSTANT_POOL => &["jdk/internal/reflect/ConstantPool"],
-            SHIM_CLASS_MOD_CONTEXT => &["net/neoforged/fml/ModLoadingContext"],
-            SHIM_CLASS_FIELD_HANDLE => &["java/lang/invoke/VarHandle"],
-            SHIM_CLASS_SOUND_EVENT => &["net/minecraft/sounds/SoundEvent"],
-            SHIM_CLASS_LOG_MARKER => &["org/slf4j/Marker"],
-            SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
-            SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
-            SHIM_CLASS_RECIPE_BUILDER => &[
-                "net/minecraft/data/recipes/ShapedRecipeBuilder",
-                "net/minecraft/data/recipes/ShapelessRecipeBuilder",
-            ],
-            SHIM_CLASS_SYNCED_DATA => &["net/minecraft/network/syncher/SynchedEntityData"],
-            SHIM_CLASS_DYNAMIC_OPS => &["com/mojang/serialization/DynamicOps"],
-            SHIM_CLASS_IMMUTABLE_MAP => &[
-                "com/google/common/collect/ImmutableMap",
-                "com/google/common/collect/BiMap",
-                "java/util/Map",
-            ],
-            SHIM_CLASS_IMMUTABLE_LIST => &[
-                "com/google/common/collect/ImmutableList",
-                "com/google/common/collect/ImmutableCollection",
-            ],
-            SHIM_CLASS_IMMUTABLE_SET => &[
-                "com/google/common/collect/ImmutableSet",
-                "com/google/common/collect/ImmutableCollection",
-            ],
-            SHIM_CLASS_MULTIMAP => &[
-                "com/google/common/collect/Multimap",
-                "com/google/common/collect/ListMultimap",
-            ],
-            SHIM_CLASS_MOD_CONFIG_SPEC => &[
-                "net/neoforged/neoforge/common/ModConfigSpec",
-                "net/neoforged/neoforge/common/ModConfigSpec$IntValue",
-            ],
-            SHIM_CLASS_EVENT => &["net/neoforged/bus/api/Event"],
-            SHIM_CLASS_FLUID_STATE => &["net/minecraft/world/level/material/FluidState"],
-            SHIM_CLASS_FLUID => &["net/minecraft/world/level/material/Fluid", "net/minecraft/world/level/material/FlowingFluid"],
-            SHIM_CLASS_HOLDER => &["net/minecraft/core/Holder", "net/minecraft/core/Holder$Reference"],
-            SHIM_CLASS_RANDOM_SOURCE => &["net/minecraft/util/RandomSource"],
-            SHIM_CLASS_PLAYER => &["net/minecraft/world/entity/player/Player", "net/minecraft/world/entity/LivingEntity"],
-            _ => &[],
+            _ => shim_class_supertypes(class_id),
         }
     }
 
@@ -4311,8 +3114,8 @@ impl ModClassLoader {
             .heap
             .class_id_of(handle)
             .ok_or_else(|| invalid(format!("invalid object handle {}", handle.0)))?;
-        if let Some((name, _id)) = self.class_ids.iter().find(|(_name, id)| **id == class_id) {
-            return Ok(name.clone());
+        if let Some(name) = self.class_name_of_id(class_id) {
+            return Ok(name.to_owned());
         }
         if let Some(name) = Self::shim_class_names(class_id).first() {
             return Ok((*name).to_owned());
@@ -4352,8 +3155,8 @@ impl ModClassLoader {
         // provide other overloads. In particular (IF)V must never enter
         // the map copy constructor with an integer in place of a reference.
         if name == "<init>"
-            && self.context_shims.keys().any(|(o, n, _)| o == owner && n == name)
-            && self.shims.keys().any(|(o, n, _)| o == owner && n == name)
+            && shim_overloads(&self.context_shims, owner, name).next().is_some()
+            && shim_overloads(&self.shims, owner, name).next().is_some()
         {
             return None;
         }
@@ -5119,1761 +3922,4 @@ impl ModClassLoader {
         }
     }
 
-    fn exception_name_of(&self, value: JValue, rt: &McRuntime) -> String {
-        let JValue::Ref(handle) = value else {
-            return "java/lang/RuntimeException".to_owned();
-        };
-        if handle.is_null() {
-            return "java/lang/NullPointerException".to_owned();
-        }
-        if let Ok(name) = self.concrete_class_of(handle, rt) {
-            return name;
-        }
-        match rt.heap.class_id_of(handle) {
-            Some(SHIM_CLASS_ILLEGAL_ARGUMENT) => "java/lang/IllegalArgumentException".to_owned(),
-            Some(SHIM_CLASS_ILLEGAL_STATE) => "java/lang/IllegalStateException".to_owned(),
-            Some(SHIM_CLASS_NULL_POINTER) => "java/lang/NullPointerException".to_owned(),
-            Some(SHIM_CLASS_RUNTIME) => "java/lang/RuntimeException".to_owned(),
-            _ => "java/lang/RuntimeException".to_owned(),
-        }
-    }
-
-    fn exception_matches(
-        &self,
-        thrown: JValue,
-        catch_type: Option<&str>,
-        rt: &McRuntime,
-    ) -> bool {
-        let Some(catch) = catch_type else {
-            return true;
-        };
-        if matches!(catch, "java/lang/Throwable" | "java/lang/Object") {
-            return true;
-        }
-        crate::mod_shims::class_name_is_assignable(self, &self.exception_name_of(thrown, rt), catch)
-    }
-
-    fn describe_exception(&self, thrown: JValue, rt: &McRuntime) -> String {
-        let name = self.exception_name_of(thrown, rt);
-        if let JValue::Ref(handle) = thrown
-            && let Ok(field) = rt.heap.get_field(handle, 0)
-            && let Some(text_handle) = field.as_ref()
-            && let Ok(text) = rt.heap.java_string(text_handle)
-        {
-            return format!("{name}: {text}");
-        }
-        name
-    }
-
-    pub(crate) fn thrown(&self, object: ObjHandle, rt: &McRuntime) -> ClassLoadError {
-        let value = JValue::Ref(object);
-        ClassLoadError::JavaException {
-            object,
-            class: self.exception_name_of(value, rt),
-            description: self.describe_exception(value, rt),
-        }
-    }
-
-    pub(crate) fn implicit_exception(&mut self, class: &str, rt: &mut McRuntime) -> ClassLoadError {
-        let object = rt.heap.alloc_instance(self.ensure_class_id(class), 1);
-        self.thrown(object, rt)
-    }
-
-    // Use the *throwing instruction's* PC, including the caller's invoke
-    // instruction. The first matching handler receives only the throwable.
-    fn catch_at(
-        &self,
-        error: ClassLoadError,
-        method: &MethodCode,
-        opcode_pc: usize,
-        stack: &mut Vec<JValue>,
-        rt: &McRuntime,
-    ) -> Result<usize, ClassLoadError> {
-        let ClassLoadError::JavaException { object, .. } = &error else {
-            return Err(error);
-        };
-        let thrown = JValue::Ref(*object);
-        let Some(handler) = method.exception_table.iter().find(|h| {
-            usize::from(h.start_pc) <= opcode_pc
-                && opcode_pc < usize::from(h.end_pc)
-                && self.exception_matches(thrown, h.catch_type.as_deref(), rt)
-        }) else {
-            return Err(error);
-        };
-        let target = usize::from(handler.handler_pc);
-        if target >= method.code.len() {
-            return Err(invalid(format!("exception handler {target} out of range")));
-        }
-        stack.clear();
-        stack.push(thrown);
-        Ok(target)
-    }
-
-    fn clone_array_value(
-        &mut self,
-        rt: &mut McRuntime,
-        handle: ObjHandle,
-    ) -> Result<ObjHandle, ClassLoadError> {
-        if let Some(class_id) = rt.heap.class_id_of(handle)
-            && is_heap_array_class(class_id)
-            && let Ok(crate::heap::HeapObject::Instance { fields, .. }) =
-                rt.heap.object(handle)
-        {
-            let fields = fields.clone();
-            let new_handle = rt.heap.alloc_instance(class_id, fields.len());
-            for (index, value) in fields.into_iter().enumerate() {
-                let _ = rt.heap.set_field(new_handle, index, value);
-            }
-            return Ok(new_handle);
-        }
-        if let Ok(len) = rt.heap.int_array_len(handle) {
-            let new_handle = rt.heap.alloc_int_array(len);
-            for index in 0..len {
-                if let Ok(value) = rt.heap.int_array_get(handle, index) {
-                    let _ = rt.heap.int_array_set(new_handle, index, value);
-                }
-            }
-            return Ok(new_handle);
-        }
-        Err(invalid(format!("clone on non-array handle {}", handle.0)))
-    }
-
-    fn alloc_multianewarray(
-        &mut self,
-        rt: &mut McRuntime,
-        dims: &[i32],
-    ) -> Result<ObjHandle, ClassLoadError> {
-        if dims.is_empty() {
-            return Err(invalid("multianewarray with zero dimensions"));
-        }
-        if dims[0] < 0 {
-            return Err(invalid(format!(
-                "multianewarray negative dimension {}",
-                dims[0]
-            )));
-        }
-        let handle = self.alloc_array(rt, dims[0] as usize, JValue::Null);
-        if dims.len() > 1 {
-            for index in 0..dims[0] as usize {
-                let child = self.alloc_multianewarray(rt, &dims[1..])?;
-                self.array_set(rt, handle, index, JValue::Ref(child))?;
-            }
-        }
-        Ok(handle)
-    }
-
-    /// Executes one method frame on the operand-stack interpreter with a
-    /// strict recursion depth guard so runaway Java recursion fails closed
-    /// with `StepLimitExceeded` instead of overflowing the OS stack.
-    fn execute_method(
-        &mut self,
-        defining_class: &str,
-        method: &MethodCode,
-        args_in: &[JValue],
-        rt: &mut McRuntime,
-    ) -> Result<Option<JValue>, ClassLoadError> {
-        const MAX_EXEC_DEPTH: u32 = 96;
-        const MAX_TOTAL_EXEC_STEPS: u64 = 5_000_000;
-        if self.exec_depth == 0 {
-            self.total_exec_steps = 0;
-        }
-        self.total_exec_steps = self.total_exec_steps.saturating_add(1);
-        if self.exec_depth >= MAX_EXEC_DEPTH || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS {
-            if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
-                eprintln!("method limit depth={} total={} at {defining_class}.{}{}", self.exec_depth, self.total_exec_steps, method.name, method.descriptor);
-            }
-            return Err(ClassLoadError::StepLimitExceeded);
-        }
-        self.exec_depth += 1;
-        let previous = self.active_owner;
-        let parent = std::mem::replace(&mut self.parent_owner, previous);
-        self.active_owner = self.class_id_of(defining_class);
-        let result = self.execute_method_inner(defining_class, method, args_in, rt);
-        self.active_owner = previous;
-        self.parent_owner = parent;
-        self.exec_depth -= 1;
-        if matches!(result, Err(ClassLoadError::StepLimitExceeded))
-            && std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some()
-        {
-            eprintln!("unwinding {} {defining_class}.{}{}", self.exec_depth, method.name, method.descriptor);
-        }
-        if let Err(message) = &result
-            && let Ok(filter) = std::env::var("MCHYPER_TRACE_BRIDGE")
-            && message.to_string().contains(&filter)
-        {
-            eprintln!("bridge: {defining_class}.{}{}: {message}", method.name, method.descriptor);
-        }
-        result
-    }
-
-    fn execute_method_inner(
-        &mut self,
-        defining_class: &str,
-        method: &MethodCode,
-        args_in: &[JValue],
-        rt: &mut McRuntime,
-    ) -> Result<Option<JValue>, ClassLoadError> {
-        if method.code.is_empty() {
-            if defining_class == "java/lang/Object"
-                && method.name == "clone"
-                && method.descriptor == "()Ljava/lang/Object;"
-                && let Some(JValue::Ref(handle)) = args_in.first().copied()
-            {
-                if rt.heap.class_id_of(handle).is_some_and(is_heap_array_class) {
-                    let cloned = self.clone_array_value(rt, handle)?;
-                    return Ok(Some(JValue::Ref(cloned)));
-                }
-                if let Ok(crate::heap::HeapObject::Instance { class_id, fields }) =
-                    rt.heap.object(handle)
-                {
-                    let class_id = *class_id;
-                    let fields_copy = fields.clone();
-                    let cloned = rt.heap.alloc_instance(class_id, fields_copy.len());
-                    for (slot, val) in fields_copy.into_iter().enumerate() {
-                        let _ = rt.heap.set_field(cloned, slot, val);
-                    }
-                    return Ok(Some(JValue::Ref(cloned)));
-                }
-            }
-            if let Some(result) =
-                self.call_shim(defining_class, &method.name, &method.descriptor, args_in, rt)
-            {
-                return result;
-            }
-            return Err(ClassLoadError::MethodNotFound(format!(
-                "{defining_class}.{}{}",
-                method.name, method.descriptor
-            )));
-        }
-        // Native-first for BOTH static and instance methods.
-        // Preferred zero-aliasing path: `prepare_method` clones an
-        // `Arc<CompiledNativeFn>` and drops `&mut self.native_executor`
-        // BEFORE native machine code executes, so re-entrant
-        // `invoke_method` trampolines never alias `&mut NativeMethodExecutor`
-        // under LLVM LTO (`noalias`).
-        let raw_bytes = self
-            .classes
-            .get(defining_class)
-            .and_then(|class| class.raw_bytes.clone());
-        if let Some(raw_bytes) = raw_bytes {
-            let uses_prepared = self
-                .native_executor
-                .as_ref()
-                .is_some_and(|exec| exec.supports_prepared());
-            if uses_prepared {
-                let prepared = self.native_executor.as_deref_mut().and_then(|exec| {
-                    exec.prepare_method(
-                        defining_class,
-                        &raw_bytes,
-                        &method.name,
-                        &method.descriptor,
-                        true,
-                    )
-                });
-                if let Some(call) = prepared {
-                    let loader_ptr: *mut ModClassLoader = self;
-                    let runtime_ptr: *mut McRuntime = rt;
-                    let mut field_ctx = LiveFieldCtx::new(loader_ptr, runtime_ptr, defining_class);
-                    let result = call(
-                        args_in,
-                        Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
-                    );
-                    let recorded_error = field_ctx.error().cloned();
-                    drop(field_ctx);
-                    if let Some(err) = recorded_error {
-                        return Err(err);
-                    }
-                    return result;
-                }
-            } else {
-                let mut executor_opt = self.native_executor.take();
-                if executor_opt.is_some() {
-                    let loader_ptr: *mut ModClassLoader = self;
-                    let runtime_ptr: *mut McRuntime = rt;
-                    let mut field_ctx = LiveFieldCtx::with_executor_slot(
-                        loader_ptr,
-                        runtime_ptr,
-                        defining_class,
-                        std::ptr::from_mut(&mut executor_opt),
-                    );
-                    let result = executor_opt
-                        .as_deref_mut()
-                        .expect("checked above")
-                        .try_execute_method(
-                            defining_class,
-                            &raw_bytes,
-                            &method.name,
-                            &method.descriptor,
-                            args_in,
-                            Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
-                        );
-                    let recorded_error = field_ctx.error().cloned();
-                    drop(field_ctx);
-                    if executor_opt.is_some() {
-                        self.native_executor = executor_opt;
-                    }
-                    if let Some(err) = recorded_error {
-                        return Err(err);
-                    }
-                    if let Some(result) = result {
-                        return result;
-                    }
-                }
-            }
-        }
-        let (cp, bootstrap_methods): (Vec<CpEntry>, Vec<BootstrapMethod>) = self
-            .classes
-            .get(defining_class)
-            .map(|class| (class.const_pool.clone(), class.bootstrap_methods.clone()))
-            .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
-        let code = method.code.clone();
-        let frame_desc = method.descriptor.clone();
-        let frame_name = method.name.clone();
-        let mut locals = bind_locals(
-            &method.descriptor,
-            args_in,
-            usize::from(method.max_locals),
-            method.is_static,
-        )?;
-        let mut stack: Vec<JValue> = Vec::new();
-        let mut pc = 0_usize;
-        let mut steps: u64 = 0;
-        loop {
-            const MAX_TOTAL_EXEC_STEPS: u64 = 5_000_000;
-            self.total_exec_steps = self.total_exec_steps.saturating_add(1);
-            if steps >= STEP_LIMIT || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS {
-                if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
-                    let fields_dbg = locals
-                        .first()
-                        .and_then(|v| v.as_ref())
-                        .and_then(|h| rt.heap.object(h).ok())
-                        .map(|o| format!("{o:?}"))
-                        .unwrap_or_default();
-                    eprintln!("STEP_LIMIT in {defining_class}.{frame_name}{frame_desc} pc={pc} steps={steps} total_steps={} locals={locals:?} this={fields_dbg}", self.total_exec_steps);
-                }
-                return Err(ClassLoadError::StepLimitExceeded);
-            }
-            steps += 1;
-            let opcode_pc = pc;
-            let op = read_u8(&code, &mut pc)?;
-            match op {
-                0x00 => {}
-                0x01 => stack.push(JValue::Null),
-                0x02 => stack.push(JValue::I32(-1)),
-                0x03..=0x08 => stack.push(JValue::I32(i32::from(op - 0x03))),
-                0x09 => stack.push(JValue::I64(0)),
-                0x0A => stack.push(JValue::I64(1)),
-                0x0B..=0x0D => stack.push(JValue::F64(f64::from(op - 0x0B))),
-                0x0E..=0x0F => stack.push(JValue::F64(f64::from(op - 0x0E))),
-                0x10 => {
-                    let value = read_u8(&code, &mut pc)? as i8;
-                    stack.push(JValue::I32(i32::from(value)));
-                }
-                0x11 => {
-                    let value = read_i16(&code, &mut pc)?;
-                    stack.push(JValue::I32(i32::from(value)));
-                }
-                0x12 => {
-                    let index = read_u8(&code, &mut pc)?;
-                    stack.push(self.ldc_value(&cp, usize::from(index), rt)?);
-                }
-                0x13 => {
-                    let index = read_u16(&code, &mut pc)?;
-                    stack.push(self.ldc_value(&cp, usize::from(index), rt)?);
-                }
-                0x14 => {
-                    let index = read_u16(&code, &mut pc)?;
-                    match cp.get(usize::from(index)) {
-                        Some(CpEntry::Long(value)) => stack.push(JValue::I64(*value)),
-                        Some(CpEntry::Double(value)) => stack.push(JValue::F64(*value)),
-                        slot => {
-                            return Err(invalid(format!(
-                                "ldc2_w index {index} is not wide: {slot:?}"
-                            )));
-                        }
-                    }
-                }
-                0x15 | 0x16 | 0x17 | 0x19 => {
-                    let index = usize::from(read_u8(&code, &mut pc)?);
-                    stack.push(local_get(&locals, index));
-                }
-                0x18 => {
-                    let index = usize::from(read_u8(&code, &mut pc)?);
-                    stack.push(local_get(&locals, index));
-                }
-                0x1A..=0x2D => {
-                    let offset = op - 0x1A;
-                    let index = usize::from(offset % 4);
-                    stack.push(local_get(&locals, index));
-                }
-                0x2E..=0x35 => {
-                    let index = pop_i32(&mut stack)?;
-                    let array = pop(&mut stack)?;
-                    let handle = match array {
-                        JValue::Ref(handle) => handle,
-                        _ => return Err(invalid("array load on non-reference")),
-                    };
-                    if index < 0 {
-                        return Err(invalid(format!("array index {index} out of bounds")));
-                    }
-                    let value = self.array_get(rt, handle, index as usize)?;
-                    stack.push(match op {
-                        0x2F => match value {
-                            JValue::I32(v) => JValue::I64(i64::from(v)),
-                            JValue::F64(v) => JValue::I64(v as i64),
-                            other => other,
-                        },
-                        0x30 | 0x31 => match value {
-                            JValue::I32(v) => JValue::F64(f64::from(v)),
-                            JValue::I64(v) => JValue::F64(v as f64),
-                            other => other,
-                        },
-                        _ => value,
-                    });
-                }
-                0x36 | 0x37 | 0x38 | 0x3A => {
-                    let index = usize::from(read_u8(&code, &mut pc)?);
-                    let value = pop(&mut stack)?;
-                    local_set(&mut locals, index, value);
-                }
-                0x39 => {
-                    let index = usize::from(read_u8(&code, &mut pc)?);
-                    let value = pop(&mut stack)?;
-                    local_set(&mut locals, index, value);
-                }
-                0x3B..=0x4E => {
-                    let offset = op - 0x3B;
-                    let index = usize::from(offset % 4);
-                    let value = pop(&mut stack)?;
-                    local_set(&mut locals, index, value);
-                }
-                0x4F..=0x56 => {
-                    let value = pop(&mut stack)?;
-                    let index = pop_i32(&mut stack)?;
-                    let array = pop(&mut stack)?;
-                    let handle = match array {
-                        JValue::Ref(handle) => handle,
-                        _ => return Err(invalid("array store on non-reference")),
-                    };
-                    if index < 0 {
-                        return Err(invalid(format!("array index {index} out of bounds")));
-                    }
-                    self.array_set(rt, handle, index as usize, value)?;
-                }
-                0x57 => {
-                    pop(&mut stack)?;
-                }
-                0x58 => {
-                    let top = pop(&mut stack)?;
-                    if !matches!(top, JValue::I64(_) | JValue::F64(_)) {
-                        pop(&mut stack)?;
-                    }
-                }
-                0x59 => {
-                    let value = *stack.last().ok_or(ClassLoadError::StackUnderflow)?;
-                    stack.push(value);
-                }
-                0x5A => {
-                    let top = *stack.last().ok_or(ClassLoadError::StackUnderflow)?;
-                    let second = *stack
-                        .get(stack.len().wrapping_sub(2))
-                        .ok_or(ClassLoadError::StackUnderflow)?;
-                    stack.pop();
-                    stack.pop();
-                    stack.push(top);
-                    stack.push(second);
-                    stack.push(top);
-                }
-                0x5B => {
-                    if stack.len() < 3 {
-                        return Err(ClassLoadError::StackUnderflow);
-                    }
-                    let v3 = pop(&mut stack)?;
-                    let v2 = pop(&mut stack)?;
-                    let v1 = pop(&mut stack)?;
-                    stack.push(v3);
-                    stack.push(v1);
-                    stack.push(v2);
-                    stack.push(v3);
-                }
-                0x5C => {
-                    if stack.is_empty() {
-                        return Err(ClassLoadError::StackUnderflow);
-                    }
-                    let top = *stack.last().ok_or(ClassLoadError::StackUnderflow)?;
-                    if matches!(top, JValue::I64(_) | JValue::F64(_)) {
-                        stack.push(top);
-                    } else {
-                        let second = *stack
-                            .get(stack.len().wrapping_sub(2))
-                            .ok_or(ClassLoadError::StackUnderflow)?;
-                        stack.push(second);
-                        stack.push(top);
-                    }
-                }
-                0x5D => {
-                    let top = pop(&mut stack)?;
-                    match top {
-                        JValue::I64(_) => {
-                            let receiver = pop_dup_narrow(&mut stack)?;
-                            stack.extend([top, receiver, top]);
-                        }
-                        JValue::F64(_) => return Err(invalid("dup2_x1 needs the JVM width of a floating operand")),
-                        _ => {
-                            let second = pop_dup_narrow(&mut stack)?;
-                            let third = pop_dup_narrow(&mut stack)?;
-                            stack.extend([second, top, third, second, top]);
-                        }
-                    }
-                }
-                0x5F => {
-                    if stack.len() < 2 {
-                        return Err(ClassLoadError::StackUnderflow);
-                    }
-                    let top = stack.len() - 1;
-                    stack.swap(top, top - 1);
-                }
-                0x60..=0x73 => {
-                    if let Err(error) = self.exec_arith(op, &mut stack, rt) {
-                        pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
-                    }
-                }
-                0x74 => {
-                    let value = pop_i32(&mut stack)?;
-                    stack.push(JValue::I32(value.wrapping_neg()));
-                }
-                0x75 => {
-                    let value = pop_i64(&mut stack)?;
-                    stack.push(JValue::I64(value.wrapping_neg()));
-                }
-                0x76 | 0x77 => {
-                    self.exec_arith(op, &mut stack, rt)?;
-                }
-                0x78..=0x83 => {
-                    self.exec_bitwise(op, &mut stack)?;
-                }
-                0x85..=0x93 => {
-                    exec_conversion(op, &mut stack)?;
-                }
-                0x94..=0x98 => {
-                    exec_compare(op, &mut stack)?;
-                }
-                0x84 => {
-                    let index = usize::from(read_u8(&code, &mut pc)?);
-                    let delta = read_u8(&code, &mut pc)? as i8;
-                    let current = local_get(&locals, index).as_i32().unwrap_or(0);
-                    local_set(
-                        &mut locals,
-                        index,
-                        JValue::I32(current.wrapping_add(i32::from(delta))),
-                    );
-                }
-                0x99..=0xA4 => {
-                    let offset = read_branch(&code, &mut pc, opcode_pc)?;
-                    let taken = match op {
-                        0x99 => pop_i32(&mut stack)? == 0,
-                        0x9A => pop_i32(&mut stack)? != 0,
-                        0x9B => pop_i32(&mut stack)? < 0,
-                        0x9C => pop_i32(&mut stack)? >= 0,
-                        0x9D => pop_i32(&mut stack)? > 0,
-                        0x9E => pop_i32(&mut stack)? <= 0,
-                        _ => {
-                            let rhs = pop_i32(&mut stack)?;
-                            let lhs = pop_i32(&mut stack)?;
-                            match op {
-                                0x9F => lhs == rhs,
-                                0xA0 => lhs != rhs,
-                                0xA1 => lhs < rhs,
-                                0xA2 => lhs >= rhs,
-                                0xA3 => lhs > rhs,
-                                _ => lhs <= rhs,
-                            }
-                        }
-                    };
-                    if taken {
-                        pc = branch_target(&code, opcode_pc, offset)?;
-                    }
-                }
-                0xA5 | 0xA6 => {
-                    let offset = read_branch(&code, &mut pc, opcode_pc)?;
-                    let rhs = pop(&mut stack)?;
-                    let lhs = pop(&mut stack)?;
-                    let equal = values_equal(lhs, rhs);
-                    pc = if (op == 0xA5) == equal {
-                        branch_target(&code, opcode_pc, offset)?
-                    } else {
-                        pc
-                    };
-                }
-                0xA7 => {
-                    let offset = read_branch(&code, &mut pc, opcode_pc)?;
-                    pc = branch_target(&code, opcode_pc, offset)?;
-                }
-                0xAA => {
-                    let padding = (4 - ((opcode_pc + 1) % 4)) % 4;
-                    for _ in 0..padding {
-                        read_u8(&code, &mut pc)?;
-                    }
-                    let default = read_i32_code(&code, &mut pc)?;
-                    let low = read_i32_code(&code, &mut pc)?;
-                    let high = read_i32_code(&code, &mut pc)?;
-                    let key = pop_i32(&mut stack)?;
-                    let count = if high >= low {
-                        (high as i64 - low as i64 + 1) as usize
-                    } else {
-                        0
-                    };
-                    let mut chosen = default;
-                    for i in 0..count {
-                        let offset = read_i32_code(&code, &mut pc)?;
-                        if key >= low && key as i64 - low as i64 == i as i64 {
-                            chosen = offset;
-                        }
-                    }
-                    let target = opcode_pc as i32 + chosen;
-                    pc = branch_target(&code, opcode_pc, target as usize)?;
-                }
-                0xAB => {
-                    let padding = (4 - ((opcode_pc + 1) % 4)) % 4;
-                    for _ in 0..padding {
-                        read_u8(&code, &mut pc)?;
-                    }
-                    let default = read_i32_code(&code, &mut pc)?;
-                    let npairs = read_i32_code(&code, &mut pc)?;
-                    let key = pop_i32(&mut stack)?;
-                    let mut chosen = default;
-                    for _ in 0..npairs.max(0) {
-                        let match_key = read_i32_code(&code, &mut pc)?;
-                        let offset = read_i32_code(&code, &mut pc)?;
-                        if match_key == key {
-                            chosen = offset;
-                        }
-                    }
-                    let target = opcode_pc as i32 + chosen;
-                    pc = branch_target(&code, opcode_pc, target as usize)?;
-                }
-                0xC6 | 0xC7 => {
-                    let offset = read_branch(&code, &mut pc, opcode_pc)?;
-                    let value = pop(&mut stack)?;
-                    let is_null = matches!(value, JValue::Null)
-                        || matches!(value, JValue::Ref(handle) if handle.is_null());
-                    if is_null == (op == 0xC6) {
-                        pc = branch_target(&code, opcode_pc, offset)?;
-                    }
-                }
-                0xAC => return Ok(Some(JValue::I32(pop_i32(&mut stack)?))),
-                0xAD => return Ok(Some(JValue::I64(pop_i64(&mut stack)?))),
-                0xAE | 0xAF => return Ok(Some(JValue::F64(pop_f64(&mut stack)?))),
-                0xB0 => {
-                    let value = pop(&mut stack)?;
-                    return Ok(Some(value));
-                }
-                0xB1 => return Ok(None),
-                0xB2 | 0xB3 => {
-                    let index = read_u16(&code, &mut pc)?;
-                    let (ref_class, field_name, descriptor) = cp_member_ref(&cp, index)?;
-                    if self.enum_index.is_some() && descriptor == format!("L{ref_class};") {
-                        self.ensure_class_loaded(&ref_class);
-                    }
-                    let mut owner = self.static_owner(&ref_class, &field_name, &descriptor);
-                    if owner.is_none() {
-                        if op == 0xB2
-                            && let Some(value) = self.resolve_static_field_shim(
-                                &ref_class,
-                                &field_name,
-                                &descriptor,
-                                rt,
-                            )
-                        {
-                            stack.push(value);
-                            continue;
-                        }
-                        if op == 0xB3
-                            && self
-                                .static_field_shims
-                                .keys()
-                                .any(|(o, n, _)| o == &ref_class && n == &field_name)
-                        {
-                            let value = pop(&mut stack)?;
-                            self.resolved_static_fields.insert(
-                                (ref_class, field_name, descriptor),
-                                value,
-                            );
-                            continue;
-                        }
-                        if op == 0xB2 {
-                            // Inherited static field on an external superclass.
-                            let mut resolved = None;
-                            let mut current = Some(ref_class.clone());
-                            let mut visited: BTreeSet<String> = BTreeSet::new();
-                            while let Some(class_name) = current {
-                                if !visited.insert(class_name.clone()) {
-                                    break;
-                                }
-                                let Some(class) = self.classes.get(&class_name) else {
-                                    break;
-                                };
-                                let next = class.super_name.clone();
-                                if let Some(super_name) = next {
-                                    if !self.classes.contains_key(&super_name)
-                                        && let Some(value) = self.resolve_static_field_shim(
-                                            &super_name,
-                                            &field_name,
-                                            &descriptor,
-                                            rt,
-                                        )
-                                    {
-                                        resolved = Some(value);
-                                        break;
-                                    }
-                                    current = Some(super_name);
-                                } else {
-                                    break;
-                                }
-                            }
-                            if let Some(value) = resolved {
-                                stack.push(value);
-                                continue;
-                            }
-                        }
-                        // No shim matched: lazily pull the owner and its
-                        // superclass chain, then resolve the real field.
-                        let _ = self.ensure_class_loaded(&ref_class);
-                        owner = self.static_owner(&ref_class, &field_name, &descriptor);
-                    }
-                    let Some(owner) = owner else {
-                        return Err(ClassLoadError::FieldNotFound(format!(
-                            "{ref_class}.{field_name}:{descriptor}"
-                        )));
-                    };
-                    if self.platform_loaded.contains(&owner) {
-                        if op == 0xB2
-                            && let Some(value) = self.resolve_static_field_shim(
-                                &owner,
-                                &field_name,
-                                &descriptor,
-                                rt,
-                            )
-                        {
-                            stack.push(value);
-                            continue;
-                        }
-                        if op == 0xB3
-                            && self
-                                .static_field_shims
-                                .keys()
-                                .any(|(o, n, _)| o == &owner && n == &field_name)
-                        {
-                            let value = pop(&mut stack)?;
-                            self.resolved_static_fields.insert(
-                                (ref_class, field_name.clone(), descriptor),
-                                value,
-                            );
-                            self.statics.insert((owner, field_name), value);
-                            continue;
-                        }
-                    }
-                    // Initialize the declaring class once. A second attempt
-                    // can repeat writes and mask the original exception.
-                    if let Err(error) = self.ensure_for_access(&owner, Some(defining_class), rt) {
-                        pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
-                        continue;
-                    }
-                    if op == 0xB2 {
-                        let value = self
-                            .statics
-                            .get(&(owner.clone(), field_name.clone()))
-                            .copied()
-                            .unwrap_or_else(|| default_value(&descriptor));
-                        stack.push(value);
-                    } else {
-                        let value = pop(&mut stack)?;
-                        self.statics.insert((owner, field_name), value);
-                    }
-                }
-                0xB4 | 0xB5 => {
-                    let index = read_u16(&code, &mut pc)?;
-                    let (ref_class, field_name, descriptor) = cp_member_ref(&cp, index)?;
-                    let Some(slot) = self.field_slot(&ref_class, &field_name, &descriptor) else {
-                        if !self.classes.contains_key(&ref_class)
-                            || self.has_external_ancestor(&ref_class)
-                        {
-                            // Instance field on an external shim class, or
-                            // inherited from an external superclass whose
-                            // layout is unavailable: consume the receiver
-                            // (and store value) with descriptor defaults.
-                            let receiver = pop(&mut stack)?;
-                            if op == 0xB5 {
-                                let _value = pop(&mut stack)?;
-                            } else {
-                                let value = receiver.as_ref().and_then(|handle| self.shim_instance_field(
-                                    handle, &ref_class, &field_name, &descriptor,
-                                ));
-                                stack.push(value.unwrap_or_else(|| default_value(&descriptor)));
-                            }
-                            continue;
-                        }
-                        return Err(ClassLoadError::FieldNotFound(format!(
-                            "{ref_class}.{field_name}:{descriptor}"
-                        )));
-                    };
-                    if op == 0xB4 {
-                        let handle = pop_ref(&mut stack).map_err(|err| {
-                            invalid(format!("getfield {ref_class}.{field_name}: {err}"))
-                        })?;
-                        if ref_class == "java/lang/String"
-                            && let Some(val) =
-                                self.string_virtual_field(handle, &field_name, &descriptor, rt)
-                        {
-                            stack.push(val);
-                            continue;
-                        }
-                        let value = rt
-                            .heap
-                            .get_field(handle, slot)
-                            .map_err(|err| invalid(format!("getfield {ref_class}.{field_name} {err:?}")))?;
-                        stack.push(if value == JValue::Null {
-                            default_value(&descriptor)
-                        } else {
-                            value
-                        });
-                    } else {
-                        let value = pop(&mut stack)?;
-                        let handle = pop_ref(&mut stack).map_err(|err| {
-                            invalid(format!("putfield {ref_class}.{field_name}: {err}"))
-                        })?;
-                        rt.heap
-                            .set_field(handle, slot, value)
-                            .map_err(|err| {
-                                let concrete = self.concrete_class_of_maybe(JValue::Ref(handle), rt);
-                                invalid(format!("putfield {ref_class}.{field_name}:{descriptor} on {concrete:?}: {err:?}"))
-                            })?;
-                    }
-                }
-                0xB6..=0xB9 => {
-                    let index = read_u16(&code, &mut pc)?;
-                    if op == 0xB9 {
-                        read_u8(&code, &mut pc)?;
-                        read_u8(&code, &mut pc)?;
-                    }
-                    let (owner, name, descriptor) = cp_member_ref(&cp, index)?;
-                    let params = method_param_count(&descriptor)?;
-                    let is_static = op == 0xB8;
-                    let total = params + usize::from(!is_static);
-                    let mut popped: Vec<JValue> = Vec::with_capacity(total);
-                    for _ in 0..total {
-                        popped.push(pop(&mut stack)?);
-                    }
-                    popped.reverse();
-                    let (receiver, call_args) = if is_static {
-                        (None, popped)
-                    } else {
-                        let recv = popped.first().copied();
-                        (recv, popped[1..].to_vec())
-                    };
-                    let kind = match op {
-                        0xB6 => InvokeKind::Virtual,
-                        0xB7 => InvokeKind::Special,
-                        0xB8 => InvokeKind::Static,
-                        _ => InvokeKind::Interface,
-                    };
-                    let result = match self.dispatch_invoke(
-                        kind,
-                        &owner,
-                        &name,
-                        &descriptor,
-                        receiver,
-                        call_args,
-                        Some(defining_class),
-                        rt,
-                    ) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
-                            continue;
-                        }
-                    };
-                    if method_return_type(&descriptor)? != 'V' {
-                        match result {
-                            Some(value) => stack.push(value),
-                            None => {
-                                return Err(invalid(format!(
-                                    "{owner}.{name}{descriptor} returned no value"
-                                )));
-                            }
-                        }
-                    }
-                }
-                0xBA => {
-                    let index = read_u16(&code, &mut pc)?;
-                    read_u8(&code, &mut pc)?;
-                    read_u8(&code, &mut pc)?;
-                    let (bootstrap_idx, idy_name, idy_descriptor) = match cp
-                        .get(usize::from(index))
-                    {
-                        Some(CpEntry::InvokeDynamic {
-                            bootstrap,
-                            index: nat_index,
-                        }) => {
-                            let (name, descriptor) = cp_name_and_type(&cp, *nat_index)?;
-                            (*bootstrap, name, descriptor)
-                        }
-                        slot => {
-                            return Err(invalid(format!(
-                                "invokedynamic index {index} is not InvokeDynamic: {slot:?}"
-                            )));
-                        }
-                    };
-                    let params = method_param_count(&idy_descriptor)?;
-                    let mut idy_args: Vec<JValue> = Vec::with_capacity(params);
-                    for _ in 0..params {
-                        idy_args.push(pop(&mut stack)?);
-                    }
-                    idy_args.reverse();
-                    let bootstrap = bootstrap_methods.get(usize::from(bootstrap_idx));
-                    let is_concat = bootstrap
-                        .and_then(|entry| {
-                            match cp.get(usize::from(entry.method_handle_index)) {
-                                Some(CpEntry::MethodHandle { index, .. }) => {
-                                    cp_member_ref(&cp, *index).ok()
-                                }
-                                _ => None,
-                            }
-                        })
-                        .map(|(owner, name, _)| {
-                            owner == "java/lang/invoke/StringConcatFactory"
-                                && name == "makeConcatWithConstants"
-                        })
-                        .unwrap_or(false);
-                    let object_methods = bootstrap.and_then(|entry| {
-                        let (b_owner, b_name, _) = match cp
-                            .get(usize::from(entry.method_handle_index))
-                        {
-                            Some(CpEntry::MethodHandle { index, .. }) => {
-                                cp_member_ref(&cp, *index).ok()?
-                            }
-                            _ => return None,
-                        };
-                        if b_owner != "java/lang/runtime/ObjectMethods" || b_name != "bootstrap" {
-                            return None;
-                        }
-                        let mut record_class = String::new();
-                        let mut field_names = String::new();
-                        for arg in &entry.arguments {
-                            match cp.get(usize::from(*arg)) {
-                                Some(CpEntry::Class { name_index }) => {
-                                    record_class = cp_utf8(&cp, *name_index).ok()?;
-                                }
-                                Some(CpEntry::String { string_index }) => {
-                                    field_names = cp_utf8(&cp, *string_index).ok()?;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some((record_class, field_names))
-                    });
-                    let lambda_target = bootstrap.and_then(|entry| {
-                        let arg1 = entry.arguments.get(1).copied()?;
-                        let (kind, mh_index) = match cp.get(usize::from(arg1)) {
-                            Some(CpEntry::MethodHandle { kind, index }) => (*kind, *index),
-                            _ => return None,
-                        };
-                        let (t_owner, t_name, t_desc) = cp_member_ref(&cp, mh_index).ok()?;
-                        let (b_owner, b_name, _) = bootstrap
-                            .and_then(|e| {
-                                match cp.get(usize::from(e.method_handle_index)) {
-                                    Some(CpEntry::MethodHandle { index, .. }) => {
-                                        cp_member_ref(&cp, *index).ok()
-                                    }
-                                    _ => None,
-                                }
-                            })?;
-                        if b_owner == "java/lang/invoke/LambdaMetafactory"
-                            && (b_name == "metafactory" || b_name == "altMetafactory")
-                        {
-                            Some((t_owner, t_name, t_desc, kind))
-                        } else {
-                            None
-                        }
-                    });
-                    let type_switch = bootstrap.and_then(|entry| {
-                        let (b_owner, b_name, _) = match cp
-                            .get(usize::from(entry.method_handle_index))
-                        {
-                            Some(CpEntry::MethodHandle { index, .. }) => {
-                                cp_member_ref(&cp, *index).ok()?
-                            }
-                            _ => return None,
-                        };
-                        if b_owner == "java/lang/runtime/SwitchBootstraps" && b_name == "typeSwitch" {
-                            Some(entry.arguments.clone())
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(label_args) = type_switch {
-                        let value = idy_args.first().copied().unwrap_or(JValue::Null);
-                        let start = idy_args
-                            .get(1)
-                            .and_then(|v| v.as_i32())
-                            .unwrap_or(0)
-                            .max(0) as usize;
-                        let mut matched: i32 = -1;
-                        for (label_index, arg) in label_args.iter().enumerate().skip(start) {
-                            let Some(CpEntry::Class { name_index }) = cp.get(usize::from(*arg)) else {
-                                continue;
-                            };
-                            let Ok(target) = cp_utf8(&cp, *name_index) else {
-                                continue;
-                            };
-                            let is_match = value
-                                .as_ref()
-                                .is_some_and(|handle| self.is_instance_of_name(handle, &target, rt));
-                            if is_match {
-                                matched = label_index as i32;
-                                break;
-                            }
-                        }
-                        stack.push(JValue::I32(matched));
-                    } else if let Some((t_owner, t_name, t_desc, kind)) = lambda_target {
-                        let interface_name = idy_descriptor
-                            .rsplit_once(')')
-                            .and_then(|(_, ret)| {
-                                ret.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
-                            })
-                            .unwrap_or("")
-                            .to_owned();
-                        let sam_descriptor = bootstrap
-                            .and_then(|entry| entry.arguments.first().copied())
-                            .and_then(|arg_index| match cp.get(usize::from(arg_index)) {
-                                Some(CpEntry::MethodType { descriptor_index }) => {
-                                    cp_utf8(&cp, *descriptor_index).ok()
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_default();
-                        let handle = self.capture_lambda(
-                            CapturedLambda {
-                                owner: t_owner,
-                                name: t_name,
-                                descriptor: t_desc,
-                                sam_name: idy_name.clone(),
-                                sam_descriptor,
-                                interface_name,
-                                ref_kind: kind,
-                                captured: idy_args.clone(),
-                            },
-                            rt,
-                        );
-                        stack.push(JValue::Ref(handle));
-                    } else if is_concat {
-                        let recipe = bootstrap
-                            .and_then(|entry| entry.arguments.first().copied())
-                            .and_then(|arg_index| match cp.get(usize::from(arg_index)) {
-                                Some(CpEntry::String { string_index }) => {
-                                    cp_utf8(&cp, *string_index).ok()
-                                }
-                                _ => None,
-                            })
-                            .ok_or_else(|| {
-                                invalid("StringConcatFactory missing recipe string")
-                            })?;
-                        let mut out = String::new();
-                        let types = descriptor_param_types(&idy_descriptor)?;
-                        let mut arg_iter = idy_args.iter().zip(types);
-                        for ch in recipe.chars() {
-                            if ch == '\u{1}' {
-                                if let Some((value, ty)) = arg_iter.next() {
-                                    match (ty.as_str(), *value) {
-                                        ("Z", JValue::I32(v)) => out.push_str(if v == 0 { "false" } else { "true" }),
-                                        ("C", JValue::I32(v)) => out.push_str(&String::from_utf16_lossy(&[v as u16])),
-                                        _ => out.push_str(&indy_arg_string(*value, rt)),
-                                    }
-                                }
-                            } else {
-                                out.push(ch);
-                            }
-                        }
-                        let handle = rt.heap.alloc_string(out);
-                        stack.push(JValue::Ref(handle));
-                    } else if let Some((record_class, field_names)) = object_methods {
-                        let fields: Vec<String> = field_names
-                            .split(';')
-                            .filter(|name| !name.is_empty())
-                            .map(ToOwned::to_owned)
-                            .collect();
-                        let receiver = idy_args.first().copied().unwrap_or(JValue::Null);
-                        match idy_name.as_str() {
-                            "toString" => {
-                                let simple = record_class
-                                    .rsplit(['/', '$'])
-                                    .next()
-                                    .unwrap_or(&record_class);
-                                let mut parts: Vec<String> = Vec::with_capacity(fields.len());
-                                for field in &fields {
-                                    let value =
-                                        self.record_field_value(receiver, field, rt);
-                                    let text = self.record_value_string(value, rt);
-                                    parts.push(format!("{field}={text}"));
-                                }
-                                let out =
-                                    format!("{simple}[{}]", parts.join(", "));
-                                let handle = rt.heap.alloc_string(out);
-                                stack.push(JValue::Ref(handle));
-                            }
-                            "hashCode" => {
-                                let mut hash: i32 = 0;
-                                for field in &fields {
-                                    let value =
-                                        self.record_field_value(receiver, field, rt);
-                                    let field_hash = Self::record_value_hash(value, rt);
-                                    hash = hash.wrapping_mul(31).wrapping_add(field_hash);
-                                }
-                                stack.push(JValue::I32(hash));
-                            }
-                            "equals" => {
-                                let other = idy_args.get(1).copied().unwrap_or(JValue::Null);
-                                let equal = match (receiver, other) {
-                                    (JValue::Ref(a), JValue::Ref(b)) if a == b => true,
-                                    (JValue::Ref(_), JValue::Ref(_)) => {
-                                        let same_class = match (
-                                            self.concrete_class_of_maybe(receiver, rt),
-                                            self.concrete_class_of_maybe(other, rt),
-                                        ) {
-                                            (Some(ca), Some(cb)) => ca == cb,
-                                            _ => false,
-                                        };
-                                        if !same_class {
-                                            false
-                                        } else {
-                                            fields.iter().all(|field| {
-                                                let lhs = self.record_field_value(
-                                                    receiver, field, rt,
-                                                );
-                                                let rhs = self.record_field_value(
-                                                    other, field, rt,
-                                                );
-                                                self.record_values_equal(lhs, rhs, rt)
-                                            })
-                                        }
-                                    }
-                                    _ => false,
-                                };
-                                stack.push(JValue::I32(i32::from(equal)));
-                            }
-                            other => {
-                                return Err(invalid(format!(
-                                    "ObjectMethods unsupported operation {other}"
-                                )));
-                            }
-                        }
-                    } else if let Some(result) = self.call_shim(
-                        "<invokedynamic>",
-                        &idy_name,
-                        &idy_descriptor,
-                        &idy_args,
-                        rt,
-                    ) {
-                        if method_return_type(&idy_descriptor)? != 'V' {
-                            match result? {
-                                Some(value) => stack.push(value),
-                                None => {
-                                    return Err(invalid(format!(
-                                        "invokedynamic {idy_name}{idy_descriptor} returned no value"
-                                    )));
-                                }
-                            }
-                        }
-                    } else {
-                        return Err(invalid(format!(
-                            "unsupported invokedynamic {idy_name}{idy_descriptor} at {opcode_pc} in {defining_class}.{frame_name}{frame_desc}"
-                        )));
-                    }
-                }
-                0xC0 => {
-                    read_u16(&code, &mut pc)?;
-                    let value = pop(&mut stack)?;
-                    stack.push(value);
-                }
-                0xC1 => {
-                    let index = read_u16(&code, &mut pc)?;
-                    let target = cp_class_name(&cp, index)?;
-                    let value = pop(&mut stack)?;
-                    let result = match value {
-                        JValue::Null => 0,
-                        JValue::Ref(handle) if handle.is_null() => 0,
-                        JValue::Ref(handle) => {
-                            i32::from(self.is_instance_of_name(handle, &target, rt))
-                        }
-                        _ => 0,
-                    };
-                    stack.push(JValue::I32(result));
-                }
-                0xC2 | 0xC3 => {
-                    pop(&mut stack)?;
-                }
-                0xBC => {
-                    let atype = read_u8(&code, &mut pc)?;
-                    let count = pop_i32(&mut stack)?;
-                    if count < 0 {
-                        return Err(invalid(format!("newarray negative count {count}")));
-                    }
-                    let (array_class, default) = match atype {
-                        4 => (CLASS_ARRAY_BOOL, JValue::I32(0)),
-                        5 => (CLASS_ARRAY_CHAR, JValue::I32(0)),
-                        6 => (CLASS_ARRAY_FLOAT, JValue::F64(0.0)),
-                        7 => (CLASS_ARRAY_DOUBLE, JValue::F64(0.0)),
-                        8 => (CLASS_ARRAY_BYTE, JValue::I32(0)),
-                        9 => (CLASS_ARRAY_SHORT, JValue::I32(0)),
-                        10 => (CLASS_ARRAY_INT, JValue::I32(0)),
-                        11 => (CLASS_ARRAY_LONG, JValue::I64(0)),
-                        other => {
-                            return Err(invalid(format!("newarray bad atype {other}")));
-                        }
-                    };
-                    check_array_size(&[count], defining_class)?;
-                    let handle =
-                        self.alloc_typed_array(rt, array_class, count as usize, default);
-                    stack.push(JValue::Ref(handle));
-                }
-                0xBD => {
-                    read_u16(&code, &mut pc)?;
-                    let count = pop_i32(&mut stack)?;
-                    if count < 0 {
-                        return Err(invalid(format!("anewarray negative count {count}")));
-                    }
-                    check_array_size(&[count], defining_class)?;
-                    let handle = self.alloc_array(rt, count as usize, JValue::Null);
-                    stack.push(JValue::Ref(handle));
-                }
-                0xBE => {
-                    let array = pop(&mut stack)?;
-                    let handle = match array {
-                        JValue::Ref(handle) => handle,
-                        JValue::Null => ObjHandle(0),
-                        _ => return Err(invalid(format!("arraylength on {array:?} at {opcode_pc} in {defining_class}.{frame_name}{frame_desc}"))),
-                    };
-                    match self.array_len(rt, handle) {
-                        Ok(len) => stack.push(JValue::I32(len as i32)),
-                        Err(error) => pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?,
-                    }
-                }
-                0xBB => {
-                    let index = read_u16(&code, &mut pc)?;
-                    let class_name = cp_class_name(&cp, index)?;
-                    let handle = self.new_bytecode_object(&class_name, Some(defining_class), rt)?;
-                    stack.push(JValue::Ref(handle));
-                }
-                0xBF => {
-                    let error = match pop(&mut stack)? {
-                        JValue::Ref(handle) if !handle.is_null() => self.thrown(handle, rt),
-                        JValue::Null | JValue::Ref(_) => self.implicit_exception("java/lang/NullPointerException", rt),
-                        _ => return Err(invalid("athrow requires an object")),
-                    };
-                    pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
-                }
-                0xC4 => {
-                    let wide_op = read_u8(&code, &mut pc)?;
-                    match wide_op {
-                        0x84 => {
-                            let index = usize::from(read_u16(&code, &mut pc)?);
-                            let delta = read_i16(&code, &mut pc)?;
-                            let current = local_get(&locals, index).as_i32().unwrap_or(0);
-                            local_set(
-                                &mut locals,
-                                index,
-                                JValue::I32(current.wrapping_add(i32::from(delta))),
-                            );
-                        }
-                        0x15..=0x19 => {
-                            let index = usize::from(read_u16(&code, &mut pc)?);
-                            stack.push(local_get(&locals, index));
-                        }
-                        0x36..=0x3A => {
-                            let index = usize::from(read_u16(&code, &mut pc)?);
-                            let value = pop(&mut stack)?;
-                            local_set(&mut locals, index, value);
-                        }
-                        other_wide => {
-                            return Err(invalid(format!(
-                                "wide opcode 0x{other_wide:02x} at {opcode_pc}"
-                            )));
-                        }
-                    }
-                }
-                0xC5 => {
-                    read_u16(&code, &mut pc)?;
-                    let dimensions = usize::from(read_u8(&code, &mut pc)?);
-                    if dimensions == 0 {
-                        return Err(invalid("multianewarray with zero dimensions"));
-                    }
-                    let mut dims: Vec<i32> = Vec::with_capacity(dimensions);
-                    for _ in 0..dimensions {
-                        dims.push(pop_i32(&mut stack)?);
-                    }
-                    dims.reverse();
-                    check_array_size(&dims, defining_class)?;
-                    let handle = self.alloc_multianewarray(rt, &dims)?;
-                    stack.push(JValue::Ref(handle));
-                }
-                0xC8 => {
-                    let offset = read_i32_code(&code, &mut pc)?;
-                    let target = opcode_pc as i32 + offset;
-                    if target < 0 || target as usize > code.len() {
-                        return Err(invalid(format!("goto_w to {target} out of range")));
-                    }
-                    pc = target as usize;
-                }
-                other => {
-                    return Err(invalid(format!(
-                        "opcode 0x{other:02x} at {opcode_pc} in {defining_class}.{frame_name}{frame_desc}"
-                    )));
-                }
-            }
-        }
-    }
-
-    fn ldc_value(
-        &mut self,
-        cp: &[CpEntry],
-        index: usize,
-        rt: &mut McRuntime,
-    ) -> Result<JValue, ClassLoadError> {
-        match cp.get(index) {
-            Some(CpEntry::Integer(value)) => Ok(JValue::I32(*value)),
-            Some(CpEntry::Float(value)) => Ok(JValue::F64(f64::from(*value))),
-            Some(CpEntry::String { string_index }) => {
-                let text = cp_utf8(cp, *string_index)?;
-                Ok(JValue::Ref(rt.heap.intern_string(text, None)))
-            }
-            Some(CpEntry::Class { name_index }) => {
-                let class_name = cp_utf8(cp, *name_index)?;
-                Ok(self.class_object_for_name(&class_name, rt))
-            }
-            slot => Err(invalid(format!("ldc index {index} unsupported: {slot:?}"))),
-        }
-    }
-
-    fn concrete_class_of_maybe(
-        &self,
-        value: JValue,
-        rt: &McRuntime,
-    ) -> Option<String> {
-        let JValue::Ref(handle) = value else {
-            return None;
-        };
-        let class_id = rt.heap.class_id_of(handle)?;
-        self.class_ids
-            .iter()
-            .find(|(_name, id)| **id == class_id)
-            .map(|(name, _id)| name.clone())
-    }
-
-    fn record_field_value(
-        &self,
-        receiver: JValue,
-        field_name: &str,
-        rt: &McRuntime,
-    ) -> JValue {
-        let JValue::Ref(handle) = receiver else {
-            return JValue::Null;
-        };
-        if let Some(concrete) = self.concrete_class_of_maybe(receiver, rt) {
-            let slot = self.classes.get(&concrete).and_then(|class| {
-                class.instance_field_slots.get(field_name).copied().or_else(|| {
-                    self.layout_entries(&concrete)
-                        .into_iter()
-                        .rev()
-                        .find(|entry| entry.name == field_name)
-                        .map(|entry| entry.slot)
-                })
-            });
-            if let Some(slot) = slot
-                && let Ok(value) = rt.heap.get_field(handle, slot)
-            {
-                return value;
-            }
-        }
-        JValue::Null
-    }
-
-    fn record_value_string(&mut self, value: JValue, rt: &mut McRuntime) -> String {
-        match value {
-            JValue::Null => "null".to_owned(),
-            JValue::I32(v) => v.to_string(),
-            JValue::I64(v) => v.to_string(),
-            JValue::F64(v) => format_float(v),
-            JValue::Ref(handle) => {
-                if let Ok(text) = rt.heap.java_string(handle) {
-                    return text.to_owned();
-                }
-                if let Ok(Some(JValue::Ref(result))) =
-                    self.invoke_virtual(handle, "toString", "()Ljava/lang/String;", &[], rt)
-                    && let Ok(text) = rt.heap.java_string(result)
-                {
-                    return text.to_owned();
-                }
-                format!("object#{}", handle.0)
-            }
-        }
-    }
-
-    fn record_value_hash(value: JValue, rt: &McRuntime) -> i32 {
-        match value {
-            JValue::Null => 0,
-            JValue::I32(v) => v,
-            JValue::I64(v) => (v ^ (v >> 32)) as i32,
-            JValue::F64(v) => {
-                let bits = v.to_bits();
-                (bits ^ (bits >> 32)) as i32
-            }
-            JValue::Ref(handle) => match rt.heap.java_string(handle) {
-                Ok(text) => {
-                    let mut hash: i32 = 0;
-                    for unit in text.encode_utf16() {
-                        hash = hash.wrapping_mul(31).wrapping_add(i32::from(unit));
-                    }
-                    hash
-                }
-                Err(_) => handle.0,
-            },
-        }
-    }
-
-    fn record_values_equal(
-        &self,
-        lhs: JValue,
-        rhs: JValue,
-        rt: &McRuntime,
-    ) -> bool {
-        match (lhs, rhs) {
-            (JValue::Ref(a), JValue::Ref(b)) => {
-                if a == b {
-                    return true;
-                }
-                match (rt.heap.java_string(a), rt.heap.java_string(b)) {
-                    (Ok(sa), Ok(sb)) => sa == sb,
-                    _ => false,
-                }
-            }
-            _ => values_equal(lhs, rhs),
-        }
-    }
-
-    fn exec_bitwise(&self, op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
-        // Long forms: 0x79 lshl, 0x7B lshr, 0x7D lushr, 0x7F land,
-        // 0x81 lor, 0x83 lxor. Shifts take an i32 shift distance.
-        if matches!(op, 0x79 | 0x7B | 0x7D) {
-            let shift = pop_i32(stack)? as u32 & 63;
-            let lhs = pop_i64(stack)?;
-            let value = match op {
-                0x79 => lhs.wrapping_shl(shift),
-                0x7B => lhs.wrapping_shr(shift),
-                _ => (lhs as u64).wrapping_shr(shift) as i64,
-            };
-            stack.push(JValue::I64(value));
-            return Ok(());
-        }
-        if matches!(op, 0x7F | 0x81 | 0x83) {
-            let rhs = pop_i64(stack)?;
-            let lhs = pop_i64(stack)?;
-            let value = match op {
-                0x7F => lhs & rhs,
-                0x81 => lhs | rhs,
-                _ => lhs ^ rhs,
-            };
-            stack.push(JValue::I64(value));
-            return Ok(());
-        }
-        if matches!(op, 0x78 | 0x7A | 0x7C) {
-            let shift = pop_i32(stack)? as u32 & 31;
-            let lhs = pop_i32(stack)?;
-            let value = match op {
-                0x78 => lhs.wrapping_shl(shift),
-                0x7A => lhs.wrapping_shr(shift),
-                _ => (lhs as u32).wrapping_shr(shift) as i32,
-            };
-            stack.push(JValue::I32(value));
-            return Ok(());
-        }
-        let rhs = pop_i32(stack)?;
-        let lhs = pop_i32(stack)?;
-        let value = match op {
-            0x7E => lhs & rhs,
-            0x80 => lhs | rhs,
-            0x82 => lhs ^ rhs,
-            _ => {
-                return Err(invalid(format!(
-                    "unsupported bitwise opcode 0x{op:02x}"
-                )));
-            }
-        };
-        stack.push(JValue::I32(value));
-        Ok(())
-    }
-
-    fn exec_arith(&mut self, op: u8, stack: &mut Vec<JValue>, rt: &mut McRuntime) -> Result<(), ClassLoadError> {
-        if matches!(op, 0x76 | 0x77) {
-            let value = pop_f64(stack)?;
-            stack.push(JValue::F64(if op == 0x76 { f64::from(-(value as f32)) } else { -value }));
-            return Ok(());
-        }
-        if matches!(
-            op,
-            0x62 | 0x63 | 0x66 | 0x67 | 0x6A | 0x6B | 0x6E | 0x6F | 0x72 | 0x73
-        ) {
-            let rhs = pop_f64(stack)?;
-            let lhs = pop_f64(stack)?;
-            // Float and double share a stack representation, but Java rounds
-            // each float operation to binary32 before the next instruction.
-            let value = if op & 1 == 0 {
-                let (lhs, rhs) = (lhs as f32, rhs as f32);
-                f64::from(match op {
-                    0x62 => lhs + rhs,
-                    0x66 => lhs - rhs,
-                    0x6A => lhs * rhs,
-                    0x6E => lhs / rhs,
-                    _ => lhs % rhs,
-                })
-            } else {
-                match op {
-                    0x63 => lhs + rhs,
-                    0x67 => lhs - rhs,
-                    0x6B => lhs * rhs,
-                    0x6F => lhs / rhs,
-                    _ => lhs % rhs,
-                }
-            };
-            stack.push(JValue::F64(value));
-            return Ok(());
-        }
-        // Long forms sit beside the int forms (0x61/65/69/6D/71).
-        if matches!(op, 0x61 | 0x65 | 0x69 | 0x6D | 0x71) {
-            let rhs = pop_i64(stack)?;
-            let lhs = pop_i64(stack)?;
-            let value = match op {
-                0x61 => lhs.wrapping_add(rhs),
-                0x65 => lhs.wrapping_sub(rhs),
-                0x69 => lhs.wrapping_mul(rhs),
-                0x6D | 0x71 if rhs == 0 => {
-                    return Err(self.implicit_exception("java/lang/ArithmeticException", rt));
-                }
-                0x6D => lhs.wrapping_div(rhs),
-                _ => lhs.wrapping_rem(rhs),
-            };
-            stack.push(JValue::I64(value));
-            return Ok(());
-        }
-        let rhs = pop_i32(stack)?;
-        let lhs = pop_i32(stack)?;
-        let value = match op {
-            0x60 => lhs.wrapping_add(rhs),
-            0x64 => lhs.wrapping_sub(rhs),
-            0x68 => lhs.wrapping_mul(rhs),
-            0x6C | 0x70 if rhs == 0 => {
-                return Err(self.implicit_exception("java/lang/ArithmeticException", rt));
-            }
-            0x6C => lhs.wrapping_div(rhs),
-            0x70 => lhs.wrapping_rem(rhs),
-            _ => {
-                return Err(invalid(format!("unsupported arithmetic opcode 0x{op:02x}")));
-            }
-        };
-        stack.push(JValue::I32(value));
-        Ok(())
-    }
-}
-
-fn read_u8(code: &[u8], pc: &mut usize) -> Result<u8, ClassLoadError> {
-    let byte = code
-        .get(*pc)
-        .copied()
-        .ok_or_else(|| invalid("truncated bytecode"))?;
-    *pc += 1;
-    Ok(byte)
-}
-
-fn read_u16(code: &[u8], pc: &mut usize) -> Result<u16, ClassLoadError> {
-    let hi = read_u8(code, pc)?;
-    let lo = read_u8(code, pc)?;
-    Ok(u16::from_be_bytes([hi, lo]))
-}
-
-fn read_i16(code: &[u8], pc: &mut usize) -> Result<i16, ClassLoadError> {
-    Ok(read_u16(code, pc)? as i16)
-}
-
-fn read_branch(code: &[u8], pc: &mut usize, opcode_pc: usize) -> Result<usize, ClassLoadError> {
-    let offset = i32::from(read_i16(code, pc)?);
-    let target = opcode_pc as i32 + offset;
-    if target < 0 || target as usize > code.len() {
-        return Err(invalid(format!("branch to {target} out of range")));
-    }
-    Ok(target as usize)
-}
-
-fn branch_target(code: &[u8], _opcode_pc: usize, target: usize) -> Result<usize, ClassLoadError> {
-    if target > code.len() {
-        return Err(invalid(format!("branch to {target} out of range")));
-    }
-    Ok(target)
-}
-
-fn pop_dup_narrow(stack: &mut Vec<JValue>) -> Result<JValue, ClassLoadError> {
-    match pop(stack)? {
-        JValue::I64(_) => Err(invalid("dup2_x1 requires a category-1 operand below the duplicated values")),
-        // Both JVM float and double use F64 in the interpreter.
-        JValue::F64(_) => Err(invalid("dup2_x1 needs the JVM width of a floating operand")),
-        value => Ok(value),
-    }
-}
-
-fn pop(stack: &mut Vec<JValue>) -> Result<JValue, ClassLoadError> {
-    stack.pop().ok_or(ClassLoadError::StackUnderflow)
-}
-
-fn pop_i32(stack: &mut Vec<JValue>) -> Result<i32, ClassLoadError> {
-    match pop(stack)? {
-        JValue::I32(value) => Ok(value),
-        JValue::I64(value) => Ok(value as i32),
-        JValue::Null => Ok(0),
-        value => Err(invalid(format!("expected i32 operand, got {value:?}"))),
-    }
-}
-
-fn pop_i64(stack: &mut Vec<JValue>) -> Result<i64, ClassLoadError> {
-    match pop(stack)? {
-        JValue::I64(value) => Ok(value),
-        JValue::I32(value) => Ok(i64::from(value)),
-        JValue::Null => Ok(0),
-        value => Err(invalid(format!("expected i64 operand, got {value:?}"))),
-    }
-}
-
-fn pop_f64(stack: &mut Vec<JValue>) -> Result<f64, ClassLoadError> {
-    match pop(stack)? {
-        JValue::F64(value) => Ok(value),
-        JValue::I32(value) => Ok(f64::from(value)),
-        JValue::I64(value) => Ok(value as f64),
-        JValue::Null => Ok(0.0),
-        value => Err(invalid(format!("expected f64 operand, got {value:?}"))),
-    }
-}
-
-fn pop_ref(stack: &mut Vec<JValue>) -> Result<ObjHandle, ClassLoadError> {
-    match pop(stack)? {
-        JValue::Ref(handle) => Ok(handle),
-        JValue::Null => Err(invalid("null receiver")),
-        value => Err(invalid(format!(
-            "expected reference operand, got {value:?}"
-        ))),
-    }
-}
-
-fn values_equal(lhs: JValue, rhs: JValue) -> bool {
-    match (lhs, rhs) {
-        (JValue::Null, JValue::Null) => true,
-        (JValue::Ref(a), JValue::Ref(b)) => a == b,
-        (JValue::I32(a), JValue::I32(b)) => a == b,
-        (JValue::I64(a), JValue::I64(b)) => a == b,
-        (JValue::F64(a), JValue::F64(b)) => a == b,
-        _ => false,
-    }
-}
-
-fn local_get(locals: &[JValue], index: usize) -> JValue {
-    locals.get(index).copied().unwrap_or(JValue::Null)
-}
-
-fn local_set(locals: &mut Vec<JValue>, index: usize, value: JValue) {
-    if index >= locals.len() {
-        locals.resize(index + 1, JValue::Null);
-    }
-    locals[index] = value;
-}
-
-fn read_i32_code(code: &[u8], pc: &mut usize) -> Result<i32, ClassLoadError> {
-    let mut bytes = [0_u8; 4];
-    for byte in &mut bytes {
-        *byte = read_u8(code, pc)?;
-    }
-    Ok(i32::from_be_bytes(bytes))
-}
-
-/// Conversions `0x85..=0x93` (`i2l` .. `i2s`).
-fn exec_conversion(op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
-    let value = match op {
-        0x85 => JValue::I64(i64::from(pop_i32(stack)?)),
-        0x86 => JValue::F64(f64::from(pop_i32(stack)? as f32)),
-        0x87 => JValue::F64(f64::from(pop_i32(stack)?)),
-        0x88 => JValue::I32(pop_i64(stack)? as i32),
-        0x89 => JValue::F64(pop_i64(stack)? as f32 as f64),
-        0x8A => JValue::F64(pop_i64(stack)? as f64),
-        0x8B => JValue::I32(pop_f64(stack)? as i32),
-        0x8C => JValue::I64(pop_f64(stack)? as i64),
-        0x8D => JValue::F64(pop_f64(stack)? as f32 as f64),
-        0x8E => JValue::I32(pop_f64(stack)? as i32),
-        0x8F => JValue::I64(pop_f64(stack)? as i64),
-        0x90 => JValue::F64(pop_f64(stack)? as f32 as f64),
-        0x91 => JValue::I32(i32::from(pop_i32(stack)? as i8)),
-        0x92 => JValue::I32(i32::from(pop_i32(stack)? as u16)),
-        0x93 => JValue::I32(i32::from(pop_i32(stack)? as i16)),
-        _ => return Err(invalid(format!("unsupported conversion opcode 0x{op:02x}"))),
-    };
-    stack.push(value);
-    Ok(())
-}
-
-/// Comparisons `0x94..=0x98` (`lcmp`, `fcmpl/g`, `dcmpl/g`); NaN
-/// compares less for the `l` forms and greater for the `g` forms.
-fn exec_compare(op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
-    let value = if op == 0x94 {
-        let rhs = pop_i64(stack)?;
-        let lhs = pop_i64(stack)?;
-        lhs.cmp(&rhs) as i32
-    } else {
-        let rhs = pop_f64(stack)?;
-        let lhs = pop_f64(stack)?;
-        let greater_on_nan = matches!(op, 0x96 | 0x98);
-        if lhs.is_nan() || rhs.is_nan() {
-            if greater_on_nan { 1 } else { -1 }
-        } else {
-            lhs.partial_cmp(&rhs)
-                .map_or(0, |ord| ord as i32)
-        }
-    };
-    stack.push(JValue::I32(value));
-    Ok(())
-}
-
-fn format_float(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_owned();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 {
-            "Infinity".to_owned()
-        } else {
-            "-Infinity".to_owned()
-        };
-    }
-    if value.fract() == 0.0 && value.abs() < 1.0e15 {
-        format!("{value:.1}")
-    } else {
-        format!("{value}")
-    }
-}
-
-/// Stringifies one `invokedynamic` concat argument.
-fn indy_arg_string(value: JValue, rt: &McRuntime) -> String {
-    match value {
-        JValue::Null => "null".to_owned(),
-        JValue::I32(int_value) => int_value.to_string(),
-        JValue::I64(long_value) => long_value.to_string(),
-        JValue::F64(float_value) => format_float(float_value),
-        JValue::Ref(handle) => rt
-            .heap
-            .java_string(handle)
-            .map_or_else(|_| "null".to_owned(), ToOwned::to_owned),
-    }
 }

@@ -3,6 +3,8 @@
 //! changes. Only the loader's resolved metadata can supply a version.
 
 use super::*;
+use crate::mod_shims::boxed_numbers::alloc_boxed;
+use crate::mod_shims::optional::alloc_optional;
 use crate::classloader::{SHIM_CLASS_ARTIFACT_VERSION, SHIM_CLASS_MOD_INFO};
 
 const LIST: &str = "net/neoforged/fml/ModList";

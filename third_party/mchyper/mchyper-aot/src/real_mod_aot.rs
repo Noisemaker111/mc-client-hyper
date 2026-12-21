@@ -34,8 +34,8 @@ use mchyper_jvmrt_core::classloader::{
 };
 use mchyper_jvmrt_core::heap::{JValue, ObjHandle};
 
-use crate::cranelift_jit::{CompiledNativeFn, CraneliftCompiler, FieldRuntimeCtx};
-use crate::interp::{IrRuntimeVal, eval_ir_with_values};
+use crate::cranelift_jit::{CompiledNativeFn, CraneliftCompiler, FieldRuntimeCtx, JitError};
+use crate::interp::{InterpError, IrRuntimeVal, eval_ir_with_values_test_timeout};
 use crate::object_aot::{AotObjectCompiler, is_valid_object_magic};
 
 /// Receipt for one real `.jar` method that was lifted, compiled to
@@ -214,7 +214,7 @@ fn ir_operands(op: &IrOp) -> Vec<mchyper_ir::IrValue> {
 /// (`iinc`, `istore` at a back-edge) gets a *fresh* SSA value, while
 /// the loop header keeps reading the pre-loop SSA value. Executing
 /// such IR natively would spin on the initial value forever (the
-/// interpreter instead hits its step budget and fails closed, which
+/// parity harness's test timeout stops the interpreter there, which
 /// is why the parity pipeline only ever *skipped* these). Detect the
 /// shape structurally — a back-edge region defines a value `w` from
 /// an outside value `v` used in the region, where `w` flows back to
@@ -424,10 +424,8 @@ fn is_native_supported_ir(
     ret: IrType,
     method: &mchyper_ir::classfile::ParsedMethod,
 ) -> bool {
-    // The scalar ABI cannot resume a Java handler. Its integer division
-    // also returns a sentinel for zero, which Java callers could mistake
-    // for a successful result. Use the bytecode executor for these frames.
-    // Scalar IR uses F64 for both floating types. Preserve Java float
+    // The scalar ABI cannot resume a Java handler, so frames with one run
+    // in the bytecode executor. Scalar IR uses F64 for both floating types. Preserve Java float
     // rounding by choosing interpretation before entering these frames.
     if method.code.as_ref().is_none_or(|code| {
         !code.exception_handler_pcs.is_empty() || code.needs_float_rounding()
@@ -482,8 +480,19 @@ fn is_native_supported_ir(
                         return false;
                     }
                 }
-                IrOp::Div(..) if inst.ty != IrType::F64 => {
-                    return false;
+                // JVMS 6.5 idiv/irem/ldiv/lrem throw ArithmeticException
+                // only for a zero divisor. Native code reports that throw
+                // (`JitError::JavaThrow`), but this executor cannot yet
+                // allocate the throwable on the live heap, so only frames
+                // whose divisor is a nonzero constant (which can never
+                // throw) run natively; the rest are decided for the
+                // bytecode executor before the frame starts.
+                IrOp::Div(_, divisor) | IrOp::Rem(_, divisor) if inst.ty != IrType::F64 => {
+                    if !matches!(inst.ty, IrType::I32 | IrType::I64)
+                        || !is_nonzero_int_constant(func, divisor)
+                    {
+                        return false;
+                    }
                 }
                 IrOp::Add(..) | IrOp::Sub(..) | IrOp::Mul(..) | IrOp::Div(..) => {
                     if !matches!(inst.ty, IrType::I32 | IrType::I64 | IrType::F64) {
@@ -609,11 +618,29 @@ fn is_native_supported_ir(
     true
 }
 
-/// Step budget for the interpreter-backed parity oracle. Running the
-/// interpreter first (bounded) also guarantees that a malformed or
-/// non-terminating lifted loop is skipped fail-closed instead of
-/// invoking native code that would spin forever.
-const PARITY_MAX_STEPS: usize = 100_000;
+/// Whether every definition of `value` is an integer constant other
+/// than zero, so a division by it can never throw (JVMS 6.5 idiv).
+fn is_nonzero_int_constant(func: &IrFunc, value: mchyper_ir::IrValue) -> bool {
+    let mut defs = func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .filter(|inst| inst.result == Some(value))
+        .peekable();
+    defs.peek().is_some()
+        && defs.all(|inst| {
+            matches!(inst.op, IrOp::ConstI32(x) if x != 0)
+                || matches!(inst.op, IrOp::ConstI64(x) if x != 0)
+        })
+}
+
+/// Test timeout for the parity harness only: it feeds invented sample
+/// inputs to arbitrary lifted methods, and a loop may never end for
+/// those inputs (the JVM would also run forever). Interpreting first
+/// under this timeout keeps the harness from calling native code that
+/// would spin. Never applied to execution: the live executor and the
+/// interpreter entry points run until return or throw.
+const PARITY_TEST_TIMEOUT_STEPS: usize = 100_000;
 
 fn sample_values(kind: IrType) -> Vec<IrRuntimeVal> {
     match kind {
@@ -900,25 +927,35 @@ fn verify_parity(
         let mut interp_heap = FakeHeap::default();
         let mut interp_ctx = fake_ctx(&mut interp_heap);
         let interp_ctx_ptr: *mut () = std::ptr::from_mut(&mut interp_ctx).cast::<()>();
-        let Ok(interp) = eval_ir_with_values(func, &case, interp_ctx_ptr, &[], PARITY_MAX_STEPS)
-        else {
-            // Interpreter refused (unsupported construct or step-limit
-            // on a non-terminating lifted loop): fail closed, never call
-            // native code on a shape we cannot bound.
-            return ParityOutcome::Skipped;
+        let interp = match eval_ir_with_values_test_timeout(
+            func,
+            &case,
+            interp_ctx_ptr,
+            &[],
+            PARITY_TEST_TIMEOUT_STEPS,
+        ) {
+            Ok(value) => Ok(value),
+            // A Java throw is a result both engines must reproduce.
+            Err(InterpError::JavaThrow(thrown)) => Err(thrown),
+            // Interpreter refused (unsupported construct, or the harness
+            // timeout on invented inputs): never call native code on a
+            // shape the harness cannot finish.
+            Err(_) => return ParityOutcome::Skipped,
         };
         let _ = interp_ctx_ptr;
         let jargs: Vec<JValue> = case.iter().map(|v| runtime_to_jvalue(*v)).collect();
         let mut native_heap = FakeHeap::default();
         let mut native_ctx = fake_ctx(&mut native_heap);
         let native_ctx_ptr: *mut () = std::ptr::from_mut(&mut native_ctx).cast::<()>();
-        let Ok(raw) = compiled.call_native_jvalues(native_ctx_ptr, &jargs) else {
-            return ParityOutcome::Mismatch;
+        let native = match compiled.call_native_jvalues(native_ctx_ptr, &jargs) {
+            Ok(raw) => match native_result_to_runtime(raw, ret) {
+                Ok(value) => Ok(value),
+                Err(_) => return ParityOutcome::Mismatch,
+            },
+            Err(JitError::JavaThrow(thrown)) => Err(thrown),
+            Err(_) => return ParityOutcome::Mismatch,
         };
         let _ = native_ctx_ptr;
-        let Ok(native) = native_result_to_runtime(raw, ret) else {
-            return ParityOutcome::Mismatch;
-        };
         if native != interp || native_heap != interp_heap {
             return ParityOutcome::Mismatch;
         }

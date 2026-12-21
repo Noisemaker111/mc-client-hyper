@@ -927,7 +927,6 @@ fn native_350_tick_redstone_fe_fluid_item_machine_conservation_and_parity() {
             &[twin.machine_pos, twin.target_pos],
             ctx,
             &interp_hooks,
-            1_000_000,
         )
         .expect("eval_ir_with_ctx tick");
         let IrRuntimeVal::I32(ret) = val else {

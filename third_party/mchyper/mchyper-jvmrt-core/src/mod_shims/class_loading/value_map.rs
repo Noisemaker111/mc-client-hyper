@@ -32,11 +32,11 @@ fn verify_try_set_object_field(class: &LoadedClass) -> bool {
     }) else {
         return false;
     };
-    let (get_unsafe, class_idx, offset_ref, cas_ref) = match method.code.as_slice() {
+    let (get_unsafe, class_idx, offset_ref, cas_ref) = match *method.code {
         // invokestatic, astore_3, ldc, astore 4, aload_3, aload 4, aload_1,
         // invokevirtual, lstore 5, aload_3, aload_0, lload 5, aconst_null,
         // aload_2, invokevirtual, ireturn
-        &[
+        [
             0xb8, a, b, 0x4e, 0x12, c, 0x3a, 0x04, 0x2d, 0x19, 0x04, 0x2b, 0xb6, d, e, 0x37,
             0x05, 0x2d, 0x2a, 0x16, 0x05, 0x01, 0x2c, 0xb6, f, g, 0xac,
         ] => (
@@ -45,7 +45,7 @@ fn verify_try_set_object_field(class: &LoadedClass) -> bool {
             u16::from_be_bytes([d, e]),
             u16::from_be_bytes([f, g]),
         ),
-        &[
+        [
             0xb8, a, b, 0x4e, 0x13, c1, c2, 0x3a, 0x04, 0x2d, 0x19, 0x04, 0x2b, 0xb6, d, e, 0x37,
             0x05, 0x2d, 0x2a, 0x16, 0x05, 0x01, 0x2c, 0xb6, f, g, 0xac,
         ] => (
@@ -90,12 +90,12 @@ fn verify_provider(class: &LoadedClass) -> bool {
     }) else {
         return false;
     };
-    let (get1, new_ty, init_ref, field_str, try_set_ref, get2) = match method.code.as_slice() {
+    let (get1, new_ty, init_ref, field_str, try_set_ref, get2) = match *method.code {
         // aload_0, getfield, astore_1, aload_1, ifnonnull +29,
         // new, dup, invokespecial, astore_1,
         // aload_0, ldc_w, aload_1, invokevirtual, istore_2, iload_2, ifne +8,
         // aload_0, getfield, astore_1, aload_1, areturn
-        &[
+        [
             0x2a, 0xb4, a, b, 0x4c, 0x2b, 0xc7, 0x00, 0x1d, 0xbb, c, d, 0x59, 0xb7, e, f, 0x4c,
             0x2a, 0x13, g, h, 0x2b, 0xb6, i, j, 0x3d, 0x1c, 0x9a, 0x00, 0x08, 0x2a, 0xb4, k, l,
             0x4c, 0x2b, 0xb0,
@@ -107,7 +107,7 @@ fn verify_provider(class: &LoadedClass) -> bool {
             u16::from_be_bytes([i, j]),
             u16::from_be_bytes([k, l]),
         ),
-        &[
+        [
             0x2a, 0xb4, a, b, 0x4c, 0x2b, 0xc7, 0x00, 0x1c, 0xbb, c, d, 0x59, 0xb7, e, f, 0x4c,
             0x2a, 0x12, g, 0x2b, 0xb6, i, j, 0x3d, 0x1c, 0x9a, 0x00, 0x08, 0x2a, 0xb4, k, l, 0x4c,
             0x2b, 0xb0,
@@ -225,20 +225,12 @@ fn class_loader_value_map_shares_mutable_state_per_loader_and_rejects_wrong_rece
     let declared = loader.declared_class(LOADER).unwrap().clone();
     assert!(verify_provider(&declared));
     let mut bad_map = declared.clone();
-    bad_map
-        .methods
-        .iter_mut()
-        .find(|m| m.name == METHOD && m.descriptor == DESC)
-        .unwrap()
-        .code[0] = 0x00;
+    let method = bad_map.methods.iter_mut().find(|m| m.name == METHOD && m.descriptor == DESC).unwrap();
+    std::sync::Arc::make_mut(&mut method.code)[0] = 0x00;
     assert!(!verify_provider(&bad_map));
     let mut bad_cas = declared;
-    bad_cas
-        .methods
-        .iter_mut()
-        .find(|m| m.name == TRY_SET && m.descriptor == TRY_SET_DESC)
-        .unwrap()
-        .code[0] = 0x00;
+    let method = bad_cas.methods.iter_mut().find(|m| m.name == TRY_SET && m.descriptor == TRY_SET_DESC).unwrap();
+    std::sync::Arc::make_mut(&mut method.code)[0] = 0x00;
     assert!(!verify_provider(&bad_cas));
 
     let app = loader

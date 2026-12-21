@@ -15,7 +15,15 @@ mod constructors;
 pub(super) use constructors::Constructor;
 
 use super::*;
+use crate::mod_shims::boxed_numbers::boxed_inner;
 use crate::classloader::SHIM_CLASS_METHOD;
+
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) constructors: HashMap<i32, reflected_factory::Constructor>,
+    pub(super) methods: HashMap<i32, reflected_factory::Method>,
+}
 
 const METHOD: &str = "java/lang/reflect/Method";
 const GET_DECLARED_METHOD_DESC: &str =
@@ -387,7 +395,7 @@ pub(super) fn register(
                 .into());
             }
             let handle = rt.heap.alloc_instance(SHIM_CLASS_METHOD, 0);
-            lock(state).methods.insert(
+            lock(state).reflected_factory.methods.insert(
                 handle.0,
                 Method {
                     owner,
@@ -412,7 +420,7 @@ pub(super) fn register(
             let receiver = recv_handle(args)?;
             let mut st = lock(state);
             let method = st
-                .methods
+                .reflected_factory.methods
                 .get_mut(&receiver.0)
                 .ok_or("unknown reflected method".to_owned())?;
             method.accessible = i32_arg(args, 1)? != 0;
@@ -429,7 +437,7 @@ pub(super) fn register(
         |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let method = lock(state)
-                .methods
+                .reflected_factory.methods
                 .get(&handle.0)
                 .cloned()
                 .ok_or("unknown reflected method".to_owned())?;

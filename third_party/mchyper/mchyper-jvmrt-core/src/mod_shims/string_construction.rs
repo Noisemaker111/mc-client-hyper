@@ -79,8 +79,10 @@ fn decode_coder(bytes: &[u8], coder: i32) -> Result<String, String> {
         0 => Ok(bytes.iter().map(|b| char::from(*b)).collect()),
         1 if bytes.len().is_multiple_of(2) => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_le_bytes(*p))
                 .collect();
             String::from_utf16(&units).map_err(|_| "unpaired UTF-16 surrogate in String".to_owned())
         }
@@ -155,22 +157,14 @@ fn byte_values(rt: &McRuntime, handle: ObjHandle) -> Result<Vec<u8>, String> {
     array_i32s(rt, handle).map(|values| values.into_iter().map(|v| v as u8).collect())
 }
 
-/// Text of a `StringBuilder`/`StringBuffer` argument. Shim-built builders
-/// keep their units in `ShimState`; builders produced by real JDK bytecode
-/// (e.g. `StringBuffer` inside `StringWriter`) keep the stock
+/// Text of a `StringBuilder`/`StringBuffer` argument: the stock
 /// `value`/`coder`/`count` fields, decoded exactly as the stock
 /// `String(AbstractStringBuilder, Void)` constructor does.
 fn builder_text(
     loader: &mut ModClassLoader,
-    state: &Arc<Mutex<ShimState>>,
     rt: &mut McRuntime,
     handle: ObjHandle,
 ) -> Result<String, ClassLoadError> {
-    let shim_units = lock(state).builders.get(&handle.0).cloned();
-    if let Some(units) = shim_units {
-        return String::from_utf16(&units)
-            .map_err(|_| "unpaired UTF-16 surrogate in String".to_owned().into());
-    }
     let value_slot = loader
         .field_slot_by_name("java/lang/AbstractStringBuilder", "value")
         .ok_or_else(|| "missing AbstractStringBuilder.value field".to_owned())?;
@@ -323,7 +317,9 @@ pub(super) fn register(
                     match i32_arg(args, 2)? {
                         0 => units.into_iter().map(|n| n & 0xff).collect(),
                         1 if len.is_multiple_of(2) => units
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|p| u16::from_le_bytes([p[0] as u8, p[1] as u8]))
                             .collect(),
                         _ => return Err("invalid compact String encoding".to_owned().into()),
@@ -404,10 +400,10 @@ pub(super) fn register(
             STRING,
             "<init>",
             desc,
-            |loader, state, rt, args| {
+            |loader, _, rt, args| {
                 let source = recv_handle(args.get(1..).unwrap_or_default())
                     .map_err(|_| loader.implicit_exception("java/lang/NullPointerException", rt))?;
-                let text = builder_text(loader, state, rt, source)?;
+                let text = builder_text(loader, rt, source)?;
                 finish(loader, rt, args, text)
             },
         );
@@ -709,12 +705,16 @@ mod tests {
     }
 
     #[test]
-    fn builder_ctors_materialize_from_shim_builder() {
+    #[ignore = "requires MCHYPER_JDK"]
+    fn builder_ctors_read_the_stock_builder_fields() {
         let (mut loader, mut rt) = setup();
-        let builder_class = loader
-            .class_id_of("java/lang/StringBuilder")
-            .unwrap_or(ClassId::OBJECT);
-        let builder = rt.heap.alloc_instance(builder_class, 0);
+        let home = std::path::PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+        loader.set_platform_index(Arc::new(
+            crate::platform_loader::PlatformClassIndex::from_jars(vec![
+                home.join("jmods/java.base.jmod"),
+            ]),
+        ));
+        let builder = loader.new_instance("java/lang/StringBuilder", &mut rt).unwrap();
         let initial = JValue::Ref(rt.heap.alloc_string("héllo"));
         loader
             .invoke_constructor(

@@ -4,7 +4,7 @@
 //! zero-argument static methods straight from the jar bytecode.
 //! Fully structural — no mod or game-brand names appear here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -80,11 +80,10 @@ pub struct RealModJarReport {
     pub registered_shims: usize,
     /// Distinct external methods in the jar census.
     pub external_methods_total: usize,
-    /// Distinct external methods covered by a registered shim or
-    /// resolved by the attached platform class index.
+    /// Exact registered shim, bootstrap or platform declaration. This is structural
+    /// demand accounting only and does not establish successful execution.
     pub external_methods_covered: usize,
-    /// External methods whose owner was not shimmed but was found in the
-    /// attached platform class index (sibling mod or platform library).
+    /// Exact declarations including abstract interfaces, never execution proof.
     pub platform_resolved_external_methods: usize,
     /// Classes lazily lifted from the attached platform index.
     pub lazy_loaded_classes: usize,
@@ -138,6 +137,44 @@ pub fn probe_jar_path(
     probe_jar_bytes(&jar_bytes, cfg, rt)
 }
 
+#[derive(Default)]
+struct Declarations {
+    methods: HashSet<(String, String)>,
+    parents: Vec<String>,
+}
+
+fn platform_declares(
+    index: &PlatformClassIndex,
+    cache: &mut HashMap<String, Declarations>,
+    symbol: &mchyper_ir::call_census::ExternalSymbolRef,
+) -> bool {
+    let mut work = vec![symbol.owner.clone()];
+    let mut visited = HashSet::new();
+    let key = (symbol.name.clone(), symbol.descriptor.clone());
+    while let Some(owner) = work.pop() {
+        if !visited.insert(owner.clone()) {
+            continue;
+        }
+        let class = cache.entry(owner.clone()).or_insert_with(|| {
+            index.load_class_bytes(&owner)
+                .and_then(|bytes| mchyper_ir::classfile::parse_class(&bytes).ok())
+                .filter(|class| class.name == owner)
+                .map(|class| Declarations {
+                    methods: class.methods.into_iter().map(|m| (m.name, m.descriptor)).collect(),
+                    parents: class.interfaces.into_iter().chain(class.super_name).collect(),
+                })
+                .unwrap_or_default()
+        });
+        if class.methods.contains(&key) {
+            return true;
+        }
+        if !symbol.name.starts_with('<') {
+            work.extend(class.parents.iter().cloned());
+        }
+    }
+    false
+}
+
 /// Probes an unmodified `.jar` held in memory with no platform index
 /// attached. Individual class, `<clinit>`, and method failures never
 /// abort the probe — they are counted and execution continues with the
@@ -173,33 +210,15 @@ pub fn probe_jar_bytes_with_platform(
     if let Some(index) = platform_index.clone() {
         loader.set_platform_index(index);
     }
-    let mut implemented: HashSet<(String, String)> = loader
-        .registered_shim_keys()
-        .into_iter()
-        .map(|(owner, name, _descriptor)| (owner, name))
-        .collect();
-    // Bootstrap methods executed natively inside the class loader's
-    // `invokedynamic` path are real implemented symbols too.
-    for (owner, name) in [
-        ("java/lang/invoke/LambdaMetafactory", "metafactory"),
-        ("java/lang/invoke/LambdaMetafactory", "altMetafactory"),
-        (
-            "java/lang/invoke/StringConcatFactory",
-            "makeConcatWithConstants",
-        ),
-        ("java/lang/runtime/ObjectMethods", "bootstrap"),
-        ("java/lang/runtime/SwitchBootstraps", "typeSwitch"),
-    ] {
-        implemented.insert((owner.to_owned(), name.to_owned()));
-    }
+    let implemented = loader.registered_shim_keys().into_iter().chain(mchyper_jvmrt_core::classloader::bootstrap_keys()).collect();
+    let mut declarations = HashMap::new();
     let base_coverage = compute_shim_coverage(&census, &implemented);
     let external_methods_total = base_coverage.total_external_methods;
     let mut platform_resolved_external_methods = 0usize;
     let mut remaining_missing = Vec::new();
     for symbol in base_coverage.top_missing {
-        let resolved_by_platform = platform_index
-            .as_ref()
-            .is_some_and(|index| index.contains(&symbol.owner));
+        let resolved_by_platform = platform_index.as_ref()
+            .is_some_and(|index| platform_declares(index, &mut declarations, &symbol));
         if resolved_by_platform {
             platform_resolved_external_methods += 1;
         } else {
@@ -334,7 +353,7 @@ pub fn format_real_mod_report(report: &RealModJarReport) -> String {
         report.elapsed_ms,
     ));
     out.push_str(&format!(
-        "coverage: {}/{} external methods ({:.1}%)\n",
+        "structural matches: {}/{} external methods ({:.1}%)\n",
         report.external_methods_covered, report.external_methods_total, report.coverage_pct,
     ));
     out.push_str(&format!(

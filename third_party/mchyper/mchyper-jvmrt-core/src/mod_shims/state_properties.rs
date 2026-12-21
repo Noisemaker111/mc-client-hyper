@@ -1,10 +1,21 @@
 //! Domains come from the bootstrapped game. In particular the same name
 //! ("facing", "age", ...) can have different legal values and iteration order.
 use super::*;
+use crate::mod_shims::block_states::{alloc_block_state, property_value_name};
+use crate::mod_shims::boxed_numbers::{alloc_boxed, boolean_constant, boxed_inner};
+use crate::mod_shims::collections::alloc_immutable_set;
+use crate::mod_shims::optional::alloc_optional;
 use crate::classloader::{
     SHIM_CLASS_BLOCK_PLACE_CONTEXT, SHIM_CLASS_BOOLEAN_PROPERTY, SHIM_CLASS_DIRECTION_PROPERTY,
     SHIM_CLASS_ENUM_PROPERTY, SHIM_CLASS_INTEGER_PROPERTY,
 };
+
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) properties: HashMap<i32, String>,
+    pub(super) stock_properties: state_properties::Properties,
+}
 
 const FIELDS: &str = "net/minecraft/world/level/block/state/properties/BlockStateProperties";
 const PROPERTY: &str = "net/minecraft/world/level/block/state/properties/Property";
@@ -189,7 +200,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(valid, state);
-        let count = lock(&probe.state).block_states.len();
+        let count = lock(&probe.state).block_states.block_states.len();
         for bad in [up, JValue::Null, fields["AGE_3"]] {
             assert!(
                 loader
@@ -203,9 +214,9 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(lock(&probe.state).block_states.len(), count);
+        assert_eq!(lock(&probe.state).block_states.block_states.len(), count);
         assert_eq!(
-            lock(&probe.state).block_states[&valid.as_ref().unwrap().0].props[0].2,
+            lock(&probe.state).block_states.block_states[&valid.as_ref().unwrap().0].props[0].2,
             north
         );
         assert_eq!(
@@ -252,7 +263,7 @@ mod tests {
 
 fn spec(state: &Arc<Mutex<ShimState>>, handle: ObjHandle) -> Result<Arc<Domain>, ClassLoadError> {
     lock(state)
-        .stock_properties
+        .state_properties.stock_properties
         .by_handle
         .get(&handle)
         .cloned()
@@ -303,13 +314,13 @@ pub(super) fn label(
     handle: ObjHandle,
     value: JValue,
 ) -> Result<Option<&'static str>, ClassLoadError> {
-    let Some(prop) = lock(state).stock_properties.by_handle.get(&handle).cloned() else {
+    let Some(prop) = lock(state).state_properties.stock_properties.by_handle.get(&handle).cloned() else {
         return Ok(None);
     };
     let Some(h) = value.as_ref().filter(|h| !h.is_null()) else {
         return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
     };
-    if let Some(&text) = lock(state).stock_properties.labels.get(&(handle, h)) {
+    if let Some(&text) = lock(state).state_properties.stock_properties.labels.get(&(handle, h)) {
         return Ok(Some(text));
     }
     let primitive = match (prop.value_type, rt.heap.class_id_of(h)) {
@@ -334,7 +345,7 @@ pub(super) fn label(
         };
         if matches {
             lock(state)
-                .stock_properties
+                .state_properties.stock_properties
                 .labels
                 .insert((handle, h), text);
             return Ok(Some(text));
@@ -344,7 +355,7 @@ pub(super) fn label(
 }
 
 pub(super) fn saved_label(st: &ShimState, prop: JValue, value: JValue) -> Option<&'static str> {
-    st.stock_properties
+    st.state_properties.stock_properties
         .labels
         .get(&(prop.as_ref()?, value.as_ref()?))
         .copied()
@@ -357,7 +368,7 @@ pub(super) fn first_value(
     property: ObjHandle,
 ) -> Result<Option<JValue>, ClassLoadError> {
     let domain = lock(state)
-        .stock_properties
+        .state_properties.stock_properties
         .by_handle
         .get(&property)
         .cloned();
@@ -399,7 +410,7 @@ pub(super) fn initialize_block_states(
         )?;
     }
     let properties = lock(state)
-        .state_builder_properties
+        .block_states.state_builder_properties
         .remove(&builder.0)
         .unwrap_or_default();
     let mut first = Vec::new();
@@ -496,7 +507,7 @@ impl HostBoundaryProbe {
             .and_then(JValue::as_ref)
             .ok_or_else(|| "placement returned no state".to_owned())?;
         let st = lock(&self.state);
-        let state = st.block_states.get(&object.0)
+        let state = st.block_states.block_states.get(&object.0)
             .filter(|state| state.block == JValue::Ref(block))
             .ok_or_else(|| "placement returned an unbound block state".to_owned())?;
         let properties = state.props.iter().map(|(name, property, value)| {
@@ -521,7 +532,7 @@ pub(super) fn register(
             let context = recv_handle(args)?;
             let value = object_prop_get(&lock(state), context, HORIZONTAL_DIRECTION);
             if is_null_value(value) {
-                return Err("placement context has no bound horizontal direction".to_owned().into());
+                return Err("placement context has no bound horizontal direction".to_owned());
             }
             Ok(Some(value))
         });
@@ -535,13 +546,13 @@ pub(super) fn register(
             p.descriptor,
             Arc::new(move |rt| {
                 let mut st = lock(&captured);
-                if let Some(&h) = st.stock_properties.by_field.get(p.canonical) {
+                if let Some(&h) = st.state_properties.stock_properties.by_field.get(p.canonical) {
                     return JValue::Ref(h);
                 }
                 let h = rt.heap.alloc_instance(p.class_id, 0);
-                st.stock_properties.by_field.insert(p.canonical, h);
-                st.stock_properties.by_handle.insert(h, p.domain.clone());
-                st.properties.insert(h.0, p.name.to_owned());
+                st.state_properties.stock_properties.by_field.insert(p.canonical, h);
+                st.state_properties.stock_properties.by_handle.insert(h, p.domain.clone());
+                st.state_properties.properties.insert(h.0, p.name.to_owned());
                 rt.property_possible_values.insert(
                     h.0,
                     (
@@ -648,8 +659,8 @@ pub(super) fn register(
                     ),
                 );
                 let mut st = lock(state);
-                st.properties.insert(h.0, name);
-                st.stock_properties.by_handle.insert(
+                st.state_properties.properties.insert(h.0, name);
+                st.state_properties.stock_properties.by_handle.insert(
                     h,
                     Arc::new(Domain {
                         value_type: base.value_type,
@@ -670,7 +681,7 @@ pub(super) fn register(
             "()Ljava/lang/String;",
             |loader, state, rt, args| {
                 let h = recv_handle(args)?;
-                if let Some(name) = lock(state).properties.get(&h.0).cloned() {
+                if let Some(name) = lock(state).state_properties.properties.get(&h.0).cloned() {
                     return Ok(Some(JValue::Ref(rt.heap.intern_string(name, None))));
                 }
                 loader
@@ -725,7 +736,7 @@ pub(super) fn register(
             "()Ljava/util/Collection;",
             |loader, state, rt, args| {
                 let h = recv_handle(args)?;
-                if let Some(&cached) = lock(state).stock_properties.collections.get(&h) {
+                if let Some(&cached) = lock(state).state_properties.stock_properties.collections.get(&h) {
                     return Ok(Some(cached));
                 }
                 let p = spec(state, h)?;
@@ -736,7 +747,7 @@ pub(super) fn register(
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut st = lock(state);
                 let collection = alloc_immutable_set(rt, &mut st, values);
-                st.stock_properties.collections.insert(h, collection);
+                st.state_properties.stock_properties.collections.insert(h, collection);
                 Ok(Some(collection))
             },
         );

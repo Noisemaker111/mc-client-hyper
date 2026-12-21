@@ -9,7 +9,7 @@ use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 
 use crate::cranelift_jit::{
     FieldRuntimeCtx, HOOK_LIST_CONTAINS, HOOK_LIST_INDEX_OF, HOOK_LIST_LEN, HOOK_LIST_NEW,
-    HOOK_LIST_PUSH, HostHookFn, ir_type_tag,
+    HOOK_LIST_PUSH, HostHookFn, NativeThrow, ir_type_tag,
 };
 
 /// A runtime value produced while interpreting an [`IrFunc`].
@@ -86,6 +86,18 @@ pub enum InterpError {
     MissingRet(String),
     /// The operation (or return type) is not supported by the interpreter.
     UnsupportedOp(String),
+    /// The function completed abruptly with a Java exception (JVMS 2.10),
+    /// e.g. `ArithmeticException` from a zero integer divisor.
+    JavaThrow(NativeThrow),
+    /// A test harness stopped evaluation after the step count it chose
+    /// for invented inputs ([`eval_ir_with_values_test_timeout`]). Never
+    /// produced by the execution entry points.
+    TestTimeout {
+        /// Function that was still running.
+        func: String,
+        /// Steps executed before the harness stopped it.
+        steps: usize,
+    },
 }
 
 impl fmt::Display for InterpError {
@@ -97,6 +109,10 @@ impl fmt::Display for InterpError {
             Self::MissingResult => write!(f, "defining instruction has no result value"),
             Self::MissingRet(name) => write!(f, "function `{name}` has no Ret"),
             Self::UnsupportedOp(msg) => write!(f, "unsupported operation: {msg}"),
+            Self::JavaThrow(thrown) => write!(f, "java exception {thrown}"),
+            Self::TestTimeout { func, steps } => {
+                write!(f, "test harness stopped `{func}` after {steps} steps")
+            }
         }
     }
 }
@@ -253,45 +269,58 @@ fn find_hook(hooks: &[(u32, HostHookFn)], hook_id: u32) -> Result<HostHookFn, In
         .ok_or_else(|| InterpError::UnsupportedOp(format!("host hook {hook_id} not registered")))
 }
 
-/// Default instruction budget for [`eval_ir`] legacy calls.
-pub const DEFAULT_MAX_STEPS: usize = 1_000_000;
-
 /// Evaluates `func` with no parameters, no host context, and no hooks,
 /// returning the `Ret` operand (or `Void` for `RetVoid`).
 ///
-/// Full multi-block semantics: loops are followed block by block under
-/// a step budget so infinite loops fail closed. `Div` by zero yields 0
-/// and `MIN / -1` yields `MIN` (and `0` for `Rem` overflow), exactly
-/// matching the native Cranelift lowering.
+/// Full multi-block semantics: loops are followed block by block until
+/// the function returns or throws, as on the JVM (no step limit).
+/// Integer `Div`/`Rem` follow JVMS 6.5 idiv/irem/ldiv/lrem: a zero
+/// divisor throws `ArithmeticException` ([`InterpError::JavaThrow`]) and
+/// `MIN / -1` yields `MIN` with remainder `0`, matching the native
+/// Cranelift and object lowerings.
 pub fn eval_ir(func: &IrFunc) -> Result<IrRuntimeVal, InterpError> {
-    eval_ir_with_ctx(func, &[], std::ptr::null_mut(), &[], DEFAULT_MAX_STEPS)
+    eval_ir_with_ctx(func, &[], std::ptr::null_mut(), &[])
 }
 
 /// Evaluates `func` with `i32` parameters (`Param(0..)`), a host `ctx`
-/// pointer, and registered `HostHookFn`s. Guarded by `max_steps`
-/// executed instructions; exceeding the budget fails closed.
+/// pointer, and registered `HostHookFn`s. Runs until the function
+/// returns or throws.
 pub fn eval_ir_with_ctx(
     func: &IrFunc,
     params: &[i32],
     ctx: *mut (),
     hooks: &[(u32, HostHookFn)],
-    max_steps: usize,
 ) -> Result<IrRuntimeVal, InterpError> {
     let values: Vec<IrRuntimeVal> = params.iter().map(|&x| IrRuntimeVal::I32(x)).collect();
-    eval_ir_with_values_impl(func, &values, true, ctx, hooks, max_steps)
+    eval_ir_with_values_impl(func, &values, true, ctx, hooks, None)
 }
 
 /// Evaluates `func` with typed runtime parameter values (`Param(0..)`),
 /// a host `ctx` pointer, and registered `HostHookFn`s. Supports mixed
-/// `I32`/`I64`/`Bool`/`F64`/`Ref` parameters and return values.
+/// `I32`/`I64`/`Bool`/`F64`/`Ref` parameters and return values. Runs
+/// until the function returns or throws.
 pub fn eval_ir_with_values(
     func: &IrFunc,
     params: &[IrRuntimeVal],
     ctx: *mut (),
     hooks: &[(u32, HostHookFn)],
-    max_steps: usize,
 ) -> Result<IrRuntimeVal, InterpError> {
-    eval_ir_with_values_impl(func, params, false, ctx, hooks, max_steps)
+    eval_ir_with_values_impl(func, params, false, ctx, hooks, None)
+}
+
+/// Test harness entry: like [`eval_ir_with_values`], but stops with
+/// [`InterpError::TestTimeout`] after `timeout_steps` instructions. Only
+/// for harnesses that feed invented inputs to arbitrary lifted methods,
+/// where a loop may legitimately never end for those inputs; it is a
+/// test timeout, not a runtime limit (the JVM has none).
+pub fn eval_ir_with_values_test_timeout(
+    func: &IrFunc,
+    params: &[IrRuntimeVal],
+    ctx: *mut (),
+    hooks: &[(u32, HostHookFn)],
+    timeout_steps: usize,
+) -> Result<IrRuntimeVal, InterpError> {
+    eval_ir_with_values_impl(func, params, false, ctx, hooks, Some(timeout_steps))
 }
 
 fn eval_ir_with_values_impl(
@@ -300,7 +329,7 @@ fn eval_ir_with_values_impl(
     legacy_i32: bool,
     ctx: *mut (),
     hooks: &[(u32, HostHookFn)],
-    max_steps: usize,
+    test_timeout_steps: Option<usize>,
 ) -> Result<IrRuntimeVal, InterpError> {
     if func.blocks.is_empty() {
         return Err(InterpError::EmptyFunction(func.name.clone()));
@@ -321,12 +350,14 @@ fn eval_ir_with_values_impl(
         let block = &func.blocks[idx];
         let mut next: Option<u32> = None;
         for inst in &block.insts {
-            steps += 1;
-            if steps > max_steps {
-                return Err(InterpError::UnsupportedOp(format!(
-                    "step limit {max_steps} exceeded in `{}` (possible infinite loop)",
-                    func.name
-                )));
+            if let Some(timeout) = test_timeout_steps {
+                steps += 1;
+                if steps > timeout {
+                    return Err(InterpError::TestTimeout {
+                        func: func.name.clone(),
+                        steps: timeout,
+                    });
+                }
             }
             match inst.op {
                 IrOp::ConstBool(b) => {
@@ -412,25 +443,31 @@ fn eval_ir_with_values_impl(
                             "div/rem operands {ta:?} and {tb:?}"
                         )));
                     }
+                    // JVMS 6.5 idiv/irem/ldiv/lrem: a zero divisor throws
+                    // ArithmeticException; MIN / -1 overflows to MIN and
+                    // MIN % -1 is 0, with no exception (wrapping_* gives
+                    // exactly these).
+                    let divisor_is_zero = if ta == IrType::I64 {
+                        bv == 0
+                    } else {
+                        bv as i32 == 0
+                    };
+                    if divisor_is_zero {
+                        return Err(InterpError::JavaThrow(NativeThrow::ARITHMETIC_DIV_ZERO));
+                    }
                     let value = if ta == IrType::I64 {
-                        let r = if bv == 0 {
-                            0
-                        } else if is_div {
-                            av.checked_div(bv).unwrap_or(i64::MIN)
+                        IrRuntimeVal::I64(if is_div {
+                            av.wrapping_div(bv)
                         } else {
-                            av.checked_rem(bv).unwrap_or(0)
-                        };
-                        IrRuntimeVal::I64(r)
+                            av.wrapping_rem(bv)
+                        })
                     } else {
                         let (x, y) = (av as i32, bv as i32);
-                        let r = if y == 0 {
-                            0
-                        } else if is_div {
-                            x.checked_div(y).unwrap_or(i32::MIN)
+                        IrRuntimeVal::I32(if is_div {
+                            x.wrapping_div(y)
                         } else {
-                            x.checked_rem(y).unwrap_or(0)
-                        };
-                        IrRuntimeVal::I32(r)
+                            x.wrapping_rem(y)
+                        })
                     };
                     define(&mut env, inst.result, inst.ty, value)?;
                 }

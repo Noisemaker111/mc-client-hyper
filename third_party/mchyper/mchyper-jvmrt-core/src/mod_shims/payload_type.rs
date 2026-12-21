@@ -19,7 +19,7 @@ fn location(state: &ShimState, value: JValue) -> Result<Option<&(String, String)
     }
     value
         .as_ref()
-        .and_then(|h| state.locations.get(&h.0))
+        .and_then(|h| state.resource_location.locations.get(&h.0))
         .map(Some)
         .ok_or_else(|| "payload type id is not a ResourceLocation".to_owned())
 }

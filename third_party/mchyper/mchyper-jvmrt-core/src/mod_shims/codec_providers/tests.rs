@@ -1,4 +1,5 @@
 use super::*;
+use crate::mod_shims::codecs::{StreamCodecData, alloc_stream_codec};
 use crate::platform_loader::PlatformClassIndex;
 use std::{
     env, fs,
