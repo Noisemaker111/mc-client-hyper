@@ -3,7 +3,7 @@
 //! pairs each guest's connection with a fresh one from the host and copies
 //! bytes between them. Those bytes are the end-to-end encrypted session
 //! (docs/play-with-friends.md): the relay can't read them, only count them.
-//! State is in memory; nothing about players is logged.
+//! State is in memory and nothing about players is logged: a restart forgets every nameplate.
 pub mod limits;
 
 use horizon_friends::{
