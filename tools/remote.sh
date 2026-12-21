@@ -12,7 +12,7 @@
 # nothing else leaves this machine: no files, no credentials, no environment). Each name (default: the worktree's
 # folder) keeps one checkout there, ~/remote-work/<name>, with its own target/: the next run checks out the new
 # commit over it, so only what changed rebuilds (sccache shares the registry crates between names). One run per
-# name at a time. The command runs in bash at the checkout's root, niced in the host's CI slice, with the host's
+# name at a time. The command runs in bash at the checkout's root, in the host's CI slice on its own CPUs, with the host's
 # toolchains, a virtual screen and scratch homes for the game and launcher. .local/ links to the host's vanilla
 # data; a command that runs harnesses (it names parity, lan_e2e or horizon-prepare) also gets .local/horizon-client,
 # prepared as CI prepares it (tools/ci/vanilla-data.sh). Output streams back and is kept in ~/remote-work/<name>.logs/.
@@ -122,7 +122,7 @@ session=$PPID
 watcher=$!
 status=0
 systemd-run --user --scope --quiet --slice=horizon-ci.slice --unit="$unit" \
-  "${pin[@]}" nice -n 10 bash -c "$command" 2>&1 < /dev/null 8>&- 9>&- | tee "$log" || status=${PIPESTATUS[0]}
+  "${pin[@]}" bash -c "$command" 2>&1 < /dev/null 8>&- 9>&- | tee "$log" || status=${PIPESTATUS[0]}
 kill "$watcher" 2>/dev/null || true
 systemctl --user stop "$unit" 2>/dev/null || true
 exit "$status"
