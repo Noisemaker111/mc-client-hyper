@@ -1,0 +1,270 @@
+/// Real Mojang `.ogg` Vorbis audio decoder & offline PCM verification sound bank (Phase 9).
+/// Discovers local Minecraft asset indexes (`~/.mmt/client/assets` or `~/.minecraft/assets`),
+/// resolves real `.ogg` hashes (`step/grass1`, `step/stone1`, `dig/grass1`, `dig/stone1`,
+/// `block/chest/open`, `ambient/nether/basalt_deltas/active1`) via pure-Blood `std.json.Cursor`,
+/// and decodes them silently into 16-bit signed PCM via `stb_vorbis` (never plays audio unattended).
+namespace voxel_client
+
+pub extern service VorbisHost {
+    fn decode_stats(ogg: [u8], mut out_stats: [u8]) -> i32 = "mc_vorbis_decode_stats"
+    fn decode_pcm16(ogg: [u8], mut out_pcm: [u8], mut out_meta: [u8]) -> i32 = "mc_vorbis_decode_pcm16"
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioError {
+    InvalidOgg
+    DecodeFailed
+    AssetIndexNotFound
+    SoundNotFound
+    IoFailed
+}
+
+/// Verified waveform metrics decoded silently from a real Mojang `.ogg` Vorbis stream.
+@derive(Copy, Eq, Show)
+pub struct VorbisPcmStats {
+    pub sample_rate: u32
+    pub channels: u32
+    pub decoded_frames: u64
+    pub total_samples: u64
+    pub peak_abs: u32
+    pub rms_x10000: u32
+    pub zero_crossings: u64
+    pub pcm_fnv1a: u64
+    pub duration_ms: u64
+}
+
+/// Summary of one decoded Mojang sound event in the silent audio bank.
+pub struct DecodedSoundEntry {
+    pub sound_key: str
+    pub object_hash: str
+    pub ogg_bytes: u64
+    pub stats: VorbisPcmStats
+}
+
+/// Collection of real Mojang `.ogg` sounds silently verified from a local Minecraft asset index.
+pub struct AudioVerifyReport {
+    pub assets_root: str
+    pub index_file: str
+    pub entries: Vec<DecodedSoundEntry>
+}
+
+priv fn read_u32_le_aud(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le_aud(buf: [u8], off: u64) -> u64 {
+    read_u32_le_aud(buf, off).to_u64() | (read_u32_le_aud(buf, off + 4u64).to_u64() << 32u64)
+}
+
+/// Returns `true` when `ogg` starts with the standard OggS container capture pattern (`"OggS"`).
+pub fn has_ogg_magic(ogg: [u8]) -> bool {
+    ogg.len() >= 32u64
+        && ogg[0u64] == 0x4fu8
+        && ogg[1u64] == 0x67u8
+        && ogg[2u64] == 0x67u8
+        && ogg[3u64] == 0x53u8
+}
+
+/// Silently decodes a raw `.ogg` Vorbis byte buffer into full 16-bit PCM in memory and returns
+/// verified waveform metrics (sample rate, channel count, frames, peak, RMS, zero crossings, FNV-1a).
+pub fn decode_ogg_vorbis_stats(ogg: [u8]) -> VorbisPcmStats
+    needs { VorbisHost }
+    fails { AudioError }
+{
+    if !has_ogg_magic(ogg) {
+        fail .InvalidOgg
+    }
+    let stats_buf: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
+    let rc = VorbisHost.decode_stats(ogg, mut stats_buf.items.slice_mut(0u64, 48u64))
+    if rc != 0 {
+        fail .DecodeFailed
+    }
+    let s = stats_buf.view_of()
+    let sr = read_u32_le_aud(s, 0u64)
+    let ch = read_u32_le_aud(s, 4u64)
+    let frames = read_u64_le_aud(s, 8u64)
+    let total_samples = read_u64_le_aud(s, 16u64)
+    let peak_abs = read_u32_le_aud(s, 24u64)
+    let rms_x10000 = read_u32_le_aud(s, 28u64)
+    let zero_crossings = read_u64_le_aud(s, 32u64)
+    let pcm_fnv1a = read_u64_le_aud(s, 40u64)
+    let dur_ms = if sr > 0u32 { (frames * 1000u64) / sr.to_u64() } else { 0u64 }
+    VorbisPcmStats {
+        sample_rate: sr,
+        channels: ch,
+        decoded_frames: frames,
+        total_samples,
+        peak_abs,
+        rms_x10000,
+        zero_crossings,
+        pcm_fnv1a,
+        duration_ms: dur_ms,
+    }
+}
+
+/// Silently decodes up to `max_frames` of little-endian 16-bit interleaved PCM from `ogg`,
+/// returning `(pcm_bytes, sample_rate, channels, frames_written, total_frames)`.
+pub fn decode_ogg_vorbis_pcm16(ogg: [u8], max_frames: u64) -> (Vec<u8>, u32, u32, u32, u32)
+    needs { VorbisHost }
+    fails { AudioError }
+{
+    if !has_ogg_magic(ogg) {
+        fail .InvalidOgg
+    }
+    let cap_bytes = max_frames * 4u64 // up to stereo 16-bit
+    let pcm_buf: Vec<u8> = Vec.filled<u8>(cap_bytes, 0u8)
+    let meta_buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let rc = VorbisHost.decode_pcm16(
+        ogg,
+        mut pcm_buf.items.slice_mut(0u64, cap_bytes),
+        mut meta_buf.items.slice_mut(0u64, 16u64),
+    )
+    if rc != 0 {
+        fail .DecodeFailed
+    }
+    let m = meta_buf.view_of()
+    let sr = read_u32_le_aud(m, 0u64)
+    let ch = read_u32_le_aud(m, 4u64)
+    let written = read_u32_le_aud(m, 8u64)
+    let total = read_u32_le_aud(m, 12u64)
+    let used_bytes = written.to_u64() * ch.to_u64() * 2u64
+    let trimmed = if used_bytes < pcm_buf.len() { pcm_buf.slice(0u64, used_bytes) } else { pcm_buf }
+    (trimmed, sr, ch, written, total)
+}
+
+/// Parses a Mojang asset index JSON (`{"objects": {"minecraft/sounds/...": {"hash": "...", "size": ...}}}`)
+/// using pure-Blood `std.json.Cursor` and extracts the SHA-1 object hashes for all requested `wanted_keys`.
+pub fn lookup_asset_index_hashes(index_raw: [u8], wanted_keys: [str]) -> Map<str, str> {
+    let found: Map<str, str> = Map.new()
+    let cur = std.json.Cursor.new(index_raw)
+    loop {
+        let .Ok(opt) = try cur.next_field() else { break }
+        let .Some(fld) = opt else { break }
+        if fld.key_eq("objects") {
+            let ocur = fld.value
+            loop {
+                let .Ok(eopt) = try ocur.next_field() else { break }
+                let .Some(efld) = eopt else { break }
+                let matched_key: Option<str> = .None
+                for wi in 0u64..wanted_keys.len() {
+                    if efld.key_eq(wanted_keys[wi]) {
+                        matched_key = .Some(wanted_keys[wi].clone())
+                        break
+                    }
+                }
+                if matched_key is .Some(mk) {
+                    let hcur = efld.value
+                    loop {
+                        let .Ok(hopt) = try hcur.next_field() else { break }
+                        let .Some(hfld) = hopt else { break }
+                        if hfld.key_eq("hash") {
+                            if (try hfld.value.as_str()) is .Ok(hv) {
+                                found.insert(move mk, hv)
+                            }
+                            break
+                        }
+                    }
+                    if found.len() >= wanted_keys.len() {
+                        return found
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn audio_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Discovers a real local Minecraft `assets/` directory (`$MC_ASSETS_DIR`, `~/.mmt/client/assets`,
+/// `%APPDATA%/.minecraft/assets`, `~/.minecraft/assets`) and its newest asset index JSON.
+pub fn discover_mc_assets_index(explicit_assets_dir: str) -> Option<(str, str)>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let dirs: Vec<str> = []
+    if !explicit_assets_dir.is_empty() { dirs.push(explicit_assets_dir.clone()) }
+    if std.sys.Env.var("MC_ASSETS_DIR") is .Some(ed) {
+        if !ed.is_empty() { dirs.push(ed) }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(up) {
+        dirs.push("${up}/.mmt/client/assets")
+    }
+    if std.sys.Env.var("APPDATA") is .Some(ap) {
+        dirs.push("${ap}/.minecraft/assets")
+    }
+    if std.sys.Env.var("HOME") is .Some(hm) {
+        dirs.push("${hm}/.mmt/client/assets")
+        dirs.push("${hm}/.minecraft/assets")
+    }
+    dirs.push("/srv/t3/.mmt/client/assets")
+
+    let known_indexes: Vec<str> = ["17.json", "34.json", "16.json", "12.json", "5.json"]
+    for di in 0u64..dirs.len() {
+        let root = dirs[di]
+        for ii in 0u64..known_indexes.len() {
+            let idx_p = "${root}/indexes/${known_indexes[ii]}"
+            if audio_file_exists(idx_p) {
+                return .Some((root.clone(), idx_p))
+            }
+        }
+        let idx_dir = "${root}/indexes"
+        if (try std.sys.Fs.list(idx_dir)) is .Ok(entries) {
+            for ei in 0u64..entries.len() {
+                let nm = entries[ei].name
+                if nm.ends_with(".json") {
+                    return .Some((root.clone(), "${idx_dir}/${nm}"))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Silently loads and decodes a curated set of authentic Minecraft `.ogg` Vorbis sound assets
+/// (grass step, stone step, grass break, stone break, chest open, Nether ambience) directly from
+/// the local Minecraft asset index without ever opening an audio playback device.
+pub fn verify_local_mojang_ogg_sounds(explicit_assets_dir: str) -> Option<AudioVerifyReport>
+    needs { std.sys.Env, std.sys.Fs, VorbisHost }
+{
+    let .Some((root, index_file)) = discover_mc_assets_index(explicit_assets_dir) else {
+        return .None
+    }
+    let .Ok(idx_bytes) = try std.sys.Fs.read(index_file) else {
+        return .None
+    }
+    let wanted: Vec<str> = [
+        "minecraft/sounds/step/grass1.ogg",
+        "minecraft/sounds/step/stone1.ogg",
+        "minecraft/sounds/dig/grass1.ogg",
+        "minecraft/sounds/dig/stone1.ogg",
+        "minecraft/sounds/block/chest/open.ogg",
+        "minecraft/sounds/random/chestopen.ogg",
+        "minecraft/sounds/ambient/nether/basalt_deltas/active1.ogg",
+    ]
+    let hashes = lookup_asset_index_hashes(idx_bytes.view_of(), wanted.view_of())
+    let entries: Vec<DecodedSoundEntry> = []
+
+    for wi in 0u64..wanted.len() {
+        let key = wanted[wi]
+        let .Some(h) = hashes.lookup(key) else { continue }
+        if h.len() < 4u64 { continue }
+        let prefix = h[0u64..2u64]
+        let obj_path = "${root}/objects/${prefix}/${h}"
+        let .Ok(ogg_raw) = try std.sys.Fs.read(obj_path) else { continue }
+        let ogg_len = ogg_raw.len()
+        if (try decode_ogg_vorbis_stats(ogg_raw.view_of())) is .Ok(st) {
+            entries.push(DecodedSoundEntry {
+                sound_key: key.clone(),
+                object_hash: h,
+                ogg_bytes: ogg_len,
+                stats: st,
+            })
+        }
+    }
+    .Some(AudioVerifyReport { assets_root: root, index_file, entries })
+}

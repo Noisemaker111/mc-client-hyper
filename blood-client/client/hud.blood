@@ -54,6 +54,7 @@ pub struct HudState {
     pub xp_level: i32
     pub chat_lines: Vec<str>
     pub slot_tool_tiles: Vec<u32>
+    pub container: ContainerScreenState
     pub target_hit: Option<RaycastHit>
     pub blocks_broken: u64
     pub blocks_placed: u64
@@ -67,7 +68,7 @@ priv fn px_to_ndc_y(py: f32, height: f32) -> f32 {
     1.0f32 - (py / height) * 2.0f32
 }
 
-priv fn push_solid_rect(
+pub fn push_solid_rect(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
     sw: f32,
@@ -99,7 +100,7 @@ priv fn push_solid_rect(
 }
 
 /// Draws an exact pixel-aligned official Mojang sprite rectangle from the `1024x1024` atlas.
-priv fn push_sprite_rect(
+pub fn push_sprite_rect(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
     sw: f32,
@@ -176,7 +177,7 @@ priv fn push_textured_tile_quad_px(
 }
 
 /// Draws a crisp 3-face isometric voxel block icon centered inside a Vanilla hotbar slot.
-priv fn push_iso_block_icon(
+pub fn push_iso_block_icon(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
     sw: f32,
@@ -293,7 +294,7 @@ priv fn glyph_row(ch: u8, row: u64) -> u64 {
     (packed >> shift) & 0x1fu64
 }
 
-priv fn push_text_5x7_colored(
+pub fn push_text_5x7_colored(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
     sw: f32,
@@ -347,7 +348,7 @@ priv fn push_text_5x7(
 }
 
 /// Draws a flat 16x16 real Mojang item sprite tile (e.g. `iron_pickaxe.png`) centered in a hotbar slot.
-priv fn push_item_tile_icon(
+pub fn push_item_tile_icon(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
     sw: f32,
@@ -390,17 +391,19 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     // Exact integer Vanilla GUI scale: 3x on 1080p, 2x on 720p!
     let gui_scale: f32 = if sh >= 960.0f32 { 3.0f32 } else { 2.0f32 }
 
-    // 1. Official Mojang `crosshair.png` (15x15) centered on screen.
-    let ch_w = SPRITE_CROSSHAIR_W.to_f32() * gui_scale
-    let ch_h = SPRITE_CROSSHAIR_H.to_f32() * gui_scale
-    push_sprite_rect(
-        mut vertices, mut indices, sw, sh,
-        (sw - ch_w) * 0.5f32,
-        (sh - ch_h) * 0.5f32,
-        ch_w, ch_h,
-        SPRITE_CROSSHAIR_X, SPRITE_CROSSHAIR_Y, SPRITE_CROSSHAIR_W, SPRITE_CROSSHAIR_H,
-        0.92f32,
-    )
+    // 1. Official Mojang `crosshair.png` (15x15) centered on screen (hidden while a container GUI is open).
+    if !state.container.is_open() {
+        let ch_w = SPRITE_CROSSHAIR_W.to_f32() * gui_scale
+        let ch_h = SPRITE_CROSSHAIR_H.to_f32() * gui_scale
+        push_sprite_rect(
+            mut vertices, mut indices, sw, sh,
+            (sw - ch_w) * 0.5f32,
+            (sh - ch_h) * 0.5f32,
+            ch_w, ch_h,
+            SPRITE_CROSSHAIR_X, SPRITE_CROSSHAIR_Y, SPRITE_CROSSHAIR_W, SPRITE_CROSSHAIR_H,
+            0.92f32,
+        )
+    }
 
     // 2. Official Mojang `hotbar.png` (182x22) bottom-centered flush at bottom of viewport (exact Vanilla layout).
     let bar_w = SPRITE_HOTBAR_W.to_f32() * gui_scale
@@ -414,25 +417,35 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         1.0f32,
     )
 
-    // 3. Real 3-face isometric block icons (or real 16x16 Mojang tool icons) inside each of the 9 hotbar slots
-    //    (each slot in hotbar.png is spaced 20px apart starting at x+11, y+11 in 1x GUI coords).
+    // 3. Live server hotbar stacks (when synced via `ContainerSetContent` / `ContainerSetSlot`)
+    //    or default real Mojang block/tool icons inside each of the 9 hotbar slots.
     for si in 0u32..HOTBAR_SLOTS {
         let slot_cx = bar_x + (11.0f32 + si.to_f32() * 20.0f32) * gui_scale
         let slot_cy = bar_y + 11.0f32 * gui_scale
-        let tool_tile: u32 = if si.to_u64() < state.slot_tool_tiles.len() { state.slot_tool_tiles[si.to_u64()] } else { 0u32 }
-        if tool_tile > 0u32 {
-            push_item_tile_icon(
-                mut vertices, mut indices, sw, sh,
-                slot_cx, slot_cy, 15.0f32 * gui_scale,
-                tool_tile,
-            )
+        if state.container.has_server_inventory {
+            let live_item = state.container.hotbar_item(si)
+            if !live_item.is_empty() {
+                push_slot_item_with_count(
+                    mut vertices, mut indices, sw, sh, gui_scale,
+                    slot_cx, slot_cy, live_item, reg,
+                )
+            }
         } else {
-            let state_id = hotbar_slot_state(si)
-            push_iso_block_icon(
-                mut vertices, mut indices, sw, sh,
-                slot_cx, slot_cy, 6.8f32 * gui_scale,
-                reg, state_id,
-            )
+            let tool_tile: u32 = if si.to_u64() < state.slot_tool_tiles.len() { state.slot_tool_tiles[si.to_u64()] } else { 0u32 }
+            if tool_tile > 0u32 {
+                push_item_tile_icon(
+                    mut vertices, mut indices, sw, sh,
+                    slot_cx, slot_cy, 15.0f32 * gui_scale,
+                    tool_tile,
+                )
+            } else {
+                let state_id = hotbar_slot_state(si)
+                push_iso_block_icon(
+                    mut vertices, mut indices, sw, sh,
+                    slot_cx, slot_cy, 6.8f32 * gui_scale,
+                    reg, state_id,
+                )
+            }
         }
     }
 
@@ -651,6 +664,11 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             push_solid_rect(mut vertices, mut indices, sw, sh, 4.0f32, ly, bw, lh - 1.0f32, 0.30f32, 0.30f32, 0.30f32, 0.56f32)
             push_text_5x7(mut vertices, mut indices, sw, sh, 7.0f32, ly + 2.0f32, px, txt)
         }
+    }
+
+    // 8. Real Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`, `generic_54.png`)
+    if state.container.is_open() {
+        append_container_overlay_mesh(mut vertices, mut indices, sw, sh, gui_scale, state.container, reg)
     }
 
     HudMesh { vertices, indices }

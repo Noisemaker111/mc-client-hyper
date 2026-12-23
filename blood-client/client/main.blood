@@ -137,17 +137,16 @@ priv fn parse_tool_tile_name(name: str) -> u32 {
     if name == "iron_pickaxe" { return TILE_ITEM_IRON_PICKAXE }
     if name == "diamond_pickaxe" { return TILE_ITEM_DIAMOND_PICKAXE }
     if name == "iron_sword" { return TILE_ITEM_IRON_SWORD }
+    if name == "diamond_sword" { return TILE_ITEM_DIAMOND_SWORD }
     0u32
 }
 
-/// Computes Vanilla horizon fog `(fog_start, fog_end)` from loaded chunk count so foreground and
-/// midground terrain remain crisp while the outer chunk ring dissolves smoothly into `#C0D8FF` mist.
-priv fn compute_horizon_fog_range(loaded_chunks: u64) -> (f32, f32) {
-    let side = std.f32.sqrt(loaded_chunks.to_f32())
-    let half_blocks = side * 8.0f32
-    let fog_end = if half_blocks < 36.0f32 { 32.0f32 } else { half_blocks - 4.0f32 }
-    let fog_start = fog_end * 0.72f32
-    (fog_start, fog_end)
+priv fn parse_open_ui_kind(name: str) -> u8 {
+    if name == "inventory" || name == "inv" { return CONTAINER_PLAYER_INV }
+    if name == "crafting" || name == "crafting_table" { return CONTAINER_CRAFTING_TABLE }
+    if name == "chest" || name == "chest27" { return CONTAINER_CHEST_27 }
+    if name == "large_chest" || name == "chest54" { return CONTAINER_CHEST_54 }
+    CONTAINER_NONE
 }
 
 /// Finds a safe standing ground Y near `(wx, wz)` by scanning downward from `hint_y + 24`.
@@ -180,6 +179,7 @@ priv fn parse_vec3_csv(s: str) -> Option<math.Vec3> {
 priv fn push_draw_lists_3pass(
     world: VoxelWorld,
     cam: Camera,
+    enable_shadows: bool,
     mut op_slots: std.bytes.Bytes,
     mut cut_slots: std.bytes.Bytes,
     mut tr_slots: std.bytes.Bytes,
@@ -198,46 +198,86 @@ priv fn push_draw_lists_3pass(
     let _ = WgpuHost.set_cutout_draw_list(cut_slots.view_of(), cc)
     let _ = WgpuHost.set_translucent_draw_list(tr_slots.view_of(), tc)
 
-    let sh_center = compute_shadow_center(cam)
-    let (soc, scc) = world.cull_shadow_slots(
-        sh_center.x,
-        sh_center.z,
-        SHADOW_RADIUS_BLOCKS,
-        mut sh_op_slots,
-        mut sh_cut_slots,
-    )
-    let _ = WgpuHost.set_shadow_opaque_draw_list(sh_op_slots.view_of(), soc)
-    let _ = WgpuHost.set_shadow_cutout_draw_list(sh_cut_slots.view_of(), scc)
+    if enable_shadows {
+        let sh_center = compute_shadow_center(cam)
+        let (soc, scc) = world.cull_shadow_slots(
+            sh_center.x,
+            sh_center.z,
+            SHADOW_RADIUS_BLOCKS,
+            mut sh_op_slots,
+            mut sh_cut_slots,
+        )
+        let _ = WgpuHost.set_shadow_opaque_draw_list(sh_op_slots.view_of(), soc)
+        let _ = WgpuHost.set_shadow_cutout_draw_list(sh_cut_slots.view_of(), scc)
+    } else {
+        sh_op_slots.clear()
+        sh_cut_slots.clear()
+        let _ = WgpuHost.set_shadow_opaque_draw_list(sh_op_slots.view_of(), 0u32)
+        let _ = WgpuHost.set_shadow_cutout_draw_list(sh_cut_slots.view_of(), 0u32)
+    }
     (vis, oc, cc, tc)
+}
+
+priv struct HeadlessConfig {
+    host: str
+    port: u16
+    username: str
+    assets_path: str
+    assets_dir: str
+    world_dir: str
+    min_chunks: u64
+    settle_ms: u64
+    eye_csv: str
+    look_csv: str
+    sun_csv: str
+    selected_slot_in: u32
+    held_tool_name: str
+    crack_stage_in: i32
+    armor_override: i32
+    air_override: i32
+    dim_override_str: str
+    wait_respawn: bool
+    open_ui_str: str
+    show_f3: bool
+    demo_edit: bool
+    out_path: str
+    width: u32
+    height: u32
+    bench_frames: u64
 }
 
 /// Connects live over TCP to a multi-chunk MC 1.21.1 server (`mchyper-blood --world <real-vanilla-dir>`
 /// or Vanilla 1.21.1), loads 100% real Mojang blockstates/models/textures/HUD/sun/clouds from `client.jar`,
 /// propagates/applies real SkyLight+BlockLight, renders a 1080p proof PNG with 3-pass WebGPU rendering,
 /// and reports honest geometry, texture, and frame-time measurements.
-priv fn run_live_headless_client(
-    host: str,
-    port: u16,
-    username: str,
-    assets_path: str,
-    world_dir: str,
-    min_chunks: u64,
-    settle_ms: u64,
-    eye_csv: str,
-    look_csv: str,
-    sun_csv: str,
-    selected_slot_in: u32,
-    held_tool_name: str,
-    crack_stage_in: i32,
-    armor_override: i32,
-    air_override: i32,
-    show_f3: bool,
-    demo_edit: bool,
-    out_path: str,
-    width: u32,
-    height: u32,
-    bench_frames: u64,
-) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost } {
+priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, VorbisHost }
+{
+    let host = cfg.host
+    let port = cfg.port
+    let username = cfg.username
+    let assets_path = cfg.assets_path
+    let assets_dir = cfg.assets_dir
+    let world_dir = cfg.world_dir
+    let min_chunks = cfg.min_chunks
+    let settle_ms = cfg.settle_ms
+    let eye_csv = cfg.eye_csv
+    let look_csv = cfg.look_csv
+    let sun_csv = cfg.sun_csv
+    let selected_slot_in = cfg.selected_slot_in
+    let held_tool_name = cfg.held_tool_name
+    let crack_stage_in = cfg.crack_stage_in
+    let armor_override = cfg.armor_override
+    let air_override = cfg.air_override
+    let dim_override_str = cfg.dim_override_str
+    let wait_respawn = cfg.wait_respawn
+    let open_ui_str = cfg.open_ui_str
+    let show_f3 = cfg.show_f3
+    let demo_edit = cfg.demo_edit
+    let out_path = cfg.out_path
+    let width = cfg.width
+    let height = cfg.height
+    let bench_frames = cfg.bench_frames
     let t_start = std.sys.Clock.now()
 
     // 1. Load 100% real Mojang 1.21.1 blockstates, models, dynamic 1024x1024 atlas, HUD sprites, sun, and clouds.
@@ -305,13 +345,17 @@ priv fn run_live_headless_client(
     loop {
         let now = std.sys.Clock.now()
         if now >= deadline_ns { break }
+        let respawn_ok = !wait_respawn || conn.respawn_count > 0u64
         let is_ready = conn.phase == ClientPhase.Play
+            && respawn_ok
             && conn.chunks_received >= min_chunks
             && conn.got_pos
             && conn.tx.len() == 0u64
         if is_ready {
             if ready_since_ns == 0u64 { ready_since_ns = now }
             if now - ready_since_ns >= settle_ns { break }
+        } else {
+            ready_since_ns = 0u64
         }
         let wait_ns = if is_ready { 5_000_000u64 } else { 20_000_000u64 }
         alive = conn.poll_step(mut world, wait_ns)
@@ -319,11 +363,18 @@ priv fn run_live_headless_client(
     }
 
     if !(conn.phase == ClientPhase.Play && conn.chunks_received >= min_chunks && conn.got_pos) {
-        write_line("error: live join to $host:$port incomplete (chunks=${conn.chunks_received}/${min_chunks}, got_pos=${conn.got_pos})")
+        write_line("error: live join to $host:$port incomplete (chunks=${conn.chunks_received}/${min_chunks}, got_pos=${conn.got_pos}, respawns=${conn.respawn_count})")
         conn.close()
         return 11u8
     }
     let t_joined = std.sys.Clock.now()
+
+    let active_dim: u8 = if !dim_override_str.is_empty() {
+        parse_dimension_id(dim_override_str)
+    } else {
+        conn.dimension
+    }
+    world.dimension = active_dim
 
     // 3. Settle player physics on the real Vanilla terrain.
     let px_f = conn.player_x.to_f32()
@@ -410,6 +461,23 @@ priv fn run_live_headless_client(
     let rem_crack_by = conn.remote_crack_by
     let rem_crack_bz = conn.remote_crack_bz
     let rem_crack_stage = conn.remote_crack_stage
+    let respawn_cnt = conn.respawn_count
+    let live_container = conn.container.clone_snapshot()
+    let req_ui = parse_open_ui_kind(open_ui_str)
+    if req_ui != CONTAINER_NONE && !live_container.is_open() {
+        if req_ui == CONTAINER_PLAYER_INV {
+            live_container.open_player_inventory()
+        } else if req_ui == CONTAINER_CRAFTING_TABLE {
+            live_container.open_server_window(1u8, WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
+        } else if req_ui == CONTAINER_CHEST_54 {
+            live_container.open_server_window(1u8, WINDOW_TYPE_GENERIC_9X6, "Large Chest")
+        } else {
+            live_container.open_server_window(1u8, WINDOW_TYPE_GENERIC_9X3, "Chest")
+        }
+    }
+    let cont_content_pkts = live_container.content_packets_received
+    let cont_slot_pkts = live_container.slot_packets_received
+    let cont_open_kind = live_container.kind
     conn.close()
 
     // If `--world-dir` was provided and the wire server sent uniform biomes or no `.mca` entities,
@@ -440,8 +508,10 @@ priv fn run_live_headless_client(
         return 12u8
     }
 
-    // Build & upload authentic 3D Vanilla Fancy Clouds from `environment/clouds.png` at Y = 192.0!
-    world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.0f32)
+    // Build & upload authentic 3D Vanilla Fancy Clouds from `environment/clouds.png` at Y = 192.0 (Overworld only!).
+    if dim_has_clouds(active_dim) {
+        world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.0f32)
+    }
     let stats = world.aggregate_stats()
 
     // Raycast from camera eye for authentic wireframe block selection (and optional live crack stage overlay).
@@ -470,15 +540,24 @@ priv fn run_live_headless_client(
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
     let vm_tris = upload_held_viewmodel(cam, world, assets.registry, held_item, 0.0f32, 0.0f32, vm_swing)
 
+    // Resolve active dimension + biome atmosphere (Overworld sun shadows, Nether crimson/ash-purple fog & lava bounce, End void sky)
+    let eye_bi = world.get_biome_at(
+        floor_f32_to_i32(cam.position.x),
+        floor_f32_to_i32(cam.position.y),
+        floor_f32_to_i32(cam.position.z),
+    )
+    let atmo = dimension_atmosphere(active_dim, eye_bi)
+    let use_shadows = atmo.shadow_strength > 0.001f32
+
     // Pre-allocated zero-allocation 3-pass frustum + shadow caster draw-slot buffers.
     let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
+    let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
 
-    let (fog_start, fog_end) = compute_horizon_fog_range(world.loaded_chunks.len())
+    let (fog_start, fog_end) = compute_dimension_fog_range(active_dim, world.loaded_chunks.len(), atmo)
     // Crisp angled afternoon sun (~30 deg elevation, front-left) for dramatic diagonal PCF shadows & visible Mojang sun.png!
     let cam_flat = cam.flat_forward()
     let cam_r = cam.right()
@@ -492,7 +571,7 @@ priv fn run_live_headless_client(
         ).normalize_or_zero()
     }
 
-    let uniforms = pack_frame_uniforms_fog(cam, sun_dir, fog_start, fog_end)
+    let uniforms = pack_frame_uniforms_dim(cam, sun_dir, fog_start, fog_end, atmo)
     let empty_pix: [u8; 4] = [0u8; 4]
     bk.stamp_scene(uniforms.view_of(), empty_pix)
 
@@ -524,12 +603,13 @@ priv fn run_live_headless_client(
         xp_level: live_xp_lvl,
         chat_lines: live_chat,
         slot_tool_tiles: slot_tool_tiles,
+        container: live_container,
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
     }, assets.registry)
 
-    // Measure honest multi-frame GPU render time (same 2048x2048 PCF shadow + 3-pass + sky + clouds + HUD workload).
+    // Measure honest multi-frame GPU render time (same shadow + 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
     if bench_frames > 0u64 {
         let b_cam = cam
@@ -543,8 +623,8 @@ priv fn run_live_headless_client(
                 forward: false, backward: false, left: false, right: false,
                 up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
             })
-            let _ = push_draw_lists_3pass(world, b_cam, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
-            let b_uni = pack_frame_uniforms_fog(b_cam, sun_dir, fog_start, fog_end)
+            let _ = push_draw_lists_3pass(world, b_cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
+            let b_uni = pack_frame_uniforms_dim(b_cam, sun_dir, fog_start, fog_end, atmo)
             let b_rc = WgpuHost.render_only(b_uni.view_of())
             if b_rc != 0 {
                 write_line("error: bench render_only failed at frame $f with code $b_rc")
@@ -556,7 +636,7 @@ priv fn run_live_headless_client(
     }
 
     // Restore exact capture view and render final 1080p PNG!
-    let (final_vis, final_oc, final_cc, final_tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
+    let (final_vis, final_oc, final_cc, final_tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
     let .Ok((_ring_slice, fence)) = try bk.begin_and_submit(uniforms.len()) else {
         write_line("error: pkg/gpu submit failed")
         return 5u8
@@ -612,10 +692,23 @@ priv fn run_live_headless_client(
     } else {
         0.0
     }
-    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 8 Sun Shadows, Warm Glow, 625-Chunk Vista & Survival Polish)")
-    write_line("  server:        ${host}:${port} user=${username} eid=${eid} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
-    write_line("  adapter:       $adapter (${width}x${height}) shadow_map=2048x2048_PCF")
-    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} survival_hud=${assets.has_real_survival_hud} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
+    // Silently verify real Mojang `.ogg` Vorbis sound assets from local asset index if present (zero audio playback!).
+    let audio_rep_opt = verify_local_mojang_ogg_sounds(assets_dir)
+
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 9 Multi-Dimension Nether/End, Real Container GUIs & Vorbis Audio)")
+    write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
+    write_line("  adapter:       $adapter (${width}x${height}) shadows=${use_shadows}")
+    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
+    write_line("  containers:    ui_kind=${cont_open_kind} set_content_pkts=${cont_content_pkts} set_slot_pkts=${cont_slot_pkts}")
+    if audio_rep_opt is .Some(arep) {
+        let total_frames: u64 = 0u64
+        for ai in 0u64..arep.entries.len() { total_frames += arep.entries[ai].stats.decoded_frames }
+        write_line("  ogg_audio:     verified=${arep.entries.len()} real_mojang_ogg total_pcm_frames=${total_frames} index=${arep.index_file}")
+        for ai in 0u64..arep.entries.len() {
+            let e = arep.entries[ai]
+            write_line("    ogg[${ai}]: ${e.sound_key} (${e.ogg_bytes} B) -> ${e.stats.sample_rate}Hz ${e.stats.channels}ch ${e.stats.decoded_frames} frames (${e.stats.duration_ms}ms) peak=${e.stats.peak_abs} rms_x10k=${e.stats.rms_x10000}")
+        }
+    }
     write_line("  survival_hud:  hp=${live_health}/20 food=${live_food}/20 armor=${live_armor}/20 air=${live_air}/300 xp_lvl=${live_xp_lvl} xp_bar=${live_xp_bar} (wire_hp=${got_hp} wire_xp=${got_xp} wire_armor=${got_armor}) chat_msgs=${chat_count} crack_active=${crack_has} (stage=${crack_st}) viewmodel_tris=${vm_tris}")
     write_line("  atlas:         ${atlas_w}x${atlas_h} RGBA (source=${assets.source_label})")
     write_line("  world:         ${world.loaded_chunks.len()} chunks (${chunks_uploaded} uploaded, frustum visible=${final_vis}/${world.loaded_chunks.len()}, slots op=${final_oc} cut=${final_cc} tr=${final_tc}), ${s_dec} sections (${sections_meshed} meshed, ${solid_b} solid blocks)")
@@ -761,6 +854,24 @@ priv fn run_interactive_window_client(
             cur_h = st.height
         }
         if st.toggle_f3 { show_f3 = !show_f3 }
+        if st.toggle_inv {
+            if conn.container.is_open() {
+                let wid = conn.container.window_id
+                conn.container.close()
+                if wid != 0u8 && connected && conn.phase == ClientPhase.Play {
+                    connected = conn.send_container_close(wid)
+                }
+            } else {
+                conn.container.open_player_inventory()
+            }
+        }
+        if st.escape_pressed && conn.container.is_open() {
+            let wid = conn.container.window_id
+            conn.container.close()
+            if wid != 0u8 && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_container_close(wid)
+            }
+        }
         let (next_slot, slot_changed) = step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta)
         selected_slot = next_slot
         if slot_changed && connected && conn.phase == ClientPhase.Play {
@@ -800,78 +911,97 @@ priv fn run_interactive_window_client(
         let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
         anim_time_sec += dt
 
-        cam.step(CameraInput {
-            forward: false, backward: false, left: false, right: false, up: false, down: false,
-            mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32,
-        })
+        let ui_open = conn.container.is_open()
+        if ui_open {
+            let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
+            let hov = container_hit_test_slot(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
+            conn.container.hovered_slot = hov
+            if st.lmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 0u8, 0)
+            }
+        } else {
+            cam.step(CameraInput {
+                forward: false, backward: false, left: false, right: false, up: false, down: false,
+                mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32,
+            })
 
-        if world.loaded_chunks.len() > 0u64 {
-            phys.step(
-                world,
-                assets.registry,
-                cam.flat_forward(),
-                cam.right(),
-                PlayerControlInput {
-                    forward: st.forward, backward: st.backward, left: st.left, right: st.right,
-                    jump_up: st.up, sneak_down: st.down, sprint: st.sprint, toggle_fly: st.toggle_fly,
-                    dt_sec: dt,
-                },
-            )
-            cam.position = phys.eye_pos()
+            if world.loaded_chunks.len() > 0u64 {
+                phys.step(
+                    world,
+                    assets.registry,
+                    cam.flat_forward(),
+                    cam.right(),
+                    PlayerControlInput {
+                        forward: st.forward, backward: st.backward, left: st.left, right: st.right,
+                        jump_up: st.up, sneak_down: st.down, sprint: st.sprint, toggle_fly: st.toggle_fly,
+                        dt_sec: dt,
+                    },
+                )
+                cam.position = phys.eye_pos()
+            }
         }
         let hspeed = std.f32.sqrt(phys.vel.x * phys.vel.x + phys.vel.z * phys.vel.z)
         mining.step_walk_bob(hspeed, phys.on_ground && !phys.flying, dt)
 
         let hit_opt = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
         let is_creative = conn.game_mode == 1u8
-        if is_creative {
-            let _ = mining.step_dig(false, .None, dt)
-            if hit_opt is .Some(hit) {
-                if st.lmb_clicked {
-                    mining.trigger_swing()
-                    let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR)
-                    blocks_broken += 1u64
-                    if connected && conn.phase == ClientPhase.Play {
-                        connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id)
+        if !ui_open {
+            if is_creative {
+                let _ = mining.step_dig(false, .None, dt)
+                if hit_opt is .Some(hit) {
+                    if st.lmb_clicked {
+                        mining.trigger_swing()
+                        let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR)
+                        blocks_broken += 1u64
+                        if connected && conn.phase == ClientPhase.Play {
+                            connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id)
+                        }
                     }
                 }
+            } else {
+                // Timed Vanilla survival breaking (`StartDig -> destroy_stage_0..9 -> FinishDig` or `AbortDig`)
+                let dig_act = mining.step_dig(st.lmb_held && st.captured, hit_opt, dt)
+                match dig_act {
+                    MiningAction.StartDig { bx, by, bz, face_id } => {
+                        if connected && conn.phase == ClientPhase.Play {
+                            connected = conn.send_start_dig(bx, by, bz, face_id)
+                        }
+                    },
+                    MiningAction.AbortDig { bx, by, bz, face_id } => {
+                        if connected && conn.phase == ClientPhase.Play {
+                            connected = conn.send_abort_dig(bx, by, bz, face_id)
+                        }
+                    },
+                    MiningAction.FinishDig { bx, by, bz, face_id } => {
+                        let _ = world.set_block(bx, by, bz, STATE_AIR)
+                        blocks_broken += 1u64
+                        if connected && conn.phase == ClientPhase.Play {
+                            connected = conn.send_finish_dig(bx, by, bz, face_id)
+                        }
+                    },
+                    MiningAction.Idle => {},
+                }
             }
-        } else {
-            // Timed Vanilla survival breaking (`StartDig -> destroy_stage_0..9 -> FinishDig` or `AbortDig`)
-            let dig_act = mining.step_dig(st.lmb_held && st.captured, hit_opt, dt)
-            match dig_act {
-                MiningAction.StartDig { bx, by, bz, face_id } => {
-                    if connected && conn.phase == ClientPhase.Play {
-                        connected = conn.send_start_dig(bx, by, bz, face_id)
-                    }
-                },
-                MiningAction.AbortDig { bx, by, bz, face_id } => {
-                    if connected && conn.phase == ClientPhase.Play {
-                        connected = conn.send_abort_dig(bx, by, bz, face_id)
-                    }
-                },
-                MiningAction.FinishDig { bx, by, bz, face_id } => {
-                    let _ = world.set_block(bx, by, bz, STATE_AIR)
-                    blocks_broken += 1u64
-                    if connected && conn.phase == ClientPhase.Play {
-                        connected = conn.send_finish_dig(bx, by, bz, face_id)
-                    }
-                },
-                MiningAction.Idle => {},
-            }
-        }
 
-        if hit_opt is .Some(hit) {
-            if st.rmb_clicked {
-                let tx = hit.bx + hit.nx
-                let ty = hit.by + hit.ny
-                let tz = hit.bz + hit.nz
-                if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
-                    mining.trigger_swing()
-                    let _ = world.set_block(tx, ty, tz, hotbar_slot_state(selected_slot))
-                    blocks_placed += 1u64
-                    if connected && conn.phase == ClientPhase.Play {
-                        connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z)
+            if hit_opt is .Some(hit) {
+                if st.rmb_clicked {
+                    if is_interactive_container_block(hit.state_id) {
+                        mining.trigger_swing()
+                        if connected && conn.phase == ClientPhase.Play {
+                            connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z)
+                        }
+                    } else {
+                        let tx = hit.bx + hit.nx
+                        let ty = hit.by + hit.ny
+                        let tz = hit.bz + hit.nz
+                        if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
+                            mining.trigger_swing()
+                            let _ = world.set_block(tx, ty, tz, hotbar_slot_state(selected_slot))
+                            blocks_placed += 1u64
+                            if connected && conn.phase == ClientPhase.Play {
+                                connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z)
+                            }
+                        }
                     }
                 }
             }
@@ -906,7 +1036,22 @@ priv fn run_interactive_window_client(
             )
         }
 
-        let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
+        let eye_bi = world.get_biome_at(
+            floor_f32_to_i32(cam.position.x),
+            floor_f32_to_i32(cam.position.y),
+            floor_f32_to_i32(cam.position.z),
+        )
+        let atmo = dimension_atmosphere(world.dimension, eye_bi)
+        let use_shadows = atmo.shadow_strength > 0.001f32
+        if dim_has_clouds(world.dimension) && !world.clouds_active {
+            world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.0f32)
+        } else if !dim_has_clouds(world.dimension) && world.clouds_active {
+            world.clouds_active = false
+            world.clouds_tris = 0u64
+            let _ = WgpuHost.clear_mesh_slot(CLOUDS_GPU_SLOT)
+        }
+
+        let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
         let chat_copy: Vec<str> = Vec.with_capacity(conn.chat_messages.len())
         for ci in 0u64..conn.chat_messages.len() { chat_copy.push(conn.chat_messages[ci].clone()) }
         let tools_copy: Vec<u32> = Vec.with_capacity(slot_tool_tiles.len())
@@ -929,11 +1074,12 @@ priv fn run_interactive_window_client(
             xp_level: conn.xp_level,
             chat_lines: chat_copy,
             slot_tool_tiles: tools_copy,
+            container: conn.container.clone_snapshot(),
             target_hit: target_after, blocks_broken, blocks_placed,
         }, assets.registry)
 
-        let (fog_s, fog_e) = compute_horizon_fog_range(world.loaded_chunks.len())
-        let uni = pack_frame_uniforms_fog(cam, sun_dir, fog_s, fog_e)
+        let (fog_s, fog_e) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
+        let uni = pack_frame_uniforms_dim(cam, sun_dir, fog_s, fog_e, atmo)
         let prc = WgpuHost.present_window(uni.view_of())
         if prc != 0 {
             write_line("error: present_window failed ($prc)")
@@ -954,10 +1100,11 @@ priv fn run_interactive_window_client(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost, Win32Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost, Win32Host, VorbisHost } {
         let args = std.os.args()
-        let out_path: str = "vanilla-121-phase8-shadows-1080p.png"
+        let out_path: str = "vanilla-121-phase9-1080p.png"
         let assets_path: str = ""
+        let assets_dir: str = ""
         let world_dir: str = ""
         let width: u32 = 1920u32
         let height: u32 = 1080u32
@@ -977,6 +1124,10 @@ pub fn main() -> u8 {
         let crack_stage_in: i32 = -1
         let armor_override: i32 = -1
         let air_override: i32 = -1
+        let dim_override_str: str = ""
+        let wait_respawn = false
+        let open_ui_str: str = ""
+        let verify_audio_only = false
         let show_f3 = false
         let demo_edit = false
         let window_mode = false
@@ -997,6 +1148,21 @@ pub fn main() -> u8 {
             } else if a == "--demo-edit" {
                 demo_edit = true
                 i += 1u64
+            } else if a == "--wait-respawn" {
+                wait_respawn = true
+                i += 1u64
+            } else if a == "--verify-audio" {
+                verify_audio_only = true
+                i += 1u64
+            } else if a == "--dimension" && i + 1u64 < args.len() {
+                dim_override_str = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--open-ui" && i + 1u64 < args.len() {
+                open_ui_str = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--assets-dir" && i + 1u64 < args.len() {
+                assets_dir = args[i + 1u64].clone()
+                i += 2u64
             } else if a == "--assets" && i + 1u64 < args.len() {
                 assets_path = args[i + 1u64].clone()
                 i += 2u64
@@ -1004,7 +1170,7 @@ pub fn main() -> u8 {
                 world_dir = args[i + 1u64].clone()
                 i += 2u64
             } else if a == "--out" && i + 1u64 < args.len() {
-                out_path = args[i + 1u64]
+                out_path = args[i + 1u64].clone()
                 i += 2u64
             } else if a == "--eye" && i + 1u64 < args.len() {
                 eye_csv = args[i + 1u64].clone()
@@ -1056,7 +1222,7 @@ pub fn main() -> u8 {
                 connect_port = parsed.to_u16()
                 i += 2u64
             } else if a == "--user" && i + 1u64 < args.len() {
-                username = args[i + 1u64]
+                username = args[i + 1u64].clone()
                 i += 2u64
             } else if a == "--chunks" && i + 1u64 < args.len() {
                 let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 81u64, std.Overflow { .. } => 81u64 }
@@ -1082,8 +1248,21 @@ pub fn main() -> u8 {
             }
         }
 
+        if verify_audio_only && connect_host.is_empty() {
+            let .Some(arep) = verify_local_mojang_ogg_sounds(assets_dir) else {
+                write_line("error: no local Minecraft assets index found for --verify-audio")
+                return 15u8
+            }
+            write_line("MC Hyper Silent Ogg Vorbis Audio Verification (${arep.entries.len()} real Mojang .ogg sounds from ${arep.index_file}):")
+            for ai in 0u64..arep.entries.len() {
+                let e = arep.entries[ai]
+                write_line("  [${ai}] ${e.sound_key} (${e.ogg_bytes} B) -> ${e.stats.sample_rate}Hz ${e.stats.channels}ch ${e.stats.decoded_frames} frames (${e.stats.duration_ms}ms) peak=${e.stats.peak_abs} rms_x10k=${e.stats.rms_x10000} fnv=${e.stats.pcm_fnv1a}")
+            }
+            return if arep.entries.len() > 0u64 { 0u8 } else { 15u8 }
+        }
+
         if connect_host.is_empty() {
-            write_line("usage: blood-client --connect <host:port> [--assets <1.21.1/client.jar>] [--chunks 121] [--headless --out <png> | --window]")
+            write_line("usage: blood-client --connect <host:port> [--assets <1.21.1/client.jar>] [--chunks 121] [--wait-respawn] [--open-ui inventory|crafting|chest] [--headless --out <png> | --window]")
             return 14u8
         }
 
@@ -1092,29 +1271,33 @@ pub fn main() -> u8 {
             let win_h = if height_set { height } else { 720u32 }
             run_interactive_window_client(connect_host, connect_port, username, assets_path, show_f3, win_w, win_h)
         } else {
-            run_live_headless_client(
-                connect_host,
-                connect_port,
+            run_live_headless_client(HeadlessConfig {
+                host: connect_host,
+                port: connect_port,
                 username,
                 assets_path,
+                assets_dir,
                 world_dir,
                 min_chunks,
                 settle_ms,
                 eye_csv,
                 look_csv,
                 sun_csv,
-                selected_slot,
+                selected_slot_in: selected_slot,
                 held_tool_name,
                 crack_stage_in,
                 armor_override,
                 air_override,
+                dim_override_str,
+                wait_respawn,
+                open_ui_str,
                 show_f3,
                 demo_edit,
                 out_path,
                 width,
                 height,
                 bench_frames,
-            )
+            })
         }
     }
 }

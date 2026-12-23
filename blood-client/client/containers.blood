@@ -1,0 +1,572 @@
+/// Real Mojang Minecraft 1.21.1 Container GUI screens (`inventory.png`, `crafting_table.png`,
+/// `generic_54.png`) driven by live Protocol 767 `OpenScreen (0x33)`, `ContainerSetContent (0x13)`,
+/// `ContainerSetSlot (0x15)`, and `ContainerClose (0x12)` packets.
+namespace voxel_client
+
+pub const CONTAINER_NONE: u8 = 0u8
+pub const CONTAINER_PLAYER_INV: u8 = 1u8
+pub const CONTAINER_CRAFTING_TABLE: u8 = 2u8
+pub const CONTAINER_CHEST_27: u8 = 3u8
+pub const CONTAINER_CHEST_54: u8 = 4u8
+
+pub const WINDOW_TYPE_GENERIC_9X3: i32 = 2
+pub const WINDOW_TYPE_GENERIC_9X6: i32 = 5
+pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 11
+
+pub const PLAYER_INV_MENU_SLOTS: u64 = 46u64
+
+/// One live item stack inside a container slot (official Vanilla 1.21.1 `minecraft:item` protocol ID + count).
+@derive(Copy, Eq, Show)
+pub struct ContainerSlotItem {
+    pub item_id: i32
+    pub count: i32
+}
+
+pub fn ContainerSlotItem.empty() -> ContainerSlotItem {
+    ContainerSlotItem { item_id: 0, count: 0 }
+}
+
+pub fn ContainerSlotItem.is_empty(s: ContainerSlotItem) -> bool {
+    s.item_id <= 0 || s.count <= 0
+}
+
+/// Live client container & inventory state synced with server `ContainerSetContent` / `ContainerSetSlot`.
+pub struct ContainerScreenState {
+    pub kind: u8
+    pub window_id: u8
+    pub state_id: i32
+    pub title: str
+    pub player_slots: Vec<ContainerSlotItem>
+    pub open_slots: Vec<ContainerSlotItem>
+    pub carried: ContainerSlotItem
+    pub hovered_slot: i32
+    pub has_server_inventory: bool
+    pub content_packets_received: u64
+    pub slot_packets_received: u64
+}
+
+pub fn ContainerScreenState.new() -> ContainerScreenState {
+    ContainerScreenState {
+        kind: CONTAINER_NONE,
+        window_id: 0u8,
+        state_id: 0,
+        title: "Crafting",
+        player_slots: Vec.filled<ContainerSlotItem>(PLAYER_INV_MENU_SLOTS, ContainerSlotItem.empty()),
+        open_slots: [],
+        carried: ContainerSlotItem.empty(),
+        hovered_slot: -1,
+        has_server_inventory: false,
+        content_packets_received: 0u64,
+        slot_packets_received: 0u64,
+    }
+}
+
+pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> ContainerScreenState {
+    let ps: Vec<ContainerSlotItem> = Vec.with_capacity(st.player_slots.len())
+    for i in 0u64..st.player_slots.len() { ps.push(st.player_slots[i]) }
+    let os: Vec<ContainerSlotItem> = Vec.with_capacity(st.open_slots.len())
+    for i in 0u64..st.open_slots.len() { os.push(st.open_slots[i]) }
+    ContainerScreenState {
+        kind: st.kind,
+        window_id: st.window_id,
+        state_id: st.state_id,
+        title: st.title.clone(),
+        player_slots: ps,
+        open_slots: os,
+        carried: st.carried,
+        hovered_slot: st.hovered_slot,
+        has_server_inventory: st.has_server_inventory,
+        content_packets_received: st.content_packets_received,
+        slot_packets_received: st.slot_packets_received,
+    }
+}
+
+pub fn ContainerScreenState.is_open(st: ContainerScreenState) -> bool {
+    st.kind != CONTAINER_NONE
+}
+
+pub fn ContainerScreenState.open_player_inventory(mut st: ContainerScreenState) {
+    st.kind = CONTAINER_PLAYER_INV
+    st.window_id = 0u8
+    st.title = "Crafting"
+    st.hovered_slot = -1
+}
+
+pub fn ContainerScreenState.open_server_window(
+    mut st: ContainerScreenState,
+    window_id: u8,
+    window_type: i32,
+    title: str,
+) {
+    st.window_id = window_id
+    st.hovered_slot = -1
+    if window_type == WINDOW_TYPE_CRAFTING_TABLE {
+        st.kind = CONTAINER_CRAFTING_TABLE
+        st.title = if title.is_empty() { "Crafting" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(46u64, ContainerSlotItem.empty())
+        // Mirror player main inv (9..35 -> 10..36) and hotbar (36..44 -> 37..45) immediately until server sends full content
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[10u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else if window_type == WINDOW_TYPE_GENERIC_9X6 {
+        st.kind = CONTAINER_CHEST_54
+        st.title = if title.is_empty() { "Large Chest" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(90u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[54u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else {
+        st.kind = CONTAINER_CHEST_27
+        st.title = if title.is_empty() { "Chest" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(63u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[27u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    }
+}
+
+pub fn ContainerScreenState.close(mut st: ContainerScreenState) {
+    st.kind = CONTAINER_NONE
+    st.window_id = 0u8
+    st.hovered_slot = -1
+    st.carried = ContainerSlotItem.empty()
+}
+
+pub fn ContainerScreenState.apply_set_content(
+    mut st: ContainerScreenState,
+    window_id: u8,
+    state_id: i32,
+    slots: [ContainerSlotItem],
+    carried: ContainerSlotItem,
+) {
+    st.state_id = state_id
+    st.carried = carried
+    st.content_packets_received += 1u64
+    if window_id == 0u8 {
+        if st.player_slots.len() < PLAYER_INV_MENU_SLOTS {
+            st.player_slots = Vec.filled<ContainerSlotItem>(PLAYER_INV_MENU_SLOTS, ContainerSlotItem.empty())
+        }
+        let n = if slots.len() < st.player_slots.len() { slots.len() } else { st.player_slots.len() }
+        let any_non_empty = false
+        for i in 0u64..n {
+            st.player_slots[i] = slots[i]
+            if !slots[i].is_empty() { any_non_empty = true }
+        }
+        if any_non_empty {
+            st.has_server_inventory = true
+        }
+        return
+    }
+    if window_id == st.window_id || st.kind != CONTAINER_NONE {
+        st.open_slots = Vec.with_capacity(slots.len())
+        for i in 0u64..slots.len() {
+            st.open_slots.push(slots[i])
+        }
+        if st.kind == CONTAINER_NONE {
+            if slots.len() == 46u64 {
+                st.kind = CONTAINER_CRAFTING_TABLE
+            } else if slots.len() >= 90u64 {
+                st.kind = CONTAINER_CHEST_54
+            } else if slots.len() >= 63u64 {
+                st.kind = CONTAINER_CHEST_27
+            }
+            st.window_id = window_id
+        }
+    }
+}
+
+pub fn ContainerScreenState.apply_set_slot(
+    mut st: ContainerScreenState,
+    window_id: u8,
+    state_id: i32,
+    slot_idx: i16,
+    item: ContainerSlotItem,
+) {
+    st.state_id = state_id
+    st.slot_packets_received += 1u64
+    if window_id == 0xffu8 || slot_idx < 0i16 {
+        st.carried = item
+        return
+    }
+    let idx = slot_idx.to_i64().to_u64()
+    if window_id == 0u8 {
+        if idx < st.player_slots.len() {
+            st.player_slots[idx] = item
+            if !item.is_empty() { st.has_server_inventory = true }
+        }
+        return
+    }
+    if window_id == st.window_id {
+        while st.open_slots.len() <= idx && st.open_slots.len() < 128u64 {
+            st.open_slots.push(ContainerSlotItem.empty())
+        }
+        if idx < st.open_slots.len() {
+            st.open_slots[idx] = item
+        }
+    }
+}
+
+/// Returns the player's hotbar stack (`slot_0_to_8` maps to `player_slots[36 + slot]`).
+pub fn ContainerScreenState.hotbar_item(st: ContainerScreenState, slot_0_to_8: u32) -> ContainerSlotItem {
+    let idx = 36u64 + (slot_0_to_8 % HOTBAR_SLOTS).to_u64()
+    if idx < st.player_slots.len() {
+        return st.player_slots[idx]
+    }
+    ContainerSlotItem.empty()
+}
+
+/// Returns `true` if `state_id` is an interactive Vanilla container block (`crafting_table`, `chest`, `trapped_chest`, `ender_chest`).
+pub fn is_interactive_container_block(state_id: u16) -> bool {
+    if state_id == 4_277u16 { return true } // crafting_table
+    if state_id >= 2_955u16 && state_id <= 2_978u16 { return true } // chest
+    if state_id >= 9_120u16 && state_id <= 9_143u16 { return true } // trapped_chest
+    if state_id >= 7_514u16 && state_id <= 7_529u16 { return true } // ender_chest
+    false
+}
+
+/// Maps any official Vanilla 1.21.1 numeric `minecraft:item` protocol ID to `(item_tile_id, block_state_id)`.
+/// Non-zero `item_tile_id` draws the real `16x16` Mojang `textures/item/*.png` sprite;
+/// otherwise non-zero `block_state_id` draws a crisp 3-face isometric Mojang block icon!
+pub fn vanilla_item_visual(item_id: i32) -> (u32, u16) {
+    // 1. Flat 16x16 Mojang item sprites loaded straight from `1.21.1/client.jar`
+    match item_id {
+        835 => return (TILE_ITEM_IRON_PICKAXE, 0u16),
+        840 => return (TILE_ITEM_DIAMOND_PICKAXE, 0u16),
+        833 => return (TILE_ITEM_IRON_SWORD, 0u16),
+        838 => return (TILE_ITEM_DIAMOND_SWORD, 0u16),
+        836 => return (TILE_ITEM_IRON_AXE, 0u16),
+        834 => return (TILE_ITEM_IRON_SHOVEL, 0u16),
+        801 => return (TILE_ITEM_BOW, 0u16),
+        802 => return (TILE_ITEM_ARROW, 0u16),
+        800 => return (TILE_ITEM_APPLE, 0u16),
+        884 => return (TILE_ITEM_GOLDEN_APPLE, 0u16),
+        855 => return (TILE_ITEM_BREAD, 0u16),
+        989 => return (TILE_ITEM_COOKED_BEEF, 0u16),
+        848 => return (TILE_ITEM_STICK, 0u16),
+        803 | 804 => return (TILE_ITEM_COAL, 0u16),
+        811 => return (TILE_ITEM_IRON_INGOT, 0u16),
+        815 => return (TILE_ITEM_GOLD_INGOT, 0u16),
+        805 => return (TILE_ITEM_DIAMOND, 0u16),
+        806 => return (TILE_ITEM_EMERALD, 0u16),
+        864 => return (TILE_ITEM_IRON_HELMET, 0u16),
+        865 => return (TILE_ITEM_IRON_CHESTPLATE, 0u16),
+        866 => return (TILE_ITEM_IRON_LEGGINGS, 0u16),
+        867 => return (TILE_ITEM_IRON_BOOTS, 0u16),
+        993 => return (TILE_ITEM_ENDER_PEARL, 0u16),
+        994 => return (TILE_ITEM_BLAZE_ROD, 0u16),
+        291 => return (TILE_ITEM_TORCH, 0u16),
+        1214 => return (TILE_ITEM_LANTERN, 0u16),
+        _ => {},
+    }
+    // 2. Official Vanilla 1.21.1 block items -> exact block state IDs for 3-face isometric Mojang icons!
+    let blk: u16 = match item_id {
+        1 => STATE_STONE,
+        2 => STATE_GRANITE,
+        4 => STATE_DIORITE,
+        6 => STATE_ANDESITE,
+        8 => STATE_DEEPSLATE,
+        27 => STATE_GRASS_BLOCK,
+        28 => STATE_DIRT,
+        33 => 18_608u16, // crimson_nylium
+        34 => 18_591u16, // warped_nylium
+        35 => STATE_COBBLESTONE,
+        36 => STATE_OAK_PLANKS,
+        37 => 16u16,     // spruce_planks
+        38 => 17u16,     // birch_planks
+        45 => 18_666u16, // crimson_planks
+        46 => 18_667u16, // warped_planks
+        57 => STATE_SAND,
+        61 => STATE_GRAVEL,
+        62 => STATE_COAL_ORE,
+        64 => STATE_IRON_ORE,
+        68 => STATE_GOLD_ORE,
+        76 => STATE_DIAMOND_ORE,
+        88 => 2_092u16,  // iron_block
+        90 => 2_091u16,  // gold_block
+        91 => 4_276u16,  // diamond_block
+        132 => STATE_OAK_LOG,
+        133 => STATE_SPRUCE_LOG,
+        134 => 137u16,   // birch_log
+        176 => STATE_OAK_LEAVES,
+        177 => STATE_SPRUCE_LEAVES,
+        188 => STATE_GLASS,
+        191 => 535u16,   // sandstone
+        202 => 2_047u16, // white_wool
+        285 => STATE_BRICKS,
+        290 => 2_354u16, // obsidian
+        292 => 12_338u16, // end_rod
+        295 => 12_410u16, // purpur_block
+        299 => 2_955u16, // chest
+        300 => 4_277u16, // crafting_table
+        302 => 4_295u16, // furnace
+        325 => 5_849u16, // netherrack
+        326 => 5_850u16, // soul_sand
+        327 => 5_851u16, // soul_soil
+        328 => 5_853u16, // basalt
+        332 => STATE_GLOWSTONE,
+        377 => 7_415u16, // end_stone
+        1215 => 18_510u16, // soul_lantern
+        1220 => 18_610u16, // shroomlight
+        1228 => 19_460u16, // blackstone
+        _ => STATE_COBBLESTONE,
+    }
+    (0u32, blk)
+}
+
+/// Returns the `(panel_w, panel_h)` in 1x Mojang GUI pixels for `kind`.
+pub fn container_panel_size(kind: u8) -> (f32, f32) {
+    if kind == CONTAINER_CHEST_54 { return (176.0f32, 222.0f32) }
+    if kind == CONTAINER_CHEST_27 { return (176.0f32, 168.0f32) }
+    (176.0f32, 166.0f32)
+}
+
+/// Returns the 1x Mojang GUI top-left pixel `(slot_x, slot_y)` inside the container panel
+/// for slot index `slot_idx` of `kind`, or `.None` if out of range.
+pub fn container_slot_gui_pos(kind: u8, slot_idx: u64) -> Option<(f32, f32)> {
+    if kind == CONTAINER_PLAYER_INV {
+        if slot_idx == 0u64 { return .Some((154.0f32, 28.0f32)) } // 2x2 craft output
+        if slot_idx >= 1u64 && slot_idx <= 4u64 {
+            let k = slot_idx - 1u64
+            return .Some((98.0f32 + (k % 2u64).to_f32() * 18.0f32, 18.0f32 + (k / 2u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 5u64 && slot_idx <= 8u64 {
+            return .Some((8.0f32, 8.0f32 + (slot_idx - 5u64).to_f32() * 18.0f32)) // armor
+        }
+        if slot_idx >= 9u64 && slot_idx <= 35u64 {
+            let k = slot_idx - 9u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 84.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 36u64 && slot_idx <= 44u64 {
+            return .Some((8.0f32 + (slot_idx - 36u64).to_f32() * 18.0f32, 142.0f32))
+        }
+        if slot_idx == 45u64 { return .Some((77.0f32, 62.0f32)) } // offhand
+        return .None
+    }
+    if kind == CONTAINER_CRAFTING_TABLE {
+        if slot_idx == 0u64 { return .Some((124.0f32, 35.0f32)) } // 3x3 craft output
+        if slot_idx >= 1u64 && slot_idx <= 9u64 {
+            let k = slot_idx - 1u64
+            return .Some((30.0f32 + (k % 3u64).to_f32() * 18.0f32, 17.0f32 + (k / 3u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 10u64 && slot_idx <= 36u64 {
+            let k = slot_idx - 10u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 84.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 37u64 && slot_idx <= 45u64 {
+            return .Some((8.0f32 + (slot_idx - 37u64).to_f32() * 18.0f32, 142.0f32))
+        }
+        return .None
+    }
+    if kind == CONTAINER_CHEST_27 {
+        if slot_idx < 27u64 {
+            return .Some((8.0f32 + (slot_idx % 9u64).to_f32() * 18.0f32, 18.0f32 + (slot_idx / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx < 54u64 {
+            let k = slot_idx - 27u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 86.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx < 63u64 {
+            return .Some((8.0f32 + (slot_idx - 54u64).to_f32() * 18.0f32, 144.0f32))
+        }
+        return .None
+    }
+    if kind == CONTAINER_CHEST_54 {
+        if slot_idx < 54u64 {
+            return .Some((8.0f32 + (slot_idx % 9u64).to_f32() * 18.0f32, 18.0f32 + (slot_idx / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx < 81u64 {
+            let k = slot_idx - 54u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 140.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx < 90u64 {
+            return .Some((8.0f32 + (slot_idx - 81u64).to_f32() * 18.0f32, 198.0f32))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Hit-tests screen pixel `(mx, my)` against the active container's slot grid, returning slot index or `-1`.
+pub fn container_hit_test_slot(
+    st: ContainerScreenState,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    mx: f32,
+    my: f32,
+) -> i32 {
+    if !st.is_open() { return -1 }
+    let (pw, ph) = container_panel_size(st.kind)
+    let px = (sw - pw * gui_scale) * 0.5f32
+    let py = (sh - ph * gui_scale) * 0.5f32
+    let gx = (mx - px) / gui_scale
+    let gy = (my - py) / gui_scale
+    let max_slots: u64 = if st.kind == CONTAINER_CHEST_54 { 90u64 } else if st.kind == CONTAINER_CHEST_27 { 63u64 } else { 46u64 }
+    for si in 0u64..max_slots {
+        if container_slot_gui_pos(st.kind, si) is .Some((sx, sy)) {
+            if gx >= sx && gx < sx + 16.0f32 && gy >= sy && gy < sy + 16.0f32 {
+                return si.to_i32()
+            }
+        }
+    }
+    -1
+}
+
+/// Renders one `ContainerSlotItem` (real Mojang 16x16 item sprite OR 3-face isometric Mojang block)
+/// plus its crisp bottom-right stack count badge (`2..64`).
+pub fn push_slot_item_with_count(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    slot_cx: f32,
+    slot_cy: f32,
+    item: ContainerSlotItem,
+    reg: BakedRegistry,
+) {
+    if item.is_empty() { return }
+    let (item_tile, blk_state) = vanilla_item_visual(item.item_id)
+    if item_tile > 0u32 {
+        push_item_tile_icon(mut verts, mut inds, sw, sh, slot_cx, slot_cy, 15.0f32 * gui_scale, item_tile)
+    } else if blk_state > 0u16 {
+        let m = reg.model_for_state(blk_state)
+        if m.shape_kind == SHAPE_CROSS || m.shape_kind == SHAPE_ELEMENTS {
+            push_item_tile_icon(mut verts, mut inds, sw, sh, slot_cx, slot_cy, 15.0f32 * gui_scale, m.face_tile(0u32))
+        } else {
+            push_iso_block_icon(mut verts, mut inds, sw, sh, slot_cx, slot_cy, 6.7f32 * gui_scale, reg, blk_state)
+        }
+    }
+    if item.count > 1 {
+        let cnt_txt = "${item.count}"
+        let c_px = gui_scale * 0.85f32
+        let cw = cnt_txt.len().to_f32() * c_px * 6.0f32
+        let tx = slot_cx + 8.0f32 * gui_scale - cw
+        let ty = slot_cy + 8.0f32 * gui_scale - 7.5f32 * c_px
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, tx, ty, c_px, cnt_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    }
+}
+
+/// Draws a crisp 2D standing Steve figure inside the `inventory.png` dark player viewport (`x=26..75, y=8..78`)
+/// sampling exact UV rectangles directly from Mojang's `entity/player/wide/steve.png` in the atlas!
+priv fn push_inventory_player_preview(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    panel_x: f32,
+    panel_y: f32,
+    s: f32,
+) {
+    let cx = panel_x + 51.0f32 * s
+    let top_y = panel_y + 18.0f32 * s
+    // Head (`8x8` at `(8, 8)` in `steve.png`)
+    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 7.0f32 * s, top_y, 14.0f32 * s, 14.0f32 * s, ENTITY_SHEET_STEVE_X + 8u32, ENTITY_SHEET_STEVE_Y + 8u32, 8u32, 8u32, 1.0f32)
+    // Torso (`8x12` at `(20, 20)`)
+    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 7.0f32 * s, top_y + 14.0f32 * s, 14.0f32 * s, 21.0f32 * s, ENTITY_SHEET_STEVE_X + 20u32, ENTITY_SHEET_STEVE_Y + 20u32, 8u32, 12u32, 1.0f32)
+    // Left & Right arms (`4x12` at `(44, 20)`)
+    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 13.5f32 * s, top_y + 14.0f32 * s, 6.5f32 * s, 21.0f32 * s, ENTITY_SHEET_STEVE_X + 44u32, ENTITY_SHEET_STEVE_Y + 20u32, 4u32, 12u32, 1.0f32)
+    push_sprite_rect(mut verts, mut inds, sw, sh, cx + 7.0f32 * s, top_y + 14.0f32 * s, 6.5f32 * s, 21.0f32 * s, ENTITY_SHEET_STEVE_X + 44u32, ENTITY_SHEET_STEVE_Y + 20u32, 4u32, 12u32, 1.0f32)
+    // Left & Right legs (`4x12` at `(4, 20)`)
+    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 7.0f32 * s, top_y + 35.0f32 * s, 6.8f32 * s, 21.0f32 * s, ENTITY_SHEET_STEVE_X + 4u32, ENTITY_SHEET_STEVE_Y + 20u32, 4u32, 12u32, 1.0f32)
+    push_sprite_rect(mut verts, mut inds, sw, sh, cx + 0.2f32 * s, top_y + 35.0f32 * s, 6.8f32 * s, 21.0f32 * s, ENTITY_SHEET_STEVE_X + 4u32, ENTITY_SHEET_STEVE_Y + 20u32, 4u32, 12u32, 1.0f32)
+}
+
+/// Appends the authentic Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`,
+/// or `generic_54.png`) + live slot items + stack counts onto the 2D HUD mesh!
+pub fn append_container_overlay_mesh(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    st: ContainerScreenState,
+    reg: BakedRegistry,
+) {
+    if !st.is_open() { return }
+
+    // 1. Authentic Minecraft dimmed translucent backdrop behind the open container over the 3D scene
+    push_solid_rect(mut verts, mut inds, sw, sh, 0.0f32, 0.0f32, sw, sh, 0.04f32, 0.04f32, 0.05f32, 0.56f32)
+
+    let (pw, ph) = container_panel_size(st.kind)
+    let panel_w = pw * gui_scale
+    let panel_h = ph * gui_scale
+    let panel_x = (sw - panel_w) * 0.5f32
+    let panel_y = (sh - panel_h) * 0.5f32
+
+    // 2. Official Mojang container background PNG straight from `1.21.1/client.jar`
+    if st.kind == CONTAINER_PLAYER_INV {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_INV_X, SPRITE_GUI_INV_Y, SPRITE_GUI_INV_W, SPRITE_GUI_INV_H,
+            1.0f32,
+        )
+        push_inventory_player_preview(mut verts, mut inds, sw, sh, panel_x, panel_y, gui_scale)
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 97.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale * 0.9f32, "Crafting", 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+    } else if st.kind == CONTAINER_CRAFTING_TABLE {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_CRAFT_X, SPRITE_GUI_CRAFT_Y, SPRITE_GUI_CRAFT_W, SPRITE_GUI_CRAFT_H,
+            1.0f32,
+        )
+        let title_str = if st.title.is_empty() { "Crafting" } else { st.title }
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 29.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale * 0.9f32, title_str, 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 72.0f32 * gui_scale, gui_scale * 0.9f32, "Inventory", 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+    } else if st.kind == CONTAINER_CHEST_27 {
+        // Exact Vanilla 9x3 chest split from `generic_54.png`: top `71px` (rows 0..2) + bottom `96px` (`y=126..222`)
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, 71.0f32 * gui_scale,
+            SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y, SPRITE_GUI_CHEST_W, 71u32,
+            1.0f32,
+        )
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y + 71.0f32 * gui_scale, panel_w, 96.0f32 * gui_scale,
+            SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y + 126u32, SPRITE_GUI_CHEST_W, 96u32,
+            1.0f32,
+        )
+        let title_str = if st.title.is_empty() { "Chest" } else { st.title }
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale * 0.9f32, title_str, 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 73.0f32 * gui_scale, gui_scale * 0.9f32, "Inventory", 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+    } else if st.kind == CONTAINER_CHEST_54 {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_CHEST_X, SPRITE_GUI_CHEST_Y, SPRITE_GUI_CHEST_W, SPRITE_GUI_CHEST_H,
+            1.0f32,
+        )
+        let title_str = if st.title.is_empty() { "Large Chest" } else { st.title }
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale * 0.9f32, title_str, 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 128.0f32 * gui_scale, gui_scale * 0.9f32, "Inventory", 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+    }
+
+    // 3. Draw every live populated slot item + count badge + hover highlight!
+    let active_slots = if st.kind == CONTAINER_PLAYER_INV { st.player_slots.view_of() } else { st.open_slots.view_of() }
+    for si in 0u64..active_slots.len() {
+        let .Some((sx, sy)) = container_slot_gui_pos(st.kind, si) else { continue }
+        let dx = panel_x + sx * gui_scale
+        let dy = panel_y + sy * gui_scale
+        let item = active_slots[si]
+        if !item.is_empty() {
+            push_slot_item_with_count(
+                mut verts, mut inds, sw, sh, gui_scale,
+                dx + 8.0f32 * gui_scale,
+                dy + 8.0f32 * gui_scale,
+                item,
+                reg,
+            )
+        }
+        if st.hovered_slot >= 0 && st.hovered_slot.to_u64() == si {
+            push_solid_rect(mut verts, mut inds, sw, sh, dx, dy, 16.0f32 * gui_scale, 16.0f32 * gui_scale, 1.0f32, 1.0f32, 1.0f32, 0.35f32)
+        }
+    }
+}

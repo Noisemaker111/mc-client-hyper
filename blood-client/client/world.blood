@@ -110,6 +110,8 @@ pub struct VoxelWorld {
     pub surface_focus_cx: i32
     pub surface_focus_cz: i32
     pub surface_cull_deep: bool
+    pub dimension: u8
+    pub gpu_clear_needed: bool
 }
 
 pub fn VoxelWorld.new() -> VoxelWorld {
@@ -141,16 +143,63 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         surface_focus_cx: 0,
         surface_focus_cz: 0,
         surface_cull_deep: false,
+        dimension: DIM_OVERWORLD,
+        gpu_clear_needed: false,
     }
+}
+
+/// Clears all loaded chunks, meshes, entities, and lighting caches when transitioning to a new
+/// Minecraft dimension (`Respawn 0x47`), queuing a clean GPU arena reset before new chunks upload.
+pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
+    world.sections = Map.new()
+    world.column_ys = Map.new()
+    world.loaded_chunks = Set.new()
+    world.dirty_chunks = Set.new()
+    world.light_dirty_chunks = Set.new()
+    world.chunk_gpu_slots = Map.new()
+    world.chunk_stats = Map.new()
+    world.slot_bounds.clear()
+    world.next_gpu_slot = 1u32
+    world.entities = Map.new()
+    world.entities_dirty = true
+    world.avatar_quads = 0u64
+    world.selection_active = false
+    world.crack_active = false
+    world.clouds_active = false
+    world.clouds_tris = 0u64
+    world.surface_cull_deep = false
+    world.dimension = new_dim
+    world.gpu_clear_needed = true
+}
+
+/// Returns the active `BiomeKind` at signed world block coordinates `(wx, wy, wz)`.
+pub fn VoxelWorld.get_biome_at(world: VoxelWorld, wx: i32, wy: i32, wz: i32) -> u8 {
+    let cx = floor_div_16(wx)
+    let sy = floor_div_16(wy)
+    let cz = floor_div_16(wz)
+    let key = SectionKey { cx, sy, cz }
+    if world.sections.get_view(key) is .Some(sec) {
+        let qx = (floor_mod_16(wx) >> 2i64).to_u64() & 3u64
+        let qy = (floor_mod_16(wy) >> 2i64).to_u64() & 3u64
+        let qz = (floor_mod_16(wz) >> 2i64).to_u64() & 3u64
+        let idx = biome_quart_index(qx, qy, qz)
+        if idx < sec.biomes.len() {
+            return sec.biomes[idx]
+        }
+    }
+    if world.dimension == DIM_NETHER { return BIOME_NETHER_WASTES }
+    if world.dimension == DIM_END { return BIOME_THE_END }
+    BIOME_PLAINS
 }
 
 /// Updates the surface viewer focus chunk so distant chunks (`> 4` chunks away) skip meshing
 /// buried deep-underground Deepslate cave sections (`sy < 0`, `Y = -64..-1`) while the player is
-/// above ground (`eye_y >= 40`), keeping 625-chunk vistas fast and under 200 MB RAM!
+/// above ground (`eye_y >= 40`) in the Overworld, keeping 625-chunk vistas fast and under 200 MB RAM!
+/// Disabled in Nether (`DIM-1`) & The End (`DIM1`) where full cavern/island height is visible.
 pub fn VoxelWorld.set_surface_focus(mut world: VoxelWorld, cam_x: f32, cam_y: f32, cam_z: f32) {
     world.surface_focus_cx = floor_div_16(floor_f32_to_i32(cam_x))
     world.surface_focus_cz = floor_div_16(floor_f32_to_i32(cam_z))
-    world.surface_cull_deep = cam_y >= 40.0f32
+    world.surface_cull_deep = world.dimension == DIM_OVERWORLD && cam_y >= 40.0f32
 }
 
 priv fn mark_loaded_neighbor_dirty(mut world: VoxelWorld, cx: i32, cz: i32) {
@@ -538,44 +587,45 @@ priv fn compute_column_lighting(mut world: VoxelWorld, col: ChunkColKey, reg: Ba
         }
     }
 
-    // 2. Top-down direct sunlight propagation per (x, z) column with Vanilla attenuation
-    //    (opaque blocks cut sky to 0; leaves attenuate by 1; water attenuates by 2 per block).
+    // 2. Top-down direct sunlight propagation per (x, z) column (Overworld only; Nether & End have no skylight!).
     let sky_queue: Vec<u32> = Vec.with_capacity(2_048u64)
-    for lz in 0i64..16i64 {
-        for lx in 0i64..16i64 {
-            let cur_sky: u8 = 15u8
-            let ly = height - 1
-            while ly >= 0 {
-                let ci: u64 = (ly.to_u64() * 256u64) + (lz.to_u64() * 16u64) + lx.to_u64()
-                let op = opac_grid[ci]
-                if op >= 15u8 {
-                    cur_sky = 0u8
-                } else if op > 0u8 {
-                    cur_sky = if cur_sky > op { cur_sky - op } else { 0u8 }
+    if dim_has_skylight(world.dimension) {
+        for lz in 0i64..16i64 {
+            for lx in 0i64..16i64 {
+                let cur_sky: u8 = 15u8
+                let ly = height - 1
+                while ly >= 0 {
+                    let ci: u64 = (ly.to_u64() * 256u64) + (lz.to_u64() * 16u64) + lx.to_u64()
+                    let op = opac_grid[ci]
+                    if op >= 15u8 {
+                        cur_sky = 0u8
+                    } else if op > 0u8 {
+                        cur_sky = if cur_sky > op { cur_sky - op } else { 0u8 }
+                    }
+                    sky_grid[ci] = cur_sky
+                    ly -= 1
                 }
-                sky_grid[ci] = cur_sky
-                ly -= 1
             }
         }
-    }
 
-    // Seed skylight BFS ONLY from lit cells that border a darker non-opaque neighbor (super fast!).
-    for ly in 0i64..height {
-        let y_off = ly.to_u64() * 256u64
-        for lz in 0i64..16i64 {
-            let yz_off = y_off + lz.to_u64() * 16u64
-            for lx in 0i64..16i64 {
-                let ci = yz_off + lx.to_u64()
-                let lv = sky_grid[ci]
-                if lv <= 1u8 { continue }
-                let need = (lx > 0 && opac_grid[ci - 1u64] < 15u8 && sky_grid[ci - 1u64] + 1u8 < lv)
-                    || (lx < 15 && opac_grid[ci + 1u64] < 15u8 && sky_grid[ci + 1u64] + 1u8 < lv)
-                    || (lz > 0 && opac_grid[ci - 16u64] < 15u8 && sky_grid[ci - 16u64] + 1u8 < lv)
-                    || (lz < 15 && opac_grid[ci + 16u64] < 15u8 && sky_grid[ci + 16u64] + 1u8 < lv)
-                    || (ly > 0 && opac_grid[ci - 256u64] < 15u8 && sky_grid[ci - 256u64] + 1u8 < lv)
-                    || (ly + 1 < height && opac_grid[ci + 256u64] < 15u8 && sky_grid[ci + 256u64] + 1u8 < lv)
-                if need {
-                    sky_queue.push(ci.to_u32())
+        // Seed skylight BFS ONLY from lit cells that border a darker non-opaque neighbor (super fast!).
+        for ly in 0i64..height {
+            let y_off = ly.to_u64() * 256u64
+            for lz in 0i64..16i64 {
+                let yz_off = y_off + lz.to_u64() * 16u64
+                for lx in 0i64..16i64 {
+                    let ci = yz_off + lx.to_u64()
+                    let lv = sky_grid[ci]
+                    if lv <= 1u8 { continue }
+                    let need = (lx > 0 && opac_grid[ci - 1u64] < 15u8 && sky_grid[ci - 1u64] + 1u8 < lv)
+                        || (lx < 15 && opac_grid[ci + 1u64] < 15u8 && sky_grid[ci + 1u64] + 1u8 < lv)
+                        || (lz > 0 && opac_grid[ci - 16u64] < 15u8 && sky_grid[ci - 16u64] + 1u8 < lv)
+                        || (lz < 15 && opac_grid[ci + 16u64] < 15u8 && sky_grid[ci + 16u64] + 1u8 < lv)
+                        || (ly > 0 && opac_grid[ci - 256u64] < 15u8 && sky_grid[ci - 256u64] + 1u8 < lv)
+                        || (ly + 1 < height && opac_grid[ci + 256u64] < 15u8 && sky_grid[ci + 256u64] + 1u8 < lv)
+                    if need {
+                        sky_queue.push(ci.to_u32())
+                    }
                 }
             }
         }
@@ -1189,6 +1239,10 @@ pub fn VoxelWorld.has_item_entities(world: VoxelWorld) -> bool {
 pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> (u64, u64)
     needs { std.tasks.Tasks, WgpuHost }
 {
+    if world.gpu_clear_needed {
+        let _ = WgpuHost.clear_all_meshes()
+        world.gpu_clear_needed = false
+    }
     let uploaded: u64 = 0u64
     let sections_meshed: u64 = 0u64
     let wave_sz: u64 = 16u64

@@ -21,7 +21,7 @@ typedef struct {
     uint32_t buttons_held;
     int32_t last_x, last_y;
     int closed, resized, captured, ldrag, cursor_hidden;
-    int lmb_clicked, rmb_clicked, toggle_fly, toggle_f3;
+    int lmb_clicked, rmb_clicked, toggle_fly, toggle_f3, toggle_inv, escape_pressed;
 } WinState;
 
 static WinState g_win;
@@ -79,9 +79,10 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            if (wp == VK_ESCAPE) { set_capture_mode(0); return 0; }
+            if (wp == VK_ESCAPE) { set_capture_mode(0); g_win.escape_pressed = 1; return 0; }
             if ((lp & 0x40000000) == 0) {
                 if (wp == 'F') g_win.toggle_fly = 1;
+                else if (wp == 'E') g_win.toggle_inv = 1;
                 else if (wp == VK_F3) g_win.toggle_f3 = 1;
                 else if (wp >= '1' && wp <= '9') g_win.hotbar_key = (uint32_t)(wp - '0');
             }
@@ -187,17 +188,21 @@ int32_t win32_window_poll(uint8_t *out, size_t out_len) {
         (g_win.lmb_clicked ? 8u : 0u) |
         (g_win.rmb_clicked ? 16u : 0u) |
         (g_win.toggle_fly ? 32u : 0u) |
-        (g_win.toggle_f3 ? 64u : 0u);
+        (g_win.toggle_f3 ? 64u : 0u) |
+        (g_win.toggle_inv ? 128u : 0u) |
+        (g_win.escape_pressed ? 256u : 0u);
+    uint32_t cursor_xy = ((uint32_t)(g_win.last_x & 0xFFFF)) | (((uint32_t)(g_win.last_y & 0xFFFF)) << 16u);
     uint32_t vals[10] = {
         flags, g_win.keys, g_win.width, g_win.height,
         (uint32_t)g_win.mouse_dx, (uint32_t)g_win.mouse_dy,
         (uint32_t)g_win.scroll_delta, g_win.hotbar_key,
-        g_win.buttons_held, 0u
+        g_win.buttons_held, cursor_xy
     };
     g_win.resized = 0;
     g_win.mouse_dx = 0; g_win.mouse_dy = 0;
     g_win.lmb_clicked = 0; g_win.rmb_clicked = 0;
     g_win.toggle_fly = 0; g_win.toggle_f3 = 0;
+    g_win.toggle_inv = 0; g_win.escape_pressed = 0;
     g_win.scroll_delta = 0; g_win.hotbar_key = 0;
     memcpy(out, vals, sizeof(vals));
     return g_win.closed ? 0 : 1;

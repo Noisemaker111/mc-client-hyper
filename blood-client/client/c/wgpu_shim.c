@@ -33,7 +33,7 @@ typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex con
 #define CHUNK_ARENA_SLOT_LIMIT 4080u
 #define VIEWMODEL_GPU_SLOT 4088u
 #define SHADOW_MAP_SIZE 2048u
-#define UNIFORM_BYTES 240u
+#define UNIFORM_BYTES 288u
 #define MAX_ARENA_PAGES 32u
 #define VBO_PAGE_BYTES (((8u * 1024u * 1024u) / 24u) * 24u)
 #define IBO_PAGE_BYTES (2u * 1024u * 1024u)
@@ -152,7 +152,7 @@ static int load_wgpu_api(void) {
     return 0;
 }
 
-/* Fullscreen Vanilla 1.21.1 Overworld daytime sky dome + horizon gradient + real Mojang sun.png billboard. */
+/* Fullscreen multi-dimension sky dome (Overworld blue + real Mojang sun.png, Nether crimson/ash-purple cavern haze, The End tiled real Mojang end_sky.png). */
 static const char *SKY_WGSL =
     "struct Uniforms {\n"
     "  vp: mat4x4<f32>,\n"
@@ -164,6 +164,9 @@ static const char *SKY_WGSL =
     "  atlas_info: vec4<f32>,\n"
     "  light_vp: mat4x4<f32>,\n"
     "  shadow_params: vec4<f32>,\n"
+    "  fog_color: vec4<f32>,\n"
+    "  sky_zenith: vec4<f32>,\n"
+    "  ambient_tint: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
     "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
@@ -180,17 +183,7 @@ static const char *SKY_WGSL =
     "  let tan_hf = u.cam_fwd.w;\n"
     "  let aspect = u.cam_right.w;\n"
     "  let ray = normalize(u.cam_fwd.xyz + f.ndc.x * aspect * tan_hf * u.cam_right.xyz + f.ndc.y * tan_hf * u.cam_up.xyz);\n"
-    "  let zenith = vec3<f32>(0.471, 0.655, 1.000);\n"
-    "  let horizon = vec3<f32>(0.753, 0.847, 1.000);\n"
-    "  let void_col = vec3<f32>(0.640, 0.755, 0.935);\n"
-    "  var col: vec3<f32>;\n"
-    "  if (ray.y >= 0.0) {\n"
-    "    let h = pow(1.0 - clamp(ray.y, 0.0, 1.0), 3.0);\n"
-    "    col = mix(zenith, horizon, h);\n"
-    "  } else {\n"
-    "    let d = clamp(-ray.y * 3.5, 0.0, 1.0);\n"
-    "    col = mix(horizon, void_col, d);\n"
-    "  }\n"
+    "  let dim_mode = u.fog_color.w;\n"
     "  let sdir = normalize(u.sun_dir.xyz);\n"
     "  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(sdir.y) < 0.95);\n"
     "  let sun_u = normalize(cross(up_ref, sdir));\n"
@@ -202,6 +195,32 @@ static const char *SKY_WGSL =
     "  let sun_uv = vec2<f32>((256.0 + clamp(su * 0.5 + 0.5, 0.0, 1.0) * 32.0) / 1024.0,\n"
     "                         (512.0 + clamp(0.5 - sv * 0.5, 0.0, 1.0) * 32.0) / 1024.0);\n"
     "  let sun_tex = textureSample(atlas_tex, atlas_samp, sun_uv);\n"
+    "  let es_u = fract(atan2(ray.z, ray.x) * 1.90986 + 0.5);\n"
+    "  let es_v = fract(asin(clamp(ray.y, -1.0, 1.0)) * 2.54648 + 0.5);\n"
+    "  let end_uv = vec2<f32>((768.0 + es_u * 127.0) / 1024.0, (512.0 + es_v * 127.0) / 1024.0);\n"
+    "  let end_tex = textureSample(atlas_tex, atlas_samp, end_uv);\n"
+    "  if (dim_mode >= 1.5) {\n"
+    "    let base_e = end_tex.rgb * vec3<f32>(0.42, 0.30, 0.56) + u.sky_zenith.rgb;\n"
+    "    let hz = pow(1.0 - abs(ray.y), 4.0);\n"
+    "    return vec4<f32>(mix(base_e, u.fog_color.rgb, hz * 0.45), 1.0);\n"
+    "  }\n"
+    "  if (dim_mode >= 0.5) {\n"
+    "    let h = pow(1.0 - clamp(abs(ray.y), 0.0, 1.0), 2.0);\n"
+    "    let glow_bot = clamp(-ray.y * 1.8, 0.0, 1.0) * 0.16;\n"
+    "    let ncol = mix(u.sky_zenith.rgb, u.fog_color.rgb, h) + vec3<f32>(0.38, 0.11, 0.04) * glow_bot;\n"
+    "    return vec4<f32>(ncol, 1.0);\n"
+    "  }\n"
+    "  let zenith = u.sky_zenith.rgb;\n"
+    "  let horizon = u.fog_color.rgb;\n"
+    "  let void_col = vec3<f32>(0.640, 0.755, 0.935);\n"
+    "  var col: vec3<f32>;\n"
+    "  if (ray.y >= 0.0) {\n"
+    "    let h = pow(1.0 - clamp(ray.y, 0.0, 1.0), 3.0);\n"
+    "    col = mix(zenith, horizon, h);\n"
+    "  } else {\n"
+    "    let d = clamp(-ray.y * 3.5, 0.0, 1.0);\n"
+    "    col = mix(horizon, void_col, d);\n"
+    "  }\n"
     "  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0) {\n"
     "    col = min(col + sun_tex.rgb * sun_tex.a, vec3<f32>(1.0, 1.0, 1.0));\n"
     "  }\n"
@@ -220,6 +239,9 @@ static const char *SHADOW_WGSL =
     "  atlas_info: vec4<f32>,\n"
     "  light_vp: mat4x4<f32>,\n"
     "  shadow_params: vec4<f32>,\n"
+    "  fog_color: vec4<f32>,\n"
+    "  sky_zenith: vec4<f32>,\n"
+    "  ambient_tint: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
     "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
@@ -262,7 +284,7 @@ static const char *SHADOW_WGSL =
     "  }\n"
     "}\n";
 
-/* 3-pass voxel terrain + cutout + translucent + 3D clouds shader with 2048x2048 PCF sun shadows & warm torch glow. */
+/* 3-pass voxel terrain + cutout + translucent + 3D clouds shader with 2048x2048 PCF sun shadows & multi-dimension atmosphere. */
 static const char *VOXEL_WGSL =
     "struct Uniforms {\n"
     "  vp: mat4x4<f32>,\n"
@@ -274,6 +296,9 @@ static const char *VOXEL_WGSL =
     "  atlas_info: vec4<f32>,\n"
     "  light_vp: mat4x4<f32>,\n"
     "  shadow_params: vec4<f32>,\n"
+    "  fog_color: vec4<f32>,\n"
+    "  sky_zenith: vec4<f32>,\n"
+    "  ambient_tint: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
     "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
@@ -374,23 +399,37 @@ static const char *VOXEL_WGSL =
     "  let n = decode_face_normal(ndir);\n"
     "  let is_cross = (ndir == 6u) || ((f.flags & 64u) != 0u);\n"
     "  let ndotl = select(max(dot(n, sdir), 0.0), 0.65, is_cross);\n"
-    "  let sky = f.sky_blk.x;\n"
-    "  let sky_amb = vec3<f32>(0.044, 0.052, 0.074) + sky * vec3<f32>(0.386, 0.458, 0.576);\n"
-    "  let direct = sky * sun_vis * (0.42 + 0.24 * ndotl) * vec3<f32>(1.15, 0.95, 0.60);\n"
-    "  let sky_rgb = sky_amb + direct;\n"
+    "  let dim_mode = u.fog_color.w;\n"
     "  let blk = f.sky_blk.y;\n"
     "  let blk2 = blk * blk;\n"
     "  let blk_warm = vec3<f32>(1.30, 0.74, 0.28) * pow(blk, 1.12) + vec3<f32>(0.38, 0.26, 0.09) * (blk2 * blk);\n"
-    "  let combined = (sky_rgb + blk_warm * (1.0 - 0.30 * min(sky_rgb, vec3<f32>(1.0)))) * f.shade_ao;\n"
-    "  let lit = rgb * f.tint_rgb * combined;\n"
+    "  var combined: vec3<f32>;\n"
+    "  if (dim_mode >= 1.5) {\n"
+    "    let dir_relief = 0.74 + 0.26 * (0.5 + 0.5 * n.y) + 0.12 * max(dot(n, vec3<f32>(0.45, 0.75, 0.48)), 0.0);\n"
+    "    let end_amb = u.ambient_tint.rgb * dir_relief + vec3<f32>(u.sky_zenith.w * 0.45, u.sky_zenith.w * 0.36, u.sky_zenith.w * 0.58);\n"
+    "    combined = (end_amb + blk_warm * 0.95) * f.shade_ao;\n"
+    "  } else if (dim_mode >= 0.5) {\n"
+    "    let ceil_bounce = (0.55 + 0.45 * max(-n.y, 0.0)) * u.ambient_tint.w;\n"
+    "    let top_bounce = (0.65 + 0.35 * max(n.y, 0.0));\n"
+    "    let side_relief = 0.78 + 0.22 * abs(n.x * 0.7 + n.z * 0.5);\n"
+    "    let nether_amb = u.ambient_tint.rgb * top_bounce * side_relief + vec3<f32>(0.62, 0.22, 0.09) * ceil_bounce + vec3<f32>(u.sky_zenith.w * 0.35, u.sky_zenith.w * 0.16, u.sky_zenith.w * 0.14);\n"
+    "    let nether_blk = vec3<f32>(1.38, 0.78, 0.30) * pow(blk, 1.05) + vec3<f32>(0.52, 0.34, 0.12) * (blk2 * blk);\n"
+    "    combined = (nether_amb + nether_blk * 0.92) * f.shade_ao;\n"
+    "  } else {\n"
+    "    let sky = f.sky_blk.x;\n"
+    "    let sky_amb = vec3<f32>(0.044, 0.052, 0.074) + sky * vec3<f32>(0.386, 0.458, 0.576);\n"
+    "    let direct = sky * sun_vis * (0.42 + 0.24 * ndotl) * vec3<f32>(1.15, 0.95, 0.60);\n"
+    "    let sky_rgb = sky_amb + direct;\n"
+    "    combined = (sky_rgb + blk_warm * (1.0 - 0.30 * min(sky_rgb, vec3<f32>(1.0)))) * f.shade_ao;\n"
+    "  }\n"
+    "  let lit = min(rgb * f.tint_rgb * combined, vec3<f32>(1.35, 1.35, 1.35));\n"
     "  let delta = f.world_pos - u.cam_pos.xyz;\n"
-    "  let dist = max(length(delta.xz), abs(delta.y));\n"
+    "  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5);\n"
     "  let fog_start = u.sun_dir.w;\n"
     "  let fog_end = max(fog_start + 8.0, u.cam_pos.w);\n"
     "  let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);\n"
-    "  let fog = t * t * (3.0 - 2.0 * t);\n"
-    "  let horizon = vec3<f32>(0.753, 0.847, 1.000);\n"
-    "  return mix(lit, horizon, fog);\n"
+    "  let fog = select(t * t * (3.0 - 2.0 * t), 1.0 - exp(-t * t * 2.4), dim_mode >= 0.5 && dim_mode < 1.5);\n"
+    "  return mix(lit, u.fog_color.rgb, fog);\n"
     "}\n"
     "@fragment fn fs_opaque(f: VOut) -> @location(0) vec4<f32> {\n"
     "  let tex = sample_voxel_tile(f);\n"
@@ -983,7 +1022,7 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     if (!g_host.hud_pipeline) return -14;
 
     WGPUBufferDescriptor ubd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    ubd.size = 256; ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    ubd.size = 320; ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_host.uniform_buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &ubd);
 
     int32_t rt_rc = create_render_targets(width, height);
@@ -1344,8 +1383,10 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
 
     WGPUCommandEncoder enc = g_api.wgpuDeviceCreateCommandEncoder(g_host.device, NULL);
 
-    /* Pass 0: 2048x2048 Directional PCF Sun Shadow Map (Opaque + Alpha-Cutout leaves/mobs/villagers) */
-    if (g_host.shadow_view && g_host.shadow_opaque_pipeline && g_host.shadow_cutout_pipeline) {
+    /* Pass 0: 2048x2048 Directional PCF Sun Shadow Map (skipped in Nether/End when shadow_strength == 0) */
+    float shadow_strength = 1.0f;
+    memcpy(&shadow_strength, uni + 232, sizeof(float));
+    if (shadow_strength > 0.001f && g_host.shadow_view && g_host.shadow_opaque_pipeline && g_host.shadow_cutout_pipeline) {
         WGPURenderPassDepthStencilAttachment sda = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
         sda.view = g_host.shadow_view;
         sda.depthLoadOp = WGPULoadOp_Clear;

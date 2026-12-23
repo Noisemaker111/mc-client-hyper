@@ -321,7 +321,7 @@ priv fn push_mat4_le(mut b: std.bytes.Bytes, m: math.Mat4) {
     b.push_u32_le(m.w_axis.w.to_bits())
 }
 
-/// Packs 240-byte WGSL uniform block:
+/// Packs 288-byte WGSL uniform block:
 ///   - `vp: mat4x4<f32>` (64 B)
 ///   - `cam_pos: vec4<f32>` (`x, y, z, fog_end_blocks`)
 ///   - `sun_dir: vec4<f32>` (`nx, ny, nz, fog_start_blocks`)
@@ -331,7 +331,16 @@ priv fn push_mat4_le(mut b: std.bytes.Bytes, m: math.Mat4) {
 ///   - `atlas_info: vec4<f32>` (`64.0, 64.0, 1/64, 1/64`)
 ///   - `light_vp: mat4x4<f32>` (64 B, texel-snapped directional sun shadow frustum)
 ///   - `shadow_params: vec4<f32>` (`2048.0, base_bias, shadow_strength, radius_blocks`)
-pub fn pack_frame_uniforms_fog(cam: Camera, sun_dir: math.Vec3, fog_start: f32, fog_end: f32) -> Vec<u8> {
+///   - `fog_color: vec4<f32>` (`fog_r, fog_g, fog_b, dim_mode`)
+///   - `sky_zenith: vec4<f32>` (`zenith_r, zenith_g, zenith_b, ambient_boost`)
+///   - `ambient_tint: vec4<f32>` (`amb_r, amb_g, amb_b, lava_bounce`)
+pub fn pack_frame_uniforms_dim(
+    cam: Camera,
+    sun_dir: math.Vec3,
+    fog_start: f32,
+    fog_end: f32,
+    atmo: DimensionAtmosphere,
+) -> Vec<u8> {
     let vp = cam.view_proj_matrix()
     let fwd = cam.forward()
     let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
@@ -341,7 +350,7 @@ pub fn pack_frame_uniforms_fog(cam: Camera, sun_dir: math.Vec3, fog_start: f32, 
     let sh_center = compute_shadow_center(cam)
     let light_vp = compute_sun_light_vp(sh_center, sun, SHADOW_RADIUS_BLOCKS)
 
-    let b = std.bytes.Bytes.with_capacity(240u64)
+    let b = std.bytes.Bytes.with_capacity(288u64)
 
     // Column 0..3 of VP matrix (64 B)
     push_mat4_le(mut b, vp)
@@ -387,15 +396,33 @@ pub fn pack_frame_uniforms_fog(cam: Camera, sun_dir: math.Vec3, fog_start: f32, 
     // light_vp: texel-snapped directional sun orthographic matrix (64 B)
     push_mat4_le(mut b, light_vp)
 
-    // shadow_params: (res=2048.0, base_bias=0.00055, strength=1.0, radius=64.0) (16 B)
+    // shadow_params: (res=2048.0, base_bias=0.00055, strength, radius=64.0) (16 B)
     b.push_u32_le(SHADOW_MAP_RES_F32.to_bits())
     b.push_u32_le((0.00055f32).to_bits())
-    b.push_u32_le((1.0f32).to_bits())
+    b.push_u32_le(atmo.shadow_strength.to_bits())
     b.push_u32_le(SHADOW_RADIUS_BLOCKS.to_bits())
+
+    // fog_color + dim_mode (16 B)
+    b.push_u32_le(atmo.fog_r.to_bits())
+    b.push_u32_le(atmo.fog_g.to_bits())
+    b.push_u32_le(atmo.fog_b.to_bits())
+    b.push_u32_le(atmo.dim_id.to_f32().to_bits())
+
+    // sky_zenith + ambient_boost (16 B)
+    b.push_u32_le(atmo.sky_zenith_r.to_bits())
+    b.push_u32_le(atmo.sky_zenith_g.to_bits())
+    b.push_u32_le(atmo.sky_zenith_b.to_bits())
+    b.push_u32_le(atmo.ambient_boost.to_bits())
+
+    // ambient_tint + lava_bounce (16 B)
+    b.push_u32_le(atmo.ambient_r.to_bits())
+    b.push_u32_le(atmo.ambient_g.to_bits())
+    b.push_u32_le(atmo.ambient_b.to_bits())
+    b.push_u32_le(atmo.lava_bounce.to_bits())
 
     std.bytes.Bytes.into_vec(move b)
 }
 
 pub fn pack_frame_uniforms(cam: Camera, sun_dir: math.Vec3) -> Vec<u8> {
-    pack_frame_uniforms_fog(cam, sun_dir, 52.0f32, 84.0f32)
+    pack_frame_uniforms_dim(cam, sun_dir, 52.0f32, 84.0f32, dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS))
 }
