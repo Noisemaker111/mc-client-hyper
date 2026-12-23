@@ -9,6 +9,6 @@ Drop into any existing Minecraft install or modpack across versions and loaders,
 
 ## Build, check, and land
 
-- In `blood-client-runtime/`, check and test with `blood check --all-errors`, explicit-file `blood lint`, and `BLOOD_RT_SCRUB=1 blood test --release` (use `blood-t3` for heavy Linux runs). Keep every production unit covered by `reference.json` with `@derived` provenance and 0 `derived-audit` smells; `python3 tools/check_blood_client_parity.py` also runs on land.
+- In `blood-client-runtime/`, the whole edit loop is one `blood test` (use `blood-t3` for heavy Linux runs); add `BLOOD_RT_SCRUB=1 blood test --release` only for memory, FFI, or unsafe changes and releases. The frozen Horizon Rust workspace has no after-land suite; only `launcher/` changes run one. Keep every production unit covered by `reference.json` with `@derived` provenance and 0 `derived-audit` smells; `python3 tools/check_blood_client_parity.py` also runs on land.
 - Keep Mojang JARs, extracted assets, player profiles, and saves read-only and out of Git, and never log or commit launcher credentials.
 - Land via `door` on `main`, and checkpoint and land slices every 20-30 minutes so work stays close to trunk.
