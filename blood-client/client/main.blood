@@ -1,6 +1,7 @@
-/// Standalone MC Hyper pure-Blood 3D voxel client proof (Spike 4).
-/// Renders a textured, depth-tested, AO-lit 16x16x16 Minecraft-style voxel chunk at 1080p
-/// via Blood (`pkg/math`, `pkg/image`, `pkg/gpu`) + thin C11 `wgpu-native` shim.
+/// Standalone MC Hyper pure-Blood 3D voxel client.
+/// Supports both local demo chunk rendering AND live TCP join against our pure-Blood
+/// MC 1.21.1 server (`mc-hyper/blood-mc-proto`), decoding 24-section paletted `ChunkData`,
+/// meshing sections in parallel via `std.tasks.PoolTasks`, and rendering via thin C11 `wgpu-native`.
 namespace voxel_client
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -17,45 +18,40 @@ priv fn ns_to_ms(ns: u64) -> f64 {
     ns.to_f64() / 1_000_000.0
 }
 
-priv fn run_client(out_path: str, width: u32, height: u32, bench_frames: u64) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, WgpuHost }
-{
-    let t_start = std.sys.Clock.now()
+priv fn render_scene_to_png(
+    mesh: ChunkMesh,
+    cam: Camera,
+    out_path: str,
+    width: u32,
+    height: u32,
+    bench_frames: u64,
+    scene_header: str,
+    scene_stats: str,
+    pre_gpu_ns: u64,
+    pre_gpu_detail: str,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, WgpuHost } {
+    let t_atlas0 = std.sys.Clock.now()
 
-    // 1. Build 16x16x16 multi-block chunk terrain.
-    let chunk = build_demo_chunk()
-    let t_chunk = std.sys.Clock.now()
-
-    // 2. Generate 64x64 pixel-art atlas, PNG-encode & decode via pure-Blood `pkg/image`.
+    // 1. Generate 64x64 pixel-art atlas, PNG-encode & decode via pure-Blood `pkg/image`.
     let .Ok((atlas_img, atlas_png_len)) = try build_and_decode_atlas_png() else {
         write_line("error: failed to build/decode PNG texture atlas")
         return 1u8
     }
-    let t_atlas = std.sys.Clock.now()
+    let t_atlas1 = std.sys.Clock.now()
 
-    // 3. Greedy-mesh chunk with per-vertex AO + directional lighting.
-    let mesh = mesh_chunk_greedy(chunk)
     let vert_bytes = pack_vertices_bytes(mesh.vertices.view_of())
     let ind_bytes = pack_indices_bytes(mesh.indices.view_of())
-    let t_mesh = std.sys.Clock.now()
-
-    // 4. Camera via `pkg/math` (`perspective_rh_zo` + `look_to_rh`), framed on the chunk diorama.
-    let cam = Camera.look_at(
-        math.Vec3.new(27.5, 19.2, 28.5),
-        math.Vec3.new(7.6, 5.8, 7.6),
-        width,
-        height,
-    )
     let uniforms = pack_frame_uniforms(cam, math.Vec3.new(0.55, 0.82, 0.35))
 
-    // 5. Pure-Blood `pkg/gpu` resource/frame bookkeeping.
+    // 2. Pure-Blood `pkg/gpu` resource/frame bookkeeping.
     let .Ok(bk) = try GpuBookkeeper.new(width, height, 1u64) else {
         write_line("error: failed to initialize pkg/gpu bookkeeper")
         return 1u8
     }
     bk.stamp_scene(vert_bytes.view_of(), atlas_img.pixels.view_of())
 
-    // 6. Initialize thin C11 `wgpu-native` backend.
+    // 3. Initialize thin C11 `wgpu-native` backend.
+    let t_gpu0 = std.sys.Clock.now()
     let init_rc = WgpuHost.init(width, height)
     if init_rc != 0 {
         write_line("error: wgpu_host_init failed with code $init_rc")
@@ -65,9 +61,9 @@ priv fn run_client(out_path: str, width: u32, height: u32, bench_frames: u64) ->
         let _sd = WgpuHost.shutdown()
     }
     let adapter = query_adapter_name()
-    let t_gpu_init = std.sys.Clock.now()
+    let t_gpu1 = std.sys.Clock.now()
 
-    // 7. Upload PNG-decoded texture atlas + greedy voxel mesh.
+    // 4. Upload PNG-decoded texture atlas + greedy voxel mesh.
     let up_atlas = WgpuHost.upload_atlas(atlas_img.pixels.view_of(), atlas_img.w, atlas_img.h)
     if up_atlas != 0 {
         write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
@@ -82,9 +78,9 @@ priv fn run_client(out_path: str, width: u32, height: u32, bench_frames: u64) ->
         write_line("error: wgpu_host_upload_mesh failed with code $up_mesh")
         return 4u8
     }
-    let t_upload = std.sys.Clock.now()
+    let t_upload1 = std.sys.Clock.now()
 
-    // 8. Submit frame via `pkg/gpu` LeaseTracker/FrameRing and render + readback BGRA buffer.
+    // 5. Submit frame via `pkg/gpu` LeaseTracker/FrameRing and render + readback BGRA buffer.
     let .Ok((ring_slice, fence)) = try bk.begin_and_submit(uniforms.len()) else {
         write_line("error: pkg/gpu submit failed")
         return 5u8
@@ -109,8 +105,9 @@ priv fn run_client(out_path: str, width: u32, height: u32, bench_frames: u64) ->
         return 6u8
     }
     let _completed = bk.complete_frame(fence)
+    let first_frame_ns = pre_gpu_ns + (t_render1 - t_atlas0)
 
-    // 9. Optional multi-frame render-only FPS benchmark (rotating camera slightly each frame).
+    // 6. Optional multi-frame render-only FPS benchmark.
     let bench_avg_ms: f64 = 0.0
     let bench_fps: f64 = 0.0
     if bench_frames > 0u64 {
@@ -141,7 +138,7 @@ priv fn run_client(out_path: str, width: u32, height: u32, bench_frames: u64) ->
         bench_fps = if bench_avg_ms > 0.0 { 1000.0 / bench_avg_ms } else { 0.0 }
     }
 
-    // 10. Unpad BGRA via `pkg/gpu` RowLayout + copy_rows, swizzle to RGBA, encode PNG via `pkg/image`.
+    // 7. Unpad BGRA via `pkg/gpu` RowLayout + copy_rows, swizzle to RGBA, encode PNG via `pkg/image`.
     let t_enc0 = std.sys.Clock.now()
     let .Ok(out_img) = try unpad_bgra_to_rgba_image(
         bk.readback_layout,
@@ -173,15 +170,14 @@ priv fn run_client(out_path: str, width: u32, height: u32, bench_frames: u64) ->
     let t_end = std.sys.Clock.now()
 
     let tris = mesh.indices.len() / 3u64
-    let solid = chunk.solid_count()
-    write_line("MC Hyper Pure-Blood 3D Client (Spike 4)")
+    write_line(scene_header)
     write_line("  adapter:       $adapter")
     write_line("  resolution:    ${width}x${height} (bpr=${aligned_bpr})")
-    write_line("  chunk:         16x16x16 ($solid solid blocks)")
+    write_line("  world:         $scene_stats")
     write_line("  mesh:          ${mesh.raw_exposed_faces} exposed faces -> ${mesh.greedy_quads} greedy quads (${mesh.vertices.len()} verts, $tris tris)")
     write_line("  atlas:         ${atlas_img.w}x${atlas_img.h} RGBA (PNG round-trip ${atlas_png_len} B)")
     write_line("  gpu_bookkeep:  live=${bk.leases.live_count()} submitted=${bk.frames_submitted} completed=${bk.frames_completed} ring_slot=${ring_slice.slot} ring_off=${ring_slice.offset}")
-    write_line("  timings_ms:    chunk=${ns_to_ms(t_chunk - t_start)} atlas=${ns_to_ms(t_atlas - t_chunk)} mesh=${ns_to_ms(t_mesh - t_atlas)} gpu_init=${ns_to_ms(t_gpu_init - t_mesh)} upload=${ns_to_ms(t_upload - t_gpu_init)} render_readback=${ns_to_ms(t_render1 - t_render0)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(t_end - t_start)}")
+    write_line("  timings_ms:    $pre_gpu_detail atlas=${ns_to_ms(t_atlas1 - t_atlas0)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} upload=${ns_to_ms(t_upload1 - t_gpu1)} render_readback=${ns_to_ms(t_render1 - t_render0)} first_frame=${ns_to_ms(first_frame_ns)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(pre_gpu_ns + (t_end - t_atlas0))}")
     if bench_frames > 0u64 {
         write_line("  render_bench:  $bench_frames frames avg=${bench_avg_ms} ms (${bench_fps} FPS)")
     }
@@ -189,13 +185,123 @@ priv fn run_client(out_path: str, width: u32, height: u32, bench_frames: u64) ->
     0u8
 }
 
+priv fn run_demo_client(out_path: str, width: u32, height: u32, bench_frames: u64) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, WgpuHost }
+{
+    let t0 = std.sys.Clock.now()
+    let chunk = build_demo_chunk()
+    let t1 = std.sys.Clock.now()
+    let mesh = mesh_chunk_greedy(chunk)
+    let t2 = std.sys.Clock.now()
+
+    let cam = Camera.look_at(
+        math.Vec3.new(27.5, 19.2, 28.5),
+        math.Vec3.new(7.6, 5.8, 7.6),
+        width,
+        height,
+    )
+    let solid = chunk.solid_count()
+    let pre_detail = "chunk=${ns_to_ms(t1 - t0)} mesh=${ns_to_ms(t2 - t1)}"
+    render_scene_to_png(
+        mesh,
+        cam,
+        out_path,
+        width,
+        height,
+        bench_frames,
+        "MC Hyper Pure-Blood 3D Client (Demo Mode)",
+        "16x16x16 demo chunk ($solid solid blocks)",
+        t2 - t0,
+        pre_detail,
+    )
+}
+
+priv fn run_live_server_client(
+    host: str,
+    port: u16,
+    username: str,
+    min_chunks: u64,
+    camera_mode: str,
+    out_path: str,
+    width: u32,
+    height: u32,
+    bench_frames: u64,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost } {
+    let t_start = std.sys.Clock.now()
+
+    let join_res = try join_mc_server(host, port, username, min_chunks, 10_000u64)
+    let world = match join_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            write_line("error: live MC 1.21.1 join to $host:$port failed ($e)")
+            return 11u8
+        },
+    }
+    let t_joined = std.sys.Clock.now()
+
+    // Mesh all received non-empty chunk sections in parallel via `std.tasks.PoolTasks`.
+    let (mesh, meshed_sections) = mesh_world_sections_parallel(world.sections)
+    let t_meshed = std.sys.Clock.now()
+
+    if mesh.indices.len() == 0u64 {
+        write_line("error: joined server $host:$port (${world.chunks_received} chunks) but world mesh has 0 triangles")
+        return 12u8
+    }
+
+    // Frame camera relative to the server's SynchronizePlayerPosition `(px, py, pz)`.
+    let px = world.player_x.to_f32()
+    let py = world.player_y.to_f32()
+    let pz = world.player_z.to_f32()
+    let cam = if camera_mode == "eye" {
+        Camera.look_at(
+            math.Vec3.new(px, py + 1.62, pz),
+            math.Vec3.new(px + 8.0, py - 1.5, pz + 8.0),
+            width,
+            height,
+        )
+    } else {
+        // Elevated 3/4 view anchored to the player spawn showing grass top, turf overhang, dirt band, and deep stone strata.
+        Camera.look_at(
+            math.Vec3.new(px + 25.0, py + 10.5, pz + 25.0),
+            math.Vec3.new(px + 7.5, py - 7.0, pz + 7.5),
+            width,
+            height,
+        )
+    }
+
+    write_line("MC Hyper Live Server Join -> Pure-Blood MC 1.21.1 (proto 767)")
+    write_line("  server:        ${world.host}:${world.port} user=${world.username} eid=${world.entity_id} compress=${world.compression_threshold}")
+    write_line("  protocol:      registries=${world.registries_received} packets_in=${world.packets_in} packets_out=${world.packets_out} teleport_id=${world.teleport_id} keepalive=${world.keepalive_id}")
+    write_line("  spawn_pose:    (${world.player_x}, ${world.player_y}, ${world.player_z}) yaw=${world.player_yaw} pitch=${world.player_pitch}")
+    let stats = "${world.chunks_received} chunk(s), ${world.sections_decoded} sections decoded (${meshed_sections} non-empty meshed in parallel via PoolTasks, ${world.solid_blocks} solid blocks)"
+    let pre_detail = "connect=${ns_to_ms(world.connect_ns)} join_total=${ns_to_ms(world.join_ns)} par_mesh=${ns_to_ms(t_meshed - t_joined)}"
+
+    render_scene_to_png(
+        mesh,
+        cam,
+        out_path,
+        width,
+        height,
+        bench_frames,
+        "MC Hyper Pure-Blood 3D Client (Live Server World)",
+        stats,
+        t_meshed - t_start,
+        pre_detail,
+    )
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, WgpuHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost } {
         let args = std.os.args()
         let out_path: str = "voxel-chunk-1080p.png"
         let width: u32 = 1920u32
         let height: u32 = 1080u32
         let bench_frames: u64 = 10u64
+        let connect_host: str = ""
+        let connect_port: u16 = 25565u16
+        let username: str = "BloodClient"
+        let min_chunks: u64 = 1u64
+        let camera_mode: str = "overview"
 
         let i: u64 = 0u64
         while i < args.len() {
@@ -215,11 +321,53 @@ pub fn main() -> u8 {
                 let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 10u64, std.Overflow { .. } => 10u64 }
                 bench_frames = parsed
                 i += 2u64
+            } else if a == "--connect" && i + 1u64 < args.len() {
+                let target = args[i + 1u64]
+                let parts = target.split(":")
+                if parts.len() == 2u64 {
+                    connect_host = parts[0u64].clone()
+                    let parsed = try { std.num.parse_u64(parts[1u64])? } catch { std.Malformed { .. } => 25565u64, std.Overflow { .. } => 25565u64 }
+                    connect_port = parsed.to_u16()
+                } else {
+                    connect_host = target.clone()
+                }
+                i += 2u64
+            } else if a == "--host" && i + 1u64 < args.len() {
+                connect_host = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--port" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 25565u64, std.Overflow { .. } => 25565u64 }
+                connect_port = parsed.to_u16()
+                i += 2u64
+            } else if a == "--user" && i + 1u64 < args.len() {
+                username = args[i + 1u64]
+                i += 2u64
+            } else if a == "--chunks" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }
+                min_chunks = if parsed == 0u64 { 1u64 } else { parsed }
+                i += 2u64
+            } else if a == "--camera" && i + 1u64 < args.len() {
+                camera_mode = args[i + 1u64]
+                i += 2u64
             } else {
                 i += 1u64
             }
         }
 
-        run_client(out_path, width, height, bench_frames)
+        if !connect_host.is_empty() {
+            run_live_server_client(
+                connect_host,
+                connect_port,
+                username,
+                min_chunks,
+                camera_mode,
+                out_path,
+                width,
+                height,
+                bench_frames,
+            )
+        } else {
+            run_demo_client(out_path, width, height, bench_frames)
+        }
     }
 }

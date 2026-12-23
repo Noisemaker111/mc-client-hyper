@@ -5,13 +5,14 @@ Standalone pure-Blood (`v0.0.19`) 3D Minecraft-style voxel renderer paired with 
 ## Architecture
 
 - **Pure Blood (`client/*.blood`)** — owns 100% of game/engine logic and resource bookkeeping:
-  - `chunk.blood`: Dense `16×16×16` Y-Z-X chunk storage (matching Minecraft section layout) + multi-block demo terrain generator (stone/cobblestone/gold-ore base, dirt/grass terraces, recessed sandy water pond, oak tree with canopy, cobblestone/planks watch-pavilion with lantern).
-  - `mesher.blood`: 6-direction neighbor culling + AO-aware greedy quad mesher with per-vertex Minecraft Ambient Occlusion, directional face shading, quad-flip anisotropy fix, and CCW outward winding (`32 B/vertex`, `4 B/index`).
-  - `atlas.blood`: `4×4` (`64×64 RGBA8`, `16×16` tiles) procedural pixel-art block texture atlas round-tripped through pure-Blood `pkg/image` (`image.png_encode` -> `image.decode`).
+  - `chunk.blood`: Dense `16×16×16` Y-Z-X chunk storage (`SectionKey` world section keys + Vanilla 1.21.1 block state ID -> atlas block mapper covering grass, dirt, stone, bedrock, water, oak/spruce/birch logs & leaves, sand, planks, cobblestone, gold ore, glowstone/lantern) + local demo terrain generator.
+  - `net_mc.blood`: Pure-Blood MC 1.21.1 (protocol `767`) TCP client using `std.sys.Net` + `std.sys.Poll` + LEB128 VarInt + `std.compress.deflate` framing. Completes Handshake (`0x00`), Offline Login + `SetCompression`, Configuration (`SelectKnownPacks`, `RegistryData`, `FinishConfiguration`), Play Join (`VanillaPlayLogin`, 24-section paletted `ChunkData 0x27` across single-value/indirect/direct containers + anonymous network NBT heightmaps, `SynchronizePlayerPosition 0x40`, `PlayKeepAlive 0x26`), and replies with `ChunkBatchReceived`, `ConfirmTeleportation`, `MovePlayerPosRot`, and `PlayKeepAlive`.
+  - `mesher.blood`: 6-direction neighbor culling + AO-aware greedy quad mesher with per-vertex Minecraft Ambient Occlusion, directional face shading, quad-flip anisotropy fix, CCW outward winding (`32 B/vertex`, `4 B/index`), and cross-section parallel world meshing via `std.tasks.PoolTasks` (`mesh_world_sections_parallel`).
+  - `atlas.blood`: `4×4` (`64×64 RGBA8`, `16×16` tiles, including bedrock) procedural pixel-art block texture atlas round-tripped through pure-Blood `pkg/image` (`image.png_encode` -> `image.decode`).
   - `camera.blood`: Right-handed `pkg/math` perspective (`Mat4.perspective_rh_zo` for WebGPU `[0, 1]` depth) + `Mat4.look_to_rh` view matrix, plus deterministic WASD + vertical + clamped mouse-look yaw/pitch state machine.
   - `frame_bookkeeping.blood`: Upstream `pkg/gpu` `LeaseTracker` (live/submitted/completed resource leases), 3-slot `FrameRing` aligned uniform allocator, `CacheKey` BLAKE3 scene fingerprinting, and `RowLayout` + `copy_rows` 256-byte-aligned BGRA readback unpadding.
   - `gpu_ffi.blood`: Narrow `extern service WgpuHost` declaration (10 C symbols, zero `std.Unsafe` in Blood).
-  - `client_tests.blood`: 6 deterministic native unit tests covering chunk terrain, greedy culling + quad reduction, AO corner darkening, camera math + WASD/pitch clamp, lossless PNG atlas round-trip, and `pkg/gpu` lease/ring/256B row-unpadding.
+  - `client_tests.blood`: 9 deterministic native unit tests covering chunk terrain, greedy culling + quad reduction, AO corner darkening, camera math + WASD/pitch clamp, lossless PNG atlas round-trip, `pkg/gpu` lease/ring/256B row-unpadding, MC 1.21.1 VarInt/zlib framing, 24-section single-value/indirect/direct `ChunkData` decoding, and parallel `PoolTasks` cross-section meshing.
 - **Thin C11 `wgpu-native` shim (`client/c/wgpu_shim.c`, 516 LOC)**:
   - Dynamically loads `libwgpu_native.so` (Linux, checking `$WGPU_NATIVE_LIB`, `$HOME/.cache/wgpu-native/lib/libwgpu_native.so`, `./libwgpu_native.so`, and `libwgpu_native.so`) or `wgpu_native.dll` (Windows) so `blood check`, `blood test`, `blood lint`, and `blood build` stay hermetic with zero external `-dev` packages.
   - Compiles official WebGPU headers (`client/c/include/webgpu/{webgpu,wgpu}.h`, MIT/Apache-2.0 from `wgpu-native v29.0.1.1`).
@@ -24,30 +25,35 @@ cd blood-client
 blood pkg lock
 BLOOD_RT_SCRUB=1 blood test
 blood check
-blood lint client/chunk.blood client/atlas.blood client/mesher.blood client/camera.blood client/frame_bookkeeping.blood client/gpu_ffi.blood client/main.blood client/client_tests.blood
+blood lint client/chunk.blood client/atlas.blood client/mesher.blood client/camera.blood client/frame_bookkeeping.blood client/gpu_ffi.blood client/net_mc.blood client/main.blood client/client_tests.blood
 blood build voxel_client.main -o build/voxel_client
 
-# Render 1080p textured, depth-tested voxel chunk PNG + 30-frame FPS benchmark
+# Render local demo chunk at 1080p + 30-frame FPS benchmark
 ./build/voxel_client --out build/voxel-chunk-1080p.png --width 1920 --height 1080 --bench 30
+
+# Connect LIVE over TCP to pure-Blood MC 1.21.1 server (`mc-hyper/blood-mc-proto`),
+# decode 24-section paletted ChunkData, mesh in parallel via PoolTasks, and render 1080p PNG
+./build/voxel_client --connect 127.0.0.1:25565 --user BloodPlayer --out build/live-server-join-1080p.png --width 1920 --height 1080 --bench 30
 ```
 
 Set `WGPU_NATIVE_LIB=/path/to/libwgpu_native.so` (or `wgpu_native.dll` on Windows) if `wgpu-native` is stored outside `$HOME/.cache/wgpu-native/lib/`.
 
-## Measured Results (Linux `6.8.0-155-generic` x86-64, `blood 0.0.19`, `llvmpipe` Vulkan 1.4.318)
+## Measured Results
 
-- **Quality gates**: `BLOOD_RT_SCRUB=1 blood test` **6/6 passed**, `blood check` OK, `blood lint` **0 findings**.
-- **Build speed & binary size**:
-  - Cold first release build (including `pkg/math`, `pkg/image`, `pkg/gpu`, and `wgpu_shim.c`): **10.20 s**
-  - Warm 1-line incremental release build: **5.03 s** (`blood check`: **1.62 s**; no-op `blood build`: **0.27 s**)
-  - Standalone native release binary (`voxel_client`): **1.30 MiB** (`1,365,544 B`)
-- **1080p (`1920×1080`) Render & Meshing Timings (CPU software Vulkan `llvmpipe`, no discrete GPU)**:
-  - Chunk generation (`1,587` solid blocks): **0.02 ms**
-  - Procedural `64×64` atlas PNG encode + decode (`pkg/image`, `5,455 B` PNG): **0.49–0.75 ms**
-  - AO-aware greedy meshing (`1,211` exposed faces -> **582 greedy quads**, `-51.9%`, `2,328` verts, `1,164` tris): **0.31–0.56 ms**
-  - `wgpu-native` + `llvmpipe` init: **69–88 ms**; atlas + mesh upload: **0.13–0.21 ms**
-  - 1080p depth-tested render-only throughput (`render_only`): **4.68–9.95 ms/frame (100–214 FPS)** on CPU `llvmpipe`
-  - First-frame 1080p render + 8.3 MB BGRA CPU readback: **61.6–67.1 ms**
-  - Pure-Blood `pkg/image` 1080p PNG encode: **50.1–82.9 ms** -> **662 KB** crisp 1080p PNG
+### Live TCP Join -> Pure-Blood MC 1.21.1 Server (Linux `6.8.0-155-generic` x86-64, `llvmpipe` Vulkan)
+
+- **Quality gates**: `BLOOD_RT_SCRUB=1 blood test` **9/9 passed**, `blood check` OK, `blood lint` **0 findings**.
+- **Standalone native release binary (`voxel_client`)**: **1.64 MiB** (`1,714,832 B`) on Linux x86-64; **1.71 MiB** (`1,789,440 B`) `blood-client.exe` on Windows x86-64.
+- **Live MC 1.21.1 TCP join (`127.0.0.1`, `SetCompression(256)`, 11 registries, 26 packets in / 9 out)**:
+  - TCP connect: **0.07 ms**; full Handshake -> Login -> Config -> Play Join + `ChunkData` + `SynchronizePlayerPosition` + `PlayKeepAlive` + `MovePlayerPosRot`: **1.00 ms**
+  - Parallel `std.tasks.PoolTasks` meshing (24 sections decoded, 8 non-empty / `32,768` solid blocks, `8,704` exposed faces -> **46 greedy quads**, `-99.47%`): **1.74 ms**
+  - Join-to-first-frame 1080p render (including cold `llvmpipe` Vulkan init `68.04 ms` + 8.3 MB BGRA readback `21.03 ms`): **101.18 ms**
+  - 1080p render-only throughput (`30` frames on CPU `llvmpipe`): **4.76 ms/frame (210.0 FPS)** -> **714 KB** crisp 1080p PNG
+
+### Windows Native Desktop Build (`blood 0.0.19` + `xwin/splat-desktop` + `wgpu_native.dll v29.0.1.1`)
+
+- Builds natively with `blood.exe build voxel_client.main -o build\blood-client.exe` (**1.71 MiB**, `9/9` tests pass).
+- Runs hardware-accelerated on **NVIDIA GeForce RTX 3070** via `wgpu_native.dll`: **0.17 ms/frame (5,788 FPS)** at `1920×1080`!
 
 ## Sharp Edges Discovered (`blood 0.0.19` + `wgpu-native v29`)
 

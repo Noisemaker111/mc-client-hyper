@@ -1,0 +1,1018 @@
+/// Pure-Blood Minecraft 1.21.1 (protocol 767) TCP client and 24-section paletted ChunkData decoder.
+/// Uses `std.sys.Net`, `std.sys.Poll`, LEB128 VarInt, and `std.compress.deflate` with zero C FFI.
+namespace voxel_client
+
+pub const MC_PROTOCOL_1_21_1: i32 = 767
+pub const MC_MAX_FRAME_BYTES: u64 = 2_097_152u64
+pub const MC_MAX_STRING_BYTES: u64 = 32_767u64
+pub const OVERWORLD_MIN_SECTION_Y: i32 = -4
+
+@derive(Copy, Eq, Show)
+pub enum NetError {
+    Truncated
+    VarIntTooLong
+    InvalidLength
+    InvalidData
+    DecompressFailed
+    InvalidNbt
+    ConnectFailed
+    IoFailed
+    Timeout
+    UnexpectedDisconnect
+    ProtocolError
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClientPhase {
+    Login
+    Config
+    Play
+}
+
+pub struct McDecodedFrame {
+    pub packet_id: i32
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+pub struct DecodedChunk {
+    pub cx: i32
+    pub cz: i32
+    pub sections: Vec<(i32, Chunk)>
+    pub sections_decoded: u64
+    pub non_empty_sections: u64
+    pub solid_blocks: u64
+}
+
+pub struct JoinedWorld {
+    pub host: str
+    pub port: u16
+    pub username: str
+    pub entity_id: i32
+    pub compression_threshold: i32
+    pub registries_received: u64
+    pub chunks_received: u64
+    pub sections_decoded: u64
+    pub non_empty_sections: u64
+    pub solid_blocks: u64
+    pub player_x: f64
+    pub player_y: f64
+    pub player_z: f64
+    pub player_yaw: f32
+    pub player_pitch: f32
+    pub teleport_id: i32
+    pub keepalive_id: i64
+    pub packets_in: u64
+    pub packets_out: u64
+    pub connect_ns: u64
+    pub join_ns: u64
+    pub sections: Map<SectionKey, Chunk>
+}
+
+/// Encodes a signed 32-bit integer as Minecraft LEB128 VarInt (1..5 bytes).
+pub fn mc_write_varint(mut out: std.bytes.Bytes, value: i32) {
+    let v: u32 = value.to_u32()
+    loop {
+        let low: u8 = (v & 0x7fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 {
+            out.push_byte(low | 0x80u8)
+        } else {
+            out.push_byte(low)
+            break
+        }
+    }
+}
+
+/// Decodes a Minecraft LEB128 VarInt starting at `pos`, returning `(value, next_pos)`.
+pub fn mc_read_varint(buf: [u8], pos: u64) -> (i32, u64) fails { NetError } {
+    let acc: u32 = 0u32
+    let shift: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let idx = pos + i
+        if idx >= buf.len() {
+            fail .Truncated
+        }
+        let b = buf[idx]
+        acc = acc | (((b & 0x7fu8).to_u32()) << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (acc.to_i32(), idx + 1u64)
+        }
+        shift = shift + 7u32
+        i = i + 1u64
+    }
+    fail .VarIntTooLong
+}
+
+pub fn mc_varint_len(value: i32) -> u64 {
+    let v: u32 = value.to_u32()
+    let n: u64 = 1u64
+    while v >= 0x80u32 {
+        v = v >> 7u32
+        n = n + 1u64
+    }
+    n
+}
+
+pub fn mc_write_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn mc_write_i64_be(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_be(v.to_u64())
+}
+
+pub fn mc_write_f32_be(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_be(std.f32.to_bits(v))
+}
+
+pub fn mc_write_f64_be(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_be(std.f64.to_bits(v))
+}
+
+pub fn mc_write_string(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    mc_write_varint(mut out, raw.len().to_i32())
+    out.push_bytes(raw)
+}
+
+pub fn mc_read_u8(buf: [u8], pos: u64) -> (u8, u64) fails { NetError } {
+    if pos >= buf.len() {
+        fail .Truncated
+    }
+    (buf[pos], pos + 1u64)
+}
+
+pub fn mc_read_u16_be(buf: [u8], pos: u64) -> (u16, u64) fails { NetError } {
+    if pos + 2u64 > buf.len() {
+        fail .Truncated
+    }
+    let hi: u16 = buf[pos].to_u16()
+    let lo: u16 = buf[pos + 1u64].to_u16()
+    ((hi << 8u16) | lo, pos + 2u64)
+}
+
+pub fn mc_read_i16_be(buf: [u8], pos: u64) -> (i16, u64) fails { NetError } {
+    let (v, next) = mc_read_u16_be(buf, pos)?
+    (v.to_i16(), next)
+}
+
+pub fn mc_read_u32_be(buf: [u8], pos: u64) -> (u32, u64) fails { NetError } {
+    if pos + 4u64 > buf.len() {
+        fail .Truncated
+    }
+    let b0 = buf[pos].to_u32()
+    let b1 = buf[pos + 1u64].to_u32()
+    let b2 = buf[pos + 2u64].to_u32()
+    let b3 = buf[pos + 3u64].to_u32()
+    ((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3, pos + 4u64)
+}
+
+pub fn mc_read_i32_be(buf: [u8], pos: u64) -> (i32, u64) fails { NetError } {
+    let (v, next) = mc_read_u32_be(buf, pos)?
+    (v.to_i32(), next)
+}
+
+pub fn mc_read_u64_be(buf: [u8], pos: u64) -> (u64, u64) fails { NetError } {
+    if pos + 8u64 > buf.len() {
+        fail .Truncated
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v = (v << 8u64) | buf[pos + i].to_u64()
+        i = i + 1u64
+    }
+    (v, pos + 8u64)
+}
+
+pub fn mc_read_i64_be(buf: [u8], pos: u64) -> (i64, u64) fails { NetError } {
+    let (v, next) = mc_read_u64_be(buf, pos)?
+    (v.to_i64(), next)
+}
+
+pub fn mc_read_f32_be(buf: [u8], pos: u64) -> (f32, u64) fails { NetError } {
+    let (bits, next) = mc_read_u32_be(buf, pos)?
+    (std.f32.from_bits(bits), next)
+}
+
+pub fn mc_read_f64_be(buf: [u8], pos: u64) -> (f64, u64) fails { NetError } {
+    let (bits, next) = mc_read_u64_be(buf, pos)?
+    (std.f64.from_bits(bits), next)
+}
+
+pub fn mc_read_string(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
+    let (slen, next) = mc_read_varint(buf, pos)?
+    if slen < 0 || slen.to_u64() > MC_MAX_STRING_BYTES {
+        fail .InvalidLength
+    }
+    let ulen = slen.to_u64()
+    if next + ulen > buf.len() {
+        fail .Truncated
+    }
+    let s = try {
+        std.text.from_utf8_slice(buf[next..next + ulen])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidData,
+    }
+    (s, next + ulen)
+}
+
+/// Encodes one Minecraft 1.21.1 packet frame into `out`.
+/// Uses uncompressed framing when `threshold < 0`, or zlib threshold-compressed framing via `std.compress.deflate`.
+pub fn encode_mc_frame(mut out: std.bytes.Bytes, packet_id: i32, payload: [u8], threshold: i32) {
+    let id_len = mc_varint_len(packet_id)
+    let body_len = id_len + payload.len()
+    if threshold < 0 {
+        mc_write_varint(mut out, body_len.to_i32())
+        mc_write_varint(mut out, packet_id)
+        out.push_bytes(payload)
+        return
+    }
+    if body_len < threshold.to_u64() {
+        let frame_len = 1u64 + body_len
+        mc_write_varint(mut out, frame_len.to_i32())
+        out.push_byte(0u8)
+        mc_write_varint(mut out, packet_id)
+        out.push_bytes(payload)
+        return
+    }
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    mc_write_varint(mut body, packet_id)
+    body.push_bytes(payload)
+    let compressed = std.compress.deflate.deflate_zlib_level(body.view_of(), 4u8)
+    let dl_len = mc_varint_len(body_len.to_i32())
+    let frame_len = dl_len + compressed.len()
+    mc_write_varint(mut out, frame_len.to_i32())
+    mc_write_varint(mut out, body_len.to_i32())
+    out.push_bytes(compressed.view_of())
+}
+
+/// Attempts to decode one complete Minecraft 1.21.1 packet frame from the front of `buf`.
+/// Returns `.None` when more bytes are needed; fails `NetError` on malformed framing.
+pub fn try_decode_mc_frame(buf: [u8], threshold: i32) -> Option<McDecodedFrame> fails { NetError } {
+    if buf.len() == 0u64 {
+        return .None
+    }
+    let frame_res = try mc_read_varint(buf, 0u64)
+    let (frame_len_i32, hdr_end) = match frame_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e == .Truncated { return .None }
+            fail e
+        },
+    }
+    if frame_len_i32 <= 0 || frame_len_i32.to_u64() > MC_MAX_FRAME_BYTES {
+        fail .InvalidLength
+    }
+    let frame_len = frame_len_i32.to_u64()
+    let total = hdr_end + frame_len
+    if buf.len() < total {
+        return .None
+    }
+    let frame = buf[hdr_end..total]
+    if threshold < 0 {
+        let (packet_id, body_start) = mc_read_varint(frame, 0u64)?
+        let payload = Vec.with_capacity<u8>(frame.len() - body_start)
+        let i = body_start
+        while i < frame.len() {
+            payload.push(frame[i])
+            i = i + 1u64
+        }
+        return .Some(McDecodedFrame { packet_id, payload, consumed: total })
+    }
+    let (data_len_i32, dl_end) = mc_read_varint(frame, 0u64)?
+    if data_len_i32 < 0 || data_len_i32.to_u64() > MC_MAX_FRAME_BYTES {
+        fail .InvalidLength
+    }
+    if data_len_i32 == 0 {
+        let inner = frame[dl_end..frame.len()]
+        let (packet_id, body_start) = mc_read_varint(inner, 0u64)?
+        let payload = Vec.with_capacity<u8>(inner.len() - body_start)
+        let i = body_start
+        while i < inner.len() {
+            payload.push(inner[i])
+            i = i + 1u64
+        }
+        return .Some(McDecodedFrame { packet_id, payload, consumed: total })
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: MC_MAX_FRAME_BYTES,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+    }
+    let inflated = try {
+        std.compress.deflate.inflate_zlib(frame[dl_end..frame.len()], opts)?
+    } catch {
+        _e => fail .DecompressFailed,
+    }
+    if inflated.len() != data_len_i32.to_u64() {
+        fail .InvalidLength
+    }
+    let raw = inflated.view_of()
+    let (packet_id, body_start) = mc_read_varint(raw, 0u64)?
+    let payload = Vec.with_capacity<u8>(raw.len() - body_start)
+    let i = body_start
+    while i < raw.len() {
+        payload.push(raw[i])
+        i = i + 1u64
+    }
+    .Some(McDecodedFrame { packet_id, payload, consumed: total })
+}
+
+/// Skips an NBT tag payload of `tag_type` (1..12) starting at `pos`.
+priv fn skip_nbt_payload(buf: [u8], pos: u64, tag_type: u8, depth: u32) -> u64 fails { NetError } {
+    if depth > 64u32 {
+        fail .InvalidNbt
+    }
+    if tag_type == 1u8 {
+        if pos + 1u64 > buf.len() { fail .Truncated }
+        return pos + 1u64
+    }
+    if tag_type == 2u8 {
+        if pos + 2u64 > buf.len() { fail .Truncated }
+        return pos + 2u64
+    }
+    if tag_type == 3u8 || tag_type == 5u8 {
+        if pos + 4u64 > buf.len() { fail .Truncated }
+        return pos + 4u64
+    }
+    if tag_type == 4u8 || tag_type == 6u8 {
+        if pos + 8u64 > buf.len() { fail .Truncated }
+        return pos + 8u64
+    }
+    if tag_type == 7u8 {
+        let (cnt, p1) = mc_read_i32_be(buf, pos)?
+        if cnt < 0 { fail .InvalidNbt }
+        let n = cnt.to_u64()
+        if p1 + n > buf.len() { fail .Truncated }
+        return p1 + n
+    }
+    if tag_type == 8u8 {
+        let (slen, p1) = mc_read_u16_be(buf, pos)?
+        let n = slen.to_u64()
+        if p1 + n > buf.len() { fail .Truncated }
+        return p1 + n
+    }
+    if tag_type == 9u8 {
+        let (elem_tag, p1) = mc_read_u8(buf, pos)?
+        let (cnt, p2) = mc_read_i32_be(buf, p1)?
+        if cnt < 0 { fail .InvalidNbt }
+        let cur = p2
+        let i: u64 = 0u64
+        let ucnt = cnt.to_u64()
+        while i < ucnt {
+            cur = skip_nbt_payload(buf, cur, elem_tag, depth + 1u32)?
+            i = i + 1u64
+        }
+        return cur
+    }
+    if tag_type == 10u8 {
+        let cur = pos
+        loop {
+            let (child_tag, p1) = mc_read_u8(buf, cur)?
+            if child_tag == 0u8 {
+                return p1
+            }
+            let (name_len, p2) = mc_read_u16_be(buf, p1)?
+            let p3 = p2 + name_len.to_u64()
+            if p3 > buf.len() { fail .Truncated }
+            cur = skip_nbt_payload(buf, p3, child_tag, depth + 1u32)?
+        }
+    }
+    if tag_type == 11u8 {
+        let (cnt, p1) = mc_read_i32_be(buf, pos)?
+        if cnt < 0 { fail .InvalidNbt }
+        let bytes = cnt.to_u64() * 4u64
+        if p1 + bytes > buf.len() { fail .Truncated }
+        return p1 + bytes
+    }
+    if tag_type == 12u8 {
+        let (cnt, p1) = mc_read_i32_be(buf, pos)?
+        if cnt < 0 { fail .InvalidNbt }
+        let bytes = cnt.to_u64() * 8u64
+        if p1 + bytes > buf.len() { fail .Truncated }
+        return p1 + bytes
+    }
+    fail .InvalidNbt
+}
+
+/// Skips an anonymous network NBT root compound (1.20.2+ format: `0x0A ... 0x00`, or `0x00` for empty).
+pub fn skip_network_nbt(buf: [u8], pos: u64) -> u64 fails { NetError } {
+    let (root_tag, p1) = mc_read_u8(buf, pos)?
+    if root_tag == 0u8 {
+        return p1
+    }
+    if root_tag != 10u8 {
+        fail .InvalidNbt
+    }
+    skip_nbt_payload(buf, p1, 10u8, 0u32)?
+}
+
+/// Skips a 1.21.1 biome paletted container inside a chunk section.
+priv fn skip_biome_container(buf: [u8], pos: u64) -> u64 fails { NetError } {
+    let (bpe, p1) = mc_read_u8(buf, pos)?
+    if bpe == 0u8 {
+        let (_val, p2) = mc_read_varint(buf, p1)?
+        let (data_len, p3) = mc_read_varint(buf, p2)?
+        if data_len < 0 { fail .InvalidLength }
+        let end = p3 + data_len.to_u64() * 8u64
+        if end > buf.len() { fail .Truncated }
+        return end
+    }
+    if bpe <= 3u8 {
+        let (pal_len, p2) = mc_read_varint(buf, p1)?
+        if pal_len < 0 { fail .InvalidLength }
+        let cur = p2
+        let i: u64 = 0u64
+        let upal = pal_len.to_u64()
+        while i < upal {
+            let (_entry, next_p) = mc_read_varint(buf, cur)?
+            cur = next_p
+            i = i + 1u64
+        }
+        let (data_len, p3) = mc_read_varint(buf, cur)?
+        if data_len < 0 { fail .InvalidLength }
+        let end = p3 + data_len.to_u64() * 8u64
+        if end > buf.len() { fail .Truncated }
+        return end
+    }
+    let (data_len, p2) = mc_read_varint(buf, p1)?
+    if data_len < 0 { fail .InvalidLength }
+    let end = p2 + data_len.to_u64() * 8u64
+    if end > buf.len() { fail .Truncated }
+    end
+}
+
+/// Decodes one 16x16x16 block-state paletted container (single-value, indirect, or direct)
+/// into a `Chunk` in Minecraft Y-Z-X order, returning `(chunk, solid_count, next_pos)`.
+priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) fails { NetError } {
+    let (bpe, p1) = mc_read_u8(buf, pos)?
+    let chunk = Chunk.new_empty()
+
+    if bpe == 0u8 {
+        // Single-value palette: all 4096 blocks share one state ID.
+        let (state_id, p2) = mc_read_varint(buf, p1)?
+        let (data_len, p3) = mc_read_varint(buf, p2)?
+        if data_len < 0 { fail .InvalidLength }
+        let end = p3 + data_len.to_u64() * 8u64
+        if end > buf.len() { fail .Truncated }
+        let blk = map_vanilla_1211_state(state_id)
+        if blk == BLOCK_AIR {
+            return (chunk, 0u64, end)
+        }
+        for i in 0u64..CHUNK_VOLUME {
+            chunk.blocks[i] = blk
+        }
+        return (chunk, CHUNK_VOLUME, end)
+    }
+
+    if bpe <= 8u8 {
+        // Indirect palette: VarInt palette table + non-spanning packed u64 words.
+        let (pal_len, p2) = mc_read_varint(buf, p1)?
+        if pal_len <= 0 || pal_len > 256 {
+            fail .InvalidLength
+        }
+        let upal = pal_len.to_u64()
+        let pal_blocks = Vec.with_capacity<u8>(upal)
+        let cur = p2
+        for _ in 0u64..upal {
+            let (st, np) = mc_read_varint(buf, cur)?
+            pal_blocks.push(map_vanilla_1211_state(st))
+            cur = np
+        }
+        let (data_len, p3) = mc_read_varint(buf, cur)?
+        if data_len < 0 { fail .InvalidLength }
+        let udata = data_len.to_u64()
+        let end = p3 + udata * 8u64
+        if end > buf.len() { fail .Truncated }
+
+        let bpe_u64 = bpe.to_u64()
+        let entries_per_long = 64u64 / bpe_u64
+        let mask: u64 = (1u64 << bpe_u64) - 1u64
+        let solid: u64 = 0u64
+
+        let idx: u64 = 0u64
+        let w: u64 = 0u64
+        while w < udata && idx < CHUNK_VOLUME {
+            let (word, _wn) = mc_read_u64_be(buf, p3 + w * 8u64)?
+            let slot: u64 = 0u64
+            while slot < entries_per_long && idx < CHUNK_VOLUME {
+                let pal_i = (word >> (slot * bpe_u64)) & mask
+                let blk = if pal_i < pal_blocks.len() { pal_blocks[pal_i] } else { BLOCK_AIR }
+                chunk.blocks[idx] = blk
+                if blk != BLOCK_AIR {
+                    solid += 1u64
+                }
+                idx += 1u64
+                slot += 1u64
+            }
+            w += 1u64
+        }
+        return (chunk, solid, end)
+    }
+
+    // Direct (global) palette (e.g. bpe = 15 in 1.21.1): no palette table, raw state IDs packed in u64 words.
+    if bpe > 32u8 {
+        fail .InvalidData
+    }
+    let (data_len, p2) = mc_read_varint(buf, p1)?
+    if data_len < 0 { fail .InvalidLength }
+    let udata = data_len.to_u64()
+    let end = p2 + udata * 8u64
+    if end > buf.len() { fail .Truncated }
+
+    let bpe_u64 = bpe.to_u64()
+    let entries_per_long = 64u64 / bpe_u64
+    let mask: u64 = (1u64 << bpe_u64) - 1u64
+    let solid: u64 = 0u64
+
+    let idx: u64 = 0u64
+    let w: u64 = 0u64
+    while w < udata && idx < CHUNK_VOLUME {
+        let (word, _wn) = mc_read_u64_be(buf, p2 + w * 8u64)?
+        let slot: u64 = 0u64
+        while slot < entries_per_long && idx < CHUNK_VOLUME {
+            let state_id = ((word >> (slot * bpe_u64)) & mask).to_i32()
+            let blk = map_vanilla_1211_state(state_id)
+            chunk.blocks[idx] = blk
+            if blk != BLOCK_AIR {
+                solid += 1u64
+            }
+            idx += 1u64
+            slot += 1u64
+        }
+        w += 1u64
+    }
+    (chunk, solid, end)
+}
+
+/// Decodes a Vanilla 1.21.1 `ChunkData` (`0x27`) payload into `(section_y, Chunk)` entries.
+pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk fails { NetError } {
+    let (cx, p1) = mc_read_i32_be(payload, 0u64)?
+    let (cz, p2) = mc_read_i32_be(payload, p1)?
+    let p3 = skip_network_nbt(payload, p2)?
+    let (data_len, p4) = mc_read_varint(payload, p3)?
+    if data_len < 0 {
+        fail .InvalidLength
+    }
+    let data_end = p4 + data_len.to_u64()
+    if data_end > payload.len() {
+        fail .Truncated
+    }
+
+    let sections: Vec<(i32, Chunk)> = Vec.with_capacity(24u64)
+    let cur = p4
+    let sy = min_section_y
+    let sections_decoded: u64 = 0u64
+    let non_empty: u64 = 0u64
+    let total_solid: u64 = 0u64
+
+    while cur < data_end {
+        let (_block_count, s1) = mc_read_i16_be(payload, cur)?
+        let (chunk, solid, s2) = decode_block_state_container(payload, s1)?
+        let s3 = skip_biome_container(payload, s2)?
+        if solid > 0u64 {
+            sections.push((sy, chunk))
+            non_empty += 1u64
+            total_solid += solid
+        }
+        sections_decoded += 1u64
+        sy += 1
+        cur = s3
+    }
+
+    DecodedChunk {
+        cx,
+        cz,
+        sections,
+        sections_decoded,
+        non_empty_sections: non_empty,
+        solid_blocks: total_solid,
+    }
+}
+
+priv fn queue_packet(mut tx: std.bytes.Bytes, packet_id: i32, payload: [u8], threshold: i32, mut packets_out: u64) {
+    encode_mc_frame(mut tx, packet_id, payload, threshold)
+    packets_out += 1u64
+}
+
+priv fn make_offline_uuid(username: str) -> Vec<u8> {
+    // Deterministic 16-byte v3-style offline UUID derived from username bytes.
+    let raw: [u8] = username
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let b: u8 = if raw.len() > 0u64 {
+            raw[i % raw.len()] ^ ((i * 37u64 + 19u64) & 0xffu64).to_u8()
+        } else {
+            (i + 1u64).to_u8()
+        }
+        out.push(b)
+    }
+    out[6u64] = (out[6u64] & 0x0fu8) | 0x30u8
+    out[8u64] = (out[8u64] & 0x3fu8) | 0x80u8
+    out
+}
+
+priv fn flush_tx_nonblocking(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while tx.len() > 0u64 {
+        let res = try {
+            let n = std.sys.Net.send_from(fd, tx, 0u64)?
+            (true, n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    (true, 0u64)
+                } else {
+                    (false, 0u64)
+                }
+            },
+        }
+        let (ok, n) = res
+        if !ok { return false }
+        if n == 0u64 { return true }
+        tx.consume(n)
+    }
+    true
+}
+
+/// Connects LIVE over TCP to a Minecraft 1.21.1 server (`mc-hyper/blood-mc-proto` or Vanilla 1.21.1),
+/// completes Handshake -> Offline Login + SetCompression -> Configuration -> Play Join,
+/// receives and decodes `ChunkData` (`0x27`), echoes `ConfirmTeleportation`, `ChunkBatchReceived`,
+/// `PlayKeepAlive`, and `MovePlayerPosRot`, and returns the decoded world sections + player spawn state.
+pub fn join_mc_server(
+    host: str,
+    port: u16,
+    username: str,
+    min_chunks: u64,
+    timeout_ms: u64,
+) -> JoinedWorld needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let t0 = std.sys.Clock.now()
+    let ip = try {
+        std.sys.Ipv4Addr.parse(host)?
+    } catch {
+        std.Malformed { .. } => fail .ConnectFailed,
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let connect_timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(connect_timeout))?
+    } catch {
+        std.sys.IoError { .. } => fail .ConnectFailed,
+    }
+    let t_conn = std.sys.Clock.now()
+
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        fail .IoFailed
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail .IoFailed
+        },
+    }
+
+    let tok = std.sys.Token { raw: 1u64 }
+    let rw_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+    let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), tok, rw_interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        let _pc = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move fd)
+        fail .IoFailed
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(65_536u64)
+    let tx = std.bytes.Bytes.with_capacity(4_096u64)
+    let threshold: i32 = -1
+    let phase = ClientPhase.Login
+    let packets_in: u64 = 0u64
+    let packets_out: u64 = 0u64
+
+    // 1. Queue Handshake (0x00, protocol 767, next_state = 2 Login)
+    let hs = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_varint(mut hs, MC_PROTOCOL_1_21_1)
+    mc_write_string(mut hs, host)
+    hs.push_u16_be(port)
+    mc_write_varint(mut hs, 2)
+    queue_packet(mut tx, 0x00, hs.view_of(), threshold, mut packets_out)
+
+    // 2. Queue LoginStart (0x00, username + 16-byte offline UUID)
+    let ls = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_string(mut ls, username)
+    let uuid = make_offline_uuid(username)
+    ls.push_bytes(uuid.view_of())
+    queue_packet(mut tx, 0x00, ls.view_of(), threshold, mut packets_out)
+
+    let want_write = true
+    let entity_id: i32 = 0
+    let registries_received: u64 = 0u64
+    let chunks_received: u64 = 0u64
+    let sections_decoded: u64 = 0u64
+    let non_empty_sections: u64 = 0u64
+    let solid_blocks: u64 = 0u64
+    let player_x: f64 = 0.5
+    let player_y: f64 = 64.0
+    let player_z: f64 = 0.5
+    let player_yaw: f32 = 0.0f32
+    let player_pitch: f32 = 0.0f32
+    let teleport_id: i32 = 0
+    let keepalive_id: i64 = 0i64
+    let got_pos = false
+    let got_keepalive = false
+    let sections: Map<SectionKey, Chunk> = Map.new()
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    let deadline_ns = t0 + timeout_ms * 1_000_000u64
+    let err_out: Option<NetError> = .None
+
+    while err_out.is_none() {
+        // Flush any queued outbound packets immediately.
+        if tx.len() > 0u64 {
+            if !flush_tx_nonblocking(fd, mut tx) {
+                err_out = .Some(.IoFailed)
+                break
+            }
+        }
+
+        // Done once we have received target chunks + SynchronizePlayerPosition + PlayKeepAlive and flushed all acks.
+        if phase == ClientPhase.Play
+            && chunks_received >= min_chunks
+            && got_pos
+            && got_keepalive
+            && tx.len() == 0u64
+        {
+            break
+        }
+
+        let need_write = tx.len() > 0u64
+        if need_write != want_write {
+            let next_i = if need_write { rw_interest } else { r_interest }
+            let _mod_ok = try {
+                std.sys.Poll.modify_fd(mut poller, std.os.Fd.borrow(fd), tok, next_i)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            want_write = need_write
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            err_out = .Some(.Timeout)
+            break
+        }
+        let rem_ns = deadline_ns - now
+        let wait_ns = if rem_ns > 50_000_000u64 { 50_000_000u64 } else { rem_ns }
+
+        let n_ev = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n_ev == 0u64 {
+            continue
+        }
+
+        let ev = events[0u64]
+        if ev.error {
+            err_out = .Some(.IoFailed)
+            break
+        }
+        if ev.writable && tx.len() > 0u64 {
+            if !flush_tx_nonblocking(fd, mut tx) {
+                err_out = .Some(.IoFailed)
+                break
+            }
+        }
+        if ev.readable || ev.hangup {
+            let eof = false
+            loop {
+                let r: i32 = try {
+                    let n = std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?
+                    if n == 0u64 { 2 } else { 1 }
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
+                    },
+                }
+                if r == 0 { break }
+                if r == 2 {
+                    eof = true
+                    break
+                }
+            }
+
+            // Decode every complete packet frame in `rx`.
+            while rx.len() > 0u64 && err_out.is_none() {
+                let dec_res = try try_decode_mc_frame(rx.view_of(), threshold)
+                let frame_opt = match dec_res {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        err_out = .Some(e)
+                        break
+                    },
+                }
+                let .Some(frame) = frame_opt else {
+                    break
+                }
+                rx.consume(frame.consumed)
+                packets_in += 1u64
+                let raw = frame.payload.view_of()
+
+                if phase == ClientPhase.Login {
+                    if frame.packet_id == 0x03 {
+                        // SetCompression
+                        let .Ok((new_th, _np)) = try mc_read_varint(raw, 0u64) else {
+                            err_out = .Some(.ProtocolError)
+                            break
+                        }
+                        threshold = new_th
+                    } else if frame.packet_id == 0x02 {
+                        // LoginSuccess -> reply LoginAcknowledged (0x03) and enter Configuration
+                        let empty: [u8] = []
+                        queue_packet(mut tx, 0x03, empty, threshold, mut packets_out)
+                        phase = ClientPhase.Config
+                    } else if frame.packet_id == 0x00 {
+                        err_out = .Some(.UnexpectedDisconnect)
+                        break
+                    }
+                } else if phase == ClientPhase.Config {
+                    if frame.packet_id == 0x0e {
+                        // SelectKnownPacks S2C -> reply SelectKnownPacks C2S (0x07, 0 packs)
+                        let skp = std.bytes.Bytes.with_capacity(4u64)
+                        mc_write_varint(mut skp, 0)
+                        queue_packet(mut tx, 0x07, skp.view_of(), threshold, mut packets_out)
+                    } else if frame.packet_id == 0x07 {
+                        // RegistryData
+                        registries_received += 1u64
+                    } else if frame.packet_id == 0x04 {
+                        // Config KeepAlive -> echo 0x04
+                        queue_packet(mut tx, 0x04, raw, threshold, mut packets_out)
+                    } else if frame.packet_id == 0x03 {
+                        // FinishConfiguration -> reply AcknowledgeFinishConfiguration (0x03) and enter Play
+                        let empty: [u8] = []
+                        queue_packet(mut tx, 0x03, empty, threshold, mut packets_out)
+                        phase = ClientPhase.Play
+                    } else if frame.packet_id == 0x02 {
+                        err_out = .Some(.UnexpectedDisconnect)
+                        break
+                    }
+                } else {
+                    // Play phase
+                    if frame.packet_id == 0x2b {
+                        // VanillaPlayLoginS2C
+                        if raw.len() >= 4u64 {
+                            let .Ok((eid, _np)) = try mc_read_i32_be(raw, 0u64) else {
+                                err_out = .Some(.ProtocolError)
+                                break
+                            }
+                            entity_id = eid
+                        }
+                    } else if frame.packet_id == 0x27 {
+                        // ChunkData -> decode 24-section paletted containers into `sections`
+                        let dec_c = try decode_chunk_data_1211(raw, OVERWORLD_MIN_SECTION_Y)
+                        let .Ok(dc) = dec_c else {
+                            err_out = .Some(.InvalidData)
+                            break
+                        }
+                        chunks_received += 1u64
+                        sections_decoded += dc.sections_decoded
+                        non_empty_sections += dc.non_empty_sections
+                        solid_blocks += dc.solid_blocks
+                        let cx = dc.cx
+                        let cz = dc.cz
+                        while dc.sections.len() > 0u64 {
+                            let .Ok((sy, sec_chunk)) = try dc.sections.pop() else {
+                                break
+                            }
+                            let key = SectionKey { cx, sy, cz }
+                            sections.insert(key, move sec_chunk)
+                        }
+                    } else if frame.packet_id == 0x0c {
+                        // ChunkBatchFinished -> reply ChunkBatchReceived (0x08)
+                        let cbr = std.bytes.Bytes.with_capacity(4u64)
+                        mc_write_f32_be(mut cbr, 20.0f32)
+                        queue_packet(mut tx, 0x08, cbr.view_of(), threshold, mut packets_out)
+                    } else if frame.packet_id == 0x40 {
+                        // SynchronizePlayerPosition -> parse pose, send ConfirmTeleportation (0x00) + MovePlayerPosRot (0x1B)
+                        let pose_res = try {
+                            let (px, p1) = mc_read_f64_be(raw, 0u64)?
+                            let (py, p2) = mc_read_f64_be(raw, p1)?
+                            let (pz, p3) = mc_read_f64_be(raw, p2)?
+                            let (pyaw, p4) = mc_read_f32_be(raw, p3)?
+                            let (ppitch, p5) = mc_read_f32_be(raw, p4)?
+                            let (_flags, p6) = mc_read_u8(raw, p5)?
+                            let (tid, _p7) = mc_read_varint(raw, p6)?
+                            (px, py, pz, pyaw, ppitch, tid)
+                        }
+                        let .Ok((px, py, pz, pyaw, ppitch, tid)) = pose_res else {
+                            err_out = .Some(.ProtocolError)
+                            break
+                        }
+                        player_x = px
+                        player_y = py
+                        player_z = pz
+                        player_yaw = pyaw
+                        player_pitch = ppitch
+                        teleport_id = tid
+                        got_pos = true
+
+                        // ConfirmTeleportation (0x00)
+                        let ct = std.bytes.Bytes.with_capacity(8u64)
+                        mc_write_varint(mut ct, tid)
+                        queue_packet(mut tx, 0x00, ct.view_of(), threshold, mut packets_out)
+
+                        // MovePlayerPosRot (0x1B): x, y, z, yaw, pitch, on_ground=true
+                        let mv = std.bytes.Bytes.with_capacity(33u64)
+                        mc_write_f64_be(mut mv, px)
+                        mc_write_f64_be(mut mv, py)
+                        mc_write_f64_be(mut mv, pz)
+                        mc_write_f32_be(mut mv, pyaw)
+                        mc_write_f32_be(mut mv, ppitch)
+                        mc_write_bool(mut mv, true)
+                        queue_packet(mut tx, 0x1b, mv.view_of(), threshold, mut packets_out)
+                    } else if frame.packet_id == 0x26 {
+                        // PlayKeepAlive S2C -> echo PlayKeepAlive C2S (0x18)
+                        let .Ok((ka, _np)) = try mc_read_i64_be(raw, 0u64) else {
+                            err_out = .Some(.ProtocolError)
+                            break
+                        }
+                        keepalive_id = ka
+                        got_keepalive = true
+                        let ka_out = std.bytes.Bytes.with_capacity(8u64)
+                        mc_write_i64_be(mut ka_out, ka)
+                        queue_packet(mut tx, 0x18, ka_out.view_of(), threshold, mut packets_out)
+                    } else if frame.packet_id == 0x1d {
+                        // Play Disconnect
+                        err_out = .Some(.UnexpectedDisconnect)
+                        break
+                    }
+                }
+            }
+
+            if eof && err_out.is_none() {
+                if !(phase == ClientPhase.Play && chunks_received >= min_chunks && got_pos && got_keepalive) {
+                    err_out = .Some(.UnexpectedDisconnect)
+                }
+                break
+            }
+        }
+    }
+
+    let t_done = std.sys.Clock.now()
+
+    // Clean teardown of poller and socket on all paths.
+    let _dereg = try { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))?; true } catch { std.sys.IoError { .. } => false }
+    let _pclose = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    let _sw = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Net.close_quiet(move fd)
+
+    let .None = err_out else {
+        if err_out is .Some(e) {
+            fail e
+        }
+        fail .ProtocolError
+    }
+
+    JoinedWorld {
+        host: host.clone(),
+        port,
+        username: username.clone(),
+        entity_id,
+        compression_threshold: threshold,
+        registries_received,
+        chunks_received,
+        sections_decoded,
+        non_empty_sections,
+        solid_blocks,
+        player_x,
+        player_y,
+        player_z,
+        player_yaw,
+        player_pitch,
+        teleport_id,
+        keepalive_id,
+        packets_in,
+        packets_out,
+        connect_ns: t_conn - t0,
+        join_ns: t_done - t0,
+        sections,
+    }
+}

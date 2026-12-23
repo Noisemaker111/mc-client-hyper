@@ -380,3 +380,349 @@ pub fn pack_indices_bytes(inds: [u32]) -> Vec<u8> {
     }
     std.bytes.Bytes.into_vec(move b)
 }
+
+/// Self-contained meshing work item for one `16x16x16` world section plus optional 256-byte
+/// neighbor boundary slices for seamless cross-section culling inside `std.tasks.par_map`.
+pub struct SectionMeshJob {
+    pub key: SectionKey
+    pub chunk: Chunk
+    pub pos_y: Vec<u8>
+    pub neg_y: Vec<u8>
+    pub pos_x: Vec<u8>
+    pub neg_x: Vec<u8>
+    pub pos_z: Vec<u8>
+    pub neg_z: Vec<u8>
+}
+
+priv fn section_job_get(job: SectionMeshJob, x: i64, y: i64, z: i64) -> u8 {
+    if x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16 {
+        return job.chunk.get(x, y, z)
+    }
+    if y == 16 && x >= 0 && x < 16 && z >= 0 && z < 16 {
+        if job.pos_y.len() == 256u64 { return job.pos_y[(z * 16 + x).to_u64()] }
+        return BLOCK_AIR
+    }
+    if y == -1 && x >= 0 && x < 16 && z >= 0 && z < 16 {
+        if job.neg_y.len() == 256u64 { return job.neg_y[(z * 16 + x).to_u64()] }
+        return BLOCK_AIR
+    }
+    if x == 16 && y >= 0 && y < 16 && z >= 0 && z < 16 {
+        if job.pos_x.len() == 256u64 { return job.pos_x[(y * 16 + z).to_u64()] }
+        return BLOCK_AIR
+    }
+    if x == -1 && y >= 0 && y < 16 && z >= 0 && z < 16 {
+        if job.neg_x.len() == 256u64 { return job.neg_x[(y * 16 + z).to_u64()] }
+        return BLOCK_AIR
+    }
+    if z == 16 && x >= 0 && x < 16 && y >= 0 && y < 16 {
+        if job.pos_z.len() == 256u64 { return job.pos_z[(y * 16 + x).to_u64()] }
+        return BLOCK_AIR
+    }
+    if z == -1 && x >= 0 && x < 16 && y >= 0 && y < 16 {
+        if job.neg_z.len() == 256u64 { return job.neg_z[(y * 16 + x).to_u64()] }
+        return BLOCK_AIR
+    }
+    BLOCK_AIR
+}
+
+priv fn is_job_occluder(job: SectionMeshJob, x: i64, y: i64, z: i64) -> bool {
+    block_is_opaque(section_job_get(job, x, y, z))
+}
+
+priv fn compute_job_face_ao(
+    job: SectionMeshJob,
+    nx: i64, ny: i64, nz: i64,
+    ux: i64, uy: i64, uz: i64,
+    vx: i64, vy: i64, vz: i64,
+) -> (u8, u8, u8, u8) {
+    let ao0 = vertex_ao(
+        is_job_occluder(job, nx - ux, ny - uy, nz - uz),
+        is_job_occluder(job, nx - vx, ny - vy, nz - vz),
+        is_job_occluder(job, nx - ux - vx, ny - uy - vy, nz - uz - vz),
+    )
+    let ao1 = vertex_ao(
+        is_job_occluder(job, nx - ux, ny - uy, nz - uz),
+        is_job_occluder(job, nx + vx, ny + vy, nz + vz),
+        is_job_occluder(job, nx - ux + vx, ny - uy + vy, nz - uz + vz),
+    )
+    let ao2 = vertex_ao(
+        is_job_occluder(job, nx + ux, ny + uy, nz + uz),
+        is_job_occluder(job, nx + vx, ny + vy, nz + vz),
+        is_job_occluder(job, nx + ux + vx, ny + uy + vy, nz + uz + vz),
+    )
+    let ao3 = vertex_ao(
+        is_job_occluder(job, nx + ux, ny + uy, nz + uz),
+        is_job_occluder(job, nx - vx, ny - vy, nz - vz),
+        is_job_occluder(job, nx + ux - vx, ny + uy - vy, nz + uz - vz),
+    )
+    (ao0, ao1, ao2, ao3)
+}
+
+/// Meshes one `SectionMeshJob` into world-space coordinates `(cx*16, sy*16, cz*16)`
+/// with cross-section face culling and AO-aware greedy quad merging.
+pub fn mesh_section_job(job: SectionMeshJob) -> ChunkMesh {
+    let ox: f32 = (job.key.cx * 16).to_f32()
+    let oy: f32 = (job.key.sy * 16).to_f32()
+    let oz: f32 = (job.key.cz * 16).to_f32()
+
+    let vertices: Vec<Vertex> = Vec.with_capacity(512u64)
+    let indices: Vec<u32> = Vec.with_capacity(768u64)
+    let raw_exposed: u64 = 0u64
+    let greedy_quads: u64 = 0u64
+
+    let mask: Vec<CellMask> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        mask.push(empty_mask())
+    }
+
+    for face_dir in 0u32..6u32 {
+        for slice in 0i64..16i64 {
+            for vi in 0i64..16i64 {
+                for ui in 0i64..16i64 {
+                    let coords: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = if face_dir == 0u32 {
+                        (ui, slice, vi, ui, slice + 1, vi, 1, 0, 0, 0, 0, 1)
+                    } else if face_dir == 1u32 {
+                        (ui, slice, 15 - vi, ui, slice - 1, 15 - vi, 1, 0, 0, 0, 0, -1)
+                    } else if face_dir == 2u32 {
+                        (slice, 15 - vi, 15 - ui, slice + 1, 15 - vi, 15 - ui, 0, 0, -1, 0, -1, 0)
+                    } else if face_dir == 3u32 {
+                        (slice, 15 - vi, ui, slice - 1, 15 - vi, ui, 0, 0, 1, 0, -1, 0)
+                    } else if face_dir == 4u32 {
+                        (ui, 15 - vi, slice, ui, 15 - vi, slice + 1, 1, 0, 0, 0, -1, 0)
+                    } else {
+                        (15 - ui, 15 - vi, slice, 15 - ui, 15 - vi, slice - 1, -1, 0, 0, 0, -1, 0)
+                    }
+                    let (bx, by, bz, nx, ny, nz, ux, uy, uz, vx, vy, vz) = coords
+
+                    let idx: u64 = (vi * 16 + ui).to_u64()
+                    let blk = job.chunk.get(bx, by, bz)
+                    let nb = section_job_get(job, nx, ny, nz)
+                    if face_should_emit(blk, nb) {
+                        raw_exposed += 1u64
+                        let tile = block_face_tile(blk, face_dir)
+                        let (ao0, ao1, ao2, ao3) = compute_job_face_ao(job, nx, ny, nz, ux, uy, uz, vx, vy, vz)
+                        mask[idx] = CellMask { filled: true, tile_id: tile, ao0, ao1, ao2, ao3 }
+                    } else {
+                        mask[idx] = empty_mask()
+                    }
+                }
+            }
+
+            for vi in 0i64..16i64 {
+                let ui: i64 = 0
+                while ui < 16 {
+                    let start_idx: u64 = (vi * 16 + ui).to_u64()
+                    let cell = mask[start_idx]
+                    if !cell.filled {
+                        ui += 1
+                        continue
+                    }
+
+                    let w: i64 = 1
+                    while ui + w < 16 {
+                        let next_c = mask[(vi * 16 + ui + w).to_u64()]
+                        if !mask_can_merge(cell, next_c) { break }
+                        w += 1
+                    }
+
+                    let h: i64 = 1
+                    while vi + h < 16 {
+                        let row_ok: bool = for du in 0i64..w {
+                            let c2 = mask[((vi + h) * 16 + ui + du).to_u64()]
+                            if !mask_can_merge(cell, c2) { break false }
+                        } else {
+                            true
+                        }
+                        if !row_ok { break }
+                        h += 1
+                    }
+
+                    for dv in 0i64..h {
+                        for du in 0i64..w {
+                            mask[((vi + dv) * 16 + ui + du).to_u64()] = empty_mask()
+                        }
+                    }
+
+                    let sf = slice.to_f32()
+                    let uf = ui.to_f32()
+                    let vf = vi.to_f32()
+                    let wf = w.to_f32()
+                    let hf = h.to_f32()
+
+                    let (p0, p1, p2, p3) = if face_dir == 0u32 {
+                        let y_top: f32 = if cell.tile_id == TILE_WATER { sf + 0.88 } else { sf + 1.0 }
+                        (
+                            (ox + uf,      oy + y_top, oz + vf),
+                            (ox + uf,      oy + y_top, oz + vf + hf),
+                            (ox + uf + wf, oy + y_top, oz + vf + hf),
+                            (ox + uf + wf, oy + y_top, oz + vf),
+                        )
+                    } else if face_dir == 1u32 {
+                        let z0 = 16.0 - vf
+                        let z1 = 16.0 - (vf + hf)
+                        (
+                            (ox + uf,      oy + sf, oz + z0),
+                            (ox + uf,      oy + sf, oz + z1),
+                            (ox + uf + wf, oy + sf, oz + z1),
+                            (ox + uf + wf, oy + sf, oz + z0),
+                        )
+                    } else if face_dir == 2u32 {
+                        let x_p = sf + 1.0
+                        let z0 = 16.0 - uf
+                        let z1 = 16.0 - (uf + wf)
+                        let y0 = 16.0 - vf
+                        let y1 = 16.0 - (vf + hf)
+                        (
+                            (ox + x_p, oy + y0, oz + z0),
+                            (ox + x_p, oy + y1, oz + z0),
+                            (ox + x_p, oy + y1, oz + z1),
+                            (ox + x_p, oy + y0, oz + z1),
+                        )
+                    } else if face_dir == 3u32 {
+                        let y0 = 16.0 - vf
+                        let y1 = 16.0 - (vf + hf)
+                        (
+                            (ox + sf, oy + y0, oz + uf),
+                            (ox + sf, oy + y1, oz + uf),
+                            (ox + sf, oy + y1, oz + uf + wf),
+                            (ox + sf, oy + y0, oz + uf + wf),
+                        )
+                    } else if face_dir == 4u32 {
+                        let z_p = sf + 1.0
+                        let y0 = 16.0 - vf
+                        let y1 = 16.0 - (vf + hf)
+                        (
+                            (ox + uf,      oy + y0, oz + z_p),
+                            (ox + uf,      oy + y1, oz + z_p),
+                            (ox + uf + wf, oy + y1, oz + z_p),
+                            (ox + uf + wf, oy + y0, oz + z_p),
+                        )
+                    } else {
+                        let x0 = 16.0 - uf
+                        let x1 = 16.0 - (uf + wf)
+                        let y0 = 16.0 - vf
+                        let y1 = 16.0 - (vf + hf)
+                        (
+                            (ox + x0, oy + y0, oz + sf),
+                            (ox + x0, oy + y1, oz + sf),
+                            (ox + x1, oy + y1, oz + sf),
+                            (ox + x1, oy + y0, oz + sf),
+                        )
+                    }
+
+                    push_quad(
+                        mut vertices,
+                        mut indices,
+                        p0, p1, p2, p3,
+                        wf, hf,
+                        cell.tile_id,
+                        face_dir,
+                        cell.ao0, cell.ao1, cell.ao2, cell.ao3,
+                    )
+                    greedy_quads += 1u64
+                    ui += w
+                }
+            }
+        }
+    }
+
+    ChunkMesh { vertices, indices, raw_exposed_faces: raw_exposed, greedy_quads }
+}
+
+priv fn extract_y_slice(sections: Map<SectionKey, Chunk>, key: SectionKey, y: i64) -> Vec<u8> {
+    let .Some(c) = sections.get_view(key) else {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    for z in 0i64..16i64 {
+        for x in 0i64..16i64 {
+            out.push(c.blocks[chunk_index(x.to_u64(), y.to_u64(), z.to_u64())])
+        }
+    }
+    out
+}
+
+priv fn extract_x_slice(sections: Map<SectionKey, Chunk>, key: SectionKey, x: i64) -> Vec<u8> {
+    let .Some(c) = sections.get_view(key) else {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    for y in 0i64..16i64 {
+        for z in 0i64..16i64 {
+            out.push(c.blocks[chunk_index(x.to_u64(), y.to_u64(), z.to_u64())])
+        }
+    }
+    out
+}
+
+priv fn extract_z_slice(sections: Map<SectionKey, Chunk>, key: SectionKey, z: i64) -> Vec<u8> {
+    let .Some(c) = sections.get_view(key) else {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    for y in 0i64..16i64 {
+        for x in 0i64..16i64 {
+            out.push(c.blocks[chunk_index(x.to_u64(), y.to_u64(), z.to_u64())])
+        }
+    }
+    out
+}
+
+/// Meshes all received world sections in parallel via `std.tasks.Tasks` (`PoolTasks`)
+/// and merges the per-section meshes into one combined GPU vertex/index mesh.
+pub fn mesh_world_sections_parallel(sections: Map<SectionKey, Chunk>) -> (ChunkMesh, u64)
+    needs { std.tasks.Tasks }
+{
+    let keys = sections.keys_view()
+    let jobs: Vec<SectionMeshJob> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let .Some(chunk) = sections.lookup(key) else {
+            continue
+        }
+        let pos_y = extract_y_slice(sections, SectionKey { cx: key.cx, sy: key.sy + 1, cz: key.cz }, 0)
+        let neg_y = extract_y_slice(sections, SectionKey { cx: key.cx, sy: key.sy - 1, cz: key.cz }, 15)
+        let pos_x = extract_x_slice(sections, SectionKey { cx: key.cx + 1, sy: key.sy, cz: key.cz }, 0)
+        let neg_x = extract_x_slice(sections, SectionKey { cx: key.cx - 1, sy: key.sy, cz: key.cz }, 15)
+        let pos_z = extract_z_slice(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz + 1 }, 0)
+        let neg_z = extract_z_slice(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz - 1 }, 15)
+        jobs.push(SectionMeshJob { key, chunk, pos_y, neg_y, pos_x, neg_x, pos_z, neg_z })
+    }
+
+    let section_count = jobs.len()
+    let meshes = std.tasks.par_map(jobs.view_of(), { job => mesh_section_job(job) })
+
+    let total_verts: u64 = 0u64
+    let total_inds: u64 = 0u64
+    let total_raw: u64 = 0u64
+    let total_quads: u64 = 0u64
+    for i in 0u64..meshes.len() {
+        total_verts += meshes[i].vertices.len()
+        total_inds += meshes[i].indices.len()
+        total_raw += meshes[i].raw_exposed_faces
+        total_quads += meshes[i].greedy_quads
+    }
+
+    let vertices: Vec<Vertex> = Vec.with_capacity(total_verts)
+    let indices: Vec<u32> = Vec.with_capacity(total_inds)
+    for i in 0u64..meshes.len() {
+        let base: u32 = vertices.len().to_u32()
+        let m = meshes[i]
+        for vi in 0u64..m.vertices.len() {
+            vertices.push(m.vertices[vi])
+        }
+        for ii in 0u64..m.indices.len() {
+            indices.push(base + m.indices[ii])
+        }
+    }
+
+    (
+        ChunkMesh {
+            vertices,
+            indices,
+            raw_exposed_faces: total_raw,
+            greedy_quads: total_quads,
+        },
+        section_count,
+    )
+}

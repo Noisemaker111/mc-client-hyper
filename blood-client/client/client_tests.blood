@@ -193,3 +193,201 @@ test "pkg/gpu LeaseTracker, FrameRing, and 256B RowLayout unpad BGRA->RGBA" {
     let p_last = 20u64 + 16u64
     assert img.pixels[p_last] == 60u8 && img.pixels[p_last + 1u64] == 50u8 && img.pixels[p_last + 2u64] == 40u8 && img.pixels[p_last + 3u64] == 255u8
 }
+
+test "mc 1.21.1 varint and zlib frame codec roundtrip" {
+    let cases: [i32; 8] = [0, 1, 127, 128, 767, 16384, 2097151, -1]
+    for i in 0u64..8u64 {
+        let v = cases[i]
+        let b = std.bytes.Bytes.new()
+        mc_write_varint(mut b, v)
+        assert b.len() == mc_varint_len(v)
+        let .Ok((dec, next)) = try mc_read_varint(b.view_of(), 0u64) else {
+            assert false
+            return
+        }
+        assert dec == v
+        assert next == b.len()
+    }
+
+    let payload = std.bytes.Bytes.new()
+    for i in 0u64..1024u64 {
+        payload.push_byte(((i / 16u64) & 7u64).to_u8())
+    }
+
+    let plain = std.bytes.Bytes.new()
+    encode_mc_frame(mut plain, 0x27, payload.view_of(), -1)
+    let .Ok(fp_opt) = try try_decode_mc_frame(plain.view_of(), -1) else {
+        assert false
+        return
+    }
+    let .Some(fp) = fp_opt else {
+        assert false
+        return
+    }
+    assert fp.packet_id == 0x27
+    assert fp.payload.len() == 1024u64
+    assert fp.consumed == plain.len()
+
+    let comp = std.bytes.Bytes.new()
+    encode_mc_frame(mut comp, 0x27, payload.view_of(), 256)
+    assert comp.len() * 4u64 < plain.len()
+    let .Ok(fc_opt) = try try_decode_mc_frame(comp.view_of(), 256) else {
+        assert false
+        return
+    }
+    let .Some(fc) = fc_opt else {
+        assert false
+        return
+    }
+    assert fc.packet_id == 0x27
+    assert fc.payload.len() == 1024u64
+    assert fc.consumed == comp.len()
+}
+
+test "mc 1.21.1 chunk decoder handles single-value, indirect, and direct paletted containers" {
+    // Build a synthetic 24-section 1.21.1 ChunkData payload exercising all 3 container modes:
+    // - Section 0 (sy=-4): indirect bpe=4 with bedrock (79) at y=0 and stone (1) at y=1..15
+    // - Section 1 (sy=-3): single-value bpe=0 with water (80)
+    // - Section 2 (sy=-2): direct bpe=15 with oak_log (131), oak_leaves (264), sand (112), oak_planks (15), grass (9), dirt (10)
+    // - Sections 3..23: single-value bpe=0 air (0)
+    let sec = std.bytes.Bytes.with_capacity(16_384u64)
+
+    // Section 0: indirect bpe=4
+    sec.push_u16_be(4096u16)
+    sec.push_byte(4u8)
+    mc_write_varint(mut sec, 2)
+    mc_write_varint(mut sec, 79) // bedrock
+    mc_write_varint(mut sec, 1)  // stone
+    mc_write_varint(mut sec, 256)
+    for y in 0u64..16u64 {
+        let idx: u64 = if y == 0u64 { 0u64 } else { 1u64 }
+        let word: u64 = 0u64
+        for x in 0u64..16u64 {
+            word = word | (idx << (x * 4u64))
+        }
+        for _ in 0u64..16u64 {
+            sec.push_u64_be(word)
+        }
+    }
+    // Single-value biome (0)
+    sec.push_byte(0u8)
+    mc_write_varint(mut sec, 0)
+    mc_write_varint(mut sec, 0)
+
+    // Section 1: single-value water (80)
+    sec.push_u16_be(4096u16)
+    sec.push_byte(0u8)
+    mc_write_varint(mut sec, 80)
+    mc_write_varint(mut sec, 0)
+    sec.push_byte(0u8)
+    mc_write_varint(mut sec, 0)
+    mc_write_varint(mut sec, 0)
+
+    // Section 2: direct bpe=15 (4 entries per u64 => 1024 longs)
+    sec.push_u16_be(6u16)
+    sec.push_byte(15u8)
+    mc_write_varint(mut sec, 1024)
+    // Word 0 holds blocks (0,0,0)=oak_log(131), (1,0,0)=oak_leaves(264), (2,0,0)=sand(112), (3,0,0)=oak_planks(15)
+    let w0: u64 = 131u64 | (264u64 << 15u64) | (112u64 << 30u64) | (15u64 << 45u64)
+    // Word 1 holds blocks (4,0,0)=grass(9), (5,0,0)=dirt(10), rest air
+    let w1: u64 = 9u64 | (10u64 << 15u64)
+    sec.push_u64_be(w0)
+    sec.push_u64_be(w1)
+    for _ in 2u64..1024u64 {
+        sec.push_u64_be(0u64)
+    }
+    sec.push_byte(0u8)
+    mc_write_varint(mut sec, 0)
+    mc_write_varint(mut sec, 0)
+
+    // Sections 3..23: single-value air (0)
+    for _ in 3u64..24u64 {
+        sec.push_u16_be(0u16)
+        sec.push_byte(0u8)
+        mc_write_varint(mut sec, 0)
+        mc_write_varint(mut sec, 0)
+        sec.push_byte(0u8)
+        mc_write_varint(mut sec, 0)
+        mc_write_varint(mut sec, 0)
+    }
+
+    // Wrap with ChunkData header (cx=-2, cz=3, anonymous NBT compound heightmap, section bytes)
+    let pkt = std.bytes.Bytes.with_capacity(sec.len() + 64u64)
+    pkt.push_u32_be((-2i32).to_u32())
+    pkt.push_u32_be(3u32)
+    // Anonymous NBT compound { MOTION_BLOCKING: long[1] = [128] }
+    pkt.push_byte(10u8)
+    pkt.push_byte(12u8)
+    let hm_name: [u8] = "MOTION_BLOCKING"
+    pkt.push_u16_be(hm_name.len().to_u16())
+    pkt.push_bytes(hm_name)
+    pkt.push_u32_be(1u32)
+    pkt.push_u64_be(128u64)
+    pkt.push_byte(0u8)
+    // Sections payload
+    mc_write_varint(mut pkt, sec.len().to_i32())
+    pkt.push_bytes(sec.view_of())
+    mc_write_varint(mut pkt, 0) // 0 block entities
+
+    let .Ok(dc) = try decode_chunk_data_1211(pkt.view_of(), OVERWORLD_MIN_SECTION_Y) else {
+        assert false
+        return
+    }
+    assert dc.cx == -2 && dc.cz == 3
+    assert dc.sections_decoded == 24u64
+    assert dc.non_empty_sections == 3u64
+    assert dc.solid_blocks == 4096u64 + 4096u64 + 6u64
+
+    let (sy0, c0) = dc.sections[0u64]
+    assert sy0 == -4
+    assert c0.get(0, 0, 0) == BLOCK_BEDROCK
+    assert c0.get(7, 1, 9) == BLOCK_STONE
+
+    let (sy1, c1) = dc.sections[1u64]
+    assert sy1 == -3
+    assert c1.get(8, 8, 8) == BLOCK_WATER
+
+    let (sy2, c2) = dc.sections[2u64]
+    assert sy2 == -2
+    assert c2.get(0, 0, 0) == BLOCK_OAK_LOG
+    assert c2.get(1, 0, 0) == BLOCK_OAK_LEAVES
+    assert c2.get(2, 0, 0) == BLOCK_SAND
+    assert c2.get(3, 0, 0) == BLOCK_OAK_PLANKS
+    assert c2.get(4, 0, 0) == BLOCK_GRASS
+    assert c2.get(5, 0, 0) == BLOCK_DIRT
+    assert c2.get(6, 0, 0) == BLOCK_AIR
+}
+
+test "parallel PoolTasks mesher culls cross-section seams and translates world coords" {
+    let sections: Map<SectionKey, Chunk> = Map.new()
+    // Two vertically stacked solid 16x16x16 stone sections at (0, 2, 0) and (0, 3, 0).
+    let lower = Chunk.new_empty()
+    let upper = Chunk.new_empty()
+    for i in 0u64..CHUNK_VOLUME {
+        lower.blocks[i] = BLOCK_STONE
+        upper.blocks[i] = BLOCK_STONE
+    }
+    sections.insert(SectionKey { cx: 0, sy: 2, cz: 0 }, lower)
+    sections.insert(SectionKey { cx: 0, sy: 3, cz: 0 }, upper)
+
+    let (mesh, count) = provide { std.tasks.PoolTasks } {
+        mesh_world_sections_parallel(sections)
+    }
+    assert count == 2u64
+    // Seam between sy=2 top and sy=3 bottom is culled!
+    // Each 16x16x16 section keeps 5 outer faces (4 sides + 1 outer cap) => 10 greedy quads total (not 12!).
+    assert mesh.greedy_quads == 10u64
+    assert mesh.vertices.len() == 40u64
+    assert mesh.indices.len() == 60u64
+
+    // Verify world-space Y spans [32.0, 64.0].
+    let min_y: f32 = 1000.0
+    let max_y: f32 = -1000.0
+    for i in 0u64..mesh.vertices.len() {
+        let y = mesh.vertices[i].y
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+    }
+    assert min_y >= 31.99 && min_y <= 32.01
+    assert max_y >= 63.99 && max_y <= 64.01
+}
