@@ -100,6 +100,21 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
         "must keep first-person held item and selected hotbar slot 1:1 synchronized",
     ),
     (
+        "blood-client/client/atlas.blood",
+        r"assets/minecraft/font/include/space\.json",
+        "must parse official Mojang font/include/space.json advances from client.jar",
+    ),
+    (
+        "blood-client/client/models.blood",
+        r"assets/minecraft/models/item/handheld\.json",
+        "must parse official Mojang display.firstperson_righthand transforms from client.jar",
+    ),
+    (
+        "blood-client/client/c/wgpu_shim.c",
+        r"0\.99\s*,\s*1\.12\s*,\s*1\.0",
+        "must preserve exact Vanilla LightTexture forceBrightLightmap End tint (0.99, 1.12, 1.0)",
+    ),
+    (
         "blood-client/client/entities.blood",
         r"\bENTITY_SHEET_ALEX_X\b",
         "must render slim-arm player entities (Alex) with official slim/alex.png layout",

@@ -772,17 +772,52 @@ pub fn DynamicAtlasPacker.new_from_jar(
         alex_ok = true
     }
 
-    // Load official Mojang `assets/minecraft/textures/font/ascii.png` (128x128) and compute exact
-    // Vanilla `BitmapProvider` trimmed pixel advance widths for every glyph `0..255`!
+    // Load official Mojang `assets/minecraft/font/include/space.json` (`SpaceProvider`) and
+    // `assets/minecraft/textures/font/ascii.png` (`BitmapProvider`, 128x128) straight from `client.jar`!
     let font_ok = false
+    let space_adv: u8 = 4u8
+    if (try archive.bytes_into("assets/minecraft/font/include/space.json", opts, mut scratch, mut png_buf)) is .Ok(_sp_n) {
+        if !png_buf.is_empty() {
+            let scur = std.json.Cursor.new(png_buf.view_of())
+            loop {
+                let nf = try scur.next_field()
+                let .Ok(opt) = nf else { break }
+                let .Some(fld) = opt else { break }
+                if !fld.key_eq("providers") { continue }
+                let pcur = fld.value
+                loop {
+                    let pn = try pcur.next_elem()
+                    let .Ok(popt) = pn else { break }
+                    let .Some(pv) = popt else { break }
+                    let acur = pv
+                    loop {
+                        let an = try acur.next_field()
+                        let .Ok(aopt) = an else { break }
+                        let .Some(af) = aopt else { break }
+                        if !af.key_eq("advances") { continue }
+                        let advc = af.value
+                        loop {
+                            let vn = try advc.next_field()
+                            let .Ok(vopt) = vn else { break }
+                            let .Some(vf) = vopt else { break }
+                            if vf.key_eq(" ") {
+                                let w = try { vf.value.as_f64()?.to_i64() } catch { std.json.Bad { .. } => 4i64 }
+                                if w > 0i64 && w <= 16i64 { space_adv = w.to_u8() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let font_advances: Vec<u8> = Vec.filled<u8>(256u64, 6u8)
-    font_advances[32u64] = 4u8
+    font_advances[32u64] = space_adv
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/font/ascii.png") is .Some(fimg) {
         blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_FONT_ASCII_X, SPRITE_FONT_ASCII_Y, SPRITE_FONT_ASCII_W, SPRITE_FONT_ASCII_H, fimg)
         if fimg.w >= 128u32 && fimg.h >= 128u32 {
             for ch in 0u32..256u32 {
                 if ch == 32u32 {
-                    font_advances[32u64] = 4u8
+                    font_advances[32u64] = space_adv
                     continue
                 }
                 let cell_x = (ch & 15u32) * 8u32

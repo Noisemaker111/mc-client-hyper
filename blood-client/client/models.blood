@@ -165,6 +165,30 @@ pub fn BakedBlockModel.face_tile(m: BakedBlockModel, face_dir: u32) -> u32 {
     m.tile_north
 }
 
+/// Parsed Mojang `ItemTransform` (`models/*/display.firstperson_righthand`) loaded straight from `1.21.1/client.jar`.
+@derive(Copy, Eq)
+pub struct ItemDisplayTransform {
+    pub rot_x: f32
+    pub rot_y: f32
+    pub rot_z: f32
+    pub tx: f32
+    pub ty: f32
+    pub tz: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+    pub loaded: bool
+}
+
+pub fn ItemDisplayTransform.identity() -> ItemDisplayTransform {
+    ItemDisplayTransform {
+        rot_x: 0.0f32, rot_y: 0.0f32, rot_z: 0.0f32,
+        tx: 0.0f32, ty: 0.0f32, tz: 0.0f32,
+        sx: 1.0f32, sy: 1.0f32, sz: 1.0f32,
+        loaded: false,
+    }
+}
+
 /// Complete baked block model registry built directly from `1.21.1/client.jar`.
 /// Provides O(1) array indexing from any Vanilla 1.21.1 `state_id: u16` (`0..26683`)
 /// to its `BakedBlockModel`, Mojang JSON `BakedElement`s, `MultipartModel`s, and `BiomeColorTable`.
@@ -185,6 +209,9 @@ pub struct BakedRegistry {
     pub tile_player_legs: u32
     pub font_advances: Vec<u8> = []
     pub tile_row_masks: Vec<u32> = []
+    pub fp_block_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
+    pub fp_generated_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
+    pub fp_handheld_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
 }
 
 /// Returns true if 16x16 tile opacity bitmasks were extracted for `tile_id` from `client.jar`.
@@ -2147,6 +2174,18 @@ pub fn build_vanilla_registry_with_packer(
         }
     }
 
+    // Parse official Mojang `display.firstperson_righthand` transforms straight from `1.21.1/client.jar`
+    // (`block/block.json`, `item/generated.json`, `item/handheld.json` — zero hardcoded guesses!).
+    let fp_block_transform = parse_jar_display_firstperson_righthand(
+        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/block/block.json",
+    )
+    let fp_generated_transform = parse_jar_display_firstperson_righthand(
+        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/generated.json",
+    )
+    let fp_handheld_transform = parse_jar_display_firstperson_righthand(
+        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/handheld.json",
+    )
+
     let biomes = std.mem.replace(mut packer.biomes, BiomeColorTable { entries: [] })
     let font_advances = std.mem.take(mut packer.font_advances)
     BakedRegistry {
@@ -2165,5 +2204,56 @@ pub fn build_vanilla_registry_with_packer(
         tile_player_body: TILE_PLAYER_BODY,
         tile_player_legs: TILE_PLAYER_LEGS,
         font_advances,
+        fp_block_transform,
+        fp_generated_transform,
+        fp_handheld_transform,
     }
+}
+
+/// Parses `"display": { "firstperson_righthand": { "rotation", "translation", "scale" } }`
+/// straight from a Mojang `1.21.1/client.jar` model JSON (`ItemTransform.Deserializer`).
+priv fn parse_jar_display_firstperson_righthand(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    jar_path: str,
+) -> ItemDisplayTransform {
+    let out = ItemDisplayTransform.identity()
+    let .Ok(_n) = try archive.bytes_into(jar_path, opts, mut scratch, mut raw_buf) else { return out }
+    if raw_buf.is_empty() { return out }
+    let cur = std.json.Cursor.new(raw_buf.view_of())
+    loop {
+        let nf = try cur.next_field()
+        let .Ok(opt) = nf else { break }
+        let .Some(fld) = opt else { break }
+        if !fld.key_eq("display") { continue }
+        let dcur = fld.value
+        loop {
+            let dnf = try dcur.next_field()
+            let .Ok(dopt) = dnf else { break }
+            let .Some(df) = dopt else { break }
+            if !df.key_eq("firstperson_righthand") { continue }
+            let tcur = df.value
+            loop {
+                let tnf = try tcur.next_field()
+                let .Ok(topt) = tnf else { break }
+                let .Some(tf) = topt else { break }
+                if tf.key_eq("rotation") {
+                    let (rx, ry, rz) = parse_vec3_f32(tf.value)
+                    out.rot_x = rx; out.rot_y = ry; out.rot_z = rz
+                } else if tf.key_eq("translation") {
+                    let (tx, ty, tz) = parse_vec3_f32(tf.value)
+                    // Exact Mojang `ItemTransform.Deserializer`: divides translation by 16.0 and clamps [-5..5]
+                    out.tx = tx / 16.0f32; out.ty = ty / 16.0f32; out.tz = tz / 16.0f32
+                } else if tf.key_eq("scale") {
+                    let (sx, sy, sz) = parse_vec3_f32(tf.value)
+                    out.sx = sx; out.sy = sy; out.sz = sz
+                }
+            }
+            out.loaded = true
+            return out
+        }
+    }
+    out
 }

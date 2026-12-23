@@ -72,13 +72,30 @@ pub fn compute_sky_cycle(time_of_day: i64, rain_level: f32) -> SkyCycleState {
     let sy = sun_dir.y
 
     let rain_c = if rain_level < 0.0f32 { 0.0f32 } else if rain_level > 1.0f32 { 1.0f32 } else { rain_level }
-    let day_factor = smoothstep_f32(-0.20f32, 0.28f32, sy)
-    // Gaussian twilight bloom peaking right as the sun crosses the horizon (`sy` near `+0.03`).
-    let tw_d = (sy - 0.03f32) / 0.19f32
-    let twilight_raw = std.f32.exp(-(tw_d * tw_d))
+    // Exact Vanilla 1.21.1 `DimensionType.timeOfDay` + `ClientLevel.getSkyDarken` + `getStarBrightness`
+    let raw_d = (day_tick.to_f32() / 24_000.0f32) - 0.25f32
+    let d_frac = raw_d - std.f32.floor(raw_d)
+    let e_curve = 0.5f32 - std.f32.cos(d_frac * 3.14159265f32) * 0.5f32
+    let tod = (d_frac * 2.0f32 + e_curve) / 3.0f32
+    let cos_tod = std.f32.cos(tod * 6.2831853f32)
+    // `ClientLevel.getSkyDarken`: `1.0 - clamp(1.0 - (cos(tod * 2pi) * 2.0 + 0.2), 0, 1)` scaled by rain
+    let dark_raw = 1.0f32 - (cos_tod * 2.0f32 + 0.2f32)
+    let dark_c = if dark_raw < 0.0f32 { 0.0f32 } else if dark_raw > 1.0f32 { 1.0f32 } else { dark_raw }
+    let day_factor = (1.0f32 - dark_c) * (1.0f32 - rain_c * (5.0f32 / 16.0f32))
+    // `DimensionSpecialEffects.OverworldEffects.getSunriseColor`: active for `|cos(tod*2pi)| <= 0.4`
+    let twilight_raw = if cos_tod >= -0.4f32 && cos_tod <= 0.4f32 {
+        let g = (cos_tod + 0.4f32) / 0.8f32
+        let k = 1.0f32 - (1.0f32 - std.f32.sin(g * 3.14159265f32)) * 0.99f32
+        k * k
+    } else {
+        0.0f32
+    }
     let twilight_factor = twilight_raw * (1.0f32 - rain_c * 0.70f32)
-    let star_brightness = (1.0f32 - smoothstep_f32(-0.26f32, 0.02f32, sy)) * (1.0f32 - rain_c * 0.90f32)
-    let sky_light_scale = lerp_f32(0.16f32, 1.0f32, day_factor)
+    // `ClientLevel.getStarBrightness`: `c = clamp(1.0 - (cos(tod*2pi)*2 + 0.25), 0, 1); c * c * 0.5`
+    let sb_raw = 1.0f32 - (cos_tod * 2.0f32 + 0.25f32)
+    let sb_c = if sb_raw < 0.0f32 { 0.0f32 } else if sb_raw > 1.0f32 { 1.0f32 } else { sb_raw }
+    let star_brightness = sb_c * sb_c * 0.5f32 * (1.0f32 - rain_c)
+    let sky_light_scale = day_factor * 0.95f32 + 0.05f32
 
     // Direct sun color: crisp warm daylight -> rich golden-orange sunset -> cool silver moonlight.
     let day_sun_r = 1.15f32
