@@ -28,6 +28,7 @@ static void *dyn_sym(DynLib l, const char *s) { return dlsym(l, s); }
 typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex const *);
 
 #define MAX_MESH_SLOTS 4096u
+#define VIEWMODEL_GPU_SLOT 4088u
 #define UNIFORM_BYTES 160u
 
 #define WGPU_PROCS(X) \
@@ -919,13 +920,40 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
         draw_slot_list(pass, g_host.cutout_list, g_host.cutout_list_count);
     }
 
-    /* Pass 4: Translucent (water, ice, stained glass, 3D Vanilla Fancy clouds) */
+    /* Pass 4: Translucent (water, ice, stained glass, 3D Vanilla Fancy clouds, block-breaking cracks) */
     if (g_host.translucent_pipeline && g_host.translucent_list_count > 0) {
         g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.translucent_pipeline);
         draw_slot_list(pass, g_host.translucent_list, g_host.translucent_list_count);
     }
 
-    /* Pass 5: Real Mojang 2D HUD */
+    MeshSlot *vm = &g_host.meshes[VIEWMODEL_GPU_SLOT];
+    if (g_host.cutout_pipeline && vm->active && vm->vbo && vm->ibo && vm->index_count > 0) {
+        /* End world pass and start a lightweight overlay pass with cleared depth so the
+         * first-person held block/tool viewmodel depth-tests against itself cleanly without
+         * clipping into nearby terrain walls! */
+        g_api.wgpuRenderPassEncoderEnd(pass);
+        g_api.wgpuRenderPassEncoderRelease(pass);
+
+        WGPURenderPassColorAttachment ca2 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca2.view = view; ca2.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        ca2.loadOp = WGPULoadOp_Load; ca2.storeOp = WGPUStoreOp_Store;
+
+        WGPURenderPassDepthStencilAttachment da2 = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da2.view = g_host.depth_view; da2.depthLoadOp = WGPULoadOp_Clear;
+        da2.depthStoreOp = WGPUStoreOp_Store; da2.depthClearValue = 1.0f;
+
+        WGPURenderPassDescriptor rp2 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp2.colorAttachmentCount = 1; rp2.colorAttachments = &ca2; rp2.depthStencilAttachment = &da2;
+
+        pass = g_api.wgpuCommandEncoderBeginRenderPass(enc, &rp2);
+        g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL);
+        g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.cutout_pipeline);
+        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vm->vbo, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, vm->ibo, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderDrawIndexed(pass, vm->index_count, 1, 0, 0, 0);
+    }
+
+    /* Pass 5: Real Mojang 2D HUD (crosshair, hotbar, survival hearts/hunger/XP, live chat) */
     if (g_host.hud_pipeline && g_host.hud_vbo && g_host.hud_ibo && g_host.hud_index_count > 0) {
         g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.hud_pipeline);
         g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_host.hud_vbo, 0, WGPU_WHOLE_SIZE);

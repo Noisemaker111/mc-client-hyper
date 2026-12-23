@@ -2,8 +2,11 @@
 ///   - Official Mojang `assets/minecraft/textures/gui/sprites/hud/crosshair.png` (`15x15`)
 ///   - Official Mojang `assets/minecraft/textures/gui/sprites/hud/hotbar.png` (`182x22`)
 ///   - Official Mojang `assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png` (`24x23`)
-///   - Crisp isometric 3-face block icons inside the 9 hotbar slots sampled straight from the
-///     baked real Mojang `1024x1024` block atlas
+///   - Official Mojang survival hearts (`heart/container.png`, `full.png`, `half.png`),
+///     hunger drumsticks (`food_empty.png`, `food_half.png`, `food_full.png`), and
+///     experience bar (`experience_bar_background.png`, `experience_bar_progress.png`)
+///   - Live bottom-left Vanilla chat overlay driven by `SystemChat` / `PlayerChat` packets
+///   - Crisp isometric 3-face block icons (and 16x16 real Mojang tool icons) inside the 9 hotbar slots
 ///   - F3 debug overlay OFF by default (only drawn when explicitly toggled via F3 key or `--f3`).
 namespace voxel_client
 
@@ -41,6 +44,13 @@ pub struct HudState {
     pub sneaking: bool
     pub on_ground: bool
     pub show_f3: bool
+    pub show_survival_hud: bool
+    pub health: f32
+    pub food: i32
+    pub xp_progress: f32
+    pub xp_level: i32
+    pub chat_lines: Vec<str>
+    pub slot_tool_tiles: Vec<u32>
     pub target_hit: Option<RaycastHit>
     pub blocks_broken: u64
     pub blocks_placed: u64
@@ -253,6 +263,17 @@ priv fn glyph_5x7(ch: u8) -> u64 {
     if c == 47u8 { return 0x01_01_02_04_08_10_10u64 }
     if c == 40u8 { return 0x02_04_08_08_08_04_02u64 }
     if c == 41u8 { return 0x08_04_02_02_02_04_08u64 }
+    if c == 60u8 { return 0x02_04_08_10_08_04_02u64 } // '<'
+    if c == 62u8 { return 0x08_04_02_01_02_04_08u64 } // '>'
+    if c == 91u8 { return 0x0e_08_08_08_08_08_0eu64 } // '['
+    if c == 93u8 { return 0x0e_02_02_02_02_02_0eu64 } // ']'
+    if c == 33u8 { return 0x04_04_04_04_04_00_04u64 } // '!'
+    if c == 63u8 { return 0x0e_11_01_02_04_00_04u64 } // '?'
+    if c == 95u8 { return 0x00_00_00_00_00_00_1fu64 } // '_'
+    if c == 39u8 { return 0x04_04_08_00_00_00_00u64 } // '\''
+    if c == 61u8 { return 0x00_00_1f_00_1f_00_00u64 } // '='
+    if c == 37u8 { return 0x18_19_02_04_08_13_03u64 } // '%'
+    if c == 59u8 { return 0x00_04_04_00_04_04_08u64 } // ';'
     0u64
 }
 
@@ -269,7 +290,7 @@ priv fn glyph_row(ch: u8, row: u64) -> u64 {
     (packed >> shift) & 0x1fu64
 }
 
-priv fn push_text_5x7(
+priv fn push_text_5x7_colored(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
     sw: f32,
@@ -278,6 +299,10 @@ priv fn push_text_5x7(
     y: f32,
     px_size: f32,
     text: str,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
 ) {
     let raw: [u8] = text
     let cx = x
@@ -294,8 +319,8 @@ priv fn push_text_5x7(
                     if (bits & mask) != 0u64 {
                         let rx = cx + col.to_f32() * px_size
                         let ry = y + row.to_f32() * px_size
-                        push_solid_rect(mut verts, mut inds, sw, sh, rx + px_size, ry + px_size, px_size, px_size, 0.12f32, 0.12f32, 0.12f32, 0.90f32)
-                        push_solid_rect(mut verts, mut inds, sw, sh, rx, ry, px_size, px_size, 0.92f32, 0.92f32, 0.92f32, 1.0f32)
+                        push_solid_rect(mut verts, mut inds, sw, sh, rx + px_size, ry + px_size, px_size, px_size, 0.08f32, 0.08f32, 0.08f32, a * 0.92f32)
+                        push_solid_rect(mut verts, mut inds, sw, sh, rx, ry, px_size, px_size, r, g, b, a)
                     }
                     col += 1u64
                 }
@@ -303,6 +328,42 @@ priv fn push_text_5x7(
         }
         cx += step
     }
+}
+
+priv fn push_text_5x7(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    x: f32,
+    y: f32,
+    px_size: f32,
+    text: str,
+) {
+    push_text_5x7_colored(mut verts, mut inds, sw, sh, x, y, px_size, text, 0.96f32, 0.96f32, 0.96f32, 1.0f32)
+}
+
+/// Draws a flat 16x16 real Mojang item sprite tile (e.g. `iron_pickaxe.png`) centered in a hotbar slot.
+priv fn push_item_tile_icon(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    cx: f32,
+    cy: f32,
+    size_px: f32,
+    tile_id: u32,
+) {
+    let half = size_px * 0.5f32
+    push_textured_tile_quad_px(
+        mut verts, mut inds, sw, sh,
+        (cx - half, cy - half),
+        (cx - half, cy + half),
+        (cx + half, cy + half),
+        (cx + half, cy - half),
+        tile_id,
+        1.0f32, 1.0f32, 1.0f32,
+    )
 }
 
 priv fn format_coord_1dp(v: f32) -> str {
@@ -350,17 +411,26 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         1.0f32,
     )
 
-    // 3. Real 3-face isometric block icons centered inside each of the 9 Mojang hotbar slots
+    // 3. Real 3-face isometric block icons (or real 16x16 Mojang tool icons) inside each of the 9 hotbar slots
     //    (each slot in hotbar.png is spaced 20px apart starting at x+11, y+11 in 1x GUI coords).
     for si in 0u32..HOTBAR_SLOTS {
         let slot_cx = bar_x + (11.0f32 + si.to_f32() * 20.0f32) * gui_scale
         let slot_cy = bar_y + 11.0f32 * gui_scale
-        let state_id = hotbar_slot_state(si)
-        push_iso_block_icon(
-            mut vertices, mut indices, sw, sh,
-            slot_cx, slot_cy, 6.8f32 * gui_scale,
-            reg, state_id,
-        )
+        let tool_tile: u32 = if si.to_u64() < state.slot_tool_tiles.len() { state.slot_tool_tiles[si.to_u64()] } else { 0u32 }
+        if tool_tile > 0u32 {
+            push_item_tile_icon(
+                mut vertices, mut indices, sw, sh,
+                slot_cx, slot_cy, 15.0f32 * gui_scale,
+                tool_tile,
+            )
+        } else {
+            let state_id = hotbar_slot_state(si)
+            push_iso_block_icon(
+                mut vertices, mut indices, sw, sh,
+                slot_cx, slot_cy, 6.8f32 * gui_scale,
+                reg, state_id,
+            )
+        }
     }
 
     // 4. Official Mojang `hotbar_selection.png` (24x23) framing the active hotbar slot.
@@ -376,7 +446,140 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         1.0f32,
     )
 
-    // 5. Optional Vanilla-style translucent grey F3 text (OFF by default!).
+    // 5. Authentic Vanilla Survival HUD sprites above hotbar (XP bar, 10 hearts, 10 hunger drumsticks)
+    //    driven by live `SetHealth` / `SetExperience` packets from the server!
+    if state.show_survival_hud {
+        // 5a. Official Mojang `experience_bar_background.png` + `experience_bar_progress.png` (182x5)
+        let xp_y = sh - 29.0f32 * gui_scale
+        push_sprite_rect(
+            mut vertices, mut indices, sw, sh,
+            bar_x, xp_y,
+            SPRITE_XP_BG_W.to_f32() * gui_scale,
+            SPRITE_XP_BG_H.to_f32() * gui_scale,
+            SPRITE_XP_BG_X, SPRITE_XP_BG_Y, SPRITE_XP_BG_W, SPRITE_XP_BG_H,
+            1.0f32,
+        )
+        let xp_clamped = if state.xp_progress < 0.0f32 { 0.0f32 } else if state.xp_progress > 1.0f32 { 1.0f32 } else { state.xp_progress }
+        let fill_px = (xp_clamped * SPRITE_XP_FILL_W.to_f32() + 0.5f32).to_u32()
+        let fill_w = if fill_px > SPRITE_XP_FILL_W { SPRITE_XP_FILL_W } else { fill_px }
+        if fill_w > 0u32 {
+            push_sprite_rect(
+                mut vertices, mut indices, sw, sh,
+                bar_x, xp_y,
+                fill_w.to_f32() * gui_scale,
+                SPRITE_XP_FILL_H.to_f32() * gui_scale,
+                SPRITE_XP_FILL_X, SPRITE_XP_FILL_Y, fill_w, SPRITE_XP_FILL_H,
+                1.0f32,
+            )
+        }
+
+        // 5b. Official Mojang 10 survival hearts (`heart/container.png`, `full.png`, `half.png`, 9x9 at 8px step)
+        let hp_raw = (state.health + 0.5f32).to_i64().to_i32()
+        let hp = if hp_raw < 0 { 0 } else if hp_raw > 20 { 20 } else { hp_raw }
+        let status_y = sh - 39.0f32 * gui_scale
+        for hi in 0i32..10i32 {
+            let hx = bar_x + (hi * 8).to_f32() * gui_scale
+            push_sprite_rect(
+                mut vertices, mut indices, sw, sh,
+                hx, status_y,
+                SPRITE_HEART_W.to_f32() * gui_scale,
+                SPRITE_HEART_H.to_f32() * gui_scale,
+                SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y, SPRITE_HEART_W, SPRITE_HEART_H,
+                1.0f32,
+            )
+            let full_th = (hi + 1) * 2
+            let half_th = hi * 2 + 1
+            if hp >= full_th {
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    hx, status_y,
+                    SPRITE_HEART_W.to_f32() * gui_scale,
+                    SPRITE_HEART_H.to_f32() * gui_scale,
+                    SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y, SPRITE_HEART_W, SPRITE_HEART_H,
+                    1.0f32,
+                )
+            } else if hp == half_th {
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    hx, status_y,
+                    SPRITE_HEART_W.to_f32() * gui_scale,
+                    SPRITE_HEART_H.to_f32() * gui_scale,
+                    SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y, SPRITE_HEART_W, SPRITE_HEART_H,
+                    1.0f32,
+                )
+            }
+        }
+
+        // 5c. Official Mojang 10 hunger drumsticks (`food_empty.png`, `food_half.png`, `food_full.png`, right-aligned)
+        let fd = if state.food < 0 { 0 } else if state.food > 20 { 20 } else { state.food }
+        for fi in 0i32..10i32 {
+            let fx = bar_x + (182 - 9 - fi * 8).to_f32() * gui_scale
+            push_sprite_rect(
+                mut vertices, mut indices, sw, sh,
+                fx, status_y,
+                SPRITE_FOOD_W.to_f32() * gui_scale,
+                SPRITE_FOOD_H.to_f32() * gui_scale,
+                SPRITE_FOOD_BG_X, SPRITE_FOOD_BG_Y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                1.0f32,
+            )
+            let full_th = (fi + 1) * 2
+            let half_th = fi * 2 + 1
+            if fd >= full_th {
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    fx, status_y,
+                    SPRITE_FOOD_W.to_f32() * gui_scale,
+                    SPRITE_FOOD_H.to_f32() * gui_scale,
+                    SPRITE_FOOD_FULL_X, SPRITE_FOOD_FULL_Y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                    1.0f32,
+                )
+            } else if fd == half_th {
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    fx, status_y,
+                    SPRITE_FOOD_W.to_f32() * gui_scale,
+                    SPRITE_FOOD_H.to_f32() * gui_scale,
+                    SPRITE_FOOD_HALF_X, SPRITE_FOOD_HALF_Y, SPRITE_FOOD_W, SPRITE_FOOD_H,
+                    1.0f32,
+                )
+            }
+        }
+
+        // 5d. Vanilla lime-green XP level badge centered above XP bar when `xp_level > 0`
+        if state.xp_level > 0 {
+            let lvl_txt = "${state.xp_level}"
+            let px = gui_scale
+            let tw = lvl_txt.len().to_f32() * px * 6.0f32
+            let lx = (sw - tw) * 0.5f32
+            let ly = sh - 36.5f32 * gui_scale
+            push_text_5x7_colored(mut vertices, mut indices, sw, sh, lx, ly, px, lvl_txt, 0.50f32, 1.0f32, 0.13f32, 1.0f32)
+        }
+    }
+
+    // 6. Clean Vanilla bottom-left live chat overlay (`SystemChat` / `PlayerChat` packets).
+    if state.chat_lines.len() > 0u64 {
+        let max_show: u64 = 6u64
+        let total_lines = state.chat_lines.len()
+        let start_idx: u64 = if total_lines > max_show { total_lines - max_show } else { 0u64 }
+        let shown = total_lines - start_idx
+        let px = if gui_scale >= 3.0f32 { 2.0f32 } else { 1.5f32 }
+        let line_h = px * 10.5f32
+        let chat_x = 8.0f32 * gui_scale
+        let chat_bottom = sh - 52.0f32 * gui_scale
+        for ci in 0u64..shown {
+            let line_txt = state.chat_lines[start_idx + ci]
+            if line_txt.is_empty() { continue }
+            let row_from_bottom = (shown - 1u64 - ci).to_f32()
+            let ly = chat_bottom - (row_from_bottom + 1.0f32) * line_h
+            let box_w = line_txt.len().to_f32() * px * 6.0f32 + 12.0f32
+            let max_w = sw * 0.42f32
+            let clamped_w = if box_w > max_w { max_w } else { box_w }
+            push_solid_rect(mut vertices, mut indices, sw, sh, chat_x, ly, clamped_w, line_h, 0.0f32, 0.0f32, 0.0f32, 0.48f32)
+            push_text_5x7_colored(mut vertices, mut indices, sw, sh, chat_x + 6.0f32, ly + px * 1.5f32, px, line_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        }
+    }
+
+    // 7. Optional Vanilla-style translucent grey F3 text (OFF by default!).
     if state.show_f3 {
         let x_txt = format_coord_1dp(state.pos_x)
         let y_txt = format_coord_1dp(state.pos_y)

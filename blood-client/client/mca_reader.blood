@@ -189,6 +189,7 @@ pub fn parse_entities_chunk_nbt(raw: [u8], next_eid: i32) -> Vec<RemoteEntity> {
             let sc = s2
             for _ in 0u64..cnt.to_u64() {
                 let id_str: str = ""
+                let item_id_str: str = ""
                 let px: f64 = 0.0; let py: f64 = 0.0; let pz: f64 = 0.0
                 let has_pos = false
                 let yaw: f32 = 0.0f32; let pitch: f32 = 0.0f32
@@ -200,6 +201,22 @@ pub fn parse_entities_chunk_nbt(raw: [u8], next_eid: i32) -> Vec<RemoteEntity> {
                         let .Ok((s, f3)) = try read_nbt_string(raw, f2) else { break }
                         id_str = s
                         sc = f3
+                    } else if fnm == "Item" && ft == 10u8 {
+                        let ic = f2
+                        loop {
+                            let .Ok((it, i1)) = try mc_read_u8(raw, ic) else { break }
+                            if it == 0u8 { ic = i1; break }
+                            let .Ok((inm, i2)) = try read_nbt_string(raw, i1) else { break }
+                            if inm == "id" && it == 8u8 {
+                                let .Ok((s, i3)) = try read_nbt_string(raw, i2) else { break }
+                                item_id_str = s
+                                ic = i3
+                            } else {
+                                let .Ok(i3) = try skip_nbt_value(raw, i2, it) else { break }
+                                ic = i3
+                            }
+                        }
+                        sc = ic
                     } else if fnm == "Pos" && ft == 9u8 {
                         let .Ok((pet, p_a)) = try mc_read_u8(raw, f2) else { break }
                         let .Ok((pcnt, p_b)) = try mc_read_i32_be(raw, p_a) else { break }
@@ -240,6 +257,21 @@ pub fn parse_entities_chunk_nbt(raw: [u8], next_eid: i32) -> Vec<RemoteEntity> {
                 }
                 if has_pos {
                     if entity_id_str_to_type(id_str) is .Some(etype) {
+                        let ist = if item_id_str.contains("cobblestone") {
+                            STATE_COBBLESTONE
+                        } else if item_id_str.contains("dirt") {
+                            STATE_DIRT
+                        } else if item_id_str.contains("grass_block") {
+                            STATE_GRASS_BLOCK
+                        } else if item_id_str.contains("stone") {
+                            STATE_STONE
+                        } else if item_id_str.contains("oak_log") {
+                            STATE_OAK_LOG
+                        } else if item_id_str.contains("sand") {
+                            STATE_SAND
+                        } else {
+                            STATE_OAK_PLANKS
+                        }
                         out.push(RemoteEntity {
                             entity_id: eid_cursor,
                             entity_type: etype,
@@ -248,6 +280,7 @@ pub fn parse_entities_chunk_nbt(raw: [u8], next_eid: i32) -> Vec<RemoteEntity> {
                             pitch_deg: pitch,
                             head_yaw_deg: yaw,
                             walk_phase: (eid_cursor % 17).to_f32() * 0.45f32,
+                            item_state: ist,
                         })
                         eid_cursor += 1
                     }
