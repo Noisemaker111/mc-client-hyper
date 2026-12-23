@@ -1,0 +1,612 @@
+/// Thin Win32/WGL/OpenGL 3.3+ Core FFI bridge and pure-Blood RFC 2083 PNG encoder.
+///
+/// ZERO Minecraft game logic, shaders, models, or HUD live here.
+/// Every FFI symbol maps 1:1 to an `org/lwjgl/glfw/GLFW` or `org/lwjgl/opengl/GL*` call in `c/gl_wgl_shim.c`.
+namespace client_runtime
+
+/// @derived org/lwjgl/glfw/GLFW + org/lwjgl/opengl/GL* thin Win32/WGL host FFI service
+pub extern service GlWglHost {
+    fn init() -> i32 = "gl_host_init"
+    fn create_window(width: i32, height: i32, visible: i32) -> u64 = "gl_host_create_window"
+    fn make_current(handle: u64) = "gl_host_make_current"
+    fn swap_buffers() = "gl_host_swap_buffers"
+    fn swap_interval(interval: i32) = "gl_host_swap_interval"
+    fn poll_events() = "gl_host_poll_events"
+    fn should_close() -> i32 = "gl_host_should_close"
+    fn destroy() = "gl_host_destroy"
+    fn get_string(pname: i32, mut out_buf: [u8]) -> i32 = "gl_host_get_string"
+    fn get_integer(pname: i32) -> i32 = "gl_host_get_integer"
+    fn get_error() -> i32 = "gl_host_get_error"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "gl_host_viewport"
+    fn scissor(x: i32, y: i32, w: i32, h: i32) = "gl_host_scissor"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "gl_host_clear_color"
+    fn clear(mask: i32) = "gl_host_clear"
+    fn enable(cap: i32) = "gl_host_enable"
+    fn disable(cap: i32) = "gl_host_disable"
+    fn blend_func_separate(sr: i32, dr: i32, sa: i32, da: i32) = "gl_host_blend_func_separate"
+    fn depth_func(func: i32) = "gl_host_depth_func"
+    fn depth_mask(flag: i32) = "gl_host_depth_mask"
+    fn color_mask(r: i32, g: i32, b: i32, a: i32) = "gl_host_color_mask"
+    fn gen_texture() -> i32 = "gl_host_gen_texture"
+    fn delete_texture(id: i32) = "gl_host_delete_texture"
+    fn bind_texture(target: i32, id: i32) = "gl_host_bind_texture"
+    fn active_texture(unit: i32) = "gl_host_active_texture"
+    fn tex_parameteri(target: i32, pname: i32, param: i32) = "gl_host_tex_parameteri"
+    fn tex_image_2d(target: i32, level: i32, internal_fmt: i32, w: i32, h: i32, fmt: i32, ty: i32, pixels: [u8]) = "gl_host_tex_image_2d"
+    fn gen_buffer() -> i32 = "gl_host_gen_buffer"
+    fn delete_buffer(id: i32) = "gl_host_delete_buffer"
+    fn bind_buffer(target: i32, id: i32) = "gl_host_bind_buffer"
+    fn buffer_data(target: i32, data: [u8], usage: i32) = "gl_host_buffer_data"
+    fn gen_vao() -> i32 = "gl_host_gen_vao"
+    fn bind_vao(id: i32) = "gl_host_bind_vao"
+    fn enable_attrib(index: i32) = "gl_host_enable_attrib"
+    fn attrib_pointer(index: i32, size: i32, ty: i32, normalized: i32, stride: i32, offset: u64) = "gl_host_attrib_pointer"
+    fn create_shader(ty: i32) -> i32 = "gl_host_create_shader"
+    fn compile_shader(shader: i32, src: [u8]) -> i32 = "gl_host_compile_shader"
+    fn create_program() -> i32 = "gl_host_create_program"
+    fn attach_shader(prog: i32, shader: i32) = "gl_host_attach_shader"
+    fn link_program(prog: i32) -> i32 = "gl_host_link_program"
+    fn use_program(prog: i32) = "gl_host_use_program"
+    fn get_uniform_loc(prog: i32, name: [u8]) -> i32 = "gl_host_get_uniform_loc"
+    fn uniform_1i(loc: i32, v: i32) = "gl_host_uniform_1i"
+    fn uniform_1f(loc: i32, v: f32) = "gl_host_uniform_1f"
+    fn uniform_4f(loc: i32, x: f32, y: f32, z: f32, w: f32) = "gl_host_uniform_4f"
+    fn gen_framebuffer() -> i32 = "gl_host_gen_framebuffer"
+    fn bind_framebuffer(target: i32, id: i32) = "gl_host_bind_framebuffer"
+    fn draw_arrays(mode: i32, first: i32, count: i32) = "gl_host_draw_arrays"
+    fn draw_elements(mode: i32, count: i32, ty: i32, offset: u64) = "gl_host_draw_elements"
+    fn read_pixels_rgba(width: i32, height: i32, mut out_rgba: [u8]) -> i32 = "gl_host_read_pixels_rgba"
+}
+
+/// @derived org/lwjgl/opengl/GL11.glGetString live OpenGL driver query helper
+pub fn gl_host_query_string(pname: i32) -> str needs { GlWglHost } {
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 { buf.push(0u8) }
+    let n = GlWglHost.get_string(pname, mut buf.items.slice_mut(0u64, 256u64))
+    if n <= 0i32 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    for i in 0u64..n.to_u64() { out.push_byte(buf.view_of()[i]) }
+    out.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+/// @derived org/lwjgl/glfw/GLFW + org/lwjgl/opengl/GL* live GPU boundary dispatcher
+pub fn try_dispatch_live_lwjgl(
+    mut h: JvmHeap,
+    mut nb: NativeBoundary,
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+) -> Option<Option<JvmVal>> needs { GlWglHost } {
+    if !nb.live_gpu {
+        return .None
+    }
+    let key = "$owner.$name$desc"
+    if owner == "org/lwjgl/glfw/GLFW" {
+        if name == "glfwInit" {
+            let ok = GlWglHost.init() != 0i32
+            nb.glfw.initialized = ok
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+        }
+        if name == "glfwCreateWindow" {
+            let w = match args[0u64] { .Int { v } => v, _ => 854i32 }
+            let hh = match args[1u64] { .Int { v } => v, _ => 480i32 }
+            let title = if args.len() > 2u64 { heap_val_to_str(h, args[2u64]) } else { "Minecraft" }
+            let handle = GlWglHost.create_window(w, hh, 0i32)
+            nb.glfw.windows.push(GlfwWindow {
+                handle,
+                width: w,
+                height: hh,
+                title: move title,
+                should_close: false,
+                swap_interval: 0i32,
+                swap_count: 0u64,
+            })
+            nb.gl.viewport_w = w
+            nb.gl.viewport_h = hh
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_long(handle.to_i64())))
+        }
+        if name == "glfwMakeContextCurrent" {
+            let handle = match args[0u64] { .Long { v } => v.to_u64(), _ => 0u64 }
+            GlWglHost.make_current(handle)
+            nb.glfw.current_context = handle
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glfwSwapInterval" {
+            let iv = if !args.is_empty() { match args[0u64] { .Int { v } => v, _ => 0i32 } } else { 0i32 }
+            GlWglHost.swap_interval(iv)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glfwSwapBuffers" {
+            GlWglHost.swap_buffers()
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glfwPollEvents" {
+            GlWglHost.poll_events()
+            nb.glfw.poll_events_calls += 1u64
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glfwWindowShouldClose" {
+            let sc = GlWglHost.should_close()
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(sc)))
+        }
+        if name == "glfwDestroyWindow" || name == "glfwTerminate" {
+            GlWglHost.destroy()
+            nb.glfw.initialized = false
+            nb.glfw.current_context = 0u64
+            nb.glfw.windows.clear()
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+    }
+
+    if owner.starts_with("org/lwjgl/opengl/GL") {
+        if owner == "org/lwjgl/opengl/GL" && name == "createCapabilities" {
+            nb.gl.capabilities_created = true
+            nb.trace.record_handled(key)
+            return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_GL_CAPS) }))
+        }
+        nb.gl.state_calls += 1u64
+        if name == "glGetString" && !args.is_empty() {
+            let pname = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            let s = gl_host_query_string(pname)
+            nb.trace.record_handled(key)
+            return .Some(.Some(.Ref { id: h.alloc_string(move s) }))
+        }
+        if name == "glGetInteger" && !args.is_empty() {
+            let pname = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            let val = GlWglHost.get_integer(pname)
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(val)))
+        }
+        if name == "glGetError" {
+            let err = GlWglHost.get_error()
+            nb.gl.last_error = err
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(err)))
+        }
+        if name == "glViewport" && args.len() >= 4u64 {
+            let x = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            let y = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            let w = match args[2u64] { .Int { v } => v, _ => 854i32 }
+            let hh = match args[3u64] { .Int { v } => v, _ => 480i32 }
+            GlWglHost.viewport(x, y, w, hh)
+            nb.gl.viewport_x = x
+            nb.gl.viewport_y = y
+            nb.gl.viewport_w = w
+            nb.gl.viewport_h = hh
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glScissor" && args.len() >= 4u64 {
+            let x = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            let y = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            let w = match args[2u64] { .Int { v } => v, _ => 0i32 }
+            let hh = match args[3u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.scissor(x, y, w, hh)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glClearColor" && args.len() >= 4u64 {
+            let r = match args[0u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let g = match args[1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let b = match args[2u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let a = match args[3u64] { .Float { bits } => std.f32.from_bits(bits), _ => 1.0f32 }
+            GlWglHost.clear_color(r, g, b, a)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glClear" && !args.is_empty() {
+            let mask = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.clear(mask)
+            nb.gl.draw_calls += 1u64
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glEnable" && !args.is_empty() {
+            let cap = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.enable(cap)
+            let _ins = nb.gl.enabled_caps.insert(cap)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glDisable" && !args.is_empty() {
+            let cap = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.disable(cap)
+            let _rem = nb.gl.enabled_caps.remove(cap)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if (name == "glBlendFunc" || name == "glBlendFuncSeparate") && args.len() >= 2u64 {
+            let sr = match args[0u64] { .Int { v } => v, _ => 1i32 }
+            let dr = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            let sa = if args.len() >= 4u64 { match args[2u64] { .Int { v } => v, _ => sr } } else { sr }
+            let da = if args.len() >= 4u64 { match args[3u64] { .Int { v } => v, _ => dr } } else { dr }
+            GlWglHost.blend_func_separate(sr, dr, sa, da)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glDepthFunc" && !args.is_empty() {
+            GlWglHost.depth_func(match args[0u64] { .Int { v } => v, _ => 0x0203i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glDepthMask" && !args.is_empty() {
+            GlWglHost.depth_mask(match args[0u64] { .Int { v } => v, _ => 1i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glColorMask" && args.len() >= 4u64 {
+            let r = match args[0u64] { .Int { v } => v, _ => 1i32 }
+            let g = match args[1u64] { .Int { v } => v, _ => 1i32 }
+            let b = match args[2u64] { .Int { v } => v, _ => 1i32 }
+            let a = match args[3u64] { .Int { v } => v, _ => 1i32 }
+            GlWglHost.color_mask(r, g, b, a)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glGenTextures" {
+            let id = GlWglHost.gen_texture()
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(id)))
+        }
+        if name == "glDeleteTextures" && !args.is_empty() {
+            GlWglHost.delete_texture(match args[0u64] { .Int { v } => v, _ => 0i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glBindTexture" && args.len() >= 2u64 {
+            let t = match args[0u64] { .Int { v } => v, _ => 0x0de1i32 }
+            let id = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.bind_texture(t, id)
+            nb.gl.bound_textures.insert(t, id)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glActiveTexture" && !args.is_empty() {
+            GlWglHost.active_texture(match args[0u64] { .Int { v } => v, _ => 0x84c0i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glTexParameteri" && args.len() >= 3u64 {
+            let t = match args[0u64] { .Int { v } => v, _ => 0x0de1i32 }
+            let p = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            let v = match args[2u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.tex_parameteri(t, p, v)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glTexImage2D" && args.len() >= 9u64 {
+            let target = match args[0u64] { .Int { v } => v, _ => 0x0de1i32 }
+            let level = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            let ifmt = match args[2u64] { .Int { v } => v, _ => 0x8058i32 }
+            let w = match args[3u64] { .Int { v } => v, _ => 0i32 }
+            let hh = match args[4u64] { .Int { v } => v, _ => 0i32 }
+            let fmt = match args[6u64] { .Int { v } => v, _ => 0x1908i32 }
+            let ty = match args[7u64] { .Int { v } => v, _ => 0x1401i32 }
+            let pix: Vec<u8> = extract_gl_bytes(h, args[8u64])
+            GlWglHost.tex_image_2d(target, level, ifmt, w, hh, fmt, ty, pix.view_of())
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glGenBuffers" {
+            let id = GlWglHost.gen_buffer()
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(id)))
+        }
+        if name == "glDeleteBuffers" && !args.is_empty() {
+            GlWglHost.delete_buffer(match args[0u64] { .Int { v } => v, _ => 0i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glBindBuffer" && args.len() >= 2u64 {
+            let t = match args[0u64] { .Int { v } => v, _ => 0x8892i32 }
+            let id = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.bind_buffer(t, id)
+            nb.gl.bound_buffers.insert(t, id)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glBufferData" && args.len() >= 3u64 {
+            let target = match args[0u64] { .Int { v } => v, _ => 0x8892i32 }
+            let data = extract_gl_bytes(h, args[1u64])
+            let usage = match args[2u64] { .Int { v } => v, _ => 0x88e4i32 }
+            GlWglHost.buffer_data(target, data.view_of(), usage)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glGenVertexArrays" {
+            let id = GlWglHost.gen_vao()
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(id)))
+        }
+        if name == "glBindVertexArray" && !args.is_empty() {
+            GlWglHost.bind_vao(match args[0u64] { .Int { v } => v, _ => 0i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glEnableVertexAttribArray" && !args.is_empty() {
+            GlWglHost.enable_attrib(match args[0u64] { .Int { v } => v, _ => 0i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glVertexAttribPointer" && args.len() >= 6u64 {
+            let idx = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            let sz = match args[1u64] { .Int { v } => v, _ => 3i32 }
+            let ty = match args[2u64] { .Int { v } => v, _ => 0x1406i32 }
+            let norm = match args[3u64] { .Int { v } => v, _ => 0i32 }
+            let stride = match args[4u64] { .Int { v } => v, _ => 0i32 }
+            let off = match args[5u64] { .Long { v } => v.to_u64(), .Int { v } => v.to_u64(), _ => 0u64 }
+            GlWglHost.attrib_pointer(idx, sz, ty, norm, stride, off)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glCreateShader" && !args.is_empty() {
+            let id = GlWglHost.create_shader(match args[0u64] { .Int { v } => v, _ => 0x8b31i32 })
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(id)))
+        }
+        if name == "glShaderSource" && args.len() >= 2u64 {
+            let sid = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            let src = heap_val_to_str(h, args[1u64])
+            let ok = GlWglHost.compile_shader(sid, std.bytes.of_str(src).view_of())
+            nb.gl.last_error = if ok != 0i32 { 0i32 } else { 0x0502i32 }
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glCompileShader" {
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glCreateProgram" {
+            let id = GlWglHost.create_program()
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(id)))
+        }
+        if name == "glAttachShader" && args.len() >= 2u64 {
+            let p = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            let s = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.attach_shader(p, s)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glLinkProgram" && !args.is_empty() {
+            let ok = GlWglHost.link_program(match args[0u64] { .Int { v } => v, _ => 0i32 })
+            nb.gl.last_error = if ok != 0i32 { 0i32 } else { 0x0502i32 }
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glUseProgram" && !args.is_empty() {
+            GlWglHost.use_program(match args[0u64] { .Int { v } => v, _ => 0i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glGetUniformLocation" && args.len() >= 2u64 {
+            let p = match args[0u64] { .Int { v } => v, _ => 0i32 }
+            let uname = heap_val_to_str(h, args[1u64])
+            let loc = GlWglHost.get_uniform_loc(p, std.bytes.of_str(uname).view_of())
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(loc)))
+        }
+        if name == "glUniform1i" && args.len() >= 2u64 {
+            GlWglHost.uniform_1i(match args[0u64] { .Int { v } => v, _ => -1i32 }, match args[1u64] { .Int { v } => v, _ => 0i32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glUniform1f" && args.len() >= 2u64 {
+            GlWglHost.uniform_1f(match args[0u64] { .Int { v } => v, _ => -1i32 }, match args[1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 })
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glUniform4f" && args.len() >= 5u64 {
+            let loc = match args[0u64] { .Int { v } => v, _ => -1i32 }
+            let x = match args[1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let y = match args[2u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let z = match args[3u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let w = match args[4u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            GlWglHost.uniform_4f(loc, x, y, z, w)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glGenFramebuffers" {
+            let id = GlWglHost.gen_framebuffer()
+            nb.trace.record_handled(key)
+            return .Some(.Some(jval_int(id)))
+        }
+        if name == "glBindFramebuffer" && args.len() >= 2u64 {
+            let t = match args[0u64] { .Int { v } => v, _ => 0x8d40i32 }
+            let id = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.bind_framebuffer(t, id)
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glDrawArrays" && args.len() >= 3u64 {
+            let mode = match args[0u64] { .Int { v } => v, _ => 4i32 }
+            let first = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            let cnt = match args[2u64] { .Int { v } => v, _ => 0i32 }
+            GlWglHost.draw_arrays(mode, first, cnt)
+            nb.gl.draw_calls += 1u64
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+        if name == "glDrawElements" && args.len() >= 4u64 {
+            let mode = match args[0u64] { .Int { v } => v, _ => 4i32 }
+            let cnt = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            let ty = match args[2u64] { .Int { v } => v, _ => 0x1405i32 }
+            let off = match args[3u64] { .Long { v } => v.to_u64(), .Int { v } => v.to_u64(), _ => 0u64 }
+            GlWglHost.draw_elements(mode, cnt, ty, off)
+            nb.gl.draw_calls += 1u64
+            nb.trace.record_handled(key)
+            return .Some(.None)
+        }
+    }
+    .None
+}
+
+/// @derived org/lwjgl/opengl/GL15.glBufferData JVM ByteBuffer / ByteArray / FloatArray extractor
+priv fn extract_gl_bytes(h: JvmHeap, v: JvmVal) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if v is .Ref { id } && id > 0u32 {
+        match h.kinds.view_of()[id.to_u64() - 1u64] {
+            .ByteArray { idx } => {
+                for b in h.byte_arrays.view_of()[idx.to_u64()].view_of() { out.push(b) }
+            }
+            .ByteBufferObj { idx } => {
+                for b in h.byte_buffers.view_of()[idx.to_u64()].data.view_of() { out.push(b) }
+            }
+            .FloatArray { idx } => {
+                for bits in h.float_arrays.view_of()[idx.to_u64()].view_of() {
+                    out.push((bits & 0xffu32).to_u8())
+                    out.push(((bits >> 8u32) & 0xffu32).to_u8())
+                    out.push(((bits >> 16u32) & 0xffu32).to_u8())
+                    out.push(((bits >> 24u32) & 0xffu32).to_u8())
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// @derived ISO/IEC 15948 (RFC 2083) PNG chunk builder with IEEE 802.3 CRC-32
+priv fn push_png_chunk(mut out: std.bytes.Bytes, chunk_type: [u8; 4], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    for i in 0u64..4u64 {
+        out.push_byte(chunk_type[i])
+        crc_buf.push_byte(chunk_type[i])
+    }
+    out.push_bytes(payload)
+    crc_buf.push_bytes(payload)
+    let crc = std.hash.crc32(crc_buf.view_of())
+    out.push_u32_be(crc)
+}
+
+/// @derived ISO/IEC 15948 (RFC 2083) RGBA8 PNG encoder using std.compress.deflate zlib
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let row_bytes = width.to_u64() * 4u64
+    let raw = std.bytes.Bytes.with_capacity(height.to_u64() * (1u64 + row_bytes))
+    for y in 0u64..height.to_u64() {
+        raw.push_byte(0u8) // Filter type 0 (None)
+        let start = y * row_bytes
+        for x in 0u64..row_bytes {
+            let idx = start + x
+            raw.push_byte(if idx < rgba.len() { rgba[idx] } else { 0u8 })
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+    let png = std.bytes.Bytes.with_capacity(64u64 + compressed.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for b in sig { png.push_byte(b) }
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8) // bit depth 8
+    ihdr.push_byte(6u8) // color type RGBA
+    ihdr.push_byte(0u8) // deflate compression
+    ihdr.push_byte(0u8) // standard filter
+    ihdr.push_byte(0u8) // no interlace
+    push_png_chunk(mut png, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+    push_png_chunk(mut png, [73u8, 68u8, 65u8, 84u8], compressed.view_of())
+    let empty: [u8] = []
+    push_png_chunk(mut png, [73u8, 69u8, 78u8, 68u8], empty)
+    std.bytes.Bytes.into_vec(move png)
+}
+
+/// @derived org/lwjgl/glfw/GLFW + org/lwjgl/opengl/GL30 live offscreen GPU verification probe
+pub fn run_verify_gl_smoke(width: i32, height: i32, dump_png: str) -> u8 needs { GlWglHost, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let h = JvmHeap.new()
+    let nb = NativeBoundary.new()
+    nb.live_gpu = true
+
+    // Drive the exact LWJGL3 native boundary calls Minecraft uses (hidden offscreen FBO)
+    let _init = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwInit", "()Z", [])
+    let title_ref = h.alloc_string("Blood GL33 Offscreen Verify")
+    let win_opt = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwCreateWindow", "(IILjava/lang/CharSequence;JJ)J", [jval_int(width), jval_int(height), .Ref { id: title_ref }])
+    let win_handle: u64 = match win_opt { .Some(.Some(.Long { v })) => v.to_u64(), _ => 0u64 }
+    let _mc = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwMakeContextCurrent", "(J)V", [jval_long(win_handle.to_i64())])
+    let _caps = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL", "createCapabilities", "()Lorg/lwjgl/opengl/GLCapabilities;", [])
+
+    let vendor = gl_host_query_string(0x1f00i32)
+    let renderer = gl_host_query_string(0x1f01i32)
+    let version = gl_host_query_string(0x1f02i32)
+    let max_tex = GlWglHost.get_integer(0x0d33i32)
+
+    // Compile and link a real OpenGL 3.3 Core shader + VAO + VBO and draw a calibration quad into offscreen FBO
+    let _vp = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL11", "glViewport", "(IIII)V", [jval_int(0i32), jval_int(0i32), jval_int(width), jval_int(height)])
+    let _cc = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL11", "glClearColor", "(FFFF)V", [jval_float(0.08f32), jval_float(0.14f32), jval_float(0.24f32), jval_float(1.0f32)])
+    let _cl = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL11", "glClear", "(I)V", [jval_int(0x4100i32)])
+
+    let vs_src = "#version 330 core\nlayout(location=0) in vec2 aPos;\nlayout(location=1) in vec3 aCol;\nout vec3 vCol;\nvoid main(){ vCol=aCol; gl_Position=vec4(aPos,0.0,1.0); }\n"
+    let fs_src = "#version 330 core\nin vec3 vCol;\nout vec4 FragColor;\nvoid main(){ FragColor=vec4(vCol,1.0); }\n"
+    let vs = match try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glCreateShader", "(I)I", [jval_int(0x8b31i32)]) { .Some(.Some(.Int { v })) => v, _ => 0i32 }
+    let fs = match try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glCreateShader", "(I)I", [jval_int(0x8b30i32)]) { .Some(.Some(.Int { v })) => v, _ => 0i32 }
+    let vs_ref = h.alloc_string(vs_src)
+    let fs_ref = h.alloc_string(fs_src)
+    let _s1 = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glShaderSource", "(ILjava/lang/CharSequence;)V", [jval_int(vs), .Ref { id: vs_ref }])
+    let _s2 = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glShaderSource", "(ILjava/lang/CharSequence;)V", [jval_int(fs), .Ref { id: fs_ref }])
+    let prog = match try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glCreateProgram", "()I", []) { .Some(.Some(.Int { v })) => v, _ => 0i32 }
+    let _a1 = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glAttachShader", "(II)V", [jval_int(prog), jval_int(vs)])
+    let _a2 = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glAttachShader", "(II)V", [jval_int(prog), jval_int(fs)])
+    let _lk = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glLinkProgram", "(I)V", [jval_int(prog)])
+    let _up = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glUseProgram", "(I)V", [jval_int(prog)])
+
+    let vao = match try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL30", "glGenVertexArrays", "()I", []) { .Some(.Some(.Int { v })) => v, _ => 0i32 }
+    let _bv = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL30", "glBindVertexArray", "(I)V", [jval_int(vao)])
+    let vbo = match try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL15", "glGenBuffers", "()I", []) { .Some(.Some(.Int { v })) => v, _ => 0i32 }
+    let _bb = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL15", "glBindBuffer", "(II)V", [jval_int(0x8892i32), jval_int(vbo)])
+    // Interleaved [x, y, r, g, b] triangle covering center of viewport
+    let verts_f: [f32; 15] = [
+        -0.6f32, -0.6f32, 0.25f32, 0.75f32, 0.35f32,
+         0.6f32, -0.6f32, 0.20f32, 0.55f32, 0.90f32,
+         0.0f32,  0.65f32, 0.95f32, 0.78f32, 0.22f32,
+    ]
+    let farr = h.alloc_float_array(15u64)
+    if h.kinds.view_of()[farr.to_u64() - 1u64] is .FloatArray { idx: fi } {
+        for i in 0u64..15u64 { h.float_arrays[fi.to_u64()][i] = verts_f[i].to_bits() }
+    }
+    let _bd = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL15", "glBufferData", "(I[FI)V", [jval_int(0x8892i32), .Ref { id: farr }, jval_int(0x88e4i32)])
+    let _e0 = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glEnableVertexAttribArray", "(I)V", [jval_int(0i32)])
+    let _p0 = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glVertexAttribPointer", "(IIIZIJ)V", [jval_int(0i32), jval_int(2i32), jval_int(0x1406i32), jval_int(0i32), jval_int(20i32), jval_long(0i64)])
+    let _e1 = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glEnableVertexAttribArray", "(I)V", [jval_int(1i32)])
+    let _p1 = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL20", "glVertexAttribPointer", "(IIIZIJ)V", [jval_int(1i32), jval_int(3i32), jval_int(0x1406i32), jval_int(0i32), jval_int(20i32), jval_long(8i64)])
+    let _da = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/opengl/GL11", "glDrawArrays", "(III)V", [jval_int(4i32), jval_int(0i32), jval_int(3i32)])
+    let gl_err = GlWglHost.get_error()
+
+    let pixel_bytes = width.to_u64() * height.to_u64() * 4u64
+    let rgba: Vec<u8> = Vec.with_capacity(pixel_bytes)
+    for _ in 0u64..pixel_bytes { rgba.push(0u8) }
+    let read_ok = GlWglHost.read_pixels_rgba(width, height, mut rgba.items.slice_mut(0u64, pixel_bytes))
+    let center_off = ((height.to_u64() / 2u64) * width.to_u64() + (width.to_u64() / 2u64)) * 4u64
+    let cr = if center_off + 3u64 < rgba.len() { rgba.view_of()[center_off] } else { 0u8 }
+    let cg = if center_off + 3u64 < rgba.len() { rgba.view_of()[center_off + 1u64] } else { 0u8 }
+    let cb = if center_off + 3u64 < rgba.len() { rgba.view_of()[center_off + 2u64] } else { 0u8 }
+    let br = if rgba.len() >= 4u64 { rgba.view_of()[0u64] } else { 0u8 }
+    let bg = if rgba.len() >= 4u64 { rgba.view_of()[1u64] } else { 0u8 }
+    let bb = if rgba.len() >= 4u64 { rgba.view_of()[2u64] } else { 0u8 }
+
+    let png_bytes: u64 = if !dump_png.is_empty() && read_ok != 0i32 {
+        let png = encode_rgba_to_png(width.to_u32(), height.to_u32(), rgba.view_of())
+        let plen = png.len()
+        std.sys.Fs.write(dump_png, png)?
+        plen
+    } else { 0u64 }
+
+    let _dt = try_dispatch_live_lwjgl(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwDestroyWindow", "(J)V", [jval_long(win_handle.to_i64())])
+
+    let msg = "GL_VERIFY handle=$win_handle size=${width}x${height} vendor=\"$vendor\" renderer=\"$renderer\" version=\"$version\" max_tex=$max_tex gl_err=$gl_err read_ok=$read_ok bg_rgb=($br,$bg,$bb) center_rgb=($cr,$cg,$cb) draw_calls=${nb.gl.draw_calls} lwjgl_calls=${nb.boundary_calls_or_zero()} png_bytes=$png_bytes"
+    std.sys.Stdio.write_out(std.bytes.of_str("$msg\n").view_of())?
+    if win_handle > 0u64 && gl_err == 0i32 && read_ok != 0i32 { 0u8 } else { 1u8 }
+}
+
+/// @derived JVMS §5.4 handled LWJGL call counter helper
+priv fn NativeBoundary.boundary_calls_or_zero(nb: NativeBoundary) -> u64 {
+    nb.trace.total_handled
+}
