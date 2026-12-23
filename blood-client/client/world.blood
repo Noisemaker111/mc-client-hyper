@@ -10,6 +10,7 @@ pub const SELECTION_GPU_SLOT: u32 = 4_085u32
 pub const CLOUDS_GPU_SLOT: u32 = 4_086u32
 pub const CRACK_GPU_SLOT: u32 = 4_087u32
 pub const VIEWMODEL_GPU_SLOT: u32 = 4_088u32
+pub const BEAM_GPU_SLOT: u32 = 4_089u32
 
 /// 2D chunk column coordinate `(chunk_x, chunk_z)`.
 @derive(Copy, Eq, Hash)
@@ -55,7 +56,11 @@ pub struct ChunkSlotBounds {
     pub has_translucent: bool
 }
 
-/// Tracked remote entity (player, mob, villager, iron golem, or dropped 3D item) synchronized via MC 1.21.1 Play packets or `.mca`.
+pub const ENTITY_BEAM_ACTIVE_BIT: u8 = 1u8
+pub const ENTITY_SHOW_BOTTOM_BIT: u8 = 2u8
+
+/// Tracked remote entity (player, mob, villager, iron golem, Ender Dragon, End Crystal, or dropped 3D item).
+/// Compact 64-byte cache-line-aligned `Copy` layout.
 @derive(Copy, Eq)
 pub struct RemoteEntity {
     pub entity_id: i32
@@ -68,7 +73,19 @@ pub struct RemoteEntity {
     pub head_yaw_deg: f32
     pub walk_phase: f32
     pub item_state: u16
+    pub beam_tx: i16 = 0i16
+    pub beam_ty: i16 = 0i16
+    pub beam_tz: i16 = 0i16
     pub villager_prof: u8
+    pub beam_flags: u8 = ENTITY_SHOW_BOTTOM_BIT
+}
+
+pub fn RemoteEntity.beam_active(e: RemoteEntity) -> bool {
+    (e.beam_flags & ENTITY_BEAM_ACTIVE_BIT) != 0u8
+}
+
+pub fn RemoteEntity.show_bottom(e: RemoteEntity) -> bool {
+    (e.beam_flags & ENTITY_SHOW_BOTTOM_BIT) != 0u8
 }
 
 /// Euclidean floor division by 16 for signed world block coordinates.
@@ -95,6 +112,8 @@ pub struct VoxelWorld {
     pub entities: Map<i32, RemoteEntity>
     pub entities_dirty: bool
     pub avatar_quads: u64
+    pub beams_active: bool
+    pub beams_tris: u64
     pub selection_active: bool
     pub crack_active: bool
     pub clouds_active: bool
@@ -128,6 +147,8 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         entities: Map.new(),
         entities_dirty: false,
         avatar_quads: 0u64,
+        beams_active: false,
+        beams_tris: 0u64,
         selection_active: false,
         crack_active: false,
         clouds_active: false,
@@ -163,6 +184,8 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.entities = Map.new()
     world.entities_dirty = true
     world.avatar_quads = 0u64
+    world.beams_active = false
+    world.beams_tris = 0u64
     world.selection_active = false
     world.crack_active = false
     world.clouds_active = false
@@ -772,7 +795,9 @@ pub fn VoxelWorld.set_entity_item_state(mut world: VoxelWorld, entity_id: i32, s
         yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg: ent.head_yaw_deg,
         walk_phase: ent.walk_phase,
         item_state: state_id,
+        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
         villager_prof: ent.villager_prof,
+        beam_flags: ent.beam_flags,
     })
     world.entities_dirty = true
 }
@@ -788,7 +813,47 @@ pub fn VoxelWorld.set_entity_villager_prof(mut world: VoxelWorld, entity_id: i32
         yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg: ent.head_yaw_deg,
         walk_phase: ent.walk_phase,
         item_state: ent.item_state,
+        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
         villager_prof: prof,
+        beam_flags: ent.beam_flags,
+    })
+    world.entities_dirty = true
+}
+
+priv fn clamp_i16_coord(v: i32) -> i16 {
+    if v < -32_000 { return -32_000i16 }
+    if v > 32_000 { return 32_000i16 }
+    v.to_i16()
+}
+
+/// Updates an End Crystal's healing beam target (`SetEntityData 0x58` index 8) and `show_bottom` (index 9).
+pub fn VoxelWorld.set_entity_crystal_beam(
+    mut world: VoxelWorld,
+    entity_id: i32,
+    beam_target: Option<(i32, i32, i32)>,
+    show_bottom_opt: Option<bool>,
+) {
+    let .Some(ent) = world.entities.lookup(entity_id) else { return }
+    let (next_on, btx, bty, btz) = match beam_target {
+        .Some((tx, ty, tz)) => (true, clamp_i16_coord(tx), clamp_i16_coord(ty), clamp_i16_coord(tz)),
+        .None => (false, 0i16, 0i16, 0i16),
+    }
+    let next_sb = match show_bottom_opt {
+        .Some(v) => v,
+        .None => ent.show_bottom(),
+    }
+    let flags: u8 = (if next_on { ENTITY_BEAM_ACTIVE_BIT } else { 0u8 })
+        | (if next_sb { ENTITY_SHOW_BOTTOM_BIT } else { 0u8 })
+    world.entities.insert(entity_id, RemoteEntity {
+        entity_id: ent.entity_id,
+        entity_type: ent.entity_type,
+        x: ent.x, y: ent.y, z: ent.z,
+        yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg: ent.head_yaw_deg,
+        walk_phase: ent.walk_phase,
+        item_state: ent.item_state,
+        beam_tx: btx, beam_ty: bty, beam_tz: btz,
+        villager_prof: ent.villager_prof,
+        beam_flags: flags,
     })
     world.entities_dirty = true
 }
@@ -817,7 +882,9 @@ pub fn VoxelWorld.move_entity_delta(
         head_yaw_deg: if has_rot { yaw_deg } else { ent.head_yaw_deg },
         walk_phase: ent.walk_phase + step_dist * 3.5f32,
         item_state: ent.item_state,
+        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
         villager_prof: ent.villager_prof,
+        beam_flags: ent.beam_flags,
     }
     world.entities.insert(entity_id, next)
     world.entities_dirty = true
@@ -832,7 +899,9 @@ pub fn VoxelWorld.rotate_entity(mut world: VoxelWorld, entity_id: i32, yaw_deg: 
         yaw_deg, pitch_deg, head_yaw_deg: ent.head_yaw_deg,
         walk_phase: ent.walk_phase,
         item_state: ent.item_state,
+        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
         villager_prof: ent.villager_prof,
+        beam_flags: ent.beam_flags,
     })
     world.entities_dirty = true
 }
@@ -846,7 +915,9 @@ pub fn VoxelWorld.rotate_entity_head(mut world: VoxelWorld, entity_id: i32, head
         yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg,
         walk_phase: ent.walk_phase,
         item_state: ent.item_state,
+        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
         villager_prof: ent.villager_prof,
+        beam_flags: ent.beam_flags,
     })
     world.entities_dirty = true
 }
@@ -867,7 +938,9 @@ pub fn VoxelWorld.teleport_entity(
         x, y, z, yaw_deg, pitch_deg, head_yaw_deg: yaw_deg,
         walk_phase: ent.walk_phase + step_dist * 3.5f32,
         item_state: ent.item_state,
+        beam_tx: ent.beam_tx, beam_ty: ent.beam_ty, beam_tz: ent.beam_tz,
         villager_prof: ent.villager_prof,
+        beam_flags: ent.beam_flags,
     })
     world.entities_dirty = true
 }
@@ -903,7 +976,7 @@ pub fn VoxelWorld.aggregate_stats(world: VoxelWorld) -> ChunkRenderStats {
     let inds: u64 = world.avatar_quads * 6u64
     let op_tris: u64 = 0u64
     let cut_tris: u64 = world.avatar_quads * 2u64
-    let tr_tris: u64 = world.clouds_tris
+    let tr_tris: u64 = world.clouds_tris + world.beams_tris
     let keys = world.chunk_stats.keys_view()
     for i in 0u64..keys.len() {
         let .Some(st) = world.chunk_stats.lookup(keys[i]) else { continue }
@@ -1139,7 +1212,11 @@ pub fn VoxelWorld.cull_visible_slots_3pass(
         out_translucent.push_u32_le(CRACK_GPU_SLOT)
         tr_cnt += 1u32
     }
-    // Draw Vanilla mobs, villagers, iron golems, remote players & 3D dropped items in the Cutout pass.
+    if world.beams_active {
+        out_translucent.push_u32_le(BEAM_GPU_SLOT)
+        tr_cnt += 1u32
+    }
+    // Draw Vanilla mobs, villagers, iron golems, Ender Dragon, End Crystals, players & 3D items in Cutout pass.
     if world.avatar_quads > 0u64 {
         out_cutout.push_u32_le(AVATAR_GPU_SLOT)
         cut_cnt += 1u32
@@ -1221,12 +1298,18 @@ pub fn VoxelWorld.upload_vanilla_clouds(mut world: VoxelWorld, clouds_bitmap: [u
     world.clouds_active = true
 }
 
-/// Returns `true` if `world` currently tracks any dropped 3D `minecraft:item` entity (which rotates continuously).
+/// Returns `true` if `world` currently tracks any continuously animated entity
+/// (`item`, `end_crystal`, or `ender_dragon`).
 pub fn VoxelWorld.has_item_entities(world: VoxelWorld) -> bool {
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         if world.entities.lookup(keys[i]) is .Some(ent) {
-            if ent.entity_type == ENTITY_TYPE_ITEM { return true }
+            if ent.entity_type == ENTITY_TYPE_ITEM
+                || ent.entity_type == ENTITY_TYPE_END_CRYSTAL
+                || ent.entity_type == ENTITY_TYPE_ENDER_DRAGON
+            {
+                return true
+            }
         }
     }
     false
@@ -1319,6 +1402,10 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
         let avatar_mesh = build_entities_mob_mesh(world, reg, anim_time_sec)
         world.avatar_quads = avatar_mesh.greedy_quads
         upload_or_clear_slot(AVATAR_GPU_SLOT, avatar_mesh)
+        let beam_mesh = build_crystal_beams_mesh(world, anim_time_sec)
+        world.beams_tris = beam_mesh.indices.len() / 3u64
+        world.beams_active = world.beams_tris > 0u64
+        upload_or_clear_slot(BEAM_GPU_SLOT, beam_mesh)
         world.entities_dirty = false
     }
 

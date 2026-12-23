@@ -211,6 +211,9 @@ priv fn make_test_assets() -> LoadedVanillaAssets {
             has_real_sun: false,
             has_real_clouds: false,
             has_real_end_sky: false,
+            has_real_dragon_assets: false,
+            has_real_weather_textures: false,
+            has_real_boss_bar: false,
             has_real_container_guis: false,
             entity_sheets_loaded: 0u64,
             source_label: "err",
@@ -1215,6 +1218,175 @@ test "silent Ogg Vorbis audio asset-index parser, invalid-magic rejection, and r
                 assert st.peak_abs > 100u32 && st.rms_x10000 > 5u32
                 assert st.pcm_fnv1a != 0u64
             }
+        }
+    }
+}
+
+test "Phase 10 Ender Dragon, End Crystal, healing beam metadata, and BossEvent purple boss bar" {
+    let reg = make_test_assets().registry
+    let world = VoxelWorld.new()
+    world.dimension = DIM_END
+
+    // 1. Spawn Ender Dragon (31) + End Crystal (30)
+    assert is_supported_mob_type(ENTITY_TYPE_ENDER_DRAGON)
+    assert is_supported_mob_type(ENTITY_TYPE_END_CRYSTAL)
+    assert entity_id_str_to_type("minecraft:ender_dragon") == .Some(ENTITY_TYPE_ENDER_DRAGON)
+    assert entity_id_str_to_type("minecraft:end_crystal") == .Some(ENTITY_TYPE_END_CRYSTAL)
+
+    world.upsert_entity(RemoteEntity {
+        entity_id: 900_001, entity_type: ENTITY_TYPE_ENDER_DRAGON,
+        x: 38.0, y: 84.0, z: 0.0, yaw_deg: 90.0f32, pitch_deg: 0.0f32, head_yaw_deg: 90.0f32,
+        walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE,
+    })
+    world.upsert_entity(RemoteEntity {
+        entity_id: 900_100, entity_type: ENTITY_TYPE_END_CRYSTAL,
+        x: 42.5, y: 78.0, z: 0.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+        walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE,
+    })
+
+    // 2. Apply live Protocol 767 SetEntityData (0x58) index 8 (OPTIONAL_BLOCK_POS = 11) + index 9 (show_bottom = 8)
+    let md = std.bytes.Bytes.new()
+    mc_write_varint(mut md, 900_100)
+    md.push_byte(8u8)
+    mc_write_varint(mut md, 11)
+    md.push_byte(1u8)
+    md.push_u64_be(mc_pack_block_pos_1211(38, 84, 0))
+    md.push_byte(9u8)
+    mc_write_varint(mut md, 8)
+    md.push_byte(1u8)
+    md.push_byte(0xffu8)
+    let air_dummy: i32 = 300
+    assert apply_set_entity_data_packet(md.view_of(), 1, mut air_dummy, mut world)
+
+    let .Some(c_ent) = world.entities.lookup(900_100) else { assert false; return }
+    assert c_ent.beam_active() && c_ent.beam_tx == 38i16 && c_ent.beam_ty == 84i16 && c_ent.beam_tz == 0i16 && c_ent.show_bottom()
+
+    // 3. Build articulated Ender Dragon + End Crystal mesh & translucent healing beam mesh
+    let mob_mesh = build_entities_mob_mesh(world, reg, 1.25f32)
+    // Dragon emits 300+ quads (body, 5-seg neck, head/jaw/snout/horns, 2-joint flapping wings, 12-seg tail, legs) + 24 crystal quads
+    assert mob_mesh.greedy_quads >= 320u64
+    assert mob_mesh.indices.len() == mob_mesh.greedy_quads * 6u64
+
+    let beam_mesh = build_crystal_beams_mesh(world, 1.25f32)
+    assert beam_mesh.indices.len() >= 48u64
+
+    // 4. Decode BossEvent (0x0A) Add -> UpdateHealth -> Remove & verify HUD boss bar quads
+    let bb = BossBarState.none()
+    let add_b = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { add_b.push_byte(0x45u8) }
+    mc_write_varint(mut add_b, 0) // Add
+    add_b.push_byte(8u8) // TAG_String
+    add_b.push_u16_be(12u16); add_b.push_str("Ender Dragon")
+    mc_write_f32_be(mut add_b, 1.0f32)
+    mc_write_varint(mut add_b, 5) // purple
+    mc_write_varint(mut add_b, 0)
+    add_b.push_byte(0x02u8)
+    assert apply_boss_event_packet(add_b.view_of(), mut bb)
+    assert bb.active && bb.title == "Ender Dragon" && bb.color == 5 && bb.health_frac > 0.99f32
+
+    let upd_b = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { upd_b.push_byte(0x45u8) }
+    mc_write_varint(mut upd_b, 2) // UpdateHealth
+    mc_write_f32_be(mut upd_b, 0.65f32)
+    assert apply_boss_event_packet(upd_b.view_of(), mut bb)
+    assert bb.health_frac > 0.64f32 && bb.health_frac < 0.66f32
+
+    let hud_no_boss = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.0f32, pos_y: 65.0f32, pos_z: 0.0f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.0f32, xp_level: 0,
+        chat_lines: [], slot_tool_tiles: [], container: ContainerScreenState.new(),
+        boss_bar: BossBarState.none(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    let hud_with_boss = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.0f32, pos_y: 65.0f32, pos_z: 0.0f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.0f32, xp_level: 0,
+        chat_lines: [], slot_tool_tiles: [], container: ContainerScreenState.new(),
+        boss_bar: bb.clone_snapshot(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    assert hud_with_boss.vertices.len() > hud_no_boss.vertices.len() + 20u64
+
+    let rem_b = std.bytes.Bytes.new()
+    for _ in 0u64..16u64 { rem_b.push_byte(0x45u8) }
+    mc_write_varint(mut rem_b, 1) // Remove
+    assert apply_boss_event_packet(rem_b.view_of(), mut bb)
+    assert !bb.active
+}
+
+test "Phase 10 GameEvent weather transitions, GPU-instanced rain/snow curtains, and ContainerClick payload" {
+    // 1. GameEvent (0x22) BeginRaining -> RainLevelChange -> ThunderLevelChange -> EndRaining
+    let gm: u8 = 0u8
+    let rain: f32 = 0.0f32
+    let thunder: f32 = 0.0f32
+    let wevs: u64 = 0u64
+
+    let p_start = std.bytes.Bytes.new(); p_start.push_byte(2u8); mc_write_f32_be(mut p_start, 0.0f32)
+    assert apply_game_event_packet(p_start.view_of(), mut gm, mut rain, mut thunder, mut wevs)
+    assert rain > 0.99f32 && wevs == 1u64
+
+    let p_lvl = std.bytes.Bytes.new(); p_lvl.push_byte(7u8); mc_write_f32_be(mut p_lvl, 0.55f32)
+    assert apply_game_event_packet(p_lvl.view_of(), mut gm, mut rain, mut thunder, mut wevs)
+    assert rain > 0.54f32 && rain < 0.56f32
+
+    let p_stop = std.bytes.Bytes.new(); p_stop.push_byte(1u8); mc_write_f32_be(mut p_stop, 0.0f32)
+    assert apply_game_event_packet(p_stop.view_of(), mut gm, mut rain, mut thunder, mut wevs)
+    assert rain == 0.0f32 && thunder == 0.0f32 && wevs == 3u64
+
+    // 2. Biome precipitation rules + roof-clipped GPU weather instances
+    assert biome_precipitation_kind(DIM_OVERWORLD, BIOME_PLAINS) == WEATHER_PRECIP_RAIN
+    assert biome_precipitation_kind(DIM_OVERWORLD, BIOME_SNOWY_TAIGA) == WEATHER_PRECIP_SNOW
+    assert biome_precipitation_kind(DIM_OVERWORLD, BIOME_DESERT) == WEATHER_PRECIP_NONE
+    assert biome_precipitation_kind(DIM_END, BIOME_THE_END) == WEATHER_PRECIP_NONE
+    assert biome_precipitation_kind(DIM_NETHER, BIOME_NETHER_WASTES) == WEATHER_PRECIP_NONE
+
+    let reg = make_test_assets().registry
+    let world = VoxelWorld.new()
+    world.dimension = DIM_OVERWORLD
+    let (w_bytes, w_cnt, w_snow) = build_weather_instances(world, reg, 0.5f32, 65.0f32, 0.5f32, 1.0f32, false)
+    assert w_cnt > 400u32 && w_snow == 0u32 && w_bytes.len() == w_cnt.to_u64() * WEATHER_INSTANCE_BYTES
+    let (s_bytes, s_cnt, s_snow) = build_weather_instances(world, reg, 0.5f32, 65.0f32, 0.5f32, 1.0f32, true)
+    assert s_cnt == w_cnt && s_snow == s_cnt && s_bytes.len() == s_cnt.to_u64() * WEATHER_INSTANCE_BYTES
+
+    world.dimension = DIM_END
+    let (_e_bytes, e_cnt, _e_snow) = build_weather_instances(world, reg, 0.5f32, 65.0f32, 0.5f32, 1.0f32, false)
+    assert e_cnt == 0u32
+
+    // 3. Protocol 767 ContainerClick (0x0E) payload with non-empty carried item
+    let carried = ContainerSlotItem { item_id: 132, count: 4 }
+    let click_p = build_container_click_payload(0u8, 7, 1i16, 1u8, 0, carried)
+    assert click_p.len() >= 10u64
+    assert click_p[0u64] == 0u8
+    let .Ok((dec_st, p1)) = try mc_read_varint(click_p.view_of(), 1u64) else { assert false; return }
+    assert dec_st == 7
+    let .Ok((dec_slot, p2)) = try mc_read_i16_be(click_p.view_of(), p1) else { assert false; return }
+    assert dec_slot == 1i16 && click_p[p2] == 1u8
+}
+
+test "Phase 10 real 1.21.1 client.jar dragon, end_crystal, beam, rain, snow, and boss_bar sprites pack cleanly" {
+    assert ENTITY_SHEET_DRAGON_X + ENTITY_SHEET_DRAGON_W <= ATLAS_WIDTH
+    assert ENTITY_SHEET_DRAGON_Y + ENTITY_SHEET_DRAGON_H <= ATLAS_HEIGHT
+    assert SPRITE_SNOW_X + SPRITE_SNOW_W <= ATLAS_WIDTH
+    assert SPRITE_BOSS_PURPLE_BG_X + SPRITE_BOSS_BAR_W <= SPRITE_CRYSTAL_BEAM_X
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_dragon_assets
+            assert assets.has_real_weather_textures
+            assert assets.has_real_boss_bar
+            assert assets.has_real_end_sky
+            assert assets.entity_sheets_loaded >= 20u64
+            let pix = assets.atlas_img.pixels.view_of()
+            let dr_idx = ((ENTITY_SHEET_DRAGON_Y + 50u32).to_u64() * ATLAS_WIDTH.to_u64() + (ENTITY_SHEET_DRAGON_X + 132u32).to_u64()) * 4u64
+            assert pix[dr_idx + 3u64] > 128u8
+            let ec_idx = ((ENTITY_SHEET_END_CRYSTAL_Y + 20u32).to_u64() * ATLAS_WIDTH.to_u64() + (ENTITY_SHEET_END_CRYSTAL_X + 84u32).to_u64()) * 4u64
+            assert pix[ec_idx + 3u64] > 128u8
+            let bb_idx = ((SPRITE_BOSS_PURPLE_FILL_Y + 2u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_BOSS_PURPLE_FILL_X + 10u32).to_u64()) * 4u64
+            assert pix[bb_idx + 3u64] > 128u8
         }
     }
 }

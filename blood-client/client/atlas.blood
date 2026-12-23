@@ -194,11 +194,48 @@ pub const ENTITY_SHEET_PROF_ARMORER_Y: u32 = 624u32
 pub const ENTITY_SHEET_PROF_TOOLSMITH_X: u32 = 576u32
 pub const ENTITY_SHEET_PROF_TOOLSMITH_Y: u32 = 624u32
 
-// Authentic Mojang End void sky (`environment/end_sky.png`) and Container GUI sheets (`gui/container/*.png`).
+// Authentic Mojang End void sky (`environment/end_sky.png`), Ender Dragon & End Crystal sheets,
+// Weather curtains (`rain.png`, `snow.png`), Boss Bar sprites, and Container GUI sheets.
 pub const SPRITE_END_SKY_X: u32 = 768u32
 pub const SPRITE_END_SKY_Y: u32 = 512u32
 pub const SPRITE_END_SKY_W: u32 = 128u32
 pub const SPRITE_END_SKY_H: u32 = 128u32
+
+pub const ENTITY_SHEET_END_CRYSTAL_X: u32 = 768u32
+pub const ENTITY_SHEET_END_CRYSTAL_Y: u32 = 640u32
+pub const ENTITY_SHEET_END_CRYSTAL_W: u32 = 128u32
+pub const ENTITY_SHEET_END_CRYSTAL_H: u32 = 64u32
+
+pub const ENTITY_SHEET_DRAGON_X: u32 = 768u32
+pub const ENTITY_SHEET_DRAGON_Y: u32 = 768u32
+pub const ENTITY_SHEET_DRAGON_W: u32 = 256u32
+pub const ENTITY_SHEET_DRAGON_H: u32 = 256u32
+
+pub const SPRITE_CRYSTAL_BEAM_X: u32 = 736u32
+pub const SPRITE_CRYSTAL_BEAM_Y: u32 = 704u32
+pub const SPRITE_CRYSTAL_BEAM_W: u32 = 16u32
+pub const SPRITE_CRYSTAL_BEAM_H: u32 = 256u32
+
+pub const SPRITE_RAIN_X: u32 = 896u32
+pub const SPRITE_RAIN_Y: u32 = 512u32
+pub const SPRITE_RAIN_W: u32 = 64u32
+pub const SPRITE_RAIN_H: u32 = 256u32
+
+pub const SPRITE_SNOW_X: u32 = 960u32
+pub const SPRITE_SNOW_Y: u32 = 512u32
+pub const SPRITE_SNOW_W: u32 = 64u32
+pub const SPRITE_SNOW_H: u32 = 256u32
+
+pub const SPRITE_BOSS_PURPLE_BG_X: u32 = 552u32
+pub const SPRITE_BOSS_PURPLE_BG_Y: u32 = 704u32
+pub const SPRITE_BOSS_PURPLE_FILL_X: u32 = 552u32
+pub const SPRITE_BOSS_PURPLE_FILL_Y: u32 = 712u32
+pub const SPRITE_BOSS_PINK_BG_X: u32 = 552u32
+pub const SPRITE_BOSS_PINK_BG_Y: u32 = 720u32
+pub const SPRITE_BOSS_PINK_FILL_X: u32 = 552u32
+pub const SPRITE_BOSS_PINK_FILL_Y: u32 = 728u32
+pub const SPRITE_BOSS_BAR_W: u32 = 182u32
+pub const SPRITE_BOSS_BAR_H: u32 = 5u32
 
 pub const SPRITE_GUI_INV_X: u32 = 0u32
 pub const SPRITE_GUI_INV_Y: u32 = 856u32
@@ -255,6 +292,9 @@ pub struct LoadedVanillaAssets {
     pub has_real_sun: bool
     pub has_real_clouds: bool
     pub has_real_end_sky: bool
+    pub has_real_dragon_assets: bool
+    pub has_real_weather_textures: bool
+    pub has_real_boss_bar: bool
     pub has_real_container_guis: bool
     pub entity_sheets_loaded: u64
     pub source_label: str
@@ -416,6 +456,30 @@ priv fn blit_sprite_exact(mut dst: [u8], dst_x: u32, dst_y: u32, max_w: u32, max
     }
 }
 
+/// Alpha-composites non-transparent pixels of `src` over `(dst_x, dst_y)` (e.g. `dragon_eyes.png` over `dragon.png`).
+priv fn blit_sprite_overlay_opaque(mut dst: [u8], dst_x: u32, dst_y: u32, max_w: u32, max_h: u32, src: image.Image) {
+    let cw = if src.w < max_w { src.w } else { max_w }
+    let ch = if src.h < max_h { src.h } else { max_h }
+    for y in 0u32..ch {
+        for x in 0u32..cw {
+            let si: u64 = (y.to_u64() * src.w.to_u64() + x.to_u64()) * 4u64
+            let a = src.pixels[si + 3u64]
+            if a > 128u8 {
+                set_rgba_at(
+                    mut dst,
+                    ATLAS_WIDTH,
+                    dst_x + x,
+                    dst_y + y,
+                    src.pixels[si],
+                    src.pixels[si + 1u64],
+                    src.pixels[si + 2u64],
+                    a,
+                )
+            }
+        }
+    }
+}
+
 priv fn blit_subrect_to_tile_1024(
     mut dst: [u8],
     tile_id: u32,
@@ -524,6 +588,9 @@ pub struct DynamicAtlasPacker {
     pub has_real_sun: bool
     pub has_real_clouds: bool
     pub has_real_end_sky: bool
+    pub has_real_dragon_assets: bool
+    pub has_real_weather_textures: bool
+    pub has_real_boss_bar: bool
     pub has_real_container_guis: bool
     pub clouds_bitmap: Vec<u8>
 }
@@ -747,6 +814,67 @@ pub fn DynamicAtlasPacker.new_from_jar(
         loaded += 1u64
     }
 
+    // Load official Mojang Ender Dragon (`dragon.png` + `dragon_eyes.png`), End Crystal (`end_crystal.png`),
+    // and End Crystal Healing Beam (`end_crystal_beam.png`) directly from `1.21.1/client.jar`.
+    let dragon_ok = true
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/enderdragon/dragon.png") is .Some(dr_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_DRAGON_X, ENTITY_SHEET_DRAGON_Y, ENTITY_SHEET_DRAGON_W, ENTITY_SHEET_DRAGON_H, dr_img)
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/enderdragon/dragon_eyes.png") is .Some(eyes_img) {
+            blit_sprite_overlay_opaque(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_DRAGON_X, ENTITY_SHEET_DRAGON_Y, ENTITY_SHEET_DRAGON_W, ENTITY_SHEET_DRAGON_H, eyes_img)
+            loaded += 1u64
+        }
+        loaded += 1u64
+        ent_loaded += 1u64
+    } else {
+        dragon_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/end_crystal/end_crystal.png") is .Some(ec_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_END_CRYSTAL_X, ENTITY_SHEET_END_CRYSTAL_Y, ENTITY_SHEET_END_CRYSTAL_W, ENTITY_SHEET_END_CRYSTAL_H, ec_img)
+        loaded += 1u64
+        ent_loaded += 1u64
+    } else {
+        dragon_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/end_crystal/end_crystal_beam.png") is .Some(bm_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_CRYSTAL_BEAM_X, SPRITE_CRYSTAL_BEAM_Y, SPRITE_CRYSTAL_BEAM_W, SPRITE_CRYSTAL_BEAM_H, bm_img)
+        loaded += 1u64
+    } else {
+        dragon_ok = false
+    }
+
+    // Load official Mojang weather curtain textures (`environment/rain.png`, `environment/snow.png`, `64x256` each).
+    let weather_ok = true
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/rain.png") is .Some(rn_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_RAIN_X, SPRITE_RAIN_Y, SPRITE_RAIN_W, SPRITE_RAIN_H, rn_img)
+        loaded += 1u64
+    } else {
+        weather_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/snow.png") is .Some(sn_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_SNOW_X, SPRITE_SNOW_Y, SPRITE_SNOW_W, SPRITE_SNOW_H, sn_img)
+        loaded += 1u64
+    } else {
+        weather_ok = false
+    }
+
+    // Load official Mojang BossEvent HUD sprites (`boss_bar/purple_*`, `boss_bar/pink_*`, `182x5`).
+    let boss_bar_ok = true
+    let boss_sprites: Vec<(str, u32, u32)> = [
+        ("assets/minecraft/textures/gui/sprites/boss_bar/purple_background.png", SPRITE_BOSS_PURPLE_BG_X, SPRITE_BOSS_PURPLE_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/purple_progress.png", SPRITE_BOSS_PURPLE_FILL_X, SPRITE_BOSS_PURPLE_FILL_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/pink_background.png", SPRITE_BOSS_PINK_BG_X, SPRITE_BOSS_PINK_BG_Y),
+        ("assets/minecraft/textures/gui/sprites/boss_bar/pink_progress.png", SPRITE_BOSS_PINK_FILL_X, SPRITE_BOSS_PINK_FILL_Y),
+    ]
+    for bi in 0u64..boss_sprites.len() {
+        let (bpath, bx, by) = boss_sprites[bi]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, bpath) is .Some(bimg) {
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), bx, by, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H, bimg)
+            loaded += 1u64
+        } else {
+            boss_bar_ok = false
+        }
+    }
+
     // Load official Mojang container GUI screens (`inventory.png`, `crafting_table.png`, `generic_54.png`).
     let container_guis_ok = true
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/container/inventory.png") is .Some(inv_img) {
@@ -782,6 +910,9 @@ pub fn DynamicAtlasPacker.new_from_jar(
         has_real_sun: sun_ok,
         has_real_clouds: clouds_ok,
         has_real_end_sky: end_sky_ok,
+        has_real_dragon_assets: dragon_ok,
+        has_real_weather_textures: weather_ok,
+        has_real_boss_bar: boss_bar_ok,
         has_real_container_guis: container_guis_ok,
         clouds_bitmap,
     }
@@ -1029,6 +1160,9 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     let has_sun = packer.has_real_sun
     let has_clouds = packer.has_real_clouds
     let has_end_sky = packer.has_real_end_sky
+    let has_dragon = packer.has_real_dragon_assets
+    let has_weather = packer.has_real_weather_textures
+    let has_boss_bar = packer.has_real_boss_bar
     let has_container_guis = packer.has_real_container_guis
     let tiles_loaded = packer.jar_tiles_loaded
     let ent_loaded = packer.entity_sheets_loaded
@@ -1046,6 +1180,9 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
         has_real_sun: has_sun,
         has_real_clouds: has_clouds,
         has_real_end_sky: has_end_sky,
+        has_real_dragon_assets: has_dragon,
+        has_real_weather_textures: has_weather,
+        has_real_boss_bar: has_boss_bar,
         has_real_container_guis: has_container_guis,
         entity_sheets_loaded: ent_loaded,
         source_label: source_label.clone(),

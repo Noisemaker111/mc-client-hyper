@@ -10,6 +10,8 @@ namespace voxel_client
 pub const ENTITY_TYPE_CHICKEN: i32 = 19
 pub const ENTITY_TYPE_COW: i32 = 22
 pub const ENTITY_TYPE_CREEPER: i32 = 23
+pub const ENTITY_TYPE_END_CRYSTAL: i32 = 30
+pub const ENTITY_TYPE_ENDER_DRAGON: i32 = 31
 pub const ENTITY_TYPE_HORSE: i32 = 53
 pub const ENTITY_TYPE_IRON_GOLEM: i32 = 57
 pub const ENTITY_TYPE_ITEM: i32 = 58
@@ -67,6 +69,8 @@ pub fn entity_id_str_to_type(raw_id: str) -> Option<i32> {
     }
     if id == "chicken" { return .Some(ENTITY_TYPE_CHICKEN) }
     if id == "cow" || id == "mooshroom" { return .Some(ENTITY_TYPE_COW) }
+    if id == "end_crystal" { return .Some(ENTITY_TYPE_END_CRYSTAL) }
+    if id == "ender_dragon" { return .Some(ENTITY_TYPE_ENDER_DRAGON) }
     if id == "horse" || id == "donkey" || id == "mule" { return .Some(ENTITY_TYPE_HORSE) }
     if id == "iron_golem" { return .Some(ENTITY_TYPE_IRON_GOLEM) }
     if id == "item" { return .Some(ENTITY_TYPE_ITEM) }
@@ -80,10 +84,12 @@ pub fn entity_id_str_to_type(raw_id: str) -> Option<i32> {
     .None
 }
 
-/// Returns `true` if `entity_type` has an authentic Mojang UV-box mob, player, or 3D dropped item model.
+/// Returns `true` if `entity_type` has an authentic Mojang UV-box mob, boss, crystal, player, or 3D dropped item model.
 pub fn is_supported_mob_type(entity_type: i32) -> bool {
     entity_type == ENTITY_TYPE_CHICKEN
         || entity_type == ENTITY_TYPE_COW
+        || entity_type == ENTITY_TYPE_END_CRYSTAL
+        || entity_type == ENTITY_TYPE_ENDER_DRAGON
         || entity_type == ENTITY_TYPE_HORSE
         || entity_type == ENTITY_TYPE_IRON_GOLEM
         || entity_type == ENTITY_TYPE_ITEM
@@ -484,8 +490,380 @@ priv fn emit_dropped_item_entity(
     6u64
 }
 
-/// Builds the combined GPU mesh for all tracked Vanilla mobs, villagers, iron golems, remote
-/// players, and rotating 3D dropped item entities using authentic Mojang UV boxes and lighting!
+/// Transforms a cuboid corner `(lx, ly, lz)` (in blocks, relative to pivot) by local roll (Z),
+/// pitch (X), and yaw (Y) around pivot, then entity root yaw around Y.
+priv fn transform_articulated_vertex(
+    ex: f32, ey: f32, ez: f32,
+    piv_x: f32, piv_y: f32, piv_z: f32,
+    lx: f32, ly: f32, lz: f32,
+    pitch_rad: f32,
+    yaw_rad: f32,
+    roll_rad: f32,
+    body_yaw_deg: f32,
+) -> (f32, f32, f32) {
+    // 1. Roll around local Z (dragon wing flap!)
+    let sr = std.f32.sin(roll_rad)
+    let cr = std.f32.cos(roll_rad)
+    let x1 = lx * cr - ly * sr
+    let y1 = lx * sr + ly * cr
+    let z1 = lz
+
+    // 2. Pitch around local X
+    let sp = std.f32.sin(pitch_rad)
+    let cp = std.f32.cos(pitch_rad)
+    let x2 = x1
+    let y2 = y1 * cp - z1 * sp
+    let z2 = y1 * sp + z1 * cp
+
+    // 3. Local yaw around Y + pivot offset
+    let sy = std.f32.sin(yaw_rad)
+    let cy = std.f32.cos(yaw_rad)
+    let px = x2 * cy - z2 * sy + piv_x
+    let py = y2 + piv_y
+    let pz = x2 * sy + z2 * cy + piv_z
+
+    // 4. Entity root body yaw around Y (Minecraft convention: 0 = +Z)
+    let br = body_yaw_deg * 0.0174532925f32
+    let sbr = std.f32.sin(br)
+    let cbr = std.f32.cos(br)
+    (ex + px * cbr - pz * sbr, ey + py, ez + px * sbr + pz * cbr)
+}
+
+/// Emits one UV-unwrapped cuboid with independent local `(pitch, yaw, roll)` and explicit UV scale
+/// (`uv_scale = 1.0` for standard 1:1 Mojang sheets like `dragon.png`, `2.0` for 2x `end_crystal.png`).
+priv fn push_articulated_uv_box(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    ex: f32, ey: f32, ez: f32,
+    body_yaw: f32,
+    piv_x_px: f32, piv_y_px: f32, piv_z_px: f32,
+    off_x_px: f32, off_y_px: f32, off_z_px: f32,
+    dx_px: f32, dy_px: f32, dz_px: f32,
+    pitch_rad: f32, yaw_rad: f32, roll_rad: f32,
+    sheet_x: u32, sheet_y: u32,
+    tex_u: f32, tex_v: f32,
+    uv_scale: f32,
+    sky8: u8, blk8: u8,
+) {
+    let s: f32 = 1.0f32 / 16.0f32
+    let px = piv_x_px * s; let py = piv_y_px * s; let pz = piv_z_px * s
+    let x0 = off_x_px * s; let y0 = off_y_px * s; let z0 = off_z_px * s
+    let x1 = (off_x_px + dx_px) * s; let y1 = (off_y_px + dy_px) * s; let z1 = (off_z_px + dz_px) * s
+
+    let p000 = transform_articulated_vertex(ex, ey, ez, px, py, pz, x0, y0, z0, pitch_rad, yaw_rad, roll_rad, body_yaw)
+    let p001 = transform_articulated_vertex(ex, ey, ez, px, py, pz, x0, y0, z1, pitch_rad, yaw_rad, roll_rad, body_yaw)
+    let p010 = transform_articulated_vertex(ex, ey, ez, px, py, pz, x0, y1, z0, pitch_rad, yaw_rad, roll_rad, body_yaw)
+    let p011 = transform_articulated_vertex(ex, ey, ez, px, py, pz, x0, y1, z1, pitch_rad, yaw_rad, roll_rad, body_yaw)
+    let p100 = transform_articulated_vertex(ex, ey, ez, px, py, pz, x1, y0, z0, pitch_rad, yaw_rad, roll_rad, body_yaw)
+    let p101 = transform_articulated_vertex(ex, ey, ez, px, py, pz, x1, y0, z1, pitch_rad, yaw_rad, roll_rad, body_yaw)
+    let p110 = transform_articulated_vertex(ex, ey, ez, px, py, pz, x1, y1, z0, pitch_rad, yaw_rad, roll_rad, body_yaw)
+    let p111 = transform_articulated_vertex(ex, ey, ez, px, py, pz, x1, y1, z1, pitch_rad, yaw_rad, roll_rad, body_yaw)
+
+    let u = tex_u; let v = tex_v
+    let dw = dx_px * uv_scale; let dh = dy_px * uv_scale; let dd = dz_px * uv_scale
+
+    push_mob_quad(mut verts, mut inds, p010, p011, p111, p110, sheet_x, sheet_y, u + dd, v, u + dd + dw, v + dd, 1.00f32, sky8, blk8)
+    push_mob_quad(mut verts, mut inds, p001, p000, p100, p101, sheet_x, sheet_y, u + dd + dw, v, u + dd + dw * 2.0f32, v + dd, 0.62f32, sky8, blk8)
+    push_mob_quad(mut verts, mut inds, p011, p001, p101, p111, sheet_x, sheet_y, u + dd, v + dd, u + dd + dw, v + dd + dh, 0.96f32, sky8, blk8)
+    push_mob_quad(mut verts, mut inds, p110, p100, p000, p010, sheet_x, sheet_y, u + dd * 2.0f32 + dw, v + dd, u + dd * 2.0f32 + dw * 2.0f32, v + dd + dh, 0.80f32, sky8, blk8)
+    push_mob_quad(mut verts, mut inds, p111, p101, p100, p110, sheet_x, sheet_y, u + dd + dw, v + dd, u + dd * 2.0f32 + dw, v + dd + dh, 0.88f32, sky8, blk8)
+    push_mob_quad(mut verts, mut inds, p010, p000, p001, p011, sheet_x, sheet_y, u, v + dd, u + dd, v + dd + dh, 0.78f32, sky8, blk8)
+}
+
+/// Emits an articulated 3D Vanilla 1.21.1 Ender Dragon (`entity/enderdragon/dragon.png`, 256x256):
+/// torso + dorsal scales, 5-segment curving neck, detailed head + snout + hinged lower jaw +
+/// nostrils + horns + glowing purple eyes, wide flapping 2-joint wings (inner & outer bones +
+/// scalloped bat membranes), 12-segment swaying tail, and 4 articulated clawed legs!
+priv fn emit_ender_dragon_entity(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    ent: RemoteEntity,
+    anim_time_sec: f32,
+    sky8: u8,
+    blk8: u8,
+) -> u64 {
+    let ex = ent.x.to_f32()
+    let ey = ent.y.to_f32()
+    let ez = ent.z.to_f32()
+    let yaw = ent.yaw_deg
+    let sx = ENTITY_SHEET_DRAGON_X
+    let sy = ENTITY_SHEET_DRAGON_Y
+    let s: f32 = 1.0f32 / 16.0f32
+    // Keep authentic obsidian-black & cool slate-gray scales in The End (no warm orange torch tint!)
+    let d_sky: u8 = if sky8 < 220u8 { 220u8 } else { sky8 }
+    let d_blk: u8 = blk8
+    let flap_phase = anim_time_sec * 4.2f32 - 1.55f32
+    let inner_flap = 0.16f32 + std.f32.sin(flap_phase) * 0.36f32
+    let outer_flap = inner_flap - 0.14f32 + std.f32.sin(flap_phase - 0.75f32) * 0.24f32
+    let quads: u64 = 0u64
+
+    // 1. Torso body (`24x24x64` at `(0, 0)`) centered at `y = +20px` + 3 dorsal spine scales (`2x4x12` at `(220, 53)`)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, 0.0f32, 20.0f32, 0.0f32, -12.0f32, -12.0f32, -32.0f32, 24.0f32, 24.0f32, 64.0f32, 0.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, 0.0f32, 20.0f32, 0.0f32, -1.0f32, 12.0f32,  14.0f32, 2.0f32, 4.0f32, 12.0f32, 0.0f32, 0.0f32, 0.0f32, sx, sy, 220.0f32, 53.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, 0.0f32, 20.0f32, 0.0f32, -1.0f32, 12.0f32,  -6.0f32, 2.0f32, 4.0f32, 12.0f32, 0.0f32, 0.0f32, 0.0f32, sx, sy, 220.0f32, 53.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, 0.0f32, 20.0f32, 0.0f32, -1.0f32, 12.0f32, -26.0f32, 2.0f32, 4.0f32, 12.0f32, 0.0f32, 0.0f32, 0.0f32, sx, sy, 220.0f32, 53.0f32, 1.0f32, d_sky, d_blk)
+    quads += 24u64
+
+    // 2. 5-segment curving articulated neck extending forward along `+Z` from `z = +32px` to `z = +78px`
+    let nz: f32 = 34.0f32
+    let ny: f32 = 22.0f32
+    let nx: f32 = 0.0f32
+    for ni in 0i32..5i32 {
+        let t = ni.to_f32()
+        let seg_yaw = std.f32.sin(anim_time_sec * 2.2f32 + t * 0.45f32) * 0.07f32
+        let seg_pitch = -0.06f32 + t * 0.025f32
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, nx, ny, nz, -5.0f32, -5.0f32, -5.0f32, 10.0f32, 10.0f32, 10.0f32, seg_pitch, seg_yaw, 0.0f32, sx, sy, 192.0f32, 104.0f32, 1.0f32, d_sky, d_blk)
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, nx, ny, nz, -1.0f32, 5.0f32, -3.0f32, 2.0f32, 4.0f32, 6.0f32, seg_pitch, seg_yaw, 0.0f32, sx, sy, 48.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+        nz += 9.2f32
+        ny += 0.9f32
+        nx += std.f32.sin(seg_yaw) * 4.0f32
+        quads += 12u64
+    }
+
+    // 3. Iconic Ender Dragon Head (`16x16x16`), Upper Snout (`12x5x16`), Hinged Jaw (`12x4x16`), 2 Nostrils, 2 Horns
+    let hx = nx; let hy = ny + 1.0f32; let hz = nz + 5.0f32
+    let head_pitch = 0.08f32
+    let jaw_open = 0.24f32 + 0.08f32 * std.f32.sin(anim_time_sec * 3.0f32)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hx, hy, hz, -8.0f32, -8.0f32, -8.0f32, 16.0f32, 16.0f32, 16.0f32, head_pitch, 0.0f32, 0.0f32, sx, sy, 112.0f32, 30.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hx, hy, hz, -6.0f32, -3.0f32,  8.0f32, 12.0f32, 5.0f32, 16.0f32, head_pitch, 0.0f32, 0.0f32, sx, sy, 176.0f32, 44.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hx, hy - 3.5f32, hz + 8.0f32, -6.0f32, -4.0f32, 0.0f32, 12.0f32, 4.0f32, 16.0f32, head_pitch + jaw_open, 0.0f32, 0.0f32, sx, sy, 176.0f32, 65.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hx, hy, hz, -5.0f32,  2.0f32, 18.0f32, 2.0f32, 2.0f32, 4.0f32, head_pitch, 0.0f32, 0.0f32, sx, sy, 112.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hx, hy, hz,  3.0f32,  2.0f32, 18.0f32, 2.0f32, 2.0f32, 4.0f32, head_pitch, 0.0f32, 0.0f32, sx, sy, 112.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hx, hy, hz, -5.0f32,  8.0f32, -4.0f32, 2.0f32, 4.0f32, 6.0f32, head_pitch, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hx, hy, hz,  3.0f32,  8.0f32, -4.0f32, 2.0f32, 4.0f32, 6.0f32, head_pitch, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+    quads += 42u64
+
+    // 4. Left & Right Flapping 2-Joint Wings (`side = +1` right `+X`, `side = -1` left `-X`)
+    // Inner bone `56x8x8` + scalloped membrane `(0, 88, 56x56)`, outer bone `56x4x4` + wingtip membrane `(0, 144, 56x56)`.
+    let sides: [f32; 2] = [1.0f32, -1.0f32]
+    for si in 0u64..2u64 {
+        let side = sides[si]
+        let sh_x = side * 12.0f32
+        let sh_y = 26.0f32
+        let sh_z = 22.0f32
+        let r_in = side * inner_flap
+        let r_out = side * outer_flap
+
+        // Inner wing bone (`56x8x8`)
+        let in_ox = if side > 0.0f32 { 0.0f32 } else { -56.0f32 }
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, sh_x, sh_y, sh_z, in_ox, -4.0f32, -4.0f32, 56.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, r_in, sx, sy, 112.0f32, 88.0f32, 1.0f32, d_sky, d_blk)
+        quads += 6u64
+
+        // Inner wing membrane quad (`(0, 88, 56x56)`): shoulder = `u=56`, elbow = `u=0`; leading bone = `v=144`, trailing = `v=88`
+        let ix0 = 0.0f32
+        let ix1 = side * 56.0f32 * s
+        let iz_lead = 0.0f32
+        let iz_trail = -56.0f32 * s
+        let w0 = transform_articulated_vertex(ex, ey, ez, sh_x * s, sh_y * s, sh_z * s, ix0, 0.0f32, iz_lead, 0.0f32, 0.0f32, r_in, yaw)
+        let w1 = transform_articulated_vertex(ex, ey, ez, sh_x * s, sh_y * s, sh_z * s, ix0, 0.0f32, iz_trail, 0.0f32, 0.0f32, r_in, yaw)
+        let w2 = transform_articulated_vertex(ex, ey, ez, sh_x * s, sh_y * s, sh_z * s, ix1, 0.0f32, iz_trail, 0.0f32, 0.0f32, r_in, yaw)
+        let w3 = transform_articulated_vertex(ex, ey, ez, sh_x * s, sh_y * s, sh_z * s, ix1, 0.0f32, iz_lead, 0.0f32, 0.0f32, r_in, yaw)
+        push_mob_quad(mut verts, mut inds, w0, w1, w2, w3, sx, sy, 56.0f32, 144.0f32, 0.0f32, 88.0f32, 0.94f32, d_sky, d_blk)
+        quads += 1u64
+
+        // Exact rotated elbow joint position in model pixels so outer wing joins seamlessly with ZERO gap!
+        let el_x = sh_x + side * 56.0f32 * std.f32.cos(inner_flap)
+        let el_y = sh_y + 56.0f32 * std.f32.sin(inner_flap)
+        let el_z = sh_z
+
+        // Outer wingtip bone (`56x4x4`)
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, el_x, el_y, el_z, in_ox, -2.0f32, -2.0f32, 56.0f32, 4.0f32, 4.0f32, 0.0f32, 0.0f32, r_out, sx, sy, 112.0f32, 136.0f32, 1.0f32, d_sky, d_blk)
+        quads += 6u64
+
+        // Outer wingtip membrane quad (`(0, 144, 56x56)`): elbow = `u=56`, wingtip = `u=0`; leading = `v=200`, trailing = `v=144`
+        let o0 = transform_articulated_vertex(ex, ey, ez, el_x * s, el_y * s, el_z * s, ix0, 0.0f32, iz_lead, 0.0f32, 0.0f32, r_out, yaw)
+        let o1 = transform_articulated_vertex(ex, ey, ez, el_x * s, el_y * s, el_z * s, ix0, 0.0f32, iz_trail, 0.0f32, 0.0f32, r_out, yaw)
+        let o2 = transform_articulated_vertex(ex, ey, ez, el_x * s, el_y * s, el_z * s, ix1, 0.0f32, iz_trail, 0.0f32, 0.0f32, r_out, yaw)
+        let o3 = transform_articulated_vertex(ex, ey, ez, el_x * s, el_y * s, el_z * s, ix1, 0.0f32, iz_lead, 0.0f32, 0.0f32, r_out, yaw)
+        push_mob_quad(mut verts, mut inds, o0, o1, o2, o3, sx, sy, 56.0f32, 200.0f32, 0.0f32, 144.0f32, 0.90f32, d_sky, d_blk)
+        quads += 1u64
+    }
+
+    // 5. 12-segment swaying tail extending backward along `-Z` from `z = -34px` to `z = -148px`
+    let tz: f32 = -36.0f32
+    let ty: f32 = 20.0f32
+    let tx: f32 = 0.0f32
+    for ti in 0i32..12i32 {
+        let tf = ti.to_f32()
+        let t_yaw = std.f32.sin(anim_time_sec * 2.4f32 - tf * 0.35f32) * 0.10f32
+        let t_pitch = 0.03f32 + std.f32.sin(anim_time_sec * 2.0f32 - tf * 0.30f32) * 0.04f32
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, tx, ty, tz, -5.0f32, -5.0f32, -5.0f32, 10.0f32, 10.0f32, 10.0f32, t_pitch, t_yaw, 0.0f32, sx, sy, 192.0f32, 104.0f32, 1.0f32, d_sky, d_blk)
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, tx, ty, tz, -1.0f32, 5.0f32, -3.0f32, 2.0f32, 4.0f32, 6.0f32, t_pitch, t_yaw, 0.0f32, sx, sy, 48.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+        tz -= 9.5f32
+        ty -= 0.45f32
+        tx += std.f32.sin(t_yaw) * 4.5f32
+        quads += 12u64
+    }
+
+    // 6. 4 Articulated Legs tucked sleekly in flight (2 front legs + 2 hind legs)
+    for si in 0u64..2u64 {
+        let side = sides[si]
+        // Front leg + shin + foot
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, side * 12.0f32, 12.0f32, 20.0f32, -4.0f32, -20.0f32, -4.0f32, 8.0f32, 24.0f32, 8.0f32, 0.95f32, 0.0f32, 0.0f32, sx, sy, 112.0f32, 104.0f32, 1.0f32, d_sky, d_blk)
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, side * 12.0f32,  1.0f32,  4.0f32, -3.0f32, -20.0f32, -3.0f32, 6.0f32, 24.0f32, 6.0f32, 1.35f32, 0.0f32, 0.0f32, sx, sy, 226.0f32, 138.0f32, 1.0f32, d_sky, d_blk)
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, side * 12.0f32, -3.0f32, -14.0f32, -4.0f32, -2.0f32, -12.0f32, 8.0f32, 4.0f32, 16.0f32, 0.55f32, 0.0f32, 0.0f32, sx, sy, 144.0f32, 104.0f32, 1.0f32, d_sky, d_blk)
+        // Rear leg + shin + foot
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, side * 16.0f32, 14.0f32, -18.0f32, -8.0f32, -28.0f32, -8.0f32, 16.0f32, 32.0f32, 16.0f32, 1.05f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, yaw, side * 16.0f32,  0.0f32, -40.0f32, -6.0f32, -28.0f32, -6.0f32, 12.0f32, 32.0f32, 12.0f32, 1.45f32, 0.0f32, 0.0f32, sx, sy, 196.0f32, 0.0f32, 1.0f32, d_sky, d_blk)
+        quads += 30u64
+    }
+
+    quads
+}
+
+/// Emits a rotating, bobbing Vanilla 1.21.1 End Crystal (`entity/end_crystal/end_crystal.png`, 128x64):
+/// bedrock base (`show_bottom`), dual nested rotating tilted cyan-white glass cages, and a
+/// full-bright glowing magenta core cube!
+priv fn emit_end_crystal_entity(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    ent: RemoteEntity,
+    anim_time_sec: f32,
+    sky8: u8,
+) -> u64 {
+    let ex = ent.x.to_f32()
+    let ey = ent.y.to_f32()
+    let ez = ent.z.to_f32()
+    let sx = ENTITY_SHEET_END_CRYSTAL_X
+    let sy = ENTITY_SHEET_END_CRYSTAL_Y
+    let phase = ent.entity_id.to_f32() * 0.91f32
+    let bob_px = 24.0f32 + 3.0f32 * std.f32.sin(anim_time_sec * 3.0f32 + phase)
+    let spin = anim_time_sec * 1.4f32 + phase
+    let quads: u64 = 0u64
+
+    // 1. Bedrock pedestal base (`12x4x12` model px -> `24x8x24` texels at `(0, 32)` in 128x64)
+    if ent.show_bottom() {
+        push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -6.0f32, 0.0f32, -6.0f32, 12.0f32, 4.0f32, 12.0f32, 0.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 32.0f32, 2.0f32, sky8, 120u8)
+        quads += 6u64
+    }
+
+    // 2. Outer rotating glass frame (`15x15x15` px -> scaled to 16x16x16 UV box at `(0, 0)`)
+    let tilt: f32 = 0.785398f32 // 45 deg authentic Mojang diamond tilt
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, 0.0f32, 0.0f32, bob_px, 0.0f32, -7.5f32, -7.5f32, -7.5f32, 15.0f32, 15.0f32, 15.0f32, tilt, spin, tilt * 0.7f32, sx, sy, 0.0f32, 0.0f32, 16.0f32 / 15.0f32, 255u8, 255u8)
+    // 3. Inner counter-rotating glass frame (`12x12x12` px)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, 0.0f32, 0.0f32, bob_px, 0.0f32, -6.0f32, -6.0f32, -6.0f32, 12.0f32, 12.0f32, 12.0f32, -tilt, -spin * 1.6f32, tilt, sx, sy, 0.0f32, 0.0f32, 16.0f32 / 12.0f32, 255u8, 255u8)
+    // 4. Glowing full-bright magenta-pink core cube (`9x9x9` px -> `16x16x16` texels at `(64, 0)`)
+    push_articulated_uv_box(mut verts, mut inds, ex, ey, ez, 0.0f32, 0.0f32, bob_px, 0.0f32, -4.5f32, -4.5f32, -4.5f32, 9.0f32, 9.0f32, 9.0f32, tilt * 0.6f32, spin * 2.3f32, -tilt * 0.6f32, sx, sy, 64.0f32, 0.0f32, 16.0f32 / 9.0f32, 255u8, 255u8)
+    quads += 18u64
+    quads
+}
+
+priv fn push_crystal_beam_quad(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+    u0_px: f32, v0_px: f32, u1_px: f32, v1_px: f32,
+) {
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = (SPRITE_CRYSTAL_BEAM_X.to_f32() + u0_px) / aw
+    let v0 = (SPRITE_CRYSTAL_BEAM_Y.to_f32() + v0_px) / ah
+    let u1 = (SPRITE_CRYSTAL_BEAM_X.to_f32() + u1_px) / aw
+    let v1 = (SPRITE_CRYSTAL_BEAM_Y.to_f32() + v1_px) / ah
+    let col = pack_vertex_color(255u8, 225u8, 255u8, 1.0f32)
+    // Full-bright (`sky=255, blk=255`), raw atlas UV, `NO_SHADOW` (`128u32` -> wait: `pack_vertex_meta_uv` uses bits 5..6 for uv_mode, bit 7 = no_shadow is added via `| 128u32`? Let's set normal_dir=6 cross + raw_atlas!)
+    let meta = pack_vertex_meta_uv(6u32, PASS_TRANSLUCENT, UV_MODE_RAW_ATLAS, 255u8, 255u8) | 128u32
+    let base: u32 = verts.len().to_u32()
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: u0, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: u0, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    // Emit both front & back windings so the translucent healing beam is visible from every angle!
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 1u32)
+    inds.push(base); inds.push(base + 3u32); inds.push(base + 2u32)
+}
+
+/// Builds the translucent animated End Crystal healing beam mesh (`entity/end_crystal/end_crystal_beam.png`,
+/// `16x256`) connecting every healing End Crystal to the Ender Dragon (or its `SetEntityData` beam target).
+pub fn build_crystal_beams_mesh(world: VoxelWorld, anim_time_sec: f32) -> ChunkMesh {
+    let keys = world.entities.keys_view()
+    let vertices: Vec<Vertex> = Vec.with_capacity(256u64)
+    let indices: Vec<u32> = Vec.with_capacity(768u64)
+    let quads: u64 = 0u64
+
+    // Locate live Ender Dragon position (if present) for smooth sub-block beam attachment.
+    let has_dragon = false
+    let drag_x: f32 = 0.0f32
+    let drag_y: f32 = 0.0f32
+    let drag_z: f32 = 0.0f32
+    for i in 0u64..keys.len() {
+        if world.entities.lookup(keys[i]) is .Some(e) {
+            if e.entity_type == ENTITY_TYPE_ENDER_DRAGON {
+                has_dragon = true
+                drag_x = e.x.to_f32()
+                drag_y = e.y.to_f32() + 1.2f32
+                drag_z = e.z.to_f32()
+                break
+            }
+        }
+    }
+
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_END_CRYSTAL || !ent.beam_active() { continue }
+
+        let ax = ent.x.to_f32()
+        let ay = ent.y.to_f32() + 1.65f32
+        let az = ent.z.to_f32()
+        let bx = ent.beam_tx.to_i32().to_f32() + 0.5f32
+        let by = ent.beam_ty.to_i32().to_f32() + 0.5f32
+        let bz = ent.beam_tz.to_i32().to_f32() + 0.5f32
+        if has_dragon {
+            let ddx = bx - drag_x; let ddy = by - drag_y; let ddz = bz - drag_z
+            if ddx * ddx + ddy * ddy + ddz * ddz < 100.0f32 {
+                bx = drag_x; by = drag_y; bz = drag_z
+            }
+        }
+
+        let dir = math.Vec3.new(bx - ax, by - ay, bz - az)
+        let len = dir.length()
+        if len < 0.25f32 { continue }
+        let dn = dir.scale(1.0f32 / len)
+        let up_ref = if dn.y.abs() < 0.92f32 { math.Vec3.Y } else { math.Vec3.X }
+        let right = dn.cross(up_ref).normalize_or_zero()
+        let up = right.cross(dn).normalize_or_zero()
+
+        // Segment beam every 5.0 blocks so each segment cleanly maps the 16x256 texture without bleeding outside atlas sub-rect.
+        let segs_i = (len / 5.0f32).to_i64() + 1i64
+        let segs: u64 = if segs_i < 1i64 { 1u64 } else if segs_i > 24i64 { 24u64 } else { segs_i.to_u64() }
+        let rad: f32 = 0.42f32
+        let spin_off = anim_time_sec * 1.2f32
+
+        for si in 0u64..segs {
+            let t0 = si.to_f32() / segs.to_f32()
+            let t1 = (si + 1u64).to_f32() / segs.to_f32()
+            let c0 = math.Vec3.new(ax + dir.x * t0, ay + dir.y * t0, az + dir.z * t0)
+            let c1 = math.Vec3.new(ax + dir.x * t1, ay + dir.y * t1, az + dir.z * t1)
+            for k in 0u64..6u64 {
+                let a0 = spin_off + k.to_f32() * 1.0471975f32
+                let a1 = spin_off + (k + 1u64).to_f32() * 1.0471975f32
+                let r0 = right.scale(std.f32.cos(a0) * rad).add(up.scale(std.f32.sin(a0) * rad))
+                let r1 = right.scale(std.f32.cos(a1) * rad).add(up.scale(std.f32.sin(a1) * rad))
+                let p0 = (c0.x + r0.x, c0.y + r0.y, c0.z + r0.z)
+                let p1 = (c1.x + r0.x, c1.y + r0.y, c1.z + r0.z)
+                let p2 = (c1.x + r1.x, c1.y + r1.y, c1.z + r1.z)
+                let p3 = (c0.x + r1.x, c0.y + r1.y, c0.z + r1.z)
+                push_crystal_beam_quad(mut vertices, mut indices, p0, p1, p2, p3, 0.5f32, 0.5f32, 15.5f32, 255.5f32)
+                quads += 2u64
+            }
+        }
+    }
+
+    ChunkMesh {
+        vertices,
+        indices,
+        raw_exposed_faces: quads,
+        greedy_quads: quads,
+    }
+}
+
+/// Builds the combined GPU mesh for all tracked Vanilla mobs, villagers, iron golems, Ender Dragon,
+/// End Crystals, remote players, and rotating 3D dropped item entities using authentic Mojang UV boxes!
 pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> ChunkMesh {
     let keys = world.entities.keys_view()
     let count = keys.len()
@@ -504,6 +882,10 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
         let blk8 = vanilla_light_to_u8(bl.to_f32())
         if ent.entity_type == ENTITY_TYPE_ITEM {
             quads += emit_dropped_item_entity(mut vertices, mut indices, ent, reg, anim_time_sec, sky8, blk8)
+        } else if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON {
+            quads += emit_ender_dragon_entity(mut vertices, mut indices, ent, anim_time_sec, sky8, blk8)
+        } else if ent.entity_type == ENTITY_TYPE_END_CRYSTAL {
+            quads += emit_end_crystal_entity(mut vertices, mut indices, ent, anim_time_sec, sky8)
         } else {
             quads += emit_vanilla_entity(mut vertices, mut indices, ent, sky8, blk8)
         }

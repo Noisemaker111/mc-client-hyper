@@ -236,8 +236,12 @@ priv struct HeadlessConfig {
     armor_override: i32
     air_override: i32
     dim_override_str: str
+    weather_override_str: str
+    join_cmd: str
+    post_join_cmd: str
     wait_respawn: bool
     open_ui_str: str
+    verify_container_sync: bool
     show_f3: bool
     demo_edit: bool
     out_path: str
@@ -270,8 +274,12 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let armor_override = cfg.armor_override
     let air_override = cfg.air_override
     let dim_override_str = cfg.dim_override_str
+    let weather_override_str = cfg.weather_override_str
+    let join_cmd = cfg.join_cmd
+    let post_join_cmd = cfg.post_join_cmd
     let wait_respawn = cfg.wait_respawn
     let open_ui_str = cfg.open_ui_str
+    let verify_container_sync = cfg.verify_container_sync
     let show_f3 = cfg.show_f3
     let demo_edit = cfg.demo_edit
     let out_path = cfg.out_path
@@ -341,10 +349,15 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let ready_since_ns: u64 = 0u64
     let settle_ns: u64 = settle_ms * 1_000_000u64
     let alive = true
+    let join_cmd_sent = false
 
     loop {
         let now = std.sys.Clock.now()
         if now >= deadline_ns { break }
+        if !join_cmd.is_empty() && !join_cmd_sent && conn.phase == ClientPhase.Play && conn.got_pos {
+            join_cmd_sent = true
+            let _ = conn.send_chat_command(join_cmd)
+        }
         let respawn_ok = !wait_respawn || conn.respawn_count > 0u64
         let is_ready = conn.phase == ClientPhase.Play
             && respawn_ok
@@ -366,6 +379,81 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         write_line("error: live join to $host:$port incomplete (chunks=${conn.chunks_received}/${min_chunks}, got_pos=${conn.got_pos}, respawns=${conn.respawn_count})")
         conn.close()
         return 11u8
+    }
+
+    // Optional live post-join/post-respawn server command (e.g. `/weather rain`, `/tp 0 66 48`) pumped cleanly before capture.
+    if !post_join_cmd.is_empty() && alive {
+        let _ = conn.send_chat_command(post_join_cmd)
+        let cmd_end = std.sys.Clock.now() + 900_000_000u64
+        while std.sys.Clock.now() < cmd_end {
+            if !conn.poll_step(mut world, 15_000_000u64) { break }
+        }
+    }
+
+    // Optional live Protocol 767 ContainerClick (0x0E) + ContainerClose (0x0F) + SetContainerSlot/Content round-trip verification!
+    let container_sync_verified = false
+    let container_sync_summary: str = "skipped"
+    if verify_container_sync && alive {
+        // 1. Ensure player has 4 oak logs via `/give oak_log 4` and wait for SetContainerSlot/Content sync
+        let _ = conn.send_chat_command("give oak_log 4")
+        let t_g = std.sys.Clock.now() + 300_000_000u64
+        while std.sys.Clock.now() < t_g {
+            if !conn.poll_step(mut world, 15_000_000u64) { break }
+        }
+        // Locate oak_log (item_id = 132) in player hotbar slots 36..44
+        let log_slot: i16 = -1i16
+        for hs in 36u64..45u64 {
+            if hs < conn.container.player_slots.len() && conn.container.player_slots[hs].item_id == 132 && conn.container.player_slots[hs].count > 0 {
+                log_slot = hs.to_i16()
+                break
+            }
+        }
+        if log_slot >= 36i16 {
+            let before_slots = conn.container.slot_packets_received
+            let before_content = conn.container.content_packets_received
+            // Pick up oak_log stack from hotbar -> carried cursor
+            let _ = conn.send_container_click(0u8, conn.container.state_id, log_slot, 0u8, 0)
+            let t1 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < t1 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let picked_id = conn.container.carried.item_id
+            // Place 1 oak_log (right-click button=1) into 2x2 craft slot 1
+            let _ = conn.send_container_click(0u8, conn.container.state_id, 1i16, 1u8, 0)
+            let t2 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < t2 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            // Return remaining carried logs back to original hotbar slot
+            let _ = conn.send_container_click(0u8, conn.container.state_id, log_slot, 0u8, 0)
+            let t3 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < t3 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            // Shift-click craft output slot 0 (`4x oak_planks`, item_id = 36) into inventory!
+            let _ = conn.send_container_click(0u8, conn.container.state_id, 0i16, 0u8, 1)
+            let t4 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < t4 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            // Close container cleanly via C2S ContainerClose (0x0F)
+            let _ = conn.send_container_close(0u8)
+            let t5 = std.sys.Clock.now() + 120_000_000u64
+            while std.sys.Clock.now() < t5 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let planks_found: i32 = 0
+            for ps in 9u64..45u64 {
+                if ps < conn.container.player_slots.len() && conn.container.player_slots[ps].item_id == 36 {
+                    planks_found += conn.container.player_slots[ps].count
+                }
+            }
+            let delta_pkts = (conn.container.slot_packets_received - before_slots) + (conn.container.content_packets_received - before_content)
+            container_sync_verified = picked_id == 132 && planks_found >= 4 && delta_pkts > 0u64
+            container_sync_summary = "picked_item=${picked_id} crafted_oak_planks=${planks_found} sync_pkts=${delta_pkts} ok=${container_sync_verified}"
+        } else {
+            container_sync_summary = "no_oak_log_in_hotbar"
+        }
     }
     let t_joined = std.sys.Clock.now()
 
@@ -463,6 +551,17 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let rem_crack_stage = conn.remote_crack_stage
     let respawn_cnt = conn.respawn_count
     let live_container = conn.container.clone_snapshot()
+    let live_boss_bar = conn.boss_bar.clone_snapshot()
+    let live_rain_level = conn.rain_level
+    let live_thunder_level = conn.thunder_level
+    let live_weather_events = conn.weather_events_received
+    let force_snow_weather = weather_override_str == "snow"
+    if weather_override_str == "rain" || weather_override_str == "snow" {
+        live_rain_level = 1.0f32
+    } else if weather_override_str == "clear" {
+        live_rain_level = 0.0f32
+        live_thunder_level = 0.0f32
+    }
     let req_ui = parse_open_ui_kind(open_ui_str)
     if req_ui != CONTAINER_NONE && !live_container.is_open() {
         if req_ui == CONTAINER_PLAYER_INV {
@@ -575,10 +674,19 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let empty_pix: [u8; 4] = [0u8; 4]
     bk.stamp_scene(uniforms.view_of(), empty_pix)
 
+    // Build & upload GPU-instanced weather curtains (`rain.png` / `snow.png`) driven by live `GameEvent` packets.
+    let (weather_bytes, weather_cols, weather_snow_cols) = build_weather_instances(
+        world, assets.registry, cam.position.x, cam.position.y, cam.position.z, live_rain_level, force_snow_weather,
+    )
+    let _ = WgpuHost.upload_weather(weather_bytes.view_of(), weather_cols, live_rain_level, 0.75f32, live_thunder_level)
+
     let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let is_underwater = eye_blk == STATE_WATER || live_air < 300
     let show_surv_hud = live_game_mode == 0u8 || live_game_mode == 2u8 || got_hp || live_armor > 0
     let chat_count = live_chat.len()
+    let boss_active_log = live_boss_bar.active
+    let boss_title_log = live_boss_bar.title.clone()
+    let boss_hp_log = live_boss_bar.health_frac
     upload_hud_state(HudState {
         width,
         height,
@@ -604,6 +712,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         chat_lines: live_chat,
         slot_tool_tiles: slot_tool_tiles,
         container: live_container,
+        boss_bar: live_boss_bar,
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
@@ -695,11 +804,37 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     // Silently verify real Mojang `.ogg` Vorbis sound assets from local asset index if present (zero audio playback!).
     let audio_rep_opt = verify_local_mojang_ogg_sounds(assets_dir)
 
-    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 9 Multi-Dimension Nether/End, Real Container GUIs & Vorbis Audio)")
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 10 End Dragon, End Crystals, Weather Curtains & Container Click Sync)")
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
     write_line("  adapter:       $adapter (${width}x${height}) shadows=${use_shadows}")
-    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
-    write_line("  containers:    ui_kind=${cont_open_kind} set_content_pkts=${cont_content_pkts} set_slot_pkts=${cont_slot_pkts}")
+    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
+    write_line("  boss_weather:  boss_bar=${boss_active_log} ('${boss_title_log}' hp=${boss_hp_log}) crystal_beam_tris=${world.beams_tris} rain=${live_rain_level} thunder=${live_thunder_level} weather_events=${live_weather_events} weather_cols=${weather_cols} (snow=${weather_snow_cols})")
+    let dragon_found = false
+    let dragon_x = 0.0f64
+    let dragon_y = 0.0f64
+    let dragon_z = 0.0f64
+    let dragon_yaw = 0.0f32
+    let crystal_cnt: u64 = 0u64
+    let beamed_cnt: u64 = 0u64
+    let ent_keys = world.entities.keys_view()
+    for ei in 0u64..ent_keys.len() {
+        if world.entities.lookup(ent_keys[ei]) is .Some(e) {
+            if e.entity_type == ENTITY_TYPE_ENDER_DRAGON {
+                dragon_found = true
+                dragon_x = e.x
+                dragon_y = e.y
+                dragon_z = e.z
+                dragon_yaw = e.yaw_deg
+            } else if e.entity_type == ENTITY_TYPE_END_CRYSTAL {
+                crystal_cnt += 1u64
+                if (e.beam_flags & 1u8) != 0u8 { beamed_cnt += 1u64 }
+            }
+        }
+    }
+    if dragon_found || crystal_cnt > 0u64 {
+        write_line("  end_entities:  dragon=${dragon_found} pos=(${dragon_x}, ${dragon_y}, ${dragon_z}) yaw=${dragon_yaw} crystals=${crystal_cnt} beamed=${beamed_cnt}")
+    }
+    write_line("  containers:    ui_kind=${cont_open_kind} set_content_pkts=${cont_content_pkts} set_slot_pkts=${cont_slot_pkts} click_sync=${container_sync_summary}")
     if audio_rep_opt is .Some(arep) {
         let total_frames: u64 = 0u64
         for ai in 0u64..arep.entries.len() { total_frames += arep.entries[ai].stats.decoded_frames }
@@ -858,7 +993,7 @@ priv fn run_interactive_window_client(
             if conn.container.is_open() {
                 let wid = conn.container.window_id
                 conn.container.close()
-                if wid != 0u8 && connected && conn.phase == ClientPhase.Play {
+                if connected && conn.phase == ClientPhase.Play {
                     connected = conn.send_container_close(wid)
                 }
             } else {
@@ -868,7 +1003,7 @@ priv fn run_interactive_window_client(
         if st.escape_pressed && conn.container.is_open() {
             let wid = conn.container.window_id
             conn.container.close()
-            if wid != 0u8 && connected && conn.phase == ClientPhase.Play {
+            if connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_container_close(wid)
             }
         }
@@ -916,8 +1051,11 @@ priv fn run_interactive_window_client(
             let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
             let hov = container_hit_test_slot(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
             conn.container.hovered_slot = hov
+            let click_mode: i32 = if st.down { 1 } else { 0 } // Shift+click quick-move
             if st.lmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
-                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 0u8, 0)
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 0u8, click_mode)
+            } else if st.rmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, 0)
             }
         } else {
             cam.step(CameraInput {
@@ -1051,6 +1189,11 @@ priv fn run_interactive_window_client(
             let _ = WgpuHost.clear_mesh_slot(CLOUDS_GPU_SLOT)
         }
 
+        let (w_bytes, w_cols, _w_snow) = build_weather_instances(
+            world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false,
+        )
+        let _ = WgpuHost.upload_weather(w_bytes.view_of(), w_cols, conn.rain_level, anim_time_sec, conn.thunder_level)
+
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
         let chat_copy: Vec<str> = Vec.with_capacity(conn.chat_messages.len())
         for ci in 0u64..conn.chat_messages.len() { chat_copy.push(conn.chat_messages[ci].clone()) }
@@ -1075,6 +1218,9 @@ priv fn run_interactive_window_client(
             chat_lines: chat_copy,
             slot_tool_tiles: tools_copy,
             container: conn.container.clone_snapshot(),
+            boss_bar: conn.boss_bar.clone_snapshot(),
+            cursor_x: st.cursor_x.to_f32(),
+            cursor_y: st.cursor_y.to_f32(),
             target_hit: target_after, blocks_broken, blocks_placed,
         }, assets.registry)
 
@@ -1125,8 +1271,12 @@ pub fn main() -> u8 {
         let armor_override: i32 = -1
         let air_override: i32 = -1
         let dim_override_str: str = ""
+        let weather_override_str: str = ""
+        let join_cmd: str = ""
+        let post_join_cmd: str = ""
         let wait_respawn = false
         let open_ui_str: str = ""
+        let verify_container_sync = false
         let verify_audio_only = false
         let show_f3 = false
         let demo_edit = false
@@ -1151,11 +1301,23 @@ pub fn main() -> u8 {
             } else if a == "--wait-respawn" {
                 wait_respawn = true
                 i += 1u64
+            } else if a == "--verify-container-sync" {
+                verify_container_sync = true
+                i += 1u64
             } else if a == "--verify-audio" {
                 verify_audio_only = true
                 i += 1u64
             } else if a == "--dimension" && i + 1u64 < args.len() {
                 dim_override_str = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--weather" && i + 1u64 < args.len() {
+                weather_override_str = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--join-cmd" && i + 1u64 < args.len() {
+                join_cmd = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--cmd" && i + 1u64 < args.len() {
+                post_join_cmd = args[i + 1u64].clone()
                 i += 2u64
             } else if a == "--open-ui" && i + 1u64 < args.len() {
                 open_ui_str = args[i + 1u64].clone()
@@ -1289,8 +1451,12 @@ pub fn main() -> u8 {
                 armor_override,
                 air_override,
                 dim_override_str,
+                weather_override_str,
+                join_cmd,
+                post_join_cmd,
                 wait_respawn,
                 open_ui_str,
+                verify_container_sync,
                 show_f3,
                 demo_edit,
                 out_path,

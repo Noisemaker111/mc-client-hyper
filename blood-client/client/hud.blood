@@ -29,6 +29,38 @@ pub struct HudMesh {
     pub indices: Vec<u32>
 }
 
+/// Live Protocol 767 `BossEvent (0x0A)` boss bar state (e.g. Ender Dragon purple boss bar).
+pub struct BossBarState {
+    pub active: bool
+    pub title: str
+    pub health_frac: f32
+    pub color: i32
+    pub division: i32
+    pub flags: u8
+}
+
+pub fn BossBarState.none() -> BossBarState {
+    BossBarState {
+        active: false,
+        title: "",
+        health_frac: 1.0f32,
+        color: 5, // BOSS_COLOR_PURPLE
+        division: 0,
+        flags: 0u8,
+    }
+}
+
+pub fn BossBarState.clone_snapshot(b: BossBarState) -> BossBarState {
+    BossBarState {
+        active: b.active,
+        title: b.title.clone(),
+        health_frac: b.health_frac,
+        color: b.color,
+        division: b.division,
+        flags: b.flags,
+    }
+}
+
 /// Snapshot of live game state displayed on the 2D HUD overlay.
 pub struct HudState {
     pub width: u32
@@ -55,6 +87,9 @@ pub struct HudState {
     pub chat_lines: Vec<str>
     pub slot_tool_tiles: Vec<u32>
     pub container: ContainerScreenState
+    pub boss_bar: BossBarState = BossBarState.none()
+    pub cursor_x: f32 = -1.0f32
+    pub cursor_y: f32 = -1.0f32
     pub target_hit: Option<RaycastHit>
     pub blocks_broken: u64
     pub blocks_placed: u64
@@ -666,9 +701,61 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         }
     }
 
+    // 7.5 Authentic Vanilla 1.21.1 top-center Boss Bar (`BossEvent 0x0A`, e.g. purple Ender Dragon bar)
+    if state.boss_bar.active {
+        let bw = SPRITE_BOSS_BAR_W.to_f32() * gui_scale
+        let bh = SPRITE_BOSS_BAR_H.to_f32() * gui_scale
+        let bx = (sw - bw) * 0.5f32
+        let by = 12.0f32 * gui_scale
+        let is_pink = state.boss_bar.color == 0
+        let bg_x = if is_pink { SPRITE_BOSS_PINK_BG_X } else { SPRITE_BOSS_PURPLE_BG_X }
+        let bg_y = if is_pink { SPRITE_BOSS_PINK_BG_Y } else { SPRITE_BOSS_PURPLE_BG_Y }
+        let fg_x = if is_pink { SPRITE_BOSS_PINK_FILL_X } else { SPRITE_BOSS_PURPLE_FILL_X }
+        let fg_y = if is_pink { SPRITE_BOSS_PINK_FILL_Y } else { SPRITE_BOSS_PURPLE_FILL_Y }
+
+        push_sprite_rect(
+            mut vertices, mut indices, sw, sh,
+            bx, by, bw, bh,
+            bg_x, bg_y, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H,
+            1.0f32,
+        )
+        let frac = if state.boss_bar.health_frac < 0.0f32 {
+            0.0f32
+        } else if state.boss_bar.health_frac > 1.0f32 {
+            1.0f32
+        } else {
+            state.boss_bar.health_frac
+        }
+        let fill_px = (frac * SPRITE_BOSS_BAR_W.to_f32() + 0.5f32).to_u32()
+        let fill_w = if fill_px > SPRITE_BOSS_BAR_W { SPRITE_BOSS_BAR_W } else { fill_px }
+        if fill_w > 0u32 {
+            push_sprite_rect(
+                mut vertices, mut indices, sw, sh,
+                bx, by,
+                fill_w.to_f32() * gui_scale, bh,
+                fg_x, fg_y, fill_w, SPRITE_BOSS_BAR_H,
+                1.0f32,
+            )
+        }
+        let btitle = if state.boss_bar.title.is_empty() { "Ender Dragon" } else { state.boss_bar.title }
+        let t_px = gui_scale
+        let tw = btitle.len().to_f32() * t_px * 6.0f32
+        let tx = (sw - tw) * 0.5f32
+        let ty = by - 9.0f32 * gui_scale
+        push_text_5x7_colored(mut vertices, mut indices, sw, sh, tx, ty, t_px, btitle, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    }
+
     // 8. Real Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`, `generic_54.png`)
     if state.container.is_open() {
         append_container_overlay_mesh(mut vertices, mut indices, sw, sh, gui_scale, state.container, reg)
+        if !state.container.carried.is_empty() && state.cursor_x >= 0.0f32 && state.cursor_y >= 0.0f32 {
+            push_slot_item_with_count(
+                mut vertices, mut indices, sw, sh, gui_scale,
+                state.cursor_x, state.cursor_y,
+                state.container.carried,
+                reg,
+            )
+        }
     }
 
     HudMesh { vertices, indices }

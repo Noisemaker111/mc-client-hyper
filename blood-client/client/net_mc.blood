@@ -14,6 +14,7 @@ pub const S2C_ADD_ENTITY: i32 = 0x01
 pub const S2C_ACK_BLOCK_CHANGE: i32 = 0x05
 pub const S2C_BLOCK_DESTRUCTION: i32 = 0x06
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
+pub const S2C_BOSS_EVENT: i32 = 0x0a
 pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
 pub const S2C_CONTAINER_CLOSE: i32 = 0x12
 pub const S2C_CONTAINER_SET_CONTENT: i32 = 0x13
@@ -45,6 +46,7 @@ pub const S2C_UPDATE_ATTRIBUTES: i32 = 0x75
 
 // Play C2S packet IDs (1.21.1 / protocol 767)
 pub const C2S_CONFIRM_TELEPORT: i32 = 0x00
+pub const C2S_CHAT_COMMAND: i32 = 0x04
 pub const C2S_CHUNK_BATCH_RECEIVED: i32 = 0x08
 pub const C2S_CONTAINER_CLICK: i32 = 0x0e
 pub const C2S_CONTAINER_CLOSE: i32 = 0x0f
@@ -181,6 +183,10 @@ pub linear struct McClientConn {
     pub dimension: u8
     pub respawn_count: u64
     pub container: ContainerScreenState
+    pub boss_bar: BossBarState
+    pub rain_level: f32
+    pub thunder_level: f32
+    pub weather_events_received: u64
     pub connect_ns: u64
     pub started_ns: u64
     pub last_error: Option<NetError>
@@ -645,6 +651,7 @@ priv fn format_vanilla_translate(key: str, args: [str]) -> str {
     if key == "commands.gamemode.success.self" { return "Set own game mode to ${a0}" }
     if key == "commands.time.set" { return "Set the time to ${a0}" }
     if key == "commands.give.success.single" { return "Gave ${a0} ${a1}" }
+    if key == "entity.minecraft.ender_dragon" { return "Ender Dragon" }
     if !a0.is_empty() && !a1.is_empty() { return "${a0} ${a1}" }
     if !a0.is_empty() { return "${key}: ${a0}" }
     key.clone()
@@ -910,7 +917,9 @@ priv fn skip_entity_metadata_value(payload: [u8], pos: u64, ser: i32) -> Option<
 /// Inspects Play S2C `SetEntityData` (`0x58`) for:
 ///   - `self_entity_id`: metadata index `1` (`INT` serializer `1`) -> live underwater `air_ticks` (`0..300`)
 ///   - `ENTITY_TYPE_ITEM`: metadata index `8` (`Slot` serializer `7`) -> dropped item block state
-///   - `ENTITY_TYPE_VILLAGER`: metadata index `18` (`VillagerData` serializer `19`) -> villager profession overlay!
+///   - `ENTITY_TYPE_VILLAGER`: metadata index `18` (`VillagerData` serializer `19`) -> villager profession overlay
+///   - `ENTITY_TYPE_END_CRYSTAL`: metadata index `8` (`OPTIONAL_BLOCK_POS` serializer `11`) -> crystal healing beam target,
+///     and index `9` (`BOOLEAN` serializer `8`) -> `show_bottom` pedestal toggle!
 pub fn apply_set_entity_data_packet(
     payload: [u8],
     self_entity_id: i32,
@@ -925,11 +934,19 @@ pub fn apply_set_entity_data_packet(
         .Some(e) => e.entity_type,
         .None => -1,
     }
-    if !is_self && etype != ENTITY_TYPE_ITEM && etype != ENTITY_TYPE_VILLAGER {
+    if !is_self && etype != ENTITY_TYPE_ITEM && etype != ENTITY_TYPE_VILLAGER && etype != ENTITY_TYPE_END_CRYSTAL {
         return false
     }
 
     let applied = false
+    let crystal_beam_seen = false
+    let crystal_beam_on = false
+    let crystal_bx = 0
+    let crystal_by = 0
+    let crystal_bz = 0
+    let crystal_sb_seen = false
+    let crystal_sb = true
+
     while cur < payload.len() {
         let idx = payload[cur]
         cur += 1u64
@@ -962,11 +979,136 @@ pub fn apply_set_entity_data_packet(
             cur = p4
             continue
         }
+        if etype == ENTITY_TYPE_END_CRYSTAL && idx == 8u8 && ser == 11 {
+            if p1 >= payload.len() { break }
+            let has_pos = payload[p1] != 0u8
+            crystal_beam_seen = true
+            if has_pos {
+                let .Ok((packed, p2)) = try mc_read_u64_be(payload, p1 + 1u64) else { break }
+                let (bx, by, bz) = mc_unpack_block_pos_1211(packed)
+                crystal_beam_on = true
+                crystal_bx = bx; crystal_by = by; crystal_bz = bz
+                cur = p2
+            } else {
+                crystal_beam_on = false
+                cur = p1 + 1u64
+            }
+            applied = true
+            continue
+        }
+        if etype == ENTITY_TYPE_END_CRYSTAL && idx == 9u8 && ser == 8 {
+            if p1 >= payload.len() { break }
+            crystal_sb_seen = true
+            crystal_sb = payload[p1] != 0u8
+            cur = p1 + 1u64
+            applied = true
+            continue
+        }
 
         let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
         cur = next_c
     }
+
+    if etype == ENTITY_TYPE_END_CRYSTAL && (crystal_beam_seen || crystal_sb_seen) {
+        if world.entities.lookup(eid) is .Some(cur_e) {
+            let tgt: Option<(i32, i32, i32)> = if crystal_beam_seen {
+                if crystal_beam_on { .Some((crystal_bx, crystal_by, crystal_bz)) } else { .None }
+            } else if cur_e.beam_active() {
+                .Some((cur_e.beam_tx.to_i32(), cur_e.beam_ty.to_i32(), cur_e.beam_tz.to_i32()))
+            } else {
+                .None
+            }
+            let sb_opt: Option<bool> = if crystal_sb_seen { .Some(crystal_sb) } else { .None }
+            world.set_entity_crystal_beam(eid, tgt, sb_opt)
+        }
+    }
     applied
+}
+
+/// Applies Play S2C `BossEvent` (`0x0A`) actions (`Add`, `Remove`, `UpdateHealth`, `UpdateTitle`,
+/// `UpdateStyle`, `UpdateFlags`) onto `boss_bar` (e.g. Ender Dragon purple boss bar in `DIM1`).
+pub fn apply_boss_event_packet(payload: [u8], mut boss_bar: BossBarState) -> bool {
+    if payload.len() < 17u64 { return false }
+    let .Ok((action, p1)) = try mc_read_varint(payload, 16u64) else { return false }
+    if action == 0 { // Add
+        let .Ok((title, p2)) = try extract_network_nbt_text(payload, p1) else { return false }
+        let .Ok((hp, p3)) = try mc_read_f32_be(payload, p2) else { return false }
+        let .Ok((color, p4)) = try mc_read_varint(payload, p3) else { return false }
+        let .Ok((div, p5)) = try mc_read_varint(payload, p4) else { return false }
+        let flags = if p5 < payload.len() { payload[p5] } else { 0u8 }
+        boss_bar.active = true
+        boss_bar.title = title
+        boss_bar.health_frac = if hp < 0.0f32 { 0.0f32 } else if hp > 1.0f32 { 1.0f32 } else { hp }
+        boss_bar.color = color
+        boss_bar.division = div
+        boss_bar.flags = flags
+        return true
+    }
+    if action == 1 { // Remove
+        boss_bar.active = false
+        return true
+    }
+    if action == 2 { // UpdateHealth
+        let .Ok((hp, _p2)) = try mc_read_f32_be(payload, p1) else { return false }
+        boss_bar.health_frac = if hp < 0.0f32 { 0.0f32 } else if hp > 1.0f32 { 1.0f32 } else { hp }
+        return true
+    }
+    if action == 3 { // UpdateTitle
+        let .Ok((title, _p2)) = try extract_network_nbt_text(payload, p1) else { return false }
+        boss_bar.title = title
+        return true
+    }
+    if action == 4 { // UpdateStyle
+        let .Ok((color, p2)) = try mc_read_varint(payload, p1) else { return false }
+        let .Ok((div, _p3)) = try mc_read_varint(payload, p2) else { return false }
+        boss_bar.color = color
+        boss_bar.division = div
+        return true
+    }
+    if action == 5 { // UpdateFlags
+        if p1 < payload.len() { boss_bar.flags = payload[p1] }
+        return true
+    }
+    false
+}
+
+/// Applies Play S2C `GameEvent` (`0x22`) onto game mode and live weather rain/thunder levels.
+pub fn apply_game_event_packet(
+    payload: [u8],
+    mut game_mode: u8,
+    mut rain_level: f32,
+    mut thunder_level: f32,
+    mut weather_events: u64,
+) -> bool {
+    if payload.len() < 5u64 { return false }
+    let ev = payload[0u64]
+    let .Ok((val, _)) = try mc_read_f32_be(payload, 1u64) else { return false }
+    if ev == 1u8 { // EndRaining / StopRaining
+        rain_level = 0.0f32
+        thunder_level = 0.0f32
+        weather_events += 1u64
+        return true
+    }
+    if ev == 2u8 { // BeginRaining / StartRaining
+        if rain_level < 0.05f32 { rain_level = 1.0f32 }
+        weather_events += 1u64
+        return true
+    }
+    if ev == 3u8 { // ChangeGameMode
+        game_mode = val.to_i64().to_u8()
+        return true
+    }
+    if ev == 7u8 { // RainLevelChange
+        rain_level = if val < 0.0f32 { 0.0f32 } else if val > 1.0f32 { 1.0f32 } else { val }
+        weather_events += 1u64
+        return true
+    }
+    if ev == 8u8 { // ThunderLevelChange
+        thunder_level = if val < 0.0f32 { 0.0f32 } else if val > 1.0f32 { 1.0f32 } else { val }
+        weather_events += 1u64
+        return true
+    }
+    false
 }
 
 /// Extracts `(entity_id, game_mode, dimension_u8)` from Play S2C `Login` (`0x2B`).
@@ -1928,6 +2070,10 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         dimension: DIM_OVERWORLD,
         respawn_count: 0u64,
         container: ContainerScreenState.new(),
+        boss_bar: BossBarState.none(),
+        rain_level: 0.0f32,
+        thunder_level: 0.0f32,
+        weather_events_received: 0u64,
         connect_ns: t_conn - t0,
         started_ns: t0,
         last_error: .None,
@@ -1974,6 +2120,48 @@ pub fn build_use_item_on_payload(
     std.bytes.Bytes.into_vec(move b)
 }
 
+/// Writes one Vanilla 1.21.1 `Slot` wire entry (`count: VarInt`; if `> 0`: `item_id`, `0` added, `0` removed).
+pub fn mc_write_wire_slot_1211(mut out: std.bytes.Bytes, item: ContainerSlotItem) {
+    if item.is_empty() {
+        mc_write_varint(mut out, 0)
+    } else {
+        mc_write_varint(mut out, item.count)
+        mc_write_varint(mut out, item.item_id)
+        mc_write_varint(mut out, 0)
+        mc_write_varint(mut out, 0)
+    }
+}
+
+/// Builds a Play C2S `ContainerClick` (`0x0E`, protocol 767) payload with exact carried item encoding.
+pub fn build_container_click_payload(
+    window_id: u8,
+    state_id: i32,
+    slot_idx: i16,
+    button: u8,
+    mode: i32,
+    carried: ContainerSlotItem,
+) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(24u64)
+    p.push_byte(window_id)
+    mc_write_varint(mut p, state_id)
+    p.push_u16_be(slot_idx.to_u16())
+    p.push_byte(button)
+    mc_write_varint(mut p, mode)
+    mc_write_varint(mut p, 0) // 0 client-predicted changed slots (authoritative server resyncs)
+    mc_write_wire_slot_1211(mut p, carried)
+    std.bytes.Bytes.into_vec(move p)
+}
+
+/// Queues and flushes Play C2S `ChatCommand` (`0x04`, protocol 767 unsigned command without leading `/`).
+pub fn McClientConn.send_chat_command(mut conn: McClientConn, cmd: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let clean = if cmd.starts_with("/") { cmd[1u64..cmd.len()].clone() } else { cmd.clone() }
+    let p = std.bytes.Bytes.with_capacity(clean.len() + 8u64)
+    mc_write_string(mut p, clean)
+    queue_packet(mut conn.tx, C2S_CHAT_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
 /// Queues and flushes Play C2S `ContainerClose` (`0x0F`).
 pub fn McClientConn.send_container_close(mut conn: McClientConn, window_id: u8) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
@@ -1983,7 +2171,7 @@ pub fn McClientConn.send_container_close(mut conn: McClientConn, window_id: u8) 
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
-/// Queues and flushes Play C2S `ContainerClick` (`0x0E`) on `slot_idx`.
+/// Queues and flushes Play C2S `ContainerClick` (`0x0E`) on `slot_idx` with current `conn.container.carried`.
 pub fn McClientConn.send_container_click(
     mut conn: McClientConn,
     window_id: u8,
@@ -1993,14 +2181,7 @@ pub fn McClientConn.send_container_click(
     mode: i32,
 ) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
-    let p = std.bytes.Bytes.with_capacity(16u64)
-    p.push_byte(window_id)
-    mc_write_varint(mut p, state_id)
-    p.push_u16_be(slot_idx.to_u16())
-    p.push_byte(button)
-    mc_write_varint(mut p, mode)
-    mc_write_varint(mut p, 0) // 0 client-predicted changed slots
-    mc_write_varint(mut p, 0) // carried stack count = 0
+    let p = build_container_click_payload(window_id, state_id, slot_idx, button, mode, conn.container.carried)
     queue_packet(mut conn.tx, C2S_CONTAINER_CLICK, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
@@ -2287,8 +2468,11 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                         conn.got_pos = false
                         conn.pos_synced_from_server = false
                         conn.container.close()
+                        conn.boss_bar.active = false
                         world.reset_for_dimension(new_dim)
                     }
+                } else if frame.packet_id == S2C_BOSS_EVENT {
+                    let _ = apply_boss_event_packet(raw, mut conn.boss_bar)
                 } else if frame.packet_id == S2C_OPEN_SCREEN {
                     if (try decode_open_screen_packet(raw)) is .Ok((wid, wtype, title)) {
                         conn.container.open_server_window(wid, wtype, title)
@@ -2304,11 +2488,13 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                 } else if frame.packet_id == S2C_CONTAINER_CLOSE {
                     conn.container.close()
                 } else if frame.packet_id == S2C_GAME_EVENT {
-                    if raw.len() >= 5u64 && raw[0u64] == 3u8 {
-                        if (try mc_read_f32_be(raw, 1u64)) is .Ok((gm_f, _)) {
-                            conn.game_mode = gm_f.to_i64().to_u8()
-                        }
-                    }
+                    let _ = apply_game_event_packet(
+                        raw,
+                        mut conn.game_mode,
+                        mut conn.rain_level,
+                        mut conn.thunder_level,
+                        mut conn.weather_events_received,
+                    )
                 } else if frame.packet_id == S2C_SET_HEALTH {
                     if (try decode_set_health_packet(raw)) is .Ok((hp, fd, sat)) {
                         conn.health = hp

@@ -167,6 +167,7 @@ static const char *SKY_WGSL =
     "  fog_color: vec4<f32>,\n"
     "  sky_zenith: vec4<f32>,\n"
     "  ambient_tint: vec4<f32>,\n"
+    "  weather_params: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
     "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
@@ -184,6 +185,7 @@ static const char *SKY_WGSL =
     "  let aspect = u.cam_right.w;\n"
     "  let ray = normalize(u.cam_fwd.xyz + f.ndc.x * aspect * tan_hf * u.cam_right.xyz + f.ndc.y * tan_hf * u.cam_up.xyz);\n"
     "  let dim_mode = u.fog_color.w;\n"
+    "  let rain = clamp(u.weather_params.x, 0.0, 1.0);\n"
     "  let sdir = normalize(u.sun_dir.xyz);\n"
     "  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(sdir.y) < 0.95);\n"
     "  let sun_u = normalize(cross(up_ref, sdir));\n"
@@ -210,8 +212,8 @@ static const char *SKY_WGSL =
     "    let ncol = mix(u.sky_zenith.rgb, u.fog_color.rgb, h) + vec3<f32>(0.38, 0.11, 0.04) * glow_bot;\n"
     "    return vec4<f32>(ncol, 1.0);\n"
     "  }\n"
-    "  let zenith = u.sky_zenith.rgb;\n"
-    "  let horizon = u.fog_color.rgb;\n"
+    "  let zenith = mix(u.sky_zenith.rgb, vec3<f32>(0.34, 0.39, 0.46), rain * 0.72);\n"
+    "  let horizon = mix(u.fog_color.rgb, vec3<f32>(0.48, 0.53, 0.60), rain * 0.72);\n"
     "  let void_col = vec3<f32>(0.640, 0.755, 0.935);\n"
     "  var col: vec3<f32>;\n"
     "  if (ray.y >= 0.0) {\n"
@@ -222,7 +224,7 @@ static const char *SKY_WGSL =
     "    col = mix(horizon, void_col, d);\n"
     "  }\n"
     "  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0) {\n"
-    "    col = min(col + sun_tex.rgb * sun_tex.a, vec3<f32>(1.0, 1.0, 1.0));\n"
+    "    col = min(col + sun_tex.rgb * sun_tex.a * (1.0 - rain * 0.85), vec3<f32>(1.0, 1.0, 1.0));\n"
     "  }\n"
     "  return vec4<f32>(col, 1.0);\n"
     "}\n";
@@ -405,9 +407,10 @@ static const char *VOXEL_WGSL =
     "  let blk_warm = vec3<f32>(1.30, 0.74, 0.28) * pow(blk, 1.12) + vec3<f32>(0.38, 0.26, 0.09) * (blk2 * blk);\n"
     "  var combined: vec3<f32>;\n"
     "  if (dim_mode >= 1.5) {\n"
-    "    let dir_relief = 0.74 + 0.26 * (0.5 + 0.5 * n.y) + 0.12 * max(dot(n, vec3<f32>(0.45, 0.75, 0.48)), 0.0);\n"
-    "    let end_amb = u.ambient_tint.rgb * dir_relief + vec3<f32>(u.sky_zenith.w * 0.45, u.sky_zenith.w * 0.36, u.sky_zenith.w * 0.58);\n"
-    "    combined = (end_amb + blk_warm * 0.95) * f.shade_ao;\n"
+    "    let dir_relief = 0.66 + 0.24 * (0.5 + 0.5 * n.y) + 0.14 * max(dot(n, vec3<f32>(0.45, 0.78, 0.45)), 0.0);\n"
+    "    let end_amb = u.ambient_tint.rgb * 1.40 * dir_relief + vec3<f32>(0.15, 0.13, 0.21);\n"
+    "    let end_blk = vec3<f32>(0.16, 0.14, 0.22) * blk;\n"
+    "    combined = (end_amb + end_blk) * f.shade_ao;\n"
     "  } else if (dim_mode >= 0.5) {\n"
     "    let ceil_bounce = (0.55 + 0.45 * max(-n.y, 0.0)) * u.ambient_tint.w;\n"
     "    let top_bounce = (0.65 + 0.35 * max(n.y, 0.0));\n"
@@ -466,6 +469,75 @@ static const char *VOXEL_WGSL =
     "    col = min(col + vec3<f32>(1.0, 0.96, 0.86) * spec, vec3<f32>(1.0));\n"
     "  }\n"
     "  return vec4<f32>(col, tex.a);\n"
+    "}\n";
+
+/* GPU-instanced Vanilla Minecraft 1.21.1 weather curtains (`environment/rain.png` & `environment/snow.png`). */
+static const char *WEATHER_WGSL =
+    "struct Uniforms {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  cam_pos: vec4<f32>,\n"
+    "  sun_dir: vec4<f32>,\n"
+    "  cam_fwd: vec4<f32>,\n"
+    "  cam_right: vec4<f32>,\n"
+    "  cam_up: vec4<f32>,\n"
+    "  atlas_info: vec4<f32>,\n"
+    "  light_vp: mat4x4<f32>,\n"
+    "  shadow_params: vec4<f32>,\n"
+    "  fog_color: vec4<f32>,\n"
+    "  sky_zenith: vec4<f32>,\n"
+    "  ambient_tint: vec4<f32>,\n"
+    "  weather_params: vec4<f32>,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
+    "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var atlas_samp: sampler;\n"
+    "struct WIn {\n"
+    "  @location(0) local_pos: vec3<f32>,\n"
+    "  @location(1) local_uv: vec2<f32>,\n"
+    "  @location(2) col_bounds: vec4<f32>,\n"
+    "  @location(3) col_meta: vec4<f32>,\n"
+    "};\n"
+    "struct WOut {\n"
+    "  @builtin(position) clip: vec4<f32>,\n"
+    "  @location(0) local_u: f32,\n"
+    "  @location(1) world_y: f32,\n"
+    "  @location(2) world_xz: vec2<f32>,\n"
+    "  @location(3) @interpolate(flat) wmeta: vec4<f32>,\n"
+    "};\n"
+    "@vertex fn vs_weather(v: WIn) -> WOut {\n"
+    "  var o: WOut;\n"
+    "  let is_snow = v.col_meta.x;\n"
+    "  let phase = v.col_meta.z;\n"
+    "  let anim_t = u.weather_params.y;\n"
+    "  let wy = mix(v.col_bounds.y, v.col_bounds.w, v.local_pos.y);\n"
+    "  let drift = select(0.0, sin(anim_t * 1.35 + phase * 6.28318 + wy * 0.15) * 0.24, is_snow > 0.5);\n"
+    "  let wp = vec3<f32>(v.col_bounds.x + v.local_pos.x + drift, wy, v.col_bounds.z + v.local_pos.z);\n"
+    "  o.clip = u.vp * vec4<f32>(wp, 1.0);\n"
+    "  o.local_u = v.local_uv.x;\n"
+    "  o.world_y = wy;\n"
+    "  o.world_xz = wp.xz;\n"
+    "  o.wmeta = v.col_meta;\n"
+    "  return o;\n"
+    "}\n"
+    "@fragment fn fs_weather(f: WOut) -> @location(0) vec4<f32> {\n"
+    "  let is_snow = f.wmeta.x;\n"
+    "  let stripe = f.wmeta.y;\n"
+    "  let phase = f.wmeta.z;\n"
+    "  let inst_alpha = f.wmeta.w;\n"
+    "  let anim_t = u.weather_params.y;\n"
+    "  let speed = select(3.1, 0.42, is_snow > 0.5);\n"
+    "  let v_rep = fract(f.world_y * 0.25 + anim_t * speed + phase);\n"
+    "  let sheet_x = select(896.0, 960.0, is_snow > 0.5);\n"
+    "  let u_wrap = fract(f.local_u + stripe * 0.25);\n"
+    "  let au = (sheet_x + clamp(u_wrap, 0.01, 0.99) * 64.0) / 1024.0;\n"
+    "  let av = (512.0 + clamp(v_rep, 0.004, 0.996) * 256.0) / 1024.0;\n"
+    "  let tex = textureSample(atlas_tex, atlas_samp, vec2<f32>(au, av));\n"
+    "  if (tex.a < 0.08) { discard; }\n"
+    "  let hdist = length(f.world_xz - u.cam_pos.xz);\n"
+    "  let dfade = smoothstep(1.2, 2.4, hdist) * (1.0 - smoothstep(6.0, 14.5, hdist));\n"
+    "  let tint = select(vec3<f32>(0.84, 0.91, 1.00), vec3<f32>(0.97, 0.99, 1.00), is_snow > 0.5);\n"
+    "  let a = tex.a * inst_alpha * dfade * select(0.84, 0.92, is_snow > 0.5);\n"
+    "  return vec4<f32>(tex.rgb * tint, a);\n"
     "}\n";
 
 static const char *HUD_WGSL =
@@ -527,6 +599,7 @@ typedef struct {
     WGPUShaderModule sky_shader;
     WGPUShaderModule shadow_shader;
     WGPUShaderModule shader;
+    WGPUShaderModule weather_shader;
     WGPUShaderModule hud_shader;
     WGPUBindGroupLayout bgl;
     WGPUBindGroupLayout main_bgl;
@@ -538,8 +611,13 @@ typedef struct {
     WGPURenderPipeline pipeline;
     WGPURenderPipeline cutout_pipeline;
     WGPURenderPipeline translucent_pipeline;
+    WGPURenderPipeline weather_pipeline;
     WGPURenderPipeline hud_pipeline;
     WGPUBuffer uniform_buf, readback_buf;
+    WGPUBuffer weather_unit_vbo, weather_unit_ibo, weather_inst_buf;
+    uint32_t weather_inst_count;
+    uint64_t weather_inst_cap;
+    float weather_params[4];
     WGPUBuffer hud_vbo, hud_ibo;
     uint32_t hud_index_count;
     WGPUTexture atlas_tex, color_tex, depth_tex, shadow_tex;
@@ -719,6 +797,11 @@ int32_t wgpu_host_shutdown(void) {
     wgpu_host_clear_all_meshes();
     if (g_host.hud_ibo) { g_api.wgpuBufferRelease(g_host.hud_ibo); g_host.hud_ibo = NULL; }
     if (g_host.hud_vbo) { g_api.wgpuBufferRelease(g_host.hud_vbo); g_host.hud_vbo = NULL; }
+    if (g_host.weather_inst_buf) { g_api.wgpuBufferRelease(g_host.weather_inst_buf); g_host.weather_inst_buf = NULL; }
+    if (g_host.weather_unit_ibo) { g_api.wgpuBufferRelease(g_host.weather_unit_ibo); g_host.weather_unit_ibo = NULL; }
+    if (g_host.weather_unit_vbo) { g_api.wgpuBufferRelease(g_host.weather_unit_vbo); g_host.weather_unit_vbo = NULL; }
+    g_host.weather_inst_count = 0;
+    g_host.weather_inst_cap = 0;
     g_host.hud_index_count = 0;
     if (g_host.surface) g_api.wgpuSurfaceRelease(g_host.surface);
     release_render_targets();
@@ -732,6 +815,7 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
     if (g_host.uniform_buf) g_api.wgpuBufferRelease(g_host.uniform_buf);
     if (g_host.hud_pipeline) g_api.wgpuRenderPipelineRelease(g_host.hud_pipeline);
+    if (g_host.weather_pipeline) g_api.wgpuRenderPipelineRelease(g_host.weather_pipeline);
     if (g_host.translucent_pipeline) g_api.wgpuRenderPipelineRelease(g_host.translucent_pipeline);
     if (g_host.cutout_pipeline) g_api.wgpuRenderPipelineRelease(g_host.cutout_pipeline);
     if (g_host.pipeline) g_api.wgpuRenderPipelineRelease(g_host.pipeline);
@@ -743,6 +827,7 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.main_bgl) g_api.wgpuBindGroupLayoutRelease(g_host.main_bgl);
     if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
     if (g_host.hud_shader) g_api.wgpuShaderModuleRelease(g_host.hud_shader);
+    if (g_host.weather_shader) g_api.wgpuShaderModuleRelease(g_host.weather_shader);
     if (g_host.shader) g_api.wgpuShaderModuleRelease(g_host.shader);
     if (g_host.shadow_shader) g_api.wgpuShaderModuleRelease(g_host.shadow_shader);
     if (g_host.sky_shader) g_api.wgpuShaderModuleRelease(g_host.sky_shader);
@@ -984,6 +1069,62 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     g_host.translucent_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &trpd);
     if (!g_host.translucent_pipeline) return -18;
 
+    /* Pass 4.2: GPU-instanced Rain & Snow weather curtains (`rain.png`, `snow.png`) */
+    WGPUShaderSourceWGSL wwgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wwgsl.code = sv(WEATHER_WGSL);
+    WGPUShaderModuleDescriptor wsmd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    wsmd.nextInChain = &wwgsl.chain;
+    g_host.weather_shader = g_api.wgpuDeviceCreateShaderModule(g_host.device, &wsmd);
+    if (!g_host.weather_shader) return -23;
+
+    WGPUVertexAttribute w_vattrs[2] = {
+        { NULL, WGPUVertexFormat_Float32x3, 0,  0 },
+        { NULL, WGPUVertexFormat_Float32x2, 12, 1 }
+    };
+    WGPUVertexAttribute w_iattrs[2] = {
+        { NULL, WGPUVertexFormat_Float32x4, 0,  2 },
+        { NULL, WGPUVertexFormat_Float32x4, 16, 3 }
+    };
+    WGPUVertexBufferLayout w_vbls[2] = { WGPU_VERTEX_BUFFER_LAYOUT_INIT, WGPU_VERTEX_BUFFER_LAYOUT_INIT };
+    w_vbls[0].stepMode = WGPUVertexStepMode_Vertex; w_vbls[0].arrayStride = 20;
+    w_vbls[0].attributeCount = 2; w_vbls[0].attributes = w_vattrs;
+    w_vbls[1].stepMode = WGPUVertexStepMode_Instance; w_vbls[1].arrayStride = 32;
+    w_vbls[1].attributeCount = 2; w_vbls[1].attributes = w_iattrs;
+
+    WGPUFragmentState wfrag = WGPU_FRAGMENT_STATE_INIT;
+    wfrag.module = g_host.weather_shader; wfrag.entryPoint = sv("fs_weather"); wfrag.targetCount = 1; wfrag.targets = &tct;
+    WGPURenderPipelineDescriptor wrpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    wrpd.layout = g_host.pipe_layout;
+    wrpd.vertex.module = g_host.weather_shader; wrpd.vertex.entryPoint = sv("vs_weather");
+    wrpd.vertex.bufferCount = 2; wrpd.vertex.buffers = w_vbls;
+    wrpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    wrpd.primitive.frontFace = WGPUFrontFace_CCW; wrpd.primitive.cullMode = WGPUCullMode_None;
+    wrpd.depthStencil = &tdepth; wrpd.multisample.count = 1; wrpd.multisample.mask = 0xFFFFFFFFu;
+    wrpd.fragment = &wfrag;
+    g_host.weather_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &wrpd);
+    if (!g_host.weather_pipeline) return -24;
+
+    /* Static crossed-quad unit geometry for GPU-instanced weather curtains (8 verts x 20B, 12 u16 indices) */
+    static const float weather_unit_verts[40] = {
+        -0.48f, 0.0f, -0.48f, 0.0f, 0.0f,
+         0.48f, 0.0f,  0.48f, 1.0f, 0.0f,
+         0.48f, 1.0f,  0.48f, 1.0f, 1.0f,
+        -0.48f, 1.0f, -0.48f, 0.0f, 1.0f,
+        -0.48f, 0.0f,  0.48f, 0.0f, 0.0f,
+         0.48f, 0.0f, -0.48f, 1.0f, 0.0f,
+         0.48f, 1.0f, -0.48f, 1.0f, 1.0f,
+        -0.48f, 1.0f,  0.48f, 0.0f, 1.0f
+    };
+    static const uint16_t weather_unit_inds[12] = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+    WGPUBufferDescriptor wvbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    wvbd.size = sizeof(weather_unit_verts); wvbd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+    g_host.weather_unit_vbo = g_api.wgpuDeviceCreateBuffer(g_host.device, &wvbd);
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.weather_unit_vbo, 0, weather_unit_verts, sizeof(weather_unit_verts));
+    WGPUBufferDescriptor wibd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    wibd.size = sizeof(weather_unit_inds); wibd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
+    g_host.weather_unit_ibo = g_api.wgpuDeviceCreateBuffer(g_host.device, &wibd);
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.weather_unit_ibo, 0, weather_unit_inds, sizeof(weather_unit_inds));
+
     /* 5. Real Mojang 2D HUD overlay pipeline */
     WGPUShaderSourceWGSL hwgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     hwgsl.code = sv(HUD_WGSL);
@@ -1084,7 +1225,7 @@ int32_t wgpu_host_upload_atlas(const uint8_t *rgba, size_t len, uint32_t w, uint
     g_api.wgpuQueueWriteTexture(g_host.queue, &dst, rgba, len, &layout, &ext);
 
     WGPUBindGroupEntry e[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
-    e[0].binding = 0; e[0].buffer = g_host.uniform_buf; e[0].size = UNIFORM_BYTES;
+    e[0].binding = 0; e[0].buffer = g_host.uniform_buf; e[0].size = UNIFORM_BYTES + 16u;
     e[1].binding = 1; e[1].textureView = g_host.atlas_view;
     e[2].binding = 2; e[2].sampler = g_host.sampler;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -1353,6 +1494,38 @@ int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *i
     return 0;
 }
 
+int32_t wgpu_host_upload_weather(
+    const uint8_t *instances,
+    size_t ilen,
+    uint32_t instance_count,
+    float rain_level,
+    float anim_time,
+    float thunder_level
+) {
+    if (!g_host.device) return -1;
+    g_host.weather_params[0] = rain_level;
+    g_host.weather_params[1] = anim_time;
+    g_host.weather_params[2] = thunder_level;
+    g_host.weather_params[3] = 0.0f;
+    if (instance_count == 0 || !instances || ilen < (size_t)instance_count * 32u) {
+        g_host.weather_inst_count = 0;
+        return 0;
+    }
+    uint64_t need = ((uint64_t)instance_count * 32u + 3u) & ~3u;
+    if (!g_host.weather_inst_buf || need > g_host.weather_inst_cap) {
+        if (g_host.weather_inst_buf) g_api.wgpuBufferRelease(g_host.weather_inst_buf);
+        uint64_t cap = need < 32768u ? 32768u : need;
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.size = cap; bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+        g_host.weather_inst_buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &bd);
+        if (!g_host.weather_inst_buf) { g_host.weather_inst_cap = 0; g_host.weather_inst_count = 0; return -2; }
+        g_host.weather_inst_cap = cap;
+    }
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.weather_inst_buf, 0, instances, (size_t)need);
+    g_host.weather_inst_count = instance_count;
+    return 0;
+}
+
 static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uint32_t count) {
     WGPUBuffer cur_vbo = NULL;
     WGPUBuffer cur_ibo = NULL;
@@ -1380,6 +1553,7 @@ static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uin
 static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, int do_readback, uint32_t bpr) {
     if (!g_host.device || !g_host.bind_group || !g_host.main_bind_group || ulen < UNIFORM_BYTES) return -1;
     g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, 0, uni, ulen);
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, UNIFORM_BYTES, g_host.weather_params, sizeof(g_host.weather_params));
 
     WGPUCommandEncoder enc = g_api.wgpuDeviceCreateCommandEncoder(g_host.device, NULL);
 
@@ -1461,10 +1635,20 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
         draw_slot_list(pass, g_host.cutout_list, g_host.cutout_list_count);
     }
 
-    /* Pass 4: Translucent (water, ice, stained glass, 3D Vanilla Fancy clouds, block-breaking cracks) */
+    /* Pass 4: Translucent (water, ice, stained glass, 3D Vanilla Fancy clouds, crystal beams, cracks) */
     if (g_host.translucent_pipeline && g_host.translucent_list_count > 0) {
         g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.translucent_pipeline);
         draw_slot_list(pass, g_host.translucent_list, g_host.translucent_list_count);
+    }
+
+    /* Pass 4.2: GPU-instanced Weather Curtains (`environment/rain.png`, `environment/snow.png`) */
+    if (g_host.weather_pipeline && g_host.weather_inst_count > 0 && g_host.weather_inst_buf && g_host.weather_unit_vbo && g_host.weather_unit_ibo) {
+        g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL);
+        g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.weather_pipeline);
+        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_host.weather_unit_vbo, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, g_host.weather_inst_buf, 0, (uint64_t)g_host.weather_inst_count * 32u);
+        g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, g_host.weather_unit_ibo, WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderDrawIndexed(pass, 12, g_host.weather_inst_count, 0, 0, 0);
     }
 
     MeshSlot *vm = &g_host.meshes[VIEWMODEL_GPU_SLOT];
