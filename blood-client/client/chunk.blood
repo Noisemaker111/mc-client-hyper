@@ -50,31 +50,130 @@ pub struct SectionKey {
     pub cz: i32
 }
 
-/// Dense `16x16x16` Minecraft 1.21.1 chunk section storing exact `u16` global block state IDs,
-/// 2,048-byte 4-bit `SkyLight` and `BlockLight` nibble arrays in Y-Z-X order, and a 4x4x4
-/// (`64`-entry) Vanilla biome kind grid.
+/// Compact `16x16x16` Minecraft 1.21.1 chunk section storing exact `u16` global block state IDs
+/// using Vanilla-style paletted compression (`pal_bits = 0` uniform, `4` = 2,048B 4-bit nibbles,
+/// `8` = 4,096B 8-bit indices, `16` = 8,192B direct `u16`), plus 4-bit `SkyLight` and `BlockLight`
+/// nibble arrays (with `0`-byte uniform sentinels) and a 4x4x4 (`64`-entry) biome grid.
 pub struct Chunk {
     pub blocks: Vec<u16>
+    pub palette: Vec<u16>
+    pub pal_data: Vec<u8>
+    pub pal_bits: u8
+    pub fill_block: u16
     pub sky_light: Vec<u8>
+    pub fill_sky: u8
     pub block_light: Vec<u8>
+    pub fill_blk: u8
     pub biomes: Vec<u8>
 }
 
 pub fn Chunk.new_empty() -> Chunk {
     Chunk {
-        blocks: Vec.filled<u16>(CHUNK_VOLUME, STATE_AIR),
-        sky_light: Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0xffu8),
-        block_light: Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0u8),
+        blocks: [],
+        palette: [],
+        pal_data: [],
+        pal_bits: 0u8,
+        fill_block: STATE_AIR,
+        sky_light: [],
+        fill_sky: 15u8,
+        block_light: [],
+        fill_blk: 0u8,
         biomes: Vec.filled<u8>(SECTION_BIOME_CELLS, BIOME_PLAINS),
     }
 }
 
 pub fn Chunk.new_dark() -> Chunk {
     Chunk {
-        blocks: Vec.filled<u16>(CHUNK_VOLUME, STATE_AIR),
-        sky_light: Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0u8),
-        block_light: Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0u8),
+        blocks: [],
+        palette: [],
+        pal_data: [],
+        pal_bits: 0u8,
+        fill_block: STATE_AIR,
+        sky_light: [],
+        fill_sky: 0u8,
+        block_light: [],
+        fill_blk: 0u8,
         biomes: Vec.filled<u8>(SECTION_BIOME_CELLS, BIOME_PLAINS),
+    }
+}
+
+pub fn Chunk.fill_all_blocks(mut c: Chunk, state_id: u16) {
+    c.blocks = []
+    c.palette = []
+    c.pal_data = []
+    c.pal_bits = 0u8
+    c.fill_block = state_id
+}
+
+pub fn Chunk.ensure_blocks_dense(mut c: Chunk) {
+    if c.pal_bits == 16u8 && c.blocks.len() == CHUNK_VOLUME {
+        return
+    }
+    let dense = Vec.filled<u16>(CHUNK_VOLUME, c.fill_block)
+    if c.pal_bits == 4u8 && c.pal_data.len() == LIGHT_ARRAY_BYTES {
+        let plen = c.palette.len()
+        for i in 0u64..CHUNK_VOLUME {
+            let pi = read_light_nibble(c.pal_data.view_of(), i).to_u64()
+            dense[i] = if pi < plen { c.palette[pi] } else { STATE_AIR }
+        }
+    } else if c.pal_bits == 8u8 && c.pal_data.len() == CHUNK_VOLUME {
+        let plen = c.palette.len()
+        for i in 0u64..CHUNK_VOLUME {
+            let pi = c.pal_data[i].to_u64()
+            dense[i] = if pi < plen { c.palette[pi] } else { STATE_AIR }
+        }
+    }
+    c.blocks = move dense
+    c.palette = []
+    c.pal_data = []
+    c.pal_bits = 16u8
+}
+
+pub fn Chunk.ensure_sky_dense(mut c: Chunk) {
+    if c.sky_light.len() == 0u64 {
+        let f = c.fill_sky & 0x0fu8
+        c.sky_light = Vec.filled<u8>(LIGHT_ARRAY_BYTES, f | (f << 4u8))
+    }
+}
+
+pub fn Chunk.ensure_blk_dense(mut c: Chunk) {
+    if c.block_light.len() == 0u64 {
+        let f = c.fill_blk & 0x0fu8
+        c.block_light = Vec.filled<u8>(LIGHT_ARRAY_BYTES, f | (f << 4u8))
+    }
+}
+
+/// Compacts `sky_light` / `block_light` back to 0 bytes when all 4,096 nibbles are identical.
+pub fn Chunk.compact_light(mut c: Chunk) {
+    if c.sky_light.len() == LIGHT_ARRAY_BYTES {
+        let b0 = c.sky_light[0u64]
+        let lo = b0 & 0x0fu8
+        if b0 == (lo | (lo << 4u8)) {
+            let all_same = for i in 1u64..LIGHT_ARRAY_BYTES {
+                if c.sky_light[i] != b0 { break false }
+            } else {
+                true
+            }
+            if all_same {
+                c.fill_sky = lo
+                c.sky_light = []
+            }
+        }
+    }
+    if c.block_light.len() == LIGHT_ARRAY_BYTES {
+        let b0 = c.block_light[0u64]
+        let lo = b0 & 0x0fu8
+        if b0 == (lo | (lo << 4u8)) {
+            let all_same = for i in 1u64..LIGHT_ARRAY_BYTES {
+                if c.block_light[i] != b0 { break false }
+            } else {
+                true
+            }
+            if all_same {
+                c.fill_blk = lo
+                c.block_light = []
+            }
+        }
     }
 }
 
@@ -105,13 +204,39 @@ pub fn write_light_nibble(mut arr: [u8], idx: u64, val: u8) {
     }
 }
 
+@inline
+pub fn Chunk.get_idx(c: Chunk, idx: u64) -> u16 {
+    if c.pal_bits == 0u8 { return c.fill_block }
+    if c.pal_bits == 4u8 {
+        let pi = read_light_nibble(c.pal_data.view_of(), idx).to_u64()
+        return if pi < c.palette.len() { c.palette[pi] } else { STATE_AIR }
+    }
+    if c.pal_bits == 8u8 {
+        let pi = c.pal_data[idx].to_u64()
+        return if pi < c.palette.len() { c.palette[pi] } else { STATE_AIR }
+    }
+    c.blocks[idx]
+}
+
+@inline
+pub fn Chunk.get_sky_idx(c: Chunk, idx: u64) -> u8 {
+    if c.sky_light.len() == 0u64 { return c.fill_sky }
+    read_light_nibble(c.sky_light.view_of(), idx)
+}
+
+@inline
+pub fn Chunk.get_blk_idx(c: Chunk, idx: u64) -> u8 {
+    if c.block_light.len() == 0u64 { return c.fill_blk }
+    read_light_nibble(c.block_light.view_of(), idx)
+}
+
 pub fn Chunk.get(c: Chunk, x: i64, y: i64, z: i64) -> u16 {
     if x < 0 || y < 0 || z < 0 { return STATE_AIR }
     let ux = x.to_u64()
     let uy = y.to_u64()
     let uz = z.to_u64()
     if ux >= CHUNK_SIZE || uy >= CHUNK_SIZE || uz >= CHUNK_SIZE { return STATE_AIR }
-    c.blocks[chunk_index(ux, uy, uz)]
+    c.get_idx(chunk_index(ux, uy, uz))
 }
 
 pub fn Chunk.set(mut c: Chunk, x: i64, y: i64, z: i64, state_id: u16) {
@@ -120,34 +245,88 @@ pub fn Chunk.set(mut c: Chunk, x: i64, y: i64, z: i64, state_id: u16) {
     let uy = y.to_u64()
     let uz = z.to_u64()
     if ux >= CHUNK_SIZE || uy >= CHUNK_SIZE || uz >= CHUNK_SIZE { return }
-    c.blocks[chunk_index(ux, uy, uz)] = state_id
+    let idx = chunk_index(ux, uy, uz)
+    if c.pal_bits == 0u8 {
+        if state_id == c.fill_block { return }
+        c.palette = [c.fill_block, state_id]
+        c.pal_data = Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0u8)
+        c.pal_bits = 4u8
+        write_light_nibble(mut c.pal_data.items.slice_mut(0u64, LIGHT_ARRAY_BYTES), idx, 1u8)
+        return
+    }
+    if c.pal_bits == 4u8 {
+        let found: i64 = for pi in 0u64..c.palette.len() {
+            if c.palette[pi] == state_id { break pi.to_i64() }
+        } else {
+            -1i64
+        }
+        if found >= 0i64 {
+            write_light_nibble(mut c.pal_data.items.slice_mut(0u64, LIGHT_ARRAY_BYTES), idx, found.to_u8())
+            return
+        }
+        if c.palette.len() < 16u64 {
+            let ni = c.palette.len().to_u8()
+            c.palette.push(state_id)
+            write_light_nibble(mut c.pal_data.items.slice_mut(0u64, LIGHT_ARRAY_BYTES), idx, ni)
+            return
+        }
+        c.ensure_blocks_dense()
+    } else if c.pal_bits == 8u8 {
+        let found: i64 = for pi in 0u64..c.palette.len() {
+            if c.palette[pi] == state_id { break pi.to_i64() }
+        } else {
+            -1i64
+        }
+        if found >= 0i64 {
+            c.pal_data[idx] = found.to_u8()
+            return
+        }
+        if c.palette.len() < 256u64 {
+            let ni = c.palette.len().to_u8()
+            c.palette.push(state_id)
+            c.pal_data[idx] = ni
+            return
+        }
+        c.ensure_blocks_dense()
+    }
+    c.blocks[idx] = state_id
 }
 
 pub fn Chunk.get_sky_light(c: Chunk, x: i64, y: i64, z: i64) -> u8 {
     if x < 0 || y < 0 || z < 0 || x >= 16 || y >= 16 || z >= 16 { return 15u8 }
-    read_light_nibble(c.sky_light.view_of(), chunk_index(x.to_u64(), y.to_u64(), z.to_u64()))
+    c.get_sky_idx(chunk_index(x.to_u64(), y.to_u64(), z.to_u64()))
 }
 
 pub fn Chunk.set_sky_light(mut c: Chunk, x: i64, y: i64, z: i64, level: u8) {
     if x < 0 || y < 0 || z < 0 || x >= 16 || y >= 16 || z >= 16 { return }
+    let lv = level & 0x0fu8
+    if c.sky_light.len() == 0u64 {
+        if lv == c.fill_sky { return }
+        c.ensure_sky_dense()
+    }
     write_light_nibble(
         mut c.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES),
         chunk_index(x.to_u64(), y.to_u64(), z.to_u64()),
-        level,
+        lv,
     )
 }
 
 pub fn Chunk.get_block_light(c: Chunk, x: i64, y: i64, z: i64) -> u8 {
     if x < 0 || y < 0 || z < 0 || x >= 16 || y >= 16 || z >= 16 { return 0u8 }
-    read_light_nibble(c.block_light.view_of(), chunk_index(x.to_u64(), y.to_u64(), z.to_u64()))
+    c.get_blk_idx(chunk_index(x.to_u64(), y.to_u64(), z.to_u64()))
 }
 
 pub fn Chunk.set_block_light(mut c: Chunk, x: i64, y: i64, z: i64, level: u8) {
     if x < 0 || y < 0 || z < 0 || x >= 16 || y >= 16 || z >= 16 { return }
+    let lv = level & 0x0fu8
+    if c.block_light.len() == 0u64 {
+        if lv == c.fill_blk { return }
+        c.ensure_blk_dense()
+    }
     write_light_nibble(
         mut c.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES),
         chunk_index(x.to_u64(), y.to_u64(), z.to_u64()),
-        level,
+        lv,
     )
 }
 
@@ -164,7 +343,28 @@ pub fn Chunk.set_biome_quart(mut c: Chunk, qx: u64, qy: u64, qz: u64, kind: u8) 
 }
 
 pub fn Chunk.solid_count(c: Chunk) -> u64 {
+    if c.pal_bits == 0u8 {
+        return if is_air_state(c.fill_block) { 0u64 } else { CHUNK_VOLUME }
+    }
     let count: u64 = 0u64
+    if c.pal_bits == 4u8 {
+        let plen = c.palette.len()
+        for i in 0u64..CHUNK_VOLUME {
+            let pi = read_light_nibble(c.pal_data.view_of(), i).to_u64()
+            let st = if pi < plen { c.palette[pi] } else { STATE_AIR }
+            if !is_air_state(st) { count += 1u64 }
+        }
+        return count
+    }
+    if c.pal_bits == 8u8 {
+        let plen = c.palette.len()
+        for i in 0u64..CHUNK_VOLUME {
+            let pi = c.pal_data[i].to_u64()
+            let st = if pi < plen { c.palette[pi] } else { STATE_AIR }
+            if !is_air_state(st) { count += 1u64 }
+        }
+        return count
+    }
     for i in 0u64..CHUNK_VOLUME {
         if !is_air_state(c.blocks[i]) {
             count += 1u64

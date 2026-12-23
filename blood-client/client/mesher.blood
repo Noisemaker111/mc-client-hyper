@@ -228,30 +228,100 @@ priv fn push_lit_quad(
     }
 }
 
-priv fn mask_can_merge(a: CellMask, b: CellMask) -> bool {
-    if !a.filled || !b.filled { return false }
-    if a.tile_id != b.tile_id || a.tint_rgb != b.tint_rgb { return false }
-    if a.ao0 != a.ao1 || a.ao0 != a.ao2 || a.ao0 != a.ao3 { return false }
-    if a.sky0 != a.sky1 || a.sky0 != a.sky2 || a.sky0 != a.sky3 { return false }
-    if a.blk0 != a.blk1 || a.blk0 != a.blk2 || a.blk0 != a.blk3 { return false }
-    a.ao0 == b.ao0 && a.ao1 == b.ao1 && a.ao2 == b.ao2 && a.ao3 == b.ao3
+priv fn mask_same_cell(a: CellMask, b: CellMask) -> bool {
+    a.filled && b.filled
+        && a.tile_id == b.tile_id && a.tint_rgb == b.tint_rgb
+        && a.ao0 == b.ao0 && a.ao1 == b.ao1 && a.ao2 == b.ao2 && a.ao3 == b.ao3
         && a.sky0 == b.sky0 && a.sky1 == b.sky1 && a.sky2 == b.sky2 && a.sky3 == b.sky3
         && a.blk0 == b.blk0 && a.blk1 == b.blk1 && a.blk2 == b.blk2 && a.blk3 == b.blk3
 }
 
-/// Serializes `Vertex` array into tightly packed 32-byte little-endian bytes for WebGPU upload.
+/// True when vertex AO/light is constant along the horizontal `u` axis (`p0==p3` and `p1==p2`),
+/// allowing exact horizontal greedy strip merging with bit-identical smooth shading.
+priv fn mask_is_u_const(a: CellMask) -> bool {
+    a.ao0 == a.ao3 && a.ao1 == a.ao2
+        && a.sky0 == a.sky3 && a.sky1 == a.sky2
+        && a.blk0 == a.blk3 && a.blk1 == a.blk2
+}
+
+/// True when vertex AO/light is constant along the vertical `v` axis (`p0==p1` and `p3==p2`),
+/// allowing exact vertical greedy strip merging with bit-identical smooth shading.
+priv fn mask_is_v_const(a: CellMask) -> bool {
+    a.ao0 == a.ao1 && a.ao3 == a.ao2
+        && a.sky0 == a.sky1 && a.sky3 == a.sky2
+        && a.blk0 == a.blk1 && a.blk3 == a.blk2
+}
+
+@derive(Copy, Eq)
+priv struct SimpleFaceMask {
+    filled: bool
+    render_pass: u8
+    lowered_top: bool
+    tile_id: u32
+    tint_rgb: u32
+    sky8: u8
+    blk8: u8
+}
+
+priv fn empty_simple_mask() -> SimpleFaceMask {
+    SimpleFaceMask {
+        filled: false,
+        render_pass: PASS_AIR,
+        lowered_top: false,
+        tile_id: 0u32,
+        tint_rgb: 0xff_ffffu32,
+        sky8: 0u8,
+        blk8: 0u8,
+    }
+}
+
+priv fn simple_mask_can_merge(a: SimpleFaceMask, b: SimpleFaceMask) -> bool {
+    a.filled && b.filled
+        && a.render_pass == b.render_pass
+        && a.lowered_top == b.lowered_top
+        && a.tile_id == b.tile_id
+        && a.tint_rgb == b.tint_rgb
+        && a.sky8 == b.sky8
+        && a.blk8 == b.blk8
+}
+
+/// Serializes `Vertex` array into compact 24-byte little-endian GPU vertices (-25% VRAM & staging):
+///   - bytes  0..11: `pos: vec3<f32>`
+///   - bytes 12..15: `uv_packed: u32` (`u16(u * 2048)` | `u16(v * 2048) << 16`, bit-exact for 1024px atlas & 16x16 greedy tiles)
+///   - bytes 16..19: `packed_color: u32` (tint RGB + shade_ao)
+///   - bytes 20..23: `packed_tile_meta: u32` (bits 0..11 tile12 [4095=cloud], 12..14 ndir, 15 direct_uv, 16 raw_atlas, 17 no_shadow, 18..24 sky7, 25..31 blk7)
+priv fn pack_uv_fixed11(val: f32) -> u32 {
+    let scaled = (val * 2048.0f32 + 0.5f32).to_i64()
+    if scaled < 0i64 { return 0u32 }
+    if scaled > 65_535i64 { return 65_535u32 }
+    scaled.to_u32()
+}
+
 pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(verts.len() * 32u64)
+    let b = std.bytes.Bytes.with_capacity(verts.len() * 24u64)
     for i in 0u64..verts.len() {
         let v = verts[i]
+        let uv_p = pack_uv_fixed11(v.u) | (pack_uv_fixed11(v.v) << 16u32)
+        let tile12: u32 = if v.tile_id == TILE_CLOUD_SENTINEL { 4_095u32 } else { v.tile_id & 4_095u32 }
+        let ndir: u32 = v.packed_meta & 7u32
+        let direct_bit: u32 = (v.packed_meta >> 5u32) & 1u32
+        let raw_bit: u32 = (v.packed_meta >> 6u32) & 1u32
+        let nosh_bit: u32 = (v.packed_meta >> 7u32) & 1u32
+        let sky7: u32 = ((v.packed_meta >> 8u32) & 255u32) >> 1u32
+        let blk7: u32 = ((v.packed_meta >> 16u32) & 255u32) >> 1u32
+        let tm: u32 = tile12
+            | (ndir << 12u32)
+            | (direct_bit << 15u32)
+            | (raw_bit << 16u32)
+            | (nosh_bit << 17u32)
+            | (sky7 << 18u32)
+            | (blk7 << 25u32)
         b.push_u32_le(v.x.to_bits())
         b.push_u32_le(v.y.to_bits())
         b.push_u32_le(v.z.to_bits())
-        b.push_u32_le(v.u.to_bits())
-        b.push_u32_le(v.v.to_bits())
-        b.push_u32_le(v.tile_id)
+        b.push_u32_le(uv_p)
         b.push_u32_le(v.packed_color)
-        b.push_u32_le(v.packed_meta)
+        b.push_u32_le(tm)
     }
     std.bytes.Bytes.into_vec(move b)
 }
@@ -271,6 +341,7 @@ pub fn pack_indices_bytes(inds: [u32]) -> Vec<u8> {
 pub struct SectionMeshJob {
     pub key: SectionKey
     pub chunk: Chunk
+    pub cull_buried_dark_caves: bool
     pub biome_grid: Vec<u8> // 144 bytes: 4 Y-quarts x 6 Z-quarts (-1..=4) x 6 X-quarts (-1..=4)
     pub pos_y: Vec<u16>
     pub neg_y: Vec<u16>
@@ -735,9 +806,6 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         continue
                     }
 
-                    any_in_slice = true
-                    op_raw += 1u64
-                    let tile = m.face_tile(face_dir)
                     let (ao0, s0, b0) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz, -vx, -vy, -vz)
                     let (ao1, s1, b1) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz,  vx,  vy,  vz)
                     let (ao2, s2, b2) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz,  vx,  vy,  vz)
@@ -747,6 +815,17 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let fb1 = if em_u8 > b1 { em_u8 } else { b1 }
                     let fb2 = if em_u8 > b2 { em_u8 } else { b2 }
                     let fb3 = if em_u8 > b3 { em_u8 } else { b3 }
+                    if job.cull_buried_dark_caves && (job.key.sy * 16 + by.to_i32()) < 54
+                        && s0 == 0u8 && s1 == 0u8 && s2 == 0u8 && s3 == 0u8
+                        && fb0 == 0u8 && fb1 == 0u8 && fb2 == 0u8 && fb3 == 0u8
+                    {
+                        mask[idx] = empty_mask()
+                        continue
+                    }
+
+                    any_in_slice = true
+                    op_raw += 1u64
+                    let tile = m.face_tile(face_dir)
 
                     // For 2-layer grass_block: top face uses smooth 3x3 biome tint; base side is untinted dirt
                     // while `overlay_side_tile` emits a smooth 3x3 biome-tinted grass lip in the Cutout pass!
@@ -807,22 +886,26 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
 
                     let w: i64 = 1
-                    while ui + w < 16 {
-                        let next_c = mask[(vi * 16 + ui + w).to_u64()]
-                        if !mask_can_merge(cell, next_c) { break }
-                        w += 1
+                    if mask_is_u_const(cell) {
+                        while ui + w < 16 {
+                            let next_c = mask[(vi * 16 + ui + w).to_u64()]
+                            if !mask_same_cell(cell, next_c) { break }
+                            w += 1
+                        }
                     }
 
                     let h: i64 = 1
-                    while vi + h < 16 {
-                        let row_ok: bool = for du in 0i64..w {
-                            let c2 = mask[((vi + h) * 16 + ui + du).to_u64()]
-                            if !mask_can_merge(cell, c2) { break false }
-                        } else {
-                            true
+                    if mask_is_v_const(cell) {
+                        while vi + h < 16 {
+                            let row_ok: bool = for du in 0i64..w {
+                                let c2 = mask[((vi + h) * 16 + ui + du).to_u64()]
+                                if !mask_same_cell(cell, c2) { break false }
+                            } else {
+                                true
+                            }
+                            if !row_ok { break }
+                            h += 1
                         }
-                        if !row_ok { break }
-                        h += 1
                     }
 
                     for dv in 0i64..h {
@@ -918,10 +1001,249 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
         }
     }
 
-    // 2. Non-opaque & non-cube pass: Cutout cubes (Fancy leaves, glass), Translucent cubes/fluids
-    //    (animated water/lava, ice, stained glass), Cross vegetation, Mojang JSON rotated
-    //    multi-element models (stairs, slabs, doors, wall torches, snow layers, rails),
-    //    and Mojang JSON multipart models (fences, cobblestone walls, glass panes, iron bars)!
+    // 2. Greedy-meshed Cutout full cubes (Fancy leaves, glass) + Translucent fluids/cubes
+    //    (animated water, ice, stained glass) + Opaque fluids (lava) across all 6 face directions!
+    //    Collapses large rivers, lakes, oceans, and tree canopies into compact greedy quads.
+    let smask: Vec<SimpleFaceMask> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        smask.push(empty_simple_mask())
+    }
+
+    for face_dir in 0u32..6u32 {
+        for slice in 0i64..16i64 {
+            let any_s = false
+            for vi in 0i64..16i64 {
+                for ui in 0i64..16i64 {
+                    let coords: (i64, i64, i64, i64, i64, i64) = if face_dir == 0u32 {
+                        (ui, slice, vi, ui, slice + 1, vi)
+                    } else if face_dir == 1u32 {
+                        (ui, slice, 15 - vi, ui, slice - 1, 15 - vi)
+                    } else if face_dir == 2u32 {
+                        (slice, 15 - vi, 15 - ui, slice + 1, 15 - vi, 15 - ui)
+                    } else if face_dir == 3u32 {
+                        (slice, 15 - vi, ui, slice - 1, 15 - vi, ui)
+                    } else if face_dir == 4u32 {
+                        (ui, 15 - vi, slice, ui, 15 - vi, slice + 1)
+                    } else {
+                        (15 - ui, 15 - vi, slice, 15 - ui, 15 - vi, slice - 1)
+                    }
+                    let (bx, by, bz, nx, ny, nz) = coords
+                    let idx: u64 = (vi * 16 + ui).to_u64()
+                    let raw_st = job.chunk.get(bx, by, bz)
+                    if is_air_state(raw_st) {
+                        smask[idx] = empty_simple_mask()
+                        continue
+                    }
+                    let m = reg.model_for_state(raw_st)
+                    let is_simple_non_opaque = m.render_pass != PASS_AIR
+                        && !(m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE)
+                        && (m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID)
+                    if !is_simple_non_opaque {
+                        smask[idx] = empty_simple_mask()
+                        continue
+                    }
+                    let nb_st = section_job_get_state(job, nx, ny, nz)
+                    let nb_m = reg.model_for_state(nb_st)
+                    if should_cull_against_neighbor(raw_st, m, nb_st, nb_m) {
+                        smask[idx] = empty_simple_mask()
+                        continue
+                    }
+
+                    let is_fluid = m.shape_kind == SHAPE_FLUID
+                    let lowered = if is_fluid {
+                        let above_st = section_job_get_state(job, bx, by + 1, bz)
+                        let above_m = reg.model_for_state(above_st)
+                        let above_fills = (above_m.shape_kind == SHAPE_FLUID && above_m.render_pass == m.render_pass) || above_m.shape_kind == SHAPE_FULL_CUBE
+                        !above_fills
+                    } else {
+                        false
+                    }
+                    let (ns, nb) = section_job_get_light(job, nx, ny, nz)
+                    let eff_blk = if m.light_emission > nb { m.light_emission } else { nb }
+                    if job.cull_buried_dark_caves && (job.key.sy * 16 + by.to_i32()) < 54 && ns == 0u8 && eff_blk == 0u8 {
+                        smask[idx] = empty_simple_mask()
+                        continue
+                    }
+                    let s8 = vanilla_light_to_u8(ns.to_f32())
+                    let b8 = vanilla_light_to_u8(eff_blk.to_f32())
+                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
+                    let tile = m.face_tile(face_dir)
+
+                    any_s = true
+                    if m.render_pass == PASS_TRANSLUCENT {
+                        tr_raw += 1u64
+                    } else if m.render_pass == PASS_OPAQUE {
+                        op_raw += 1u64
+                    } else {
+                        cut_raw += 1u64
+                    }
+                    smask[idx] = SimpleFaceMask {
+                        filled: true,
+                        render_pass: m.render_pass,
+                        lowered_top: lowered,
+                        tile_id: tile,
+                        tint_rgb: pack_rgb_u32(tr, tg, tb),
+                        sky8: s8,
+                        blk8: b8,
+                    }
+                }
+            }
+
+            if !any_s { continue }
+
+            for vi in 0i64..16i64 {
+                let ui: i64 = 0
+                while ui < 16 {
+                    let start_idx: u64 = (vi * 16 + ui).to_u64()
+                    let cell = smask[start_idx]
+                    if !cell.filled {
+                        ui += 1
+                        continue
+                    }
+
+                    let w: i64 = 1
+                    while ui + w < 16 {
+                        let next_c = smask[(vi * 16 + ui + w).to_u64()]
+                        if !simple_mask_can_merge(cell, next_c) { break }
+                        w += 1
+                    }
+
+                    // Side faces of lowered fluid blocks (`y_top = y + 0.875`) merge horizontally only (`h = 1`).
+                    let allow_v_merge = !(cell.lowered_top && face_dir >= 2u32)
+                    let h: i64 = 1
+                    if allow_v_merge {
+                        while vi + h < 16 {
+                            let row_ok: bool = for du in 0i64..w {
+                                let c2 = smask[((vi + h) * 16 + ui + du).to_u64()]
+                                if !simple_mask_can_merge(cell, c2) { break false }
+                            } else {
+                                true
+                            }
+                            if !row_ok { break }
+                            h += 1
+                        }
+                    }
+
+                    for dv in 0i64..h {
+                        for du in 0i64..w {
+                            smask[((vi + dv) * 16 + ui + du).to_u64()] = empty_simple_mask()
+                        }
+                    }
+
+                    let sf = slice.to_f32()
+                    let uf = ui.to_f32()
+                    let vf = vi.to_f32()
+                    let wf = w.to_f32()
+                    let hf = h.to_f32()
+                    let top_drop: f32 = if cell.lowered_top { 0.125f32 } else { 0.0f32 }
+
+                    let (p0, p1, p2, p3) = if face_dir == 0u32 {
+                        let y_top = sf + 1.0f32 - top_drop
+                        (
+                            (ox + uf,      oy + y_top, oz + vf),
+                            (ox + uf,      oy + y_top, oz + vf + hf),
+                            (ox + uf + wf, oy + y_top, oz + vf + hf),
+                            (ox + uf + wf, oy + y_top, oz + vf),
+                        )
+                    } else if face_dir == 1u32 {
+                        let z0 = 16.0f32 - vf
+                        let z1 = 16.0f32 - (vf + hf)
+                        (
+                            (ox + uf,      oy + sf, oz + z0),
+                            (ox + uf,      oy + sf, oz + z1),
+                            (ox + uf + wf, oy + sf, oz + z1),
+                            (ox + uf + wf, oy + sf, oz + z0),
+                        )
+                    } else if face_dir == 2u32 {
+                        let x_p = sf + 1.0f32
+                        let z0 = 16.0f32 - uf
+                        let z1 = 16.0f32 - (uf + wf)
+                        let y1 = 16.0f32 - (vf + hf)
+                        let y0 = 16.0f32 - vf - top_drop
+                        (
+                            (ox + x_p, oy + y0, oz + z0),
+                            (ox + x_p, oy + y1, oz + z0),
+                            (ox + x_p, oy + y1, oz + z1),
+                            (ox + x_p, oy + y0, oz + z1),
+                        )
+                    } else if face_dir == 3u32 {
+                        let y1 = 16.0f32 - (vf + hf)
+                        let y0 = 16.0f32 - vf - top_drop
+                        (
+                            (ox + sf, oy + y0, oz + uf),
+                            (ox + sf, oy + y1, oz + uf),
+                            (ox + sf, oy + y1, oz + uf + wf),
+                            (ox + sf, oy + y0, oz + uf + wf),
+                        )
+                    } else if face_dir == 4u32 {
+                        let z_p = sf + 1.0f32
+                        let y1 = 16.0f32 - (vf + hf)
+                        let y0 = 16.0f32 - vf - top_drop
+                        (
+                            (ox + uf,      oy + y0, oz + z_p),
+                            (ox + uf,      oy + y1, oz + z_p),
+                            (ox + uf + wf, oy + y1, oz + z_p),
+                            (ox + uf + wf, oy + y0, oz + z_p),
+                        )
+                    } else {
+                        let x0 = 16.0f32 - uf
+                        let x1 = 16.0f32 - (uf + wf)
+                        let y1 = 16.0f32 - (vf + hf)
+                        let y0 = 16.0f32 - vf - top_drop
+                        (
+                            (ox + x0, oy + y0, oz + sf),
+                            (ox + x0, oy + y1, oz + sf),
+                            (ox + x1, oy + y1, oz + sf),
+                            (ox + x1, oy + y0, oz + sf),
+                        )
+                    }
+
+                    let tr = (cell.tint_rgb & 255u32).to_u8()
+                    let tg = ((cell.tint_rgb >> 8u32) & 255u32).to_u8()
+                    let tb = ((cell.tint_rgb >> 16u32) & 255u32).to_u8()
+                    let s8 = cell.sky8
+                    let b8 = cell.blk8
+                    let direct = (w == 1 && h == 1)
+                    let u1_f = if direct { 1.0f32 } else { wf }
+                    let v1_f = if direct { 1.0f32 } else { hf }
+
+                    if cell.render_pass == PASS_TRANSLUCENT {
+                        push_lit_quad(
+                            mut tr_verts, mut tr_inds, p0, p1, p2, p3,
+                            0.0f32, 0.0f32, u1_f, v1_f,
+                            cell.tile_id, face_dir, PASS_TRANSLUCENT, direct, true,
+                            tr, tg, tb,
+                            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+                        )
+                        tr_quads += 1u64
+                    } else if cell.render_pass == PASS_OPAQUE {
+                        push_lit_quad(
+                            mut op_verts, mut op_inds, p0, p1, p2, p3,
+                            0.0f32, 0.0f32, u1_f, v1_f,
+                            cell.tile_id, face_dir, PASS_OPAQUE, direct, true,
+                            tr, tg, tb,
+                            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+                        )
+                        op_quads += 1u64
+                    } else {
+                        push_lit_quad(
+                            mut cut_verts, mut cut_inds, p0, p1, p2, p3,
+                            0.0f32, 0.0f32, u1_f, v1_f,
+                            cell.tile_id, face_dir, PASS_CUTOUT, direct, true,
+                            tr, tg, tb,
+                            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+                        )
+                        cut_quads += 1u64
+                    }
+                    ui += w
+                }
+            }
+        }
+    }
+
+    // 3. Non-cube pass: Cross vegetation, Mojang JSON rotated multi-element models
+    //    (stairs, slabs, doors, wall torches, snow layers, rails), and Mojang JSON multipart models
+    //    (fences, cobblestone walls, glass panes, iron bars)!
     for by in 0i64..16i64 {
         let wy = oy + by.to_f32()
         for bz in 0i64..16i64 {
@@ -930,7 +1252,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 let raw_st = job.chunk.get(bx, by, bz)
                 if is_air_state(raw_st) { continue }
                 let m = reg.model_for_state(raw_st)
-                if m.render_pass == PASS_AIR || (m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE) {
+                if m.render_pass == PASS_AIR || m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID {
                     continue
                 }
                 let wx = ox + bx.to_f32()
@@ -989,76 +1311,6 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                             }
                         }
                     }
-                } else {
-                    // Full-cube Cutout (Fancy leaves, glass) OR Translucent (water, ice, stained glass) OR Lava fluid.
-                    let is_fluid = m.shape_kind == SHAPE_FLUID
-                    let above_st = section_job_get_state(job, bx, by + 1, bz)
-                    let above_m = reg.model_for_state(above_st)
-                    let above_fills = is_fluid && ((above_m.shape_kind == SHAPE_FLUID && above_m.render_pass == m.render_pass) || above_m.shape_kind == SHAPE_FULL_CUBE)
-                    let y_top = if is_fluid && !above_fills { wy + 0.875f32 } else { wy + 1.0f32 }
-                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
-
-                    for fd in 0u32..6u32 {
-                        let (ndx, ndy, ndz) = neighbor_offset_for_dir(fd)
-                        let nx = bx + ndx; let ny = by + ndy; let nz = bz + ndz
-                        let nb_st = section_job_get_state(job, nx, ny, nz)
-                        let nb_m = reg.model_for_state(nb_st)
-                        if should_cull_against_neighbor(raw_st, m, nb_st, nb_m) {
-                            continue
-                        }
-
-                        let (ns, nb) = section_job_get_light(job, nx, ny, nz)
-                        let eff_blk = if m.light_emission > nb { m.light_emission } else { nb }
-                        let s8 = vanilla_light_to_u8(ns.to_f32())
-                        let b8 = vanilla_light_to_u8(eff_blk.to_f32())
-                        let tile = m.face_tile(fd)
-
-                        let (p0, p1, p2, p3) = if fd == 0u32 {
-                            ((wx, y_top, wz), (wx, y_top, wz + 1.0f32), (wx + 1.0f32, y_top, wz + 1.0f32), (wx + 1.0f32, y_top, wz))
-                        } else if fd == 1u32 {
-                            ((wx, wy, wz + 1.0f32), (wx, wy, wz), (wx + 1.0f32, wy, wz), (wx + 1.0f32, wy, wz + 1.0f32))
-                        } else if fd == 2u32 {
-                            ((wx + 1.0f32, y_top, wz + 1.0f32), (wx + 1.0f32, wy, wz + 1.0f32), (wx + 1.0f32, wy, wz), (wx + 1.0f32, y_top, wz))
-                        } else if fd == 3u32 {
-                            ((wx, y_top, wz), (wx, wy, wz), (wx, wy, wz + 1.0f32), (wx, y_top, wz + 1.0f32))
-                        } else if fd == 4u32 {
-                            ((wx, y_top, wz + 1.0f32), (wx, wy, wz + 1.0f32), (wx + 1.0f32, wy, wz + 1.0f32), (wx + 1.0f32, y_top, wz + 1.0f32))
-                        } else {
-                            ((wx + 1.0f32, y_top, wz), (wx + 1.0f32, wy, wz), (wx, wy, wz), (wx, y_top, wz))
-                        }
-
-                        if m.render_pass == PASS_TRANSLUCENT {
-                            push_lit_quad(
-                                mut tr_verts, mut tr_inds, p0, p1, p2, p3,
-                                0.0f32, 0.0f32, 1.0f32, 1.0f32,
-                                tile, fd, PASS_TRANSLUCENT, true, true,
-                                tr, tg, tb,
-                                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                            )
-                            tr_raw += 1u64
-                            tr_quads += 1u64
-                        } else if m.render_pass == PASS_OPAQUE {
-                            push_lit_quad(
-                                mut op_verts, mut op_inds, p0, p1, p2, p3,
-                                0.0f32, 0.0f32, 1.0f32, 1.0f32,
-                                tile, fd, PASS_OPAQUE, true, true,
-                                tr, tg, tb,
-                                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                            )
-                            op_raw += 1u64
-                            op_quads += 1u64
-                        } else {
-                            push_lit_quad(
-                                mut cut_verts, mut cut_inds, p0, p1, p2, p3,
-                                0.0f32, 0.0f32, 1.0f32, 1.0f32,
-                                tile, fd, PASS_CUTOUT, true, true,
-                                tr, tg, tb,
-                                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                            )
-                            cut_raw += 1u64
-                            cut_quads += 1u64
-                        }
-                    }
                 }
             }
         }
@@ -1081,9 +1333,9 @@ priv fn extract_y_slice_blocks(sections: Map<SectionKey, Chunk>, key: SectionKey
     for z in 0i64..16i64 {
         for x in 0i64..16i64 {
             let idx = chunk_index(x.to_u64(), y.to_u64(), z.to_u64())
-            blks.push(c.blocks[idx])
-            skys.push(read_light_nibble(c.sky_light.view_of(), idx))
-            blkl.push(read_light_nibble(c.block_light.view_of(), idx))
+            blks.push(c.get_idx(idx))
+            skys.push(c.get_sky_idx(idx))
+            blkl.push(c.get_blk_idx(idx))
         }
     }
     (blks, skys, blkl)
@@ -1099,9 +1351,9 @@ priv fn extract_x_slice_blocks(sections: Map<SectionKey, Chunk>, key: SectionKey
     for y in 0i64..16i64 {
         for z in 0i64..16i64 {
             let idx = chunk_index(x.to_u64(), y.to_u64(), z.to_u64())
-            blks.push(c.blocks[idx])
-            skys.push(read_light_nibble(c.sky_light.view_of(), idx))
-            blkl.push(read_light_nibble(c.block_light.view_of(), idx))
+            blks.push(c.get_idx(idx))
+            skys.push(c.get_sky_idx(idx))
+            blkl.push(c.get_blk_idx(idx))
         }
     }
     (blks, skys, blkl)
@@ -1117,9 +1369,9 @@ priv fn extract_z_slice_blocks(sections: Map<SectionKey, Chunk>, key: SectionKey
     for y in 0i64..16i64 {
         for x in 0i64..16i64 {
             let idx = chunk_index(x.to_u64(), y.to_u64(), z.to_u64())
-            blks.push(c.blocks[idx])
-            skys.push(read_light_nibble(c.sky_light.view_of(), idx))
-            blkl.push(read_light_nibble(c.block_light.view_of(), idx))
+            blks.push(c.get_idx(idx))
+            skys.push(c.get_sky_idx(idx))
+            blkl.push(c.get_blk_idx(idx))
         }
     }
     (blks, skys, blkl)
@@ -1158,7 +1410,7 @@ priv fn build_job_biome_grid(sections: Map<SectionKey, Chunk>, key: SectionKey, 
 
 /// Builds a self-contained `SectionMeshJob` for `key` with all 6 cross-section neighbor block/light
 /// slices AND the `4x6x6` cross-chunk biome neighborhood!
-pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey) -> Option<SectionMeshJob> {
+pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey, cull_buried_dark_caves: bool) -> Option<SectionMeshJob> {
     let .Some(chunk) = sections.lookup(key) else {
         return .None
     }
@@ -1170,7 +1422,7 @@ pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey)
     let (pos_z, pos_z_sky, pos_z_blk) = extract_z_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz + 1 }, 0)
     let (neg_z, neg_z_sky, neg_z_blk) = extract_z_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz - 1 }, 15)
     .Some(SectionMeshJob {
-        key, chunk, biome_grid,
+        key, chunk, cull_buried_dark_caves, biome_grid,
         pos_y, neg_y, pos_x, neg_x, pos_z, neg_z,
         pos_y_sky, neg_y_sky, pos_x_sky, neg_x_sky, pos_z_sky, neg_z_sky,
         pos_y_blk, neg_y_blk, pos_x_blk, neg_x_blk, pos_z_blk, neg_z_blk,
@@ -1266,7 +1518,7 @@ pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], center_x: f32, center_z: f
     let cell_h: f32 = 4.0f32
     let base_gx = (center_x / cell_sz).to_i64().to_i32()
     let base_gz = (center_z / cell_sz).to_i64().to_i32()
-    let radius: i32 = 22
+    let radius: i32 = 28
     let c_bot = pack_vertex_color(255u8, 255u8, 255u8, 0.72f32)
     let c_ew = pack_vertex_color(255u8, 255u8, 255u8, 0.88f32)
     let c_ns = pack_vertex_color(255u8, 255u8, 255u8, 0.82f32)
@@ -1347,6 +1599,10 @@ pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], center_x: f32, center_z: f
                 quads += 1u64
             }
         }
+    }
+
+    for v in mut verts {
+        v.packed_meta = v.packed_meta | 128u32
     }
 
     ChunkMesh {

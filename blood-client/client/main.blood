@@ -183,6 +183,8 @@ priv fn push_draw_lists_3pass(
     mut op_slots: std.bytes.Bytes,
     mut cut_slots: std.bytes.Bytes,
     mut tr_slots: std.bytes.Bytes,
+    mut sh_op_slots: std.bytes.Bytes,
+    mut sh_cut_slots: std.bytes.Bytes,
 ) -> (u64, u32, u32, u32) needs { WgpuHost } {
     let (vis, oc, cc, tc) = world.cull_visible_slots_3pass(
         cam.frustum(),
@@ -195,6 +197,17 @@ priv fn push_draw_lists_3pass(
     let _ = WgpuHost.set_draw_list(op_slots.view_of(), oc)
     let _ = WgpuHost.set_cutout_draw_list(cut_slots.view_of(), cc)
     let _ = WgpuHost.set_translucent_draw_list(tr_slots.view_of(), tc)
+
+    let sh_center = compute_shadow_center(cam)
+    let (soc, scc) = world.cull_shadow_slots(
+        sh_center.x,
+        sh_center.z,
+        SHADOW_RADIUS_BLOCKS,
+        mut sh_op_slots,
+        mut sh_cut_slots,
+    )
+    let _ = WgpuHost.set_shadow_opaque_draw_list(sh_op_slots.view_of(), soc)
+    let _ = WgpuHost.set_shadow_cutout_draw_list(sh_cut_slots.view_of(), scc)
     (vis, oc, cc, tc)
 }
 
@@ -212,9 +225,12 @@ priv fn run_live_headless_client(
     settle_ms: u64,
     eye_csv: str,
     look_csv: str,
+    sun_csv: str,
     selected_slot_in: u32,
     held_tool_name: str,
     crack_stage_in: i32,
+    armor_override: i32,
+    air_override: i32,
     show_f3: bool,
     demo_edit: bool,
     out_path: str,
@@ -236,7 +252,40 @@ priv fn run_live_headless_client(
     }
     let t_atlas1 = std.sys.Clock.now()
 
-    // 2. Connect live over MC 1.21.1 (protocol 767) and stream real Vanilla `.mca` chunks.
+    // 2. Initialize WebGPU host & upload real 1024x1024 Mojang atlas BEFORE chunk streaming
+    //    so one-time GPU driver shader-compilation memory doesn't stack on top of 625+ chunks.
+    let .Ok(bk) = try GpuBookkeeper.new(width, height, 1u64) else {
+        write_line("error: failed to initialize pkg/gpu bookkeeper")
+        return 1u8
+    }
+
+    let t_gpu0 = std.sys.Clock.now()
+    let init_rc = WgpuHost.init(width, height)
+    if init_rc != 0 {
+        write_line("error: wgpu_host_init failed with code $init_rc")
+        return 2u8
+    }
+    defer {
+        let _sd = WgpuHost.shutdown()
+    }
+    let adapter = query_adapter_name()
+    let t_gpu1 = std.sys.Clock.now()
+
+    let atlas_w = assets.atlas_img.w
+    let atlas_h = assets.atlas_img.h
+    let up_atlas = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), atlas_w, atlas_h)
+    if up_atlas != 0 {
+        write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
+        return 3u8
+    }
+    let anim_uploads_total = assets.tick_animations_gpu(0u64)
+    // Stamp atlas content into the frame bookkeeper now and release the 4 MB CPU staging copy.
+    let empty_uni: [u8; 4] = [0u8; 4]
+    bk.stamp_scene(empty_uni, assets.atlas_img.pixels.view_of())
+    assets.atlas_img.pixels = []
+
+    // 3. Connect live over MC 1.21.1 (protocol 767) and stream real Vanilla `.mca` chunks.
+    let t_join0 = std.sys.Clock.now()
     let conn_res = try McClientConn.connect(host, port, username)
     let conn = match conn_res {
         .Ok(c) => c,
@@ -247,7 +296,8 @@ priv fn run_live_headless_client(
     }
 
     let world = VoxelWorld.new()
-    let deadline_ns = std.sys.Clock.now() + 20_000_000_000u64
+    let wait_budget_ns: u64 = if min_chunks > 200u64 { 90_000_000_000u64 } else { 25_000_000_000u64 }
+    let deadline_ns = std.sys.Clock.now() + wait_budget_ns
     let ready_since_ns: u64 = 0u64
     let settle_ns: u64 = settle_ms * 1_000_000u64
     let alive = true
@@ -347,10 +397,13 @@ priv fn run_live_headless_client(
     let live_game_mode = conn.game_mode
     let live_health = conn.health
     let live_food = conn.food
+    let live_armor = if armor_override >= 0 { armor_override } else { conn.armor }
+    let live_air = if air_override >= 0 { air_override } else { conn.air }
     let live_xp_bar = conn.xp_progress
     let live_xp_lvl = conn.xp_level
     let got_hp = conn.got_health
     let got_xp = conn.got_experience
+    let got_armor = conn.got_armor
     let live_chat = std.mem.take(mut conn.chat_messages)
     let rem_crack_active = conn.remote_crack_active
     let rem_crack_bx = conn.remote_crack_bx
@@ -367,30 +420,15 @@ priv fn run_live_headless_client(
         (0u64, 0u64)
     }
 
-    // 4. Initialize WebGPU host and upload real 1024x1024 Mojang atlas + 3-pass chunk meshes + 3D clouds!
-    let .Ok(bk) = try GpuBookkeeper.new(width, height, 1u64) else {
-        write_line("error: failed to initialize pkg/gpu bookkeeper")
-        return 1u8
+    // 4. Build camera (explicit --eye/--look or natural standing player eye view over real Vanilla terrain).
+    let cam = if parse_vec3_csv(eye_csv) is .Some(ev) && parse_vec3_csv(look_csv) is .Some(lv) {
+        Camera.look_at(ev, lv, width, height)
+    } else {
+        let eye = phys.eye_pos()
+        let tgt = math.Vec3.new(eye.x - 18.0f32, eye.y - 3.5f32, eye.z - 22.0f32)
+        Camera.look_at(eye, tgt, width, height)
     }
-
-    let t_gpu0 = std.sys.Clock.now()
-    let init_rc = WgpuHost.init(width, height)
-    if init_rc != 0 {
-        write_line("error: wgpu_host_init failed with code $init_rc")
-        return 2u8
-    }
-    defer {
-        let _sd = WgpuHost.shutdown()
-    }
-    let adapter = query_adapter_name()
-    let t_gpu1 = std.sys.Clock.now()
-
-    let up_atlas = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
-    if up_atlas != 0 {
-        write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
-        return 3u8
-    }
-    let anim_uploads_total = assets.tick_animations_gpu(0u64)
+    world.set_surface_focus(cam.position.x, cam.position.y, cam.position.z)
 
     let t_mesh0 = std.sys.Clock.now()
     let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu(assets.registry, 0.75f32)
@@ -400,15 +438,6 @@ priv fn run_live_headless_client(
     if stats_pre.indices == 0u64 {
         write_line("error: joined server $host:$port (${c_recv} chunks) but world mesh has 0 triangles")
         return 12u8
-    }
-
-    // Build camera (explicit --eye/--look or natural standing player eye view over real Vanilla terrain).
-    let cam = if parse_vec3_csv(eye_csv) is .Some(ev) && parse_vec3_csv(look_csv) is .Some(lv) {
-        Camera.look_at(ev, lv, width, height)
-    } else {
-        let eye = phys.eye_pos()
-        let tgt = math.Vec3.new(eye.x - 18.0f32, eye.y - 3.5f32, eye.z - 22.0f32)
-        Camera.look_at(eye, tgt, width, height)
     }
 
     // Build & upload authentic 3D Vanilla Fancy Clouds from `environment/clouds.png` at Y = 192.0!
@@ -441,26 +470,35 @@ priv fn run_live_headless_client(
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
     let vm_tris = upload_held_viewmodel(cam, world, assets.registry, held_item, 0.0f32, 0.0f32, vm_swing)
 
-    // Pre-allocated zero-allocation 3-pass frustum draw-slot buffers.
+    // Pre-allocated zero-allocation 3-pass frustum + shadow caster draw-slot buffers.
     let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
+    let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
 
     let (fog_start, fog_end) = compute_horizon_fog_range(world.loaded_chunks.len())
-    // Place real Mojang sun (~21 deg elevation in the upper-left forward sky) so it shines cleanly above the horizon!
+    // Crisp angled afternoon sun (~30 deg elevation, front-left) for dramatic diagonal PCF shadows & visible Mojang sun.png!
     let cam_flat = cam.flat_forward()
     let cam_r = cam.right()
-    let sun_dir = math.Vec3.new(
-        cam_flat.x * 0.86f32 - cam_r.x * 0.34f32,
-        0.36f32,
-        cam_flat.z * 0.86f32 - cam_r.z * 0.34f32,
-    ).normalize_or_zero()
+    let sun_dir = if parse_vec3_csv(sun_csv) is .Some(sv) {
+        sv.normalize_or_zero()
+    } else {
+        math.Vec3.new(
+            cam_flat.x * 0.58f32 - cam_r.x * 0.62f32,
+            0.52f32,
+            cam_flat.z * 0.58f32 - cam_r.z * 0.62f32,
+        ).normalize_or_zero()
+    }
 
     let uniforms = pack_frame_uniforms_fog(cam, sun_dir, fog_start, fog_end)
-    bk.stamp_scene(uniforms.view_of(), assets.atlas_img.pixels.view_of())
+    let empty_pix: [u8; 4] = [0u8; 4]
+    bk.stamp_scene(uniforms.view_of(), empty_pix)
 
-    let show_surv_hud = live_game_mode == 0u8 || live_game_mode == 2u8 || got_hp
+    let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let is_underwater = eye_blk == STATE_WATER || live_air < 300
+    let show_surv_hud = live_game_mode == 0u8 || live_game_mode == 2u8 || got_hp || live_armor > 0
     let chat_count = live_chat.len()
     upload_hud_state(HudState {
         width,
@@ -479,6 +517,9 @@ priv fn run_live_headless_client(
         show_survival_hud: show_surv_hud,
         health: live_health,
         food: live_food,
+        armor: live_armor,
+        air: live_air,
+        underwater: is_underwater,
         xp_progress: live_xp_bar,
         xp_level: live_xp_lvl,
         chat_lines: live_chat,
@@ -488,7 +529,7 @@ priv fn run_live_headless_client(
         blocks_placed: local_placed,
     }, assets.registry)
 
-    // Measure honest multi-frame GPU render time (same 3-pass + sky + clouds + HUD workload).
+    // Measure honest multi-frame GPU render time (same 2048x2048 PCF shadow + 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
     if bench_frames > 0u64 {
         let b_cam = cam
@@ -502,7 +543,7 @@ priv fn run_live_headless_client(
                 forward: false, backward: false, left: false, right: false,
                 up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
             })
-            let _ = push_draw_lists_3pass(world, b_cam, mut op_slots, mut cut_slots, mut tr_slots)
+            let _ = push_draw_lists_3pass(world, b_cam, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
             let b_uni = pack_frame_uniforms_fog(b_cam, sun_dir, fog_start, fog_end)
             let b_rc = WgpuHost.render_only(b_uni.view_of())
             if b_rc != 0 {
@@ -515,7 +556,7 @@ priv fn run_live_headless_client(
     }
 
     // Restore exact capture view and render final 1080p PNG!
-    let (final_vis, final_oc, final_cc, final_tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
+    let (final_vis, final_oc, final_cc, final_tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
     let .Ok((_ring_slice, fence)) = try bk.begin_and_submit(uniforms.len()) else {
         write_line("error: pkg/gpu submit failed")
         return 5u8
@@ -543,6 +584,7 @@ priv fn run_live_headless_client(
         write_line("error: failed to unpad BGRA readback")
         return 8u8
     }
+    bgra_buf = []
     let .Ok(out_png) = try image.png_encode(out_img) else {
         write_line("error: pkg/image png_encode failed")
         return 9u8
@@ -563,20 +605,28 @@ priv fn run_live_headless_client(
     let t_end = std.sys.Clock.now()
 
     let total_tris = stats.opaque_tris + stats.cutout_tris + stats.translucent_tris + vm_tris
-    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 7 Real Vanilla Survival & Village Life)")
+    let raw_world_tris = stats.raw_exposed_faces * 2u64
+    let greedy_world_tris = if stats.greedy_quads > world.avatar_quads { (stats.greedy_quads - world.avatar_quads) * 2u64 } else { 0u64 }
+    let greedy_pct: f64 = if raw_world_tris > 0u64 && raw_world_tris >= greedy_world_tris {
+        ((raw_world_tris - greedy_world_tris).to_f64() * 100.0) / raw_world_tris.to_f64()
+    } else {
+        0.0
+    }
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 8 Sun Shadows, Warm Glow, 625-Chunk Vista & Survival Polish)")
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
-    write_line("  adapter:       $adapter (${width}x${height})")
+    write_line("  adapter:       $adapter (${width}x${height}) shadow_map=2048x2048_PCF")
     write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} survival_hud=${assets.has_real_survival_hud} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
-    write_line("  survival_hud:  hp=${live_health}/20 food=${live_food}/20 xp_lvl=${live_xp_lvl} xp_bar=${live_xp_bar} (wire_hp=${got_hp} wire_xp=${got_xp}) chat_msgs=${chat_count} crack_active=${crack_has} (stage=${crack_st}) viewmodel_tris=${vm_tris}")
-    write_line("  atlas:         ${assets.atlas_img.w}x${assets.atlas_img.h} RGBA (source=${assets.source_label})")
+    write_line("  survival_hud:  hp=${live_health}/20 food=${live_food}/20 armor=${live_armor}/20 air=${live_air}/300 xp_lvl=${live_xp_lvl} xp_bar=${live_xp_bar} (wire_hp=${got_hp} wire_xp=${got_xp} wire_armor=${got_armor}) chat_msgs=${chat_count} crack_active=${crack_has} (stage=${crack_st}) viewmodel_tris=${vm_tris}")
+    write_line("  atlas:         ${atlas_w}x${atlas_h} RGBA (source=${assets.source_label})")
     write_line("  world:         ${world.loaded_chunks.len()} chunks (${chunks_uploaded} uploaded, frustum visible=${final_vis}/${world.loaded_chunks.len()}, slots op=${final_oc} cut=${final_cc} tr=${final_tc}), ${s_dec} sections (${sections_meshed} meshed, ${solid_b} solid blocks)")
     write_line("  biomes_mobs:   wire_biomes=${wire_biomes_varied} mca_biome_sections=${mca_biome_secs} wire_entities=${wire_entities_count} mca_entities=${mca_ents} total_entities=${world.entities.len()} mob_quads=${world.avatar_quads}")
     write_line("  lighting:      wire_sky_sections=${world.total_wire_sky_sections} wire_blk_sections=${world.total_wire_block_sections} cross_chunk_bfs_updates=${world.cross_chunk_light_updates} fog=(${fog_start}..${fog_end})")
-    write_line("  geometry:      total_tris=${total_tris} (opaque=${stats.opaque_tris}, cutout=${stats.cutout_tris}, translucent=${stats.translucent_tris}, clouds=${world.clouds_tris})")
+    write_line("  geometry:      total_tris=${total_tris} (opaque=${stats.opaque_tris}, cutout=${stats.cutout_tris}, translucent=${stats.translucent_tris}, clouds=${world.clouds_tris}) greedy_reduction=${raw_world_tris}->${greedy_world_tris} (-${greedy_pct}%)")
     write_line("  camera:        eye=(${cam.position.x}, ${cam.position.y}, ${cam.position.z}) yaw=${cam.yaw_rad} pitch=${cam.pitch_rad}")
-    write_line("  timings_ms:    assets=${ns_to_ms(t_atlas1 - t_atlas0)} connect=${ns_to_ms(conn_ns)} join=${ns_to_ms(t_joined - t_atlas1)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} light_mesh_upload=${ns_to_ms(t_mesh1 - t_mesh0)} render_readback=${ns_to_ms(t_render1 - t_render0)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(t_end - t_start)}")
+    write_line("  timings_ms:    assets=${ns_to_ms(t_atlas1 - t_atlas0)} connect=${ns_to_ms(conn_ns)} join=${ns_to_ms(t_joined - t_join0)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} light_mesh_upload=${ns_to_ms(t_mesh1 - t_mesh0)} render_readback=${ns_to_ms(t_render1 - t_render0)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(t_end - t_start)}")
     if bench_frames > 0u64 {
-        write_line("  frame_time:    ${bench_avg_ms} ms/frame avg over ${bench_frames} frames")
+        let fps_est = if bench_avg_ms > 0.001 { 1000.0 / bench_avg_ms } else { 0.0 }
+        write_line("  frame_time:    ${bench_avg_ms} ms/frame (${fps_est} FPS) avg over ${bench_frames} frames")
     }
     write_line("  output_png:    $out_path (${out_png_len} B)")
     0u8
@@ -698,6 +748,8 @@ priv fn run_interactive_window_client(
     let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
 
     loop {
         let st = poll_win32_window()
@@ -829,6 +881,7 @@ priv fn run_interactive_window_client(
             world.entities_dirty = true
         }
         if world.dirty_chunks.len() > 0u64 || world.entities_dirty {
+            world.set_surface_focus(cam.position.x, cam.position.y, cam.position.z)
             let (_up, _secs) = world.flush_dirty_to_gpu(assets.registry, anim_time_sec)
         }
 
@@ -853,11 +906,13 @@ priv fn run_interactive_window_client(
             )
         }
 
-        let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
+        let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
         let chat_copy: Vec<str> = Vec.with_capacity(conn.chat_messages.len())
         for ci in 0u64..conn.chat_messages.len() { chat_copy.push(conn.chat_messages[ci].clone()) }
         let tools_copy: Vec<u32> = Vec.with_capacity(slot_tool_tiles.len())
         for ti in 0u64..slot_tool_tiles.len() { tools_copy.push(slot_tool_tiles[ti]) }
+        let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+        let is_uw = eye_blk == STATE_WATER || conn.air < 300
         upload_hud_state(HudState {
             width: cur_w, height: cur_h, selected_slot, fps: display_fps,
             pos_x: phys.feet_pos.x, pos_y: phys.feet_pos.y, pos_z: phys.feet_pos.z,
@@ -867,6 +922,9 @@ priv fn run_interactive_window_client(
             show_survival_hud: !is_creative,
             health: conn.health,
             food: conn.food,
+            armor: conn.armor,
+            air: conn.air,
+            underwater: is_uw,
             xp_progress: conn.xp_progress,
             xp_level: conn.xp_level,
             chat_lines: chat_copy,
@@ -898,7 +956,7 @@ priv fn run_interactive_window_client(
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost, Win32Host } {
         let args = std.os.args()
-        let out_path: str = "vanilla-121-phase7-1080p.png"
+        let out_path: str = "vanilla-121-phase8-shadows-1080p.png"
         let assets_path: str = ""
         let world_dir: str = ""
         let width: u32 = 1920u32
@@ -913,9 +971,12 @@ pub fn main() -> u8 {
         let settle_ms: u64 = 350u64
         let eye_csv: str = ""
         let look_csv: str = ""
+        let sun_csv: str = ""
         let selected_slot: u32 = 2u32
         let held_tool_name: str = ""
         let crack_stage_in: i32 = -1
+        let armor_override: i32 = -1
+        let air_override: i32 = -1
         let show_f3 = false
         let demo_edit = false
         let window_mode = false
@@ -950,6 +1011,17 @@ pub fn main() -> u8 {
                 i += 2u64
             } else if a == "--look" && i + 1u64 < args.len() {
                 look_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--sun" && i + 1u64 < args.len() {
+                sun_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--armor" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                armor_override = parsed.to_i32()
+                i += 2u64
+            } else if a == "--air" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                air_override = parsed.to_i32()
                 i += 2u64
             } else if a == "--width" && i + 1u64 < args.len() {
                 let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 1920u64, std.Overflow { .. } => 1920u64 }
@@ -1030,9 +1102,12 @@ pub fn main() -> u8 {
                 settle_ms,
                 eye_csv,
                 look_csv,
+                sun_csv,
                 selected_slot,
                 held_tool_name,
                 crack_stage_in,
+                armor_override,
+                air_override,
                 show_f3,
                 demo_edit,
                 out_path,

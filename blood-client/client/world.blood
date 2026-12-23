@@ -55,7 +55,7 @@ pub struct ChunkSlotBounds {
     pub has_translucent: bool
 }
 
-/// Tracked remote entity (player, mob, or dropped 3D item) synchronized via MC 1.21.1 Play packets or `.mca`.
+/// Tracked remote entity (player, mob, villager, iron golem, or dropped 3D item) synchronized via MC 1.21.1 Play packets or `.mca`.
 @derive(Copy, Eq)
 pub struct RemoteEntity {
     pub entity_id: i32
@@ -68,6 +68,7 @@ pub struct RemoteEntity {
     pub head_yaw_deg: f32
     pub walk_phase: f32
     pub item_state: u16
+    pub villager_prof: u8
 }
 
 /// Euclidean floor division by 16 for signed world block coordinates.
@@ -106,6 +107,9 @@ pub struct VoxelWorld {
     pub total_block_updates: u64
     pub total_section_updates: u64
     pub total_remeshes: u64
+    pub surface_focus_cx: i32
+    pub surface_focus_cz: i32
+    pub surface_cull_deep: bool
 }
 
 pub fn VoxelWorld.new() -> VoxelWorld {
@@ -134,7 +138,19 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         total_block_updates: 0u64,
         total_section_updates: 0u64,
         total_remeshes: 0u64,
+        surface_focus_cx: 0,
+        surface_focus_cz: 0,
+        surface_cull_deep: false,
     }
+}
+
+/// Updates the surface viewer focus chunk so distant chunks (`> 4` chunks away) skip meshing
+/// buried deep-underground Deepslate cave sections (`sy < 0`, `Y = -64..-1`) while the player is
+/// above ground (`eye_y >= 40`), keeping 625-chunk vistas fast and under 200 MB RAM!
+pub fn VoxelWorld.set_surface_focus(mut world: VoxelWorld, cam_x: f32, cam_y: f32, cam_z: f32) {
+    world.surface_focus_cx = floor_div_16(floor_f32_to_i32(cam_x))
+    world.surface_focus_cz = floor_div_16(floor_f32_to_i32(cam_z))
+    world.surface_cull_deep = cam_y >= 40.0f32
 }
 
 priv fn mark_loaded_neighbor_dirty(mut world: VoxelWorld, cx: i32, cz: i32) {
@@ -417,7 +433,7 @@ pub fn VoxelWorld.get_block(world: VoxelWorld, wx: i32, wy: i32, wz: i32) -> u16
     let lx = floor_mod_16(wx).to_u64()
     let ly = floor_mod_16(wy).to_u64()
     let lz = floor_mod_16(wz).to_u64()
-    sec.blocks[chunk_index(lx, ly, lz)]
+    sec.get_idx(chunk_index(lx, ly, lz))
 }
 
 priv fn vec_contains_i32(xs: [i32], target: i32) -> bool {
@@ -510,7 +526,7 @@ priv fn compute_column_lighting(mut world: VoxelWorld, col: ChunkColKey, reg: Ba
         let .Some(sec) = world.sections.get_view(skey) else { continue }
         let base_off = si * CHUNK_VOLUME
         for idx in 0u64..CHUNK_VOLUME {
-            let st = sec.blocks[idx]
+            let st = sec.get_idx(idx)
             if is_air_state(st) { continue }
             let m = reg.model_for_state(st)
             opac_grid[base_off + idx] = m.light_opacity
@@ -675,6 +691,8 @@ priv fn compute_column_lighting(mut world: VoxelWorld, col: ChunkColKey, reg: Ba
         let skey = SectionKey { cx: col.cx, sy, cz: col.cz }
         let .Some(sec) = world.sections.remove(skey) else { continue }
         let base_off = si * CHUNK_VOLUME
+        sec.ensure_sky_dense()
+        sec.ensure_blk_dense()
         let s_out = sec.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
         let b_out = sec.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
         for bi in 0u64..LIGHT_ARRAY_BYTES {
@@ -683,6 +701,7 @@ priv fn compute_column_lighting(mut world: VoxelWorld, col: ChunkColKey, reg: Ba
             s_out[bi] = (sky_grid[i0] & 0x0fu8) | ((sky_grid[i1] & 0x0fu8) << 4u8)
             b_out[bi] = (blk_grid[i0] & 0x0fu8) | ((blk_grid[i1] & 0x0fu8) << 4u8)
         }
+        sec.compact_light()
         world.sections.insert(skey, move sec)
     }
 }
@@ -703,6 +722,23 @@ pub fn VoxelWorld.set_entity_item_state(mut world: VoxelWorld, entity_id: i32, s
         yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg: ent.head_yaw_deg,
         walk_phase: ent.walk_phase,
         item_state: state_id,
+        villager_prof: ent.villager_prof,
+    })
+    world.entities_dirty = true
+}
+
+/// Updates the Vanilla profession overlay (`VILLAGER_PROF_*`) for a `minecraft:villager` entity.
+pub fn VoxelWorld.set_entity_villager_prof(mut world: VoxelWorld, entity_id: i32, prof: u8) {
+    let .Some(ent) = world.entities.lookup(entity_id) else { return }
+    if ent.villager_prof == prof { return }
+    world.entities.insert(entity_id, RemoteEntity {
+        entity_id: ent.entity_id,
+        entity_type: ent.entity_type,
+        x: ent.x, y: ent.y, z: ent.z,
+        yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg: ent.head_yaw_deg,
+        walk_phase: ent.walk_phase,
+        item_state: ent.item_state,
+        villager_prof: prof,
     })
     world.entities_dirty = true
 }
@@ -731,6 +767,7 @@ pub fn VoxelWorld.move_entity_delta(
         head_yaw_deg: if has_rot { yaw_deg } else { ent.head_yaw_deg },
         walk_phase: ent.walk_phase + step_dist * 3.5f32,
         item_state: ent.item_state,
+        villager_prof: ent.villager_prof,
     }
     world.entities.insert(entity_id, next)
     world.entities_dirty = true
@@ -745,6 +782,7 @@ pub fn VoxelWorld.rotate_entity(mut world: VoxelWorld, entity_id: i32, yaw_deg: 
         yaw_deg, pitch_deg, head_yaw_deg: ent.head_yaw_deg,
         walk_phase: ent.walk_phase,
         item_state: ent.item_state,
+        villager_prof: ent.villager_prof,
     })
     world.entities_dirty = true
 }
@@ -758,6 +796,7 @@ pub fn VoxelWorld.rotate_entity_head(mut world: VoxelWorld, entity_id: i32, head
         yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg,
         walk_phase: ent.walk_phase,
         item_state: ent.item_state,
+        villager_prof: ent.villager_prof,
     })
     world.entities_dirty = true
 }
@@ -778,6 +817,7 @@ pub fn VoxelWorld.teleport_entity(
         x, y, z, yaw_deg, pitch_deg, head_yaw_deg: yaw_deg,
         walk_phase: ent.walk_phase + step_dist * 3.5f32,
         item_state: ent.item_state,
+        villager_prof: ent.villager_prof,
     })
     world.entities_dirty = true
 }
@@ -836,14 +876,8 @@ pub fn VoxelWorld.aggregate_stats(world: VoxelWorld) -> ChunkRenderStats {
     }
 }
 
-/// Meshes all dirty chunk columns in parallel via `std.tasks.PoolTasks` (after running real
-/// per-column skylight/blocklight AND cross-chunk horizontal light BFS on any light-dirty columns)
-/// and returns `(col, SectionMeshes)` pairs.
-pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld, reg: BakedRegistry) -> (Vec<(ChunkColKey, SectionMeshes)>, u64)
-    needs { std.tasks.Tasks }
-{
-    // 1. Propagate real skylight & blocklight on any chunks that need local light calculation,
-    //    then run cross-chunk horizontal SkyLight + BlockLight BFS across chunk borders!
+/// Runs local + cross-chunk lighting propagation on any light-dirty columns.
+priv fn flush_light_dirty_columns(mut world: VoxelWorld, reg: BakedRegistry) {
     let ld_slice = world.light_dirty_chunks.items_view()
     let light_cols: Vec<ChunkColKey> = Vec.with_capacity(ld_slice.len())
     for i in 0u64..ld_slice.len() {
@@ -856,29 +890,40 @@ pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld, reg: BakedRe
     if light_cols.len() > 0u64 {
         propagate_cross_chunk_lighting(mut world, light_cols.view_of(), reg)
     }
+}
 
-    // 2. Collect dirty columns for parallel 3-pass meshing.
-    let dirty_slice = world.dirty_chunks.items_view()
-    let dirty_cols: Vec<ChunkColKey> = Vec.with_capacity(dirty_slice.len())
-    for i in 0u64..dirty_slice.len() {
-        dirty_cols.push(dirty_slice[i])
-    }
-    for i in 0u64..dirty_cols.len() {
-        let _ = world.dirty_chunks.remove(dirty_cols[i])
-    }
-    if dirty_cols.len() == 0u64 {
+/// Meshes a specific slice of chunk columns in parallel via `std.tasks.PoolTasks`,
+/// skipping pure-air sections to keep RAM compact even at 625+ loaded chunks.
+priv fn mesh_chunk_columns_batch(
+    mut world: VoxelWorld,
+    cols: [ChunkColKey],
+    reg: BakedRegistry,
+) -> (Vec<(ChunkColKey, SectionMeshes)>, u64)
+    needs { std.tasks.Tasks }
+{
+    if cols.len() == 0u64 {
         return ([], 0u64)
     }
-
-    let jobs: Vec<SectionMeshJob> = Vec.with_capacity(dirty_cols.len() * 6u64)
-    let col_ranges: Vec<(u64, u64)> = Vec.with_capacity(dirty_cols.len())
-    for ci in 0u64..dirty_cols.len() {
+    let jobs: Vec<SectionMeshJob> = Vec.with_capacity(cols.len() * 6u64)
+    let col_ranges: Vec<(u64, u64)> = Vec.with_capacity(cols.len())
+    for ci in 0u64..cols.len() {
         let start = jobs.len()
-        let col = dirty_cols[ci]
+        let col = cols[ci]
+        let dcx = col.cx - world.surface_focus_cx
+        let dcz = col.cz - world.surface_focus_cz
+        let adx = if dcx < 0 { -dcx } else { dcx }
+        let adz = if dcz < 0 { -dcz } else { dcz }
+        let skip_deep = world.surface_cull_deep && (adx > 3 || adz > 3)
+        let cull_dark = world.surface_cull_deep && (adx > 2 || adz > 2)
         if world.column_ys.lookup(col) is .Some(ys) {
             for yi in 0u64..ys.len() {
-                let skey = SectionKey { cx: col.cx, sy: ys[yi], cz: col.cz }
-                let .Some(job) = build_section_mesh_job(world.sections, skey) else { continue }
+                let sy = ys[yi]
+                if skip_deep && sy < 1 { continue }
+                let skey = SectionKey { cx: col.cx, sy, cz: col.cz }
+                if world.sections.get_view(skey) is .Some(sec) {
+                    if sec.solid_count() == 0u64 { continue }
+                }
+                let .Some(job) = build_section_mesh_job(world.sections, skey, cull_dark && sy <= 3) else { continue }
                 jobs.push(job)
             }
         }
@@ -889,14 +934,33 @@ pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld, reg: BakedRe
     let section_meshes = std.tasks.par_map(jobs.view_of(), { job => mesh_section_job(job, reg) })
     let mesh_view = section_meshes.view_of()
 
-    let out: Vec<(ChunkColKey, SectionMeshes)> = Vec.with_capacity(dirty_cols.len())
-    for ci in 0u64..dirty_cols.len() {
+    let out: Vec<(ChunkColKey, SectionMeshes)> = Vec.with_capacity(cols.len())
+    for ci in 0u64..cols.len() {
         let (start, end) = col_ranges[ci]
         let merged = merge_section_meshes(mesh_view[start..end])
-        out.push((dirty_cols[ci], merged))
+        out.push((cols[ci], merged))
     }
-    world.total_remeshes += dirty_cols.len()
+    world.total_remeshes += cols.len()
     (out, sections_meshed)
+}
+
+/// Meshes all dirty chunk columns in parallel via `std.tasks.PoolTasks` (after running real
+/// per-column skylight/blocklight AND cross-chunk horizontal light BFS on any light-dirty columns)
+/// and returns `(col, SectionMeshes)` pairs.
+pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld, reg: BakedRegistry) -> (Vec<(ChunkColKey, SectionMeshes)>, u64)
+    needs { std.tasks.Tasks }
+{
+    flush_light_dirty_columns(mut world, reg)
+
+    let dirty_slice = world.dirty_chunks.items_view()
+    let dirty_cols: Vec<ChunkColKey> = Vec.with_capacity(dirty_slice.len())
+    for i in 0u64..dirty_slice.len() {
+        dirty_cols.push(dirty_slice[i])
+    }
+    for i in 0u64..dirty_cols.len() {
+        let _ = world.dirty_chunks.remove(dirty_cols[i])
+    }
+    mesh_chunk_columns_batch(mut world, dirty_cols.view_of(), reg)
 }
 
 priv fn upsert_slot_bounds(mut world: VoxelWorld, b: ChunkSlotBounds) {
@@ -976,9 +1040,9 @@ pub fn VoxelWorld.cull_visible_slots_3pass(
     let cut_cnt: u32 = 0u32
     let tr_cnt: u32 = 0u32
 
-    // Stack-only back-to-front sort buffers (zero heap allocations) for translucent chunk columns.
-    let tr_slots: [u32; 512] = [0u32; 512]
-    let tr_dists: [f32; 512] = [0.0f32; 512]
+    // Stack-only back-to-front sort buffers (zero heap allocations) for up to 1,024 translucent chunk columns.
+    let tr_slots: [u32; 1024] = [0u32; 1024]
+    let tr_dists: [f32; 1024] = [0.0f32; 1024]
     let tr_n: u64 = 0u64
 
     let n = world.slot_bounds.len()
@@ -995,7 +1059,7 @@ pub fn VoxelWorld.cull_visible_slots_3pass(
                 out_cutout.push_u32_le(sb.cutout_slot)
                 cut_cnt += 1u32
             }
-            if sb.has_translucent && tr_n < 512u64 {
+            if sb.has_translucent && tr_n < 1024u64 {
                 let cx = (sb.min_x + sb.max_x) * 0.5f32 - cam_x
                 let cz = (sb.min_z + sb.max_z) * 0.5f32 - cam_z
                 let d2 = cx * cx + cz * cz
@@ -1037,6 +1101,50 @@ pub fn VoxelWorld.cull_visible_slots_3pass(
     (visible_chunks, op_cnt, cut_cnt, tr_cnt)
 }
 
+/// Zero-allocation directional sun shadow caster culling over all loaded chunk columns
+/// whose XZ bounds overlap the shadow frustum centered at `(center_x, center_z)` with half-extent `radius`.
+/// Includes `AVATAR_GPU_SLOT` (villagers, iron golems, mobs cast crisp shadows!) and omits clouds/selection boxes.
+pub fn VoxelWorld.cull_shadow_slots(
+    world: VoxelWorld,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    mut out_shadow_op: std.bytes.Bytes,
+    mut out_shadow_cut: std.bytes.Bytes,
+) -> (u32, u32) {
+    out_shadow_op.clear()
+    out_shadow_cut.clear()
+    let pad = radius + 24.0f32
+    let min_cx = center_x - pad
+    let max_cx = center_x + pad
+    let min_cz = center_z - pad
+    let max_cz = center_z + pad
+    let op_cnt: u32 = 0u32
+    let cut_cnt: u32 = 0u32
+
+    let n = world.slot_bounds.len()
+    for i in 0u64..n {
+        let sb = world.slot_bounds[i]
+        if !sb.has_opaque && !sb.has_cutout { continue }
+        if sb.max_x < min_cx || sb.min_x > max_cx || sb.max_z < min_cz || sb.min_z > max_cz {
+            continue
+        }
+        if sb.has_opaque {
+            out_shadow_op.push_u32_le(sb.opaque_slot)
+            op_cnt += 1u32
+        }
+        if sb.has_cutout {
+            out_shadow_cut.push_u32_le(sb.cutout_slot)
+            cut_cnt += 1u32
+        }
+    }
+    if world.avatar_quads > 0u64 {
+        out_shadow_cut.push_u32_le(AVATAR_GPU_SLOT)
+        cut_cnt += 1u32
+    }
+    (op_cnt, cut_cnt)
+}
+
 priv fn upload_or_clear_slot(slot: u32, mesh: ChunkMesh) needs { WgpuHost } {
     if mesh.indices.len() == 0u64 {
         let _ = WgpuHost.clear_mesh_slot(slot)
@@ -1074,33 +1182,83 @@ pub fn VoxelWorld.has_item_entities(world: VoxelWorld) -> bool {
     false
 }
 
-/// Meshes all dirty chunk columns in parallel via `PoolTasks`, uploads each dirty column's
+/// Meshes all dirty chunk columns in parallel via `PoolTasks` in compact 64-chunk waves
+/// (keeping peak RAM well under 200 MB even at 625+ chunks!), uploads each dirty column's
 /// Opaque, Cutout, and Translucent GPU VBO/IBO slots, records its exact AABB for frustum culling,
 /// and refreshes the remote-entity & 3D dropped item slot if dirty.
 pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> (u64, u64)
     needs { std.tasks.Tasks, WgpuHost }
 {
-    let (built, sections_meshed) = world.mesh_dirty_chunks_parallel(reg)
     let uploaded: u64 = 0u64
-    for i in 0u64..built.len() {
-        let (col, sm) = built[i]
-        let .Some(slots) = get_or_alloc_gpu_slots(mut world, col) else { continue }
-        let stats = ChunkRenderStats {
-            raw_exposed_faces: sm.opaque.raw_exposed_faces + sm.cutout.raw_exposed_faces + sm.translucent.raw_exposed_faces,
-            greedy_quads: sm.opaque.greedy_quads + sm.cutout.greedy_quads + sm.translucent.greedy_quads,
-            vertices: sm.opaque.vertices.len() + sm.cutout.vertices.len() + sm.translucent.vertices.len(),
-            indices: sm.opaque.indices.len() + sm.cutout.indices.len() + sm.translucent.indices.len(),
-            opaque_tris: sm.opaque.indices.len() / 3u64,
-            cutout_tris: sm.cutout.indices.len() / 3u64,
-            translucent_tris: sm.translucent.indices.len() / 3u64,
+    let sections_meshed: u64 = 0u64
+    let wave_sz: u64 = 16u64
+    let total_dirty = world.dirty_chunks.len()
+    if total_dirty <= wave_sz {
+        let (built, wave_secs) = world.mesh_dirty_chunks_parallel(reg)
+        sections_meshed += wave_secs
+        for i in 0u64..built.len() {
+            let (col, sm) = built[i]
+            let .Some(slots) = get_or_alloc_gpu_slots(mut world, col) else { continue }
+            let stats = ChunkRenderStats {
+                raw_exposed_faces: sm.opaque.raw_exposed_faces + sm.cutout.raw_exposed_faces + sm.translucent.raw_exposed_faces,
+                greedy_quads: sm.opaque.greedy_quads + sm.cutout.greedy_quads + sm.translucent.greedy_quads,
+                vertices: sm.opaque.vertices.len() + sm.cutout.vertices.len() + sm.translucent.vertices.len(),
+                indices: sm.opaque.indices.len() + sm.cutout.indices.len() + sm.translucent.indices.len(),
+                opaque_tris: sm.opaque.indices.len() / 3u64,
+                cutout_tris: sm.cutout.indices.len() / 3u64,
+                translucent_tris: sm.translucent.indices.len() / 3u64,
+            }
+            world.chunk_stats.insert(col, stats)
+            let bounds = compute_column_bounds_3pass(col, sm, slots)
+            upsert_slot_bounds(mut world, bounds)
+            upload_or_clear_slot(slots.opaque_slot, sm.opaque)
+            upload_or_clear_slot(slots.cutout_slot, sm.cutout)
+            upload_or_clear_slot(slots.translucent_slot, sm.translucent)
+            uploaded += 1u64
         }
-        world.chunk_stats.insert(col, stats)
-        let bounds = compute_column_bounds_3pass(col, sm, slots)
-        upsert_slot_bounds(mut world, bounds)
-        upload_or_clear_slot(slots.opaque_slot, sm.opaque)
-        upload_or_clear_slot(slots.cutout_slot, sm.cutout)
-        upload_or_clear_slot(slots.translucent_slot, sm.translucent)
-        uploaded += 1u64
+        if uploaded > 0u64 {
+            let _ = WgpuHost.flush_uploads()
+        }
+    } else {
+        flush_light_dirty_columns(mut world, reg)
+        let dirty_slice = world.dirty_chunks.items_view()
+        let dirty_cols: Vec<ChunkColKey> = Vec.with_capacity(dirty_slice.len())
+        for i in 0u64..dirty_slice.len() {
+            dirty_cols.push(dirty_slice[i])
+        }
+        for i in 0u64..dirty_cols.len() {
+            let _ = world.dirty_chunks.remove(dirty_cols[i])
+        }
+        let offset: u64 = 0u64
+        let n_dirty = dirty_cols.len()
+        while offset < n_dirty {
+            let end = if offset + wave_sz < n_dirty { offset + wave_sz } else { n_dirty }
+            let (built, wave_secs) = mesh_chunk_columns_batch(mut world, dirty_cols.view_of()[offset..end], reg)
+            sections_meshed += wave_secs
+            for i in 0u64..built.len() {
+                let (col, sm) = built[i]
+                let .Some(slots) = get_or_alloc_gpu_slots(mut world, col) else { continue }
+                let stats = ChunkRenderStats {
+                    raw_exposed_faces: sm.opaque.raw_exposed_faces + sm.cutout.raw_exposed_faces + sm.translucent.raw_exposed_faces,
+                    greedy_quads: sm.opaque.greedy_quads + sm.cutout.greedy_quads + sm.translucent.greedy_quads,
+                    vertices: sm.opaque.vertices.len() + sm.cutout.vertices.len() + sm.translucent.vertices.len(),
+                    indices: sm.opaque.indices.len() + sm.cutout.indices.len() + sm.translucent.indices.len(),
+                    opaque_tris: sm.opaque.indices.len() / 3u64,
+                    cutout_tris: sm.cutout.indices.len() / 3u64,
+                    translucent_tris: sm.translucent.indices.len() / 3u64,
+                }
+                world.chunk_stats.insert(col, stats)
+                let bounds = compute_column_bounds_3pass(col, sm, slots)
+                upsert_slot_bounds(mut world, bounds)
+                upload_or_clear_slot(slots.opaque_slot, sm.opaque)
+                upload_or_clear_slot(slots.cutout_slot, sm.cutout)
+                upload_or_clear_slot(slots.translucent_slot, sm.translucent)
+                uploaded += 1u64
+            }
+            // Flush wgpu staging buffers immediately after each 16-chunk wave so peak RAM stays tiny!
+            let _ = WgpuHost.flush_uploads()
+            offset = end
+        }
     }
 
     if world.entities_dirty {

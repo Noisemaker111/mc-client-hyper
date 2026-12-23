@@ -35,6 +35,7 @@ pub const S2C_SET_EXPERIENCE: i32 = 0x5c
 pub const S2C_SET_HEALTH: i32 = 0x5d
 pub const S2C_SYSTEM_CHAT: i32 = 0x6c
 pub const S2C_TELEPORT_ENTITY: i32 = 0x70
+pub const S2C_UPDATE_ATTRIBUTES: i32 = 0x75
 
 // Play C2S packet IDs (1.21.1 / protocol 767)
 pub const C2S_CONFIRM_TELEPORT: i32 = 0x00
@@ -154,11 +155,15 @@ pub linear struct McClientConn {
     pub health: f32
     pub food: i32
     pub saturation: f32
+    pub armor: i32
+    pub air: i32
+    pub view_distance: u8
     pub xp_progress: f32
     pub xp_level: i32
     pub xp_total: i32
     pub got_health: bool
     pub got_experience: bool
+    pub got_armor: bool
     pub chat_messages: Vec<str>
     pub remote_crack_active: bool
     pub remote_crack_bx: i32
@@ -615,6 +620,11 @@ priv fn format_vanilla_translate(key: str, args: [str]) -> str {
     if key == "chat.type.text" { return "<${a0}> ${a1}" }
     if key == "chat.type.announcement" { return "[${a0}] ${a1}" }
     if key == "chat.type.emote" { return "* ${a0} ${a1}" }
+    if key == "chat.type.advancement.task" { return "${a0} has made the advancement ${a1}" }
+    if key == "chat.type.advancement.goal" { return "${a0} has reached the goal ${a1}" }
+    if key == "chat.square_brackets" { return "[${a0}]" }
+    if key == "advancements.story.obtain_armor.title" { return "Suit Up" }
+    if key == "advancements.story.iron_tools.title" { return "Isn't It Iron Pick" }
     if key == "commands.gamemode.success.self" { return "Set own game mode to ${a0}" }
     if key == "commands.time.set" { return "Set the time to ${a0}" }
     if key == "commands.give.success.single" { return "Gave ${a0} ${a1}" }
@@ -768,18 +778,155 @@ pub fn vanilla_item_id_to_block_state(item_id: i32) -> u16 {
     STATE_OAK_PLANKS
 }
 
-/// Inspects Play S2C `SetEntityData` (`0x58`) for `ENTITY_TYPE_ITEM` entities to extract the
-/// dropped item stack's block state ID (metadata index `8`, serializer `7` = `Slot` in 1.21.1).
-pub fn apply_set_entity_data_packet(payload: [u8], mut world: VoxelWorld) -> bool {
+/// Decodes Play S2C `UpdateAttributes` (`0x75`) for `self_entity_id` and returns `.Some(armor_i32)`
+/// when `minecraft:generic.armor` (protocol attribute ID `0` in MC 1.21.1) is present.
+pub fn decode_update_attributes_armor(payload: [u8], self_entity_id: i32) -> Option<i32> {
+    let .Ok((eid, p1)) = try mc_read_varint(payload, 0u64) else { return .None }
+    if eid != self_entity_id { return .None }
+    let .Ok((prop_cnt, cur)) = try mc_read_varint(payload, p1) else { return .None }
+    if prop_cnt <= 0 || prop_cnt > 128 { return .None }
+    for _ in 0u64..prop_cnt.to_u64() {
+        let .Ok((attr_id, c1)) = try mc_read_varint(payload, cur) else { return .None }
+        let .Ok((base_val, c2)) = try mc_read_f64_be(payload, c1) else { return .None }
+        let .Ok((mod_cnt, c3)) = try mc_read_varint(payload, c2) else { return .None }
+        if mod_cnt < 0 || mod_cnt > 128 { return .None }
+        let add_sum: f64 = 0.0
+        let mul_base: f64 = 0.0
+        let mul_tot: f64 = 1.0
+        cur = c3
+        for _ in 0u64..mod_cnt.to_u64() {
+            let .Ok((_mid, m1)) = try mc_read_string(payload, cur) else { return .None }
+            let .Ok((amt, m2)) = try mc_read_f64_be(payload, m1) else { return .None }
+            let .Ok((op, m3)) = try mc_read_u8(payload, m2) else { return .None }
+            if op == 0u8 {
+                add_sum += amt
+            } else if op == 1u8 {
+                mul_base += amt
+            } else if op == 2u8 {
+                mul_tot = mul_tot * (1.0 + amt)
+            }
+            cur = m3
+        }
+        if attr_id == 0 {
+            let eff = (base_val + add_sum) * (1.0 + mul_base) * mul_tot
+            let rounded = (eff + 0.5).to_i64().to_i32()
+            let clamped = if rounded < 0 { 0 } else if rounded > 20 { 20 } else { rounded }
+            return .Some(clamped)
+        }
+    }
+    .None
+}
+
+/// Skips one MC 1.21.1 `SetEntityData` entry payload for serializer ID `ser`, returning `.Some(next_pos)`.
+priv fn skip_entity_metadata_value(payload: [u8], pos: u64, ser: i32) -> Option<u64> {
+    if ser == 0 || ser == 8 { // BYTE, BOOLEAN
+        if pos + 1u64 <= payload.len() { return .Some(pos + 1u64) }
+        return .None
+    }
+    if ser == 1 || ser == 12 || ser == 14 || ser == 15 || ser == 20 || ser == 21 || ser == 22 || ser == 24 || ser == 27 || ser == 28 {
+        // INT, DIRECTION, BLOCK_STATE, OPTIONAL_BLOCK_STATE, OPTIONAL_UNSIGNED_INT, POSE, CAT_VAR, FROG_VAR, SNIFFER, ARMADILLO
+        if (try mc_read_varint(payload, pos)) is .Ok((_v, np)) { return .Some(np) }
+        return .None
+    }
+    if ser == 2 { // LONG (VarLong)
+        if (try mc_read_varlong(payload, pos)) is .Ok((_v, np)) { return .Some(np) }
+        return .None
+    }
+    if ser == 3 { // FLOAT
+        if pos + 4u64 <= payload.len() { return .Some(pos + 4u64) }
+        return .None
+    }
+    if ser == 4 { // STRING
+        if (try mc_read_string(payload, pos)) is .Ok((_s, np)) { return .Some(np) }
+        return .None
+    }
+    if ser == 5 { // COMPONENT (network NBT)
+        if (try skip_network_nbt(payload, pos)) is .Ok(np) { return .Some(np) }
+        return .None
+    }
+    if ser == 6 { // OPTIONAL_COMPONENT
+        if pos >= payload.len() { return .None }
+        if payload[pos] == 0u8 { return .Some(pos + 1u64) }
+        if (try skip_network_nbt(payload, pos + 1u64)) is .Ok(np) { return .Some(np) }
+        return .None
+    }
+    if ser == 9 { // ROTATIONS (3 floats)
+        if pos + 12u64 <= payload.len() { return .Some(pos + 12u64) }
+        return .None
+    }
+    if ser == 10 { // BLOCK_POS (8B)
+        if pos + 8u64 <= payload.len() { return .Some(pos + 8u64) }
+        return .None
+    }
+    if ser == 11 { // OPTIONAL_BLOCK_POS
+        if pos >= payload.len() { return .None }
+        if payload[pos] == 0u8 { return .Some(pos + 1u64) }
+        if pos + 9u64 <= payload.len() { return .Some(pos + 9u64) }
+        return .None
+    }
+    if ser == 13 { // OPTIONAL_UUID
+        if pos >= payload.len() { return .None }
+        if payload[pos] == 0u8 { return .Some(pos + 1u64) }
+        if pos + 17u64 <= payload.len() { return .Some(pos + 17u64) }
+        return .None
+    }
+    if ser == 16 { // COMPOUND_TAG
+        if (try skip_network_nbt(payload, pos)) is .Ok(np) { return .Some(np) }
+        return .None
+    }
+    if ser == 19 { // VILLAGER_DATA (3 VarInts)
+        let .Ok((_a, p1)) = try mc_read_varint(payload, pos) else { return .None }
+        let .Ok((_b, p2)) = try mc_read_varint(payload, p1) else { return .None }
+        let .Ok((_c, p3)) = try mc_read_varint(payload, p2) else { return .None }
+        return .Some(p3)
+    }
+    if ser == 25 { // OPTIONAL_GLOBAL_POS
+        if pos >= payload.len() { return .None }
+        if payload[pos] == 0u8 { return .Some(pos + 1u64) }
+        let .Ok((_dim, p1)) = try mc_read_string(payload, pos + 1u64) else { return .None }
+        if p1 + 8u64 <= payload.len() { return .Some(p1 + 8u64) }
+        return .None
+    }
+    .None
+}
+
+/// Inspects Play S2C `SetEntityData` (`0x58`) for:
+///   - `self_entity_id`: metadata index `1` (`INT` serializer `1`) -> live underwater `air_ticks` (`0..300`)
+///   - `ENTITY_TYPE_ITEM`: metadata index `8` (`Slot` serializer `7`) -> dropped item block state
+///   - `ENTITY_TYPE_VILLAGER`: metadata index `18` (`VillagerData` serializer `19`) -> villager profession overlay!
+pub fn apply_set_entity_data_packet(
+    payload: [u8],
+    self_entity_id: i32,
+    mut self_air_out: i32,
+    mut world: VoxelWorld,
+) -> bool {
     let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return false }
-    let .Some(ent) = world.entities.lookup(eid) else { return false }
-    if ent.entity_type != ENTITY_TYPE_ITEM { return false }
+    let is_self = eid == self_entity_id
+    let ent_opt: Option<RemoteEntity> = if is_self { .None } else { world.entities.lookup(eid) }
+    if !is_self && ent_opt.is_none() { return false }
+    let etype: i32 = match ent_opt {
+        .Some(e) => e.entity_type,
+        .None => -1,
+    }
+    if !is_self && etype != ENTITY_TYPE_ITEM && etype != ENTITY_TYPE_VILLAGER {
+        return false
+    }
+
+    let applied = false
     while cur < payload.len() {
         let idx = payload[cur]
         cur += 1u64
         if idx == 0xffu8 { break }
         let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
-        if idx == 8u8 && ser == 7 {
+
+        if is_self && idx == 1u8 && ser == 1 {
+            let .Ok((air_v, p2)) = try mc_read_varint(payload, p1) else { break }
+            self_air_out = if air_v < 0 { 0 } else if air_v > 300 { 300 } else { air_v }
+            applied = true
+            cur = p2
+            continue
+        }
+        if etype == ENTITY_TYPE_ITEM && idx == 8u8 && ser == 7 {
             let .Ok((cnt, p2)) = try mc_read_varint(payload, p1) else { break }
             if cnt > 0 {
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
@@ -789,9 +936,20 @@ pub fn apply_set_entity_data_packet(payload: [u8], mut world: VoxelWorld) -> boo
             }
             break
         }
-        break
+        if etype == ENTITY_TYPE_VILLAGER && idx == 18u8 && ser == 19 {
+            let .Ok((_vtype, p2)) = try mc_read_varint(payload, p1) else { break }
+            let .Ok((vprof, p3)) = try mc_read_varint(payload, p2) else { break }
+            let .Ok((_vlvl, p4)) = try mc_read_varint(payload, p3) else { break }
+            world.set_entity_villager_prof(eid, protocol_villager_prof_to_overlay(vprof))
+            applied = true
+            cur = p4
+            continue
+        }
+
+        let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
+        cur = next_c
     }
-    false
+    applied
 }
 
 /// Extracts `(entity_id, game_mode)` from Play S2C `Login` (`0x2B`).
@@ -966,9 +1124,7 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
         if is_air_state(st) {
             return (chunk, 0u64, end)
         }
-        for i in 0u64..CHUNK_VOLUME {
-            chunk.blocks[i] = st
-        }
+        chunk.fill_all_blocks(st)
         return (chunk, CHUNK_VOLUME, end)
     }
 
@@ -996,7 +1152,40 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
         let entries_per_long = 64u64 / bpe_u64
         let mask: u64 = (1u64 << bpe_u64) - 1u64
         let solid: u64 = 0u64
+        let plen = pal_states.len()
 
+        if plen <= 16u64 {
+            let pdata = Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0u8)
+            let pslice = pdata.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+            let idx: u64 = 0u64
+            let w: u64 = 0u64
+            while w < udata && idx < CHUNK_VOLUME {
+                let (word, _wn) = mc_read_u64_be(buf, p3 + w * 8u64)?
+                let slot: u64 = 0u64
+                while slot < entries_per_long && idx < CHUNK_VOLUME {
+                    let pal_i = (word >> (slot * bpe_u64)) & mask
+                    let clamped_i = if pal_i < plen { pal_i } else { 0u64 }
+                    write_light_nibble(mut pslice, idx, clamped_i.to_u8())
+                    let st = if pal_i < plen { pal_states[pal_i] } else { STATE_AIR }
+                    if !is_air_state(st) {
+                        solid += 1u64
+                    }
+                    idx += 1u64
+                    slot += 1u64
+                }
+                w += 1u64
+            }
+            if solid == 0u64 {
+                chunk.fill_all_blocks(STATE_AIR)
+            } else {
+                chunk.palette = move pal_states
+                chunk.pal_data = move pdata
+                chunk.pal_bits = 4u8
+            }
+            return (chunk, solid, end)
+        }
+
+        let pdata8 = Vec.filled<u8>(CHUNK_VOLUME, 0u8)
         let idx: u64 = 0u64
         let w: u64 = 0u64
         while w < udata && idx < CHUNK_VOLUME {
@@ -1004,8 +1193,9 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
             let slot: u64 = 0u64
             while slot < entries_per_long && idx < CHUNK_VOLUME {
                 let pal_i = (word >> (slot * bpe_u64)) & mask
-                let st = if pal_i < pal_states.len() { pal_states[pal_i] } else { STATE_AIR }
-                chunk.blocks[idx] = st
+                let clamped_i = if pal_i < plen { pal_i } else { 0u64 }
+                pdata8[idx] = clamped_i.to_u8()
+                let st = if pal_i < plen { pal_states[pal_i] } else { STATE_AIR }
                 if !is_air_state(st) {
                     solid += 1u64
                 }
@@ -1013,6 +1203,13 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
                 slot += 1u64
             }
             w += 1u64
+        }
+        if solid == 0u64 {
+            chunk.fill_all_blocks(STATE_AIR)
+        } else {
+            chunk.palette = move pal_states
+            chunk.pal_data = move pdata8
+            chunk.pal_bits = 8u8
         }
         return (chunk, solid, end)
     }
@@ -1030,6 +1227,7 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
     let entries_per_long = 64u64 / bpe_u64
     let mask: u64 = (1u64 << bpe_u64) - 1u64
     let solid: u64 = 0u64
+    chunk.ensure_blocks_dense()
 
     let idx: u64 = 0u64
     let w: u64 = 0u64
@@ -1150,12 +1348,26 @@ pub fn decode_chunk_data_1211_with_biomes(payload: [u8], min_section_y: i32, bio
 
                 if alen.to_u64() == LIGHT_ARRAY_BYTES && matched_bit >= 1u64 && matched_bit <= sections_decoded {
                     let sec_idx = matched_bit - 1u64
-                    let dst = all_secs[sec_idx].1.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
-                    for bi in 0u64..LIGHT_ARRAY_BYTES {
-                        let byte_val = payload[astart + bi]
-                        dst[bi] = byte_val
-                        if byte_val != 0xffu8 && byte_val != 0x00u8 {
-                            has_varied_wire_light = true
+                    let b0 = payload[astart]
+                    let lo = b0 & 0x0fu8
+                    let is_uniform = (b0 == (lo | (lo << 4u8))) && (for bi in 1u64..LIGHT_ARRAY_BYTES {
+                        if payload[astart + bi] != b0 { break false }
+                    } else {
+                        true
+                    })
+                    if is_uniform {
+                        all_secs[sec_idx].1.fill_sky = lo
+                        all_secs[sec_idx].1.sky_light = []
+                        if b0 != 0xffu8 && b0 != 0x00u8 { has_varied_wire_light = true }
+                    } else {
+                        all_secs[sec_idx].1.ensure_sky_dense()
+                        let dst = all_secs[sec_idx].1.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+                        for bi in 0u64..LIGHT_ARRAY_BYTES {
+                            let byte_val = payload[astart + bi]
+                            dst[bi] = byte_val
+                            if byte_val != 0xffu8 && byte_val != 0x00u8 {
+                                has_varied_wire_light = true
+                            }
                         }
                     }
                     sky_light_sections += 1u64
@@ -1181,12 +1393,26 @@ pub fn decode_chunk_data_1211_with_biomes(payload: [u8], min_section_y: i32, bio
 
                 if alen.to_u64() == LIGHT_ARRAY_BYTES && matched_bit >= 1u64 && matched_bit <= sections_decoded {
                     let sec_idx = matched_bit - 1u64
-                    let dst = all_secs[sec_idx].1.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
-                    for bi in 0u64..LIGHT_ARRAY_BYTES {
-                        let byte_val = payload[astart + bi]
-                        dst[bi] = byte_val
-                        if byte_val != 0u8 {
-                            has_varied_wire_light = true
+                    let b0 = payload[astart]
+                    let lo = b0 & 0x0fu8
+                    let is_uniform = (b0 == (lo | (lo << 4u8))) && (for bi in 1u64..LIGHT_ARRAY_BYTES {
+                        if payload[astart + bi] != b0 { break false }
+                    } else {
+                        true
+                    })
+                    if is_uniform {
+                        all_secs[sec_idx].1.fill_blk = lo
+                        all_secs[sec_idx].1.block_light = []
+                        if b0 != 0x00u8 { has_varied_wire_light = true }
+                    } else {
+                        all_secs[sec_idx].1.ensure_blk_dense()
+                        let dst = all_secs[sec_idx].1.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+                        for bi in 0u64..LIGHT_ARRAY_BYTES {
+                            let byte_val = payload[astart + bi]
+                            dst[bi] = byte_val
+                            if byte_val != 0u8 {
+                                has_varied_wire_light = true
+                            }
                         }
                     }
                     block_light_sections += 1u64
@@ -1299,6 +1525,7 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 head_yaw_deg: mc_unquantize_angle(qhead),
                 walk_phase: (eid % 13).to_f32() * 0.5f32,
                 item_state: STATE_OAK_PLANKS,
+                villager_prof: VILLAGER_PROF_NONE,
             })
         }
         return true
@@ -1538,11 +1765,15 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         health: 20.0f32,
         food: 20,
         saturation: 5.0f32,
+        armor: 0,
+        air: 300,
+        view_distance: 16u8,
         xp_progress: 0.0f32,
         xp_level: 0,
         xp_total: 0,
         got_health: false,
         got_experience: false,
+        got_armor: false,
         chat_messages: [],
         remote_crack_active: false,
         remote_crack_bx: 0,
@@ -1826,10 +2057,10 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     let empty: [u8] = []
                     queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
                     conn.phase = ClientPhase.Config
-                    // Send Config C2S `ClientInformation (0x00)` so stock Vanilla 1.21.1 streams full view_distance=8!
+                    // Send Config C2S `ClientInformation (0x00)` requesting full `conn.view_distance` (default 16 -> up to 25x25+ chunks)!
                     let ci = std.bytes.Bytes.with_capacity(32u64)
                     mc_write_string(mut ci, "en_US")
-                    ci.push_byte(8u8)        // view_distance
+                    ci.push_byte(conn.view_distance)
                     mc_write_varint(mut ci, 0) // chat_mode = enabled
                     mc_write_bool(mut ci, true) // chat_colors
                     ci.push_byte(0x7fu8)     // displayed skin parts
@@ -1912,7 +2143,14 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                         }
                     }
                 } else if frame.packet_id == S2C_SET_ENTITY_DATA {
-                    let _ = apply_set_entity_data_packet(raw, mut world)
+                    let air_cur = conn.air
+                    let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world)
+                    conn.air = air_cur
+                } else if frame.packet_id == S2C_UPDATE_ATTRIBUTES {
+                    if decode_update_attributes_armor(raw, conn.entity_id) is .Some(arm) {
+                        conn.armor = arm
+                        conn.got_armor = true
+                    }
                 } else if frame.packet_id == S2C_CHUNK_DATA {
                     let dec_c = try decode_chunk_data_1211_with_biomes(raw, OVERWORLD_MIN_SECTION_Y, conn.biome_registry.view_of())
                     let .Ok(dc) = dec_c else {
@@ -1930,7 +2168,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                 } else if frame.packet_id == S2C_CHUNK_BATCH_FINISHED {
                     conn.batch_finished_count += 1u64
                     let cbr = std.bytes.Bytes.with_capacity(4u64)
-                    mc_write_f32_be(mut cbr, 20.0f32)
+                    mc_write_f32_be(mut cbr, 64.0f32)
                     queue_packet(mut conn.tx, C2S_CHUNK_BATCH_RECEIVED, cbr.view_of(), conn.threshold, mut conn.packets_out)
                 } else if frame.packet_id == S2C_SYNC_PLAYER_POS {
                     let pose_res = try {

@@ -61,7 +61,7 @@ pub fn Camera.from_angles(
         fov_y_rad: 1.2217305f32, // Exact Vanilla Minecraft default FOV = 70 degrees!
         aspect,
         z_near: 0.1f32,
-        z_far: 512.0f32,
+        z_far: 640.0f32,
         move_speed: 8.5f32,
         mouse_sensitivity: 0.0025f32,
     }
@@ -246,7 +246,82 @@ pub fn Frustum.intersects_aabb(
     true
 }
 
-/// Packs 160-byte WGSL uniform block:
+pub const SHADOW_MAP_RES_F32: f32 = 2048.0f32
+pub const SHADOW_RADIUS_BLOCKS: f32 = 64.0f32
+
+/// Right-handed orthographic projection matrix for WebGPU `[0, 1]` clip depth.
+priv fn ortho_rh_zo(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32) -> math.Mat4 {
+    let rml = right - left
+    let tmb = top - bottom
+    let fmn = z_far - z_near
+    math.Mat4 {
+        x_axis: math.Vec4.new(2.0f32 / rml, 0.0f32, 0.0f32, 0.0f32),
+        y_axis: math.Vec4.new(0.0f32, 2.0f32 / tmb, 0.0f32, 0.0f32),
+        z_axis: math.Vec4.new(0.0f32, 0.0f32, -1.0f32 / fmn, 0.0f32),
+        w_axis: math.Vec4.new(-(right + left) / rml, -(top + bottom) / tmb, -z_near / fmn, 1.0f32),
+    }
+}
+
+/// Computes the world-space shadow focus center slightly ahead of `cam` (in XZ) so the
+/// `2048x2048` directional sun shadow frustum prioritizes visible foreground & village geometry.
+pub fn compute_shadow_center(cam: Camera) -> math.Vec3 {
+    let ff = cam.flat_forward()
+    math.Vec3.new(
+        cam.position.x + ff.x * 22.0f32,
+        cam.position.y,
+        cam.position.z + ff.z * 22.0f32,
+    )
+}
+
+/// Builds a texel-snapped directional sun orthographic view-projection matrix (`light_vp`)
+/// for WebGPU `[0, 1]` depth covering `[-radius..+radius]` around `center` with zero shimmer!
+pub fn compute_sun_light_vp(center: math.Vec3, sun_dir: math.Vec3, radius: f32) -> math.Mat4 {
+    let sdir = sun_dir.normalize_or_zero()
+    let safe_sun = if sdir.y < 0.22f32 {
+        math.Vec3.new(sdir.x, 0.35f32, sdir.z).normalize_or_zero()
+    } else {
+        sdir
+    }
+    let look_dir = math.Vec3.new(-safe_sun.x, -safe_sun.y, -safe_sun.z)
+    let up_ref = if safe_sun.y.abs() < 0.95f32 { math.Vec3.Y } else { math.Vec3.X }
+    let l_right = look_dir.cross(up_ref).normalize_or_zero()
+    let l_up = l_right.cross(look_dir).normalize_or_zero()
+
+    // Texel-snap the shadow frustum center in light-space XY to multiples of `2*radius / 2048`
+    let texel_w = (2.0f32 * radius) / SHADOW_MAP_RES_F32
+    let cx = center.dot(l_right)
+    let cy = center.dot(l_up)
+    let cz = center.dot(look_dir)
+    let sx = (cx / texel_w).to_i64().to_f32() * texel_w
+    let sy = (cy / texel_w).to_i64().to_f32() * texel_w
+    let snapped = l_right.scale(sx).add(l_up.scale(sy)).add(look_dir.scale(cz))
+
+    let light_eye = snapped.add(safe_sun.scale(160.0f32))
+    let light_view = math.Mat4.look_to_rh(light_eye, look_dir, l_up)
+    let light_proj = ortho_rh_zo(-radius, radius, -radius, radius, 1.0f32, 360.0f32)
+    light_proj.mul(light_view)
+}
+
+priv fn push_mat4_le(mut b: std.bytes.Bytes, m: math.Mat4) {
+    b.push_u32_le(m.x_axis.x.to_bits())
+    b.push_u32_le(m.x_axis.y.to_bits())
+    b.push_u32_le(m.x_axis.z.to_bits())
+    b.push_u32_le(m.x_axis.w.to_bits())
+    b.push_u32_le(m.y_axis.x.to_bits())
+    b.push_u32_le(m.y_axis.y.to_bits())
+    b.push_u32_le(m.y_axis.z.to_bits())
+    b.push_u32_le(m.y_axis.w.to_bits())
+    b.push_u32_le(m.z_axis.x.to_bits())
+    b.push_u32_le(m.z_axis.y.to_bits())
+    b.push_u32_le(m.z_axis.z.to_bits())
+    b.push_u32_le(m.z_axis.w.to_bits())
+    b.push_u32_le(m.w_axis.x.to_bits())
+    b.push_u32_le(m.w_axis.y.to_bits())
+    b.push_u32_le(m.w_axis.z.to_bits())
+    b.push_u32_le(m.w_axis.w.to_bits())
+}
+
+/// Packs 240-byte WGSL uniform block:
 ///   - `vp: mat4x4<f32>` (64 B)
 ///   - `cam_pos: vec4<f32>` (`x, y, z, fog_end_blocks`)
 ///   - `sun_dir: vec4<f32>` (`nx, ny, nz, fog_start_blocks`)
@@ -254,6 +329,8 @@ pub fn Frustum.intersects_aabb(
 ///   - `cam_right: vec4<f32>` (`rx, ry, rz, aspect`)
 ///   - `cam_up: vec4<f32>` (`ux, uy, uz, 0.0`)
 ///   - `atlas_info: vec4<f32>` (`64.0, 64.0, 1/64, 1/64`)
+///   - `light_vp: mat4x4<f32>` (64 B, texel-snapped directional sun shadow frustum)
+///   - `shadow_params: vec4<f32>` (`2048.0, base_bias, shadow_strength, radius_blocks`)
 pub fn pack_frame_uniforms_fog(cam: Camera, sun_dir: math.Vec3, fog_start: f32, fog_end: f32) -> Vec<u8> {
     let vp = cam.view_proj_matrix()
     let fwd = cam.forward()
@@ -261,26 +338,13 @@ pub fn pack_frame_uniforms_fog(cam: Camera, sun_dir: math.Vec3, fog_start: f32, 
     let up = right.cross(fwd).normalize_or_zero()
     let tan_half_fov = std.f32.tan(cam.fov_y_rad * 0.5f32)
     let sun = sun_dir.normalize_or_zero()
+    let sh_center = compute_shadow_center(cam)
+    let light_vp = compute_sun_light_vp(sh_center, sun, SHADOW_RADIUS_BLOCKS)
 
-    let b = std.bytes.Bytes.with_capacity(160u64)
+    let b = std.bytes.Bytes.with_capacity(240u64)
 
     // Column 0..3 of VP matrix (64 B)
-    b.push_u32_le(vp.x_axis.x.to_bits())
-    b.push_u32_le(vp.x_axis.y.to_bits())
-    b.push_u32_le(vp.x_axis.z.to_bits())
-    b.push_u32_le(vp.x_axis.w.to_bits())
-    b.push_u32_le(vp.y_axis.x.to_bits())
-    b.push_u32_le(vp.y_axis.y.to_bits())
-    b.push_u32_le(vp.y_axis.z.to_bits())
-    b.push_u32_le(vp.y_axis.w.to_bits())
-    b.push_u32_le(vp.z_axis.x.to_bits())
-    b.push_u32_le(vp.z_axis.y.to_bits())
-    b.push_u32_le(vp.z_axis.z.to_bits())
-    b.push_u32_le(vp.z_axis.w.to_bits())
-    b.push_u32_le(vp.w_axis.x.to_bits())
-    b.push_u32_le(vp.w_axis.y.to_bits())
-    b.push_u32_le(vp.w_axis.z.to_bits())
-    b.push_u32_le(vp.w_axis.w.to_bits())
+    push_mat4_le(mut b, vp)
 
     // cam_pos + fog_end (16 B)
     b.push_u32_le(cam.position.x.to_bits())
@@ -319,6 +383,15 @@ pub fn pack_frame_uniforms_fog(cam: Camera, sun_dir: math.Vec3, fog_start: f32, 
     b.push_u32_le(tile_rows.to_bits())
     b.push_u32_le((1.0f32 / tile_cols).to_bits())
     b.push_u32_le((1.0f32 / tile_rows).to_bits())
+
+    // light_vp: texel-snapped directional sun orthographic matrix (64 B)
+    push_mat4_le(mut b, light_vp)
+
+    // shadow_params: (res=2048.0, base_bias=0.00055, strength=1.0, radius=64.0) (16 B)
+    b.push_u32_le(SHADOW_MAP_RES_F32.to_bits())
+    b.push_u32_le((0.00055f32).to_bits())
+    b.push_u32_le((1.0f32).to_bits())
+    b.push_u32_le(SHADOW_RADIUS_BLOCKS.to_bits())
 
     std.bytes.Bytes.into_vec(move b)
 }
