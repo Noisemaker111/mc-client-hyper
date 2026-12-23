@@ -8,7 +8,6 @@ pub const MAX_CHUNK_GPU_SLOTS: u32 = 4_080u32
 pub const AVATAR_GPU_SLOT: u32 = 4_084u32
 pub const SELECTION_GPU_SLOT: u32 = 4_085u32
 pub const CLOUDS_GPU_SLOT: u32 = 4_086u32
-pub const ENTITY_TYPE_PLAYER: i32 = 128
 
 /// 2D chunk column coordinate `(chunk_x, chunk_z)`.
 @derive(Copy, Eq, Hash)
@@ -54,7 +53,7 @@ pub struct ChunkSlotBounds {
     pub has_translucent: bool
 }
 
-/// Tracked remote entity (player or mob) synchronized via MC 1.21.1 Play packets.
+/// Tracked remote entity (player or mob) synchronized via MC 1.21.1 Play packets or `.mca`.
 @derive(Copy, Eq)
 pub struct RemoteEntity {
     pub entity_id: i32
@@ -65,6 +64,7 @@ pub struct RemoteEntity {
     pub yaw_deg: f32
     pub pitch_deg: f32
     pub head_yaw_deg: f32
+    pub walk_phase: f32
 }
 
 /// Euclidean floor division by 16 for signed world block coordinates.
@@ -98,6 +98,7 @@ pub struct VoxelWorld {
     pub total_sections_decoded: u64
     pub total_wire_sky_sections: u64
     pub total_wire_block_sections: u64
+    pub cross_chunk_light_updates: u64
     pub total_block_updates: u64
     pub total_section_updates: u64
     pub total_remeshes: u64
@@ -124,6 +125,7 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         total_sections_decoded: 0u64,
         total_wire_sky_sections: 0u64,
         total_wire_block_sections: 0u64,
+        cross_chunk_light_updates: 0u64,
         total_block_updates: 0u64,
         total_section_updates: 0u64,
         total_remeshes: 0u64,
@@ -175,6 +177,227 @@ pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk)
     world.total_sections_decoded += dc.sections_decoded
     world.total_wire_sky_sections += dc.sky_light_sections
     world.total_wire_block_sections += dc.block_light_sections
+}
+
+/// Reads `(sky_light, block_light)` nibbles (`0..15`) at signed world coordinates `(wx, wy, wz)`.
+pub fn VoxelWorld.get_light(world: VoxelWorld, wx: i32, wy: i32, wz: i32) -> (u8, u8) {
+    let cx = floor_div_16(wx)
+    let sy = floor_div_16(wy)
+    let cz = floor_div_16(wz)
+    let key = SectionKey { cx, sy, cz }
+    let .Some(sec) = world.sections.get_view(key) else {
+        return (15u8, 0u8)
+    }
+    let lx = floor_mod_16(wx)
+    let ly = floor_mod_16(wy)
+    let lz = floor_mod_16(wz)
+    (sec.get_sky_light(lx, ly, lz), sec.get_block_light(lx, ly, lz))
+}
+
+priv fn world_set_sky_light_if_brighter(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, nl: u8, reg: BakedRegistry) -> bool {
+    let cx = floor_div_16(wx)
+    let sy = floor_div_16(wy)
+    let cz = floor_div_16(wz)
+    let skey = SectionKey { cx, sy, cz }
+    let .Some(sec) = world.sections.remove(skey) else { return false }
+    let lx = floor_mod_16(wx)
+    let ly = floor_mod_16(wy)
+    let lz = floor_mod_16(wz)
+    let st = sec.get(lx, ly, lz)
+    let op = if is_air_state(st) { 0u8 } else { reg.model_for_state(st).light_opacity }
+    let updated = false
+    if op < 15u8 {
+        let dec: u8 = if op > 1u8 { op } else { 1u8 }
+        let target: u8 = if nl > dec { nl - dec } else { 0u8 }
+        if target > sec.get_sky_light(lx, ly, lz) {
+            sec.set_sky_light(lx, ly, lz, target)
+            updated = true
+        }
+    }
+    world.sections.insert(skey, move sec)
+    if updated {
+        let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz })
+        if lx == 0 { mark_loaded_neighbor_dirty(mut world, cx - 1, cz) }
+        if lx == 15 { mark_loaded_neighbor_dirty(mut world, cx + 1, cz) }
+        if lz == 0 { mark_loaded_neighbor_dirty(mut world, cx, cz - 1) }
+        if lz == 15 { mark_loaded_neighbor_dirty(mut world, cx, cz + 1) }
+    }
+    updated
+}
+
+priv fn world_set_blk_light_if_brighter(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, nl: u8, reg: BakedRegistry) -> bool {
+    let cx = floor_div_16(wx)
+    let sy = floor_div_16(wy)
+    let cz = floor_div_16(wz)
+    let skey = SectionKey { cx, sy, cz }
+    let .Some(sec) = world.sections.remove(skey) else { return false }
+    let lx = floor_mod_16(wx)
+    let ly = floor_mod_16(wy)
+    let lz = floor_mod_16(wz)
+    let st = sec.get(lx, ly, lz)
+    let op = if is_air_state(st) { 0u8 } else { reg.model_for_state(st).light_opacity }
+    let updated = false
+    if op < 15u8 && nl > 1u8 {
+        let target: u8 = nl - 1u8
+        if target > sec.get_block_light(lx, ly, lz) {
+            sec.set_block_light(lx, ly, lz, target)
+            updated = true
+        }
+    }
+    world.sections.insert(skey, move sec)
+    if updated {
+        let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz })
+        if lx == 0 { mark_loaded_neighbor_dirty(mut world, cx - 1, cz) }
+        if lx == 15 { mark_loaded_neighbor_dirty(mut world, cx + 1, cz) }
+        if lz == 0 { mark_loaded_neighbor_dirty(mut world, cx, cz - 1) }
+        if lz == 15 { mark_loaded_neighbor_dirty(mut world, cx, cz + 1) }
+    }
+    updated
+}
+
+/// True cross-chunk horizontal SkyLight + BlockLight BFS across all loaded chunk borders!
+/// Propagates skylight from sunlit openings into caves/overhangs in adjacent chunks AND
+/// propagates blocklight from torches/lava/glowstone seamlessly across chunk edges, marking
+/// any modified neighbor chunk dirty so zero lighting seams appear at chunk boundaries.
+priv fn propagate_cross_chunk_lighting(mut world: VoxelWorld, light_cols: [ChunkColKey], reg: BakedRegistry) {
+    if light_cols.len() == 0u64 { return }
+
+    let sky_q: Vec<(i32, i32, i32)> = Vec.with_capacity(2_048u64)
+    let blk_q: Vec<(i32, i32, i32)> = Vec.with_capacity(512u64)
+
+    // Collect columns to scan: every newly lit column + its 4 loaded horizontal neighbors
+    // (so a newly loaded dark overhang next to an already-lit chunk receives border light too!).
+    let scan_set: Set<ChunkColKey> = Set.new()
+    for i in 0u64..light_cols.len() {
+        let c = light_cols[i]
+        let _ = scan_set.insert(c)
+        let n1 = ChunkColKey { cx: c.cx - 1, cz: c.cz }
+        let n2 = ChunkColKey { cx: c.cx + 1, cz: c.cz }
+        let n3 = ChunkColKey { cx: c.cx, cz: c.cz - 1 }
+        let n4 = ChunkColKey { cx: c.cx, cz: c.cz + 1 }
+        if world.loaded_chunks.contains(n1) { let _ = scan_set.insert(n1) }
+        if world.loaded_chunks.contains(n2) { let _ = scan_set.insert(n2) }
+        if world.loaded_chunks.contains(n3) { let _ = scan_set.insert(n3) }
+        if world.loaded_chunks.contains(n4) { let _ = scan_set.insert(n4) }
+    }
+
+    let scan_cols = scan_set.items_view()
+    // 1. Seed world-space BFS from every border voxel that is strictly brighter than its cross-chunk neighbor!
+    for ci in 0u64..scan_cols.len() {
+        let col = scan_cols[ci]
+        let .Some(ys) = world.column_ys.lookup(col) else { continue }
+        let base_x = col.cx * 16
+        let base_z = col.cz * 16
+
+        for yi in 0u64..ys.len() {
+            let sy = ys[yi]
+            let base_y = sy * 16
+            let skey = SectionKey { cx: col.cx, sy, cz: col.cz }
+            let .Some(sec) = world.sections.get_view(skey) else { continue }
+
+            // Check +X border (lx=15 -> neighbor cx+1 lx=0)
+            let nb_px = SectionKey { cx: col.cx + 1, sy, cz: col.cz }
+            if world.sections.get_view(nb_px) is .Some(nsec) {
+                for ly in 0i64..16i64 {
+                    for lz in 0i64..16i64 {
+                        let sl = sec.get_sky_light(15, ly, lz)
+                        if sl > 1u8 && nsec.get_sky_light(0, ly, lz) + 1u8 < sl {
+                            sky_q.push((base_x + 15, base_y + ly.to_i32(), base_z + lz.to_i32()))
+                        }
+                        let bl = sec.get_block_light(15, ly, lz)
+                        if bl > 1u8 && nsec.get_block_light(0, ly, lz) + 1u8 < bl {
+                            blk_q.push((base_x + 15, base_y + ly.to_i32(), base_z + lz.to_i32()))
+                        }
+                    }
+                }
+            }
+            // Check -X border (lx=0 -> neighbor cx-1 lx=15)
+            let nb_nx = SectionKey { cx: col.cx - 1, sy, cz: col.cz }
+            if world.sections.get_view(nb_nx) is .Some(nsec) {
+                for ly in 0i64..16i64 {
+                    for lz in 0i64..16i64 {
+                        let sl = sec.get_sky_light(0, ly, lz)
+                        if sl > 1u8 && nsec.get_sky_light(15, ly, lz) + 1u8 < sl {
+                            sky_q.push((base_x, base_y + ly.to_i32(), base_z + lz.to_i32()))
+                        }
+                        let bl = sec.get_block_light(0, ly, lz)
+                        if bl > 1u8 && nsec.get_block_light(15, ly, lz) + 1u8 < bl {
+                            blk_q.push((base_x, base_y + ly.to_i32(), base_z + lz.to_i32()))
+                        }
+                    }
+                }
+            }
+            // Check +Z border (lz=15 -> neighbor cz+1 lz=0)
+            let nb_pz = SectionKey { cx: col.cx, sy, cz: col.cz + 1 }
+            if world.sections.get_view(nb_pz) is .Some(nsec) {
+                for ly in 0i64..16i64 {
+                    for lx in 0i64..16i64 {
+                        let sl = sec.get_sky_light(lx, ly, 15)
+                        if sl > 1u8 && nsec.get_sky_light(lx, ly, 0) + 1u8 < sl {
+                            sky_q.push((base_x + lx.to_i32(), base_y + ly.to_i32(), base_z + 15))
+                        }
+                        let bl = sec.get_block_light(lx, ly, 15)
+                        if bl > 1u8 && nsec.get_block_light(lx, ly, 0) + 1u8 < bl {
+                            blk_q.push((base_x + lx.to_i32(), base_y + ly.to_i32(), base_z + 15))
+                        }
+                    }
+                }
+            }
+            // Check -Z border (lz=0 -> neighbor cz-1 lz=15)
+            let nb_nz = SectionKey { cx: col.cx, sy, cz: col.cz - 1 }
+            if world.sections.get_view(nb_nz) is .Some(nsec) {
+                for ly in 0i64..16i64 {
+                    for lx in 0i64..16i64 {
+                        let sl = sec.get_sky_light(lx, ly, 0)
+                        if sl > 1u8 && nsec.get_sky_light(lx, ly, 15) + 1u8 < sl {
+                            sky_q.push((base_x + lx.to_i32(), base_y + ly.to_i32(), base_z))
+                        }
+                        let bl = sec.get_block_light(lx, ly, 0)
+                        if bl > 1u8 && nsec.get_block_light(lx, ly, 15) + 1u8 < bl {
+                            blk_q.push((base_x + lx.to_i32(), base_y + ly.to_i32(), base_z))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Run 6-neighbor world-space SkyLight BFS across chunk boundaries.
+    let dirs: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)]
+    let sh: u64 = 0u64
+    let updates: u64 = 0u64
+    while sh < sky_q.len() {
+        let (wx, wy, wz) = sky_q[sh]
+        sh += 1u64
+        let (sl, _bl) = world.get_light(wx, wy, wz)
+        if sl <= 1u8 { continue }
+        for di in 0u64..6u64 {
+            let (dx, dy, dz) = dirs[di]
+            let nx = wx + dx; let ny = wy + dy; let nz = wz + dz
+            if world_set_sky_light_if_brighter(mut world, nx, ny, nz, sl, reg) {
+                sky_q.push((nx, ny, nz))
+                updates += 1u64
+            }
+        }
+    }
+
+    // 3. Run 6-neighbor world-space BlockLight BFS across chunk boundaries (torches, lava, glowstone!).
+    let bh: u64 = 0u64
+    while bh < blk_q.len() {
+        let (wx, wy, wz) = blk_q[bh]
+        bh += 1u64
+        let (_sl, bl) = world.get_light(wx, wy, wz)
+        if bl <= 1u8 { continue }
+        for di in 0u64..6u64 {
+            let (dx, dy, dz) = dirs[di]
+            let nx = wx + dx; let ny = wy + dy; let nz = wz + dz
+            if world_set_blk_light_if_brighter(mut world, nx, ny, nz, bl, reg) {
+                blk_q.push((nx, ny, nz))
+                updates += 1u64
+            }
+        }
+    }
+    world.cross_chunk_light_updates += updates
 }
 
 /// Reads the Vanilla 1.21.1 global block state ID at signed world coordinates `(wx, wy, wz)`.
@@ -477,6 +700,7 @@ pub fn VoxelWorld.move_entity_delta(
     pitch_deg: f32,
 ) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
+    let step_dist = std.f32.sqrt((dx * dx + dz * dz).to_f32())
     let next = RemoteEntity {
         entity_id: ent.entity_id,
         entity_type: ent.entity_type,
@@ -486,6 +710,7 @@ pub fn VoxelWorld.move_entity_delta(
         yaw_deg: if has_rot { yaw_deg } else { ent.yaw_deg },
         pitch_deg: if has_rot { pitch_deg } else { ent.pitch_deg },
         head_yaw_deg: if has_rot { yaw_deg } else { ent.head_yaw_deg },
+        walk_phase: ent.walk_phase + step_dist * 3.5f32,
     }
     world.entities.insert(entity_id, next)
     world.entities_dirty = true
@@ -498,6 +723,7 @@ pub fn VoxelWorld.rotate_entity(mut world: VoxelWorld, entity_id: i32, yaw_deg: 
         entity_type: ent.entity_type,
         x: ent.x, y: ent.y, z: ent.z,
         yaw_deg, pitch_deg, head_yaw_deg: ent.head_yaw_deg,
+        walk_phase: ent.walk_phase,
     })
     world.entities_dirty = true
 }
@@ -509,6 +735,7 @@ pub fn VoxelWorld.rotate_entity_head(mut world: VoxelWorld, entity_id: i32, head
         entity_type: ent.entity_type,
         x: ent.x, y: ent.y, z: ent.z,
         yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg,
+        walk_phase: ent.walk_phase,
     })
     world.entities_dirty = true
 }
@@ -520,10 +747,14 @@ pub fn VoxelWorld.teleport_entity(
     yaw_deg: f32, pitch_deg: f32,
 ) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
+    let ddx = x - ent.x
+    let ddz = z - ent.z
+    let step_dist = std.f32.sqrt((ddx * ddx + ddz * ddz).to_f32())
     world.entities.insert(entity_id, RemoteEntity {
         entity_id: ent.entity_id,
         entity_type: ent.entity_type,
         x, y, z, yaw_deg, pitch_deg, head_yaw_deg: yaw_deg,
+        walk_phase: ent.walk_phase + step_dist * 3.5f32,
     })
     world.entities_dirty = true
 }
@@ -557,8 +788,8 @@ pub fn VoxelWorld.aggregate_stats(world: VoxelWorld) -> ChunkRenderStats {
     let quads: u64 = world.avatar_quads
     let verts: u64 = world.avatar_quads * 4u64
     let inds: u64 = world.avatar_quads * 6u64
-    let op_tris: u64 = world.avatar_quads * 2u64
-    let cut_tris: u64 = 0u64
+    let op_tris: u64 = 0u64
+    let cut_tris: u64 = world.avatar_quads * 2u64
     let tr_tris: u64 = world.clouds_tris
     let keys = world.chunk_stats.keys_view()
     for i in 0u64..keys.len() {
@@ -582,107 +813,14 @@ pub fn VoxelWorld.aggregate_stats(world: VoxelWorld) -> ChunkRenderStats {
     }
 }
 
-priv fn push_avatar_quad(
-    mut verts: Vec<Vertex>,
-    mut inds: Vec<u32>,
-    p0: (f32, f32, f32),
-    p1: (f32, f32, f32),
-    p2: (f32, f32, f32),
-    p3: (f32, f32, f32),
-    tile_id: u32,
-    light: f32,
-    normal_dir: u32,
-) {
-    let base: u32 = verts.len().to_u32()
-    let meta = pack_vertex_meta(normal_dir, PASS_OPAQUE, true, 255u8, 0u8)
-    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0f32, v: 0.0f32, tile_id, light, packed_meta: meta })
-    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0f32, v: 1.0f32, tile_id, light, packed_meta: meta })
-    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0f32, v: 1.0f32, tile_id, light, packed_meta: meta })
-    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0f32, v: 0.0f32, tile_id, light, packed_meta: meta })
-    inds.push(base)
-    inds.push(base + 1u32)
-    inds.push(base + 2u32)
-    inds.push(base)
-    inds.push(base + 2u32)
-    inds.push(base + 3u32)
-}
-
-priv fn push_oriented_box(
-    mut verts: Vec<Vertex>,
-    mut inds: Vec<u32>,
-    cx: f32, cy: f32, cz: f32,
-    hx: f32, hy: f32, hz: f32,
-    yaw_deg: f32,
-    front_tile: u32, side_tile: u32, top_tile: u32,
-) {
-    let rad = yaw_deg * 0.0174532925f32
-    let s = std.f32.sin(rad)
-    let c = std.f32.cos(rad)
-    let x_dx = c * hx
-    let x_dz = s * hx
-    let z_dx = -s * hz
-    let z_dz = c * hz
-
-    let p_nnn = (cx - x_dx - z_dx, cy - hy, cz - x_dz - z_dz)
-    let p_nnp = (cx - x_dx + z_dx, cy - hy, cz - x_dz + z_dz)
-    let p_npn = (cx - x_dx - z_dx, cy + hy, cz - x_dz - z_dz)
-    let p_npp = (cx - x_dx + z_dx, cy + hy, cz - x_dz + z_dz)
-    let p_pnn = (cx + x_dx - z_dx, cy - hy, cz + x_dz - z_dz)
-    let p_pnp = (cx + x_dx + z_dx, cy - hy, cz + x_dz + z_dz)
-    let p_ppn = (cx + x_dx - z_dx, cy + hy, cz + x_dz - z_dz)
-    let p_ppp = (cx + x_dx + z_dx, cy + hy, cz + x_dz + z_dz)
-
-    push_avatar_quad(mut verts, mut inds, p_npn, p_npp, p_ppp, p_ppn, top_tile, 1.00f32, 0u32)
-    push_avatar_quad(mut verts, mut inds, p_nnp, p_nnn, p_pnn, p_pnp, side_tile, 0.56f32, 1u32)
-    push_avatar_quad(mut verts, mut inds, p_npp, p_nnp, p_pnp, p_ppp, front_tile, 0.94f32, 4u32)
-    push_avatar_quad(mut verts, mut inds, p_ppn, p_pnn, p_nnn, p_npn, side_tile, 0.78f32, 5u32)
-    push_avatar_quad(mut verts, mut inds, p_ppp, p_pnp, p_pnn, p_ppn, side_tile, 0.86f32, 2u32)
-    push_avatar_quad(mut verts, mut inds, p_npn, p_nnn, p_nnp, p_npp, side_tile, 0.74f32, 3u32)
-}
-
-/// Builds a crisp 3D Minecraft-proportioned voxel Steve avatar mesh for all tracked remote entities.
-pub fn build_entities_avatar_mesh(entities: Map<i32, RemoteEntity>) -> ChunkMesh {
-    let keys = entities.keys_view()
-    let count = keys.len()
-    let vertices: Vec<Vertex> = Vec.with_capacity(count * 144u64)
-    let indices: Vec<u32> = Vec.with_capacity(count * 216u64)
-    let quads: u64 = 0u64
-
-    for i in 0u64..count {
-        let .Some(ent) = entities.lookup(keys[i]) else { continue }
-        let ex = ent.x.to_f32()
-        let ey = ent.y.to_f32()
-        let ez = ent.z.to_f32()
-        let yaw = ent.yaw_deg
-        let rad = yaw * 0.0174532925f32
-        let lx_x = std.f32.cos(rad)
-        let lx_z = std.f32.sin(rad)
-
-        let leg_off = 0.13f32
-        push_oriented_box(mut vertices, mut indices, ex - lx_x * leg_off, ey + 0.375f32, ez - lx_z * leg_off, 0.12f32, 0.375f32, 0.12f32, yaw, TILE_PLAYER_LEGS, TILE_PLAYER_LEGS, TILE_PLAYER_LEGS)
-        push_oriented_box(mut vertices, mut indices, ex + lx_x * leg_off, ey + 0.375f32, ez + lx_z * leg_off, 0.12f32, 0.375f32, 0.12f32, yaw, TILE_PLAYER_LEGS, TILE_PLAYER_LEGS, TILE_PLAYER_LEGS)
-        push_oriented_box(mut vertices, mut indices, ex, ey + 1.075f32, ez, 0.25f32, 0.325f32, 0.13f32, yaw, TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY)
-        let arm_off = 0.36f32
-        push_oriented_box(mut vertices, mut indices, ex - lx_x * arm_off, ey + 1.07f32, ez - lx_z * arm_off, 0.11f32, 0.31f32, 0.11f32, yaw, TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY)
-        push_oriented_box(mut vertices, mut indices, ex + lx_x * arm_off, ey + 1.07f32, ez + lx_z * arm_off, 0.11f32, 0.31f32, 0.11f32, yaw, TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY)
-        push_oriented_box(mut vertices, mut indices, ex, ey + 1.64f32, ez, 0.24f32, 0.24f32, 0.24f32, ent.head_yaw_deg, TILE_PLAYER_HEAD, TILE_PLAYER_HEAD, TILE_PLAYER_HEAD)
-        quads += 36u64
-    }
-
-    ChunkMesh {
-        vertices,
-        indices,
-        raw_exposed_faces: quads,
-        greedy_quads: quads,
-    }
-}
-
 /// Meshes all dirty chunk columns in parallel via `std.tasks.PoolTasks` (after running real
-/// skylight/blocklight propagation on any light-dirty columns) and returns `(col, SectionMeshes)` pairs.
+/// per-column skylight/blocklight AND cross-chunk horizontal light BFS on any light-dirty columns)
+/// and returns `(col, SectionMeshes)` pairs.
 pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld, reg: BakedRegistry) -> (Vec<(ChunkColKey, SectionMeshes)>, u64)
     needs { std.tasks.Tasks }
 {
-    // 1. Propagate real skylight & blocklight on any chunks that need local light calculation.
+    // 1. Propagate real skylight & blocklight on any chunks that need local light calculation,
+    //    then run cross-chunk horizontal SkyLight + BlockLight BFS across chunk borders!
     let ld_slice = world.light_dirty_chunks.items_view()
     let light_cols: Vec<ChunkColKey> = Vec.with_capacity(ld_slice.len())
     for i in 0u64..ld_slice.len() {
@@ -691,6 +829,9 @@ pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld, reg: BakedRe
     for i in 0u64..light_cols.len() {
         let _ = world.light_dirty_chunks.remove(light_cols[i])
         compute_column_lighting(mut world, light_cols[i], reg)
+    }
+    if light_cols.len() > 0u64 {
+        propagate_cross_chunk_lighting(mut world, light_cols.view_of(), reg)
     }
 
     // 2. Collect dirty columns for parallel 3-pass meshing.
@@ -857,9 +998,10 @@ pub fn VoxelWorld.cull_visible_slots_3pass(
         out_translucent.push_u32_le(tr_slots[ti])
         tr_cnt += 1u32
     }
+    // Draw Vanilla mobs & remote players in the Cutout pass (supports alpha-cutout sheep wool & skeleton bones!).
     if world.avatar_quads > 0u64 {
-        out_opaque.push_u32_le(AVATAR_GPU_SLOT)
-        op_cnt += 1u32
+        out_cutout.push_u32_le(AVATAR_GPU_SLOT)
+        cut_cnt += 1u32
     }
     if world.selection_active {
         out_opaque.push_u32_le(SELECTION_GPU_SLOT)
@@ -924,7 +1066,7 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry) 
     }
 
     if world.entities_dirty {
-        let avatar_mesh = build_entities_avatar_mesh(world.entities)
+        let avatar_mesh = build_entities_mob_mesh(world)
         world.avatar_quads = avatar_mesh.greedy_quads
         upload_or_clear_slot(AVATAR_GPU_SLOT, avatar_mesh)
         world.entities_dirty = false

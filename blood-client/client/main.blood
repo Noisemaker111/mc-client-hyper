@@ -129,6 +129,7 @@ priv fn run_live_headless_client(
     port: u16,
     username: str,
     assets_path: str,
+    world_dir: str,
     min_chunks: u64,
     settle_ms: u64,
     eye_csv: str,
@@ -176,7 +177,6 @@ priv fn run_live_headless_client(
         let is_ready = conn.phase == ClientPhase.Play
             && conn.chunks_received >= min_chunks
             && conn.got_pos
-            && conn.got_keepalive
             && conn.tx.len() == 0u64
         if is_ready {
             if ready_since_ns == 0u64 { ready_since_ns = now }
@@ -252,7 +252,17 @@ priv fn run_live_headless_client(
     let s_dec = conn.sections_decoded
     let solid_b = conn.solid_blocks
     let conn_ns = conn.connect_ns
+    let wire_biomes_varied = conn.has_varied_wire_biomes
+    let wire_entities_count = world.entities.len()
     conn.close()
+
+    // If `--world-dir` was provided and the wire server sent uniform biomes or no `.mca` entities,
+    // overlay authentic 4x4x4 biomes from `region/*.mca` and real entities from `entities/*.mca`!
+    let (mca_biome_secs, mca_ents) = if !world_dir.is_empty() {
+        world.overlay_real_mca_biomes_and_entities(world_dir, McaOverlayOptions { biomes: !wire_biomes_varied, entities: true })
+    } else {
+        (0u64, 0u64)
+    }
 
     // 4. Initialize WebGPU host and upload real 1024x1024 Mojang atlas + 3-pass chunk meshes + 3D clouds!
     let .Ok(bk) = try GpuBookkeeper.new(width, height, 1u64) else {
@@ -277,6 +287,7 @@ priv fn run_live_headless_client(
         write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
         return 3u8
     }
+    let anim_uploads_total = assets.tick_animations_gpu(0u64)
 
     let t_mesh0 = std.sys.Clock.now()
     let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu(assets.registry)
@@ -353,6 +364,10 @@ priv fn run_live_headless_client(
         let b_cam = cam
         let t_b0 = std.sys.Clock.now()
         for f in 0u64..bench_frames {
+            // Advance real `.png.mcmeta` flipbook textures on the GPU every 2 frames (20 ticks/sec)
+            if (f & 1u64) == 0u64 {
+                anim_uploads_total += assets.tick_animations_gpu(f / 2u64 + 1u64)
+            }
             b_cam.step(CameraInput {
                 forward: false, backward: false, left: false, right: false,
                 up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
@@ -418,13 +433,14 @@ priv fn run_live_headless_client(
     let t_end = std.sys.Clock.now()
 
     let total_tris = stats.opaque_tris + stats.cutout_tris + stats.translucent_tris
-    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 5 Real Vanilla Assets)")
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 6 Real Vanilla Parity)")
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
     write_line("  adapter:       $adapter (${width}x${height})")
-    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} jar_tiles=${assets.jar_tiles_loaded} hud_sprites=${assets.has_real_hud_sprites} sun=${assets.has_real_sun} clouds=${assets.has_real_clouds}")
+    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} jar_tiles=${assets.jar_tiles_loaded}")
     write_line("  atlas:         ${assets.atlas_img.w}x${assets.atlas_img.h} RGBA (source=${assets.source_label})")
     write_line("  world:         ${world.loaded_chunks.len()} chunks (${chunks_uploaded} uploaded, frustum visible=${final_vis}/${world.loaded_chunks.len()}, slots op=${final_oc} cut=${final_cc} tr=${final_tc}), ${s_dec} sections (${sections_meshed} meshed, ${solid_b} solid blocks)")
-    write_line("  lighting:      wire_sky_sections=${world.total_wire_sky_sections} wire_blk_sections=${world.total_wire_block_sections} fog=(${fog_start}..${fog_end})")
+    write_line("  biomes_mobs:   wire_biomes=${wire_biomes_varied} mca_biome_sections=${mca_biome_secs} wire_entities=${wire_entities_count} mca_entities=${mca_ents} total_entities=${world.entities.len()} mob_quads=${world.avatar_quads}")
+    write_line("  lighting:      wire_sky_sections=${world.total_wire_sky_sections} wire_blk_sections=${world.total_wire_block_sections} cross_chunk_bfs_updates=${world.cross_chunk_light_updates} fog=(${fog_start}..${fog_end})")
     write_line("  geometry:      total_tris=${total_tris} (opaque=${stats.opaque_tris}, cutout=${stats.cutout_tris}, translucent=${stats.translucent_tris}, clouds=${world.clouds_tris})")
     write_line("  camera:        eye=(${cam.position.x}, ${cam.position.y}, ${cam.position.z}) yaw=${cam.yaw_rad} pitch=${cam.pitch_rad}")
     write_line("  timings_ms:    assets=${ns_to_ms(t_atlas1 - t_atlas0)} connect=${ns_to_ms(conn_ns)} join=${ns_to_ms(t_joined - t_atlas1)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} light_mesh_upload=${ns_to_ms(t_mesh1 - t_mesh0)} render_readback=${ns_to_ms(t_render1 - t_render0)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(t_end - t_start)}")
@@ -500,6 +516,7 @@ priv fn run_interactive_window_client(
         write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
         return 3u8
     }
+    let _ = assets.tick_animations_gpu(0u64)
 
     let att_rc = WgpuHost.attach_window_win32(Win32Host.hinstance(), Win32Host.hwnd())
     if att_rc != 0 {
@@ -584,6 +601,8 @@ priv fn run_interactive_window_client(
         }
 
         let now = std.sys.Clock.now()
+        let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
+        let _ = assets.tick_animations_gpu(mc_tick)
         let raw_dt = ns_to_ms(now - last_frame_ns) / 1000.0
         last_frame_ns = now
         let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
@@ -678,8 +697,9 @@ priv fn run_interactive_window_client(
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost, Win32Host } {
         let args = std.os.args()
-        let out_path: str = "vanilla-121-real-1080p.png"
+        let out_path: str = "vanilla-121-phase6-1080p.png"
         let assets_path: str = ""
+        let world_dir: str = ""
         let width: u32 = 1920u32
         let height: u32 = 1080u32
         let width_set = false
@@ -714,6 +734,9 @@ pub fn main() -> u8 {
                 i += 1u64
             } else if a == "--assets" && i + 1u64 < args.len() {
                 assets_path = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--world-dir" && i + 1u64 < args.len() {
+                world_dir = args[i + 1u64].clone()
                 i += 2u64
             } else if a == "--out" && i + 1u64 < args.len() {
                 out_path = args[i + 1u64]
@@ -787,6 +810,7 @@ pub fn main() -> u8 {
                 connect_port,
                 username,
                 assets_path,
+                world_dir,
                 min_chunks,
                 settle_ms,
                 eye_csv,

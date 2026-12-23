@@ -77,6 +77,7 @@ pub struct DecodedChunk {
     pub sky_light_sections: u64
     pub block_light_sections: u64
     pub has_varied_wire_light: bool
+    pub has_varied_wire_biomes: bool
 }
 
 pub struct JoinedWorld {
@@ -120,6 +121,8 @@ pub linear struct McClientConn {
     pub events: Vec<std.sys.PollEvent>
     pub entity_id: i32
     pub registries_received: u64
+    pub biome_registry: Vec<u8>
+    pub has_varied_wire_biomes: bool
     pub chunks_received: u64
     pub sections_decoded: u64
     pub non_empty_sections: u64
@@ -552,6 +555,11 @@ priv fn skip_nbt_payload(buf: [u8], pos: u64, tag_type: u8, depth: u32) -> u64 f
     fail .InvalidNbt
 }
 
+/// Skips an NBT tag payload of `tag_type` (1..12) starting at `pos`.
+pub fn skip_nbt_value(buf: [u8], pos: u64, tag_type: u8) -> u64 fails { NetError } {
+    skip_nbt_payload(buf, pos, tag_type, 0u32)?
+}
+
 /// Skips an anonymous network NBT root compound (1.20.2+ format: `0x0A ... 0x00`, or `0x00` for empty).
 pub fn skip_network_nbt(buf: [u8], pos: u64) -> u64 fails { NetError } {
     let (root_tag, p1) = mc_read_u8(buf, pos)?
@@ -564,39 +572,114 @@ pub fn skip_network_nbt(buf: [u8], pos: u64) -> u64 fails { NetError } {
     skip_nbt_payload(buf, p1, 10u8, 0u32)?
 }
 
-/// Skips a 1.21.1 biome paletted container inside a chunk section.
-priv fn skip_biome_container(buf: [u8], pos: u64) -> u64 fails { NetError } {
+/// Parses a Config S2C `RegistryData (0x07)` packet and, when `registry_id == "minecraft:worldgen/biome"`,
+/// fills `out_biomes` mapping each protocol biome integer ID to its `BiomeKind`.
+pub fn parse_biome_registry_packet(payload: [u8], mut out_biomes: Vec<u8>) -> bool {
+    let .Ok((reg_id, p1)) = try mc_read_string(payload, 0u64) else { return false }
+    if reg_id != "minecraft:worldgen/biome" && reg_id != "worldgen/biome" {
+        return false
+    }
+    let .Ok((cnt, cur)) = try mc_read_varint(payload, p1) else { return false }
+    if cnt <= 0 || cnt > 4096 { return false }
+    out_biomes.clear()
+    for _ in 0u64..cnt.to_u64() {
+        let .Ok((entry_id, p2)) = try mc_read_string(payload, cur) else { break }
+        out_biomes.push(biome_name_to_kind(entry_id))
+        let .Ok((has_nbt, p3)) = try mc_read_u8(payload, p2) else { break }
+        if has_nbt != 0u8 {
+            let .Ok(p4) = try skip_network_nbt(payload, p3) else { break }
+            cur = p4
+        } else {
+            cur = p3
+        }
+    }
+    true
+}
+
+priv fn map_wire_biome_id(biome_reg: [u8], wire_id: i32) -> u8 {
+    if wire_id >= 0 && wire_id.to_u64() < biome_reg.len() {
+        return biome_reg[wire_id.to_u64()]
+    }
+    BIOME_PLAINS
+}
+
+/// Decodes a 1.21.1 `4x4x4` biome paletted container into `chunk.biomes` (`64` `BiomeKind` cells),
+/// returning `(varied_biomes, next_pos)`.
+priv fn decode_biome_container(buf: [u8], pos: u64, biome_reg: [u8], mut chunk: Chunk) -> (bool, u64) fails { NetError } {
     let (bpe, p1) = mc_read_u8(buf, pos)?
     if bpe == 0u8 {
-        let (_val, p2) = mc_read_varint(buf, p1)?
+        let (val, p2) = mc_read_varint(buf, p1)?
         let (data_len, p3) = mc_read_varint(buf, p2)?
         if data_len < 0 { fail .InvalidLength }
         let end = p3 + data_len.to_u64() * 8u64
         if end > buf.len() { fail .Truncated }
-        return end
+        let bk = map_wire_biome_id(biome_reg, val)
+        for i in 0u64..SECTION_BIOME_CELLS { chunk.biomes[i] = bk }
+        return (bk != BIOME_PLAINS, end)
     }
     if bpe <= 3u8 {
         let (pal_len, p2) = mc_read_varint(buf, p1)?
-        if pal_len < 0 { fail .InvalidLength }
+        if pal_len < 0 || pal_len > 64 { fail .InvalidLength }
+        let pal: Vec<u8> = Vec.with_capacity(pal_len.to_u64())
         let cur = p2
-        let i: u64 = 0u64
-        let upal = pal_len.to_u64()
-        while i < upal {
-            let (_entry, next_p) = mc_read_varint(buf, cur)?
+        for _ in 0u64..pal_len.to_u64() {
+            let (entry, next_p) = mc_read_varint(buf, cur)?
+            pal.push(map_wire_biome_id(biome_reg, entry))
             cur = next_p
-            i = i + 1u64
         }
         let (data_len, p3) = mc_read_varint(buf, cur)?
         if data_len < 0 { fail .InvalidLength }
-        let end = p3 + data_len.to_u64() * 8u64
+        let udata = data_len.to_u64()
+        let end = p3 + udata * 8u64
         if end > buf.len() { fail .Truncated }
-        return end
+
+        let bpe_u64 = bpe.to_u64()
+        let per_long = 64u64 / bpe_u64
+        let mask: u64 = (1u64 << bpe_u64) - 1u64
+        let idx: u64 = 0u64
+        let w: u64 = 0u64
+        let varied = pal.len() > 1u64
+        while w < udata && idx < SECTION_BIOME_CELLS {
+            let (word, _wn) = mc_read_u64_be(buf, p3 + w * 8u64)?
+            let slot: u64 = 0u64
+            while slot < per_long && idx < SECTION_BIOME_CELLS {
+                let pi = (word >> (slot * bpe_u64)) & mask
+                let bk = if pi < pal.len() { pal[pi] } else { BIOME_PLAINS }
+                chunk.biomes[idx] = bk
+                if bk != BIOME_PLAINS { varied = true }
+                idx += 1u64
+                slot += 1u64
+            }
+            w += 1u64
+        }
+        return (varied, end)
     }
+    if bpe > 32u8 { fail .InvalidData }
     let (data_len, p2) = mc_read_varint(buf, p1)?
     if data_len < 0 { fail .InvalidLength }
-    let end = p2 + data_len.to_u64() * 8u64
+    let udata = data_len.to_u64()
+    let end = p2 + udata * 8u64
     if end > buf.len() { fail .Truncated }
-    end
+    let bpe_u64 = bpe.to_u64()
+    let per_long = 64u64 / bpe_u64
+    let mask: u64 = (1u64 << bpe_u64) - 1u64
+    let idx: u64 = 0u64
+    let w: u64 = 0u64
+    let varied = false
+    while w < udata && idx < SECTION_BIOME_CELLS {
+        let (word, _wn) = mc_read_u64_be(buf, p2 + w * 8u64)?
+        let slot: u64 = 0u64
+        while slot < per_long && idx < SECTION_BIOME_CELLS {
+            let bid = ((word >> (slot * bpe_u64)) & mask).to_i32()
+            let bk = map_wire_biome_id(biome_reg, bid)
+            chunk.biomes[idx] = bk
+            if bk != BIOME_PLAINS { varied = true }
+            idx += 1u64
+            slot += 1u64
+        }
+        w += 1u64
+    }
+    (varied, end)
 }
 
 /// Decodes one 16x16x16 block-state paletted container (single-value, indirect, or direct)
@@ -719,9 +802,9 @@ priv fn bitset_is_set(words: [u64], bit: u64) -> bool {
     ((words[wi] >> (bit & 63u64)) & 1u64) != 0u64
 }
 
-/// Decodes a Vanilla 1.21.1 `ChunkData` (`0x27`) payload including all 24 block-state sections
-/// AND the real 4-bit `SkyLight` / `BlockLight` nibble arrays!
-pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk fails { NetError } {
+/// Decodes a Vanilla 1.21.1 `ChunkData` (`0x27`) payload including all 24 block-state sections,
+/// 4x4x4 paletted biome containers, AND real 4-bit `SkyLight` / `BlockLight` nibble arrays!
+pub fn decode_chunk_data_1211_with_biomes(payload: [u8], min_section_y: i32, biome_reg: [u8]) -> DecodedChunk fails { NetError } {
     let (cx, p1) = mc_read_i32_be(payload, 0u64)?
     let (cz, p2) = mc_read_i32_be(payload, p1)?
     let p3 = skip_network_nbt(payload, p2)?
@@ -740,11 +823,13 @@ pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk
     let sections_decoded: u64 = 0u64
     let non_empty: u64 = 0u64
     let total_solid: u64 = 0u64
+    let has_varied_wire_biomes = false
 
     while cur < data_end {
         let (_block_count, s1) = mc_read_i16_be(payload, cur)?
         let (chunk, solid, s2) = decode_block_state_container(payload, s1)?
-        let s3 = skip_biome_container(payload, s2)?
+        let (b_varied, s3) = decode_biome_container(payload, s2, biome_reg, mut chunk)?
+        if b_varied { has_varied_wire_biomes = true }
         if solid > 0u64 {
             non_empty += 1u64
             total_solid += solid
@@ -879,6 +964,7 @@ pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk
         sky_light_sections,
         block_light_sections,
         has_varied_wire_light,
+        has_varied_wire_biomes,
     }
 }
 
@@ -944,6 +1030,7 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 yaw_deg: mc_unquantize_angle(qyaw),
                 pitch_deg: mc_unquantize_angle(qpitch),
                 head_yaw_deg: mc_unquantize_angle(qhead),
+                walk_phase: (eid % 13).to_f32() * 0.5f32,
             })
         }
         return true
@@ -1158,6 +1245,8 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         events: Vec.with_capacity(16u64),
         entity_id: 0,
         registries_received: 0u64,
+        biome_registry: [],
+        has_varied_wire_biomes: false,
         chunks_received: 0u64,
         sections_decoded: 0u64,
         non_empty_sections: 0u64,
@@ -1404,6 +1493,17 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     let empty: [u8] = []
                     queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
                     conn.phase = ClientPhase.Config
+                    // Send Config C2S `ClientInformation (0x00)` so stock Vanilla 1.21.1 streams full view_distance=8!
+                    let ci = std.bytes.Bytes.with_capacity(32u64)
+                    mc_write_string(mut ci, "en_US")
+                    ci.push_byte(8u8)        // view_distance
+                    mc_write_varint(mut ci, 0) // chat_mode = enabled
+                    mc_write_bool(mut ci, true) // chat_colors
+                    ci.push_byte(0x7fu8)     // displayed skin parts
+                    mc_write_varint(mut ci, 1) // main_hand = right
+                    mc_write_bool(mut ci, false) // enable_text_filtering
+                    mc_write_bool(mut ci, true)  // allow_server_listings
+                    queue_packet(mut conn.tx, 0x00, ci.view_of(), conn.threshold, mut conn.packets_out)
                 } else if frame.packet_id == 0x00 {
                     conn.last_error = .Some(.UnexpectedDisconnect)
                     break
@@ -1415,6 +1515,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     queue_packet(mut conn.tx, 0x07, skp.view_of(), conn.threshold, mut conn.packets_out)
                 } else if frame.packet_id == 0x07 {
                     conn.registries_received += 1u64
+                    let _ = parse_biome_registry_packet(raw, mut conn.biome_registry)
                 } else if frame.packet_id == 0x04 {
                     queue_packet(mut conn.tx, 0x04, raw, conn.threshold, mut conn.packets_out)
                 } else if frame.packet_id == 0x03 {
@@ -1435,10 +1536,13 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                         conn.entity_id = eid
                     }
                 } else if frame.packet_id == S2C_CHUNK_DATA {
-                    let dec_c = try decode_chunk_data_1211(raw, OVERWORLD_MIN_SECTION_Y)
+                    let dec_c = try decode_chunk_data_1211_with_biomes(raw, OVERWORLD_MIN_SECTION_Y, conn.biome_registry.view_of())
                     let .Ok(dc) = dec_c else {
                         conn.last_error = .Some(.InvalidData)
                         break
+                    }
+                    if dc.has_varied_wire_biomes {
+                        conn.has_varied_wire_biomes = true
                     }
                     conn.chunks_received += 1u64
                     conn.sections_decoded += dc.sections_decoded

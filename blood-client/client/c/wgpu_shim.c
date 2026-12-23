@@ -214,7 +214,7 @@ static const char *VOXEL_WGSL =
     "@group(0) @binding(2) var atlas_samp: sampler;\n"
     "struct VIn {\n"
     "  @location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,\n"
-    "  @location(2) tile_id: u32, @location(3) light: f32, @location(4) packed_meta: u32,\n"
+    "  @location(2) tile_id: u32, @location(3) packed_color: u32, @location(4) packed_meta: u32,\n"
     "};\n"
     "struct VOut {\n"
     "  @builtin(position) clip: vec4<f32>,\n"
@@ -224,13 +224,15 @@ static const char *VOXEL_WGSL =
     "  @location(3) world_pos: vec3<f32>,\n"
     "  @location(4) sky_blk: vec2<f32>,\n"
     "  @location(5) @interpolate(flat) flags: u32,\n"
+    "  @location(6) tint_rgb: vec3<f32>,\n"
     "};\n"
     "@vertex fn vs_main(v: VIn) -> VOut {\n"
     "  var o: VOut;\n"
     "  o.clip = u.vp * vec4<f32>(v.pos, 1.0);\n"
     "  o.uv = v.uv;\n"
     "  o.tile_id = v.tile_id;\n"
-    "  o.shade_ao = v.light;\n"
+    "  o.tint_rgb = vec3<f32>(f32(v.packed_color & 255u), f32((v.packed_color >> 8u) & 255u), f32((v.packed_color >> 16u) & 255u)) / 255.0;\n"
+    "  o.shade_ao = f32((v.packed_color >> 24u) & 255u) / 255.0;\n"
     "  o.world_pos = v.pos;\n"
     "  let sky_l = f32((v.packed_meta >> 8u) & 255u) / 255.0;\n"
     "  let blk_l = f32((v.packed_meta >> 16u) & 255u) / 255.0;\n"
@@ -239,19 +241,21 @@ static const char *VOXEL_WGSL =
     "  return o;\n"
     "}\n"
     "fn sample_voxel_tile(f: VOut) -> vec4<f32> {\n"
+    "  let is_raw = (f.flags & 64u) != 0u;\n"
     "  let tx = f32(f.tile_id & 63u);\n"
     "  let ty = f32((f.tile_id >> 6u) & 31u);\n"
     "  let is_direct = (f.flags & 32u) != 0u;\n"
     "  let raw_uv = select(fract(f.uv), f.uv, is_direct);\n"
     "  let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));\n"
-    "  let atlas_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);\n"
-    "  return textureSample(atlas_tex, atlas_samp, atlas_uv);\n"
+    "  let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);\n"
+    "  let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);\n"
+    "  return textureSample(atlas_tex, atlas_samp, final_uv);\n"
     "}\n"
     "fn shade_and_fog(rgb: vec3<f32>, f: VOut) -> vec3<f32> {\n"
     "  let sky_rgb = vec3<f32>(0.055, 0.062, 0.082) + f.sky_blk.x * vec3<f32>(0.945, 0.945, 0.938);\n"
     "  let blk_rgb = f.sky_blk.y * vec3<f32>(1.08, 0.88, 0.60);\n"
     "  let light_rgb = max(sky_rgb, blk_rgb) * f.shade_ao;\n"
-    "  let lit = rgb * light_rgb;\n"
+    "  let lit = rgb * f.tint_rgb * light_rgb;\n"
     "  let delta = f.world_pos - u.cam_pos.xyz;\n"
     "  let dist = max(length(delta.xz), abs(delta.y));\n"
     "  let fog_start = u.sun_dir.w;\n"
@@ -586,7 +590,7 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
 
     WGPUVertexAttribute attrs[5] = {
         { NULL, WGPUVertexFormat_Float32x3, 0,  0 }, { NULL, WGPUVertexFormat_Float32x2, 12, 1 },
-        { NULL, WGPUVertexFormat_Uint32,    20, 2 }, { NULL, WGPUVertexFormat_Float32,   24, 3 },
+        { NULL, WGPUVertexFormat_Uint32,    20, 2 }, { NULL, WGPUVertexFormat_Uint32,    24, 3 },
         { NULL, WGPUVertexFormat_Uint32,    28, 4 }
     };
     WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
@@ -733,6 +737,22 @@ int32_t wgpu_host_upload_atlas(const uint8_t *rgba, size_t len, uint32_t w, uint
     bgd.layout = g_host.bgl; bgd.entryCount = 3; bgd.entries = e;
     g_host.bind_group = g_api.wgpuDeviceCreateBindGroup(g_host.device, &bgd);
     return g_host.bind_group ? 0 : -2;
+}
+
+int32_t wgpu_host_update_atlas_tile(uint32_t tile_id, const uint8_t *rgba, size_t len) {
+    if (!g_host.device || !g_host.atlas_tex || !rgba || len < 16u * 16u * 4u || tile_id >= 2048u) return -1;
+    uint32_t ox = (tile_id & 63u) * 16u;
+    uint32_t oy = ((tile_id >> 6u) & 31u) * 16u;
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = g_host.atlas_tex;
+    dst.aspect = WGPUTextureAspect_All;
+    dst.origin = (WGPUOrigin3D){ ox, oy, 0u };
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.bytesPerRow = 16u * 4u;
+    layout.rowsPerImage = 16u;
+    WGPUExtent3D ext = { 16u, 16u, 1u };
+    g_api.wgpuQueueWriteTexture(g_host.queue, &dst, rgba, 16u * 16u * 4u, &layout, &ext);
+    return 0;
 }
 
 int32_t wgpu_host_upload_mesh_slot(uint32_t slot, const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount) {

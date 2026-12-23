@@ -1,0 +1,287 @@
+/// Authentic Vanilla Minecraft 1.21.1 biome climate table, real `grass.png` / `foliage.png`
+/// colormap sampler, and smooth 3x3 cross-chunk biome tint blender.
+namespace voxel_client
+
+pub const BIOME_PLAINS: u8 = 0u8
+pub const BIOME_FOREST: u8 = 1u8
+pub const BIOME_BIRCH_FOREST: u8 = 2u8
+pub const BIOME_DARK_FOREST: u8 = 3u8
+pub const BIOME_TAIGA: u8 = 4u8
+pub const BIOME_SNOWY_TAIGA: u8 = 5u8
+pub const BIOME_SNOWY_PLAINS: u8 = 6u8
+pub const BIOME_FROZEN_RIVER: u8 = 7u8
+pub const BIOME_RIVER: u8 = 8u8
+pub const BIOME_SWAMP: u8 = 9u8
+pub const BIOME_DESERT: u8 = 10u8
+pub const BIOME_SAVANNA: u8 = 11u8
+pub const BIOME_JUNGLE: u8 = 12u8
+pub const BIOME_BADLANDS: u8 = 13u8
+pub const BIOME_MEADOW: u8 = 14u8
+pub const BIOME_CHERRY_GROVE: u8 = 15u8
+pub const BIOME_WARM_OCEAN: u8 = 16u8
+pub const BIOME_COLD_OCEAN: u8 = 17u8
+pub const BIOME_FROZEN_OCEAN: u8 = 18u8
+pub const BIOME_SNOWY_BEACH: u8 = 19u8
+pub const BIOME_BEACH: u8 = 20u8
+pub const BIOME_FLOWER_FOREST: u8 = 21u8
+pub const BIOME_MANGROVE_SWAMP: u8 = 22u8
+pub const BIOME_WINDSWEPT_HILLS: u8 = 23u8
+pub const BIOME_MUSHROOM_FIELDS: u8 = 24u8
+pub const BIOME_OCEAN: u8 = 25u8
+pub const BIOME_COUNT: u64 = 26u64
+
+pub const SECTION_BIOME_CELLS: u64 = 64u64
+pub const JOB_BIOME_GRID_SIZE: u64 = 144u64 // 4 Y-quarts x 6 Z-quarts (-1..=4) x 6 X-quarts (-1..=4)
+
+@derive(Copy, Eq)
+pub struct BiomeColors {
+    pub grass_r: u8
+    pub grass_g: u8
+    pub grass_b: u8
+    pub foliage_r: u8
+    pub foliage_g: u8
+    pub foliage_b: u8
+    pub water_r: u8
+    pub water_g: u8
+    pub water_b: u8
+}
+
+/// Pre-sampled Vanilla 1.21.1 biome grass, foliage, and water tint lookup table built directly
+/// from real `assets/minecraft/textures/colormap/grass.png` and `foliage.png` inside `client.jar`.
+pub struct BiomeColorTable {
+    pub entries: Vec<BiomeColors>
+}
+
+/// Maps any Vanilla 1.21.1 biome resource ID (with or without `minecraft:`) to its `BiomeKind`.
+pub fn biome_name_to_kind(raw_name: str) -> u8 {
+    let name = if raw_name.starts_with("minecraft:") {
+        raw_name[10u64..raw_name.len()].clone()
+    } else {
+        raw_name.clone()
+    }
+    if name == "plains" || name == "sunflower_plains" { return BIOME_PLAINS }
+    if name == "forest" { return BIOME_FOREST }
+    if name == "flower_forest" { return BIOME_FLOWER_FOREST }
+    if name == "birch_forest" || name == "old_growth_birch_forest" { return BIOME_BIRCH_FOREST }
+    if name == "dark_forest" { return BIOME_DARK_FOREST }
+    if name == "taiga" || name == "old_growth_pine_taiga" || name == "old_growth_spruce_taiga" { return BIOME_TAIGA }
+    if name == "snowy_taiga" || name == "grove" { return BIOME_SNOWY_TAIGA }
+    if name == "snowy_plains" || name == "ice_spikes" || name == "snowy_slopes" || name == "frozen_peaks" || name == "jagged_peaks" { return BIOME_SNOWY_PLAINS }
+    if name == "frozen_river" { return BIOME_FROZEN_RIVER }
+    if name == "river" { return BIOME_RIVER }
+    if name == "swamp" { return BIOME_SWAMP }
+    if name == "mangrove_swamp" { return BIOME_MANGROVE_SWAMP }
+    if name == "desert" { return BIOME_DESERT }
+    if name == "savanna" || name == "savanna_plateau" || name == "windswept_savanna" { return BIOME_SAVANNA }
+    if name == "jungle" || name == "sparse_jungle" || name == "bamboo_jungle" { return BIOME_JUNGLE }
+    if name == "badlands" || name == "eroded_badlands" || name == "wooded_badlands" { return BIOME_BADLANDS }
+    if name == "meadow" { return BIOME_MEADOW }
+    if name == "cherry_grove" { return BIOME_CHERRY_GROVE }
+    if name == "warm_ocean" || name == "lukewarm_ocean" || name == "deep_lukewarm_ocean" { return BIOME_WARM_OCEAN }
+    if name == "cold_ocean" || name == "deep_cold_ocean" { return BIOME_COLD_OCEAN }
+    if name == "frozen_ocean" || name == "deep_frozen_ocean" { return BIOME_FROZEN_OCEAN }
+    if name == "snowy_beach" { return BIOME_SNOWY_BEACH }
+    if name == "beach" || name == "stony_shore" { return BIOME_BEACH }
+    if name == "windswept_hills" || name == "windswept_gravelly_hills" || name == "windswept_forest" || name == "stony_peaks" { return BIOME_WINDSWEPT_HILLS }
+    if name == "mushroom_fields" { return BIOME_MUSHROOM_FIELDS }
+    if name == "ocean" || name == "deep_ocean" { return BIOME_OCEAN }
+    BIOME_PLAINS
+}
+
+priv fn clamp_unit(v: f32) -> f32 {
+    if v < 0.0f32 { return 0.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    v
+}
+
+/// Samples Mojang's `256x256` triangular biome colormap (`grass.png` or `foliage.png`)
+/// at `(temperature, downfall)`, matching Vanilla `GrassColor.get` / `FoliageColor.get`.
+pub fn sample_mojang_colormap(img: image.Image, temp_raw: f32, downfall_raw: f32) -> (u8, u8, u8) {
+    let temp = clamp_unit(temp_raw)
+    let rain = clamp_unit(downfall_raw) * temp
+    let fx = (1.0f32 - temp) * (img.w - 1u32).to_f32()
+    let fy = (1.0f32 - rain) * (img.h - 1u32).to_f32()
+    let ix = if fx < 0.0f32 { 0u32 } else if fx.to_u32() >= img.w { img.w - 1u32 } else { fx.to_u32() }
+    let iy = if fy < 0.0f32 { 0u32 } else if fy.to_u32() >= img.h { img.h - 1u32 } else { fy.to_u32() }
+    let off: u64 = (iy.to_u64() * img.w.to_u64() + ix.to_u64()) * 4u64
+    (img.pixels[off], img.pixels[off + 1u64], img.pixels[off + 2u64])
+}
+
+/// Returns Mojang 1.21.1 `(temperature, downfall, water_r, water_g, water_b)` for `kind`.
+priv fn vanilla_biome_climate(kind: u8) -> (f32, f32, u8, u8, u8) {
+    if kind == BIOME_PLAINS { return (0.80f32, 0.40f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_FOREST { return (0.70f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_BIRCH_FOREST { return (0.60f32, 0.60f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_DARK_FOREST { return (0.70f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_TAIGA { return (0.25f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_SNOWY_TAIGA { return (0.00f32, 0.40f32, 0x3du8, 0x57u8, 0xd6u8) }
+    if kind == BIOME_SNOWY_PLAINS { return (0.00f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_FROZEN_RIVER { return (0.00f32, 0.50f32, 0x39u8, 0x38u8, 0xc9u8) }
+    if kind == BIOME_RIVER { return (0.50f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_SWAMP { return (0.80f32, 0.90f32, 0x61u8, 0x7bu8, 0x64u8) }
+    if kind == BIOME_DESERT { return (1.00f32, 0.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_SAVANNA { return (1.00f32, 0.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_JUNGLE { return (0.95f32, 0.90f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_BADLANDS { return (1.00f32, 0.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_MEADOW { return (0.50f32, 0.80f32, 0x0eu8, 0x4eu8, 0xcfu8) }
+    if kind == BIOME_CHERRY_GROVE { return (0.50f32, 0.80f32, 0x5du8, 0xb7u8, 0xefu8) }
+    if kind == BIOME_WARM_OCEAN { return (0.50f32, 0.50f32, 0x43u8, 0xd5u8, 0xeeu8) }
+    if kind == BIOME_COLD_OCEAN { return (0.50f32, 0.50f32, 0x3du8, 0x57u8, 0xd6u8) }
+    if kind == BIOME_FROZEN_OCEAN { return (0.00f32, 0.50f32, 0x39u8, 0x38u8, 0xc9u8) }
+    if kind == BIOME_SNOWY_BEACH { return (0.05f32, 0.30f32, 0x3du8, 0x57u8, 0xd6u8) }
+    if kind == BIOME_BEACH { return (0.80f32, 0.40f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_FLOWER_FOREST { return (0.70f32, 0.80f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_MANGROVE_SWAMP { return (0.80f32, 0.90f32, 0x3au8, 0x7au8, 0x6au8) }
+    if kind == BIOME_WINDSWEPT_HILLS { return (0.20f32, 0.30f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    if kind == BIOME_MUSHROOM_FIELDS { return (0.90f32, 1.00f32, 0x3fu8, 0x76u8, 0xe4u8) }
+    (0.50f32, 0.50f32, 0x3fu8, 0x76u8, 0xe4u8)
+}
+
+/// Builds the full `BiomeColorTable` by sampling the real Mojang `grass.png` & `foliage.png`
+/// colormaps for every Vanilla 1.21.1 biome climate point (plus exact Mojang biome overrides).
+pub fn BiomeColorTable.from_colormaps(
+    grass_img_opt: Option<image.Image>,
+    foliage_img_opt: Option<image.Image>,
+) -> BiomeColorTable {
+    let entries: Vec<BiomeColors> = Vec.with_capacity(BIOME_COUNT)
+    for ki in 0u64..BIOME_COUNT {
+        let kind = ki.to_u8()
+        let (temp, rain, wr, wg, wb) = vanilla_biome_climate(kind)
+
+        let (gr, gg, gb) = if grass_img_opt is .Some(gimg) {
+            sample_mojang_colormap(gimg, temp, rain)
+        } else {
+            (121u8, 192u8, 90u8)
+        }
+        let (fr, fg, fb) = if foliage_img_opt is .Some(fimg) {
+            sample_mojang_colormap(fimg, temp, rain)
+        } else {
+            (89u8, 174u8, 48u8)
+        }
+
+        // Authentic Mojang special biome grass/foliage modifiers:
+        if kind == BIOME_DARK_FOREST {
+            // Vanilla DarkForest: ((rgb & 0xFEFEFE) + 0x28340A) >> 1
+            gr = (((gr.to_u32() & 0xfeu32) + 0x28u32) >> 1u32).to_u8()
+            gg = (((gg.to_u32() & 0xfeu32) + 0x34u32) >> 1u32).to_u8()
+            gb = (((gb.to_u32() & 0xfeu32) + 0x0au32) >> 1u32).to_u8()
+        } else if kind == BIOME_SWAMP {
+            gr = 0x6au8; gg = 0x70u8; gb = 0x39u8
+            fr = 0x6au8; fg = 0x70u8; fb = 0x39u8
+        } else if kind == BIOME_MANGROVE_SWAMP {
+            gr = 0x6au8; gg = 0x70u8; gb = 0x39u8
+            fr = 0x8du8; fg = 0xb1u8; fb = 0x27u8
+        } else if kind == BIOME_BADLANDS {
+            gr = 0x90u8; gg = 0x81u8; gb = 0x4du8
+            fr = 0x9eu8; fg = 0x81u8; fb = 0x4du8
+        } else if kind == BIOME_CHERRY_GROVE {
+            gr = 0xb6u8; gg = 0xdbu8; gb = 0x61u8
+            fr = 0xb6u8; fg = 0xdbu8; fb = 0x61u8
+        }
+
+        entries.push(BiomeColors {
+            grass_r: gr, grass_g: gg, grass_b: gb,
+            foliage_r: fr, foliage_g: fg, foliage_b: fb,
+            water_r: wr, water_g: wg, water_b: wb,
+        })
+    }
+    BiomeColorTable { entries }
+}
+
+pub fn BiomeColorTable.colors_for(table: BiomeColorTable, kind: u8) -> BiomeColors {
+    let idx = kind.to_u64()
+    if idx < table.entries.len() {
+        return table.entries[idx]
+    }
+    if table.entries.len() > 0u64 {
+        return table.entries[0u64]
+    }
+    BiomeColors {
+        grass_r: 121u8, grass_g: 192u8, grass_b: 90u8,
+        foliage_r: 89u8, foliage_g: 174u8, foliage_b: 48u8,
+        water_r: 63u8, water_g: 118u8, water_b: 228u8,
+    }
+}
+
+pub fn BiomeColorTable.tint_for_mode(table: BiomeColorTable, kind: u8, tint_mode: u8) -> (u8, u8, u8) {
+    if tint_mode == TINT_NONE {
+        return (255u8, 255u8, 255u8)
+    }
+    if tint_mode == TINT_FOLIAGE_SPRUCE {
+        return (97u8, 153u8, 97u8)
+    }
+    if tint_mode == TINT_FOLIAGE_BIRCH {
+        return (128u8, 167u8, 85u8)
+    }
+    let c = table.colors_for(kind)
+    if tint_mode == TINT_GRASS {
+        return (c.grass_r, c.grass_g, c.grass_b)
+    }
+    if tint_mode == TINT_FOLIAGE_OAK {
+        return (c.foliage_r, c.foliage_g, c.foliage_b)
+    }
+    if tint_mode == TINT_WATER {
+        return (c.water_r, c.water_g, c.water_b)
+    }
+    (255u8, 255u8, 255u8)
+}
+
+@inline
+pub fn biome_quart_index(qx: u64, qy: u64, qz: u64) -> u64 {
+    (qy * 4u64 + qz) * 4u64 + qx
+}
+
+@inline
+pub fn job_biome_index(qx_shifted: u64, qy: u64, qz_shifted: u64) -> u64 {
+    (qy * 6u64 + qz_shifted) * 6u64 + qx_shifted
+}
+
+/// Smooth 3x3 cross-chunk biome tint blender!
+/// Samples a 3x3 horizontal kernel (`dx, dz in {-3, 0, +3}` blocks) across the `6x6`
+/// quart-biome neighborhood (`-1..=4` in quart coords, populated from the section plus its
+/// 8 horizontal neighbor chunks), smoothly blending `grass.png` / `foliage.png` / water
+/// colors right across biome and chunk boundaries with zero seams!
+pub fn blend_biome_tint_3x3(
+    biome_grid: [u8],
+    table: BiomeColorTable,
+    bx: i64,
+    by: i64,
+    bz: i64,
+    tint_mode: u8,
+) -> (u8, u8, u8) {
+    if tint_mode == TINT_NONE {
+        return (255u8, 255u8, 255u8)
+    }
+    if tint_mode == TINT_FOLIAGE_SPRUCE {
+        return (97u8, 153u8, 97u8)
+    }
+    if tint_mode == TINT_FOLIAGE_BIRCH {
+        return (128u8, 167u8, 85u8)
+    }
+    if biome_grid.len() < JOB_BIOME_GRID_SIZE {
+        return table.tint_for_mode(BIOME_PLAINS, tint_mode)
+    }
+    let qy = (by >> 2i64).to_u64() & 3u64
+    let r_sum: u32 = 0u32
+    let g_sum: u32 = 0u32
+    let b_sum: u32 = 0u32
+
+    let offs: [i64; 3] = [-3i64, 0i64, 3i64]
+    for dz_i in 0u64..3u64 {
+        let sz = bz + offs[dz_i]
+        // Shift quart index from [-1..=4] to [0..=5]
+        let qz_s = ((sz + 4i64) >> 2i64).to_u64()
+        let qz_c = if qz_s > 5u64 { 5u64 } else { qz_s }
+        for dx_i in 0u64..3u64 {
+            let sx = bx + offs[dx_i]
+            let qx_s = ((sx + 4i64) >> 2i64).to_u64()
+            let qx_c = if qx_s > 5u64 { 5u64 } else { qx_s }
+            let kind = biome_grid[job_biome_index(qx_c, qy, qz_c)]
+            let (cr, cg, cb) = table.tint_for_mode(kind, tint_mode)
+            r_sum += cr.to_u32()
+            g_sum += cg.to_u32()
+            b_sum += cb.to_u32()
+        }
+    }
+    (((r_sum + 4u32) / 9u32).to_u8(), ((g_sum + 4u32) / 9u32).to_u8(), ((b_sum + 4u32) / 9u32).to_u8())
+}

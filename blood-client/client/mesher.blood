@@ -1,19 +1,28 @@
 /// 3-pass (Opaque + Cutout + Translucent) Minecraft 1.21.1 voxel mesher driven directly
 /// by `BakedRegistry` (parsed from real Mojang `blockstates/*.json` + `models/block/*.json`):
-///   - Greedy-merged opaque full cubes with smooth 4-neighbor SkyLight/BlockLight + AO
-///   - Cutout pass for Fancy leaves, glass, cross-quad vegetation (short_grass/fern/poppy),
-///     torches, rails, chains, glow_lichen, and general Mojang JSON multi-element models
-///   - Translucent pass for water (0.875 height), ice, stained glass, and 3D Fancy clouds
-///     built straight from Mojang's `environment/clouds.png`.
+///   - Greedy-merged opaque full cubes with smooth 3x3 cross-chunk biome tinting,
+///     4-neighbor SkyLight/BlockLight + AO, and smooth-tinted `grass_block` side overlays
+///   - Cutout pass for Fancy leaves, glass, cross-quad vegetation, angled wall torches, doors,
+///     fences, glass panes, iron bars, and fire
+///   - Multipart `when`/`apply` evaluation + full element & variant `(x, y)` 3D rotations
+///     for stairs, slabs, fences, cobblestone walls, glass panes, doors, and wall torches
+///   - Translucent pass for animated water (`water_still`/`water_flow`), ice, stained glass,
+///     nether portals, and 3D Vanilla Fancy clouds from `environment/clouds.png`.
 namespace voxel_client
 
 pub const TILE_CLOUD_SENTINEL: u32 = 0xffff_fffeu32
 
 /// 32-byte GPU vertex layout matching the WGSL shader vertex buffer layout.
+/// `packed_color` bit layout:
+///   - bits 0..7:   tint R (0..255, smooth 3x3 biome tint or 255 for untinted)
+///   - bits 8..15:  tint G (0..255)
+///   - bits 16..23: tint B (0..255)
+///   - bits 24..31: shade_ao (0..255 = directional shade * AO)
 /// `packed_meta` bit layout:
 ///   - bits 0..2:   normal_dir (0..5 cardinal, 6 unshaded cross)
 ///   - bits 3..4:   render_pass (1=opaque, 2=cutout, 3=translucent)
 ///   - bit  5:      direct_uv (0 = fract tiling for greedy quads, 1 = exact [0..1] tile sub-UV)
+///   - bit  6:      raw_atlas_uv (1 = sample full 1024x1024 atlas directly at `(u, v)`, for mob sheets)
 ///   - bits 8..15:  sky_light (0..255 smooth Vanilla light curve)
 ///   - bits 16..23: block_light (0..255 smooth Vanilla light curve)
 @derive(Copy, Eq)
@@ -24,7 +33,7 @@ pub struct Vertex {
     pub u: f32
     pub v: f32
     pub tile_id: u32
-    pub light: f32
+    pub packed_color: u32
     pub packed_meta: u32
 }
 
@@ -52,6 +61,37 @@ pub struct SectionMeshes {
 }
 
 @inline
+pub fn pack_vertex_color(r: u8, g: u8, b: u8, shade_ao: f32) -> u32 {
+    let clamped = if shade_ao < 0.0f32 { 0.0f32 } else if shade_ao > 1.0f32 { 1.0f32 } else { shade_ao }
+    let s8 = (clamped * 255.0f32 + 0.5f32).to_u32() & 255u32
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (s8 << 24u32)
+}
+
+@inline
+pub fn pack_rgb_u32(r: u8, g: u8, b: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32)
+}
+
+pub const UV_MODE_TILED: u32 = 0u32
+pub const UV_MODE_DIRECT: u32 = 32u32
+pub const UV_MODE_RAW_ATLAS: u32 = 96u32
+
+@inline
+pub fn pack_vertex_meta_uv(
+    normal_dir: u32,
+    render_pass: u8,
+    uv_mode_bits: u32,
+    sky_255: u8,
+    blk_255: u8,
+) -> u32 {
+    (normal_dir & 7u32)
+        | ((render_pass.to_u32() & 3u32) << 3u32)
+        | (uv_mode_bits & 96u32)
+        | (sky_255.to_u32() << 8u32)
+        | (blk_255.to_u32() << 16u32)
+}
+
+@inline
 pub fn pack_vertex_meta(
     normal_dir: u32,
     render_pass: u8,
@@ -59,17 +99,16 @@ pub fn pack_vertex_meta(
     sky_255: u8,
     blk_255: u8,
 ) -> u32 {
-    let dbit: u32 = if direct_uv { 32u32 } else { 0u32 }
-    (normal_dir & 7u32)
-        | ((render_pass.to_u32() & 3u32) << 3u32)
-        | dbit
-        | (sky_255.to_u32() << 8u32)
-        | (blk_255.to_u32() << 16u32)
+    pack_vertex_meta_uv(
+        normal_dir,
+        render_pass,
+        if direct_uv { UV_MODE_DIRECT } else { UV_MODE_TILED },
+        sky_255,
+        blk_255,
+    )
 }
 
 /// Exact Vanilla Minecraft Overworld light curve mapping continuous level `0.0..15.0` -> `0..255`.
-/// Uses Minecraft's `l / (4.0 - 3.0 * l)` curve with standard brightness gamma so sunlit hills pop
-/// at 1.0, shaded overhangs/spruce undersides show rich contrast (~0.35-0.75), and deep caves are dark (~0.06).
 pub fn vanilla_light_to_u8(level_f: f32) -> u8 {
     let clamped = if level_f < 0.0f32 { 0.0f32 } else if level_f > 15.0f32 { 15.0f32 } else { level_f }
     let l = clamped / 15.0f32
@@ -86,6 +125,7 @@ pub fn vanilla_light_to_u8(level_f: f32) -> u8 {
 priv struct CellMask {
     filled: bool
     tile_id: u32
+    tint_rgb: u32
     ao0: u8
     ao1: u8
     ao2: u8
@@ -104,6 +144,7 @@ priv fn empty_mask() -> CellMask {
     CellMask {
         filled: false,
         tile_id: 0u32,
+        tint_rgb: 0xff_ffffu32,
         ao0: 0u8, ao1: 0u8, ao2: 0u8, ao3: 0u8,
         sky0: 0u8, sky1: 0u8, sky2: 0u8, sky3: 0u8,
         blk0: 0u8, blk1: 0u8, blk2: 0u8, blk3: 0u8,
@@ -125,8 +166,7 @@ priv fn ao_factor(ao: u8) -> f32 {
     1.0f32
 }
 
-priv fn face_directional_shade(face_dir: u32) -> f32 {
-    // Classic Vanilla Minecraft directional face shading: +Y=1.0, +/-Z=0.82..0.88, +/-X=0.66..0.72, -Y=0.50.
+pub fn face_directional_shade(face_dir: u32) -> f32 {
     if face_dir == 0u32 { return 1.00f32 }
     if face_dir == 1u32 { return 0.50f32 }
     if face_dir == 2u32 { return 0.72f32 }
@@ -152,23 +192,23 @@ priv fn push_lit_quad(
     render_pass: u8,
     direct_uv: bool,
     shade_on: bool,
+    tr: u8, tg: u8, tb: u8,
     ao0: u8, ao1: u8, ao2: u8, ao3: u8,
     sky0: u8, sky1: u8, sky2: u8, sky3: u8,
     blk0: u8, blk1: u8, blk2: u8, blk3: u8,
 ) {
     let base: u32 = verts.len().to_u32()
     let shade = if shade_on { face_directional_shade(face_dir) } else { 0.96f32 }
-    let l0 = shade * ao_factor(ao0)
-    let l1 = shade * ao_factor(ao1)
-    let l2 = shade * ao_factor(ao2)
-    let l3 = shade * ao_factor(ao3)
+    let c0 = pack_vertex_color(tr, tg, tb, shade * ao_factor(ao0))
+    let c1 = pack_vertex_color(tr, tg, tb, shade * ao_factor(ao1))
+    let c2 = pack_vertex_color(tr, tg, tb, shade * ao_factor(ao2))
+    let c3 = pack_vertex_color(tr, tg, tb, shade * ao_factor(ao3))
 
-    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: u0, v: v0, tile_id, light: l0, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky0, blk0) })
-    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: u0, v: v1, tile_id, light: l1, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky1, blk1) })
-    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id, light: l2, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky2, blk2) })
-    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id, light: l3, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky3, blk3) })
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: u0, v: v0, tile_id, packed_color: c0, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky0, blk0) })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: u0, v: v1, tile_id, packed_color: c1, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky1, blk1) })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id, packed_color: c2, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky2, blk2) })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id, packed_color: c3, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky3, blk3) })
 
-    // Flip quad diagonal when AO + sky on (0,2) is darker than (1,3) to prevent smooth lighting creases.
     let s02: u32 = ao0.to_u32() * 64u32 + sky0.to_u32() + ao2.to_u32() * 64u32 + sky2.to_u32()
     let s13: u32 = ao1.to_u32() * 64u32 + sky1.to_u32() + ao3.to_u32() * 64u32 + sky3.to_u32()
     if s02 < s13 {
@@ -190,7 +230,7 @@ priv fn push_lit_quad(
 
 priv fn mask_can_merge(a: CellMask, b: CellMask) -> bool {
     if !a.filled || !b.filled { return false }
-    if a.tile_id != b.tile_id { return false }
+    if a.tile_id != b.tile_id || a.tint_rgb != b.tint_rgb { return false }
     if a.ao0 != a.ao1 || a.ao0 != a.ao2 || a.ao0 != a.ao3 { return false }
     if a.sky0 != a.sky1 || a.sky0 != a.sky2 || a.sky0 != a.sky3 { return false }
     if a.blk0 != a.blk1 || a.blk0 != a.blk2 || a.blk0 != a.blk3 { return false }
@@ -210,7 +250,7 @@ pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
         b.push_u32_le(v.u.to_bits())
         b.push_u32_le(v.v.to_bits())
         b.push_u32_le(v.tile_id)
-        b.push_u32_le(v.light.to_bits())
+        b.push_u32_le(v.packed_color)
         b.push_u32_le(v.packed_meta)
     }
     std.bytes.Bytes.into_vec(move b)
@@ -226,10 +266,12 @@ pub fn pack_indices_bytes(inds: [u32]) -> Vec<u8> {
 }
 
 /// Self-contained meshing work item for one `16x16x16` world section plus 6 neighbor boundary
-/// slices (blocks + sky light + block light) for seamless cross-section culling & smooth lighting.
+/// slices (blocks + sky light + block light) AND a `4x6x6` (`144`-cell) cross-chunk biome
+/// neighborhood for seamless 3x3 biome colormap blending across chunk borders!
 pub struct SectionMeshJob {
     pub key: SectionKey
     pub chunk: Chunk
+    pub biome_grid: Vec<u8> // 144 bytes: 4 Y-quarts x 6 Z-quarts (-1..=4) x 6 X-quarts (-1..=4)
     pub pos_y: Vec<u16>
     pub neg_y: Vec<u16>
     pub pos_x: Vec<u16>
@@ -322,7 +364,6 @@ priv fn section_job_get_light(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u
         let b = if job.neg_z_blk.len() == 256u64 { job.neg_z_blk[idx] } else { 0u8 }
         return (s, b)
     }
-    // Diagonal/outside border corner: clamp back into section edge for smooth light continuity.
     let cx = if x < 0 { 0 } else if x > 15 { 15 } else { x }
     let cy = if y < 0 { 0 } else if y > 15 { 15 } else { y }
     let cz = if z < 0 { 0 } else if z > 15 { 15 } else { z }
@@ -387,8 +428,8 @@ priv fn effective_visual_state(job: SectionMeshJob, bx: i64, by: i64, bz: i64, r
 priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, nb_state: u16, nb_m: BakedBlockModel) -> bool {
     if nb_m.is_opaque_occluder { return true }
     if self_m.render_pass == PASS_TRANSLUCENT {
-        // Cull water-to-water, ice-to-ice, water-under-ice, and stained-glass-to-same-stained-glass interior faces!
-        if self_m.shape_kind == SHAPE_FLUID && nb_m.shape_kind == SHAPE_FLUID && self_m.tile_up == nb_m.tile_up {
+        // Cull water_still <-> water_flow, ice <-> ice, water-under-ice, and same stained glass!
+        if self_m.shape_kind == SHAPE_FLUID && nb_m.shape_kind == SHAPE_FLUID && self_m.render_pass == nb_m.render_pass {
             return true
         }
         if self_m.shape_kind == SHAPE_FLUID && nb_m.render_pass == PASS_TRANSLUCENT && nb_m.shape_kind == SHAPE_FULL_CUBE {
@@ -401,13 +442,99 @@ priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, n
             return true
         }
     }
+    if self_m.shape_kind == SHAPE_FLUID && nb_m.shape_kind == SHAPE_FLUID && self_m.render_pass == nb_m.render_pass {
+        return true
+    }
     if self_state == STATE_GLASS && nb_state == STATE_GLASS {
         return true
     }
     false
 }
 
-/// Emits one Mojang JSON `BakedElement` cuboid (e.g. `snow_height2..14`, `slab`, `stairs`, `fence`, `torch`, `rail`).
+// -----------------------------------------------------------------------------
+// Mojang JSON element-level rotation + blockstate variant (x, y) 3D rotation
+// -----------------------------------------------------------------------------
+
+priv fn rotate_local_point(el: BakedElement, px: f32, py: f32, pz: f32) -> (f32, f32, f32) {
+    let x = px
+    let y = py
+    let z = pz
+
+    // 1. Element-level Mojang JSON rotation (e.g. angled wall torch `-22.5` deg around origin).
+    if el.has_rot && el.rot_angle.abs() > 0.01f32 {
+        let rad = el.rot_angle * 0.0174532925f32
+        let s = std.f32.sin(rad)
+        let c = std.f32.cos(rad)
+        let dx = x - el.rot_ox
+        let dy = y - el.rot_oy
+        let dz = z - el.rot_oz
+        if el.rot_axis == 0u8 {
+            y = el.rot_oy + dy * c - dz * s
+            z = el.rot_oz + dy * s + dz * c
+        } else if el.rot_axis == 1u8 {
+            x = el.rot_ox + dx * c + dz * s
+            z = el.rot_oz - dx * s + dz * c
+        } else {
+            x = el.rot_ox + dx * c - dy * s
+            y = el.rot_oy + dx * s + dy * c
+        }
+    }
+
+    // 2. Blockstate variant / multipart X rotation (clockwise around +X about (0.5, 0.5, 0.5)).
+    let rx = ((el.bs_rot_x / 90) % 4 + 4) % 4
+    if rx != 0 {
+        let dy = y - 0.5f32
+        let dz = z - 0.5f32
+        if rx == 1 {
+            // +Y -> +Z, +Z -> -Y
+            y = 0.5f32 - dz
+            z = 0.5f32 + dy
+        } else if rx == 2 {
+            y = 0.5f32 - dy
+            z = 0.5f32 - dz
+        } else {
+            y = 0.5f32 + dz
+            z = 0.5f32 - dy
+        }
+    }
+
+    // 3. Blockstate variant / multipart Y rotation (clockwise around +Y about (0.5, 0.5, 0.5)).
+    let ry = ((el.bs_rot_y / 90) % 4 + 4) % 4
+    if ry != 0 {
+        let dx = x - 0.5f32
+        let dz = z - 0.5f32
+        if ry == 1 {
+            // North(-Z) -> East(+X), East(+X) -> South(+Z): (x', z') = (-dz, dx)
+            x = 0.5f32 - dz
+            z = 0.5f32 + dx
+        } else if ry == 2 {
+            x = 0.5f32 - dx
+            z = 0.5f32 - dz
+        } else {
+            x = 0.5f32 + dz
+            z = 0.5f32 - dx
+        }
+    }
+
+    (x, y, z)
+}
+
+priv fn transform_elem_pt(el: BakedElement, wx: f32, wy: f32, wz: f32, lx: f32, ly: f32, lz: f32) -> (f32, f32, f32) {
+    let (rx, ry, rz) = rotate_local_point(el, lx, ly, lz)
+    (wx + rx, wy + ry, wz + rz)
+}
+
+priv fn neighbor_offset_for_dir(dir: u32) -> (i64, i64, i64) {
+    if dir == 0u32 { return (0, 1, 0) }
+    if dir == 1u32 { return (0, -1, 0) }
+    if dir == 2u32 { return (1, 0, 0) }
+    if dir == 3u32 { return (-1, 0, 0) }
+    if dir == 4u32 { return (0, 0, 1) }
+    (0, 0, -1)
+}
+
+/// Emits one Mojang JSON `BakedElement` cuboid with full element-level & blockstate `(x, y)`
+/// 3D rotations, rotated culling/lighting normals, and smooth 3x3 biome tinting!
 priv fn emit_baked_element(
     job: SectionMeshJob,
     reg: BakedRegistry,
@@ -421,129 +548,129 @@ priv fn emit_baked_element(
     mut raw_faces: u64,
     mut quads: u64,
 ) {
-    let x0 = wx + el.x0
-    let y0 = wy + el.y0
-    let z0 = wz + el.z0
-    let x1 = wx + el.x1
-    let y1 = wy + el.y1
-    let z1 = wz + el.z1
-
     let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
     let eff_blk = if emissive > loc_blk { emissive } else { loc_blk }
 
-    // Helper per face: check cullface against opaque neighbor, sample light at neighbor (or self for interior).
-    if el.f_up.present {
-        let culled = el.f_up.cull_dir == 0i8 && is_job_occluder(job, reg, bx, by + 1, bz)
-        if !culled {
-            let (ns, nb) = if el.y1 >= 0.99f32 { section_job_get_light(job, bx, by + 1, bz) } else { (loc_sky, eff_blk) }
-            let sb = if emissive > nb { emissive } else { nb }
-            let s8 = vanilla_light_to_u8(ns.to_f32())
-            let b8 = vanilla_light_to_u8(sb.to_f32())
-            push_lit_quad(
-                mut verts, mut inds,
-                (x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0),
-                el.f_up.u0, el.f_up.v0, el.f_up.u1, el.f_up.v1,
-                el.f_up.tile_id, 0u32, render_pass, true, el.shade,
-                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-            )
-            raw_faces += 1u64
-            quads += 1u64
+    let x0 = el.x0; let y0 = el.y0; let z0 = el.z0
+    let x1 = el.x1; let y1 = el.y1; let z1 = el.z1
+
+    let faces: [BakedFace; 6] = [el.f_up, el.f_down, el.f_east, el.f_west, el.f_south, el.f_north]
+    for fdir in 0u32..6u32 {
+        let bf = faces[fdir.to_u64()]
+        if !bf.present { continue }
+
+        if bf.cull_dir >= 0i8 {
+            let (cdx, cdy, cdz) = neighbor_offset_for_dir(bf.cull_dir.to_u32())
+            if is_job_occluder(job, reg, bx + cdx, by + cdy, bz + cdz) {
+                continue
+            }
         }
-    }
-    if el.f_down.present {
-        let culled = el.f_down.cull_dir == 1i8 && is_job_occluder(job, reg, bx, by - 1, bz)
-        if !culled {
-            let (ns, nb) = if el.y0 <= 0.01f32 { section_job_get_light(job, bx, by - 1, bz) } else { (loc_sky, eff_blk) }
-            let sb = if emissive > nb { emissive } else { nb }
-            let s8 = vanilla_light_to_u8(ns.to_f32())
-            let b8 = vanilla_light_to_u8(sb.to_f32())
-            push_lit_quad(
-                mut verts, mut inds,
-                (x0, y0, z1), (x0, y0, z0), (x1, y0, z0), (x1, y0, z1),
-                el.f_down.u0, el.f_down.v0, el.f_down.u1, el.f_down.v1,
-                el.f_down.tile_id, 1u32, render_pass, true, el.shade,
-                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-            )
-            raw_faces += 1u64
-            quads += 1u64
+
+        let rot_dir = rotate_face_dir(fdir, el.bs_rot_x, el.bs_rot_y)
+        let (ndx, ndy, ndz) = neighbor_offset_for_dir(rot_dir)
+        let on_boundary = if fdir == 0u32 { y1 >= 0.99f32 }
+            else if fdir == 1u32 { y0 <= 0.01f32 }
+            else if fdir == 2u32 { x1 >= 0.99f32 }
+            else if fdir == 3u32 { x0 <= 0.01f32 }
+            else if fdir == 4u32 { z1 >= 0.99f32 }
+            else { z0 <= 0.01f32 }
+
+        let (ns, nb) = if on_boundary {
+            section_job_get_light(job, bx + ndx, by + ndy, bz + ndz)
+        } else {
+            (loc_sky, eff_blk)
         }
-    }
-    if el.f_east.present {
-        let culled = el.f_east.cull_dir == 2i8 && is_job_occluder(job, reg, bx + 1, by, bz)
-        if !culled {
-            let (ns, nb) = if el.x1 >= 0.99f32 { section_job_get_light(job, bx + 1, by, bz) } else { (loc_sky, eff_blk) }
-            let sb = if emissive > nb { emissive } else { nb }
-            let s8 = vanilla_light_to_u8(ns.to_f32())
-            let b8 = vanilla_light_to_u8(sb.to_f32())
-            push_lit_quad(
-                mut verts, mut inds,
-                (x1, y1, z1), (x1, y0, z1), (x1, y0, z0), (x1, y1, z0),
-                el.f_east.u0, el.f_east.v0, el.f_east.u1, el.f_east.v1,
-                el.f_east.tile_id, 2u32, render_pass, true, el.shade,
-                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+        let sb = if emissive > nb { emissive } else { nb }
+        let s8 = vanilla_light_to_u8(ns.to_f32())
+        let b8 = vanilla_light_to_u8(sb.to_f32())
+        let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, bf.tint_mode)
+
+        let (p0, p1, p2, p3) = if fdir == 0u32 {
+            (
+                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
+                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
+                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
+                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
             )
-            raw_faces += 1u64
-            quads += 1u64
+        } else if fdir == 1u32 {
+            (
+                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
+                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
+                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
+                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
+            )
+        } else if fdir == 2u32 {
+            (
+                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
+                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
+                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
+                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
+            )
+        } else if fdir == 3u32 {
+            (
+                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
+                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
+                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
+                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
+            )
+        } else if fdir == 4u32 {
+            (
+                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
+                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
+                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
+                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
+            )
+        } else {
+            (
+                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
+                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
+                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
+                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
+            )
         }
+
+        push_lit_quad(
+            mut verts, mut inds, p0, p1, p2, p3,
+            bf.u0, bf.v0, bf.u1, bf.v1,
+            bf.tile_id, rot_dir, render_pass, true, el.shade,
+            tr, tg, tb,
+            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+        )
+        raw_faces += 1u64
+        quads += 1u64
     }
-    if el.f_west.present {
-        let culled = el.f_west.cull_dir == 3i8 && is_job_occluder(job, reg, bx - 1, by, bz)
-        if !culled {
-            let (ns, nb) = if el.x0 <= 0.01f32 { section_job_get_light(job, bx - 1, by, bz) } else { (loc_sky, eff_blk) }
-            let sb = if emissive > nb { emissive } else { nb }
-            let s8 = vanilla_light_to_u8(ns.to_f32())
-            let b8 = vanilla_light_to_u8(sb.to_f32())
-            push_lit_quad(
-                mut verts, mut inds,
-                (x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1),
-                el.f_west.u0, el.f_west.v0, el.f_west.u1, el.f_west.v1,
-                el.f_west.tile_id, 3u32, render_pass, true, el.shade,
-                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-            )
-            raw_faces += 1u64
-            quads += 1u64
-        }
-    }
-    if el.f_south.present {
-        let culled = el.f_south.cull_dir == 4i8 && is_job_occluder(job, reg, bx, by, bz + 1)
-        if !culled {
-            let (ns, nb) = if el.z1 >= 0.99f32 { section_job_get_light(job, bx, by, bz + 1) } else { (loc_sky, eff_blk) }
-            let sb = if emissive > nb { emissive } else { nb }
-            let s8 = vanilla_light_to_u8(ns.to_f32())
-            let b8 = vanilla_light_to_u8(sb.to_f32())
-            push_lit_quad(
-                mut verts, mut inds,
-                (x0, y1, z1), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1),
-                el.f_south.u0, el.f_south.v0, el.f_south.u1, el.f_south.v1,
-                el.f_south.tile_id, 4u32, render_pass, true, el.shade,
-                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-            )
-            raw_faces += 1u64
-            quads += 1u64
-        }
-    }
-    if el.f_north.present {
-        let culled = el.f_north.cull_dir == 5i8 && is_job_occluder(job, reg, bx, by, bz - 1)
-        if !culled {
-            let (ns, nb) = if el.z0 <= 0.01f32 { section_job_get_light(job, bx, by, bz - 1) } else { (loc_sky, eff_blk) }
-            let sb = if emissive > nb { emissive } else { nb }
-            let s8 = vanilla_light_to_u8(ns.to_f32())
-            let b8 = vanilla_light_to_u8(sb.to_f32())
-            push_lit_quad(
-                mut verts, mut inds,
-                (x1, y1, z0), (x1, y0, z0), (x0, y0, z0), (x0, y1, z0),
-                el.f_north.u0, el.f_north.v0, el.f_north.u1, el.f_north.v1,
-                el.f_north.tile_id, 5u32, render_pass, true, el.shade,
-                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-            )
-            raw_faces += 1u64
-            quads += 1u64
+}
+
+priv fn emit_element_slice_to_pass(
+    job: SectionMeshJob,
+    reg: BakedRegistry,
+    start: u64,
+    count: u64,
+    bx: i64, by: i64, bz: i64,
+    wx: f32, wy: f32, wz: f32,
+    render_pass: u8,
+    emissive: u8,
+    mut op_verts: Vec<Vertex>, mut op_inds: Vec<u32>, mut op_raw: u64, mut op_quads: u64,
+    mut cut_verts: Vec<Vertex>, mut cut_inds: Vec<u32>, mut cut_raw: u64, mut cut_quads: u64,
+    mut tr_verts: Vec<Vertex>, mut tr_inds: Vec<u32>, mut tr_raw: u64, mut tr_quads: u64,
+) {
+    let end = start + count
+    for ei in start..end {
+        if ei >= reg.elements.len() { break }
+        let el = reg.elements[ei]
+        if render_pass == PASS_OPAQUE {
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_OPAQUE, emissive, mut op_verts, mut op_inds, mut op_raw, mut op_quads)
+        } else if render_pass == PASS_TRANSLUCENT {
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_TRANSLUCENT, emissive, mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads)
+        } else {
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, emissive, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
         }
     }
 }
 
 /// Meshes one `SectionMeshJob` into 3 separate GPU passes (`opaque`, `cutout`, `translucent`)
-/// in world-space coordinates `(cx*16, sy*16, cz*16)` using real Mojang models and smooth lighting.
+/// in world-space coordinates `(cx*16, sy*16, cz*16)` with smooth 3x3 biome blending,
+/// smooth SkyLight/BlockLight + AO, rotated variants, and multipart models!
 pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshes {
     let ox: f32 = (job.key.cx * 16).to_f32()
     let oy: f32 = (job.key.sy * 16).to_f32()
@@ -621,9 +748,45 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let fb2 = if em_u8 > b2 { em_u8 } else { b2 }
                     let fb3 = if em_u8 > b3 { em_u8 } else { b3 }
 
+                    // For 2-layer grass_block: top face uses smooth 3x3 biome tint; base side is untinted dirt
+                    // while `overlay_side_tile` emits a smooth 3x3 biome-tinted grass lip in the Cutout pass!
+                    let face_tint_mode = if m.overlay_side_tile != 0u32 {
+                        if face_dir == 0u32 { m.tint_mode } else { TINT_NONE }
+                    } else {
+                        m.tint_mode
+                    }
+                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, face_tint_mode)
+
+                    if m.overlay_side_tile != 0u32 && face_dir >= 2u32 {
+                        let (otr, otg, otb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
+                        let wx = ox + bx.to_f32()
+                        let wy = oy + by.to_f32()
+                        let wz = oz + bz.to_f32()
+                        let eps: f32 = 0.0015f32
+                        let (op0, op1, op2, op3) = if face_dir == 2u32 {
+                            ((wx + 1.0f32 + eps, wy + 1.0f32, wz + 1.0f32), (wx + 1.0f32 + eps, wy, wz + 1.0f32), (wx + 1.0f32 + eps, wy, wz), (wx + 1.0f32 + eps, wy + 1.0f32, wz))
+                        } else if face_dir == 3u32 {
+                            ((wx - eps, wy + 1.0f32, wz), (wx - eps, wy, wz), (wx - eps, wy, wz + 1.0f32), (wx - eps, wy + 1.0f32, wz + 1.0f32))
+                        } else if face_dir == 4u32 {
+                            ((wx, wy + 1.0f32, wz + 1.0f32 + eps), (wx, wy, wz + 1.0f32 + eps), (wx + 1.0f32, wy, wz + 1.0f32 + eps), (wx + 1.0f32, wy + 1.0f32, wz + 1.0f32 + eps))
+                        } else {
+                            ((wx + 1.0f32, wy + 1.0f32, wz - eps), (wx + 1.0f32, wy, wz - eps), (wx, wy, wz - eps), (wx, wy + 1.0f32, wz - eps))
+                        }
+                        push_lit_quad(
+                            mut cut_verts, mut cut_inds, op0, op1, op2, op3,
+                            0.0f32, 0.0f32, 1.0f32, 1.0f32,
+                            m.overlay_side_tile, face_dir, PASS_CUTOUT, true, true,
+                            otr, otg, otb,
+                            ao0, ao1, ao2, ao3, s0, s1, s2, s3, fb0, fb1, fb2, fb3,
+                        )
+                        cut_raw += 1u64
+                        cut_quads += 1u64
+                    }
+
                     mask[idx] = CellMask {
                         filled: true,
                         tile_id: tile,
+                        tint_rgb: pack_rgb_u32(tr, tg, tb),
                         ao0, ao1, ao2, ao3,
                         sky0: s0, sky1: s1, sky2: s2, sky3: s3,
                         blk0: fb0, blk1: fb1, blk2: fb2, blk3: fb3,
@@ -735,11 +898,15 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         )
                     }
 
+                    let tr = (cell.tint_rgb & 255u32).to_u8()
+                    let tg = ((cell.tint_rgb >> 8u32) & 255u32).to_u8()
+                    let tb = ((cell.tint_rgb >> 16u32) & 255u32).to_u8()
                     push_lit_quad(
                         mut op_verts, mut op_inds,
                         p0, p1, p2, p3,
                         0.0f32, 0.0f32, wf, hf,
                         cell.tile_id, face_dir, PASS_OPAQUE, false, true,
+                        tr, tg, tb,
                         cell.ao0, cell.ao1, cell.ao2, cell.ao3,
                         cell.sky0, cell.sky1, cell.sky2, cell.sky3,
                         cell.blk0, cell.blk1, cell.blk2, cell.blk3,
@@ -752,8 +919,9 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
     }
 
     // 2. Non-opaque & non-cube pass: Cutout cubes (Fancy leaves, glass), Translucent cubes/fluids
-    //    (water, ice, stained glass), Cross-quad vegetation (short_grass, fern, poppy, cobweb),
-    //    and Mojang JSON multi-element models (snow layers, slabs, stairs, fences, torches, rails, chains).
+    //    (animated water/lava, ice, stained glass), Cross vegetation, Mojang JSON rotated
+    //    multi-element models (stairs, slabs, doors, wall torches, snow layers, rails),
+    //    and Mojang JSON multipart models (fences, cobblestone walls, glass panes, iron bars)!
     for by in 0i64..16i64 {
         let wy = oy + by.to_f32()
         for bz in 0i64..16i64 {
@@ -768,71 +936,71 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 let wx = ox + bx.to_f32()
 
                 if m.shape_kind == SHAPE_CROSS {
-                    // Mojang `cross.json` / `tinted_cross.json`: 2 intersecting 45-deg diagonal quads (double-sided in Cutout pass).
                     let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
                     let eff_blk = if m.light_emission > loc_blk { m.light_emission } else { loc_blk }
                     let s8 = vanilla_light_to_u8(loc_sky.to_f32())
                     let b8 = vanilla_light_to_u8(eff_blk.to_f32())
+                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
                     let lo = 0.1464466f32
                     let hi = 0.8535534f32
                     push_lit_quad(
                         mut cut_verts, mut cut_inds,
-                        (wx + lo, wy + 1.0f32, wz + lo),
-                        (wx + lo, wy,          wz + lo),
-                        (wx + hi, wy,          wz + hi),
-                        (wx + hi, wy + 1.0f32, wz + hi),
+                        (wx + lo, wy + 1.0f32, wz + lo), (wx + lo, wy, wz + lo),
+                        (wx + hi, wy, wz + hi), (wx + hi, wy + 1.0f32, wz + hi),
                         0.0f32, 0.0f32, 1.0f32, 1.0f32,
                         m.tile_up, 6u32, PASS_CUTOUT, true, false,
+                        tr, tg, tb,
                         3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
                     )
                     push_lit_quad(
                         mut cut_verts, mut cut_inds,
-                        (wx + lo, wy + 1.0f32, wz + hi),
-                        (wx + lo, wy,          wz + hi),
-                        (wx + hi, wy,          wz + lo),
-                        (wx + hi, wy + 1.0f32, wz + lo),
+                        (wx + lo, wy + 1.0f32, wz + hi), (wx + lo, wy, wz + hi),
+                        (wx + hi, wy, wz + lo), (wx + hi, wy + 1.0f32, wz + lo),
                         0.0f32, 0.0f32, 1.0f32, 1.0f32,
                         m.tile_up, 6u32, PASS_CUTOUT, true, false,
+                        tr, tg, tb,
                         3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
                     )
                     cut_raw += 2u64
                     cut_quads += 2u64
                 } else if m.shape_kind == SHAPE_ELEMENTS {
-                    let start = m.elem_start.to_u64()
-                    let end = start + m.elem_count.to_u64()
-                    for ei in start..end {
-                        if ei >= reg.elements.len() { break }
-                        let el = reg.elements[ei]
-                        if m.render_pass == PASS_OPAQUE {
-                            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_OPAQUE, m.light_emission, mut op_verts, mut op_inds, mut op_raw, mut op_quads)
-                        } else if m.render_pass == PASS_TRANSLUCENT {
-                            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_TRANSLUCENT, m.light_emission, mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads)
-                        } else {
-                            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, m.light_emission, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
+                    emit_element_slice_to_pass(
+                        job, reg, m.elem_start.to_u64(), m.elem_count.to_u64(),
+                        bx, by, bz, wx, wy, wz, m.render_pass, m.light_emission,
+                        mut op_verts, mut op_inds, mut op_raw, mut op_quads,
+                        mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads,
+                        mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads,
+                    )
+                } else if m.shape_kind == SHAPE_MULTIPART && m.multipart_idx > 0u16 {
+                    let mp_i = (m.multipart_idx - 1u16).to_u64()
+                    if mp_i < reg.multiparts.len() {
+                        let props = decode_multipart_props(m, raw_st)
+                        let mp = reg.multiparts[mp_i]
+                        for pi in 0u64..mp.parts.len() {
+                            let part = mp.parts[pi]
+                            if multipart_part_matches(part, props) {
+                                emit_element_slice_to_pass(
+                                    job, reg, part.elem_start.to_u64(), part.elem_count.to_u64(),
+                                    bx, by, bz, wx, wy, wz, m.render_pass, m.light_emission,
+                                    mut op_verts, mut op_inds, mut op_raw, mut op_quads,
+                                    mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads,
+                                    mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads,
+                                )
+                            }
                         }
                     }
                 } else {
-                    // Full-cube Cutout (leaves, glass) OR Translucent (water, ice, stained glass) OR Lava fluid.
+                    // Full-cube Cutout (Fancy leaves, glass) OR Translucent (water, ice, stained glass) OR Lava fluid.
                     let is_fluid = m.shape_kind == SHAPE_FLUID
                     let above_st = section_job_get_state(job, bx, by + 1, bz)
                     let above_m = reg.model_for_state(above_st)
-                    let above_fills = is_fluid && (above_m.tile_up == m.tile_up || above_m.shape_kind == SHAPE_FULL_CUBE)
+                    let above_fills = is_fluid && ((above_m.shape_kind == SHAPE_FLUID && above_m.render_pass == m.render_pass) || above_m.shape_kind == SHAPE_FULL_CUBE)
                     let y_top = if is_fluid && !above_fills { wy + 0.875f32 } else { wy + 1.0f32 }
+                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
 
                     for fd in 0u32..6u32 {
-                        let (nx, ny, nz) = if fd == 0u32 {
-                            (bx, by + 1, bz)
-                        } else if fd == 1u32 {
-                            (bx, by - 1, bz)
-                        } else if fd == 2u32 {
-                            (bx + 1, by, bz)
-                        } else if fd == 3u32 {
-                            (bx - 1, by, bz)
-                        } else if fd == 4u32 {
-                            (bx, by, bz + 1)
-                        } else {
-                            (bx, by, bz - 1)
-                        }
+                        let (ndx, ndy, ndz) = neighbor_offset_for_dir(fd)
+                        let nx = bx + ndx; let ny = by + ndy; let nz = bz + ndz
                         let nb_st = section_job_get_state(job, nx, ny, nz)
                         let nb_m = reg.model_for_state(nb_st)
                         if should_cull_against_neighbor(raw_st, m, nb_st, nb_m) {
@@ -864,6 +1032,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                                 mut tr_verts, mut tr_inds, p0, p1, p2, p3,
                                 0.0f32, 0.0f32, 1.0f32, 1.0f32,
                                 tile, fd, PASS_TRANSLUCENT, true, true,
+                                tr, tg, tb,
                                 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
                             )
                             tr_raw += 1u64
@@ -873,6 +1042,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                                 mut op_verts, mut op_inds, p0, p1, p2, p3,
                                 0.0f32, 0.0f32, 1.0f32, 1.0f32,
                                 tile, fd, PASS_OPAQUE, true, true,
+                                tr, tg, tb,
                                 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
                             )
                             op_raw += 1u64
@@ -882,6 +1052,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                                 mut cut_verts, mut cut_inds, p0, p1, p2, p3,
                                 0.0f32, 0.0f32, 1.0f32, 1.0f32,
                                 tile, fd, PASS_CUTOUT, true, true,
+                                tr, tg, tb,
                                 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
                             )
                             cut_raw += 1u64
@@ -954,11 +1125,44 @@ priv fn extract_z_slice_blocks(sections: Map<SectionKey, Chunk>, key: SectionKey
     (blks, skys, blkl)
 }
 
-/// Builds a self-contained `SectionMeshJob` for `key` with all 6 cross-section neighbor block & light slices.
+/// Builds the `4x6x6` (`144`-cell) quart-biome neighborhood for `key` from `key` plus all 8
+/// horizontal neighbor chunk sections so 3x3 biome blending flows seamlessly across chunk borders.
+priv fn build_job_biome_grid(sections: Map<SectionKey, Chunk>, key: SectionKey, center: Chunk) -> Vec<u8> {
+    let grid: Vec<u8> = Vec.filled<u8>(JOB_BIOME_GRID_SIZE, BIOME_PLAINS)
+    for qy in 0u64..4u64 {
+        for qz_s in 0u64..6u64 {
+            let dcz: i32 = if qz_s == 0u64 { -1 } else if qz_s == 5u64 { 1 } else { 0 }
+            let nqz: u64 = if qz_s == 0u64 { 3u64 } else if qz_s == 5u64 { 0u64 } else { qz_s - 1u64 }
+            let cz_clamp: u64 = if qz_s == 0u64 { 0u64 } else if qz_s == 5u64 { 3u64 } else { qz_s - 1u64 }
+            for qx_s in 0u64..6u64 {
+                let dcx: i32 = if qx_s == 0u64 { -1 } else if qx_s == 5u64 { 1 } else { 0 }
+                let nqx: u64 = if qx_s == 0u64 { 3u64 } else if qx_s == 5u64 { 0u64 } else { qx_s - 1u64 }
+                let cx_clamp: u64 = if qx_s == 0u64 { 0u64 } else if qx_s == 5u64 { 3u64 } else { qx_s - 1u64 }
+
+                let kind = if dcx == 0 && dcz == 0 {
+                    center.get_biome_quart(nqx, qy, nqz)
+                } else {
+                    let nkey = SectionKey { cx: key.cx + dcx, sy: key.sy, cz: key.cz + dcz }
+                    if sections.get_view(nkey) is .Some(nc) {
+                        nc.get_biome_quart(nqx, qy, nqz)
+                    } else {
+                        center.get_biome_quart(cx_clamp, qy, cz_clamp)
+                    }
+                }
+                grid[job_biome_index(qx_s, qy, qz_s)] = kind
+            }
+        }
+    }
+    grid
+}
+
+/// Builds a self-contained `SectionMeshJob` for `key` with all 6 cross-section neighbor block/light
+/// slices AND the `4x6x6` cross-chunk biome neighborhood!
 pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey) -> Option<SectionMeshJob> {
     let .Some(chunk) = sections.lookup(key) else {
         return .None
     }
+    let biome_grid = build_job_biome_grid(sections, key, chunk)
     let (pos_y, pos_y_sky, pos_y_blk) = extract_y_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy + 1, cz: key.cz }, 0)
     let (neg_y, neg_y_sky, neg_y_blk) = extract_y_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy - 1, cz: key.cz }, 15)
     let (pos_x, pos_x_sky, pos_x_blk) = extract_x_slice_blocks(sections, SectionKey { cx: key.cx + 1, sy: key.sy, cz: key.cz }, 0)
@@ -966,7 +1170,7 @@ pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey)
     let (pos_z, pos_z_sky, pos_z_blk) = extract_z_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz + 1 }, 0)
     let (neg_z, neg_z_sky, neg_z_blk) = extract_z_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz - 1 }, 15)
     .Some(SectionMeshJob {
-        key, chunk,
+        key, chunk, biome_grid,
         pos_y, neg_y, pos_x, neg_x, pos_z, neg_z,
         pos_y_sky, neg_y_sky, pos_x_sky, neg_x_sky, pos_z_sky, neg_z_sky,
         pos_y_blk, neg_y_blk, pos_x_blk, neg_x_blk, pos_z_blk, neg_z_blk,
@@ -1017,7 +1221,7 @@ priv fn append_mesh_into(mut dst_verts: Vec<Vertex>, mut dst_inds: Vec<u32>, src
     }
 }
 
-/// Merges a slice of 3-pass `SectionMeshes` into one column `SectionMeshes` with zero cloning.
+/// Merges a slice of 3-pass `SectionMeshes` into one column `SectionMeshes`.
 pub fn merge_section_meshes(list: [SectionMeshes]) -> SectionMeshes {
     let op_v: Vec<Vertex> = []; let op_i: Vec<u32> = []; let op_r: u64 = 0u64; let op_q: u64 = 0u64
     let cu_v: Vec<Vertex> = []; let cu_i: Vec<u32> = []; let cu_r: u64 = 0u64; let cu_q: u64 = 0u64
@@ -1063,6 +1267,9 @@ pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], center_x: f32, center_z: f
     let base_gx = (center_x / cell_sz).to_i64().to_i32()
     let base_gz = (center_z / cell_sz).to_i64().to_i32()
     let radius: i32 = 22
+    let c_bot = pack_vertex_color(255u8, 255u8, 255u8, 0.72f32)
+    let c_ew = pack_vertex_color(255u8, 255u8, 255u8, 0.88f32)
+    let c_ns = pack_vertex_color(255u8, 255u8, 255u8, 0.82f32)
 
     for dz in -radius..=radius {
         for dx in -radius..=radius {
@@ -1077,33 +1284,31 @@ pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], center_x: f32, center_z: f
             let y0 = cloud_y
             let y1 = cloud_y + cell_h
 
-            // +Y top (brightest 1.0)
             push_lit_quad(
                 mut verts, mut inds,
                 (x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0),
                 0.0f32, 0.0f32, 1.0f32, 1.0f32,
                 TILE_CLOUD_SENTINEL, 0u32, PASS_TRANSLUCENT, true, false,
+                255u8, 255u8, 255u8,
                 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8,
             )
-            // -Y bottom (soft vanilla underside 0.72)
             let b_base = verts.len().to_u32()
             let bm = pack_vertex_meta(1u32, PASS_TRANSLUCENT, true, 255u8, 0u8)
-            verts.push(Vertex { x: x0, y: y0, z: z1, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.72f32, packed_meta: bm })
-            verts.push(Vertex { x: x0, y: y0, z: z0, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.72f32, packed_meta: bm })
-            verts.push(Vertex { x: x1, y: y0, z: z0, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.72f32, packed_meta: bm })
-            verts.push(Vertex { x: x1, y: y0, z: z1, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.72f32, packed_meta: bm })
+            verts.push(Vertex { x: x0, y: y0, z: z1, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_bot, packed_meta: bm })
+            verts.push(Vertex { x: x0, y: y0, z: z0, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_bot, packed_meta: bm })
+            verts.push(Vertex { x: x1, y: y0, z: z0, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_bot, packed_meta: bm })
+            verts.push(Vertex { x: x1, y: y0, z: z1, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_bot, packed_meta: bm })
             inds.push(b_base); inds.push(b_base + 1u32); inds.push(b_base + 2u32)
             inds.push(b_base); inds.push(b_base + 2u32); inds.push(b_base + 3u32)
             quads += 2u64
 
-            // Exposed side walls (cull interior cloud-to-cloud faces!)
             if !cloud_cell_filled(clouds_bitmap, gx + 1, gz) {
                 let b = verts.len().to_u32()
                 let m = pack_vertex_meta(2u32, PASS_TRANSLUCENT, true, 255u8, 0u8)
-                verts.push(Vertex { x: x1, y: y1, z: z1, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.88f32, packed_meta: m })
-                verts.push(Vertex { x: x1, y: y0, z: z1, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.88f32, packed_meta: m })
-                verts.push(Vertex { x: x1, y: y0, z: z0, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.88f32, packed_meta: m })
-                verts.push(Vertex { x: x1, y: y1, z: z0, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.88f32, packed_meta: m })
+                verts.push(Vertex { x: x1, y: y1, z: z1, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ew, packed_meta: m })
+                verts.push(Vertex { x: x1, y: y0, z: z1, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ew, packed_meta: m })
+                verts.push(Vertex { x: x1, y: y0, z: z0, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ew, packed_meta: m })
+                verts.push(Vertex { x: x1, y: y1, z: z0, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ew, packed_meta: m })
                 inds.push(b); inds.push(b + 1u32); inds.push(b + 2u32)
                 inds.push(b); inds.push(b + 2u32); inds.push(b + 3u32)
                 quads += 1u64
@@ -1111,10 +1316,10 @@ pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], center_x: f32, center_z: f
             if !cloud_cell_filled(clouds_bitmap, gx - 1, gz) {
                 let b = verts.len().to_u32()
                 let m = pack_vertex_meta(3u32, PASS_TRANSLUCENT, true, 255u8, 0u8)
-                verts.push(Vertex { x: x0, y: y1, z: z0, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.88f32, packed_meta: m })
-                verts.push(Vertex { x: x0, y: y0, z: z0, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.88f32, packed_meta: m })
-                verts.push(Vertex { x: x0, y: y0, z: z1, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.88f32, packed_meta: m })
-                verts.push(Vertex { x: x0, y: y1, z: z1, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.88f32, packed_meta: m })
+                verts.push(Vertex { x: x0, y: y1, z: z0, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ew, packed_meta: m })
+                verts.push(Vertex { x: x0, y: y0, z: z0, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ew, packed_meta: m })
+                verts.push(Vertex { x: x0, y: y0, z: z1, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ew, packed_meta: m })
+                verts.push(Vertex { x: x0, y: y1, z: z1, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ew, packed_meta: m })
                 inds.push(b); inds.push(b + 1u32); inds.push(b + 2u32)
                 inds.push(b); inds.push(b + 2u32); inds.push(b + 3u32)
                 quads += 1u64
@@ -1122,10 +1327,10 @@ pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], center_x: f32, center_z: f
             if !cloud_cell_filled(clouds_bitmap, gx, gz + 1) {
                 let b = verts.len().to_u32()
                 let m = pack_vertex_meta(4u32, PASS_TRANSLUCENT, true, 255u8, 0u8)
-                verts.push(Vertex { x: x0, y: y1, z: z1, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.82f32, packed_meta: m })
-                verts.push(Vertex { x: x0, y: y0, z: z1, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.82f32, packed_meta: m })
-                verts.push(Vertex { x: x1, y: y0, z: z1, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.82f32, packed_meta: m })
-                verts.push(Vertex { x: x1, y: y1, z: z1, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.82f32, packed_meta: m })
+                verts.push(Vertex { x: x0, y: y1, z: z1, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ns, packed_meta: m })
+                verts.push(Vertex { x: x0, y: y0, z: z1, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ns, packed_meta: m })
+                verts.push(Vertex { x: x1, y: y0, z: z1, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ns, packed_meta: m })
+                verts.push(Vertex { x: x1, y: y1, z: z1, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ns, packed_meta: m })
                 inds.push(b); inds.push(b + 1u32); inds.push(b + 2u32)
                 inds.push(b); inds.push(b + 2u32); inds.push(b + 3u32)
                 quads += 1u64
@@ -1133,10 +1338,10 @@ pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], center_x: f32, center_z: f
             if !cloud_cell_filled(clouds_bitmap, gx, gz - 1) {
                 let b = verts.len().to_u32()
                 let m = pack_vertex_meta(5u32, PASS_TRANSLUCENT, true, 255u8, 0u8)
-                verts.push(Vertex { x: x1, y: y1, z: z0, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.82f32, packed_meta: m })
-                verts.push(Vertex { x: x1, y: y0, z: z0, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.82f32, packed_meta: m })
-                verts.push(Vertex { x: x0, y: y0, z: z0, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.82f32, packed_meta: m })
-                verts.push(Vertex { x: x0, y: y1, z: z0, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, light: 0.82f32, packed_meta: m })
+                verts.push(Vertex { x: x1, y: y1, z: z0, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ns, packed_meta: m })
+                verts.push(Vertex { x: x1, y: y0, z: z0, u: 0.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ns, packed_meta: m })
+                verts.push(Vertex { x: x0, y: y0, z: z0, u: 1.0f32, v: 1.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ns, packed_meta: m })
+                verts.push(Vertex { x: x0, y: y1, z: z0, u: 1.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: c_ns, packed_meta: m })
                 inds.push(b); inds.push(b + 1u32); inds.push(b + 2u32)
                 inds.push(b); inds.push(b + 2u32); inds.push(b + 3u32)
                 quads += 1u64

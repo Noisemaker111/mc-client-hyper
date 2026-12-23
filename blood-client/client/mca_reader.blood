@@ -1,0 +1,348 @@
+/// Pure-Blood real Vanilla 1.21.1 `.mca` region biome & entity chunk reader.
+/// Reads authentic 4x4x4 section biomes from `<world_dir>/region/r.<rx>.<rz>.mca` and
+/// authentic persisted Vanilla entities (`cow`, `pig`, `sheep`, `zombie`, `skeleton`, `creeper`)
+/// from `<world_dir>/entities/r.<rx>.<rz>.mca` using `std.compress.deflate.inflate_zlib`.
+namespace voxel_client
+
+priv fn floor_div_32(v: i32) -> i32 {
+    if v >= 0 { v / 32 } else { (v - 31) / 32 }
+}
+
+priv fn floor_mod_32(v: i32) -> u64 {
+    (v - floor_div_32(v) * 32).to_u64()
+}
+
+priv fn read_nbt_string(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
+    let (slen, p1) = mc_read_u16_be(buf, pos)?
+    let n = slen.to_u64()
+    if p1 + n > buf.len() { fail .Truncated }
+    let s = try {
+        std.text.from_utf8_slice(buf[p1..p1 + n])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidData,
+    }
+    (s, p1 + n)
+}
+
+priv fn decompress_mca_chunk(mca_bytes: [u8], local_cx: u64, local_cz: u64) -> Option<Vec<u8>> {
+    if mca_bytes.len() < 4_096u64 { return .None }
+    let loc_off = (local_cz * 32u64 + local_cx) * 4u64
+    let .Ok((entry, _)) = try mc_read_u32_be(mca_bytes, loc_off) else { return .None }
+    let sector_off = (entry >> 8u32).to_u64() * 4_096u64
+    let sector_cnt = (entry & 0xffu32).to_u64()
+    if sector_off == 0u64 || sector_cnt == 0u64 || sector_off + 5u64 > mca_bytes.len() {
+        return .None
+    }
+    let .Ok((clen, _)) = try mc_read_u32_be(mca_bytes, sector_off) else { return .None }
+    if clen <= 1u32 { return .None }
+    let ctype = mca_bytes[sector_off + 4u64]
+    let payload_start = sector_off + 5u64
+    let payload_end = payload_start + (clen - 1u32).to_u64()
+    if payload_end > mca_bytes.len() { return .None }
+
+    if ctype == 2u8 {
+        let opts = std.compress.deflate.Options {
+            max_out: 4_194_304u64,
+            max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        }
+        let res = try std.compress.deflate.inflate_zlib(mca_bytes[payload_start..payload_end], opts)
+        if res is .Ok(raw) { return .Some(raw) }
+    }
+    .None
+}
+
+/// Parses a section's `biomes` NBT compound (`palette: List<String>`, optional `data: LongArray`)
+/// into a 64-entry `Vec<u8>` of `BiomeKind` values.
+priv fn parse_section_biomes_nbt(buf: [u8], pos: u64) -> (Vec<u8>, u64) fails { NetError } {
+    let palette: Vec<u8> = []
+    let longs: Vec<u64> = []
+    let cur = pos
+    loop {
+        let (ct, p1) = mc_read_u8(buf, cur)?
+        if ct == 0u8 {
+            cur = p1
+            break
+        }
+        let (name, p2) = read_nbt_string(buf, p1)?
+        if name == "palette" && ct == 9u8 {
+            let (et, p3) = mc_read_u8(buf, p2)?
+            let (cnt, p4) = mc_read_i32_be(buf, p3)?
+            if cnt < 0 || cnt > 256 { fail .InvalidNbt }
+            let lp = p4
+            for _ in 0u64..cnt.to_u64() {
+                if et == 8u8 {
+                    let (bname, np) = read_nbt_string(buf, lp)?
+                    palette.push(biome_name_to_kind(bname))
+                    lp = np
+                } else {
+                    lp = skip_nbt_value(buf, lp, et)?
+                }
+            }
+            cur = lp
+        } else if name == "data" && ct == 12u8 {
+            let (cnt, p3) = mc_read_i32_be(buf, p2)?
+            if cnt < 0 || cnt > 64 { fail .InvalidNbt }
+            let lp = p3
+            for _ in 0u64..cnt.to_u64() {
+                let (w, np) = mc_read_u64_be(buf, lp)?
+                longs.push(w)
+                lp = np
+            }
+            cur = lp
+        } else {
+            cur = skip_nbt_value(buf, p2, ct)?
+        }
+    }
+
+    let out: Vec<u8> = Vec.filled<u8>(SECTION_BIOME_CELLS, if palette.len() > 0u64 { palette[0u64] } else { BIOME_PLAINS })
+    if palette.len() > 1u64 && longs.len() > 0u64 {
+        let pal_n = palette.len()
+        let bpe: u64 = 1u64
+        while (1u64 << bpe) < pal_n { bpe += 1u64 }
+        let entries_per_long = 64u64 / bpe
+        let mask = (1u64 << bpe) - 1u64
+        let idx: u64 = 0u64
+        let wi: u64 = 0u64
+        while wi < longs.len() && idx < SECTION_BIOME_CELLS {
+            let word = longs[wi]
+            let sl: u64 = 0u64
+            while sl < entries_per_long && idx < SECTION_BIOME_CELLS {
+                let pi = (word >> (sl * bpe)) & mask
+                if pi < pal_n { out[idx] = palette[pi] }
+                idx += 1u64
+                sl += 1u64
+            }
+            wi += 1u64
+        }
+    }
+    (out, cur)
+}
+
+/// Parses one Vanilla region chunk NBT payload and extracts `(section_y, 64-byte biomes)` pairs.
+pub fn parse_region_chunk_biomes_nbt(raw: [u8]) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    let .Ok((root_tag, p1)) = try mc_read_u8(raw, 0u64) else { return out }
+    if root_tag != 10u8 { return out }
+    let .Ok((_rname, cur)) = try read_nbt_string(raw, p1) else { return out }
+
+    loop {
+        let .Ok((ct, c1)) = try mc_read_u8(raw, cur) else { break }
+        if ct == 0u8 { break }
+        let .Ok((name, c2)) = try read_nbt_string(raw, c1) else { break }
+        if name == "sections" && ct == 9u8 {
+            let .Ok((et, s1)) = try mc_read_u8(raw, c2) else { break }
+            let .Ok((cnt, s2)) = try mc_read_i32_be(raw, s1) else { break }
+            if et != 10u8 || cnt < 0 || cnt > 64 { break }
+            let sc = s2
+            for _ in 0u64..cnt.to_u64() {
+                let sy: i32 = 0
+                let has_sy = false
+                let bio_opt: Option<Vec<u8>> = .None
+                loop {
+                    let .Ok((ft, f1)) = try mc_read_u8(raw, sc) else { break }
+                    if ft == 0u8 { sc = f1; break }
+                    let .Ok((fnm, f2)) = try read_nbt_string(raw, f1) else { break }
+                    if fnm == "Y" && ft == 1u8 {
+                        let .Ok((yb, f3)) = try mc_read_u8(raw, f2) else { break }
+                        sy = if yb >= 128u8 { yb.to_i32() - 256 } else { yb.to_i32() }
+                        has_sy = true
+                        sc = f3
+                    } else if fnm == "biomes" && ft == 10u8 {
+                        let .Ok((bv, f3)) = try parse_section_biomes_nbt(raw, f2) else { break }
+                        bio_opt = .Some(move bv)
+                        sc = f3
+                    } else {
+                        let .Ok(f3) = try skip_nbt_value(raw, f2, ft) else { break }
+                        sc = f3
+                    }
+                }
+                if has_sy && bio_opt is .Some(bv) {
+                    out.push((sy, move bv))
+                }
+            }
+            cur = sc
+        } else {
+            let .Ok(next_p) = try skip_nbt_value(raw, c2, ct) else { break }
+            cur = next_p
+        }
+    }
+    out
+}
+
+/// Parses one Vanilla `entities/*.mca` chunk NBT payload and extracts all supported Vanilla mobs
+/// (`cow`, `pig`, `sheep`, `zombie`, `skeleton`, `creeper`) with their real world coordinates & yaw!
+pub fn parse_entities_chunk_nbt(raw: [u8], next_eid: i32) -> Vec<RemoteEntity> {
+    let out: Vec<RemoteEntity> = []
+    let .Ok((root_tag, p1)) = try mc_read_u8(raw, 0u64) else { return out }
+    if root_tag != 10u8 { return out }
+    let .Ok((_rname, cur)) = try read_nbt_string(raw, p1) else { return out }
+    let eid_cursor = next_eid
+
+    loop {
+        let .Ok((ct, c1)) = try mc_read_u8(raw, cur) else { break }
+        if ct == 0u8 { break }
+        let .Ok((name, c2)) = try read_nbt_string(raw, c1) else { break }
+        if name == "Entities" && ct == 9u8 {
+            let .Ok((et, s1)) = try mc_read_u8(raw, c2) else { break }
+            let .Ok((cnt, s2)) = try mc_read_i32_be(raw, s1) else { break }
+            if et != 10u8 || cnt < 0 || cnt > 2048 { break }
+            let sc = s2
+            for _ in 0u64..cnt.to_u64() {
+                let id_str: str = ""
+                let px: f64 = 0.0; let py: f64 = 0.0; let pz: f64 = 0.0
+                let has_pos = false
+                let yaw: f32 = 0.0f32; let pitch: f32 = 0.0f32
+                loop {
+                    let .Ok((ft, f1)) = try mc_read_u8(raw, sc) else { break }
+                    if ft == 0u8 { sc = f1; break }
+                    let .Ok((fnm, f2)) = try read_nbt_string(raw, f1) else { break }
+                    if fnm == "id" && ft == 8u8 {
+                        let .Ok((s, f3)) = try read_nbt_string(raw, f2) else { break }
+                        id_str = s
+                        sc = f3
+                    } else if fnm == "Pos" && ft == 9u8 {
+                        let .Ok((pet, p_a)) = try mc_read_u8(raw, f2) else { break }
+                        let .Ok((pcnt, p_b)) = try mc_read_i32_be(raw, p_a) else { break }
+                        let pc = p_b
+                        if pet == 6u8 && pcnt == 3 {
+                            let .Ok((x, p_c)) = try mc_read_f64_be(raw, pc) else { break }
+                            let .Ok((y, p_d)) = try mc_read_f64_be(raw, p_c) else { break }
+                            let .Ok((z, p_e)) = try mc_read_f64_be(raw, p_d) else { break }
+                            px = x; py = y; pz = z; has_pos = true
+                            pc = p_e
+                        } else {
+                            for _ in 0u64..pcnt.to_u64() {
+                                let .Ok(np) = try skip_nbt_value(raw, pc, pet) else { break }
+                                pc = np
+                            }
+                        }
+                        sc = pc
+                    } else if fnm == "Rotation" && ft == 9u8 {
+                        let .Ok((ret, r_a)) = try mc_read_u8(raw, f2) else { break }
+                        let .Ok((rcnt, r_b)) = try mc_read_i32_be(raw, r_a) else { break }
+                        let rc = r_b
+                        if ret == 5u8 && rcnt == 2 {
+                            let .Ok((yw, r_c)) = try mc_read_f32_be(raw, rc) else { break }
+                            let .Ok((pt, r_d)) = try mc_read_f32_be(raw, r_c) else { break }
+                            yaw = yw; pitch = pt
+                            rc = r_d
+                        } else {
+                            for _ in 0u64..rcnt.to_u64() {
+                                let .Ok(np) = try skip_nbt_value(raw, rc, ret) else { break }
+                                rc = np
+                            }
+                        }
+                        sc = rc
+                    } else {
+                        let .Ok(f3) = try skip_nbt_value(raw, f2, ft) else { break }
+                        sc = f3
+                    }
+                }
+                if has_pos {
+                    if entity_id_str_to_type(id_str) is .Some(etype) {
+                        out.push(RemoteEntity {
+                            entity_id: eid_cursor,
+                            entity_type: etype,
+                            x: px, y: py, z: pz,
+                            yaw_deg: yaw,
+                            pitch_deg: pitch,
+                            head_yaw_deg: yaw,
+                            walk_phase: (eid_cursor % 17).to_f32() * 0.45f32,
+                        })
+                        eid_cursor += 1
+                    }
+                }
+            }
+            cur = sc
+        } else {
+            let .Ok(next_p) = try skip_nbt_value(raw, c2, ct) else { break }
+            cur = next_p
+        }
+    }
+    out
+}
+
+/// Options controlling which real `.mca` world data layers to overlay onto loaded chunks.
+@derive(Copy, Eq)
+pub struct McaOverlayOptions {
+    pub biomes: bool
+    pub entities: bool
+}
+
+/// Overlays real `.mca` 4x4x4 biomes from `<world_dir>/region/*.mca` (when the wire server
+/// only sent uniform biomes) AND real `.mca` Vanilla entities from `<world_dir>/entities/*.mca`
+/// for all currently loaded chunks in `world`. Returns `(biome_sections_applied, mca_entities_added)`.
+pub fn VoxelWorld.overlay_real_mca_biomes_and_entities(
+    mut world: VoxelWorld,
+    world_dir: str,
+    opts: McaOverlayOptions,
+) -> (u64, u64) needs { std.sys.Fs } {
+    if world_dir.is_empty() { return (0u64, 0u64) }
+    let apply_biomes = opts.biomes
+    let apply_entities = opts.entities
+    let loaded_slice = world.loaded_chunks.items_view()
+    let cols: Vec<ChunkColKey> = Vec.with_capacity(loaded_slice.len())
+    for i in 0u64..loaded_slice.len() { cols.push(loaded_slice[i]) }
+
+    let reg_cache: Map<(i32, i32), Vec<u8>> = Map.new()
+    let ent_cache: Map<(i32, i32), Vec<u8>> = Map.new()
+    let biome_secs: u64 = 0u64
+    let ents_added: u64 = 0u64
+    let next_eid: i32 = 900_000
+
+    for ci in 0u64..cols.len() {
+        let col = cols[ci]
+        let rx = floor_div_32(col.cx)
+        let rz = floor_div_32(col.cz)
+        let lcx = floor_mod_32(col.cx)
+        let lcz = floor_mod_32(col.cz)
+        let rkey = (rx, rz)
+
+        if apply_biomes {
+            if !reg_cache.contains(rkey) {
+                let p = "${world_dir}/region/r.${rx}.${rz}.mca"
+                let bytes = try { std.sys.Fs.read(p)? } catch { std.sys.IoError { .. } => [] }
+                reg_cache.insert(rkey, move bytes)
+            }
+            if reg_cache.get_view(rkey) is .Some(rb) {
+                if decompress_mca_chunk(rb.view_of(), lcx, lcz) is .Some(raw) {
+                    let pairs = parse_region_chunk_biomes_nbt(raw.view_of())
+                    let chunk_changed = false
+                    while pairs.len() > 0u64 {
+                        let .Ok((sy, bgrid)) = try pairs.pop() else { break }
+                        let skey = SectionKey { cx: col.cx, sy, cz: col.cz }
+                        if world.sections.remove(skey) is .Some(sec) {
+                            sec.biomes = move bgrid
+                            world.sections.insert(skey, move sec)
+                            biome_secs += 1u64
+                            chunk_changed = true
+                        }
+                    }
+                    if chunk_changed {
+                        let _ = world.dirty_chunks.insert(col)
+                    }
+                }
+            }
+        }
+
+        if apply_entities {
+            if !ent_cache.contains(rkey) {
+                let p = "${world_dir}/entities/r.${rx}.${rz}.mca"
+                let bytes = try { std.sys.Fs.read(p)? } catch { std.sys.IoError { .. } => [] }
+                ent_cache.insert(rkey, move bytes)
+            }
+            if ent_cache.get_view(rkey) is .Some(eb) {
+                if decompress_mca_chunk(eb.view_of(), lcx, lcz) is .Some(raw) {
+                    let found = parse_entities_chunk_nbt(raw.view_of(), next_eid)
+                    for ei in 0u64..found.len() {
+                        world.upsert_entity(found[ei])
+                        next_eid += 1
+                        ents_added += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    (biome_secs, ents_added)
+}

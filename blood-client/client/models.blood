@@ -1,7 +1,8 @@
 /// Real Mojang Minecraft 1.21.1 `blockstates/*.json` and `models/block/*.json` parser,
-/// parent-chain resolver, element baker, and O(1) runtime block render registry.
-/// Zero hardcoded block textures: every block's geometry, UVs, faces, tint rules, and
-/// render layer are derived straight from the real `1.21.1/client.jar` JSON + PNG assets.
+/// parent-chain resolver, multipart `when`/`apply` evaluator, element & variant rotation baker,
+/// and O(1) runtime block render registry.
+/// Zero hardcoded block textures: every block's geometry, UVs, faces, rotations, multipart
+/// connections, tint rules, and render layer are derived straight from `1.21.1/client.jar`.
 namespace voxel_client
 
 // Render pass constants matching the 3-pass WebGPU pipeline in `c/wgpu_shim.c`.
@@ -16,14 +17,20 @@ pub const SHAPE_FULL_CUBE: u8 = 1u8
 pub const SHAPE_FLUID: u8 = 2u8
 pub const SHAPE_CROSS: u8 = 3u8
 pub const SHAPE_ELEMENTS: u8 = 4u8
+pub const SHAPE_MULTIPART: u8 = 5u8
 
-// Biome tint modes applied to Mojang `tintindex >= 0` textures using real JAR colormaps.
+// Biome tint modes applied smoothly per-vertex via `BiomeColorTable`.
 pub const TINT_NONE: u8 = 0u8
 pub const TINT_GRASS: u8 = 1u8
 pub const TINT_FOLIAGE_OAK: u8 = 2u8
 pub const TINT_FOLIAGE_SPRUCE: u8 = 3u8
 pub const TINT_FOLIAGE_BIRCH: u8 = 4u8
 pub const TINT_WATER: u8 = 5u8
+
+// Multipart property-decoding kinds for O(1) state-ID -> property decoding.
+pub const MP_NONE: u8 = 0u8
+pub const MP_FENCE_OR_PANE: u8 = 1u8 // 32 states: east[2] x north[2] x south[2] x waterlogged[2] x west[2]
+pub const MP_WALL: u8 = 2u8          // 324 states: east[3] x north[3] x south[3] x up[2] x waterlogged[2] x west[3]
 
 /// One baked face of a Mojang JSON model element (`0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z`).
 @derive(Copy, Eq)
@@ -34,7 +41,8 @@ pub struct BakedFace {
     pub v0: f32
     pub u1: f32
     pub v1: f32
-    pub cull_dir: i8 // -1 = none, 0..5 = neighbor face dir
+    pub cull_dir: i8 // -1 = none, 0..5 = neighbor face dir (post-rotation)
+    pub tint_mode: u8
 }
 
 pub fn BakedFace.empty() -> BakedFace {
@@ -46,11 +54,13 @@ pub fn BakedFace.empty() -> BakedFace {
         u1: 1.0f32,
         v1: 1.0f32,
         cull_dir: -1i8,
+        tint_mode: TINT_NONE,
     }
 }
 
 /// One baked cuboid element from a Mojang `models/block/*.json` `"elements"` entry,
-/// normalized to `[0.0, 1.0]` block-local coordinates with all 6 optional faces.
+/// normalized to `[0.0, 1.0]` block-local coordinates with optional element-level rotation
+/// (e.g. `-22.5` deg wall torches) AND blockstate variant/multipart `(bs_rot_x, bs_rot_y)` rotation.
 @derive(Eq)
 pub struct BakedElement {
     pub x0: f32
@@ -60,12 +70,42 @@ pub struct BakedElement {
     pub y1: f32
     pub z1: f32
     pub shade: bool
+    pub has_rot: bool
+    pub rot_ox: f32
+    pub rot_oy: f32
+    pub rot_oz: f32
+    pub rot_axis: u8 // 0=x, 1=y, 2=z
+    pub rot_angle: f32
+    pub bs_rot_x: i32 // 0, 90, 180, 270
+    pub bs_rot_y: i32 // 0, 90, 180, 270
     pub f_up: BakedFace
     pub f_down: BakedFace
     pub f_east: BakedFace
     pub f_west: BakedFace
     pub f_south: BakedFace
     pub f_north: BakedFace
+}
+
+/// One Mojang `multipart` `"when"` condition clause (all non-empty fields must match).
+pub struct MultipartWhenClause {
+    pub north: str
+    pub south: str
+    pub east: str
+    pub west: str
+    pub up: str
+}
+
+/// One Mojang `multipart` entry (`when` OR-list + baked `apply` element slice).
+pub struct MultipartPart {
+    pub has_when: bool
+    pub when_or: Vec<MultipartWhenClause>
+    pub elem_start: u32
+    pub elem_count: u32
+}
+
+/// Complete parsed Mojang `multipart` model (shared across all 32 or 324 state IDs of a block).
+pub struct MultipartModel {
+    pub parts: Vec<MultipartPart>
 }
 
 /// Compact O(1) baked rendering & physics definition for one Vanilla 1.21.1 block state.
@@ -77,12 +117,17 @@ pub struct BakedBlockModel {
     pub is_opaque_occluder: bool
     pub light_emission: u8
     pub light_opacity: u8
+    pub tint_mode: u8
+    pub multipart_kind: u8
+    pub multipart_idx: u16 // 0 = none, else 1-based index into `BakedRegistry.multiparts`
+    pub base_state_id: u16
     pub tile_up: u32
     pub tile_down: u32
     pub tile_east: u32
     pub tile_west: u32
     pub tile_south: u32
     pub tile_north: u32
+    pub overlay_side_tile: u32 // non-zero for `grass_block` smooth-tinted side overlay
     pub elem_start: u32
     pub elem_count: u32
 }
@@ -95,12 +140,17 @@ pub fn BakedBlockModel.air() -> BakedBlockModel {
         is_opaque_occluder: false,
         light_emission: 0u8,
         light_opacity: 0u8,
+        tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE,
+        multipart_idx: 0u16,
+        base_state_id: 0u16,
         tile_up: 0u32,
         tile_down: 0u32,
         tile_east: 0u32,
         tile_west: 0u32,
         tile_south: 0u32,
         tile_north: 0u32,
+        overlay_side_tile: 0u32,
         elem_start: 0u32,
         elem_count: 0u32,
     }
@@ -117,14 +167,18 @@ pub fn BakedBlockModel.face_tile(m: BakedBlockModel, face_dir: u32) -> u32 {
 
 /// Complete baked block model registry built directly from `1.21.1/client.jar`.
 /// Provides O(1) array indexing from any Vanilla 1.21.1 `state_id: u16` (`0..26683`)
-/// to its `BakedBlockModel` and slice of Mojang JSON `BakedElement`s.
+/// to its `BakedBlockModel`, Mojang JSON `BakedElement`s, `MultipartModel`s, and `BiomeColorTable`.
 pub struct BakedRegistry {
     pub state_to_model: Vec<u16>
     pub models: Vec<BakedBlockModel>
     pub elements: Vec<BakedElement>
+    pub multiparts: Vec<MultipartModel>
+    pub biomes: BiomeColorTable
     pub blockstates_parsed: u64
     pub models_parsed: u64
     pub elements_baked: u64
+    pub multipart_models_baked: u64
+    pub variant_states_baked: u64
     pub tile_outline: u32
     pub tile_player_head: u32
     pub tile_player_body: u32
@@ -149,6 +203,103 @@ pub fn BakedRegistry.is_opaque_occluder(reg: BakedRegistry, state_id: u16) -> bo
 
 pub fn BakedRegistry.is_solid_collider(reg: BakedRegistry, state_id: u16) -> bool {
     reg.model_for_state(state_id).is_solid_collider
+}
+
+// -----------------------------------------------------------------------------
+// Multipart state-ID property decoding & `when` matching
+// -----------------------------------------------------------------------------
+
+priv fn bool_prop_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn wall_side_str(v: u32) -> str {
+    if v == 0u32 { return "none" }
+    if v == 1u32 { return "low" }
+    "tall"
+}
+
+/// Decoded directional properties for a multipart blockstate (`fences`, `walls`, `panes`).
+pub struct MultipartProps {
+    pub north: str
+    pub south: str
+    pub east: str
+    pub west: str
+    pub up: str
+}
+
+/// Decodes `(north, south, east, west, up)` property strings for a multipart `state_id`
+/// in O(1) arithmetic using Mojang's exact Vanilla 1.21.1 Cartesian property ordering.
+pub fn decode_multipart_props(m: BakedBlockModel, state_id: u16) -> MultipartProps {
+    if state_id < m.base_state_id {
+        return MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true" }
+    }
+    let off = (state_id - m.base_state_id).to_u32()
+    if m.multipart_kind == MP_FENCE_OR_PANE {
+        // east[2] x north[2] x south[2] x waterlogged[2] x west[2] (0 = true, 1 = false)
+        let west = (off & 1u32) == 0u32
+        let south = ((off >> 2u32) & 1u32) == 0u32
+        let north = ((off >> 3u32) & 1u32) == 0u32
+        let east = ((off >> 4u32) & 1u32) == 0u32
+        return MultipartProps {
+            north: bool_prop_str(north),
+            south: bool_prop_str(south),
+            east: bool_prop_str(east),
+            west: bool_prop_str(west),
+            up: "true",
+        }
+    }
+    if m.multipart_kind == MP_WALL {
+        // east[3] x north[3] x south[3] x up[2] x waterlogged[2] x west[3]
+        let west = off % 3u32
+        let r1 = off / 3u32
+        let r2 = r1 / 2u32
+        let up_v = (r2 % 2u32) == 0u32
+        let r3 = r2 / 2u32
+        let south = r3 % 3u32
+        let r4 = r3 / 3u32
+        let north = r4 % 3u32
+        let east = (r4 / 3u32) % 3u32
+        return MultipartProps {
+            north: wall_side_str(north),
+            south: wall_side_str(south),
+            east: wall_side_str(east),
+            west: wall_side_str(west),
+            up: bool_prop_str(up_v),
+        }
+    }
+    MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true" }
+}
+
+priv fn match_prop_val(expected: str, actual: str) -> bool {
+    if expected.is_empty() { return true }
+    if expected == actual { return true }
+    if expected.contains("|") {
+        let parts = expected.split("|")
+        for i in 0u64..parts.len() {
+            if parts[i] == actual { return true }
+        }
+    }
+    false
+}
+
+/// Evaluates whether a Mojang `MultipartPart`'s `"when"` condition matches `props`.
+pub fn multipart_part_matches(part: MultipartPart, props: MultipartProps) -> bool {
+    if !part.has_when || part.when_or.len() == 0u64 {
+        return true
+    }
+    for i in 0u64..part.when_or.len() {
+        let cl = part.when_or[i]
+        if match_prop_val(cl.north, props.north)
+            && match_prop_val(cl.south, props.south)
+            && match_prop_val(cl.east, props.east)
+            && match_prop_val(cl.west, props.west)
+            && match_prop_val(cl.up, props.up)
+        {
+            return true
+        }
+    }
+    false
 }
 
 // -----------------------------------------------------------------------------
@@ -190,6 +341,9 @@ priv struct RawElement {
     z1: f32
     shade: bool
     has_rot: bool
+    rot_ox: f32
+    rot_oy: f32
+    rot_oz: f32
     rot_axis: u8 // 0=x, 1=y, 2=z
     rot_angle: f32
     f_up: RawFace
@@ -207,10 +361,16 @@ priv struct RawModel {
     has_elements: bool
 }
 
-priv struct BlockstatePick {
-    model_ref: str
-    rot_x: i32
-    rot_y: i32
+pub struct BlockstatePick {
+    pub model_ref: str
+    pub rot_x: i32
+    pub rot_y: i32
+}
+
+priv struct RawMultipartEntry {
+    has_when: bool
+    when_or: Vec<MultipartWhenClause>
+    apply: BlockstatePick
 }
 
 priv fn strip_mc_namespace(s: str) -> str {
@@ -306,6 +466,7 @@ priv fn parse_raw_element(c: std.json.Cursor) -> RawElement {
         x1: 16.0f32, y1: 16.0f32, z1: 16.0f32,
         shade: true,
         has_rot: false,
+        rot_ox: 8.0f32, rot_oy: 8.0f32, rot_oz: 8.0f32,
         rot_axis: 1u8,
         rot_angle: 0.0f32,
         f_up: raw_face_empty(),
@@ -322,14 +483,10 @@ priv fn parse_raw_element(c: std.json.Cursor) -> RawElement {
         let .Some(fld) = opt else { break }
         if fld.key_eq("from") {
             let (x0, y0, z0) = parse_vec3_f32(fld.value)
-            el.x0 = x0
-            el.y0 = y0
-            el.z0 = z0
+            el.x0 = x0; el.y0 = y0; el.z0 = z0
         } else if fld.key_eq("to") {
             let (x1, y1, z1) = parse_vec3_f32(fld.value)
-            el.x1 = x1
-            el.y1 = y1
-            el.z1 = z1
+            el.x1 = x1; el.y1 = y1; el.z1 = z1
         } else if fld.key_eq("shade") {
             el.shade = try { fld.value.as_bool()? } catch { std.json.Bad { .. } => true }
         } else if fld.key_eq("rotation") {
@@ -339,7 +496,10 @@ priv fn parse_raw_element(c: std.json.Cursor) -> RawElement {
                 let rnf = try rcur.next_field()
                 let .Ok(ropt) = rnf else { break }
                 let .Some(rf) = ropt else { break }
-                if rf.key_eq("axis") {
+                if rf.key_eq("origin") {
+                    let (ox, oy, oz) = parse_vec3_f32(rf.value)
+                    el.rot_ox = ox; el.rot_oy = oy; el.rot_oz = oz
+                } else if rf.key_eq("axis") {
                     let ax = try { rf.value.as_str()? } catch { std.json.Bad { .. } => "y" }
                     el.rot_axis = if ax == "x" { 0u8 } else if ax == "z" { 2u8 } else { 1u8 }
                 } else if rf.key_eq("angle") {
@@ -352,19 +512,12 @@ priv fn parse_raw_element(c: std.json.Cursor) -> RawElement {
                 let fnf = try fcur.next_field()
                 let .Ok(fopt) = fnf else { break }
                 let .Some(ff) = fopt else { break }
-                if ff.key_eq("up") {
-                    el.f_up = parse_raw_face(ff.value)
-                } else if ff.key_eq("down") {
-                    el.f_down = parse_raw_face(ff.value)
-                } else if ff.key_eq("east") {
-                    el.f_east = parse_raw_face(ff.value)
-                } else if ff.key_eq("west") {
-                    el.f_west = parse_raw_face(ff.value)
-                } else if ff.key_eq("south") {
-                    el.f_south = parse_raw_face(ff.value)
-                } else if ff.key_eq("north") {
-                    el.f_north = parse_raw_face(ff.value)
-                }
+                if ff.key_eq("up") { el.f_up = parse_raw_face(ff.value) }
+                else if ff.key_eq("down") { el.f_down = parse_raw_face(ff.value) }
+                else if ff.key_eq("east") { el.f_east = parse_raw_face(ff.value) }
+                else if ff.key_eq("west") { el.f_west = parse_raw_face(ff.value) }
+                else if ff.key_eq("south") { el.f_south = parse_raw_face(ff.value) }
+                else if ff.key_eq("north") { el.f_north = parse_raw_face(ff.value) }
             }
         }
     }
@@ -453,6 +606,126 @@ priv fn parse_variant_model_obj(c: std.json.Cursor) -> Option<BlockstatePick> {
         return parse_variant_model_fields(c)
     }
     .None
+}
+
+priv fn parse_json_prop_value(c: std.json.Cursor) -> str {
+    if (try c.as_str()) is .Ok(s) { return s }
+    if (try c.as_bool()) is .Ok(b) { return bool_prop_str(b) }
+    if (try c.as_i64()) is .Ok(n) { return "$n" }
+    ""
+}
+
+priv fn parse_when_clause(c: std.json.Cursor) -> MultipartWhenClause {
+    let cl = MultipartWhenClause { north: "", south: "", east: "", west: "", up: "" }
+    let cur = c
+    loop {
+        let nf = try cur.next_field()
+        let .Ok(opt) = nf else { break }
+        let .Some(fld) = opt else { break }
+        let v = parse_json_prop_value(fld.value)
+        if fld.key_eq("north") { cl.north = v }
+        else if fld.key_eq("south") { cl.south = v }
+        else if fld.key_eq("east") { cl.east = v }
+        else if fld.key_eq("west") { cl.west = v }
+        else if fld.key_eq("up") { cl.up = v }
+    }
+    cl
+}
+
+priv fn parse_when_block(c: std.json.Cursor) -> Vec<MultipartWhenClause> {
+    let out: Vec<MultipartWhenClause> = []
+    let single = MultipartWhenClause { north: "", south: "", east: "", west: "", up: "" }
+    let has_single = false
+    let cur = c
+    loop {
+        let nf = try cur.next_field()
+        let .Ok(opt) = nf else { break }
+        let .Some(fld) = opt else { break }
+        if fld.key_eq("OR") {
+            let ocur = fld.value
+            loop {
+                let ne = try ocur.next_elem()
+                let .Ok(eopt) = ne else { break }
+                let .Some(ec) = eopt else { break }
+                out.push(parse_when_clause(ec))
+            }
+        } else {
+            let v = parse_json_prop_value(fld.value)
+            if fld.key_eq("north") { single.north = v; has_single = true }
+            else if fld.key_eq("south") { single.south = v; has_single = true }
+            else if fld.key_eq("east") { single.east = v; has_single = true }
+            else if fld.key_eq("west") { single.west = v; has_single = true }
+            else if fld.key_eq("up") { single.up = v; has_single = true }
+        }
+    }
+    if has_single {
+        out.push(single)
+    }
+    out
+}
+
+/// Parses ALL entries of a Mojang `"variants"` blockstate JSON into a `Map<str, BlockstatePick>`.
+pub fn parse_blockstate_all_variants(raw: [u8]) -> Map<str, BlockstatePick> {
+    let out: Map<str, BlockstatePick> = Map.new()
+    let cur = std.json.Cursor.new(raw)
+    loop {
+        let nf = try cur.next_field()
+        let .Ok(opt) = nf else { break }
+        let .Some(fld) = opt else { break }
+        if fld.key_eq("variants") {
+            let vcur = fld.value
+            loop {
+                let vnf = try vcur.next_field()
+                let .Ok(vopt) = vnf else { break }
+                let .Some(vf) = vopt else { break }
+                let .Ok(k) = try vf.key_str() else { continue }
+                if parse_variant_model_obj(vf.value) is .Some(pick) {
+                    out.insert(move k, pick)
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+/// Parses ALL entries of a Mojang `"multipart"` blockstate JSON (`when` + `apply` with rotations).
+priv fn parse_blockstate_multipart_entries(raw: [u8]) -> Vec<RawMultipartEntry> {
+    let out: Vec<RawMultipartEntry> = []
+    let cur = std.json.Cursor.new(raw)
+    loop {
+        let nf = try cur.next_field()
+        let .Ok(opt) = nf else { break }
+        let .Some(fld) = opt else { break }
+        if fld.key_eq("multipart") {
+            let mcur = fld.value
+            loop {
+                let mne = try mcur.next_elem()
+                let .Ok(mopt) = mne else { break }
+                let .Some(part_c) = mopt else { break }
+                let has_when = false
+                let when_or: Vec<MultipartWhenClause> = []
+                let apply_opt: Option<BlockstatePick> = .None
+                let pcur = part_c
+                loop {
+                    let pnf = try pcur.next_field()
+                    let .Ok(popt) = pnf else { break }
+                    let .Some(pf) = popt else { break }
+                    if pf.key_eq("when") {
+                        has_when = true
+                        when_or = parse_when_block(pf.value)
+                    } else if pf.key_eq("apply") {
+                        apply_opt = parse_variant_model_obj(pf.value)
+                    }
+                }
+                if apply_opt is .Some(apply) {
+                    out.push(RawMultipartEntry { has_when, when_or, apply })
+                }
+            }
+            return out
+        }
+    }
+    out
 }
 
 priv fn variant_priority(key: str, preferred: str) -> u32 {
@@ -554,13 +827,12 @@ priv fn resolve_texture_var(tex_map: Map<str, str>, raw_ref: str) -> str {
 }
 
 priv fn default_uv_for_face(el: RawElement, dir: u32) -> (f32, f32, f32, f32) {
-    // Mojang ModelFace default UV projection from element `from`/`to` in 0..16 space.
-    if dir == 0u32 { return (el.x0, el.z0, el.x1, el.z1) }              // +Y
-    if dir == 1u32 { return (el.x0, 16.0f32 - el.z1, el.x1, 16.0f32 - el.z0) } // -Y
-    if dir == 2u32 { return (16.0f32 - el.z1, 16.0f32 - el.y1, 16.0f32 - el.z0, 16.0f32 - el.y0) } // +X
-    if dir == 3u32 { return (el.z0, 16.0f32 - el.y1, el.z1, 16.0f32 - el.y0) } // -X
-    if dir == 4u32 { return (el.x0, 16.0f32 - el.y1, el.x1, 16.0f32 - el.y0) } // +Z
-    (16.0f32 - el.x1, 16.0f32 - el.y1, 16.0f32 - el.x0, 16.0f32 - el.y0)      // -Z
+    if dir == 0u32 { return (el.x0, el.z0, el.x1, el.z1) }
+    if dir == 1u32 { return (el.x0, 16.0f32 - el.z1, el.x1, 16.0f32 - el.z0) }
+    if dir == 2u32 { return (16.0f32 - el.z1, 16.0f32 - el.y1, 16.0f32 - el.z0, 16.0f32 - el.y0) }
+    if dir == 3u32 { return (el.z0, 16.0f32 - el.y1, el.z1, 16.0f32 - el.y0) }
+    if dir == 4u32 { return (el.x0, 16.0f32 - el.y1, el.x1, 16.0f32 - el.y0) }
+    (16.0f32 - el.x1, 16.0f32 - el.y1, 16.0f32 - el.x0, 16.0f32 - el.y0)
 }
 
 /// Returns the authentic Vanilla tint mode for a block when a Mojang model face sets `tintindex >= 0`.
@@ -609,7 +881,10 @@ pub fn vanilla_block_light_emission(block_name: str) -> u8 {
     if block_name == "torch" || block_name == "wall_torch" || block_name == "end_portal" {
         return 14u8
     }
-    if block_name == "soul_torch" || block_name == "soul_wall_torch" || block_name == "soul_lantern" || block_name == "soul_campfire" {
+    if block_name == "nether_portal" {
+        return 11u8
+    }
+    if block_name == "soul_torch" || block_name == "soul_wall_torch" || block_name == "soul_lantern" || block_name == "soul_campfire" || block_name == "soul_fire" {
         return 10u8
     }
     if block_name == "redstone_torch" || block_name == "redstone_wall_torch" || block_name == "glow_lichen" {
@@ -660,6 +935,8 @@ priv fn vanilla_block_render_pass(block_name: str, shape_kind: u8, has_cutout_al
         || block_name == "soul_wall_torch"
         || block_name == "redstone_torch"
         || block_name == "redstone_wall_torch"
+        || block_name == "fire"
+        || block_name == "soul_fire"
         || block_name == "spawner"
         || block_name == "trial_spawner"
         || block_name == "bamboo"
@@ -697,6 +974,7 @@ pub fn vanilla_block_is_solid_collider(block_name: str, shape_kind: u8) -> bool 
         || block_name == "sculk_vein"
         || block_name == "fire"
         || block_name == "soul_fire"
+        || block_name == "nether_portal"
         || block_name == "lever"
         || block_name.ends_with("_button")
         || block_name.ends_with("_pressure_plate")
@@ -768,7 +1046,6 @@ priv fn resolve_model_chain(
         return .None
     }
 
-    // Merge textures from root ancestor down to child (child overrides parent).
     let merged_tex: Map<str, str> = Map.new()
     let elements: Vec<RawElement> = []
     let idx = chain.len()
@@ -789,8 +1066,8 @@ priv fn resolve_model_chain(
     .Some((merged_tex, elements))
 }
 
-priv fn rotate_dir_x90(dir: u32) -> u32 {
-    // Rotating +90 deg around X turns +Y -> +Z, +Z -> -Y, -Y -> -Z, -Z -> +Y (for horizontal logs).
+pub fn rotate_dir_x90(dir: u32) -> u32 {
+    // Clockwise +90 deg around +X: +Y(0)->+Z(4)->-Y(1)->-Z(5)->+Y(0)
     if dir == 0u32 { return 4u32 }
     if dir == 4u32 { return 1u32 }
     if dir == 1u32 { return 5u32 }
@@ -798,13 +1075,27 @@ priv fn rotate_dir_x90(dir: u32) -> u32 {
     dir
 }
 
-priv fn rotate_dir_y90(dir: u32) -> u32 {
-    // Rotating +90 deg clockwise around Y: North(5)->East(2)->South(4)->West(3)->North(5).
+pub fn rotate_dir_y90(dir: u32) -> u32 {
+    // Clockwise +90 deg around +Y: North(5)->East(2)->South(4)->West(3)->North(5)
     if dir == 5u32 { return 2u32 }
     if dir == 2u32 { return 4u32 }
     if dir == 4u32 { return 3u32 }
     if dir == 3u32 { return 5u32 }
     dir
+}
+
+pub fn rotate_face_dir(dir: u32, rot_x: i32, rot_y: i32) -> u32 {
+    let cur = dir
+    let rx = ((rot_x / 90) % 4 + 4) % 4
+    let ry = ((rot_y / 90) % 4 + 4) % 4
+    for _ in 0i32..rx { cur = rotate_dir_x90(cur) }
+    for _ in 0i32..ry { cur = rotate_dir_y90(cur) }
+    cur
+}
+
+priv fn rotate_cull_dir(cull_dir: i8, rot_x: i32, rot_y: i32) -> i8 {
+    if cull_dir < 0i8 { return -1i8 }
+    rotate_face_dir(cull_dir.to_u32(), rot_x, rot_y).to_i8()
 }
 
 priv fn apply_blockstate_rot_to_cube_tiles(
@@ -842,6 +1133,8 @@ priv fn bake_face_from_raw(
     rf: RawFace,
     face_dir: u32,
     block_tint: u8,
+    bs_rot_x: i32,
+    bs_rot_y: i32,
 ) -> (BakedFace, bool, bool) {
     if !rf.present {
         return (BakedFace.empty(), false, false)
@@ -870,15 +1163,321 @@ priv fn bake_face_from_raw(
             v0,
             u1,
             v1,
-            cull_dir: rf.cull_dir,
+            cull_dir: rotate_cull_dir(rf.cull_dir, bs_rot_x, bs_rot_y),
+            tint_mode: tint,
         },
         has_cut,
         has_trans,
     )
 }
 
-/// Bakes one Vanilla block `(block_name, variant_hint)` directly from `client.jar`'s
-/// `blockstates/*.json`, `models/block/*.json`, and `textures/block/*.png`.
+/// Bakes `raw_elems` with `(bs_rot_x, bs_rot_y)` into `all_elements`, returning `(start, count, icon_tile, any_cut, any_trans)`.
+priv fn append_baked_elements(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut all_elements: Vec<BakedElement>,
+    tex_map: Map<str, str>,
+    raw_elems: [RawElement],
+    block_tint: u8,
+    bs_rot_x: i32,
+    bs_rot_y: i32,
+) -> (u32, u32, u32, bool, bool) {
+    let elem_start = all_elements.len().to_u32()
+    let any_cut = false
+    let any_trans = false
+    let icon_tile: u32 = 0u32
+
+    for ei in 0u64..raw_elems.len() {
+        let rel = raw_elems[ei]
+        let (fu, hc0, ht0) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_up, 0u32, block_tint, bs_rot_x, bs_rot_y)
+        let (fd, hc1, ht1) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_down, 1u32, block_tint, bs_rot_x, bs_rot_y)
+        let (fe, hc2, ht2) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_east, 2u32, block_tint, bs_rot_x, bs_rot_y)
+        let (fw, hc3, ht3) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_west, 3u32, block_tint, bs_rot_x, bs_rot_y)
+        let (fs, hc4, ht4) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_south, 4u32, block_tint, bs_rot_x, bs_rot_y)
+        let (fnor, hc5, ht5) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_north, 5u32, block_tint, bs_rot_x, bs_rot_y)
+        if hc0 || hc1 || hc2 || hc3 || hc4 || hc5 { any_cut = true }
+        if ht0 || ht1 || ht2 || ht3 || ht4 || ht5 { any_trans = true }
+        if icon_tile == 0u32 {
+            if fu.present { icon_tile = fu.tile_id }
+            else if fnor.present { icon_tile = fnor.tile_id }
+            else if fe.present { icon_tile = fe.tile_id }
+            else if fs.present { icon_tile = fs.tile_id }
+        }
+        all_elements.push(BakedElement {
+            x0: rel.x0 / 16.0f32,
+            y0: rel.y0 / 16.0f32,
+            z0: rel.z0 / 16.0f32,
+            x1: rel.x1 / 16.0f32,
+            y1: rel.y1 / 16.0f32,
+            z1: rel.z1 / 16.0f32,
+            shade: rel.shade,
+            has_rot: rel.has_rot,
+            rot_ox: rel.rot_ox / 16.0f32,
+            rot_oy: rel.rot_oy / 16.0f32,
+            rot_oz: rel.rot_oz / 16.0f32,
+            rot_axis: rel.rot_axis,
+            rot_angle: rel.rot_angle,
+            bs_rot_x,
+            bs_rot_y,
+            f_up: fu,
+            f_down: fd,
+            f_east: fe,
+            f_west: fw,
+            f_south: fs,
+            f_north: fnor,
+        })
+    }
+    let elem_count = all_elements.len().to_u32() - elem_start
+    (elem_start, elem_count, icon_tile, any_cut, any_trans)
+}
+
+/// Bakes one resolved `BlockstatePick` (`model_ref`, `rot_x`, `rot_y`) directly from `client.jar`.
+priv fn bake_from_pick(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    mut png_buf: Vec<u8>,
+    mut model_cache: Map<str, RawModel>,
+    mut packer: DynamicAtlasPacker,
+    mut all_elements: Vec<BakedElement>,
+    block_name: str,
+    pick: BlockstatePick,
+) -> (BakedBlockModel, bool) {
+    let .Some((tex_map, raw_elems)) = resolve_model_chain(
+        archive,
+        opts,
+        mut scratch,
+        mut raw_buf,
+        mut model_cache,
+        pick.model_ref,
+    ) else {
+        return (BakedBlockModel.air(), false)
+    }
+
+    let block_tint = vanilla_block_tint_mode(block_name)
+    let emission = vanilla_block_light_emission(block_name)
+
+    // 1. Built-in fluid models (`water`, `lava`, `bubble_column`).
+    if block_name == "water" || block_name == "lava" || block_name == "bubble_column" {
+        let fluid_tex = resolve_texture_var(tex_map, "#particle")
+        let tint = if block_name == "water" || block_name == "bubble_column" { TINT_WATER } else { TINT_NONE }
+        let (tile_id, _hc, _ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, fluid_tex, tint)
+        let rpass = if block_name == "lava" { PASS_OPAQUE } else { PASS_TRANSLUCENT }
+        let opacity: u8 = if block_name == "lava" { 15u8 } else { 2u8 }
+        return (
+            BakedBlockModel {
+                render_pass: rpass,
+                shape_kind: SHAPE_FLUID,
+                is_solid_collider: false,
+                is_opaque_occluder: false,
+                light_emission: emission,
+                light_opacity: opacity,
+                tint_mode: tint,
+                multipart_kind: MP_NONE,
+                multipart_idx: 0u16,
+                base_state_id: 0u16,
+                tile_up: tile_id,
+                tile_down: tile_id,
+                tile_east: tile_id,
+                tile_west: tile_id,
+                tile_south: tile_id,
+                tile_north: tile_id,
+                overlay_side_tile: 0u32,
+                elem_start: 0u32,
+                elem_count: 0u32,
+            },
+            true,
+        )
+    }
+
+    // 2. Cross / tinted_cross vegetation models.
+    if is_cross_model_elements(raw_elems.view_of()) {
+        let e0 = raw_elems[0u64]
+        let face_ref = if e0.f_north.present { e0.f_north } else if e0.f_south.present { e0.f_south } else if e0.f_east.present { e0.f_east } else { e0.f_west }
+        let tex_path = resolve_texture_var(tex_map, face_ref.texture_ref)
+        let tint = if face_ref.tint_index >= 0 { block_tint } else { TINT_NONE }
+        let (tile_id, _hc, _ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex_path, tint)
+        return (
+            BakedBlockModel {
+                render_pass: PASS_CUTOUT,
+                shape_kind: SHAPE_CROSS,
+                is_solid_collider: false,
+                is_opaque_occluder: false,
+                light_emission: emission,
+                light_opacity: 0u8,
+                tint_mode: tint,
+                multipart_kind: MP_NONE,
+                multipart_idx: 0u16,
+                base_state_id: 0u16,
+                tile_up: tile_id,
+                tile_down: tile_id,
+                tile_east: tile_id,
+                tile_west: tile_id,
+                tile_south: tile_id,
+                tile_north: tile_id,
+                overlay_side_tile: 0u32,
+                elem_start: 0u32,
+                elem_count: 0u32,
+            },
+            true,
+        )
+    }
+
+    // 3. 2-layer full-cube overlay models (`grass_block.json`: opaque base dirt + biome-tinted cutout side overlay).
+    if raw_elems.len() == 2u64 && is_full_unit_element(raw_elems[0u64]) && is_full_unit_element(raw_elems[1u64]) {
+        let base_el = raw_elems[0u64]
+        let ov_el = raw_elems[1u64]
+        let (bf_up, hc0, ht0) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, base_el, base_el.f_up, 0u32, block_tint, 0, 0)
+        let (bf_down, hc1, ht1) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, base_el, base_el.f_down, 1u32, block_tint, 0, 0)
+        let base_side_tex = resolve_texture_var(tex_map, base_el.f_north.texture_ref)
+        let (side_tile, _shc, _sht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, base_side_tex, TINT_NONE)
+        let ov_side_tex = resolve_texture_var(tex_map, ov_el.f_north.texture_ref)
+        let ov_tint = if ov_el.f_north.tint_index >= 0 { block_tint } else { TINT_NONE }
+        let (ov_tile, _ohc, _oht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, ov_side_tex, ov_tint)
+        let rpass = vanilla_block_render_pass(block_name, SHAPE_FULL_CUBE, hc0 || hc1, ht0 || ht1)
+        let is_occ = rpass == PASS_OPAQUE
+        return (
+            BakedBlockModel {
+                render_pass: rpass,
+                shape_kind: SHAPE_FULL_CUBE,
+                is_solid_collider: true,
+                is_opaque_occluder: is_occ,
+                light_emission: emission,
+                light_opacity: if is_occ { 15u8 } else { 1u8 },
+                tint_mode: bf_up.tint_mode,
+                multipart_kind: MP_NONE,
+                multipart_idx: 0u16,
+                base_state_id: 0u16,
+                tile_up: bf_up.tile_id,
+                tile_down: bf_down.tile_id,
+                tile_east: side_tile,
+                tile_west: side_tile,
+                tile_south: side_tile,
+                tile_north: side_tile,
+                overlay_side_tile: ov_tile,
+                elem_start: 0u32,
+                elem_count: 0u32,
+            },
+            true,
+        )
+    }
+
+    // 4. Standard single full-cube models (`cube_all`, `cube_column`, `cube_bottom_top`, `leaves`, `ice`, `glass`, double slabs).
+    if raw_elems.len() == 1u64 && is_full_unit_element(raw_elems[0u64]) {
+        let el = raw_elems[0u64]
+        let (f_up, hc0, ht0) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_up, 0u32, block_tint, 0, 0)
+        let (f_down, hc1, ht1) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_down, 1u32, block_tint, 0, 0)
+        let (f_east, hc2, ht2) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_east, 2u32, block_tint, 0, 0)
+        let (f_west, hc3, ht3) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_west, 3u32, block_tint, 0, 0)
+        let (f_south, hc4, ht4) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_south, 4u32, block_tint, 0, 0)
+        let (f_north, hc5, ht5) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_north, 5u32, block_tint, 0, 0)
+        let (tu, td, te, tw, ts, tn) = apply_blockstate_rot_to_cube_tiles(
+            f_up.tile_id, f_down.tile_id, f_east.tile_id, f_west.tile_id, f_south.tile_id, f_north.tile_id,
+            pick.rot_x, pick.rot_y,
+        )
+        let has_cut = hc0 || hc1 || hc2 || hc3 || hc4 || hc5
+        let has_trans = ht0 || ht1 || ht2 || ht3 || ht4 || ht5
+        let rpass = vanilla_block_render_pass(block_name, SHAPE_FULL_CUBE, has_cut, has_trans)
+        let is_occ = rpass == PASS_OPAQUE
+        let opacity: u8 = if is_occ { 15u8 } else if block_name == "glass" || block_name.ends_with("_stained_glass") { 0u8 } else { 1u8 }
+        let cube_tint = if f_up.tint_mode != TINT_NONE { f_up.tint_mode } else if f_north.tint_mode != TINT_NONE { f_north.tint_mode } else { TINT_NONE }
+        return (
+            BakedBlockModel {
+                render_pass: rpass,
+                shape_kind: SHAPE_FULL_CUBE,
+                is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_FULL_CUBE),
+                is_opaque_occluder: is_occ,
+                light_emission: emission,
+                light_opacity: opacity,
+                tint_mode: cube_tint,
+                multipart_kind: MP_NONE,
+                multipart_idx: 0u16,
+                base_state_id: 0u16,
+                tile_up: tu,
+                tile_down: td,
+                tile_east: te,
+                tile_west: tw,
+                tile_south: ts,
+                tile_north: tn,
+                overlay_side_tile: 0u32,
+                elem_start: 0u32,
+                elem_count: 0u32,
+            },
+            true,
+        )
+    }
+
+    // 5. General Mojang multi-element / partial-box models (stairs, slabs, doors, wall torches, snow layers, rails, fire, portal).
+    if raw_elems.len() > 0u64 {
+        let (elem_start, elem_count, icon_tile, any_cut, any_trans) = append_baked_elements(
+            archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
+            tex_map, raw_elems.view_of(), block_tint, pick.rot_x, pick.rot_y,
+        )
+        let rpass = vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, any_cut, any_trans)
+        return (
+            BakedBlockModel {
+                render_pass: rpass,
+                shape_kind: SHAPE_ELEMENTS,
+                is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_ELEMENTS),
+                is_opaque_occluder: false,
+                light_emission: emission,
+                light_opacity: 0u8,
+                tint_mode: block_tint,
+                multipart_kind: MP_NONE,
+                multipart_idx: 0u16,
+                base_state_id: 0u16,
+                tile_up: icon_tile,
+                tile_down: icon_tile,
+                tile_east: icon_tile,
+                tile_west: icon_tile,
+                tile_south: icon_tile,
+                tile_north: icon_tile,
+                overlay_side_tile: 0u32,
+                elem_start,
+                elem_count,
+            },
+            true,
+        )
+    }
+
+    // 6. Particle-only models (chests, signs, beds, banners).
+    let part_tex = resolve_texture_var(tex_map, "#particle")
+    if !part_tex.is_empty() && block_name != "barrier" && block_name != "light" && block_name != "structure_void" {
+        let (tile_id, hc, ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, part_tex, block_tint)
+        let rpass = vanilla_block_render_pass(block_name, SHAPE_FULL_CUBE, hc, ht)
+        return (
+            BakedBlockModel {
+                render_pass: rpass,
+                shape_kind: SHAPE_FULL_CUBE,
+                is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_FULL_CUBE),
+                is_opaque_occluder: rpass == PASS_OPAQUE,
+                light_emission: emission,
+                light_opacity: if rpass == PASS_OPAQUE { 15u8 } else { 0u8 },
+                tint_mode: TINT_NONE,
+                multipart_kind: MP_NONE,
+                multipart_idx: 0u16,
+                base_state_id: 0u16,
+                tile_up: tile_id,
+                tile_down: tile_id,
+                tile_east: tile_id,
+                tile_west: tile_id,
+                tile_south: tile_id,
+                tile_north: tile_id,
+                overlay_side_tile: 0u32,
+                elem_start: 0u32,
+                elem_count: 0u32,
+            },
+            true,
+        )
+    }
+
+    (BakedBlockModel.air(), false)
+}
+
 priv fn bake_single_block_model(
     archive: zip.Archive,
     opts: zip.Options,
@@ -894,7 +1493,6 @@ priv fn bake_single_block_model(
     if block_name == "air" || block_name == "cave_air" || block_name == "void_air" {
         return (BakedBlockModel.air(), false)
     }
-
     let bs_path = "assets/minecraft/blockstates/${block_name}.json"
     raw_buf.clear()
     let bs_res = try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)
@@ -904,254 +1502,101 @@ priv fn bake_single_block_model(
     let .Some(pick) = parse_blockstate_model_pick(raw_buf.view_of(), variant_hint) else {
         return (BakedBlockModel.air(), false)
     }
+    bake_from_pick(
+        archive, opts, mut scratch, mut raw_buf, mut png_buf,
+        mut model_cache, mut packer, mut all_elements, block_name, pick,
+    )
+}
 
-    let .Some((tex_map, raw_elems)) = resolve_model_chain(
-        archive,
-        opts,
-        mut scratch,
-        mut raw_buf,
-        mut model_cache,
-        pick.model_ref,
-    ) else {
-        return (BakedBlockModel.air(), false)
+/// Bakes a real Mojang `"multipart"` blockstate (`oak_fence`, `cobblestone_wall`, `glass_pane`, etc.)
+/// into a shared `MultipartModel` + `BakedBlockModel` covering ALL of its connected state IDs!
+priv fn bake_multipart_block(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    mut png_buf: Vec<u8>,
+    mut model_cache: Map<str, RawModel>,
+    mut packer: DynamicAtlasPacker,
+    mut all_elements: Vec<BakedElement>,
+    mut multiparts: Vec<MultipartModel>,
+    block_name: str,
+    base_state_id: u16,
+    mp_kind: u8,
+) -> Option<BakedBlockModel> {
+    let bs_path = "assets/minecraft/blockstates/${block_name}.json"
+    raw_buf.clear()
+    let .Ok(_n) = try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf) else {
+        return .None
+    }
+    let entries = parse_blockstate_multipart_entries(raw_buf.view_of())
+    if entries.len() == 0u64 {
+        return .None
     }
 
     let block_tint = vanilla_block_tint_mode(block_name)
     let emission = vanilla_block_light_emission(block_name)
+    let parts: Vec<MultipartPart> = Vec.with_capacity(entries.len())
+    let any_cut = false
+    let any_trans = false
+    let icon_tile: u32 = 0u32
 
-    // 1. Built-in fluid models (`water.json`, `lava.json` define only `"textures": {"particle": "block/water_still"}`).
-    if block_name == "water" || block_name == "lava" || block_name == "bubble_column" {
-        let fluid_tex = resolve_texture_var(tex_map, "#particle")
-        let tint = if block_name == "water" || block_name == "bubble_column" { TINT_WATER } else { TINT_NONE }
-        let (tile_id, _hc, _ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, fluid_tex, tint)
-        let rpass = if block_name == "lava" { PASS_OPAQUE } else { PASS_TRANSLUCENT }
-        let opacity: u8 = if block_name == "lava" { 15u8 } else { 2u8 }
-        return (
-            BakedBlockModel {
-                render_pass: rpass,
-                shape_kind: SHAPE_FLUID,
-                is_solid_collider: false,
-                is_opaque_occluder: false,
-                light_emission: emission,
-                light_opacity: opacity,
-                tile_up: tile_id,
-                tile_down: tile_id,
-                tile_east: tile_id,
-                tile_west: tile_id,
-                tile_south: tile_id,
-                tile_north: tile_id,
-                elem_start: 0u32,
-                elem_count: 0u32,
-            },
-            true,
+    for ei in 0u64..entries.len() {
+        let entry = entries[ei]
+        let .Some((tex_map, raw_elems)) = resolve_model_chain(
+            archive, opts, mut scratch, mut raw_buf, mut model_cache, entry.apply.model_ref,
+        ) else { continue }
+        if raw_elems.len() == 0u64 { continue }
+
+        let (es, ec, it, hc, ht) = append_baked_elements(
+            archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
+            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y,
         )
+        if hc { any_cut = true }
+        if ht { any_trans = true }
+        if icon_tile == 0u32 && it != 0u32 { icon_tile = it }
+        parts.push(MultipartPart {
+            has_when: entry.has_when,
+            when_or: entry.when_or,
+            elem_start: es,
+            elem_count: ec,
+        })
     }
 
-    // 2. Mojang cross / tinted_cross vegetation models (flowers, short_grass, fern, cobweb, saplings, etc.).
-    if is_cross_model_elements(raw_elems.view_of()) {
-        let e0 = raw_elems[0u64]
-        let face_ref = if e0.f_north.present { e0.f_north } else if e0.f_south.present { e0.f_south } else if e0.f_east.present { e0.f_east } else { e0.f_west }
-        let tex_path = resolve_texture_var(tex_map, face_ref.texture_ref)
-        let tint = if face_ref.tint_index >= 0 { block_tint } else { TINT_NONE }
-        let (tile_id, _hc, _ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex_path, tint)
-        return (
-            BakedBlockModel {
-                render_pass: PASS_CUTOUT,
-                shape_kind: SHAPE_CROSS,
-                is_solid_collider: false,
-                is_opaque_occluder: false,
-                light_emission: emission,
-                light_opacity: 0u8,
-                tile_up: tile_id,
-                tile_down: tile_id,
-                tile_east: tile_id,
-                tile_west: tile_id,
-                tile_south: tile_id,
-                tile_north: tile_id,
-                elem_start: 0u32,
-                elem_count: 0u32,
-            },
-            true,
-        )
+    if parts.len() == 0u64 {
+        return .None
     }
-
-    // 3. Special 2-layer full-cube overlay models like `grass_block.json` (`side` + tinted `overlay` on exact [0..16]^3 cube).
-    if raw_elems.len() == 2u64 && is_full_unit_element(raw_elems[0u64]) && is_full_unit_element(raw_elems[1u64]) {
-        let base_el = raw_elems[0u64]
-        let ov_el = raw_elems[1u64]
-        let (bf_up, hc0, ht0) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, base_el, base_el.f_up, 0u32, block_tint)
-        let (bf_down, hc1, ht1) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, base_el, base_el.f_down, 1u32, block_tint)
-        let base_side_tex = resolve_texture_var(tex_map, base_el.f_north.texture_ref)
-        let ov_side_tex = resolve_texture_var(tex_map, ov_el.f_north.texture_ref)
-        let ov_tint = if ov_el.f_north.tint_index >= 0 { block_tint } else { TINT_NONE }
-        let side_tile = packer.get_or_load_composited_tile(
-            archive,
-            opts,
-            mut scratch,
-            mut png_buf,
-            base_side_tex,
-            ov_side_tex,
-            ov_tint,
-        )
-        let has_cut = hc0 || hc1
-        let has_trans = ht0 || ht1
-        let rpass = vanilla_block_render_pass(block_name, SHAPE_FULL_CUBE, has_cut, has_trans)
-        let is_occ = rpass == PASS_OPAQUE
-        return (
-            BakedBlockModel {
-                render_pass: rpass,
-                shape_kind: SHAPE_FULL_CUBE,
-                is_solid_collider: true,
-                is_opaque_occluder: is_occ,
-                light_emission: emission,
-                light_opacity: if is_occ { 15u8 } else { 1u8 },
-                tile_up: bf_up.tile_id,
-                tile_down: bf_down.tile_id,
-                tile_east: side_tile,
-                tile_west: side_tile,
-                tile_south: side_tile,
-                tile_north: side_tile,
-                elem_start: 0u32,
-                elem_count: 0u32,
-            },
-            true,
-        )
-    }
-
-    // 4. Standard single full-cube models (`cube_all`, `cube_column`, `cube_bottom_top`, `orientable`, `leaves`, `ice`, `glass`, etc.).
-    if raw_elems.len() == 1u64 && is_full_unit_element(raw_elems[0u64]) {
-        let el = raw_elems[0u64]
-        let (f_up, hc0, ht0) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_up, 0u32, block_tint)
-        let (f_down, hc1, ht1) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_down, 1u32, block_tint)
-        let (f_east, hc2, ht2) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_east, 2u32, block_tint)
-        let (f_west, hc3, ht3) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_west, 3u32, block_tint)
-        let (f_south, hc4, ht4) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_south, 4u32, block_tint)
-        let (f_north, hc5, ht5) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_north, 5u32, block_tint)
-        let (tu, td, te, tw, ts, tn) = apply_blockstate_rot_to_cube_tiles(
-            f_up.tile_id, f_down.tile_id, f_east.tile_id, f_west.tile_id, f_south.tile_id, f_north.tile_id,
-            pick.rot_x, pick.rot_y,
-        )
-        let has_cut = hc0 || hc1 || hc2 || hc3 || hc4 || hc5
-        let has_trans = ht0 || ht1 || ht2 || ht3 || ht4 || ht5
-        let rpass = vanilla_block_render_pass(block_name, SHAPE_FULL_CUBE, has_cut, has_trans)
-        let is_occ = rpass == PASS_OPAQUE
-        let opacity: u8 = if is_occ { 15u8 } else if block_name == "glass" || block_name.ends_with("_stained_glass") { 0u8 } else { 1u8 }
-        return (
-            BakedBlockModel {
-                render_pass: rpass,
-                shape_kind: SHAPE_FULL_CUBE,
-                is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_FULL_CUBE),
-                is_opaque_occluder: is_occ,
-                light_emission: emission,
-                light_opacity: opacity,
-                tile_up: tu,
-                tile_down: td,
-                tile_east: te,
-                tile_west: tw,
-                tile_south: ts,
-                tile_north: tn,
-                elem_start: 0u32,
-                elem_count: 0u32,
-            },
-            true,
-        )
-    }
-
-    // 5. General Mojang multi-element / partial-box models (`snow_height2..14`, `slab`, `stairs`, `fence`, `torch`, `carpet`, `rail`, `chain`, `glow_lichen`, etc.).
-    if raw_elems.len() > 0u64 {
-        let elem_start = all_elements.len().to_u32()
-        let any_cut = false
-        let any_trans = false
-        let icon_tile: u32 = 0u32
-        for ei in 0u64..raw_elems.len() {
-            let rel = raw_elems[ei]
-            let (fu, hc0, ht0) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_up, 0u32, block_tint)
-            let (fd, hc1, ht1) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_down, 1u32, block_tint)
-            let (fe, hc2, ht2) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_east, 2u32, block_tint)
-            let (fw, hc3, ht3) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_west, 3u32, block_tint)
-            let (fs, hc4, ht4) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_south, 4u32, block_tint)
-            let (fnor, hc5, ht5) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, rel, rel.f_north, 5u32, block_tint)
-            if hc0 || hc1 || hc2 || hc3 || hc4 || hc5 { any_cut = true }
-            if ht0 || ht1 || ht2 || ht3 || ht4 || ht5 { any_trans = true }
-            if icon_tile == 0u32 {
-                if fu.present { icon_tile = fu.tile_id }
-                else if fnor.present { icon_tile = fnor.tile_id }
-                else if fe.present { icon_tile = fe.tile_id }
-                else if fs.present { icon_tile = fs.tile_id }
-            }
-            // Clamp zero-thickness flat planes slightly so they remain visible (e.g. rails, glow_lichen)
-            let x0 = rel.x0 / 16.0f32
-            let y0 = rel.y0 / 16.0f32
-            let z0 = rel.z0 / 16.0f32
-            let x1 = rel.x1 / 16.0f32
-            let y1 = rel.y1 / 16.0f32
-            let z1 = rel.z1 / 16.0f32
-            all_elements.push(BakedElement {
-                x0, y0, z0, x1, y1, z1,
-                shade: rel.shade,
-                f_up: fu,
-                f_down: fd,
-                f_east: fe,
-                f_west: fw,
-                f_south: fs,
-                f_north: fnor,
-            })
-        }
-        let elem_count = all_elements.len().to_u32() - elem_start
-        let rpass = vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, any_cut, any_trans)
-        return (
-            BakedBlockModel {
-                render_pass: rpass,
-                shape_kind: SHAPE_ELEMENTS,
-                is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_ELEMENTS),
-                is_opaque_occluder: false,
-                light_emission: emission,
-                light_opacity: 0u8,
-                tile_up: icon_tile,
-                tile_down: icon_tile,
-                tile_east: icon_tile,
-                tile_west: icon_tile,
-                tile_south: icon_tile,
-                tile_north: icon_tile,
-                elem_start,
-                elem_count,
-            },
-            true,
-        )
-    }
-
-    // 6. Particle-only models (e.g. chests, banners, signs, beds, skulls, barriers) — render particle texture if present, else empty.
-    let part_tex = resolve_texture_var(tex_map, "#particle")
-    if !part_tex.is_empty() && block_name != "barrier" && block_name != "light" && block_name != "structure_void" {
-        let (tile_id, hc, ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, part_tex, block_tint)
-        let rpass = vanilla_block_render_pass(block_name, SHAPE_FULL_CUBE, hc, ht)
-        return (
-            BakedBlockModel {
-                render_pass: rpass,
-                shape_kind: SHAPE_FULL_CUBE,
-                is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_FULL_CUBE),
-                is_opaque_occluder: rpass == PASS_OPAQUE,
-                light_emission: emission,
-                light_opacity: if rpass == PASS_OPAQUE { 15u8 } else { 0u8 },
-                tile_up: tile_id,
-                tile_down: tile_id,
-                tile_east: tile_id,
-                tile_west: tile_id,
-                tile_south: tile_id,
-                tile_north: tile_id,
-                elem_start: 0u32,
-                elem_count: 0u32,
-            },
-            true,
-        )
-    }
-
-    (BakedBlockModel.air(), false)
+    multiparts.push(MultipartModel { parts })
+    let mp_idx = multiparts.len().to_u16() // 1-based index
+    let rpass = vanilla_block_render_pass(block_name, SHAPE_MULTIPART, any_cut, any_trans)
+    .Some(BakedBlockModel {
+        render_pass: rpass,
+        shape_kind: SHAPE_MULTIPART,
+        is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_MULTIPART),
+        is_opaque_occluder: false,
+        light_emission: emission,
+        light_opacity: 0u8,
+        tint_mode: block_tint,
+        multipart_kind: mp_kind,
+        multipart_idx: mp_idx,
+        base_state_id,
+        tile_up: icon_tile,
+        tile_down: icon_tile,
+        tile_east: icon_tile,
+        tile_west: icon_tile,
+        tile_south: icon_tile,
+        tile_north: icon_tile,
+        overlay_side_tile: 0u32,
+        elem_start: 0u32,
+        elem_count: 0u32,
+    })
 }
 
-/// Parses ALL 1,060 Vanilla 1.21.1 `blockstates/*.json` + `models/block/*.json` (plus multi-state
-/// variants like `grass_block[snowy=true]`, `snow[layers=1..8]`, horizontal logs, water/lava)
-/// directly from `archive`, dynamically packing every referenced real `16x16` Mojang PNG into `packer`.
+/// Parses ALL 1,060 Vanilla 1.21.1 `blockstates/*.json` + `models/block/*.json`,
+/// including ALL rotated variants for stairs (56 blocks x 40 visual states), slabs (60 x 3),
+/// doors (20 x 32), wall torches (facing N/S/W/E with -22.5 deg tilt), flowing water/lava
+/// animated strips, AND real multipart `when`/`apply` models for all fences (12), walls (25),
+/// and glass panes/iron bars (18)!
 pub fn build_vanilla_registry_with_packer(
     archive: zip.Archive,
     opts: zip.Options,
@@ -1161,36 +1606,237 @@ pub fn build_vanilla_registry_with_packer(
     mut packer: DynamicAtlasPacker,
 ) -> BakedRegistry {
     let model_cache: Map<str, RawModel> = Map.new()
-    let models: Vec<BakedBlockModel> = Vec.with_capacity(1_200u64)
-    let elements: Vec<BakedElement> = Vec.with_capacity(2_048u64)
+    let models: Vec<BakedBlockModel> = Vec.with_capacity(4_500u64)
+    let elements: Vec<BakedElement> = Vec.with_capacity(12_000u64)
+    let multiparts: Vec<MultipartModel> = Vec.with_capacity(64u64)
 
     // Model index 0 is always AIR.
     models.push(BakedBlockModel.air())
 
-    // Flat O(1) lookup table mapping every Vanilla 1.21.1 state_id (0..26683) -> model index.
-    let state_to_model: Vec<u16> = Vec.with_capacity(VANILLA_BLOCK_STATE_COUNT)
-    for _ in 0u64..VANILLA_BLOCK_STATE_COUNT {
-        state_to_model.push(0u16)
-    }
-
+    let state_to_model: Vec<u16> = Vec.filled<u16>(VANILLA_BLOCK_STATE_COUNT, 0u16)
     let blockstates_parsed: u64 = 0u64
+    let variant_states_baked: u64 = 0u64
     let all_blocks = all_vanilla_1211_blocks()
     let block_name_to_mid: Map<str, u16> = Map.new()
 
-    // 1. Bake all 1,060 Vanilla 1.21.1 default blockstates directly from `client.jar`.
+    let stair_facings: [str; 4] = ["north", "south", "west", "east"]
+    let stair_halves: [str; 2] = ["top", "bottom"]
+    let stair_shapes: [str; 5] = ["straight", "inner_left", "inner_right", "outer_left", "outer_right"]
+    let slab_types: [str; 3] = ["top", "bottom", "double"]
+    let door_halves: [str; 2] = ["upper", "lower"]
+    let door_hinges: [str; 2] = ["left", "right"]
+    let door_opens: [str; 2] = ["true", "false"]
+
+    // 1. Bake all 1,060 Vanilla 1.21.1 blocks (with full variant/multipart baking for key families!).
     for i in 0u64..all_blocks.len() {
         let (sid, bname) = all_blocks[i]
+
+        // 1A. Multipart fences (12 blocks x 32 states) & glass panes / iron bars (18 blocks x 32 states)
+        if (bname.ends_with("_fence") || bname.ends_with("_pane") || bname == "iron_bars") && sid >= 31u16 {
+            let base = sid - 31u16
+            if bake_multipart_block(
+                archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                mut model_cache, mut packer, mut elements, mut multiparts,
+                bname, base, MP_FENCE_OR_PANE,
+            ) is .Some(m) {
+                blockstates_parsed += 1u64
+                let mid = models.len().to_u16()
+                models.push(m)
+                block_name_to_mid.insert(bname.clone(), mid)
+                for off in 0u16..32u16 {
+                    let s = (base + off).to_u64()
+                    if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                }
+                variant_states_baked += 32u64
+                continue
+            }
+        }
+
+        // 1B. Multipart walls (25 blocks x 324 states, e.g. `cobblestone_wall`)
+        if bname.ends_with("_wall") && sid >= 3u16 {
+            let base = sid - 3u16
+            if bake_multipart_block(
+                archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                mut model_cache, mut packer, mut elements, mut multiparts,
+                bname, base, MP_WALL,
+            ) is .Some(m) {
+                blockstates_parsed += 1u64
+                let mid = models.len().to_u16()
+                models.push(m)
+                block_name_to_mid.insert(bname.clone(), mid)
+                for off in 0u16..324u16 {
+                    let s = (base + off).to_u64()
+                    if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                }
+                variant_states_baked += 324u64
+                continue
+            }
+        }
+
+        // 1C. All 56 Stairs (80 states each: facing[4] x half[2] x shape[5] x waterlogged[2])
+        if bname.ends_with("_stairs") && sid >= 11u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                if vmap.len() > 0u64 {
+                    let base = sid - 11u16
+                    let any_ok = false
+                    let def_mid: u16 = 0u16
+                    for fi in 0u64..4u64 {
+                        for hi in 0u64..2u64 {
+                            for shi in 0u64..5u64 {
+                                let vkey = "facing=${stair_facings[fi]},half=${stair_halves[hi]},shape=${stair_shapes[shi]}"
+                                let .Some(pk) = vmap.lookup(vkey) else { continue }
+                                let (bm, ok) = bake_from_pick(
+                                    archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                                    mut model_cache, mut packer, mut elements, bname, pk,
+                                )
+                                if ok {
+                                    any_ok = true
+                                    let mid = models.len().to_u16()
+                                    models.push(bm)
+                                    let off = (fi * 20u64 + hi * 10u64 + shi * 2u64).to_u16()
+                                    let s0 = (base + off).to_u64()
+                                    let s1 = (base + off + 1u16).to_u64()
+                                    if s0 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s0] = mid }
+                                    if s1 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s1] = mid }
+                                    if s1 == sid.to_u64() { def_mid = mid }
+                                    variant_states_baked += 2u64
+                                }
+                            }
+                        }
+                    }
+                    if any_ok {
+                        blockstates_parsed += 1u64
+                        if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 1D. All 60 Slabs (6 states each: type[top, bottom, double] x waterlogged[true, false])
+        if bname.ends_with("_slab") && sid >= 3u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                if vmap.len() > 0u64 {
+                    let base = sid - 3u16
+                    let any_ok = false
+                    let def_mid: u16 = 0u16
+                    for ti in 0u64..3u64 {
+                        let vkey = "type=${slab_types[ti]}"
+                        let .Some(pk) = vmap.lookup(vkey) else { continue }
+                        let (bm, ok) = bake_from_pick(
+                            archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                            mut model_cache, mut packer, mut elements, bname, pk,
+                        )
+                        if ok {
+                            any_ok = true
+                            let mid = models.len().to_u16()
+                            models.push(bm)
+                            let off = (ti * 2u64).to_u16()
+                            let s0 = (base + off).to_u64()
+                            let s1 = (base + off + 1u16).to_u64()
+                            if s0 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s0] = mid }
+                            if s1 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s1] = mid }
+                            if s1 == sid.to_u64() { def_mid = mid }
+                            variant_states_baked += 2u64
+                        }
+                    }
+                    if any_ok {
+                        blockstates_parsed += 1u64
+                        if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 1E. All 20 Doors (64 states each: facing[4] x half[2] x hinge[2] x open[2] x powered[2])
+        if bname.ends_with("_door") && sid >= 11u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                if vmap.len() > 0u64 {
+                    let base = sid - 11u16
+                    let any_ok = false
+                    let def_mid: u16 = 0u16
+                    for fi in 0u64..4u64 {
+                        for hi in 0u64..2u64 {
+                            for hgi in 0u64..2u64 {
+                                for oi in 0u64..2u64 {
+                                    let vkey = "facing=${stair_facings[fi]},half=${door_halves[hi]},hinge=${door_hinges[hgi]},open=${door_opens[oi]}"
+                                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                                    let (bm, ok) = bake_from_pick(
+                                        archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                                        mut model_cache, mut packer, mut elements, bname, pk,
+                                    )
+                                    if ok {
+                                        any_ok = true
+                                        let mid = models.len().to_u16()
+                                        models.push(bm)
+                                        let off = (fi * 16u64 + hi * 8u64 + hgi * 4u64 + oi * 2u64).to_u16()
+                                        let s0 = (base + off).to_u64()
+                                        let s1 = (base + off + 1u16).to_u64()
+                                        if s0 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s0] = mid }
+                                        if s1 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s1] = mid }
+                                        if s1 == sid.to_u64() { def_mid = mid }
+                                        variant_states_baked += 2u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if any_ok {
+                        blockstates_parsed += 1u64
+                        if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 1F. Wall torches (facing north/south/west/east with exact -22.5 deg Mojang tilt!)
+        if bname == "wall_torch" || bname == "soul_wall_torch" {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for fi in 0u64..4u64 {
+                    let vkey = "facing=${stair_facings[fi]}"
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(
+                        archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                        mut model_cache, mut packer, mut elements, bname, pk,
+                    )
+                    if ok {
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        let s = (sid + fi.to_u16()).to_u64()
+                        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                        if fi == 0u64 { def_mid = mid }
+                        variant_states_baked += 1u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+
+        // 1G. Default single-variant bake for all remaining Vanilla blocks
         let (baked, ok) = bake_single_block_model(
-            archive,
-            opts,
-            mut scratch,
-            mut raw_buf,
-            mut png_buf,
-            mut model_cache,
-            mut packer,
-            mut elements,
-            bname,
-            "",
+            archive, opts, mut scratch, mut raw_buf, mut png_buf,
+            mut model_cache, mut packer, mut elements, bname, "",
         )
         if ok {
             blockstates_parsed += 1u64
@@ -1203,7 +1849,8 @@ pub fn build_vanilla_registry_with_packer(
         }
     }
 
-    // 2. Bake key multi-state variants (`grass_block[snowy=true]`, `snow[layers=1..8]`, horizontal logs).
+    // 2. Bake key multi-state variants (`grass_block[snowy=true]`, `snow[layers=1..8]`,
+    //    horizontal logs, `nether_portal[axis=x/z]`, `redstone_wall_torch`, and flowing water/lava).
     let extra_variants: Vec<(u16, str, str)> = [
         (8u16, "grass_block", "snowy=true"),
         (130u16, "oak_log", "axis=x"),
@@ -1212,6 +1859,14 @@ pub fn build_vanilla_registry_with_packer(
         (135u16, "spruce_log", "axis=z"),
         (136u16, "birch_log", "axis=x"),
         (138u16, "birch_log", "axis=z"),
+        (5_740u16, "redstone_wall_torch", "facing=north,lit=true"),
+        (5_741u16, "redstone_wall_torch", "facing=north,lit=false"),
+        (5_742u16, "redstone_wall_torch", "facing=south,lit=true"),
+        (5_743u16, "redstone_wall_torch", "facing=south,lit=false"),
+        (5_744u16, "redstone_wall_torch", "facing=west,lit=true"),
+        (5_745u16, "redstone_wall_torch", "facing=west,lit=false"),
+        (5_746u16, "redstone_wall_torch", "facing=east,lit=true"),
+        (5_747u16, "redstone_wall_torch", "facing=east,lit=false"),
         (5_772u16, "snow", "layers=1"),
         (5_773u16, "snow", "layers=2"),
         (5_774u16, "snow", "layers=3"),
@@ -1220,30 +1875,69 @@ pub fn build_vanilla_registry_with_packer(
         (5_777u16, "snow", "layers=6"),
         (5_778u16, "snow", "layers=7"),
         (5_779u16, "snow", "layers=8"),
+        (5_864u16, "nether_portal", "axis=x"),
+        (5_865u16, "nether_portal", "axis=z"),
+        (10_747u16, "sunflower", "half=upper"),
+        (10_748u16, "sunflower", "half=lower"),
+        (10_749u16, "lilac", "half=upper"),
+        (10_750u16, "lilac", "half=lower"),
+        (10_751u16, "rose_bush", "half=upper"),
+        (10_752u16, "rose_bush", "half=lower"),
+        (10_753u16, "peony", "half=upper"),
+        (10_754u16, "peony", "half=lower"),
+        (10_755u16, "tall_grass", "half=upper"),
+        (10_756u16, "tall_grass", "half=lower"),
+        (10_757u16, "large_fern", "half=upper"),
+        (10_758u16, "large_fern", "half=lower"),
     ]
     for ei in 0u64..extra_variants.len() {
         let (sid, bname, vhint) = extra_variants[ei]
         let (baked, ok) = bake_single_block_model(
-            archive,
-            opts,
-            mut scratch,
-            mut raw_buf,
-            mut png_buf,
-            mut model_cache,
-            mut packer,
-            mut elements,
-            bname,
-            vhint,
+            archive, opts, mut scratch, mut raw_buf, mut png_buf,
+            mut model_cache, mut packer, mut elements, bname, vhint,
         )
         if ok {
             let mid = models.len().to_u16()
             models.push(baked)
             state_to_model[sid.to_u64()] = mid
+            variant_states_baked += 1u64
         }
     }
 
-    // 3. Fill non-default state IDs (e.g. water levels 0..15, lava levels, leaves distance/persistent,
-    //    stairs/slabs/fences/etc.) so EVERY valid 1.21.1 protocol 767 state ID resolves in O(1)!
+    // 2B. Load real animated `water_flow` (for water levels 1..15 = states 81..95) and
+    //     `lava_flow` (for lava levels 1..15 = states 97..111) so flowing fluids animate via `.png.mcmeta`!
+    let (wf_tile, _wfc, _wft) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/water_flow", TINT_WATER)
+    if wf_tile != TILE_MISSING {
+        let wf_mid = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: PASS_TRANSLUCENT, shape_kind: SHAPE_FLUID,
+            is_solid_collider: false, is_opaque_occluder: false,
+            light_emission: 0u8, light_opacity: 2u8, tint_mode: TINT_WATER,
+            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            tile_up: wf_tile, tile_down: wf_tile, tile_east: wf_tile, tile_west: wf_tile, tile_south: wf_tile, tile_north: wf_tile,
+            overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+        })
+        for s in 81u64..96u64 { state_to_model[s] = wf_mid }
+    }
+    let (lf_tile, _lfc, _lft) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/lava_flow", TINT_NONE)
+    if lf_tile != TILE_MISSING {
+        let lf_mid = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: PASS_OPAQUE, shape_kind: SHAPE_FLUID,
+            is_solid_collider: false, is_opaque_occluder: false,
+            light_emission: 15u8, light_opacity: 15u8, tint_mode: TINT_NONE,
+            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            tile_up: lf_tile, tile_down: lf_tile, tile_east: lf_tile, tile_west: lf_tile, tile_south: lf_tile, tile_north: lf_tile,
+            overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+        })
+        for s in 97u64..112u64 { state_to_model[s] = lf_mid }
+    }
+    // Ensure fire states 2360..2871 all point to fire's baked animated model
+    if block_name_to_mid.lookup("fire") is .Some(fire_mid) {
+        for s in 2_360u64..2_872u64 { state_to_model[s] = fire_mid }
+    }
+
+    // 3. Fill any remaining unmapped state IDs cleanly so every protocol-767 ID resolves in O(1).
     let prev_mid: u16 = 0u16
     for sid_u64 in 1u64..VANILLA_BLOCK_STATE_COUNT {
         let sid = sid_u64.to_u16()
@@ -1265,13 +1959,18 @@ pub fn build_vanilla_registry_with_packer(
         }
     }
 
+    let biomes = std.mem.replace(mut packer.biomes, BiomeColorTable { entries: [] })
     BakedRegistry {
         state_to_model,
         models,
         elements,
+        multiparts,
+        biomes,
         blockstates_parsed,
         models_parsed: model_cache.len(),
         elements_baked: elements.len(),
+        multipart_models_baked: multiparts.len(),
+        variant_states_baked,
         tile_outline: TILE_OUTLINE,
         tile_player_head: TILE_PLAYER_HEAD,
         tile_player_body: TILE_PLAYER_BODY,

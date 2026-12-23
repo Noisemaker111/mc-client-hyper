@@ -1,0 +1,317 @@
+/// Authentic Vanilla Minecraft 1.21.1 articulated mob & player entity renderer using
+/// exact Mojang UV-unwrapped cuboid boxes sampled straight from the real `1.21.1/client.jar`
+/// entity skin sheets (`cow.png`, `pig.png`, `sheep.png`, `sheep_fur.png`, `zombie.png`,
+/// `skeleton.png`, `creeper.png`, `steve.png`) with walking limb swing and world lighting.
+namespace voxel_client
+
+// Exact Vanilla 1.21.1 (protocol 767) `minecraft:entity_type` protocol IDs.
+pub const ENTITY_TYPE_COW: i32 = 22
+pub const ENTITY_TYPE_CREEPER: i32 = 23
+pub const ENTITY_TYPE_PIG: i32 = 77
+pub const ENTITY_TYPE_SHEEP: i32 = 87
+pub const ENTITY_TYPE_SKELETON: i32 = 91
+pub const ENTITY_TYPE_ZOMBIE: i32 = 124
+pub const ENTITY_TYPE_PLAYER: i32 = 128
+
+/// Maps a Vanilla NBT entity ID (`"minecraft:cow"`, etc.) to its protocol 767 entity type ID.
+pub fn entity_id_str_to_type(raw_id: str) -> Option<i32> {
+    let id = if raw_id.starts_with("minecraft:") {
+        raw_id[10u64..raw_id.len()].clone()
+    } else {
+        raw_id.clone()
+    }
+    if id == "cow" || id == "mooshroom" { return .Some(ENTITY_TYPE_COW) }
+    if id == "pig" { return .Some(ENTITY_TYPE_PIG) }
+    if id == "sheep" { return .Some(ENTITY_TYPE_SHEEP) }
+    if id == "zombie" || id == "husk" || id == "drowned" { return .Some(ENTITY_TYPE_ZOMBIE) }
+    if id == "skeleton" || id == "stray" || id == "bogged" { return .Some(ENTITY_TYPE_SKELETON) }
+    if id == "creeper" { return .Some(ENTITY_TYPE_CREEPER) }
+    if id == "player" { return .Some(ENTITY_TYPE_PLAYER) }
+    .None
+}
+
+/// Returns `true` if `entity_type` has an authentic Mojang UV-box mob/player model.
+pub fn is_supported_mob_type(entity_type: i32) -> bool {
+    entity_type == ENTITY_TYPE_COW
+        || entity_type == ENTITY_TYPE_PIG
+        || entity_type == ENTITY_TYPE_SHEEP
+        || entity_type == ENTITY_TYPE_ZOMBIE
+        || entity_type == ENTITY_TYPE_SKELETON
+        || entity_type == ENTITY_TYPE_CREEPER
+        || entity_type == ENTITY_TYPE_PLAYER
+}
+
+/// Transforms a cuboid corner `(lx, ly, lz)` (in blocks, relative to pivot) by local pitch
+/// around X (`pitch_rad`) then world yaw around Y (`yaw_deg`, Minecraft convention: `0 = +Z`).
+priv fn transform_mob_vertex(
+    ex: f32, ey: f32, ez: f32,
+    piv_x: f32, piv_y: f32, piv_z: f32,
+    lx: f32, ly: f32, lz: f32,
+    pitch_rad: f32,
+    body_yaw_deg: f32,
+    part_yaw_deg: f32,
+) -> (f32, f32, f32) {
+    // 1. Pitch around local X axis (limb swing / quadruped torso rotation)
+    let sp = std.f32.sin(pitch_rad)
+    let cp = std.f32.cos(pitch_rad)
+    let rx = lx
+    let ry = ly * cp - lz * sp
+    let rz = ly * sp + lz * cp
+
+    // 2. Optional part yaw relative to body (head look)
+    let pr = (part_yaw_deg - body_yaw_deg) * 0.0174532925f32
+    let spr = std.f32.sin(pr)
+    let cpr = std.f32.cos(pr)
+    let px = rx * cpr - rz * spr + piv_x
+    let py = ry + piv_y
+    let pz = rx * spr + rz * cpr + piv_z
+
+    // 3. Body yaw around entity root (Minecraft yaw: 0 = facing +Z, 90 = -X, 180 = -Z, 270 = +X)
+    let br = body_yaw_deg * 0.0174532925f32
+    let sbr = std.f32.sin(br)
+    let cbr = std.f32.cos(br)
+    let wx = ex + px * cbr - pz * sbr
+    let wy = ey + py
+    let wz = ez + px * sbr + pz * cbr
+    (wx, wy, wz)
+}
+
+priv fn push_mob_quad(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+    sheet_x: u32,
+    sheet_y: u32,
+    tu0: f32, tv0: f32, tu1: f32, tv1: f32,
+    shade: f32,
+    sky8: u8,
+    blk8: u8,
+) {
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = (sheet_x.to_f32() + tu0) / aw
+    let v0 = (sheet_y.to_f32() + tv0) / ah
+    let u1 = (sheet_x.to_f32() + tu1) / aw
+    let v1 = (sheet_y.to_f32() + tv1) / ah
+
+    let base: u32 = verts.len().to_u32()
+    let col = pack_vertex_color(255u8, 255u8, 255u8, shade)
+    // raw_atlas_uv (bit 6 = 64) samples full 1024x1024 atlas directly!
+    let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: u0, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: u0, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+/// Emits one pixel-accurate Mojang UV-unwrapped cuboid box (`dx x dy x dz` pixels at `(tex_u, tex_v)`
+/// inside sheet `(sheet_x, sheet_y)`).
+/// All geometric parameters (`piv_*`, `off_*`, `dx/dy/dz`, `inflate`) are in Vanilla `1/16`-block
+/// pixel units, Y-up from entity feet (`0` = feet, `24` = 1.5 blocks), front = `+Z`!
+priv fn push_mojang_uv_box(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    ex: f32, ey: f32, ez: f32,
+    body_yaw: f32,
+    part_yaw: f32,
+    piv_x_px: f32, piv_y_px: f32, piv_z_px: f32,
+    off_x_px: f32, off_y_px: f32, off_z_px: f32,
+    dx_px: f32, dy_px: f32, dz_px: f32,
+    inflate_px: f32,
+    pitch_rad: f32,
+    sheet_x: u32, sheet_y: u32,
+    tex_u: f32, tex_v: f32,
+    sky8: u8, blk8: u8,
+) {
+    let s: f32 = 1.0f32 / 16.0f32
+    let px = piv_x_px * s; let py = piv_y_px * s; let pz = piv_z_px * s
+    let x0 = (off_x_px - inflate_px) * s
+    let y0 = (off_y_px - inflate_px) * s
+    let z0 = (off_z_px - inflate_px) * s
+    let x1 = (off_x_px + dx_px + inflate_px) * s
+    let y1 = (off_y_px + dy_px + inflate_px) * s
+    let z1 = (off_z_px + dz_px + inflate_px) * s
+
+    let p000 = transform_mob_vertex(ex, ey, ez, px, py, pz, x0, y0, z0, pitch_rad, body_yaw, part_yaw)
+    let p001 = transform_mob_vertex(ex, ey, ez, px, py, pz, x0, y0, z1, pitch_rad, body_yaw, part_yaw)
+    let p010 = transform_mob_vertex(ex, ey, ez, px, py, pz, x0, y1, z0, pitch_rad, body_yaw, part_yaw)
+    let p011 = transform_mob_vertex(ex, ey, ez, px, py, pz, x0, y1, z1, pitch_rad, body_yaw, part_yaw)
+    let p100 = transform_mob_vertex(ex, ey, ez, px, py, pz, x1, y0, z0, pitch_rad, body_yaw, part_yaw)
+    let p101 = transform_mob_vertex(ex, ey, ez, px, py, pz, x1, y0, z1, pitch_rad, body_yaw, part_yaw)
+    let p110 = transform_mob_vertex(ex, ey, ez, px, py, pz, x1, y1, z0, pitch_rad, body_yaw, part_yaw)
+    let p111 = transform_mob_vertex(ex, ey, ez, px, py, pz, x1, y1, z1, pitch_rad, body_yaw, part_yaw)
+
+    // Standard Mojang Cube UV net (pixel coordinates inside the entity sheet):
+    let u = tex_u; let v = tex_v
+    let dw = dx_px; let dh = dy_px; let dd = dz_px
+
+    // Top (+Y): [u + dd, v] -> [u + dd + dw, v + dd]
+    push_mob_quad(mut verts, mut inds, p010, p011, p111, p110, sheet_x, sheet_y, u + dd, v, u + dd + dw, v + dd, 1.00f32, sky8, blk8)
+    // Bottom (-Y): [u + dd + dw, v] -> [u + dd + 2*dw, v + dd]
+    push_mob_quad(mut verts, mut inds, p001, p000, p100, p101, sheet_x, sheet_y, u + dd + dw, v, u + dd + dw * 2.0f32, v + dd, 0.56f32, sky8, blk8)
+    // Front (+Z): [u + dd, v + dd] -> [u + dd + dw, v + dd + dh]
+    push_mob_quad(mut verts, mut inds, p011, p001, p101, p111, sheet_x, sheet_y, u + dd, v + dd, u + dd + dw, v + dd + dh, 0.94f32, sky8, blk8)
+    // Back (-Z): [u + 2*dd + dw, v + dd] -> [u + 2*dd + 2*dw, v + dd + dh]
+    push_mob_quad(mut verts, mut inds, p110, p100, p000, p010, sheet_x, sheet_y, u + dd * 2.0f32 + dw, v + dd, u + dd * 2.0f32 + dw * 2.0f32, v + dd + dh, 0.78f32, sky8, blk8)
+    // Left (+X): [u + dd + dw, v + dd] -> [u + 2*dd + dw, v + dd + dh]
+    push_mob_quad(mut verts, mut inds, p111, p101, p100, p110, sheet_x, sheet_y, u + dd + dw, v + dd, u + dd * 2.0f32 + dw, v + dd + dh, 0.84f32, sky8, blk8)
+    // Right (-X): [u, v + dd] -> [u + dd, v + dd + dh]
+    push_mob_quad(mut verts, mut inds, p010, p000, p001, p011, sheet_x, sheet_y, u, v + dd, u + dd, v + dd + dh, 0.74f32, sky8, blk8)
+}
+
+/// Emits one authentic Vanilla 1.21.1 mob or player with exact Mojang proportions, UV boxes,
+/// and walking limb swing. Returns the number of quads emitted.
+priv fn emit_vanilla_entity(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    ent: RemoteEntity,
+    sky8: u8,
+    blk8: u8,
+) -> u64 {
+    let ex = ent.x.to_f32()
+    let ey = ent.y.to_f32()
+    let ez = ent.z.to_f32()
+    let yaw = ent.yaw_deg
+    let hyaw = ent.head_yaw_deg
+    let swing = std.f32.sin(ent.walk_phase) * 0.58f32
+    let et = ent.entity_type
+
+    // 1. Cow (`cow.png`, 64x32): head + horns + horizontal body + udder + 4 swinging legs (9 boxes = 54 quads)
+    if et == ENTITY_TYPE_COW {
+        let sx = ENTITY_SHEET_COW_X; let sy = ENTITY_SHEET_COW_Y
+        // Head (8x8x6) at pivot (0, 20, 8) facing +Z
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 20.0f32, 8.0f32, -4.0f32, -4.0f32, 0.0f32, 8.0f32, 8.0f32, 6.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
+        // Right & left horns (1x3x1) at (u=22, v=0)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 20.0f32, 8.0f32, -5.0f32, 2.0f32, 2.0f32, 1.0f32, 3.0f32, 1.0f32, 0.0f32, 0.0f32, sx, sy, 22.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 20.0f32, 8.0f32,  4.0f32, 2.0f32, 2.0f32, 1.0f32, 3.0f32, 1.0f32, 0.0f32, 0.0f32, sx, sy, 22.0f32, 0.0f32, sky8, blk8)
+        // Body (12x18x10 rotated +90 deg around X -> 12 wide X, 10 tall Y, 18 long Z)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 17.0f32, 0.0f32, -6.0f32, -9.0f32, -5.0f32, 12.0f32, 18.0f32, 10.0f32, 0.0f32, 1.5707963f32, sx, sy, 18.0f32, 4.0f32, sky8, blk8)
+        // Udder (4x6x1 rotated horizontal underneath)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 12.0f32, -5.0f32, -2.0f32, -3.0f32, -0.5f32, 4.0f32, 6.0f32, 1.0f32, 0.0f32, 1.5707963f32, sx, sy, 52.0f32, 0.0f32, sky8, blk8)
+        // 4 legs (4x12x4) at (u=0, v=16) with alternating walking swing!
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -4.0f32, 12.0f32,  7.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  4.0f32, 12.0f32,  7.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -4.0f32, 12.0f32, -7.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  4.0f32, 12.0f32, -7.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        return 54u64
+    }
+
+    // 2. Pig (`pig.png`, 64x32): head + snout + horizontal body + 4 short legs (7 boxes = 42 quads)
+    if et == ENTITY_TYPE_PIG {
+        let sx = ENTITY_SHEET_PIG_X; let sy = ENTITY_SHEET_PIG_Y
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 12.0f32, 6.0f32, -4.0f32, -4.0f32, 0.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 12.0f32, 6.0f32, -2.0f32, -3.0f32, 8.0f32, 4.0f32, 3.0f32, 1.0f32, 0.0f32, 0.0f32, sx, sy, 16.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 10.0f32, 0.0f32, -5.0f32, -8.0f32, -4.0f32, 10.0f32, 16.0f32, 8.0f32, 0.0f32, 1.5707963f32, sx, sy, 28.0f32, 8.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -3.0f32, 6.0f32,  5.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  3.0f32, 6.0f32,  5.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -3.0f32, 6.0f32, -7.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  3.0f32, 6.0f32, -7.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        return 42u64
+    }
+
+    // 3. Sheep (`sheep.png` + fluffy `sheep_fur.png` wool overlay, 64x32, 12 boxes = 72 quads)
+    if et == ENTITY_TYPE_SHEEP {
+        let sx = ENTITY_SHEET_SHEEP_X; let sy = ENTITY_SHEET_SHEEP_Y
+        let fx = ENTITY_SHEET_SHEEP_FUR_X; let fy = ENTITY_SHEET_SHEEP_FUR_Y
+        // Inner body + head + 4 legs
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 18.0f32, 8.0f32, -3.0f32, -3.0f32, -1.0f32, 6.0f32, 6.0f32, 8.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 15.0f32, 0.0f32, -4.0f32, -8.0f32, -3.0f32, 8.0f32, 16.0f32, 6.0f32, 0.0f32, 1.5707963f32, sx, sy, 28.0f32, 8.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -3.0f32, 12.0f32,  5.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  3.0f32, 12.0f32,  5.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -3.0f32, 12.0f32, -7.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  3.0f32, 12.0f32, -7.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        // Outer wool fur layer (`sheep_fur.png`, inflated per Vanilla `SheepFurModel`)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 18.0f32, 8.0f32, -3.0f32, -3.0f32, -1.0f32, 6.0f32, 6.0f32, 6.0f32, 0.6f32, 0.0f32, fx, fy, 0.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 15.0f32, 0.0f32, -4.0f32, -8.0f32, -3.0f32, 8.0f32, 16.0f32, 6.0f32, 1.75f32, 1.5707963f32, fx, fy, 28.0f32, 8.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -3.0f32, 12.0f32,  5.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.5f32,  swing, fx, fy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  3.0f32, 12.0f32,  5.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.5f32, -swing, fx, fy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -3.0f32, 12.0f32, -7.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.5f32, -swing, fx, fy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  3.0f32, 12.0f32, -7.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.5f32,  swing, fx, fy, 0.0f32, 16.0f32, sky8, blk8)
+        return 72u64
+    }
+
+    // 4. Creeper (`creeper.png`, 64x32): head + tall torso + 4 short feet (6 boxes = 36 quads)
+    if et == ENTITY_TYPE_CREEPER {
+        let sx = ENTITY_SHEET_CREEPER_X; let sy = ENTITY_SHEET_CREEPER_Y
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 18.0f32, 0.0f32, -4.0f32, 0.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 18.0f32, 0.0f32, -4.0f32, -12.0f32, -2.0f32, 8.0f32, 12.0f32, 4.0f32, 0.0f32, 0.0f32, sx, sy, 16.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -2.0f32, 6.0f32,  4.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  2.0f32, 6.0f32,  4.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -2.0f32, 6.0f32, -4.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  2.0f32, 6.0f32, -4.0f32, -2.0f32, -6.0f32, -2.0f32, 4.0f32, 6.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        return 36u64
+    }
+
+    // 5. Skeleton (`skeleton.png`, 64x32): skull + bony ribcage + thin 2px limbs (6 boxes = 36 quads)
+    if et == ENTITY_TYPE_SKELETON {
+        let sx = ENTITY_SHEET_SKELETON_X; let sy = ENTITY_SHEET_SKELETON_Y
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 24.0f32, 0.0f32, -4.0f32, 0.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 24.0f32, 0.0f32, -4.0f32, -12.0f32, -2.0f32, 8.0f32, 12.0f32, 4.0f32, 0.0f32, 0.0f32, sx, sy, 16.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -5.0f32, 22.0f32, 0.0f32, -1.0f32, -10.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32, -swing * 0.7f32, sx, sy, 40.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  5.0f32, 22.0f32, 0.0f32, -1.0f32, -10.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32,  swing * 0.7f32, sx, sy, 40.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -2.0f32, 12.0f32, 0.0f32, -1.0f32, -12.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  2.0f32, 12.0f32, 0.0f32, -1.0f32, -12.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        return 36u64
+    }
+
+    // 6. Zombie (`zombie.png`, 64x64): classic outstretched arms (-82 deg) + swinging legs (6 boxes = 36 quads)
+    if et == ENTITY_TYPE_ZOMBIE {
+        let sx = ENTITY_SHEET_ZOMBIE_X; let sy = ENTITY_SHEET_ZOMBIE_Y
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 24.0f32, 0.0f32, -4.0f32, 0.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 24.0f32, 0.0f32, -4.0f32, -12.0f32, -2.0f32, 8.0f32, 12.0f32, 4.0f32, 0.0f32, 0.0f32, sx, sy, 16.0f32, 16.0f32, sky8, blk8)
+        // Outstretched arms pitched forward toward +Z (`-1.45 rad` around X -> `-Y` rotates to `+Z`!)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -6.0f32, 22.0f32, 0.0f32, -2.0f32, -10.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -1.45f32 + swing * 0.15f32, sx, sy, 40.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  6.0f32, 22.0f32, 0.0f32, -2.0f32, -10.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -1.45f32 - swing * 0.15f32, sx, sy, 32.0f32, 48.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -2.0f32, 12.0f32, 0.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  2.0f32, 12.0f32, 0.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 16.0f32, 48.0f32, sky8, blk8)
+        return 36u64
+    }
+
+    // 7. Player / fallback humanoid (`steve.png`, 64x64, 6 boxes = 36 quads)
+    let sx = ENTITY_SHEET_STEVE_X; let sy = ENTITY_SHEET_STEVE_Y
+    push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 24.0f32, 0.0f32, -4.0f32, 0.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
+    push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 24.0f32, 0.0f32, -4.0f32, -12.0f32, -2.0f32, 8.0f32, 12.0f32, 4.0f32, 0.0f32, 0.0f32, sx, sy, 16.0f32, 16.0f32, sky8, blk8)
+    push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -6.0f32, 22.0f32, 0.0f32, -2.0f32, -10.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 40.0f32, 16.0f32, sky8, blk8)
+    push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  6.0f32, 22.0f32, 0.0f32, -2.0f32, -10.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 32.0f32, 48.0f32, sky8, blk8)
+    push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -2.0f32, 12.0f32, 0.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+    push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  2.0f32, 12.0f32, 0.0f32, -2.0f32, -12.0f32, -2.0f32, 4.0f32, 12.0f32, 4.0f32, 0.0f32, -swing, sx, sy, 16.0f32, 48.0f32, sky8, blk8)
+    36u64
+}
+
+/// Builds the combined GPU mesh for all tracked Vanilla mobs & remote players using authentic
+/// Mojang UV boxes, walking limb swing, and world-sampled SkyLight/BlockLight!
+pub fn build_entities_mob_mesh(world: VoxelWorld) -> ChunkMesh {
+    let keys = world.entities.keys_view()
+    let count = keys.len()
+    let vertices: Vec<Vertex> = Vec.with_capacity(count * 240u64)
+    let indices: Vec<u32> = Vec.with_capacity(count * 360u64)
+    let quads: u64 = 0u64
+
+    for i in 0u64..count {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if !is_supported_mob_type(ent.entity_type) { continue }
+        let bx = floor_f32_to_i32(ent.x.to_f32())
+        let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
+        let bz = floor_f32_to_i32(ent.z.to_f32())
+        let (sl, bl) = world.get_light(bx, by, bz)
+        let sky8 = vanilla_light_to_u8(sl.to_f32())
+        let blk8 = vanilla_light_to_u8(bl.to_f32())
+        quads += emit_vanilla_entity(mut vertices, mut indices, ent, sky8, blk8)
+    }
+
+    ChunkMesh {
+        vertices,
+        indices,
+        raw_exposed_faces: quads,
+        greedy_quads: quads,
+    }
+}
