@@ -668,30 +668,22 @@ priv fn extract_z_slice(sections: Map<SectionKey, Chunk>, key: SectionKey, z: i6
     out
 }
 
-/// Meshes all received world sections in parallel via `std.tasks.Tasks` (`PoolTasks`)
-/// and merges the per-section meshes into one combined GPU vertex/index mesh.
-pub fn mesh_world_sections_parallel(sections: Map<SectionKey, Chunk>) -> (ChunkMesh, u64)
-    needs { std.tasks.Tasks }
-{
-    let keys = sections.keys_view()
-    let jobs: Vec<SectionMeshJob> = Vec.with_capacity(keys.len())
-    for i in 0u64..keys.len() {
-        let key = keys[i]
-        let .Some(chunk) = sections.lookup(key) else {
-            continue
-        }
-        let pos_y = extract_y_slice(sections, SectionKey { cx: key.cx, sy: key.sy + 1, cz: key.cz }, 0)
-        let neg_y = extract_y_slice(sections, SectionKey { cx: key.cx, sy: key.sy - 1, cz: key.cz }, 15)
-        let pos_x = extract_x_slice(sections, SectionKey { cx: key.cx + 1, sy: key.sy, cz: key.cz }, 0)
-        let neg_x = extract_x_slice(sections, SectionKey { cx: key.cx - 1, sy: key.sy, cz: key.cz }, 15)
-        let pos_z = extract_z_slice(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz + 1 }, 0)
-        let neg_z = extract_z_slice(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz - 1 }, 15)
-        jobs.push(SectionMeshJob { key, chunk, pos_y, neg_y, pos_x, neg_x, pos_z, neg_z })
+/// Builds a self-contained `SectionMeshJob` for `key` with all 6 cross-section neighbor slices.
+pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey) -> Option<SectionMeshJob> {
+    let .Some(chunk) = sections.lookup(key) else {
+        return .None
     }
+    let pos_y = extract_y_slice(sections, SectionKey { cx: key.cx, sy: key.sy + 1, cz: key.cz }, 0)
+    let neg_y = extract_y_slice(sections, SectionKey { cx: key.cx, sy: key.sy - 1, cz: key.cz }, 15)
+    let pos_x = extract_x_slice(sections, SectionKey { cx: key.cx + 1, sy: key.sy, cz: key.cz }, 0)
+    let neg_x = extract_x_slice(sections, SectionKey { cx: key.cx - 1, sy: key.sy, cz: key.cz }, 15)
+    let pos_z = extract_z_slice(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz + 1 }, 0)
+    let neg_z = extract_z_slice(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz - 1 }, 15)
+    .Some(SectionMeshJob { key, chunk, pos_y, neg_y, pos_x, neg_x, pos_z, neg_z })
+}
 
-    let section_count = jobs.len()
-    let meshes = std.tasks.par_map(jobs.view_of(), { job => mesh_section_job(job) })
-
+/// Merges a slice of `ChunkMesh`es into one combined GPU mesh with rebased vertex indices.
+pub fn merge_chunk_meshes(meshes: [ChunkMesh]) -> ChunkMesh {
     let total_verts: u64 = 0u64
     let total_inds: u64 = 0u64
     let total_raw: u64 = 0u64
@@ -716,13 +708,10 @@ pub fn mesh_world_sections_parallel(sections: Map<SectionKey, Chunk>) -> (ChunkM
         }
     }
 
-    (
-        ChunkMesh {
-            vertices,
-            indices,
-            raw_exposed_faces: total_raw,
-            greedy_quads: total_quads,
-        },
-        section_count,
-    )
+    ChunkMesh {
+        vertices,
+        indices,
+        raw_exposed_faces: total_raw,
+        greedy_quads: total_quads,
+    }
 }

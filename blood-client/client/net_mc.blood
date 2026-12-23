@@ -1,11 +1,36 @@
-/// Pure-Blood Minecraft 1.21.1 (protocol 767) TCP client and 24-section paletted ChunkData decoder.
-/// Uses `std.sys.Net`, `std.sys.Poll`, LEB128 VarInt, and `std.compress.deflate` with zero C FFI.
+/// Pure-Blood Minecraft 1.21.1 (protocol 767) persistent TCP client, 24-section paletted
+/// `ChunkData` decoder, live `BlockUpdate` (`0x09`) / `SectionBlocksUpdate` (`0x49`) handler,
+/// and multiplayer entity (`AddEntity`/`MoveEntityPosRot`/`TeleportEntity`/`RotateHead`/`RemoveEntities`) sync.
+/// Uses `std.sys.Net`, `std.sys.Poll`, LEB128 VarInt/VarLong, and `std.compress.deflate` with zero C FFI.
 namespace voxel_client
 
 pub const MC_PROTOCOL_1_21_1: i32 = 767
 pub const MC_MAX_FRAME_BYTES: u64 = 2_097_152u64
 pub const MC_MAX_STRING_BYTES: u64 = 32_767u64
 pub const OVERWORLD_MIN_SECTION_Y: i32 = -4
+
+// Play S2C packet IDs (1.21.1 / protocol 767)
+pub const S2C_ADD_ENTITY: i32 = 0x01
+pub const S2C_BLOCK_UPDATE: i32 = 0x09
+pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
+pub const S2C_DISCONNECT_PLAY: i32 = 0x1d
+pub const S2C_PLAY_KEEP_ALIVE: i32 = 0x26
+pub const S2C_CHUNK_DATA: i32 = 0x27
+pub const S2C_PLAY_LOGIN: i32 = 0x2b
+pub const S2C_MOVE_ENTITY_POS: i32 = 0x2e
+pub const S2C_MOVE_ENTITY_POS_ROT: i32 = 0x2f
+pub const S2C_MOVE_ENTITY_ROT: i32 = 0x30
+pub const S2C_SYNC_PLAYER_POS: i32 = 0x40
+pub const S2C_REMOVE_ENTITIES: i32 = 0x42
+pub const S2C_ROTATE_HEAD: i32 = 0x48
+pub const S2C_SECTION_BLOCKS_UPDATE: i32 = 0x49
+pub const S2C_TELEPORT_ENTITY: i32 = 0x70
+
+// Play C2S packet IDs (1.21.1 / protocol 767)
+pub const C2S_CONFIRM_TELEPORT: i32 = 0x00
+pub const C2S_CHUNK_BATCH_RECEIVED: i32 = 0x08
+pub const C2S_PLAY_KEEP_ALIVE: i32 = 0x18
+pub const C2S_MOVE_PLAYER_POS_ROT: i32 = 0x1b
 
 @derive(Copy, Eq, Show)
 pub enum NetError {
@@ -23,10 +48,11 @@ pub enum NetError {
 }
 
 @derive(Copy, Eq, Show)
-priv enum ClientPhase {
+pub enum ClientPhase {
     Login
     Config
     Play
+    Disconnected
 }
 
 pub struct McDecodedFrame {
@@ -69,6 +95,44 @@ pub struct JoinedWorld {
     pub sections: Map<SectionKey, Chunk>
 }
 
+/// Persistent non-blocking MC 1.21.1 TCP session driving continuous streaming chunks,
+/// live block mutations, multiplayer avatar updates, and 20 Hz player movement uploads.
+pub linear struct McClientConn {
+    pub fd: std.os.Fd
+    pub poller: std.sys.Poller
+    pub host: str
+    pub port: u16
+    pub username: str
+    pub phase: ClientPhase
+    pub threshold: i32
+    pub want_write: bool
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub events: Vec<std.sys.PollEvent>
+    pub entity_id: i32
+    pub registries_received: u64
+    pub chunks_received: u64
+    pub sections_decoded: u64
+    pub non_empty_sections: u64
+    pub solid_blocks: u64
+    pub batch_finished_count: u64
+    pub player_x: f64
+    pub player_y: f64
+    pub player_z: f64
+    pub player_yaw: f32
+    pub player_pitch: f32
+    pub teleport_id: i32
+    pub keepalive_id: i64
+    pub got_pos: bool
+    pub got_keepalive: bool
+    pub pos_synced_from_server: bool
+    pub packets_in: u64
+    pub packets_out: u64
+    pub connect_ns: u64
+    pub started_ns: u64
+    pub last_error: Option<NetError>
+}
+
 /// Encodes a signed 32-bit integer as Minecraft LEB128 VarInt (1..5 bytes).
 pub fn mc_write_varint(mut out: std.bytes.Bytes, value: i32) {
     let v: u32 = value.to_u32()
@@ -100,6 +164,27 @@ pub fn mc_read_varint(buf: [u8], pos: u64) -> (i32, u64) fails { NetError } {
             return (acc.to_i32(), idx + 1u64)
         }
         shift = shift + 7u32
+        i = i + 1u64
+    }
+    fail .VarIntTooLong
+}
+
+/// Decodes a Minecraft LEB128 VarLong starting at `pos`, returning `(value, next_pos)`.
+pub fn mc_read_varlong(buf: [u8], pos: u64) -> (u64, u64) fails { NetError } {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let idx = pos + i
+        if idx >= buf.len() {
+            fail .Truncated
+        }
+        let b = buf[idx]
+        acc = acc | (((b & 0x7fu8).to_u64()) << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (acc, idx + 1u64)
+        }
+        shift = shift + 7u64
         i = i + 1u64
     }
     fail .VarIntTooLong
@@ -217,6 +302,57 @@ pub fn mc_read_string(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
         std.Malformed { .. } => fail .InvalidData,
     }
     (s, next + ulen)
+}
+
+/// Unpacks a 1.21.1 64-bit packed block position with exact 26-bit/12-bit sign extension.
+pub fn mc_unpack_block_pos_1211(packed: u64) -> (i32, i32, i32) {
+    let raw_x: u64 = (packed >> 38u64) & 0x3ff_ffffu64
+    let raw_z: u64 = (packed >> 12u64) & 0x3ff_ffffu64
+    let raw_y: u64 = packed & 0xfffu64
+    let sx: i64 = if (raw_x & 0x200_0000u64) != 0u64 {
+        raw_x.to_i64() - 0x400_0000i64
+    } else {
+        raw_x.to_i64()
+    }
+    let sz: i64 = if (raw_z & 0x200_0000u64) != 0u64 {
+        raw_z.to_i64() - 0x400_0000i64
+    } else {
+        raw_z.to_i64()
+    }
+    let sy: i64 = if (raw_y & 0x800u64) != 0u64 {
+        raw_y.to_i64() - 0x1000i64
+    } else {
+        raw_y.to_i64()
+    }
+    (sx.to_i32(), sy.to_i32(), sz.to_i32())
+}
+
+/// Unpacks a 1.21.1 `SectionBlocksUpdate` (`0x49`) 64-bit packed section coordinate `(sx, sy, sz)`.
+pub fn mc_unpack_section_pos_1211(packed: u64) -> (i32, i32, i32) {
+    let raw_x: u64 = (packed >> 42u64) & 0x3f_ffffu64
+    let raw_z: u64 = (packed >> 20u64) & 0x3f_ffffu64
+    let raw_y: u64 = packed & 0xf_ffffu64
+    let sx: i64 = if (raw_x & 0x20_0000u64) != 0u64 {
+        raw_x.to_i64() - 0x40_0000i64
+    } else {
+        raw_x.to_i64()
+    }
+    let sz: i64 = if (raw_z & 0x20_0000u64) != 0u64 {
+        raw_z.to_i64() - 0x40_0000i64
+    } else {
+        raw_z.to_i64()
+    }
+    let sy: i64 = if (raw_y & 0x8_0000u64) != 0u64 {
+        raw_y.to_i64() - 0x10_0000i64
+    } else {
+        raw_y.to_i64()
+    }
+    (sx.to_i32(), sy.to_i32(), sz.to_i32())
+}
+
+/// Converts a quantized Minecraft protocol byte angle (`1/256` turn) to degrees.
+pub fn mc_unquantize_angle(q: u8) -> f32 {
+    q.to_f32() * (360.0f32 / 256.0f32)
 }
 
 /// Encodes one Minecraft 1.21.1 packet frame into `out`.
@@ -451,7 +587,6 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
     let chunk = Chunk.new_empty()
 
     if bpe == 0u8 {
-        // Single-value palette: all 4096 blocks share one state ID.
         let (state_id, p2) = mc_read_varint(buf, p1)?
         let (data_len, p3) = mc_read_varint(buf, p2)?
         if data_len < 0 { fail .InvalidLength }
@@ -468,7 +603,6 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
     }
 
     if bpe <= 8u8 {
-        // Indirect palette: VarInt palette table + non-spanning packed u64 words.
         let (pal_len, p2) = mc_read_varint(buf, p1)?
         if pal_len <= 0 || pal_len > 256 {
             fail .InvalidLength
@@ -512,7 +646,6 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
         return (chunk, solid, end)
     }
 
-    // Direct (global) palette (e.g. bpe = 15 in 1.21.1): no palette table, raw state IDs packed in u64 words.
     if bpe > 32u8 {
         fail .InvalidData
     }
@@ -592,13 +725,158 @@ pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk
     }
 }
 
+/// Applies a `BlockUpdate` (`0x09`) payload directly to `world`.
+pub fn apply_block_update_packet(payload: [u8], mut world: VoxelWorld) -> bool fails { NetError } {
+    let (packed, p1) = mc_read_u64_be(payload, 0u64)?
+    let (state_id, _p2) = mc_read_varint(payload, p1)?
+    let (wx, wy, wz) = mc_unpack_block_pos_1211(packed)
+    let blk = map_vanilla_1211_state(state_id)
+    let changed = world.set_block(wx, wy, wz, blk)
+    world.total_block_updates += 1u64
+    changed
+}
+
+/// Applies a `SectionBlocksUpdate` (`0x49`) payload directly to `world`, returning how many blocks changed.
+pub fn apply_section_blocks_update_packet(payload: [u8], mut world: VoxelWorld) -> u64 fails { NetError } {
+    let (sec_packed, p1) = mc_read_u64_be(payload, 0u64)?
+    let (sx, sy, sz) = mc_unpack_section_pos_1211(sec_packed)
+    let (count_i32, cur) = mc_read_varint(payload, p1)?
+    if count_i32 < 0 || count_i32 > 4096 {
+        fail .InvalidLength
+    }
+    let changed_count: u64 = 0u64
+    let base_x = sx * 16
+    let base_y = sy * 16
+    let base_z = sz * 16
+    for _ in 0u64..count_i32.to_u64() {
+        let (entry, np) = mc_read_varlong(payload, cur)?
+        cur = np
+        let state_id = (entry >> 12u64).to_i32()
+        let lx = ((entry >> 8u64) & 0xfu64).to_i32()
+        let lz = ((entry >> 4u64) & 0xfu64).to_i32()
+        let ly = (entry & 0xfu64).to_i32()
+        let blk = map_vanilla_1211_state(state_id)
+        if world.set_block(base_x + lx, base_y + ly, base_z + lz, blk) {
+            changed_count += 1u64
+        }
+    }
+    world.total_section_updates += 1u64
+    changed_count
+}
+
+/// Applies entity spawn/move/teleport/rotate/remove Play S2C packets to `world`.
+pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, mut world: VoxelWorld) -> bool fails { NetError } {
+    if packet_id == S2C_ADD_ENTITY {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let p2 = p1 + 16u64 // skip 16-byte UUID
+        if p2 > payload.len() { fail .Truncated }
+        let (etype, p3) = mc_read_varint(payload, p2)?
+        let (ex, p4) = mc_read_f64_be(payload, p3)?
+        let (ey, p5) = mc_read_f64_be(payload, p4)?
+        let (ez, p6) = mc_read_f64_be(payload, p5)?
+        let (qpitch, p7) = mc_read_u8(payload, p6)?
+        let (qyaw, p8) = mc_read_u8(payload, p7)?
+        let (qhead, _p9) = mc_read_u8(payload, p8)?
+        if eid != self_entity_id {
+            world.upsert_entity(RemoteEntity {
+                entity_id: eid,
+                entity_type: etype,
+                x: ex,
+                y: ey,
+                z: ez,
+                yaw_deg: mc_unquantize_angle(qyaw),
+                pitch_deg: mc_unquantize_angle(qpitch),
+                head_yaw_deg: mc_unquantize_angle(qhead),
+            })
+        }
+        return true
+    }
+    if packet_id == S2C_MOVE_ENTITY_POS {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let (dx, p2) = mc_read_i16_be(payload, p1)?
+        let (dy, p3) = mc_read_i16_be(payload, p2)?
+        let (dz, _p4) = mc_read_i16_be(payload, p3)?
+        if eid != self_entity_id {
+            world.move_entity_delta(
+                eid,
+                dx.to_f64() / 4096.0,
+                dy.to_f64() / 4096.0,
+                dz.to_f64() / 4096.0,
+                false,
+                0.0f32,
+                0.0f32,
+            )
+        }
+        return true
+    }
+    if packet_id == S2C_MOVE_ENTITY_POS_ROT {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let (dx, p2) = mc_read_i16_be(payload, p1)?
+        let (dy, p3) = mc_read_i16_be(payload, p2)?
+        let (dz, p4) = mc_read_i16_be(payload, p3)?
+        let (qyaw, p5) = mc_read_u8(payload, p4)?
+        let (qpitch, _p6) = mc_read_u8(payload, p5)?
+        if eid != self_entity_id {
+            world.move_entity_delta(
+                eid,
+                dx.to_f64() / 4096.0,
+                dy.to_f64() / 4096.0,
+                dz.to_f64() / 4096.0,
+                true,
+                mc_unquantize_angle(qyaw),
+                mc_unquantize_angle(qpitch),
+            )
+        }
+        return true
+    }
+    if packet_id == S2C_MOVE_ENTITY_ROT {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let (qyaw, p2) = mc_read_u8(payload, p1)?
+        let (qpitch, _p3) = mc_read_u8(payload, p2)?
+        if eid != self_entity_id {
+            world.rotate_entity(eid, mc_unquantize_angle(qyaw), mc_unquantize_angle(qpitch))
+        }
+        return true
+    }
+    if packet_id == S2C_TELEPORT_ENTITY {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let (ex, p2) = mc_read_f64_be(payload, p1)?
+        let (ey, p3) = mc_read_f64_be(payload, p2)?
+        let (ez, p4) = mc_read_f64_be(payload, p3)?
+        let (qyaw, p5) = mc_read_u8(payload, p4)?
+        let (qpitch, _p6) = mc_read_u8(payload, p5)?
+        if eid != self_entity_id {
+            world.teleport_entity(eid, ex, ey, ez, mc_unquantize_angle(qyaw), mc_unquantize_angle(qpitch))
+        }
+        return true
+    }
+    if packet_id == S2C_ROTATE_HEAD {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let (qhead, _p2) = mc_read_u8(payload, p1)?
+        if eid != self_entity_id {
+            world.rotate_entity_head(eid, mc_unquantize_angle(qhead))
+        }
+        return true
+    }
+    if packet_id == S2C_REMOVE_ENTITIES {
+        let (cnt, cur) = mc_read_varint(payload, 0u64)?
+        if cnt < 0 || cnt > 4096 { fail .InvalidLength }
+        for _ in 0u64..cnt.to_u64() {
+            let (eid, np) = mc_read_varint(payload, cur)?
+            cur = np
+            world.remove_entity(eid)
+        }
+        return true
+    }
+    false
+}
+
 priv fn queue_packet(mut tx: std.bytes.Bytes, packet_id: i32, payload: [u8], threshold: i32, mut packets_out: u64) {
     encode_mc_frame(mut tx, packet_id, payload, threshold)
     packets_out += 1u64
 }
 
 priv fn make_offline_uuid(username: str) -> Vec<u8> {
-    // Deterministic 16-byte v3-style offline UUID derived from username bytes.
     let raw: [u8] = username
     let out: Vec<u8> = Vec.with_capacity(16u64)
     for i in 0u64..16u64 {
@@ -636,17 +914,11 @@ priv fn flush_tx_nonblocking(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool nee
     true
 }
 
-/// Connects LIVE over TCP to a Minecraft 1.21.1 server (`mc-hyper/blood-mc-proto` or Vanilla 1.21.1),
-/// completes Handshake -> Offline Login + SetCompression -> Configuration -> Play Join,
-/// receives and decodes `ChunkData` (`0x27`), echoes `ConfirmTeleportation`, `ChunkBatchReceived`,
-/// `PlayKeepAlive`, and `MovePlayerPosRot`, and returns the decoded world sections + player spawn state.
-pub fn join_mc_server(
-    host: str,
-    port: u16,
-    username: str,
-    min_chunks: u64,
-    timeout_ms: u64,
-) -> JoinedWorld needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+/// Opens a persistent non-blocking MC 1.21.1 TCP connection and queues Handshake + LoginStart.
+pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
     let t0 = std.sys.Clock.now()
     let ip = try {
         std.sys.Ipv4Addr.parse(host)?
@@ -684,8 +956,6 @@ pub fn join_mc_server(
 
     let tok = std.sys.Token { raw: 1u64 }
     let rw_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
-    let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
-
     let reg_ok = try {
         std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), tok, rw_interest)?
         true
@@ -698,321 +968,421 @@ pub fn join_mc_server(
         fail .IoFailed
     }
 
-    let rx = std.bytes.Bytes.with_capacity(65_536u64)
+    let rx = std.bytes.Bytes.with_capacity(131_072u64)
     let tx = std.bytes.Bytes.with_capacity(4_096u64)
-    let threshold: i32 = -1
-    let phase = ClientPhase.Login
-    let packets_in: u64 = 0u64
     let packets_out: u64 = 0u64
 
-    // 1. Queue Handshake (0x00, protocol 767, next_state = 2 Login)
+    // 1. Handshake (0x00, protocol 767, next_state = 2 Login)
     let hs = std.bytes.Bytes.with_capacity(64u64)
     mc_write_varint(mut hs, MC_PROTOCOL_1_21_1)
     mc_write_string(mut hs, host)
     hs.push_u16_be(port)
     mc_write_varint(mut hs, 2)
-    queue_packet(mut tx, 0x00, hs.view_of(), threshold, mut packets_out)
+    queue_packet(mut tx, 0x00, hs.view_of(), -1, mut packets_out)
 
-    // 2. Queue LoginStart (0x00, username + 16-byte offline UUID)
+    // 2. LoginStart (0x00, username + 16-byte offline UUID)
     let ls = std.bytes.Bytes.with_capacity(64u64)
     mc_write_string(mut ls, username)
     let uuid = make_offline_uuid(username)
     ls.push_bytes(uuid.view_of())
-    queue_packet(mut tx, 0x00, ls.view_of(), threshold, mut packets_out)
+    queue_packet(mut tx, 0x00, ls.view_of(), -1, mut packets_out)
 
-    let want_write = true
-    let entity_id: i32 = 0
-    let registries_received: u64 = 0u64
-    let chunks_received: u64 = 0u64
-    let sections_decoded: u64 = 0u64
-    let non_empty_sections: u64 = 0u64
-    let solid_blocks: u64 = 0u64
-    let player_x: f64 = 0.5
-    let player_y: f64 = 64.0
-    let player_z: f64 = 0.5
-    let player_yaw: f32 = 0.0f32
-    let player_pitch: f32 = 0.0f32
-    let teleport_id: i32 = 0
-    let keepalive_id: i64 = 0i64
-    let got_pos = false
-    let got_keepalive = false
-    let sections: Map<SectionKey, Chunk> = Map.new()
+    McClientConn {
+        fd,
+        poller,
+        host: host.clone(),
+        port,
+        username: username.clone(),
+        phase: ClientPhase.Login,
+        threshold: -1,
+        want_write: true,
+        rx,
+        tx,
+        events: Vec.with_capacity(16u64),
+        entity_id: 0,
+        registries_received: 0u64,
+        chunks_received: 0u64,
+        sections_decoded: 0u64,
+        non_empty_sections: 0u64,
+        solid_blocks: 0u64,
+        batch_finished_count: 0u64,
+        player_x: 0.5,
+        player_y: 65.0,
+        player_z: 0.5,
+        player_yaw: 0.0f32,
+        player_pitch: 0.0f32,
+        teleport_id: 0,
+        keepalive_id: 0i64,
+        got_pos: false,
+        got_keepalive: false,
+        pos_synced_from_server: false,
+        packets_in: 0u64,
+        packets_out,
+        connect_ns: t_conn - t0,
+        started_ns: t0,
+        last_error: .None,
+    }
+}
 
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
-    let deadline_ns = t0 + timeout_ms * 1_000_000u64
-    let err_out: Option<NetError> = .None
+/// Queues and flushes a Play C2S `MovePlayerPosRot` (`0x1B`) packet when in Play phase.
+pub fn McClientConn.send_player_pos_rot(
+    mut conn: McClientConn,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    on_ground: bool,
+) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play {
+        return false
+    }
+    let mv = std.bytes.Bytes.with_capacity(33u64)
+    mc_write_f64_be(mut mv, x)
+    mc_write_f64_be(mut mv, y)
+    mc_write_f64_be(mut mv, z)
+    mc_write_f32_be(mut mv, yaw_deg)
+    mc_write_f32_be(mut mv, pitch_deg)
+    mc_write_bool(mut mv, on_ground)
+    queue_packet(mut conn.tx, C2S_MOVE_PLAYER_POS_ROT, mv.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
 
-    while err_out.is_none() {
-        // Flush any queued outbound packets immediately.
-        if tx.len() > 0u64 {
-            if !flush_tx_nonblocking(fd, mut tx) {
-                err_out = .Some(.IoFailed)
-                break
-            }
-        }
+/// Pumps one non-blocking network poll cycle (waiting up to `wait_ns`), decoding all incoming
+/// packets directly into `world`. Returns `false` if the connection closed or errored.
+pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wait_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+{
+    if conn.phase == ClientPhase.Disconnected || conn.last_error.is_some() {
+        return false
+    }
 
-        // Done once we have received target chunks + SynchronizePlayerPosition + PlayKeepAlive and flushed all acks.
-        if phase == ClientPhase.Play
-            && chunks_received >= min_chunks
-            && got_pos
-            && got_keepalive
-            && tx.len() == 0u64
-        {
-            break
-        }
-
-        let need_write = tx.len() > 0u64
-        if need_write != want_write {
-            let next_i = if need_write { rw_interest } else { r_interest }
-            let _mod_ok = try {
-                std.sys.Poll.modify_fd(mut poller, std.os.Fd.borrow(fd), tok, next_i)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            want_write = need_write
-        }
-
-        let now = std.sys.Clock.now()
-        if now >= deadline_ns {
-            err_out = .Some(.Timeout)
-            break
-        }
-        let rem_ns = deadline_ns - now
-        let wait_ns = if rem_ns > 50_000_000u64 { 50_000_000u64 } else { rem_ns }
-
-        let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
-        } catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        if n_ev == 0u64 {
-            continue
-        }
-
-        let ev = events[0u64]
-        if ev.error {
-            err_out = .Some(.IoFailed)
-            break
-        }
-        if ev.writable && tx.len() > 0u64 {
-            if !flush_tx_nonblocking(fd, mut tx) {
-                err_out = .Some(.IoFailed)
-                break
-            }
-        }
-        if ev.readable || ev.hangup {
-            let eof = false
-            loop {
-                let r: i32 = try {
-                    let n = std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?
-                    if n == 0u64 { 2 } else { 1 }
-                } catch {
-                    std.sys.IoError { kind, .. } => {
-                        if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
-                    },
-                }
-                if r == 0 { break }
-                if r == 2 {
-                    eof = true
-                    break
-                }
-            }
-
-            // Decode every complete packet frame in `rx`.
-            while rx.len() > 0u64 && err_out.is_none() {
-                let dec_res = try try_decode_mc_frame(rx.view_of(), threshold)
-                let frame_opt = match dec_res {
-                    .Ok(v) => v,
-                    .Err(e) => {
-                        err_out = .Some(e)
-                        break
-                    },
-                }
-                let .Some(frame) = frame_opt else {
-                    break
-                }
-                rx.consume(frame.consumed)
-                packets_in += 1u64
-                let raw = frame.payload.view_of()
-
-                if phase == ClientPhase.Login {
-                    if frame.packet_id == 0x03 {
-                        // SetCompression
-                        let .Ok((new_th, _np)) = try mc_read_varint(raw, 0u64) else {
-                            err_out = .Some(.ProtocolError)
-                            break
-                        }
-                        threshold = new_th
-                    } else if frame.packet_id == 0x02 {
-                        // LoginSuccess -> reply LoginAcknowledged (0x03) and enter Configuration
-                        let empty: [u8] = []
-                        queue_packet(mut tx, 0x03, empty, threshold, mut packets_out)
-                        phase = ClientPhase.Config
-                    } else if frame.packet_id == 0x00 {
-                        err_out = .Some(.UnexpectedDisconnect)
-                        break
-                    }
-                } else if phase == ClientPhase.Config {
-                    if frame.packet_id == 0x0e {
-                        // SelectKnownPacks S2C -> reply SelectKnownPacks C2S (0x07, 0 packs)
-                        let skp = std.bytes.Bytes.with_capacity(4u64)
-                        mc_write_varint(mut skp, 0)
-                        queue_packet(mut tx, 0x07, skp.view_of(), threshold, mut packets_out)
-                    } else if frame.packet_id == 0x07 {
-                        // RegistryData
-                        registries_received += 1u64
-                    } else if frame.packet_id == 0x04 {
-                        // Config KeepAlive -> echo 0x04
-                        queue_packet(mut tx, 0x04, raw, threshold, mut packets_out)
-                    } else if frame.packet_id == 0x03 {
-                        // FinishConfiguration -> reply AcknowledgeFinishConfiguration (0x03) and enter Play
-                        let empty: [u8] = []
-                        queue_packet(mut tx, 0x03, empty, threshold, mut packets_out)
-                        phase = ClientPhase.Play
-                    } else if frame.packet_id == 0x02 {
-                        err_out = .Some(.UnexpectedDisconnect)
-                        break
-                    }
-                } else {
-                    // Play phase
-                    if frame.packet_id == 0x2b {
-                        // VanillaPlayLoginS2C
-                        if raw.len() >= 4u64 {
-                            let .Ok((eid, _np)) = try mc_read_i32_be(raw, 0u64) else {
-                                err_out = .Some(.ProtocolError)
-                                break
-                            }
-                            entity_id = eid
-                        }
-                    } else if frame.packet_id == 0x27 {
-                        // ChunkData -> decode 24-section paletted containers into `sections`
-                        let dec_c = try decode_chunk_data_1211(raw, OVERWORLD_MIN_SECTION_Y)
-                        let .Ok(dc) = dec_c else {
-                            err_out = .Some(.InvalidData)
-                            break
-                        }
-                        chunks_received += 1u64
-                        sections_decoded += dc.sections_decoded
-                        non_empty_sections += dc.non_empty_sections
-                        solid_blocks += dc.solid_blocks
-                        let cx = dc.cx
-                        let cz = dc.cz
-                        while dc.sections.len() > 0u64 {
-                            let .Ok((sy, sec_chunk)) = try dc.sections.pop() else {
-                                break
-                            }
-                            let key = SectionKey { cx, sy, cz }
-                            sections.insert(key, move sec_chunk)
-                        }
-                    } else if frame.packet_id == 0x0c {
-                        // ChunkBatchFinished -> reply ChunkBatchReceived (0x08)
-                        let cbr = std.bytes.Bytes.with_capacity(4u64)
-                        mc_write_f32_be(mut cbr, 20.0f32)
-                        queue_packet(mut tx, 0x08, cbr.view_of(), threshold, mut packets_out)
-                    } else if frame.packet_id == 0x40 {
-                        // SynchronizePlayerPosition -> parse pose, send ConfirmTeleportation (0x00) + MovePlayerPosRot (0x1B)
-                        let pose_res = try {
-                            let (px, p1) = mc_read_f64_be(raw, 0u64)?
-                            let (py, p2) = mc_read_f64_be(raw, p1)?
-                            let (pz, p3) = mc_read_f64_be(raw, p2)?
-                            let (pyaw, p4) = mc_read_f32_be(raw, p3)?
-                            let (ppitch, p5) = mc_read_f32_be(raw, p4)?
-                            let (_flags, p6) = mc_read_u8(raw, p5)?
-                            let (tid, _p7) = mc_read_varint(raw, p6)?
-                            (px, py, pz, pyaw, ppitch, tid)
-                        }
-                        let .Ok((px, py, pz, pyaw, ppitch, tid)) = pose_res else {
-                            err_out = .Some(.ProtocolError)
-                            break
-                        }
-                        player_x = px
-                        player_y = py
-                        player_z = pz
-                        player_yaw = pyaw
-                        player_pitch = ppitch
-                        teleport_id = tid
-                        got_pos = true
-
-                        // ConfirmTeleportation (0x00)
-                        let ct = std.bytes.Bytes.with_capacity(8u64)
-                        mc_write_varint(mut ct, tid)
-                        queue_packet(mut tx, 0x00, ct.view_of(), threshold, mut packets_out)
-
-                        // MovePlayerPosRot (0x1B): x, y, z, yaw, pitch, on_ground=true
-                        let mv = std.bytes.Bytes.with_capacity(33u64)
-                        mc_write_f64_be(mut mv, px)
-                        mc_write_f64_be(mut mv, py)
-                        mc_write_f64_be(mut mv, pz)
-                        mc_write_f32_be(mut mv, pyaw)
-                        mc_write_f32_be(mut mv, ppitch)
-                        mc_write_bool(mut mv, true)
-                        queue_packet(mut tx, 0x1b, mv.view_of(), threshold, mut packets_out)
-                    } else if frame.packet_id == 0x26 {
-                        // PlayKeepAlive S2C -> echo PlayKeepAlive C2S (0x18)
-                        let .Ok((ka, _np)) = try mc_read_i64_be(raw, 0u64) else {
-                            err_out = .Some(.ProtocolError)
-                            break
-                        }
-                        keepalive_id = ka
-                        got_keepalive = true
-                        let ka_out = std.bytes.Bytes.with_capacity(8u64)
-                        mc_write_i64_be(mut ka_out, ka)
-                        queue_packet(mut tx, 0x18, ka_out.view_of(), threshold, mut packets_out)
-                    } else if frame.packet_id == 0x1d {
-                        // Play Disconnect
-                        err_out = .Some(.UnexpectedDisconnect)
-                        break
-                    }
-                }
-            }
-
-            if eof && err_out.is_none() {
-                if !(phase == ClientPhase.Play && chunks_received >= min_chunks && got_pos && got_keepalive) {
-                    err_out = .Some(.UnexpectedDisconnect)
-                }
-                break
-            }
+    if conn.tx.len() > 0u64 {
+        if !flush_tx_nonblocking(conn.fd, mut conn.tx) {
+            conn.last_error = .Some(.IoFailed)
+            conn.phase = ClientPhase.Disconnected
+            return false
         }
     }
 
-    let t_done = std.sys.Clock.now()
+    let tok = std.sys.Token { raw: 1u64 }
+    let need_write = conn.tx.len() > 0u64
+    if need_write != conn.want_write {
+        let next_i = if need_write {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+        } else {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable)
+        }
+        let _mod_ok = try {
+            std.sys.Poll.modify_fd(mut conn.poller, std.os.Fd.borrow(conn.fd), tok, next_i)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        conn.want_write = need_write
+    }
 
-    // Clean teardown of poller and socket on all paths.
+    let n_ev = try {
+        std.sys.Poll.wait(mut conn.poller, mut conn.events, .Some(wait_ns))?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if n_ev == 0u64 {
+        return true
+    }
+
+    let ev = conn.events[0u64]
+    if ev.error {
+        conn.last_error = .Some(.IoFailed)
+        conn.phase = ClientPhase.Disconnected
+        return false
+    }
+    if ev.writable && conn.tx.len() > 0u64 {
+        if !flush_tx_nonblocking(conn.fd, mut conn.tx) {
+            conn.last_error = .Some(.IoFailed)
+            conn.phase = ClientPhase.Disconnected
+            return false
+        }
+    }
+    if ev.readable || ev.hangup {
+        let eof = false
+        loop {
+            let r: i32 = try {
+                let n = std.sys.Net.recv_upto(conn.fd, mut conn.rx, 65_536u64)?
+                if n == 0u64 { 2 } else { 1 }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
+                },
+            }
+            if r == 0 { break }
+            if r == 2 {
+                eof = true
+                break
+            }
+        }
+
+        while conn.rx.len() > 0u64 && conn.last_error.is_none() {
+            let dec_res = try try_decode_mc_frame(conn.rx.view_of(), conn.threshold)
+            let frame_opt = match dec_res {
+                .Ok(v) => v,
+                .Err(e) => {
+                    conn.last_error = .Some(e)
+                    break
+                },
+            }
+            let .Some(frame) = frame_opt else {
+                break
+            }
+            conn.rx.consume(frame.consumed)
+            conn.packets_in += 1u64
+            let raw = frame.payload.view_of()
+
+            if conn.phase == ClientPhase.Login {
+                if frame.packet_id == 0x03 {
+                    let .Ok((new_th, _np)) = try mc_read_varint(raw, 0u64) else {
+                        conn.last_error = .Some(.ProtocolError)
+                        break
+                    }
+                    conn.threshold = new_th
+                } else if frame.packet_id == 0x02 {
+                    let empty: [u8] = []
+                    queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
+                    conn.phase = ClientPhase.Config
+                } else if frame.packet_id == 0x00 {
+                    conn.last_error = .Some(.UnexpectedDisconnect)
+                    break
+                }
+            } else if conn.phase == ClientPhase.Config {
+                if frame.packet_id == 0x0e {
+                    let skp = std.bytes.Bytes.with_capacity(4u64)
+                    mc_write_varint(mut skp, 0)
+                    queue_packet(mut conn.tx, 0x07, skp.view_of(), conn.threshold, mut conn.packets_out)
+                } else if frame.packet_id == 0x07 {
+                    conn.registries_received += 1u64
+                } else if frame.packet_id == 0x04 {
+                    queue_packet(mut conn.tx, 0x04, raw, conn.threshold, mut conn.packets_out)
+                } else if frame.packet_id == 0x03 {
+                    let empty: [u8] = []
+                    queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
+                    conn.phase = ClientPhase.Play
+                } else if frame.packet_id == 0x02 {
+                    conn.last_error = .Some(.UnexpectedDisconnect)
+                    break
+                }
+            } else if conn.phase == ClientPhase.Play {
+                if frame.packet_id == S2C_PLAY_LOGIN {
+                    if raw.len() >= 4u64 {
+                        let .Ok((eid, _np)) = try mc_read_i32_be(raw, 0u64) else {
+                            conn.last_error = .Some(.ProtocolError)
+                            break
+                        }
+                        conn.entity_id = eid
+                    }
+                } else if frame.packet_id == S2C_CHUNK_DATA {
+                    let dec_c = try decode_chunk_data_1211(raw, OVERWORLD_MIN_SECTION_Y)
+                    let .Ok(dc) = dec_c else {
+                        conn.last_error = .Some(.InvalidData)
+                        break
+                    }
+                    conn.chunks_received += 1u64
+                    conn.sections_decoded += dc.sections_decoded
+                    conn.non_empty_sections += dc.non_empty_sections
+                    conn.solid_blocks += dc.solid_blocks
+                    world.apply_chunk_data(move dc)
+                } else if frame.packet_id == S2C_CHUNK_BATCH_FINISHED {
+                    conn.batch_finished_count += 1u64
+                    let cbr = std.bytes.Bytes.with_capacity(4u64)
+                    mc_write_f32_be(mut cbr, 20.0f32)
+                    queue_packet(mut conn.tx, C2S_CHUNK_BATCH_RECEIVED, cbr.view_of(), conn.threshold, mut conn.packets_out)
+                } else if frame.packet_id == S2C_SYNC_PLAYER_POS {
+                    let pose_res = try {
+                        let (px, p1) = mc_read_f64_be(raw, 0u64)?
+                        let (py, p2) = mc_read_f64_be(raw, p1)?
+                        let (pz, p3) = mc_read_f64_be(raw, p2)?
+                        let (pyaw, p4) = mc_read_f32_be(raw, p3)?
+                        let (ppitch, p5) = mc_read_f32_be(raw, p4)?
+                        let (_flags, p6) = mc_read_u8(raw, p5)?
+                        let (tid, _p7) = mc_read_varint(raw, p6)?
+                        (px, py, pz, pyaw, ppitch, tid)
+                    }
+                    let .Ok((px, py, pz, pyaw, ppitch, tid)) = pose_res else {
+                        conn.last_error = .Some(.ProtocolError)
+                        break
+                    }
+                    conn.player_x = px
+                    conn.player_y = py
+                    conn.player_z = pz
+                    conn.player_yaw = pyaw
+                    conn.player_pitch = ppitch
+                    conn.teleport_id = tid
+                    conn.got_pos = true
+                    conn.pos_synced_from_server = true
+
+                    let ct = std.bytes.Bytes.with_capacity(8u64)
+                    mc_write_varint(mut ct, tid)
+                    queue_packet(mut conn.tx, C2S_CONFIRM_TELEPORT, ct.view_of(), conn.threshold, mut conn.packets_out)
+
+                    let mv = std.bytes.Bytes.with_capacity(33u64)
+                    mc_write_f64_be(mut mv, px)
+                    mc_write_f64_be(mut mv, py)
+                    mc_write_f64_be(mut mv, pz)
+                    mc_write_f32_be(mut mv, pyaw)
+                    mc_write_f32_be(mut mv, ppitch)
+                    mc_write_bool(mut mv, true)
+                    queue_packet(mut conn.tx, C2S_MOVE_PLAYER_POS_ROT, mv.view_of(), conn.threshold, mut conn.packets_out)
+                } else if frame.packet_id == S2C_PLAY_KEEP_ALIVE {
+                    let .Ok((ka, _np)) = try mc_read_i64_be(raw, 0u64) else {
+                        conn.last_error = .Some(.ProtocolError)
+                        break
+                    }
+                    conn.keepalive_id = ka
+                    conn.got_keepalive = true
+                    let ka_out = std.bytes.Bytes.with_capacity(8u64)
+                    mc_write_i64_be(mut ka_out, ka)
+                    queue_packet(mut conn.tx, C2S_PLAY_KEEP_ALIVE, ka_out.view_of(), conn.threshold, mut conn.packets_out)
+                } else if frame.packet_id == S2C_BLOCK_UPDATE {
+                    if (try apply_block_update_packet(raw, mut world)) is .Err(e) {
+                        conn.last_error = .Some(e)
+                        break
+                    }
+                } else if frame.packet_id == S2C_SECTION_BLOCKS_UPDATE {
+                    if (try apply_section_blocks_update_packet(raw, mut world)) is .Err(e) {
+                        conn.last_error = .Some(e)
+                        break
+                    }
+                } else if frame.packet_id == S2C_ADD_ENTITY
+                    || frame.packet_id == S2C_MOVE_ENTITY_POS
+                    || frame.packet_id == S2C_MOVE_ENTITY_POS_ROT
+                    || frame.packet_id == S2C_MOVE_ENTITY_ROT
+                    || frame.packet_id == S2C_TELEPORT_ENTITY
+                    || frame.packet_id == S2C_ROTATE_HEAD
+                    || frame.packet_id == S2C_REMOVE_ENTITIES
+                {
+                    if (try apply_entity_packet(frame.packet_id, raw, conn.entity_id, mut world)) is .Err(e) {
+                        conn.last_error = .Some(e)
+                        break
+                    }
+                } else if frame.packet_id == S2C_DISCONNECT_PLAY {
+                    conn.last_error = .Some(.UnexpectedDisconnect)
+                    break
+                }
+            }
+        }
+
+        if conn.tx.len() > 0u64 && conn.last_error.is_none() {
+            let _ = flush_tx_nonblocking(conn.fd, mut conn.tx)
+        }
+
+        if eof {
+            conn.phase = ClientPhase.Disconnected
+            return false
+        }
+    }
+
+    if conn.last_error.is_some() {
+        conn.phase = ClientPhase.Disconnected
+        return false
+    }
+    true
+}
+
+/// Cleanly tears down the poller and TCP socket of `McClientConn`.
+pub fn McClientConn.close(move conn: McClientConn) needs { std.sys.Net, std.sys.Poll } {
+    let McClientConn { fd, poller, .. } = move conn
     let _dereg = try { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd))?; true } catch { std.sys.IoError { .. } => false }
     let _pclose = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     let _sw = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
     std.sys.Net.close_quiet(move fd)
+}
 
-    let .None = err_out else {
-        if err_out is .Some(e) {
-            fail e
+/// Connects LIVE over TCP to a Minecraft 1.21.1 server, streams multi-chunk `ChunkData`,
+/// handles live block/entity updates during the initial settle window, and returns both
+/// the populated `VoxelWorld` and connection summary.
+pub fn join_mc_world_live(
+    host: str,
+    port: u16,
+    username: str,
+    min_chunks: u64,
+    settle_ms: u64,
+    timeout_ms: u64,
+) -> (VoxelWorld, JoinedWorld)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let t0 = std.sys.Clock.now()
+    let conn = McClientConn.connect(host, port, username)?
+    let world = VoxelWorld.new()
+    let deadline_ns = t0 + timeout_ms * 1_000_000u64
+    let ready_since_ns: u64 = 0u64
+    let settle_ns: u64 = settle_ms * 1_000_000u64
+    let err_out: Option<NetError> = .None
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            if !(conn.phase == ClientPhase.Play && conn.chunks_received >= min_chunks && conn.got_pos) {
+                err_out = .Some(.Timeout)
+            }
+            break
         }
-        fail .ProtocolError
+
+        let is_ready = conn.phase == ClientPhase.Play
+            && conn.chunks_received >= min_chunks
+            && conn.got_pos
+            && conn.got_keepalive
+            && conn.tx.len() == 0u64
+
+        if is_ready {
+            if ready_since_ns == 0u64 {
+                ready_since_ns = now
+            }
+            if now - ready_since_ns >= settle_ns {
+                break
+            }
+        }
+
+        let wait_ns = if is_ready { 5_000_000u64 } else { 20_000_000u64 }
+        let alive = conn.poll_step(mut world, wait_ns)
+        if !alive {
+            if conn.last_error is .Some(e) {
+                err_out = .Some(e)
+            } else if !(conn.phase == ClientPhase.Play && conn.chunks_received >= min_chunks && conn.got_pos) {
+                err_out = .Some(.UnexpectedDisconnect)
+            }
+            break
+        }
     }
 
-    JoinedWorld {
-        host: host.clone(),
-        port,
-        username: username.clone(),
-        entity_id,
-        compression_threshold: threshold,
-        registries_received,
-        chunks_received,
-        sections_decoded,
-        non_empty_sections,
-        solid_blocks,
-        player_x,
-        player_y,
-        player_z,
-        player_yaw,
-        player_pitch,
-        teleport_id,
-        keepalive_id,
-        packets_in,
-        packets_out,
-        connect_ns: t_conn - t0,
+    let t_done = std.sys.Clock.now()
+    let summary = JoinedWorld {
+        host: conn.host.clone(),
+        port: conn.port,
+        username: conn.username.clone(),
+        entity_id: conn.entity_id,
+        compression_threshold: conn.threshold,
+        registries_received: conn.registries_received,
+        chunks_received: conn.chunks_received,
+        sections_decoded: conn.sections_decoded,
+        non_empty_sections: conn.non_empty_sections,
+        solid_blocks: conn.solid_blocks,
+        player_x: conn.player_x,
+        player_y: conn.player_y,
+        player_z: conn.player_z,
+        player_yaw: conn.player_yaw,
+        player_pitch: conn.player_pitch,
+        teleport_id: conn.teleport_id,
+        keepalive_id: conn.keepalive_id,
+        packets_in: conn.packets_in,
+        packets_out: conn.packets_out,
+        connect_ns: conn.connect_ns,
         join_ns: t_done - t0,
-        sections,
+        sections: Map.new(),
     }
+    conn.close()
+
+    if err_out is .Some(e) {
+        fail e
+    }
+    (world, summary)
 }

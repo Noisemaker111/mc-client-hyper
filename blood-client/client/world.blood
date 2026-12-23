@@ -1,0 +1,593 @@
+/// Multi-chunk streaming world manager, live block mutation dirty tracking,
+/// parallel per-chunk `PoolTasks` meshing into per-chunk GPU buffer slots,
+/// and 3D articulated voxel avatar builder for remote multiplayer entities.
+namespace voxel_client
+
+pub const AVATAR_GPU_SLOT: u32 = 2040u32
+pub const MAX_CHUNK_GPU_SLOTS: u32 = 2039u32
+pub const ENTITY_TYPE_PLAYER: i32 = 128
+
+/// 2D chunk column coordinate `(chunk_x, chunk_z)`.
+@derive(Copy, Eq, Hash)
+pub struct ChunkColKey {
+    pub cx: i32
+    pub cz: i32
+}
+
+/// Cached GPU mesh metrics for one uploaded chunk column.
+@derive(Copy, Eq)
+pub struct ChunkRenderStats {
+    pub raw_exposed_faces: u64
+    pub greedy_quads: u64
+    pub vertices: u64
+    pub indices: u64
+}
+
+/// Tracked remote entity (player or mob) synchronized via MC 1.21.1 Play packets.
+@derive(Copy, Eq)
+pub struct RemoteEntity {
+    pub entity_id: i32
+    pub entity_type: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw_deg: f32
+    pub pitch_deg: f32
+    pub head_yaw_deg: f32
+}
+
+/// Euclidean floor division by 16 for signed world block coordinates.
+pub fn floor_div_16(v: i32) -> i32 {
+    if v >= 0 { v / 16 } else { (v - 15) / 16 }
+}
+
+/// Euclidean modulo 16 (`0..15`) for signed world block coordinates.
+pub fn floor_mod_16(v: i32) -> i64 {
+    (v - floor_div_16(v) * 16).to_i64()
+}
+
+/// Multi-chunk streaming world state with per-chunk dirty meshing and GPU slot caching.
+pub struct VoxelWorld {
+    pub sections: Map<SectionKey, Chunk>
+    pub column_ys: Map<ChunkColKey, Vec<i32>>
+    pub loaded_chunks: Set<ChunkColKey>
+    pub dirty_chunks: Set<ChunkColKey>
+    pub chunk_gpu_slots: Map<ChunkColKey, u32>
+    pub chunk_stats: Map<ChunkColKey, ChunkRenderStats>
+    pub next_gpu_slot: u32
+    pub entities: Map<i32, RemoteEntity>
+    pub entities_dirty: bool
+    pub avatar_quads: u64
+    pub total_chunks_applied: u64
+    pub total_sections_decoded: u64
+    pub total_block_updates: u64
+    pub total_section_updates: u64
+    pub total_remeshes: u64
+}
+
+pub fn VoxelWorld.new() -> VoxelWorld {
+    VoxelWorld {
+        sections: Map.new(),
+        column_ys: Map.new(),
+        loaded_chunks: Set.new(),
+        dirty_chunks: Set.new(),
+        chunk_gpu_slots: Map.new(),
+        chunk_stats: Map.new(),
+        next_gpu_slot: 1u32,
+        entities: Map.new(),
+        entities_dirty: false,
+        avatar_quads: 0u64,
+        total_chunks_applied: 0u64,
+        total_sections_decoded: 0u64,
+        total_block_updates: 0u64,
+        total_section_updates: 0u64,
+        total_remeshes: 0u64,
+    }
+}
+
+priv fn mark_loaded_neighbor_dirty(mut world: VoxelWorld, cx: i32, cz: i32) {
+    let k = ChunkColKey { cx, cz }
+    if world.loaded_chunks.contains(k) {
+        let _ = world.dirty_chunks.insert(k)
+    }
+}
+
+/// Inserts or replaces a full decoded 24-section `ChunkData` column `(cx, cz)` and marks
+/// the column plus any loaded adjacent neighbors dirty so cross-chunk seams cull cleanly.
+pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk) {
+    let cx = dc.cx
+    let cz = dc.cz
+    let col = ChunkColKey { cx, cz }
+
+    // Remove any previously loaded sections for this column before inserting fresh ones.
+    if world.column_ys.lookup(col) is .Some(old_ys) {
+        for i in 0u64..old_ys.len() {
+            let _ = world.sections.remove(SectionKey { cx, sy: old_ys[i], cz })
+        }
+    }
+
+    let new_ys: Vec<i32> = Vec.with_capacity(dc.sections.len())
+    let secs = dc.sections
+    while secs.len() > 0u64 {
+        let .Ok((sy, sec_chunk)) = try secs.pop() else {
+            break
+        }
+        new_ys.push(sy)
+        world.sections.insert(SectionKey { cx, sy, cz }, move sec_chunk)
+    }
+
+    world.column_ys.insert(col, move new_ys)
+    let _ = world.loaded_chunks.insert(col)
+    let _ = world.dirty_chunks.insert(col)
+    mark_loaded_neighbor_dirty(mut world, cx - 1, cz)
+    mark_loaded_neighbor_dirty(mut world, cx + 1, cz)
+    mark_loaded_neighbor_dirty(mut world, cx, cz - 1)
+    mark_loaded_neighbor_dirty(mut world, cx, cz + 1)
+
+    world.total_chunks_applied += 1u64
+    world.total_sections_decoded += dc.sections_decoded
+}
+
+/// Reads the mapped client block ID at signed world coordinates `(wx, wy, wz)`.
+pub fn VoxelWorld.get_block(world: VoxelWorld, wx: i32, wy: i32, wz: i32) -> u8 {
+    let cx = floor_div_16(wx)
+    let sy = floor_div_16(wy)
+    let cz = floor_div_16(wz)
+    let key = SectionKey { cx, sy, cz }
+    let .Some(sec) = world.sections.get_view(key) else {
+        return BLOCK_AIR
+    }
+    let lx = floor_mod_16(wx).to_u64()
+    let ly = floor_mod_16(wy).to_u64()
+    let lz = floor_mod_16(wz).to_u64()
+    sec.blocks[chunk_index(lx, ly, lz)]
+}
+
+priv fn vec_contains_i32(xs: [i32], target: i32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Mutates a single world block at `(wx, wy, wz)` (from `BlockUpdate 0x09` or `SectionBlocksUpdate 0x49`)
+/// and immediately marks the owning chunk column (plus touched neighbor border columns) dirty.
+pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, block: u8) -> bool {
+    let cx = floor_div_16(wx)
+    let sy = floor_div_16(wy)
+    let cz = floor_div_16(wz)
+    let lx = floor_mod_16(wx)
+    let ly = floor_mod_16(wy)
+    let lz = floor_mod_16(wz)
+    let col = ChunkColKey { cx, cz }
+    let skey = SectionKey { cx, sy, cz }
+
+    let sec = match world.sections.remove(skey) {
+        .Some(existing) => existing,
+        .None => {
+            if block == BLOCK_AIR {
+                return false
+            }
+            Chunk.new_empty()
+        },
+    }
+
+    let prev = sec.get(lx, ly, lz)
+    if prev == block {
+        world.sections.insert(skey, move sec)
+        return false
+    }
+
+    sec.set(lx, ly, lz, block)
+    world.sections.insert(skey, move sec)
+
+    let ys = match world.column_ys.remove(col) {
+        .Some(v) => v,
+        .None => [],
+    }
+    if !vec_contains_i32(ys.view_of(), sy) {
+        ys.push(sy)
+    }
+    world.column_ys.insert(col, move ys)
+
+    let _ = world.loaded_chunks.insert(col)
+    let _ = world.dirty_chunks.insert(col)
+    if lx == 0 { mark_loaded_neighbor_dirty(mut world, cx - 1, cz) }
+    if lx == 15 { mark_loaded_neighbor_dirty(mut world, cx + 1, cz) }
+    if lz == 0 { mark_loaded_neighbor_dirty(mut world, cx, cz - 1) }
+    if lz == 15 { mark_loaded_neighbor_dirty(mut world, cx, cz + 1) }
+    true
+}
+
+/// Adds or replaces a remote entity (e.g. from `AddEntity 0x01`).
+pub fn VoxelWorld.upsert_entity(mut world: VoxelWorld, ent: RemoteEntity) {
+    world.entities.insert(ent.entity_id, ent)
+    world.entities_dirty = true
+}
+
+/// Applies a relative movement delta (`MoveEntityPos 0x2E` / `MoveEntityPosRot 0x2F`).
+pub fn VoxelWorld.move_entity_delta(
+    mut world: VoxelWorld,
+    entity_id: i32,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    has_rot: bool,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) {
+    let .Some(ent) = world.entities.lookup(entity_id) else {
+        return
+    }
+    let next = RemoteEntity {
+        entity_id: ent.entity_id,
+        entity_type: ent.entity_type,
+        x: ent.x + dx,
+        y: ent.y + dy,
+        z: ent.z + dz,
+        yaw_deg: if has_rot { yaw_deg } else { ent.yaw_deg },
+        pitch_deg: if has_rot { pitch_deg } else { ent.pitch_deg },
+        head_yaw_deg: if has_rot { yaw_deg } else { ent.head_yaw_deg },
+    }
+    world.entities.insert(entity_id, next)
+    world.entities_dirty = true
+}
+
+/// Updates an entity's rotation (`MoveEntityRot 0x30`).
+pub fn VoxelWorld.rotate_entity(mut world: VoxelWorld, entity_id: i32, yaw_deg: f32, pitch_deg: f32) {
+    let .Some(ent) = world.entities.lookup(entity_id) else {
+        return
+    }
+    let next = RemoteEntity {
+        entity_id: ent.entity_id,
+        entity_type: ent.entity_type,
+        x: ent.x,
+        y: ent.y,
+        z: ent.z,
+        yaw_deg,
+        pitch_deg,
+        head_yaw_deg: ent.head_yaw_deg,
+    }
+    world.entities.insert(entity_id, next)
+    world.entities_dirty = true
+}
+
+/// Updates an entity's head yaw (`RotateHead 0x48`).
+pub fn VoxelWorld.rotate_entity_head(mut world: VoxelWorld, entity_id: i32, head_yaw_deg: f32) {
+    let .Some(ent) = world.entities.lookup(entity_id) else {
+        return
+    }
+    let next = RemoteEntity {
+        entity_id: ent.entity_id,
+        entity_type: ent.entity_type,
+        x: ent.x,
+        y: ent.y,
+        z: ent.z,
+        yaw_deg: ent.yaw_deg,
+        pitch_deg: ent.pitch_deg,
+        head_yaw_deg,
+    }
+    world.entities.insert(entity_id, next)
+    world.entities_dirty = true
+}
+
+/// Teleports a remote entity to an absolute pose (`TeleportEntity 0x70`).
+pub fn VoxelWorld.teleport_entity(
+    mut world: VoxelWorld,
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) {
+    let .Some(ent) = world.entities.lookup(entity_id) else {
+        return
+    }
+    let next = RemoteEntity {
+        entity_id: ent.entity_id,
+        entity_type: ent.entity_type,
+        x,
+        y,
+        z,
+        yaw_deg,
+        pitch_deg,
+        head_yaw_deg: yaw_deg,
+    }
+    world.entities.insert(entity_id, next)
+    world.entities_dirty = true
+}
+
+/// Removes a despawned entity (`RemoveEntities 0x42`).
+pub fn VoxelWorld.remove_entity(mut world: VoxelWorld, entity_id: i32) {
+    if world.entities.remove(entity_id).is_some() {
+        world.entities_dirty = true
+    }
+}
+
+priv fn get_or_alloc_gpu_slot(mut world: VoxelWorld, col: ChunkColKey) -> Option<u32> {
+    if world.chunk_gpu_slots.lookup(col) is .Some(slot) {
+        return .Some(slot)
+    }
+    if world.next_gpu_slot > MAX_CHUNK_GPU_SLOTS {
+        return .None
+    }
+    let slot = world.next_gpu_slot
+    world.next_gpu_slot += 1u32
+    world.chunk_gpu_slots.insert(col, slot)
+    .Some(slot)
+}
+
+/// Returns aggregate mesh totals `(raw_faces, greedy_quads, vertices, indices, solid_sections)`
+/// across all uploaded chunk columns plus remote player avatars.
+pub fn VoxelWorld.aggregate_stats(world: VoxelWorld) -> ChunkRenderStats {
+    let raw: u64 = 0u64
+    let quads: u64 = world.avatar_quads
+    let verts: u64 = world.avatar_quads * 4u64
+    let inds: u64 = world.avatar_quads * 6u64
+    let keys = world.chunk_stats.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(st) = world.chunk_stats.lookup(keys[i]) else {
+            continue
+        }
+        raw += st.raw_exposed_faces
+        quads += st.greedy_quads
+        verts += st.vertices
+        inds += st.indices
+    }
+    ChunkRenderStats {
+        raw_exposed_faces: raw,
+        greedy_quads: quads,
+        vertices: verts,
+        indices: inds,
+    }
+}
+
+/// Emits one oriented CCW outward-facing textured box into `(verts, inds)`.
+/// Local basis: `X_local = (cos(yaw), 0, sin(yaw))`, `Y_local = (0, 1, 0)`,
+/// `Z_local = (-sin(yaw), 0, cos(yaw))` (facing direction for Minecraft yaw degrees).
+priv fn push_oriented_box(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    yaw_deg: f32,
+    front_tile: u32,
+    side_tile: u32,
+    top_tile: u32,
+) {
+    let rad = yaw_deg * 0.0174532925f32
+    let s = std.f32.sin(rad)
+    let c = std.f32.cos(rad)
+    // X_local = (c, 0, s), Z_local = (-s, 0, c)
+    let x_dx = c * hx
+    let x_dz = s * hx
+    let z_dx = -s * hz
+    let z_dz = c * hz
+
+    // 8 box corners:
+    // n/p along local X, Y, Z
+    let p_nnn = (cx - x_dx - z_dx, cy - hy, cz - x_dz - z_dz)
+    let p_nnp = (cx - x_dx + z_dx, cy - hy, cz - x_dz + z_dz)
+    let p_npn = (cx - x_dx - z_dx, cy + hy, cz - x_dz - z_dz)
+    let p_npp = (cx - x_dx + z_dx, cy + hy, cz - x_dz + z_dz)
+    let p_pnn = (cx + x_dx - z_dx, cy - hy, cz + x_dz - z_dz)
+    let p_pnp = (cx + x_dx + z_dx, cy - hy, cz + x_dz + z_dz)
+    let p_ppn = (cx + x_dx - z_dx, cy + hy, cz + x_dz - z_dz)
+    let p_ppp = (cx + x_dx + z_dx, cy + hy, cz + x_dz + z_dz)
+
+    // +Y top
+    push_avatar_quad(mut verts, mut inds, p_npn, p_npp, p_ppp, p_ppn, top_tile, 1.00f32, 0u32)
+    // -Y bottom
+    push_avatar_quad(mut verts, mut inds, p_nnp, p_nnn, p_pnn, p_pnp, side_tile, 0.56f32, 1u32)
+    // +Z front (facing direction)
+    push_avatar_quad(mut verts, mut inds, p_npp, p_nnp, p_pnp, p_ppp, front_tile, 0.94f32, 4u32)
+    // -Z back
+    push_avatar_quad(mut verts, mut inds, p_ppn, p_pnn, p_nnn, p_npn, side_tile, 0.78f32, 5u32)
+    // +X left side
+    push_avatar_quad(mut verts, mut inds, p_ppp, p_pnp, p_pnn, p_ppn, side_tile, 0.86f32, 2u32)
+    // -X right side
+    push_avatar_quad(mut verts, mut inds, p_npn, p_nnn, p_nnp, p_npp, side_tile, 0.74f32, 3u32)
+}
+
+priv fn push_avatar_quad(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+    tile_id: u32,
+    light: f32,
+    normal_dir: u32,
+) {
+    let base: u32 = verts.len().to_u32()
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0, v: 0.0, tile_id, light, normal_dir })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0, v: 1.0, tile_id, light, normal_dir })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0, v: 1.0, tile_id, light, normal_dir })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0, v: 0.0, tile_id, light, normal_dir })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+/// Builds a crisp 3D Minecraft-proportioned voxel avatar mesh for all tracked remote entities.
+pub fn build_entities_avatar_mesh(entities: Map<i32, RemoteEntity>) -> ChunkMesh {
+    let keys = entities.keys_view()
+    let count = keys.len()
+    let vertices: Vec<Vertex> = Vec.with_capacity(count * 144u64)
+    let indices: Vec<u32> = Vec.with_capacity(count * 216u64)
+    let quads: u64 = 0u64
+
+    for i in 0u64..count {
+        let .Some(ent) = entities.lookup(keys[i]) else {
+            continue
+        }
+        let ex = ent.x.to_f32()
+        let ey = ent.y.to_f32()
+        let ez = ent.z.to_f32()
+        let yaw = ent.yaw_deg
+        let rad = yaw * 0.0174532925f32
+        let lx_x = std.f32.cos(rad)
+        let lx_z = std.f32.sin(rad)
+
+        // Left & right legs (0.00..0.75)
+        let leg_off = 0.13f32
+        push_oriented_box(
+            mut vertices, mut indices,
+            ex - lx_x * leg_off, ey + 0.375f32, ez - lx_z * leg_off,
+            0.12f32, 0.375f32, 0.12f32, yaw,
+            TILE_WATER, TILE_WATER, TILE_WATER,
+        )
+        push_oriented_box(
+            mut vertices, mut indices,
+            ex + lx_x * leg_off, ey + 0.375f32, ez + lx_z * leg_off,
+            0.12f32, 0.375f32, 0.12f32, yaw,
+            TILE_WATER, TILE_WATER, TILE_WATER,
+        )
+        // Torso (0.75..1.40)
+        push_oriented_box(
+            mut vertices, mut indices,
+            ex, ey + 1.075f32, ez,
+            0.25f32, 0.325f32, 0.13f32, yaw,
+            TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY,
+        )
+        // Left & right arms (0.76..1.38)
+        let arm_off = 0.36f32
+        push_oriented_box(
+            mut vertices, mut indices,
+            ex - lx_x * arm_off, ey + 1.07f32, ez - lx_z * arm_off,
+            0.11f32, 0.31f32, 0.11f32, yaw,
+            TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY,
+        )
+        push_oriented_box(
+            mut vertices, mut indices,
+            ex + lx_x * arm_off, ey + 1.07f32, ez + lx_z * arm_off,
+            0.11f32, 0.31f32, 0.11f32, yaw,
+            TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY,
+        )
+        // Head (1.40..1.88) rotated by head_yaw_deg
+        push_oriented_box(
+            mut vertices, mut indices,
+            ex, ey + 1.64f32, ez,
+            0.24f32, 0.24f32, 0.24f32, ent.head_yaw_deg,
+            TILE_PLAYER_HEAD, TILE_OAK_LOG_SIDE, TILE_OAK_LOG_SIDE,
+        )
+        quads += 36u64
+    }
+
+    ChunkMesh {
+        vertices,
+        indices,
+        raw_exposed_faces: quads,
+        greedy_quads: quads,
+    }
+}
+
+/// Meshes all dirty chunk columns in parallel via `std.tasks.PoolTasks` and returns
+/// `(column_key, ChunkMesh)` pairs ready for per-slot GPU upload.
+pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld) -> (Vec<(ChunkColKey, ChunkMesh)>, u64)
+    needs { std.tasks.Tasks }
+{
+    let dirty_slice = world.dirty_chunks.items_view()
+    let dirty_cols: Vec<ChunkColKey> = Vec.with_capacity(dirty_slice.len())
+    for i in 0u64..dirty_slice.len() {
+        dirty_cols.push(dirty_slice[i])
+    }
+    for i in 0u64..dirty_cols.len() {
+        let _ = world.dirty_chunks.remove(dirty_cols[i])
+    }
+    if dirty_cols.len() == 0u64 {
+        return ([], 0u64)
+    }
+
+    let jobs: Vec<SectionMeshJob> = Vec.with_capacity(dirty_cols.len() * 6u64)
+    let col_ranges: Vec<(u64, u64)> = Vec.with_capacity(dirty_cols.len())
+    for ci in 0u64..dirty_cols.len() {
+        let start = jobs.len()
+        let col = dirty_cols[ci]
+        if world.column_ys.lookup(col) is .Some(ys) {
+            for yi in 0u64..ys.len() {
+                let skey = SectionKey { cx: col.cx, sy: ys[yi], cz: col.cz }
+                let .Some(job) = build_section_mesh_job(world.sections, skey) else {
+                    continue
+                }
+                jobs.push(job)
+            }
+        }
+        col_ranges.push((start, jobs.len()))
+    }
+
+    let sections_meshed = jobs.len()
+    let section_meshes = std.tasks.par_map(jobs.view_of(), { job => mesh_section_job(job) })
+    let mesh_view = section_meshes.view_of()
+
+    let out: Vec<(ChunkColKey, ChunkMesh)> = Vec.with_capacity(dirty_cols.len())
+    for ci in 0u64..dirty_cols.len() {
+        let (start, end) = col_ranges[ci]
+        let merged = merge_chunk_meshes(mesh_view[start..end])
+        out.push((dirty_cols[ci], merged))
+    }
+    world.total_remeshes += dirty_cols.len()
+    (out, sections_meshed)
+}
+
+/// Meshes all dirty chunk columns in parallel via `PoolTasks`, uploads each dirty chunk
+/// into its own cached GPU VBO/IBO slot, and refreshes the remote-entity avatar slot if dirty.
+/// Returns `(chunks_uploaded, sections_meshed)`.
+pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld) -> (u64, u64)
+    needs { std.tasks.Tasks, WgpuHost }
+{
+    let (built, sections_meshed) = world.mesh_dirty_chunks_parallel()
+    let uploaded: u64 = 0u64
+    for i in 0u64..built.len() {
+        let (col, mesh) = built[i]
+        let .Some(slot) = get_or_alloc_gpu_slot(mut world, col) else {
+            continue
+        }
+        let stats = ChunkRenderStats {
+            raw_exposed_faces: mesh.raw_exposed_faces,
+            greedy_quads: mesh.greedy_quads,
+            vertices: mesh.vertices.len(),
+            indices: mesh.indices.len(),
+        }
+        world.chunk_stats.insert(col, stats)
+        if mesh.indices.len() == 0u64 {
+            let _ = WgpuHost.clear_mesh_slot(slot)
+        } else {
+            let vb = pack_vertices_bytes(mesh.vertices.view_of())
+            let ib = pack_indices_bytes(mesh.indices.view_of())
+            let _ = WgpuHost.upload_mesh_slot(slot, vb.view_of(), ib.view_of(), mesh.indices.len().to_u32())
+        }
+        uploaded += 1u64
+    }
+
+    if world.entities_dirty {
+        let avatar_mesh = build_entities_avatar_mesh(world.entities)
+        world.avatar_quads = avatar_mesh.greedy_quads
+        if avatar_mesh.indices.len() == 0u64 {
+            let _ = WgpuHost.clear_mesh_slot(AVATAR_GPU_SLOT)
+        } else {
+            let vb = pack_vertices_bytes(avatar_mesh.vertices.view_of())
+            let ib = pack_indices_bytes(avatar_mesh.indices.view_of())
+            let _ = WgpuHost.upload_mesh_slot(
+                AVATAR_GPU_SLOT,
+                vb.view_of(),
+                ib.view_of(),
+                avatar_mesh.indices.len().to_u32(),
+            )
+        }
+        world.entities_dirty = false
+    }
+
+    (uploaded, sections_meshed)
+}

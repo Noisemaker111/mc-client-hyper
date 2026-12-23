@@ -1,7 +1,7 @@
 /* Thin C11 wgpu-native shim for MC Hyper's pure-Blood 3D voxel client.
  * Dynamically loads libwgpu_native.so / wgpu_native.dll so Blood builds stay hermetic
- * across Linux and Windows without system -dev packages, while exposing headless BGRA
- * readback AND Xlib/Win32 desktop window surface presentation hooks. */
+ * across Linux and Windows without system -dev packages, while exposing multi-mesh GPU
+ * buffer slots, dynamic swapchain resize, headless BGRA readback, and Win32/Xlib window hooks. */
 #define WGPU_SKIP_DECLARATIONS
 #include <stdint.h>
 #include <stddef.h>
@@ -23,6 +23,8 @@ static void *dyn_sym(DynLib l, const char *s) { return dlsym(l, s); }
 #endif
 
 typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex const *);
+
+#define MAX_MESH_SLOTS 2048u
 
 #define WGPU_PROCS(X) \
     X(CreateInstance, wgpuCreateInstance) \
@@ -91,24 +93,29 @@ static WgpuApi g_api;
 static int load_wgpu_api(void) {
     if (g_api.lib) return 0;
     const char *env_path = getenv("WGPU_NATIVE_LIB");
-#ifndef _WIN32
     char home_buf[512];
-    const char *home = getenv("HOME");
     const char *home_path = NULL;
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    const char *suffix = "\\.cache\\wgpu-native-win\\lib\\wgpu_native.dll";
+#else
+    const char *home = getenv("HOME");
+    const char *suffix = "/.cache/wgpu-native/lib/libwgpu_native.so";
+#endif
     if (home && home[0]) {
         size_t hl = strlen(home);
-        const char *suffix = "/.cache/wgpu-native/lib/libwgpu_native.so";
-        if (hl + strlen(suffix) + 1 < sizeof(home_buf)) {
+        size_t sl = strlen(suffix);
+        if (hl + sl + 1 < sizeof(home_buf)) {
             memcpy(home_buf, home, hl);
-            memcpy(home_buf + hl, suffix, strlen(suffix) + 1);
+            memcpy(home_buf + hl, suffix, sl + 1);
             home_path = home_buf;
         }
     }
-#endif
     const char *candidates[] = {
         env_path,
 #ifdef _WIN32
         "wgpu_native.dll",
+        home_path,
 #else
         home_path,
         "./libwgpu_native.so",
@@ -158,9 +165,18 @@ static const char *VOXEL_WGSL =
     "  let tex = textureSample(atlas_tex, atlas_samp, (vec2<f32>(tx, ty) + local) * 0.25);\n"
     "  let lit = tex.rgb * f.light;\n"
     "  let dist = length(f.world_pos - u.cam_pos.xyz);\n"
-    "  let fog = clamp((dist - 55.0) / 80.0, 0.0, 0.35);\n"
+    "  let fog_start = max(64.0, u.cam_pos.w * 0.30);\n"
+    "  let fog_range = max(96.0, u.cam_pos.w * 0.55);\n"
+    "  let fog = clamp((dist - fog_start) / fog_range, 0.0, 0.42);\n"
     "  return vec4<f32>(mix(lit, vec3<f32>(0.53, 0.77, 0.97), fog), 1.0);\n"
     "}\n";
+
+typedef struct {
+    WGPUBuffer vbo;
+    WGPUBuffer ibo;
+    uint32_t index_count;
+    uint8_t active;
+} MeshSlot;
 
 typedef struct {
     WGPUInstance instance;
@@ -171,13 +187,15 @@ typedef struct {
     WGPUBindGroupLayout bgl;
     WGPUPipelineLayout pipe_layout;
     WGPURenderPipeline pipeline;
-    WGPUBuffer uniform_buf, vbo, ibo, readback_buf;
+    WGPUBuffer uniform_buf, readback_buf;
     WGPUTexture atlas_tex, color_tex, depth_tex;
     WGPUTextureView atlas_view, color_view, depth_view;
     WGPUSampler sampler;
     WGPUBindGroup bind_group;
     WGPUSurface surface;
-    uint32_t width, height, index_count;
+    MeshSlot meshes[MAX_MESH_SLOTS];
+    uint32_t max_slot_used;
+    uint32_t width, height;
     uint64_t readback_size;
     char adapter_name[256];
 } HostState;
@@ -209,20 +227,84 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *u1, void *u2) 
     r->done = 1;
 }
 
+static void release_mesh_slot(uint32_t slot) {
+    if (slot >= MAX_MESH_SLOTS) return;
+    if (g_host.meshes[slot].ibo) { g_api.wgpuBufferRelease(g_host.meshes[slot].ibo); g_host.meshes[slot].ibo = NULL; }
+    if (g_host.meshes[slot].vbo) { g_api.wgpuBufferRelease(g_host.meshes[slot].vbo); g_host.meshes[slot].vbo = NULL; }
+    g_host.meshes[slot].index_count = 0;
+    g_host.meshes[slot].active = 0;
+}
+
+static void release_render_targets(void) {
+    if (g_host.readback_buf) { g_api.wgpuBufferRelease(g_host.readback_buf); g_host.readback_buf = NULL; }
+    if (g_host.depth_view) { g_api.wgpuTextureViewRelease(g_host.depth_view); g_host.depth_view = NULL; }
+    if (g_host.depth_tex) { g_api.wgpuTextureRelease(g_host.depth_tex); g_host.depth_tex = NULL; }
+    if (g_host.color_view) { g_api.wgpuTextureViewRelease(g_host.color_view); g_host.color_view = NULL; }
+    if (g_host.color_tex) { g_api.wgpuTextureRelease(g_host.color_tex); g_host.color_tex = NULL; }
+}
+
+static int32_t create_render_targets(uint32_t width, uint32_t height) {
+    release_render_targets();
+    g_host.width = width;
+    g_host.height = height;
+
+    WGPUTextureDescriptor ctd = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    ctd.size = (WGPUExtent3D){ width, height, 1 }; ctd.mipLevelCount = 1; ctd.sampleCount = 1;
+    ctd.dimension = WGPUTextureDimension_2D; ctd.format = WGPUTextureFormat_BGRA8Unorm;
+    ctd.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+    g_host.color_tex = g_api.wgpuDeviceCreateTexture(g_host.device, &ctd);
+    if (!g_host.color_tex) return -7;
+    g_host.color_view = g_api.wgpuTextureCreateView(g_host.color_tex, NULL);
+
+    WGPUTextureDescriptor dtd = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    dtd.size = (WGPUExtent3D){ width, height, 1 }; dtd.mipLevelCount = 1; dtd.sampleCount = 1;
+    dtd.dimension = WGPUTextureDimension_2D; dtd.format = WGPUTextureFormat_Depth24Plus;
+    dtd.usage = WGPUTextureUsage_RenderAttachment;
+    g_host.depth_tex = g_api.wgpuDeviceCreateTexture(g_host.device, &dtd);
+    if (!g_host.depth_tex) return -8;
+    g_host.depth_view = g_api.wgpuTextureCreateView(g_host.depth_tex, NULL);
+
+    g_host.readback_size = (uint64_t)align256(width * 4u) * (uint64_t)height;
+    WGPUBufferDescriptor rbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    rbd.size = g_host.readback_size; rbd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    g_host.readback_buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &rbd);
+    return g_host.readback_buf ? 0 : -9;
+}
+
+static void configure_attached_surface(void) {
+    if (!g_host.surface || !g_host.device || g_host.width == 0 || g_host.height == 0) return;
+    WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
+    cfg.device = g_host.device;
+    cfg.format = WGPUTextureFormat_BGRA8Unorm;
+    cfg.usage = WGPUTextureUsage_RenderAttachment;
+    cfg.width = g_host.width;
+    cfg.height = g_host.height;
+    cfg.presentMode = WGPUPresentMode_Fifo;
+    cfg.alphaMode = WGPUCompositeAlphaMode_Opaque;
+    g_api.wgpuSurfaceConfigure(g_host.surface, &cfg);
+}
+
+int32_t wgpu_host_clear_all_meshes(void) {
+    if (!g_api.lib) {
+        g_host.max_slot_used = 0;
+        return 0;
+    }
+    for (uint32_t i = 0; i < g_host.max_slot_used && i < MAX_MESH_SLOTS; i++) {
+        release_mesh_slot(i);
+    }
+    g_host.max_slot_used = 0;
+    return 0;
+}
+
 int32_t wgpu_host_shutdown(void) {
     if (!g_api.lib) { memset(&g_host, 0, sizeof(g_host)); return 0; }
+    wgpu_host_clear_all_meshes();
     if (g_host.surface) g_api.wgpuSurfaceRelease(g_host.surface);
-    if (g_host.readback_buf) g_api.wgpuBufferRelease(g_host.readback_buf);
-    if (g_host.depth_view) g_api.wgpuTextureViewRelease(g_host.depth_view);
-    if (g_host.depth_tex) g_api.wgpuTextureRelease(g_host.depth_tex);
-    if (g_host.color_view) g_api.wgpuTextureViewRelease(g_host.color_view);
-    if (g_host.color_tex) g_api.wgpuTextureRelease(g_host.color_tex);
+    release_render_targets();
     if (g_host.bind_group) g_api.wgpuBindGroupRelease(g_host.bind_group);
     if (g_host.sampler) g_api.wgpuSamplerRelease(g_host.sampler);
     if (g_host.atlas_view) g_api.wgpuTextureViewRelease(g_host.atlas_view);
     if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
-    if (g_host.ibo) g_api.wgpuBufferRelease(g_host.ibo);
-    if (g_host.vbo) g_api.wgpuBufferRelease(g_host.vbo);
     if (g_host.uniform_buf) g_api.wgpuBufferRelease(g_host.uniform_buf);
     if (g_host.pipeline) g_api.wgpuRenderPipelineRelease(g_host.pipeline);
     if (g_host.pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.pipe_layout);
@@ -241,7 +323,6 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     if (lrc != 0) return lrc;
     wgpu_host_shutdown();
     if (width == 0 || height == 0) return -1;
-    g_host.width = width; g_host.height = height;
 
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     g_host.instance = g_api.wgpuCreateInstance(&idesc);
@@ -335,30 +416,23 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     ubd.size = 256; ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_host.uniform_buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &ubd);
 
-    WGPUTextureDescriptor ctd = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    ctd.size = (WGPUExtent3D){ width, height, 1 }; ctd.mipLevelCount = 1; ctd.sampleCount = 1;
-    ctd.dimension = WGPUTextureDimension_2D; ctd.format = WGPUTextureFormat_BGRA8Unorm;
-    ctd.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
-    g_host.color_tex = g_api.wgpuDeviceCreateTexture(g_host.device, &ctd);
-    g_host.color_view = g_api.wgpuTextureCreateView(g_host.color_tex, NULL);
-
-    WGPUTextureDescriptor dtd = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    dtd.size = (WGPUExtent3D){ width, height, 1 }; dtd.mipLevelCount = 1; dtd.sampleCount = 1;
-    dtd.dimension = WGPUTextureDimension_2D; dtd.format = WGPUTextureFormat_Depth24Plus;
-    dtd.usage = WGPUTextureUsage_RenderAttachment;
-    g_host.depth_tex = g_api.wgpuDeviceCreateTexture(g_host.device, &dtd);
-    g_host.depth_view = g_api.wgpuTextureCreateView(g_host.depth_tex, NULL);
-
-    g_host.readback_size = (uint64_t)align256(width * 4u) * (uint64_t)height;
-    WGPUBufferDescriptor rbd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    rbd.size = g_host.readback_size; rbd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-    g_host.readback_buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &rbd);
+    int32_t rt_rc = create_render_targets(width, height);
+    if (rt_rc != 0) return rt_rc;
 
     WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
     sd.addressModeU = WGPUAddressMode_ClampToEdge; sd.addressModeV = WGPUAddressMode_ClampToEdge;
     sd.addressModeW = WGPUAddressMode_ClampToEdge; sd.magFilter = WGPUFilterMode_Nearest;
     sd.minFilter = WGPUFilterMode_Nearest; sd.mipmapFilter = WGPUMipmapFilterMode_Nearest; sd.maxAnisotropy = 1;
     g_host.sampler = g_api.wgpuDeviceCreateSampler(g_host.device, &sd);
+    return 0;
+}
+
+int32_t wgpu_host_resize(uint32_t width, uint32_t height) {
+    if (!g_host.device || width == 0 || height == 0) return -1;
+    if (width == g_host.width && height == g_host.height) return 0;
+    int32_t rc = create_render_targets(width, height);
+    if (rc != 0) return rc;
+    configure_attached_surface();
     return 0;
 }
 
@@ -391,25 +465,49 @@ int32_t wgpu_host_upload_atlas(const uint8_t *rgba, size_t len, uint32_t w, uint
     return g_host.bind_group ? 0 : -2;
 }
 
-int32_t wgpu_host_upload_mesh(const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount) {
-    if (!g_host.device || !verts || !inds || vlen == 0 || ilen == 0) return -1;
-    if (g_host.vbo) g_api.wgpuBufferRelease(g_host.vbo);
-    if (g_host.ibo) g_api.wgpuBufferRelease(g_host.ibo);
+int32_t wgpu_host_upload_mesh_slot(uint32_t slot, const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount) {
+    if (!g_host.device || slot >= MAX_MESH_SLOTS) return -1;
+    release_mesh_slot(slot);
+    if (icount == 0 || !verts || !inds || vlen == 0 || ilen == 0) {
+        return 0;
+    }
     WGPUBufferDescriptor vbd = WGPU_BUFFER_DESCRIPTOR_INIT;
     vbd.size = (vlen + 3u) & ~3u; vbd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-    g_host.vbo = g_api.wgpuDeviceCreateBuffer(g_host.device, &vbd);
-    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.vbo, 0, verts, vlen);
+    WGPUBuffer vbo = g_api.wgpuDeviceCreateBuffer(g_host.device, &vbd);
+    if (!vbo) return -2;
+    g_api.wgpuQueueWriteBuffer(g_host.queue, vbo, 0, verts, vlen);
 
     WGPUBufferDescriptor ibd = WGPU_BUFFER_DESCRIPTOR_INIT;
     ibd.size = (ilen + 3u) & ~3u; ibd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
-    g_host.ibo = g_api.wgpuDeviceCreateBuffer(g_host.device, &ibd);
-    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.ibo, 0, inds, ilen);
-    g_host.index_count = icount;
+    WGPUBuffer ibo = g_api.wgpuDeviceCreateBuffer(g_host.device, &ibd);
+    if (!ibo) {
+        g_api.wgpuBufferRelease(vbo);
+        return -3;
+    }
+    g_api.wgpuQueueWriteBuffer(g_host.queue, ibo, 0, inds, ilen);
+
+    g_host.meshes[slot].vbo = vbo;
+    g_host.meshes[slot].ibo = ibo;
+    g_host.meshes[slot].index_count = icount;
+    g_host.meshes[slot].active = 1;
+    if (slot + 1u > g_host.max_slot_used) {
+        g_host.max_slot_used = slot + 1u;
+    }
     return 0;
 }
 
+int32_t wgpu_host_clear_mesh_slot(uint32_t slot) {
+    if (!g_host.device || slot >= MAX_MESH_SLOTS) return -1;
+    release_mesh_slot(slot);
+    return 0;
+}
+
+int32_t wgpu_host_upload_mesh(const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount) {
+    return wgpu_host_upload_mesh_slot(0u, verts, vlen, inds, ilen, icount);
+}
+
 static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, int do_readback, uint32_t bpr) {
-    if (!g_host.device || !g_host.bind_group || !g_host.vbo || !g_host.ibo || ulen < 96) return -1;
+    if (!g_host.device || !g_host.bind_group || ulen < 96) return -1;
     g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, 0, uni, ulen);
 
     WGPUCommandEncoder enc = g_api.wgpuDeviceCreateCommandEncoder(g_host.device, NULL);
@@ -428,9 +526,13 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     WGPURenderPassEncoder pass = g_api.wgpuCommandEncoderBeginRenderPass(enc, &rp);
     g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.pipeline);
     g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL);
-    g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_host.vbo, 0, WGPU_WHOLE_SIZE);
-    g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, g_host.ibo, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
-    g_api.wgpuRenderPassEncoderDrawIndexed(pass, g_host.index_count, 1, 0, 0, 0);
+    for (uint32_t i = 0; i < g_host.max_slot_used && i < MAX_MESH_SLOTS; i++) {
+        MeshSlot *ms = &g_host.meshes[i];
+        if (!ms->active || !ms->vbo || !ms->ibo || ms->index_count == 0) continue;
+        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, ms->vbo, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, ms->ibo, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderDrawIndexed(pass, ms->index_count, 1, 0, 0, 0);
+    }
     g_api.wgpuRenderPassEncoderEnd(pass);
     g_api.wgpuRenderPassEncoderRelease(pass);
 
@@ -483,11 +585,7 @@ int32_t wgpu_host_attach_window_xlib(uint64_t display_ptr, uint64_t window_id) {
     sdesc.nextInChain = &xsrc.chain;
     g_host.surface = g_api.wgpuInstanceCreateSurface(g_host.instance, &sdesc);
     if (!g_host.surface) return -2;
-    WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
-    cfg.device = g_host.device; cfg.format = WGPUTextureFormat_BGRA8Unorm;
-    cfg.usage = WGPUTextureUsage_RenderAttachment; cfg.width = g_host.width; cfg.height = g_host.height;
-    cfg.presentMode = WGPUPresentMode_Fifo; cfg.alphaMode = WGPUCompositeAlphaMode_Opaque;
-    g_api.wgpuSurfaceConfigure(g_host.surface, &cfg);
+    configure_attached_surface();
     return 0;
 }
 
@@ -500,11 +598,7 @@ int32_t wgpu_host_attach_window_win32(uint64_t hinstance, uint64_t hwnd) {
     sdesc.nextInChain = &wsrc.chain;
     g_host.surface = g_api.wgpuInstanceCreateSurface(g_host.instance, &sdesc);
     if (!g_host.surface) return -2;
-    WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
-    cfg.device = g_host.device; cfg.format = WGPUTextureFormat_BGRA8Unorm;
-    cfg.usage = WGPUTextureUsage_RenderAttachment; cfg.width = g_host.width; cfg.height = g_host.height;
-    cfg.presentMode = WGPUPresentMode_Fifo; cfg.alphaMode = WGPUCompositeAlphaMode_Opaque;
-    g_api.wgpuSurfaceConfigure(g_host.surface, &cfg);
+    configure_attached_surface();
     return 0;
 }
 
@@ -512,7 +606,13 @@ int32_t wgpu_host_present_window(const uint8_t *uni, size_t ulen) {
     if (!g_host.surface) return -1;
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     g_api.wgpuSurfaceGetCurrentTexture(g_host.surface, &st);
-    if (!st.texture) return -2;
+    if (!st.texture ||
+        (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+         st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal)) {
+        if (st.texture) g_api.wgpuTextureRelease(st.texture);
+        configure_attached_surface();
+        return 0;
+    }
     WGPUTextureView view = g_api.wgpuTextureCreateView(st.texture, NULL);
     int32_t rc = encode_and_submit(view, uni, ulen, 0, 0);
     g_api.wgpuTextureViewRelease(view);
