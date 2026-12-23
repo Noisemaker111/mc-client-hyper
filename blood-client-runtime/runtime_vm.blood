@@ -194,6 +194,46 @@ priv fn classify_fast_jdk_op(owner: str, name: str, desc: str) -> u8 {
     if owner == "java/lang/Integer" && name == "valueOf" && desc == "(I)Ljava/lang/Integer;" {
         return 18u8
     }
+    if owner == "java/lang/Character" && name == "isWhitespace" && desc == "(C)Z" {
+        return 19u8
+    }
+    if owner == "java/util/Objects" && name == "equals" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z" {
+        return 20u8
+    }
+    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
+        || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap")
+        && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" && name == "put"
+    {
+        return 21u8
+    }
+    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
+        || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap")
+        && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" && name == "get"
+    {
+        return 22u8
+    }
+    if owner == "java/util/Map$$Entry" {
+        if name == "getKey" && desc == "()Ljava/lang/Object;" { return 23u8 }
+        if name == "getValue" && desc == "()Ljava/lang/Object;" { return 24u8 }
+    }
+    if owner == "java/lang/StringBuilder" && name == "<init>" && desc == "()V" {
+        return 25u8
+    }
+    if owner == "java/lang/String" && name == "substring" && desc == "(II)Ljava/lang/String;" {
+        return 26u8
+    }
+    if owner == "java/lang/Thread" && name == "currentThread" && desc == "()Ljava/lang/Thread;" {
+        return 27u8
+    }
+    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
+        || owner == "java/util/concurrent/ConcurrentHashMap")
+        && name == "size" && desc == "()I"
+    {
+        return 28u8
+    }
+    if owner == "java/lang/Object" && name == "hashCode" && desc == "()I" {
+        return 29u8
+    }
     0u8
 }
 
@@ -1435,6 +1475,18 @@ priv fn ClientVm.invoke_member(
             }
         }
         if !target_cls.is_empty() && !fname.is_empty() {
+            if target_cls == "java/nio/Buffer" {
+                let boff: i64 = if fname == "mark" { 1i64 }
+                    else if fname == "position" { 2i64 }
+                    else if fname == "limit" { 3i64 }
+                    else if fname == "capacity" { 4i64 }
+                    else if fname == "address" { 5i64 }
+                    else { 0i64 }
+                if boff != 0i64 {
+                    vm.boundary.trace.record_handled("$owner.$name$desc")
+                    return .Some(jval_long(boff))
+                }
+            }
             if vm.ensure_class_loaded(target_cls)? is .Some(tcid) {
                 if vm.classes.view_of()[tcid.to_u64()].instance_field_map.lookup(fname) is .Some(slot) {
                     vm.boundary.trace.record_handled("$owner.$name$desc")
@@ -2981,6 +3033,8 @@ priv fn ClientVm.exec_frame(
                     .ByteBufferObj { idx } if f_name == "capacity" => { vm.eval_stack[sp] = jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].cap) }
                     .ByteBufferObj { .. } if f_name == "mark" => { vm.eval_stack[sp] = jval_int(-1i32) }
                     .ByteBufferObj { idx } if f_name == "address" => { vm.eval_stack[sp] = jval_long(vm.heap.byte_buffers.view_of()[idx.to_u64()].native_addr.to_i64()) }
+                    .ByteBufferObj { idx } if f_name == "bigEndian" => { vm.eval_stack[sp] = jval_int(if vm.heap.byte_buffers.view_of()[idx.to_u64()].little_endian { 0i32 } else { 1i32 }) }
+                    .ByteBufferObj { .. } if f_name == "nativeByteOrder" => { vm.eval_stack[sp] = jval_int(0i32) }
                     _ => {
                         vm.capture_error_stack()
                         fail .FieldNotFound { class_name: move f_owner, name: move f_name }
@@ -3035,6 +3089,10 @@ priv fn ClientVm.exec_frame(
                         vm.heap.byte_buffers[idx.to_u64()].cap = match val { .Int { v } => v, _ => 0i32 }
                     } else if f_name == "address" {
                         vm.heap.byte_buffers[idx.to_u64()].native_addr = match val { .Long { v } => v.to_u64(), _ => 0u64 }
+                    } else if f_name == "bigEndian" {
+                        let be = match val { .Int { v } => v != 0i32, _ => false }
+                        vm.heap.byte_buffers[idx.to_u64()].little_endian = !be
+                    } else if f_name == "nativeByteOrder" {
                     } else if f_name != "mark" {
                         vm.capture_error_stack()
                         fail .FieldNotFound { class_name: move f_owner, name: move f_name }
@@ -3154,6 +3212,18 @@ priv fn ClientVm.exec_frame(
                             ip += 1u64
                             continue
                         }
+                        let a0_is_inst = match a0 {
+                            .Ref { id: r0 } if r0 > 0u32 => vm.heap.kinds.view_of()[r0.to_u64() - 1u64] is .Instance { .. }
+                            _ => false
+                        }
+                        if !a0_is_inst {
+                            let eq = heap_val_equals(vm.heap, a0, a1)
+                            sp = call_base
+                            vm.eval_stack[sp] = jval_int(if eq { 1i32 } else { 0i32 })
+                            sp += 1u64
+                            ip += 1u64
+                            continue
+                        }
                     } else if fast_op == 9u8 {
                         match vm.eval_stack.view_of()[call_base] {
                             .Ref { id: r0 } if r0 > 0u32 => match vm.heap.kinds.view_of()[r0.to_u64() - 1u64] {
@@ -3254,6 +3324,7 @@ priv fn ClientVm.exec_frame(
                                     let pos = vm.heap.iterators.view_of()[iu].pos
                                     let val = vm.heap.iterators.view_of()[iu].items.view_of()[pos]
                                     vm.heap.iterators[iu].pos = pos + 1u64
+                                    vm.heap.iterators[iu].last_ret = pos.to_i32()
                                     sp = call_base
                                     vm.eval_stack[sp] = val
                                     sp += 1u64
@@ -3291,6 +3362,173 @@ priv fn ClientVm.exec_frame(
                         sp += 1u64
                         ip += 1u64
                         continue
+                    } else if fast_op == 19u8 {
+                        let c = match vm.eval_stack.view_of()[call_base] { .Int { v } => v, _ => 0i32 }
+                        let ws = c == 32i32 || c == 9i32 || c == 10i32 || c == 13i32 || c == 12i32
+                        sp = call_base
+                        vm.eval_stack[sp] = jval_int(if ws { 1i32 } else { 0i32 })
+                        sp += 1u64
+                        ip += 1u64
+                        continue
+                    } else if fast_op == 20u8 {
+                        let a0 = vm.eval_stack.view_of()[call_base]
+                        let a1 = vm.eval_stack.view_of()[call_base + 1u64]
+                        let r0: u32 = match a0 { .Ref { id } => id, _ => 0u32 }
+                        let r1: u32 = match a1 { .Ref { id } => id, _ => 0u32 }
+                        if r0 == r1 {
+                            sp = call_base
+                            vm.eval_stack[sp] = jval_int(1i32)
+                            sp += 1u64
+                            ip += 1u64
+                            continue
+                        }
+                        if r0 == 0u32 || r1 == 0u32 {
+                            sp = call_base
+                            vm.eval_stack[sp] = jval_int(0i32)
+                            sp += 1u64
+                            ip += 1u64
+                            continue
+                        }
+                        let a0_is_inst = vm.heap.kinds.view_of()[r0.to_u64() - 1u64] is .Instance { .. }
+                        if !a0_is_inst {
+                            let eq = heap_val_equals(vm.heap, a0, a1)
+                            sp = call_base
+                            vm.eval_stack[sp] = jval_int(if eq { 1i32 } else { 0i32 })
+                            sp += 1u64
+                            ip += 1u64
+                            continue
+                        }
+                    } else if fast_op == 21u8 {
+                        let recv = vm.eval_stack.view_of()[call_base]
+                        let key = vm.eval_stack.view_of()[call_base + 1u64]
+                        let val = vm.eval_stack.view_of()[call_base + 2u64]
+                        let key_is_inst = match key {
+                            .Ref { id: kid } if kid > 0u32 => vm.heap.kinds.view_of()[kid.to_u64() - 1u64] is .Instance { .. }
+                            _ => false
+                        }
+                        if !key_is_inst && recv is .Ref { id: mid } && mid > 0u32 {
+                            if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
+                                let map_idx = idx.to_u64()
+                                let prev: JvmVal = if vm.heap.hm_find(map_idx, key) is .Some(ei) {
+                                    let p = vm.heap.hash_maps.view_of()[map_idx].view_of()[ei].val
+                                    vm.heap.hash_maps[map_idx][ei].val = val
+                                    p
+                                } else {
+                                    vm.heap.hm_push(map_idx, HashMapEntry { key, val, key_hash: 0i32, has_hash: false })
+                                    jval_null()
+                                }
+                                sp = call_base
+                                vm.eval_stack[sp] = prev
+                                sp += 1u64
+                                ip += 1u64
+                                continue
+                            }
+                        }
+                    } else if fast_op == 22u8 {
+                        let recv = vm.eval_stack.view_of()[call_base]
+                        let key = vm.eval_stack.view_of()[call_base + 1u64]
+                        let key_is_inst = match key {
+                            .Ref { id: kid } if kid > 0u32 => vm.heap.kinds.view_of()[kid.to_u64() - 1u64] is .Instance { .. }
+                            _ => false
+                        }
+                        if !key_is_inst && recv is .Ref { id: mid } && mid > 0u32 {
+                            if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
+                                let map_idx = idx.to_u64()
+                                let res: JvmVal = match vm.heap.hm_find(map_idx, key) {
+                                    .Some(ei) => vm.heap.hash_maps.view_of()[map_idx].view_of()[ei].val
+                                    .None => jval_null()
+                                }
+                                sp = call_base
+                                vm.eval_stack[sp] = res
+                                sp += 1u64
+                                ip += 1u64
+                                continue
+                            }
+                        }
+                    } else if fast_op == 23u8 {
+                        if vm.eval_stack.view_of()[call_base] is .Ref { id: eid } && eid > 0u32 {
+                            if vm.heap.kinds.view_of()[eid.to_u64() - 1u64] is .MapEntryObj { key: k, .. } {
+                                sp = call_base
+                                vm.eval_stack[sp] = k
+                                sp += 1u64
+                                ip += 1u64
+                                continue
+                            }
+                        }
+                    } else if fast_op == 24u8 {
+                        if vm.eval_stack.view_of()[call_base] is .Ref { id: eid } && eid > 0u32 {
+                            if vm.heap.kinds.view_of()[eid.to_u64() - 1u64] is .MapEntryObj { val: v, .. } {
+                                sp = call_base
+                                vm.eval_stack[sp] = v
+                                sp += 1u64
+                                ip += 1u64
+                                continue
+                            }
+                        }
+                    } else if fast_op == 25u8 {
+                        if vm.eval_stack.view_of()[call_base] is .Ref { id: sbid } && sbid > 0u32 {
+                            if vm.heap.kinds.view_of()[sbid.to_u64() - 1u64] is .StringBuilderObj { .. } {
+                                sp = call_base
+                                ip += 1u64
+                                continue
+                            }
+                        }
+                    } else if fast_op == 26u8 {
+                        if vm.eval_stack.view_of()[call_base] is .Ref { id: sid } && sid > 0u32 {
+                            if vm.heap.kinds.view_of()[sid.to_u64() - 1u64] is .StringObj { idx } {
+                                let s = vm.heap.strings.view_of()[idx.to_u64()]
+                                let b = match vm.eval_stack.view_of()[call_base + 1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
+                                let e = match vm.eval_stack.view_of()[call_base + 2u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => s.len() }
+                                let lo = if b > s.len() { s.len() } else { b }
+                                let hi = if e > s.len() { s.len() } else if e < lo { lo } else { e }
+                                if s.is_char_boundary(lo) && s.is_char_boundary(hi) {
+                                    let sub = s[lo..hi].clone()
+                                    let nid = vm.heap.alloc_string(move sub)
+                                    sp = call_base
+                                    vm.eval_stack[sp] = .Ref { id: nid }
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
+                                }
+                            }
+                        }
+                    } else if fast_op == 27u8 {
+                        if vm.heap.main_thread_ref == 0u32 {
+                            vm.heap.main_thread_ref = vm.heap.alloc_opaque(OPAQUE_THREAD)
+                        }
+                        sp = call_base
+                        vm.eval_stack[sp] = .Ref { id: vm.heap.main_thread_ref }
+                        sp += 1u64
+                        ip += 1u64
+                        continue
+                    } else if fast_op == 28u8 {
+                        if vm.eval_stack.view_of()[call_base] is .Ref { id: mid } && mid > 0u32 {
+                            if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
+                                let sz = vm.heap.hash_maps.view_of()[idx.to_u64()].len().to_i32()
+                                sp = call_base
+                                vm.eval_stack[sp] = jval_int(sz)
+                                sp += 1u64
+                                ip += 1u64
+                                continue
+                            }
+                        }
+                    } else if fast_op == 29u8 {
+                        let a0 = vm.eval_stack.view_of()[call_base]
+                        if a0 is .Ref { id: r0 } && r0 > 0u32 {
+                            if heap_val_hash(vm.heap, a0) is .Some(hc) {
+                                sp = call_base
+                                vm.eval_stack[sp] = jval_int(hc)
+                                sp += 1u64
+                                ip += 1u64
+                                continue
+                            }
+                        } else {
+                            sp = call_base
+                            vm.eval_stack[sp] = jval_int(0i32)
+                            sp += 1u64
+                            ip += 1u64
+                            continue
+                        }
                     }
                 }
                 let ic_flags = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags

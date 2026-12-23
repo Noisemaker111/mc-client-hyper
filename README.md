@@ -12,7 +12,7 @@ MC Client Hyper does **not** hand-write a fake knockoff clone of Minecraft's UI,
 
 ## Goal vs. Current Status
 
-- **Active development — `blood-client-runtime/` (bootstrapping Slice 1):** The bytecode-driven Blood client runtime is currently being bootstrapped in Slice 1. **Real Vanilla and modded clients do not play end-to-end yet.**
+- **Active development — `blood-client-runtime/` (Slice 6):** Unmodified Mojang `1.21.1/client.jar` executes **`3.80B` real JVM ops** (`2,185` classes, `770` `<clinit>` chains, `20.2M` thin boundary calls, inside `Bootstrap.bootStrap()` → `Blocks.<clinit>()` → `org/joml/Options.<clinit>()`), unmodified `26.3-client.jar` (Java 25) clears all of `NativeLibrariesBootstrap.loadLibraries()` to **`8.29M` ops** (`1,094` classes, `62` LWJGL3, `72.4k` handled boundaries), ATM10 (494 mods) hits **`5.00M` ops** (`812` classes, `0` unhandled boundaries, `412.7 ms`), and live RTX 3070 OpenGL 3.3 Core `verify-gl` is green (`gl_err=0`). **Real Vanilla and modded clients do not play end-to-end yet.**
 - **Frozen legacy 1.21.1 prototype — [`blood-client/`](blood-client/README.md):** A standalone, hand-written pure-Blood 1.21.1 voxel client prototype with a `wgpu-native` C shim. **Frozen — do not keep adding hand-written game code there; active development is `blood-client-runtime/`.**
 - **Frozen upstream reference — Horizon Rust crates:** `crates/horizon-mmt*`, upstream Horizon crates, and `tools/hyper/sift.ts` are stopped and kept read-only as reference.
 
