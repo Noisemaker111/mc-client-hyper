@@ -231,7 +231,53 @@ pub fn push_solid_rect(
     inds.push(base + 3u32)
 }
 
-/// Draws an exact pixel-aligned official Mojang sprite rectangle from the `1024x1024` atlas.
+/// Draws an exact pixel-aligned official Mojang sprite rectangle from the `1024x2048` atlas tinted by `(r, g, b, alpha)`.
+pub fn push_sprite_rect_tinted(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    alpha: f32,
+) {
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    // Inset by 0.08 texel so GPU nearest sampling never crosses into adjacent cells
+    // (e.g. prevents '_' at ASCII 0x5F from bleeding 1px onto the top edge of 'o' at 0x6F).
+    let eps: f32 = 0.08f32
+    let u0 = (src_x.to_f32() + eps) / aw
+    let v0 = (src_y.to_f32() + eps) / ah
+    let u1 = ((src_x + src_w).to_f32() - eps) / aw
+    let v1 = ((src_y + src_h).to_f32() - eps) / ah
+
+    let x0 = px_to_ndc_x(dst_x, sw)
+    let y0 = px_to_ndc_y(dst_y, sh)
+    let x1 = px_to_ndc_x(dst_x + dst_w, sw)
+    let y1 = px_to_ndc_y(dst_y + dst_h, sh)
+    let base: u32 = verts.len().to_u32()
+    verts.push(HudVertex { x: x0, y: y0, u: u0, v: v0, r, g, b, a: alpha })
+    verts.push(HudVertex { x: x0, y: y1, u: u0, v: v1, r, g, b, a: alpha })
+    verts.push(HudVertex { x: x1, y: y1, u: u1, v: v1, r, g, b, a: alpha })
+    verts.push(HudVertex { x: x1, y: y0, u: u1, v: v0, r, g, b, a: alpha })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+/// Draws an exact pixel-aligned official Mojang sprite rectangle from the `1024x2048` atlas.
 pub fn push_sprite_rect(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
@@ -247,28 +293,7 @@ pub fn push_sprite_rect(
     src_h: u32,
     alpha: f32,
 ) {
-    let aw = ATLAS_WIDTH.to_f32()
-    let ah = ATLAS_HEIGHT.to_f32()
-    let u0 = src_x.to_f32() / aw
-    let v0 = src_y.to_f32() / ah
-    let u1 = (src_x + src_w).to_f32() / aw
-    let v1 = (src_y + src_h).to_f32() / ah
-
-    let x0 = px_to_ndc_x(dst_x, sw)
-    let y0 = px_to_ndc_y(dst_y, sh)
-    let x1 = px_to_ndc_x(dst_x + dst_w, sw)
-    let y1 = px_to_ndc_y(dst_y + dst_h, sh)
-    let base: u32 = verts.len().to_u32()
-    verts.push(HudVertex { x: x0, y: y0, u: u0, v: v0, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
-    verts.push(HudVertex { x: x0, y: y1, u: u0, v: v1, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
-    verts.push(HudVertex { x: x1, y: y1, u: u1, v: v1, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
-    verts.push(HudVertex { x: x1, y: y0, u: u1, v: v0, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
-    inds.push(base)
-    inds.push(base + 1u32)
-    inds.push(base + 2u32)
-    inds.push(base)
-    inds.push(base + 2u32)
-    inds.push(base + 3u32)
+    push_sprite_rect_tinted(mut verts, mut inds, sw, sh, dst_x, dst_y, dst_w, dst_h, src_x, src_y, src_w, src_h, 1.0f32, 1.0f32, 1.0f32, alpha)
 }
 
 priv fn push_textured_tile_quad_px(
@@ -308,7 +333,9 @@ priv fn push_textured_tile_quad_px(
     inds.push(base + 3u32)
 }
 
-/// Draws a crisp 3-face isometric voxel block icon centered inside a Vanilla hotbar slot.
+/// Draws a crisp 3-face isometric voxel block icon centered inside a Vanilla hotbar/container slot
+/// with exact Mojang `block/block.json` GUI display shading (`top=1.0`, `left=0.8`, `right=0.6`)
+/// and 2-layer grass_block side overlay compositing.
 pub fn push_iso_block_icon(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
@@ -333,8 +360,8 @@ pub fn push_iso_block_icon(
     let sgf = if side_tinted { gf } else { 1.0f32 }
     let sbf = if side_tinted { bf } else { 1.0f32 }
 
-    let dx = radius * 0.86f32
-    let dy = radius * 0.46f32
+    let dx = radius * 0.866f32
+    let dy = radius * 0.48f32
     let h = radius * 0.96f32
 
     let top_n = (cx, cy - h)
@@ -347,136 +374,73 @@ pub fn push_iso_block_icon(
     let bot_e = (cx + dx, cy + dy)
 
     push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_n, top_w, top_s, top_e, top_tile, rf, gf, bf)
-    push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_w, bot_w, bot_s, top_s, left_tile, srf * 0.84f32, sgf * 0.84f32, sbf * 0.84f32)
-    push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_s, bot_s, bot_e, top_e, right_tile, srf * 0.68f32, sgf * 0.68f32, sbf * 0.68f32)
-}
-
-priv fn glyph_5x7(ch: u8) -> u64 {
-    if ch == 48u8 { return 0x0e_95_95_95_0eu64 }
-    if ch == 49u8 { return 0x04_0c_04_04_04_04_0eu64 }
-    if ch == 50u8 { return 0x0e_11_01_02_04_08_1fu64 }
-    if ch == 51u8 { return 0x1e_01_01_0e_01_01_1eu64 }
-    if ch == 52u8 { return 0x02_06_0a_12_1f_02_02u64 }
-    if ch == 53u8 { return 0x1f_10_1e_01_01_11_0eu64 }
-    if ch == 54u8 { return 0x0e_10_1e_11_11_11_0eu64 }
-    if ch == 55u8 { return 0x1f_01_02_04_08_08_08u64 }
-    if ch == 56u8 { return 0x0e_11_11_0e_11_11_0eu64 }
-    if ch == 57u8 { return 0x0e_11_11_0f_01_02_0cu64 }
-
-    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
-    if c == 65u8 { return 0x0e_11_11_1f_11_11_11u64 }
-    if c == 66u8 { return 0x1e_11_11_1e_11_11_1eu64 }
-    if c == 67u8 { return 0x0e_11_10_10_10_11_0eu64 }
-    if c == 68u8 { return 0x1c_12_11_11_11_12_1cu64 }
-    if c == 69u8 { return 0x1f_10_10_1e_10_10_1fu64 }
-    if c == 70u8 { return 0x1f_10_10_1e_10_10_10u64 }
-    if c == 71u8 { return 0x0e_11_10_17_11_11_0fu64 }
-    if c == 72u8 { return 0x11_11_11_1f_11_11_11u64 }
-    if c == 73u8 { return 0x0e_04_04_04_04_04_0eu64 }
-    if c == 74u8 { return 0x07_02_02_02_12_12_0cu64 }
-    if c == 75u8 { return 0x11_12_14_18_14_12_11u64 }
-    if c == 76u8 { return 0x10_10_10_10_10_10_1fu64 }
-    if c == 77u8 { return 0x11_1b_15_15_11_11_11u64 }
-    if c == 78u8 { return 0x11_19_15_13_11_11_11u64 }
-    if c == 79u8 { return 0x0e_11_11_11_11_11_0eu64 }
-    if c == 80u8 { return 0x1e_11_11_1e_10_10_10u64 }
-    if c == 81u8 { return 0x0e_11_11_11_15_12_0du64 }
-    if c == 82u8 { return 0x1e_11_11_1e_14_12_11u64 }
-    if c == 83u8 { return 0x0f_10_10_0e_01_01_1eu64 }
-    if c == 84u8 { return 0x1f_04_04_04_04_04_04u64 }
-    if c == 85u8 { return 0x11_11_11_11_11_11_0eu64 }
-    if c == 86u8 { return 0x11_11_11_11_11_0a_04u64 }
-    if c == 87u8 { return 0x11_11_11_15_15_1b_11u64 }
-    if c == 88u8 { return 0x11_11_0a_04_0a_11_11u64 }
-    if c == 89u8 { return 0x11_11_0a_04_04_04_04u64 }
-    if c == 90u8 { return 0x1f_01_02_04_08_10_1fu64 }
-
-    if c == 58u8 { return 0x00_04_04_00_04_04_00u64 }
-    if c == 46u8 { return 0x00_00_00_00_00_06_06u64 }
-    if c == 44u8 { return 0x00_00_00_00_04_04_08u64 }
-    if c == 45u8 { return 0x00_00_00_1f_00_00_00u64 }
-    if c == 43u8 { return 0x00_04_04_1f_04_04_00u64 }
-    if c == 47u8 { return 0x01_01_02_04_08_10_10u64 }
-    if c == 40u8 { return 0x02_04_08_08_08_04_02u64 }
-    if c == 41u8 { return 0x08_04_02_02_02_04_08u64 }
-    if c == 60u8 { return 0x02_04_08_10_08_04_02u64 } // '<'
-    if c == 62u8 { return 0x08_04_02_01_02_04_08u64 } // '>'
-    if c == 91u8 { return 0x0e_08_08_08_08_08_0eu64 } // '['
-    if c == 93u8 { return 0x0e_02_02_02_02_02_0eu64 } // ']'
-    if c == 33u8 { return 0x04_04_04_04_04_00_04u64 } // '!'
-    if c == 63u8 { return 0x0e_11_01_02_04_00_04u64 } // '?'
-    if c == 95u8 { return 0x00_00_00_00_00_00_1fu64 } // '_'
-    if c == 39u8 { return 0x04_04_08_00_00_00_00u64 } // '\''
-    if c == 61u8 { return 0x00_00_1f_00_1f_00_00u64 } // '='
-    if c == 37u8 { return 0x18_19_02_04_08_13_03u64 } // '%'
-    if c == 59u8 { return 0x00_04_04_00_04_04_08u64 } // ';'
-    0u64
-}
-
-priv fn glyph_row(ch: u8, row: u64) -> u64 {
-    if ch == 48u8 {
-        if row == 0u64 || row == 6u64 { return 0x0eu64 }
-        if row == 1u64 { return 0x13u64 }
-        if row == 2u64 { return 0x15u64 }
-        if row == 3u64 { return 0x19u64 }
-        return 0x11u64
+    push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_w, bot_w, bot_s, top_s, left_tile, srf * 0.80f32, sgf * 0.80f32, sbf * 0.80f32)
+    push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_s, bot_s, bot_e, top_e, right_tile, srf * 0.60f32, sgf * 0.60f32, sbf * 0.60f32)
+    if m.overlay_side_tile != 0u32 {
+        push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_w, bot_w, bot_s, top_s, m.overlay_side_tile, rf * 0.80f32, gf * 0.80f32, bf * 0.80f32)
+        push_textured_tile_quad_px(mut verts, mut inds, sw, sh, top_s, bot_s, bot_e, top_e, m.overlay_side_tile, rf * 0.60f32, gf * 0.60f32, bf * 0.60f32)
     }
-    let packed = glyph_5x7(ch)
-    let shift = (6u64 - row) * 8u64
-    (packed >> shift) & 0x1fu64
 }
 
-pub fn push_text_5x7_colored(
+/// Measures the exact pixel width of `text` rendered with Mojang's `assets/minecraft/textures/font/ascii.png`
+/// at `scale` (where `1.0` = 1 Mojang GUI pixel, `gui_scale = 3.0` on 1080p).
+pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
+    let raw: [u8] = text
+    let total_px: u32 = 0u32
+    for i in 0u64..raw.len() {
+        total_px += reg.char_advance(raw[i])
+    }
+    total_px.to_f32() * scale
+}
+
+/// Renders authentic mixed-case Vanilla Minecraft 1.21.1 text directly from Mojang's
+/// `assets/minecraft/textures/font/ascii.png` bitmap sheet (`128x128`, 16x16 grid of 8x8 glyphs)
+/// with exact per-glyph pixel advance widths and optional Vanilla 1px drop shadow (`0.25x` RGB at `(+1, +1)`).
+pub fn push_mc_text(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
     sw: f32,
     sh: f32,
     x: f32,
     y: f32,
-    px_size: f32,
+    scale: f32,
     text: str,
     r: f32,
     g: f32,
     b: f32,
     a: f32,
+    shadow: bool,
+    reg: BakedRegistry,
 ) {
     let raw: [u8] = text
     let cx = x
-    let step = px_size * 6.0f32
     for i in 0u64..raw.len() {
         let ch = raw[i]
-        if ch != 32u8 {
-            for row in 0u64..7u64 {
-                let bits = glyph_row(ch, row)
-                if bits == 0u64 { continue }
-                let col: u64 = 0u64
-                while col < 5u64 {
-                    let mask = 1u64 << (4u64 - col)
-                    if (bits & mask) != 0u64 {
-                        let rx = cx + col.to_f32() * px_size
-                        let ry = y + row.to_f32() * px_size
-                        push_solid_rect(mut verts, mut inds, sw, sh, rx + px_size, ry + px_size, px_size, px_size, 0.08f32, 0.08f32, 0.08f32, a * 0.92f32)
-                        push_solid_rect(mut verts, mut inds, sw, sh, rx, ry, px_size, px_size, r, g, b, a)
-                    }
-                    col += 1u64
-                }
+        let adv = reg.char_advance(ch)
+        if ch > 32u8 && ch < 128u8 {
+            let cell_x = SPRITE_FONT_ASCII_X + (ch.to_u32() & 15u32) * 8u32
+            let cell_y = SPRITE_FONT_ASCII_Y + (ch.to_u32() >> 4u32) * 8u32
+            let raw_w = if adv > 1u32 { adv - 1u32 } else { 1u32 }
+            let draw_w = if raw_w > 8u32 { 8u32 } else { raw_w }
+            let dw = draw_w.to_f32() * scale
+            let dh = 8.0f32 * scale
+            if shadow {
+                push_sprite_rect_tinted(
+                    mut verts, mut inds, sw, sh,
+                    cx + scale, y + scale, dw, dh,
+                    cell_x, cell_y, draw_w, 8u32,
+                    r * 0.25f32, g * 0.25f32, b * 0.25f32, a,
+                )
             }
+            push_sprite_rect_tinted(
+                mut verts, mut inds, sw, sh,
+                cx, y, dw, dh,
+                cell_x, cell_y, draw_w, 8u32,
+                r, g, b, a,
+            )
         }
-        cx += step
+        cx += adv.to_f32() * scale
     }
-}
-
-priv fn push_text_5x7(
-    mut verts: Vec<HudVertex>,
-    mut inds: Vec<u32>,
-    sw: f32,
-    sh: f32,
-    x: f32,
-    y: f32,
-    px_size: f32,
-    text: str,
-) {
-    push_text_5x7_colored(mut verts, mut inds, sw, sh, x, y, px_size, text, 0.96f32, 0.96f32, 0.96f32, 1.0f32)
 }
 
 /// Draws a flat 16x16 real Mojang item sprite tile (e.g. `iron_pickaxe.png`) centered in a hotbar slot.
@@ -527,23 +491,23 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     if !state.container.is_open() && state.nameplates.len() > 0u64 {
         for ni in 0u64..state.nameplates.len() {
             let tag = state.nameplates[ni]
-            let dist_scale: f32 = if tag.dist < 10.0f32 {
+            let dist_scale: f32 = if tag.dist < 8.0f32 {
                 1.0f32
             } else if tag.dist > 44.0f32 {
-                0.55f32
+                0.50f32
             } else {
-                1.0f32 - ((tag.dist - 10.0f32) / 34.0f32) * 0.45f32
+                1.0f32 - ((tag.dist - 8.0f32) / 36.0f32) * 0.50f32
             }
-            let px = (if gui_scale >= 3.0f32 { 2.4f32 } else { 1.8f32 }) * dist_scale
-            let text_w = tag.name.len().to_f32() * px * 6.0f32
-            let pad_x = px * 3.0f32
-            let pad_y = px * 2.0f32
+            let sc = gui_scale * 0.85f32 * dist_scale
+            let text_w = mc_text_width(tag.name, sc, reg)
+            let pad_x = sc * 2.0f32
+            let pad_y = sc * 1.5f32
             let box_w = text_w + pad_x * 2.0f32
-            let box_h = px * 7.0f32 + pad_y * 2.0f32
+            let box_h = sc * 8.0f32 + pad_y * 2.0f32
             let bx = tag.screen_x - box_w * 0.5f32
             let by = tag.screen_y - box_h
-            push_solid_rect(mut vertices, mut indices, sw, sh, bx, by, box_w, box_h, 0.0f32, 0.0f32, 0.0f32, 0.42f32)
-            push_text_5x7_colored(mut vertices, mut indices, sw, sh, bx + pad_x, by + pad_y, px, tag.name, 1.0f32, 1.0f32, 1.0f32, 0.96f32)
+            push_solid_rect(mut vertices, mut indices, sw, sh, bx, by, box_w, box_h, 0.0f32, 0.0f32, 0.0f32, 0.25f32)
+            push_mc_text(mut vertices, mut indices, sw, sh, bx + pad_x, by + pad_y, sc, tag.name, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
         }
     }
 
@@ -591,7 +555,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             if tool_tile > 0u32 {
                 push_item_tile_icon(
                     mut vertices, mut indices, sw, sh,
-                    slot_cx, slot_cy, 15.0f32 * gui_scale,
+                    slot_cx, slot_cy, 16.0f32 * gui_scale,
                     tool_tile,
                 )
             } else {
@@ -767,57 +731,53 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             }
         }
 
-        // 5f. Vanilla lime-green XP level badge centered above XP bar when `xp_level > 0`
+        // 5f. Authentic Vanilla lime-green XP level badge with 1px black 4-way outline centered above XP bar
         if state.xp_level > 0 {
             let lvl_txt = "${state.xp_level}"
-            let px = gui_scale
-            let tw = lvl_txt.len().to_f32() * px * 6.0f32
+            let tw = mc_text_width(lvl_txt, gui_scale, reg)
             let lx = (sw - tw) * 0.5f32
-            let ly = sh - 36.5f32 * gui_scale
-            push_text_5x7_colored(mut vertices, mut indices, sw, sh, lx, ly, px, lvl_txt, 0.50f32, 1.0f32, 0.13f32, 1.0f32)
+            let ly = sh - 35.0f32 * gui_scale
+            push_mc_text(mut vertices, mut indices, sw, sh, lx + gui_scale, ly, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, lx - gui_scale, ly, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, lx, ly + gui_scale, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, lx, ly - gui_scale, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, lx, ly, gui_scale, lvl_txt, 0.502f32, 1.0f32, 0.125f32, 1.0f32, false, reg)
         }
     }
 
-    // 6. Clean Vanilla bottom-left live chat overlay (`SystemChat` / `PlayerChat` packets).
+    // 6. Authentic Vanilla bottom-left live chat overlay (`ascii.png`, 9px line height, 50% dark backdrop).
     if state.chat_lines.len() > 0u64 {
         let max_show: u64 = 6u64
         let total_lines = state.chat_lines.len()
         let start_idx: u64 = if total_lines > max_show { total_lines - max_show } else { 0u64 }
         let shown = total_lines - start_idx
-        let px = if gui_scale >= 3.0f32 { 2.0f32 } else { 1.5f32 }
-        let line_h = px * 10.5f32
-        let chat_x = 8.0f32 * gui_scale
-        let chat_bottom = sh - 52.0f32 * gui_scale
+        let line_h = 9.0f32 * gui_scale
+        let chat_x = 2.0f32 * gui_scale
+        let chat_bottom = sh - 48.0f32 * gui_scale
+        let box_w = 320.0f32 * gui_scale
+        let max_box_w = if box_w > sw * 0.52f32 { sw * 0.52f32 } else { box_w }
         for ci in 0u64..shown {
             let raw_txt = state.chat_lines[start_idx + ci]
             if raw_txt.is_empty() { continue }
-            let max_w = sw * 0.48f32
-            let char_w = px * 6.0f32
-            let max_chars = ((max_w - 14.0f32) / char_w).to_i64().to_u64()
-            let line_txt = if raw_txt.len() > max_chars && max_chars > 3u64 {
-                raw_txt[0u64..max_chars].clone()
-            } else {
-                raw_txt.clone()
-            }
             let row_from_bottom = (shown - 1u64 - ci).to_f32()
             let ly = chat_bottom - (row_from_bottom + 1.0f32) * line_h
-            let box_w = line_txt.len().to_f32() * char_w + 12.0f32
-            let clamped_w = if box_w > max_w { max_w } else { box_w }
+            let tw = mc_text_width(raw_txt, gui_scale, reg)
+            let w_needed = tw + 8.0f32 * gui_scale
+            let clamped_w = if w_needed > max_box_w { max_box_w } else { w_needed }
             push_solid_rect(mut vertices, mut indices, sw, sh, chat_x, ly, clamped_w, line_h, 0.0f32, 0.0f32, 0.0f32, 0.50f32)
-            push_text_5x7_colored(mut vertices, mut indices, sw, sh, chat_x + 6.0f32, ly + px * 1.5f32, px, line_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+            push_mc_text(mut vertices, mut indices, sw, sh, chat_x + 4.0f32 * gui_scale, ly + 0.5f32 * gui_scale, gui_scale, raw_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
         }
     }
 
     // 6.5 Interactive Vanilla bottom-left `T`-key live chat input bar (`ChatMessage 0x06` / `ChatCommand 0x04`).
     if state.chat_input_open {
-        let px = if gui_scale >= 3.0f32 { 2.0f32 } else { 1.5f32 }
-        let bar_h_in = px * 11.5f32
-        let in_x = 4.0f32 * gui_scale
-        let in_y = sh - bar_h_in - 4.0f32 * gui_scale
-        let in_w = sw - 8.0f32 * gui_scale
+        let bar_h_in = 12.0f32 * gui_scale
+        let in_x = 2.0f32 * gui_scale
+        let in_y = sh - bar_h_in - 2.0f32 * gui_scale
+        let in_w = sw - 4.0f32 * gui_scale
         push_solid_rect(mut vertices, mut indices, sw, sh, in_x, in_y, in_w, bar_h_in, 0.0f32, 0.0f32, 0.0f32, 0.72f32)
-        let prompt_txt = "> ${state.chat_input_text}_"
-        push_text_5x7_colored(mut vertices, mut indices, sw, sh, in_x + 8.0f32, in_y + px * 2.0f32, px, prompt_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        let prompt_txt = "${state.chat_input_text}_"
+        push_mc_text(mut vertices, mut indices, sw, sh, in_x + 4.0f32 * gui_scale, in_y + 2.0f32 * gui_scale, gui_scale, prompt_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
     }
 
     // 7. Optional Vanilla-style translucent grey F3 text (OFF by default!).
@@ -829,15 +789,15 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let line2 = "XYZ: ${x_txt} / ${y_txt} / ${z_txt}"
         let line3 = "C: ${state.visible_chunks}/${state.loaded_chunks}"
 
-        let px = 2.0f32
-        let lh = 18.0f32
+        let f3_s = gui_scale * 0.75f32
+        let lh = 9.0f32 * f3_s
         let lines: [str; 3] = [line1, line2, line3]
         for li in 0u64..3u64 {
             let txt = lines[li]
-            let bw = txt.len().to_f32() * px * 6.0f32 + 6.0f32
-            let ly = 6.0f32 + li.to_f32() * lh
-            push_solid_rect(mut vertices, mut indices, sw, sh, 4.0f32, ly, bw, lh - 1.0f32, 0.30f32, 0.30f32, 0.30f32, 0.56f32)
-            push_text_5x7(mut vertices, mut indices, sw, sh, 7.0f32, ly + 2.0f32, px, txt)
+            let bw = mc_text_width(txt, f3_s, reg) + 4.0f32 * f3_s
+            let ly = 2.0f32 * f3_s + li.to_f32() * lh
+            push_solid_rect(mut vertices, mut indices, sw, sh, 2.0f32 * f3_s, ly, bw, lh, 0.314f32, 0.314f32, 0.314f32, 0.56f32)
+            push_mc_text(mut vertices, mut indices, sw, sh, 4.0f32 * f3_s, ly + 0.5f32 * f3_s, f3_s, txt, 0.878f32, 0.878f32, 0.878f32, 1.0f32, false, reg)
         }
     }
 
@@ -878,11 +838,10 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             )
         }
         let btitle = if state.boss_bar.title.is_empty() { "Ender Dragon" } else { state.boss_bar.title }
-        let t_px = gui_scale
-        let tw = btitle.len().to_f32() * t_px * 6.0f32
+        let tw = mc_text_width(btitle, gui_scale, reg)
         let tx = (sw - tw) * 0.5f32
         let ty = by - 9.0f32 * gui_scale
-        push_text_5x7_colored(mut vertices, mut indices, sw, sh, tx, ty, t_px, btitle, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        push_mc_text(mut vertices, mut indices, sw, sh, tx, ty, gui_scale, btitle, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
     }
 
     // 8. Real Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`, `generic_54.png`, `furnace.png`, `enchanting_table.png`)

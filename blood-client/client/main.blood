@@ -107,6 +107,57 @@ priv fn selected_held_item(selected_slot: u32, slot_tool_tiles: [u32]) -> HeldIt
     HeldItemKind.Block { state_id: hotbar_slot_state(selected_slot) }
 }
 
+/// Single source of truth for the active held item: when server inventory is synced, ALWAYS
+/// matches `container.hotbar_item(selected_slot)` 1:1 so the first-person hand and hotbar slot
+/// NEVER disagree! Returns `.None` when the selected server hotbar slot is empty.
+pub fn resolve_held_item_synced(
+    selected_slot: u32,
+    container: ContainerScreenState,
+    slot_tool_tiles: [u32],
+) -> Option<HeldItemKind> {
+    if container.has_server_inventory {
+        let slot_item = container.hotbar_item(selected_slot)
+        if slot_item.is_empty() {
+            return .None
+        }
+        let (item_tile, blk_state) = vanilla_item_visual(slot_item.item_id)
+        if item_tile > 0u32 {
+            return .Some(HeldItemKind.Tool { tile_id: item_tile })
+        }
+        if blk_state > 0u16 {
+            return .Some(HeldItemKind.Block { state_id: blk_state })
+        }
+        return .None
+    }
+    .Some(selected_held_item(selected_slot, slot_tool_tiles))
+}
+
+priv fn parse_tool_item_id(name: str) -> i32 {
+    if name == "iron_pickaxe" { return 835 }
+    if name == "diamond_pickaxe" { return 840 }
+    if name == "iron_sword" { return 833 }
+    if name == "diamond_sword" { return 838 }
+    if name == "torch" { return 291 }
+    if name == "lantern" { return 1_214 }
+    0
+}
+
+priv fn upload_held_viewmodel_opt(
+    cam: Camera,
+    world: VoxelWorld,
+    reg: BakedRegistry,
+    item_opt: Option<HeldItemKind>,
+    walk_bob_phase: f32,
+    walk_bob_amp: f32,
+    swing_progress: f32,
+) -> u64 needs { WgpuHost } {
+    let .Some(item) = item_opt else {
+        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
+        return 0u64
+    }
+    upload_held_viewmodel(cam, world, reg, item, walk_bob_phase, walk_bob_amp, swing_progress)
+}
+
 priv fn upload_held_viewmodel(
     cam: Camera,
     world: VoxelWorld,
@@ -265,6 +316,7 @@ priv struct HeadlessConfig {
     open_ui_str: str
     verify_container_sync: bool
     show_f3: bool
+    enable_shadows: bool
     demo_edit: bool
     out_path: str
     width: u32
@@ -311,6 +363,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let open_ui_str = cfg.open_ui_str
     let verify_container_sync = cfg.verify_container_sync
     let show_f3 = cfg.show_f3
+    let enable_shadows = cfg.enable_shadows
     let demo_edit = cfg.demo_edit
     let out_path = cfg.out_path
     let width = cfg.width
@@ -859,11 +912,25 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         }
     }
 
+    // Keep hotbar slot 1:1 synced with `--held-tool` when explicitly requested for headless capture,
+    // so the selected hotbar slot and first-person held viewmodel ALWAYS display the exact same item!
+    let req_tool_item_id = parse_tool_item_id(held_tool_name)
+    if req_tool_item_id > 0 && live_container.has_server_inventory && !live_container.is_open() {
+        let h_idx = 36u64 + selected_slot.to_u64()
+        if h_idx < live_container.player_slots.len() && live_container.player_slots[h_idx].item_id != req_tool_item_id {
+            let cnt = if req_tool_item_id == 291 { 16 } else { 1 }
+            live_container.player_slots[h_idx] = ContainerSlotItem { item_id: req_tool_item_id, count: cnt, enchanted: false }
+        }
+    }
+
     // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
-    let held_item = selected_held_item(selected_slot, slot_tool_tiles.view_of())
-    let held_light = compute_held_light_params(cam, held_item, live_container.hotbar_item(selected_slot))
+    let held_item_opt = resolve_held_item_synced(selected_slot, live_container, slot_tool_tiles.view_of())
+    let held_light = match held_item_opt {
+        .Some(hi) => compute_held_light_params(cam, hi, live_container.hotbar_item(selected_slot)),
+        .None => HeldLightParams.none(),
+    }
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
-    let vm_tris = upload_held_viewmodel(cam, world, assets.registry, held_item, 0.0f32, 0.0f32, vm_swing)
+    let vm_tris = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing)
 
     // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
     let effective_tod: i64 = if time_of_day_override >= 0i64 {
@@ -881,7 +948,10 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         floor_f32_to_i32(cam.position.z),
     )
     let atmo = dimension_atmosphere_with_time(active_dim, eye_bi, sky)
-    let use_shadows = atmo.shadow_strength > 0.001f32
+    if !enable_shadows {
+        atmo.shadow_strength = 0.0f32
+    }
+    let use_shadows = enable_shadows && atmo.shadow_strength > 0.001f32
 
     // Pre-allocated zero-allocation 3-pass frustum + shadow caster draw-slot buffers.
     let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
@@ -1423,9 +1493,12 @@ priv fn run_interactive_window_client(
             sync_crack_overlay(mut world, false, 0, 0, 0, -1, mut crack_has, mut crack_bx, mut crack_by, mut crack_bz, mut crack_st)
         }
 
-        let held_item = selected_held_item(selected_slot, slot_tool_tiles.view_of())
-        let held_light = compute_held_light_params(cam, held_item, conn.container.hotbar_item(selected_slot))
-        let _ = upload_held_viewmodel(cam, world, assets.registry, held_item, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress)
+        let held_item_opt = resolve_held_item_synced(selected_slot, conn.container, slot_tool_tiles.view_of())
+        let held_light = match held_item_opt {
+            .Some(hi) => compute_held_light_params(cam, hi, conn.container.hotbar_item(selected_slot)),
+            .None => HeldLightParams.none(),
+        }
+        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress)
 
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
             last_pos_send_ns = now
@@ -1443,7 +1516,8 @@ priv fn run_interactive_window_client(
         let sky = compute_sky_cycle(conn.time_of_day, conn.rain_level)
         let active_sun = if conn.got_time_of_day { sky.sun_dir } else { sun_dir }
         let atmo = dimension_atmosphere_with_time(world.dimension, eye_bi, sky)
-        let use_shadows = atmo.shadow_strength > 0.001f32
+        atmo.shadow_strength = 0.0f32
+        let use_shadows = false
         if dim_has_clouds(world.dimension) && !world.clouds_active {
             world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.0f32)
         } else if !dim_has_clouds(world.dimension) && world.clouds_active {
@@ -1559,6 +1633,7 @@ pub fn main() -> u8 {
         let verify_container_sync = false
         let verify_audio_only = false
         let show_f3 = false
+        let enable_shadows = false
         let demo_edit = false
         let window_mode = false
         let force_headless = false
@@ -1574,6 +1649,9 @@ pub fn main() -> u8 {
                 i += 1u64
             } else if a == "--f3" {
                 show_f3 = true
+                i += 1u64
+            } else if a == "--shadows" {
+                enable_shadows = true
                 i += 1u64
             } else if a == "--demo-edit" {
                 demo_edit = true
@@ -1774,6 +1852,7 @@ pub fn main() -> u8 {
                 open_ui_str,
                 verify_container_sync,
                 show_f3,
+                enable_shadows,
                 demo_edit,
                 out_path,
                 width,

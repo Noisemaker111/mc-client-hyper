@@ -183,6 +183,35 @@ pub struct BakedRegistry {
     pub tile_player_head: u32
     pub tile_player_body: u32
     pub tile_player_legs: u32
+    pub font_advances: Vec<u8> = []
+    pub tile_row_masks: Vec<u32> = []
+}
+
+/// Returns true if 16x16 tile opacity bitmasks were extracted for `tile_id` from `client.jar`.
+pub fn BakedRegistry.has_tile_mask(reg: BakedRegistry, tile_id: u32) -> bool {
+    ((tile_id + 1u32).to_u64() * 16u64) <= reg.tile_row_masks.len()
+}
+
+/// Returns true if pixel `(px, py)` inside 16x16 atlas tile `tile_id` has alpha >= 128.
+pub fn BakedRegistry.tile_pixel_opaque(reg: BakedRegistry, tile_id: u32, px: u32, py: u32) -> bool {
+    if px >= 16u32 || py >= 16u32 { return false }
+    let idx = tile_id.to_u64() * 16u64 + py.to_u64()
+    if idx >= reg.tile_row_masks.len() { return false }
+    (reg.tile_row_masks[idx] & (1u32 << px)) != 0u32
+}
+
+/// Returns the exact Vanilla `ascii.png` pixel advance width for byte `ch` (e.g. space=4, `'i'`=2, `'l'`=3, `'A'`=6).
+pub fn BakedRegistry.char_advance(reg: BakedRegistry, ch: u8) -> u32 {
+    let idx = ch.to_u64()
+    if idx < reg.font_advances.len() && reg.font_advances[idx] > 0u8 {
+        return reg.font_advances[idx].to_u32()
+    }
+    if ch == 32u8 { return 4u32 }
+    if ch == 33u8 || ch == 46u8 || ch == 58u8 || ch == 59u8 || ch == 105u8 || ch == 124u8 { return 2u32 }
+    if ch == 39u8 || ch == 44u8 || ch == 108u8 || ch == 96u8 { return 3u32 }
+    if ch == 73u8 || ch == 91u8 || ch == 93u8 || ch == 116u8 || ch == 34u8 || ch == 42u8 { return 4u32 }
+    if ch == 40u8 || ch == 41u8 || ch == 60u8 || ch == 62u8 || ch == 102u8 || ch == 107u8 || ch == 123u8 || ch == 125u8 { return 5u32 }
+    6u32
 }
 
 pub fn BakedRegistry.model_for_state(reg: BakedRegistry, state_id: u16) -> BakedBlockModel {
@@ -2119,6 +2148,7 @@ pub fn build_vanilla_registry_with_packer(
     }
 
     let biomes = std.mem.replace(mut packer.biomes, BiomeColorTable { entries: [] })
+    let font_advances = std.mem.take(mut packer.font_advances)
     BakedRegistry {
         state_to_model,
         models,
@@ -2134,5 +2164,6 @@ pub fn build_vanilla_registry_with_packer(
         tile_player_head: TILE_PLAYER_HEAD,
         tile_player_body: TILE_PLAYER_BODY,
         tile_player_legs: TILE_PLAYER_LEGS,
+        font_advances,
     }
 }

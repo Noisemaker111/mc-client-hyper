@@ -108,16 +108,14 @@ pub fn pack_vertex_meta(
     )
 }
 
-/// Exact Vanilla Minecraft Overworld light curve mapping continuous level `0.0..15.0` -> `0..255`.
+/// Exact Vanilla Minecraft 1.21.1 `DimensionType.getBrightness(level)` curve (`l / (4 - 3*l)`)
+/// mapping continuous light level `0.0..15.0` -> `0..255`.
+/// Shader `VOXEL_WGSL` recovers exact continuous `level/15 = 4b / (1 + 3b)` for Mojang `LightTexture`.
 pub fn vanilla_light_to_u8(level_f: f32) -> u8 {
     let clamped = if level_f < 0.0f32 { 0.0f32 } else if level_f > 15.0f32 { 15.0f32 } else { level_f }
     let l = clamped / 15.0f32
     let base = l / (4.0f32 - 3.0f32 * l)
-    let inv = 1.0f32 - base
-    let inv2 = inv * inv
-    let boosted = 1.0f32 - inv2 * inv2
-    let curved = base * 0.65f32 + boosted * 0.35f32
-    let v = (curved * 255.0f32 + 0.5f32).to_i64()
+    let v = (base * 255.0f32 + 0.5f32).to_i64()
     if v < 0i64 { 0u8 } else if v > 255i64 { 255u8 } else { v.to_u8() }
 }
 
@@ -160,20 +158,22 @@ priv fn vertex_ao(side1: bool, side2: bool, corner: bool) -> u8 {
 }
 
 priv fn ao_factor(ao: u8) -> f32 {
-    if ao == 0u8 { return 0.52f32 }
-    if ao == 1u8 { return 0.70f32 }
-    if ao == 2u8 { return 0.85f32 }
+    if ao == 0u8 { return 0.48f32 }
+    if ao == 1u8 { return 0.66f32 }
+    if ao == 2u8 { return 0.83f32 }
     1.0f32
 }
 
+/// Exact Vanilla 1.21.1 `ClientLevel.getShade(Direction, true)` cardinal face multipliers:
+/// `up=1.0`, `north/south=0.8`, `east/west=0.6`, `down=0.5`, unshaded cross=`1.0`.
 pub fn face_directional_shade(face_dir: u32) -> f32 {
     if face_dir == 0u32 { return 1.00f32 }
     if face_dir == 1u32 { return 0.50f32 }
-    if face_dir == 2u32 { return 0.72f32 }
-    if face_dir == 3u32 { return 0.66f32 }
-    if face_dir == 4u32 { return 0.88f32 }
+    if face_dir == 2u32 { return 0.60f32 }
+    if face_dir == 3u32 { return 0.60f32 }
+    if face_dir == 4u32 { return 0.80f32 }
     if face_dir == 5u32 { return 0.80f32 }
-    0.94f32
+    1.00f32
 }
 
 priv fn push_lit_quad(
@@ -198,7 +198,7 @@ priv fn push_lit_quad(
     blk0: u8, blk1: u8, blk2: u8, blk3: u8,
 ) {
     let base: u32 = verts.len().to_u32()
-    let shade = if shade_on { face_directional_shade(face_dir) } else { 0.96f32 }
+    let shade = if shade_on { face_directional_shade(face_dir) } else { 1.00f32 }
     let c0 = pack_vertex_color(tr, tg, tb, shade * ao_factor(ao0))
     let c1 = pack_vertex_color(tr, tg, tb, shade * ao_factor(ao1))
     let c2 = pack_vertex_color(tr, tg, tb, shade * ao_factor(ao2))
@@ -1519,9 +1519,9 @@ pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], center_x: f32, center_z: f
     let base_gx = (center_x / cell_sz).to_i64().to_i32()
     let base_gz = (center_z / cell_sz).to_i64().to_i32()
     let radius: i32 = 28
-    let c_bot = pack_vertex_color(255u8, 255u8, 255u8, 0.72f32)
-    let c_ew = pack_vertex_color(255u8, 255u8, 255u8, 0.88f32)
-    let c_ns = pack_vertex_color(255u8, 255u8, 255u8, 0.82f32)
+    let c_bot = pack_vertex_color(255u8, 255u8, 255u8, 0.70f32)
+    let c_ew = pack_vertex_color(255u8, 255u8, 255u8, 0.80f32)
+    let c_ns = pack_vertex_color(255u8, 255u8, 255u8, 0.90f32)
 
     for dz in -radius..=radius {
         for dx in -radius..=radius {

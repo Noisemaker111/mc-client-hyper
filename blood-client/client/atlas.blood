@@ -321,6 +321,21 @@ pub const ENTITY_SHEET_ENDERMAN_Y: u32 = 1_024u32
 pub const ENTITY_SHEET_ENDERMAN_EYES_X: u32 = 784u32
 pub const ENTITY_SHEET_ENDERMAN_EYES_Y: u32 = 1_024u32
 
+// Vanilla 1.21.1 1:1 visual parity sheets in the lower atlas band (`y = 1200..1456`, zero overlap):
+//   - Real Mojang bitmap font `assets/minecraft/textures/font/ascii.png` (`128x128`, 16x16 grid of 8x8 glyphs)
+//   - Real Mojang slim-arm player skin `assets/minecraft/textures/entity/player/slim/alex.png` (`64x64`)
+//   - Separate emissive Ender Dragon eyes sheet `assets/minecraft/textures/entity/enderdragon/dragon_eyes.png` (`256x256`)
+pub const SPRITE_FONT_ASCII_X: u32 = 0u32
+pub const SPRITE_FONT_ASCII_Y: u32 = 1_200u32
+pub const SPRITE_FONT_ASCII_W: u32 = 128u32
+pub const SPRITE_FONT_ASCII_H: u32 = 128u32
+
+pub const ENTITY_SHEET_ALEX_X: u32 = 144u32
+pub const ENTITY_SHEET_ALEX_Y: u32 = 1_200u32
+
+pub const ENTITY_SHEET_DRAGON_EYES_X: u32 = 256u32
+pub const ENTITY_SHEET_DRAGON_EYES_Y: u32 = 1_200u32
+
 @derive(Copy, Eq, Show)
 pub enum AtlasError {
     ReadFailed
@@ -370,6 +385,8 @@ pub struct LoadedVanillaAssets {
     pub has_real_station_guis: bool
     pub has_real_enderman: bool
     pub has_real_chest: bool = false
+    pub has_real_font: bool = false
+    pub has_real_alex: bool = false
     pub entity_sheets_loaded: u64
     pub source_label: str
     pub jar_tiles_loaded: u64
@@ -699,6 +716,9 @@ pub struct DynamicAtlasPacker {
     pub has_real_station_guis: bool
     pub has_real_enderman: bool
     pub has_real_chest: bool
+    pub has_real_font: bool
+    pub has_real_alex: bool
+    pub font_advances: Vec<u8>
     pub clouds_bitmap: Vec<u8>
 }
 
@@ -744,6 +764,52 @@ pub fn DynamicAtlasPacker.new_from_jar(
         blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_STEVE_X, ENTITY_SHEET_STEVE_Y, 64u32, 64u32, steve)
         loaded += 3u64
         ent_loaded += 1u64
+    }
+    let alex_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/player/slim/alex.png") is .Some(alex) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_ALEX_X, ENTITY_SHEET_ALEX_Y, 64u32, 64u32, alex)
+        loaded += 1u64
+        alex_ok = true
+    }
+
+    // Load official Mojang `assets/minecraft/textures/font/ascii.png` (128x128) and compute exact
+    // Vanilla `BitmapProvider` trimmed pixel advance widths for every glyph `0..255`!
+    let font_ok = false
+    let font_advances: Vec<u8> = Vec.filled<u8>(256u64, 6u8)
+    font_advances[32u64] = 4u8
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/font/ascii.png") is .Some(fimg) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_FONT_ASCII_X, SPRITE_FONT_ASCII_Y, SPRITE_FONT_ASCII_W, SPRITE_FONT_ASCII_H, fimg)
+        if fimg.w >= 128u32 && fimg.h >= 128u32 {
+            for ch in 0u32..256u32 {
+                if ch == 32u32 {
+                    font_advances[32u64] = 4u8
+                    continue
+                }
+                let cell_x = (ch & 15u32) * 8u32
+                let cell_y = (ch >> 4u32) * 8u32
+                let max_col: i32 = -1
+                for gx in 0u32..8u32 {
+                    let any_px = for gy in 0u32..8u32 {
+                        let si: u64 = ((cell_y + gy).to_u64() * fimg.w.to_u64() + (cell_x + gx).to_u64()) * 4u64
+                        if fimg.pixels[si + 3u64] > 0u8 {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if any_px {
+                        max_col = gx.to_i32()
+                    }
+                }
+                if max_col >= 0 {
+                    font_advances[ch.to_u64()] = (max_col + 2).to_u8()
+                } else {
+                    font_advances[ch.to_u64()] = 4u8
+                }
+            }
+        }
+        font_ok = true
+        loaded += 1u64
     }
     let mob_sheets: Vec<(str, u32, u32, u32, u32)> = [
         ("assets/minecraft/textures/entity/cow/cow.png", ENTITY_SHEET_COW_X, ENTITY_SHEET_COW_Y, 64u32, 32u32),
@@ -962,6 +1028,7 @@ pub fn DynamicAtlasPacker.new_from_jar(
         blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_DRAGON_X, ENTITY_SHEET_DRAGON_Y, ENTITY_SHEET_DRAGON_W, ENTITY_SHEET_DRAGON_H, dr_img)
         if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/enderdragon/dragon_eyes.png") is .Some(eyes_img) {
             blit_sprite_overlay_opaque(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_DRAGON_X, ENTITY_SHEET_DRAGON_Y, ENTITY_SHEET_DRAGON_W, ENTITY_SHEET_DRAGON_H, eyes_img)
+            blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), ENTITY_SHEET_DRAGON_EYES_X, ENTITY_SHEET_DRAGON_EYES_Y, ENTITY_SHEET_DRAGON_W, ENTITY_SHEET_DRAGON_H, eyes_img)
             loaded += 1u64
         }
         loaded += 1u64
@@ -1119,6 +1186,9 @@ pub fn DynamicAtlasPacker.new_from_jar(
         has_real_station_guis: station_guis_ok,
         has_real_enderman: enderman_ok,
         has_real_chest: chest_ok,
+        has_real_font: font_ok,
+        has_real_alex: alex_ok,
+        font_advances,
         clouds_bitmap,
     }
 }
@@ -1374,10 +1444,31 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     let has_station_guis = packer.has_real_station_guis
     let has_enderman = packer.has_real_enderman
     let has_chest = packer.has_real_chest
+    let has_font = packer.has_real_font
+    let has_alex = packer.has_real_alex
     let tiles_loaded = packer.jar_tiles_loaded
     let ent_loaded = packer.entity_sheets_loaded
     let clouds_bitmap = std.mem.take(mut packer.clouds_bitmap)
     let anims = std.mem.take(mut packer.animated_tiles)
+    // Extract 16-row opacity bitmasks for every packed 16x16 tile so Mojang `ItemModelGenerator`
+    // 3D held-item extrusion builds watertight solid side walls with zero slice gaps!
+    let tile_count = packer.next_tile.to_u64()
+    let row_masks: Vec<u32> = Vec.filled<u32>(tile_count * 16u64, 0u32)
+    for tid in 0u64..tile_count {
+        let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let ty = (tid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        for py in 0u64..16u64 {
+            let mask: u32 = 0u32
+            for px in 0u64..16u64 {
+                let off = ((ty + py) * ATLAS_WIDTH.to_u64() + (tx + px)) * 4u64 + 3u64
+                if off < packer.pixels.len() && packer.pixels[off] >= 128u8 {
+                    mask = mask | (1u32 << px.to_u32())
+                }
+            }
+            row_masks[tid * 16u64 + py] = mask
+        }
+    }
+    reg.tile_row_masks = move row_masks
     let atlas_img = packer.into_image()
     LoadedVanillaAssets {
         atlas_img,
@@ -1399,6 +1490,8 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
         has_real_station_guis: has_station_guis,
         has_real_enderman: has_enderman,
         has_real_chest: has_chest,
+        has_real_font: has_font,
+        has_real_alex: has_alex,
         entity_sheets_loaded: ent_loaded,
         source_label: source_label.clone(),
         jar_tiles_loaded: tiles_loaded,

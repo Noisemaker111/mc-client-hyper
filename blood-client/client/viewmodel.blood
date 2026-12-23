@@ -389,14 +389,15 @@ pub fn build_held_viewmodel_mesh(
             let sg = if side_tinted { tg } else { 255u8 }
             let sb = if side_tinted { tb } else { 255u8 }
 
-            // Iconic Vanilla held block placement in lower-right foreground (45 deg yaw, gentle dip)
-            let off_r = 0.54f32 + bob_x - sw_sqrt * 0.22f32
-            let off_u = -0.44f32 + bob_y + sw_lin * 0.14f32 - sw_sqrt * 0.08f32
-            let off_f = 0.96f32 + sw_sqrt * 0.12f32
+            // Exact Mojang `models/block/block.json` `firstperson_righthand`:
+            // base arm translate (+0.56, -0.52, -0.72), rotY(45 deg), scale(0.40) at Vanilla 70 deg FOV.
+            let off_r = 0.56f32 + bob_x - sw_sqrt * 0.22f32
+            let off_u = -0.52f32 + bob_y + sw_lin * 0.14f32 - sw_sqrt * 0.08f32
+            let off_f = 0.72f32 + sw_sqrt * 0.12f32
             let yaw = 0.785398f32 + sw_sqrt * 0.42f32
-            let pitch = -0.14f32 - sw_sqrt * 0.85f32
-            let roll = 0.04f32 - sw_sqrt * 0.22f32
-            let scale: f32 = 0.30f32
+            let pitch = 0.0f32 - sw_sqrt * 0.85f32
+            let roll = 0.0f32 - sw_sqrt * 0.22f32
+            let scale: f32 = 0.40f32
 
             let p000 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32, -0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
             let p001 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32,  0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
@@ -420,37 +421,91 @@ pub fn build_held_viewmodel_mesh(
             return ChunkMesh { vertices, indices, raw_exposed_faces: 6u64, greedy_quads: 6u64 }
         },
         HeldItemKind.Tool { tile_id } => {
-            // Upright luminous handheld Torch/Lantern vs angled 3D Vanilla tool (`iron_pickaxe`, `iron_sword`)
+            // Exact Mojang `ItemInHandRenderer` + `models/item/handheld.json` / `generated.json`
+            // `firstperson_righthand`: `rotation: [0, -90, 25]`, `translation: [1.13, 3.2, 1.13]`, `scale: [0.68, 0.68, 0.68]`
+            // on top of base arm offset `(+0.56, -0.52, -0.72)`!
+            // Negative `yaw` aims the blade tip (`+X,+Y`) FORWARD away from the camera (`+fwd`),
+            // while positive `+25 deg` `roll` stands the diagonal sword/pickaxe cleanly upright in bottom-right!
             let is_light_src = tile_id == TILE_ITEM_TORCH || tile_id == TILE_ITEM_LANTERN
             let eff_blk8: u8 = if is_light_src { 255u8 } else { blk8 }
-            let off_r = (if is_light_src { 0.56f32 } else { 0.56f32 }) + bob_x - sw_sqrt * 0.28f32
-            let off_u = (if is_light_src { -0.39f32 } else { -0.36f32 }) + bob_y + sw_lin * 0.14f32 - sw_sqrt * 0.14f32
-            let off_f = (if is_light_src { 0.88f32 } else { 0.86f32 }) + sw_sqrt * 0.16f32
-            let yaw = (if is_light_src { 0.44f32 } else { 1.22f32 }) + sw_sqrt * 0.35f32
-            let pitch = (if is_light_src { -0.14f32 } else { -0.22f32 }) - sw_sqrt * 1.15f32
-            let roll = (if is_light_src { -0.10f32 } else { -0.25f32 }) - sw_sqrt * 0.25f32
-            let scale: f32 = if is_light_src { 0.48f32 } else { 0.68f32 }
+            let off_r = (if is_light_src { 0.62f32 } else { 0.63f32 }) + bob_x - sw_sqrt * 0.26f32
+            let off_u = (if is_light_src { -0.35f32 } else { -0.35f32 }) + bob_y + sw_lin * 0.14f32 - sw_sqrt * 0.14f32
+            let off_f = (if is_light_src { 0.74f32 } else { 0.72f32 }) + sw_sqrt * 0.14f32
+            let yaw = (if is_light_src { -1.16f32 } else { -1.36f32 }) + sw_sqrt * 0.35f32
+            let pitch = (if is_light_src { 0.04f32 } else { 0.04f32 }) - sw_sqrt * 1.10f32
+            let roll = (if is_light_src { 0.16f32 } else { 0.436332f32 }) - sw_sqrt * 0.25f32
+            let scale: f32 = if is_light_src { 0.54f32 } else { 0.64f32 }
 
-            // 5 stacked thin slices across thickness [-0.032..+0.032] for crisp 3D depth silhouette
+            // True Mojang `ItemModelGenerator` watertight 3D voxel extrusion (`1/16`-block thickness `[-0.03125..+0.03125]`):
+            // 2 main front/back faces + solid perpendicular edge rim quads for every exposed opaque pixel!
             let quads: u64 = 0u64
-            for li in 0i32..5i32 {
-                let lz = -0.032f32 + li.to_f32() * 0.016f32
-                let fd: u32 = if li == 0 || li == 4 { 0u32 } else { 2u32 }
-                let q0 = transform_vm_point(cam.position, right, up, fwd, -0.5f32,  0.5f32, lz, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                let q1 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32, lz, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                let q2 = transform_vm_point(cam.position, right, up, fwd,  0.5f32, -0.5f32, lz, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                let q3 = transform_vm_point(cam.position, right, up, fwd,  0.5f32,  0.5f32, lz, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                push_lit_quad(
-                    mut vertices, mut indices,
-                    q0, q1, q2, q3,
-                    0.0f32, 0.0f32, 1.0f32, 1.0f32,
-                    tile_id, fd, PASS_CUTOUT, true, true,
-                    255u8, 255u8, 255u8,
-                    3u8, 3u8, 3u8, 3u8,
-                    sky8, sky8, sky8, sky8,
-                    eff_blk8, eff_blk8, eff_blk8, eff_blk8,
-                )
-                quads += 1u64
+            let half_t: f32 = 0.03125f32
+            // Front face (`+half_t`) and back face (`-half_t`)
+            let f0 = transform_vm_point(cam.position, right, up, fwd, -0.5f32,  0.5f32,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            let f1 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            let f2 = transform_vm_point(cam.position, right, up, fwd,  0.5f32, -0.5f32,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            let f3 = transform_vm_point(cam.position, right, up, fwd,  0.5f32,  0.5f32,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            push_lit_quad(mut vertices, mut indices, f0, f1, f2, f3, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
+            let b0 = transform_vm_point(cam.position, right, up, fwd, -0.5f32,  0.5f32, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            let b1 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            let b2 = transform_vm_point(cam.position, right, up, fwd,  0.5f32, -0.5f32, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            let b3 = transform_vm_point(cam.position, right, up, fwd,  0.5f32,  0.5f32, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            push_lit_quad(mut vertices, mut indices, b0, b1, b2, b3, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 4u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
+            quads += 2u64
+
+            // Watertight 4-direction silhouette pixel-edge extrusion walls (`ItemModelGenerator.createSideElements`)
+            if reg.has_tile_mask(tile_id) {
+                let step: f32 = 1.0f32 / 16.0f32
+                for py in 0u32..16u32 {
+                    for px in 0u32..16u32 {
+                        if !reg.tile_pixel_opaque(tile_id, px, py) { continue }
+                        let lx0 = -0.5f32 + px.to_f32() * step
+                        let lx1 = lx0 + step
+                        let ly1 =  0.5f32 - py.to_f32() * step
+                        let ly0 = ly1 - step
+                        let u0 = (px.to_f32() + 0.25f32) * step
+                        let u1 = (px.to_f32() + 0.75f32) * step
+                        let v0 = (py.to_f32() + 0.25f32) * step
+                        let v1 = (py.to_f32() + 0.75f32) * step
+
+                        // Left (-X) exposed edge
+                        if px == 0u32 || !reg.tile_pixel_opaque(tile_id, px - 1u32, py) {
+                            let e0 = transform_vm_point(cam.position, right, up, fwd, lx0, ly1, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e1 = transform_vm_point(cam.position, right, up, fwd, lx0, ly0, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e2 = transform_vm_point(cam.position, right, up, fwd, lx0, ly0,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e3 = transform_vm_point(cam.position, right, up, fwd, lx0, ly1,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 3u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
+                            quads += 1u64
+                        }
+                        // Right (+X) exposed edge
+                        if px == 15u32 || !reg.tile_pixel_opaque(tile_id, px + 1u32, py) {
+                            let e0 = transform_vm_point(cam.position, right, up, fwd, lx1, ly1,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e1 = transform_vm_point(cam.position, right, up, fwd, lx1, ly0,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e2 = transform_vm_point(cam.position, right, up, fwd, lx1, ly0, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e3 = transform_vm_point(cam.position, right, up, fwd, lx1, ly1, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 2u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
+                            quads += 1u64
+                        }
+                        // Top (+Y) exposed edge
+                        if py == 0u32 || !reg.tile_pixel_opaque(tile_id, px, py - 1u32) {
+                            let e0 = transform_vm_point(cam.position, right, up, fwd, lx0, ly1, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e1 = transform_vm_point(cam.position, right, up, fwd, lx0, ly1,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e2 = transform_vm_point(cam.position, right, up, fwd, lx1, ly1,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e3 = transform_vm_point(cam.position, right, up, fwd, lx1, ly1, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 0u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
+                            quads += 1u64
+                        }
+                        // Bottom (-Y) exposed edge
+                        if py == 15u32 || !reg.tile_pixel_opaque(tile_id, px, py + 1u32) {
+                            let e0 = transform_vm_point(cam.position, right, up, fwd, lx0, ly0,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e1 = transform_vm_point(cam.position, right, up, fwd, lx0, ly0, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e2 = transform_vm_point(cam.position, right, up, fwd, lx1, ly0, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            let e3 = transform_vm_point(cam.position, right, up, fwd, lx1, ly0,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
+                            push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 1u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
+                            quads += 1u64
+                        }
+                    }
+                }
             }
             for v in mut vertices {
                 v.packed_meta = v.packed_meta | 128u32

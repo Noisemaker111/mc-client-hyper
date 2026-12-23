@@ -862,8 +862,8 @@ test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron g
     world.upsert_entity(RemoteEntity { entity_id: 10, entity_type: ENTITY_TYPE_HORSE, x: 20.0, y: 64.0, z: 2.0, yaw_deg: 200.0f32, pitch_deg: 0.0f32, head_yaw_deg: 200.0f32, walk_phase: 1.7f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
 
     let mesh = build_entities_mob_mesh(world, assets.registry, 0.0f32)
-    // 54(cow) + 42(pig) + 72(sheep) + 36(zombie) + 42(skeleton+bow) + 36(creeper) + 102(villager+plains) + 48(iron_golem) + 48(chicken) + 66(horse) = 546 quads!
-    assert mesh.greedy_quads == 546u64
+    // 54(cow) + 42(pig) + 72(sheep) + 36(zombie) + 46(skeleton+5-slice bow) + 36(creeper) + 102(villager+plains) + 48(iron_golem) + 48(chicken) + 66(horse) = 550 quads!
+    assert mesh.greedy_quads == 550u64
     for i in 0u64..mesh.vertices.len() {
         let v = mesh.vertices[i]
         if v.tile_id == TILE_ITEM_BOW {
@@ -878,7 +878,7 @@ test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron g
     world.upsert_entity(RemoteEntity { entity_id: 11, entity_type: ENTITY_TYPE_ITEM, x: 22.0, y: 64.0, z: 2.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_OAK_PLANKS, villager_prof: VILLAGER_PROF_NONE })
     let m_t0 = build_entities_mob_mesh(world, assets.registry, 0.0f32)
     let m_t1 = build_entities_mob_mesh(world, assets.registry, 0.6f32)
-    assert m_t0.greedy_quads == 552u64 && m_t1.greedy_quads == 552u64
+    assert m_t0.greedy_quads == 556u64 && m_t1.greedy_quads == 556u64
     let last_i = m_t0.vertices.len() - 1u64
     assert (m_t0.vertices[last_i].x - m_t1.vertices[last_i].x).abs() > 0.01f32
     assert (m_t0.vertices[last_i].y - m_t1.vertices[last_i].y).abs() > 0.01f32
@@ -893,7 +893,8 @@ test "first-person held block and tool viewmodel, timed survival mining, and des
     let vm_swing = build_held_viewmodel_mesh(cam, HeldItemKind.Block { state_id: STATE_OAK_PLANKS }, 1.2f32, 1.0f32, 0.35f32, 255u8, 0u8, assets.registry)
     let vm_tool = build_held_viewmodel_mesh(cam, HeldItemKind.Tool { tile_id: TILE_ITEM_IRON_PICKAXE }, 0.0f32, 0.0f32, 0.0f32, 255u8, 0u8, assets.registry)
     assert vm_idle.greedy_quads == 6u64
-    assert vm_tool.greedy_quads == 5u64
+    // Watertight Mojang ItemModelGenerator extrusion on solid 16x16 test tile: 2 front/back + 64 perimeter edge quads
+    assert vm_tool.greedy_quads == 66u64
     assert (vm_idle.vertices[0u64].x - vm_swing.vertices[0u64].x).abs() > 0.05f32
 
     // 2. Timed survival mining progression (`StartDig -> stage 0..9 -> FinishDig`)
@@ -1492,7 +1493,7 @@ test "Phase 11 GPU particle emitter (flame/smoke/portal) and Furnace + Enchantin
     st_e.apply_set_data(4u8, 7i16, 1i16)
     st_e.apply_set_data(4u8, 8i16, 2i16)
     st_e.apply_set_data(4u8, 9i16, 4i16)
-    assert format_enchant_clue(32i16, 4i16) == "SHARPNESS IV"
+    assert format_enchant_clue(32i16, 4i16) == "Sharpness IV"
 
     let (pw, ph) = container_panel_size(CONTAINER_ENCHANTING)
     let px = (1920.0f32 - pw * 3.0f32) * 0.5f32
@@ -1579,8 +1580,8 @@ test "Phase 12 hostile night mobs (Enderman glowing eyes, Skeleton bow, Creeper,
     }
     assert world.entities.len() == 4u64
     let mesh = build_entities_mob_mesh(world, reg, 0.75f32)
-    // Creeper (36) + Zombie (36) + Skeleton w/ 3D bow (42) + Enderman w/ glowing eyes (43) = 157 quads!
-    assert mesh.greedy_quads == 157u64
+    // Creeper (36) + Zombie (36) + Skeleton w/ 5-slice 3D bow (46) + Enderman w/ glowing eyes (43) = 161 quads!
+    assert mesh.greedy_quads == 161u64
     // Verify Enderman glowing eye quad has emissive bit (128 | 64) + full sky/blk light (255, 255)
     let has_emissive = false
     for vi in 0u64..mesh.vertices.len() {
@@ -1780,4 +1781,61 @@ test "Phase 13 Trial Spawner, Vault, and Lit Furnace GPU particles plus live Fur
     let inds: Vec<u32> = []
     append_container_overlay_mesh(mut verts, mut inds, 1920.0f32, 1080.0f32, 4.0f32, st, 12, false, reg)
     assert verts.len() >= 60u64 && inds.len() >= 90u64
+}
+
+test "Vanilla 1.21.1 1:1 visual parity: Mojang ascii.png font, LightTexture shading, Alex slim arms, and hotbar sync" {
+    // 1. Exact Vanilla directional face shade multipliers (`up=1.0, down=0.5, N/S=0.8, E/W=0.6`)
+    assert face_directional_shade(0u32) == 1.00f32
+    assert face_directional_shade(1u32) == 0.50f32
+    assert face_directional_shade(2u32) == 0.60f32 && face_directional_shade(3u32) == 0.60f32
+    assert face_directional_shade(4u32) == 0.80f32 && face_directional_shade(5u32) == 0.80f32
+
+    // 2. Exact Vanilla dark End atmosphere (`#100C14`, shadow_strength = 0)
+    let end_atmo = dimension_atmosphere(DIM_END, BIOME_THE_END)
+    assert end_atmo.shadow_strength == 0.0f32 && end_atmo.fog_r < 0.08f32 && end_atmo.fog_b < 0.10f32
+
+    // 3. Hotbar <-> viewmodel 1:1 sync: server hotbar item drives held viewmodel (never mismatched!)
+    let st = ContainerScreenState.new()
+    st.has_server_inventory = true
+    st.player_slots[36u64 + 2u64] = ContainerSlotItem { item_id: 838, count: 1, enchanted: false } // diamond_sword
+    let tools = Vec.filled<u32>(HOTBAR_SLOTS.to_u64(), 0u32)
+    let resolved = resolve_held_item_synced(2u32, st, tools.view_of())
+    assert resolved == .Some(HeldItemKind.Tool { tile_id: TILE_ITEM_DIAMOND_SWORD })
+    // Empty server slot -> no phantom held item
+    assert resolve_held_item_synced(0u32, st, tools.view_of()) == .None
+
+    // 4. Real Mojang `ascii.png` bitmap font & `alex.png` slim player skin from local 1.21.1/client.jar
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_font && assets.has_real_alex
+            let reg = assets.registry
+            // Proportional Mojang glyph advances: 'i' is narrow (2px), 'l' is 3px, 'A' is 6px, space is 4px
+            assert reg.char_advance(105u8) == 2u32
+            assert reg.char_advance(108u8) == 3u32
+            assert reg.char_advance(65u8) == 6u32
+            assert reg.char_advance(32u8) == 4u32
+            assert mc_text_width("Ender Dragon", 3.0f32, reg) > mc_text_width("Alex", 3.0f32, reg)
+
+            // Verify textured `ascii.png` HUD vertices (u >= 0.0, not flat solid rectangles!)
+            let hv: Vec<HudVertex> = []
+            let hi: Vec<u32> = []
+            push_mc_text(mut hv, mut hi, 1920.0f32, 1080.0f32, 100.0f32, 100.0f32, 3.0f32, "Ender Dragon", 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+            assert hv.len() == 88u64 && hv[0u64].u >= 0.0f32 && hv[0u64].v >= (SPRITE_FONT_ASCII_Y.to_f32() / ATLAS_HEIGHT.to_f32())
+
+            // Verify Alex uses `ENTITY_SHEET_ALEX` slim model (12 boxes w/ 2nd skin layers = 72 quads)
+            let w = VoxelWorld.new()
+            w.entities.insert(99, RemoteEntity {
+                entity_id: 99, entity_type: ENTITY_TYPE_PLAYER,
+                x: 0.0f64, y: 64.0f64, z: 0.0f64,
+                yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+                walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8,
+            })
+            w.entity_names.insert(99, "Alex")
+            let am = build_entities_mob_mesh(w, reg, 0.0f32)
+            assert am.greedy_quads == 72u64
+            let alex_v_min = ENTITY_SHEET_ALEX_Y.to_f32() / ATLAS_HEIGHT.to_f32()
+            assert am.vertices[0u64].v >= alex_v_min
+        }
+    }
 }
