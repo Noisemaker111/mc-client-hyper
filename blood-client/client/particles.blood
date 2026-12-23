@@ -64,6 +64,8 @@ pub fn block_particle_emitter_kind(st: u16) -> u8 {
     if (st >= 18_514u16 && st <= 18_577u16) || (st >= 2_391u16 && st <= 2_872u16) { return 6u8 }
     if st >= 18_506u16 && st <= 18_513u16 { return 7u8 }
     if st == 5_864u16 || st == 5_865u16 || st == 7_406u16 || st == 7_389u16 { return 8u8 }
+    // Mob spawner (`2873`): active orange flames + rising dark smoke wisps (e.g. Nether Fortress Blaze Spawner!)
+    if st == 2_873u16 { return 10u8 }
     // Lit furnace / blast_furnace / smoker states (even offsets in MC 1.21.1 are `lit=true`: 4295, 4297, 4299, 4301)
     if (st >= 4_295u16 && st <= 4_302u16 && (st & 1u16) == 1u16)
         || (st >= 18_421u16 && st <= 18_436u16 && (st & 1u16) == 1u16)
@@ -234,11 +236,66 @@ pub fn build_world_particles(
                                     0.17f32, PARTICLE_KIND_FLAME, 0.0f32, phase, 0.90f32,
                                 )
                                 flame_cnt += 1u32
+                            } else if em == 10u8 {
+                                // Mob Spawner (e.g. Nether Fortress Blaze Spawner): glowing flame sparks + rising smoke!
+                                for fi in 0u32..3u32 {
+                                    let hf = particle_pos_hash(wx, wy, wz, 60u32 + fi)
+                                    let pf = (hf & 1023u32).to_f32() / 1024.0f32
+                                    let ang = pf * 6.28318f32 + anim_time * 2.2f32
+                                    let rad = 0.25f32 + (fi.to_f32() * 0.14f32)
+                                    let age = fract_f32(anim_time * 0.95f32 + pf)
+                                    push_particle_instance(
+                                        mut out, mut count,
+                                        wx.to_f32() + 0.5f32 + std.f32.cos(ang) * rad,
+                                        wy.to_f32() + 0.35f32 + age * 0.65f32,
+                                        wz.to_f32() + 0.5f32 + std.f32.sin(ang) * rad,
+                                        0.21f32, PARTICLE_KIND_FLAME, 0.0f32, pf, 0.96f32,
+                                    )
+                                    flame_cnt += 1u32
+                                }
+                                let hs = particle_pos_hash(wx, wy, wz, 70u32)
+                                let ps = (hs & 1023u32).to_f32() / 1024.0f32
+                                let sage = fract_f32(anim_time * 0.45f32 + ps)
+                                push_particle_instance(
+                                    mut out, mut count,
+                                    wx.to_f32() + 0.5f32, wy.to_f32() + 0.85f32 + sage * 1.1f32, wz.to_f32() + 0.5f32,
+                                    0.22f32, PARTICLE_KIND_SMOKE, (sage * 7.0f32).to_i64().to_f32(), ps, (1.0f32 - sage) * 0.70f32,
+                                )
+                                smoke_cnt += 1u32
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    // Emit iconic swirling purple portal sparkles around every live Enderman (`ENTITY_TYPE_ENDERMAN`)!
+    let ekeys = world.entities.keys_view()
+    for ei in 0u64..ekeys.len() {
+        if count >= PARTICLE_MAX_INSTANCES { break }
+        let .Some(ent) = world.entities.lookup(ekeys[ei]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_ENDERMAN { continue }
+        let edx = ent.x.to_f32() - cam_x
+        let edy = ent.y.to_f32() + 1.4f32 - cam_y
+        let edz = ent.z.to_f32() - cam_z
+        if edx * edx + edy * edy + edz * edz > r2_max { continue }
+        for pi in 0u32..5u32 {
+            let hp = particle_pos_hash(ent.entity_id, pi.to_i32(), 33, 91u32 + pi)
+            let pp = (hp & 1023u32).to_f32() / 1024.0f32
+            let age = fract_f32(anim_time * 0.72f32 + pp + pi.to_f32() * 0.2f32)
+            let ang = pp * 6.28318f32 + anim_time * 1.7f32
+            let rad = 0.42f32 + (1.0f32 - age) * 0.52f32
+            let py_e = ent.y.to_f32() + 0.45f32 + (pi.to_f32() * 0.42f32) + age * 0.55f32
+            let pf = ((1.0f32 - age) * 7.0f32).to_i64().to_f32()
+            push_particle_instance(
+                mut out, mut count,
+                ent.x.to_f32() + std.f32.cos(ang) * rad,
+                py_e,
+                ent.z.to_f32() + std.f32.sin(ang) * rad,
+                0.19f32 * (1.0f32 - age * 0.35f32), PARTICLE_KIND_PORTAL, pf, pp, 0.95f32,
+            )
+            portal_cnt += 1u32
         }
     }
 

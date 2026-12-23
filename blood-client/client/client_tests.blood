@@ -218,6 +218,7 @@ priv fn make_test_assets() -> LoadedVanillaAssets {
             has_real_boss_bar: false,
             has_real_container_guis: false,
             has_real_station_guis: false,
+            has_real_enderman: false,
             entity_sheets_loaded: 0u64,
             source_label: "err",
             jar_tiles_loaded: 0u64,
@@ -861,19 +862,23 @@ test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron g
     world.upsert_entity(RemoteEntity { entity_id: 10, entity_type: ENTITY_TYPE_HORSE, x: 20.0, y: 64.0, z: 2.0, yaw_deg: 200.0f32, pitch_deg: 0.0f32, head_yaw_deg: 200.0f32, walk_phase: 1.7f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
 
     let mesh = build_entities_mob_mesh(world, assets.registry, 0.0f32)
-    // 54(cow) + 42(pig) + 72(sheep) + 36(zombie) + 36(skeleton) + 36(creeper) + 102(villager+plains) + 48(iron_golem) + 48(chicken) + 66(horse) = 540 quads!
-    assert mesh.greedy_quads == 540u64
+    // 54(cow) + 42(pig) + 72(sheep) + 36(zombie) + 42(skeleton+bow) + 36(creeper) + 102(villager+plains) + 48(iron_golem) + 48(chicken) + 66(horse) = 546 quads!
+    assert mesh.greedy_quads == 546u64
     for i in 0u64..mesh.vertices.len() {
         let v = mesh.vertices[i]
-        assert (v.packed_meta & 64u32) != 0u32
-        assert v.u >= 0.30f32 && v.u <= 0.80f32 && v.v >= 512.0f32 / ATLAS_HEIGHT.to_f32() && v.v <= 768.0f32 / ATLAS_HEIGHT.to_f32()
+        if v.tile_id == TILE_ITEM_BOW {
+            assert (v.packed_meta & 32u32) != 0u32
+        } else {
+            assert (v.packed_meta & 64u32) != 0u32
+            assert v.u >= 0.30f32 && v.u <= 0.80f32 && v.v >= 512.0f32 / ATLAS_HEIGHT.to_f32() && v.v <= 768.0f32 / ATLAS_HEIGHT.to_f32()
+        }
     }
 
     // Add a dropped 3D `minecraft:item` entity and verify it rotates & bobs cleanly across time!
     world.upsert_entity(RemoteEntity { entity_id: 11, entity_type: ENTITY_TYPE_ITEM, x: 22.0, y: 64.0, z: 2.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_OAK_PLANKS, villager_prof: VILLAGER_PROF_NONE })
     let m_t0 = build_entities_mob_mesh(world, assets.registry, 0.0f32)
     let m_t1 = build_entities_mob_mesh(world, assets.registry, 0.6f32)
-    assert m_t0.greedy_quads == 546u64 && m_t1.greedy_quads == 546u64
+    assert m_t0.greedy_quads == 552u64 && m_t1.greedy_quads == 552u64
     let last_i = m_t0.vertices.len() - 1u64
     assert (m_t0.vertices[last_i].x - m_t1.vertices[last_i].x).abs() > 0.01f32
     assert (m_t0.vertices[last_i].y - m_t1.vertices[last_i].y).abs() > 0.01f32
@@ -1531,6 +1536,145 @@ test "Phase 11 real 1.21.1 client.jar moon_phases, flame/generic particles, and 
             // Enchanting Table GUI background pixel opaque
             let e_idx = ((SPRITE_GUI_ENCHANT_Y + 4u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_GUI_ENCHANT_X + 10u32).to_u64()) * 4u64
             assert pix[e_idx + 3u64] > 200u8
+        }
+    }
+}
+
+test "Phase 12 hostile night mobs (Enderman glowing eyes, Skeleton bow, Creeper, Zombie) and spawner/Enderman particles" {
+    let reg = make_test_assets().registry
+    assert entity_id_str_to_type("minecraft:enderman") == .Some(ENTITY_TYPE_ENDERMAN)
+    assert is_supported_mob_type(ENTITY_TYPE_ENDERMAN)
+    assert is_supported_mob_type(ENTITY_TYPE_CREEPER)
+    assert is_supported_mob_type(ENTITY_TYPE_ZOMBIE)
+    assert is_supported_mob_type(ENTITY_TYPE_SKELETON)
+
+    // Spawn all 4 hostile night mobs via real Protocol 767 S2C AddEntity (0x01) + MoveEntityPosRot (0x2F) packets!
+    let world = VoxelWorld.new()
+    let _ = world.set_block(4, 65, 4, 2_873u16) // Blaze Spawner
+    let mob_specs: [(i32, i32, f64, f64); 4] = [
+        (501, ENTITY_TYPE_CREEPER, 2.5, 6.5),
+        (502, ENTITY_TYPE_ZOMBIE, 4.5, 6.5),
+        (503, ENTITY_TYPE_SKELETON, 6.5, 6.5),
+        (504, ENTITY_TYPE_ENDERMAN, 8.5, 6.5),
+    ]
+    for mi in 0u64..4u64 {
+        let (eid, etype, ex, ez) = mob_specs[mi]
+        let p = std.bytes.Bytes.new()
+        mc_write_varint(mut p, eid)
+        for u in 0u64..16u64 { p.push_byte((eid.to_u8() ^ u.to_u8())) }
+        mc_write_varint(mut p, etype)
+        mc_write_f64_be(mut p, ex)
+        mc_write_f64_be(mut p, 65.0)
+        mc_write_f64_be(mut p, ez)
+        p.push_byte(0u8); p.push_byte(128u8); p.push_byte(128u8)
+        let .Ok(ok) = try apply_entity_packet(S2C_ADD_ENTITY, p.view_of(), 1, mut world) else { assert false; return }
+        assert ok
+        // Move entity slightly to verify limb swing phase updates
+        let mp = std.bytes.Bytes.new()
+        mc_write_varint(mut mp, eid)
+        mp.push_u16_be(2048u16); mp.push_u16_be(0u16); mp.push_u16_be(0u16)
+        mp.push_byte(128u8); mp.push_byte(0u8)
+        let .Ok(mok) = try apply_entity_packet(S2C_MOVE_ENTITY_POS_ROT, mp.view_of(), 1, mut world) else { assert false; return }
+        assert mok
+    }
+    assert world.entities.len() == 4u64
+    let mesh = build_entities_mob_mesh(world, reg, 0.75f32)
+    // Creeper (36) + Zombie (36) + Skeleton w/ 3D bow (42) + Enderman w/ glowing eyes (43) = 157 quads!
+    assert mesh.greedy_quads == 157u64
+    // Verify Enderman glowing eye quad has emissive bit (128 | 64) + full sky/blk light (255, 255)
+    let has_emissive = false
+    for vi in 0u64..mesh.vertices.len() {
+        let m = mesh.vertices[vi].packed_meta
+        if (m & 192u32) == 192u32 && ((m >> 8u32) & 255u32) == 255u32 && ((m >> 16u32) & 255u32) == 255u32 {
+            has_emissive = true
+            break
+        }
+    }
+    assert has_emissive
+
+    // Verify Blaze Spawner emits flame/smoke AND live Enderman emits purple portal sparkles!
+    let (_pb, ptotal, pflames, psmoke, pportals) = build_world_particles(world, 5.0f32, 66.0f32, 5.0f32, 1.0f32)
+    assert ptotal >= 9u32 && pflames >= 3u32 && psmoke >= 1u32 && pportals >= 5u32
+}
+
+test "Phase 12 PlayerInfoUpdate nameplates, live T-key ChatInputState, and ChatMessage (0x06) encoding" {
+    let reg = make_test_assets().registry
+    let world = VoxelWorld.new()
+    let names_by_uuid: Map<str, str> = Map.new()
+    let eids_by_uuid: Map<str, i32> = Map.new()
+
+    // 1. Decode PlayerInfoUpdate (0x3E) adding peer "Alex"
+    let uuid: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let pi = std.bytes.Bytes.new()
+    pi.push_byte(0x01u8 | 0x04u8 | 0x08u8 | 0x10u8)
+    mc_write_varint(mut pi, 1)
+    pi.push_bytes(uuid)
+    mc_write_string(mut pi, "Alex")
+    mc_write_varint(mut pi, 0) // 0 props
+    mc_write_varint(mut pi, 0) // survival
+    mc_write_bool(mut pi, true)
+    mc_write_varint(mut pi, 12)
+    let .Ok(cnt) = try apply_player_info_update_packet(pi.view_of(), mut names_by_uuid, eids_by_uuid, mut world) else { assert false; return }
+    assert cnt == 1u64
+
+    // 2. Spawn peer "Alex" via AddEntity (0x01, ENTITY_TYPE_PLAYER = 128) and verify nameplate lookup & projection
+    let ae = std.bytes.Bytes.new()
+    mc_write_varint(mut ae, 777)
+    ae.push_bytes(uuid)
+    mc_write_varint(mut ae, ENTITY_TYPE_PLAYER)
+    mc_write_f64_be(mut ae, 0.5)
+    mc_write_f64_be(mut ae, 65.0)
+    mc_write_f64_be(mut ae, -8.5)
+    ae.push_byte(0u8); ae.push_byte(0u8); ae.push_byte(0u8)
+    let .Ok(ae_ok) = try apply_entity_packet_with_names(S2C_ADD_ENTITY, ae.view_of(), 1, names_by_uuid, mut eids_by_uuid, mut world) else { assert false; return }
+    assert ae_ok
+    assert world.entity_names.lookup(777) == .Some("Alex")
+
+    let cam = Camera.look_at(math.Vec3.new(0.5f32, 66.6f32, 0.5f32), math.Vec3.new(0.5f32, 66.6f32, -8.5f32), 1920u32, 1080u32)
+    let tags = project_player_nameplates(world, cam, 1920.0f32, 1080.0f32)
+    assert tags.len() == 1u64 && tags[0u64].name == "Alex"
+    assert tags[0u64].screen_x > 800.0f32 && tags[0u64].screen_x < 1120.0f32
+
+    // 3. Interactive T-key ChatInputState -> type -> Backspace -> Enter + C2S ChatMessage (0x06) payload
+    let ci = ChatInputState.new()
+    let seq: [u8; 10] = [0x02u8, 72u8, 105u8, 120u8, 0x08u8, 33u8, 0x0du8, 0x03u8, 116u8, 112u8]
+    // First apply open + "Hix" + backspace + "!" + Enter
+    let sub1 = ci.apply_bytes(seq[0u64..7u64])
+    assert sub1 == .Some("Hi!") && !ci.open
+    let msg_p = build_chat_message_payload("Hi!", 123456i64)
+    let .Ok((dec_m, _np)) = try mc_read_string(msg_p.view_of(), 0u64) else { assert false; return }
+    assert dec_m == "Hi!"
+    // Then apply '/' + "tp" (stays open until Enter)
+    let sub2 = ci.apply_bytes(seq[7u64..10u64])
+    assert sub2.is_none() && ci.open && ci.text == "/tp"
+
+    let hud = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.5f32, pos_y: 65.0f32, pos_z: 0.5f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.5f32, xp_level: 10,
+        chat_lines: ["<Alex> Hi!"], chat_input_open: true, chat_input_text: "/tp",
+        nameplates: tags, slot_tool_tiles: [], container: ContainerScreenState.new(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    assert hud.vertices.len() > 200u64
+}
+
+test "Phase 12 real 1.21.1 client.jar enderman.png and glowing purple enderman_eyes.png pack cleanly" {
+    assert ENTITY_SHEET_ENDERMAN_X + 64u32 <= ATLAS_WIDTH
+    assert ENTITY_SHEET_ENDERMAN_EYES_X + 64u32 <= ATLAS_WIDTH
+    assert ENTITY_SHEET_ENDERMAN_EYES_Y + 32u32 <= ATLAS_HEIGHT
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_enderman
+            let pix = assets.atlas_img.pixels.view_of()
+            // Glowing purple eye pixel at `(8, 12)` in `enderman_eyes.png` must be bright magenta-purple & opaque
+            let eye_idx = ((ENTITY_SHEET_ENDERMAN_EYES_Y + 12u32).to_u64() * ATLAS_WIDTH.to_u64() + (ENTITY_SHEET_ENDERMAN_EYES_X + 8u32).to_u64()) * 4u64
+            assert pix[eye_idx] > 180u8 && pix[eye_idx + 2u64] > 200u8 && pix[eye_idx + 3u64] > 200u8
+            // Background `(0, 0)` of `enderman_eyes.png` must be transparent (`alpha == 0`)
+            let bg_idx = (ENTITY_SHEET_ENDERMAN_EYES_Y.to_u64() * ATLAS_WIDTH.to_u64() + ENTITY_SHEET_ENDERMAN_EYES_X.to_u64()) * 4u64
+            assert pix[bg_idx + 3u64] == 0u8
         }
     }
 }

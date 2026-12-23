@@ -22,9 +22,18 @@ typedef struct {
     int32_t last_x, last_y;
     int closed, resized, captured, ldrag, cursor_hidden;
     int lmb_clicked, rmb_clicked, toggle_fly, toggle_f3, toggle_inv, escape_pressed;
+    int chat_mode;
+    uint8_t chat_queue[64];
+    uint32_t chat_len;
 } WinState;
 
 static WinState g_win;
+
+static void push_chat_byte(uint8_t b) {
+    if (g_win.chat_len < sizeof(g_win.chat_queue)) {
+        g_win.chat_queue[g_win.chat_len++] = b;
+    }
+}
 
 static void set_capture_mode(int enable) {
     if (!g_win.hwnd || g_win.captured == enable) return;
@@ -79,14 +88,47 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
+            if (g_win.chat_mode) {
+                if (wp == VK_ESCAPE) {
+                    g_win.chat_mode = 0;
+                    push_chat_byte(0x1Bu);
+                } else if (wp == VK_RETURN) {
+                    g_win.chat_mode = 0;
+                    push_chat_byte(0x0Du);
+                } else if (wp == VK_BACK) {
+                    push_chat_byte(0x08u);
+                }
+                return 0;
+            }
             if (wp == VK_ESCAPE) { set_capture_mode(0); g_win.escape_pressed = 1; return 0; }
             if ((lp & 0x40000000) == 0) {
-                if (wp == 'F') g_win.toggle_fly = 1;
+                if (wp == 'T') {
+                    set_capture_mode(0);
+                    g_win.keys = 0;
+                    g_win.chat_mode = 1;
+                    push_chat_byte(0x02u); // STX: open chat bar
+                    return 0;
+                } else if (wp == VK_OEM_2) {
+                    set_capture_mode(0);
+                    g_win.keys = 0;
+                    g_win.chat_mode = 1;
+                    push_chat_byte(0x03u); // ETX: open command bar with '/'
+                    return 0;
+                } else if (wp == 'F') g_win.toggle_fly = 1;
                 else if (wp == 'E') g_win.toggle_inv = 1;
                 else if (wp == VK_F3) g_win.toggle_f3 = 1;
                 else if (wp >= '1' && wp <= '9') g_win.hotbar_key = (uint32_t)(wp - '0');
             }
             g_win.keys |= vk_to_bit(wp);
+            return 0;
+        case WM_CHAR:
+            if (g_win.chat_mode && wp >= 32 && wp <= 126) {
+                // Suppress the initial 't'/'T'/'/' char that just opened chat mode
+                if (g_win.chat_len > 0 && (g_win.chat_queue[g_win.chat_len - 1] == 0x02u || g_win.chat_queue[g_win.chat_len - 1] == 0x03u) && (wp == 't' || wp == 'T' || wp == '/')) {
+                    return 0;
+                }
+                push_chat_byte((uint8_t)wp);
+            }
             return 0;
         case WM_KEYUP:
         case WM_SYSKEYUP:
@@ -208,6 +250,14 @@ int32_t win32_window_poll(uint8_t *out, size_t out_len) {
     return g_win.closed ? 0 : 1;
 }
 
+int32_t win32_window_poll_chat(uint8_t *out, size_t out_len) {
+    if (!out || out_len == 0 || g_win.chat_len == 0) return 0;
+    size_t n = g_win.chat_len < out_len ? g_win.chat_len : out_len;
+    memcpy(out, g_win.chat_queue, n);
+    g_win.chat_len = 0;
+    return (int32_t)n;
+}
+
 int32_t win32_window_set_title(const uint8_t *title, size_t title_len) {
     if (!g_win.hwnd) return -1;
     wchar_t wtitle[256];
@@ -227,6 +277,7 @@ int32_t win32_window_close(void) {
 #else
 int32_t win32_window_open(const uint8_t *t, size_t l, uint32_t w, uint32_t h) { (void)t; (void)l; (void)w; (void)h; return -1; }
 int32_t win32_window_poll(uint8_t *o, size_t l) { (void)o; (void)l; return 0; }
+int32_t win32_window_poll_chat(uint8_t *o, size_t l) { (void)o; (void)l; return 0; }
 int32_t win32_window_set_title(const uint8_t *t, size_t l) { (void)t; (void)l; return -1; }
 uint64_t win32_window_hinstance(void) { return 0; }
 uint64_t win32_window_hwnd(void) { return 0; }

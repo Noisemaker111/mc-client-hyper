@@ -61,6 +61,99 @@ pub fn BossBarState.clone_snapshot(b: BossBarState) -> BossBarState {
     }
 }
 
+/// One projected floating translucent multiplayer nameplate above a remote player's head.
+pub struct NameplateTag {
+    pub screen_x: f32
+    pub screen_y: f32
+    pub dist: f32
+    pub name: str
+}
+
+/// Interactive `T` / `/` chat input bar state machine (pure Blood, cross-platform testable).
+pub struct ChatInputState {
+    pub open: bool
+    pub text: str
+}
+
+pub fn ChatInputState.new() -> ChatInputState {
+    ChatInputState { open: false, text: "" }
+}
+
+/// Applies raw key/char control bytes from `win32_window_poll_chat` (`0x02` = open chat,
+/// `0x03` = open `/`, `0x08` = backspace, `0x0D` = submit, `0x1B` = cancel, `32..=126` = ASCII).
+/// Returns `.Some(submitted_text)` when the user presses Enter on a non-empty message.
+pub fn ChatInputState.apply_bytes(mut chat: ChatInputState, bytes: [u8]) -> Option<str> {
+    let submitted: Option<str> = .None
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 0x02u8 {
+            chat.open = true
+            chat.text = ""
+        } else if b == 0x03u8 {
+            chat.open = true
+            chat.text = "/"
+        } else if b == 0x1bu8 {
+            chat.open = false
+            chat.text = ""
+        } else if b == 0x0du8 {
+            if chat.open {
+                let out = chat.text.trim()
+                if !out.is_empty() {
+                    submitted = .Some(out)
+                }
+                chat.open = false
+                chat.text = ""
+            }
+        } else if b == 0x08u8 {
+            if chat.open && chat.text.len() > 0u64 {
+                chat.text = chat.text[0u64..(chat.text.len() - 1u64)].clone()
+            }
+        } else if b >= 32u8 && b <= 126u8 && chat.open && chat.text.len() < 120u64 {
+            let one: Vec<u8> = [b]
+            if (try std.text.from_utf8_slice(one.view_of())) is .Ok(ch_s) {
+                chat.text.push(ch_s)
+            }
+        }
+    }
+    submitted
+}
+
+/// Projects all visible remote multiplayer players (`ENTITY_TYPE_PLAYER` with a resolved name)
+/// into 2D screen-space floating Vanilla nametag anchors sorted farthest-to-nearest.
+pub fn project_player_nameplates(world: VoxelWorld, cam: Camera, sw: f32, sh: f32) -> Vec<NameplateTag> {
+    let tags: Vec<NameplateTag> = []
+    let vp = cam.view_proj_matrix()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let eid = keys[i]
+        let .Some(ent) = world.entities.lookup(eid) else { continue }
+        if ent.entity_type != ENTITY_TYPE_PLAYER { continue }
+        let .Some(pname) = world.entity_names.lookup(eid) else { continue }
+        if pname.is_empty() { continue }
+        let wx = ent.x.to_f32()
+        let wy = ent.y.to_f32() + 2.22f32
+        let wz = ent.z.to_f32()
+        let dx = wx - cam.position.x
+        let dy = wy - cam.position.y
+        let dz = wz - cam.position.z
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < 0.8f32 || dist > 64.0f32 { continue }
+        let clip = vp.mul_vec4(math.Vec4.new(wx, wy, wz, 1.0f32))
+        if clip.w <= 0.15f32 { continue }
+        let inv_w = 1.0f32 / clip.w
+        let ndc_x = clip.x * inv_w
+        let ndc_y = clip.y * inv_w
+        let ndc_z = clip.z * inv_w
+        if ndc_x < -1.05f32 || ndc_x > 1.05f32 || ndc_y < -1.05f32 || ndc_y > 1.05f32 || ndc_z < 0.0f32 || ndc_z > 1.0f32 {
+            continue
+        }
+        let sx = (ndc_x * 0.5f32 + 0.5f32) * sw
+        let sy = (0.5f32 - ndc_y * 0.5f32) * sh
+        tags.push(NameplateTag { screen_x: sx, screen_y: sy, dist, name: pname })
+    }
+    tags
+}
+
 /// Snapshot of live game state displayed on the 2D HUD overlay.
 pub struct HudState {
     pub width: u32
@@ -86,6 +179,9 @@ pub struct HudState {
     pub xp_progress: f32
     pub xp_level: i32
     pub chat_lines: Vec<str>
+    pub chat_input_open: bool = false
+    pub chat_input_text: str = ""
+    pub nameplates: Vec<NameplateTag> = []
     pub slot_tool_tiles: Vec<u32>
     pub container: ContainerScreenState
     pub boss_bar: BossBarState = BossBarState.none()
@@ -427,6 +523,30 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     // Exact integer Vanilla GUI scale: 3x on 1080p, 2x on 720p!
     let gui_scale: f32 = if sh >= 960.0f32 { 3.0f32 } else { 2.0f32 }
 
+    // 0.5 Floating translucent Vanilla multiplayer player nametags (projected behind HUD/menus).
+    if !state.container.is_open() && state.nameplates.len() > 0u64 {
+        for ni in 0u64..state.nameplates.len() {
+            let tag = state.nameplates[ni]
+            let dist_scale: f32 = if tag.dist < 10.0f32 {
+                1.0f32
+            } else if tag.dist > 44.0f32 {
+                0.55f32
+            } else {
+                1.0f32 - ((tag.dist - 10.0f32) / 34.0f32) * 0.45f32
+            }
+            let px = (if gui_scale >= 3.0f32 { 2.4f32 } else { 1.8f32 }) * dist_scale
+            let text_w = tag.name.len().to_f32() * px * 6.0f32
+            let pad_x = px * 3.0f32
+            let pad_y = px * 2.0f32
+            let box_w = text_w + pad_x * 2.0f32
+            let box_h = px * 7.0f32 + pad_y * 2.0f32
+            let bx = tag.screen_x - box_w * 0.5f32
+            let by = tag.screen_y - box_h
+            push_solid_rect(mut vertices, mut indices, sw, sh, bx, by, box_w, box_h, 0.0f32, 0.0f32, 0.0f32, 0.42f32)
+            push_text_5x7_colored(mut vertices, mut indices, sw, sh, bx + pad_x, by + pad_y, px, tag.name, 1.0f32, 1.0f32, 1.0f32, 0.96f32)
+        }
+    }
+
     // 1. Official Mojang `crosshair.png` (15x15) centered on screen (hidden while a container GUI is open).
     if !state.container.is_open() {
         let ch_w = SPRITE_CROSSHAIR_W.to_f32() * gui_scale
@@ -669,16 +789,35 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let chat_x = 8.0f32 * gui_scale
         let chat_bottom = sh - 52.0f32 * gui_scale
         for ci in 0u64..shown {
-            let line_txt = state.chat_lines[start_idx + ci]
-            if line_txt.is_empty() { continue }
+            let raw_txt = state.chat_lines[start_idx + ci]
+            if raw_txt.is_empty() { continue }
+            let max_w = sw * 0.48f32
+            let char_w = px * 6.0f32
+            let max_chars = ((max_w - 14.0f32) / char_w).to_i64().to_u64()
+            let line_txt = if raw_txt.len() > max_chars && max_chars > 3u64 {
+                raw_txt[0u64..max_chars].clone()
+            } else {
+                raw_txt.clone()
+            }
             let row_from_bottom = (shown - 1u64 - ci).to_f32()
             let ly = chat_bottom - (row_from_bottom + 1.0f32) * line_h
-            let box_w = line_txt.len().to_f32() * px * 6.0f32 + 12.0f32
-            let max_w = sw * 0.42f32
+            let box_w = line_txt.len().to_f32() * char_w + 12.0f32
             let clamped_w = if box_w > max_w { max_w } else { box_w }
-            push_solid_rect(mut vertices, mut indices, sw, sh, chat_x, ly, clamped_w, line_h, 0.0f32, 0.0f32, 0.0f32, 0.48f32)
+            push_solid_rect(mut vertices, mut indices, sw, sh, chat_x, ly, clamped_w, line_h, 0.0f32, 0.0f32, 0.0f32, 0.50f32)
             push_text_5x7_colored(mut vertices, mut indices, sw, sh, chat_x + 6.0f32, ly + px * 1.5f32, px, line_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
         }
+    }
+
+    // 6.5 Interactive Vanilla bottom-left `T`-key live chat input bar (`ChatMessage 0x06` / `ChatCommand 0x04`).
+    if state.chat_input_open {
+        let px = if gui_scale >= 3.0f32 { 2.0f32 } else { 1.5f32 }
+        let bar_h_in = px * 11.5f32
+        let in_x = 4.0f32 * gui_scale
+        let in_y = sh - bar_h_in - 4.0f32 * gui_scale
+        let in_w = sw - 8.0f32 * gui_scale
+        push_solid_rect(mut vertices, mut indices, sw, sh, in_x, in_y, in_w, bar_h_in, 0.0f32, 0.0f32, 0.0f32, 0.72f32)
+        let prompt_txt = "> ${state.chat_input_text}_"
+        push_text_5x7_colored(mut vertices, mut indices, sw, sh, in_x + 8.0f32, in_y + px * 2.0f32, px, prompt_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
     }
 
     // 7. Optional Vanilla-style translucent grey F3 text (OFF by default!).

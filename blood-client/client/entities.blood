@@ -12,6 +12,7 @@ pub const ENTITY_TYPE_COW: i32 = 22
 pub const ENTITY_TYPE_CREEPER: i32 = 23
 pub const ENTITY_TYPE_END_CRYSTAL: i32 = 30
 pub const ENTITY_TYPE_ENDER_DRAGON: i32 = 31
+pub const ENTITY_TYPE_ENDERMAN: i32 = 33
 pub const ENTITY_TYPE_HORSE: i32 = 53
 pub const ENTITY_TYPE_IRON_GOLEM: i32 = 57
 pub const ENTITY_TYPE_ITEM: i32 = 58
@@ -71,6 +72,7 @@ pub fn entity_id_str_to_type(raw_id: str) -> Option<i32> {
     if id == "cow" || id == "mooshroom" { return .Some(ENTITY_TYPE_COW) }
     if id == "end_crystal" { return .Some(ENTITY_TYPE_END_CRYSTAL) }
     if id == "ender_dragon" { return .Some(ENTITY_TYPE_ENDER_DRAGON) }
+    if id == "enderman" { return .Some(ENTITY_TYPE_ENDERMAN) }
     if id == "horse" || id == "donkey" || id == "mule" { return .Some(ENTITY_TYPE_HORSE) }
     if id == "iron_golem" { return .Some(ENTITY_TYPE_IRON_GOLEM) }
     if id == "item" { return .Some(ENTITY_TYPE_ITEM) }
@@ -90,6 +92,7 @@ pub fn is_supported_mob_type(entity_type: i32) -> bool {
         || entity_type == ENTITY_TYPE_COW
         || entity_type == ENTITY_TYPE_END_CRYSTAL
         || entity_type == ENTITY_TYPE_ENDER_DRAGON
+        || entity_type == ENTITY_TYPE_ENDERMAN
         || entity_type == ENTITY_TYPE_HORSE
         || entity_type == ENTITY_TYPE_IRON_GOLEM
         || entity_type == ENTITY_TYPE_ITEM
@@ -137,6 +140,45 @@ priv fn transform_mob_vertex(
     (wx, wy, wz)
 }
 
+priv fn push_mob_quad_flags(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+    sheet_x: u32,
+    sheet_y: u32,
+    tu0: f32, tv0: f32, tu1: f32, tv1: f32,
+    shade: f32,
+    sky8: u8,
+    blk8: u8,
+    emissive: bool,
+) {
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = (sheet_x.to_f32() + tu0) / aw
+    let v0 = (sheet_y.to_f32() + tv0) / ah
+    let u1 = (sheet_x.to_f32() + tu1) / aw
+    let v1 = (sheet_y.to_f32() + tv1) / ah
+
+    let base: u32 = verts.len().to_u32()
+    let col = pack_vertex_color(255u8, 255u8, 255u8, shade)
+    // raw_atlas_uv (bit 6 = 64) samples full 1024x2048 atlas directly; bit 7 (128) + full light = emissive glow!
+    let base_meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, if emissive { 255u8 } else { sky8 }, if emissive { 255u8 } else { blk8 })
+    let meta = if emissive { base_meta | 128u32 } else { base_meta }
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: u0, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: u0, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
 priv fn push_mob_quad(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
@@ -151,27 +193,32 @@ priv fn push_mob_quad(
     sky8: u8,
     blk8: u8,
 ) {
-    let aw = ATLAS_WIDTH.to_f32()
-    let ah = ATLAS_HEIGHT.to_f32()
-    let u0 = (sheet_x.to_f32() + tu0) / aw
-    let v0 = (sheet_y.to_f32() + tv0) / ah
-    let u1 = (sheet_x.to_f32() + tu1) / aw
-    let v1 = (sheet_y.to_f32() + tv1) / ah
+    push_mob_quad_flags(mut verts, mut inds, p0, p1, p2, p3, sheet_x, sheet_y, tu0, tv0, tu1, tv1, shade, sky8, blk8, false)
+}
 
+/// Emits a double-sided real Mojang 16x16 item sprite quad (e.g. Skeleton's `item/bow.png`) attached to a mob limb.
+priv fn push_mob_item_sprite_double(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+    tile_id: u32,
+    sky8: u8,
+    blk8: u8,
+) {
     let base: u32 = verts.len().to_u32()
-    let col = pack_vertex_color(255u8, 255u8, 255u8, shade)
-    // raw_atlas_uv (bit 6 = 64) samples full 1024x1024 atlas directly!
-    let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
-    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: u0, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: u0, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
-    inds.push(base)
-    inds.push(base + 1u32)
-    inds.push(base + 2u32)
-    inds.push(base)
-    inds.push(base + 2u32)
-    inds.push(base + 3u32)
+    let col = pack_vertex_color(255u8, 255u8, 255u8, 0.96f32)
+    let meta = pack_vertex_meta_uv(6u32, PASS_CUTOUT, UV_MODE_DIRECT, sky8, blk8)
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0f32, v: 0.0f32, tile_id, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0f32, v: 1.0f32, tile_id, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0f32, v: 1.0f32, tile_id, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0f32, v: 0.0f32, tile_id, packed_color: col, packed_meta: meta })
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 1u32)
+    inds.push(base); inds.push(base + 3u32); inds.push(base + 2u32)
 }
 
 /// Emits one pixel-accurate Mojang UV-unwrapped cuboid box (`dx x dy x dz` pixels at `(tex_u, tex_v)`
@@ -312,16 +359,65 @@ priv fn emit_vanilla_entity(
         return 36u64
     }
 
-    // 5. Skeleton (`skeleton.png`, 64x32): skull + bony ribcage + thin 2px limbs (6 boxes = 36 quads)
+    // 5. Skeleton (`skeleton.png`, 64x32): skull + bony ribcage + thin 2px limbs + raised bow-aiming arms & real Mojang `item/bow.png`! (6 boxes + 3D bow = 42 quads)
     if et == ENTITY_TYPE_SKELETON {
         let sx = ENTITY_SHEET_SKELETON_X; let sy = ENTITY_SHEET_SKELETON_Y
         push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 24.0f32, 0.0f32, -4.0f32, 0.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
         push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 24.0f32, 0.0f32, -4.0f32, -12.0f32, -2.0f32, 8.0f32, 12.0f32, 4.0f32, 0.0f32, 0.0f32, sx, sy, 16.0f32, 16.0f32, sky8, blk8)
-        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -5.0f32, 22.0f32, 0.0f32, -1.0f32, -10.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32, -swing * 0.7f32, sx, sy, 40.0f32, 16.0f32, sky8, blk8)
-        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  5.0f32, 22.0f32, 0.0f32, -1.0f32, -10.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32,  swing * 0.7f32, sx, sy, 40.0f32, 16.0f32, sky8, blk8)
+        // Raised aiming arms holding Mojang bow forward toward `+Z`
+        let r_arm_pitch = -1.46f32 + swing * 0.12f32
+        let l_arm_pitch = -1.26f32 - swing * 0.12f32
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -5.0f32, 22.0f32, 0.0f32, -1.0f32, -10.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32, r_arm_pitch, sx, sy, 40.0f32, 16.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  5.0f32, 22.0f32, 0.0f32, -1.0f32, -10.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32, l_arm_pitch, sx, sy, 40.0f32, 16.0f32, sky8, blk8)
         push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -2.0f32, 12.0f32, 0.0f32, -1.0f32, -12.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32,  swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
         push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  2.0f32, 12.0f32, 0.0f32, -1.0f32, -12.0f32, -1.0f32, 2.0f32, 12.0f32, 2.0f32, 0.0f32, -swing, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
-        return 36u64
+        // Real Mojang `assets/minecraft/textures/item/bow.png` (`TILE_ITEM_BOW`) held vertically in right hand (3 parallel slices for crisp 3D thickness)
+        let s_px: f32 = 1.0f32 / 16.0f32
+        let bow_cx = -5.0f32 * s_px
+        let bow_cy = 20.5f32 * s_px
+        let bow_cz = 11.2f32 * s_px
+        let bh: f32 = 0.44f32
+        let bd: f32 = 0.44f32
+        let offsets: [f32; 3] = [-0.025f32, 0.0f32, 0.025f32]
+        for bi in 0u64..3u64 {
+            let bx_l = bow_cx + offsets[bi]
+            let bp0 = transform_mob_vertex(ex, ey, ez, 0.0f32, 0.0f32, 0.0f32, bx_l, bow_cy + bh, bow_cz + bd, 0.0f32, yaw, yaw)
+            let bp1 = transform_mob_vertex(ex, ey, ez, 0.0f32, 0.0f32, 0.0f32, bx_l, bow_cy - bh, bow_cz + bd, 0.0f32, yaw, yaw)
+            let bp2 = transform_mob_vertex(ex, ey, ez, 0.0f32, 0.0f32, 0.0f32, bx_l, bow_cy - bh, bow_cz - bd, 0.0f32, yaw, yaw)
+            let bp3 = transform_mob_vertex(ex, ey, ez, 0.0f32, 0.0f32, 0.0f32, bx_l, bow_cy + bh, bow_cz - bd, 0.0f32, yaw, yaw)
+            push_mob_item_sprite_double(mut verts, mut inds, bp0, bp1, bp2, bp3, TILE_ITEM_BOW, sky8, blk8)
+        }
+        return 42u64
+    }
+
+    // 5.5 Enderman (`enderman.png` + emissive glowing purple `enderman_eyes.png`, 64x32):
+    //     tall 3-block slender silhouette (`2x28x2` legs/arms, `8x12x4` body, `8x8x8` head + jaw + glowing purple eyes, 8 boxes = 48 quads)
+    if et == ENTITY_TYPE_ENDERMAN {
+        let sx = ENTITY_SHEET_ENDERMAN_X; let sy = ENTITY_SHEET_ENDERMAN_Y
+        let ex_s = ENTITY_SHEET_ENDERMAN_EYES_X; let ey_s = ENTITY_SHEET_ENDERMAN_EYES_Y
+        // Head (`8x8x8` at `piv_y = 40px`) + inner lower jaw (`u=0, v=16`)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 40.0f32, 0.0f32, -4.0f32, 0.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32, 0.0f32, sx, sy, 0.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, hyaw, 0.0f32, 40.0f32, 0.0f32, -4.0f32, 0.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, -0.35f32, 0.0f32, sx, sy, 0.0f32, 16.0f32, sky8, blk8)
+        // Emissive glowing purple eyes overlay (`enderman_eyes.png`, inflated `0.15px` around head, full-bright electric purple!)
+        let s: f32 = 1.0f32 / 16.0f32
+        let px_h = 0.0f32; let py_h = 40.0f32 * s; let pz_h = 0.0f32
+        let x0 = (-4.0f32 - 0.16f32) * s; let y0 = (0.0f32 - 0.16f32) * s
+        let x1 = (4.0f32 + 0.16f32) * s;  let y1 = (8.0f32 + 0.16f32) * s; let z1 = (4.0f32 + 0.16f32) * s
+        let p011 = transform_mob_vertex(ex, ey, ez, px_h, py_h, pz_h, x0, y1, z1, 0.0f32, yaw, hyaw)
+        let p001 = transform_mob_vertex(ex, ey, ez, px_h, py_h, pz_h, x0, y0, z1, 0.0f32, yaw, hyaw)
+        let p101 = transform_mob_vertex(ex, ey, ez, px_h, py_h, pz_h, x1, y0, z1, 0.0f32, yaw, hyaw)
+        let p111 = transform_mob_vertex(ex, ey, ez, px_h, py_h, pz_h, x1, y1, z1, 0.0f32, yaw, hyaw)
+        // Front face of `enderman_eyes.png` (`u=8..16, v=8..16`) holds the exact 6 glowing purple eye pixels at `y=12`!
+        push_mob_quad_flags(mut verts, mut inds, p011, p001, p101, p111, ex_s, ey_s, 8.0f32, 8.0f32, 16.0f32, 16.0f32, 1.0f32, 255u8, 255u8, true)
+        // Slender body (`8x12x4` at `piv_y = 40px`, UV `32, 16`)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, 0.0f32, 40.0f32, 0.0f32, -4.0f32, -12.0f32, -2.0f32, 8.0f32, 12.0f32, 4.0f32, 0.0f32, 0.0f32, sx, sy, 32.0f32, 16.0f32, sky8, blk8)
+        // Long thin Enderman arms (`2x28x2` at `piv_x = +-5, piv_y = 38`, UV `56, 0`)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -5.0f32, 38.0f32, 0.0f32, -1.0f32, -26.0f32, -1.0f32, 2.0f32, 28.0f32, 2.0f32, 0.0f32, -0.18f32 - swing * 0.40f32, sx, sy, 56.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  5.0f32, 38.0f32, 0.0f32, -1.0f32, -26.0f32, -1.0f32, 2.0f32, 28.0f32, 2.0f32, 0.0f32, -0.18f32 + swing * 0.40f32, sx, sy, 56.0f32, 0.0f32, sky8, blk8)
+        // Long thin Enderman legs (`2x28x2` at `piv_x = +-2, piv_y = 28`, UV `56, 0`)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw, -2.0f32, 28.0f32, 0.0f32, -1.0f32, -28.0f32, -1.0f32, 2.0f32, 28.0f32, 2.0f32, 0.0f32,  swing * 0.55f32, sx, sy, 56.0f32, 0.0f32, sky8, blk8)
+        push_mojang_uv_box(mut verts, mut inds, ex, ey, ez, yaw, yaw,  2.0f32, 28.0f32, 0.0f32, -1.0f32, -28.0f32, -1.0f32, 2.0f32, 28.0f32, 2.0f32, 0.0f32, -swing * 0.55f32, sx, sy, 56.0f32, 0.0f32, sky8, blk8)
+        return 43u64
     }
 
     // 6. Zombie (`zombie.png`, 64x64): classic outstretched arms (-82 deg) + swinging legs (6 boxes = 36 quads)

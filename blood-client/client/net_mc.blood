@@ -32,6 +32,8 @@ pub const S2C_MOVE_ENTITY_POS_ROT: i32 = 0x2f
 pub const S2C_MOVE_ENTITY_ROT: i32 = 0x30
 pub const S2C_OPEN_SCREEN: i32 = 0x33
 pub const S2C_PLAYER_CHAT: i32 = 0x39
+pub const S2C_PLAYER_INFO_REMOVE: i32 = 0x3d
+pub const S2C_PLAYER_INFO_UPDATE: i32 = 0x3e
 pub const S2C_SYNC_PLAYER_POS: i32 = 0x40
 pub const S2C_REMOVE_ENTITIES: i32 = 0x42
 pub const S2C_RESPAWN: i32 = 0x47
@@ -49,6 +51,7 @@ pub const S2C_UPDATE_ATTRIBUTES: i32 = 0x75
 // Play C2S packet IDs (1.21.1 / protocol 767)
 pub const C2S_CONFIRM_TELEPORT: i32 = 0x00
 pub const C2S_CHAT_COMMAND: i32 = 0x04
+pub const C2S_CHAT_MESSAGE: i32 = 0x06
 pub const C2S_CHUNK_BATCH_RECEIVED: i32 = 0x08
 pub const C2S_CONTAINER_BUTTON_CLICK: i32 = 0x0d
 pub const C2S_CONTAINER_CLICK: i32 = 0x0e
@@ -178,6 +181,8 @@ pub linear struct McClientConn {
     pub got_experience: bool
     pub got_armor: bool
     pub chat_messages: Vec<str>
+    pub player_names_by_uuid: Map<str, str>
+    pub player_entity_by_uuid: Map<str, i32>
     pub remote_crack_active: bool
     pub remote_crack_bx: i32
     pub remote_crack_by: i32
@@ -1810,11 +1815,177 @@ pub fn apply_section_blocks_update_packet(payload: [u8], mut world: VoxelWorld) 
     changed_count
 }
 
+/// Formats a 16-byte Minecraft UUID slice as a 32-char lowercase hex string key.
+pub fn mc_uuid_to_hex(buf: [u8], pos: u64) -> str fails { NetError } {
+    if pos + 16u64 > buf.len() { fail .Truncated }
+    let hex: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..16u64 {
+        let b = buf[pos + i]
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0x0fu8).to_u64()])
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .InvalidData,
+    }
+}
+
+/// Decodes Play S2C `PlayerInfoUpdate` (`0x3E`, protocol 767) and updates `player_names_by_uuid`
+/// (and live `world.entity_names` if the player's entity already spawned). Returns entries processed.
+pub fn apply_player_info_update_packet(
+    payload: [u8],
+    mut player_names_by_uuid: Map<str, str>,
+    player_entity_by_uuid: Map<str, i32>,
+    mut world: VoxelWorld,
+) -> u64 fails { NetError } {
+    let (actions, p1) = mc_read_u8(payload, 0u64)?
+    let (cnt, cur) = mc_read_varint(payload, p1)?
+    if cnt < 0 || cnt > 1024 { fail .InvalidLength }
+    let processed: u64 = 0u64
+    for _ in 0u64..cnt.to_u64() {
+        let uuid_hex = mc_uuid_to_hex(payload, cur)?
+        cur += 16u64
+        if (actions & 0x01u8) != 0u8 {
+            // ADD_PLAYER
+            let (pname, n1) = mc_read_string(payload, cur)?
+            let (prop_cnt, n2) = mc_read_varint(payload, n1)?
+            if prop_cnt < 0 || prop_cnt > 64 { fail .InvalidLength }
+            cur = n2
+            for _ in 0u64..prop_cnt.to_u64() {
+                let (_pn, r1) = mc_read_string(payload, cur)?
+                let (_pv, r2) = mc_read_string(payload, r1)?
+                let (signed, r3) = mc_read_u8(payload, r2)?
+                if signed != 0u8 {
+                    let (_sig, r4) = mc_read_string(payload, r3)?
+                    cur = r4
+                } else {
+                    cur = r3
+                }
+            }
+            if !pname.is_empty() {
+                if player_entity_by_uuid.lookup(uuid_hex) is .Some(eid) {
+                    world.set_entity_name(eid, pname)
+                }
+                player_names_by_uuid.insert(uuid_hex.clone(), pname)
+            }
+        }
+        if (actions & 0x02u8) != 0u8 {
+            // INITIALIZE_CHAT
+            let (has_sig, n1) = mc_read_u8(payload, cur)?
+            cur = n1
+            if has_sig != 0u8 {
+                if cur + 24u64 > payload.len() { fail .Truncated }
+                cur += 24u64 // 16B session UUID + 8B expires_at
+                let (pk_len, k1) = mc_read_varint(payload, cur)?
+                if pk_len < 0 || k1 + pk_len.to_u64() > payload.len() { fail .InvalidLength }
+                cur = k1 + pk_len.to_u64()
+                let (ks_len, k2) = mc_read_varint(payload, cur)?
+                if ks_len < 0 || k2 + ks_len.to_u64() > payload.len() { fail .InvalidLength }
+                cur = k2 + ks_len.to_u64()
+            }
+        }
+        if (actions & 0x04u8) != 0u8 {
+            let (_gm, n1) = mc_read_varint(payload, cur)?
+            cur = n1
+        }
+        if (actions & 0x08u8) != 0u8 {
+            let (_listed, n1) = mc_read_u8(payload, cur)?
+            cur = n1
+        }
+        if (actions & 0x10u8) != 0u8 {
+            let (_ping, n1) = mc_read_varint(payload, cur)?
+            cur = n1
+        }
+        if (actions & 0x20u8) != 0u8 {
+            let (has_dn, n1) = mc_read_u8(payload, cur)?
+            cur = n1
+            if has_dn != 0u8 {
+                let (dname, n2) = extract_network_nbt_text(payload, cur)?
+                cur = n2
+                if !dname.is_empty() {
+                    if player_entity_by_uuid.lookup(uuid_hex) is .Some(eid) {
+                        world.set_entity_name(eid, dname)
+                    }
+                    player_names_by_uuid.insert(uuid_hex.clone(), dname)
+                }
+            }
+        }
+        processed += 1u64
+    }
+    processed
+}
+
+/// Decodes Play S2C `PlayerInfoRemove` (`0x3D`, protocol 767) and removes departed players.
+pub fn apply_player_info_remove_packet(
+    payload: [u8],
+    mut player_names_by_uuid: Map<str, str>,
+    mut player_entity_by_uuid: Map<str, i32>,
+) -> u64 fails { NetError } {
+    let (cnt, cur) = mc_read_varint(payload, 0u64)?
+    if cnt < 0 || cnt > 1024 { fail .InvalidLength }
+    for _ in 0u64..cnt.to_u64() {
+        let uuid_hex = mc_uuid_to_hex(payload, cur)?
+        cur += 16u64
+        let _ = player_names_by_uuid.remove(uuid_hex)
+        let _ = player_entity_by_uuid.remove(uuid_hex)
+    }
+    cnt.to_u64()
+}
+
+/// Applies entity spawn/move/teleport/rotate/remove Play S2C packets to `world`, resolving
+/// multiplayer player UUIDs into floating nametags via `player_names_by_uuid`.
+pub fn apply_entity_packet_with_names(
+    packet_id: i32,
+    payload: [u8],
+    self_entity_id: i32,
+    player_names_by_uuid: Map<str, str>,
+    mut player_entity_by_uuid: Map<str, i32>,
+    mut world: VoxelWorld,
+) -> bool fails { NetError } {
+    if packet_id == S2C_ADD_ENTITY {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let uuid_hex = mc_uuid_to_hex(payload, p1)?
+        let p2 = p1 + 16u64
+        let (etype, p3) = mc_read_varint(payload, p2)?
+        let (ex, p4) = mc_read_f64_be(payload, p3)?
+        let (ey, p5) = mc_read_f64_be(payload, p4)?
+        let (ez, p6) = mc_read_f64_be(payload, p5)?
+        let (qpitch, p7) = mc_read_u8(payload, p6)?
+        let (qyaw, p8) = mc_read_u8(payload, p7)?
+        let (qhead, _p9) = mc_read_u8(payload, p8)?
+        if eid != self_entity_id {
+            world.upsert_entity(RemoteEntity {
+                entity_id: eid,
+                entity_type: etype,
+                x: ex,
+                y: ey,
+                z: ez,
+                yaw_deg: mc_unquantize_angle(qyaw),
+                pitch_deg: mc_unquantize_angle(qpitch),
+                head_yaw_deg: mc_unquantize_angle(qhead),
+                walk_phase: (eid % 13).to_f32() * 0.5f32,
+                item_state: STATE_OAK_PLANKS,
+                villager_prof: VILLAGER_PROF_NONE,
+            })
+            if etype == ENTITY_TYPE_PLAYER {
+                player_entity_by_uuid.insert(uuid_hex.clone(), eid)
+                if player_names_by_uuid.lookup(uuid_hex) is .Some(pname) {
+                    world.set_entity_name(eid, pname)
+                }
+            }
+        }
+        return true
+    }
+    apply_entity_packet(packet_id, payload, self_entity_id, mut world)?
+}
+
 /// Applies entity spawn/move/teleport/rotate/remove Play S2C packets to `world`.
 pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, mut world: VoxelWorld) -> bool fails { NetError } {
     if packet_id == S2C_ADD_ENTITY {
         let (eid, p1) = mc_read_varint(payload, 0u64)?
-        let p2 = p1 + 16u64 // skip 16-byte UUID
+        let p2 = p1 + 16u64
         if p2 > payload.len() { fail .Truncated }
         let (etype, p3) = mc_read_varint(payload, p2)?
         let (ex, p4) = mc_read_f64_be(payload, p3)?
@@ -2085,6 +2256,8 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         got_experience: false,
         got_armor: false,
         chat_messages: [],
+        player_names_by_uuid: Map.new(),
+        player_entity_by_uuid: Map.new(),
         remote_crack_active: false,
         remote_crack_bx: 0,
         remote_crack_by: 0,
@@ -2178,6 +2351,28 @@ pub fn build_container_click_payload(
     std.bytes.Bytes.into_vec(move p)
 }
 
+/// Builds a Play C2S `ChatMessage` (`0x06`, protocol 767 unsigned chat message) payload.
+pub fn build_chat_message_payload(msg: str, timestamp_ms: i64) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+    mc_write_string(mut p, msg)
+    mc_write_i64_be(mut p, timestamp_ms)
+    mc_write_i64_be(mut p, 0i64) // salt
+    mc_write_bool(mut p, false)  // no signature (offline / insecure chat)
+    mc_write_varint(mut p, 0)    // message_count = 0
+    p.push_byte(0u8); p.push_byte(0u8); p.push_byte(0u8) // 20-bit acknowledged bitset
+    std.bytes.Bytes.into_vec(move p)
+}
+
+/// Queues and flushes Play C2S `ChatMessage` (`0x06`, protocol 767 chat broadcast).
+pub fn McClientConn.send_chat_message(mut conn: McClientConn, msg: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let trimmed = msg.trim()
+    if trimmed.is_empty() { return true }
+    let p = build_chat_message_payload(trimmed, 0i64)
+    queue_packet(mut conn.tx, C2S_CHAT_MESSAGE, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
 /// Queues and flushes Play C2S `ChatCommand` (`0x04`, protocol 767 unsigned command without leading `/`).
 pub fn McClientConn.send_chat_command(mut conn: McClientConn, cmd: str) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
@@ -2186,6 +2381,16 @@ pub fn McClientConn.send_chat_command(mut conn: McClientConn, cmd: str) -> bool 
     mc_write_string(mut p, clean)
     queue_packet(mut conn.tx, C2S_CHAT_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Routes a player chat bar submission: leading `/` sends `ChatCommand (0x04)`, otherwise `ChatMessage (0x06)`.
+pub fn McClientConn.send_chat_or_command(mut conn: McClientConn, raw_input: str) -> bool needs { std.sys.Net } {
+    let trimmed = raw_input.trim()
+    if trimmed.is_empty() { return true }
+    if trimmed.starts_with("/") {
+        return conn.send_chat_command(trimmed)
+    }
+    conn.send_chat_message(trimmed)
 }
 
 /// Queues and flushes Play C2S `ContainerClose` (`0x0F`).
@@ -2676,6 +2881,14 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                         conn.last_error = .Some(e)
                         break
                     }
+                } else if frame.packet_id == S2C_PLAYER_INFO_UPDATE {
+                    if (try apply_player_info_update_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world)) is .Err(_e) {
+                        // Ignore malformed optional tab-list extensions while preserving session
+                    }
+                } else if frame.packet_id == S2C_PLAYER_INFO_REMOVE {
+                    if (try apply_player_info_remove_packet(raw, mut conn.player_names_by_uuid, mut conn.player_entity_by_uuid)) is .Err(_e) {
+                        // Ignore malformed optional tab-list removals while preserving session
+                    }
                 } else if frame.packet_id == S2C_ADD_ENTITY
                     || frame.packet_id == S2C_MOVE_ENTITY_POS
                     || frame.packet_id == S2C_MOVE_ENTITY_POS_ROT
@@ -2684,7 +2897,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     || frame.packet_id == S2C_ROTATE_HEAD
                     || frame.packet_id == S2C_REMOVE_ENTITIES
                 {
-                    if (try apply_entity_packet(frame.packet_id, raw, conn.entity_id, mut world)) is .Err(e) {
+                    if (try apply_entity_packet_with_names(frame.packet_id, raw, conn.entity_id, conn.player_names_by_uuid, mut conn.player_entity_by_uuid, mut world)) is .Err(e) {
                         conn.last_error = .Some(e)
                         break
                     }

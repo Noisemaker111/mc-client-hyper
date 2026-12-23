@@ -254,6 +254,7 @@ priv struct HeadlessConfig {
     weather_override_str: str
     join_cmd: str
     post_join_cmd: str
+    chat_send_msg: str
     use_block_csv: str
     enchant_setup: bool
     click_enchant_row: i32
@@ -297,6 +298,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let weather_override_str = cfg.weather_override_str
     let join_cmd = cfg.join_cmd
     let post_join_cmd = cfg.post_join_cmd
+    let chat_send_msg = cfg.chat_send_msg
     let use_block_csv = cfg.use_block_csv
     let enchant_setup = cfg.enchant_setup
     let click_enchant_row = cfg.click_enchant_row
@@ -421,6 +423,21 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         let tail_end = std.sys.Clock.now() + 450_000_000u64
         while std.sys.Clock.now() < tail_end {
             if !conn.poll_step(mut world, 15_000_000u64) { break }
+        }
+    }
+
+    // Optional live Protocol 767 C2S ChatMessage (0x06) / ChatCommand (0x04) loopback test!
+    let chat_loopback_ok = false
+    if !chat_send_msg.is_empty() && alive {
+        let before_chat = conn.chat_messages.len()
+        let _ = conn.send_chat_or_command(chat_send_msg)
+        let chat_end = std.sys.Clock.now() + 450_000_000u64
+        while std.sys.Clock.now() < chat_end {
+            if !conn.poll_step(mut world, 15_000_000u64) { break }
+            if conn.chat_messages.len() > before_chat {
+                chat_loopback_ok = true
+                break
+            }
         }
     }
 
@@ -830,6 +847,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let is_underwater = eye_blk == STATE_WATER || live_air < 300
     let show_surv_hud = live_game_mode == 0u8 || live_game_mode == 2u8 || got_hp || live_armor > 0
     let chat_count = live_chat.len()
+    let live_nameplates = project_player_nameplates(world, cam, width.to_f32(), height.to_f32())
+    let nameplate_count = live_nameplates.len()
     let boss_active_log = live_boss_bar.active
     let boss_title_log = live_boss_bar.title.clone()
     let boss_hp_log = live_boss_bar.health_frac
@@ -857,6 +876,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         xp_progress: live_xp_bar,
         xp_level: live_xp_lvl,
         chat_lines: live_chat,
+        nameplates: live_nameplates,
         slot_tool_tiles: slot_tool_tiles,
         container: live_container,
         boss_bar: live_boss_bar,
@@ -951,11 +971,11 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     // Silently verify real Mojang `.ogg` Vorbis sound assets from local asset index if present (zero audio playback!).
     let audio_rep_opt = verify_local_mojang_ogg_sounds(assets_dir)
 
-    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 11 Dynamic Day/Night Sky, Held Torch Point Light, Particle Sprites & Furnace/Enchanting GUIs)")
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 12 Hostile Night Mobs, Glowing-Eyed Enderman, Starlit Moon Sky, Live Chat & Nameplates)")
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
     write_line("  adapter:       $adapter (${width}x${height}) shadows=${use_shadows}")
-    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} moon_tex=${assets.has_real_moon} particle_tex=${assets.has_real_particles} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
-    write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) day=${sky.day_factor} twilight=${sky.twilight_factor} stars=${sky.star_brightness} sky_scale=${sky.sky_light_scale} moon_phase=${sky.moon_phase} held_light=${held_light.intensity} particles=${part_total} (flame=${part_flames} smoke=${part_smoke} portal=${part_portals})")
+    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} enderman_tex=${assets.has_real_enderman} moon_tex=${assets.has_real_moon} particle_tex=${assets.has_real_particles} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
+    write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) day=${sky.day_factor} twilight=${sky.twilight_factor} stars=${sky.star_brightness} sky_scale=${sky.sky_light_scale} moon_phase=${sky.moon_phase} held_light=${held_light.intensity} particles=${part_total} (flame=${part_flames} smoke=${part_smoke} portal=${part_portals}) nameplates=${nameplate_count} chat_loopback=${chat_loopback_ok}")
     write_line("  boss_weather:  boss_bar=${boss_active_log} ('${boss_title_log}' hp=${boss_hp_log}) crystal_beam_tris=${world.beams_tris} rain=${live_rain_level} thunder=${live_thunder_level} weather_events=${live_weather_events} weather_cols=${weather_cols} (snow=${weather_snow_cols})")
     let dragon_found = false
     let dragon_x = 0.0f64
@@ -1102,6 +1122,7 @@ priv fn run_interactive_window_client(
     let blocks_broken: u64 = 0u64
     let blocks_placed: u64 = 0u64
     let mining = MiningState.new()
+    let chat_input = ChatInputState.new()
     let sel_has = false
     let sel_bx = 0
     let sel_by = 0
@@ -1137,7 +1158,15 @@ priv fn run_interactive_window_client(
             cur_h = st.height
         }
         if st.toggle_f3 { show_f3 = !show_f3 }
-        if st.toggle_inv {
+        let chat_bytes = poll_win32_chat_bytes()
+        if chat_bytes.len() > 0u64 {
+            if chat_input.apply_bytes(chat_bytes.view_of()) is .Some(submitted_chat) {
+                if connected && conn.phase == ClientPhase.Play {
+                    connected = conn.send_chat_or_command(submitted_chat)
+                }
+            }
+        }
+        if !chat_input.open && st.toggle_inv {
             if conn.container.is_open() {
                 let wid = conn.container.window_id
                 conn.container.close()
@@ -1194,8 +1223,8 @@ priv fn run_interactive_window_client(
         let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
         anim_time_sec += dt
 
-        let ui_open = conn.container.is_open()
-        if ui_open {
+        let ui_open = conn.container.is_open() || chat_input.open
+        if conn.container.is_open() {
             let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
             let hov = container_hit_test_slot(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
             conn.container.hovered_slot = hov
@@ -1209,7 +1238,7 @@ priv fn run_interactive_window_client(
             } else if st.rmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, 0)
             }
-        } else {
+        } else if !chat_input.open {
             cam.step(CameraInput {
                 forward: false, backward: false, left: false, right: false, up: false, down: false,
                 mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32,
@@ -1360,6 +1389,7 @@ priv fn run_interactive_window_client(
         for ti in 0u64..slot_tool_tiles.len() { tools_copy.push(slot_tool_tiles[ti]) }
         let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let is_uw = eye_blk == STATE_WATER || conn.air < 300
+        let win_nameplates = project_player_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
         upload_hud_state(HudState {
             width: cur_w, height: cur_h, selected_slot, fps: display_fps,
             pos_x: phys.feet_pos.x, pos_y: phys.feet_pos.y, pos_z: phys.feet_pos.z,
@@ -1376,6 +1406,9 @@ priv fn run_interactive_window_client(
             xp_progress: conn.xp_progress,
             xp_level: conn.xp_level,
             chat_lines: chat_copy,
+            chat_input_open: chat_input.open,
+            chat_input_text: chat_input.text.clone(),
+            nameplates: win_nameplates,
             slot_tool_tiles: tools_copy,
             container: conn.container.clone_snapshot(),
             boss_bar: conn.boss_bar.clone_snapshot(),
@@ -1435,6 +1468,7 @@ pub fn main() -> u8 {
         let weather_override_str: str = ""
         let join_cmd: str = ""
         let post_join_cmd: str = ""
+        let chat_send_msg: str = ""
         let use_block_csv: str = ""
         let enchant_setup = false
         let click_enchant_row: i32 = -1
@@ -1483,6 +1517,9 @@ pub fn main() -> u8 {
                 i += 2u64
             } else if a == "--cmd" && i + 1u64 < args.len() {
                 post_join_cmd = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--chat" && i + 1u64 < args.len() {
+                chat_send_msg = args[i + 1u64].clone()
                 i += 2u64
             } else if a == "--time-of-day" && i + 1u64 < args.len() {
                 let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
@@ -1638,6 +1675,7 @@ pub fn main() -> u8 {
                 weather_override_str,
                 join_cmd,
                 post_join_cmd,
+                chat_send_msg,
                 use_block_csv,
                 enchant_setup,
                 click_enchant_row,
