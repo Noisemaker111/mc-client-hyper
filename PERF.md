@@ -1,4 +1,10 @@
-# MC Client Hyper — startup performance ledger (Wave 4 Speed Pass)
+# MC Client Hyper — Performance Ledger
+
+Active client rendering and live-play performance is measured in [`blood-client/`](blood-client/README.md) against real Mojang 1.21.1 `client.jar` textures and real Vanilla/ATM10 `.mca` worlds served by `mchyper-blood --world <real-world-dir>` (never tiny mock grids or placeholder textures). See [`blood-client/README.md`](blood-client/README.md) for current live 25-chunk 1080p measurements.
+
+## Historical: Wave 4 pack-ingestion ledger (stopped Horizon Rust/Bun fork)
+
+The measurements below come from the earlier Horizon Rust/Bun fork (`tools/hyper/startup-bench.ts`, now reference-only) and remain useful as ATM10 pack-ingestion and RTX 3070 stock-frame baselines.
 
 The number a pack-installer/loader user feels: **cold time from a 494-jar modpack
 directory to a fully indexed, census-complete pack state**, and the warm time after that.

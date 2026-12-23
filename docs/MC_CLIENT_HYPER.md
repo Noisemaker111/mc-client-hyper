@@ -1,50 +1,72 @@
-# Running Java mods in Horizon
+# MC Hyper Blood Client Guide
 
-MC Hyper uses this fork as its playable Rust client. The goal is to let a player choose a different executable in an existing CurseForge, Prism, Modrinth or vanilla profile and keep playing with the same mods. Each launcher, version and loader combination needs a real launch and recovery check.
+Active client development in `mc-client-hyper` lives in [`blood-client/`](../blood-client/README.md): a standalone pure-Blood (`v0.0.19`) 3D Minecraft 1.21.1 client paired with a thin C11 `wgpu-native v29` dynamic-load shim (`wgpu_native.dll` on Windows, `libwgpu_native.so` on Linux) and Win32 windowing. It connects live to MC Hyper's pure-Blood Minecraft 1.21.1 server (`mchyper-blood` in sibling `mc-hyper/blood-server/`), pairs with zero-JVM mod execution (`mc-hyper/blood-jvm/` and `blood-mod-aot/`), and works against Vanilla 1.21.1 servers.
 
-## From a launcher profile to a session
+The earlier Horizon Rust fork (`crates/horizon-mmt*`, `HORIZON_HOME`, `tools/hyper/sift.ts`, `third_party/mchyper`) is stopped and reference-only. Leave those Rust crates untouched except when reading upstream Horizon for parity or architecture notes.
 
-The [launcher adapter](../crates/horizon-mmt-bin/src/launcher.rs) receives Java-style arguments. Keep credentials out of diagnostics. The [client host](../crates/horizon-mmt-host/src/session.rs) prepares the selected jars, content and network state. Test on a disposable profile. Keep generated data in managed caches so switching back leaves the original installation intact.
+## Real 1:1 Minecraft asset and world standard
 
-The client and server need two kinds of agreement. The pinned MMT library and knowledge files describe the game version and loader. The actual registration messages describe what this server installed in this session. Reusing a cache for the right game version does not establish that the server still has the same providers.
+Every visual check, interactive run, and benchmark runs on real Minecraft data from turn 1:
 
-## Running Java methods in Horizon
+- **Real JAR assets:** load official Mojang `client.jar` textures (`assets/minecraft/textures/block/*.png`, `steve.png`), `blockstates/*.json`, and `models/block/*.json` directly via `--assets <path/to/1.21.1.jar>`, `$MC_ASSETS_JAR`, or automatic local cache discovery (`~/.mmt/game/1.21.1/client.jar` and standard `.minecraft/versions/1.21.1/1.21.1.jar` paths). Keep the minimal solid-color atlas fallback strictly for isolated `blood test` runs with no JAR on disk; never present procedural placeholder textures as client visuals.
+- **Real `.mca` worlds:** connect to `mchyper-blood --world <real-world-dir>` serving real Vanilla 1.21.1 or ATM10 `.mca` region files. Verify screenshots, live DDA raycast break/place sync, and frame rates on those streamed multi-chunk worlds—never on generated fake islands or tiny mock grids.
+- **Keep proprietary data out of Git:** Mojang JARs, extracted assets, player worlds, and launcher credentials stay outside commits (`python tools/check_public_tree.py` enforces this). Keep the player's profiles and saves read-only.
 
-Inspection and cache planning execute no Java methods. Installation creates a fresh method dispatcher for the selected jars. The first call indexes their archives, loads classes on demand and uses one heap for both Cranelift JIT and Rust bytecode execution. The loader decides before entering each frame. A Java throw returns to the matching handler without replaying writes. A missing provider fails the call even under a Java catch-all. Cached object receipts remain a separate build artifact.
+## Building and running on Windows (short path)
 
-For Fabric, installation runs class-based default `main` initializers before `client` initializers. Server-only jars are excluded from that classpath. Unsupported adapters and method references in those phases fail launch before a world opens. Discovery order is the session's jar order within each phase. Full loader dependency resolution, other startup phases, NeoForge event dispatch and live world bindings remain unverified. A successful method replay does not establish gameplay compatibility.
+Deep nested worktree paths on Windows break Clang/MSVC and Blood store paths. Sync `blood-client/` into a short local cache directory (keeping its `.blood` store across runs for fast incremental builds), point `INCLUDE` and `LIB` at `%USERPROFILE%\.xwin\splat-desktop`, and put Blood (`%LOCALAPPDATA%\Programs\Blood\bin`) and LLVM (`%LOCALAPPDATA%\Programs\LLVM\bin`) on `PATH`:
 
-Run `bun tools/hyper/sift.ts test --crate horizon-mmt-runtime` with a JDK to compare two compiled jars against Java. To reuse isolated Minecraft calls, run `bun tools/hyper/dispatch-proof.ts COMPILED_RUN` with one or more output directories from the server's `compiled-proof.ts`. The checker verifies the transcript digest and runs mutated result, exception, state and absent-provider controls. Only use trusted local probe output.
+```powershell
+$dst = Join-Path $env:USERPROFILE ".cache\win-blood-client"
+New-Item -ItemType Directory -Force -Path "$dst\build" | Out-Null
+robocopy "blood-client" "$dst" /E /XD .blood build /NFL /NDL /NJH /NJS /NC /NS | Out-Null
 
-## Publishing registrations
+$splat = Join-Path $env:USERPROFILE ".xwin\splat-desktop"
+$env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
+$env:BLOOD_CC = "$env:LOCALAPPDATA\Programs\LLVM\bin\clang.exe"
+$env:INCLUDE = "$splat\crt\include;$splat\sdk\include\ucrt;$splat\sdk\include\um;$splat\sdk\include\shared"
+$env:LIB = "$splat\crt\lib\x86_64;$splat\sdk\lib\ucrt\x86_64;$splat\sdk\lib\um\x86_64"
 
-For Fabric initializers in the supported named API, direct registry writes select which mounted block and item declarations reach the content provider. The host validates all required declarations before replacing the installed session. A model alone cannot publish an entry in a namespace with an executed initializer. A registered block can exist without its inventory item. Missing content declarations fail installation with the unresolved key. Discovery reports still describe available assets. A namespace outside this execution path retains the existing asset-based behavior.
+Push-Location $dst
+blood check
+blood build voxel_client.main -o build\blood-client.exe
+Pop-Location
+```
 
-For packaged Fabric 1.21.1 jars, provision the matching MMT VersionMap snapshot, including the version manifest, mappings and intermediary archive metadata. Exact references and descriptors can be translated. Treat inherited member lookup, mixins, reflective calls and deferred suppliers as separate cases. For a stock comparison, set `MMT_ROOT` to the knowledge checkout used for the desktop run and verify the three versioned inputs on the worker.
+`wgpu_shim.c` loads `wgpu_native.dll` dynamically at runtime from `$env:WGPU_NATIVE_LIB`, `./wgpu_native.dll` next to the executable, or `%USERPROFILE%\.cache\wgpu-native-win\lib\wgpu_native.dll`.
 
-## What reaches the screen
+Start the pure-Blood server on a real world (`mchyper-blood.exe --world <real-world-dir>`), then launch the desktop window or headless proof with a real `client.jar`:
 
-The [asset code](../crates/horizon-mmt-assets/src/lib.rs) prepares models, atlas entries and recipe data. The [network code](../crates/horizon-mmt-net/src/lib.rs) negotiates loader channels and translates IDs for the connection. For a custom block, compare the decoded item in the hotbar, the placed block update and the streamed chunk after reconnect. They take different paths through the client.
+```powershell
+# Interactive Win32 window connected to a live 1.21.1 server with real JAR assets
+& "$env:USERPROFILE\.cache\win-blood-client\build\blood-client.exe" --window --connect 127.0.0.1:25565 --assets <path\to\1.21.1.jar>
 
-The [client bindings](../crates/horizon-mmt-runtime/src/host_abi.rs) can record [drawing commands](../crates/horizon-mmt-render/src/lib.rs) for the world, hand and GUI. Inspecting those commands can isolate a bad texture or a missing callback. Check the resulting frame separately. The desktop block test uses artwork supplied by the jar and checks the hotbar, held item and world.
+# Headless 1080p capture + live raycast break/place + 60-frame GPU bench
+& "$env:USERPROFILE\.cache\win-blood-client\build\blood-client.exe" --headless --connect 127.0.0.1:25565 --assets <path\to\1.21.1.jar> --chunks 25 --camera playable --demo-edit --out playable-1080p.png --width 1920 --height 1080 --bench 60
+```
 
-Horizon can render through Vulkan using wgpu. Ordinary model data can use that renderer directly. Mods that call LWJGL OpenGL functions, replace renderer internals or assume a particular shader pipeline require additional behavior. A successful Vulkan launch only identifies the backend. It says nothing about whether those mod calls ran correctly.
+## Building and testing on Linux (`x86-64-v3`)
 
-## Reproduce a block placement
+On a Linux `x86-64-v3` build host (`blood v0.0.19` in `$HOME/.blood/bin`), sync `blood-client/` into `$HOME/.cache/mc-client-hyper-blood` (or work directly inside `blood-client/`). `wgpu_shim.c` loads `libwgpu_native.so` dynamically from `$WGPU_NATIVE_LIB`, `$HOME/.cache/wgpu-native/lib/libwgpu_native.so`, or `./libwgpu_native.so`:
 
-Use [MMT's registration and desktop guide](https://github.com/Noisemaker111/minecraft-modding-tools/blob/main/bench/oracle/api-parity.md) for the exact Java versions, stock resources and crafting baseline. In a sibling checkout the guide lives under `modding-accelerator/bench/oracle`. Use trusted captures, current binaries and disposable saves throughout.
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd "$HOME/.cache/mc-client-hyper-blood"
 
-1. From this client checkout, generate a reference with `bun tools/hyper/oracle.ts registry-calls --fabric --horizon --server-session --discovery`. Keep the printed run directory. A throwing initializer should leave exactly one prior write.
-2. Replay the same inputs with `bun tools/hyper/oracle.ts registry-calls --replay RUN --inventory`. Check the generated item table, two connections, the actual hotbar slot and the creative write. The reduced provider must fail before play.
-3. From this client checkout on Windows, run `python -u tools/hyper/windows_play.py BASELINE --registered RUN --placeable` with absolute paths. Place one of three blocks and verify the remaining two. Restart the Rust server and reconnect. Reopen a copy in stock Fabric and verify the position and stack independently.
-4. On a separate copy, remove the provider. A cached model must not keep its item or recipe available. Keep the original save unchanged.
+BLOOD_RT_SCRUB=1 blood test
+blood check
+blood lint client/*.blood
+blood build voxel_client.main -o build/voxel_client
 
-For an independent stock comparison, pin the same MMT registry, crafting remainder and networking inputs on desktop and build workers. Regenerate stale captures. Full pack scanning, a headless boot and a successful model bake each cover smaller parts of this path.
+./build/voxel_client --headless --connect 127.0.0.1:25565 --assets /path/to/1.21.1/client.jar --chunks 25 --camera playable --demo-edit --out playable-1080p.png --width 1920 --height 1080 --bench 60
+```
 
-## Update the shared execution code
+## Companion repositories
 
-Horizon builds the checked-in subset of MC Hyper under `third_party/mchyper`. [The sync tool](../tools/hyper/sync-dispatch.ts) reads an explicit revision from the sibling server repository. Review the revision and file list, regenerate with `bun tools/hyper/sync-dispatch.ts`, inspect the diff and verify with `bun tools/hyper/sync-dispatch.ts --check`. A clean check means the mirror matches that pin, which can differ from the server's newest commit.
+- **Server and zero-JVM mod runtime (`mc-hyper`):** `mc-hyper/blood-server/` (`mchyper-blood`) owns the pure-Blood Minecraft 1.21.1 server, `.mca` persistence (`blood-anvil`), and SoA simulation; `mc-hyper/blood-jvm/` and `blood-mod-aot/` own zero-JVM Java bytecode loading and mod execution.
+- **Version knowledge and oracles (`modding-accelerator` / MMT):** owns cross-version mappings, loader rules, and stock Java comparison references.
+- **Landing changes:** commit and run `door` to fast-forward `main` after format, public-tree, and hygiene checks pass.
 
-The MMT dependency has a separate Cargo lock. `MMT_ROOT` selects the knowledge checkout for runtime reads. It leaves the compiled library revision unchanged. Use `bun tools/hyper/oracle.ts check` to compare the Java transcript across products, then repeat the relevant session check.
+## Legacy Horizon Rust fork (reference only)
 
-For the underlying engine, see [Horizon architecture](architecture.md). The fork's [tool list](../tools/hyper/list.ts) covers scoped tests, asset checks and the client evidence report.
+`crates/horizon-mmt*`, `tools/hyper/*`, `third_party/mchyper`, and upstream Horizon crates remain in this checkout as read-only reference for vanilla parity and engine architecture (see [Horizon architecture](architecture.md)). Do not add features to Horizon Rust crates or run new client work through `HORIZON_HOME` or `bun tools/hyper/sift.ts`.

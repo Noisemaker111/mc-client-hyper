@@ -1,27 +1,23 @@
-# MC Hyper client for Horizon
+# MC Hyper Client (`blood-client/`)
 
-Open the Java Edition instance you already play, join a server and see the blocks your mods added. This fork of [Horizon](https://github.com/horizon-rust/horizon) is building a Rust client that can run existing Java mods from the player's launcher profile. The goal is to keep the original jars, settings, resource packs and saves usable when switching back.
+Active client work in this repository lives in [`blood-client/`](blood-client/README.md): a standalone pure-Blood (`v0.0.19`) 3D Minecraft 1.21.1 client paired with a thin C11 `wgpu-native v29` dynamic-load shim (`wgpu_native.dll` on Windows, `libwgpu_native.so` on Linux). It connects live to MC Hyper's pure-Blood server (`mchyper-blood` in sibling `mc-hyper/blood-server/`), pairs with zero-JVM mod execution (`mc-hyper/blood-jvm/` and `blood-mod-aot/`), and connects to Vanilla 1.21.1 servers.
 
-**Experimental.** A controlled Fabric 1.21.1 desktop test has shown a registered block in the hotbar, hand and world, then checked the placed block after a server restart and on a stock Fabric copy. That is a small test pack. It leaves full modpack startup, custom renderers and general launcher compatibility open.
+**The Horizon Rust fork is stopped and reference-only.** Keep `crates/horizon-mmt*`, `HORIZON_HOME`, `tools/hyper/sift.ts`, and upstream Horizon crates read-only as architectural and vanilla-parity reference; add new client features only in `blood-client/`.
 
-## What the fork adds
+## Real 1:1 Minecraft assets and worlds
 
-Consider a mod that registers a switch. Horizon needs more than the texture to make it playable.
+Build and verify every visual, gameplay, and performance step against real Minecraft data:
 
-1. The client discovers installed jars and runs supported common and client entrypoints. Cranelift and the Rust interpreter share the same Java objects within the session.
-2. Executed registrations tell the client which content exists. It prepares models, textures and recipes, with caches tied to the pack and Minecraft Modding Tools (MMT) inputs.
-3. During login, the client maps the server's numeric IDs to local items and block states. A placement update and the chunk received after reconnect must resolve to the same switch.
-4. Horizon draws the result. Its renderer can use Vulkan through wgpu. The fork has interfaces for world, hand and GUI drawing. Mods that issue raw OpenGL calls, inject into another renderer or assume a specific shader pipeline still need separate compatibility work.
+- Load official Mojang `client.jar` textures, `blockstates/*.json`, and `models/block/*.json` directly via `--assets <path/to/1.21.1.jar>` or `$MC_ASSETS_JAR` (auto-discovered from local caches when present). Keep the minimal solid-color fallback strictly for isolated unit tests with no JAR on disk.
+- Run live play, break/place sync, and FPS measurements against real Vanilla 1.21.1 or ATM10 `.mca` worlds served by `mchyper-blood --world <real-world-dir>`, never generated fake islands or tiny mock grids.
+- Keep Mojang JARs, extracted assets, launcher credentials, and player saves out of Git.
 
-## Work on the client
+## Start working
 
-Use the fork's local `main`. Check for [the client host](crates/horizon-mmt-host/src/lib.rs) before building. A checkout based only on upstream Horizon can have the same branch name and lack the Java mod integration.
+- [MC Hyper Blood Client Guide](docs/MC_CLIENT_HYPER.md) covers the real asset standard, Windows short-path (`%USERPROFILE%\.xwin\splat-desktop`) and Linux `x86-64-v3` builds, and live server pairing.
+- [`blood-client/README.md`](blood-client/README.md) documents the Blood client modules, unit tests, and measured live-world results.
 
-- [Client integration guide](docs/MC_CLIENT_HYPER.md) covers launcher input, Java execution, registrations and the desktop test.
-- `bun tools/hyper/list.ts` lists fork tools. `bun tools/hyper/prove-client.ts` reports which client checks have evidence.
-- With `mc-hyper` and `modding-accelerator` as sibling checkouts, run `bun tools/hyper/oracle.ts check` to replay the same Java reference on Horizon and the Rust server. MMT owns the [shared comparison suite](https://github.com/Noisemaker111/minecraft-modding-tools/blob/main/bench/oracle/README.md).
-
-The [LGPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md) apply. The following material describes upstream Horizon. Its downloads, native mod API and benchmarks have their own scope.
+The [LGPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md) apply. The following material describes upstream Horizon (reference only in this fork).
 
 ## Upstream Horizon
 

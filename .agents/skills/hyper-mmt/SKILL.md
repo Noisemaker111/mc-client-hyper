@@ -1,43 +1,35 @@
 ---
 name: hyper-mmt
-description: Build, test, and integrate MC Client Hyper MMT crates and drop-in runtime seams.
+description: Build and test the active pure-Blood client in mc-client-hyper; marks legacy Horizon Rust crates reference-only.
 ---
 
-# MC Client Hyper MMT Workflow
+# MC Client Hyper Workflow
 
-Use this workflow when changing `crates/horizon-mmt*`, `tools/hyper/*`, or Horizon integration seams in `mc-client-hyper`.
+Active client development in `mc-client-hyper` lives in `blood-client/` (pure Blood `v0.0.19` + thin C11 `wgpu-native v29` dynamic-load shim), paired with `mc-hyper/blood-server/` (`mchyper-blood`) and `mc-hyper/blood-jvm/` / `blood-mod-aot/`.
 
-## Fast local inner loop
+The Horizon Rust fork (`crates/horizon-mmt*`, `HORIZON_HOME`, `tools/hyper/sift.ts`, `third_party/mchyper`) is stopped and reference-only. Leave those Rust crates read-only and put all new client work in `blood-client/`.
 
-Run scoped checks locally (`<2s` warm) and keep heavy `horizon-client` / `horizon-game` Rust builds off this PC via `compute`:
+## Real 1:1 Minecraft asset and world standard
 
-```bash
-bun tools/hyper/list.ts
-bun tools/hyper/sift.ts test
-bun tools/hyper/sift.ts clippy
-bun tools/hyper/pack-bake-bucket.ts --tier 0
-repo-check --potholes .
+- Load official Mojang `client.jar` textures, `blockstates/*.json`, and `models/block/*.json` directly via `--assets <path/to/1.21.1.jar>` or `$MC_ASSETS_JAR`. Keep the minimal solid-color fallback strictly for isolated unit tests with no JAR on disk.
+- Run visual proofs, raycast break/place checks, and frame-rate measurements against real Vanilla 1.21.1 or ATM10 `.mca` worlds served by `mchyper-blood --world <real-world-dir>`, never generated fake islands or tiny mock grids.
+- Keep Mojang JARs, extracted assets, player worlds, and credentials out of Git (`python tools/check_public_tree.py`). Keep player profiles and saves read-only.
+
+## Build, test, and verify
+
+See `docs/MC_CLIENT_HYPER.md` and `blood-client/README.md` for full Windows short-path (`%USERPROFILE%\.xwin\splat-desktop`, LLVM `clang.exe`, `wgpu_native.dll`) and Linux `x86-64-v3` (`$HOME/.blood/bin`, `libwgpu_native.so`) build snippets.
+
+Core gates in `blood-client/`:
+
+```sh
+BLOOD_RT_SCRUB=1 blood test
+blood check
+blood lint client/*.blood
+blood build voxel_client.main -o build/voxel_client
 ```
 
-Run `bun tools/hyper/prove-client.ts` to inspect the live honest status of all 5 client parity pillars.
+On Windows, sync `blood-client/` to a short cache directory (such as `%USERPROFILE%\.cache\win-blood-client`, preserving `.blood`) before running `blood check` / `blood build` so worktree paths do not hit Windows path limits.
 
-## Shared MMT ingestion (`modding-accelerator`)
+## Legacy Horizon Rust reference
 
-- `crates/horizon-mmt/Cargo.toml` pulls `mmt-layer` from `https://github.com/Noisemaker111/minecraft-modding-tools.git` so CI and remote `compute` builds always resolve identically to `mc-hyper`.
-- For instant local testing against uncommitted edits in the sibling repo, pass `MMT_ROOT=../modding-accelerator` at runtime instead of editing `Cargo.toml` to a local `path` dependency.
-- Inspect the live fingerprint, 1.7.10->26.3 routes, and client render recipes with `bun tools/hyper/mmt-scoop.ts`.
-
-## Drop-in launcher shim and cache contract
-
-- `mcclient-hyper` (`crates/horizon-mmt-cli`) intercepts standard CurseForge, Prism, Modrinth, and vanilla `javaw.exe` flags (`-Xmx`, `--gameDir`, `--assetsDir`, `--version`, `--username`, `--accessToken`) and reads `minecraftinstance.json`, `profile.json`, or `mmc-pack.json` read-only.
-- Never write into the player's modpack folder; write baked models/atlases/recipes, staged `.hmod` bundles, and AOT `.o` outputs strictly under managed cache directories keyed by `(artifact_sha256, mmt_fingerprint)`.
-
-## Horizon integration seams
-
-Keep fork logic inside `crates/horizon-mmt*` and connect to Horizon through narrow seams so `git merge upstream/main` stays clean:
-
-- Manifest validation (live): `horizon-mod-package::Manifest::parse` / `Manifest::read` (`api = "0.2"`).
-- Native mod registration: `horizon-mod-host::register_builtin` (`BuiltinMod`).
-- Baked asset mounting: `horizon-assets` + `horizon-client-render`.
-- Custom mod rendering: `horizon-mod-render`.
-- Multi-era modded login/config payloads: `horizon-protocol`.
+Read `crates/horizon-mmt*` or `docs/architecture.md` only when checking how Horizon handled vanilla parity, protocol details, or upstream licensing. Do not add features to Horizon Rust crates or route active client work through `sift.ts` or `HORIZON_HOME`.
