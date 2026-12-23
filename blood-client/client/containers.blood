@@ -8,10 +8,16 @@ pub const CONTAINER_PLAYER_INV: u8 = 1u8
 pub const CONTAINER_CRAFTING_TABLE: u8 = 2u8
 pub const CONTAINER_CHEST_27: u8 = 3u8
 pub const CONTAINER_CHEST_54: u8 = 4u8
+pub const CONTAINER_FURNACE: u8 = 5u8
+pub const CONTAINER_ENCHANTING: u8 = 6u8
 
 pub const WINDOW_TYPE_GENERIC_9X3: i32 = 2
 pub const WINDOW_TYPE_GENERIC_9X6: i32 = 5
+pub const WINDOW_TYPE_BLAST_FURNACE: i32 = 10
 pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 11
+pub const WINDOW_TYPE_ENCHANTMENT: i32 = 13
+pub const WINDOW_TYPE_FURNACE: i32 = 14
+pub const WINDOW_TYPE_SMOKER: i32 = 22
 
 pub const PLAYER_INV_MENU_SLOTS: u64 = 46u64
 
@@ -20,17 +26,19 @@ pub const PLAYER_INV_MENU_SLOTS: u64 = 46u64
 pub struct ContainerSlotItem {
     pub item_id: i32
     pub count: i32
+    pub enchanted: bool = false
 }
 
 pub fn ContainerSlotItem.empty() -> ContainerSlotItem {
-    ContainerSlotItem { item_id: 0, count: 0 }
+    ContainerSlotItem { item_id: 0, count: 0, enchanted: false }
 }
 
 pub fn ContainerSlotItem.is_empty(s: ContainerSlotItem) -> bool {
     s.item_id <= 0 || s.count <= 0
 }
 
-/// Live client container & inventory state synced with server `ContainerSetContent` / `ContainerSetSlot`.
+/// Live client container & inventory state synced with server `ContainerSetContent`,
+/// `ContainerSetSlot`, and `ContainerSetData` (`0x14`) packets.
 pub struct ContainerScreenState {
     pub kind: u8
     pub window_id: u8
@@ -40,9 +48,25 @@ pub struct ContainerScreenState {
     pub open_slots: Vec<ContainerSlotItem>
     pub carried: ContainerSlotItem
     pub hovered_slot: i32
+    pub hovered_enchant_row: i32 = -1
     pub has_server_inventory: bool
     pub content_packets_received: u64
     pub slot_packets_received: u64
+    pub data_packets_received: u64 = 0u64
+    pub furnace_burn_time: i16 = 0i16
+    pub furnace_burn_duration: i16 = 0i16
+    pub furnace_cook_time: i16 = 0i16
+    pub furnace_cook_total: i16 = 200i16
+    pub enchant_cost_0: i16 = 0i16
+    pub enchant_cost_1: i16 = 0i16
+    pub enchant_cost_2: i16 = 0i16
+    pub enchant_seed: i16 = 0i16
+    pub enchant_id_0: i16 = -1i16
+    pub enchant_id_1: i16 = -1i16
+    pub enchant_id_2: i16 = -1i16
+    pub enchant_lvl_0: i16 = 0i16
+    pub enchant_lvl_1: i16 = 0i16
+    pub enchant_lvl_2: i16 = 0i16
 }
 
 pub fn ContainerScreenState.new() -> ContainerScreenState {
@@ -55,9 +79,25 @@ pub fn ContainerScreenState.new() -> ContainerScreenState {
         open_slots: [],
         carried: ContainerSlotItem.empty(),
         hovered_slot: -1,
+        hovered_enchant_row: -1,
         has_server_inventory: false,
         content_packets_received: 0u64,
         slot_packets_received: 0u64,
+        data_packets_received: 0u64,
+        furnace_burn_time: 0i16,
+        furnace_burn_duration: 0i16,
+        furnace_cook_time: 0i16,
+        furnace_cook_total: 200i16,
+        enchant_cost_0: 0i16,
+        enchant_cost_1: 0i16,
+        enchant_cost_2: 0i16,
+        enchant_seed: 0i16,
+        enchant_id_0: -1i16,
+        enchant_id_1: -1i16,
+        enchant_id_2: -1i16,
+        enchant_lvl_0: 0i16,
+        enchant_lvl_1: 0i16,
+        enchant_lvl_2: 0i16,
     }
 }
 
@@ -75,9 +115,25 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
         open_slots: os,
         carried: st.carried,
         hovered_slot: st.hovered_slot,
+        hovered_enchant_row: st.hovered_enchant_row,
         has_server_inventory: st.has_server_inventory,
         content_packets_received: st.content_packets_received,
         slot_packets_received: st.slot_packets_received,
+        data_packets_received: st.data_packets_received,
+        furnace_burn_time: st.furnace_burn_time,
+        furnace_burn_duration: st.furnace_burn_duration,
+        furnace_cook_time: st.furnace_cook_time,
+        furnace_cook_total: st.furnace_cook_total,
+        enchant_cost_0: st.enchant_cost_0,
+        enchant_cost_1: st.enchant_cost_1,
+        enchant_cost_2: st.enchant_cost_2,
+        enchant_seed: st.enchant_seed,
+        enchant_id_0: st.enchant_id_0,
+        enchant_id_1: st.enchant_id_1,
+        enchant_id_2: st.enchant_id_2,
+        enchant_lvl_0: st.enchant_lvl_0,
+        enchant_lvl_1: st.enchant_lvl_1,
+        enchant_lvl_2: st.enchant_lvl_2,
     }
 }
 
@@ -100,6 +156,20 @@ pub fn ContainerScreenState.open_server_window(
 ) {
     st.window_id = window_id
     st.hovered_slot = -1
+    st.hovered_enchant_row = -1
+    st.furnace_burn_time = 0i16
+    st.furnace_burn_duration = 0i16
+    st.furnace_cook_time = 0i16
+    st.furnace_cook_total = 200i16
+    st.enchant_cost_0 = 0i16
+    st.enchant_cost_1 = 0i16
+    st.enchant_cost_2 = 0i16
+    st.enchant_id_0 = -1i16
+    st.enchant_id_1 = -1i16
+    st.enchant_id_2 = -1i16
+    st.enchant_lvl_0 = 0i16
+    st.enchant_lvl_1 = 0i16
+    st.enchant_lvl_2 = 0i16
     if window_type == WINDOW_TYPE_CRAFTING_TABLE {
         st.kind = CONTAINER_CRAFTING_TABLE
         st.title = if title.is_empty() { "Crafting" } else { title.clone() }
@@ -108,6 +178,34 @@ pub fn ContainerScreenState.open_server_window(
         for i in 0u64..36u64 {
             if 9u64 + i < st.player_slots.len() {
                 st.open_slots[10u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else if window_type == WINDOW_TYPE_FURNACE
+        || window_type == WINDOW_TYPE_BLAST_FURNACE
+        || window_type == WINDOW_TYPE_SMOKER
+    {
+        st.kind = CONTAINER_FURNACE
+        let def_title = if window_type == WINDOW_TYPE_BLAST_FURNACE {
+            "Blast Furnace"
+        } else if window_type == WINDOW_TYPE_SMOKER {
+            "Smoker"
+        } else {
+            "Furnace"
+        }
+        st.title = if title.is_empty() { def_title } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(39u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[3u64 + i] = st.player_slots[9u64 + i]
+            }
+        }
+    } else if window_type == WINDOW_TYPE_ENCHANTMENT {
+        st.kind = CONTAINER_ENCHANTING
+        st.title = if title.is_empty() { "Enchant" } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(38u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[2u64 + i] = st.player_slots[9u64 + i]
             }
         }
     } else if window_type == WINDOW_TYPE_GENERIC_9X6 {
@@ -135,7 +233,48 @@ pub fn ContainerScreenState.close(mut st: ContainerScreenState) {
     st.kind = CONTAINER_NONE
     st.window_id = 0u8
     st.hovered_slot = -1
+    st.hovered_enchant_row = -1
     st.carried = ContainerSlotItem.empty()
+}
+
+/// Applies one Protocol 767 `ContainerSetData (0x14)` property update to an active Furnace
+/// (`prop 0..=3`: burn_time, burn_duration, cook_time, cook_total) or Enchanting Table
+/// (`prop 0..=2`: level costs, `3`: seed, `4..=6`: enchantment IDs, `7..=9`: enchantment levels).
+pub fn ContainerScreenState.apply_set_data(
+    mut st: ContainerScreenState,
+    window_id: u8,
+    prop: i16,
+    val: i16,
+) {
+    if window_id != st.window_id || st.kind == CONTAINER_NONE {
+        return
+    }
+    st.data_packets_received += 1u64
+    if st.kind == CONTAINER_FURNACE {
+        match prop {
+            0i16 => st.furnace_burn_time = val,
+            1i16 => st.furnace_burn_duration = val,
+            2i16 => st.furnace_cook_time = val,
+            3i16 => st.furnace_cook_total = if val > 0i16 { val } else { 200i16 },
+            _ => {},
+        }
+        return
+    }
+    if st.kind == CONTAINER_ENCHANTING {
+        match prop {
+            0i16 => st.enchant_cost_0 = val,
+            1i16 => st.enchant_cost_1 = val,
+            2i16 => st.enchant_cost_2 = val,
+            3i16 => st.enchant_seed = val,
+            4i16 => st.enchant_id_0 = val,
+            5i16 => st.enchant_id_1 = val,
+            6i16 => st.enchant_id_2 = val,
+            7i16 => st.enchant_lvl_0 = val,
+            8i16 => st.enchant_lvl_1 = val,
+            9i16 => st.enchant_lvl_2 = val,
+            _ => {},
+        }
+    }
 }
 
 pub fn ContainerScreenState.apply_set_content(
@@ -169,7 +308,11 @@ pub fn ContainerScreenState.apply_set_content(
             st.open_slots.push(slots[i])
         }
         if st.kind == CONTAINER_NONE {
-            if slots.len() == 46u64 {
+            if slots.len() == 38u64 {
+                st.kind = CONTAINER_ENCHANTING
+            } else if slots.len() == 39u64 {
+                st.kind = CONTAINER_FURNACE
+            } else if slots.len() == 46u64 {
                 st.kind = CONTAINER_CRAFTING_TABLE
             } else if slots.len() >= 90u64 {
                 st.kind = CONTAINER_CHEST_54
@@ -221,12 +364,16 @@ pub fn ContainerScreenState.hotbar_item(st: ContainerScreenState, slot_0_to_8: u
     ContainerSlotItem.empty()
 }
 
-/// Returns `true` if `state_id` is an interactive Vanilla container block (`crafting_table`, `chest`, `trapped_chest`, `ender_chest`).
+/// Returns `true` if `state_id` is an interactive Vanilla container/station block
+/// (`crafting_table`, `chest`, `trapped_chest`, `ender_chest`, `furnace`, `blast_furnace`, `smoker`, `enchanting_table`).
 pub fn is_interactive_container_block(state_id: u16) -> bool {
     if state_id == 4_277u16 { return true } // crafting_table
+    if state_id == 7_389u16 { return true } // enchanting_table
     if state_id >= 2_955u16 && state_id <= 2_978u16 { return true } // chest
+    if state_id >= 4_295u16 && state_id <= 4_302u16 { return true } // furnace
     if state_id >= 9_120u16 && state_id <= 9_143u16 { return true } // trapped_chest
     if state_id >= 7_514u16 && state_id <= 7_529u16 { return true } // ender_chest
+    if state_id >= 18_421u16 && state_id <= 18_436u16 { return true } // smoker & blast_furnace
     false
 }
 
@@ -254,10 +401,14 @@ pub fn vanilla_item_visual(item_id: i32) -> (u32, u16) {
         815 => return (TILE_ITEM_GOLD_INGOT, 0u16),
         805 => return (TILE_ITEM_DIAMOND, 0u16),
         806 => return (TILE_ITEM_EMERALD, 0u16),
+        807 => return (TILE_ITEM_LAPIS_LAZULI, 0u16),
+        810 => return (TILE_ITEM_RAW_IRON, 0u16),
         864 => return (TILE_ITEM_IRON_HELMET, 0u16),
         865 => return (TILE_ITEM_IRON_CHESTPLATE, 0u16),
         866 => return (TILE_ITEM_IRON_LEGGINGS, 0u16),
         867 => return (TILE_ITEM_IRON_BOOTS, 0u16),
+        925 => return (TILE_ITEM_BOOK, 0u16),
+        1114 => return (TILE_ITEM_ENCHANTED_BOOK, 0u16),
         993 => return (TILE_ITEM_ENDER_PEARL, 0u16),
         994 => return (TILE_ITEM_BLAZE_ROD, 0u16),
         291 => return (TILE_ITEM_TORCH, 0u16),
@@ -299,6 +450,7 @@ pub fn vanilla_item_visual(item_id: i32) -> (u32, u16) {
         191 => 535u16,   // sandstone
         202 => 2_047u16, // white_wool
         285 => STATE_BRICKS,
+        286 => 2_096u16, // bookshelf
         290 => 2_354u16, // obsidian
         292 => 12_338u16, // end_rod
         295 => 12_410u16, // purpur_block
@@ -310,7 +462,10 @@ pub fn vanilla_item_visual(item_id: i32) -> (u32, u16) {
         327 => 5_851u16, // soul_soil
         328 => 5_853u16, // basalt
         332 => STATE_GLOWSTONE,
+        375 => 7_389u16, // enchanting_table
         377 => 7_415u16, // end_stone
+        1206 => 18_421u16, // smoker
+        1207 => 18_429u16, // blast_furnace
         1215 => 18_510u16, // soul_lantern
         1220 => 18_610u16, // shroomlight
         1228 => 19_460u16, // blackstone
@@ -389,6 +544,31 @@ pub fn container_slot_gui_pos(kind: u8, slot_idx: u64) -> Option<(f32, f32)> {
         }
         return .None
     }
+    if kind == CONTAINER_FURNACE {
+        if slot_idx == 0u64 { return .Some((56.0f32, 17.0f32)) } // smelting input
+        if slot_idx == 1u64 { return .Some((56.0f32, 53.0f32)) } // fuel
+        if slot_idx == 2u64 { return .Some((116.0f32, 35.0f32)) } // smelted output
+        if slot_idx >= 3u64 && slot_idx <= 29u64 {
+            let k = slot_idx - 3u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 84.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 30u64 && slot_idx <= 38u64 {
+            return .Some((8.0f32 + (slot_idx - 30u64).to_f32() * 18.0f32, 142.0f32))
+        }
+        return .None
+    }
+    if kind == CONTAINER_ENCHANTING {
+        if slot_idx == 0u64 { return .Some((15.0f32, 47.0f32)) } // item to enchant
+        if slot_idx == 1u64 { return .Some((35.0f32, 47.0f32)) } // lapis lazuli
+        if slot_idx >= 2u64 && slot_idx <= 28u64 {
+            let k = slot_idx - 2u64
+            return .Some((8.0f32 + (k % 9u64).to_f32() * 18.0f32, 84.0f32 + (k / 9u64).to_f32() * 18.0f32))
+        }
+        if slot_idx >= 29u64 && slot_idx <= 37u64 {
+            return .Some((8.0f32 + (slot_idx - 29u64).to_f32() * 18.0f32, 142.0f32))
+        }
+        return .None
+    }
     .None
 }
 
@@ -407,7 +587,17 @@ pub fn container_hit_test_slot(
     let py = (sh - ph * gui_scale) * 0.5f32
     let gx = (mx - px) / gui_scale
     let gy = (my - py) / gui_scale
-    let max_slots: u64 = if st.kind == CONTAINER_CHEST_54 { 90u64 } else if st.kind == CONTAINER_CHEST_27 { 63u64 } else { 46u64 }
+    let max_slots: u64 = if st.kind == CONTAINER_CHEST_54 {
+        90u64
+    } else if st.kind == CONTAINER_CHEST_27 {
+        63u64
+    } else if st.kind == CONTAINER_FURNACE {
+        39u64
+    } else if st.kind == CONTAINER_ENCHANTING {
+        38u64
+    } else {
+        46u64
+    }
     for si in 0u64..max_slots {
         if container_slot_gui_pos(st.kind, si) is .Some((sx, sy)) {
             if gx >= sx && gx < sx + 16.0f32 && gy >= sy && gy < sy + 16.0f32 {
@@ -416,6 +606,73 @@ pub fn container_hit_test_slot(
         }
     }
     -1
+}
+
+/// Hit-tests screen pixel `(mx, my)` against the 3 selectable Enchanting Table rows (`0`, `1`, `2`),
+/// returning `-1` if outside or not an Enchanting Table screen.
+pub fn container_hit_test_enchant_row(
+    st: ContainerScreenState,
+    sw: f32,
+    sh: f32,
+    gui_scale: f32,
+    mx: f32,
+    my: f32,
+) -> i32 {
+    if st.kind != CONTAINER_ENCHANTING { return -1 }
+    let (pw, ph) = container_panel_size(st.kind)
+    let px = (sw - pw * gui_scale) * 0.5f32
+    let py = (sh - ph * gui_scale) * 0.5f32
+    let gx = (mx - px) / gui_scale
+    let gy = (my - py) / gui_scale
+    if gx < 60.0f32 || gx >= 168.0f32 { return -1 }
+    for row in 0i32..3i32 {
+        let ry = 14.0f32 + row.to_f32() * 19.0f32
+        if gy >= ry && gy < ry + 19.0f32 {
+            return row
+        }
+    }
+    -1
+}
+
+/// Maps a Vanilla 1.21.1 `minecraft:enchantment` protocol registry index + level (`1..=5`)
+/// to a concise human-readable Enchanting Table clue string (e.g. `SHARPNESS IV`).
+pub fn format_enchant_clue(ench_id: i16, lvl: i16) -> str {
+    let base: str = match ench_id {
+        0i16 => "AQUA AFFINITY",
+        1i16 => "BANE ARTHRO",
+        2i16 => "BLAST PROT",
+        8i16 => "EFFICIENCY",
+        9i16 => "FEATHER FALL",
+        10i16 => "FIRE ASPECT",
+        11i16 => "FIRE PROT",
+        12i16 => "FLAME",
+        13i16 => "FORTUNE",
+        16i16 => "INFINITY",
+        17i16 => "KNOCKBACK",
+        18i16 => "LOOTING",
+        22i16 => "MENDING",
+        25i16 => "POWER",
+        26i16 => "PROJ PROT",
+        27i16 => "PROTECTION",
+        28i16 => "PUNCH",
+        30i16 => "RESPIRATION",
+        32i16 => "SHARPNESS",
+        33i16 => "SILK TOUCH",
+        34i16 => "SMITE",
+        37i16 => "SWEEPING",
+        38i16 => "THORNS",
+        39i16 => "UNBREAKING",
+        _ => "ENCHANT",
+    }
+    let rom: str = match lvl {
+        1i16 => " I",
+        2i16 => " II",
+        3i16 => " III",
+        4i16 => " IV",
+        5i16 => " V",
+        _ => "",
+    }
+    "${base}${rom}"
 }
 
 /// Renders one `ContainerSlotItem` (real Mojang 16x16 item sprite OR 3-face isometric Mojang block)
@@ -432,6 +689,16 @@ pub fn push_slot_item_with_count(
     reg: BakedRegistry,
 ) {
     if item.is_empty() { return }
+    if item.enchanted {
+        push_solid_rect(
+            mut verts, mut inds, sw, sh,
+            slot_cx - 7.5f32 * gui_scale,
+            slot_cy - 7.5f32 * gui_scale,
+            15.0f32 * gui_scale,
+            15.0f32 * gui_scale,
+            0.58f32, 0.24f32, 0.92f32, 0.32f32,
+        )
+    }
     let (item_tile, blk_state) = vanilla_item_visual(item.item_id)
     if item_tile > 0u32 {
         push_item_tile_icon(mut verts, mut inds, sw, sh, slot_cx, slot_cy, 15.0f32 * gui_scale, item_tile)
@@ -478,8 +745,32 @@ priv fn push_inventory_player_preview(
     push_sprite_rect(mut verts, mut inds, sw, sh, cx + 0.2f32 * s, top_y + 35.0f32 * s, 6.8f32 * s, 21.0f32 * s, ENTITY_SHEET_STEVE_X + 4u32, ENTITY_SHEET_STEVE_Y + 20u32, 4u32, 12u32, 1.0f32)
 }
 
+/// Draws the iconic floating open Enchanting Table Book in the upper-left book niche
+/// of `enchanting_table.png`, sampling authentic cover & page pixels from `entity/enchanting_table_book.png`.
+priv fn push_enchanting_book_preview(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    panel_x: f32,
+    panel_y: f32,
+    s: f32,
+) {
+    let bx = panel_x + 17.0f32 * s
+    let by = panel_y + 16.0f32 * s
+    // Crimson leather cover base (`enchanting_table_book.png` cover face `(6, 1)` 6x10)
+    push_sprite_rect(mut verts, mut inds, sw, sh, bx, by + 3.0f32 * s, 16.0f32 * s, 19.0f32 * s, SPRITE_ENCHANT_BOOK_X + 6u32, SPRITE_ENCHANT_BOOK_Y + 1u32, 6u32, 10u32, 1.0f32)
+    push_sprite_rect(mut verts, mut inds, sw, sh, bx + 16.0f32 * s, by + 3.0f32 * s, 16.0f32 * s, 19.0f32 * s, SPRITE_ENCHANT_BOOK_X + 22u32, SPRITE_ENCHANT_BOOK_Y + 1u32, 6u32, 10u32, 1.0f32)
+    // Open cream parchment pages (`(6, 11)` 5x8)
+    push_sprite_rect(mut verts, mut inds, sw, sh, bx + 2.0f32 * s, by + 5.0f32 * s, 13.0f32 * s, 15.0f32 * s, SPRITE_ENCHANT_BOOK_X + 6u32, SPRITE_ENCHANT_BOOK_Y + 11u32, 5u32, 8u32, 1.0f32)
+    push_sprite_rect(mut verts, mut inds, sw, sh, bx + 17.0f32 * s, by + 5.0f32 * s, 13.0f32 * s, 15.0f32 * s, SPRITE_ENCHANT_BOOK_X + 16u32, SPRITE_ENCHANT_BOOK_Y + 11u32, 5u32, 8u32, 1.0f32)
+    // Center book spine shadow
+    push_solid_rect(mut verts, mut inds, sw, sh, bx + 15.0f32 * s, by + 5.0f32 * s, 2.0f32 * s, 15.0f32 * s, 0.25f32, 0.16f32, 0.10f32, 0.85f32)
+}
+
 /// Appends the authentic Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`,
-/// or `generic_54.png`) + live slot items + stack counts onto the 2D HUD mesh!
+/// `generic_54.png`, `furnace.png`, or `enchanting_table.png`) + live progress/enchantment rows
+/// + live slot items + stack counts onto the 2D HUD mesh!
 pub fn append_container_overlay_mesh(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
@@ -487,6 +778,8 @@ pub fn append_container_overlay_mesh(
     sh: f32,
     gui_scale: f32,
     st: ContainerScreenState,
+    player_xp_level: i32,
+    is_creative: bool,
     reg: BakedRegistry,
 ) {
     if !st.is_open() { return }
@@ -547,6 +840,159 @@ pub fn append_container_overlay_mesh(
         let title_str = if st.title.is_empty() { "Large Chest" } else { st.title }
         push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale * 0.9f32, title_str, 0.25f32, 0.25f32, 0.25f32, 1.0f32)
         push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 128.0f32 * gui_scale, gui_scale * 0.9f32, "Inventory", 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+    } else if st.kind == CONTAINER_FURNACE {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_FURNACE_X, SPRITE_GUI_FURNACE_Y, SPRITE_GUI_FURNACE_W, SPRITE_GUI_FURNACE_H,
+            1.0f32,
+        )
+        let title_str = if st.title.is_empty() { "Furnace" } else { st.title }
+        let t_px = gui_scale * 0.9f32
+        let tw = title_str.len().to_f32() * t_px * 6.0f32
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + (panel_w - tw) * 0.5f32, panel_y + 6.0f32 * gui_scale, t_px, title_str, 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 72.0f32 * gui_scale, t_px, "Inventory", 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+
+        // Real Mojang `lit_progress.png` (14x14) animated fuel flame at `(56, 36)` filled bottom-up
+        if st.furnace_burn_time > 0i16 {
+            let dur = if st.furnace_burn_duration > 0i16 { st.furnace_burn_duration } else { 200i16 }
+            let frac = st.furnace_burn_time.to_f32() / dur.to_f32()
+            let fc = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+            let lit_h = ((fc * SPRITE_FURNACE_LIT_H.to_f32()) + 0.5f32).to_u32()
+            let ch = if lit_h == 0u32 { 1u32 } else if lit_h > SPRITE_FURNACE_LIT_H { SPRITE_FURNACE_LIT_H } else { lit_h }
+            let off_y = SPRITE_FURNACE_LIT_H - ch
+            push_sprite_rect(
+                mut verts, mut inds, sw, sh,
+                panel_x + 56.0f32 * gui_scale,
+                panel_y + (36.0f32 + off_y.to_f32()) * gui_scale,
+                SPRITE_FURNACE_LIT_W.to_f32() * gui_scale,
+                ch.to_f32() * gui_scale,
+                SPRITE_FURNACE_LIT_X, SPRITE_FURNACE_LIT_Y + off_y, SPRITE_FURNACE_LIT_W, ch,
+                1.0f32,
+            )
+        }
+        // Real Mojang `burn_progress.png` (24x16) animated smelting arrow at `(79, 34)` filled left-to-right
+        if st.furnace_cook_time > 0i16 {
+            let tot = if st.furnace_cook_total > 0i16 { st.furnace_cook_total } else { 200i16 }
+            let frac = st.furnace_cook_time.to_f32() / tot.to_f32()
+            let fc = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+            let arr_w = ((fc * SPRITE_FURNACE_BURN_W.to_f32()) + 0.5f32).to_u32()
+            let cw = if arr_w > SPRITE_FURNACE_BURN_W { SPRITE_FURNACE_BURN_W } else { arr_w }
+            if cw > 0u32 {
+                push_sprite_rect(
+                    mut verts, mut inds, sw, sh,
+                    panel_x + 79.0f32 * gui_scale,
+                    panel_y + 34.0f32 * gui_scale,
+                    cw.to_f32() * gui_scale,
+                    SPRITE_FURNACE_BURN_H.to_f32() * gui_scale,
+                    SPRITE_FURNACE_BURN_X, SPRITE_FURNACE_BURN_Y, cw, SPRITE_FURNACE_BURN_H,
+                    1.0f32,
+                )
+            }
+        }
+    } else if st.kind == CONTAINER_ENCHANTING {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_ENCHANT_X, SPRITE_GUI_ENCHANT_Y, SPRITE_GUI_ENCHANT_W, SPRITE_GUI_ENCHANT_H,
+            1.0f32,
+        )
+        push_enchanting_book_preview(mut verts, mut inds, sw, sh, panel_x, panel_y, gui_scale)
+        let title_str = if st.title.is_empty() { "Enchant" } else { st.title }
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 12.0f32 * gui_scale, panel_y + 5.0f32 * gui_scale, gui_scale * 0.85f32, title_str, 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+        push_text_5x7_colored(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + 72.0f32 * gui_scale, gui_scale * 0.85f32, "Inventory", 0.25f32, 0.25f32, 0.25f32, 1.0f32)
+
+        let lapis_count: i32 = if st.open_slots.len() > 1u64 && st.open_slots[1u64].item_id == 807 {
+            st.open_slots[1u64].count
+        } else {
+            0
+        }
+        let costs: [i16; 3] = [st.enchant_cost_0, st.enchant_cost_1, st.enchant_cost_2]
+        let eids: [i16; 3] = [st.enchant_id_0, st.enchant_id_1, st.enchant_id_2]
+        let elvls: [i16; 3] = [st.enchant_lvl_0, st.enchant_lvl_1, st.enchant_lvl_2]
+        let orb_xs: [u32; 3] = [SPRITE_ENCH_LVL1_X, SPRITE_ENCH_LVL2_X, SPRITE_ENCH_LVL3_X]
+
+        for ri in 0u64..3u64 {
+            let cost = costs[ri]
+            let eid = eids[ri]
+            let elvl = elvls[ri]
+            let rx = panel_x + 60.0f32 * gui_scale
+            let ry = panel_y + (14.0f32 + ri.to_f32() * 19.0f32) * gui_scale
+            let rw = SPRITE_ENCH_SLOT_W.to_f32() * gui_scale
+            let rh = SPRITE_ENCH_SLOT_H.to_f32() * gui_scale
+
+            if cost <= 0i16 {
+                push_sprite_rect(
+                    mut verts, mut inds, sw, sh,
+                    rx, ry, rw, rh,
+                    SPRITE_ENCH_SLOT_DIS_X, SPRITE_ENCH_SLOT_DIS_Y, SPRITE_ENCH_SLOT_W, SPRITE_ENCH_SLOT_H,
+                    1.0f32,
+                )
+                continue
+            }
+            let req_lapis = (ri + 1u64).to_i32()
+            let can_afford = is_creative || (player_xp_level >= cost.to_i32() && lapis_count >= req_lapis)
+            let is_hov = st.hovered_enchant_row == ri.to_i32()
+            let (bg_x, bg_y) = if !can_afford {
+                (SPRITE_ENCH_SLOT_DIS_X, SPRITE_ENCH_SLOT_DIS_Y)
+            } else if is_hov {
+                (SPRITE_ENCH_SLOT_HI_X, SPRITE_ENCH_SLOT_HI_Y)
+            } else {
+                (SPRITE_ENCH_SLOT_X, SPRITE_ENCH_SLOT_Y)
+            }
+            push_sprite_rect(
+                mut verts, mut inds, sw, sh,
+                rx, ry, rw, rh,
+                bg_x, bg_y, SPRITE_ENCH_SLOT_W, SPRITE_ENCH_SLOT_H,
+                1.0f32,
+            )
+            let orb_y = if can_afford { SPRITE_ENCH_LVL_Y } else { SPRITE_ENCH_LVL_DIS_Y }
+            push_sprite_rect(
+                mut verts, mut inds, sw, sh,
+                rx + 1.0f32 * gui_scale,
+                ry + 1.0f32 * gui_scale,
+                SPRITE_ENCH_LVL_W.to_f32() * gui_scale,
+                SPRITE_ENCH_LVL_H.to_f32() * gui_scale,
+                orb_xs[ri], orb_y, SPRITE_ENCH_LVL_W, SPRITE_ENCH_LVL_H,
+                1.0f32,
+            )
+
+            // Authentic enchantment clue text + lime-green XP level requirement!
+            let clue = format_enchant_clue(eid, elvl)
+            let clue_px = gui_scale * 0.58f32
+            let (cr, cg, cb) = if can_afford && is_hov {
+                (1.00f32, 1.00f32, 0.50f32)
+            } else if can_afford {
+                (0.95f32, 0.88f32, 0.66f32)
+            } else {
+                (0.42f32, 0.38f32, 0.30f32)
+            }
+            push_text_5x7_colored(
+                mut verts, mut inds, sw, sh,
+                rx + 19.0f32 * gui_scale,
+                ry + 6.5f32 * gui_scale,
+                clue_px,
+                clue,
+                cr, cg, cb, 1.0f32,
+            )
+
+            let cost_txt = "${cost}"
+            let c_px = gui_scale * 0.82f32
+            let cw = cost_txt.len().to_f32() * c_px * 6.0f32
+            let (lr, lg, lb) = if can_afford {
+                (0.50f32, 1.00f32, 0.13f32)
+            } else {
+                (0.28f32, 0.42f32, 0.14f32)
+            }
+            push_text_5x7_colored(
+                mut verts, mut inds, sw, sh,
+                rx + rw - cw - 2.0f32 * gui_scale,
+                ry + 9.5f32 * gui_scale,
+                c_px,
+                cost_txt,
+                lr, lg, lb, 1.0f32,
+            )
+        }
     }
 
     // 3. Draw every live populated slot item + count badge + hover highlight!

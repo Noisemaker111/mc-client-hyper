@@ -138,6 +138,8 @@ priv fn parse_tool_tile_name(name: str) -> u32 {
     if name == "diamond_pickaxe" { return TILE_ITEM_DIAMOND_PICKAXE }
     if name == "iron_sword" { return TILE_ITEM_IRON_SWORD }
     if name == "diamond_sword" { return TILE_ITEM_DIAMOND_SWORD }
+    if name == "torch" { return TILE_ITEM_TORCH }
+    if name == "lantern" { return TILE_ITEM_LANTERN }
     0u32
 }
 
@@ -146,7 +148,19 @@ priv fn parse_open_ui_kind(name: str) -> u8 {
     if name == "crafting" || name == "crafting_table" { return CONTAINER_CRAFTING_TABLE }
     if name == "chest" || name == "chest27" { return CONTAINER_CHEST_27 }
     if name == "large_chest" || name == "chest54" { return CONTAINER_CHEST_54 }
+    if name == "furnace" || name == "blast_furnace" || name == "smoker" { return CONTAINER_FURNACE }
+    if name == "enchanting" || name == "enchant" || name == "enchanting_table" { return CONTAINER_ENCHANTING }
     CONTAINER_NONE
+}
+
+priv fn parse_ivec3_csv(s: str) -> Option<(i32, i32, i32)> {
+    if s.is_empty() { return .None }
+    let parts = s.split(",")
+    if parts.len() != 3u64 { return .None }
+    let x = try { std.num.parse_i64(parts[0u64])?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let y = try { std.num.parse_i64(parts[1u64])?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let z = try { std.num.parse_i64(parts[2u64])?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some((x, y, z))
 }
 
 /// Finds a safe standing ground Y near `(wx, wz)` by scanning downward from `hint_y + 24`.
@@ -230,6 +244,7 @@ priv struct HeadlessConfig {
     eye_csv: str
     look_csv: str
     sun_csv: str
+    time_of_day_override: i64
     selected_slot_in: u32
     held_tool_name: str
     crack_stage_in: i32
@@ -239,6 +254,10 @@ priv struct HeadlessConfig {
     weather_override_str: str
     join_cmd: str
     post_join_cmd: str
+    use_block_csv: str
+    enchant_setup: bool
+    click_enchant_row: i32
+    hover_enchant_row: i32
     wait_respawn: bool
     open_ui_str: str
     verify_container_sync: bool
@@ -268,6 +287,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let eye_csv = cfg.eye_csv
     let look_csv = cfg.look_csv
     let sun_csv = cfg.sun_csv
+    let time_of_day_override = cfg.time_of_day_override
     let selected_slot_in = cfg.selected_slot_in
     let held_tool_name = cfg.held_tool_name
     let crack_stage_in = cfg.crack_stage_in
@@ -277,6 +297,10 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let weather_override_str = cfg.weather_override_str
     let join_cmd = cfg.join_cmd
     let post_join_cmd = cfg.post_join_cmd
+    let use_block_csv = cfg.use_block_csv
+    let enchant_setup = cfg.enchant_setup
+    let click_enchant_row = cfg.click_enchant_row
+    let hover_enchant_row = cfg.hover_enchant_row
     let wait_respawn = cfg.wait_respawn
     let open_ui_str = cfg.open_ui_str
     let verify_container_sync = cfg.verify_container_sync
@@ -381,12 +405,98 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         return 11u8
     }
 
-    // Optional live post-join/post-respawn server command (e.g. `/weather rain`, `/tp 0 66 48`) pumped cleanly before capture.
+    // Optional live post-join/post-respawn server command (e.g. `/weather rain`, `/time set 12000`, `/tp 0 66 48`)
+    // Supports `;`-separated multiple commands pumped cleanly in order!
     if !post_join_cmd.is_empty() && alive {
-        let _ = conn.send_chat_command(post_join_cmd)
-        let cmd_end = std.sys.Clock.now() + 900_000_000u64
-        while std.sys.Clock.now() < cmd_end {
+        let cmds = post_join_cmd.split(";")
+        for ci in 0u64..cmds.len() {
+            let one_cmd = cmds[ci].trim()
+            if one_cmd.is_empty() { continue }
+            let _ = conn.send_chat_command(one_cmd)
+            let cmd_end = std.sys.Clock.now() + 250_000_000u64
+            while std.sys.Clock.now() < cmd_end {
+                if !conn.poll_step(mut world, 15_000_000u64) { break }
+            }
+        }
+        let tail_end = std.sys.Clock.now() + 450_000_000u64
+        while std.sys.Clock.now() < tail_end {
             if !conn.poll_step(mut world, 15_000_000u64) { break }
+        }
+    }
+
+    // Optional live right-click (`UseItemOn 0x38`) on an interactive server block (e.g. Enchanting Table or Furnace)
+    // followed by optional automatic Diamond Sword + Lapis Lazuli insertion & `ClickButton (0x0D)` verification!
+    let enchant_click_verified = false
+    if parse_ivec3_csv(use_block_csv) is .Some((ubx, uby, ubz)) && alive {
+        if enchant_setup {
+            // Place Diamond Sword into hotbar slot 0 and Lapis Lazuli into hotbar slot 1 cleanly before opening table
+            let _ = conn.send_set_held_item(0u32)
+            let _ = conn.send_chat_command("give diamond_sword 1")
+            let g1 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < g1 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let _ = conn.send_set_held_item(1u32)
+            let _ = conn.send_chat_command("give lapis_lazuli 64")
+            let g2 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < g2 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let _ = conn.send_set_held_item(selected_slot_in)
+        }
+        let _ = conn.send_place_block(ubx, uby, ubz, 1, 0.5f32, 1.0f32, 0.5f32)
+        let u_end = std.sys.Clock.now() + 600_000_000u64
+        while std.sys.Clock.now() < u_end {
+            if !conn.poll_step(mut world, 15_000_000u64) { break }
+            if conn.container.is_open() && conn.container.content_packets_received > 0u64 {
+                if conn.container.kind != CONTAINER_ENCHANTING || conn.container.data_packets_received >= 10u64 {
+                    break
+                }
+            }
+        }
+        if enchant_setup && conn.container.kind == CONTAINER_ENCHANTING {
+            let wid = conn.container.window_id
+            // Shift-click an enchantable sword/pickaxe (`838` diamond_sword, `833` iron_sword, `840` diamond_pickaxe) into slot 0
+            let sw_slot: i16 = -1i16
+            for si in 2u64..conn.container.open_slots.len() {
+                let id = conn.container.open_slots[si].item_id
+                if id == 838 || id == 840 || id == 833 || id == 835 {
+                    sw_slot = si.to_i16()
+                    break
+                }
+            }
+            if sw_slot >= 2i16 {
+                let _ = conn.send_container_click(wid, conn.container.state_id, sw_slot, 0u8, 1)
+                let t1 = std.sys.Clock.now() + 300_000_000u64
+                while std.sys.Clock.now() < t1 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+            }
+            // Shift-click Lapis Lazuli (`item_id = 807`) into slot 1
+            let lap_slot: i16 = -1i16
+            for si in 2u64..conn.container.open_slots.len() {
+                if conn.container.open_slots[si].item_id == 807 && conn.container.open_slots[si].count > 0 {
+                    lap_slot = si.to_i16()
+                    break
+                }
+            }
+            if lap_slot >= 2i16 {
+                let _ = conn.send_container_click(wid, conn.container.state_id, lap_slot, 0u8, 1)
+                let t2 = std.sys.Clock.now() + 300_000_000u64
+                while std.sys.Clock.now() < t2 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+            }
+            if click_enchant_row >= 0 && click_enchant_row <= 2 {
+                let _ = conn.send_container_button_click(wid, click_enchant_row.to_u8())
+                let t3 = std.sys.Clock.now() + 350_000_000u64
+                while std.sys.Clock.now() < t3 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+                if conn.container.open_slots.len() > 0u64 && conn.container.open_slots[0u64].enchanted {
+                    enchant_click_verified = true
+                }
+            }
         }
     }
 
@@ -555,6 +665,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let live_rain_level = conn.rain_level
     let live_thunder_level = conn.thunder_level
     let live_weather_events = conn.weather_events_received
+    let live_time_of_day = conn.time_of_day
+    let got_wire_time = conn.got_time_of_day
     let force_snow_weather = weather_override_str == "snow"
     if weather_override_str == "rain" || weather_override_str == "snow" {
         live_rain_level = 1.0f32
@@ -570,13 +682,30 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
             live_container.open_server_window(1u8, WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
         } else if req_ui == CONTAINER_CHEST_54 {
             live_container.open_server_window(1u8, WINDOW_TYPE_GENERIC_9X6, "Large Chest")
+        } else if req_ui == CONTAINER_FURNACE {
+            live_container.open_server_window(1u8, WINDOW_TYPE_FURNACE, "Furnace")
+        } else if req_ui == CONTAINER_ENCHANTING {
+            live_container.open_server_window(1u8, WINDOW_TYPE_ENCHANTMENT, "Enchant")
         } else {
             live_container.open_server_window(1u8, WINDOW_TYPE_GENERIC_9X3, "Chest")
         }
     }
+    if hover_enchant_row >= 0 && hover_enchant_row <= 2 && live_container.kind == CONTAINER_ENCHANTING {
+        live_container.hovered_enchant_row = hover_enchant_row
+    }
     let cont_content_pkts = live_container.content_packets_received
     let cont_slot_pkts = live_container.slot_packets_received
+    let cont_data_pkts = live_container.data_packets_received
     let cont_open_kind = live_container.kind
+    let ench_c0 = live_container.enchant_cost_0
+    let ench_c1 = live_container.enchant_cost_1
+    let ench_c2 = live_container.enchant_cost_2
+    let ench_id0 = live_container.enchant_id_0
+    let ench_id1 = live_container.enchant_id_1
+    let ench_id2 = live_container.enchant_id_2
+    let ench_l0 = live_container.enchant_lvl_0
+    let ench_l1 = live_container.enchant_lvl_1
+    let ench_l2 = live_container.enchant_lvl_2
     conn.close()
 
     // If `--world-dir` was provided and the wire server sent uniform biomes or no `.mca` entities,
@@ -636,16 +765,26 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
 
     // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
     let held_item = selected_held_item(selected_slot, slot_tool_tiles.view_of())
+    let held_light = compute_held_light_params(cam, held_item, live_container.hotbar_item(selected_slot))
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
     let vm_tris = upload_held_viewmodel(cam, world, assets.registry, held_item, 0.0f32, 0.0f32, vm_swing)
 
-    // Resolve active dimension + biome atmosphere (Overworld sun shadows, Nether crimson/ash-purple fog & lava bounce, End void sky)
+    // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
+    let effective_tod: i64 = if time_of_day_override >= 0i64 {
+        time_of_day_override
+    } else if got_wire_time {
+        live_time_of_day
+    } else {
+        4_500i64
+    }
+    let use_dynamic_sky = time_of_day_override >= 0i64 || got_wire_time
+    let sky = compute_sky_cycle(effective_tod, live_rain_level)
     let eye_bi = world.get_biome_at(
         floor_f32_to_i32(cam.position.x),
         floor_f32_to_i32(cam.position.y),
         floor_f32_to_i32(cam.position.z),
     )
-    let atmo = dimension_atmosphere(active_dim, eye_bi)
+    let atmo = dimension_atmosphere_with_time(active_dim, eye_bi, sky)
     let use_shadows = atmo.shadow_strength > 0.001f32
 
     // Pre-allocated zero-allocation 3-pass frustum + shadow caster draw-slot buffers.
@@ -657,11 +796,12 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
 
     let (fog_start, fog_end) = compute_dimension_fog_range(active_dim, world.loaded_chunks.len(), atmo)
-    // Crisp angled afternoon sun (~30 deg elevation, front-left) for dramatic diagonal PCF shadows & visible Mojang sun.png!
     let cam_flat = cam.flat_forward()
     let cam_r = cam.right()
     let sun_dir = if parse_vec3_csv(sun_csv) is .Some(sv) {
         sv.normalize_or_zero()
+    } else if use_dynamic_sky {
+        sky.sun_dir
     } else {
         math.Vec3.new(
             cam_flat.x * 0.58f32 - cam_r.x * 0.62f32,
@@ -670,7 +810,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         ).normalize_or_zero()
     }
 
-    let uniforms = pack_frame_uniforms_dim(cam, sun_dir, fog_start, fog_end, atmo)
+    let uniforms = pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky, held_light)
     let empty_pix: [u8; 4] = [0u8; 4]
     bk.stamp_scene(uniforms.view_of(), empty_pix)
 
@@ -679,6 +819,12 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         world, assets.registry, cam.position.x, cam.position.y, cam.position.z, live_rain_level, force_snow_weather,
     )
     let _ = WgpuHost.upload_weather(weather_bytes.view_of(), weather_cols, live_rain_level, 0.75f32, live_thunder_level)
+
+    // Build & upload GPU-instanced real Mojang particle sprites (`flame.png`, `generic_0..7.png`) around torches/campfires/lanterns/portals!
+    let (part_bytes, part_total, part_flames, part_smoke, part_portals) = build_world_particles(
+        world, cam.position.x, cam.position.y, cam.position.z, 0.75f32,
+    )
+    let _ = WgpuHost.upload_particles(part_bytes.view_of(), part_total, 0.75f32)
 
     let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let is_underwater = eye_blk == STATE_WATER || live_air < 300
@@ -702,6 +848,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         on_ground: phys.on_ground,
         show_f3,
         show_survival_hud: show_surv_hud,
+        is_creative: live_game_mode == 1u8,
         health: live_health,
         food: live_food,
         armor: live_armor,
@@ -733,7 +880,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
                 up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
             })
             let _ = push_draw_lists_3pass(world, b_cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
-            let b_uni = pack_frame_uniforms_dim(b_cam, sun_dir, fog_start, fog_end, atmo)
+            let b_uni = pack_frame_uniforms_full(b_cam, sun_dir, fog_start, fog_end, atmo, sky, held_light)
             let b_rc = WgpuHost.render_only(b_uni.view_of())
             if b_rc != 0 {
                 write_line("error: bench render_only failed at frame $f with code $b_rc")
@@ -804,10 +951,11 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     // Silently verify real Mojang `.ogg` Vorbis sound assets from local asset index if present (zero audio playback!).
     let audio_rep_opt = verify_local_mojang_ogg_sounds(assets_dir)
 
-    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 10 End Dragon, End Crystals, Weather Curtains & Container Click Sync)")
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 11 Dynamic Day/Night Sky, Held Torch Point Light, Particle Sprites & Furnace/Enchanting GUIs)")
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
     write_line("  adapter:       $adapter (${width}x${height}) shadows=${use_shadows}")
-    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
+    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} moon_tex=${assets.has_real_moon} particle_tex=${assets.has_real_particles} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
+    write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) day=${sky.day_factor} twilight=${sky.twilight_factor} stars=${sky.star_brightness} sky_scale=${sky.sky_light_scale} moon_phase=${sky.moon_phase} held_light=${held_light.intensity} particles=${part_total} (flame=${part_flames} smoke=${part_smoke} portal=${part_portals})")
     write_line("  boss_weather:  boss_bar=${boss_active_log} ('${boss_title_log}' hp=${boss_hp_log}) crystal_beam_tris=${world.beams_tris} rain=${live_rain_level} thunder=${live_thunder_level} weather_events=${live_weather_events} weather_cols=${weather_cols} (snow=${weather_snow_cols})")
     let dragon_found = false
     let dragon_x = 0.0f64
@@ -834,7 +982,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     if dragon_found || crystal_cnt > 0u64 {
         write_line("  end_entities:  dragon=${dragon_found} pos=(${dragon_x}, ${dragon_y}, ${dragon_z}) yaw=${dragon_yaw} crystals=${crystal_cnt} beamed=${beamed_cnt}")
     }
-    write_line("  containers:    ui_kind=${cont_open_kind} set_content_pkts=${cont_content_pkts} set_slot_pkts=${cont_slot_pkts} click_sync=${container_sync_summary}")
+    write_line("  containers:    ui_kind=${cont_open_kind} set_content_pkts=${cont_content_pkts} set_slot_pkts=${cont_slot_pkts} set_data_pkts=${cont_data_pkts} enchant_offers=[${ench_c0}(${ench_id0}:${ench_l0}), ${ench_c1}(${ench_id1}:${ench_l1}), ${ench_c2}(${ench_id2}:${ench_l2})] enchant_clicked=${enchant_click_verified} click_sync=${container_sync_summary}")
     if audio_rep_opt is .Some(arep) {
         let total_frames: u64 = 0u64
         for ai in 0u64..arep.entries.len() { total_frames += arep.entries[ai].stats.decoded_frames }
@@ -1051,8 +1199,12 @@ priv fn run_interactive_window_client(
             let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
             let hov = container_hit_test_slot(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
             conn.container.hovered_slot = hov
+            let hov_erow = container_hit_test_enchant_row(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
+            conn.container.hovered_enchant_row = hov_erow
             let click_mode: i32 = if st.down { 1 } else { 0 } // Shift+click quick-move
-            if st.lmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
+            if st.lmb_clicked && hov_erow >= 0 && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_container_button_click(conn.container.window_id, hov_erow.to_u8())
+            } else if st.lmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 0u8, click_mode)
             } else if st.rmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, 0)
@@ -1164,6 +1316,7 @@ priv fn run_interactive_window_client(
         }
 
         let held_item = selected_held_item(selected_slot, slot_tool_tiles.view_of())
+        let held_light = compute_held_light_params(cam, held_item, conn.container.hotbar_item(selected_slot))
         let _ = upload_held_viewmodel(cam, world, assets.registry, held_item, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress)
 
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
@@ -1179,7 +1332,9 @@ priv fn run_interactive_window_client(
             floor_f32_to_i32(cam.position.y),
             floor_f32_to_i32(cam.position.z),
         )
-        let atmo = dimension_atmosphere(world.dimension, eye_bi)
+        let sky = compute_sky_cycle(conn.time_of_day, conn.rain_level)
+        let active_sun = if conn.got_time_of_day { sky.sun_dir } else { sun_dir }
+        let atmo = dimension_atmosphere_with_time(world.dimension, eye_bi, sky)
         let use_shadows = atmo.shadow_strength > 0.001f32
         if dim_has_clouds(world.dimension) && !world.clouds_active {
             world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.0f32)
@@ -1193,6 +1348,10 @@ priv fn run_interactive_window_client(
             world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false,
         )
         let _ = WgpuHost.upload_weather(w_bytes.view_of(), w_cols, conn.rain_level, anim_time_sec, conn.thunder_level)
+        let (p_bytes, p_cnt, _pf, _ps, _pp) = build_world_particles(
+            world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec,
+        )
+        let _ = WgpuHost.upload_particles(p_bytes.view_of(), p_cnt, anim_time_sec)
 
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
         let chat_copy: Vec<str> = Vec.with_capacity(conn.chat_messages.len())
@@ -1208,6 +1367,7 @@ priv fn run_interactive_window_client(
             flying: phys.flying, sneaking: phys.sneaking, on_ground: phys.on_ground,
             show_f3,
             show_survival_hud: !is_creative,
+            is_creative,
             health: conn.health,
             food: conn.food,
             armor: conn.armor,
@@ -1225,7 +1385,7 @@ priv fn run_interactive_window_client(
         }, assets.registry)
 
         let (fog_s, fog_e) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
-        let uni = pack_frame_uniforms_dim(cam, sun_dir, fog_s, fog_e, atmo)
+        let uni = pack_frame_uniforms_full(cam, active_sun, fog_s, fog_e, atmo, sky, held_light)
         let prc = WgpuHost.present_window(uni.view_of())
         if prc != 0 {
             write_line("error: present_window failed ($prc)")
@@ -1265,6 +1425,7 @@ pub fn main() -> u8 {
         let eye_csv: str = ""
         let look_csv: str = ""
         let sun_csv: str = ""
+        let time_of_day_override: i64 = -1i64
         let selected_slot: u32 = 2u32
         let held_tool_name: str = ""
         let crack_stage_in: i32 = -1
@@ -1274,6 +1435,10 @@ pub fn main() -> u8 {
         let weather_override_str: str = ""
         let join_cmd: str = ""
         let post_join_cmd: str = ""
+        let use_block_csv: str = ""
+        let enchant_setup = false
+        let click_enchant_row: i32 = -1
+        let hover_enchant_row: i32 = -1
         let wait_respawn = false
         let open_ui_str: str = ""
         let verify_container_sync = false
@@ -1318,6 +1483,24 @@ pub fn main() -> u8 {
                 i += 2u64
             } else if a == "--cmd" && i + 1u64 < args.len() {
                 post_join_cmd = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--time-of-day" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                time_of_day_override = parsed
+                i += 2u64
+            } else if a == "--use-block" && i + 1u64 < args.len() {
+                use_block_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--enchant-setup" {
+                enchant_setup = true
+                i += 1u64
+            } else if a == "--click-enchant" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                click_enchant_row = parsed.to_i32()
+                i += 2u64
+            } else if a == "--hover-enchant" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+                hover_enchant_row = parsed.to_i32()
                 i += 2u64
             } else if a == "--open-ui" && i + 1u64 < args.len() {
                 open_ui_str = args[i + 1u64].clone()
@@ -1445,6 +1628,7 @@ pub fn main() -> u8 {
                 eye_csv,
                 look_csv,
                 sun_csv,
+                time_of_day_override,
                 selected_slot_in: selected_slot,
                 held_tool_name,
                 crack_stage_in,
@@ -1454,6 +1638,10 @@ pub fn main() -> u8 {
                 weather_override_str,
                 join_cmd,
                 post_join_cmd,
+                use_block_csv,
+                enchant_setup,
+                click_enchant_row,
+                hover_enchant_row,
                 wait_respawn,
                 open_ui_str,
                 verify_container_sync,

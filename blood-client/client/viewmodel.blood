@@ -10,6 +10,48 @@ pub enum HeldItemKind {
     Tool { tile_id: u32 }
 }
 
+/// Returns dynamic warm point-light intensity (`0.0..=1.0`) when holding a Torch, Lantern,
+/// Glowstone, Campfire, or Shroomlight in the active hotbar slot!
+pub fn held_item_light_intensity(item: HeldItemKind, server_slot: ContainerSlotItem) -> f32 {
+    if !server_slot.is_empty() {
+        let id = server_slot.item_id
+        if id == 291 || id == 1_214 || id == 1_215 || id == 332 || id == 1_220 || id == 292 {
+            return 1.0f32
+        }
+    }
+    match item {
+        HeldItemKind.Tool { tile_id } => {
+            if tile_id == TILE_ITEM_TORCH || tile_id == TILE_ITEM_LANTERN { return 1.0f32 }
+            0.0f32
+        },
+        HeldItemKind.Block { state_id } => {
+            if state_id == STATE_TORCH || state_id == STATE_GLOWSTONE || state_id == 5_858u16
+                || (state_id >= 18_506u16 && state_id <= 18_513u16)
+                || (state_id >= 18_514u16 && state_id <= 18_577u16)
+            {
+                return 1.0f32
+            }
+            0.0f32
+        },
+    }
+}
+
+/// Computes world-space dynamic held-torch point light parameters around `cam`.
+pub fn compute_held_light_params(cam: Camera, item: HeldItemKind, server_slot: ContainerSlotItem) -> HeldLightParams {
+    let intensity = held_item_light_intensity(item, server_slot)
+    if intensity <= 0.01f32 {
+        return HeldLightParams.none()
+    }
+    let fwd = cam.forward()
+    let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(fwd).normalize_or_zero()
+    let pos = cam.position
+        .add(fwd.scale(0.55f32))
+        .add(right.scale(0.28f32))
+        .add(up.scale(-0.14f32))
+    HeldLightParams { pos, intensity }
+}
+
 /// Protocol/gameplay action emitted by one tick of `MiningState.step`.
 @derive(Copy, Eq)
 pub enum MiningAction {
@@ -378,14 +420,16 @@ pub fn build_held_viewmodel_mesh(
             return ChunkMesh { vertices, indices, raw_exposed_faces: 6u64, greedy_quads: 6u64 }
         },
         HeldItemKind.Tool { tile_id } => {
-            // Crisp 3D layered handheld Vanilla tool (`iron_pickaxe.png`, `diamond_pickaxe.png`, `iron_sword.png`)
-            let off_r = 0.56f32 + bob_x - sw_sqrt * 0.28f32
-            let off_u = -0.36f32 + bob_y + sw_lin * 0.14f32 - sw_sqrt * 0.14f32
-            let off_f = 0.86f32 + sw_sqrt * 0.16f32
-            let yaw = 1.22f32 + sw_sqrt * 0.35f32
-            let pitch = -0.22f32 - sw_sqrt * 1.15f32
-            let roll = -0.25f32 - sw_sqrt * 0.25f32
-            let scale: f32 = 0.68f32
+            // Upright luminous handheld Torch/Lantern vs angled 3D Vanilla tool (`iron_pickaxe`, `iron_sword`)
+            let is_light_src = tile_id == TILE_ITEM_TORCH || tile_id == TILE_ITEM_LANTERN
+            let eff_blk8: u8 = if is_light_src { 255u8 } else { blk8 }
+            let off_r = (if is_light_src { 0.56f32 } else { 0.56f32 }) + bob_x - sw_sqrt * 0.28f32
+            let off_u = (if is_light_src { -0.39f32 } else { -0.36f32 }) + bob_y + sw_lin * 0.14f32 - sw_sqrt * 0.14f32
+            let off_f = (if is_light_src { 0.88f32 } else { 0.86f32 }) + sw_sqrt * 0.16f32
+            let yaw = (if is_light_src { 0.44f32 } else { 1.22f32 }) + sw_sqrt * 0.35f32
+            let pitch = (if is_light_src { -0.14f32 } else { -0.22f32 }) - sw_sqrt * 1.15f32
+            let roll = (if is_light_src { -0.10f32 } else { -0.25f32 }) - sw_sqrt * 0.25f32
+            let scale: f32 = if is_light_src { 0.48f32 } else { 0.68f32 }
 
             // 5 stacked thin slices across thickness [-0.032..+0.032] for crisp 3D depth silhouette
             let quads: u64 = 0u64
@@ -404,7 +448,7 @@ pub fn build_held_viewmodel_mesh(
                     255u8, 255u8, 255u8,
                     3u8, 3u8, 3u8, 3u8,
                     sky8, sky8, sky8, sky8,
-                    blk8, blk8, blk8, blk8,
+                    eff_blk8, eff_blk8, eff_blk8, eff_blk8,
                 )
                 quads += 1u64
             }

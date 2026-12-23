@@ -6,7 +6,7 @@ pub const DIM_OVERWORLD: u8 = 0u8
 pub const DIM_NETHER: u8 = 1u8
 pub const DIM_END: u8 = 2u8
 
-/// Complete GPU atmosphere parameters for a Minecraft dimension (and active Nether biome).
+/// Complete GPU atmosphere parameters for a Minecraft dimension (and active Nether biome / Overworld time of day).
 @derive(Copy, Eq)
 pub struct DimensionAtmosphere {
     pub dim_id: u8
@@ -23,6 +23,95 @@ pub struct DimensionAtmosphere {
     pub lava_bounce: f32
     pub shadow_strength: f32
     pub fog_end_cap: f32
+}
+
+/// Complete Vanilla Minecraft 1.21.1 dynamic 24,000-tick day/night celestial & sky-lighting state
+/// driven by Protocol 767 `SetTime (0x64)` or `--time-of-day <ticks>`.
+@derive(Copy, Eq)
+pub struct SkyCycleState {
+    pub day_tick: i64
+    pub moon_phase: u32
+    pub sun_angle_rad: f32
+    pub sun_dir: math.Vec3
+    pub day_factor: f32
+    pub twilight_factor: f32
+    pub star_brightness: f32
+    pub sky_light_scale: f32
+    pub sun_tint_r: f32
+    pub sun_tint_g: f32
+    pub sun_tint_b: f32
+    pub shadow_strength: f32
+}
+
+priv fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 { return if x >= e1 { 1.0f32 } else { 0.0f32 } }
+    let raw = (x - e0) / (e1 - e0)
+    let t = if raw < 0.0f32 { 0.0f32 } else if raw > 1.0f32 { 1.0f32 } else { raw }
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Evaluates the authentic Vanilla 1.21.1 24,000-tick Overworld sky cycle:
+///   - `0` = sunrise (East `+X`), `6000` = high noon, `11700..12300` = golden-hour sunset (West `-X`),
+///   - `12600..13200` = twilight dusk, `18000` = starlit midnight with real `moon_phases.png` (8 lunar phases).
+pub fn compute_sky_cycle(time_of_day: i64, rain_level: f32) -> SkyCycleState {
+    let abs_t = if time_of_day < 0i64 { -time_of_day } else { time_of_day }
+    let day_tick = abs_t % 24_000i64
+    let moon_phase = ((abs_t / 24_000i64) % 8i64).to_u32()
+    let angle = (day_tick.to_f32() / 24_000.0f32) * 6.2831853f32
+    let elev = std.f32.sin(angle)
+    let hx = std.f32.cos(angle)
+    // Gentle orbital tilt so midday & golden-hour directional shadows always have crisp 3D depth.
+    let hz = -0.24f32 * elev.abs() - 0.16f32
+    let sun_dir = math.Vec3.new(hx, elev, hz).normalize_or_zero()
+    let sy = sun_dir.y
+
+    let rain_c = if rain_level < 0.0f32 { 0.0f32 } else if rain_level > 1.0f32 { 1.0f32 } else { rain_level }
+    let day_factor = smoothstep_f32(-0.20f32, 0.28f32, sy)
+    // Gaussian twilight bloom peaking right as the sun crosses the horizon (`sy` near `+0.03`).
+    let tw_d = (sy - 0.03f32) / 0.19f32
+    let twilight_raw = std.f32.exp(-(tw_d * tw_d))
+    let twilight_factor = twilight_raw * (1.0f32 - rain_c * 0.70f32)
+    let star_brightness = (1.0f32 - smoothstep_f32(-0.26f32, 0.02f32, sy)) * (1.0f32 - rain_c * 0.90f32)
+    let sky_light_scale = lerp_f32(0.16f32, 1.0f32, day_factor)
+
+    // Direct sun color: crisp warm daylight -> rich golden-orange sunset -> cool silver moonlight.
+    let day_sun_r = 1.15f32
+    let day_sun_g = 0.95f32
+    let day_sun_b = 0.60f32
+    let night_sun_r = 0.22f32
+    let night_sun_g = 0.28f32
+    let night_sun_b = 0.44f32
+    let base_sr = lerp_f32(night_sun_r, day_sun_r, day_factor)
+    let base_sg = lerp_f32(night_sun_g, day_sun_g, day_factor)
+    let base_sb = lerp_f32(night_sun_b, day_sun_b, day_factor)
+    let sun_tint_r = lerp_f32(base_sr, 1.48f32, twilight_factor * 0.78f32)
+    let sun_tint_g = lerp_f32(base_sg, 0.72f32, twilight_factor * 0.78f32)
+    let sun_tint_b = lerp_f32(base_sb, 0.26f32, twilight_factor * 0.78f32)
+
+    let shadow_strength = smoothstep_f32(-0.04f32, 0.12f32, sy) * (1.0f32 - rain_c * 0.65f32)
+
+    SkyCycleState {
+        day_tick,
+        moon_phase,
+        sun_angle_rad: angle,
+        sun_dir,
+        day_factor,
+        twilight_factor,
+        star_brightness,
+        sky_light_scale,
+        sun_tint_r,
+        sun_tint_g,
+        sun_tint_b,
+        shadow_strength,
+    }
+}
+
+priv fn sky_cycle_daytime() -> SkyCycleState {
+    compute_sky_cycle(4_500i64, 0.0f32)
 }
 
 /// Parses a Vanilla 1.21.1 dimension identifier (`minecraft:overworld`, `minecraft:the_nether`,
@@ -145,6 +234,58 @@ pub fn dimension_atmosphere(dim: u8, biome_kind: u8) -> DimensionAtmosphere {
         ambient_boost: 0.0f32,
         lava_bounce: 0.0f32,
         shadow_strength: 1.0f32,
+        fog_end_cap: 280.0f32,
+    }
+}
+
+/// Returns authentic Vanilla 1.21.1 sky, volumetric distance fog, and lighting parameters for
+/// `(dim, biome_kind, sky)` — smoothly transitioning Overworld sky zenith, golden-orange twilight
+/// horizon, dark-blue starlit night, and shadow strength across the 24,000-tick cycle.
+pub fn dimension_atmosphere_with_time(dim: u8, biome_kind: u8, sky: SkyCycleState) -> DimensionAtmosphere {
+    if dim != DIM_OVERWORLD {
+        return dimension_atmosphere(dim, biome_kind)
+    }
+    let df = sky.day_factor
+    let tw = sky.twilight_factor
+
+    // Sky zenith: crisp daytime azure -> deep indigo twilight -> rich dark-blue starlit night
+    let zr_dn = lerp_f32(0.016f32, 0.471f32, df)
+    let zg_dn = lerp_f32(0.024f32, 0.655f32, df)
+    let zb_dn = lerp_f32(0.068f32, 1.000f32, df)
+    let sky_zenith_r = lerp_f32(zr_dn, 0.165f32, tw * 0.62f32)
+    let sky_zenith_g = lerp_f32(zg_dn, 0.195f32, tw * 0.62f32)
+    let sky_zenith_b = lerp_f32(zb_dn, 0.395f32, tw * 0.62f32)
+
+    // Horizon / distance fog: soft blue daytime -> warm golden-amber twilight -> dark midnight blue
+    let fr_dn = lerp_f32(0.040f32, 0.753f32, df)
+    let fg_dn = lerp_f32(0.056f32, 0.847f32, df)
+    let fb_dn = lerp_f32(0.125f32, 1.000f32, df)
+    let fog_r = lerp_f32(fr_dn, 0.865f32, tw * 0.74f32)
+    let fog_g = lerp_f32(fg_dn, 0.435f32, tw * 0.74f32)
+    let fog_b = lerp_f32(fb_dn, 0.255f32, tw * 0.74f32)
+
+    // Sky ambient fill: bright cool sky daytime -> warm dusk-indigo -> deep moonlit navy at night
+    let ar_dn = lerp_f32(0.185f32, 0.386f32, df)
+    let ag_dn = lerp_f32(0.225f32, 0.458f32, df)
+    let ab_dn = lerp_f32(0.365f32, 0.576f32, df)
+    let ambient_r = lerp_f32(ar_dn, 0.420f32, tw * 0.48f32)
+    let ambient_g = lerp_f32(ag_dn, 0.310f32, tw * 0.48f32)
+    let ambient_b = lerp_f32(ab_dn, 0.390f32, tw * 0.48f32)
+
+    DimensionAtmosphere {
+        dim_id: DIM_OVERWORLD,
+        sky_zenith_r,
+        sky_zenith_g,
+        sky_zenith_b,
+        fog_r,
+        fog_g,
+        fog_b,
+        ambient_r,
+        ambient_g,
+        ambient_b,
+        ambient_boost: 0.0f32,
+        lava_bounce: 0.0f32,
+        shadow_strength: sky.shadow_strength,
         fog_end_cap: 280.0f32,
     }
 }

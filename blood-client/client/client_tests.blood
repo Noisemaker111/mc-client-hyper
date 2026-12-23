@@ -209,12 +209,15 @@ priv fn make_test_assets() -> LoadedVanillaAssets {
             has_real_survival_hud: false,
             has_real_destroy_stages: false,
             has_real_sun: false,
+            has_real_moon: false,
             has_real_clouds: false,
             has_real_end_sky: false,
             has_real_dragon_assets: false,
             has_real_weather_textures: false,
+            has_real_particles: false,
             has_real_boss_bar: false,
             has_real_container_guis: false,
+            has_real_station_guis: false,
             entity_sheets_loaded: 0u64,
             source_label: "err",
             jar_tiles_loaded: 0u64,
@@ -337,7 +340,7 @@ test "camera perspective_rh_zo, 70-deg vanilla fov, 160B uniforms, and WASD look
     assert clip.w > 0.0f32 && (clip.z / clip.w) > 0.0f32 && (clip.z / clip.w) < 1.0f32
 
     let uni = pack_frame_uniforms_dim(cam2, math.Vec3.new(0.5f32, 0.8f32, 0.3f32), 48.0f32, 80.0f32, dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS))
-    assert uni.len() == 288u64
+    assert uni.len() == 336u64
 }
 
 test "pkg/gpu LeaseTracker, FrameRing, and 256B RowLayout unpad BGRA->RGBA" {
@@ -863,7 +866,7 @@ test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron g
     for i in 0u64..mesh.vertices.len() {
         let v = mesh.vertices[i]
         assert (v.packed_meta & 64u32) != 0u32
-        assert v.u >= 0.30f32 && v.u <= 0.80f32 && v.v >= 0.50f32 && v.v <= 0.75f32
+        assert v.u >= 0.30f32 && v.u <= 0.80f32 && v.v >= 512.0f32 / ATLAS_HEIGHT.to_f32() && v.v <= 768.0f32 / ATLAS_HEIGHT.to_f32()
     }
 
     // Add a dropped 3D `minecraft:item` entity and verify it rotates & bobs cleanly across time!
@@ -1099,7 +1102,7 @@ test "multi-dimension Respawn (0x47) switches Overworld -> Nether -> End, clears
     let (sky_n, blk_n) = world.get_light(5, 32, 4)
     assert sky_n == 0u8 && blk_n == 14u8 // Zero sunlight in Nether, strong glowstone blocklight!
 
-    // 3. Verify 288-byte uniforms carry dimension atmosphere (Nether crimson fog + 0 shadows, End purple void + 0 shadows)
+    // 3. Verify 336-byte uniforms carry dimension atmosphere (Nether crimson fog + 0 shadows, End purple void + 0 shadows)
     let cam = Camera.from_angles(math.Vec3.new(0.0f32, 48.0f32, 0.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
     let atmo_n = dimension_atmosphere(DIM_NETHER, BIOME_CRIMSON_FOREST)
     let atmo_e = dimension_atmosphere(DIM_END, BIOME_THE_END)
@@ -1107,7 +1110,7 @@ test "multi-dimension Respawn (0x47) switches Overworld -> Nether -> End, clears
     assert atmo_e.shadow_strength == 0.0f32 && atmo_e.fog_b > atmo_e.fog_g
     let uni_n = pack_frame_uniforms_dim(cam, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 20.0f32, 96.0f32, atmo_n)
     let uni_e = pack_frame_uniforms_dim(cam, math.Vec3.new(0.0f32, 1.0f32, 0.0f32), 50.0f32, 160.0f32, atmo_e)
-    assert uni_n.len() == 288u64 && uni_e.len() == 288u64
+    assert uni_n.len() == 336u64 && uni_e.len() == 336u64
 }
 
 test "protocol 767 OpenScreen, ContainerSetContent, ContainerSetSlot, and Mojang Inventory/Crafting/Chest GUI overlays" {
@@ -1387,6 +1390,147 @@ test "Phase 10 real 1.21.1 client.jar dragon, end_crystal, beam, rain, snow, and
             assert pix[ec_idx + 3u64] > 128u8
             let bb_idx = ((SPRITE_BOSS_PURPLE_FILL_Y + 2u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_BOSS_PURPLE_FILL_X + 10u32).to_u64()) * 4u64
             assert pix[bb_idx + 3u64] > 128u8
+        }
+    }
+}
+
+test "Phase 11 dynamic 24k-tick day/night sky cycle, SetTime (0x64), moon phases, and held torch dynamic point light" {
+    // 1. Decode Protocol 767 SetTime (0x64)
+    let tp = std.bytes.Bytes.new()
+    mc_write_i64_be(mut tp, 98_420i64)
+    mc_write_i64_be(mut tp, 60_500i64) // day 2 (moon phase 2), tick 12500 (twilight sunset)
+    let .Ok((wage, tod)) = try decode_set_time_packet(tp.view_of()) else { assert false; return }
+    assert wage == 98_420i64 && tod == 60_500i64
+
+    // 2. Verify day (noon) -> sunset (golden hour) -> night (midnight) sky cycle transitions
+    let noon = compute_sky_cycle(6_000i64, 0.0f32)
+    let sunset = compute_sky_cycle(11_950i64, 0.0f32)
+    let night = compute_sky_cycle(18_000i64 + 48_000i64, 0.0f32) // day 2 midnight
+    assert noon.day_factor > 0.99f32 && noon.star_brightness < 0.01f32 && noon.sky_light_scale > 0.99f32 && noon.shadow_strength > 0.95f32
+    assert sunset.twilight_factor > 0.70f32 && sunset.sun_tint_r > sunset.sun_tint_b * 2.5f32
+    assert night.day_factor < 0.01f32 && night.star_brightness > 0.95f32 && night.sky_light_scale < 0.20f32 && night.shadow_strength < 0.01f32
+    assert night.moon_phase == 2u32 && night.sun_dir.y < -0.5f32
+
+    let atmo_day = dimension_atmosphere_with_time(DIM_OVERWORLD, BIOME_PLAINS, noon)
+    let atmo_sunset = dimension_atmosphere_with_time(DIM_OVERWORLD, BIOME_PLAINS, sunset)
+    let atmo_night = dimension_atmosphere_with_time(DIM_OVERWORLD, BIOME_PLAINS, night)
+    assert atmo_day.sky_zenith_b > 0.95f32
+    assert atmo_sunset.fog_r > atmo_sunset.fog_b * 1.4f32 // warm golden-orange twilight horizon
+    assert atmo_night.sky_zenith_b < 0.10f32
+
+    // 3. Held Torch / Lantern dynamic point light & 336-byte full uniforms
+    let cam = Camera.from_angles(math.Vec3.new(10.0f32, 65.0f32, 10.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let hl_torch = compute_held_light_params(cam, HeldItemKind.Tool { tile_id: TILE_ITEM_TORCH }, ContainerSlotItem.empty())
+    let hl_lantern = compute_held_light_params(cam, HeldItemKind.Block { state_id: STATE_STONE }, ContainerSlotItem { item_id: 1_214, count: 1 })
+    let hl_pick = compute_held_light_params(cam, HeldItemKind.Tool { tile_id: TILE_ITEM_IRON_PICKAXE }, ContainerSlotItem.empty())
+    assert hl_torch.intensity > 0.99f32 && hl_lantern.intensity > 0.99f32 && hl_pick.intensity == 0.0f32
+
+    let uni = pack_frame_uniforms_full(cam, sunset.sun_dir, 48.0f32, 96.0f32, atmo_sunset, sunset, hl_torch)
+    assert uni.len() == 336u64
+}
+
+test "Phase 11 GPU particle emitter (flame/smoke/portal) and Furnace + Enchanting Table GUIs & live packets" {
+    let reg = make_test_assets().registry
+
+    // 1. World particle scan: standing torch, campfire, lantern, and enchanting table emit flame/smoke/portal billboards
+    let world = VoxelWorld.new()
+    let _ = world.set_block(2, 65, 2, STATE_TORCH)
+    let _ = world.set_block(4, 65, 2, 18_514u16) // campfire
+    let _ = world.set_block(6, 65, 2, 18_506u16) // lantern
+    let _ = world.set_block(8, 65, 2, 7_389u16)  // enchanting_table
+    let _ = world.set_block(10, 65, 2, 5_864u16) // nether_portal
+    let (pbytes, ptotal, pflames, psmoke, pportals) = build_world_particles(world, 5.0f32, 66.0f32, 5.0f32, 1.25f32)
+    assert ptotal >= 10u32 && pflames >= 4u32 && psmoke >= 4u32 && pportals >= 4u32
+    assert pbytes.len() == ptotal.to_u64() * PARTICLE_INSTANCE_BYTES
+
+    // 2. Furnace GUI (`WINDOW_TYPE_FURNACE = 14`) + ContainerSetData (0x14) burn/cook progress
+    assert is_interactive_container_block(4_295u16) // furnace
+    assert is_interactive_container_block(7_389u16) // enchanting_table
+    let st_f = ContainerScreenState.new()
+    st_f.open_server_window(3u8, WINDOW_TYPE_FURNACE, "Furnace")
+    assert st_f.kind == CONTAINER_FURNACE && st_f.open_slots.len() == 39u64
+    let dp = std.bytes.Bytes.new()
+    dp.push_byte(3u8); dp.push_u16_be(0u16); dp.push_u16_be(120u16) // burn_time = 120
+    let .Ok((d_wid, d_prop, d_val)) = try decode_container_set_data_packet(dp.view_of()) else { assert false; return }
+    assert d_wid == 3u8 && d_prop == 0i16 && d_val == 120i16
+    st_f.apply_set_data(3u8, 0i16, 120i16)
+    st_f.apply_set_data(3u8, 1i16, 200i16)
+    st_f.apply_set_data(3u8, 2i16, 110i16)
+    st_f.apply_set_data(3u8, 3i16, 200i16)
+    assert st_f.furnace_burn_time == 120i16 && st_f.furnace_cook_time == 110i16 && st_f.data_packets_received == 4u64
+    st_f.open_slots[0u64] = ContainerSlotItem { item_id: 810, count: 8 }  // raw_iron
+    st_f.open_slots[1u64] = ContainerSlotItem { item_id: 803, count: 16 } // coal
+    st_f.open_slots[2u64] = ContainerSlotItem { item_id: 811, count: 4 }  // iron_ingot
+
+    let hud_f = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.0f32, pos_y: 65.0f32, pos_z: 0.0f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.5f32, xp_level: 30,
+        chat_lines: [], slot_tool_tiles: [], container: st_f,
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    assert hud_f.vertices.len() > 200u64
+
+    // 3. Enchanting Table GUI (`WINDOW_TYPE_ENCHANTMENT = 13`) + 3 offers + hit-test + ClickButton (0x0D)
+    let st_e = ContainerScreenState.new()
+    st_e.open_server_window(4u8, WINDOW_TYPE_ENCHANTMENT, "Enchant")
+    assert st_e.kind == CONTAINER_ENCHANTING && st_e.open_slots.len() == 38u64
+    st_e.open_slots[0u64] = ContainerSlotItem { item_id: 838, count: 1 }  // diamond_sword
+    st_e.open_slots[1u64] = ContainerSlotItem { item_id: 807, count: 64 } // lapis_lazuli
+    st_e.apply_set_data(4u8, 0i16, 7i16)
+    st_e.apply_set_data(4u8, 1i16, 15i16)
+    st_e.apply_set_data(4u8, 2i16, 30i16)
+    st_e.apply_set_data(4u8, 4i16, 32i16) // Sharpness
+    st_e.apply_set_data(4u8, 5i16, 39i16) // Unbreaking
+    st_e.apply_set_data(4u8, 6i16, 32i16) // Sharpness
+    st_e.apply_set_data(4u8, 7i16, 1i16)
+    st_e.apply_set_data(4u8, 8i16, 2i16)
+    st_e.apply_set_data(4u8, 9i16, 4i16)
+    assert format_enchant_clue(32i16, 4i16) == "SHARPNESS IV"
+
+    let (pw, ph) = container_panel_size(CONTAINER_ENCHANTING)
+    let px = (1920.0f32 - pw * 3.0f32) * 0.5f32
+    let py = (1080.0f32 - ph * 3.0f32) * 0.5f32
+    assert container_hit_test_enchant_row(st_e, 1920.0f32, 1080.0f32, 3.0f32, px + 100.0f32 * 3.0f32, py + 20.0f32 * 3.0f32) == 0
+    assert container_hit_test_enchant_row(st_e, 1920.0f32, 1080.0f32, 3.0f32, px + 100.0f32 * 3.0f32, py + 40.0f32 * 3.0f32) == 1
+    assert container_hit_test_enchant_row(st_e, 1920.0f32, 1080.0f32, 3.0f32, px + 100.0f32 * 3.0f32, py + 60.0f32 * 3.0f32) == 2
+
+    let btn_p = build_container_button_click_payload(4u8, 2u8)
+    assert btn_p.len() == 2u64 && btn_p[0u64] == 4u8 && btn_p[1u64] == 2u8
+
+    let hud_e = build_hud_mesh(HudState {
+        width: 1920u32, height: 1080u32, selected_slot: 0u32, fps: 120i64,
+        pos_x: 0.0f32, pos_y: 65.0f32, pos_z: 0.0f32, visible_chunks: 10u64, loaded_chunks: 10u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.5f32, xp_level: 30,
+        chat_lines: [], slot_tool_tiles: [], container: st_e,
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }, reg)
+    assert hud_e.vertices.len() > 400u64
+}
+
+test "Phase 11 real 1.21.1 client.jar moon_phases, flame/generic particles, and furnace/enchanting GUIs pack cleanly" {
+    assert SPRITE_MOON_PHASES_Y + SPRITE_MOON_PHASES_H <= ATLAS_HEIGHT
+    assert SPRITE_GUI_ENCHANT_X + SPRITE_GUI_ENCHANT_W <= ATLAS_WIDTH
+    assert SPRITE_GUI_ENCHANT_Y + SPRITE_GUI_ENCHANT_H <= ATLAS_HEIGHT
+    assert SPRITE_ENCH_LVL3_X + SPRITE_ENCH_LVL_W <= ATLAS_WIDTH
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_moon
+            assert assets.has_real_particles
+            assert assets.has_real_station_guis
+            let pix = assets.atlas_img.pixels.view_of()
+            // Full moon cell `(0..32, 1024..1056)` center pixel should be opaque bright white
+            let m_idx = ((SPRITE_MOON_PHASES_Y + 16u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_MOON_PHASES_X + 16u32).to_u64()) * 4u64
+            assert pix[m_idx + 3u64] > 200u8
+            // Furnace GUI background pixel opaque
+            let f_idx = ((SPRITE_GUI_FURNACE_Y + 4u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_GUI_FURNACE_X + 10u32).to_u64()) * 4u64
+            assert pix[f_idx + 3u64] > 200u8
+            // Enchanting Table GUI background pixel opaque
+            let e_idx = ((SPRITE_GUI_ENCHANT_Y + 4u32).to_u64() * ATLAS_WIDTH.to_u64() + (SPRITE_GUI_ENCHANT_X + 10u32).to_u64()) * 4u64
+            assert pix[e_idx + 3u64] > 200u8
         }
     }
 }

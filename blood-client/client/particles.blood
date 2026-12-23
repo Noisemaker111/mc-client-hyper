@@ -1,0 +1,246 @@
+/// Real Mojang Minecraft 1.21.1 GPU-instanced particle emitter (`particle/flame.png` &
+/// `particle/generic_0..7.png`), scanning loaded world blocks around the camera for torches,
+/// wall torches, campfires, lit furnaces, fire, lanterns, Nether/End portals, and enchanting tables.
+namespace voxel_client
+
+pub const PARTICLE_KIND_FLAME: f32 = 0.0f32
+pub const PARTICLE_KIND_SMOKE: f32 = 1.0f32
+pub const PARTICLE_KIND_PORTAL: f32 = 2.0f32
+
+pub const PARTICLE_INSTANCE_BYTES: u64 = 32u64
+pub const PARTICLE_SCAN_RADIUS: i32 = 28
+pub const PARTICLE_MAX_INSTANCES: u32 = 1_024u32
+
+@overflow(wrap)
+priv fn particle_pos_hash(wx: i32, wy: i32, wz: i32, salt: u32) -> u32 {
+    let h = (wx * 73_856_093) ^ (wy * 19_349_663) ^ (wz * 83_492_791) ^ salt.to_i32()
+    let u = h.to_u32()
+    ((u ^ (u >> 15u32)) * 2_246_822_519u32) >> 12u32
+}
+
+priv fn push_particle_instance(
+    mut out: std.bytes.Bytes,
+    mut count: u32,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    size: f32,
+    kind: f32,
+    frame_0_7: f32,
+    phase: f32,
+    alpha: f32,
+) {
+    if count >= PARTICLE_MAX_INSTANCES { return }
+    out.push_u32_le(wx.to_bits())
+    out.push_u32_le(wy.to_bits())
+    out.push_u32_le(wz.to_bits())
+    out.push_u32_le(size.to_bits())
+    out.push_u32_le(kind.to_bits())
+    out.push_u32_le(frame_0_7.to_bits())
+    out.push_u32_le(phase.to_bits())
+    out.push_u32_le(alpha.to_bits())
+    count += 1u32
+}
+
+priv fn fract_f32(v: f32) -> f32 {
+    let f = v.to_i64().to_f32()
+    let r = v - f
+    if r < 0.0f32 { r + 1.0f32 } else { r }
+}
+
+/// Returns particle emitter category for a Vanilla 1.21.1 block state ID:
+///   - `1`: standing torch / soul_torch
+///   - `2..5`: wall_torch (`2=north, 3=south, 4=west, 5=east`)
+///   - `6`: campfire / soul_campfire / fire
+///   - `7`: lantern / soul_lantern
+///   - `8`: nether_portal / end_portal / enchanting_table
+///   - `9`: lit furnace / blast_furnace / smoker
+pub fn block_particle_emitter_kind(st: u16) -> u8 {
+    if st == STATE_TORCH || st == 5_858u16 { return 1u8 }
+    if st == 2_356u16 || st == 5_859u16 { return 2u8 } // wall_torch facing=north
+    if st == 2_357u16 || st == 5_860u16 { return 3u8 } // wall_torch facing=south
+    if st == 2_358u16 || st == 5_861u16 { return 4u8 } // wall_torch facing=west
+    if st == 2_359u16 || st == 5_862u16 { return 5u8 } // wall_torch facing=east
+    if (st >= 18_514u16 && st <= 18_577u16) || (st >= 2_391u16 && st <= 2_872u16) { return 6u8 }
+    if st >= 18_506u16 && st <= 18_513u16 { return 7u8 }
+    if st == 5_864u16 || st == 5_865u16 || st == 7_406u16 || st == 7_389u16 { return 8u8 }
+    // Lit furnace / blast_furnace / smoker states (even offsets in MC 1.21.1 are `lit=true`: 4295, 4297, 4299, 4301)
+    if (st >= 4_295u16 && st <= 4_302u16 && (st & 1u16) == 1u16)
+        || (st >= 18_421u16 && st <= 18_436u16 && (st & 1u16) == 1u16)
+    {
+        return 9u8
+    }
+    0u8
+}
+
+/// Scans loaded chunks near camera `(cam_x, cam_y, cam_z)` and packs GPU-instanced billboards
+/// for real Mojang `flame.png` + `generic_0..7.png` smoke and portal/enchanting particles.
+/// Returns `(packed_bytes, total_count, flame_count, smoke_count, portal_count)`.
+pub fn build_world_particles(
+    world: VoxelWorld,
+    cam_x: f32,
+    cam_y: f32,
+    cam_z: f32,
+    anim_time: f32,
+) -> (Vec<u8>, u32, u32, u32, u32) {
+    let out = std.bytes.Bytes.with_capacity(256u64 * PARTICLE_INSTANCE_BYTES)
+    let count: u32 = 0u32
+    let flame_cnt: u32 = 0u32
+    let smoke_cnt: u32 = 0u32
+    let portal_cnt: u32 = 0u32
+
+    let min_cx = floor_div_16(floor_f32_to_i32(cam_x) - PARTICLE_SCAN_RADIUS)
+    let max_cx = floor_div_16(floor_f32_to_i32(cam_x) + PARTICLE_SCAN_RADIUS)
+    let min_cz = floor_div_16(floor_f32_to_i32(cam_z) - PARTICLE_SCAN_RADIUS)
+    let max_cz = floor_div_16(floor_f32_to_i32(cam_z) + PARTICLE_SCAN_RADIUS)
+    let min_sy = floor_div_16(floor_f32_to_i32(cam_y) - 18)
+    let max_sy = floor_div_16(floor_f32_to_i32(cam_y) + 20)
+    let r2_max = (PARTICLE_SCAN_RADIUS * PARTICLE_SCAN_RADIUS).to_f32()
+
+    for cz in min_cz..=max_cz {
+        for cx in min_cx..=max_cx {
+            if count >= PARTICLE_MAX_INSTANCES { break }
+            let col_key = ChunkColKey { cx, cz }
+            let .Some(ys) = world.column_ys.get_view(col_key) else { continue }
+            for yi in 0u64..ys.len() {
+                let sy = ys[yi]
+                if sy < min_sy || sy > max_sy { continue }
+                let sk = SectionKey { cx, sy, cz }
+                let .Some(sec) = world.sections.get_view(sk) else { continue }
+                if sec.pal_bits == 0u8 && block_particle_emitter_kind(sec.fill_block) == 0u8 {
+                    continue
+                }
+                // Fast-skip paletted sections that contain no emitter block at all!
+                if sec.pal_bits == 4u8 || sec.pal_bits == 8u8 {
+                    let has_any = for pi in 0u64..sec.palette.len() {
+                        if block_particle_emitter_kind(sec.palette[pi]) != 0u8 {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !has_any { continue }
+                }
+
+                let bx0 = cx * 16
+                let by0 = sy * 16
+                let bz0 = cz * 16
+                for ly in 0i64..16i64 {
+                    for lz in 0i64..16i64 {
+                        for lx in 0i64..16i64 {
+                            if count >= PARTICLE_MAX_INSTANCES { break }
+                            let st = sec.get_idx(chunk_index(lx.to_u64(), ly.to_u64(), lz.to_u64()))
+                            let em = block_particle_emitter_kind(st)
+                            if em == 0u8 { continue }
+                            let wx = bx0 + lx.to_i32()
+                            let wy = by0 + ly.to_i32()
+                            let wz = bz0 + lz.to_i32()
+                            let dx = wx.to_f32() + 0.5f32 - cam_x
+                            let dy = wy.to_f32() + 0.5f32 - cam_y
+                            let dz = wz.to_f32() + 0.5f32 - cam_z
+                            if dx * dx + dy * dy + dz * dz > r2_max { continue }
+
+                            let h0 = particle_pos_hash(wx, wy, wz, 1u32)
+                            let phase = (h0 & 1023u32).to_f32() / 1024.0f32
+
+                            if em >= 1u8 && em <= 5u8 {
+                                // Standing or wall torch: authentic wick flame + rising smoke wisp!
+                                let ox: f32 = if em == 4u8 { 0.77f32 } else if em == 5u8 { 0.23f32 } else { 0.50f32 }
+                                let oz: f32 = if em == 2u8 { 0.77f32 } else if em == 3u8 { 0.23f32 } else { 0.50f32 }
+                                let oy: f32 = if em == 1u8 { 0.72f32 } else { 0.88f32 }
+                                let bob = std.f32.sin(anim_time * 7.5f32 + phase * 6.28318f32) * 0.025f32
+                                push_particle_instance(
+                                    mut out, mut count,
+                                    wx.to_f32() + ox, wy.to_f32() + oy + bob, wz.to_f32() + oz,
+                                    0.19f32, PARTICLE_KIND_FLAME, 0.0f32, phase, 0.98f32,
+                                )
+                                flame_cnt += 1u32
+                                // Rising smoke puff (`generic_0..7.png`)
+                                let st_age = fract_f32(anim_time * 0.55f32 + phase)
+                                let sframe = (st_age * 7.0f32).to_i64().to_f32()
+                                let sx = wx.to_f32() + ox + std.f32.sin(st_age * 5.0f32 + phase * 6.28f32) * 0.07f32
+                                let sz = wz.to_f32() + oz + std.f32.cos(st_age * 4.5f32 + phase * 6.28f32) * 0.07f32
+                                let sy_p = wy.to_f32() + oy + 0.14f32 + st_age * 0.65f32
+                                push_particle_instance(
+                                    mut out, mut count,
+                                    sx, sy_p, sz,
+                                    0.14f32 + st_age * 0.10f32, PARTICLE_KIND_SMOKE, sframe, phase, (1.0f32 - st_age) * 0.72f32,
+                                )
+                                smoke_cnt += 1u32
+                            } else if em == 6u8 {
+                                // Campfire / fire: 2 glowing flames + 3 rising smoke puffs!
+                                for fi in 0u32..2u32 {
+                                    let hf = particle_pos_hash(wx, wy, wz, 10u32 + fi)
+                                    let pf = (hf & 1023u32).to_f32() / 1024.0f32
+                                    let jx = (((hf >> 10u32) & 31u32).to_f32() / 31.0f32 - 0.5f32) * 0.42f32
+                                    let jz = (((hf >> 15u32) & 31u32).to_f32() / 31.0f32 - 0.5f32) * 0.42f32
+                                    let age = fract_f32(anim_time * 1.15f32 + pf)
+                                    push_particle_instance(
+                                        mut out, mut count,
+                                        wx.to_f32() + 0.5f32 + jx, wy.to_f32() + 0.52f32 + age * 0.45f32, wz.to_f32() + 0.5f32 + jz,
+                                        0.24f32 * (1.0f32 - age * 0.35f32), PARTICLE_KIND_FLAME, 0.0f32, pf, 0.96f32,
+                                    )
+                                    flame_cnt += 1u32
+                                }
+                                for si in 0u32..3u32 {
+                                    let hs = particle_pos_hash(wx, wy, wz, 20u32 + si)
+                                    let ps = (hs & 1023u32).to_f32() / 1024.0f32
+                                    let age = fract_f32(anim_time * 0.32f32 + ps + si.to_f32() * 0.33f32)
+                                    let drift_x = std.f32.sin(age * 6.0f32 + ps * 6.28f32) * 0.24f32
+                                    let drift_z = std.f32.cos(age * 5.2f32 + ps * 6.28f32) * 0.24f32
+                                    let sf = (age * 7.0f32).to_i64().to_f32()
+                                    push_particle_instance(
+                                        mut out, mut count,
+                                        wx.to_f32() + 0.5f32 + drift_x, wy.to_f32() + 0.85f32 + age * 3.4f32, wz.to_f32() + 0.5f32 + drift_z,
+                                        0.28f32 + age * 0.22f32, PARTICLE_KIND_SMOKE, sf, ps, (1.0f32 - age) * 0.68f32,
+                                    )
+                                    smoke_cnt += 1u32
+                                }
+                            } else if em == 7u8 {
+                                // Lantern: warm floating ember halo right inside/above the lantern glass!
+                                let age = fract_f32(anim_time * 0.85f32 + phase)
+                                let wobble = std.f32.sin(anim_time * 5.0f32 + phase * 6.28f32) * 0.04f32
+                                push_particle_instance(
+                                    mut out, mut count,
+                                    wx.to_f32() + 0.5f32 + wobble, wy.to_f32() + 0.34f32 + age * 0.14f32, wz.to_f32() + 0.5f32 - wobble,
+                                    0.16f32, PARTICLE_KIND_FLAME, 0.0f32, phase, 0.88f32,
+                                )
+                                flame_cnt += 1u32
+                            } else if em == 8u8 {
+                                // Nether Portal / End Portal / Enchanting Table: drifting purple-magenta sparkles!
+                                for pi in 0u32..2u32 {
+                                    let hp = particle_pos_hash(wx, wy, wz, 40u32 + pi)
+                                    let pp = (hp & 1023u32).to_f32() / 1024.0f32
+                                    let age = fract_f32(anim_time * 0.65f32 + pp)
+                                    let ang = pp * 6.28318f32 + anim_time * 1.4f32
+                                    let rad = 0.28f32 + (1.0f32 - age) * 0.48f32
+                                    let py_off = if st == 7_389u16 { 0.88f32 + age * 0.55f32 } else { 0.20f32 + age * 0.78f32 }
+                                    let pf = ((1.0f32 - age) * 7.0f32).to_i64().to_f32()
+                                    push_particle_instance(
+                                        mut out, mut count,
+                                        wx.to_f32() + 0.5f32 + std.f32.cos(ang) * rad,
+                                        wy.to_f32() + py_off,
+                                        wz.to_f32() + 0.5f32 + std.f32.sin(ang) * rad,
+                                        0.18f32 * (1.0f32 - age * 0.45f32), PARTICLE_KIND_PORTAL, pf, pp, 0.92f32,
+                                    )
+                                    portal_cnt += 1u32
+                                }
+                            } else if em == 9u8 {
+                                // Lit furnace front flame + gentle smoke
+                                let age = fract_f32(anim_time * 0.90f32 + phase)
+                                push_particle_instance(
+                                    mut out, mut count,
+                                    wx.to_f32() + 0.5f32, wy.to_f32() + 0.35f32 + age * 0.16f32, wz.to_f32() + 0.5f32,
+                                    0.17f32, PARTICLE_KIND_FLAME, 0.0f32, phase, 0.90f32,
+                                )
+                                flame_cnt += 1u32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (std.bytes.Bytes.into_vec(move out), count, flame_cnt, smoke_cnt, portal_cnt)
+}

@@ -33,7 +33,7 @@ typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex con
 #define CHUNK_ARENA_SLOT_LIMIT 4080u
 #define VIEWMODEL_GPU_SLOT 4088u
 #define SHADOW_MAP_SIZE 2048u
-#define UNIFORM_BYTES 288u
+#define UNIFORM_BYTES 336u
 #define MAX_ARENA_PAGES 32u
 #define VBO_PAGE_BYTES (((8u * 1024u * 1024u) / 24u) * 24u)
 #define IBO_PAGE_BYTES (2u * 1024u * 1024u)
@@ -152,7 +152,7 @@ static int load_wgpu_api(void) {
     return 0;
 }
 
-/* Fullscreen multi-dimension sky dome (Overworld blue + real Mojang sun.png, Nether crimson/ash-purple cavern haze, The End tiled real Mojang end_sky.png). */
+/* Fullscreen multi-dimension sky dome (Overworld dynamic 24k-tick day/sunset/night + real Mojang sun.png + moon_phases.png + starfield, Nether crimson cavern haze, The End tiled end_sky.png). */
 static const char *SKY_WGSL =
     "struct Uniforms {\n"
     "  vp: mat4x4<f32>,\n"
@@ -167,6 +167,9 @@ static const char *SKY_WGSL =
     "  fog_color: vec4<f32>,\n"
     "  sky_zenith: vec4<f32>,\n"
     "  ambient_tint: vec4<f32>,\n"
+    "  sky_cycle: vec4<f32>,\n"
+    "  sun_tint: vec4<f32>,\n"
+    "  held_light: vec4<f32>,\n"
     "  weather_params: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
@@ -180,26 +183,42 @@ static const char *SKY_WGSL =
     "  o.ndc = p[vid];\n"
     "  return o;\n"
     "}\n"
+    "fn star_hash(cell: vec3<f32>) -> f32 {\n"
+    "  let h = fract(sin(dot(cell, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453);\n"
+    "  return h;\n"
+    "}\n"
     "@fragment fn fs_sky(f: SOut) -> @location(0) vec4<f32> {\n"
     "  let tan_hf = u.cam_fwd.w;\n"
     "  let aspect = u.cam_right.w;\n"
     "  let ray = normalize(u.cam_fwd.xyz + f.ndc.x * aspect * tan_hf * u.cam_right.xyz + f.ndc.y * tan_hf * u.cam_up.xyz);\n"
     "  let dim_mode = u.fog_color.w;\n"
     "  let rain = clamp(u.weather_params.x, 0.0, 1.0);\n"
+    "  let ah = max(u.atlas_info.y * 16.0, 1024.0);\n"
     "  let sdir = normalize(u.sun_dir.xyz);\n"
     "  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(sdir.y) < 0.95);\n"
     "  let sun_u = normalize(cross(up_ref, sdir));\n"
     "  let sun_v = cross(sdir, sun_u);\n"
     "  let sd = dot(ray, sdir);\n"
-    "  let sun_half = 0.14;\n"
+    "  let sun_half = 0.145;\n"
     "  let su = (dot(ray, sun_u) / max(sd, 0.001)) / sun_half;\n"
     "  let sv = (dot(ray, sun_v) / max(sd, 0.001)) / sun_half;\n"
     "  let sun_uv = vec2<f32>((256.0 + clamp(su * 0.5 + 0.5, 0.0, 1.0) * 32.0) / 1024.0,\n"
-    "                         (512.0 + clamp(0.5 - sv * 0.5, 0.0, 1.0) * 32.0) / 1024.0);\n"
+    "                         (512.0 + clamp(0.5 - sv * 0.5, 0.0, 1.0) * 32.0) / ah);\n"
     "  let sun_tex = textureSample(atlas_tex, atlas_samp, sun_uv);\n"
+    "  let mdir = -sdir;\n"
+    "  let md = dot(ray, mdir);\n"
+    "  let moon_half = 0.12;\n"
+    "  let mu = (dot(ray, -sun_u) / max(md, 0.001)) / moon_half;\n"
+    "  let mv = (dot(ray, sun_v) / max(md, 0.001)) / moon_half;\n"
+    "  let mphase = u32(clamp(u.sky_cycle.w, 0.0, 7.0));\n"
+    "  let mcol = f32(mphase & 3u);\n"
+    "  let mrow = f32((mphase >> 2u) & 1u);\n"
+    "  let moon_uv = vec2<f32>((mcol * 32.0 + clamp(mu * 0.5 + 0.5, 0.0, 1.0) * 32.0) / 1024.0,\n"
+    "                          (1024.0 + mrow * 32.0 + clamp(0.5 - mv * 0.5, 0.0, 1.0) * 32.0) / ah);\n"
+    "  let moon_tex = textureSample(atlas_tex, atlas_samp, moon_uv);\n"
     "  let es_u = fract(atan2(ray.z, ray.x) * 1.90986 + 0.5);\n"
     "  let es_v = fract(asin(clamp(ray.y, -1.0, 1.0)) * 2.54648 + 0.5);\n"
-    "  let end_uv = vec2<f32>((768.0 + es_u * 127.0) / 1024.0, (512.0 + es_v * 127.0) / 1024.0);\n"
+    "  let end_uv = vec2<f32>((768.0 + es_u * 127.0) / 1024.0, (512.0 + es_v * 127.0) / ah);\n"
     "  let end_tex = textureSample(atlas_tex, atlas_samp, end_uv);\n"
     "  if (dim_mode >= 1.5) {\n"
     "    let base_e = end_tex.rgb * vec3<f32>(0.42, 0.30, 0.56) + u.sky_zenith.rgb;\n"
@@ -212,19 +231,53 @@ static const char *SKY_WGSL =
     "    let ncol = mix(u.sky_zenith.rgb, u.fog_color.rgb, h) + vec3<f32>(0.38, 0.11, 0.04) * glow_bot;\n"
     "    return vec4<f32>(ncol, 1.0);\n"
     "  }\n"
-    "  let zenith = mix(u.sky_zenith.rgb, vec3<f32>(0.34, 0.39, 0.46), rain * 0.72);\n"
-    "  let horizon = mix(u.fog_color.rgb, vec3<f32>(0.48, 0.53, 0.60), rain * 0.72);\n"
-    "  let void_col = vec3<f32>(0.640, 0.755, 0.935);\n"
+    "  let sky_scale = u.sky_cycle.x;\n"
+    "  let twilight = u.sky_cycle.y;\n"
+    "  let star_vis = u.sky_cycle.z;\n"
+    "  let rain_z = vec3<f32>(0.34, 0.39, 0.46) * sky_scale;\n"
+    "  let rain_h = vec3<f32>(0.48, 0.53, 0.60) * sky_scale;\n"
+    "  let zenith = mix(u.sky_zenith.rgb, rain_z, rain * 0.72);\n"
+    "  let horizon = mix(u.fog_color.rgb, rain_h, rain * 0.72);\n"
+    "  let void_col = mix(vec3<f32>(0.015, 0.020, 0.045), vec3<f32>(0.640, 0.755, 0.935), sky_scale);\n"
     "  var col: vec3<f32>;\n"
     "  if (ray.y >= 0.0) {\n"
-    "    let h = pow(1.0 - clamp(ray.y, 0.0, 1.0), 3.0);\n"
+    "    let h = pow(1.0 - clamp(ray.y, 0.0, 1.0), 2.8);\n"
     "    col = mix(zenith, horizon, h);\n"
     "  } else {\n"
     "    let d = clamp(-ray.y * 3.5, 0.0, 1.0);\n"
     "    col = mix(horizon, void_col, d);\n"
     "  }\n"
-    "  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0) {\n"
-    "    col = min(col + sun_tex.rgb * sun_tex.a * (1.0 - rain * 0.85), vec3<f32>(1.0, 1.0, 1.0));\n"
+    "  if (twilight > 0.01) {\n"
+    "    let sh_len = max(length(sdir.xz), 0.001);\n"
+    "    let rh_len = max(length(ray.xz), 0.001);\n"
+    "    let az = max(dot(ray.xz / rh_len, sdir.xz / sh_len), 0.0);\n"
+    "    let band = exp(-abs(ray.y - 0.035) * 4.8);\n"
+    "    let core = pow(az, 3.2) * band * twilight;\n"
+    "    let wide = pow(az, 1.4) * exp(-abs(ray.y - 0.06) * 3.0) * twilight;\n"
+    "    col = col + vec3<f32>(1.05, 0.44, 0.10) * core * 0.78 + vec3<f32>(0.85, 0.28, 0.16) * wide * 0.34;\n"
+    "  }\n"
+    "  if (star_vis > 0.01 && ray.y > 0.02) {\n"
+    "    let ca = cos(u.sun_tint.w);\n"
+    "    let sa = sin(u.sun_tint.w);\n"
+    "    let rrot = vec3<f32>(ray.x * ca + ray.y * sa, -ray.x * sa + ray.y * ca, ray.z);\n"
+    "    let grid = floor(rrot * 64.0);\n"
+    "    let sh = star_hash(grid);\n"
+    "    if (sh > 0.992) {\n"
+    "      let cell_f = fract(rrot * 64.0) - vec3<f32>(0.5, 0.5, 0.5);\n"
+    "      let sq = step(max(abs(cell_f.x), max(abs(cell_f.y), abs(cell_f.z))), 0.28);\n"
+    "      let alt_fade = smoothstep(0.02, 0.22, ray.y);\n"
+    "      let bright = (0.55 + 0.45 * fract(sh * 137.0)) * star_vis * alt_fade * sq;\n"
+    "      col = col + vec3<f32>(0.88, 0.92, 1.00) * bright;\n"
+    "    }\n"
+    "  }\n"
+    "  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0 && ray.y > -0.10) {\n"
+    "    let sun_fade = smoothstep(-0.09, 0.02, ray.y) * (1.0 - rain * 0.85);\n"
+    "    let sun_warm = mix(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(1.08, 0.78, 0.46), twilight * 0.80);\n"
+    "    col = min(col + sun_tex.rgb * sun_tex.a * sun_warm * sun_fade, vec3<f32>(1.0, 1.0, 1.0));\n"
+    "  }\n"
+    "  if (md > 0.2 && abs(mu) <= 1.0 && abs(mv) <= 1.0 && ray.y > -0.08) {\n"
+    "    let moon_fade = smoothstep(-0.06, 0.04, ray.y) * (1.0 - rain * 0.85);\n"
+    "    col = min(col + moon_tex.rgb * moon_tex.a * vec3<f32>(0.90, 0.94, 1.00) * moon_fade, vec3<f32>(1.0, 1.0, 1.0));\n"
     "  }\n"
     "  return vec4<f32>(col, 1.0);\n"
     "}\n";
@@ -244,6 +297,10 @@ static const char *SHADOW_WGSL =
     "  fog_color: vec4<f32>,\n"
     "  sky_zenith: vec4<f32>,\n"
     "  ambient_tint: vec4<f32>,\n"
+    "  sky_cycle: vec4<f32>,\n"
+    "  sun_tint: vec4<f32>,\n"
+    "  held_light: vec4<f32>,\n"
+    "  weather_params: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
     "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
@@ -301,6 +358,10 @@ static const char *VOXEL_WGSL =
     "  fog_color: vec4<f32>,\n"
     "  sky_zenith: vec4<f32>,\n"
     "  ambient_tint: vec4<f32>,\n"
+    "  sky_cycle: vec4<f32>,\n"
+    "  sun_tint: vec4<f32>,\n"
+    "  held_light: vec4<f32>,\n"
+    "  weather_params: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
     "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
@@ -419,13 +480,23 @@ static const char *VOXEL_WGSL =
     "    let nether_blk = vec3<f32>(1.38, 0.78, 0.30) * pow(blk, 1.05) + vec3<f32>(0.52, 0.34, 0.12) * (blk2 * blk);\n"
     "    combined = (nether_amb + nether_blk * 0.92) * f.shade_ao;\n"
     "  } else {\n"
-    "    let sky = f.sky_blk.x;\n"
-    "    let sky_amb = vec3<f32>(0.044, 0.052, 0.074) + sky * vec3<f32>(0.386, 0.458, 0.576);\n"
-    "    let direct = sky * sun_vis * (0.42 + 0.24 * ndotl) * vec3<f32>(1.15, 0.95, 0.60);\n"
+    "    let sky = f.sky_blk.x * u.sky_cycle.x;\n"
+    "    let sky_amb = vec3<f32>(0.026, 0.032, 0.052) + sky * u.ambient_tint.rgb;\n"
+    "    let direct = sky * sun_vis * (0.42 + 0.24 * ndotl) * u.sun_tint.rgb;\n"
     "    let sky_rgb = sky_amb + direct;\n"
-    "    combined = (sky_rgb + blk_warm * (1.0 - 0.30 * min(sky_rgb, vec3<f32>(1.0)))) * f.shade_ao;\n"
+    "    combined = (sky_rgb + blk_warm * (1.0 - 0.26 * min(sky_rgb, vec3<f32>(1.0)))) * f.shade_ao;\n"
     "  }\n"
-    "  let lit = min(rgb * f.tint_rgb * combined, vec3<f32>(1.35, 1.35, 1.35));\n"
+    "  if (u.held_light.w > 0.01 && (f.flags & 128u) == 0u) {\n"
+    "    let dvec = u.held_light.xyz - f.world_pos;\n"
+    "    let hdist = length(dvec);\n"
+    "    let att = clamp(1.0 - hdist / 14.0, 0.0, 1.0);\n"
+    "    let fall = att * att * u.held_light.w;\n"
+    "    let ldir = dvec / max(hdist, 0.001);\n"
+    "    let lface = select(0.42 + 0.58 * max(dot(n, ldir), 0.0), 0.85, is_cross);\n"
+    "    let flicker = 0.96 + 0.04 * sin(u.weather_params.y * 13.0);\n"
+    "    combined = combined + vec3<f32>(1.42, 0.80, 0.30) * fall * lface * flicker * f.shade_ao;\n"
+    "  }\n"
+    "  let lit = min(rgb * f.tint_rgb * combined, vec3<f32>(1.40, 1.40, 1.40));\n"
     "  let delta = f.world_pos - u.cam_pos.xyz;\n"
     "  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5);\n"
     "  let fog_start = u.sun_dir.w;\n"
@@ -457,16 +528,26 @@ static const char *VOXEL_WGSL =
     "    let delta = f.world_pos - u.cam_pos.xyz;\n"
     "    let hdist = length(delta.xz);\n"
     "    let cfog = clamp((hdist - 150.0) / 180.0, 0.0, 1.0);\n"
-    "    let cloud_rgb = vec3<f32>(0.97, 0.985, 1.00) * f.shade_ao;\n"
-    "    let sky_h = vec3<f32>(0.753, 0.847, 1.000);\n"
-    "    return vec4<f32>(mix(cloud_rgb, sky_h, cfog * 0.72), 0.80 * (1.0 - cfog));\n"
+    "    let cloud_base = mix(vec3<f32>(0.15, 0.19, 0.32), vec3<f32>(0.97, 0.985, 1.00), u.sky_cycle.x);\n"
+    "    let cloud_twi = cloud_base + vec3<f32>(0.62, 0.26, 0.10) * u.sky_cycle.y * 0.72;\n"
+    "    let cloud_rgb = min(cloud_twi * f.shade_ao, vec3<f32>(1.05, 1.02, 1.00));\n"
+    "    return vec4<f32>(mix(cloud_rgb, u.fog_color.rgb, cfog * 0.75), 0.82 * (1.0 - cfog));\n"
     "  }\n"
     "  var col = shade_and_fog(tex.rgb, f, sun_vis);\n"
     "  if ((f.flags & 7u) == 0u && (f.flags & 128u) == 0u && tex.a > 0.3 && tex.a < 0.92) {\n"
     "    let vdir = normalize(u.cam_pos.xyz - f.world_pos);\n"
     "    let hvec = normalize(vdir + normalize(u.sun_dir.xyz));\n"
-    "    let spec = pow(max(hvec.y, 0.0), 48.0) * sun_vis * f.sky_blk.x * 0.38;\n"
-    "    col = min(col + vec3<f32>(1.0, 0.96, 0.86) * spec, vec3<f32>(1.0));\n"
+    "    let spec = pow(max(hvec.y, 0.0), 36.0) * sun_vis * f.sky_blk.x * u.sky_cycle.x * 0.48;\n"
+    "    let spec_col = mix(vec3<f32>(1.0, 0.96, 0.86), vec3<f32>(1.15, 0.58, 0.20), u.sky_cycle.y);\n"
+    "    col = min(col + spec_col * spec, vec3<f32>(1.0));\n"
+    "    if (u.held_light.w > 0.01) {\n"
+    "      let hd = u.held_light.xyz - f.world_pos;\n"
+    "      let hlen = length(hd);\n"
+    "      let hatt = clamp(1.0 - hlen / 12.0, 0.0, 1.0);\n"
+    "      let hh = normalize(vdir + hd / max(hlen, 0.001));\n"
+    "      let hspec = pow(max(hh.y, 0.0), 22.0) * hatt * hatt * u.held_light.w * 0.45;\n"
+    "      col = min(col + vec3<f32>(1.0, 0.68, 0.24) * hspec, vec3<f32>(1.0));\n"
+    "    }\n"
     "  }\n"
     "  return vec4<f32>(col, tex.a);\n"
     "}\n";
@@ -486,6 +567,9 @@ static const char *WEATHER_WGSL =
     "  fog_color: vec4<f32>,\n"
     "  sky_zenith: vec4<f32>,\n"
     "  ambient_tint: vec4<f32>,\n"
+    "  sky_cycle: vec4<f32>,\n"
+    "  sun_tint: vec4<f32>,\n"
+    "  held_light: vec4<f32>,\n"
     "  weather_params: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
@@ -529,15 +613,82 @@ static const char *WEATHER_WGSL =
     "  let v_rep = fract(f.world_y * 0.25 + anim_t * speed + phase);\n"
     "  let sheet_x = select(896.0, 960.0, is_snow > 0.5);\n"
     "  let u_wrap = fract(f.local_u + stripe * 0.25);\n"
+    "  let ah = max(u.atlas_info.y * 16.0, 1024.0);\n"
     "  let au = (sheet_x + clamp(u_wrap, 0.01, 0.99) * 64.0) / 1024.0;\n"
-    "  let av = (512.0 + clamp(v_rep, 0.004, 0.996) * 256.0) / 1024.0;\n"
+    "  let av = (512.0 + clamp(v_rep, 0.004, 0.996) * 256.0) / ah;\n"
     "  let tex = textureSample(atlas_tex, atlas_samp, vec2<f32>(au, av));\n"
     "  if (tex.a < 0.08) { discard; }\n"
     "  let hdist = length(f.world_xz - u.cam_pos.xz);\n"
     "  let dfade = smoothstep(1.2, 2.4, hdist) * (1.0 - smoothstep(6.0, 14.5, hdist));\n"
-    "  let tint = select(vec3<f32>(0.84, 0.91, 1.00), vec3<f32>(0.97, 0.99, 1.00), is_snow > 0.5);\n"
+    "  let day_lit = mix(0.42, 1.0, u.sky_cycle.x);\n"
+    "  let tint = select(vec3<f32>(0.84, 0.91, 1.00), vec3<f32>(0.97, 0.99, 1.00), is_snow > 0.5) * day_lit;\n"
     "  let a = tex.a * inst_alpha * dfade * select(0.84, 0.92, is_snow > 0.5);\n"
     "  return vec4<f32>(tex.rgb * tint, a);\n"
+    "}\n";
+
+/* GPU-instanced real Mojang particle sprites (`particle/flame.png`, `particle/generic_0..7.png`). */
+static const char *PARTICLE_WGSL =
+    "struct Uniforms {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  cam_pos: vec4<f32>,\n"
+    "  sun_dir: vec4<f32>,\n"
+    "  cam_fwd: vec4<f32>,\n"
+    "  cam_right: vec4<f32>,\n"
+    "  cam_up: vec4<f32>,\n"
+    "  atlas_info: vec4<f32>,\n"
+    "  light_vp: mat4x4<f32>,\n"
+    "  shadow_params: vec4<f32>,\n"
+    "  fog_color: vec4<f32>,\n"
+    "  sky_zenith: vec4<f32>,\n"
+    "  ambient_tint: vec4<f32>,\n"
+    "  sky_cycle: vec4<f32>,\n"
+    "  sun_tint: vec4<f32>,\n"
+    "  held_light: vec4<f32>,\n"
+    "  weather_params: vec4<f32>,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
+    "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var atlas_samp: sampler;\n"
+    "struct PIn {\n"
+    "  @location(0) corner: vec2<f32>,\n"
+    "  @location(1) uv: vec2<f32>,\n"
+    "  @location(2) pos_size: vec4<f32>,\n"
+    "  @location(3) pmeta: vec4<f32>,\n"
+    "};\n"
+    "struct POut {\n"
+    "  @builtin(position) clip: vec4<f32>,\n"
+    "  @location(0) uv: vec2<f32>,\n"
+    "  @location(1) @interpolate(flat) pmeta: vec4<f32>,\n"
+    "};\n"
+    "@vertex fn vs_particle(v: PIn) -> POut {\n"
+    "  var o: POut;\n"
+    "  let sz = v.pos_size.w;\n"
+    "  let wp = v.pos_size.xyz + u.cam_right.xyz * (v.corner.x * sz) + u.cam_up.xyz * (v.corner.y * sz);\n"
+    "  o.clip = u.vp * vec4<f32>(wp, 1.0);\n"
+    "  o.uv = v.uv;\n"
+    "  o.pmeta = v.pmeta;\n"
+    "  return o;\n"
+    "}\n"
+    "@fragment fn fs_particle(f: POut) -> @location(0) vec4<f32> {\n"
+    "  let kind = f.pmeta.x;\n"
+    "  let frame = floor(clamp(f.pmeta.y, 0.0, 7.0));\n"
+    "  let inst_alpha = f.pmeta.w;\n"
+    "  let ah = max(u.atlas_info.y * 16.0, 1024.0);\n"
+    "  let sx = select(8.0 + frame * 8.0, 0.0, kind < 0.5);\n"
+    "  let au = (sx + clamp(f.uv.x, 0.02, 0.98) * 8.0) / 1024.0;\n"
+    "  let av = (1096.0 + clamp(f.uv.y, 0.02, 0.98) * 8.0) / ah;\n"
+    "  let tex = textureSample(atlas_tex, atlas_samp, vec2<f32>(au, av));\n"
+    "  if (tex.a < 0.12) { discard; }\n"
+    "  var col: vec3<f32>;\n"
+    "  if (kind < 0.5) {\n"
+    "    col = min(tex.rgb * vec3<f32>(1.32, 1.04, 0.72), vec3<f32>(1.0, 1.0, 1.0));\n"
+    "  } else if (kind < 1.5) {\n"
+    "    let s_lit = mix(0.24, 0.48, u.sky_cycle.x);\n"
+    "    col = tex.rgb * vec3<f32>(s_lit, s_lit, s_lit * 1.04);\n"
+    "  } else {\n"
+    "    col = tex.rgb * vec3<f32>(0.84, 0.34, 1.00);\n"
+    "  }\n"
+    "  return vec4<f32>(col, tex.a * inst_alpha);\n"
     "}\n";
 
 static const char *HUD_WGSL =
@@ -600,6 +751,7 @@ typedef struct {
     WGPUShaderModule shadow_shader;
     WGPUShaderModule shader;
     WGPUShaderModule weather_shader;
+    WGPUShaderModule particle_shader;
     WGPUShaderModule hud_shader;
     WGPUBindGroupLayout bgl;
     WGPUBindGroupLayout main_bgl;
@@ -612,12 +764,16 @@ typedef struct {
     WGPURenderPipeline cutout_pipeline;
     WGPURenderPipeline translucent_pipeline;
     WGPURenderPipeline weather_pipeline;
+    WGPURenderPipeline particle_pipeline;
     WGPURenderPipeline hud_pipeline;
     WGPUBuffer uniform_buf, readback_buf;
     WGPUBuffer weather_unit_vbo, weather_unit_ibo, weather_inst_buf;
     uint32_t weather_inst_count;
     uint64_t weather_inst_cap;
     float weather_params[4];
+    WGPUBuffer particle_unit_vbo, particle_unit_ibo, particle_inst_buf;
+    uint32_t particle_inst_count;
+    uint64_t particle_inst_cap;
     WGPUBuffer hud_vbo, hud_ibo;
     uint32_t hud_index_count;
     WGPUTexture atlas_tex, color_tex, depth_tex, shadow_tex;
@@ -800,8 +956,13 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.weather_inst_buf) { g_api.wgpuBufferRelease(g_host.weather_inst_buf); g_host.weather_inst_buf = NULL; }
     if (g_host.weather_unit_ibo) { g_api.wgpuBufferRelease(g_host.weather_unit_ibo); g_host.weather_unit_ibo = NULL; }
     if (g_host.weather_unit_vbo) { g_api.wgpuBufferRelease(g_host.weather_unit_vbo); g_host.weather_unit_vbo = NULL; }
+    if (g_host.particle_inst_buf) { g_api.wgpuBufferRelease(g_host.particle_inst_buf); g_host.particle_inst_buf = NULL; }
+    if (g_host.particle_unit_ibo) { g_api.wgpuBufferRelease(g_host.particle_unit_ibo); g_host.particle_unit_ibo = NULL; }
+    if (g_host.particle_unit_vbo) { g_api.wgpuBufferRelease(g_host.particle_unit_vbo); g_host.particle_unit_vbo = NULL; }
     g_host.weather_inst_count = 0;
     g_host.weather_inst_cap = 0;
+    g_host.particle_inst_count = 0;
+    g_host.particle_inst_cap = 0;
     g_host.hud_index_count = 0;
     if (g_host.surface) g_api.wgpuSurfaceRelease(g_host.surface);
     release_render_targets();
@@ -815,6 +976,7 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
     if (g_host.uniform_buf) g_api.wgpuBufferRelease(g_host.uniform_buf);
     if (g_host.hud_pipeline) g_api.wgpuRenderPipelineRelease(g_host.hud_pipeline);
+    if (g_host.particle_pipeline) g_api.wgpuRenderPipelineRelease(g_host.particle_pipeline);
     if (g_host.weather_pipeline) g_api.wgpuRenderPipelineRelease(g_host.weather_pipeline);
     if (g_host.translucent_pipeline) g_api.wgpuRenderPipelineRelease(g_host.translucent_pipeline);
     if (g_host.cutout_pipeline) g_api.wgpuRenderPipelineRelease(g_host.cutout_pipeline);
@@ -827,6 +989,7 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.main_bgl) g_api.wgpuBindGroupLayoutRelease(g_host.main_bgl);
     if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
     if (g_host.hud_shader) g_api.wgpuShaderModuleRelease(g_host.hud_shader);
+    if (g_host.particle_shader) g_api.wgpuShaderModuleRelease(g_host.particle_shader);
     if (g_host.weather_shader) g_api.wgpuShaderModuleRelease(g_host.weather_shader);
     if (g_host.shader) g_api.wgpuShaderModuleRelease(g_host.shader);
     if (g_host.shadow_shader) g_api.wgpuShaderModuleRelease(g_host.shadow_shader);
@@ -1125,6 +1288,57 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     g_host.weather_unit_ibo = g_api.wgpuDeviceCreateBuffer(g_host.device, &wibd);
     g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.weather_unit_ibo, 0, weather_unit_inds, sizeof(weather_unit_inds));
 
+    /* Pass 4.3: GPU-instanced Real Mojang Particle Sprites (`flame.png`, `generic_0..7.png`) */
+    WGPUShaderSourceWGSL pwgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    pwgsl.code = sv(PARTICLE_WGSL);
+    WGPUShaderModuleDescriptor psmd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    psmd.nextInChain = &pwgsl.chain;
+    g_host.particle_shader = g_api.wgpuDeviceCreateShaderModule(g_host.device, &psmd);
+    if (!g_host.particle_shader) return -25;
+
+    WGPUVertexAttribute p_vattrs[2] = {
+        { NULL, WGPUVertexFormat_Float32x2, 0, 0 },
+        { NULL, WGPUVertexFormat_Float32x2, 8, 1 }
+    };
+    WGPUVertexAttribute p_iattrs[2] = {
+        { NULL, WGPUVertexFormat_Float32x4, 0,  2 },
+        { NULL, WGPUVertexFormat_Float32x4, 16, 3 }
+    };
+    WGPUVertexBufferLayout p_vbls[2] = { WGPU_VERTEX_BUFFER_LAYOUT_INIT, WGPU_VERTEX_BUFFER_LAYOUT_INIT };
+    p_vbls[0].stepMode = WGPUVertexStepMode_Vertex; p_vbls[0].arrayStride = 16;
+    p_vbls[0].attributeCount = 2; p_vbls[0].attributes = p_vattrs;
+    p_vbls[1].stepMode = WGPUVertexStepMode_Instance; p_vbls[1].arrayStride = 32;
+    p_vbls[1].attributeCount = 2; p_vbls[1].attributes = p_iattrs;
+
+    WGPUFragmentState pfrag = WGPU_FRAGMENT_STATE_INIT;
+    pfrag.module = g_host.particle_shader; pfrag.entryPoint = sv("fs_particle"); pfrag.targetCount = 1; pfrag.targets = &tct;
+    WGPURenderPipelineDescriptor prpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    prpd.layout = g_host.pipe_layout;
+    prpd.vertex.module = g_host.particle_shader; prpd.vertex.entryPoint = sv("vs_particle");
+    prpd.vertex.bufferCount = 2; prpd.vertex.buffers = p_vbls;
+    prpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    prpd.primitive.frontFace = WGPUFrontFace_CCW; prpd.primitive.cullMode = WGPUCullMode_None;
+    prpd.depthStencil = &tdepth; prpd.multisample.count = 1; prpd.multisample.mask = 0xFFFFFFFFu;
+    prpd.fragment = &pfrag;
+    g_host.particle_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &prpd);
+    if (!g_host.particle_pipeline) return -26;
+
+    static const float particle_unit_verts[16] = {
+        -0.5f,  0.5f, 0.0f, 0.0f,
+        -0.5f, -0.5f, 0.0f, 1.0f,
+         0.5f, -0.5f, 1.0f, 1.0f,
+         0.5f,  0.5f, 1.0f, 0.0f
+    };
+    static const uint16_t particle_unit_inds[6] = { 0, 1, 2, 0, 2, 3 };
+    WGPUBufferDescriptor pvbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    pvbd.size = sizeof(particle_unit_verts); pvbd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+    g_host.particle_unit_vbo = g_api.wgpuDeviceCreateBuffer(g_host.device, &pvbd);
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.particle_unit_vbo, 0, particle_unit_verts, sizeof(particle_unit_verts));
+    WGPUBufferDescriptor pibd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    pibd.size = sizeof(particle_unit_inds); pibd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
+    g_host.particle_unit_ibo = g_api.wgpuDeviceCreateBuffer(g_host.device, &pibd);
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.particle_unit_ibo, 0, particle_unit_inds, sizeof(particle_unit_inds));
+
     /* 5. Real Mojang 2D HUD overlay pipeline */
     WGPUShaderSourceWGSL hwgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     hwgsl.code = sv(HUD_WGSL);
@@ -1163,7 +1377,7 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     if (!g_host.hud_pipeline) return -14;
 
     WGPUBufferDescriptor ubd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    ubd.size = 320; ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    ubd.size = 384; ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_host.uniform_buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &ubd);
 
     int32_t rt_rc = create_render_targets(width, height);
@@ -1526,6 +1740,33 @@ int32_t wgpu_host_upload_weather(
     return 0;
 }
 
+int32_t wgpu_host_upload_particles(
+    const uint8_t *instances,
+    size_t ilen,
+    uint32_t instance_count,
+    float anim_time
+) {
+    if (!g_host.device) return -1;
+    g_host.weather_params[1] = anim_time;
+    if (instance_count == 0 || !instances || ilen < (size_t)instance_count * 32u) {
+        g_host.particle_inst_count = 0;
+        return 0;
+    }
+    uint64_t need = ((uint64_t)instance_count * 32u + 3u) & ~3u;
+    if (!g_host.particle_inst_buf || need > g_host.particle_inst_cap) {
+        if (g_host.particle_inst_buf) g_api.wgpuBufferRelease(g_host.particle_inst_buf);
+        uint64_t cap = need < 32768u ? 32768u : need;
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.size = cap; bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+        g_host.particle_inst_buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &bd);
+        if (!g_host.particle_inst_buf) { g_host.particle_inst_cap = 0; g_host.particle_inst_count = 0; return -2; }
+        g_host.particle_inst_cap = cap;
+    }
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.particle_inst_buf, 0, instances, (size_t)need);
+    g_host.particle_inst_count = instance_count;
+    return 0;
+}
+
 static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uint32_t count) {
     WGPUBuffer cur_vbo = NULL;
     WGPUBuffer cur_ibo = NULL;
@@ -1649,6 +1890,16 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
         g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, g_host.weather_inst_buf, 0, (uint64_t)g_host.weather_inst_count * 32u);
         g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, g_host.weather_unit_ibo, WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE);
         g_api.wgpuRenderPassEncoderDrawIndexed(pass, 12, g_host.weather_inst_count, 0, 0, 0);
+    }
+
+    /* Pass 4.3: GPU-instanced Real Mojang Particle Sprites (`flame.png`, `generic_0..7.png`) */
+    if (g_host.particle_pipeline && g_host.particle_inst_count > 0 && g_host.particle_inst_buf && g_host.particle_unit_vbo && g_host.particle_unit_ibo) {
+        g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL);
+        g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.particle_pipeline);
+        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_host.particle_unit_vbo, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, g_host.particle_inst_buf, 0, (uint64_t)g_host.particle_inst_count * 32u);
+        g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, g_host.particle_unit_ibo, WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderDrawIndexed(pass, 6, g_host.particle_inst_count, 0, 0, 0);
     }
 
     MeshSlot *vm = &g_host.meshes[VIEWMODEL_GPU_SLOT];

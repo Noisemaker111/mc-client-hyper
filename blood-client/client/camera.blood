@@ -277,8 +277,8 @@ pub fn compute_shadow_center(cam: Camera) -> math.Vec3 {
 /// for WebGPU `[0, 1]` depth covering `[-radius..+radius]` around `center` with zero shimmer!
 pub fn compute_sun_light_vp(center: math.Vec3, sun_dir: math.Vec3, radius: f32) -> math.Mat4 {
     let sdir = sun_dir.normalize_or_zero()
-    let safe_sun = if sdir.y < 0.22f32 {
-        math.Vec3.new(sdir.x, 0.35f32, sdir.z).normalize_or_zero()
+    let safe_sun = if sdir.y < 0.15f32 {
+        math.Vec3.new(sdir.x, 0.18f32, sdir.z).normalize_or_zero()
     } else {
         sdir
     }
@@ -321,25 +321,41 @@ priv fn push_mat4_le(mut b: std.bytes.Bytes, m: math.Mat4) {
     b.push_u32_le(m.w_axis.w.to_bits())
 }
 
-/// Packs 288-byte WGSL uniform block:
+/// Dynamic point light emitted by a held Torch, Lantern, or luminous block in the active hotbar slot.
+@derive(Copy, Eq)
+pub struct HeldLightParams {
+    pub pos: math.Vec3
+    pub intensity: f32
+}
+
+pub fn HeldLightParams.none() -> HeldLightParams {
+    HeldLightParams { pos: math.Vec3.ZERO, intensity: 0.0f32 }
+}
+
+/// Packs 336-byte WGSL uniform block (expanded to 352 B in `wgpu_shim.c` with trailing `weather_params`):
 ///   - `vp: mat4x4<f32>` (64 B)
 ///   - `cam_pos: vec4<f32>` (`x, y, z, fog_end_blocks`)
 ///   - `sun_dir: vec4<f32>` (`nx, ny, nz, fog_start_blocks`)
 ///   - `cam_fwd: vec4<f32>` (`fx, fy, fz, tan_half_fov`)
 ///   - `cam_right: vec4<f32>` (`rx, ry, rz, aspect`)
 ///   - `cam_up: vec4<f32>` (`ux, uy, uz, 0.0`)
-///   - `atlas_info: vec4<f32>` (`64.0, 64.0, 1/64, 1/64`)
+///   - `atlas_info: vec4<f32>` (`64.0, 128.0, 1/64, 1/128`)
 ///   - `light_vp: mat4x4<f32>` (64 B, texel-snapped directional sun shadow frustum)
 ///   - `shadow_params: vec4<f32>` (`2048.0, base_bias, shadow_strength, radius_blocks`)
 ///   - `fog_color: vec4<f32>` (`fog_r, fog_g, fog_b, dim_mode`)
 ///   - `sky_zenith: vec4<f32>` (`zenith_r, zenith_g, zenith_b, ambient_boost`)
 ///   - `ambient_tint: vec4<f32>` (`amb_r, amb_g, amb_b, lava_bounce`)
-pub fn pack_frame_uniforms_dim(
+///   - `sky_cycle: vec4<f32>` (`sky_light_scale, twilight_factor, star_brightness, moon_phase`)
+///   - `sun_tint: vec4<f32>` (`sun_r, sun_g, sun_b, sun_angle_rad`)
+///   - `held_light: vec4<f32>` (`pos_x, pos_y, pos_z, intensity_0_to_1`)
+pub fn pack_frame_uniforms_full(
     cam: Camera,
     sun_dir: math.Vec3,
     fog_start: f32,
     fog_end: f32,
     atmo: DimensionAtmosphere,
+    sky: SkyCycleState,
+    held_light: HeldLightParams,
 ) -> Vec<u8> {
     let vp = cam.view_proj_matrix()
     let fwd = cam.forward()
@@ -350,7 +366,7 @@ pub fn pack_frame_uniforms_dim(
     let sh_center = compute_shadow_center(cam)
     let light_vp = compute_sun_light_vp(sh_center, sun, SHADOW_RADIUS_BLOCKS)
 
-    let b = std.bytes.Bytes.with_capacity(288u64)
+    let b = std.bytes.Bytes.with_capacity(336u64)
 
     // Column 0..3 of VP matrix (64 B)
     push_mat4_le(mut b, vp)
@@ -385,7 +401,7 @@ pub fn pack_frame_uniforms_dim(
     b.push_u32_le(up.z.to_bits())
     b.push_u32_le((0.0f32).to_bits())
 
-    // atlas_info: tile grid = 64 x 64 across the 1024 x 1024 RGBA8 texture (16 B)
+    // atlas_info: tile grid across the 1024 x 2048 RGBA8 texture (16 B)
     let tile_cols = (ATLAS_WIDTH / ATLAS_TILE_PX).to_f32()
     let tile_rows = (ATLAS_HEIGHT / ATLAS_TILE_PX).to_f32()
     b.push_u32_le(tile_cols.to_bits())
@@ -420,7 +436,35 @@ pub fn pack_frame_uniforms_dim(
     b.push_u32_le(atmo.ambient_b.to_bits())
     b.push_u32_le(atmo.lava_bounce.to_bits())
 
+    // sky_cycle: (sky_light_scale, twilight_factor, star_brightness, moon_phase) (16 B)
+    b.push_u32_le(sky.sky_light_scale.to_bits())
+    b.push_u32_le(sky.twilight_factor.to_bits())
+    b.push_u32_le(sky.star_brightness.to_bits())
+    b.push_u32_le(sky.moon_phase.to_f32().to_bits())
+
+    // sun_tint: (sun_r, sun_g, sun_b, sun_angle_rad) (16 B)
+    b.push_u32_le(sky.sun_tint_r.to_bits())
+    b.push_u32_le(sky.sun_tint_g.to_bits())
+    b.push_u32_le(sky.sun_tint_b.to_bits())
+    b.push_u32_le(sky.sun_angle_rad.to_bits())
+
+    // held_light: (pos_x, pos_y, pos_z, intensity) (16 B)
+    b.push_u32_le(held_light.pos.x.to_bits())
+    b.push_u32_le(held_light.pos.y.to_bits())
+    b.push_u32_le(held_light.pos.z.to_bits())
+    b.push_u32_le(held_light.intensity.to_bits())
+
     std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pack_frame_uniforms_dim(
+    cam: Camera,
+    sun_dir: math.Vec3,
+    fog_start: f32,
+    fog_end: f32,
+    atmo: DimensionAtmosphere,
+) -> Vec<u8> {
+    pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky_cycle_daytime(), HeldLightParams.none())
 }
 
 pub fn pack_frame_uniforms(cam: Camera, sun_dir: math.Vec3) -> Vec<u8> {
