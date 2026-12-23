@@ -1,0 +1,149 @@
+/// Deterministic unit & integration tests for `blood-client-runtime` (`BLOOD_RT_SCRUB=1`).
+namespace client_runtime
+
+test "classify_jar_path and boundary_owner buckets are version-agnostic" {
+    assert(classify_jar_path("/any/path/client.jar", .Client) == "client.jar")
+    assert(classify_jar_path("/libs/org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar", .Library) == "LWJGL3")
+    assert(classify_jar_path("/libs/org/joml/joml/1.10.5/joml-1.10.5.jar", .Library) == "JOML")
+    assert(classify_jar_path("/libs/com/mojang/datafixerupper/8.0.16/datafixerupper-8.0.16.jar", .Library) == "DataFixerUpper")
+    assert(classify_jar_path("/libs/it/unimi/dsi/fastutil/8.5.12/fastutil-8.5.12.jar", .Library) == "FastUtil")
+    assert(classify_jar_path("/libs/io/netty/netty-buffer/4.1.97/netty-buffer-4.1.97.jar", .Library) == "Netty")
+    assert(classify_jar_path("/mods/some-mod.jar", .Mod) == "mods")
+    assert(is_natives_jar_name("/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows.jar"))
+    assert(!is_natives_jar_name("/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"))
+
+    assert(classify_boundary_owner("org/lwjgl/glfw/GLFW") == "lwjgl-glfw")
+    assert(classify_boundary_owner("org/lwjgl/opengl/GL33") == "lwjgl-opengl")
+    assert(classify_boundary_owner("org/lwjgl/openal/AL10") == "lwjgl-openal")
+    assert(classify_boundary_owner("org/lwjgl/stb/STBImage") == "lwjgl-stb")
+    assert(classify_boundary_owner("org/lwjgl/system/MemoryUtil") == "lwjgl-system")
+    assert(classify_boundary_owner("sun/misc/Unsafe") == "unsafe")
+    assert(classify_boundary_owner("java/nio/ByteBuffer") == "java-nio")
+    assert(classify_boundary_owner("java/lang/invoke/LambdaMetafactory") == "java-lang-invoke")
+    assert(classify_boundary_owner("net/minecraft/world/level/Level") == "")
+    assert(classify_boundary_owner("org/joml/Matrix4f") == "")
+}
+
+test "native boundary MemoryUtil + Unsafe off-heap memory alloc/read/write/realloc/copy/free" {
+    let h = JvmHeap.new()
+    let nb = NativeBoundary.new()
+
+    // MemoryUtil.nmemAlloc + memPutInt + memGetInt + memCopy + memSet + nmemFree
+    let r_ptr = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "nmemAlloc", "(J)J", [jval_long(64i64)])
+    let ptr = match r_ptr { .Some(.Some(.Long { v })) => v, _ => 0i64 }
+    assert(ptr >= 0x1000_0000i64)
+
+    let _w = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "memPutInt", "(JI)V", [jval_long(ptr), jval_int(-42_1337i32)])
+    let r_val = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "memGetInt", "(J)I", [jval_long(ptr)])
+    let got = match r_val { .Some(.Some(.Int { v })) => v, _ => 0i32 }
+    assert(got == -42_1337i32)
+
+    // MemoryUtil.nmemCalloc + memCopy
+    let r_dst = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "nmemCalloc", "(JJ)J", [jval_long(16i64), jval_long(4i64)])
+    let dst = match r_dst { .Some(.Some(.Long { v })) => v, _ => 0i64 }
+    let _cp = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "memCopy", "(JJJ)V", [jval_long(ptr), jval_long(dst), jval_long(4i64)])
+    let r_dst_val = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "memGetInt", "(J)I", [jval_long(dst)])
+    let got2 = match r_dst_val { .Some(.Some(.Int { v })) => v, _ => 0i32 }
+    assert(got2 == -42_1337i32)
+
+    // sun.misc.Unsafe allocateMemory/putLong/getLong/freeMemory
+    let u_obj = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getUnsafe", "()Lsun/misc/Unsafe;", []) {
+        .Some(.Some(v)) => v
+        _ => jval_null()
+    }
+    let u_ptr = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "allocateMemory", "(J)J", [u_obj, jval_long(32i64)]) {
+        .Some(.Some(.Long { v })) => v
+        _ => 0i64
+    }
+    assert(u_ptr >= 0x1000_0000i64)
+    let _ulw = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putLong", "(JJ)V", [u_obj, jval_long(u_ptr), jval_long(0x0123_4567_89ab_cdefi64)])
+    let ulr = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getLong", "(J)J", [u_obj, jval_long(u_ptr)]) {
+        .Some(.Some(.Long { v })) => v
+        _ => 0i64
+    }
+    assert(ulr == 0x0123_4567_89ab_cdefi64)
+
+    let _f1 = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "nmemFree", "(J)V", [jval_long(ptr)])
+    let _f2 = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "nmemFree", "(J)V", [jval_long(dst)])
+    let _f3 = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "freeMemory", "(J)V", [u_obj, jval_long(u_ptr)])
+    assert(nb.mem.active_bytes == 0u64)
+    assert(nb.mem.free_count == 3u64)
+}
+
+test "native boundary GLFW + OpenGL + OpenAL lifecycle" {
+    let h = JvmHeap.new()
+    let nb = NativeBoundary.new()
+
+    let init_r = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwInit", "()Z", [])
+    assert(match init_r { .Some(.Some(.Int { v })) => v == 1i32, _ => false })
+
+    let title_ref = JvmVal.Ref { id: h.alloc_string("Minecraft 1.21.1") }
+    let win = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwCreateWindow", "(IILjava/lang/CharSequence;JJ)J", [jval_int(1920i32), jval_int(1080i32), title_ref, jval_long(0i64), jval_long(0i64)]) {
+        .Some(.Some(.Long { v })) => v
+        _ => 0i64
+    }
+    assert(win > 0i64)
+    let _ctx = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwMakeContextCurrent", "(J)V", [jval_long(win)])
+    assert(nb.glfw.current_context == win.to_u64())
+
+    let caps = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL", "createCapabilities", "()Lorg/lwjgl/opengl/GLCapabilities;", [])
+    assert(caps is .Some(.Some(.Ref { .. })))
+    assert(nb.gl.capabilities_created)
+
+    let tex1 = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL11", "glGenTextures", "()I", []) {
+        .Some(.Some(.Int { v })) => v
+        _ => 0i32
+    }
+    let tex2 = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL11", "glGenTextures", "()I", []) {
+        .Some(.Some(.Int { v })) => v
+        _ => 0i32
+    }
+    assert(tex1 == 1i32 && tex2 == 2i32)
+
+    let max_tex = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL11", "glGetInteger", "(I)I", [jval_int(0x0d33i32)]) {
+        .Some(.Some(.Int { v })) => v
+        _ => 0i32
+    }
+    assert(max_tex == 16384i32)
+
+    let _vp = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL11", "glViewport", "(IIII)V", [jval_int(0i32), jval_int(0i32), jval_int(1920i32), jval_int(1080i32)])
+    assert(nb.gl.viewport_w == 1920i32 && nb.gl.viewport_h == 1080i32)
+
+    let dev = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/openal/ALC10", "alcOpenDevice", "(Ljava/lang/CharSequence;)J", [jval_null()]) {
+        .Some(.Some(.Long { v })) => v
+        _ => 0i64
+    }
+    assert(dev > 0i64 && nb.al.open_devices == 1u64)
+
+    let _dw = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwDestroyWindow", "(J)V", [jval_long(win)])
+    let _tm = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwTerminate", "()V", [])
+    assert(!nb.glfw.initialized && nb.boundary_ok_check())
+}
+
+priv fn NativeBoundary.boundary_ok_check(nb: NativeBoundary) -> bool {
+    nb.trace.total_handled >= 8u64 && nb.trace.total_unhandled == 0u64
+}
+
+test "parse_method_param_descs and return_desc handle complex JVM signatures" {
+    let p = parse_method_param_descs("(IJ[Ljava/lang/String;[[DLorg/lwjgl/opengl/GLCapabilities;Z)Ljava/util/Optional;")
+    assert(p.len() == 6u64)
+    assert(p.view_of()[0u64] == "I")
+    assert(p.view_of()[1u64] == "J")
+    assert(p.view_of()[2u64] == "[Ljava/lang/String;")
+    assert(p.view_of()[3u64] == "[[D")
+    assert(p.view_of()[4u64] == "Lorg/lwjgl/opengl/GLCapabilities;")
+    assert(p.view_of()[5u64] == "Z")
+    assert(parse_method_return_desc("(I)Ljava/util/Optional;") == "Ljava/util/Optional;")
+}
+
+test "MemoryStack push/malloc/pop frees scoped allocations cleanly" {
+    let mem = NativeMemHeap.new()
+    mem.stack_push()
+    let a = mem.stack_alloc(32u64)
+    let b = mem.stack_alloc(48u64)
+    assert(a > 0u64 && b > a)
+    assert(mem.active_bytes == 80u64)
+    mem.stack_pop()
+    assert(mem.active_bytes == 0u64)
+    assert(mem.free_count == 2u64)
+}

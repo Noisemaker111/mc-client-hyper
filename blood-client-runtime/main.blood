@@ -1,0 +1,295 @@
+/// CLI entrypoint for `blood-client-runtime`:
+/// - `census --client-dir <DIR> [--pack <DIR>] [--jmods <DIR>] [--jar <JAR>]`
+/// - `probe --client-dir <DIR> [--pack <DIR>] [--jmods <DIR>] [--jar <JAR>] [--main-class <CLS>] [--max-steps N] [-- <mc-args...>]`
+/// - `verify-boundary` — self-verifies the thin native boundary layer (`MemoryUtil`, `Unsafe`, `GLFW`, `GL`, `OpenAL`)
+namespace client_runtime
+
+/// @derived std.sys.Stdio stdout line helper
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+/// @derived JVMS §5 error formatter for diagnostic bootstrap reports
+priv fn fmt_vm_err(e: VmError) -> str {
+    match e {
+        .ClassNotFound { name } => "ClassNotFound($name)"
+        .MethodNotFound { class_name, name, descriptor } => "MethodNotFound($class_name.$name$descriptor)"
+        .FieldNotFound { class_name, name } => "FieldNotFound($class_name.$name)"
+        .NativeBoundaryMissing { owner, name, descriptor, caller } => "NativeBoundaryMissing($owner.$name$descriptor | caller=$caller)"
+        .NullPointer { pc, location } => "NullPointer(pc=$pc at $location)"
+        .ArrayIndexOutOfBounds { index, len } => "ArrayIndexOutOfBounds(idx=$index len=$len)"
+        .Arithmetic { detail } => "Arithmetic($detail)"
+        .StackUnderflow { pc } => "StackUnderflow(pc=$pc)"
+        .TypeMismatch { detail } => "TypeMismatch($detail)"
+        .UnsupportedOpcode { opcode, pc, location } => "UnsupportedOpcode(op=$opcode pc=$pc at $location)"
+        .UnsupportedInvokeDynamic { owner, name } => "UnsupportedInvokeDynamic($owner.$name)"
+        .ClassFormat { name, .. } => "ClassFormat($name)"
+        .ArchiveError { name } => "ArchiveError($name)"
+        .UncaughtException { ref_id, class_name, message, pc } => "UncaughtException($class_name: $message | ref=#$ref_id pc=$pc)"
+        .StepLimitExceeded { steps } => "StepLimitExceeded(steps=$steps)"
+    }
+}
+
+priv struct CliOpts {
+    client_dir: str
+    explicit_jar: str
+    pack_dir: str
+    jmods_dir: str
+    main_class: str
+    max_steps: u64
+    mc_args: Vec<str>
+}
+
+/// @derived POSIX CLI option parser for version-agnostic client runtime invocation
+priv fn parse_cli_opts(args: [str]) -> CliOpts {
+    let client_dir: str = ""
+    let explicit_jar: str = ""
+    let pack_dir: str = ""
+    let jmods_dir: str = ""
+    let main_class: str = ""
+    let max_steps: u64 = 250_000u64
+    let mc_args: Vec<str> = []
+    let i: u64 = 1u64
+    let passthrough = false
+    while i < args.len() {
+        let a = args[i]
+        if passthrough {
+            mc_args.push(a.clone())
+            i += 1u64
+        } else if a == "--" {
+            passthrough = true
+            i += 1u64
+        } else if a == "--client-dir" && i + 1u64 < args.len() {
+            client_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--jar" && i + 1u64 < args.len() {
+            explicit_jar = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--pack" && i + 1u64 < args.len() {
+            pack_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--jmods" && i + 1u64 < args.len() {
+            jmods_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--main-class" && i + 1u64 < args.len() {
+            main_class = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--max-steps" && i + 1u64 < args.len() {
+            max_steps = std.num.parse_u64(args[i + 1u64]) catch { std.Malformed { .. } | std.Overflow { .. } => 250_000u64 }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    CliOpts {
+        client_dir: move client_dir,
+        explicit_jar: move explicit_jar,
+        pack_dir: move pack_dir,
+        jmods_dir: move jmods_dir,
+        main_class: move main_class,
+        max_steps,
+        mc_args: move mc_args,
+    }
+}
+
+/// @derived JVMS §4 static external-boundary census CLI subcommand
+priv fn cmd_census(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let opts = parse_cli_opts(args)
+    if opts.client_dir.is_empty() && opts.explicit_jar.is_empty() {
+        write_line("usage: blood-client-runtime census --client-dir <DIR> [--pack <DIR>] [--jar <JAR>]")?
+        return 1u8
+    }
+    let install = discover_client_install(DiscoveryRequest {
+        client_dir: opts.client_dir,
+        explicit_jar: opts.explicit_jar,
+        pack_dir: opts.pack_dir,
+        jmods_dir: opts.jmods_dir,
+        explicit_main: opts.main_class,
+    })?
+    let report = run_client_census(install)
+    write_line(format_census_report(report))?
+    0u8
+}
+
+/// @derived net/minecraft/client/main/Main live bytecode bootstrap probe CLI subcommand
+priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let opts = parse_cli_opts(args)
+    if opts.client_dir.is_empty() && opts.explicit_jar.is_empty() {
+        write_line("usage: blood-client-runtime probe --client-dir <DIR> [--pack <DIR>] [--jmods <DIR>] [--jar <JAR>] [--main-class <CLS>] [--max-steps N] [-- <mc-args...>]")?
+        return 1u8
+    }
+    let t0 = std.perf.now_ns()
+    let install = discover_client_install(DiscoveryRequest {
+        client_dir: opts.client_dir,
+        explicit_jar: opts.explicit_jar,
+        pack_dir: opts.pack_dir,
+        jmods_dir: opts.jmods_dir,
+        explicit_main: opts.main_class,
+    })?
+    let cp = ClasspathIndex.new()
+    for mj in install.mod_jars.view_of() {
+        let _n = cp.add_archive_file(mj.path, "mods", false) catch {
+            std.sys.IoError { .. } | zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+            | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+            | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+            | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+            | zip.Error.Missing => 0u64
+        }
+    }
+    if !install.client_jar.is_empty() {
+        let _n = cp.add_archive_file(install.client_jar, "client.jar", false) catch {
+            std.sys.IoError { .. } | zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+            | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+            | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+            | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+            | zip.Error.Missing => 0u64
+        }
+    }
+    for lib in install.libraries.view_of() {
+        let _n = cp.add_archive_file(lib.path, lib.category, false) catch {
+            std.sys.IoError { .. } | zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+            | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+            | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+            | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+            | zip.Error.Missing => 0u64
+        }
+    }
+    for jm in install.jmod_files.view_of() {
+        let _n = cp.add_archive_file(jm, "jmods", true) catch {
+            std.sys.IoError { .. } | zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+            | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+            | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+            | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+            | zip.Error.Missing => 0u64
+        }
+    }
+    let t_idx = std.perf.now_ns()
+    let idx_ms = (t_idx - t0).to_f64() / 1_000_000.0f64
+
+    write_line("=== BLOOD CLIENT RUNTIME: LIVE Main.main() BYTECODE PROBE ===")?
+    write_line("client_jar=${install.client_jar} | main_class=${install.main_class}")?
+    write_line("CLASSPATH_INDEXED archives=${cp.archives.len()} classes=${cp.total_classes_indexed} (jmod_classes=${cp.jmod_classes_indexed}) resources=${cp.total_resources_indexed} | index_ms=$idx_ms")?
+
+    let vm = ClientVm.new(move cp, opts.max_steps)
+    let mc_args: Vec<str> = if opts.mc_args.is_empty() {
+        [
+            "--version", "blood-runtime",
+            "--accessToken", "0",
+            "--assetsDir", ".",
+            "--gameDir", ".",
+            "--username", "BloodProbe",
+            "--uuid", "00000000-0000-0000-0000-000000000000",
+            "--userType", "legacy",
+            "--versionType", "release",
+        ]
+    } else {
+        opts.mc_args
+    }
+
+    let t_exec0 = std.perf.now_ns()
+    let status: str = try {
+        vm.invoke_main(install.main_class, mc_args.view_of())?
+        "COMPLETED"
+    } catch {
+        err => fmt_vm_err(err)
+    }
+    let exec_ms = (std.perf.now_ns() - t_exec0).to_f64() / 1_000_000.0f64
+
+    write_line("PROBE_RESULT: $status")?
+    write_line("EXEC_STATS ops=${vm.ops_executed} loaded_classes=${vm.classes.len()} clinits=${vm.clinit_count} indy=${vm.indy_calls} lambdas=${vm.lambda_calls} boundary_handled=${vm.boundary.trace.total_handled} boundary_unhandled=${vm.boundary.trace.total_unhandled} | exec_ms=$exec_ms")?
+    if !vm.clinit_order.is_empty() {
+        let clinits = std.text.join(vm.clinit_order, " -> ")
+        write_line("CLINIT_CHAIN: $clinits")?
+    }
+    write_line("LOADED_BY_CATEGORY:")?
+    for k in vm.loaded_by_category.keys_view() {
+        let cnt = vm.loaded_by_category.lookup(k) ?? 0u64
+        write_line("  $k: $cnt classes")?
+    }
+    if !vm.loaded_class_order.is_empty() {
+        let lim = if vm.loaded_class_order.len() < 40u64 { vm.loaded_class_order.len() } else { 40u64 }
+        let sample: Vec<str> = []
+        for si in 0u64..lim {
+            sample.push(vm.loaded_class_order.view_of()[si].clone())
+        }
+        write_line("FIRST_${lim}_LOADED_CLASSES: ${std.text.join(sample, ", ")}")?
+    }
+    if !vm.boundary.trace.handled_calls.is_empty() {
+        write_line("DYNAMIC_HANDLED_BOUNDARY_CALLS (${vm.boundary.trace.handled_calls.len()} unique):")?
+        for bk in vm.boundary.trace.handled_calls.keys_view() {
+            let cnt = vm.boundary.trace.handled_calls.lookup(bk) ?? 0u64
+            write_line("  [$cnt] $bk")?
+        }
+    }
+    if !vm.boundary.trace.first_unhandled.is_empty() {
+        write_line("FIRST_UNHANDLED_BOUNDARY: ${vm.boundary.trace.first_unhandled} (caller=${vm.boundary.trace.first_unhandled_caller})")?
+    }
+    if !vm.call_stack.is_empty() {
+        write_line("CALL_STACK: ${std.text.join(vm.call_stack, " -> ")}")?
+    }
+    if !vm.heap.log_lines.is_empty() {
+        write_line("SLF4J_LOGS (${vm.heap.log_lines.len()}):")?
+        for ll in vm.heap.log_lines.view_of() {
+            write_line("  $ll")?
+        }
+    }
+    0u8
+}
+
+/// @derived org/lwjgl/{system.MemoryUtil,glfw.GLFW,opengl.GL,openal.ALC10} + sun/misc/Unsafe self-check CLI subcommand
+priv fn cmd_verify_boundary() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = JvmHeap.new()
+    let nb = NativeBoundary.new()
+    let p1 = nb.mem.alloc(64u64, true)
+    let _ok1 = nb.mem.put_i32_le(p1, 0x1234_5678i32)
+    let got_i32 = nb.mem.get_i32_le(p1)
+    let _ok2 = nb.mem.put_i64_le(p1 + 8u64, 0x0123_4567_89ab_cdefi64)
+    let got_i64 = nb.mem.get_i64_le(p1 + 8u64)
+    let p2 = nb.mem.realloc(p1, 128u64)
+    let after_realloc = nb.mem.get_i32_le(p2)
+    let freed = nb.mem.free(p2)
+
+    let glfw_ok = nb.glfw.init()
+    let win = nb.glfw.create_window(1280i32, 720i32, "Minecraft")
+    nb.glfw.make_context_current(win)
+    let tex = nb.gl.alloc_id()
+    let ver = GlState.get_string(0x1f02i32)
+    nb.glfw.destroy_window(win)
+    nb.glfw.terminate()
+
+    let _unused = h.alloc_string("ok")
+    write_line("BOUNDARY_VERIFY mem_i32=$got_i32 mem_i64=$got_i64 realloc_i32=$after_realloc freed=$freed glfw_init=$glfw_ok win=$win gl_tex=$tex gl_ver=\"$ver\" peak_bytes=${nb.mem.peak_bytes} active_bytes=${nb.mem.active_bytes}")?
+    if got_i32 == 0x1234_5678i32 && after_realloc == 0x1234_5678i32 && freed && glfw_ok && win > 0u64 && tex == 1i32 {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+/// @derived POSIX CLI entrypoint dispatcher for `blood-client-runtime`
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.is_empty() {
+                write_line("blood-client-runtime: pure-Blood real Minecraft client.jar + modpack bytecode runtime")?
+                write_line("commands: census --client-dir <DIR> [--pack <DIR>] | probe --client-dir <DIR> [--pack <DIR>] [--jmods <DIR>] [--max-steps N] [-- <mc-args...>] | verify-boundary")?
+                return 0u8
+            }
+            let cmd = args[0u64]
+            if cmd == "census" {
+                cmd_census(args.view_of())?
+            } else if cmd == "probe" {
+                cmd_probe(args.view_of())?
+            } else if cmd == "verify-boundary" {
+                cmd_verify_boundary()?
+            } else {
+                write_line("unknown command: $cmd")?
+                1u8
+            }
+        } catch {
+            std.sys.IoError { .. } => 2u8
+        }
+    }
+}

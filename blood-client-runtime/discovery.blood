@@ -1,0 +1,293 @@
+/// Version-agnostic Minecraft client, library, modpack, and OpenJDK JMOD discovery.
+///
+/// Discovers `client.jar` (or any explicit target JAR), `libraries/**/*.jar`, optional
+/// `mods/*.jar` (from a launcher/modpack instance via `--pack`), and JDK `jmods/*.jmod`
+/// dynamically from the filesystem with ZERO hardcoded Minecraft version constants.
+namespace client_runtime
+
+pub struct DiscoveredJar {
+    pub path: str
+    pub category: str
+    pub is_native_classifier: bool
+}
+
+pub struct ClientInstall {
+    pub client_jar: str
+    pub main_class: str
+    pub libraries: Vec<DiscoveredJar>
+    pub native_classifier_jars: Vec<str>
+    pub mod_jars: Vec<DiscoveredJar>
+    pub jmod_files: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum JarRole {
+    Client
+    Library
+    Mod
+}
+
+pub struct DiscoveryRequest {
+    pub client_dir: str
+    pub explicit_jar: str
+    pub pack_dir: str
+    pub jmods_dir: str
+    pub explicit_main: str
+}
+
+/// @derived Mojang launcher Maven library coordinates + JAR artifact classifier
+pub fn classify_jar_path(path: str, role: JarRole) -> str {
+    match role {
+        .Client => return "client.jar"
+        .Mod => return "mods"
+        .Library => {}
+    }
+    let norm = path.replace("\\", "/")
+    if norm.contains("/org/lwjgl/") || norm.contains("/lwjgl-") {
+        "LWJGL3"
+    } else if norm.contains("/org/joml/") || norm.contains("/joml-") {
+        "JOML"
+    } else if norm.contains("/com/google/guava/") || norm.contains("/guava-") || norm.contains("/failureaccess-") {
+        "Guava"
+    } else if norm.contains("/datafixerupper") {
+        "DataFixerUpper"
+    } else if norm.contains("/brigadier") {
+        "Brigadier"
+    } else if norm.contains("/fastutil") {
+        "FastUtil"
+    } else if norm.contains("/io/netty/") || norm.contains("/netty-") {
+        "Netty"
+    } else if norm.contains("/gson") {
+        "Gson"
+    } else if norm.contains("/com/mojang/") {
+        "MojangLibs"
+    } else if norm.contains("/jopt-simple") {
+        "JOpt-Simple"
+    } else if norm.contains("/icu4j") {
+        "ICU4J"
+    } else if norm.contains("/oshi-") || norm.contains("/jna-") {
+        "OSHI/JNA"
+    } else if norm.contains("/log4j") || norm.contains("/slf4j") {
+        "Log4j/SLF4J"
+    } else if norm.contains("/commons-") || norm.contains("/org/apache/commons/") {
+        "ApacheCommons"
+    } else if norm.contains("/httpclient") || norm.contains("/httpcore") {
+        "HttpComponents"
+    } else if norm.contains("/jorbis") {
+        "JOrbis"
+    } else {
+        "OtherLibs"
+    }
+}
+
+/// @derived Mojang launcher native library classifier filter (`*-natives-*.jar`)
+pub fn is_natives_jar_name(path: str) -> bool {
+    let norm = path.replace("\\", "/")
+    norm.contains("-natives-") && norm.ends_with(".jar")
+}
+
+/// @derived OpenJDK java/nio/file/Files recursive directory JAR collector
+priv fn collect_jars_recursive(
+    dir: str,
+    depth: u32,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 12u32 {
+        return
+    }
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    let is_dirs: Vec<bool> = []
+    for e in entries.view_of() {
+        names.push(e.name.clone())
+        is_dirs.push(e.kind is .Dir)
+    }
+    // Sort names deterministically for reproducible classpath ordering.
+    let n = names.len()
+    let idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        idx.push(i)
+    }
+    idx.sort_by { a, b =>
+        let na = names.view_of()[a]
+        let nb = names.view_of()[b]
+        if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+    }
+    for k in idx.view_of() {
+        let name = names.view_of()[k]
+        let child = std.path.join(dir, name)
+        if is_dirs.view_of()[k] {
+            collect_jars_recursive(child, depth + 1u32, mut out)?
+        } else if name.ends_with(".jar") {
+            out.push(move child)
+        }
+    }
+}
+
+/// @derived OpenJDK JMOD directory discovery (`java.base.jmod` first, then sorted sibling `.jmod`s)
+pub fn discover_jmods(jmods_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if jmods_dir.is_empty() || !std.sys.Fs.exists(jmods_dir)? {
+        return out
+    }
+    let entries = std.sys.Fs.list(jmods_dir)?
+    let others: Vec<str> = []
+    for e in entries.view_of() {
+        if e.name.ends_with(".jmod") {
+            let full = std.path.join(jmods_dir, e.name)
+            if e.name == "java.base.jmod" {
+                out.push(move full)
+            } else {
+                others.push(move full)
+            }
+        }
+    }
+    others.sort()
+    for p in others.view_of() {
+        out.push(p.clone())
+    }
+    out
+}
+
+/// @derived JAR File Specification `META-INF/MANIFEST.MF` `Main-Class:` reader
+pub fn detect_manifest_main_class(jar_path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(jar_path) catch { std.sys.IoError { .. } => return "" }
+    let arch = JarArchive.open(raw.view_of(), jar_zip_options()) catch {
+        zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+        | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+        | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+        | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+        | zip.Error.Missing => return ""
+    }
+    let mf_bytes = arch.bytes("META-INF/MANIFEST.MF", jar_zip_options()) catch {
+        zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+        | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+        | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+        | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+        | zip.Error.Missing => return ""
+    }
+    let text = std.text.from_utf8_slice(mf_bytes.view_of()) catch { std.Malformed { .. } => return "" }
+    for line in text.lines().view_of() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Main-Class:") {
+            let val = trimmed[11u64..trimmed.len()].trim()
+            if !val.is_empty() {
+                return val.replace(".", "/")
+            }
+        }
+    }
+    ""
+}
+
+/// @derived Mojang client directory layout (`client.jar`, `libraries/`, optional `mods/`)
+priv fn pick_client_jar_in_dir(client_dir: str) -> str needs { std.sys.Fs } {
+    let direct = std.path.join(client_dir, "client.jar")
+    let exists_direct = std.sys.Fs.exists(direct) catch { std.sys.IoError { .. } => false }
+    if exists_direct {
+        return direct
+    }
+    let entries = std.sys.Fs.list(client_dir) catch { std.sys.IoError { .. } => return "" }
+    let fallback: str = ""
+    for e in entries.view_of() {
+        if !(e.kind is .Dir) && e.name.ends_with(".jar") {
+            if e.name.ends_with("-client.jar") || e.name.contains("client") {
+                return std.path.join(client_dir, e.name)
+            }
+            if !e.name.contains("server") && !e.name.contains("named") && fallback.is_empty() {
+                fallback = std.path.join(client_dir, e.name)
+            }
+        }
+    }
+    fallback
+}
+
+/// @derived Mojang launcher + CurseForge/Prism modpack version-agnostic install discovery
+pub fn discover_client_install(req: DiscoveryRequest) -> ClientInstall needs { std.sys.Fs } fails { std.sys.IoError } {
+    let client_dir = req.client_dir
+    let explicit_jar = req.explicit_jar
+    let pack_dir = req.pack_dir
+    let jmods_dir = req.jmods_dir
+    let explicit_main = req.explicit_main
+    let client_jar = if !explicit_jar.is_empty() {
+        explicit_jar.clone()
+    } else if !client_dir.is_empty() {
+        pick_client_jar_in_dir(client_dir)
+    } else {
+        ""
+    }
+
+    let libraries: Vec<DiscoveredJar> = []
+    let native_classifier_jars: Vec<str> = []
+    if !client_dir.is_empty() {
+        let lib_dir = std.path.join(client_dir, "libraries")
+        if std.sys.Fs.exists(lib_dir)? {
+            let lib_paths: Vec<str> = []
+            collect_jars_recursive(lib_dir, 0u32, mut lib_paths)?
+            for lp in lib_paths.view_of() {
+                if is_natives_jar_name(lp) {
+                    native_classifier_jars.push(lp.clone())
+                } else {
+                    let cat = classify_jar_path(lp, .Library)
+                    libraries.push(DiscoveredJar {
+                        path: lp.clone(),
+                        category: move cat,
+                        is_native_classifier: false,
+                    })
+                }
+            }
+        }
+    }
+
+    let mod_jars: Vec<DiscoveredJar> = []
+    let mods_roots: Vec<str> = []
+    if !pack_dir.is_empty() {
+        let p_mods = std.path.join(pack_dir, "mods")
+        if std.sys.Fs.exists(p_mods)? {
+            mods_roots.push(move p_mods)
+        } else if std.sys.Fs.exists(pack_dir)? {
+            mods_roots.push(pack_dir.clone())
+        }
+    }
+    if !client_dir.is_empty() {
+        let c_mods = std.path.join(client_dir, "mods")
+        if std.sys.Fs.exists(c_mods)? {
+            mods_roots.push(move c_mods)
+        }
+    }
+    for mroot in mods_roots.view_of() {
+        let mpaths: Vec<str> = []
+        collect_jars_recursive(mroot, 0u32, mut mpaths)?
+        for mp in mpaths.view_of() {
+            mod_jars.push(DiscoveredJar {
+                path: mp.clone(),
+                category: "mods",
+                is_native_classifier: false,
+            })
+        }
+    }
+
+    let jmod_files = discover_jmods(jmods_dir)?
+
+    // Resolve Main-Class dynamically from manifest (or explicit override); fall back to standard Mojang client main class.
+    let main_class = if !explicit_main.is_empty() {
+        explicit_main.replace(".", "/")
+    } else if !client_jar.is_empty() {
+        let mf = detect_manifest_main_class(client_jar)
+        if mf == "net/minecraft/client/Main" || mf.is_empty() {
+            "net/minecraft/client/main/Main"
+        } else {
+            mf
+        }
+    } else {
+        "net/minecraft/client/main/Main"
+    }
+
+    ClientInstall {
+        client_jar: move client_jar,
+        main_class: move main_class,
+        libraries: move libraries,
+        native_classifier_jars: move native_classifier_jars,
+        mod_jars: move mod_jars,
+        jmod_files: move jmod_files,
+    }
+}

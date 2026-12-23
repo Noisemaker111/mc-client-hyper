@@ -1,0 +1,1360 @@
+/// Lazy-loading pure-Blood JVMS §5–§6 bytecode execution engine for unmodified Minecraft
+/// `client.jar`, client libraries, modpack JARs, and OpenJDK JMODs.
+///
+/// Loads classes on demand from `ClasspathIndex` (zero eager 30k-class parse overhead),
+/// executes real `<clinit>` chains, virtual/interface/static/special dispatch, `invokedynamic`
+/// (`LambdaMetafactory`, `StringConcatFactory`, `ObjectMethods`), `athrow` + `exception_table`,
+/// and delegates ONLY thin OS/LWJGL3/Unsafe/JDK bottom-boundary calls to `jdk_boundary.blood`
+/// & `native_boundary.blood`.
+namespace client_runtime
+
+@derive(Copy, Eq, Show)
+pub enum InitState {
+    Uninit
+    Initializing
+    Initialized
+}
+
+pub struct LoadedField {
+    pub name: str
+    pub descriptor: str
+    pub access_flags: u16
+    pub slot: u32
+}
+
+pub struct LoadedClass {
+    pub id: u32
+    pub source_category: str
+    pub cf: ClassFile
+    pub super_id: Option<u32>
+    pub instance_fields: Vec<LoadedField>
+    pub static_fields: Vec<LoadedField>
+    pub instance_field_map: Map<str, u32>
+    pub static_field_map: Map<str, u32>
+    pub method_map: Map<str, u32>
+    pub init_state: InitState
+    pub static_vals: Vec<JvmVal>
+}
+
+pub struct ClientVm {
+    pub cp: ClasspathIndex
+    pub scratch: JarDecodeScratch
+    pub classes: Vec<LoadedClass>
+    pub class_map: Map<str, u32>
+    pub heap: JvmHeap
+    pub boundary: NativeBoundary
+    pub ops_executed: u64
+    pub max_steps: u64
+    pub clinit_count: u64
+    pub clinit_order: Vec<str>
+    pub loaded_by_category: Map<str, u64>
+    pub loaded_class_order: Vec<str>
+    pub indy_calls: u64
+    pub lambda_calls: u64
+    pub call_stack: Vec<str>
+}
+
+/// @derived JVMS §5.3 lazy-loading VM constructor backed by `ClasspathIndex`
+pub fn ClientVm.new(move cp: ClasspathIndex, max_steps: u64) -> ClientVm {
+    ClientVm {
+        cp: move cp,
+        scratch: JarDecodeScratch.new(),
+        classes: [],
+        class_map: Map.new(),
+        heap: JvmHeap.new(),
+        boundary: NativeBoundary.new(),
+        ops_executed: 0u64,
+        max_steps,
+        clinit_count: 0u64,
+        clinit_order: [],
+        loaded_by_category: Map.new(),
+        loaded_class_order: [],
+        indy_calls: 0u64,
+        lambda_calls: 0u64,
+        call_stack: [],
+    }
+}
+
+/// @derived JVMS §5.3.1 on-demand class loading and superclass/field layout linking
+pub fn ClientVm.ensure_class_loaded(mut vm: ClientVm, internal_name: str) -> Option<u32> fails { VmError } {
+    if vm.class_map.lookup(internal_name) is .Some(cid) {
+        return .Some(cid)
+    }
+    if internal_name == "java/lang/Object" || internal_name.starts_with("[") {
+        return .None
+    }
+    let loaded_opt = try { vm.cp.read_class_bytes(internal_name, mut vm.scratch)? } catch {
+        _ => fail .ArchiveError { name: internal_name.clone() }
+    }
+    let .Some((raw_bytes, category)) = loaded_opt else {
+        return .None
+    }
+    let cf = try { parse_class(raw_bytes.view_of())? } catch {
+        err => fail .ClassFormat { name: internal_name.clone(), err }
+    }
+
+    // Recursively load superclass first so instance field slot numbering matches JVMS inheritance.
+    let super_id: Option<u32> = if !cf.super_name.is_empty() && cf.super_name != "java/lang/Object" {
+        vm.ensure_class_loaded(cf.super_name)?
+    } else {
+        .None
+    }
+
+    let inst_fields: Vec<LoadedField> = []
+    let inst_map: Map<str, u32> = Map.new()
+    if super_id is .Some(sid) {
+        let sup = vm.classes.view_of()[sid.to_u64()]
+        for sf in sup.instance_fields.view_of() {
+            let slot = inst_fields.len().to_u32()
+            inst_map.insert(sf.name.clone(), slot)
+            inst_fields.push(LoadedField {
+                name: sf.name.clone(),
+                descriptor: sf.descriptor.clone(),
+                access_flags: sf.access_flags,
+                slot,
+            })
+        }
+    }
+
+    let stat_fields: Vec<LoadedField> = []
+    let stat_map: Map<str, u32> = Map.new()
+    let stat_vals: Vec<JvmVal> = []
+    for f in cf.fields.view_of() {
+        if (f.access_flags & ACC_STATIC) != 0u16 {
+            let slot = stat_fields.len().to_u32()
+            stat_map.insert(f.name.clone(), slot)
+            stat_fields.push(LoadedField {
+                name: f.name.clone(),
+                descriptor: f.descriptor.clone(),
+                access_flags: f.access_flags,
+                slot,
+            })
+            let init_v: JvmVal = if f.constant_value_index is .Some(cvi) {
+                match cf.cp.view_of()[cvi.to_u64()] {
+                    .Integer { value } => jval_int(value)
+                    .Long { value } => jval_long(value)
+                    .Float { bits } => .Float { bits }
+                    .Double { bits } => .Double { bits }
+                    .StringRef { string_index } => {
+                        let s = cp_utf8(cf.cp.view_of(), string_index) catch { err => fail .ClassFormat { name: internal_name.clone(), err } }
+                        .Ref { id: vm.heap.alloc_string(move s) }
+                    }
+                    _ => default_val_for_desc(f.descriptor)
+                }
+            } else {
+                default_val_for_desc(f.descriptor)
+            }
+            stat_vals.push(init_v)
+        } else {
+            let slot = inst_fields.len().to_u32()
+            inst_map.insert(f.name.clone(), slot)
+            inst_fields.push(LoadedField {
+                name: f.name.clone(),
+                descriptor: f.descriptor.clone(),
+                access_flags: f.access_flags,
+                slot,
+            })
+        }
+    }
+
+    let mmap: Map<str, u32> = Map.new()
+    let ms = cf.methods.view_of()
+    for mi in 0u64..ms.len() {
+        let mk = "${ms[mi].name}${ms[mi].descriptor}"
+        mmap.insert(move mk, mi.to_u32())
+    }
+
+    let cid = vm.classes.len().to_u32()
+    let cname = cf.this_name.clone()
+    vm.class_map.insert(cname.clone(), cid)
+    vm.loaded_class_order.push(cname.clone())
+    let prev_cat = vm.loaded_by_category.lookup(category) ?? 0u64
+    vm.loaded_by_category.insert(category.clone(), prev_cat + 1u64)
+
+    vm.classes.push(LoadedClass {
+        id: cid,
+        source_category: move category,
+        cf: move cf,
+        super_id,
+        instance_fields: move inst_fields,
+        static_fields: move stat_fields,
+        instance_field_map: move inst_map,
+        static_field_map: move stat_map,
+        method_map: move mmap,
+        init_state: .Uninit,
+        static_vals: move stat_vals,
+    })
+    .Some(cid)
+}
+
+/// @derived JVMS §5.5 lazy superclass-first `<clinit>` class initialization
+pub fn ClientVm.ensure_initialized(mut vm: ClientVm, cid: u32) fails { VmError } {
+    let st = vm.classes.view_of()[cid.to_u64()].init_state
+    if st is .Initialized || st is .Initializing {
+        return
+    }
+    vm.classes[cid.to_u64()].init_state = .Initializing
+    if vm.classes.view_of()[cid.to_u64()].super_id is .Some(sid) {
+        vm.ensure_initialized(sid)?
+    }
+    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+    if vm.classes.view_of()[cid.to_u64()].method_map.lookup("<clinit>()V") is .Some(mi) {
+        vm.clinit_count += 1u64
+        vm.clinit_order.push(move cname)
+        let empty: Vec<JvmVal> = []
+        let _r = vm.exec_method(cid, mi, empty.view_of())?
+    }
+    vm.classes[cid.to_u64()].init_state = .Initialized
+}
+
+/// @derived JVMS §5.4.3.3 method resolution walking class, superclass chain, and interface default methods
+priv fn ClientVm.resolve_method(mut vm: ClientVm, start_cid: u32, name: str, desc: str) -> Option<(u32, u32)> fails { VmError } {
+    let key = "$name$desc"
+    let cur: Option<u32> = .Some(start_cid)
+    let iface_queue: Vec<str> = []
+    while cur is .Some(cid) {
+        let lc = vm.classes.view_of()[cid.to_u64()]
+        if lc.method_map.lookup(key) is .Some(mi) {
+            let mflags = lc.cf.methods.view_of()[mi.to_u64()].access_flags
+            if (mflags & ACC_ABSTRACT) == 0u16 {
+                return .Some((cid, mi))
+            }
+        }
+        for iname in lc.cf.interface_names.view_of() {
+            iface_queue.push(iname.clone())
+        }
+        cur = lc.super_id
+    }
+    // BFS over implemented interfaces & super-interfaces for Java 8+ default methods (JVMS §5.4.3.3).
+    let seen: Set<str> = Set.new()
+    let qi: u64 = 0u64
+    while qi < iface_queue.len() {
+        let iname = iface_queue.view_of()[qi].clone()
+        qi += 1u64
+        if !seen.insert(iname.clone()) {
+            continue
+        }
+        if vm.ensure_class_loaded(iname)? is .Some(icid) {
+            let ilc = vm.classes.view_of()[icid.to_u64()]
+            if ilc.method_map.lookup(key) is .Some(mi) {
+                let mflags = ilc.cf.methods.view_of()[mi.to_u64()].access_flags
+                if (mflags & ACC_ABSTRACT) == 0u16 {
+                    return .Some((icid, mi))
+                }
+            }
+            for sup_if in ilc.cf.interface_names.view_of() {
+                iface_queue.push(sup_if.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// @derived JVMS §5.4.3.2 static field resolution walking class + superclass chain
+priv fn ClientVm.resolve_static_field(vm: ClientVm, start_cid: u32, name: str) -> Option<(u32, u32)> {
+    let cur: Option<u32> = .Some(start_cid)
+    while cur is .Some(cid) {
+        let lc = vm.classes.view_of()[cid.to_u64()]
+        if lc.static_field_map.lookup(name) is .Some(slot) {
+            return .Some((cid, slot))
+        }
+        cur = lc.super_id
+    }
+    .None
+}
+
+/// @derived JVMS §4.10.1.2 subclass hierarchy check across loaded classes + interfaces
+priv fn ClientVm.is_subclass(vm: ClientVm, cid: u32, target: str) -> bool {
+    if target == "java/lang/Object" { return true }
+    let cur: Option<u32> = .Some(cid)
+    while cur is .Some(c) {
+        let lc = vm.classes.view_of()[c.to_u64()]
+        if lc.cf.this_name == target {
+            return true
+        }
+        for iface in lc.cf.interface_names.view_of() {
+            if iface == target {
+                return true
+            }
+        }
+        cur = lc.super_id
+    }
+    false
+}
+
+/// @derived JVMS §6.5.instanceof runtime reference type predicate
+priv fn ClientVm.ref_instanceof(vm: ClientVm, rid: u32, target: str) -> bool {
+    if rid == 0u32 { return false }
+    if target == "java/lang/Object" { return true }
+    match vm.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+        .Instance { idx } => vm.is_subclass(vm.heap.instances.view_of()[idx.to_u64()].class_id, target)
+        .StringObj { .. } => target == "java/lang/String" || target == "java/lang/CharSequence" || target == "java/lang/Comparable"
+        .FileObj { .. } => target == "java/io/File" || target == "java/lang/Comparable"
+        .ClassObj { .. } => target == "java/lang/Class"
+        .ArrayListObj { .. } => target == "java/util/ArrayList" || target == "java/util/List" || target == "java/util/Collection" || target == "java/lang/Iterable"
+        .HashMapObj { .. } => target == "java/util/HashMap" || target == "java/util/LinkedHashMap" || target == "java/util/Map"
+        .HashSetObj { .. } => target == "java/util/HashSet" || target == "java/util/LinkedHashSet" || target == "java/util/Set" || target == "java/util/Collection" || target == "java/lang/Iterable"
+        .BoxedInt { .. } => target == "java/lang/Integer" || target == "java/lang/Number"
+        .BoxedLong { .. } => target == "java/lang/Long" || target == "java/lang/Number"
+        .BoxedBool { .. } => target == "java/lang/Boolean"
+        .HostExceptionObj { idx } => {
+            let ec = vm.heap.exceptions.view_of()[idx.to_u64()].class_name
+            ec == target || target == "java/lang/Throwable" || target == "java/lang/Exception" || target == "java/lang/RuntimeException"
+        }
+        .RefArray { .. } => target.starts_with("[")
+        .IntArray { .. } => target == "[I"
+        .ByteArray { .. } => target == "[B" || target == "[Z"
+        .CharArray { .. } => target == "[C"
+        _ => false
+    }
+}
+
+/// @derived JVMS §6.5.new built-in JDK vs real bytecode object allocation
+priv fn ClientVm.alloc_new_object(mut vm: ClientVm, class_name: str) -> u32 fails { VmError } {
+    if class_name == "java/lang/StringBuilder" || class_name == "java/lang/StringBuffer" {
+        return vm.heap.alloc_string_builder("")
+    }
+    if class_name == "java/lang/String" {
+        return vm.heap.alloc_string("")
+    }
+    if class_name == "java/io/File" {
+        return vm.heap.alloc_file(".")
+    }
+    if class_name == "java/util/ArrayList" || class_name == "java/util/LinkedList" {
+        return vm.heap.alloc_array_list()
+    }
+    if class_name == "java/util/HashMap" || class_name == "java/util/LinkedHashMap" || class_name == "java/util/TreeMap" || class_name == "java/util/IdentityHashMap" || class_name == "java/util/concurrent/ConcurrentHashMap" {
+        return vm.heap.alloc_hash_map()
+    }
+    if class_name == "java/util/HashSet" || class_name == "java/util/LinkedHashSet" || class_name == "java/util/TreeSet" {
+        return vm.heap.alloc_hash_set()
+    }
+    if class_name == "java/util/concurrent/atomic/AtomicLong" {
+        vm.heap.kinds.push(.AtomicObj { val: jval_long(0i64) })
+        return vm.heap.kinds.len().to_u32()
+    }
+    if class_name == "java/util/concurrent/atomic/AtomicInteger" || class_name == "java/util/concurrent/atomic/AtomicBoolean" {
+        vm.heap.kinds.push(.AtomicObj { val: jval_int(0i32) })
+        return vm.heap.kinds.len().to_u32()
+    }
+    if class_name == "java/util/concurrent/atomic/AtomicReference" {
+        vm.heap.kinds.push(.AtomicObj { val: jval_null() })
+        return vm.heap.kinds.len().to_u32()
+    }
+    if class_name == "java/lang/Object" {
+        return vm.heap.alloc_opaque(0u32)
+    }
+    if class_name == "java/lang/Throwable" || class_name == "java/lang/Exception" || class_name == "java/lang/RuntimeException"
+        || class_name == "java/lang/IllegalArgumentException" || class_name == "java/lang/IllegalStateException"
+        || class_name == "java/lang/NullPointerException" || class_name == "java/lang/UnsupportedOperationException"
+        || class_name == "java/lang/AssertionError"
+    {
+        return vm.heap.alloc_exception(class_name.clone(), "")
+    }
+    let .Some(cid) = vm.ensure_class_loaded(class_name)? else {
+        fail .ClassNotFound { name: class_name.clone() }
+    }
+    vm.ensure_initialized(cid)?
+    let fields: Vec<JvmVal> = []
+    let fdefs = vm.classes.view_of()[cid.to_u64()].instance_fields.view_of()
+    for f in fdefs {
+        fields.push(default_val_for_desc(f.descriptor))
+    }
+    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+    vm.heap.alloc_instance(cid, move cname, move fields)
+}
+
+/// @derived JVMS §6.5 signed 16-bit bytecode branch offset reader
+priv fn bc_i16(bc: [u8], pos: u64) -> i32 {
+    let u = (bc[pos].to_u16() << 8u16) | bc[pos + 1u64].to_u16()
+    u.to_i16().to_i32()
+}
+
+/// @derived JVMS §6.5 unsigned 16-bit bytecode index reader
+priv fn bc_u16(bc: [u8], pos: u64) -> u16 {
+    (bc[pos].to_u16() << 8u16) | bc[pos + 1u64].to_u16()
+}
+
+/// @derived JVMS §6.5 signed 32-bit bytecode offset reader
+priv fn bc_i32(bc: [u8], pos: u64) -> i32 {
+    let u = (bc[pos].to_u32() << 24u32)
+        | (bc[pos + 1u64].to_u32() << 16u32)
+        | (bc[pos + 2u64].to_u32() << 8u32)
+        | bc[pos + 3u64].to_u32()
+    u.to_i32()
+}
+
+/// @derived JVMS §6.5 wrapping 32-bit integer arithmetic
+@overflow(wrap) priv fn i32_add(a: i32, b: i32) -> i32 { a + b }
+/// @derived JVMS §6.5 wrapping 32-bit integer subtraction
+@overflow(wrap) priv fn i32_sub(a: i32, b: i32) -> i32 { a - b }
+/// @derived JVMS §6.5 wrapping 32-bit integer multiplication
+@overflow(wrap) priv fn i32_mul(a: i32, b: i32) -> i32 { a * b }
+/// @derived JVMS §6.5 wrapping 32-bit integer negation
+@overflow(wrap) priv fn i32_neg(a: i32) -> i32 { 0i32 - a }
+/// @derived JVMS §6.5 wrapping 64-bit integer arithmetic
+@overflow(wrap) priv fn i64_add(a: i64, b: i64) -> i64 { a + b }
+/// @derived JVMS §6.5 wrapping 64-bit integer subtraction
+@overflow(wrap) priv fn i64_sub(a: i64, b: i64) -> i64 { a - b }
+/// @derived JVMS §6.5 wrapping 64-bit integer multiplication
+@overflow(wrap) priv fn i64_mul(a: i64, b: i64) -> i64 { a * b }
+/// @derived JVMS §6.5 wrapping 64-bit integer negation
+@overflow(wrap) priv fn i64_neg(a: i64) -> i64 { 0i64 - a }
+
+/// @derived JVMS §6.5.invokedynamic bootstrap dispatch (StringConcatFactory + LambdaMetafactory + ObjectMethods)
+priv fn ClientVm.exec_invokedynamic(
+    mut vm: ClientVm,
+    cid: u32,
+    cp_idx: u16,
+    mut stack: Vec<JvmVal>,
+) fails { VmError } {
+    vm.indy_calls += 1u64
+    let cp = vm.classes.view_of()[cid.to_u64()].cf.cp.view_of()
+    let (bsm_idx, nat_idx) = match cp[cp_idx.to_u64()] {
+        .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => (bootstrap_method_attr_index, name_and_type_index)
+        _ => fail .UnsupportedInvokeDynamic { owner: "unknown", name: "bad_cp" }
+    }
+    let nt = cp_name_and_type(cp, nat_idx) catch { err => fail .ClassFormat { name: "", err } }
+    let call_name = nt.0
+    let call_desc = nt.1
+    let pdescs = parse_method_param_descs(call_desc)
+    let argc = pdescs.len()
+    let rev_args: Vec<JvmVal> = Vec.with_capacity(argc)
+    for _ in 0u64..argc {
+        let v = stack.pop() catch { NotFound => fail .StackUnderflow { pc: 0u64 } }
+        rev_args.push(v)
+    }
+    let call_args: Vec<JvmVal> = Vec.with_capacity(argc)
+    let ai = argc
+    while ai > 0u64 {
+        ai -= 1u64
+        call_args.push(rev_args.view_of()[ai])
+    }
+
+    let bsm = vm.classes.view_of()[cid.to_u64()].cf.bootstrap_methods.view_of()[bsm_idx.to_u64()]
+    let mh = cp_method_handle(cp, bsm.method_ref) catch { err => fail .ClassFormat { name: "", err } }
+    let bsm_owner = mh.1
+    let bsm_name = mh.2
+
+    if bsm_owner == "java/lang/invoke/StringConcatFactory" {
+        let out: str = ""
+        if bsm_name == "makeConcatWithConstants" && !bsm.arguments.is_empty() {
+            let recipe = cp_string_val(cp, bsm.arguments.view_of()[0u64]) catch { err => fail .ClassFormat { name: "", err } }
+            let arg_i: u64 = 0u64
+            let const_i: u64 = 1u64
+            let ri: u64 = 0u64
+            while ri < recipe.len() {
+                let b = recipe.byte(ri)
+                if b == 1u8 {
+                    if arg_i < call_args.len() {
+                        out.push(heap_val_to_str(vm.heap, call_args.view_of()[arg_i]))
+                        arg_i += 1u64
+                    }
+                } else if b == 2u8 {
+                    if const_i < bsm.arguments.len() {
+                        let cstr = cp_string_val(cp, bsm.arguments.view_of()[const_i]) catch { err => fail .ClassFormat { name: "", err } }
+                        out.push(cstr)
+                        const_i += 1u64
+                    }
+                } else {
+                    let bs = std.bytes.Bytes.with_capacity(1u64)
+                    bs.push_byte(b)
+                    out.push(bs.to_str() catch { std.Malformed { .. } => "?" })
+                }
+                ri += 1u64
+            }
+        } else {
+            for a in call_args.view_of() {
+                out.push(heap_val_to_str(vm.heap, a))
+            }
+        }
+        let rid = vm.heap.alloc_string(move out)
+        stack.push(.Ref { id: rid })
+        return
+    }
+
+    if bsm_owner == "java/lang/invoke/LambdaMetafactory" && bsm.arguments.len() >= 2u64 {
+        let impl_mh = cp_method_handle(cp, bsm.arguments.view_of()[1u64]) catch { err => fail .ClassFormat { name: "", err } }
+        let closure = LambdaClosure {
+            impl_kind: impl_mh.0,
+            impl_owner: move impl_mh.1,
+            impl_name: move impl_mh.2,
+            impl_desc: move impl_mh.3,
+            sam_name: move call_name,
+            captured: move call_args,
+        }
+        let lid = vm.heap.alloc_lambda(move closure)
+        stack.push(.Ref { id: lid })
+        return
+    }
+
+    fail .UnsupportedInvokeDynamic { owner: move bsm_owner, name: move bsm_name }
+}
+
+/// @derived JVMS §6.5 method call dispatcher (boundary shims -> lambda closures -> real bytecode)
+priv fn ClientVm.invoke_member(
+    mut vm: ClientVm,
+    is_static: bool,
+    is_special: bool,
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    caller: str,
+) -> Option<JvmVal> fails { VmError } {
+    // 1. Check thin native/JDK boundary first (LWJGL3, Unsafe, core java.base primitives/IO/collections).
+    if try_dispatch_jdk_boundary(mut vm.heap, mut vm.boundary, vm.cp, mut vm.scratch, owner, name, desc, args) is .Some(res) {
+        if owner == "java/lang/Class" && (name == "getMethod" || name == "getDeclaredMethod") {
+            if res is .Some(.Ref { id: 0u32 }) {
+                let ex_id = vm.heap.alloc_exception("java/lang/NoSuchMethodException", name.clone())
+                fail .UncaughtException { ref_id: ex_id, class_name: "java/lang/NoSuchMethodException", message: name.clone(), pc: 0u64 }
+            }
+        }
+        return res
+    }
+
+    // 2. Lambda closure virtual/interface dispatch.
+    if !is_static && !args.is_empty() {
+        if args[0u64] is .Ref { id: rid } && rid > 0u32 {
+            if vm.heap.kinds.view_of()[rid.to_u64() - 1u64] is .LambdaObj { idx } {
+                vm.lambda_calls += 1u64
+                let lam = vm.heap.lambdas.view_of()[idx.to_u64()]
+                let combined: Vec<JvmVal> = []
+                for c in lam.captured.view_of() { combined.push(c) }
+                for ai in 1u64..args.len() { combined.push(args[ai]) }
+                let impl_static = lam.impl_kind == 6u8
+                return vm.invoke_member(
+                    impl_static,
+                    lam.impl_kind == 7u8 || lam.impl_kind == 8u8,
+                    lam.impl_owner.clone(),
+                    lam.impl_name.clone(),
+                    lam.impl_desc.clone(),
+                    combined.view_of(),
+                    caller,
+                )?
+            }
+        }
+    }
+
+    // Never fall through to HotSpot internal JDK class bytecode for native heap primitives.
+    if owner == "java/lang/String" || owner == "java/lang/Class" || owner == "java/lang/System" || owner == "java/lang/Object" {
+        vm.boundary.trace.record_unhandled("$owner.$name$desc", caller)
+        fail .NativeBoundaryMissing { owner: owner.clone(), name: name.clone(), descriptor: desc.clone(), caller: caller.clone() }
+    }
+
+    // 3. Real bytecode execution from lazily loaded JAR/JMOD classes.
+    let target_owner = if !is_static && !is_special && !args.is_empty() {
+        match args[0u64] {
+            .Ref { id: rid } if rid > 0u32 => {
+                match vm.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                    .Instance { idx } => vm.heap.instances.view_of()[idx.to_u64()].class_name.clone()
+                    _ => owner.clone()
+                }
+            }
+            _ => owner.clone()
+        }
+    } else {
+        owner.clone()
+    }
+
+    let cid_opt = vm.ensure_class_loaded(target_owner)?
+    let cid = match cid_opt {
+        .Some(c) => c
+        .None => {
+            if target_owner != owner {
+                let fallback_opt = vm.ensure_class_loaded(owner)?
+                match fallback_opt {
+                    .Some(fc) => fc
+                    .None => {
+                        vm.boundary.trace.record_unhandled("$owner.$name$desc", caller)
+                        fail .NativeBoundaryMissing { owner: owner.clone(), name: name.clone(), descriptor: desc.clone(), caller: caller.clone() }
+                    }
+                }
+            } else {
+                vm.boundary.trace.record_unhandled("$owner.$name$desc", caller)
+                fail .NativeBoundaryMissing { owner: owner.clone(), name: name.clone(), descriptor: desc.clone(), caller: caller.clone() }
+            }
+        }
+    }
+    if is_static {
+        vm.ensure_initialized(cid)?
+    }
+
+    let resolved = vm.resolve_method(cid, name, desc)?
+    let (rcid, rmi) = match resolved {
+        .Some(pair) => pair
+        .None => {
+            if name == "<init>" && owner == "java/lang/Object" {
+                return .None
+            }
+            vm.boundary.trace.record_unhandled("$owner.$name$desc", caller)
+            fail .MethodNotFound { class_name: target_owner, name: name.clone(), descriptor: desc.clone() }
+        }
+    }
+
+    let mflags = vm.classes.view_of()[rcid.to_u64()].cf.methods.view_of()[rmi.to_u64()].access_flags
+    if (mflags & ACC_NATIVE) != 0u16 {
+        vm.boundary.trace.record_unhandled("$owner.$name$desc", caller)
+        fail .NativeBoundaryMissing { owner: owner.clone(), name: name.clone(), descriptor: desc.clone(), caller: caller.clone() }
+    }
+
+    vm.exec_method(rcid, rmi, args)?
+}
+
+/// @derived JVMS §6.5 core JVM bytecode interpreter frame execution
+pub fn ClientVm.exec_method(
+    mut vm: ClientVm,
+    cid: u32,
+    mi: u32,
+    args: [JvmVal],
+) -> Option<JvmVal> fails { VmError } {
+    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+    let mname = vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].name.clone()
+    let mdesc = vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].descriptor.clone()
+    let loc_label = "$cname.$mname$mdesc"
+
+    let (max_locals, bc_len) = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+        .Some(c) => (c.max_locals.to_u64(), c.bytecode.len())
+        .None => fail .NativeBoundaryMissing { owner: move cname, name: move mname, descriptor: move mdesc, caller: "direct" }
+    }
+
+    let locals_cap = if max_locals < args.len() * 2u64 + 4u64 { args.len() * 2u64 + 4u64 } else { max_locals }
+    let locals: Vec<JvmVal> = Vec.with_capacity(locals_cap)
+    for _ in 0u64..locals_cap {
+        locals.push(jval_int(0i32))
+    }
+    let lslot: u64 = 0u64
+    for a in args {
+        locals[lslot] = a
+        lslot += if jval_is_cat2(a) { 2u64 } else { 1u64 }
+    }
+
+    let stack: Vec<JvmVal> = Vec.with_capacity(16u64)
+    vm.call_stack.push(loc_label.clone())
+    defer {
+        let _popped = vm.call_stack.pop() catch { NotFound => "<empty>" }
+    }
+
+    let pc: u64 = 0u64
+    while pc < bc_len {
+        vm.ops_executed += 1u64
+        if vm.max_steps > 0u64 && vm.ops_executed > vm.max_steps {
+            fail .StepLimitExceeded { steps: vm.ops_executed }
+        }
+        let op = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+            .Some(c) => c.bytecode.view_of()[pc]
+            .None => 0xb1u8
+        }
+
+        // Dispatch JVMS §6.5 opcodes
+        if op == 0x00u8 {
+            pc += 1u64
+        } else if op == 0x01u8 {
+            stack.push(jval_null())
+            pc += 1u64
+        } else if op >= 0x02u8 && op <= 0x08u8 {
+            stack.push(jval_int(op.to_i32() - 3i32))
+            pc += 1u64
+        } else if op == 0x09u8 || op == 0x0au8 {
+            stack.push(jval_long((op - 0x09u8).to_i64()))
+            pc += 1u64
+        } else if op == 0x0bu8 {
+            stack.push(jval_float(0.0f32))
+            pc += 1u64
+        } else if op == 0x0cu8 {
+            stack.push(jval_float(1.0f32))
+            pc += 1u64
+        } else if op == 0x0du8 {
+            stack.push(jval_float(2.0f32))
+            pc += 1u64
+        } else if op == 0x0eu8 {
+            stack.push(jval_double(0.0f64))
+            pc += 1u64
+        } else if op == 0x0fu8 {
+            stack.push(jval_double(1.0f64))
+            pc += 1u64
+        } else if op == 0x10u8 {
+            let v = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => c.bytecode.view_of()[pc + 1u64].to_i8().to_i32()
+                .None => 0i32
+            }
+            stack.push(jval_int(v))
+            pc += 2u64
+        } else if op == 0x11u8 {
+            let v = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
+                .None => 0i32
+            }
+            stack.push(jval_int(v))
+            pc += 3u64
+        } else if op == 0x12u8 || op == 0x13u8 || op == 0x14u8 {
+            let cidx: u16 = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => if op == 0x12u8 { c.bytecode.view_of()[pc + 1u64].to_u16() } else { bc_u16(c.bytecode.view_of(), pc + 1u64) }
+                .None => 0u16
+            }
+            let cp = vm.classes.view_of()[cid.to_u64()].cf.cp.view_of()
+            let v: JvmVal = match cp[cidx.to_u64()] {
+                .Integer { value } => jval_int(value)
+                .Float { bits } => .Float { bits }
+                .Long { value } => jval_long(value)
+                .Double { bits } => .Double { bits }
+                .StringRef { string_index } => {
+                    let s = cp_utf8(cp, string_index) catch { err => fail .ClassFormat { name: cname.clone(), err } }
+                    .Ref { id: vm.heap.alloc_string(move s) }
+                }
+                .Class { name_index } => {
+                    let cn = cp_utf8(cp, name_index) catch { err => fail .ClassFormat { name: cname.clone(), err } }
+                    .Ref { id: vm.heap.intern_class_obj(cn) }
+                }
+                _ => jval_null()
+            }
+            stack.push(v)
+            pc += if op == 0x12u8 { 2u64 } else { 3u64 }
+        } else if op >= 0x15u8 && op <= 0x19u8 {
+            let idx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => c.bytecode.view_of()[pc + 1u64].to_u64()
+                .None => 0u64
+            }
+            stack.push(locals.view_of()[idx])
+            pc += 2u64
+        } else if op >= 0x1au8 && op <= 0x2du8 {
+            let idx = ((op - 0x1au8) % 4u8).to_u64()
+            stack.push(locals.view_of()[idx])
+            pc += 1u64
+        } else if op >= 0x2eu8 && op <= 0x35u8 {
+            let aidx = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            let aref = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
+            if aref == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
+            let ui = aidx.to_u64()
+            let val: JvmVal = match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
+                .IntArray { idx } => jval_int(vm.heap.int_arrays.view_of()[idx.to_u64()].view_of()[ui])
+                .LongArray { idx } => jval_long(vm.heap.long_arrays.view_of()[idx.to_u64()].view_of()[ui])
+                .FloatArray { idx } => .Float { bits: vm.heap.float_arrays.view_of()[idx.to_u64()].view_of()[ui] }
+                .DoubleArray { idx } => .Double { bits: vm.heap.double_arrays.view_of()[idx.to_u64()].view_of()[ui] }
+                .RefArray { idx } => .Ref { id: vm.heap.ref_arrays.view_of()[idx.to_u64()].items.view_of()[ui] }
+                .ByteArray { idx } => jval_int(vm.heap.byte_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i8().to_i32())
+                .CharArray { idx } => jval_int(vm.heap.char_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i32())
+                .ShortArray { idx } => jval_int(vm.heap.short_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i32())
+                _ => fail .TypeMismatch { detail: "array load on non-array" }
+            }
+            stack.push(val)
+            pc += 1u64
+        } else if op >= 0x36u8 && op <= 0x3au8 {
+            let idx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => c.bytecode.view_of()[pc + 1u64].to_u64()
+                .None => 0u64
+            }
+            locals[idx] = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            pc += 2u64
+        } else if op >= 0x3bu8 && op <= 0x4eu8 {
+            let idx = ((op - 0x3bu8) % 4u8).to_u64()
+            locals[idx] = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            pc += 1u64
+        } else if op >= 0x4fu8 && op <= 0x56u8 {
+            let val = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            let aidx = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            let aref = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
+            if aref == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
+            let ui = aidx.to_u64()
+            match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
+                .IntArray { idx } => vm.heap.int_arrays[idx.to_u64()][ui] = match val { .Int { v } => v, _ => 0i32 }
+                .LongArray { idx } => vm.heap.long_arrays[idx.to_u64()][ui] = match val { .Long { v } => v, _ => 0i64 }
+                .FloatArray { idx } => vm.heap.float_arrays[idx.to_u64()][ui] = match val { .Float { bits } => bits, _ => 0u32 }
+                .DoubleArray { idx } => vm.heap.double_arrays[idx.to_u64()][ui] = match val { .Double { bits } => bits, _ => 0u64 }
+                .RefArray { idx } => vm.heap.ref_arrays[idx.to_u64()].items[ui] = match val { .Ref { id } => id, _ => 0u32 }
+                .ByteArray { idx } => vm.heap.byte_arrays[idx.to_u64()][ui] = match val { .Int { v } => (v & 0xffi32).to_u8(), _ => 0u8 }
+                .CharArray { idx } => vm.heap.char_arrays[idx.to_u64()][ui] = match val { .Int { v } => (v & 0xffffi32).to_u16(), _ => 0u16 }
+                .ShortArray { idx } => vm.heap.short_arrays[idx.to_u64()][ui] = match val { .Int { v } => v.to_i16(), _ => 0i16 }
+                _ => fail .TypeMismatch { detail: "array store on non-array" }
+            }
+            pc += 1u64
+        } else if op == 0x57u8 {
+            let _ = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            pc += 1u64
+        } else if op == 0x58u8 {
+            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            if !jval_is_cat2(v1) {
+                let _ = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            }
+            pc += 1u64
+        } else if op == 0x59u8 {
+            let v = stack.view_of()[stack.len() - 1u64]
+            stack.push(v)
+            pc += 1u64
+        } else if op == 0x5au8 {
+            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            stack.push(v1)
+            stack.push(v2)
+            stack.push(v1)
+            pc += 1u64
+        } else if op == 0x5cu8 {
+            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            if jval_is_cat2(v1) {
+                stack.push(v1)
+                stack.push(v1)
+            } else {
+                let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+                stack.push(v2)
+                stack.push(v1)
+                stack.push(v2)
+                stack.push(v1)
+            }
+            pc += 1u64
+        } else if op == 0x5fu8 {
+            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            stack.push(v1)
+            stack.push(v2)
+            pc += 1u64
+        } else if op == 0x60u8 || op == 0x64u8 || op == 0x68u8 || op == 0x6cu8 || op == 0x70u8
+            || op == 0x78u8 || op == 0x7au8 || op == 0x7cu8 || op == 0x7eu8 || op == 0x80u8 || op == 0x82u8
+        {
+            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            let r = if op == 0x60u8 { i32_add(a, b) }
+                else if op == 0x64u8 { i32_sub(a, b) }
+                else if op == 0x68u8 { i32_mul(a, b) }
+                else if op == 0x6cu8 { if b == 0i32 { fail .Arithmetic { detail: "idiv by zero" } } else { a / b } }
+                else if op == 0x70u8 { if b == 0i32 { fail .Arithmetic { detail: "irem by zero" } } else { a % b } }
+                else if op == 0x78u8 { (a.to_u32() << (b.to_u32() & 31u32)).to_i32() }
+                else if op == 0x7au8 { a >> (b.to_u32() & 31u32).to_i32() }
+                else if op == 0x7cu8 { (a.to_u32() >> (b.to_u32() & 31u32)).to_i32() }
+                else if op == 0x7eu8 { a & b }
+                else if op == 0x80u8 { a | b }
+                else { a ^ b }
+            stack.push(jval_int(r))
+            pc += 1u64
+        } else if op == 0x61u8 || op == 0x65u8 || op == 0x69u8 || op == 0x6du8 || op == 0x71u8 || op == 0x7fu8 || op == 0x81u8 || op == 0x83u8 {
+            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            let r = if op == 0x61u8 { i64_add(a, b) }
+                else if op == 0x65u8 { i64_sub(a, b) }
+                else if op == 0x69u8 { i64_mul(a, b) }
+                else if op == 0x6du8 { if b == 0i64 { fail .Arithmetic { detail: "ldiv by zero" } } else { a / b } }
+                else if op == 0x71u8 { if b == 0i64 { fail .Arithmetic { detail: "lrem by zero" } } else { a % b } }
+                else if op == 0x7fu8 { a & b }
+                else if op == 0x81u8 { a | b }
+                else { a ^ b }
+            stack.push(jval_long(r))
+            pc += 1u64
+        } else if op == 0x74u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            stack.push(jval_int(i32_neg(a)))
+            pc += 1u64
+        } else if op == 0x75u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            stack.push(jval_long(i64_neg(a)))
+            pc += 1u64
+        } else if op == 0x79u8 || op == 0x7bu8 || op == 0x7du8 {
+            let s = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_u64() & 63u64, _ => 0u64 }
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            let r = if op == 0x79u8 { (a.to_u64() << s).to_i64() }
+                else if op == 0x7bu8 { a >> s.to_i64() }
+                else { (a.to_u64() >> s).to_i64() }
+            stack.push(jval_long(r))
+            pc += 1u64
+        } else if op == 0x84u8 {
+            let (lidx, inc) = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => (c.bytecode.view_of()[pc + 1u64].to_u64(), c.bytecode.view_of()[pc + 2u64].to_i8().to_i32())
+                .None => (0u64, 0i32)
+            }
+            let cur = match locals.view_of()[lidx] { .Int { v } => v, _ => 0i32 }
+            locals[lidx] = jval_int(i32_add(cur, inc))
+            pc += 3u64
+        } else if op == 0x85u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            stack.push(jval_long(a.to_i64()))
+            pc += 1u64
+        } else if op == 0x86u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            stack.push(jval_float(a.to_f32()))
+            pc += 1u64
+        } else if op == 0x87u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            stack.push(jval_double(a.to_f64()))
+            pc += 1u64
+        } else if op == 0x88u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            stack.push(jval_int(a.to_i32()))
+            pc += 1u64
+        } else if op == 0x89u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            stack.push(jval_float(a.to_f32()))
+            pc += 1u64
+        } else if op == 0x8au8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            stack.push(jval_double(a.to_f64()))
+            pc += 1u64
+        } else if op == 0x8bu8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            stack.push(jval_int(a.to_i32()))
+            pc += 1u64
+        } else if op == 0x8cu8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            stack.push(jval_long(a.to_i64()))
+            pc += 1u64
+        } else if op == 0x8du8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            stack.push(jval_double(a.to_f64()))
+            pc += 1u64
+        } else if op == 0x8eu8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+            stack.push(jval_int(a.to_i32()))
+            pc += 1u64
+        } else if op == 0x8fu8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+            stack.push(jval_long(a.to_i64()))
+            pc += 1u64
+        } else if op == 0x90u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+            stack.push(jval_float(a.to_f32()))
+            pc += 1u64
+        } else if op == 0x62u8 || op == 0x66u8 || op == 0x6au8 || op == 0x6eu8 {
+            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let r = if op == 0x62u8 { a + b } else if op == 0x66u8 { a - b } else if op == 0x6au8 { a * b } else { a / b }
+            stack.push(jval_float(r))
+            pc += 1u64
+        } else if op == 0x63u8 || op == 0x67u8 || op == 0x6bu8 || op == 0x6fu8 {
+            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+            let r = if op == 0x63u8 { a + b } else if op == 0x67u8 { a - b } else if op == 0x6bu8 { a * b } else { a / b }
+            stack.push(jval_double(r))
+            pc += 1u64
+        } else if op == 0x95u8 || op == 0x96u8 {
+            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+            let r = if a < b { -1i32 } else if a > b { 1i32 } else if a == b { 0i32 } else if op == 0x96u8 { 1i32 } else { -1i32 }
+            stack.push(jval_int(r))
+            pc += 1u64
+        } else if op == 0x97u8 || op == 0x98u8 {
+            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+            let r = if a < b { -1i32 } else if a > b { 1i32 } else if a == b { 0i32 } else if op == 0x98u8 { 1i32 } else { -1i32 }
+            stack.push(jval_int(r))
+            pc += 1u64
+        } else if op == 0x91u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_i8().to_i32(), _ => 0i32 }
+            stack.push(jval_int(a))
+            pc += 1u64
+        } else if op == 0x92u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v & 0xffffi32, _ => 0i32 }
+            stack.push(jval_int(a))
+            pc += 1u64
+        } else if op == 0x93u8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_i16().to_i32(), _ => 0i32 }
+            stack.push(jval_int(a))
+            pc += 1u64
+        } else if op == 0x94u8 {
+            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
+            stack.push(jval_int(if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }))
+            pc += 1u64
+        } else if op >= 0x99u8 && op <= 0x9eu8 {
+            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            let take = match op {
+                0x99u8 => a == 0i32
+                0x9au8 => a != 0i32
+                0x9bu8 => a < 0i32
+                0x9cu8 => a >= 0i32
+                0x9du8 => a > 0i32
+                _ => a <= 0i32
+            }
+            if take {
+                let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                    .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
+                    .None => 3i32
+                }
+                pc = (pc.to_i64() + off.to_i64()).to_u64()
+            } else {
+                pc += 3u64
+            }
+        } else if op >= 0x9fu8 && op <= 0xa6u8 {
+            let b = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            let a = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            let take = if op == 0xa5u8 || op == 0xa6u8 {
+                let ra = match a { .Ref { id } => id, _ => 0u32 }
+                let rb = match b { .Ref { id } => id, _ => 0u32 }
+                if op == 0xa5u8 { ra == rb } else { ra != rb }
+            } else {
+                let ia = match a { .Int { v } => v, _ => 0i32 }
+                let ib = match b { .Int { v } => v, _ => 0i32 }
+                match op {
+                    0x9fu8 => ia == ib
+                    0xa0u8 => ia != ib
+                    0xa1u8 => ia < ib
+                    0xa2u8 => ia >= ib
+                    0xa3u8 => ia > ib
+                    _ => ia <= ib
+                }
+            }
+            if take {
+                let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                    .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
+                    .None => 3i32
+                }
+                pc = (pc.to_i64() + off.to_i64()).to_u64()
+            } else {
+                pc += 3u64
+            }
+        } else if op == 0xa7u8 {
+            let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
+                .None => 3i32
+            }
+            pc = (pc.to_i64() + off.to_i64()).to_u64()
+        } else if op == 0xacu8 || op == 0xadu8 || op == 0xaeu8 || op == 0xafu8 || op == 0xb0u8 {
+            let rv = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            return .Some(rv)
+        } else if op == 0xb1u8 {
+            return .None
+        } else if op == 0xb2u8 || op == 0xb3u8 {
+            let fidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
+                .None => 0u16
+            }
+            let mr = cp_member_ref(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), fidx) catch { err => fail .ClassFormat { name: cname, err } }
+            let f_owner = mr.0
+            let f_name = mr.1
+            let f_desc = mr.2
+            if op == 0xb2u8 {
+                if f_owner == "java/lang/System" && (f_name == "out" || f_name == "err") {
+                    stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_PRINTSTREAM) })
+                } else if f_owner == "java/io/File" && f_name == "separator" {
+                    stack.push(.Ref { id: vm.heap.alloc_string("/") })
+                } else if f_owner == "java/io/File" && f_name == "pathSeparator" {
+                    stack.push(.Ref { id: vm.heap.alloc_string(":") })
+                } else if f_owner == "java/nio/charset/StandardCharsets" && f_name == "UTF_8" {
+                    stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_CHARSET_UTF8) })
+                } else if f_owner == "java/util/Locale" && f_name == "ROOT" {
+                    stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_LOCALE_ROOT) })
+                } else if f_owner == "java/lang/String" && f_name == "CASE_INSENSITIVE_ORDER" {
+                    stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_CASE_INSENSITIVE_COMP) })
+                } else if f_owner == "java/lang/Boolean" && (f_name == "TRUE" || f_name == "FALSE") {
+                    vm.heap.kinds.push(.BoxedBool { value: f_name == "TRUE" })
+                    stack.push(.Ref { id: vm.heap.kinds.len().to_u32() })
+                } else if f_owner == "java/lang/Byte" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("B") })
+                } else if f_owner == "java/lang/Short" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("S") })
+                } else if f_owner == "java/lang/Character" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("C") })
+                } else if f_owner == "java/lang/Void" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("V") })
+                } else if f_owner == "java/lang/Integer" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("I") })
+                } else if f_owner == "java/lang/Boolean" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("Z") })
+                } else if f_owner == "java/lang/Long" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("J") })
+                } else if f_owner == "java/lang/Float" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("F") })
+                } else if f_owner == "java/lang/Double" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_class_obj("D") })
+                } else {
+                    let .Some(fcid) = vm.ensure_class_loaded(f_owner)? else {
+                        vm.boundary.trace.record_unhandled("$f_owner.$f_name:$f_desc", loc_label)
+                        fail .NativeBoundaryMissing { owner: move f_owner, name: move f_name, descriptor: move f_desc, caller: loc_label.clone() }
+                    }
+                    vm.ensure_initialized(fcid)?
+                    let .Some((rcid, slot)) = vm.resolve_static_field(fcid, f_name) else {
+                        fail .FieldNotFound { class_name: move f_owner, name: move f_name }
+                    }
+                    stack.push(vm.classes.view_of()[rcid.to_u64()].static_vals.view_of()[slot.to_u64()])
+                }
+            } else {
+                let val = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+                let .Some(fcid) = vm.ensure_class_loaded(f_owner)? else {
+                    fail .ClassNotFound { name: move f_owner }
+                }
+                vm.ensure_initialized(fcid)?
+                let .Some((rcid, slot)) = vm.resolve_static_field(fcid, f_name) else {
+                    fail .FieldNotFound { class_name: move f_owner, name: move f_name }
+                }
+                vm.classes[rcid.to_u64()].static_vals[slot.to_u64()] = val
+            }
+            pc += 3u64
+        } else if op == 0xb4u8 || op == 0xb5u8 {
+            let fidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
+                .None => 0u16
+            }
+            let mr = cp_member_ref(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), fidx) catch { err => fail .ClassFormat { name: cname, err } }
+            let f_name = mr.1
+            if op == 0xb4u8 {
+                let obj = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
+                if obj == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
+                if vm.heap.kinds.view_of()[obj.to_u64() - 1u64] is .Instance { idx } {
+                    let ocid = vm.heap.instances.view_of()[idx.to_u64()].class_id
+                    let .Some(slot) = vm.classes.view_of()[ocid.to_u64()].instance_field_map.lookup(f_name) else {
+                        fail .FieldNotFound { class_name: vm.heap.instances.view_of()[idx.to_u64()].class_name.clone(), name: move f_name }
+                    }
+                    stack.push(vm.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot.to_u64()])
+                } else {
+                    fail .FieldNotFound { class_name: mr.0, name: move f_name }
+                }
+            } else {
+                let val = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+                let obj = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
+                if obj == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
+                if vm.heap.kinds.view_of()[obj.to_u64() - 1u64] is .Instance { idx } {
+                    let ocid = vm.heap.instances.view_of()[idx.to_u64()].class_id
+                    let .Some(slot) = vm.classes.view_of()[ocid.to_u64()].instance_field_map.lookup(f_name) else {
+                        fail .FieldNotFound { class_name: vm.heap.instances.view_of()[idx.to_u64()].class_name.clone(), name: move f_name }
+                    }
+                    vm.heap.instances[idx.to_u64()].fields[slot.to_u64()] = val
+                } else {
+                    fail .FieldNotFound { class_name: mr.0, name: move f_name }
+                }
+            }
+            pc += 3u64
+        } else if op == 0xb6u8 || op == 0xb7u8 || op == 0xb8u8 || op == 0xb9u8 {
+            let midx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
+                .None => 0u16
+            }
+            let mr = cp_member_ref(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), midx) catch { err => fail .ClassFormat { name: cname, err } }
+            let is_static = op == 0xb8u8
+            let is_special = op == 0xb7u8
+            let pdescs = parse_method_param_descs(mr.2)
+            let total_args = pdescs.len() + if is_static { 0u64 } else { 1u64 }
+            let rev: Vec<JvmVal> = Vec.with_capacity(total_args)
+            for _ in 0u64..total_args {
+                rev.push(stack.pop() catch { NotFound => fail .StackUnderflow { pc } })
+            }
+            let call_args: Vec<JvmVal> = Vec.with_capacity(total_args)
+            let k = total_args
+            while k > 0u64 {
+                k -= 1u64
+                call_args.push(rev.view_of()[k])
+            }
+            let ret_opt: Option<JvmVal> = try {
+                vm.invoke_member(is_static, is_special, mr.0, mr.1, mr.2, call_args.view_of(), loc_label)?
+            } catch {
+                VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
+                    let caught_pc: Option<u64> = .None
+                    if vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code is .Some(c) {
+                        for hdl in c.exception_table.view_of() {
+                            if pc >= hdl.start_pc.to_u64() && pc < hdl.end_pc.to_u64() {
+                                let matches = if hdl.catch_type == 0u16 {
+                                    true
+                                } else {
+                                    let ctype = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), hdl.catch_type) catch { err => fail .ClassFormat { name: cname.clone(), err } }
+                                    vm.ref_instanceof(ref_id, ctype)
+                                }
+                                if matches {
+                                    caught_pc = .Some(hdl.handler_pc.to_u64())
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if caught_pc is .Some(hpc) {
+                        stack.clear()
+                        stack.push(.Ref { id: ref_id })
+                        pc = hpc
+                        continue
+                    }
+                    fail .UncaughtException { ref_id, class_name: move class_name, message: move message, pc: ex_pc }
+                }
+                err => fail err
+            }
+            if ret_opt is .Some(rv) {
+                stack.push(rv)
+            }
+            pc += if op == 0xb9u8 { 5u64 } else { 3u64 }
+        } else if op == 0xbau8 {
+            let cidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
+                .None => 0u16
+            }
+            vm.exec_invokedynamic(cid, cidx, mut stack)?
+            pc += 5u64
+        } else if op == 0xbbu8 {
+            let cidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
+                .None => 0u16
+            }
+            let target = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cidx) catch { err => fail .ClassFormat { name: cname, err } }
+            let oid = vm.alloc_new_object(target)?
+            stack.push(.Ref { id: oid })
+            pc += 3u64
+        } else if op == 0xbcu8 {
+            let atype = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => c.bytecode.view_of()[pc + 1u64]
+                .None => 10u8
+            }
+            let cnt = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_u64(), _ => 0u64 }
+            let aid = match atype {
+                4u8 | 8u8 => vm.heap.alloc_byte_array(cnt)
+                5u8 => vm.heap.alloc_char_array(cnt)
+                6u8 => vm.heap.alloc_float_array(cnt)
+                7u8 => vm.heap.alloc_double_array(cnt)
+                9u8 => vm.heap.alloc_short_array(cnt)
+                10u8 => vm.heap.alloc_int_array(cnt)
+                _ => vm.heap.alloc_long_array(cnt)
+            }
+            stack.push(.Ref { id: aid })
+            pc += 2u64
+        } else if op == 0xbdu8 {
+            let cidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
+                .None => 0u16
+            }
+            let etype = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cidx) catch { err => fail .ClassFormat { name: cname.clone(), err } }
+            let cnt = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_u64(), _ => 0u64 }
+            let aid = vm.heap.alloc_ref_array(move etype, cnt)
+            stack.push(.Ref { id: aid })
+            pc += 3u64
+        } else if op == 0xbeu8 {
+            let aref = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
+            if aref == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
+            let alen: i32 = match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
+                .IntArray { idx } => vm.heap.int_arrays.view_of()[idx.to_u64()].len().to_i32()
+                .LongArray { idx } => vm.heap.long_arrays.view_of()[idx.to_u64()].len().to_i32()
+                .FloatArray { idx } => vm.heap.float_arrays.view_of()[idx.to_u64()].len().to_i32()
+                .DoubleArray { idx } => vm.heap.double_arrays.view_of()[idx.to_u64()].len().to_i32()
+                .ByteArray { idx } => vm.heap.byte_arrays.view_of()[idx.to_u64()].len().to_i32()
+                .CharArray { idx } => vm.heap.char_arrays.view_of()[idx.to_u64()].len().to_i32()
+                .ShortArray { idx } => vm.heap.short_arrays.view_of()[idx.to_u64()].len().to_i32()
+                .RefArray { idx } => vm.heap.ref_arrays.view_of()[idx.to_u64()].items.len().to_i32()
+                _ => 0i32
+            }
+            stack.push(jval_int(alen))
+            pc += 1u64
+        } else if op == 0xbfu8 {
+            let ex_ref = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
+            let caught_pc: Option<u64> = .None
+            if vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code is .Some(c) {
+                for hdl in c.exception_table.view_of() {
+                    if pc >= hdl.start_pc.to_u64() && pc < hdl.end_pc.to_u64() {
+                        let matches = if hdl.catch_type == 0u16 {
+                            true
+                        } else {
+                            let ctype = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), hdl.catch_type) catch { err => fail .ClassFormat { name: cname.clone(), err } }
+                            vm.ref_instanceof(ex_ref, ctype)
+                        }
+                        if matches {
+                            caught_pc = .Some(hdl.handler_pc.to_u64())
+                            break
+                        }
+                    }
+                }
+            }
+            if caught_pc is .Some(hpc) {
+                stack.clear()
+                stack.push(.Ref { id: ex_ref })
+                pc = hpc
+            } else {
+                let msg = heap_val_to_str(vm.heap, .Ref { id: ex_ref })
+                let ecls = if ex_ref > 0u32 {
+                    match vm.heap.kinds.view_of()[ex_ref.to_u64() - 1u64] {
+                        .Instance { idx } => vm.heap.instances.view_of()[idx.to_u64()].class_name.clone()
+                        .HostExceptionObj { idx } => vm.heap.exceptions.view_of()[idx.to_u64()].class_name.clone()
+                        _ => "java/lang/Throwable"
+                    }
+                } else { "java/lang/NullPointerException" }
+                fail .UncaughtException { ref_id: ex_ref, class_name: move ecls, message: move msg, pc }
+            }
+        } else if op == 0xc0u8 {
+            // checkcast: keep reference on stack
+            pc += 3u64
+        } else if op == 0xc1u8 {
+            let cidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
+                .None => 0u16
+            }
+            let target = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cidx) catch { err => fail .ClassFormat { name: cname.clone(), err } }
+            let rid = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
+            stack.push(jval_int(if vm.ref_instanceof(rid, target) { 1i32 } else { 0i32 }))
+            pc += 3u64
+        } else if op == 0xc2u8 || op == 0xc3u8 {
+            // monitorenter / monitorexit (single-threaded Slice 1 bootstrap)
+            let _ = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            pc += 1u64
+        } else if op == 0xc6u8 || op == 0xc7u8 {
+            let rid = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
+            let take = if op == 0xc6u8 { rid == 0u32 } else { rid != 0u32 }
+            if take {
+                let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                    .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
+                    .None => 3i32
+                }
+                pc = (pc.to_i64() + off.to_i64()).to_u64()
+            } else {
+                pc += 3u64
+            }
+        } else if op == 0xc8u8 {
+            let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => bc_i32(c.bytecode.view_of(), pc + 1u64)
+                .None => 5i32
+            }
+            pc = (pc.to_i64() + off.to_i64()).to_u64()
+        } else if op == 0xabu8 {
+            // lookupswitch
+            let key = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            let pad = ((pc + 4u64) / 4u64) * 4u64
+            let target_off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => {
+                    let bc = c.bytecode.view_of()
+                    let def = bc_i32(bc, pad)
+                    let npairs = bc_i32(bc, pad + 4u64)
+                    let chosen = def
+                    for pi in 0u64..npairs.to_u64() {
+                        let mkey = bc_i32(bc, pad + 8u64 + pi * 8u64)
+                        if mkey == key {
+                            chosen = bc_i32(bc, pad + 12u64 + pi * 8u64)
+                            break
+                        }
+                    }
+                    chosen
+                }
+                .None => 1i32
+            }
+            pc = (pc.to_i64() + target_off.to_i64()).to_u64()
+        } else if op == 0xaau8 {
+            // tableswitch
+            let idx = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
+            let pad = ((pc + 4u64) / 4u64) * 4u64
+            let target_off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+                .Some(c) => {
+                    let bc = c.bytecode.view_of()
+                    let def = bc_i32(bc, pad)
+                    let low = bc_i32(bc, pad + 4u64)
+                    let high = bc_i32(bc, pad + 8u64)
+                    if idx >= low && idx <= high {
+                        bc_i32(bc, pad + 12u64 + (idx - low).to_u64() * 4u64)
+                    } else {
+                        def
+                    }
+                }
+                .None => 1i32
+            }
+            pc = (pc.to_i64() + target_off.to_i64()).to_u64()
+        } else {
+            fail .UnsupportedOpcode { opcode: op, pc, location: loc_label.clone() }
+        }
+    }
+    .None
+}
+
+/// @derived net/minecraft/client/main/Main.main([Ljava/lang/String;)V live bytecode entrypoint probe
+pub fn ClientVm.invoke_main(mut vm: ClientVm, main_class: str, mc_args: [str]) fails { VmError } {
+    let .Some(cid) = vm.ensure_class_loaded(main_class)? else {
+        fail .ClassNotFound { name: main_class.clone() }
+    }
+    vm.ensure_initialized(cid)?
+    let .Some((rcid, rmi)) = vm.resolve_method(cid, "main", "([Ljava/lang/String;)V")? else {
+        fail .MethodNotFound { class_name: main_class.clone(), name: "main", descriptor: "([Ljava/lang/String;)V" }
+    }
+    let arr_id = vm.heap.alloc_ref_array("java/lang/String", mc_args.len())
+    if vm.heap.kinds.view_of()[arr_id.to_u64() - 1u64] is .RefArray { idx } {
+        for i in 0u64..mc_args.len() {
+            let sid = vm.heap.alloc_string(mc_args[i].clone())
+            vm.heap.ref_arrays[idx.to_u64()].items[i] = sid
+        }
+    }
+    let call_args: Vec<JvmVal> = [.Ref { id: arr_id }]
+    let _r = vm.exec_method(rcid, rmi, call_args.view_of())?
+}

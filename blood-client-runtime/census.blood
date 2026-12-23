@@ -1,0 +1,449 @@
+/// Static external-boundary census for unmodified Minecraft `client.jar`, its real client
+/// libraries (`LWJGL3`, `JOML`, `Guava`, `DataFixerUpper`, `Brigadier`, `FastUtil`, `Netty`,
+/// `Gson`, etc.), and optional modpack JARs.
+///
+/// Inspects every `.class` constant pool (`JVMS §4.4`) to measure:
+/// 1. Exact class, method, concrete bytecode method, `ACC_NATIVE` method, field, and bytecode sizes.
+/// 2. Exact thin native boundary surface actually called by `client.jar` (`org/lwjgl/glfw/*`,
+///    `org/lwjgl/opengl/*`, `org/lwjgl/openal/*`, `org/lwjgl/stb/*`, `org/lwjgl/system/*`,
+///    `sun/misc/Unsafe`, `java/nio/*`, `java/lang/invoke/*`, `java/net/*`, `java/io/*`,
+///    `java/lang/reflect/*`, `java/lang/System|Runtime|Thread|Class`) vs pure Java bytecode.
+namespace client_runtime
+
+pub struct CategoryCensus {
+    pub category: str
+    pub jar_count: u64
+    pub class_count: u64
+    pub method_count: u64
+    pub concrete_method_count: u64
+    pub native_method_count: u64
+    pub field_count: u64
+    pub bytecode_bytes: u64
+    pub max_class_major: u16
+}
+
+pub struct BoundaryBucketStats {
+    pub bucket: str
+    pub unique_classes: u64
+    pub unique_methods: u64
+    pub unique_fields: u64
+    pub total_cp_refs: u64
+    pub sample_classes: Vec<str>
+}
+
+pub struct ClientCensusReport {
+    pub client_jar: str
+    pub main_class: str
+    pub total_jars: u64
+    pub native_classifier_jars: u64
+    pub total_classes: u64
+    pub total_methods: u64
+    pub total_concrete_methods: u64
+    pub total_native_methods: u64
+    pub total_fields: u64
+    pub total_bytecode_bytes: u64
+    pub client_total_method_refs: u64
+    pub client_pure_java_method_refs: u64
+    pub client_boundary_method_refs: u64
+    pub client_unique_boundary_methods: u64
+    pub client_unique_lwjgl_methods: u64
+    pub categories: Vec<CategoryCensus>
+    pub boundary_buckets: Vec<BoundaryBucketStats>
+    pub elapsed_ns: u64
+}
+
+/// @derived LWJGL3 + OpenJDK java.base external native boundary package classifier
+pub fn classify_boundary_owner(owner: str) -> str {
+    if owner.starts_with("org/lwjgl/glfw/") {
+        "lwjgl-glfw"
+    } else if owner.starts_with("org/lwjgl/opengl/") {
+        "lwjgl-opengl"
+    } else if owner.starts_with("org/lwjgl/openal/") {
+        "lwjgl-openal"
+    } else if owner.starts_with("org/lwjgl/stb/") {
+        "lwjgl-stb"
+    } else if owner.starts_with("org/lwjgl/system/") {
+        "lwjgl-system"
+    } else if owner.starts_with("org/lwjgl/") {
+        "lwjgl-other"
+    } else if owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe" {
+        "unsafe"
+    } else if owner.starts_with("java/nio/") {
+        "java-nio"
+    } else if owner.starts_with("java/lang/invoke/") {
+        "java-lang-invoke"
+    } else if owner.starts_with("java/net/") || owner.starts_with("javax/net/") {
+        "java-net"
+    } else if owner.starts_with("java/io/") {
+        "java-io"
+    } else if owner.starts_with("java/lang/reflect/") {
+        "java-reflect"
+    } else if owner == "java/lang/System"
+        || owner == "java/lang/Runtime"
+        || owner == "java/lang/Thread"
+        || owner == "java/lang/Class"
+        || owner == "java/lang/ClassLoader"
+        || owner == "java/lang/ProcessBuilder"
+        || owner == "java/lang/Process"
+    {
+        "java-sys-runtime"
+    } else if owner.starts_with("com/sun/jna/") || owner.starts_with("oshi/") {
+        "jna-oshi"
+    } else {
+        ""
+    }
+}
+
+priv struct MutableBucket {
+    bucket: str
+    classes: Set<str>
+    methods: Set<str>
+    fields: Set<str>
+    total_cp_refs: u64
+}
+
+/// @derived JVMS §4.4 Constant Pool boundary bucket initializer
+priv fn make_boundary_buckets() -> Vec<MutableBucket> {
+    let names: Vec<str> = [
+        "lwjgl-glfw",
+        "lwjgl-opengl",
+        "lwjgl-openal",
+        "lwjgl-stb",
+        "lwjgl-system",
+        "lwjgl-other",
+        "unsafe",
+        "java-nio",
+        "java-lang-invoke",
+        "java-net",
+        "java-io",
+        "java-reflect",
+        "java-sys-runtime",
+        "jna-oshi",
+    ]
+    let out: Vec<MutableBucket> = Vec.with_capacity(names.len())
+    for b in names.view_of() {
+        out.push(MutableBucket {
+            bucket: b.clone(),
+            classes: Set.new(),
+            methods: Set.new(),
+            fields: Set.new(),
+            total_cp_refs: 0u64,
+        })
+    }
+    out
+}
+
+/// @derived JVMS §4.4 boundary bucket lookup helper
+priv fn find_bucket_idx(buckets: [MutableBucket], name: str) -> Option<u64> {
+    for i in 0u64..buckets.len() {
+        if buckets[i].bucket == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// @derived JVMS §4.4 Constant Pool member reference census walker on a single parsed classfile
+priv fn scan_class_boundary_refs(
+    cf: ClassFile,
+    mut buckets: Vec<MutableBucket>,
+    mut total_mrefs: u64,
+    mut boundary_mrefs: u64,
+) {
+    let cp = cf.cp.view_of()
+    for entry in cp {
+        match entry {
+            .Methodref { class_index, name_and_type_index }
+            | .InterfaceMethodref { class_index, name_and_type_index } => {
+                total_mrefs += 1u64
+                let owner = cp_class_name(cp, class_index) catch {
+                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. }
+                    | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. }
+                    | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } => continue
+                }
+                let bname = classify_boundary_owner(owner)
+                if !bname.is_empty() {
+                    boundary_mrefs += 1u64
+                    if find_bucket_idx(buckets.view_of(), bname) is .Some(bi) {
+                        let nt = cp_name_and_type(cp, name_and_type_index) catch {
+                            ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. }
+                            | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. }
+                            | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } => continue
+                        }
+                        let key = "$owner.${nt.0}${nt.1}"
+                        let _c = buckets[bi].classes.insert(owner.clone())
+                        let _m = buckets[bi].methods.insert(move key)
+                        buckets[bi].total_cp_refs += 1u64
+                    }
+                }
+            }
+            .Fieldref { class_index, name_and_type_index } => {
+                let owner = cp_class_name(cp, class_index) catch {
+                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. }
+                    | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. }
+                    | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } => continue
+                }
+                let bname = classify_boundary_owner(owner)
+                if !bname.is_empty() {
+                    if find_bucket_idx(buckets.view_of(), bname) is .Some(bi) {
+                        let nt = cp_name_and_type(cp, name_and_type_index) catch {
+                            ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. }
+                            | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. }
+                            | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } => continue
+                        }
+                        let key = "$owner.${nt.0}:${nt.1}"
+                        let _c = buckets[bi].classes.insert(owner.clone())
+                        let _f = buckets[bi].fields.insert(move key)
+                        buckets[bi].total_cp_refs += 1u64
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// @derived JVMS §4.1 JAR scanner accumulating per-category and external-boundary metrics
+priv fn scan_jar_for_census(
+    jar_path: str,
+    mut cat: CategoryCensus,
+    record_boundary: bool,
+    mut buckets: Vec<MutableBucket>,
+    mut total_mrefs: u64,
+    mut boundary_mrefs: u64,
+    mut scratch: JarDecodeScratch,
+    mut buf: Vec<u8>,
+) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(jar_path) catch { std.sys.IoError { .. } => return }
+    let opts = jar_zip_options()
+    let arch = JarArchive.open(raw.view_of(), opts) catch {
+        zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+        | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+        | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+        | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+        | zip.Error.Missing => return
+    }
+    cat.jar_count += 1u64
+    let n = arch.len()
+    for i in 0u64..n {
+        let ep = arch.entry_path(i)
+        if !ep.ends_with(".class") || ep.starts_with("META-INF/versions/") || ep.ends_with("module-info.class") {
+            continue
+        }
+        buf.clear()
+        let _sz = arch.bytes_at_into(i, opts, mut scratch, mut buf) catch {
+            zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+            | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+            | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+            | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+            | zip.Error.Missing => continue
+        }
+        let cf = parse_class(buf.view_of()) catch {
+            ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. }
+            | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. }
+            | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } => continue
+        }
+        cat.class_count += 1u64
+        cat.field_count += cf.fields.len()
+        cat.method_count += cf.methods.len()
+        if cf.major_version > cat.max_class_major {
+            cat.max_class_major = cf.major_version
+        }
+        for m in cf.methods.view_of() {
+            if (m.access_flags & ACC_NATIVE) != 0u16 {
+                cat.native_method_count += 1u64
+            }
+            if m.code is .Some(c) {
+                cat.concrete_method_count += 1u64
+                cat.bytecode_bytes += c.bytecode.len()
+            }
+        }
+        if record_boundary {
+            scan_class_boundary_refs(cf, mut buckets, mut total_mrefs, mut boundary_mrefs)
+        }
+    }
+}
+
+/// @derived JVMS §4.4 category accumulator helper
+priv fn get_or_add_cat(mut cats: Vec<CategoryCensus>, name: str) -> u64 {
+    for i in 0u64..cats.len() {
+        if cats.view_of()[i].category == name {
+            return i
+        }
+    }
+    let idx = cats.len()
+    cats.push(CategoryCensus {
+        category: name.clone(),
+        jar_count: 0u64,
+        class_count: 0u64,
+        method_count: 0u64,
+        concrete_method_count: 0u64,
+        native_method_count: 0u64,
+        field_count: 0u64,
+        bytecode_bytes: 0u64,
+        max_class_major: 0u16,
+    })
+    idx
+}
+
+/// @derived JVMS §4 complete static external-boundary census over real client.jar + libraries + mods
+pub fn run_client_census(install: ClientInstall) -> ClientCensusReport needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let cats: Vec<CategoryCensus> = []
+    let buckets = make_boundary_buckets()
+    let client_mrefs: u64 = 0u64
+    let client_boundary_mrefs: u64 = 0u64
+    let scratch = JarDecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(65_536u64)
+
+    if !install.client_jar.is_empty() {
+        let ci = get_or_add_cat(mut cats, "client.jar")
+        scan_jar_for_census(
+            install.client_jar,
+            mut cats[ci],
+            true,
+            mut buckets,
+            mut client_mrefs,
+            mut client_boundary_mrefs,
+            mut scratch,
+            mut buf,
+        )
+    }
+
+    for lib in install.libraries.view_of() {
+        let ci = get_or_add_cat(mut cats, lib.category)
+        let dummy_mrefs: u64 = 0u64
+        let dummy_bmrefs: u64 = 0u64
+        scan_jar_for_census(
+            lib.path,
+            mut cats[ci],
+            false,
+            mut buckets,
+            mut dummy_mrefs,
+            mut dummy_bmrefs,
+            mut scratch,
+            mut buf,
+        )
+    }
+
+    for mj in install.mod_jars.view_of() {
+        let ci = get_or_add_cat(mut cats, "mods")
+        let dummy_mrefs: u64 = 0u64
+        let dummy_bmrefs: u64 = 0u64
+        scan_jar_for_census(
+            mj.path,
+            mut cats[ci],
+            false,
+            mut buckets,
+            mut dummy_mrefs,
+            mut dummy_bmrefs,
+            mut scratch,
+            mut buf,
+        )
+    }
+
+    let total_jars: u64 = 0u64
+    let total_classes: u64 = 0u64
+    let total_methods: u64 = 0u64
+    let total_concrete: u64 = 0u64
+    let total_native: u64 = 0u64
+    let total_fields: u64 = 0u64
+    let total_bc: u64 = 0u64
+    for c in cats.view_of() {
+        total_jars += c.jar_count
+        total_classes += c.class_count
+        total_methods += c.method_count
+        total_concrete += c.concrete_method_count
+        total_native += c.native_method_count
+        total_fields += c.field_count
+        total_bc += c.bytecode_bytes
+    }
+
+    let b_out: Vec<BoundaryBucketStats> = Vec.with_capacity(buckets.len())
+    let unique_boundary_methods: u64 = 0u64
+    let unique_lwjgl_methods: u64 = 0u64
+    for b in buckets.view_of() {
+        let samples: Vec<str> = []
+        let cls_view = b.classes.items_view()
+        let lim = if cls_view.len() < 8u64 { cls_view.len() } else { 8u64 }
+        for si in 0u64..lim {
+            samples.push(cls_view[si].clone())
+        }
+        samples.sort()
+        let um = b.methods.len()
+        unique_boundary_methods += um
+        if b.bucket.starts_with("lwjgl-") {
+            unique_lwjgl_methods += um
+        }
+        b_out.push(BoundaryBucketStats {
+            bucket: b.bucket.clone(),
+            unique_classes: b.classes.len(),
+            unique_methods: um,
+            unique_fields: b.fields.len(),
+            total_cp_refs: b.total_cp_refs,
+            sample_classes: move samples,
+        })
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    let pure_mrefs = if client_mrefs >= client_boundary_mrefs {
+        client_mrefs - client_boundary_mrefs
+    } else {
+        0u64
+    }
+
+    ClientCensusReport {
+        client_jar: install.client_jar.clone(),
+        main_class: install.main_class.clone(),
+        total_jars,
+        native_classifier_jars: install.native_classifier_jars.len(),
+        total_classes,
+        total_methods,
+        total_concrete_methods: total_concrete,
+        total_native_methods: total_native,
+        total_fields,
+        total_bytecode_bytes: total_bc,
+        client_total_method_refs: client_mrefs,
+        client_pure_java_method_refs: pure_mrefs,
+        client_boundary_method_refs: client_boundary_mrefs,
+        client_unique_boundary_methods: unique_boundary_methods,
+        client_unique_lwjgl_methods: unique_lwjgl_methods,
+        categories: move cats,
+        boundary_buckets: move b_out,
+        elapsed_ns,
+    }
+}
+
+/// @derived JVMS §4 census report human-readable text formatter
+pub fn format_census_report(r: ClientCensusReport) -> str {
+    let ms = r.elapsed_ns.to_f64() / 1_000_000.0f64
+    let pure_pct = if r.client_total_method_refs > 0u64 {
+        r.client_pure_java_method_refs.to_f64() * 100.0f64 / r.client_total_method_refs.to_f64()
+    } else {
+        0.0f64
+    }
+    let bnd_pct = if r.client_total_method_refs > 0u64 {
+        r.client_boundary_method_refs.to_f64() * 100.0f64 / r.client_total_method_refs.to_f64()
+    } else {
+        0.0f64
+    }
+    let lines: Vec<str> = []
+    lines.push("=== BLOOD CLIENT RUNTIME: REAL BYTECODE & NATIVE BOUNDARY CENSUS ===")
+    lines.push("client_jar=${r.client_jar} | main_class=${r.main_class} | elapsed=${ms} ms")
+    lines.push("TOTAL jars=${r.total_jars} (native_classifier_jars=${r.native_classifier_jars}) | classes=${r.total_classes} | methods=${r.total_methods} (concrete=${r.total_concrete_methods}, native=${r.total_native_methods}) | fields=${r.total_fields} | bytecode=${r.total_bytecode_bytes}B")
+    lines.push("CLIENT_CALL_SURFACE total_mrefs=${r.client_total_method_refs} | pure_java=${r.client_pure_java_method_refs} (${pure_pct}%) | thin_boundary=${r.client_boundary_method_refs} (${bnd_pct}%) | unique_boundary_methods=${r.client_unique_boundary_methods} (unique_lwjgl_methods=${r.client_unique_lwjgl_methods})")
+    lines.push("")
+    lines.push("-- Library & JAR Breakdown --")
+    for c in r.categories.view_of() {
+        lines.push("  ${c.category}: jars=${c.jar_count} classes=${c.class_count} methods=${c.method_count} concrete=${c.concrete_method_count} native=${c.native_method_count} fields=${c.field_count} bc=${c.bytecode_bytes}B max_major=${c.max_class_major}")
+    }
+    lines.push("")
+    lines.push("-- Client.jar Thin Native / External Boundary Surface (Unique Called Targets) --")
+    for b in r.boundary_buckets.view_of() {
+        if b.total_cp_refs > 0u64 {
+            let samp = std.text.join(b.sample_classes, ", ")
+            lines.push("  ${b.bucket}: classes=${b.unique_classes} methods=${b.unique_methods} fields=${b.unique_fields} cp_refs=${b.total_cp_refs} | sample=[$samp]")
+        }
+    }
+    std.text.join(lines, "\n")
+}
