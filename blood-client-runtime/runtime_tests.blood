@@ -275,3 +275,57 @@ test "Slice 4 boundaries: Instance Collection fallthrough, Class.getSigners, nge
     }
     assert(orig_val == 42i32)
 }
+
+test "Slice 5: HashMap O(1) buckets, Unsafe String/copyMemory, ListIterator, and Locale.ROOT" {
+    let h = JvmHeap.new()
+    let nb = NativeBoundary.new()
+    let cp = ClasspathIndex.new()
+    let scratch = JarDecodeScratch.new()
+
+    // HashMap bucket growth past 12 entries + lookup + update + remove
+    let mid = h.alloc_hash_map()
+    for i in 0i32..32i32 {
+        let k = JvmVal.Ref { id: h.alloc_string("k$i") }
+        let _p = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: mid }, k, jval_int(i * 10i32)])
+    }
+    let k17 = JvmVal.Ref { id: h.alloc_string("k17") }
+    let g17 = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: mid }, k17])
+    assert(match g17 { .Some(.Some(.Int { v })) => v == 170i32, _ => false })
+    let _rm = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/HashMap", "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: mid }, k17])
+    let g17_after = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: mid }, k17])
+    assert(match g17_after { .Some(.Some(.Ref { id })) => id == 0u32, _ => false })
+    let mi = match h.kinds.view_of()[mid.to_u64() - 1u64] { .HashMapObj { idx } => idx.to_u64(), _ => 0u64 }
+    assert(h.hash_map_buckets.view_of()[mi].bins.len() >= 32u64)
+
+    // Unsafe.getObject / getByte on compact StringObj + 5-arg copyMemory(byte[], 16, null, addr, len)
+    let u_ref = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_UNSAFE) }
+    let s_ref = JvmVal.Ref { id: h.alloc_string("SDL3") }
+    let coder = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getByte", "(Ljava/lang/Object;J)B", [u_ref, s_ref, jval_long(16i64)])
+    assert(match coder { .Some(.Some(.Int { v })) => v == 0i32, _ => false })
+    let bytes_ref = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getObject", "(Ljava/lang/Object;J)Ljava/lang/Object;", [u_ref, s_ref, jval_long(12i64)]) {
+        .Some(.Some(v)) => v
+        _ => jval_null()
+    }
+    let dst = nb.mem.alloc(8u64, true)
+    let _cm = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "copyMemory", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V", [u_ref, bytes_ref, jval_long(16i64), jval_null(), jval_long(dst.to_i64()), jval_long(4i64)])
+    assert(nb.mem.get_u8(dst) == 83u8 && nb.mem.get_u8(dst + 3u64) == 51u8)
+    let _fr = nb.mem.free(dst)
+
+    // List.listIterator() + ListIterator bidirectional navigation
+    let lid = h.alloc_array_list()
+    let _a1 = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/List", "add", "(Ljava/lang/Object;)Z", [.Ref { id: lid }, jval_int(11i32)])
+    let _a2 = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/List", "add", "(Ljava/lang/Object;)Z", [.Ref { id: lid }, jval_int(22i32)])
+    let it_ref = match try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/List", "listIterator", "()Ljava/util/ListIterator;", [.Ref { id: lid }]) {
+        .Some(.Some(v)) => v
+        _ => jval_null()
+    }
+    let n1 = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/ListIterator", "next", "()Ljava/lang/Object;", [it_ref])
+    assert(match n1 { .Some(.Some(.Int { v })) => v == 11i32, _ => false })
+    let p1 = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/ListIterator", "previous", "()Ljava/lang/Object;", [it_ref])
+    assert(match p1 { .Some(.Some(.Int { v })) => v == 11i32, _ => false })
+
+    // Locale.equals with OPAQUE_LOCALE_ROOT does not throw FieldNotFound
+    let lroot = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_LOCALE_ROOT) }
+    let leq = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Locale", "equals", "(Ljava/lang/Object;)Z", [lroot, lroot])
+    assert(match leq { .Some(.Some(.Int { v })) => v == 1i32, _ => false })
+}

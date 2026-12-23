@@ -22,6 +22,54 @@ pub struct LoadedField {
     pub slot: u32
 }
 
+@derive(Copy, Eq, Show)
+pub struct DecodedInsn {
+    pub op: u8
+    pub a: u16
+    pub b: i32
+    pub c: i32
+    pub pc: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DecodedExcHandler {
+    pub start_pc: u32
+    pub end_pc: u32
+    pub handler_ip: u32
+    pub catch_type: u16
+}
+
+pub struct DecodedCode {
+    pub insn_base: u64
+    pub insn_len: u64
+    pub exc_handlers: Vec<DecodedExcHandler>
+    pub max_locals: u64
+    pub max_stack: u64
+    pub has_cat2_args: bool
+    pub param_count: u64
+    pub loc_label: str
+}
+
+pub struct CpCacheEntry {
+    pub kind: u8
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub field_key: str
+    pub argc: u32
+    pub is_boundary: bool
+    pub is_special_static: bool
+    pub is_ret_void: bool
+    pub has_cat2_args: bool
+    pub const_val: JvmVal
+    pub ic_cid: u32
+    pub ic_target_cid: u32
+    pub ic_mi: u32
+    pub ic_slot: u32
+    pub ic_flags: u8
+    pub fast_jdk_op: u8
+}
+
 pub struct LoadedClass {
     pub id: u32
     pub source_category: str
@@ -29,9 +77,12 @@ pub struct LoadedClass {
     pub super_id: Option<u32>
     pub instance_fields: Vec<LoadedField>
     pub static_fields: Vec<LoadedField>
+    pub default_instance_vals: Vec<JvmVal>
     pub instance_field_map: Map<str, u32>
     pub static_field_map: Map<str, u32>
     pub method_map: Map<str, u32>
+    pub decoded_methods: Vec<Option<DecodedCode>>
+    pub cp_cache: Vec<CpCacheEntry>
     pub init_state: InitState
     pub static_vals: Vec<JvmVal>
 }
@@ -51,13 +102,191 @@ pub struct ClientVm {
     pub loaded_class_order: Vec<str>
     pub indy_calls: u64
     pub lambda_calls: u64
+    pub prof_frames: u64
+    pub prof_fast_inv: u64
+    pub prof_slow_inv: u64
+    pub prof_field_hit: u64
+    pub prof_field_miss: u64
+    pub prof_static_hit: u64
+    pub prof_slow_samples: Map<str, u64>
+    pub all_insns: Vec<DecodedInsn>
+    pub eval_stack: Vec<JvmVal>
+    pub eval_sp: u64
+    pub call_frames: Vec<(u32, u32)>
     pub call_stack: Vec<str>
     pub error_call_stack: Vec<str>
     pub caught_exceptions: Vec<str>
 }
 
+pub const IC_NONE_CID: u32 = 0xffff_ffffu32
+pub const IC_FLAG_INIT: u8 = 1u8
+pub const IC_FLAG_DIRECT: u8 = 2u8
+pub const IC_FLAG_NATIVE: u8 = 4u8
+pub const IC_FLAG_VALID: u8 = 8u8
+
+/// @derived empty CpCacheEntry constructor
+priv fn empty_cp_cache() -> CpCacheEntry {
+    CpCacheEntry {
+        kind: 0u8,
+        owner: "",
+        name: "",
+        desc: "",
+        field_key: "",
+        argc: 0u32,
+        is_boundary: false,
+        is_special_static: false,
+        is_ret_void: false,
+        has_cat2_args: false,
+        const_val: jval_null(),
+        ic_cid: IC_NONE_CID,
+        ic_target_cid: IC_NONE_CID,
+        ic_mi: 0u32,
+        ic_slot: 0u32,
+        ic_flags: 0u8,
+        fast_jdk_op: 0u8,
+    }
+}
+
+/// @derived JVM hot intrinsic opcode classifier for zero-alloc dispatch inside `exec_frame`
+priv fn classify_fast_jdk_op(owner: str, name: str, desc: str) -> u8 {
+    if owner == "java/lang/String" {
+        if name == "length" && desc == "()I" { return 1u8 }
+        if name == "charAt" && desc == "(I)C" { return 2u8 }
+        if name == "equals" && desc == "(Ljava/lang/Object;)Z" { return 5u8 }
+        if name == "hashCode" && desc == "()I" { return 6u8 }
+        if name == "isEmpty" && desc == "()Z" { return 7u8 }
+        return 0u8
+    }
+    if (owner == "java/lang/Object" || owner == "java/lang/Record" || owner == "java/lang/Number")
+        && name == "<init>" && desc == "()V"
+    {
+        return 3u8
+    }
+    if owner == "java/util/Objects" && name == "requireNonNull" {
+        return 4u8
+    }
+    if owner == "java/lang/Object" && name == "equals" && desc == "(Ljava/lang/Object;)Z" {
+        return 8u8
+    }
+    if owner == "java/lang/Object" && name == "getClass" && desc == "()Ljava/lang/Class;" {
+        return 9u8
+    }
+    if owner == "java/lang/StringBuilder" && name == "append" && desc == "(C)Ljava/lang/StringBuilder;" {
+        return 10u8
+    }
+    if owner == "java/lang/StringBuilder" && name == "toString" && desc == "()Ljava/lang/String;" {
+        return 11u8
+    }
+    if owner == "java/lang/Character" && name == "isLetterOrDigit" && desc == "(C)Z" {
+        return 12u8
+    }
+    if owner == "java/lang/Math" {
+        if name == "max" && desc == "(II)I" { return 13u8 }
+        if name == "min" && desc == "(II)I" { return 14u8 }
+    }
+    if owner == "java/util/Iterator" {
+        if name == "hasNext" && desc == "()Z" { return 15u8 }
+        if name == "next" && desc == "()Ljava/lang/Object;" { return 16u8 }
+    }
+    if owner == "java/lang/ref/Reference" && name == "get" && desc == "()Ljava/lang/Object;" {
+        return 17u8
+    }
+    if owner == "java/lang/Integer" && name == "valueOf" && desc == "(I)Ljava/lang/Integer;" {
+        return 18u8
+    }
+    0u8
+}
+
+/// @derived thin JDK/LWJGL3/Unsafe boundary package predicate (matches jdk_boundary.blood)
+priv fn is_boundary_owner(owner: str) -> bool {
+    owner.starts_with("java/")
+        || owner.starts_with("javax/")
+        || owner.starts_with("jdk/")
+        || owner.starts_with("sun/")
+        || owner.starts_with("org/lwjgl/")
+        || owner.starts_with("org/slf4j/")
+        || owner.starts_with("[")
+}
+
+/// @derived JVM static field boundary override predicate
+priv fn is_special_static_field(owner: str, name: str) -> bool {
+    if !owner.starts_with("java/") { return false }
+    (owner == "java/lang/System" && (name == "out" || name == "err"))
+        || (owner == "java/io/File" && (name == "separator" || name == "pathSeparator"))
+        || (owner == "java/nio/charset/StandardCharsets" && name == "UTF_8")
+        || (owner == "java/util/Locale" && name == "ROOT")
+        || (owner == "java/lang/String" && name == "CASE_INSENSITIVE_ORDER")
+        || (owner == "java/lang/Boolean" && (name == "TRUE" || name == "FALSE" || name == "TYPE"))
+        || (name == "TYPE" && (
+            owner == "java/lang/Byte" || owner == "java/lang/Short" || owner == "java/lang/Character"
+            || owner == "java/lang/Void" || owner == "java/lang/Integer" || owner == "java/lang/Long"
+            || owner == "java/lang/Float" || owner == "java/lang/Double"
+        ))
+}
+
+/// @derived JVMS §4.3.3 allocation-free method descriptor parameter counter + cat2 check
+priv fn inspect_method_desc(desc: str) -> (u32, bool, bool) {
+    let n = desc.len()
+    let i: u64 = 1u64
+    let count: u32 = 0u32
+    let has_cat2 = false
+    while i < n {
+        let b = desc.byte(i)
+        if b == 41u8 {
+            let ret_void = i + 1u64 < n && desc.byte(i + 1u64) == 86u8
+            return (count, has_cat2, ret_void)
+        }
+        count += 1u32
+        if b == 74u8 || b == 68u8 {
+            has_cat2 = true
+            i += 1u64
+        } else if b == 91u8 {
+            while i < n && desc.byte(i) == 91u8 { i += 1u64 }
+            if i < n && desc.byte(i) == 76u8 {
+                i += 1u64
+                while i < n && desc.byte(i) != 59u8 { i += 1u64 }
+                if i < n { i += 1u64 }
+            } else if i < n {
+                i += 1u64
+            }
+        } else if b == 76u8 {
+            i += 1u64
+            while i < n && desc.byte(i) != 59u8 { i += 1u64 }
+            if i < n { i += 1u64 }
+        } else {
+            i += 1u64
+        }
+    }
+    (count, has_cat2, true)
+}
+
+/// @derived JVMS §5.3.1 lazy call-stack formatter (only invoked on error/throw/getCallerClass)
+priv fn ClientVm.format_call_stack_vec(vm: ClientVm) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(vm.call_frames.len())
+    for pair in vm.call_frames.view_of() {
+        let c = pair.0.to_u64()
+        let m = pair.1.to_u64()
+        let cn = vm.classes.view_of()[c].cf.this_name
+        let mn = vm.classes.view_of()[c].cf.methods.view_of()[m].name
+        let md = vm.classes.view_of()[c].cf.methods.view_of()[m].descriptor
+        out.push("$cn.$mn$md")
+    }
+    out
+}
+
+/// @derived JVMS §5.3.1 lazy frame label formatter for diagnostics
+priv fn ClientVm.frame_label(vm: ClientVm, cid: u32, mi: u32) -> str {
+    let lc = vm.classes.view_of()[cid.to_u64()]
+    let m = lc.cf.methods.view_of()[mi.to_u64()]
+    "${lc.cf.this_name}.${m.name}${m.descriptor}"
+}
+
 /// @derived JVMS §5.3 lazy-loading VM constructor backed by `ClasspathIndex`
 pub fn ClientVm.new(move cp: ClasspathIndex, max_steps: u64) -> ClientVm {
+    let estack: Vec<JvmVal> = Vec.with_capacity(4096u64)
+    for _ in 0u64..1024u64 {
+        estack.push(jval_null())
+    }
     ClientVm {
         cp: move cp,
         scratch: JarDecodeScratch.new(),
@@ -73,6 +302,17 @@ pub fn ClientVm.new(move cp: ClasspathIndex, max_steps: u64) -> ClientVm {
         loaded_class_order: [],
         indy_calls: 0u64,
         lambda_calls: 0u64,
+        prof_frames: 0u64,
+        prof_fast_inv: 0u64,
+        prof_slow_inv: 0u64,
+        prof_field_hit: 0u64,
+        prof_field_miss: 0u64,
+        prof_static_hit: 0u64,
+        prof_slow_samples: Map.new(),
+        all_insns: Vec.with_capacity(16384u64),
+        eval_stack: move estack,
+        eval_sp: 0u64,
+        call_frames: Vec.with_capacity(128u64),
         call_stack: [],
         error_call_stack: [],
         caught_exceptions: [],
@@ -172,6 +412,19 @@ pub fn ClientVm.ensure_class_loaded(mut vm: ClientVm, internal_name: str) -> Opt
 
     let cid = vm.classes.len().to_u32()
     let cname = cf.this_name.clone()
+    let default_inst_vals: Vec<JvmVal> = Vec.with_capacity(inst_fields.len())
+    for df in inst_fields.view_of() {
+        default_inst_vals.push(default_val_for_desc(df.descriptor))
+    }
+    let decoded_methods: Vec<Option<DecodedCode>> = Vec.with_capacity(ms.len())
+    for _ in 0u64..ms.len() {
+        decoded_methods.push(.None)
+    }
+    let cp_len = cf.cp.len()
+    let cp_cache: Vec<CpCacheEntry> = Vec.with_capacity(cp_len)
+    for _ in 0u64..cp_len {
+        cp_cache.push(empty_cp_cache())
+    }
     vm.class_map.insert(cname.clone(), cid)
     vm.loaded_class_order.push(cname.clone())
     let prev_cat = vm.loaded_by_category.lookup(category) ?? 0u64
@@ -184,9 +437,12 @@ pub fn ClientVm.ensure_class_loaded(mut vm: ClientVm, internal_name: str) -> Opt
         super_id,
         instance_fields: move inst_fields,
         static_fields: move stat_fields,
+        default_instance_vals: move default_inst_vals,
         instance_field_map: move inst_map,
         static_field_map: move stat_map,
         method_map: move mmap,
+        decoded_methods: move decoded_methods,
+        cp_cache: move cp_cache,
         init_state: .Uninit,
         static_vals: move stat_vals,
     })
@@ -369,6 +625,17 @@ priv fn ClientVm.ref_instanceof(vm: ClientVm, rid: u32, target: str) -> bool {
     }
 }
 
+/// @derived JVMS §6.5.new fast object allocation from precomputed default field template
+priv fn ClientVm.alloc_instance_for_cid(mut vm: ClientVm, cid: u32) -> u32 {
+    let fvals = vm.classes.view_of()[cid.to_u64()].default_instance_vals.view_of()
+    let fields: Vec<JvmVal> = Vec.with_capacity(fvals.len())
+    for v in fvals {
+        fields.push(v)
+    }
+    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+    vm.heap.alloc_instance(cid, move cname, move fields)
+}
+
 /// @derived JVMS §6.5.new built-in JDK vs real bytecode object allocation
 priv fn ClientVm.alloc_new_object(mut vm: ClientVm, class_name: str) -> u32 needs { GlWglHost } fails { VmError } {
     if class_name == "java/lang/StringBuilder" || class_name == "java/lang/StringBuffer" {
@@ -440,13 +707,7 @@ priv fn ClientVm.alloc_new_object(mut vm: ClientVm, class_name: str) -> u32 need
         fail .ClassNotFound { name: class_name.clone() }
     }
     vm.ensure_initialized(cid)?
-    let fields: Vec<JvmVal> = []
-    let fdefs = vm.classes.view_of()[cid.to_u64()].instance_fields.view_of()
-    for f in fdefs {
-        fields.push(default_val_for_desc(f.descriptor))
-    }
-    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
-    vm.heap.alloc_instance(cid, move cname, move fields)
+    vm.alloc_instance_for_cid(cid)
 }
 
 /// @derived JVMS §6.5 signed 16-bit bytecode branch offset reader
@@ -784,10 +1045,9 @@ priv fn ClientVm.invoke_member(
 
     if owner == "jdk/internal/reflect/Reflection" && name == "getCallerClass" {
         vm.boundary.trace.record_handled("$owner.$name$desc")
-        let caller_cls: str = if vm.call_stack.len() >= 2u64 {
-            let frame = vm.call_stack.view_of()[vm.call_stack.len() - 2u64]
-            let dot = frame.find(".") catch { NotFound => frame.len() }
-            frame[0u64..dot].clone()
+        let caller_cls: str = if vm.call_frames.len() >= 2u64 {
+            let pair = vm.call_frames.view_of()[vm.call_frames.len() - 2u64]
+            vm.classes.view_of()[pair.0.to_u64()].cf.this_name.clone()
         } else {
             "net/minecraft/client/main/Main"
         }
@@ -816,28 +1076,46 @@ priv fn ClientVm.invoke_member(
         if key_is_inst {
             if args[0u64] is .Ref { id: mid } && mid > 0u32 {
                 if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
+                    let mi = idx.to_u64()
                     let kh = vm.jval_hashcode_virtual(args[1u64], caller)?
-                    let n = vm.heap.hash_maps.view_of()[idx.to_u64()].len()
                     let found_i: Option<u64> = .None
-                    for ei in 0u64..n {
-                        let ent = vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei]
-                        if ent.has_hash && ent.key_hash != kh {
-                            continue
+                    let bcap = vm.heap.hash_map_buckets.view_of()[mi].bins.len()
+                    if bcap > 0u64 && !vm.heap.hash_map_buckets.view_of()[mi].has_unhashed {
+                        let bi = hm_mix_hash(kh) & vm.heap.hash_map_buckets.view_of()[mi].mask
+                        let blen = vm.heap.hash_map_buckets.view_of()[mi].bins.view_of()[bi].len()
+                        for bpos in 0u64..blen {
+                            let ei = vm.heap.hash_map_buckets.view_of()[mi].bins.view_of()[bi].view_of()[bpos].to_u64()
+                            let ent = vm.heap.hash_maps.view_of()[mi].view_of()[ei]
+                            if ent.has_hash && ent.key_hash != kh {
+                                continue
+                            }
+                            if vm.jval_equals_virtual(ent.key, args[1u64], caller)? {
+                                found_i = .Some(ei)
+                                break
+                            }
                         }
-                        if vm.jval_equals_virtual(ent.key, args[1u64], caller)? {
-                            found_i = .Some(ei)
-                            break
+                    } else {
+                        let n = vm.heap.hash_maps.view_of()[mi].len()
+                        for ei in 0u64..n {
+                            let ent = vm.heap.hash_maps.view_of()[mi].view_of()[ei]
+                            if ent.has_hash && ent.key_hash != kh {
+                                continue
+                            }
+                            if vm.jval_equals_virtual(ent.key, args[1u64], caller)? {
+                                found_i = .Some(ei)
+                                break
+                            }
                         }
                     }
                     if name == "get" {
                         return match found_i {
-                            .Some(ei) => .Some(vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei].val)
+                            .Some(ei) => .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
                             .None => .Some(jval_null())
                         }
                     }
                     if name == "getOrDefault" && args.len() >= 3u64 {
                         return match found_i {
-                            .Some(ei) => .Some(vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei].val)
+                            .Some(ei) => .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
                             .None => .Some(args[2u64])
                         }
                     }
@@ -846,46 +1124,53 @@ priv fn ClientVm.invoke_member(
                     }
                     if name == "put" && args.len() >= 3u64 {
                         if found_i is .Some(ei) {
-                            let prev = vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei].val
-                            vm.heap.hash_maps[idx.to_u64()][ei].val = args[2u64]
+                            let prev = vm.heap.hash_maps.view_of()[mi].view_of()[ei].val
+                            vm.heap.hash_maps[mi][ei].val = args[2u64]
                             return .Some(prev)
                         }
-                        vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: args[2u64], key_hash: kh, has_hash: true })
+                        vm.heap.hm_push(mi, HashMapEntry { key: args[1u64], val: args[2u64], key_hash: kh, has_hash: true })
                         return .Some(jval_null())
                     }
                     if name == "putIfAbsent" && args.len() >= 3u64 {
                         if found_i is .Some(ei) {
-                            return .Some(vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei].val)
+                            return .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
                         }
-                        vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: args[2u64], key_hash: kh, has_hash: true })
+                        vm.heap.hm_push(mi, HashMapEntry { key: args[1u64], val: args[2u64], key_hash: kh, has_hash: true })
                         return .Some(jval_null())
                     }
                     if name == "remove" {
                         if found_i is .Some(ei) {
-                            let prev = vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei].val
+                            let prev = vm.heap.hash_maps.view_of()[mi].view_of()[ei].val
                             let kept: Vec<HashMapEntry> = []
-                            let cur_n = vm.heap.hash_maps.view_of()[idx.to_u64()].len()
+                            let cur_n = vm.heap.hash_maps.view_of()[mi].len()
                             for ki in 0u64..cur_n {
                                 if ki != ei {
-                                    let e = vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ki]
+                                    let e = vm.heap.hash_maps.view_of()[mi].view_of()[ki]
                                     kept.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
                                 }
                             }
-                            vm.heap.hash_maps[idx.to_u64()] = move kept
+                            vm.heap.hash_maps[mi] = move kept
+                            let kept_len = vm.heap.hash_maps.view_of()[mi].len()
+                            if kept_len >= 12u64 && !vm.heap.hash_map_buckets.view_of()[mi].has_unhashed {
+                                vm.heap.hm_rehash(mi, kept_len * 2u64)
+                            } else {
+                                vm.heap.hash_map_buckets[mi].bins.clear()
+                                vm.heap.hash_map_buckets[mi].mask = 0u64
+                            }
                             return .Some(prev)
                         }
                         return .Some(jval_null())
                     }
                     if name == "computeIfAbsent" && args.len() >= 3u64 {
                         if found_i is .Some(ei) {
-                            return .Some(vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei].val)
+                            return .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
                         }
                         let fn_args: Vec<JvmVal> = [args[2u64], args[1u64]]
                         let computed_opt = vm.invoke_member(false, false, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", fn_args.view_of(), caller)?
                         let computed = computed_opt ?? jval_null()
                         let is_null_res = match computed { .Ref { id: r } => r == 0u32, _ => false }
                         if !is_null_res {
-                            vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: computed, key_hash: kh, has_hash: true })
+                            vm.heap.hm_push(mi, HashMapEntry { key: args[1u64], val: computed, key_hash: kh, has_hash: true })
                         }
                         return .Some(computed)
                     }
@@ -899,17 +1184,16 @@ priv fn ClientVm.invoke_member(
     {
         if args[0u64] is .Ref { id } && id > 0u32 {
             if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                for e in vm.heap.hash_maps.view_of()[idx.to_u64()].view_of() {
-                    if heap_val_equals(vm.heap, e.key, args[1u64]) {
-                        return .Some(e.val)
-                    }
+                let mi = idx.to_u64()
+                if vm.heap.hm_find(mi, args[1u64]) is .Some(ei) {
+                    return .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
                 }
                 let fn_args: Vec<JvmVal> = [args[2u64], args[1u64]]
                 let computed_opt = vm.invoke_member(false, false, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", fn_args.view_of(), caller)?
                 let computed = computed_opt ?? jval_null()
                 let is_null_res = match computed { .Ref { id: r } => r == 0u32, _ => false }
                 if !is_null_res {
-                    vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: computed, key_hash: 0i32, has_hash: false })
+                    vm.heap.hm_push(mi, HashMapEntry { key: args[1u64], val: computed, key_hash: 0i32, has_hash: false })
                 }
                 return .Some(computed)
             }
@@ -985,7 +1269,7 @@ priv fn ClientVm.invoke_member(
                         snap.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
                     }
                     for e in snap.view_of() {
-                        vm.heap.hash_maps[di.to_u64()].push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
+                        vm.heap.hm_push(di.to_u64(), HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
                     }
                     return .None
                 }
@@ -1006,7 +1290,12 @@ priv fn ClientVm.invoke_member(
                         let e_args: Vec<JvmVal> = [entry]
                         let kv = vm.invoke_member(false, false, "java/util/Map$$Entry", "getKey", "()Ljava/lang/Object;", e_args.view_of(), caller)? ?? jval_null()
                         let vv = vm.invoke_member(false, false, "java/util/Map$$Entry", "getValue", "()Ljava/lang/Object;", e_args.view_of(), caller)? ?? jval_null()
-                        vm.heap.hash_maps[di.to_u64()].push(HashMapEntry { key: kv, val: vv, key_hash: 0i32, has_hash: false })
+                        let kh = vm.jval_hashcode_virtual(kv, caller)?
+                        let has_h = match kv {
+                            .Ref { id: kid } if kid > 0u32 => vm.heap.kinds.view_of()[kid.to_u64() - 1u64] is .Instance { .. }
+                            _ => false
+                        }
+                        vm.heap.hm_push(di.to_u64(), HashMapEntry { key: kv, val: vv, key_hash: kh, has_hash: has_h })
                     }
                     return .None
                 }
@@ -1398,7 +1687,8 @@ priv fn ClientVm.invoke_member(
             }
             vm.boundary.trace.record_unhandled("$owner.$name$desc", caller)
             if vm.error_call_stack.is_empty() {
-                for f in vm.call_stack.view_of() {
+                let fcs = vm.format_call_stack_vec()
+                for f in fcs.view_of() {
                     vm.error_call_stack.push(f.clone())
                 }
                 if !is_static && !args.is_empty() {
@@ -1418,7 +1708,8 @@ priv fn ClientVm.invoke_member(
     if (mflags & ACC_NATIVE) != 0u16 {
         vm.boundary.trace.record_unhandled("$owner.$name$desc", caller)
         if vm.error_call_stack.is_empty() {
-            for f in vm.call_stack.view_of() {
+            let fcs = vm.format_call_stack_vec()
+            for f in fcs.view_of() {
                 vm.error_call_stack.push(f.clone())
             }
         }
@@ -1669,481 +1960,797 @@ priv fn resolve_instance_slot(vm: ClientVm, lcid: u32, ocid: u32, f_key: str, f_
     vm.classes.view_of()[ocid.to_u64()].instance_field_map.lookup(f_name)
 }
 
-/// @derived JVMS §6.5 core JVM bytecode interpreter frame execution
-pub fn ClientVm.exec_method(
-    mut vm: ClientVm,
-    cid: u32,
-    mi: u32,
-    args: [JvmVal],
-) -> Option<JvmVal> needs { GlWglHost } fails { VmError } {
+/// @derived JVMS §4.7.3 constant-pool member ref lazy resolver & metadata cache
+priv fn ClientVm.ensure_cp_member(mut vm: ClientVm, cid: u32, cp_idx: u64) fails { VmError } {
+    if vm.classes.view_of()[cid.to_u64()].cp_cache.view_of()[cp_idx].kind != 0u8 {
+        return
+    }
+    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+    let mr = cp_member_ref(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cp_idx.to_u16()) catch {
+        err => fail .ClassFormat { name: move cname, err }
+    }
+    let f_owner = mr.0
+    let f_name = mr.1
+    let f_desc = mr.2
+    let f_key = "$f_name:$f_desc"
+    let is_bnd = is_boundary_owner(f_owner)
+    let is_spec_stat = is_special_static_field(f_owner, f_name)
+    let is_method = f_desc.starts_with("(")
+    let (argc, has_cat2, ret_void) = if is_method {
+        inspect_method_desc(f_desc)
+    } else {
+        (0u32, false, true)
+    }
+    let fop: u8 = if is_method && is_bnd { classify_fast_jdk_op(f_owner, f_name, f_desc) } else { 0u8 }
+    let flags: u8 = if !is_bnd { IC_FLAG_DIRECT } else { 0u8 }
+    vm.classes[cid.to_u64()].cp_cache[cp_idx] = CpCacheEntry {
+        kind: 1u8,
+        owner: move f_owner,
+        name: move f_name,
+        desc: move f_desc,
+        field_key: move f_key,
+        argc,
+        is_boundary: is_bnd,
+        is_special_static: is_spec_stat,
+        is_ret_void: ret_void,
+        has_cat2_args: has_cat2,
+        const_val: jval_null(),
+        ic_cid: IC_NONE_CID,
+        ic_target_cid: IC_NONE_CID,
+        ic_mi: 0u32,
+        ic_slot: 0u32,
+        ic_flags: flags,
+        fast_jdk_op: fop,
+    }
+}
+
+/// @derived JVMS §4.4.1 constant-pool class ref lazy resolver & cache
+priv fn ClientVm.ensure_cp_class(mut vm: ClientVm, cid: u32, cp_idx: u64) fails { VmError } {
+    if !vm.classes.view_of()[cid.to_u64()].cp_cache.view_of()[cp_idx].owner.is_empty() {
+        return
+    }
+    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+    let target = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cp_idx.to_u16()) catch {
+        err => fail .ClassFormat { name: move cname, err }
+    }
+    let is_bnd = is_boundary_owner(target)
+    vm.classes[cid.to_u64()].cp_cache[cp_idx].owner = move target
+    vm.classes[cid.to_u64()].cp_cache[cp_idx].is_boundary = is_bnd
+    if vm.classes.view_of()[cid.to_u64()].cp_cache.view_of()[cp_idx].kind == 0u8 {
+        vm.classes[cid.to_u64()].cp_cache[cp_idx].kind = 2u8
+    }
+}
+
+/// @derived JVMS §6.5.ldc constant-pool literal lazy resolver & string/class interner
+priv fn ClientVm.ensure_cp_const(mut vm: ClientVm, cid: u32, cp_idx: u64) -> JvmVal fails { VmError } {
+    if vm.classes.view_of()[cid.to_u64()].cp_cache.view_of()[cp_idx].kind == 3u8 {
+        return vm.classes.view_of()[cid.to_u64()].cp_cache.view_of()[cp_idx].const_val
+    }
+    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+    let cp = vm.classes.view_of()[cid.to_u64()].cf.cp.view_of()
+    let v: JvmVal = match cp[cp_idx] {
+        .Integer { value } => jval_int(value)
+        .Float { bits } => .Float { bits }
+        .Long { value } => jval_long(value)
+        .Double { bits } => .Double { bits }
+        .StringRef { string_index } => {
+            let s = cp_utf8(cp, string_index) catch { err => fail .ClassFormat { name: move cname, err } }
+            .Ref { id: vm.heap.alloc_string(move s) }
+        }
+        .Class { name_index } => {
+            let cn = cp_utf8(cp, name_index) catch { err => fail .ClassFormat { name: move cname, err } }
+            .Ref { id: vm.heap.intern_class_obj(cn) }
+        }
+        _ => jval_null()
+    }
+    vm.classes[cid.to_u64()].cp_cache[cp_idx].kind = 3u8
+    vm.classes[cid.to_u64()].cp_cache[cp_idx].const_val = v
+    v
+}
+
+/// @derived JVMS §4.7.3 binary search mapping byte PC to decoded instruction index (for switches)
+priv fn find_ip_for_pc(insns: [DecodedInsn], target_pc: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = insns.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mp = insns[mid].pc
+        if mp == target_pc {
+            return mid
+        }
+        if mp < target_pc {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// @derived JVMS §6.5 single-pass bytecode pre-decoder normalizing opcodes & resolving branch IPs
+priv fn ClientVm.ensure_method_decoded(mut vm: ClientVm, cid: u32, mi: u32) fails { VmError } {
+    if vm.classes.view_of()[cid.to_u64()].decoded_methods.view_of()[mi.to_u64()] is .Some(_) {
+        return
+    }
     let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
     let mname = vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].name.clone()
     let mdesc = vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].descriptor.clone()
-    let loc_label = "$cname.$mname$mdesc"
-
-    let (max_locals, bc_len) = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-        .Some(c) => (c.max_locals.to_u64(), c.bytecode.len())
+    let mflags = vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].access_flags
+    let (max_locals, max_stack, bc_len) = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
+        .Some(c) => (c.max_locals.to_u64(), c.max_stack.to_u64(), c.bytecode.len())
         .None => fail .NativeBoundaryMissing { owner: move cname, name: move mname, descriptor: move mdesc, caller: "direct" }
     }
+    let is_static = (mflags & ACC_STATIC) != 0u16
+    let (pcount_u32, has_cat2, _rv) = inspect_method_desc(mdesc)
+    let param_count = pcount_u32.to_u64() + if is_static { 0u64 } else { 1u64 }
+    let loc_label = "$cname.$mname$mdesc"
 
-    let locals_cap = if max_locals < args.len() * 2u64 + 4u64 { args.len() * 2u64 + 4u64 } else { max_locals }
-    let locals: Vec<JvmVal> = Vec.with_capacity(locals_cap)
-    for _ in 0u64..locals_cap {
-        locals.push(jval_int(0i32))
+    let bc: Vec<u8> = Vec.with_capacity(bc_len)
+    if vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code is .Some(c) {
+        for b in c.bytecode.view_of() {
+            bc.push(b)
+        }
     }
-    let lslot: u64 = 0u64
-    for a in args {
-        locals[lslot] = a
-        lslot += if jval_is_cat2(a) { 2u64 } else { 1u64 }
-    }
-
-    let stack: Vec<JvmVal> = Vec.with_capacity(16u64)
-    vm.call_stack.push(loc_label.clone())
-    defer {
-        let _popped = vm.call_stack.pop() catch { NotFound => "<empty>" }
+    let bcv = bc.view_of()
+    let pc_to_ip: Vec<i32> = Vec.with_capacity(bc_len + 1u64)
+    for _ in 0u64..(bc_len + 1u64) {
+        pc_to_ip.push(-1i32)
     }
 
+    let insns: Vec<DecodedInsn> = Vec.with_capacity(bc_len / 2u64 + 4u64)
     let pc: u64 = 0u64
     while pc < bc_len {
-        vm.ops_executed += 1u64
-        if vm.max_steps > 0u64 && vm.ops_executed > vm.max_steps {
-            if vm.error_call_stack.is_empty() {
-                for f in vm.call_stack.view_of() {
-                    vm.error_call_stack.push(f.clone())
-                }
-            }
-            fail .StepLimitExceeded { steps: vm.ops_executed }
-        }
-        let op = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-            .Some(c) => c.bytecode.view_of()[pc]
-            .None => 0xb1u8
-        }
-
-        // Dispatch JVMS §6.5 opcodes
+        let ip = insns.len().to_i32()
+        pc_to_ip[pc] = ip
+        let op = bcv[pc]
+        let opc = pc.to_u32()
         if op == 0x00u8 {
-            pc += 1u64
-        } else if op == 0x01u8 {
-            stack.push(jval_null())
+            insns.push(DecodedInsn { op: 0x00u8, a: 0u16, b: 0i32, c: 0i32, pc: opc })
             pc += 1u64
         } else if op >= 0x02u8 && op <= 0x08u8 {
-            stack.push(jval_int(op.to_i32() - 3i32))
+            insns.push(DecodedInsn { op: 0x10u8, a: 0u16, b: op.to_i32() - 3i32, c: 0i32, pc: opc })
             pc += 1u64
         } else if op == 0x09u8 || op == 0x0au8 {
-            stack.push(jval_long((op - 0x09u8).to_i64()))
-            pc += 1u64
-        } else if op == 0x0bu8 {
-            stack.push(jval_float(0.0f32))
-            pc += 1u64
-        } else if op == 0x0cu8 {
-            stack.push(jval_float(1.0f32))
-            pc += 1u64
-        } else if op == 0x0du8 {
-            stack.push(jval_float(2.0f32))
-            pc += 1u64
-        } else if op == 0x0eu8 {
-            stack.push(jval_double(0.0f64))
-            pc += 1u64
-        } else if op == 0x0fu8 {
-            stack.push(jval_double(1.0f64))
+            insns.push(DecodedInsn { op: 0x09u8, a: 0u16, b: (op - 0x09u8).to_i32(), c: 0i32, pc: opc })
             pc += 1u64
         } else if op == 0x10u8 {
-            let v = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => c.bytecode.view_of()[pc + 1u64].to_i8().to_i32()
-                .None => 0i32
-            }
-            stack.push(jval_int(v))
+            insns.push(DecodedInsn { op: 0x10u8, a: 0u16, b: bcv[pc + 1u64].to_i8().to_i32(), c: 0i32, pc: opc })
             pc += 2u64
         } else if op == 0x11u8 {
-            let v = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
-                .None => 0i32
-            }
-            stack.push(jval_int(v))
+            insns.push(DecodedInsn { op: 0x10u8, a: 0u16, b: bc_i16(bcv, pc + 1u64), c: 0i32, pc: opc })
             pc += 3u64
-        } else if op == 0x12u8 || op == 0x13u8 || op == 0x14u8 {
-            let cidx: u16 = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => if op == 0x12u8 { c.bytecode.view_of()[pc + 1u64].to_u16() } else { bc_u16(c.bytecode.view_of(), pc + 1u64) }
-                .None => 0u16
-            }
-            let cp = vm.classes.view_of()[cid.to_u64()].cf.cp.view_of()
-            let v: JvmVal = match cp[cidx.to_u64()] {
-                .Integer { value } => jval_int(value)
-                .Float { bits } => .Float { bits }
-                .Long { value } => jval_long(value)
-                .Double { bits } => .Double { bits }
-                .StringRef { string_index } => {
-                    let s = cp_utf8(cp, string_index) catch { err => fail .ClassFormat { name: cname.clone(), err } }
-                    .Ref { id: vm.heap.alloc_string(move s) }
-                }
-                .Class { name_index } => {
-                    let cn = cp_utf8(cp, name_index) catch { err => fail .ClassFormat { name: cname.clone(), err } }
-                    .Ref { id: vm.heap.intern_class_obj(cn) }
-                }
-                _ => jval_null()
-            }
-            stack.push(v)
-            pc += if op == 0x12u8 { 2u64 } else { 3u64 }
+        } else if op == 0x12u8 {
+            insns.push(DecodedInsn { op: 0x12u8, a: bcv[pc + 1u64].to_u16(), b: 0i32, c: 0i32, pc: opc })
+            pc += 2u64
+        } else if op == 0x13u8 || op == 0x14u8 {
+            insns.push(DecodedInsn { op: 0x12u8, a: bc_u16(bcv, pc + 1u64), b: 0i32, c: 0i32, pc: opc })
+            pc += 3u64
         } else if op >= 0x15u8 && op <= 0x19u8 {
-            let idx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => c.bytecode.view_of()[pc + 1u64].to_u64()
-                .None => 0u64
-            }
-            stack.push(locals.view_of()[idx])
+            insns.push(DecodedInsn { op: 0x15u8, a: bcv[pc + 1u64].to_u16(), b: 0i32, c: 0i32, pc: opc })
             pc += 2u64
         } else if op >= 0x1au8 && op <= 0x2du8 {
-            let idx = ((op - 0x1au8) % 4u8).to_u64()
-            stack.push(locals.view_of()[idx])
+            insns.push(DecodedInsn { op: 0x15u8, a: ((op - 0x1au8) % 4u8).to_u16(), b: 0i32, c: 0i32, pc: opc })
             pc += 1u64
         } else if op >= 0x2eu8 && op <= 0x35u8 {
-            let aidx = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            let aref = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
-            if aref == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
-            let ui = aidx.to_u64()
-            let val: JvmVal = match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
-                .IntArray { idx } => jval_int(vm.heap.int_arrays.view_of()[idx.to_u64()].view_of()[ui])
-                .LongArray { idx } => jval_long(vm.heap.long_arrays.view_of()[idx.to_u64()].view_of()[ui])
-                .FloatArray { idx } => .Float { bits: vm.heap.float_arrays.view_of()[idx.to_u64()].view_of()[ui] }
-                .DoubleArray { idx } => .Double { bits: vm.heap.double_arrays.view_of()[idx.to_u64()].view_of()[ui] }
-                .RefArray { idx } => .Ref { id: vm.heap.ref_arrays.view_of()[idx.to_u64()].items.view_of()[ui] }
-                .ByteArray { idx } => jval_int(vm.heap.byte_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i8().to_i32())
-                .CharArray { idx } => jval_int(vm.heap.char_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i32())
-                .ShortArray { idx } => jval_int(vm.heap.short_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i32())
-                _ => fail .TypeMismatch { detail: "array load on non-array" }
-            }
-            stack.push(val)
+            insns.push(DecodedInsn { op: 0x2eu8, a: 0u16, b: 0i32, c: 0i32, pc: opc })
             pc += 1u64
         } else if op >= 0x36u8 && op <= 0x3au8 {
-            let idx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => c.bytecode.view_of()[pc + 1u64].to_u64()
-                .None => 0u64
-            }
-            locals[idx] = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            insns.push(DecodedInsn { op: 0x36u8, a: bcv[pc + 1u64].to_u16(), b: 0i32, c: 0i32, pc: opc })
             pc += 2u64
         } else if op >= 0x3bu8 && op <= 0x4eu8 {
-            let idx = ((op - 0x3bu8) % 4u8).to_u64()
-            locals[idx] = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+            insns.push(DecodedInsn { op: 0x36u8, a: ((op - 0x3bu8) % 4u8).to_u16(), b: 0i32, c: 0i32, pc: opc })
             pc += 1u64
         } else if op >= 0x4fu8 && op <= 0x56u8 {
-            let val = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            let aidx = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            let aref = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
-            if aref == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
-            let ui = aidx.to_u64()
-            match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
-                .IntArray { idx } => vm.heap.int_arrays[idx.to_u64()][ui] = match val { .Int { v } => v, _ => 0i32 }
-                .LongArray { idx } => vm.heap.long_arrays[idx.to_u64()][ui] = match val { .Long { v } => v, _ => 0i64 }
-                .FloatArray { idx } => vm.heap.float_arrays[idx.to_u64()][ui] = match val { .Float { bits } => bits, _ => 0u32 }
-                .DoubleArray { idx } => vm.heap.double_arrays[idx.to_u64()][ui] = match val { .Double { bits } => bits, _ => 0u64 }
-                .RefArray { idx } => vm.heap.ref_arrays[idx.to_u64()].items[ui] = match val { .Ref { id } => id, _ => 0u32 }
-                .ByteArray { idx } => vm.heap.byte_arrays[idx.to_u64()][ui] = match val { .Int { v } => (v & 0xffi32).to_u8(), _ => 0u8 }
-                .CharArray { idx } => vm.heap.char_arrays[idx.to_u64()][ui] = match val { .Int { v } => (v & 0xffffi32).to_u16(), _ => 0u16 }
-                .ShortArray { idx } => vm.heap.short_arrays[idx.to_u64()][ui] = match val { .Int { v } => v.to_i16(), _ => 0i16 }
-                _ => fail .TypeMismatch { detail: "array store on non-array" }
-            }
-            pc += 1u64
-        } else if op == 0x57u8 {
-            let _ = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            pc += 1u64
-        } else if op == 0x58u8 {
-            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            if !jval_is_cat2(v1) {
-                let _ = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            }
-            pc += 1u64
-        } else if op == 0x59u8 {
-            let v = stack.view_of()[stack.len() - 1u64]
-            stack.push(v)
-            pc += 1u64
-        } else if op == 0x5au8 {
-            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            stack.push(v1)
-            stack.push(v2)
-            stack.push(v1)
-            pc += 1u64
-        } else if op == 0x5bu8 {
-            // dup_x2
-            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            if jval_is_cat2(v2) {
-                stack.push(v1)
-                stack.push(v2)
-                stack.push(v1)
-            } else {
-                let v3 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                stack.push(v1)
-                stack.push(v3)
-                stack.push(v2)
-                stack.push(v1)
-            }
-            pc += 1u64
-        } else if op == 0x5cu8 {
-            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            if jval_is_cat2(v1) {
-                stack.push(v1)
-                stack.push(v1)
-            } else {
-                let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                stack.push(v2)
-                stack.push(v1)
-                stack.push(v2)
-                stack.push(v1)
-            }
-            pc += 1u64
-        } else if op == 0x5du8 {
-            // dup2_x1
-            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            if jval_is_cat2(v1) {
-                let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                stack.push(v1)
-                stack.push(v2)
-                stack.push(v1)
-            } else {
-                let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                let v3 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                stack.push(v2)
-                stack.push(v1)
-                stack.push(v3)
-                stack.push(v2)
-                stack.push(v1)
-            }
-            pc += 1u64
-        } else if op == 0x5eu8 {
-            // dup2_x2
-            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            if jval_is_cat2(v1) {
-                let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                if jval_is_cat2(v2) {
-                    stack.push(v1)
-                    stack.push(v2)
-                    stack.push(v1)
-                } else {
-                    let v3 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                    stack.push(v1)
-                    stack.push(v3)
-                    stack.push(v2)
-                    stack.push(v1)
-                }
-            } else {
-                let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                let v3 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                if jval_is_cat2(v3) {
-                    stack.push(v2)
-                    stack.push(v1)
-                    stack.push(v3)
-                    stack.push(v2)
-                    stack.push(v1)
-                } else {
-                    let v4 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                    stack.push(v2)
-                    stack.push(v1)
-                    stack.push(v4)
-                    stack.push(v3)
-                    stack.push(v2)
-                    stack.push(v1)
-                }
-            }
-            pc += 1u64
-        } else if op == 0x5fu8 {
-            let v1 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            let v2 = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            stack.push(v1)
-            stack.push(v2)
-            pc += 1u64
-        } else if op == 0x60u8 || op == 0x64u8 || op == 0x68u8 || op == 0x6cu8 || op == 0x70u8
-            || op == 0x78u8 || op == 0x7au8 || op == 0x7cu8 || op == 0x7eu8 || op == 0x80u8 || op == 0x82u8
-        {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            let r = if op == 0x60u8 { i32_add(a, b) }
-                else if op == 0x64u8 { i32_sub(a, b) }
-                else if op == 0x68u8 { i32_mul(a, b) }
-                else if op == 0x6cu8 { if b == 0i32 { fail .Arithmetic { detail: "idiv by zero" } } else { a / b } }
-                else if op == 0x70u8 { if b == 0i32 { fail .Arithmetic { detail: "irem by zero" } } else { a % b } }
-                else if op == 0x78u8 { (a.to_u32() << (b.to_u32() & 31u32)).to_i32() }
-                else if op == 0x7au8 { a >> (b.to_u32() & 31u32).to_i32() }
-                else if op == 0x7cu8 { (a.to_u32() >> (b.to_u32() & 31u32)).to_i32() }
-                else if op == 0x7eu8 { a & b }
-                else if op == 0x80u8 { a | b }
-                else { a ^ b }
-            stack.push(jval_int(r))
-            pc += 1u64
-        } else if op == 0x61u8 || op == 0x65u8 || op == 0x69u8 || op == 0x6du8 || op == 0x71u8 || op == 0x7fu8 || op == 0x81u8 || op == 0x83u8 {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            let r = if op == 0x61u8 { i64_add(a, b) }
-                else if op == 0x65u8 { i64_sub(a, b) }
-                else if op == 0x69u8 { i64_mul(a, b) }
-                else if op == 0x6du8 { if b == 0i64 { fail .Arithmetic { detail: "ldiv by zero" } } else { a / b } }
-                else if op == 0x71u8 { if b == 0i64 { fail .Arithmetic { detail: "lrem by zero" } } else { a % b } }
-                else if op == 0x7fu8 { a & b }
-                else if op == 0x81u8 { a | b }
-                else { a ^ b }
-            stack.push(jval_long(r))
-            pc += 1u64
-        } else if op == 0x74u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            stack.push(jval_int(i32_neg(a)))
-            pc += 1u64
-        } else if op == 0x75u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            stack.push(jval_long(i64_neg(a)))
-            pc += 1u64
-        } else if op == 0x76u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            stack.push(jval_float(0.0f32 - a))
-            pc += 1u64
-        } else if op == 0x77u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            stack.push(jval_double(0.0f64 - a))
-            pc += 1u64
-        } else if op == 0x72u8 {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 1.0f32 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            let q = std.f64.trunc((a / b).to_f64()).to_f32()
-            stack.push(jval_float(a - q * b))
-            pc += 1u64
-        } else if op == 0x73u8 {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 1.0f64 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            let q = std.f64.trunc(a / b)
-            stack.push(jval_double(a - q * b))
-            pc += 1u64
-        } else if op == 0x79u8 || op == 0x7bu8 || op == 0x7du8 {
-            let s = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_u64() & 63u64, _ => 0u64 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            let r = if op == 0x79u8 { (a.to_u64() << s).to_i64() }
-                else if op == 0x7bu8 { a >> s.to_i64() }
-                else { (a.to_u64() >> s).to_i64() }
-            stack.push(jval_long(r))
+            insns.push(DecodedInsn { op: 0x4fu8, a: 0u16, b: 0i32, c: 0i32, pc: opc })
             pc += 1u64
         } else if op == 0x84u8 {
-            let (lidx, inc) = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => (c.bytecode.view_of()[pc + 1u64].to_u64(), c.bytecode.view_of()[pc + 2u64].to_i8().to_i32())
-                .None => (0u64, 0i32)
-            }
-            let cur = match locals.view_of()[lidx] { .Int { v } => v, _ => 0i32 }
-            locals[lidx] = jval_int(i32_add(cur, inc))
+            insns.push(DecodedInsn { op: 0x84u8, a: bcv[pc + 1u64].to_u16(), b: bcv[pc + 2u64].to_i8().to_i32(), c: 0i32, pc: opc })
             pc += 3u64
-        } else if op == 0x85u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            stack.push(jval_long(a.to_i64()))
+        } else if op >= 0x99u8 && op <= 0xa7u8 || op == 0xc6u8 || op == 0xc7u8 {
+            let off = bc_i16(bcv, pc + 1u64)
+            let tgt_pc = (pc.to_i64() + off.to_i64()).to_i32()
+            insns.push(DecodedInsn { op, a: 0u16, b: tgt_pc, c: 0i32, pc: opc })
+            pc += 3u64
+        } else if op == 0xaau8 {
+            let pad = ((pc + 4u64) / 4u64) * 4u64
+            let low = bc_i32(bcv, pad + 4u64)
+            let high = bc_i32(bcv, pad + 8u64)
+            let n = if high >= low { (high - low + 1i32).to_u64() } else { 0u64 }
+            insns.push(DecodedInsn { op: 0xaau8, a: 0u16, b: pad.to_i32(), c: 0i32, pc: opc })
+            pc = pad + 12u64 + n * 4u64
+        } else if op == 0xabu8 {
+            let pad = ((pc + 4u64) / 4u64) * 4u64
+            let npairs = bc_i32(bcv, pad + 4u64)
+            let n = if npairs > 0i32 { npairs.to_u64() } else { 0u64 }
+            insns.push(DecodedInsn { op: 0xabu8, a: 0u16, b: pad.to_i32(), c: 0i32, pc: opc })
+            pc = pad + 8u64 + n * 8u64
+        } else if op == 0xacu8 || op == 0xadu8 || op == 0xaeu8 || op == 0xafu8 || op == 0xb0u8 {
+            insns.push(DecodedInsn { op: 0xacu8, a: 0u16, b: 0i32, c: 0i32, pc: opc })
             pc += 1u64
-        } else if op == 0x86u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            stack.push(jval_float(a.to_f32()))
-            pc += 1u64
-        } else if op == 0x87u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            stack.push(jval_double(a.to_f64()))
-            pc += 1u64
-        } else if op == 0x88u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            stack.push(jval_int(a.to_i32()))
-            pc += 1u64
-        } else if op == 0x89u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            stack.push(jval_float(a.to_f32()))
-            pc += 1u64
-        } else if op == 0x8au8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            stack.push(jval_double(a.to_f64()))
-            pc += 1u64
-        } else if op == 0x8bu8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            stack.push(jval_int(a.to_i32()))
-            pc += 1u64
-        } else if op == 0x8cu8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            stack.push(jval_long(a.to_i64()))
-            pc += 1u64
-        } else if op == 0x8du8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            stack.push(jval_double(a.to_f64()))
-            pc += 1u64
-        } else if op == 0x8eu8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            stack.push(jval_int(a.to_i32()))
-            pc += 1u64
-        } else if op == 0x8fu8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            stack.push(jval_long(a.to_i64()))
-            pc += 1u64
-        } else if op == 0x90u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            stack.push(jval_float(a.to_f32()))
-            pc += 1u64
-        } else if op == 0x62u8 || op == 0x66u8 || op == 0x6au8 || op == 0x6eu8 {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            let r = if op == 0x62u8 { a + b } else if op == 0x66u8 { a - b } else if op == 0x6au8 { a * b } else { a / b }
-            stack.push(jval_float(r))
-            pc += 1u64
-        } else if op == 0x63u8 || op == 0x67u8 || op == 0x6bu8 || op == 0x6fu8 {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            let r = if op == 0x63u8 { a + b } else if op == 0x67u8 { a - b } else if op == 0x6bu8 { a * b } else { a / b }
-            stack.push(jval_double(r))
-            pc += 1u64
-        } else if op == 0x95u8 || op == 0x96u8 {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
-            let r = if a < b { -1i32 } else if a > b { 1i32 } else if a == b { 0i32 } else if op == 0x96u8 { 1i32 } else { -1i32 }
-            stack.push(jval_int(r))
-            pc += 1u64
-        } else if op == 0x97u8 || op == 0x98u8 {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
-            let r = if a < b { -1i32 } else if a > b { 1i32 } else if a == b { 0i32 } else if op == 0x98u8 { 1i32 } else { -1i32 }
-            stack.push(jval_int(r))
-            pc += 1u64
-        } else if op == 0x91u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_i8().to_i32(), _ => 0i32 }
-            stack.push(jval_int(a))
-            pc += 1u64
-        } else if op == 0x92u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v & 0xffffi32, _ => 0i32 }
-            stack.push(jval_int(a))
-            pc += 1u64
-        } else if op == 0x93u8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_i16().to_i32(), _ => 0i32 }
-            stack.push(jval_int(a))
-            pc += 1u64
-        } else if op == 0x94u8 {
-            let b = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Long { v } => v, _ => 0i64 }
-            stack.push(jval_int(if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }))
-            pc += 1u64
-        } else if op >= 0x99u8 && op <= 0x9eu8 {
-            let a = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            let take = match op {
-                0x99u8 => a == 0i32
-                0x9au8 => a != 0i32
-                0x9bu8 => a < 0i32
-                0x9cu8 => a >= 0i32
-                0x9du8 => a > 0i32
-                _ => a <= 0i32
+        } else if op == 0xb2u8 || op == 0xb3u8 || op == 0xb4u8 || op == 0xb5u8
+            || op == 0xb6u8 || op == 0xb7u8 || op == 0xb8u8
+            || op == 0xbbu8 || op == 0xbdu8 || op == 0xc0u8 || op == 0xc1u8
+        {
+            insns.push(DecodedInsn { op, a: bc_u16(bcv, pc + 1u64), b: 0i32, c: 0i32, pc: opc })
+            pc += 3u64
+        } else if op == 0xb9u8 || op == 0xbau8 {
+            insns.push(DecodedInsn { op, a: bc_u16(bcv, pc + 1u64), b: 0i32, c: 0i32, pc: opc })
+            pc += 5u64
+        } else if op == 0xbcu8 {
+            insns.push(DecodedInsn { op: 0xbcu8, a: bcv[pc + 1u64].to_u16(), b: 0i32, c: 0i32, pc: opc })
+            pc += 2u64
+        } else if op == 0xc4u8 {
+            let sub = bcv[pc + 1u64]
+            let idx = bc_u16(bcv, pc + 2u64)
+            if sub == 0x84u8 {
+                insns.push(DecodedInsn { op: 0x84u8, a: idx, b: bc_i16(bcv, pc + 4u64), c: 0i32, pc: opc })
+                pc += 6u64
+            } else if sub >= 0x15u8 && sub <= 0x19u8 {
+                insns.push(DecodedInsn { op: 0x15u8, a: idx, b: 0i32, c: 0i32, pc: opc })
+                pc += 4u64
+            } else {
+                insns.push(DecodedInsn { op: 0x36u8, a: idx, b: 0i32, c: 0i32, pc: opc })
+                pc += 4u64
             }
-            if take {
-                let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                    .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
-                    .None => 3i32
+        } else if op == 0xc5u8 {
+            insns.push(DecodedInsn { op: 0xc5u8, a: bc_u16(bcv, pc + 1u64), b: bcv[pc + 3u64].to_i32(), c: 0i32, pc: opc })
+            pc += 4u64
+        } else if op == 0xc8u8 {
+            let off = bc_i32(bcv, pc + 1u64)
+            let tgt_pc = (pc.to_i64() + off.to_i64()).to_i32()
+            insns.push(DecodedInsn { op: 0xa7u8, a: 0u16, b: tgt_pc, c: 0i32, pc: opc })
+            pc += 5u64
+        } else {
+            insns.push(DecodedInsn { op, a: 0u16, b: 0i32, c: 0i32, pc: opc })
+            pc += 1u64
+        }
+    }
+
+    // Resolve branch target byte PCs directly to instruction indices (O(1) jumps).
+    let n_insns = insns.len()
+    let p2i = pc_to_ip.view_of()
+    for ii in 0u64..n_insns {
+        let op = insns.view_of()[ii].op
+        if (op >= 0x99u8 && op <= 0xa7u8) || op == 0xc6u8 || op == 0xc7u8 {
+            let tpc = insns.view_of()[ii].b
+            if tpc >= 0i32 && tpc.to_u64() < p2i.len() {
+                let tip = p2i[tpc.to_u64()]
+                if tip >= 0i32 {
+                    insns[ii].b = tip
                 }
-                pc = (pc.to_i64() + off.to_i64()).to_u64()
-            } else {
-                pc += 3u64
             }
-        } else if op >= 0x9fu8 && op <= 0xa6u8 {
-            let b = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            let a = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            let take = if op == 0xa5u8 || op == 0xa6u8 {
-                let ra = match a { .Ref { id } => id, _ => 0u32 }
-                let rb = match b { .Ref { id } => id, _ => 0u32 }
-                if op == 0xa5u8 { ra == rb } else { ra != rb }
-            } else {
-                let ia = match a { .Int { v } => v, _ => 0i32 }
-                let ib = match b { .Int { v } => v, _ => 0i32 }
-                match op {
+        }
+    }
+
+    let exc_handlers: Vec<DecodedExcHandler> = []
+    if vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code is .Some(c) {
+        for hdl in c.exception_table.view_of() {
+            let hpc = hdl.handler_pc.to_u64()
+            let hip = if hpc < p2i.len() && p2i[hpc] >= 0i32 { p2i[hpc].to_u32() } else { 0u32 }
+            exc_handlers.push(DecodedExcHandler {
+                start_pc: hdl.start_pc.to_u32(),
+                end_pc: hdl.end_pc.to_u32(),
+                handler_ip: hip,
+                catch_type: hdl.catch_type,
+            })
+        }
+    }
+
+    let insn_base = vm.all_insns.len()
+    let insn_len = insns.len()
+    for di in insns.view_of() {
+        vm.all_insns.push(di)
+    }
+
+    vm.classes[cid.to_u64()].decoded_methods[mi.to_u64()] = .Some(DecodedCode {
+        insn_base,
+        insn_len,
+        exc_handlers: move exc_handlers,
+        max_locals,
+        max_stack,
+        has_cat2_args: has_cat2,
+        param_count,
+        loc_label: move loc_label,
+    })
+}
+
+/// @derived JVMS §6.5 exception handler lookup for an uncaught throw at byte `cur_pc`
+priv fn ClientVm.find_exc_handler_ip(vm: ClientVm, cid: u32, mi: u32, cur_pc: u32, ref_id: u32) -> Option<u64> fails { VmError } {
+    if vm.classes.view_of()[cid.to_u64()].decoded_methods.view_of()[mi.to_u64()] is .Some(dc) {
+        let hs = dc.exc_handlers.view_of()
+        for hi in 0u64..hs.len() {
+            let hdl = hs[hi]
+            if cur_pc >= hdl.start_pc && cur_pc < hdl.end_pc {
+                let matches = if hdl.catch_type == 0u16 {
+                    true
+                } else {
+                    let cname = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+                    let ctype = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), hdl.catch_type) catch {
+                        err => fail .ClassFormat { name: move cname, err }
+                    }
+                    vm.ref_instanceof(ref_id, ctype)
+                }
+                if matches {
+                    return .Some(hdl.handler_ip.to_u64())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// @derived JVMS §6.5 lazy error call-stack recorder
+priv fn ClientVm.capture_error_stack(mut vm: ClientVm) {
+    if vm.error_call_stack.is_empty() {
+        let fcs = vm.format_call_stack_vec()
+        for f in fcs.view_of() {
+            vm.error_call_stack.push(f.clone())
+        }
+    }
+}
+
+/// @derived JVMS §6.5 core pre-decoded frame interpreter with contiguous stack & monomorphic ICs
+priv fn ClientVm.exec_frame(
+    mut vm: ClientVm,
+    cid: u32,
+    mi: u32,
+    arg_base: u64,
+    arg_count: u64,
+) -> Option<JvmVal> needs { GlWglHost } fails { VmError } {
+    vm.ensure_method_decoded(cid, mi)?
+    let (insn_base, bc_len, raw_max_locals, max_stack, has_cat2_args, has_exc) = match vm.classes.view_of()[cid.to_u64()].decoded_methods.view_of()[mi.to_u64()] {
+        .Some(dc) => (dc.insn_base, dc.insn_len, dc.max_locals, dc.max_stack, dc.has_cat2_args, !dc.exc_handlers.is_empty())
+        .None => return .None
+    }
+
+    let min_locals = arg_count * 2u64 + 4u64
+    let locals_len = if raw_max_locals < min_locals { min_locals } else { raw_max_locals }
+    let locals_base: u64 = if has_cat2_args && arg_count > 0u64 { arg_base + arg_count } else { arg_base }
+    let stack_base = locals_base + locals_len
+    let needed = stack_base + max_stack + 8u64
+    while vm.eval_stack.len() < needed {
+        vm.eval_stack.push(jval_null())
+    }
+    if has_cat2_args && arg_count > 0u64 {
+        let lslot = locals_base
+        for ai in 0u64..arg_count {
+            let av = vm.eval_stack.view_of()[arg_base + ai]
+            vm.eval_stack[lslot] = av
+            lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+        }
+    }
+
+    let prev_eval_sp = vm.eval_sp
+    vm.eval_sp = stack_base
+    vm.prof_frames += 1u64
+    vm.call_frames.push((cid, mi))
+    defer {
+        let _p = vm.call_frames.pop() catch { NotFound => (0u32, 0u32) }
+        vm.eval_sp = prev_eval_sp
+    }
+
+    let sp = stack_base
+    let ip: u64 = 0u64
+    let cu = cid.to_u64()
+    let mu = mi.to_u64()
+    let max_steps = vm.max_steps
+    let ops = vm.ops_executed
+
+    while ip < bc_len {
+        ops += 1u64
+        if max_steps > 0u64 && ops > max_steps {
+            vm.ops_executed = ops
+            vm.capture_error_stack()
+            fail .StepLimitExceeded { steps: ops }
+        }
+        let insn = vm.all_insns.view_of()[insn_base + ip]
+        let op = insn.op
+
+        match op {
+            0x00u8 => { ip += 1u64 }
+            0x01u8 => { vm.eval_stack[sp] = jval_null(); sp += 1u64; ip += 1u64 }
+            0x09u8 => { vm.eval_stack[sp] = jval_long(insn.b.to_i64()); sp += 1u64; ip += 1u64 }
+            0x0bu8 => { vm.eval_stack[sp] = jval_float(0.0f32); sp += 1u64; ip += 1u64 }
+            0x0cu8 => { vm.eval_stack[sp] = jval_float(1.0f32); sp += 1u64; ip += 1u64 }
+            0x0du8 => { vm.eval_stack[sp] = jval_float(2.0f32); sp += 1u64; ip += 1u64 }
+            0x0eu8 => { vm.eval_stack[sp] = jval_double(0.0f64); sp += 1u64; ip += 1u64 }
+            0x0fu8 => { vm.eval_stack[sp] = jval_double(1.0f64); sp += 1u64; ip += 1u64 }
+            0x10u8 => { vm.eval_stack[sp] = jval_int(insn.b); sp += 1u64; ip += 1u64 }
+            0x12u8 => {
+                let v = vm.ensure_cp_const(cid, insn.a.to_u64())?
+                vm.eval_stack[sp] = v
+                sp += 1u64
+                ip += 1u64
+            }
+            0x15u8 => {
+                vm.eval_stack[sp] = vm.eval_stack.view_of()[locals_base + insn.a.to_u64()]
+                sp += 1u64
+                ip += 1u64
+            }
+            0x2eu8 => {
+                sp -= 1u64
+                let aidx = match vm.eval_stack.view_of()[sp] { .Int { v } => v, _ => 0i32 }
+                sp -= 1u64
+                let aref = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                if aref == 0u32 { fail .NullPointer { pc: insn.pc.to_u64(), location: vm.frame_label(cid, mi) } }
+                let ui = aidx.to_u64()
+                let val: JvmVal = match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
+                    .IntArray { idx } => jval_int(vm.heap.int_arrays.view_of()[idx.to_u64()].view_of()[ui])
+                    .LongArray { idx } => jval_long(vm.heap.long_arrays.view_of()[idx.to_u64()].view_of()[ui])
+                    .FloatArray { idx } => .Float { bits: vm.heap.float_arrays.view_of()[idx.to_u64()].view_of()[ui] }
+                    .DoubleArray { idx } => .Double { bits: vm.heap.double_arrays.view_of()[idx.to_u64()].view_of()[ui] }
+                    .RefArray { idx } => .Ref { id: vm.heap.ref_arrays.view_of()[idx.to_u64()].items.view_of()[ui] }
+                    .ByteArray { idx } => jval_int(vm.heap.byte_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i8().to_i32())
+                    .CharArray { idx } => jval_int(vm.heap.char_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i32())
+                    .ShortArray { idx } => jval_int(vm.heap.short_arrays.view_of()[idx.to_u64()].view_of()[ui].to_i32())
+                    _ => fail .TypeMismatch { detail: "array load on non-array" }
+                }
+                vm.eval_stack[sp] = val
+                sp += 1u64
+                ip += 1u64
+            }
+            0x36u8 => {
+                sp -= 1u64
+                vm.eval_stack[locals_base + insn.a.to_u64()] = vm.eval_stack.view_of()[sp]
+                ip += 1u64
+            }
+            0x4fu8 => {
+                sp -= 1u64
+                let val = vm.eval_stack.view_of()[sp]
+                sp -= 1u64
+                let aidx = match vm.eval_stack.view_of()[sp] { .Int { v } => v, _ => 0i32 }
+                sp -= 1u64
+                let aref = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                if aref == 0u32 { fail .NullPointer { pc: insn.pc.to_u64(), location: vm.frame_label(cid, mi) } }
+                let ui = aidx.to_u64()
+                match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
+                    .IntArray { idx } => vm.heap.int_arrays[idx.to_u64()][ui] = match val { .Int { v } => v, _ => 0i32 }
+                    .LongArray { idx } => vm.heap.long_arrays[idx.to_u64()][ui] = match val { .Long { v } => v, _ => 0i64 }
+                    .FloatArray { idx } => vm.heap.float_arrays[idx.to_u64()][ui] = match val { .Float { bits } => bits, _ => 0u32 }
+                    .DoubleArray { idx } => vm.heap.double_arrays[idx.to_u64()][ui] = match val { .Double { bits } => bits, _ => 0u64 }
+                    .RefArray { idx } => vm.heap.ref_arrays[idx.to_u64()].items[ui] = match val { .Ref { id } => id, _ => 0u32 }
+                    .ByteArray { idx } => vm.heap.byte_arrays[idx.to_u64()][ui] = match val { .Int { v } => (v & 0xffi32).to_u8(), _ => 0u8 }
+                    .CharArray { idx } => vm.heap.char_arrays[idx.to_u64()][ui] = match val { .Int { v } => (v & 0xffffi32).to_u16(), _ => 0u16 }
+                    .ShortArray { idx } => vm.heap.short_arrays[idx.to_u64()][ui] = match val { .Int { v } => v.to_i16(), _ => 0i16 }
+                    _ => fail .TypeMismatch { detail: "array store on non-array" }
+                }
+                ip += 1u64
+            }
+            0x57u8 => { sp -= 1u64; ip += 1u64 }
+            0x58u8 => {
+                sp -= 1u64
+                if !jval_is_cat2(vm.eval_stack.view_of()[sp]) { sp -= 1u64 }
+                ip += 1u64
+            }
+            0x59u8 => {
+                vm.eval_stack[sp] = vm.eval_stack.view_of()[sp - 1u64]
+                sp += 1u64
+                ip += 1u64
+            }
+            0x5au8 => {
+                let v1 = vm.eval_stack.view_of()[sp - 1u64]
+                let v2 = vm.eval_stack.view_of()[sp - 2u64]
+                vm.eval_stack[sp - 2u64] = v1
+                vm.eval_stack[sp - 1u64] = v2
+                vm.eval_stack[sp] = v1
+                sp += 1u64
+                ip += 1u64
+            }
+            0x5bu8 => {
+                let v1 = vm.eval_stack.view_of()[sp - 1u64]
+                let v2 = vm.eval_stack.view_of()[sp - 2u64]
+                if jval_is_cat2(v2) {
+                    vm.eval_stack[sp - 2u64] = v1
+                    vm.eval_stack[sp - 1u64] = v2
+                    vm.eval_stack[sp] = v1
+                } else {
+                    let v3 = vm.eval_stack.view_of()[sp - 3u64]
+                    vm.eval_stack[sp - 3u64] = v1
+                    vm.eval_stack[sp - 2u64] = v3
+                    vm.eval_stack[sp - 1u64] = v2
+                    vm.eval_stack[sp] = v1
+                }
+                sp += 1u64
+                ip += 1u64
+            }
+            0x5cu8 => {
+                let v1 = vm.eval_stack.view_of()[sp - 1u64]
+                if jval_is_cat2(v1) {
+                    vm.eval_stack[sp] = v1
+                    sp += 1u64
+                } else {
+                    let v2 = vm.eval_stack.view_of()[sp - 2u64]
+                    vm.eval_stack[sp] = v2
+                    vm.eval_stack[sp + 1u64] = v1
+                    sp += 2u64
+                }
+                ip += 1u64
+            }
+            0x5du8 => {
+                let v1 = vm.eval_stack.view_of()[sp - 1u64]
+                if jval_is_cat2(v1) {
+                    let v2 = vm.eval_stack.view_of()[sp - 2u64]
+                    vm.eval_stack[sp - 2u64] = v1
+                    vm.eval_stack[sp - 1u64] = v2
+                    vm.eval_stack[sp] = v1
+                    sp += 1u64
+                } else {
+                    let v2 = vm.eval_stack.view_of()[sp - 2u64]
+                    let v3 = vm.eval_stack.view_of()[sp - 3u64]
+                    vm.eval_stack[sp - 3u64] = v2
+                    vm.eval_stack[sp - 2u64] = v1
+                    vm.eval_stack[sp - 1u64] = v3
+                    vm.eval_stack[sp] = v2
+                    vm.eval_stack[sp + 1u64] = v1
+                    sp += 2u64
+                }
+                ip += 1u64
+            }
+            0x5eu8 => {
+                let v1 = vm.eval_stack.view_of()[sp - 1u64]
+                if jval_is_cat2(v1) {
+                    let v2 = vm.eval_stack.view_of()[sp - 2u64]
+                    if jval_is_cat2(v2) {
+                        vm.eval_stack[sp - 2u64] = v1
+                        vm.eval_stack[sp - 1u64] = v2
+                        vm.eval_stack[sp] = v1
+                    } else {
+                        let v3 = vm.eval_stack.view_of()[sp - 3u64]
+                        vm.eval_stack[sp - 3u64] = v1
+                        vm.eval_stack[sp - 2u64] = v3
+                        vm.eval_stack[sp - 1u64] = v2
+                        vm.eval_stack[sp] = v1
+                    }
+                    sp += 1u64
+                } else {
+                    let v2 = vm.eval_stack.view_of()[sp - 2u64]
+                    let v3 = vm.eval_stack.view_of()[sp - 3u64]
+                    if jval_is_cat2(v3) {
+                        vm.eval_stack[sp - 3u64] = v2
+                        vm.eval_stack[sp - 2u64] = v1
+                        vm.eval_stack[sp - 1u64] = v3
+                        vm.eval_stack[sp] = v2
+                        vm.eval_stack[sp + 1u64] = v1
+                    } else {
+                        let v4 = vm.eval_stack.view_of()[sp - 4u64]
+                        vm.eval_stack[sp - 4u64] = v2
+                        vm.eval_stack[sp - 3u64] = v1
+                        vm.eval_stack[sp - 2u64] = v4
+                        vm.eval_stack[sp - 1u64] = v3
+                        vm.eval_stack[sp] = v2
+                        vm.eval_stack[sp + 1u64] = v1
+                    }
+                    sp += 2u64
+                }
+                ip += 1u64
+            }
+            0x5fu8 => {
+                let v1 = vm.eval_stack.view_of()[sp - 1u64]
+                let v2 = vm.eval_stack.view_of()[sp - 2u64]
+                vm.eval_stack[sp - 2u64] = v1
+                vm.eval_stack[sp - 1u64] = v2
+                ip += 1u64
+            }
+            0x60u8 | 0x64u8 | 0x68u8 | 0x6cu8 | 0x70u8 | 0x78u8 | 0x7au8 | 0x7cu8 | 0x7eu8 | 0x80u8 | 0x82u8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Int { v } => v, _ => 0i32 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Int { v } => v, _ => 0i32 }
+                let r = match op {
+                    0x60u8 => i32_add(a, b)
+                    0x64u8 => i32_sub(a, b)
+                    0x68u8 => i32_mul(a, b)
+                    0x6cu8 => if b == 0i32 { fail .Arithmetic { detail: "idiv by zero" } } else { a / b }
+                    0x70u8 => if b == 0i32 { fail .Arithmetic { detail: "irem by zero" } } else { a % b }
+                    0x78u8 => (a.to_u32() << (b.to_u32() & 31u32)).to_i32()
+                    0x7au8 => a >> (b.to_u32() & 31u32).to_i32()
+                    0x7cu8 => (a.to_u32() >> (b.to_u32() & 31u32)).to_i32()
+                    0x7eu8 => a & b
+                    0x80u8 => a | b
+                    _ => a ^ b
+                }
+                vm.eval_stack[sp - 1u64] = jval_int(r)
+                ip += 1u64
+            }
+            0x61u8 | 0x65u8 | 0x69u8 | 0x6du8 | 0x71u8 | 0x7fu8 | 0x81u8 | 0x83u8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Long { v } => v, _ => 0i64 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Long { v } => v, _ => 0i64 }
+                let r = match op {
+                    0x61u8 => i64_add(a, b)
+                    0x65u8 => i64_sub(a, b)
+                    0x69u8 => i64_mul(a, b)
+                    0x6du8 => if b == 0i64 { fail .Arithmetic { detail: "ldiv by zero" } } else { a / b }
+                    0x71u8 => if b == 0i64 { fail .Arithmetic { detail: "lrem by zero" } } else { a % b }
+                    0x7fu8 => a & b
+                    0x81u8 => a | b
+                    _ => a ^ b
+                }
+                vm.eval_stack[sp - 1u64] = jval_long(r)
+                ip += 1u64
+            }
+            0x62u8 | 0x66u8 | 0x6au8 | 0x6eu8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                let r = if op == 0x62u8 { a + b } else if op == 0x66u8 { a - b } else if op == 0x6au8 { a * b } else { a / b }
+                vm.eval_stack[sp - 1u64] = jval_float(r)
+                ip += 1u64
+            }
+            0x63u8 | 0x67u8 | 0x6bu8 | 0x6fu8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                let r = if op == 0x63u8 { a + b } else if op == 0x67u8 { a - b } else if op == 0x6bu8 { a * b } else { a / b }
+                vm.eval_stack[sp - 1u64] = jval_double(r)
+                ip += 1u64
+            }
+            0x72u8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Float { bits } => std.f32.from_bits(bits), _ => 1.0f32 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                let q = std.f64.trunc((a / b).to_f64()).to_f32()
+                vm.eval_stack[sp - 1u64] = jval_float(a - q * b)
+                ip += 1u64
+            }
+            0x73u8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Double { bits } => std.f64.from_bits(bits), _ => 1.0f64 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                let q = std.f64.trunc(a / b)
+                vm.eval_stack[sp - 1u64] = jval_double(a - q * b)
+                ip += 1u64
+            }
+            0x74u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Int { v } => v, _ => 0i32 }
+                vm.eval_stack[sp - 1u64] = jval_int(i32_neg(a))
+                ip += 1u64
+            }
+            0x75u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Long { v } => v, _ => 0i64 }
+                vm.eval_stack[sp - 1u64] = jval_long(i64_neg(a))
+                ip += 1u64
+            }
+            0x76u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                vm.eval_stack[sp - 1u64] = jval_float(0.0f32 - a)
+                ip += 1u64
+            }
+            0x77u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                vm.eval_stack[sp - 1u64] = jval_double(0.0f64 - a)
+                ip += 1u64
+            }
+            0x79u8 | 0x7bu8 | 0x7du8 => {
+                sp -= 1u64
+                let s = match vm.eval_stack.view_of()[sp] { .Int { v } => v.to_u64() & 63u64, _ => 0u64 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Long { v } => v, _ => 0i64 }
+                let r = if op == 0x79u8 { (a.to_u64() << s).to_i64() } else if op == 0x7bu8 { a >> s.to_i64() } else { (a.to_u64() >> s).to_i64() }
+                vm.eval_stack[sp - 1u64] = jval_long(r)
+                ip += 1u64
+            }
+            0x84u8 => {
+                let li = locals_base + insn.a.to_u64()
+                let cur = match vm.eval_stack.view_of()[li] { .Int { v } => v, _ => 0i32 }
+                vm.eval_stack[li] = jval_int(i32_add(cur, insn.b))
+                ip += 1u64
+            }
+            0x85u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Int { v } => v, _ => 0i32 }
+                vm.eval_stack[sp - 1u64] = jval_long(a.to_i64())
+                ip += 1u64
+            }
+            0x86u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Int { v } => v, _ => 0i32 }
+                vm.eval_stack[sp - 1u64] = jval_float(a.to_f32())
+                ip += 1u64
+            }
+            0x87u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Int { v } => v, _ => 0i32 }
+                vm.eval_stack[sp - 1u64] = jval_double(a.to_f64())
+                ip += 1u64
+            }
+            0x88u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Long { v } => v, _ => 0i64 }
+                vm.eval_stack[sp - 1u64] = jval_int(a.to_i32())
+                ip += 1u64
+            }
+            0x89u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Long { v } => v, _ => 0i64 }
+                vm.eval_stack[sp - 1u64] = jval_float(a.to_f32())
+                ip += 1u64
+            }
+            0x8au8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Long { v } => v, _ => 0i64 }
+                vm.eval_stack[sp - 1u64] = jval_double(a.to_f64())
+                ip += 1u64
+            }
+            0x8bu8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                vm.eval_stack[sp - 1u64] = jval_int(a.to_i32())
+                ip += 1u64
+            }
+            0x8cu8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                vm.eval_stack[sp - 1u64] = jval_long(a.to_i64())
+                ip += 1u64
+            }
+            0x8du8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                vm.eval_stack[sp - 1u64] = jval_double(a.to_f64())
+                ip += 1u64
+            }
+            0x8eu8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                vm.eval_stack[sp - 1u64] = jval_int(a.to_i32())
+                ip += 1u64
+            }
+            0x8fu8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                vm.eval_stack[sp - 1u64] = jval_long(a.to_i64())
+                ip += 1u64
+            }
+            0x90u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                vm.eval_stack[sp - 1u64] = jval_float(a.to_f32())
+                ip += 1u64
+            }
+            0x91u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Int { v } => v.to_i8().to_i32(), _ => 0i32 }
+                vm.eval_stack[sp - 1u64] = jval_int(a)
+                ip += 1u64
+            }
+            0x92u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Int { v } => v & 0xffffi32, _ => 0i32 }
+                vm.eval_stack[sp - 1u64] = jval_int(a)
+                ip += 1u64
+            }
+            0x93u8 => {
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Int { v } => v.to_i16().to_i32(), _ => 0i32 }
+                vm.eval_stack[sp - 1u64] = jval_int(a)
+                ip += 1u64
+            }
+            0x94u8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Long { v } => v, _ => 0i64 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Long { v } => v, _ => 0i64 }
+                vm.eval_stack[sp - 1u64] = jval_int(if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 })
+                ip += 1u64
+            }
+            0x95u8 | 0x96u8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Float { bits } => std.f32.from_bits(bits), _ => 0.0f32 }
+                let r = if a < b { -1i32 } else if a > b { 1i32 } else if a == b { 0i32 } else if op == 0x96u8 { 1i32 } else { -1i32 }
+                vm.eval_stack[sp - 1u64] = jval_int(r)
+                ip += 1u64
+            }
+            0x97u8 | 0x98u8 => {
+                sp -= 1u64
+                let b = match vm.eval_stack.view_of()[sp] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                let a = match vm.eval_stack.view_of()[sp - 1u64] { .Double { bits } => std.f64.from_bits(bits), _ => 0.0f64 }
+                let r = if a < b { -1i32 } else if a > b { 1i32 } else if a == b { 0i32 } else if op == 0x98u8 { 1i32 } else { -1i32 }
+                vm.eval_stack[sp - 1u64] = jval_int(r)
+                ip += 1u64
+            }
+            0x99u8 | 0x9au8 | 0x9bu8 | 0x9cu8 | 0x9du8 | 0x9eu8 => {
+                sp -= 1u64
+                let a = match vm.eval_stack.view_of()[sp] { .Int { v } => v, _ => 0i32 }
+                let take = match op {
+                    0x99u8 => a == 0i32
+                    0x9au8 => a != 0i32
+                    0x9bu8 => a < 0i32
+                    0x9cu8 => a >= 0i32
+                    0x9du8 => a > 0i32
+                    _ => a <= 0i32
+                }
+                ip = if take { insn.b.to_u64() } else { ip + 1u64 }
+            }
+            0x9fu8 | 0xa0u8 | 0xa1u8 | 0xa2u8 | 0xa3u8 | 0xa4u8 => {
+                sp -= 1u64
+                let ib = match vm.eval_stack.view_of()[sp] { .Int { v } => v, _ => 0i32 }
+                sp -= 1u64
+                let ia = match vm.eval_stack.view_of()[sp] { .Int { v } => v, _ => 0i32 }
+                let take = match op {
                     0x9fu8 => ia == ib
                     0xa0u8 => ia != ib
                     0xa1u8 => ia < ib
@@ -2151,150 +2758,275 @@ pub fn ClientVm.exec_method(
                     0xa3u8 => ia > ib
                     _ => ia <= ib
                 }
+                ip = if take { insn.b.to_u64() } else { ip + 1u64 }
             }
-            if take {
-                let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                    .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
-                    .None => 3i32
+            0xa5u8 | 0xa6u8 => {
+                sp -= 1u64
+                let rb = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                sp -= 1u64
+                let ra = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                let take = if op == 0xa5u8 { ra == rb } else { ra != rb }
+                ip = if take { insn.b.to_u64() } else { ip + 1u64 }
+            }
+            0xa7u8 => { ip = insn.b.to_u64() }
+            0xaau8 => {
+                sp -= 1u64
+                let idx = match vm.eval_stack.view_of()[sp] { .Int { v } => v, _ => 0i32 }
+                let pad = insn.b.to_u64()
+                let target_off = match vm.classes.view_of()[cu].cf.methods.view_of()[mu].code {
+                    .Some(c) => {
+                        let bc = c.bytecode.view_of()
+                        let def = bc_i32(bc, pad)
+                        let low = bc_i32(bc, pad + 4u64)
+                        let high = bc_i32(bc, pad + 8u64)
+                        if idx >= low && idx <= high {
+                            bc_i32(bc, pad + 12u64 + (idx - low).to_u64() * 4u64)
+                        } else {
+                            def
+                        }
+                    }
+                    .None => 1i32
                 }
-                pc = (pc.to_i64() + off.to_i64()).to_u64()
-            } else {
-                pc += 3u64
+                let tgt_pc = (insn.pc.to_i64() + target_off.to_i64()).to_u32()
+                ip = find_ip_for_pc(vm.all_insns.view_of()[insn_base..insn_base + bc_len], tgt_pc)
             }
-        } else if op == 0xa7u8 {
-            let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
-                .None => 3i32
+            0xabu8 => {
+                sp -= 1u64
+                let key = match vm.eval_stack.view_of()[sp] { .Int { v } => v, _ => 0i32 }
+                let pad = insn.b.to_u64()
+                let target_off = match vm.classes.view_of()[cu].cf.methods.view_of()[mu].code {
+                    .Some(c) => {
+                        let bc = c.bytecode.view_of()
+                        let def = bc_i32(bc, pad)
+                        let npairs = bc_i32(bc, pad + 4u64)
+                        let chosen = def
+                        for pi in 0u64..npairs.to_u64() {
+                            if bc_i32(bc, pad + 8u64 + pi * 8u64) == key {
+                                chosen = bc_i32(bc, pad + 12u64 + pi * 8u64)
+                                break
+                            }
+                        }
+                        chosen
+                    }
+                    .None => 1i32
+                }
+                let tgt_pc = (insn.pc.to_i64() + target_off.to_i64()).to_u32()
+                ip = find_ip_for_pc(vm.all_insns.view_of()[insn_base..insn_base + bc_len], tgt_pc)
             }
-            pc = (pc.to_i64() + off.to_i64()).to_u64()
-        } else if op == 0xacu8 || op == 0xadu8 || op == 0xaeu8 || op == 0xafu8 || op == 0xb0u8 {
-            let rv = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            return .Some(rv)
-        } else if op == 0xb1u8 {
-            return .None
-        } else if op == 0xb2u8 || op == 0xb3u8 {
-            let fidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
-                .None => 0u16
+            0xacu8 => {
+                vm.ops_executed = ops
+                return .Some(vm.eval_stack.view_of()[sp - 1u64])
             }
-            let mr = cp_member_ref(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), fidx) catch { err => fail .ClassFormat { name: cname, err } }
-            let f_owner = mr.0
-            let f_name = mr.1
-            let f_desc = mr.2
-            if op == 0xb2u8 {
-                if f_owner == "java/lang/System" && (f_name == "out" || f_name == "err") {
-                    stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_PRINTSTREAM) })
-                } else if f_owner == "java/io/File" && f_name == "separator" {
-                    stack.push(.Ref { id: vm.heap.alloc_string("/") })
-                } else if f_owner == "java/io/File" && f_name == "pathSeparator" {
-                    stack.push(.Ref { id: vm.heap.alloc_string(":") })
-                } else if f_owner == "java/nio/charset/StandardCharsets" && f_name == "UTF_8" {
-                    stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_CHARSET_UTF8) })
-                } else if f_owner == "java/util/Locale" && f_name == "ROOT" {
-                    stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_LOCALE_ROOT) })
-                } else if f_owner == "java/lang/String" && f_name == "CASE_INSENSITIVE_ORDER" {
-                    stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_CASE_INSENSITIVE_COMP) })
-                } else if f_owner == "java/lang/Boolean" && (f_name == "TRUE" || f_name == "FALSE") {
-                    stack.push(.Ref { id: vm.heap.intern_boxed_bool(f_name == "TRUE") })
-                } else if f_owner == "java/lang/Byte" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("B") })
-                } else if f_owner == "java/lang/Short" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("S") })
-                } else if f_owner == "java/lang/Character" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("C") })
-                } else if f_owner == "java/lang/Void" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("V") })
-                } else if f_owner == "java/lang/Integer" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("I") })
-                } else if f_owner == "java/lang/Boolean" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("Z") })
-                } else if f_owner == "java/lang/Long" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("J") })
-                } else if f_owner == "java/lang/Float" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("F") })
-                } else if f_owner == "java/lang/Double" && f_name == "TYPE" {
-                    stack.push(.Ref { id: vm.heap.intern_class_obj("D") })
+            0xb1u8 => {
+                vm.ops_executed = ops
+                return .None
+            }
+            0xb2u8 => {
+                let cpi = insn.a.to_u64()
+                if (vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags & IC_FLAG_INIT) != 0u8 {
+                    vm.prof_static_hit += 1u64
+                    let tcid = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_target_cid.to_u64()
+                    let slot = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_slot.to_u64()
+                    vm.eval_stack[sp] = vm.classes.view_of()[tcid].static_vals.view_of()[slot]
+                    sp += 1u64
+                    ip += 1u64
+                    continue
+                }
+                vm.ensure_cp_member(cid, cpi)?
+                let is_spec = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].is_special_static
+                let f_owner = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                let f_name = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].name.clone()
+                if is_spec {
+                    let sv: JvmVal = if f_owner == "java/lang/System" && (f_name == "out" || f_name == "err") {
+                        .Ref { id: vm.heap.alloc_opaque(OPAQUE_PRINTSTREAM) }
+                    } else if f_owner == "java/io/File" && f_name == "separator" {
+                        .Ref { id: vm.heap.alloc_string("/") }
+                    } else if f_owner == "java/io/File" && f_name == "pathSeparator" {
+                        .Ref { id: vm.heap.alloc_string(":") }
+                    } else if f_owner == "java/nio/charset/StandardCharsets" && f_name == "UTF_8" {
+                        .Ref { id: vm.heap.alloc_opaque(OPAQUE_CHARSET_UTF8) }
+                    } else if f_owner == "java/util/Locale" && f_name == "ROOT" {
+                        .Ref { id: vm.heap.alloc_opaque(OPAQUE_LOCALE_ROOT) }
+                    } else if f_owner == "java/lang/String" && f_name == "CASE_INSENSITIVE_ORDER" {
+                        .Ref { id: vm.heap.alloc_opaque(OPAQUE_CASE_INSENSITIVE_COMP) }
+                    } else if f_owner == "java/lang/Boolean" && (f_name == "TRUE" || f_name == "FALSE") {
+                        .Ref { id: vm.heap.intern_boxed_bool(f_name == "TRUE") }
+                    } else if f_owner == "java/lang/Byte" {
+                        .Ref { id: vm.heap.intern_class_obj("B") }
+                    } else if f_owner == "java/lang/Short" {
+                        .Ref { id: vm.heap.intern_class_obj("S") }
+                    } else if f_owner == "java/lang/Character" {
+                        .Ref { id: vm.heap.intern_class_obj("C") }
+                    } else if f_owner == "java/lang/Void" {
+                        .Ref { id: vm.heap.intern_class_obj("V") }
+                    } else if f_owner == "java/lang/Integer" {
+                        .Ref { id: vm.heap.intern_class_obj("I") }
+                    } else if f_owner == "java/lang/Boolean" {
+                        .Ref { id: vm.heap.intern_class_obj("Z") }
+                    } else if f_owner == "java/lang/Long" {
+                        .Ref { id: vm.heap.intern_class_obj("J") }
+                    } else if f_owner == "java/lang/Float" {
+                        .Ref { id: vm.heap.intern_class_obj("F") }
+                    } else {
+                        .Ref { id: vm.heap.intern_class_obj("D") }
+                    }
+                    vm.eval_stack[sp] = sv
                 } else {
+                    vm.ops_executed = ops
+                    vm.eval_sp = sp
+                    let loc_label = vm.frame_label(cid, mi)
+                    let f_desc = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].desc.clone()
                     let .Some(fcid) = vm.ensure_class_loaded(f_owner)? else {
                         vm.boundary.trace.record_unhandled("$f_owner.$f_name:$f_desc", loc_label)
-                        fail .NativeBoundaryMissing { owner: move f_owner, name: move f_name, descriptor: move f_desc, caller: loc_label.clone() }
+                        fail .NativeBoundaryMissing { owner: move f_owner, name: move f_name, descriptor: move f_desc, caller: move loc_label }
                     }
                     vm.ensure_initialized(fcid)?
+                    ops = vm.ops_executed
                     let .Some((rcid, slot)) = vm.resolve_static_field(fcid, f_name)? else {
                         fail .FieldNotFound { class_name: move f_owner, name: move f_name }
                     }
-                    stack.push(vm.classes.view_of()[rcid.to_u64()].static_vals.view_of()[slot.to_u64()])
+                    if vm.classes.view_of()[rcid.to_u64()].init_state is .Initialized {
+                        vm.classes[cu].cp_cache[cpi].ic_target_cid = rcid
+                        vm.classes[cu].cp_cache[cpi].ic_slot = slot
+                        vm.classes[cu].cp_cache[cpi].ic_flags = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags | IC_FLAG_INIT
+                    }
+                    vm.eval_stack[sp] = vm.classes.view_of()[rcid.to_u64()].static_vals.view_of()[slot.to_u64()]
                 }
-            } else {
-                let val = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
+                sp += 1u64
+                ip += 1u64
+            }
+            0xb3u8 => {
+                sp -= 1u64
+                let val = vm.eval_stack.view_of()[sp]
+                let cpi = insn.a.to_u64()
+                if (vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags & IC_FLAG_INIT) != 0u8 {
+                    vm.prof_static_hit += 1u64
+                    let tcid = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_target_cid.to_u64()
+                    let slot = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_slot.to_u64()
+                    vm.classes[tcid].static_vals[slot] = val
+                    ip += 1u64
+                    continue
+                }
+                vm.ensure_cp_member(cid, cpi)?
+                vm.ops_executed = ops
+                vm.eval_sp = sp
+                let f_owner = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                let f_name = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].name.clone()
                 let .Some(fcid) = vm.ensure_class_loaded(f_owner)? else {
                     fail .ClassNotFound { name: move f_owner }
                 }
                 vm.ensure_initialized(fcid)?
+                ops = vm.ops_executed
                 let .Some((rcid, slot)) = vm.resolve_static_field(fcid, f_name)? else {
                     fail .FieldNotFound { class_name: move f_owner, name: move f_name }
                 }
+                if vm.classes.view_of()[rcid.to_u64()].init_state is .Initialized {
+                    vm.classes[cu].cp_cache[cpi].ic_target_cid = rcid
+                    vm.classes[cu].cp_cache[cpi].ic_slot = slot
+                    vm.classes[cu].cp_cache[cpi].ic_flags = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags | IC_FLAG_INIT
+                }
                 vm.classes[rcid.to_u64()].static_vals[slot.to_u64()] = val
+                ip += 1u64
             }
-            pc += 3u64
-        } else if op == 0xb4u8 || op == 0xb5u8 {
-            let fidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
-                .None => 0u16
-            }
-            let mr = cp_member_ref(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), fidx) catch { err => fail .ClassFormat { name: cname, err } }
-            let f_owner = mr.0
-            let f_name = mr.1
-            let f_desc = mr.2
-            let f_key = "$f_name:$f_desc"
-            if op == 0xb4u8 {
-                let obj = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
-                if obj == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
-                match vm.heap.kinds.view_of()[obj.to_u64() - 1u64] {
-                    .Instance { idx } => {
-                        let ocid = vm.heap.instances.view_of()[idx.to_u64()].class_id
-                        let lcid = vm.class_map.lookup(f_owner) ?? ocid
-                        let slot_opt = resolve_instance_slot(vm, lcid, ocid, f_key, f_name)
-                        let .Some(slot) = slot_opt else {
-                            fail .FieldNotFound { class_name: vm.heap.instances.view_of()[idx.to_u64()].class_name.clone(), name: move f_name }
-                        }
-                        stack.push(vm.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot.to_u64()])
+            0xb4u8 => {
+                sp -= 1u64
+                let obj = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                if obj == 0u32 { fail .NullPointer { pc: insn.pc.to_u64(), location: vm.frame_label(cid, mi) } }
+                let cpi = insn.a.to_u64()
+                let kind = vm.heap.kinds.view_of()[obj.to_u64() - 1u64]
+                if kind is .Instance { idx } {
+                    let iu = idx.to_u64()
+                    let ocid = vm.heap.instances.view_of()[iu].class_id
+                    if vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_cid == ocid
+                        && (vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags & IC_FLAG_VALID) != 0u8
+                    {
+                        vm.prof_field_hit += 1u64
+                        let slot = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_slot.to_u64()
+                        vm.eval_stack[sp] = vm.heap.instances.view_of()[iu].fields.view_of()[slot]
+                        sp += 1u64
+                        ip += 1u64
+                        continue
                     }
-                    .BoxedInt { value } if f_name == "value" => stack.push(jval_int(value))
-                    .BoxedLong { value } if f_name == "value" => stack.push(jval_long(value))
-                    .BoxedFloat { bits } if f_name == "value" => stack.push(.Float { bits })
-                    .BoxedDouble { bits } if f_name == "value" => stack.push(.Double { bits })
-                    .BoxedBool { value } if f_name == "value" => stack.push(jval_int(if value { 1i32 } else { 0i32 }))
-                    .BoxedByte { value } if f_name == "value" => stack.push(jval_int(value.to_i32()))
-                    .BoxedShort { value } if f_name == "value" => stack.push(jval_int(value.to_i32()))
-                    .BoxedChar { value } if f_name == "value" => stack.push(jval_int(value.to_i32()))
-                    .ByteBufferObj { idx } if f_name == "limit" => stack.push(jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].lim))
-                    .ByteBufferObj { idx } if f_name == "position" => stack.push(jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].pos))
-                    .ByteBufferObj { idx } if f_name == "capacity" => stack.push(jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].cap))
-                    .ByteBufferObj { .. } if f_name == "mark" => stack.push(jval_int(-1i32))
-                    .ByteBufferObj { idx } if f_name == "address" => stack.push(jval_long(vm.heap.byte_buffers.view_of()[idx.to_u64()].native_addr.to_i64()))
+                    vm.prof_field_miss += 1u64
+                    vm.ensure_cp_member(cid, cpi)?
+                    let f_owner = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                    let f_name = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].name.clone()
+                    let f_key = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].field_key.clone()
+                    let lcid = vm.class_map.lookup(f_owner) ?? ocid
+                    let .Some(slot) = resolve_instance_slot(vm, lcid, ocid, f_key, f_name) else {
+                        fail .FieldNotFound { class_name: vm.heap.instances.view_of()[iu].class_name.clone(), name: move f_name }
+                    }
+                    vm.classes[cu].cp_cache[cpi].ic_cid = ocid
+                    vm.classes[cu].cp_cache[cpi].ic_slot = slot
+                    vm.classes[cu].cp_cache[cpi].ic_flags = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags | IC_FLAG_VALID
+                    vm.eval_stack[sp] = vm.heap.instances.view_of()[iu].fields.view_of()[slot.to_u64()]
+                    sp += 1u64
+                    ip += 1u64
+                    continue
+                }
+                vm.ensure_cp_member(cid, cpi)?
+                let f_owner = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                let f_name = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].name.clone()
+                match kind {
+                    .BoxedInt { value } if f_name == "value" => { vm.eval_stack[sp] = jval_int(value) }
+                    .BoxedLong { value } if f_name == "value" => { vm.eval_stack[sp] = jval_long(value) }
+                    .BoxedFloat { bits } if f_name == "value" => { vm.eval_stack[sp] = .Float { bits } }
+                    .BoxedDouble { bits } if f_name == "value" => { vm.eval_stack[sp] = .Double { bits } }
+                    .BoxedBool { value } if f_name == "value" => { vm.eval_stack[sp] = jval_int(if value { 1i32 } else { 0i32 }) }
+                    .BoxedByte { value } if f_name == "value" => { vm.eval_stack[sp] = jval_int(value.to_i32()) }
+                    .BoxedShort { value } if f_name == "value" => { vm.eval_stack[sp] = jval_int(value.to_i32()) }
+                    .BoxedChar { value } if f_name == "value" => { vm.eval_stack[sp] = jval_int(value.to_i32()) }
+                    .ByteBufferObj { idx } if f_name == "limit" => { vm.eval_stack[sp] = jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].lim) }
+                    .ByteBufferObj { idx } if f_name == "position" => { vm.eval_stack[sp] = jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].pos) }
+                    .ByteBufferObj { idx } if f_name == "capacity" => { vm.eval_stack[sp] = jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].cap) }
+                    .ByteBufferObj { .. } if f_name == "mark" => { vm.eval_stack[sp] = jval_int(-1i32) }
+                    .ByteBufferObj { idx } if f_name == "address" => { vm.eval_stack[sp] = jval_long(vm.heap.byte_buffers.view_of()[idx.to_u64()].native_addr.to_i64()) }
                     _ => {
-                        if vm.error_call_stack.is_empty() {
-                            for f in vm.call_stack.view_of() {
-                                vm.error_call_stack.push(f.clone())
-                            }
-                        }
+                        vm.capture_error_stack()
                         fail .FieldNotFound { class_name: move f_owner, name: move f_name }
                     }
                 }
-            } else {
-                let val = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-                let obj = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
-                if obj == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
-                if vm.heap.kinds.view_of()[obj.to_u64() - 1u64] is .Instance { idx } {
-                    let ocid = vm.heap.instances.view_of()[idx.to_u64()].class_id
-                    let lcid = vm.class_map.lookup(f_owner) ?? ocid
-                    let slot_opt = resolve_instance_slot(vm, lcid, ocid, f_key, f_name)
-                    let .Some(slot) = slot_opt else {
-                        fail .FieldNotFound { class_name: vm.heap.instances.view_of()[idx.to_u64()].class_name.clone(), name: move f_name }
+                sp += 1u64
+                ip += 1u64
+            }
+            0xb5u8 => {
+                sp -= 1u64
+                let val = vm.eval_stack.view_of()[sp]
+                sp -= 1u64
+                let obj = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                if obj == 0u32 { fail .NullPointer { pc: insn.pc.to_u64(), location: vm.frame_label(cid, mi) } }
+                let cpi = insn.a.to_u64()
+                let kind = vm.heap.kinds.view_of()[obj.to_u64() - 1u64]
+                if kind is .Instance { idx } {
+                    let iu = idx.to_u64()
+                    let ocid = vm.heap.instances.view_of()[iu].class_id
+                    if vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_cid == ocid
+                        && (vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags & IC_FLAG_VALID) != 0u8
+                    {
+                        let slot = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_slot.to_u64()
+                        vm.heap.instances[iu].fields[slot] = val
+                        ip += 1u64
+                        continue
                     }
-                    vm.heap.instances[idx.to_u64()].fields[slot.to_u64()] = val
-                } else if vm.heap.kinds.view_of()[obj.to_u64() - 1u64] is .ByteBufferObj { idx } {
+                    vm.ensure_cp_member(cid, cpi)?
+                    let f_owner = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                    let f_name = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].name.clone()
+                    let f_key = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].field_key.clone()
+                    let lcid = vm.class_map.lookup(f_owner) ?? ocid
+                    let .Some(slot) = resolve_instance_slot(vm, lcid, ocid, f_key, f_name) else {
+                        fail .FieldNotFound { class_name: vm.heap.instances.view_of()[iu].class_name.clone(), name: move f_name }
+                    }
+                    vm.classes[cu].cp_cache[cpi].ic_cid = ocid
+                    vm.classes[cu].cp_cache[cpi].ic_slot = slot
+                    vm.classes[cu].cp_cache[cpi].ic_flags = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags | IC_FLAG_VALID
+                    vm.heap.instances[iu].fields[slot.to_u64()] = val
+                    ip += 1u64
+                    continue
+                }
+                vm.ensure_cp_member(cid, cpi)?
+                let f_owner = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                let f_name = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].name.clone()
+                if kind is .ByteBufferObj { idx } {
                     if f_name == "limit" {
                         vm.heap.byte_buffers[idx.to_u64()].lim = match val { .Int { v } => v, _ => 0i32 }
                     } else if f_name == "position" {
@@ -2304,163 +3036,549 @@ pub fn ClientVm.exec_method(
                     } else if f_name == "address" {
                         vm.heap.byte_buffers[idx.to_u64()].native_addr = match val { .Long { v } => v.to_u64(), _ => 0u64 }
                     } else if f_name != "mark" {
-                        if vm.error_call_stack.is_empty() {
-                            for f in vm.call_stack.view_of() { vm.error_call_stack.push(f.clone()) }
-                        }
+                        vm.capture_error_stack()
                         fail .FieldNotFound { class_name: move f_owner, name: move f_name }
                     }
                 } else {
-                    if vm.error_call_stack.is_empty() {
-                        for f in vm.call_stack.view_of() {
-                            vm.error_call_stack.push(f.clone())
-                        }
-                    }
+                    vm.capture_error_stack()
                     fail .FieldNotFound { class_name: move f_owner, name: move f_name }
                 }
+                ip += 1u64
             }
-            pc += 3u64
-        } else if op == 0xb6u8 || op == 0xb7u8 || op == 0xb8u8 || op == 0xb9u8 {
-            let midx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
-                .None => 0u16
-            }
-            let mr = cp_member_ref(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), midx) catch { err => fail .ClassFormat { name: cname, err } }
-            let is_static = op == 0xb8u8
-            let is_special = op == 0xb7u8
-            let pdescs = parse_method_param_descs(mr.2)
-            let total_args = pdescs.len() + if is_static { 0u64 } else { 1u64 }
-            let rev: Vec<JvmVal> = Vec.with_capacity(total_args)
-            for _ in 0u64..total_args {
-                rev.push(stack.pop() catch { NotFound => fail .StackUnderflow { pc } })
-            }
-            let call_args: Vec<JvmVal> = Vec.with_capacity(total_args)
-            let k = total_args
-            while k > 0u64 {
-                k -= 1u64
-                call_args.push(rev.view_of()[k])
-            }
-            let ret_opt: Option<JvmVal> = try {
-                vm.invoke_member(is_static, is_special, mr.0, mr.1, mr.2, call_args.view_of(), loc_label)?
-            } catch {
-                VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
-                    let caught_pc: Option<u64> = .None
-                    if vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code is .Some(c) {
-                        for hdl in c.exception_table.view_of() {
-                            if pc >= hdl.start_pc.to_u64() && pc < hdl.end_pc.to_u64() {
-                                let matches = if hdl.catch_type == 0u16 {
-                                    true
-                                } else {
-                                    let ctype = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), hdl.catch_type) catch { err => fail .ClassFormat { name: cname.clone(), err } }
-                                    vm.ref_instanceof(ref_id, ctype)
+            0xb6u8 | 0xb7u8 | 0xb8u8 | 0xb9u8 => {
+                let cpi = insn.a.to_u64()
+                if vm.classes.view_of()[cu].cp_cache.view_of()[cpi].kind == 0u8 {
+                    vm.ensure_cp_member(cid, cpi)?
+                }
+                let is_static = op == 0xb8u8
+                let is_special = op == 0xb7u8
+                let argc = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].argc.to_u64()
+                let total_args = argc + if is_static { 0u64 } else { 1u64 }
+                let call_base = sp - total_args
+                let fast_op = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].fast_jdk_op
+
+                // Ultra-fast zero-allocation inline JDK intrinsics (String.length/charAt, Object.<init>, Objects.requireNonNull, etc.).
+                if fast_op != 0u8 {
+                    if fast_op == 3u8 {
+                        sp = call_base
+                        ip += 1u64
+                        continue
+                    }
+                    if fast_op == 1u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: sid } if sid > 0u32 => match vm.heap.kinds.view_of()[sid.to_u64() - 1u64] {
+                                .StringObj { idx } => {
+                                    let slen = vm.heap.strings.view_of()[idx.to_u64()].len().to_i32()
+                                    sp = call_base
+                                    vm.eval_stack[sp] = jval_int(slen)
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
                                 }
-                                if matches {
-                                    caught_pc = .Some(hdl.handler_pc.to_u64())
-                                    break
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 2u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: sid } if sid > 0u32 => match vm.heap.kinds.view_of()[sid.to_u64() - 1u64] {
+                                .StringObj { idx } => {
+                                    let pos = match vm.eval_stack.view_of()[call_base + 1u64] { .Int { v } => v, _ => 0i32 }
+                                    let s = vm.heap.strings.view_of()[idx.to_u64()]
+                                    let ch = if pos >= 0i32 && pos.to_u64() < s.len() { s.byte(pos.to_u64()).to_i32() } else { 0i32 }
+                                    sp = call_base
+                                    vm.eval_stack[sp] = jval_int(ch)
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
+                                }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 4u8 {
+                        let v0 = vm.eval_stack.view_of()[call_base]
+                        if v0 is .Ref { id: r0 } && r0 > 0u32 {
+                            sp = call_base
+                            vm.eval_stack[sp] = v0
+                            sp += 1u64
+                            ip += 1u64
+                            continue
+                        }
+                    } else if fast_op == 5u8 {
+                        let a0 = vm.eval_stack.view_of()[call_base]
+                        let a1 = vm.eval_stack.view_of()[call_base + 1u64]
+                        let eq = heap_val_equals(vm.heap, a0, a1)
+                        sp = call_base
+                        vm.eval_stack[sp] = jval_int(if eq { 1i32 } else { 0i32 })
+                        sp += 1u64
+                        ip += 1u64
+                        continue
+                    } else if fast_op == 6u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: sid } if sid > 0u32 => match vm.heap.kinds.view_of()[sid.to_u64() - 1u64] {
+                                .StringObj { idx } => {
+                                    let hc = java_string_hash(vm.heap.strings.view_of()[idx.to_u64()])
+                                    sp = call_base
+                                    vm.eval_stack[sp] = jval_int(hc)
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
+                                }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 7u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: sid } if sid > 0u32 => match vm.heap.kinds.view_of()[sid.to_u64() - 1u64] {
+                                .StringObj { idx } => {
+                                    let empty = vm.heap.strings.view_of()[idx.to_u64()].is_empty()
+                                    sp = call_base
+                                    vm.eval_stack[sp] = jval_int(if empty { 1i32 } else { 0i32 })
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
+                                }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 8u8 {
+                        let a0 = vm.eval_stack.view_of()[call_base]
+                        let a1 = vm.eval_stack.view_of()[call_base + 1u64]
+                        if a0 is .Ref { id: r0 } && a1 is .Ref { id: r1 } && r0 == r1 {
+                            sp = call_base
+                            vm.eval_stack[sp] = jval_int(1i32)
+                            sp += 1u64
+                            ip += 1u64
+                            continue
+                        }
+                    } else if fast_op == 9u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: r0 } if r0 > 0u32 => match vm.heap.kinds.view_of()[r0.to_u64() - 1u64] {
+                                .Instance { idx } => {
+                                    let cn = vm.heap.instances.view_of()[idx.to_u64()].class_name.clone()
+                                    let cref = vm.heap.intern_class_obj(cn)
+                                    sp = call_base
+                                    vm.eval_stack[sp] = .Ref { id: cref }
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
+                                }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 10u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: sbid } if sbid > 0u32 => match vm.heap.kinds.view_of()[sbid.to_u64() - 1u64] {
+                                .StringBuilderObj { idx } => {
+                                    let ch = match vm.eval_stack.view_of()[call_base + 1u64] { .Int { v } => v, _ => 0i32 }
+                                    if ch >= 0i32 && ch < 128i32 {
+                                        let bs = std.bytes.Bytes.with_capacity(1u64)
+                                        bs.push_byte(ch.to_u8())
+                                        let piece = bs.to_str() catch { std.Malformed { .. } => "?" }
+                                        vm.heap.string_builders[idx.to_u64()].push(piece)
+                                        sp = call_base
+                                        vm.eval_stack[sp] = .Ref { id: sbid }
+                                        sp += 1u64
+                                        ip += 1u64
+                                        continue
+                                    }
+                                }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 11u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: sbid } if sbid > 0u32 => match vm.heap.kinds.view_of()[sbid.to_u64() - 1u64] {
+                                .StringBuilderObj { idx } => {
+                                    let s = vm.heap.string_builders.view_of()[idx.to_u64()].clone()
+                                    let sid = vm.heap.alloc_string(move s)
+                                    sp = call_base
+                                    vm.eval_stack[sp] = .Ref { id: sid }
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
+                                }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 12u8 {
+                        let ch = match vm.eval_stack.view_of()[call_base] { .Int { v } => v, _ => 0i32 }
+                        let ok = (ch >= 48i32 && ch <= 57i32) || (ch >= 65i32 && ch <= 90i32) || (ch >= 97i32 && ch <= 122i32)
+                        sp = call_base
+                        vm.eval_stack[sp] = jval_int(if ok { 1i32 } else { 0i32 })
+                        sp += 1u64
+                        ip += 1u64
+                        continue
+                    } else if fast_op == 13u8 {
+                        let a0 = match vm.eval_stack.view_of()[call_base] { .Int { v } => v, _ => 0i32 }
+                        let a1 = match vm.eval_stack.view_of()[call_base + 1u64] { .Int { v } => v, _ => 0i32 }
+                        sp = call_base
+                        vm.eval_stack[sp] = jval_int(if a0 >= a1 { a0 } else { a1 })
+                        sp += 1u64
+                        ip += 1u64
+                        continue
+                    } else if fast_op == 14u8 {
+                        let a0 = match vm.eval_stack.view_of()[call_base] { .Int { v } => v, _ => 0i32 }
+                        let a1 = match vm.eval_stack.view_of()[call_base + 1u64] { .Int { v } => v, _ => 0i32 }
+                        sp = call_base
+                        vm.eval_stack[sp] = jval_int(if a0 <= a1 { a0 } else { a1 })
+                        sp += 1u64
+                        ip += 1u64
+                        continue
+                    } else if fast_op == 15u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: it_id } if it_id > 0u32 => match vm.heap.kinds.view_of()[it_id.to_u64() - 1u64] {
+                                .IteratorObj { idx } => {
+                                    let it = vm.heap.iterators.view_of()[idx.to_u64()]
+                                    sp = call_base
+                                    vm.eval_stack[sp] = jval_int(if it.pos < it.items.len() { 1i32 } else { 0i32 })
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
+                                }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 16u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: it_id } if it_id > 0u32 => match vm.heap.kinds.view_of()[it_id.to_u64() - 1u64] {
+                                .IteratorObj { idx } => {
+                                    let iu = idx.to_u64()
+                                    let pos = vm.heap.iterators.view_of()[iu].pos
+                                    let val = vm.heap.iterators.view_of()[iu].items.view_of()[pos]
+                                    vm.heap.iterators[iu].pos = pos + 1u64
+                                    sp = call_base
+                                    vm.eval_stack[sp] = val
+                                    sp += 1u64
+                                    ip += 1u64
+                                    continue
+                                }
+                                _ => {}
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 17u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: rid } if rid > 0u32 => {
+                                let res: JvmVal = if vm.heap.weak_referents.lookup(rid) is .Some(v) {
+                                    v
+                                } else {
+                                    match vm.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                                        .WeakRefObj { val } => val
+                                        _ => jval_null()
+                                    }
+                                }
+                                sp = call_base
+                                vm.eval_stack[sp] = res
+                                sp += 1u64
+                                ip += 1u64
+                                continue
+                            }
+                            _ => {}
+                        }
+                    } else if fast_op == 18u8 {
+                        let iv = match vm.eval_stack.view_of()[call_base] { .Int { v } => v, _ => 0i32 }
+                        let boxed_id = vm.heap.intern_boxed_int(iv)
+                        sp = call_base
+                        vm.eval_stack[sp] = .Ref { id: boxed_id }
+                        sp += 1u64
+                        ip += 1u64
+                        continue
+                    }
+                }
+                let ic_flags = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags
+
+                // Fast monomorphic direct-bytecode dispatch (zero heap alloc, zero string compare).
+                let fast_target: Option<(u32, u32)> = if (ic_flags & IC_FLAG_DIRECT) != 0u8 && (ic_flags & IC_FLAG_NATIVE) == 0u8 {
+                    if is_static {
+                        if (ic_flags & IC_FLAG_INIT) != 0u8 {
+                            .Some((vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_target_cid, vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_mi))
+                        } else {
+                            .None
+                        }
+                    } else if is_special {
+                        if (ic_flags & IC_FLAG_VALID) != 0u8 {
+                            .Some((vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_target_cid, vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_mi))
+                        } else {
+                            .None
+                        }
+                    } else if (ic_flags & IC_FLAG_VALID) != 0u8 {
+                        match vm.eval_stack.view_of()[call_base] {
+                            .Ref { id: rid } if rid > 0u32 => match vm.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                                .Instance { idx } => {
+                                    let r_cid = vm.heap.instances.view_of()[idx.to_u64()].class_id
+                                    if r_cid == vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_cid {
+                                        .Some((vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_target_cid, vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_mi))
+                                    } else {
+                                        .None
+                                    }
+                                }
+                                _ => .None
+                            }
+                            _ => .None
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+
+                vm.ops_executed = ops
+                let ret_opt: Option<JvmVal> = if fast_target is .Some((tcid, tmi)) {
+                    vm.prof_fast_inv += 1u64
+                    if has_exc {
+                        try {
+                            vm.exec_frame(tcid, tmi, call_base, total_args)?
+                        } catch {
+                            VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
+                                if vm.find_exc_handler_ip(cid, mi, insn.pc, ref_id)? is .Some(hip) {
+                                    if vm.caught_exceptions.len() < 32u64 {
+                                        let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
+                                        vm.caught_exceptions.push("caught $class_name($message) in ${vm.frame_label(cid, mi)} pc=${insn.pc} | stack=$cst")
+                                    }
+                                    sp = stack_base
+                                    vm.eval_stack[sp] = .Ref { id: ref_id }
+                                    sp += 1u64
+                                    ops = vm.ops_executed
+                                    ip = hip
+                                    continue
+                                }
+                                fail .UncaughtException { ref_id, class_name: move class_name, message: move message, pc: ex_pc }
+                            }
+                            err => fail err
+                        }
+                    } else {
+                        vm.exec_frame(tcid, tmi, call_base, total_args)?
+                    }
+                } else {
+                    // Populate IC on miss for non-boundary direct bytecode calls.
+                    let handled_miss = false
+                    let miss_ret: Option<JvmVal> = .None
+                    if (ic_flags & IC_FLAG_DIRECT) != 0u8 {
+                        vm.eval_sp = sp
+                        let owner_s = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                        let name_s = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].name.clone()
+                        let desc_s = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].desc.clone()
+                        let recv_cid_opt: Option<u32> = if is_static || is_special {
+                            vm.ensure_class_loaded(owner_s)?
+                        } else {
+                            match vm.eval_stack.view_of()[call_base] {
+                                .Ref { id: rid } if rid > 0u32 => match vm.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                                    .Instance { idx } => .Some(vm.heap.instances.view_of()[idx.to_u64()].class_id)
+                                    _ => .None
+                                }
+                                _ => .None
+                            }
+                        }
+                        if recv_cid_opt is .Some(rc_id) {
+                            if is_static {
+                                vm.ensure_initialized(rc_id)?
+                            }
+                            if vm.resolve_method(rc_id, name_s, desc_s)? is .Some((tcid, tmi)) {
+                                let mflags = vm.classes.view_of()[tcid.to_u64()].cf.methods.view_of()[tmi.to_u64()].access_flags
+                                if (mflags & ACC_NATIVE) == 0u16 {
+                                    let new_flags = ic_flags | IC_FLAG_VALID
+                                    if is_static && (vm.classes.view_of()[rc_id.to_u64()].init_state is .Initialized) {
+                                        new_flags = new_flags | IC_FLAG_INIT
+                                    }
+                                    vm.classes[cu].cp_cache[cpi].ic_cid = rc_id
+                                    vm.classes[cu].cp_cache[cpi].ic_target_cid = tcid
+                                    vm.classes[cu].cp_cache[cpi].ic_mi = tmi
+                                    vm.classes[cu].cp_cache[cpi].ic_flags = new_flags
+                                    handled_miss = true
+                                    miss_ret = if has_exc {
+                                        try {
+                                            vm.exec_frame(tcid, tmi, call_base, total_args)?
+                                        } catch {
+                                            VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
+                                                if vm.find_exc_handler_ip(cid, mi, insn.pc, ref_id)? is .Some(hip) {
+                                                    if vm.caught_exceptions.len() < 32u64 {
+                                                        let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
+                                                        vm.caught_exceptions.push("caught $class_name($message) in ${vm.frame_label(cid, mi)} pc=${insn.pc} | stack=$cst")
+                                                    }
+                                                    sp = stack_base
+                                                    vm.eval_stack[sp] = .Ref { id: ref_id }
+                                                    sp += 1u64
+                                                    ops = vm.ops_executed
+                                                    ip = hip
+                                                    continue
+                                                }
+                                                fail .UncaughtException { ref_id, class_name: move class_name, message: move message, pc: ex_pc }
+                                            }
+                                            err => fail err
+                                        }
+                                    } else {
+                                        vm.exec_frame(tcid, tmi, call_base, total_args)?
+                                    }
                                 }
                             }
                         }
                     }
-                    if caught_pc is .Some(hpc) {
-                        if vm.caught_exceptions.len() < 32u64 {
-                            let cst = std.text.join(vm.call_stack, " -> ")
-                            vm.caught_exceptions.push("caught $class_name($message) in $loc_label pc=$pc | stack=$cst")
+
+                    if handled_miss {
+                        miss_ret
+                    } else {
+                        vm.prof_slow_inv += 1u64
+                        let owner_s = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                        let name_s = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].name.clone()
+                        let desc_s = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].desc.clone()
+                        if (vm.prof_slow_inv & 1023u64) == 0u64 {
+                            let sk = "$owner_s.$name_s$desc_s"
+                            let spv = vm.prof_slow_samples.lookup(sk) ?? 0u64
+                            vm.prof_slow_samples.insert(move sk, spv + 1u64)
                         }
-                        stack.clear()
-                        stack.push(.Ref { id: ref_id })
-                        pc = hpc
+                        let call_args: Vec<JvmVal> = Vec.with_capacity(total_args)
+                        for ai in 0u64..total_args {
+                            call_args.push(vm.eval_stack.view_of()[call_base + ai])
+                        }
+                        let loc_label = vm.frame_label(cid, mi)
+                        vm.eval_sp = sp
+                        if has_exc {
+                            try {
+                                vm.invoke_member(is_static, is_special, owner_s, name_s, desc_s, call_args.view_of(), loc_label)?
+                            } catch {
+                                VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
+                                    if vm.find_exc_handler_ip(cid, mi, insn.pc, ref_id)? is .Some(hip) {
+                                        if vm.caught_exceptions.len() < 32u64 {
+                                            let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
+                                            vm.caught_exceptions.push("caught $class_name($message) in $loc_label pc=${insn.pc} | stack=$cst")
+                                        }
+                                        sp = stack_base
+                                        vm.eval_stack[sp] = .Ref { id: ref_id }
+                                        sp += 1u64
+                                        ops = vm.ops_executed
+                                        ip = hip
+                                        continue
+                                    }
+                                    fail .UncaughtException { ref_id, class_name: move class_name, message: move message, pc: ex_pc }
+                                }
+                                err => fail err
+                            }
+                        } else {
+                            vm.invoke_member(is_static, is_special, owner_s, name_s, desc_s, call_args.view_of(), loc_label)?
+                        }
+                    }
+                }
+                ops = vm.ops_executed
+                sp = call_base
+                if ret_opt is .Some(rv) {
+                    vm.eval_stack[sp] = rv
+                    sp += 1u64
+                }
+                ip += 1u64
+            }
+            0xbau8 => {
+                let cidx = insn.a
+                let tmp_stack: Vec<JvmVal> = Vec.with_capacity(sp - stack_base)
+                for si in stack_base..sp {
+                    tmp_stack.push(vm.eval_stack.view_of()[si])
+                }
+                vm.exec_invokedynamic(cid, cidx, mut tmp_stack)?
+                sp = stack_base
+                for tv in tmp_stack.view_of() {
+                    vm.eval_stack[sp] = tv
+                    sp += 1u64
+                }
+                ip += 1u64
+            }
+            0xbbu8 => {
+                let cpi = insn.a.to_u64()
+                if (vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_flags & IC_FLAG_INIT) != 0u8 {
+                    let tcid = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].ic_target_cid
+                    vm.eval_stack[sp] = .Ref { id: vm.alloc_instance_for_cid(tcid) }
+                    sp += 1u64
+                    ip += 1u64
+                    continue
+                }
+                vm.ensure_cp_class(cid, cpi)?
+                vm.ops_executed = ops
+                vm.eval_sp = sp
+                let is_bnd = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].is_boundary
+                let target = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                let oid: u32 = if !is_bnd {
+                    let .Some(tcid) = vm.ensure_class_loaded(target)? else {
+                        fail .ClassNotFound { name: move target }
+                    }
+                    vm.ensure_initialized(tcid)?
+                    if vm.classes.view_of()[tcid.to_u64()].init_state is .Initialized {
+                        vm.classes[cu].cp_cache[cpi].ic_target_cid = tcid
+                        vm.classes[cu].cp_cache[cpi].ic_flags = IC_FLAG_INIT
+                    }
+                    vm.alloc_instance_for_cid(tcid)
+                } else {
+                    vm.alloc_new_object(target)?
+                }
+                ops = vm.ops_executed
+                vm.eval_stack[sp] = .Ref { id: oid }
+                sp += 1u64
+                ip += 1u64
+            }
+            0xbcu8 => {
+                sp -= 1u64
+                let cnt = match vm.eval_stack.view_of()[sp] { .Int { v } => v.to_u64(), _ => 0u64 }
+                let aid = match insn.a.to_u8() {
+                    4u8 | 8u8 => vm.heap.alloc_byte_array(cnt)
+                    5u8 => vm.heap.alloc_char_array(cnt)
+                    6u8 => vm.heap.alloc_float_array(cnt)
+                    7u8 => vm.heap.alloc_double_array(cnt)
+                    9u8 => vm.heap.alloc_short_array(cnt)
+                    10u8 => vm.heap.alloc_int_array(cnt)
+                    _ => vm.heap.alloc_long_array(cnt)
+                }
+                vm.eval_stack[sp] = .Ref { id: aid }
+                sp += 1u64
+                ip += 1u64
+            }
+            0xbdu8 => {
+                let cpi = insn.a.to_u64()
+                vm.ensure_cp_class(cid, cpi)?
+                let etype = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                sp -= 1u64
+                let cnt = match vm.eval_stack.view_of()[sp] { .Int { v } => v.to_u64(), _ => 0u64 }
+                let aid = vm.heap.alloc_ref_array(move etype, cnt)
+                vm.eval_stack[sp] = .Ref { id: aid }
+                sp += 1u64
+                ip += 1u64
+            }
+            0xbeu8 => {
+                sp -= 1u64
+                let aref = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                if aref == 0u32 { fail .NullPointer { pc: insn.pc.to_u64(), location: vm.frame_label(cid, mi) } }
+                let alen: i32 = match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
+                    .IntArray { idx } => vm.heap.int_arrays.view_of()[idx.to_u64()].len().to_i32()
+                    .LongArray { idx } => vm.heap.long_arrays.view_of()[idx.to_u64()].len().to_i32()
+                    .FloatArray { idx } => vm.heap.float_arrays.view_of()[idx.to_u64()].len().to_i32()
+                    .DoubleArray { idx } => vm.heap.double_arrays.view_of()[idx.to_u64()].len().to_i32()
+                    .ByteArray { idx } => vm.heap.byte_arrays.view_of()[idx.to_u64()].len().to_i32()
+                    .CharArray { idx } => vm.heap.char_arrays.view_of()[idx.to_u64()].len().to_i32()
+                    .ShortArray { idx } => vm.heap.short_arrays.view_of()[idx.to_u64()].len().to_i32()
+                    .RefArray { idx } => vm.heap.ref_arrays.view_of()[idx.to_u64()].items.len().to_i32()
+                    _ => 0i32
+                }
+                vm.eval_stack[sp] = jval_int(alen)
+                sp += 1u64
+                ip += 1u64
+            }
+            0xbfu8 => {
+                sp -= 1u64
+                let ex_ref = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                if has_exc {
+                    if vm.find_exc_handler_ip(cid, mi, insn.pc, ex_ref)? is .Some(hip) {
+                        sp = stack_base
+                        vm.eval_stack[sp] = .Ref { id: ex_ref }
+                        sp += 1u64
+                        ip = hip
                         continue
                     }
-                    fail .UncaughtException { ref_id, class_name: move class_name, message: move message, pc: ex_pc }
                 }
-                err => fail err
-            }
-            if ret_opt is .Some(rv) {
-                stack.push(rv)
-            }
-            pc += if op == 0xb9u8 { 5u64 } else { 3u64 }
-        } else if op == 0xbau8 {
-            let cidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
-                .None => 0u16
-            }
-            vm.exec_invokedynamic(cid, cidx, mut stack)?
-            pc += 5u64
-        } else if op == 0xbbu8 {
-            let cidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
-                .None => 0u16
-            }
-            let target = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cidx) catch { err => fail .ClassFormat { name: cname, err } }
-            let oid = vm.alloc_new_object(target)?
-            stack.push(.Ref { id: oid })
-            pc += 3u64
-        } else if op == 0xbcu8 {
-            let atype = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => c.bytecode.view_of()[pc + 1u64]
-                .None => 10u8
-            }
-            let cnt = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_u64(), _ => 0u64 }
-            let aid = match atype {
-                4u8 | 8u8 => vm.heap.alloc_byte_array(cnt)
-                5u8 => vm.heap.alloc_char_array(cnt)
-                6u8 => vm.heap.alloc_float_array(cnt)
-                7u8 => vm.heap.alloc_double_array(cnt)
-                9u8 => vm.heap.alloc_short_array(cnt)
-                10u8 => vm.heap.alloc_int_array(cnt)
-                _ => vm.heap.alloc_long_array(cnt)
-            }
-            stack.push(.Ref { id: aid })
-            pc += 2u64
-        } else if op == 0xbdu8 {
-            let cidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
-                .None => 0u16
-            }
-            let etype = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cidx) catch { err => fail .ClassFormat { name: cname.clone(), err } }
-            let cnt = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v.to_u64(), _ => 0u64 }
-            let aid = vm.heap.alloc_ref_array(move etype, cnt)
-            stack.push(.Ref { id: aid })
-            pc += 3u64
-        } else if op == 0xbeu8 {
-            let aref = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
-            if aref == 0u32 { fail .NullPointer { pc, location: loc_label.clone() } }
-            let alen: i32 = match vm.heap.kinds.view_of()[aref.to_u64() - 1u64] {
-                .IntArray { idx } => vm.heap.int_arrays.view_of()[idx.to_u64()].len().to_i32()
-                .LongArray { idx } => vm.heap.long_arrays.view_of()[idx.to_u64()].len().to_i32()
-                .FloatArray { idx } => vm.heap.float_arrays.view_of()[idx.to_u64()].len().to_i32()
-                .DoubleArray { idx } => vm.heap.double_arrays.view_of()[idx.to_u64()].len().to_i32()
-                .ByteArray { idx } => vm.heap.byte_arrays.view_of()[idx.to_u64()].len().to_i32()
-                .CharArray { idx } => vm.heap.char_arrays.view_of()[idx.to_u64()].len().to_i32()
-                .ShortArray { idx } => vm.heap.short_arrays.view_of()[idx.to_u64()].len().to_i32()
-                .RefArray { idx } => vm.heap.ref_arrays.view_of()[idx.to_u64()].items.len().to_i32()
-                _ => 0i32
-            }
-            stack.push(jval_int(alen))
-            pc += 1u64
-        } else if op == 0xbfu8 {
-            let ex_ref = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
-            let caught_pc: Option<u64> = .None
-            if vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code is .Some(c) {
-                for hdl in c.exception_table.view_of() {
-                    if pc >= hdl.start_pc.to_u64() && pc < hdl.end_pc.to_u64() {
-                        let matches = if hdl.catch_type == 0u16 {
-                            true
-                        } else {
-                            let ctype = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), hdl.catch_type) catch { err => fail .ClassFormat { name: cname.clone(), err } }
-                            vm.ref_instanceof(ex_ref, ctype)
-                        }
-                        if matches {
-                            caught_pc = .Some(hdl.handler_pc.to_u64())
-                            break
-                        }
-                    }
-                }
-            }
-            if caught_pc is .Some(hpc) {
-                stack.clear()
-                stack.push(.Ref { id: ex_ref })
-                pc = hpc
-            } else {
                 let msg = heap_val_to_str(vm.heap, .Ref { id: ex_ref })
                 let ecls = if ex_ref > 0u32 {
                     match vm.heap.kinds.view_of()[ex_ref.to_u64() - 1u64] {
@@ -2470,162 +3588,77 @@ pub fn ClientVm.exec_method(
                     }
                 } else { "java/lang/NullPointerException" }
                 if vm.caught_exceptions.len() < 32u64 {
-                    let cst = std.text.join(vm.call_stack, " -> ")
-                    let llim = if locals.len() < 5u64 { locals.len() } else { 5u64 }
-                    let lparts: Vec<str> = []
-                    for li in 0u64..llim {
-                        let lv = heap_val_to_str(vm.heap, locals.view_of()[li])
-                        lparts.push("l$li=$lv")
+                    let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
+                    vm.caught_exceptions.push("THROW $ecls($msg) at ${vm.frame_label(cid, mi)} pc=${insn.pc} | stack=$cst")
+                }
+                vm.ops_executed = ops
+                fail .UncaughtException { ref_id: ex_ref, class_name: move ecls, message: move msg, pc: insn.pc.to_u64() }
+            }
+            0xc0u8 => { ip += 1u64 }
+            0xc1u8 => {
+                let cpi = insn.a.to_u64()
+                vm.ensure_cp_class(cid, cpi)?
+                let target = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                sp -= 1u64
+                let rid = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                vm.eval_stack[sp] = jval_int(if vm.ref_instanceof(rid, target) { 1i32 } else { 0i32 })
+                sp += 1u64
+                ip += 1u64
+            }
+            0xc2u8 | 0xc3u8 => { sp -= 1u64; ip += 1u64 }
+            0xc5u8 => {
+                let cpi = insn.a.to_u64()
+                vm.ensure_cp_class(cid, cpi)?
+                let arr_desc = vm.classes.view_of()[cu].cp_cache.view_of()[cpi].owner.clone()
+                let dims = insn.b.to_u64()
+                let dim_lens: Vec<u64> = Vec.with_capacity(dims)
+                let start_sp = sp - dims
+                for di in 0u64..dims {
+                    let d = match vm.eval_stack.view_of()[start_sp + di] {
+                        .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }
+                        _ => 0u64
                     }
-                    let ls = std.text.join(lparts, ",")
-                    let fsummary: str = if !locals.is_empty() {
-                        match locals.view_of()[0u64] {
-                            .Ref { id: r0 } if r0 > 0u32 => match vm.heap.kinds.view_of()[r0.to_u64() - 1u64] {
-                                .Instance { idx: ii } => {
-                                    let fcnt = vm.heap.instances.view_of()[ii.to_u64()].fields.len()
-                                    let flim = if fcnt < 8u64 { fcnt } else { 8u64 }
-                                    let fps: Vec<str> = []
-                                    for fi in 0u64..flim {
-                                        let fval = vm.heap.instances.view_of()[ii.to_u64()].fields.view_of()[fi]
-                                        let fv = heap_val_to_str(vm.heap, fval)
-                                        let extra: str = match fval {
-                                            .Ref { id: fr } if fr > 0u32 => match vm.heap.kinds.view_of()[fr.to_u64() - 1u64] {
-                                                .Instance { idx: si } => {
-                                                    let sfs = vm.heap.instances.view_of()[si.to_u64()].fields.view_of()
-                                                    let sn = if sfs.len() < 4u64 { sfs.len() } else { 4u64 }
-                                                    let sps: Vec<str> = []
-                                                    for sfi in 0u64..sn {
-                                                        let sfv = sfs[sfi]
-                                                        let sstr = match sfv {
-                                                            .Ref { id: sr } if sr > 0u32 => match vm.heap.kinds.view_of()[sr.to_u64() - 1u64] {
-                                                                .HashMapObj { idx: hi } => "map(n=${vm.heap.hash_maps.view_of()[hi.to_u64()].len()})"
-                                                                .RefArray { idx: ri } => "arr(n=${vm.heap.ref_arrays.view_of()[ri.to_u64()].items.len()})"
-                                                                _ => heap_val_to_str(vm.heap, sfv)
-                                                            }
-                                                            _ => heap_val_to_str(vm.heap, sfv)
-                                                        }
-                                                        sps.push(move sstr)
-                                                    }
-                                                    "{${std.text.join(sps, ",")}}"
-                                                }
-                                                _ => ""
-                                            }
-                                            _ => ""
-                                        }
-                                        fps.push("f$fi=$fv$extra")
-                                    }
-                                    " | l0_fields=[${std.text.join(fps, ",")}]"
-                                }
-                                _ => ""
-                            }
-                            _ => ""
-                        }
-                    } else { "" }
-                    vm.caught_exceptions.push("THROW $ecls($msg) at $loc_label pc=$pc | $ls$fsummary | stack=$cst")
+                    dim_lens.push(d)
                 }
-                fail .UncaughtException { ref_id: ex_ref, class_name: move ecls, message: move msg, pc }
+                sp = start_sp
+                let root_id = alloc_multi_array(mut vm.heap, arr_desc, dim_lens.view_of(), 0u64)
+                vm.eval_stack[sp] = .Ref { id: root_id }
+                sp += 1u64
+                ip += 1u64
             }
-        } else if op == 0xc0u8 {
-            // checkcast: keep reference on stack
-            pc += 3u64
-        } else if op == 0xc1u8 {
-            let cidx = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_u16(c.bytecode.view_of(), pc + 1u64)
-                .None => 0u16
+            0xc6u8 | 0xc7u8 => {
+                sp -= 1u64
+                let rid = match vm.eval_stack.view_of()[sp] { .Ref { id } => id, _ => 0u32 }
+                let take = if op == 0xc6u8 { rid == 0u32 } else { rid != 0u32 }
+                ip = if take { insn.b.to_u64() } else { ip + 1u64 }
             }
-            let target = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cidx) catch { err => fail .ClassFormat { name: cname.clone(), err } }
-            let rid = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
-            stack.push(jval_int(if vm.ref_instanceof(rid, target) { 1i32 } else { 0i32 }))
-            pc += 3u64
-        } else if op == 0xc2u8 || op == 0xc3u8 {
-            // monitorenter / monitorexit (single-threaded Slice 1 bootstrap)
-            let _ = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
-            pc += 1u64
-        } else if op == 0xc6u8 || op == 0xc7u8 {
-            let rid = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Ref { id } => id, _ => 0u32 }
-            let take = if op == 0xc6u8 { rid == 0u32 } else { rid != 0u32 }
-            if take {
-                let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                    .Some(c) => bc_i16(c.bytecode.view_of(), pc + 1u64)
-                    .None => 3i32
-                }
-                pc = (pc.to_i64() + off.to_i64()).to_u64()
-            } else {
-                pc += 3u64
-            }
-        } else if op == 0xc5u8 {
-            // multianewarray (JVMS §6.5.multianewarray)
-            let (cidx, dims) = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => (bc_u16(c.bytecode.view_of(), pc + 1u64), c.bytecode.view_of()[pc + 3u64].to_u64())
-                .None => (0u16, 1u64)
-            }
-            let arr_desc = cp_class_name(vm.classes.view_of()[cid.to_u64()].cf.cp.view_of(), cidx) catch { err => fail .ClassFormat { name: cname, err } }
-            let rev_dims: Vec<u64> = Vec.with_capacity(dims)
-            for _ in 0u64..dims {
-                let d = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
-                rev_dims.push(d)
-            }
-            let dim_lens: Vec<u64> = Vec.with_capacity(dims)
-            let dk = dims
-            while dk > 0u64 {
-                dk -= 1u64
-                dim_lens.push(rev_dims.view_of()[dk])
-            }
-            let root_id = alloc_multi_array(mut vm.heap, arr_desc, dim_lens.view_of(), 0u64)
-            stack.push(.Ref { id: root_id })
-            pc += 4u64
-        } else if op == 0xc8u8 {
-            let off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => bc_i32(c.bytecode.view_of(), pc + 1u64)
-                .None => 5i32
-            }
-            pc = (pc.to_i64() + off.to_i64()).to_u64()
-        } else if op == 0xabu8 {
-            // lookupswitch
-            let key = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            let pad = ((pc + 4u64) / 4u64) * 4u64
-            let target_off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => {
-                    let bc = c.bytecode.view_of()
-                    let def = bc_i32(bc, pad)
-                    let npairs = bc_i32(bc, pad + 4u64)
-                    let chosen = def
-                    for pi in 0u64..npairs.to_u64() {
-                        let mkey = bc_i32(bc, pad + 8u64 + pi * 8u64)
-                        if mkey == key {
-                            chosen = bc_i32(bc, pad + 12u64 + pi * 8u64)
-                            break
-                        }
-                    }
-                    chosen
-                }
-                .None => 1i32
-            }
-            pc = (pc.to_i64() + target_off.to_i64()).to_u64()
-        } else if op == 0xaau8 {
-            // tableswitch
-            let idx = match stack.pop() catch { NotFound => fail .StackUnderflow { pc } } { .Int { v } => v, _ => 0i32 }
-            let pad = ((pc + 4u64) / 4u64) * 4u64
-            let target_off = match vm.classes.view_of()[cid.to_u64()].cf.methods.view_of()[mi.to_u64()].code {
-                .Some(c) => {
-                    let bc = c.bytecode.view_of()
-                    let def = bc_i32(bc, pad)
-                    let low = bc_i32(bc, pad + 4u64)
-                    let high = bc_i32(bc, pad + 8u64)
-                    if idx >= low && idx <= high {
-                        bc_i32(bc, pad + 12u64 + (idx - low).to_u64() * 4u64)
-                    } else {
-                        def
-                    }
-                }
-                .None => 1i32
-            }
-            pc = (pc.to_i64() + target_off.to_i64()).to_u64()
-        } else {
-            fail .UnsupportedOpcode { opcode: op, pc, location: loc_label.clone() }
+            _ => fail .UnsupportedOpcode { opcode: op, pc: insn.pc.to_u64(), location: vm.frame_label(cid, mi) }
         }
     }
+    vm.ops_executed = ops
     .None
+}
+
+/// @derived JVMS §6.5 public JVM bytecode method entrypoint backed by contiguous eval_stack
+pub fn ClientVm.exec_method(
+    mut vm: ClientVm,
+    cid: u32,
+    mi: u32,
+    args: [JvmVal],
+) -> Option<JvmVal> needs { GlWglHost } fails { VmError } {
+    let base = vm.eval_sp
+    let n = args.len()
+    while vm.eval_stack.len() < base + n + 8u64 {
+        vm.eval_stack.push(jval_null())
+    }
+    for i in 0u64..n {
+        vm.eval_stack[base + i] = args[i]
+    }
+    vm.eval_sp = base + n
+    defer {
+        vm.eval_sp = base
+    }
+    vm.exec_frame(cid, mi, base, n)?
 }
 
 /// @derived net/minecraft/client/main/Main.main([Ljava/lang/String;)V live bytecode entrypoint probe
