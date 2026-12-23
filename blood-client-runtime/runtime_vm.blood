@@ -190,6 +190,15 @@ pub fn ClientVm.ensure_class_loaded(mut vm: ClientVm, internal_name: str) -> Opt
         init_state: .Uninit,
         static_vals: move stat_vals,
     })
+
+    // JVMS §5.3.5: load direct superinterfaces so instanceof/checkcast/isAssignableFrom see full transitive hierarchies.
+    let iface_cnt = vm.classes.view_of()[cid.to_u64()].cf.interface_names.len()
+    for ii in 0u64..iface_cnt {
+        let iname = vm.classes.view_of()[cid.to_u64()].cf.interface_names.view_of()[ii].clone()
+        if !iname.is_empty() && iname != "java/lang/Object" && vm.class_map.lookup(iname) is .None {
+            let _ic = vm.ensure_class_loaded(iname)?
+        }
+    }
     .Some(cid)
 }
 
@@ -593,6 +602,19 @@ priv fn ClientVm.exec_invokedynamic(
 }
 
 /// @derived java/lang/Object.equals virtual-dispatching equality for HashMap/Objects
+/// @derived java/lang/Object.hashCode virtual dispatch helper for HashMap buckets
+priv fn ClientVm.jval_hashcode_virtual(mut vm: ClientVm, a: JvmVal, caller: str) -> i32 needs { GlWglHost } fails { VmError } {
+    if a is .Ref { id: ra } && ra > 0u32 {
+        if vm.heap.kinds.view_of()[ra.to_u64() - 1u64] is .Instance { .. } {
+            let hc_args: Vec<JvmVal> = [a]
+            let r = vm.invoke_member(false, false, "java/lang/Object", "hashCode", "()I", hc_args.view_of(), caller)?
+            return match r { .Some(.Int { v }) => v, _ => ra.to_i32() }
+        }
+    }
+    0i32
+}
+
+/// @derived java/lang/Object.equals virtual dispatch helper for HashMap buckets
 priv fn ClientVm.jval_equals_virtual(mut vm: ClientVm, a: JvmVal, b: JvmVal, caller: str) -> bool needs { GlWglHost } fails { VmError } {
     if heap_val_equals(vm.heap, a, b) {
         return true
@@ -794,11 +816,15 @@ priv fn ClientVm.invoke_member(
         if key_is_inst {
             if args[0u64] is .Ref { id: mid } && mid > 0u32 {
                 if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
+                    let kh = vm.jval_hashcode_virtual(args[1u64], caller)?
                     let n = vm.heap.hash_maps.view_of()[idx.to_u64()].len()
                     let found_i: Option<u64> = .None
                     for ei in 0u64..n {
-                        let ek = vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei].key
-                        if vm.jval_equals_virtual(ek, args[1u64], caller)? {
+                        let ent = vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei]
+                        if ent.has_hash && ent.key_hash != kh {
+                            continue
+                        }
+                        if vm.jval_equals_virtual(ent.key, args[1u64], caller)? {
                             found_i = .Some(ei)
                             break
                         }
@@ -824,14 +850,14 @@ priv fn ClientVm.invoke_member(
                             vm.heap.hash_maps[idx.to_u64()][ei].val = args[2u64]
                             return .Some(prev)
                         }
-                        vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: args[2u64] })
+                        vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: args[2u64], key_hash: kh, has_hash: true })
                         return .Some(jval_null())
                     }
                     if name == "putIfAbsent" && args.len() >= 3u64 {
                         if found_i is .Some(ei) {
                             return .Some(vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ei].val)
                         }
-                        vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: args[2u64] })
+                        vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: args[2u64], key_hash: kh, has_hash: true })
                         return .Some(jval_null())
                     }
                     if name == "remove" {
@@ -842,7 +868,7 @@ priv fn ClientVm.invoke_member(
                             for ki in 0u64..cur_n {
                                 if ki != ei {
                                     let e = vm.heap.hash_maps.view_of()[idx.to_u64()].view_of()[ki]
-                                    kept.push(HashMapEntry { key: e.key, val: e.val })
+                                    kept.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
                                 }
                             }
                             vm.heap.hash_maps[idx.to_u64()] = move kept
@@ -859,7 +885,7 @@ priv fn ClientVm.invoke_member(
                         let computed = computed_opt ?? jval_null()
                         let is_null_res = match computed { .Ref { id: r } => r == 0u32, _ => false }
                         if !is_null_res {
-                            vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: computed })
+                            vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: computed, key_hash: kh, has_hash: true })
                         }
                         return .Some(computed)
                     }
@@ -883,7 +909,7 @@ priv fn ClientVm.invoke_member(
                 let computed = computed_opt ?? jval_null()
                 let is_null_res = match computed { .Ref { id: r } => r == 0u32, _ => false }
                 if !is_null_res {
-                    vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: computed })
+                    vm.heap.hash_maps[idx.to_u64()].push(HashMapEntry { key: args[1u64], val: computed, key_hash: 0i32, has_hash: false })
                 }
                 return .Some(computed)
             }
@@ -897,7 +923,7 @@ priv fn ClientVm.invoke_member(
             if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
                 let snap: Vec<HashMapEntry> = []
                 for e in vm.heap.hash_maps.view_of()[idx.to_u64()].view_of() {
-                    snap.push(HashMapEntry { key: e.key, val: e.val })
+                    snap.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
                 }
                 for e in snap.view_of() {
                     let c_args: Vec<JvmVal> = [args[1u64], e.key, e.val]
@@ -956,10 +982,10 @@ priv fn ClientVm.invoke_member(
                 if vm.heap.kinds.view_of()[src_id.to_u64() - 1u64] is .HashMapObj { idx: si } {
                     let snap: Vec<HashMapEntry> = []
                     for e in vm.heap.hash_maps.view_of()[si.to_u64()].view_of() {
-                        snap.push(HashMapEntry { key: e.key, val: e.val })
+                        snap.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
                     }
                     for e in snap.view_of() {
-                        vm.heap.hash_maps[di.to_u64()].push(HashMapEntry { key: e.key, val: e.val })
+                        vm.heap.hash_maps[di.to_u64()].push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
                     }
                     return .None
                 }
@@ -980,7 +1006,7 @@ priv fn ClientVm.invoke_member(
                         let e_args: Vec<JvmVal> = [entry]
                         let kv = vm.invoke_member(false, false, "java/util/Map$$Entry", "getKey", "()Ljava/lang/Object;", e_args.view_of(), caller)? ?? jval_null()
                         let vv = vm.invoke_member(false, false, "java/util/Map$$Entry", "getValue", "()Ljava/lang/Object;", e_args.view_of(), caller)? ?? jval_null()
-                        vm.heap.hash_maps[di.to_u64()].push(HashMapEntry { key: kv, val: vv })
+                        vm.heap.hash_maps[di.to_u64()].push(HashMapEntry { key: kv, val: vv, key_hash: 0i32, has_hash: false })
                     }
                     return .None
                 }

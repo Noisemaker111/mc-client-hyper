@@ -213,3 +213,65 @@ test "RFC 1321 MD5, JLS 5.1.7 singleton boxing, and RFC 2083 PNG encoder" {
     assert(png.view_of()[0u64] == 137u8 && png.view_of()[1u64] == 80u8 && png.view_of()[2u64] == 78u8 && png.view_of()[3u64] == 71u8)
     assert(png.view_of()[12u64] == 73u8 && png.view_of()[13u64] == 72u8 && png.view_of()[14u64] == 68u8 && png.view_of()[15u64] == 82u8)
 }
+
+test "Slice 4 boundaries: Instance Collection fallthrough, Class.getSigners, ngetCacheLineSize, nNewDirectByteBuffer, Unsafe Field, Object.clone" {
+    let h = JvmHeap.new()
+    let nb = NativeBoundary.new()
+    let cp = ClasspathIndex.new()
+    let scratch = JarDecodeScratch.new()
+
+    // Real .Instance Collection methods must NOT be hijacked into empty IteratorObj / false / empty array
+    let fake_set = h.alloc_instance(0u32, "com/google/common/collect/RegularImmutableSet", [])
+    let it_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "iterator", "()Ljava/util/Iterator;", [.Ref { id: fake_set }])
+    let ct_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "contains", "(Ljava/lang/Object;)Z", [.Ref { id: fake_set }, jval_null()])
+    let ta_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "toArray", "()[Ljava/lang/Object;", [.Ref { id: fake_set }])
+    assert(it_res is .None && ct_res is .None && ta_res is .None)
+
+    // Class.getSigners() returns null
+    let obj_cls = h.intern_class_obj("java/lang/Object")
+    let sig_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Class", "getSigners", "()[Ljava/lang/Object;", [.Ref { id: obj_cls }])
+    assert(match sig_res { .Some(.Some(.Ref { id })) => id == 0u32, _ => false })
+
+    // MemoryUtil.ngetCacheLineSize() returns 64 and JNINativeInterface.nNewDirectByteBuffer wraps address/cap
+    let cl_res = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "ngetCacheLineSize", "()I", [])
+    assert(match cl_res { .Some(.Some(.Int { v })) => v == 64i32, _ => false })
+    let db_res = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/jni/JNINativeInterface", "nNewDirectByteBuffer", "(JJ)Ljava/nio/ByteBuffer;", [jval_long(0x2000i64), jval_long(16i64)])
+    let db_id = match db_res { .Some(.Some(.Ref { id })) => id, _ => 0u32 }
+    assert(db_id > 0u32)
+
+    // Unsafe.class.getDeclaredFields() exposes static final theUnsafe field whose Field.getType()/get() resolve properly
+    let unsafe_cls = h.intern_class_obj("sun/misc/Unsafe")
+    let fields_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Class", "getDeclaredFields", "()[Ljava/lang/reflect/Field;", [.Ref { id: unsafe_cls }])
+    let f_id = match fields_res {
+        .Some(.Some(.Ref { id: aid })) if aid > 0u32 => match h.kinds.view_of()[aid.to_u64() - 1u64] {
+            .RefArray { idx } => h.ref_arrays.view_of()[idx.to_u64()].items.view_of()[0u64]
+            _ => 0u32
+        }
+        _ => 0u32
+    }
+    assert(f_id > 0u32)
+    let ft_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/reflect/Field", "getType", "()Ljava/lang/Class;", [.Ref { id: f_id }])
+    assert(match ft_res { .Some(.Some(.Ref { id })) => id == unsafe_cls, _ => false })
+    let fg_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/reflect/Field", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: f_id }, jval_null()])
+    assert(match fg_res {
+        .Some(.Some(.Ref { id })) if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] {
+            .HostOpaque { tag } => tag == OPAQUE_UNSAFE
+            _ => false
+        }
+        _ => false
+    })
+
+    // Object.clone() produces an independent shallow copy for .Instance
+    let orig = h.alloc_instance(7u32, "java/util/BitSet", [jval_int(42i32)])
+    let cloned_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Object", "clone", "()Ljava/lang/Object;", [.Ref { id: orig }])
+    let cloned_id = match cloned_res { .Some(.Some(.Ref { id })) => id, _ => 0u32 }
+    assert(cloned_id > 0u32 && cloned_id != orig)
+    if h.kinds.view_of()[cloned_id.to_u64() - 1u64] is .Instance { idx: cidx } {
+        h.instances[cidx.to_u64()].fields[0u64] = jval_int(99i32)
+    }
+    let orig_val = match h.kinds.view_of()[orig.to_u64() - 1u64] {
+        .Instance { idx: oidx } => match h.instances.view_of()[oidx.to_u64()].fields.view_of()[0u64] { .Int { v } => v, _ => -1i32 }
+        _ => -1i32
+    }
+    assert(orig_val == 42i32)
+}
