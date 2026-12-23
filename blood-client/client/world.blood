@@ -23,6 +23,19 @@ pub struct ChunkRenderStats {
     pub indices: u64
 }
 
+/// World-space AABB and GPU slot for one uploaded chunk column (flat array for zero-alloc frustum culling).
+@derive(Copy, Eq)
+pub struct ChunkSlotBounds {
+    pub slot: u32
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+    pub has_geometry: bool
+}
+
 /// Tracked remote entity (player or mob) synchronized via MC 1.21.1 Play packets.
 @derive(Copy, Eq)
 pub struct RemoteEntity {
@@ -54,10 +67,12 @@ pub struct VoxelWorld {
     pub dirty_chunks: Set<ChunkColKey>
     pub chunk_gpu_slots: Map<ChunkColKey, u32>
     pub chunk_stats: Map<ChunkColKey, ChunkRenderStats>
+    pub slot_bounds: Vec<ChunkSlotBounds>
     pub next_gpu_slot: u32
     pub entities: Map<i32, RemoteEntity>
     pub entities_dirty: bool
     pub avatar_quads: u64
+    pub selection_active: bool
     pub total_chunks_applied: u64
     pub total_sections_decoded: u64
     pub total_block_updates: u64
@@ -73,10 +88,12 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         dirty_chunks: Set.new(),
         chunk_gpu_slots: Map.new(),
         chunk_stats: Map.new(),
+        slot_bounds: Vec.with_capacity(256u64),
         next_gpu_slot: 1u32,
         entities: Map.new(),
         entities_dirty: false,
         avatar_quads: 0u64,
+        selection_active: false,
         total_chunks_applied: 0u64,
         total_sections_decoded: 0u64,
         total_block_updates: 0u64,
@@ -541,8 +558,92 @@ pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld) -> (Vec<(Chu
     (out, sections_meshed)
 }
 
+priv fn upsert_slot_bounds(mut world: VoxelWorld, b: ChunkSlotBounds) {
+    let n = world.slot_bounds.len()
+    for i in 0u64..n {
+        if world.slot_bounds[i].slot == b.slot {
+            world.slot_bounds[i] = b
+            return
+        }
+    }
+    world.slot_bounds.push(b)
+}
+
+/// Computes world-space AABB for a chunk column from its uploaded mesh vertices.
+priv fn compute_column_bounds(col: ChunkColKey, mesh: ChunkMesh, slot: u32) -> ChunkSlotBounds {
+    let min_x = (col.cx * 16).to_f32()
+    let max_x = min_x + 16.0f32
+    let min_z = (col.cz * 16).to_f32()
+    let max_z = min_z + 16.0f32
+    if mesh.vertices.len() == 0u64 {
+        return ChunkSlotBounds {
+            slot,
+            min_x,
+            min_y: -64.0f32,
+            min_z,
+            max_x,
+            max_y: -64.0f32,
+            max_z,
+            has_geometry: false,
+        }
+    }
+    let min_y = mesh.vertices[0u64].y
+    let max_y = min_y
+    for i in 1u64..mesh.vertices.len() {
+        let vy = mesh.vertices[i].y
+        if vy < min_y { min_y = vy }
+        if vy > max_y { max_y = vy }
+    }
+    ChunkSlotBounds {
+        slot,
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        has_geometry: true,
+    }
+}
+
+/// Zero-allocation per-frame frustum culling over all uploaded chunk slots.
+/// Clears `out_slot_bytes` (preserving capacity), writes little-endian `u32` slot IDs for
+/// visible chunk columns (plus active avatar & wireframe selection slots), and returns
+/// `(visible_chunks, total_slots_emitted)`.
+pub fn VoxelWorld.cull_visible_slots(
+    world: VoxelWorld,
+    frustum: Frustum,
+    mut out_slot_bytes: std.bytes.Bytes,
+) -> (u64, u32) {
+    out_slot_bytes.clear()
+    let visible_chunks: u64 = 0u64
+    let emitted: u32 = 0u32
+    let n = world.slot_bounds.len()
+    for i in 0u64..n {
+        let sb = world.slot_bounds[i]
+        if !sb.has_geometry {
+            continue
+        }
+        if frustum.intersects_aabb(sb.min_x, sb.min_y, sb.min_z, sb.max_x, sb.max_y, sb.max_z) {
+            out_slot_bytes.push_u32_le(sb.slot)
+            visible_chunks += 1u64
+            emitted += 1u32
+        }
+    }
+    if world.avatar_quads > 0u64 {
+        out_slot_bytes.push_u32_le(AVATAR_GPU_SLOT)
+        emitted += 1u32
+    }
+    if world.selection_active {
+        out_slot_bytes.push_u32_le(SELECTION_GPU_SLOT)
+        emitted += 1u32
+    }
+    (visible_chunks, emitted)
+}
+
 /// Meshes all dirty chunk columns in parallel via `PoolTasks`, uploads each dirty chunk
-/// into its own cached GPU VBO/IBO slot, and refreshes the remote-entity avatar slot if dirty.
+/// into its own cached GPU VBO/IBO slot, records its exact AABB for frustum culling,
+/// and refreshes the remote-entity avatar slot if dirty.
 /// Returns `(chunks_uploaded, sections_meshed)`.
 pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld) -> (u64, u64)
     needs { std.tasks.Tasks, WgpuHost }
@@ -561,6 +662,8 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld) -> (u64, u64)
             indices: mesh.indices.len(),
         }
         world.chunk_stats.insert(col, stats)
+        let bounds = compute_column_bounds(col, mesh, slot)
+        upsert_slot_bounds(mut world, bounds)
         if mesh.indices.len() == 0u64 {
             let _ = WgpuHost.clear_mesh_slot(slot)
         } else {

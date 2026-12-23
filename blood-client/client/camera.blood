@@ -153,6 +153,99 @@ pub fn Camera.view_proj_matrix(cam: Camera) -> math.Mat4 {
     cam.proj_matrix().mul(cam.view_matrix())
 }
 
+/// Normalized 3D clipping plane `a*x + b*y + c*z + d >= 0` (points inside frustum).
+@derive(Copy, Eq)
+pub struct FrustumPlane {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+}
+
+/// 6-plane WebGPU `[0, 1]` clip-depth view frustum extracted with zero heap allocations.
+@derive(Eq)
+pub struct Frustum {
+    pub left: FrustumPlane
+    pub right: FrustumPlane
+    pub bottom: FrustumPlane
+    pub top: FrustumPlane
+    pub near: FrustumPlane
+    pub far: FrustumPlane
+}
+
+priv fn make_normalized_plane(a: f32, b: f32, c: f32, d: f32) -> FrustumPlane {
+    let len = std.f32.sqrt(a * a + b * b + c * c)
+    if len <= 1e-8f32 {
+        return FrustumPlane { a: 0.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32 }
+    }
+    let inv = 1.0f32 / len
+    FrustumPlane { a: a * inv, b: b * inv, c: c * inv, d: d * inv }
+}
+
+/// Extracts the 6 normalized view-frustum planes from a column-major WebGPU `[0, 1]`
+/// view-projection matrix (Gribb-Hartmann method, stack-only, zero heap allocations).
+pub fn Frustum.from_view_proj(vp: math.Mat4) -> Frustum {
+    // Column-major `Mat4`: row r = (x_axis[r], y_axis[r], z_axis[r], w_axis[r]).
+    let r0x = vp.x_axis.x
+    let r0y = vp.y_axis.x
+    let r0z = vp.z_axis.x
+    let r0w = vp.w_axis.x
+
+    let r1x = vp.x_axis.y
+    let r1y = vp.y_axis.y
+    let r1z = vp.z_axis.y
+    let r1w = vp.w_axis.y
+
+    let r2x = vp.x_axis.z
+    let r2y = vp.y_axis.z
+    let r2z = vp.z_axis.z
+    let r2w = vp.w_axis.z
+
+    let r3x = vp.x_axis.w
+    let r3y = vp.y_axis.w
+    let r3z = vp.z_axis.w
+    let r3w = vp.w_axis.w
+
+    Frustum {
+        left:   make_normalized_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w),
+        right:  make_normalized_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w),
+        bottom: make_normalized_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w),
+        top:    make_normalized_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w),
+        near:   make_normalized_plane(r2x,       r2y,       r2z,       r2w),
+        far:    make_normalized_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w),
+    }
+}
+
+pub fn Camera.frustum(cam: Camera) -> Frustum {
+    Frustum.from_view_proj(cam.view_proj_matrix())
+}
+
+priv fn plane_intersects_aabb(
+    p: FrustumPlane,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+) -> bool {
+    let px = if p.a >= 0.0f32 { max_x } else { min_x }
+    let py = if p.b >= 0.0f32 { max_y } else { min_y }
+    let pz = if p.c >= 0.0f32 { max_z } else { min_z }
+    (p.a * px + p.b * py + p.c * pz + p.d) >= 0.0f32
+}
+
+/// Returns `true` if the axis-aligned bounding box intersects or lies inside all 6 frustum planes.
+pub fn Frustum.intersects_aabb(
+    f: Frustum,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+) -> bool {
+    if !plane_intersects_aabb(f.left, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.right, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.bottom, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.top, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.near, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    if !plane_intersects_aabb(f.far, min_x, min_y, min_z, max_x, max_y, max_z) { return false }
+    true
+}
+
 /// Packs column-major `Mat4` (64B) + camera world pos (16B) + sun dir (16B) = 96 bytes for WGSL uniforms.
 pub fn pack_frame_uniforms(cam: Camera, sun_dir: math.Vec3) -> Vec<u8> {
     let vp = cam.view_proj_matrix()

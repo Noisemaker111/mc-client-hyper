@@ -1,0 +1,721 @@
+/// Exact Amanatides-Woo 3D DDA voxel raycast, 3D wireframe block selection outline builder,
+/// and Minecraft-accurate player AABB (`0.6 x 1.8 x 0.6`) swept axis-separated physics
+/// with gravity, jump, sneak edge-guard, and double-tap Space / `F` fly toggle.
+namespace voxel_client
+
+pub const RAYCAST_REACH_BLOCKS: f32 = 5.0f32
+pub const SELECTION_GPU_SLOT: u32 = 2041u32
+
+pub const PLAYER_HALF_WIDTH: f32 = 0.3f32
+pub const PLAYER_HEIGHT: f32 = 1.8f32
+pub const PLAYER_EYE_HEIGHT: f32 = 1.62f32
+pub const PLAYER_SNEAK_EYE_HEIGHT: f32 = 1.35f32
+
+pub const PLAYER_GRAVITY: f32 = 28.0f32
+pub const PLAYER_MAX_FALL_SPEED: f32 = 48.0f32
+pub const PLAYER_JUMP_SPEED: f32 = 9.0f32
+pub const PLAYER_WALK_SPEED: f32 = 4.317f32
+pub const PLAYER_SPRINT_SPEED: f32 = 5.612f32
+pub const PLAYER_SNEAK_SPEED: f32 = 1.8f32
+pub const PLAYER_FLY_SPEED: f32 = 11.5f32
+pub const PLAYER_FLY_SPRINT_SPEED: f32 = 24.0f32
+pub const DOUBLE_TAP_FLY_WINDOW_SEC: f32 = 0.32f32
+
+/// Exact floor of a finite `f32` to signed `i32`.
+pub fn floor_f32_to_i32(v: f32) -> i32 {
+    let i: i32 = v.to_i64().to_i32()
+    if v < i.to_f32() { i - 1 } else { i }
+}
+
+/// Converts a unit cardinal normal `(nx, ny, nz)` into Minecraft 1.21.1 `Direction` face ID:
+/// `0 = -Y (Down)`, `1 = +Y (Up)`, `2 = -Z (North)`, `3 = +Z (South)`, `4 = -X (West)`, `5 = +X (East)`.
+pub fn normal_to_mc_face(nx: i32, ny: i32, nz: i32) -> i32 {
+    if ny < 0 { return 0 }
+    if ny > 0 { return 1 }
+    if nz < 0 { return 2 }
+    if nz > 0 { return 3 }
+    if nx < 0 { return 4 }
+    if nx > 0 { return 5 }
+    1
+}
+
+/// Result of an Amanatides-Woo 3D DDA voxel raycast.
+@derive(Copy, Eq)
+pub struct RaycastHit {
+    pub bx: i32
+    pub by: i32
+    pub bz: i32
+    pub nx: i32
+    pub ny: i32
+    pub nz: i32
+    pub face_id: i32
+    pub block: u8
+    pub dist: f32
+    pub cursor_x: f32
+    pub cursor_y: f32
+    pub cursor_z: f32
+}
+
+priv fn clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { return 0.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    v
+}
+
+/// Exact Amanatides-Woo 3D DDA voxel traversal from `origin` along `dir` up to `max_dist` blocks.
+/// Hits the first non-air, non-water block and returns its coordinates, hit face normal,
+/// MC 1.21.1 face ID, parametric distance, and sub-block cursor coordinates `[0, 1]`.
+pub fn raycast_world(
+    world: VoxelWorld,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_dist: f32,
+) -> Option<RaycastHit> {
+    let d = dir.normalize_or_zero()
+    let len_sq = d.x * d.x + d.y * d.y + d.z * d.z
+    if len_sq < 1e-6f32 || max_dist <= 0.0f32 {
+        return .None
+    }
+
+    let ix = floor_f32_to_i32(origin.x)
+    let iy = floor_f32_to_i32(origin.y)
+    let iz = floor_f32_to_i32(origin.z)
+
+    // Check if eye is already inside a solid block.
+    let start_blk = world.get_block(ix, iy, iz)
+    if block_is_solid_collider(start_blk) {
+        let ax = d.x.abs()
+        let ay = d.y.abs()
+        let az = d.z.abs()
+        let norm: (i32, i32, i32) = if ay >= ax && ay >= az {
+            (0i32, if d.y > 0.0f32 { -1i32 } else { 1i32 }, 0i32)
+        } else if ax >= az {
+            (if d.x > 0.0f32 { -1i32 } else { 1i32 }, 0i32, 0i32)
+        } else {
+            (0i32, 0i32, if d.z > 0.0f32 { -1i32 } else { 1i32 })
+        }
+        let (nx, ny, nz) = norm
+        return .Some(RaycastHit {
+            bx: ix,
+            by: iy,
+            bz: iz,
+            nx,
+            ny,
+            nz,
+            face_id: normal_to_mc_face(nx, ny, nz),
+            block: start_blk,
+            dist: 0.0f32,
+            cursor_x: clamp01(origin.x - ix.to_f32()),
+            cursor_y: clamp01(origin.y - iy.to_f32()),
+            cursor_z: clamp01(origin.z - iz.to_f32()),
+        })
+    }
+
+    let inf_t: f32 = 1e30f32
+    let step_x: i32 = if d.x > 0.0f32 { 1 } else if d.x < 0.0f32 { -1 } else { 0 }
+    let step_y: i32 = if d.y > 0.0f32 { 1 } else if d.y < 0.0f32 { -1 } else { 0 }
+    let step_z: i32 = if d.z > 0.0f32 { 1 } else if d.z < 0.0f32 { -1 } else { 0 }
+
+    let t_delta_x: f32 = if step_x != 0 { (1.0f32 / d.x).abs() } else { inf_t }
+    let t_delta_y: f32 = if step_y != 0 { (1.0f32 / d.y).abs() } else { inf_t }
+    let t_delta_z: f32 = if step_z != 0 { (1.0f32 / d.z).abs() } else { inf_t }
+
+    let t_max_x: f32 = if step_x > 0 {
+        ((ix + 1).to_f32() - origin.x) * t_delta_x
+    } else if step_x < 0 {
+        (origin.x - ix.to_f32()) * t_delta_x
+    } else {
+        inf_t
+    }
+    let t_max_y: f32 = if step_y > 0 {
+        ((iy + 1).to_f32() - origin.y) * t_delta_y
+    } else if step_y < 0 {
+        (origin.y - iy.to_f32()) * t_delta_y
+    } else {
+        inf_t
+    }
+    let t_max_z: f32 = if step_z > 0 {
+        ((iz + 1).to_f32() - origin.z) * t_delta_z
+    } else if step_z < 0 {
+        (origin.z - iz.to_f32()) * t_delta_z
+    } else {
+        inf_t
+    }
+
+    let nx: i32 = 0
+    let ny: i32 = 0
+    let nz: i32 = 0
+    let t: f32 = 0.0f32
+
+    // Cap iterations generously above max_dist * 3 so malformed inputs never spin.
+    for _ in 0u64..128u64 {
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t = t_max_x
+            if t > max_dist {
+                return .None
+            }
+            ix += step_x
+            t_max_x += t_delta_x
+            nx = -step_x
+            ny = 0
+            nz = 0
+        } else if t_max_y <= t_max_z {
+            t = t_max_y
+            if t > max_dist {
+                return .None
+            }
+            iy += step_y
+            t_max_y += t_delta_y
+            nx = 0
+            ny = -step_y
+            nz = 0
+        } else {
+            t = t_max_z
+            if t > max_dist {
+                return .None
+            }
+            iz += step_z
+            t_max_z += t_delta_z
+            nx = 0
+            ny = 0
+            nz = -step_z
+        }
+
+        let blk = world.get_block(ix, iy, iz)
+        if block_is_solid_collider(blk) {
+            let hx = origin.x + d.x * t
+            let hy = origin.y + d.y * t
+            let hz = origin.z + d.z * t
+            return .Some(RaycastHit {
+                bx: ix,
+                by: iy,
+                bz: iz,
+                nx,
+                ny,
+                nz,
+                face_id: normal_to_mc_face(nx, ny, nz),
+                block: blk,
+                dist: t,
+                cursor_x: clamp01(hx - ix.to_f32()),
+                cursor_y: clamp01(hy - iy.to_f32()),
+                cursor_z: clamp01(hz - iz.to_f32()),
+            })
+        }
+    }
+    .None
+}
+
+priv fn push_beam_quad(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+) {
+    let base: u32 = verts.len().to_u32()
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0f32, v: 0.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, normal_dir: 0u32 })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0f32, v: 1.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, normal_dir: 0u32 })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0f32, v: 1.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, normal_dir: 0u32 })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0f32, v: 0.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, normal_dir: 0u32 })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+priv fn push_axis_beam(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    x0: f32, y0: f32, z0: f32,
+    x1: f32, y1: f32, z1: f32,
+) {
+    // 6 outward-facing CCW faces of an axis-aligned thin wireframe beam.
+    // +Y
+    push_beam_quad(mut verts, mut inds, (x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0))
+    // -Y
+    push_beam_quad(mut verts, mut inds, (x0, y0, z1), (x0, y0, z0), (x1, y0, z0), (x1, y0, z1))
+    // +X
+    push_beam_quad(mut verts, mut inds, (x1, y1, z1), (x1, y0, z1), (x1, y0, z0), (x1, y1, z0))
+    // -X
+    push_beam_quad(mut verts, mut inds, (x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1))
+    // +Z
+    push_beam_quad(mut verts, mut inds, (x0, y1, z1), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1))
+    // -Z
+    push_beam_quad(mut verts, mut inds, (x1, y1, z0), (x1, y0, z0), (x0, y0, z0), (x0, y1, z0))
+}
+
+/// Builds a crisp 12-edge 3D wireframe selection box slightly inflated around block `(bx, by, bz)`.
+/// Rendered depth-tested in the main 3D pass using `TILE_OUTLINE` (72 quads = 288 verts, 432 indices).
+pub fn build_selection_outline_mesh(bx: i32, by: i32, bz: i32) -> ChunkMesh {
+    let vertices: Vec<Vertex> = Vec.with_capacity(288u64)
+    let indices: Vec<u32> = Vec.with_capacity(432u64)
+
+    let pad: f32 = 0.003f32
+    let t: f32 = 0.008f32
+    let x0 = bx.to_f32() - pad
+    let y0 = by.to_f32() - pad
+    let z0 = bz.to_f32() - pad
+    let x1 = (bx + 1).to_f32() + pad
+    let y1 = (by + 1).to_f32() + pad
+    let z1 = (bz + 1).to_f32() + pad
+
+    // 4 edges along X
+    push_axis_beam(mut vertices, mut indices, x0 - t, y0 - t, z0 - t, x1 + t, y0 + t, z0 + t)
+    push_axis_beam(mut vertices, mut indices, x0 - t, y0 - t, z1 - t, x1 + t, y0 + t, z1 + t)
+    push_axis_beam(mut vertices, mut indices, x0 - t, y1 - t, z0 - t, x1 + t, y1 + t, z0 + t)
+    push_axis_beam(mut vertices, mut indices, x0 - t, y1 - t, z1 - t, x1 + t, y1 + t, z1 + t)
+
+    // 4 edges along Y
+    push_axis_beam(mut vertices, mut indices, x0 - t, y0, z0 - t, x0 + t, y1, z0 + t)
+    push_axis_beam(mut vertices, mut indices, x1 - t, y0, z0 - t, x1 + t, y1, z0 + t)
+    push_axis_beam(mut vertices, mut indices, x0 - t, y0, z1 - t, x0 + t, y1, z1 + t)
+    push_axis_beam(mut vertices, mut indices, x1 - t, y0, z1 - t, x1 + t, y1, z1 + t)
+
+    // 4 edges along Z
+    push_axis_beam(mut vertices, mut indices, x0 - t, y0 - t, z0, x0 + t, y0 + t, z1)
+    push_axis_beam(mut vertices, mut indices, x1 - t, y0 - t, z0, x1 + t, y0 + t, z1)
+    push_axis_beam(mut vertices, mut indices, x0 - t, y1 - t, z0, x0 + t, y1 + t, z1)
+    push_axis_beam(mut vertices, mut indices, x1 - t, y1 - t, z0, x1 + t, y1 + t, z1)
+
+    ChunkMesh {
+        vertices,
+        indices,
+        raw_exposed_faces: 72u64,
+        greedy_quads: 72u64,
+    }
+}
+
+/// Per-frame player physics controls.
+@derive(Copy, Eq)
+pub struct PlayerControlInput {
+    pub forward: bool
+    pub backward: bool
+    pub left: bool
+    pub right: bool
+    pub jump_up: bool
+    pub sneak_down: bool
+    pub sprint: bool
+    pub toggle_fly: bool
+    pub dt_sec: f32
+}
+
+/// Real Minecraft player physics body (`0.6 x 1.8 x 0.6` AABB anchored at feet bottom-center).
+@derive(Copy, Eq)
+pub struct PlayerPhysics {
+    pub feet_pos: math.Vec3
+    pub vel: math.Vec3
+    pub on_ground: bool
+    pub flying: bool
+    pub sneaking: bool
+    pub sprinting: bool
+    pub prev_jump_down: bool
+    pub last_jump_tap_sec: f32
+    pub time_sec: f32
+}
+
+pub fn PlayerPhysics.new(feet_pos: math.Vec3, flying: bool) -> PlayerPhysics {
+    PlayerPhysics {
+        feet_pos,
+        vel: math.Vec3.ZERO,
+        on_ground: false,
+        flying,
+        sneaking: false,
+        sprinting: false,
+        prev_jump_down: false,
+        last_jump_tap_sec: -10.0f32,
+        time_sec: 0.0f32,
+    }
+}
+
+pub fn PlayerPhysics.eye_pos(p: PlayerPhysics) -> math.Vec3 {
+    let eh = if p.sneaking && !p.flying { PLAYER_SNEAK_EYE_HEIGHT } else { PLAYER_EYE_HEIGHT }
+    math.Vec3.new(p.feet_pos.x, p.feet_pos.y + eh, p.feet_pos.z)
+}
+
+/// Returns `true` if block `(bx, by, bz)` overlaps the player's `0.6 x 1.8 x 0.6` AABB.
+pub fn player_aabb_intersects_block(feet: math.Vec3, bx: i32, by: i32, bz: i32) -> bool {
+    let min_x = feet.x - PLAYER_HALF_WIDTH
+    let max_x = feet.x + PLAYER_HALF_WIDTH
+    let min_y = feet.y
+    let max_y = feet.y + PLAYER_HEIGHT
+    let min_z = feet.z - PLAYER_HALF_WIDTH
+    let max_z = feet.z + PLAYER_HALF_WIDTH
+
+    let bxf = bx.to_f32()
+    let byf = by.to_f32()
+    let bzf = bz.to_f32()
+
+    max_x > bxf && min_x < bxf + 1.0f32
+        && max_y > byf && min_y < byf + 1.0f32
+        && max_z > bzf && min_z < bzf + 1.0f32
+}
+
+/// Returns `true` if any solid block in `world` overlaps the player AABB at `(cx, feet_y, cz)`.
+pub fn aabb_collides_world(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
+    let eps: f32 = 0.001f32
+    let x0 = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + eps)
+    let x1 = floor_f32_to_i32(cx + PLAYER_HALF_WIDTH - eps)
+    let y0 = floor_f32_to_i32(feet_y + eps)
+    let y1 = floor_f32_to_i32(feet_y + PLAYER_HEIGHT - eps)
+    let z0 = floor_f32_to_i32(cz - PLAYER_HALF_WIDTH + eps)
+    let z1 = floor_f32_to_i32(cz + PLAYER_HALF_WIDTH - eps)
+
+    let by = y0
+    while by <= y1 {
+        let bz = z0
+        while bz <= z1 {
+            let bx = x0
+            while bx <= x1 {
+                if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                    return true
+                }
+                bx += 1
+            }
+            bz += 1
+        }
+        by += 1
+    }
+    false
+}
+
+/// Returns `true` if solid ground exists immediately beneath the player's footprint at `(cx, feet_y, cz)`.
+priv fn aabb_has_ground_support(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
+    let eps: f32 = 0.001f32
+    let x0 = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + eps)
+    let x1 = floor_f32_to_i32(cx + PLAYER_HALF_WIDTH - eps)
+    let z0 = floor_f32_to_i32(cz - PLAYER_HALF_WIDTH + eps)
+    let z1 = floor_f32_to_i32(cz + PLAYER_HALF_WIDTH - eps)
+    let by = floor_f32_to_i32(feet_y - 0.06f32)
+
+    let bz = z0
+    while bz <= z1 {
+        let bx = x0
+        while bx <= x1 {
+            if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                return true
+            }
+            bx += 1
+        }
+        bz += 1
+    }
+    false
+}
+
+priv fn resolve_axis_y(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dy: f32) -> (f32, bool, bool) {
+    if dy.abs() < 1e-7f32 {
+        return (feet_y, false, false)
+    }
+    let next_y = feet_y + dy
+    let eps: f32 = 0.001f32
+    let x0 = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + eps)
+    let x1 = floor_f32_to_i32(cx + PLAYER_HALF_WIDTH - eps)
+    let z0 = floor_f32_to_i32(cz - PLAYER_HALF_WIDTH + eps)
+    let z1 = floor_f32_to_i32(cz + PLAYER_HALF_WIDTH - eps)
+
+    if dy < 0.0f32 {
+        let y_lo = floor_f32_to_i32(next_y)
+        let y_hi = floor_f32_to_i32(feet_y + 0.01f32)
+        let hit = false
+        let best_top: f32 = next_y
+        let by = y_hi
+        while by >= y_lo {
+            let bz = z0
+            while bz <= z1 {
+                let bx = x0
+                while bx <= x1 {
+                    if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                        let block_top = (by + 1).to_f32()
+                        if block_top <= feet_y + 0.05f32 && (!hit || block_top > best_top) {
+                            best_top = block_top
+                            hit = true
+                        }
+                    }
+                    bx += 1
+                }
+                bz += 1
+            }
+            if hit { break }
+            by -= 1
+        }
+        if hit {
+            return (best_top, true, true)
+        }
+        return (next_y, false, false)
+    }
+
+    // Moving upward (+Y): check ceiling against head top.
+    let y_lo = floor_f32_to_i32(feet_y + PLAYER_HEIGHT - 0.01f32)
+    let y_hi = floor_f32_to_i32(next_y + PLAYER_HEIGHT)
+    let hit = false
+    let best_feet: f32 = next_y
+    let by = y_lo
+    while by <= y_hi {
+        let bz = z0
+        while bz <= z1 {
+            let bx = x0
+            while bx <= x1 {
+                if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                    let clamped_feet = by.to_f32() - PLAYER_HEIGHT - 0.001f32
+                    if clamped_feet >= feet_y - 0.05f32 && (!hit || clamped_feet < best_feet) {
+                        best_feet = clamped_feet
+                        hit = true
+                    }
+                }
+                bx += 1
+            }
+            bz += 1
+        }
+        if hit { break }
+        by += 1
+    }
+    if hit {
+        return (best_feet, true, false)
+    }
+    (next_y, false, false)
+}
+
+priv fn resolve_axis_x(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dx: f32) -> (f32, bool) {
+    if dx.abs() < 1e-7f32 {
+        return (cx, false)
+    }
+    let next_x = cx + dx
+    let eps: f32 = 0.001f32
+    let y0 = floor_f32_to_i32(feet_y + eps)
+    let y1 = floor_f32_to_i32(feet_y + PLAYER_HEIGHT - eps)
+    let z0 = floor_f32_to_i32(cz - PLAYER_HALF_WIDTH + eps)
+    let z1 = floor_f32_to_i32(cz + PLAYER_HALF_WIDTH - eps)
+
+    if dx > 0.0f32 {
+        let x_lo = floor_f32_to_i32(cx + PLAYER_HALF_WIDTH - 0.01f32)
+        let x_hi = floor_f32_to_i32(next_x + PLAYER_HALF_WIDTH)
+        let bx = x_lo
+        while bx <= x_hi {
+            let by = y0
+            while by <= y1 {
+                let bz = z0
+                while bz <= z1 {
+                    if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                        let clamped = bx.to_f32() - PLAYER_HALF_WIDTH - 0.001f32
+                        if clamped >= cx - 0.05f32 {
+                            return (clamped, true)
+                        }
+                    }
+                    bz += 1
+                }
+                by += 1
+            }
+            bx += 1
+        }
+        return (next_x, false)
+    }
+
+    let x_hi = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + 0.01f32)
+    let x_lo = floor_f32_to_i32(next_x - PLAYER_HALF_WIDTH)
+    let bx = x_hi
+    while bx >= x_lo {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                    let clamped = (bx + 1).to_f32() + PLAYER_HALF_WIDTH + 0.001f32
+                    if clamped <= cx + 0.05f32 {
+                        return (clamped, true)
+                    }
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx -= 1
+    }
+    (next_x, false)
+}
+
+priv fn resolve_axis_z(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dz: f32) -> (f32, bool) {
+    if dz.abs() < 1e-7f32 {
+        return (cz, false)
+    }
+    let next_z = cz + dz
+    let eps: f32 = 0.001f32
+    let y0 = floor_f32_to_i32(feet_y + eps)
+    let y1 = floor_f32_to_i32(feet_y + PLAYER_HEIGHT - eps)
+    let x0 = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + eps)
+    let x1 = floor_f32_to_i32(cx + PLAYER_HALF_WIDTH - eps)
+
+    if dz > 0.0f32 {
+        let z_lo = floor_f32_to_i32(cz + PLAYER_HALF_WIDTH - 0.01f32)
+        let z_hi = floor_f32_to_i32(next_z + PLAYER_HALF_WIDTH)
+        let bz = z_lo
+        while bz <= z_hi {
+            let by = y0
+            while by <= y1 {
+                let bx = x0
+                while bx <= x1 {
+                    if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                        let clamped = bz.to_f32() - PLAYER_HALF_WIDTH - 0.001f32
+                        if clamped >= cz - 0.05f32 {
+                            return (clamped, true)
+                        }
+                    }
+                    bx += 1
+                }
+                by += 1
+            }
+            bz += 1
+        }
+        return (next_z, false)
+    }
+
+    let z_hi = floor_f32_to_i32(cz - PLAYER_HALF_WIDTH + 0.01f32)
+    let z_lo = floor_f32_to_i32(next_z - PLAYER_HALF_WIDTH)
+    let bz = z_hi
+    while bz >= z_lo {
+        let by = y0
+        while by <= y1 {
+            let bx = x0
+            while bx <= x1 {
+                if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                    let clamped = (bz + 1).to_f32() + PLAYER_HALF_WIDTH + 0.001f32
+                    if clamped <= cz + 0.05f32 {
+                        return (clamped, true)
+                    }
+                }
+                bx += 1
+            }
+            by += 1
+        }
+        bz -= 1
+    }
+    (next_z, false)
+}
+
+/// Steps player physics forward by `input.dt_sec` against loaded world chunks with swept
+/// axis-separated AABB collision, gravity, jump, sneak edge-guard, and fly toggle.
+pub fn PlayerPhysics.step(
+    mut p: PlayerPhysics,
+    world: VoxelWorld,
+    flat_forward: math.Vec3,
+    right: math.Vec3,
+    input: PlayerControlInput,
+) {
+    let dt = if input.dt_sec > 0.05f32 {
+        0.05f32
+    } else if input.dt_sec < 0.0f32 {
+        0.0f32
+    } else {
+        input.dt_sec
+    }
+    p.time_sec += dt
+
+    // Detect F key or double-tap Space to toggle flying mode.
+    let jump_rising = input.jump_up && !p.prev_jump_down
+    p.prev_jump_down = input.jump_up
+
+    if input.toggle_fly {
+        p.flying = !p.flying
+        if p.flying {
+            p.vel.y = 0.0f32
+            p.on_ground = false
+        }
+    } else if jump_rising {
+        if (p.time_sec - p.last_jump_tap_sec) <= DOUBLE_TAP_FLY_WINDOW_SEC {
+            p.flying = !p.flying
+            p.last_jump_tap_sec = -10.0f32
+            if p.flying {
+                p.vel.y = 0.0f32
+                p.on_ground = false
+            }
+        } else {
+            p.last_jump_tap_sec = p.time_sec
+        }
+    }
+
+    p.sneaking = input.sneak_down && !p.flying
+    p.sprinting = input.sprint && input.forward && !p.sneaking
+
+    let wish = math.Vec3.ZERO
+    if input.forward { wish = wish.add(flat_forward) }
+    if input.backward { wish = wish.sub(flat_forward) }
+    if input.right { wish = wish.add(right) }
+    if input.left { wish = wish.sub(right) }
+    let wish_horiz = math.Vec3.new(wish.x, 0.0f32, wish.z).normalize_or_zero()
+
+    let speed: f32 = if p.flying {
+        if input.sprint { PLAYER_FLY_SPRINT_SPEED } else { PLAYER_FLY_SPEED }
+    } else if p.sneaking {
+        PLAYER_SNEAK_SPEED
+    } else if p.sprinting {
+        PLAYER_SPRINT_SPEED
+    } else {
+        PLAYER_WALK_SPEED
+    }
+
+    p.vel.x = wish_horiz.x * speed
+    p.vel.z = wish_horiz.z * speed
+
+    if p.flying {
+        let vy: f32 = 0.0f32
+        if input.jump_up { vy += speed * 0.75f32 }
+        if input.sneak_down { vy -= speed * 0.75f32 }
+        p.vel.y = vy
+        p.on_ground = false
+    } else {
+        if input.jump_up && p.on_ground {
+            p.vel.y = PLAYER_JUMP_SPEED
+            p.on_ground = false
+        }
+        p.vel.y -= PLAYER_GRAVITY * dt
+        if p.vel.y < -PLAYER_MAX_FALL_SPEED {
+            p.vel.y = -PLAYER_MAX_FALL_SPEED
+        }
+    }
+
+    // 1. Resolve vertical axis (Y) first for accurate ground/ceiling contact.
+    let dy = p.vel.y * dt
+    let (ny, hit_y, landed) = resolve_axis_y(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dy)
+    p.feet_pos.y = ny
+    if hit_y {
+        p.vel.y = 0.0f32
+    }
+    if p.flying {
+        p.on_ground = false
+    } else if landed {
+        p.on_ground = true
+    } else if dy > 0.0f32 {
+        p.on_ground = false
+    } else {
+        p.on_ground = aabb_has_ground_support(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
+    }
+
+    // 2. Resolve X axis with sneak edge-guard when walking on ground.
+    let dx = p.vel.x * dt
+    if p.sneaking && p.on_ground && dx.abs() > 1e-6f32 {
+        if !aabb_has_ground_support(world, p.feet_pos.x + dx, p.feet_pos.y, p.feet_pos.z) {
+            dx = 0.0f32
+            p.vel.x = 0.0f32
+        }
+    }
+    let (nx, hit_x) = resolve_axis_x(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dx)
+    p.feet_pos.x = nx
+    if hit_x {
+        p.vel.x = 0.0f32
+    }
+
+    // 3. Resolve Z axis with sneak edge-guard when walking on ground.
+    let dz = p.vel.z * dt
+    if p.sneaking && p.on_ground && dz.abs() > 1e-6f32 {
+        if !aabb_has_ground_support(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z + dz) {
+            dz = 0.0f32
+            p.vel.z = 0.0f32
+        }
+    }
+    let (nz, hit_z) = resolve_axis_z(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dz)
+    p.feet_pos.z = nz
+    if hit_z {
+        p.vel.z = 0.0f32
+    }
+}

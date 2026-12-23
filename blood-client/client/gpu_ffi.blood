@@ -12,6 +12,8 @@ pub extern service WgpuHost {
     fn upload_mesh_slot(slot: u32, vertices: [u8], indices: [u8], index_count: u32) -> i32 = "wgpu_host_upload_mesh_slot"
     fn clear_mesh_slot(slot: u32) -> i32 = "wgpu_host_clear_mesh_slot"
     fn clear_all_meshes() -> i32 = "wgpu_host_clear_all_meshes"
+    fn set_draw_list(slot_ids_le: [u8], slot_count: u32) -> i32 = "wgpu_host_set_draw_list"
+    fn upload_hud(vertices: [u8], indices: [u8], index_count: u32) -> i32 = "wgpu_host_upload_hud"
     fn render_frame(uniforms: [u8], mut out_bgra: [u8], out_bpr: u32) -> i32 = "wgpu_host_render_frame"
     fn render_only(uniforms: [u8]) -> i32 = "wgpu_host_render_only"
     fn attach_window_xlib(display_ptr: u64, window_id: u64) -> i32 = "wgpu_host_attach_window_xlib"
@@ -36,6 +38,10 @@ pub struct WindowPollState {
     pub open: bool
     pub resized: bool
     pub captured: bool
+    pub lmb_clicked: bool
+    pub rmb_clicked: bool
+    pub toggle_fly: bool
+    pub toggle_f3: bool
     pub width: u32
     pub height: u32
     pub forward: bool
@@ -47,6 +53,8 @@ pub struct WindowPollState {
     pub sprint: bool
     pub mouse_dx: i32
     pub mouse_dy: i32
+    pub scroll_delta: i32
+    pub hotbar_key: u32
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
@@ -57,11 +65,11 @@ priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
 }
 
 pub fn poll_win32_window() -> WindowPollState needs { Win32Host } {
-    let raw: Vec<u8> = Vec.with_capacity(24u64)
-    for _ in 0u64..24u64 {
+    let raw: Vec<u8> = Vec.with_capacity(40u64)
+    for _ in 0u64..40u64 {
         raw.push(0u8)
     }
-    let alive = Win32Host.poll(mut raw.items.slice_mut(0u64, 24u64))
+    let alive = Win32Host.poll(mut raw.items.slice_mut(0u64, 40u64))
     let s = raw.view_of()
     let flags = read_u32_le(s, 0u64)
     let keys = read_u32_le(s, 4u64)
@@ -69,10 +77,16 @@ pub fn poll_win32_window() -> WindowPollState needs { Win32Host } {
     let height = read_u32_le(s, 12u64)
     let mouse_dx = read_u32_le(s, 16u64).to_i32()
     let mouse_dy = read_u32_le(s, 20u64).to_i32()
+    let scroll_delta = read_u32_le(s, 24u64).to_i32()
+    let hotbar_key = read_u32_le(s, 28u64)
     WindowPollState {
         open: alive != 0 && (flags & 1u32) == 0u32,
         resized: (flags & 2u32) != 0u32,
         captured: (flags & 4u32) != 0u32,
+        lmb_clicked: (flags & 8u32) != 0u32,
+        rmb_clicked: (flags & 16u32) != 0u32,
+        toggle_fly: (flags & 32u32) != 0u32,
+        toggle_f3: (flags & 64u32) != 0u32,
         width,
         height,
         forward: (keys & 1u32) != 0u32,
@@ -84,6 +98,8 @@ pub fn poll_win32_window() -> WindowPollState needs { Win32Host } {
         sprint: (keys & 64u32) != 0u32,
         mouse_dx,
         mouse_dy,
+        scroll_delta,
+        hotbar_key,
     }
 }
 

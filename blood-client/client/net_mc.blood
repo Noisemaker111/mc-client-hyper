@@ -11,6 +11,7 @@ pub const OVERWORLD_MIN_SECTION_Y: i32 = -4
 
 // Play S2C packet IDs (1.21.1 / protocol 767)
 pub const S2C_ADD_ENTITY: i32 = 0x01
+pub const S2C_ACK_BLOCK_CHANGE: i32 = 0x05
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
 pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
 pub const S2C_DISCONNECT_PLAY: i32 = 0x1d
@@ -24,6 +25,7 @@ pub const S2C_SYNC_PLAYER_POS: i32 = 0x40
 pub const S2C_REMOVE_ENTITIES: i32 = 0x42
 pub const S2C_ROTATE_HEAD: i32 = 0x48
 pub const S2C_SECTION_BLOCKS_UPDATE: i32 = 0x49
+pub const S2C_SET_HELD_ITEM: i32 = 0x53
 pub const S2C_TELEPORT_ENTITY: i32 = 0x70
 
 // Play C2S packet IDs (1.21.1 / protocol 767)
@@ -31,6 +33,10 @@ pub const C2S_CONFIRM_TELEPORT: i32 = 0x00
 pub const C2S_CHUNK_BATCH_RECEIVED: i32 = 0x08
 pub const C2S_PLAY_KEEP_ALIVE: i32 = 0x18
 pub const C2S_MOVE_PLAYER_POS_ROT: i32 = 0x1b
+pub const C2S_PLAYER_ACTION: i32 = 0x24
+pub const C2S_SET_HELD_ITEM: i32 = 0x2f
+pub const C2S_SWING_ARM: i32 = 0x36
+pub const C2S_USE_ITEM_ON: i32 = 0x38
 
 @derive(Copy, Eq, Show)
 pub enum NetError {
@@ -128,6 +134,8 @@ pub linear struct McClientConn {
     pub pos_synced_from_server: bool
     pub packets_in: u64
     pub packets_out: u64
+    pub action_sequence: i32
+    pub ack_block_changes: u64
     pub connect_ns: u64
     pub started_ns: u64
     pub last_error: Option<NetError>
@@ -302,6 +310,14 @@ pub fn mc_read_string(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
         std.Malformed { .. } => fail .InvalidData,
     }
     (s, next + ulen)
+}
+
+/// Packs a signed `(x, y, z)` block coordinate into the Vanilla 1.21.1 64-bit wire format.
+pub fn mc_pack_block_pos_1211(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = x.to_i64().to_u64() & 0x3ff_ffffu64
+    let uz: u64 = z.to_i64().to_u64() & 0x3ff_ffffu64
+    let uy: u64 = y.to_i64().to_u64() & 0xfffu64
+    (ux << 38u64) | (uz << 12u64) | uy
 }
 
 /// Unpacks a 1.21.1 64-bit packed block position with exact 26-bit/12-bit sign extension.
@@ -1018,10 +1034,108 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         pos_synced_from_server: false,
         packets_in: 0u64,
         packets_out,
+        action_sequence: 1,
+        ack_block_changes: 0u64,
         connect_ns: t_conn - t0,
         started_ns: t0,
         last_error: .None,
     }
+}
+
+/// Builds a Play C2S `SetHeldItem` (`0x2F`) payload for hotbar slot `0..=8`.
+pub fn build_set_held_item_payload(slot: i16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_u16_be(slot.to_u16())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a Play C2S `PlayerAction` (`0x24`) payload (status `0` = `START_DESTROY_BLOCK`).
+pub fn build_player_action_payload(status: i32, bx: i32, by: i32, bz: i32, face: u8, sequence: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_varint(mut b, status)
+    b.push_u64_be(mc_pack_block_pos_1211(bx, by, bz))
+    b.push_byte(face)
+    mc_write_varint(mut b, sequence)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a Play C2S `UseItemOn` (`0x38`) payload to place a block against `(bx, by, bz)` face `face`.
+pub fn build_use_item_on_payload(
+    bx: i32,
+    by: i32,
+    bz: i32,
+    face: i32,
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_z: f32,
+    sequence: i32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_varint(mut b, 0) // hand = MAIN_HAND
+    b.push_u64_be(mc_pack_block_pos_1211(bx, by, bz))
+    mc_write_varint(mut b, face)
+    mc_write_f32_be(mut b, cursor_x)
+    mc_write_f32_be(mut b, cursor_y)
+    mc_write_f32_be(mut b, cursor_z)
+    mc_write_bool(mut b, false) // inside_block
+    mc_write_varint(mut b, sequence)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Queues and flushes `SetHeldItem` (`0x2F`) for hotbar slot `0..=8`.
+pub fn McClientConn.send_set_held_item(mut conn: McClientConn, slot: u32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play {
+        return false
+    }
+    let clamped: i16 = (slot % HOTBAR_SLOTS).to_i16()
+    let p = build_set_held_item_payload(clamped)
+    queue_packet(mut conn.tx, C2S_SET_HELD_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Queues and flushes `PlayerAction` (`0x24`, `START_DESTROY_BLOCK` instant creative break) + `SwingArm` (`0x36`).
+pub fn McClientConn.send_break_block(
+    mut conn: McClientConn,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    face: i32,
+) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play {
+        return false
+    }
+    let seq = conn.action_sequence
+    conn.action_sequence += 1
+    let p = build_player_action_payload(0, bx, by, bz, face.to_u8(), seq)
+    queue_packet(mut conn.tx, C2S_PLAYER_ACTION, p.view_of(), conn.threshold, mut conn.packets_out)
+    let sw = std.bytes.Bytes.with_capacity(1u64)
+    mc_write_varint(mut sw, 0)
+    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Queues and flushes `UseItemOn` (`0x38`) + `SwingArm` (`0x36`) to place the selected hotbar block.
+pub fn McClientConn.send_place_block(
+    mut conn: McClientConn,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    face: i32,
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_z: f32,
+) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play {
+        return false
+    }
+    let seq = conn.action_sequence
+    conn.action_sequence += 1
+    let p = build_use_item_on_payload(bx, by, bz, face, cursor_x, cursor_y, cursor_z, seq)
+    queue_packet(mut conn.tx, C2S_USE_ITEM_ON, p.view_of(), conn.threshold, mut conn.packets_out)
+    let sw = std.bytes.Bytes.with_capacity(1u64)
+    mc_write_varint(mut sw, 0)
+    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
 /// Queues and flushes a Play C2S `MovePlayerPosRot` (`0x1B`) packet when in Play phase.
@@ -1241,6 +1355,8 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     let ka_out = std.bytes.Bytes.with_capacity(8u64)
                     mc_write_i64_be(mut ka_out, ka)
                     queue_packet(mut conn.tx, C2S_PLAY_KEEP_ALIVE, ka_out.view_of(), conn.threshold, mut conn.packets_out)
+                } else if frame.packet_id == S2C_ACK_BLOCK_CHANGE {
+                    conn.ack_block_changes += 1u64
                 } else if frame.packet_id == S2C_BLOCK_UPDATE {
                     if (try apply_block_update_packet(raw, mut world)) is .Err(e) {
                         conn.last_error = .Some(e)

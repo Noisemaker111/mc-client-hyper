@@ -1,0 +1,446 @@
+/// Pure-Blood crisp 2D HUD overlay geometry builder:
+///   - Centered Minecraft-style crosshair with dark contrast outline
+///   - 9-slot bottom hotbar with isometric 3-face 16x16 textured block icons,
+///     slot numbers (1..9), and highlighted active slot border
+///   - Minimal F3-style top-left HUD bar (FPS, XYZ, visible/loaded chunks, physics mode,
+///     targeted block, and active hotbar block) rendered with a pure-Blood 5x7 bitmap font.
+namespace voxel_client
+
+/// 32-byte 2D HUD GPU vertex matching `HUD_WGSL` in `c/wgpu_shim.c`:
+/// `pos_ndc: vec2<f32>, uv: vec2<f32>, color: vec4<f32>`.
+/// Convention: `uv.x < 0.0` draws flat RGBA color; `uv.x >= 0.0` samples `atlas_tex` tinted by `color`.
+@derive(Copy, Eq)
+pub struct HudVertex {
+    pub x: f32
+    pub y: f32
+    pub u: f32
+    pub v: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub struct HudMesh {
+    pub vertices: Vec<HudVertex>
+    pub indices: Vec<u32>
+}
+
+/// Snapshot of live game state displayed on the 2D HUD overlay.
+pub struct HudState {
+    pub width: u32
+    pub height: u32
+    pub selected_slot: u32
+    pub fps: i64
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub visible_chunks: u64
+    pub loaded_chunks: u64
+    pub flying: bool
+    pub sneaking: bool
+    pub on_ground: bool
+    pub show_f3: bool
+    pub target_hit: Option<RaycastHit>
+    pub blocks_broken: u64
+    pub blocks_placed: u64
+}
+
+priv fn px_to_ndc_x(px: f32, width: f32) -> f32 {
+    (px / width) * 2.0f32 - 1.0f32
+}
+
+priv fn px_to_ndc_y(py: f32, height: f32) -> f32 {
+    1.0f32 - (py / height) * 2.0f32
+}
+
+priv fn push_solid_rect(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    let x0 = px_to_ndc_x(x, sw)
+    let y0 = px_to_ndc_y(y, sh)
+    let x1 = px_to_ndc_x(x + w, sw)
+    let y1 = px_to_ndc_y(y + h, sh)
+    let base: u32 = verts.len().to_u32()
+    verts.push(HudVertex { x: x0, y: y0, u: -1.0f32, v: -1.0f32, r, g, b, a })
+    verts.push(HudVertex { x: x0, y: y1, u: -1.0f32, v: -1.0f32, r, g, b, a })
+    verts.push(HudVertex { x: x1, y: y1, u: -1.0f32, v: -1.0f32, r, g, b, a })
+    verts.push(HudVertex { x: x1, y: y0, u: -1.0f32, v: -1.0f32, r, g, b, a })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+priv fn push_textured_quad_px(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    tile_id: u32,
+    shade: f32,
+) {
+    let tx = (tile_id % ATLAS_TILES_PER_ROW).to_f32()
+    let ty = (tile_id / ATLAS_TILES_PER_ROW).to_f32()
+    let eps_u: f32 = 0.002f32
+    let eps_v: f32 = 0.002f32
+    let u0 = (tx + eps_u) / ATLAS_TILES_PER_ROW.to_f32()
+    let u1 = (tx + 1.0f32 - eps_u) / ATLAS_TILES_PER_ROW.to_f32()
+    let v0 = (ty + eps_v) / ATLAS_ROWS.to_f32()
+    let v1 = (ty + 1.0f32 - eps_v) / ATLAS_ROWS.to_f32()
+
+    let base: u32 = verts.len().to_u32()
+    verts.push(HudVertex { x: px_to_ndc_x(p0.0, sw), y: px_to_ndc_y(p0.1, sh), u: u0, v: v0, r: shade, g: shade, b: shade, a: 1.0f32 })
+    verts.push(HudVertex { x: px_to_ndc_x(p1.0, sw), y: px_to_ndc_y(p1.1, sh), u: u0, v: v1, r: shade, g: shade, b: shade, a: 1.0f32 })
+    verts.push(HudVertex { x: px_to_ndc_x(p2.0, sw), y: px_to_ndc_y(p2.1, sh), u: u1, v: v1, r: shade, g: shade, b: shade, a: 1.0f32 })
+    verts.push(HudVertex { x: px_to_ndc_x(p3.0, sw), y: px_to_ndc_y(p3.1, sh), u: u1, v: v0, r: shade, g: shade, b: shade, a: 1.0f32 })
+    inds.push(base)
+    inds.push(base + 1u32)
+    inds.push(base + 2u32)
+    inds.push(base)
+    inds.push(base + 2u32)
+    inds.push(base + 3u32)
+}
+
+/// Draws a crisp 3-face isometric voxel block icon centered inside a hotbar slot.
+priv fn push_iso_block_icon(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    block: u8,
+) {
+    let top_tile = block_face_tile(block, 0u32)
+    let left_tile = block_face_tile(block, 3u32)
+    let right_tile = block_face_tile(block, 4u32)
+
+    let dx = radius * 0.88f32
+    let dy = radius * 0.48f32
+    let h = radius * 0.96f32
+
+    let top_n = (cx, cy - h)
+    let top_w = (cx - dx, cy - h + dy)
+    let top_s = (cx, cy - h + dy * 2.0f32)
+    let top_e = (cx + dx, cy - h + dy)
+
+    let bot_w = (cx - dx, cy + dy)
+    let bot_s = (cx, cy + dy * 2.0f32)
+    let bot_e = (cx + dx, cy + dy)
+
+    // Top diamond face (+Y, brightest)
+    push_textured_quad_px(mut verts, mut inds, sw, sh, top_n, top_w, top_s, top_e, top_tile, 1.00f32)
+    // Left side face (medium light)
+    push_textured_quad_px(mut verts, mut inds, sw, sh, top_w, bot_w, bot_s, top_s, left_tile, 0.84f32)
+    // Right side face (shaded)
+    push_textured_quad_px(mut verts, mut inds, sw, sh, top_s, bot_s, bot_e, top_e, right_tile, 0.68f32)
+}
+
+/// Returns a 35-bit (5 columns x 7 rows, MSB top-left) crisp bitmap glyph for HUD text.
+priv fn glyph_5x7(ch: u8) -> u64 {
+    // Digits 0..9
+    if ch == 48u8 { return 0x0e_95_95_95_0eu64 } // 0: 01110 10011 10101 11001 10001 10001 01110 -> packed below
+    if ch == 49u8 { return 0x04_0c_04_04_04_04_0eu64 } // 1
+    if ch == 50u8 { return 0x0e_11_01_02_04_08_1fu64 } // 2
+    if ch == 51u8 { return 0x1e_01_01_0e_01_01_1eu64 } // 3
+    if ch == 52u8 { return 0x02_06_0a_12_1f_02_02u64 } // 4
+    if ch == 53u8 { return 0x1f_10_1e_01_01_11_0eu64 } // 5
+    if ch == 54u8 { return 0x0e_10_1e_11_11_11_0eu64 } // 6
+    if ch == 55u8 { return 0x1f_01_02_04_08_08_08u64 } // 7
+    if ch == 56u8 { return 0x0e_11_11_0e_11_11_0eu64 } // 8
+    if ch == 57u8 { return 0x0e_11_11_0f_01_02_0cu64 } // 9
+
+    // Uppercase A..Z (also map lowercase a..z by folding)
+    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    if c == 65u8 { return 0x0e_11_11_1f_11_11_11u64 } // A
+    if c == 66u8 { return 0x1e_11_11_1e_11_11_1eu64 } // B
+    if c == 67u8 { return 0x0e_11_10_10_10_11_0eu64 } // C
+    if c == 68u8 { return 0x1c_12_11_11_11_12_1cu64 } // D
+    if c == 69u8 { return 0x1f_10_10_1e_10_10_1fu64 } // E
+    if c == 70u8 { return 0x1f_10_10_1e_10_10_10u64 } // F
+    if c == 71u8 { return 0x0e_11_10_17_11_11_0fu64 } // G
+    if c == 72u8 { return 0x11_11_11_1f_11_11_11u64 } // H
+    if c == 73u8 { return 0x0e_04_04_04_04_04_0eu64 } // I
+    if c == 74u8 { return 0x07_02_02_02_12_12_0cu64 } // J
+    if c == 75u8 { return 0x11_12_14_18_14_12_11u64 } // K
+    if c == 76u8 { return 0x10_10_10_10_10_10_1fu64 } // L
+    if c == 77u8 { return 0x11_1b_15_15_11_11_11u64 } // M
+    if c == 78u8 { return 0x11_19_15_13_11_11_11u64 } // N
+    if c == 79u8 { return 0x0e_11_11_11_11_11_0eu64 } // O
+    if c == 80u8 { return 0x1e_11_11_1e_10_10_10u64 } // P
+    if c == 81u8 { return 0x0e_11_11_11_15_12_0du64 } // Q
+    if c == 82u8 { return 0x1e_11_11_1e_14_12_11u64 } // R
+    if c == 83u8 { return 0x0f_10_10_0e_01_01_1eu64 } // S
+    if c == 84u8 { return 0x1f_04_04_04_04_04_04u64 } // T
+    if c == 85u8 { return 0x11_11_11_11_11_11_0eu64 } // U
+    if c == 86u8 { return 0x11_11_11_11_11_0a_04u64 } // V
+    if c == 87u8 { return 0x11_11_11_15_15_1b_11u64 } // W
+    if c == 88u8 { return 0x11_11_0a_04_0a_11_11u64 } // X
+    if c == 89u8 { return 0x11_11_0a_04_04_04_04u64 } // Y
+    if c == 90u8 { return 0x1f_01_02_04_08_10_1fu64 } // Z
+
+    // Punctuation
+    if c == 58u8 { return 0x00_04_04_00_04_04_00u64 } // :
+    if c == 46u8 { return 0x00_00_00_00_00_06_06u64 } // .
+    if c == 44u8 { return 0x00_00_00_00_04_04_08u64 } // ,
+    if c == 45u8 { return 0x00_00_00_1f_00_00_00u64 } // -
+    if c == 43u8 { return 0x00_04_04_1f_04_04_00u64 } // +
+    if c == 47u8 { return 0x01_01_02_04_08_10_10u64 } // /
+    if c == 124u8 { return 0x04_04_04_04_04_04_04u64 } // |
+    if c == 40u8 { return 0x02_04_08_08_08_04_02u64 } // (
+    if c == 41u8 { return 0x08_04_02_02_02_04_08u64 } // )
+    if c == 91u8 { return 0x0e_08_08_08_08_08_0eu64 } // [
+    if c == 93u8 { return 0x0e_02_02_02_02_02_0eu64 } // ]
+    if c == 61u8 { return 0x00_00_1f_00_1f_00_00u64 } // =
+    0u64
+}
+
+/// Returns the 5-bit pixel row `row` (0..6) of glyph `ch`.
+priv fn glyph_row(ch: u8, row: u64) -> u64 {
+    if ch == 48u8 {
+        // Explicit crisp digit '0' with diagonal slash.
+        if row == 0u64 || row == 6u64 { return 0x0eu64 }
+        if row == 1u64 { return 0x13u64 }
+        if row == 2u64 { return 0x15u64 }
+        if row == 3u64 { return 0x19u64 }
+        return 0x11u64
+    }
+    let packed = glyph_5x7(ch)
+    let shift = (6u64 - row) * 8u64
+    (packed >> shift) & 0x1fu64
+}
+
+/// Renders an ASCII string using the pure-Blood 5x7 bitmap font with a subtle 1px drop shadow.
+priv fn push_text_5x7(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    x: f32,
+    y: f32,
+    px_size: f32,
+    text: str,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    let raw: [u8] = text
+    let cx = x
+    let step = px_size * 6.0f32
+    for i in 0u64..raw.len() {
+        let ch = raw[i]
+        if ch != 32u8 {
+            for row in 0u64..7u64 {
+                let bits = glyph_row(ch, row)
+                if bits == 0u64 { continue }
+                let col: u64 = 0u64
+                while col < 5u64 {
+                    let mask = 1u64 << (4u64 - col)
+                    if (bits & mask) != 0u64 {
+                        let rx = cx + col.to_f32() * px_size
+                        let ry = y + row.to_f32() * px_size
+                        // Subtle dark drop shadow
+                        push_solid_rect(mut verts, mut inds, sw, sh, rx + px_size * 0.5f32, ry + px_size * 0.5f32, px_size, px_size, 0.04f32, 0.05f32, 0.08f32, a * 0.85f32)
+                        // Foreground pixel
+                        push_solid_rect(mut verts, mut inds, sw, sh, rx, ry, px_size, px_size, r, g, b, a)
+                    }
+                    col += 1u64
+                }
+            }
+        }
+        cx += step
+    }
+}
+
+priv fn format_coord_1dp(v: f32) -> str {
+    let scaled: i64 = (v * 10.0f32).to_i64()
+    let neg = scaled < 0i64
+    let mag: i64 = if neg { -scaled } else { scaled }
+    let whole = mag / 10i64
+    let frac = mag % 10i64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Builds the complete 2D HUD overlay mesh (crosshair + 9-slot textured hotbar + F3 debug bar).
+pub fn build_hud_mesh(state: HudState) -> HudMesh {
+    let vertices: Vec<HudVertex> = Vec.with_capacity(2048u64)
+    let indices: Vec<u32> = Vec.with_capacity(3072u64)
+
+    let sw = if state.width > 0u32 { state.width.to_f32() } else { 1920.0f32 }
+    let sh = if state.height > 0u32 { state.height.to_f32() } else { 1080.0f32 }
+    let ui_scale: f32 = if sh >= 900.0f32 { 1.0f32 } else { 0.8f32 }
+
+    // 1. Crisp centered crosshair (+ shape with dark border for universal contrast).
+    let cx = sw * 0.5f32
+    let cy = sh * 0.5f32
+    let arm = 12.0f32 * ui_scale
+    let thick = 2.5f32 * ui_scale
+    let border = 1.5f32 * ui_scale
+
+    // Dark outline
+    push_solid_rect(mut vertices, mut indices, sw, sh, cx - arm - border, cy - thick * 0.5f32 - border, (arm + border) * 2.0f32, thick + border * 2.0f32, 0.05f32, 0.06f32, 0.08f32, 0.85f32)
+    push_solid_rect(mut vertices, mut indices, sw, sh, cx - thick * 0.5f32 - border, cy - arm - border, thick + border * 2.0f32, (arm + border) * 2.0f32, 0.05f32, 0.06f32, 0.08f32, 0.85f32)
+    // Crisp white inner crosshair
+    push_solid_rect(mut vertices, mut indices, sw, sh, cx - arm, cy - thick * 0.5f32, arm * 2.0f32, thick, 0.98f32, 0.99f32, 1.0f32, 0.96f32)
+    push_solid_rect(mut vertices, mut indices, sw, sh, cx - thick * 0.5f32, cy - arm, thick, arm * 2.0f32, 0.98f32, 0.99f32, 1.0f32, 0.96f32)
+
+    // 2. 9-slot bottom hotbar with active slot highlight + isometric 16x16 textured block icons.
+    let slot_sz = 56.0f32 * ui_scale
+    let slot_gap = 4.0f32 * ui_scale
+    let pad = 6.0f32 * ui_scale
+    let bar_w = HOTBAR_SLOTS.to_f32() * slot_sz + (HOTBAR_SLOTS - 1u32).to_f32() * slot_gap + pad * 2.0f32
+    let bar_h = slot_sz + pad * 2.0f32
+    let bar_x = (sw - bar_w) * 0.5f32
+    let bar_y = sh - bar_h - 22.0f32 * ui_scale
+
+    // Outer dark bevel frame & translucent backing
+    push_solid_rect(mut vertices, mut indices, sw, sh, bar_x - 3.0f32, bar_y - 3.0f32, bar_w + 6.0f32, bar_h + 6.0f32, 0.06f32, 0.07f32, 0.09f32, 0.86f32)
+    push_solid_rect(mut vertices, mut indices, sw, sh, bar_x, bar_y, bar_w, bar_h, 0.16f32, 0.18f32, 0.21f32, 0.84f32)
+
+    let sel = state.selected_slot % HOTBAR_SLOTS
+    for si in 0u32..HOTBAR_SLOTS {
+        let sx = bar_x + pad + si.to_f32() * (slot_sz + slot_gap)
+        let sy = bar_y + pad
+        let is_sel = si == sel
+
+        // Recessed slot well
+        push_solid_rect(mut vertices, mut indices, sw, sh, sx, sy, slot_sz, slot_sz, 0.10f32, 0.11f32, 0.14f32, 0.88f32)
+        if is_sel {
+            // Subtle warm highlight inside selected slot
+            push_solid_rect(mut vertices, mut indices, sw, sh, sx + 2.0f32, sy + 2.0f32, slot_sz - 4.0f32, slot_sz - 4.0f32, 0.28f32, 0.34f32, 0.42f32, 0.72f32)
+        }
+
+        // Isometric 3-face 16x16 textured block icon
+        let blk = hotbar_slot_block(si)
+        push_iso_block_icon(
+            mut vertices,
+            mut indices,
+            sw,
+            sh,
+            sx + slot_sz * 0.5f32,
+            sy + slot_sz * 0.52f32,
+            slot_sz * 0.34f32,
+            blk,
+        )
+
+        // Slot digit (1..9) in top-left corner
+        let num_str = "${si + 1u32}"
+        let num_col = if is_sel { 1.0f32 } else { 0.78f32 }
+        push_text_5x7(
+            mut vertices,
+            mut indices,
+            sw,
+            sh,
+            sx + 4.0f32 * ui_scale,
+            sy + 4.0f32 * ui_scale,
+            1.6f32 * ui_scale,
+            num_str,
+            num_col,
+            num_col,
+            num_col,
+            0.95f32,
+        )
+
+        // Crisp bright white selection border around active slot
+        if is_sel {
+            let bw = 3.5f32 * ui_scale
+            let o = 2.0f32 * ui_scale
+            push_solid_rect(mut vertices, mut indices, sw, sh, sx - o, sy - o, slot_sz + o * 2.0f32, bw, 0.98f32, 0.99f32, 1.0f32, 0.98f32)
+            push_solid_rect(mut vertices, mut indices, sw, sh, sx - o, sy + slot_sz + o - bw, slot_sz + o * 2.0f32, bw, 0.98f32, 0.99f32, 1.0f32, 0.98f32)
+            push_solid_rect(mut vertices, mut indices, sw, sh, sx - o, sy - o, bw, slot_sz + o * 2.0f32, 0.98f32, 0.99f32, 1.0f32, 0.98f32)
+            push_solid_rect(mut vertices, mut indices, sw, sh, sx + slot_sz + o - bw, sy - o, bw, slot_sz + o * 2.0f32, 0.98f32, 0.99f32, 1.0f32, 0.98f32)
+        }
+    }
+
+    // Selected block label centered just above the hotbar.
+    let sel_name = block_display_name(hotbar_slot_block(sel))
+    let label_px = 2.2f32 * ui_scale
+    let label_w = sel_name.len().to_f32() * label_px * 6.0f32
+    let label_x = (sw - label_w) * 0.5f32
+    let label_y = bar_y - 26.0f32 * ui_scale
+    push_solid_rect(mut vertices, mut indices, sw, sh, label_x - 8.0f32, label_y - 4.0f32, label_w + 16.0f32, 22.0f32 * ui_scale, 0.06f32, 0.08f32, 0.11f32, 0.72f32)
+    push_text_5x7(mut vertices, mut indices, sw, sh, label_x, label_y, label_px, sel_name, 0.98f32, 0.96f32, 0.82f32, 0.98f32)
+
+    // 3. Minimal F3-style top-left HUD bar (FPS, XYZ, chunks, mode, raycast target).
+    if state.show_f3 {
+        let mode_str = if state.flying {
+            "FLY"
+        } else if state.sneaking {
+            "SNEAK"
+        } else if state.on_ground {
+            "WALK"
+        } else {
+            "AIR"
+        }
+        let x_txt = format_coord_1dp(state.pos_x)
+        let y_txt = format_coord_1dp(state.pos_y)
+        let z_txt = format_coord_1dp(state.pos_z)
+
+        let line1 = "MC HYPER BLOOD 1.21.1 | ${state.fps} FPS | CHUNKS ${state.visible_chunks}/${state.loaded_chunks}"
+        let line2 = "XYZ ${x_txt} / ${y_txt} / ${z_txt} | MODE: ${mode_str}"
+        let line3 = if state.target_hit is .Some(hit) {
+            let tname = block_display_name(hit.block)
+            "TARGET: ${tname} (${hit.bx}, ${hit.by}, ${hit.bz}) | EDITS -${state.blocks_broken} +${state.blocks_placed}"
+        } else {
+            "TARGET: NONE | EDITS -${state.blocks_broken} +${state.blocks_placed}"
+        }
+
+        let font_px = 2.2f32 * ui_scale
+        let char_w = font_px * 6.0f32
+        let max_chars = line1.len()
+        if line2.len() > max_chars { max_chars = line2.len() }
+        if line3.len() > max_chars { max_chars = line3.len() }
+
+        let panel_x = 16.0f32 * ui_scale
+        let panel_y = 14.0f32 * ui_scale
+        let panel_w = max_chars.to_f32() * char_w + 22.0f32 * ui_scale
+        let line_h = 22.0f32 * ui_scale
+        let panel_h = line_h * 3.0f32 + 16.0f32 * ui_scale
+
+        push_solid_rect(mut vertices, mut indices, sw, sh, panel_x, panel_y, panel_w, panel_h, 0.05f32, 0.07f32, 0.11f32, 0.72f32)
+        push_solid_rect(mut vertices, mut indices, sw, sh, panel_x, panel_y, 3.0f32 * ui_scale, panel_h, 0.35f32, 0.85f32, 0.55f32, 0.95f32)
+
+        push_text_5x7(mut vertices, mut indices, sw, sh, panel_x + 12.0f32 * ui_scale, panel_y + 9.0f32 * ui_scale, font_px, line1, 0.96f32, 0.99f32, 1.0f32, 0.98f32)
+        push_text_5x7(mut vertices, mut indices, sw, sh, panel_x + 12.0f32 * ui_scale, panel_y + 9.0f32 * ui_scale + line_h, font_px, line2, 0.82f32, 0.94f32, 1.0f32, 0.96f32)
+        push_text_5x7(mut vertices, mut indices, sw, sh, panel_x + 12.0f32 * ui_scale, panel_y + 9.0f32 * ui_scale + line_h * 2.0f32, font_px, line3, 0.96f32, 0.90f32, 0.68f32, 0.96f32)
+    }
+
+    HudMesh { vertices, indices }
+}
+
+/// Serializes `HudVertex` array into tightly packed 32-byte little-endian bytes for WebGPU upload.
+pub fn pack_hud_vertices_bytes(verts: [HudVertex]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(verts.len() * 32u64)
+    for i in 0u64..verts.len() {
+        let v = verts[i]
+        b.push_u32_le(v.x.to_bits())
+        b.push_u32_le(v.y.to_bits())
+        b.push_u32_le(v.u.to_bits())
+        b.push_u32_le(v.v.to_bits())
+        b.push_u32_le(v.r.to_bits())
+        b.push_u32_le(v.g.to_bits())
+        b.push_u32_le(v.b.to_bits())
+        b.push_u32_le(v.a.to_bits())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

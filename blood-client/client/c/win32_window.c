@@ -16,8 +16,12 @@ typedef struct {
     uint32_t width, height;
     uint32_t keys;
     int32_t mouse_dx, mouse_dy;
+    int32_t scroll_delta;
+    uint32_t hotbar_key;
+    uint32_t buttons_held;
     int32_t last_x, last_y;
     int closed, resized, captured, ldrag, cursor_hidden;
+    int lmb_clicked, rmb_clicked, toggle_fly, toggle_f3;
 } WinState;
 
 static WinState g_win;
@@ -76,6 +80,11 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             if (wp == VK_ESCAPE) { set_capture_mode(0); return 0; }
+            if ((lp & 0x40000000) == 0) {
+                if (wp == 'F') g_win.toggle_fly = 1;
+                else if (wp == VK_F3) g_win.toggle_f3 = 1;
+                else if (wp >= '1' && wp <= '9') g_win.hotbar_key = (uint32_t)(wp - '0');
+            }
             g_win.keys |= vk_to_bit(wp);
             return 0;
         case WM_KEYUP:
@@ -85,12 +94,31 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN:
             g_win.last_x = (int16_t)(lp & 0xFFFFu);
             g_win.last_y = (int16_t)((lp >> 16) & 0xFFFFu);
-            if (!g_win.captured) set_capture_mode(1);
+            if (!g_win.captured) {
+                set_capture_mode(1);
+            } else {
+                g_win.lmb_clicked = 1;
+            }
+            g_win.buttons_held |= 1u;
             g_win.ldrag = 1;
             return 0;
         case WM_LBUTTONUP:
+            g_win.buttons_held &= ~1u;
             g_win.ldrag = 0;
             return 0;
+        case WM_RBUTTONDOWN:
+            g_win.buttons_held |= 2u;
+            g_win.rmb_clicked = 1;
+            return 0;
+        case WM_RBUTTONUP:
+            g_win.buttons_held &= ~2u;
+            return 0;
+        case WM_MOUSEWHEEL: {
+            int16_t zdelta = (int16_t)((wp >> 16) & 0xFFFFu);
+            if (zdelta > 0) g_win.scroll_delta += 1;
+            else if (zdelta < 0) g_win.scroll_delta -= 1;
+            return 0;
+        }
         case WM_MOUSEMOVE: {
             int32_t mx = (int16_t)(lp & 0xFFFFu);
             int32_t my = (int16_t)((lp >> 16) & 0xFFFFu);
@@ -146,18 +174,31 @@ int32_t win32_window_open(const uint8_t *title, size_t title_len, uint32_t width
 }
 
 int32_t win32_window_poll(uint8_t *out, size_t out_len) {
-    if (!g_win.hwnd || !out || out_len < 24u) return 0;
+    if (!g_win.hwnd || !out || out_len < 40u) return 0;
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    uint32_t vals[6] = {
-        (uint32_t)((g_win.closed ? 1u : 0u) | (g_win.resized ? 2u : 0u) | (g_win.captured ? 4u : 0u)),
-        g_win.keys, g_win.width, g_win.height,
-        (uint32_t)g_win.mouse_dx, (uint32_t)g_win.mouse_dy
+    uint32_t flags =
+        (g_win.closed ? 1u : 0u) |
+        (g_win.resized ? 2u : 0u) |
+        (g_win.captured ? 4u : 0u) |
+        (g_win.lmb_clicked ? 8u : 0u) |
+        (g_win.rmb_clicked ? 16u : 0u) |
+        (g_win.toggle_fly ? 32u : 0u) |
+        (g_win.toggle_f3 ? 64u : 0u);
+    uint32_t vals[10] = {
+        flags, g_win.keys, g_win.width, g_win.height,
+        (uint32_t)g_win.mouse_dx, (uint32_t)g_win.mouse_dy,
+        (uint32_t)g_win.scroll_delta, g_win.hotbar_key,
+        g_win.buttons_held, 0u
     };
-    g_win.resized = 0; g_win.mouse_dx = 0; g_win.mouse_dy = 0;
+    g_win.resized = 0;
+    g_win.mouse_dx = 0; g_win.mouse_dy = 0;
+    g_win.lmb_clicked = 0; g_win.rmb_clicked = 0;
+    g_win.toggle_fly = 0; g_win.toggle_f3 = 0;
+    g_win.scroll_delta = 0; g_win.hotbar_key = 0;
     memcpy(out, vals, sizeof(vals));
     return g_win.closed ? 0 : 1;
 }

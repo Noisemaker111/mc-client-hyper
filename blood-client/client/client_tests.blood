@@ -22,11 +22,24 @@ test "demo chunk contains expected multi-block terrain and tree" {
     assert c.get(16, 0, 0) == BLOCK_AIR
 }
 
+priv fn test_mesh_single_chunk(move chunk: Chunk) -> ChunkMesh {
+    mesh_section_job(SectionMeshJob {
+        key: SectionKey { cx: 0, sy: 0, cz: 0 },
+        chunk,
+        pos_y: [],
+        neg_y: [],
+        pos_x: [],
+        neg_x: [],
+        pos_z: [],
+        neg_z: [],
+    })
+}
+
 test "greedy mesher culls interior faces and reduces quad count" {
     // 1. Single isolated block has exactly 6 faces = 6 quads = 24 verts = 36 indices.
     let single = Chunk.new_empty()
     single.set(4, 4, 4, BLOCK_STONE)
-    let m1 = mesh_chunk_greedy(single)
+    let m1 = test_mesh_single_chunk(move single)
     assert m1.raw_exposed_faces == 6u64
     assert m1.greedy_quads == 6u64
     assert m1.vertices.len() == 24u64
@@ -40,13 +53,13 @@ test "greedy mesher culls interior faces and reduces quad count" {
             slab.set(x, 2, z, BLOCK_GRASS)
         }
     }
-    let m2 = mesh_chunk_greedy(slab)
+    let m2 = test_mesh_single_chunk(move slab)
     assert m2.raw_exposed_faces == 48u64
     assert m2.greedy_quads == 6u64
 
     // 3. Full demo chunk merges significantly fewer quads than raw exposed faces.
     let demo = build_demo_chunk()
-    let m3 = mesh_chunk_greedy(demo)
+    let m3 = test_mesh_single_chunk(move demo)
     assert m3.raw_exposed_faces > 1000u64
     assert m3.greedy_quads < m3.raw_exposed_faces
     assert m3.vertices.len() == m3.greedy_quads * 4u64
@@ -66,7 +79,7 @@ test "ambient occlusion darkens concave block corners" {
     c.set(5, 0, 5, BLOCK_STONE)
     c.set(6, 0, 5, BLOCK_STONE)
     c.set(5, 1, 5, BLOCK_STONE)
-    let m = mesh_chunk_greedy(c)
+    let m = test_mesh_single_chunk(move c)
     // Verify at least one vertex has AO-darkened light < 0.90 on a +Y face (normal_dir == 0).
     let found_ao_shadow: bool = for i in 0u64..m.vertices.len() {
         let v = m.vertices[i]
@@ -132,15 +145,19 @@ test "camera perspective_rh_zo, look_at, WASD movement, and pitch clamp" {
 
 test "png atlas encodes and decodes losslessly via pkg/image" {
     let raw = build_atlas_image()
-    let .Ok((decoded, png_len)) = try build_and_decode_atlas_png() else {
+    let .Ok(png_bytes) = try image.png_encode(raw) else {
         assert false
         return
     }
-    assert png_len > 200u64
+    assert png_bytes.len() > 200u64
+    let .Ok(decoded) = try image.decode(png_bytes.view_of(), image.Caps.default()) else {
+        assert false
+        return
+    }
     assert decoded.w == ATLAS_WIDTH
     assert decoded.h == ATLAS_HEIGHT
     assert decoded.pixels.len() == raw.pixels.len()
-    // Exact pixel-for-pixel equality across the 64x64 RGBA8 atlas.
+    // Exact pixel-for-pixel equality across the 128x64 RGBA8 atlas.
     for i in 0u64..raw.pixels.len() {
         assert decoded.pixels[i] == raw.pixels[i]
     }
@@ -598,4 +615,232 @@ test "remote player entity packets drive 3D avatar sync and outward-facing CCW m
     }
     assert ok4
     assert world.entities.len() == 0u64
+}
+
+test "amanatides-woo 3d dda raycast hits exact block face normal and respects reach" {
+    let world = VoxelWorld.new()
+    let _ = world.set_block(3, 64, 0, BLOCK_STONE)
+    let _ = world.set_block(0, 62, 0, BLOCK_GRASS)
+    let _ = world.set_block(0, 64, -8, BLOCK_COBBLESTONE) // beyond 5.0-block reach
+
+    // 1. Cast along +X from (0.5, 64.5, 0.5) -> hits (3, 64, 0) on -X face (normal -1,0,0, MC face 4)
+    let hit1_opt = raycast_world(world, math.Vec3.new(0.5f32, 64.5f32, 0.5f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), RAYCAST_REACH_BLOCKS)
+    let .Some(hit1) = hit1_opt else {
+        assert false
+        return
+    }
+    assert hit1.bx == 3 && hit1.by == 64 && hit1.bz == 0
+    assert hit1.nx == -1 && hit1.ny == 0 && hit1.nz == 0
+    assert hit1.face_id == 4
+    assert hit1.block == BLOCK_STONE
+    assert (hit1.dist - 2.5f32).abs() < 0.01f32
+
+    // 2. Cast straight down from (0.5, 65.0, 0.5) -> hits (0, 62, 0) on +Y face (normal 0,1,0, MC face 1)
+    let hit2_opt = raycast_world(world, math.Vec3.new(0.5f32, 65.0f32, 0.5f32), math.Vec3.new(0.0f32, -1.0f32, 0.0f32), RAYCAST_REACH_BLOCKS)
+    let .Some(hit2) = hit2_opt else {
+        assert false
+        return
+    }
+    assert hit2.bx == 0 && hit2.by == 62 && hit2.bz == 0
+    assert hit2.nx == 0 && hit2.ny == 1 && hit2.nz == 0
+    assert hit2.face_id == 1
+    assert hit2.block == BLOCK_GRASS
+
+    // 3. Cast along -Z toward block at z=-8 -> beyond 5.0-block reach returns .None
+    let miss = raycast_world(world, math.Vec3.new(0.5f32, 64.5f32, 0.5f32), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), RAYCAST_REACH_BLOCKS)
+    assert miss.is_none()
+
+    // 4. Wireframe selection outline builds 12 thin 3D beams = 72 quads (288 verts, 432 indices)
+    let outline = build_selection_outline_mesh(hit1.bx, hit1.by, hit1.bz)
+    assert outline.greedy_quads == 72u64
+    assert outline.vertices.len() == 288u64
+    assert outline.indices.len() == 432u64
+}
+
+test "player aabb physics handles gravity, wall collision, jump, sneak edge-guard, and fly toggle" {
+    let world = VoxelWorld.new()
+    // Build a 3x3 stone platform at y=63 (x in 0..2, z in 0..2) plus a vertical wall at x=3, y=64..65
+    for z in 0i32..=2i32 {
+        for x in 0i32..=2i32 {
+            let _ = world.set_block(x, 63, z, BLOCK_STONE)
+        }
+    }
+    let _ = world.set_block(3, 64, 1, BLOCK_COBBLESTONE)
+    let _ = world.set_block(3, 65, 1, BLOCK_COBBLESTONE)
+
+    let phys = PlayerPhysics.new(math.Vec3.new(1.5f32, 66.0f32, 1.5f32), false)
+    let fwd = math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let right = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+
+    // 1. Gravity lands player cleanly on top of y=63 platform -> feet_pos.y == 64.0
+    for _ in 0u64..40u64 {
+        phys.step(world, fwd, right, PlayerControlInput {
+            forward: false, backward: false, left: false, right: false,
+            jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.025f32,
+        })
+    }
+    assert phys.on_ground
+    assert (phys.feet_pos.y - 64.0f32).abs() < 0.01f32
+
+    // 2. Walking into the wall at x=3 stops flush at 3.0 - PLAYER_HALF_WIDTH (~2.7)
+    for _ in 0u64..30u64 {
+        phys.step(world, fwd, right, PlayerControlInput {
+            forward: true, backward: false, left: false, right: false,
+            jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.025f32,
+        })
+    }
+    assert phys.feet_pos.x <= 2.705f32 && phys.feet_pos.x >= 2.65f32
+
+    // 3. Jump clears > 1.0 block vertically
+    let peak_y = phys.feet_pos.y
+    for step_i in 0u64..20u64 {
+        phys.step(world, fwd, right, PlayerControlInput {
+            forward: false, backward: false, left: false, right: false,
+            jump_up: step_i == 0u64, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.025f32,
+        })
+        if phys.feet_pos.y > peak_y { peak_y = phys.feet_pos.y }
+    }
+    assert peak_y > 65.1f32
+
+    // 4. Sneak edge-guard prevents walking off the platform edge at x=0
+    phys.feet_pos = math.Vec3.new(0.5f32, 64.0f32, 1.5f32)
+    phys.vel = math.Vec3.ZERO
+    phys.on_ground = true
+    for _ in 0u64..40u64 {
+        phys.step(world, fwd, right, PlayerControlInput {
+            forward: false, backward: true, left: false, right: false,
+            jump_up: false, sneak_down: true, sprint: false, toggle_fly: false, dt_sec: 0.025f32,
+        })
+    }
+    assert phys.on_ground
+    assert phys.feet_pos.x >= -0.31f32
+    assert (phys.feet_pos.y - 64.0f32).abs() < 0.01f32
+
+    // 5. F key toggles fly mode; Space ascends in fly mode
+    phys.step(world, fwd, right, PlayerControlInput {
+        forward: false, backward: false, left: false, right: false,
+        jump_up: true, sneak_down: false, sprint: false, toggle_fly: true, dt_sec: 0.05f32,
+    })
+    assert phys.flying
+    assert phys.feet_pos.y > 64.2f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_cull_step(world: VoxelWorld, frustum: Frustum, mut buf: std.bytes.Bytes) -> (u64, u32) {
+    world.cull_visible_slots(frustum, mut buf)
+}
+
+test "view frustum culling skips off-screen chunks with zero per-frame heap allocations" {
+    let world = VoxelWorld.new()
+    // Register 4 chunk slot bounds in all 4 cardinal directions around the origin:
+    // slot 1: ahead along -Z (z in -48..-32)
+    // slot 2: behind along +Z (z in +32..+48)
+    // slot 3: far left along -X (x in -96..-80)
+    // slot 4: far right along +X (x in +80..+96)
+    world.slot_bounds.push(ChunkSlotBounds { slot: 1u32, min_x: -8.0f32, min_y: 0.0f32, min_z: -48.0f32, max_x: 8.0f32, max_y: 80.0f32, max_z: -32.0f32, has_geometry: true })
+    world.slot_bounds.push(ChunkSlotBounds { slot: 2u32, min_x: -8.0f32, min_y: 0.0f32, min_z: 32.0f32, max_x: 8.0f32, max_y: 80.0f32, max_z: 48.0f32, has_geometry: true })
+    world.slot_bounds.push(ChunkSlotBounds { slot: 3u32, min_x: -96.0f32, min_y: 0.0f32, min_z: -8.0f32, max_x: -80.0f32, max_y: 80.0f32, max_z: 8.0f32, has_geometry: true })
+    world.slot_bounds.push(ChunkSlotBounds { slot: 4u32, min_x: 80.0f32, min_y: 0.0f32, min_z: -8.0f32, max_x: 96.0f32, max_y: 80.0f32, max_z: 8.0f32, has_geometry: true })
+
+    // Camera at origin looking straight along -Z: ONLY slot 1 should be visible!
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 40.0f32, 0.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let frustum = cam.frustum()
+    let draw_buf = std.bytes.Bytes.with_capacity(256u64)
+
+    let (vis, cnt) = run_zero_alloc_cull_step(world, frustum, mut draw_buf)
+    assert vis == 1u64
+    assert cnt == 1u32
+    assert draw_buf.len() == 4u64
+    let raw = draw_buf.view_of()
+    let first_slot = raw[0u64].to_u32() | (raw[1u64].to_u32() << 8u32) | (raw[2u64].to_u32() << 16u32) | (raw[3u64].to_u32() << 24u32)
+    assert first_slot == 1u32
+}
+
+test "2d hud builder emits crosshair, 9-slot textured hotbar, and f3 bar with valid ndc coords" {
+    let hud = build_hud_mesh(HudState {
+        width: 1920u32,
+        height: 1080u32,
+        selected_slot: 2u32,
+        fps: 2400i64,
+        pos_x: 3.5f32,
+        pos_y: 64.0f32,
+        pos_z: -2.5f32,
+        visible_chunks: 14u64,
+        loaded_chunks: 25u64,
+        flying: false,
+        sneaking: false,
+        on_ground: true,
+        show_f3: true,
+        target_hit: .Some(RaycastHit {
+            bx: 4, by: 64, bz: -1,
+            nx: 0, ny: 1, nz: 0,
+            face_id: 1, block: BLOCK_GRASS, dist: 2.2f32,
+            cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32,
+        }),
+        blocks_broken: 1u64,
+        blocks_placed: 2u64,
+    })
+    assert hud.vertices.len() > 200u64
+    assert hud.indices.len() == (hud.vertices.len() / 4u64) * 6u64
+    let packed = pack_hud_vertices_bytes(hud.vertices.view_of())
+    assert packed.len() == hud.vertices.len() * 32u64
+    // Verify at least one textured hotbar icon vertex (uv.x >= 0) and solid UI vertex (uv.x < 0)
+    let has_tex = false
+    let has_solid = false
+    for i in 0u64..hud.vertices.len() {
+        let v = hud.vertices[i]
+        assert v.x >= -1.05f32 && v.x <= 1.05f32
+        assert v.y >= -1.05f32 && v.y <= 1.05f32
+        if v.u >= 0.0f32 { has_tex = true } else { has_solid = true }
+    }
+    assert has_tex && has_solid
+}
+
+test "mc 1.21.1 block break/place/held-item payloads and jar zip atlas loader" {
+    // 1. Pack & unpack negative block coords losslessly
+    let packed = mc_pack_block_pos_1211(-12, 64, -5)
+    let (ux, uy, uz) = mc_unpack_block_pos_1211(packed)
+    assert ux == -12 && uy == 64 && uz == -5
+
+    // 2. PlayerAction (0x24) payload wire layout
+    let pa = build_player_action_payload(0, -12, 64, -5, 1u8, 7)
+    let .Ok((st, p1)) = try mc_read_varint(pa.view_of(), 0u64) else { assert false; return }
+    let .Ok((pk, p2)) = try mc_read_u64_be(pa.view_of(), p1) else { assert false; return }
+    let .Ok((fc, p3)) = try mc_read_u8(pa.view_of(), p2) else { assert false; return }
+    let .Ok((sq, _p4)) = try mc_read_varint(pa.view_of(), p3) else { assert false; return }
+    assert st == 0 && pk == packed && fc == 1u8 && sq == 7
+
+    // 3. UseItemOn (0x38) payload wire layout
+    let ui = build_use_item_on_payload(3, 64, 2, 1, 0.5f32, 1.0f32, 0.5f32, 9)
+    let .Ok((hand, u1)) = try mc_read_varint(ui.view_of(), 0u64) else { assert false; return }
+    let .Ok((upk, u2)) = try mc_read_u64_be(ui.view_of(), u1) else { assert false; return }
+    let .Ok((uface, _u3)) = try mc_read_varint(ui.view_of(), u2) else { assert false; return }
+    assert hand == 0 && upk == mc_pack_block_pos_1211(3, 64, 2) && uface == 1
+
+    // 4. Synthetic in-memory JAR via `pkg/zip` + `pkg/image` loads real PNG tile bytes into atlas!
+    let tile_pixels: Vec<u8> = Vec.with_capacity(16u64 * 16u64 * 4u64)
+    for _ in 0u64..(16u64 * 16u64) {
+        tile_pixels.push(210u8)
+        tile_pixels.push(80u8)
+        tile_pixels.push(45u8)
+        tile_pixels.push(255u8)
+    }
+    let brick_img = image.Image { w: 16u32, h: 16u32, pixels: tile_pixels }
+    let .Ok(brick_png) = try image.png_encode(brick_img) else { assert false; return }
+    let jar = zip.Archive.new()
+    let .Ok(_) = try jar.put("assets/minecraft/textures/block/bricks.png", brick_png.view_of(), zip.Method.Deflated) else {
+        assert false
+        return
+    }
+    let jar_bytes = zip.Archive.to_bytes(jar)
+    let .Ok((atlas, loaded_tiles)) = try build_atlas_from_jar_bytes(jar_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert loaded_tiles == 1u64
+    // TILE_BRICKS = 20 -> col = 20 % 8 = 4 (ox=64), row = 20 / 8 = 2 (oy=32)
+    let px_idx: u64 = (32u64 * ATLAS_WIDTH.to_u64() + 64u64) * 4u64
+    assert atlas.pixels[px_idx] == 210u8
+    assert atlas.pixels[px_idx + 1u64] == 80u8
+    assert atlas.pixels[px_idx + 2u64] == 45u8
 }
