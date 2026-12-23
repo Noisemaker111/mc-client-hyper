@@ -1,0 +1,31 @@
+/// Thin `extern service` FFI bridge to `c/wgpu_shim.c` (`wgpu-native` C11 backend).
+/// Blood owns all chunk state, meshing, camera matrices, texture decoding, PNG encoding, and GPU bookkeeping;
+/// the C11 shim owns only the WebGPU command submission + surface/readback last mile.
+namespace voxel_client
+
+pub extern service WgpuHost {
+    fn init(width: u32, height: u32) -> i32 = "wgpu_host_init"
+    fn upload_atlas(rgba: [u8], width: u32, height: u32) -> i32 = "wgpu_host_upload_atlas"
+    fn upload_mesh(vertices: [u8], indices: [u8], index_count: u32) -> i32 = "wgpu_host_upload_mesh"
+    fn render_frame(uniforms: [u8], mut out_bgra: [u8], out_bpr: u32) -> i32 = "wgpu_host_render_frame"
+    fn render_only(uniforms: [u8]) -> i32 = "wgpu_host_render_only"
+    fn attach_window_xlib(display_ptr: u64, window_id: u64) -> i32 = "wgpu_host_attach_window_xlib"
+    fn attach_window_win32(hinstance: u64, hwnd: u64) -> i32 = "wgpu_host_attach_window_win32"
+    fn present_window(uniforms: [u8]) -> i32 = "wgpu_host_present_window"
+    fn adapter_name(mut out: [u8]) -> u64 = "wgpu_host_adapter_name"
+    fn shutdown() -> i32 = "wgpu_host_shutdown"
+}
+
+pub fn query_adapter_name() -> str needs { WgpuHost } {
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        buf.push(0u8)
+    }
+    let n = WgpuHost.adapter_name(mut buf.items.slice_mut(0u64, 256u64))
+    let clamped = if n > 256u64 { 256u64 } else { n }
+    try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..clamped])?
+    } catch {
+        std.Malformed { .. } => "unknown"
+    }
+}

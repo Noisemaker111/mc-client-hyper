@@ -1,0 +1,195 @@
+/// Deterministic unit tests for chunk terrain, greedy/culled meshing & AO,
+/// `pkg/math` camera + WASD/mouse-look state machine, `pkg/image` PNG atlas round-trip,
+/// and `pkg/gpu` resource lease/ring/row-layout bookkeeping.
+namespace voxel_client
+
+test "demo chunk contains expected multi-block terrain and tree" {
+    let c = build_demo_chunk()
+    let solid = c.solid_count()
+    assert solid > 1000u64 && solid < CHUNK_VOLUME
+    // Bedrock/stone base
+    let b0 = c.get(0, 0, 0)
+    assert b0 == BLOCK_STONE || b0 == BLOCK_COBBLESTONE || b0 == BLOCK_GOLD_ORE
+    // Oak tree trunk at (5, 8, 5) and canopy at (5, 11, 5)
+    assert c.get(5, 8, 5) == BLOCK_OAK_LOG
+    assert c.get(5, 11, 5) == BLOCK_OAK_LEAVES
+    // Pond water at (12, 4, 12)
+    assert c.get(12, 4, 12) == BLOCK_WATER
+    // Pavilion lantern at (11, 8, 4)
+    assert c.get(11, 8, 4) == BLOCK_LANTERN
+    // Out-of-bounds reads air safely
+    assert c.get(-1, 0, 0) == BLOCK_AIR
+    assert c.get(16, 0, 0) == BLOCK_AIR
+}
+
+test "greedy mesher culls interior faces and reduces quad count" {
+    // 1. Single isolated block has exactly 6 faces = 6 quads = 24 verts = 36 indices.
+    let single = Chunk.new_empty()
+    single.set(4, 4, 4, BLOCK_STONE)
+    let m1 = mesh_chunk_greedy(single)
+    assert m1.raw_exposed_faces == 6u64
+    assert m1.greedy_quads == 6u64
+    assert m1.vertices.len() == 24u64
+    assert m1.indices.len() == 36u64
+
+    // 2. Solid 4x4x1 flat grass slab: 16 top + 16 bottom + 16 perimeter = 48 exposed faces.
+    // Top and bottom each merge into a single 4x4 greedy quad!
+    let slab = Chunk.new_empty()
+    for z in 2i64..6i64 {
+        for x in 2i64..6i64 {
+            slab.set(x, 2, z, BLOCK_GRASS)
+        }
+    }
+    let m2 = mesh_chunk_greedy(slab)
+    assert m2.raw_exposed_faces == 48u64
+    assert m2.greedy_quads == 6u64
+
+    // 3. Full demo chunk merges significantly fewer quads than raw exposed faces.
+    let demo = build_demo_chunk()
+    let m3 = mesh_chunk_greedy(demo)
+    assert m3.raw_exposed_faces > 1000u64
+    assert m3.greedy_quads < m3.raw_exposed_faces
+    assert m3.vertices.len() == m3.greedy_quads * 4u64
+    assert m3.indices.len() == m3.greedy_quads * 6u64
+
+    // 4. Packed byte sizes match 32 B/vertex and 4 B/index.
+    let vb = pack_vertices_bytes(m3.vertices.view_of())
+    let ib = pack_indices_bytes(m3.indices.view_of())
+    assert vb.len() == m3.vertices.len() * 32u64
+    assert ib.len() == m3.indices.len() * 4u64
+}
+
+test "ambient occlusion darkens concave block corners" {
+    // Place a floor at y=0 and a 1-block wall at (5, 1, 5).
+    // Adjacent floor block (6, 0, 5) has an occluder next to its -X edge on its +Y top face.
+    let c = Chunk.new_empty()
+    c.set(5, 0, 5, BLOCK_STONE)
+    c.set(6, 0, 5, BLOCK_STONE)
+    c.set(5, 1, 5, BLOCK_STONE)
+    let m = mesh_chunk_greedy(c)
+    // Verify at least one vertex has AO-darkened light < 0.90 on a +Y face (normal_dir == 0).
+    let found_ao_shadow: bool = for i in 0u64..m.vertices.len() {
+        let v = m.vertices[i]
+        if v.normal_dir == 0u32 && v.light < 0.90 {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_ao_shadow
+}
+
+test "camera perspective_rh_zo, look_at, WASD movement, and pitch clamp" {
+    let cam = Camera.from_angles(math.Vec3.new(0.0, 10.0, 0.0), 0.0, 0.0, 1920u32, 1080u32)
+    // Yaw=0, pitch=0 looks straight along -Z.
+    let fwd = cam.forward()
+    assert fwd.z < -0.999
+    assert fwd.x.abs() < 0.001
+
+    // Step forward for 1 second -> moves along -Z by move_speed.
+    let walk = CameraInput {
+        forward: true,
+        backward: false,
+        left: false,
+        right: false,
+        up: false,
+        down: false,
+        mouse_dx: 0.0,
+        mouse_dy: 0.0,
+        dt_sec: 1.0,
+    }
+    cam.step(walk)
+    assert cam.position.z < -8.0 && cam.position.z > -9.0
+
+    // Extreme mouse_dy clamps pitch inside [-1.54, 1.54].
+    let look_up = CameraInput {
+        forward: false,
+        backward: false,
+        left: false,
+        right: false,
+        up: false,
+        down: false,
+        mouse_dx: 0.0,
+        mouse_dy: -10000.0,
+        dt_sec: 0.016,
+    }
+    cam.step(look_up)
+    assert cam.pitch_rad <= 1.541 && cam.pitch_rad >= 1.539
+
+    // Project a point directly in front of a look_at camera -> clip depth in [0, 1] (WebGPU ZO).
+    let cam2 = Camera.look_at(math.Vec3.new(24.0, 16.0, 24.0), math.Vec3.new(8.0, 6.0, 8.0), 1920u32, 1080u32)
+    let vp = cam2.view_proj_matrix()
+    let clip = vp.mul_vec4(math.Vec3.new(8.0, 6.0, 8.0).extend(1.0))
+    assert clip.w > 0.0
+    let ndc_z = clip.z / clip.w
+    assert ndc_z > 0.0 && ndc_z < 1.0
+    assert (clip.x / clip.w).abs() < 0.01
+    assert (clip.y / clip.w).abs() < 0.01
+
+    let uni = pack_frame_uniforms(cam2, math.Vec3.new(0.5, 0.8, 0.3))
+    assert uni.len() == 96u64
+}
+
+test "png atlas encodes and decodes losslessly via pkg/image" {
+    let raw = build_atlas_image()
+    let .Ok((decoded, png_len)) = try build_and_decode_atlas_png() else {
+        assert false
+        return
+    }
+    assert png_len > 200u64
+    assert decoded.w == ATLAS_WIDTH
+    assert decoded.h == ATLAS_HEIGHT
+    assert decoded.pixels.len() == raw.pixels.len()
+    // Exact pixel-for-pixel equality across the 64x64 RGBA8 atlas.
+    for i in 0u64..raw.pixels.len() {
+        assert decoded.pixels[i] == raw.pixels[i]
+    }
+}
+
+test "pkg/gpu LeaseTracker, FrameRing, and 256B RowLayout unpad BGRA->RGBA" {
+    // Use width=5 (tight_bpr=20, aligned_bpr=256) to verify non-multiple-of-256 unpadding!
+    let .Ok(bk) = try GpuBookkeeper.new(5u32, 2u32, 7u64) else {
+        assert false
+        return
+    }
+    assert bk.leases.live_count() == 4u64
+    assert bk.readback_layout.tight_bpr() == 20u64
+    assert bk.readback_layout.aligned_bpr() == 256u64
+
+    let .Ok((ring_slice, fence)) = try bk.begin_and_submit(96u64) else {
+        assert false
+        return
+    }
+    assert ring_slice.slot == 0u32
+    assert ring_slice.offset == 0u64
+    assert bk.leases.in_flight() == 1u64
+    assert bk.complete_frame(fence)
+    assert bk.leases.in_flight() == 0u64
+    assert bk.frames_completed == 1u64
+
+    // Build padded 2-row BGRA buffer (2 * 256 = 512 B): pixel (0,0) = BGR(10, 20, 30), pixel (4,1) = BGR(40, 50, 60).
+    let padded: Vec<u8> = Vec.with_capacity(512u64)
+    for _ in 0u64..512u64 {
+        padded.push(0u8)
+    }
+    padded[0u64] = 10u8
+    padded[1u64] = 20u8
+    padded[2u64] = 30u8
+    padded[3u64] = 255u8
+    let r1 = 256u64 + 16u64
+    padded[r1] = 40u8
+    padded[r1 + 1u64] = 50u8
+    padded[r1 + 2u64] = 60u8
+    padded[r1 + 3u64] = 0u8
+
+    let .Ok(img) = try unpad_bgra_to_rgba_image(bk.readback_layout, padded.view_of(), 5u32, 2u32) else {
+        assert false
+        return
+    }
+    assert img.pixels.len() == 40u64
+    // Swizzled RGBA at (0,0) = (30, 20, 10, 255)
+    assert img.pixels[0u64] == 30u8 && img.pixels[1u64] == 20u8 && img.pixels[2u64] == 10u8 && img.pixels[3u64] == 255u8
+    // Swizzled RGBA at (4,1) = (60, 50, 40, 255)
+    let p_last = 20u64 + 16u64
+    assert img.pixels[p_last] == 60u8 && img.pixels[p_last + 1u64] == 50u8 && img.pixels[p_last + 2u64] == 40u8 && img.pixels[p_last + 3u64] == 255u8
+}

@@ -1,0 +1,180 @@
+/// 3D camera using `pkg/math` (`perspective_rh_zo` for WebGPU [0,1] depth, `look_to_rh`),
+/// plus a deterministic WASD + vertical + mouse-look yaw/pitch input state machine.
+namespace voxel_client
+
+/// Input state for one camera simulation step.
+@derive(Copy, Eq)
+pub struct CameraInput {
+    pub forward: bool
+    pub backward: bool
+    pub left: bool
+    pub right: bool
+    pub up: bool
+    pub down: bool
+    pub mouse_dx: f32
+    pub mouse_dy: f32
+    pub dt_sec: f32
+}
+
+pub fn CameraInput.idle(dt_sec: f32) -> CameraInput {
+    CameraInput {
+        forward: false,
+        backward: false,
+        left: false,
+        right: false,
+        up: false,
+        down: false,
+        mouse_dx: 0.0,
+        mouse_dy: 0.0,
+        dt_sec,
+    }
+}
+
+/// First-person / free-fly 3D voxel camera.
+/// `yaw_rad = 0` looks along `-Z`; increasing yaw turns right toward `+X`.
+/// `pitch_rad` is clamped to `[-1.54, +1.54]` (~+/- 88.2 deg) to avoid gimbal flip.
+@derive(Copy, Eq)
+pub struct Camera {
+    pub position: math.Vec3
+    pub yaw_rad: f32
+    pub pitch_rad: f32
+    pub fov_y_rad: f32
+    pub aspect: f32
+    pub z_near: f32
+    pub z_far: f32
+    pub move_speed: f32
+    pub mouse_sensitivity: f32
+}
+
+pub fn Camera.from_angles(
+    position: math.Vec3,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    width: u32,
+    height: u32,
+) -> Camera {
+    let aspect = width.to_f32() / height.to_f32()
+    Camera {
+        position,
+        yaw_rad,
+        pitch_rad: clamp_pitch(pitch_rad),
+        fov_y_rad: 0.72,
+        aspect,
+        z_near: 0.2,
+        z_far: 160.0,
+        move_speed: 8.5,
+        mouse_sensitivity: 0.0025,
+    }
+}
+
+/// Constructs a camera positioned at `eye` oriented toward `target`.
+pub fn Camera.look_at(eye: math.Vec3, target: math.Vec3, width: u32, height: u32) -> Camera {
+    let dir = target.sub(eye).normalize_or_zero()
+    // forward = (sin(yaw)*cos(pitch), sin(pitch), -cos(yaw)*cos(pitch))
+    let pitch = std.f32.asin(clamp_f32(dir.y, -0.999, 0.999))
+    let yaw = std.f32.atan2(dir.x, -dir.z)
+    Camera.from_angles(eye, yaw, pitch, width, height)
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn clamp_pitch(p: f32) -> f32 {
+    clamp_f32(p, -1.54, 1.54)
+}
+
+pub fn Camera.forward(cam: Camera) -> math.Vec3 {
+    let cp = std.f32.cos(cam.pitch_rad)
+    let sp = std.f32.sin(cam.pitch_rad)
+    let sy = std.f32.sin(cam.yaw_rad)
+    let cy = std.f32.cos(cam.yaw_rad)
+    math.Vec3.new(sy * cp, sp, -cy * cp).normalize_or_zero()
+}
+
+pub fn Camera.flat_forward(cam: Camera) -> math.Vec3 {
+    let sy = std.f32.sin(cam.yaw_rad)
+    let cy = std.f32.cos(cam.yaw_rad)
+    math.Vec3.new(sy, 0.0, -cy).normalize_or_zero()
+}
+
+pub fn Camera.right(cam: Camera) -> math.Vec3 {
+    cam.flat_forward().cross(math.Vec3.Y).normalize_or_zero()
+}
+
+/// Applies mouse-look deltas and WASD + vertical movement over `input.dt_sec`.
+pub fn Camera.step(mut cam: Camera, input: CameraInput) {
+    cam.yaw_rad = cam.yaw_rad + input.mouse_dx * cam.mouse_sensitivity
+    cam.pitch_rad = clamp_pitch(cam.pitch_rad - input.mouse_dy * cam.mouse_sensitivity)
+
+    let fwd = cam.flat_forward()
+    let right = cam.right()
+    let move_vec = math.Vec3.ZERO
+
+    if input.forward { move_vec = move_vec.add(fwd) }
+    if input.backward { move_vec = move_vec.sub(fwd) }
+    if input.right { move_vec = move_vec.add(right) }
+    if input.left { move_vec = move_vec.sub(right) }
+    if input.up { move_vec = move_vec.add(math.Vec3.Y) }
+    if input.down { move_vec = move_vec.sub(math.Vec3.Y) }
+
+    let norm = move_vec.normalize_or_zero()
+    let dist = cam.move_speed * input.dt_sec
+    cam.position = cam.position.add(norm.scale(dist))
+}
+
+pub fn Camera.view_matrix(cam: Camera) -> math.Mat4 {
+    math.Mat4.look_to_rh(cam.position, cam.forward(), math.Vec3.Y)
+}
+
+pub fn Camera.proj_matrix(cam: Camera) -> math.Mat4 {
+    math.Mat4.perspective_rh_zo(cam.fov_y_rad, cam.aspect, cam.z_near, cam.z_far)
+}
+
+pub fn Camera.view_proj_matrix(cam: Camera) -> math.Mat4 {
+    cam.proj_matrix().mul(cam.view_matrix())
+}
+
+/// Packs column-major `Mat4` (64B) + camera world pos (16B) + sun dir (16B) = 96 bytes for WGSL uniforms.
+pub fn pack_frame_uniforms(cam: Camera, sun_dir: math.Vec3) -> Vec<u8> {
+    let vp = cam.view_proj_matrix()
+    let b = std.bytes.Bytes.with_capacity(96u64)
+
+    // Column 0
+    b.push_u32_le(vp.x_axis.x.to_bits())
+    b.push_u32_le(vp.x_axis.y.to_bits())
+    b.push_u32_le(vp.x_axis.z.to_bits())
+    b.push_u32_le(vp.x_axis.w.to_bits())
+    // Column 1
+    b.push_u32_le(vp.y_axis.x.to_bits())
+    b.push_u32_le(vp.y_axis.y.to_bits())
+    b.push_u32_le(vp.y_axis.z.to_bits())
+    b.push_u32_le(vp.y_axis.w.to_bits())
+    // Column 2
+    b.push_u32_le(vp.z_axis.x.to_bits())
+    b.push_u32_le(vp.z_axis.y.to_bits())
+    b.push_u32_le(vp.z_axis.z.to_bits())
+    b.push_u32_le(vp.z_axis.w.to_bits())
+    // Column 3
+    b.push_u32_le(vp.w_axis.x.to_bits())
+    b.push_u32_le(vp.w_axis.y.to_bits())
+    b.push_u32_le(vp.w_axis.z.to_bits())
+    b.push_u32_le(vp.w_axis.w.to_bits())
+
+    // Camera position + fog distance
+    b.push_u32_le(cam.position.x.to_bits())
+    b.push_u32_le(cam.position.y.to_bits())
+    b.push_u32_le(cam.position.z.to_bits())
+    b.push_u32_le(cam.z_far.to_bits())
+
+    // Normalized sun direction + ambient floor
+    let sun = sun_dir.normalize_or_zero()
+    b.push_u32_le(sun.x.to_bits())
+    b.push_u32_le(sun.y.to_bits())
+    b.push_u32_le(sun.z.to_bits())
+    b.push_u32_le((0.18f32).to_bits())
+
+    std.bytes.Bytes.into_vec(move b)
+}

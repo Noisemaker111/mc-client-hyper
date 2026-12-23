@@ -1,0 +1,135 @@
+/// Pure-Blood GPU resource/frame bookkeeping built on upstream `pkg/gpu`
+/// (`LeaseTracker`, `FrameRing`, `RowLayout`, `CacheKey`).
+namespace voxel_client
+
+pub const SLOT_ATLAS_TEX: u32 = 1u32
+pub const SLOT_CHUNK_VBO: u32 = 2u32
+pub const SLOT_CHUNK_IBO: u32 = 3u32
+pub const SLOT_UNIFORM_RING: u32 = 4u32
+
+pub struct GpuBookkeeper {
+    pub device_gen: u64
+    pub leases: gpu.LeaseTracker
+    pub uniform_ring: gpu.FrameRing
+    pub readback_layout: gpu.RowLayout
+    pub atlas_id: gpu.ResourceId
+    pub vbo_id: gpu.ResourceId
+    pub ibo_id: gpu.ResourceId
+    pub ring_id: gpu.ResourceId
+    pub mesh_cache_key: gpu.CacheKey
+    pub frames_submitted: u64
+    pub frames_completed: u64
+}
+
+@derive(Copy)
+pub enum BookkeepError {
+    InvalidLayout
+    RingExhausted
+    LeaseBindFailed
+    LeaseSubmitFailed
+}
+
+pub fn GpuBookkeeper.new(width: u32, height: u32, epoch: u64) -> GpuBookkeeper fails { BookkeepError } {
+    let .Some(layout) = gpu.RowLayout.new(width, height, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        fail .InvalidLayout
+    }
+    let .Some(ring) = gpu.FrameRing.new(3u32, 4096u64) else {
+        fail .RingExhausted
+    }
+    let leases = gpu.LeaseTracker.new(epoch, 32u64, 16u64, 128u64)
+    let dev_gen: u64 = 1u64
+
+    let .Some(atlas_id) = leases.bind(SLOT_ATLAS_TEX, dev_gen) else { fail .LeaseBindFailed }
+    let .Some(vbo_id) = leases.bind(SLOT_CHUNK_VBO, dev_gen) else { fail .LeaseBindFailed }
+    let .Some(ibo_id) = leases.bind(SLOT_CHUNK_IBO, dev_gen) else { fail .LeaseBindFailed }
+    let .Some(ring_id) = leases.bind(SLOT_UNIFORM_RING, dev_gen) else { fail .LeaseBindFailed }
+
+    GpuBookkeeper {
+        device_gen: dev_gen,
+        leases,
+        uniform_ring: ring,
+        readback_layout: layout,
+        atlas_id,
+        vbo_id,
+        ibo_id,
+        ring_id,
+        mesh_cache_key: gpu.CacheKey.from_u64(0u64),
+        frames_submitted: 0u64,
+        frames_completed: 0u64,
+    }
+}
+
+/// Records deterministic BLAKE3 cache key over the uploaded chunk mesh + atlas pixels.
+pub fn GpuBookkeeper.stamp_scene(mut bk: GpuBookkeeper, vert_bytes: [u8], atlas_bytes: [u8]) {
+    bk.mesh_cache_key = gpu.CacheKey.hash_pair(vert_bytes, atlas_bytes)
+}
+
+/// Reserves aligned uniform space in `FrameRing` and records a frame submission fence in `LeaseTracker`.
+pub fn GpuBookkeeper.begin_and_submit(mut bk: GpuBookkeeper, uniform_bytes: u64) -> (gpu.RingSlice, gpu.Fence) fails { BookkeepError } {
+    let .Some(slice) = bk.uniform_ring.alloc(uniform_bytes, gpu.WEBGPU_ROW_ALIGN.to_u64()) else {
+        fail .RingExhausted
+    }
+    let used: Vec<gpu.ResourceId> = [bk.atlas_id, bk.vbo_id, bk.ibo_id, bk.ring_id]
+    let sub = try bk.leases.submit(bk.device_gen, used.view_of())
+    let .Ok(fence) = sub else {
+        fail .LeaseSubmitFailed
+    }
+    let _ok = bk.uniform_ring.finish_frame(fence)
+    bk.frames_submitted += 1u64
+    (slice, fence)
+}
+
+/// Retires the completed fence on both `LeaseTracker` and `FrameRing`.
+pub fn GpuBookkeeper.complete_frame(mut bk: GpuBookkeeper, fence: gpu.Fence) -> bool {
+    let a = bk.leases.complete(fence)
+    let b = bk.uniform_ring.complete(fence)
+    if a && b {
+        bk.frames_completed += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Converts a 256-byte-padded BGRA8 readback buffer into a tight RGBA8 `image.Image`
+/// using `pkg/gpu`'s `RowLayout` and `copy_rows`.
+pub fn unpad_bgra_to_rgba_image(
+    layout: gpu.RowLayout,
+    padded_bgra: [u8],
+    width: u32,
+    height: u32,
+) -> image.Image fails { BookkeepError } {
+    let tight_bpr = layout.tight_bpr()
+    let aligned_bpr = layout.aligned_bpr()
+    let tight_len = layout.tight_bytes()
+
+    let rgba: Vec<u8> = Vec.with_capacity(tight_len)
+    for _ in 0u64..tight_len {
+        rgba.push(0u8)
+    }
+
+    let ok = gpu.copy_rows(
+        mut rgba.items.slice_mut(0u64, tight_len),
+        tight_bpr,
+        padded_bgra,
+        aligned_bpr,
+        tight_bpr,
+        height,
+    )
+    if !ok {
+        fail .InvalidLayout
+    }
+
+    // Swizzle BGRA -> RGBA in place and force opaque alpha = 255.
+    let i: u64 = 0u64
+    while i + 4u64 <= tight_len {
+        let b = rgba[i]
+        let r = rgba[i + 2u64]
+        rgba[i] = r
+        rgba[i + 2u64] = b
+        rgba[i + 3u64] = 255u8
+        i += 4u64
+    }
+
+    image.Image { w: width, h: height, pixels: rgba }
+}

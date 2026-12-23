@@ -1,0 +1,191 @@
+/// Procedural 4x4 (64x64 RGBA8) pixel-art voxel texture atlas with PNG encode/decode round-trip via `pkg/image`.
+namespace voxel_client
+
+pub const ATLAS_TILES_PER_ROW: u32 = 4u32
+pub const ATLAS_TILE_PX: u32 = 16u32
+pub const ATLAS_WIDTH: u32 = 64u32
+pub const ATLAS_HEIGHT: u32 = 64u32
+
+@overflow(wrap)
+priv fn px_noise(tile: u32, x: u32, y: u32) -> u32 {
+    let v: u32 = (tile + 1u32) * 374761393u32 + (x + 3u32) * 668265263u32 + (y + 7u32) * 2147483647u32
+    let m: u32 = (v ^ (v >> 13u32)) * 1274126177u32
+    m ^ (m >> 16u32)
+}
+
+priv fn clamp_u8(v: i32) -> u8 {
+    if v < 0 { return 0u8 }
+    if v > 255 { return 255u8 }
+    v.to_u8()
+}
+
+priv fn set_rgba(mut pixels: [u8], width: u32, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let idx: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+    pixels[idx] = r
+    pixels[idx + 1u64] = g
+    pixels[idx + 2u64] = b
+    pixels[idx + 3u64] = a
+}
+
+priv fn shade_rgb(base_r: i32, base_g: i32, base_b: i32, delta: i32) -> (u8, u8, u8) {
+    (clamp_u8(base_r + delta), clamp_u8(base_g + delta), clamp_u8(base_b + delta))
+}
+
+priv fn paint_tile(mut pixels: [u8], tile_id: u32) {
+    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+
+    for ty in 0u32..ATLAS_TILE_PX {
+        for tx in 0u32..ATLAS_TILE_PX {
+            let n = px_noise(tile_id, tx, ty)
+            let jitter: i32 = (n % 25u32).to_i32() - 12
+            let fine: i32 = ((n >> 8u32) % 15u32).to_i32() - 7
+
+            let (r, g, b) = if tile_id == TILE_GRASS_TOP {
+                // Lush meadow green with crisp pixel variation.
+                let blade = if (n & 7u32) == 0u32 { 16 } else if (n & 7u32) == 1u32 { -16 } else { 0 }
+                shade_rgb(98 + blade / 2, 166 + blade, 58 + blade / 3, jitter)
+            } else if tile_id == TILE_GRASS_SIDE {
+                // Jagged green turf overhang across the top 3-5 pixels over rich dirt.
+                let fringe: u32 = 3u32 + (px_noise(tile_id, tx, 0u32) % 3u32)
+                if ty < fringe {
+                    let dark = if ty + 1u32 == fringe { -18 } else { 0 }
+                    shade_rgb(92, 160 + dark, 54, jitter)
+                } else if ty == fringe {
+                    // Subtle grass-shadow lip onto dirt.
+                    shade_rgb(104, 72, 46, fine)
+                } else {
+                    let pebble = if (n % 19u32) == 0u32 { -24 } else if (n % 17u32) == 0u32 { 16 } else { 0 }
+                    shade_rgb(138 + pebble, 96 + pebble, 62 + pebble, jitter)
+                }
+            } else if tile_id == TILE_DIRT {
+                let pebble = if (n % 15u32) == 0u32 { -26 } else if (n % 23u32) == 0u32 { 18 } else { 0 }
+                shade_rgb(138 + pebble, 95 + pebble, 62 + pebble, jitter)
+            } else if tile_id == TILE_STONE {
+                // Cool layered stone with faint horizontal bedding cracks.
+                let strata = if (ty == 4u32 || ty == 11u32) && ((tx + ty) % 5u32 != 0u32) { -18 } else { 0 }
+                let speck = if (n % 13u32) == 0u32 { 16 } else if (n % 11u32) == 0u32 { -14 } else { 0 }
+                shade_rgb(128 + strata + speck, 130 + strata + speck, 134 + strata + speck, fine)
+            } else if tile_id == TILE_OAK_LOG_SIDE {
+                // Vertical bark ridges.
+                let ridge = if (tx % 4u32) == 0u32 { -22 } else if (tx % 4u32) == 2u32 { 12 } else { 0 }
+                let knot = if (n % 21u32) == 0u32 { -16 } else { 0 }
+                shade_rgb(108 + ridge + knot, 78 + ridge + knot, 48 + ridge / 2 + knot / 2, fine)
+            } else if tile_id == TILE_OAK_LOG_TOP {
+                // Dark bark rim with concentric pale wood rings.
+                let dx = if tx < 8u32 { 7u32 - tx } else { tx - 8u32 }
+                let dy = if ty < 8u32 { 7u32 - ty } else { ty - 8u32 }
+                let dist = if dx > dy { dx } else { dy }
+                if dist >= 6u32 {
+                    shade_rgb(96, 68, 42, fine)
+                } else if (dist % 2u32) == 0u32 {
+                    shade_rgb(184, 148, 96, fine)
+                } else {
+                    shade_rgb(154, 120, 74, fine)
+                }
+            } else if tile_id == TILE_OAK_LEAVES {
+                // Dappled leafy foliage clusters with deep dark shadows and bright highlights.
+                let cluster = (tx / 2u32 + ty / 2u32 + (n & 3u32)) % 4u32
+                if cluster == 0u32 {
+                    shade_rgb(36, 94, 26, fine)
+                } else if cluster == 1u32 {
+                    shade_rgb(56, 132, 38, fine)
+                } else if cluster == 2u32 {
+                    shade_rgb(76, 158, 48, fine)
+                } else {
+                    shade_rgb(44, 112, 32, fine)
+                }
+            } else if tile_id == TILE_WATER {
+                // Clear azure water with shimmering horizontal pixel ripples.
+                let ripple = if ((ty % 5u32) == 1u32) && (((tx + ty * 3u32) % 7u32) < 3u32) { 30 } else { 0 }
+                shade_rgb(42 + ripple, 118 + ripple, 212 + ripple / 2, fine)
+            } else if tile_id == TILE_SAND {
+                let grain = if (n % 9u32) == 0u32 { 12 } else if (n % 11u32) == 0u32 { -12 } else { 0 }
+                shade_rgb(224 + grain, 208 + grain, 152 + grain, fine)
+            } else if tile_id == TILE_COBBLESTONE {
+                // Interlocking stone blocks with dark mortar crevices.
+                let row = ty / 4u32
+                let shift = (row % 2u32) * 3u32
+                let gx = (tx + shift) % 6u32
+                let gy = ty % 4u32
+                if gx == 0u32 || gy == 0u32 {
+                    shade_rgb(76, 78, 82, fine)
+                } else {
+                    let block_tone: i32 = (px_noise(99u32, (tx + shift) / 6u32, row) % 34u32).to_i32() - 17
+                    shade_rgb(134 + block_tone, 136 + block_tone, 140 + block_tone, fine)
+                }
+            } else if tile_id == TILE_OAK_PLANKS {
+                // Four horizontal wooden planks with dark seams and vertical joints.
+                let plank_row = ty / 4u32
+                let seam_y = (ty % 4u32) == 0u32
+                let joint_x = ((tx + plank_row * 5u32) % 8u32) == 0u32
+                if seam_y {
+                    shade_rgb(112, 82, 46, fine / 2)
+                } else if joint_x {
+                    shade_rgb(132, 98, 56, fine / 2)
+                } else {
+                    let plank_tone: i32 = (plank_row.to_i32() % 2) * 10 - 5
+                    let grain = if (n % 7u32) == 0u32 { -10 } else { 0 }
+                    shade_rgb(188 + plank_tone + grain, 144 + plank_tone + grain, 86 + plank_tone / 2, fine)
+                }
+            } else if tile_id == TILE_GOLD_ORE {
+                // Stone host with bright golden nuggets.
+                let is_vein = ((tx >= 3u32 && tx <= 6u32 && ty >= 3u32 && ty <= 5u32)
+                    || (tx >= 9u32 && tx <= 12u32 && ty >= 8u32 && ty <= 11u32)
+                    || (tx >= 4u32 && tx <= 6u32 && ty >= 11u32 && ty <= 13u32))
+                    && ((n % 5u32) != 0u32)
+                if is_vein {
+                    let glint = if (n % 3u32) == 0u32 { 22 } else { -8 }
+                    shade_rgb(242 + glint / 2, 204 + glint, 48 + glint, fine)
+                } else {
+                    shade_rgb(126, 128, 132, jitter)
+                }
+            } else if tile_id == TILE_LANTERN {
+                // Warm amber glowstone lantern framed in dark bronze.
+                let border = tx == 0u32 || tx == 15u32 || ty == 0u32 || ty == 15u32
+                if border {
+                    shade_rgb(92, 66, 38, fine)
+                } else {
+                    let core = tx >= 4u32 && tx <= 11u32 && ty >= 4u32 && ty <= 11u32
+                    if core {
+                        shade_rgb(255, 232, 132, fine)
+                    } else {
+                        shade_rgb(242, 174, 52, jitter)
+                    }
+                }
+            } else {
+                // Fallback magenta-black checker.
+                if ((tx / 4u32 + ty / 4u32) % 2u32) == 0u32 {
+                    (220u8, 40u8, 220u8)
+                } else {
+                    (24u8, 24u8, 24u8)
+                }
+            }
+
+            set_rgba(mut pixels, ATLAS_WIDTH, ox + tx, oy + ty, r, g, b, 255u8)
+        }
+    }
+}
+
+/// Generates the raw 64x64 RGBA8 procedural block texture atlas.
+pub fn build_atlas_image() -> image.Image {
+    let total: u64 = ATLAS_WIDTH.to_u64() * ATLAS_HEIGHT.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        pixels.push(255u8)
+    }
+    for tile in 0u32..16u32 {
+        paint_tile(mut pixels.items.slice_mut(0u64, total), tile)
+    }
+    image.Image { w: ATLAS_WIDTH, h: ATLAS_HEIGHT, pixels }
+}
+
+/// Generates the procedural atlas, encodes it to PNG via `pkg/image`, and decodes it back via `image.decode`.
+/// Returns both the encoded PNG byte count and the decoded RGBA8 `image.Image`.
+pub fn build_and_decode_atlas_png() -> (image.Image, u64) fails { image.Error } {
+    let raw = build_atlas_image()
+    let png_bytes = image.png_encode(raw)?
+    let png_len = png_bytes.len()
+    let decoded = image.decode(png_bytes.view_of(), image.Caps.default())?
+    (decoded, png_len)
+}

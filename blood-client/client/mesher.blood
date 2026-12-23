@@ -1,0 +1,382 @@
+/// Culled + greedy voxel mesher with per-vertex Minecraft Ambient Occlusion,
+/// directional face shading, quad-flip anisotropy fix, and atlas tile UVs.
+namespace voxel_client
+
+/// 32-byte GPU vertex layout matching the WGSL shader vertex buffer layout.
+@derive(Copy, Eq)
+pub struct Vertex {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub u: f32
+    pub v: f32
+    pub tile_id: u32
+    pub light: f32
+    pub normal_dir: u32
+}
+
+pub struct ChunkMesh {
+    pub vertices: Vec<Vertex>
+    pub indices: Vec<u32>
+    pub raw_exposed_faces: u64
+    pub greedy_quads: u64
+}
+
+@derive(Copy, Eq)
+priv struct CellMask {
+    filled: bool
+    tile_id: u32
+    ao0: u8
+    ao1: u8
+    ao2: u8
+    ao3: u8
+}
+
+priv fn empty_mask() -> CellMask {
+    CellMask { filled: false, tile_id: 0u32, ao0: 0u8, ao1: 0u8, ao2: 0u8, ao3: 0u8 }
+}
+
+priv fn vertex_ao(side1: bool, side2: bool, corner: bool) -> u8 {
+    if side1 && side2 { return 0u8 }
+    let occ: u8 = (if side1 { 1u8 } else { 0u8 })
+        + (if side2 { 1u8 } else { 0u8 })
+        + (if corner { 1u8 } else { 0u8 })
+    3u8 - occ
+}
+
+priv fn ao_factor(ao: u8) -> f32 {
+    if ao == 0u8 { return 0.50 }
+    if ao == 1u8 { return 0.68 }
+    if ao == 2u8 { return 0.84 }
+    1.0
+}
+
+priv fn face_directional_shade(face_dir: u32) -> f32 {
+    // Classic Minecraft directional lighting: +Y brightest, +/-Z medium, +/-X slightly darker, -Y darkest.
+    if face_dir == 0u32 { return 1.00 }
+    if face_dir == 1u32 { return 0.52 }
+    if face_dir == 2u32 { return 0.86 }
+    if face_dir == 3u32 { return 0.72 }
+    if face_dir == 4u32 { return 0.92 }
+    0.76
+}
+
+priv fn face_should_emit(block: u8, neighbor: u8) -> bool {
+    if block == BLOCK_AIR { return false }
+    if neighbor == BLOCK_AIR { return true }
+    if block == BLOCK_WATER {
+        return neighbor != BLOCK_WATER && !block_is_opaque(neighbor)
+    }
+    !block_is_opaque(neighbor)
+}
+
+priv fn is_occluder(c: Chunk, x: i64, y: i64, z: i64) -> bool {
+    block_is_opaque(c.get(x, y, z))
+}
+
+/// Computes the 4 corner AO levels (0..3) for a face in its local (u_axis, v_axis) plane.
+/// Corner order matches quad corners: 0=(u=0,v=0), 1=(u=0,v=1), 2=(u=1,v=1), 3=(u=1,v=0).
+priv fn compute_face_ao(
+    c: Chunk,
+    nx: i64, ny: i64, nz: i64,
+    ux: i64, uy: i64, uz: i64,
+    vx: i64, vy: i64, vz: i64,
+) -> (u8, u8, u8, u8) {
+    // Corner 0: (-u, -v)
+    let s0a = is_occluder(c, nx - ux, ny - uy, nz - uz)
+    let s0b = is_occluder(c, nx - vx, ny - vy, nz - vz)
+    let c0  = is_occluder(c, nx - ux - vx, ny - uy - vy, nz - uz - vz)
+    let ao0 = vertex_ao(s0a, s0b, c0)
+
+    // Corner 1: (-u, +v)
+    let s1a = is_occluder(c, nx - ux, ny - uy, nz - uz)
+    let s1b = is_occluder(c, nx + vx, ny + vy, nz + vz)
+    let c1  = is_occluder(c, nx - ux + vx, ny - uy + vy, nz - uz + vz)
+    let ao1 = vertex_ao(s1a, s1b, c1)
+
+    // Corner 2: (+u, +v)
+    let s2a = is_occluder(c, nx + ux, ny + uy, nz + uz)
+    let s2b = is_occluder(c, nx + vx, ny + vy, nz + vz)
+    let c2  = is_occluder(c, nx + ux + vx, ny + uy + vy, nz + uz + vz)
+    let ao2 = vertex_ao(s2a, s2b, c2)
+
+    // Corner 3: (+u, -v)
+    let s3a = is_occluder(c, nx + ux, ny + uy, nz + uz)
+    let s3b = is_occluder(c, nx - vx, ny - vy, nz - vz)
+    let c3  = is_occluder(c, nx + ux - vx, ny + uy - vy, nz + uz - vz)
+    let ao3 = vertex_ao(s3a, s3b, c3)
+
+    (ao0, ao1, ao2, ao3)
+}
+
+priv fn push_quad(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    p3: (f32, f32, f32),
+    w_uv: f32,
+    h_uv: f32,
+    tile_id: u32,
+    face_dir: u32,
+    ao0: u8,
+    ao1: u8,
+    ao2: u8,
+    ao3: u8,
+) {
+    let base: u32 = verts.len().to_u32()
+    let shade = face_directional_shade(face_dir)
+    let is_emissive = tile_id == TILE_LANTERN
+    let l0 = if is_emissive { 1.15 } else { shade * ao_factor(ao0) }
+    let l1 = if is_emissive { 1.15 } else { shade * ao_factor(ao1) }
+    let l2 = if is_emissive { 1.15 } else { shade * ao_factor(ao2) }
+    let l3 = if is_emissive { 1.15 } else { shade * ao_factor(ao3) }
+
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0,  v: 0.0,  tile_id, light: l0, normal_dir: face_dir })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0,  v: h_uv, tile_id, light: l1, normal_dir: face_dir })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: w_uv, v: h_uv, tile_id, light: l2, normal_dir: face_dir })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: w_uv, v: 0.0,  tile_id, light: l3, normal_dir: face_dir })
+
+    // Flip quad diagonal when AO on (0,2) is darker than (1,3) to prevent shading creases.
+    if (ao0 + ao2) < (ao1 + ao3) {
+        inds.push(base + 1u32)
+        inds.push(base + 2u32)
+        inds.push(base + 3u32)
+        inds.push(base + 1u32)
+        inds.push(base + 3u32)
+        inds.push(base)
+    } else {
+        inds.push(base)
+        inds.push(base + 1u32)
+        inds.push(base + 2u32)
+        inds.push(base)
+        inds.push(base + 2u32)
+        inds.push(base + 3u32)
+    }
+}
+
+priv fn mask_can_merge(a: CellMask, b: CellMask) -> bool {
+    // Only merge uniform-AO cells (all 4 corners equal) with matching tile and AO so interpolated AO stays exact.
+    if !a.filled || !b.filled { return false }
+    if a.tile_id != b.tile_id { return false }
+    if a.ao0 != a.ao1 || a.ao0 != a.ao2 || a.ao0 != a.ao3 { return false }
+    a.ao0 == b.ao0 && a.ao1 == b.ao1 && a.ao2 == b.ao2 && a.ao3 == b.ao3
+}
+
+/// Meshes a 16x16x16 chunk using 6-direction neighbor culling, AO-aware greedy quad merging,
+/// and CCW outward-facing winding for WebGPU backface culling.
+pub fn mesh_chunk_greedy(chunk: Chunk) -> ChunkMesh {
+    let vertices: Vec<Vertex> = Vec.with_capacity(2048u64)
+    let indices: Vec<u32> = Vec.with_capacity(3072u64)
+    let raw_exposed: u64 = 0u64
+    let greedy_quads: u64 = 0u64
+
+    let mask: Vec<CellMask> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        mask.push(empty_mask())
+    }
+
+    // Sweep each of the 6 cardinal face directions across 16 slices.
+    // For each face direction, define:
+    //   normal (nx, ny, nz),
+    //   quad U axis (ux, uy, uz) along which u grows 0..w,
+    //   quad V axis (vx, vy, vz) along which v grows 0..h,
+    //   and origin offset for cell (u, v) on slice s.
+    for face_dir in 0u32..6u32 {
+        for slice in 0i64..16i64 {
+            // 1. Fill 16x16 visibility + AO mask for this slice.
+            for vi in 0i64..16i64 {
+                for ui in 0i64..16i64 {
+                    let coords: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = if face_dir == 0u32 {
+                        // +Y: u=+X, v=+Z
+                        (ui, slice, vi, ui, slice + 1, vi, 1, 0, 0, 0, 0, 1)
+                    } else if face_dir == 1u32 {
+                        // -Y: u=+X, v=-Z (vi=0 at z=15 -> v grows toward z=0)
+                        (ui, slice, 15 - vi, ui, slice - 1, 15 - vi, 1, 0, 0, 0, 0, -1)
+                    } else if face_dir == 2u32 {
+                        // +X: u=-Z (ui=0 at z=15 -> u grows toward z=0), v=-Y (vi=0 at y=15 -> v grows downward)
+                        (slice, 15 - vi, 15 - ui, slice + 1, 15 - vi, 15 - ui, 0, 0, -1, 0, -1, 0)
+                    } else if face_dir == 3u32 {
+                        // -X: u=+Z, v=-Y
+                        (slice, 15 - vi, ui, slice - 1, 15 - vi, ui, 0, 0, 1, 0, -1, 0)
+                    } else if face_dir == 4u32 {
+                        // +Z: u=+X, v=-Y
+                        (ui, 15 - vi, slice, ui, 15 - vi, slice + 1, 1, 0, 0, 0, -1, 0)
+                    } else {
+                        // -Z: u=-X, v=-Y
+                        (15 - ui, 15 - vi, slice, 15 - ui, 15 - vi, slice - 1, -1, 0, 0, 0, -1, 0)
+                    }
+                    let (bx, by, bz, nx, ny, nz, ux, uy, uz, vx, vy, vz) = coords
+
+                    let idx: u64 = (vi * 16 + ui).to_u64()
+                    let blk = chunk.get(bx, by, bz)
+                    let nb = chunk.get(nx, ny, nz)
+                    if face_should_emit(blk, nb) {
+                        raw_exposed += 1u64
+                        let tile = block_face_tile(blk, face_dir)
+                        let (ao0, ao1, ao2, ao3) = compute_face_ao(chunk, nx, ny, nz, ux, uy, uz, vx, vy, vz)
+                        mask[idx] = CellMask { filled: true, tile_id: tile, ao0, ao1, ao2, ao3 }
+                    } else {
+                        mask[idx] = empty_mask()
+                    }
+                }
+            }
+
+            // 2. Greedy rectangle merge across the 16x16 slice mask.
+            for vi in 0i64..16i64 {
+                let ui: i64 = 0
+                while ui < 16 {
+                    let start_idx: u64 = (vi * 16 + ui).to_u64()
+                    let cell = mask[start_idx]
+                    if !cell.filled {
+                        ui += 1
+                        continue
+                    }
+
+                    // Expand width along +u.
+                    let w: i64 = 1
+                    while ui + w < 16 {
+                        let next_c = mask[(vi * 16 + ui + w).to_u64()]
+                        if !mask_can_merge(cell, next_c) { break }
+                        w += 1
+                    }
+
+                    // Expand height along +v.
+                    let h: i64 = 1
+                    while vi + h < 16 {
+                        let row_ok: bool = for du in 0i64..w {
+                            let c2 = mask[((vi + h) * 16 + ui + du).to_u64()]
+                            if !mask_can_merge(cell, c2) { break false }
+                        } else {
+                            true
+                        }
+                        if !row_ok { break }
+                        h += 1
+                    }
+
+                    // Clear consumed cells in the mask.
+                    for dv in 0i64..h {
+                        for du in 0i64..w {
+                            mask[((vi + dv) * 16 + ui + du).to_u64()] = empty_mask()
+                        }
+                    }
+
+                    // Compute exact CCW corner coordinates for the merged (w x h) quad.
+                    let sf = slice.to_f32()
+                    let uf = ui.to_f32()
+                    let vf = vi.to_f32()
+                    let wf = w.to_f32()
+                    let hf = h.to_f32()
+
+                    let (p0, p1, p2, p3) = if face_dir == 0u32 {
+                        // +Y at y = slice + 1 (slightly lower water top by 0.12 for authentic Minecraft pond rim)
+                        let y_top: f32 = if cell.tile_id == TILE_WATER { sf + 0.88 } else { sf + 1.0 }
+                        (
+                            (uf,      y_top, vf),
+                            (uf,      y_top, vf + hf),
+                            (uf + wf, y_top, vf + hf),
+                            (uf + wf, y_top, vf),
+                        )
+                    } else if face_dir == 1u32 {
+                        // -Y at y = slice, z = 16 - vi -> 16 - (vi + h)
+                        let z0 = 16.0 - vf
+                        let z1 = 16.0 - (vf + hf)
+                        (
+                            (uf,      sf, z0),
+                            (uf,      sf, z1),
+                            (uf + wf, sf, z1),
+                            (uf + wf, sf, z0),
+                        )
+                    } else if face_dir == 2u32 {
+                        // +X at x = slice + 1, z = 16 - ui -> 16 - (ui + w), y = 16 - vi -> 16 - (vi + h)
+                        let x_p = sf + 1.0
+                        let z0 = 16.0 - uf
+                        let z1 = 16.0 - (uf + wf)
+                        let y0 = 16.0 - vf
+                        let y1 = 16.0 - (vf + hf)
+                        (
+                            (x_p, y0, z0),
+                            (x_p, y1, z0),
+                            (x_p, y1, z1),
+                            (x_p, y0, z1),
+                        )
+                    } else if face_dir == 3u32 {
+                        // -X at x = slice, z = ui -> ui + w, y = 16 - vi -> 16 - (vi + h)
+                        let y0 = 16.0 - vf
+                        let y1 = 16.0 - (vf + hf)
+                        (
+                            (sf, y0, uf),
+                            (sf, y1, uf),
+                            (sf, y1, uf + wf),
+                            (sf, y0, uf + wf),
+                        )
+                    } else if face_dir == 4u32 {
+                        // +Z at z = slice + 1, x = ui -> ui + w, y = 16 - vi -> 16 - (vi + h)
+                        let z_p = sf + 1.0
+                        let y0 = 16.0 - vf
+                        let y1 = 16.0 - (vf + hf)
+                        (
+                            (uf,      y0, z_p),
+                            (uf,      y1, z_p),
+                            (uf + wf, y1, z_p),
+                            (uf + wf, y0, z_p),
+                        )
+                    } else {
+                        // -Z at z = slice, x = 16 - ui -> 16 - (ui + w), y = 16 - vi -> 16 - (vi + h)
+                        let x0 = 16.0 - uf
+                        let x1 = 16.0 - (uf + wf)
+                        let y0 = 16.0 - vf
+                        let y1 = 16.0 - (vf + hf)
+                        (
+                            (x0, y0, sf),
+                            (x0, y1, sf),
+                            (x1, y1, sf),
+                            (x1, y0, sf),
+                        )
+                    }
+
+                    push_quad(
+                        mut vertices,
+                        mut indices,
+                        p0, p1, p2, p3,
+                        wf, hf,
+                        cell.tile_id,
+                        face_dir,
+                        cell.ao0, cell.ao1, cell.ao2, cell.ao3,
+                    )
+                    greedy_quads += 1u64
+                    ui += w
+                }
+            }
+        }
+    }
+
+    ChunkMesh { vertices, indices, raw_exposed_faces: raw_exposed, greedy_quads }
+}
+
+/// Serializes `Vertex` array into tightly packed 32-byte little-endian bytes for WebGPU upload.
+pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(verts.len() * 32u64)
+    for i in 0u64..verts.len() {
+        let v = verts[i]
+        b.push_u32_le(v.x.to_bits())
+        b.push_u32_le(v.y.to_bits())
+        b.push_u32_le(v.z.to_bits())
+        b.push_u32_le(v.u.to_bits())
+        b.push_u32_le(v.v.to_bits())
+        b.push_u32_le(v.tile_id)
+        b.push_u32_le(v.light.to_bits())
+        b.push_u32_le(v.normal_dir)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Serializes `u32` index array into little-endian bytes for WebGPU upload.
+pub fn pack_indices_bytes(inds: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(inds.len() * 4u64)
+    for i in 0u64..inds.len() {
+        b.push_u32_le(inds[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

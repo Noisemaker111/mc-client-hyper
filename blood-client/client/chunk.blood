@@ -1,0 +1,259 @@
+/// 16x16x16 multi-block voxel chunk storage and deterministic terrain generator.
+namespace voxel_client
+
+pub const CHUNK_SIZE: u64 = 16u64
+pub const CHUNK_VOLUME: u64 = 4096u64
+
+pub const BLOCK_AIR: u8 = 0u8
+pub const BLOCK_GRASS: u8 = 1u8
+pub const BLOCK_DIRT: u8 = 2u8
+pub const BLOCK_STONE: u8 = 3u8
+pub const BLOCK_OAK_LOG: u8 = 4u8
+pub const BLOCK_OAK_LEAVES: u8 = 5u8
+pub const BLOCK_WATER: u8 = 6u8
+pub const BLOCK_SAND: u8 = 7u8
+pub const BLOCK_COBBLESTONE: u8 = 8u8
+pub const BLOCK_OAK_PLANKS: u8 = 9u8
+pub const BLOCK_GOLD_ORE: u8 = 10u8
+pub const BLOCK_LANTERN: u8 = 11u8
+
+/// Atlas tile indices inside the 4x4 (64x64 px) block texture atlas.
+pub const TILE_GRASS_TOP: u32 = 0u32
+pub const TILE_GRASS_SIDE: u32 = 1u32
+pub const TILE_DIRT: u32 = 2u32
+pub const TILE_STONE: u32 = 3u32
+pub const TILE_OAK_LOG_SIDE: u32 = 4u32
+pub const TILE_OAK_LOG_TOP: u32 = 5u32
+pub const TILE_OAK_LEAVES: u32 = 6u32
+pub const TILE_WATER: u32 = 7u32
+pub const TILE_SAND: u32 = 8u32
+pub const TILE_COBBLESTONE: u32 = 9u32
+pub const TILE_OAK_PLANKS: u32 = 10u32
+pub const TILE_GOLD_ORE: u32 = 11u32
+pub const TILE_LANTERN: u32 = 12u32
+
+/// Dense 16x16x16 voxel chunk stored in Y-Z-X order (matching Minecraft sections).
+pub struct Chunk {
+    pub blocks: Vec<u8>
+}
+
+pub fn Chunk.new_empty() -> Chunk {
+    let blocks: Vec<u8> = Vec.with_capacity(CHUNK_VOLUME)
+    for _ in 0u64..CHUNK_VOLUME {
+        blocks.push(BLOCK_AIR)
+    }
+    Chunk { blocks }
+}
+
+pub fn chunk_index(x: u64, y: u64, z: u64) -> u64 {
+    (y * CHUNK_SIZE + z) * CHUNK_SIZE + x
+}
+
+pub fn Chunk.get(c: Chunk, x: i64, y: i64, z: i64) -> u8 {
+    if x < 0 || y < 0 || z < 0 { return BLOCK_AIR }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    let uz = z.to_u64()
+    if ux >= CHUNK_SIZE || uy >= CHUNK_SIZE || uz >= CHUNK_SIZE { return BLOCK_AIR }
+    c.blocks[chunk_index(ux, uy, uz)]
+}
+
+pub fn Chunk.set(mut c: Chunk, x: i64, y: i64, z: i64, block: u8) {
+    if x < 0 || y < 0 || z < 0 { return }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    let uz = z.to_u64()
+    if ux >= CHUNK_SIZE || uy >= CHUNK_SIZE || uz >= CHUNK_SIZE { return }
+    c.blocks[chunk_index(ux, uy, uz)] = block
+}
+
+pub fn Chunk.solid_count(c: Chunk) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..CHUNK_VOLUME {
+        if c.blocks[i] != BLOCK_AIR {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn block_is_opaque(block: u8) -> bool {
+    block != BLOCK_AIR && block != BLOCK_WATER
+}
+
+/// Maps (block_id, face_dir) to a tile index in the 4x4 atlas.
+/// face_dir: 0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z.
+pub fn block_face_tile(block: u8, face_dir: u32) -> u32 {
+    if block == BLOCK_GRASS {
+        if face_dir == 0u32 { return TILE_GRASS_TOP }
+        if face_dir == 1u32 { return TILE_DIRT }
+        return TILE_GRASS_SIDE
+    }
+    if block == BLOCK_DIRT { return TILE_DIRT }
+    if block == BLOCK_STONE { return TILE_STONE }
+    if block == BLOCK_OAK_LOG {
+        if face_dir == 0u32 || face_dir == 1u32 { return TILE_OAK_LOG_TOP }
+        return TILE_OAK_LOG_SIDE
+    }
+    if block == BLOCK_OAK_LEAVES { return TILE_OAK_LEAVES }
+    if block == BLOCK_WATER { return TILE_WATER }
+    if block == BLOCK_SAND { return TILE_SAND }
+    if block == BLOCK_COBBLESTONE { return TILE_COBBLESTONE }
+    if block == BLOCK_OAK_PLANKS { return TILE_OAK_PLANKS }
+    if block == BLOCK_GOLD_ORE { return TILE_GOLD_ORE }
+    if block == BLOCK_LANTERN { return TILE_LANTERN }
+    TILE_STONE
+}
+
+@overflow(wrap)
+priv fn cell_hash(x: i64, y: i64, z: i64) -> u64 {
+    let h: u64 = ((x + 17) * 73856093).to_u64()
+        ^ ((y + 31) * 19349663).to_u64()
+        ^ ((z + 47) * 83492791).to_u64()
+    h ^ (h >> 13u64)
+}
+
+priv fn terrain_height(x: i64, z: i64) -> i64 {
+    // Stepped hill rising toward the back-left (low x, low z) and sloping toward a pond at (high x, high z).
+    let back_ridge: i64 = if x <= 7 && z <= 7 {
+        6
+    } else if x <= 10 && z <= 9 {
+        5
+    } else {
+        4
+    }
+    let terrace: i64 = if x <= 4 && z <= 4 { 1 } else { 0 }
+    let pond_basin: i64 = if x >= 10 && x <= 14 && z >= 10 && z <= 14 {
+        if x >= 11 && x <= 13 && z >= 11 && z <= 13 { -2 } else { -1 }
+    } else {
+        0
+    }
+    back_ridge + terrace + pond_basin
+}
+
+/// Builds a rich 16x16x16 Minecraft-style showcase chunk:
+/// layered stone/ore cutaway base, dirt/grass terraces, sandy water pond,
+/// an oak tree with multi-layer foliage canopy, and a cobblestone/plank watch-arch.
+pub fn build_demo_chunk() -> Chunk {
+    let chunk = Chunk.new_empty()
+    let water_level: i64 = 4
+
+    for z in 0i64..16i64 {
+        for x in 0i64..16i64 {
+            let h = terrain_height(x, z)
+            for y in 0i64..16i64 {
+                if y <= h {
+                    if y <= 1 {
+                        let ore_pick = cell_hash(x, y, z) % 11u64
+                        let b = if ore_pick == 0u64 {
+                            BLOCK_GOLD_ORE
+                        } else if ore_pick == 1u64 || ore_pick == 2u64 {
+                            BLOCK_COBBLESTONE
+                        } else {
+                            BLOCK_STONE
+                        }
+                        chunk.set(x, y, z, b)
+                    } else if y == 2 {
+                        let b = if (cell_hash(x, y, z) % 7u64) == 0u64 {
+                            BLOCK_GOLD_ORE
+                        } else {
+                            BLOCK_STONE
+                        }
+                        chunk.set(x, y, z, b)
+                    } else if y < h {
+                        chunk.set(x, y, z, BLOCK_DIRT)
+                    } else if h < water_level {
+                        chunk.set(x, y, z, BLOCK_SAND)
+                    } else if (x >= 9 && x <= 15 && z >= 9 && z <= 15) && h == water_level && (x == 9 || z == 9 || x == 15 || z == 15) {
+                        chunk.set(x, y, z, BLOCK_SAND)
+                    } else {
+                        chunk.set(x, y, z, BLOCK_GRASS)
+                    }
+                } else if y <= water_level && x >= 10 && x <= 14 && z >= 10 && z <= 14 {
+                    chunk.set(x, y, z, BLOCK_WATER)
+                }
+            }
+        }
+    }
+
+    // Iconic Minecraft Oak Tree on the upper-left grass terrace (x=5, z=5, ground y=6).
+    let tx: i64 = 5
+    let tz: i64 = 5
+    let base_y: i64 = terrain_height(tx, tz) + 1
+    // 5-block vertical oak log trunk.
+    for dy in 0i64..5i64 {
+        chunk.set(tx, base_y + dy, tz, BLOCK_OAK_LOG)
+    }
+    // Lower canopy layers: 5x5 with trimmed corners at y = base_y + 3 and base_y + 4.
+    for dy in 3i64..5i64 {
+        for dz in -2i64..3i64 {
+            for dx in -2i64..3i64 {
+                let ax = if dx < 0 { -dx } else { dx }
+                let az = if dz < 0 { -dz } else { dz }
+                if ax == 2 && az == 2 {
+                    continue
+                }
+                if dx == 0 && dz == 0 && dy == 3 {
+                    continue
+                }
+                chunk.set(tx + dx, base_y + dy, tz + dz, BLOCK_OAK_LEAVES)
+            }
+        }
+    }
+    // Upper canopy layer: 3x3 at y = base_y + 5.
+    for dz in -1i64..2i64 {
+        for dx in -1i64..2i64 {
+            chunk.set(tx + dx, base_y + 5, tz + dz, BLOCK_OAK_LEAVES)
+        }
+    }
+    // Crown cross at y = base_y + 6.
+    chunk.set(tx, base_y + 6, tz, BLOCK_OAK_LEAVES)
+    chunk.set(tx - 1, base_y + 6, tz, BLOCK_OAK_LEAVES)
+    chunk.set(tx + 1, base_y + 6, tz, BLOCK_OAK_LEAVES)
+    chunk.set(tx, base_y + 6, tz - 1, BLOCK_OAK_LEAVES)
+    chunk.set(tx, base_y + 6, tz + 1, BLOCK_OAK_LEAVES)
+
+    // Small cobblestone + oak planks watch-pavilion on the back-right terrace (x=10..13, z=2..5).
+    for z in 2i64..6i64 {
+        for x in 10i64..14i64 {
+            let floor_y: i64 = 5
+            chunk.set(x, floor_y, z, BLOCK_COBBLESTONE)
+            if x >= 11 && x <= 12 && z >= 3 && z <= 4 {
+                chunk.set(x, floor_y, z, BLOCK_OAK_PLANKS)
+            }
+        }
+    }
+    // Four corner oak log pillars (3 blocks tall) + oak plank roof beam + warm lantern centerpiece.
+    for dy in 1i64..4i64 {
+        chunk.set(10, 5 + dy, 2, BLOCK_OAK_LOG)
+        chunk.set(13, 5 + dy, 2, BLOCK_OAK_LOG)
+        chunk.set(10, 5 + dy, 5, BLOCK_OAK_LOG)
+        chunk.set(13, 5 + dy, 5, BLOCK_OAK_LOG)
+    }
+    for z in 2i64..6i64 {
+        for x in 10i64..14i64 {
+            let is_edge = x == 10 || x == 13 || z == 2 || z == 5
+            if is_edge {
+                chunk.set(x, 9, z, BLOCK_OAK_PLANKS)
+            }
+        }
+    }
+    // Lantern suspended at center of pavilion roof and stone step in front.
+    chunk.set(11, 9, 3, BLOCK_OAK_PLANKS)
+    chunk.set(12, 9, 3, BLOCK_OAK_PLANKS)
+    chunk.set(11, 9, 4, BLOCK_OAK_PLANKS)
+    chunk.set(12, 9, 4, BLOCK_OAK_PLANKS)
+    chunk.set(11, 8, 4, BLOCK_LANTERN)
+    chunk.set(11, 5, 6, BLOCK_COBBLESTONE)
+    chunk.set(12, 5, 6, BLOCK_COBBLESTONE)
+
+    // Small cobblestone + gold ore boulder outcrop near front-left (x=2..4, z=11..13).
+    chunk.set(2, 5, 11, BLOCK_COBBLESTONE)
+    chunk.set(3, 5, 11, BLOCK_STONE)
+    chunk.set(2, 5, 12, BLOCK_STONE)
+    chunk.set(3, 5, 12, BLOCK_GOLD_ORE)
+    chunk.set(2, 6, 11, BLOCK_COBBLESTONE)
+    chunk.set(3, 6, 11, BLOCK_LANTERN)
+
+    chunk
+}
