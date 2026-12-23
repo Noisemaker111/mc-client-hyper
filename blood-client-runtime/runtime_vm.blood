@@ -411,6 +411,9 @@ priv fn ClientVm.alloc_new_object(mut vm: ClientVm, class_name: str) -> u32 need
         vm.heap.kinds.push(.ThreadLocalObj { idx })
         return vm.heap.kinds.len().to_u32()
     }
+    if class_name == "java/nio/DirectByteBuffer" || class_name == "java/nio/ByteBuffer" || class_name == "java/nio/HeapByteBuffer" {
+        return vm.heap.alloc_byte_buffer(0u64, 0i32, true)
+    }
     if class_name == "java/io/ByteArrayInputStream" || class_name == "java/io/InputStreamReader" || class_name == "java/io/BufferedReader" {
         return vm.heap.alloc_byte_stream([])
     }
@@ -1121,6 +1124,77 @@ priv fn ClientVm.invoke_member(
                 if vm.classes.view_of()[tcid.to_u64()].instance_field_map.lookup(fname) is .Some(slot) {
                     vm.boundary.trace.record_handled("$owner.$name$desc")
                     return .Some(jval_long(slot.to_i64() + 1i64))
+                }
+            }
+        }
+    }
+
+    if (owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe")
+        && name == "allocateInstance" && args.len() >= 2u64
+    {
+        let target_cls = match args[1u64] {
+            .Ref { id } if id > 0u32 => match vm.heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .ClassObj { idx } => vm.heap.class_names.view_of()[idx.to_u64()].clone()
+                _ => ""
+            }
+            _ => ""
+        }
+        if !target_cls.is_empty() {
+            vm.boundary.trace.record_handled("$owner.$name$desc")
+            let obj_id = vm.alloc_new_object(target_cls)?
+            return .Some(.Ref { id: obj_id })
+        }
+    }
+
+    // 0b. ThreadLocal subclass (e.g. ThreadLocal$SuppliedThreadLocal) backed by VM heap map + initialValue() callback.
+    if (owner == "java/lang/ThreadLocal" || owner == "java/lang/InheritableThreadLocal") && !is_static && !args.is_empty() {
+        if args[0u64] is .Ref { id: rid } && rid > 0u32 {
+            if vm.heap.kinds.view_of()[rid.to_u64() - 1u64] is .Instance { idx } {
+                let recv_cls = vm.heap.instances.view_of()[idx.to_u64()].class_name.clone()
+                if name == "get" {
+                    if vm.heap.tls_values.lookup(rid) is .Some(cached) {
+                        return .Some(cached)
+                    }
+                    let init_val = vm.invoke_member(false, false, recv_cls, "initialValue", "()Ljava/lang/Object;", [args[0u64]], caller)? ?? jval_null()
+                    vm.heap.tls_values.insert(rid, init_val)
+                    return .Some(init_val)
+                }
+                if name == "set" && args.len() >= 2u64 {
+                    vm.heap.tls_values.insert(rid, args[1u64])
+                    return .None
+                }
+                if name == "remove" {
+                    let _rem = vm.heap.tls_values.remove(rid)
+                    return .None
+                }
+            }
+        }
+    }
+
+    // 0c. java/lang/reflect/Constructor.newInstance for real loaded classes (0-arg ctor).
+    if owner == "java/lang/reflect/Constructor" && name == "newInstance" && args.len() >= 2u64 {
+        let ctor_owner = match args[0u64] {
+            .Ref { id } if id > 0u32 => match vm.heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .ReflectCtorObj { idx } => vm.heap.reflect_ctors.view_of()[idx.to_u64()].owner.clone()
+                _ => ""
+            }
+            _ => ""
+        }
+        let arg_count: u64 = match args[1u64] {
+            .Ref { id } if id > 0u32 => match vm.heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .RefArray { idx } => vm.heap.ref_arrays.view_of()[idx.to_u64()].items.len()
+                _ => 0u64
+            }
+            _ => 0u64
+        }
+        if arg_count == 0u64 && !ctor_owner.is_empty() && ctor_owner != "java/io/File" && ctor_owner != "java/lang/String" {
+            if vm.ensure_class_loaded(ctor_owner)? is .Some(ccid) {
+                let has_noarg = vm.classes.view_of()[ccid.to_u64()].method_map.lookup("<init>()V") is .Some(_)
+                if has_noarg {
+                    vm.boundary.trace.record_handled("$owner.$name$desc")
+                    let obj_id = vm.alloc_new_object(ctor_owner)?
+                    let _r = vm.invoke_member(false, true, ctor_owner, "<init>", "()V", [.Ref { id: obj_id }], caller)?
+                    return .Some(.Ref { id: obj_id })
                 }
             }
         }
@@ -2095,11 +2169,8 @@ pub fn ClientVm.exec_method(
                 } else if f_owner == "java/lang/String" && f_name == "CASE_INSENSITIVE_ORDER" {
                     stack.push(.Ref { id: vm.heap.alloc_opaque(OPAQUE_CASE_INSENSITIVE_COMP) })
                 } else if f_owner == "java/lang/Boolean" && (f_name == "TRUE" || f_name == "FALSE") {
-                    vm.heap.kinds.push(.BoxedBool { value: f_name == "TRUE" })
-                    stack.push(.Ref { id: vm.heap.kinds.len().to_u32() })
-                } else if f_owner == "java/lang/Boolean" && (f_name == "TRUE" || f_name == "FALSE") {
-                stack.push(.Ref { id: vm.heap.intern_boxed_bool(f_name == "TRUE") })
-            } else if f_owner == "java/lang/Byte" && f_name == "TYPE" {
+                    stack.push(.Ref { id: vm.heap.intern_boxed_bool(f_name == "TRUE") })
+                } else if f_owner == "java/lang/Byte" && f_name == "TYPE" {
                     stack.push(.Ref { id: vm.heap.intern_class_obj("B") })
                 } else if f_owner == "java/lang/Short" && f_name == "TYPE" {
                     stack.push(.Ref { id: vm.heap.intern_class_obj("S") })
@@ -2171,7 +2242,19 @@ pub fn ClientVm.exec_method(
                     .BoxedByte { value } if f_name == "value" => stack.push(jval_int(value.to_i32()))
                     .BoxedShort { value } if f_name == "value" => stack.push(jval_int(value.to_i32()))
                     .BoxedChar { value } if f_name == "value" => stack.push(jval_int(value.to_i32()))
-                    _ => fail .FieldNotFound { class_name: move f_owner, name: move f_name }
+                    .ByteBufferObj { idx } if f_name == "limit" => stack.push(jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].lim))
+                    .ByteBufferObj { idx } if f_name == "position" => stack.push(jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].pos))
+                    .ByteBufferObj { idx } if f_name == "capacity" => stack.push(jval_int(vm.heap.byte_buffers.view_of()[idx.to_u64()].cap))
+                    .ByteBufferObj { .. } if f_name == "mark" => stack.push(jval_int(-1i32))
+                    .ByteBufferObj { idx } if f_name == "address" => stack.push(jval_long(vm.heap.byte_buffers.view_of()[idx.to_u64()].native_addr.to_i64()))
+                    _ => {
+                        if vm.error_call_stack.is_empty() {
+                            for f in vm.call_stack.view_of() {
+                                vm.error_call_stack.push(f.clone())
+                            }
+                        }
+                        fail .FieldNotFound { class_name: move f_owner, name: move f_name }
+                    }
                 }
             } else {
                 let val = stack.pop() catch { NotFound => fail .StackUnderflow { pc } }
@@ -2185,7 +2268,27 @@ pub fn ClientVm.exec_method(
                         fail .FieldNotFound { class_name: vm.heap.instances.view_of()[idx.to_u64()].class_name.clone(), name: move f_name }
                     }
                     vm.heap.instances[idx.to_u64()].fields[slot.to_u64()] = val
+                } else if vm.heap.kinds.view_of()[obj.to_u64() - 1u64] is .ByteBufferObj { idx } {
+                    if f_name == "limit" {
+                        vm.heap.byte_buffers[idx.to_u64()].lim = match val { .Int { v } => v, _ => 0i32 }
+                    } else if f_name == "position" {
+                        vm.heap.byte_buffers[idx.to_u64()].pos = match val { .Int { v } => v, _ => 0i32 }
+                    } else if f_name == "capacity" {
+                        vm.heap.byte_buffers[idx.to_u64()].cap = match val { .Int { v } => v, _ => 0i32 }
+                    } else if f_name == "address" {
+                        vm.heap.byte_buffers[idx.to_u64()].native_addr = match val { .Long { v } => v.to_u64(), _ => 0u64 }
+                    } else if f_name != "mark" {
+                        if vm.error_call_stack.is_empty() {
+                            for f in vm.call_stack.view_of() { vm.error_call_stack.push(f.clone()) }
+                        }
+                        fail .FieldNotFound { class_name: move f_owner, name: move f_name }
+                    }
                 } else {
+                    if vm.error_call_stack.is_empty() {
+                        for f in vm.call_stack.view_of() {
+                            vm.error_call_stack.push(f.clone())
+                        }
+                    }
                     fail .FieldNotFound { class_name: move f_owner, name: move f_name }
                 }
             }
@@ -2342,7 +2445,57 @@ pub fn ClientVm.exec_method(
                 } else { "java/lang/NullPointerException" }
                 if vm.caught_exceptions.len() < 32u64 {
                     let cst = std.text.join(vm.call_stack, " -> ")
-                    vm.caught_exceptions.push("THROW $ecls($msg) at $loc_label pc=$pc | stack=$cst")
+                    let llim = if locals.len() < 5u64 { locals.len() } else { 5u64 }
+                    let lparts: Vec<str> = []
+                    for li in 0u64..llim {
+                        let lv = heap_val_to_str(vm.heap, locals.view_of()[li])
+                        lparts.push("l$li=$lv")
+                    }
+                    let ls = std.text.join(lparts, ",")
+                    let fsummary: str = if !locals.is_empty() {
+                        match locals.view_of()[0u64] {
+                            .Ref { id: r0 } if r0 > 0u32 => match vm.heap.kinds.view_of()[r0.to_u64() - 1u64] {
+                                .Instance { idx: ii } => {
+                                    let fcnt = vm.heap.instances.view_of()[ii.to_u64()].fields.len()
+                                    let flim = if fcnt < 8u64 { fcnt } else { 8u64 }
+                                    let fps: Vec<str> = []
+                                    for fi in 0u64..flim {
+                                        let fval = vm.heap.instances.view_of()[ii.to_u64()].fields.view_of()[fi]
+                                        let fv = heap_val_to_str(vm.heap, fval)
+                                        let extra: str = match fval {
+                                            .Ref { id: fr } if fr > 0u32 => match vm.heap.kinds.view_of()[fr.to_u64() - 1u64] {
+                                                .Instance { idx: si } => {
+                                                    let sfs = vm.heap.instances.view_of()[si.to_u64()].fields.view_of()
+                                                    let sn = if sfs.len() < 4u64 { sfs.len() } else { 4u64 }
+                                                    let sps: Vec<str> = []
+                                                    for sfi in 0u64..sn {
+                                                        let sfv = sfs[sfi]
+                                                        let sstr = match sfv {
+                                                            .Ref { id: sr } if sr > 0u32 => match vm.heap.kinds.view_of()[sr.to_u64() - 1u64] {
+                                                                .HashMapObj { idx: hi } => "map(n=${vm.heap.hash_maps.view_of()[hi.to_u64()].len()})"
+                                                                .RefArray { idx: ri } => "arr(n=${vm.heap.ref_arrays.view_of()[ri.to_u64()].items.len()})"
+                                                                _ => heap_val_to_str(vm.heap, sfv)
+                                                            }
+                                                            _ => heap_val_to_str(vm.heap, sfv)
+                                                        }
+                                                        sps.push(move sstr)
+                                                    }
+                                                    "{${std.text.join(sps, ",")}}"
+                                                }
+                                                _ => ""
+                                            }
+                                            _ => ""
+                                        }
+                                        fps.push("f$fi=$fv$extra")
+                                    }
+                                    " | l0_fields=[${std.text.join(fps, ",")}]"
+                                }
+                                _ => ""
+                            }
+                            _ => ""
+                        }
+                    } else { "" }
+                    vm.caught_exceptions.push("THROW $ecls($msg) at $loc_label pc=$pc | $ls$fsummary | stack=$cst")
                 }
                 fail .UncaughtException { ref_id: ex_ref, class_name: move ecls, message: move msg, pc }
             }

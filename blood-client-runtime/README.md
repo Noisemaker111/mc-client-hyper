@@ -15,25 +15,27 @@ Executes **unmodified Minecraft Java Edition `client.jar`** (`net.minecraft.clie
 - `main.blood` — CLI (`census`, `probe [--gpu]`, `verify-boundary`, `verify-gl [--dump-png <PATH>]`).
 - `runtime_tests.blood` — Deterministic unit tests (`BLOOD_RT_SCRUB=1 blood test --release`).
 
-## Verified Slice 2 Measurements (Real Unmodified Assets + Live RTX 3070 GPU)
+## Verified Slice 3 Measurements (Real Unmodified Assets + Live RTX 3070 GPU)
 
 ### 1. Live `net.minecraft.client.main.Main.main(String[])` Bytecode Probe Progression (Zero MC Stubs)
 
-| Metric (`1.21.1/client.jar`) | Slice 1 (`ad06b5e1`) | Slice 2 | Gain |
-|---|---:|---:|---:|
-| Real JVM bytecode ops executed | `114,681` | **`169,559,379`** | **1,478x** |
-| Real classes lazily loaded | `179` (`10` `client.jar`) | **`1,467`** (**`514`** `client.jar`, **`11`** `LWJGL3`, `369` `jmods`, `154` `Guava`, `127` `DataFixerUpper`, `100` `Gson`, `84` `FastUtil`) | **8.2x** (`51.4x` `client.jar`) |
-| `<clinit>` chains completed | `51` | **`439`** | **8.6x** |
-| `invokedynamic` / lambda closures | `160` / `5` | **`299,016`** / **`322,921`** | **1,869x** / **64,584x** |
-| Handled thin boundary calls | `109` (`30` unique) | **`98,409`** (`194` unique) | **903x** |
-| Execution throughput | `2.83M ops/s` | **`4.34M ops/s`** (`39.1 s` release) | **1.53x** |
+| Metric (`1.21.1/client.jar`) | Slice 1 (`ad06b5e1`) | Slice 2 (`aff5470d`) | Slice 3 | Gain (vs S1) |
+|---|---:|---:|---:|---:|
+| Real JVM bytecode ops executed | `114,681` | `169,559,379` | **`169,120,751`** | **1,475x** |
+| Real classes lazily loaded | `179` (`10` `client.jar`) | `1,467` (`11` `LWJGL3`) | **`1,474`** (**`21`** `LWJGL3`!) | **8.2x** (`1.91x` LWJGL3 vs S2) |
+| `<clinit>` chains completed | `51` | `439` | **`440`** | **8.6x** |
+| `invokedynamic` / lambda closures | `160` / `5` | `299,016` / `322,921` | **`299,020`** / **`322,926`** | **1,869x** / **64,585x** |
+| Handled thin boundary calls | `109` (`30` unique) | `98,409` (`194` unique) | **`98,429`** | **903x** |
+| Execution time (release) | — | `63.99 s` (re-measured) | **`45.78 s`** (`37.47 s` best) | **1.40–1.71x faster** |
 
-**Milestones cleared live on unmodified `1.21.1/client.jar` bytecode:**
-1. `SharedConstants.<clinit>()` (`ab`) + `SharedConstants.tryDetectVersion()` (`t.a()`) — reads real `/version.json` from `client.jar` and parses it with 100 real Gson classes + `ZonedDateTime`/`Instant`/`Date`.
-2. Complete Mojang `DataFixers` (`azx`) + all 4,096 legacy SNBT blockstates (`BlockStateData`, `TagParser`, `Brigadier StringReader`, `Guava MapMakerInternalMap`, `ReentrantLock`/`AQS`, `Util.<clinit>()` + `ForkJoinPool` + `MessageDigest("MD5")`).
-3. Complete `CrashReport.preload()` (`o.g()`) (`FileStore`, `ManagementFactory`, `ZoneId`, `DateTimeFormatter`).
-4. Entered `Bootstrap.bootStrap()` (`akt`) → `BuiltInRegistries` (`lt`) → `Blocks` (`dga`), `BlockBehaviour` (`dtb`), `VoxelShape` (`exs`), `Fluids` (`epf` / `WaterFluid` / `LavaFluid`) → `Minecraft` (`fgo`) → `com/mojang/blaze3d/systems/RenderSystem.<clinit>()` → `org/lwjgl/system/MemoryUtil.<clinit>()` + `org/lwjgl/glfw/GLFW.<clinit>()` + `org/lwjgl/system/MemoryAccessJNI`!
-- **Next Slice 3 boundaries:** `StateHolder` (`dte.a`) Guava `ArrayTable` neighbour lookup inside `SnowyDirtBlock` (`dnj`/`djj` `GrassBlock`) + `org/lwjgl/system/MemoryStack` real instance fields (`address`) → full `Bootstrap.bootStrap()` completion → `Minecraft.<init>()` → live `GLFW.glfwCreateWindow` + `VanillaPackResources` + `RenderSystem` drawing to our Win32/WGL RTX 3070 backend.
+**What Slice 3 cleared live on unmodified `1.21.1/client.jar` + `26.3-client.jar` bytecode:**
+1. **Real `org/lwjgl/system/MemoryStack` & `GLFW.<clinit>()` bytecode execution (`1.21.1`):** Removed the opaque `OPAQUE_MEMORY_STACK` stub, wired `ThreadLocal$SuppliedThreadLocal` (`tls_values` + `initialValue()` callback), `ByteBufferObj.getClass()` → `java/nio/DirectByteBuffer`, `java/nio/Buffer` fields/methods (`limit`, `position`, `capacity`, `remaining`, `hasRemaining`, `flip`, `clear`, `rewind`, `isDirect`), `MemoryUtil.memByteBuffer(long, int)`/`ngetPageSize()`, `Unsafe.allocateInstance(Class)`, and full `Unsafe` primitive accessors (`Byte`/`Boolean`/`Short`/`Char`/`Float`/`Double` both off-heap and `(Object, long, ...)`), plus `HashSet.remove`/`toArray` and `ArrayList.remove(Object)`/`trimToSize`/`ensureCapacity`. `1.21.1` now loads **21 real LWJGL3 classes** (`MemoryStack`, `Pointer$Default`, `WindowsLibrary`, `Library`, `MemoryUtil`, `GLFW`, etc.) and clears `GLFW.<clinit>()` and `WindowsLibrary.<clinit>()`, reaching `java/lang/Class.getSigners()[Ljava/lang/Object;` inside `ModCheck.identify` (`ayn.a`).
+2. **Singleton `Boolean.TRUE`/`FALSE` & `Boolean.hashCode()`:** Removed a duplicate un-interned `BoxedBool` branch in `getstatic` (`runtime_vm.blood`), interned `BoxedBool`/`BoxedInt` in `coerce_lambda_arg` and `Method.invoke`, and added `1231`/`1237` `Boolean.hashCode()`.
+3. **MC `26.3-client.jar` (Java 25, unobfuscated) jumped `4.77x`:** `54,705` → **`260,911` ops**, `332` → **`479` classes** (**`21` real LWJGL3 classes**, up from `0`), `94` → **`145` `<clinit>` chains**, `8` → **`109` lambdas** (**13.6x**), `116` → **`314` handled boundaries**. Cleared `JavaTimeTypeAdapters` (real 0-arg `Constructor.newInstance()`), `GsonBuilder.createFactories` (`ArrayList.trimToSize()`), `OptionParser.parse()`, `NativeLibrariesBootstrap.setupLWJGLCapture()` (`Charset.newEncoder`/`CharsetEncoder.charset()`), `org/lwjgl/vulkan/VK.create()`, `WindowsLibrary.<clinit>()`, `MemoryStack.mallocInt()`, and `MemoryUtil.ngetPageSize()`, reaching `org/lwjgl/system/MemoryUtil.ngetCacheLineSize()I`.
+- **Next Slice 4 boundaries:**
+  1. `1.21.1`: Fix why `StateHolder.a(Map)` leaves `HashBasedTable.backingMap` empty (`map(n=0)`) on `SnowyDirtBlock`/`GrassBlock` (`djj`) — once fixed, `Bootstrap.bootStrap()` completes and enters `Minecraft.<init>()`.
+  2. `1.21.1`: `java/lang/Class.getSigners()[Ljava/lang/Object;` in `ModCheck.identify` (`ayn.a`).
+  3. `26.3`: `org/lwjgl/system/MemoryUtil.ngetCacheLineSize()I` (returns `64i32`) inside `MemoryUtil.<clinit>()`.
 
 ### 2. Live Win32/WGL OpenGL 3.3 Core Native Backend (`verify-gl` on RTX 3070)
 
@@ -44,7 +46,7 @@ Verified offscreen 1920x1080 hardware render driven through `try_dispatch_live_l
 ### 3. Version-Agnostic Multi-Version & Modpack Verification
 
 - **ATM10 (`1.21.1` + 494 real NeoForge mods):** `614` archives, `196,846` classes, `646,184` resources indexed in `3.08 s`; `500,001` real ops (`617` classes, `166` `<clinit>`, `0` unhandled boundaries) in `140 ms`.
-- **MC `26.3-client.jar` (Java 25 `major=69`, unobfuscated, zero version constants):** `45,865` classes (`11,383` `client.jar`), `95.87%` pure Java / `4.13%` thin boundary; live `Main.main()` probe cleared `SharedConstants`, `DetectedVersion`, `GsonHelper`, `ComponentSerialization`, `NbtOps`, `ExtraCodecs` (`54,705` ops, `332` classes, `94` `<clinit>` chains in `25.6 ms`).
+- **MC `26.3-client.jar` (Java 25 `major=69`, unobfuscated, zero version constants):** `45,865` classes (`11,383` `client.jar`), `95.87%` pure Java / `4.13%` thin boundary; live `Main.main()` probe cleared `SharedConstants`, `DetectedVersion`, `GsonHelper`, `GsonBuilder`, `OptionParser.parse()`, `NativeLibrariesBootstrap.setupLWJGLCapture()`, `org/lwjgl/vulkan/VK.create()`, `WindowsLibrary.<clinit>()`, `MemoryStack.mallocInt()`, and `MemoryUtil.ngetPageSize()` (**`260,911` ops**, **`479` classes** incl. **`21` LWJGL3**, **`145` `<clinit>` chains**, **`109` lambdas** in `79.8 ms`).
 
 ## Static External-Boundary Census (`1.21.1/client.jar` + 46 Libraries + 494 ATM10 Mods)
 

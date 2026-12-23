@@ -136,18 +136,6 @@ test "parse_method_param_descs and return_desc handle complex JVM signatures" {
     assert(parse_method_return_desc("(I)Ljava/util/Optional;") == "Ljava/util/Optional;")
 }
 
-test "MemoryStack push/malloc/pop frees scoped allocations cleanly" {
-    let mem = NativeMemHeap.new()
-    mem.stack_push()
-    let a = mem.stack_alloc(32u64)
-    let b = mem.stack_alloc(48u64)
-    assert(a > 0u64 && b > a)
-    assert(mem.active_bytes == 80u64)
-    mem.stack_pop()
-    assert(mem.active_bytes == 0u64)
-    assert(mem.free_count == 2u64)
-}
-
 test "JDK boundary handles radix parsing, String char[] ctor, and Enum ordinals" {
     let h = JvmHeap.new()
     let nb = NativeBoundary.new()
@@ -186,6 +174,34 @@ test "RFC 1321 MD5, JLS 5.1.7 singleton boxing, and RFC 2083 PNG encoder" {
     let i1 = h.intern_boxed_int(42i32)
     let i2 = h.intern_boxed_int(42i32)
     assert(i1 == i2)
+
+    // Verify Slice 3 boundaries: Boolean.hashCode, Unsafe putShort/getShort off-heap, ByteBuffer.remaining/getClass, HashSet.remove, ArrayList.remove(Object)
+    let nb = NativeBoundary.new()
+    let cp = ClasspathIndex.new()
+    let scratch = JarDecodeScratch.new()
+    let bh_t = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Boolean", "hashCode", "()I", [.Ref { id: t1 }])
+    let bh_f = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Boolean", "hashCode", "()I", [.Ref { id: f1 }])
+    assert(match bh_t { .Some(.Some(.Int { v })) => v == 1231i32, _ => false })
+    assert(match bh_f { .Some(.Some(.Int { v })) => v == 1237i32, _ => false })
+
+    let p_sh = nb.mem.alloc(8u64, true)
+    let u_ref = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_UNSAFE) }
+    let _ps = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "jdk/internal/misc/Unsafe", "putShort", "(Ljava/lang/Object;JS)V", [u_ref, jval_null(), jval_long(p_sh.to_i64()), jval_int(0x1234i32)])
+    let gs = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "jdk/internal/misc/Unsafe", "getShort", "(Ljava/lang/Object;J)S", [u_ref, jval_null(), jval_long(p_sh.to_i64())])
+    assert(match gs { .Some(.Some(.Int { v })) => v == 0x1234i32, _ => false })
+    let _fps = nb.mem.free(p_sh)
+
+    let bb = h.alloc_byte_buffer(0u64, 64i32, true)
+    let rem = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/nio/Buffer", "remaining", "()I", [.Ref { id: bb }])
+    assert(match rem { .Some(.Some(.Int { v })) => v == 64i32, _ => false })
+
+    let hs = h.alloc_hash_set()
+    let s_item = JvmVal.Ref { id: h.alloc_string("glfw") }
+    let _add = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/HashSet", "add", "(Ljava/lang/Object;)Z", [.Ref { id: hs }, s_item])
+    let r_rm = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/HashSet", "remove", "(Ljava/lang/Object;)Z", [.Ref { id: hs }, s_item])
+    let r_sz = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/HashSet", "size", "()I", [.Ref { id: hs }])
+    assert(match r_rm { .Some(.Some(.Int { v })) => v == 1i32, _ => false })
+    assert(match r_sz { .Some(.Some(.Int { v })) => v == 0i32, _ => false })
 
     // Verify pure-Blood RFC 2083 PNG encoder produces valid signature + IHDR + IEND
     let rgba: [u8; 16] = [
