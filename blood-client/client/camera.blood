@@ -58,12 +58,12 @@ pub fn Camera.from_angles(
         position,
         yaw_rad,
         pitch_rad: clamp_pitch(pitch_rad),
-        fov_y_rad: 0.72,
+        fov_y_rad: 1.2217305f32, // Exact Vanilla Minecraft default FOV = 70 degrees!
         aspect,
-        z_near: 0.2,
-        z_far: 384.0,
-        move_speed: 8.5,
-        mouse_sensitivity: 0.0025,
+        z_near: 0.1f32,
+        z_far: 512.0f32,
+        move_speed: 8.5f32,
+        mouse_sensitivity: 0.0025f32,
     }
 }
 
@@ -246,44 +246,83 @@ pub fn Frustum.intersects_aabb(
     true
 }
 
-/// Packs column-major `Mat4` (64B) + camera world pos (16B) + sun dir (16B) = 96 bytes for WGSL uniforms.
-pub fn pack_frame_uniforms(cam: Camera, sun_dir: math.Vec3) -> Vec<u8> {
+/// Packs 160-byte WGSL uniform block:
+///   - `vp: mat4x4<f32>` (64 B)
+///   - `cam_pos: vec4<f32>` (`x, y, z, fog_end_blocks`)
+///   - `sun_dir: vec4<f32>` (`nx, ny, nz, fog_start_blocks`)
+///   - `cam_fwd: vec4<f32>` (`fx, fy, fz, tan_half_fov`)
+///   - `cam_right: vec4<f32>` (`rx, ry, rz, aspect`)
+///   - `cam_up: vec4<f32>` (`ux, uy, uz, 0.0`)
+///   - `atlas_info: vec4<f32>` (`64.0, 64.0, 1/64, 1/64`)
+pub fn pack_frame_uniforms_fog(cam: Camera, sun_dir: math.Vec3, fog_start: f32, fog_end: f32) -> Vec<u8> {
     let vp = cam.view_proj_matrix()
-    let b = std.bytes.Bytes.with_capacity(96u64)
+    let fwd = cam.forward()
+    let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(fwd).normalize_or_zero()
+    let tan_half_fov = std.f32.tan(cam.fov_y_rad * 0.5f32)
+    let sun = sun_dir.normalize_or_zero()
 
-    // Column 0
+    let b = std.bytes.Bytes.with_capacity(160u64)
+
+    // Column 0..3 of VP matrix (64 B)
     b.push_u32_le(vp.x_axis.x.to_bits())
     b.push_u32_le(vp.x_axis.y.to_bits())
     b.push_u32_le(vp.x_axis.z.to_bits())
     b.push_u32_le(vp.x_axis.w.to_bits())
-    // Column 1
     b.push_u32_le(vp.y_axis.x.to_bits())
     b.push_u32_le(vp.y_axis.y.to_bits())
     b.push_u32_le(vp.y_axis.z.to_bits())
     b.push_u32_le(vp.y_axis.w.to_bits())
-    // Column 2
     b.push_u32_le(vp.z_axis.x.to_bits())
     b.push_u32_le(vp.z_axis.y.to_bits())
     b.push_u32_le(vp.z_axis.z.to_bits())
     b.push_u32_le(vp.z_axis.w.to_bits())
-    // Column 3
     b.push_u32_le(vp.w_axis.x.to_bits())
     b.push_u32_le(vp.w_axis.y.to_bits())
     b.push_u32_le(vp.w_axis.z.to_bits())
     b.push_u32_le(vp.w_axis.w.to_bits())
 
-    // Camera position + fog distance
+    // cam_pos + fog_end (16 B)
     b.push_u32_le(cam.position.x.to_bits())
     b.push_u32_le(cam.position.y.to_bits())
     b.push_u32_le(cam.position.z.to_bits())
-    b.push_u32_le(cam.z_far.to_bits())
+    b.push_u32_le(fog_end.to_bits())
 
-    // Normalized sun direction + ambient floor
-    let sun = sun_dir.normalize_or_zero()
+    // sun_dir + fog_start (16 B)
     b.push_u32_le(sun.x.to_bits())
     b.push_u32_le(sun.y.to_bits())
     b.push_u32_le(sun.z.to_bits())
-    b.push_u32_le((0.18f32).to_bits())
+    b.push_u32_le(fog_start.to_bits())
+
+    // cam_fwd + tan_half_fov (16 B)
+    b.push_u32_le(fwd.x.to_bits())
+    b.push_u32_le(fwd.y.to_bits())
+    b.push_u32_le(fwd.z.to_bits())
+    b.push_u32_le(tan_half_fov.to_bits())
+
+    // cam_right + aspect (16 B)
+    b.push_u32_le(right.x.to_bits())
+    b.push_u32_le(right.y.to_bits())
+    b.push_u32_le(right.z.to_bits())
+    b.push_u32_le(cam.aspect.to_bits())
+
+    // cam_up + pad (16 B)
+    b.push_u32_le(up.x.to_bits())
+    b.push_u32_le(up.y.to_bits())
+    b.push_u32_le(up.z.to_bits())
+    b.push_u32_le((0.0f32).to_bits())
+
+    // atlas_info: tile grid = 64 x 64 across the 1024 x 1024 RGBA8 texture (16 B)
+    let tile_cols = (ATLAS_WIDTH / ATLAS_TILE_PX).to_f32()
+    let tile_rows = (ATLAS_HEIGHT / ATLAS_TILE_PX).to_f32()
+    b.push_u32_le(tile_cols.to_bits())
+    b.push_u32_le(tile_rows.to_bits())
+    b.push_u32_le((1.0f32 / tile_cols).to_bits())
+    b.push_u32_le((1.0f32 / tile_rows).to_bits())
 
     std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn pack_frame_uniforms(cam: Camera, sun_dir: math.Vec3) -> Vec<u8> {
+    pack_frame_uniforms_fog(cam, sun_dir, 52.0f32, 84.0f32)
 }

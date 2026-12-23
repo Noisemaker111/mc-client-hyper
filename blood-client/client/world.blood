@@ -1,10 +1,13 @@
 /// Multi-chunk streaming world manager, live block mutation dirty tracking,
-/// parallel per-chunk `PoolTasks` meshing into per-chunk GPU buffer slots,
-/// and 3D articulated voxel avatar builder for remote multiplayer entities.
+/// real SkyLight/BlockLight propagation, parallel 3-pass `PoolTasks` meshing into
+/// per-chunk GPU buffer slots (Opaque, Cutout, Translucent), zero-alloc frustum culling,
+/// and 3D articulated Steve voxel avatar builder.
 namespace voxel_client
 
-pub const AVATAR_GPU_SLOT: u32 = 2040u32
-pub const MAX_CHUNK_GPU_SLOTS: u32 = 2039u32
+pub const MAX_CHUNK_GPU_SLOTS: u32 = 4_080u32
+pub const AVATAR_GPU_SLOT: u32 = 4_084u32
+pub const SELECTION_GPU_SLOT: u32 = 4_085u32
+pub const CLOUDS_GPU_SLOT: u32 = 4_086u32
 pub const ENTITY_TYPE_PLAYER: i32 = 128
 
 /// 2D chunk column coordinate `(chunk_x, chunk_z)`.
@@ -14,26 +17,41 @@ pub struct ChunkColKey {
     pub cz: i32
 }
 
-/// Cached GPU mesh metrics for one uploaded chunk column.
+/// GPU slot triple allocated to one loaded chunk column (Opaque, Cutout, Translucent).
+@derive(Copy, Eq)
+pub struct ChunkGpuSlots {
+    pub opaque_slot: u32
+    pub cutout_slot: u32
+    pub translucent_slot: u32
+}
+
+/// Cached GPU mesh metrics for one uploaded chunk column across all 3 render passes.
 @derive(Copy, Eq)
 pub struct ChunkRenderStats {
     pub raw_exposed_faces: u64
     pub greedy_quads: u64
     pub vertices: u64
     pub indices: u64
+    pub opaque_tris: u64
+    pub cutout_tris: u64
+    pub translucent_tris: u64
 }
 
-/// World-space AABB and GPU slot for one uploaded chunk column (flat array for zero-alloc frustum culling).
+/// World-space AABB and 3-pass GPU slots for one uploaded chunk column (flat array for zero-alloc frustum culling).
 @derive(Copy, Eq)
 pub struct ChunkSlotBounds {
-    pub slot: u32
+    pub opaque_slot: u32
+    pub cutout_slot: u32
+    pub translucent_slot: u32
     pub min_x: f32
     pub min_y: f32
     pub min_z: f32
     pub max_x: f32
     pub max_y: f32
     pub max_z: f32
-    pub has_geometry: bool
+    pub has_opaque: bool
+    pub has_cutout: bool
+    pub has_translucent: bool
 }
 
 /// Tracked remote entity (player or mob) synchronized via MC 1.21.1 Play packets.
@@ -59,13 +77,14 @@ pub fn floor_mod_16(v: i32) -> i64 {
     (v - floor_div_16(v) * 16).to_i64()
 }
 
-/// Multi-chunk streaming world state with per-chunk dirty meshing and GPU slot caching.
+/// Multi-chunk streaming world state with 3-pass GPU slot caching and real lighting.
 pub struct VoxelWorld {
     pub sections: Map<SectionKey, Chunk>
     pub column_ys: Map<ChunkColKey, Vec<i32>>
     pub loaded_chunks: Set<ChunkColKey>
     pub dirty_chunks: Set<ChunkColKey>
-    pub chunk_gpu_slots: Map<ChunkColKey, u32>
+    pub light_dirty_chunks: Set<ChunkColKey>
+    pub chunk_gpu_slots: Map<ChunkColKey, ChunkGpuSlots>
     pub chunk_stats: Map<ChunkColKey, ChunkRenderStats>
     pub slot_bounds: Vec<ChunkSlotBounds>
     pub next_gpu_slot: u32
@@ -73,8 +92,12 @@ pub struct VoxelWorld {
     pub entities_dirty: bool
     pub avatar_quads: u64
     pub selection_active: bool
+    pub clouds_active: bool
+    pub clouds_tris: u64
     pub total_chunks_applied: u64
     pub total_sections_decoded: u64
+    pub total_wire_sky_sections: u64
+    pub total_wire_block_sections: u64
     pub total_block_updates: u64
     pub total_section_updates: u64
     pub total_remeshes: u64
@@ -86,6 +109,7 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         column_ys: Map.new(),
         loaded_chunks: Set.new(),
         dirty_chunks: Set.new(),
+        light_dirty_chunks: Set.new(),
         chunk_gpu_slots: Map.new(),
         chunk_stats: Map.new(),
         slot_bounds: Vec.with_capacity(256u64),
@@ -94,8 +118,12 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         entities_dirty: false,
         avatar_quads: 0u64,
         selection_active: false,
+        clouds_active: false,
+        clouds_tris: 0u64,
         total_chunks_applied: 0u64,
         total_sections_decoded: 0u64,
+        total_wire_sky_sections: 0u64,
+        total_wire_block_sections: 0u64,
         total_block_updates: 0u64,
         total_section_updates: 0u64,
         total_remeshes: 0u64,
@@ -116,7 +144,6 @@ pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk)
     let cz = dc.cz
     let col = ChunkColKey { cx, cz }
 
-    // Remove any previously loaded sections for this column before inserting fresh ones.
     if world.column_ys.lookup(col) is .Some(old_ys) {
         for i in 0u64..old_ys.len() {
             let _ = world.sections.remove(SectionKey { cx, sy: old_ys[i], cz })
@@ -136,6 +163,9 @@ pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk)
     world.column_ys.insert(col, move new_ys)
     let _ = world.loaded_chunks.insert(col)
     let _ = world.dirty_chunks.insert(col)
+    if !dc.has_varied_wire_light {
+        let _ = world.light_dirty_chunks.insert(col)
+    }
     mark_loaded_neighbor_dirty(mut world, cx - 1, cz)
     mark_loaded_neighbor_dirty(mut world, cx + 1, cz)
     mark_loaded_neighbor_dirty(mut world, cx, cz - 1)
@@ -143,16 +173,18 @@ pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk)
 
     world.total_chunks_applied += 1u64
     world.total_sections_decoded += dc.sections_decoded
+    world.total_wire_sky_sections += dc.sky_light_sections
+    world.total_wire_block_sections += dc.block_light_sections
 }
 
-/// Reads the mapped client block ID at signed world coordinates `(wx, wy, wz)`.
-pub fn VoxelWorld.get_block(world: VoxelWorld, wx: i32, wy: i32, wz: i32) -> u8 {
+/// Reads the Vanilla 1.21.1 global block state ID at signed world coordinates `(wx, wy, wz)`.
+pub fn VoxelWorld.get_block(world: VoxelWorld, wx: i32, wy: i32, wz: i32) -> u16 {
     let cx = floor_div_16(wx)
     let sy = floor_div_16(wy)
     let cz = floor_div_16(wz)
     let key = SectionKey { cx, sy, cz }
     let .Some(sec) = world.sections.get_view(key) else {
-        return BLOCK_AIR
+        return STATE_AIR
     }
     let lx = floor_mod_16(wx).to_u64()
     let ly = floor_mod_16(wy).to_u64()
@@ -171,7 +203,7 @@ priv fn vec_contains_i32(xs: [i32], target: i32) -> bool {
 
 /// Mutates a single world block at `(wx, wy, wz)` (from `BlockUpdate 0x09` or `SectionBlocksUpdate 0x49`)
 /// and immediately marks the owning chunk column (plus touched neighbor border columns) dirty.
-pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, block: u8) -> bool {
+pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, state_id: u16) -> bool {
     let cx = floor_div_16(wx)
     let sy = floor_div_16(wy)
     let cz = floor_div_16(wz)
@@ -184,7 +216,7 @@ pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, bl
     let sec = match world.sections.remove(skey) {
         .Some(existing) => existing,
         .None => {
-            if block == BLOCK_AIR {
+            if is_air_state(state_id) {
                 return false
             }
             Chunk.new_empty()
@@ -192,12 +224,12 @@ pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, bl
     }
 
     let prev = sec.get(lx, ly, lz)
-    if prev == block {
+    if prev == state_id {
         world.sections.insert(skey, move sec)
         return false
     }
 
-    sec.set(lx, ly, lz, block)
+    sec.set(lx, ly, lz, state_id)
     world.sections.insert(skey, move sec)
 
     let ys = match world.column_ys.remove(col) {
@@ -211,11 +243,220 @@ pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, bl
 
     let _ = world.loaded_chunks.insert(col)
     let _ = world.dirty_chunks.insert(col)
+    let _ = world.light_dirty_chunks.insert(col)
     if lx == 0 { mark_loaded_neighbor_dirty(mut world, cx - 1, cz) }
     if lx == 15 { mark_loaded_neighbor_dirty(mut world, cx + 1, cz) }
     if lz == 0 { mark_loaded_neighbor_dirty(mut world, cx, cz - 1) }
     if lz == 15 { mark_loaded_neighbor_dirty(mut world, cx, cz + 1) }
     true
+}
+
+/// Computes authentic Minecraft top-down skylight attenuation + 6-neighbor BFS skylight & blocklight
+/// propagation across all loaded sections of column `col`. Called when a server sends placeholder
+/// uniform light arrays or after local block edits so overhangs, caves, spruce canopies, water depth,
+/// and emissive torches/lava shade realistically!
+priv fn compute_column_lighting(mut world: VoxelWorld, col: ChunkColKey, reg: BakedRegistry) {
+    let .Some(ys) = world.column_ys.lookup(col) else { return }
+    if ys.len() == 0u64 { return }
+
+    let min_sy: i32 = ys[0u64]
+    let max_sy: i32 = ys[0u64]
+    for i in 1u64..ys.len() {
+        if ys[i] < min_sy { min_sy = ys[i] }
+        if ys[i] > max_sy { max_sy = ys[i] }
+    }
+    let span_secs = (max_sy - min_sy + 1).to_u64()
+    if span_secs == 0u64 || span_secs > 24u64 { return }
+    let height = (span_secs * 16u64).to_i64()
+    let total_cells = span_secs * CHUNK_VOLUME
+
+    let sky_grid: Vec<u8> = Vec.filled<u8>(total_cells, 0u8)
+    let blk_grid: Vec<u8> = Vec.filled<u8>(total_cells, 0u8)
+    let opac_grid: Vec<u8> = Vec.filled<u8>(total_cells, 0u8)
+
+    // 1. Copy block opacities & light emissions into a flat 16 x height x 16 column grid.
+    let blk_queue: Vec<u32> = Vec.with_capacity(256u64)
+    for si in 0u64..span_secs {
+        let sy = min_sy + si.to_i32()
+        let skey = SectionKey { cx: col.cx, sy, cz: col.cz }
+        let .Some(sec) = world.sections.get_view(skey) else { continue }
+        let base_off = si * CHUNK_VOLUME
+        for idx in 0u64..CHUNK_VOLUME {
+            let st = sec.blocks[idx]
+            if is_air_state(st) { continue }
+            let m = reg.model_for_state(st)
+            opac_grid[base_off + idx] = m.light_opacity
+            if m.light_emission > 0u8 {
+                let ci = base_off + idx
+                blk_grid[ci] = m.light_emission
+                blk_queue.push(ci.to_u32())
+            }
+        }
+    }
+
+    // 2. Top-down direct sunlight propagation per (x, z) column with Vanilla attenuation
+    //    (opaque blocks cut sky to 0; leaves attenuate by 1; water attenuates by 2 per block).
+    let sky_queue: Vec<u32> = Vec.with_capacity(2_048u64)
+    for lz in 0i64..16i64 {
+        for lx in 0i64..16i64 {
+            let cur_sky: u8 = 15u8
+            let ly = height - 1
+            while ly >= 0 {
+                let ci: u64 = (ly.to_u64() * 256u64) + (lz.to_u64() * 16u64) + lx.to_u64()
+                let op = opac_grid[ci]
+                if op >= 15u8 {
+                    cur_sky = 0u8
+                } else if op > 0u8 {
+                    cur_sky = if cur_sky > op { cur_sky - op } else { 0u8 }
+                }
+                sky_grid[ci] = cur_sky
+                ly -= 1
+            }
+        }
+    }
+
+    // Seed skylight BFS ONLY from lit cells that border a darker non-opaque neighbor (super fast!).
+    for ly in 0i64..height {
+        let y_off = ly.to_u64() * 256u64
+        for lz in 0i64..16i64 {
+            let yz_off = y_off + lz.to_u64() * 16u64
+            for lx in 0i64..16i64 {
+                let ci = yz_off + lx.to_u64()
+                let lv = sky_grid[ci]
+                if lv <= 1u8 { continue }
+                let need = (lx > 0 && opac_grid[ci - 1u64] < 15u8 && sky_grid[ci - 1u64] + 1u8 < lv)
+                    || (lx < 15 && opac_grid[ci + 1u64] < 15u8 && sky_grid[ci + 1u64] + 1u8 < lv)
+                    || (lz > 0 && opac_grid[ci - 16u64] < 15u8 && sky_grid[ci - 16u64] + 1u8 < lv)
+                    || (lz < 15 && opac_grid[ci + 16u64] < 15u8 && sky_grid[ci + 16u64] + 1u8 < lv)
+                    || (ly > 0 && opac_grid[ci - 256u64] < 15u8 && sky_grid[ci - 256u64] + 1u8 < lv)
+                    || (ly + 1 < height && opac_grid[ci + 256u64] < 15u8 && sky_grid[ci + 256u64] + 1u8 < lv)
+                if need {
+                    sky_queue.push(ci.to_u32())
+                }
+            }
+        }
+    }
+
+    // 3. 6-neighbor BFS skylight spread into caves, overhangs, and beneath spruce canopies!
+    let sq_head: u64 = 0u64
+    while sq_head < sky_queue.len() {
+        let ci = sky_queue[sq_head].to_u64()
+        sq_head += 1u64
+        let lv = sky_grid[ci]
+        if lv <= 1u8 { continue }
+        let ly = (ci >> 8u64).to_i64()
+        let lz = ((ci >> 4u64) & 15u64).to_i64()
+        let lx = (ci & 15u64).to_i64()
+
+        if lx > 0 {
+            let ni = ci - 1u64
+            let op = opac_grid[ni]
+            if op < 15u8 {
+                let dec: u8 = if op > 1u8 { op } else { 1u8 }
+                let nl: u8 = if lv > dec { lv - dec } else { 0u8 }
+                if nl > sky_grid[ni] { sky_grid[ni] = nl; sky_queue.push(ni.to_u32()) }
+            }
+        }
+        if lx < 15 {
+            let ni = ci + 1u64
+            let op = opac_grid[ni]
+            if op < 15u8 {
+                let dec: u8 = if op > 1u8 { op } else { 1u8 }
+                let nl: u8 = if lv > dec { lv - dec } else { 0u8 }
+                if nl > sky_grid[ni] { sky_grid[ni] = nl; sky_queue.push(ni.to_u32()) }
+            }
+        }
+        if lz > 0 {
+            let ni = ci - 16u64
+            let op = opac_grid[ni]
+            if op < 15u8 {
+                let dec: u8 = if op > 1u8 { op } else { 1u8 }
+                let nl: u8 = if lv > dec { lv - dec } else { 0u8 }
+                if nl > sky_grid[ni] { sky_grid[ni] = nl; sky_queue.push(ni.to_u32()) }
+            }
+        }
+        if lz < 15 {
+            let ni = ci + 16u64
+            let op = opac_grid[ni]
+            if op < 15u8 {
+                let dec: u8 = if op > 1u8 { op } else { 1u8 }
+                let nl: u8 = if lv > dec { lv - dec } else { 0u8 }
+                if nl > sky_grid[ni] { sky_grid[ni] = nl; sky_queue.push(ni.to_u32()) }
+            }
+        }
+        if ly > 0 {
+            let ni = ci - 256u64
+            let op = opac_grid[ni]
+            if op < 15u8 {
+                let dec: u8 = if op > 1u8 { op } else { 1u8 }
+                let nl: u8 = if lv > dec { lv - dec } else { 0u8 }
+                if nl > sky_grid[ni] { sky_grid[ni] = nl; sky_queue.push(ni.to_u32()) }
+            }
+        }
+        if ly + 1 < height {
+            let ni = ci + 256u64
+            let op = opac_grid[ni]
+            if op < 15u8 {
+                let dec: u8 = if op > 1u8 { op } else { 1u8 }
+                let nl: u8 = if lv > dec { lv - dec } else { 0u8 }
+                if nl > sky_grid[ni] { sky_grid[ni] = nl; sky_queue.push(ni.to_u32()) }
+            }
+        }
+    }
+
+    // 4. 6-neighbor BFS blocklight spread from emissive torches/lava/glowstone/lanterns!
+    let bq_head: u64 = 0u64
+    while bq_head < blk_queue.len() {
+        let ci = blk_queue[bq_head].to_u64()
+        bq_head += 1u64
+        let lv = blk_grid[ci]
+        if lv <= 1u8 { continue }
+        let ly = (ci >> 8u64).to_i64()
+        let lz = ((ci >> 4u64) & 15u64).to_i64()
+        let lx = (ci & 15u64).to_i64()
+
+        if lx > 0 {
+            let ni = ci - 1u64
+            if opac_grid[ni] < 15u8 && lv - 1u8 > blk_grid[ni] { blk_grid[ni] = lv - 1u8; blk_queue.push(ni.to_u32()) }
+        }
+        if lx < 15 {
+            let ni = ci + 1u64
+            if opac_grid[ni] < 15u8 && lv - 1u8 > blk_grid[ni] { blk_grid[ni] = lv - 1u8; blk_queue.push(ni.to_u32()) }
+        }
+        if lz > 0 {
+            let ni = ci - 16u64
+            if opac_grid[ni] < 15u8 && lv - 1u8 > blk_grid[ni] { blk_grid[ni] = lv - 1u8; blk_queue.push(ni.to_u32()) }
+        }
+        if lz < 15 {
+            let ni = ci + 16u64
+            if opac_grid[ni] < 15u8 && lv - 1u8 > blk_grid[ni] { blk_grid[ni] = lv - 1u8; blk_queue.push(ni.to_u32()) }
+        }
+        if ly > 0 {
+            let ni = ci - 256u64
+            if opac_grid[ni] < 15u8 && lv - 1u8 > blk_grid[ni] { blk_grid[ni] = lv - 1u8; blk_queue.push(ni.to_u32()) }
+        }
+        if ly + 1 < height {
+            let ni = ci + 256u64
+            if opac_grid[ni] < 15u8 && lv - 1u8 > blk_grid[ni] { blk_grid[ni] = lv - 1u8; blk_queue.push(ni.to_u32()) }
+        }
+    }
+
+    // 5. Pack computed 4-bit SkyLight and BlockLight nibbles back into each Chunk section.
+    for si in 0u64..span_secs {
+        let sy = min_sy + si.to_i32()
+        let skey = SectionKey { cx: col.cx, sy, cz: col.cz }
+        let .Some(sec) = world.sections.remove(skey) else { continue }
+        let base_off = si * CHUNK_VOLUME
+        let s_out = sec.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+        let b_out = sec.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+        for bi in 0u64..LIGHT_ARRAY_BYTES {
+            let i0 = base_off + bi * 2u64
+            let i1 = i0 + 1u64
+            s_out[bi] = (sky_grid[i0] & 0x0fu8) | ((sky_grid[i1] & 0x0fu8) << 4u8)
+            b_out[bi] = (blk_grid[i0] & 0x0fu8) | ((blk_grid[i1] & 0x0fu8) << 4u8)
+        }
+        world.sections.insert(skey, move sec)
+    }
 }
 
 /// Adds or replaces a remote entity (e.g. from `AddEntity 0x01`).
@@ -235,9 +476,7 @@ pub fn VoxelWorld.move_entity_delta(
     yaw_deg: f32,
     pitch_deg: f32,
 ) {
-    let .Some(ent) = world.entities.lookup(entity_id) else {
-        return
-    }
+    let .Some(ent) = world.entities.lookup(entity_id) else { return }
     let next = RemoteEntity {
         entity_id: ent.entity_id,
         entity_type: ent.entity_type,
@@ -252,165 +491,95 @@ pub fn VoxelWorld.move_entity_delta(
     world.entities_dirty = true
 }
 
-/// Updates an entity's rotation (`MoveEntityRot 0x30`).
 pub fn VoxelWorld.rotate_entity(mut world: VoxelWorld, entity_id: i32, yaw_deg: f32, pitch_deg: f32) {
-    let .Some(ent) = world.entities.lookup(entity_id) else {
-        return
-    }
-    let next = RemoteEntity {
+    let .Some(ent) = world.entities.lookup(entity_id) else { return }
+    world.entities.insert(entity_id, RemoteEntity {
         entity_id: ent.entity_id,
         entity_type: ent.entity_type,
-        x: ent.x,
-        y: ent.y,
-        z: ent.z,
-        yaw_deg,
-        pitch_deg,
-        head_yaw_deg: ent.head_yaw_deg,
-    }
-    world.entities.insert(entity_id, next)
+        x: ent.x, y: ent.y, z: ent.z,
+        yaw_deg, pitch_deg, head_yaw_deg: ent.head_yaw_deg,
+    })
     world.entities_dirty = true
 }
 
-/// Updates an entity's head yaw (`RotateHead 0x48`).
 pub fn VoxelWorld.rotate_entity_head(mut world: VoxelWorld, entity_id: i32, head_yaw_deg: f32) {
-    let .Some(ent) = world.entities.lookup(entity_id) else {
-        return
-    }
-    let next = RemoteEntity {
+    let .Some(ent) = world.entities.lookup(entity_id) else { return }
+    world.entities.insert(entity_id, RemoteEntity {
         entity_id: ent.entity_id,
         entity_type: ent.entity_type,
-        x: ent.x,
-        y: ent.y,
-        z: ent.z,
-        yaw_deg: ent.yaw_deg,
-        pitch_deg: ent.pitch_deg,
-        head_yaw_deg,
-    }
-    world.entities.insert(entity_id, next)
+        x: ent.x, y: ent.y, z: ent.z,
+        yaw_deg: ent.yaw_deg, pitch_deg: ent.pitch_deg, head_yaw_deg,
+    })
     world.entities_dirty = true
 }
 
-/// Teleports a remote entity to an absolute pose (`TeleportEntity 0x70`).
 pub fn VoxelWorld.teleport_entity(
     mut world: VoxelWorld,
     entity_id: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw_deg: f32,
-    pitch_deg: f32,
+    x: f64, y: f64, z: f64,
+    yaw_deg: f32, pitch_deg: f32,
 ) {
-    let .Some(ent) = world.entities.lookup(entity_id) else {
-        return
-    }
-    let next = RemoteEntity {
+    let .Some(ent) = world.entities.lookup(entity_id) else { return }
+    world.entities.insert(entity_id, RemoteEntity {
         entity_id: ent.entity_id,
         entity_type: ent.entity_type,
-        x,
-        y,
-        z,
-        yaw_deg,
-        pitch_deg,
-        head_yaw_deg: yaw_deg,
-    }
-    world.entities.insert(entity_id, next)
+        x, y, z, yaw_deg, pitch_deg, head_yaw_deg: yaw_deg,
+    })
     world.entities_dirty = true
 }
 
-/// Removes a despawned entity (`RemoveEntities 0x42`).
 pub fn VoxelWorld.remove_entity(mut world: VoxelWorld, entity_id: i32) {
     if world.entities.remove(entity_id).is_some() {
         world.entities_dirty = true
     }
 }
 
-priv fn get_or_alloc_gpu_slot(mut world: VoxelWorld, col: ChunkColKey) -> Option<u32> {
-    if world.chunk_gpu_slots.lookup(col) is .Some(slot) {
-        return .Some(slot)
+priv fn get_or_alloc_gpu_slots(mut world: VoxelWorld, col: ChunkColKey) -> Option<ChunkGpuSlots> {
+    if world.chunk_gpu_slots.lookup(col) is .Some(slots) {
+        return .Some(slots)
     }
-    if world.next_gpu_slot > MAX_CHUNK_GPU_SLOTS {
+    if world.next_gpu_slot + 2u32 > MAX_CHUNK_GPU_SLOTS {
         return .None
     }
-    let slot = world.next_gpu_slot
-    world.next_gpu_slot += 1u32
-    world.chunk_gpu_slots.insert(col, slot)
-    .Some(slot)
+    let slots = ChunkGpuSlots {
+        opaque_slot: world.next_gpu_slot,
+        cutout_slot: world.next_gpu_slot + 1u32,
+        translucent_slot: world.next_gpu_slot + 2u32,
+    }
+    world.next_gpu_slot += 3u32
+    world.chunk_gpu_slots.insert(col, slots)
+    .Some(slots)
 }
 
-/// Returns aggregate mesh totals `(raw_faces, greedy_quads, vertices, indices, solid_sections)`
-/// across all uploaded chunk columns plus remote player avatars.
+/// Returns aggregate mesh totals across all uploaded chunk columns, avatars, and 3D clouds.
 pub fn VoxelWorld.aggregate_stats(world: VoxelWorld) -> ChunkRenderStats {
     let raw: u64 = 0u64
     let quads: u64 = world.avatar_quads
     let verts: u64 = world.avatar_quads * 4u64
     let inds: u64 = world.avatar_quads * 6u64
+    let op_tris: u64 = world.avatar_quads * 2u64
+    let cut_tris: u64 = 0u64
+    let tr_tris: u64 = world.clouds_tris
     let keys = world.chunk_stats.keys_view()
     for i in 0u64..keys.len() {
-        let .Some(st) = world.chunk_stats.lookup(keys[i]) else {
-            continue
-        }
+        let .Some(st) = world.chunk_stats.lookup(keys[i]) else { continue }
         raw += st.raw_exposed_faces
         quads += st.greedy_quads
         verts += st.vertices
         inds += st.indices
+        op_tris += st.opaque_tris
+        cut_tris += st.cutout_tris
+        tr_tris += st.translucent_tris
     }
     ChunkRenderStats {
         raw_exposed_faces: raw,
         greedy_quads: quads,
         vertices: verts,
         indices: inds,
+        opaque_tris: op_tris,
+        cutout_tris: cut_tris,
+        translucent_tris: tr_tris,
     }
-}
-
-/// Emits one oriented CCW outward-facing textured box into `(verts, inds)`.
-/// Local basis: `X_local = (cos(yaw), 0, sin(yaw))`, `Y_local = (0, 1, 0)`,
-/// `Z_local = (-sin(yaw), 0, cos(yaw))` (facing direction for Minecraft yaw degrees).
-priv fn push_oriented_box(
-    mut verts: Vec<Vertex>,
-    mut inds: Vec<u32>,
-    cx: f32,
-    cy: f32,
-    cz: f32,
-    hx: f32,
-    hy: f32,
-    hz: f32,
-    yaw_deg: f32,
-    front_tile: u32,
-    side_tile: u32,
-    top_tile: u32,
-) {
-    let rad = yaw_deg * 0.0174532925f32
-    let s = std.f32.sin(rad)
-    let c = std.f32.cos(rad)
-    // X_local = (c, 0, s), Z_local = (-s, 0, c)
-    let x_dx = c * hx
-    let x_dz = s * hx
-    let z_dx = -s * hz
-    let z_dz = c * hz
-
-    // 8 box corners:
-    // n/p along local X, Y, Z
-    let p_nnn = (cx - x_dx - z_dx, cy - hy, cz - x_dz - z_dz)
-    let p_nnp = (cx - x_dx + z_dx, cy - hy, cz - x_dz + z_dz)
-    let p_npn = (cx - x_dx - z_dx, cy + hy, cz - x_dz - z_dz)
-    let p_npp = (cx - x_dx + z_dx, cy + hy, cz - x_dz + z_dz)
-    let p_pnn = (cx + x_dx - z_dx, cy - hy, cz + x_dz - z_dz)
-    let p_pnp = (cx + x_dx + z_dx, cy - hy, cz + x_dz + z_dz)
-    let p_ppn = (cx + x_dx - z_dx, cy + hy, cz + x_dz - z_dz)
-    let p_ppp = (cx + x_dx + z_dx, cy + hy, cz + x_dz + z_dz)
-
-    // +Y top
-    push_avatar_quad(mut verts, mut inds, p_npn, p_npp, p_ppp, p_ppn, top_tile, 1.00f32, 0u32)
-    // -Y bottom
-    push_avatar_quad(mut verts, mut inds, p_nnp, p_nnn, p_pnn, p_pnp, side_tile, 0.56f32, 1u32)
-    // +Z front (facing direction)
-    push_avatar_quad(mut verts, mut inds, p_npp, p_nnp, p_pnp, p_ppp, front_tile, 0.94f32, 4u32)
-    // -Z back
-    push_avatar_quad(mut verts, mut inds, p_ppn, p_pnn, p_nnn, p_npn, side_tile, 0.78f32, 5u32)
-    // +X left side
-    push_avatar_quad(mut verts, mut inds, p_ppp, p_pnp, p_pnn, p_ppn, side_tile, 0.86f32, 2u32)
-    // -X right side
-    push_avatar_quad(mut verts, mut inds, p_npn, p_nnn, p_nnp, p_npp, side_tile, 0.74f32, 3u32)
 }
 
 priv fn push_avatar_quad(
@@ -425,10 +594,11 @@ priv fn push_avatar_quad(
     normal_dir: u32,
 ) {
     let base: u32 = verts.len().to_u32()
-    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0, v: 0.0, tile_id, light, normal_dir })
-    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0, v: 1.0, tile_id, light, normal_dir })
-    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0, v: 1.0, tile_id, light, normal_dir })
-    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0, v: 0.0, tile_id, light, normal_dir })
+    let meta = pack_vertex_meta(normal_dir, PASS_OPAQUE, true, 255u8, 0u8)
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0f32, v: 0.0f32, tile_id, light, packed_meta: meta })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0f32, v: 1.0f32, tile_id, light, packed_meta: meta })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0f32, v: 1.0f32, tile_id, light, packed_meta: meta })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0f32, v: 0.0f32, tile_id, light, packed_meta: meta })
     inds.push(base)
     inds.push(base + 1u32)
     inds.push(base + 2u32)
@@ -437,7 +607,40 @@ priv fn push_avatar_quad(
     inds.push(base + 3u32)
 }
 
-/// Builds a crisp 3D Minecraft-proportioned voxel avatar mesh for all tracked remote entities.
+priv fn push_oriented_box(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    yaw_deg: f32,
+    front_tile: u32, side_tile: u32, top_tile: u32,
+) {
+    let rad = yaw_deg * 0.0174532925f32
+    let s = std.f32.sin(rad)
+    let c = std.f32.cos(rad)
+    let x_dx = c * hx
+    let x_dz = s * hx
+    let z_dx = -s * hz
+    let z_dz = c * hz
+
+    let p_nnn = (cx - x_dx - z_dx, cy - hy, cz - x_dz - z_dz)
+    let p_nnp = (cx - x_dx + z_dx, cy - hy, cz - x_dz + z_dz)
+    let p_npn = (cx - x_dx - z_dx, cy + hy, cz - x_dz - z_dz)
+    let p_npp = (cx - x_dx + z_dx, cy + hy, cz - x_dz + z_dz)
+    let p_pnn = (cx + x_dx - z_dx, cy - hy, cz + x_dz - z_dz)
+    let p_pnp = (cx + x_dx + z_dx, cy - hy, cz + x_dz + z_dz)
+    let p_ppn = (cx + x_dx - z_dx, cy + hy, cz + x_dz - z_dz)
+    let p_ppp = (cx + x_dx + z_dx, cy + hy, cz + x_dz + z_dz)
+
+    push_avatar_quad(mut verts, mut inds, p_npn, p_npp, p_ppp, p_ppn, top_tile, 1.00f32, 0u32)
+    push_avatar_quad(mut verts, mut inds, p_nnp, p_nnn, p_pnn, p_pnp, side_tile, 0.56f32, 1u32)
+    push_avatar_quad(mut verts, mut inds, p_npp, p_nnp, p_pnp, p_ppp, front_tile, 0.94f32, 4u32)
+    push_avatar_quad(mut verts, mut inds, p_ppn, p_pnn, p_nnn, p_npn, side_tile, 0.78f32, 5u32)
+    push_avatar_quad(mut verts, mut inds, p_ppp, p_pnp, p_pnn, p_ppn, side_tile, 0.86f32, 2u32)
+    push_avatar_quad(mut verts, mut inds, p_npn, p_nnn, p_nnp, p_npp, side_tile, 0.74f32, 3u32)
+}
+
+/// Builds a crisp 3D Minecraft-proportioned voxel Steve avatar mesh for all tracked remote entities.
 pub fn build_entities_avatar_mesh(entities: Map<i32, RemoteEntity>) -> ChunkMesh {
     let keys = entities.keys_view()
     let count = keys.len()
@@ -446,9 +649,7 @@ pub fn build_entities_avatar_mesh(entities: Map<i32, RemoteEntity>) -> ChunkMesh
     let quads: u64 = 0u64
 
     for i in 0u64..count {
-        let .Some(ent) = entities.lookup(keys[i]) else {
-            continue
-        }
+        let .Some(ent) = entities.lookup(keys[i]) else { continue }
         let ex = ent.x.to_f32()
         let ey = ent.y.to_f32()
         let ez = ent.z.to_f32()
@@ -457,48 +658,14 @@ pub fn build_entities_avatar_mesh(entities: Map<i32, RemoteEntity>) -> ChunkMesh
         let lx_x = std.f32.cos(rad)
         let lx_z = std.f32.sin(rad)
 
-        // Left & right legs (0.00..0.75)
         let leg_off = 0.13f32
-        push_oriented_box(
-            mut vertices, mut indices,
-            ex - lx_x * leg_off, ey + 0.375f32, ez - lx_z * leg_off,
-            0.12f32, 0.375f32, 0.12f32, yaw,
-            TILE_WATER, TILE_WATER, TILE_WATER,
-        )
-        push_oriented_box(
-            mut vertices, mut indices,
-            ex + lx_x * leg_off, ey + 0.375f32, ez + lx_z * leg_off,
-            0.12f32, 0.375f32, 0.12f32, yaw,
-            TILE_WATER, TILE_WATER, TILE_WATER,
-        )
-        // Torso (0.75..1.40)
-        push_oriented_box(
-            mut vertices, mut indices,
-            ex, ey + 1.075f32, ez,
-            0.25f32, 0.325f32, 0.13f32, yaw,
-            TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY,
-        )
-        // Left & right arms (0.76..1.38)
+        push_oriented_box(mut vertices, mut indices, ex - lx_x * leg_off, ey + 0.375f32, ez - lx_z * leg_off, 0.12f32, 0.375f32, 0.12f32, yaw, TILE_PLAYER_LEGS, TILE_PLAYER_LEGS, TILE_PLAYER_LEGS)
+        push_oriented_box(mut vertices, mut indices, ex + lx_x * leg_off, ey + 0.375f32, ez + lx_z * leg_off, 0.12f32, 0.375f32, 0.12f32, yaw, TILE_PLAYER_LEGS, TILE_PLAYER_LEGS, TILE_PLAYER_LEGS)
+        push_oriented_box(mut vertices, mut indices, ex, ey + 1.075f32, ez, 0.25f32, 0.325f32, 0.13f32, yaw, TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY)
         let arm_off = 0.36f32
-        push_oriented_box(
-            mut vertices, mut indices,
-            ex - lx_x * arm_off, ey + 1.07f32, ez - lx_z * arm_off,
-            0.11f32, 0.31f32, 0.11f32, yaw,
-            TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY,
-        )
-        push_oriented_box(
-            mut vertices, mut indices,
-            ex + lx_x * arm_off, ey + 1.07f32, ez + lx_z * arm_off,
-            0.11f32, 0.31f32, 0.11f32, yaw,
-            TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY,
-        )
-        // Head (1.40..1.88) rotated by head_yaw_deg
-        push_oriented_box(
-            mut vertices, mut indices,
-            ex, ey + 1.64f32, ez,
-            0.24f32, 0.24f32, 0.24f32, ent.head_yaw_deg,
-            TILE_PLAYER_HEAD, TILE_OAK_LOG_SIDE, TILE_OAK_LOG_SIDE,
-        )
+        push_oriented_box(mut vertices, mut indices, ex - lx_x * arm_off, ey + 1.07f32, ez - lx_z * arm_off, 0.11f32, 0.31f32, 0.11f32, yaw, TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY)
+        push_oriented_box(mut vertices, mut indices, ex + lx_x * arm_off, ey + 1.07f32, ez + lx_z * arm_off, 0.11f32, 0.31f32, 0.11f32, yaw, TILE_PLAYER_BODY, TILE_PLAYER_BODY, TILE_PLAYER_BODY)
+        push_oriented_box(mut vertices, mut indices, ex, ey + 1.64f32, ez, 0.24f32, 0.24f32, 0.24f32, ent.head_yaw_deg, TILE_PLAYER_HEAD, TILE_PLAYER_HEAD, TILE_PLAYER_HEAD)
         quads += 36u64
     }
 
@@ -510,11 +677,23 @@ pub fn build_entities_avatar_mesh(entities: Map<i32, RemoteEntity>) -> ChunkMesh
     }
 }
 
-/// Meshes all dirty chunk columns in parallel via `std.tasks.PoolTasks` and returns
-/// `(column_key, ChunkMesh)` pairs ready for per-slot GPU upload.
-pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld) -> (Vec<(ChunkColKey, ChunkMesh)>, u64)
+/// Meshes all dirty chunk columns in parallel via `std.tasks.PoolTasks` (after running real
+/// skylight/blocklight propagation on any light-dirty columns) and returns `(col, SectionMeshes)` pairs.
+pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld, reg: BakedRegistry) -> (Vec<(ChunkColKey, SectionMeshes)>, u64)
     needs { std.tasks.Tasks }
 {
+    // 1. Propagate real skylight & blocklight on any chunks that need local light calculation.
+    let ld_slice = world.light_dirty_chunks.items_view()
+    let light_cols: Vec<ChunkColKey> = Vec.with_capacity(ld_slice.len())
+    for i in 0u64..ld_slice.len() {
+        light_cols.push(ld_slice[i])
+    }
+    for i in 0u64..light_cols.len() {
+        let _ = world.light_dirty_chunks.remove(light_cols[i])
+        compute_column_lighting(mut world, light_cols[i], reg)
+    }
+
+    // 2. Collect dirty columns for parallel 3-pass meshing.
     let dirty_slice = world.dirty_chunks.items_view()
     let dirty_cols: Vec<ChunkColKey> = Vec.with_capacity(dirty_slice.len())
     for i in 0u64..dirty_slice.len() {
@@ -535,9 +714,7 @@ pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld) -> (Vec<(Chu
         if world.column_ys.lookup(col) is .Some(ys) {
             for yi in 0u64..ys.len() {
                 let skey = SectionKey { cx: col.cx, sy: ys[yi], cz: col.cz }
-                let .Some(job) = build_section_mesh_job(world.sections, skey) else {
-                    continue
-                }
+                let .Some(job) = build_section_mesh_job(world.sections, skey) else { continue }
                 jobs.push(job)
             }
         }
@@ -545,13 +722,13 @@ pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld) -> (Vec<(Chu
     }
 
     let sections_meshed = jobs.len()
-    let section_meshes = std.tasks.par_map(jobs.view_of(), { job => mesh_section_job(job) })
+    let section_meshes = std.tasks.par_map(jobs.view_of(), { job => mesh_section_job(job, reg) })
     let mesh_view = section_meshes.view_of()
 
-    let out: Vec<(ChunkColKey, ChunkMesh)> = Vec.with_capacity(dirty_cols.len())
+    let out: Vec<(ChunkColKey, SectionMeshes)> = Vec.with_capacity(dirty_cols.len())
     for ci in 0u64..dirty_cols.len() {
         let (start, end) = col_ranges[ci]
-        let merged = merge_chunk_meshes(mesh_view[start..end])
+        let merged = merge_section_meshes(mesh_view[start..end])
         out.push((dirty_cols[ci], merged))
     }
     world.total_remeshes += dirty_cols.len()
@@ -561,7 +738,7 @@ pub fn VoxelWorld.mesh_dirty_chunks_parallel(mut world: VoxelWorld) -> (Vec<(Chu
 priv fn upsert_slot_bounds(mut world: VoxelWorld, b: ChunkSlotBounds) {
     let n = world.slot_bounds.len()
     for i in 0u64..n {
-        if world.slot_bounds[i].slot == b.slot {
+        if world.slot_bounds[i].opaque_slot == b.opaque_slot {
             world.slot_bounds[i] = b
             return
         }
@@ -569,126 +746,187 @@ priv fn upsert_slot_bounds(mut world: VoxelWorld, b: ChunkSlotBounds) {
     world.slot_bounds.push(b)
 }
 
-/// Computes world-space AABB for a chunk column from its uploaded mesh vertices.
-priv fn compute_column_bounds(col: ChunkColKey, mesh: ChunkMesh, slot: u32) -> ChunkSlotBounds {
+priv fn compute_column_bounds_3pass(col: ChunkColKey, m: SectionMeshes, slots: ChunkGpuSlots) -> ChunkSlotBounds {
     let min_x = (col.cx * 16).to_f32()
     let max_x = min_x + 16.0f32
     let min_z = (col.cz * 16).to_f32()
     let max_z = min_z + 16.0f32
-    if mesh.vertices.len() == 0u64 {
+    let has_op = m.opaque.indices.len() > 0u64
+    let has_cut = m.cutout.indices.len() > 0u64
+    let has_tr = m.translucent.indices.len() > 0u64
+    if !has_op && !has_cut && !has_tr {
         return ChunkSlotBounds {
-            slot,
-            min_x,
-            min_y: -64.0f32,
-            min_z,
-            max_x,
-            max_y: -64.0f32,
-            max_z,
-            has_geometry: false,
+            opaque_slot: slots.opaque_slot,
+            cutout_slot: slots.cutout_slot,
+            translucent_slot: slots.translucent_slot,
+            min_x, min_y: -64.0f32, min_z, max_x, max_y: -64.0f32, max_z,
+            has_opaque: false, has_cutout: false, has_translucent: false,
         }
     }
-    let min_y = mesh.vertices[0u64].y
-    let max_y = min_y
-    for i in 1u64..mesh.vertices.len() {
-        let vy = mesh.vertices[i].y
+    let min_y: f32 = 1000.0f32
+    let max_y: f32 = -1000.0f32
+    for i in 0u64..m.opaque.vertices.len() {
+        let vy = m.opaque.vertices[i].y
+        if vy < min_y { min_y = vy }
+        if vy > max_y { max_y = vy }
+    }
+    for i in 0u64..m.cutout.vertices.len() {
+        let vy = m.cutout.vertices[i].y
+        if vy < min_y { min_y = vy }
+        if vy > max_y { max_y = vy }
+    }
+    for i in 0u64..m.translucent.vertices.len() {
+        let vy = m.translucent.vertices[i].y
         if vy < min_y { min_y = vy }
         if vy > max_y { max_y = vy }
     }
     ChunkSlotBounds {
-        slot,
-        min_x,
-        min_y,
-        min_z,
-        max_x,
-        max_y,
-        max_z,
-        has_geometry: true,
+        opaque_slot: slots.opaque_slot,
+        cutout_slot: slots.cutout_slot,
+        translucent_slot: slots.translucent_slot,
+        min_x, min_y, min_z, max_x, max_y, max_z,
+        has_opaque: has_op,
+        has_cutout: has_cut,
+        has_translucent: has_tr,
     }
 }
 
-/// Zero-allocation per-frame frustum culling over all uploaded chunk slots.
-/// Clears `out_slot_bytes` (preserving capacity), writes little-endian `u32` slot IDs for
-/// visible chunk columns (plus active avatar & wireframe selection slots), and returns
-/// `(visible_chunks, total_slots_emitted)`.
-pub fn VoxelWorld.cull_visible_slots(
+/// Zero-allocation per-frame frustum culling over all 3 render passes (Opaque, Cutout, Translucent)
+/// with back-to-front translucent sorting relative to camera `(cam_x, cam_z)`.
+/// Writes little-endian `u32` GPU slot lists into the 3 pre-allocated `Bytes` buffers and returns
+/// `(visible_chunks, opaque_count, cutout_count, translucent_count)`.
+pub fn VoxelWorld.cull_visible_slots_3pass(
     world: VoxelWorld,
     frustum: Frustum,
-    mut out_slot_bytes: std.bytes.Bytes,
-) -> (u64, u32) {
-    out_slot_bytes.clear()
+    cam_x: f32,
+    cam_z: f32,
+    mut out_opaque: std.bytes.Bytes,
+    mut out_cutout: std.bytes.Bytes,
+    mut out_translucent: std.bytes.Bytes,
+) -> (u64, u32, u32, u32) {
+    out_opaque.clear()
+    out_cutout.clear()
+    out_translucent.clear()
     let visible_chunks: u64 = 0u64
-    let emitted: u32 = 0u32
+    let op_cnt: u32 = 0u32
+    let cut_cnt: u32 = 0u32
+    let tr_cnt: u32 = 0u32
+
+    // Stack-only back-to-front sort buffers (zero heap allocations) for translucent chunk columns.
+    let tr_slots: [u32; 512] = [0u32; 512]
+    let tr_dists: [f32; 512] = [0.0f32; 512]
+    let tr_n: u64 = 0u64
+
     let n = world.slot_bounds.len()
     for i in 0u64..n {
         let sb = world.slot_bounds[i]
-        if !sb.has_geometry {
-            continue
-        }
+        if !sb.has_opaque && !sb.has_cutout && !sb.has_translucent { continue }
         if frustum.intersects_aabb(sb.min_x, sb.min_y, sb.min_z, sb.max_x, sb.max_y, sb.max_z) {
-            out_slot_bytes.push_u32_le(sb.slot)
             visible_chunks += 1u64
-            emitted += 1u32
+            if sb.has_opaque {
+                out_opaque.push_u32_le(sb.opaque_slot)
+                op_cnt += 1u32
+            }
+            if sb.has_cutout {
+                out_cutout.push_u32_le(sb.cutout_slot)
+                cut_cnt += 1u32
+            }
+            if sb.has_translucent && tr_n < 512u64 {
+                let cx = (sb.min_x + sb.max_x) * 0.5f32 - cam_x
+                let cz = (sb.min_z + sb.max_z) * 0.5f32 - cam_z
+                let d2 = cx * cx + cz * cz
+                // Insertion sort descending (farthest chunk first -> closest chunk last).
+                let pos = tr_n
+                while pos > 0u64 && tr_dists[pos - 1u64] < d2 {
+                    tr_slots[pos] = tr_slots[pos - 1u64]
+                    tr_dists[pos] = tr_dists[pos - 1u64]
+                    pos -= 1u64
+                }
+                tr_slots[pos] = sb.translucent_slot
+                tr_dists[pos] = d2
+                tr_n += 1u64
+            }
         }
+    }
+    // Draw distant high-altitude 3D clouds first in the translucent pass, then terrain water/ice back-to-front!
+    if world.clouds_active {
+        out_translucent.push_u32_le(CLOUDS_GPU_SLOT)
+        tr_cnt += 1u32
+    }
+    for ti in 0u64..tr_n {
+        out_translucent.push_u32_le(tr_slots[ti])
+        tr_cnt += 1u32
     }
     if world.avatar_quads > 0u64 {
-        out_slot_bytes.push_u32_le(AVATAR_GPU_SLOT)
-        emitted += 1u32
+        out_opaque.push_u32_le(AVATAR_GPU_SLOT)
+        op_cnt += 1u32
     }
     if world.selection_active {
-        out_slot_bytes.push_u32_le(SELECTION_GPU_SLOT)
-        emitted += 1u32
+        out_opaque.push_u32_le(SELECTION_GPU_SLOT)
+        op_cnt += 1u32
     }
-    (visible_chunks, emitted)
+    (visible_chunks, op_cnt, cut_cnt, tr_cnt)
 }
 
-/// Meshes all dirty chunk columns in parallel via `PoolTasks`, uploads each dirty chunk
-/// into its own cached GPU VBO/IBO slot, records its exact AABB for frustum culling,
+priv fn upload_or_clear_slot(slot: u32, mesh: ChunkMesh) needs { WgpuHost } {
+    if mesh.indices.len() == 0u64 {
+        let _ = WgpuHost.clear_mesh_slot(slot)
+    } else {
+        let vb = pack_vertices_bytes(mesh.vertices.view_of())
+        let ib = pack_indices_bytes(mesh.indices.view_of())
+        let _ = WgpuHost.upload_mesh_slot(slot, vb.view_of(), ib.view_of(), mesh.indices.len().to_u32())
+    }
+}
+
+/// Uploads the 3D Vanilla Fancy Clouds mesh built from `environment/clouds.png` into `CLOUDS_GPU_SLOT`.
+pub fn VoxelWorld.upload_vanilla_clouds(mut world: VoxelWorld, clouds_bitmap: [u8], cx: f32, cz: f32, cloud_y: f32)
+    needs { WgpuHost }
+{
+    let cm = build_vanilla_clouds_mesh(clouds_bitmap, cx, cz, cloud_y)
+    if cm.indices.len() == 0u64 {
+        world.clouds_active = false
+        world.clouds_tris = 0u64
+        let _ = WgpuHost.clear_mesh_slot(CLOUDS_GPU_SLOT)
+        return
+    }
+    world.clouds_tris = cm.indices.len() / 3u64
+    upload_or_clear_slot(CLOUDS_GPU_SLOT, cm)
+    world.clouds_active = true
+}
+
+/// Meshes all dirty chunk columns in parallel via `PoolTasks`, uploads each dirty column's
+/// Opaque, Cutout, and Translucent GPU VBO/IBO slots, records its exact AABB for frustum culling,
 /// and refreshes the remote-entity avatar slot if dirty.
-/// Returns `(chunks_uploaded, sections_meshed)`.
-pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld) -> (u64, u64)
+pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry) -> (u64, u64)
     needs { std.tasks.Tasks, WgpuHost }
 {
-    let (built, sections_meshed) = world.mesh_dirty_chunks_parallel()
+    let (built, sections_meshed) = world.mesh_dirty_chunks_parallel(reg)
     let uploaded: u64 = 0u64
     for i in 0u64..built.len() {
-        let (col, mesh) = built[i]
-        let .Some(slot) = get_or_alloc_gpu_slot(mut world, col) else {
-            continue
-        }
+        let (col, sm) = built[i]
+        let .Some(slots) = get_or_alloc_gpu_slots(mut world, col) else { continue }
         let stats = ChunkRenderStats {
-            raw_exposed_faces: mesh.raw_exposed_faces,
-            greedy_quads: mesh.greedy_quads,
-            vertices: mesh.vertices.len(),
-            indices: mesh.indices.len(),
+            raw_exposed_faces: sm.opaque.raw_exposed_faces + sm.cutout.raw_exposed_faces + sm.translucent.raw_exposed_faces,
+            greedy_quads: sm.opaque.greedy_quads + sm.cutout.greedy_quads + sm.translucent.greedy_quads,
+            vertices: sm.opaque.vertices.len() + sm.cutout.vertices.len() + sm.translucent.vertices.len(),
+            indices: sm.opaque.indices.len() + sm.cutout.indices.len() + sm.translucent.indices.len(),
+            opaque_tris: sm.opaque.indices.len() / 3u64,
+            cutout_tris: sm.cutout.indices.len() / 3u64,
+            translucent_tris: sm.translucent.indices.len() / 3u64,
         }
         world.chunk_stats.insert(col, stats)
-        let bounds = compute_column_bounds(col, mesh, slot)
+        let bounds = compute_column_bounds_3pass(col, sm, slots)
         upsert_slot_bounds(mut world, bounds)
-        if mesh.indices.len() == 0u64 {
-            let _ = WgpuHost.clear_mesh_slot(slot)
-        } else {
-            let vb = pack_vertices_bytes(mesh.vertices.view_of())
-            let ib = pack_indices_bytes(mesh.indices.view_of())
-            let _ = WgpuHost.upload_mesh_slot(slot, vb.view_of(), ib.view_of(), mesh.indices.len().to_u32())
-        }
+        upload_or_clear_slot(slots.opaque_slot, sm.opaque)
+        upload_or_clear_slot(slots.cutout_slot, sm.cutout)
+        upload_or_clear_slot(slots.translucent_slot, sm.translucent)
         uploaded += 1u64
     }
 
     if world.entities_dirty {
         let avatar_mesh = build_entities_avatar_mesh(world.entities)
         world.avatar_quads = avatar_mesh.greedy_quads
-        if avatar_mesh.indices.len() == 0u64 {
-            let _ = WgpuHost.clear_mesh_slot(AVATAR_GPU_SLOT)
-        } else {
-            let vb = pack_vertices_bytes(avatar_mesh.vertices.view_of())
-            let ib = pack_indices_bytes(avatar_mesh.indices.view_of())
-            let _ = WgpuHost.upload_mesh_slot(
-                AVATAR_GPU_SLOT,
-                vb.view_of(),
-                ib.view_of(),
-                avatar_mesh.indices.len().to_u32(),
-            )
-        }
+        upload_or_clear_slot(AVATAR_GPU_SLOT, avatar_mesh)
         world.entities_dirty = false
     }
 

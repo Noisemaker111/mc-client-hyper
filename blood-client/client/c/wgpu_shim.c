@@ -1,7 +1,10 @@
-/* Thin C11 wgpu-native shim for MC Hyper's pure-Blood 3D voxel client.
- * Dynamically loads libwgpu_native.so / wgpu_native.dll so Blood builds stay hermetic
- * across Linux and Windows without system -dev packages, while exposing multi-mesh GPU
- * buffer slots, dynamic swapchain resize, headless BGRA readback, and Win32/Xlib window hooks. */
+/* Thin C11 wgpu-native shim for MC Hyper's pure-Blood 3D Minecraft 1.21.1 client.
+ * Dynamically loads libwgpu_native.so / wgpu_native.dll and renders 5 authentic passes:
+ *   1. Vanilla Overworld daytime sky dome + horizon gradient + real Mojang sun.png
+ *   2. Opaque chunk geometry (smooth SkyLight/BlockLight + AO + Vanilla horizon fog)
+ *   3. Cutout geometry (alpha-tested Fancy leaves, short grass, ferns, flowers, torches, glass)
+ *   4. Translucent geometry (alpha-blended water, ice, stained glass, 3D Vanilla Fancy clouds)
+ *   5. Real Mojang 2D HUD sprites (hotbar.png, hotbar_selection.png, crosshair.png + block icons) */
 #define WGPU_SKIP_DECLARATIONS
 #include <stdint.h>
 #include <stddef.h>
@@ -24,7 +27,8 @@ static void *dyn_sym(DynLib l, const char *s) { return dlsym(l, s); }
 
 typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex const *);
 
-#define MAX_MESH_SLOTS 2048u
+#define MAX_MESH_SLOTS 4096u
+#define UNIFORM_BYTES 160u
 
 #define WGPU_PROCS(X) \
     X(CreateInstance, wgpuCreateInstance) \
@@ -72,6 +76,7 @@ typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex con
     X(RenderPassEncoderSetBindGroup, wgpuRenderPassEncoderSetBindGroup) \
     X(RenderPassEncoderSetVertexBuffer, wgpuRenderPassEncoderSetVertexBuffer) \
     X(RenderPassEncoderSetIndexBuffer, wgpuRenderPassEncoderSetIndexBuffer) \
+    X(RenderPassEncoderDraw, wgpuRenderPassEncoderDraw) \
     X(RenderPassEncoderDrawIndexed, wgpuRenderPassEncoderDrawIndexed) \
     X(RenderPassEncoderEnd, wgpuRenderPassEncoderEnd) \
     X(RenderPassEncoderRelease, wgpuRenderPassEncoderRelease) \
@@ -139,44 +144,148 @@ static int load_wgpu_api(void) {
     return 0;
 }
 
+/* Fullscreen Vanilla 1.21.1 Overworld daytime sky dome + horizon gradient + real Mojang sun.png billboard. */
+static const char *SKY_WGSL =
+    "struct Uniforms {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  cam_pos: vec4<f32>,\n"
+    "  sun_dir: vec4<f32>,\n"
+    "  cam_fwd: vec4<f32>,\n"
+    "  cam_right: vec4<f32>,\n"
+    "  cam_up: vec4<f32>,\n"
+    "  atlas_info: vec4<f32>,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
+    "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var atlas_samp: sampler;\n"
+    "struct SOut { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32>, };\n"
+    "@vertex fn vs_sky(@builtin(vertex_index) vid: u32) -> SOut {\n"
+    "  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
+    "  var o: SOut;\n"
+    "  o.clip = vec4<f32>(p[vid], 0.999999, 1.0);\n"
+    "  o.ndc = p[vid];\n"
+    "  return o;\n"
+    "}\n"
+    "@fragment fn fs_sky(f: SOut) -> @location(0) vec4<f32> {\n"
+    "  let tan_hf = u.cam_fwd.w;\n"
+    "  let aspect = u.cam_right.w;\n"
+    "  let ray = normalize(u.cam_fwd.xyz + f.ndc.x * aspect * tan_hf * u.cam_right.xyz + f.ndc.y * tan_hf * u.cam_up.xyz);\n"
+    "  let zenith = vec3<f32>(0.471, 0.655, 1.000);\n"
+    "  let horizon = vec3<f32>(0.753, 0.847, 1.000);\n"
+    "  let void_col = vec3<f32>(0.640, 0.755, 0.935);\n"
+    "  var col: vec3<f32>;\n"
+    "  if (ray.y >= 0.0) {\n"
+    "    let h = pow(1.0 - clamp(ray.y, 0.0, 1.0), 3.0);\n"
+    "    col = mix(zenith, horizon, h);\n"
+    "  } else {\n"
+    "    let d = clamp(-ray.y * 3.5, 0.0, 1.0);\n"
+    "    col = mix(horizon, void_col, d);\n"
+    "  }\n"
+    "  let sdir = normalize(u.sun_dir.xyz);\n"
+    "  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(sdir.y) < 0.95);\n"
+    "  let sun_u = normalize(cross(up_ref, sdir));\n"
+    "  let sun_v = cross(sdir, sun_u);\n"
+    "  let sd = dot(ray, sdir);\n"
+    "  let sun_half = 0.14;\n"
+    "  let su = (dot(ray, sun_u) / max(sd, 0.001)) / sun_half;\n"
+    "  let sv = (dot(ray, sun_v) / max(sd, 0.001)) / sun_half;\n"
+    "  let sun_uv = vec2<f32>((256.0 + clamp(su * 0.5 + 0.5, 0.0, 1.0) * 32.0) / 1024.0,\n"
+    "                         (512.0 + clamp(0.5 - sv * 0.5, 0.0, 1.0) * 32.0) / 1024.0);\n"
+    "  let sun_tex = textureSample(atlas_tex, atlas_samp, sun_uv);\n"
+    "  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0) {\n"
+    "    col = min(col + sun_tex.rgb * sun_tex.a, vec3<f32>(1.0, 1.0, 1.0));\n"
+    "  }\n"
+    "  return vec4<f32>(col, 1.0);\n"
+    "}\n";
+
+/* 3-pass voxel terrain + cutout + translucent + 3D clouds shader with real dual SkyLight/BlockLight. */
 static const char *VOXEL_WGSL =
-    "struct Uniforms { vp: mat4x4<f32>, cam_pos: vec4<f32>, sun_dir: vec4<f32>, };\n"
+    "struct Uniforms {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  cam_pos: vec4<f32>,\n"
+    "  sun_dir: vec4<f32>,\n"
+    "  cam_fwd: vec4<f32>,\n"
+    "  cam_right: vec4<f32>,\n"
+    "  cam_up: vec4<f32>,\n"
+    "  atlas_info: vec4<f32>,\n"
+    "};\n"
     "@group(0) @binding(0) var<uniform> u: Uniforms;\n"
     "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var atlas_samp: sampler;\n"
     "struct VIn {\n"
     "  @location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,\n"
-    "  @location(2) tile_id: u32, @location(3) light: f32, @location(4) normal_dir: u32,\n"
+    "  @location(2) tile_id: u32, @location(3) light: f32, @location(4) packed_meta: u32,\n"
     "};\n"
     "struct VOut {\n"
-    "  @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>,\n"
-    "  @location(1) @interpolate(flat) tile_id: u32, @location(2) light: f32, @location(3) world_pos: vec3<f32>,\n"
+    "  @builtin(position) clip: vec4<f32>,\n"
+    "  @location(0) uv: vec2<f32>,\n"
+    "  @location(1) @interpolate(flat) tile_id: u32,\n"
+    "  @location(2) shade_ao: f32,\n"
+    "  @location(3) world_pos: vec3<f32>,\n"
+    "  @location(4) sky_blk: vec2<f32>,\n"
+    "  @location(5) @interpolate(flat) flags: u32,\n"
     "};\n"
     "@vertex fn vs_main(v: VIn) -> VOut {\n"
     "  var o: VOut;\n"
     "  o.clip = u.vp * vec4<f32>(v.pos, 1.0);\n"
-    "  o.uv = v.uv; o.tile_id = v.tile_id; o.light = v.light; o.world_pos = v.pos;\n"
+    "  o.uv = v.uv;\n"
+    "  o.tile_id = v.tile_id;\n"
+    "  o.shade_ao = v.light;\n"
+    "  o.world_pos = v.pos;\n"
+    "  let sky_l = f32((v.packed_meta >> 8u) & 255u) / 255.0;\n"
+    "  let blk_l = f32((v.packed_meta >> 16u) & 255u) / 255.0;\n"
+    "  o.sky_blk = vec2<f32>(sky_l, blk_l);\n"
+    "  o.flags = v.packed_meta;\n"
     "  return o;\n"
     "}\n"
-    "@fragment fn fs_main(f: VOut) -> @location(0) vec4<f32> {\n"
-    "  if (f.tile_id == 23u) {\n"
-    "    return vec4<f32>(0.06, 0.07, 0.09, 1.0);\n"
-    "  }\n"
-    "  let tx = f32(f.tile_id & 7u);\n"
-    "  let ty = f32((f.tile_id >> 3u) & 3u);\n"
-    "  let local = clamp(fract(f.uv), vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));\n"
-    "  let atlas_uv = vec2<f32>((tx + local.x) * 0.125, (ty + local.y) * 0.25);\n"
-    "  let tex = textureSample(atlas_tex, atlas_samp, atlas_uv);\n"
-    "  var lit = tex.rgb * f.light;\n"
-    "  if (f.tile_id == 7u) {\n"
-    "    lit = mix(lit, vec3<f32>(0.28, 0.56, 0.90), 0.18);\n"
-    "  }\n"
-    "  let dist = length(f.world_pos - u.cam_pos.xyz);\n"
-    "  let fog_start = max(48.0, u.cam_pos.w * 0.22);\n"
-    "  let fog_end = max(144.0, u.cam_pos.w * 0.72);\n"
+    "fn sample_voxel_tile(f: VOut) -> vec4<f32> {\n"
+    "  let tx = f32(f.tile_id & 63u);\n"
+    "  let ty = f32((f.tile_id >> 6u) & 31u);\n"
+    "  let is_direct = (f.flags & 32u) != 0u;\n"
+    "  let raw_uv = select(fract(f.uv), f.uv, is_direct);\n"
+    "  let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));\n"
+    "  let atlas_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);\n"
+    "  return textureSample(atlas_tex, atlas_samp, atlas_uv);\n"
+    "}\n"
+    "fn shade_and_fog(rgb: vec3<f32>, f: VOut) -> vec3<f32> {\n"
+    "  let sky_rgb = vec3<f32>(0.055, 0.062, 0.082) + f.sky_blk.x * vec3<f32>(0.945, 0.945, 0.938);\n"
+    "  let blk_rgb = f.sky_blk.y * vec3<f32>(1.08, 0.88, 0.60);\n"
+    "  let light_rgb = max(sky_rgb, blk_rgb) * f.shade_ao;\n"
+    "  let lit = rgb * light_rgb;\n"
+    "  let delta = f.world_pos - u.cam_pos.xyz;\n"
+    "  let dist = max(length(delta.xz), abs(delta.y));\n"
+    "  let fog_start = u.sun_dir.w;\n"
+    "  let fog_end = max(fog_start + 4.0, u.cam_pos.w);\n"
     "  let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);\n"
-    "  let fog = t * t * 0.58;\n"
-    "  return vec4<f32>(mix(lit, vec3<f32>(0.55, 0.78, 0.98), fog), 1.0);\n"
+    "  let fog = t * t * (3.0 - 2.0 * t);\n"
+    "  let horizon = vec3<f32>(0.753, 0.847, 1.000);\n"
+    "  return mix(lit, horizon, fog);\n"
+    "}\n"
+    "@fragment fn fs_opaque(f: VOut) -> @location(0) vec4<f32> {\n"
+    "  let tex = sample_voxel_tile(f);\n"
+    "  if (f.tile_id == 1u) {\n"
+    "    return vec4<f32>(0.04, 0.05, 0.07, 1.0);\n"
+    "  }\n"
+    "  return vec4<f32>(shade_and_fog(tex.rgb, f), 1.0);\n"
+    "}\n"
+    "@fragment fn fs_cutout(f: VOut) -> @location(0) vec4<f32> {\n"
+    "  let tex = sample_voxel_tile(f);\n"
+    "  if (tex.a < 0.5) {\n"
+    "    discard;\n"
+    "  }\n"
+    "  return vec4<f32>(shade_and_fog(tex.rgb, f), 1.0);\n"
+    "}\n"
+    "@fragment fn fs_translucent(f: VOut) -> @location(0) vec4<f32> {\n"
+    "  let tex = sample_voxel_tile(f);\n"
+    "  if (f.tile_id == 0xfffffffeu) {\n"
+    "    let delta = f.world_pos - u.cam_pos.xyz;\n"
+    "    let hdist = length(delta.xz);\n"
+    "    let cfog = clamp((hdist - 120.0) / 140.0, 0.0, 1.0);\n"
+    "    let cloud_rgb = vec3<f32>(0.97, 0.985, 1.00) * f.shade_ao;\n"
+    "    let sky_h = vec3<f32>(0.753, 0.847, 1.000);\n"
+    "    return vec4<f32>(mix(cloud_rgb, sky_h, cfog * 0.7), 0.80 * (1.0 - cfog));\n"
+    "  }\n"
+    "  return vec4<f32>(shade_and_fog(tex.rgb, f), tex.a);\n"
     "}\n";
 
 static const char *HUD_WGSL =
@@ -220,11 +329,15 @@ typedef struct {
     WGPUAdapter adapter;
     WGPUDevice device;
     WGPUQueue queue;
+    WGPUShaderModule sky_shader;
     WGPUShaderModule shader;
     WGPUShaderModule hud_shader;
     WGPUBindGroupLayout bgl;
     WGPUPipelineLayout pipe_layout;
+    WGPURenderPipeline sky_pipeline;
     WGPURenderPipeline pipeline;
+    WGPURenderPipeline cutout_pipeline;
+    WGPURenderPipeline translucent_pipeline;
     WGPURenderPipeline hud_pipeline;
     WGPUBuffer uniform_buf, readback_buf;
     WGPUBuffer hud_vbo, hud_ibo;
@@ -239,6 +352,10 @@ typedef struct {
     uint32_t draw_list[MAX_MESH_SLOTS];
     uint32_t draw_list_count;
     uint8_t draw_list_active;
+    uint32_t cutout_list[MAX_MESH_SLOTS];
+    uint32_t cutout_list_count;
+    uint32_t translucent_list[MAX_MESH_SLOTS];
+    uint32_t translucent_list_count;
     uint32_t width, height;
     uint64_t readback_size;
     char adapter_name[256];
@@ -354,11 +471,15 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
     if (g_host.uniform_buf) g_api.wgpuBufferRelease(g_host.uniform_buf);
     if (g_host.hud_pipeline) g_api.wgpuRenderPipelineRelease(g_host.hud_pipeline);
+    if (g_host.translucent_pipeline) g_api.wgpuRenderPipelineRelease(g_host.translucent_pipeline);
+    if (g_host.cutout_pipeline) g_api.wgpuRenderPipelineRelease(g_host.cutout_pipeline);
     if (g_host.pipeline) g_api.wgpuRenderPipelineRelease(g_host.pipeline);
+    if (g_host.sky_pipeline) g_api.wgpuRenderPipelineRelease(g_host.sky_pipeline);
     if (g_host.pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.pipe_layout);
     if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
     if (g_host.hud_shader) g_api.wgpuShaderModuleRelease(g_host.hud_shader);
     if (g_host.shader) g_api.wgpuShaderModuleRelease(g_host.shader);
+    if (g_host.sky_shader) g_api.wgpuShaderModuleRelease(g_host.sky_shader);
     if (g_host.queue) g_api.wgpuQueueRelease(g_host.queue);
     if (g_host.device) g_api.wgpuDeviceRelease(g_host.device);
     if (g_host.adapter) g_api.wgpuAdapterRelease(g_host.adapter);
@@ -409,13 +530,7 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     g_host.device = dreq.device;
     g_host.queue = g_api.wgpuDeviceGetQueue(g_host.device);
 
-    WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-    wgsl.code = sv(VOXEL_WGSL);
-    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-    smd.nextInChain = &wgsl.chain;
-    g_host.shader = g_api.wgpuDeviceCreateShaderModule(g_host.device, &smd);
-    if (!g_host.shader) return -5;
-
+    /* Shared Bind Group Layout: binding 0 = uniforms, binding 1 = atlas_tex, binding 2 = sampler */
     WGPUBindGroupLayoutEntry bgle[3] = {
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT
     };
@@ -434,6 +549,41 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_host.bgl;
     g_host.pipe_layout = g_api.wgpuDeviceCreatePipelineLayout(g_host.device, &pld);
 
+    /* 1. Sky Dome + Mojang Sun pipeline */
+    WGPUShaderSourceWGSL swgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    swgsl.code = sv(SKY_WGSL);
+    WGPUShaderModuleDescriptor ssmd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    ssmd.nextInChain = &swgsl.chain;
+    g_host.sky_shader = g_api.wgpuDeviceCreateShaderModule(g_host.device, &ssmd);
+    if (!g_host.sky_shader) return -15;
+
+    WGPUColorTargetState sct = WGPU_COLOR_TARGET_STATE_INIT;
+    sct.format = WGPUTextureFormat_BGRA8Unorm; sct.writeMask = WGPUColorWriteMask_All;
+    WGPUFragmentState sfrag = WGPU_FRAGMENT_STATE_INIT;
+    sfrag.module = g_host.sky_shader; sfrag.entryPoint = sv("fs_sky"); sfrag.targetCount = 1; sfrag.targets = &sct;
+    WGPUDepthStencilState sdepth = WGPU_DEPTH_STENCIL_STATE_INIT;
+    sdepth.format = WGPUTextureFormat_Depth24Plus;
+    sdepth.depthWriteEnabled = WGPUOptionalBool_False;
+    sdepth.depthCompare = WGPUCompareFunction_Always;
+
+    WGPURenderPipelineDescriptor srpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    srpd.layout = g_host.pipe_layout;
+    srpd.vertex.module = g_host.sky_shader; srpd.vertex.entryPoint = sv("vs_sky");
+    srpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    srpd.primitive.frontFace = WGPUFrontFace_CCW; srpd.primitive.cullMode = WGPUCullMode_None;
+    srpd.depthStencil = &sdepth; srpd.multisample.count = 1; srpd.multisample.mask = 0xFFFFFFFFu;
+    srpd.fragment = &sfrag;
+    g_host.sky_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &srpd);
+    if (!g_host.sky_pipeline) return -16;
+
+    /* 2, 3, 4. Voxel Opaque + Cutout + Translucent pipelines */
+    WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wgsl.code = sv(VOXEL_WGSL);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = &wgsl.chain;
+    g_host.shader = g_api.wgpuDeviceCreateShaderModule(g_host.device, &smd);
+    if (!g_host.shader) return -5;
+
     WGPUVertexAttribute attrs[5] = {
         { NULL, WGPUVertexFormat_Float32x3, 0,  0 }, { NULL, WGPUVertexFormat_Float32x2, 12, 1 },
         { NULL, WGPUVertexFormat_Uint32,    20, 2 }, { NULL, WGPUVertexFormat_Float32,   24, 3 },
@@ -442,10 +592,11 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     vbl.stepMode = WGPUVertexStepMode_Vertex; vbl.arrayStride = 32; vbl.attributeCount = 5; vbl.attributes = attrs;
 
+    /* Pass 2: Opaque */
     WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
     ct.format = WGPUTextureFormat_BGRA8Unorm; ct.writeMask = WGPUColorWriteMask_All;
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = g_host.shader; frag.entryPoint = sv("fs_main"); frag.targetCount = 1; frag.targets = &ct;
+    frag.module = g_host.shader; frag.entryPoint = sv("fs_opaque"); frag.targetCount = 1; frag.targets = &ct;
     WGPUDepthStencilState depth = WGPU_DEPTH_STENCIL_STATE_INIT;
     depth.format = WGPUTextureFormat_Depth24Plus; depth.depthWriteEnabled = WGPUOptionalBool_True;
     depth.depthCompare = WGPUCompareFunction_Less;
@@ -461,7 +612,40 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     g_host.pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &rpd);
     if (!g_host.pipeline) return -6;
 
-    /* Crisp alpha-blended 2D HUD overlay pipeline reusing the main bind group & atlas. */
+    /* Pass 3: Cutout (double-sided alpha-test for Fancy leaves, short grass, ferns, flowers, torches) */
+    WGPUFragmentState cfrag = WGPU_FRAGMENT_STATE_INIT;
+    cfrag.module = g_host.shader; cfrag.entryPoint = sv("fs_cutout"); cfrag.targetCount = 1; cfrag.targets = &ct;
+    WGPURenderPipelineDescriptor crpd = rpd;
+    crpd.primitive.cullMode = WGPUCullMode_None;
+    crpd.fragment = &cfrag;
+    g_host.cutout_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &crpd);
+    if (!g_host.cutout_pipeline) return -17;
+
+    /* Pass 4: Translucent (alpha-blended water, ice, stained glass, 3D Vanilla Fancy clouds) */
+    WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
+    blend.color.operation = WGPUBlendOperation_Add;
+    blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
+    blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    blend.alpha.operation = WGPUBlendOperation_Add;
+    blend.alpha.srcFactor = WGPUBlendFactor_One;
+    blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+
+    WGPUColorTargetState tct = WGPU_COLOR_TARGET_STATE_INIT;
+    tct.format = WGPUTextureFormat_BGRA8Unorm; tct.writeMask = WGPUColorWriteMask_All; tct.blend = &blend;
+    WGPUFragmentState tfrag = WGPU_FRAGMENT_STATE_INIT;
+    tfrag.module = g_host.shader; tfrag.entryPoint = sv("fs_translucent"); tfrag.targetCount = 1; tfrag.targets = &tct;
+    WGPUDepthStencilState tdepth = WGPU_DEPTH_STENCIL_STATE_INIT;
+    tdepth.format = WGPUTextureFormat_Depth24Plus; tdepth.depthWriteEnabled = WGPUOptionalBool_False;
+    tdepth.depthCompare = WGPUCompareFunction_Less;
+
+    WGPURenderPipelineDescriptor trpd = rpd;
+    trpd.primitive.cullMode = WGPUCullMode_Back;
+    trpd.depthStencil = &tdepth;
+    trpd.fragment = &tfrag;
+    g_host.translucent_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &trpd);
+    if (!g_host.translucent_pipeline) return -18;
+
+    /* 5. Real Mojang 2D HUD overlay pipeline */
     WGPUShaderSourceWGSL hwgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     hwgsl.code = sv(HUD_WGSL);
     WGPUShaderModuleDescriptor hsmd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
@@ -476,14 +660,6 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     };
     WGPUVertexBufferLayout hvbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     hvbl.stepMode = WGPUVertexStepMode_Vertex; hvbl.arrayStride = 32; hvbl.attributeCount = 3; hvbl.attributes = hattrs;
-
-    WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
-    blend.color.operation = WGPUBlendOperation_Add;
-    blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-    blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-    blend.alpha.operation = WGPUBlendOperation_Add;
-    blend.alpha.srcFactor = WGPUBlendFactor_One;
-    blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
 
     WGPUColorTargetState hct = WGPU_COLOR_TARGET_STATE_INIT;
     hct.format = WGPUTextureFormat_BGRA8Unorm; hct.writeMask = WGPUColorWriteMask_All; hct.blend = &blend;
@@ -550,7 +726,7 @@ int32_t wgpu_host_upload_atlas(const uint8_t *rgba, size_t len, uint32_t w, uint
     g_api.wgpuQueueWriteTexture(g_host.queue, &dst, rgba, len, &layout, &ext);
 
     WGPUBindGroupEntry e[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
-    e[0].binding = 0; e[0].buffer = g_host.uniform_buf; e[0].size = 96;
+    e[0].binding = 0; e[0].buffer = g_host.uniform_buf; e[0].size = UNIFORM_BYTES;
     e[1].binding = 1; e[1].textureView = g_host.atlas_view;
     e[2].binding = 2; e[2].sampler = g_host.sampler;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -614,6 +790,30 @@ int32_t wgpu_host_set_draw_list(const uint8_t *slots_le, size_t len, uint32_t co
     return 0;
 }
 
+int32_t wgpu_host_set_cutout_draw_list(const uint8_t *slots_le, size_t len, uint32_t count) {
+    if (!g_host.device) return -1;
+    if (count == 0 || !slots_le || len < (size_t)count * 4u) {
+        g_host.cutout_list_count = 0;
+        return 0;
+    }
+    if (count > MAX_MESH_SLOTS) count = MAX_MESH_SLOTS;
+    memcpy(g_host.cutout_list, slots_le, (size_t)count * 4u);
+    g_host.cutout_list_count = count;
+    return 0;
+}
+
+int32_t wgpu_host_set_translucent_draw_list(const uint8_t *slots_le, size_t len, uint32_t count) {
+    if (!g_host.device) return -1;
+    if (count == 0 || !slots_le || len < (size_t)count * 4u) {
+        g_host.translucent_list_count = 0;
+        return 0;
+    }
+    if (count > MAX_MESH_SLOTS) count = MAX_MESH_SLOTS;
+    memcpy(g_host.translucent_list, slots_le, (size_t)count * 4u);
+    g_host.translucent_list_count = count;
+    return 0;
+}
+
 int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount) {
     if (!g_host.device) return -1;
     if (g_host.hud_ibo) { g_api.wgpuBufferRelease(g_host.hud_ibo); g_host.hud_ibo = NULL; }
@@ -641,15 +841,27 @@ int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *i
     return 0;
 }
 
+static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uint32_t count) {
+    for (uint32_t j = 0; j < count; j++) {
+        uint32_t slot = list[j];
+        if (slot >= MAX_MESH_SLOTS) continue;
+        MeshSlot *ms = &g_host.meshes[slot];
+        if (!ms->active || !ms->vbo || !ms->ibo || ms->index_count == 0) continue;
+        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, ms->vbo, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, ms->ibo, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+        g_api.wgpuRenderPassEncoderDrawIndexed(pass, ms->index_count, 1, 0, 0, 0);
+    }
+}
+
 static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, int do_readback, uint32_t bpr) {
-    if (!g_host.device || !g_host.bind_group || ulen < 96) return -1;
+    if (!g_host.device || !g_host.bind_group || ulen < UNIFORM_BYTES) return -1;
     g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, 0, uni, ulen);
 
     WGPUCommandEncoder enc = g_api.wgpuDeviceCreateCommandEncoder(g_host.device, NULL);
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     ca.view = view; ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
     ca.loadOp = WGPULoadOp_Clear; ca.storeOp = WGPUStoreOp_Store;
-    ca.clearValue = (WGPUColor){ 0.55, 0.78, 0.98, 1.0 };
+    ca.clearValue = (WGPUColor){ 0.471, 0.655, 1.0, 1.0 };
 
     WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
     da.view = g_host.depth_view; da.depthLoadOp = WGPULoadOp_Clear;
@@ -659,18 +871,18 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     rp.colorAttachmentCount = 1; rp.colorAttachments = &ca; rp.depthStencilAttachment = &da;
 
     WGPURenderPassEncoder pass = g_api.wgpuCommandEncoderBeginRenderPass(enc, &rp);
-    g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.pipeline);
     g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL);
+
+    /* Pass 1: Vanilla Overworld Sky Dome + Mojang Sun */
+    if (g_host.sky_pipeline) {
+        g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.sky_pipeline);
+        g_api.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    }
+
+    /* Pass 2: Opaque Terrain + Avatars + Selection Outline */
+    g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.pipeline);
     if (g_host.draw_list_active) {
-        for (uint32_t j = 0; j < g_host.draw_list_count; j++) {
-            uint32_t slot = g_host.draw_list[j];
-            if (slot >= MAX_MESH_SLOTS) continue;
-            MeshSlot *ms = &g_host.meshes[slot];
-            if (!ms->active || !ms->vbo || !ms->ibo || ms->index_count == 0) continue;
-            g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, ms->vbo, 0, WGPU_WHOLE_SIZE);
-            g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, ms->ibo, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
-            g_api.wgpuRenderPassEncoderDrawIndexed(pass, ms->index_count, 1, 0, 0, 0);
-        }
+        draw_slot_list(pass, g_host.draw_list, g_host.draw_list_count);
     } else {
         for (uint32_t i = 0; i < g_host.max_slot_used && i < MAX_MESH_SLOTS; i++) {
             MeshSlot *ms = &g_host.meshes[i];
@@ -680,13 +892,27 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
             g_api.wgpuRenderPassEncoderDrawIndexed(pass, ms->index_count, 1, 0, 0, 0);
         }
     }
+
+    /* Pass 3: Cutout (Fancy leaves, grass, ferns, flowers, torches, glass) */
+    if (g_host.cutout_pipeline && g_host.cutout_list_count > 0) {
+        g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.cutout_pipeline);
+        draw_slot_list(pass, g_host.cutout_list, g_host.cutout_list_count);
+    }
+
+    /* Pass 4: Translucent (water, ice, stained glass, 3D Vanilla Fancy clouds) */
+    if (g_host.translucent_pipeline && g_host.translucent_list_count > 0) {
+        g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.translucent_pipeline);
+        draw_slot_list(pass, g_host.translucent_list, g_host.translucent_list_count);
+    }
+
+    /* Pass 5: Real Mojang 2D HUD */
     if (g_host.hud_pipeline && g_host.hud_vbo && g_host.hud_ibo && g_host.hud_index_count > 0) {
         g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.hud_pipeline);
-        g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL);
         g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_host.hud_vbo, 0, WGPU_WHOLE_SIZE);
         g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, g_host.hud_ibo, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
         g_api.wgpuRenderPassEncoderDrawIndexed(pass, g_host.hud_index_count, 1, 0, 0, 0);
     }
+
     g_api.wgpuRenderPassEncoderEnd(pass);
     g_api.wgpuRenderPassEncoderRelease(pass);
 

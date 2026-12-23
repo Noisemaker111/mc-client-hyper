@@ -4,7 +4,6 @@
 namespace voxel_client
 
 pub const RAYCAST_REACH_BLOCKS: f32 = 5.0f32
-pub const SELECTION_GPU_SLOT: u32 = 2041u32
 
 pub const PLAYER_HALF_WIDTH: f32 = 0.3f32
 pub const PLAYER_HEIGHT: f32 = 1.8f32
@@ -49,7 +48,7 @@ pub struct RaycastHit {
     pub ny: i32
     pub nz: i32
     pub face_id: i32
-    pub block: u8
+    pub state_id: u16
     pub dist: f32
     pub cursor_x: f32
     pub cursor_y: f32
@@ -67,6 +66,7 @@ priv fn clamp01(v: f32) -> f32 {
 /// MC 1.21.1 face ID, parametric distance, and sub-block cursor coordinates `[0, 1]`.
 pub fn raycast_world(
     world: VoxelWorld,
+    reg: BakedRegistry,
     origin: math.Vec3,
     dir: math.Vec3,
     max_dist: f32,
@@ -82,8 +82,8 @@ pub fn raycast_world(
     let iz = floor_f32_to_i32(origin.z)
 
     // Check if eye is already inside a solid block.
-    let start_blk = world.get_block(ix, iy, iz)
-    if block_is_solid_collider(start_blk) {
+    let start_st = world.get_block(ix, iy, iz)
+    if reg.is_solid_collider(start_st) {
         let ax = d.x.abs()
         let ay = d.y.abs()
         let az = d.z.abs()
@@ -103,7 +103,7 @@ pub fn raycast_world(
             ny,
             nz,
             face_id: normal_to_mc_face(nx, ny, nz),
-            block: start_blk,
+            state_id: start_st,
             dist: 0.0f32,
             cursor_x: clamp01(origin.x - ix.to_f32()),
             cursor_y: clamp01(origin.y - iy.to_f32()),
@@ -181,8 +181,8 @@ pub fn raycast_world(
             nz = -step_z
         }
 
-        let blk = world.get_block(ix, iy, iz)
-        if block_is_solid_collider(blk) {
+        let st = world.get_block(ix, iy, iz)
+        if reg.is_solid_collider(st) {
             let hx = origin.x + d.x * t
             let hy = origin.y + d.y * t
             let hz = origin.z + d.z * t
@@ -194,7 +194,7 @@ pub fn raycast_world(
                 ny,
                 nz,
                 face_id: normal_to_mc_face(nx, ny, nz),
-                block: blk,
+                state_id: st,
                 dist: t,
                 cursor_x: clamp01(hx - ix.to_f32()),
                 cursor_y: clamp01(hy - iy.to_f32()),
@@ -214,10 +214,11 @@ priv fn push_beam_quad(
     p3: (f32, f32, f32),
 ) {
     let base: u32 = verts.len().to_u32()
-    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0f32, v: 0.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, normal_dir: 0u32 })
-    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0f32, v: 1.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, normal_dir: 0u32 })
-    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0f32, v: 1.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, normal_dir: 0u32 })
-    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0f32, v: 0.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, normal_dir: 0u32 })
+    let meta = pack_vertex_meta(0u32, PASS_OPAQUE, true, 255u8, 0u8)
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: 0.0f32, v: 0.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, packed_meta: meta })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: 0.0f32, v: 1.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, packed_meta: meta })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: 1.0f32, v: 1.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, packed_meta: meta })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: 1.0f32, v: 0.0f32, tile_id: TILE_OUTLINE, light: 1.0f32, packed_meta: meta })
     inds.push(base)
     inds.push(base + 1u32)
     inds.push(base + 2u32)
@@ -354,7 +355,7 @@ pub fn player_aabb_intersects_block(feet: math.Vec3, bx: i32, by: i32, bz: i32) 
 }
 
 /// Returns `true` if any solid block in `world` overlaps the player AABB at `(cx, feet_y, cz)`.
-pub fn aabb_collides_world(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
+pub fn aabb_collides_world(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32) -> bool {
     let eps: f32 = 0.001f32
     let x0 = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + eps)
     let x1 = floor_f32_to_i32(cx + PLAYER_HALF_WIDTH - eps)
@@ -369,7 +370,7 @@ pub fn aabb_collides_world(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> 
         while bz <= z1 {
             let bx = x0
             while bx <= x1 {
-                if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                if reg.is_solid_collider(world.get_block(bx, by, bz)) {
                     return true
                 }
                 bx += 1
@@ -382,7 +383,7 @@ pub fn aabb_collides_world(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> 
 }
 
 /// Returns `true` if solid ground exists immediately beneath the player's footprint at `(cx, feet_y, cz)`.
-priv fn aabb_has_ground_support(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
+priv fn aabb_has_ground_support(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32) -> bool {
     let eps: f32 = 0.001f32
     let x0 = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + eps)
     let x1 = floor_f32_to_i32(cx + PLAYER_HALF_WIDTH - eps)
@@ -394,7 +395,7 @@ priv fn aabb_has_ground_support(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32
     while bz <= z1 {
         let bx = x0
         while bx <= x1 {
-            if block_is_solid_collider(world.get_block(bx, by, bz)) {
+            if reg.is_solid_collider(world.get_block(bx, by, bz)) {
                 return true
             }
             bx += 1
@@ -404,7 +405,7 @@ priv fn aabb_has_ground_support(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32
     false
 }
 
-priv fn resolve_axis_y(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dy: f32) -> (f32, bool, bool) {
+priv fn resolve_axis_y(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32, dy: f32) -> (f32, bool, bool) {
     if dy.abs() < 1e-7f32 {
         return (feet_y, false, false)
     }
@@ -426,7 +427,7 @@ priv fn resolve_axis_y(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dy: f32
             while bz <= z1 {
                 let bx = x0
                 while bx <= x1 {
-                    if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                    if reg.is_solid_collider(world.get_block(bx, by, bz)) {
                         let block_top = (by + 1).to_f32()
                         if block_top <= feet_y + 0.05f32 && (!hit || block_top > best_top) {
                             best_top = block_top
@@ -446,7 +447,6 @@ priv fn resolve_axis_y(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dy: f32
         return (next_y, false, false)
     }
 
-    // Moving upward (+Y): check ceiling against head top.
     let y_lo = floor_f32_to_i32(feet_y + PLAYER_HEIGHT - 0.01f32)
     let y_hi = floor_f32_to_i32(next_y + PLAYER_HEIGHT)
     let hit = false
@@ -457,7 +457,7 @@ priv fn resolve_axis_y(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dy: f32
         while bz <= z1 {
             let bx = x0
             while bx <= x1 {
-                if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                if reg.is_solid_collider(world.get_block(bx, by, bz)) {
                     let clamped_feet = by.to_f32() - PLAYER_HEIGHT - 0.001f32
                     if clamped_feet >= feet_y - 0.05f32 && (!hit || clamped_feet < best_feet) {
                         best_feet = clamped_feet
@@ -477,7 +477,7 @@ priv fn resolve_axis_y(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dy: f32
     (next_y, false, false)
 }
 
-priv fn resolve_axis_x(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dx: f32) -> (f32, bool) {
+priv fn resolve_axis_x(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32, dx: f32) -> (f32, bool) {
     if dx.abs() < 1e-7f32 {
         return (cx, false)
     }
@@ -497,7 +497,7 @@ priv fn resolve_axis_x(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dx: f32
             while by <= y1 {
                 let bz = z0
                 while bz <= z1 {
-                    if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                    if reg.is_solid_collider(world.get_block(bx, by, bz)) {
                         let clamped = bx.to_f32() - PLAYER_HALF_WIDTH - 0.001f32
                         if clamped >= cx - 0.05f32 {
                             return (clamped, true)
@@ -520,7 +520,7 @@ priv fn resolve_axis_x(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dx: f32
         while by <= y1 {
             let bz = z0
             while bz <= z1 {
-                if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                if reg.is_solid_collider(world.get_block(bx, by, bz)) {
                     let clamped = (bx + 1).to_f32() + PLAYER_HALF_WIDTH + 0.001f32
                     if clamped <= cx + 0.05f32 {
                         return (clamped, true)
@@ -535,7 +535,7 @@ priv fn resolve_axis_x(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dx: f32
     (next_x, false)
 }
 
-priv fn resolve_axis_z(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dz: f32) -> (f32, bool) {
+priv fn resolve_axis_z(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32, dz: f32) -> (f32, bool) {
     if dz.abs() < 1e-7f32 {
         return (cz, false)
     }
@@ -555,7 +555,7 @@ priv fn resolve_axis_z(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dz: f32
             while by <= y1 {
                 let bx = x0
                 while bx <= x1 {
-                    if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                    if reg.is_solid_collider(world.get_block(bx, by, bz)) {
                         let clamped = bz.to_f32() - PLAYER_HALF_WIDTH - 0.001f32
                         if clamped >= cz - 0.05f32 {
                             return (clamped, true)
@@ -578,7 +578,7 @@ priv fn resolve_axis_z(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dz: f32
         while by <= y1 {
             let bx = x0
             while bx <= x1 {
-                if block_is_solid_collider(world.get_block(bx, by, bz)) {
+                if reg.is_solid_collider(world.get_block(bx, by, bz)) {
                     let clamped = (bz + 1).to_f32() + PLAYER_HALF_WIDTH + 0.001f32
                     if clamped <= cz + 0.05f32 {
                         return (clamped, true)
@@ -598,6 +598,7 @@ priv fn resolve_axis_z(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32, dz: f32
 pub fn PlayerPhysics.step(
     mut p: PlayerPhysics,
     world: VoxelWorld,
+    reg: BakedRegistry,
     flat_forward: math.Vec3,
     right: math.Vec3,
     input: PlayerControlInput,
@@ -611,7 +612,6 @@ pub fn PlayerPhysics.step(
     }
     p.time_sec += dt
 
-    // Detect F key or double-tap Space to toggle flying mode.
     let jump_rising = input.jump_up && !p.prev_jump_down
     p.prev_jump_down = input.jump_up
 
@@ -674,9 +674,8 @@ pub fn PlayerPhysics.step(
         }
     }
 
-    // 1. Resolve vertical axis (Y) first for accurate ground/ceiling contact.
     let dy = p.vel.y * dt
-    let (ny, hit_y, landed) = resolve_axis_y(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dy)
+    let (ny, hit_y, landed) = resolve_axis_y(world, reg, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dy)
     p.feet_pos.y = ny
     if hit_y {
         p.vel.y = 0.0f32
@@ -688,32 +687,30 @@ pub fn PlayerPhysics.step(
     } else if dy > 0.0f32 {
         p.on_ground = false
     } else {
-        p.on_ground = aabb_has_ground_support(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
+        p.on_ground = aabb_has_ground_support(world, reg, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
     }
 
-    // 2. Resolve X axis with sneak edge-guard when walking on ground.
     let dx = p.vel.x * dt
     if p.sneaking && p.on_ground && dx.abs() > 1e-6f32 {
-        if !aabb_has_ground_support(world, p.feet_pos.x + dx, p.feet_pos.y, p.feet_pos.z) {
+        if !aabb_has_ground_support(world, reg, p.feet_pos.x + dx, p.feet_pos.y, p.feet_pos.z) {
             dx = 0.0f32
             p.vel.x = 0.0f32
         }
     }
-    let (nx, hit_x) = resolve_axis_x(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dx)
+    let (nx, hit_x) = resolve_axis_x(world, reg, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dx)
     p.feet_pos.x = nx
     if hit_x {
         p.vel.x = 0.0f32
     }
 
-    // 3. Resolve Z axis with sneak edge-guard when walking on ground.
     let dz = p.vel.z * dt
     if p.sneaking && p.on_ground && dz.abs() > 1e-6f32 {
-        if !aabb_has_ground_support(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z + dz) {
+        if !aabb_has_ground_support(world, reg, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z + dz) {
             dz = 0.0f32
             p.vel.z = 0.0f32
         }
     }
-    let (nz, hit_z) = resolve_axis_z(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dz)
+    let (nz, hit_z) = resolve_axis_z(world, reg, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dz)
     p.feet_pos.z = nz
     if hit_z {
         p.vel.z = 0.0f32

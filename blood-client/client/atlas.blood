@@ -1,17 +1,63 @@
-/// Real Minecraft 1.21.1 block texture atlas loader using pure-Blood `pkg/zip` + `pkg/image`.
-/// Extracts official 16x16 `assets/minecraft/textures/block/*.png` and `steve.png` directly
-/// from the player's local Minecraft 1.21.1 client JAR (`--assets <path/to/client.jar>` or
-/// automatic standard cache discovery), applies authentic Vanilla biome colormaps to
-/// grayscale grass/foliage/water textures, and packs an 8x4 (128x64 RGBA8) GPU texture atlas.
-/// Includes a tiny minimal solid-color fallback ONLY for unit tests with no JAR on disk.
+/// Real Mojang Minecraft 1.21.1 dynamic GPU texture atlas & GUI/environment sprite loader
+/// using pure-Blood `pkg/zip` + `pkg/image`.
+///
+/// Atlas layout (`1024 x 1024` RGBA8, single GPU texture):
+///   - Top half (`y = 0..511`, `64 x 32 = 2,048` tiles of `16 x 16` px):
+///       * Tile 0: missing-texture sentinel
+///       * Tile 1: wireframe selection outline
+///       * Tiles 2..4: real `steve.png` head/body/legs
+///       * Tiles 5..2047: dynamically packed real `16x16` `assets/minecraft/textures/block/*.png`
+///         referenced by Mojang `blockstates/*.json` + `models/block/*.json`, preserving true PNG
+///         alpha channels (cutout & translucent) and applying authentic Vanilla `colormap/grass.png`
+///         and `colormap/foliage.png` biome tints!
+///   - Bottom half (`y = 512..1023`, exact 1:1 Mojang sprite pixels, zero scaling/distortion):
+///       * `(0, 512, 182x22)`:   `assets/minecraft/textures/gui/sprites/hud/hotbar.png`
+///       * `(192, 512, 24x23)`:  `assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png`
+///       * `(224, 512, 15x15)`:  `assets/minecraft/textures/gui/sprites/hud/crosshair.png`
+///       * `(256, 512, 32x32)`:  `assets/minecraft/textures/environment/sun.png`
+///       * `(0, 560, 256x256)`:  `assets/minecraft/textures/environment/clouds.png`
 namespace voxel_client
 
-pub const ATLAS_TILES_PER_ROW: u32 = 8u32
-pub const ATLAS_ROWS: u32 = 4u32
-pub const ATLAS_TILE_COUNT: u32 = 32u32
+pub const ATLAS_TILES_PER_ROW: u32 = 64u32
+pub const ATLAS_TILE_ROWS: u32 = 32u32
+pub const ATLAS_MAX_TILES: u32 = 2_048u32
 pub const ATLAS_TILE_PX: u32 = 16u32
-pub const ATLAS_WIDTH: u32 = 128u32
-pub const ATLAS_HEIGHT: u32 = 64u32
+pub const ATLAS_WIDTH: u32 = 1_024u32
+pub const ATLAS_HEIGHT: u32 = 1_024u32
+
+// Reserved fixed tile IDs inside the top 64x32 block-tile region.
+pub const TILE_MISSING: u32 = 0u32
+pub const TILE_OUTLINE: u32 = 1u32
+pub const TILE_PLAYER_HEAD: u32 = 2u32
+pub const TILE_PLAYER_BODY: u32 = 3u32
+pub const TILE_PLAYER_LEGS: u32 = 4u32
+pub const TILE_DYNAMIC_START: u32 = 5u32
+
+// Exact pixel rectangles of official Mojang GUI & environment sprites inside the 1024x1024 atlas.
+pub const SPRITE_HOTBAR_X: u32 = 0u32
+pub const SPRITE_HOTBAR_Y: u32 = 512u32
+pub const SPRITE_HOTBAR_W: u32 = 182u32
+pub const SPRITE_HOTBAR_H: u32 = 22u32
+
+pub const SPRITE_HOTBAR_SEL_X: u32 = 192u32
+pub const SPRITE_HOTBAR_SEL_Y: u32 = 512u32
+pub const SPRITE_HOTBAR_SEL_W: u32 = 24u32
+pub const SPRITE_HOTBAR_SEL_H: u32 = 23u32
+
+pub const SPRITE_CROSSHAIR_X: u32 = 224u32
+pub const SPRITE_CROSSHAIR_Y: u32 = 512u32
+pub const SPRITE_CROSSHAIR_W: u32 = 15u32
+pub const SPRITE_CROSSHAIR_H: u32 = 15u32
+
+pub const SPRITE_SUN_X: u32 = 256u32
+pub const SPRITE_SUN_Y: u32 = 512u32
+pub const SPRITE_SUN_W: u32 = 32u32
+pub const SPRITE_SUN_H: u32 = 32u32
+
+pub const SPRITE_CLOUDS_X: u32 = 0u32
+pub const SPRITE_CLOUDS_Y: u32 = 560u32
+pub const SPRITE_CLOUDS_W: u32 = 256u32
+pub const SPRITE_CLOUDS_H: u32 = 256u32
 
 @derive(Copy, Eq, Show)
 pub enum AtlasError {
@@ -21,15 +67,30 @@ pub enum AtlasError {
     NoJarFound
 }
 
-/// Summary of how the GPU texture atlas was built.
-pub struct LoadedAtlas {
-    pub img: image.Image
+/// Complete real-Mojang-assets bundle loaded from `1.21.1/client.jar`.
+pub struct LoadedVanillaAssets {
+    pub atlas_img: image.Image
+    pub registry: BakedRegistry
+    pub clouds_bitmap: Vec<u8> // 256x256 alpha mask from `environment/clouds.png` (1 = cloud cell)
+    pub has_real_hud_sprites: bool
+    pub has_real_sun: bool
+    pub has_real_clouds: bool
     pub source_label: str
     pub jar_tiles_loaded: u64
-    pub png_roundtrip_bytes: u64
+    pub jar_bytes_len: u64
 }
 
-priv fn set_rgba(mut pixels: [u8], width: u32, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+pub fn jar_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 65_535u64,
+        max_archive_bytes: 268_435_456u64,
+        max_entry_bytes: 67_108_864u64,
+        max_inflated_bytes: 268_435_456u64,
+        max_inflate_bytes: 268_435_456u64,
+    }
+}
+
+priv fn set_rgba_at(mut pixels: [u8], width: u32, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
     let idx: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
     pixels[idx] = r
     pixels[idx + 1u64] = g
@@ -47,84 +108,20 @@ priv fn blend_u8(bg: u8, fg: u8, alpha: u8) -> u8 {
     ((fg.to_u32() * a + bg.to_u32() * inv + 127u32) / 255u32).to_u8()
 }
 
-/// Tiny solid-color fallback palette used ONLY when no real Minecraft 1.21.1 client JAR is present
-/// (for isolated headless unit tests).
-priv fn fallback_tile_rgb(tile_id: u32) -> (u8, u8, u8) {
-    if tile_id == TILE_GRASS_TOP { return (112u8, 174u8, 76u8) }
-    if tile_id == TILE_GRASS_SIDE { return (128u8, 112u8, 72u8) }
-    if tile_id == TILE_DIRT { return (134u8, 96u8, 67u8) }
-    if tile_id == TILE_STONE { return (125u8, 125u8, 125u8) }
-    if tile_id == TILE_OAK_LOG_SIDE { return (108u8, 84u8, 52u8) }
-    if tile_id == TILE_OAK_LOG_TOP { return (166u8, 134u8, 86u8) }
-    if tile_id == TILE_OAK_LEAVES { return (72u8, 136u8, 48u8) }
-    if tile_id == TILE_WATER { return (63u8, 118u8, 228u8) }
-    if tile_id == TILE_SAND { return (219u8, 207u8, 163u8) }
-    if tile_id == TILE_COBBLESTONE { return (122u8, 122u8, 122u8) }
-    if tile_id == TILE_OAK_PLANKS { return (162u8, 130u8, 78u8) }
-    if tile_id == TILE_GOLD_ORE { return (184u8, 162u8, 96u8) }
-    if tile_id == TILE_LANTERN { return (242u8, 202u8, 116u8) }
-    if tile_id == TILE_BEDROCK { return (64u8, 64u8, 64u8) }
-    if tile_id == TILE_PLAYER_HEAD { return (198u8, 152u8, 118u8) }
-    if tile_id == TILE_PLAYER_BODY { return (32u8, 156u8, 172u8) }
-    if tile_id == TILE_DEEPSLATE { return (76u8, 78u8, 84u8) }
-    if tile_id == TILE_COAL_ORE { return (84u8, 84u8, 84u8) }
-    if tile_id == TILE_IRON_ORE { return (154u8, 136u8, 122u8) }
-    if tile_id == TILE_DIAMOND_ORE { return (96u8, 192u8, 196u8) }
-    if tile_id == TILE_BRICKS { return (150u8, 84u8, 68u8) }
-    if tile_id == TILE_GLASS { return (196u8, 226u8, 240u8) }
-    if tile_id == TILE_GRAVEL { return (130u8, 126u8, 124u8) }
-    if tile_id == TILE_OUTLINE { return (16u8, 18u8, 24u8) }
-    if tile_id == TILE_SNOW { return (244u8, 248u8, 250u8) }
-    if tile_id == TILE_ICE { return (148u8, 192u8, 242u8) }
-    if tile_id == TILE_SPRUCE_LOG { return (72u8, 52u8, 34u8) }
-    if tile_id == TILE_SPRUCE_LEAVES { return (78u8, 118u8, 78u8) }
-    if tile_id == TILE_GRANITE { return (152u8, 108u8, 92u8) }
-    if tile_id == TILE_DIORITE { return (196u8, 196u8, 198u8) }
-    if tile_id == TILE_ANDESITE { return (136u8, 138u8, 138u8) }
-    if tile_id == TILE_CLAY { return (160u8, 166u8, 178u8) }
-    (128u8, 128u8, 128u8)
-}
-
-priv fn fill_solid_tile(mut pixels: [u8], tile_id: u32, r: u8, g: u8, b: u8) {
-    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
-    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
-    for ty in 0u32..ATLAS_TILE_PX {
-        for tx in 0u32..ATLAS_TILE_PX {
-            set_rgba(mut pixels, ATLAS_WIDTH, ox + tx, oy + ty, r, g, b, 255u8)
-        }
-    }
-}
-
-/// Generates a minimal solid-color 128x64 RGBA8 fallback atlas for unit tests without a JAR on disk.
-pub fn build_atlas_image() -> image.Image {
-    let total: u64 = ATLAS_WIDTH.to_u64() * ATLAS_HEIGHT.to_u64() * 4u64
-    let pixels: Vec<u8> = Vec.with_capacity(total)
-    for _ in 0u64..total {
-        pixels.push(255u8)
-    }
-    for tile in 0u32..ATLAS_TILE_COUNT {
-        let (r, g, b) = fallback_tile_rgb(tile)
-        fill_solid_tile(mut pixels.items.slice_mut(0u64, total), tile, r, g, b)
-    }
-    image.Image { w: ATLAS_WIDTH, h: ATLAS_HEIGHT, pixels }
-}
-
-priv fn jar_zip_options() -> zip.Options {
-    zip.Options {
-        max_entries: 65_535u64,
-        max_archive_bytes: 268_435_456u64,
-        max_entry_bytes: 67_108_864u64,
-        max_inflated_bytes: 268_435_456u64,
-        max_inflate_bytes: 67_108_864u64,
-    }
-}
-
-priv fn decode_jar_png(archive: zip.Archive, opts: zip.Options, entry_path: str) -> Option<image.Image> {
-    let raw_res = try archive.bytes(entry_path, opts)
-    let .Ok(raw) = raw_res else {
+/// Decodes a PNG from `archive` using a reused scratch buffer.
+pub fn decode_jar_png_into(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    entry_path: str,
+) -> Option<image.Image> {
+    raw_buf.clear()
+    let raw_res = try archive.bytes_into(entry_path, opts, mut scratch, mut raw_buf)
+    let .Ok(_n) = raw_res else {
         return .None
     }
-    let img_res = try image.decode(raw.view_of(), image.Caps.default())
+    let img_res = try image.decode(raw_buf.view_of(), image.Caps.default())
     let .Ok(img) = img_res else {
         return .None
     }
@@ -134,79 +131,41 @@ priv fn decode_jar_png(archive: zip.Archive, opts: zip.Options, entry_path: str)
     .Some(img)
 }
 
-/// Blits the top 16x16 frame of a decoded Vanilla PNG into `tile_id` with optional RGB biome tint
-/// and opaque background color for alpha cutouts (e.g. leaves, glass).
-priv fn blit_tile_tinted(
-    mut dst: [u8],
-    tile_id: u32,
-    src: image.Image,
-    tint_r: u8,
-    tint_g: u8,
-    tint_b: u8,
-    bg_r: u8,
-    bg_g: u8,
-    bg_b: u8,
-) {
-    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
-    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
-    let src_w = src.w
-    // Animated strips like `water_still.png` are 16x512; always sample the first square frame (src_w x src_w).
-    let frame_h = if src.h >= src_w { src_w } else { src.h }
+/// Samples an `(r, g, b)` color from a `256x256` Mojang biome colormap (`grass.png` / `foliage.png`)
+/// using Vanilla Minecraft's `(temperature, downfall)` triangle indexing.
+priv fn sample_colormap(img: image.Image, temp: f32, downfall: f32) -> (u8, u8, u8) {
+    let adj_rain = downfall * temp
+    let fx = (1.0f32 - temp) * (img.w - 1u32).to_f32()
+    let fy = (1.0f32 - adj_rain) * (img.h - 1u32).to_f32()
+    let ix = if fx < 0.0f32 { 0u32 } else if fx.to_u32() >= img.w { img.w - 1u32 } else { fx.to_u32() }
+    let iy = if fy < 0.0f32 { 0u32 } else if fy.to_u32() >= img.h { img.h - 1u32 } else { fy.to_u32() }
+    let off: u64 = (iy.to_u64() * img.w.to_u64() + ix.to_u64()) * 4u64
+    (img.pixels[off], img.pixels[off + 1u64], img.pixels[off + 2u64])
+}
 
-    for ty in 0u32..ATLAS_TILE_PX {
-        let sy = (ty * frame_h) / ATLAS_TILE_PX
-        for tx in 0u32..ATLAS_TILE_PX {
-            let sx = (tx * src_w) / ATLAS_TILE_PX
-            let si: u64 = (sy.to_u64() * src_w.to_u64() + sx.to_u64()) * 4u64
-            let sr = mul_u8(src.pixels[si], tint_r)
-            let sg = mul_u8(src.pixels[si + 1u64], tint_g)
-            let sb = mul_u8(src.pixels[si + 2u64], tint_b)
-            let sa = src.pixels[si + 3u64]
-            let r = blend_u8(bg_r, sr, sa)
-            let g = blend_u8(bg_g, sg, sa)
-            let b = blend_u8(bg_b, sb, sa)
-            set_rgba(mut dst, ATLAS_WIDTH, ox + tx, oy + ty, r, g, b, 255u8)
+/// Blits an exact rectangular Mojang sprite (e.g. `hotbar.png`, `sun.png`, `clouds.png`)
+/// pixel-for-pixel into `(dst_x, dst_y)` of the `1024x1024` atlas.
+priv fn blit_sprite_exact(mut dst: [u8], dst_x: u32, dst_y: u32, max_w: u32, max_h: u32, src: image.Image) {
+    let cw = if src.w < max_w { src.w } else { max_w }
+    let ch = if src.h < max_h { src.h } else { max_h }
+    for y in 0u32..ch {
+        for x in 0u32..cw {
+            let si: u64 = (y.to_u64() * src.w.to_u64() + x.to_u64()) * 4u64
+            set_rgba_at(
+                mut dst,
+                ATLAS_WIDTH,
+                dst_x + x,
+                dst_y + y,
+                src.pixels[si],
+                src.pixels[si + 1u64],
+                src.pixels[si + 2u64],
+                src.pixels[si + 3u64],
+            )
         }
     }
 }
 
-/// Composites a Vanilla overlay PNG (e.g. `grass_block_side_overlay.png`) tinted with `(tint_r, tint_g, tint_b)`
-/// onto an already-blitted atlas tile.
-priv fn composite_tile_overlay(
-    mut dst: [u8],
-    tile_id: u32,
-    overlay: image.Image,
-    tint_r: u8,
-    tint_g: u8,
-    tint_b: u8,
-) {
-    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
-    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
-    let src_w = overlay.w
-    let src_h = if overlay.h >= src_w { src_w } else { overlay.h }
-
-    for ty in 0u32..ATLAS_TILE_PX {
-        let sy = (ty * src_h) / ATLAS_TILE_PX
-        for tx in 0u32..ATLAS_TILE_PX {
-            let sx = (tx * src_w) / ATLAS_TILE_PX
-            let si: u64 = (sy.to_u64() * src_w.to_u64() + sx.to_u64()) * 4u64
-            let sa = overlay.pixels[si + 3u64]
-            if sa == 0u8 { continue }
-            let fr = mul_u8(overlay.pixels[si], tint_r)
-            let fg = mul_u8(overlay.pixels[si + 1u64], tint_g)
-            let fb = mul_u8(overlay.pixels[si + 2u64], tint_b)
-            let di: u64 = ((oy + ty).to_u64() * ATLAS_WIDTH.to_u64() + (ox + tx).to_u64()) * 4u64
-            let r = blend_u8(dst[di], fr, sa)
-            let g = blend_u8(dst[di + 1u64], fg, sa)
-            let b = blend_u8(dst[di + 2u64], fb, sa)
-            set_rgba(mut dst, ATLAS_WIDTH, ox + tx, oy + ty, r, g, b, 255u8)
-        }
-    }
-}
-
-/// Blits a sub-rectangle `(rx, ry, rw, rh)` from a skin/sheet texture (e.g. `steve.png`)
-/// nearest-neighbor scaled into `tile_id`.
-priv fn blit_subrect_to_tile(
+priv fn blit_subrect_to_tile_1024(
     mut dst: [u8],
     tile_id: u32,
     src: image.Image,
@@ -225,7 +184,7 @@ priv fn blit_subrect_to_tile(
         for tx in 0u32..ATLAS_TILE_PX {
             let sx = rx + (tx * rw) / ATLAS_TILE_PX
             let si: u64 = (sy.to_u64() * src.w.to_u64() + sx.to_u64()) * 4u64
-            set_rgba(
+            set_rgba_at(
                 mut dst,
                 ATLAS_WIDTH,
                 ox + tx,
@@ -239,102 +198,311 @@ priv fn blit_subrect_to_tile(
     }
 }
 
-priv fn load_jar_tile(
-    archive: zip.Archive,
-    opts: zip.Options,
-    mut pixels: [u8],
+/// Blits the top `16x16` frame of a real Mojang block PNG into `tile_id`, preserving its
+/// authentic RGBA alpha channel (cutout & translucent) while applying optional biome RGB tint.
+/// Returns `(has_cutout_alpha, has_translucent_alpha)`.
+priv fn blit_block_tile_alpha_preserving(
+    mut dst: [u8],
     tile_id: u32,
-    entry_path: str,
+    src: image.Image,
     tint_r: u8,
     tint_g: u8,
     tint_b: u8,
-    bg_r: u8,
-    bg_g: u8,
-    bg_b: u8,
-) -> u64 {
-    if decode_jar_png(archive, opts, entry_path) is .Some(img) {
-        blit_tile_tinted(mut pixels, tile_id, img, tint_r, tint_g, tint_b, bg_r, bg_g, bg_b)
-        return 1u64
+    override_alpha: u8, // 0 = keep real PNG alpha; >0 = multiply/override alpha (for translucent water)
+) -> (bool, bool) {
+    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    let src_w = src.w
+    let frame_h = if src.h >= src_w { src_w } else { src.h }
+    let has_cut = false
+    let has_trans = false
+
+    for ty in 0u32..ATLAS_TILE_PX {
+        let sy = (ty * frame_h) / ATLAS_TILE_PX
+        for tx in 0u32..ATLAS_TILE_PX {
+            let sx = (tx * src_w) / ATLAS_TILE_PX
+            let si: u64 = (sy.to_u64() * src_w.to_u64() + sx.to_u64()) * 4u64
+            let r = mul_u8(src.pixels[si], tint_r)
+            let g = mul_u8(src.pixels[si + 1u64], tint_g)
+            let b = mul_u8(src.pixels[si + 2u64], tint_b)
+            let raw_a = src.pixels[si + 3u64]
+            let a = if override_alpha > 0u8 { mul_u8(raw_a, override_alpha) } else { raw_a }
+            if a < 16u8 {
+                has_cut = true
+            } else if a < 245u8 {
+                has_trans = true
+            }
+            set_rgba_at(mut dst, ATLAS_WIDTH, ox + tx, oy + ty, r, g, b, a)
+        }
     }
-    0u64
+    (has_cut, has_trans)
 }
 
-/// Builds the 128x64 RGBA8 block texture atlas from raw bytes of a Minecraft 1.21.1 client JAR
-/// using pure-Blood `pkg/zip` + `pkg/image`. Returns `(atlas_image, tiles_loaded_from_jar)`.
-pub fn build_atlas_from_jar_bytes(jar_bytes: [u8]) -> (image.Image, u64) fails { AtlasError } {
-    let opts = jar_zip_options()
-    let archive = try {
-        zip.Archive.from_bytes_with(jar_bytes, opts)?
-    } catch {
-        _e => fail .ZipFailed,
+/// Stateful dynamic atlas packer allocating tiles on demand inside `1024x1024` RGBA8.
+pub struct DynamicAtlasPacker {
+    pub pixels: Vec<u8>
+    pub next_tile: u32
+    pub tile_cache: Map<str, (u32, bool, bool)>
+    pub grass_rgb: (u8, u8, u8)
+    pub foliage_rgb: (u8, u8, u8)
+    pub jar_tiles_loaded: u64
+    pub has_real_hud_sprites: bool
+    pub has_real_sun: bool
+    pub has_real_clouds: bool
+    pub clouds_bitmap: Vec<u8>
+}
+
+pub fn DynamicAtlasPacker.new_from_jar(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+) -> DynamicAtlasPacker {
+    let total: u64 = ATLAS_WIDTH.to_u64() * ATLAS_HEIGHT.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled<u8>(total, 0u8)
+
+    // Tile 0: classic magenta/black missing-texture sentinel (only ever seen if a texture truly fails to decode)
+    for ty in 0u32..ATLAS_TILE_PX {
+        for tx in 0u32..ATLAS_TILE_PX {
+            let hi = ((tx / 8u32) ^ (ty / 8u32)) == 0u32
+            let r = if hi { 248u8 } else { 16u8 }
+            let b = if hi { 248u8 } else { 16u8 }
+            set_rgba_at(mut pixels.items.slice_mut(0u64, total), ATLAS_WIDTH, tx, ty, r, 0u8, b, 255u8)
+        }
+    }
+    // Tile 1: wireframe selection outline
+    let out_ox = TILE_OUTLINE * ATLAS_TILE_PX
+    for ty in 0u32..ATLAS_TILE_PX {
+        for tx in 0u32..ATLAS_TILE_PX {
+            set_rgba_at(mut pixels.items.slice_mut(0u64, total), ATLAS_WIDTH, out_ox + tx, ty, 12u8, 14u8, 18u8, 255u8)
+        }
     }
 
-    let atlas = build_atlas_image()
-    let total = atlas.pixels.len()
+    // Load real Vanilla biome colormaps (`grass.png` and `foliage.png`) directly from `client.jar`.
+    // Default sample: authentic Minecraft Overworld temperate grass/foliage (temp=0.70, downfall=0.55).
+    let grass_rgb = (121u8, 192u8, 90u8)
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/colormap/grass.png") is .Some(gmap) {
+        grass_rgb = sample_colormap(gmap, 0.70f32, 0.55f32)
+    }
+    let foliage_rgb = (89u8, 174u8, 48u8)
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/colormap/foliage.png") is .Some(fmap) {
+        foliage_rgb = sample_colormap(fmap, 0.70f32, 0.55f32)
+    }
+
     let loaded: u64 = 0u64
 
-    // Grass top & side (Vanilla plains biome green tint #79C05A = 121, 192, 90)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_GRASS_TOP, "assets/minecraft/textures/block/grass_block_top.png", 121u8, 192u8, 90u8, 92u8, 148u8, 68u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_GRASS_SIDE, "assets/minecraft/textures/block/grass_block_side.png", 255u8, 255u8, 255u8, 134u8, 96u8, 67u8)
-    if decode_jar_png(archive, opts, "assets/minecraft/textures/block/grass_block_side_overlay.png") is .Some(ov) {
-        composite_tile_overlay(mut atlas.pixels.items.slice_mut(0u64, total), TILE_GRASS_SIDE, ov, 121u8, 192u8, 90u8)
+    // Load real Steve skin face, tunic, and trousers from `assets/minecraft/textures/entity/player/wide/steve.png`.
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/player/wide/steve.png") is .Some(steve) {
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_PLAYER_HEAD, steve, 8u32, 8u32, 8u32, 8u32)
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_PLAYER_BODY, steve, 20u32, 23u32, 8u32, 9u32)
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_PLAYER_LEGS, steve, 4u32, 20u32, 4u32, 12u32)
+        loaded += 3u64
     }
 
-    // Core Overworld terrain & building blocks (exact Mojang 1.21.1 textures)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_DIRT, "assets/minecraft/textures/block/dirt.png", 255u8, 255u8, 255u8, 134u8, 96u8, 67u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_STONE, "assets/minecraft/textures/block/stone.png", 255u8, 255u8, 255u8, 125u8, 125u8, 125u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_OAK_LOG_SIDE, "assets/minecraft/textures/block/oak_log.png", 255u8, 255u8, 255u8, 108u8, 84u8, 52u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_OAK_LOG_TOP, "assets/minecraft/textures/block/oak_log_top.png", 255u8, 255u8, 255u8, 166u8, 134u8, 86u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_OAK_LEAVES, "assets/minecraft/textures/block/oak_leaves.png", 98u8, 174u8, 62u8, 34u8, 72u8, 24u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_WATER, "assets/minecraft/textures/block/water_still.png", 63u8, 126u8, 232u8, 38u8, 86u8, 182u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_SAND, "assets/minecraft/textures/block/sand.png", 255u8, 255u8, 255u8, 219u8, 207u8, 163u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_COBBLESTONE, "assets/minecraft/textures/block/cobblestone.png", 255u8, 255u8, 255u8, 122u8, 122u8, 122u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_OAK_PLANKS, "assets/minecraft/textures/block/oak_planks.png", 255u8, 255u8, 255u8, 162u8, 130u8, 78u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_GOLD_ORE, "assets/minecraft/textures/block/gold_ore.png", 255u8, 255u8, 255u8, 125u8, 125u8, 125u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_LANTERN, "assets/minecraft/textures/block/glowstone.png", 255u8, 255u8, 255u8, 232u8, 192u8, 112u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_BEDROCK, "assets/minecraft/textures/block/bedrock.png", 255u8, 255u8, 255u8, 64u8, 64u8, 64u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_DEEPSLATE, "assets/minecraft/textures/block/deepslate.png", 255u8, 255u8, 255u8, 76u8, 78u8, 84u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_COAL_ORE, "assets/minecraft/textures/block/coal_ore.png", 255u8, 255u8, 255u8, 125u8, 125u8, 125u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_IRON_ORE, "assets/minecraft/textures/block/iron_ore.png", 255u8, 255u8, 255u8, 125u8, 125u8, 125u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_DIAMOND_ORE, "assets/minecraft/textures/block/diamond_ore.png", 255u8, 255u8, 255u8, 125u8, 125u8, 125u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_BRICKS, "assets/minecraft/textures/block/bricks.png", 255u8, 255u8, 255u8, 150u8, 84u8, 68u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_GLASS, "assets/minecraft/textures/block/glass.png", 255u8, 255u8, 255u8, 198u8, 228u8, 242u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_GRAVEL, "assets/minecraft/textures/block/gravel.png", 255u8, 255u8, 255u8, 130u8, 126u8, 124u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_SNOW, "assets/minecraft/textures/block/snow.png", 255u8, 255u8, 255u8, 244u8, 248u8, 250u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_ICE, "assets/minecraft/textures/block/ice.png", 255u8, 255u8, 255u8, 148u8, 192u8, 242u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_SPRUCE_LOG, "assets/minecraft/textures/block/spruce_log.png", 255u8, 255u8, 255u8, 72u8, 52u8, 34u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_SPRUCE_LEAVES, "assets/minecraft/textures/block/spruce_leaves.png", 97u8, 153u8, 97u8, 36u8, 64u8, 38u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_GRANITE, "assets/minecraft/textures/block/granite.png", 255u8, 255u8, 255u8, 152u8, 108u8, 92u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_DIORITE, "assets/minecraft/textures/block/diorite.png", 255u8, 255u8, 255u8, 196u8, 196u8, 198u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_ANDESITE, "assets/minecraft/textures/block/andesite.png", 255u8, 255u8, 255u8, 136u8, 138u8, 138u8)
-    loaded += load_jar_tile(archive, opts, mut atlas.pixels.items.slice_mut(0u64, total), TILE_CLAY, "assets/minecraft/textures/block/clay.png", 255u8, 255u8, 255u8, 160u8, 166u8, 178u8)
-
-    // Real Vanilla Steve face & tunic from `assets/minecraft/textures/entity/player/wide/steve.png`
-    if decode_jar_png(archive, opts, "assets/minecraft/textures/entity/player/wide/steve.png") is .Some(steve) {
-        blit_subrect_to_tile(mut atlas.pixels.items.slice_mut(0u64, total), TILE_PLAYER_HEAD, steve, 8u32, 8u32, 8u32, 8u32)
-        blit_subrect_to_tile(mut atlas.pixels.items.slice_mut(0u64, total), TILE_PLAYER_BODY, steve, 20u32, 23u32, 8u32, 9u32)
-        loaded += 2u64
+    // Load official Mojang 1.21.1 HUD sprites (`hotbar.png`, `hotbar_selection.png`, `crosshair.png`).
+    let hud_ok = true
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/hotbar.png") is .Some(hb) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_HOTBAR_X, SPRITE_HOTBAR_Y, SPRITE_HOTBAR_W, SPRITE_HOTBAR_H, hb)
+        loaded += 1u64
+    } else {
+        hud_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png") is .Some(hs) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_HOTBAR_SEL_X, SPRITE_HOTBAR_SEL_Y, SPRITE_HOTBAR_SEL_W, SPRITE_HOTBAR_SEL_H, hs)
+        loaded += 1u64
+    } else {
+        hud_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/crosshair.png") is .Some(ch) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_CROSSHAIR_X, SPRITE_CROSSHAIR_Y, SPRITE_CROSSHAIR_W, SPRITE_CROSSHAIR_H, ch)
+        loaded += 1u64
+    } else {
+        hud_ok = false
     }
 
-    (atlas, loaded)
+    // Load official Mojang `environment/sun.png` (`32x32`).
+    let sun_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/sun.png") is .Some(sun_img) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_SUN_X, SPRITE_SUN_Y, SPRITE_SUN_W, SPRITE_SUN_H, sun_img)
+        sun_ok = true
+        loaded += 1u64
+    }
+
+    // Load official Mojang `environment/clouds.png` (`256x256`) both into atlas AND into a 256x256
+    // occupancy bitmap for true 3D extruded Vanilla Fancy clouds!
+    let clouds_ok = false
+    let clouds_bitmap: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/environment/clouds.png") is .Some(cimg) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_CLOUDS_X, SPRITE_CLOUDS_Y, SPRITE_CLOUDS_W, SPRITE_CLOUDS_H, cimg)
+        let cw = if cimg.w < 256u32 { cimg.w } else { 256u32 }
+        let ch = if cimg.h < 256u32 { cimg.h } else { 256u32 }
+        for cy in 0u32..ch {
+            for cx in 0u32..cw {
+                let si: u64 = (cy.to_u64() * cimg.w.to_u64() + cx.to_u64()) * 4u64
+                if cimg.pixels[si + 3u64] > 128u8 {
+                    clouds_bitmap[cy.to_u64() * 256u64 + cx.to_u64()] = 1u8
+                }
+            }
+        }
+        clouds_ok = true
+        loaded += 1u64
+    }
+
+    DynamicAtlasPacker {
+        pixels,
+        next_tile: TILE_DYNAMIC_START,
+        tile_cache: Map.new(),
+        grass_rgb,
+        foliage_rgb,
+        jar_tiles_loaded: loaded,
+        has_real_hud_sprites: hud_ok,
+        has_real_sun: sun_ok,
+        has_real_clouds: clouds_ok,
+        clouds_bitmap,
+    }
 }
 
-/// Loads the 128x64 RGBA8 texture atlas directly from a Minecraft 1.21.1 client JAR on disk.
-pub fn load_atlas_from_mc_jar(jar_path: str) -> LoadedAtlas
-    needs { std.sys.Fs }
-    fails { AtlasError }
-{
-    let raw = try {
-        std.sys.Fs.read(jar_path)?
-    } catch {
-        std.sys.IoError { .. } => fail .ReadFailed,
+priv fn tint_rgb_for_mode(packer: DynamicAtlasPacker, tint_mode: u8) -> (u8, u8, u8, u8) {
+    if tint_mode == TINT_GRASS {
+        return (packer.grass_rgb.0, packer.grass_rgb.1, packer.grass_rgb.2, 0u8)
     }
-    let (img, jar_tiles) = build_atlas_from_jar_bytes(raw.view_of())?
-    LoadedAtlas {
+    if tint_mode == TINT_FOLIAGE_OAK {
+        return (packer.foliage_rgb.0, packer.foliage_rgb.1, packer.foliage_rgb.2, 0u8)
+    }
+    if tint_mode == TINT_FOLIAGE_SPRUCE {
+        // Exact Vanilla `FoliageColor.getEvergreenColor()` = #619961
+        return (97u8, 153u8, 97u8, 0u8)
+    }
+    if tint_mode == TINT_FOLIAGE_BIRCH {
+        // Exact Vanilla `FoliageColor.getBirchColor()` = #80A755
+        return (128u8, 167u8, 85u8, 0u8)
+    }
+    if tint_mode == TINT_WATER {
+        // Exact Vanilla Overworld water tint #3F76E4 with authentic translucent alpha (~0.74)
+        return (63u8, 118u8, 228u8, 188u8)
+    }
+    (255u8, 255u8, 255u8, 0u8)
+}
+
+/// Allocates or reuses a `16x16` tile in the `64x32` dynamic block-atlas region for `(tex_rel_path, tint_mode)`.
+/// `tex_rel_path` is a normalized Mojang model texture path like `"block/spruce_leaves"`.
+pub fn DynamicAtlasPacker.get_or_load_tile(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    tex_rel_path: str,
+    tint_mode: u8,
+) -> (u32, bool, bool) {
+    if tex_rel_path.is_empty() {
+        return (TILE_MISSING, false, false)
+    }
+    let key = "${tex_rel_path}@${tint_mode}"
+    if packer.tile_cache.lookup(key) is .Some(cached) {
+        return cached
+    }
+    if packer.next_tile >= ATLAS_MAX_TILES {
+        return (TILE_MISSING, false, false)
+    }
+    let entry_path = "assets/minecraft/textures/${tex_rel_path}.png"
+    let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, entry_path) else {
+        packer.tile_cache.insert(move key, (TILE_MISSING, false, false))
+        return (TILE_MISSING, false, false)
+    }
+    let tile_id = packer.next_tile
+    packer.next_tile += 1u32
+    let (tr, tg, tb, oa) = tint_rgb_for_mode(packer, tint_mode)
+    let total = packer.pixels.len()
+    let (has_cut, has_trans) = blit_block_tile_alpha_preserving(
+        mut packer.pixels.items.slice_mut(0u64, total),
+        tile_id,
         img,
-        source_label: jar_path.clone(),
-        jar_tiles_loaded: jar_tiles,
-        png_roundtrip_bytes: raw.len(),
+        tr,
+        tg,
+        tb,
+        oa,
+    )
+    packer.jar_tiles_loaded += 1u64
+    let res = (tile_id, has_cut, has_trans)
+    packer.tile_cache.insert(move key, res)
+    res
+}
+
+/// Composites a Mojang base texture + tinted overlay texture (e.g. `grass_block_side` +
+/// `grass_block_side_overlay`) into one dedicated `16x16` atlas tile with zero z-fighting.
+pub fn DynamicAtlasPacker.get_or_load_composited_tile(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    base_rel: str,
+    overlay_rel: str,
+    overlay_tint: u8,
+) -> u32 {
+    let key = "${base_rel}+${overlay_rel}@${overlay_tint}"
+    if packer.tile_cache.lookup(key) is .Some((tid, _hc, _ht)) {
+        return tid
+    }
+    if packer.next_tile >= ATLAS_MAX_TILES {
+        return TILE_MISSING
+    }
+    let base_entry = "assets/minecraft/textures/${base_rel}.png"
+    let .Some(base_img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, base_entry) else {
+        return TILE_MISSING
+    }
+    let tile_id = packer.next_tile
+    packer.next_tile += 1u32
+    let total = packer.pixels.len()
+    let _ = blit_block_tile_alpha_preserving(
+        mut packer.pixels.items.slice_mut(0u64, total),
+        tile_id,
+        base_img,
+        255u8,
+        255u8,
+        255u8,
+        0u8,
+    )
+    packer.jar_tiles_loaded += 1u64
+
+    let ov_entry = "assets/minecraft/textures/${overlay_rel}.png"
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, ov_entry) is .Some(ov_img) {
+        let (tr, tg, tb, _oa) = tint_rgb_for_mode(packer, overlay_tint)
+        let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+        let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+        let sw = ov_img.w
+        let sh = if ov_img.h >= sw { sw } else { ov_img.h }
+        let dst = packer.pixels.items.slice_mut(0u64, total)
+        for ty in 0u32..ATLAS_TILE_PX {
+            let sy = (ty * sh) / ATLAS_TILE_PX
+            for tx in 0u32..ATLAS_TILE_PX {
+                let sx = (tx * sw) / ATLAS_TILE_PX
+                let si: u64 = (sy.to_u64() * sw.to_u64() + sx.to_u64()) * 4u64
+                let sa = ov_img.pixels[si + 3u64]
+                if sa == 0u8 { continue }
+                let fr = mul_u8(ov_img.pixels[si], tr)
+                let fg = mul_u8(ov_img.pixels[si + 1u64], tg)
+                let fb = mul_u8(ov_img.pixels[si + 2u64], tb)
+                let di: u64 = ((oy + ty).to_u64() * ATLAS_WIDTH.to_u64() + (ox + tx).to_u64()) * 4u64
+                let r = blend_u8(dst[di], fr, sa)
+                let g = blend_u8(dst[di + 1u64], fg, sa)
+                let b = blend_u8(dst[di + 2u64], fb, sa)
+                set_rgba_at(mut dst, ATLAS_WIDTH, ox + tx, oy + ty, r, g, b, 255u8)
+            }
+        }
+        packer.jar_tiles_loaded += 1u64
+    }
+
+    packer.tile_cache.insert(move key, (tile_id, false, false))
+    tile_id
+}
+
+pub fn DynamicAtlasPacker.into_image(move packer: DynamicAtlasPacker) -> image.Image {
+    image.Image {
+        w: ATLAS_WIDTH,
+        h: ATLAS_HEIGHT,
+        pixels: move packer.pixels,
     }
 }
 
@@ -381,21 +549,62 @@ pub fn discover_mc_1211_jar(explicit_path: str) -> Option<str>
     .None
 }
 
-/// Loads the real Minecraft 1.21.1 block texture atlas from JAR (explicit `--assets` or auto-discovered),
-/// falling back to the minimal solid-color test atlas only if no JAR exists on disk.
-pub fn load_game_atlas(explicit_assets_path: str) -> LoadedAtlas
+/// Loads all real Minecraft 1.21.1 blockstates, block models, colormaps, HUD sprites,
+/// sun, clouds, and full dynamic `1024x1024` block texture atlas straight from a real `1.21.1/client.jar`.
+/// Refuses to fabricate procedural placeholder textures: fails with `AtlasError.NoJarFound` if no real JAR exists.
+pub fn load_vanilla_assets_from_jar(explicit_assets_path: str) -> LoadedVanillaAssets
     needs { std.sys.Env, std.sys.Fs }
+    fails { AtlasError }
 {
-    if discover_mc_1211_jar(explicit_assets_path) is .Some(jar_path) {
-        if (try load_atlas_from_mc_jar(jar_path)) is .Ok(loaded) {
-            return loaded
-        }
+    let .Some(jar_path) = discover_mc_1211_jar(explicit_assets_path) else {
+        fail .NoJarFound
     }
-    let fallback = build_atlas_image()
-    LoadedAtlas {
-        img: fallback,
-        source_label: "fallback-solid (pass --assets <1.21.1.jar>)",
-        jar_tiles_loaded: 0u64,
-        png_roundtrip_bytes: 0u64,
+    let raw = try {
+        std.sys.Fs.read(jar_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .ReadFailed,
+    }
+    load_vanilla_assets_from_bytes(raw.view_of(), jar_path)?
+}
+
+/// Builds `LoadedVanillaAssets` from raw `client.jar` ZIP bytes (used both by live startup and hermetic unit tests).
+pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> LoadedVanillaAssets
+    fails { AtlasError }
+{
+    let opts = jar_zip_options()
+    let archive = try {
+        zip.Archive.from_bytes_with(jar_bytes, opts)?
+    } catch {
+        _e => fail .ZipFailed,
+    }
+
+    let scratch = zip.DecodeScratch.new()
+    let raw_buf: Vec<u8> = Vec.with_capacity(8_192u64)
+    let png_buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
+    let reg = build_vanilla_registry_with_packer(
+        archive,
+        opts,
+        mut scratch,
+        mut raw_buf,
+        mut png_buf,
+        mut packer,
+    )
+    let has_hud = packer.has_real_hud_sprites
+    let has_sun = packer.has_real_sun
+    let has_clouds = packer.has_real_clouds
+    let tiles_loaded = packer.jar_tiles_loaded
+    let clouds_bitmap = std.mem.take(mut packer.clouds_bitmap)
+    let atlas_img = packer.into_image()
+    LoadedVanillaAssets {
+        atlas_img,
+        registry: move reg,
+        clouds_bitmap,
+        has_real_hud_sprites: has_hud,
+        has_real_sun: has_sun,
+        has_real_clouds: has_clouds,
+        source_label: source_label.clone(),
+        jar_tiles_loaded: tiles_loaded,
+        jar_bytes_len: jar_bytes.len(),
     }
 }

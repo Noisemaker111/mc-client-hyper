@@ -1,16 +1,10 @@
-/// Standalone MC Hyper pure-Blood 3D voxel Minecraft 1.21.1 client (Phase 4 Playable).
-/// Supports:
-///   1. Interactive native Win32 desktop window (`--window [--connect host:port] [--assets path/to/1.21.1.jar]`):
-///      - Real Minecraft 1.21.1 block & Steve textures loaded from `client.jar` via `pkg/zip` + `pkg/image`
-///      - Exact Amanatides-Woo 3D DDA voxel raycast (5.0-block reach) + 3D wireframe selection outline
-///      - Left-Click break (`PlayerAction 0x24`) & Right-Click place (`UseItemOn 0x38`) + `SetHeldItem 0x2F`
-///      - Real Minecraft player AABB (`0.6 x 1.8 x 0.6`) swept collision, gravity, jump, sneak edge-guard,
-///        and double-tap Space / `F` fly toggle
-///      - 2D HUD overlay: centered crosshair, 9-slot isometric textured hotbar (`1`..`9` + scroll), F3 HUD bar
-///      - Zero-allocation per-frame 6-plane WebGPU view frustum culling
-///   2. Headless live multi-chunk server join + live raycast break/place proof + 1080p PNG capture
-///      (`--headless --connect host:port [--assets 1.21.1.jar] [--demo-edit] --out file.png`).
-///   3. Local showcase demo render (`--out file.png`) or offline playable fly/walk (`--window`).
+/// Standalone MC Hyper pure-Blood 3D Minecraft 1.21.1 client (Phase 5 — 1:1 Real Mojang Assets).
+/// Loads 100% real Mojang `blockstates/*.json`, `models/block/*.json`, dynamic `1024x1024` block
+/// texture atlas, colormaps (`grass.png`, `foliage.png`), HUD sprites (`hotbar.png`,
+/// `hotbar_selection.png`, `crosshair.png`), `sun.png`, and 3D Fancy `clouds.png` directly from
+/// a real local Minecraft `1.21.1/client.jar`, and connects live over MC 1.21.1 (protocol 767)
+/// to stream real `.mca` worlds with 3-pass rendering (Opaque + Cutout + Translucent),
+/// smooth SkyLight/BlockLight + AO, Vanilla sky/sun/clouds/horizon fog, and playable physics/raycast.
 namespace voxel_client
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -61,23 +55,33 @@ priv fn sync_selection_outline(
     }
 }
 
-priv fn upload_hud_state(state: HudState) needs { WgpuHost } {
-    let hud = build_hud_mesh(state)
+priv fn upload_hud_state(state: HudState, reg: BakedRegistry) needs { WgpuHost } {
+    let hud = build_hud_mesh(state, reg)
     let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
     let ib = pack_indices_bytes(hud.indices.view_of())
     let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
 }
 
-/// Finds a safe standing ground Y near `(wx, wz)` by scanning downward from `hint_y + 12`.
-priv fn find_surface_y(world: VoxelWorld, wx: i32, hint_y: i32, wz: i32) -> f32 {
-    let start_y = hint_y + 16
-    let min_y = hint_y - 32
+/// Computes Vanilla horizon fog `(fog_start, fog_end)` from loaded chunk count so foreground and
+/// midground terrain remain crisp while the outer chunk ring dissolves smoothly into `#C0D8FF` mist.
+priv fn compute_horizon_fog_range(loaded_chunks: u64) -> (f32, f32) {
+    let side = std.f32.sqrt(loaded_chunks.to_f32())
+    let half_blocks = side * 8.0f32
+    let fog_end = if half_blocks < 36.0f32 { 32.0f32 } else { half_blocks - 4.0f32 }
+    let fog_start = fog_end * 0.72f32
+    (fog_start, fog_end)
+}
+
+/// Finds a safe standing ground Y near `(wx, wz)` by scanning downward from `hint_y + 24`.
+priv fn find_surface_y(world: VoxelWorld, reg: BakedRegistry, wx: i32, hint_y: i32, wz: i32) -> f32 {
+    let start_y = hint_y + 24
+    let min_y = hint_y - 48
     let y = start_y
     while y >= min_y {
         let blk = world.get_block(wx, y, wz)
         let above1 = world.get_block(wx, y + 1, wz)
         let above2 = world.get_block(wx, y + 2, wz)
-        if block_is_solid_collider(blk) && !block_is_solid_collider(above1) && !block_is_solid_collider(above2) {
+        if reg.is_solid_collider(blk) && !reg.is_solid_collider(above1) && !reg.is_solid_collider(above2) {
             return (y + 1).to_f32()
         }
         y -= 1
@@ -85,186 +89,41 @@ priv fn find_surface_y(world: VoxelWorld, wx: i32, hint_y: i32, wz: i32) -> f32 
     hint_y.to_f32()
 }
 
-priv fn render_demo_world_to_png(
-    assets_path: str,
-    out_path: str,
-    width: u32,
-    height: u32,
-    bench_frames: u64,
-) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, WgpuHost } {
-    let t0 = std.sys.Clock.now()
-    let world = VoxelWorld.new()
-    let demo_chunk = build_demo_chunk()
-    let solid = demo_chunk.solid_count()
-    let secs: Vec<(i32, Chunk)> = [(0, demo_chunk)]
-    world.apply_chunk_data(DecodedChunk {
-        cx: 0,
-        cz: 0,
-        sections: secs,
-        sections_decoded: 1u64,
-        non_empty_sections: 1u64,
-        solid_blocks: solid,
-    })
-
-    let t_atlas0 = std.sys.Clock.now()
-    let atlas = load_game_atlas(assets_path)
-    let t_atlas1 = std.sys.Clock.now()
-
-    let .Ok(bk) = try GpuBookkeeper.new(width, height, 1u64) else {
-        write_line("error: failed to initialize pkg/gpu bookkeeper")
-        return 1u8
-    }
-
-    let t_gpu0 = std.sys.Clock.now()
-    let init_rc = WgpuHost.init(width, height)
-    if init_rc != 0 {
-        write_line("error: wgpu_host_init failed with code $init_rc")
-        return 2u8
-    }
-    defer {
-        let _sd = WgpuHost.shutdown()
-    }
-    let adapter = query_adapter_name()
-    let t_gpu1 = std.sys.Clock.now()
-
-    let up_atlas = WgpuHost.upload_atlas(atlas.img.pixels.view_of(), atlas.img.w, atlas.img.h)
-    if up_atlas != 0 {
-        write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
-        return 3u8
-    }
-
-    let (_up, _secs) = world.flush_dirty_to_gpu()
-    let stats = world.aggregate_stats()
-
-    let cam = Camera.look_at(
-        math.Vec3.new(25.5, 17.5, 26.5),
-        math.Vec3.new(7.6, 5.8, 7.6),
-        width,
-        height,
-    )
-    let draw_slots = std.bytes.Bytes.with_capacity(256u64)
-    let (vis_chunks, draw_cnt) = world.cull_visible_slots(cam.frustum(), mut draw_slots)
-    let _ = WgpuHost.set_draw_list(draw_slots.view_of(), draw_cnt)
-
-    let uniforms = pack_frame_uniforms(cam, math.Vec3.new(0.55, 0.82, 0.35))
-    bk.stamp_scene(uniforms.view_of(), atlas.img.pixels.view_of())
-
-    let bench_avg_ms: f64 = 0.0
-    let bench_fps: f64 = 0.0
-    if bench_frames > 0u64 {
-        let b_cam = cam
-        let t_b0 = std.sys.Clock.now()
-        for f in 0u64..bench_frames {
-            b_cam.step(CameraInput {
-                forward: false,
-                backward: false,
-                left: false,
-                right: false,
-                up: false,
-                down: false,
-                mouse_dx: 0.4,
-                mouse_dy: 0.0,
-                dt_sec: 0.016667,
-            })
-            let (_vc, dc) = world.cull_visible_slots(b_cam.frustum(), mut draw_slots)
-            let _ = WgpuHost.set_draw_list(draw_slots.view_of(), dc)
-            let b_uni = pack_frame_uniforms(b_cam, math.Vec3.new(0.55, 0.82, 0.35))
-            let b_rc = WgpuHost.render_only(b_uni.view_of())
-            if b_rc != 0 {
-                write_line("error: bench render_only failed at frame $f with code $b_rc")
-                return 7u8
-            }
-        }
-        let t_b1 = std.sys.Clock.now()
-        bench_avg_ms = ns_to_ms(t_b1 - t_b0) / bench_frames.to_f64()
-        bench_fps = if bench_avg_ms > 0.0 { 1000.0 / bench_avg_ms } else { 0.0 }
-    }
-
-    let (vis_final, dc_final) = world.cull_visible_slots(cam.frustum(), mut draw_slots)
-    let _ = WgpuHost.set_draw_list(draw_slots.view_of(), dc_final)
-    upload_hud_state(HudState {
-        width,
-        height,
-        selected_slot: 2u32,
-        fps: bench_fps.to_i64(),
-        pos_x: cam.position.x,
-        pos_y: cam.position.y,
-        pos_z: cam.position.z,
-        visible_chunks: vis_final,
-        loaded_chunks: world.loaded_chunks.len(),
-        flying: true,
-        sneaking: false,
-        on_ground: false,
-        show_f3: true,
-        target_hit: .None,
-        blocks_broken: 0u64,
-        blocks_placed: 0u64,
-    })
-
-    let .Ok((_ring_slice, fence)) = try bk.begin_and_submit(uniforms.len()) else {
-        write_line("error: pkg/gpu submit failed")
-        return 5u8
-    }
-
-    let aligned_bpr = bk.readback_layout.aligned_bpr()
-    let total_readback = bk.readback_layout.total_bytes()
-    let bgra_buf: Vec<u8> = Vec.with_capacity(total_readback)
-    for _ in 0u64..total_readback {
-        bgra_buf.push(0u8)
-    }
-
-    let t_render0 = std.sys.Clock.now()
-    let rc = WgpuHost.render_frame(
-        uniforms.view_of(),
-        mut bgra_buf.items.slice_mut(0u64, total_readback),
-        aligned_bpr.to_u32(),
-    )
-    let t_render1 = std.sys.Clock.now()
-    if rc != 0 {
-        write_line("error: wgpu_host_render_frame failed with code $rc")
-        return 6u8
-    }
-    let _completed = bk.complete_frame(fence)
-
-    let .Ok(out_img) = try unpad_bgra_to_rgba_image(bk.readback_layout, bgra_buf.view_of(), width, height) else {
-        write_line("error: failed to unpad BGRA readback")
-        return 8u8
-    }
-    let .Ok(out_png) = try image.png_encode(out_img) else {
-        write_line("error: pkg/image png_encode failed")
-        return 9u8
-    }
-    let out_png_len = out_png.len()
-    let save_ok = try {
-        std.sys.Fs.write(out_path, out_png)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !save_ok {
-        write_line("error: failed to write PNG to $out_path")
-        return 10u8
-    }
-
-    let tris = stats.indices / 3u64
-    write_line("MC Hyper Pure-Blood 3D Client (Demo Mode)")
-    write_line("  adapter:       $adapter")
-    write_line("  atlas:         ${atlas.img.w}x${atlas.img.h} RGBA (jar_tiles=${atlas.jar_tiles_loaded}, source=${atlas.source_label})")
-    write_line("  mesh:          ${stats.raw_exposed_faces} exposed faces -> ${stats.greedy_quads} greedy quads (${stats.vertices} verts, $tris tris)")
-    write_line("  frustum:       ${vis_chunks}/${world.loaded_chunks.len()} visible")
-    write_line("  timings_ms:    atlas=${ns_to_ms(t_atlas1 - t_atlas0)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} render=${ns_to_ms(t_render1 - t_render0)} total=${ns_to_ms(std.sys.Clock.now() - t0)}")
-    if bench_frames > 0u64 {
-        write_line("  render_bench:  $bench_frames frames avg=${bench_avg_ms} ms (${bench_fps} FPS)")
-    }
-    write_line("  output_png:    $out_path (${out_png_len} B)")
-    0u8
+priv fn parse_vec3_csv(s: str) -> Option<math.Vec3> {
+    if s.is_empty() { return .None }
+    let parts = s.split(",")
+    if parts.len() != 3u64 { return .None }
+    let x = try { std.num.parse_f64(parts[0u64])?.to_f32() } catch { std.Malformed { .. } => return .None }
+    let y = try { std.num.parse_f64(parts[1u64])?.to_f32() } catch { std.Malformed { .. } => return .None }
+    let z = try { std.num.parse_f64(parts[2u64])?.to_f32() } catch { std.Malformed { .. } => return .None }
+    .Some(math.Vec3.new(x, y, z))
 }
 
-/// Connects live over TCP to a multi-chunk MC 1.21.1 server (e.g. `mchyper-blood --world <Vanilla world>`),
-/// loads REAL Minecraft 1.21.1 textures from `client.jar`, runs player gravity/collision settlement,
-/// optionally performs live DDA raycast block break & place synced over `PlayerAction (0x24)` /
-/// `UseItemOn (0x38)` / `SetHeldItem (0x2F)`, applies zero-alloc frustum culling, renders a 1080p
-/// playable view with wireframe selection outline + crosshair/hotbar/F3 HUD, and benchmarks FPS.
+priv fn push_draw_lists_3pass(
+    world: VoxelWorld,
+    cam: Camera,
+    mut op_slots: std.bytes.Bytes,
+    mut cut_slots: std.bytes.Bytes,
+    mut tr_slots: std.bytes.Bytes,
+) -> (u64, u32, u32, u32) needs { WgpuHost } {
+    let (vis, oc, cc, tc) = world.cull_visible_slots_3pass(
+        cam.frustum(),
+        cam.position.x,
+        cam.position.z,
+        mut op_slots,
+        mut cut_slots,
+        mut tr_slots,
+    )
+    let _ = WgpuHost.set_draw_list(op_slots.view_of(), oc)
+    let _ = WgpuHost.set_cutout_draw_list(cut_slots.view_of(), cc)
+    let _ = WgpuHost.set_translucent_draw_list(tr_slots.view_of(), tc)
+    (vis, oc, cc, tc)
+}
+
+/// Connects live over TCP to a multi-chunk MC 1.21.1 server (`mchyper-blood --world <real-vanilla-dir>`
+/// or Vanilla 1.21.1), loads 100% real Mojang blockstates/models/textures/HUD/sun/clouds from `client.jar`,
+/// propagates/applies real SkyLight+BlockLight, renders a 1080p proof PNG with 3-pass WebGPU rendering,
+/// and reports honest geometry, texture, and frame-time measurements.
 priv fn run_live_headless_client(
     host: str,
     port: u16,
@@ -272,7 +131,9 @@ priv fn run_live_headless_client(
     assets_path: str,
     min_chunks: u64,
     settle_ms: u64,
-    camera_mode: str,
+    eye_csv: str,
+    look_csv: str,
+    show_f3: bool,
     demo_edit: bool,
     out_path: str,
     width: u32,
@@ -281,6 +142,19 @@ priv fn run_live_headless_client(
 ) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost } {
     let t_start = std.sys.Clock.now()
 
+    // 1. Load 100% real Mojang 1.21.1 blockstates, models, dynamic 1024x1024 atlas, HUD sprites, sun, and clouds.
+    let t_atlas0 = std.sys.Clock.now()
+    let assets_res = try load_vanilla_assets_from_jar(assets_path)
+    let assets = match assets_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            write_line("error: failed to load real Minecraft 1.21.1 client.jar ($e); pass --assets <path/to/1.21.1/client.jar>")
+            return 13u8
+        },
+    }
+    let t_atlas1 = std.sys.Clock.now()
+
+    // 2. Connect live over MC 1.21.1 (protocol 767) and stream real Vanilla `.mca` chunks.
     let conn_res = try McClientConn.connect(host, port, username)
     let conn = match conn_res {
         .Ok(c) => c,
@@ -291,7 +165,7 @@ priv fn run_live_headless_client(
     }
 
     let world = VoxelWorld.new()
-    let deadline_ns = t_start + 12_000_000_000u64
+    let deadline_ns = std.sys.Clock.now() + 20_000_000_000u64
     let ready_since_ns: u64 = 0u64
     let settle_ns: u64 = settle_ms * 1_000_000u64
     let alive = true
@@ -314,125 +188,57 @@ priv fn run_live_headless_client(
     }
 
     if !(conn.phase == ClientPhase.Play && conn.chunks_received >= min_chunks && conn.got_pos) {
-        write_line("error: live join to $host:$port incomplete (chunks=${conn.chunks_received}, got_pos=${conn.got_pos})")
+        write_line("error: live join to $host:$port incomplete (chunks=${conn.chunks_received}/${min_chunks}, got_pos=${conn.got_pos})")
         conn.close()
         return 11u8
     }
     let t_joined = std.sys.Clock.now()
 
-    // Initialize real Minecraft player physics on the loaded server terrain and settle under gravity!
+    // 3. Settle player physics on the real Vanilla terrain.
     let px_f = conn.player_x.to_f32()
     let pz_f = conn.player_z.to_f32()
-    let ground_y = find_surface_y(world, floor_f32_to_i32(px_f), floor_f32_to_i32(conn.player_y.to_f32()), floor_f32_to_i32(pz_f))
+    let ground_y = find_surface_y(world, assets.registry, floor_f32_to_i32(px_f), floor_f32_to_i32(conn.player_y.to_f32()), floor_f32_to_i32(pz_f))
     let phys = PlayerPhysics.new(math.Vec3.new(px_f, ground_y + 1.5f32, pz_f), false)
     for _ in 0u64..40u64 {
         phys.step(
             world,
+            assets.registry,
             math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
             math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
             PlayerControlInput {
-                forward: false,
-                backward: false,
-                left: false,
-                right: false,
-                jump_up: false,
-                sneak_down: false,
-                sprint: false,
-                toggle_fly: false,
+                forward: false, backward: false, left: false, right: false,
+                jump_up: false, sneak_down: false, sprint: false, toggle_fly: false,
                 dt_sec: 0.025f32,
             },
         )
     }
 
-    let selected_slot: u32 = 2u32 // Oak Planks
+    let selected_slot: u32 = 2u32
     let local_broken: u64 = 0u64
     let local_placed: u64 = 0u64
-    let edit_cam_target = math.Vec3.new(phys.feet_pos.x + 2.6f32, phys.feet_pos.y + 0.4f32, phys.feet_pos.z + 2.6f32)
-
-    // Live DDA raycast break & place synced over MC 1.21.1 protocol (`0x24`, `0x2F`, `0x38`)!
     if demo_edit && alive {
         let eye = phys.eye_pos()
-        // 1. Raycast down-forward to a solid ground block within 5.0-block reach and BREAK it (`PlayerAction 0x24`)!
         let break_dir = math.Vec3.new(1.5f32, -1.7f32, 2.3f32).normalize_or_zero()
-        if raycast_world(world, eye, break_dir, RAYCAST_REACH_BLOCKS) is .Some(bhit) {
-            let _ = world.set_block(bhit.bx, bhit.by, bhit.bz, BLOCK_AIR)
+        if raycast_world(world, assets.registry, eye, break_dir, RAYCAST_REACH_BLOCKS) is .Some(bhit) {
+            let _ = world.set_block(bhit.bx, bhit.by, bhit.bz, STATE_AIR)
             let _ = conn.send_break_block(bhit.bx, bhit.by, bhit.bz, bhit.face_id)
             local_broken += 1u64
         }
-
-        // 2. Select slot 2 (Oak Planks) via `SetHeldItem (0x2F)` and place 2 stacked blocks via DDA raycast + `UseItemOn (0x38)`!
         let _ = conn.send_set_held_item(selected_slot)
-        // Try a progressive downward pitch sweep along the forward-right look direction so we hit sloped real Vanilla terrain cleanly!
-        let place_pitches: [f32; 5] = [-1.4f32, -1.9f32, -2.5f32, -3.2f32, -4.0f32]
-        let stacked_x: i32 = 0
-        let stacked_y: i32 = 0
-        let stacked_z: i32 = 0
-        let has_base = false
-        for pi in 0u64..5u64 {
-            if has_base { break }
-            let place_dir = math.Vec3.new(2.2f32, place_pitches[pi], 1.1f32).normalize_or_zero()
-            if raycast_world(world, eye, place_dir, RAYCAST_REACH_BLOCKS) is .Some(phit1) {
-                let tx1 = phit1.bx + phit1.nx
-                let ty1 = phit1.by + phit1.ny
-                let tz1 = phit1.bz + phit1.nz
-                if !player_aabb_intersects_block(phys.feet_pos, tx1, ty1, tz1) {
-                    let _ = world.set_block(tx1, ty1, tz1, hotbar_slot_block(selected_slot))
-                    let _ = conn.send_place_block(phit1.bx, phit1.by, phit1.bz, phit1.face_id, phit1.cursor_x, phit1.cursor_y, phit1.cursor_z)
-                    local_placed += 1u64
-                    stacked_x = tx1
-                    stacked_y = ty1
-                    stacked_z = tz1
-                    has_base = true
-                    edit_cam_target = math.Vec3.new(tx1.to_f32() + 0.5f32, ty1.to_f32() + 0.85f32, tz1.to_f32() + 0.5f32)
-                }
+        let place_dir = math.Vec3.new(2.2f32, -2.0f32, 1.1f32).normalize_or_zero()
+        if raycast_world(world, assets.registry, eye, place_dir, RAYCAST_REACH_BLOCKS) is .Some(phit) {
+            let tx = phit.bx + phit.nx
+            let ty = phit.by + phit.ny
+            let tz = phit.bz + phit.nz
+            if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
+                let _ = world.set_block(tx, ty, tz, hotbar_slot_state(selected_slot))
+                let _ = conn.send_place_block(phit.bx, phit.by, phit.bz, phit.face_id, phit.cursor_x, phit.cursor_y, phit.cursor_z)
+                local_placed += 1u64
             }
         }
-        // Pump network briefly so server processes `PlayerAction` + `UseItemOn` and echoes `AckBlockChange` + `BlockUpdate`!
         let pump_end = std.sys.Clock.now() + 140_000_000u64
         while std.sys.Clock.now() < pump_end {
             if !conn.poll_step(mut world, 10_000_000u64) { break }
-        }
-        // Stack a second Oak Planks block directly on top of the first block via DDA raycast!
-        if has_base {
-            let top_center = math.Vec3.new(stacked_x.to_f32() + 0.5f32, stacked_y.to_f32() + 0.98f32, stacked_z.to_f32() + 0.5f32)
-            let stack_dir = top_center.sub(eye).normalize_or_zero()
-            if raycast_world(world, eye, stack_dir, RAYCAST_REACH_BLOCKS) is .Some(phit2) {
-                let tx2 = phit2.bx + phit2.nx
-                let ty2 = phit2.by + phit2.ny
-                let tz2 = phit2.bz + phit2.nz
-                if !player_aabb_intersects_block(phys.feet_pos, tx2, ty2, tz2) {
-                    let _ = world.set_block(tx2, ty2, tz2, hotbar_slot_block(selected_slot))
-                    let _ = conn.send_place_block(phit2.bx, phit2.by, phit2.bz, phit2.face_id, phit2.cursor_x, phit2.cursor_y, phit2.cursor_z)
-                    local_placed += 1u64
-                    edit_cam_target = math.Vec3.new(tx2.to_f32() + 0.5f32, ty2.to_f32() + 0.55f32, tz2.to_f32() + 0.5f32)
-                }
-            }
-        }
-        let pump_end2 = std.sys.Clock.now() + 140_000_000u64
-        while std.sys.Clock.now() < pump_end2 {
-            if !conn.poll_step(mut world, 10_000_000u64) { break }
-        }
-        // Step 2 blocks back via real walking AABB physics so the placed blocks, wireframe outline,
-        // broken block crater, PeerSteve, and sweeping Vanilla terrain are all cleanly framed within 5-block reach!
-        let step_back_dir = math.Vec3.new(-0.85f32, 0.0f32, -0.52f32).normalize_or_zero()
-        let step_right = math.Vec3.new(0.52f32, 0.0f32, -0.85f32).normalize_or_zero()
-        for _ in 0u64..20u64 {
-            phys.step(
-                world,
-                step_back_dir,
-                step_right,
-                PlayerControlInput {
-                    forward: true,
-                    backward: false,
-                    left: false,
-                    right: false,
-                    jump_up: false,
-                    sneak_down: false,
-                    sprint: false,
-                    toggle_fly: false,
-                    dt_sec: 0.025f32,
-                },
-            )
         }
     }
 
@@ -448,11 +254,7 @@ priv fn run_live_headless_client(
     let conn_ns = conn.connect_ns
     conn.close()
 
-    // Load REAL Minecraft 1.21.1 block & Steve textures from `client.jar` via `pkg/zip` + `pkg/image`.
-    let t_atlas0 = std.sys.Clock.now()
-    let atlas = load_game_atlas(assets_path)
-    let t_atlas1 = std.sys.Clock.now()
-
+    // 4. Initialize WebGPU host and upload real 1024x1024 Mojang atlas + 3-pass chunk meshes + 3D clouds!
     let .Ok(bk) = try GpuBookkeeper.new(width, height, 1u64) else {
         write_line("error: failed to initialize pkg/gpu bookkeeper")
         return 1u8
@@ -470,97 +272,93 @@ priv fn run_live_headless_client(
     let adapter = query_adapter_name()
     let t_gpu1 = std.sys.Clock.now()
 
-    let up_atlas = WgpuHost.upload_atlas(atlas.img.pixels.view_of(), atlas.img.w, atlas.img.h)
+    let up_atlas = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
     if up_atlas != 0 {
         write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
         return 3u8
     }
 
     let t_mesh0 = std.sys.Clock.now()
-    let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu()
+    let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu(assets.registry)
     let t_mesh1 = std.sys.Clock.now()
 
-    let stats = world.aggregate_stats()
-    if stats.indices == 0u64 {
+    let stats_pre = world.aggregate_stats()
+    if stats_pre.indices == 0u64 {
         write_line("error: joined server $host:$port (${c_recv} chunks) but world mesh has 0 triangles")
         return 12u8
     }
 
-    // Build playable first-person camera standing on terrain looking at our raycast-targeted block & horizon!
-    let cam = if camera_mode == "overview" {
-        Camera.look_at(
-            math.Vec3.new(phys.feet_pos.x + 26.0f32, phys.feet_pos.y + 16.0f32, phys.feet_pos.z + 26.0f32),
-            math.Vec3.new(phys.feet_pos.x + 2.0f32, phys.feet_pos.y, phys.feet_pos.z + 2.0f32),
-            width,
-            height,
-        )
+    // Build camera (explicit --eye/--look or natural standing player eye view over real Vanilla terrain).
+    let cam = if parse_vec3_csv(eye_csv) is .Some(ev) && parse_vec3_csv(look_csv) is .Some(lv) {
+        Camera.look_at(ev, lv, width, height)
     } else {
         let eye = phys.eye_pos()
-        let tgt = if local_placed > 0u64 {
-            edit_cam_target
-        } else {
-            math.Vec3.new(eye.x + 2.8f32, eye.y - 1.3f32, eye.z + 2.4f32)
-        }
+        let tgt = math.Vec3.new(eye.x - 18.0f32, eye.y - 3.5f32, eye.z - 22.0f32)
         Camera.look_at(eye, tgt, width, height)
     }
 
-    // Raycast from camera eye and upload crisp 3D wireframe selection box around targeted block!
-    let target_hit = raycast_world(world, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+    // Build & upload authentic 3D Vanilla Fancy Clouds from `environment/clouds.png` at Y = 192.0!
+    world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.0f32)
+    let stats = world.aggregate_stats()
+
+    // Raycast from camera eye for authentic wireframe block selection (only if a block is within 5-block reach).
+    let target_hit = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
     let sel_has = false
     let sel_bx = 0
     let sel_by = 0
     let sel_bz = 0
     sync_selection_outline(mut world, target_hit, mut sel_has, mut sel_bx, mut sel_by, mut sel_bz)
 
-    // Pre-allocated zero-allocation frustum draw-slot buffer.
-    let draw_slots = std.bytes.Bytes.with_capacity(8192u64)
-    let (vis_chunks, draw_cnt) = world.cull_visible_slots(cam.frustum(), mut draw_slots)
-    let _ = WgpuHost.set_draw_list(draw_slots.view_of(), draw_cnt)
+    // Pre-allocated zero-allocation 3-pass frustum draw-slot buffers.
+    let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
 
-    let uniforms = pack_frame_uniforms(cam, math.Vec3.new(0.55, 0.82, 0.35))
-    bk.stamp_scene(uniforms.view_of(), atlas.img.pixels.view_of())
+    let (fog_start, fog_end) = compute_horizon_fog_range(world.loaded_chunks.len())
+    // Place real Mojang sun (~21 deg elevation in the upper-left forward sky) so it shines cleanly above the horizon!
+    let cam_flat = cam.flat_forward()
+    let cam_r = cam.right()
+    let sun_dir = math.Vec3.new(
+        cam_flat.x * 0.86f32 - cam_r.x * 0.34f32,
+        0.36f32,
+        cam_flat.z * 0.86f32 - cam_r.z * 0.34f32,
+    ).normalize_or_zero()
 
-    // Run 60-frame GPU + zero-alloc frustum culling benchmark BEFORE final HUD capture so F3 displays real FPS!
+    let uniforms = pack_frame_uniforms_fog(cam, sun_dir, fog_start, fog_end)
+    bk.stamp_scene(uniforms.view_of(), assets.atlas_img.pixels.view_of())
+
+    upload_hud_state(HudState {
+        width,
+        height,
+        selected_slot,
+        fps: 0i64,
+        pos_x: cam.position.x,
+        pos_y: cam.position.y,
+        pos_z: cam.position.z,
+        visible_chunks: vis_chunks,
+        loaded_chunks: world.loaded_chunks.len(),
+        flying: false,
+        sneaking: false,
+        on_ground: phys.on_ground,
+        show_f3,
+        target_hit,
+        blocks_broken: local_broken,
+        blocks_placed: local_placed,
+    }, assets.registry)
+
+    // Measure honest multi-frame GPU render time (same 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
-    let bench_fps: f64 = 0.0
-    let bench_vis_sum: u64 = 0u64
     if bench_frames > 0u64 {
-        upload_hud_state(HudState {
-            width,
-            height,
-            selected_slot,
-            fps: 0i64,
-            pos_x: phys.feet_pos.x,
-            pos_y: phys.feet_pos.y,
-            pos_z: phys.feet_pos.z,
-            visible_chunks: vis_chunks,
-            loaded_chunks: world.loaded_chunks.len(),
-            flying: camera_mode == "overview",
-            sneaking: false,
-            on_ground: phys.on_ground,
-            show_f3: true,
-            target_hit,
-            blocks_broken: local_broken,
-            blocks_placed: local_placed,
-        })
         let b_cam = cam
         let t_b0 = std.sys.Clock.now()
         for f in 0u64..bench_frames {
             b_cam.step(CameraInput {
-                forward: false,
-                backward: false,
-                left: false,
-                right: false,
-                up: false,
-                down: false,
-                mouse_dx: 0.4,
-                mouse_dy: 0.0,
-                dt_sec: 0.016667,
+                forward: false, backward: false, left: false, right: false,
+                up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
             })
-            let (vc, dc) = world.cull_visible_slots(b_cam.frustum(), mut draw_slots)
-            bench_vis_sum += vc
-            let _ = WgpuHost.set_draw_list(draw_slots.view_of(), dc)
-            let b_uni = pack_frame_uniforms(b_cam, math.Vec3.new(0.55, 0.82, 0.35))
+            let _ = push_draw_lists_3pass(world, b_cam, mut op_slots, mut cut_slots, mut tr_slots)
+            let b_uni = pack_frame_uniforms_fog(b_cam, sun_dir, fog_start, fog_end)
             let b_rc = WgpuHost.render_only(b_uni.view_of())
             if b_rc != 0 {
                 write_line("error: bench render_only failed at frame $f with code $b_rc")
@@ -569,42 +367,18 @@ priv fn run_live_headless_client(
         }
         let t_b1 = std.sys.Clock.now()
         bench_avg_ms = ns_to_ms(t_b1 - t_b0) / bench_frames.to_f64()
-        bench_fps = if bench_avg_ms > 0.0 { 1000.0 / bench_avg_ms } else { 0.0 }
     }
 
-    // Restore exact capture frustum + upload final HUD with real measured FPS, XYZ, chunks, and raycast target!
-    let (final_vis, final_dc) = world.cull_visible_slots(cam.frustum(), mut draw_slots)
-    let _ = WgpuHost.set_draw_list(draw_slots.view_of(), final_dc)
-    upload_hud_state(HudState {
-        width,
-        height,
-        selected_slot,
-        fps: bench_fps.to_i64(),
-        pos_x: phys.feet_pos.x,
-        pos_y: phys.feet_pos.y,
-        pos_z: phys.feet_pos.z,
-        visible_chunks: final_vis,
-        loaded_chunks: world.loaded_chunks.len(),
-        flying: camera_mode == "overview",
-        sneaking: false,
-        on_ground: phys.on_ground,
-        show_f3: true,
-        target_hit,
-        blocks_broken: local_broken,
-        blocks_placed: local_placed,
-    })
-
-    let .Ok((ring_slice, fence)) = try bk.begin_and_submit(uniforms.len()) else {
+    // Restore exact capture view and render final 1080p PNG!
+    let (final_vis, final_oc, final_cc, final_tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
+    let .Ok((_ring_slice, fence)) = try bk.begin_and_submit(uniforms.len()) else {
         write_line("error: pkg/gpu submit failed")
         return 5u8
     }
 
     let aligned_bpr = bk.readback_layout.aligned_bpr()
     let total_readback = bk.readback_layout.total_bytes()
-    let bgra_buf: Vec<u8> = Vec.with_capacity(total_readback)
-    for _ in 0u64..total_readback {
-        bgra_buf.push(0u8)
-    }
+    let bgra_buf: Vec<u8> = Vec.filled<u8>(total_readback, 0u8)
 
     let t_render0 = std.sys.Clock.now()
     let rc = WgpuHost.render_frame(
@@ -643,28 +417,19 @@ priv fn run_live_headless_client(
     }
     let t_end = std.sys.Clock.now()
 
-    let tris = stats.indices / 3u64
-    let ents = world.entities.len()
-    let hit_desc = if target_hit is .Some(h) {
-        "${block_display_name(h.block)} @ (${h.bx}, ${h.by}, ${h.bz}) normal=(${h.nx},${h.ny},${h.nz}) dist=${h.dist}"
-    } else {
-        "none"
-    }
-    let avg_vis = if bench_frames > 0u64 { bench_vis_sum / bench_frames } else { final_vis }
-    write_line("MC Hyper Pure-Blood 1.21.1 Playable Client (Phase 4 Live Proof)")
-    write_line("  server:        ${host}:${port} user=${username} eid=${eid} compress=${comp_th}")
-    write_line("  protocol:      registries=${regs} packets_in=${pkt_in} packets_out=${pkt_out} ack_block_changes=${ack_count} block_updates=${world.total_block_updates} remote_entities=$ents")
-    write_line("  physics:       feet=(${phys.feet_pos.x}, ${phys.feet_pos.y}, ${phys.feet_pos.z}) on_ground=${phys.on_ground} edits=(-${local_broken} +${local_placed})")
-    write_line("  raycast:       $hit_desc")
-    write_line("  adapter:       $adapter")
-    write_line("  resolution:    ${width}x${height} (bpr=${aligned_bpr})")
-    write_line("  atlas:         ${atlas.img.w}x${atlas.img.h} RGBA (jar_tiles=${atlas.jar_tiles_loaded}/31, source=${atlas.source_label})")
-    write_line("  world:         ${world.loaded_chunks.len()} chunks (${chunks_uploaded} GPU slots, frustum visible=${final_vis}/${world.loaded_chunks.len()} bench_avg=${avg_vis}), ${s_dec} sections (${sections_meshed} meshed, ${solid_b} solid blocks)")
-    write_line("  mesh:          ${stats.raw_exposed_faces} exposed faces -> ${stats.greedy_quads} greedy quads (${stats.vertices} verts, $tris tris, avatar_quads=${world.avatar_quads})")
-    write_line("  gpu_bookkeep:  live=${bk.leases.live_count()} submitted=${bk.frames_submitted} completed=${bk.frames_completed} ring_slot=${ring_slice.slot}")
-    write_line("  timings_ms:    connect=${ns_to_ms(conn_ns)} join=${ns_to_ms(t_joined - t_start)} atlas=${ns_to_ms(t_atlas1 - t_atlas0)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} mesh_upload=${ns_to_ms(t_mesh1 - t_mesh0)} render_readback=${ns_to_ms(t_render1 - t_render0)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(t_end - t_start)}")
+    let total_tris = stats.opaque_tris + stats.cutout_tris + stats.translucent_tris
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 5 Real Vanilla Assets)")
+    write_line("  server:        ${host}:${port} user=${username} eid=${eid} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
+    write_line("  adapter:       $adapter (${width}x${height})")
+    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} jar_tiles=${assets.jar_tiles_loaded} hud_sprites=${assets.has_real_hud_sprites} sun=${assets.has_real_sun} clouds=${assets.has_real_clouds}")
+    write_line("  atlas:         ${assets.atlas_img.w}x${assets.atlas_img.h} RGBA (source=${assets.source_label})")
+    write_line("  world:         ${world.loaded_chunks.len()} chunks (${chunks_uploaded} uploaded, frustum visible=${final_vis}/${world.loaded_chunks.len()}, slots op=${final_oc} cut=${final_cc} tr=${final_tc}), ${s_dec} sections (${sections_meshed} meshed, ${solid_b} solid blocks)")
+    write_line("  lighting:      wire_sky_sections=${world.total_wire_sky_sections} wire_blk_sections=${world.total_wire_block_sections} fog=(${fog_start}..${fog_end})")
+    write_line("  geometry:      total_tris=${total_tris} (opaque=${stats.opaque_tris}, cutout=${stats.cutout_tris}, translucent=${stats.translucent_tris}, clouds=${world.clouds_tris})")
+    write_line("  camera:        eye=(${cam.position.x}, ${cam.position.y}, ${cam.position.z}) yaw=${cam.yaw_rad} pitch=${cam.pitch_rad}")
+    write_line("  timings_ms:    assets=${ns_to_ms(t_atlas1 - t_atlas0)} connect=${ns_to_ms(conn_ns)} join=${ns_to_ms(t_joined - t_atlas1)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} light_mesh_upload=${ns_to_ms(t_mesh1 - t_mesh0)} render_readback=${ns_to_ms(t_render1 - t_render0)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(t_end - t_start)}")
     if bench_frames > 0u64 {
-        write_line("  render_bench:  $bench_frames frames avg=${bench_avg_ms} ms (${bench_fps} FPS)")
+        write_line("  frame_time:    ${bench_avg_ms} ms/frame avg over ${bench_frames} frames")
     }
     write_line("  output_png:    $out_path (${out_png_len} B)")
     0u8
@@ -685,27 +450,32 @@ priv fn step_hotbar_selection(current: u32, hotbar_key: u32, scroll_delta: i32) 
     (next, false)
 }
 
-/// Opens a native Win32 desktop window, attaches `wgpu-native` swapchain presentation,
-/// and runs the full playable Minecraft game loop:
-///   - Real Minecraft 1.21.1 textures from `client.jar`
-///   - Real player AABB (`0.6 x 1.8 x 0.6`) physics, gravity, jump, sneak edge-guard, double-tap Space / `F` fly
-///   - Amanatides-Woo DDA raycast (5.0-block reach) + 3D wireframe block selection outline
-///   - Left-Click break (`PlayerAction 0x24`) & Right-Click place (`UseItemOn 0x38`) + `1`..`9`/scroll hotbar
-///   - Zero-allocation frustum culling + 2D crosshair/hotbar/F3 HUD overlay
-///   - Live multi-chunk streaming, remote Steve avatars, and 20 Hz `MovePlayerPosRot` sync!
+/// Interactive native Win32 desktop client connected live to a Minecraft 1.21.1 server
+/// with 100% real Mojang 1.21.1 assets, 3-pass rendering, sky/sun/clouds, and real Mojang HUD.
 priv fn run_interactive_window_client(
     host: str,
     port: u16,
     username: str,
     assets_path: str,
+    show_f3_initial: bool,
     width: u32,
     height: u32,
 ) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host } {
-    let title_str = if !host.is_empty() {
-        "MC Hyper Pure-Blood 1.21.1 — ${host}:${port} (LMB Break, RMB Place, 1-9 Hotbar, F Fly, F3 HUD)"
-    } else {
-        "MC Hyper Pure-Blood 1.21.1 (Offline — LMB Break, RMB Place, 1-9 Hotbar, F Fly, F3 HUD)"
+    if host.is_empty() {
+        write_line("error: --connect <host:port> is required (no synthetic toy worlds)")
+        return 14u8
     }
+
+    let assets_res = try load_vanilla_assets_from_jar(assets_path)
+    let assets = match assets_res {
+        .Ok(a) => a,
+        .Err(e) => {
+            write_line("error: failed to load real Minecraft 1.21.1 client.jar ($e); pass --assets <path/to/1.21.1/client.jar>")
+            return 13u8
+        },
+    }
+
+    let title_str = "Minecraft 1.21.1 — ${host}:${port}"
     let title_bytes = std.bytes.of_str(title_str)
     let win_rc = Win32Host.open(title_bytes.view_of(), width, height)
     if win_rc != 0 {
@@ -716,8 +486,6 @@ priv fn run_interactive_window_client(
         let _wc = Win32Host.close()
     }
 
-    let atlas = load_game_atlas(assets_path)
-
     let init_rc = WgpuHost.init(width, height)
     if init_rc != 0 {
         write_line("error: wgpu_host_init failed with code $init_rc")
@@ -727,178 +495,18 @@ priv fn run_interactive_window_client(
         let _sd = WgpuHost.shutdown()
     }
 
-    let up_atlas = WgpuHost.upload_atlas(atlas.img.pixels.view_of(), atlas.img.w, atlas.img.h)
+    let up_atlas = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
     if up_atlas != 0 {
         write_line("error: wgpu_host_upload_atlas failed with code $up_atlas")
         return 3u8
     }
 
-    let hinst = Win32Host.hinstance()
-    let hwnd = Win32Host.hwnd()
-    let att_rc = WgpuHost.attach_window_win32(hinst, hwnd)
+    let att_rc = WgpuHost.attach_window_win32(Win32Host.hinstance(), Win32Host.hwnd())
     if att_rc != 0 {
         write_line("error: wgpu_host_attach_window_win32 failed with code $att_rc")
         return 21u8
     }
 
-    let adapter = query_adapter_name()
-    write_line("MC Hyper Pure-Blood Playable Window")
-    write_line("  adapter:       $adapter (${width}x${height})")
-    write_line("  atlas:         ${atlas.img.w}x${atlas.img.h} (jar_tiles=${atlas.jar_tiles_loaded}/31, source=${atlas.source_label})")
-    write_line("  controls:      WASD walk, Space jump / double-tap or F fly, Shift sneak, LMB break, RMB place, 1-9/wheel hotbar, F3 HUD, ESC release")
-
-    let sun_dir = math.Vec3.new(0.55, 0.82, 0.35)
-    let draw_slots = std.bytes.Bytes.with_capacity(8192u64)
-
-    // Offline playable world when no `--connect` host is provided.
-    if host.is_empty() {
-        let world = VoxelWorld.new()
-        let demo_chunk = build_demo_chunk()
-        let solid = demo_chunk.solid_count()
-        let secs: Vec<(i32, Chunk)> = [(0, demo_chunk)]
-        world.apply_chunk_data(DecodedChunk {
-            cx: 0,
-            cz: 0,
-            sections: secs,
-            sections_decoded: 1u64,
-            non_empty_sections: 1u64,
-            solid_blocks: solid,
-        })
-        let (_up, _sm) = world.flush_dirty_to_gpu()
-
-        let start_y = find_surface_y(world, 7, 10, 12)
-        let phys = PlayerPhysics.new(math.Vec3.new(7.5f32, start_y, 12.5f32), false)
-        let cam = Camera.look_at(phys.eye_pos(), math.Vec3.new(7.5f32, start_y + 1.0f32, 5.5f32), width, height)
-        let selected_slot: u32 = 2u32
-        let show_f3 = true
-        let blocks_broken: u64 = 0u64
-        let blocks_placed: u64 = 0u64
-        let sel_has = false
-        let sel_bx = 0
-        let sel_by = 0
-        let sel_bz = 0
-        let cur_w = width
-        let cur_h = height
-        let display_fps: i64 = 0i64
-        let frames_in_window: u64 = 0u64
-        let last_ns = std.sys.Clock.now()
-        let last_hud_ns = last_ns
-
-        loop {
-            let st = poll_win32_window()
-            if !st.open { break }
-            if st.resized && st.width > 0u32 && st.height > 0u32 {
-                let _ = WgpuHost.resize(st.width, st.height)
-                cam.set_viewport(st.width, st.height)
-                cur_w = st.width
-                cur_h = st.height
-            }
-            if st.toggle_f3 { show_f3 = !show_f3 }
-            let (next_slot, _slot_changed) = step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta)
-            selected_slot = next_slot
-
-            let now = std.sys.Clock.now()
-            let raw_dt = ns_to_ms(now - last_ns) / 1000.0
-            last_ns = now
-            let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
-
-            // Mouse look
-            cam.step(CameraInput {
-                forward: false,
-                backward: false,
-                left: false,
-                right: false,
-                up: false,
-                down: false,
-                mouse_dx: st.mouse_dx.to_f32(),
-                mouse_dy: st.mouse_dy.to_f32(),
-                dt_sec: 0.0f32,
-            })
-
-            // Real player AABB physics & collision
-            phys.step(
-                world,
-                cam.flat_forward(),
-                cam.right(),
-                PlayerControlInput {
-                    forward: st.forward,
-                    backward: st.backward,
-                    left: st.left,
-                    right: st.right,
-                    jump_up: st.up,
-                    sneak_down: st.down,
-                    sprint: st.sprint,
-                    toggle_fly: st.toggle_fly,
-                    dt_sec: dt,
-                },
-            )
-            cam.position = phys.eye_pos()
-
-            // DDA raycast + break/place
-            let hit_opt = raycast_world(world, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
-            if hit_opt is .Some(hit) {
-                if st.lmb_clicked {
-                    if world.set_block(hit.bx, hit.by, hit.bz, BLOCK_AIR) {
-                        blocks_broken += 1u64
-                    }
-                } else if st.rmb_clicked {
-                    let tx = hit.bx + hit.nx
-                    let ty = hit.by + hit.ny
-                    let tz = hit.bz + hit.nz
-                    if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
-                        if world.set_block(tx, ty, tz, hotbar_slot_block(selected_slot)) {
-                            blocks_placed += 1u64
-                        }
-                    }
-                }
-            }
-            if world.dirty_chunks.len() > 0u64 {
-                let (_u, _s) = world.flush_dirty_to_gpu()
-            }
-
-            let target_after = raycast_world(world, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
-            sync_selection_outline(mut world, target_after, mut sel_has, mut sel_bx, mut sel_by, mut sel_bz)
-
-            let (vis_chunks, draw_cnt) = world.cull_visible_slots(cam.frustum(), mut draw_slots)
-            let _ = WgpuHost.set_draw_list(draw_slots.view_of(), draw_cnt)
-
-            upload_hud_state(HudState {
-                width: cur_w,
-                height: cur_h,
-                selected_slot,
-                fps: display_fps,
-                pos_x: phys.feet_pos.x,
-                pos_y: phys.feet_pos.y,
-                pos_z: phys.feet_pos.z,
-                visible_chunks: vis_chunks,
-                loaded_chunks: world.loaded_chunks.len(),
-                flying: phys.flying,
-                sneaking: phys.sneaking,
-                on_ground: phys.on_ground,
-                show_f3,
-                target_hit: target_after,
-                blocks_broken,
-                blocks_placed,
-            })
-
-            let uni = pack_frame_uniforms(cam, sun_dir)
-            let prc = WgpuHost.present_window(uni.view_of())
-            if prc != 0 {
-                write_line("error: present_window failed ($prc)")
-                return 22u8
-            }
-            frames_in_window += 1u64
-            if now - last_hud_ns >= 500_000_000u64 {
-                let elapsed = ns_to_ms(now - last_hud_ns) / 1000.0
-                display_fps = if elapsed > 0.0 { (frames_in_window.to_f64() / elapsed).to_i64() } else { 0i64 }
-                frames_in_window = 0u64
-                last_hud_ns = now
-            }
-        }
-        return 0u8
-    }
-
-    // Live multiplayer connected playable loop!
     let conn_res = try McClientConn.connect(host, port, username)
     let conn = match conn_res {
         .Ok(c) => c,
@@ -909,11 +517,12 @@ priv fn run_interactive_window_client(
     }
 
     let world = VoxelWorld.new()
+    world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), 0.0f32, 0.0f32, 192.0f32)
     let phys = PlayerPhysics.new(math.Vec3.new(0.5f32, 72.0f32, 0.5f32), false)
     let cam = Camera.look_at(phys.eye_pos(), math.Vec3.new(8.5f32, 72.0f32, 8.5f32), width, height)
     let placed_from_server = false
     let selected_slot: u32 = 2u32
-    let show_f3 = true
+    let show_f3 = show_f3_initial
     let blocks_broken: u64 = 0u64
     let blocks_placed: u64 = 0u64
     let sel_has = false
@@ -928,6 +537,10 @@ priv fn run_interactive_window_client(
     let last_hud_ns = last_frame_ns
     let frames_in_window: u64 = 0u64
     let connected = true
+    let sun_dir = math.Vec3.new(0.45f32, 0.62f32, -0.64f32).normalize_or_zero()
+    let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
 
     loop {
         let st = poll_win32_window()
@@ -945,7 +558,6 @@ priv fn run_interactive_window_client(
             connected = conn.send_set_held_item(selected_slot)
         }
 
-        // Pump live network packets non-blockingly.
         if connected {
             let wait_ns: u64 = if world.loaded_chunks.len() == 0u64 { 5_000_000u64 } else { 0u64 }
             connected = conn.poll_step(mut world, wait_ns)
@@ -955,19 +567,14 @@ priv fn run_interactive_window_client(
                 let sy = conn.player_y.to_f32()
                 let sz = conn.player_z.to_f32()
                 let safe_y = if world.loaded_chunks.len() > 0u64 {
-                    find_surface_y(world, floor_f32_to_i32(sx), floor_f32_to_i32(sy), floor_f32_to_i32(sz))
+                    find_surface_y(world, assets.registry, floor_f32_to_i32(sx), floor_f32_to_i32(sy), floor_f32_to_i32(sz))
                 } else {
                     sy
                 }
                 phys.feet_pos = math.Vec3.new(sx, safe_y, sz)
                 phys.vel = math.Vec3.ZERO
                 if !placed_from_server {
-                    cam = Camera.look_at(
-                        phys.eye_pos(),
-                        math.Vec3.new(sx + 8.0f32, safe_y + 1.2f32, sz + 8.0f32),
-                        cur_w,
-                        cur_h,
-                    )
+                    cam = Camera.look_at(phys.eye_pos(), math.Vec3.new(sx + 8.0f32, safe_y + 1.2f32, sz + 8.0f32), cur_w, cur_h)
                     let _ = conn.send_set_held_item(selected_slot)
                     placed_from_server = true
                 } else {
@@ -981,45 +588,30 @@ priv fn run_interactive_window_client(
         last_frame_ns = now
         let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
 
-        // Mouse look
         cam.step(CameraInput {
-            forward: false,
-            backward: false,
-            left: false,
-            right: false,
-            up: false,
-            down: false,
-            mouse_dx: st.mouse_dx.to_f32(),
-            mouse_dy: st.mouse_dy.to_f32(),
-            dt_sec: 0.0f32,
+            forward: false, backward: false, left: false, right: false, up: false, down: false,
+            mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32,
         })
 
-        // Real player AABB physics (wait until initial chunks arrive so player doesn't fall into unloaded void)
         if world.loaded_chunks.len() > 0u64 {
             phys.step(
                 world,
+                assets.registry,
                 cam.flat_forward(),
                 cam.right(),
                 PlayerControlInput {
-                    forward: st.forward,
-                    backward: st.backward,
-                    left: st.left,
-                    right: st.right,
-                    jump_up: st.up,
-                    sneak_down: st.down,
-                    sprint: st.sprint,
-                    toggle_fly: st.toggle_fly,
+                    forward: st.forward, backward: st.backward, left: st.left, right: st.right,
+                    jump_up: st.up, sneak_down: st.down, sprint: st.sprint, toggle_fly: st.toggle_fly,
                     dt_sec: dt,
                 },
             )
             cam.position = phys.eye_pos()
         }
 
-        // Exact Amanatides-Woo DDA raycast + live Break (`0x24`) & Place (`0x38`) synced with server!
-        let hit_opt = raycast_world(world, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+        let hit_opt = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
         if hit_opt is .Some(hit) {
             if st.lmb_clicked {
-                let _ = world.set_block(hit.bx, hit.by, hit.bz, BLOCK_AIR)
+                let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR)
                 blocks_broken += 1u64
                 if connected && conn.phase == ClientPhase.Play {
                     connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id)
@@ -1029,66 +621,41 @@ priv fn run_interactive_window_client(
                 let ty = hit.by + hit.ny
                 let tz = hit.bz + hit.nz
                 if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
-                    let _ = world.set_block(tx, ty, tz, hotbar_slot_block(selected_slot))
+                    let _ = world.set_block(tx, ty, tz, hotbar_slot_state(selected_slot))
                     blocks_placed += 1u64
                     if connected && conn.phase == ClientPhase.Play {
-                        connected = conn.send_place_block(
-                            hit.bx,
-                            hit.by,
-                            hit.bz,
-                            hit.face_id,
-                            hit.cursor_x,
-                            hit.cursor_y,
-                            hit.cursor_z,
-                        )
+                        connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z)
                     }
                 }
             }
         }
 
         if world.dirty_chunks.len() > 0u64 || world.entities_dirty {
-            let (_up, _secs) = world.flush_dirty_to_gpu()
+            let (_up, _secs) = world.flush_dirty_to_gpu(assets.registry)
         }
 
-        let target_after = raycast_world(world, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+        let target_after = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
         sync_selection_outline(mut world, target_after, mut sel_has, mut sel_bx, mut sel_by, mut sel_bz)
 
-        // Send MovePlayerPosRot (0x1B) at 20 Hz to the live server.
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
             last_pos_send_ns = now
             connected = conn.send_player_pos_rot(
-                phys.feet_pos.x.to_f64(),
-                phys.feet_pos.y.to_f64(),
-                phys.feet_pos.z.to_f64(),
-                cam.to_mc_yaw_deg(),
-                cam.to_mc_pitch_deg(),
-                phys.on_ground,
+                phys.feet_pos.x.to_f64(), phys.feet_pos.y.to_f64(), phys.feet_pos.z.to_f64(),
+                cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), phys.on_ground,
             )
         }
 
-        let (vis_chunks, draw_cnt) = world.cull_visible_slots(cam.frustum(), mut draw_slots)
-        let _ = WgpuHost.set_draw_list(draw_slots.view_of(), draw_cnt)
-
+        let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
         upload_hud_state(HudState {
-            width: cur_w,
-            height: cur_h,
-            selected_slot,
-            fps: display_fps,
-            pos_x: phys.feet_pos.x,
-            pos_y: phys.feet_pos.y,
-            pos_z: phys.feet_pos.z,
-            visible_chunks: vis_chunks,
-            loaded_chunks: world.loaded_chunks.len(),
-            flying: phys.flying,
-            sneaking: phys.sneaking,
-            on_ground: phys.on_ground,
-            show_f3,
-            target_hit: target_after,
-            blocks_broken,
-            blocks_placed,
-        })
+            width: cur_w, height: cur_h, selected_slot, fps: display_fps,
+            pos_x: phys.feet_pos.x, pos_y: phys.feet_pos.y, pos_z: phys.feet_pos.z,
+            visible_chunks: vis_chunks, loaded_chunks: world.loaded_chunks.len(),
+            flying: phys.flying, sneaking: phys.sneaking, on_ground: phys.on_ground,
+            show_f3, target_hit: target_after, blocks_broken, blocks_placed,
+        }, assets.registry)
 
-        let uni = pack_frame_uniforms(cam, sun_dir)
+        let (fog_s, fog_e) = compute_horizon_fog_range(world.loaded_chunks.len())
+        let uni = pack_frame_uniforms_fog(cam, sun_dir, fog_s, fog_e)
         let prc = WgpuHost.present_window(uni.view_of())
         if prc != 0 {
             write_line("error: present_window failed ($prc)")
@@ -1096,18 +663,9 @@ priv fn run_interactive_window_client(
             return 22u8
         }
         frames_in_window += 1u64
-
         if now - last_hud_ns >= 500_000_000u64 {
             let elapsed_sec = ns_to_ms(now - last_hud_ns) / 1000.0
             display_fps = if elapsed_sec > 0.0 { (frames_in_window.to_f64() / elapsed_sec).to_i64() } else { 0i64 }
-            let ix = phys.feet_pos.x.to_i64()
-            let iy = phys.feet_pos.y.to_i64()
-            let iz = phys.feet_pos.z.to_i64()
-            let mode_s = if phys.flying { "FLY" } else { "WALK" }
-            let cap_txt = if st.captured { "PLAY (ESC release)" } else { "Click to play" }
-            let live_title = "MC Hyper Blood 1.21.1 | ${display_fps} FPS | ${vis_chunks}/${world.loaded_chunks.len()} chunks | $mode_s | (${ix}, ${iy}, ${iz}) | $cap_txt"
-            let tb = std.bytes.of_str(live_title)
-            let _ = Win32Host.set_title(tb.view_of())
             frames_in_window = 0u64
             last_hud_ns = now
         }
@@ -1120,19 +678,21 @@ priv fn run_interactive_window_client(
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost, Win32Host } {
         let args = std.os.args()
-        let out_path: str = "voxel-chunk-1080p.png"
+        let out_path: str = "vanilla-121-real-1080p.png"
         let assets_path: str = ""
         let width: u32 = 1920u32
         let height: u32 = 1080u32
         let width_set = false
         let height_set = false
-        let bench_frames: u64 = 10u64
+        let bench_frames: u64 = 30u64
         let connect_host: str = ""
         let connect_port: u16 = 25565u16
         let username: str = "BloodClient"
-        let min_chunks: u64 = 1u64
-        let settle_ms: u64 = 150u64
-        let camera_mode: str = "playable"
+        let min_chunks: u64 = 81u64
+        let settle_ms: u64 = 350u64
+        let eye_csv: str = ""
+        let look_csv: str = ""
+        let show_f3 = false
         let demo_edit = false
         let window_mode = false
         let force_headless = false
@@ -1146,6 +706,9 @@ pub fn main() -> u8 {
             } else if a == "--headless" {
                 force_headless = true
                 i += 1u64
+            } else if a == "--f3" {
+                show_f3 = true
+                i += 1u64
             } else if a == "--demo-edit" {
                 demo_edit = true
                 i += 1u64
@@ -1154,6 +717,12 @@ pub fn main() -> u8 {
                 i += 2u64
             } else if a == "--out" && i + 1u64 < args.len() {
                 out_path = args[i + 1u64]
+                i += 2u64
+            } else if a == "--eye" && i + 1u64 < args.len() {
+                eye_csv = args[i + 1u64].clone()
+                i += 2u64
+            } else if a == "--look" && i + 1u64 < args.len() {
+                look_csv = args[i + 1u64].clone()
                 i += 2u64
             } else if a == "--width" && i + 1u64 < args.len() {
                 let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 1920u64, std.Overflow { .. } => 1920u64 }
@@ -1166,7 +735,7 @@ pub fn main() -> u8 {
                 height_set = true
                 i += 2u64
             } else if a == "--bench" && i + 1u64 < args.len() {
-                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 10u64, std.Overflow { .. } => 10u64 }
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 30u64, std.Overflow { .. } => 30u64 }
                 bench_frames = parsed
                 i += 2u64
             } else if a == "--connect" && i + 1u64 < args.len() {
@@ -1191,26 +760,28 @@ pub fn main() -> u8 {
                 username = args[i + 1u64]
                 i += 2u64
             } else if a == "--chunks" && i + 1u64 < args.len() {
-                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 81u64, std.Overflow { .. } => 81u64 }
                 min_chunks = if parsed == 0u64 { 1u64 } else { parsed }
                 i += 2u64
             } else if a == "--settle-ms" && i + 1u64 < args.len() {
-                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 150u64, std.Overflow { .. } => 150u64 }
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 350u64, std.Overflow { .. } => 350u64 }
                 settle_ms = parsed
-                i += 2u64
-            } else if a == "--camera" && i + 1u64 < args.len() {
-                camera_mode = args[i + 1u64]
                 i += 2u64
             } else {
                 i += 1u64
             }
         }
 
+        if connect_host.is_empty() {
+            write_line("usage: blood-client --connect <host:port> [--assets <1.21.1/client.jar>] [--chunks 121] [--headless --out <png> | --window]")
+            return 14u8
+        }
+
         if window_mode && !force_headless {
             let win_w = if width_set { width } else { 1280u32 }
             let win_h = if height_set { height } else { 720u32 }
-            run_interactive_window_client(connect_host, connect_port, username, assets_path, win_w, win_h)
-        } else if !connect_host.is_empty() {
+            run_interactive_window_client(connect_host, connect_port, username, assets_path, show_f3, win_w, win_h)
+        } else {
             run_live_headless_client(
                 connect_host,
                 connect_port,
@@ -1218,15 +789,15 @@ pub fn main() -> u8 {
                 assets_path,
                 min_chunks,
                 settle_ms,
-                camera_mode,
+                eye_csv,
+                look_csv,
+                show_f3,
                 demo_edit,
                 out_path,
                 width,
                 height,
                 bench_frames,
             )
-        } else {
-            render_demo_world_to_png(assets_path, out_path, width, height, bench_frames)
         }
     }
 }

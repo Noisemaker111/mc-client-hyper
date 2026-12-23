@@ -1,121 +1,45 @@
-/// 16x16x16 multi-block voxel chunk storage and deterministic terrain generator.
+/// 16x16x16 Minecraft 1.21.1 voxel chunk section storage (`u16` protocol-767 global block state IDs
+/// plus exact 2,048-byte 4-bit `SkyLight` and `BlockLight` nibble arrays in Vanilla Y-Z-X order).
 namespace voxel_client
 
 pub const CHUNK_SIZE: u64 = 16u64
-pub const CHUNK_VOLUME: u64 = 4096u64
-
-pub const BLOCK_AIR: u8 = 0u8
-pub const BLOCK_GRASS: u8 = 1u8
-pub const BLOCK_DIRT: u8 = 2u8
-pub const BLOCK_STONE: u8 = 3u8
-pub const BLOCK_OAK_LOG: u8 = 4u8
-pub const BLOCK_OAK_LEAVES: u8 = 5u8
-pub const BLOCK_WATER: u8 = 6u8
-pub const BLOCK_SAND: u8 = 7u8
-pub const BLOCK_COBBLESTONE: u8 = 8u8
-pub const BLOCK_OAK_PLANKS: u8 = 9u8
-pub const BLOCK_GOLD_ORE: u8 = 10u8
-pub const BLOCK_LANTERN: u8 = 11u8
-pub const BLOCK_BEDROCK: u8 = 12u8
-pub const BLOCK_DEEPSLATE: u8 = 13u8
-pub const BLOCK_COAL_ORE: u8 = 14u8
-pub const BLOCK_IRON_ORE: u8 = 15u8
-pub const BLOCK_DIAMOND_ORE: u8 = 16u8
-pub const BLOCK_BRICKS: u8 = 17u8
-pub const BLOCK_GLASS: u8 = 18u8
-pub const BLOCK_GRAVEL: u8 = 19u8
-pub const BLOCK_SNOW: u8 = 20u8
-pub const BLOCK_SNOW_LAYER: u8 = 21u8
-pub const BLOCK_ICE: u8 = 22u8
-pub const BLOCK_SPRUCE_LOG: u8 = 23u8
-pub const BLOCK_SPRUCE_LEAVES: u8 = 24u8
-pub const BLOCK_GRANITE: u8 = 25u8
-pub const BLOCK_DIORITE: u8 = 26u8
-pub const BLOCK_ANDESITE: u8 = 27u8
-pub const BLOCK_CLAY: u8 = 28u8
-
-/// Atlas tile indices inside the 8x4 (128x64 px) block texture atlas.
-pub const TILE_GRASS_TOP: u32 = 0u32
-pub const TILE_GRASS_SIDE: u32 = 1u32
-pub const TILE_DIRT: u32 = 2u32
-pub const TILE_STONE: u32 = 3u32
-pub const TILE_OAK_LOG_SIDE: u32 = 4u32
-pub const TILE_OAK_LOG_TOP: u32 = 5u32
-pub const TILE_OAK_LEAVES: u32 = 6u32
-pub const TILE_WATER: u32 = 7u32
-pub const TILE_SAND: u32 = 8u32
-pub const TILE_COBBLESTONE: u32 = 9u32
-pub const TILE_OAK_PLANKS: u32 = 10u32
-pub const TILE_GOLD_ORE: u32 = 11u32
-pub const TILE_LANTERN: u32 = 12u32
-pub const TILE_BEDROCK: u32 = 13u32
-pub const TILE_PLAYER_HEAD: u32 = 14u32
-pub const TILE_PLAYER_BODY: u32 = 15u32
-pub const TILE_DEEPSLATE: u32 = 16u32
-pub const TILE_COAL_ORE: u32 = 17u32
-pub const TILE_IRON_ORE: u32 = 18u32
-pub const TILE_DIAMOND_ORE: u32 = 19u32
-pub const TILE_BRICKS: u32 = 20u32
-pub const TILE_GLASS: u32 = 21u32
-pub const TILE_GRAVEL: u32 = 22u32
-pub const TILE_OUTLINE: u32 = 23u32
-pub const TILE_SNOW: u32 = 24u32
-pub const TILE_ICE: u32 = 25u32
-pub const TILE_SPRUCE_LOG: u32 = 26u32
-pub const TILE_SPRUCE_LEAVES: u32 = 27u32
-pub const TILE_GRANITE: u32 = 28u32
-pub const TILE_DIORITE: u32 = 29u32
-pub const TILE_ANDESITE: u32 = 30u32
-pub const TILE_CLAY: u32 = 31u32
+pub const CHUNK_VOLUME: u64 = 4_096u64
+pub const LIGHT_ARRAY_BYTES: u64 = 2_048u64
 
 /// Number of playable hotbar slots (keys 1..9 + scroll wheel).
 pub const HOTBAR_SLOTS: u32 = 9u32
 
-/// Maps a 0-based hotbar slot (0..8) to its client block ID, matching `mchyper-blood`
-/// server `block_state_for_hotbar_slot` so local optimistic placement matches server updates.
-pub fn hotbar_slot_block(slot: u32) -> u8 {
-    if slot == 0u32 { return BLOCK_STONE }
-    if slot == 1u32 { return BLOCK_COBBLESTONE }
-    if slot == 2u32 { return BLOCK_OAK_PLANKS }
-    if slot == 3u32 { return BLOCK_OAK_LOG }
-    if slot == 4u32 { return BLOCK_GRASS }
-    if slot == 5u32 { return BLOCK_DIRT }
-    if slot == 6u32 { return BLOCK_SAND }
-    if slot == 7u32 { return BLOCK_OAK_LEAVES }
-    if slot == 8u32 { return BLOCK_DEEPSLATE }
-    BLOCK_STONE
+/// Maps a 0-based hotbar slot (0..8) to its Vanilla 1.21.1 global block state ID,
+/// matching `mchyper-blood` server `block_state_for_hotbar_slot`.
+pub fn hotbar_slot_state(slot: u32) -> u16 {
+    if slot == 0u32 { return STATE_STONE }
+    if slot == 1u32 { return STATE_COBBLESTONE }
+    if slot == 2u32 { return STATE_OAK_PLANKS }
+    if slot == 3u32 { return STATE_OAK_LOG }
+    if slot == 4u32 { return STATE_GRASS_BLOCK }
+    if slot == 5u32 { return STATE_DIRT }
+    if slot == 6u32 { return STATE_SAND }
+    if slot == 7u32 { return STATE_OAK_LEAVES }
+    if slot == 8u32 { return STATE_DEEPSLATE }
+    STATE_STONE
 }
 
-/// Human-readable uppercase label for HUD display of a block ID.
-pub fn block_display_name(block: u8) -> str {
-    if block == BLOCK_GRASS { return "GRASS" }
-    if block == BLOCK_DIRT { return "DIRT" }
-    if block == BLOCK_STONE { return "STONE" }
-    if block == BLOCK_OAK_LOG { return "OAK LOG" }
-    if block == BLOCK_OAK_LEAVES { return "LEAVES" }
-    if block == BLOCK_WATER { return "WATER" }
-    if block == BLOCK_SAND { return "SAND" }
-    if block == BLOCK_COBBLESTONE { return "COBBLE" }
-    if block == BLOCK_OAK_PLANKS { return "PLANKS" }
-    if block == BLOCK_GOLD_ORE { return "GOLD ORE" }
-    if block == BLOCK_LANTERN { return "GLOWSTONE" }
-    if block == BLOCK_BEDROCK { return "BEDROCK" }
-    if block == BLOCK_DEEPSLATE { return "DEEPSLATE" }
-    if block == BLOCK_COAL_ORE { return "COAL ORE" }
-    if block == BLOCK_IRON_ORE { return "IRON ORE" }
-    if block == BLOCK_DIAMOND_ORE { return "DIAMOND" }
-    if block == BLOCK_BRICKS { return "BRICKS" }
-    if block == BLOCK_GLASS { return "GLASS" }
-    if block == BLOCK_GRAVEL { return "GRAVEL" }
-    if block == BLOCK_SNOW || block == BLOCK_SNOW_LAYER { return "SNOW" }
-    if block == BLOCK_ICE { return "ICE" }
-    if block == BLOCK_SPRUCE_LOG { return "SPRUCE LOG" }
-    if block == BLOCK_SPRUCE_LEAVES { return "SPRUCE LEAVES" }
-    if block == BLOCK_GRANITE { return "GRANITE" }
-    if block == BLOCK_DIORITE { return "DIORITE" }
-    if block == BLOCK_ANDESITE { return "ANDESITE" }
-    if block == BLOCK_CLAY { return "CLAY" }
-    "AIR"
+/// Human-readable block name for a Vanilla 1.21.1 state ID.
+pub fn state_display_name(state_id: u16) -> str {
+    let (name, _vh) = vanilla_state_to_name_and_variant(state_id)
+    name.replace("_", " ")
+}
+
+/// Returns `true` if `state_id` is air (`air`, `void_air`, or `cave_air`).
+@inline
+pub fn is_air_state(state_id: u16) -> bool {
+    state_id == STATE_AIR || state_id == STATE_VOID_AIR || state_id == STATE_CAVE_AIR
+}
+
+/// Returns `true` if `state_id` is a snow layer or full snow block (used for snowy grass sides).
+@inline
+pub fn is_snow_cover_state(state_id: u16) -> bool {
+    (state_id >= 5_772u16 && state_id <= 5_779u16) || state_id == STATE_SNOW_BLOCK
 }
 
 /// World chunk section coordinate key `(chunk_x, section_y, chunk_z)`.
@@ -126,392 +50,109 @@ pub struct SectionKey {
     pub cz: i32
 }
 
-/// Maps a Vanilla Minecraft 1.21.1 global block state ID to a client atlas block ID.
-pub fn map_vanilla_1211_state(state_id: i32) -> u8 {
-    // Air variants: air (0), void_air (12958), cave_air (12959)
-    if state_id <= 0 || state_id == 12_958 || state_id == 12_959 {
-        return BLOCK_AIR
-    }
-    // Non-cube vegetation, flowers, torches, cobwebs, rails, glow_lichen -> AIR for crisp voxel terrain
-    if state_id == 2_004 || state_id == 2_005 || state_id == 2_006 || state_id == 2_007
-        || (state_id >= 2_075 && state_id <= 2_090)
-        || (state_id >= 2_355 && state_id <= 2_360)
-        || (state_id >= 4_663 && state_id <= 4_672)
-        || (state_id >= 6_996 && state_id <= 7_003)
-        || (state_id >= 10_750 && state_id <= 10_765)
-    {
-        return BLOCK_AIR
-    }
-    // Stone (1), Granite (2..3), Diorite (4..5), Andesite (6..7)
-    if state_id == 1 { return BLOCK_STONE }
-    if state_id == 2 || state_id == 3 { return BLOCK_GRANITE }
-    if state_id == 4 || state_id == 5 { return BLOCK_DIORITE }
-    if state_id == 6 || state_id == 7 { return BLOCK_ANDESITE }
-    // Grass block snowy=true (8), snowy=false (9)
-    if state_id == 8 || state_id == 9 {
-        return BLOCK_GRASS
-    }
-    // Dirt (10), coarse_dirt (11), podzol (12..13)
-    if state_id >= 10 && state_id <= 13 {
-        return BLOCK_DIRT
-    }
-    // Cobblestone (14)
-    if state_id == 14 {
-        return BLOCK_COBBLESTONE
-    }
-    // Wooden planks (oak=15, spruce=16, birch=17, jungle..bamboo=18..24)
-    if state_id >= 15 && state_id <= 24 {
-        return BLOCK_OAK_PLANKS
-    }
-    // Bedrock (79)
-    if state_id == 79 {
-        return BLOCK_BEDROCK
-    }
-    // Water levels 0..15 (80..95)
-    if state_id >= 80 && state_id <= 95 {
-        return BLOCK_WATER
-    }
-    // Lava (96..111) -> glowing block
-    if state_id >= 96 && state_id <= 111 {
-        return BLOCK_LANTERN
-    }
-    // Sand (112), suspicious_sand (113..116), red_sand (117)
-    if state_id >= 112 && state_id <= 117 {
-        return BLOCK_SAND
-    }
-    // Gravel (118)
-    if state_id == 118 {
-        return BLOCK_GRAVEL
-    }
-    // Gold ore (123), deepslate_gold_ore (124)
-    if state_id == 123 || state_id == 124 {
-        return BLOCK_GOLD_ORE
-    }
-    // Iron ore (125), deepslate_iron_ore (126), copper_ore (22942..22943)
-    if state_id == 125 || state_id == 126 || state_id == 22_942 || state_id == 22_943 {
-        return BLOCK_IRON_ORE
-    }
-    // Coal ore (127), deepslate_coal_ore (128)
-    if state_id == 127 || state_id == 128 {
-        return BLOCK_COAL_ORE
-    }
-    // Spruce log (133..135)
-    if state_id >= 133 && state_id <= 135 {
-        return BLOCK_SPRUCE_LOG
-    }
-    // Logs (oak/birch/jungle/acacia/dark_oak/mangrove/cherry across X/Y/Z axis states)
-    if state_id >= 130 && state_id <= 179 {
-        return BLOCK_OAK_LOG
-    }
-    // Glass (519)
-    if state_id == 519 {
-        return BLOCK_GLASS
-    }
-    // Spruce leaves (292..319)
-    if state_id >= 292 && state_id <= 319 {
-        return BLOCK_SPRUCE_LEAVES
-    }
-    // Leaves (oak/birch/jungle/acacia/dark_oak/azalea/mangrove/cherry)
-    if state_id >= 236 && state_id <= 520 {
-        return BLOCK_OAK_LEAVES
-    }
-    // Lapis ore (520..521) & Diamond ore (4274..4275)
-    if state_id == 520 || state_id == 521 || state_id == 4_274 || state_id == 4_275 {
-        return BLOCK_DIAMOND_ORE
-    }
-    // Sandstone (535..538)
-    if state_id >= 535 && state_id <= 538 {
-        return BLOCK_SAND
-    }
-    // Bricks (2093)
-    if state_id == 2_093 {
-        return BLOCK_BRICKS
-    }
-    // Obsidian (2354)
-    if state_id == 2_354 {
-        return BLOCK_DEEPSLATE
-    }
-    // Redstone ore (5735..5738)
-    if state_id >= 5_735 && state_id <= 5_738 {
-        return BLOCK_GOLD_ORE
-    }
-    // Snow layer (5772..5779) -> thin snow carpet
-    if state_id >= 5_772 && state_id <= 5_779 {
-        return BLOCK_SNOW_LAYER
-    }
-    // Ice (5780), Packed Ice (10746), Blue Ice (12941)
-    if state_id == 5_780 || state_id == 10_746 || state_id == 12_941 {
-        return BLOCK_ICE
-    }
-    // Snow block (5781), Powder snow (22318)
-    if state_id == 5_781 || state_id == 22_318 {
-        return BLOCK_SNOW
-    }
-    // Clay (5798)
-    if state_id == 5_798 {
-        return BLOCK_CLAY
-    }
-    // Oak fence (5848) -> oak planks
-    if state_id == 5_848 {
-        return BLOCK_OAK_PLANKS
-    }
-    // Glowstone (5863) and Lantern (18505..18508)
-    if state_id == 5_863 || (state_id >= 18_505 && state_id <= 18_508) {
-        return BLOCK_LANTERN
-    }
-    // Tuff (21081) and Deepslate (24905..24907)
-    if state_id == 21_081 || (state_id >= 24_905 && state_id <= 24_907) {
-        return BLOCK_DEEPSLATE
-    }
-    // Default solid fallback so any valid Vanilla/modded block remains visible
-    BLOCK_STONE
-}
-
-/// Dense 16x16x16 voxel chunk stored in Y-Z-X order (matching Minecraft sections).
+/// Dense `16x16x16` Minecraft 1.21.1 chunk section storing exact `u16` global block state IDs
+/// plus 2,048-byte 4-bit `SkyLight` and `BlockLight` nibble arrays in Y-Z-X order.
 pub struct Chunk {
-    pub blocks: Vec<u8>
+    pub blocks: Vec<u16>
+    pub sky_light: Vec<u8>
+    pub block_light: Vec<u8>
 }
 
 pub fn Chunk.new_empty() -> Chunk {
-    let blocks: Vec<u8> = Vec.with_capacity(CHUNK_VOLUME)
-    for _ in 0u64..CHUNK_VOLUME {
-        blocks.push(BLOCK_AIR)
+    Chunk {
+        blocks: Vec.filled<u16>(CHUNK_VOLUME, STATE_AIR),
+        sky_light: Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0xffu8),
+        block_light: Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0u8),
     }
-    Chunk { blocks }
 }
 
+pub fn Chunk.new_dark() -> Chunk {
+    Chunk {
+        blocks: Vec.filled<u16>(CHUNK_VOLUME, STATE_AIR),
+        sky_light: Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0u8),
+        block_light: Vec.filled<u8>(LIGHT_ARRAY_BYTES, 0u8),
+    }
+}
+
+@inline
 pub fn chunk_index(x: u64, y: u64, z: u64) -> u64 {
     (y * CHUNK_SIZE + z) * CHUNK_SIZE + x
 }
 
-pub fn Chunk.get(c: Chunk, x: i64, y: i64, z: i64) -> u8 {
-    if x < 0 || y < 0 || z < 0 { return BLOCK_AIR }
+/// Reads one 4-bit nibble (`0..15`) from a 2,048-byte Vanilla light nibble array.
+@inline
+pub fn read_light_nibble(arr: [u8], idx: u64) -> u8 {
+    let bi = idx >> 1u64
+    if bi >= arr.len() { return 0u8 }
+    let b = arr[bi]
+    if (idx & 1u64) == 0u64 { b & 0x0fu8 } else { (b >> 4u8) & 0x0fu8 }
+}
+
+/// Writes one 4-bit nibble (`0..15`) into a 2,048-byte Vanilla light nibble array.
+@inline
+pub fn write_light_nibble(mut arr: [u8], idx: u64, val: u8) {
+    let bi = idx >> 1u64
+    if bi >= arr.len() { return }
+    let clamped = val & 0x0fu8
+    if (idx & 1u64) == 0u64 {
+        arr[bi] = (arr[bi] & 0xf0u8) | clamped
+    } else {
+        arr[bi] = (arr[bi] & 0x0fu8) | (clamped << 4u8)
+    }
+}
+
+pub fn Chunk.get(c: Chunk, x: i64, y: i64, z: i64) -> u16 {
+    if x < 0 || y < 0 || z < 0 { return STATE_AIR }
     let ux = x.to_u64()
     let uy = y.to_u64()
     let uz = z.to_u64()
-    if ux >= CHUNK_SIZE || uy >= CHUNK_SIZE || uz >= CHUNK_SIZE { return BLOCK_AIR }
+    if ux >= CHUNK_SIZE || uy >= CHUNK_SIZE || uz >= CHUNK_SIZE { return STATE_AIR }
     c.blocks[chunk_index(ux, uy, uz)]
 }
 
-pub fn Chunk.set(mut c: Chunk, x: i64, y: i64, z: i64, block: u8) {
+pub fn Chunk.set(mut c: Chunk, x: i64, y: i64, z: i64, state_id: u16) {
     if x < 0 || y < 0 || z < 0 { return }
     let ux = x.to_u64()
     let uy = y.to_u64()
     let uz = z.to_u64()
     if ux >= CHUNK_SIZE || uy >= CHUNK_SIZE || uz >= CHUNK_SIZE { return }
-    c.blocks[chunk_index(ux, uy, uz)] = block
+    c.blocks[chunk_index(ux, uy, uz)] = state_id
+}
+
+pub fn Chunk.get_sky_light(c: Chunk, x: i64, y: i64, z: i64) -> u8 {
+    if x < 0 || y < 0 || z < 0 || x >= 16 || y >= 16 || z >= 16 { return 15u8 }
+    read_light_nibble(c.sky_light.view_of(), chunk_index(x.to_u64(), y.to_u64(), z.to_u64()))
+}
+
+pub fn Chunk.set_sky_light(mut c: Chunk, x: i64, y: i64, z: i64, level: u8) {
+    if x < 0 || y < 0 || z < 0 || x >= 16 || y >= 16 || z >= 16 { return }
+    write_light_nibble(
+        mut c.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES),
+        chunk_index(x.to_u64(), y.to_u64(), z.to_u64()),
+        level,
+    )
+}
+
+pub fn Chunk.get_block_light(c: Chunk, x: i64, y: i64, z: i64) -> u8 {
+    if x < 0 || y < 0 || z < 0 || x >= 16 || y >= 16 || z >= 16 { return 0u8 }
+    read_light_nibble(c.block_light.view_of(), chunk_index(x.to_u64(), y.to_u64(), z.to_u64()))
+}
+
+pub fn Chunk.set_block_light(mut c: Chunk, x: i64, y: i64, z: i64, level: u8) {
+    if x < 0 || y < 0 || z < 0 || x >= 16 || y >= 16 || z >= 16 { return }
+    write_light_nibble(
+        mut c.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES),
+        chunk_index(x.to_u64(), y.to_u64(), z.to_u64()),
+        level,
+    )
 }
 
 pub fn Chunk.solid_count(c: Chunk) -> u64 {
     let count: u64 = 0u64
     for i in 0u64..CHUNK_VOLUME {
-        if c.blocks[i] != BLOCK_AIR {
+        if !is_air_state(c.blocks[i]) {
             count += 1u64
         }
     }
     count
-}
-
-pub fn block_is_opaque(block: u8) -> bool {
-    block != BLOCK_AIR && block != BLOCK_WATER && block != BLOCK_GLASS && block != BLOCK_SNOW_LAYER
-}
-
-pub fn block_is_solid_collider(block: u8) -> bool {
-    block != BLOCK_AIR && block != BLOCK_WATER && block != BLOCK_SNOW_LAYER
-}
-
-/// Maps (block_id, face_dir) to a tile index in the 8x4 atlas.
-/// face_dir: 0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z.
-pub fn block_face_tile(block: u8, face_dir: u32) -> u32 {
-    if block == BLOCK_GRASS {
-        if face_dir == 0u32 { return TILE_GRASS_TOP }
-        if face_dir == 1u32 { return TILE_DIRT }
-        return TILE_GRASS_SIDE
-    }
-    if block == BLOCK_DIRT { return TILE_DIRT }
-    if block == BLOCK_STONE { return TILE_STONE }
-    if block == BLOCK_OAK_LOG {
-        if face_dir == 0u32 || face_dir == 1u32 { return TILE_OAK_LOG_TOP }
-        return TILE_OAK_LOG_SIDE
-    }
-    if block == BLOCK_OAK_LEAVES { return TILE_OAK_LEAVES }
-    if block == BLOCK_WATER { return TILE_WATER }
-    if block == BLOCK_SAND { return TILE_SAND }
-    if block == BLOCK_COBBLESTONE { return TILE_COBBLESTONE }
-    if block == BLOCK_OAK_PLANKS { return TILE_OAK_PLANKS }
-    if block == BLOCK_GOLD_ORE { return TILE_GOLD_ORE }
-    if block == BLOCK_LANTERN { return TILE_LANTERN }
-    if block == BLOCK_BEDROCK { return TILE_BEDROCK }
-    if block == BLOCK_DEEPSLATE { return TILE_DEEPSLATE }
-    if block == BLOCK_COAL_ORE { return TILE_COAL_ORE }
-    if block == BLOCK_IRON_ORE { return TILE_IRON_ORE }
-    if block == BLOCK_DIAMOND_ORE { return TILE_DIAMOND_ORE }
-    if block == BLOCK_BRICKS { return TILE_BRICKS }
-    if block == BLOCK_GLASS { return TILE_GLASS }
-    if block == BLOCK_GRAVEL { return TILE_GRAVEL }
-    if block == BLOCK_SNOW || block == BLOCK_SNOW_LAYER { return TILE_SNOW }
-    if block == BLOCK_ICE { return TILE_ICE }
-    if block == BLOCK_SPRUCE_LOG {
-        if face_dir == 0u32 || face_dir == 1u32 { return TILE_OAK_LOG_TOP }
-        return TILE_SPRUCE_LOG
-    }
-    if block == BLOCK_SPRUCE_LEAVES { return TILE_SPRUCE_LEAVES }
-    if block == BLOCK_GRANITE { return TILE_GRANITE }
-    if block == BLOCK_DIORITE { return TILE_DIORITE }
-    if block == BLOCK_ANDESITE { return TILE_ANDESITE }
-    if block == BLOCK_CLAY { return TILE_CLAY }
-    TILE_STONE
-}
-
-@overflow(wrap)
-priv fn cell_hash(x: i64, y: i64, z: i64) -> u64 {
-    let h: u64 = ((x + 17) * 73856093).to_u64()
-        ^ ((y + 31) * 19349663).to_u64()
-        ^ ((z + 47) * 83492791).to_u64()
-    h ^ (h >> 13u64)
-}
-
-priv fn terrain_height(x: i64, z: i64) -> i64 {
-    // Stepped hill rising toward the back-left (low x, low z) and sloping toward a pond at (high x, high z).
-    let back_ridge: i64 = if x <= 7 && z <= 7 {
-        6
-    } else if x <= 10 && z <= 9 {
-        5
-    } else {
-        4
-    }
-    let terrace: i64 = if x <= 4 && z <= 4 { 1 } else { 0 }
-    let pond_basin: i64 = if x >= 10 && x <= 14 && z >= 10 && z <= 14 {
-        if x >= 11 && x <= 13 && z >= 11 && z <= 13 { -2 } else { -1 }
-    } else {
-        0
-    }
-    back_ridge + terrace + pond_basin
-}
-
-/// Builds a rich 16x16x16 Minecraft-style showcase chunk:
-/// layered stone/ore cutaway base, dirt/grass terraces, sandy water pond,
-/// an oak tree with multi-layer foliage canopy, and a cobblestone/plank watch-arch.
-pub fn build_demo_chunk() -> Chunk {
-    let chunk = Chunk.new_empty()
-    let water_level: i64 = 4
-
-    for z in 0i64..16i64 {
-        for x in 0i64..16i64 {
-            let h = terrain_height(x, z)
-            for y in 0i64..16i64 {
-                if y <= h {
-                    if y <= 1 {
-                        let ore_pick = cell_hash(x, y, z) % 11u64
-                        let b = if ore_pick == 0u64 {
-                            BLOCK_GOLD_ORE
-                        } else if ore_pick == 1u64 || ore_pick == 2u64 {
-                            BLOCK_COBBLESTONE
-                        } else {
-                            BLOCK_STONE
-                        }
-                        chunk.set(x, y, z, b)
-                    } else if y == 2 {
-                        let b = if (cell_hash(x, y, z) % 7u64) == 0u64 {
-                            BLOCK_GOLD_ORE
-                        } else {
-                            BLOCK_STONE
-                        }
-                        chunk.set(x, y, z, b)
-                    } else if y < h {
-                        chunk.set(x, y, z, BLOCK_DIRT)
-                    } else if h < water_level {
-                        chunk.set(x, y, z, BLOCK_SAND)
-                    } else if (x >= 9 && x <= 15 && z >= 9 && z <= 15) && h == water_level && (x == 9 || z == 9 || x == 15 || z == 15) {
-                        chunk.set(x, y, z, BLOCK_SAND)
-                    } else {
-                        chunk.set(x, y, z, BLOCK_GRASS)
-                    }
-                } else if y <= water_level && x >= 10 && x <= 14 && z >= 10 && z <= 14 {
-                    chunk.set(x, y, z, BLOCK_WATER)
-                }
-            }
-        }
-    }
-
-    // Iconic Minecraft Oak Tree on the upper-left grass terrace (x=5, z=5, ground y=6).
-    let tx: i64 = 5
-    let tz: i64 = 5
-    let base_y: i64 = terrain_height(tx, tz) + 1
-    // 5-block vertical oak log trunk.
-    for dy in 0i64..5i64 {
-        chunk.set(tx, base_y + dy, tz, BLOCK_OAK_LOG)
-    }
-    // Lower canopy layers: 5x5 with trimmed corners at y = base_y + 3 and base_y + 4.
-    for dy in 3i64..5i64 {
-        for dz in -2i64..3i64 {
-            for dx in -2i64..3i64 {
-                let ax = if dx < 0 { -dx } else { dx }
-                let az = if dz < 0 { -dz } else { dz }
-                if ax == 2 && az == 2 {
-                    continue
-                }
-                if dx == 0 && dz == 0 && dy == 3 {
-                    continue
-                }
-                chunk.set(tx + dx, base_y + dy, tz + dz, BLOCK_OAK_LEAVES)
-            }
-        }
-    }
-    // Upper canopy layer: 3x3 at y = base_y + 5.
-    for dz in -1i64..2i64 {
-        for dx in -1i64..2i64 {
-            chunk.set(tx + dx, base_y + 5, tz + dz, BLOCK_OAK_LEAVES)
-        }
-    }
-    // Crown cross at y = base_y + 6.
-    chunk.set(tx, base_y + 6, tz, BLOCK_OAK_LEAVES)
-    chunk.set(tx - 1, base_y + 6, tz, BLOCK_OAK_LEAVES)
-    chunk.set(tx + 1, base_y + 6, tz, BLOCK_OAK_LEAVES)
-    chunk.set(tx, base_y + 6, tz - 1, BLOCK_OAK_LEAVES)
-    chunk.set(tx, base_y + 6, tz + 1, BLOCK_OAK_LEAVES)
-
-    // Small cobblestone + oak planks watch-pavilion on the back-right terrace (x=10..13, z=2..5).
-    for z in 2i64..6i64 {
-        for x in 10i64..14i64 {
-            let floor_y: i64 = 5
-            chunk.set(x, floor_y, z, BLOCK_COBBLESTONE)
-            if x >= 11 && x <= 12 && z >= 3 && z <= 4 {
-                chunk.set(x, floor_y, z, BLOCK_OAK_PLANKS)
-            }
-        }
-    }
-    // Four corner oak log pillars (3 blocks tall) + oak plank roof beam + warm lantern centerpiece.
-    for dy in 1i64..4i64 {
-        chunk.set(10, 5 + dy, 2, BLOCK_OAK_LOG)
-        chunk.set(13, 5 + dy, 2, BLOCK_OAK_LOG)
-        chunk.set(10, 5 + dy, 5, BLOCK_OAK_LOG)
-        chunk.set(13, 5 + dy, 5, BLOCK_OAK_LOG)
-    }
-    for z in 2i64..6i64 {
-        for x in 10i64..14i64 {
-            let is_edge = x == 10 || x == 13 || z == 2 || z == 5
-            if is_edge {
-                chunk.set(x, 9, z, BLOCK_OAK_PLANKS)
-            }
-        }
-    }
-    // Lantern suspended at center of pavilion roof and stone step in front.
-    chunk.set(11, 9, 3, BLOCK_OAK_PLANKS)
-    chunk.set(12, 9, 3, BLOCK_OAK_PLANKS)
-    chunk.set(11, 9, 4, BLOCK_OAK_PLANKS)
-    chunk.set(12, 9, 4, BLOCK_OAK_PLANKS)
-    chunk.set(11, 8, 4, BLOCK_LANTERN)
-    chunk.set(11, 5, 6, BLOCK_COBBLESTONE)
-    chunk.set(12, 5, 6, BLOCK_COBBLESTONE)
-
-    // Small cobblestone + gold ore boulder outcrop near front-left (x=2..4, z=11..13).
-    chunk.set(2, 5, 11, BLOCK_COBBLESTONE)
-    chunk.set(3, 5, 11, BLOCK_STONE)
-    chunk.set(2, 5, 12, BLOCK_STONE)
-    chunk.set(3, 5, 12, BLOCK_GOLD_ORE)
-    chunk.set(2, 6, 11, BLOCK_COBBLESTONE)
-    chunk.set(3, 6, 11, BLOCK_LANTERN)
-
-    chunk
 }

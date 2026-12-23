@@ -74,6 +74,9 @@ pub struct DecodedChunk {
     pub sections_decoded: u64
     pub non_empty_sections: u64
     pub solid_blocks: u64
+    pub sky_light_sections: u64
+    pub block_light_sections: u64
+    pub has_varied_wire_light: bool
 }
 
 pub struct JoinedWorld {
@@ -597,10 +600,11 @@ priv fn skip_biome_container(buf: [u8], pos: u64) -> u64 fails { NetError } {
 }
 
 /// Decodes one 16x16x16 block-state paletted container (single-value, indirect, or direct)
-/// into a `Chunk` in Minecraft Y-Z-X order, returning `(chunk, solid_count, next_pos)`.
+/// into exact `u16` Vanilla 1.21.1 global block state IDs in Minecraft Y-Z-X order,
+/// returning `(chunk, solid_count, next_pos)`.
 priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) fails { NetError } {
     let (bpe, p1) = mc_read_u8(buf, pos)?
-    let chunk = Chunk.new_empty()
+    let chunk = Chunk.new_dark()
 
     if bpe == 0u8 {
         let (state_id, p2) = mc_read_varint(buf, p1)?
@@ -608,12 +612,12 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
         if data_len < 0 { fail .InvalidLength }
         let end = p3 + data_len.to_u64() * 8u64
         if end > buf.len() { fail .Truncated }
-        let blk = map_vanilla_1211_state(state_id)
-        if blk == BLOCK_AIR {
+        let st: u16 = if state_id <= 0 || state_id > 65_535 { STATE_AIR } else { state_id.to_u16() }
+        if is_air_state(st) {
             return (chunk, 0u64, end)
         }
         for i in 0u64..CHUNK_VOLUME {
-            chunk.blocks[i] = blk
+            chunk.blocks[i] = st
         }
         return (chunk, CHUNK_VOLUME, end)
     }
@@ -624,11 +628,12 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
             fail .InvalidLength
         }
         let upal = pal_len.to_u64()
-        let pal_blocks = Vec.with_capacity<u8>(upal)
+        let pal_states = Vec.with_capacity<u16>(upal)
         let cur = p2
         for _ in 0u64..upal {
-            let (st, np) = mc_read_varint(buf, cur)?
-            pal_blocks.push(map_vanilla_1211_state(st))
+            let (st_i32, np) = mc_read_varint(buf, cur)?
+            let st: u16 = if st_i32 <= 0 || st_i32 > 65_535 { STATE_AIR } else { st_i32.to_u16() }
+            pal_states.push(st)
             cur = np
         }
         let (data_len, p3) = mc_read_varint(buf, cur)?
@@ -649,9 +654,9 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
             let slot: u64 = 0u64
             while slot < entries_per_long && idx < CHUNK_VOLUME {
                 let pal_i = (word >> (slot * bpe_u64)) & mask
-                let blk = if pal_i < pal_blocks.len() { pal_blocks[pal_i] } else { BLOCK_AIR }
-                chunk.blocks[idx] = blk
-                if blk != BLOCK_AIR {
+                let st = if pal_i < pal_states.len() { pal_states[pal_i] } else { STATE_AIR }
+                chunk.blocks[idx] = st
+                if !is_air_state(st) {
                     solid += 1u64
                 }
                 idx += 1u64
@@ -682,10 +687,10 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
         let (word, _wn) = mc_read_u64_be(buf, p2 + w * 8u64)?
         let slot: u64 = 0u64
         while slot < entries_per_long && idx < CHUNK_VOLUME {
-            let state_id = ((word >> (slot * bpe_u64)) & mask).to_i32()
-            let blk = map_vanilla_1211_state(state_id)
-            chunk.blocks[idx] = blk
-            if blk != BLOCK_AIR {
+            let raw_st = (word >> (slot * bpe_u64)) & mask
+            let st: u16 = if raw_st > 65_535u64 { STATE_AIR } else { raw_st.to_u16() }
+            chunk.blocks[idx] = st
+            if !is_air_state(st) {
                 solid += 1u64
             }
             idx += 1u64
@@ -696,7 +701,26 @@ priv fn decode_block_state_container(buf: [u8], pos: u64) -> (Chunk, u64, u64) f
     (chunk, solid, end)
 }
 
-/// Decodes a Vanilla 1.21.1 `ChunkData` (`0x27`) payload into `(section_y, Chunk)` entries.
+priv fn read_bitset_u64(buf: [u8], pos: u64) -> (Vec<u64>, u64) fails { NetError } {
+    let (cnt, cur) = mc_read_varint(buf, pos)?
+    if cnt < 0 || cnt > 16 { fail .InvalidLength }
+    let out: Vec<u64> = Vec.with_capacity(cnt.to_u64())
+    for _ in 0u64..cnt.to_u64() {
+        let (w, np) = mc_read_u64_be(buf, cur)?
+        out.push(w)
+        cur = np
+    }
+    (out, cur)
+}
+
+priv fn bitset_is_set(words: [u64], bit: u64) -> bool {
+    let wi = bit >> 6u64
+    if wi >= words.len() { return false }
+    ((words[wi] >> (bit & 63u64)) & 1u64) != 0u64
+}
+
+/// Decodes a Vanilla 1.21.1 `ChunkData` (`0x27`) payload including all 24 block-state sections
+/// AND the real 4-bit `SkyLight` / `BlockLight` nibble arrays!
 pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk fails { NetError } {
     let (cx, p1) = mc_read_i32_be(payload, 0u64)?
     let (cz, p2) = mc_read_i32_be(payload, p1)?
@@ -710,7 +734,7 @@ pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk
         fail .Truncated
     }
 
-    let sections: Vec<(i32, Chunk)> = Vec.with_capacity(24u64)
+    let all_secs: Vec<(i32, Chunk, u64)> = Vec.with_capacity(24u64)
     let cur = p4
     let sy = min_section_y
     let sections_decoded: u64 = 0u64
@@ -722,13 +746,127 @@ pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk
         let (chunk, solid, s2) = decode_block_state_container(payload, s1)?
         let s3 = skip_biome_container(payload, s2)?
         if solid > 0u64 {
-            sections.push((sy, chunk))
             non_empty += 1u64
             total_solid += solid
         }
+        all_secs.push((sy, move chunk, solid))
         sections_decoded += 1u64
         sy += 1
         cur = s3
+    }
+
+    // Parse optional trailing Block Entities + MC 1.21.1 Light Data (`SkyLight` & `BlockLight` arrays).
+    let sky_light_sections: u64 = 0u64
+    let block_light_sections: u64 = 0u64
+    let has_varied_wire_light = false
+
+    if data_end < payload.len() {
+        let (be_cnt, be_cur) = mc_read_varint(payload, data_end)?
+        if be_cnt < 0 || be_cnt > 4096 { fail .InvalidLength }
+        let lcur = be_cur
+        for _ in 0u64..be_cnt.to_u64() {
+            let (_pxz, b1) = mc_read_u8(payload, lcur)?
+            let (_by, b2) = mc_read_i16_be(payload, b1)?
+            let (_btype, b3) = mc_read_varint(payload, b2)?
+            lcur = skip_network_nbt(payload, b3)?
+        }
+
+        if lcur < payload.len() {
+            let (sky_mask, m1) = read_bitset_u64(payload, lcur)?
+            let (blk_mask, m2) = read_bitset_u64(payload, m1)?
+            let (_empty_sky_mask, m3) = read_bitset_u64(payload, m2)?
+            let (_empty_blk_mask, m4) = read_bitset_u64(payload, m3)?
+
+            let total_light_bits = sections_decoded + 2u64
+
+            // Read SkyLight 2048-byte nibble arrays for each set bit in `sky_mask`.
+            let (sky_arr_cnt, scur) = mc_read_varint(payload, m4)?
+            if sky_arr_cnt < 0 || sky_arr_cnt > 64 { fail .InvalidLength }
+            let bit_cursor: u64 = 0u64
+            for _ in 0u64..sky_arr_cnt.to_u64() {
+                let (alen, astart) = mc_read_varint(payload, scur)?
+                if alen < 0 { fail .InvalidLength }
+                let aend = astart + alen.to_u64()
+                if aend > payload.len() { fail .Truncated }
+                scur = aend
+
+                while bit_cursor < total_light_bits && !bitset_is_set(sky_mask.view_of(), bit_cursor) {
+                    bit_cursor += 1u64
+                }
+                let matched_bit = bit_cursor
+                bit_cursor += 1u64
+
+                if alen.to_u64() == LIGHT_ARRAY_BYTES && matched_bit >= 1u64 && matched_bit <= sections_decoded {
+                    let sec_idx = matched_bit - 1u64
+                    let dst = all_secs[sec_idx].1.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+                    for bi in 0u64..LIGHT_ARRAY_BYTES {
+                        let byte_val = payload[astart + bi]
+                        dst[bi] = byte_val
+                        if byte_val != 0xffu8 && byte_val != 0x00u8 {
+                            has_varied_wire_light = true
+                        }
+                    }
+                    sky_light_sections += 1u64
+                }
+            }
+
+            // Read BlockLight 2048-byte nibble arrays for each set bit in `blk_mask`.
+            let (blk_arr_cnt, bcur) = mc_read_varint(payload, scur)?
+            if blk_arr_cnt < 0 || blk_arr_cnt > 64 { fail .InvalidLength }
+            let bbit_cursor: u64 = 0u64
+            for _ in 0u64..blk_arr_cnt.to_u64() {
+                let (alen, astart) = mc_read_varint(payload, bcur)?
+                if alen < 0 { fail .InvalidLength }
+                let aend = astart + alen.to_u64()
+                if aend > payload.len() { fail .Truncated }
+                bcur = aend
+
+                while bbit_cursor < total_light_bits && !bitset_is_set(blk_mask.view_of(), bbit_cursor) {
+                    bbit_cursor += 1u64
+                }
+                let matched_bit = bbit_cursor
+                bbit_cursor += 1u64
+
+                if alen.to_u64() == LIGHT_ARRAY_BYTES && matched_bit >= 1u64 && matched_bit <= sections_decoded {
+                    let sec_idx = matched_bit - 1u64
+                    let dst = all_secs[sec_idx].1.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+                    for bi in 0u64..LIGHT_ARRAY_BYTES {
+                        let byte_val = payload[astart + bi]
+                        dst[bi] = byte_val
+                        if byte_val != 0u8 {
+                            has_varied_wire_light = true
+                        }
+                    }
+                    block_light_sections += 1u64
+                }
+            }
+        }
+    }
+
+    // Keep all non-empty sections PLUS the air section immediately above the highest solid section
+    // so top-surface faces can sample real sky/block light from the air cell directly above!
+    let max_solid_idx: i64 = -1i64
+    for i in 0u64..all_secs.len() {
+        if all_secs[i].2 > 0u64 {
+            max_solid_idx = i.to_i64()
+        }
+    }
+
+    let sections: Vec<(i32, Chunk)> = Vec.with_capacity(all_secs.len())
+    // Pop from back to move `Chunk` without cloning, then keep relevant sections.
+    let total_n = all_secs.len()
+    let rev_keep: Vec<(i32, Chunk)> = Vec.with_capacity(total_n)
+    let cur_i = total_n
+    while cur_i > 0u64 {
+        cur_i -= 1u64
+        let .Ok((sec_y, sec_chunk, solid)) = try all_secs.pop() else { break }
+        if solid > 0u64 || cur_i.to_i64() <= max_solid_idx + 1i64 {
+            rev_keep.push((sec_y, move sec_chunk))
+        }
+    }
+    while rev_keep.len() > 0u64 {
+        let .Ok(pair) = try rev_keep.pop() else { break }
+        sections.push(move pair)
     }
 
     DecodedChunk {
@@ -738,6 +876,9 @@ pub fn decode_chunk_data_1211(payload: [u8], min_section_y: i32) -> DecodedChunk
         sections_decoded,
         non_empty_sections: non_empty,
         solid_blocks: total_solid,
+        sky_light_sections,
+        block_light_sections,
+        has_varied_wire_light,
     }
 }
 
@@ -746,8 +887,8 @@ pub fn apply_block_update_packet(payload: [u8], mut world: VoxelWorld) -> bool f
     let (packed, p1) = mc_read_u64_be(payload, 0u64)?
     let (state_id, _p2) = mc_read_varint(payload, p1)?
     let (wx, wy, wz) = mc_unpack_block_pos_1211(packed)
-    let blk = map_vanilla_1211_state(state_id)
-    let changed = world.set_block(wx, wy, wz, blk)
+    let st: u16 = if state_id <= 0 || state_id > 65_535 { STATE_AIR } else { state_id.to_u16() }
+    let changed = world.set_block(wx, wy, wz, st)
     world.total_block_updates += 1u64
     changed
 }
@@ -767,12 +908,12 @@ pub fn apply_section_blocks_update_packet(payload: [u8], mut world: VoxelWorld) 
     for _ in 0u64..count_i32.to_u64() {
         let (entry, np) = mc_read_varlong(payload, cur)?
         cur = np
-        let state_id = (entry >> 12u64).to_i32()
+        let raw_st = entry >> 12u64
         let lx = ((entry >> 8u64) & 0xfu64).to_i32()
         let lz = ((entry >> 4u64) & 0xfu64).to_i32()
         let ly = (entry & 0xfu64).to_i32()
-        let blk = map_vanilla_1211_state(state_id)
-        if world.set_block(base_x + lx, base_y + ly, base_z + lz, blk) {
+        let st: u16 = if raw_st > 65_535u64 { STATE_AIR } else { raw_st.to_u16() }
+        if world.set_block(base_x + lx, base_y + ly, base_z + lz, st) {
             changed_count += 1u64
         }
     }

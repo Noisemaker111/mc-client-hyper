@@ -6,7 +6,8 @@ Play an existing Java Edition modpack in Horizon with the launcher and pack you 
 
 - Local `main` should contain `crates/horizon-mmt-host` and `tools/hyper/list.ts`; a checkout without them is plain upstream. The `upstream` remote is Horizon's, so look at remotes before publishing.
 - `bun tools/hyper/list.ts` lists the commands. Start with `bun tools/hyper/sift.ts test` or `sift.ts clippy`. Full client builds go through `compute`; if a bake fails there, first check the worker can read MMT.
-- Keep our work in the Horizon MMT crates, fork tools and narrow engine hooks, with upstream licenses, notices, symlinks and skills intact. Fork skills go in `.agents/skills/`.
+- Keep our work in the Horizon MMT crates, `blood-client/`, fork tools and narrow engine hooks, with upstream licenses, notices, symlinks and skills intact. Fork skills go in `.agents/skills/`.
+- **Blood client (`blood-client/`) & real-assets-only rule:** load all blockstates, block models, block textures, colormaps, HUD sprites, sun, and clouds straight from a real local Mojang `1.21.1/client.jar`, and verify against real Vanilla `.mca` worlds at real render distance (zero procedural placeholder textures, zero synthetic fake islands, zero custom watermark HUDs). Keep F3 debug off by default in screenshots, verify via headless 1080p PNGs instead of popping interactive windows unattended, and gate changes with `BLOOD_RT_SCRUB=1 blood test`, `blood check`, `blood lint`, and `blood build`.
 
 ## Staying in step with the other two repos
 
