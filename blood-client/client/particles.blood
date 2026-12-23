@@ -64,11 +64,13 @@ pub fn block_particle_emitter_kind(st: u16) -> u8 {
     if (st >= 18_514u16 && st <= 18_577u16) || (st >= 2_391u16 && st <= 2_872u16) { return 6u8 }
     if st >= 18_506u16 && st <= 18_513u16 { return 7u8 }
     if st == 5_864u16 || st == 5_865u16 || st == 7_406u16 || st == 7_389u16 { return 8u8 }
-    // Mob spawner (`2873`): active orange flames + rising dark smoke wisps (e.g. Nether Fortress Blaze Spawner!)
-    if st == 2_873u16 { return 10u8 }
-    // Lit furnace / blast_furnace / smoker states (even offsets in MC 1.21.1 are `lit=true`: 4295, 4297, 4299, 4301)
-    if (st >= 4_295u16 && st <= 4_302u16 && (st & 1u16) == 1u16)
-        || (st >= 18_421u16 && st <= 18_436u16 && (st & 1u16) == 1u16)
+    // Mob spawner (`2873`) & Trial Spawner (`26644..=26653`): active orange flames + rising dark smoke wisps!
+    if st == 2_873u16 || (st >= 26_644u16 && st <= 26_653u16) { return 10u8 }
+    // Trial Chamber Vault (`26654..=26682`): glowing golden-orange keyhole embers!
+    if st >= 26_654u16 && st <= 26_682u16 { return 11u8 }
+    // Lit furnace / blast_furnace / smoker states (even IDs in MC 1.21.1 are `lit=true`: 4294/4296/4298/4300, 18420..18434)
+    if (st >= 4_294u16 && st <= 4_301u16 && (st & 1u16) == 0u16)
+        || (st >= 18_420u16 && st <= 18_435u16 && (st & 1u16) == 0u16)
     {
         return 9u8
     }
@@ -237,31 +239,56 @@ pub fn build_world_particles(
                                 )
                                 flame_cnt += 1u32
                             } else if em == 10u8 {
-                                // Mob Spawner (e.g. Nether Fortress Blaze Spawner): glowing flame sparks + rising smoke!
-                                for fi in 0u32..3u32 {
+                                // Mob Spawner & Trial Spawner: bright orange flame sparks + rising dark smoke wisps above the cage!
+                                let is_trial = st >= 26_644u16 && st <= 26_653u16
+                                let fcnt: u32 = if is_trial { 5u32 } else { 3u32 }
+                                for fi in 0u32..fcnt {
                                     let hf = particle_pos_hash(wx, wy, wz, 60u32 + fi)
                                     let pf = (hf & 1023u32).to_f32() / 1024.0f32
-                                    let ang = pf * 6.28318f32 + anim_time * 2.2f32
-                                    let rad = 0.25f32 + (fi.to_f32() * 0.14f32)
+                                    let ang = pf * 6.28318f32 + anim_time * 2.2f32 + fi.to_f32() * 1.25f32
+                                    let rad = if is_trial { 0.34f32 + (fi.to_f32() * 0.09f32) } else { 0.25f32 + (fi.to_f32() * 0.14f32) }
                                     let age = fract_f32(anim_time * 0.95f32 + pf)
+                                    let py_base = if is_trial { 0.88f32 + age * 0.88f32 } else { 0.35f32 + age * 0.65f32 }
                                     push_particle_instance(
                                         mut out, mut count,
                                         wx.to_f32() + 0.5f32 + std.f32.cos(ang) * rad,
-                                        wy.to_f32() + 0.35f32 + age * 0.65f32,
+                                        wy.to_f32() + py_base,
                                         wz.to_f32() + 0.5f32 + std.f32.sin(ang) * rad,
-                                        0.21f32, PARTICLE_KIND_FLAME, 0.0f32, pf, 0.96f32,
+                                        if is_trial { 0.24f32 } else { 0.21f32 }, PARTICLE_KIND_FLAME, 0.0f32, pf, 0.98f32,
                                     )
                                     flame_cnt += 1u32
                                 }
-                                let hs = particle_pos_hash(wx, wy, wz, 70u32)
-                                let ps = (hs & 1023u32).to_f32() / 1024.0f32
-                                let sage = fract_f32(anim_time * 0.45f32 + ps)
-                                push_particle_instance(
-                                    mut out, mut count,
-                                    wx.to_f32() + 0.5f32, wy.to_f32() + 0.85f32 + sage * 1.1f32, wz.to_f32() + 0.5f32,
-                                    0.22f32, PARTICLE_KIND_SMOKE, (sage * 7.0f32).to_i64().to_f32(), ps, (1.0f32 - sage) * 0.70f32,
-                                )
-                                smoke_cnt += 1u32
+                                let scnt: u32 = if is_trial { 3u32 } else { 1u32 }
+                                for si in 0u32..scnt {
+                                    let hs = particle_pos_hash(wx, wy, wz, 70u32 + si)
+                                    let ps = (hs & 1023u32).to_f32() / 1024.0f32
+                                    let sage = fract_f32(anim_time * 0.45f32 + ps + si.to_f32() * 0.31f32)
+                                    let sx = wx.to_f32() + 0.5f32 + std.f32.sin(sage * 5.0f32 + ps * 6.28f32) * 0.22f32
+                                    let sz = wz.to_f32() + 0.5f32 + std.f32.cos(sage * 4.5f32 + ps * 6.28f32) * 0.22f32
+                                    push_particle_instance(
+                                        mut out, mut count,
+                                        sx, wy.to_f32() + 1.05f32 + sage * 1.45f32, sz,
+                                        0.24f32 + sage * 0.14f32, PARTICLE_KIND_SMOKE, (sage * 7.0f32).to_i64().to_f32(), ps, (1.0f32 - sage) * 0.78f32,
+                                    )
+                                    smoke_cnt += 1u32
+                                }
+                            } else if em == 11u8 {
+                                // Trial Chamber Vault: glowing golden-amber embers drifting gently around & above the vault cage!
+                                for vi in 0u32..3u32 {
+                                    let hv = particle_pos_hash(wx, wy, wz, 80u32 + vi)
+                                    let pv = (hv & 1023u32).to_f32() / 1024.0f32
+                                    let ang = pv * 6.28318f32 + anim_time * 1.6f32 + vi.to_f32() * 2.09f32
+                                    let rad = 0.44f32 + vi.to_f32() * 0.12f32
+                                    let age = fract_f32(anim_time * 0.75f32 + pv)
+                                    push_particle_instance(
+                                        mut out, mut count,
+                                        wx.to_f32() + 0.5f32 + std.f32.cos(ang) * rad,
+                                        wy.to_f32() + 0.85f32 + age * 0.70f32,
+                                        wz.to_f32() + 0.5f32 + std.f32.sin(ang) * rad,
+                                        0.19f32, PARTICLE_KIND_FLAME, 0.0f32, pv, (1.0f32 - age * 0.30f32) * 0.94f32,
+                                    )
+                                    flame_cnt += 1u32
+                                }
                             }
                         }
                     }

@@ -875,17 +875,37 @@ pub fn vanilla_block_light_emission(block_name: str) -> u8 {
         || block_name == "verdant_froglight"
         || block_name == "pearlescent_froglight"
         || block_name == "fire"
+        || block_name == "copper_bulb"
+        || block_name == "waxed_copper_bulb"
     {
         return 15u8
     }
     if block_name == "torch" || block_name == "wall_torch" || block_name == "end_portal" {
         return 14u8
     }
+    if block_name == "exposed_copper_bulb"
+        || block_name == "waxed_exposed_copper_bulb"
+        || block_name == "vault"
+    {
+        return 12u8
+    }
     if block_name == "nether_portal" {
         return 11u8
     }
-    if block_name == "soul_torch" || block_name == "soul_wall_torch" || block_name == "soul_lantern" || block_name == "soul_campfire" || block_name == "soul_fire" {
+    if block_name == "soul_torch"
+        || block_name == "soul_wall_torch"
+        || block_name == "soul_lantern"
+        || block_name == "soul_campfire"
+        || block_name == "soul_fire"
+        || block_name == "weathered_copper_bulb"
+        || block_name == "waxed_weathered_copper_bulb"
+        || block_name == "oxidized_copper_bulb"
+        || block_name == "waxed_oxidized_copper_bulb"
+    {
         return 10u8
+    }
+    if block_name == "trial_spawner" {
+        return 8u8
     }
     if block_name == "redstone_torch" || block_name == "redstone_wall_torch" || block_name == "glow_lichen" {
         return 7u8
@@ -939,6 +959,8 @@ priv fn vanilla_block_render_pass(block_name: str, shape_kind: u8, has_cutout_al
         || block_name == "soul_fire"
         || block_name == "spawner"
         || block_name == "trial_spawner"
+        || block_name == "vault"
+        || block_name == "brewing_stand"
         || block_name == "bamboo"
         || block_name == "sugar_cane"
         || block_name.ends_with("_trapdoor")
@@ -1383,7 +1405,7 @@ priv fn bake_from_pick(
         let has_trans = ht0 || ht1 || ht2 || ht3 || ht4 || ht5
         let rpass = vanilla_block_render_pass(block_name, SHAPE_FULL_CUBE, has_cut, has_trans)
         let is_occ = rpass == PASS_OPAQUE
-        let opacity: u8 = if is_occ { 15u8 } else if block_name == "glass" || block_name.ends_with("_stained_glass") { 0u8 } else { 1u8 }
+        let opacity: u8 = if is_occ { 15u8 } else if block_name == "glass" || block_name.ends_with("_stained_glass") || block_name.ends_with("_grate") { 0u8 } else { 1u8 }
         let cube_tint = if f_up.tint_mode != TINT_NONE { f_up.tint_mode } else if f_north.tint_mode != TINT_NONE { f_north.tint_mode } else { TINT_NONE }
         return (
             BakedBlockModel {
@@ -1831,6 +1853,143 @@ pub fn build_vanilla_registry_with_packer(
                     continue
                 }
             }
+        }
+
+        // 1F2. All 8 Copper Bulbs (4 states each: lit=true/false x powered=true/false)
+        // Maps real Mojang `*_copper_bulb_lit.png` + light emission (`10..15`) onto lit & Trial Chamber lamp states!
+        if (bname == "copper_bulb" || bname.ends_with("_copper_bulb")) && sid >= 3u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                if vmap.len() > 0u64 {
+                    let base = sid - 3u16
+                    let bulb_keys: [str; 4] = [
+                        "lit=true,powered=true",
+                        "lit=true,powered=false",
+                        "lit=false,powered=true",
+                        "lit=true,powered=false",
+                    ]
+                    let bulb_lit: [bool; 4] = [true, true, false, true]
+                    let any_ok = false
+                    let def_mid: u16 = 0u16
+                    for bi in 0u64..4u64 {
+                        let .Some(pk) = vmap.lookup(bulb_keys[bi]) else { continue }
+                        let (bm, ok) = bake_from_pick(
+                            archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                            mut model_cache, mut packer, mut elements, bname, pk,
+                        )
+                        if ok {
+                            if !bulb_lit[bi] {
+                                bm.light_emission = 0u8
+                            }
+                            any_ok = true
+                            let mid = models.len().to_u16()
+                            models.push(bm)
+                            let s = (base + bi.to_u16()).to_u64()
+                            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                            if bi == 3u64 { def_mid = mid }
+                            variant_states_baked += 1u64
+                        }
+                    }
+                    if any_ok {
+                        blockstates_parsed += 1u64
+                        if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 1F3. Furnaces, Smokers & Blast Furnaces (`4294..4301`, `18420..18435`: facing[4] x lit[true, false])
+        if (bname == "furnace" || bname == "smoker" || bname == "blast_furnace") && sid >= 1u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                if vmap.len() > 0u64 {
+                    let base = sid - 1u16
+                    let any_ok = false
+                    let def_mid: u16 = 0u16
+                    for fi in 0u64..4u64 {
+                        for li in 0u64..2u64 {
+                            let is_lit = li == 0u64
+                            let lstr = if is_lit { "true" } else { "false" }
+                            let vkey = "facing=${stair_facings[fi]},lit=${lstr}"
+                            let .Some(pk) = vmap.lookup(vkey) else { continue }
+                            let (bm, ok) = bake_from_pick(
+                                archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                                mut model_cache, mut packer, mut elements, bname, pk,
+                            )
+                            if ok {
+                                bm.light_emission = if is_lit { 13u8 } else { 0u8 }
+                                any_ok = true
+                                let mid = models.len().to_u16()
+                                models.push(bm)
+                                let s = (base + (fi * 2u64 + li).to_u16()).to_u64()
+                                if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                                if s == sid.to_u64() { def_mid = mid }
+                                variant_states_baked += 1u64
+                            }
+                        }
+                    }
+                    if any_ok {
+                        blockstates_parsed += 1u64
+                        if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 1F4. Real 3D Mojang Chest & Trapped Chest (`2954..2977`, `9119..9142`) from `entity/chest/normal.png`!
+        if (bname == "chest" || bname == "trapped_chest") && packer.has_real_chest && sid >= 1u16 {
+            let base = sid - 1u16
+            let chest_rots: [i32; 4] = [0, 180, 270, 90]
+            let def_mid: u16 = 0u16
+            let f_top = BakedFace { present: true, tile_id: TILE_CHEST_TOP, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            let f_bot = BakedFace { present: true, tile_id: TILE_CHEST_BOTTOM, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            let f_frt = BakedFace { present: true, tile_id: TILE_CHEST_FRONT, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            let f_sid = BakedFace { present: true, tile_id: TILE_CHEST_SIDE, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            let f_lat = BakedFace { present: true, tile_id: TILE_CHEST_LATCH, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            for fi in 0u64..4u64 {
+                let ry = chest_rots[fi]
+                let es = elements.len().to_u32()
+                elements.push(BakedElement {
+                    x0: 1.0f32 / 16.0f32, y0: 0.0f32, z0: 1.0f32 / 16.0f32,
+                    x1: 15.0f32 / 16.0f32, y1: 14.0f32 / 16.0f32, z1: 15.0f32 / 16.0f32,
+                    shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32, rot_axis: 0u8, rot_angle: 0.0f32,
+                    bs_rot_x: 0, bs_rot_y: ry,
+                    f_up: f_top, f_down: f_bot, f_east: f_sid, f_west: f_sid, f_south: f_sid, f_north: f_frt,
+                })
+                elements.push(BakedElement {
+                    x0: 7.0f32 / 16.0f32, y0: 7.0f32 / 16.0f32, z0: 0.0f32,
+                    x1: 9.0f32 / 16.0f32, y1: 11.0f32 / 16.0f32, z1: 1.0f32 / 16.0f32,
+                    shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32, rot_axis: 0u8, rot_angle: 0.0f32,
+                    bs_rot_x: 0, bs_rot_y: ry,
+                    f_up: f_lat, f_down: f_lat, f_east: f_lat, f_west: f_lat, f_south: f_lat, f_north: f_lat,
+                })
+                let mid = models.len().to_u16()
+                models.push(BakedBlockModel {
+                    render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+                    is_solid_collider: true, is_opaque_occluder: false,
+                    light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+                    multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+                    tile_up: TILE_CHEST_TOP, tile_down: TILE_CHEST_BOTTOM,
+                    tile_east: TILE_CHEST_SIDE, tile_west: TILE_CHEST_SIDE,
+                    tile_south: TILE_CHEST_SIDE, tile_north: TILE_CHEST_FRONT,
+                    overlay_side_tile: 0u32, elem_start: es, elem_count: 2u32,
+                })
+                for off in 0u64..6u64 {
+                    let s = (base + (fi * 6u64 + off).to_u16()).to_u64()
+                    if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                }
+                if fi == 0u64 { def_mid = mid }
+                variant_states_baked += 6u64
+            }
+            blockstates_parsed += 1u64
+            if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+            continue
         }
 
         // 1G. Default single-variant bake for all remaining Vanilla blocks

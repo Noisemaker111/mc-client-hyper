@@ -257,6 +257,8 @@ priv struct HeadlessConfig {
     chat_send_msg: str
     use_block_csv: str
     enchant_setup: bool
+    furnace_setup: bool
+    furnace_wait_ms: u64
     click_enchant_row: i32
     hover_enchant_row: i32
     wait_respawn: bool
@@ -301,6 +303,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let chat_send_msg = cfg.chat_send_msg
     let use_block_csv = cfg.use_block_csv
     let enchant_setup = cfg.enchant_setup
+    let furnace_setup = cfg.furnace_setup
+    let furnace_wait_ms = cfg.furnace_wait_ms
     let click_enchant_row = cfg.click_enchant_row
     let hover_enchant_row = cfg.hover_enchant_row
     let wait_respawn = cfg.wait_respawn
@@ -442,8 +446,9 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
 
     // Optional live right-click (`UseItemOn 0x38`) on an interactive server block (e.g. Enchanting Table or Furnace)
-    // followed by optional automatic Diamond Sword + Lapis Lazuli insertion & `ClickButton (0x0D)` verification!
+    // followed by optional automatic Enchanting or Furnace live smelting (`ContainerClick 0x0E` + `ContainerSetData 0x14`)!
     let enchant_click_verified = false
+    let furnace_smelt_verified = false
     if parse_ivec3_csv(use_block_csv) is .Some((ubx, uby, ubz)) && alive {
         if enchant_setup {
             // Place Diamond Sword into hotbar slot 0 and Lapis Lazuli into hotbar slot 1 cleanly before opening table
@@ -460,6 +465,21 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
                 if !conn.poll_step(mut world, 10_000_000u64) { break }
             }
             let _ = conn.send_set_held_item(selected_slot_in)
+        } else if furnace_setup {
+            // Place Raw Iron into hotbar slot 0 and Coal into hotbar slot 1 before right-clicking Furnace!
+            let _ = conn.send_set_held_item(0u32)
+            let _ = conn.send_chat_command("give raw_iron 16")
+            let g1 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < g1 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let _ = conn.send_set_held_item(1u32)
+            let _ = conn.send_chat_command("give coal 16")
+            let g2 = std.sys.Clock.now() + 200_000_000u64
+            while std.sys.Clock.now() < g2 {
+                if !conn.poll_step(mut world, 10_000_000u64) { break }
+            }
+            let _ = conn.send_set_held_item(selected_slot_in)
         }
         let _ = conn.send_place_block(ubx, uby, ubz, 1, 0.5f32, 1.0f32, 0.5f32)
         let u_end = std.sys.Clock.now() + 600_000_000u64
@@ -469,6 +489,55 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
                 if conn.container.kind != CONTAINER_ENCHANTING || conn.container.data_packets_received >= 10u64 {
                     break
                 }
+            }
+        }
+        if furnace_setup && conn.container.kind == CONTAINER_FURNACE {
+            let wid = conn.container.window_id
+            // Shift-click Raw Iron (`item_id = 810`) into Furnace input slot 0
+            let raw_slot: i16 = -1i16
+            for si in 3u64..conn.container.open_slots.len() {
+                if conn.container.open_slots[si].item_id == 810 && conn.container.open_slots[si].count > 0 {
+                    raw_slot = si.to_i16()
+                    break
+                }
+            }
+            if raw_slot >= 3i16 {
+                let _ = conn.send_container_click(wid, conn.container.state_id, raw_slot, 0u8, 1)
+                let t1 = std.sys.Clock.now() + 250_000_000u64
+                while std.sys.Clock.now() < t1 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+            }
+            // Shift-click Coal (`item_id = 803`) into Furnace fuel slot 1
+            let coal_slot: i16 = -1i16
+            for si in 3u64..conn.container.open_slots.len() {
+                if conn.container.open_slots[si].item_id == 803 && conn.container.open_slots[si].count > 0 {
+                    coal_slot = si.to_i16()
+                    break
+                }
+            }
+            if coal_slot >= 3i16 {
+                let _ = conn.send_container_click(wid, conn.container.state_id, coal_slot, 0u8, 1)
+                let t2 = std.sys.Clock.now() + 250_000_000u64
+                while std.sys.Clock.now() < t2 {
+                    if !conn.poll_step(mut world, 10_000_000u64) { break }
+                }
+            }
+            // Poll live Protocol 767 smelting ticks (`ContainerSetData 0x14` + `ContainerSetContent 0x13`)
+            // so the furnace burns coal, finishes smelting at least 1 Iron Ingot if wait >= 10s, and shows live flame + arrow progress!
+            let wait_ns = if furnace_wait_ms > 0u64 { furnace_wait_ms * 1_000_000u64 } else { 14_500_000_000u64 }
+            let smelt_end = std.sys.Clock.now() + wait_ns
+            while std.sys.Clock.now() < smelt_end {
+                if !conn.poll_step(mut world, 20_000_000u64) { break }
+                if conn.container.furnace_burn_time > 0i16 && conn.container.furnace_cook_time >= 100i16 {
+                    let has_ingot = conn.container.open_slots.len() > 2u64 && conn.container.open_slots[2u64].item_id == 811 && conn.container.open_slots[2u64].count > 0
+                    if has_ingot || wait_ns < 11_000_000_000u64 {
+                        break
+                    }
+                }
+            }
+            if conn.container.furnace_burn_time > 0i16 && conn.container.furnace_cook_time > 0i16 && conn.container.data_packets_received > 0u64 {
+                furnace_smelt_verified = true
             }
         }
         if enchant_setup && conn.container.kind == CONTAINER_ENCHANTING {
@@ -714,6 +783,16 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let cont_slot_pkts = live_container.slot_packets_received
     let cont_data_pkts = live_container.data_packets_received
     let cont_open_kind = live_container.kind
+    let furn_burn = live_container.furnace_burn_time
+    let furn_dur = live_container.furnace_burn_duration
+    let furn_cook = live_container.furnace_cook_time
+    let furn_tot = live_container.furnace_cook_total
+    let furn_s0_id = if live_container.open_slots.len() > 0u64 { live_container.open_slots[0u64].item_id } else { 0 }
+    let furn_s0_cnt = if live_container.open_slots.len() > 0u64 { live_container.open_slots[0u64].count } else { 0 }
+    let furn_s1_id = if live_container.open_slots.len() > 1u64 { live_container.open_slots[1u64].item_id } else { 0 }
+    let furn_s1_cnt = if live_container.open_slots.len() > 1u64 { live_container.open_slots[1u64].count } else { 0 }
+    let furn_s2_id = if live_container.open_slots.len() > 2u64 { live_container.open_slots[2u64].item_id } else { 0 }
+    let furn_s2_cnt = if live_container.open_slots.len() > 2u64 { live_container.open_slots[2u64].count } else { 0 }
     let ench_c0 = live_container.enchant_cost_0
     let ench_c1 = live_container.enchant_cost_1
     let ench_c2 = live_container.enchant_cost_2
@@ -971,10 +1050,10 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     // Silently verify real Mojang `.ogg` Vorbis sound assets from local asset index if present (zero audio playback!).
     let audio_rep_opt = verify_local_mojang_ogg_sounds(assets_dir)
 
-    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 12 Hostile Night Mobs, Glowing-Eyed Enderman, Starlit Moon Sky, Live Chat & Nameplates)")
+    write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 13 Trial Chambers, 3D Chests, Lit Copper Bulbs, Vaults & Live Furnace Smelting)")
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
     write_line("  adapter:       $adapter (${width}x${height}) shadows=${use_shadows}")
-    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} enderman_tex=${assets.has_real_enderman} moon_tex=${assets.has_real_moon} particle_tex=${assets.has_real_particles} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
+    write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} enderman_tex=${assets.has_real_enderman} chest_3d=${assets.has_real_chest} moon_tex=${assets.has_real_moon} particle_tex=${assets.has_real_particles} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
     write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) day=${sky.day_factor} twilight=${sky.twilight_factor} stars=${sky.star_brightness} sky_scale=${sky.sky_light_scale} moon_phase=${sky.moon_phase} held_light=${held_light.intensity} particles=${part_total} (flame=${part_flames} smoke=${part_smoke} portal=${part_portals}) nameplates=${nameplate_count} chat_loopback=${chat_loopback_ok}")
     write_line("  boss_weather:  boss_bar=${boss_active_log} ('${boss_title_log}' hp=${boss_hp_log}) crystal_beam_tris=${world.beams_tris} rain=${live_rain_level} thunder=${live_thunder_level} weather_events=${live_weather_events} weather_cols=${weather_cols} (snow=${weather_snow_cols})")
     let dragon_found = false
@@ -1002,7 +1081,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     if dragon_found || crystal_cnt > 0u64 {
         write_line("  end_entities:  dragon=${dragon_found} pos=(${dragon_x}, ${dragon_y}, ${dragon_z}) yaw=${dragon_yaw} crystals=${crystal_cnt} beamed=${beamed_cnt}")
     }
-    write_line("  containers:    ui_kind=${cont_open_kind} set_content_pkts=${cont_content_pkts} set_slot_pkts=${cont_slot_pkts} set_data_pkts=${cont_data_pkts} enchant_offers=[${ench_c0}(${ench_id0}:${ench_l0}), ${ench_c1}(${ench_id1}:${ench_l1}), ${ench_c2}(${ench_id2}:${ench_l2})] enchant_clicked=${enchant_click_verified} click_sync=${container_sync_summary}")
+    write_line("  containers:    ui_kind=${cont_open_kind} set_content_pkts=${cont_content_pkts} set_slot_pkts=${cont_slot_pkts} set_data_pkts=${cont_data_pkts} furnace_smelt=${furnace_smelt_verified} (burn=${furn_burn}/${furn_dur} cook=${furn_cook}/${furn_tot} s0=${furn_s0_id}x${furn_s0_cnt} s1=${furn_s1_id}x${furn_s1_cnt} s2=${furn_s2_id}x${furn_s2_cnt}) enchant_offers=[${ench_c0}(${ench_id0}:${ench_l0}), ${ench_c1}(${ench_id1}:${ench_l1}), ${ench_c2}(${ench_id2}:${ench_l2})] enchant_clicked=${enchant_click_verified} click_sync=${container_sync_summary}")
     if audio_rep_opt is .Some(arep) {
         let total_frames: u64 = 0u64
         for ai in 0u64..arep.entries.len() { total_frames += arep.entries[ai].stats.decoded_frames }
@@ -1471,6 +1550,8 @@ pub fn main() -> u8 {
         let chat_send_msg: str = ""
         let use_block_csv: str = ""
         let enchant_setup = false
+        let furnace_setup = false
+        let furnace_wait_ms: u64 = 14_500u64
         let click_enchant_row: i32 = -1
         let hover_enchant_row: i32 = -1
         let wait_respawn = false
@@ -1531,6 +1612,13 @@ pub fn main() -> u8 {
             } else if a == "--enchant-setup" {
                 enchant_setup = true
                 i += 1u64
+            } else if a == "--furnace-setup" {
+                furnace_setup = true
+                i += 1u64
+            } else if a == "--furnace-wait-ms" && i + 1u64 < args.len() {
+                let parsed = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 14_500u64, std.Overflow { .. } => 14_500u64 }
+                furnace_wait_ms = parsed
+                i += 2u64
             } else if a == "--click-enchant" && i + 1u64 < args.len() {
                 let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
                 click_enchant_row = parsed.to_i32()
@@ -1678,6 +1766,8 @@ pub fn main() -> u8 {
                 chat_send_msg,
                 use_block_csv,
                 enchant_setup,
+                furnace_setup,
+                furnace_wait_ms,
                 click_enchant_row,
                 hover_enchant_row,
                 wait_respawn,

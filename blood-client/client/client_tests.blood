@@ -1678,3 +1678,106 @@ test "Phase 12 real 1.21.1 client.jar enderman.png and glowing purple enderman_e
         }
     }
 }
+
+test "Phase 13 real 1.21.1 client.jar Trial Chamber, Woodland Mansion, 3D Chest, and Lit Furnace models" {
+    assert TILE_CHEST_TOP == 45u32 && TILE_CHEST_LATCH == 49u32 && TILE_DYNAMIC_START == 50u32
+    assert vanilla_block_light_emission("waxed_copper_bulb") == 15u8
+    assert vanilla_block_light_emission("waxed_oxidized_copper_bulb") == 10u8
+    assert vanilla_block_light_emission("vault") == 12u8
+    assert vanilla_block_light_emission("trial_spawner") == 8u8
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.has_real_chest
+            let reg = assets.registry
+
+            // 1. Every Trial Chamber & Woodland Mansion block must resolve to real non-missing Mojang tiles!
+            let check_ids: [u16; 16] = [
+                21_904u16, // tuff_bricks
+                22_315u16, // chiseled_tuff_bricks
+                21_492u16, // polished_tuff
+                21_903u16, // chiseled_tuff
+                24_695u16, // copper_bulb (lit)
+                24_711u16, // waxed_copper_bulb (lit)
+                24_723u16, // waxed_oxidized_copper_bulb (lit)
+                24_677u16, // copper_grate
+                24_691u16, // waxed_oxidized_copper_grate
+                22_951u16, // chiseled_copper
+                22_952u16, // waxed_oxidized_chiseled_copper
+                26_644u16, // trial_spawner
+                26_654u16, // vault
+                21u16,     // dark_oak_planks
+                10_742u16, // red_carpet
+                2_096u16,  // bookshelf
+            ]
+            for i in 0u64..check_ids.len() {
+                let m = reg.model_for_state(check_ids[i])
+                assert m.render_pass != PASS_AIR
+                assert m.tile_up != TILE_MISSING && m.tile_north != TILE_MISSING
+            }
+
+            // 2. Lit Copper Bulbs emit warm Trial Chamber light; unlit powered bulb (`sid - 1`) emits 0
+            assert reg.model_for_state(24_711u16).light_emission == 15u8
+            assert reg.model_for_state(24_723u16).light_emission == 10u8
+            assert reg.model_for_state(24_710u16).light_emission == 0u8
+            assert reg.model_for_state(24_711u16).tile_north != reg.model_for_state(24_710u16).tile_north
+
+            // 3. Copper Grates are PASS_CUTOUT with zero light opacity; Trial Spawner & Vault emit light + PASS_CUTOUT
+            let grate = reg.model_for_state(24_691u16)
+            assert grate.render_pass == PASS_CUTOUT && !grate.is_opaque_occluder && grate.light_opacity == 0u8
+            let tsp = reg.model_for_state(26_644u16)
+            assert tsp.render_pass == PASS_CUTOUT && tsp.light_emission == 8u8 && tsp.elem_count == 2u32
+            let vlt = reg.model_for_state(26_654u16)
+            assert vlt.render_pass == PASS_CUTOUT && vlt.light_emission == 12u8 && vlt.elem_count == 2u32
+
+            // 4. Brewing Stand (`7397`) bakes as multi-element PASS_CUTOUT with real Mojang rod + base
+            let brew = reg.model_for_state(7_397u16)
+            assert brew.render_pass == PASS_CUTOUT && brew.shape_kind == SHAPE_ELEMENTS && brew.elem_count >= 4u32
+
+            // 5. Real 3D Mojang Chest (`2955`) bakes as 2-element body + latch using real `entity/chest/normal.png` tiles
+            let chest = reg.model_for_state(2_955u16)
+            assert chest.shape_kind == SHAPE_ELEMENTS && chest.elem_count == 2u32
+            assert chest.tile_north == TILE_CHEST_FRONT && chest.tile_up == TILE_CHEST_TOP
+
+            // 6. Lit Furnace (`4294`, even) emits light 13 & uses `furnace_front_on.png`; Unlit (`4295`, odd) emits 0
+            let f_lit = reg.model_for_state(4_294u16)
+            let f_off = reg.model_for_state(4_295u16)
+            assert f_lit.light_emission == 13u8 && f_off.light_emission == 0u8
+            assert f_lit.tile_north != f_off.tile_north
+        }
+    }
+}
+
+test "Phase 13 Trial Spawner, Vault, and Lit Furnace GPU particles plus live Furnace GUI smelting" {
+    assert block_particle_emitter_kind(26_644u16) == 10u8
+    assert block_particle_emitter_kind(26_654u16) == 11u8
+    assert block_particle_emitter_kind(4_294u16) == 9u8
+    assert block_particle_emitter_kind(4_295u16) == 0u8
+    assert is_interactive_container_block(4_294u16)
+    assert is_interactive_container_block(4_295u16)
+    assert is_interactive_container_block(2_955u16)
+
+    let world = VoxelWorld.new()
+    world.set_block(4, 65, 4, 26_644u16) // trial_spawner
+    world.set_block(6, 65, 4, 26_654u16) // vault
+    world.set_block(8, 65, 4, 4_294u16)  // lit furnace
+    let (_pb, ptotal, pflames, psmoke, _pport) = build_world_particles(world, 6.0f32, 66.0f32, 4.0f32, 0.75f32)
+    assert ptotal >= 7u32 && pflames >= 6u32 && psmoke >= 1u32
+
+    // Live Furnace GUI actively smelting raw_iron (810) + coal (803) -> iron_ingot (811)
+    let reg = make_test_assets().registry
+    let st = ContainerScreenState.new()
+    st.open_server_window(4u8, WINDOW_TYPE_FURNACE, "Furnace")
+    st.apply_set_slot(4u8, 1, 0i16, ContainerSlotItem { item_id: 810, count: 15, enchanted: false })
+    st.apply_set_slot(4u8, 2, 1i16, ContainerSlotItem { item_id: 803, count: 15, enchanted: false })
+    st.apply_set_slot(4u8, 3, 2i16, ContainerSlotItem { item_id: 811, count: 1, enchanted: false })
+    st.apply_set_data(4u8, 0i16, 1_240i16)
+    st.apply_set_data(4u8, 1i16, 1_600i16)
+    st.apply_set_data(4u8, 2i16, 112i16)
+    st.apply_set_data(4u8, 3i16, 200i16)
+    assert st.kind == CONTAINER_FURNACE && st.furnace_burn_time == 1_240i16 && st.furnace_cook_time == 112i16
+    let verts: Vec<HudVertex> = []
+    let inds: Vec<u32> = []
+    append_container_overlay_mesh(mut verts, mut inds, 1920.0f32, 1080.0f32, 4.0f32, st, 12, false, reg)
+    assert verts.len() >= 60u64 && inds.len() >= 90u64
+}

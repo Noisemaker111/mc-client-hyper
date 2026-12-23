@@ -87,7 +87,12 @@ pub const TILE_ITEM_LAPIS_LAZULI: u32 = 41u32
 pub const TILE_ITEM_RAW_IRON: u32 = 42u32
 pub const TILE_ITEM_BOOK: u32 = 43u32
 pub const TILE_ITEM_ENCHANTED_BOOK: u32 = 44u32
-pub const TILE_DYNAMIC_START: u32 = 46u32
+pub const TILE_CHEST_TOP: u32 = 45u32
+pub const TILE_CHEST_BOTTOM: u32 = 46u32
+pub const TILE_CHEST_FRONT: u32 = 47u32
+pub const TILE_CHEST_SIDE: u32 = 48u32
+pub const TILE_CHEST_LATCH: u32 = 49u32
+pub const TILE_DYNAMIC_START: u32 = 50u32
 
 // Exact pixel rectangles of official Mojang GUI & environment sprites inside the 1024x1024 atlas.
 pub const SPRITE_HOTBAR_X: u32 = 0u32
@@ -364,6 +369,7 @@ pub struct LoadedVanillaAssets {
     pub has_real_container_guis: bool
     pub has_real_station_guis: bool
     pub has_real_enderman: bool
+    pub has_real_chest: bool = false
     pub entity_sheets_loaded: u64
     pub source_label: str
     pub jar_tiles_loaded: u64
@@ -581,6 +587,34 @@ priv fn blit_subrect_to_tile_1024(
     }
 }
 
+/// Stitches the 5-pixel lid face (`y=14..18`) directly above the 10-pixel base face (`y=33..42`)
+/// from real Mojang `entity/chest/normal.png` (`64x64`) into a `16x16` block-atlas tile.
+priv fn blit_chest_face_to_tile(mut dst: [u8], tile_id: u32, src: image.Image, src_x: u32) {
+    if src_x + 14u32 > src.w || src.h < 43u32 {
+        return
+    }
+    let ox = (tile_id % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    let oy = (tile_id / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+    for ty in 0u32..ATLAS_TILE_PX {
+        let row15 = (ty * 15u32) / ATLAS_TILE_PX
+        let sy = if row15 < 5u32 { 14u32 + row15 } else { 33u32 + (row15 - 5u32) }
+        for tx in 0u32..ATLAS_TILE_PX {
+            let sx = src_x + (tx * 14u32) / ATLAS_TILE_PX
+            let si: u64 = (sy.to_u64() * src.w.to_u64() + sx.to_u64()) * 4u64
+            set_rgba_at(
+                mut dst,
+                ATLAS_WIDTH,
+                ox + tx,
+                oy + ty,
+                src.pixels[si],
+                src.pixels[si + 1u64],
+                src.pixels[si + 2u64],
+                255u8,
+            )
+        }
+    }
+}
+
 /// Extracts frame `frame_idx` (square `src.w x src.w` slice at `y = frame_idx * src.w`) from a
 /// Mojang block PNG into a `16x16` RGBA8 (`1024` B) buffer, returning `(rgba, has_cut, has_trans)`.
 priv fn extract_block_frame_16x16(
@@ -664,6 +698,7 @@ pub struct DynamicAtlasPacker {
     pub has_real_container_guis: bool
     pub has_real_station_guis: bool
     pub has_real_enderman: bool
+    pub has_real_chest: bool
     pub clouds_bitmap: Vec<u8>
 }
 
@@ -748,6 +783,18 @@ pub fn DynamicAtlasPacker.new_from_jar(
             ent_loaded += 1u64
             enderman_ok = true
         }
+    }
+
+    // Load real Mojang 3D Chest textures straight from `assets/minecraft/textures/entity/chest/normal.png`!
+    let chest_ok = false
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/chest/normal.png") is .Some(ch_tex) {
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_TOP, ch_tex, 14u32, 0u32, 14u32, 14u32)
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_BOTTOM, ch_tex, 14u32, 19u32, 14u32, 14u32)
+        blit_chest_face_to_tile(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_FRONT, ch_tex, 14u32)
+        blit_chest_face_to_tile(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_SIDE, ch_tex, 0u32)
+        blit_subrect_to_tile_1024(mut pixels.items.slice_mut(0u64, total), TILE_CHEST_LATCH, ch_tex, 1u32, 1u32, 2u32, 4u32)
+        loaded += 5u64
+        chest_ok = true
     }
 
     // Load real Mojang `block/destroy_stage_0..9.png` mining crack overlays into tiles 5..14.
@@ -1071,6 +1118,7 @@ pub fn DynamicAtlasPacker.new_from_jar(
         has_real_container_guis: container_guis_ok,
         has_real_station_guis: station_guis_ok,
         has_real_enderman: enderman_ok,
+        has_real_chest: chest_ok,
         clouds_bitmap,
     }
 }
@@ -1325,6 +1373,7 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     let has_container_guis = packer.has_real_container_guis
     let has_station_guis = packer.has_real_station_guis
     let has_enderman = packer.has_real_enderman
+    let has_chest = packer.has_real_chest
     let tiles_loaded = packer.jar_tiles_loaded
     let ent_loaded = packer.entity_sheets_loaded
     let clouds_bitmap = std.mem.take(mut packer.clouds_bitmap)
@@ -1349,6 +1398,7 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
         has_real_container_guis: has_container_guis,
         has_real_station_guis: has_station_guis,
         has_real_enderman: has_enderman,
+        has_real_chest: has_chest,
         entity_sheets_loaded: ent_loaded,
         source_label: source_label.clone(),
         jar_tiles_loaded: tiles_loaded,
