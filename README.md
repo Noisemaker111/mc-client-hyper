@@ -1,21 +1,26 @@
-# MC Hyper Client (`blood-client/`)
+# MC Client Hyper
 
-Active client work in this repository lives in [`blood-client/`](blood-client/README.md): a standalone pure-Blood (`v0.0.19`) 3D Minecraft 1.21.1 client paired with a thin C11 `wgpu-native v29` dynamic-load shim (`wgpu_native.dll` on Windows, `libwgpu_native.so` on Linux). It connects live to MC Hyper's pure-Blood server (`mchyper-blood` in sibling `mc-hyper/blood-server/`), pairs with zero-JVM mod execution (`mc-hyper/blood-jvm/` and `blood-mod-aot/`), and connects to Vanilla 1.21.1 servers.
+**North-Star Goal: Any mod, any version, auto sped up with Blood — dropped straight into any existing modpack or Minecraft game files** (NeoForge, Fabric, Forge, Quilt, or Vanilla, across any Minecraft version).
 
-**The Horizon Rust fork is stopped and reference-only.** Keep `crates/horizon-mmt*`, `HORIZON_HOME`, `tools/hyper/sift.ts`, and upstream Horizon crates read-only as architectural and vanilla-parity reference; add new client features only in `blood-client/`.
+## Make `client.jar` and Mods Run in Blood ("Make THAT Blood")
 
-## Real 1:1 Minecraft assets and worlds
+MC Client Hyper does **not** hand-write a fake knockoff clone of Minecraft's UI, items, textures, or world. Instead, real, unmodified `client.jar` and mod bytecode run directly in Blood (`blood-client-runtime/`) behind thin OS, GPU, LWJGL, and JDK native boundaries.
 
-Build and verify every visual, gameplay, and performance step against real Minecraft data:
+- **1:1 visuals and mechanics** come from executing the real game and mod bytecode, not reimplementing Minecraft by hand.
+- **Genuine speedups** come from Blood execution and AOT compilation, not from cutting out half the game.
+- **Drop-in compatibility** targets existing Minecraft game files and modpacks across loaders and versions.
 
-- Load official Mojang `client.jar` textures, `blockstates/*.json`, and `models/block/*.json` directly via `--assets <path/to/1.21.1.jar>` or `$MC_ASSETS_JAR` (auto-discovered from local caches when present). Keep the minimal solid-color fallback strictly for isolated unit tests with no JAR on disk.
-- Run live play, break/place sync, and FPS measurements against real Vanilla 1.21.1 or ATM10 `.mca` worlds served by `mchyper-blood --world <real-world-dir>`, never generated fake islands or tiny mock grids.
-- Keep Mojang JARs, extracted assets, launcher credentials, and player saves out of Git.
+## Goal vs. Current Status
 
-## Start working
+- **Active development — `blood-client-runtime/` (bootstrapping Slice 1):** The bytecode-driven Blood client runtime is currently being bootstrapped in Slice 1. **Real Vanilla and modded clients do not play end-to-end yet.**
+- **Frozen legacy 1.21.1 prototype — [`blood-client/`](blood-client/README.md):** A standalone, hand-written pure-Blood 1.21.1 voxel client prototype with a `wgpu-native` C shim. **Frozen — do not keep adding hand-written game code there; active development is `blood-client-runtime/`.**
+- **Frozen upstream reference — Horizon Rust crates:** `crates/horizon-mmt*`, upstream Horizon crates, and `tools/hyper/sift.ts` are stopped and kept read-only as reference.
 
-- [MC Hyper Blood Client Guide](docs/MC_CLIENT_HYPER.md) covers the real asset standard, Windows short-path (`%USERPROFILE%\.xwin\splat-desktop`) and Linux `x86-64-v3` builds, and live server pairing.
-- [`blood-client/README.md`](blood-client/README.md) documents the Blood client modules, unit tests, and measured live-world results.
+## Ground Rules
+
+- Verify every step against real unmodified Mojang `client.jar` files, real mod JARs, and real worlds — never fake islands, mock grids, or hand-coded knockoff UIs.
+- Keep copyrighted Mojang JARs, extracted assets, launcher credentials, and player saves out of Git.
+- Pairs with sibling repos `mc-hyper` (Blood server, `blood-jvm`, `blood-mod-aot`) and `modding-accelerator` (`mmt` version/loader rules and Java oracle).
 
 The [LGPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md) apply. The following material describes upstream Horizon (reference only in this fork).
 
