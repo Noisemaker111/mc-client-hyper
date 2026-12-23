@@ -27,10 +27,12 @@ pub const TINT_FOLIAGE_SPRUCE: u8 = 3u8
 pub const TINT_FOLIAGE_BIRCH: u8 = 4u8
 pub const TINT_WATER: u8 = 5u8
 
-// Multipart property-decoding kinds for O(1) state-ID -> property decoding.
+// Multipart property-decoding kinds for O(1) state-ID -> property decoding & Vanilla neighbor attachment.
 pub const MP_NONE: u8 = 0u8
-pub const MP_FENCE_OR_PANE: u8 = 1u8 // 32 states: east[2] x north[2] x south[2] x waterlogged[2] x west[2]
-pub const MP_WALL: u8 = 2u8          // 324 states: east[3] x north[3] x south[3] x up[2] x waterlogged[2] x west[3]
+pub const MP_FENCE: u8 = 1u8         // 32 states: east[2] x north[2] x south[2] x waterlogged[2] x west[2] (FenceBlock)
+pub const MP_PANE_OR_BARS: u8 = 2u8  // 32 states: east[2] x north[2] x south[2] x waterlogged[2] x west[2] (IronBarsBlock)
+pub const MP_WALL: u8 = 3u8          // 324 states: east[3] x north[3] x south[3] x up[2] x waterlogged[2] x west[3] (WallBlock)
+pub const MP_FENCE_OR_PANE: u8 = 2u8 // legacy alias for tests
 
 /// One baked face of a Mojang JSON model element (`0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z`).
 @derive(Copy, Eq)
@@ -212,6 +214,7 @@ pub struct BakedRegistry {
     pub fp_block_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
     pub fp_generated_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
     pub fp_handheld_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
+    pub tp_bow_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
 }
 
 /// Returns true if 16x16 tile opacity bitmasks were extracted for `tile_id` from `client.jar`.
@@ -286,12 +289,13 @@ pub struct MultipartProps {
 
 /// Decodes `(north, south, east, west, up)` property strings for a multipart `state_id`
 /// in O(1) arithmetic using Mojang's exact Vanilla 1.21.1 Cartesian property ordering.
+/// @derived net/minecraft/world/level/block/CrossCollisionBlock & net/minecraft/world/level/block/WallBlock
 pub fn decode_multipart_props(m: BakedBlockModel, state_id: u16) -> MultipartProps {
     if state_id < m.base_state_id {
         return MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true" }
     }
     let off = (state_id - m.base_state_id).to_u32()
-    if m.multipart_kind == MP_FENCE_OR_PANE {
+    if m.multipart_kind == MP_FENCE || m.multipart_kind == MP_PANE_OR_BARS {
         // east[2] x north[2] x south[2] x waterlogged[2] x west[2] (0 = true, 1 = false)
         let west = (off & 1u32) == 0u32
         let south = ((off >> 2u32) & 1u32) == 0u32
@@ -1712,10 +1716,11 @@ pub fn build_vanilla_registry_with_packer(
         // 1A. Multipart fences (12 blocks x 32 states) & glass panes / iron bars (18 blocks x 32 states)
         if (bname.ends_with("_fence") || bname.ends_with("_pane") || bname == "iron_bars") && sid >= 31u16 {
             let base = sid - 31u16
+            let mp_kind = if bname.ends_with("_fence") { MP_FENCE } else { MP_PANE_OR_BARS }
             if bake_multipart_block(
                 archive, opts, mut scratch, mut raw_buf, mut png_buf,
                 mut model_cache, mut packer, mut elements, mut multiparts,
-                bname, base, MP_FENCE_OR_PANE,
+                bname, base, mp_kind,
             ) is .Some(m) {
                 blockstates_parsed += 1u64
                 let mid = models.len().to_u16()
@@ -2174,16 +2179,19 @@ pub fn build_vanilla_registry_with_packer(
         }
     }
 
-    // Parse official Mojang `display.firstperson_righthand` transforms straight from `1.21.1/client.jar`
-    // (`block/block.json`, `item/generated.json`, `item/handheld.json` — zero hardcoded guesses!).
-    let fp_block_transform = parse_jar_display_firstperson_righthand(
-        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/block/block.json",
+    // Parse official Mojang `display.firstperson_righthand` & `thirdperson_righthand` transforms straight from `1.21.1/client.jar`
+    // (`block/block.json`, `item/generated.json`, `item/handheld.json`, `item/bow.json` — zero hardcoded guesses!).
+    let fp_block_transform = parse_jar_display_transform(
+        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/block/block.json", "firstperson_righthand",
     )
-    let fp_generated_transform = parse_jar_display_firstperson_righthand(
-        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/generated.json",
+    let fp_generated_transform = parse_jar_display_transform(
+        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/generated.json", "firstperson_righthand",
     )
-    let fp_handheld_transform = parse_jar_display_firstperson_righthand(
-        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/handheld.json",
+    let fp_handheld_transform = parse_jar_display_transform(
+        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/handheld.json", "firstperson_righthand",
+    )
+    let tp_bow_transform = parse_jar_display_transform(
+        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/bow.json", "thirdperson_righthand",
     )
 
     let biomes = std.mem.replace(mut packer.biomes, BiomeColorTable { entries: [] })
@@ -2207,19 +2215,23 @@ pub fn build_vanilla_registry_with_packer(
         fp_block_transform,
         fp_generated_transform,
         fp_handheld_transform,
+        tp_bow_transform,
     }
 }
 
-/// Parses `"display": { "firstperson_righthand": { "rotation", "translation", "scale" } }`
+/// Parses `"display": { "<context_key>": { "rotation", "translation", "scale" } }`
 /// straight from a Mojang `1.21.1/client.jar` model JSON (`ItemTransform.Deserializer`).
-priv fn parse_jar_display_firstperson_righthand(
+/// @derived net/minecraft/client/renderer/block/model/ItemTransform$Deserializer.deserialize
+priv fn parse_jar_display_transform(
     archive: zip.Archive,
     opts: zip.Options,
     mut scratch: zip.DecodeScratch,
     mut raw_buf: Vec<u8>,
     jar_path: str,
+    context_key: str,
 ) -> ItemDisplayTransform {
     let out = ItemDisplayTransform.identity()
+    raw_buf.clear()
     let .Ok(_n) = try archive.bytes_into(jar_path, opts, mut scratch, mut raw_buf) else { return out }
     if raw_buf.is_empty() { return out }
     let cur = std.json.Cursor.new(raw_buf.view_of())
@@ -2233,7 +2245,7 @@ priv fn parse_jar_display_firstperson_righthand(
             let dnf = try dcur.next_field()
             let .Ok(dopt) = dnf else { break }
             let .Some(df) = dopt else { break }
-            if !df.key_eq("firstperson_righthand") { continue }
+            if !df.key_eq(context_key) { continue }
             let tcur = df.value
             loop {
                 let tnf = try tcur.next_field()

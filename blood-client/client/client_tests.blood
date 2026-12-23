@@ -862,8 +862,8 @@ test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron g
     world.upsert_entity(RemoteEntity { entity_id: 10, entity_type: ENTITY_TYPE_HORSE, x: 20.0, y: 64.0, z: 2.0, yaw_deg: 200.0f32, pitch_deg: 0.0f32, head_yaw_deg: 200.0f32, walk_phase: 1.7f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
 
     let mesh = build_entities_mob_mesh(world, assets.registry, 0.0f32)
-    // 54(cow) + 42(pig) + 72(sheep) + 36(zombie) + 46(skeleton+5-slice bow) + 36(creeper) + 102(villager+plains) + 48(iron_golem) + 48(chicken) + 66(horse) = 550 quads!
-    assert mesh.greedy_quads == 550u64
+    // Exact Mojang LayerDefinition totals: 48(cow) + 42(pig) + 72(sheep+fur) + 36(zombie) + 38(skeleton+bow) + 36(creeper) + 114(villager+plains) + 48(iron_golem) + 48(chicken) + 66(horse) = 548 quads!
+    assert mesh.greedy_quads == 548u64
     for i in 0u64..mesh.vertices.len() {
         let v = mesh.vertices[i]
         if v.tile_id == TILE_ITEM_BOW {
@@ -878,7 +878,7 @@ test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron g
     world.upsert_entity(RemoteEntity { entity_id: 11, entity_type: ENTITY_TYPE_ITEM, x: 22.0, y: 64.0, z: 2.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_OAK_PLANKS, villager_prof: VILLAGER_PROF_NONE })
     let m_t0 = build_entities_mob_mesh(world, assets.registry, 0.0f32)
     let m_t1 = build_entities_mob_mesh(world, assets.registry, 0.6f32)
-    assert m_t0.greedy_quads == 556u64 && m_t1.greedy_quads == 556u64
+    assert m_t0.greedy_quads == 554u64 && m_t1.greedy_quads == 554u64
     let last_i = m_t0.vertices.len() - 1u64
     assert (m_t0.vertices[last_i].x - m_t1.vertices[last_i].x).abs() > 0.01f32
     assert (m_t0.vertices[last_i].y - m_t1.vertices[last_i].y).abs() > 0.01f32
@@ -1022,15 +1022,15 @@ test "villager profession overlays, UpdateAttributes armor, and SetEntityData ai
     let .Some(v_ent) = world.entities.lookup(42) else { assert false; return }
     assert v_ent.villager_prof == VILLAGER_PROF_FARMER
 
-    // Farmer villager renders base (102) + profession overlay incl. head/hat/robe/arms (42) + straw hat brim (6) = 150 quads!
+    // Farmer villager renders base+plains LayerDefinition (114) + profession overlay (42) + straw hat brim (6) = 162 quads!
     let vm = build_entities_mob_mesh(world, assets.registry, 0.0f32)
-    assert vm.greedy_quads == 150u64
+    assert vm.greedy_quads == 162u64
 
-    // Librarian/weaponsmith/armorer/toolsmith each render 102 + 42 = 144 quads
+    // Librarian/weaponsmith/armorer/toolsmith each render 114 + 42 = 156 quads
     world.set_entity_villager_prof(42, VILLAGER_PROF_LIBRARIAN)
-    assert build_entities_mob_mesh(world, assets.registry, 0.0f32).greedy_quads == 144u64
+    assert build_entities_mob_mesh(world, assets.registry, 0.0f32).greedy_quads == 156u64
     world.set_entity_villager_prof(42, VILLAGER_PROF_ARMORER)
-    assert build_entities_mob_mesh(world, assets.registry, 0.0f32).greedy_quads == 144u64
+    assert build_entities_mob_mesh(world, assets.registry, 0.0f32).greedy_quads == 156u64
 
     // 2. Decode SetEntityData (0x58) self underwater air ticks (index=1, ser=1 INT -> 180)
     let ad = std.bytes.Bytes.new()
@@ -1581,8 +1581,8 @@ test "Phase 12 hostile night mobs (Enderman glowing eyes, Skeleton bow, Creeper,
     }
     assert world.entities.len() == 4u64
     let mesh = build_entities_mob_mesh(world, reg, 0.75f32)
-    // Creeper (36) + Zombie (36) + Skeleton w/ 5-slice 3D bow (46) + Enderman w/ glowing eyes (43) = 161 quads!
-    assert mesh.greedy_quads == 161u64
+    // Exact Mojang LayerDefinition totals: Creeper (36) + Zombie (36) + Skeleton w/ ItemModelGenerator bow (38) + Enderman w/ hat & glowing eyes (48) = 158 quads!
+    assert mesh.greedy_quads == 158u64
     // Verify Enderman glowing eye quad has emissive bit (128 | 64) + full sky/blk light (255, 255)
     let has_emissive = false
     for vi in 0u64..mesh.vertices.len() {
@@ -1837,6 +1837,96 @@ test "Vanilla 1.21.1 1:1 visual parity: Mojang ascii.png font, LightTexture shad
             assert am.greedy_quads == 72u64
             let alex_v_min = ENTITY_SHEET_ALEX_Y.to_f32() / ATLAS_HEIGHT.to_f32()
             assert am.vertices[0u64].v >= alex_v_min
+        }
+    }
+}
+
+test "Vanilla 1.21.1 JOML Pose4 parity for first-person sword/torch/block and third-person Skeleton bow" {
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let hh = ItemDisplayTransform { rot_x: 0.0f32, rot_y: -90.0f32, rot_z: 25.0f32, tx: 1.13f32 / 16.0f32, ty: 3.2f32 / 16.0f32, tz: 1.13f32 / 16.0f32, sx: 0.68f32, sy: 0.68f32, sz: 0.68f32, loaded: true }
+    let blk = ItemDisplayTransform { rot_x: 0.0f32, rot_y: 45.0f32, rot_z: 0.0f32, tx: 0.0f32, ty: 0.0f32, tz: 0.0f32, sx: 0.40f32, sy: 0.40f32, sz: 0.40f32, loaded: true }
+    let bow_tp = ItemDisplayTransform { rot_x: -80.0f32, rot_y: 260.0f32, rot_z: -40.0f32, tx: -1.0f32 / 16.0f32, ty: -2.0f32 / 16.0f32, tz: 2.5f32 / 16.0f32, sx: 0.9f32, sy: 0.9f32, sz: 0.9f32, loaded: true }
+
+    // 1. First-person sword/torch pose matches JOML 1.10.5 ground truth to < 0.002 blocks!
+    let p_fp = build_first_person_item_pose(cam, hh, 0.0f32, 0.0f32, 0.0f32)
+    let (hx, hy, hz) = p_fp.transform_pt(0.0f32, 0.0f32, 0.5f32)
+    let (tx, ty, tz) = p_fp.transform_pt(1.0f32, 1.0f32, 0.5f32)
+    let (tbot_x, tbot_y, tbot_z) = p_fp.transform_pt(0.5f32, 0.0f32, 0.5f32)
+    let (ttop_x, ttop_y, ttop_z) = p_fp.transform_pt(0.5f32, 1.0f32, 0.5f32)
+    assert (hx - 0.6306f32).abs() < 0.002f32 && (hy - (-0.7718f32)).abs() < 0.002f32 && (hz - (-0.8138f32)).abs() < 0.002f32
+    assert (tx - 0.6306f32).abs() < 0.002f32 && (ty - 0.1318f32).abs() < 0.002f32 && (tz - (-0.4849f32)).abs() < 0.002f32
+    // Torch top tilts FORWARD into the world (-Z) relative to torch bottom!
+    assert (tbot_x - 0.6306f32).abs() < 0.002f32 && (tbot_y - (-0.6281f32)).abs() < 0.002f32 && (tbot_z - (-0.5057f32)).abs() < 0.002f32
+    assert (ttop_x - 0.6306f32).abs() < 0.002f32 && (ttop_y - (-0.0119f32)).abs() < 0.002f32 && (ttop_z - (-0.7931f32)).abs() < 0.002f32
+    assert ttop_z < tbot_z - 0.25f32
+
+    // 2. First-person block center sits at exact Mojang (+0.56, -0.52, -0.72)
+    let p_blk = build_first_person_item_pose(cam, blk, 0.0f32, 0.0f32, 0.0f32)
+    let (bx, by, bz) = p_blk.transform_pt(0.5f32, 0.5f32, 0.5f32)
+    assert (bx - 0.56f32).abs() < 0.002f32 && (by - (-0.52f32)).abs() < 0.002f32 && (bz - (-0.72f32)).abs() < 0.002f32
+
+    // 3. Third-person Skeleton bow (`ArmPose.BOW_AND_ARROW`) matches JOML 1.10.5 ground truth!
+    let root = living_entity_root_pose(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let p_bow = compute_skeleton_hand_item_pose(root, PartPose.offset(-5.0f32, 2.0f32, 0.0f32), -1.5707963f32, -0.1f32, 0.0f32, bow_tp)
+    let (bcx, bcy, bcz) = p_bow.transform_pt(0.5f32, 0.5f32, 0.5f32)
+    let (btx, bty, btz) = p_bow.transform_pt(1.0f32, 1.0f32, 0.5f32)
+    assert (bcx - (-0.2032f32)).abs() < 0.003f32 && (bcy - 1.3760f32).abs() < 0.003f32 && (bcz - 0.4664f32).abs() < 0.003f32
+    assert (btx - (-0.0990f32)).abs() < 0.003f32 && (bty - 2.0005f32).abs() < 0.003f32 && (btz - 0.4019f32).abs() < 0.003f32
+}
+
+test "Vanilla 1.21.1 real client.jar iron_bars multipart cage connectivity and watertight 3D Skeleton bow" {
+    assert MP_FENCE == 1u8 && MP_PANE_OR_BARS == 2u8 && MP_WALL == 3u8
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let reg = assets.registry
+
+            // 1. Verify ALL four Mojang display transforms parsed directly from real 1.21.1/client.jar
+            assert reg.fp_block_transform.loaded && (reg.fp_block_transform.rot_y - 45.0f32).abs() < 0.01f32 && (reg.fp_block_transform.sx - 0.40f32).abs() < 0.01f32
+            assert reg.fp_generated_transform.loaded && (reg.fp_generated_transform.rot_y - (-90.0f32)).abs() < 0.01f32 && (reg.fp_generated_transform.rot_z - 25.0f32).abs() < 0.01f32
+            assert reg.fp_handheld_transform.loaded && (reg.fp_handheld_transform.rot_y - (-90.0f32)).abs() < 0.01f32 && (reg.fp_handheld_transform.rot_z - 25.0f32).abs() < 0.01f32
+            assert reg.tp_bow_transform.loaded
+            assert (reg.tp_bow_transform.rot_x - (-80.0f32)).abs() < 0.01f32
+            assert (reg.tp_bow_transform.rot_y - 260.0f32).abs() < 0.01f32
+            assert (reg.tp_bow_transform.rot_z - (-40.0f32)).abs() < 0.01f32
+
+            // 2. Verify Skeleton with real `bow.png` emits watertight 3D ItemModelGenerator bow (> 40 bow quads)
+            let w_sk = VoxelWorld.new()
+            w_sk.upsert_entity(RemoteEntity {
+                entity_id: 77, entity_type: ENTITY_TYPE_SKELETON,
+                x: 0.0, y: 64.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+                walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE,
+            })
+            let m_sk = build_entities_mob_mesh(w_sk, reg, 0.0f32)
+            assert m_sk.greedy_quads > 80u64
+
+            // 3. Iron Bars multipart neighbor connectivity (`6772` = default unconnected state stamped by worldgen):
+            //    An isolated bar emits only the center post; a 3x1x3 ring/cage of `6772` bars connects horizontally!
+            let c_iso = Chunk.new_empty()
+            c_iso.set(4, 4, 4, 6_772u16)
+            let m_iso = test_mesh_single_chunk(move c_iso, reg)
+
+            let c_cage = Chunk.new_empty()
+            for dx in 0i64..3i64 {
+                for dz in 0i64..3i64 {
+                    if dx == 0i64 || dx == 2i64 || dz == 0i64 || dz == 2i64 {
+                        c_cage.set(4 + dx, 4, 4 + dz, 6_772u16)
+                    }
+                }
+            }
+            let m_cage = test_mesh_single_chunk(move c_cage, reg)
+            // 8 connected ring bars each emit 2 horizontal bar arms spanning the full 1.0 block width (far more quads than 8 isolated sticks)
+            assert m_cage.cutout.vertices.len() > m_iso.cutout.vertices.len() * 8u64
+            // Verify horizontal bar vertices reach exact block edges (x=5.0, x=6.0) rather than stopping at isolated post [0.4375..0.5625]
+            let spans_gap = false
+            for vi in 0u64..m_cage.cutout.vertices.len() {
+                let vx = m_cage.cutout.vertices[vi].x
+                if (vx - 5.0f32).abs() < 0.01f32 {
+                    spans_gap = true
+                    break
+                }
+            }
+            assert spans_gap
         }
     }
 }

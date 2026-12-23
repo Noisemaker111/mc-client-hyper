@@ -152,7 +152,8 @@ static int load_wgpu_api(void) {
     return 0;
 }
 
-/* Fullscreen multi-dimension sky dome (Overworld dynamic 24k-tick day/sunset/night + real Mojang sun.png + moon_phases.png + starfield, Nether crimson cavern haze, The End tiled end_sky.png). */
+/* Fullscreen multi-dimension sky dome (Overworld dynamic 24k-tick day/sunset/night + real Mojang sun.png + moon_phases.png + starfield, Nether crimson cavern haze, The End tiled end_sky.png).
+ * @derived net/minecraft/client/renderer/LevelRenderer.renderSky & net/minecraft/client/renderer/LevelRenderer.renderEndSky & assets/minecraft/shaders/core/position_tex_color.fsh */
 static const char *SKY_WGSL =
     "struct Uniforms {\n"
     "  vp: mat4x4<f32>,\n"
@@ -306,7 +307,8 @@ static const char *SKY_WGSL =
     "  return vec4<f32>(col, 1.0);\n"
     "}\n";
 
-/* 2048x2048 directional sun shadow map shader (opaque depth-only + alpha-tested cutout). */
+/* Optional 2048x2048 directional sun shadow map shader (opt-in `--shadows` only; opaque depth-only + alpha-tested cutout).
+ * @derived net/minecraft/client/renderer/LevelRenderer & assets/minecraft/shaders/core/rendertype_cutout.fsh */
 static const char *SHADOW_WGSL =
     "struct Uniforms {\n"
     "  vp: mat4x4<f32>,\n"
@@ -367,7 +369,8 @@ static const char *SHADOW_WGSL =
     "  }\n"
     "}\n";
 
-/* 3-pass voxel terrain + cutout + translucent + 3D clouds shader with 2048x2048 PCF sun shadows & multi-dimension atmosphere. */
+/* 3-pass voxel terrain + cutout + translucent + 3D clouds shader with Vanilla 1.21.1 LightTexture + smooth AO + fog (directional PCF shadows opt-in `--shadows` only).
+ * @derived net/minecraft/client/renderer/LightTexture.updateLightTexture & assets/minecraft/shaders/core/rendertype_solid.fsh & assets/minecraft/shaders/core/rendertype_cutout.fsh & assets/minecraft/shaders/core/rendertype_translucent.fsh */
 static const char *VOXEL_WGSL =
     "struct Uniforms {\n"
     "  vp: mat4x4<f32>,\n"
@@ -564,7 +567,8 @@ static const char *VOXEL_WGSL =
     "  return vec4<f32>(col, tex.a);\n"
     "}\n";
 
-/* GPU-instanced Vanilla Minecraft 1.21.1 weather curtains (`environment/rain.png` & `environment/snow.png`). */
+/* GPU-instanced Vanilla Minecraft 1.21.1 weather curtains (`environment/rain.png` & `environment/snow.png`).
+ * @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain & assets/minecraft/shaders/core/particle.fsh */
 static const char *WEATHER_WGSL =
     "struct Uniforms {\n"
     "  vp: mat4x4<f32>,\n"
@@ -638,7 +642,8 @@ static const char *WEATHER_WGSL =
     "  return vec4<f32>(tex.rgb * tint, a);\n"
     "}\n";
 
-/* GPU-instanced real Mojang particle sprites (`particle/flame.png`, `particle/generic_0..7.png`). */
+/* GPU-instanced real Mojang particle sprites (`particle/flame.png`, `particle/generic_0..7.png`).
+ * @derived net/minecraft/client/particle/ParticleEngine.render & assets/minecraft/shaders/core/particle.fsh */
 static const char *PARTICLE_WGSL =
     "struct Uniforms {\n"
     "  vp: mat4x4<f32>,\n"
@@ -703,6 +708,8 @@ static const char *PARTICLE_WGSL =
     "  return vec4<f32>(col, tex.a * inst_alpha);\n"
     "}\n";
 
+/* 2D HUD pass for real Mojang Gui sprites and ascii.png bitmap font quads.
+ * @derived net/minecraft/client/gui/GuiGraphics & assets/minecraft/shaders/core/position_tex_color.fsh & assets/minecraft/shaders/core/position_color.fsh */
 static const char *HUD_WGSL =
     "@group(0) @binding(1) var atlas_tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var atlas_samp: sampler;\n"

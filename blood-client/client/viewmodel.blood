@@ -309,53 +309,295 @@ pub fn build_destroy_crack_mesh(bx: i32, by: i32, bz: i32, stage: i32) -> ChunkM
     }
 }
 
-priv fn transform_vm_point(
-    cam_pos: math.Vec3,
-    cam_right: math.Vec3,
-    cam_up: math.Vec3,
-    cam_fwd: math.Vec3,
-    lx: f32,
-    ly: f32,
-    lz: f32,
-    yaw_rad: f32,
-    pitch_rad: f32,
-    roll_rad: f32,
-    scale: f32,
-    off_r: f32,
-    off_u: f32,
-    off_f: f32,
-) -> (f32, f32, f32) {
-    // 1. Roll around local Z
-    let sr = std.f32.sin(roll_rad)
-    let cr = std.f32.cos(roll_rad)
-    let x1 = lx * cr - ly * sr
-    let y1 = lx * sr + ly * cr
-    let z1 = lz
-
-    // 2. Pitch around local X
-    let sp = std.f32.sin(pitch_rad)
-    let cp = std.f32.cos(pitch_rad)
-    let x2 = x1
-    let y2 = y1 * cp - z1 * sp
-    let z2 = y1 * sp + z1 * cp
-
-    // 3. Yaw around local Y
-    let sy = std.f32.sin(yaw_rad)
-    let cy = std.f32.cos(yaw_rad)
-    let cx = (x2 * cy + z2 * sy) * scale + off_r
-    let cy_v = y2 * scale + off_u
-    let cz = (-x2 * sy + z2 * cy) * scale + off_f
-
-    // 4. Camera-local (right, up, fwd) -> world space
-    let wx = cam_pos.x + cam_right.x * cx + cam_up.x * cy_v + cam_fwd.x * cz
-    let wy = cam_pos.y + cam_right.y * cx + cam_up.y * cy_v + cam_fwd.y * cz
-    let wz = cam_pos.z + cam_right.z * cx + cam_up.z * cy_v + cam_fwd.z * cz
-    (wx, wy, wz)
+/// Right-handed 4x3 affine pose matrix matching Mojang's `com.mojang.blaze3d.vertex.PoseStack`
+/// + JOML `Matrix4f` (`translate`, `scale`, `rotateX/Y/Z`, `rotationXYZ`, `rotationZYX`, `setAngleAxis`).
+/// @derived com/mojang/blaze3d/vertex/PoseStack & net/minecraft/client/renderer/block/model/ItemTransform.apply
+@derive(Copy, Eq)
+pub struct Pose4 {
+    pub m00: f32
+    pub m01: f32
+    pub m02: f32
+    pub m03: f32
+    pub m10: f32
+    pub m11: f32
+    pub m12: f32
+    pub m13: f32
+    pub m20: f32
+    pub m21: f32
+    pub m22: f32
+    pub m23: f32
 }
 
-/// Builds the authentic Vanilla Minecraft first-person bottom-right held block or 3D tool
-/// viewmodel mesh in world space around `cam`, complete with walk bob, mining/placing swing
-/// animation, real Mojang textures, biome tinting, and world-sampled lighting!
+pub fn Pose4.identity() -> Pose4 {
+    Pose4 {
+        m00: 1.0f32, m01: 0.0f32, m02: 0.0f32, m03: 0.0f32,
+        m10: 0.0f32, m11: 1.0f32, m12: 0.0f32, m13: 0.0f32,
+        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32, m23: 0.0f32,
+    }
+}
+
+pub fn Pose4.translation(tx: f32, ty: f32, tz: f32) -> Pose4 {
+    Pose4 {
+        m00: 1.0f32, m01: 0.0f32, m02: 0.0f32, m03: tx,
+        m10: 0.0f32, m11: 1.0f32, m12: 0.0f32, m13: ty,
+        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32, m23: tz,
+    }
+}
+
+pub fn Pose4.scaling(sx: f32, sy: f32, sz: f32) -> Pose4 {
+    Pose4 {
+        m00: sx,     m01: 0.0f32, m02: 0.0f32, m03: 0.0f32,
+        m10: 0.0f32, m11: sy,     m12: 0.0f32, m13: 0.0f32,
+        m20: 0.0f32, m21: 0.0f32, m22: sz,     m23: 0.0f32,
+    }
+}
+
+pub fn Pose4.rot_x(rad: f32) -> Pose4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Pose4 {
+        m00: 1.0f32, m01: 0.0f32, m02: 0.0f32, m03: 0.0f32,
+        m10: 0.0f32, m11: c,      m12: -s,     m13: 0.0f32,
+        m20: 0.0f32, m21: s,      m22: c,      m23: 0.0f32,
+    }
+}
+
+pub fn Pose4.rot_y(rad: f32) -> Pose4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Pose4 {
+        m00: c,      m01: 0.0f32, m02: s,      m03: 0.0f32,
+        m10: 0.0f32, m11: 1.0f32, m12: 0.0f32, m13: 0.0f32,
+        m20: -s,     m21: 0.0f32, m22: c,      m23: 0.0f32,
+    }
+}
+
+pub fn Pose4.rot_z(rad: f32) -> Pose4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Pose4 {
+        m00: c,      m01: -s,     m02: 0.0f32, m03: 0.0f32,
+        m10: s,      m11: c,      m12: 0.0f32, m13: 0.0f32,
+        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32, m23: 0.0f32,
+    }
+}
+
+/// Right-handed Rodrigues rotation around arbitrary unit axis `(ux, uy, uz)` by `rad`.
+/// @derived org/joml/Quaternionf.setAngleAxis
+pub fn Pose4.rot_axis(rad: f32, ux: f32, uy: f32, uz: f32) -> Pose4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    let t = 1.0f32 - c
+    Pose4 {
+        m00: t * ux * ux + c,      m01: t * ux * uy - s * uz, m02: t * ux * uz + s * uy, m03: 0.0f32,
+        m10: t * ux * uy + s * uz, m11: t * uy * uy + c,      m12: t * uy * uz - s * ux, m13: 0.0f32,
+        m20: t * ux * uz - s * uy, m21: t * uy * uz + s * ux, m22: t * uz * uz + c,      m23: 0.0f32,
+    }
+}
+
+pub fn Pose4.mul(a: Pose4, b: Pose4) -> Pose4 {
+    Pose4 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m03: a.m00 * b.m03 + a.m01 * b.m13 + a.m02 * b.m23 + a.m03,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m13: a.m10 * b.m03 + a.m11 * b.m13 + a.m12 * b.m23 + a.m13,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+        m23: a.m20 * b.m03 + a.m21 * b.m13 + a.m22 * b.m23 + a.m23,
+    }
+}
+
+pub fn Pose4.transform_pt(p: Pose4, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    (
+        p.m00 * x + p.m01 * y + p.m02 * z + p.m03,
+        p.m10 * x + p.m11 * y + p.m12 * z + p.m13,
+        p.m20 * x + p.m21 * y + p.m22 * z + p.m23,
+    )
+}
+
+/// Right-handed camera-space (`+X = right, +Y = up, -Z = forward`) to world-space frame.
+/// @derived net/minecraft/client/renderer/GameRenderer.renderItemInHand
+pub fn Pose4.from_camera(cam: Camera) -> Pose4 {
+    let fwd = cam.forward()
+    let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(fwd).normalize_or_zero()
+    Pose4 {
+        m00: right.x, m01: up.x, m02: -fwd.x, m03: cam.position.x,
+        m10: right.y, m11: up.y, m12: -fwd.y, m13: cam.position.y,
+        m20: right.z, m21: up.z, m22: -fwd.z, m23: cam.position.z,
+    }
+}
+
+/// Exact Mojang `ItemTransform.apply(leftHand=false, poseStack)`:
+/// `translate(t) -> mulPose(Quaternionf.rotationXYZ(rx, ry, rz)) -> scale(s)`.
+/// @derived net/minecraft/client/renderer/block/model/ItemTransform.apply
+pub fn Pose4.apply_item_transform(p: Pose4, disp: ItemDisplayTransform) -> Pose4 {
+    let d2r: f32 = 0.0174532925f32
+    p.mul(Pose4.translation(disp.tx, disp.ty, disp.tz))
+        .mul(Pose4.rot_x(disp.rot_x * d2r))
+        .mul(Pose4.rot_y(disp.rot_y * d2r))
+        .mul(Pose4.rot_z(disp.rot_z * d2r))
+        .mul(Pose4.scaling(disp.sx, disp.sy, disp.sz))
+}
+
+/// Exact Mojang `ModelPart.translateAndRotate(poseStack)`:
+/// `translate(x/16, y/16, z/16) -> mulPose(Quaternionf.rotationZYX(zRot, yRot, xRot))`.
+/// @derived net/minecraft/client/model/geom/ModelPart.translateAndRotate
+pub fn Pose4.apply_model_part(
+    p: Pose4,
+    x_px: f32,
+    y_px: f32,
+    z_px: f32,
+    x_rot: f32,
+    y_rot: f32,
+    z_rot: f32,
+) -> Pose4 {
+    let inv16: f32 = 1.0f32 / 16.0f32
+    p.mul(Pose4.translation(x_px * inv16, y_px * inv16, z_px * inv16))
+        .mul(Pose4.rot_z(z_rot))
+        .mul(Pose4.rot_y(y_rot))
+        .mul(Pose4.rot_x(x_rot))
+}
+
+/// Emits a watertight 3D Mojang `ItemModelGenerator` extruded sprite in model space `[0..1] x [0..1] x [7.5/16..8.5/16]`
+/// transformed by `pose` (used by both first-person `ItemInHandRenderer` and third-person `ItemInHandLayer`!).
+/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.processFrames & createSideElements
+pub fn emit_item_model_generator_mesh(
+    pose: Pose4,
+    tile_id: u32,
+    sky8: u8,
+    blk8: u8,
+    reg: BakedRegistry,
+    mut vertices: Vec<Vertex>,
+    mut indices: Vec<u32>,
+) -> u64 {
+    let quads: u64 = 0u64
+    let z_min: f32 = 7.5f32 / 16.0f32
+    let z_max: f32 = 8.5f32 / 16.0f32
+
+    // SOUTH (+Z = 8.5/16): UV [0, 0, 16, 16] (`x=0 -> u=0`, `x=1 -> u=1`, `y=1 -> v=0`, `y=0 -> v=1`)
+    let s0 = pose.transform_pt(0.0f32, 1.0f32, z_max)
+    let s1 = pose.transform_pt(0.0f32, 0.0f32, z_max)
+    let s2 = pose.transform_pt(1.0f32, 0.0f32, z_max)
+    let s3 = pose.transform_pt(1.0f32, 1.0f32, z_max)
+    push_lit_quad(mut vertices, mut indices, s0, s1, s2, s3, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+
+    // NORTH (-Z = 7.5/16): UV [16, 0, 0, 16] (outward CCW normal `-Z`, pixel-aligned with SOUTH)
+    let n0 = pose.transform_pt(1.0f32, 1.0f32, z_min)
+    let n1 = pose.transform_pt(1.0f32, 0.0f32, z_min)
+    let n2 = pose.transform_pt(0.0f32, 0.0f32, z_min)
+    let n3 = pose.transform_pt(0.0f32, 1.0f32, z_min)
+    push_lit_quad(mut vertices, mut indices, n0, n1, n2, n3, 1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    quads += 2u64
+
+    // Watertight 4-direction silhouette pixel-edge extrusion walls (`ItemModelGenerator.createSideElements`)
+    if reg.has_tile_mask(tile_id) {
+        let step: f32 = 1.0f32 / 16.0f32
+        for py in 0u32..16u32 {
+            for px in 0u32..16u32 {
+                if !reg.tile_pixel_opaque(tile_id, px, py) { continue }
+                let lx0 = px.to_f32() * step
+                let lx1 = lx0 + step
+                let ly1 = 1.0f32 - py.to_f32() * step
+                let ly0 = ly1 - step
+                let u0 = (px.to_f32() + 0.25f32) * step
+                let u1 = (px.to_f32() + 0.75f32) * step
+                let v0 = (py.to_f32() + 0.25f32) * step
+                let v1 = (py.to_f32() + 0.75f32) * step
+
+                // Left (-X) exposed edge
+                if px == 0u32 || !reg.tile_pixel_opaque(tile_id, px - 1u32, py) {
+                    let e0 = pose.transform_pt(lx0, ly1, z_min)
+                    let e1 = pose.transform_pt(lx0, ly0, z_min)
+                    let e2 = pose.transform_pt(lx0, ly0, z_max)
+                    let e3 = pose.transform_pt(lx0, ly1, z_max)
+                    push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 3u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+                    quads += 1u64
+                }
+                // Right (+X) exposed edge
+                if px == 15u32 || !reg.tile_pixel_opaque(tile_id, px + 1u32, py) {
+                    let e0 = pose.transform_pt(lx1, ly1, z_max)
+                    let e1 = pose.transform_pt(lx1, ly0, z_max)
+                    let e2 = pose.transform_pt(lx1, ly0, z_min)
+                    let e3 = pose.transform_pt(lx1, ly1, z_min)
+                    push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 2u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+                    quads += 1u64
+                }
+                // Top (+Y) exposed edge
+                if py == 0u32 || !reg.tile_pixel_opaque(tile_id, px, py - 1u32) {
+                    let e0 = pose.transform_pt(lx0, ly1, z_min)
+                    let e1 = pose.transform_pt(lx0, ly1, z_max)
+                    let e2 = pose.transform_pt(lx1, ly1, z_max)
+                    let e3 = pose.transform_pt(lx1, ly1, z_min)
+                    push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 0u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+                    quads += 1u64
+                }
+                // Bottom (-Y) exposed edge
+                if py == 15u32 || !reg.tile_pixel_opaque(tile_id, px, py + 1u32) {
+                    let e0 = pose.transform_pt(lx0, ly0, z_max)
+                    let e1 = pose.transform_pt(lx0, ly0, z_min)
+                    let e2 = pose.transform_pt(lx1, ly0, z_min)
+                    let e3 = pose.transform_pt(lx1, ly0, z_max)
+                    push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 1u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+                    quads += 1u64
+                }
+            }
+        }
+    }
+    quads
+}
+
+/// Builds the exact Mojang 1.21.1 `ItemInHandRenderer.renderArmWithItem` + `ItemRenderer.render`
+/// + `ItemTransform.apply` right-hand first-person `Pose4` from JAR-parsed `display.firstperson_righthand`.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderArmWithItem & applyItemArmTransform & applyItemArmAttackTransform
+pub fn build_first_person_item_pose(
+    cam: Camera,
+    disp: ItemDisplayTransform,
+    walk_bob_phase: f32,
+    walk_bob_amp: f32,
+    swing_progress: f32,
+) -> Pose4 {
+    let pi: f32 = 3.14159265f32
+    let d2r: f32 = 0.0174532925f32
+    let sp = if swing_progress < 0.0f32 { 0.0f32 } else if swing_progress > 1.0f32 { 1.0f32 } else { swing_progress }
+    let sw_sqrt = std.f32.sqrt(sp)
+    let bob_x = std.f32.cos(walk_bob_phase) * 0.028f32 * walk_bob_amp
+    let bob_y = (std.f32.sin(walk_bob_phase)).abs() * 0.032f32 * walk_bob_amp
+
+    // 1. Right-handed camera space (`+X = right, +Y = up, -Z = forward`)
+    let pose = Pose4.from_camera(cam)
+    // 2. Attack swing translation (`ItemInHandRenderer.renderArmWithItem`: -0.4*sin(sqrt(p)*pi), +0.2*sin(sqrt(p)*2pi), -0.2*sin(p*pi))
+    let sw_tx = -0.4f32 * std.f32.sin(sw_sqrt * pi)
+    let sw_ty = 0.2f32 * std.f32.sin(sw_sqrt * 2.0f32 * pi)
+    let sw_tz = -0.2f32 * std.f32.sin(sp * pi)
+    pose = pose.mul(Pose4.translation(bob_x + sw_tx, bob_y + sw_ty, sw_tz))
+    // 3. `ItemInHandRenderer.applyItemArmTransform(RIGHT, equipProgress=0)`: translate(+0.56, -0.52, -0.72)
+    pose = pose.mul(Pose4.translation(0.56f32, -0.52f32, -0.72f32))
+    // 4. `ItemInHandRenderer.applyItemArmAttackTransform(RIGHT, swing_progress)`
+    if sp > 0.0001f32 {
+        let f = std.f32.sin(sp * sp * pi)
+        let f1 = std.f32.sin(sw_sqrt * pi)
+        pose = pose
+            .mul(Pose4.rot_y((45.0f32 + f * -20.0f32) * d2r))
+            .mul(Pose4.rot_z((f1 * -20.0f32) * d2r))
+            .mul(Pose4.rot_x((f1 * -80.0f32) * d2r))
+            .mul(Pose4.rot_y(-45.0f32 * d2r))
+    }
+    // 5. `ItemTransform.apply(leftHand=false, poseStack)` using JAR-parsed `display.firstperson_righthand`
+    pose = pose.apply_item_transform(disp)
+    // 6. `ItemRenderer.render`: translate(-0.5, -0.5, -0.5) so `[0..1]^3` model space centers at origin
+    pose.mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+}
+
+/// Builds the authentic Vanilla Minecraft 1.21.1 first-person bottom-right held block or 3D tool
+/// viewmodel mesh in world space around `cam`, derived 1:1 from `ItemInHandRenderer`, `ItemRenderer`,
+/// `ItemTransform`, `ItemModelGenerator`, and JAR-parsed `display.firstperson_righthand` JSON!
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderArmWithItem & assets/minecraft/models/item/handheld.json & assets/minecraft/models/item/generated.json & assets/minecraft/models/block/block.json
 pub fn build_held_viewmodel_mesh(
     cam: Camera,
     item: HeldItemKind,
@@ -369,17 +611,6 @@ pub fn build_held_viewmodel_mesh(
     let vertices: Vec<Vertex> = Vec.with_capacity(48u64)
     let indices: Vec<u32> = Vec.with_capacity(72u64)
 
-    let fwd = cam.forward()
-    let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
-    let up = right.cross(fwd).normalize_or_zero()
-
-    // Gentle Vanilla walk bobbing & mining/placing swing curve (`sin(sqrt(p) * pi)`)
-    let bob_x = std.f32.cos(walk_bob_phase) * 0.028f32 * walk_bob_amp
-    let bob_y = (std.f32.sin(walk_bob_phase)).abs() * 0.032f32 * walk_bob_amp
-    let sp_c = if swing_progress < 0.0f32 { 0.0f32 } else if swing_progress > 1.0f32 { 1.0f32 } else { swing_progress }
-    let sw_sqrt = std.f32.sin(std.f32.sqrt(sp_c) * 3.14159265f32)
-    let sw_lin = std.f32.sin(sp_c * 3.14159265f32)
-
     match item {
         HeldItemKind.Block { state_id } => {
             let m = reg.model_for_state(state_id)
@@ -389,26 +620,17 @@ pub fn build_held_viewmodel_mesh(
             let sg = if side_tinted { tg } else { 255u8 }
             let sb = if side_tinted { tb } else { 255u8 }
 
-            // Exact Mojang `ItemInHandRenderer.applyItemArmTransform(RIGHT)` (`+0.56, -0.52, -0.72`)
-            // composed with JAR-parsed `assets/minecraft/models/block/block.json` `display.firstperson_righthand`!
             let disp = reg.fp_block_transform
-            let deg2rad: f32 = 0.0174532925f32
-            let off_r = (0.56f32 + disp.tx) + bob_x - sw_sqrt * 0.22f32
-            let off_u = (-0.52f32 + disp.ty) + bob_y + sw_lin * 0.14f32 - sw_sqrt * 0.08f32
-            let off_f = (0.72f32 - disp.tz) + sw_sqrt * 0.12f32
-            let yaw = (if disp.loaded { disp.rot_y } else { 45.0f32 }) * deg2rad + sw_sqrt * 0.42f32
-            let pitch = disp.rot_x * deg2rad - sw_sqrt * 0.85f32
-            let roll = disp.rot_z * deg2rad - sw_sqrt * 0.22f32
-            let scale: f32 = if disp.loaded { disp.sx } else { 0.40f32 }
+            let pose = build_first_person_item_pose(cam, disp, walk_bob_phase, walk_bob_amp, swing_progress)
 
-            let p000 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32, -0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let p001 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32,  0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let p010 = transform_vm_point(cam.position, right, up, fwd, -0.5f32,  0.5f32, -0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let p011 = transform_vm_point(cam.position, right, up, fwd, -0.5f32,  0.5f32,  0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let p100 = transform_vm_point(cam.position, right, up, fwd,  0.5f32, -0.5f32, -0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let p101 = transform_vm_point(cam.position, right, up, fwd,  0.5f32, -0.5f32,  0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let p110 = transform_vm_point(cam.position, right, up, fwd,  0.5f32,  0.5f32, -0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let p111 = transform_vm_point(cam.position, right, up, fwd,  0.5f32,  0.5f32,  0.5f32, yaw, pitch, roll, scale, off_r, off_u, off_f)
+            let p000 = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+            let p001 = pose.transform_pt(0.0f32, 0.0f32, 1.0f32)
+            let p010 = pose.transform_pt(0.0f32, 1.0f32, 0.0f32)
+            let p011 = pose.transform_pt(0.0f32, 1.0f32, 1.0f32)
+            let p100 = pose.transform_pt(1.0f32, 0.0f32, 0.0f32)
+            let p101 = pose.transform_pt(1.0f32, 0.0f32, 1.0f32)
+            let p110 = pose.transform_pt(1.0f32, 1.0f32, 0.0f32)
+            let p111 = pose.transform_pt(1.0f32, 1.0f32, 1.0f32)
 
             // +Y (top), -Y (bottom), +X (east), -X (west), +Z (south), -Z (north)
             push_lit_quad(mut vertices, mut indices, p010, p011, p111, p110, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(0u32), 0u32, PASS_CUTOUT, true, true, tr, tg, tb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
@@ -423,95 +645,11 @@ pub fn build_held_viewmodel_mesh(
             return ChunkMesh { vertices, indices, raw_exposed_faces: 6u64, greedy_quads: 6u64 }
         },
         HeldItemKind.Tool { tile_id } => {
-            // Exact Mojang `ItemInHandRenderer.applyItemArmTransform(RIGHT)` (`+0.56, -0.52, -0.72`)
-            // composed with JAR-parsed `assets/minecraft/models/item/handheld.json` / `item/generated.json`
-            // `display.firstperson_righthand` (`ItemTransform.apply`, zero hardcoded numbers!).
             let is_light_src = tile_id == TILE_ITEM_TORCH || tile_id == TILE_ITEM_LANTERN
             let eff_blk8: u8 = if is_light_src { 255u8 } else { blk8 }
-            let tr = if is_light_src { reg.fp_generated_transform } else { reg.fp_handheld_transform }
-            let deg2rad: f32 = 0.0174532925f32
-            let base_tx = if tr.loaded { tr.tx } else { 1.13f32 / 16.0f32 }
-            let base_ty = if tr.loaded { tr.ty } else { 3.20f32 / 16.0f32 }
-            let base_tz = if tr.loaded { tr.tz } else { 1.13f32 / 16.0f32 }
-            let off_r = (0.56f32 + base_tx) + bob_x - sw_sqrt * 0.26f32
-            let off_u = (-0.52f32 + base_ty) + bob_y + sw_lin * 0.14f32 - sw_sqrt * 0.14f32
-            let off_f = (0.72f32 - base_tz) + sw_sqrt * 0.14f32
-            let yaw = (if tr.loaded { tr.rot_y } else { -90.0f32 }) * deg2rad + sw_sqrt * 0.35f32
-            let pitch = tr.rot_x * deg2rad - sw_sqrt * 1.10f32
-            let roll = (if tr.loaded { tr.rot_z } else { 25.0f32 }) * deg2rad - sw_sqrt * 0.25f32
-            let scale: f32 = if tr.loaded { tr.sx } else { 0.68f32 }
-
-            // True Mojang `ItemModelGenerator` watertight 3D voxel extrusion (`1/16`-block thickness `[-0.03125..+0.03125]`):
-            // 2 main front/back faces + solid perpendicular edge rim quads for every exposed opaque pixel!
-            let quads: u64 = 0u64
-            let half_t: f32 = 0.03125f32
-            // Front face (`+half_t`) and back face (`-half_t`)
-            let f0 = transform_vm_point(cam.position, right, up, fwd, -0.5f32,  0.5f32,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let f1 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let f2 = transform_vm_point(cam.position, right, up, fwd,  0.5f32, -0.5f32,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let f3 = transform_vm_point(cam.position, right, up, fwd,  0.5f32,  0.5f32,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            push_lit_quad(mut vertices, mut indices, f0, f1, f2, f3, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
-            let b0 = transform_vm_point(cam.position, right, up, fwd, -0.5f32,  0.5f32, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let b1 = transform_vm_point(cam.position, right, up, fwd, -0.5f32, -0.5f32, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let b2 = transform_vm_point(cam.position, right, up, fwd,  0.5f32, -0.5f32, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            let b3 = transform_vm_point(cam.position, right, up, fwd,  0.5f32,  0.5f32, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-            push_lit_quad(mut vertices, mut indices, b0, b1, b2, b3, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 4u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
-            quads += 2u64
-
-            // Watertight 4-direction silhouette pixel-edge extrusion walls (`ItemModelGenerator.createSideElements`)
-            if reg.has_tile_mask(tile_id) {
-                let step: f32 = 1.0f32 / 16.0f32
-                for py in 0u32..16u32 {
-                    for px in 0u32..16u32 {
-                        if !reg.tile_pixel_opaque(tile_id, px, py) { continue }
-                        let lx0 = -0.5f32 + px.to_f32() * step
-                        let lx1 = lx0 + step
-                        let ly1 =  0.5f32 - py.to_f32() * step
-                        let ly0 = ly1 - step
-                        let u0 = (px.to_f32() + 0.25f32) * step
-                        let u1 = (px.to_f32() + 0.75f32) * step
-                        let v0 = (py.to_f32() + 0.25f32) * step
-                        let v1 = (py.to_f32() + 0.75f32) * step
-
-                        // Left (-X) exposed edge
-                        if px == 0u32 || !reg.tile_pixel_opaque(tile_id, px - 1u32, py) {
-                            let e0 = transform_vm_point(cam.position, right, up, fwd, lx0, ly1, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e1 = transform_vm_point(cam.position, right, up, fwd, lx0, ly0, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e2 = transform_vm_point(cam.position, right, up, fwd, lx0, ly0,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e3 = transform_vm_point(cam.position, right, up, fwd, lx0, ly1,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 3u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
-                            quads += 1u64
-                        }
-                        // Right (+X) exposed edge
-                        if px == 15u32 || !reg.tile_pixel_opaque(tile_id, px + 1u32, py) {
-                            let e0 = transform_vm_point(cam.position, right, up, fwd, lx1, ly1,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e1 = transform_vm_point(cam.position, right, up, fwd, lx1, ly0,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e2 = transform_vm_point(cam.position, right, up, fwd, lx1, ly0, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e3 = transform_vm_point(cam.position, right, up, fwd, lx1, ly1, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 2u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
-                            quads += 1u64
-                        }
-                        // Top (+Y) exposed edge
-                        if py == 0u32 || !reg.tile_pixel_opaque(tile_id, px, py - 1u32) {
-                            let e0 = transform_vm_point(cam.position, right, up, fwd, lx0, ly1, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e1 = transform_vm_point(cam.position, right, up, fwd, lx0, ly1,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e2 = transform_vm_point(cam.position, right, up, fwd, lx1, ly1,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e3 = transform_vm_point(cam.position, right, up, fwd, lx1, ly1, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 0u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
-                            quads += 1u64
-                        }
-                        // Bottom (-Y) exposed edge
-                        if py == 15u32 || !reg.tile_pixel_opaque(tile_id, px, py + 1u32) {
-                            let e0 = transform_vm_point(cam.position, right, up, fwd, lx0, ly0,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e1 = transform_vm_point(cam.position, right, up, fwd, lx0, ly0, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e2 = transform_vm_point(cam.position, right, up, fwd, lx1, ly0, -half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            let e3 = transform_vm_point(cam.position, right, up, fwd, lx1, ly0,  half_t, yaw, pitch, roll, scale, off_r, off_u, off_f)
-                            push_lit_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 1u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, eff_blk8, eff_blk8, eff_blk8, eff_blk8)
-                            quads += 1u64
-                        }
-                    }
-                }
-            }
+            let disp = if is_light_src { reg.fp_generated_transform } else { reg.fp_handheld_transform }
+            let pose = build_first_person_item_pose(cam, disp, walk_bob_phase, walk_bob_amp, swing_progress)
+            let quads = emit_item_model_generator_mesh(pose, tile_id, sky8, eff_blk8, reg, mut vertices, mut indices)
             for v in mut vertices {
                 v.packed_meta = v.packed_meta | 128u32
             }
