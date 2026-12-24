@@ -53,6 +53,15 @@ A real Java program (hidden window, GLSL 1.50 shaders, VAO/VBO through an `int[]
 
 Known differences from HotSpot: `java.lang.reflect` answers are made up by the boundary (for example `Field.getModifiers()` is always public), and `MethodHandle` invocation is not implemented.
 
+## Handoff: merging into the shared `blood-jvm`
+
+This VM is to be merged with `../mc-hyper`'s `blood-jvm` into one package. Add no new JDK stand-ins here.
+
+- **Client-only native code:** `native_boundary.blood` (off-heap memory, call trace), `native_host.blood` + `c/native_host.c` (memory, array-only `JNIEnv`, callbacks), the generated `lwjgl_native.blood` + `c/mmt_lwjgl.c` (regenerate, never edit), `lwjgl_bridge.blood`, `unsafe_raw.blood`, and the `nh_*`/`mmt_*` entries in `package.blood`.
+- **What they need from the VM:** dispatch of `org/lwjgl` natives, `System.load`/`loadLibrary` and raw-address `Unsafe`; class loading, object fields, strings and arrays; calling Java methods and throwing Java exceptions; `boundary.lwjgl_env` and `boundary.trace`; `java.nio` buffers as real JDK bytecode; `getDeclaredFields`/`getDeclaredMethod` on ordinary classes.
+- **General, worth carrying over:** the execution engine in `runtime_vm.blood` (pre-decoded flat instructions, shared eval stack, inline caches), `jimage.blood` + `jdk_home.blood` (the client's own JDK), and `vfs.blood` + `vfs_boundary.blood` (jar paths and resources). The engine's `8.87x` speedup was measured against this runtime's own earlier version, not against `blood-jvm`; measure that before choosing.
+- **Build cost:** an edit inside `ClientVm.exec_frame` takes 180-305 s to build (measured by another thread); split it by opcode family.
+
 ## Verified Slice 9 (Linux, no GPU: Mesa llvmpipe)
 
 History: the EGL backend, `verify-gl` and `--gpu` described here were removed by the native boundary above.
