@@ -1,0 +1,255 @@
+/// One path model for the host filesystem and for files inside classpath and mounted archives.
+/// A path inside an archive is `<absolute archive path>\u{1}<path inside it>`; only this module reads that
+/// form, and Java code sees the part inside the archive, as with the JDK's zip filesystem.
+namespace client_runtime
+
+/// @derived java/nio/file/Path archive/inner separator, a byte no host path carries
+priv fn vpath_sep() -> str { "\u{1}" }
+
+/// @derived jdk/nio/zipfs/ZipPath owning archive (empty for a host path)
+pub fn vpath_archive(p: str) -> str {
+    let at = p.find(vpath_sep()) catch { NotFound => return "" }
+    p[0u64..at].clone()
+}
+
+/// @derived java/nio/file/Path.toString: the text Java sees
+pub fn vpath_inner(p: str) -> str {
+    let at = p.find(vpath_sep()) catch { NotFound => return p.clone() }
+    p[at + 1u64..p.len()].clone()
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem.getPath
+pub fn vpath_make(archive: str, inner: str) -> str {
+    if archive.is_empty() { return inner.clone() }
+    "$archive${vpath_sep()}$inner"
+}
+
+/// @derived java/nio/file/Path name elements
+pub fn vpath_names(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = inner.split("/")
+    for part in parts.view_of() {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+/// @derived java/nio/file/Path from name elements
+priv fn vpath_of_names(absolute: bool, names: [str]) -> str {
+    let out = if absolute { "/" } else { "" }
+    for i in 0u64..names.len() {
+        if i > 0u64 { out.push("/") }
+        out.push(names[i])
+    }
+    out
+}
+
+/// @derived sun/nio/fs/UnixPath.normalizeAndCheck: no repeated or trailing separators
+pub fn vpath_clean(inner: str) -> str {
+    vpath_of_names(inner.starts_with("/"), vpath_names(inner).view_of())
+}
+
+/// @derived java/nio/file/Path.normalize
+pub fn vpath_normalize(inner: str) -> str {
+    let absolute = inner.starts_with("/")
+    let kept: Vec<str> = []
+    let names = vpath_names(inner)
+    for n in names.view_of() {
+        if n == "." { continue }
+        if n == ".." {
+            if !kept.is_empty() && kept.view_of()[kept.len() - 1u64] != ".." {
+                let _dropped = kept.pop() catch { NotFound => "" }
+                continue
+            }
+            if absolute { continue }
+        }
+        kept.push(n.clone())
+    }
+    vpath_of_names(absolute, kept.view_of())
+}
+
+/// @derived java/nio/file/Path.resolve
+pub fn vpath_resolve(base: str, other: str) -> str {
+    if other.starts_with("/") || base.is_empty() { return vpath_clean(other) }
+    if other.is_empty() { return base.clone() }
+    vpath_clean("$base/$other")
+}
+
+/// @derived java/nio/file/Path.getParent
+pub fn vpath_parent(inner: str) -> Option<str> {
+    let names = vpath_names(inner)
+    let absolute = inner.starts_with("/")
+    if names.is_empty() { return .None }
+    if names.len() == 1u64 {
+        return if absolute { .Some("/") } else { .None }
+    }
+    .Some(vpath_of_names(absolute, names.view_of()[0u64..names.len() - 1u64]))
+}
+
+/// @derived java/nio/file/Path.getFileName
+pub fn vpath_file_name(inner: str) -> Option<str> {
+    let names = vpath_names(inner)
+    if names.is_empty() {
+        return if inner.is_empty() { .Some("") } else { .None }
+    }
+    .Some(names.view_of()[names.len() - 1u64].clone())
+}
+
+/// @derived java/nio/file/Path.relativize
+pub fn vpath_relativize(base: str, target: str) -> str {
+    let from = vpath_names(vpath_normalize(base))
+    let to = vpath_names(vpath_normalize(target))
+    let common = 0u64
+    while common < from.len() && common < to.len() && from.view_of()[common] == to.view_of()[common] {
+        common += 1u64
+    }
+    let out: Vec<str> = []
+    for _ in common..from.len() { out.push("..") }
+    for i in common..to.len() { out.push(to.view_of()[i].clone()) }
+    vpath_of_names(false, out.view_of())
+}
+
+/// @derived java/nio/file/Path.startsWith and endsWith: whole name elements
+pub fn vpath_has_edge(path: str, other: str, at_end: bool) -> bool {
+    let abs_other = other.starts_with("/")
+    if !at_end && path.starts_with("/") != abs_other { return false }
+    if at_end && abs_other { return vpath_clean(path) == vpath_clean(other) }
+    let a = vpath_names(path)
+    let b = vpath_names(other)
+    if b.len() > a.len() || (b.is_empty() && !abs_other) { return b.is_empty() && a.is_empty() }
+    let skip = if at_end { a.len() - b.len() } else { 0u64 }
+    for i in 0u64..b.len() {
+        if a.view_of()[skip + i] != b.view_of()[i] { return false }
+    }
+    true
+}
+
+/// @derived java/net/URI path percent-encoding
+pub fn uri_encode_path(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    for i in 0u64..path.len() {
+        let c = path.byte(i)
+        let plain = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+            || c == 47u8 || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8 || c == 33u8 || c == 36u8
+            || c == 38u8 || c == 39u8 || c == 40u8 || c == 41u8 || c == 42u8 || c == 43u8 || c == 44u8
+            || c == 59u8 || c == 61u8 || c == 58u8 || c == 64u8
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 15u8).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => path.clone() }
+}
+
+/// @derived java/net/URI hex digit
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+/// @derived java/net/URI percent-decoding
+pub fn uri_decode_path(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 37u8 && i + 2u64 < text.len() {
+            if hex_digit(text.byte(i + 1u64)) is .Some(hi) && hex_digit(text.byte(i + 2u64)) is .Some(lo) {
+                out.push_byte(hi * 16u8 + lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+/// @derived java/net/JarURLConnection form `jar:file:/a.jar!/entry` and `file:/path` to a virtual path
+pub fn vpath_from_uri(uri: str) -> Option<str> {
+    if uri.starts_with("jar:") {
+        let rest = uri[4u64..uri.len()].clone()
+        let bang = rest.find("!/") catch { NotFound => return .None }
+        let file = rest[0u64..bang].clone()
+        let .Some(archive) = vpath_from_uri(file) else { return .None }
+        let entry = uri_decode_path(rest[bang + 2u64..rest.len()].clone())
+        return .Some(vpath_make(archive, vpath_clean("/$entry")))
+    }
+    if uri.starts_with("file:") {
+        return .Some(vpath_clean(uri_decode_path(uri[5u64..uri.len()].clone())))
+    }
+    .None
+}
+
+/// @derived java/nio/file/Path.toUri (and the URL a class loader hands out for a jar entry)
+pub fn vpath_to_uri(path: str, directory: bool, slashes: str) -> str {
+    let archive = vpath_archive(path)
+    let inner = vpath_inner(path)
+    let tail = if directory && !inner.ends_with("/") { "/" } else { "" }
+    if archive.is_empty() {
+        return "file:$slashes${uri_encode_path(inner)}$tail"
+    }
+    "jar:file:$slashes${uri_encode_path(archive)}!${uri_encode_path(inner)}$tail"
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem entry tree of one archive
+pub struct ZipTree {
+    pub archive_idx: u64
+    pub files: Map<str, u32>
+    pub dirs: Map<str, Vec<str>>
+    /// Directories the archive records itself; a class loader only finds these.
+    pub listed_dirs: Set<str>
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem.buildNodeTree: link `key` under every parent directory
+priv fn ZipTree.link(mut t: ZipTree, key: str) {
+    let child = key.clone()
+    while !child.is_empty() {
+        let parent = match vpath_parent(child) {
+            .Some(p) => p
+            .None => ""
+        }
+        let .Some(name) = vpath_file_name(child) else { return }
+        let known = t.dirs.contains(parent)
+        let kids: Vec<str> = if known { t.dirs.lookup(parent) ?? [] } else { [] }
+        kids.push(move name)
+        t.dirs.insert(parent.clone(), move kids)
+        if known { return }
+        child = parent
+    }
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem central-directory index
+pub fn ZipTree.build(archive_idx: u64, archive: JarArchive) -> ZipTree {
+    let t = ZipTree { archive_idx, files: Map.new(), dirs: Map.new(), listed_dirs: Set.new() }
+    for i in 0u64..archive.len() {
+        let entry = archive.entry_path(i)
+        let key = vpath_clean(entry)
+        if key.is_empty() { continue }
+        if entry.ends_with("/") {
+            let _new = t.listed_dirs.insert(key.clone())
+            if !t.dirs.contains(key) {
+                t.dirs.insert(key.clone(), [])
+                t.link(key)
+            }
+        } else if !t.files.contains(key) {
+            t.files.insert(key.clone(), i.to_u32())
+            t.link(key)
+        }
+    }
+    t
+}
+
+/// @derived java/nio/file/attribute/BasicFileAttributes values
+pub struct VStat {
+    pub kind: std.sys.FileKind
+    pub len: u64
+    pub modified_ms: i64
+}

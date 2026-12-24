@@ -1,0 +1,461 @@
+/// `java.nio.file` paths and file systems, and class-loader resource lookup, over the host filesystem and
+/// classpath or mounted archives. `java.net.URL` and `java.net.URI` are the JDK's own bytecode.
+namespace client_runtime
+
+/// @derived java/lang/String argument text
+priv fn ClientVm.str_arg(vm: ClientVm, args: [JvmVal], i: u64) -> str {
+    if i >= args.len() { return "" }
+    heap_val_to_str(vm.heap, args[i])
+}
+
+/// @derived java/nio/file/Path argument with its archive; a String argument names a host-form path
+pub fn ClientVm.raw_path(vm: ClientVm, v: JvmVal) -> str {
+    if v is .Ref { id } && id > 0u32 && vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .FileObj { idx } {
+        return vm.heap.file_paths.view_of()[idx.to_u64()].clone()
+    }
+    heap_val_to_str(vm.heap, v)
+}
+
+/// @derived java/lang/Boolean result of a boundary method
+priv fn yes_no(b: bool) -> Option<Option<JvmVal>> {
+    .Some(.Some(jval_int(if b { 1i32 } else { 0i32 })))
+}
+
+/// @derived java/lang/Object reference result
+priv fn ref_result(id: u32) -> Option<Option<JvmVal>> {
+    .Some(.Some(.Ref { id }))
+}
+
+/// @derived java/nio/file/Path allocation
+priv fn ClientVm.path_result(mut vm: ClientVm, move path: str) -> Option<Option<JvmVal>> {
+    ref_result(vm.heap.alloc_file(move path))
+}
+
+/// @derived java/lang/String allocation
+priv fn ClientVm.text_result(mut vm: ClientVm, move text: str) -> Option<Option<JvmVal>> {
+    ref_result(vm.heap.alloc_string(move text))
+}
+
+/// @derived java/util/ArrayList of references, built by the JDK's own class
+priv fn ClientVm.list_of(mut vm: ClientVm, ids: [u32], caller: str) -> u32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let items: Vec<JvmVal> = []
+    for i in 0u64..ids.len() { items.push(.Ref { id: ids[i] }) }
+    vm.new_array_list(items.view_of(), caller)?
+}
+
+/// @derived java/nio/file/FileSystems.getDefault singleton
+priv fn ClientVm.default_fs_obj(mut vm: ClientVm) -> u32 {
+    if vm.default_fs == 0u32 { vm.default_fs = vm.heap.alloc_opaque(OPAQUE_FILE_SYSTEM) }
+    vm.default_fs
+}
+
+/// @derived java/nio/file/Path.toAbsolutePath
+priv fn ClientVm.absolute_path(vm: ClientVm, path: str) -> str needs { std.sys.Fs } {
+    let archive = vpath_archive(path)
+    let inner = vpath_inner(path)
+    if inner.starts_with("/") { return path.clone() }
+    if !archive.is_empty() { return vpath_make(archive, vpath_resolve("/", inner)) }
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "/" }
+    vpath_resolve(cwd, inner)
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem index of one archive, built on first use
+priv fn ClientVm.tree_for(mut vm: ClientVm, archive: str) -> Option<u64> needs { std.sys.Fs } {
+    if vm.zip_index.lookup(archive) is .Some(i) { return .Some(i) }
+    let found: Option<u64> = .None
+    for i in 0u64..vm.cp.archives.len() {
+        if vm.cp.archives.view_of()[i].path == archive {
+            found = .Some(i)
+            break
+        }
+    }
+    let at = match found {
+        .Some(i) => i
+        .None => {
+            let opened = vm.cp.open_archive(archive) catch {
+                std.sys.IoError { .. } | zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+                | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+                | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+                | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+                | zip.Error.Missing => return .None
+            }
+            opened
+        }
+    }
+    let tree = ZipTree.build(at, vm.cp.archives.view_of()[at].archive)
+    let slot = vm.zip_trees.len()
+    vm.zip_trees.push(move tree)
+    vm.zip_index.insert(archive.clone(), slot)
+    .Some(slot)
+}
+
+/// @derived java/nio/file/Files.readAttributes over the host `stat` or the archive index
+pub fn ClientVm.vfs_stat(mut vm: ClientVm, path: str) -> Option<VStat> needs { std.sys.Fs } {
+    let archive = vpath_archive(path)
+    if archive.is_empty() {
+        return try {
+            let st = std.sys.Fs.stat(path)?
+            .Some(VStat { kind: st.kind, len: st.len, modified_ms: st.modified.ns / 1_000_000i64 })
+        } catch { std.sys.IoError { .. } => .None }
+    }
+    let .Some(t) = vm.tree_for(archive) else { return .None }
+    let key = vpath_clean(vpath_resolve("/", vpath_inner(path)))
+    let rel = key[1u64..key.len()].clone()
+    let ai = vm.zip_trees.view_of()[t].archive_idx
+    if vm.zip_trees.view_of()[t].files.lookup(rel) is .Some(entry) {
+        let len = vm.cp.archives.view_of()[ai].archive.size_at(entry.to_u64())
+        return .Some(VStat { kind: .File, len, modified_ms: 0i64 })
+    }
+    if rel.is_empty() || vm.zip_trees.view_of()[t].dirs.contains(rel) {
+        return .Some(VStat { kind: .Dir, len: 0u64, modified_ms: 0i64 })
+    }
+    .None
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem entry decompression
+priv fn ClientVm.archive_entry(mut vm: ClientVm, archive_idx: u64, entry: u32) -> Vec<u8> fails { VmError } {
+    let out: Vec<u8> = []
+    let _n = vm.cp.archives.view_of()[archive_idx].archive.bytes_at_into(entry.to_u64(), jar_zip_options(), mut vm.scratch, mut out) catch {
+        zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+        | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+        | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+        | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+        | zip.Error.Missing => fail .TypeMismatch { detail: "corrupt archive entry in ${vm.cp.archives.view_of()[archive_idx].path}" }
+    }
+    out
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem.newInputStream source bytes of a file inside an archive
+pub fn ClientVm.vfs_read_entry(mut vm: ClientVm, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { VmError } {
+    let .Some(t) = vm.tree_for(vpath_archive(path)) else { return .None }
+    let key = vpath_clean(vpath_resolve("/", vpath_inner(path)))
+    let rel = key[1u64..key.len()].clone()
+    let .Some(entry) = vm.zip_trees.view_of()[t].files.lookup(rel) else { return .None }
+    .Some(vm.archive_entry(vm.zip_trees.view_of()[t].archive_idx, entry)?)
+}
+
+/// @derived java/nio/file/Files.newDirectoryStream child names
+pub fn ClientVm.vfs_list(mut vm: ClientVm, path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let archive = vpath_archive(path)
+    let names: Vec<str> = []
+    if archive.is_empty() {
+        let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return .None }
+        for e in entries.view_of() { names.push(e.name.clone()) }
+        return .Some(move names)
+    }
+    let .Some(t) = vm.tree_for(archive) else { return .None }
+    let key = vpath_clean(vpath_resolve("/", vpath_inner(path)))
+    let rel = key[1u64..key.len()].clone()
+    .Some(vm.zip_trees.view_of()[t].dirs.lookup(rel) ?? [])
+}
+
+/// @derived java/net/URLClassLoader.findResources: classpath archives in order. Directories are found only when
+/// the archive records them.
+priv fn ClientVm.find_resources(mut vm: ClientVm, name: str, first_only: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if name.starts_with("/") { return out }
+    let key = vpath_clean(name)
+    if key.is_empty() { return out }
+    for i in 0u64..vm.cp.archives.len() {
+        if vm.cp.archives.view_of()[i].is_jmod || vm.cp.archives.view_of()[i].category == "filesystem" { continue }
+        let archive = vm.cp.archives.view_of()[i].path.clone()
+        let .Some(t) = vm.tree_for(archive) else { continue }
+        let is_file = !name.ends_with("/") && vm.zip_trees.view_of()[t].files.contains(key)
+        if is_file || vm.zip_trees.view_of()[t].listed_dirs.contains(key) {
+            let tail = if is_file { "" } else { "/" }
+            out.push(vpath_make(archive, "/$key$tail"))
+            if first_only { break }
+        }
+    }
+    out
+}
+
+/// @derived java/net/URL built by the JDK's own constructor
+priv fn ClientVm.new_url(mut vm: ClientVm, path: str, caller: str) -> u32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let url = vm.alloc_new_object("java/net/URL")?
+    let text = vm.heap.alloc_string(vpath_to_uri(path, vpath_inner(path).ends_with("/"), ""))
+    let _r = vm.invoke_member(false, true, "java/net/URL", "<init>", "(Ljava/lang/String;)V", [.Ref { id: url }, .Ref { id: text }], caller)?
+    url
+}
+
+/// @derived java/lang/Class.resolveName
+priv fn ClientVm.class_resource_name(vm: ClientVm, class_ref: JvmVal, name: str) -> str {
+    if name.starts_with("/") { return name[1u64..name.len()].clone() }
+    let cls = match class_ref {
+        .Ref { id } if id > 0u32 => match vm.heap.kinds.view_of()[id.to_u64() - 1u64] {
+            .ClassObj { idx } => vm.heap.class_names.view_of()[idx.to_u64()].replace(".", "/")
+            _ => ""
+        }
+        _ => ""
+    }
+    let names = vpath_names(cls)
+    if names.len() < 2u64 { return name.clone() }
+    let out = ""
+    for i in 0u64..(names.len() - 1u64) {
+        out.push(names.view_of()[i])
+        out.push("/")
+    }
+    out.push(name)
+    out
+}
+
+/// @derived java/lang/{Class,ClassLoader} getResource family
+priv fn ClientVm.resource_call(mut vm: ClientVm, is_static: bool, owner: str, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let system = name == "getSystemResource" || name == "getSystemResources" || name == "getSystemResourceAsStream"
+    let one = name == "getResource" || name == "getSystemResource"
+    let many = name == "getResources" || name == "getSystemResources"
+    let stream = name == "getResourceAsStream" || name == "getSystemResourceAsStream"
+    if !one && !many && !stream { return .None }
+    if system != is_static { return .None }
+    let at = if system { 0u64 } else { 1u64 }
+    if args.len() <= at { return .None }
+    let raw = vm.str_arg(args, at)
+    let wanted = if owner == "java/lang/Class" { vm.class_resource_name(args[0u64], raw) } else { raw }
+    vm.boundary.trace.record_handled("$owner.$name")
+    let found = vm.find_resources(wanted, !many)
+    if many {
+        let urls: Vec<u32> = []
+        for p in found.view_of() { urls.push(vm.new_url(p, caller)?) }
+        let list = vm.list_of(urls.view_of(), caller)?
+        return .Some(vm.invoke_member(true, false, "java/util/Collections", "enumeration", "(Ljava/util/Collection;)Ljava/util/Enumeration;", [.Ref { id: list }], caller)?)
+    }
+    if found.is_empty() {
+        // JDK classes live in jmods, which only class loading reads; a class-file request there is served as bytes.
+        if stream && wanted.ends_with(".class") {
+            let bytes = vm.cp.read_class_bytes(wanted[0u64..wanted.len() - 6u64].clone(), mut vm.scratch) catch {
+                zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
+                | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
+                | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
+                | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
+                | zip.Error.Missing => .None
+            }
+            if bytes is .Some((data, _)) { return ref_result(vm.heap.alloc_byte_stream(data.clone())) }
+        }
+        return ref_result(0u32)
+    }
+    let first = found.view_of()[0u64].clone()
+    if one { return ref_result(vm.new_url(first, caller)?) }
+    if vm.vfs_read_entry(first)? is .Some(data) { return ref_result(vm.heap.alloc_byte_stream(move data)) }
+    ref_result(0u32)
+}
+
+/// @derived java/net/URI argument of Path.of / FileSystems.newFileSystem
+priv fn ClientVm.uri_path(mut vm: ClientVm, uri: JvmVal, caller: str) -> str needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let text = vm.invoke_member(false, false, "java/net/URI", "toString", "()Ljava/lang/String;", [uri], caller)?
+    let s = match text {
+        .Some(v) => heap_val_to_str(vm.heap, v)
+        .None => ""
+    }
+    let .Some(path) = vpath_from_uri(s) else {
+        let _t = vm.throw_io("java/lang/IllegalArgumentException", "URI scheme is not file or jar: $s", caller)?
+        return ""
+    }
+    path
+}
+
+/// @derived java/nio/file/FileSystems.newFileSystem of a jar or zip
+priv fn ClientVm.mount(mut vm: ClientVm, archive: str, caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    if vm.open_jar_fs.contains(archive) {
+        return .Some(.Some(vm.throw_io("java/nio/file/FileSystemAlreadyExistsException", archive, caller)?))
+    }
+    if vm.tree_for(archive) is .None {
+        return .Some(.Some(vm.throw_io("java/nio/file/NoSuchFileException", archive, caller)?))
+    }
+    let fs = vm.heap.alloc_opaque(OPAQUE_FILE_SYSTEM)
+    vm.jar_fs.insert(fs, archive.clone())
+    vm.open_jar_fs.insert(archive.clone(), fs)
+    ref_result(fs)
+}
+
+/// @derived java/nio/file/FileSystems, FileSystemProvider and Path.of factories
+priv fn ClientVm.fs_factory_call(mut vm: ClientVm, owner: str, name: str, desc: str, args: [JvmVal], first: u64, caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    if args.len() <= first { return .None }
+    let from_uri = desc.starts_with("(Ljava/net/URI;")
+    if (name == "get" || name == "of") && (owner == "java/nio/file/Paths" || owner == "java/nio/file/Path") {
+        if from_uri {
+            let path = vm.uri_path(args[first], caller)?
+            let archive = vpath_archive(path)
+            if !archive.is_empty() && !vm.open_jar_fs.contains(archive) {
+                return .Some(.Some(vm.throw_io("java/nio/file/FileSystemNotFoundException", archive, caller)?))
+            }
+            return vm.path_result(move path)
+        }
+        return vm.path_result(vm.join_parts("", args, first))
+    }
+    if name == "getPath" && from_uri { return vm.path_result(vm.uri_path(args[first], caller)?) }
+    if name == "newFileSystem" {
+        let path = if from_uri { vpath_archive(vm.uri_path(args[first], caller)?) } else { vm.absolute_path(vm.raw_path(args[first])) }
+        if path.is_empty() {
+            return .Some(.Some(vm.throw_io("java/nio/file/FileSystemAlreadyExistsException", "file:///", caller)?))
+        }
+        return vm.mount(path, caller)?
+    }
+    if name == "getFileSystem" && from_uri {
+        let archive = vpath_archive(vm.uri_path(args[first], caller)?)
+        if archive.is_empty() { return ref_result(vm.default_fs_obj()) }
+        if vm.open_jar_fs.lookup(archive) is .Some(fs) { return ref_result(fs) }
+        return .Some(.Some(vm.throw_io("java/nio/file/FileSystemNotFoundException", archive, caller)?))
+    }
+    .None
+}
+
+/// @derived java/nio/file/Path.of(first, more...) joining, within one archive
+priv fn ClientVm.join_parts(vm: ClientVm, archive: str, args: [JvmVal], first: u64) -> str {
+    let out = vpath_clean(vm.str_arg(args, first))
+    if args.len() > first + 1u64 && args[first + 1u64] is .Ref { id } && id > 0u32
+        && vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .RefArray { idx }
+    {
+        for part in vm.heap.ref_arrays.view_of()[idx.to_u64()].items.view_of() {
+            if part > 0u32 {
+                out = vpath_resolve(out, heap_val_to_str(vm.heap, .Ref { id: part }))
+            }
+        }
+    }
+    vpath_make(archive, out)
+}
+
+/// @derived java/nio/file/FileSystem instance methods
+priv fn ClientVm.file_system_call(mut vm: ClientVm, fs: u32, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let archive = vm.jar_fs.lookup(fs) ?? ""
+    if name == "getPath" && args.len() >= 2u64 { return vm.path_result(vm.join_parts(archive, args, 1u64)) }
+    if name == "getSeparator" { return vm.text_result("/") }
+    if name == "isReadOnly" { return yes_no(!archive.is_empty()) }
+    if name == "isOpen" { return yes_no(archive.is_empty() || vm.open_jar_fs.contains(archive)) }
+    if name == "close" && !archive.is_empty() {
+        let _gone = vm.open_jar_fs.remove(archive)
+        return .Some(.None)
+    }
+    if name == "getRootDirectories" {
+        let root = vm.heap.alloc_file(vpath_make(archive, "/"))
+        return ref_result(vm.list_of([root], caller)?)
+    }
+    if name == "provider" {
+        if archive.is_empty() {
+            if vm.fs_provider == 0u32 { vm.fs_provider = vm.heap.alloc_opaque(OPAQUE_FS_PROVIDER) }
+            return ref_result(vm.fs_provider)
+        }
+        if vm.jar_provider == 0u32 { vm.jar_provider = vm.heap.alloc_opaque(OPAQUE_JAR_FS_PROVIDER) }
+        return ref_result(vm.jar_provider)
+    }
+    .None
+}
+
+/// @derived java/nio/file/Path instance methods
+priv fn ClientVm.path_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let path = vm.raw_path(args[0u64])
+    let archive = vpath_archive(path)
+    let inner = vpath_inner(path)
+    if name == "toString" { return vm.text_result(move inner) }
+    if name == "equals" && args.len() >= 2u64 { return yes_no(heap_val_equals(vm.heap, args[0u64], args[1u64])) }
+    if name == "hashCode" { return .Some(.Some(jval_int(java_string_hash(path)))) }
+    if name == "compareTo" && args.len() >= 2u64 {
+        let other = vm.raw_path(args[1u64])
+        let shorter = if path.len() < other.len() { path.len() } else { other.len() }
+        for i in 0u64..shorter {
+            if path.byte(i) != other.byte(i) { return .Some(.Some(jval_int(path.byte(i).to_i32() - other.byte(i).to_i32()))) }
+        }
+        return .Some(.Some(jval_int(path.len().to_i32() - other.len().to_i32())))
+    }
+    if name == "getFileSystem" {
+        if archive.is_empty() { return ref_result(vm.default_fs_obj()) }
+        return ref_result(vm.open_jar_fs.lookup(archive) ?? 0u32)
+    }
+    if name == "isAbsolute" { return yes_no(inner.starts_with("/")) }
+    if name == "getRoot" {
+        if !inner.starts_with("/") { return ref_result(0u32) }
+        return vm.path_result(vpath_make(archive, "/"))
+    }
+    if name == "getFileName" {
+        return match vpath_file_name(inner) {
+            .Some(n) => vm.path_result(vpath_make(archive, n))
+            .None => ref_result(0u32)
+        }
+    }
+    if name == "getParent" {
+        return match vpath_parent(inner) {
+            .Some(p) => vm.path_result(vpath_make(archive, p))
+            .None => ref_result(0u32)
+        }
+    }
+    let names = vpath_names(inner)
+    if name == "getNameCount" { return .Some(.Some(jval_int(names.len().to_i32()))) }
+    if name == "getName" && args.len() >= 2u64 {
+        let i = match args[1u64] { .Int { v } => v, _ => -1i32 }
+        if i < 0i32 || i.to_u64() >= names.len() {
+            return .Some(.Some(vm.throw_io("java/lang/IllegalArgumentException", "getName($i) of $inner", caller)?))
+        }
+        return vm.path_result(vpath_make(archive, names.view_of()[i.to_u64()].clone()))
+    }
+    if name == "iterator" {
+        let ids: Vec<u32> = []
+        for n in names.view_of() { ids.push(vm.heap.alloc_file(vpath_make(archive, n.clone()))) }
+        let list = vm.list_of(ids.view_of(), caller)?
+        return .Some(vm.invoke_member(false, false, "java/util/ArrayList", "iterator", "()Ljava/util/Iterator;", [.Ref { id: list }], caller)?)
+    }
+    if name == "normalize" { return vm.path_result(vpath_make(archive, vpath_normalize(inner))) }
+    if name == "toAbsolutePath" { return vm.path_result(vm.absolute_path(path)) }
+    if name == "toRealPath" {
+        let full = vpath_normalize(vpath_inner(vm.absolute_path(path)))
+        let real = vpath_make(archive, full)
+        if vm.vfs_stat(real) is .None {
+            return .Some(.Some(vm.throw_io("java/nio/file/NoSuchFileException", inner, caller)?))
+        }
+        return vm.path_result(move real)
+    }
+    if name == "toFile" {
+        if !archive.is_empty() {
+            return .Some(.Some(vm.throw_io("java/lang/UnsupportedOperationException", "Path is inside an archive", caller)?))
+        }
+        return .Some(.Some(args[0u64]))
+    }
+    if name == "toUri" {
+        let absolute = vm.absolute_path(path)
+        let dir = if vm.vfs_stat(absolute) is .Some(st) { st.kind == .Dir } else { false }
+        let text = vm.heap.alloc_string(vpath_to_uri(absolute, dir, "//"))
+        return .Some(vm.invoke_member(true, false, "java/net/URI", "create", "(Ljava/lang/String;)Ljava/net/URI;", [.Ref { id: text }], caller)?)
+    }
+    if args.len() < 2u64 { return .None }
+    let other_path = vm.raw_path(args[1u64])
+    let other = vpath_inner(other_path)
+    let same_fs = !desc.starts_with("(Ljava/nio/file/Path;)") || vpath_archive(other_path) == archive
+    if name == "startsWith" || name == "endsWith" { return yes_no(same_fs && vpath_has_edge(inner, other, name == "endsWith")) }
+    if name == "resolve" && !desc.starts_with("(Ljava/lang/String;[") && !desc.starts_with("(Ljava/nio/file/Path;[") {
+        return vm.path_result(vpath_make(archive, vpath_resolve(inner, other)))
+    }
+    if name == "resolveSibling" {
+        let parent = vpath_parent(inner) ?? ""
+        return vm.path_result(vpath_make(archive, vpath_resolve(parent, other)))
+    }
+    if name == "relativize" { return vm.path_result(vpath_make(archive, vpath_relativize(inner, other))) }
+    .None
+}
+
+/// @derived java/nio/file/{Path,Paths,FileSystem,FileSystems} and class-loader resources
+pub fn ClientVm.try_dispatch_vfs(
+    mut vm: ClientVm,
+    is_static: bool,
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    caller: str,
+) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    if owner == "java/lang/Class" || owner == "java/lang/ClassLoader" {
+        return vm.resource_call(is_static, owner, name, args, caller)?
+    }
+    if owner == "java/io/File" && name == "toPath" && !args.is_empty() { return .Some(.Some(args[0u64])) }
+    if owner == "java/nio/file/FileSystems" && name == "getDefault" { return ref_result(vm.default_fs_obj()) }
+    let path_owner = owner == "java/nio/file/Path" || owner == "java/nio/file/Paths"
+    if is_static && (path_owner || owner == "java/nio/file/FileSystems") {
+        return vm.fs_factory_call(owner, name, desc, args, 0u64, caller)?
+    }
+    if owner == "java/nio/file/spi/FileSystemProvider" && !is_static && args.len() >= 2u64
+        && (name == "getPath" || name == "newFileSystem" || name == "getFileSystem")
+    {
+        return vm.fs_factory_call(owner, name, desc, args, 1u64, caller)?
+    }
+    if is_static || args.is_empty() { return .None }
+    if owner == "java/nio/file/FileSystem" && args[0u64] is .Ref { id: fs } { return vm.file_system_call(fs, name, args, caller)? }
+    if owner == "java/nio/file/Path" { return vm.path_call(name, desc, args, caller)? }
+    .None
+}

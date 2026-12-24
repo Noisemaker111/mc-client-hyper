@@ -691,50 +691,6 @@ pub fn try_dispatch_security_and_nio(
         }
     }
 
-    // ── java/nio/file/{Path,FileSystems,FileSystem,Files} thin sandboxed boundary ──
-    if owner == "java/nio/file/Path" {
-        if name == "getFileSystem" {
-            nb.trace.record_handled(key)
-            return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_FILE_SYSTEM) }))
-        }
-        if name == "getParent" && args.len() >= 1u64 {
-            let p = heap_val_to_str(h, args[0u64])
-            nb.trace.record_handled(key)
-            let par = std.path.parent(p) catch { NotFound => return .Some(.Some(jval_null())) }
-            if par.is_empty() { return .Some(.Some(jval_null())) }
-            return .Some(.Some(.Ref { id: h.alloc_file(move par) }))
-        }
-        if name == "getFileName" && args.len() >= 1u64 {
-            let p = heap_val_to_str(h, args[0u64])
-            nb.trace.record_handled(key)
-            return .Some(.Some(.Ref { id: h.alloc_file(move p) }))
-        }
-        if name == "isAbsolute" {
-            let p = heap_val_to_str(h, args[0u64])
-            let abs = p.starts_with("/") || (p.len() >= 2u64 && p.byte(1u64) == 58u8)
-            nb.trace.record_handled(key)
-            return .Some(.Some(jval_int(if abs { 1i32 } else { 0i32 })))
-        }
-    }
-    if owner == "java/nio/file/FileSystems" && name == "getDefault" {
-        nb.trace.record_handled(key)
-        return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_FILE_SYSTEM) }))
-    }
-    if owner == "java/nio/file/FileSystem" {
-        nb.trace.record_handled(key)
-        if name == "provider" {
-            return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_FS_PROVIDER) }))
-        }
-        if name == "getSeparator" {
-            return .Some(.Some(.Ref { id: h.alloc_string("/") }))
-        }
-        if name == "isOpen" {
-            return .Some(.Some(jval_int(1i32)))
-        }
-        if name == "isReadOnly" {
-            return .Some(.Some(jval_int(0i32)))
-        }
-    }
     if owner == "java/nio/file/spi/FileSystemProvider" {
         nb.trace.record_handled(key)
         if name == "getScheme" && !args.is_empty() {
@@ -746,9 +702,6 @@ pub fn try_dispatch_security_and_nio(
                 _ => "file"
             }
             return .Some(.Some(.Ref { id: h.alloc_string(scheme) }))
-        }
-        if name == "newFileSystem" || name == "getFileSystem" {
-            return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_FILE_SYSTEM) }))
         }
         if name == "getFileStore" {
             return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_FILE_STORE) }))

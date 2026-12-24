@@ -8,6 +8,8 @@ pub struct FsChannel {
     pub pos: u64
     pub append: bool
     pub open: bool
+    /// One past the index into `entry_bytes` when the channel reads an archive entry; 0 for a host file.
+    pub entry: u64
 }
 
 /// @derived java/lang/Boolean result of a boundary method
@@ -33,7 +35,7 @@ priv fn ClientVm.path_arg(vm: ClientVm, args: [JvmVal], i: u64) -> str {
 }
 
 /// @derived java/io/IOException subclass construction from real JDK bytecode, then throw
-priv fn ClientVm.throw_io(mut vm: ClientVm, class_name: str, message: str, caller: str) -> JvmVal needs { GlWglHost, std.sys.Fs } fails { VmError } {
+pub fn ClientVm.throw_io(mut vm: ClientVm, class_name: str, message: str, caller: str) -> JvmVal needs { GlWglHost, std.sys.Fs } fails { VmError } {
     let obj = vm.alloc_new_object(class_name)?
     let msg = vm.heap.alloc_string(message.clone())
     let _r = vm.invoke_member(false, true, class_name, "<init>", "(Ljava/lang/String;)V", [.Ref { id: obj }, .Ref { id: msg }], caller)?
@@ -51,6 +53,18 @@ priv fn ClientVm.option_names(mut vm: ClientVm, set_id: u32, caller: str) -> str
 
 /// @derived java/nio/file/spi/FileSystemProvider.newByteChannel over std.sys.Fs descriptors
 priv fn ClientVm.open_channel(mut vm: ClientVm, path: str, options: str, caller: str) -> JvmVal needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    if !vpath_archive(path).is_empty() {
+        if options.contains("WRITE") || options.contains("APPEND") {
+            return vm.throw_io("java/io/IOException", "archive file system is read-only: ${vpath_inner(path)}", caller)?
+        }
+        let .Some(data) = vm.vfs_read_entry(path)? else {
+            return vm.throw_io("java/nio/file/NoSuchFileException", vpath_inner(path), caller)?
+        }
+        vm.entry_bytes.push(move data)
+        let cid = vm.heap.alloc_opaque(OPAQUE_FILE_CHANNEL)
+        vm.channels.insert(cid, FsChannel { raw_fd: -1i32, pos: 0u64, append: false, open: true, entry: vm.entry_bytes.len() })
+        return .Ref { id: cid }
+    }
     let append = options.contains("APPEND")
     let write = append || options.contains("WRITE")
     let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
@@ -71,7 +85,7 @@ priv fn ClientVm.open_channel(mut vm: ClientVm, path: str, options: str, caller:
         std.sys.IoError { .. } => return vm.throw_io("java/io/IOException", path, caller)?
     }
     let id = vm.heap.alloc_opaque(OPAQUE_FILE_CHANNEL)
-    vm.channels.insert(id, FsChannel { raw_fd: std.os.into_raw(move fd), pos: 0u64, append, open: true })
+    vm.channels.insert(id, FsChannel { raw_fd: std.os.into_raw(move fd), pos: 0u64, append, open: true, entry: 0u64 })
     .Ref { id }
 }
 
@@ -111,8 +125,12 @@ priv fn ClientVm.channel_call(mut vm: ClientVm, id: u32, name: str, args: [JvmVa
     }
     if name == "close" || name == "implCloseChannel" {
         if ch.open {
-            std.sys.Fs.close(std.os.from_raw(ch.raw_fd)) catch { std.sys.IoError { .. } => {} }
-            vm.channels.insert(id, FsChannel { raw_fd: ch.raw_fd, pos: ch.pos, append: ch.append, open: false })
+            if ch.entry == 0u64 {
+                std.sys.Fs.close(std.os.from_raw(ch.raw_fd)) catch { std.sys.IoError { .. } => {} }
+            } else {
+                vm.entry_bytes[ch.entry - 1u64] = []
+            }
+            vm.channels.insert(id, FsChannel { raw_fd: ch.raw_fd, pos: ch.pos, append: ch.append, open: false, entry: ch.entry })
         }
         return .Some(.None)
     }
@@ -122,6 +140,7 @@ priv fn ClientVm.channel_call(mut vm: ClientVm, id: u32, name: str, args: [JvmVa
     if !ch.open {
         return .Some(.Some(vm.throw_io("java/nio/channels/ClosedChannelException", "", caller)?))
     }
+    if ch.entry != 0u64 { return vm.entry_channel_call(id, ch, name, args, caller)? }
     let fd = std.os.from_raw(ch.raw_fd)
     let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 0u64 }
     let pos = ch.pos
@@ -179,10 +198,47 @@ priv fn ClientVm.channel_call(mut vm: ClientVm, id: u32, name: str, args: [JvmVa
         vm.heap.byte_buffers[bi].pos = at + moved.to_i32()
     }
     let raw = std.os.into_raw(move fd)
-    vm.channels.insert(id, FsChannel { raw_fd: raw, pos, append: ch.append, open: true })
+    vm.channels.insert(id, FsChannel { raw_fd: raw, pos, append: ch.append, open: true, entry: 0u64 })
     if failed {
         return .Some(.Some(vm.throw_io("java/io/IOException", "channel.$name", caller)?))
     }
+    .Some(result)
+}
+
+/// @derived java/nio/channels/SeekableByteChannel over one read-only archive entry
+priv fn ClientVm.entry_channel_call(mut vm: ClientVm, id: u32, ch: FsChannel, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let slot = ch.entry - 1u64
+    let size = vm.entry_bytes.view_of()[slot].len()
+    let pos = ch.pos
+    let result: Option<JvmVal> = .Some(.Ref { id })
+    if name == "size" {
+        result = .Some(jval_long(size.to_i64()))
+    } else if name == "position" && args.len() < 2u64 {
+        result = .Some(jval_long(pos.to_i64()))
+    } else if name == "position" {
+        pos = match args[1u64] { .Long { v } => v.to_u64(), _ => pos }
+    } else if name == "read" {
+        let bid = ref_of(args, 1u64)
+        if bid == 0u32 { fail .TypeMismatch { detail: "channel.read expects a ByteBuffer" } }
+        let .ByteBufferObj { idx } = vm.heap.kinds.view_of()[bid.to_u64() - 1u64] else {
+            fail .TypeMismatch { detail: "channel.read expects a ByteBuffer" }
+        }
+        let bi = idx.to_u64()
+        let at = vm.heap.byte_buffers.view_of()[bi].pos
+        let room = (vm.heap.byte_buffers.view_of()[bi].lim - at).to_u64()
+        let left = if pos < size { size - pos } else { 0u64 }
+        let moved = if room < left { room } else { left }
+        for k in 0u64..moved {
+            let b = vm.entry_bytes.view_of()[slot].view_of()[pos + k]
+            vm.bb_write(bi, at.to_u64() + k, b)
+        }
+        vm.heap.byte_buffers[bi].pos = at + moved.to_i32()
+        pos += moved
+        result = .Some(jval_int(if moved == 0u64 && room > 0u64 { -1i32 } else { moved.to_i32() }))
+    } else {
+        return .Some(.Some(vm.throw_io("java/nio/channels/NonWritableChannelException", "", caller)?))
+    }
+    vm.channels.insert(id, FsChannel { raw_fd: ch.raw_fd, pos, append: false, open: true, entry: ch.entry })
     .Some(result)
 }
 
@@ -328,7 +384,7 @@ priv fn ClientVm.attribute_call(mut vm: ClientVm, id: u32, name: str, caller: st
     if name == "fileKey" { return .Some(.Some(jval_null())) }
     if name == "size" { return .Some(.Some(jval_long(st.len.to_i64()))) }
     if name == "lastModifiedTime" || name == "creationTime" || name == "lastAccessTime" {
-        let ms = jval_long(st.modified.ns / 1_000_000i64)
+        let ms = jval_long(st.modified_ms)
         return .Some(vm.invoke_member(true, false, "java/nio/file/attribute/FileTime", "fromMillis", "(J)Ljava/nio/file/attribute/FileTime;", [ms], caller)?)
     }
     .None
@@ -398,6 +454,7 @@ pub fn ClientVm.try_dispatch_fs(
     args: [JvmVal],
     caller: str,
 ) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    if vm.try_dispatch_vfs(is_static, owner, name, desc, args, caller)? is .Some(res) { return .Some(res) }
     if !is_static && !args.is_empty() {
         let recv = ref_of(args, 0u64)
         if vm.channels.contains(recv) { return vm.channel_call(recv, name, args, caller)? }
@@ -428,6 +485,7 @@ pub fn ClientVm.try_dispatch_fs(
     let path = vm.path_arg(args, first)
 
     if name == "newByteChannel" && provider {
+        if first < args.len() { path = vm.raw_path(args[first]) }
         let options = vm.option_names(ref_of(args, 2u64), caller)?
         return .Some(.Some(vm.open_channel(path, options, caller)?))
     }
@@ -439,7 +497,15 @@ pub fn ClientVm.try_dispatch_fs(
     if !known { return .None }
     vm.boundary.trace.record_handled("$owner.$name$desc")
 
-    let stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let raw = if first < args.len() { vm.raw_path(args[first]) } else { path.clone() }
+    let in_archive = !vpath_archive(raw).is_empty()
+    if in_archive {
+        path = raw.clone()
+        if name == "createDirectories" || name == "createDirectory" || name == "delete" || name == "deleteIfExists" {
+            return .Some(.Some(vm.throw_io("java/io/IOException", "archive file system is read-only: ${vpath_inner(path)}", caller)?))
+        }
+    }
+    let stat = vm.vfs_stat(path)
     if name == "exists" || name == "isReadable" || name == "isWritable" { return flag(stat.is_some()) }
     if name == "notExists" { return flag(stat.is_none()) }
     if name == "isDirectory" { return flag(if stat is .Some(s) { s.kind == .Dir } else { false }) }
@@ -482,14 +548,14 @@ pub fn ClientVm.try_dispatch_fs(
     if st.kind != .Dir {
         return .Some(.Some(vm.throw_io("java/nio/file/NotDirectoryException", path, caller)?))
     }
-    let entries = std.sys.Fs.list(path) catch {
-        std.sys.IoError { .. } => return .Some(.Some(vm.throw_io("java/io/IOException", path, caller)?))
+    let .Some(entries) = vm.vfs_list(path) else {
+        return .Some(.Some(vm.throw_io("java/io/IOException", vpath_inner(path), caller)?))
     }
     let filter = ref_of(args, first + 1u64)
     let filtered = desc.contains("DirectoryStream$$Filter;") && filter != 0u32
     let children: Vec<JvmVal> = []
     for e in entries.view_of() {
-        let child = vm.heap.alloc_file(std.path.join(path, e.name))
+        let child = vm.heap.alloc_file(vpath_make(vpath_archive(path), vpath_resolve(vpath_inner(path), e)))
         if filtered {
             let keep = vm.invoke_member(false, false, "java/nio/file/DirectoryStream$$Filter", "accept", "(Ljava/lang/Object;)Z", [.Ref { id: filter }, .Ref { id: child }], caller)?
             if keep is .Some(.Int { v }) && v == 0i32 { continue }

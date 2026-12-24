@@ -316,6 +316,15 @@ pub fn JarArchive.len(a: JarArchive) -> u64 {
     }
 }
 
+/// @derived PKWARE APPNOTE 6.3.10 uncompressed size accessor
+pub fn JarArchive.size_at(a: JarArchive, idx: u64) -> u64 {
+    match a {
+        .Strict { archive } => archive.entries()[idx].uncompressed_size
+        .Tolerant { entries, .. } => entries.view_of()[idx].uncompressed_size
+        .Image { entries, .. } => entries.view_of()[idx].size
+    }
+}
+
 /// @derived PKWARE APPNOTE 6.3.10 entry path accessor
 pub fn JarArchive.entry_path(a: JarArchive, idx: u64) -> str {
     match a {
@@ -504,10 +513,11 @@ pub fn ClasspathIndex.add_archive_file(
     category: str,
     is_jmod: bool,
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
-    let raw = std.sys.Fs.read(file_path)?
+    let absolute = std.sys.Fs.resolve(file_path)?
+    let raw = std.sys.Fs.read(absolute)?
     let opts = jar_zip_options()
     let archive = JarArchive.open(raw.view_of(), opts)?
-    cp.add_archive(file_path, category, is_jmod, move archive)
+    cp.add_archive(absolute, category, is_jmod, move archive)
 }
 
 /// @derived OpenJDK java/lang/ClassLoader archive indexing; JDK modules (`is_jmod`) keep resources under `classes/`
@@ -559,6 +569,14 @@ pub fn ClasspathIndex.add_archive(
         archive: move archive,
     })
     added
+}
+
+/// @derived jdk/nio/zipfs/ZipFileSystem open of an archive that is not on the class path
+pub fn ClasspathIndex.open_archive(mut cp: ClasspathIndex, file_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let raw = std.sys.Fs.read(file_path)?
+    let archive = JarArchive.open(raw.view_of(), jar_zip_options())?
+    cp.archives.push(IndexedArchive { path: file_path.clone(), category: "filesystem", is_jmod: false, archive: move archive })
+    cp.archives.len() - 1u64
 }
 
 /// @derived OpenJDK java/lang/ClassLoader on-demand `.class` byte extraction by internal JVM name

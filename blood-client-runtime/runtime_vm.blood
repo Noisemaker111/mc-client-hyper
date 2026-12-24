@@ -120,7 +120,17 @@ pub struct ClientVm {
     pub error_call_stack: Vec<str>
     pub caught_exceptions: Vec<str>
     pub channels: Map<u32, FsChannel>
-    pub file_attrs: Map<u32, std.sys.Stat>
+    pub file_attrs: Map<u32, VStat>
+    pub zip_trees: Vec<ZipTree>
+    pub zip_index: Map<str, u64>
+    pub default_fs: u32
+    pub fs_provider: u32
+    pub jar_provider: u32
+    /// Mounted archive file systems by object id, and the open object of each archive.
+    pub jar_fs: Map<u32, str>
+    pub open_jar_fs: Map<str, u32>
+    /// Contents of archive entries opened as channels.
+    pub entry_bytes: Vec<Vec<u8>>
     pub recent_exceptions: Vec<str>
     pub recent_next: u64
     pub main_class: str
@@ -558,6 +568,14 @@ pub fn ClientVm.new(move cp: ClasspathIndex, max_steps: u64) -> ClientVm {
         caught_exceptions: [],
         channels: Map.new(),
         file_attrs: Map.new(),
+        zip_trees: [],
+        zip_index: Map.new(),
+        default_fs: 0u32,
+        fs_provider: 0u32,
+        jar_provider: 0u32,
+        jar_fs: Map.new(),
+        open_jar_fs: Map.new(),
+        entry_bytes: [],
         recent_exceptions: [],
         recent_next: 0u64,
         main_class: "",
@@ -845,7 +863,7 @@ priv fn ClientVm.ref_instanceof(vm: ClientVm, rid: u32, target: str) -> bool {
     match vm.heap.kinds.view_of()[rid.to_u64() - 1u64] {
         .Instance { idx } => vm.is_subclass(vm.heap.instances.view_of()[idx.to_u64()].class_id, target)
         .StringObj { .. } => target == "java/lang/String" || target == "java/lang/CharSequence" || target == "java/lang/Comparable"
-        .FileObj { .. } => target == "java/io/File" || target == "java/lang/Comparable"
+        .FileObj { .. } => target == "java/io/File" || target == "java/nio/file/Path" || target == "java/lang/Comparable"
         .ClassObj { .. } => target == "java/lang/Class"
         .BoxedInt { .. } => target == "java/lang/Integer" || target == "java/lang/Number" || target == "java/lang/Comparable"
         .BoxedLong { .. } => target == "java/lang/Long" || target == "java/lang/Number" || target == "java/lang/Comparable"
@@ -1219,36 +1237,34 @@ priv fn ClientVm.exec_invokedynamic(
         for i in 0u64..call_args.len() {
             texts.push(vm.java_string_value(call_args.view_of()[i], pdescs.view_of()[i], "")?)
         }
-        let out: str = ""
+        // Bytes, not `str`: the recipe's literal text is UTF-8 read one byte at a time.
+        let out = std.bytes.Bytes.new()
         if !recipe.is_empty() {
             let arg_i: u64 = 0u64
             let const_i: u64 = 0u64
-            let ri: u64 = 0u64
-            while ri < recipe.len() {
+            for ri in 0u64..recipe.len() {
                 let b = recipe.byte(ri)
                 if b == 1u8 {
                     if arg_i < texts.len() {
-                        out.push(texts.view_of()[arg_i])
+                        out.push_str(texts.view_of()[arg_i])
                         arg_i += 1u64
                     }
                 } else if b == 2u8 {
                     if const_i < constants.len() {
-                        out.push(constants.view_of()[const_i])
+                        out.push_str(constants.view_of()[const_i])
                         const_i += 1u64
                     }
                 } else {
-                    let bs = std.bytes.Bytes.with_capacity(1u64)
-                    bs.push_byte(b)
-                    out.push(bs.to_str() catch { std.Malformed { .. } => "?" })
+                    out.push_byte(b)
                 }
-                ri += 1u64
             }
         } else {
             for t in texts.view_of() {
-                out.push(t)
+                out.push_str(t)
             }
         }
-        let rid = vm.heap.alloc_string(move out)
+        let text = out.to_str() catch { std.Malformed { .. } => fail .TypeMismatch { detail: "string concat produced invalid UTF-8" } }
+        let rid = vm.heap.alloc_string(move text)
         stack.push(.Ref { id: rid })
         return
     }
@@ -2009,6 +2025,13 @@ fn ClientVm.invoke_member(
         && args[0u64] is .Ref { id: loader_id } && vm.service_loaders.contains(loader_id)
     {
         return vm.invoke_service_loader(loader_id, name, desc, caller)?
+    }
+
+    // `getClass` is final, so whatever type names it, `Object`'s answers.
+    if !is_static && name == "getClass" && desc == "()Ljava/lang/Class;" && owner != "java/lang/Object"
+        && try_dispatch_jdk_boundary(mut vm.heap, mut vm.boundary, vm.cp, mut vm.scratch, "java/lang/Object", name, desc, args) is .Some(res)
+    {
+        return res
     }
 
     if owner == "java/lang/String" && (name == "format" || name == "formatted") && args.len() >= 2u64 {

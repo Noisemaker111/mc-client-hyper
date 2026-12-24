@@ -763,7 +763,7 @@ pub fn heap_val_to_str(h: JvmHeap, v: JvmVal) -> str {
             match h.kinds.view_of()[id.to_u64() - 1u64] {
                 .StringObj { idx } => h.strings.view_of()[idx.to_u64()].clone()
                 .StringBuilderObj { idx } => h.string_builders.view_of()[idx.to_u64()].clone()
-                .FileObj { idx } => h.file_paths.view_of()[idx.to_u64()].clone()
+                .FileObj { idx } => vpath_inner(h.file_paths.view_of()[idx.to_u64()])
                 .ClassObj { idx } => {
                     let cn = h.class_names.view_of()[idx.to_u64()].replace("/", ".")
                     "class $cn"
@@ -3031,43 +3031,6 @@ pub fn try_dispatch_jdk_boundary(
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(args[1u64]))
         }
-        if name == "getResourceAsStream" {
-            let raw_rpath = heap_val_to_str(h, args[1u64])
-            let rpath = if raw_rpath.starts_with("/") {
-                raw_rpath
-            } else {
-                let cls_name = match args[0u64] {
-                    .Ref { id } if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] {
-                        .ClassObj { idx } => h.class_names.view_of()[idx.to_u64()].clone()
-                        _ => ""
-                    }
-                    _ => ""
-                }
-                let last_slash: Option<u64> = .None
-                for ci in 0u64..cls_name.len() {
-                    if cls_name.byte(ci) == 47u8 {
-                        last_slash = .Some(ci)
-                    }
-                }
-                match last_slash {
-                    .Some(ls) => "${cls_name[0u64..ls + 1u64]}$raw_rpath"
-                    .None => raw_rpath
-                }
-            }
-            nb.trace.record_handled_m(owner, name, desc)
-            let bytes_opt = cp.read_resource_bytes(rpath, mut scratch) catch {
-                zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
-                | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
-                | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
-                | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
-                | zip.Error.Missing => .None
-            }
-            if bytes_opt is .Some(bytes) {
-                let sid = h.alloc_byte_stream(move bytes)
-                return .Some(.Some(.Ref { id: sid }))
-            }
-            return .Some(.Some(jval_null()))
-        }
         if name == "getClassLoader" || name == "getClassLoader0" {
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_CLASS_LOADER) }))
@@ -4402,47 +4365,6 @@ priv fn try_dispatch_jdk_runtime_and_io(
         return .Some(res)
     }
 
-    // ── java/nio/file/{Paths,Path} ──
-    if owner == "java/nio/file/Paths" || owner == "java/nio/file/Path" {
-        if (name == "get" || name == "of") && args.len() >= 1u64 {
-            let base = heap_val_to_str(h, args[0u64])
-            if args.len() >= 2u64 {
-                if args[1u64] is .Ref { id: aid } && aid > 0u32 {
-                    if h.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx: ri } {
-                        for elem_id in h.ref_arrays.view_of()[ri.to_u64()].items.view_of() {
-                            if elem_id > 0u32 {
-                                let part = heap_val_to_str(h, .Ref { id: elem_id })
-                                base = std.path.join(base, part)
-                            }
-                        }
-                    }
-                }
-            }
-            nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(.Ref { id: h.alloc_file(move base) }))
-        }
-        if name == "resolve" && args.len() >= 2u64 {
-            let p1 = heap_val_to_str(h, args[0u64])
-            let p2 = heap_val_to_str(h, args[1u64])
-            let joined = std.path.join(p1, p2)
-            nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(.Ref { id: h.alloc_file(move joined) }))
-        }
-        if name == "toFile" || name == "toAbsolutePath" || name == "normalize" {
-            nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(args[0u64]))
-        }
-        if name == "toString" {
-            let s = heap_val_to_str(h, args[0u64])
-            nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(.Ref { id: h.alloc_string(move s) }))
-        }
-    }
-    if owner == "java/io/File" && name == "toPath" {
-        nb.trace.record_handled_m(owner, name, desc)
-        return .Some(.Some(args[0u64]))
-    }
-
     // ── java/lang/invoke/MethodHandles, Lookup & VarHandle ──
     if owner == "java/lang/invoke/MethodHandles" {
         if name == "lookup" || name == "publicLookup" || name == "privateLookupIn" || name == "arrayElementVarHandle" {
@@ -4583,24 +4505,7 @@ priv fn try_dispatch_jdk_runtime_and_io(
         if name == "getSystemClassLoader" || name == "getPlatformClassLoader" {
             return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_CLASS_LOADER) }))
         }
-        if name == "getResourceAsStream" && args.len() >= 2u64 {
-            let rpath = heap_val_to_str(h, args[1u64])
-            let bytes_opt = cp.read_resource_bytes(rpath, mut scratch) catch {
-                zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
-                | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
-                | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
-                | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
-                | zip.Error.Missing => .None
-            }
-            if bytes_opt is .Some(bytes) {
-                return .Some(.Some(.Ref { id: h.alloc_byte_stream(move bytes) }))
-            }
-            return .Some(.Some(jval_null()))
-        }
         if name == "getParent" {
-            return .Some(.Some(jval_null()))
-        }
-        if name == "getResource" {
             return .Some(.Some(jval_null()))
         }
     }
