@@ -33,6 +33,10 @@ blood build client_runtime.main -o build/blood-client-runtime
 
 To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commit `package.lock`.
 
+## Windows
+
+Built and run natively on Windows x86-64 (2026-12-24, JDK 21, Mojang 1.21.1): `blood build` links and `verify-boundary` passes (5,096 LWJGL bindings). `probe` stops during JDK startup at the native `java/io/WinNTFileSystem.canonicalize0`, before any Minecraft class runs. The fix belongs in `blood-jvm`, which has only the Unix JDK's file natives. No window has been opened on Windows.
+
 ## Not done
 
 - Minecraft does not reach its own window. Last full 1.21.1 run: 4,198 classes, 5.2 G ops, 907 s, to `RenderSystem`.

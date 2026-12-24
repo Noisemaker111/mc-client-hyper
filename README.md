@@ -17,7 +17,7 @@ Full measurements and gaps are tracked in: **[blood-client-runtime/README.md](bl
 
 ## Where the client is now
 
-Measured 2026-12-24, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL).
+Measured 2026-12-24, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows the client builds and passes its boundary check, but 1.21.1 stops during Java startup, before the game ([details](blood-client-runtime/README.md#windows)).
 
 | Check | 1.21.1 | 26.3 |
 |---|---|---|
