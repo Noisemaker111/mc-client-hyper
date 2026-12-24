@@ -36,7 +36,15 @@ To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commi
 
 ## Speed
 
-The client is a bytecode interpreter, so startup is slow. Measured 2026-12-24 on Windows (1.21.1, first 1,000,000,000 bytecodes of the boot): 42 s with a plain build of the VM at mc-hyper `7cdeda210`, 26 s with `build.sh` and `ff7c56cb3`. Use `build.sh` for anything timed. It takes about 2.5 minutes (two full compiles and a short boot). A whole boot still takes several minutes; getting under 90 s needs compiled hot methods, which the client does not have.
+The client is a bytecode interpreter, so startup is slow: 4-12x slower than HotSpot's own interpreter on basic operations. Measured 2026-12-24 on Windows (1.21.1, first 1,000,000,000 bytecodes of the boot):
+
+| Build | Time |
+|---|---:|
+| Plain `blood build`, VM at mc-hyper `7cdeda210` | 42.3 s |
+| Plain `blood build`, VM at `95724af48` | 29.9 s |
+| `build.sh`, VM at `95724af48` | 22.9 s |
+
+Use `build.sh` for anything timed; it takes about a minute. A whole boot has not been timed with these builds and is still expected to take several minutes, far from the 90 s goal.
 
 ## Windows
 
