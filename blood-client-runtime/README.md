@@ -59,7 +59,7 @@ This VM is to be merged with `../mc-hyper`'s `blood-jvm` into one package. Add n
 
 - **Client-only native code:** `native_boundary.blood` (off-heap memory, call trace), `native_host.blood` + `c/native_host.c` (memory, array-only `JNIEnv`, callbacks), the generated `lwjgl_native.blood` + `c/mmt_lwjgl.c` (regenerate, never edit), `lwjgl_bridge.blood`, `unsafe_raw.blood`, and the `nh_*`/`mmt_*` entries in `package.blood`.
 - **What they need from the VM:** dispatch of `org/lwjgl` natives, `System.load`/`loadLibrary` and raw-address `Unsafe`; class loading, object fields, strings and arrays; calling Java methods and throwing Java exceptions; `boundary.lwjgl_env` and `boundary.trace`; `java.nio` buffers as real JDK bytecode; `getDeclaredFields`/`getDeclaredMethod` on ordinary classes.
-- **General, worth carrying over:** the execution engine in `runtime_vm.blood` (pre-decoded flat instructions, shared eval stack, inline caches), `jimage.blood` + `jdk_home.blood` (the client's own JDK), and `vfs.blood` + `vfs_boundary.blood` (jar paths and resources). The engine's `8.87x` speedup was measured against this runtime's own earlier version, not against `blood-jvm`; measure that before choosing.
+- **General, worth carrying over:** `jimage.blood` + `jdk_home.blood` (the client's own JDK), and `vfs.blood` + `vfs_boundary.blood` (jar paths and resources). Head to head on real 1.21.1 code, `blood-jvm` runs within about 6-15% of this engine, so the engine is not ported: see `../mc-hyper/docs/shared-jvm.md` for the numbers and merge order.
 - **Build cost:** an edit inside `ClientVm.exec_frame` takes 180-305 s to build (measured by another thread); split it by opcode family.
 
 ## Verified Slice 9 (Linux, no GPU: Mesa llvmpipe)
