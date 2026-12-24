@@ -456,6 +456,15 @@ pub fn ClientVm.try_dispatch_vfs(
     if owner == "java/lang/Class" || owner == "java/lang/ClassLoader" {
         return vm.resource_call(is_static, owner, name, args, caller)?
     }
+    // There are no sockets yet, so an HTTP connection fails the way it does with no network.
+    if owner == "java/net/URL" && (name == "openConnection" || name == "openStream") && !args.is_empty() {
+        let text = vm.invoke_member(false, false, "java/net/URL", "toString", "()Ljava/lang/String;", [args[0u64]], caller)? ?? jval_null()
+        let url = heap_val_to_str(vm.heap, text)
+        if url.starts_with("http:") || url.starts_with("https:") {
+            vm.boundary.trace.record_handled("java/net/URL.openConnection(network unreachable)")
+            return .Some(.Some(vm.throw_io("java/net/SocketException", "Network is unreachable: the Blood client runtime has no sockets", caller)?))
+        }
+    }
     if owner == "java/net/URL" && name == "openStream" && args.len() == 1u64 { return vm.url_stream(args[0u64], caller)? }
     if name == "getInputStream" && args.len() == 1u64
         && (owner == "java/net/URLConnection" || owner == "java/net/JarURLConnection")

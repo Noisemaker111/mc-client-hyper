@@ -6,6 +6,7 @@ Executes **unmodified Minecraft Java Edition `client.jar`** (`net.minecraft.clie
 
 - `nio_boundary.blood` — `java.nio.file`, `java.io.File`, byte channels and buffer views over the host filesystem.
 - `vfs.blood` & `vfs_boundary.blood` — One path model for the host filesystem and for files inside jars: `Path`, `Paths.get(URI)`, `FileSystems.newFileSystem`, `Files` walking/reading, and `Class`/`ClassLoader` `getResource`, `getResources`, `getResourceAsStream`. `URL` and `URI` are the JDK's own bytecode.
+- **Not implemented:** sockets (an HTTP(S) connection throws `SocketException`, as with no network) and thread scheduling (a started thread never runs; the probe prints `THREADS_STARTED_NOT_RUN`, and waiting on one stops at `park_deadlock`).
 - `jar_zip.blood` — Tolerant pure-Blood ZIP/JAR archive reader + lazy `ClasspathIndex` (on-demand `.class` and resource extraction across `mods/*.jar` → `client.jar` → `libraries/**/*.jar` → the JDK's modules).
 - `classfile.blood` — Complete JVMS §4 classfile parser (Java 1.1–25 / major 69, all 17 constant pool tags, MUTF-8, `Code` + `exception_table`, `BootstrapMethods`, annotations).
 - `discovery.blood` — Version-agnostic client install, library and modpack (`--pack`) discovery (reads `META-INF/MANIFEST.MF` `Main-Class`; zero hardcoded MC version constants).

@@ -412,11 +412,13 @@ priv fn ClientVm.attribute_call(mut vm: ClientVm, id: u32, name: str, caller: st
 /// @derived java/io/File queries and listings over the host filesystem
 priv fn ClientVm.file_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
     let known = name == "exists" || name == "isDirectory" || name == "isFile" || name == "canRead" || name == "canWrite"
-        || name == "length" || name == "list" || name == "listFiles" || name == "mkdir" || name == "mkdirs" || name == "delete"
+        || name == "isInvalid" || name == "length" || name == "list" || name == "listFiles" || name == "mkdir" || name == "mkdirs" || name == "delete"
     if !known { return .None }
     let path = vm.path_arg(args, 0u64)
     vm.boundary.trace.record_handled("java/io/File.$name$desc")
     let stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    // `File.isInvalid`: only a NUL byte makes a path unusable.
+    if name == "isInvalid" { return flag(path.contains("\u{0}")) }
     if name == "exists" || name == "canRead" || name == "canWrite" { return flag(stat.is_some()) }
     if name == "isDirectory" { return flag(if stat is .Some(s) { s.kind == .Dir } else { false }) }
     if name == "isFile" { return flag(if stat is .Some(s) { s.kind == .File } else { false }) }
