@@ -922,8 +922,8 @@ pub fn prim_array_read(h: JvmHeap, id: u32, off: u64, width: u64) -> u64 {
     let total = prim_array_bytes(h, id)
     let out: u64 = 0u64
     for k in 0u64..width {
-        let at = off - 16u64 + k
-        if off >= 16u64 && at < total {
+        if off >= 16u64 && off - 16u64 + k < total {
+            let at = off - 16u64 + k
             let byte = (elem_bits(h, id, at / ew) >> ((at % ew) * 8u64).to_u32()) & 0xffu64
             out = out | (byte << (k * 8u64).to_u32())
         }
@@ -936,8 +936,8 @@ pub fn prim_array_write(mut h: JvmHeap, id: u32, off: u64, width: u64, bits: u64
     let ew = prim_array_width(h, id)
     let total = prim_array_bytes(h, id)
     for k in 0u64..width {
-        let at = off - 16u64 + k
-        if off >= 16u64 && at < total {
+        if off >= 16u64 && off - 16u64 + k < total {
+            let at = off - 16u64 + k
             let shift = ((at % ew) * 8u64).to_u32()
             let cur = elem_bits(h, id, at / ew)
             let byte = (bits >> (k * 8u64).to_u32()) & 0xffu64
@@ -2951,6 +2951,32 @@ pub fn try_dispatch_jdk_boundary(
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(.Ref { id: h.alloc_string(move out) }))
         }
+        if name == "getPackageName" {
+            let cn = match args[0u64] {
+                .Ref { id } if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] {
+                    .ClassObj { idx } => h.class_names.view_of()[idx.to_u64()].clone()
+                    _ => ""
+                }
+                _ => ""
+            }
+            // Arrays report their element's package; primitives are in `java.lang`.
+            let element = cn.replace("[", "")
+            let internal = if cn.starts_with("[") && element.starts_with("L") && element.ends_with(";") { element[1u64..element.len() - 1u64].clone() } else { element.clone() }
+            let parts = internal.split("/")
+            let package: str = ""
+            if parts.len() > 1u64 {
+                for i in 0u64..parts.len() - 1u64 {
+                    if i > 0u64 {
+                        package.push(".")
+                    }
+                    package.push(parts.view_of()[i])
+                }
+            } else if internal.len() == 1u64 {
+                package = "java.lang"
+            }
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(.Ref { id: h.alloc_string(move package) }))
+        }
         if name == "desiredAssertionStatus" {
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(jval_int(0i32)))
@@ -3994,63 +4020,6 @@ priv fn try_dispatch_jdk_collections_and_math(
 
 
 
-    if owner == "java/util/concurrent/atomic/AtomicReferenceArray" {
-        if name == "<init>" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .RefArray { idx } {
-                    if desc == "(I)V" {
-                        let n = match args[1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
-                        let items: Vec<u32> = Vec.with_capacity(n)
-                        for _ in 0u64..n { items.push(0u32) }
-                        h.ref_arrays[idx.to_u64()].items = move items
-                    } else if args[1u64] is .Ref { id: src_id } && src_id > 0u32 {
-                        if h.kinds.view_of()[src_id.to_u64() - 1u64] is .RefArray { idx: si } {
-                            let items: Vec<u32> = []
-                            for r in h.ref_arrays.view_of()[si.to_u64()].items.view_of() { items.push(r) }
-                            h.ref_arrays[idx.to_u64()].items = move items
-                        }
-                    }
-                }
-            }
-            return .Some(.None)
-        }
-        if args.len() >= 1u64 && args[0u64] is .Ref { id } && id > 0u32 {
-            if h.kinds.view_of()[id.to_u64() - 1u64] is .RefArray { idx } {
-                if name == "length" {
-                    return .Some(.Some(jval_int(h.ref_arrays.view_of()[idx.to_u64()].items.len().to_i32())))
-                }
-                if (name == "get" || name == "getAcquire" || name == "getOpaque" || name == "getPlain") && args.len() >= 2u64 {
-                    let i = match args[1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
-                    let r = h.ref_arrays.view_of()[idx.to_u64()].items.view_of()[i]
-                    return .Some(.Some(.Ref { id: r }))
-                }
-                if (name == "set" || name == "lazySet" || name == "setRelease" || name == "setOpaque" || name == "setPlain") && args.len() >= 3u64 {
-                    let i = match args[1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
-                    let r = match args[2u64] { .Ref { id: v } => v, _ => 0u32 }
-                    h.ref_arrays[idx.to_u64()].items[i] = r
-                    return .Some(.None)
-                }
-                if name == "getAndSet" && args.len() >= 3u64 {
-                    let i = match args[1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
-                    let prev = h.ref_arrays.view_of()[idx.to_u64()].items.view_of()[i]
-                    let r = match args[2u64] { .Ref { id: v } => v, _ => 0u32 }
-                    h.ref_arrays[idx.to_u64()].items[i] = r
-                    return .Some(.Some(.Ref { id: prev }))
-                }
-                if (name == "compareAndSet" || name == "weakCompareAndSet" || name == "weakCompareAndSetPlain") && args.len() >= 4u64 {
-                    let i = match args[1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
-                    let cur = h.ref_arrays.view_of()[idx.to_u64()].items.view_of()[i]
-                    let exp = match args[2u64] { .Ref { id: v } => v, _ => 0u32 }
-                    let nxt = match args[3u64] { .Ref { id: v } => v, _ => 0u32 }
-                    if cur == exp {
-                        h.ref_arrays[idx.to_u64()].items[i] = nxt
-                        return .Some(.Some(jval_int(1i32)))
-                    }
-                    return .Some(.Some(jval_int(0i32)))
-                }
-            }
-        }
-    }
 
     // ── java/util/concurrent/atomic/AtomicLong.VMSupportsCS8 native JVM query ──
     // (All Atomic* methods execute 100% real OpenJDK bytecode over .Instance + Unsafe.)
@@ -4226,7 +4195,25 @@ priv fn try_dispatch_jdk_runtime_and_io(
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(.Ref { id: h.alloc_string(move s) }))
         }
-        if (name == "newStringNoRepl" || name == "newStringUTF8NoRepl") && args.len() >= 2u64 {
+        if name == "uncheckedNewStringWithLatin1Bytes" && args.len() >= 2u64 {
+            let bs = std.bytes.Bytes.new()
+            if args[1u64] is .Ref { id } && id > 0u32 {
+                if h.kinds.view_of()[id.to_u64() - 1u64] is .ByteArray { idx } {
+                    for b in h.byte_arrays.view_of()[idx.to_u64()].view_of() {
+                        if b < 128u8 {
+                            bs.push_byte(b)
+                        } else {
+                            bs.push_byte(192u8 | (b >> 6u8))
+                            bs.push_byte(128u8 | (b & 63u8))
+                        }
+                    }
+                }
+            }
+            let s = bs.to_str() catch { std.Malformed { .. } => "?" }
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(.Ref { id: h.alloc_string(move s) }))
+        }
+        if (name == "newStringNoRepl" || name == "newStringUTF8NoRepl" || name == "uncheckedNewStringNoRepl") && args.len() >= 2u64 {
             let bs = std.bytes.Bytes.new()
             if args[1u64] is .Ref { id } && id > 0u32 {
                 if h.kinds.view_of()[id.to_u64() - 1u64] is .ByteArray { idx } {
