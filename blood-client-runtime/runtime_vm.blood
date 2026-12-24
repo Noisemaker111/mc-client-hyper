@@ -972,6 +972,38 @@ priv fn ClientVm.jval_equals_virtual(mut vm: ClientVm, a: JvmVal, b: JvmVal, cal
     false
 }
 
+/// @derived mmt diff-trace value encoding (modding-accelerator bench/oracle/difftrace/MmtTrace.java `describe`)
+priv fn mmt_trace_value(h: JvmHeap, v: JvmVal) -> str {
+    match v {
+        .Int { v: x } => "I$x"
+        .Long { v: x } => "J$x"
+        .Float { bits } => "F$bits"
+        .Double { bits } => "D$bits"
+        .Ref { id } => {
+            if id == 0u32 {
+                return "n"
+            }
+            match h.kinds.view_of()[id.to_u64() - 1u64] {
+                .StringObj { idx } => {
+                    let s = h.strings.view_of()[idx.to_u64()].replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+                    "s$s"
+                }
+                .Instance { idx } => {
+                    let c = h.instances.view_of()[idx.to_u64()].class_name.clone()
+                    "o$c"
+                }
+                .BoxedInt { value } => "bI$value"
+                .BoxedLong { value } => "bJ$value"
+                .BoxedBool { value } => {
+                    let n = if value { 1i32 } else { 0i32 }
+                    "bZ$n"
+                }
+                _ => "o"
+            }
+        }
+    }
+}
+
 /// @derived JVMS §6.5 method call dispatcher (boundary shims -> lambda closures -> real bytecode)
 priv fn ClientVm.invoke_member(
     mut vm: ClientVm,
@@ -983,6 +1015,15 @@ priv fn ClientVm.invoke_member(
     args: [JvmVal],
     caller: str,
 ) -> Option<JvmVal> needs { GlWglHost } fails { VmError } {
+    // `mmt dev oracle diff-trace`: instrumented classes report what they observe; one stderr line each.
+    if owner == "java/lang/MmtTrace" {
+        let value = if args.len() > 1u64 { mmt_trace_value(vm.heap, args[0u64]) } else { "" }
+        let site = mmt_trace_value(vm.heap, args[args.len() - 1u64])
+        let kind = if name == "e" || name == "x" || name == "v" || name == "c" { name.clone() } else { "r" }
+        let line = "mmt $kind $site $value"
+        GlWglHost.trace_line(std.bytes.of_str(line).view_of())
+        return .None
+    }
     // 0. VM-level callbacks that re-enter bytecode (AccessController.doPrivileged, Class.getEnumConstants, Class.forName).
     if owner == "java/security/AccessController" && name == "doPrivileged" && !args.is_empty() {
         vm.boundary.trace.record_handled("$owner.$name$desc")

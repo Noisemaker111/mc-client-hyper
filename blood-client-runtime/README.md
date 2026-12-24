@@ -79,6 +79,8 @@ blood lint jar_zip.blood classfile.blood discovery.blood census.blood native_bou
 BLOOD_RT_SCRUB=1 blood test --release
 blood build client_runtime.main -o build/blood-client-runtime
 
+# First call where this runtime differs from HotSpot (run from the modding-accelerator checkout):
+#   mmt diff-trace [--call Class.method --jar x.jar]   (calls to java/lang/MmtTrace are its observations, on stderr)
 ./build/blood-client-runtime verify-boundary
 ./build/blood-client-runtime verify-gl --width 1920 --height 1080 --dump-png out.png
 ./build/blood-client-runtime census --client-dir /path/to/mc-version-dir [--pack /path/to/modpack]

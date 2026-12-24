@@ -11,6 +11,13 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+
+/* One observation line of `mmt dev oracle diff-trace`, on stderr. */
+void gl_host_trace_line(const uint8_t *line, size_t len) {
+    fwrite(line, 1, len, stderr);
+    fputc('\n', stderr);
+}
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
