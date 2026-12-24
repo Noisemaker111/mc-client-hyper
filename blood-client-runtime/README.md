@@ -33,7 +33,7 @@ To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commi
 
 ## Not done
 
-- Minecraft does not reach a window: the last measured run stopped inside DataFixerUpper (3,750 classes, 496 s, 3.9 GB) on `AtomicReference.setPlain`, fixed in the locked VM and not yet re-measured.
+- Minecraft does not reach a window: the last measured run stopped inside DataFixerUpper (3,759 classes, 576 s, 3.9 GB) at `NoCode(PointFreeRule.rewrite)`, a method-dispatch bug in the VM.
 - `26.3` and modpacks have not been run on the shared VM.
 - Mods are on the class path but not woven (no loader boot).
 - `NewGlobalRef` does not pin its object; the VM must honour that before it collects garbage.
