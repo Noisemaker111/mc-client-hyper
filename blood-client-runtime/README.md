@@ -26,12 +26,17 @@ Everything else (classfiles, the interpreter, the JDK, jars, files) is `blood-jv
 ```sh
 cd blood-client-runtime
 blood test
-blood build client_runtime.main -o build/blood-client-runtime
+blood build client_runtime.main -o build/blood-client-runtime   # quick build for edits
+./build.sh <client dir> [--jdk <java home>]                     # the build to run: LTO and a boot profile
 ./build/blood-client-runtime verify-boundary
 ./build/blood-client-runtime probe --client-dir <dir with client.jar and libraries/> [--pack <modpack dir>] [--jdk <java home>] [--trace-exceptions] [--profile-ops]
 ```
 
 To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commit `package.lock`.
+
+## Speed
+
+The client is a bytecode interpreter, so startup is slow. Measured 2026-12-24 on Windows (1.21.1, first 1,000,000,000 bytecodes of the boot): 42 s with a plain build of the VM at mc-hyper `7cdeda210`, 26 s with `build.sh` and `ff7c56cb3`. Use `build.sh` for anything timed. It takes about 2.5 minutes (two full compiles and a short boot). A whole boot still takes several minutes; getting under 90 s needs compiled hot methods, which the client does not have.
 
 ## Windows
 

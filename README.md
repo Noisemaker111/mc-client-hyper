@@ -68,7 +68,7 @@ git clone --filter=blob:none https://github.com/Noisemaker111/mc-client-hyper
 cd mc-client-hyper/blood-client-runtime
 
 blood check
-blood build client_runtime.main -o build/blood-client-runtime
+./build.sh <version folder>                          # optimized build -> build/blood-client-runtime
 ./build/blood-client-runtime verify-boundary        # no game files needed
 
 probe/gl-window.sh build/blood-client-runtime <version folder> <java home>   # real window, checked against Java
