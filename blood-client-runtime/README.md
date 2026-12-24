@@ -34,6 +34,6 @@ To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commi
 
 ## Not done
 
-- Minecraft does not reach a window: the last measured run (4,029 classes, 829 s, peak 1.8 GB) stopped at `Thread.sleep0`; the VM runs threads to completion and needs suspendable threads.
+- Minecraft does not reach a window: the last measured run (4,029 classes, 402 s, peak 0.89 GB) stopped on the VM's host `UUID` stand-in.
 - `26.3` and modpacks have not been run on the shared VM.
 - Mods are on the class path but not woven (no loader boot).

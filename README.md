@@ -31,7 +31,7 @@ Measured on 2026-12-24 with real Mojang files.
 
 | Input | How far it gets |
 |---|---|
-| Vanilla 1.21.1 | Loads 4,029 classes and runs 5.2 billion bytecode instructions (829 s, peak 1.8 GB, on a loaded host), past DataFixerUpper, stopping where a second thread calls `Thread.sleep`: the VM cannot suspend a thread yet |
+| Vanilla 1.21.1 | Loads 4,029 classes (402 s, peak 0.89 GB, on a shared host), past DataFixerUpper and the sleeper thread, stopping on a `UUID` stand-in inside the VM |
 
 - Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; whatever it reached now has to be reached by `blood-jvm`, which the server shares.
 - GLFW, OpenGL, OpenAL and STB calls go to the real libraries through the generated table. Minecraft itself has not called them yet.
