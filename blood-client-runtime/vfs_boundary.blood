@@ -430,6 +430,19 @@ priv fn ClientVm.path_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal
     .None
 }
 
+/// @derived java/net/URL.openStream and sun/net/www/protocol/jar/JarURLConnection.getInputStream over the same
+/// archive index; the JDK's own jar handler would open the file through `java/util/zip` natives.
+priv fn ClientVm.url_stream(mut vm: ClientVm, url: JvmVal, caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let text = vm.invoke_member(false, false, "java/net/URL", "toString", "()Ljava/lang/String;", [url], caller)? ?? jval_null()
+    let .Some(path) = vpath_from_uri(heap_val_to_str(vm.heap, text)) else { return .None }
+    if vpath_archive(path).is_empty() { return .None }
+    let .Some(data) = vm.vfs_read_entry(path)? else {
+        return .Some(.Some(vm.throw_io("java/io/FileNotFoundException", vpath_inner(path), caller)?))
+    }
+    vm.boundary.trace.record_handled("java/net/URL.openStream")
+    ref_result(vm.heap.alloc_byte_stream(move data))
+}
+
 /// @derived java/nio/file/{Path,Paths,FileSystem,FileSystems} and class-loader resources
 pub fn ClientVm.try_dispatch_vfs(
     mut vm: ClientVm,
@@ -442,6 +455,14 @@ pub fn ClientVm.try_dispatch_vfs(
 ) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
     if owner == "java/lang/Class" || owner == "java/lang/ClassLoader" {
         return vm.resource_call(is_static, owner, name, args, caller)?
+    }
+    if owner == "java/net/URL" && name == "openStream" && args.len() == 1u64 { return vm.url_stream(args[0u64], caller)? }
+    if name == "getInputStream" && args.len() == 1u64
+        && (owner == "java/net/URLConnection" || owner == "java/net/JarURLConnection")
+        && args[0u64] is .Ref { id: conn } && conn > 0u32 && vm.ref_instanceof(conn, "java/net/JarURLConnection")
+    {
+        let url = vm.invoke_member(false, false, "java/net/URLConnection", "getURL", "()Ljava/net/URL;", [args[0u64]], caller)? ?? jval_null()
+        return vm.url_stream(url, caller)?
     }
     if owner == "java/io/File" && name == "toPath" && !args.is_empty() { return .Some(.Some(args[0u64])) }
     if owner == "java/nio/file/FileSystems" && name == "getDefault" { return ref_result(vm.default_fs_obj()) }

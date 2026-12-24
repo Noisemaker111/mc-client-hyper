@@ -333,6 +333,9 @@ pub struct JvmHeap {
     pub sys_props: Map<str, str>
     /// The host environment `java/lang/System.getenv` answers from, taken once at launch.
     pub env: Map<str, str>
+    /// Threads the program started. Nothing schedules them yet, so their `run` has not executed; anything
+    /// that waits on one stops at `park_deadlock`.
+    pub unrun_threads: u64
     pub stdout_lines: Vec<str>
     pub log_lines: Vec<str>
 }
@@ -407,6 +410,7 @@ pub fn JvmHeap.new() -> JvmHeap {
         var_handles: [],
         sys_props: move props,
         env: Map.new(),
+        unrun_threads: 0u64,
         stdout_lines: [],
         log_lines: [],
     }
@@ -4413,8 +4417,15 @@ priv fn try_dispatch_jdk_runtime_and_io(
     }
 
     // ── java/lang/Thread, ThreadGroup, ThreadLocal, ClassLoader & Runtime ──
+    if owner == "jdk/internal/access/JavaLangAccess" && name == "start" {
+        // `Thread.start` inside a `ThreadContainer`, which `ThreadPoolExecutor` workers go through.
+        nb.trace.record_handled_m(owner, name, desc)
+        h.unrun_threads += 1u64
+        return .Some(.None)
+    }
     if owner == "java/lang/Thread" {
         nb.trace.record_handled_m(owner, name, desc)
+        if name == "start" { h.unrun_threads += 1u64 }
         if name == "<init>" || name == "setName" || name == "setUncaughtExceptionHandler"
             || name == "setDefaultUncaughtExceptionHandler"
             || name == "setDaemon" || name == "setPriority" || name == "start"
