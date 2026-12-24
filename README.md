@@ -13,7 +13,17 @@ Running real, unmodified Minecraft (`client.jar` and mod JARs) on a Java bytecod
 | [mc-hyper](https://github.com/Noisemaker111/mc-hyper) | The server, and `blood-jvm`, the Java runtime both use. Private for now, so that link does not open yet |
 | [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools) | Minecraft Modding Tools (MMT): a tool for mod authors and pack owners, and the shared version knowledge and Java comparison suite |
 
-Live progress and gaps are tracked in one file: **[blood-client-runtime/README.md](blood-client-runtime/README.md)**. `ROADMAP.md`, `PERF.md` and most of `docs/` come from the frozen Rust fork or prototype and do not describe this client.
+Full measurements and gaps are tracked in: **[blood-client-runtime/README.md](blood-client-runtime/README.md)**. `ROADMAP.md`, `PERF.md` and most of `docs/` come from the frozen Rust fork or prototype and do not describe this client.
+
+## Where the client is now
+
+Measured 2026-12-24, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL).
+
+| Check | 1.21.1 | 26.3 |
+|---|---|---|
+| The game's own LWJGL opens a window, draws, reads the pixel back | **Works**, same line as real Java (GLFW) | Needs two VM fixes not landed yet (SDL) |
+| `net.minecraft.client.main.Main` | 4,198 classes, 5.2 G bytecode ops, 907 s: reached `RenderSystem`, then wrote a crash report (LWJGL's library not found, since fixed) | 223 classes, 54 k ops, 2 s: stops in log4j on `HashMap.forEach` |
+| Minecraft's own window, a frame, input, sound | Not reached | Not reached |
 
 ## The goal
 
@@ -37,21 +47,13 @@ No Minecraft logic, UI, items or world generation is rewritten by hand. If the g
 
 ## What works, what doesn't
 
-Measured on 2026-12-24 with real Mojang files.
+- LWJGL's Java runs as bytecode and its natives go to the real libraries. `blood-client-runtime/probe/gl-window.sh` proves it against real Java.
+- Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; `blood-jvm`, which the server shares, has to get there.
+- Boot is slow: about 15 minutes to reach graphics setup on 1.21.1, on a shared host.
 
-| Input | How far it gets |
-|---|---|
-| Vanilla 1.21.1 | Loads 4,029 classes (402 s, peak 0.89 GB, on a shared host), past DataFixerUpper and the sleeper thread, stopping on a `UUID` stand-in inside the VM |
+**Not built yet:** main menu, Minecraft's own window, input, sound, gameplay, mods running in-game, and any speed comparison against Java.
 
-- Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; whatever it reached now has to be reached by `blood-jvm`, which the server shares.
-- GLFW, OpenGL, OpenAL and STB calls go to the real libraries through the generated table. Minecraft itself has not called them yet.
-- Vanilla 26.3 and All The Mods 10 have not been re-run on the shared VM.
-
-**For a player:** nothing works yet. **Headless only:** install discovery, class loading through startup, and the native library boundary.
-
-**Not built yet:** main menu, a game window, input, sound, gameplay, mods running in-game, and any speed comparison against Java. Minecraft does not reach the window yet.
-
-Full measurement detail is in [`blood-client-runtime/README.md`](blood-client-runtime/README.md).
+Full detail is in [`blood-client-runtime/README.md`](blood-client-runtime/README.md).
 
 ## Quickstart
 
@@ -65,6 +67,8 @@ cd mc-client-hyper/blood-client-runtime
 blood check
 blood build client_runtime.main -o build/blood-client-runtime
 ./build/blood-client-runtime verify-boundary        # no game files needed
+
+probe/gl-window.sh build/blood-client-runtime <version folder> <java home>   # real window, checked against Java
 
 ./build/blood-client-runtime probe  --client-dir <version folder> --jdk <java home>
 ```

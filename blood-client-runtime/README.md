@@ -4,7 +4,8 @@ Runs unmodified Minecraft `client.jar` and mod JARs on [`blood-jvm`](https://git
 
 ## What lives here
 
-- `main.blood`: the CLI (`probe`, `verify-boundary`). Builds the class path from the install and calls `jvm.launch_pack`.
+- `main.blood`: the CLI (`probe`, `verify-boundary`). Builds the class path from the install (libraries, LWJGL's natives jars, mods), sets `java.class.path` to it and calls `jvm.launch_pack`.
+- `probe/`: `gl-window.sh` runs `GlWindow.java` (`SdlWindow.java` for SDL clients) on real Java and on this runtime with the client's own LWJGL, and compares the result lines.
 - `discovery.blood`: client install, library and mod discovery.
 - `jdk_home.blood`: picks the JDK from the client's own data (`java_version` in `client.jar`, else the main class's version).
 - `lwjgl_bridge.blood`: the `jvm.HostLibs` provider. Every `org/lwjgl` native and `System.loadLibrary` comes here; a native it cannot call stops the run.
@@ -34,6 +35,7 @@ To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commi
 
 ## Not done
 
-- Minecraft does not reach a window: the last measured run (4,029 classes, 402 s, peak 0.89 GB) stopped on the VM's host `UUID` stand-in.
-- `26.3` and modpacks have not been run on the shared VM.
+- Minecraft does not reach its own window. Last full 1.21.1 run: 4,198 classes, 5.2 G ops, 907 s, to `RenderSystem`.
+- `26.3` stops in log4j on `HashMap.forEach`; modpacks have not been run.
+- A real GPU and display have not been tried; windows are checked under Xvfb with software OpenGL.
 - Mods are on the class path but not woven (no loader boot).
