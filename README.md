@@ -31,7 +31,7 @@ Measured on 2026-12-24 with real Mojang files.
 
 | Input | How far it gets |
 |---|---|
-| Vanilla 1.21.1 | Loads 3,759 classes and runs 4.4 billion bytecode instructions (576 s, 3.9 GB, on a loaded host), stopping inside DataFixerUpper: `PointFreeRule.rewrite` dispatches to a method with no code |
+| Vanilla 1.21.1 | Loads 3,759 classes and runs 4.0 billion bytecode instructions (441 s, peak 0.96 GB with the collector, on a loaded host), stopping inside DataFixerUpper: `PointFreeRule.rewrite` dispatches to a method with no code |
 
 - Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; whatever it reached now has to be reached by `blood-jvm`, which the server shares.
 - GLFW, OpenGL, OpenAL and STB calls go to the real libraries through the generated table. Minecraft itself has not called them yet.

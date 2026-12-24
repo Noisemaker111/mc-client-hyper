@@ -34,6 +34,6 @@ To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commi
 
 ## Not done
 
-- Minecraft does not reach a window: the last measured run stopped inside DataFixerUpper (3,759 classes, 576 s, 3.9 GB) at `NoCode(PointFreeRule.rewrite)`, a method-dispatch bug in the VM.
+- Minecraft does not reach a window: the last measured run stopped inside DataFixerUpper (3,909 classes, 441 s, peak 0.96 GB) at `NoCode(PointFreeRule.rewrite)`, a method-dispatch bug in the VM.
 - `26.3` and modpacks have not been run on the shared VM.
 - Mods are on the class path but not woven (no loader boot).
