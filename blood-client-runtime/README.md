@@ -43,6 +43,7 @@ The client is a bytecode interpreter, so startup is slow: 4-12x slower than HotS
 | Plain `blood build`, VM at mc-hyper `7cdeda210` | 42.3 s |
 | Plain `blood build`, VM at `95724af48` | 29.9 s |
 | `build.sh`, VM at `95724af48` | 22.9 s |
+| `build.sh`, VM at `971efaed6` | 19.7-21.6 s |
 
 Use `build.sh` for anything timed; it takes about a minute. A whole boot has not been timed with these builds and is still expected to take several minutes, far from the 90 s goal.
 
