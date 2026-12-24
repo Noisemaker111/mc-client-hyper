@@ -16,11 +16,11 @@ Drop into an existing install or modpack (Vanilla, Fabric, NeoForge, Forge, Quil
           │
           │  read JARs, parse classes, find what to load
           ▼
- runtime_vm                                   Blood bytecode interpreter
-          │                                   classes, lambdas, exceptions
-          │  only the native edge is replaced
+ blood-jvm  (from ../mc-hyper)               the one Blood JVM, shared with the server
+          │                                   classes, lambdas, exceptions, the JDK
+          │  org/lwjgl natives come here
           ▼
- LWJGL · Unsafe · NIO  ──►  OpenGL 3.3, files, sockets
+ lwjgl_bridge  ──►  the real GLFW, OpenGL, OpenAL, STB
 ```
 
 No Minecraft logic, UI, items or world generation is rewritten by hand. If the game does something, its own bytecode does it.
@@ -31,15 +31,13 @@ Measured on 2026-12-24 with real Mojang files.
 
 | Input | How far it gets |
 |---|---|
-| Vanilla 1.21.1 | 10 billion bytecode instructions with no unhandled native calls and no exceptions, still inside startup (block registration) when it hit the instruction cap |
-| Vanilla 26.3 (Java 25) | 65.6 million instructions, then stops on a null reference during block setup |
-| All The Mods 10 (494 mods) | First 50 million instructions in 1.65 s with no unhandled native calls |
+| Vanilla 1.21.1 | Loads 3,750 classes and runs 4.4 billion bytecode instructions (496 s, 3.9 GB, on a loaded host), stopping inside DataFixerUpper on a missing `AtomicReference.setPlain`, which the locked VM now has (not yet re-measured) |
 
-- The short 1.21.1 probe runs about 30 million instructions per second in a release build. The long 10-billion run averaged about 20 million.
-- GLFW, OpenGL, OpenAL and STB calls go to the real libraries. A test program draws a shaded triangle with the same pixels as Java on Linux; it is not a Minecraft frame.
-- A scan of 1.21.1 `client.jar` found 96% of method references are plain Java. The native edge is 874 distinct methods.
+- Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; whatever it reached now has to be reached by `blood-jvm`, which the server shares.
+- GLFW, OpenGL, OpenAL and STB calls go to the real libraries through the generated table. Minecraft itself has not called them yet.
+- Vanilla 26.3 and All The Mods 10 have not been re-run on the shared VM.
 
-**Not built yet:** main menu, a game window, input, sound, gameplay, mods running in-game, and any speed comparison against Java. Minecraft itself does not reach the window yet; a small real LWJGL program already opens a hidden one and draws the same pixels as Java (Linux).
+**Not built yet:** main menu, a game window, input, sound, gameplay, mods running in-game, and any speed comparison against Java. Minecraft does not reach the window yet.
 
 Full measurement detail is in [`blood-client-runtime/README.md`](blood-client-runtime/README.md).
 
@@ -56,7 +54,6 @@ blood check
 blood build client_runtime.main -o build/blood-client-runtime
 ./build/blood-client-runtime verify-boundary        # no game files needed
 
-./build/blood-client-runtime census --client-dir <version folder> [--pack <modpack folder>]
 ./build/blood-client-runtime probe  --client-dir <version folder> --jdk <java home>
 ```
 
@@ -64,7 +61,7 @@ blood build client_runtime.main -o build/blood-client-runtime
 
 | Path | What it is | State |
 |---|---|---|
-| [`blood-client-runtime/`](blood-client-runtime/) | The bytecode runtime described above | **Active** |
+| [`blood-client-runtime/`](blood-client-runtime/) | Client install discovery and the LWJGL boundary, on the shared VM | **Active** |
 | [`blood-client/`](blood-client/) | An earlier hand-written voxel client in Blood | Frozen |
 | Everything else (`crates/`, `launcher/`, …) | The Rust code of the Horizon fork | Frozen |
 

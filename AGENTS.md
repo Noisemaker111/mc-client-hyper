@@ -4,7 +4,7 @@ Drop into any existing Minecraft install or modpack across versions and loaders,
 
 ## Shared architecture
 
-- `../mc-hyper` shares the JVM, JDK, Mixin, and AOT execution model for the server; keep shared bytecode semantics in step rather than diverging per repo.
+- The JVM is `../mc-hyper/blood-jvm`, a locked Git dependency shared with the server: fix VM and JDK behaviour there, never here. After it lands, run `blood pkg update jvm` and `blood pkg update mixin` in `blood-client-runtime/` and commit the lock. Only install discovery and the LWJGL/window/audio/input boundary live in this repo.
 - `../modding-accelerator` (MMT) is the single home for loader knowledge and Java-vs-Blood oracles. Run `mmt.cmd dev oracle blood-compat --all-known` and `mmt.cmd dev oracle check --blood` to batch whole subsystems instead of chasing missing methods one by one.
 
 ## Build, check, and land

@@ -17,28 +17,21 @@ pub struct JdkSearch {
 }
 
 /// @derived JVMS §4.1 major version (45 = Java 1) and Mojang `version.json` `java_version`
-pub fn required_java_major(cp: ClasspathIndex, main_class: str) -> Option<u64> {
-    for a in cp.archives.view_of() {
-        if a.category == "client.jar" {
-            let raw = a.archive.bytes("version.json", jar_zip_options()) catch { _ => continue }
-            let major = try {
-                std.json.Cursor.new(raw.view_of()).field("java_version")?.as_u64()?
-            } catch {
-                std.json.Bad { .. } => 0u64
-            }
-            if major > 0u64 {
-                return .Some(major)
-            }
+pub fn required_java_major(client_jar: str, main_class: str) -> Option<u64> needs { std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(client_jar)? } catch { std.sys.IoError { .. } => return .None }
+    let jar = try { jvm.JarArchive.open(raw.view_of(), jvm.jar_zip_options())? } catch { _ => return .None }
+    let version = jar.bytes("version.json", jvm.jar_zip_options()) catch { _ => [] }
+    if !version.is_empty() {
+        let major = try {
+            std.json.Cursor.new(version.view_of()).field("java_version")?.as_u64()?
+        } catch {
+            std.json.Bad { .. } => 0u64
         }
+        if major > 0u64 { return .Some(major) }
     }
-    let scratch = JarDecodeScratch.new()
-    let found = cp.read_class_bytes(main_class, mut scratch) catch { _ => .None }
-    let .Some((bytes, _cat)) = found else {
-        return .None
-    }
-    if bytes.len() < 8u64 {
-        return .None
-    }
+    let entry = "${main_class.replace(".", "/")}.class"
+    let bytes = jar.bytes(entry, jvm.jar_zip_options()) catch { _ => return .None }
+    if bytes.len() < 8u64 { return .None }
     let major = (bytes.view_of()[6u64].to_u64() << 8u64) | bytes.view_of()[7u64].to_u64()
     if major < 49u64 { .None } else { .Some(major - 44u64) }
 }
@@ -134,27 +127,4 @@ pub fn find_jdk(major: u64, explicit: str) -> JdkSearch needs { std.sys.Env, std
         }
     }
     JdkSearch { found: .None, rejected: move rejected }
-}
-
-/// @derived java/lang/System standard properties that describe the running JDK
-pub fn apply_jdk_properties(mut heap: JvmHeap, jdk: JdkHome) {
-    heap.sys_props.insert("java.home", jdk.home.clone())
-    heap.sys_props.insert("java.version", jdk.version.clone())
-    heap.sys_props.insert("java.runtime.version", jdk.runtime_version.clone())
-    heap.sys_props.insert("java.vm.version", jdk.runtime_version.clone())
-    heap.sys_props.insert("java.specification.version", "${jdk.major}")
-    heap.sys_props.insert("java.class.version", "${jdk.major + 44u64}.0")
-}
-
-/// @derived OpenJDK jimage module set indexed into the lazy classpath
-pub fn index_jdk(mut cp: ClasspathIndex, jdk: JdkHome) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, ImageError } {
-    let image_path = std.path.join(jdk.home, "lib/modules")
-    let raw = std.sys.Fs.read(image_path)?
-    let modules = read_jdk_image(raw.view_of())?
-    let added = 0u64
-    while !modules.is_empty() {
-        let m = modules.pop() catch { NotFound => break }
-        added += cp.add_archive("$image_path/${m.name}", "jmods", true, move m.archive)
-    }
-    added
 }

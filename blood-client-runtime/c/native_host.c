@@ -38,6 +38,17 @@ static void *at(uint64_t address) {
     return (void *)(uintptr_t)address;
 }
 
+/* A JDK ships lib<name>.so for its own natives, which the VM implements itself. */
+int32_t nh_file_exists(const uint8_t *path, size_t len) {
+    char buf[4096];
+    if (len >= sizeof buf) return 0;
+    memcpy(buf, path, len);
+    buf[len] = 0;
+    FILE *f = fopen(buf, "rb");
+    if (f) fclose(f);
+    return f != 0;
+}
+
 uint64_t nh_alloc(uint64_t size) { return (uint64_t)(uintptr_t)calloc(1, size ? size : 1); }
 uint64_t nh_realloc(uint64_t address, uint64_t size) {
     return (uint64_t)(uintptr_t)realloc((void *)(uintptr_t)address, size ? size : 1);
@@ -108,6 +119,10 @@ static Fn *lwjgl_env = lwjgl_table;
 static void function_missing(void) { die("called a function the current context does not provide", 0); }
 
 uint64_t nh_init_env(void) {
+    /* Once: ThreadLocalUtil later rewrites lwjgl_env's table pointer. */
+    static int ready;
+    if (ready) return (uint64_t)(uintptr_t)&lwjgl_env;
+    ready = 1;
     array_table[171] = (Fn)array_length;
     for (int i = 183; i <= 190; i++) array_table[i] = (Fn)array_elements;
     for (int i = 191; i <= 198; i++) array_table[i] = (Fn)release_elements;
