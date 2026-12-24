@@ -43,7 +43,9 @@ Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.l
 
 - 1.21.1 and 26.3 draw the first-run menu about 15-17 minutes after launch (Xvfb, software rendering). 1.21.1's frame matches real Java 21 pixel for pixel outside the Narrator button. Nothing past that menu has been tried, and modpacks have not been run.
 - The Narrator reads "Not Available": it loads through JNA, which has no natives wired.
-- 26.3 logs "Failed to create backend OpenGL" and renders with Vulkan; why is not yet known.
-- Console output is dropped (`System.out` is a stand-in), JNA has no natives wired, and Mojang's HTTPS services end the TLS handshake.
+- 26.3 logs "Failed to create backend OpenGL" and renders with Vulkan. Real Java 25 on the same virtual display does exactly the same, so it is the display, not the VM.
+- JNA has no natives wired.
+- Mojang's HTTPS services fail on 1.21.1 (JDK 21): the VM connects, then spends about 12 s on its first `secp256r1` key pair (later ones take 0.1 s), and the server has closed the connection before the ClientHello arrives. It is interpreter speed, not a TLS bug.
+- The menu timings and frames were measured on the VM before the current lock; the current one has passed the window check, not a full boot.
 - No frame has been presented to a real display; on Linux, windows are checked under Xvfb with software OpenGL.
 - Mods are on the class path but not woven (no loader boot).

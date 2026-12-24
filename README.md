@@ -50,7 +50,9 @@ No Minecraft logic, UI, items or world generation is rewritten by hand. If the g
 - LWJGL's Java runs as bytecode and its natives go to the real libraries. `blood-client-runtime/probe/gl-window.sh` proves it against real Java.
 - Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; `blood-jvm`, which the server shares, has to get there.
 - Boot is far too slow to use: about a quarter of an hour to the first menu on a shared host; real Java takes about a minute there.
-- The game's console output is dropped (its `logs/latest.log` is written), OSHI/JNA system probes fail, sound cannot open on the test host, and Mojang's online services refuse the VM's TLS connection.
+- Online services fail on 1.21.1 because of speed: the first encryption key takes about 12 seconds, and the server hangs up before the VM sends its greeting.
+- OSHI/JNA system probes fail and sound cannot open on the test host.
+- The menu results above were measured on an earlier VM than the one now locked; a full boot takes longer than the two-minute command limit and has not been re-run.
 
 **Not built or not tried yet:** input, the title screen, sound, gameplay, mods running in-game, and any speed comparison against Java.
 
