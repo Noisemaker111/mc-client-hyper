@@ -555,3 +555,37 @@ pub fn ClasspathIndex.read_resource_bytes(
     let _n = arch.archive.bytes_at_into(loc.entry_idx.to_u64(), jar_zip_options(), mut scratch, mut out)?
     .Some(move out)
 }
+
+/// @derived java/util/ServiceLoader provider lookup: `META-INF/services` in jars, `module-info` `provides` in jmods
+pub fn ClasspathIndex.service_providers(cp: ClasspathIndex, service: str, system_only: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let res = "META-INF/services/${service.replace("/", ".")}"
+    for a in cp.archives.view_of() {
+        if a.is_jmod {
+            let raw = a.archive.bytes("classes/module-info.class", jar_zip_options()) catch { zip.Error.Missing => continue, _ => continue }
+            let cf = parse_class(raw.view_of()) catch { _ => continue }
+            for p in cf.provides.view_of() {
+                if p.service == service {
+                    for name in p.providers.view_of() {
+                        if !out.contains(name) { out.push(name.clone()) }
+                    }
+                }
+            }
+        } else if !system_only {
+            let raw = a.archive.bytes(res, jar_zip_options()) catch { _ => continue }
+            let text = std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => continue }
+            for line in text.lines().view_of() {
+                let code = if line.contains("#") {
+                    let cut = line.find("#") catch { NotFound => line.len() }
+                    line[0u64..cut].trim()
+                } else {
+                    line.trim()
+                }
+                if code.is_empty() { continue }
+                let name = code.replace(".", "/")
+                if !out.contains(name) { out.push(move name) }
+            }
+        }
+    }
+    out
+}

@@ -311,6 +311,18 @@ test "Slice 5: HashMap O(1) buckets, Unsafe String/copyMemory, ListIterator, and
     assert(nb.mem.get_u8(dst) == 83u8 && nb.mem.get_u8(dst + 3u64) == 51u8)
     let _fr = nb.mem.free(dst)
 
+    // long[].clone() is a copy (BitSet.clone depends on it), and Unsafe reads real array bytes
+    let longs = h.alloc_long_array(1u64)
+    let _set = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putLong", "(Ljava/lang/Object;JJ)V", [u_ref, .Ref { id: longs }, jval_long(16i64), jval_long(7i64)])
+    let copy = match try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "[J", "clone", "()Ljava/lang/Object;", [.Ref { id: longs }]) {
+        .Some(.Some(.Ref { id })) => id
+        _ => 0u32
+    }
+    assert(copy != 0u32 && copy != longs)
+    let _clr = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putByte", "(Ljava/lang/Object;JB)V", [u_ref, .Ref { id: copy }, jval_long(16i64), jval_int(0i32)])
+    assert(prim_array_read(h, longs, 16u64, 8u64) == 7u64)
+    assert(prim_array_read(h, copy, 16u64, 8u64) == 0u64)
+
     // List.listIterator() + ListIterator bidirectional navigation
     let lid = h.alloc_array_list()
     let _a1 = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/List", "add", "(Ljava/lang/Object;)Z", [.Ref { id: lid }, jval_int(11i32)])
@@ -328,4 +340,15 @@ test "Slice 5: HashMap O(1) buckets, Unsafe String/copyMemory, ListIterator, and
     let lroot = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_LOCALE_ROOT) }
     let leq = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Locale", "equals", "(Ljava/lang/Object;)Z", [lroot, lroot])
     assert(match leq { .Some(.Some(.Int { v })) => v == 1i32, _ => false })
+}
+
+test "generic signatures name supertypes, nested arguments and inner classes" {
+    let sup = parse_class_supertypes("<T:Ljava/lang/Object;>Lpkg/Outer<TT;>.Inner<Ljava/util/List<[I>;>;Lpkg/Face;")
+    assert(sup.len() == 2u64)
+    assert(sup.view_of()[0u64].name == "pkg/Outer$$Inner")
+    assert(sup.view_of()[0u64].args.len() == 1u64)
+    assert(sup.view_of()[0u64].args.view_of()[0u64] == "Ljava/util/List<[I>;")
+    assert(sup.view_of()[1u64].name == "pkg/Face")
+    assert(sup.view_of()[1u64].args.len() == 0u64)
+    assert(parse_class_supertypes("").len() == 0u64)
 }

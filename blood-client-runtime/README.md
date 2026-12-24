@@ -4,18 +4,45 @@ Executes **unmodified Minecraft Java Edition `client.jar`** (`net.minecraft.clie
 
 ## Modules
 
+- `nio_boundary.blood` — `java.nio.file`, `java.io.File`, byte channels and buffer views over the host filesystem.
 - `jar_zip.blood` — Tolerant pure-Blood ZIP/JAR/JMOD (`JM\x01\x00`) archive reader + lazy `ClasspathIndex` (on-demand `.class` and resource extraction across `mods/*.jar` → `client.jar` → `libraries/**/*.jar` → `jmods/*.jmod`).
 - `classfile.blood` — Complete JVMS §4 classfile parser (Java 1.1–25 / major 69, all 17 constant pool tags, MUTF-8, `Code` + `exception_table`, `BootstrapMethods`, annotations).
 - `discovery.blood` — Version-agnostic client install, library, modpack (`--pack`), and OpenJDK JMOD discovery (reads `META-INF/MANIFEST.MF` `Main-Class`; zero hardcoded MC version constants).
 - `census.blood` — Static external-boundary census scanning every `.class` constant pool across `client.jar`, client libraries, and modpack JARs to separate pure Java bytecode from the exact thin native boundary surface.
 - `native_boundary.blood` — First real thin native bottom boundary derived straight from LWJGL3 JNI & `Unsafe` specs: byte-addressable off-heap `NativeMemHeap` (`MemoryUtil`, `MemoryStack`, `sun.misc.Unsafe`), `GlfwState` (`org/lwjgl/glfw/GLFW`), `GlState` (`org/lwjgl/opengl/GL*`), `OpenAlState` (`org/lwjgl/openal/ALC10`/`AL10`), and live `BoundaryTrace`.
 - `jdk_boundary.blood` & `jdk_boundary_ext.blood` — Managed JVM heap, descriptor parser, and modular thin JDK/LWJGL3/Unsafe/Security(`MessageDigest` MD5/SHA-1/SHA-256/SHA-512)/NIO(`Files`/`FileSystemProvider`/`FileStore`)/SLF4J boundary dispatch (zero Minecraft game stubs).
-- `gl_backend.blood` & `c/gl_wgl_shim.c` — Real thin Win32/WGL/OpenGL 3.3 Core native backend (`extern service GlWglHost`, 47 C FFI symbols mapping 1:1 to `GLFW`/`GL*` calls with hidden offscreen RGBA8+Depth24 FBO readback and clean POSIX headless stubs) plus pure-Blood RFC 2083 PNG encoder.
+- `gl_backend.blood` & `c/gl_host.c` — Real thin OpenGL 3.3 Core native backend (Win32/WGL and Linux/EGL) (`extern service GlWglHost`, 47 C FFI symbols mapping 1:1 to `GLFW`/`GL*` calls with hidden offscreen RGBA8+Depth24 FBO readback) plus pure-Blood RFC 2083 PNG encoder.
 - `runtime_vm.blood` — Lazy-loading JVMS §5–§6 bytecode execution engine with symbolic owner+descriptor field layout (ProGuard field-shadowing safe), superinterface static field resolution, Java 8+ interface `default` method resolution, automatic `<clinit>` chains, `invokedynamic` (`LambdaMetafactory` + `REF_newInvokeSpecial` + `ObjectMethods` + `StringConcatFactory`), `VarHandle` (`static`/`instance`/`array`), `multianewarray`, and cross-frame `try/catch` exception unwinding.
 - `main.blood` — CLI (`census`, `probe [--gpu]`, `verify-boundary`, `verify-gl [--dump-png <PATH>]`).
 - `runtime_tests.blood` — Deterministic unit tests (`BLOOD_RT_SCRUB=1 blood test --release`).
 
-## Verified Slice 8 Measurements (Real Unmodified Assets + Live RTX 3070 GPU)
+## Verified Slice 9 (Linux, no GPU: Mesa llvmpipe)
+
+**Not yet:** `new Minecraft(gameConfig)` has not been reached and no Minecraft frame has been drawn. The title screen does not render.
+
+What is new:
+- **Real OpenGL on Linux.** `c/gl_host.c` opens an EGL surfaceless 3.3 Core context (WGL on Windows, unchanged). The POSIX stubs are gone. `verify-gl` draws the same pixels as the Windows/RTX 3070 run: `bg_rgb=(20,36,61)`, `center_rgb=(146,182,110)`.
+- **Real files.** `nio_boundary.blood` backs `Files`, `java.io.File`, `FileSystemProvider.newByteChannel` and `SeekableByteChannel` with the host filesystem, relative to the working directory. A missing file throws the JDK's `NoSuchFileException`. No child processes are started (`Runtime.exec` throws `IOException`).
+- **Real `ServiceLoader`** (`META-INF/services` plus `module-info` `provides`), which fixes the empty CLDR providers `mmt diff-trace` caught, and **real generic supertypes** (Guava `TypeToken`, DataFixerUpper).
+- **The runtime reports itself as Linux**, so LWJGL and oshi take their Linux paths. Off-heap allocation (`LibCStdlib`, jemalloc) and `ByteBuffer` views are real.
+- **Primitive arrays behave like Java's.** `Unsafe` get, put, CAS and `copyMemory` read and write the real array bytes, `arrayIndexScale` is the element size, and `long[]`/`float[]`/`double[]`/`short[]` `.clone()` copy. Before this, LWJGL dropped the last character of native strings, and `BitSet.clone()` shared its words, so every `VoxelShape.toAabbs()` after the first came back empty. The latter is the exception that sent `26.3` into its crash report.
+- **Indirect native calls are named** by the symbol behind the address. An unimplemented one now stops the run instead of returning zero.
+- **The probe logs** the first and latest 32 exceptions, every exception caught in the entry class (`MAIN_CLASS_CAUGHT`), and the program's standard output.
+
+| `probe --gpu`, `temurin-17` jmods | Slice 8 | Slice 9 |
+|---|---:|---:|
+| `1.21.1` bytecode ops | `2,354,682,595` | `2,738,926,233` |
+| `1.21.1` classes / `<clinit>`s | `3,758` / `1,674` | `3,757` / `1,683` |
+
+The op counts are not like for like: the runtime now takes Linux paths where Slice 8 took Windows ones. What moved is where it stops.
+
+Next gaps:
+1. `1.21.1`: past `RenderSystem.<clinit>`, stops at `Class.getResource` (called from `asv.c()`).
+2. `26.3`: before the `clone` fix it ran `3,823,832,126` ops, `2,215` classes, `655` `<clinit>`s (Slice 8: `147,443,243` / `2,209` / `642`), threw `IndexOutOfBoundsException` in `BasePressurePlateBlock.<clinit>`, and stopped in the crash report. The full run after the fix is not measured yet.
+3. `1.21.1` targets Java 21 but is measured on the Java 17 modules; on Java 21 it stops at `Unsafe.staticFieldBase0`. `26.3` targets Java 25, which ships no `.jmod` files; packaged Java 25 modules stop at `MethodHandles.Lookup.lookupClass`.
+4. The probe takes minutes per run (about 3.5 min for `1.21.1` on an idle 8-core server).
+
+## Slice 8 measurements (Windows) (Real Unmodified Assets + Live RTX 3070 GPU)
 
 ### 1. Live `net.minecraft.client.main.Main.main(String[])` Bytecode Probe Progression (Zero MC Stubs)
 
@@ -72,7 +99,7 @@ Verified offscreen 1920x1080 hardware render driven through `try_dispatch_live_l
 ```sh
 cd blood-client-runtime
 blood check --all-errors
-blood lint jar_zip.blood classfile.blood discovery.blood census.blood native_boundary.blood gl_backend.blood jdk_boundary.blood jdk_boundary_ext.blood runtime_vm.blood main.blood runtime_tests.blood
+blood lint jar_zip.blood classfile.blood discovery.blood census.blood native_boundary.blood nio_boundary.blood gl_backend.blood jdk_boundary.blood jdk_boundary_ext.blood runtime_vm.blood main.blood runtime_tests.blood
 BLOOD_RT_SCRUB=1 blood test --release
 blood build client_runtime.main -o build/blood-client-runtime
 

@@ -196,6 +196,9 @@ pub const OPAQUE_LOOKUP: u32 = 17u32
 pub const OPAQUE_JAVA_LANG_ACCESS: u32 = 18u32
 pub const OPAQUE_FILE_SYSTEM: u32 = 19u32
 pub const OPAQUE_FS_PROVIDER: u32 = 20u32
+pub const OPAQUE_SERVICE_LOADER: u32 = 900u32
+pub const OPAQUE_FILE_CHANNEL: u32 = 901u32
+pub const OPAQUE_FILE_ATTRS: u32 = 902u32
 pub const OPAQUE_JAR_FS_PROVIDER: u32 = 21u32
 pub const OPAQUE_FILE_STORE: u32 = 22u32
 pub const OPAQUE_RUNTIME_MXBEAN: u32 = 23u32
@@ -247,6 +250,9 @@ pub struct ByteBufferData {
     pub lim: i32
     pub cap: i32
     pub little_endian: bool
+    pub backing: u32
+    pub offset: u64
+    pub att: u32
 }
 
 pub struct StreamBytesData {
@@ -359,9 +365,9 @@ pub struct JvmHeap {
 /// @derived JVMS §2.5.3 runtime heap initializer with baseline system properties
 pub fn JvmHeap.new() -> JvmHeap {
     let props: Map<str, str> = Map.new()
-    props.insert("os.name", "Windows 11")
+    props.insert("os.name", "Linux")
     props.insert("os.arch", "amd64")
-    props.insert("os.version", "10.0")
+    props.insert("os.version", "6.8.0")
     props.insert("java.version", "21.0.5")
     props.insert("java.runtime.version", "21.0.5+11")
     props.insert("java.vm.version", "21.0.5+11")
@@ -784,6 +790,9 @@ pub fn JvmHeap.alloc_byte_buffer(mut h: JvmHeap, native_addr: u64, cap: i32, lit
         lim: cap,
         cap,
         little_endian,
+        backing: 0u32,
+        offset: 0u64,
+        att: 0u32,
     })
     h.kinds.push(.ByteBufferObj { idx })
     h.kinds.len().to_u32()
@@ -1054,6 +1063,185 @@ pub fn java_string_hash(s: str) -> i32 {
     h
 }
 
+/// @derived JNI `jlong` argument (an address or size)
+priv fn long_arg(args: [JvmVal], i: u64) -> u64 {
+    if i >= args.len() { return 0u64 }
+    match args[i] {
+        .Long { v } => v.to_u64()
+        _ => 0u64
+    }
+}
+
+/// @derived sun/misc/Unsafe primitive-array addressing: byte offset minus the 16-byte base, little-endian
+pub fn prim_array_width(h: JvmHeap, id: u32) -> u64 {
+    if id == 0u32 { return 0u64 }
+    match h.kinds.view_of()[id.to_u64() - 1u64] {
+        .ByteArray { .. } => 1u64
+        .CharArray { .. } => 2u64
+        .ShortArray { .. } => 2u64
+        .IntArray { .. } => 4u64
+        .FloatArray { .. } => 4u64
+        .LongArray { .. } => 8u64
+        .DoubleArray { .. } => 8u64
+        _ => 0u64
+    }
+}
+
+/// @derived java array element bits, zero-extended
+fn elem_bits(h: JvmHeap, id: u32, i: u64) -> u64 {
+    match h.kinds.view_of()[id.to_u64() - 1u64] {
+        .ByteArray { idx } => h.byte_arrays.view_of()[idx.to_u64()].view_of()[i].to_u64()
+        .CharArray { idx } => h.char_arrays.view_of()[idx.to_u64()].view_of()[i].to_u64()
+        .ShortArray { idx } => h.short_arrays.view_of()[idx.to_u64()].view_of()[i].to_u16().to_u64()
+        .IntArray { idx } => h.int_arrays.view_of()[idx.to_u64()].view_of()[i].to_u32().to_u64()
+        .FloatArray { idx } => h.float_arrays.view_of()[idx.to_u64()].view_of()[i].to_u64()
+        .LongArray { idx } => h.long_arrays.view_of()[idx.to_u64()].view_of()[i].to_u64()
+        .DoubleArray { idx } => h.double_arrays.view_of()[idx.to_u64()].view_of()[i]
+        _ => 0u64
+    }
+}
+
+/// @derived java array element store from raw bits
+fn set_elem_bits(mut h: JvmHeap, id: u32, i: u64, bits: u64) {
+    match h.kinds.view_of()[id.to_u64() - 1u64] {
+        .ByteArray { idx } => { h.byte_arrays[idx.to_u64()][i] = (bits & 0xffu64).to_u8() }
+        .CharArray { idx } => { h.char_arrays[idx.to_u64()][i] = (bits & 0xffffu64).to_u16() }
+        .ShortArray { idx } => { h.short_arrays[idx.to_u64()][i] = (bits & 0xffffu64).to_u16().to_i16() }
+        .IntArray { idx } => { h.int_arrays[idx.to_u64()][i] = (bits & 0xffff_ffffu64).to_u32().to_i32() }
+        .FloatArray { idx } => { h.float_arrays[idx.to_u64()][i] = (bits & 0xffff_ffffu64).to_u32() }
+        .LongArray { idx } => { h.long_arrays[idx.to_u64()][i] = bits.to_i64() }
+        .DoubleArray { idx } => { h.double_arrays[idx.to_u64()][i] = bits }
+        _ => {}
+    }
+}
+
+/// @derived array length in bytes
+fn prim_array_bytes(h: JvmHeap, id: u32) -> u64 {
+    let len = match h.kinds.view_of()[id.to_u64() - 1u64] {
+        .ByteArray { idx } => h.byte_arrays.view_of()[idx.to_u64()].len()
+        .CharArray { idx } => h.char_arrays.view_of()[idx.to_u64()].len()
+        .ShortArray { idx } => h.short_arrays.view_of()[idx.to_u64()].len()
+        .IntArray { idx } => h.int_arrays.view_of()[idx.to_u64()].len()
+        .FloatArray { idx } => h.float_arrays.view_of()[idx.to_u64()].len()
+        .LongArray { idx } => h.long_arrays.view_of()[idx.to_u64()].len()
+        .DoubleArray { idx } => h.double_arrays.view_of()[idx.to_u64()].len()
+        _ => 0u64
+    }
+    len * prim_array_width(h, id)
+}
+
+/// @derived Unsafe.get* across element boundaries of a primitive array
+pub fn prim_array_read(h: JvmHeap, id: u32, off: u64, width: u64) -> u64 {
+    let ew = prim_array_width(h, id)
+    let total = prim_array_bytes(h, id)
+    let out: u64 = 0u64
+    for k in 0u64..width {
+        let at = off - 16u64 + k
+        if off >= 16u64 && at < total {
+            let byte = (elem_bits(h, id, at / ew) >> ((at % ew) * 8u64).to_u32()) & 0xffu64
+            out = out | (byte << (k * 8u64).to_u32())
+        }
+    }
+    out
+}
+
+/// @derived Unsafe.put* across element boundaries of a primitive array
+pub fn prim_array_write(mut h: JvmHeap, id: u32, off: u64, width: u64, bits: u64) {
+    let ew = prim_array_width(h, id)
+    let total = prim_array_bytes(h, id)
+    for k in 0u64..width {
+        let at = off - 16u64 + k
+        if off >= 16u64 && at < total {
+            let shift = ((at % ew) * 8u64).to_u32()
+            let cur = elem_bits(h, id, at / ew)
+            let byte = (bits >> (k * 8u64).to_u32()) & 0xffu64
+            let next = (cur ^ (((cur >> shift) & 0xffu64) << shift)) | (byte << shift)
+            set_elem_bits(mut h, id, at / ew, next)
+        }
+    }
+}
+
+/// @derived JVM descriptor type letter to width in bytes
+fn sig_width(desc: str, at: u64) -> u64 {
+    let c = desc.byte(at)
+    if c == 'B' || c == 'Z' { return 1u64 }
+    if c == 'S' || c == 'C' { return 2u64 }
+    if c == 'I' || c == 'F' { return 4u64 }
+    if c == 'J' || c == 'D' { return 8u64 }
+    0u64
+}
+
+/// @derived JvmVal from raw bits for a JVM descriptor type letter
+fn bits_val(desc: str, at: u64, bits: u64) -> JvmVal {
+    let c = desc.byte(at)
+    if c == 'J' { return .Long { v: bits.to_i64() } }
+    if c == 'D' { return .Double { bits } }
+    if c == 'F' { return .Float { bits: (bits & 0xffff_ffffu64).to_u32() } }
+    if c == 'B' { return jval_int((bits & 0xffu64).to_u8().to_i8().to_i32()) }
+    if c == 'S' { return jval_int((bits & 0xffffu64).to_u16().to_i16().to_i32()) }
+    jval_int((bits & 0xffff_ffffu64).to_u32().to_i32())
+}
+
+/// @derived raw bits of a JvmVal
+fn val_bits(v: JvmVal) -> u64 {
+    match v {
+        .Int { v } => v.to_u32().to_u64()
+        .Long { v } => v.to_u64()
+        .Float { bits } => bits.to_u64()
+        .Double { bits } => bits
+        _ => 0u64
+    }
+}
+
+/// @derived sun/misc/Unsafe + jdk/internal/misc/Unsafe get, put, CAS and getAndAdd on primitive arrays
+fn try_unsafe_prim_array(mut h: JvmHeap, name: str, desc: str, args: [JvmVal]) -> Option<Option<JvmVal>> {
+    if args.len() < 3u64 || !desc.starts_with("(Ljava/lang/Object;J") { return .None }
+    let id = match args[1u64] { .Ref { id } => id, _ => 0u32 }
+    if prim_array_width(h, id) == 0u64 { return .None }
+    let off = match args[2u64] { .Long { v } => v.to_u64(), _ => 0u64 }
+    // "(Ljava/lang/Object;J" is 20 bytes; the value type letter follows it.
+    let arg_at = 20u64
+    let ret_at = desc.len() - 1u64
+    if name.starts_with("compareAndSet") || name.starts_with("compareAndSwap") || name.starts_with("weakCompareAndSet") || name.starts_with("compareAndExchange") {
+        let w = sig_width(desc, arg_at)
+        if w == 0u64 || args.len() < 5u64 { return .None }
+        let cur = prim_array_read(h, id, off, w)
+        let same = bits_val(desc, arg_at, cur)
+        let hit = val_bits(same) == val_bits(args[3u64])
+        if hit { prim_array_write(mut h, id, off, w, val_bits(args[4u64])) }
+        if name.starts_with("compareAndExchange") { return .Some(.Some(same)) }
+        return .Some(.Some(jval_int(if hit { 1i32 } else { 0i32 })))
+    }
+    if name.starts_with("getAndAdd") || name.starts_with("getAndSet") {
+        let w = sig_width(desc, arg_at)
+        if w == 0u64 || args.len() < 4u64 || desc.byte(arg_at) == 'F' || desc.byte(arg_at) == 'D' { return .None }
+        let cur = bits_val(desc, arg_at, prim_array_read(h, id, off, w))
+        let next = if name.starts_with("getAndSet") {
+            val_bits(args[3u64])
+        } else {
+            match cur {
+                .Long { v } => std.i64.wrapping_add(v, match args[3u64] { .Long { v } => v, _ => 0i64 }).to_u64()
+                .Int { v } => std.i32.wrapping_add(v, match args[3u64] { .Int { v } => v, _ => 0i32 }).to_u32().to_u64()
+                _ => 0u64
+            }
+        }
+        prim_array_write(mut h, id, off, w, next)
+        return .Some(.Some(cur))
+    }
+    if name.starts_with("get") && desc.len() == 22u64 {
+        let w = sig_width(desc, ret_at)
+        if w == 0u64 { return .None }
+        return .Some(.Some(bits_val(desc, ret_at, prim_array_read(h, id, off, w))))
+    }
+    if name.starts_with("put") && desc.len() == 23u64 && args.len() >= 4u64 {
+        let w = sig_width(desc, arg_at)
+        if w == 0u64 { return .None }
+        prim_array_write(mut h, id, off, w, val_bits(args[3u64]))
+        return .Some(.None)
+    }
+    .None
+}
+
 /// @derived org/lwjgl/system/MemoryUtil + GLFW + GL + OpenAL + sun/misc/Unsafe native call dispatch
 pub fn try_dispatch_lwjgl_or_unsafe(
     mut h: JvmHeap,
@@ -1063,6 +1251,12 @@ pub fn try_dispatch_lwjgl_or_unsafe(
     desc: str,
     args: [JvmVal],
 ) -> Option<Option<JvmVal>> {
+    if owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe" {
+        if try_unsafe_prim_array(mut h, name, desc, args) is .Some(done) {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(done)
+        }
+    }
 
     // ── org/lwjgl/system/MemoryUtil & MemoryStack ──
     if owner == "org/lwjgl/system/MemoryUtil" {
@@ -1230,26 +1424,54 @@ pub fn try_dispatch_lwjgl_or_unsafe(
         return .Some(.Some(jval_long(0i64)))
     }
 
-    // ── org/lwjgl/system/JNI (unregistered indirect native calls return 0/null) ──
-    if owner == "org/lwjgl/system/JNI" {
-        nb.trace.record_handled_m(owner, name, desc)
-        let ret = parse_method_return_desc(desc)
-        if ret == "V" {
-            return .Some(.None)
+    // ── org/lwjgl/system/JNI: indirect calls, dispatched by the symbol behind the function address ──
+    // Anything unnamed here stays unhandled, so it fails loudly instead of answering zero.
+    if owner == "org/lwjgl/system/JNI" && !args.is_empty() {
+        let symbol = nb.symbol_name(long_arg(args, args.len() - 1u64))
+        if symbol == "alcGetIntegerv" && args.len() == 5u64 {
+            // OpenAL 1.1, the version `OpenAlState` models.
+            let param = match args[1u64] { .Int { v } => v, _ => 0i32 }
+            if param == 0x1000i32 || param == 0x1001i32 {
+                let _ok = nb.mem.put_i32_le(long_arg(args, 3u64), 1i32)
+                nb.trace.record_handled(symbol)
+                return .Some(.None)
+            }
         }
-        if ret == "J" {
-            return .Some(.Some(jval_long(0i64)))
-        }
-        if ret == "I" || ret == "Z" || ret == "S" || ret == "B" || ret == "C" {
+        if symbol == "alcGetString" || symbol == "alcIsExtensionPresent" {
+            // No ALC extensions exist on the modelled device.
+            nb.trace.record_handled(symbol)
+            if parse_method_return_desc(desc) == "J" { return .Some(.Some(jval_long(0i64))) }
             return .Some(.Some(jval_int(0i32)))
         }
-        if ret == "F" {
-            return .Some(.Some(.Float { bits: 0u32 }))
+        if (symbol == "alcGetProcAddress" || symbol == "alGetProcAddress") && args.len() >= 3u64 {
+            let wanted = nb.mem.c_string(long_arg(args, args.len() - 2u64))
+            nb.trace.record_handled(symbol)
+            return .Some(.Some(jval_long(nb.symbol_address(wanted).to_i64())))
         }
-        if ret == "D" {
-            return .Some(.Some(.Double { bits: 0u64 }))
+        if !symbol.is_empty() {
+            nb.trace.record_unhandled("$symbol via $owner.$name$desc", "")
         }
-        return .Some(.Some(jval_null()))
+    }
+
+    // ── org/lwjgl/system/{libc/LibCStdlib,jemalloc/JEmalloc}: the game's off-heap allocator ──
+    if owner == "org/lwjgl/system/libc/LibCStdlib" || owner == "org/lwjgl/system/jemalloc/JEmalloc" {
+        if name == "nmalloc" || name == "nje_malloc" {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_long(nb.mem.alloc(long_arg(args, 0u64), false).to_i64())))
+        }
+        if name == "ncalloc" || name == "nje_calloc" {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_long(nb.mem.alloc(long_arg(args, 0u64) * long_arg(args, 1u64), true).to_i64())))
+        }
+        if name == "nrealloc" || name == "nje_realloc" {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_long(nb.mem.realloc(long_arg(args, 0u64), long_arg(args, 1u64)).to_i64())))
+        }
+        if name == "nfree" || name == "nje_free" {
+            let _freed = nb.mem.free(long_arg(args, 0u64))
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.None)
+        }
     }
 
     // ── org/lwjgl/system/jni/JNINativeInterface ──
@@ -1288,7 +1510,15 @@ pub fn try_dispatch_lwjgl_or_unsafe(
         }
         if name == "arrayIndexScale" {
             nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(jval_int(4i32)))
+            let array_class = match args[args.len() - 1u64] {
+                .Ref { id } if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] {
+                    .ClassObj { idx } => h.class_names.view_of()[idx.to_u64()].replace(".", "/")
+                    _ => ""
+                }
+                _ => ""
+            }
+            let scale = if array_class == "[B" || array_class == "[Z" { 1i32 } else if array_class == "[C" || array_class == "[S" { 2i32 } else if array_class == "[J" || array_class == "[D" { 8i32 } else { 4i32 }
+            return .Some(.Some(jval_int(scale)))
         }
         if name == "objectFieldOffset1" || name == "objectFieldOffset" {
             let (fowner, fname_only) = if args.len() >= 3u64 {
@@ -1305,6 +1535,10 @@ pub fn try_dispatch_lwjgl_or_unsafe(
                     _ => ("", "field")
                 }
             } else { ("", "field") }
+            if fowner == "java/nio/DirectByteBuffer" && fname_only == "att" {
+                nb.trace.record_handled_m(owner, name, desc)
+                return .Some(.Some(jval_long(6i64)))
+            }
             if fowner == "java/nio/Buffer" {
                 let boff: i64 = if fname_only == "mark" { 1i64 }
                     else if fname_only == "position" { 2i64 }
@@ -1680,24 +1914,18 @@ pub fn try_dispatch_lwjgl_or_unsafe(
             let bytes = match args[5u64] { .Long { v } => v.to_u64(), _ => 0u64 }
             if src_id == 0u32 && dst_id == 0u32 {
                 nb.mem.memcpy(src_off, dst_off, bytes)
-            } else if src_id > 0u32 && dst_id == 0u32 {
-                if h.kinds.view_of()[src_id.to_u64() - 1u64] is .ByteArray { idx: bi } {
-                    let sarr = h.byte_arrays.view_of()[bi.to_u64()].view_of()
-                    let soff = if src_off >= 16u64 { src_off - 16u64 } else { 0u64 }
-                    let n = if soff + bytes <= sarr.len() { bytes } else if sarr.len() > soff { sarr.len() - soff } else { 0u64 }
-                    for i in 0u64..n {
-                        let _ok = nb.mem.put_u8(dst_off + i, sarr[soff + i])
-                    }
+            } else if prim_array_width(h, src_id) > 0u64 && dst_id == 0u32 {
+                for i in 0u64..bytes {
+                    let _ok = nb.mem.put_u8(dst_off + i, prim_array_read(h, src_id, src_off + i, 1u64).to_u8())
                 }
-            } else if src_id == 0u32 && dst_id > 0u32 {
-                if h.kinds.view_of()[dst_id.to_u64() - 1u64] is .ByteArray { idx: bi } {
-                    let dlen = h.byte_arrays.view_of()[bi.to_u64()].len()
-                    let doff = if dst_off >= 16u64 { dst_off - 16u64 } else { 0u64 }
-                    let n = if doff + bytes <= dlen { bytes } else if dlen > doff { dlen - doff } else { 0u64 }
-                    for i in 0u64..n {
-                        h.byte_arrays[bi.to_u64()][doff + i] = nb.mem.get_u8(src_off + i)
-                    }
+            } else if src_id == 0u32 && prim_array_width(h, dst_id) > 0u64 {
+                for i in 0u64..bytes {
+                    prim_array_write(mut h, dst_id, dst_off + i, 1u64, nb.mem.get_u8(src_off + i).to_u64())
                 }
+            } else if prim_array_width(h, src_id) > 0u64 && prim_array_width(h, dst_id) > 0u64 {
+                let held: Vec<u8> = Vec.with_capacity(bytes)
+                for i in 0u64..bytes { held.push(prim_array_read(h, src_id, src_off + i, 1u64).to_u8()) }
+                for i in 0u64..bytes { prim_array_write(mut h, dst_id, dst_off + i, 1u64, held.view_of()[i].to_u64()) }
             }
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.None)
@@ -2166,7 +2394,55 @@ pub fn try_dispatch_jdk_boundary(
                     nb.trace.record_handled_m(owner, name, desc)
                     return .Some(.Some(.Ref { id: nid }))
                 }
-                _ => return .Some(.Some(args[0u64]))
+                .LongArray { idx } => {
+                    let slen = h.long_arrays.view_of()[idx.to_u64()].len()
+                    let nid = h.alloc_long_array(slen)
+                    if h.kinds.view_of()[nid.to_u64() - 1u64] is .LongArray { idx: nidx } {
+                        for i in 0u64..slen {
+                            let v = h.long_arrays.view_of()[idx.to_u64()].view_of()[i]
+                            h.long_arrays[nidx.to_u64()][i] = v
+                        }
+                    }
+                    nb.trace.record_handled_m(owner, name, desc)
+                    return .Some(.Some(.Ref { id: nid }))
+                }
+                .FloatArray { idx } => {
+                    let slen = h.float_arrays.view_of()[idx.to_u64()].len()
+                    let nid = h.alloc_float_array(slen)
+                    if h.kinds.view_of()[nid.to_u64() - 1u64] is .FloatArray { idx: nidx } {
+                        for i in 0u64..slen {
+                            let v = h.float_arrays.view_of()[idx.to_u64()].view_of()[i]
+                            h.float_arrays[nidx.to_u64()][i] = v
+                        }
+                    }
+                    nb.trace.record_handled_m(owner, name, desc)
+                    return .Some(.Some(.Ref { id: nid }))
+                }
+                .DoubleArray { idx } => {
+                    let slen = h.double_arrays.view_of()[idx.to_u64()].len()
+                    let nid = h.alloc_double_array(slen)
+                    if h.kinds.view_of()[nid.to_u64() - 1u64] is .DoubleArray { idx: nidx } {
+                        for i in 0u64..slen {
+                            let v = h.double_arrays.view_of()[idx.to_u64()].view_of()[i]
+                            h.double_arrays[nidx.to_u64()][i] = v
+                        }
+                    }
+                    nb.trace.record_handled_m(owner, name, desc)
+                    return .Some(.Some(.Ref { id: nid }))
+                }
+                .ShortArray { idx } => {
+                    let slen = h.short_arrays.view_of()[idx.to_u64()].len()
+                    let nid = h.alloc_short_array(slen)
+                    if h.kinds.view_of()[nid.to_u64() - 1u64] is .ShortArray { idx: nidx } {
+                        for i in 0u64..slen {
+                            let v = h.short_arrays.view_of()[idx.to_u64()].view_of()[i]
+                            h.short_arrays[nidx.to_u64()][i] = v
+                        }
+                    }
+                    nb.trace.record_handled_m(owner, name, desc)
+                    return .Some(.Some(.Ref { id: nid }))
+                }
+                _ => return .None
             }
         }
     }
@@ -3050,7 +3326,7 @@ pub fn try_dispatch_jdk_boundary(
             return .Some(.Some(jval_int(0i32)))
         }
         if name == "getAnnotation" || name == "getDeclaredAnnotation" || name == "getEnclosingClass"
-            || name == "getDeclaringClass" || name == "getGenericSuperclass" || name == "getSigners"
+            || name == "getDeclaringClass" || name == "getSigners"
         {
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(jval_null()))
@@ -3135,6 +3411,15 @@ pub fn try_dispatch_jdk_boundary(
                 let aid = h.alloc_ref_array("java/lang/reflect/Field", 1u64)
                 if h.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx } {
                     h.ref_arrays[idx.to_u64()].items[0u64] = fid
+                }
+                nb.trace.record_handled_m(owner, name, desc)
+                return .Some(.Some(.Ref { id: aid }))
+            }
+            if owner_cls == "java/nio/DirectByteBuffer" {
+                let aid = h.alloc_ref_array("java/lang/reflect/Field", 1u64)
+                let att = h.alloc_reflect_field("java/nio/DirectByteBuffer", "att", "Ljava/lang/Object;", 2i32)
+                if h.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx } {
+                    h.ref_arrays[idx.to_u64()].items[0u64] = att
                 }
                 nb.trace.record_handled_m(owner, name, desc)
                 return .Some(.Some(.Ref { id: aid }))
@@ -3391,7 +3676,9 @@ pub fn try_dispatch_jdk_boundary(
                 }
                 _ => "java/lang/Object"
             }
-            return .Some(.Some(.Ref { id: h.intern_class_obj(ft) }))
+            // Reflect fields may carry a descriptor; class mirrors are named by internal name.
+            let internal = if ft.starts_with("L") && ft.ends_with(";") { ft[1u64..ft.len() - 1u64].clone() } else { ft.clone() }
+            return .Some(.Some(.Ref { id: h.intern_class_obj(internal) }))
         }
         if name == "get" {
             if args[0u64] is .Ref { id } && id > 0u32 {
@@ -5177,16 +5464,6 @@ priv fn try_dispatch_jdk_runtime_and_io(
             return .Some(.Some(jval_float(3.0f32)))
         }
     }
-    if owner == "java/util/ServiceLoader" {
-        if name == "load" || name == "loadInstalled" {
-            nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(.Ref { id: h.alloc_array_list() }))
-        }
-        if name == "iterator" {
-            nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(.Ref { id: h.alloc_iterator([]) }))
-        }
-    }
     if owner == "java/util/concurrent/locks/LockSupport" {
         nb.trace.record_handled_m(owner, name, desc)
         if name == "park" || name == "parkNanos" || name == "parkUntil" || name == "unpark" || name == "setCurrentBlocker" {
@@ -5556,7 +5833,12 @@ priv fn try_dispatch_jdk_runtime_and_io(
                 if h.kinds.view_of()[id.to_u64() - 1u64] is .ByteBufferObj { idx } {
                     let bb = h.byte_buffers.view_of()[idx.to_u64()]
                     let off = match args[1u64] { .Int { v } => v.to_u64(), _ => 0u64 }
-                    let byte_v: u8 = if bb.native_addr != 0u64 {
+                    let byte_v: u8 = if bb.backing != 0u32 {
+                        match h.kinds.view_of()[bb.backing.to_u64() - 1u64] {
+                            .ByteArray { idx: ai } => h.byte_arrays.view_of()[ai.to_u64()].view_of()[bb.offset + off]
+                            _ => 0u8
+                        }
+                    } else if bb.native_addr != 0u64 {
                         nb.mem.get_u8(bb.native_addr + off)
                     } else if off < bb.data.len() {
                         bb.data.view_of()[off]
@@ -5571,7 +5853,12 @@ priv fn try_dispatch_jdk_runtime_and_io(
                 if h.kinds.view_of()[id.to_u64() - 1u64] is .ByteBufferObj { idx } {
                     let bb = h.byte_buffers.view_of()[idx.to_u64()]
                     let off = bb.pos.to_u64()
-                    let byte_v: u8 = if bb.native_addr != 0u64 {
+                    let byte_v: u8 = if bb.backing != 0u32 {
+                        match h.kinds.view_of()[bb.backing.to_u64() - 1u64] {
+                            .ByteArray { idx: ai } => h.byte_arrays.view_of()[ai.to_u64()].view_of()[bb.offset + off]
+                            _ => 0u8
+                        }
+                    } else if bb.native_addr != 0u64 {
                         nb.mem.get_u8(bb.native_addr + off)
                     } else if off < bb.data.len() {
                         bb.data.view_of()[off]
@@ -5611,6 +5898,33 @@ priv fn try_dispatch_jdk_runtime_and_io(
                 }
             }
         }
+    }
+    // Linux twin of WinBase below: LWJGL only needs library handles and symbol addresses, since every
+    // call through them is dispatched at its Java method. There is no Vulkan backend, so libvulkan is absent.
+    if owner == "org/lwjgl/system/linux/DynamicLinkLoader" {
+        if name == "ndlopen" && !args.is_empty() {
+            let lib = nb.mem.c_string(long_arg(args, 0u64))
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_long(if lib.contains("vulkan") { 0i64 } else { 0x0000_0001_0001_0000i64 })))
+        }
+        if name == "ndlsym" {
+            let symbol = nb.mem.c_string(long_arg(args, 1u64))
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_long(nb.symbol_address(symbol).to_i64())))
+        }
+        if name == "ndlerror" {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_long(0i64)))
+        }
+        if name == "ndlclose" {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_int(0i32)))
+        }
+    }
+    if owner == "org/lwjgl/system/SharedLibraryUtil" && name == "getLibraryPath" {
+        // A zero length is LWJGL's own "path unknown" answer.
+        nb.trace.record_handled_m(owner, name, desc)
+        return .Some(.Some(jval_int(0i32)))
     }
     if owner == "org/lwjgl/system/windows/WinBase" {
         if name == "nGetModuleHandle" {

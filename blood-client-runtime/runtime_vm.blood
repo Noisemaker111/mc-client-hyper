@@ -119,7 +119,19 @@ pub struct ClientVm {
     pub call_stack: Vec<str>
     pub error_call_stack: Vec<str>
     pub caught_exceptions: Vec<str>
+    pub channels: Map<u32, FsChannel>
+    pub file_attrs: Map<u32, std.sys.Stat>
+    pub recent_exceptions: Vec<str>
+    pub recent_next: u64
+    pub main_class: str
+    pub main_caught: Vec<str>
+    pub service_loaders: Map<u32, (str, bool)>
 }
+
+/// @derived JVMS §2.5.2 bounded Java stack
+// Not Java's limit: each Java frame is a native frame here, and a hit ends the run as an engine failure.
+// JVMS §2.5.2 java/lang/StackOverflowError: HotSpot bounds the stack too (-Xss), at a far greater depth.
+priv const MAX_JAVA_FRAMES: u64 = 1500
 
 pub const IC_NONE_CID: u32 = 0xffff_ffffu32
 pub const IC_FLAG_INIT: u8 = 1u8
@@ -382,6 +394,40 @@ pub fn ClientVm.frame_label(vm: ClientVm, cid: u32, mi: u32) -> str {
     "${lc.cf.this_name}.${m.name}${m.descriptor}"
 }
 
+/// @derived java/util/ServiceLoader.iterator/findFirst: instantiate each real provider via `provider()` or its no-arg constructor
+priv fn ClientVm.invoke_service_loader(mut vm: ClientVm, loader: u32, name: str, desc: str, caller: str) -> Option<JvmVal> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let .Some((service, system_only)) = vm.service_loaders.lookup(loader) else {
+        fail .NativeBoundaryMissing { owner: "java/util/ServiceLoader", name: name.clone(), descriptor: desc.clone(), caller: caller.clone() }
+    }
+    if name != "iterator" && name != "findFirst" {
+        fail .NativeBoundaryMissing { owner: "java/util/ServiceLoader", name: name.clone(), descriptor: desc.clone(), caller: caller.clone() }
+    }
+    let providers = vm.cp.service_providers(service, system_only)
+    let items: Vec<JvmVal> = []
+    for p in providers.view_of() {
+        let .Some(cid) = vm.ensure_class_loaded(p)? else {
+            fail .ClassNotFound { name: p.clone() }
+        }
+        let factory = "()L$service;"
+        if vm.classes.view_of()[cid.to_u64()].method_map.lookup("provider$factory") is .Some(_) {
+            if vm.invoke_member(true, false, p, "provider", factory, [], caller)? is .Some(v) {
+                items.push(v)
+            }
+        } else {
+            let obj = vm.alloc_new_object(p)?
+            let _r = vm.invoke_member(false, true, p, "<init>", "()V", [.Ref { id: obj }], caller)?
+            items.push(.Ref { id: obj })
+        }
+        if name == "findFirst" { break }
+    }
+    vm.boundary.trace.record_handled("java/util/ServiceLoader.$name$desc")
+    if name == "findFirst" {
+        let first = if items.is_empty() { jval_null() } else { items.view_of()[0u64] }
+        return vm.invoke_member(true, false, "java/util/Optional", "ofNullable", "(Ljava/lang/Object;)Ljava/util/Optional;", [first], caller)?
+    }
+    .Some(.Ref { id: vm.heap.alloc_iterator(move items) })
+}
+
 /// @derived JVMS §5.3 lazy-loading VM constructor backed by `ClasspathIndex`
 pub fn ClientVm.new(move cp: ClasspathIndex, max_steps: u64) -> ClientVm {
     let estack: Vec<JvmVal> = Vec.with_capacity(4096u64)
@@ -391,6 +437,7 @@ pub fn ClientVm.new(move cp: ClasspathIndex, max_steps: u64) -> ClientVm {
     ClientVm {
         cp: move cp,
         scratch: JarDecodeScratch.new(),
+        service_loaders: Map.new(),
         classes: [],
         class_map: Map.new(),
         heap: JvmHeap.new(),
@@ -420,6 +467,12 @@ pub fn ClientVm.new(move cp: ClasspathIndex, max_steps: u64) -> ClientVm {
         call_stack: [],
         error_call_stack: [],
         caught_exceptions: [],
+        channels: Map.new(),
+        file_attrs: Map.new(),
+        recent_exceptions: [],
+        recent_next: 0u64,
+        main_class: "",
+        main_caught: [],
     }
 }
 
@@ -563,7 +616,7 @@ pub fn ClientVm.ensure_class_loaded(mut vm: ClientVm, internal_name: str) -> Opt
 }
 
 /// @derived JVMS §5.5 lazy superclass-first `<clinit>` class initialization
-pub fn ClientVm.ensure_initialized(mut vm: ClientVm, cid: u32) needs { GlWglHost } fails { VmError } {
+pub fn ClientVm.ensure_initialized(mut vm: ClientVm, cid: u32) needs { GlWglHost, std.sys.Fs } fails { VmError } {
     let st = vm.classes.view_of()[cid.to_u64()].init_state
     if st is .Initialized || st is .Initializing {
         return
@@ -626,7 +679,7 @@ priv fn ClientVm.resolve_method(mut vm: ClientVm, start_cid: u32, name: str, des
 }
 
 /// @derived JVMS §5.4.3.2 static field resolution walking class, superinterfaces, and superclass chain
-priv fn ClientVm.resolve_static_field(mut vm: ClientVm, start_cid: u32, name: str) -> Option<(u32, u32)> needs { GlWglHost } fails { VmError } {
+priv fn ClientVm.resolve_static_field(mut vm: ClientVm, start_cid: u32, name: str) -> Option<(u32, u32)> needs { GlWglHost, std.sys.Fs } fails { VmError } {
     let cur: Option<u32> = .Some(start_cid)
     let iface_queue: Vec<str> = []
     while cur is .Some(cid) {
@@ -741,7 +794,7 @@ priv fn ClientVm.alloc_instance_for_cid(mut vm: ClientVm, cid: u32) -> u32 {
 }
 
 /// @derived JVMS §6.5.new built-in JDK vs real bytecode object allocation
-priv fn ClientVm.alloc_new_object(mut vm: ClientVm, class_name: str) -> u32 needs { GlWglHost } fails { VmError } {
+fn ClientVm.alloc_new_object(mut vm: ClientVm, class_name: str) -> u32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
     if class_name == "java/lang/StringBuilder" || class_name == "java/lang/StringBuffer" {
         return vm.heap.alloc_string_builder("")
     }
@@ -968,7 +1021,7 @@ priv fn ClientVm.exec_invokedynamic(
 
 /// @derived java/lang/Object.hashCode virtual dispatch helper for HashMap buckets (supports nested Lists)
 @overflow(wrap)
-priv fn ClientVm.jval_hashcode_virtual(mut vm: ClientVm, a: JvmVal, caller: str) -> i32 needs { GlWglHost } fails { VmError } {
+priv fn ClientVm.jval_hashcode_virtual(mut vm: ClientVm, a: JvmVal, caller: str) -> i32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
     if a is .Ref { id: ra } && ra > 0u32 {
         match vm.heap.kinds.view_of()[ra.to_u64() - 1u64] {
             .Instance { .. } => {
@@ -993,7 +1046,7 @@ priv fn ClientVm.jval_hashcode_virtual(mut vm: ClientVm, a: JvmVal, caller: str)
 }
 
 /// @derived java/lang/Object.equals virtual dispatch helper for HashMap buckets (supports nested Lists)
-priv fn ClientVm.jval_equals_virtual(mut vm: ClientVm, a: JvmVal, b: JvmVal, caller: str) -> bool needs { GlWglHost } fails { VmError } {
+priv fn ClientVm.jval_equals_virtual(mut vm: ClientVm, a: JvmVal, b: JvmVal, caller: str) -> bool needs { GlWglHost, std.sys.Fs } fails { VmError } {
     if heap_val_equals(vm.heap, a, b) {
         return true
     }
@@ -1058,7 +1111,7 @@ priv fn mmt_trace_value(h: JvmHeap, v: JvmVal) -> str {
 }
 
 /// @derived JVMS §6.5 method call dispatcher (boundary shims -> lambda closures -> real bytecode)
-priv fn ClientVm.invoke_member(
+fn ClientVm.invoke_member(
     mut vm: ClientVm,
     is_static: bool,
     is_special: bool,
@@ -1067,7 +1120,7 @@ priv fn ClientVm.invoke_member(
     desc: str,
     args: [JvmVal],
     caller: str,
-) -> Option<JvmVal> needs { GlWglHost } fails { VmError } {
+) -> Option<JvmVal> needs { GlWglHost, std.sys.Fs } fails { VmError } {
     // `mmt dev oracle diff-trace`: instrumented classes report what they observe; one stderr line each.
     if owner == "java/lang/MmtTrace" {
         let value = if args.len() > 1u64 { mmt_trace_value(vm.heap, args[0u64]) } else { "" }
@@ -1182,6 +1235,21 @@ priv fn ClientVm.invoke_member(
                     return .Some(jval_null())
                 }
                 return .Some(.Ref { id: vm.heap.intern_class_obj(sname) })
+            }
+        }
+    }
+    if owner == "java/lang/Class" && (name == "getGenericSuperclass" || name == "getGenericInterfaces") && !args.is_empty() {
+        let cname = match args[0u64] {
+            .Ref { id } if id > 0u32 => match vm.heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .ClassObj { idx } => vm.heap.class_names.view_of()[idx.to_u64()].clone()
+                _ => ""
+            }
+            _ => ""
+        }
+        if !cname.is_empty() && !cname.starts_with("[") && cname != "java/lang/Object" && cname.len() > 1u64 {
+            if vm.generic_supertypes(cname, name, caller)? is .Some(v) {
+                vm.boundary.trace.record_handled("$owner.$name$desc")
+                return .Some(v)
             }
         }
     }
@@ -1671,6 +1739,7 @@ priv fn ClientVm.invoke_member(
                 let len = vm.heap.array_lists.view_of()[idx.to_u64()].len()
                 if raw_i < 0i32 || raw_i.to_u64() >= len {
                     let msg = "Index $raw_i out of bounds for length $len"
+                    vm.note_exception("THROW java/lang/IndexOutOfBoundsException($msg) at $owner.get")
                     let ex_id = vm.heap.alloc_exception("java/lang/IndexOutOfBoundsException", msg.clone())
                     fail .UncaughtException { ref_id: ex_id, class_name: "java/lang/IndexOutOfBoundsException", message: move msg, pc: 0u64 }
                 }
@@ -1792,6 +1861,11 @@ priv fn ClientVm.invoke_member(
             }
         }
         if !target_cls.is_empty() && !fname.is_empty() {
+            // Buffer views are host objects: `att` keeps the fixed offset the boundary reads.
+            if target_cls == "java/nio/DirectByteBuffer" && fname == "att" {
+                vm.boundary.trace.record_handled("$owner.$name$desc")
+                return .Some(jval_long(6i64))
+            }
             if target_cls == "java/nio/Buffer" {
                 let boff: i64 = if fname == "mark" { 1i64 }
                     else if fname == "position" { 2i64 }
@@ -1968,6 +2042,29 @@ priv fn ClientVm.invoke_member(
                 }
             }
         }
+    }
+
+    if owner == "java/util/ServiceLoader" && (name == "load" || name == "loadInstalled") && !args.is_empty() {
+        let service = match args[0u64] {
+            .Ref { id } if id > 0u32 => match vm.heap.kinds.view_of()[id.to_u64() - 1u64] {
+                .ClassObj { idx } => vm.heap.class_names.view_of()[idx.to_u64()].clone()
+                _ => ""
+            }
+            _ => ""
+        }
+        let loader = vm.heap.alloc_opaque(OPAQUE_SERVICE_LOADER)
+        vm.service_loaders.insert(loader, (move service, name == "loadInstalled"))
+        vm.boundary.trace.record_handled("$owner.$name$desc")
+        return .Some(.Ref { id: loader })
+    }
+    if !is_static && !args.is_empty() && (name == "iterator" || name == "findFirst" || name == "stream" || name == "forEach")
+        && args[0u64] is .Ref { id: loader_id } && vm.service_loaders.contains(loader_id)
+    {
+        return vm.invoke_service_loader(loader_id, name, desc, caller)?
+    }
+
+    if vm.try_dispatch_fs(is_static, owner, name, desc, args, caller)? is .Some(res) {
+        return res
     }
 
     // 1. Check thin native/JDK boundary first (LWJGL3, Unsafe, core java.base primitives/IO/collections).
@@ -2766,6 +2863,97 @@ priv fn ClientVm.find_exc_handler_ip(vm: ClientVm, cid: u32, mi: u32, cur_pc: u3
     .None
 }
 
+/// @derived JVMS §2.10 diagnostic exception log: the first 32, the latest 32, and every catch in the entry class
+priv fn ClientVm.note_exception(mut vm: ClientVm, what: str) {
+    let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
+    let line = "$what | stack=$cst"
+    if !vm.main_class.is_empty() && what.starts_with("caught ") && what.contains(" in ${vm.main_class}.") {
+        vm.main_caught.push(line.clone())
+    }
+    if vm.caught_exceptions.len() < 32u64 {
+        vm.caught_exceptions.push(move line)
+    } else if vm.recent_exceptions.len() < 32u64 {
+        vm.recent_exceptions.push(move line)
+    } else {
+        vm.recent_exceptions[vm.recent_next] = move line
+        vm.recent_next = (vm.recent_next + 1u64) % 32u64
+    }
+}
+
+/// @derived java/lang/reflect/Type mirror for one parsed generic signature type
+priv fn ClientVm.generic_type_mirror(mut vm: ClientVm, t: GenericType, caller: str) -> JvmVal needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    if t.args.is_empty() {
+        return .Ref { id: vm.heap.intern_class_obj(t.name) }
+    }
+    let actual = vm.heap.alloc_ref_array("java/lang/reflect/Type", t.args.len())
+    for i in 0u64..t.args.len() {
+        let one = parse_generic_type_list(t.args.view_of()[i])
+        if one.len() != 1u64 {
+            fail .NativeBoundaryMissing { owner: "java/lang/reflect/Type", name: "generic_argument", descriptor: t.args.view_of()[i].clone(), caller: caller.clone() }
+        }
+        let m = vm.generic_type_mirror(one.view_of()[0u64].clone(), caller)?
+        if m is .Ref { id } && vm.heap.kinds.view_of()[actual.to_u64() - 1u64] is .RefArray { idx } {
+            vm.heap.ref_arrays[idx.to_u64()].items[i] = id
+        }
+    }
+    let impl_name = "sun/reflect/generics/reflectiveObjects/ParameterizedTypeImpl"
+    let obj = vm.alloc_new_object(impl_name)?
+    let raw = vm.heap.intern_class_obj(t.name)
+    let .Some(cid) = vm.class_map.lookup(impl_name) else {
+        fail .ClassNotFound { name: impl_name }
+    }
+    let inst = match vm.heap.kinds.view_of()[obj.to_u64() - 1u64] {
+        .Instance { idx } => idx.to_u64()
+        _ => fail .TypeMismatch { detail: "ParameterizedTypeImpl" }
+    }
+    let slot_args = vm.classes.view_of()[cid.to_u64()].instance_field_map.lookup("actualTypeArguments")
+    let slot_raw = vm.classes.view_of()[cid.to_u64()].instance_field_map.lookup("rawType")
+    let (.Some(sa), .Some(sr)) = (slot_args, slot_raw) else {
+        fail .FieldNotFound { class_name: impl_name, name: "rawType" }
+    }
+    vm.heap.instances[inst].fields[sa.to_u64()] = .Ref { id: actual }
+    vm.heap.instances[inst].fields[sr.to_u64()] = .Ref { id: raw }
+    .Ref { id: obj }
+}
+
+/// @derived java/lang/Class.getGenericSuperclass/getGenericInterfaces from the class's `Signature` attribute
+priv fn ClientVm.generic_supertypes(mut vm: ClientVm, cname: str, name: str, caller: str) -> Option<JvmVal> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let .Some(cid) = vm.ensure_class_loaded(cname)? else { return .None }
+    let cf_flags = vm.classes.view_of()[cid.to_u64()].cf.access_flags
+    let types = parse_class_supertypes(vm.classes.view_of()[cid.to_u64()].cf.signature)
+    if name == "getGenericSuperclass" {
+        if (cf_flags & ACC_INTERFACE) != 0u16 {
+            return .Some(jval_null())
+        }
+        if !types.is_empty() {
+            return .Some(vm.generic_type_mirror(types.view_of()[0u64].clone(), caller)?)
+        }
+        let sname = vm.classes.view_of()[cid.to_u64()].cf.super_name.clone()
+        if sname.is_empty() {
+            return .Some(jval_null())
+        }
+        return .Some(.Ref { id: vm.heap.intern_class_obj(sname) })
+    }
+    let wanted: Vec<GenericType> = []
+    if types.is_empty() {
+        for iname in vm.classes.view_of()[cid.to_u64()].cf.interface_names.view_of() {
+            wanted.push(GenericType { name: iname.clone(), args: [] })
+        }
+    } else {
+        for i in 1u64..types.len() {
+            wanted.push(types.view_of()[i].clone())
+        }
+    }
+    let arr = vm.heap.alloc_ref_array("java/lang/reflect/Type", wanted.len())
+    for i in 0u64..wanted.len() {
+        let m = vm.generic_type_mirror(wanted.view_of()[i].clone(), caller)?
+        if m is .Ref { id } && vm.heap.kinds.view_of()[arr.to_u64() - 1u64] is .RefArray { idx } {
+            vm.heap.ref_arrays[idx.to_u64()].items[i] = id
+        }
+    }
+    .Some(.Ref { id: arr })
+}
+
 /// @derived JVMS §6.5 lazy error call-stack recorder
 priv fn ClientVm.capture_error_stack(mut vm: ClientVm) {
     if vm.error_call_stack.is_empty() {
@@ -2783,7 +2971,7 @@ priv fn ClientVm.exec_frame(
     mi: u32,
     arg_base: u64,
     arg_count: u64,
-) -> Option<JvmVal> needs { GlWglHost } fails { VmError } {
+) -> Option<JvmVal> needs { GlWglHost, std.sys.Fs } fails { VmError } {
     vm.ensure_method_decoded(cid, mi)?
     let (insn_base, bc_len, raw_max_locals, max_stack, has_cat2_args, has_exc) = match vm.classes.view_of()[cid.to_u64()].decoded_methods.view_of()[mi.to_u64()] {
         .Some(dc) => (dc.insn_base, dc.insn_len, dc.max_locals, dc.max_stack, dc.has_cat2_args, !dc.exc_handlers.is_empty())
@@ -2817,6 +3005,11 @@ priv fn ClientVm.exec_frame(
         let pk_c = (cu << 32u64) | mu
         let prev_cc = vm.prof_method_calls.lookup(pk_c) ?? 0u64
         vm.prof_method_calls.insert(pk_c, prev_cc + 1u64)
+    }
+    // Each Java frame is a native frame here: stop runaway recursion with its Java stack instead of a segfault.
+    if vm.call_frames.len() >= MAX_JAVA_FRAMES {
+        vm.capture_error_stack()
+        fail .TypeMismatch { detail: "StackOverflowError: interpreter limit of $MAX_JAVA_FRAMES Java frames (JVMS §2.5.2) at ${vm.frame_label(cid, mi)}" }
     }
     vm.call_frames.push((cid, mi))
     defer {
@@ -4122,10 +4315,7 @@ priv fn ClientVm.exec_frame(
                         } catch {
                             VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
                                 if vm.find_exc_handler_ip(cid, mi, insn.pc, ref_id)? is .Some(hip) {
-                                    if vm.caught_exceptions.len() < 32u64 {
-                                        let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
-                                        vm.caught_exceptions.push("caught $class_name($message) in ${vm.frame_label(cid, mi)} pc=${insn.pc} | stack=$cst")
-                                    }
+                                    vm.note_exception("caught $class_name($message) in ${vm.frame_label(cid, mi)} pc=${insn.pc}")
                                     sp = stack_base
                                     vm.eval_stack[sp] = .Ref { id: ref_id }
                                     sp += 1u64
@@ -4185,10 +4375,7 @@ priv fn ClientVm.exec_frame(
                                         } catch {
                                             VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
                                                 if vm.find_exc_handler_ip(cid, mi, insn.pc, ref_id)? is .Some(hip) {
-                                                    if vm.caught_exceptions.len() < 32u64 {
-                                                        let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
-                                                        vm.caught_exceptions.push("caught $class_name($message) in ${vm.frame_label(cid, mi)} pc=${insn.pc} | stack=$cst")
-                                                    }
+                                                    vm.note_exception("caught $class_name($message) in ${vm.frame_label(cid, mi)} pc=${insn.pc}")
                                                     sp = stack_base
                                                     vm.eval_stack[sp] = .Ref { id: ref_id }
                                                     sp += 1u64
@@ -4232,10 +4419,7 @@ priv fn ClientVm.exec_frame(
                             } catch {
                                 VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
                                     if vm.find_exc_handler_ip(cid, mi, insn.pc, ref_id)? is .Some(hip) {
-                                        if vm.caught_exceptions.len() < 32u64 {
-                                            let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
-                                            vm.caught_exceptions.push("caught $class_name($message) in $loc_label pc=${insn.pc} | stack=$cst")
-                                        }
+                                        vm.note_exception("caught $class_name($message) in $loc_label pc=${insn.pc}")
                                         sp = stack_base
                                         vm.eval_stack[sp] = .Ref { id: ref_id }
                                         sp += 1u64
@@ -4298,10 +4482,7 @@ priv fn ClientVm.exec_frame(
                         } catch {
                             VmError.UncaughtException { ref_id, class_name, message, pc: ex_pc } => {
                                 if vm.find_exc_handler_ip(cid, mi, insn.pc, ref_id)? is .Some(hip) {
-                                    if vm.caught_exceptions.len() < 32u64 {
-                                        let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
-                                        vm.caught_exceptions.push("caught $class_name($message) in ${vm.frame_label(cid, mi)} pc=${insn.pc} | stack=$cst")
-                                    }
+                                    vm.note_exception("caught $class_name($message) in ${vm.frame_label(cid, mi)} pc=${insn.pc}")
                                     sp = stack_base
                                     vm.eval_stack[sp] = .Ref { id: ref_id }
                                     sp += 1u64
@@ -4395,10 +4576,7 @@ priv fn ClientVm.exec_frame(
                         _ => "java/lang/Throwable"
                     }
                 } else { "java/lang/NullPointerException" }
-                if vm.caught_exceptions.len() < 32u64 {
-                    let cst = std.text.join(vm.format_call_stack_vec(), " -> ")
-                    vm.caught_exceptions.push("THROW $ecls($msg) at ${vm.frame_label(cid, mi)} pc=${insn.pc} | stack=$cst")
-                }
+                vm.note_exception("THROW $ecls($msg) at ${vm.frame_label(cid, mi)} pc=${insn.pc}")
                 vm.ops_executed = ops
                 fail .UncaughtException { ref_id: ex_ref, class_name: move ecls, message: move msg, pc: insn.pc.to_u64() }
             }
@@ -4453,7 +4631,7 @@ pub fn ClientVm.exec_method(
     cid: u32,
     mi: u32,
     args: [JvmVal],
-) -> Option<JvmVal> needs { GlWglHost } fails { VmError } {
+) -> Option<JvmVal> needs { GlWglHost, std.sys.Fs } fails { VmError } {
     let base = vm.eval_sp
     let n = args.len()
     while vm.eval_stack.len() < base + n + 8u64 {
@@ -4470,7 +4648,8 @@ pub fn ClientVm.exec_method(
 }
 
 /// @derived net/minecraft/client/main/Main.main([Ljava/lang/String;)V live bytecode entrypoint probe
-pub fn ClientVm.invoke_main(mut vm: ClientVm, main_class: str, mc_args: [str]) needs { GlWglHost } fails { VmError } {
+pub fn ClientVm.invoke_main(mut vm: ClientVm, main_class: str, mc_args: [str]) needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    vm.main_class = main_class.clone()
     let .Some(cid) = vm.ensure_class_loaded(main_class)? else {
         fail .ClassNotFound { name: main_class.clone() }
     }

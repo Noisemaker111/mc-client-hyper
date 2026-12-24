@@ -126,6 +126,12 @@ pub struct ClassFile {
     pub bootstrap_methods: Vec<BootstrapMethod>
     pub annotations: Vec<AnnotationInfo>
     pub inner_class_count: u16
+    pub provides: Vec<ModuleProvides>
+}
+
+pub struct ModuleProvides {
+    pub service: str
+    pub providers: Vec<str>
 }
 
 @derive(Copy)
@@ -769,6 +775,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
     let bootstrap_methods: Vec<BootstrapMethod> = []
     let class_anns: Vec<AnnotationInfo> = []
     let inner_class_count: u16 = 0u16
+    let provides: Vec<ModuleProvides> = []
     for _ in 0u64..class_attr_count {
         let aname_idx = read_u16(data, mut r)?
         let alen = read_u32(data, mut r)?.to_u64()
@@ -794,6 +801,8 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
                 }
                 bootstrap_methods.push(BootstrapMethod { method_ref: mref, arguments: move args })
             }
+        } else if aname == "Module" {
+            parse_module_provides(data, mut r, cp_view, mut provides)?
         } else if aname == "InnerClasses" && alen >= 2u64 {
             inner_class_count = read_u16(data, mut r)?
         } else if aname == "RuntimeVisibleAnnotations" {
@@ -822,6 +831,46 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
         bootstrap_methods: move bootstrap_methods,
         annotations: move class_anns,
         inner_class_count,
+        provides: move provides,
+    }
+}
+
+/// @derived JVMS §4.7.25 Module attribute `provides` table
+priv fn parse_module_provides(data: [u8], mut r: Reader, cp: [CpEntry], mut out: Vec<ModuleProvides>) fails { ClassError } {
+    let _name = read_u16(data, mut r)?
+    let _flags = read_u16(data, mut r)?
+    let _version = read_u16(data, mut r)?
+    let require_count = read_u16(data, mut r)?.to_u64()
+    for _ in 0u64..require_count * 3u64 {
+        let _v = read_u16(data, mut r)?
+    }
+    // exports and opens share a layout: index, flags, then a counted list of target modules.
+    for _ in 0u64..2u64 {
+        let n = read_u16(data, mut r)?.to_u64()
+        for _ in 0u64..n {
+            let _index = read_u16(data, mut r)?
+            let _f = read_u16(data, mut r)?
+            let to = read_u16(data, mut r)?.to_u64()
+            for _ in 0u64..to {
+                let _m = read_u16(data, mut r)?
+            }
+        }
+    }
+    let uses = read_u16(data, mut r)?.to_u64()
+    for _ in 0u64..uses {
+        let _u = read_u16(data, mut r)?
+    }
+    let n = read_u16(data, mut r)?.to_u64()
+    for _ in 0u64..n {
+        let si = read_u16(data, mut r)?
+        let service = cp_class_name(cp, si)?
+        let with_count = read_u16(data, mut r)?.to_u64()
+        let providers: Vec<str> = []
+        for _ in 0u64..with_count {
+            let pi = read_u16(data, mut r)?
+            providers.push(cp_class_name(cp, pi)?)
+        }
+        out.push(ModuleProvides { service: move service, providers: move providers })
     }
 }
 
@@ -844,4 +893,88 @@ pub fn has_class_annotation(cf: ClassFile, descriptor: str) -> bool {
         }
     }
     false
+}
+
+/// One class type from a JVMS §4.7.9 generic signature; each argument keeps its own signature text.
+@derive(Eq, Show)
+pub struct GenericType {
+    pub name: str
+    pub args: Vec<str>
+}
+
+/// @derived JVMS §4.7.9.1 ASCII signature delimiter as a byte
+priv fn sig_char(c: u8) -> u8 { c }
+
+/// @derived JVMS §4.7.9.1 end offset of the type signature starting at `i`
+priv fn signature_type_end(sig: str, i: u64) -> u64 {
+    let j = i
+    while j < sig.len() && (sig.byte(j) == sig_char('[') || sig.byte(j) == sig_char('+') || sig.byte(j) == sig_char('-')) {
+        j += 1u64
+    }
+    if j >= sig.len() { return sig.len() }
+    if sig.byte(j) != sig_char('L') && sig.byte(j) != sig_char('T') { return j + 1u64 }
+    let depth = 0u64
+    while j < sig.len() {
+        let c = sig.byte(j)
+        if c == sig_char('<') { depth += 1u64 }
+        if c == sig_char('>') && depth > 0u64 { depth -= 1u64 }
+        if c == sig_char(';') && depth == 0u64 { return j + 1u64 }
+        j += 1u64
+    }
+    sig.len()
+}
+
+/// @derived JVMS §4.7.9.1 ClassTypeSignature (`Lpkg/Outer<..>.Inner<..>;`) sequence; stops at the first non-class type
+pub fn parse_generic_type_list(sig: str) -> Vec<GenericType> {
+    let out: Vec<GenericType> = []
+    let i = 0u64
+    while i < sig.len() && sig.byte(i) == sig_char('L') {
+        let end = signature_type_end(sig, i)
+        let name = std.bytes.Bytes.new()
+        let args: Vec<str> = []
+        let j = i + 1u64
+        while j + 1u64 < end {
+            let c = sig.byte(j)
+            if c == sig_char('<') {
+                args.clear()
+                let k = j + 1u64
+                while k < end && sig.byte(k) != sig_char('>') {
+                    let next = signature_type_end(sig, k)
+                    args.push(sig[k..next].clone())
+                    k = next
+                }
+                j = k + 1u64
+            } else if c == sig_char('.') {
+                name.push_byte(sig_char('$'))
+                args.clear()
+                j += 1u64
+            } else {
+                name.push_byte(c)
+                j += 1u64
+            }
+        }
+        let text = name.to_str() catch { std.Malformed { .. } => "" }
+        out.push(GenericType { name: move text, args: move args })
+        i = end
+    }
+    out
+}
+
+/// @derived JVMS §4.7.9.1 ClassSignature: superclass then superinterfaces, after any formal type parameters
+pub fn parse_class_supertypes(sig: str) -> Vec<GenericType> {
+    if sig.is_empty() { return [] }
+    let start = 0u64
+    if sig.byte(0u64) == sig_char('<') {
+        let depth = 0u64
+        while start < sig.len() {
+            let c = sig.byte(start)
+            start += 1u64
+            if c == sig_char('<') { depth += 1u64 }
+            if c == sig_char('>') {
+                depth -= 1u64
+                if depth == 0u64 { break }
+            }
+        }
+    }
+    parse_generic_type_list(sig[start..sig.len()].clone())
 }

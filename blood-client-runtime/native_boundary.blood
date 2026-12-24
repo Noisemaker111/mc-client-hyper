@@ -491,6 +491,8 @@ pub struct NativeBoundary {
     pub al: OpenAlState
     pub trace: BoundaryTrace
     pub live_gpu: bool
+    /// Names handed out by `dlsym`, indexed by the fake function address each one got.
+    pub symbols: Vec<str>
 }
 
 /// @derived LWJGL3 + Unsafe combined thin native boundary constructor
@@ -502,5 +504,38 @@ pub fn NativeBoundary.new() -> NativeBoundary {
         al: OpenAlState.new(),
         trace: BoundaryTrace.new(),
         live_gpu: false,
+        symbols: [],
     }
+}
+
+/// @derived POSIX dlsym function addresses: each symbol gets its own, so an indirect call can be named
+priv const SYMBOL_BASE_ADDR: u64 = 0x2_0000_0000u64
+
+/// @derived POSIX dlsym: the address standing for `name`
+pub fn NativeBoundary.symbol_address(mut nb: NativeBoundary, name: str) -> u64 {
+    for i in 0u64..nb.symbols.len() {
+        if nb.symbols.view_of()[i] == name { return SYMBOL_BASE_ADDR + i * 16u64 }
+    }
+    nb.symbols.push(name.clone())
+    SYMBOL_BASE_ADDR + (nb.symbols.len() - 1u64) * 16u64
+}
+
+/// @derived POSIX dladdr: the symbol an indirect call's function address stands for
+pub fn NativeBoundary.symbol_name(nb: NativeBoundary, address: u64) -> str {
+    if address < SYMBOL_BASE_ADDR { return "" }
+    let i = (address - SYMBOL_BASE_ADDR) / 16u64
+    if i < nb.symbols.len() { nb.symbols.view_of()[i].clone() } else { "" }
+}
+
+/// @derived POSIX NUL-terminated C string in off-heap memory
+pub fn NativeMemHeap.c_string(h: NativeMemHeap, addr: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let k = 0u64
+    while addr != 0u64 && k < 4096u64 {
+        let c = h.get_u8(addr + k)
+        if c == 0u8 { break }
+        out.push_byte(c)
+        k += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
 }
