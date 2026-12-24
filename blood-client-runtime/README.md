@@ -31,14 +31,16 @@ What is new:
 
 | `probe --gpu`, `temurin-17` jmods | Slice 8 | Slice 9 |
 |---|---:|---:|
-| `1.21.1` bytecode ops | `2,354,682,595` | `2,738,926,233` |
+| `1.21.1` bytecode ops | `2,354,682,595` | `4,412,003,505` |
 | `1.21.1` classes / `<clinit>`s | `3,758` / `1,674` | `3,757` / `1,683` |
+| `26.3` bytecode ops | `147,443,243` | `4,343,115,997` |
+| `26.3` classes / `<clinit>`s | `2,209` / `642` | `2,400` / `771` |
 
-The op counts are not like for like: the runtime now takes Linux paths where Slice 8 took Windows ones. What moved is where it stops.
+The op counts are not like for like: the runtime now takes Linux paths where Slice 8 took Windows ones, and cloned `BitSet`s now do their real work.
 
 Next gaps:
 1. `1.21.1`: past `RenderSystem.<clinit>`, stops at `Class.getResource` (called from `asv.c()`).
-2. `26.3`: before the `clone` fix it ran `3,823,832,126` ops, `2,215` classes, `655` `<clinit>`s (Slice 8: `147,443,243` / `2,209` / `642`), threw `IndexOutOfBoundsException` in `BasePressurePlateBlock.<clinit>`, and stopped in the crash report. The full run after the fix is not measured yet.
+2. `26.3`: past `Bootstrap`, stops at `Math.clamp(long, int, int)`, which the Java 17 modules do not have. Measuring it properly needs item 3's Java 25 gap closed.
 3. `1.21.1` targets Java 21 but is measured on the Java 17 modules; on Java 21 it stops at `Unsafe.staticFieldBase0`. `26.3` targets Java 25, which ships no `.jmod` files; packaged Java 25 modules stop at `MethodHandles.Lookup.lookupClass`.
 4. The probe takes minutes per run (about 3.5 min for `1.21.1` on an idle 8-core server).
 
