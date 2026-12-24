@@ -331,6 +331,8 @@ pub struct JvmHeap {
     pub digests: Vec<MessageDigestData>
     pub var_handles: Vec<VarHandleData>
     pub sys_props: Map<str, str>
+    /// The host environment `java/lang/System.getenv` answers from, taken once at launch.
+    pub env: Map<str, str>
     pub stdout_lines: Vec<str>
     pub log_lines: Vec<str>
 }
@@ -404,6 +406,7 @@ pub fn JvmHeap.new() -> JvmHeap {
         digests: [],
         var_handles: [],
         sys_props: move props,
+        env: Map.new(),
         stdout_lines: [],
         log_lines: [],
     }
@@ -2422,6 +2425,14 @@ pub fn try_dispatch_jdk_boundary(
             let rid = h.alloc_string("\n")
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(.Ref { id: rid }))
+        }
+        if name == "getenv" && desc == "(Ljava/lang/String;)Ljava/lang/String;" {
+            nb.trace.record_handled_m(owner, name, desc)
+            let wanted = heap_val_to_str(h, args[0u64])
+            return match h.env.lookup(wanted) {
+                .Some(v) => .Some(.Some(.Ref { id: h.alloc_string(v.clone()) }))
+                .None => .Some(.Some(jval_null()))
+            }
         }
         if name == "getSecurityManager" {
             nb.trace.record_handled_m(owner, name, desc)

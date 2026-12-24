@@ -140,6 +140,15 @@ priv fn ClientVm.channel_call(mut vm: ClientVm, id: u32, name: str, args: [JvmVa
     if !ch.open {
         return .Some(.Some(vm.throw_io("java/nio/channels/ClosedChannelException", "", caller)?))
     }
+    let positional = (name == "read" || name == "write") && args.len() == 3u64 && args[2u64] is .Long { .. }
+    if positional {
+        let at = match args[2u64] { .Long { v } => v.to_u64(), _ => 0u64 }
+        let moved = FsChannel { raw_fd: ch.raw_fd, pos: at, append: false, open: ch.open, entry: ch.entry }
+        vm.channels.insert(id, moved)
+        let res = vm.channel_call(id, name, [args[0u64], args[1u64]], caller)?
+        vm.channels.insert(id, ch)
+        return res
+    }
     if ch.entry != 0u64 { return vm.entry_channel_call(id, ch, name, args, caller)? }
     let fd = std.os.from_raw(ch.raw_fd)
     let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => 0u64 }
@@ -316,6 +325,16 @@ priv fn ClientVm.byte_buffer_call(mut vm: ClientVm, name: str, desc: str, args: 
         }
         return .Some(.Some(.Ref { id }))
     }
+    if name == "array" && desc == "()[B" && args.len() == 1u64 {
+        // A view moves an owned heap buffer into a byte array both share; that array is `array()`.
+        let source = ref_of(args, 0u64)
+        let view = vm.byte_buffer_view(source, false)
+        if view is .None { return .None }
+        let .ByteBufferObj { idx } = vm.heap.kinds.view_of()[source.to_u64() - 1u64] else { return .None }
+        let backing = vm.heap.byte_buffers.view_of()[idx.to_u64()].backing
+        if backing == 0u32 { return .None }
+        return .Some(.Some(.Ref { id: backing }))
+    }
     if (name == "duplicate" || name == "slice") && args.len() == 1u64 {
         return vm.byte_buffer_view(ref_of(args, 0u64), name == "slice")
     }
@@ -484,7 +503,7 @@ pub fn ClientVm.try_dispatch_fs(
     let first = if provider { 1u64 } else { 0u64 }
     let path = vm.path_arg(args, first)
 
-    if name == "newByteChannel" && provider {
+    if (name == "newByteChannel" || name == "newFileChannel") && provider {
         if first < args.len() { path = vm.raw_path(args[first]) }
         let options = vm.option_names(ref_of(args, 2u64), caller)?
         return .Some(.Some(vm.open_channel(path, options, caller)?))

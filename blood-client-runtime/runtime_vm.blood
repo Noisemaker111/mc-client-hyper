@@ -411,7 +411,16 @@ priv fn ClientVm.try_dispatch_host_collections(mut vm: ClientVm, owner: str, nam
         }
         vm.heap.system_properties_ref
     } else if owner == "java/lang/System" && name == "getenv" && desc == "()Ljava/util/Map;" {
-        vm.new_jdk_object("java/util/HashMap", caller)?
+        let env = vm.new_jdk_object("java/util/HashMap", caller)?
+        let names: Vec<str> = []
+        for k in vm.heap.env.keys_view() { names.push(k.clone()) }
+        for k in names.view_of() {
+            let val = vm.heap.env.lookup(k) ?? ""
+            let kr: JvmVal = .Ref { id: vm.heap.alloc_string(k.clone()) }
+            let vr: JvmVal = .Ref { id: vm.heap.alloc_string(move val) }
+            let _r = vm.invoke_member(false, false, "java/util/HashMap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: env }, kr, vr], caller)?
+        }
+        env
     } else if owner == "java/lang/Module" && name == "getPackages" {
         vm.new_jdk_object("java/util/HashSet", caller)?
     } else if (owner == "java/lang/management/RuntimeMXBean" && name == "getInputArguments")
