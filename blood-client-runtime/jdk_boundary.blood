@@ -201,6 +201,14 @@ pub const OPAQUE_FILE_STORE: u32 = 22u32
 pub const OPAQUE_RUNTIME_MXBEAN: u32 = 23u32
 pub const OPAQUE_MEMORY_USAGE: u32 = 24u32
 pub const OPAQUE_MODULE: u32 = 25u32
+pub const OPAQUE_SCOPED_VALUE: u32 = 26u32
+pub const OPAQUE_SCOPED_VALUE_CARRIER: u32 = 27u32
+
+@derive(Copy)
+pub struct ScopedBinding {
+    pub key: u32
+    pub val: JvmVal
+}
 
 pub struct HeapInstance {
     pub class_id: u32
@@ -322,6 +330,8 @@ pub struct JvmHeap {
     pub short_arrays: Vec<Vec<i16>>
     pub ref_arrays: Vec<RefArrayData>
     pub class_obj_cache: Map<str, u32>
+    pub string_intern_cache: Map<str, u32>
+    pub empty_string_ref: u32
     pub enum_names: Map<u32, str>
     pub enum_ordinals: Map<u32, i32>
     pub weak_referents: Map<u32, JvmVal>
@@ -335,6 +345,7 @@ pub struct JvmHeap {
     pub boxed_int_cache: Map<i32, u32>
     pub thread_locals: Vec<JvmVal>
     pub tls_values: Map<u32, JvmVal>
+    pub scoped_carriers: Map<u32, Vec<ScopedBinding>>
     pub digests: Vec<MessageDigestData>
     pub var_handles: Vec<VarHandleData>
     pub sys_props: Map<str, str>
@@ -398,6 +409,8 @@ pub fn JvmHeap.new() -> JvmHeap {
         short_arrays: [],
         ref_arrays: [],
         class_obj_cache: Map.new(),
+        string_intern_cache: Map.new(),
+        empty_string_ref: 0u32,
         enum_names: Map.new(),
         enum_ordinals: Map.new(),
         weak_referents: Map.new(),
@@ -411,6 +424,7 @@ pub fn JvmHeap.new() -> JvmHeap {
         boxed_int_cache: Map.new(),
         thread_locals: [],
         tls_values: Map.new(),
+        scoped_carriers: Map.new(),
         digests: [],
         var_handles: [],
         sys_props: move props,
@@ -481,6 +495,25 @@ pub fn JvmHeap.alloc_string(mut h: JvmHeap, move text: str) -> u32 {
     h.strings.push(move text)
     h.kinds.push(.StringObj { idx })
     h.kinds.len().to_u32()
+}
+
+/// @derived JLS §3.10.5 canonical string interning table for ldc constants and String.intern()
+pub fn JvmHeap.intern_string(mut h: JvmHeap, text: str) -> u32 {
+    if text.is_empty() {
+        if h.empty_string_ref != 0u32 {
+            return h.empty_string_ref
+        }
+        let id = h.alloc_string("")
+        h.empty_string_ref = id
+        h.string_intern_cache.insert("", id)
+        return id
+    }
+    if h.string_intern_cache.lookup(text) is .Some(existing) {
+        return existing
+    }
+    let id = h.alloc_string(text.clone())
+    h.string_intern_cache.insert(text.clone(), id)
+    id
 }
 
 /// @derived java/lang/StringBuilder heap allocation helper
@@ -2693,8 +2726,12 @@ pub fn try_dispatch_jdk_boundary(
             let r = if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
             return .Some(.Some(jval_int(r)))
         }
-        if name == "toString" || name == "intern" {
+        if name == "toString" {
             return .Some(.Some(args[0u64]))
+        }
+        if name == "intern" {
+            let s = heap_val_to_str(h, args[0u64])
+            return .Some(.Some(.Ref { id: h.intern_string(s) }))
         }
         if try_dispatch_string_ext(mut h, mut nb, name, desc, args) is .Some(res) {
             return .Some(res)
@@ -2928,7 +2965,7 @@ pub fn try_dispatch_jdk_boundary(
             }
             return .Some(.Some(jval_null()))
         }
-        if name == "getClassLoader" {
+        if name == "getClassLoader" || name == "getClassLoader0" {
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_CLASS_LOADER) }))
         }
@@ -3184,6 +3221,29 @@ pub fn try_dispatch_jdk_boundary(
             let cid = h.intern_class_obj(cls)
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(.Ref { id: cid }))
+        }
+        if name == "getModifiers" {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "setAccessible" {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.None)
+        }
+        if name == "trySetAccessible" {
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(jval_int(1i32)))
+        }
+        if name == "getDeclaringClass" {
+            let cls = match args[0u64] {
+                .Ref { id } if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] {
+                    .ReflectCtorObj { idx } => h.reflect_ctors.view_of()[idx.to_u64()].owner.clone()
+                    _ => "java/lang/Object"
+                }
+                _ => "java/lang/Object"
+            }
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.Some(.Ref { id: h.intern_class_obj(cls) }))
         }
         if name == "newInstance" && args.len() >= 2u64 {
             let cls = match args[0u64] {
@@ -3865,7 +3925,7 @@ priv fn try_dispatch_jdk_collections_and_math(
     }
 
     // ── java/util/{ArrayList,LinkedList,List,Collection,HashMap,LinkedHashMap,Map,HashSet,LinkedHashSet,Set,Collections,Iterator,Optional,OptionalInt} ──
-    if owner == "java/util/ArrayList" || owner == "java/util/LinkedList" || owner == "java/util/List" || owner == "java/util/Collection" || owner == "java/lang/Iterable" {
+    if owner == "java/util/ArrayList" || owner == "java/util/LinkedList" || owner == "java/util/List" || owner == "java/util/Collection" || owner == "java/util/SequencedCollection" || owner == "java/lang/Iterable" {
         if name == "listIterator" {
             if args[0u64] is .Ref { id } && id > 0u32 {
                 if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
@@ -3949,13 +4009,104 @@ priv fn try_dispatch_jdk_collections_and_math(
                 }
             }
         }
+        if (name == "getFirst" || name == "getLast") && args.len() >= 1u64 {
+            if args[0u64] is .Ref { id } && id > 0u32 {
+                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
+                    let lst = h.array_lists.view_of()[idx.to_u64()].view_of()
+                    if !lst.is_empty() {
+                        let pos = if name == "getFirst" { 0u64 } else { lst.len() - 1u64 }
+                        return .Some(.Some(lst[pos]))
+                    }
+                }
+            }
+        }
+        if (name == "addFirst" || name == "addLast") && args.len() >= 2u64 {
+            if args[0u64] is .Ref { id } && id > 0u32 {
+                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
+                    let iu = idx.to_u64()
+                    if name == "addLast" {
+                        h.array_lists[iu].push(args[1u64])
+                    } else {
+                        let next_lst: Vec<JvmVal> = [args[1u64]]
+                        for it in h.array_lists.view_of()[iu].view_of() { next_lst.push(it) }
+                        h.array_lists[iu] = move next_lst
+                    }
+                    return .Some(.None)
+                }
+            }
+        }
+        if (name == "removeFirst" || name == "removeLast") && args.len() >= 1u64 {
+            if args[0u64] is .Ref { id } && id > 0u32 {
+                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
+                    let iu = idx.to_u64()
+                    let lst = h.array_lists.view_of()[iu].view_of()
+                    if !lst.is_empty() {
+                        if name == "removeLast" {
+                            let v = h.array_lists[iu].pop() ?? jval_null()
+                            return .Some(.Some(v))
+                        }
+                        let v = lst[0u64]
+                        let next_lst: Vec<JvmVal> = []
+                        for k in 1u64..lst.len() { next_lst.push(lst[k]) }
+                        h.array_lists[iu] = move next_lst
+                        return .Some(.Some(v))
+                    }
+                }
+            }
+        }
+        if name == "reversed" && args.len() >= 1u64 {
+            if args[0u64] is .Ref { id } && id > 0u32 {
+                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
+                    let rev: Vec<JvmVal> = []
+                    let k = h.array_lists.view_of()[idx.to_u64()].len()
+                    while k > 0u64 {
+                        k -= 1u64
+                        rev.push(h.array_lists.view_of()[idx.to_u64()].view_of()[k])
+                    }
+                    let nid = h.alloc_array_list()
+                    if h.kinds.view_of()[nid.to_u64() - 1u64] is .ArrayListObj { idx: di } {
+                        h.array_lists[di.to_u64()] = move rev
+                    }
+                    return .Some(.Some(.Ref { id: nid }))
+                }
+            }
+        }
+        if (name == "indexOf" || name == "lastIndexOf") && args.len() >= 2u64 {
+            if args[0u64] is .Ref { id } && id > 0u32 {
+                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
+                    let items = h.array_lists.view_of()[idx.to_u64()].view_of()
+                    let found: i32 = -1i32
+                    if name == "indexOf" {
+                        for k in 0u64..items.len() {
+                            if heap_val_equals(h, items[k], args[1u64]) {
+                                found = k.to_i32()
+                                break
+                            }
+                        }
+                    } else {
+                        let k = items.len()
+                        while k > 0u64 {
+                            k -= 1u64
+                            if heap_val_equals(h, items[k], args[1u64]) {
+                                found = k.to_i32()
+                                break
+                            }
+                        }
+                    }
+                    return .Some(.Some(jval_int(found)))
+                }
+            }
+        }
         if name == "set" && args.len() >= 3u64 {
             if args[0u64] is .Ref { id } && id > 0u32 {
                 if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
+                    let iu = idx.to_u64()
                     let i = match args[1u64] { .Int { v } => v.to_u64(), _ => 0u64 }
-                    let prev = h.array_lists.view_of()[idx.to_u64()].view_of()[i]
-                    h.array_lists[idx.to_u64()][i] = args[2u64]
-                    return .Some(.Some(prev))
+                    if i < h.array_lists.view_of()[iu].len() {
+                        let prev = h.array_lists.view_of()[iu].view_of()[i]
+                        h.array_lists[iu][i] = args[2u64]
+                        return .Some(.Some(prev))
+                    }
                 }
             }
         }
@@ -4109,7 +4260,7 @@ priv fn try_dispatch_jdk_collections_and_math(
         }
     }
 
-    if owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/TreeSet" || owner == "java/util/Set" || owner == "java/util/SortedSet" {
+    if owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/TreeSet" || owner == "java/util/Set" || owner == "java/util/SortedSet" || owner == "java/util/SequencedSet" {
         if name == "<init>" {
             if args.len() >= 2u64 && desc == "(Ljava/util/Collection;)V" {
                 if args[0u64] is .Ref { id: dst_id } && dst_id > 0u32 && args[1u64] is .Ref { id: src_id } && src_id > 0u32 {
@@ -4160,7 +4311,7 @@ priv fn try_dispatch_jdk_collections_and_math(
         }
     }
 
-    if owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/TreeMap" || owner == "java/util/IdentityHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Map" || owner == "java/util/SortedMap" {
+    if owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/TreeMap" || owner == "java/util/IdentityHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Map" || owner == "java/util/SortedMap" || owner == "java/util/SequencedMap" {
         if name == "<init>" {
             return .Some(.None)
         }
@@ -4435,7 +4586,7 @@ priv fn try_dispatch_jdk_collections_and_math(
         }
         if a_is_root && (name == "getLanguage" || name == "getCountry" || name == "getVariant" || name == "getScript" || name == "toString") {
             nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(.Ref { id: h.alloc_string("") }))
+            return .Some(.Some(.Ref { id: h.intern_string("") }))
         }
         if a_is_root && name == "hashCode" {
             nb.trace.record_handled_m(owner, name, desc)
@@ -5402,7 +5553,7 @@ priv fn try_dispatch_jdk_runtime_and_io(
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(jval_int(1i32)))
         }
-        if name == "GetLastError" || name == "nGetModuleFileName" {
+        if name == "GetLastError" || name == "getLastError" || name == "nGetModuleFileName" {
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(jval_int(0i32)))
         }
@@ -5414,6 +5565,78 @@ priv fn try_dispatch_jdk_runtime_and_io(
     if owner == "java/nio/ByteOrder" && name == "nativeOrder" {
         nb.trace.record_handled_m(owner, name, desc)
         return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_BYTEORDER_LE) }))
+    }
+    if owner == "java/lang/StackTraceElement" && name == "isHashedInJavaBase" {
+        nb.trace.record_handled_m(owner, name, desc)
+        return .Some(.Some(jval_int(0i32)))
+    }
+    if owner == "java/lang/ScopedValue" {
+        nb.trace.record_handled_m(owner, name, desc)
+        if name == "newInstance" {
+            return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_SCOPED_VALUE) }))
+        }
+        if name == "isBound" && !args.is_empty() {
+            let bound = match args[0u64] {
+                .Ref { id } if id > 0u32 => h.tls_values.contains(id)
+                _ => false
+            }
+            return .Some(.Some(jval_int(if bound { 1i32 } else { 0i32 })))
+        }
+        if name == "get" && !args.is_empty() {
+            if args[0u64] is .Ref { id } && id > 0u32 {
+                if h.tls_values.lookup(id) is .Some(v) {
+                    return .Some(.Some(v))
+                }
+            }
+            return .Some(.Some(jval_null()))
+        }
+        if name == "orElse" && args.len() >= 2u64 {
+            if args[0u64] is .Ref { id } && id > 0u32 {
+                if h.tls_values.lookup(id) is .Some(v) {
+                    return .Some(.Some(v))
+                }
+            }
+            return .Some(.Some(args[1u64]))
+        }
+        if name == "where" && args.len() >= 2u64 {
+            let cid = h.alloc_opaque(OPAQUE_SCOPED_VALUE_CARRIER)
+            let kid = match args[0u64] { .Ref { id } => id, _ => 0u32 }
+            let list: Vec<ScopedBinding> = [ScopedBinding { key: kid, val: args[1u64] }]
+            h.scoped_carriers.insert(cid, move list)
+            return .Some(.Some(.Ref { id: cid }))
+        }
+    }
+    if owner == "java/lang/ScopedValue$$Carrier" {
+        nb.trace.record_handled_m(owner, name, desc)
+        if name == "where" && args.len() >= 3u64 {
+            let prev_cid = match args[0u64] { .Ref { id } => id, _ => 0u32 }
+            let kid = match args[1u64] { .Ref { id } => id, _ => 0u32 }
+            let next_list: Vec<ScopedBinding> = []
+            if h.scoped_carriers.get_view(prev_cid) is .Some(pv) {
+                for b in pv.view_of() {
+                    next_list.push(b)
+                }
+            }
+            next_list.push(ScopedBinding { key: kid, val: args[2u64] })
+            let cid = h.alloc_opaque(OPAQUE_SCOPED_VALUE_CARRIER)
+            h.scoped_carriers.insert(cid, move next_list)
+            return .Some(.Some(.Ref { id: cid }))
+        }
+        if name == "get" && args.len() >= 2u64 {
+            let cid = match args[0u64] { .Ref { id } => id, _ => 0u32 }
+            let kid = match args[1u64] { .Ref { id } => id, _ => 0u32 }
+            if h.scoped_carriers.get_view(cid) is .Some(pv) {
+                let k = pv.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    let b = pv.view_of()[k]
+                    if b.key == kid {
+                        return .Some(.Some(b.val))
+                    }
+                }
+            }
+            return .Some(.Some(jval_null()))
+        }
     }
 
     // ── org/slf4j/LoggerFactory, ILoggerFactory, MarkerFactory & Logger (thin logging sink) ──
