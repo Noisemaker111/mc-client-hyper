@@ -14,6 +14,9 @@ import tempfile
 PRIVATE_ROOTS = {".local", "decompiled", "minecraft", "assets", "run", "logs"}
 PRIVATE_EXTENSIONS = {".jar", ".class", ".jfr", ".hprof", ".java"}
 ORIGINAL_JDK_TOOLS = {
+    # Original window checks calling only LWJGL's public API (compared between real Java and blood-client-runtime).
+    "blood-client-runtime/probe/GlWindow.java",
+    "blood-client-runtime/probe/SdlWindow.java",
     # Original observer of public Paper API events, with no server implementation code.
     "tools/fixtures/paper-trace-plugin/PaperTrace.java",
     "tools/JfrSummary.java",
