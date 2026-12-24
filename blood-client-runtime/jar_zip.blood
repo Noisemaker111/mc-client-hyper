@@ -22,6 +22,14 @@ pub struct TolerantZipEntry {
 pub enum JarArchive {
     Strict { archive: zip.Archive }
     Tolerant { entries: Vec<TolerantZipEntry>, index: Map<str, u64> }
+    /// One module of a JDK runtime image (`jimage.blood`): stored resources concatenated in `data`.
+    Image { data: Vec<u8>, entries: Vec<ImageEntry> }
+}
+
+pub struct ImageEntry {
+    pub path: str
+    pub offset: u64
+    pub size: u64
 }
 
 pub struct JarDecodeScratch {
@@ -304,6 +312,7 @@ pub fn JarArchive.len(a: JarArchive) -> u64 {
     match a {
         .Strict { archive } => archive.entries().len()
         .Tolerant { entries, .. } => entries.len()
+        .Image { entries, .. } => entries.len()
     }
 }
 
@@ -312,6 +321,7 @@ pub fn JarArchive.entry_path(a: JarArchive, idx: u64) -> str {
     match a {
         .Strict { archive } => archive.entries()[idx].path.clone()
         .Tolerant { entries, .. } => entries.view_of()[idx].path.clone()
+        .Image { entries, .. } => entries.view_of()[idx].path.clone()
     }
 }
 
@@ -386,6 +396,13 @@ pub fn JarArchive.bytes_at_into(
     match a {
         .Strict { archive } => archive.bytes_at_into(idx, opts, mut scratch.strict, mut out)?
         .Tolerant { entries, .. } => decode_tolerant_entry_into(entries.view_of()[idx], opts, mut scratch, mut out)?
+        .Image { data, entries } => {
+            let e = entries.view_of()[idx]
+            for b in data.view_of()[e.offset..e.offset + e.size] {
+                out.push(b)
+            }
+            e.size
+        }
     }
 }
 
@@ -401,6 +418,18 @@ pub fn JarArchive.bytes(a: JarArchive, path: str, opts: zip.Options) -> Vec<u8> 
             let out: Vec<u8> = Vec.with_capacity(entries.view_of()[idx].uncompressed_size)
             let _n = decode_tolerant_entry_into(entries.view_of()[idx], opts, mut scratch, mut out)?
             out
+        }
+        .Image { data, entries } => {
+            for e in entries.view_of() {
+                if e.path == path {
+                    let out: Vec<u8> = Vec.with_capacity(e.size)
+                    for b in data.view_of()[e.offset..e.offset + e.size] {
+                        out.push(b)
+                    }
+                    return move out
+                }
+            }
+            fail zip.Error.Missing
         }
     }
 }
@@ -478,6 +507,17 @@ pub fn ClasspathIndex.add_archive_file(
     let raw = std.sys.Fs.read(file_path)?
     let opts = jar_zip_options()
     let archive = JarArchive.open(raw.view_of(), opts)?
+    cp.add_archive(file_path, category, is_jmod, move archive)
+}
+
+/// @derived OpenJDK java/lang/ClassLoader archive indexing; JDK modules (`is_jmod`) keep resources under `classes/`
+pub fn ClasspathIndex.add_archive(
+    mut cp: ClasspathIndex,
+    file_path: str,
+    category: str,
+    is_jmod: bool,
+    move archive: JarArchive,
+) -> u64 {
     let arch_idx = cp.archives.len().to_u32()
     let n = archive.len()
     let added: u64 = 0u64

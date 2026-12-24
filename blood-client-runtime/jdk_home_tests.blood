@@ -1,0 +1,87 @@
+/// Unit tests for the jimage reader and the data-driven JDK requirement.
+namespace client_runtime
+
+/// @derived OpenJDK libjimage 1.0 layout: a one-resource image built field by field
+priv fn tiny_image(compressed_size: u64) -> Vec<u8> {
+    // String table: "" , "java.base", "java/lang", "Object", "class"
+    let strings = std.bytes.Bytes.new()
+    strings.push_byte(0u8)
+    strings.push_str("java.base")
+    strings.push_byte(0u8)
+    strings.push_str("java/lang")
+    strings.push_byte(0u8)
+    strings.push_str("Object")
+    strings.push_byte(0u8)
+    strings.push_str("class")
+    strings.push_byte(0u8)
+    let loc = std.bytes.Bytes.new()
+    // (kind << 3 | length - 1, value): module@1, parent@11, base@21, extension@28, offset 0, compressed, size 4
+    let attrs: Vec<(u8, u64)> = [(1u8, 1u64), (2u8, 11u64), (3u8, 21u64), (4u8, 28u64), (5u8, 0u64), (6u8, compressed_size), (7u8, 4u64)]
+    for a in attrs.view_of() {
+        let (kind, v) = a.clone()
+        loc.push_byte(kind << 3u8)
+        loc.push_byte(v.to_u8())
+    }
+    loc.push_byte(0u8)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0xcafedadau32)
+    out.push_u32_le(0x00010000u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(loc.len().to_u32())
+    out.push_u32_le(strings.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(loc.view_of())
+    out.push_bytes(strings.view_of())
+    out.push_str("abcd")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "jimage reader yields each module's resources under classes/" {
+    let image = tiny_image(0u64)
+    let modules = try { read_jdk_image(image.view_of())? } catch { ImageError.Bad { why } => [] }
+    assert(modules.len() == 1u64)
+    let m = modules.view_of()[0u64]
+    assert(m.name == "java.base")
+    assert(m.archive.entry_path(0u64) == "classes/java/lang/Object.class")
+    let bytes = try { m.archive.bytes("classes/java/lang/Object.class", jar_zip_options())? } catch { _ => [] }
+    assert(bytes.len() == 4u64 && bytes.view_of()[0u64] == 97u8)
+}
+
+test "jimage reader refuses compressed resources and other files" {
+    let compressed = tiny_image(3u64)
+    let why = try {
+        let _m = read_jdk_image(compressed.view_of())?
+        ""
+    } catch { ImageError.Bad { why } => why.clone() }
+    assert(why.contains("compressed"))
+    let junk: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let why2 = try {
+        let _m = read_jdk_image(junk.view_of())?
+        ""
+    } catch { ImageError.Bad { why } => why.clone() }
+    assert(why2.contains("jimage"))
+}
+
+/// @derived Mojang `version.json` + JVMS §4.1 header of a main class
+priv fn client_archive(version_json: str, class_major: u8) -> ClasspathIndex {
+    let data = std.bytes.Bytes.new()
+    data.push_str(version_json)
+    let json_len = data.len()
+    data.push_bytes([0xcau8, 0xfeu8, 0xbau8, 0xbeu8, 0u8, 0u8, 0u8, class_major])
+    let entries: Vec<ImageEntry> = [ImageEntry { path: "Main.class", offset: json_len, size: 8u64 }]
+    if json_len > 0u64 {
+        entries.push(ImageEntry { path: "version.json", offset: 0u64, size: json_len })
+    }
+    let cp = ClasspathIndex.new()
+    let _n = cp.add_archive("client.jar", "client.jar", false, JarArchive.Image { data: std.bytes.Bytes.into_vec(move data), entries: move entries })
+    cp
+}
+
+test "required Java comes from version.json, else the main class major version" {
+    assert((required_java_major(client_archive("{\"java_version\": 25}", 65u8), "Main") ?? 0u64) == 25u64)
+    assert((required_java_major(client_archive("", 65u8), "Main") ?? 0u64) == 21u64)
+    assert(required_java_major(client_archive("", 65u8), "Absent").is_none())
+}

@@ -1,0 +1,160 @@
+/// Picks the JDK a client runs against from the client's own data: Mojang's `version.json`
+/// `java_version` in `client.jar`, else the main class's classfile major version.
+/// No per-game version constants: only a JDK of exactly that release is accepted.
+namespace client_runtime
+
+pub struct JdkHome {
+    pub home: str
+    pub major: u64
+    pub version: str
+    pub runtime_version: str
+}
+
+pub struct JdkSearch {
+    pub found: Option<JdkHome>
+    /// Every JDK looked at that was not the required one, for the failure message.
+    pub rejected: Vec<str>
+}
+
+/// @derived JVMS §4.1 major version (45 = Java 1) and Mojang `version.json` `java_version`
+pub fn required_java_major(cp: ClasspathIndex, main_class: str) -> Option<u64> {
+    for a in cp.archives.view_of() {
+        if a.category == "client.jar" {
+            let raw = a.archive.bytes("version.json", jar_zip_options()) catch { _ => continue }
+            let major = try {
+                std.json.Cursor.new(raw.view_of()).field("java_version")?.as_u64()?
+            } catch {
+                std.json.Bad { .. } => 0u64
+            }
+            if major > 0u64 {
+                return .Some(major)
+            }
+        }
+    }
+    let scratch = JarDecodeScratch.new()
+    let found = cp.read_class_bytes(main_class, mut scratch) catch { _ => .None }
+    let .Some((bytes, _cat)) = found else {
+        return .None
+    }
+    if bytes.len() < 8u64 {
+        return .None
+    }
+    let major = (bytes.view_of()[6u64].to_u64() << 8u64) | bytes.view_of()[7u64].to_u64()
+    if major < 49u64 { .None } else { .Some(major - 44u64) }
+}
+
+/// @derived JDK `release` file `KEY="value"` lines
+priv fn release_value(text: str, key: str) -> str {
+    let prefix = "$key=\""
+    for line in text.lines().view_of() {
+        if line.starts_with(prefix) && line.len() > prefix.len() {
+            return line[prefix.len()..line.len() - 1u64].clone()
+        }
+    }
+    ""
+}
+
+/// @derived JEP 223 version string: the leading integer is the feature release
+priv fn feature_release(version: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < version.len() && version.byte(i) >= 48u8 && version.byte(i) <= 57u8 {
+        n = n * 10u64 + (version.byte(i) - 48u8).to_u64()
+        i += 1u64
+    }
+    n
+}
+
+/// @derived JDK home layout: `release` plus the `lib/modules` runtime image
+priv fn inspect_jdk(home: str, major: u64, mut rejected: Vec<str>) -> Option<JdkHome> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(home, "release")) catch {
+        std.sys.IoError { .. } => {
+            rejected.push("$home (no readable release file)")
+            return .None
+        }
+        std.Malformed { .. } => {
+            rejected.push("$home (release file is not UTF-8)")
+            return .None
+        }
+    }
+    let version = release_value(text, "JAVA_VERSION")
+    if feature_release(version) != major {
+        rejected.push("$home (Java $version)")
+        return .None
+    }
+    let has_image = std.sys.Fs.exists(std.path.join(home, "lib/modules")) catch { std.sys.IoError { .. } => false }
+    if !has_image {
+        rejected.push("$home (Java $version, no lib/modules)")
+        return .None
+    }
+    let runtime_version = release_value(text, "JAVA_RUNTIME_VERSION")
+    let full = if runtime_version.is_empty() { version.clone() } else { move runtime_version }
+    .Some(JdkHome { home: home.clone(), major, version: move version, runtime_version: move full })
+}
+
+/// @derived JDK vendor install roots (Linux, mise, macOS, Windows, Mojang launcher `runtime/`)
+priv fn jdk_candidates() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("JAVA_HOME") is .Some(h) {
+        out.push(h.clone())
+    }
+    let roots: Vec<(str, str)> = [
+        ("/usr/lib/jvm", ""),
+        ("/Library/Java/JavaVirtualMachines", "Contents/Home"),
+        ("C:/Program Files/Java", ""),
+        ("C:/Program Files/Eclipse Adoptium", ""),
+    ]
+    if std.sys.Env.var("HOME") is .Some(home) {
+        roots.push((std.path.join(home, ".local/share/mise/installs/java"), ""))
+        roots.push((std.path.join(home, ".sdkman/candidates/java"), ""))
+    }
+    for r in roots.view_of() {
+        let (root, sub) = r.clone()
+        let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => continue }
+        let found: Vec<str> = []
+        for e in entries.view_of() {
+            let p = std.path.join(root, e.name)
+            found.push(if sub.is_empty() { move p } else { std.path.join(p, sub) })
+        }
+        found.sort()
+        for p in found.view_of() {
+            out.push(p.clone())
+        }
+    }
+    move out
+}
+
+/// @derived OpenJDK `java.home` selection: an explicit `--jdk` must match, otherwise search installed JDKs
+pub fn find_jdk(major: u64, explicit: str) -> JdkSearch needs { std.sys.Env, std.sys.Fs } {
+    let rejected: Vec<str> = []
+    let candidates: Vec<str> = if explicit.is_empty() { jdk_candidates() } else { [explicit.clone()] }
+    for c in candidates.view_of() {
+        if inspect_jdk(c, major, mut rejected) is .Some(jdk) {
+            return JdkSearch { found: .Some(jdk.clone()), rejected: move rejected }
+        }
+    }
+    JdkSearch { found: .None, rejected: move rejected }
+}
+
+/// @derived java/lang/System standard properties that describe the running JDK
+pub fn apply_jdk_properties(mut heap: JvmHeap, jdk: JdkHome) {
+    heap.sys_props.insert("java.home", jdk.home.clone())
+    heap.sys_props.insert("java.version", jdk.version.clone())
+    heap.sys_props.insert("java.runtime.version", jdk.runtime_version.clone())
+    heap.sys_props.insert("java.vm.version", jdk.runtime_version.clone())
+    heap.sys_props.insert("java.specification.version", "${jdk.major}")
+    heap.sys_props.insert("java.class.version", "${jdk.major + 44u64}.0")
+}
+
+/// @derived OpenJDK jimage module set indexed into the lazy classpath
+pub fn index_jdk(mut cp: ClasspathIndex, jdk: JdkHome) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, ImageError } {
+    let image_path = std.path.join(jdk.home, "lib/modules")
+    let raw = std.sys.Fs.read(image_path)?
+    let modules = read_jdk_image(raw.view_of())?
+    let added = 0u64
+    while !modules.is_empty() {
+        let m = modules.pop() catch { NotFound => break }
+        added += cp.add_archive("$image_path/${m.name}", "jmods", true, move m.archive)
+    }
+    added
+}

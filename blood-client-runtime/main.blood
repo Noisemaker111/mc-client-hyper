@@ -1,6 +1,6 @@
 /// CLI entrypoint for `blood-client-runtime`:
-/// - `census --client-dir <DIR> [--pack <DIR>] [--jmods <DIR>] [--jar <JAR>]`
-/// - `probe --client-dir <DIR> [--pack <DIR>] [--jmods <DIR>] [--jar <JAR>] [--main-class <CLS>] [--max-steps N] [-- <mc-args...>]`
+/// - `census --client-dir <DIR> [--pack <DIR>] [--jar <JAR>]`
+/// - `probe --client-dir <DIR> [--pack <DIR>] [--jdk <JAVA_HOME>] [--jar <JAR>] [--main-class <CLS>] [--max-steps N] [-- <mc-args...>]`
 /// - `verify-boundary` — self-verifies the thin native boundary layer (`MemoryUtil`, `Unsafe`, `GLFW`, `GL`, `OpenAL`)
 namespace client_runtime
 
@@ -35,7 +35,7 @@ priv struct CliOpts {
     client_dir: str
     explicit_jar: str
     pack_dir: str
-    jmods_dir: str
+    jdk: str
     main_class: str
     max_steps: u64
     live_gpu: bool
@@ -44,6 +44,8 @@ priv struct CliOpts {
     width: i32
     height: i32
     mc_args: Vec<str>
+    /// First argument no command understands.
+    unknown: str
 }
 
 /// @derived POSIX CLI option parser for version-agnostic client runtime invocation
@@ -51,7 +53,8 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
     let client_dir: str = ""
     let explicit_jar: str = ""
     let pack_dir: str = ""
-    let jmods_dir: str = ""
+    let jdk: str = ""
+    let unknown: str = ""
     let main_class: str = ""
     let max_steps: u64 = 250_000u64
     let live_gpu = false
@@ -94,8 +97,8 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
         } else if a == "--pack" && i + 1u64 < args.len() {
             pack_dir = args[i + 1u64].clone()
             i += 2u64
-        } else if a == "--jmods" && i + 1u64 < args.len() {
-            jmods_dir = args[i + 1u64].clone()
+        } else if a == "--jdk" && i + 1u64 < args.len() {
+            jdk = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--main-class" && i + 1u64 < args.len() {
             main_class = args[i + 1u64].clone()
@@ -104,6 +107,9 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
             max_steps = std.num.parse_u64(args[i + 1u64]) catch { std.Malformed { .. } | std.Overflow { .. } => 250_000u64 }
             i += 2u64
         } else {
+            if i > 0u64 && unknown.is_empty() {
+                unknown = a.clone()
+            }
             i += 1u64
         }
     }
@@ -111,7 +117,8 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
         client_dir: move client_dir,
         explicit_jar: move explicit_jar,
         pack_dir: move pack_dir,
-        jmods_dir: move jmods_dir,
+        jdk: move jdk,
+        unknown: move unknown,
         main_class: move main_class,
         max_steps,
         live_gpu,
@@ -134,7 +141,6 @@ priv fn cmd_census(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
         client_dir: opts.client_dir,
         explicit_jar: opts.explicit_jar,
         pack_dir: opts.pack_dir,
-        jmods_dir: opts.jmods_dir,
         explicit_main: opts.main_class,
     })?
     let report = run_client_census(install)
@@ -143,10 +149,14 @@ priv fn cmd_census(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
 }
 
 /// @derived net/minecraft/client/main/Main live bytecode bootstrap probe CLI subcommand
-priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, GlWglHost } fails { std.sys.IoError } {
+priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, GlWglHost } fails { std.sys.IoError } {
     let opts = parse_cli_opts(args)
+    if !opts.unknown.is_empty() {
+        write_line("probe: unknown or incomplete argument '${opts.unknown}'")?
+        return 1u8
+    }
     if opts.client_dir.is_empty() && opts.explicit_jar.is_empty() {
-        write_line("usage: blood-client-runtime probe --client-dir <DIR> [--pack <DIR>] [--jmods <DIR>] [--jar <JAR>] [--main-class <CLS>] [--max-steps N] [-- <mc-args...>]")?
+        write_line("usage: blood-client-runtime probe --client-dir <DIR> [--pack <DIR>] [--jdk <JAVA_HOME>] [--jar <JAR>] [--main-class <CLS>] [--max-steps N] [-- <mc-args...>]")?
         return 1u8
     }
     let t0 = std.perf.now_ns()
@@ -154,7 +164,6 @@ priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, GlWglHos
         client_dir: opts.client_dir,
         explicit_jar: opts.explicit_jar,
         pack_dir: opts.pack_dir,
-        jmods_dir: opts.jmods_dir,
         explicit_main: opts.main_class,
     })?
     let cp = ClasspathIndex.new()
@@ -185,15 +194,28 @@ priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, GlWglHos
             | zip.Error.Missing => 0u64
         }
     }
-    for jm in install.jmod_files.view_of() {
-        let _n = cp.add_archive_file(jm, "jmods", true) catch {
-            std.sys.IoError { .. } | zip.Error.Malformed | zip.Error.Truncated | zip.Error.DuplicateEntry | zip.Error.Overlap
-            | zip.Error.CrcMismatch | zip.Error.SizeMismatch | zip.Error.ArchiveTooLarge { .. }
-            | zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. }
-            | zip.Error.InflatedTooLarge { .. } | zip.Error.InvalidName { .. } | zip.Error.Unsupported { .. }
-            | zip.Error.Missing => 0u64
-        }
+    let .Some(java_major) = required_java_major(cp, install.main_class) else {
+        write_line("probe: cannot tell which Java this client needs (no version.json java_version in client.jar and no class ${install.main_class})")?
+        return 1u8
     }
+    let search = find_jdk(java_major, opts.jdk)
+    let .Some(jdk) = search.found else {
+        write_line("probe: this client needs Java $java_major and no matching JDK was found; install one, set JAVA_HOME or pass --jdk <JAVA_HOME>")?
+        for r in search.rejected.view_of() {
+            write_line("  looked at $r")?
+        }
+        return 1u8
+    }
+    try {
+        let _n = index_jdk(mut cp, jdk)?
+    } catch {
+        ImageError.Bad { why } => {
+            write_line("probe: cannot read ${jdk.home}/lib/modules: $why")?
+            return 1u8
+        }
+        _ => ?
+    }
+    write_line("JDK ${jdk.version} (required Java $java_major) from ${jdk.home}")?
     let t_idx = std.perf.now_ns()
     let idx_ms = (t_idx - t0).to_f64() / 1_000_000.0f64
 
@@ -202,6 +224,7 @@ priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, GlWglHos
     write_line("CLASSPATH_INDEXED archives=${cp.archives.len()} classes=${cp.total_classes_indexed} (jmod_classes=${cp.jmod_classes_indexed}) resources=${cp.total_resources_indexed} | index_ms=$idx_ms")?
 
     let vm = ClientVm.new(move cp, opts.max_steps)
+    apply_jdk_properties(mut vm.heap, jdk)
     vm.boundary.live_gpu = opts.live_gpu
     vm.prof_methods = opts.profile_methods
     let mc_args: Vec<str> = if opts.mc_args.is_empty() {
@@ -430,7 +453,7 @@ pub fn main() -> u8 {
         try {
             if args.is_empty() {
                 write_line("blood-client-runtime: pure-Blood real Minecraft client.jar + modpack bytecode runtime")?
-                write_line("commands: census --client-dir <DIR> [--pack <DIR>] | probe --client-dir <DIR> [--pack <DIR>] [--jmods <DIR>] [--max-steps N] [--gpu] [-- <mc-args...>] | verify-boundary | verify-gl [--width 1920] [--height 1080] [--dump-png <PATH>]")?
+                write_line("commands: census --client-dir <DIR> [--pack <DIR>] | probe --client-dir <DIR> [--pack <DIR>] [--jdk <JAVA_HOME>] [--max-steps N] [--gpu] [-- <mc-args...>] | verify-boundary | verify-gl [--width 1920] [--height 1080] [--dump-png <PATH>]")?
                 return 0u8
             }
             let cmd = args[0u64]

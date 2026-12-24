@@ -1,0 +1,143 @@
+/// JDK runtime image (`<java-home>/lib/modules`, jimage 1.0) reader.
+/// Every installed JDK ships this file, so the class library comes from the JDK itself
+/// (JDK 25 has no `.jmod` files to fall back on).
+namespace client_runtime
+
+pub struct JdkModule {
+    pub name: str
+    pub archive: JarArchive
+}
+
+pub enum ImageError {
+    Bad { why: str }
+}
+
+/// @derived OpenJDK libjimage `ImageHeader` / `ImageLocation` little-endian u32
+priv fn ji_u32(d: [u8], p: u64) -> u64 fails { ImageError } {
+    if p + 4u64 > d.len() {
+        fail ImageError.Bad { why: "truncated" }
+    }
+    d[p].to_u64() | (d[p + 1u64].to_u64() << 8u64) | (d[p + 2u64].to_u64() << 16u64) | (d[p + 3u64].to_u64() << 24u64)
+}
+
+/// @derived OpenJDK libjimage `ImageStrings` NUL-terminated modified UTF-8
+priv fn ji_string(d: [u8], base: u64, off: u64) -> str fails { ImageError } {
+    let start = base + off
+    let end = start
+    while end < d.len() && d[end] != 0u8 {
+        end += 1u64
+    }
+    if end >= d.len() {
+        fail ImageError.Bad { why: "unterminated string" }
+    }
+    std.text.from_utf8_slice(d[start..end]) catch {
+        std.Malformed { .. } => fail ImageError.Bad { why: "non UTF-8 name" }
+    }
+}
+
+priv struct ModuleAcc {
+    name: str
+    data: std.bytes.Bytes
+    entries: Vec<ImageEntry>
+}
+
+/// @derived OpenJDK libjimage `ImageFileReader` header, offsets table and compressed location attributes
+pub fn read_jdk_image(d: [u8]) -> Vec<JdkModule> fails { ImageError } {
+    if ji_u32(d, 0u64)? != 0xcafedadau64 {
+        fail ImageError.Bad { why: "not a little-endian jimage file" }
+    }
+    if ji_u32(d, 4u64)? != 0x00010000u64 {
+        fail ImageError.Bad { why: "unsupported jimage version" }
+    }
+    let table_len = ji_u32(d, 16u64)?
+    let locations_size = ji_u32(d, 20u64)?
+    let strings_size = ji_u32(d, 24u64)?
+    let offsets_base = 28u64 + table_len * 4u64
+    let locations_base = offsets_base + table_len * 4u64
+    let strings_base = locations_base + locations_size
+    let data_base = strings_base + strings_size
+
+    let mods: Vec<ModuleAcc> = []
+    let mod_index: Map<str, u64> = Map.new()
+    for i in 0u64..table_len {
+        let p = locations_base + ji_u32(d, offsets_base + i * 4u64)?
+        // Attributes 1..7: module, parent, base, extension, offset, compressed size, uncompressed size.
+        let attrs: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        while p < strings_base && d[p] != 0u8 {
+            let kind = (d[p] >> 3u8).to_u64()
+            let len = (d[p] & 7u8).to_u64() + 1u64
+            if kind > 7u64 || p + 1u64 + len > strings_base {
+                fail ImageError.Bad { why: "bad location attribute" }
+            }
+            let v = 0u64
+            for k in 0u64..len {
+                v = (v << 8u64) | d[p + 1u64 + k].to_u64()
+            }
+            attrs[kind] = v
+            p += 1u64 + len
+        }
+        let module = ji_string(d, strings_base, attrs.view_of()[1u64])?
+        // `/packages/*` and `/modules/*` are the image's directory records, not resources.
+        if module.is_empty() || module == "modules" || module == "packages" {
+            continue
+        }
+        if attrs.view_of()[6u64] != 0u64 {
+            fail ImageError.Bad { why: "compressed resources (jlink --compress) are not supported" }
+        }
+        let parent = ji_string(d, strings_base, attrs.view_of()[2u64])?
+        let path = "classes/"
+        if !parent.is_empty() {
+            path.push(parent)
+            path.push("/")
+        }
+        path.push(ji_string(d, strings_base, attrs.view_of()[3u64])?)
+        let ext = ji_string(d, strings_base, attrs.view_of()[4u64])?
+        if !ext.is_empty() {
+            path.push(".")
+            path.push(ext)
+        }
+        let start = data_base + attrs.view_of()[5u64]
+        let size = attrs.view_of()[7u64]
+        if start + size > d.len() {
+            fail ImageError.Bad { why: "resource outside the file" }
+        }
+        let mi = mod_index.lookup(module) ?? mods.len()
+        if mi == mods.len() {
+            mod_index.insert(module.clone(), mi)
+            mods.push(ModuleAcc { name: module.clone(), data: std.bytes.Bytes.new(), entries: [] })
+        }
+        let offset = mods.view_of()[mi].data.len()
+        mods[mi].data.push_bytes(d[start..start + size])
+        mods[mi].entries.push(ImageEntry { path: move path, offset, size })
+    }
+
+    // Classpath order must not depend on the hash table layout. The result is popped from the
+    // back, so `java.base` goes last and is indexed first.
+    let names: Vec<str> = []
+    for m in mods.view_of() {
+        if m.name != "java.base" {
+            names.push(m.name.clone())
+        }
+    }
+    names.sort()
+    let .Some(base) = mod_index.lookup("java.base") else {
+        fail ImageError.Bad { why: "no java.base module" }
+    }
+    let out: Vec<JdkModule> = []
+    let n = names.len()
+    for k in 0u64..n {
+        out.push(take_module(mut mods, mod_index.lookup(names.view_of()[n - 1u64 - k]) ?? base))
+    }
+    out.push(take_module(mut mods, base))
+    move out
+}
+
+/// @derived OpenJDK libjimage module resource set handed to the classpath index
+priv fn take_module(mut mods: Vec<ModuleAcc>, i: u64) -> JdkModule {
+    let data = std.mem.replace(mut mods[i].data, std.bytes.Bytes.new())
+    let entries = std.mem.take(mut mods[i].entries)
+    JdkModule {
+        name: mods.view_of()[i].name.clone(),
+        archive: JarArchive.Image { data: std.bytes.Bytes.into_vec(move data), entries: move entries },
+    }
+}
