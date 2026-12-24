@@ -39,7 +39,8 @@ Built and run natively on Windows x86-64 (2026-12-24, JDK 21, Mojang 1.21.1): `b
 
 ## Not done
 
-- Minecraft does not reach its own window. Last full 1.21.1 run: 4,198 classes, 5.2 G ops, 907 s, to `RenderSystem`.
-- `26.3` stops in log4j on `HashMap.forEach`; modpacks have not been run.
+- No frame of Minecraft's own has been seen. 1.21.1 gets through resource reload and the texture atlases on its render thread, 20-30 minutes after launch.
+- 26.3 has been run as far as block setup in `Bootstrap`; its last stop (boxed `Integer` identity) is fixed in the VM and not yet re-run. Modpacks have not been run.
+- Console output is dropped (`System.out` is a stand-in), JNA has no natives wired, and Mojang's HTTPS services end the TLS handshake.
 - A real GPU and display have not been tried; windows are checked under Xvfb with software OpenGL.
 - Mods are on the class path but not woven (no loader boot).
