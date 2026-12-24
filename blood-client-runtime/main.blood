@@ -39,6 +39,7 @@ priv struct CliOpts {
     main_class: str
     max_steps: u64
     live_gpu: bool
+    profile_methods: bool
     dump_png: str
     width: i32
     height: i32
@@ -54,6 +55,7 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
     let main_class: str = ""
     let max_steps: u64 = 250_000u64
     let live_gpu = false
+    let profile_methods = false
     let dump_png: str = ""
     let width: i32 = 1920i32
     let height: i32 = 1080i32
@@ -70,6 +72,9 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
             i += 1u64
         } else if a == "--gpu" {
             live_gpu = true
+            i += 1u64
+        } else if a == "--profile-methods" {
+            profile_methods = true
             i += 1u64
         } else if a == "--dump-png" && i + 1u64 < args.len() {
             dump_png = args[i + 1u64].clone()
@@ -110,6 +115,7 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
         main_class: move main_class,
         max_steps,
         live_gpu,
+        profile_methods,
         dump_png: move dump_png,
         width,
         height,
@@ -197,6 +203,7 @@ priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, GlWglHos
 
     let vm = ClientVm.new(move cp, opts.max_steps)
     vm.boundary.live_gpu = opts.live_gpu
+    vm.prof_methods = opts.profile_methods
     let mc_args: Vec<str> = if opts.mc_args.is_empty() {
         [
             "--version", "blood-runtime",
@@ -224,10 +231,99 @@ priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, GlWglHos
     write_line("PROBE_RESULT: $status")?
     write_line("EXEC_STATS ops=${vm.ops_executed} loaded_classes=${vm.classes.len()} clinits=${vm.clinit_count} indy=${vm.indy_calls} lambdas=${vm.lambda_calls} boundary_handled=${vm.boundary.trace.total_handled} boundary_unhandled=${vm.boundary.trace.total_unhandled} | exec_ms=$exec_ms")?
     write_line("VM_PROF frames=${vm.prof_frames} fast_inv=${vm.prof_fast_inv} slow_inv=${vm.prof_slow_inv} field_hit=${vm.prof_field_hit} field_miss=${vm.prof_field_miss} static_hit=${vm.prof_static_hit}")?
+    if opts.profile_methods && !vm.prof_method_ops.is_empty() {
+        let total_samples: u64 = 0u64
+        let rows: Vec<(u64, u64, u64)> = []
+        for pk in vm.prof_method_ops.keys_view() {
+            let sc = vm.prof_method_ops.lookup(pk) ?? 0u64
+            let cc = vm.prof_method_calls.lookup(pk) ?? 0u64
+            total_samples += sc
+            rows.push((sc, cc, pk))
+        }
+        let n_rows = rows.len()
+        let show_n = if n_rows < 25u64 { n_rows } else { 25u64 }
+        for si in 0u64..show_n {
+            let best_i = si
+            let best_v = rows.view_of()[si].0
+            for sj in (si + 1u64)..n_rows {
+                if rows.view_of()[sj].0 > best_v {
+                    best_i = sj
+                    best_v = rows.view_of()[sj].0
+                }
+            }
+            if best_i != si {
+                let tmp = rows.view_of()[si]
+                rows[si] = rows.view_of()[best_i]
+                rows[best_i] = tmp
+            }
+        }
+        write_line("TOP_HOT_METHODS (top $show_n of $n_rows sampled, total_samples=$total_samples, 1/4096 ops):")?
+        for si in 0u64..show_n {
+            let (sc, cc, pk) = rows.view_of()[si]
+            let cid = (pk >> 32u64).to_u32()
+            let mi = (pk & 0xffff_ffffu64).to_u32()
+            let pct_x10 = if total_samples > 0u64 { (sc * 1000u64) / total_samples } else { 0u64 }
+            let pct_whole = pct_x10 / 10u64
+            let pct_frac = pct_x10 % 10u64
+            let lbl = vm.frame_label(cid, mi)
+            write_line("  [${pct_whole}.${pct_frac}%] samples=$sc calls=$cc $lbl")?
+        }
+    }
+    if opts.profile_methods && !vm.boundary.trace.handled_calls.is_empty() {
+        let brows: Vec<(u64, str)> = []
+        for bk in vm.boundary.trace.handled_calls.keys_view() {
+            let bc = vm.boundary.trace.handled_calls.lookup(bk) ?? 0u64
+            brows.push((bc, bk.clone()))
+        }
+        let nb = brows.len()
+        let show_b = if nb < 25u64 { nb } else { 25u64 }
+        for si in 0u64..show_b {
+            let best_i = si
+            let best_v = brows.view_of()[si].0
+            for sj in (si + 1u64)..nb {
+                if brows.view_of()[sj].0 > best_v {
+                    best_i = sj
+                    best_v = brows.view_of()[sj].0
+                }
+            }
+            if best_i != si {
+                let tmp = brows.view_of()[si].clone()
+                brows[si] = brows.view_of()[best_i].clone()
+                brows[best_i] = tmp
+            }
+        }
+        write_line("TOP_BOUNDARY_CALLS (top $show_b of $nb unique, total=${vm.boundary.trace.total_handled}):")?
+        for si in 0u64..show_b {
+            let (bc, bk) = brows.view_of()[si]
+            write_line("  [$bc] $bk")?
+        }
+    }
     if !vm.prof_slow_samples.is_empty() {
-        write_line("SLOW_INV_SAMPLES (1/1024):")?
+        let srows: Vec<(u64, str)> = []
         for sk in vm.prof_slow_samples.keys_view() {
             let sc = vm.prof_slow_samples.lookup(sk) ?? 0u64
+            srows.push((sc, sk.clone()))
+        }
+        let ns = srows.len()
+        let show_s = if ns < 25u64 { ns } else { 25u64 }
+        for si in 0u64..show_s {
+            let best_i = si
+            let best_v = srows.view_of()[si].0
+            for sj in (si + 1u64)..ns {
+                if srows.view_of()[sj].0 > best_v {
+                    best_i = sj
+                    best_v = srows.view_of()[sj].0
+                }
+            }
+            if best_i != si {
+                let tmp = srows.view_of()[si].clone()
+                srows[si] = srows.view_of()[best_i].clone()
+                srows[best_i] = tmp
+            }
+        }
+        write_line("SLOW_INV_SAMPLES (top $show_s of $ns unique, 1/1024):")?
+        for si in 0u64..show_s {
+            let (sc, sk) = srows.view_of()[si]
             write_line("  [$sc] $sk")?
         }
     }

@@ -340,6 +340,9 @@ pub struct JvmHeap {
     pub main_thread_ref: u32
     pub main_thread_group_ref: u32
     pub sys_classloader_ref: u32
+    pub system_out_ref: u32
+    pub system_err_ref: u32
+    pub system_in_ref: u32
     pub boxed_true_ref: u32
     pub boxed_false_ref: u32
     pub boxed_int_cache: Map<i32, u32>
@@ -419,6 +422,9 @@ pub fn JvmHeap.new() -> JvmHeap {
         main_thread_ref: 0u32,
         main_thread_group_ref: 0u32,
         sys_classloader_ref: 0u32,
+        system_out_ref: 0u32,
+        system_err_ref: 0u32,
+        system_in_ref: 0u32,
         boxed_true_ref: 0u32,
         boxed_false_ref: 0u32,
         boxed_int_cache: Map.new(),
@@ -577,9 +583,9 @@ pub fn hm_mix_hash(h: i32) -> u64 {
     (u ^ (u >> 16u32)).to_u64()
 }
 
-/// @derived java/lang/Object.hashCode non-virtual hash for JDK primitive/value keys
+/// @derived java/lang/Object.hashCode non-virtual hash for JDK primitive/value keys (depth-bounded for List keys)
 @overflow(wrap)
-pub fn heap_val_hash(h: JvmHeap, v: JvmVal) -> Option<i32> {
+pub fn heap_val_hash_depth(h: JvmHeap, v: JvmVal, depth: u32) -> Option<i32> {
     match v {
         .Int { v: x } => .Some(x)
         .Long { v: x } => .Some((x ^ (x >> 32i64)).to_i32())
@@ -600,10 +606,54 @@ pub fn heap_val_hash(h: JvmHeap, v: JvmVal) -> Option<i32> {
                 .BoxedShort { value } => .Some(value.to_i32())
                 .BoxedFloat { bits } => .Some(bits.to_i32())
                 .BoxedDouble { bits } => .Some((bits ^ (bits >> 32u64)).to_i32())
+                .ArrayListObj { idx } => {
+                    if depth >= 8u32 { return .None }
+                    let acc: i32 = 1i32
+                    let list = h.array_lists.view_of()[idx.to_u64()].view_of()
+                    for i in 0u64..list.len() {
+                        match heap_val_hash_depth(h, list[i], depth + 1u32) {
+                            .Some(eh) => { acc = acc * 31i32 + eh }
+                            .None => return .None
+                        }
+                    }
+                    .Some(acc)
+                }
                 _ => .Some(id.to_i32())
             }
         }
     }
+}
+
+/// @derived java/lang/Object.hashCode non-virtual hash for JDK primitive/value keys
+pub fn heap_val_hash(h: JvmHeap, v: JvmVal) -> Option<i32> {
+    heap_val_hash_depth(h, v, 0u32)
+}
+
+/// @derived returns true if a HashMap key requires virtual Java hashCode/equals dispatch
+pub fn key_needs_virtual_hash_depth(h: JvmHeap, v: JvmVal, depth: u32) -> bool {
+    if depth >= 8u32 { return false }
+    if v is .Ref { id } && id > 0u32 {
+        match h.kinds.view_of()[id.to_u64() - 1u64] {
+            .Instance { .. } => true
+            .ArrayListObj { idx } => {
+                let list = h.array_lists.view_of()[idx.to_u64()].view_of()
+                for i in 0u64..list.len() {
+                    if key_needs_virtual_hash_depth(h, list[i], depth + 1u32) {
+                        return true
+                    }
+                }
+                false
+            }
+            _ => false
+        }
+    } else {
+        false
+    }
+}
+
+/// @derived returns true if a HashMap key contains an .Instance needing virtual hashCode/equals
+pub fn key_needs_virtual_hash(h: JvmHeap, v: JvmVal) -> bool {
+    key_needs_virtual_hash_depth(h, v, 0u32)
 }
 
 /// @derived java/util/HashMap power-of-2 bucket table builder/rehasher
@@ -947,7 +997,7 @@ pub fn heap_val_to_str(h: JvmHeap, v: JvmVal) -> str {
 }
 
 /// @derived java/lang/Object.equals structural equality for heap values (String/File/Class/Boxed/Ref)
-pub fn heap_val_equals(h: JvmHeap, a: JvmVal, b: JvmVal) -> bool {
+pub fn heap_val_equals_depth(h: JvmHeap, a: JvmVal, b: JvmVal, depth: u32) -> bool {
     match (a, b) {
         (.Int { v: x }, .Int { v: y }) => x == y
         (.Long { v: x }, .Long { v: y }) => x == y
@@ -970,11 +1020,28 @@ pub fn heap_val_equals(h: JvmHeap, a: JvmVal, b: JvmVal) -> bool {
                 (.BoxedShort { value: va }, .BoxedShort { value: vb }) => va == vb
                 (.BoxedFloat { bits: va }, .BoxedFloat { bits: vb }) => va == vb
                 (.BoxedDouble { bits: va }, .BoxedDouble { bits: vb }) => va == vb
+                (.ArrayListObj { idx: ia }, .ArrayListObj { idx: ib }) => {
+                    if depth >= 8u32 { return false }
+                    let la = h.array_lists.view_of()[ia.to_u64()].view_of()
+                    let lb = h.array_lists.view_of()[ib.to_u64()].view_of()
+                    if la.len() != lb.len() { return false }
+                    for i in 0u64..la.len() {
+                        if !heap_val_equals_depth(h, la[i], lb[i], depth + 1u32) {
+                            return false
+                        }
+                    }
+                    true
+                }
                 _ => false
             }
         }
         _ => false
     }
+}
+
+/// @derived java/lang/Object.equals non-virtual equality helper for JDK primitive/value/List keys
+pub fn heap_val_equals(h: JvmHeap, a: JvmVal, b: JvmVal) -> bool {
+    heap_val_equals_depth(h, a, b, 0u32)
 }
 
 /// @derived java/lang/String.hashCode polynomial hash (31*h + c)
@@ -2240,19 +2307,7 @@ pub fn try_dispatch_jdk_boundary(
             }
             if name == "hashCode" {
                 let hc = match args[0u64] {
-                    .Ref { id } if id > 0u32 => {
-                        match h.kinds.view_of()[id.to_u64() - 1u64] {
-                            .StringObj { idx } => java_string_hash(h.strings.view_of()[idx.to_u64()])
-                            .FileObj { idx } => java_string_hash(h.file_paths.view_of()[idx.to_u64()])
-                            .BoxedInt { value } => value
-                            .BoxedLong { value } => (value.to_u64() ^ (value.to_u64() >> 32u64)).to_u32().to_i32()
-                            .BoxedBool { value } => if value { 1231i32 } else { 1237i32 }
-                            .BoxedChar { value } => value.to_i32()
-                            .BoxedByte { value } => value.to_i32()
-                            .BoxedShort { value } => value.to_i32()
-                            _ => id.to_i32()
-                        }
-                    }
+                    .Ref { id } if id > 0u32 => heap_val_hash(h, args[0u64]) ?? id.to_i32()
                     _ => 0i32
                 }
                 return .Some(.Some(jval_int(hc)))
@@ -2342,6 +2397,24 @@ pub fn try_dispatch_jdk_boundary(
             let lib = heap_val_to_str(h, args[0u64])
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(.Ref { id: h.alloc_string("$lib.dll") }))
+        }
+        if name == "setOut" && args.len() >= 1u64 {
+            let rid = match args[0u64] { .Ref { id } => id, _ => 0u32 }
+            h.system_out_ref = rid
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.None)
+        }
+        if name == "setErr" && args.len() >= 1u64 {
+            let rid = match args[0u64] { .Ref { id } => id, _ => 0u32 }
+            h.system_err_ref = rid
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.None)
+        }
+        if name == "setIn" && args.len() >= 1u64 {
+            let rid = match args[0u64] { .Ref { id } => id, _ => 0u32 }
+            h.system_in_ref = rid
+            nb.trace.record_handled_m(owner, name, desc)
+            return .Some(.None)
         }
         if name == "loadLibrary" || name == "load" {
             nb.trace.record_handled_m(owner, name, desc)
@@ -3803,14 +3876,21 @@ priv fn try_dispatch_jdk_collections_and_math(
     }
     if owner == "java/util/Objects" {
         if name == "requireNonNull" {
-            return .Some(.Some(args[0u64]))
+            // Non-null handled directly; null throws real NullPointerException in runtime_vm.blood.
+            if args.len() >= 1u64 && args[0u64] is .Ref { id } && id > 0u32 {
+                return .Some(.Some(args[0u64]))
+            }
         }
         if name == "equals" {
             let eq = heap_val_equals(h, args[0u64], args[1u64])
             return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
         }
         if name == "hashCode" {
-            let hc = match args[0u64] { .Ref { id } => id.to_i32(), .Int { v } => v, _ => 0i32 }
+            let hc = match args[0u64] {
+                .Ref { id } if id > 0u32 => heap_val_hash(h, args[0u64]) ?? id.to_i32()
+                .Int { v } => v
+                _ => 0i32
+            }
             return .Some(.Some(jval_int(hc)))
         }
         if name == "isNull" {
@@ -4003,9 +4083,11 @@ priv fn try_dispatch_jdk_collections_and_math(
         if name == "get" && args.len() >= 2u64 {
             if args[0u64] is .Ref { id } && id > 0u32 {
                 if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let i = match args[1u64] { .Int { v } => v.to_u64(), _ => 0u64 }
-                    let v = h.array_lists.view_of()[idx.to_u64()].view_of()[i]
-                    return .Some(.Some(v))
+                    let raw_i = match args[1u64] { .Int { v } => v, _ => 0i32 }
+                    let lst = h.array_lists.view_of()[idx.to_u64()].view_of()
+                    if raw_i >= 0i32 && raw_i.to_u64() < lst.len() {
+                        return .Some(.Some(lst[raw_i.to_u64()]))
+                    }
                 }
             }
         }

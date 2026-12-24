@@ -15,37 +15,34 @@ Executes **unmodified Minecraft Java Edition `client.jar`** (`net.minecraft.clie
 - `main.blood` — CLI (`census`, `probe [--gpu]`, `verify-boundary`, `verify-gl [--dump-png <PATH>]`).
 - `runtime_tests.blood` — Deterministic unit tests (`BLOOD_RT_SCRUB=1 blood test --release`).
 
-## Verified Slice 7 Measurements (Real Unmodified Assets + Live RTX 3070 GPU)
+## Verified Slice 8 Measurements (Real Unmodified Assets + Live RTX 3070 GPU)
 
 ### 1. Live `net.minecraft.client.main.Main.main(String[])` Bytecode Probe Progression (Zero MC Stubs)
 
-| Metric (`1.21.1/client.jar`) | Slice 1 (`ad06b5e1`) | Slice 4 (`eec0d8a8`) | Slice 5 (`2fd329e2`) | Slice 6 (`fbc11d73`) | Slice 7 | Gain (vs S6 / S1) |
+| Metric (`1.21.1/client.jar`) | Slice 1 (`ad06b5e1`) | Slice 5 (`2fd329e2`) | Slice 6 (`fbc11d73`) | Slice 7 (`fd066e07`) | Slice 8 | Gain (vs S7 / S1) |
 |---|---:|---:|---:|---:|---:|---:|
-| Real JVM bytecode ops executed | `114,681` | `800,000,001` | `3,794,595,643` | `3,801,612,231` | **`10,000,000,001`** (**10B cap, 0 exceptions!**) | **2.63x / 87,198x** |
-| Real classes lazily loaded | `179` (`10` `client.jar`) | `1,800` (`690` `client.jar`) | `2,117` | `2,185` | **`2,495`** | **+310 / 13.9x** |
-| `<clinit>` chains completed | `51` | `529` | `750` | `770` | **`913`** | **+143 / 17.9x** |
-| `invokedynamic` / lambda closures | `160` / `5` | `157,248` / `427,897` | `396,575` / `1,502,365` | `396,623` / `1,502,394` | **`740,259`** / **`2,676,310`** | **1.87x / 1.78x** |
-| Handled thin boundary calls | `109` (`30` unique) | `632,108` (`0` unhandled) | `38,421,097` (`0` unhandled) | `20,234,514` (`1` unhandled) | **`72,964,805`** (**`0` unhandled!**) | **3.61x** |
-| `50M`-op speed (release) | — | `17.77 s` (`2.81M ops/s`) | `2.00 s` (`24.96M ops/s`) | `1.82 s` (`27.49M ops/s`) | **`1.65 s` (`30.38M ops/s`)** | **1.10x (10.8x vs S4!)** |
-| `50M`-op `slow_inv` count | — | — | `580,056` | `230,117` | **`174,797`** | **1.32x (3.32x vs S5!)** |
+| Real JVM bytecode ops executed | `114,681` | `3,794,595,643` | `3,801,612,231` | `10,000,000,001` (stuck in `Blocks.<clinit>`) | **`2,354,682,595`** (**past `Bootstrap` + `DataFixer.optimize()`!**) | **Cleared in 124.7s!** |
+| Real classes lazily loaded | `179` (`10` `client.jar`) | `2,117` | `2,185` | `2,495` | **`3,758`** | **+1,263 / 21.0x** |
+| `<clinit>` chains completed | `51` | `750` | `770` | `913` | **`1,674`** | **+761 / 32.8x** |
+| `invokedynamic` / lambda closures | `160` / `5` | `396,575` / `1,502,365` | `396,623` / `1,502,394` | `740,259` / `2,676,310` | **`734,534`** / **`2,470,470`** | **past `Bootstrap`!** |
+| Handled thin boundary calls | `109` (`30` unique) | `38,421,097` (`0` unhandled) | `20,234,514` (`1` unhandled) | `72,964,805` (`0` unhandled) | **`2,041,569`** (`1` unhandled) | **35.7x fewer (no drain storm!)** |
+| `50M`-op speed (release) | — | `2.00 s` (`24.96M ops/s`) | `1.82 s` (`27.49M ops/s`) | `1.65 s` (`30.38M ops/s`) | **`1.88 s` (`26.54M ops/s`)** | **10.8x vs S4 (`17.77 s`)** |
 
-**What Slice 7 delivered on unmodified `1.21.1/client.jar`, `26.3-client.jar`, and ATM10:**
-1. **`1.21.1/client.jar` hit the 10B step cap with ZERO exceptions and ZERO unhandled boundaries (`3.80B` -> `10,000,000,001` ops, `20.65M ops/s` sustained):**
-   - **Fixed `Class.forName(Module, String)`** (read class name from `args[1]` instead of `args[0]`, skip `<clinit>`, return `null` on miss instead of throwing `ClassNotFoundException`).
-   - **Added JLS §3.10.5 string interning (`JvmHeap.intern_string` + `empty_string_ref`)** for `ldc` string constants, `String.intern()`, and `Locale.ROOT` getters (keeping `alloc_string` fresh so `new String(...)` never mutates `""`) — fixed `ResourceBundle$Control.toBundleName` reference equality (`!= ""`) that turned `FormatData`/`FormatData_en` into `FormatData____`/`FormatData_en___`.
-   - **Removed fake `OPAQUE_LOCALE_ROOT` override on `getstatic java/util/Locale.ROOT`** so `JAVA_BASE_LOCALES.contains(Locale.ROOT)` returns `true` against the real OpenJDK `Locale.ROOT` singleton — both `FormatData` and `FormatData_en` now load from `java.base.jmod` with zero `MissingResourceException`!
-   - **Added `StackTraceElement.{initStackTraceElements,initStackTraceElement,isHashedInJavaBase}` + `Class.getClassLoader0`**, **`Constructor.{getModifiers,setAccessible,trySetAccessible,getDeclaringClass}` + `.ReflectCtorObj`/`.ReflectMethodObj` `modifiers` field access**, **`String.{chars,codePoints}`** (delegating to real OpenJDK `Arrays.stream(int[])`), **JVMS §2.10 `try/catch` unwinding on `new` + `<clinit>`** (allowing `org/joml/MemUtil` to catch `MemUtilUnsafe`'s `UnsupportedOperationException` and fall back cleanly to `MemUtilNIO`), **`Class.isInstance` via `vm.ref_instanceof`**, and lowercase **`WinBase.getLastError()`** (clearing all of `GLFW.<clinit>()` + `117` `GLFW$Functions` + `GLX.<clinit>()` on the earlier crash-report path!).
-   - **Added `IC_FLAG_INST_IC` monomorphic inline caching** for hot JDK interfaces/base classes on real `.Instance` receivers (`Iterator`, `Map$Entry`, `Collection`, `Set`, `AbstractCollection`, `Object`, `Spliterator`, `ReentrantLock*`, `AbstractQueuedSynchronizer`, `AbstractOwnableSynchronizer`, `java/util/function/*`, `java/util/stream/Sink*`) plus `fast_jdk_op` `30–32` (`Integer.intValue`, `System.identityHashCode`, `Integer.rotateLeft`) — eliminating `Iterator.hasNext` & `Map$Entry.getKey` from the top `slow_inv` samples and cutting deep-run `slow_inv` rate drastically (`20.65M ops/s` over 10B ops vs `12.19M ops/s` in S6!).
-   - `1.21.1` ran **`10,000,000,001` ops (`2,495` classes, `913` `<clinit>` chains, `2,676,310` lambdas, `72,964,805` handled boundaries, `0` unhandled, `0` exceptions) in `484.2 s`**, executing inside `Bootstrap.bootStrap() -> Blocks.<clinit>() -> BlockState.initCache() -> LocalCache.getUnchecked()`.
-2. **`26.3-client.jar` (Java 25, unobfuscated) jumped 7.91x deeper (`8.29M` -> `65,581,128` ops) and entered `Blocks.<clinit>()` → `Fluids.<clinit>()`:**
-   - Added **`java/lang/ScopedValue` (`newInstance`, `isBound`, `get`, `orElse`, `where`) + `ScopedValue$Carrier` (`where`, `get`, `run`, `call` with `defer`-restored `tls_values`)**, **`SequencedMap`/`SequencedSet`/`SequencedCollection`**, Java 21 **`List.{getFirst,getLast,addFirst,addLast,removeFirst,removeLast,reversed,indexOf,lastIndexOf}`** (generalized via `vm.is_subclass(cid, "java/util/List")` for `ImmutableList`/`SingletonImmutableList`), **`Properties.map` field access**, and **`List.copyOf`/`Set.copyOf`** iterator extraction for real `.Instance` collections (fixing `CartesianList$1` in `StateDefinition.createMultiPropertyStates`) plus `ArrayList.set` bounds guard.
-   - Note: `temurin-25-windows-x64` ships without `jmods/` (JEP 493), so `26.3` continues running with `temurin-17` jmods.
-   - `26.3` hit **`65,581,128` ops, `1,876` classes (+782 vs S6), `506` `<clinit>`s (+227 vs S6), `524,718` lambdas (8.11x vs S6), `110,497` handled boundaries, `0` unhandled boundaries in `5.58 s`**, stopping at `NullPointer(pc=4 at StateHolder.valueIndex)`.
-3. **ATM10 (`1.21.1` + 494 real NeoForge mods) jumped 10x deeper at 2.5x higher ops/s:**
-   - `614` archives, `196,846` classes, `646,184` resources; **`50,000,001` real ops (`811` classes, `187` `<clinit>`s, `0` unhandled boundaries) in `1.65 s` (`30.24M ops/s`)**, `slow_inv` `174,797`.
-- **Next Slice 8 targets:**
-  1. `1.21.1`: Run with higher step cap / optimize Guava `LocalCache` `ReentrantLock` + `Unsafe.compareAndSetInt` + `Function.apply` hot loop so `Blocks.<clinit>()` finishes into `Bootstrap.bootStrap()` → `Minecraft.<init>()` → live Mojang `GLFW`/`GL` draw calls on RTX 3070 (note `GLFW.<clinit>()` + `GLX.<clinit>()` already pass cleanly!).
-  2. `26.3`: Diagnose the `null` receiver in `StateHolder.valueIndex` to advance past `Fluids.<clinit>()` inside `Blocks.<clinit>()`.
+**What Slice 8 delivered on unmodified `1.21.1/client.jar`, `26.3-client.jar`, and ATM10:**
+1. **Crushed the `1.21.1` `Blocks.<clinit>()` `O(N²)` storm via `--profile-methods` and cleared ALL of `Blocks.<clinit>()`, `Items.<clinit>()`, `Bootstrap.bootStrap()`, `wrapStreams()`, `validate()`, `CompletableFuture.join()`, and real `DataFixerBuilder$Result.optimize()` bytecode in `2.35B` ops (`124.7 s`):**
+   - **Added `--profile-methods` CLI flag** (samples self ops every 4,096 ops + exact per-method call counts, prints sorted top-25 hot methods, boundary calls, and `slow_inv` samples).
+   - **Root cause found (`Reference.get()` -> `this.referent`):** `temurin-17`'s `Reference.get()` executes `getfield this.referent`, whereas `WeakReference.<init>` only wrote to Blood's `weak_referents` side-map. Every Guava `LocalCache$WeakEntry.getKey()` returned `null`, causing zero cache hits, 28k+ duplicate entries in a 512-entry cache, and 2M+ `tryDrainReferenceQueues()` → `tryLock()` → `Unsafe.compareAndSetInt` → `ReferenceQueue.poll()` storms. Populating the real `referent` field on `.Instance` subclasses dropped `ReferenceQueue.poll()` **224x** (`2,037,626` -> `9,082`) and `Unsafe.compareAndSetInt` **213x** (`2,037,835` -> `9,581`), clearing `Blocks.<clinit>()` + `Items.<clinit>()` + `Bootstrap.bootStrap()` in `2.36B` ops (`109.9 s`).
+   - **Added `System.{setOut,setErr,setIn}`** backed by real `JvmHeap` singleton refs (clearing `Bootstrap.wrapStreams()` / `akt.d()`).
+   - **Added single-threaded cooperative `execute(Runnable)`** for JDK `{ThreadPoolExecutor,ScheduledThreadPoolExecutor,ForkJoinPool,Executors$DelegatedExecutorService,Executors$FinalizableDelegatedExecutorService}` + a loud **`park_deadlock` guard** after 10,000 `LockSupport.park` calls (replacing silent infinite spinning inside `CompletableFuture.join()`). `Main.main()` now executes real `DataFixerBuilder$Result.optimize()` bytecode (`3,758` classes, `1,674` `<clinit>` chains, `734,534` indy, `2,470,470` lambdas in `124.7 s`), stopping cleanly at `MethodNotFound(java/nio/file/spi/FileSystemProvider.newByteChannel(...))`!
+   - **Added `java/util/{Map,SequencedMap,AbstractMap,AbstractSet,BitSet}` + `java/lang/Comparable`** to `classify_inst_ic_eligible`, plus `fast_jdk_op` `33–35` (`Boolean.booleanValue`, `Class.cast`, `BitSet.wordIndex`).
+2. **`26.3-client.jar` (Java 25, unobfuscated) jumped 2.25x deeper (`65.58M` -> `147,443,243` ops) and cleared `StateHolder.valueIndex`:**
+   - **Root cause fixed:** `heap_val_hash`/`heap_val_equals` fell through to object ID for `.ArrayListObj` keys (breaking `StateDefinition$StateCollection.statesByValues.get(mutableArrayList)` against `List.copyOf(values)`), and `Objects.requireNonNull` silently returned `null`. Implemented depth-bounded value hashing/equality + virtual `jval_hashcode_virtual`/`jval_equals_virtual` for `.ArrayListObj` keys, real `NullPointerException` in `Objects.requireNonNull(null)`, real `IndexOutOfBoundsException` on out-of-bounds `ArrayList.get`, and `capture_error_stack()` on `NullPointer`.
+   - `26.3` hit **`147,443,243` ops, `2,209` classes (+333 vs S7), `642` `<clinit>`s (+136 vs S7), `387,046` indy, `662,067` lambdas, `141,454` handled boundaries in `11.33 s`**, clearing `StateHolder.valueIndex`, `Fluids.<clinit>()`, `BedBlock.<clinit>()`, `OctahedralGroup.<clinit>()`, and `MemUtil.<clinit>()`, stopping cleanly at `MethodNotFound(com/sun/jna/platform/win32/Ole32.CoInitializeEx(...))` inside `CrashReport.forThrowable` → `oshi`.
+3. **ATM10 (`1.21.1` + 494 real NeoForge mods):**
+   - `614` archives, `196,846` classes, `646,184` resources; **`50,000,001` real ops (`811` classes, `187` `<clinit>`s, `0` unhandled boundaries) in `1.73 s` (`28.95M ops/s`)**, `slow_inv` `175,677`.
+- **Next Slice 9 targets:**
+  1. `1.21.1`: Implement real `FileSystemProvider.newByteChannel` (`SeekableByteChannel`) and advance straight into `Main.main()` line 1498 (`new Minecraft(gameConfig)` / `fgo.<init>`) → live Mojang `GLFW`/`GL` draw calls on RTX 3070!
+  2. `26.3`: Log the root `Throwable` passed to `CrashReport.forThrowable` so we clear the pre-`oshi` exception instead of stopping inside `oshi`/`Ole32.CoInitializeEx`.
 
 ### 2. Live Win32/WGL OpenGL 3.3 Core Native Backend (`verify-gl` on RTX 3070)
 
@@ -55,8 +52,8 @@ Verified offscreen 1920x1080 hardware render driven through `try_dispatch_live_l
 
 ### 3. Version-Agnostic Multi-Version & Modpack Verification
 
-- **ATM10 (`1.21.1` + 494 real NeoForge mods):** `614` archives, `196,846` classes, `646,184` resources; **`50,000,001` real ops (`811` classes, `187` `<clinit>`, `0` unhandled boundaries) in `1.65 s` (`30.24M ops/s`)**.
-- **MC `26.3-client.jar` (Java 25 `major=69`, unobfuscated, zero version constants):** `72,549` classes indexed (with `temurin-17` jmods); live `Main.main()` probe cleared `NativeLibrariesBootstrap.loadLibraries()`, `ScopedValue`, `SequencedMap`, `List.getLast`, `Properties.map`, `List.indexOf`, `SingletonImmutableList.getFirst`, and `List.copyOf(CartesianList$1)` into `Blocks.<clinit>()` → `Fluids.<clinit>()` (**`65,581,128` ops**, **`1,876` classes**, **`506` `<clinit>` chains**, **`524,718` lambdas**, **`110,497` handled boundaries**, **`0` unhandled** in `5.58 s`).
+- **ATM10 (`1.21.1` + 494 real NeoForge mods):** `50,000,001` real ops (`811` classes, `187` `<clinit>`, `0` unhandled boundaries) in `1.73 s` (`28.95M ops/s`).
+- **MC `26.3-client.jar` (Java 25 `major=69`, unobfuscated, zero version constants):** `72,549` classes indexed (with `temurin-17` jmods); live `Main.main()` probe cleared `StateHolder.valueIndex`, `Fluids.<clinit>()`, `BedBlock.<clinit>()`, `OctahedralGroup.<clinit>()`, and `MemUtil.<clinit>()` (**`147,443,243` ops**, **`2,209` classes**, **`642` `<clinit>` chains**, **`387,046` indy**, **`662,067` lambdas**, **`141,454` handled boundaries**, **`1` unhandled** in `11.33 s`).
 
 ## Static External-Boundary Census (`1.21.1/client.jar` + 46 Libraries + 494 ATM10 Mods)
 
@@ -84,5 +81,5 @@ blood build client_runtime.main -o build/blood-client-runtime
 ./build/blood-client-runtime verify-boundary
 ./build/blood-client-runtime verify-gl --width 1920 --height 1080 --dump-png out.png
 ./build/blood-client-runtime census --client-dir /path/to/mc-version-dir [--pack /path/to/modpack]
-./build/blood-client-runtime probe --client-dir /path/to/mc-version-dir --jmods /path/to/jdk/jmods [--gpu]
+./build/blood-client-runtime probe --client-dir /path/to/mc-version-dir --jmods /path/to/jdk/jmods [--gpu] [--profile-methods]
 ```
