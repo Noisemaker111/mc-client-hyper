@@ -178,9 +178,15 @@ priv fn vm_service(mut vm: jvm.Vm, owner: str, name: str, args: [jvm.JvmVal]) ->
         }
     }
     if owner != "org/lwjgl/system/jni/JNINativeInterface" && owner != "org/lwjgl/system/MemoryUtil" { return .Unhandled }
-    if (name == "NewGlobalRef" || name == "NewWeakGlobalRef") && args.len() == 1u64 { return java_long(long_of(args[0u64])) }
-    // TODO(gc): a global ref must pin its object once the VM collects.
-    if name == "nDeleteGlobalRef" || name == "nDeleteWeakGlobalRef" { return .Return { value: .None } }
+    // Native code keeps a global ref as a raw id, so the object is pinned for the collector until it is deleted.
+    if (name == "NewGlobalRef" || name == "NewWeakGlobalRef") && args.len() == 1u64 {
+        vm.pin(long_of(args[0u64]).to_u32())
+        return java_long(long_of(args[0u64]))
+    }
+    if (name == "nDeleteGlobalRef" || name == "nDeleteWeakGlobalRef") && args.len() == 1u64 {
+        vm.unpin(long_of(args[0u64]).to_u32())
+        return .Return { value: .None }
+    }
     if name == "memGlobalRefToObject" && args.len() == 1u64 { return returns(.Ref { id: long_of(args[0u64]).to_u32() }) }
     if name == "nNewDirectByteBuffer" && args.len() == 2u64 {
         // Java 21 made the capacity a long.
@@ -215,6 +221,7 @@ priv fn finish_or_upcall(mut vm: jvm.Vm, result: u64, saved: [u64]) -> jvm.HostS
     let at = 4u64
     while at + 1u64 < saved.len() {
         array_back(mut vm.state.heap, saved[at + 1u64].to_u32(), saved[at])
+        vm.unpin(saved[at + 1u64].to_u32())
         NativeHost.free(saved[at])
         at += 2u64
     }
@@ -258,6 +265,8 @@ priv fn call_lwjgl(mut vm: jvm.Vm, owner: str, name: str, descriptor: str, args:
             }
             if array_width(vm.state.heap, rid) == 0u64 { no_native(owner, name, descriptor, "object argument is not a primitive array")? }
             let block = array_out(vm.state.heap, rid)
+            // A callback runs Java mid-call, which may collect: the array must survive to be copied back.
+            vm.pin(rid)
             arrays.push(block)
             arrays.push(rid.to_u64())
             slots.push(block + 8u64)

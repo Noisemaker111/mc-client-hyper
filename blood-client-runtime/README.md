@@ -15,6 +15,7 @@ Everything else (classfiles, the interpreter, the JDK, jars, files) is `blood-jv
 
 ## Native boundary
 
+- A JNI global ref pins its object against the collector until it is deleted.
 - Off-heap memory is real memory: `Unsafe`, `MemoryUtil` and direct `ByteBuffer`s share addresses with C.
 - A callback from a library runs the Java method, then the native call resumes. A callback on another thread aborts.
 - Primitive arrays passed to natives are copied to native memory and back.
@@ -36,4 +37,3 @@ To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commi
 - Minecraft does not reach a window: the last measured run stopped inside DataFixerUpper (3,759 classes, 576 s, 3.9 GB) at `NoCode(PointFreeRule.rewrite)`, a method-dispatch bug in the VM.
 - `26.3` and modpacks have not been run on the shared VM.
 - Mods are on the class path but not woven (no loader boot).
-- `NewGlobalRef` does not pin its object; the VM must honour that before it collects garbage.
