@@ -35,12 +35,14 @@ To take a newer VM: `blood pkg update jvm && blood pkg update mixin`, then commi
 
 ## Windows
 
-Built and run natively on Windows x86-64 (2026-12-24, JDK 21, Mojang 1.21.1): `blood build` links and `verify-boundary` passes (5,096 LWJGL bindings). `probe` stops during JDK startup at the native `java/io/WinNTFileSystem.canonicalize0`, before any Minecraft class runs. The fix belongs in `blood-jvm`, which has only the Unix JDK's file natives. No window has been opened on Windows.
+Built and run natively on Windows x86-64 (2026-12-24, JDK 21, Mojang 1.21.1): `verify-boundary` passes (5,096 LWJGL bindings), and `probe` gets through JDK startup, Minecraft's `Bootstrap`, LWJGL and GL context creation on the RTX 3070 and compiles the client's shaders. `java.util.zip` needs no extra DLL.
+
+Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.lpDesktop`), or the game window appears on the user's screen. No frame has been read back or seen on Windows.
 
 ## Not done
 
 - No frame of Minecraft's own has been seen. 1.21.1 gets through resource reload and the texture atlases on its render thread, 20-30 minutes after launch.
 - 26.3 has been run as far as block setup in `Bootstrap`; its last stop (boxed `Integer` identity) is fixed in the VM and not yet re-run. Modpacks have not been run.
 - Console output is dropped (`System.out` is a stand-in), JNA has no natives wired, and Mojang's HTTPS services end the TLS handshake.
-- A real GPU and display have not been tried; windows are checked under Xvfb with software OpenGL.
+- No frame has been presented to a real display; on Linux, windows are checked under Xvfb with software OpenGL.
 - Mods are on the class path but not woven (no loader boot).

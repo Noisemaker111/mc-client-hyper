@@ -128,11 +128,45 @@ uint64_t nh_init_env(void) {
     for (int i = 191; i <= 198; i++) array_table[i] = (Fn)release_elements;
     array_table[222] = (Fn)array_elements;
     array_table[223] = (Fn)release_elements;
+    /* Slots 0..3 are reserved. Windows' LWJGL saves `GetLastError` at offset 28 of the block in slot 2 whenever
+     * it differs from slot 0, and otherwise asks Java for one. */
+    static uint64_t env_data[8];
+    array_table[0] = array_table[1] = array_table[3] = 0;
+    array_table[2] = (Fn)env_data;
     memcpy(lwjgl_table, array_table, sizeof lwjgl_table);
     /* The reserved slots are null in a JVM's table; ThreadLocalUtil keeps its capabilities in the fourth. */
     for (int i = 0; i < 4; i++) lwjgl_table[i] = 0;
     mmt_env = &array_env;
     return (uint64_t)(uintptr_t)&lwjgl_env;
+}
+
+#ifdef _WIN32
+/* Windows' LWJGL asks the `JavaVM` it got in `JNI_OnLoad` whether an exiting thread is attached (`DllMain`).
+ * No other thread of the process is ever attached to this VM. */
+static int32_t get_env(void *vm, void **env, int32_t version) {
+    (void)vm; (void)version;
+    *env = 0;
+    return -2; /* JNI_EDETACHED */
+}
+static void unimplemented_invoke(void) { die("unimplemented JavaVM function", 0); }
+static void *invoke_table[8] = {0, 0, 0, (void *)unimplemented_invoke, (void *)unimplemented_invoke,
+                                (void *)unimplemented_invoke, (void *)get_env, (void *)unimplemented_invoke};
+static void **java_vm = invoke_table;
+#endif
+
+/* `System.load` runs the library's `JNI_OnLoad`. */
+void nh_on_load(const uint8_t *path, size_t len) {
+#ifdef _WIN32
+    char name[4096];
+    if (len >= sizeof name) die("library path too long", len);
+    memcpy(name, path, len);
+    name[len] = 0;
+    HMODULE module = GetModuleHandleA(name);
+    int32_t (*on_load)(void *, void *) = module ? (int32_t (*)(void *, void *))(void *)GetProcAddress(module, "JNI_OnLoad") : 0;
+    if (on_load) on_load(&java_vm, 0);
+#else
+    (void)path, (void)len;
+#endif
 }
 
 uint64_t nh_function_missing(void) { return (uint64_t)(uintptr_t)function_missing; }

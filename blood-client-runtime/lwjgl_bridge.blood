@@ -296,11 +296,27 @@ pub layer Lwjgl: jvm.HostLibs needs { Native } {
     }
 
     fn load_library(java_home: str, name: str) -> Option<str> {
-        let by_path = name.contains("/")
-        let file = if by_path { name.clone() } else { "lib$name.so" }
+        let by_path = name.contains("/") || name.contains("\\")
+        // A Windows JDK keeps its DLLs in `bin/`; names map to `x.dll` there and `libx.so` elsewhere.
+        let windows = NativeHost.file_exists(std.bytes.of_str("$java_home/bin/java.dll").view_of()) != 0i32
+        let file = if by_path { name.clone() } else if windows { "$name.dll" } else { "lib$name.so" }
+        let jdk_dir = if windows { "bin" } else { "lib" }
         // The VM implements the JDK's own natives, so the JDK's libraries are never opened.
-        if !by_path && NativeHost.file_exists(std.bytes.of_str("$java_home/lib/$file").view_of()) != 0i32 { return .None }
+        if !by_path && NativeHost.file_exists(std.bytes.of_str("$java_home/$jdk_dir/$file").view_of()) != 0i32 { return .None }
+        // Only LWJGL's natives are bound here. Another JNI library (JNA's, Netty's) would load and then stop the
+        // run at its first native, so it fails to link instead and its Java caller sees that.
+        let slash = name.replace("\\", "/")
+        let base = slash.split("/")
+        let leaf = base[base.len() - 1u64]
+        if !leaf.starts_with("lwjgl") && !leaf.starts_with("liblwjgl") { return .Some("blood-client-runtime binds no natives of $name") }
         if LwjglNative.add_library(std.bytes.of_str(file).view_of()) != 0i32 { return .Some("cannot load $file") }
+        // Every native is handed this env, and Windows' LWJGL writes `GetLastError` through it from its first call.
+        let _env = NativeHost.init_env()
+        NativeHost.on_load(std.bytes.of_str(file).view_of())
+        // Windows has no process-wide symbol lookup: GL 1.1 and `wglGetProcAddress` are `opengl32.dll`'s own.
+        if windows && leaf.starts_with("lwjgl_opengl") && LwjglNative.add_library(std.bytes.of_str("opengl32.dll").view_of()) != 0i32 {
+            return .Some("cannot load opengl32.dll")
+        }
         .None
     }
 }
