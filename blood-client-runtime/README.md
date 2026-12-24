@@ -13,25 +13,49 @@ Executes **unmodified Minecraft Java Edition `client.jar`** (`net.minecraft.clie
 - `jimage.blood` — reads a JDK's runtime image (`<java-home>/lib/modules`), so any installed JDK works; JDK 25 ships no `.jmod` files.
 - `jdk_home.blood` — picks the JDK from the client's own data (`java_version` in `client.jar`'s `version.json`, else the main class's classfile major), searches `JAVA_HOME` and the usual install roots, and sets the `java.*` version properties from the JDK's `release` file. No match stops the probe and lists what it looked at.
 - `census.blood` — Static external-boundary census scanning every `.class` constant pool across `client.jar`, client libraries, and modpack JARs to separate pure Java bytecode from the exact thin native boundary surface.
-- `native_boundary.blood` — First real thin native bottom boundary derived straight from LWJGL3 JNI & `Unsafe` specs: byte-addressable off-heap `NativeMemHeap` (`MemoryUtil`, `MemoryStack`, `sun.misc.Unsafe`), `GlfwState` (`org/lwjgl/glfw/GLFW`), `GlState` (`org/lwjgl/opengl/GL*`), `OpenAlState` (`org/lwjgl/openal/ALC10`/`AL10`), and live `BoundaryTrace`.
-- `jdk_boundary.blood` & `jdk_boundary_ext.blood` — Managed JVM heap, descriptor parser, and modular thin JDK/LWJGL3/Unsafe/Security(`MessageDigest` MD5/SHA-1/SHA-256/SHA-512)/NIO(`Files`/`FileSystemProvider`/`FileStore`)/SLF4J boundary dispatch (zero Minecraft game stubs).
-- `gl_backend.blood` & `c/gl_host.c` — Real thin OpenGL 3.3 Core native backend (Win32/WGL and Linux/EGL) (`extern service GlWglHost`, 47 C FFI symbols mapping 1:1 to `GLFW`/`GL*` calls with hidden offscreen RGBA8+Depth24 FBO readback) plus pure-Blood RFC 2083 PNG encoder.
-- `runtime_vm.blood` — Lazy-loading JVMS §5–§6 bytecode execution engine with symbolic owner+descriptor field layout (ProGuard field-shadowing safe), superinterface static field resolution, Java 8+ interface `default` method resolution, automatic `<clinit>` chains, `invokedynamic` (`LambdaMetafactory` + `REF_newInvokeSpecial` + `ObjectMethods` + `StringConcatFactory`), `VarHandle` (`static`/`instance`/`array`), `multianewarray`, and cross-frame `try/catch` exception unwinding. Also record `equals`/`hashCode`/`toString` (`ObjectMethods`) and `switch` patterns (`SwitchBootstraps`). Collections, `String.format`, integer parsing and atomic arrays are the JDK's own bytecode, not host copies; `MethodHandles.lookup()` and `byte[]` view `VarHandle`s behave like the JDK's.
-- `main.blood` — CLI (`census`, `probe [--gpu]`, `verify-boundary`, `verify-gl [--dump-png <PATH>]`).
+- `lwjgl_bridge.blood` — every `org/lwjgl` native method. LWJGL's own Java runs as bytecode down to the native boundary; there is no hand-written GLFW, GL, OpenAL, STB or `MemoryUtil` behaviour. A native the runtime cannot call stops the run.
+- `lwjgl_native.blood` & `c/mmt_lwjgl.c` — **generated** table of LWJGL's native methods (GL entry points, JNI exports, function-pointer invokers), read from the `1.21.1` and `26.3` LWJGL classfiles. Do not edit; see [Native boundary](#native-boundary).
+- `native_host.blood` & `c/native_host.c` — real off-heap memory, calls into that table, the `JNIEnv` array natives use, and upcalls (libffi callbacks into Java).
+- `unsafe_raw.blood` — `sun.misc.Unsafe` on raw addresses.
+- `native_boundary.blood` — boundary state and the `BoundaryTrace` of every boundary call.
+- `jdk_boundary.blood` & `jdk_boundary_ext.blood` — Managed JVM heap, descriptor parser, and modular thin JDK/Unsafe/Security(`MessageDigest` MD5/SHA-1/SHA-256/SHA-512)/NIO(`Files`/`FileSystemProvider`/`FileStore`)/SLF4J boundary dispatch (zero Minecraft game stubs). `java.nio` buffers are the JDK's own bytecode over real memory.
+- `runtime_vm.blood` — Lazy-loading JVMS §5–§6 bytecode execution engine with symbolic owner+descriptor field layout (ProGuard field-shadowing safe), superinterface static field resolution, Java 8+ interface `default` method resolution, automatic `<clinit>` chains, `invokedynamic` (`LambdaMetafactory` + `REF_newInvokeSpecial` + `ObjectMethods` + `StringConcatFactory`), `VarHandle` (`static`/`instance`/`array`), `multianewarray`, and cross-frame `try/catch` exception unwinding. Also record `equals`/`hashCode`/`toString` (`ObjectMethods`) and `switch` patterns (`SwitchBootstraps`). Collections, `String.format` and integer parsing are the JDK's own bytecode, not host copies.
+- `main.blood` — CLI (`census`, `probe`, `verify-boundary`).
 - `runtime_tests.blood` — Deterministic unit tests (`BLOOD_RT_SCRUB=1 blood test --release`).
+
+## Native boundary
+
+Mojang's LWJGL calls run against the real libraries: GLFW, OpenGL, OpenAL, STB, jemalloc and SDL3 from the natives jars and the system. There is no pretend window and no `--gpu` switch.
+
+- **Off-heap memory is real memory.** `Unsafe`, `MemoryUtil`, `MemoryStack` and direct `ByteBuffer`s share addresses with C.
+- **Callbacks are synchronous.** When a library calls back, the native call runs on its own stack, the interpreter runs the Java callback, then the call resumes. A callback on another thread aborts.
+- **Arrays** passed to natives are copied to native memory and back. Other objects, and natives that need other `JNIEnv` functions, stop the run.
+- **To run a window** you need the LWJGL `.so` files on `org.lwjgl.librarypath` (LWJGL unpacking them from the classpath does not work yet) and an X display (`xvfb-run` when there is none).
+
+Regenerate the table from a `modding-accelerator` checkout; `--check` fails if the checked-in files are stale:
+
+```sh
+./mmt gen-bindings --version 1.21.1 --version 26.3 --no-boot --no-verify --emit-runtime /path/to/blood-client-runtime [--check]
+```
+
+A real Java program (hidden window, GLSL 1.50 shaders, VAO/VBO through an `int[]`/`float[]` overload, a GLFW error callback, `glReadPixels`) on Linux with Mesa llvmpipe gives the same 64x64 pixel hash and callback count as HotSpot, and `mmt diff-trace` sees no difference in its off-heap/`ByteBuffer`/`MemoryStack` half.
 
 ## Slice 10: each client on its own JDK
 
 `probe` now runs `1.21.1` on the Java 21 class library and `26.3` on Java 25 (`--jmods` is gone). Pass a large `--max-steps` for a real boot; the default is 250,000.
 
-| `probe --gpu` | JDK | bytecode ops | classes / `<clinit>`s | stops at |
+| `probe` | JDK | bytecode ops | classes / `<clinit>`s | stops at |
 |---|---|---:|---:|---|
-| `1.21.1` | 21.0.13 | `890,115,498` | `1,536` / `382` | `System.getenv(String)` (`jna Native.getTempDir`) |
-| `26.3` | 25.0.5 | `619,472` | `659` / `184` | `org/lwjgl/system/JNI.callPPP` (Vulkan loader, `VK$GlobalCommands`) |
+| `1.21.1` | 21.0.13 | `890,256,556` | `1,425` / `334` | `java/io/UnixFileSystem.getNameMax0` (JNA unpacking its own native library) |
+| `26.3` | 25.0.5 | `132,910,735` | `779` / `224` | the same, while building the crash report for `cannot load liblwjgl.so` |
+
+`System.load`/`loadLibrary` now really load, so these stops are earlier in the game than when loading only pretended to succeed. The probe leaves the `-natives` jars off the classpath and sets no `org.lwjgl.librarypath`, and unpacking them from the classpath needs a real `java/lang/Package`, which the runtime does not have (`Class.getPackage` answers null). So a real client does not load LWJGL yet. JNA's natives are not in the generated table.
 
 Known differences from HotSpot: `java.lang.reflect` answers are made up by the boundary (for example `Field.getModifiers()` is always public), and `MethodHandle` invocation is not implemented.
 
 ## Verified Slice 9 (Linux, no GPU: Mesa llvmpipe)
+
+History: the EGL backend, `verify-gl` and `--gpu` described here were removed by the native boundary above.
 
 **Not yet:** `new Minecraft(gameConfig)` has not been reached and no Minecraft frame has been drawn. The title screen does not render.
 
@@ -123,7 +147,6 @@ blood build client_runtime.main -o build/blood-client-runtime
 # First call where this runtime differs from HotSpot (run from the modding-accelerator checkout):
 #   mmt diff-trace [--call Class.method --jar x.jar]   (calls to java/lang/MmtTrace are its observations, on stderr)
 ./build/blood-client-runtime verify-boundary
-./build/blood-client-runtime verify-gl --width 1920 --height 1080 --dump-png out.png
 ./build/blood-client-runtime census --client-dir /path/to/mc-version-dir [--pack /path/to/modpack]
-./build/blood-client-runtime probe --client-dir /path/to/mc-version-dir [--jdk /path/to/java-home] [--gpu] [--max-steps N] [--profile-methods]
+./build/blood-client-runtime probe --client-dir /path/to/mc-version-dir [--jdk /path/to/java-home] [--max-steps N] [--profile-methods]
 ```

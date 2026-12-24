@@ -1,440 +1,54 @@
-/// Thin native bottom-boundary layer for unmodified Minecraft `client.jar` + modpack bytecode.
-///
-/// ZERO Minecraft game logic, HUD, items, entities, or worldgen live here.
-/// Every entrypoint corresponds 1:1 to a real external native/JNI boundary called by `client.jar`:
-///   - `org/lwjgl/system/MemoryUtil` & `MemoryStack` (off-heap linear memory)
-///   - `sun/misc/Unsafe` & `jdk/internal/misc/Unsafe` (raw off-heap memory & layout queries)
-///   - `org/lwjgl/glfw/GLFW` (windowing, context, input, timer)
-///   - `org/lwjgl/opengl/GL` & `GL11`..`GL46` (OpenGL context state & draw/resource calls)
-///   - `org/lwjgl/openal/ALC10` / `AL10` (audio device/context)
-///   - `org/lwjgl/stb/STBImage` (image decode boundary)
-/// Plus a dynamic `BoundaryTrace` recording every boundary call encountered during live execution.
+/// The native bottom boundary's state: real off-heap memory and the trace of boundary calls. LWJGL natives are not
+/// modelled anywhere; lwjgl_bridge.blood calls the real libraries.
 namespace client_runtime
 
-// ── Off-heap linear memory arena (MemoryUtil + sun.misc.Unsafe) ─────────────
-
-priv const NATIVE_MEM_BASE_ADDR: u64 = 0x1000_0000u64
-
-pub struct NativeAllocation {
-    pub base: u64
-    pub size: u64
-    pub alive: bool
-    pub data: Vec<u8>
-}
+// ── Off-heap memory: real addresses (MemoryUtil, sun.misc.Unsafe and native libraries share them) ──
 
 pub struct NativeMemHeap {
-    pub next_addr: u64
-    pub allocs: Vec<NativeAllocation>
-    pub active_bytes: u64
-    pub peak_bytes: u64
     pub alloc_count: u64
     pub free_count: u64
 }
 
-/// @derived org/lwjgl/system/MemoryUtil + sun/misc/Unsafe off-heap memory heap constructor
+/// @derived sun/misc/Unsafe off-heap memory counters
 pub fn NativeMemHeap.new() -> NativeMemHeap {
-    NativeMemHeap {
-        next_addr: NATIVE_MEM_BASE_ADDR,
-        allocs: [],
-        active_bytes: 0u64,
-        peak_bytes: 0u64,
-        alloc_count: 0u64,
-        free_count: 0u64,
-    }
+    NativeMemHeap { alloc_count: 0u64, free_count: 0u64 }
 }
 
-/// @derived org/lwjgl/system/MemoryUtil.nmemAlloc / sun/misc/Unsafe.allocateMemory
-pub fn NativeMemHeap.alloc(mut h: NativeMemHeap, size: u64, zeroed: bool) -> u64 {
-    let sz = if size == 0u64 { 1u64 } else { size }
-    let base = h.next_addr
-    // 16-byte align every off-heap allocation (matches malloc / LWJGL jemalloc alignment).
-    let aligned = ((sz + 15u64) / 16u64) * 16u64
-    h.next_addr += aligned + 16u64
-    let buf: Vec<u8> = Vec.with_capacity(sz)
-    let fill = if zeroed { 0u8 } else { 0u8 }
-    for _ in 0u64..sz {
-        buf.push(fill)
-    }
-    h.allocs.push(NativeAllocation {
-        base,
-        size: sz,
-        alive: true,
-        data: move buf,
-    })
-    h.active_bytes += sz
-    if h.active_bytes > h.peak_bytes {
-        h.peak_bytes = h.active_bytes
-    }
+/// @derived sun/misc/Unsafe.allocateMemory (libc calloc)
+pub fn NativeMemHeap.alloc(mut h: NativeMemHeap, size: u64) -> u64 needs { Native } {
     h.alloc_count += 1u64
-    base
+    NativeHost.alloc(size)
 }
 
-/// @derived org/lwjgl/system/MemoryUtil off-heap address-to-allocation resolver
-priv fn NativeMemHeap.find_alloc(h: NativeMemHeap, addr: u64) -> Option<(u64, u64)> {
-    if addr < NATIVE_MEM_BASE_ADDR {
-        return .None
-    }
-    let xs = h.allocs.view_of()
-    for i in 0u64..xs.len() {
-        let a = xs[i]
-        if a.alive && addr >= a.base && addr < a.base + a.size {
-            return .Some((i, addr - a.base))
-        }
-    }
-    .None
+/// @derived sun/misc/Unsafe.freeMemory (libc free)
+pub fn NativeMemHeap.free(mut h: NativeMemHeap, addr: u64) needs { Native } {
+    h.free_count += 1u64
+    NativeHost.free(addr)
 }
 
-/// @derived org/lwjgl/system/MemoryUtil.nmemFree / sun/misc/Unsafe.freeMemory
-pub fn NativeMemHeap.free(mut h: NativeMemHeap, addr: u64) -> bool {
-    if addr == 0u64 {
-        return true
-    }
-    let xs = h.allocs.view_of()
-    for i in 0u64..xs.len() {
-        if xs[i].alive && xs[i].base == addr {
-            let sz = xs[i].size
-            h.allocs[i].alive = false
-            h.allocs[i].data.clear()
-            if h.active_bytes >= sz {
-                h.active_bytes -= sz
-            }
-            h.free_count += 1u64
-            return true
-        }
-    }
-    false
+/// @derived sun/misc/Unsafe.reallocateMemory (libc realloc)
+pub fn NativeMemHeap.realloc(mut h: NativeMemHeap, addr: u64, size: u64) -> u64 needs { Native } {
+    NativeHost.realloc(addr, size)
 }
 
-/// @derived org/lwjgl/system/MemoryUtil.nmemRealloc / sun/misc/Unsafe.reallocateMemory
-pub fn NativeMemHeap.realloc(mut h: NativeMemHeap, old_addr: u64, new_size: u64) -> u64 {
-    if old_addr == 0u64 {
-        return h.alloc(new_size, false)
-    }
-    if new_size == 0u64 {
-        let _ok = h.free(old_addr)
-        return 0u64
-    }
-    let new_addr = h.alloc(new_size, true)
-    if h.find_alloc(old_addr) is .Some((oi, _off)) {
-        let old_sz = h.allocs.view_of()[oi].size
-        let copy_n = if old_sz < new_size { old_sz } else { new_size }
-        if h.find_alloc(new_addr) is .Some((ni, _noff)) {
-            for k in 0u64..copy_n {
-                let b = h.allocs.view_of()[oi].data.view_of()[k]
-                h.allocs[ni].data[k] = b
-            }
-        }
-        let _ok = h.free(old_addr)
-    }
-    new_addr
+/// @derived sun/misc/Unsafe.getByte/Short/Int/Long on a raw address (little-endian x86-64)
+pub fn NativeMemHeap.get(h: NativeMemHeap, addr: u64, width: u64) -> u64 needs { Native } {
+    NativeHost.peek(addr, width.to_u32())
 }
 
-/// @derived org/lwjgl/system/MemoryUtil.memPutByte / sun/misc/Unsafe.putByte
-pub fn NativeMemHeap.put_u8(mut h: NativeMemHeap, addr: u64, val: u8) -> bool {
-    let .Some((ai, off)) = h.find_alloc(addr) else {
-        return false
-    }
-    h.allocs[ai].data[off] = val
-    true
+/// @derived sun/misc/Unsafe.putByte/Short/Int/Long on a raw address
+pub fn NativeMemHeap.put(mut h: NativeMemHeap, addr: u64, width: u64, bits: u64) needs { Native } {
+    NativeHost.poke(addr, width.to_u32(), bits)
 }
 
-/// @derived org/lwjgl/system/MemoryUtil.memGetByte / sun/misc/Unsafe.getByte
-pub fn NativeMemHeap.get_u8(h: NativeMemHeap, addr: u64) -> u8 {
-    let .Some((ai, off)) = h.find_alloc(addr) else {
-        return 0u8
-    }
-    h.allocs.view_of()[ai].data.view_of()[off]
+/// @derived sun/misc/Unsafe.setMemory
+pub fn NativeMemHeap.memset(mut h: NativeMemHeap, addr: u64, bytes: u64, value: u8) needs { Native } {
+    NativeHost.set(addr, bytes, value)
 }
 
-/// @derived org/lwjgl/system/MemoryUtil.memPutInt / sun/misc/Unsafe.putInt (little-endian x86-64)
-pub fn NativeMemHeap.put_i32_le(mut h: NativeMemHeap, addr: u64, val: i32) -> bool {
-    let u = val.to_u32()
-    let ok0 = h.put_u8(addr, (u & 0xffu32).to_u8())
-    let ok1 = h.put_u8(addr + 1u64, ((u >> 8u32) & 0xffu32).to_u8())
-    let ok2 = h.put_u8(addr + 2u64, ((u >> 16u32) & 0xffu32).to_u8())
-    let ok3 = h.put_u8(addr + 3u64, ((u >> 24u32) & 0xffu32).to_u8())
-    ok0 && ok1 && ok2 && ok3
-}
-
-/// @derived org/lwjgl/system/MemoryUtil.memGetInt / sun/misc/Unsafe.getInt (little-endian x86-64)
-pub fn NativeMemHeap.get_i32_le(h: NativeMemHeap, addr: u64) -> i32 {
-    let b0 = h.get_u8(addr).to_u32()
-    let b1 = h.get_u8(addr + 1u64).to_u32()
-    let b2 = h.get_u8(addr + 2u64).to_u32()
-    let b3 = h.get_u8(addr + 3u64).to_u32()
-    (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
-}
-
-/// @derived org/lwjgl/system/MemoryUtil.memPutLong / sun/misc/Unsafe.putLong (little-endian x86-64)
-pub fn NativeMemHeap.put_i64_le(mut h: NativeMemHeap, addr: u64, val: i64) -> bool {
-    let u = val.to_u64()
-    let lo = (u & 0xffff_ffffu64).to_u32().to_i32()
-    let hi = ((u >> 32u64) & 0xffff_ffffu64).to_u32().to_i32()
-    h.put_i32_le(addr, lo) && h.put_i32_le(addr + 4u64, hi)
-}
-
-/// @derived org/lwjgl/system/MemoryUtil.memGetLong / sun/misc/Unsafe.getLong (little-endian x86-64)
-pub fn NativeMemHeap.get_i64_le(h: NativeMemHeap, addr: u64) -> i64 {
-    let lo = h.get_i32_le(addr).to_u32().to_u64()
-    let hi = h.get_i32_le(addr + 4u64).to_u32().to_u64()
-    (lo | (hi << 32u64)).to_i64()
-}
-
-/// @derived org/lwjgl/system/MemoryUtil.memSet / sun/misc/Unsafe.setMemory
-pub fn NativeMemHeap.memset(mut h: NativeMemHeap, addr: u64, bytes: u64, value: u8) {
-    for i in 0u64..bytes {
-        let _ok = h.put_u8(addr + i, value)
-    }
-}
-
-/// @derived org/lwjgl/system/MemoryUtil.memCopy / sun/misc/Unsafe.copyMemory
-pub fn NativeMemHeap.memcpy(mut h: NativeMemHeap, src: u64, dst: u64, bytes: u64) {
-    let tmp: Vec<u8> = Vec.with_capacity(bytes)
-    for i in 0u64..bytes {
-        tmp.push(h.get_u8(src + i))
-    }
-    for i in 0u64..bytes {
-        let _ok = h.put_u8(dst + i, tmp.view_of()[i])
-    }
-}
-
-// ── GLFW thin window/input/context boundary (org/lwjgl/glfw/GLFW) ───────────
-
-pub struct GlfwWindow {
-    pub handle: u64
-    pub width: i32
-    pub height: i32
-    pub title: str
-    pub should_close: bool
-    pub swap_interval: i32
-    pub swap_count: u64
-}
-
-pub struct GlfwState {
-    pub initialized: bool
-    pub next_window_handle: u64
-    pub current_context: u64
-    pub windows: Vec<GlfwWindow>
-    pub hints: Map<i32, i32>
-    pub start_ns: u64
-    pub time_offset_s: f64
-    pub poll_events_calls: u64
-}
-
-/// @derived org/lwjgl/glfw/GLFW initial state
-pub fn GlfwState.new() -> GlfwState {
-    GlfwState {
-        initialized: false,
-        next_window_handle: 0x0001_0000u64,
-        current_context: 0u64,
-        windows: [],
-        hints: Map.new(),
-        start_ns: std.perf.now_ns(),
-        time_offset_s: 0.0f64,
-        poll_events_calls: 0u64,
-    }
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwInit
-pub fn GlfwState.init(mut g: GlfwState) -> bool {
-    g.initialized = true
-    g.start_ns = std.perf.now_ns()
-    true
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwTerminate
-pub fn GlfwState.terminate(mut g: GlfwState) {
-    g.initialized = false
-    g.current_context = 0u64
-    g.windows.clear()
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwDefaultWindowHints
-pub fn GlfwState.default_window_hints(mut g: GlfwState) {
-    g.hints = Map.new()
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwWindowHint
-pub fn GlfwState.window_hint(mut g: GlfwState, hint: i32, value: i32) {
-    g.hints.insert(hint, value)
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwCreateWindow
-pub fn GlfwState.create_window(mut g: GlfwState, width: i32, height: i32, title: str) -> u64 {
-    if !g.initialized {
-        return 0u64
-    }
-    let handle = g.next_window_handle
-    g.next_window_handle += 1u64
-    g.windows.push(GlfwWindow {
-        handle,
-        width,
-        height,
-        title: title.clone(),
-        should_close: false,
-        swap_interval: 1i32,
-        swap_count: 0u64,
-    })
-    handle
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwDestroyWindow
-pub fn GlfwState.destroy_window(mut g: GlfwState, handle: u64) {
-    if g.current_context == handle {
-        g.current_context = 0u64
-    }
-    let kept: Vec<GlfwWindow> = []
-    for w in g.windows.view_of() {
-        if w.handle != handle {
-            kept.push(GlfwWindow {
-                handle: w.handle,
-                width: w.width,
-                height: w.height,
-                title: w.title.clone(),
-                should_close: w.should_close,
-                swap_interval: w.swap_interval,
-                swap_count: w.swap_count,
-            })
-        }
-    }
-    g.windows = move kept
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwMakeContextCurrent
-pub fn GlfwState.make_context_current(mut g: GlfwState, handle: u64) {
-    g.current_context = handle
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwSwapBuffers
-pub fn GlfwState.swap_buffers(mut g: GlfwState, handle: u64) {
-    for i in 0u64..g.windows.len() {
-        if g.windows.view_of()[i].handle == handle {
-            g.windows[i].swap_count += 1u64
-            return
-        }
-    }
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwWindowShouldClose
-pub fn GlfwState.window_should_close(g: GlfwState, handle: u64) -> bool {
-    for w in g.windows.view_of() {
-        if w.handle == handle {
-            return w.should_close
-        }
-    }
-    true
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwSetWindowShouldClose
-pub fn GlfwState.set_window_should_close(mut g: GlfwState, handle: u64, close: bool) {
-    for i in 0u64..g.windows.len() {
-        if g.windows.view_of()[i].handle == handle {
-            g.windows[i].should_close = close
-            return
-        }
-    }
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwGetTime
-pub fn GlfwState.get_time(g: GlfwState) -> f64 {
-    let dt_ns = std.perf.now_ns() - g.start_ns
-    g.time_offset_s + dt_ns.to_f64() / 1_000_000_000.0f64
-}
-
-/// @derived org/lwjgl/glfw/GLFW.glfwGetWindowSize / glfwGetFramebufferSize
-pub fn GlfwState.get_window_size(g: GlfwState, handle: u64) -> (i32, i32) {
-    for w in g.windows.view_of() {
-        if w.handle == handle {
-            return (w.width, w.height)
-        }
-    }
-    (854i32, 480i32)
-}
-
-// ── OpenGL thin boundary (org/lwjgl/opengl/GL + GL11..GL46) ─────────────────
-
-pub struct GlState {
-    pub capabilities_created: bool
-    pub last_error: i32
-    pub viewport_x: i32
-    pub viewport_y: i32
-    pub viewport_w: i32
-    pub viewport_h: i32
-    pub next_object_id: i32
-    pub draw_calls: u64
-    pub state_calls: u64
-    pub bound_textures: Map<i32, i32>
-    pub bound_buffers: Map<i32, i32>
-    pub enabled_caps: Set<i32>
-}
-
-/// @derived org/lwjgl/opengl/GL initial context state
-pub fn GlState.new() -> GlState {
-    GlState {
-        capabilities_created: false,
-        last_error: 0i32,
-        viewport_x: 0i32,
-        viewport_y: 0i32,
-        viewport_w: 854i32,
-        viewport_h: 480i32,
-        next_object_id: 1i32,
-        draw_calls: 0u64,
-        state_calls: 0u64,
-        bound_textures: Map.new(),
-        bound_buffers: Map.new(),
-        enabled_caps: Set.new(),
-    }
-}
-
-/// @derived org/lwjgl/opengl/GL11.glGenTextures / GL15.glGenBuffers / GL20.glCreateShader / GL30.glGenVertexArrays
-pub fn GlState.alloc_id(mut gl: GlState) -> i32 {
-    let id = gl.next_object_id
-    gl.next_object_id += 1i32
-    id
-}
-
-/// @derived org/lwjgl/opengl/GL11.glGetString (GL_VENDOR/GL_RENDERER/GL_VERSION/GL_SHADING_LANGUAGE_VERSION)
-pub fn GlState.get_string(name: i32) -> str {
-    match name {
-        0x1f00i32 => "MC Hyper Blood Native Boundary"
-        0x1f01i32 => "Blood GL/wgpu Thin Shim"
-        0x1f02i32 => "3.2.0 Core Profile (Blood-LWJGL3)"
-        0x8b8ci32 => "3.30"
-        _ => ""
-    }
-}
-
-/// @derived org/lwjgl/opengl/GL11.glGetInteger (GL_MAX_TEXTURE_SIZE, GL_MAJOR_VERSION, GL_MINOR_VERSION)
-pub fn GlState.get_integer(pname: i32) -> i32 {
-    match pname {
-        0x0d33i32 => 16384i32
-        0x821bi32 => 3i32
-        0x821ci32 => 2i32
-        0x8869i32 => 16i32
-        0x8b4di32 => 16i32
-        0x8cdfi32 => 8i32
-        _ => 0i32
-    }
-}
-
-// ── OpenAL thin boundary (org/lwjgl/openal/ALC10 + AL10) ────────────────────
-
-@derive(Copy, Eq, Show)
-pub struct OpenAlState {
-    pub next_handle: u64
-    pub open_devices: u64
-    pub active_context: u64
-    pub last_error: i32
-}
-
-/// @derived org/lwjgl/openal/ALC10 initial audio device state
-pub fn OpenAlState.new() -> OpenAlState {
-    OpenAlState {
-        next_handle: 0x0002_0000u64,
-        open_devices: 0u64,
-        active_context: 0u64,
-        last_error: 0i32,
-    }
+/// @derived sun/misc/Unsafe.copyMemory
+pub fn NativeMemHeap.memcpy(mut h: NativeMemHeap, src: u64, dst: u64, bytes: u64) needs { Native } {
+    NativeHost.copy(src, dst, bytes)
 }
 
 // ── Dynamic boundary tracer (records every external call hit at runtime) ────
@@ -486,56 +100,12 @@ pub fn BoundaryTrace.record_unhandled(mut t: BoundaryTrace, key: str, caller: st
 /// Combined thin native bottom boundary attached to the Blood JVM runtime.
 pub struct NativeBoundary {
     pub mem: NativeMemHeap
-    pub glfw: GlfwState
-    pub gl: GlState
-    pub al: OpenAlState
     pub trace: BoundaryTrace
-    pub live_gpu: bool
-    /// Names handed out by `dlsym`, indexed by the fake function address each one got.
-    pub symbols: Vec<str>
+    /// The JNIEnv address LWJGL's ThreadLocalUtil is given; 0 until the first LWJGL native.
+    pub lwjgl_env: u64
 }
 
-/// @derived LWJGL3 + Unsafe combined thin native boundary constructor
+/// @derived JNI/Unsafe native boundary constructor
 pub fn NativeBoundary.new() -> NativeBoundary {
-    NativeBoundary {
-        mem: NativeMemHeap.new(),
-        glfw: GlfwState.new(),
-        gl: GlState.new(),
-        al: OpenAlState.new(),
-        trace: BoundaryTrace.new(),
-        live_gpu: false,
-        symbols: [],
-    }
-}
-
-/// @derived POSIX dlsym function addresses: each symbol gets its own, so an indirect call can be named
-priv const SYMBOL_BASE_ADDR: u64 = 0x2_0000_0000u64
-
-/// @derived POSIX dlsym: the address standing for `name`
-pub fn NativeBoundary.symbol_address(mut nb: NativeBoundary, name: str) -> u64 {
-    for i in 0u64..nb.symbols.len() {
-        if nb.symbols.view_of()[i] == name { return SYMBOL_BASE_ADDR + i * 16u64 }
-    }
-    nb.symbols.push(name.clone())
-    SYMBOL_BASE_ADDR + (nb.symbols.len() - 1u64) * 16u64
-}
-
-/// @derived POSIX dladdr: the symbol an indirect call's function address stands for
-pub fn NativeBoundary.symbol_name(nb: NativeBoundary, address: u64) -> str {
-    if address < SYMBOL_BASE_ADDR { return "" }
-    let i = (address - SYMBOL_BASE_ADDR) / 16u64
-    if i < nb.symbols.len() { nb.symbols.view_of()[i].clone() } else { "" }
-}
-
-/// @derived POSIX NUL-terminated C string in off-heap memory
-pub fn NativeMemHeap.c_string(h: NativeMemHeap, addr: u64) -> str {
-    let out = std.bytes.Bytes.new()
-    let k = 0u64
-    while addr != 0u64 && k < 4096u64 {
-        let c = h.get_u8(addr + k)
-        if c == 0u8 { break }
-        out.push_byte(c)
-        k += 1u64
-    }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    NativeBoundary { mem: NativeMemHeap.new(), trace: BoundaryTrace.new(), lwjgl_env: 0u64 }
 }

@@ -35,7 +35,7 @@ priv fn ClientVm.path_arg(vm: ClientVm, args: [JvmVal], i: u64) -> str {
 }
 
 /// @derived java/io/IOException subclass construction from real JDK bytecode, then throw
-pub fn ClientVm.throw_io(mut vm: ClientVm, class_name: str, message: str, caller: str) -> JvmVal needs { GlWglHost, std.sys.Fs } fails { VmError } {
+pub fn ClientVm.throw_io(mut vm: ClientVm, class_name: str, message: str, caller: str) -> JvmVal needs { Native, std.sys.Fs } fails { VmError } {
     let obj = vm.alloc_new_object(class_name)?
     let msg = vm.heap.alloc_string(message.clone())
     let _r = vm.invoke_member(false, true, class_name, "<init>", "(Ljava/lang/String;)V", [.Ref { id: obj }, .Ref { id: msg }], caller)?
@@ -43,7 +43,7 @@ pub fn ClientVm.throw_io(mut vm: ClientVm, class_name: str, message: str, caller
 }
 
 /// @derived java/util/Set.toString of the `OpenOption` set, which names every requested option
-priv fn ClientVm.option_names(mut vm: ClientVm, set_id: u32, caller: str) -> str needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.option_names(mut vm: ClientVm, set_id: u32, caller: str) -> str needs { Native, std.sys.Fs } fails { VmError } {
     if set_id == 0u32 { return "" }
     if vm.invoke_member(false, false, "java/util/Set", "toString", "()Ljava/lang/String;", [.Ref { id: set_id }], caller)? is .Some(v) {
         return heap_val_to_str(vm.heap, v)
@@ -52,7 +52,7 @@ priv fn ClientVm.option_names(mut vm: ClientVm, set_id: u32, caller: str) -> str
 }
 
 /// @derived java/nio/file/spi/FileSystemProvider.newByteChannel over std.sys.Fs descriptors
-priv fn ClientVm.open_channel(mut vm: ClientVm, path: str, options: str, caller: str) -> JvmVal needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.open_channel(mut vm: ClientVm, path: str, options: str, caller: str) -> JvmVal needs { Native, std.sys.Fs } fails { VmError } {
     if !vpath_archive(path).is_empty() {
         if options.contains("WRITE") || options.contains("APPEND") {
             return vm.throw_io("java/io/IOException", "archive file system is read-only: ${vpath_inner(path)}", caller)?
@@ -89,36 +89,44 @@ priv fn ClientVm.open_channel(mut vm: ClientVm, path: str, options: str, caller:
     .Ref { id }
 }
 
-/// @derived java/nio/ByteBuffer.get at an absolute index of a heap, wrapped or direct buffer
-priv fn ClientVm.bb_read(vm: ClientVm, idx: u64, at: u64) -> u8 {
-    let bb = vm.heap.byte_buffers.view_of()[idx]
-    if bb.backing != 0u32 {
-        if vm.heap.kinds.view_of()[bb.backing.to_u64() - 1u64] is .ByteArray { idx: ai } {
-            return vm.heap.byte_arrays.view_of()[ai.to_u64()].view_of()[bb.offset + at]
-        }
-    }
-    if bb.native_addr != 0u64 { return vm.boundary.mem.get_u8(bb.native_addr + at) }
-    if at < bb.data.len() { bb.data.view_of()[at] } else { 0u8 }
+/// A real java.nio.ByteBuffer's remaining window: `hb` is its array (0 when direct) and `start` is the next byte,
+/// an absolute address or the Unsafe offset into `hb`.
+priv struct BufferWindow {
+    hb: u32
+    start: u64
+    position: i32
+    room: u64
 }
 
-/// @derived java/nio/ByteBuffer.put at an absolute index of a heap, wrapped or direct buffer
-priv fn ClientVm.bb_write(mut vm: ClientVm, idx: u64, at: u64, value: u8) {
-    let backing = vm.heap.byte_buffers.view_of()[idx].backing
-    let offset = vm.heap.byte_buffers.view_of()[idx].offset
-    let native = vm.heap.byte_buffers.view_of()[idx].native_addr
-    if backing != 0u32 {
-        if vm.heap.kinds.view_of()[backing.to_u64() - 1u64] is .ByteArray { idx: ai } {
-            vm.heap.byte_arrays[ai.to_u64()][offset + at] = value
-        }
-    } else if native != 0u64 {
-        let _ok = vm.boundary.mem.put_u8(native + at, value)
-    } else if at < vm.heap.byte_buffers.view_of()[idx].data.len() {
-        vm.heap.byte_buffers[idx].data[at] = value
+/// @derived java/nio/Buffer fields
+priv fn ClientVm.buffer_window(vm: ClientVm, buffer: u32) -> Option<BufferWindow> {
+    let position = vm.instance_field(buffer, "position")
+    let limit = vm.instance_field(buffer, "limit")
+    let address = vm.instance_field(buffer, "address")
+    let array = vm.instance_field(buffer, "hb")
+    let (.Some(.Int { v: at }), .Some(.Int { v: lim }), .Some(.Long { v: base }), .Some(.Ref { id: hb })) = (position, limit, address, array) else {
+        return .None
     }
+    .Some(BufferWindow { hb, start: base.to_u64() + at.to_u64(), position: at, room: (lim - at).to_u64() })
+}
+
+/// @derived java/nio/ByteBuffer.put(byte[]): copy as much of `bytes` as fits and advance; (moved, room)
+priv fn ClientVm.buffer_fill(mut vm: ClientVm, buffer: u32, bytes: [u8]) -> Option<(u64, u64)> needs { Native } {
+    let .Some(w) = vm.buffer_window(buffer) else { return .None }
+    let moved = if w.room < bytes.len() { w.room } else { bytes.len() }
+    for k in 0u64..moved {
+        if w.hb == 0u32 {
+            NativeHost.poke(w.start + k, 1u32, bytes[k].to_u64())
+        } else {
+            prim_array_write(mut vm.heap, w.hb, w.start + k, 1u64, bytes[k].to_u64())
+        }
+    }
+    vm.set_instance_field(buffer, "position", jval_int(w.position + moved.to_i32()))
+    .Some((moved, w.room))
 }
 
 /// @derived java/nio/channels/SeekableByteChannel read/write/position/size/truncate/force/close
-priv fn ClientVm.channel_call(mut vm: ClientVm, id: u32, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.channel_call(mut vm: ClientVm, id: u32, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     let .Some(ch) = vm.channels.lookup(id) else { return .None }
     if name == "isOpen" {
         return .Some(.Some(jval_int(if ch.open { 1i32 } else { 0i32 })))
@@ -174,37 +182,32 @@ priv fn ClientVm.channel_call(mut vm: ClientVm, id: u32, name: str, args: [JvmVa
         result = .None
     } else {
         let bid = ref_of(args, 1u64)
-        let idx: Option<u64> = if bid == 0u32 { .None } else {
-            match vm.heap.kinds.view_of()[bid.to_u64() - 1u64] {
-                .ByteBufferObj { idx } => .Some(idx.to_u64())
-                _ => .None
-            }
-        }
-        let .Some(bi) = idx else {
+        let .Some(w) = vm.buffer_window(bid) else {
             let _raw = std.os.into_raw(move fd)
             fail .TypeMismatch { detail: "channel.$name expects a ByteBuffer" }
         }
-        let at = vm.heap.byte_buffers.view_of()[bi].pos
-        let room = (vm.heap.byte_buffers.view_of()[bi].lim - at).to_u64()
         let moved = 0u64
         if name == "read" {
             let into = std.bytes.Bytes.new()
-            moved = std.sys.Fs.read_at(fd, pos, room, mut into) catch { std.sys.IoError { .. } => { failed = true; 0u64 } }
-            for k in 0u64..moved {
-                vm.bb_write(bi, at.to_u64() + k, into.view_of()[k])
+            let got = std.sys.Fs.read_at(fd, pos, w.room, mut into) catch { std.sys.IoError { .. } => { failed = true; 0u64 } }
+            let .Some((copied, _room)) = vm.buffer_fill(bid, into.view_of()) else {
+                let _raw = std.os.into_raw(move fd)
+                fail .TypeMismatch { detail: "channel.read expects a ByteBuffer" }
             }
-            result = .Some(jval_int(if moved == 0u64 && room > 0u64 { -1i32 } else { moved.to_i32() }))
+            moved = copied
+            result = .Some(jval_int(if got == 0u64 && w.room > 0u64 { -1i32 } else { moved.to_i32() }))
         } else {
-            let out: Vec<u8> = Vec.with_capacity(room)
-            for k in 0u64..room {
-                out.push(vm.bb_read(bi, at.to_u64() + k))
+            let out: Vec<u8> = Vec.with_capacity(w.room)
+            for k in 0u64..w.room {
+                let byte = if w.hb == 0u32 { NativeHost.peek(w.start + k, 1u32) } else { prim_array_read(vm.heap, w.hb, w.start + k, 1u64) }
+                out.push((byte & 0xffu64).to_u8())
             }
             if ch.append { pos = size }
             moved = std.sys.Fs.write_at(fd, pos, out.view_of()) catch { std.sys.IoError { .. } => { failed = true; 0u64 } }
+            vm.set_instance_field(bid, "position", jval_int(w.position + moved.to_i32()))
             result = .Some(jval_int(moved.to_i32()))
         }
         pos += moved
-        vm.heap.byte_buffers[bi].pos = at + moved.to_i32()
     }
     let raw = std.os.into_raw(move fd)
     vm.channels.insert(id, FsChannel { raw_fd: raw, pos, append: ch.append, open: true, entry: 0u64 })
@@ -215,7 +218,7 @@ priv fn ClientVm.channel_call(mut vm: ClientVm, id: u32, name: str, args: [JvmVa
 }
 
 /// @derived java/nio/channels/SeekableByteChannel over one read-only archive entry
-priv fn ClientVm.entry_channel_call(mut vm: ClientVm, id: u32, ch: FsChannel, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.entry_channel_call(mut vm: ClientVm, id: u32, ch: FsChannel, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     let slot = ch.entry - 1u64
     let size = vm.entry_bytes.view_of()[slot].len()
     let pos = ch.pos
@@ -228,20 +231,12 @@ priv fn ClientVm.entry_channel_call(mut vm: ClientVm, id: u32, ch: FsChannel, na
         pos = match args[1u64] { .Long { v } => v.to_u64(), _ => pos }
     } else if name == "read" {
         let bid = ref_of(args, 1u64)
-        if bid == 0u32 { fail .TypeMismatch { detail: "channel.read expects a ByteBuffer" } }
-        let .ByteBufferObj { idx } = vm.heap.kinds.view_of()[bid.to_u64() - 1u64] else {
+        let left = if pos < size { size - pos } else { 0u64 }
+        let bytes: Vec<u8> = Vec.with_capacity(left)
+        for k in 0u64..left { bytes.push(vm.entry_bytes.view_of()[slot].view_of()[pos + k]) }
+        let .Some((moved, room)) = vm.buffer_fill(bid, bytes.view_of()) else {
             fail .TypeMismatch { detail: "channel.read expects a ByteBuffer" }
         }
-        let bi = idx.to_u64()
-        let at = vm.heap.byte_buffers.view_of()[bi].pos
-        let room = (vm.heap.byte_buffers.view_of()[bi].lim - at).to_u64()
-        let left = if pos < size { size - pos } else { 0u64 }
-        let moved = if room < left { room } else { left }
-        for k in 0u64..moved {
-            let b = vm.entry_bytes.view_of()[slot].view_of()[pos + k]
-            vm.bb_write(bi, at.to_u64() + k, b)
-        }
-        vm.heap.byte_buffers[bi].pos = at + moved.to_i32()
         pos += moved
         result = .Some(jval_int(if moved == 0u64 && room > 0u64 { -1i32 } else { moved.to_i32() }))
     } else {
@@ -251,149 +246,8 @@ priv fn ClientVm.entry_channel_call(mut vm: ClientVm, id: u32, ch: FsChannel, na
     .Some(result)
 }
 
-/// @derived java/nio/ByteBuffer.duplicate/slice: a new buffer over the same storage, big-endian, attached to its source
-priv fn ClientVm.byte_buffer_view(mut vm: ClientVm, source: u32, sliced: bool) -> Option<Option<JvmVal>> {
-    if source == 0u32 { return .None }
-    let si = match vm.heap.kinds.view_of()[source.to_u64() - 1u64] {
-        .ByteBufferObj { idx } => idx.to_u64()
-        _ => return .None
-    }
-    let native = vm.heap.byte_buffers.view_of()[si].native_addr
-    // A heap buffer that owns its bytes moves them into a byte array, so both views can share it.
-    if native == 0u64 && vm.heap.byte_buffers.view_of()[si].backing == 0u32 {
-        let len = vm.heap.byte_buffers.view_of()[si].data.len()
-        let arr = vm.heap.alloc_byte_array(len)
-        if vm.heap.kinds.view_of()[arr.to_u64() - 1u64] is .ByteArray { idx } {
-            for k in 0u64..len {
-                let b = vm.heap.byte_buffers.view_of()[si].data.view_of()[k]
-                vm.heap.byte_arrays[idx.to_u64()][k] = b
-            }
-        }
-        vm.heap.byte_buffers[si].backing = arr
-    }
-    let pos = vm.heap.byte_buffers.view_of()[si].pos
-    let lim = vm.heap.byte_buffers.view_of()[si].lim
-    let cap = vm.heap.byte_buffers.view_of()[si].cap
-    let backing = vm.heap.byte_buffers.view_of()[si].backing
-    let offset = vm.heap.byte_buffers.view_of()[si].offset
-    let id = vm.heap.alloc_byte_buffer(0u64, 0i32, false)
-    if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .ByteBufferObj { idx } {
-        let bi = idx.to_u64()
-        let skip = if sliced { pos.to_u64() } else { 0u64 }
-        vm.heap.byte_buffers[bi].native_addr = if native == 0u64 { 0u64 } else { native + skip }
-        vm.heap.byte_buffers[bi].backing = backing
-        vm.heap.byte_buffers[bi].offset = offset + skip
-        vm.heap.byte_buffers[bi].pos = if sliced { 0i32 } else { pos }
-        vm.heap.byte_buffers[bi].lim = if sliced { lim - pos } else { lim }
-        vm.heap.byte_buffers[bi].cap = if sliced { lim - pos } else { cap }
-        vm.heap.byte_buffers[bi].att = if native == 0u64 { 0u32 } else { source }
-    }
-    .Some(.Some(.Ref { id }))
-}
-
-/// @derived jdk/internal/misc/Unsafe.getReference of `DirectByteBuffer.att`, which LWJGL locates by probing
-priv fn ClientVm.buffer_attachment(vm: ClientVm, args: [JvmVal]) -> Option<Option<JvmVal>> {
-    if args.len() < 3u64 { return .None }
-    let obj = ref_of(args, 1u64)
-    if obj == 0u32 { return .None }
-    let at = match args[2u64] { .Long { v } => v, _ => 0i64 }
-    if at != 6i64 { return .None }
-    match vm.heap.kinds.view_of()[obj.to_u64() - 1u64] {
-        .ByteBufferObj { idx } => .Some(.Some(.Ref { id: vm.heap.byte_buffers.view_of()[idx.to_u64()].att }))
-        _ => .None
-    }
-}
-
-/// @derived java/nio/ByteBuffer.wrap and bulk get/put, which channel streams rely on
-priv fn ClientVm.byte_buffer_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal]) -> Option<Option<JvmVal>> {
-    if name == "wrap" && desc.starts_with("([B") {
-        let arr = ref_of(args, 0u64)
-        if arr == 0u32 { return .None }
-        let len = match vm.heap.kinds.view_of()[arr.to_u64() - 1u64] {
-            .ByteArray { idx } => vm.heap.byte_arrays.view_of()[idx.to_u64()].len().to_i32()
-            _ => return .None
-        }
-        let off = if args.len() >= 3u64 { match args[1u64] { .Int { v } => v, _ => 0i32 } } else { 0i32 }
-        let count = if args.len() >= 3u64 { match args[2u64] { .Int { v } => v, _ => 0i32 } } else { len }
-        let id = vm.heap.alloc_byte_buffer(0u64, 0i32, false)
-        if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .ByteBufferObj { idx } {
-            let bi = idx.to_u64()
-            vm.heap.byte_buffers[bi].backing = arr
-            vm.heap.byte_buffers[bi].cap = len
-            vm.heap.byte_buffers[bi].pos = off
-            vm.heap.byte_buffers[bi].lim = off + count
-        }
-        return .Some(.Some(.Ref { id }))
-    }
-    if name == "array" && desc == "()[B" && args.len() == 1u64 {
-        // A view moves an owned heap buffer into a byte array both share; that array is `array()`.
-        let source = ref_of(args, 0u64)
-        let view = vm.byte_buffer_view(source, false)
-        if view is .None { return .None }
-        let .ByteBufferObj { idx } = vm.heap.kinds.view_of()[source.to_u64() - 1u64] else { return .None }
-        let backing = vm.heap.byte_buffers.view_of()[idx.to_u64()].backing
-        if backing == 0u32 { return .None }
-        return .Some(.Some(.Ref { id: backing }))
-    }
-    if (name == "duplicate" || name == "slice") && args.len() == 1u64 {
-        return vm.byte_buffer_view(ref_of(args, 0u64), name == "slice")
-    }
-    let element: i32 = if name == "asShortBuffer" || name == "asCharBuffer" {
-        2i32
-    } else if name == "asIntBuffer" || name == "asFloatBuffer" {
-        4i32
-    } else if name == "asLongBuffer" || name == "asDoubleBuffer" {
-        8i32
-    } else {
-        0i32
-    }
-    if element != 0i32 && args.len() == 1u64 {
-        // A typed view covers the source's remaining bytes and counts in elements.
-        let view = vm.byte_buffer_view(ref_of(args, 0u64), true)
-        if view is .Some(.Some(.Ref { id })) && vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .ByteBufferObj { idx } {
-            let bi = idx.to_u64()
-            let count = vm.heap.byte_buffers.view_of()[bi].cap / element
-            vm.heap.byte_buffers[bi].cap = count
-            vm.heap.byte_buffers[bi].lim = count
-        }
-        return view
-    }
-    let bulk_get = name == "get" && (desc == "([B)Ljava/nio/ByteBuffer;" || desc == "([BII)Ljava/nio/ByteBuffer;")
-    let bulk_put = name == "put" && (desc == "([B)Ljava/nio/ByteBuffer;" || desc == "([BII)Ljava/nio/ByteBuffer;")
-    if !bulk_get && !bulk_put { return .None }
-    let bid = ref_of(args, 0u64)
-    let arr = ref_of(args, 1u64)
-    if bid == 0u32 || arr == 0u32 { return .None }
-    let bi = match vm.heap.kinds.view_of()[bid.to_u64() - 1u64] {
-        .ByteBufferObj { idx } => idx.to_u64()
-        _ => return .None
-    }
-    let ai = match vm.heap.kinds.view_of()[arr.to_u64() - 1u64] {
-        .ByteArray { idx } => idx.to_u64()
-        _ => return .None
-    }
-    let off = if args.len() >= 4u64 { match args[2u64] { .Int { v } => v.to_u64(), _ => 0u64 } } else { 0u64 }
-    let count = if args.len() >= 4u64 {
-        match args[3u64] { .Int { v } => v.to_u64(), _ => 0u64 }
-    } else {
-        vm.heap.byte_arrays.view_of()[ai].len()
-    }
-    let at = vm.heap.byte_buffers.view_of()[bi].pos.to_u64()
-    for k in 0u64..count {
-        if bulk_get {
-            let b = vm.bb_read(bi, at + k)
-            vm.heap.byte_arrays[ai][off + k] = b
-        } else {
-            let b = vm.heap.byte_arrays.view_of()[ai].view_of()[off + k]
-            vm.bb_write(bi, at + k, b)
-        }
-    }
-    vm.heap.byte_buffers[bi].pos = (at + count).to_i32()
-    .Some(.Some(.Ref { id: bid }))
-}
-
 /// @derived java/nio/file/attribute/BasicFileAttributes over the host `stat`
-priv fn ClientVm.attribute_call(mut vm: ClientVm, id: u32, name: str, caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.attribute_call(mut vm: ClientVm, id: u32, name: str, caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     let .Some(st) = vm.file_attrs.lookup(id) else { return .None }
     if name == "isDirectory" { return flag(st.kind == .Dir) }
     if name == "isRegularFile" { return flag(st.kind == .File) }
@@ -410,7 +264,7 @@ priv fn ClientVm.attribute_call(mut vm: ClientVm, id: u32, name: str, caller: st
 }
 
 /// @derived java/io/File queries and listings over the host filesystem
-priv fn ClientVm.file_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.file_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     let known = name == "exists" || name == "isDirectory" || name == "isFile" || name == "canRead" || name == "canWrite"
         || name == "isInvalid" || name == "length" || name == "list" || name == "listFiles" || name == "mkdir" || name == "mkdirs" || name == "delete"
     if !known { return .None }
@@ -474,7 +328,7 @@ pub fn ClientVm.try_dispatch_fs(
     desc: str,
     args: [JvmVal],
     caller: str,
-) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     if vm.try_dispatch_vfs(is_static, owner, name, desc, args, caller)? is .Some(res) { return .Some(res) }
     if !is_static && !args.is_empty() {
         let recv = ref_of(args, 0u64)
@@ -486,14 +340,7 @@ pub fn ClientVm.try_dispatch_fs(
             return .Some(vm.invoke_member(false, false, "java/util/List", "iterator", "()Ljava/util/Iterator;", [args[0u64]], caller)?)
         }
     }
-    if owner == "java/nio/ByteBuffer" { return vm.byte_buffer_call(name, desc, args) }
     if owner == "java/io/File" && !is_static && !args.is_empty() { return vm.file_call(name, desc, args, caller)? }
-    if (owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe")
-        && (name.starts_with("getReference") || name.starts_with("getObject"))
-        && vm.buffer_attachment(args) is .Some(res)
-    {
-        return .Some(res)
-    }
     // The runtime starts no child processes; callers (oshi) take the JDK's own "cannot run" path.
     if (owner == "java/lang/Runtime" && name == "exec") || (owner == "java/lang/ProcessBuilder" && name == "start") {
         vm.boundary.trace.record_handled("$owner.$name$desc")

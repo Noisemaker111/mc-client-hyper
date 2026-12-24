@@ -1,7 +1,7 @@
 /// CLI entrypoint for `blood-client-runtime`:
 /// - `census --client-dir <DIR> [--pack <DIR>] [--jar <JAR>]`
 /// - `probe --client-dir <DIR> [--pack <DIR>] [--jdk <JAVA_HOME>] [--jar <JAR>] [--main-class <CLS>] [--max-steps N] [-- <mc-args...>]`
-/// - `verify-boundary` — self-verifies the thin native boundary layer (`MemoryUtil`, `Unsafe`, `GLFW`, `GL`, `OpenAL`)
+/// - `verify-boundary` — self-verifies the thin native boundary layer (off-heap memory and the LWJGL table)
 namespace client_runtime
 
 /// @derived std.sys.Stdio stdout line helper
@@ -38,11 +38,7 @@ priv struct CliOpts {
     jdk: str
     main_class: str
     max_steps: u64
-    live_gpu: bool
     profile_methods: bool
-    dump_png: str
-    width: i32
-    height: i32
     mc_args: Vec<str>
     /// First argument no command understands.
     unknown: str
@@ -57,11 +53,7 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
     let unknown: str = ""
     let main_class: str = ""
     let max_steps: u64 = 250_000u64
-    let live_gpu = false
     let profile_methods = false
-    let dump_png: str = ""
-    let width: i32 = 1920i32
-    let height: i32 = 1080i32
     let mc_args: Vec<str> = []
     let i: u64 = 1u64
     let passthrough = false
@@ -73,21 +65,9 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
         } else if a == "--" {
             passthrough = true
             i += 1u64
-        } else if a == "--gpu" {
-            live_gpu = true
-            i += 1u64
         } else if a == "--profile-methods" {
             profile_methods = true
             i += 1u64
-        } else if a == "--dump-png" && i + 1u64 < args.len() {
-            dump_png = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--width" && i + 1u64 < args.len() {
-            width = (std.num.parse_u64(args[i + 1u64]) catch { std.Malformed { .. } | std.Overflow { .. } => 1920u64 }).to_i32()
-            i += 2u64
-        } else if a == "--height" && i + 1u64 < args.len() {
-            height = (std.num.parse_u64(args[i + 1u64]) catch { std.Malformed { .. } | std.Overflow { .. } => 1080u64 }).to_i32()
-            i += 2u64
         } else if a == "--client-dir" && i + 1u64 < args.len() {
             client_dir = args[i + 1u64].clone()
             i += 2u64
@@ -121,11 +101,7 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts {
         unknown: move unknown,
         main_class: move main_class,
         max_steps,
-        live_gpu,
         profile_methods,
-        dump_png: move dump_png,
-        width,
-        height,
         mc_args: move mc_args,
     }
 }
@@ -149,7 +125,7 @@ priv fn cmd_census(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
 }
 
 /// @derived net/minecraft/client/main/Main live bytecode bootstrap probe CLI subcommand
-priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, GlWglHost } fails { std.sys.IoError } {
+priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Native } fails { std.sys.IoError } {
     let opts = parse_cli_opts(args)
     if !opts.unknown.is_empty() {
         write_line("probe: unknown or incomplete argument '${opts.unknown}'")?
@@ -225,7 +201,6 @@ priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
 
     let vm = ClientVm.new(move cp, opts.max_steps)
     apply_jdk_properties(mut vm.heap, jdk)
-    vm.boundary.live_gpu = opts.live_gpu
     vm.prof_methods = opts.profile_methods
     for e in std.sys.Env.vars_bytes().view_of() {
         let k = e.key.to_str() catch { std.Malformed { .. } => continue }
@@ -418,50 +393,29 @@ priv fn cmd_probe(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     0u8
 }
 
-/// @derived org/lwjgl/{system.MemoryUtil,glfw.GLFW,opengl.GL,openal.ALC10} + sun/misc/Unsafe self-check CLI subcommand
-priv fn cmd_verify_boundary() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let h = JvmHeap.new()
+/// @derived sun/misc/Unsafe off-heap memory + the generated LWJGL table: a self-check of the native boundary
+priv fn cmd_verify_boundary() -> u8 needs { std.sys.Stdio, Native } fails { std.sys.IoError } {
     let nb = NativeBoundary.new()
-    let p1 = nb.mem.alloc(64u64, true)
-    let _ok1 = nb.mem.put_i32_le(p1, 0x1234_5678i32)
-    let got_i32 = nb.mem.get_i32_le(p1)
-    let _ok2 = nb.mem.put_i64_le(p1 + 8u64, 0x0123_4567_89ab_cdefi64)
-    let got_i64 = nb.mem.get_i64_le(p1 + 8u64)
-    let p2 = nb.mem.realloc(p1, 128u64)
-    let after_realloc = nb.mem.get_i32_le(p2)
-    let freed = nb.mem.free(p2)
-
-    let glfw_ok = nb.glfw.init()
-    let win = nb.glfw.create_window(1280i32, 720i32, "Minecraft")
-    nb.glfw.make_context_current(win)
-    let tex = nb.gl.alloc_id()
-    let ver = GlState.get_string(0x1f02i32)
-    nb.glfw.destroy_window(win)
-    nb.glfw.terminate()
-
-    let _unused = h.alloc_string("ok")
-    write_line("BOUNDARY_VERIFY mem_i32=$got_i32 mem_i64=$got_i64 realloc_i32=$after_realloc freed=$freed glfw_init=$glfw_ok win=$win gl_tex=$tex gl_ver=\"$ver\" peak_bytes=${nb.mem.peak_bytes} active_bytes=${nb.mem.active_bytes}")?
-    if got_i32 == 0x1234_5678i32 && after_realloc == 0x1234_5678i32 && freed && glfw_ok && win > 0u64 && tex == 1i32 {
-        0u8
-    } else {
-        1u8
-    }
-}
-
-/// @derived org/lwjgl/glfw/GLFW + org/lwjgl/opengl/GL30 live Win32/WGL offscreen GPU check CLI subcommand
-priv fn cmd_verify_gl(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, GlWglHost } fails { std.sys.IoError } {
-    let opts = parse_cli_opts(args)
-    run_verify_gl_smoke(opts.width, opts.height, opts.dump_png)?
+    let p = nb.mem.alloc(64u64)
+    nb.mem.put(p, 4u64, 0x1234_5678u64)
+    nb.mem.put(p + 8u64, 8u64, 0x0123_4567_89ab_cdefu64)
+    let q = nb.mem.realloc(p, 128u64)
+    let got_i32 = nb.mem.get(q, 4u64)
+    let got_i64 = nb.mem.get(q + 8u64, 8u64)
+    nb.mem.free(q)
+    let bindings = LwjglNative.count()
+    write_line("BOUNDARY_VERIFY mem_i32=$got_i32 mem_i64=$got_i64 lwjgl_bindings=$bindings")?
+    if got_i32 == 0x1234_5678u64 && got_i64 == 0x0123_4567_89ab_cdefu64 && bindings > 0u32 { 0u8 } else { 1u8 }
 }
 
 /// @derived POSIX CLI entrypoint dispatcher for `blood-client-runtime`
 pub fn main() -> u8 {
-    provide { std.sys.Host, GlWglHost } {
+    provide { std.sys.Host, Native } {
         let args = std.os.args()
         try {
             if args.is_empty() {
                 write_line("blood-client-runtime: pure-Blood real Minecraft client.jar + modpack bytecode runtime")?
-                write_line("commands: census --client-dir <DIR> [--pack <DIR>] | probe --client-dir <DIR> [--pack <DIR>] [--jdk <JAVA_HOME>] [--max-steps N] [--gpu] [-- <mc-args...>] | verify-boundary | verify-gl [--width 1920] [--height 1080] [--dump-png <PATH>]")?
+                write_line("commands: census --client-dir <DIR> [--pack <DIR>] | probe --client-dir <DIR> [--pack <DIR>] [--jdk <JAVA_HOME>] [--max-steps N] [-- <mc-args...>] | verify-boundary")?
                 return 0u8
             }
             let cmd = args[0u64]
@@ -471,8 +425,6 @@ pub fn main() -> u8 {
                 cmd_probe(args.view_of())?
             } else if cmd == "verify-boundary" {
                 cmd_verify_boundary()?
-            } else if cmd == "verify-gl" {
-                cmd_verify_gl(args.view_of())?
             } else {
                 write_line("unknown command: $cmd")?
                 1u8

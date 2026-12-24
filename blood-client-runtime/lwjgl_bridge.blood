@@ -1,0 +1,224 @@
+/// `org/lwjgl/**` native methods against the real libraries. LWJGL's Java runs as bytecode; only its ACC_NATIVE
+/// methods arrive here. They are called through the generated table (lwjgl_native.blood). The few that are VM
+/// services rather than library calls (global refs, the JNIEnv, upcalls, direct buffers) are answered by the runtime.
+/// Anything else fails; nothing returns a made-up value.
+namespace client_runtime
+
+/// @derived JNI native-method binding: a resolved table row for one loaded method
+@derive(Copy)
+pub struct NativeBinding {
+    pub id: u32
+    pub kind: u32
+}
+
+/// @derived JNI: the loud failure for a native the runtime cannot call
+priv fn ClientVm.no_native(mut vm: ClientVm, key: str, why: str, caller: str) fails { VmError } {
+    vm.boundary.trace.record_unhandled("$key: $why", caller)
+    if vm.error_call_stack.is_empty() {
+        let fcs = vm.format_call_stack_vec()
+        for f in fcs.view_of() {
+            vm.error_call_stack.push(f.clone())
+        }
+    }
+    fail .NativeBoundaryMissing { owner: key.clone(), name: why.clone(), descriptor: "", caller: caller.clone() }
+}
+
+/// @derived JNI GetFieldID/Get*Field: an instance field by name
+pub fn ClientVm.instance_field(vm: ClientVm, obj: u32, name: str) -> Option<JvmVal> {
+    if obj == 0u32 { return .None }
+    let .Instance { idx } = vm.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return .None }
+    let cid = vm.heap.instances.view_of()[idx.to_u64()].class_id
+    let .Some(slot) = vm.classes.view_of()[cid.to_u64()].instance_field_map.lookup(name) else { return .None }
+    .Some(vm.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot.to_u64()])
+}
+
+/// @derived JNI SetIntField and friends: an existing instance field by name
+pub fn ClientVm.set_instance_field(mut vm: ClientVm, obj: u32, name: str, value: JvmVal) {
+    if obj == 0u32 { return }
+    let .Instance { idx } = vm.heap.kinds.view_of()[obj.to_u64() - 1u64] else { return }
+    let cid = vm.heap.instances.view_of()[idx.to_u64()].class_id
+    let .Some(slot) = vm.classes.view_of()[cid.to_u64()].instance_field_map.lookup(name) else { return }
+    vm.heap.instances[idx.to_u64()].fields[slot.to_u64()] = value
+}
+
+/// @derived JNI NewDirectByteBuffer: OpenJDK's private DirectByteBuffer(long, int|long) over native memory
+priv fn ClientVm.new_direct_byte_buffer(mut vm: ClientVm, address: i64, capacity: i64, caller: str) -> u32 needs { Native, std.sys.Fs } fails { VmError } {
+    let name = "java/nio/DirectByteBuffer"
+    let obj = vm.alloc_new_object(name)?
+    // Java 21 made the capacity a long.
+    let .Some(cid) = vm.ensure_class_loaded(name)? else { fail .ClassNotFound { name } }
+    if vm.classes.view_of()[cid.to_u64()].method_map.lookup("<init>(JJ)V") is .Some(_) {
+        let a: Vec<JvmVal> = [.Ref { id: obj }, jval_long(address), jval_long(capacity)]
+        let _r = vm.invoke_member(false, true, name, "<init>", "(JJ)V", a.view_of(), caller)?
+    } else {
+        let a: Vec<JvmVal> = [.Ref { id: obj }, jval_long(address), jval_int(capacity.to_i32())]
+        let _r = vm.invoke_member(false, true, name, "<init>", "(JI)V", a.view_of(), caller)?
+    }
+    obj
+}
+
+/// @derived LWJGL CallbackI.callback(long ret, long args): the Java half of a libffi closure
+priv fn ClientVm.upcall(mut vm: ClientVm, user: u64, ret: u64, args: u64, caller: str) needs { Native, std.sys.Fs } fails { VmError } {
+    // The closure's user data is the global ref NewGlobalRef handed out: the callback object itself.
+    let call: Vec<JvmVal> = [.Ref { id: user.to_u32() }, jval_long(ret.to_i64()), jval_long(args.to_i64())]
+    vm.boundary.trace.record_handled("org/lwjgl/system/CallbackI.callback(JJ)V")
+    let _r = vm.invoke_member(false, false, "org/lwjgl/system/CallbackI", "callback", "(JJ)V", call.view_of(), caller)?
+}
+
+/// @derived JNI RegisterNatives-free binding: run one `org/lwjgl` native method
+pub fn ClientVm.call_lwjgl_native(
+    mut vm: ClientVm,
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    caller: str,
+) -> Option<JvmVal> needs { Native, std.sys.Fs } fails { VmError } {
+    if vm.boundary.lwjgl_env == 0u64 {
+        vm.boundary.lwjgl_env = NativeHost.init_env()
+    }
+    let key = "$owner.$name$desc"
+    vm.boundary.trace.record_handled(key)
+
+    if name == "getCallbackHandler" && (owner == "org/lwjgl/system/Callback" || owner == "org/lwjgl/system/Upcalls") {
+        return .Some(jval_long(NativeHost.callback_handler().to_i64()))
+    }
+    if owner == "org/lwjgl/system/ThreadLocalUtil" {
+        if name == "getThreadJNIEnv" { return .Some(jval_long(vm.boundary.lwjgl_env.to_i64())) }
+        if name == "getFunctionMissingAbort" { return .Some(jval_long(NativeHost.function_missing().to_i64())) }
+        if (name == "setupEnvData" || name == "nsetupEnvData") && args.len() == 1u64 {
+            // The thread gets a writable copy of the JNI table with room for the GL capabilities behind it.
+            let functions = match args[0u64] { .Int { v } => v.to_u64(), _ => 0u64 }
+            let table = NativeHost.alloc((233u64 + functions + 8u64) * 8u64)
+            NativeHost.copy(NativeHost.peek(vm.boundary.lwjgl_env, 8u32), table, 233u64 * 8u64)
+            NativeHost.poke(vm.boundary.lwjgl_env, 8u32, table)
+            return .Some(jval_long(table.to_i64()))
+        }
+    }
+    if owner == "org/lwjgl/system/jni/JNINativeInterface" || owner == "org/lwjgl/system/MemoryUtil" {
+        if (name == "NewGlobalRef" || name == "NewWeakGlobalRef") && args.len() == 1u64 {
+            let id = match args[0u64] { .Ref { id } => id, _ => 0u32 }
+            return .Some(jval_long(id.to_i64()))
+        }
+        // The runtime never collects, so there is nothing to release.
+        if name == "nDeleteGlobalRef" || name == "nDeleteWeakGlobalRef" { return .None }
+        if name == "memGlobalRefToObject" && args.len() == 1u64 {
+            let id = match args[0u64] { .Long { v } => v.to_u64().to_u32(), _ => 0u32 }
+            return .Some(.Ref { id })
+        }
+        if name == "nNewDirectByteBuffer" && args.len() == 2u64 {
+            let address = match args[0u64] { .Long { v } => v, _ => 0i64 }
+            let capacity = match args[1u64] { .Long { v } => v, _ => 0i64 }
+            return .Some(.Ref { id: vm.new_direct_byte_buffer(address, capacity, caller)? })
+        }
+        if name == "GetDirectBufferAddress" && args.len() == 1u64 {
+            let id = match args[0u64] { .Ref { id } => id, _ => 0u32 }
+            if vm.instance_field(id, "address") is .Some(a) { return .Some(a) }
+        }
+        // JNI_VERSION_21
+        if name == "GetVersion" { return .Some(jval_int(0x0015_0000i32)) }
+    }
+
+    let id = LwjglNative.find(std.bytes.of_str(key).view_of())
+    if id == 0u32 {
+        vm.no_native(key, "not in the generated LWJGL table", caller)?
+    }
+    let kind = LwjglNative.kind(id)
+    if kind == 5u32 {
+        vm.no_native(key, "needs a JNIEnv function the runtime does not implement", caller)?
+    }
+
+    // One slot per Java argument. An array is copied to native memory, with its length before the data.
+    let slots: Vec<u64> = Vec.with_capacity(args.len())
+    let arrays: Vec<(u64, u32)> = []
+    for i in 0u64..args.len() {
+        match args[i] {
+            .Int { v } => slots.push(v.to_i64().to_u64())
+            .Long { v } => slots.push(v.to_u64())
+            .Float { bits } => slots.push(bits.to_u64())
+            .Double { bits } => slots.push(bits)
+            .Ref { id: rid } => {
+                if rid == 0u32 {
+                    slots.push(0u64)
+                } else {
+                    let width = prim_array_width(vm.heap, rid)
+                    if width == 0u64 {
+                        vm.no_native(key, "object argument is not a primitive array", caller)?
+                    }
+                    let bytes = prim_array_bytes(vm.heap, rid)
+                    let block = NativeHost.alloc(bytes + 8u64)
+                    NativeHost.poke(block, 8u32, bytes / width)
+                    for at in 0u64..bytes / width {
+                        NativeHost.poke(block + 8u64 + at * width, width.to_u32(), prim_array_read(vm.heap, rid, 16u64 + at * width, width))
+                    }
+                    arrays.push((block, rid))
+                    slots.push(block + 8u64)
+                }
+            }
+        }
+    }
+
+    let result = NativeHost.call(id, 0u64, slots.view_of())
+    let failed: Vec<VmError> = []
+    while NativeHost.pending() != 0i32 {
+        let user = NativeHost.pending_user()
+        let ret = NativeHost.pending_ret()
+        let cargs = NativeHost.pending_args()
+        // Like JNI: an exception from a callback surfaces once the native call has returned.
+        if failed.is_empty() {
+            try {
+                vm.upcall(user, ret, cargs, caller)?
+            } catch {
+                err => failed.push(move err)
+            }
+        }
+        result = NativeHost.resume()
+    }
+    let unresolved = NativeHost.failed() != 0i32
+
+    for i in 0u64..arrays.len() {
+        let (block, rid) = arrays.view_of()[i]
+        let width = prim_array_width(vm.heap, rid)
+        let bytes = prim_array_bytes(vm.heap, rid)
+        for at in 0u64..bytes / width {
+            prim_array_write(mut vm.heap, rid, 16u64 + at * width, width, NativeHost.peek(block + 8u64 + at * width, width.to_u32()))
+        }
+        NativeHost.free(block)
+    }
+    // LWJGL opens libGL with local visibility; the table looks GL entry points up process-wide.
+    if name == "ndlopen" && result != 0u64 {
+        let path = args[0u64]
+        let text = match path { .Long { v } => v.to_u64(), _ => 0u64 }
+        let file = std.bytes.Bytes.with_capacity(256u64)
+        let length = NativeHost.strlen(text)
+        for k in 0u64..length { file.push_byte((NativeHost.peek(text + k, 1u32) & 0xffu64).to_u8()) }
+        let _added = LwjglNative.add_library(file.view_of())
+    }
+    if unresolved {
+        vm.no_native(key, "the loaded libraries do not export it", caller)?
+    }
+    if !failed.is_empty() {
+        fail failed.pop() catch { NotFound => VmError.StackUnderflow { pc: 0u64 } }
+    }
+
+    let at = desc.find(")") catch { NotFound => 0u64 }
+    let ret = desc.byte(at + 1u64)
+    if ret == 'V' { return .None }
+    if ret == 'J' { return .Some(jval_long(result.to_i64())) }
+    if ret == 'F' { return .Some(.Float { bits: (result & 0xffff_ffffu64).to_u32() }) }
+    if ret == 'D' { return .Some(.Double { bits: result }) }
+    .Some(jval_int((result & 0xffff_ffffu64).to_u32().to_i32()))
+}
+
+/// @derived java/lang/System.load and loadLibrary: the real library, or UnsatisfiedLinkError
+pub fn ClientVm.load_library(mut vm: ClientVm, by_path: bool, name: str, caller: str) needs { Native } fails { VmError } {
+    // The runtime implements the JDK's own natives itself, so the JDK's libraries are never opened.
+    if !by_path && (caller.starts_with("java/") || caller.starts_with("jdk/") || caller.starts_with("sun/")) { return }
+    let file = if by_path { name.clone() } else { "lib$name.so" }
+    vm.boundary.trace.record_handled("java/lang/System.load $file")
+    if LwjglNative.add_library(std.bytes.of_str(file).view_of()) != 0i32 {
+        let message = "cannot load $file"
+        let ex = vm.heap.alloc_exception("java/lang/UnsatisfiedLinkError", message.clone())
+        fail .UncaughtException { ref_id: ex, class_name: "java/lang/UnsatisfiedLinkError", message, pc: 0u64 }
+    }
+}

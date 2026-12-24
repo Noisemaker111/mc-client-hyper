@@ -24,104 +24,37 @@ test "classify_jar_path and boundary_owner buckets are version-agnostic" {
     assert(classify_boundary_owner("org/joml/Matrix4f") == "")
 }
 
-test "native boundary MemoryUtil + Unsafe off-heap memory alloc/read/write/realloc/copy/free" {
-    let h = JvmHeap.new()
-    let nb = NativeBoundary.new()
+test "sun.misc.Unsafe works on real off-heap memory and the generated table calls a real C function" {
+    provide { Native } {
+        let h = JvmHeap.new()
+        let nb = NativeBoundary.new()
+        let u = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_UNSAFE) }
 
-    // MemoryUtil.nmemAlloc + memPutInt + memGetInt + memCopy + memSet + nmemFree
-    let r_ptr = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "nmemAlloc", "(J)J", [jval_long(64i64)])
-    let ptr = match r_ptr { .Some(.Some(.Long { v })) => v, _ => 0i64 }
-    assert(ptr >= 0x1000_0000i64)
+        let p = match try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "allocateMemory", "(J)J", [u, jval_long(32i64)]) {
+            .Some(.Some(.Long { v })) => v
+            _ => 0i64
+        }
+        assert(p != 0i64)
+        let _w = try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putLong", "(JJ)V", [u, jval_long(p), jval_long(0x0123_4567_89ab_cdefi64)])
+        let r = try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getLong", "(J)J", [u, jval_long(p)])
+        assert(match r { .Some(.Some(.Long { v })) => v == 0x0123_4567_89ab_cdefi64, _ => false })
+        // The object forms with a null base are the same memory.
+        let low = try_dispatch_unsafe(mut h, mut nb, "jdk/internal/misc/Unsafe", "getInt", "(Ljava/lang/Object;J)I", [u, jval_null(), jval_long(p)])
+        assert(match low { .Some(.Some(.Int { v })) => v.to_u32() == 0x89ab_cdefu32, _ => false })
+        let _f = try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "freeMemory", "(J)V", [u, jval_long(p)])
 
-    let _w = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "memPutInt", "(JI)V", [jval_long(ptr), jval_int(-42_1337i32)])
-    let r_val = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "memGetInt", "(J)I", [jval_long(ptr)])
-    let got = match r_val { .Some(.Some(.Int { v })) => v, _ => 0i32 }
-    assert(got == -42_1337i32)
-
-    // MemoryUtil.nmemCalloc + memCopy
-    let r_dst = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "nmemCalloc", "(JJ)J", [jval_long(16i64), jval_long(4i64)])
-    let dst = match r_dst { .Some(.Some(.Long { v })) => v, _ => 0i64 }
-    let _cp = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "memCopy", "(JJJ)V", [jval_long(ptr), jval_long(dst), jval_long(4i64)])
-    let r_dst_val = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "memGetInt", "(J)I", [jval_long(dst)])
-    let got2 = match r_dst_val { .Some(.Some(.Int { v })) => v, _ => 0i32 }
-    assert(got2 == -42_1337i32)
-
-    // sun.misc.Unsafe allocateMemory/putLong/getLong/freeMemory
-    let u_obj = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getUnsafe", "()Lsun/misc/Unsafe;", []) {
-        .Some(.Some(v)) => v
-        _ => jval_null()
+        // org.lwjgl.system.JNI.invokePP(long arg, long function): libc strlen through a generated thunk.
+        let key = "org/lwjgl/system/JNI.invokePP(JJ)J"
+        let id = LwjglNative.find(std.bytes.of_str(key).view_of())
+        assert(id != 0u32)
+        let strlen = LwjglNative.proc(std.bytes.of_str("strlen").view_of())
+        assert(strlen != 0u64)
+        let text = NativeHost.alloc(8u64)
+        NativeHost.write(text, std.bytes.of_str("blood").view_of())
+        assert(NativeHost.call(id, 0u64, [text, strlen]) == 5u64)
+        assert(NativeHost.failed() == 0i32)
+        NativeHost.free(text)
     }
-    let u_ptr = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "allocateMemory", "(J)J", [u_obj, jval_long(32i64)]) {
-        .Some(.Some(.Long { v })) => v
-        _ => 0i64
-    }
-    assert(u_ptr >= 0x1000_0000i64)
-    let _ulw = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putLong", "(JJ)V", [u_obj, jval_long(u_ptr), jval_long(0x0123_4567_89ab_cdefi64)])
-    let ulr = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getLong", "(J)J", [u_obj, jval_long(u_ptr)]) {
-        .Some(.Some(.Long { v })) => v
-        _ => 0i64
-    }
-    assert(ulr == 0x0123_4567_89ab_cdefi64)
-
-    let _f1 = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "nmemFree", "(J)V", [jval_long(ptr)])
-    let _f2 = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "nmemFree", "(J)V", [jval_long(dst)])
-    let _f3 = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "freeMemory", "(J)V", [u_obj, jval_long(u_ptr)])
-    assert(nb.mem.active_bytes == 0u64)
-    assert(nb.mem.free_count == 3u64)
-}
-
-test "native boundary GLFW + OpenGL + OpenAL lifecycle" {
-    let h = JvmHeap.new()
-    let nb = NativeBoundary.new()
-
-    let init_r = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwInit", "()Z", [])
-    assert(match init_r { .Some(.Some(.Int { v })) => v == 1i32, _ => false })
-
-    let title_ref = JvmVal.Ref { id: h.alloc_string("Minecraft 1.21.1") }
-    let win = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwCreateWindow", "(IILjava/lang/CharSequence;JJ)J", [jval_int(1920i32), jval_int(1080i32), title_ref, jval_long(0i64), jval_long(0i64)]) {
-        .Some(.Some(.Long { v })) => v
-        _ => 0i64
-    }
-    assert(win > 0i64)
-    let _ctx = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwMakeContextCurrent", "(J)V", [jval_long(win)])
-    assert(nb.glfw.current_context == win.to_u64())
-
-    let caps = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL", "createCapabilities", "()Lorg/lwjgl/opengl/GLCapabilities;", [])
-    assert(caps is .Some(.Some(.Ref { .. })))
-    assert(nb.gl.capabilities_created)
-
-    let tex1 = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL11", "glGenTextures", "()I", []) {
-        .Some(.Some(.Int { v })) => v
-        _ => 0i32
-    }
-    let tex2 = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL11", "glGenTextures", "()I", []) {
-        .Some(.Some(.Int { v })) => v
-        _ => 0i32
-    }
-    assert(tex1 == 1i32 && tex2 == 2i32)
-
-    let max_tex = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL11", "glGetInteger", "(I)I", [jval_int(0x0d33i32)]) {
-        .Some(.Some(.Int { v })) => v
-        _ => 0i32
-    }
-    assert(max_tex == 16384i32)
-
-    let _vp = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/opengl/GL11", "glViewport", "(IIII)V", [jval_int(0i32), jval_int(0i32), jval_int(1920i32), jval_int(1080i32)])
-    assert(nb.gl.viewport_w == 1920i32 && nb.gl.viewport_h == 1080i32)
-
-    let dev = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/openal/ALC10", "alcOpenDevice", "(Ljava/lang/CharSequence;)J", [jval_null()]) {
-        .Some(.Some(.Long { v })) => v
-        _ => 0i64
-    }
-    assert(dev > 0i64 && nb.al.open_devices == 1u64)
-
-    let _dw = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwDestroyWindow", "(J)V", [jval_long(win)])
-    let _tm = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/glfw/GLFW", "glfwTerminate", "()V", [])
-    assert(!nb.glfw.initialized && nb.boundary_ok_check())
-}
-
-priv fn NativeBoundary.boundary_ok_check(nb: NativeBoundary) -> bool {
-    nb.trace.total_handled >= 8u64 && nb.trace.total_unhandled == 0u64
 }
 
 test "parse_method_param_descs and return_desc handle complex JVM signatures" {
@@ -137,169 +70,157 @@ test "parse_method_param_descs and return_desc handle complex JVM signatures" {
 }
 
 test "JDK boundary handles radix parsing, String char[] ctor, and Enum ordinals" {
-    let h = JvmHeap.new()
-    let nb = NativeBoundary.new()
-    let cp = ClasspathIndex.new()
-    let scratch = JarDecodeScratch.new()
+    provide { Native } {
+        let h = JvmHeap.new()
+        let nb = NativeBoundary.new()
+        let cp = ClasspathIndex.new()
+        let scratch = JarDecodeScratch.new()
 
-    let ca = h.alloc_char_array(4u64)
-    if h.kinds.view_of()[ca.to_u64() - 1u64] is .CharArray { idx } {
-        h.char_arrays[idx.to_u64()][0u64] = 109u16
-        h.char_arrays[idx.to_u64()][1u64] = 99u16
-        h.char_arrays[idx.to_u64()][2u64] = 49u16
-        h.char_arrays[idx.to_u64()][3u64] = 50u16
+        let ca = h.alloc_char_array(4u64)
+        if h.kinds.view_of()[ca.to_u64() - 1u64] is .CharArray { idx } {
+            h.char_arrays[idx.to_u64()][0u64] = 109u16
+            h.char_arrays[idx.to_u64()][1u64] = 99u16
+            h.char_arrays[idx.to_u64()][2u64] = 49u16
+            h.char_arrays[idx.to_u64()][3u64] = 50u16
+        }
+        let dst_s = h.alloc_string("")
+        let _init = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/String", "<init>", "([CII)V", [.Ref { id: dst_s }, .Ref { id: ca }, jval_int(1i32), jval_int(2i32)])
+        assert(heap_val_to_str(h, .Ref { id: dst_s }) == "c1")
     }
-    let dst_s = h.alloc_string("")
-    let _init = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/String", "<init>", "([CII)V", [.Ref { id: dst_s }, .Ref { id: ca }, jval_int(1i32), jval_int(2i32)])
-    assert(heap_val_to_str(h, .Ref { id: dst_s }) == "c1")
 }
 
-test "RFC 1321 MD5, JLS 5.1.7 singleton boxing, and RFC 2083 PNG encoder" {
-    // Verify RFC 1321 MD5("abc") == 900150983cd24fb0d6963f7d28e17f72
-    let md5_abc = compute_md5(std.bytes.of_str("abc").view_of())
-    assert(md5_abc[0u64] == 0x90u8 && md5_abc[1u64] == 0x01u8 && md5_abc[2u64] == 0x50u8 && md5_abc[3u64] == 0x98u8)
-    assert(md5_abc[14u64] == 0x7fu8 && md5_abc[15u64] == 0x72u8)
+test "RFC 1321 MD5 and JLS 5.1.7 singleton boxing" {
+    provide { Native } {
+        // Verify RFC 1321 MD5("abc") == 900150983cd24fb0d6963f7d28e17f72
+        let md5_abc = compute_md5(std.bytes.of_str("abc").view_of())
+        assert(md5_abc[0u64] == 0x90u8 && md5_abc[1u64] == 0x01u8 && md5_abc[2u64] == 0x50u8 && md5_abc[3u64] == 0x98u8)
+        assert(md5_abc[14u64] == 0x7fu8 && md5_abc[15u64] == 0x72u8)
 
-    // Verify JLS §5.1.7 singleton Boolean and cached Integer(-128..=127) identity
-    let h = JvmHeap.new()
-    let t1 = h.intern_boxed_bool(true)
-    let t2 = h.intern_boxed_bool(true)
-    let f1 = h.intern_boxed_bool(false)
-    let f2 = h.intern_boxed_bool(false)
-    assert(t1 == t2 && f1 == f2 && t1 != f1)
-    let i1 = h.intern_boxed_int(42i32)
-    let i2 = h.intern_boxed_int(42i32)
-    assert(i1 == i2)
+        // Verify JLS §5.1.7 singleton Boolean and cached Integer(-128..=127) identity
+        let h = JvmHeap.new()
+        let t1 = h.intern_boxed_bool(true)
+        let t2 = h.intern_boxed_bool(true)
+        let f1 = h.intern_boxed_bool(false)
+        let f2 = h.intern_boxed_bool(false)
+        assert(t1 == t2 && f1 == f2 && t1 != f1)
+        let i1 = h.intern_boxed_int(42i32)
+        let i2 = h.intern_boxed_int(42i32)
+        assert(i1 == i2)
 
-    // Verify Slice 3 boundaries: Boolean.hashCode, Unsafe putShort/getShort off-heap, ByteBuffer.remaining/getClass
-    let nb = NativeBoundary.new()
-    let cp = ClasspathIndex.new()
-    let scratch = JarDecodeScratch.new()
-    let bh_t = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Boolean", "hashCode", "()I", [.Ref { id: t1 }])
-    let bh_f = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Boolean", "hashCode", "()I", [.Ref { id: f1 }])
-    assert(match bh_t { .Some(.Some(.Int { v })) => v == 1231i32, _ => false })
-    assert(match bh_f { .Some(.Some(.Int { v })) => v == 1237i32, _ => false })
+        // Verify Slice 3 boundaries: Boolean.hashCode, Unsafe putShort/getShort off-heap
+        let nb = NativeBoundary.new()
+        let cp = ClasspathIndex.new()
+        let scratch = JarDecodeScratch.new()
+        let bh_t = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Boolean", "hashCode", "()I", [.Ref { id: t1 }])
+        let bh_f = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Boolean", "hashCode", "()I", [.Ref { id: f1 }])
+        assert(match bh_t { .Some(.Some(.Int { v })) => v == 1231i32, _ => false })
+        assert(match bh_f { .Some(.Some(.Int { v })) => v == 1237i32, _ => false })
 
-    let p_sh = nb.mem.alloc(8u64, true)
-    let u_ref = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_UNSAFE) }
-    let _ps = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "jdk/internal/misc/Unsafe", "putShort", "(Ljava/lang/Object;JS)V", [u_ref, jval_null(), jval_long(p_sh.to_i64()), jval_int(0x1234i32)])
-    let gs = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "jdk/internal/misc/Unsafe", "getShort", "(Ljava/lang/Object;J)S", [u_ref, jval_null(), jval_long(p_sh.to_i64())])
-    assert(match gs { .Some(.Some(.Int { v })) => v == 0x1234i32, _ => false })
-    let _fps = nb.mem.free(p_sh)
+        let p_sh = nb.mem.alloc(8u64)
+        let u_ref = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_UNSAFE) }
+        let _ps = try_dispatch_unsafe(mut h, mut nb, "jdk/internal/misc/Unsafe", "putShort", "(Ljava/lang/Object;JS)V", [u_ref, jval_null(), jval_long(p_sh.to_i64()), jval_int(0x1234i32)])
+        let gs = try_dispatch_unsafe(mut h, mut nb, "jdk/internal/misc/Unsafe", "getShort", "(Ljava/lang/Object;J)S", [u_ref, jval_null(), jval_long(p_sh.to_i64())])
+        assert(match gs { .Some(.Some(.Int { v })) => v == 0x1234i32, _ => false })
+        nb.mem.free(p_sh)
 
-    let bb = h.alloc_byte_buffer(0u64, 64i32, true)
-    let rem = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/nio/Buffer", "remaining", "()I", [.Ref { id: bb }])
-    assert(match rem { .Some(.Some(.Int { v })) => v == 64i32, _ => false })
-
-    // Verify pure-Blood RFC 2083 PNG encoder produces valid signature + IHDR + IEND
-    let rgba: [u8; 16] = [
-        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
-        0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
-    ]
-    let png = encode_rgba_to_png(2u32, 2u32, rgba)
-    assert(png.len() > 40u64)
-    assert(png.view_of()[0u64] == 137u8 && png.view_of()[1u64] == 80u8 && png.view_of()[2u64] == 78u8 && png.view_of()[3u64] == 71u8)
-    assert(png.view_of()[12u64] == 73u8 && png.view_of()[13u64] == 72u8 && png.view_of()[14u64] == 68u8 && png.view_of()[15u64] == 82u8)
+    }
 }
 
-test "Slice 4 boundaries: Instance Collection fallthrough, Class.getSigners, ngetCacheLineSize, nNewDirectByteBuffer, Unsafe Field, Object.clone" {
-    let h = JvmHeap.new()
-    let nb = NativeBoundary.new()
-    let cp = ClasspathIndex.new()
-    let scratch = JarDecodeScratch.new()
+test "Slice 4 boundaries: Instance Collection fallthrough, Class.getSigners, Unsafe Field, Object.clone" {
+    provide { Native } {
+        let h = JvmHeap.new()
+        let nb = NativeBoundary.new()
+        let cp = ClasspathIndex.new()
+        let scratch = JarDecodeScratch.new()
 
-    // Real .Instance Collection methods must NOT be hijacked into empty IteratorObj / false / empty array
-    let fake_set = h.alloc_instance(0u32, "com/google/common/collect/RegularImmutableSet", [])
-    let it_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "iterator", "()Ljava/util/Iterator;", [.Ref { id: fake_set }])
-    let ct_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "contains", "(Ljava/lang/Object;)Z", [.Ref { id: fake_set }, jval_null()])
-    let ta_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "toArray", "()[Ljava/lang/Object;", [.Ref { id: fake_set }])
-    assert(it_res is .None && ct_res is .None && ta_res is .None)
+        // Real .Instance Collection methods must NOT be hijacked into empty IteratorObj / false / empty array
+        let fake_set = h.alloc_instance(0u32, "com/google/common/collect/RegularImmutableSet", [])
+        let it_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "iterator", "()Ljava/util/Iterator;", [.Ref { id: fake_set }])
+        let ct_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "contains", "(Ljava/lang/Object;)Z", [.Ref { id: fake_set }, jval_null()])
+        let ta_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", "toArray", "()[Ljava/lang/Object;", [.Ref { id: fake_set }])
+        assert(it_res is .None && ct_res is .None && ta_res is .None)
 
-    // Class.getSigners() returns null
-    let obj_cls = h.intern_class_obj("java/lang/Object")
-    let sig_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Class", "getSigners", "()[Ljava/lang/Object;", [.Ref { id: obj_cls }])
-    assert(match sig_res { .Some(.Some(.Ref { id })) => id == 0u32, _ => false })
+        // Class.getSigners() returns null
+        let obj_cls = h.intern_class_obj("java/lang/Object")
+        let sig_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Class", "getSigners", "()[Ljava/lang/Object;", [.Ref { id: obj_cls }])
+        assert(match sig_res { .Some(.Some(.Ref { id })) => id == 0u32, _ => false })
 
-    // MemoryUtil.ngetCacheLineSize() returns 64 and JNINativeInterface.nNewDirectByteBuffer wraps address/cap
-    let cl_res = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/MemoryUtil", "ngetCacheLineSize", "()I", [])
-    assert(match cl_res { .Some(.Some(.Int { v })) => v == 64i32, _ => false })
-    let db_res = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "org/lwjgl/system/jni/JNINativeInterface", "nNewDirectByteBuffer", "(JJ)Ljava/nio/ByteBuffer;", [jval_long(0x2000i64), jval_long(16i64)])
-    let db_id = match db_res { .Some(.Some(.Ref { id })) => id, _ => 0u32 }
-    assert(db_id > 0u32)
-
-    // Unsafe.class.getDeclaredFields() exposes static final theUnsafe field whose Field.getType()/get() resolve properly
-    let unsafe_cls = h.intern_class_obj("sun/misc/Unsafe")
-    let fields_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Class", "getDeclaredFields", "()[Ljava/lang/reflect/Field;", [.Ref { id: unsafe_cls }])
-    let f_id = match fields_res {
-        .Some(.Some(.Ref { id: aid })) if aid > 0u32 => match h.kinds.view_of()[aid.to_u64() - 1u64] {
-            .RefArray { idx } => h.ref_arrays.view_of()[idx.to_u64()].items.view_of()[0u64]
+        // Unsafe.class.getDeclaredFields() exposes static final theUnsafe field whose Field.getType()/get() resolve properly
+        let unsafe_cls = h.intern_class_obj("sun/misc/Unsafe")
+        let fields_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Class", "getDeclaredFields", "()[Ljava/lang/reflect/Field;", [.Ref { id: unsafe_cls }])
+        let f_id = match fields_res {
+            .Some(.Some(.Ref { id: aid })) if aid > 0u32 => match h.kinds.view_of()[aid.to_u64() - 1u64] {
+                .RefArray { idx } => h.ref_arrays.view_of()[idx.to_u64()].items.view_of()[0u64]
+                _ => 0u32
+            }
             _ => 0u32
         }
-        _ => 0u32
-    }
-    assert(f_id > 0u32)
-    let ft_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/reflect/Field", "getType", "()Ljava/lang/Class;", [.Ref { id: f_id }])
-    assert(match ft_res { .Some(.Some(.Ref { id })) => id == unsafe_cls, _ => false })
-    let fg_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/reflect/Field", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: f_id }, jval_null()])
-    assert(match fg_res {
-        .Some(.Some(.Ref { id })) if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] {
-            .HostOpaque { tag } => tag == OPAQUE_UNSAFE
+        assert(f_id > 0u32)
+        let ft_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/reflect/Field", "getType", "()Ljava/lang/Class;", [.Ref { id: f_id }])
+        assert(match ft_res { .Some(.Some(.Ref { id })) => id == unsafe_cls, _ => false })
+        let fg_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/reflect/Field", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: f_id }, jval_null()])
+        assert(match fg_res {
+            .Some(.Some(.Ref { id })) if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] {
+                .HostOpaque { tag } => tag == OPAQUE_UNSAFE
+                _ => false
+            }
             _ => false
-        }
-        _ => false
-    })
+        })
 
-    // Object.clone() produces an independent shallow copy for .Instance
-    let orig = h.alloc_instance(7u32, "java/util/BitSet", [jval_int(42i32)])
-    let cloned_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Object", "clone", "()Ljava/lang/Object;", [.Ref { id: orig }])
-    let cloned_id = match cloned_res { .Some(.Some(.Ref { id })) => id, _ => 0u32 }
-    assert(cloned_id > 0u32 && cloned_id != orig)
-    if h.kinds.view_of()[cloned_id.to_u64() - 1u64] is .Instance { idx: cidx } {
-        h.instances[cidx.to_u64()].fields[0u64] = jval_int(99i32)
+        // Object.clone() produces an independent shallow copy for .Instance
+        let orig = h.alloc_instance(7u32, "java/util/BitSet", [jval_int(42i32)])
+        let cloned_res = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/lang/Object", "clone", "()Ljava/lang/Object;", [.Ref { id: orig }])
+        let cloned_id = match cloned_res { .Some(.Some(.Ref { id })) => id, _ => 0u32 }
+        assert(cloned_id > 0u32 && cloned_id != orig)
+        if h.kinds.view_of()[cloned_id.to_u64() - 1u64] is .Instance { idx: cidx } {
+            h.instances[cidx.to_u64()].fields[0u64] = jval_int(99i32)
+        }
+        let orig_val = match h.kinds.view_of()[orig.to_u64() - 1u64] {
+            .Instance { idx: oidx } => match h.instances.view_of()[oidx.to_u64()].fields.view_of()[0u64] { .Int { v } => v, _ => -1i32 }
+            _ => -1i32
+        }
+        assert(orig_val == 42i32)
     }
-    let orig_val = match h.kinds.view_of()[orig.to_u64() - 1u64] {
-        .Instance { idx: oidx } => match h.instances.view_of()[oidx.to_u64()].fields.view_of()[0u64] { .Int { v } => v, _ => -1i32 }
-        _ => -1i32
-    }
-    assert(orig_val == 42i32)
 }
 
 test "Slice 5: Unsafe String/copyMemory, primitive array clone, and Locale.ROOT" {
-    let h = JvmHeap.new()
-    let nb = NativeBoundary.new()
-    let cp = ClasspathIndex.new()
-    let scratch = JarDecodeScratch.new()
+    provide { Native } {
+        let h = JvmHeap.new()
+        let nb = NativeBoundary.new()
+        let cp = ClasspathIndex.new()
+        let scratch = JarDecodeScratch.new()
 
-    // Unsafe.getObject / getByte on compact StringObj + 5-arg copyMemory(byte[], 16, null, addr, len)
-    let u_ref = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_UNSAFE) }
-    let s_ref = JvmVal.Ref { id: h.alloc_string("SDL3") }
-    let coder = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getByte", "(Ljava/lang/Object;J)B", [u_ref, s_ref, jval_long(16i64)])
-    assert(match coder { .Some(.Some(.Int { v })) => v == 0i32, _ => false })
-    let bytes_ref = match try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getObject", "(Ljava/lang/Object;J)Ljava/lang/Object;", [u_ref, s_ref, jval_long(12i64)]) {
-        .Some(.Some(v)) => v
-        _ => jval_null()
+        // Unsafe.getObject / getByte on compact StringObj + 5-arg copyMemory(byte[], 16, null, addr, len)
+        let u_ref = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_UNSAFE) }
+        let s_ref = JvmVal.Ref { id: h.alloc_string("SDL3") }
+        let coder = try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getByte", "(Ljava/lang/Object;J)B", [u_ref, s_ref, jval_long(16i64)])
+        assert(match coder { .Some(.Some(.Int { v })) => v == 0i32, _ => false })
+        let bytes_ref = match try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "getObject", "(Ljava/lang/Object;J)Ljava/lang/Object;", [u_ref, s_ref, jval_long(12i64)]) {
+            .Some(.Some(v)) => v
+            _ => jval_null()
+        }
+        let dst = nb.mem.alloc(8u64)
+        let _cm = try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "copyMemory", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V", [u_ref, bytes_ref, jval_long(16i64), jval_null(), jval_long(dst.to_i64()), jval_long(4i64)])
+        assert(nb.mem.get(dst, 1u64) == 83u64 && nb.mem.get(dst + 3u64, 1u64) == 51u64)
+        nb.mem.free(dst)
+
+        // long[].clone() is a copy (BitSet.clone depends on it), and Unsafe reads real array bytes
+        let longs = h.alloc_long_array(1u64)
+        let _set = try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putLong", "(Ljava/lang/Object;JJ)V", [u_ref, .Ref { id: longs }, jval_long(16i64), jval_long(7i64)])
+        let copy = match try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "[J", "clone", "()Ljava/lang/Object;", [.Ref { id: longs }]) {
+            .Some(.Some(.Ref { id })) => id
+            _ => 0u32
+        }
+        assert(copy != 0u32 && copy != longs)
+        let _clr = try_dispatch_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putByte", "(Ljava/lang/Object;JB)V", [u_ref, .Ref { id: copy }, jval_long(16i64), jval_int(0i32)])
+        assert(prim_array_read(h, longs, 16u64, 8u64) == 7u64)
+        assert(prim_array_read(h, copy, 16u64, 8u64) == 0u64)
+
+        // Locale.equals with OPAQUE_LOCALE_ROOT does not throw FieldNotFound
+        let lroot = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_LOCALE_ROOT) }
+        let leq = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Locale", "equals", "(Ljava/lang/Object;)Z", [lroot, lroot])
+        assert(match leq { .Some(.Some(.Int { v })) => v == 1i32, _ => false })
     }
-    let dst = nb.mem.alloc(8u64, true)
-    let _cm = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "copyMemory", "(Ljava/lang/Object;JLjava/lang/Object;JJ)V", [u_ref, bytes_ref, jval_long(16i64), jval_null(), jval_long(dst.to_i64()), jval_long(4i64)])
-    assert(nb.mem.get_u8(dst) == 83u8 && nb.mem.get_u8(dst + 3u64) == 51u8)
-    let _fr = nb.mem.free(dst)
-
-    // long[].clone() is a copy (BitSet.clone depends on it), and Unsafe reads real array bytes
-    let longs = h.alloc_long_array(1u64)
-    let _set = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putLong", "(Ljava/lang/Object;JJ)V", [u_ref, .Ref { id: longs }, jval_long(16i64), jval_long(7i64)])
-    let copy = match try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "[J", "clone", "()Ljava/lang/Object;", [.Ref { id: longs }]) {
-        .Some(.Some(.Ref { id })) => id
-        _ => 0u32
-    }
-    assert(copy != 0u32 && copy != longs)
-    let _clr = try_dispatch_lwjgl_or_unsafe(mut h, mut nb, "sun/misc/Unsafe", "putByte", "(Ljava/lang/Object;JB)V", [u_ref, .Ref { id: copy }, jval_long(16i64), jval_int(0i32)])
-    assert(prim_array_read(h, longs, 16u64, 8u64) == 7u64)
-    assert(prim_array_read(h, copy, 16u64, 8u64) == 0u64)
-
-    // Locale.equals with OPAQUE_LOCALE_ROOT does not throw FieldNotFound
-    let lroot = JvmVal.Ref { id: h.alloc_opaque(OPAQUE_LOCALE_ROOT) }
-    let leq = try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Locale", "equals", "(Ljava/lang/Object;)Z", [lroot, lroot])
-    assert(match leq { .Some(.Some(.Int { v })) => v == 1i32, _ => false })
 }
 
 test "generic signatures name supertypes, nested arguments and inner classes" {

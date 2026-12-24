@@ -36,16 +36,16 @@ Measured on 2026-12-24 with real Mojang files.
 | All The Mods 10 (494 mods) | First 50 million instructions in 1.65 s with no unhandled native calls |
 
 - The short 1.21.1 probe runs about 30 million instructions per second in a release build. The long 10-billion run averaged about 20 million.
-- The OpenGL 3.3 backend renders an offscreen test image on an RTX 3070. It is a self-test, not a Minecraft frame.
+- GLFW, OpenGL, OpenAL and STB calls go to the real libraries. A test program draws a shaded triangle with the same pixels as Java on Linux; it is not a Minecraft frame.
 - A scan of 1.21.1 `client.jar` found 96% of method references are plain Java. The native edge is 874 distinct methods.
 
-**Not built yet:** main menu, a game window, input, sound, gameplay, mods running in-game, and any speed comparison against Java. The live graphics backend is Windows only.
+**Not built yet:** main menu, a game window, input, sound, gameplay, mods running in-game, and any speed comparison against Java. Minecraft itself does not reach the window yet; a small real LWJGL program already opens a hidden one and draws the same pixels as Java (Linux).
 
 Full measurement detail is in [`blood-client-runtime/README.md`](blood-client-runtime/README.md).
 
 ## Quickstart
 
-You need [Blood](https://github.com/anomalyco/blood) `v0.0.19`. To run the game probe you also need your own copy of Minecraft: Java Edition and a JDK that ships a `jmods/` folder.
+You need [Blood](https://github.com/anomalyco/blood) `v0.0.19`. To run the game probe you also need your own copy of Minecraft: Java Edition and the JDK the version needs.
 
 ```sh
 # the history is large, so fetch file contents on demand
@@ -57,7 +57,7 @@ blood build client_runtime.main -o build/blood-client-runtime
 ./build/blood-client-runtime verify-boundary        # no game files needed
 
 ./build/blood-client-runtime census --client-dir <version folder> [--pack <modpack folder>]
-./build/blood-client-runtime probe  --client-dir <version folder> --jmods <jdk>/jmods
+./build/blood-client-runtime probe  --client-dir <version folder> --jdk <java home>
 ```
 
 ## What's in this repository

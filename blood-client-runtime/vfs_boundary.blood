@@ -37,7 +37,7 @@ priv fn ClientVm.text_result(mut vm: ClientVm, move text: str) -> Option<Option<
 }
 
 /// @derived java/util/ArrayList of references, built by the JDK's own class
-priv fn ClientVm.list_of(mut vm: ClientVm, ids: [u32], caller: str) -> u32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.list_of(mut vm: ClientVm, ids: [u32], caller: str) -> u32 needs { Native, std.sys.Fs } fails { VmError } {
     let items: Vec<JvmVal> = []
     for i in 0u64..ids.len() { items.push(.Ref { id: ids[i] }) }
     vm.new_array_list(items.view_of(), caller)?
@@ -171,7 +171,7 @@ priv fn ClientVm.find_resources(mut vm: ClientVm, name: str, first_only: bool) -
 }
 
 /// @derived java/net/URL built by the JDK's own constructor
-priv fn ClientVm.new_url(mut vm: ClientVm, path: str, caller: str) -> u32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.new_url(mut vm: ClientVm, path: str, caller: str) -> u32 needs { Native, std.sys.Fs } fails { VmError } {
     let url = vm.alloc_new_object("java/net/URL")?
     let text = vm.heap.alloc_string(vpath_to_uri(path, vpath_inner(path).ends_with("/"), ""))
     let _r = vm.invoke_member(false, true, "java/net/URL", "<init>", "(Ljava/lang/String;)V", [.Ref { id: url }, .Ref { id: text }], caller)?
@@ -200,7 +200,7 @@ priv fn ClientVm.class_resource_name(vm: ClientVm, class_ref: JvmVal, name: str)
 }
 
 /// @derived java/lang/{Class,ClassLoader} getResource family
-priv fn ClientVm.resource_call(mut vm: ClientVm, is_static: bool, owner: str, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.resource_call(mut vm: ClientVm, is_static: bool, owner: str, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     let system = name == "getSystemResource" || name == "getSystemResources" || name == "getSystemResourceAsStream"
     let one = name == "getResource" || name == "getSystemResource"
     let many = name == "getResources" || name == "getSystemResources"
@@ -240,7 +240,7 @@ priv fn ClientVm.resource_call(mut vm: ClientVm, is_static: bool, owner: str, na
 }
 
 /// @derived java/net/URI argument of Path.of / FileSystems.newFileSystem
-priv fn ClientVm.uri_path(mut vm: ClientVm, uri: JvmVal, caller: str) -> str needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.uri_path(mut vm: ClientVm, uri: JvmVal, caller: str) -> str needs { Native, std.sys.Fs } fails { VmError } {
     let text = vm.invoke_member(false, false, "java/net/URI", "toString", "()Ljava/lang/String;", [uri], caller)?
     let s = match text {
         .Some(v) => heap_val_to_str(vm.heap, v)
@@ -254,7 +254,7 @@ priv fn ClientVm.uri_path(mut vm: ClientVm, uri: JvmVal, caller: str) -> str nee
 }
 
 /// @derived java/nio/file/FileSystems.newFileSystem of a jar or zip
-priv fn ClientVm.mount(mut vm: ClientVm, archive: str, caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.mount(mut vm: ClientVm, archive: str, caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     if vm.open_jar_fs.contains(archive) {
         return .Some(.Some(vm.throw_io("java/nio/file/FileSystemAlreadyExistsException", archive, caller)?))
     }
@@ -268,7 +268,7 @@ priv fn ClientVm.mount(mut vm: ClientVm, archive: str, caller: str) -> Option<Op
 }
 
 /// @derived java/nio/file/FileSystems, FileSystemProvider and Path.of factories
-priv fn ClientVm.fs_factory_call(mut vm: ClientVm, owner: str, name: str, desc: str, args: [JvmVal], first: u64, caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.fs_factory_call(mut vm: ClientVm, owner: str, name: str, desc: str, args: [JvmVal], first: u64, caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     if args.len() <= first { return .None }
     let from_uri = desc.starts_with("(Ljava/net/URI;")
     if (name == "get" || name == "of") && (owner == "java/nio/file/Paths" || owner == "java/nio/file/Path") {
@@ -315,7 +315,7 @@ priv fn ClientVm.join_parts(vm: ClientVm, archive: str, args: [JvmVal], first: u
 }
 
 /// @derived java/nio/file/FileSystem instance methods
-priv fn ClientVm.file_system_call(mut vm: ClientVm, fs: u32, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.file_system_call(mut vm: ClientVm, fs: u32, name: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     let archive = vm.jar_fs.lookup(fs) ?? ""
     if name == "getPath" && args.len() >= 2u64 { return vm.path_result(vm.join_parts(archive, args, 1u64)) }
     if name == "getSeparator" { return vm.text_result("/") }
@@ -341,7 +341,7 @@ priv fn ClientVm.file_system_call(mut vm: ClientVm, fs: u32, name: str, args: [J
 }
 
 /// @derived java/nio/file/Path instance methods
-priv fn ClientVm.path_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.path_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal], caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     let path = vm.raw_path(args[0u64])
     let archive = vpath_archive(path)
     let inner = vpath_inner(path)
@@ -432,7 +432,7 @@ priv fn ClientVm.path_call(mut vm: ClientVm, name: str, desc: str, args: [JvmVal
 
 /// @derived java/net/URL.openStream and sun/net/www/protocol/jar/JarURLConnection.getInputStream over the same
 /// archive index; the JDK's own jar handler would open the file through `java/util/zip` natives.
-priv fn ClientVm.url_stream(mut vm: ClientVm, url: JvmVal, caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+priv fn ClientVm.url_stream(mut vm: ClientVm, url: JvmVal, caller: str) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     let text = vm.invoke_member(false, false, "java/net/URL", "toString", "()Ljava/lang/String;", [url], caller)? ?? jval_null()
     let .Some(path) = vpath_from_uri(heap_val_to_str(vm.heap, text)) else { return .None }
     if vpath_archive(path).is_empty() { return .None }
@@ -452,7 +452,7 @@ pub fn ClientVm.try_dispatch_vfs(
     desc: str,
     args: [JvmVal],
     caller: str,
-) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+) -> Option<Option<JvmVal>> needs { Native, std.sys.Fs } fails { VmError } {
     if owner == "java/lang/Class" || owner == "java/lang/ClassLoader" {
         return vm.resource_call(is_static, owner, name, args, caller)?
     }
