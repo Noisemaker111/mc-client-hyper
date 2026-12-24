@@ -1766,6 +1766,12 @@ fn ClientVm.invoke_member(
         return .Some(jval_null())
     }
 
+    if owner == "java/lang/invoke/MethodHandles" && (name == "lookup" || name == "publicLookup") {
+        if vm.try_dispatch_lookup(name)? is .Some(res) {
+            return res
+        }
+    }
+
     if owner == "java/lang/invoke/MethodHandles" || owner == "java/lang/invoke/MethodHandles$$Lookup" || owner == "java/lang/invoke/VarHandle" {
         if vm.try_dispatch_varhandle(owner, name, desc, args)? is .Some(vres) {
             return vres
@@ -2280,6 +2286,33 @@ fn ClientVm.invoke_member(
     }
 
     vm.exec_method(rcid, rmi, args)?
+}
+
+/// @derived java/lang/invoke/MethodHandles.{lookup,publicLookup}: a real `Lookup` naming the calling class
+priv fn ClientVm.try_dispatch_lookup(mut vm: ClientVm, name: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    // PUBLIC | PRIVATE | PROTECTED | PACKAGE | MODULE | ORIGINAL for `lookup()`, UNCONDITIONAL for `publicLookup()`.
+    let modes: i32 = if name == "lookup" { 95i32 } else { 32i32 }
+    let lookup_class = if name == "publicLookup" {
+        "java/lang/Object"
+    } else if vm.call_frames.is_empty() {
+        fail .NativeBoundaryMissing { owner: "java/lang/invoke/MethodHandles", name: name.clone(), descriptor: "()", caller: "no calling frame" }
+    } else {
+        let frame = vm.call_frames.view_of()[vm.call_frames.len() - 1u64]
+        vm.classes.view_of()[frame.0.to_u64()].cf.this_name.clone()
+    }
+    let id = vm.alloc_new_object("java/lang/invoke/MethodHandles$$Lookup")?
+    let class_obj = vm.heap.intern_class_obj(lookup_class)
+    if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { idx } {
+        let cid = vm.heap.instances.view_of()[idx.to_u64()].class_id
+        if vm.classes.view_of()[cid.to_u64()].instance_field_map.lookup("lookupClass") is .Some(slot) {
+            vm.heap.instances[idx.to_u64()].fields[slot.to_u64()] = .Ref { id: class_obj }
+        }
+        if vm.classes.view_of()[cid.to_u64()].instance_field_map.lookup("allowedModes") is .Some(slot) {
+            vm.heap.instances[idx.to_u64()].fields[slot.to_u64()] = jval_int(modes)
+        }
+    }
+    vm.boundary.trace.record_handled("java/lang/invoke/MethodHandles.$name")
+    .Some(.Some(.Ref { id }))
 }
 
 /// @derived java/lang/invoke/{MethodHandles,VarHandle} real field/static/array handle dispatch
