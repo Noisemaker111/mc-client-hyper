@@ -3,7 +3,7 @@
 Running real, unmodified Minecraft (`client.jar` and mod JARs) on a Java bytecode runtime written in [Blood](https://github.com/anomalyco/blood), with no JVM.
 
 > [!IMPORTANT]
-> **Early work. You cannot play Minecraft with this yet.** It gets part of the way through game startup and draws nothing of Minecraft's own.
+> **Early work. You cannot play Minecraft with this yet.** 1.21.1 and 26.3 start up to the game's first menu, very slowly; nothing past it has been tried.
 
 ## The repositories
 
@@ -22,8 +22,8 @@ Measured 2026-12-24, real Mojang `client.jar` and libraries, Linux with a virtua
 | Check | 1.21.1 | 26.3 |
 |---|---|---|
 | The game's own LWJGL opens a window, draws, reads the pixel back | **Works**, same line as real Java (GLFW) | **Works**, same line as real Java (SDL) |
-| `net.minecraft.client.main.Main`, how far it gets | Resource reload and texture atlases on the render thread (by the game's own log), 20-30 minutes in. An earlier run of the same code path counted 14,957 classes and 9.65 G bytecode ops | Block setup in `Bootstrap`: 6,684 classes, 2.4 G bytecode ops, 337 s. The stop it hit there is fixed and not yet re-run |
-| A frame of Minecraft's own seen on screen, menu, input, sound | Not yet | Not reached |
+| Minecraft starts and draws its first menu ("Welcome to Minecraft!") | **Works**, about 15 minutes after launch. Pixel-identical to real Java 21 except the Narrator button | **Draws it**, about 17 minutes after launch; not yet compared with real Java |
+| Clicking, title screen, a world, sound | Not tried | Not tried |
 
 ## The goal
 
@@ -49,10 +49,10 @@ No Minecraft logic, UI, items or world generation is rewritten by hand. If the g
 
 - LWJGL's Java runs as bytecode and its natives go to the real libraries. `blood-client-runtime/probe/gl-window.sh` proves it against real Java.
 - Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; `blood-jvm`, which the server shares, has to get there.
-- Boot is far too slow to use: 20-30 minutes to the texture atlases on 1.21.1, on a shared host; Java takes seconds.
+- Boot is far too slow to use: about a quarter of an hour to the first menu on a shared host; real Java takes about a minute there.
 - The game's console output is dropped (its `logs/latest.log` is written), OSHI/JNA system probes fail, sound cannot open on the test host, and Mojang's online services refuse the VM's TLS connection.
 
-**Not built yet:** main menu, a Minecraft frame on screen, input, sound, gameplay, mods running in-game, and any speed comparison against Java.
+**Not built or not tried yet:** input, the title screen, sound, gameplay, mods running in-game, and any speed comparison against Java.
 
 Full detail is in [`blood-client-runtime/README.md`](blood-client-runtime/README.md).
 

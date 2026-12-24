@@ -41,8 +41,9 @@ Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.l
 
 ## Not done
 
-- No frame of Minecraft's own has been seen. 1.21.1 gets through resource reload and the texture atlases on its render thread, 20-30 minutes after launch.
-- 26.3 has been run as far as block setup in `Bootstrap`; its last stop (boxed `Integer` identity) is fixed in the VM and not yet re-run. Modpacks have not been run.
+- 1.21.1 and 26.3 draw the first-run menu about 15-17 minutes after launch (Xvfb, software rendering). 1.21.1's frame matches real Java 21 pixel for pixel outside the Narrator button. Nothing past that menu has been tried, and modpacks have not been run.
+- The Narrator reads "Not Available": it loads through JNA, which has no natives wired.
+- 26.3 logs "Failed to create backend OpenGL" and renders with Vulkan; why is not yet known.
 - Console output is dropped (`System.out` is a stand-in), JNA has no natives wired, and Mojang's HTTPS services end the TLS handshake.
 - No frame has been presented to a real display; on Linux, windows are checked under Xvfb with software OpenGL.
 - Mods are on the class path but not woven (no loader boot).
