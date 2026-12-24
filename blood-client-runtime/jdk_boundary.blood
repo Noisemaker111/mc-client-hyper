@@ -139,11 +139,6 @@ pub enum HeapKind {
     ClassObj { idx: u32 }
     FileObj { idx: u32 }
     StreamBytesObj { idx: u32 }
-    ArrayListObj { idx: u32 }
-    HashMapObj { idx: u32 }
-    HashSetObj { idx: u32 }
-    IteratorObj { idx: u32 }
-    MapEntryObj { key: JvmVal, val: JvmVal }
     OptionalObj { val: JvmVal, present: bool }
     OptionalIntObj { val: i32, present: bool }
     AtomicObj { val: JvmVal }
@@ -229,19 +224,7 @@ pub struct LambdaClosure {
     pub captured: Vec<JvmVal>
 }
 
-@derive(Copy, Eq, Show)
-pub struct HashMapEntry {
-    pub key: JvmVal
-    pub val: JvmVal
-    pub key_hash: i32
-    pub has_hash: bool
-}
 
-pub struct HashMapBuckets {
-    pub bins: Vec<Vec<u32>>
-    pub mask: u64
-    pub has_unhashed: bool
-}
 
 pub struct ByteBufferData {
     pub native_addr: u64
@@ -272,12 +255,6 @@ pub struct VarHandleData {
     pub field_slot: u64
 }
 
-pub struct IteratorData {
-    pub items: Vec<JvmVal>
-    pub pos: u64
-    pub backing_list_idx: i32
-    pub last_ret: i32
-}
 
 pub struct HostExceptionData {
     pub class_name: str
@@ -315,11 +292,6 @@ pub struct JvmHeap {
     pub class_names: Vec<str>
     pub file_paths: Vec<str>
     pub byte_streams: Vec<StreamBytesData>
-    pub array_lists: Vec<Vec<JvmVal>>
-    pub hash_maps: Vec<Vec<HashMapEntry>>
-    pub hash_map_buckets: Vec<HashMapBuckets>
-    pub hash_sets: Vec<Vec<JvmVal>>
-    pub iterators: Vec<IteratorData>
     pub byte_buffers: Vec<ByteBufferData>
     pub loggers: Vec<str>
     pub lambdas: Vec<LambdaClosure>
@@ -349,6 +321,7 @@ pub struct JvmHeap {
     pub system_out_ref: u32
     pub system_err_ref: u32
     pub system_in_ref: u32
+    pub system_properties_ref: u32
     pub boxed_true_ref: u32
     pub boxed_false_ref: u32
     pub boxed_int_cache: Map<i32, u32>
@@ -392,11 +365,6 @@ pub fn JvmHeap.new() -> JvmHeap {
         class_names: [],
         file_paths: [],
         byte_streams: [],
-        array_lists: [],
-        hash_maps: [],
-        hash_map_buckets: [],
-        hash_sets: [],
-        iterators: [],
         byte_buffers: [],
         loggers: [],
         lambdas: [],
@@ -425,6 +393,7 @@ pub fn JvmHeap.new() -> JvmHeap {
         sys_classloader_ref: 0u32,
         system_out_ref: 0u32,
         system_err_ref: 0u32,
+        system_properties_ref: 0u32,
         system_in_ref: 0u32,
         boxed_true_ref: 0u32,
         boxed_false_ref: 0u32,
@@ -560,29 +529,8 @@ pub fn JvmHeap.alloc_byte_stream(mut h: JvmHeap, move data: Vec<u8>) -> u32 {
     h.kinds.len().to_u32()
 }
 
-/// @derived java/util/ArrayList heap allocation helper
-pub fn JvmHeap.alloc_array_list(mut h: JvmHeap) -> u32 {
-    let idx = h.array_lists.len().to_u32()
-    h.array_lists.push([])
-    h.kinds.push(.ArrayListObj { idx })
-    h.kinds.len().to_u32()
-}
 
-/// @derived java/util/HashMap heap allocation helper
-pub fn JvmHeap.alloc_hash_map(mut h: JvmHeap) -> u32 {
-    let idx = h.hash_maps.len().to_u32()
-    h.hash_maps.push([])
-    h.hash_map_buckets.push(HashMapBuckets { bins: [], mask: 0u64, has_unhashed: false })
-    h.kinds.push(.HashMapObj { idx })
-    h.kinds.len().to_u32()
-}
 
-/// @derived java/util/HashMap bucket hash mixer (spreads high bits into low bits)
-@overflow(wrap)
-pub fn hm_mix_hash(h: i32) -> u64 {
-    let u = h.to_u32()
-    (u ^ (u >> 16u32)).to_u64()
-}
 
 /// @derived java/lang/Object.hashCode non-virtual hash for JDK primitive/value keys (depth-bounded for List keys)
 @overflow(wrap)
@@ -607,18 +555,6 @@ pub fn heap_val_hash_depth(h: JvmHeap, v: JvmVal, depth: u32) -> Option<i32> {
                 .BoxedShort { value } => .Some(value.to_i32())
                 .BoxedFloat { bits } => .Some(bits.to_i32())
                 .BoxedDouble { bits } => .Some((bits ^ (bits >> 32u64)).to_i32())
-                .ArrayListObj { idx } => {
-                    if depth >= 8u32 { return .None }
-                    let acc: i32 = 1i32
-                    let list = h.array_lists.view_of()[idx.to_u64()].view_of()
-                    for i in 0u64..list.len() {
-                        match heap_val_hash_depth(h, list[i], depth + 1u32) {
-                            .Some(eh) => { acc = acc * 31i32 + eh }
-                            .None => return .None
-                        }
-                    }
-                    .Some(acc)
-                }
                 _ => .Some(id.to_i32())
             }
         }
@@ -630,145 +566,12 @@ pub fn heap_val_hash(h: JvmHeap, v: JvmVal) -> Option<i32> {
     heap_val_hash_depth(h, v, 0u32)
 }
 
-/// @derived returns true if a HashMap key requires virtual Java hashCode/equals dispatch
-pub fn key_needs_virtual_hash_depth(h: JvmHeap, v: JvmVal, depth: u32) -> bool {
-    if depth >= 8u32 { return false }
-    if v is .Ref { id } && id > 0u32 {
-        match h.kinds.view_of()[id.to_u64() - 1u64] {
-            .Instance { .. } => true
-            .ArrayListObj { idx } => {
-                let list = h.array_lists.view_of()[idx.to_u64()].view_of()
-                for i in 0u64..list.len() {
-                    if key_needs_virtual_hash_depth(h, list[i], depth + 1u32) {
-                        return true
-                    }
-                }
-                false
-            }
-            _ => false
-        }
-    } else {
-        false
-    }
-}
 
-/// @derived returns true if a HashMap key contains an .Instance needing virtual hashCode/equals
-pub fn key_needs_virtual_hash(h: JvmHeap, v: JvmVal) -> bool {
-    key_needs_virtual_hash_depth(h, v, 0u32)
-}
 
-/// @derived java/util/HashMap power-of-2 bucket table builder/rehasher
-pub fn JvmHeap.hm_rehash(mut h: JvmHeap, map_idx: u64, target_cap: u64) {
-    let cap: u64 = 16u64
-    while cap < target_cap {
-        cap = cap * 2u64
-    }
-    let mask = cap - 1u64
-    let bins: Vec<Vec<u32>> = Vec.with_capacity(cap)
-    for _ in 0u64..cap {
-        bins.push([])
-    }
-    let unhashed = false
-    let n = h.hash_maps.view_of()[map_idx].len()
-    for ei in 0u64..n {
-        let ent = h.hash_maps.view_of()[map_idx].view_of()[ei]
-        let kh = if ent.has_hash {
-            ent.key_hash
-        } else if heap_val_hash(h, ent.key) is .Some(computed) {
-            h.hash_maps[map_idx][ei].key_hash = computed
-            h.hash_maps[map_idx][ei].has_hash = true
-            computed
-        } else {
-            unhashed = true
-            0i32
-        }
-        if !unhashed {
-            let bi = hm_mix_hash(kh) & mask
-            bins[bi].push(ei.to_u32())
-        }
-    }
-    if unhashed {
-        h.hash_map_buckets[map_idx] = HashMapBuckets { bins: [], mask: 0u64, has_unhashed: true }
-    } else {
-        h.hash_map_buckets[map_idx] = HashMapBuckets { bins: move bins, mask, has_unhashed: false }
-    }
-}
 
-/// @derived java/util/HashMap O(1)-amortized entry insertion with lazy bucket indexing
-pub fn JvmHeap.hm_push(mut h: JvmHeap, map_idx: u64, entry: HashMapEntry) {
-    let kh = entry.key_hash
-    let has_h = entry.has_hash
-    if !has_h {
-        if heap_val_hash(h, entry.key) is .Some(computed) {
-            kh = computed
-            has_h = true
-        }
-    }
-    let ei = h.hash_maps.view_of()[map_idx].len().to_u32()
-    h.hash_maps[map_idx].push(HashMapEntry { key: entry.key, val: entry.val, key_hash: kh, has_hash: has_h })
-    let new_len = h.hash_maps.view_of()[map_idx].len()
-    if !has_h {
-        h.hash_map_buckets[map_idx].has_unhashed = true
-        h.hash_map_buckets[map_idx].bins.clear()
-        h.hash_map_buckets[map_idx].mask = 0u64
-        return
-    }
-    if h.hash_map_buckets.view_of()[map_idx].has_unhashed {
-        return
-    }
-    let bcap = h.hash_map_buckets.view_of()[map_idx].bins.len()
-    if bcap == 0u64 {
-        if new_len >= 12u64 {
-            h.hm_rehash(map_idx, 32u64)
-        }
-    } else if new_len * 4u64 >= bcap * 3u64 {
-        h.hm_rehash(map_idx, bcap * 2u64)
-    } else {
-        let bi = hm_mix_hash(kh) & h.hash_map_buckets.view_of()[map_idx].mask
-        h.hash_map_buckets[map_idx].bins[bi].push(ei)
-    }
-}
 
-/// @derived java/util/HashMap O(1) lookup for non-Instance keys (falls back to linear for small/unhashed maps)
-pub fn JvmHeap.hm_find(h: JvmHeap, map_idx: u64, key: JvmVal) -> Option<u64> {
-    let entries = h.hash_maps.view_of()[map_idx].view_of()
-    let bcap = h.hash_map_buckets.view_of()[map_idx].bins.len()
-    if bcap > 0u64 && !h.hash_map_buckets.view_of()[map_idx].has_unhashed {
-        if heap_val_hash(h, key) is .Some(kh) {
-            let bi = hm_mix_hash(kh) & h.hash_map_buckets.view_of()[map_idx].mask
-            for ei32 in h.hash_map_buckets.view_of()[map_idx].bins.view_of()[bi].view_of() {
-                let ei = ei32.to_u64()
-                let e = entries[ei]
-                if e.key_hash == kh && heap_val_equals(h, e.key, key) {
-                    return .Some(ei)
-                }
-            }
-            return .None
-        }
-    }
-    for ei in 0u64..entries.len() {
-        if heap_val_equals(h, entries[ei].key, key) {
-            return .Some(ei)
-        }
-    }
-    .None
-}
 
-/// @derived java/util/HashSet heap allocation helper
-pub fn JvmHeap.alloc_hash_set(mut h: JvmHeap) -> u32 {
-    let idx = h.hash_sets.len().to_u32()
-    h.hash_sets.push([])
-    h.kinds.push(.HashSetObj { idx })
-    h.kinds.len().to_u32()
-}
 
-/// @derived java/util/Iterator heap allocation helper
-pub fn JvmHeap.alloc_iterator(mut h: JvmHeap, move items: Vec<JvmVal>) -> u32 {
-    let idx = h.iterators.len().to_u32()
-    h.iterators.push(IteratorData { items: move items, pos: 0u64, backing_list_idx: -1i32, last_ret: -1i32 })
-    h.kinds.push(.IteratorObj { idx })
-    h.kinds.len().to_u32()
-}
 
 /// @derived java/nio/ByteBuffer direct/heap buffer allocation
 pub fn JvmHeap.alloc_byte_buffer(mut h: JvmHeap, native_addr: u64, cap: i32, little_endian: bool) -> u32 {
@@ -1024,18 +827,6 @@ pub fn heap_val_equals_depth(h: JvmHeap, a: JvmVal, b: JvmVal, depth: u32) -> bo
                 (.BoxedShort { value: va }, .BoxedShort { value: vb }) => va == vb
                 (.BoxedFloat { bits: va }, .BoxedFloat { bits: vb }) => va == vb
                 (.BoxedDouble { bits: va }, .BoxedDouble { bits: vb }) => va == vb
-                (.ArrayListObj { idx: ia }, .ArrayListObj { idx: ib }) => {
-                    if depth >= 8u32 { return false }
-                    let la = h.array_lists.view_of()[ia.to_u64()].view_of()
-                    let lb = h.array_lists.view_of()[ib.to_u64()].view_of()
-                    if la.len() != lb.len() { return false }
-                    for i in 0u64..la.len() {
-                        if !heap_val_equals_depth(h, la[i], lb[i], depth + 1u32) {
-                            return false
-                        }
-                    }
-                    true
-                }
                 _ => false
             }
         }
@@ -2549,9 +2340,6 @@ pub fn try_dispatch_jdk_boundary(
                         .StringObj { .. } => "java/lang/String"
                         .FileObj { .. } => "java/io/File"
                         .ClassObj { .. } => "java/lang/Class"
-                        .ArrayListObj { .. } => "java/util/ArrayList"
-                        .HashMapObj { .. } => "java/util/HashMap"
-                        .HashSetObj { .. } => "java/util/HashSet"
                         .ByteBufferObj { .. } => "java/nio/DirectByteBuffer"
                         .BoxedInt { .. } => "java/lang/Integer"
                         .BoxedLong { .. } => "java/lang/Long"
@@ -2638,31 +2426,6 @@ pub fn try_dispatch_jdk_boundary(
         if name == "getSecurityManager" {
             nb.trace.record_handled_m(owner, name, desc)
             return .Some(.Some(jval_null()))
-        }
-        if name == "getProperties" {
-            let mid = h.alloc_hash_map()
-            if h.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
-                let ks = h.sys_props.keys_view()
-                let pairs: Vec<(str, str)> = []
-                for k in ks {
-                    let v = h.sys_props.lookup(k) ?? ""
-                    pairs.push((k.clone(), move v))
-                }
-                for p in pairs.view_of() {
-                    let kr = h.alloc_string(p.0.clone())
-                    let vr = h.alloc_string(p.1.clone())
-                    h.hm_push(idx.to_u64(), HashMapEntry { key: .Ref { id: kr }, val: .Ref { id: vr }, key_hash: 0i32, has_hash: false })
-                }
-            }
-            nb.trace.record_handled_m(owner, name, desc)
-            return .Some(.Some(.Ref { id: mid }))
-        }
-        if name == "getenv" {
-            nb.trace.record_handled_m(owner, name, desc)
-            if desc == "(Ljava/lang/String;)Ljava/lang/String;" {
-                return .Some(.Some(jval_null()))
-            }
-            return .Some(.Some(.Ref { id: h.alloc_hash_map() }))
         }
         if name == "mapLibraryName" && args.len() >= 1u64 {
             let lib = heap_val_to_str(h, args[0u64])
@@ -3027,10 +2790,6 @@ pub fn try_dispatch_jdk_boundary(
             let to_s = heap_val_to_str(h, args[2u64])
             let ns = s.replace(from_s, to_s)
             return .Some(.Some(.Ref { id: h.alloc_string(move ns) }))
-        }
-        if name == "format" {
-            let fmt_s = if args.len() >= 1u64 { heap_val_to_str(h, args[0u64]) } else { "" }
-            return .Some(.Some(.Ref { id: h.alloc_string(move fmt_s) }))
         }
         if name == "repeat" && args.len() >= 2u64 {
             let s = heap_val_to_str(h, args[0u64])
@@ -3481,9 +3240,6 @@ pub fn try_dispatch_jdk_boundary(
         if name == "getClassLoader" {
             return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_CLASS_LOADER) }))
         }
-        if name == "getPackages" {
-            return .Some(.Some(.Ref { id: h.alloc_hash_set() }))
-        }
         if name == "toString" {
             return .Some(.Some(.Ref { id: h.alloc_string("unnamed module") }))
         }
@@ -3839,13 +3595,9 @@ priv fn try_dispatch_jdk_collections_and_math(
 
     // ── java/lang/Integer, Long, Boolean, Character, Math, Objects, Arrays ──
     if owner == "java/lang/Integer" {
-        if name == "valueOf" {
-            let v = if desc == "(I)Ljava/lang/Integer;" {
-                match args[0u64] { .Int { v: x } => x, _ => 0i32 }
-            } else {
-                let s = heap_val_to_str(h, args[0u64])
-                (std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }).to_i32()
-            }
+        // The `String` overloads parse in real bytecode.
+        if name == "valueOf" && desc == "(I)Ljava/lang/Integer;" {
+            let v = match args[0u64] { .Int { v: x } => x, _ => 0i32 }
             return .Some(.Some(.Ref { id: h.intern_boxed_int(v) }))
         }
         if name == "intValue" {
@@ -3853,12 +3605,6 @@ priv fn try_dispatch_jdk_collections_and_math(
                 .Ref { id } if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] { .BoxedInt { value } => value, _ => 0i32 }
                 _ => 0i32
             }
-            return .Some(.Some(jval_int(v)))
-        }
-        if name == "parseInt" {
-            let s = heap_val_to_str(h, args[0u64]).trim()
-            let radix = if args.len() >= 2u64 { match args[1u64] { .Int { v } => v, _ => 10i32 } } else { 10i32 }
-            let v = parse_i64_radix(s, radix).to_i32()
             return .Some(.Some(jval_int(v)))
         }
         if name == "toHexString" {
@@ -3904,21 +3650,11 @@ priv fn try_dispatch_jdk_collections_and_math(
         }
     }
     if owner == "java/lang/Long" {
-        if name == "valueOf" {
-            let v = if desc == "(J)Ljava/lang/Long;" {
-                match args[0u64] { .Long { v: x } => x, _ => 0i64 }
-            } else {
-                let s = heap_val_to_str(h, args[0u64]).trim()
-                let radix = if args.len() >= 2u64 { match args[1u64] { .Int { v: r } => r, _ => 10i32 } } else { 10i32 }
-                parse_i64_radix(s, radix)
-            }
+        // The `String` overloads parse in real bytecode.
+        if name == "valueOf" && desc == "(J)Ljava/lang/Long;" {
+            let v = match args[0u64] { .Long { v: x } => x, _ => 0i64 }
             h.kinds.push(.BoxedLong { value: v })
             return .Some(.Some(.Ref { id: h.kinds.len().to_u32() }))
-        }
-        if name == "parseLong" {
-            let s = heap_val_to_str(h, args[0u64]).trim()
-            let radix = if args.len() >= 2u64 { match args[1u64] { .Int { v: r } => r, _ => 10i32 } } else { 10i32 }
-            return .Some(.Some(jval_long(parse_i64_radix(s, radix))))
         }
         if name == "toHexString" {
             let u = match args[0u64] { .Long { v } => v.to_u64(), _ => 0u64 }
@@ -4185,22 +3921,6 @@ priv fn try_dispatch_jdk_collections_and_math(
         }
     }
     if owner == "java/util/Arrays" {
-        if name == "asList" {
-            let lid = h.alloc_array_list()
-            if args.len() >= 1u64 {
-                if args[0u64] is .Ref { id: aid } && aid > 0u32 {
-                    if h.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx: ridx } {
-                        if h.kinds.view_of()[lid.to_u64() - 1u64] is .ArrayListObj { idx: lidx } {
-                            let items = h.ref_arrays.view_of()[ridx.to_u64()].items.view_of()
-                            for it in items {
-                                h.array_lists[lidx.to_u64()].push(.Ref { id: it })
-                            }
-                        }
-                    }
-                }
-            }
-            return .Some(.Some(.Ref { id: lid }))
-        }
         if name == "copyOf" && (desc == "([Ljava/lang/Object;I)[Ljava/lang/Object;" || desc == "([Ljava/lang/Object;ILjava/lang/Class;)[Ljava/lang/Object;") {
             let new_len = match args[1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
             let out_id = h.alloc_ref_array("java/lang/Object", new_len)
@@ -4286,373 +4006,7 @@ priv fn try_dispatch_jdk_collections_and_math(
         }
     }
 
-    // ── java/util/{ArrayList,LinkedList,List,Collection,HashMap,LinkedHashMap,Map,HashSet,LinkedHashSet,Set,Collections,Iterator,Optional,OptionalInt} ──
-    if owner == "java/util/ArrayList" || owner == "java/util/LinkedList" || owner == "java/util/List" || owner == "java/util/Collection" || owner == "java/util/SequencedCollection" || owner == "java/lang/Iterable" {
-        if name == "listIterator" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let start_pos = if args.len() >= 2u64 {
-                        match args[1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
-                    } else { 0u64 }
-                    let items: Vec<JvmVal> = []
-                    for it in h.array_lists.view_of()[idx.to_u64()].view_of() {
-                        items.push(it)
-                    }
-                    let it_id = h.alloc_iterator(move items)
-                    if h.kinds.view_of()[it_id.to_u64() - 1u64] is .IteratorObj { idx: iidx } {
-                        h.iterators[iidx.to_u64()].pos = start_pos
-                        h.iterators[iidx.to_u64()].backing_list_idx = idx.to_i32()
-                    }
-                    nb.trace.record_handled_m(owner, name, desc)
-                    return .Some(.Some(.Ref { id: it_id }))
-                }
-            }
-        }
-        if name == "<init>" {
-            if args.len() >= 2u64 && (desc == "(Ljava/util/Collection;)V") {
-                if args[0u64] is .Ref { id: dst_id } && dst_id > 0u32 && args[1u64] is .Ref { id: src_id } && src_id > 0u32 {
-                    if h.kinds.view_of()[dst_id.to_u64() - 1u64] is .ArrayListObj { idx: di } {
-                        let copied = extract_collection_items(h, src_id)
-                        for it in copied.view_of() {
-                            h.array_lists[di.to_u64()].push(it)
-                        }
-                    }
-                }
-            }
-            return .Some(.None)
-        }
-        if name == "add" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                match h.kinds.view_of()[id.to_u64() - 1u64] {
-                    .ArrayListObj { idx } => {
-                        h.array_lists[idx.to_u64()].push(args[1u64])
-                        return .Some(if parse_method_return_desc(desc) == "Z" { .Some(jval_int(1i32)) } else { .None })
-                    }
-                    .HashSetObj { idx } => {
-                        let exists = vec_contains_val(h, h.hash_sets.view_of()[idx.to_u64()].view_of(), args[1u64])
-                        if !exists {
-                            h.hash_sets[idx.to_u64()].push(args[1u64])
-                        }
-                        return .Some(.Some(jval_int(if exists { 0i32 } else { 1i32 })))
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if name == "addAll" {
-            if args[0u64] is .Ref { id: dst_id } && dst_id > 0u32 && args[1u64] is .Ref { id: src_id } && src_id > 0u32 {
-                let dst_k = h.kinds.view_of()[dst_id.to_u64() - 1u64]
-                if dst_k is .ArrayListObj { .. } || dst_k is .HashSetObj { .. } {
-                    let items = extract_collection_items(h, src_id)
-                    let changed = !items.is_empty()
-                    match dst_k {
-                        .ArrayListObj { idx } => {
-                            for it in items.view_of() { h.array_lists[idx.to_u64()].push(it) }
-                        }
-                        .HashSetObj { idx } => {
-                            for it in items.view_of() {
-                                if !vec_contains_val(h, h.hash_sets.view_of()[idx.to_u64()].view_of(), it) {
-                                    h.hash_sets[idx.to_u64()].push(it)
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    return .Some(.Some(jval_int(if changed { 1i32 } else { 0i32 })))
-                }
-            }
-        }
-        if name == "get" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let raw_i = match args[1u64] { .Int { v } => v, _ => 0i32 }
-                    let lst = h.array_lists.view_of()[idx.to_u64()].view_of()
-                    if raw_i >= 0i32 && raw_i.to_u64() < lst.len() {
-                        return .Some(.Some(lst[raw_i.to_u64()]))
-                    }
-                }
-            }
-        }
-        if (name == "getFirst" || name == "getLast") && args.len() >= 1u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let lst = h.array_lists.view_of()[idx.to_u64()].view_of()
-                    if !lst.is_empty() {
-                        let pos = if name == "getFirst" { 0u64 } else { lst.len() - 1u64 }
-                        return .Some(.Some(lst[pos]))
-                    }
-                }
-            }
-        }
-        if (name == "addFirst" || name == "addLast") && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let iu = idx.to_u64()
-                    if name == "addLast" {
-                        h.array_lists[iu].push(args[1u64])
-                    } else {
-                        let next_lst: Vec<JvmVal> = [args[1u64]]
-                        for it in h.array_lists.view_of()[iu].view_of() { next_lst.push(it) }
-                        h.array_lists[iu] = move next_lst
-                    }
-                    return .Some(.None)
-                }
-            }
-        }
-        if (name == "removeFirst" || name == "removeLast") && args.len() >= 1u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let iu = idx.to_u64()
-                    let lst = h.array_lists.view_of()[iu].view_of()
-                    if !lst.is_empty() {
-                        if name == "removeLast" {
-                            let v = h.array_lists[iu].pop() ?? jval_null()
-                            return .Some(.Some(v))
-                        }
-                        let v = lst[0u64]
-                        let next_lst: Vec<JvmVal> = []
-                        for k in 1u64..lst.len() { next_lst.push(lst[k]) }
-                        h.array_lists[iu] = move next_lst
-                        return .Some(.Some(v))
-                    }
-                }
-            }
-        }
-        if name == "reversed" && args.len() >= 1u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let rev: Vec<JvmVal> = []
-                    let k = h.array_lists.view_of()[idx.to_u64()].len()
-                    while k > 0u64 {
-                        k -= 1u64
-                        rev.push(h.array_lists.view_of()[idx.to_u64()].view_of()[k])
-                    }
-                    let nid = h.alloc_array_list()
-                    if h.kinds.view_of()[nid.to_u64() - 1u64] is .ArrayListObj { idx: di } {
-                        h.array_lists[di.to_u64()] = move rev
-                    }
-                    return .Some(.Some(.Ref { id: nid }))
-                }
-            }
-        }
-        if (name == "indexOf" || name == "lastIndexOf") && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let items = h.array_lists.view_of()[idx.to_u64()].view_of()
-                    let found: i32 = -1i32
-                    if name == "indexOf" {
-                        for k in 0u64..items.len() {
-                            if heap_val_equals(h, items[k], args[1u64]) {
-                                found = k.to_i32()
-                                break
-                            }
-                        }
-                    } else {
-                        let k = items.len()
-                        while k > 0u64 {
-                            k -= 1u64
-                            if heap_val_equals(h, items[k], args[1u64]) {
-                                found = k.to_i32()
-                                break
-                            }
-                        }
-                    }
-                    return .Some(.Some(jval_int(found)))
-                }
-            }
-        }
-        if name == "set" && args.len() >= 3u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let iu = idx.to_u64()
-                    let i = match args[1u64] { .Int { v } => v.to_u64(), _ => 0u64 }
-                    if i < h.array_lists.view_of()[iu].len() {
-                        let prev = h.array_lists.view_of()[iu].view_of()[i]
-                        h.array_lists[iu][i] = args[2u64]
-                        return .Some(.Some(prev))
-                    }
-                }
-            }
-        }
-        if name == "remove" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                match h.kinds.view_of()[id.to_u64() - 1u64] {
-                    .ArrayListObj { idx } => {
-                        if desc == "(I)Ljava/lang/Object;" {
-                            let i = match args[1u64] { .Int { v } => v.to_u64(), _ => 0u64 }
-                            let prev = h.array_lists.view_of()[idx.to_u64()].view_of()[i]
-                            let kept: Vec<JvmVal> = []
-                            let xs = h.array_lists.view_of()[idx.to_u64()].view_of()
-                            for k in 0u64..xs.len() {
-                                if k != i { kept.push(xs[k]) }
-                            }
-                            h.array_lists[idx.to_u64()] = move kept
-                            return .Some(.Some(prev))
-                        } else {
-                            let removed = false
-                            let kept: Vec<JvmVal> = []
-                            let xs = h.array_lists.view_of()[idx.to_u64()].view_of()
-                            for k in 0u64..xs.len() {
-                                if !removed && heap_val_equals(h, xs[k], args[1u64]) {
-                                    removed = true
-                                } else {
-                                    kept.push(xs[k])
-                                }
-                            }
-                            h.array_lists[idx.to_u64()] = move kept
-                            return .Some(.Some(jval_int(if removed { 1i32 } else { 0i32 })))
-                        }
-                    }
-                    .HashSetObj { idx } => {
-                        let removed = false
-                        let kept: Vec<JvmVal> = []
-                        let xs = h.hash_sets.view_of()[idx.to_u64()].view_of()
-                        for k in 0u64..xs.len() {
-                            if !removed && heap_val_equals(h, xs[k], args[1u64]) {
-                                removed = true
-                            } else {
-                                kept.push(xs[k])
-                            }
-                        }
-                        h.hash_sets[idx.to_u64()] = move kept
-                        return .Some(.Some(jval_int(if removed { 1i32 } else { 0i32 })))
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if name == "size" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                match h.kinds.view_of()[id.to_u64() - 1u64] {
-                    .ArrayListObj { idx } => return .Some(.Some(jval_int(h.array_lists.view_of()[idx.to_u64()].len().to_i32())))
-                    .HashSetObj { idx } => return .Some(.Some(jval_int(h.hash_sets.view_of()[idx.to_u64()].len().to_i32())))
-                    _ => {}
-                }
-            }
-        }
-        if name == "isEmpty" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                match h.kinds.view_of()[id.to_u64() - 1u64] {
-                    .ArrayListObj { idx } => return .Some(.Some(jval_int(if h.array_lists.view_of()[idx.to_u64()].is_empty() { 1i32 } else { 0i32 })))
-                    .HashSetObj { idx } => return .Some(.Some(jval_int(if h.hash_sets.view_of()[idx.to_u64()].is_empty() { 1i32 } else { 0i32 })))
-                    _ => {}
-                }
-            }
-        }
-        if name == "contains" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                let rk = h.kinds.view_of()[id.to_u64() - 1u64]
-                if rk is .ArrayListObj { .. } || rk is .HashSetObj { .. } {
-                    let items = extract_collection_items(h, id)
-                    let found = vec_contains_val(h, items.view_of(), args[1u64])
-                    return .Some(.Some(jval_int(if found { 1i32 } else { 0i32 })))
-                }
-            }
-        }
-        if name == "iterator" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                let rk = h.kinds.view_of()[id.to_u64() - 1u64]
-                if rk is .ArrayListObj { .. } || rk is .HashSetObj { .. } {
-                    let items = extract_collection_items(h, id)
-                    let iid = h.alloc_iterator(move items)
-                    return .Some(.Some(.Ref { id: iid }))
-                }
-            }
-        }
-        if name == "clear" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                match h.kinds.view_of()[id.to_u64() - 1u64] {
-                    .ArrayListObj { idx } => {
-                        h.array_lists[idx.to_u64()].clear()
-                        return .Some(.None)
-                    }
-                    .HashSetObj { idx } => {
-                        h.hash_sets[idx.to_u64()].clear()
-                        return .Some(.None)
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if name == "trimToSize" || name == "ensureCapacity" {
-            return .Some(.None)
-        }
-        if name == "toArray" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                let rk = h.kinds.view_of()[id.to_u64() - 1u64]
-                if rk is .ArrayListObj { .. } || rk is .HashSetObj { .. } {
-                    let items = extract_collection_items(h, id)
-                    let aid = h.alloc_ref_array("java/lang/Object", items.len())
-                    if h.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx } {
-                        for k in 0u64..items.len() {
-                            let rid = match items.view_of()[k] { .Ref { id: r } => r, _ => 0u32 }
-                            h.ref_arrays[idx.to_u64()].items[k] = rid
-                        }
-                    }
-                    return .Some(.Some(.Ref { id: aid }))
-                }
-            }
-        }
-        if name == "of" && owner == "java/util/List" {
-            let lid = h.alloc_array_list()
-            if h.kinds.view_of()[lid.to_u64() - 1u64] is .ArrayListObj { idx } {
-                if desc == "([Ljava/lang/Object;)Ljava/util/List;" && args.len() == 1u64 {
-                    if args[0u64] is .Ref { id: aid } && aid > 0u32 {
-                        if h.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx: ri } {
-                            let items: Vec<u32> = []
-                            for r in h.ref_arrays.view_of()[ri.to_u64()].items.view_of() { items.push(r) }
-                            for r in items.view_of() { h.array_lists[idx.to_u64()].push(.Ref { id: r }) }
-                        }
-                    }
-                } else {
-                    for a in args {
-                        h.array_lists[idx.to_u64()].push(a)
-                    }
-                }
-            }
-            return .Some(.Some(.Ref { id: lid }))
-        }
-        if name == "copyOf" && owner == "java/util/List" && args.len() >= 1u64 {
-            let lid = h.alloc_array_list()
-            if args[0u64] is .Ref { id: sid } && sid > 0u32 {
-                let items = extract_collection_items(h, sid)
-                if h.kinds.view_of()[lid.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    for it in items.view_of() { h.array_lists[idx.to_u64()].push(it) }
-                }
-            }
-            return .Some(.Some(.Ref { id: lid }))
-        }
-    }
 
-    if owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/TreeSet" || owner == "java/util/Set" || owner == "java/util/SortedSet" || owner == "java/util/SequencedSet" {
-        if name == "<init>" {
-            if args.len() >= 2u64 && desc == "(Ljava/util/Collection;)V" {
-                if args[0u64] is .Ref { id: dst_id } && dst_id > 0u32 && args[1u64] is .Ref { id: src_id } && src_id > 0u32 {
-                    if h.kinds.view_of()[dst_id.to_u64() - 1u64] is .HashSetObj { idx } {
-                        let items = extract_collection_items(h, src_id)
-                        for it in items.view_of() {
-                            if !vec_contains_val(h, h.hash_sets.view_of()[idx.to_u64()].view_of(), it) {
-                                h.hash_sets[idx.to_u64()].push(it)
-                            }
-                        }
-                    }
-                }
-            }
-            return .Some(.None)
-        }
-        if name == "add" || name == "remove" || name == "contains" || name == "size" || name == "isEmpty" || name == "iterator" || name == "addAll" || name == "clear" || name == "toArray" {
-            return try_dispatch_jdk_boundary(mut h, mut nb, cp, mut scratch, "java/util/Collection", name, desc, args)
-        }
-        if name == "of" && owner == "java/util/Set" {
-            let sid = h.alloc_hash_set()
-            if h.kinds.view_of()[sid.to_u64() - 1u64] is .HashSetObj { idx } {
-                for a in args {
-                    h.hash_sets[idx.to_u64()].push(a)
-                }
-            }
-            return .Some(.Some(.Ref { id: sid }))
-        }
-    }
 
     if owner == "java/util/Properties" {
         if name == "getProperty" {
@@ -4675,194 +4029,7 @@ priv fn try_dispatch_jdk_collections_and_math(
         }
     }
 
-    if owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/TreeMap" || owner == "java/util/IdentityHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Map" || owner == "java/util/SortedMap" || owner == "java/util/SequencedMap" {
-        if name == "<init>" {
-            return .Some(.None)
-        }
-        if name == "put" && args.len() >= 3u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let mi = idx.to_u64()
-                    if h.hm_find(mi, args[1u64]) is .Some(ei) {
-                        let prev = h.hash_maps.view_of()[mi].view_of()[ei].val
-                        h.hash_maps[mi][ei].val = args[2u64]
-                        return .Some(.Some(prev))
-                    }
-                    h.hm_push(mi, HashMapEntry { key: args[1u64], val: args[2u64], key_hash: 0i32, has_hash: false })
-                    return .Some(.Some(jval_null()))
-                }
-            }
-        }
-        if name == "putIfAbsent" && args.len() >= 3u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let mi = idx.to_u64()
-                    if h.hm_find(mi, args[1u64]) is .Some(ei) {
-                        return .Some(.Some(h.hash_maps.view_of()[mi].view_of()[ei].val))
-                    }
-                    h.hm_push(mi, HashMapEntry { key: args[1u64], val: args[2u64], key_hash: 0i32, has_hash: false })
-                    return .Some(.Some(jval_null()))
-                }
-            }
-        }
-        if name == "get" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let mi = idx.to_u64()
-                    return match h.hm_find(mi, args[1u64]) {
-                        .Some(ei) => .Some(.Some(h.hash_maps.view_of()[mi].view_of()[ei].val))
-                        .None => .Some(.Some(jval_null()))
-                    }
-                }
-            }
-        }
-        if name == "getOrDefault" && args.len() >= 3u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let mi = idx.to_u64()
-                    return match h.hm_find(mi, args[1u64]) {
-                        .Some(ei) => .Some(.Some(h.hash_maps.view_of()[mi].view_of()[ei].val))
-                        .None => .Some(.Some(args[2u64]))
-                    }
-                }
-            }
-        }
-        if name == "remove" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let mi = idx.to_u64()
-                    if h.hm_find(mi, args[1u64]) is .Some(rm_ei) {
-                        let kept: Vec<HashMapEntry> = []
-                        let removed = h.hash_maps.view_of()[mi].view_of()[rm_ei].val
-                        let n = h.hash_maps.view_of()[mi].len()
-                        for ei in 0u64..n {
-                            if ei != rm_ei {
-                                let e = h.hash_maps.view_of()[mi].view_of()[ei]
-                                kept.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
-                            }
-                        }
-                        h.hash_maps[mi] = move kept
-                        let kept_len = h.hash_maps.view_of()[mi].len()
-                        if kept_len >= 12u64 && !h.hash_map_buckets.view_of()[mi].has_unhashed {
-                            h.hm_rehash(mi, kept_len * 2u64)
-                        } else {
-                            h.hash_map_buckets[mi].bins.clear()
-                            h.hash_map_buckets[mi].mask = 0u64
-                        }
-                        return .Some(.Some(removed))
-                    }
-                    return .Some(.Some(jval_null()))
-                }
-            }
-        }
-        if name == "entrySet" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let sid = h.alloc_hash_set()
-                    if h.kinds.view_of()[sid.to_u64() - 1u64] is .HashSetObj { idx: sidx } {
-                        let entries = h.hash_maps.view_of()[idx.to_u64()].view_of()
-                        let entry_refs: Vec<JvmVal> = []
-                        for e in entries {
-                            h.kinds.push(.MapEntryObj { key: e.key, val: e.val })
-                            entry_refs.push(.Ref { id: h.kinds.len().to_u32() })
-                        }
-                        for er in entry_refs.view_of() {
-                            h.hash_sets[sidx.to_u64()].push(er)
-                        }
-                    }
-                    return .Some(.Some(.Ref { id: sid }))
-                }
-            }
-        }
-        if name == "containsKey" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let found = h.hm_find(idx.to_u64(), args[1u64]) is .Some(_)
-                    return .Some(.Some(jval_int(if found { 1i32 } else { 0i32 })))
-                }
-            }
-        }
-        if name == "keySet" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let sid = h.alloc_hash_set()
-                    if h.kinds.view_of()[sid.to_u64() - 1u64] is .HashSetObj { idx: sidx } {
-                        let entries = h.hash_maps.view_of()[idx.to_u64()].view_of()
-                        for e in entries {
-                            h.hash_sets[sidx.to_u64()].push(e.key)
-                        }
-                    }
-                    return .Some(.Some(.Ref { id: sid }))
-                }
-            }
-        }
-        if name == "values" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let lid = h.alloc_array_list()
-                    if h.kinds.view_of()[lid.to_u64() - 1u64] is .ArrayListObj { idx: lidx } {
-                        let entries = h.hash_maps.view_of()[idx.to_u64()].view_of()
-                        for e in entries {
-                            h.array_lists[lidx.to_u64()].push(e.val)
-                        }
-                    }
-                    return .Some(.Some(.Ref { id: lid }))
-                }
-            }
-        }
-        if name == "size" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    return .Some(.Some(jval_int(h.hash_maps.view_of()[idx.to_u64()].len().to_i32())))
-                }
-            }
-        }
-        if name == "isEmpty" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                    return .Some(.Some(jval_int(if h.hash_maps.view_of()[idx.to_u64()].is_empty() { 1i32 } else { 0i32 })))
-                }
-            }
-        }
-        if name == "putAll" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id: did } && did > 0u32 && args[1u64] is .Ref { id: sid } && sid > 0u32 {
-                if h.kinds.view_of()[did.to_u64() - 1u64] is .HashMapObj { idx: di } {
-                    if h.kinds.view_of()[sid.to_u64() - 1u64] is .HashMapObj { idx: si } {
-                        let src_entries: Vec<HashMapEntry> = []
-                        for e in h.hash_maps.view_of()[si.to_u64()].view_of() {
-                            src_entries.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
-                        }
-                        for se in src_entries.view_of() {
-                            h.hm_push(di.to_u64(), HashMapEntry { key: se.key, val: se.val, key_hash: se.key_hash, has_hash: se.has_hash })
-                        }
-                    }
-                    return .Some(.None)
-                }
-            }
-        }
-        if owner == "java/util/Map" {
-            if try_dispatch_map_factories(mut h, name, args) is .Some(res) {
-                return .Some(res)
-            }
-        }
-    }
 
-    if owner == "java/util/Map$$Entry" {
-        if name == "getKey" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .MapEntryObj { key: k, .. } {
-                    return .Some(.Some(k))
-                }
-            }
-        }
-        if name == "getValue" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .MapEntryObj { val: v, .. } {
-                    return .Some(.Some(v))
-                }
-            }
-        }
-    }
 
     if owner == "java/util/concurrent/atomic/AtomicReferenceArray" {
         if name == "<init>" && args.len() >= 2u64 {
@@ -4958,151 +4125,7 @@ priv fn try_dispatch_jdk_collections_and_math(
         }
     }
 
-    if owner == "java/util/Iterator" || owner == "java/util/ListIterator" || owner == "java/util/Enumeration" {
-        if name == "hasNext" || name == "hasMoreElements" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .IteratorObj { idx } {
-                    let it = h.iterators.view_of()[idx.to_u64()]
-                    return .Some(.Some(jval_int(if it.pos < it.items.len() { 1i32 } else { 0i32 })))
-                }
-            }
-        }
-        if name == "next" || name == "nextElement" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .IteratorObj { idx } {
-                    let pos = h.iterators.view_of()[idx.to_u64()].pos
-                    let val = h.iterators.view_of()[idx.to_u64()].items.view_of()[pos]
-                    h.iterators[idx.to_u64()].pos = pos + 1u64
-                    h.iterators[idx.to_u64()].last_ret = pos.to_i32()
-                    return .Some(.Some(val))
-                }
-            }
-        }
-        if name == "hasPrevious" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .IteratorObj { idx } {
-                    return .Some(.Some(jval_int(if h.iterators.view_of()[idx.to_u64()].pos > 0u64 { 1i32 } else { 0i32 })))
-                }
-            }
-        }
-        if name == "previous" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .IteratorObj { idx } {
-                    let pos = h.iterators.view_of()[idx.to_u64()].pos
-                    let npos = if pos > 0u64 { pos - 1u64 } else { 0u64 }
-                    h.iterators[idx.to_u64()].pos = npos
-                    h.iterators[idx.to_u64()].last_ret = npos.to_i32()
-                    return .Some(.Some(h.iterators.view_of()[idx.to_u64()].items.view_of()[npos]))
-                }
-            }
-        }
-        if name == "nextIndex" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .IteratorObj { idx } {
-                    return .Some(.Some(jval_int(h.iterators.view_of()[idx.to_u64()].pos.to_i32())))
-                }
-            }
-        }
-        if name == "previousIndex" {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .IteratorObj { idx } {
-                    return .Some(.Some(jval_int(h.iterators.view_of()[idx.to_u64()].pos.to_i32() - 1i32)))
-                }
-            }
-        }
-        if name == "set" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .IteratorObj { idx } {
-                    let it_u = idx.to_u64()
-                    let lr = h.iterators.view_of()[it_u].last_ret
-                    let pos = h.iterators.view_of()[it_u].pos
-                    let wi = if lr >= 0i32 { lr.to_u64() } else if pos > 0u64 { pos - 1u64 } else { 0u64 }
-                    if wi < h.iterators.view_of()[it_u].items.len() {
-                        h.iterators[it_u].items[wi] = args[1u64]
-                        let bi = h.iterators.view_of()[it_u].backing_list_idx
-                        if bi >= 0i32 && wi < h.array_lists.view_of()[bi.to_u64()].len() {
-                            h.array_lists[bi.to_u64()][wi] = args[1u64]
-                        }
-                    }
-                    return .Some(.None)
-                }
-            }
-        }
-    }
 
-    if owner == "java/util/Collections" {
-        if name == "emptyList" {
-            return .Some(.Some(.Ref { id: h.alloc_array_list() }))
-        }
-        if name == "emptySet" {
-            return .Some(.Some(.Ref { id: h.alloc_hash_set() }))
-        }
-        if name == "emptyMap" {
-            return .Some(.Some(.Ref { id: h.alloc_hash_map() }))
-        }
-        if name == "singletonList" {
-            let lid = h.alloc_array_list()
-            if h.kinds.view_of()[lid.to_u64() - 1u64] is .ArrayListObj { idx } {
-                h.array_lists[idx.to_u64()].push(args[0u64])
-            }
-            return .Some(.Some(.Ref { id: lid }))
-        }
-        if name == "singleton" {
-            let sid = h.alloc_hash_set()
-            if h.kinds.view_of()[sid.to_u64() - 1u64] is .HashSetObj { idx } {
-                h.hash_sets[idx.to_u64()].push(args[0u64])
-            }
-            return .Some(.Some(.Ref { id: sid }))
-        }
-        if name == "unmodifiableList" || name == "unmodifiableSet" || name == "unmodifiableMap" || name == "unmodifiableCollection" {
-            return .Some(.Some(args[0u64]))
-        }
-        if name == "sort" && args.len() >= 1u64 {
-            if args[0u64] is .Ref { id } && id > 0u32 {
-                if h.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                    let n = h.array_lists.view_of()[idx.to_u64()].len()
-                    let i: u64 = 1u64
-                    while i < n {
-                        let cur = h.array_lists.view_of()[idx.to_u64()].view_of()[i]
-                        let cur_s = heap_val_to_str(h, cur)
-                        let j = i
-                        while j > 0u64 {
-                            let prev = h.array_lists.view_of()[idx.to_u64()].view_of()[j - 1u64]
-                            if heap_val_to_str(h, prev) > cur_s {
-                                h.array_lists[idx.to_u64()][j] = prev
-                                j -= 1u64
-                            } else {
-                                break
-                            }
-                        }
-                        h.array_lists[idx.to_u64()][j] = cur
-                        i += 1u64
-                    }
-                }
-            }
-            return .Some(.None)
-        }
-        if name == "addAll" && args.len() >= 2u64 {
-            if args[0u64] is .Ref { id: dst_id } && dst_id > 0u32 && args[1u64] is .Ref { id: arr_id } && arr_id > 0u32 {
-                if h.kinds.view_of()[arr_id.to_u64() - 1u64] is .RefArray { idx: ai } {
-                    let elems: Vec<u32> = []
-                    for r in h.ref_arrays.view_of()[ai.to_u64()].items.view_of() {
-                        elems.push(r)
-                    }
-                    match h.kinds.view_of()[dst_id.to_u64() - 1u64] {
-                        .ArrayListObj { idx } => {
-                            for r in elems.view_of() { h.array_lists[idx.to_u64()].push(.Ref { id: r }) }
-                        }
-                        .HashSetObj { idx } => {
-                            for r in elems.view_of() { h.hash_sets[idx.to_u64()].push(.Ref { id: r }) }
-                        }
-                        _ => {}
-                    }
-                    return .Some(.Some(jval_int(if !elems.is_empty() { 1i32 } else { 0i32 })))
-                }
-            }
-        }
-    }
 
     // ── java/util/Optional & OptionalInt: execute 100% real OpenJDK bytecode from java.base.jmod ──
 
@@ -5576,9 +4599,6 @@ priv fn try_dispatch_jdk_runtime_and_io(
         }
         if name == "getParent" {
             return .Some(.Some(jval_null()))
-        }
-        if name == "getResources" {
-            return .Some(.Some(.Ref { id: h.alloc_iterator([]) }))
         }
         if name == "getResource" {
             return .Some(.Some(jval_null()))
@@ -6198,21 +5218,6 @@ priv fn ascii_upper(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => s }
 }
 
-/// @derived java/util/Collection element extraction helper
-pub fn extract_collection_items(h: JvmHeap, rid: u32) -> Vec<JvmVal> {
-    let out: Vec<JvmVal> = []
-    if rid == 0u32 { return out }
-    match h.kinds.view_of()[rid.to_u64() - 1u64] {
-        .ArrayListObj { idx } => {
-            for v in h.array_lists.view_of()[idx.to_u64()].view_of() { out.push(v) }
-        }
-        .HashSetObj { idx } => {
-            for v in h.hash_sets.view_of()[idx.to_u64()].view_of() { out.push(v) }
-        }
-        _ => {}
-    }
-    out
-}
 
 /// @derived java/lang/Integer.parseInt + Long.parseLong arbitrary-radix integer parser
 priv fn parse_i64_radix(s: str, radix: i32) -> i64 {
@@ -6291,14 +5296,4 @@ priv fn format_hex_u64(v: u64) -> str {
         out.push_byte(rev.view_of()[k])
     }
     out.to_str() catch { std.Malformed { .. } => "0" }
-}
-
-/// @derived java/util/Collection.contains linear scan helper
-priv fn vec_contains_val(h: JvmHeap, items: [JvmVal], target: JvmVal) -> bool {
-    for it in items {
-        if heap_val_equals(h, it, target) {
-            return true
-        }
-    }
-    false
 }

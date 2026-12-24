@@ -200,10 +200,6 @@ priv fn classify_fast_jdk_op(owner: str, name: str, desc: str) -> u8 {
         if name == "max" && desc == "(II)I" { return 13u8 }
         if name == "min" && desc == "(II)I" { return 14u8 }
     }
-    if owner == "java/util/Iterator" {
-        if name == "hasNext" && desc == "()Z" { return 15u8 }
-        if name == "next" && desc == "()Ljava/lang/Object;" { return 16u8 }
-    }
     if owner == "java/lang/ref/Reference" && name == "get" && desc == "()Ljava/lang/Object;" {
         return 17u8
     }
@@ -216,24 +212,6 @@ priv fn classify_fast_jdk_op(owner: str, name: str, desc: str) -> u8 {
     if owner == "java/util/Objects" && name == "equals" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z" {
         return 20u8
     }
-    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
-        || owner == "java/util/SequencedMap"
-        || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap")
-        && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" && name == "put"
-    {
-        return 21u8
-    }
-    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
-        || owner == "java/util/SequencedMap"
-        || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap")
-        && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" && name == "get"
-    {
-        return 22u8
-    }
-    if owner == "java/util/Map$$Entry" {
-        if name == "getKey" && desc == "()Ljava/lang/Object;" { return 23u8 }
-        if name == "getValue" && desc == "()Ljava/lang/Object;" { return 24u8 }
-    }
     if owner == "java/lang/StringBuilder" && name == "<init>" && desc == "()V" {
         return 25u8
     }
@@ -242,13 +220,6 @@ priv fn classify_fast_jdk_op(owner: str, name: str, desc: str) -> u8 {
     }
     if owner == "java/lang/Thread" && name == "currentThread" && desc == "()Ljava/lang/Thread;" {
         return 27u8
-    }
-    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
-        || owner == "java/util/SequencedMap"
-        || owner == "java/util/concurrent/ConcurrentHashMap")
-        && name == "size" && desc == "()I"
-    {
-        return 28u8
     }
     if owner == "java/lang/Object" && name == "hashCode" && desc == "()I" {
         return 29u8
@@ -394,6 +365,123 @@ pub fn ClientVm.frame_label(vm: ClientVm, cid: u32, mi: u32) -> str {
     "${lc.cf.this_name}.${m.name}${m.descriptor}"
 }
 
+/// @derived JVMS §6.5.new + invokespecial `<init>()V` on the real class
+priv fn ClientVm.new_jdk_object(mut vm: ClientVm, class_name: str, caller: str) -> u32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let id = vm.alloc_new_object(class_name)?
+    let _r = vm.invoke_member(false, true, class_name, "<init>", "()V", [.Ref { id }], caller)?
+    id
+}
+
+/// @derived java/util/ArrayList.add on a real list, for boundary results that are Java lists
+fn ClientVm.new_array_list(mut vm: ClientVm, items: [JvmVal], caller: str) -> u32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let list = vm.new_jdk_object("java/util/ArrayList", caller)?
+    for it in items {
+        let _r = vm.invoke_member(false, false, "java/util/ArrayList", "add", "(Ljava/lang/Object;)Z", [.Ref { id: list }, it], caller)?
+    }
+    list
+}
+
+/// @derived java/lang/System.{getProperties,getenv}, java/lang/Module.getPackages, java/lang/management and
+/// java/nio/file/spi/FileSystemProvider.installedProviders: host facts returned as real JDK collections
+priv fn ClientVm.try_dispatch_host_collections(mut vm: ClientVm, owner: str, name: str, desc: str, caller: str) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let ret: u32 = if owner == "java/lang/System" && name == "getProperties" {
+        if vm.heap.system_properties_ref == 0u32 {
+            let props = vm.new_jdk_object("java/util/Properties", caller)?
+            let keys: Vec<str> = []
+            for k in vm.heap.sys_props.keys_view() {
+                keys.push(k.clone())
+            }
+            for k in keys.view_of() {
+                let val = vm.heap.sys_props.lookup(k) ?? ""
+                let kr: JvmVal = .Ref { id: vm.heap.alloc_string(k.clone()) }
+                let vr: JvmVal = .Ref { id: vm.heap.alloc_string(move val) }
+                let _r = vm.invoke_member(false, false, "java/util/Properties", "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;", [.Ref { id: props }, kr, vr], caller)?
+            }
+            vm.heap.system_properties_ref = props
+        }
+        vm.heap.system_properties_ref
+    } else if owner == "java/lang/System" && name == "getenv" && desc == "()Ljava/util/Map;" {
+        vm.new_jdk_object("java/util/HashMap", caller)?
+    } else if owner == "java/lang/Module" && name == "getPackages" {
+        vm.new_jdk_object("java/util/HashSet", caller)?
+    } else if (owner == "java/lang/management/RuntimeMXBean" && name == "getInputArguments")
+        || (owner == "java/lang/management/ManagementFactory" && (name == "getGarbageCollectorMXBeans" || name == "getMemoryPoolMXBeans"))
+    {
+        vm.new_array_list([], caller)?
+    } else if owner == "java/nio/file/spi/FileSystemProvider" && name == "installedProviders" {
+        let file: JvmVal = .Ref { id: vm.heap.alloc_opaque(OPAQUE_FS_PROVIDER) }
+        let jar: JvmVal = .Ref { id: vm.heap.alloc_opaque(OPAQUE_JAR_FS_PROVIDER) }
+        vm.new_array_list([file, jar], caller)?
+    } else {
+        return .None
+    }
+    vm.boundary.trace.record_handled("$owner.$name$desc")
+    .Some(.Some(.Ref { id: ret }))
+}
+
+/// @derived jdk/internal/misc/Unsafe static fields: the base is the class mirror, the offset is the static slot + 1
+priv fn ClientVm.try_dispatch_static_unsafe(mut vm: ClientVm, owner: str, name: str, desc: str, args: [JvmVal]) -> Option<Option<JvmVal>> needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    if (name.starts_with("staticFieldBase") || name.starts_with("staticFieldOffset")) && args.len() >= 2u64 {
+        let rid = match args[1u64] { .Ref { id } => id, _ => 0u32 }
+        if rid == 0u32 {
+            return .None
+        }
+        let .ReflectFieldObj { idx } = vm.heap.kinds.view_of()[rid.to_u64() - 1u64] else {
+            return .None
+        }
+        let cls = vm.heap.reflect_fields.view_of()[idx.to_u64()].owner.clone()
+        let field = vm.heap.reflect_fields.view_of()[idx.to_u64()].name.clone()
+        let .Some(cid) = vm.ensure_class_loaded(cls)? else {
+            fail .ClassNotFound { name: cls.clone() }
+        }
+        let .Some(slot) = vm.classes.view_of()[cid.to_u64()].static_field_map.lookup(field) else {
+            fail .FieldNotFound { class_name: move cls, name: move field }
+        }
+        vm.boundary.trace.record_handled("$owner.$name$desc")
+        if name.starts_with("staticFieldBase") {
+            return .Some(.Some(.Ref { id: vm.heap.intern_class_obj(cls) }))
+        }
+        return .Some(.Some(jval_long(slot.to_i64() + 1i64)))
+    }
+    // get/put/CAS on a class mirror: run the instance-field operation over the class's statics.
+    if args.len() < 3u64 || !(name.starts_with("get") || name.starts_with("put") || name.starts_with("compareAnd") || name.starts_with("weakCompareAnd")) {
+        return .None
+    }
+    let base = match args[1u64] { .Ref { id } => id, _ => 0u32 }
+    if base == 0u32 {
+        return .None
+    }
+    let .ClassObj { idx } = vm.heap.kinds.view_of()[base.to_u64() - 1u64] else {
+        return .None
+    }
+    let cls = vm.heap.class_names.view_of()[idx.to_u64()].clone()
+    let .Some(cid) = vm.ensure_class_loaded(cls)? else {
+        fail .ClassNotFound { name: cls.clone() }
+    }
+    vm.ensure_initialized(cid)?
+    let fields: Vec<JvmVal> = []
+    for val in vm.classes.view_of()[cid.to_u64()].static_vals.view_of() {
+        fields.push(val)
+    }
+    let holder = vm.heap.alloc_instance(cid, move cls, move fields)
+    let moved: Vec<JvmVal> = []
+    for i in 0u64..args.len() {
+        moved.push(if i == 1u64 { .Ref { id: holder } } else { args[i] })
+    }
+    let .Some(res) = try_dispatch_lwjgl_or_unsafe(mut vm.heap, mut vm.boundary, owner, name, desc, moved.view_of()) else {
+        fail .NativeBoundaryMissing { owner: owner.clone(), name: name.clone(), descriptor: desc.clone(), caller: "static field access" }
+    }
+    if vm.heap.kinds.view_of()[holder.to_u64() - 1u64] is .Instance { idx: hidx } {
+        let n = vm.classes.view_of()[cid.to_u64()].static_vals.len()
+        for i in 0u64..n {
+            let val = vm.heap.instances.view_of()[hidx.to_u64()].fields.view_of()[i]
+            vm.classes[cid.to_u64()].static_vals[i] = val
+        }
+    }
+    vm.boundary.trace.record_handled("$owner.$name$desc")
+    .Some(res)
+}
+
 /// @derived java/util/ServiceLoader.iterator/findFirst: instantiate each real provider via `provider()` or its no-arg constructor
 priv fn ClientVm.invoke_service_loader(mut vm: ClientVm, loader: u32, name: str, desc: str, caller: str) -> Option<JvmVal> needs { GlWglHost, std.sys.Fs } fails { VmError } {
     let .Some((service, system_only)) = vm.service_loaders.lookup(loader) else {
@@ -425,7 +513,8 @@ priv fn ClientVm.invoke_service_loader(mut vm: ClientVm, loader: u32, name: str,
         let first = if items.is_empty() { jval_null() } else { items.view_of()[0u64] }
         return vm.invoke_member(true, false, "java/util/Optional", "ofNullable", "(Ljava/lang/Object;)Ljava/util/Optional;", [first], caller)?
     }
-    .Some(.Ref { id: vm.heap.alloc_iterator(move items) })
+    let list = vm.new_array_list(items.view_of(), caller)?
+    vm.invoke_member(false, false, "java/util/ArrayList", "iterator", "()Ljava/util/Iterator;", [.Ref { id: list }], caller)?
 }
 
 /// @derived JVMS §5.3 lazy-loading VM constructor backed by `ClasspathIndex`
@@ -758,10 +847,6 @@ priv fn ClientVm.ref_instanceof(vm: ClientVm, rid: u32, target: str) -> bool {
         .StringObj { .. } => target == "java/lang/String" || target == "java/lang/CharSequence" || target == "java/lang/Comparable"
         .FileObj { .. } => target == "java/io/File" || target == "java/lang/Comparable"
         .ClassObj { .. } => target == "java/lang/Class"
-        .ArrayListObj { .. } => target == "java/util/ArrayList" || target == "java/util/List" || target == "java/util/Collection" || target == "java/lang/Iterable"
-        .HashMapObj { .. } => target == "java/util/HashMap" || target == "java/util/LinkedHashMap" || target == "java/util/Map" || target == "java/util/concurrent/ConcurrentMap" || target == "java/util/concurrent/ConcurrentHashMap"
-        .HashSetObj { .. } => target == "java/util/HashSet" || target == "java/util/LinkedHashSet" || target == "java/util/Set" || target == "java/util/Collection" || target == "java/lang/Iterable"
-        .MapEntryObj { .. } => target == "java/util/Map$$Entry"
         .BoxedInt { .. } => target == "java/lang/Integer" || target == "java/lang/Number" || target == "java/lang/Comparable"
         .BoxedLong { .. } => target == "java/lang/Long" || target == "java/lang/Number" || target == "java/lang/Comparable"
         .BoxedFloat { .. } => target == "java/lang/Float" || target == "java/lang/Number" || target == "java/lang/Comparable"
@@ -803,15 +888,6 @@ fn ClientVm.alloc_new_object(mut vm: ClientVm, class_name: str) -> u32 needs { G
     }
     if class_name == "java/io/File" {
         return vm.heap.alloc_file(".")
-    }
-    if class_name == "java/util/ArrayList" || class_name == "java/util/LinkedList" {
-        return vm.heap.alloc_array_list()
-    }
-    if class_name == "java/util/HashMap" || class_name == "java/util/LinkedHashMap" || class_name == "java/util/TreeMap" || class_name == "java/util/IdentityHashMap" || class_name == "java/util/concurrent/ConcurrentHashMap" {
-        return vm.heap.alloc_hash_map()
-    }
-    if class_name == "java/util/HashSet" || class_name == "java/util/LinkedHashSet" || class_name == "java/util/TreeSet" {
-        return vm.heap.alloc_hash_set()
     }
     if class_name == "java/util/concurrent/atomic/AtomicReferenceArray" {
         return vm.heap.alloc_ref_array("java/lang/Object", 0u64)
@@ -904,13 +980,200 @@ priv fn bc_i32(bc: [u8], pos: u64) -> i32 {
 /// @derived JVMS §6.5 wrapping 64-bit integer negation
 @overflow(wrap) priv fn i64_neg(a: i64) -> i64 { 0i64 - a }
 
+/// @derived java/lang/runtime/SwitchBootstraps static case label
+enum SwitchLabel {
+    Type(str)
+    Text(str)
+    Number(i32)
+}
+
+/// @derived java/lang/runtime/SwitchBootstraps `typeSwitch`/`enumSwitch`: -1 for null, else the first
+/// label at or after `start` that matches, else the label count (`default`)
+priv fn ClientVm.exec_switch(mut vm: ClientVm, target: JvmVal, start: u64, labels: [SwitchLabel], enum_class: str) -> i32 needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let rid = match target { .Ref { id } => id, _ => 0u32 }
+    if rid == 0u32 {
+        return -1i32
+    }
+    for i in start..labels.len() {
+        let hit = match labels[i] {
+            .Type(name) => vm.ref_instanceof(rid, name)
+            .Number(n) => match vm.heap.kinds.view_of()[rid.to_u64() - 1u64] {
+                .BoxedInt { value } => value == n
+                .BoxedShort { value } => value.to_i32() == n
+                .BoxedByte { value } => value.to_i32() == n
+                .BoxedChar { value } => value.to_i32() == n
+                _ => false
+            }
+            .Text(text) => if enum_class.is_empty() {
+                vm.heap.kinds.view_of()[rid.to_u64() - 1u64] is .StringObj { .. } && heap_val_to_str(vm.heap, target) == text
+            } else {
+                let n = vm.invoke_member(false, false, "java/lang/Enum", "name", "()Ljava/lang/String;", [target], "")?
+                heap_val_to_str(vm.heap, n ?? jval_null()) == text
+            }
+        }
+        if hit {
+            return i.to_i32()
+        }
+    }
+    labels.len().to_i32()
+}
+
+/// @derived java/lang/runtime/ObjectMethods `equals`/`hashCode`/`toString` over the record's components
+@overflow(wrap)
+priv fn ClientVm.exec_record_method(
+    mut vm: ClientVm,
+    method: str,
+    record_class: str,
+    names: str,
+    fields: [(str, str)],
+    args: [JvmVal],
+) -> JvmVal needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let this_val = args[0u64]
+    if method == "equals" {
+        let other = if args.len() >= 2u64 { args[1u64] } else { jval_null() }
+        let other_id = match other { .Ref { id } => id, _ => 0u32 }
+        if other_id == 0u32 || !vm.ref_instanceof(other_id, record_class) {
+            return jval_int(0i32)
+        }
+        for i in 0u64..fields.len() {
+            let (name, desc) = fields[i].clone()
+            let a = vm.record_component(this_val, name)?
+            let b = vm.record_component(other, name)?
+            let same = if desc.starts_with("L") || desc.starts_with("[") {
+                vm.jval_equals_virtual(a, b, "")?
+            } else {
+                match (a, b) {
+                    (.Int { v: x }, .Int { v: y }) => x == y
+                    (.Long { v: x }, .Long { v: y }) => x == y
+                    (.Float { bits: x }, .Float { bits: y }) => x == y
+                    (.Double { bits: x }, .Double { bits: y }) => x == y
+                    _ => false
+                }
+            }
+            if !same {
+                return jval_int(0i32)
+            }
+        }
+        return jval_int(1i32)
+    }
+    if method == "hashCode" {
+        let acc: i32 = 0i32
+        for i in 0u64..fields.len() {
+            let (name, desc) = fields[i].clone()
+            let v = vm.record_component(this_val, name)?
+            let h = if desc == "Z" {
+                if v is .Int { v: x } && x != 0i32 { 1231i32 } else { 1237i32 }
+            } else {
+                vm.jval_hashcode_virtual(v, "")?
+            }
+            acc = acc * 31i32 + h
+        }
+        return jval_int(acc)
+    }
+    if method == "toString" {
+        let simple = record_class.replace("$$", "/").split("/")
+        let out = "${simple.view_of()[simple.len() - 1u64]}["
+        let labels = names.split(";")
+        for i in 0u64..fields.len() {
+            let (name, desc) = fields[i].clone()
+            let v = vm.record_component(this_val, name)?
+            let text = vm.java_string_value(v, desc, "")?
+            if i > 0u64 {
+                out.push(", ")
+            }
+            out.push("${labels.view_of()[i]}=$text")
+        }
+        out.push("]")
+        return .Ref { id: vm.heap.alloc_string(move out) }
+    }
+    fail .UnsupportedInvokeDynamic { owner: "java/lang/runtime/ObjectMethods", name: method.clone() }
+}
+
+/// @derived JVMS §6.5.getfield of a record component by name
+priv fn ClientVm.record_component(vm: ClientVm, record: JvmVal, name: str) -> JvmVal fails { VmError } {
+    if record is .Ref { id } && id > 0u32 {
+        if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { idx } {
+            let class_id = vm.heap.instances.view_of()[idx.to_u64()].class_id
+            if vm.classes.view_of()[class_id.to_u64()].instance_field_map.lookup(name) is .Some(slot) {
+                return vm.heap.instances.view_of()[idx.to_u64()].fields.view_of()[slot.to_u64()]
+            }
+        }
+    }
+    fail .FieldNotFound { class_name: "record", name: name.clone() }
+}
+
+/// @derived java/lang/String.join over `CharSequence...` or `Iterable`
+priv fn ClientVm.java_string_join(mut vm: ClientVm, delimiter: JvmVal, parts: JvmVal, desc: str, caller: str) -> str needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    let items: Vec<JvmVal> = []
+    let pid = match parts { .Ref { id } => id, _ => 0u32 }
+    if pid == 0u32 {
+        let ex_id = vm.heap.alloc_exception("java/lang/NullPointerException", "")
+        fail .UncaughtException { ref_id: ex_id, class_name: "java/lang/NullPointerException", message: "", pc: 0u64 }
+    }
+    if desc.contains("[Ljava/lang/CharSequence;") {
+        if vm.heap.kinds.view_of()[pid.to_u64() - 1u64] is .RefArray { idx } {
+            for r in vm.heap.ref_arrays.view_of()[idx.to_u64()].items.view_of() {
+                items.push(.Ref { id: r })
+            }
+        }
+    } else {
+        let it = vm.invoke_member(false, false, "java/lang/Iterable", "iterator", "()Ljava/util/Iterator;", [parts], caller)? ?? jval_null()
+        while true {
+            let more = vm.invoke_member(false, false, "java/util/Iterator", "hasNext", "()Z", [it], caller)?
+            if !(more is .Some(.Int { v }) && v != 0i32) {
+                break
+            }
+            items.push(vm.invoke_member(false, false, "java/util/Iterator", "next", "()Ljava/lang/Object;", [it], caller)? ?? jval_null())
+        }
+    }
+    let sep = vm.java_string_value(delimiter, "Ljava/lang/Object;", caller)?
+    let out: str = ""
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        let text = vm.java_string_value(items.view_of()[i], "Ljava/lang/Object;", caller)?
+        out.push(text)
+    }
+    out
+}
+
+/// @derived java/lang/String.valueOf for a value of static type `desc`
+priv fn ClientVm.java_string_value(mut vm: ClientVm, v: JvmVal, desc: str, caller: str) -> str needs { GlWglHost, std.sys.Fs } fails { VmError } {
+    if desc == "Z" {
+        return if v is .Int { v: x } && x != 0i32 { "true" } else { "false" }
+    }
+    if v is .Ref { id } && id > 0u32 {
+        if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { .. } {
+            let s = vm.invoke_member(false, false, "java/lang/Object", "toString", "()Ljava/lang/String;", [v], caller)?
+            return heap_val_to_str(vm.heap, s ?? jval_null())
+        }
+    }
+    if desc == "C" && v is .Int { v: x } {
+        let text = std.bytes.Bytes.new()
+        let cp = x.to_u32()
+        if cp < 128u32 {
+            text.push_byte(cp.to_u8())
+        } else if cp < 2048u32 {
+            text.push_byte((192u32 | (cp >> 6u32)).to_u8())
+            text.push_byte((128u32 | (cp & 63u32)).to_u8())
+        } else {
+            text.push_byte((224u32 | (cp >> 12u32)).to_u8())
+            text.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+            text.push_byte((128u32 | (cp & 63u32)).to_u8())
+        }
+        return text.to_str() catch { std.Malformed { .. } => "?" }
+    }
+    heap_val_to_str(vm.heap, v)
+}
+
 /// @derived JVMS §6.5.invokedynamic bootstrap dispatch (StringConcatFactory + LambdaMetafactory + ObjectMethods)
 priv fn ClientVm.exec_invokedynamic(
     mut vm: ClientVm,
     cid: u32,
     cp_idx: u16,
     mut stack: Vec<JvmVal>,
-) fails { VmError } {
+) needs { GlWglHost, std.sys.Fs } fails { VmError } {
     vm.indy_calls += 1u64
     let cp = vm.classes.view_of()[cid.to_u64()].cf.cp.view_of()
     let (bsm_idx, nat_idx) = match cp[cp_idx.to_u64()] {
@@ -940,23 +1203,37 @@ priv fn ClientVm.exec_invokedynamic(
     let bsm_name = mh.2
 
     if bsm_owner == "java/lang/invoke/StringConcatFactory" {
+        let recipe = if bsm_name == "makeConcatWithConstants" && !bsm.arguments.is_empty() {
+            cp_string_val(cp, bsm.arguments.view_of()[0u64]) catch { err => fail .ClassFormat { name: "", err } }
+        } else {
+            ""
+        }
+        let constants: Vec<str> = []
+        if !recipe.is_empty() {
+            for i in 1u64..bsm.arguments.len() {
+                constants.push(cp_string_val(cp, bsm.arguments.view_of()[i]) catch { err => fail .ClassFormat { name: "", err } })
+            }
+        }
+        // `toString()` runs Java code, so nothing below may still borrow the class being executed.
+        let texts: Vec<str> = []
+        for i in 0u64..call_args.len() {
+            texts.push(vm.java_string_value(call_args.view_of()[i], pdescs.view_of()[i], "")?)
+        }
         let out: str = ""
-        if bsm_name == "makeConcatWithConstants" && !bsm.arguments.is_empty() {
-            let recipe = cp_string_val(cp, bsm.arguments.view_of()[0u64]) catch { err => fail .ClassFormat { name: "", err } }
+        if !recipe.is_empty() {
             let arg_i: u64 = 0u64
-            let const_i: u64 = 1u64
+            let const_i: u64 = 0u64
             let ri: u64 = 0u64
             while ri < recipe.len() {
                 let b = recipe.byte(ri)
                 if b == 1u8 {
-                    if arg_i < call_args.len() {
-                        out.push(heap_val_to_str(vm.heap, call_args.view_of()[arg_i]))
+                    if arg_i < texts.len() {
+                        out.push(texts.view_of()[arg_i])
                         arg_i += 1u64
                     }
                 } else if b == 2u8 {
-                    if const_i < bsm.arguments.len() {
-                        let cstr = cp_string_val(cp, bsm.arguments.view_of()[const_i]) catch { err => fail .ClassFormat { name: "", err } }
-                        out.push(cstr)
+                    if const_i < constants.len() {
+                        out.push(constants.view_of()[const_i])
                         const_i += 1u64
                     }
                 } else {
@@ -967,8 +1244,8 @@ priv fn ClientVm.exec_invokedynamic(
                 ri += 1u64
             }
         } else {
-            for a in call_args.view_of() {
-                out.push(heap_val_to_str(vm.heap, a))
+            for t in texts.view_of() {
+                out.push(t)
             }
         }
         let rid = vm.heap.alloc_string(move out)
@@ -998,22 +1275,44 @@ priv fn ClientVm.exec_invokedynamic(
         return
     }
 
-    if bsm_owner == "java/lang/runtime/ObjectMethods" && bsm_name == "bootstrap" {
-        if call_name == "equals" && call_args.len() >= 2u64 {
-            let eq = heap_val_equals(vm.heap, call_args.view_of()[0u64], call_args.view_of()[1u64])
-            stack.push(jval_int(if eq { 1i32 } else { 0i32 }))
-            return
+    if bsm_owner == "java/lang/runtime/ObjectMethods" && bsm_name == "bootstrap" && bsm.arguments.len() >= 2u64 && !call_args.is_empty() {
+        // Arguments: record class, "a;b" component names, then one REF_getField handle per component.
+        let names = cp_string_val(cp, bsm.arguments.view_of()[1u64]) catch { err => fail .ClassFormat { name: "", err } }
+        let fields: Vec<(str, str)> = []
+        for i in 2u64..bsm.arguments.len() {
+            let getter = cp_method_handle(cp, bsm.arguments.view_of()[i]) catch { err => fail .ClassFormat { name: "", err } }
+            fields.push((move getter.2, move getter.3))
         }
-        if call_name == "hashCode" && call_args.len() >= 1u64 {
-            let hc = match call_args.view_of()[0u64] { .Ref { id } => id.to_i32(), .Int { v } => v, _ => 0i32 }
-            stack.push(jval_int(hc))
-            return
+        let record_class = vm.classes.view_of()[cid.to_u64()].cf.this_name.clone()
+        let result = vm.exec_record_method(call_name, record_class, names, fields.view_of(), call_args.view_of())?
+        stack.push(result)
+        return
+    }
+
+    if bsm_owner == "java/lang/runtime/SwitchBootstraps" && call_args.len() >= 2u64 {
+        let labels: Vec<SwitchLabel> = []
+        for arg in bsm.arguments.view_of() {
+            let label: SwitchLabel = match cp[arg.to_u64()] {
+                .Class { .. } => .Type(cp_class_name(cp, arg) catch { err => fail .ClassFormat { name: "", err } })
+                .StringRef { .. } => .Text(cp_string_val(cp, arg) catch { err => fail .ClassFormat { name: "", err } })
+                .Integer { value } => .Number(value)
+                _ => fail .UnsupportedInvokeDynamic { owner: "java/lang/runtime/SwitchBootstraps", name: "label constant" }
+            }
+            labels.push(move label)
         }
-        if call_name == "toString" && call_args.len() >= 1u64 {
-            let s = heap_val_to_str(vm.heap, call_args.view_of()[0u64])
-            stack.push(.Ref { id: vm.heap.alloc_string(move s) })
-            return
+        let enum_switch = bsm_name == "enumSwitch"
+        // The selector's static type; enum labels are constant names of it.
+        let selector_type = parse_method_param_descs(call_desc)
+        let enum_class = if enum_switch && !selector_type.is_empty() {
+            let d = selector_type.view_of()[0u64]
+            if d.len() >= 3u64 { d[1u64..d.len() - 1u64].clone() } else { "" }
+        } else {
+            ""
         }
+        let start = match call_args.view_of()[1u64] { .Int { v } => if v < 0i32 { 0u64 } else { v.to_u64() }, _ => 0u64 }
+        let index = vm.exec_switch(call_args.view_of()[0u64], start, labels.view_of(), enum_class)?
+        stack.push(jval_int(index))
+        return
     }
 
     fail .UnsupportedInvokeDynamic { owner: move bsm_owner, name: move bsm_name }
@@ -1028,16 +1327,6 @@ priv fn ClientVm.jval_hashcode_virtual(mut vm: ClientVm, a: JvmVal, caller: str)
                 let hc_args: Vec<JvmVal> = [a]
                 let r = vm.invoke_member(false, false, "java/lang/Object", "hashCode", "()I", hc_args.view_of(), caller)?
                 return match r { .Some(.Int { v }) => v, _ => ra.to_i32() }
-            }
-            .ArrayListObj { idx } => {
-                let list_len = vm.heap.array_lists.view_of()[idx.to_u64()].len()
-                let acc: i32 = 1i32
-                for i in 0u64..list_len {
-                    let elem = vm.heap.array_lists.view_of()[idx.to_u64()].view_of()[i]
-                    let eh = vm.jval_hashcode_virtual(elem, caller)?
-                    acc = acc * 31i32 + eh
-                }
-                return acc
             }
             _ => return heap_val_hash(vm.heap, a) ?? ra.to_i32()
         }
@@ -1058,19 +1347,6 @@ priv fn ClientVm.jval_equals_virtual(mut vm: ClientVm, a: JvmVal, b: JvmVal, cal
                 let eq_args: Vec<JvmVal> = [a, b]
                 let r = vm.invoke_member(false, false, "java/lang/Object", "equals", "(Ljava/lang/Object;)Z", eq_args.view_of(), caller)?
                 return match r { .Some(.Int { v }) => v != 0i32, _ => false }
-            }
-            (.ArrayListObj { idx: ia }, .ArrayListObj { idx: ib }) => {
-                let la_len = vm.heap.array_lists.view_of()[ia.to_u64()].len()
-                let lb_len = vm.heap.array_lists.view_of()[ib.to_u64()].len()
-                if la_len != lb_len { return false }
-                for i in 0u64..la_len {
-                    let ea = vm.heap.array_lists.view_of()[ia.to_u64()].view_of()[i]
-                    let eb = vm.heap.array_lists.view_of()[ib.to_u64()].view_of()[i]
-                    if !vm.jval_equals_virtual(ea, eb, caller)? {
-                        return false
-                    }
-                }
-                return true
             }
             _ => {}
         }
@@ -1449,346 +1725,6 @@ fn ClientVm.invoke_member(
         }
         return .Some(jval_int(0i32))
     }
-    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
-        || owner == "java/util/SequencedMap"
-        || owner == "java/util/TreeMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap")
-        && (name == "get" || name == "put" || name == "putIfAbsent" || name == "containsKey" || name == "getOrDefault" || name == "remove" || name == "computeIfAbsent")
-        && args.len() >= 2u64
-    {
-        let key_is_inst = key_needs_virtual_hash(vm.heap, args[1u64])
-        if key_is_inst {
-            if args[0u64] is .Ref { id: mid } && mid > 0u32 {
-                if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
-                    let mi = idx.to_u64()
-                    let kh = vm.jval_hashcode_virtual(args[1u64], caller)?
-                    let found_i: Option<u64> = .None
-                    let bcap = vm.heap.hash_map_buckets.view_of()[mi].bins.len()
-                    if bcap > 0u64 && !vm.heap.hash_map_buckets.view_of()[mi].has_unhashed {
-                        let bi = hm_mix_hash(kh) & vm.heap.hash_map_buckets.view_of()[mi].mask
-                        let blen = vm.heap.hash_map_buckets.view_of()[mi].bins.view_of()[bi].len()
-                        for bpos in 0u64..blen {
-                            let ei = vm.heap.hash_map_buckets.view_of()[mi].bins.view_of()[bi].view_of()[bpos].to_u64()
-                            let ent = vm.heap.hash_maps.view_of()[mi].view_of()[ei]
-                            if ent.has_hash && ent.key_hash != kh {
-                                continue
-                            }
-                            if vm.jval_equals_virtual(ent.key, args[1u64], caller)? {
-                                found_i = .Some(ei)
-                                break
-                            }
-                        }
-                    } else {
-                        let n = vm.heap.hash_maps.view_of()[mi].len()
-                        for ei in 0u64..n {
-                            let ent = vm.heap.hash_maps.view_of()[mi].view_of()[ei]
-                            if ent.has_hash && ent.key_hash != kh {
-                                continue
-                            }
-                            if vm.jval_equals_virtual(ent.key, args[1u64], caller)? {
-                                found_i = .Some(ei)
-                                break
-                            }
-                        }
-                    }
-                    if name == "get" {
-                        return match found_i {
-                            .Some(ei) => .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
-                            .None => .Some(jval_null())
-                        }
-                    }
-                    if name == "getOrDefault" && args.len() >= 3u64 {
-                        return match found_i {
-                            .Some(ei) => .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
-                            .None => .Some(args[2u64])
-                        }
-                    }
-                    if name == "containsKey" {
-                        return .Some(jval_int(if found_i is .Some(_) { 1i32 } else { 0i32 }))
-                    }
-                    if name == "put" && args.len() >= 3u64 {
-                        if found_i is .Some(ei) {
-                            let prev = vm.heap.hash_maps.view_of()[mi].view_of()[ei].val
-                            vm.heap.hash_maps[mi][ei].val = args[2u64]
-                            return .Some(prev)
-                        }
-                        vm.heap.hm_push(mi, HashMapEntry { key: args[1u64], val: args[2u64], key_hash: kh, has_hash: true })
-                        return .Some(jval_null())
-                    }
-                    if name == "putIfAbsent" && args.len() >= 3u64 {
-                        if found_i is .Some(ei) {
-                            return .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
-                        }
-                        vm.heap.hm_push(mi, HashMapEntry { key: args[1u64], val: args[2u64], key_hash: kh, has_hash: true })
-                        return .Some(jval_null())
-                    }
-                    if name == "remove" {
-                        if found_i is .Some(ei) {
-                            let prev = vm.heap.hash_maps.view_of()[mi].view_of()[ei].val
-                            let kept: Vec<HashMapEntry> = []
-                            let cur_n = vm.heap.hash_maps.view_of()[mi].len()
-                            for ki in 0u64..cur_n {
-                                if ki != ei {
-                                    let e = vm.heap.hash_maps.view_of()[mi].view_of()[ki]
-                                    kept.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
-                                }
-                            }
-                            vm.heap.hash_maps[mi] = move kept
-                            let kept_len = vm.heap.hash_maps.view_of()[mi].len()
-                            if kept_len >= 12u64 && !vm.heap.hash_map_buckets.view_of()[mi].has_unhashed {
-                                vm.heap.hm_rehash(mi, kept_len * 2u64)
-                            } else {
-                                vm.heap.hash_map_buckets[mi].bins.clear()
-                                vm.heap.hash_map_buckets[mi].mask = 0u64
-                            }
-                            return .Some(prev)
-                        }
-                        return .Some(jval_null())
-                    }
-                    if name == "computeIfAbsent" && args.len() >= 3u64 {
-                        if found_i is .Some(ei) {
-                            return .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
-                        }
-                        let fn_args: Vec<JvmVal> = [args[2u64], args[1u64]]
-                        let computed_opt = vm.invoke_member(false, false, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", fn_args.view_of(), caller)?
-                        let computed = computed_opt ?? jval_null()
-                        let is_null_res = match computed { .Ref { id: r } => r == 0u32, _ => false }
-                        if !is_null_res {
-                            vm.heap.hm_push(mi, HashMapEntry { key: args[1u64], val: computed, key_hash: kh, has_hash: true })
-                        }
-                        return .Some(computed)
-                    }
-                }
-            }
-        }
-    }
-    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
-        || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap")
-        && name == "computeIfAbsent" && args.len() >= 3u64
-    {
-        if args[0u64] is .Ref { id } && id > 0u32 {
-            if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                let mi = idx.to_u64()
-                if vm.heap.hm_find(mi, args[1u64]) is .Some(ei) {
-                    return .Some(vm.heap.hash_maps.view_of()[mi].view_of()[ei].val)
-                }
-                let fn_args: Vec<JvmVal> = [args[2u64], args[1u64]]
-                let computed_opt = vm.invoke_member(false, false, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", fn_args.view_of(), caller)?
-                let computed = computed_opt ?? jval_null()
-                let is_null_res = match computed { .Ref { id: r } => r == 0u32, _ => false }
-                if !is_null_res {
-                    vm.heap.hm_push(mi, HashMapEntry { key: args[1u64], val: computed, key_hash: 0i32, has_hash: false })
-                }
-                return .Some(computed)
-            }
-        }
-    }
-    if (owner == "java/util/Map" || owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap"
-        || owner == "java/util/concurrent/ConcurrentHashMap")
-        && name == "forEach" && args.len() >= 2u64
-    {
-        if args[0u64] is .Ref { id } && id > 0u32 {
-            if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .HashMapObj { idx } {
-                let snap: Vec<HashMapEntry> = []
-                for e in vm.heap.hash_maps.view_of()[idx.to_u64()].view_of() {
-                    snap.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
-                }
-                for e in snap.view_of() {
-                    let c_args: Vec<JvmVal> = [args[1u64], e.key, e.val]
-                    let _r = vm.invoke_member(false, false, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", c_args.view_of(), caller)?
-                }
-                return .None
-            }
-        }
-    }
-    if (owner == "java/util/List" || owner == "java/util/Set") && name == "copyOf" && args.len() >= 1u64 {
-        let src_is_inst = match args[0u64] {
-            .Ref { id: sid } if sid > 0u32 => vm.heap.kinds.view_of()[sid.to_u64() - 1u64] is .Instance { .. }
-            _ => false
-        }
-        if src_is_inst {
-            vm.boundary.trace.record_handled("$owner.$name$desc")
-            let dst_id = if owner == "java/util/List" { vm.heap.alloc_array_list() } else { vm.heap.alloc_hash_set() }
-            let dk = vm.heap.kinds.view_of()[dst_id.to_u64() - 1u64]
-            let it_opt = vm.invoke_member(false, false, "java/util/Collection", "iterator", "()Ljava/util/Iterator;", [args[0u64]], caller)?
-            let it = it_opt ?? jval_null()
-            while true {
-                let hn = vm.invoke_member(false, false, "java/util/Iterator", "hasNext", "()Z", [it], caller)?
-                let more = match hn { .Some(.Int { v }) => v != 0i32, _ => false }
-                if !more { break }
-                let nv = vm.invoke_member(false, false, "java/util/Iterator", "next", "()Ljava/lang/Object;", [it], caller)?
-                let elem = nv ?? jval_null()
-                match dk {
-                    .ArrayListObj { idx } => vm.heap.array_lists[idx.to_u64()].push(elem)
-                    .HashSetObj { idx } => vm.heap.hash_sets[idx.to_u64()].push(elem)
-                    _ => {}
-                }
-            }
-            return .Some(.Ref { id: dst_id })
-        }
-    }
-    if (owner == "java/util/ArrayList" || owner == "java/util/LinkedList" || owner == "java/util/List"
-        || owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/TreeSet"
-        || owner == "java/util/Set" || owner == "java/util/Collection")
-        && (name == "<init>" || name == "addAll") && desc.starts_with("(Ljava/util/Collection;") && args.len() >= 2u64
-    {
-        let src_is_inst = match args[1u64] {
-            .Ref { id: sid } if sid > 0u32 => vm.heap.kinds.view_of()[sid.to_u64() - 1u64] is .Instance { .. }
-            _ => false
-        }
-        if src_is_inst && args[0u64] is .Ref { id: dst_id } && dst_id > 0u32 {
-            let dk = vm.heap.kinds.view_of()[dst_id.to_u64() - 1u64]
-            if dk is .ArrayListObj { .. } || dk is .HashSetObj { .. } {
-                let it_args: Vec<JvmVal> = [args[1u64]]
-                let it_opt = vm.invoke_member(false, false, "java/util/Collection", "iterator", "()Ljava/util/Iterator;", it_args.view_of(), caller)?
-                let it = it_opt ?? jval_null()
-                let changed = false
-                let has_args: Vec<JvmVal> = [it]
-                while true {
-                    let hn = vm.invoke_member(false, false, "java/util/Iterator", "hasNext", "()Z", has_args.view_of(), caller)?
-                    let more = match hn { .Some(.Int { v }) => v != 0i32, _ => false }
-                    if !more { break }
-                    let nv = vm.invoke_member(false, false, "java/util/Iterator", "next", "()Ljava/lang/Object;", has_args.view_of(), caller)?
-                    let elem = nv ?? jval_null()
-                    match dk {
-                        .ArrayListObj { idx } => {
-                            vm.heap.array_lists[idx.to_u64()].push(elem)
-                            changed = true
-                        }
-                        .HashSetObj { idx } => {
-                            vm.heap.hash_sets[idx.to_u64()].push(elem)
-                            changed = true
-                        }
-                        _ => {}
-                    }
-                }
-                if name == "<init>" { return .None }
-                return .Some(jval_int(if changed { 1i32 } else { 0i32 }))
-            }
-        }
-    }
-    if (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/TreeMap"
-        || owner == "java/util/IdentityHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/Map")
-        && (name == "<init>" || name == "putAll") && desc == "(Ljava/util/Map;)V" && args.len() >= 2u64
-    {
-        if args[0u64] is .Ref { id: dst_id } && dst_id > 0u32 && args[1u64] is .Ref { id: src_id } && src_id > 0u32 {
-            if vm.heap.kinds.view_of()[dst_id.to_u64() - 1u64] is .HashMapObj { idx: di } {
-                if vm.heap.kinds.view_of()[src_id.to_u64() - 1u64] is .HashMapObj { idx: si } {
-                    let snap: Vec<HashMapEntry> = []
-                    for e in vm.heap.hash_maps.view_of()[si.to_u64()].view_of() {
-                        snap.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
-                    }
-                    for e in snap.view_of() {
-                        vm.heap.hm_push(di.to_u64(), HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
-                    }
-                    return .None
-                }
-                if vm.heap.kinds.view_of()[src_id.to_u64() - 1u64] is .Instance { .. } {
-                    let es_args: Vec<JvmVal> = [args[1u64]]
-                    let es_opt = vm.invoke_member(false, false, "java/util/Map", "entrySet", "()Ljava/util/Set;", es_args.view_of(), caller)?
-                    let es = es_opt ?? jval_null()
-                    let it_args: Vec<JvmVal> = [es]
-                    let it_opt = vm.invoke_member(false, false, "java/util/Set", "iterator", "()Ljava/util/Iterator;", it_args.view_of(), caller)?
-                    let it = it_opt ?? jval_null()
-                    let has_args: Vec<JvmVal> = [it]
-                    while true {
-                        let hn = vm.invoke_member(false, false, "java/util/Iterator", "hasNext", "()Z", has_args.view_of(), caller)?
-                        let more = match hn { .Some(.Int { v }) => v != 0i32, _ => false }
-                        if !more { break }
-                        let ev = vm.invoke_member(false, false, "java/util/Iterator", "next", "()Ljava/lang/Object;", has_args.view_of(), caller)?
-                        let entry = ev ?? jval_null()
-                        let e_args: Vec<JvmVal> = [entry]
-                        let kv = vm.invoke_member(false, false, "java/util/Map$$Entry", "getKey", "()Ljava/lang/Object;", e_args.view_of(), caller)? ?? jval_null()
-                        let vv = vm.invoke_member(false, false, "java/util/Map$$Entry", "getValue", "()Ljava/lang/Object;", e_args.view_of(), caller)? ?? jval_null()
-                        let kh = vm.jval_hashcode_virtual(kv, caller)?
-                        let has_h = match kv {
-                            .Ref { id: kid } if kid > 0u32 => vm.heap.kinds.view_of()[kid.to_u64() - 1u64] is .Instance { .. }
-                            _ => false
-                        }
-                        vm.heap.hm_push(di.to_u64(), HashMapEntry { key: kv, val: vv, key_hash: kh, has_hash: has_h })
-                    }
-                    return .None
-                }
-            }
-        }
-    }
-    if (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/util/Collection" || owner == "java/util/Set" || owner == "java/lang/Iterable")
-        && name == "spliterator" && args.len() >= 1u64
-    {
-        if args[0u64] is .Ref { id } && id > 0u32 {
-            let k = vm.heap.kinds.view_of()[id.to_u64() - 1u64]
-            if k is .ArrayListObj { .. } || k is .HashSetObj { .. } {
-                let items = extract_collection_items(vm.heap, id)
-                let aid = vm.heap.alloc_ref_array("java/lang/Object", items.len())
-                if vm.heap.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx: ri } {
-                    for i in 0u64..items.len() {
-                        let r = match items.view_of()[i] { .Ref { id: er } => er, _ => 0u32 }
-                        vm.heap.ref_arrays[ri.to_u64()].items[i] = r
-                    }
-                }
-                let s_args: Vec<JvmVal> = [.Ref { id: aid }, jval_int(0x4050i32)]
-                return vm.invoke_member(true, false, "java/util/Spliterators", "spliterator", "([Ljava/lang/Object;I)Ljava/util/Spliterator;", s_args.view_of(), caller)?
-            }
-        }
-    }
-    if (owner == "java/util/ArrayList" || owner == "java/util/LinkedList" || owner == "java/util/List")
-        && name == "get" && desc == "(I)Ljava/lang/Object;" && args.len() >= 2u64
-    {
-        if args[0u64] is .Ref { id } && id > 0u32 {
-            if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                let raw_i = match args[1u64] { .Int { v } => v, _ => 0i32 }
-                let len = vm.heap.array_lists.view_of()[idx.to_u64()].len()
-                if raw_i < 0i32 || raw_i.to_u64() >= len {
-                    let msg = "Index $raw_i out of bounds for length $len"
-                    vm.note_exception("THROW java/lang/IndexOutOfBoundsException($msg) at $owner.get")
-                    let ex_id = vm.heap.alloc_exception("java/lang/IndexOutOfBoundsException", msg.clone())
-                    fail .UncaughtException { ref_id: ex_id, class_name: "java/lang/IndexOutOfBoundsException", message: move msg, pc: 0u64 }
-                }
-                return .Some(vm.heap.array_lists.view_of()[idx.to_u64()].view_of()[raw_i.to_u64()])
-            }
-        }
-    }
-    if (owner == "java/util/ArrayList" || owner == "java/util/List") && name == "sort" && args.len() >= 2u64 {
-        if args[0u64] is .Ref { id } && id > 0u32 {
-            if vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .ArrayListObj { idx } {
-                let items = extract_collection_items(vm.heap, id)
-                let aid = vm.heap.alloc_ref_array("java/lang/Object", items.len())
-                if vm.heap.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx: ri } {
-                    for i in 0u64..items.len() {
-                        let r = match items.view_of()[i] { .Ref { id: er } => er, _ => 0u32 }
-                        vm.heap.ref_arrays[ri.to_u64()].items[i] = r
-                    }
-                }
-                let s_args: Vec<JvmVal> = [.Ref { id: aid }, args[1u64]]
-                let _r = vm.invoke_member(true, false, "java/util/Arrays", "sort", "([Ljava/lang/Object;Ljava/util/Comparator;)V", s_args.view_of(), caller)?
-                if vm.heap.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx: ri } {
-                    let sorted_refs: Vec<u32> = []
-                    for er in vm.heap.ref_arrays.view_of()[ri.to_u64()].items.view_of() {
-                        sorted_refs.push(er)
-                    }
-                    vm.heap.array_lists[idx.to_u64()].clear()
-                    for er in sorted_refs.view_of() {
-                        vm.heap.array_lists[idx.to_u64()].push(.Ref { id: er })
-                    }
-                }
-                return .None
-            }
-        }
-    }
-    if (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/util/Collection" || owner == "java/util/Set" || owner == "java/lang/Iterable")
-        && name == "forEach" && args.len() >= 2u64
-    {
-        if args[0u64] is .Ref { id } && id > 0u32 {
-            let k = vm.heap.kinds.view_of()[id.to_u64() - 1u64]
-            if k is .ArrayListObj { .. } || k is .HashSetObj { .. } {
-                let items = extract_collection_items(vm.heap, id)
-                for it in items.view_of() {
-                    let c_args: Vec<JvmVal> = [args[1u64], it]
-                    let _r = vm.invoke_member(false, false, "java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V", c_args.view_of(), caller)?
-                }
-                return .None
-            }
-        }
-    }
     // java/util/Optional & OptionalInt execute real OpenJDK bytecode from java.base.jmod.
 
     if owner == "java/lang/String" && (name == "replaceAll" || name == "replaceFirst" || name == "matches") && args.len() >= 2u64 {
@@ -1884,6 +1820,12 @@ fn ClientVm.invoke_member(
                     return .Some(jval_long(slot.to_i64() + 1i64))
                 }
             }
+        }
+    }
+
+    if owner == "sun/misc/Unsafe" || owner == "jdk/internal/misc/Unsafe" {
+        if vm.try_dispatch_static_unsafe(owner, name, desc, args)? is .Some(res) {
+            return res
         }
     }
 
@@ -2063,6 +2005,44 @@ fn ClientVm.invoke_member(
         return vm.invoke_service_loader(loader_id, name, desc, caller)?
     }
 
+    if owner == "java/lang/String" && (name == "format" || name == "formatted") && args.len() >= 2u64 {
+        vm.boundary.trace.record_handled("$owner.$name$desc")
+        // `format(Locale, String, Object[])` passes the locale through to the formatter.
+        let has_locale = desc.starts_with("(Ljava/util/Locale;")
+        let formatter = vm.new_jdk_object("java/util/Formatter", caller)?
+        let first: u64 = if has_locale { 1u64 } else { 0u64 }
+        let _r = if has_locale {
+            vm.invoke_member(false, false, "java/util/Formatter", "format", "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Formatter;", [.Ref { id: formatter }, args[0u64], args[first], args[first + 1u64]], caller)?
+        } else {
+            vm.invoke_member(false, false, "java/util/Formatter", "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Formatter;", [.Ref { id: formatter }, args[0u64], args[1u64]], caller)?
+        }
+        return vm.invoke_member(false, false, "java/util/Formatter", "toString", "()Ljava/lang/String;", [.Ref { id: formatter }], caller)?
+    }
+    if owner == "java/lang/String" && name == "join" && args.len() >= 2u64 {
+        vm.boundary.trace.record_handled("$owner.$name$desc")
+        let joined = vm.java_string_join(args[0u64], args[1u64], desc, caller)?
+        return .Some(.Ref { id: vm.heap.alloc_string(move joined) })
+    }
+    // Host string conversions cannot run Java code: hand them the object's own `toString()`.
+    if (owner == "java/lang/String" && name == "valueOf" && desc == "(Ljava/lang/Object;)Ljava/lang/String;")
+        || ((owner == "java/lang/StringBuilder" || owner == "java/lang/StringBuffer") && (name == "append" || name == "insert") && desc.contains("Ljava/lang/Object;)"))
+    {
+        let last = args.len() - 1u64
+        if args[last] is .Ref { id } && id > 0u32 && vm.heap.kinds.view_of()[id.to_u64() - 1u64] is .Instance { .. } {
+            let text = vm.java_string_value(args[last], "Ljava/lang/Object;", caller)?
+            let converted: Vec<JvmVal> = []
+            for i in 0u64..last {
+                converted.push(args[i])
+            }
+            converted.push(.Ref { id: vm.heap.alloc_string(move text) })
+            return vm.invoke_member(is_static, is_special, owner, name, desc, converted.view_of(), caller)?
+        }
+    }
+
+    if vm.try_dispatch_host_collections(owner, name, desc, caller)? is .Some(res) {
+        return res
+    }
+
     if vm.try_dispatch_fs(is_static, owner, name, desc, args, caller)? is .Some(res) {
         return res
     }
@@ -2224,6 +2204,11 @@ fn ClientVm.invoke_member(
         .None => {
             if name == "<init>" && owner == "java/lang/Object" {
                 return .None
+            }
+            if name == "getClass" && desc == "()Ljava/lang/Class;" && !args.is_empty() {
+                if try_dispatch_jdk_boundary(mut vm.heap, mut vm.boundary, vm.cp, mut vm.scratch, "java/lang/Object", name, desc, args) is .Some(res) {
+                    return res
+                }
             }
             if name == "equals" && desc == "(Ljava/lang/Object;)Z" && args.len() >= 2u64 {
                 let eq = heap_val_equals(vm.heap, args[0u64], args[1u64])
@@ -3682,7 +3667,6 @@ priv fn ClientVm.exec_frame(
                     .ByteBufferObj { idx } if f_name == "address" => { vm.eval_stack[sp] = jval_long(vm.heap.byte_buffers.view_of()[idx.to_u64()].native_addr.to_i64()) }
                     .ByteBufferObj { idx } if f_name == "bigEndian" => { vm.eval_stack[sp] = jval_int(if vm.heap.byte_buffers.view_of()[idx.to_u64()].little_endian { 0i32 } else { 1i32 }) }
                     .ByteBufferObj { .. } if f_name == "nativeByteOrder" => { vm.eval_stack[sp] = jval_int(0i32) }
-                    .HashMapObj { .. } if f_owner == "java/util/Properties" && f_name == "map" => { vm.eval_stack[sp] = .Ref { id: obj } }
                     .ReflectCtorObj { .. } if f_name == "modifiers" => { vm.eval_stack[sp] = jval_int(1i32) }
                     .ReflectMethodObj { idx } if f_name == "modifiers" => { vm.eval_stack[sp] = jval_int(vm.heap.reflect_methods.view_of()[idx.to_u64()].modifiers) }
                     _ => {
@@ -3951,40 +3935,6 @@ priv fn ClientVm.exec_frame(
                         sp += 1u64
                         ip += 1u64
                         continue
-                    } else if fast_op == 15u8 {
-                        match vm.eval_stack.view_of()[call_base] {
-                            .Ref { id: it_id } if it_id > 0u32 => match vm.heap.kinds.view_of()[it_id.to_u64() - 1u64] {
-                                .IteratorObj { idx } => {
-                                    let it = vm.heap.iterators.view_of()[idx.to_u64()]
-                                    sp = call_base
-                                    vm.eval_stack[sp] = jval_int(if it.pos < it.items.len() { 1i32 } else { 0i32 })
-                                    sp += 1u64
-                                    ip += 1u64
-                                    continue
-                                }
-                                _ => {}
-                            }
-                            _ => {}
-                        }
-                    } else if fast_op == 16u8 {
-                        match vm.eval_stack.view_of()[call_base] {
-                            .Ref { id: it_id } if it_id > 0u32 => match vm.heap.kinds.view_of()[it_id.to_u64() - 1u64] {
-                                .IteratorObj { idx } => {
-                                    let iu = idx.to_u64()
-                                    let pos = vm.heap.iterators.view_of()[iu].pos
-                                    let val = vm.heap.iterators.view_of()[iu].items.view_of()[pos]
-                                    vm.heap.iterators[iu].pos = pos + 1u64
-                                    vm.heap.iterators[iu].last_ret = pos.to_i32()
-                                    sp = call_base
-                                    vm.eval_stack[sp] = val
-                                    sp += 1u64
-                                    ip += 1u64
-                                    continue
-                                }
-                                _ => {}
-                            }
-                            _ => {}
-                        }
                     } else if fast_op == 17u8 {
                         match vm.eval_stack.view_of()[call_base] {
                             .Ref { id: rid } if rid > 0u32 => {
@@ -4048,67 +3998,6 @@ priv fn ClientVm.exec_frame(
                             ip += 1u64
                             continue
                         }
-                    } else if fast_op == 21u8 {
-                        let recv = vm.eval_stack.view_of()[call_base]
-                        let key = vm.eval_stack.view_of()[call_base + 1u64]
-                        let val = vm.eval_stack.view_of()[call_base + 2u64]
-                        let key_is_inst = key_needs_virtual_hash(vm.heap, key)
-                        if !key_is_inst && recv is .Ref { id: mid } && mid > 0u32 {
-                            if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
-                                let map_idx = idx.to_u64()
-                                let prev: JvmVal = if vm.heap.hm_find(map_idx, key) is .Some(ei) {
-                                    let p = vm.heap.hash_maps.view_of()[map_idx].view_of()[ei].val
-                                    vm.heap.hash_maps[map_idx][ei].val = val
-                                    p
-                                } else {
-                                    vm.heap.hm_push(map_idx, HashMapEntry { key, val, key_hash: 0i32, has_hash: false })
-                                    jval_null()
-                                }
-                                sp = call_base
-                                vm.eval_stack[sp] = prev
-                                sp += 1u64
-                                ip += 1u64
-                                continue
-                            }
-                        }
-                    } else if fast_op == 22u8 {
-                        let recv = vm.eval_stack.view_of()[call_base]
-                        let key = vm.eval_stack.view_of()[call_base + 1u64]
-                        let key_is_inst = key_needs_virtual_hash(vm.heap, key)
-                        if !key_is_inst && recv is .Ref { id: mid } && mid > 0u32 {
-                            if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
-                                let map_idx = idx.to_u64()
-                                let res: JvmVal = match vm.heap.hm_find(map_idx, key) {
-                                    .Some(ei) => vm.heap.hash_maps.view_of()[map_idx].view_of()[ei].val
-                                    .None => jval_null()
-                                }
-                                sp = call_base
-                                vm.eval_stack[sp] = res
-                                sp += 1u64
-                                ip += 1u64
-                                continue
-                            }
-                        }
-                    } else if fast_op == 23u8 {
-                        if vm.eval_stack.view_of()[call_base] is .Ref { id: eid } && eid > 0u32 {
-                            if vm.heap.kinds.view_of()[eid.to_u64() - 1u64] is .MapEntryObj { key: k, .. } {
-                                sp = call_base
-                                vm.eval_stack[sp] = k
-                                sp += 1u64
-                                ip += 1u64
-                                continue
-                            }
-                        }
-                    } else if fast_op == 24u8 {
-                        if vm.eval_stack.view_of()[call_base] is .Ref { id: eid } && eid > 0u32 {
-                            if vm.heap.kinds.view_of()[eid.to_u64() - 1u64] is .MapEntryObj { val: v, .. } {
-                                sp = call_base
-                                vm.eval_stack[sp] = v
-                                sp += 1u64
-                                ip += 1u64
-                                continue
-                            }
-                        }
                     } else if fast_op == 25u8 {
                         if vm.eval_stack.view_of()[call_base] is .Ref { id: sbid } && sbid > 0u32 {
                             if vm.heap.kinds.view_of()[sbid.to_u64() - 1u64] is .StringBuilderObj { .. } {
@@ -4145,17 +4034,6 @@ priv fn ClientVm.exec_frame(
                         sp += 1u64
                         ip += 1u64
                         continue
-                    } else if fast_op == 28u8 {
-                        if vm.eval_stack.view_of()[call_base] is .Ref { id: mid } && mid > 0u32 {
-                            if vm.heap.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
-                                let sz = vm.heap.hash_maps.view_of()[idx.to_u64()].len().to_i32()
-                                sp = call_base
-                                vm.eval_stack[sp] = jval_int(sz)
-                                sp += 1u64
-                                ip += 1u64
-                                continue
-                            }
-                        }
                     } else if fast_op == 29u8 {
                         let a0 = vm.eval_stack.view_of()[call_base]
                         if a0 is .Ref { id: r0 } && r0 > 0u32 {

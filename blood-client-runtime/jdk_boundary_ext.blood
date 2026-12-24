@@ -74,33 +74,6 @@ pub fn try_dispatch_string_ext(
         }
         return .Some(.Some(.Ref { id: h.alloc_string("") }))
     }
-    if name == "join" && args.len() >= 2u64 {
-        let delim = heap_val_to_str(h, args[0u64])
-        let parts: Vec<str> = []
-        if args[1u64] is .Ref { id } && id > 0u32 {
-            match h.kinds.view_of()[id.to_u64() - 1u64] {
-                .RefArray { idx } => {
-                    for r in h.ref_arrays.view_of()[idx.to_u64()].items.view_of() {
-                        parts.push(heap_val_to_str(h, .Ref { id: r }))
-                    }
-                }
-                .ArrayListObj { idx } => {
-                    for it in h.array_lists.view_of()[idx.to_u64()].view_of() {
-                        parts.push(heap_val_to_str(h, it))
-                    }
-                }
-                .HashSetObj { idx } => {
-                    for it in h.hash_sets.view_of()[idx.to_u64()].view_of() {
-                        parts.push(heap_val_to_str(h, it))
-                    }
-                }
-                _ => {}
-            }
-        }
-        let joined = std.text.join(parts, delim)
-        nb.trace.record_handled(key)
-        return .Some(.Some(.Ref { id: h.alloc_string(move joined) }))
-    }
     if name == "replaceAll" && args.len() >= 3u64 {
         let s = heap_val_to_str(h, args[0u64])
         let regex = heap_val_to_str(h, args[1u64])
@@ -336,65 +309,6 @@ pub fn try_dispatch_math_ext(
     .None
 }
 
-/// @derived java/util/Map static factories (`Map.of`, `Map.entry`, `Map.ofEntries`, `Map.copyOf`)
-pub fn try_dispatch_map_factories(
-    mut h: JvmHeap,
-    name: str,
-    args: [JvmVal],
-) -> Option<Option<JvmVal>> {
-    if name == "entry" && args.len() >= 2u64 {
-        h.kinds.push(.MapEntryObj { key: args[0u64], val: args[1u64] })
-        return .Some(.Some(.Ref { id: h.kinds.len().to_u32() }))
-    }
-    if name == "of" {
-        let mid = h.alloc_hash_map()
-        if h.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx } {
-            let i: u64 = 0u64
-            while i + 1u64 < args.len() {
-                h.hm_push(idx.to_u64(), HashMapEntry { key: args[i], val: args[i + 1u64], key_hash: 0i32, has_hash: false })
-                i += 2u64
-            }
-        }
-        return .Some(.Some(.Ref { id: mid }))
-    }
-    if name == "ofEntries" && args.len() >= 1u64 {
-        let mid = h.alloc_hash_map()
-        if args[0u64] is .Ref { id: aid } && aid > 0u32 {
-            if h.kinds.view_of()[aid.to_u64() - 1u64] is .RefArray { idx: ri } {
-                if h.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx: mi } {
-                    let erefs: Vec<u32> = []
-                    for r in h.ref_arrays.view_of()[ri.to_u64()].items.view_of() { erefs.push(r) }
-                    for er in erefs.view_of() {
-                        if er > 0u32 {
-                            if h.kinds.view_of()[er.to_u64() - 1u64] is .MapEntryObj { key: k, val: v } {
-                                h.hm_push(mi.to_u64(), HashMapEntry { key: k, val: v, key_hash: 0i32, has_hash: false })
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return .Some(.Some(.Ref { id: mid }))
-    }
-    if name == "copyOf" && args.len() >= 1u64 {
-        let mid = h.alloc_hash_map()
-        if args[0u64] is .Ref { id: sid } && sid > 0u32 {
-            if h.kinds.view_of()[sid.to_u64() - 1u64] is .HashMapObj { idx: si } {
-                if h.kinds.view_of()[mid.to_u64() - 1u64] is .HashMapObj { idx: mi } {
-                    let snap: Vec<HashMapEntry> = []
-                    for e in h.hash_maps.view_of()[si.to_u64()].view_of() {
-                        snap.push(HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
-                    }
-                    for e in snap.view_of() {
-                        h.hm_push(mi.to_u64(), HashMapEntry { key: e.key, val: e.val, key_hash: e.key_hash, has_hash: e.has_hash })
-                    }
-                }
-            }
-        }
-        return .Some(.Some(.Ref { id: mid }))
-    }
-    .None
-}
 
 /// @derived java/lang/StringBuilder extended mutators (charAt, substring, delete, insert, replace)
 pub fn try_dispatch_stringbuilder_ext(
@@ -823,16 +737,6 @@ pub fn try_dispatch_security_and_nio(
     }
     if owner == "java/nio/file/spi/FileSystemProvider" {
         nb.trace.record_handled(key)
-        if name == "installedProviders" {
-            let lid = h.alloc_array_list()
-            let p_file = h.alloc_opaque(OPAQUE_FS_PROVIDER)
-            let p_jar = h.alloc_opaque(OPAQUE_JAR_FS_PROVIDER)
-            if h.kinds.view_of()[lid.to_u64() - 1u64] is .ArrayListObj { idx } {
-                h.array_lists[idx.to_u64()].push(.Ref { id: p_file })
-                h.array_lists[idx.to_u64()].push(.Ref { id: p_jar })
-            }
-            return .Some(.Some(.Ref { id: lid }))
-        }
         if name == "getScheme" && !args.is_empty() {
             let scheme = match args[0u64] {
                 .Ref { id } if id > 0u32 => match h.kinds.view_of()[id.to_u64() - 1u64] {
@@ -880,15 +784,9 @@ pub fn try_dispatch_security_and_nio(
         if name == "getRuntimeMXBean" || name == "getMemoryMXBean" || name == "getOperatingSystemMXBean" || name == "getThreadMXBean" {
             return .Some(.Some(.Ref { id: h.alloc_opaque(OPAQUE_RUNTIME_MXBEAN) }))
         }
-        if name == "getGarbageCollectorMXBeans" || name == "getMemoryPoolMXBeans" {
-            return .Some(.Some(.Ref { id: h.alloc_array_list() }))
-        }
     }
     if owner == "java/lang/management/RuntimeMXBean" {
         nb.trace.record_handled(key)
-        if name == "getInputArguments" {
-            return .Some(.Some(.Ref { id: h.alloc_array_list() }))
-        }
         if name == "getVmName" { return .Some(.Some(.Ref { id: h.alloc_string("Blood-Client-Runtime") })) }
         if name == "getVmVendor" { return .Some(.Some(.Ref { id: h.alloc_string("MC-Hyper-Blood") })) }
         if name == "getVmVersion" { return .Some(.Some(.Ref { id: h.alloc_string("21.0.5") })) }
