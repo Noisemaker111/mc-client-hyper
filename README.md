@@ -5,6 +5,16 @@ Running real, unmodified Minecraft (`client.jar` and mod JARs) on a Java bytecod
 > [!IMPORTANT]
 > **Early work. You cannot play Minecraft with this yet.** It gets part of the way through game startup and draws nothing of Minecraft's own.
 
+## The repositories
+
+| Repository | What it is |
+| --- | --- |
+| **[mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper)** (this one, `main`) | The client |
+| [mc-hyper](https://github.com/Noisemaker111/mc-hyper) | The server, and `blood-jvm`, the Java runtime both use. Private for now, so that link does not open yet |
+| [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools) | Minecraft Modding Tools (MMT): a tool for mod authors and pack owners, and the shared version knowledge and Java comparison suite |
+
+Live progress and gaps are tracked in one file: **[blood-client-runtime/README.md](blood-client-runtime/README.md)**. `ROADMAP.md`, `PERF.md` and most of `docs/` come from the frozen Rust fork or prototype and do not describe this client.
+
 ## The goal
 
 Drop into an existing install or modpack (Vanilla, Fabric, NeoForge, Forge, Quilt), run the real game and mod bytecode, and make it faster. The speed part is not proven: today this interpreter is not a faster way to run Minecraft than Java.
@@ -36,6 +46,8 @@ Measured on 2026-12-24 with real Mojang files.
 - Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; whatever it reached now has to be reached by `blood-jvm`, which the server shares.
 - GLFW, OpenGL, OpenAL and STB calls go to the real libraries through the generated table. Minecraft itself has not called them yet.
 - Vanilla 26.3 and All The Mods 10 have not been re-run on the shared VM.
+
+**For a player:** nothing works yet. **Headless only:** install discovery, class loading through startup, and the native library boundary.
 
 **Not built yet:** main menu, a game window, input, sound, gameplay, mods running in-game, and any speed comparison against Java. Minecraft does not reach the window yet.
 
@@ -70,8 +82,6 @@ blood build client_runtime.main -o build/blood-client-runtime
 This repository started as a fork of [**Horizon**](https://github.com/horizon-rust/horizon), a Minecraft client rewritten in Rust by Ludovic Marie, the Horizon team and contributors. The Rust code here is their work, plus a small mod-loading layer I added before moving to Blood. **If you want a Rust client you can actually play, use [Horizon](https://playhorizon.dev).**
 
 The Blood runtime is separate, new code and does not use Horizon's.
-
-[Minecraft Modding Tools](https://github.com/Noisemaker111/minecraft-modding-tools) is the companion project for mod-loader knowledge and Java comparison checks.
 
 ## Licence
 
