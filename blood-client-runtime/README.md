@@ -25,8 +25,10 @@ Executes **unmodified Minecraft Java Edition `client.jar`** (`net.minecraft.clie
 
 | `probe --gpu` | JDK | bytecode ops | classes / `<clinit>`s | stops at |
 |---|---|---:|---:|---|
-| `1.21.1` | 21.0.13 | `72,451,156` | `937` / `219` | `jdk/internal/misc/Unsafe.staticFieldBase0` (`ForkJoinPool.<clinit>`) |
-| `26.3` | 25.0.5 | `7,613` | `25` / `11` | `MethodHandles$Lookup.lookupClass` (`MhUtil.findVarHandle`) |
+| `1.21.1` | 21.0.13 | `890,115,498` | `1,536` / `382` | `System.getenv(String)` (`jna Native.getTempDir`) |
+| `26.3` | 25.0.5 | `619,472` | `659` / `184` | `org/lwjgl/system/JNI.callPPP` (Vulkan loader, `VK$GlobalCommands`) |
+
+Known differences from HotSpot: `java.lang.reflect` answers are made up by the boundary (for example `Field.getModifiers()` is always public), and `MethodHandle` invocation is not implemented.
 
 ## Verified Slice 9 (Linux, no GPU: Mesa llvmpipe)
 
