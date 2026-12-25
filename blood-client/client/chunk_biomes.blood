@@ -1,0 +1,57 @@
+/// Protocol 767 (Minecraft 1.21.1) `ClientboundChunksBiomesPacket (0x0E)` decoder and world applier
+/// so live `/fillbiome` updates re-tint loaded chunk sections and their 3x3 cross-chunk borders.
+namespace voxel_client
+
+/// Play S2C `ClientboundChunksBiomesPacket` ID in Minecraft 1.21.1 (Protocol 767).
+pub const S2C_CHUNKS_BIOMES: i32 = 0x0e
+
+/// Decodes Protocol 767 `ClientboundChunksBiomesPacket (0x0E)` and updates `world.sections`
+/// `4x4x4` biome arrays, marking affected chunk columns and adjacent neighbors dirty for remeshing.
+/// Returns the number of chunk columns updated.
+/// @derived net/minecraft/network/protocol/game/ClientboundChunksBiomesPacket
+pub fn decode_and_apply_chunks_biomes_1211(
+    payload: [u8],
+    min_sy: i32,
+    num_sections: i32,
+    biome_reg: [u8],
+    mut world: VoxelWorld,
+) -> u64 {
+    let .Ok((cnt, cur)) = try mc_read_varint(payload, 0u64) else { return 0u64 }
+    if cnt <= 0 || cnt > 1024 { return 0u64 }
+    let updated: u64 = 0u64
+    let pos = cur
+    for _ in 0u64..cnt.to_u64() {
+        let .Ok((packed_pos, p1)) = try mc_read_i64_be(payload, pos) else { break }
+        let .Ok((data_len, p2)) = try mc_read_varint(payload, p1) else { break }
+        if data_len < 0 || p2 + data_len.to_u64() > payload.len() { break }
+        let data_end = p2 + data_len.to_u64()
+        let upos = packed_pos.to_u64()
+        let cx = (upos & 0xffffffffu64).to_u32().to_i32()
+        let cz = ((upos >> 32u64) & 0xffffffffu64).to_u32().to_i32()
+        let sub_pos = p2
+        let any_sec = false
+        for si in 0i32..num_sections {
+            if sub_pos >= data_end { break }
+            let sy = min_sy + si
+            let sk = SectionKey { cx, sy, cz }
+            let tmp = Chunk.new_empty()
+            let .Ok((_varied, next_sub)) = try decode_biome_container(payload, sub_pos, biome_reg, mut tmp) else { break }
+            sub_pos = next_sub
+            if world.sections.lookup(sk) is .Some(sec_copy) {
+                sec_copy.biomes = move tmp.biomes
+                world.sections.insert(sk, move sec_copy)
+                any_sec = true
+            }
+        }
+        if any_sec {
+            let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz })
+            let _ = world.dirty_chunks.insert(ChunkColKey { cx: cx - 1, cz })
+            let _ = world.dirty_chunks.insert(ChunkColKey { cx: cx + 1, cz })
+            let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz: cz - 1 })
+            let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz: cz + 1 })
+            updated += 1u64
+        }
+        pos = data_end
+    }
+    updated
+}
