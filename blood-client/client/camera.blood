@@ -69,11 +69,12 @@ pub fn Camera.from_angles(
 }
 
 /// Constructs a camera positioned at `eye` oriented toward `target`.
+/// @derived net/minecraft/client/Camera.setRotation
 pub fn Camera.look_at(eye: math.Vec3, target: math.Vec3, width: u32, height: u32) -> Camera {
     let dir = target.sub(eye).normalize_or_zero()
-    // forward = (sin(yaw)*cos(pitch), sin(pitch), -cos(yaw)*cos(pitch))
-    let pitch = std.f32.asin(clamp_f32(dir.y, -0.999, 0.999))
-    let yaw = std.f32.atan2(dir.x, -dir.z)
+    // Mojang Camera.getLookVector(): (-sin(yaw)*cos(pitch), -sin(pitch), cos(yaw)*cos(pitch))
+    let pitch = -std.f32.asin(clamp_f32(dir.y, -0.999, 0.999))
+    let yaw = std.f32.atan2(-dir.x, dir.z)
     Camera.from_angles(eye, yaw, pitch, width, height)
 }
 
@@ -92,13 +93,13 @@ pub fn Camera.forward(cam: Camera) -> math.Vec3 {
     let sp = std.f32.sin(cam.pitch_rad)
     let sy = std.f32.sin(cam.yaw_rad)
     let cy = std.f32.cos(cam.yaw_rad)
-    math.Vec3.new(sy * cp, sp, -cy * cp).normalize_or_zero()
+    math.Vec3.new(-sy * cp, -sp, cy * cp).normalize_or_zero()
 }
 
 pub fn Camera.flat_forward(cam: Camera) -> math.Vec3 {
     let sy = std.f32.sin(cam.yaw_rad)
     let cy = std.f32.cos(cam.yaw_rad)
-    math.Vec3.new(sy, 0.0, -cy).normalize_or_zero()
+    math.Vec3.new(-sy, 0.0, cy).normalize_or_zero()
 }
 
 pub fn Camera.right(cam: Camera) -> math.Vec3 {
@@ -108,7 +109,7 @@ pub fn Camera.right(cam: Camera) -> math.Vec3 {
 /// Applies mouse-look deltas and WASD + vertical movement over `input.dt_sec`.
 pub fn Camera.step(mut cam: Camera, input: CameraInput) {
     cam.yaw_rad = cam.yaw_rad + input.mouse_dx * cam.mouse_sensitivity
-    cam.pitch_rad = clamp_pitch(cam.pitch_rad - input.mouse_dy * cam.mouse_sensitivity)
+    cam.pitch_rad = clamp_pitch(cam.pitch_rad + input.mouse_dy * cam.mouse_sensitivity)
 
     let fwd = cam.flat_forward()
     let right = cam.right()
@@ -149,14 +150,14 @@ pub fn compute_view_bob_offset(walk_phase: f32, walk_amp: f32) -> (f32, f32) {
     (s * walk_amp * 0.04f32, -(c * walk_amp).abs() * 0.04f32)
 }
 
-/// Converts internal camera yaw (`0 = -Z`, `+ = right`) to Minecraft protocol yaw degrees (`0 = +Z`).
+/// Converts Mojang-native camera yaw (`0 = +Z`, `+ = clockwise`) to Minecraft protocol yaw degrees.
 pub fn Camera.to_mc_yaw_deg(cam: Camera) -> f32 {
-    cam.yaw_rad * 57.2957795f32 + 180.0f32
+    cam.yaw_rad * 57.2957795f32
 }
 
-/// Converts internal camera pitch (`+ = up`) to Minecraft protocol pitch degrees (`- = up`).
+/// Converts Mojang-native camera pitch (`- = up`, `+ = down`) to Minecraft protocol pitch degrees.
 pub fn Camera.to_mc_pitch_deg(cam: Camera) -> f32 {
-    -(cam.pitch_rad * 57.2957795f32)
+    cam.pitch_rad * 57.2957795f32
 }
 
 pub fn Camera.view_matrix(cam: Camera) -> math.Mat4 {

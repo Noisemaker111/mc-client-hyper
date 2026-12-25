@@ -754,15 +754,24 @@ pub fn PlayerPhysics.step(
         PLAYER_WALK_SPEED
     }
 
+    let ticks = dt * 20.0f32
     let eff_speed = if p.flying { speed } else { speed * p.speed_mult * surface_mult }
     let on_ice = !p.flying && p.on_ground && (ground_st == STATE_ICE || ground_st == STATE_PACKED_ICE || ground_st == STATE_BLUE_ICE)
-    if on_ice {
-        let drag: f32 = if ground_st == STATE_BLUE_ICE { 0.94f32 } else { 0.88f32 }
-        p.vel.x = p.vel.x * drag + wish_horiz.x * eff_speed * (1.0f32 - drag)
-        p.vel.z = p.vel.z * drag + wish_horiz.z * eff_speed * (1.0f32 - drag)
-    } else {
+    let ground_friction: f32 = if ground_st == STATE_BLUE_ICE { 0.989f32 } else if on_ice { 0.98f32 } else { 0.6f32 }
+    if p.flying || in_lava || on_ladder || in_cobweb {
         p.vel.x = wish_horiz.x * eff_speed
         p.vel.z = wish_horiz.z * eff_speed
+    } else if in_water {
+        // Exact Vanilla 1.21.1 LivingEntity.travel in water: moveRelative(0.02F, zza*0.98F)
+        let w_acc = (if p.sprinting { 0.026f32 } else { 0.02f32 }) * 0.98f32 * 20.0f32 * p.speed_mult
+        p.vel.x += wish_horiz.x * w_acc * ticks
+        p.vel.z += wish_horiz.z * w_acc * ticks
+    } else {
+        // Exact Vanilla 1.21.1 LivingEntity.travel + aiStep (zza *= 0.98F): 0.1 blocks/tick walk, 0.13 sprint
+        let base_t = if p.sneaking { 0.03f32 } else if p.sprinting { 0.13f32 } else { 0.1f32 }
+        let g_acc = base_t * 0.98f32 * 20.0f32 * p.speed_mult * surface_mult
+        p.vel.x += wish_horiz.x * g_acc * ticks
+        p.vel.z += wish_horiz.z * g_acc * ticks
     }
 
     if p.flying {
@@ -780,13 +789,11 @@ pub fn PlayerPhysics.step(
         else { p.vel.y = -3.0f32 }
         p.on_ground = false
     } else if in_water {
+        // Exact Vanilla 1.21.1 LivingEntity.jumpInLiquid (+0.04 blocks/tick = +0.8 blocks/s per tick)
         if input.jump_up {
-            p.vel.y = PLAYER_SWIM_UP_SPEED
+            p.vel.y += 0.8f32 * ticks
         } else if input.sneak_down {
-            p.vel.y = -PLAYER_WATER_MAX_SINK
-        } else {
-            p.vel.y -= PLAYER_WATER_GRAVITY * dt
-            if p.vel.y < -PLAYER_WATER_MAX_SINK { p.vel.y = -PLAYER_WATER_MAX_SINK }
+            p.vel.y -= 0.8f32 * ticks
         }
         p.on_ground = false
     } else if in_lava {
@@ -798,10 +805,10 @@ pub fn PlayerPhysics.step(
             let j_scale: f32 = if ground_st == STATE_HONEY_BLOCK { 0.5f32 } else { 1.0f32 }
             p.vel.y = (PLAYER_JUMP_SPEED + p.jump_boost) * j_scale
             p.on_ground = false
-        }
-        p.vel.y -= PLAYER_GRAVITY * dt
-        if p.vel.y < -PLAYER_MAX_FALL_SPEED {
-            p.vel.y = -PLAYER_MAX_FALL_SPEED
+        } else {
+            // Exact Vanilla 1.21.1 LivingEntity.travel gravity: vy = (vy - 0.08) * 0.98 per tick
+            p.vel.y = (p.vel.y - 1.6f32 * ticks) * std.f32.pow(0.98f32, ticks)
+            if p.vel.y < -PLAYER_MAX_FALL_SPEED { p.vel.y = -PLAYER_MAX_FALL_SPEED }
         }
     }
 
@@ -865,6 +872,15 @@ pub fn PlayerPhysics.step(
     } else {
         p.feet_pos.z = nz
         if hit_z { p.vel.z = 0.0f32 }
+    }
+    if in_water {
+        let wd = std.f32.pow(0.8f32, ticks)
+        p.vel.x *= wd; p.vel.z *= wd
+        p.vel.y = p.vel.y * wd - 0.4f32 * ticks
+        if p.vel.y < -PLAYER_WATER_MAX_SINK { p.vel.y = -PLAYER_WATER_MAX_SINK }
+    } else if !p.flying && !in_lava && !on_ladder && !in_cobweb {
+        let gd = std.f32.pow(ground_friction * 0.91f32, ticks)
+        p.vel.x *= gd; p.vel.z *= gd
     }
     if in_water && input.jump_up && (hit_x || hit_z) {
         p.vel.y = PLAYER_JUMP_SPEED * 0.75f32
@@ -941,7 +957,7 @@ test "vanilla 1.21.1 water swimming buoyancy, sinking cap, and shore exit" {
         forward: false, backward: false, left: false, right: false,
         jump_up: true, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
     })
-    assert p.feet_pos.y > y0 + 0.1f32
+    assert p.feet_pos.y > y0 + 0.03f32
     for _ in 0u64..40u64 {
         p.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
             forward: false, backward: false, left: false, right: false,

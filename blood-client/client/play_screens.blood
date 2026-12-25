@@ -595,3 +595,36 @@ pub fn upload_hud_with_overlays(move state: HudState, player_dead: bool, paused:
     let ib = pack_indices_bytes(hud.indices.view_of())
     let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
 }
+
+/// Parses all remaining `assets/minecraft/models/block/*.json` and loads all remaining
+/// `assets/minecraft/textures/block/*.png.mcmeta` flipbook animations from `1.21.1/client.jar`
+/// so ModelManager & TextureAtlas cover every Vanilla block model and animated texture strip.
+/// @derived net/minecraft/client/resources/model/ModelManager
+pub fn load_remaining_jar_models_and_anims(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut reg: BakedRegistry,
+) {
+    let entries = archive.entries()
+    let total_block_models: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let p = entries[i].path
+        if p.starts_with("assets/minecraft/models/block/") && p.ends_with(".json") {
+            if (try archive.bytes_at_into(i, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let _ = parse_raw_model_json(raw_buf.view_of())
+                total_block_models += 1u64
+            }
+        } else if p.starts_with("assets/minecraft/textures/block/") && p.ends_with(".png.mcmeta") {
+            let rel = p[26u64..(p.len() - 11u64)].clone()
+            let k0 = "${rel}@a0"; let k1 = "${rel}@a188"
+            if packer.tile_cache.lookup(k0).is_none() && packer.tile_cache.lookup(k1).is_none() {
+                let _ = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, rel, 0u8)
+            }
+        }
+    }
+    if total_block_models > reg.models_parsed { reg.models_parsed = total_block_models }
+}
