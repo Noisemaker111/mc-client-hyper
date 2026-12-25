@@ -1245,6 +1245,7 @@ priv fn run_interactive_window_client(
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let break_bursts: Vec<BreakParticleBurst> = []
+    let prev_atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
 
     loop {
         let st = poll_win32_window()
@@ -1440,16 +1441,11 @@ priv fn run_interactive_window_client(
             )
         }
 
-        let eye_bi = world.get_biome_at(
-            floor_f32_to_i32(cam.position.x),
-            floor_f32_to_i32(cam.position.y),
-            floor_f32_to_i32(cam.position.z),
-        )
+        let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let sky = compute_sky_cycle(conn.time_of_day, conn.rain_level)
         let active_sun = if conn.got_time_of_day { sky.sun_dir } else { sun_dir }
-        let atmo = dimension_atmosphere_with_time(world.dimension, eye_bi, sky)
-        atmo.shadow_strength = 0.0f32
-        let use_shadows = false
+        let atmo = blend_atmosphere_toward(prev_atmo, dimension_atmosphere_with_time(world.dimension, eye_bi, sky), dt)
+        prev_atmo = atmo; atmo.shadow_strength = 0.0f32; let use_shadows = false
         if dim_has_clouds(world.dimension) && !world.clouds_active {
             world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.0f32)
         } else if !dim_has_clouds(world.dimension) && world.clouds_active {
@@ -1462,7 +1458,8 @@ priv fn run_interactive_window_client(
         let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
         let (p_bytes, p_cnt0, _pf, _ps, _pp) = build_world_particles(world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec)
         let p_cnt1 = append_break_burst_particles(mut p_bytes, p_cnt0, break_bursts.view_of())
-        let p_cnt = append_sprint_and_splash_particles(mut p_bytes, p_cnt1, phys.feet_pos.x, phys.feet_pos.y, phys.feet_pos.z, is_water_state(world.get_block(floor_f32_to_i32(phys.feet_pos.x), floor_f32_to_i32(phys.feet_pos.y), floor_f32_to_i32(phys.feet_pos.z))), phys.sprinting && phys.on_ground, anim_time_sec)
+        let p_cnt2 = append_sprint_and_splash_particles(mut p_bytes, p_cnt1, phys.feet_pos.x, phys.feet_pos.y, phys.feet_pos.z, is_water_state(world.get_block(floor_f32_to_i32(phys.feet_pos.x), floor_f32_to_i32(phys.feet_pos.y), floor_f32_to_i32(phys.feet_pos.z))), phys.sprinting && phys.on_ground, anim_time_sec)
+        let p_cnt = append_underwater_bubble_particles(mut p_bytes, p_cnt2, cam.position.x, cam.position.y, cam.position.z, is_water_state(world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))), anim_time_sec)
         let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, p_bytes.view_of(), p_cnt)
 
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)

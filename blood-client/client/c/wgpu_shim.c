@@ -184,7 +184,6 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.adapter) g_api.wgpuAdapterRelease(g_host.adapter); if (g_host.instance) g_api.wgpuInstanceRelease(g_host.instance);
     memset(&g_host, 0, sizeof(g_host)); return 0;
 }
-
 static void init_layouts_and_resources(void) {
     WGPUBindGroupLayoutEntry e[5] = { WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT };
     e[0].binding = 0; e[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment; e[0].buffer.type = WGPUBufferBindingType_Uniform;
@@ -401,7 +400,6 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     WGPUCommandBuffer cmd = g_api.wgpuCommandEncoderFinish(enc, NULL); g_api.wgpuCommandEncoderRelease(enc);
     g_api.wgpuQueueSubmit(g_host.queue, 1, &cmd); g_api.wgpuCommandBufferRelease(cmd); return 0;
 }
-
 int32_t wgpu_host_render_only(const uint8_t *uni, size_t ulen, uint32_t pass_flags) { int32_t rc = encode_and_submit(g_host.color_view, uni, ulen, pass_flags, 0, 0); if (rc == 0) g_api.wgpuDevicePoll(g_host.device, WGPU_TRUE, NULL); return rc; }
 int32_t wgpu_host_render_frame(const uint8_t *uni, size_t ulen, uint32_t pass_flags, uint8_t *out_bgra, size_t out_len, uint32_t bpr) {
     if (!out_bgra || (uint64_t)out_len < g_host.readback_size) return -2;
