@@ -332,8 +332,14 @@ void nh_frame(uint64_t window, uint64_t swap) {
     void(__stdcall *pixels)(int, int, int, int, unsigned, unsigned, void *) =
         (void(__stdcall *)(int, int, int, int, unsigned, unsigned, void *))(void *)GetProcAddress(GetModuleHandleA("opengl32.dll"), "glReadPixels");
     int w = 0, h = 0;
-    if (!size || !pixels) return;
-    size((void *)(uintptr_t)window, &w, &h);
+    if (!pixels) return;
+    if (size) {
+        size((void *)(uintptr_t)window, &w, &h);
+    } else {
+        // An SDL client (26.3) swaps with `SDL_GL_SwapWindow`.
+        _Bool (*sdl_size)(void *, int *, int *) = (_Bool (*)(void *, int *, int *))(void *)GetProcAddress(glfw, "SDL_GetWindowSizeInPixels");
+        if (!sdl_size || !sdl_size((void *)(uintptr_t)window, &w, &h)) return;
+    }
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
     size_t bytes = (size_t)w * (size_t)h * 4;
     unsigned char *image = malloc(bytes);
