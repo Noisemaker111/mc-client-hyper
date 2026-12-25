@@ -687,3 +687,63 @@ pub fn load_remaining_jar_models_and_anims(
     }
     if total_block_models > reg.models_parsed { reg.models_parsed = total_block_models }
 }
+
+/// One saved multiplayer server entry from Vanilla `.minecraft/servers.dat` NBT (`ServerData`).
+pub struct SavedServerEntry {
+    pub name: str
+    pub addr: str
+}
+
+/// Reads a big-endian `u16`-length UTF-8 NBT string at `pos`, returning `(text, next_pos)`.
+/// @derived net/minecraft/nbt/StringTag
+priv fn read_nbt_utf8(raw: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos + 2u64 > raw.len() { return .None }
+    let n = ((raw[pos].to_u64() << 8u64) | raw[pos + 1u64].to_u64())
+    let s0 = pos + 2u64
+    if s0 + n > raw.len() { return .None }
+    let .Ok(txt) = try std.text.from_utf8_slice(raw[s0..(s0 + n)]) else { return .None }
+    .Some((txt, s0 + n))
+}
+
+/// Parses Vanilla `.minecraft/servers.dat` uncompressed NBT `servers` list (`name` + `ip` fields).
+/// @derived net/minecraft/client/multiplayer/ServerList
+pub fn parse_servers_dat_entries(raw: [u8]) -> Vec<SavedServerEntry> {
+    let out: Vec<SavedServerEntry> = []
+    let pos: u64 = 0u64
+    let cur_name = ""
+    let cur_ip = ""
+    while pos + 3u64 <= raw.len() {
+        let tag = raw[pos]
+        if tag == 8u8 {
+            if read_nbt_utf8(raw, pos + 1u64) is .Some((k, p1)) {
+                if read_nbt_utf8(raw, p1) is .Some((v, p2)) {
+                    if k == "name" { cur_name = v }
+                    else if k == "ip" { cur_ip = v }
+                    if !cur_ip.is_empty() && !cur_name.is_empty() {
+                        out.push(SavedServerEntry { name: cur_name.clone(), addr: cur_ip.clone() })
+                        cur_name = ""; cur_ip = ""
+                    }
+                    pos = p2; continue
+                }
+            }
+        }
+        pos += 1u64
+    }
+    if !cur_ip.is_empty() { out.push(SavedServerEntry { name: if cur_name.is_empty() { "Minecraft Server" } else { cur_name }, addr: cur_ip }) }
+    out
+}
+
+/// Resolves the default multiplayer server target from `.minecraft/servers.dat`, falling back to `127.0.0.1:25565`.
+/// @derived net/minecraft/client/multiplayer/ServerList
+pub fn discover_default_server_target() -> (str, u16) needs { std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = []
+    if std.sys.Env.var("APPDATA") is .Some(ap) && !ap.is_empty() { paths.push("${ap}\\.minecraft\\servers.dat") }
+    if std.sys.Env.var("HOME") is .Some(hm) && !hm.is_empty() { paths.push("${hm}/.minecraft/servers.dat") }
+    for i in 0u64..paths.len() {
+        if (try std.sys.Fs.read(paths[i])) is .Ok(raw) {
+            let entries = parse_servers_dat_entries(raw.view_of())
+            if entries.len() > 0u64 { return parse_server_address(entries[0u64].addr) }
+        }
+    }
+    ("127.0.0.1", 25565u16)
+}
