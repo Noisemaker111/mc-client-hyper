@@ -1152,7 +1152,7 @@ priv fn run_interactive_window_client(
     show_f3_initial: bool,
     width: u32,
     height: u32,
-) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host } {
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host, VorbisHost } {
     if host.is_empty() {
         write_line("error: --connect <host:port> is required (no synthetic toy worlds)")
         return 14u8
@@ -1220,15 +1220,8 @@ priv fn run_interactive_window_client(
     let blocks_placed: u64 = 0u64
     let mining = MiningState.new()
     let chat_input = ChatInputState.new()
-    let sel_has = false
-    let sel_bx = 0
-    let sel_by = 0
-    let sel_bz = 0
-    let crack_has = false
-    let crack_bx = 0
-    let crack_by = 0
-    let crack_bz = 0
-    let crack_st = -1
+    let sel_has = false; let sel_bx = 0; let sel_by = 0; let sel_bz = 0
+    let crack_has = false; let crack_bx = 0; let crack_by = 0; let crack_bz = 0; let crack_st = -1
     let anim_time_sec: f32 = 0.0f32
     let cur_w = width
     let cur_h = height
@@ -1246,6 +1239,7 @@ priv fn run_interactive_window_client(
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let break_bursts: Vec<BreakParticleBurst> = []
     let prev_atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
+    let sound_bank = load_interactive_sound_bank(); let prev_snd_events: u64 = 0u64
 
     loop {
         let st = poll_win32_window()
@@ -1300,14 +1294,16 @@ priv fn run_interactive_window_client(
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
         if conn.combat.has_break_burst {
             break_bursts.push(BreakParticleBurst { x: conn.combat.break_bx.to_f32(), y: conn.combat.break_by.to_f32(), z: conn.combat.break_bz.to_f32(), age_sec: 0.0f32 })
+            if sound_bank.dig_stone_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_stone_wav.view_of()) }
             conn.combat.has_break_burst = false
+        }
+        if conn.combat.sound_events > prev_snd_events {
+            prev_snd_events = conn.combat.sound_events
+            if sound_bank.dig_grass_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_grass_wav.view_of()) }
         }
         if break_bursts.len() > 0u64 {
             let next_bursts: Vec<BreakParticleBurst> = []
-            for bi in 0u64..break_bursts.len() {
-                let b = break_bursts[bi]; b.age_sec += dt
-                if b.age_sec < 0.45f32 { next_bursts.push(b) }
-            }
+            for bi in 0u64..break_bursts.len() { let b = break_bursts[bi]; b.age_sec += dt; if b.age_sec < 0.45f32 { next_bursts.push(b) } }
             break_bursts = next_bursts
         }
 
@@ -1371,6 +1367,7 @@ priv fn run_interactive_window_client(
                     mining.trigger_swing()
                     let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR); blocks_broken += 1u64
                     break_bursts.push(BreakParticleBurst { x: hit.bx.to_f32(), y: hit.by.to_f32(), z: hit.bz.to_f32(), age_sec: 0.0f32 })
+                    if sound_bank.dig_stone_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.dig_stone_wav.view_of()) }
                     if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
                 }
             } else {
@@ -1391,6 +1388,7 @@ priv fn run_interactive_window_client(
                 if hit_opt is .Some(hit) {
                     if is_interactive_container_block(hit.state_id) {
                         mining.trigger_swing()
+                        if sound_bank.chest_open_wav.len() > 44u64 { let _ = Win32Host.play_wav_async(sound_bank.chest_open_wav.view_of()) }
                         if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
                     } else {
                         let tx = hit.bx + hit.nx; let ty = hit.by + hit.ny; let tz = hit.bz + hit.nz

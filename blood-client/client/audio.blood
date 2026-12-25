@@ -461,3 +461,48 @@ pub fn verify_local_mojang_ogg_sounds(explicit_assets_dir: str) -> Option<AudioV
     }
     .Some(AudioVerifyReport { assets_root: root, index_file, entries })
 }
+
+/// Pre-decoded Mojang RIFF/WAVE sound bank for interactive `--window` OS audio playback.
+pub struct InteractiveSoundBank {
+    pub dig_stone_wav: Vec<u8>
+    pub dig_grass_wav: Vec<u8>
+    pub chest_open_wav: Vec<u8>
+    pub loaded_count: u64
+}
+
+/// Decodes one Mojang `.ogg` asset key into a stereo 16-bit RIFF/WAVE buffer (empty if missing).
+/// @derived net/minecraft/client/sounds/SoundBufferLibrary
+priv fn decode_mojang_ogg_to_wav(root: str, hashes: Map<str, str>, key: str) -> Vec<u8>
+    needs { std.sys.Fs, VorbisHost }
+{
+    let .Some(h) = hashes.lookup(key) else { return [] }
+    if h.len() < 4u64 { return [] }
+    let .Ok(ogg_raw) = try std.sys.Fs.read("${root}/objects/${h[0u64..2u64]}/${h}") else { return [] }
+    let .Ok((pcm, sr, ch, written, _tot)) = try decode_ogg_vorbis_pcm16(ogg_raw.view_of(), 96_000u64) else { return [] }
+    if written == 0u32 || sr == 0u32 { return [] }
+    if ch == 2u32 { return encode_wav_pcm16_stereo(pcm.view_of(), sr) }
+    let st_buf: Vec<u8> = Vec.filled<u8>(written.to_u64() * 4u64, 0u8)
+    let _ = mix_mono_pcm16_into_stereo(pcm.view_of(), 1.0f32, 0.7f32, 0.7f32, mut st_buf.items.slice_mut(0u64, written.to_u64() * 4u64))
+    encode_wav_pcm16_stereo(st_buf.view_of(), sr)
+}
+
+/// Loads real Mojang `.ogg` block/chest sounds into memory as RIFF/WAVE buffers for interactive `--window` play.
+/// @derived net/minecraft/client/sounds/SoundManager & net/minecraft/client/sounds/SoundEngine
+pub fn load_interactive_sound_bank() -> InteractiveSoundBank
+    needs { std.sys.Env, std.sys.Fs, VorbisHost }
+{
+    let empty = InteractiveSoundBank { dig_stone_wav: [], dig_grass_wav: [], chest_open_wav: [], loaded_count: 0u64 }
+    let .Some((root, index_file)) = discover_mc_assets_index("") else { return empty }
+    let .Ok(idx_bytes) = try std.sys.Fs.read(index_file) else { return empty }
+    let wanted: Vec<str> = [
+        "minecraft/sounds/dig/stone1.ogg",
+        "minecraft/sounds/dig/grass1.ogg",
+        "minecraft/sounds/block/chest/open.ogg",
+    ]
+    let hashes = lookup_asset_index_hashes(idx_bytes.view_of(), wanted.view_of())
+    let ds = decode_mojang_ogg_to_wav(root.clone(), hashes, "minecraft/sounds/dig/stone1.ogg")
+    let dg = decode_mojang_ogg_to_wav(root.clone(), hashes, "minecraft/sounds/dig/grass1.ogg")
+    let co = decode_mojang_ogg_to_wav(root, hashes, "minecraft/sounds/block/chest/open.ogg")
+    let cnt: u64 = (if ds.len() > 44u64 { 1u64 } else { 0u64 }) + (if dg.len() > 44u64 { 1u64 } else { 0u64 }) + (if co.len() > 44u64 { 1u64 } else { 0u64 })
+    InteractiveSoundBank { dig_stone_wav: ds, dig_grass_wav: dg, chest_open_wav: co, loaded_count: cnt }
+}
