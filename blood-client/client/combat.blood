@@ -2,12 +2,14 @@
 /// respawn packet builders + ray-vs-entity AABB intersection (`Entity.getBoundingBox`).
 namespace voxel_client
 
+pub const S2C_ANIMATE: i32 = 0x03
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
 pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const S2C_HURT_ANIMATION: i32 = 0x24
 pub const S2C_LEVEL_EVENT: i32 = 0x28
+pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
 pub const S2C_SET_CHUNK_CACHE_CENTER: i32 = 0x54
 pub const S2C_SET_CHUNK_CACHE_RADIUS: i32 = 0x55
 pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
@@ -42,6 +44,9 @@ pub struct CombatSyncState {
     pub entity_events: u64
     pub level_events: u64
     pub sound_events: u64
+    pub animate_events: u64
+    pub death_events: u64
+    pub player_dead: bool
     pub equipment_updates: u64
 }
 
@@ -63,6 +68,9 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         entity_events: 0u64,
         level_events: 0u64,
         sound_events: 0u64,
+        animate_events: 0u64,
+        death_events: 0u64,
+        player_dead: false,
         equipment_updates: 0u64,
     }
 }
@@ -349,8 +357,32 @@ pub fn apply_combat_play_packet(
     local_eid: i32,
     mut view_distance: u8,
     mut combat: CombatSyncState,
+    mut chat_messages: Vec<str>,
     mut world: VoxelWorld,
 ) -> bool {
+    if pid == S2C_ANIMATE {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_u8(raw, p1)) is .Ok((action, _p2)) {
+                combat.animate_events += 1u64
+                if (action == 0u8 || action == 3u8) && world.entities.lookup(eid) is .Some(ent) {
+                    ent.walk_phase += 1.57f32
+                    world.entities.insert(eid, ent)
+                    world.entities_dirty = true
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_PLAYER_COMBAT_KILL {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((peid, p1)) {
+            combat.death_events += 1u64
+            if peid == local_eid { combat.player_dead = true }
+            let msg = if (try extract_network_nbt_text(raw, p1)) is .Ok((txt, _p2)) && !txt.is_empty() { txt } else { "You died" }
+            chat_messages.push("[Death] ${msg} (Click or Space to Respawn)")
+            if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+        }
+        return true
+    }
     if pid == S2C_SET_CHUNK_CACHE_CENTER {
         if (try mc_read_varint(raw, 0u64)) is .Ok((cx, p1)) {
             if (try mc_read_varint(raw, p1)) is .Ok((cz, _p2)) {
@@ -534,23 +566,24 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
 
     // Wave 6: SetChunkCacheRadius (0x55), SetEntityMotion (0x5A), HurtAnimation (0x24), DamageEvent (0x1A), SetEquipment (0x5B)
     let cs = CombatSyncState.new()
+    let chat_log: Vec<str> = []
     let vd: u8 = 10u8
     let rad_b = std.bytes.Bytes.with_capacity(4u64)
     mc_write_varint(mut rad_b, 12)
-    assert apply_combat_play_packet(S2C_SET_CHUNK_CACHE_RADIUS, rad_b.view_of(), 1, mut vd, mut cs, mut w) && vd == 12u8
+    assert apply_combat_play_packet(S2C_SET_CHUNK_CACHE_RADIUS, rad_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && vd == 12u8
 
     let mot_b = std.bytes.Bytes.with_capacity(12u64)
     mc_write_varint(mut mot_b, 1)
     mot_b.push_u16_be(2000u16)
     mot_b.push_u16_be(3200u16)
     mot_b.push_u16_be(0u16)
-    assert apply_combat_play_packet(S2C_SET_ENTITY_MOTION, mot_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert apply_combat_play_packet(S2C_SET_ENTITY_MOTION, mot_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.has_pending_vel && cs.pending_vel.x > 4.9f32 && cs.pending_vel.y > 7.9f32
 
     let hurt_b = std.bytes.Bytes.with_capacity(8u64)
     mc_write_varint(mut hurt_b, 1)
     mc_write_f32_be(mut hurt_b, 90.0f32)
-    assert apply_combat_play_packet(S2C_HURT_ANIMATION, hurt_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert apply_combat_play_packet(S2C_HURT_ANIMATION, hurt_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.hurt_anims == 1u64 && cs.hurt_yaw_deg == 90.0f32 && cs.hurt_flash_sec > 0.0f32
 
     let dmg_b = std.bytes.Bytes.with_capacity(12u64)
@@ -559,7 +592,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_varint(mut dmg_b, 11)
     mc_write_varint(mut dmg_b, 11)
     dmg_b.push_byte(0u8)
-    assert apply_combat_play_packet(S2C_DAMAGE_EVENT, dmg_b.view_of(), 1, mut vd, mut cs, mut w) && cs.damage_events == 1u64
+    assert apply_combat_play_packet(S2C_DAMAGE_EVENT, dmg_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.damage_events == 1u64
 
     let eq_b = std.bytes.Bytes.with_capacity(16u64)
     mc_write_varint(mut eq_b, 10)
@@ -568,29 +601,29 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_varint(mut eq_b, 1) // stone item id
     mc_write_varint(mut eq_b, 0) // 0 added components
     mc_write_varint(mut eq_b, 0) // 0 removed components
-    assert apply_combat_play_packet(S2C_SET_EQUIPMENT, eq_b.view_of(), 1, mut vd, mut cs, mut w) && cs.equipment_updates == 1u64
+    assert apply_combat_play_packet(S2C_SET_EQUIPMENT, eq_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.equipment_updates == 1u64
 
     // Wave 7: SetChunkCacheCenter (0x54), SetDefaultSpawnPosition (0x56), EntityEvent (0x1F), LevelEvent (0x28)
     let cc_b = std.bytes.Bytes.with_capacity(8u64)
     mc_write_varint(mut cc_b, -2); mc_write_varint(mut cc_b, 4)
-    assert apply_combat_play_packet(S2C_SET_CHUNK_CACHE_CENTER, cc_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert apply_combat_play_packet(S2C_SET_CHUNK_CACHE_CENTER, cc_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.center_cx == -2 && cs.center_cz == 4
 
     let sp_b = std.bytes.Bytes.with_capacity(12u64)
     mc_write_i64_be(mut sp_b, mc_pack_block_pos_1211(16, 72, -32).to_i64())
     mc_write_f32_be(mut sp_b, 0.0f32)
-    assert apply_combat_play_packet(S2C_SET_DEFAULT_SPAWN, sp_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert apply_combat_play_packet(S2C_SET_DEFAULT_SPAWN, sp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.spawn_x == 16 && cs.spawn_y == 72 && cs.spawn_z == -32
 
     let ee_b = std.bytes.Bytes.with_capacity(8u64)
     ee_b.push_u32_be(1u32); ee_b.push_byte(2u8)
-    assert apply_combat_play_packet(S2C_ENTITY_EVENT, ee_b.view_of(), 1, mut vd, mut cs, mut w) && cs.entity_events == 1u64
+    assert apply_combat_play_packet(S2C_ENTITY_EVENT, ee_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.entity_events == 1u64
 
     let le_b = std.bytes.Bytes.with_capacity(20u64)
     le_b.push_u32_be(2001u32)
     mc_write_i64_be(mut le_b, mc_pack_block_pos_1211(4, 64, 5).to_i64())
     le_b.push_u32_be(1u32); le_b.push_byte(0u8)
-    assert apply_combat_play_packet(S2C_LEVEL_EVENT, le_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert apply_combat_play_packet(S2C_LEVEL_EVENT, le_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.level_events == 1u64 && cs.last_level_event == 2001 && cs.has_break_burst && cs.break_bx == 4
 
     // Wave 8: hurt camera roll tilt, block-break particle burst, and Sound (0x68) decoding
@@ -606,6 +639,18 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     snd_b.push_u32_be(32u32); snd_b.push_u32_be(512u32); snd_b.push_u32_be(40u32)
     mc_write_f32_be(mut snd_b, 0.8f32); mc_write_f32_be(mut snd_b, 1.1f32)
     mc_write_i64_be(mut snd_b, 99i64)
-    assert apply_combat_play_packet(S2C_SOUND, snd_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert apply_combat_play_packet(S2C_SOUND, snd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.sound_events == 1u64 && cs.last_sound_id == 42 && cs.last_sound_vol > 0.7f32
+
+    // Wave 9: S2C_ANIMATE (0x03) arm-swing sync & S2C_PLAYER_COMBAT_KILL (0x3C) death screen
+    w.entities_dirty = false
+    let anim_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut anim_b, 10); anim_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_ANIMATE, anim_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.animate_events == 1u64 && w.entities_dirty
+    let kill_b = std.bytes.Bytes.with_capacity(24u64)
+    mc_write_varint(mut kill_b, 1)
+    kill_b.push_byte(8u8); kill_b.push_u16_be(4u16); kill_b.push_bytes(std.bytes.of_str("Dead").view_of())
+    assert apply_combat_play_packet(S2C_PLAYER_COMBAT_KILL, kill_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.death_events == 1u64 && cs.player_dead && chat_log.len() == 1u64
 }

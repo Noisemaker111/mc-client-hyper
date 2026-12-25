@@ -1305,13 +1305,14 @@ priv fn run_interactive_window_client(
             break_bursts.push(BreakParticleBurst { x: conn.combat.break_bx.to_f32(), y: conn.combat.break_by.to_f32(), z: conn.combat.break_bz.to_f32(), age_sec: 0.0f32 })
             conn.combat.has_break_burst = false
         }
-        let next_bursts: Vec<BreakParticleBurst> = []
-        for bi in 0u64..break_bursts.len() {
-            let b = break_bursts[bi]
-            b.age_sec += dt
-            if b.age_sec < 0.45f32 { next_bursts.push(b) }
+        if break_bursts.len() > 0u64 {
+            let next_bursts: Vec<BreakParticleBurst> = []
+            for bi in 0u64..break_bursts.len() {
+                let b = break_bursts[bi]; b.age_sec += dt
+                if b.age_sec < 0.45f32 { next_bursts.push(b) }
+            }
+            break_bursts = next_bursts
         }
-        break_bursts = next_bursts
 
         let ui_open = conn.container.is_open() || chat_input.open
         if conn.container.is_open() {
@@ -1359,8 +1360,8 @@ priv fn run_interactive_window_client(
         if !ui_open {
             if st.drop_pressed && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(if st.sprint { 3 } else { 4 }) }
             if st.swap_offhand && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(6) }
-            if conn.got_health && conn.health <= 0.0f32 && (st.lmb_clicked || st.up) && connected && conn.phase == ClientPhase.Play {
-                connected = conn.send_respawn_request()
+            if (conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32)) && (st.lmb_clicked || st.up) && connected && conn.phase == ClientPhase.Play {
+                conn.combat.player_dead = false; connected = conn.send_respawn_request()
             } else if st.lmb_clicked && ent_hit is .Some(eh) {
                 mining.trigger_swing()
                 if connected && conn.phase == ClientPhase.Play { connected = conn.send_attack_entity(eh.entity_id, phys.sneaking) }
@@ -1371,8 +1372,8 @@ priv fn run_interactive_window_client(
                 let _ = mining.step_dig(false, .None, dt)
                 if hit_opt is .Some(hit) && st.lmb_clicked {
                     mining.trigger_swing()
-                    let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR)
-                    blocks_broken += 1u64
+                    let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR); blocks_broken += 1u64
+                    break_bursts.push(BreakParticleBurst { x: hit.bx.to_f32(), y: hit.by.to_f32(), z: hit.bz.to_f32(), age_sec: 0.0f32 })
                     if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
                 }
             } else {
@@ -1381,8 +1382,8 @@ priv fn run_interactive_window_client(
                     MiningAction.StartDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_start_dig(bx, by, bz, face_id) } },
                     MiningAction.AbortDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
                     MiningAction.FinishDig { bx, by, bz, face_id } => {
-                        let _ = world.set_block(bx, by, bz, STATE_AIR)
-                        blocks_broken += 1u64
+                        let _ = world.set_block(bx, by, bz, STATE_AIR); blocks_broken += 1u64
+                        break_bursts.push(BreakParticleBurst { x: bx.to_f32(), y: by.to_f32(), z: bz.to_f32(), age_sec: 0.0f32 })
                         if connected && conn.phase == ClientPhase.Play { connected = conn.send_finish_dig(bx, by, bz, face_id) }
                     },
                     MiningAction.Idle => {},
@@ -1417,9 +1418,7 @@ priv fn run_interactive_window_client(
             }
         }
 
-        if world.has_item_entities() {
-            world.entities_dirty = true
-        }
+        if world.has_item_entities() { world.entities_dirty = true }
         if world.dirty_chunks.len() > 0u64 || world.entities_dirty {
             world.set_surface_focus(cam.position.x, cam.position.y, cam.position.z)
             let (_up, _secs) = world.flush_dirty_to_gpu(assets.registry, anim_time_sec)

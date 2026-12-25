@@ -342,22 +342,16 @@ int32_t wgpu_host_upload_atlas(const uint8_t *rgba, size_t len, uint32_t w, uint
     WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT; layout.bytesPerRow = w * 4u; layout.rowsPerImage = h;
     WGPUExtent3D ext = { w, h, 1 }; g_api.wgpuQueueWriteTexture(g_host.queue, &dst, rgba, len, &layout, &ext);
     WGPUBindGroupEntry e[5] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
-    e[0].binding = 0; e[0].buffer = g_host.uniform_buf; e[0].size = UNIFORM_BYTES;
-    e[1].binding = 1; e[1].textureView = g_host.atlas_view; e[2].binding = 2; e[2].sampler = g_host.sampler;
-    e[3].binding = 3; e[3].textureView = g_host.shadow_view; e[4].binding = 4; e[4].sampler = g_host.shadow_sampler;
-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT; bgd.layout = g_host.bgl; bgd.entryCount = 3; bgd.entries = e;
-    g_host.bind_group = g_api.wgpuDeviceCreateBindGroup(g_host.device, &bgd);
+    e[0].binding = 0; e[0].buffer = g_host.uniform_buf; e[0].size = UNIFORM_BYTES; e[1].binding = 1; e[1].textureView = g_host.atlas_view; e[2].binding = 2; e[2].sampler = g_host.sampler; e[3].binding = 3; e[3].textureView = g_host.shadow_view; e[4].binding = 4; e[4].sampler = g_host.shadow_sampler;
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT; bgd.layout = g_host.bgl; bgd.entryCount = 3; bgd.entries = e; g_host.bind_group = g_api.wgpuDeviceCreateBindGroup(g_host.device, &bgd);
     bgd.layout = g_host.main_bgl; bgd.entryCount = 5; g_host.main_bind_group = g_api.wgpuDeviceCreateBindGroup(g_host.device, &bgd);
     return (g_host.bind_group && g_host.main_bind_group) ? 0 : -2;
 }
-
 int32_t wgpu_host_update_atlas_tile(uint32_t tile_id, const uint8_t *rgba, size_t len) {
     if (!g_host.device || !g_host.atlas_tex || !rgba || len < 1024u || tile_id >= 2048u) return -1;
-    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; dst.texture = g_host.atlas_tex; dst.aspect = WGPUTextureAspect_All;
-    dst.origin = (WGPUOrigin3D){ (tile_id & 63u) * 16u, ((tile_id >> 6u) & 31u) * 16u, 0u };
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; dst.texture = g_host.atlas_tex; dst.aspect = WGPUTextureAspect_All; dst.origin = (WGPUOrigin3D){ (tile_id & 63u) * 16u, ((tile_id >> 6u) & 31u) * 16u, 0u };
     WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT; layout.bytesPerRow = 64u; layout.rowsPerImage = 16u;
-    WGPUExtent3D ext = { 16u, 16u, 1u }; g_api.wgpuQueueWriteTexture(g_host.queue, &dst, rgba, 1024u, &layout, &ext);
-    return 0;
+    WGPUExtent3D ext = { 16u, 16u, 1u }; g_api.wgpuQueueWriteTexture(g_host.queue, &dst, rgba, 1024u, &layout, &ext); return 0;
 }
 
 static int upload_pooled_buf(int use_pool, ArenaPage *pages, uint32_t *page_count, uint64_t page_bytes, WGPUBufferUsage usage, const uint8_t *data, size_t dlen, uint64_t aligned, WGPUBuffer *buf, uint64_t *off, uint64_t *cap, uint8_t *pooled) {
