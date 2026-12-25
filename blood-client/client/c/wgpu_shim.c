@@ -359,10 +359,7 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     if (g_host.sky_pipeline) { g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.sky_pipeline); g_api.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0); }
     g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.main_bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.pipeline);
     if (g_host.pass_active[0]) draw_slot_list(pass, g_host.pass_lists[0], g_host.pass_counts[0]);
-    else for (uint32_t i = 0; i < g_host.max_slot_used && i < MAX_MESH_SLOTS; i++) {
-        MeshSlot *ms = &g_host.meshes[i]; if (!ms->active || !ms->vbo || !ms->ibo || !ms->index_count) continue;
-        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, ms->vbo, ms->vbo_offset, ms->vbo_size); g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, ms->ibo, ms->index_fmt, ms->ibo_offset, ms->ibo_size); g_api.wgpuRenderPassEncoderDrawIndexed(pass, ms->index_count, 1, 0, 0, 0);
-    }
+    else for (uint32_t i = 0; i < g_host.max_slot_used && i < MAX_MESH_SLOTS; i++) { MeshSlot *ms = &g_host.meshes[i]; if (!ms->active || !ms->vbo || !ms->ibo || !ms->index_count) continue; g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, ms->vbo, ms->vbo_offset, ms->vbo_size); g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, ms->ibo, ms->index_fmt, ms->ibo_offset, ms->ibo_size); g_api.wgpuRenderPassEncoderDrawIndexed(pass, ms->index_count, 1, 0, 0, 0); }
     if (g_host.cutout_pipeline && g_host.pass_counts[1] > 0) { g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.cutout_pipeline); draw_slot_list(pass, g_host.pass_lists[1], g_host.pass_counts[1]); }
     if (g_host.translucent_pipeline && g_host.pass_counts[2] > 0) { g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.translucent_pipeline); draw_slot_list(pass, g_host.pass_lists[2], g_host.pass_counts[2]); }
     draw_instanced_unit(pass, g_host.weather_pipeline, g_host.unit_vbo[0], g_host.unit_ibo[0], g_host.inst_buf[0], 12, g_host.inst_count[0]);
@@ -384,8 +381,7 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
         WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT; dst.buffer = g_host.readback_buf; dst.layout.bytesPerRow = bpr; dst.layout.rowsPerImage = g_host.height;
         WGPUExtent3D ext = { g_host.width, g_host.height, 1 }; g_api.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
     }
-    WGPUCommandBuffer cmd = g_api.wgpuCommandEncoderFinish(enc, NULL); g_api.wgpuCommandEncoderRelease(enc);
-    g_api.wgpuQueueSubmit(g_host.queue, 1, &cmd); g_api.wgpuCommandBufferRelease(cmd); return 0;
+    WGPUCommandBuffer cmd = g_api.wgpuCommandEncoderFinish(enc, NULL); g_api.wgpuCommandEncoderRelease(enc); g_api.wgpuQueueSubmit(g_host.queue, 1, &cmd); g_api.wgpuCommandBufferRelease(cmd); return 0;
 }
 int32_t wgpu_host_render_only(const uint8_t *uni, size_t ulen, uint32_t pass_flags) { int32_t rc = encode_and_submit(g_host.color_view, uni, ulen, pass_flags, 0, 0); if (rc == 0) g_api.wgpuDevicePoll(g_host.device, WGPU_TRUE, NULL); return rc; }
 int32_t wgpu_host_render_frame(const uint8_t *uni, size_t ulen, uint32_t pass_flags, uint8_t *out_bgra, size_t out_len, uint32_t bpr) {

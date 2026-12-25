@@ -21,7 +21,10 @@ pub const S2C_OPEN_BOOK: i32 = 0x32
 pub const S2C_OPEN_SIGN_EDITOR: i32 = 0x34
 pub const S2C_PLAYER_LOOK_AT: i32 = 0x3f
 pub const S2C_SET_CAMERA: i32 = 0x52
+pub const S2C_SET_DISPLAY_OBJECTIVE: i32 = 0x57
 pub const S2C_SET_ENTITY_LINK: i32 = 0x59
+pub const S2C_SET_OBJECTIVE: i32 = 0x5e
+pub const S2C_SET_SCORE: i32 = 0x60
 
 /// Builds Play C2S `PlaceRecipe (0x22)` payload for crafting table / furnace recipe-book clicks.
 /// @derived net/minecraft/network/protocol/game/ServerboundPlaceRecipePacket
@@ -219,6 +222,36 @@ pub fn McClientConn.send_paddle_boat(mut conn: McClientConn, left: bool, right: 
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
+/// Computes Vanilla 1.21.1 melee attack recharge scale `[0.0, 1.0]` (`Player.getAttackStrengthScale`).
+/// @derived net/minecraft/world/entity/player/Player.getAttackStrengthScale
+pub fn compute_attack_strength_scale(ticks_since_swing: f32, attack_speed: f32) -> f32 {
+    if attack_speed <= 0.01f32 { return 1.0f32 }
+    let period = 20.0f32 / attack_speed
+    let v = (ticks_since_swing + 0.5f32) / period
+    if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+/// Computes Vanilla 1.21.1 bow draw power `[0.0, 1.0]` (`BowItem.getPowerForTime`).
+/// @derived net/minecraft/world/item/BowItem.getPowerForTime
+pub fn compute_bow_draw_power(use_ticks: i32) -> f32 {
+    if use_ticks <= 0 { return 0.0f32 }
+    let f = use_ticks.to_f32() / 20.0f32
+    let p = (f * f + f * 2.0f32) / 3.0f32
+    if p > 1.0f32 { 1.0f32 } else { p }
+}
+
+/// Computes Vanilla 1.21.1 post-armor damage (`CombatRules.getDamageAfterAbsorb`).
+/// @derived net/minecraft/world/damagesource/CombatRules.getDamageAfterAbsorb
+pub fn compute_armor_damage_reduction(damage: f32, armor: f32, toughness: f32) -> f32 {
+    if damage <= 0.0f32 { return 0.0f32 }
+    let f = 2.0f32 + toughness * 0.25f32
+    let min_a = armor * 0.2f32
+    let eff = armor - (4.0f32 * damage) / f
+    let clamped = if eff < min_a { min_a } else { eff }
+    let capped = if clamped < 0.0f32 { 0.0f32 } else if clamped > 20.0f32 { 20.0f32 } else { clamped }
+    damage * (1.0f32 - capped / 25.0f32)
+}
+
 /// Performs Vanilla 1.21.1 client-side container slot click prediction (`AbstractContainerMenu.doClick`)
 /// for Left-click (pickup/place/merge/swap), Right-click (half-split / place-one), and Shift+click quick-move.
 /// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
@@ -403,6 +436,10 @@ pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState
     }
     if pid == S2C_SET_ENTITY_LINK {
         if raw.len() >= 8u64 { combat.block_events += 1u64 }
+        return true
+    }
+    if pid == S2C_SET_DISPLAY_OBJECTIVE || pid == S2C_SET_OBJECTIVE || pid == S2C_SET_SCORE {
+        combat.block_events += 1u64
         return true
     }
     false
