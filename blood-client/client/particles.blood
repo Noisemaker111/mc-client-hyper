@@ -3,6 +3,51 @@
 /// wall torches, campfires, lit furnaces, fire, lanterns, Nether/End portals, and enchanting tables.
 namespace voxel_client
 
+/// Live server-sent particle burst decoded from Protocol 767 `ClientboundLevelParticlesPacket (0x29)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundLevelParticlesPacket
+@derive(Copy, Eq)
+pub struct ServerParticleBurst {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub dx: f32
+    pub dy: f32
+    pub dz: f32
+    pub count: u32
+    pub kind: f32
+}
+
+/// Decodes Protocol 767 `ClientboundLevelParticlesPacket (0x29)` into a `ServerParticleBurst`.
+/// @derived net/minecraft/network/protocol/game/ClientboundLevelParticlesPacket
+pub fn decode_level_particles_packet(raw: [u8]) -> Option<ServerParticleBurst> {
+    if raw.len() < 46u64 { return .None }
+    let r = try {
+        let (x, p1) = mc_read_f64_be(raw, 1u64)?
+        let (y, p2) = mc_read_f64_be(raw, p1)?
+        let (z, p3) = mc_read_f64_be(raw, p2)?
+        let (dx, p4) = mc_read_f32_be(raw, p3)?
+        let (dy, p5) = mc_read_f32_be(raw, p4)?
+        let (dz, p6) = mc_read_f32_be(raw, p5)?
+        let (_spd, p7) = mc_read_f32_be(raw, p6)?
+        let (cnt_i, p8) = mc_read_i32_be(raw, p7)?
+        let (ptype, _p9) = mc_read_varint(raw, p8)?
+        (x, y, z, dx, dy, dz, cnt_i, ptype)
+    }
+    let .Ok((x, y, z, dx, dy, dz, cnt_i, ptype)) = r else { return .None }
+    let cnt: u32 = if cnt_i <= 0 { 1u32 } else if cnt_i > 64 { 64u32 } else { cnt_i.to_u32() }
+    let kind = if ptype == 29 || ptype == 30 || ptype == 47 || ptype == 81 {
+        PARTICLE_KIND_FLAME
+    } else if ptype == 53 || ptype == 78 {
+        PARTICLE_KIND_PORTAL
+    } else {
+        PARTICLE_KIND_SMOKE
+    }
+    .Some(ServerParticleBurst {
+        x: x.to_f32(), y: y.to_f32(), z: z.to_f32(),
+        dx, dy, dz, count: cnt, kind,
+    })
+}
+
 pub const PARTICLE_KIND_FLAME: f32 = 0.0f32
 pub const PARTICLE_KIND_SMOKE: f32 = 1.0f32
 pub const PARTICLE_KIND_PORTAL: f32 = 2.0f32
@@ -348,6 +393,27 @@ pub fn build_world_particles(
                 0.19f32 * (1.0f32 - age * 0.35f32), PARTICLE_KIND_PORTAL, pf, pp, 0.95f32,
             )
             portal_cnt += 1u32
+        }
+    }
+
+    // Emit server-sent `ClientboundLevelParticlesPacket (0x29)` bursts!
+    for bi in 0u64..world.server_particles.len() {
+        if count >= PARTICLE_MAX_INSTANCES { break }
+        let b = world.server_particles[bi]
+        let bx = floor_f32_to_i32(b.x)
+        let by = floor_f32_to_i32(b.y)
+        let bz = floor_f32_to_i32(b.z)
+        for pi in 0u32..b.count {
+            if count >= PARTICLE_MAX_INSTANCES { break }
+            let h = particle_pos_hash(bx, by, bz, 900u32 + pi + bi.to_u32() * 73u32)
+            let ox = ((((h & 255u32).to_f32() / 255.0f32) * 2.0f32) - 1.0f32) * b.dx
+            let oy = (((((h >> 8u32) & 255u32).to_f32() / 255.0f32) * 2.0f32) - 1.0f32) * b.dy
+            let oz = (((((h >> 16u32) & 255u32).to_f32() / 255.0f32) * 2.0f32) - 1.0f32) * b.dz
+            let age = fract_f32(anim_time * 0.7f32 + ((h & 63u32).to_f32() / 64.0f32))
+            let sz = if b.kind < 0.5f32 { 0.16f32 } else { 0.24f32 }
+            let frame = if b.kind < 0.5f32 { 0.0f32 } else { (age * 7.0f32).to_i64().to_f32() }
+            push_particle_instance(mut out, mut count, b.x + ox, b.y + oy, b.z + oz, sz, b.kind, frame, age, 0.85f32)
+            if b.kind < 0.5f32 { flame_cnt += 1u32 } else if b.kind < 1.5f32 { smoke_cnt += 1u32 } else { portal_cnt += 1u32 }
         }
     }
 

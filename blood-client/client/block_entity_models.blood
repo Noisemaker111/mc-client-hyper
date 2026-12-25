@@ -244,7 +244,106 @@ priv fn bake_dyed_banner_states(
     (mid, count.to_u64())
 }
 
-/// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`).
+/// Bakes standing & wall wooden signs (`SignRenderer`: wooden post + 16x8x2 board).
+/// @derived net/minecraft/client/renderer/blockentity/SignRenderer & net/minecraft/world/level/block/StandingSignBlock
+priv fn bake_sign_block_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
+    mut state_to_model: Vec<u16>,
+    bname: str,
+    sid: u16,
+) -> (u16, u64) {
+    let is_wall = bname.ends_with("_wall_sign")
+    let wood_tex = if bname.starts_with("spruce_") {
+        "block/spruce_planks"
+    } else if bname.starts_with("birch_") {
+        "block/birch_planks"
+    } else if bname.starts_with("jungle_") {
+        "block/jungle_planks"
+    } else if bname.starts_with("acacia_") {
+        "block/acacia_planks"
+    } else if bname.starts_with("dark_oak_") {
+        "block/dark_oak_planks"
+    } else if bname.starts_with("cherry_") {
+        "block/cherry_planks"
+    } else if bname.starts_with("mangrove_") {
+        "block/mangrove_planks"
+    } else if bname.starts_with("crimson_") {
+        "block/crimson_planks"
+    } else if bname.starts_with("warped_") {
+        "block/warped_planks"
+    } else {
+        "block/oak_planks"
+    }
+    let (wood_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, wood_tex, TINT_NONE)
+    let f_wood = be_face(wood_tile)
+    let es = elements.len().to_u32()
+    elements.push(be_elem_px(0u32, 9u32, 7u32, 16u32, 17u32, 9u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
+    if !is_wall {
+        elements.push(be_elem_px(7u32, 0u32, 7u32, 9u32, 9u32, 9u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
+    }
+    let ec: u32 = if is_wall { 1u32 } else { 2u32 }
+    let mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+        is_solid_collider: false, is_opaque_occluder: false,
+        light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+        tile_up: wood_tile, tile_down: wood_tile,
+        tile_east: wood_tile, tile_west: wood_tile,
+        tile_south: wood_tile, tile_north: wood_tile,
+        overlay_side_tile: 0u32, elem_start: es, elem_count: ec,
+    })
+    let count: u16 = if is_wall { 8u16 } else { 32u16 }
+    let base = if sid >= 1u16 { sid - 1u16 } else { sid }
+    for off in 0u16..count {
+        let s = (base + off).to_u64()
+        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+    }
+    (mid, count.to_u64())
+}
+
+/// Bakes standing skull blocks (`SkullBlockRenderer`: 8x8x8 head cube).
+/// @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer & net/minecraft/world/level/block/SkullBlock
+priv fn bake_skull_block_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
+    mut state_to_model: Vec<u16>,
+    bname: str,
+    sid: u16,
+) -> (u16, u64) {
+    let tex = if bname.starts_with("wither_") { "block/coal_block" } else { "block/bone_block_side" }
+    let (tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex, TINT_NONE)
+    let f = be_face(tile)
+    let es = elements.len().to_u32()
+    elements.push(be_elem_px(4u32, 0u32, 4u32, 12u32, 8u32, 12u32, 0, f, f, f, f, f, f))
+    let mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+        is_solid_collider: false, is_opaque_occluder: false,
+        light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+        tile_up: tile, tile_down: tile, tile_east: tile, tile_west: tile, tile_south: tile, tile_north: tile,
+        overlay_side_tile: 0u32, elem_start: es, elem_count: 1u32,
+    })
+    for off in 0u16..16u16 {
+        let s = (sid + off).to_u64()
+        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+    }
+    (mid, 16u64)
+}
+
+/// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`, `SignBlock`, `SkullBlock`).
 /// Returns `.Some((default_model_id, baked_state_count))` if handled.
 /// @derived net/minecraft/world/level/block/HugeMushroomBlock & net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher
 pub fn try_bake_special_block_states(
@@ -270,6 +369,12 @@ pub fn try_bake_special_block_states(
     }
     if bname.ends_with("_banner") {
         return .Some(bake_dyed_banner_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
+    }
+    if bname.ends_with("_sign") && !bname.ends_with("_hanging_sign") {
+        return .Some(bake_sign_block_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
+    }
+    if bname == "skeleton_skull" || bname == "wither_skeleton_skull" {
+        return .Some(bake_skull_block_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
     }
     .None
 }
