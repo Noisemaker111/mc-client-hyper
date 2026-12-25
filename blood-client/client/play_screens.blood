@@ -920,15 +920,96 @@ pub fn MultiplayerPickerState.format_hud_lines(p: MultiplayerPickerState) -> Vec
     lines
 }
 
-/// Emits 3D main-hand equipped items (`S2C_SET_EQUIPMENT` slot 0) for Zombies, Players, and Villagers
-/// using Mojang's official `textures/item/*.png` sprites or block tiles (`ItemInHandLayer`).
+/// Samples Vanilla `EntityRenderDispatcher.getPackedLightCoords` light at an entity's eye/center
+/// (`max` of `ey + eh * 0.85` and `ey + eh`) so mobs brushing solid blocks stay properly sunlit.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.getPackedLightCoords
+pub fn sample_entity_eye_light(world: VoxelWorld, ent: RemoteEntity) -> (u8, u8) {
+    let (_hw, eh) = entity_hitbox_size(ent.entity_type)
+    let bx = floor_f32_to_i32(ent.x.to_f32()); let bz = floor_f32_to_i32(ent.z.to_f32())
+    let (s0, b0) = world.get_light(bx, floor_f32_to_i32(ent.y.to_f32() + eh * 0.85f32), bz)
+    let (s1, b1) = world.get_light(bx, floor_f32_to_i32(ent.y.to_f32() + eh + 0.1f32), bz)
+    let sl = if s1 > s0 { s1 } else { s0 }
+    let bl = if b1 > b0 { b1 } else { b0 }
+    (vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+}
+
+/// Emits a 4-side + top armor plate box around `(cx, cy, cz)` for `HumanoidArmorLayer`.
+/// @derived net/minecraft/client/renderer/entity/layers/HumanoidArmorLayer
+priv fn push_armor_shell_box(mut mesh: ChunkMesh, cx: f32, y0: f32, y1: f32, cz: f32, hx: f32, hz: f32, tid: u32, sky8: u8, blk8: u8) {
+    let col = pack_vertex_color(216u8, 222u8, 232u8, 1.0f32)
+    let meta = 6u32 | (1u32 << 3u32) | (1u32 << 5u32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
+    let x0 = cx - hx; let x1 = cx + hx; let z0 = cz - hz; let z1 = cz + hz
+    let b = mesh.vertices.len().to_u32()
+    // Front (+Z) & Back (-Z) & Left (-X) & Right (+X) & Top (+Y)
+    mesh.vertices.push(Vertex { x: x0, y: y0, z: z1, u: 0.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x1, y: y0, z: z1, u: 1.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x1, y: y1, z: z1, u: 1.0f32, v: 0.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x0, y: y1, z: z1, u: 0.0f32, v: 0.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x1, y: y0, z: z0, u: 0.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x0, y: y0, z: z0, u: 1.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x0, y: y1, z: z0, u: 1.0f32, v: 0.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x1, y: y1, z: z0, u: 0.0f32, v: 0.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    for q in 0u32..2u32 {
+        let o = b + q * 4u32
+        mesh.indices.push(o); mesh.indices.push(o + 1u32); mesh.indices.push(o + 2u32)
+        mesh.indices.push(o); mesh.indices.push(o + 2u32); mesh.indices.push(o + 3u32)
+    }
+    let b2 = mesh.vertices.len().to_u32()
+    mesh.vertices.push(Vertex { x: x0, y: y1, z: z0, u: 0.0f32, v: 0.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x0, y: y1, z: z1, u: 0.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x1, y: y1, z: z1, u: 1.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.vertices.push(Vertex { x: x1, y: y1, z: z0, u: 1.0f32, v: 0.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+    mesh.indices.push(b2); mesh.indices.push(b2 + 1u32); mesh.indices.push(b2 + 2u32)
+    mesh.indices.push(b2); mesh.indices.push(b2 + 2u32); mesh.indices.push(b2 + 3u32)
+    mesh.greedy_quads += 3u64
+}
+
+/// Upgrades entity mesh vertices that sampled occluded feet light to eye-level `getPackedLightCoords`,
+/// then emits main-hand items (`ItemInHandLayer`) & armor plates (`HumanoidArmorLayer`) from `S2C_SET_EQUIPMENT`.
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer
+pub fn apply_entity_eye_light_and_equipment(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let keys = world.entities.keys_view()
+    // 1. Upgrade any mob vertices whose feet-sampled sky_light was 0 while eye-level sky_light > 0
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let (eye_sky, eye_blk) = sample_entity_eye_light(world, ent)
+        if eye_sky == 0u8 && eye_blk == 0u8 { continue }
+        let ex = ent.x.to_f32(); let ey = ent.y.to_f32(); let ez = ent.z.to_f32()
+        for vi in 0u64..mesh.vertices.len() {
+            let v = mesh.vertices[vi]
+            if (v.x - ex).abs() < 1.2f32 && (v.z - ez).abs() < 1.2f32 && v.y >= ey - 0.5f32 && v.y <= ey + 2.6f32 {
+                let cur_sky = ((v.packed_meta >> 8u32) & 255u32).to_u8()
+                let cur_blk = ((v.packed_meta >> 16u32) & 255u32).to_u8()
+                if eye_sky > cur_sky || eye_blk > cur_blk {
+                    let ns = if eye_sky > cur_sky { eye_sky } else { cur_sky }
+                    let nb = if eye_blk > cur_blk { eye_blk } else { cur_blk }
+                    mesh.vertices[vi].packed_meta = (v.packed_meta & 0xff00_00ffu32) | (ns.to_u32() << 8u32) | (nb.to_u32() << 16u32)
+                }
+            }
+        }
+    }
+    // 2. Emit main-hand held items & armor plates (`S2C_SET_EQUIPMENT` slots 0, 2..5)
+    append_entity_equipped_items(mut mesh, world, reg)
+}
+
+/// Emits 3D main-hand equipped items (`S2C_SET_EQUIPMENT` slot 0) and armor shells (slots 2..5)
+/// for Zombies, Skeletons, Players, and Villagers using Mojang `textures/item/*.png` or block tiles.
 /// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer
 pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        if ent.item_state == 0u16 { continue }
-        if ent.entity_type != ENTITY_TYPE_ZOMBIE && ent.entity_type != ENTITY_TYPE_PLAYER && ent.entity_type != ENTITY_TYPE_VILLAGER { continue }
+        let is_hum = ent.entity_type == ENTITY_TYPE_ZOMBIE || ent.entity_type == ENTITY_TYPE_SKELETON || ent.entity_type == ENTITY_TYPE_PLAYER || ent.entity_type == ENTITY_TYPE_VILLAGER
+        if !is_hum { continue }
+        let (sky8, blk8) = sample_entity_eye_light(world, ent)
+        let ex = ent.x.to_f32(); let ey = ent.y.to_f32(); let ez = ent.z.to_f32()
+        // Armor slots (bits 4..7: boots, leggings, chestplate, helmet)
+        let armor_tid = reg.model_for_state(STATE_STONE).tile_up
+        let a_tid = if armor_tid != 0u32 { armor_tid } else { TILE_ITEM_IRON_INGOT }
+        if (ent.beam_flags & 128u8) != 0u8 { push_armor_shell_box(mut mesh, ex, ey + 1.44f32, ey + 1.98f32, ez, 0.28f32, 0.28f32, a_tid, sky8, blk8) }
+        if (ent.beam_flags & 64u8) != 0u8 { push_armor_shell_box(mut mesh, ex, ey + 0.74f32, ey + 1.44f32, ez, 0.28f32, 0.16f32, a_tid, sky8, blk8) }
+        if (ent.beam_flags & 48u8) != 0u8 { push_armor_shell_box(mut mesh, ex, ey + 0.04f32, ey + 0.72f32, ez, 0.26f32, 0.15f32, a_tid, sky8, blk8) }
+        if ent.item_state == 0u16 || ent.entity_type == ENTITY_TYPE_SKELETON { continue }
         let tid = if ent.item_state >= 30_000u16 {
             (ent.item_state - 30_000u16).to_u32()
         } else {
@@ -939,13 +1020,12 @@ pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg:
         let yaw = ent.yaw_deg * 0.017453292f32
         let sy = std.f32.sin(yaw); let cy = std.f32.cos(yaw)
         let fx = -sy; let fz = cy; let rx = -cy; let rz = -sy
-        let hx = ent.x.to_f32() + rx * 0.36f32 + fx * 0.42f32
-        let hy = ent.y.to_f32() + 0.92f32
-        let hz = ent.z.to_f32() + rz * 0.36f32 + fz * 0.42f32
+        let hx = ex + rx * 0.36f32 + fx * 0.42f32
+        let hy = ey + 0.92f32
+        let hz = ez + rz * 0.36f32 + fz * 0.42f32
         let sz = 0.34f32
-        let (sl, bl) = world.get_light(floor_f32_to_i32(hx), floor_f32_to_i32(hy), floor_f32_to_i32(hz))
         let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
-        let meta = 6u32 | (2u32 << 3u32) | (1u32 << 5u32) | (vanilla_light_to_u8(sl.to_f32()).to_u32() << 8u32) | (vanilla_light_to_u8(bl.to_f32()).to_u32() << 16u32)
+        let meta = 6u32 | (2u32 << 3u32) | (1u32 << 5u32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
         let b0 = mesh.vertices.len().to_u32()
         mesh.vertices.push(Vertex { x: hx - fx * sz, y: hy - sz, z: hz - fz * sz, u: 0.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
         mesh.vertices.push(Vertex { x: hx + fx * sz, y: hy - sz, z: hz + fz * sz, u: 1.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
