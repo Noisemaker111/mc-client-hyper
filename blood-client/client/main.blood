@@ -1285,14 +1285,11 @@ priv fn run_interactive_window_client(
                     cam.position = phys.eye_pos()
                 }
             }
-            if conn.combat.has_pending_vel {
-                phys.vel = conn.combat.pending_vel
-                conn.combat.has_pending_vel = false
-            }
+            if conn.combat.has_pending_vel { phys.vel = conn.combat.pending_vel; conn.combat.has_pending_vel = false }
+            if conn.combat.abilities_synced { phys.flying = (conn.combat.abilities_flags & 2u8) != 0u8; conn.combat.abilities_synced = false }
+            if conn.combat.has_forced_hotbar { selected_slot = conn.combat.forced_hotbar_slot; conn.combat.has_forced_hotbar = false }
         }
-
-        let now = std.sys.Clock.now()
-        let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
+        let now = std.sys.Clock.now(); let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
         let _ = assets.tick_animations_gpu(mc_tick)
         let raw_dt = ns_to_ms(now - last_frame_ns) / 1000.0
         last_frame_ns = now
@@ -1339,7 +1336,9 @@ priv fn run_interactive_window_client(
                     connected = conn.send_player_input(sw, fw, st.up, st.down)
                 }
             } else if world.loaded_chunks.len() > 0u64 {
+                let was_fly = phys.flying
                 phys.step(world, assets.registry, cam.flat_forward(), cam.right(), PlayerControlInput { forward: st.forward, backward: st.backward, left: st.left, right: st.right, jump_up: st.up, sneak_down: st.down, sprint: st.sprint, toggle_fly: st.toggle_fly, dt_sec: dt })
+                if phys.flying != was_fly && connected && conn.phase == ClientPhase.Play { connected = conn.send_player_abilities(phys.flying) }
                 phys.feet_pos = conn.combat.clamp_to_world_border(phys.feet_pos); cam.position = phys.eye_pos()
             }
         }

@@ -329,10 +329,8 @@ static int upload_pooled_buf(int use_pool, ArenaPage *pages, uint32_t *page_coun
     *buf = NULL; *pooled = 0; *off = 0; *cap = aligned;
     if (use_pool && alloc_from_arena(pages, page_count, page_bytes, usage, aligned, buf, off)) *pooled = 1;
     else if (!(*buf = create_buf(aligned, usage, NULL, 0))) return 0;
-    g_api.wgpuQueueWriteBuffer(g_host.queue, *buf, *off, data, (dlen + 3u) & ~3u);
-    return 1;
+    g_api.wgpuQueueWriteBuffer(g_host.queue, *buf, *off, data, (dlen + 3u) & ~3u); return 1;
 }
-
 int32_t wgpu_host_upload_mesh_slot(uint32_t slot, const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount, uint32_t is_u16) {
     if (!g_host.device || slot >= MAX_MESH_SLOTS) return -1;
     if (!icount || !verts || !inds || !vlen || !ilen) { release_mesh_slot(slot); return 0; }
@@ -341,21 +339,16 @@ int32_t wgpu_host_upload_mesh_slot(uint32_t slot, const uint8_t *verts, size_t v
     if (!upload_pooled_buf(use_pool, g_host.vbo_pages, &g_host.vbo_page_count, VBO_PAGE_BYTES, WGPUBufferUsage_Vertex, verts, vlen, v_al, &ms->vbo, &ms->vbo_offset, &ms->vbo_cap, &ms->vbo_pooled)) { release_mesh_slot(slot); return -2; }
     if (!upload_pooled_buf(use_pool, g_host.ibo_pages, &g_host.ibo_page_count, IBO_PAGE_BYTES, WGPUBufferUsage_Index, inds, ilen, i_al, &ms->ibo, &ms->ibo_offset, &ms->ibo_cap, &ms->ibo_pooled)) { release_mesh_slot(slot); return -3; }
     ms->vbo_size = v_al; ms->ibo_size = i_al; ms->index_count = icount; ms->index_fmt = is_u16 ? WGPUIndexFormat_Uint16 : WGPUIndexFormat_Uint32; ms->active = 1;
-    if (slot + 1u > g_host.max_slot_used) g_host.max_slot_used = slot + 1u;
-    return 0;
+    if (slot + 1u > g_host.max_slot_used) g_host.max_slot_used = slot + 1u; return 0;
 }
-
 int32_t wgpu_host_clear_mesh_slot(uint32_t slot) { if (!g_host.device || slot >= MAX_MESH_SLOTS) return -1; release_mesh_slot(slot); return 0; }
 int32_t wgpu_host_flush_uploads(void) { if (!g_host.device || !g_host.queue) return -1; g_api.wgpuQueueSubmit(g_host.queue, 0, NULL); g_api.wgpuDevicePoll(g_host.device, WGPU_TRUE, NULL); return 0; }
-
 int32_t wgpu_host_set_pass_draw_list(uint32_t pass_id, const uint8_t *slots_le, size_t len, uint32_t count) {
     if (!g_host.device || pass_id >= NUM_DRAW_PASSES) return -1;
     if (!count || !slots_le || len < (size_t)count * 4u) { g_host.pass_counts[pass_id] = 0; g_host.pass_active[pass_id] = (!count && slots_le) ? 1u : 0u; return 0; }
     if (count > MAX_MESH_SLOTS) count = MAX_MESH_SLOTS;
-    memcpy(g_host.pass_lists[pass_id], slots_le, (size_t)count * 4u); g_host.pass_counts[pass_id] = count; g_host.pass_active[pass_id] = 1u;
-    return 0;
+    memcpy(g_host.pass_lists[pass_id], slots_le, (size_t)count * 4u); g_host.pass_counts[pass_id] = count; g_host.pass_active[pass_id] = 1u; return 0;
 }
-
 int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount) {
     if (!g_host.device) return -1;
     g_host.hud_index_count = 0; if (!icount || !verts || !inds || !vlen || !ilen) return 0;
@@ -363,7 +356,6 @@ int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *i
     if (!upload_dynamic_buf(&g_host.hud_ibo, &g_host.hud_ibo_cap, 8192u, WGPUBufferUsage_Index, inds, ilen)) return -2;
     g_host.hud_index_count = icount; return 0;
 }
-
 int32_t wgpu_host_upload_instances(uint32_t kind, const uint8_t *instances, size_t ilen, uint32_t count) {
     if (!g_host.device || kind >= 2u) return -1;
     if (!count || !instances || ilen < (size_t)count * 32u) { g_host.inst_count[kind] = 0; return 0; }

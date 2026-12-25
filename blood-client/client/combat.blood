@@ -5,12 +5,15 @@ namespace voxel_client
 pub const S2C_ANIMATE: i32 = 0x03
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
+pub const C2S_PLAYER_ABILITIES: i32 = 0x23
 pub const C2S_PLAYER_INPUT: i32 = 0x26
+pub const S2C_COOLDOWN: i32 = 0x17
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
 pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const S2C_HURT_ANIMATION: i32 = 0x24
 pub const S2C_INITIALIZE_BORDER: i32 = 0x25
 pub const S2C_LEVEL_EVENT: i32 = 0x28
+pub const S2C_PLAYER_ABILITIES: i32 = 0x38
 pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
 pub const S2C_REMOVE_MOB_EFFECT: i32 = 0x43
 pub const S2C_SET_ACTION_BAR_TEXT: i32 = 0x4c
@@ -75,6 +78,16 @@ pub struct CombatSyncState {
     pub border_cx: f64
     pub border_cz: f64
     pub border_half_size: f64
+    pub abilities_flags: u8
+    pub abilities_synced: bool
+    pub abilities_updates: u64
+    pub fly_speed: f32
+    pub walk_speed: f32
+    pub cooldown_events: u64
+    pub last_cooldown_item: i32
+    pub last_cooldown_sec: f32
+    pub has_forced_hotbar: bool
+    pub forced_hotbar_slot: u32
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -113,12 +126,33 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         border_updates: 0u64,
         title_fade_in: 10, title_stay: 70, title_fade_out: 20,
         border_cx: 0.0, border_cz: 0.0, border_half_size: 29_999_984.0,
+        abilities_flags: 0u8, abilities_synced: false, abilities_updates: 0u64,
+        fly_speed: 0.05f32, walk_speed: 0.1f32,
+        cooldown_events: 0u64, last_cooldown_item: 0, last_cooldown_sec: 0.0f32,
+        has_forced_hotbar: false, forced_hotbar_slot: 0u32,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
         player_dead: false,
         equipment_updates: 0u64,
     }
+}
+
+/// Builds Play C2S `PlayerAbilities` (`0x23`, protocol 767) payload (`flags = 0x02` if flying).
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerAbilitiesPacket
+pub fn build_player_abilities_payload(flying: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(if flying { 2u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PlayerAbilities (0x23)` to notify the server on flight state changes.
+/// @derived net/minecraft/client/player/LocalPlayer.onUpdateAbilities
+pub fn McClientConn.send_player_abilities(mut conn: McClientConn, flying: bool) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_player_abilities_payload(flying)
+    queue_packet(mut conn.tx, C2S_PLAYER_ABILITIES, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
 /// Clamps horizontal player position `(x, z)` inside the active server WorldBorder.
@@ -269,6 +303,10 @@ pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
 /// camera roll angle in radians (up to `14 deg * sin(t^2 * pi)`).
 /// @derived net/minecraft/client/renderer/GameRenderer.bobHurt
 pub fn CombatSyncState.step_hurt_tilt(mut combat: CombatSyncState, dt_sec: f32) -> f32 {
+    if combat.last_cooldown_sec > 0.0f32 {
+        combat.last_cooldown_sec -= dt_sec
+        if combat.last_cooldown_sec < 0.0f32 { combat.last_cooldown_sec = 0.0f32 }
+    }
     if combat.hurt_flash_sec <= 0.0f32 { return 0.0f32 }
     combat.hurt_flash_sec -= dt_sec
     if combat.hurt_flash_sec < 0.0f32 { combat.hurt_flash_sec = 0.0f32 }
@@ -643,6 +681,36 @@ pub fn apply_combat_play_packet(
                     else if eff_id == MOB_EFFECT_JUMP_BOOST { combat.jump_amp = -1i8 }
                     else if eff_id == MOB_EFFECT_NIGHT_VISION { combat.has_night_vision = false }
                 }
+            }
+        }
+        return true
+    }
+    if pid == S2C_PLAYER_ABILITIES {
+        if (try mc_read_u8(raw, 0u64)) is .Ok((fl, p1)) {
+            if (try mc_read_f32_be(raw, p1)) is .Ok((fs, p2)) {
+                if (try mc_read_f32_be(raw, p2)) is .Ok((ws, _p3)) {
+                    combat.abilities_flags = fl; combat.fly_speed = fs; combat.walk_speed = ws
+                    combat.abilities_synced = true; combat.abilities_updates += 1u64
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_COOLDOWN {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((item_id, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((dur_ticks, _p2)) {
+                combat.cooldown_events += 1u64
+                combat.last_cooldown_item = item_id
+                combat.last_cooldown_sec = if dur_ticks > 0 { dur_ticks.to_f32() / 20.0f32 } else { 0.0f32 }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_HELD_ITEM {
+        if (try mc_read_u8(raw, 0u64)) is .Ok((slot, _p1)) {
+            if slot <= 8u8 {
+                combat.forced_hotbar_slot = slot.to_u32()
+                combat.has_forced_hotbar = true
             }
         }
         return true
@@ -1034,4 +1102,20 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert apply_combat_play_packet(S2C_SET_BORDER_SIZE, bd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     let clamped = cs.clamp_to_world_border(math.Vec3.new(200.0f32, 64.0f32, -200.0f32))
     assert clamped.x < 50.0f32 && clamped.z > -50.0f32
+
+    // Wave 14: PlayerAbilities (0x38/0x23), Cooldown (0x17), and SetHeldItem (0x53)
+    let pa_c2s = build_player_abilities_payload(true)
+    assert pa_c2s.len() == 1u64 && pa_c2s[0u64] == 2u8
+    let pa_s2c = std.bytes.Bytes.with_capacity(12u64)
+    pa_s2c.push_byte(0x0fu8); mc_write_f32_be(mut pa_s2c, 0.05f32); mc_write_f32_be(mut pa_s2c, 0.1f32)
+    assert apply_combat_play_packet(S2C_PLAYER_ABILITIES, pa_s2c.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.abilities_synced && (cs.abilities_flags & 2u8) != 0u8 && cs.abilities_updates == 1u64
+    let cd_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut cd_b, 921); mc_write_varint(mut cd_b, 20) // ender_pearl 1.0s cooldown
+    assert apply_combat_play_packet(S2C_COOLDOWN, cd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.cooldown_events == 1u64 && cs.last_cooldown_item == 921 && cs.last_cooldown_sec > 0.95f32
+    let hi_b = std.bytes.Bytes.with_capacity(4u64)
+    hi_b.push_byte(5u8)
+    assert apply_combat_play_packet(S2C_SET_HELD_ITEM, hi_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.has_forced_hotbar && cs.forced_hotbar_slot == 5u32
 }
