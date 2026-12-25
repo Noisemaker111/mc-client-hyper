@@ -47,12 +47,7 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_KEYDOWN: case WM_SYSKEYDOWN:
-            if (g_win.chat_mode) {
-                if (wp == VK_ESCAPE) { g_win.chat_mode = 0; push_chat_byte(0x1Bu); }
-                else if (wp == VK_RETURN) { g_win.chat_mode = 0; push_chat_byte(0x0Du); }
-                else if (wp == VK_BACK) push_chat_byte(0x08u);
-                return 0;
-            }
+            if (g_win.chat_mode) { if (wp == VK_ESCAPE) { g_win.chat_mode = 0; push_chat_byte(0x1Bu); } else if (wp == VK_RETURN) { g_win.chat_mode = 0; push_chat_byte(0x0Du); } else if (wp == VK_BACK) push_chat_byte(0x08u); return 0; }
             if (wp == VK_ESCAPE) { set_capture_mode(0); g_win.escape_pressed = 1; return 0; }
             if ((lp & 0x40000000) == 0) {
                 if (wp == 'T' || wp == VK_OEM_2) { set_capture_mode(0); g_win.keys = 0; g_win.chat_mode = 1; push_chat_byte(wp == 'T' ? 0x02u : 0x03u); return 0; }
@@ -62,10 +57,7 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             g_win.keys |= vk_to_bit(wp); return 0;
         case WM_CHAR:
-            if (g_win.chat_mode && wp >= 32 && wp <= 126) {
-                if (g_win.chat_len > 0 && (g_win.chat_queue[g_win.chat_len - 1] == 0x02u || g_win.chat_queue[g_win.chat_len - 1] == 0x03u) && (wp == 't' || wp == 'T' || wp == '/')) return 0;
-                push_chat_byte((uint8_t)wp);
-            }
+            if (g_win.chat_mode && wp >= 32 && wp <= 126 && !(g_win.chat_len > 0 && (g_win.chat_queue[g_win.chat_len - 1] == 0x02u || g_win.chat_queue[g_win.chat_len - 1] == 0x03u) && (wp == 't' || wp == 'T' || wp == '/'))) push_chat_byte((uint8_t)wp);
             return 0;
         case WM_KEYUP: case WM_SYSKEYUP: g_win.keys &= ~vk_to_bit(wp); return 0;
         case WM_LBUTTONDOWN:
@@ -128,14 +120,11 @@ int32_t win32_window_poll(uint8_t *out, size_t out_len) {
 
 int32_t win32_window_poll_chat(uint8_t *out, size_t out_len) {
     if (!out || !out_len || !g_win.chat_len) return 0;
-    size_t n = g_win.chat_len < out_len ? g_win.chat_len : out_len;
-    memcpy(out, g_win.chat_queue, n); g_win.chat_len = 0; return (int32_t)n;
+    size_t n = g_win.chat_len < out_len ? g_win.chat_len : out_len; memcpy(out, g_win.chat_queue, n); g_win.chat_len = 0; return (int32_t)n;
 }
-
 int32_t win32_window_set_title(const uint8_t *title, size_t title_len) {
     if (!g_win.hwnd) return -1;
-    wchar_t wt[256]; utf8_to_wide(title, title_len, wt, 256);
-    return SetWindowTextW(g_win.hwnd, wt) ? 0 : -1;
+    wchar_t wt[256]; utf8_to_wide(title, title_len, wt, 256); return SetWindowTextW(g_win.hwnd, wt) ? 0 : -1;
 }
 
 uint64_t win32_window_hinstance(void) { return (uint64_t)(uintptr_t)g_win.hinst; }

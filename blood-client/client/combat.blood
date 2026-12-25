@@ -21,6 +21,7 @@ pub const S2C_HURT_ANIMATION: i32 = 0x24
 pub const S2C_INITIALIZE_BORDER: i32 = 0x25
 pub const S2C_LEVEL_EVENT: i32 = 0x28
 pub const S2C_LEVEL_PARTICLES: i32 = 0x29
+pub const S2C_LIGHT_UPDATE: i32 = 0x2a
 pub const S2C_PLAYER_ABILITIES: i32 = 0x38
 pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
 pub const S2C_REMOVE_MOB_EFFECT: i32 = 0x43
@@ -101,6 +102,7 @@ pub struct CombatSyncState {
     pub last_pickup_amount: i32
     pub explosion_events: u64
     pub particle_events: u64
+    pub light_updates: u64
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -144,7 +146,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         cooldown_events: 0u64, last_cooldown_item: 0, last_cooldown_sec: 0.0f32,
         has_forced_hotbar: false, forced_hotbar_slot: 0u32,
         pickup_events: 0u64, last_pickup_amount: 0,
-        explosion_events: 0u64, particle_events: 0u64,
+        explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
@@ -627,6 +629,83 @@ pub fn decode_sound_packet(pid: i32, raw: [u8]) -> (i32, f32, f32) fails { NetEr
     (sound_id, vol, pitch)
 }
 
+/// Decodes Protocol 767 `S2C_LIGHT_UPDATE (0x2A)` and applies live sky/block light nibble arrays
+/// directly to loaded sections in `world`, marking modified columns dirty for immediate re-meshing.
+/// @derived net/minecraft/network/protocol/game/ClientboundLightUpdatePacket
+pub fn apply_light_update_packet(raw: [u8], mut world: VoxelWorld) -> u64 fails { NetError } {
+    let (cx, p1) = mc_read_varint(raw, 0u64)?
+    let (cz, p2) = mc_read_varint(raw, p1)?
+    let (sky_mask, m1) = read_bitset_u64(raw, p2)?
+    let (blk_mask, m2) = read_bitset_u64(raw, m1)?
+    let (empty_sky_mask, m3) = read_bitset_u64(raw, m2)?
+    let (empty_blk_mask, m4) = read_bitset_u64(raw, m3)?
+    let total_bits: u64 = 26u64
+    let updated: u64 = 0u64
+
+    // Clear empty sky/block light sections
+    for b in 1u64..=24u64 {
+        let sy = (b - 1u64).to_i32() - 4
+        let sk = SectionKey { cx, sy, cz }
+        if bitset_is_set(empty_sky_mask.view_of(), b) {
+            if world.sections.remove(sk) is .Some(sec) { sec.fill_sky = 0u8; sec.sky_light = []; world.sections.insert(sk, move sec); updated += 1u64 }
+        }
+        if bitset_is_set(empty_blk_mask.view_of(), b) {
+            if world.sections.remove(sk) is .Some(sec) { sec.fill_blk = 0u8; sec.block_light = []; world.sections.insert(sk, move sec); updated += 1u64 }
+        }
+    }
+
+    // Apply SkyLight 2048-byte arrays
+    let (sky_cnt, scur) = mc_read_varint(raw, m4)?
+    if sky_cnt < 0 || sky_cnt > 64 { fail .InvalidLength }
+    let sbit: u64 = 0u64
+    for _ in 0u64..sky_cnt.to_u64() {
+        let (alen, astart) = mc_read_varint(raw, scur)?
+        if alen < 0 { fail .InvalidLength }
+        let aend = astart + alen.to_u64()
+        if aend > raw.len() { fail .Truncated }
+        scur = aend
+        while sbit < total_bits && !bitset_is_set(sky_mask.view_of(), sbit) { sbit += 1u64 }
+        let mb = sbit; sbit += 1u64
+        if alen.to_u64() == LIGHT_ARRAY_BYTES && mb >= 1u64 && mb <= 24u64 {
+            let sk = SectionKey { cx, sy: (mb - 1u64).to_i32() - 4, cz }
+            if world.sections.remove(sk) is .Some(sec) {
+                sec.ensure_sky_dense()
+                let dst = sec.sky_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+                for bi in 0u64..LIGHT_ARRAY_BYTES { dst[bi] = raw[astart + bi] }
+                world.sections.insert(sk, move sec)
+                updated += 1u64
+            }
+        }
+    }
+
+    // Apply BlockLight 2048-byte arrays
+    let (blk_cnt, bcur) = mc_read_varint(raw, scur)?
+    if blk_cnt < 0 || blk_cnt > 64 { fail .InvalidLength }
+    let bbit: u64 = 0u64
+    for _ in 0u64..blk_cnt.to_u64() {
+        let (alen, astart) = mc_read_varint(raw, bcur)?
+        if alen < 0 { fail .InvalidLength }
+        let aend = astart + alen.to_u64()
+        if aend > raw.len() { fail .Truncated }
+        bcur = aend
+        while bbit < total_bits && !bitset_is_set(blk_mask.view_of(), bbit) { bbit += 1u64 }
+        let mb = bbit; bbit += 1u64
+        if alen.to_u64() == LIGHT_ARRAY_BYTES && mb >= 1u64 && mb <= 24u64 {
+            let sk = SectionKey { cx, sy: (mb - 1u64).to_i32() - 4, cz }
+            if world.sections.remove(sk) is .Some(sec) {
+                sec.ensure_blk_dense()
+                let dst = sec.block_light.items.slice_mut(0u64, LIGHT_ARRAY_BYTES)
+                for bi in 0u64..LIGHT_ARRAY_BYTES { dst[bi] = raw[astart + bi] }
+                world.sections.insert(sk, move sec)
+                updated += 1u64
+            }
+        }
+    }
+
+    if updated > 0u64 { let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz }) }
+    updated
+}
+
 /// Applies Play S2C combat/sync packets (`SetChunkCacheRadius`, `SetEntityMotion`, `HurtAnimation`,
 /// `DamageEvent`, `SetEquipment`) to live client state and tracked remote entities.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
@@ -823,6 +902,12 @@ pub fn apply_combat_play_packet(
                     }
                 }
             }
+        }
+        return true
+    }
+    if pid == S2C_LIGHT_UPDATE {
+        if (try apply_light_update_packet(raw, mut world)) is .Ok(cnt) {
+            combat.light_updates += cnt
         }
         return true
     }
@@ -1266,4 +1351,25 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
         forward: true, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
     })
     assert lphys.feet_pos.y > 64.15f32 && is_lava_state(STATE_LAVA)
+
+    // Wave 17: S2C_LIGHT_UPDATE (0x2A) live block/sky light updates & Slime/SoulSand/Cobweb physics
+    let lu_b = std.bytes.Bytes.with_capacity(2100u64)
+    mc_write_varint(mut lu_b, 0); mc_write_varint(mut lu_b, 0) // cx=0, cz=0
+    mc_write_varint(mut lu_b, 0) // sky_mask empty
+    mc_write_varint(mut lu_b, 1); mc_write_i64_be(mut lu_b, 1i64 << 9i64) // blk_mask bit 9 -> sy=4 (y=64..79)
+    mc_write_varint(mut lu_b, 0); mc_write_varint(mut lu_b, 0) // empty masks
+    mc_write_varint(mut lu_b, 0) // 0 sky arrays
+    mc_write_varint(mut lu_b, 1); mc_write_varint(mut lu_b, 2048) // 1 block light array
+    for _ in 0u64..2048u64 { lu_b.push_byte(0xeeu8) }
+    assert apply_combat_play_packet(S2C_LIGHT_UPDATE, lu_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    let (_sl, bl) = w.get_light(0, 64, 0)
+    assert cs.light_updates == 1u64 && bl == 14u8
+    // Slime block bounce on fall landing
+    let _ = w.set_block(1, 63, 1, STATE_SLIME_BLOCK)
+    let sphys = PlayerPhysics.new(math.Vec3.new(1.5f32, 64.1f32, 1.5f32), false)
+    sphys.vel.y = -10.0f32
+    sphys.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+        forward: false, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+    })
+    assert sphys.vel.y > 7.0f32
 }

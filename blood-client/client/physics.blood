@@ -23,6 +23,10 @@ pub const PLAYER_WATER_MAX_SINK: f32 = 2.4f32
 pub const PLAYER_FLY_SPEED: f32 = 11.5f32
 pub const PLAYER_FLY_SPRINT_SPEED: f32 = 24.0f32
 pub const DOUBLE_TAP_FLY_WINDOW_SEC: f32 = 0.32f32
+pub const STATE_COBWEB: u16 = 2_004u16
+pub const STATE_SOUL_SAND: u16 = 5_850u16
+pub const STATE_SLIME_BLOCK: u16 = 10_364u16
+pub const STATE_HONEY_BLOCK: u16 = 19_445u16
 
 /// Exact floor of a finite `f32` to signed `i32`.
 /// @derived net/minecraft/util/Mth.floor & net/minecraft/client/multiplayer/ClientLevel
@@ -728,6 +732,10 @@ pub fn PlayerPhysics.step(
     let in_water = !p.flying && aabb_in_water(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
     let in_lava = !p.flying && !in_water && aabb_in_lava(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
     let on_ladder = !p.flying && !in_water && !in_lava && aabb_on_climbable(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
+    let feet_bx = floor_f32_to_i32(p.feet_pos.x); let feet_by = floor_f32_to_i32(p.feet_pos.y); let feet_bz = floor_f32_to_i32(p.feet_pos.z)
+    let in_cobweb = !p.flying && (world.get_block(feet_bx, feet_by, feet_bz) == STATE_COBWEB || world.get_block(feet_bx, feet_by + 1, feet_bz) == STATE_COBWEB)
+    let ground_st = world.get_block(feet_bx, floor_f32_to_i32(p.feet_pos.y - 0.1f32), feet_bz)
+    let surface_mult: f32 = if in_cobweb { 0.25f32 } else if ground_st == STATE_SOUL_SAND || ground_st == STATE_HONEY_BLOCK { 0.4f32 } else { 1.0f32 }
     let speed: f32 = if p.flying {
         if input.sprint { PLAYER_FLY_SPRINT_SPEED } else { PLAYER_FLY_SPEED }
     } else if in_water {
@@ -742,7 +750,7 @@ pub fn PlayerPhysics.step(
         PLAYER_WALK_SPEED
     }
 
-    let eff_speed = if p.flying { speed } else { speed * p.speed_mult }
+    let eff_speed = if p.flying { speed } else { speed * p.speed_mult * surface_mult }
     p.vel.x = wish_horiz.x * eff_speed
     p.vel.z = wish_horiz.z * eff_speed
 
@@ -751,6 +759,9 @@ pub fn PlayerPhysics.step(
         if input.jump_up { vy += speed * 0.75f32 }
         if input.sneak_down { vy -= speed * 0.75f32 }
         p.vel.y = vy
+        p.on_ground = false
+    } else if in_cobweb {
+        p.vel.y = if input.jump_up { 1.2f32 } else { -0.5f32 }
         p.on_ground = false
     } else if on_ladder {
         if input.jump_up || input.forward { p.vel.y = 4.0f32 }
@@ -773,7 +784,8 @@ pub fn PlayerPhysics.step(
         p.on_ground = false
     } else {
         if input.jump_up && p.on_ground {
-            p.vel.y = PLAYER_JUMP_SPEED + p.jump_boost
+            let j_scale: f32 = if ground_st == STATE_HONEY_BLOCK { 0.5f32 } else { 1.0f32 }
+            p.vel.y = (PLAYER_JUMP_SPEED + p.jump_boost) * j_scale
             p.on_ground = false
         }
         p.vel.y -= PLAYER_GRAVITY * dt
@@ -782,11 +794,17 @@ pub fn PlayerPhysics.step(
         }
     }
 
+    let pre_vy = p.vel.y
     let dy = p.vel.y * dt
     let (ny, hit_y, landed) = resolve_axis_y(world, reg, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dy)
     p.feet_pos.y = ny
     if hit_y {
-        p.vel.y = 0.0f32
+        let land_st = world.get_block(floor_f32_to_i32(p.feet_pos.x), floor_f32_to_i32(ny - 0.1f32), floor_f32_to_i32(p.feet_pos.z))
+        if landed && !p.sneaking && pre_vy < -3.0f32 && land_st == STATE_SLIME_BLOCK {
+            p.vel.y = -pre_vy * 0.8f32
+        } else {
+            p.vel.y = 0.0f32
+        }
     }
     if p.flying {
         p.on_ground = false
@@ -834,10 +852,14 @@ pub fn make_minimal_physics_registry() -> BakedRegistry {
     let solid = BakedBlockModel.air()
     solid.is_solid_collider = true
     solid.is_opaque_occluder = true
-    let s2m: Vec<u16> = Vec.with_capacity(STATE_WATER.to_u64() + 16u64)
-    for _ in 0u64..(STATE_WATER.to_u64() + 16u64) { s2m.push(0u16) }
+    let n = STATE_HONEY_BLOCK.to_u64() + 1u64
+    let s2m: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0u64..n { s2m.push(0u16) }
     s2m[STATE_STONE.to_u64()] = 1u16
     s2m[STATE_GRASS_BLOCK.to_u64()] = 1u16
+    s2m[STATE_SOUL_SAND.to_u64()] = 1u16
+    s2m[STATE_SLIME_BLOCK.to_u64()] = 1u16
+    s2m[STATE_HONEY_BLOCK.to_u64()] = 1u16
     BakedRegistry {
         state_to_model: s2m,
         models: [BakedBlockModel.air(), solid],
