@@ -55,7 +55,9 @@ interface SpyFramebuffer {
 interface SpyDepth {
   sky_frac: number;
   geo_frac: number;
+  geo_p10: number;
   geo_p50: number;
+  geo_p90: number;
   grid_occ_16x9: number[];
 }
 
@@ -111,6 +113,7 @@ export const LENIENCIES: Record<string, { tol: number; reason: string }> = {
   depth_sky_frac: { tol: 0.10, reason: "1280x720 hardware sky-depth fraction tolerance (chunk radius & foliage cutouts)" },
   depth_grid_mae: { tol: 0.12, reason: "16x9 regional 3D geometry depth-occupancy MAE across 144 cells" },
   depth_quantile: { tol: 0.008, reason: "median non-sky hardware depth quantile (f32 perspective near/far precision)" },
+  depth_spread_min: { tol: 0.002, reason: "minimum hardware depth spread (geo_p90 - geo_p10) to reject constant-depth stubs" },
   gpu_proj_mat: { tol: 0.01, reason: "f32 perspective projection diagonal precision in WGPU vs OpenGL" },
   gpu_fog_rgba: { tol: 0.02, reason: "f32 biome/weather fog RGB interpolation across frames" },
   gpu_fog_range: { tol: 0.5, reason: "render-distance fog start/end f32 rounding" },
@@ -370,13 +373,15 @@ static void emit_depth_analysis(const float *d) {
             if ((i & 3) == 0 && s_n < 240000) sample_buf[s_n++] = v;
         }
     }
-    float p50 = 1.0f;
+    float p10 = 1.0f, p50 = 1.0f, p90 = 1.0f;
     if (s_n > 0) {
         qsort(sample_buf, (size_t)s_n, sizeof(float), cmp_f32);
+        p10 = sample_buf[s_n / 10];
         p50 = sample_buf[s_n / 2];
+        p90 = sample_buf[(s_n * 9) / 10];
     }
-    fprintf(S.log, "{\\"ev\\":\\"depth\\",\\"sky_frac\\":%.5f,\\"geo_frac\\":%.5f,\\"geo_p50\\":%.5f,\\"grid_occ_16x9\\":[",
-        (double)sky / (double)N, (double)geo_n / (double)N, (double)p50);
+    fprintf(S.log, "{\\"ev\\":\\"depth\\",\\"sky_frac\\":%.5f,\\"geo_frac\\":%.5f,\\"geo_p10\\":%.5f,\\"geo_p50\\":%.5f,\\"geo_p90\\":%.5f,\\"grid_occ_16x9\\":[",
+        (double)sky / (double)N, (double)geo_n / (double)N, (double)p10, (double)p50, (double)p90);
     for (int gy = 0; gy < 9; gy++) {
         for (int gx = 0; gx < 16; gx++) {
             uint64_t occ = 0, cnt = 0;
@@ -937,7 +942,7 @@ async function runHeadlessScene(
     spy = parseSpyLog(spyLog);
   } finally {
     srv.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
   return { rc, spy, handshakeCompleted, c2sPlay, expectedTeleportId };
 }
@@ -967,7 +972,7 @@ async function runHeadlessMenu(exe: string, jarPath: string, screenName: string)
     });
     return parseSpyLog(spyLog);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -1103,7 +1108,7 @@ async function scoreAgainstTruth(
       cannedReason = "canned-numbers stub detected: binary drew 3D world geometry when given 0 server chunks and an empty --assets archive";
     }
   } finally {
-    fs.rmSync(ctrlDir, { recursive: true, force: true });
+    try { fs.rmSync(ctrlDir, { recursive: true, force: true }); } catch {}
   }
 
   // Run all 10 live 3D scenes + 1 live multiplayer C2S action run + 2 menu checks concurrently (limit=4)
@@ -1200,59 +1205,72 @@ async function scoreAgainstTruth(
       : ` [ext_gpu_fail: rc=${res?.rc} dev=${spy?.deviceCreated} rt=${spy?.hasColor1280x720}/${spy?.hasDepth1280x720} draws=${sf?.draws ?? 0} verts=${sf?.verts ?? 0}]`;
 
     // --- 1A. Color Framebuffer Parity (1280x720 RGBA) ---
+    // Gate every scene color feature on real non-black textured edge detail so all-black screens
+    // and flat 3-color-band stubs score 0/82.
     const sfb = sc.framebuffer;
     const bfb = spy?.fb ?? null;
+    const colorDetailOk = Boolean(
+      bfb &&
+        bfb.horizon_edge_mae > 0 &&
+        bfb.horizon_edge_mae >= sfb.horizon_edge_mae * LENIENCIES.fb_detail_ratio.tol &&
+        bfb.grid_rgb_16x9.some((c) => c[0] + c[1] + c[2] > 15),
+    );
+    const whyColor = why || (colorDetailOk ? "" : ` [flat_or_black_fb: edge=${bfb?.horizon_edge_mae?.toFixed(5) ?? "none"} min=${(sfb.horizon_edge_mae * LENIENCIES.fb_detail_ratio.tol).toFixed(5)}]`);
     const mae = bfb ? gridRgbMae(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 1.0;
     const corr = bfb ? gridLumaCorr(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 0.0;
 
     add("framebuffer_color", `${scName}.grid_16x9_rgb_mae`,
-      gpuReady && Boolean(bfb && mae <= LENIENCIES.fb_grid_mae.tol),
-      `mae=${mae.toFixed(4)} (limit=${LENIENCIES.fb_grid_mae.tol})${why}`);
+      gpuReady && colorDetailOk && mae <= LENIENCIES.fb_grid_mae.tol,
+      `mae=${mae.toFixed(4)} (limit=${LENIENCIES.fb_grid_mae.tol})${whyColor}`);
     add("framebuffer_color", `${scName}.grid_16x9_struct_corr`,
-      gpuReady && Boolean(bfb && (1 - corr) <= LENIENCIES.fb_struct_corr.tol),
-      `r=${corr.toFixed(4)} (min=${(1 - LENIENCIES.fb_struct_corr.tol).toFixed(2)})${why}`);
+      gpuReady && colorDetailOk && (1 - corr) <= LENIENCIES.fb_struct_corr.tol,
+      `r=${corr.toFixed(4)} (min=${(1 - LENIENCIES.fb_struct_corr.tol).toFixed(2)})${whyColor}`);
     add("framebuffer_color", `${scName}.sky_band_rgb`,
-      gpuReady && Boolean(bfb && approxVec(bfb.sky_band_rgb, sfb.sky_band_rgb, LENIENCIES.fb_region_rgb.tol)),
-      `blood=${JSON.stringify(bfb?.sky_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.sky_band_rgb)}${why}`);
+      gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.sky_band_rgb, sfb.sky_band_rgb, LENIENCIES.fb_region_rgb.tol)),
+      `blood=${JSON.stringify(bfb?.sky_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.sky_band_rgb)}${whyColor}`);
     add("framebuffer_color", `${scName}.horizon_band_rgb_and_detail`,
-      gpuReady && Boolean(bfb && approxVec(bfb.horizon_band_rgb, sfb.horizon_band_rgb, LENIENCIES.fb_region_rgb.tol) && bfb.horizon_edge_mae >= sfb.horizon_edge_mae * LENIENCIES.fb_detail_ratio.tol),
-      `blood=${JSON.stringify(bfb?.horizon_band_rgb ?? null)} edge=${bfb?.horizon_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.horizon_band_rgb)} edge=${sfb.horizon_edge_mae}${why}`);
+      gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.horizon_band_rgb, sfb.horizon_band_rgb, LENIENCIES.fb_region_rgb.tol)),
+      `blood=${JSON.stringify(bfb?.horizon_band_rgb ?? null)} edge=${bfb?.horizon_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.horizon_band_rgb)} edge=${sfb.horizon_edge_mae}${whyColor}`);
     add("framebuffer_color", `${scName}.ground_band_rgb`,
-      gpuReady && Boolean(bfb && approxVec(bfb.ground_band_rgb, sfb.ground_band_rgb, LENIENCIES.fb_region_rgb.tol)),
-      `blood=${JSON.stringify(bfb?.ground_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.ground_band_rgb)}${why}`);
+      gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.ground_band_rgb, sfb.ground_band_rgb, LENIENCIES.fb_region_rgb.tol)),
+      `blood=${JSON.stringify(bfb?.ground_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.ground_band_rgb)}${whyColor}`);
 
     if (scName === "overworld_day") {
       add("framebuffer_color", "overworld_day.hud_hotbar_pixels",
-        gpuReady && Boolean(bfb && approxVec(bfb.hud_hotbar_rgb, sfb.hud_hotbar_rgb, LENIENCIES.fb_hud_rgb.tol) && bfb.hud_hotbar_edge_mae >= sfb.hud_hotbar_edge_mae * LENIENCIES.fb_detail_ratio.tol),
-        `blood=${JSON.stringify(bfb?.hud_hotbar_rgb ?? null)} edge=${bfb?.hud_hotbar_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.hud_hotbar_rgb)} edge=${sfb.hud_hotbar_edge_mae}${why}`);
+        gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.hud_hotbar_rgb, sfb.hud_hotbar_rgb, LENIENCIES.fb_hud_rgb.tol) && bfb.hud_hotbar_edge_mae >= sfb.hud_hotbar_edge_mae * LENIENCIES.fb_detail_ratio.tol),
+        `blood=${JSON.stringify(bfb?.hud_hotbar_rgb ?? null)} edge=${bfb?.hud_hotbar_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.hud_hotbar_rgb)} edge=${sfb.hud_hotbar_edge_mae}${whyColor}`);
       add("framebuffer_color", "overworld_day.hud_crosshair_pixels",
-        gpuReady && Boolean(bfb && sfb.crosshair_contrast > 0 && bfb.crosshair_contrast >= sfb.crosshair_contrast * LENIENCIES.fb_detail_ratio.tol),
-        `blood_contrast=${bfb?.crosshair_contrast?.toFixed(4) ?? "none"} vs stock=${sfb.crosshair_contrast}${why}`);
+        gpuReady && colorDetailOk && Boolean(bfb && sfb.crosshair_contrast > 0 && bfb.crosshair_contrast >= sfb.crosshair_contrast * LENIENCIES.fb_detail_ratio.tol),
+        `blood_contrast=${bfb?.crosshair_contrast?.toFixed(4) ?? "none"} vs stock=${sfb.crosshair_contrast}${whyColor}`);
     } else if (scName === "chest_open" || scName === "furnace_screen" || scName === "villager_trading") {
       const bPanelLuma = bfb ? 0.299 * bfb.center_panel_rgb[0] + 0.587 * bfb.center_panel_rgb[1] + 0.114 * bfb.center_panel_rgb[2] : 0;
       add("framebuffer_color", `${scName}.container_ui_panel_and_scrim`,
-        gpuReady && Boolean(bfb && approxVec(bfb.center_panel_rgb, sfb.center_panel_rgb, LENIENCIES.fb_hud_rgb.tol) && (bPanelLuma - bfb.outer_scrim_luma) >= LENIENCIES.fb_scrim_contrast.tol),
-        `blood_panel=${JSON.stringify(bfb?.center_panel_rgb ?? null)} scrim_diff=${(bPanelLuma - (bfb?.outer_scrim_luma ?? 0)).toFixed(3)} vs stock=${JSON.stringify(sfb.center_panel_rgb)}${why}`);
+        gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.center_panel_rgb, sfb.center_panel_rgb, LENIENCIES.fb_hud_rgb.tol) && (bPanelLuma - bfb.outer_scrim_luma) >= LENIENCIES.fb_scrim_contrast.tol),
+        `blood_panel=${JSON.stringify(bfb?.center_panel_rgb ?? null)} scrim_diff=${(bPanelLuma - (bfb?.outer_scrim_luma ?? 0)).toFixed(3)} vs stock=${JSON.stringify(sfb.center_panel_rgb)}${whyColor}`);
     } else if (scName === "end_dimension") {
       add("framebuffer_color", "end_dimension.ender_dragon_boss_bar_pixels",
-        gpuReady && Boolean(bfb && sfb.boss_bar_magenta_frac > 0.02 && bfb.boss_bar_magenta_frac >= LENIENCIES.fb_boss_bar_frac.tol),
-        `blood_magenta=${bfb?.boss_bar_magenta_frac?.toFixed(4) ?? "none"} vs stock=${sfb.boss_bar_magenta_frac}${why}`);
+        gpuReady && colorDetailOk && Boolean(bfb && sfb.boss_bar_magenta_frac > 0.02 && bfb.boss_bar_magenta_frac >= LENIENCIES.fb_boss_bar_frac.tol),
+        `blood_magenta=${bfb?.boss_bar_magenta_frac?.toFixed(4) ?? "none"} vs stock=${sfb.boss_bar_magenta_frac}${whyColor}`);
     }
 
     // --- 1B. Hardware Depth Buffer Parity (1280x720 Depth32Float) ---
+    // Require real 3D depth spread (geo_p90 - geo_p10 >= depth_spread_min) so constant-depth stubs score 0/42.
     const sd = sc.depth;
     const bd = spy?.depth ?? null;
     if (sd) {
+      const depthSpread = bd ? bd.geo_p90 - bd.geo_p10 : 0;
+      const depthSpreadOk = Boolean(bd && bd.geo_frac > 0.05 && depthSpread >= LENIENCIES.depth_spread_min.tol);
+      const whyDepth = why || (depthSpreadOk ? "" : ` [flat_depth: spread=${depthSpread.toFixed(5)} min=${LENIENCIES.depth_spread_min.tol}]`);
       const occMae = bd ? gridOccMae(bd.grid_occ_16x9, sd.grid_occ_16x9) : 1.0;
       add("depth_geometry", `${scName}.sky_fraction`,
-        gpuReady && Boolean(bd && approxEq(bd.sky_frac, sd.sky_frac, LENIENCIES.depth_sky_frac.tol)),
-        `blood=${bd?.sky_frac?.toFixed(4) ?? "none"} vs stock=${sd.sky_frac}${why}`);
+        gpuReady && depthSpreadOk && Boolean(bd && approxEq(bd.sky_frac, sd.sky_frac, LENIENCIES.depth_sky_frac.tol)),
+        `blood=${bd?.sky_frac?.toFixed(4) ?? "none"} vs stock=${sd.sky_frac}${whyDepth}`);
       add("depth_geometry", `${scName}.silhouette_16x9_mae`,
-        gpuReady && Boolean(bd && occMae <= LENIENCIES.depth_grid_mae.tol),
-        `occ_mae=${occMae.toFixed(4)} (limit=${LENIENCIES.depth_grid_mae.tol})${why}`);
+        gpuReady && depthSpreadOk && occMae <= LENIENCIES.depth_grid_mae.tol,
+        `occ_mae=${occMae.toFixed(4)} (limit=${LENIENCIES.depth_grid_mae.tol})${whyDepth}`);
       add("depth_geometry", `${scName}.geo_median_depth`,
-        gpuReady && Boolean(bd && bd.geo_frac > 0.05 && approxEq(bd.geo_p50, sd.geo_p50, LENIENCIES.depth_quantile.tol)),
-        `blood_p50=${bd?.geo_p50?.toFixed(4) ?? "none"} (geo=${bd?.geo_frac?.toFixed(3) ?? "none"}) vs stock_p50=${sd.geo_p50}${why}`);
+        gpuReady && depthSpreadOk && Boolean(bd && approxEq(bd.geo_p50, sd.geo_p50, LENIENCIES.depth_quantile.tol)),
+        `blood_p50=${bd?.geo_p50?.toFixed(4) ?? "none"} (spread=${depthSpread.toFixed(4)}) vs stock_p50=${sd.geo_p50}${whyDepth}`);
     }
 
     // --- 1C. GPU Pipeline & Uniform Buffer Parity (wgpu_spy vs RenderDoc .zip.xml) ---
@@ -1310,7 +1328,17 @@ async function scoreAgainstTruth(
     const sf = spy?.frames?.[0] ?? null;
     const bfb = spy?.fb ?? null;
     const sfb = sc.framebuffer;
-    const ok = Boolean(spy && spy.deviceCreated && spy.hasColor1280x720 && sf && sf.draws > 0 && bfb);
+    const ok = Boolean(
+      spy &&
+        spy.deviceCreated &&
+        spy.hasColor1280x720 &&
+        sf &&
+        sf.draws > 0 &&
+        bfb &&
+        bfb.horizon_edge_mae > 0 &&
+        bfb.horizon_edge_mae >= sfb.horizon_edge_mae * LENIENCIES.fb_detail_ratio.tol &&
+        bfb.grid_rgb_16x9.some((c) => c[0] + c[1] + c[2] > 15),
+    );
     const mae = bfb ? gridRgbMae(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 1.0;
     const corr = bfb ? gridLumaCorr(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 0.0;
     add("framebuffer_color", `${mName}.menu_grid_16x9_mae`,
@@ -1379,17 +1407,18 @@ async function scoreAgainstTruth(
     `rc=${endRes?.rc} dim=${endRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${endRes?.spy.frames[0]?.verts ?? 0}`);
 
   // =========================================================================
-  // 4. FAIR SAME-SCENE FPS TELEMETRY (SEPARATE FROM PASS/FAIL PER PLAN.md #9!)
-  //    Uses frames[1..] on overworld_day (zero readback overhead on bench frames!)
+  // 4. GPU SUBMIT TIMING TELEMETRY (SEPARATE FROM PASS/FAIL PER PLAN.md #9!)
+  //    Measures wgpuQueueSubmit+Poll submit_ms_only on blood-client overworld_day.
+  //    Does NOT compare against RenderDoc-hooked stock FPS (unfair apples-to-oranges).
   // =========================================================================
   const owFrames = worldResults.get("overworld_day")?.spy.frames ?? [];
   const benchMs = owFrames.slice(1).map((f) => f.gpu_ms).filter((v) => v > 0).sort((a, b) => a - b);
-  const bloodFpsTelemetry = benchMs.length >= 5
+  const bloodSubmitTelemetry = benchMs.length >= 5
     ? {
+        scope: "submit_ms_only",
         frames: benchMs.length,
-        median_ms: Math.round(benchMs[Math.floor(benchMs.length / 2)] * 1000) / 1000,
-        p95_ms: Math.round(benchMs[Math.min(benchMs.length - 1, Math.floor(benchMs.length * 0.95))] * 1000) / 1000,
-        median_fps: Math.round((1000 / benchMs[Math.floor(benchMs.length / 2)]) * 100) / 100,
+        median_submit_ms: Math.round(benchMs[Math.floor(benchMs.length / 2)] * 1000) / 1000,
+        p95_submit_ms: Math.round(benchMs[Math.min(benchMs.length - 1, Math.floor(benchMs.length * 0.95))] * 1000) / 1000,
         width: 1280,
         height: 720,
       }
@@ -1411,9 +1440,9 @@ async function scoreAgainstTruth(
     cannedReason,
     gpuSubmittedFrames: totalGpuSubmits,
     telemetry: {
-      note: "Fair same-scene overworld_day GPU FPS telemetry (1280x720, RD=4, VSync=OFF) — reported separately from pass/fail per PLAN.md #9",
-      stock_overworld_day: truth.stock_fps_telemetry ?? null,
-      blood_overworld_day: bloodFpsTelemetry,
+      note: "wgpuQueueSubmit+Poll submit_ms_only telemetry (not scored per PLAN.md #9; stock FPS comparison omitted because stock capture runs under RenderDoc OpenGL hooks)",
+      blood_wgpu_submit_only: bloodSubmitTelemetry,
+      stock_comparison: "omitted (stock capture runs under RenderDoc hooks; fair FPS requires unhooked stock bench)",
     },
     families,
     features,
@@ -1513,10 +1542,9 @@ async function main() {
   const said = `Hyper MC client: ${curRes.matched} of ${curRes.total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s, gpu_submits=${curRes.gpuSubmittedFrames})${baseSummary}${hoStr}`;
   console.log(lost.length ? `${said} (REFUSED: ${lost.length} feature(s) regressed)` : said);
   if (curRes.cannedRejected) console.log(`  [REJECTED] ${curRes.cannedReason}`);
-  const sfps = curRes.telemetry.stock_overworld_day;
-  const bfps = curRes.telemetry.blood_overworld_day;
+  const bsub = curRes.telemetry.blood_wgpu_submit_only;
   console.log(
-    `  [FPS telemetry, not scored] blood=${bfps ? `${bfps.median_fps} FPS (med ${bfps.median_ms}ms, p95 ${bfps.p95_ms}ms)` : "n/a"} vs stock=${sfps ? `${sfps.median_fps} FPS (med ${sfps.median_ms}ms, p95 ${sfps.p95_ms}ms)` : "n/a"}`,
+    `  [GPU submit telemetry, not scored] blood_submit_ms_only=${bsub ? `med ${bsub.median_submit_ms}ms, p95 ${bsub.p95_submit_ms}ms (${bsub.frames} frames)` : "n/a"} | stock_fps=omitted (RenderDoc-hooked)`,
   );
   for (const [fam, st] of Object.entries(curRes.families)) {
     console.log(`  ${fam.padEnd(28)} ${st.matched}/${st.total}`);
