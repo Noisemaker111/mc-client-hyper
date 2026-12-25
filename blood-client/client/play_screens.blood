@@ -919,3 +919,87 @@ pub fn MultiplayerPickerState.format_hud_lines(p: MultiplayerPickerState) -> Vec
     }
     lines
 }
+
+/// Emits 3D main-hand equipped items (`S2C_SET_EQUIPMENT` slot 0) for Zombies, Players, and Villagers
+/// using Mojang's official `textures/item/*.png` sprites or block tiles (`ItemInHandLayer`).
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer
+pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.item_state == 0u16 { continue }
+        if ent.entity_type != ENTITY_TYPE_ZOMBIE && ent.entity_type != ENTITY_TYPE_PLAYER && ent.entity_type != ENTITY_TYPE_VILLAGER { continue }
+        let tid = if ent.item_state >= 30_000u16 {
+            (ent.item_state - 30_000u16).to_u32()
+        } else {
+            let m = reg.model_for_state(ent.item_state)
+            if m.tile_north != 0u32 { m.tile_north } else { m.tile_up }
+        }
+        if tid == 0u32 { continue }
+        let yaw = ent.yaw_deg * 0.017453292f32
+        let sy = std.f32.sin(yaw); let cy = std.f32.cos(yaw)
+        let fx = -sy; let fz = cy; let rx = -cy; let rz = -sy
+        let hx = ent.x.to_f32() + rx * 0.36f32 + fx * 0.42f32
+        let hy = ent.y.to_f32() + 0.92f32
+        let hz = ent.z.to_f32() + rz * 0.36f32 + fz * 0.42f32
+        let sz = 0.34f32
+        let (sl, bl) = world.get_light(floor_f32_to_i32(hx), floor_f32_to_i32(hy), floor_f32_to_i32(hz))
+        let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+        let meta = 6u32 | (2u32 << 3u32) | (1u32 << 5u32) | (vanilla_light_to_u8(sl.to_f32()).to_u32() << 8u32) | (vanilla_light_to_u8(bl.to_f32()).to_u32() << 16u32)
+        let b0 = mesh.vertices.len().to_u32()
+        mesh.vertices.push(Vertex { x: hx - fx * sz, y: hy - sz, z: hz - fz * sz, u: 0.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: hx + fx * sz, y: hy - sz, z: hz + fz * sz, u: 1.0f32, v: 1.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: hx + fx * sz, y: hy + sz, z: hz + fz * sz, u: 1.0f32, v: 0.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: hx - fx * sz, y: hy + sz, z: hz - fz * sz, u: 0.0f32, v: 0.0f32, tile_id: tid, packed_color: col, packed_meta: meta })
+        mesh.indices.push(b0); mesh.indices.push(b0 + 1u32); mesh.indices.push(b0 + 2u32)
+        mesh.indices.push(b0); mesh.indices.push(b0 + 2u32); mesh.indices.push(b0 + 3u32)
+        mesh.indices.push(b0); mesh.indices.push(b0 + 2u32); mesh.indices.push(b0 + 1u32)
+        mesh.indices.push(b0); mesh.indices.push(b0 + 3u32); mesh.indices.push(b0 + 2u32)
+        mesh.greedy_quads += 2u64
+    }
+}
+
+/// Runs the pre-connect interactive Multiplayer Server Picker inside the live Win32 + wgpu window
+/// (`JoinMultiplayerScreen`), backed by `.minecraft/servers.dat` and direct-connect typing.
+/// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
+pub fn run_multiplayer_picker_screen(assets: LoadedVanillaAssets, width: u32, height: u32) -> Option<(str, u16)>
+    needs { std.sys.Env, std.sys.Fs, WgpuHost, Win32Host }
+{
+    let picker = MultiplayerPickerState { servers: discover_saved_servers(), selected_idx: 0u64, direct_addr: "" }
+    let chat_in = ChatInputState.new()
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 80.0f32, 0.0f32), 0.0f32, -0.15f32, width, height)
+    let atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
+    let sky = compute_sky_cycle(6_000i64, 0.0f32)
+    let cur_w = width; let cur_h = height
+    loop {
+        let st = poll_win32_window()
+        if !st.open || st.escape_pressed { return .None }
+        if st.resized && st.width > 0u32 && st.height > 0u32 { let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height }
+        let cbytes = poll_win32_chat_bytes()
+        if cbytes.len() > 0u64 {
+            if chat_in.apply_bytes(cbytes.view_of()) is .Some(typed) && !typed.is_empty() {
+                picker.direct_addr = typed
+                return .Some(picker.selected_target())
+            }
+        }
+        if !chat_in.open && st.hotbar_key >= 1u32 && (st.hotbar_key - 1u32).to_u64() < picker.servers.len() {
+            picker.selected_idx = (st.hotbar_key - 1u32).to_u64()
+        }
+        if !chat_in.open && (st.up || st.lmb_clicked) { return .Some(picker.selected_target()) }
+        let hs = HudState {
+            width: cur_w, height: cur_h, selected_slot: 0u32, fps: 60i64,
+            pos_x: 0.0f32, pos_y: 80.0f32, pos_z: 0.0f32, visible_chunks: 0u64, loaded_chunks: 0u64,
+            flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: false,
+            health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.0f32, xp_level: 0,
+            chat_lines: picker.format_hud_lines(), chat_input_open: chat_in.open, chat_input_text: chat_in.text.clone(),
+            slot_tool_tiles: [], container: ContainerScreenState.new(),
+            boss_bar: BossBarState { active: true, title: "Multiplayer — 1-9 Select, T Direct Connect, Space/Click Join", health_frac: 1.0f32, color: 6, division: 0, flags: 0u8 },
+            target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+        }
+        let hud = build_hud_mesh(hs, assets.registry)
+        let vb = pack_hud_vertices_bytes(hud.vertices.view_of()); let ib = pack_indices_bytes(hud.indices.view_of())
+        let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
+        let uni = pack_frame_uniforms_gpu(cam, sky.sun_dir, 48.0f32, 128.0f32, atmo, sky, HeldLightParams.none(), 0.0f32, 0.0f32, 0.0f32)
+        if WgpuHost.present_window(uni.view_of(), 0u32) != 0 { return .None }
+    }
+}
