@@ -1,0 +1,95 @@
+name: checks
+# Everything a pull request has to pass. Trunk's copy of this file is the one that runs, so a pull request cannot edit its judge.
+on:
+  pull_request_target:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  WGPU_BACKEND: vulkan
+  HORIZON_NO_AUDIO: "1"
+jobs:
+  blood:
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          persist-credentials: false
+      - name: Today
+        run: |
+          echo "day=$(date +%F)" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+            blood-client/client/.blood
+            blood-client-runtime/.blood
+          key: blood-${{ env.day }}
+          restore-keys: blood-
+      - name: Blood
+        run: |
+          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
+          if [ ! -x ~/.blood/bin/blood ]; then
+            curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
+            sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: |
+          (cd blood-client/client && blood pkg fetch)
+          (cd blood-client-runtime && blood pkg fetch)
+      - run: |
+          (cd blood-client/client && blood test)
+          (cd blood-client-runtime && blood test)
+  rust-and-python:
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: What changed
+        run: |
+          git diff --name-only origin/main...HEAD > "$RUNNER_TEMP/changed"
+          crates=$(grep -oE '^crates/[^/]+' "$RUNNER_TEMP/changed" | sort -u | while read d; do [ -f $d/Cargo.toml ] && sed -n '/^\[package\]/,/^\[/s/^name *= *"\(.*\)"/-p \1/p' $d/Cargo.toml; true; done)
+          tests=$(grep -E '^(tests|tools)/.*\.py$' "$RUNNER_TEMP/changed" | while read f; do d=$(dirname $f); b=$(basename $f); for t in $f $d/test_$b tests/test_$b; do case $t in *test_*) [ -f $t ] && echo $t;; esac; done; true; done | sort -u)
+          echo "CRATES=$(echo $crates)" >> "$GITHUB_ENV"; echo "TESTS=$(echo $tests)" >> "$GITHUB_ENV"
+      - name: System libraries
+        if: ${{ env.CRATES != '' }}
+        run: |
+          sudo apt-get install -y -qq libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev mesa-vulkan-drivers >/dev/null
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ env.CRATES != '' }}
+        with:
+          cache-on-failure: true
+      - name: Rust tests of the changed crates
+        if: ${{ env.CRATES != '' }}
+        run: |
+          cargo test --locked $CRATES --lib --bins --tests
+      - name: Python tests beside the changed files
+        if: ${{ env.TESTS != '' }}
+        run: |
+          pip install -q pytest numpy pillow
+          python3 -m pytest -q $TESTS
+  protect:
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: [self-hosted, ours]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: No secret, no changed recording, no lost score
+        run: node /opt/checks/tokens-and-context/tools/protect.mjs origin/main HEAD
