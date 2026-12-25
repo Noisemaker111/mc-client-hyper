@@ -1461,13 +1461,16 @@ async function scoreAgainstTruth(
     }
 
     // --- 1B. Hardware Depth Buffer Parity (1280x720 Depth32Float) ---
-    // Require real 3D depth spread (geo_p90 - geo_p10 >= depth_spread_min) so constant-depth stubs score 0/42.
+    // Require real 3D depth spread (geo_p90 - geo_p10 >= minSpread) so constant-depth stubs score 0,
+    // gated by stock's own recorded depth spread so exact-depth flat-wall/open-sky scenes do not false-positive.
     const sd = sc.depth;
     const bd = spy?.depth ?? null;
     if (sd) {
       const depthSpread = bd ? bd.geo_p90 - bd.geo_p10 : 0;
-      const depthSpreadOk = Boolean(bd && bd.geo_frac > 0.05 && depthSpread >= LENIENCIES.depth_spread_min.tol);
-      const whyDepth = why || (depthSpreadOk ? "" : ` [flat_depth: spread=${depthSpread.toFixed(5)} min=${LENIENCIES.depth_spread_min.tol}]`);
+      const stockSpread = typeof sd.geo_p10 === "number" && typeof sd.geo_p90 === "number" ? sd.geo_p90 - sd.geo_p10 : null;
+      const minSpread = stockSpread !== null ? Math.min(LENIENCIES.depth_spread_min.tol, Math.max(0, stockSpread * 0.5)) : LENIENCIES.depth_spread_min.tol;
+      const depthSpreadOk = Boolean(bd && bd.geo_frac > 0.05 && depthSpread >= minSpread);
+      const whyDepth = why || (depthSpreadOk ? "" : ` [flat_depth: spread=${depthSpread.toFixed(5)} min=${minSpread.toFixed(5)}]`);
       const occMae = bd ? gridOccMae(bd.grid_occ_16x9, sd.grid_occ_16x9) : 1.0;
       add("depth_geometry", `${scName}.sky_fraction`,
         gpuReady && depthSpreadOk && Boolean(bd && approxEq(bd.sky_frac, sd.sky_frac, LENIENCIES.depth_sky_frac.tol)),
