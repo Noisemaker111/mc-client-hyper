@@ -1334,18 +1334,13 @@ priv fn run_interactive_window_client(
                 mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32,
             })
 
-            if world.loaded_chunks.len() > 0u64 {
-                phys.step(
-                    world,
-                    assets.registry,
-                    cam.flat_forward(),
-                    cam.right(),
-                    PlayerControlInput {
-                        forward: st.forward, backward: st.backward, left: st.left, right: st.right,
-                        jump_up: st.up, sneak_down: st.down, sprint: st.sprint, toggle_fly: st.toggle_fly,
-                        dt_sec: dt,
-                    },
-                )
+            if conn.combat.riding_vehicle_eid > 0 && world.entities.lookup(conn.combat.riding_vehicle_eid) is .Some(veh) {
+                phys.feet_pos = math.Vec3.new(veh.x.to_f32(), veh.y.to_f32() + 0.5f32, veh.z.to_f32()); phys.vel = math.Vec3.ZERO; cam.position = phys.eye_pos()
+            } else if world.loaded_chunks.len() > 0u64 {
+                phys.step(world, assets.registry, cam.flat_forward(), cam.right(), PlayerControlInput {
+                    forward: st.forward, backward: st.backward, left: st.left, right: st.right,
+                    jump_up: st.up, sneak_down: st.down, sprint: st.sprint, toggle_fly: st.toggle_fly, dt_sec: dt,
+                })
                 cam.position = phys.eye_pos()
             }
         }
@@ -1376,7 +1371,7 @@ priv fn run_interactive_window_client(
                     if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
                 }
             } else {
-                let dig_act = mining.step_dig(st.lmb_held && st.captured, hit_opt, dt)
+                let dig_act = mining.step_dig(st.lmb_held && st.captured, hit_opt, dt * conn.combat.mining_speed_mult())
                 match dig_act {
                     MiningAction.StartDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_start_dig(bx, by, bz, face_id) } },
                     MiningAction.AbortDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
@@ -1507,7 +1502,8 @@ priv fn run_interactive_window_client(
         }, assets.registry)
 
         let (fog_s0, fog_e0) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
-        let (fog_s, fog_e, atmo_eff) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, atmo, assets.registry.biomes.colors_for(eye_bi))
+        let (fog_s, fog_e, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, atmo, assets.registry.biomes.colors_for(eye_bi))
+        let atmo_eff = apply_night_vision_atmo(conn.combat.has_night_vision, atmo_eff0)
         let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, atmo_eff, sky, held_light, conn.rain_level, anim_time_sec, conn.thunder_level)
         let prc = WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
         if prc != 0 {

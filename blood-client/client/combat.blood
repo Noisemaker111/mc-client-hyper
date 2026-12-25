@@ -16,12 +16,16 @@ pub const S2C_SET_CHUNK_CACHE_RADIUS: i32 = 0x55
 pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
 pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
 pub const S2C_SET_EQUIPMENT: i32 = 0x5b
+pub const S2C_SET_PASSENGERS: i32 = 0x61
 pub const S2C_SOUND_ENTITY: i32 = 0x67
 pub const S2C_SOUND: i32 = 0x68
 pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
 pub const MOB_EFFECT_SPEED: i32 = 0
 pub const MOB_EFFECT_SLOWNESS: i32 = 1
+pub const MOB_EFFECT_HASTE: i32 = 2
+pub const MOB_EFFECT_MINING_FATIGUE: i32 = 3
 pub const MOB_EFFECT_JUMP_BOOST: i32 = 7
+pub const MOB_EFFECT_NIGHT_VISION: i32 = 15
 pub const ENTITY_REACH_BLOCKS: f32 = 3.0f32
 
 /// Live server-synced combat, knockback velocity, hurt-flash, spawn/center, break-burst, and sound counters.
@@ -53,9 +57,14 @@ pub struct CombatSyncState {
     pub death_events: u64
     pub level_ups: u64
     pub mob_effect_updates: u64
+    pub passenger_updates: u64
+    pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
+    pub haste_amp: i8
+    pub fatigue_amp: i8
     pub jump_amp: i8
+    pub has_night_vision: bool
     pub player_dead: bool
     pub equipment_updates: u64
 }
@@ -82,10 +91,25 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         death_events: 0u64,
         level_ups: 0u64,
         mob_effect_updates: 0u64,
-        speed_amp: -1i8, slowness_amp: -1i8, jump_amp: -1i8,
+        passenger_updates: 0u64,
+        riding_vehicle_eid: 0,
+        speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
+        has_night_vision: false,
         player_dead: false,
         equipment_updates: 0u64,
     }
+}
+
+/// Computes Vanilla 1.21.1 survival block-mining speed multiplier from Haste (`2`) and Mining Fatigue (`3`).
+/// @derived net/minecraft/world/entity/player/Player.getDestroySpeed
+pub fn CombatSyncState.mining_speed_mult(combat: CombatSyncState) -> f32 {
+    let m: f32 = 1.0f32
+    if combat.haste_amp >= 0i8 { m *= 1.0f32 + 0.20f32 * (combat.haste_amp.to_i32() + 1).to_f32() }
+    if combat.fatigue_amp >= 0i8 {
+        let f = if combat.fatigue_amp == 0i8 { 0.3f32 } else if combat.fatigue_amp == 1i8 { 0.09f32 } else if combat.fatigue_amp == 2i8 { 0.0027f32 } else { 0.00081f32 }
+        m *= f
+    }
+    m
 }
 
 /// Computes Vanilla 1.21.1 `(speed_mult, jump_boost)` from active Speed, Slowness, and Jump Boost effects.
@@ -543,7 +567,10 @@ pub fn apply_combat_play_packet(
                         let a8 = (if amp < 0 { 0 } else if amp > 127 { 127 } else { amp }).to_i8()
                         if eff_id == MOB_EFFECT_SPEED { combat.speed_amp = a8 }
                         else if eff_id == MOB_EFFECT_SLOWNESS { combat.slowness_amp = a8 }
+                        else if eff_id == MOB_EFFECT_HASTE { combat.haste_amp = a8 }
+                        else if eff_id == MOB_EFFECT_MINING_FATIGUE { combat.fatigue_amp = a8 }
                         else if eff_id == MOB_EFFECT_JUMP_BOOST { combat.jump_amp = a8 }
+                        else if eff_id == MOB_EFFECT_NIGHT_VISION { combat.has_night_vision = true }
                     }
                 }
             }
@@ -557,8 +584,28 @@ pub fn apply_combat_play_packet(
                 if eid == local_eid {
                     if eff_id == MOB_EFFECT_SPEED { combat.speed_amp = -1i8 }
                     else if eff_id == MOB_EFFECT_SLOWNESS { combat.slowness_amp = -1i8 }
+                    else if eff_id == MOB_EFFECT_HASTE { combat.haste_amp = -1i8 }
+                    else if eff_id == MOB_EFFECT_MINING_FATIGUE { combat.fatigue_amp = -1i8 }
                     else if eff_id == MOB_EFFECT_JUMP_BOOST { combat.jump_amp = -1i8 }
+                    else if eff_id == MOB_EFFECT_NIGHT_VISION { combat.has_night_vision = false }
                 }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_PASSENGERS {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((veh_eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
+                combat.passenger_updates += 1u64
+                let found_local = false
+                let lim = if cnt < 0 { 0u64 } else if cnt > 64 { 64u64 } else { cnt.to_u64() }
+                for _ in 0u64..lim {
+                    let .Ok((peid, np)) = try mc_read_varint(raw, cur) else { break }
+                    if peid == local_eid { found_local = true }
+                    cur = np
+                }
+                if found_local { combat.riding_vehicle_eid = veh_eid }
+                else if combat.riding_vehicle_eid == veh_eid { combat.riding_vehicle_eid = 0 }
             }
         }
         return true
@@ -841,4 +888,21 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     }
     apply_entity_hurt_flash_tint(mut test_mesh, w)
     assert (test_mesh.vertices[0u64].packed_color & 255u32) == 255u32 && ((test_mesh.vertices[0u64].packed_color >> 8u32) & 255u32) == 127u32
+
+    // Wave 12: Haste/Mining Fatigue, Night Vision, and SetPassengers (0x61) mount riding
+    let haste_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut haste_b, 1); mc_write_varint(mut haste_b, MOB_EFFECT_HASTE); mc_write_varint(mut haste_b, 1); mc_write_varint(mut haste_b, 200); haste_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_UPDATE_MOB_EFFECT, haste_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.mining_speed_mult() > 1.39f32
+    let nv_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut nv_b, 1); mc_write_varint(mut nv_b, MOB_EFFECT_NIGHT_VISION); mc_write_varint(mut nv_b, 0); mc_write_varint(mut nv_b, 400); nv_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_UPDATE_MOB_EFFECT, nv_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.has_night_vision
+    let nv_atmo = apply_night_vision_atmo(cs.has_night_vision, base_atmo)
+    assert nv_atmo.ambient_boost >= 0.84f32
+    let pass_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut pass_b, 77); mc_write_varint(mut pass_b, 1); mc_write_varint(mut pass_b, 1)
+    assert apply_combat_play_packet(S2C_SET_PASSENGERS, pass_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.riding_vehicle_eid == 77
+    let dism_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut dism_b, 77); mc_write_varint(mut dism_b, 0)
+    assert apply_combat_play_packet(S2C_SET_PASSENGERS, dism_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.riding_vehicle_eid == 0
 }

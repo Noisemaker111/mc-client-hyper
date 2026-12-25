@@ -40,12 +40,8 @@ static void set_capture_mode(int enable) {
 }
 
 static uint32_t vk_to_bit(WPARAM vk) {
-    if (vk == 'W') return 1u;
-    if (vk == 'S') return 2u;
-    if (vk == 'A') return 4u;
-    if (vk == 'D') return 8u;
-    if (vk == VK_SPACE) return 16u;
-    if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return 32u;
+    if (vk == 'W') return 1u; if (vk == 'S') return 2u; if (vk == 'A') return 4u; if (vk == 'D') return 8u;
+    if (vk == VK_SPACE) return 16u; if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return 32u;
     if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) return 64u;
     return 0u;
 }
@@ -67,16 +63,10 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == VK_ESCAPE) { set_capture_mode(0); g_win.escape_pressed = 1; return 0; }
             if ((lp & 0x40000000) == 0) {
-                if (wp == 'T' || wp == VK_OEM_2) {
-                    set_capture_mode(0); g_win.keys = 0; g_win.chat_mode = 1;
-                    push_chat_byte(wp == 'T' ? 0x02u : 0x03u); return 0;
-                }
-                else if (wp == 'F') g_win.toggle_fly = 1;
-                else if (wp == 'E') g_win.toggle_inv = 1;
-                else if (wp == 'Q') g_win.drop_pressed = 1;
-                else if (wp == 'G') g_win.swap_offhand = 1;
-                else if (wp == VK_F3) g_win.toggle_f3 = 1;
-                else if (wp >= '1' && wp <= '9') g_win.hotbar_key = (uint32_t)(wp - '0');
+                if (wp == 'T' || wp == VK_OEM_2) { set_capture_mode(0); g_win.keys = 0; g_win.chat_mode = 1; push_chat_byte(wp == 'T' ? 0x02u : 0x03u); return 0; }
+                else if (wp == 'F') g_win.toggle_fly = 1; else if (wp == 'E') g_win.toggle_inv = 1;
+                else if (wp == 'Q') g_win.drop_pressed = 1; else if (wp == 'G') g_win.swap_offhand = 1;
+                else if (wp == VK_F3) g_win.toggle_f3 = 1; else if (wp >= '1' && wp <= '9') g_win.hotbar_key = (uint32_t)(wp - '0');
             }
             g_win.keys |= vk_to_bit(wp); return 0;
         case WM_CHAR:
