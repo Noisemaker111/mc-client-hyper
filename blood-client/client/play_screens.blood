@@ -9,11 +9,14 @@ pub const C2S_PLACE_RECIPE: i32 = 0x22
 pub const C2S_RENAME_ITEM: i32 = 0x2a
 pub const C2S_SELECT_TRADE: i32 = 0x2e
 pub const C2S_SET_BEACON: i32 = 0x2f
+pub const C2S_SET_CREATIVE_MODE_SLOT: i32 = 0x32
 pub const C2S_SIGN_UPDATE: i32 = 0x35
+pub const S2C_COMMAND_SUGGESTIONS: i32 = 0x10
 pub const S2C_HORSE_SCREEN_OPEN: i32 = 0x23
 pub const S2C_MERCHANT_OFFERS: i32 = 0x2d
 pub const S2C_OPEN_BOOK: i32 = 0x32
 pub const S2C_OPEN_SIGN_EDITOR: i32 = 0x34
+pub const S2C_PLAYER_LOOK_AT: i32 = 0x3f
 pub const S2C_SET_CAMERA: i32 = 0x52
 
 /// Builds Play C2S `PlaceRecipe (0x22)` payload for crafting table / furnace recipe-book clicks.
@@ -123,6 +126,47 @@ pub fn McClientConn.send_set_beacon(mut conn: McClientConn, primary_id: i32, sec
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
+/// Builds Play C2S `SetCreativeModeSlot (0x32)` payload (`i16 slot`, `VarInt count`, optional item+components).
+/// @derived net/minecraft/network/protocol/game/ServerboundSetCreativeModeSlotPacket
+pub fn build_set_creative_slot_payload(slot: i16, item_id: i32, count: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u16_be(slot.to_u16())
+    if count <= 0 || item_id <= 0 {
+        mc_write_varint(mut b, 0)
+    } else {
+        mc_write_varint(mut b, count)
+        mc_write_varint(mut b, item_id)
+        mc_write_varint(mut b, 0) // 0 added components
+        mc_write_varint(mut b, 0) // 0 removed components
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `SetCreativeModeSlot (0x32)` to set or clear a Creative mode inventory slot.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.handleCreativeModeItemAdd
+pub fn McClientConn.send_set_creative_slot(mut conn: McClientConn, slot: i16, item_id: i32, count: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_set_creative_slot_payload(slot, item_id, count)
+    queue_packet(mut conn.tx, C2S_SET_CREATIVE_MODE_SLOT, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Sends Play C2S `PlayerAction (0x24)` with `RELEASE_USE_ITEM (5)` for bow draw, trident, or shield release.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.releaseUsingItem
+pub fn McClientConn.send_release_use_item(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    conn.send_inventory_action(5)
+}
+
+/// Decodes Protocol 767 `S2C_PLAYER_LOOK_AT (0x3F)` returning target world coordinates `(tx, ty, tz)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerLookAtPacket
+pub fn decode_player_look_at_packet(raw: [u8]) -> (f64, f64, f64) fails { NetError } {
+    let (_anchor, p1) = mc_read_varint(raw, 0u64)?
+    let (tx, p2) = mc_read_f64_be(raw, p1)?
+    let (ty, p3) = mc_read_f64_be(raw, p2)?
+    let (tz, _p4) = mc_read_f64_be(raw, p3)?
+    (tx, ty, tz)
+}
+
 /// Decodes Protocol 767 `S2C_OPEN_SIGN_EDITOR (0x34)`, `S2C_HORSE_SCREEN_OPEN (0x23)`, and
 /// `S2C_MERCHANT_OFFERS (0x2D)` into live `CombatSyncState` & chat feedback.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
@@ -172,6 +216,14 @@ pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState
             chat_messages.push("[Camera] Spectating entity ${cam_eid}")
             if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
         }
+        return true
+    }
+    if pid == S2C_PLAYER_LOOK_AT {
+        if (try decode_player_look_at_packet(raw)) is .Ok((_tx, _ty, _tz)) { combat.block_events += 1u64 }
+        return true
+    }
+    if pid == S2C_COMMAND_SUGGESTIONS {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((_tid, _p1)) { combat.block_events += 1u64 }
         return true
     }
     false

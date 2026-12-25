@@ -29,7 +29,6 @@ typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex con
 #define IBO_PAGE_BYTES (2u * 1024u * 1024u)
 #define NUM_SHADERS 6u
 #define NUM_DRAW_PASSES 5u
-
 #define WGPU_PROCS(X) \
     X(CreateInstance, wgpuCreateInstance) X(InstanceRequestAdapter, wgpuInstanceRequestAdapter) X(InstanceCreateSurface, wgpuInstanceCreateSurface) X(InstanceRelease, wgpuInstanceRelease) \
     X(AdapterGetInfo, wgpuAdapterGetInfo) X(AdapterInfoFreeMembers, wgpuAdapterInfoFreeMembers) X(AdapterRequestDevice, wgpuAdapterRequestDevice) X(AdapterRelease, wgpuAdapterRelease) \
@@ -67,7 +66,6 @@ typedef struct {
 static WgpuApi g_api; static HostState g_host;
 static WGPUStringView sv(const char *s) { return (WGPUStringView){ s, s ? strlen(s) : 0 }; }
 static uint32_t align256(uint32_t v) { return (v + 255u) & ~255u; }
-
 static int load_wgpu_api(void) {
     if (g_api.lib) return 0;
     const char *env_path = getenv("WGPU_NATIVE_LIB"), *home_path = NULL; char home_buf[512];
