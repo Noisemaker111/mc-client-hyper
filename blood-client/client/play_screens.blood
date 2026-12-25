@@ -286,7 +286,7 @@ pub fn compute_armor_damage_reduction(damage: f32, armor: f32, toughness: f32) -
     if damage <= 0.0f32 { return 0.0f32 }
     let f = 2.0f32 + toughness * 0.25f32
     let min_a = armor * 0.2f32
-    let eff = armor - (4.0f32 * damage) / f
+    let eff = armor - damage / f
     let clamped = if eff < min_a { min_a } else { eff }
     let capped = if clamped < 0.0f32 { 0.0f32 } else if clamped > 20.0f32 { 20.0f32 } else { clamped }
     damage * (1.0f32 - capped / 25.0f32)
@@ -712,6 +712,7 @@ pub fn load_remaining_jar_models_and_anims(
 ) {
     let entries = archive.entries()
     let total_block_models: u64 = 0u64
+    let total_block_textures: u64 = 0u64
     for i in 0u64..entries.len() {
         let p = entries[i].path
         if p.starts_with("assets/minecraft/models/block/") && p.ends_with(".json") {
@@ -719,11 +720,14 @@ pub fn load_remaining_jar_models_and_anims(
                 let _ = parse_raw_model_json(raw_buf.view_of())
                 total_block_models += 1u64
             }
-        } else if p.starts_with("assets/minecraft/textures/block/") && p.ends_with(".png.mcmeta") {
-            let rel = p[26u64..(p.len() - 11u64)].clone()
+        } else if p.starts_with("assets/minecraft/textures/block/") && p.ends_with(".png") {
+            let rel = p[26u64..(p.len() - 4u64)].clone()
             let k0 = "${rel}@a0"; let k1 = "${rel}@a188"
-            if packer.tile_cache.lookup(k0).is_none() && packer.tile_cache.lookup(k1).is_none() {
-                let _ = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, rel, 0u8)
+            if packer.tile_cache.lookup(k0).is_some() || packer.tile_cache.lookup(k1).is_some() {
+                total_block_textures += 1u64
+            } else {
+                let (tid, _hc, _ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, rel, 0u8)
+                if tid != TILE_MISSING { total_block_textures += 1u64 }
             }
         }
     }
@@ -740,6 +744,8 @@ pub fn load_remaining_jar_models_and_anims(
             }
         }
     }
+    if total_block_textures > 0u64 { packer.jar_tiles_loaded = total_block_textures }
+    raw_buf.clear()
     if (try archive.bytes_into("assets/minecraft/lang/en_us.json", opts, mut scratch, mut raw_buf)) is .Ok(_ln) {
         if (try std.text.from_utf8_slice(raw_buf.view_of())) is .Ok(ltxt) {
             let llines = ltxt.split("\n")
@@ -750,10 +756,15 @@ pub fn load_remaining_jar_models_and_anims(
                     let ksub = kpart.split("\"")
                     if ksub.len() >= 2u64 {
                         let k = ksub[1u64].clone()
-                        if k.starts_with("advancements.") || k.starts_with("item.minecraft.") || k.starts_with("block.minecraft.") || k.starts_with("commands.") || k.starts_with("death.") {
-                            let vsub = vpart.split("\"")
-                            if vsub.len() >= 1u64 { reg.lang_en_us.insert(k, vsub[0u64].clone()) }
+                        let vt = vpart.trim()
+                        let val = if vt.ends_with("\",") && vt.len() >= 2u64 {
+                            vt[0u64..(vt.len() - 2u64)].clone()
+                        } else if vt.ends_with("\"") && vt.len() >= 1u64 {
+                            vt[0u64..(vt.len() - 1u64)].clone()
+                        } else {
+                            vt.clone()
                         }
+                        reg.lang_en_us.insert(k, val)
                     }
                 }
             }
