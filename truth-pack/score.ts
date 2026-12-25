@@ -716,16 +716,29 @@ function ensureWgpuSpy(): { spyLib: string; realLib: string } | null {
   const ext = process.platform === "win32" ? ".dll" : ".so";
   const spyLib = path.join(spyDir, `wgpu_spy_${hash}${ext}`);
   if (!fs.existsSync(spyLib)) {
-    const srcPath = path.join(spyDir, `wgpu_spy_${hash}.c`);
+    const tmpTag = `${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+    const srcPath = path.join(spyDir, `wgpu_spy_${hash}_${tmpTag}.c`);
+    const tmpLib = path.join(spyDir, `wgpu_spy_${hash}_${tmpTag}${ext}`);
     fs.writeFileSync(srcPath, WGPU_SPY_C, "utf8");
     const incDir = path.join(ROOT, "blood-client", "client", "c", "include");
     const cc = process.platform === "win32" ? "clang" : "cc";
     const ccArgs = process.platform === "win32"
-      ? ["-shared", "-O2", "-Wno-deprecated-declarations", "-I", incDir, srcPath, "-o", spyLib]
-      : ["-shared", "-fPIC", "-O2", "-I", incDir, srcPath, "-ldl", "-lm", "-o", spyLib];
+      ? ["-shared", "-O2", "-Wno-deprecated-declarations", "-I", incDir, srcPath, "-o", tmpLib]
+      : ["-shared", "-fPIC", "-O2", "-I", incDir, srcPath, "-ldl", "-lm", "-o", tmpLib];
     const r = spawnSync(cc, ccArgs, { encoding: "utf8", windowsHide: true, timeout: 60_000 });
-    if (r.status !== 0 || !fs.existsSync(spyLib)) {
-      throw new Error(`Failed to compile wgpu_spy interposer (${cc}):\n${r.stderr || r.stdout}`);
+    try { fs.rmSync(srcPath, { force: true }); } catch {}
+    if (r.status !== 0 || !fs.existsSync(tmpLib)) {
+      try { fs.rmSync(tmpLib, { force: true }); } catch {}
+      if (!fs.existsSync(spyLib)) {
+        throw new Error(`Failed to compile wgpu_spy interposer (${cc}):\n${r.stderr || r.stdout}`);
+      }
+    } else {
+      try {
+        fs.renameSync(tmpLib, spyLib);
+      } catch {
+        try { fs.rmSync(tmpLib, { force: true }); } catch {}
+        if (!fs.existsSync(spyLib)) throw new Error(`Failed to publish wgpu_spy interposer to ${spyLib}`);
+      }
     }
   }
   cachedSpyInfo = { spyLib, realLib };
@@ -1079,23 +1092,129 @@ function syncTree(src: string, dst: string) {
   }
 }
 
-function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string; cleanup: () => void } {
-  const buildDir = path.join(os.homedir(), ".cache", "truth-pack-build", `mc-client-${slot}`);
-  syncTree(pkgDir, buildDir);
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-bin-"));
-  const ext = process.platform === "win32" ? ".exe" : "";
-  const tmpOut = path.join(tmpDir, `mc-client${ext}`).replace(/\\/g, "/");
-  const cmd = process.platform === "win32"
-    ? ["compute", "--here", "--", "blood", "build", "voxel_client.main", "-o", tmpOut]
-    : ["blood", "build", "voxel_client.main", "-o", tmpOut];
-  const r = spawnSync(cmd[0], cmd.slice(1), {
-    cwd: buildDir, encoding: "utf8", timeout: 180_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true,
-  });
-  if (r.status !== 0 || !fs.existsSync(tmpOut)) {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    throw new Error(`voxel_client build failed (exit ${r.status}):\n${(r.stderr || r.stdout).slice(-1200)}`);
+function hashPackageSources(pkgDir: string): string {
+  const h = crypto.createHash("sha256");
+  const walk = (dir: string, relPrefix: string) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (ent.name === ".blood" || ent.name === "target" || ent.name === "build" || ent.name === ".git") continue;
+      const full = path.join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) walk(full, rel);
+      else if (/\.(?:blood|c|h|wgsl|lock)$/.test(ent.name) || ent.name === "package.blood" || ent.name === "workspace.blood") {
+        h.update(rel);
+        h.update("\0");
+        h.update(fs.readFileSync(full));
+        h.update("\0");
+      }
+    }
+  };
+  walk(pkgDir, "");
+  return h.digest("hex").slice(0, 16);
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e?.code === "EPERM";
   }
-  return { exe: tmpOut, cleanup: () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} } };
+}
+
+function pruneOldCachedBins(binsRoot: string, keep = 16) {
+  try {
+    const entries = fs
+      .readdirSync(binsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => {
+        const full = path.join(binsRoot, e.name);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const old of entries.slice(keep)) {
+      try { fs.rmSync(old.full, { recursive: true, force: true }); } catch {}
+    }
+  } catch {}
+}
+
+/**
+ * Lock-free, content-addressed `blood-client` builder:
+ *  - Reuses `~/.cache/truth-pack-build/bins/<srcHash>/mc-client[.exe]` with zero locks when sources match.
+ *  - Isolates incremental `.blood` workspaces per worktree (and falls back to a private temp dir if
+ *    a sibling process is actively compiling in the same worktree) so concurrent checks never block.
+ */
+function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string; cached: boolean; cleanup: () => void } {
+  const cacheRoot = path.join(os.homedir(), ".cache", "truth-pack-build");
+  const binsRoot = path.join(cacheRoot, "bins");
+  const srcHash = hashPackageSources(pkgDir);
+  const binDir = path.join(binsRoot, srcHash);
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const finalExe = path.join(binDir, `mc-client${ext}`);
+
+  if (fs.existsSync(finalExe) && fs.statSync(finalExe).size > 0) {
+    try { const now = new Date(); fs.utimesSync(binDir, now, now); } catch {}
+    return { exe: finalExe, cached: true, cleanup: () => {} };
+  }
+
+  fs.mkdirSync(binDir, { recursive: true });
+  const wtHash = crypto.createHash("sha256").update(path.resolve(pkgDir)).digest("hex").slice(0, 8);
+  const workRoot = path.join(cacheRoot, "work");
+  fs.mkdirSync(workRoot, { recursive: true });
+
+  const primaryDir = path.join(workRoot, `${slot}-${wtHash}`);
+  const pidFile = path.join(primaryDir, ".building.pid");
+  let buildDir = primaryDir;
+  let ephemWork = false;
+  let claimedPidFile = false;
+
+  fs.mkdirSync(primaryDir, { recursive: true });
+  try {
+    fs.writeFileSync(pidFile, String(process.pid), { flag: "wx" });
+    claimedPidFile = true;
+  } catch {
+    const existingPid = Number(fs.existsSync(pidFile) ? fs.readFileSync(pidFile, "utf8").trim() : "0");
+    if (isPidAlive(existingPid)) {
+      // Never block on a sibling build: use a private isolated workspace for this concurrent run.
+      buildDir = path.join(workRoot, `${slot}-${wtHash}-${process.pid}-${Math.random().toString(36).slice(2, 7)}`);
+      ephemWork = true;
+    } else {
+      try { fs.writeFileSync(pidFile, String(process.pid)); claimedPidFile = true; } catch {}
+    }
+  }
+
+  const tmpOut = path.join(binDir, `mc-client.${process.pid}.${Math.random().toString(36).slice(2, 7)}${ext}`).replace(/\\/g, "/");
+  try {
+    syncTree(pkgDir, buildDir);
+    const runBlood = (sub: string[]) => {
+      const cmd = process.platform === "win32" ? ["compute", "--here", "--", "blood", ...sub] : ["blood", ...sub];
+      return spawnSync(cmd[0], cmd.slice(1), {
+        cwd: buildDir, encoding: "utf8", timeout: 180_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true,
+      });
+    };
+    let r = runBlood(["build", "voxel_client.main", "-o", tmpOut]);
+    if (r.status !== 0 && /run blood pkg fetch|No such file or directory/i.test(r.stderr || r.stdout)) {
+      runBlood(["pkg", "fetch"]);
+      r = runBlood(["build", "voxel_client.main", "-o", tmpOut]);
+    }
+    if (r.status !== 0 || !fs.existsSync(tmpOut)) {
+      try { fs.rmSync(tmpOut, { force: true }); } catch {}
+      throw new Error(`voxel_client build failed (exit ${r.status}):\n${(r.stderr || r.stdout).slice(-1200)}`);
+    }
+    try {
+      fs.renameSync(tmpOut, finalExe);
+    } catch {
+      try { fs.rmSync(tmpOut, { force: true }); } catch {}
+      if (!fs.existsSync(finalExe)) {
+        throw new Error(`Failed to publish cached voxel_client binary to ${finalExe}`);
+      }
+    }
+    pruneOldCachedBins(binsRoot, 16);
+    return { exe: finalExe, cached: false, cleanup: () => {} };
+  } finally {
+    if (claimedPidFile) { try { fs.rmSync(pidFile, { force: true }); } catch {} }
+    if (ephemWork) { try { fs.rmSync(buildDir, { recursive: true, force: true }); } catch {} }
+  }
 }
 
 const EMPTY_ZIP = Buffer.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -1125,35 +1244,70 @@ const CONTAINER_UI_SCENES = new Set<string>([
   "villager_trading",
 ]);
 
+const VALID_FAMILIES = new Set<string>([
+  "framebuffer_color",
+  "depth_geometry",
+  "gpu_pipeline_uniforms",
+  "multiplayer_wire_actions",
+]);
+
+interface ScoreFilter {
+  scenes: Set<string>;
+  families: Set<string>;
+}
+
 async function scoreAgainstTruth(
   exe: string,
   truth: any,
   wireDir: string,
   jarPath: string,
+  filter?: ScoreFilter,
 ) {
+  const wantScenes = filter?.scenes ?? new Set<string>();
+  const wantFamilies = filter?.families ?? new Set<string>();
+  const hasSceneFilter = wantScenes.size > 0;
+  const hasFamilyFilter = wantFamilies.size > 0;
+  const isFiltered = hasSceneFilter || hasFamilyFilter;
+  const wantFamily = (fam: string) => !hasFamilyFilter || wantFamilies.has(fam);
+
   const configFrames = loadLengthPrefixedFrames(path.join(wireDir, truth.config_wire.file));
   const chunkPack = truth.chunk_pack?.file ? loadChunkPack(path.join(wireDir, truth.chunk_pack.file)) : null;
-  const worldScenes = Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire);
-  const menuScenes = Object.entries<any>(truth.scenes).filter(([, s]) => !s.is_world);
+  const allWorldScenes = Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire);
+  const allMenuScenes = Object.entries<any>(truth.scenes).filter(([, s]) => !s.is_world);
 
-  // Anti-canning control: empty server (0 chunks sent) + empty non-Mojang ZIP -> a real client
-  // cannot mesh & draw 3D world geometry (verts >= 1000) when given 0 chunks and 0 Mojang assets!
-  const ctrlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-ctrl-"));
-  const badJar = path.join(ctrlDir, "not_mojang.jar");
-  fs.writeFileSync(badJar, EMPTY_ZIP);
+  // Compute the exact minimal set of scenes & jobs required for the active filter.
+  const onlyWireActions = hasFamilyFilter && wantFamilies.size === 1 && wantFamilies.has("multiplayer_wire_actions");
+  const needWorldFeatures = wantFamily("framebuffer_color") || wantFamily("depth_geometry") || wantFamily("gpu_pipeline_uniforms");
+  const needMenus = wantFamily("framebuffer_color");
+  const needActions = wantFamily("multiplayer_wire_actions") && (!hasSceneFilter || wantScenes.has("overworld_day"));
+
+  const worldScenes = allWorldScenes.filter(([name]) => {
+    if (hasSceneFilter) return wantScenes.has(name);
+    if (onlyWireActions) return name === "nether_dimension" || name === "end_dimension";
+    return needWorldFeatures || name === "nether_dimension" || name === "end_dimension";
+  });
+  const menuScenes = needMenus
+    ? allMenuScenes.filter(([name]) => !hasSceneFilter || wantScenes.has(name))
+    : [];
+
+  // Anti-canning control on full runs (door/recorder); skipped on targeted builder filters for speed.
   let cannedRejected = false;
   let cannedReason = "";
-  try {
-    const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000);
-    if (badRun.rc === 0 && badRun.spy.frames.length > 0 && (badRun.spy.frames[0]?.verts ?? 0) >= 1000) {
-      cannedRejected = true;
-      cannedReason = "canned-numbers stub detected: binary drew 3D world geometry when given 0 server chunks and an empty --assets archive";
+  if (!isFiltered) {
+    const ctrlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-ctrl-"));
+    const badJar = path.join(ctrlDir, "not_mojang.jar");
+    fs.writeFileSync(badJar, EMPTY_ZIP);
+    try {
+      const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000);
+      if (badRun.rc === 0 && badRun.spy.frames.length > 0 && (badRun.spy.frames[0]?.verts ?? 0) >= 1000) {
+        cannedRejected = true;
+        cannedReason = "canned-numbers stub detected: binary drew 3D world geometry when given 0 server chunks and an empty --assets archive";
+      }
+    } finally {
+      try { fs.rmSync(ctrlDir, { recursive: true, force: true }); } catch {}
     }
-  } finally {
-    try { fs.rmSync(ctrlDir, { recursive: true, force: true }); } catch {}
   }
 
-  // Run all live 3D scenes + 1 live multiplayer C2S action run + 2 menu checks concurrently
   type Job =
     | { kind: "world"; name: string; sc: any }
     | { kind: "actions"; sc: any }
@@ -1161,7 +1315,7 @@ async function scoreAgainstTruth(
 
   const jobs: Job[] = [
     ...worldScenes.map(([name, sc]) => ({ kind: "world" as const, name, sc })),
-    { kind: "actions", sc: truth.scenes.overworld_day },
+    ...(needActions && truth.scenes.overworld_day ? [{ kind: "actions" as const, sc: truth.scenes.overworld_day }] : []),
     ...menuScenes.map(([name, sc]) => ({ kind: "menu" as const, name, sc })),
   ];
 
@@ -1170,7 +1324,7 @@ async function scoreAgainstTruth(
   let actionResult: ReplayResult | null = null;
   const concurrency = Math.max(6, Math.min(10, Math.floor(os.cpus().length / 2)));
 
-  if (!cannedRejected) {
+  if (!cannedRejected && jobs.length > 0) {
     await mapConcurrent(jobs, concurrency, async (job) => {
       if (job.kind === "world") {
         const frames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
@@ -1181,7 +1335,7 @@ async function scoreAgainstTruth(
           "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
           "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
           "--chunks", String(Math.max(1, job.sc.wire.chunks)),
-          "--bench", job.name === "overworld_day" ? "40" : "0",
+          "--bench", !isFiltered && job.name === "overworld_day" ? "40" : "0",
         ];
         if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
           extra.push("--wait-respawn");
@@ -1212,13 +1366,15 @@ async function scoreAgainstTruth(
   }
 
   const features: FeatureResult[] = [];
-  const add = (family: string, id: string, pass: boolean, detail: string) =>
+  const add = (family: string, id: string, pass: boolean, detail: string) => {
+    if (!wantFamily(family)) return;
     features.push({
       id: `${family}.${id}`,
       family,
       pass: cannedRejected ? false : pass,
       detail: cannedRejected ? cannedReason : detail,
     });
+  };
 
   // =========================================================================
   // 1. REAL RENDERED 1280x720 COLOR FRAMEBUFFER, HARDWARE DEPTH & GPU PIPELINE
@@ -1417,56 +1573,64 @@ async function scoreAgainstTruth(
   // =========================================================================
   // 3. REAL LIVE MULTIPLAYER C2S WIRE ACTIONS (verified externally on TCP!)
   // =========================================================================
-  const act = actionResult as ReplayResult | null;
-  const c2s = act?.c2sPlay ?? [];
-  const hasC2s = (id: number) => c2s.some((p) => p.id === id);
+  if (wantFamily("multiplayer_wire_actions")) {
+    const act = actionResult as ReplayResult | null;
+    const c2s = act?.c2sPlay ?? [];
+    const hasC2s = (id: number) => c2s.some((p) => p.id === id);
 
-  add("multiplayer_wire_actions", "handshake_login_config_play",
-    Boolean(act && act.handshakeCompleted && act.rc === 0),
-    `handshake=${act?.handshakeCompleted ?? false} rc=${act?.rc ?? -1}`);
+    if (needActions) {
+      add("multiplayer_wire_actions", "handshake_login_config_play",
+        Boolean(act && act.handshakeCompleted && act.rc === 0),
+        `handshake=${act?.handshakeCompleted ?? false} rc=${act?.rc ?? -1}`);
 
-  const tpPkt = c2s.find((p) => p.id === 0x00);
-  const gotTpId = tpPkt ? readVarInt(tpPkt.payload, 0)?.val ?? null : null;
-  add("multiplayer_wire_actions", "confirm_teleport_exact",
-    Boolean(act && act.expectedTeleportId !== null && gotTpId === act.expectedTeleportId),
-    `c2s_tp_id=${gotTpId} vs stock_s2c_tp_id=${act?.expectedTeleportId ?? null}`);
+      const tpPkt = c2s.find((p) => p.id === 0x00);
+      const gotTpId = tpPkt ? readVarInt(tpPkt.payload, 0)?.val ?? null : null;
+      add("multiplayer_wire_actions", "confirm_teleport_exact",
+        Boolean(act && act.expectedTeleportId !== null && gotTpId === act.expectedTeleportId),
+        `c2s_tp_id=${gotTpId} vs stock_s2c_tp_id=${act?.expectedTeleportId ?? null}`);
 
-  const chatPkt = c2s.find((p) => p.id === 0x06);
-  let sentChat: string | null = null;
-  if (chatPkt) {
-    const sl = readVarInt(chatPkt.payload, 0);
-    if (sl && sl.next + sl.val <= chatPkt.payload.length) {
-      sentChat = chatPkt.payload.subarray(sl.next, sl.next + sl.val).toString("utf8");
+      const chatPkt = c2s.find((p) => p.id === 0x06);
+      let sentChat: string | null = null;
+      if (chatPkt) {
+        const sl = readVarInt(chatPkt.payload, 0);
+        if (sl && sl.next + sl.val <= chatPkt.payload.length) {
+          sentChat = chatPkt.payload.subarray(sl.next, sl.next + sl.val).toString("utf8");
+        }
+      }
+      add("multiplayer_wire_actions", "chat_message_c2s",
+        sentChat === truth.recorded_multiplayer.chat_sent,
+        `c2s_chat=${JSON.stringify(sentChat)} vs expected=${JSON.stringify(truth.recorded_multiplayer.chat_sent)}`);
+
+      const digPkts = c2s.filter((p) => p.id === 0x24);
+      const hasStartDig = digPkts.some((p) => readVarInt(p.payload, 0)?.val === 0);
+      const hasStopDig = digPkts.some((p) => readVarInt(p.payload, 0)?.val === 2);
+      add("multiplayer_wire_actions", "block_dig_start_finish_c2s",
+        hasStartDig && hasStopDig,
+        `c2s_dig_pkts=${digPkts.length} start=${hasStartDig} finish=${hasStopDig}`);
+
+      add("multiplayer_wire_actions", "block_place_use_item_on_c2s",
+        hasC2s(0x38),
+        `c2s_use_item_on_seen=${hasC2s(0x38)}`);
+
+      add("multiplayer_wire_actions", "set_held_item_c2s",
+        hasC2s(0x2f),
+        `c2s_set_held_seen=${hasC2s(0x2f)}`);
+    }
+
+    if (!hasSceneFilter || wantScenes.has("nether_dimension")) {
+      const nethRes = worldResults.get("nether_dimension");
+      add("multiplayer_wire_actions", "nether_respawn_live_render",
+        Boolean(nethRes && nethRes.rc === 0 && nethRes.handshakeCompleted && (nethRes.spy.frames[0]?.verts ?? 0) >= 1000 && Math.round(nethRes.spy.frames[0]?.u?.dim ?? -1) === 1),
+        `rc=${nethRes?.rc} dim=${nethRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${nethRes?.spy.frames[0]?.verts ?? 0}`);
+    }
+
+    if (!hasSceneFilter || wantScenes.has("end_dimension")) {
+      const endRes = worldResults.get("end_dimension");
+      add("multiplayer_wire_actions", "end_respawn_live_render",
+        Boolean(endRes && endRes.rc === 0 && endRes.handshakeCompleted && (endRes.spy.frames[0]?.verts ?? 0) >= 1000 && Math.round(endRes.spy.frames[0]?.u?.dim ?? -1) === 2),
+        `rc=${endRes?.rc} dim=${endRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${endRes?.spy.frames[0]?.verts ?? 0}`);
     }
   }
-  add("multiplayer_wire_actions", "chat_message_c2s",
-    sentChat === truth.recorded_multiplayer.chat_sent,
-    `c2s_chat=${JSON.stringify(sentChat)} vs expected=${JSON.stringify(truth.recorded_multiplayer.chat_sent)}`);
-
-  const digPkts = c2s.filter((p) => p.id === 0x24);
-  const hasStartDig = digPkts.some((p) => readVarInt(p.payload, 0)?.val === 0);
-  const hasStopDig = digPkts.some((p) => readVarInt(p.payload, 0)?.val === 2);
-  add("multiplayer_wire_actions", "block_dig_start_finish_c2s",
-    hasStartDig && hasStopDig,
-    `c2s_dig_pkts=${digPkts.length} start=${hasStartDig} finish=${hasStopDig}`);
-
-  add("multiplayer_wire_actions", "block_place_use_item_on_c2s",
-    hasC2s(0x38),
-    `c2s_use_item_on_seen=${hasC2s(0x38)}`);
-
-  add("multiplayer_wire_actions", "set_held_item_c2s",
-    hasC2s(0x2f),
-    `c2s_set_held_seen=${hasC2s(0x2f)}`);
-
-  const nethRes = worldResults.get("nether_dimension");
-  add("multiplayer_wire_actions", "nether_respawn_live_render",
-    Boolean(nethRes && nethRes.rc === 0 && nethRes.handshakeCompleted && (nethRes.spy.frames[0]?.verts ?? 0) >= 1000 && Math.round(nethRes.spy.frames[0]?.u?.dim ?? -1) === 1),
-    `rc=${nethRes?.rc} dim=${nethRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${nethRes?.spy.frames[0]?.verts ?? 0}`);
-
-  const endRes = worldResults.get("end_dimension");
-  add("multiplayer_wire_actions", "end_respawn_live_render",
-    Boolean(endRes && endRes.rc === 0 && endRes.handshakeCompleted && (endRes.spy.frames[0]?.verts ?? 0) >= 1000 && Math.round(endRes.spy.frames[0]?.u?.dim ?? -1) === 2),
-    `rc=${endRes?.rc} dim=${endRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${endRes?.spy.frames[0]?.verts ?? 0}`);
 
   // =========================================================================
   // 4. GPU SUBMIT TIMING TELEMETRY (SEPARATE FROM PASS/FAIL PER PLAN.md #9!)
@@ -1514,25 +1678,69 @@ async function scoreAgainstTruth(
 async function main() {
   const args = process.argv.slice(2);
   const flag = (n: string) => (args.includes(n) ? args[args.indexOf(n) + 1] : undefined);
+  const multiFlag = (n: string): Set<string> => {
+    const out = new Set<string>();
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === n && i + 1 < args.length) {
+        for (const part of args[i + 1].split(",")) {
+          const s = part.trim();
+          if (s) out.add(s);
+        }
+      }
+    }
+    return out;
+  };
+
   const jsonMode = args.includes("--json");
-  const verbose = args.includes("--verbose");
   const baseRef = flag("--base");
   const explicitExe = flag("--probe-exe");
-  const heldoutPath = flag("--heldout") ?? process.env.MC_CLIENT_HELDOUT_PATH ?? DEFAULT_HELDOUT;
+  const filterScenes = multiFlag("--scene");
+  const filterFamilies = multiFlag("--family");
+  const isFiltered = filterScenes.size > 0 || filterFamilies.size > 0;
+  const verbose = args.includes("--verbose") || isFiltered;
+  const explicitHeldout = args.includes("--heldout");
+  // Targeted builder checks skip held-out by default (unless --heldout is explicitly passed);
+  // full runs (and door) always evaluate held-out when present.
+  const heldoutPath = explicitHeldout
+    ? flag("--heldout")
+    : isFiltered
+      ? ""
+      : (process.env.MC_CLIENT_HELDOUT_PATH ?? DEFAULT_HELDOUT);
   const t0 = Date.now();
 
+  if (baseRef && isFiltered) {
+    console.error("error: --base cannot be combined with --scene or --family (door always runs the full 38-scene pack)");
+    process.exit(2);
+  }
+
   const truth = JSON.parse(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_truth.json"), "utf8"));
+  const validSceneNames = new Set(Object.keys(truth.scenes));
+  for (const s of filterScenes) {
+    if (!validSceneNames.has(s)) {
+      console.error(`error: unknown --scene '${s}'. Valid scenes: ${[...validSceneNames].sort().join(", ")}`);
+      process.exit(2);
+    }
+  }
+  for (const f of filterFamilies) {
+    if (!VALID_FAMILIES.has(f)) {
+      console.error(`error: unknown --family '${f}'. Valid families: ${[...VALID_FAMILIES].sort().join(", ")}`);
+      process.exit(2);
+    }
+  }
+
+  const filter: ScoreFilter | undefined = isFiltered ? { scenes: filterScenes, families: filterFamilies } : undefined;
   const jarPath = findClientJar();
 
   let curRes: Awaited<ReturnType<typeof scoreAgainstTruth>>;
   let heldoutRes: { matched: number; total: number } | null = null;
+  let buildCached = false;
 
   const evalExe = async (exe: string) => {
-    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath);
+    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath, filter);
     let ho: { matched: number; total: number } | null = null;
     if (heldoutPath && fs.existsSync(heldoutPath)) {
       const hoTruth = JSON.parse(fs.readFileSync(heldoutPath, "utf8"));
-      const hr = await scoreAgainstTruth(exe, hoTruth, path.dirname(heldoutPath), jarPath);
+      const hr = await scoreAgainstTruth(exe, hoTruth, path.dirname(heldoutPath), jarPath, filter);
       ho = { matched: hr.matched, total: hr.total };
     }
     return { pub, ho };
@@ -1544,6 +1752,7 @@ async function main() {
     heldoutRes = r.ho;
   } else {
     const built = buildClientBinary(CLIENT_PKG_DIR, "cur");
+    buildCached = built.cached;
     try {
       const r = await evalExe(built.exe);
       curRes = r.pub;
@@ -1558,6 +1767,8 @@ async function main() {
     console.log(
       JSON.stringify({
         client: "Hyper MC client",
+        filtered: isFiltered ? { scenes: [...filterScenes], families: [...filterFamilies] } : null,
+        build_cached: buildCached,
         matched: curRes.matched,
         total: curRes.total,
         canned_rejected: curRes.cannedRejected,
@@ -1600,14 +1811,27 @@ async function main() {
     }
   }
 
-  const hoStr = heldoutRes ? ` | held-out: ${heldoutRes.matched}/${heldoutRes.total}` : " | held-out: unavailable (recorder-only)";
-  const said = `Hyper MC client: ${curRes.matched} of ${curRes.total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s, gpu_submits=${curRes.gpuSubmittedFrames})${baseSummary}${hoStr}`;
+  const filterDesc = isFiltered
+    ? ` [filtered: ${[
+        filterScenes.size ? `scene=${[...filterScenes].join(",")}` : "",
+        filterFamilies.size ? `family=${[...filterFamilies].join(",")}` : "",
+      ].filter(Boolean).join(" ")}]`
+    : "";
+  const cacheNote = explicitExe ? "" : buildCached ? ", cached_bin" : ", rebuilt_bin";
+  const hoStr = heldoutRes
+    ? ` | held-out: ${heldoutRes.matched}/${heldoutRes.total}`
+    : isFiltered
+      ? ""
+      : " | held-out: unavailable (recorder-only)";
+  const said = `Hyper MC client${filterDesc}: ${curRes.matched} of ${curRes.total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s, gpu_submits=${curRes.gpuSubmittedFrames}${cacheNote})${baseSummary}${hoStr}`;
   console.log(lost.length ? `${said} (REFUSED: ${lost.length} feature(s) regressed)` : said);
   if (curRes.cannedRejected) console.log(`  [REJECTED] ${curRes.cannedReason}`);
-  const bsub = curRes.telemetry.blood_wgpu_submit_only;
-  console.log(
-    `  [GPU submit telemetry, not scored] blood_submit_ms_only=${bsub ? `med ${bsub.median_submit_ms}ms, p95 ${bsub.p95_submit_ms}ms (${bsub.frames} frames)` : "n/a"} | stock_fps=omitted (RenderDoc-hooked)`,
-  );
+  if (!isFiltered) {
+    const bsub = curRes.telemetry.blood_wgpu_submit_only;
+    console.log(
+      `  [GPU submit telemetry, not scored] blood_submit_ms_only=${bsub ? `med ${bsub.median_submit_ms}ms, p95 ${bsub.p95_submit_ms}ms (${bsub.frames} frames)` : "n/a"} | stock_fps=omitted (RenderDoc-hooked)`,
+    );
+  }
   for (const [fam, st] of Object.entries(curRes.families)) {
     console.log(`  ${fam.padEnd(28)} ${st.matched}/${st.total}`);
   }
