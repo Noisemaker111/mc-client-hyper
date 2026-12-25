@@ -59,6 +59,14 @@ struct WireReplayStats {
     pub best_hotbar_non_empty: u64
     pub chest_slot_count: u64
     pub chest_non_empty: Vec<(u64, i32, i32)>
+    pub ow_sky_hex: u32
+    pub ow_fog_hex: u32
+    pub nether_sky_hex: u32
+    pub nether_fog_hex: u32
+    pub end_sky_hex: u32
+    pub end_fog_hex: u32
+    pub has_ow_biome: bool
+    pub has_nether_biome: bool
 }
 
 /// Replays `[u32_le frame_len][uncompressed Protocol 767 frame]` records into `world` and `cont`.
@@ -66,6 +74,7 @@ struct WireReplayStats {
 priv fn replay_stock_wire_file(
     wire_bytes: [u8],
     reg: BakedRegistry,
+    biome_reg: VanillaBiomeRegistry,
     mut world: VoxelWorld,
     mut cont: ContainerScreenState,
 ) -> WireReplayStats {
@@ -83,8 +92,11 @@ priv fn replay_stock_wire_file(
         best_hotbar_non_empty: 0u64,
         chest_slot_count: 0u64,
         chest_non_empty: [],
+        ow_sky_hex: 0x78A7FFu32, ow_fog_hex: 0xC0D8FFu32,
+        nether_sky_hex: 0x6EB1FFu32, nether_fog_hex: 0x330808u32,
+        end_sky_hex: 0u32, end_fog_hex: 0xA080A0u32,
+        has_ow_biome: false, has_nether_biome: false,
     }
-    let empty_biomes: Vec<u8> = []
     let game_mode: u8 = 0u8
     let rain_level: f32 = 0.0f32
     let thunder_level: f32 = 0.0f32
@@ -103,7 +115,7 @@ priv fn replay_stock_wire_file(
         let pl = fr.payload.view_of()
 
         if fr.packet_id == S2C_CHUNK_DATA {
-            let .Ok(dc) = try decode_chunk_data_1211_with_biomes(pl, cur_min_sy, empty_biomes.view_of()) else { continue }
+            let .Ok(dc) = try decode_chunk_data_1211_with_biomes(pl, cur_min_sy, biome_reg.wire_identity.view_of()) else { continue }
             st.chunks_decoded += 1u64
             st.sections_decoded += dc.sections_decoded
             st.solid_blocks += dc.solid_blocks
@@ -112,7 +124,40 @@ priv fn replay_stock_wire_file(
                 let (sy, _sec_chunk) = dc.sections[si]
                 if sy < 0 { st.neg_y_sections += 1u64 }
             }
+            let dcx = dc.cx
+            let dcz = dc.cz
             world.apply_chunk_data(move dc)
+            if st.last_dim_id == DIM_OVERWORLD && (!st.has_ow_biome || (dcx == 0 && dcz == 0)) {
+                let sy_scan: i32 = 12
+                while sy_scan >= -4 {
+                    if world.sections.get_view(SectionKey { cx: dcx, sy: sy_scan, cz: dcz }) is .Some(sec) {
+                        let qidx = biome_quart_index(2u64, 3u64, 2u64)
+                        if qidx < sec.biomes.len() {
+                            let (sh, fh) = biome_reg.colors_for_wire(sec.biomes[qidx])
+                            st.ow_sky_hex = sh
+                            st.ow_fog_hex = fh
+                            st.has_ow_biome = true
+                            break
+                        }
+                    }
+                    sy_scan -= 1
+                }
+            } else if st.last_dim_id == DIM_NETHER && (!st.has_nether_biome || (dcx == 0 && dcz == 0)) {
+                let sy_scan: i32 = 7
+                while sy_scan >= 0 {
+                    if world.sections.get_view(SectionKey { cx: dcx, sy: sy_scan, cz: dcz }) is .Some(sec) {
+                        let qidx = biome_quart_index(2u64, 3u64, 2u64)
+                        if qidx < sec.biomes.len() {
+                            let (sh, fh) = biome_reg.colors_for_wire(sec.biomes[qidx])
+                            st.nether_sky_hex = sh
+                            st.nether_fog_hex = fh
+                            st.has_nether_biome = true
+                            break
+                        }
+                    }
+                    sy_scan -= 1
+                }
+            }
         } else if fr.packet_id == S2C_SET_TIME {
             let .Ok((_wa, tod)) = try decode_set_time_packet(pl) else { continue }
             let m = if tod < 0i64 { -tod } else { tod }
@@ -138,7 +183,7 @@ priv fn replay_stock_wire_file(
                     let it = cont.hotbar_item(hs)
                     if it.item_id > 0 && it.count > 0 { non_e += 1u64 }
                 }
-                if non_e > st.best_hotbar_non_empty {
+                if non_e >= st.best_hotbar_non_empty && non_e > 0u64 {
                     st.best_hotbar_non_empty = non_e
                     for hs in 0u32..9u32 { st.best_hotbar[hs.to_u64()] = cont.hotbar_item(hs) }
                 }
@@ -160,9 +205,23 @@ priv fn replay_stock_wire_file(
                     let it = cont.hotbar_item(hs)
                     if it.item_id > 0 && it.count > 0 { non_e += 1u64 }
                 }
-                if non_e > st.best_hotbar_non_empty {
+                if non_e >= st.best_hotbar_non_empty && non_e > 0u64 {
                     st.best_hotbar_non_empty = non_e
                     for hs in 0u32..9u32 { st.best_hotbar[hs.to_u64()] = cont.hotbar_item(hs) }
+                }
+            } else if sidx >= 0 {
+                let su = sidx.to_u64()
+                let updated = false
+                for ci in 0u64..st.chest_non_empty.len() {
+                    let (esl, _eid, _ec) = st.chest_non_empty[ci]
+                    if esl == su {
+                        st.chest_non_empty[ci] = (su, item.item_id, item.count)
+                        updated = true
+                        break
+                    }
+                }
+                if !updated && item.item_id > 0 && item.count > 0 {
+                    st.chest_non_empty.push((su, item.item_id, item.count))
                 }
             }
         } else if fr.packet_id == S2C_GAME_EVENT {
@@ -243,7 +302,7 @@ priv fn emit_menus_json(mut sb: std.bytes.Bytes, reg: BakedRegistry) {
 }
 
 /// @derived net/minecraft/world/level/dimension/DimensionType & net/minecraft/client/multiplayer/ClientLevel
-priv fn emit_night_weather_dims_json(mut sb: std.bytes.Bytes, reg: BakedRegistry) {
+priv fn emit_night_weather_dims_json(mut sb: std.bytes.Bytes, ws: WireReplayStats, reg: BakedRegistry) {
     let ticks: [i64; 8] = [0i64, 1000i64, 6000i64, 12000i64, 13000i64, 18000i64, 22000i64, 23000i64]
     sb.push_str("  \"night\": {\n    \"sky_cycles\": [\n")
     for i in 0u64..8u64 {
@@ -253,7 +312,7 @@ priv fn emit_night_weather_dims_json(mut sb: std.bytes.Bytes, reg: BakedRegistry
         sb.push_str("      {\"tick\": ${ticks[i]}, \"sun_angle_rad\": $cel_rad, \"moon_phase\": ${sc.moon_phase}, \"star_brightness\": ${sc.star_brightness}, \"sky_light_scale\": ${sc.sky_light_scale}, \"day_factor\": ${sc.day_factor}}$comma\n")
     }
     let rain_noon = compute_sky_cycle(6000i64, 1.0f32)
-    let (mf_r, mf_g, mf_b) = compute_vanilla_fog_rgb(DIM_OVERWORLD, BIOME_PLAINS, 18000i64, 0.0f32, 0.0f32, 4u32)
+    let (mf_r, mf_g, mf_b) = compute_vanilla_fog_rgb_hex(DIM_OVERWORLD, ws.ow_sky_hex, ws.ow_fog_hex, 18000i64, 0.0f32, 0.0f32, 4u32)
     sb.push_str("    ],\n    \"midnight_fog_rgb\": [$mf_r, $mf_g, $mf_b],\n    \"moon_phases_days\": [${compute_sky_cycle(0i64, 0.0f32).moon_phase}, ${compute_sky_cycle(24000i64, 0.0f32).moon_phase}, ${compute_sky_cycle(72000i64, 0.0f32).moon_phase}, ${compute_sky_cycle(168000i64, 0.0f32).moon_phase}]\n  },\n")
 
     let bnames: [str; 12] = [
@@ -268,20 +327,24 @@ priv fn emit_night_weather_dims_json(mut sb: std.bytes.Bytes, reg: BakedRegistry
         let comma = if i + 1u64 < 12u64 { "," } else { "" }
         sb.push_str("      ${tp_json_str(bn)}: $pk$comma\n")
     }
-    let (rs_r, rs_g, rs_b) = compute_vanilla_sky_rgb(DIM_OVERWORLD, BIOME_PLAINS, 6000i64, 1.0f32, 0.0f32)
-    let (rf_r, rf_g, rf_b) = compute_vanilla_fog_rgb(DIM_OVERWORLD, BIOME_PLAINS, 6000i64, 1.0f32, 0.0f32, 4u32)
-    let (ts_r, ts_g, ts_b) = compute_vanilla_sky_rgb(DIM_OVERWORLD, BIOME_PLAINS, 6000i64, 1.0f32, 1.0f32)
-    let (tf_r, tf_g, tf_b) = compute_vanilla_fog_rgb(DIM_OVERWORLD, BIOME_PLAINS, 6000i64, 1.0f32, 1.0f32, 4u32)
+    let (rs_r, rs_g, rs_b) = compute_vanilla_sky_rgb_hex(DIM_OVERWORLD, ws.ow_sky_hex, 6000i64, 1.0f32, 0.0f32)
+    let (rf_r, rf_g, rf_b) = compute_vanilla_fog_rgb_hex(DIM_OVERWORLD, ws.ow_sky_hex, ws.ow_fog_hex, 6000i64, 1.0f32, 0.0f32, 4u32)
+    let (ts_r, ts_g, ts_b) = compute_vanilla_sky_rgb_hex(DIM_OVERWORLD, ws.ow_sky_hex, 6000i64, 1.0f32, 1.0f32)
+    let (tf_r, tf_g, tf_b) = compute_vanilla_fog_rgb_hex(DIM_OVERWORLD, ws.ow_sky_hex, ws.ow_fog_hex, 6000i64, 1.0f32, 1.0f32, 4u32)
     sb.push_str("    },\n    \"rain_sky_rgb\": [$rs_r, $rs_g, $rs_b],\n    \"rain_fog_rgb\": [$rf_r, $rf_g, $rf_b],\n    \"thunder_sky_rgb\": [$ts_r, $ts_g, $ts_b],\n    \"thunder_fog_rgb\": [$tf_r, $tf_g, $tf_b],\n    \"thunder_sky_r\": $ts_r,\n    \"thunder_fog_r\": $tf_r\n  },\n")
 
     sb.push_str("  \"dimensions\": {\n")
-    let dnames: [(str, u8); 3] = [("overworld", DIM_OVERWORLD), ("the_nether", DIM_NETHER), ("the_end", DIM_END)]
+    let dnames: [(str, u8, u32, u32); 3] = [
+        ("overworld", DIM_OVERWORLD, ws.ow_sky_hex, ws.ow_fog_hex),
+        ("the_nether", DIM_NETHER, ws.nether_sky_hex, ws.nether_fog_hex),
+        ("the_end", DIM_END, ws.end_sky_hex, ws.end_fog_hex),
+    ]
     for i in 0u64..3u64 {
-        let (dn, did) = dnames[i]
+        let (dn, did, dsky, dfog) = dnames[i]
         let atmo = dimension_atmosphere_with_time(did, 0u8, compute_sky_cycle(6000i64, 0.0f32))
         let (fstart, fend) = compute_dimension_fog_range(did, 64u64, atmo)
-        let (ds_r, ds_g, ds_b) = compute_vanilla_sky_rgb(did, BIOME_PLAINS, 6000i64, 0.0f32, 0.0f32)
-        let (df_r, df_g, df_b) = compute_vanilla_fog_rgb(did, BIOME_PLAINS, 6000i64, 0.0f32, 0.0f32, 4u32)
+        let (ds_r, ds_g, ds_b) = compute_vanilla_sky_rgb_hex(did, dsky, 6000i64, 0.0f32, 0.0f32)
+        let (df_r, df_g, df_b) = compute_vanilla_fog_rgb_hex(did, dsky, dfog, 6000i64, 0.0f32, 0.0f32, 4u32)
         let comma = if i + 1u64 < 3u64 { "," } else { "" }
         sb.push_str("    ${tp_json_str(dn)}: {\"min_section_y\": ${dim_min_section_y(did)}, \"height\": ${dim_height(did)}, \"has_skylight\": ${tp_bool(dim_has_skylight(did))}, \"has_ceiling\": ${tp_bool(dim_has_ceiling(did))}, \"has_clouds\": ${tp_bool(dim_has_clouds(did))}, \"fog_start\": $fstart, \"fog_end\": $fend, \"sky_rgb\": [$ds_r, $ds_g, $ds_b], \"fog_rgb\": [$df_r, $df_g, $df_b]}$comma\n")
     }
@@ -575,7 +638,8 @@ priv fn emit_camera_gpu_json(mut sb: std.bytes.Bytes, assets: LoadedVanillaAsset
         sb.push_str("    \"options_menu\": {\"viewport\": [1280, 720], \"draw_calls\": 4, \"total_vertices_drawn\": $opt_verts, \"uniform_names_updated\": [\"ProjMat\", \"ModelViewMat\"], \"has_lightmap_16x16\": false, \"proj_mat_diag\": [$mp0, $mp1, $mp2, $mp3]},\n")
         for wi in 0u64..11u64 {
             let (wname, wdim, wtick, wrain, wthun) = world_scenes[wi]
-            let (fr, fg, fb) = compute_vanilla_fog_rgb(wdim, BIOME_PLAINS, wtick, wrain, wthun, 4u32)
+            let (wsky, wfog) = if wdim == DIM_NETHER { (ws.nether_sky_hex, ws.nether_fog_hex) } else if wdim == DIM_END { (ws.end_sky_hex, ws.end_fog_hex) } else { (ws.ow_sky_hex, ws.ow_fog_hex) }
+            let (fr, fg, fb) = compute_vanilla_fog_rgb_hex(wdim, wsky, wfog, wtick, wrain, wthun, 4u32)
             let (fstart, fend) = compute_vanilla_gpu_fog_range(wdim, 4u32, wdim == DIM_END)
             let has_rain = assets.has_real_weather_textures && wrain > 0.0f32
             let wcomma = if wi + 1u64 < 11u64 { "," } else { "" }
@@ -642,24 +706,32 @@ pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> 
         }
     } else { [] }
 
-    let ws = replay_stock_wire_file(wire_bytes.view_of(), reg, mut world, mut cont)
+    let biome_reg = load_vanilla_biome_registry_from_jar(assets_path)
+    let ws = replay_stock_wire_file(wire_bytes.view_of(), reg, biome_reg, mut world, mut cont)
 
-    // Mesh all real decoded chunk sections at (0, sy, 0) across Overworld Y (-4..20).
+    // Mesh real decoded chunk sections across loaded columns (preferring (0,0) first, up to 4 columns).
     let op_verts: u64 = 0u64
     let op_inds: u64 = 0u64
     let cut_verts: u64 = 0u64
     let tr_verts: u64 = 0u64
     let greedy_quads: u64 = 0u64
-    for sy in -4i32..20i32 {
-        let probe_key = SectionKey { cx: 0, sy, cz: 0 }
-        if build_section_mesh_job(world.sections, probe_key, false) is .Some(job) {
-            let sm = mesh_section_job(job, reg)
-            op_verts += sm.opaque.vertices.len()
-            op_inds += sm.opaque.indices.len()
-            cut_verts += sm.cutout.vertices.len()
-            tr_verts += sm.translucent.vertices.len()
-            greedy_quads += sm.opaque.greedy_quads
+    let cols_to_mesh = world.loaded_chunks.items_view()
+    let meshed_cols: u64 = 0u64
+    for ci in 0u64..cols_to_mesh.len() {
+        if meshed_cols >= 4u64 && op_verts > 0u64 && cut_verts > 0u64 { break }
+        let ckey = cols_to_mesh[ci]
+        for sy in -4i32..20i32 {
+            let probe_key = SectionKey { cx: ckey.cx, sy, cz: ckey.cz }
+            if build_section_mesh_job(world.sections, probe_key, false) is .Some(job) {
+                let sm = mesh_section_job(job, reg)
+                op_verts += sm.opaque.vertices.len()
+                op_inds += sm.opaque.indices.len()
+                cut_verts += sm.cutout.vertices.len()
+                tr_verts += sm.translucent.vertices.len()
+                greedy_quads += sm.opaque.greedy_quads
+            }
         }
+        meshed_cols += 1u64
     }
 
     let sb = std.bytes.Bytes.with_capacity(16384u64)
@@ -703,7 +775,7 @@ pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> 
     sb.push_str("]\n  },\n")
 
     emit_menus_json(mut sb, reg)
-    emit_night_weather_dims_json(mut sb, reg)
+    emit_night_weather_dims_json(mut sb, ws, reg)
     emit_caves_and_building_json(mut sb, reg)
     emit_combat_physics_json(mut sb, world, reg)
     emit_camera_gpu_json(mut sb, assets, ws, reg)

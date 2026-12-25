@@ -1,6 +1,159 @@
 /// Vanilla Minecraft 1.21.1 `DimensionType`, `ClientLevel`, `FogRenderer`, `LightTexture`,
-/// and `EndDragonFight` atmosphere/lighting/boss-bar calculations.
+/// `Biomes` JSON loader, and `EndDragonFight` atmosphere/lighting/boss-bar calculations.
 namespace voxel_client
+
+/// Vanilla 1.21.1 `minecraft:worldgen/biome` registry loaded directly from `client.jar`
+/// (`data/minecraft/worldgen/biome/*.json` sorted alphabetically = exact protocol biome ID order).
+/// @derived net/minecraft/world/level/biome/Biomes & data/minecraft/worldgen/biome/plains.json
+pub struct VanillaBiomeRegistry {
+    pub wire_to_kind: Vec<u8>
+    pub wire_sky_hex: Vec<u32>
+    pub wire_fog_hex: Vec<u32>
+    pub wire_identity: Vec<u8>
+}
+
+/// Parses an integer JSON field `"<key>": <int>` from a Mojang biome JSON byte slice.
+/// @derived net/minecraft/world/level/biome/BiomeSpecialEffects
+priv fn parse_biome_json_u32(buf: [u8], key: str, fallback: u32) -> u32 {
+    let needle = "\"${key}\""
+    let nlen = needle.len()
+    let tlen = buf.len()
+    if tlen <= nlen { return fallback }
+    let i: u64 = 0u64
+    while i + nlen < tlen {
+        let matched = true
+        for k in 0u64..nlen {
+            if buf[i + k] != needle.byte(k) { matched = false; break }
+        }
+        if matched {
+            let p = i + nlen
+            while p < tlen && (buf[p] == 32u8 || buf[p] == 58u8 || buf[p] == 9u8 || buf[p] == 10u8 || buf[p] == 13u8) {
+                p += 1u64
+            }
+            let val: u32 = 0u32
+            let digits: u64 = 0u64
+            while p < tlen {
+                let b = buf[p]
+                if b >= 48u8 && b <= 57u8 {
+                    val = val * 10u32 + (b - 48u8).to_u32()
+                    digits += 1u64
+                    p += 1u64
+                } else {
+                    break
+                }
+            }
+            if digits > 0u64 { return val }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+/// Loads all 64 Vanilla 1.21.1 biome definitions directly from `data/minecraft/worldgen/biome/*.json`
+/// inside `client.jar`, in alphabetical order matching Mojang's `RegistryData` wire ID order.
+/// @derived net/minecraft/world/level/biome/Biomes & data/minecraft/worldgen/biome/plains.json
+pub fn load_vanilla_biome_registry_from_jar(jar_path: str) -> VanillaBiomeRegistry
+    needs { std.sys.Fs }
+{
+    let empty = VanillaBiomeRegistry { wire_to_kind: [], wire_sky_hex: [], wire_fog_hex: [], wire_identity: [] }
+    if jar_path.is_empty() { return empty }
+    let jar_bytes = try { std.sys.Fs.read(jar_path)? } catch { _ => return empty }
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(jar_bytes.view_of(), opts)? } catch { _ => return empty }
+    let names: [str; 64] = [
+        "badlands", "bamboo_jungle", "basalt_deltas", "beach", "birch_forest", "cherry_grove",
+        "cold_ocean", "crimson_forest", "dark_forest", "deep_cold_ocean", "deep_dark", "deep_frozen_ocean",
+        "deep_lukewarm_ocean", "deep_ocean", "desert", "dripstone_caves", "end_barrens", "end_highlands",
+        "end_midlands", "eroded_badlands", "flower_forest", "forest", "frozen_ocean", "frozen_peaks",
+        "frozen_river", "grove", "ice_spikes", "jagged_peaks", "jungle", "lukewarm_ocean",
+        "lush_caves", "mangrove_swamp", "meadow", "mushroom_fields", "nether_wastes", "ocean",
+        "old_growth_birch_forest", "old_growth_pine_taiga", "old_growth_spruce_taiga", "plains", "river", "savanna",
+        "savanna_plateau", "small_end_islands", "snowy_beach", "snowy_plains", "snowy_slopes", "snowy_taiga",
+        "soul_sand_valley", "sparse_jungle", "stony_peaks", "stony_shore", "sunflower_plains", "swamp",
+        "taiga", "the_end", "the_void", "warm_ocean", "warped_forest", "windswept_forest",
+        "windswept_gravelly_hills", "windswept_hills", "windswept_savanna", "wooded_badlands",
+    ]
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    let w2k: Vec<u8> = Vec.with_capacity(64u64)
+    let wsky: Vec<u32> = Vec.with_capacity(64u64)
+    let wfog: Vec<u32> = Vec.with_capacity(64u64)
+    let wid: Vec<u8> = Vec.with_capacity(64u64)
+    for idx in 0u64..64u64 {
+        let nm = names[idx]
+        w2k.push(biome_name_to_kind(nm))
+        wid.push(idx.to_u8())
+        let sky_h: u32 = 0x78A7FFu32
+        let fog_h: u32 = 0xC0D8FFu32
+        let path = "data/minecraft/worldgen/biome/${nm}.json"
+        buf.clear()
+        if (try archive.bytes_into(path, opts, mut scratch, mut buf)) is .Ok(_n) {
+            let bv = buf.view_of()
+            sky_h = parse_biome_json_u32(bv, "sky_color", sky_h)
+            fog_h = parse_biome_json_u32(bv, "fog_color", fog_h)
+        }
+        wsky.push(sky_h)
+        wfog.push(fog_h)
+    }
+    VanillaBiomeRegistry { wire_to_kind: w2k, wire_sky_hex: wsky, wire_fog_hex: wfog, wire_identity: wid }
+}
+
+/// Returns `(sky_hex, fog_hex)` for a protocol biome ID from `VanillaBiomeRegistry`.
+/// @derived net/minecraft/world/level/biome/BiomeSpecialEffects
+pub fn VanillaBiomeRegistry.colors_for_wire(reg: VanillaBiomeRegistry, wire_id: u8) -> (u32, u32) {
+    let idx = wire_id.to_u64()
+    if idx < reg.wire_sky_hex.len() && idx < reg.wire_fog_hex.len() {
+        return (reg.wire_sky_hex[idx], reg.wire_fog_hex[idx])
+    }
+    (0x78A7FFu32, 0xC0D8FFu32)
+}
+
+/// Exact Vanilla 1.21.1 `ClientLevel.getSkyColor` RGB from decoded biome `sky_hex`.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+pub fn compute_vanilla_sky_rgb_hex(
+    dim: u8,
+    sky_hex: u32,
+    time_of_day: i64,
+    rain_level: f32,
+    thunder_level: f32,
+) -> (f32, f32, f32) {
+    if dim != DIM_OVERWORLD { return (0.0f32, 0.0f32, 0.0f32) }
+    let bright = lm_clamp01(std.f32.cos(vanilla_celestial_angle_rad(time_of_day)) * 2.0f32 + 0.5f32)
+    let (br, bg, bb) = unpack_mc_rgb24(sky_hex)
+    let (r1, g1, b1) = apply_luma_desat(br * bright, bg * bright, bb * bright, rain_level, 0.6f32)
+    apply_luma_desat(r1, g1, b1, thunder_level, 0.2f32)
+}
+
+/// Exact Vanilla 1.21.1 `FogRenderer.setupColor` RGB from decoded biome `(sky_hex, fog_hex)`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+pub fn compute_vanilla_fog_rgb_hex(
+    dim: u8,
+    sky_hex: u32,
+    fog_hex: u32,
+    time_of_day: i64,
+    rain_level: f32,
+    thunder_level: f32,
+    render_dist_chunks: u32,
+) -> (f32, f32, f32) {
+    let u = compute_fog_sky_mix_u(render_dist_chunks)
+    let (sr, sg, sb) = compute_vanilla_sky_rgb_hex(dim, sky_hex, time_of_day, rain_level, thunder_level)
+    let (fr0, fg0, fb0) = unpack_mc_rgb24(fog_hex)
+    let (br, bg, bb) = if dim == DIM_NETHER {
+        (fr0, fg0, fb0)
+    } else if dim == DIM_END {
+        let k = 0.15f32
+        (fr0 * k, fg0 * k, fb0 * k)
+    } else {
+        let bright = lm_clamp01(std.f32.cos(vanilla_celestial_angle_rad(time_of_day)) * 2.0f32 + 0.5f32)
+        let (rg_s, b_s) = overworld_fog_scale(bright)
+        (fr0 * rg_s, fg0 * rg_s, fb0 * b_s)
+    }
+    let mr = lm_lerp(br, sr, u)
+    let mg = lm_lerp(bg, sg, u)
+    let mb = lm_lerp(bb, sb, u)
+    if dim != DIM_OVERWORLD { return (mr, mg, mb) }
+    apply_fog_weather_darken(mr, mg, mb, rain_level, thunder_level)
+}
 
 /// Total buildable world height in blocks (`DimensionType.height`: 384 Overworld, 256 Nether/End).
 /// @derived net/minecraft/world/level/dimension/DimensionType
@@ -246,4 +399,61 @@ pub fn compute_vanilla_gpu_fog_range(dim: u8, render_dist_chunks: u32, boss_fog:
     let tenth = view_dist / 10.0f32
     let margin = if tenth < 4.0f32 { 4.0f32 } else if tenth > 64.0f32 { 64.0f32 } else { tenth }
     (view_dist - margin, view_dist)
+}
+
+/// Builds the full 16x16 RGBA8 (`1024`-byte) GPU `LightTexture` pixel buffer (`LightTexture.updateLightTexture`).
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
+pub fn build_vanilla_lightmap_rgba16x16(
+    dim: u8,
+    time_of_day: i64,
+    rain_level: f32,
+    thunder_level: f32,
+    gamma: f32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for sky_l in 0u32..16u32 {
+        for blk_l in 0u32..16u32 {
+            let (r, g, b) = compute_vanilla_lightmap_texel(dim, time_of_day, rain_level, thunder_level, blk_l, sky_l, gamma)
+            out.push_byte(r)
+            out.push_byte(g)
+            out.push_byte(b)
+            out.push_byte(255u8)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Converts loaded chunk count into Mojang chunk render distance (`4..32`).
+/// @derived net/minecraft/client/Options
+pub fn render_dist_chunks_from_loaded(loaded_chunks: u64) -> u32 {
+    if loaded_chunks == 0u64 { return 4u32 }
+    let side = std.f32.sqrt(loaded_chunks.to_f32())
+    let half = (side * 0.5f32 + 0.5f32).to_u32()
+    if half < 4u32 { return 4u32 }
+    if half > 32u32 { return 32u32 }
+    half
+}
+
+/// Applies exact Mojang 1.21.1 `ClientLevel.getSkyColor` & `FogRenderer.setupColor` RGB channels
+/// onto a live GPU `DimensionAtmosphere` uniform block.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor & net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+pub fn apply_vanilla_atmosphere_to_gpu(
+    atmo: DimensionAtmosphere,
+    dim: u8,
+    biome_kind: u8,
+    time_of_day: i64,
+    rain_level: f32,
+    thunder_level: f32,
+    render_dist_chunks: u32,
+) -> DimensionAtmosphere {
+    let (sr, sg, sb) = compute_vanilla_sky_rgb(dim, biome_kind, time_of_day, rain_level, thunder_level)
+    let (fr, fg, fb) = compute_vanilla_fog_rgb(dim, biome_kind, time_of_day, rain_level, thunder_level, render_dist_chunks)
+    let out = atmo
+    out.sky_zenith_r = sr
+    out.sky_zenith_g = sg
+    out.sky_zenith_b = sb
+    out.fog_r = fr
+    out.fog_g = fg
+    out.fog_b = fb
+    out
 }

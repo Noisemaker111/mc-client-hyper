@@ -879,15 +879,11 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
     let use_dynamic_sky = time_of_day_override >= 0i64 || got_wire_time
     let sky = compute_sky_cycle(effective_tod, live_rain_level)
-    let eye_bi = world.get_biome_at(
-        floor_f32_to_i32(cam.position.x),
-        floor_f32_to_i32(cam.position.y),
-        floor_f32_to_i32(cam.position.z),
-    )
-    let atmo = dimension_atmosphere_with_time(active_dim, eye_bi, sky)
-    if !enable_shadows {
-        atmo.shadow_strength = 0.0f32
-    }
+    sky.sky_light_scale = compute_vanilla_sky_darken(active_dim, effective_tod, live_rain_level, live_thunder_level) * 0.95f32 + 0.05f32
+    let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let rd_chunks = render_dist_chunks_from_loaded(world.loaded_chunks.len())
+    let atmo = apply_vanilla_atmosphere_to_gpu(dimension_atmosphere_with_time(active_dim, eye_bi, sky), active_dim, eye_bi, effective_tod, live_rain_level, live_thunder_level, rd_chunks)
+    if !enable_shadows { atmo.shadow_strength = 0.0f32 }
     let use_shadows = enable_shadows && atmo.shadow_strength > 0.001f32
 
     // Pre-allocated zero-allocation 3-pass frustum + shadow caster draw-slot buffers.
@@ -898,7 +894,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
 
-    let (fog_start, fog_end) = compute_dimension_fog_range(active_dim, world.loaded_chunks.len(), atmo)
+    let (fog_start, fog_end) = compute_vanilla_gpu_fog_range(active_dim, rd_chunks, active_dim == DIM_END)
     let cam_flat = cam.flat_forward()
     let cam_r = cam.right()
     let sun_dir = if parse_vec3_csv(sun_csv) is .Some(sv) {
@@ -1423,9 +1419,10 @@ priv fn run_interactive_window_client(
         }
 
         let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
-        let sky = compute_sky_cycle(conn.time_of_day, conn.rain_level); sky.sun_angle_rad = vanilla_celestial_angle_rad(conn.time_of_day)
+        let sky = compute_sky_cycle(conn.time_of_day, conn.rain_level); sky.sun_angle_rad = vanilla_celestial_angle_rad(conn.time_of_day); sky.sky_light_scale = compute_vanilla_sky_darken(world.dimension, conn.time_of_day, conn.rain_level, conn.thunder_level) * 0.95f32 + 0.05f32
         let active_sun = if conn.got_time_of_day { sky.sun_dir } else { sun_dir }
-        let atmo = blend_atmosphere_toward(prev_atmo, apply_biome_sky_and_rain(dimension_atmosphere_with_time(world.dimension, eye_bi, sky), world.dimension, eye_bi, sky.day_factor, conn.rain_level), dt)
+        let rd_chunks = render_dist_chunks_from_loaded(world.loaded_chunks.len())
+        let atmo = blend_atmosphere_toward(prev_atmo, apply_vanilla_atmosphere_to_gpu(dimension_atmosphere_with_time(world.dimension, eye_bi, sky), world.dimension, eye_bi, conn.time_of_day, conn.rain_level, conn.thunder_level, rd_chunks), dt)
         prev_atmo = atmo; atmo.shadow_strength = 0.0f32; let use_shadows = false
         if dim_has_clouds(world.dimension) && !world.clouds_active {
             world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.0f32)
@@ -1476,7 +1473,7 @@ priv fn run_interactive_window_client(
             target_hit: target_after, blocks_broken, blocks_placed,
         }, conn.combat.player_dead, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, assets.registry)
 
-        let (fog_s0, fog_e0) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
+        let (fog_s0, fog_e0) = compute_vanilla_gpu_fog_range(world.dimension, rd_chunks, conn.boss_bar.active && world.dimension == DIM_END)
         let (fog_s1, fog_e1, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, apply_thunder_darkening(atmo, conn.thunder_level), assets.registry.biomes.colors_for(eye_bi))
         let (fog_s, fog_e, atmo_eff1) = apply_lava_fog(is_lava_state(eye_blk), fog_s1, fog_e1, atmo_eff0)
         let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, apply_night_vision_atmo(conn.combat.has_night_vision, atmo_eff1), sky, held_light, conn.rain_level, anim_time_sec, conn.thunder_level)
