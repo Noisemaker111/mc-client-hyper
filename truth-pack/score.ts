@@ -3,11 +3,12 @@
  * Hyper MC Client Truth Pack Scorer
  *
  * Replays our pure-Blood client (`--truth-probe`) offline against real Mojang 1.21.1
- * `client.jar` + recorded real Stock 1.21.1 Protocol 767 wire + real Mojang 1.21.1
+ * `client.jar` + multi-scene recorded real Stock 1.21.1 Protocol 767 wire + real Mojang 1.21.1
  * Java client ground truth (`stock_1_21_1_client.json`), and prints:
  *   Hyper MC client: N of M recorded features match
  *
- * Builders cannot edit this file or truth-pack/* (cryptographically locked by `door`).
+ * Zero C-line counts (enforced by door's ratchet.mjs), zero thumbnail colour stats,
+ * zero toy thresholds. Builders cannot edit this file or truth-pack/* (cryptographically locked by `door`).
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -17,6 +18,7 @@ import { spawnSync } from "node:child_process";
 
 interface FeatureResult {
   id: string;
+  family: string;
   pass: boolean;
   detail: string;
 }
@@ -24,7 +26,6 @@ interface FeatureResult {
 const ROOT = path.resolve(import.meta.dir, "..");
 const REC_DIR = path.join(ROOT, "truth-pack", "recordings");
 const CLIENT_PKG_DIR = path.join(ROOT, "blood-client");
-const CLIENT_SRC_DIR = path.join(CLIENT_PKG_DIR, "client");
 
 function approxEq(a: unknown, b: unknown, tol: number): boolean {
   return typeof a === "number" && typeof b === "number" && Number.isFinite(a) && Math.abs(a - b) <= tol;
@@ -41,9 +42,8 @@ function hashClientSources(): string {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (ent.name === ".blood" || ent.name === "target" || ent.name === "build" || ent.name === ".git") continue;
       const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        walk(full);
-      } else if (/\.(?:blood|c|h|wgsl|lock)$/.test(ent.name)) {
+      if (ent.isDirectory()) walk(full);
+      else if (/\.(?:blood|c|h|wgsl|lock)$/.test(ent.name)) {
         h.update(path.relative(CLIENT_PKG_DIR, full).replace(/\\/g, "/"));
         h.update("\0");
         h.update(fs.readFileSync(full));
@@ -55,26 +55,6 @@ function hashClientSources(): string {
   return h.digest("hex");
 }
 
-function countNonVendoredCLines(): number {
-  const cDir = path.join(CLIENT_SRC_DIR, "c");
-  if (!fs.existsSync(cDir)) return 0;
-  let total = 0;
-  const walk = (dir: string) => {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        if (ent.name === "include" || ent.name === "third_party" || ent.name === "vendor") continue;
-        walk(full);
-      } else if (/\.(?:c|h)$/i.test(ent.name) && !/^stb_|^miniaudio|^sqlite3/.test(ent.name)) {
-        const txt = fs.readFileSync(full, "utf8");
-        total += txt.split("\n").length - (txt.endsWith("\n") ? 1 : 0);
-      }
-    }
-  };
-  walk(cDir);
-  return total;
-}
-
 function findClientJar(): string {
   const home = os.homedir();
   const candidates = [
@@ -83,9 +63,7 @@ function findClientJar(): string {
     "/srv/t3/.mmt/game/1.21.1/client.jar",
     path.join(process.env.APPDATA ?? "", ".minecraft", "versions", "1.21.1", "1.21.1.jar"),
   ].filter(Boolean) as string[];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
+  for (const c of candidates) if (fs.existsSync(c)) return c;
   throw new Error(`Real Minecraft 1.21.1 client.jar not found (checked: ${candidates.join(", ")})`);
 }
 
@@ -95,15 +73,10 @@ function ensureClientBinary(): string {
   fs.mkdirSync(cacheDir, { recursive: true });
   const ext = process.platform === "win32" ? ".exe" : "";
   const cached = path.join(cacheDir, `mc-client-${srcHash}${ext}`);
-  if (fs.existsSync(cached) && fs.statSync(cached).size > 100_000) {
-    return cached;
-  }
+  if (fs.existsSync(cached) && fs.statSync(cached).size > 100_000) return cached;
 
-  const tmpOut = process.platform === "win32"
-    ? `C:/b/tp-mc-${process.pid}.exe`
-    : `${cached}.tmp.${process.pid}${ext}`;
+  const tmpOut = process.platform === "win32" ? `C:/b/tp-mc-${process.pid}.exe` : `${cached}.tmp.${process.pid}${ext}`;
   if (process.platform === "win32") fs.mkdirSync("C:\\b", { recursive: true });
-
   const cmd = process.platform === "win32"
     ? ["compute", "--here", "--", "blood", "build", "voxel_client.main", "-o", tmpOut]
     : ["blood", "build", "voxel_client.main", "-o", tmpOut];
@@ -117,12 +90,7 @@ function ensureClientBinary(): string {
   if (r.status !== 0 || !fs.existsSync(tmpOut)) {
     throw new Error(`voxel_client build failed (exit ${r.status}):\n${(r.stderr || r.stdout).slice(-1200)}`);
   }
-  try {
-    fs.renameSync(tmpOut, cached);
-  } catch {
-    fs.copyFileSync(tmpOut, cached);
-    try { fs.unlinkSync(tmpOut); } catch {}
-  }
+  try { fs.renameSync(tmpOut, cached); } catch { fs.copyFileSync(tmpOut, cached); try { fs.unlinkSync(tmpOut); } catch {} }
   return cached;
 }
 
@@ -153,193 +121,205 @@ function main() {
     });
     rc = r.status ?? 1;
     probeErr = (r.stderr || r.stdout || "").trim();
-    if (fs.existsSync(outJson)) {
-      probe = JSON.parse(fs.readFileSync(outJson, "utf8"));
-    }
+    if (fs.existsSync(outJson)) probe = JSON.parse(fs.readFileSync(outJson, "utf8"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   const features: FeatureResult[] = [];
-  const add = (id: string, pass: boolean, detail: string) => features.push({ id, pass, detail });
+  const add = (family: string, id: string, pass: boolean, detail: string) => features.push({ id: `${family}.${id}`, family, pass, detail });
 
-  const a = probe?.assets;
-  const w = probe?.wire_replay;
-  const m = probe?.mesher;
-  const c = probe?.camera;
-  const p = probe?.physics;
-  const r = probe?.raycast_and_combat;
-  const h = probe?.hud_and_shaders;
+  // 1. MENUS & LOCALIZATION (25 features: en_us count + 14 real menu translations + 10 real ascii.png glyph widths)
+  const pm = probe?.menus;
+  add("menus", "lang_en_us_exact_count", Boolean(pm && pm.lang_count === stock.assets.lang_en_us_count),
+    pm ? `blood=${pm.lang_count} vs stock=${stock.assets.lang_en_us_count}` : `probe failed (rc=${rc}: ${probeErr.slice(0, 80)})`);
+  for (const [k, exp] of Object.entries<string>(stock.menus.translations)) {
+    const got = pm?.translations?.[k];
+    add("menus", `lang.${k.replace(/\./g, "_")}`, got === exp, `blood=${JSON.stringify(got)} vs stock=${JSON.stringify(exp)}`);
+  }
+  for (const [sample, expW] of Object.entries<number>(stock.menus.text_widths)) {
+    const gotW = pm?.text_widths?.[sample];
+    const slug = sample.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    add("menus", `font_width.${slug}`, approxEq(gotW, expW, 1.0), `blood=${gotW} vs stock=${expW}`);
+  }
 
-  const sa = stock.assets;
+  // 2. OVERWORLD DAYLIGHT, WIRE CHUNKS & LIGHTMAP (22 features: 6 wire + 16 exact LightTexture levels)
+  const pw = probe?.wire_replay;
   const sw = stock.wire_replay;
-  const sl = stock.lightmap;
-  const sc = stock.camera;
-  const sp = stock.physics_10_ticks;
-  const sr = stock.raycast_and_combat;
+  add("overworld", "wire.chunks_decoded_exact", Boolean(pw && pw.chunks_decoded === sw.chunks_decoded), `blood=${pw?.chunks_decoded} vs stock=${sw.chunks_decoded}`);
+  add("overworld", "wire.sections_decoded_exact", Boolean(pw && pw.sections_decoded === sw.sections_decoded), `blood=${pw?.sections_decoded} vs stock=${sw.sections_decoded}`);
+  add("overworld", "wire.solid_blocks_exact", Boolean(pw && pw.solid_blocks === sw.solid_blocks), `blood=${pw?.solid_blocks} vs stock=${sw.solid_blocks}`);
+  add("overworld", "wire.sky_light_sections_exact", Boolean(pw && pw.sky_light_sections === sw.sky_light_sections), `blood=${pw?.sky_light_sections} vs stock=${sw.sky_light_sections}`);
+  add("overworld", "wire.day_time_exact", Boolean(pw && pw.time_of_day_min === sw.time_of_day_min), `blood=${pw?.time_of_day_min} vs stock=${sw.time_of_day_min}`);
+  add("overworld", "mesher.chunk_0_0_indexed_triangles", Boolean(probe?.mesher && probe.mesher.opaque_verts > 0 && probe.mesher.opaque_inds * 4 === probe.mesher.opaque_verts * 6),
+    `verts=${probe?.mesher?.opaque_verts} inds=${probe?.mesher?.opaque_inds}`);
+  const plc: number[] = probe?.mesher?.light_curve_16 ?? [];
+  const slc: number[] = stock.lightmap.light_curve_16;
+  for (let lv = 0; lv < 16; lv++) {
+    add("overworld", `lightmap.level_${lv}`, approxEq(plc[lv], slc[lv], 1), `blood=${plc[lv]} vs stock=${slc[lv]}`);
+  }
 
-  // 1. Exact block registry count vs real Mojang BuiltInRegistries.BLOCK
-  add(
-    "stock.assets.blocks_registered_exact",
-    Boolean(a && a.blockstates_parsed === sa.blocks_registered),
-    a ? `blood=${a.blockstates_parsed} vs stock=${sa.blocks_registered}` : `probe failed (rc=${rc}: ${probeErr.slice(0, 120)})`,
-  );
+  // 3. NIGHT & CELESTIAL CYCLE (15 features: wire midnight + 8 celestial angles + 4 moon phases + night stars + night sky darken)
+  add("night", "wire.midnight_time_exact", Boolean(pw && pw.time_of_day_max === sw.time_of_day_max), `blood=${pw?.time_of_day_max} vs stock=${sw.time_of_day_max}`);
+  const scByTick = new Map<number, any>((probe?.night?.sky_cycles ?? []).map((s: any) => [s.tick, s]));
+  for (const [tickStr, expAngle] of Object.entries<number>(stock.night.celestial_angles)) {
+    const t = Number(tickStr);
+    const sc = scByTick.get(t);
+    const gotFrac = sc ? (((sc.sun_angle_rad / (2 * Math.PI)) % 1) + 1) % 1 : null;
+    add("night", `celestial_angle.tick_${t}`, approxEq(gotFrac, expAngle, 0.03), `blood=${gotFrac?.toFixed(4)} vs stock=${expAngle.toFixed(4)}`);
+  }
+  const pMoons: number[] = probe?.night?.moon_phases_days ?? [];
+  const sMoons: number[] = stock.night.moon_phases_days;
+  for (let i = 0; i < sMoons.length; i++) {
+    add("night", `moon_phase.day_${i}`, pMoons[i] === sMoons[i], `blood=${pMoons[i]} vs stock=${sMoons[i]}`);
+  }
+  const midSc = scByTick.get(18000);
+  const noonSc = scByTick.get(6000);
+  add("night", "stars_visible_at_midnight", Boolean(midSc && noonSc && midSc.star_brightness > 0.3 && noonSc.star_brightness < 0.05),
+    `midnight=${midSc?.star_brightness} noon=${noonSc?.star_brightness}`);
+  add("night", "sky_light_darkens_at_midnight", Boolean(midSc && noonSc && midSc.sky_light_scale < noonSc.sky_light_scale * 0.4),
+    `midnight=${midSc?.sky_light_scale} noon=${noonSc?.sky_light_scale}`);
 
-  // 2. Real Mojang block model coverage (>= 90% of real client.jar block models)
-  const minModels = Math.floor(sa.block_model_files * 0.90);
-  add(
-    "stock.assets.block_models_coverage",
-    Boolean(a && a.models_parsed >= minModels),
-    a ? `blood=${a.models_parsed} vs stock_jar=${sa.block_model_files} (target >= ${minModels})` : "missing",
-  );
+  // 4. WEATHER (17 features: 3 wire weather events + 12 biome precip rules + rain/thunder darkening)
+  add("weather", "wire.weather_events_exact", Boolean(pw && pw.weather_events === sw.weather_events && sw.weather_events > 0), `blood=${pw?.weather_events} vs stock=${sw.weather_events}`);
+  add("weather", "wire.rain_level_exact", Boolean(pw && approxEq(pw.rain_level_max, sw.rain_level_max, 0.01)), `blood=${pw?.rain_level_max} vs stock=${sw.rain_level_max}`);
+  add("weather", "wire.thunder_level_exact", Boolean(pw && approxEq(pw.thunder_level_max, sw.thunder_level_max, 0.01)), `blood=${pw?.thunder_level_max} vs stock=${sw.thunder_level_max}`);
+  for (const [bname, expP] of Object.entries<number>(stock.weather.biome_precip)) {
+    const gotP = probe?.weather?.biome_precip?.[bname];
+    add("weather", `biome_precip.${bname}`, gotP === expP, `blood=${gotP} vs stock=${expP}`);
+  }
+  add("weather", "rain_darkens_noon_sky", Boolean(noonSc && probe?.weather && probe.weather.rain_noon_sky_scale < noonSc.sky_light_scale),
+    `rain_noon=${probe?.weather?.rain_noon_sky_scale} clear_noon=${noonSc?.sky_light_scale}`);
+  add("weather", "thunder_darkens_atmosphere", Boolean(probe?.weather && probe.weather.thunder_sky_r < 0.4 && probe.weather.thunder_fog_r < 0.4),
+    `sky_r=${probe?.weather?.thunder_sky_r} fog_r=${probe?.weather?.thunder_fog_r}`);
 
-  // 3. Real Mojang block texture atlas coverage (>= 90% of real client.jar block textures)
-  const minTex = Math.floor(sa.block_texture_files * 0.90);
-  add(
-    "stock.assets.block_textures_coverage",
-    Boolean(a && a.jar_tiles_loaded >= minTex),
-    a ? `blood=${a.jar_tiles_loaded} vs stock_jar=${sa.block_texture_files} (target >= ${minTex})` : "missing",
-  );
+  // 5. CAVES & BLOCK LIGHT/OCCLUSION (49 features: negative-Y sections + 16 blocks x [state_id, light_emission, occlude])
+  add("caves", "wire.negative_y_sections_exact", Boolean(pw && pw.neg_y_sections === sw.neg_y_sections && sw.neg_y_sections > 0),
+    `blood=${pw?.neg_y_sections} vs stock=${sw.neg_y_sections}`);
+  for (const [bname, sb] of Object.entries<any>(stock.caves_blocks)) {
+    const pb = probe?.caves_blocks?.[bname];
+    add("caves", `block_state_id.${bname}`, Boolean(pb && pb.state_id === sb.state_id), `blood=${pb?.state_id} vs stock=${sb.state_id}`);
+    add("caves", `light_emission.${bname}`, Boolean(pb && pb.light_emission === sb.light_emission), `blood=${pb?.light_emission} vs stock=${sb.light_emission}`);
+    add("caves", `can_occlude.${bname}`, Boolean(pb && pb.opaque_occluder === sb.can_occlude), `blood=${pb?.opaque_occluder} vs stock=${sb.can_occlude}`);
+  }
 
-  // 4. Real Mojang animated block tiles (.png.mcmeta) exact match
-  add(
-    "stock.assets.animated_tiles_exact",
-    Boolean(a && a.animated_tiles === sa.animated_texture_files),
-    a ? `blood=${a.animated_tiles} vs stock_jar=${sa.animated_texture_files}` : "missing",
-  );
+  // 6. INVENTORY & CONTAINERS (8 features: wire /give items + 5 vanilla container panel sizes + hotbar populated)
+  add("inventory", "wire.given_items_populated", Boolean(pw && pw.inv_non_empty_slots >= 5 && pw.inv_total_items >= 114),
+    `slots=${pw?.inv_non_empty_slots} items=${pw?.inv_total_items} (expected >=5 slots, >=114 items from 5 /give)`);
+  const hotbar: number[][] = probe?.containers?.hotbar_slots ?? [];
+  const hotbarFilled = hotbar.filter((s) => Array.isArray(s) && s[0] > 0 && s[1] > 0).length;
+  add("inventory", "hotbar.synced_from_wire", hotbarFilled >= 5, `filled_hotbar_slots=${hotbarFilled} (expected >=5)`);
+  add("inventory", "wire.food_exact", Boolean(pw && pw.food === sw.food), `blood=${pw?.food} vs stock=${sw.food}`);
+  for (const [ck, expSz] of Object.entries<number[]>(stock.containers)) {
+    const gotSz = probe?.containers?.[ck];
+    add("inventory", `container_size.${ck}`, approxVec(gotSz, expSz, 0.01), `blood=${JSON.stringify(gotSz)} vs stock=${JSON.stringify(expSz)}`);
+  }
 
-  // 5. All real Mojang HUD, sky, dragon, weather, particle, container textures loaded
-  add(
-    "stock.assets.mojang_hud_and_entity_textures",
-    Boolean(a && a.has_real_end_sky && a.has_real_survival_hud && a.has_real_container_guis && a.has_real_dragon_assets &&
-      a.has_real_weather_textures && a.has_real_particles && a.has_real_moon && a.has_real_chest && a.has_real_destroy_stages),
-    a ? `end_sky=${a.has_real_end_sky} hud=${a.has_real_survival_hud} dragon=${a.has_real_dragon_assets}` : "missing",
-  );
+  // 7. COMBAT, ENTITIES & PHYSICS (37 features: wire entities/health/xp + 12 hitboxes + 8 physics + 7 raycast + 6 xp + armor + 2 bow + 3 pkt lens)
+  const pc = probe?.combat;
+  const sc = stock.combat;
+  add("combat", "wire.entities_decoded_exact", Boolean(pw && pw.entities_decoded === sw.entities_decoded && pw.live_entities >= sw.entities_decoded),
+    `blood=${pw?.entities_decoded}/${pw?.live_entities} vs stock=${sw.entities_decoded}`);
+  add("combat", "wire.damage_health_exact", Boolean(pw && approxEq(pw.health_min, sw.health_min, 0.01)),
+    `blood=${pw?.health_min} vs stock=${sw.health_min}`);
+  add("combat", "wire.xp_level_exact", Boolean(pw && pw.xp_level_max === sw.xp_level_max),
+    `blood=${pw?.xp_level_max} vs stock=${sw.xp_level_max}`);
+  for (const [ename, expDim] of Object.entries<number[]>(sc.hitboxes)) {
+    const gotDim = pc?.hitboxes?.[ename];
+    add("combat", `hitbox.${ename}`, approxVec(gotDim, expDim, 0.02), `blood=${JSON.stringify(gotDim)} vs stock=${JSON.stringify(expDim)}`);
+  }
+  add("combat", "physics.walk_10_ticks", approxEq(pc?.physics?.walk_dz, sc.physics.walk_dz, 0.15), `blood=${pc?.physics?.walk_dz} vs stock=${sc.physics.walk_dz}`);
+  add("combat", "physics.sprint_10_ticks", approxEq(pc?.physics?.sprint_dz, sc.physics.sprint_dz, 0.15), `blood=${pc?.physics?.sprint_dz} vs stock=${sc.physics.sprint_dz}`);
+  add("combat", "physics.gravity_fall_10_ticks", approxEq(pc?.physics?.fall_dy, sc.physics.fall_dy, 0.20), `blood=${pc?.physics?.fall_dy} vs stock=${sc.physics.fall_dy}`);
+  add("combat", "physics.swim_up_10_ticks", Boolean(pc?.physics?.swim_detected && approxEq(pc?.physics?.swim_up_dy, sc.physics.swim_up_dy, 0.15)),
+    `blood=${pc?.physics?.swim_up_dy} vs stock=${sc.physics.swim_up_dy}`);
+  add("combat", "physics.swim_fwd_10_ticks", approxEq(pc?.physics?.swim_dz, sc.physics.swim_dz, 0.15), `blood=${pc?.physics?.swim_dz} vs stock=${sc.physics.swim_dz}`);
+  add("combat", "physics.fall_damage_3", approxEq(pc?.physics?.fall_dmg_3, sc.physics.fall_dmg_3, 0.01), `blood=${pc?.physics?.fall_dmg_3} vs stock=${sc.physics.fall_dmg_3}`);
+  add("combat", "physics.fall_damage_10", approxEq(pc?.physics?.fall_dmg_10, sc.physics.fall_dmg_10, 0.01), `blood=${pc?.physics?.fall_dmg_10} vs stock=${sc.physics.fall_dmg_10}`);
+  add("combat", "physics.fall_damage_23", approxEq(pc?.physics?.fall_dmg_23, sc.physics.fall_dmg_23, 0.01), `blood=${pc?.physics?.fall_dmg_23} vs stock=${sc.physics.fall_dmg_23}`);
+  const faceNames = ["down", "up", "east", "west", "south", "north"];
+  for (let i = 0; i < 6; i++) {
+    const gotF = pc?.raycast?.faces_d_u_e_w_s_n?.[i];
+    const expF = sc.raycast.faces_d_u_e_w_s_n[i];
+    add("combat", `raycast.face_${faceNames[i]}`, gotF === expF, `blood=${gotF} vs stock=${expF}`);
+  }
+  add("combat", "raycast.entity_aabb_hit", Boolean(pc?.raycast?.entity_hit_ok === true), `hit=${pc?.raycast?.entity_hit_ok}`);
+  const xpLevels = [0, 5, 15, 16, 30, 31];
+  for (let i = 0; i < xpLevels.length; i++) {
+    add("combat", `xp_needed.level_${xpLevels[i]}`, pc?.xp_curve?.[i] === sc.xp_curve[i], `blood=${pc?.xp_curve?.[i]} vs stock=${sc.xp_curve[i]}`);
+  }
+  add("combat", "armor_damage_reduction", approxEq(pc?.armor_dmg_10_20_8, sc.armor_dmg_10_20_8, 0.01), `blood=${pc?.armor_dmg_10_20_8} vs stock=${sc.armor_dmg_10_20_8}`);
+  add("combat", "bow_draw_power_full", approxEq(pc?.bow_power_20, sc.bow_power_20, 0.01), `blood=${pc?.bow_power_20} vs stock=${sc.bow_power_20}`);
+  add("combat", "bow_draw_power_half", approxEq(pc?.bow_power_10, sc.bow_power_10, 0.01), `blood=${pc?.bow_power_10} vs stock=${sc.bow_power_10}`);
+  add("combat", "c2s_packet.attack_len", pc?.pkt_lens?.attack === sc.pkt_lens.attack, `blood=${pc?.pkt_lens?.attack} vs stock=${sc.pkt_lens.attack}`);
+  add("combat", "c2s_packet.respawn_len", pc?.pkt_lens?.respawn === sc.pkt_lens.respawn, `blood=${pc?.pkt_lens?.respawn} vs stock=${sc.pkt_lens.respawn}`);
+  add("combat", "c2s_packet.client_info_len", pc?.pkt_lens?.client_info === sc.pkt_lens.client_info, `blood=${pc?.pkt_lens?.client_info} vs stock=${sc.pkt_lens.client_info}`);
 
-  // 6. Exact Protocol 767 chunk & section decode parity vs Mojang FriendlyByteBuf
-  add(
-    "stock.wire.chunks_and_sections_exact",
-    Boolean(w && w.chunks_decoded === sw.chunks_decoded && w.sections_decoded === sw.sections_decoded),
-    w ? `blood=${w.chunks_decoded}c/${w.sections_decoded}s vs stock=${sw.chunks_decoded}c/${sw.sections_decoded}s` : "missing",
-  );
+  // 8. BUILDING & BLOCK UPDATES (11 features: 2 wire block updates + 8 dig-ticks + block-pos pack roundtrip)
+  add("building", "wire.block_updates_exact", Boolean(pw && pw.block_updates === sw.block_updates && sw.block_updates > 0), `blood=${pw?.block_updates} vs stock=${sw.block_updates}`);
+  add("building", "wire.section_block_updates_exact", Boolean(pw && pw.section_block_updates === sw.section_block_updates && sw.section_block_updates > 0),
+    `blood=${pw?.section_block_updates} vs stock=${sw.section_block_updates}`);
+  for (const [dk, expT] of Object.entries<number>(stock.building.dig_ticks)) {
+    const gotT = probe?.building?.dig_ticks?.[dk];
+    add("building", `dig_ticks.${dk}`, gotT === expT, `blood=${gotT} vs stock=${expT}`);
+  }
+  add("building", "block_pos_pack_roundtrip", approxVec(probe?.building?.pack_pos_roundtrip, stock.building.pack_pos_roundtrip, 0),
+    `blood=${JSON.stringify(probe?.building?.pack_pos_roundtrip)} vs stock=${JSON.stringify(stock.building.pack_pos_roundtrip)}`);
 
-  // 7. Exact solid block count decoded from real Stock Protocol 767 chunks
-  add(
-    "stock.wire.solid_blocks_exact",
-    Boolean(w && w.solid_blocks === sw.solid_blocks),
-    w ? `blood=${w.solid_blocks} vs stock=${sw.solid_blocks}` : "missing",
-  );
+  // 9. OTHER DIMENSIONS (11 features: 2 wire respawns + 3 dims x [min_section_y, has_skylight, has_clouds])
+  add("dimensions", "wire.respawns_exact", Boolean(pw && pw.respawns === sw.respawns && sw.respawns >= 2), `blood=${pw?.respawns} vs stock=${sw.respawns}`);
+  const expLastDimId = sw.last_dim === "minecraft:the_end" ? 2 : sw.last_dim === "minecraft:the_nether" ? 1 : 0;
+  add("dimensions", "wire.final_dimension_exact", Boolean(pw && pw.last_dim_id === expLastDimId), `blood=${pw?.last_dim_id} vs stock=${sw.last_dim} (${expLastDimId})`);
+  for (const [dname, sd] of Object.entries<any>(stock.dimensions)) {
+    const pd = probe?.dimensions?.[dname];
+    add("dimensions", `${dname}.min_section_y`, Boolean(pd && pd.min_section_y === sd.min_section_y), `blood=${pd?.min_section_y} vs stock=${sd.min_section_y}`);
+    add("dimensions", `${dname}.has_skylight`, Boolean(pd && pd.has_skylight === sd.has_skylight), `blood=${pd?.has_skylight} vs stock=${sd.has_skylight}`);
+    add("dimensions", `${dname}.has_clouds`, Boolean(pd && pd.has_clouds === sd.has_clouds), `blood=${pd?.has_clouds} vs stock=${sd.has_clouds}`);
+  }
 
-  // 8. Exact SkyLight section count decoded from real Stock Protocol 767 light bitset
-  add(
-    "stock.wire.sky_light_sections_exact",
-    Boolean(w && w.sky_light_sections === sw.sky_light_sections),
-    w ? `blood=${w.sky_light_sections} vs stock=${sw.sky_light_sections}` : "missing",
-  );
-
-  // 9. Exact SetTime (0x64) + SetHealth (0x5d) + SetExperience (0x5c) vs Mojang decoder
-  add(
-    "stock.wire.time_and_vitals_exact",
-    Boolean(w && w.time_of_day === sw.time_of_day && approxEq(w.health, sw.health, 0.01) && w.food === sw.food && w.xp_level === sw.xp_level),
-    w ? `blood=(tod=${w.time_of_day},hp=${w.health},food=${w.food},xp=${w.xp_level}) vs stock=(tod=${sw.time_of_day},hp=${sw.health},food=${sw.food},xp=${sw.xp_level})` : "missing",
-  );
-
-  // 10. Exact AddEntity (0x01) + empty survival inventory held-item sync
-  add(
-    "stock.wire.entities_and_inventory_exact",
-    Boolean(w && w.entities_decoded === sw.entities_decoded && w.live_entities >= sw.entities_decoded && w.held_sync_empty === true),
-    w ? `blood=${w.entities_decoded}/${w.live_entities} held_empty=${w.held_sync_empty} vs stock=${sw.entities_decoded}` : "missing",
-  );
-
-  // 11. 3-pass voxel mesher produces geometry on real decoded Stock chunk (0, *, 0)
-  add(
-    "stock.mesher.chunk_0_0_geometry",
-    Boolean(m && m.opaque_verts >= 8 && m.opaque_inds >= 12 && m.greedy_quads >= 2),
-    m ? `op_verts=${m.opaque_verts} op_inds=${m.opaque_inds} greedy=${m.greedy_quads}` : "missing",
-  );
-
-  // 12. Real Mojang LightTexture.getBrightness(overworld, 0/7/15) exact match
-  const lc = m?.light_curve_0_7_15;
-  add(
-    "stock.lightmap.brightness_curve_exact",
-    Boolean(Array.isArray(lc) && approxVec(lc, sl.light_curve_0_7_15, 1)),
-    `blood=${JSON.stringify(lc)} vs stock=${JSON.stringify(sl.light_curve_0_7_15)}`,
-  );
-
-  // 13. Real Mojang Camera projection & look vector at locked pose
-  add(
-    "stock.camera.projection_and_look_vector",
-    Boolean(c && approxEq(c.fov_y_rad, sc.fov_y_rad, 0.002) && approxEq(c.aspect, sc.aspect, 0.002) &&
-      approxVec(c.forward, sc.forward, 0.01)),
-    c ? `blood=(fov=${c.fov_y_rad},fwd=${JSON.stringify(c.forward)}) vs stock=(fov=${sc.fov_y_rad},fwd=${JSON.stringify(sc.forward)})` : "missing",
-  );
-
-  // 14. Real Mojang 10-tick walk physics
-  add(
-    "stock.physics.walk_10_ticks",
-    Boolean(p && approxEq(p.walk_dz, sp.walk_dz, 0.15)),
-    p ? `blood=${p.walk_dz} vs stock=${sp.walk_dz} (tol 0.15)` : "missing",
-  );
-
-  // 15. Real Mojang 10-tick sprint physics
-  add(
-    "stock.physics.sprint_10_ticks",
-    Boolean(p && approxEq(p.sprint_dz, sp.sprint_dz, 0.15)),
-    p ? `blood=${p.sprint_dz} vs stock=${sp.sprint_dz} (tol 0.15)` : "missing",
-  );
-
-  // 16. Real Mojang 10-tick gravity fall physics
-  add(
-    "stock.physics.gravity_fall_10_ticks",
-    Boolean(p && approxEq(p.fall_dy, sp.fall_dy, 0.20)),
-    p ? `blood=${p.fall_dy} vs stock=${sp.fall_dy} (tol 0.20)` : "missing",
-  );
-
-  // 17. Real Mojang 10-tick water swim physics
-  add(
-    "stock.physics.water_swim_10_ticks",
-    Boolean(p && p.swim_detected === true && approxEq(p.swim_up_dy, sp.swim_up_dy, 0.15) && approxEq(p.swim_dz, sp.swim_dz, 0.15)),
-    p ? `blood=(up=${p.swim_up_dy},dz=${p.swim_dz}) vs stock=(up=${sp.swim_up_dy},dz=${sp.swim_dz}) (tol 0.15)` : "missing",
-  );
-
-  // 18. Real Mojang BlockGetter.clip DDA + EntityType.ENDER_DRAGON hitbox + packet wire sizes
-  add(
-    "stock.raycast.block_dda_and_dragon_hitbox",
-    Boolean(r && r.block_hit_ok === sr.block_hit_ok && r.block_hit_y === sr.block_hit_y && r.block_hit_face === sr.block_hit_face &&
-      r.entity_hit_ok === true && approxVec(r.dragon_hitbox, sr.dragon_hitbox_half_w_h, 0.05) &&
-      r.attack_pkt_len === sr.attack_pkt_len && r.respawn_pkt_len === sr.respawn_pkt_len),
-    r ? `hit=(${r.block_hit_ok},${r.block_hit_y},${r.block_hit_face}) dragon=${JSON.stringify(r.dragon_hitbox)} vs stock=${JSON.stringify(sr.dragon_hitbox_half_w_h)}` : "missing",
-  );
-
-  // 19. Real Mojang ascii.png + space.json font width & Vanilla WGSL lightmap/End sky shaders
-  add(
-    "stock.hud.ascii_font_width_and_shaders",
-    Boolean(h && approxEq(h.text_width_hello, sa.text_width_hello, 1.0) && h.hud_verts > 0 && h.hud_inds > 0 &&
-      h.has_lightmap_wgsl === true && h.has_end_sky_40 === true && h.has_end_tint === true),
-    h ? `text_w=${h.text_width_hello} vs stock=${sa.text_width_hello} (tol 1.0) shaders=(${h.has_lightmap_wgsl},${h.has_end_sky_40},${h.has_end_tint})` : "missing",
-  );
-
-  // 20. Pure-Blood C FFI budget (<= 800 non-vendored C lines)
-  const cLines = countNonVendoredCLines();
-  add(
-    "engine.pure_blood_c_budget",
-    cLines <= 800,
-    `non_vendored_c_lines=${cLines} (target <= 800)`,
-  );
+  // 10. CAMERA, ASSETS & GPU INPUTS (35 features: 4 exact jar asset counts + 12 texture flags + 6 poses x 2 [fwd, right] + 7 WGSL shaders)
+  const pa = probe?.assets;
+  const sa = stock.assets;
+  add("camera_gpu", "assets.blocks_registered_exact", Boolean(pa && pa.blockstates_parsed === sa.blocks_registered), `blood=${pa?.blockstates_parsed} vs stock=${sa.blocks_registered}`);
+  add("camera_gpu", "assets.block_models_exact", Boolean(pa && pa.models_parsed === sa.block_model_files), `blood=${pa?.models_parsed} vs stock_jar=${sa.block_model_files}`);
+  add("camera_gpu", "assets.block_textures_exact", Boolean(pa && pa.jar_tiles_loaded === sa.block_texture_files), `blood=${pa?.jar_tiles_loaded} vs stock_jar=${sa.block_texture_files}`);
+  add("camera_gpu", "assets.animated_tiles_exact", Boolean(pa && pa.animated_tiles === sa.animated_texture_files), `blood=${pa?.animated_tiles} vs stock_jar=${sa.animated_texture_files}`);
+  for (const flag of ["has_real_end_sky", "has_real_survival_hud", "has_real_container_guis", "has_real_dragon_assets", "has_real_weather_textures", "has_real_particles", "has_real_moon", "has_real_sun", "has_real_clouds", "has_real_chest", "has_real_font", "has_real_destroy_stages"]) {
+    add("camera_gpu", `assets.${flag}`, Boolean(pa?.[flag] === true), `${flag}=${pa?.[flag]}`);
+  }
+  for (const [pname, sp] of Object.entries<any>(stock.camera_poses)) {
+    const pp = probe?.camera_poses?.[pname];
+    add("camera_gpu", `camera.${pname}.forward`, Boolean(pp && approxEq(pp.fov_y_rad, sp.fov_y_rad, 0.002) && approxVec(pp.forward, sp.forward, 0.01)),
+      `blood=${JSON.stringify(pp?.forward)} vs stock=${JSON.stringify(sp.forward)}`);
+    add("camera_gpu", `camera.${pname}.right`, Boolean(pp && approxVec(pp.right, sp.right, 0.01)),
+      `blood=${JSON.stringify(pp?.right)} vs stock=${JSON.stringify(sp.right)}`);
+  }
+  for (const sk of ["has_lightmap_wgsl", "has_end_sky_40", "has_end_tint", "has_weather_wgsl", "has_particle_wgsl", "has_hud_wgsl", "has_shadow_wgsl"]) {
+    add("camera_gpu", `shader.${sk}`, Boolean(probe?.shaders?.[sk] === true), `${sk}=${probe?.shaders?.[sk]}`);
+  }
 
   const matched = features.filter((f) => f.pass).length;
   const total = features.length;
+  const families: Record<string, { matched: number; total: number }> = {};
+  for (const f of features) {
+    if (!families[f.family]) families[f.family] = { matched: 0, total: 0 };
+    families[f.family].total++;
+    if (f.pass) families[f.family].matched++;
+  }
   const elapsedMs = Date.now() - t0;
 
   if (jsonMode) {
-    console.log(JSON.stringify({ client: "Hyper MC client", matched, total, elapsed_ms: elapsedMs, features }));
+    console.log(JSON.stringify({ client: "Hyper MC client", matched, total, elapsed_ms: elapsedMs, families, features }));
     return;
   }
 
   console.log(`Hyper MC client: ${matched} of ${total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s)`);
+  for (const [fam, st] of Object.entries(families)) {
+    console.log(`  ${fam.padEnd(14)} ${st.matched}/${st.total}`);
+  }
   if (verbose) {
     for (const f of features) {
-      console.log(`  [${f.pass ? "PASS" : "FAIL"}] ${f.id} — ${f.detail}`);
+      if (!f.pass) console.log(`  [FAIL] ${f.id} — ${f.detail}`);
     }
   }
 }
