@@ -87,7 +87,7 @@ Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.l
 
 - Title screen: with real assets and the panorama held still, 1.21.1's matches real Java 21 in every pixel outside the random splash text and the version line. 26.3's matched real Java 25 by eye without assets; its pixels were not counted.
 - Both versions show "(Modded)" after the version: the VM's `Class.getSigners()` does not return the client jar's signers, so Minecraft takes the jar for altered.
-- Singleplayer: 26.3 reaches Create New World, starts the integrated server and draws "Loading terrain...". The server was still placing stronghold rings (biome noise sampling on one core) after about 30 minutes, so no world has been entered. 1.21.1 reaches "Preparing for world creation...". Multiplayer and modpacks have not been tried.
+- Singleplayer: 26.3 reaches Create New World, starts the integrated server and draws "Loading terrain...". The server was still placing stronghold rings (biome noise sampling on one core) after about 30 minutes, so no world has been entered. 1.21.1 also reaches Create New World and starts the integrated server; about 6 minutes later it was still searching biomes on one core, and the run was stopped there. Multiplayer and modpacks have not been tried.
 - The Narrator reads "Not Available": it loads through JNA, which has no natives wired.
 - 26.3 logs "Failed to create backend OpenGL" and renders with Vulkan. Real Java 25 on the same virtual display does exactly the same, so it is the display, not the VM.
 - JNA has no natives wired.

@@ -24,7 +24,7 @@ Measured 2026-12-25, real Mojang `client.jar` and libraries, Linux with a virtua
 | The game's own LWJGL opens a window, draws, reads the pixel back | **Works**, same line as real Java (GLFW) | **Works**, same line as real Java (SDL) |
 | First menu ("Welcome to Minecraft!") | **Works**, about 12 minutes on a loaded host | **Works**, about 6 minutes on a loaded host |
 | Title screen | **Works** with real assets: same pixels as real Java outside the random splash and a wrong "(Modded)" label | **Works**, looks the same as real Java apart from the same label |
-| Singleplayer | Click works, "Preparing for world creation..." | Creates a world and starts the server; world generation did not finish in 30 minutes |
+| Singleplayer | Create New World starts the server; world generation did not finish in the 6 minutes it was given | Create New World starts the server; world generation did not finish in 30 minutes |
 | Multiplayer, sound, gameplay | Not tried | Not tried |
 
 ## The goal
