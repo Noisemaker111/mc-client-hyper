@@ -48,6 +48,8 @@ pub struct AudioVerifyReport {
     pub entries: Vec<DecodedSoundEntry>
 }
 
+/// Reads a little-endian `u32` from Vorbis FFI stats buffer.
+/// @derived net/minecraft/client/sounds/SoundEngine & net/minecraft/client/multiplayer/ClientLevel
 priv fn read_u32_le_aud(buf: [u8], off: u64) -> u32 {
     buf[off].to_u32()
         | (buf[off + 1u64].to_u32() << 8u32)
@@ -55,11 +57,15 @@ priv fn read_u32_le_aud(buf: [u8], off: u64) -> u32 {
         | (buf[off + 3u64].to_u32() << 24u32)
 }
 
+/// Reads a little-endian `u64` from Vorbis FFI stats buffer.
+/// @derived net/minecraft/client/sounds/SoundEngine & net/minecraft/client/multiplayer/ClientLevel
 priv fn read_u64_le_aud(buf: [u8], off: u64) -> u64 {
     read_u32_le_aud(buf, off).to_u64() | (read_u32_le_aud(buf, off + 4u64).to_u64() << 32u64)
 }
 
 /// Returns `true` when `ogg` starts with the standard OggS container capture pattern (`"OggS"`).
+/// Checks for `OggS` container header magic.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream & net/minecraft/client/multiplayer/ClientLevel
 pub fn has_ogg_magic(ogg: [u8]) -> bool {
     ogg.len() >= 32u64
         && ogg[0u64] == 0x4fu8
@@ -70,6 +76,8 @@ pub fn has_ogg_magic(ogg: [u8]) -> bool {
 
 /// Silently decodes a raw `.ogg` Vorbis byte buffer into full 16-bit PCM in memory and returns
 /// verified waveform metrics (sample rate, channel count, frames, peak, RMS, zero crossings, FNV-1a).
+/// Decodes Ogg Vorbis `.ogg` bytes into silent PCM waveform stats.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream & net/minecraft/client/multiplayer/ClientLevel
 pub fn decode_ogg_vorbis_stats(ogg: [u8]) -> VorbisPcmStats
     needs { VorbisHost }
     fails { AudioError }
@@ -107,6 +115,8 @@ pub fn decode_ogg_vorbis_stats(ogg: [u8]) -> VorbisPcmStats
 
 /// Silently decodes up to `max_frames` of little-endian 16-bit interleaved PCM from `ogg`,
 /// returning `(pcm_bytes, sample_rate, channels, frames_written, total_frames)`.
+/// Decodes Ogg Vorbis `.ogg` bytes into 16-bit PCM samples.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream & net/minecraft/client/multiplayer/ClientLevel
 pub fn decode_ogg_vorbis_pcm16(ogg: [u8], max_frames: u64) -> (Vec<u8>, u32, u32, u32, u32)
     needs { VorbisHost }
     fails { AudioError }
@@ -137,6 +147,8 @@ pub fn decode_ogg_vorbis_pcm16(ogg: [u8], max_frames: u64) -> (Vec<u8>, u32, u32
 
 /// Parses a Mojang asset index JSON (`{"objects": {"minecraft/sounds/...": {"hash": "...", "size": ...}}}`)
 /// using pure-Blood `std.json.Cursor` and extracts the SHA-1 object hashes for all requested `wanted_keys`.
+/// Resolves Mojang `assets/indexes/*.json` object SHA-1 hashes for sound keys.
+/// @derived net/minecraft/client/resources/IndexedAssetSource & net/minecraft/client/multiplayer/ClientLevel
 pub fn lookup_asset_index_hashes(index_raw: [u8], wanted_keys: [str]) -> Map<str, str> {
     let found: Map<str, str> = Map.new()
     let cur = std.json.Cursor.new(index_raw)
@@ -177,12 +189,16 @@ pub fn lookup_asset_index_hashes(index_raw: [u8], wanted_keys: [str]) -> Map<str
     found
 }
 
+/// Returns `true` if `path` exists on disk.
+/// @derived net/minecraft/client/resources/IndexedAssetSource & net/minecraft/client/multiplayer/ClientLevel
 priv fn audio_file_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
 /// Discovers a real local Minecraft `assets/` directory (`$MC_ASSETS_DIR`, `~/.mmt/client/assets`,
 /// `%APPDATA%/.minecraft/assets`, `~/.minecraft/assets`) and its newest asset index JSON.
+/// Discovers local Minecraft `assets/indexes/*.json` and `objects/` directory.
+/// @derived net/minecraft/client/resources/IndexedAssetSource & net/minecraft/client/multiplayer/ClientLevel
 pub fn discover_mc_assets_index(explicit_assets_dir: str) -> Option<(str, str)>
     needs { std.sys.Env, std.sys.Fs }
 {
@@ -228,6 +244,8 @@ pub fn discover_mc_assets_index(explicit_assets_dir: str) -> Option<(str, str)>
 /// Silently loads and decodes a curated set of authentic Minecraft `.ogg` Vorbis sound assets
 /// (grass step, stone step, grass break, stone break, chest open, Nether ambience) directly from
 /// the local Minecraft asset index without ever opening an audio playback device.
+/// Verifies real local Mojang `.ogg` sounds by decoding into silent PCM stats.
+/// @derived net/minecraft/client/sounds/SoundManager & net/minecraft/client/multiplayer/ClientLevel
 pub fn verify_local_mojang_ogg_sounds(explicit_assets_dir: str) -> Option<AudioVerifyReport>
     needs { std.sys.Env, std.sys.Fs, VorbisHost }
 {

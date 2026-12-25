@@ -930,7 +930,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         ).normalize_or_zero()
     }
 
-    let uniforms = pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky, held_light)
+    let uniforms = pack_frame_uniforms_gpu(cam, sun_dir, fog_start, fog_end, atmo, sky, held_light, live_rain_level, 0.75f32, live_thunder_level)
     let empty_pix: [u8; 4] = [0u8; 4]
     bk.stamp_scene(uniforms.view_of(), empty_pix)
 
@@ -938,13 +938,13 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let (weather_bytes, weather_cols, weather_snow_cols) = build_weather_instances(
         world, assets.registry, cam.position.x, cam.position.y, cam.position.z, live_rain_level, force_snow_weather,
     )
-    let _ = WgpuHost.upload_weather(weather_bytes.view_of(), weather_cols, live_rain_level, 0.75f32, live_thunder_level)
+    let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, weather_bytes.view_of(), weather_cols)
 
     // Build & upload GPU-instanced real Mojang particle sprites (`flame.png`, `generic_0..7.png`) around torches/campfires/lanterns/portals!
     let (part_bytes, part_total, part_flames, part_smoke, part_portals) = build_world_particles(
         world, cam.position.x, cam.position.y, cam.position.z, 0.75f32,
     )
-    let _ = WgpuHost.upload_particles(part_bytes.view_of(), part_total, 0.75f32)
+    let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_total)
 
     let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let is_underwater = eye_blk == STATE_WATER || live_air < 300
@@ -1003,7 +1003,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
                 up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
             })
             let _ = push_draw_lists_3pass(world, b_cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
-            let b_uni = pack_frame_uniforms_full(b_cam, sun_dir, fog_start, fog_end, atmo, sky, held_light)
+            let b_uni = pack_frame_uniforms_gpu(b_cam, sun_dir, fog_start, fog_end, atmo, sky, held_light, live_rain_level, 0.75f32, live_thunder_level)
             let b_rc = WgpuHost.render_only(b_uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
             if b_rc != 0 {
                 write_line("error: bench render_only failed at frame $f with code $b_rc")
@@ -1477,11 +1477,11 @@ priv fn run_interactive_window_client(
         let (w_bytes, w_cols, _w_snow) = build_weather_instances(
             world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false,
         )
-        let _ = WgpuHost.upload_weather(w_bytes.view_of(), w_cols, conn.rain_level, anim_time_sec, conn.thunder_level)
+        let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
         let (p_bytes, p_cnt, _pf, _ps, _pp) = build_world_particles(
             world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec,
         )
-        let _ = WgpuHost.upload_particles(p_bytes.view_of(), p_cnt, anim_time_sec)
+        let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, p_bytes.view_of(), p_cnt)
 
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
         let chat_copy: Vec<str> = Vec.with_capacity(conn.chat_messages.len())
@@ -1517,7 +1517,7 @@ priv fn run_interactive_window_client(
         }, assets.registry)
 
         let (fog_s, fog_e) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
-        let uni = pack_frame_uniforms_full(cam, active_sun, fog_s, fog_e, atmo, sky, held_light)
+        let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, atmo, sky, held_light, conn.rain_level, anim_time_sec, conn.thunder_level)
         let prc = WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
         if prc != 0 {
             write_line("error: present_window failed ($prc)")

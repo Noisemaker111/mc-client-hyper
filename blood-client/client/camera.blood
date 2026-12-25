@@ -467,6 +467,31 @@ priv fn pack_frame_uniforms_dim(
     pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky_cycle_daytime(), HeldLightParams.none())
 }
 
+/// Packs the full 352-byte GPU uniform block (`336`-byte frame uniforms + `16`-byte `weather_params`:
+/// `(rain_level, anim_time, thunder_level, 0.0)`) so `wgpu_shim.c` uploads uniforms in one dumb write.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+pub fn pack_frame_uniforms_gpu(
+    cam: Camera,
+    sun_dir: math.Vec3,
+    fog_start: f32,
+    fog_end: f32,
+    atmo: DimensionAtmosphere,
+    sky: SkyCycleState,
+    held_light: HeldLightParams,
+    rain_level: f32,
+    anim_time: f32,
+    thunder_level: f32,
+) -> Vec<u8> {
+    let base = pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky, held_light)
+    let b = std.bytes.Bytes.with_capacity(352u64)
+    b.push_bytes(base.view_of())
+    b.push_u32_le(rain_level.to_bits())
+    b.push_u32_le(anim_time.to_bits())
+    b.push_u32_le(thunder_level.to_bits())
+    b.push_u32_le((0.0f32).to_bits())
+    std.bytes.Bytes.into_vec(move b)
+}
+
 pub fn pack_frame_uniforms(cam: Camera, sun_dir: math.Vec3) -> Vec<u8> {
     pack_frame_uniforms_dim(cam, sun_dir, 52.0f32, 84.0f32, dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS))
 }

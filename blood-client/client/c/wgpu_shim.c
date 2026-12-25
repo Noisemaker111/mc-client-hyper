@@ -27,7 +27,7 @@ typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex con
 #define CHUNK_ARENA_SLOT_LIMIT 4080u
 #define VIEWMODEL_GPU_SLOT 4088u
 #define SHADOW_MAP_SIZE 2048u
-#define UNIFORM_BYTES 336u
+#define UNIFORM_BYTES 352u
 #define MAX_ARENA_PAGES 32u
 #define VBO_PAGE_BYTES (((8u * 1024u * 1024u) / 24u) * 24u)
 #define IBO_PAGE_BYTES (2u * 1024u * 1024u)
@@ -120,11 +120,9 @@ typedef struct {
     WGPURenderPipeline pipeline, cutout_pipeline, translucent_pipeline;
     WGPURenderPipeline weather_pipeline, particle_pipeline, hud_pipeline;
     WGPUBuffer uniform_buf, readback_buf;
-    WGPUBuffer unit_vbo[2], unit_ibo[2];
-    WGPUBuffer weather_inst_buf, particle_inst_buf, hud_vbo, hud_ibo;
-    uint32_t weather_inst_count, particle_inst_count, hud_index_count;
-    uint64_t weather_inst_cap, particle_inst_cap;
-    float weather_params[4];
+    WGPUBuffer unit_vbo[2], unit_ibo[2], inst_buf[2], hud_vbo, hud_ibo;
+    uint32_t inst_count[2], hud_index_count;
+    uint64_t inst_cap[2];
     WGPUTexture atlas_tex, color_tex, depth_tex, shadow_tex;
     WGPUTextureView atlas_view, color_view, depth_view, shadow_view;
     WGPUSampler sampler, shadow_sampler;
@@ -319,7 +317,7 @@ int32_t wgpu_host_shutdown(void) {
     if (!g_api.lib) { memset(&g_host, 0, sizeof(g_host)); return 0; }
     wgpu_host_clear_all_meshes();
     WGPUBuffer bufs[] = {
-        g_host.hud_ibo, g_host.hud_vbo, g_host.weather_inst_buf, g_host.particle_inst_buf,
+        g_host.hud_ibo, g_host.hud_vbo, g_host.inst_buf[0], g_host.inst_buf[1],
         g_host.unit_vbo[0], g_host.unit_ibo[0], g_host.unit_vbo[1], g_host.unit_ibo[1], g_host.uniform_buf
     };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
@@ -619,7 +617,7 @@ int32_t wgpu_host_upload_atlas(const uint8_t *rgba, size_t len, uint32_t w, uint
         WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT
     };
-    e[0].binding = 0; e[0].buffer = g_host.uniform_buf; e[0].size = UNIFORM_BYTES + 16u;
+    e[0].binding = 0; e[0].buffer = g_host.uniform_buf; e[0].size = UNIFORM_BYTES;
     e[1].binding = 1; e[1].textureView = g_host.atlas_view;
     e[2].binding = 2; e[2].sampler = g_host.sampler;
     e[3].binding = 3; e[3].textureView = g_host.shadow_view;
@@ -736,40 +734,20 @@ int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *i
     return 0;
 }
 
-static int32_t upload_instance_buf(
-    const uint8_t *instances, size_t ilen, uint32_t count,
-    WGPUBuffer *buf, uint64_t *cap, uint32_t *out_count
-) {
-    if (count == 0 || !instances || ilen < (size_t)count * 32u) { *out_count = 0; return 0; }
+int32_t wgpu_host_upload_instances(uint32_t kind, const uint8_t *instances, size_t ilen, uint32_t count) {
+    if (!g_host.device || kind >= 2u) return -1;
+    if (count == 0 || !instances || ilen < (size_t)count * 32u) { g_host.inst_count[kind] = 0; return 0; }
     uint64_t need = ((uint64_t)count * 32u + 3u) & ~3u;
-    if (!*buf || need > *cap) {
-        if (*buf) g_api.wgpuBufferRelease(*buf);
+    if (!g_host.inst_buf[kind] || need > g_host.inst_cap[kind]) {
+        if (g_host.inst_buf[kind]) g_api.wgpuBufferRelease(g_host.inst_buf[kind]);
         uint64_t ncap = need < 32768u ? 32768u : need;
-        *buf = create_buf(ncap, WGPUBufferUsage_Vertex, NULL, 0);
-        if (!*buf) { *cap = 0; *out_count = 0; return -2; }
-        *cap = ncap;
+        g_host.inst_buf[kind] = create_buf(ncap, WGPUBufferUsage_Vertex, NULL, 0);
+        if (!g_host.inst_buf[kind]) { g_host.inst_cap[kind] = 0; g_host.inst_count[kind] = 0; return -2; }
+        g_host.inst_cap[kind] = ncap;
     }
-    g_api.wgpuQueueWriteBuffer(g_host.queue, *buf, 0, instances, (size_t)need);
-    *out_count = count;
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.inst_buf[kind], 0, instances, (size_t)need);
+    g_host.inst_count[kind] = count;
     return 0;
-}
-
-int32_t wgpu_host_upload_weather(
-    const uint8_t *instances, size_t ilen, uint32_t count,
-    float rain_level, float anim_time, float thunder_level
-) {
-    if (!g_host.device) return -1;
-    g_host.weather_params[0] = rain_level;
-    g_host.weather_params[1] = anim_time;
-    g_host.weather_params[2] = thunder_level;
-    g_host.weather_params[3] = 0.0f;
-    return upload_instance_buf(instances, ilen, count, &g_host.weather_inst_buf, &g_host.weather_inst_cap, &g_host.weather_inst_count);
-}
-
-int32_t wgpu_host_upload_particles(const uint8_t *instances, size_t ilen, uint32_t count, float anim_time) {
-    if (!g_host.device) return -1;
-    g_host.weather_params[1] = anim_time;
-    return upload_instance_buf(instances, ilen, count, &g_host.particle_inst_buf, &g_host.particle_inst_cap, &g_host.particle_inst_count);
 }
 
 static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uint32_t count) {
@@ -810,8 +788,7 @@ static void draw_instanced_unit(
 
 static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, uint32_t pass_flags, int do_readback, uint32_t bpr) {
     if (!g_host.device || !g_host.bind_group || !g_host.main_bind_group || ulen < UNIFORM_BYTES) return -1;
-    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, 0, uni, ulen);
-    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, UNIFORM_BYTES, g_host.weather_params, sizeof(g_host.weather_params));
+    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, 0, uni, UNIFORM_BYTES);
 
     WGPUCommandEncoder enc = g_api.wgpuDeviceCreateCommandEncoder(g_host.device, NULL);
 
@@ -874,8 +851,8 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
         draw_slot_list(pass, g_host.pass_lists[2], g_host.pass_counts[2]);
     }
 
-    draw_instanced_unit(pass, g_host.weather_pipeline, g_host.unit_vbo[0], g_host.unit_ibo[0], g_host.weather_inst_buf, 12, g_host.weather_inst_count);
-    draw_instanced_unit(pass, g_host.particle_pipeline, g_host.unit_vbo[1], g_host.unit_ibo[1], g_host.particle_inst_buf, 6, g_host.particle_inst_count);
+    draw_instanced_unit(pass, g_host.weather_pipeline, g_host.unit_vbo[0], g_host.unit_ibo[0], g_host.inst_buf[0], 12, g_host.inst_count[0]);
+    draw_instanced_unit(pass, g_host.particle_pipeline, g_host.unit_vbo[1], g_host.unit_ibo[1], g_host.inst_buf[1], 6, g_host.inst_count[1]);
 
     MeshSlot *vm = &g_host.meshes[VIEWMODEL_GPU_SLOT];
     if (g_host.cutout_pipeline && vm->active && vm->vbo && vm->ibo && vm->index_count > 0) {

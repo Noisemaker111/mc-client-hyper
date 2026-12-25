@@ -4,14 +4,20 @@
 /// from `<world_dir>/entities/r.<rx>.<rz>.mca` using `std.compress.deflate.inflate_zlib`.
 namespace voxel_client
 
+/// Euclidean floor division by 32 for Anvil region coordinates.
+/// @derived net/minecraft/world/level/chunk/storage/RegionFile & net/minecraft/client/multiplayer/ClientLevel
 priv fn floor_div_32(v: i32) -> i32 {
     if v >= 0 { v / 32 } else { (v - 31) / 32 }
 }
 
+/// Euclidean modulo 32 for local chunk coordinates inside an `.mca` region.
+/// @derived net/minecraft/world/level/chunk/storage/RegionFile & net/minecraft/client/multiplayer/ClientLevel
 priv fn floor_mod_32(v: i32) -> u64 {
     (v - floor_div_32(v) * 32).to_u64()
 }
 
+/// Reads a 2-byte big-endian length-prefixed NBT string.
+/// @derived net/minecraft/nbt/StringTag & net/minecraft/client/multiplayer/ClientLevel
 priv fn read_nbt_string(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
     let (slen, p1) = mc_read_u16_be(buf, pos)?
     let n = slen.to_u64()
@@ -24,6 +30,8 @@ priv fn read_nbt_string(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
     (s, p1 + n)
 }
 
+/// Decompresses one chunk payload from an Anvil `.mca` region file.
+/// @derived net/minecraft/world/level/chunk/storage/RegionFile & net/minecraft/client/multiplayer/ClientLevel
 priv fn decompress_mca_chunk(mca_bytes: [u8], local_cx: u64, local_cz: u64) -> Option<Vec<u8>> {
     if mca_bytes.len() < 4_096u64 { return .None }
     let loc_off = (local_cz * 32u64 + local_cx) * 4u64
@@ -53,6 +61,8 @@ priv fn decompress_mca_chunk(mca_bytes: [u8], local_cx: u64, local_cz: u64) -> O
 
 /// Parses a section's `biomes` NBT compound (`palette: List<String>`, optional `data: LongArray`)
 /// into a 64-entry `Vec<u8>` of `BiomeKind` values.
+/// Parses a chunk section's NBT `biomes` palette & data into 64 quart biome IDs.
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer & net/minecraft/client/multiplayer/ClientLevel
 priv fn parse_section_biomes_nbt(buf: [u8], pos: u64) -> (Vec<u8>, u64) fails { NetError } {
     let palette: Vec<u8> = []
     let longs: Vec<u64> = []
@@ -119,6 +129,8 @@ priv fn parse_section_biomes_nbt(buf: [u8], pos: u64) -> (Vec<u8>, u64) fails { 
 }
 
 /// Parses one Vanilla region chunk NBT payload and extracts `(section_y, 64-byte biomes)` pairs.
+/// Parses all section biome palettes from an Anvil chunk NBT compound.
+/// @derived net/minecraft/world/level/chunk/storage/ChunkSerializer & net/minecraft/client/multiplayer/ClientLevel
 pub fn parse_region_chunk_biomes_nbt(raw: [u8]) -> Vec<(i32, Vec<u8>)> {
     let out: Vec<(i32, Vec<u8>)> = []
     let .Ok((root_tag, p1)) = try mc_read_u8(raw, 0u64) else { return out }
@@ -171,6 +183,8 @@ pub fn parse_region_chunk_biomes_nbt(raw: [u8]) -> Vec<(i32, Vec<u8>)> {
 
 /// Parses one Vanilla `entities/*.mca` chunk NBT payload and extracts all supported Vanilla mobs
 /// (`cow`, `pig`, `sheep`, `zombie`, `skeleton`, `creeper`) with their real world coordinates & yaw!
+/// Parses entities from an Anvil `entities/r.X.Z.mca` NBT compound.
+/// @derived net/minecraft/world/level/chunk/storage/EntityStorage & net/minecraft/client/multiplayer/ClientLevel
 pub fn parse_entities_chunk_nbt(raw: [u8], next_eid: i32) -> Vec<RemoteEntity> {
     let out: Vec<RemoteEntity> = []
     let .Ok((root_tag, p1)) = try mc_read_u8(raw, 0u64) else { return out }
@@ -323,6 +337,8 @@ pub struct McaOverlayOptions {
 /// Overlays real `.mca` 4x4x4 biomes from `<world_dir>/region/*.mca` (when the wire server
 /// only sent uniform biomes) AND real `.mca` Vanilla entities from `<world_dir>/entities/*.mca`
 /// for all currently loaded chunks in `world`. Returns `(biome_sections_applied, mca_entities_added)`.
+/// Overlays real Anvil `.mca` region biomes and non-duplicate entities onto `world`.
+/// @derived net/minecraft/world/level/chunk/storage/RegionFileStorage & net/minecraft/client/multiplayer/ClientLevel
 pub fn VoxelWorld.overlay_real_mca_biomes_and_entities(
     mut world: VoxelWorld,
     world_dir: str,
