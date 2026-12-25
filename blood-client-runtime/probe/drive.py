@@ -1,9 +1,11 @@
 """Run a game window on a hidden desktop and drive it with posted input.
 
 usage: drive.py <log> <seconds> <script> <argv...>
-<script> is `;`-separated `at=click:x,y` (client pixels) or `at=key:F2|ESC`, `at` seconds after launch.
+<script> is `;`-separated `at=action`, `at` seconds after launch: `click:x,y` (client pixels), `key:F2`,
+`hold:W:seconds`, `mouse:left|right` (a tap), `focus:on`. With DRIVE_AFTER="<file>|<text>" set, `at` counts from the moment
+<file> contains <text> instead.
 """
-import ctypes as C, ctypes.wintypes as W, msvcrt, subprocess, sys, time
+import ctypes as C, ctypes.wintypes as W, msvcrt, os, subprocess, sys, time
 
 log, seconds, script, argv = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:]
 u32, k32 = C.WinDLL("user32", use_last_error=True), C.WinDLL("kernel32", use_last_error=True)
@@ -51,21 +53,29 @@ def window(pid):
     return found[-1] if found else None
 
 
-KEYS = {"F2": (0x71, 0x3C), "ESC": (0x1B, 0x01)}
+KEYS = {"F2": (0x71, 0x3C), "ESC": (0x1B, 0x01), "W": (0x57, 0x11), "F3": (0x72, 0x3D)}
 
 
 def act(h, what):
-    kind, arg = what.split(":")
-    if kind == "click":
+    kind, arg = what.split(":", 1)
+    if kind == "focus":
+        u32.PostMessageW(h, 0x7, 0, 0)
+    elif kind == "mouse":
+        down, up, w = (0x201, 0x202, 1) if arg == "left" else (0x204, 0x205, 2)
+        u32.PostMessageW(h, down, w, 240 << 16 | 427)
+        time.sleep(0.05)  # a tap: holding repeats the place or break every few ticks
+        u32.PostMessageW(h, up, 0, 240 << 16 | 427)
+    elif kind == "click":
         x, y = map(int, arg.split(","))
         at = y << 16 | x
         for message, w in ((0x200, 0), (0x201, 1), (0x202, 0)):
             u32.PostMessageW(h, message, w, at)
             time.sleep(0.3)
     else:
+        arg, held = (arg.split(":") + ["0.1"])[:2]
         vk, scan = KEYS[arg]
         u32.PostMessageW(h, 0x100, vk, 1 | scan << 16)
-        time.sleep(0.1)
+        time.sleep(float(held))
         u32.PostMessageW(h, 0x101, vk, 1 | scan << 16 | 0xC0000000)
 
 
@@ -78,8 +88,15 @@ with open(log, "wb") as out:
     line = C.create_unicode_buffer(subprocess.list2cmdline(argv))
     assert k32.CreateProcessW(None, line, None, None, True, 0x08000000, None, None, C.byref(info), C.byref(made)), C.get_last_error()
     start = time.time()
+    after = os.environ.get("DRIVE_AFTER")
+    t0 = None if after else start
     while k32.WaitForSingleObject(made.p, 200) and time.time() - start < seconds:
-        if todo and time.time() - start >= todo[0][0]:
+        if t0 is None:
+            path, text = after.split("|", 1)
+            if os.path.exists(path) and text in open(path, errors="replace").read():
+                t0 = time.time()
+                print("trigger %.1f" % (t0 - start), flush=True)
+        if t0 and todo and time.time() - t0 >= todo[0][0]:
             at, what = todo.pop(0)
             h = window(made.pid)
             if h:

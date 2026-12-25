@@ -85,18 +85,29 @@ Built and run natively on Windows x86-64 (2026-12-24, JDK 21, Mojang 1.21.1): `v
 
 Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.lpDesktop`), or the game window appears on the user's screen. The first-run menu has been read back from the card (see Speed); it has not been compared pixel for pixel with real Java on Windows.
 
+## In a world (2026-12-24)
+
+Windows, RTX 3070, 854x480, 1.21.1, `build.sh` binary with VM `f985074ef`, real asset index, `--quickPlayMultiplayer`. Server: `mchyper-blood` with a copy of a pre-generated flat world and one staged scene. Real Java 21 ran the same scripted input against the same server.
+
+- The first frame differs from Java's by more than 32/255 in 0.07% of pixels below the clouds (which drift).
+- Walking, placing and breaking a block work. Feet position, facing, targeted block and loaded chunk section counts read the same on F3.
+- **1-2 fps against Java's 60.** A tap that Java sees as one placement can last several ticks here and place two blocks.
+- **Block light reads 0 where Java reads 7-9** (next to a torch). Not diagnosed.
+- Connect to world takes about 20 s, spent applying registries and tags. The stock 1.21.1 server allows 15 s and disconnects.
+- The dark sky and clouds look the same in real Java on this server, so they come from the server.
+
 ## Not done
 
-- On Windows (RTX 3070) clicking Continue reaches the title screen. Its F2 screenshot differs from real Java 21's (same driver, arguments and fresh game folder) only in the random splash text and `(Modded)`: no other pixel differs. These arguments give no asset index, so neither draws the panorama. Singleplayer and Multiplayer have not been tried on Windows. `python probe/drive.py <log> <seconds> "165=click:426,447;215=key:F2" <command...>` runs a client on a hidden desktop, from the current folder as game folder, and posts real mouse and key messages to its window.
+- On Windows (RTX 3070) clicking Continue reaches the title screen. Its F2 screenshot differs from real Java 21's (same driver, arguments and fresh game folder) only in the random splash text and `(Modded)`: no other pixel differs. These arguments give no asset index, so neither draws the panorama. `python probe/drive.py <log> <seconds> "165=click:426,447;215=key:F2" <command...>` runs a client on a hidden desktop, from the current folder as game folder, and posts real mouse and key messages to its window; see the script for waiting on a server, holding keys and tapping mouse buttons.
 - The VM's local time zone is UTC: log times and date-based splash texts differ from Java's.
 - Title screen: with real assets and the panorama held still, 1.21.1's matches real Java 21 in every pixel outside the random splash text and the version line. 26.3's matched real Java 25 by eye without assets; its pixels were not counted.
 - Both versions show "(Modded)" after the version: the VM's `Class.getSigners()` does not return the client jar's signers, so Minecraft takes the jar for altered.
-- Singleplayer: 26.3 reaches Create New World, starts the integrated server and draws "Loading terrain...". The server was still placing stronghold rings (biome noise sampling on one core) after about 30 minutes, so no world has been entered. 1.21.1 also reaches Create New World and starts the integrated server; about 6 minutes later it was still searching biomes on one core, and the run was stopped there. Multiplayer and modpacks have not been tried.
-- Multiplayer (1.21.1, 2026-12-25, shared Linux host): the server list, Direct Connection and `--quickPlayMultiplayer` work and the client logs in, but it never reaches the world. After the server's registries and tags it spends about 52 s on the render thread (block-state shape cache, then the creative search index) and the client's own 30 s read timeout ends the connection. A warm retry took as long. A stock server drops it sooner, about 15 s after configuration ends; `mchyper-blood` does not, and real Java 21 joins it and draws the world.
+- Singleplayer: 26.3 reaches Create New World, starts the integrated server and draws "Loading terrain...". The server was still placing stronghold rings (biome noise sampling on one core) after about 30 minutes, so no world has been entered. 1.21.1 also reaches Create New World and starts the integrated server; about 6 minutes later it was still searching biomes on one core, and the run was stopped there. Modpacks have not been tried.
+- Multiplayer on the shared Linux host (1.21.1): the client logs in but never reaches the world. It spends about 52 s on the render thread applying the server's registries and tags (block-state shape cache, then the creative search index), past its own 30 s read timeout; a warm retry took as long. A stock server drops it sooner, about 15 s after configuration ends. Real Java 21 joins `mchyper-blood` there. On Windows it does get in (below).
 - The Narrator reads "Not Available": it loads through JNA, which has no natives wired.
 - 26.3 logs "Failed to create backend OpenGL" and renders with Vulkan. Real Java 25 on the same virtual display does exactly the same, so it is the display, not the VM.
 - JNA has no natives wired.
 - Mojang's HTTPS services fail on 1.21.1 (JDK 21): the VM connects, then spends about 12 s on its first `secp256r1` key pair (later ones take 0.1 s), and the server has closed the connection before the ClientHello arrives. It is interpreter speed, not a TLS bug.
-- The boots above ran on VMs older than the current lock, which has passed the window check, not a full boot.
-- No frame has been presented to a real display; on Linux, windows are checked under Xvfb with software OpenGL.
+- The Linux boots above ran on VMs older than the current lock.
+- On Linux, windows are checked under Xvfb with software OpenGL.
 - Mods are on the class path but not woven (no loader boot).
