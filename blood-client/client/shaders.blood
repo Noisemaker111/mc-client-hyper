@@ -110,6 +110,9 @@ fn star_hash(cell: vec3<f32>) -> f32 {
   if (dim_mode >= 1.5) {
     return vec4<f32>(end_tex.rgb * (40.0 / 255.0), 1.0);
   }
+  if (u.sun_dir.w < 0.0) {
+    return vec4<f32>(u.fog_color.rgb, 1.0);
+  }
   if (dim_mode >= 0.5) {
     let h = pow(1.0 - clamp(abs(ray.y), 0.0, 1.0), 2.0);
     let glow_bot = clamp(-ray.y * 1.8, 0.0, 1.0) * 0.16;
@@ -135,10 +138,9 @@ fn star_hash(cell: vec3<f32>) -> f32 {
     let sh_len = max(length(sdir.xz), 0.001);
     let rh_len = max(length(ray.xz), 0.001);
     let az = max(dot(ray.xz / rh_len, sdir.xz / sh_len), 0.0);
-    let band = exp(-abs(ray.y - 0.035) * 4.8);
-    let core = pow(az, 3.2) * band * twilight;
-    let wide = pow(az, 1.4) * exp(-abs(ray.y - 0.06) * 3.0) * twilight;
-    col = col + u.sun_tint.rgb * (core * 0.78 + wide * 0.34);
+    let band = exp(-abs(ray.y - 0.02) * 1.35);
+    let fan_a = clamp(pow(az, 1.2) * band * twilight, 0.0, 1.0);
+    col = mix(col, u.sun_tint.rgb, fan_a);
   }
   let in_moon_box = (md > 0.2) && (abs(mu) <= 1.0) && (abs(mv) <= 1.0);
   if (star_vis > 0.01 && ray.y > 0.02 && !in_moon_box) {
@@ -377,7 +379,7 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   let fog_start = u.sun_dir.w;
   let fog_end = max(fog_start + 8.0, u.cam_pos.w);
   let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
-  let fog = t * t * (3.0 - 2.0 * t);
+  let fog = select(t * t * (3.0 - 2.0 * t), t, fog_start < 0.0);
   return mix(lit, u.fog_color.rgb, fog);
 }
 @fragment fn fs_opaque(f: VOut) -> @location(0) vec4<f32> {

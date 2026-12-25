@@ -875,24 +875,24 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     } else {
         4_500i64
     }
+    let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let eye_in_water = eye_blk >= 80u16 && eye_blk <= 95u16
+    if eye_in_water { cam.fov_y_rad = 1.0471976f32 }
     let use_dynamic_sky = time_of_day_override >= 0i64 || got_wire_time
     let sky = compute_sky_cycle(effective_tod, live_rain_level)
     sky.sky_light_scale = compute_vanilla_sky_darken(active_dim, effective_tod, live_rain_level, live_thunder_level) * 0.95f32 + 0.05f32
     let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let rd_chunks = if live_server_vd >= 2u32 && live_server_vd <= 32u32 { live_server_vd } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
-    let atmo = apply_vanilla_atmosphere_to_gpu(dimension_atmosphere_with_time(active_dim, eye_bi, sky), active_dim, eye_bi, effective_tod, live_rain_level, live_thunder_level, rd_chunks)
+    let atmo0 = apply_vanilla_atmosphere_to_gpu(dimension_atmosphere_with_time(active_dim, eye_bi, sky), active_dim, eye_bi, effective_tod, live_rain_level, live_thunder_level, rd_chunks)
+    let (atmo, uw_fs, uw_fe, sr_r, sr_g, sr_b, sr_a) = apply_camera_fog_and_underwater(atmo0, active_dim, eye_bi, effective_tod, rd_chunks, cam.forward().x, eye_in_water)
+    if sr_a > 0.001f32 { sky.twilight_factor = sr_a; sky.sun_tint_r = sr_r; sky.sun_tint_g = sr_g; sky.sun_tint_b = sr_b }
     if !enable_shadows { atmo.shadow_strength = 0.0f32 }
     let use_shadows = enable_shadows && atmo.shadow_strength > 0.001f32
-
-    // Pre-allocated zero-allocation 3-pass frustum + shadow caster draw-slot buffers.
-    let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let op_slots = std.bytes.Bytes.with_capacity(8_192u64); let cut_slots = std.bytes.Bytes.with_capacity(8_192u64); let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64); let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
-
-    let (fog_start, fog_end) = compute_vanilla_gpu_fog_range(active_dim, rd_chunks, active_dim == DIM_END)
+    let (def_fs, def_fe) = compute_vanilla_gpu_fog_range(active_dim, rd_chunks, active_dim == DIM_END)
+    let fog_start = if uw_fe > 0.0f32 { uw_fs } else { def_fs }; let fog_end = if uw_fe > 0.0f32 { uw_fe } else { def_fe }
     let cam_flat = cam.flat_forward()
     let cam_r = cam.right()
     let sun_dir = if parse_vec3_csv(sun_csv) is .Some(sv) {
@@ -923,8 +923,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     )
     let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_total)
 
-    let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
-    let is_underwater = eye_blk == STATE_WATER || live_air < 300
+    let is_underwater = eye_in_water || live_air < 300
     let show_surv_hud = live_game_mode == 0u8 || live_game_mode == 2u8 || got_hp || live_armor > 0
     let chat_count = live_chat.len()
     let live_nameplates = project_all_entity_nameplates(world, cam, width.to_f32(), height.to_f32())

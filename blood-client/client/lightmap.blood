@@ -544,6 +544,83 @@ pub fn vanilla_sun_dir(time_of_day: i64) -> math.Vec3 {
     math.Vec3.new(-std.f32.sin(rad), std.f32.cos(rad), 0.0f32).normalize_or_zero()
 }
 
+/// Returns Vanilla 1.21.1 `BiomeSpecialEffects.waterFogColor` RGB24 hex for `biome_kind`.
+/// @derived net/minecraft/data/worldgen/biome/OverworldBiomes
+pub fn vanilla_biome_water_fog_hex(biome_kind: u8) -> u32 {
+    if biome_kind == BIOME_SWAMP || biome_kind == BIOME_MANGROVE_SWAMP { return 0x232317u32 }
+    0x050533u32
+}
+
+/// Exact Vanilla 1.21.1 `DimensionSpecialEffects.getSunriseColor(timeOfDay, partialTick)` phase & alpha.
+/// Returns `(phase_i, alpha)` in `[0, 1]`, or `(0, 0)` outside twilight.
+/// @derived net/minecraft/client/renderer/DimensionSpecialEffects.getSunriseColor
+pub fn compute_vanilla_sunrise_phase(dim: u8, time_of_day: i64) -> (f32, f32) {
+    if dim != DIM_OVERWORLD { return (0.0f32, 0.0f32) }
+    let g = std.f32.cos(vanilla_celestial_angle_rad(time_of_day))
+    if g < -0.4f32 || g > 0.4f32 { return (0.0f32, 0.0f32) }
+    let i = (g / 0.4f32) * 0.5f32 + 0.5f32
+    let s = 1.0f32 - (1.0f32 - std.f32.sin(i * 3.14159265f32)) * 0.99f32
+    (i, s * s)
+}
+
+/// Evaluates Mojang `DimensionSpecialEffects.getSunriseColor` RGB channels from twilight phase `pi`.
+/// @derived net/minecraft/client/renderer/DimensionSpecialEffects.getSunriseColor
+priv fn vanilla_sunrise_rgb(pi: f32) -> (f32, f32, f32) {
+    let base: f32 = 0.2f32
+    (pi * 0.3f32 + 0.7f32, pi * pi * 0.7f32 + base, base)
+}
+
+/// Applies Mojang 1.21.1 `FogRenderer.setupColor` & `setupFog` for `FogType.WATER` (underwater
+/// biome water fog color and `[-8, 24]` range).
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor & net/minecraft/client/renderer/FogRenderer.setupFog
+priv fn apply_water_fog_override(atmo: DimensionAtmosphere, biome_kind: u8) -> (DimensionAtmosphere, f32, f32) {
+    let out = atmo
+    let (wr, wg, wb) = unpack_mc_rgb24(vanilla_biome_water_fog_hex(biome_kind))
+    let scale: f32 = 1.336f32
+    let fr = lm_clamp01(wr * scale)
+    let fg = lm_clamp01(wg * scale)
+    let fb = lm_clamp01(wb * scale)
+    out.fog_r = fr; out.fog_g = fg; out.fog_b = fb
+    out.sky_zenith_r = fr; out.sky_zenith_g = fg; out.sky_zenith_b = fb
+    (out, -8.0f32, 24.0f32)
+}
+
+/// Applies Mojang 1.21.1 `FogRenderer.setupColor` & `setupFog` for `FogType.WATER` and directional
+/// Overworld sunrise/sunset fog (blending `getSunriseColor` into base fog before the `u` sky mix).
+/// Returns `(updated_atmo, fog_start, fog_end, sr_r, sr_g, sr_b, sr_a)` where `fog_end > 0` overrides fog range.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor & net/minecraft/client/renderer/FogRenderer.setupFog
+pub fn apply_camera_fog_and_underwater(
+    atmo: DimensionAtmosphere,
+    dim: u8,
+    biome_kind: u8,
+    time_of_day: i64,
+    render_dist_chunks: u32,
+    look_x: f32,
+    eye_in_water: bool,
+) -> (DimensionAtmosphere, f32, f32, f32, f32, f32, f32) {
+    if eye_in_water {
+        let (uw, fs, fe) = apply_water_fog_override(atmo, biome_kind)
+        return (uw, fs, fe, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let out = atmo
+    let (pi, sa) = compute_vanilla_sunrise_phase(dim, time_of_day)
+    if sa > 0.001f32 {
+        let (sr, sg, sb) = vanilla_sunrise_rgb(pi)
+        let sun_sign: f32 = if std.f32.sin(vanilla_celestial_angle_rad(time_of_day)) > 0.0f32 { -1.0f32 } else { 1.0f32 }
+        let dot_s = look_x * sun_sign
+        if dot_s > 0.0f32 {
+            let u = compute_fog_sky_mix_u(render_dist_chunks)
+            let (br, bg, bb) = brightness_dependent_fog(dim, time_of_day)
+            let b = lm_clamp01(dot_s * sa)
+            out.fog_r = lm_lerp(lm_lerp(br, sr, b), out.sky_zenith_r, u)
+            out.fog_g = lm_lerp(lm_lerp(bg, sg, b), out.sky_zenith_g, u)
+            out.fog_b = lm_lerp(lm_lerp(bb, sb, b), out.sky_zenith_b, u)
+        }
+        return (out, 0.0f32, 0.0f32, sr, sg, sb, sa)
+    }
+    (out, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
 /// Applies exact Mojang 1.21.1 `ClientLevel.getSkyColor` & `FogRenderer.setupColor` RGB channels
 /// onto a live GPU `DimensionAtmosphere` uniform block.
 /// @derived net/minecraft/client/renderer/FogRenderer.setupColor & net/minecraft/client/multiplayer/ClientLevel.getSkyColor
