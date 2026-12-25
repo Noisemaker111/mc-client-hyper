@@ -172,11 +172,11 @@ pub fn compute_spatial_stereo_gain(
     (if lg > 1.0f32 { 1.0f32 } else { lg }, if rg > 1.0f32 { 1.0f32 } else { rg })
 }
 
-/// Mixes a mono 16-bit LE PCM source into an interleaved stereo 16-bit LE output buffer with
-/// linear pitch resampling and `(left_gain, right_gain)` spatial panning.
+/// Mixes a mono 16-bit LE PCM source starting at `start_frame` into an interleaved stereo 16-bit LE buffer.
 /// @derived net/minecraft/client/sounds/ChannelAccess & net/minecraft/client/sounds/SoundEngine
-pub fn mix_mono_pcm16_into_stereo(
+pub fn mix_mono_pcm16_from_frame(
     src_le: [u8],
+    start_frame: u64,
     pitch: f32,
     left_gain: f32,
     right_gain: f32,
@@ -184,10 +184,10 @@ pub fn mix_mono_pcm16_into_stereo(
 ) -> u64 {
     let src_frames = src_le.len() / 2u64
     let dst_frames = dst_stereo_le.len() / 4u64
-    if src_frames == 0u64 || dst_frames == 0u64 || pitch <= 0.01f32 { return 0u64 }
+    if start_frame >= src_frames || dst_frames == 0u64 || pitch <= 0.01f32 { return 0u64 }
     let written: u64 = 0u64
     for i in 0u64..dst_frames {
-        let pos = i.to_f32() * pitch
+        let pos = start_frame.to_f32() + i.to_f32() * pitch
         let idx0 = pos.to_u64()
         if idx0 >= src_frames { break }
         let idx1 = if idx0 + 1u64 < src_frames { idx0 + 1u64 } else { idx0 }
@@ -209,6 +209,92 @@ pub fn mix_mono_pcm16_into_stereo(
         written += 1u64
     }
     written
+}
+
+/// Mixes a mono 16-bit LE PCM source into an interleaved stereo 16-bit LE output buffer with
+/// linear pitch resampling and `(left_gain, right_gain)` spatial panning.
+/// @derived net/minecraft/client/sounds/ChannelAccess & net/minecraft/client/sounds/SoundEngine
+pub fn mix_mono_pcm16_into_stereo(
+    src_le: [u8],
+    pitch: f32,
+    left_gain: f32,
+    right_gain: f32,
+    mut dst_stereo_le: [u8],
+) -> u64 {
+    mix_mono_pcm16_from_frame(src_le, 0u64, pitch, left_gain, right_gain, mut dst_stereo_le)
+}
+
+/// Active 3D spatial sound voice in the pure-Blood `SoundEngine` software mixer.
+@derive(Copy, Eq)
+pub struct SoundVoice {
+    pub sound_id: i32
+    pub wx: f32
+    pub wy: f32
+    pub wz: f32
+    pub volume: f32
+    pub pitch: f32
+    pub frame_cursor: f32
+    pub active: bool
+}
+
+/// Multi-voice pure-Blood Vanilla 1.21.1 `SoundEngine` channel manager (`max 32` simultaneous spatial voices).
+pub struct SoundMixerEngine {
+    pub voices: Vec<SoundVoice>
+    pub total_triggered: u64
+}
+
+/// Constructs an idle `SoundMixerEngine`.
+/// @derived net/minecraft/client/sounds/SoundEngine
+pub fn SoundMixerEngine.new() -> SoundMixerEngine {
+    SoundMixerEngine { voices: Vec.with_capacity(32u64), total_triggered: 0u64 }
+}
+
+/// Enqueues a 3D spatial sound voice (evicting the oldest voice when at 32-channel cap).
+/// @derived net/minecraft/client/sounds/SoundEngine.play
+pub fn SoundMixerEngine.trigger_3d(mut eng: SoundMixerEngine, sound_id: i32, wx: f32, wy: f32, wz: f32, volume: f32, pitch: f32) {
+    if volume <= 0.0f32 || pitch <= 0.01f32 { return }
+    if eng.voices.len() >= 32u64 { let _ = try eng.voices.remove(0u64) }
+    eng.voices.push(SoundVoice { sound_id, wx, wy, wz, volume, pitch, frame_cursor: 0.0f32, active: true })
+    eng.total_triggered += 1u64
+}
+
+/// Stops all active sound voices (`S2C_STOP_SOUND 0x6C`).
+/// @derived net/minecraft/client/sounds/SoundEngine.stopAll
+pub fn SoundMixerEngine.stop_all(mut eng: SoundMixerEngine) {
+    eng.voices = Vec.with_capacity(32u64)
+}
+
+/// Mixes all active voices matching `sample_sound_id` into `out_stereo_le`, advancing cursors and retiring finished voices.
+/// @derived net/minecraft/client/sounds/SoundEngine.tick
+pub fn SoundMixerEngine.mix_voice_block(
+    mut eng: SoundMixerEngine,
+    lx: f32, ly: f32, lz: f32, yaw_rad: f32,
+    sample_sound_id: i32,
+    mono_pcm_le: [u8],
+    mut out_stereo_le: [u8],
+) -> u64 {
+    let total_src = (mono_pcm_le.len() / 2u64).to_f32()
+    let dst_frames = (out_stereo_le.len() / 4u64).to_f32()
+    let active_mixed: u64 = 0u64
+    let next_voices: Vec<SoundVoice> = Vec.with_capacity(eng.voices.len())
+    for i in 0u64..eng.voices.len() {
+        let v = eng.voices[i]
+        if !v.active { continue }
+        if v.sound_id == sample_sound_id {
+            let (lg, rg) = compute_spatial_stereo_gain(lx, ly, lz, yaw_rad, v.wx, v.wy, v.wz, v.volume)
+            let start_frame = v.frame_cursor.to_u64()
+            if start_frame * 2u64 < mono_pcm_le.len() && (lg > 0.001f32 || rg > 0.001f32) {
+                let _ = mix_mono_pcm16_from_frame(mono_pcm_le, start_frame, v.pitch, lg, rg, mut out_stereo_le)
+                active_mixed += 1u64
+            }
+            v.frame_cursor += dst_frames * v.pitch
+            if v.frame_cursor < total_src { next_voices.push(v) }
+        } else {
+            next_voices.push(v)
+        }
+    }
+    eng.voices = next_voices
+    active_mixed
 }
 
 /// Parses a Mojang asset index JSON (`{"objects": {"minecraft/sounds/...": {"hash": "...", "size": ...}}}`)

@@ -4,13 +4,17 @@
 /// (`S2C_OPEN_SIGN_EDITOR 0x34` / `C2S_SIGN_UPDATE 0x35`), and Mount inventories (`S2C_HORSE_SCREEN_OPEN 0x23`).
 namespace voxel_client
 
+pub const C2S_PICK_ITEM: i32 = 0x20
 pub const C2S_PLACE_RECIPE: i32 = 0x22
 pub const C2S_RENAME_ITEM: i32 = 0x2a
 pub const C2S_SELECT_TRADE: i32 = 0x2e
+pub const C2S_SET_BEACON: i32 = 0x2f
 pub const C2S_SIGN_UPDATE: i32 = 0x35
 pub const S2C_HORSE_SCREEN_OPEN: i32 = 0x23
 pub const S2C_MERCHANT_OFFERS: i32 = 0x2d
+pub const S2C_OPEN_BOOK: i32 = 0x32
 pub const S2C_OPEN_SIGN_EDITOR: i32 = 0x34
+pub const S2C_SET_CAMERA: i32 = 0x52
 
 /// Builds Play C2S `PlaceRecipe (0x22)` payload for crafting table / furnace recipe-book clicks.
 /// @derived net/minecraft/network/protocol/game/ServerboundPlaceRecipePacket
@@ -84,6 +88,41 @@ pub fn McClientConn.send_sign_update(mut conn: McClientConn, bx: i32, by: i32, b
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
+/// Builds Play C2S `PickItem (0x20)` payload for middle-click pick-block from inventory slot.
+/// @derived net/minecraft/network/protocol/game/ServerboundPickItemPacket
+pub fn build_pick_item_payload(slot: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    mc_write_varint(mut b, slot)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PickItem (0x20)` to swap an inventory slot into the active hotbar slot.
+/// @derived net/minecraft/client/Minecraft.pickBlock
+pub fn McClientConn.send_pick_item(mut conn: McClientConn, slot: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_pick_item_payload(slot)
+    queue_packet(mut conn.tx, C2S_PICK_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Builds Play C2S `SetBeacon (0x2F)` payload (`optional primary_effect`, `optional secondary_effect`).
+/// @derived net/minecraft/network/protocol/game/ServerboundSetBeaconPacket
+pub fn build_set_beacon_payload(primary_id: i32, secondary_id: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    if primary_id >= 0 { b.push_byte(1u8); mc_write_varint(mut b, primary_id) } else { b.push_byte(0u8) }
+    if secondary_id >= 0 { b.push_byte(1u8); mc_write_varint(mut b, secondary_id) } else { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `SetBeacon (0x2F)` to apply selected Beacon pyramid potion effects.
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen
+pub fn McClientConn.send_set_beacon(mut conn: McClientConn, primary_id: i32, secondary_id: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_set_beacon_payload(primary_id, secondary_id)
+    queue_packet(mut conn.tx, C2S_SET_BEACON, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
 /// Decodes Protocol 767 `S2C_OPEN_SIGN_EDITOR (0x34)`, `S2C_HORSE_SCREEN_OPEN (0x23)`, and
 /// `S2C_MERCHANT_OFFERS (0x2D)` into live `CombatSyncState` & chat feedback.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
@@ -118,6 +157,20 @@ pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState
                 chat_messages.push("[Villager] ${offers} trade offer(s) available")
                 if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
             }
+        }
+        return true
+    }
+    if pid == S2C_OPEN_BOOK {
+        combat.block_events += 1u64
+        chat_messages.push("[Book] Opened written book")
+        if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+        return true
+    }
+    if pid == S2C_SET_CAMERA {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((cam_eid, _p1)) {
+            combat.block_events += 1u64
+            chat_messages.push("[Camera] Spectating entity ${cam_eid}")
+            if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
         }
         return true
     }
