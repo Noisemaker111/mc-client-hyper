@@ -518,20 +518,68 @@ pub struct ScoreboardEntry {
 pub struct LiveOverlayState {
     pub scoreboard_title: str
     pub scoreboard_entries: Vec<ScoreboardEntry>
+    pub online_players: Vec<str>
     pub title_text: str
     pub subtitle_text: str
     pub action_bar_text: str
     pub death_msg: str
     pub player_dead: bool
     pub paused: bool
+    pub tab_held: bool
     pub attack_strength: f32
 }
 
-/// Extracts live scoreboard sidebar, title/subtitle, action bar, and death text from server log lines.
+/// Decodes Protocol 767 `S2C_PLAYER_INFO_UPDATE (0x3E)` `ADD_PLAYER` (`0x01`) usernames.
+/// @derived net/minecraft/network/protocol/game/ClientboundPlayerInfoUpdatePacket
+pub fn decode_player_info_add_names(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok((actions, p1)) = try mc_read_u8(raw, 0u64) else { return out }
+    if (actions & 1u8) == 0u8 { return out }
+    let .Ok((cnt, pos)) = try mc_read_varint(raw, p1) else { return out }
+    if cnt <= 0 || cnt > 64 { return out }
+    for _ in 0..cnt {
+        if pos + 16u64 >= raw.len() { break }
+        pos += 16u64 // UUID
+        let .Ok((name, p_next)) = try mc_read_string(raw, pos) else { break }
+        if !name.is_empty() { out.push(name) }
+        pos = p_next
+        // Skip optional profile properties when only ADD_PLAYER action is set
+        let .Ok((props, p_after)) = try mc_read_varint(raw, pos) else { break }
+        pos = p_after
+        if props < 0 || props > 16 { break }
+        for _ in 0..props {
+            let .Ok((_pn, p2)) = try mc_read_string(raw, pos) else { return out }
+            let .Ok((_pv, p3)) = try mc_read_string(raw, p2) else { return out }
+            if p3 >= raw.len() { return out }
+            let has_sig = raw[p3] != 0u8; pos = p3 + 1u64
+            if has_sig {
+                let .Ok((_ps, p4)) = try mc_read_string(raw, pos) else { return out }
+                pos = p4
+            }
+        }
+        if actions != 1u8 { break }
+    }
+    out
+}
+
+/// Parses a Minecraft `host[:port]` server address string (defaulting to port `25565`).
+/// @derived net/minecraft/client/multiplayer/resolver/ServerAddress
+pub fn parse_server_address(addr: str) -> (str, u16) {
+    let parts = addr.split(":")
+    if parts.len() == 2u64 {
+        let p = try { std.num.parse_u64(parts[1u64])? } catch { _ => 25565u64 }
+        let port = if p > 0u64 && p <= 65535u64 { p.to_u16() } else { 25565u16 }
+        return (parts[0u64].clone(), port)
+    }
+    (addr.clone(), 25565u16)
+}
+
+/// Extracts live scoreboard sidebar, online player list, title/subtitle, action bar, and death text.
 /// @derived net/minecraft/client/gui/Gui
-pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: bool, attack_strength: f32) -> LiveOverlayState {
+pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: bool, tab_held: bool, attack_strength: f32) -> LiveOverlayState {
     let sb_title = ""
     let sb_entries: Vec<ScoreboardEntry> = []
+    let online_players: Vec<str> = []
     let title_text = ""
     let subtitle_text = ""
     let action_bar_text = ""
@@ -552,6 +600,11 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
                 }
                 if !updated && sb_entries.len() < 15u64 { sb_entries.push(ScoreboardEntry { owner, score }) }
             }
+        } else if line.starts_with("[Player] ") {
+            let pname = line[9u64..line.len()].clone()
+            let seen = false
+            for j in 0u64..online_players.len() { if online_players[j] == pname { seen = true; break } }
+            if !seen && online_players.len() < 32u64 { online_players.push(pname) }
         } else if line.starts_with("[Title] ") {
             title_text = line[8u64..line.len()].clone()
         } else if line.starts_with("[Subtitle] ") {
@@ -562,10 +615,10 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
             death_msg = line[8u64..line.len()].clone()
         }
     }
-    LiveOverlayState { scoreboard_title: sb_title, scoreboard_entries: sb_entries, title_text, subtitle_text, action_bar_text, death_msg, player_dead, paused, attack_strength }
+    LiveOverlayState { scoreboard_title: sb_title, scoreboard_entries: sb_entries, online_players, title_text, subtitle_text, action_bar_text, death_msg, player_dead, paused, tab_held, attack_strength }
 }
 
-/// Projects live `LiveOverlayState` (death, pause, title/subtitle, action bar, scoreboard)
+/// Projects live `LiveOverlayState` (death, pause, Tab player list, title/subtitle, action bar)
 /// onto official Mojang `HudState` slots (`boss_bar` sprite banner + `ascii.png` `chat_lines`)
 /// without inventing any custom solid-rect widgets.
 /// @derived net/minecraft/client/gui/Gui
@@ -575,6 +628,12 @@ pub fn apply_live_overlay_to_hud_state(mut state: HudState, ov: LiveOverlayState
         state.boss_bar = BossBarState { active: true, title: msg, health_frac: 0.0f32, color: 2, division: 0, flags: 0u8 }
     } else if ov.paused {
         state.boss_bar = BossBarState { active: true, title: "Game Menu (ESC to Resume)", health_frac: 1.0f32, color: 6, division: 0, flags: 0u8 }
+    } else if ov.tab_held {
+        let summary = "Online (${ov.online_players.len()}): "
+        for i in 0u64..ov.online_players.len() {
+            if i > 0u64 { summary = "${summary}, ${ov.online_players[i]}" } else { summary = "${summary}${ov.online_players[i]}" }
+        }
+        state.boss_bar = BossBarState { active: true, title: summary, health_frac: 1.0f32, color: 1, division: 0, flags: 0u8 }
     } else if !state.boss_bar.active && !ov.title_text.is_empty() {
         let banner = if ov.subtitle_text.is_empty() { ov.title_text.clone() } else { "${ov.title_text} — ${ov.subtitle_text}" }
         state.boss_bar = BossBarState { active: true, title: banner, health_frac: 1.0f32, color: 6, division: 0, flags: 0u8 }
@@ -584,11 +643,11 @@ pub fn apply_live_overlay_to_hud_state(mut state: HudState, ov: LiveOverlayState
     }
 }
 
-/// Builds Mojang HUD mesh with live scoreboard/title/death/pause overlays and uploads to the GPU.
+/// Builds Mojang HUD mesh with live scoreboard/tab/title/death/pause overlays and uploads to the GPU.
 /// @derived net/minecraft/client/gui/Gui
-pub fn upload_hud_with_overlays(move state: HudState, player_dead: bool, paused: bool, attack_strength: f32, reg: BakedRegistry) needs { WgpuHost } {
+pub fn upload_hud_with_overlays(move state: HudState, player_dead: bool, paused: bool, tab_held: bool, attack_strength: f32, reg: BakedRegistry) needs { WgpuHost } {
     let st = state
-    let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, attack_strength)
+    let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
     apply_live_overlay_to_hud_state(mut st, ov)
     let hud = build_hud_mesh(st, reg)
     let vb = pack_hud_vertices_bytes(hud.vertices.view_of())

@@ -34,7 +34,7 @@ static void set_capture_mode(int enable) {
 static uint32_t vk_to_bit(WPARAM vk) {
     if (vk == 'W') return 1u; if (vk == 'S') return 2u; if (vk == 'A') return 4u; if (vk == 'D') return 8u;
     if (vk == VK_SPACE) return 16u; if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) return 32u;
-    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) return 64u;
+    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) return 64u; if (vk == VK_TAB) return 128u;
     return 0u;
 }
 
