@@ -1,0 +1,249 @@
+/// Vanilla Minecraft 1.21.1 `DimensionType`, `ClientLevel`, `FogRenderer`, `LightTexture`,
+/// and `EndDragonFight` atmosphere/lighting/boss-bar calculations.
+namespace voxel_client
+
+/// Total buildable world height in blocks (`DimensionType.height`: 384 Overworld, 256 Nether/End).
+/// @derived net/minecraft/world/level/dimension/DimensionType
+pub fn dim_height(dim: u8) -> i32 {
+    if dim == DIM_OVERWORLD { return 384 }
+    256
+}
+
+/// Whether the dimension has a bedrock ceiling (`DimensionType.hasCeiling`: true for Nether only).
+/// @derived net/minecraft/world/level/dimension/DimensionType
+pub fn dim_has_ceiling(dim: u8) -> bool {
+    dim == DIM_NETHER
+}
+
+/// Maps Vanilla 1.21.1 `BossEvent.BossBarColor` ordinal (`0..6`) to its enum name.
+/// @derived net/minecraft/world/BossEvent$BossBarColor
+pub fn boss_bar_color_name(color: i32) -> str {
+    match color {
+        0 => "PINK",
+        1 => "BLUE",
+        2 => "RED",
+        3 => "GREEN",
+        4 => "YELLOW",
+        5 => "PURPLE",
+        6 => "WHITE",
+        _ => "PINK",
+    }
+}
+
+/// Constructs the Vanilla 1.21.1 `EndDragonFight` boss bar (`entity.minecraft.ender_dragon`, `PINK`).
+/// @derived net/minecraft/world/level/dimension/end/EndDragonFight
+pub fn ender_dragon_boss_bar(reg: BakedRegistry) -> BossBarState {
+    let title = try { reg.lang_en_us.get("entity.minecraft.ender_dragon")? } catch { std.NotFound { .. } => "" }
+    BossBarState {
+        active: !title.is_empty(),
+        title,
+        health_frac: 1.0f32,
+        color: 0,
+        division: 0,
+        flags: 0u8,
+    }
+}
+
+/// Clamps a float into `[0, 1]` (`Mth.clamp`).
+/// @derived net/minecraft/util/Mth.clamp
+priv fn lm_clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { return 0.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    v
+}
+
+/// Linear interpolation (`Mth.lerp`).
+/// @derived net/minecraft/util/Mth.lerp
+priv fn lm_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Unpacks a 24-bit Mojang RGB integer (`0xRRGGBB`) into normalized `(r, g, b)`.
+/// @derived net/minecraft/util/FastColor$ARGB32
+priv fn unpack_mc_rgb24(hex: u32) -> (f32, f32, f32) {
+    let inv = 1.0f32 / 255.0f32
+    let r = ((hex >> 16u32) & 0xffu32).to_f32() * inv
+    let g = ((hex >> 8u32) & 0xffu32).to_f32() * inv
+    let b = (hex & 0xffu32).to_f32() * inv
+    (r, g, b)
+}
+
+/// Applies one luminance desaturation pass (`ClientLevel.getSkyColor` rain/thunder).
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+priv fn apply_luma_desat(r: f32, g: f32, b: f32, level: f32, luma_k: f32) -> (f32, f32, f32) {
+    if level <= 0.0f32 { return (r, g, b) }
+    let c = lm_clamp01(level)
+    let l = (r * 0.3f32 + g * 0.59f32 + b * 0.11f32) * luma_k
+    let m = 1.0f32 - c * 0.75f32
+    (lm_lerp(l, r, m), lm_lerp(l, g, m), lm_lerp(l, b, m))
+}
+
+/// Exact Vanilla 1.21.1 `ClientLevel.getSkyColor` RGB for `(dim, biome_kind, time_of_day, rain, thunder)`.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+pub fn compute_vanilla_sky_rgb(
+    dim: u8,
+    biome_kind: u8,
+    time_of_day: i64,
+    rain_level: f32,
+    thunder_level: f32,
+) -> (f32, f32, f32) {
+    if dim != DIM_OVERWORLD { return (0.0f32, 0.0f32, 0.0f32) }
+    let bright = lm_clamp01(std.f32.cos(vanilla_celestial_angle_rad(time_of_day)) * 2.0f32 + 0.5f32)
+    let (br, bg, bb) = calculate_vanilla_sky_color(biome_temperature(biome_kind))
+    let (r1, g1, b1) = apply_luma_desat(br * bright, bg * bright, bb * bright, rain_level, 0.6f32)
+    apply_luma_desat(r1, g1, b1, thunder_level, 0.2f32)
+}
+
+/// Computes `FogRenderer.setupColor` render-distance sky blend factor `u`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+priv fn compute_fog_sky_mix_u(render_dist_chunks: u32) -> f32 {
+    let rd = if render_dist_chunks < 4u32 { 4.0f32 } else if render_dist_chunks > 32u32 { 32.0f32 } else { render_dist_chunks.to_f32() }
+    let u_base = 0.25f32 + 0.75f32 * rd / 32.0f32
+    1.0f32 - std.f32.sqrt(std.f32.sqrt(u_base))
+}
+
+/// Computes `OverworldEffects.getBrightnessDependentFogColor` channel multipliers `(rg_scale, b_scale)`.
+/// @derived net/minecraft/client/renderer/DimensionSpecialEffects$OverworldEffects
+priv fn overworld_fog_scale(bright: f32) -> (f32, f32) {
+    let one = 1.0f32
+    (lm_lerp(0.06f32, one, bright), lm_lerp(0.09f32, one, bright))
+}
+
+/// Applies `DimensionSpecialEffects.getBrightnessDependentFogColor` to base biome fog RGB.
+/// @derived net/minecraft/client/renderer/DimensionSpecialEffects
+priv fn brightness_dependent_fog(dim: u8, time_of_day: i64) -> (f32, f32, f32) {
+    if dim == DIM_NETHER { return unpack_mc_rgb24(0x330303u32) }
+    if dim == DIM_END {
+        let (er, eg, eb) = unpack_mc_rgb24(0xA080A0u32)
+        let k = 0.15f32
+        return (er * k, eg * k, eb * k)
+    }
+    let (or_, og, ob) = unpack_mc_rgb24(0xC0D8FFu32)
+    let bright = lm_clamp01(std.f32.cos(vanilla_celestial_angle_rad(time_of_day)) * 2.0f32 + 0.5f32)
+    let (rg_s, b_s) = overworld_fog_scale(bright)
+    (or_ * rg_s, og * rg_s, ob * b_s)
+}
+
+/// Applies `FogRenderer.setupColor` rain & thunder multipliers to mixed fog RGB.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+priv fn apply_fog_weather_darken(r: f32, g: f32, b: f32, rain_level: f32, thunder_level: f32) -> (f32, f32, f32) {
+    let rc = lm_clamp01(rain_level)
+    let tc = lm_clamp01(thunder_level)
+    let r1 = r * (1.0f32 - rc * 0.5f32) * (1.0f32 - tc * 0.5f32)
+    let g1 = g * (1.0f32 - rc * 0.5f32) * (1.0f32 - tc * 0.5f32)
+    let b1 = b * (1.0f32 - rc * 0.4f32) * (1.0f32 - tc * 0.5f32)
+    (r1, g1, b1)
+}
+
+/// Exact Vanilla 1.21.1 `FogRenderer.setupColor` + `DimensionSpecialEffects.getBrightnessDependentFogColor`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+pub fn compute_vanilla_fog_rgb(
+    dim: u8,
+    biome_kind: u8,
+    time_of_day: i64,
+    rain_level: f32,
+    thunder_level: f32,
+    render_dist_chunks: u32,
+) -> (f32, f32, f32) {
+    let u = compute_fog_sky_mix_u(render_dist_chunks)
+    let (sr, sg, sb) = compute_vanilla_sky_rgb(dim, biome_kind, time_of_day, rain_level, thunder_level)
+    let (br, bg, bb) = brightness_dependent_fog(dim, time_of_day)
+    let mr = lm_lerp(br, sr, u)
+    let mg = lm_lerp(bg, sg, u)
+    let mb = lm_lerp(bb, sb, u)
+    if dim != DIM_OVERWORLD { return (mr, mg, mb) }
+    apply_fog_weather_darken(mr, mg, mb, rain_level, thunder_level)
+}
+
+/// Weather darkening multiplier (`(1 - rain*5/16) * (1 - thunder*5/16)`).
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyDarken
+priv fn weather_darken_factor(rain_level: f32, thunder_level: f32) -> f32 {
+    let w_scale = 5.0f32 / 16.0f32
+    (1.0f32 - lm_clamp01(rain_level) * w_scale) * (1.0f32 - lm_clamp01(thunder_level) * w_scale)
+}
+
+/// Exact Vanilla 1.21.1 `ClientLevel.getSkyDarken` factor `[0.2, 1.0]` for `(dim, time_of_day, rain, thunder)`.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyDarken
+pub fn compute_vanilla_sky_darken(dim: u8, time_of_day: i64, rain_level: f32, thunder_level: f32) -> f32 {
+    if dim == DIM_NETHER { return 0.2f32 }
+    if dim == DIM_END { return 1.0f32 }
+    let tod_rad = vanilla_celestial_angle_rad(time_of_day)
+    let g = 1.0f32 - lm_clamp01(1.0f32 - (std.f32.cos(tod_rad) * 2.0f32 + 0.2f32))
+    let g2 = g * weather_darken_factor(rain_level, thunder_level)
+    lm_lerp(0.2f32, 1.0f32, g2)
+}
+
+/// Exact Vanilla 1.21.1 `LightTexture.getBrightness(DimensionType, int level)`.
+/// @derived net/minecraft/client/renderer/LightTexture.getBrightness
+priv fn lm_get_brightness(ambient_light: f32, level: u32) -> f32 {
+    let f = level.to_f32() / 15.0f32
+    let g = f / (4.0f32 - 3.0f32 * f)
+    lm_lerp(g, 1.0f32, ambient_light)
+}
+
+/// Exact Vanilla 1.21.1 `LightTexture.notGamma(float x) = 1 - (1 - x)^4`.
+/// @derived net/minecraft/client/renderer/LightTexture.notGamma
+priv fn lm_not_gamma(v: f32) -> f32 {
+    let t = 1.0f32 - v
+    1.0f32 - t * t * t * t
+}
+
+/// Computes warm torch/blocklight RGB from blocklight brightness (`LightTexture.updateLightTexture`).
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
+priv fn lm_block_rgb(b_br: f32) -> (f32, f32, f32) {
+    let g = b_br * ((b_br * 0.6f32 + 0.4f32) * 0.6f32 + 0.4f32)
+    let b = b_br * (b_br * b_br * 0.6f32 + 0.4f32)
+    (b_br, g, b)
+}
+
+/// Applies final `LightTexture` gamma curve and 4% ambient lift to one channel.
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
+priv fn lm_finalize_channel(v: f32, gamma: f32) -> u8 {
+    let c = lm_clamp01(v)
+    let g = lm_lerp(c, lm_not_gamma(c), gamma)
+    let lifted = lm_clamp01(lm_lerp(g, 0.75f32, 0.04f32))
+    (lifted * 255.0f32 + 0.5f32).to_u8()
+}
+
+/// Computes one RGB8 texel `(r, g, b)` of the 16x16 Vanilla 1.21.1 `LightTexture.updateLightTexture`
+/// for `(dim, time_of_day, rain, thunder, block_light, sky_light, gamma)`.
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
+pub fn compute_vanilla_lightmap_texel(
+    dim: u8,
+    time_of_day: i64,
+    rain_level: f32,
+    thunder_level: f32,
+    block_light: u32,
+    sky_light: u32,
+    gamma: f32,
+) -> (u8, u8, u8) {
+    let sky_darken = compute_vanilla_sky_darken(dim, time_of_day, rain_level, thunder_level)
+    let ambient: f32 = if dim == DIM_NETHER { 0.1f32 } else { 0.0f32 }
+    let s_br = lm_get_brightness(ambient, sky_light) * (sky_darken * 0.95f32 + 0.05f32)
+    let b_br = lm_get_brightness(ambient, block_light) * 1.5f32
+    let (br, bg, bb) = lm_block_rgb(b_br)
+    if dim == DIM_END {
+        let er = lm_clamp01(lm_lerp(br, 0.99f32, 0.25f32))
+        let eg = lm_clamp01(lm_lerp(bg, 1.12f32, 0.25f32))
+        let eb = lm_clamp01(lm_lerp(bb, 1.00f32, 0.25f32))
+        return (lm_finalize_channel(er, gamma), lm_finalize_channel(eg, gamma), lm_finalize_channel(eb, gamma))
+    }
+    let sky_rg = lm_lerp(sky_darken, 1.0f32, 0.35f32)
+    let r = lm_lerp(br + sky_rg * s_br, 0.75f32, 0.04f32)
+    let g = lm_lerp(bg + sky_rg * s_br, 0.75f32, 0.04f32)
+    let b = lm_lerp(bb + s_br, 0.75f32, 0.04f32)
+    (lm_finalize_channel(r, gamma), lm_finalize_channel(g, gamma), lm_finalize_channel(b, gamma))
+}
+
+/// Exact Vanilla 1.21.1 `FogRenderer.setupFog` `(fog_start, fog_end)` for `(dim, render_dist_chunks, boss_fog)`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupFog
+pub fn compute_vanilla_gpu_fog_range(dim: u8, render_dist_chunks: u32, boss_fog: bool) -> (f32, f32) {
+    let view_dist = render_dist_chunks.to_f32() * 16.0f32
+    if dim == DIM_NETHER || boss_fog {
+        let capped = if view_dist > 192.0f32 { 192.0f32 } else { view_dist }
+        return (view_dist * 0.05f32, capped * 0.5f32)
+    }
+    let tenth = view_dist / 10.0f32
+    let margin = if tenth < 4.0f32 { 4.0f32 } else if tenth > 64.0f32 { 64.0f32 } else { tenth }
+    (view_dist - margin, view_dist)
+}

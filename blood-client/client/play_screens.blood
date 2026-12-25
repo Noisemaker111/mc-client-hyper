@@ -249,6 +249,25 @@ pub fn compute_tool_dig_ticks(hardness: f32, tool_speed: f32, can_harvest: bool,
     if t > ti.to_f32() { ti + 1 } else { ti }
 }
 
+/// Computes Vanilla 1.21.1 per-tick block destroy progress delta (`BlockBehaviour.getDestroyProgress`).
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDestroyProgress & net/minecraft/client/multiplayer/MultiPlayerGameMode.continueDestroyBlock
+pub fn compute_destroy_progress_per_tick(
+    hardness: f32,
+    tool_speed: f32,
+    can_harvest: bool,
+    haste_mult: f32,
+    in_water: bool,
+    on_ground: bool,
+) -> f32 {
+    if hardness < 0.0f32 { return 0.0f32 }
+    if hardness == 0.0f32 { return 1.0f32 }
+    let spd = tool_speed * haste_mult
+    if in_water { spd *= 0.2f32 }
+    if !on_ground { spd *= 0.2f32 }
+    let div = if can_harvest { 30.0f32 } else { 100.0f32 }
+    spd / hardness / div
+}
+
 /// Advances one Vanilla 1.21.1 exhaustion/saturation step (`FoodData.tick`), returning `true` if hunger changed.
 /// @derived net/minecraft/world/food/FoodData.tick
 pub fn step_survival_food_exhaustion(mut food: i32, mut saturation: f32, mut exhaust: f32, difficulty: u8) -> bool {
@@ -1154,4 +1173,77 @@ pub fn run_multiplayer_picker_screen(assets: LoadedVanillaAssets, width: u32, he
         let uni = pack_frame_uniforms_gpu(cam, sky.sun_dir, 48.0f32, 128.0f32, atmo, sky, HeldLightParams.none(), 0.0f32, 0.0f32, 0.0f32)
         if WgpuHost.present_window(uni.view_of(), 0u32) != 0 { return .None }
     }
+}
+
+/// One Mojang GUI widget bounding rectangle in GUI-scaled coordinates (`AbstractWidget`).
+/// @derived net/minecraft/client/gui/components/AbstractWidget
+pub struct GuiWidgetRect {
+    pub text: str
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Looks up a translation key in `reg.lang_en_us` (returns `""` if missing).
+/// @derived net/minecraft/locale/Language
+priv fn ui_lang(reg: BakedRegistry, key: str) -> str {
+    try { reg.lang_en_us.get(key)? } catch { std.NotFound { .. } => "" }
+}
+
+/// Computes Vanilla 1.21.1 `TitleScreen.init` widget rects for GUI-scaled `(gui_w, gui_h)`.
+/// @derived net/minecraft/client/gui/screens/TitleScreen.init
+pub fn layout_title_screen_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<GuiWidgetRect> {
+    let out: Vec<GuiWidgetRect> = Vec.with_capacity(8u64)
+    let l = gui_h / 4 + 48
+    let cx = gui_w / 2
+    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.singleplayer"), x: cx - 100, y: l, w: 200, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.multiplayer"), x: cx - 100, y: l + 24, w: 200, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.online"), x: cx - 100, y: l + 48, w: 200, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.language"), x: cx - 124, y: l + 84, w: 20, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.options"), x: cx - 100, y: l + 84, w: 98, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "menu.quit"), x: cx + 2, y: l + 84, w: 98, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.accessibility"), x: cx + 104, y: l + 84, w: 20, h: 20 })
+    let credits = ui_lang(reg, "title.credits")
+    let cw = (mc_text_width(credits.clone(), 1.0f32, reg) + 0.5f32).to_i32()
+    out.push(GuiWidgetRect { text: credits, x: gui_w - cw - 2, y: gui_h - 10, w: cw, h: 10 })
+    out
+}
+
+/// Computes Vanilla 1.21.1 `OptionsScreen.init` widget rects (`HeaderAndFooterLayout` + 2-col `GridLayout`)
+/// for GUI-scaled `(gui_w, gui_h)`.
+/// @derived net/minecraft/client/gui/screens/options/OptionsScreen.init
+pub fn layout_options_screen_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<GuiWidgetRect> {
+    let out: Vec<GuiWidgetRect> = Vec.with_capacity(14u64)
+    let cx = gui_w / 2
+    let col0 = cx - 154
+    let col1 = cx + 4
+    let title = ui_lang(reg, "options.title")
+    let tw = (mc_text_width(title.clone(), 1.0f32, reg) + 0.5f32).to_i32()
+    out.push(GuiWidgetRect { text: title, x: (gui_w - tw) / 2, y: 12, w: tw, h: 9 })
+    let fov_lbl = ui_lang(reg, "options.fov")
+    let fov_min = ui_lang(reg, "options.fov.min")
+    let fov_txt = if !fov_lbl.is_empty() && !fov_min.is_empty() { "${fov_lbl}: ${fov_min}" } else { "" }
+    out.push(GuiWidgetRect { text: fov_txt, x: col0, y: 29, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.online"), x: col1, y: 29, w: 150, h: 20 })
+    // 5-row 2-column GridLayout inside HeaderAndFooterLayout content area (header=61, top offset=30 -> y0=91)
+    let y0 = 91
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.skinCustomisation"), x: col0, y: y0, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.sounds"), x: col1, y: y0, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.video"), x: col0, y: y0 + 24, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.controls"), x: col1, y: y0 + 24, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.language"), x: col0, y: y0 + 48, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.chat"), x: col1, y: y0 + 48, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.resourcepack"), x: col0, y: y0 + 72, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.accessibility"), x: col1, y: y0 + 72, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.telemetry"), x: col0, y: y0 + 96, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "options.credits_and_attribution"), x: col1, y: y0 + 96, w: 150, h: 20 })
+    out.push(GuiWidgetRect { text: ui_lang(reg, "gui.done"), x: cx - 100, y: gui_h - 26, w: 200, h: 20 })
+    out
+}
+
+/// Computes Vanilla 1.21.1 `AbstractContainerScreen.init` `(leftPos, topPos)` centered in `(gui_w, gui_h)`.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractContainerScreen.init
+pub fn compute_container_screen_origin(gui_w: i32, gui_h: i32, image_w: i32, image_h: i32) -> (i32, i32) {
+    ((gui_w - image_w) / 2, (gui_h - image_h) / 2)
 }

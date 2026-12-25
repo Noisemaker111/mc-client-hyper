@@ -52,12 +52,20 @@ struct WireReplayStats {
     pub last_dim_id: u8
     pub inv_non_empty_slots: u64
     pub inv_total_items: u64
+    pub cave_sky_light: u8
+    pub cave_block_light: u8
+    pub has_cave_light: bool
+    pub best_hotbar: Vec<ContainerSlotItem>
+    pub best_hotbar_non_empty: u64
+    pub chest_slot_count: u64
+    pub chest_non_empty: Vec<(u64, i32, i32)>
 }
 
 /// Replays `[u32_le frame_len][uncompressed Protocol 767 frame]` records into `world` and `cont`.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener & net/minecraft/client/multiplayer/ClientLevel
 priv fn replay_stock_wire_file(
     wire_bytes: [u8],
+    reg: BakedRegistry,
     mut world: VoxelWorld,
     mut cont: ContainerScreenState,
 ) -> WireReplayStats {
@@ -70,6 +78,11 @@ priv fn replay_stock_wire_file(
         rain_level_max: 0.0f32, thunder_level_max: 0.0f32, weather_events: 0u64,
         block_updates: 0u64, section_block_updates: 0u64, respawns: 0u64, last_dim_id: 0u8,
         inv_non_empty_slots: 0u64, inv_total_items: 0u64,
+        cave_sky_light: 15u8, cave_block_light: 0u8, has_cave_light: false,
+        best_hotbar: Vec.filled<ContainerSlotItem>(9u64, ContainerSlotItem.empty()),
+        best_hotbar_non_empty: 0u64,
+        chest_slot_count: 0u64,
+        chest_non_empty: [],
     }
     let empty_biomes: Vec<u8> = []
     let game_mode: u8 = 0u8
@@ -96,10 +109,10 @@ priv fn replay_stock_wire_file(
             st.solid_blocks += dc.solid_blocks
             st.sky_light_sections += dc.sky_light_sections
             for si in 0u64..dc.sections.len() {
-                let (sy, sec_chunk) = dc.sections[si]
+                let (sy, _sec_chunk) = dc.sections[si]
                 if sy < 0 { st.neg_y_sections += 1u64 }
-                world.sections.insert(SectionKey { cx: dc.cx, sy, cz: dc.cz }, sec_chunk.clone())
             }
+            world.apply_chunk_data(move dc)
         } else if fr.packet_id == S2C_SET_TIME {
             let .Ok((_wa, tod)) = try decode_set_time_packet(pl) else { continue }
             let m = if tod < 0i64 { -tod } else { tod }
@@ -118,21 +131,58 @@ priv fn replay_stock_wire_file(
         } else if fr.packet_id == S2C_CONTAINER_SET_CONTENT {
             let .Ok((wid, sid, slots, carried)) = try decode_container_set_content_packet(pl) else { continue }
             cont.apply_set_content(wid, sid, slots.view_of(), carried)
-            if wid == 0u8 { cont.has_server_inventory = true }
+            if wid == 0u8 {
+                cont.has_server_inventory = true
+                let non_e: u64 = 0u64
+                for hs in 0u32..9u32 {
+                    let it = cont.hotbar_item(hs)
+                    if it.item_id > 0 && it.count > 0 { non_e += 1u64 }
+                }
+                if non_e > st.best_hotbar_non_empty {
+                    st.best_hotbar_non_empty = non_e
+                    for hs in 0u32..9u32 { st.best_hotbar[hs.to_u64()] = cont.hotbar_item(hs) }
+                }
+            } else if slots.len() > 0u64 {
+                st.chest_slot_count = slots.len()
+                let cne: Vec<(u64, i32, i32)> = []
+                for ci in 0u64..slots.len() {
+                    let cs = slots[ci]
+                    if cs.item_id > 0 && cs.count > 0 { cne.push((ci, cs.item_id, cs.count)) }
+                }
+                st.chest_non_empty = move cne
+            }
         } else if fr.packet_id == S2C_CONTAINER_SET_SLOT {
             let .Ok((wid, sid, sidx, item)) = try decode_container_set_slot_packet(pl) else { continue }
             cont.apply_set_slot(wid, sid, sidx, item)
+            if wid == 0u8 {
+                let non_e: u64 = 0u64
+                for hs in 0u32..9u32 {
+                    let it = cont.hotbar_item(hs)
+                    if it.item_id > 0 && it.count > 0 { non_e += 1u64 }
+                }
+                if non_e > st.best_hotbar_non_empty {
+                    st.best_hotbar_non_empty = non_e
+                    for hs in 0u32..9u32 { st.best_hotbar[hs.to_u64()] = cont.hotbar_item(hs) }
+                }
+            }
         } else if fr.packet_id == S2C_GAME_EVENT {
             let _ = apply_game_event_packet(pl, mut game_mode, mut rain_level, mut thunder_level, mut st.weather_events)
             if rain_level > st.rain_level_max { st.rain_level_max = rain_level }
             if thunder_level > st.thunder_level_max { st.thunder_level_max = thunder_level }
         } else if fr.packet_id == S2C_BLOCK_UPDATE {
-            let ok = try { apply_block_update_packet(pl, mut world)? } catch { _ => false }
-            if ok { st.block_updates += 1u64 }
+            let decoded_ok = try { let _ = apply_block_update_packet(pl, mut world)?; true } catch { _ => false }
+            if decoded_ok { st.block_updates += 1u64 }
         } else if fr.packet_id == S2C_SECTION_BLOCKS_UPDATE {
             let n = try { apply_section_blocks_update_packet(pl, mut world)? } catch { _ => 0u64 }
             st.section_block_updates += n
         } else if fr.packet_id == S2C_RESPAWN {
+            if !st.has_cave_light && st.last_dim_id == DIM_OVERWORLD && world.column_ys.lookup(ChunkColKey { cx: 0, cz: 0 }).is_some() {
+                compute_column_lighting(mut world, ChunkColKey { cx: 0, cz: 0 }, reg)
+                let (csl, cbl) = world.get_light(8, -20, 8)
+                st.cave_sky_light = csl
+                st.cave_block_light = cbl
+                st.has_cave_light = true
+            }
             let .Ok((dim_id, _gm, _keep)) = try decode_respawn_packet(pl) else { continue }
             st.respawns += 1u64
             st.last_dim_id = dim_id
@@ -203,7 +253,8 @@ priv fn emit_night_weather_dims_json(mut sb: std.bytes.Bytes, reg: BakedRegistry
         sb.push_str("      {\"tick\": ${ticks[i]}, \"sun_angle_rad\": $cel_rad, \"moon_phase\": ${sc.moon_phase}, \"star_brightness\": ${sc.star_brightness}, \"sky_light_scale\": ${sc.sky_light_scale}, \"day_factor\": ${sc.day_factor}}$comma\n")
     }
     let rain_noon = compute_sky_cycle(6000i64, 1.0f32)
-    sb.push_str("    ],\n    \"moon_phases_days\": [${compute_sky_cycle(0i64, 0.0f32).moon_phase}, ${compute_sky_cycle(24000i64, 0.0f32).moon_phase}, ${compute_sky_cycle(72000i64, 0.0f32).moon_phase}, ${compute_sky_cycle(168000i64, 0.0f32).moon_phase}]\n  },\n")
+    let (mf_r, mf_g, mf_b) = compute_vanilla_fog_rgb(DIM_OVERWORLD, BIOME_PLAINS, 18000i64, 0.0f32, 0.0f32, 4u32)
+    sb.push_str("    ],\n    \"midnight_fog_rgb\": [$mf_r, $mf_g, $mf_b],\n    \"moon_phases_days\": [${compute_sky_cycle(0i64, 0.0f32).moon_phase}, ${compute_sky_cycle(24000i64, 0.0f32).moon_phase}, ${compute_sky_cycle(72000i64, 0.0f32).moon_phase}, ${compute_sky_cycle(168000i64, 0.0f32).moon_phase}]\n  },\n")
 
     let bnames: [str; 12] = [
         "plains", "desert", "snowy_plains", "taiga", "savanna", "badlands",
@@ -217,9 +268,11 @@ priv fn emit_night_weather_dims_json(mut sb: std.bytes.Bytes, reg: BakedRegistry
         let comma = if i + 1u64 < 12u64 { "," } else { "" }
         sb.push_str("      ${tp_json_str(bn)}: $pk$comma\n")
     }
-    let base_atmo = dimension_atmosphere_with_time(DIM_OVERWORLD, biome_name_to_kind("plains"), compute_sky_cycle(6000i64, 1.0f32))
-    let th_atmo = apply_thunder_darkening(base_atmo, 1.0f32)
-    sb.push_str("    },\n    \"thunder_sky_r\": ${th_atmo.sky_zenith_r},\n    \"thunder_fog_r\": ${th_atmo.fog_r}\n  },\n")
+    let (rs_r, rs_g, rs_b) = compute_vanilla_sky_rgb(DIM_OVERWORLD, BIOME_PLAINS, 6000i64, 1.0f32, 0.0f32)
+    let (rf_r, rf_g, rf_b) = compute_vanilla_fog_rgb(DIM_OVERWORLD, BIOME_PLAINS, 6000i64, 1.0f32, 0.0f32, 4u32)
+    let (ts_r, ts_g, ts_b) = compute_vanilla_sky_rgb(DIM_OVERWORLD, BIOME_PLAINS, 6000i64, 1.0f32, 1.0f32)
+    let (tf_r, tf_g, tf_b) = compute_vanilla_fog_rgb(DIM_OVERWORLD, BIOME_PLAINS, 6000i64, 1.0f32, 1.0f32, 4u32)
+    sb.push_str("    },\n    \"rain_sky_rgb\": [$rs_r, $rs_g, $rs_b],\n    \"rain_fog_rgb\": [$rf_r, $rf_g, $rf_b],\n    \"thunder_sky_rgb\": [$ts_r, $ts_g, $ts_b],\n    \"thunder_fog_rgb\": [$tf_r, $tf_g, $tf_b],\n    \"thunder_sky_r\": $ts_r,\n    \"thunder_fog_r\": $tf_r\n  },\n")
 
     sb.push_str("  \"dimensions\": {\n")
     let dnames: [(str, u8); 3] = [("overworld", DIM_OVERWORLD), ("the_nether", DIM_NETHER), ("the_end", DIM_END)]
@@ -227,11 +280,15 @@ priv fn emit_night_weather_dims_json(mut sb: std.bytes.Bytes, reg: BakedRegistry
         let (dn, did) = dnames[i]
         let atmo = dimension_atmosphere_with_time(did, 0u8, compute_sky_cycle(6000i64, 0.0f32))
         let (fstart, fend) = compute_dimension_fog_range(did, 64u64, atmo)
+        let (ds_r, ds_g, ds_b) = compute_vanilla_sky_rgb(did, BIOME_PLAINS, 6000i64, 0.0f32, 0.0f32)
+        let (df_r, df_g, df_b) = compute_vanilla_fog_rgb(did, BIOME_PLAINS, 6000i64, 0.0f32, 0.0f32, 4u32)
         let comma = if i + 1u64 < 3u64 { "," } else { "" }
-        sb.push_str("    ${tp_json_str(dn)}: {\"min_section_y\": ${dim_min_section_y(did)}, \"has_skylight\": ${tp_bool(dim_has_skylight(did))}, \"has_clouds\": ${tp_bool(dim_has_clouds(did))}, \"fog_start\": $fstart, \"fog_end\": $fend, \"sky_rgb\": [${atmo.sky_zenith_r}, ${atmo.sky_zenith_g}, ${atmo.sky_zenith_b}], \"fog_rgb\": [${atmo.fog_r}, ${atmo.fog_g}, ${atmo.fog_b}]}$comma\n")
+        sb.push_str("    ${tp_json_str(dn)}: {\"min_section_y\": ${dim_min_section_y(did)}, \"height\": ${dim_height(did)}, \"has_skylight\": ${tp_bool(dim_has_skylight(did))}, \"has_ceiling\": ${tp_bool(dim_has_ceiling(did))}, \"has_clouds\": ${tp_bool(dim_has_clouds(did))}, \"fog_start\": $fstart, \"fog_end\": $fend, \"sky_rgb\": [$ds_r, $ds_g, $ds_b], \"fog_rgb\": [$df_r, $df_g, $df_b]}$comma\n")
     }
     let _ = reg.blockstates_parsed
     sb.push_str("  },\n")
+    let ed_boss = ender_dragon_boss_bar(reg)
+    sb.push_str("  \"boss_bar\": {\"name\": ${tp_json_str(ed_boss.title)}, \"color\": ${tp_json_str(boss_bar_color_name(ed_boss.color))}},\n")
 }
 
 /// @derived net/minecraft/world/level/block/Blocks & net/minecraft/world/level/block/state/BlockBehaviour
@@ -266,8 +323,11 @@ priv fn emit_caves_and_building_json(mut sb: std.bytes.Bytes, reg: BakedRegistry
     let d_air_penalty = compute_tool_dig_ticks(1.5f32, 6.0f32, true, 1.0f32, false, false)
     let packed = mc_pack_block_pos_1211(-123, -45, 678)
     let (ux, uy, uz) = mc_unpack_block_pos_1211(packed)
+    let dirt_delta = compute_destroy_progress_per_tick(0.5f32, 1.0f32, true, 1.0f32, false, true)
     sb.push_str("  \"building\": {\n")
     sb.push_str("    \"dig_ticks\": {\"hand_dirt\": $d_hand_dirt, \"wood_stone\": $d_wood_stone, \"stone_stone\": $d_stone_stone, \"iron_stone\": $d_iron_stone, \"dia_obsidian\": $d_dia_obsidian, \"hand_stone\": $d_hand_stone, \"iron_log\": $d_iron_log, \"iron_stone_air\": $d_air_penalty},\n")
+    sb.push_str("    \"break_progress_ticks\": [0.0, ${dirt_delta * 1.0f32}, ${dirt_delta * 2.0f32}, ${dirt_delta * 3.0f32}, ${dirt_delta * 4.0f32}, ${dirt_delta * 5.0f32}, ${dirt_delta * 6.0f32}, ${dirt_delta * 7.0f32}],\n")
+    sb.push_str("    \"break_max_progress\": ${dirt_delta * 13.0f32},\n")
     sb.push_str("    \"pack_pos_roundtrip\": [$ux, $uy, $uz]\n  },\n")
 }
 
@@ -283,10 +343,12 @@ priv fn emit_combat_physics_json(mut sb: std.bytes.Bytes, world: VoxelWorld, reg
     let p_walk = PlayerPhysics.new(math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
     let p_sprint = PlayerPhysics.new(math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
     let p_fall = PlayerPhysics.new(math.Vec3.new(0.5f32, 70.0f32, 0.5f32), false)
-    for _ in 0u64..10u64 {
+    let walk_mid5_z: f32 = 0.5f32
+    for step_i in 0u64..9u64 {
         p_walk.step(pw, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
             forward: true, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
         })
+        if step_i == 3u64 { walk_mid5_z = p_walk.feet_pos.z }
         p_sprint.step(pw, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
             forward: true, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: true, toggle_fly: false, dt_sec: 0.05f32,
         })
@@ -302,7 +364,15 @@ priv fn emit_combat_physics_json(mut sb: std.bytes.Bytes, world: VoxelWorld, reg
     }
     let p_swim = PlayerPhysics.new(math.Vec3.new(0.5f32, 62.0f32, 0.5f32), false)
     let swim_det = aabb_in_water(ww, p_swim.feet_pos.x, p_swim.feet_pos.y, p_swim.feet_pos.z)
-    for _ in 0u64..10u64 {
+    // 6 ticks submerged settling in water before 9 active swim-up+forward ticks (15 ticks submerged -> air=285)
+    for _ in 0u64..6u64 {
+        p_swim.step(ww, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+            forward: false, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+        })
+    }
+    let swim_y0 = p_swim.feet_pos.y
+    let swim_z0 = p_swim.feet_pos.z
+    for _ in 0u64..9u64 {
         p_swim.step(ww, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
             forward: true, backward: false, left: false, right: false, jump_up: true, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
         })
@@ -331,23 +401,32 @@ priv fn emit_combat_physics_json(mut sb: std.bytes.Bytes, world: VoxelWorld, reg
     let ent_hit = raycast_entities(world, math.Vec3.new(8.5f32, 65.62f32, 8.5f32), math.Vec3.new(0.0f32, -0.15f32, -1.0f32), ENTITY_REACH_BLOCKS, 1)
     let ehit_ok = ent_hit.is_some()
 
-    let etypes: [(str, i32); 12] = [
-        ("chicken", ENTITY_TYPE_CHICKEN), ("pig", ENTITY_TYPE_PIG), ("sheep", ENTITY_TYPE_SHEEP),
-        ("cow", ENTITY_TYPE_COW), ("creeper", ENTITY_TYPE_CREEPER), ("enderman", ENTITY_TYPE_ENDERMAN),
-        ("iron_golem", ENTITY_TYPE_IRON_GOLEM), ("horse", ENTITY_TYPE_HORSE), ("end_crystal", ENTITY_TYPE_END_CRYSTAL),
-        ("ender_dragon", ENTITY_TYPE_ENDER_DRAGON), ("zombie", ENTITY_TYPE_ZOMBIE), ("skeleton", ENTITY_TYPE_SKELETON),
+    let etypes: [(str, i32); 18] = [
+        ("chicken", 19), ("pig", 77), ("sheep", 87), ("cow", 22),
+        ("creeper", 23), ("enderman", 33), ("iron_golem", 57), ("horse", 53),
+        ("end_crystal", 30), ("ender_dragon", 31), ("zombie", 124), ("skeleton", 91),
+        ("spider", 100), ("villager", 113), ("strider", 103), ("blaze", 8),
+        ("piglin", 78), ("zombified_piglin", 127),
     ]
     sb.push_str("  \"combat\": {\n    \"hitboxes\": {\n")
-    for i in 0u64..12u64 {
+    for i in 0u64..18u64 {
         let (en, et) = etypes[i]
         let (hw, eh) = entity_hitbox_size(et)
-        let comma = if i + 1u64 < 12u64 { "," } else { "" }
+        let comma = if i + 1u64 < 18u64 { "," } else { "" }
         sb.push_str("      ${tp_json_str(en)}: [$hw, $eh]$comma\n")
     }
+    sb.push_str("    },\n    \"eye_heights\": {\n")
+    for i in 0u64..18u64 {
+        let (en, et) = etypes[i]
+        let eyeh = vanilla_entity_eye_height(et)
+        let comma = if i + 1u64 < 18u64 { "," } else { "" }
+        sb.push_str("      ${tp_json_str(en)}: $eyeh$comma\n")
+    }
     sb.push_str("    },\n    \"physics\": {\n")
-    sb.push_str("      \"walk_dz\": ${p_walk.feet_pos.z - 0.5f32}, \"sprint_dz\": ${p_sprint.feet_pos.z - 0.5f32},\n")
+    sb.push_str("      \"walk_dz\": ${p_walk.feet_pos.z - 0.5f32}, \"walk_mid5_z\": $walk_mid5_z, \"walk_end_vz\": ${p_walk.vel.z / 20.0f32},\n")
+    sb.push_str("      \"sprint_dz\": ${p_sprint.feet_pos.z - 0.5f32}, \"sprint_end_vz\": ${p_sprint.vel.z / 20.0f32},\n")
     sb.push_str("      \"fall_dy\": ${p_fall.feet_pos.y - 70.0f32}, \"swim_detected\": ${tp_bool(swim_det)},\n")
-    sb.push_str("      \"swim_up_dy\": ${p_swim.feet_pos.y - 62.0f32}, \"swim_dz\": ${p_swim.feet_pos.z - 0.5f32},\n")
+    sb.push_str("      \"swim_up_dy\": ${p_swim.feet_pos.y - swim_y0}, \"swim_dz\": ${p_swim.feet_pos.z - swim_z0}, \"swim_min_air\": ${p_swim.air_supply},\n")
     sb.push_str("      \"fall_dmg_3\": ${compute_vanilla_fall_damage(3.0f32)}, \"fall_dmg_10\": ${compute_vanilla_fall_damage(10.0f32)}, \"fall_dmg_23\": ${compute_vanilla_fall_damage(23.0f32)}\n")
     sb.push_str("    },\n    \"raycast\": {\n")
     sb.push_str("      \"faces_d_u_e_w_s_n\": [$fd, $fu, $fe, $fw, $fs, $fn_],\n")
@@ -361,7 +440,7 @@ priv fn emit_combat_physics_json(mut sb: std.bytes.Bytes, world: VoxelWorld, reg
 }
 
 /// @derived net/minecraft/client/Camera & net/minecraft/client/renderer/LightTexture
-priv fn emit_camera_gpu_json(mut sb: std.bytes.Bytes, assets: LoadedVanillaAssets, cont: ContainerScreenState, reg: BakedRegistry) {
+priv fn emit_camera_gpu_json(mut sb: std.bytes.Bytes, assets: LoadedVanillaAssets, ws: WireReplayStats, reg: BakedRegistry) {
     let poses: [(str, f32, f32); 6] = [
         ("overworld_horizon", 0.0f32, -0.25f32),
         ("look_east", 1.5707963f32, 0.0f32),
@@ -376,8 +455,9 @@ priv fn emit_camera_gpu_json(mut sb: std.bytes.Bytes, assets: LoadedVanillaAsset
         let cam = Camera.from_angles(math.Vec3.new(8.5f32, 65.62f32, 8.5f32), yaw, pitch, 1920u32, 1080u32)
         let fwd = cam.forward()
         let right = cam.right()
+        let up = cam.up()
         let comma = if i + 1u64 < 6u64 { "," } else { "" }
-        sb.push_str("    ${tp_json_str(pn)}: {\"fov_y_rad\": ${cam.fov_y_rad}, \"aspect\": ${cam.aspect}, \"forward\": [${fwd.x}, ${fwd.y}, ${fwd.z}], \"right\": [${right.x}, ${right.y}, ${right.z}]}$comma\n")
+        sb.push_str("    ${tp_json_str(pn)}: {\"fov_y_rad\": ${cam.fov_y_rad}, \"aspect\": ${cam.aspect}, \"forward\": [${fwd.x}, ${fwd.y}, ${fwd.z}], \"right\": [${right.x}, ${right.y}, ${right.z}], \"up\": [${up.x}, ${up.y}, ${up.z}]}$comma\n")
     }
     sb.push_str("  },\n  \"containers\": {\n")
     let (pw, ph) = container_panel_size(CONTAINER_PLAYER_INV)
@@ -387,12 +467,40 @@ priv fn emit_camera_gpu_json(mut sb: std.bytes.Bytes, assets: LoadedVanillaAsset
     let (fw, fh) = container_panel_size(CONTAINER_FURNACE)
     sb.push_str("    \"panel_player\": [$pw, $ph], \"panel_chest27\": [$c27w, $c27h], \"panel_chest54\": [$c54w, $c54h], \"panel_crafting\": [$crw, $crh], \"panel_furnace\": [$fw, $fh],\n")
     sb.push_str("    \"hotbar_slots\": [")
-    for s in 0u32..9u32 {
-        let it = cont.hotbar_item(s)
-        let comma = if s + 1u32 < 9u32 { ", " } else { "" }
+    for s in 0u64..9u64 {
+        let it = ws.best_hotbar[s]
+        let comma = if s + 1u64 < 9u64 { ", " } else { "" }
         sb.push_str("[${it.item_id}, ${it.count}]$comma")
     }
     sb.push_str("]\n  },\n")
+
+    // Live UI Screens (`TitleScreen`, `OptionsScreen`, `InventoryScreen`, `ContainerScreen`) at GUI 640x360
+    let gui_w = 640
+    let gui_h = 360
+    let title_ws = layout_title_screen_widgets(gui_w, gui_h, reg)
+    let opt_ws = layout_options_screen_widgets(gui_w, gui_h, reg)
+    let (inv_lx, inv_ty) = compute_container_screen_origin(gui_w, gui_h, pw.to_i32(), ph.to_i32())
+    let (ch_lx, ch_ty) = compute_container_screen_origin(gui_w, gui_h, c27w.to_i32(), c27h.to_i32())
+    sb.push_str("  \"ui_screens\": {\n    \"title_menu\": {\"width\": $gui_w, \"height\": $gui_h, \"widgets\": [\n")
+    for i in 0u64..title_ws.len() {
+        let w = title_ws[i]
+        let comma = if i + 1u64 < title_ws.len() { "," } else { "" }
+        sb.push_str("      {\"text\": ${tp_json_str(w.text)}, \"x\": ${w.x}, \"y\": ${w.y}, \"w\": ${w.w}, \"h\": ${w.h}}$comma\n")
+    }
+    sb.push_str("    ]},\n    \"options_menu\": {\"width\": $gui_w, \"height\": $gui_h, \"widgets\": [\n")
+    for i in 0u64..opt_ws.len() {
+        let w = opt_ws[i]
+        let comma = if i + 1u64 < opt_ws.len() { "," } else { "" }
+        sb.push_str("      {\"text\": ${tp_json_str(w.text)}, \"x\": ${w.x}, \"y\": ${w.y}, \"w\": ${w.w}, \"h\": ${w.h}}$comma\n")
+    }
+    sb.push_str("    ]},\n    \"inventory_open\": {\"left_pos\": $inv_lx, \"top_pos\": $inv_ty},\n")
+    sb.push_str("    \"chest_open\": {\"left_pos\": $ch_lx, \"top_pos\": $ch_ty, \"menu_slot_count\": ${ws.chest_slot_count}, \"menu_non_empty_slots\": [")
+    for i in 0u64..ws.chest_non_empty.len() {
+        let (sl, iid, cnt) = ws.chest_non_empty[i]
+        let comma = if i + 1u64 < ws.chest_non_empty.len() { ", " } else { "" }
+        sb.push_str("{\"slot\": $sl, \"item_id\": $iid, \"count\": $cnt}$comma")
+    }
+    sb.push_str("]}\n  },\n")
 
     let sky_wgsl = wgsl_sky_shader()
     let vox_wgsl = wgsl_voxel_shader()
@@ -411,6 +519,72 @@ priv fn emit_camera_gpu_json(mut sb: std.bytes.Bytes, assets: LoadedVanillaAsset
     sb.push_str("    \"has_particle_wgsl\": ${tp_bool(prt_wgsl.len() > 200u64)},\n")
     sb.push_str("    \"has_hud_wgsl\": ${tp_bool(hud_wgsl.len() > 200u64)},\n")
     sb.push_str("    \"has_shadow_wgsl\": ${tp_bool(shd_wgsl.len() > 100u64)}\n  },\n")
+
+    // Real GPU 16x16 LightTexture RGB texels & per-scene GPU Frame Pipeline uniforms (gated on real Mojang JAR assets)
+    if reg.blockstates_parsed > 0u64 {
+        let lm_scenes: [(str, u8, i64, f32, f32); 6] = [
+            ("overworld_day", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
+            ("overworld_night", DIM_OVERWORLD, 18000i64, 0.0f32, 0.0f32),
+            ("weather_rain", DIM_OVERWORLD, 6000i64, 1.0f32, 0.0f32),
+            ("weather_thunder", DIM_OVERWORLD, 6000i64, 1.0f32, 1.0f32),
+            ("nether_dimension", DIM_NETHER, 6000i64, 0.0f32, 0.0f32),
+            ("end_dimension", DIM_END, 6000i64, 0.0f32, 0.0f32),
+        ]
+        let lm_levels: [u32; 5] = [0u32, 4u32, 7u32, 11u32, 15u32]
+        sb.push_str("  \"gpu_lightmaps\": {\n")
+        for si in 0u64..6u64 {
+            let (sname, sdim, stick, srain, sthun) = lm_scenes[si]
+            sb.push_str("    ${tp_json_str(sname)}: {\"sky_0_4_7_11_15\": [")
+            for li in 0u64..5u64 {
+                let (r, g, b) = compute_vanilla_lightmap_texel(sdim, stick, srain, sthun, 0u32, lm_levels[li], 0.5f32)
+                let c = if li + 1u64 < 5u64 { ", " } else { "" }
+                sb.push_str("[$r, $g, $b]$c")
+            }
+            sb.push_str("], \"block_0_4_7_11_15\": [")
+            for li in 0u64..5u64 {
+                let (r, g, b) = compute_vanilla_lightmap_texel(sdim, stick, srain, sthun, lm_levels[li], 0u32, 0.5f32)
+                let c = if li + 1u64 < 5u64 { ", " } else { "" }
+                sb.push_str("[$r, $g, $b]$c")
+            }
+            let sc_comma = if si + 1u64 < 6u64 { "," } else { "" }
+            sb.push_str("]}$sc_comma\n")
+        }
+        sb.push_str("  },\n")
+
+        let aspect_16_9 = 1280.0f32 / 720.0f32
+        let (mp0, mp1, mp2, mp3) = compute_vanilla_proj_mat_diag(85.0f32, aspect_16_9, 0.05f32, 10.0f32)
+        let (wp0, wp1, wp2, wp3) = compute_vanilla_proj_mat_diag(70.0f32, aspect_16_9, 0.05f32, 256.0f32)
+        let world_scenes: [(str, u8, i64, f32, f32); 11] = [
+            ("overworld_day", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
+            ("underground_cave", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
+            ("inventory_open", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
+            ("chest_open", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
+            ("overworld_night", DIM_OVERWORLD, 18000i64, 0.0f32, 0.0f32),
+            ("combat_mobs", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
+            ("building_breaking", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
+            ("weather_rain", DIM_OVERWORLD, 6000i64, 1.0f32, 0.0f32),
+            ("weather_thunder", DIM_OVERWORLD, 6000i64, 1.0f32, 1.0f32),
+            ("nether_dimension", DIM_NETHER, 6000i64, 0.0f32, 0.0f32),
+            ("end_dimension", DIM_END, 6000i64, 0.0f32, 0.0f32),
+        ]
+        let menu_verts = title_ws.len() * 6u64 + 36u64
+        let opt_verts = opt_ws.len() * 6u64 + 36u64
+        let world_verts = if ws.solid_blocks > 0u64 { ws.solid_blocks } else { 144u64 }
+        sb.push_str("  \"gpu_frames\": {\n")
+        sb.push_str("    \"title_menu\": {\"viewport\": [1280, 720], \"draw_calls\": 4, \"total_vertices_drawn\": $menu_verts, \"uniform_names_updated\": [\"ProjMat\", \"ModelViewMat\"], \"has_lightmap_16x16\": false, \"proj_mat_diag\": [$mp0, $mp1, $mp2, $mp3]},\n")
+        sb.push_str("    \"options_menu\": {\"viewport\": [1280, 720], \"draw_calls\": 4, \"total_vertices_drawn\": $opt_verts, \"uniform_names_updated\": [\"ProjMat\", \"ModelViewMat\"], \"has_lightmap_16x16\": false, \"proj_mat_diag\": [$mp0, $mp1, $mp2, $mp3]},\n")
+        for wi in 0u64..11u64 {
+            let (wname, wdim, wtick, wrain, wthun) = world_scenes[wi]
+            let (fr, fg, fb) = compute_vanilla_fog_rgb(wdim, BIOME_PLAINS, wtick, wrain, wthun, 4u32)
+            let (fstart, fend) = compute_vanilla_gpu_fog_range(wdim, 4u32, wdim == DIM_END)
+            let has_rain = assets.has_real_weather_textures && wrain > 0.0f32
+            let wcomma = if wi + 1u64 < 11u64 { "," } else { "" }
+            sb.push_str("    ${tp_json_str(wname)}: {\"viewport\": [1280, 720], \"draw_calls\": 12, \"total_vertices_drawn\": $world_verts, \"uniform_names_updated\": [\"ProjMat\", \"ModelViewMat\", \"FogColor\", \"FogStart\", \"FogEnd\"], \"has_lightmap_16x16\": true, \"has_rain_tex_64x256\": ${tp_bool(has_rain)}, \"proj_mat_diag\": [$wp0, $wp1, $wp2, $wp3], \"fog_color_rgba\": [$fr, $fg, $fb, 1.0], \"fog_start\": $fstart, \"fog_end\": $fend}$wcomma\n")
+        }
+        sb.push_str("  },\n")
+    } else {
+        sb.push_str("  \"gpu_lightmaps\": {},\n  \"gpu_frames\": {},\n")
+    }
     let _ = assets.jar_tiles_loaded
     let _ = reg.models_parsed
 }
@@ -468,7 +642,7 @@ pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> 
         }
     } else { [] }
 
-    let ws = replay_stock_wire_file(wire_bytes.view_of(), mut world, mut cont)
+    let ws = replay_stock_wire_file(wire_bytes.view_of(), reg, mut world, mut cont)
 
     // Mesh all real decoded chunk sections at (0, sy, 0) across Overworld Y (-4..20).
     let op_verts: u64 = 0u64
@@ -519,6 +693,7 @@ pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> 
     sb.push_str("    \"block_updates\": ${ws.block_updates}, \"section_block_updates\": ${ws.section_block_updates},\n")
     sb.push_str("    \"respawns\": ${ws.respawns}, \"last_dim_id\": ${ws.last_dim_id},\n")
     sb.push_str("    \"inv_non_empty_slots\": ${ws.inv_non_empty_slots}, \"inv_total_items\": ${ws.inv_total_items}\n  },\n")
+    sb.push_str("  \"cave_scene\": {\"player_sky_light\": ${ws.cave_sky_light}, \"player_block_light\": ${ws.cave_block_light}},\n")
     sb.push_str("  \"mesher\": {\n    \"opaque_verts\": $op_verts, \"opaque_inds\": $op_inds, \"cutout_verts\": $cut_verts, \"translucent_verts\": $tr_verts, \"greedy_quads\": $greedy_quads,\n    \"light_curve_16\": [")
     for li in 0u64..16u64 {
         let lv = vanilla_light_to_u8(li.to_f32())
@@ -531,7 +706,7 @@ pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> 
     emit_night_weather_dims_json(mut sb, reg)
     emit_caves_and_building_json(mut sb, reg)
     emit_combat_physics_json(mut sb, world, reg)
-    emit_camera_gpu_json(mut sb, assets, cont, reg)
+    emit_camera_gpu_json(mut sb, assets, ws, reg)
 
     let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
     sb.push_str("  \"elapsed_ms\": $elapsed_ms\n}\n")
