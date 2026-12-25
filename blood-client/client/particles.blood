@@ -35,7 +35,11 @@ pub fn decode_level_particles_packet(raw: [u8]) -> Option<ServerParticleBurst> {
     }
     let .Ok((x, y, z, dx, dy, dz, cnt_i, ptype)) = r else { return .None }
     let cnt: u32 = if cnt_i <= 0 { 1u32 } else if cnt_i > 64 { 64u32 } else { cnt_i.to_u32() }
-    let kind = if ptype == 29 || ptype == 30 || ptype == 31 || ptype == 42 || ptype == 47 || ptype == 81 {
+    let kind = if ptype == 42 {
+        PARTICLE_KIND_HEART
+    } else if ptype == 56 {
+        PARTICLE_KIND_LARGE_SMOKE
+    } else if ptype == 29 || ptype == 30 || ptype == 31 || ptype == 47 || ptype == 81 {
         PARTICLE_KIND_FLAME
     } else if ptype == 53 || ptype == 78 {
         PARTICLE_KIND_PORTAL
@@ -50,7 +54,9 @@ pub fn decode_level_particles_packet(raw: [u8]) -> Option<ServerParticleBurst> {
 
 pub const PARTICLE_KIND_FLAME: f32 = 0.0f32
 pub const PARTICLE_KIND_SMOKE: f32 = 1.0f32
+pub const PARTICLE_KIND_LARGE_SMOKE: f32 = 1.25f32
 pub const PARTICLE_KIND_PORTAL: f32 = 2.0f32
+pub const PARTICLE_KIND_HEART: f32 = 3.0f32
 
 pub const PARTICLE_INSTANCE_BYTES: u64 = 32u64
 pub const PARTICLE_SCAN_RADIUS: i32 = 28
@@ -410,9 +416,11 @@ pub fn build_world_particles(
             let oy = (((((h >> 8u32) & 255u32).to_f32() / 255.0f32) * 2.0f32) - 1.0f32) * b.dy
             let oz = (((((h >> 16u32) & 255u32).to_f32() / 255.0f32) * 2.0f32) - 1.0f32) * b.dz
             let age = fract_f32(anim_time * 0.7f32 + ((h & 63u32).to_f32() / 64.0f32))
-            let sz = if b.kind < 0.5f32 { 0.26f32 } else { 0.24f32 }
-            let frame = if b.kind < 0.5f32 { 0.0f32 } else { (age * 7.0f32).to_i64().to_f32() }
-            push_particle_instance(mut out, mut count, b.x + ox, b.y + oy, b.z + oz, sz, b.kind, frame, age, 0.85f32)
+            let is_lsmoke = b.kind > 1.1f32 && b.kind < 1.5f32
+            let sz = if b.kind >= 2.5f32 { 0.85f32 } else if is_lsmoke { 0.55f32 } else if b.kind < 0.5f32 { 0.26f32 } else { 0.24f32 }
+            let rise = if b.kind >= 2.5f32 { 0.80f32 } else if is_lsmoke { 0.45f32 } else { 0.0f32 }
+            let frame = if b.kind < 0.5f32 || b.kind >= 2.5f32 { 0.0f32 } else { (age * 7.0f32).to_i64().to_f32() }
+            push_particle_instance(mut out, mut count, b.x + ox, b.y + oy + rise, b.z + oz, sz, b.kind, frame, age, if b.kind >= 2.5f32 { 0.98f32 } else { 0.85f32 })
             if b.kind < 0.5f32 { flame_cnt += 1u32 } else if b.kind < 1.5f32 { smoke_cnt += 1u32 } else { portal_cnt += 1u32 }
         }
     }
