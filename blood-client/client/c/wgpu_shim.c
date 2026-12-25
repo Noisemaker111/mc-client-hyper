@@ -119,18 +119,14 @@ static int upload_dynamic_buf(WGPUBuffer *buf, uint64_t *cap, uint64_t min_cap, 
         if (!(*buf = create_buf(ncap, usage, NULL, 0))) { *cap = 0; return 0; }
         *cap = ncap;
     }
-    g_api.wgpuQueueWriteBuffer(g_host.queue, *buf, 0, data, (size_t)need);
-    return 1;
+    g_api.wgpuQueueWriteBuffer(g_host.queue, *buf, 0, data, (size_t)need); return 1;
 }
-
 static void release_mesh_slot(uint32_t slot) {
     if (slot >= MAX_MESH_SLOTS) return;
     MeshSlot *ms = &g_host.meshes[slot];
-    if (ms->ibo && !ms->ibo_pooled) g_api.wgpuBufferRelease(ms->ibo);
-    if (ms->vbo && !ms->vbo_pooled) g_api.wgpuBufferRelease(ms->vbo);
+    if (ms->ibo && !ms->ibo_pooled) g_api.wgpuBufferRelease(ms->ibo); if (ms->vbo && !ms->vbo_pooled) g_api.wgpuBufferRelease(ms->vbo);
     memset(ms, 0, sizeof(*ms));
 }
-
 static int alloc_from_arena(ArenaPage *pages, uint32_t *page_count, uint64_t page_bytes, WGPUBufferUsage usage, uint64_t aligned, WGPUBuffer *out_buf, uint64_t *out_off) {
     if (aligned > page_bytes) return 0;
     for (uint32_t i = 0; i < *page_count; i++) if (pages[i].buf && pages[i].used + aligned <= pages[i].cap) { *out_buf = pages[i].buf; *out_off = pages[i].used; pages[i].used += aligned; return 1; }
@@ -446,7 +442,4 @@ int32_t wgpu_host_present_window(const uint8_t *uni, size_t ulen, uint32_t pass_
     WGPUTextureView view = g_api.wgpuTextureCreateView(st.texture, NULL); int32_t rc = encode_and_submit(view, uni, ulen, pass_flags, 0, 0);
     g_api.wgpuTextureViewRelease(view); if (rc == 0) g_api.wgpuSurfacePresent(g_host.surface); g_api.wgpuTextureRelease(st.texture); return rc;
 }
-uint64_t wgpu_host_adapter_name(uint8_t *out, size_t out_len) {
-    size_t n = strlen(g_host.adapter_name); if (!out || !out_len) return (uint64_t)n;
-    if (n > out_len) n = out_len; memcpy(out, g_host.adapter_name, n); return (uint64_t)n;
-}
+uint64_t wgpu_host_adapter_name(uint8_t *out, size_t out_len) { size_t n = strlen(g_host.adapter_name); if (!out || !out_len) return (uint64_t)n; if (n > out_len) n = out_len; memcpy(out, g_host.adapter_name, n); return (uint64_t)n; }

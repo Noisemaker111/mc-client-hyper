@@ -3,6 +3,8 @@
 namespace voxel_client
 
 pub const S2C_ANIMATE: i32 = 0x03
+pub const S2C_BLOCK_EVENT: i32 = 0x08
+pub const S2C_CHANGE_DIFFICULTY: i32 = 0x0b
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
 pub const C2S_PLAYER_ABILITIES: i32 = 0x23
@@ -35,6 +37,7 @@ pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
 pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
 pub const S2C_SET_EQUIPMENT: i32 = 0x5b
 pub const S2C_SET_PASSENGERS: i32 = 0x61
+pub const S2C_SET_SIMULATION_DISTANCE: i32 = 0x62
 pub const S2C_SET_SUBTITLE_TEXT: i32 = 0x63
 pub const S2C_SET_TITLE_TEXT: i32 = 0x65
 pub const S2C_SET_TITLES_ANIMATION: i32 = 0x66
@@ -103,6 +106,13 @@ pub struct CombatSyncState {
     pub explosion_events: u64
     pub particle_events: u64
     pub light_updates: u64
+    pub attr_updates: u64
+    pub attr_speed_scale: f32
+    pub max_health: f32
+    pub simulation_distance: u8
+    pub difficulty: u8
+    pub difficulty_locked: bool
+    pub block_events: u64
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -147,6 +157,8 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         has_forced_hotbar: false, forced_hotbar_slot: 0u32,
         pickup_events: 0u64, last_pickup_amount: 0,
         explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
+        attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32,
+        simulation_distance: 10u8, difficulty: 2u8, difficulty_locked: false, block_events: 0u64,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
@@ -256,7 +268,7 @@ pub fn CombatSyncState.mining_speed_mult(combat: CombatSyncState) -> f32 {
 /// Computes Vanilla 1.21.1 `(speed_mult, jump_boost)` from active Speed, Slowness, and Jump Boost effects.
 /// @derived net/minecraft/world/entity/LivingEntity.getJumpBoostPower & net/minecraft/world/effect/MobEffects
 pub fn CombatSyncState.movement_effect_mods(combat: CombatSyncState) -> (f32, f32) {
-    let sm: f32 = 1.0f32
+    let sm: f32 = if combat.attr_speed_scale > 0.05f32 { combat.attr_speed_scale } else { 1.0f32 }
     if combat.speed_amp >= 0i8 { sm *= 1.0f32 + 0.20f32 * (combat.speed_amp.to_i32() + 1).to_f32() }
     if combat.slowness_amp >= 0i8 {
         let slow = 1.0f32 - 0.15f32 * (combat.slowness_amp.to_i32() + 1).to_f32()
@@ -911,6 +923,51 @@ pub fn apply_combat_play_packet(
         }
         return true
     }
+    if pid == S2C_SET_SIMULATION_DISTANCE {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((sd, _p1)) {
+            combat.simulation_distance = (if sd < 2 { 2 } else if sd > 32 { 32 } else { sd }).to_u8()
+        }
+        return true
+    }
+    if pid == S2C_CHANGE_DIFFICULTY {
+        if raw.len() >= 2u64 { combat.difficulty = raw[0u64]; combat.difficulty_locked = raw[1u64] != 0u8 }
+        return true
+    }
+    if pid == S2C_BLOCK_EVENT {
+        if raw.len() >= 10u64 { combat.block_events += 1u64 }
+        return true
+    }
+    if pid == S2C_UPDATE_ATTRIBUTES {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
+                combat.attr_updates += 1u64
+                let lim = if cnt < 0 { 0u64 } else if cnt > 64 { 64u64 } else { cnt.to_u64() }
+                for _ in 0u64..lim {
+                    let .Ok((aid, a1)) = try mc_read_varint(raw, cur) else { break }
+                    let .Ok((base_v, a2)) = try mc_read_f64_be(raw, a1) else { break }
+                    let .Ok((mcnt, mcur)) = try mc_read_varint(raw, a2) else { break }
+                    let add_sum = 0.0; let mul_base = 0.0; let mul_tot = 1.0
+                    let mlim = if mcnt < 0 { 0u64 } else if mcnt > 64 { 64u64 } else { mcnt.to_u64() }
+                    cur = mcur
+                    for _ in 0u64..mlim {
+                        let .Ok((_mid, r1)) = try mc_read_string(raw, cur) else { break }
+                        let .Ok((amt, r2)) = try mc_read_f64_be(raw, r1) else { break }
+                        let .Ok((op, r3)) = try mc_read_u8(raw, r2) else { break }
+                        if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
+                        cur = r3
+                    }
+                    if eid == local_eid {
+                        let val = ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32()
+                        if aid == 17 {
+                            let sc = val / 0.1f32
+                            combat.attr_speed_scale = if sc < 0.1f32 { 0.1f32 } else if sc > 4.0f32 { 4.0f32 } else { sc }
+                        } else if aid == 16 && val >= 1.0f32 { combat.max_health = val }
+                    }
+                }
+            }
+        }
+        return true
+    }
     if pid == S2C_SET_ACTION_BAR_TEXT || pid == S2C_SET_TITLE_TEXT || pid == S2C_SET_SUBTITLE_TEXT {
         combat.title_events += 1u64
         if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) && !txt.is_empty() {
@@ -1372,4 +1429,19 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
         forward: false, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
     })
     assert sphys.vel.y > 7.0f32
+
+    // Wave 18: UpdateAttributes (0x75), SetSimulationDistance (0x62), ChangeDifficulty (0x0B), Sprint FOV & Ice slide
+    let attr_b = std.bytes.Bytes.with_capacity(48u64)
+    mc_write_varint(mut attr_b, 1); mc_write_varint(mut attr_b, 1) // local_eid=1, 1 attr
+    mc_write_varint(mut attr_b, 17); mc_write_f64_be(mut attr_b, 0.1) // movement_speed base 0.1
+    mc_write_varint(mut attr_b, 1); mc_write_string(mut attr_b, "minecraft:sprinting"); mc_write_f64_be(mut attr_b, 0.3); attr_b.push_byte(2u8)
+    assert apply_combat_play_packet(S2C_UPDATE_ATTRIBUTES, attr_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.attr_updates == 1u64 && cs.attr_speed_scale > 1.29f32
+    let sd_b = std.bytes.Bytes.with_capacity(4u64); mc_write_varint(mut sd_b, 8)
+    assert apply_combat_play_packet(S2C_SET_SIMULATION_DISTANCE, sd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.simulation_distance == 8u8
+    let df_b = std.bytes.Bytes.with_capacity(4u64); df_b.push_byte(3u8); df_b.push_byte(1u8)
+    assert apply_combat_play_packet(S2C_CHANGE_DIFFICULTY, df_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.difficulty == 3u8 && cs.difficulty_locked
+    let tcam = Camera.from_angles(math.Vec3.ZERO, 0.0f32, 0.0f32, 1280u32, 720u32)
+    tcam.step_sprint_fov(true, 0.1f32)
+    assert tcam.fov_y_rad > 1.25f32
 }
