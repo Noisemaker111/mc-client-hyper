@@ -141,10 +141,8 @@ static int alloc_from_arena(ArenaPage *pages, uint32_t *page_count, uint64_t pag
 
 static void release_render_targets(void) {
     if (g_host.readback_buf) { g_api.wgpuBufferRelease(g_host.readback_buf); g_host.readback_buf = NULL; }
-    if (g_host.depth_view) { g_api.wgpuTextureViewRelease(g_host.depth_view); g_host.depth_view = NULL; }
-    if (g_host.depth_tex) { g_api.wgpuTextureRelease(g_host.depth_tex); g_host.depth_tex = NULL; }
-    if (g_host.color_view) { g_api.wgpuTextureViewRelease(g_host.color_view); g_host.color_view = NULL; }
-    if (g_host.color_tex) { g_api.wgpuTextureRelease(g_host.color_tex); g_host.color_tex = NULL; }
+    if (g_host.depth_view) { g_api.wgpuTextureViewRelease(g_host.depth_view); g_host.depth_view = NULL; } if (g_host.depth_tex) { g_api.wgpuTextureRelease(g_host.depth_tex); g_host.depth_tex = NULL; }
+    if (g_host.color_view) { g_api.wgpuTextureViewRelease(g_host.color_view); g_host.color_view = NULL; } if (g_host.color_tex) { g_api.wgpuTextureRelease(g_host.color_tex); g_host.color_tex = NULL; }
 }
 /* @derived com/mojang/blaze3d/platform/GlStateManager */
 static WGPUTexture make_tex2d(uint32_t w, uint32_t h, WGPUTextureFormat fmt, WGPUTextureUsage usage, WGPUTextureView *out_view) {
@@ -229,12 +227,9 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     }
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT; ddesc.label = sv("mc_hyper_blood_device");
     DeviceReq dreq = { NULL, 0 }; WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT; dcb.mode = WGPUCallbackMode_AllowSpontaneous; dcb.callback = on_device; dcb.userdata1 = &dreq;
-    g_api.wgpuAdapterRequestDevice(g_host.adapter, &ddesc, dcb);
-    if (!(g_host.device = dreq.device)) return -4;
-    g_host.queue = g_api.wgpuDeviceGetQueue(g_host.device); init_layouts_and_resources();
-    return g_host.shadow_tex ? create_render_targets(width, height) : -22;
+    g_api.wgpuAdapterRequestDevice(g_host.adapter, &ddesc, dcb); if (!(g_host.device = dreq.device)) return -4;
+    g_host.queue = g_api.wgpuDeviceGetQueue(g_host.device); init_layouts_and_resources(); return g_host.shadow_tex ? create_render_targets(width, height) : -22;
 }
-
 int32_t wgpu_host_create_shader(uint32_t shader_id, const uint8_t *wgsl, size_t len) {
     if (!g_host.device || shader_id >= NUM_SHADERS || !wgsl || !len) return -1;
     if (g_host.shaders[shader_id]) { g_api.wgpuShaderModuleRelease(g_host.shaders[shader_id]); g_host.shaders[shader_id] = NULL; }
@@ -242,12 +237,10 @@ int32_t wgpu_host_create_shader(uint32_t shader_id, const uint8_t *wgsl, size_t 
     WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT; smd.nextInChain = &src.chain;
     return (g_host.shaders[shader_id] = g_api.wgpuDeviceCreateShaderModule(g_host.device, &smd)) ? 0 : -5;
 }
-
 int32_t wgpu_host_upload_unit_mesh(uint32_t kind, const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen) {
     if (!g_host.device || kind >= 2u || !verts || !inds || !vlen || !ilen) return -1;
     if (g_host.unit_vbo[kind]) g_api.wgpuBufferRelease(g_host.unit_vbo[kind]); if (g_host.unit_ibo[kind]) g_api.wgpuBufferRelease(g_host.unit_ibo[kind]);
-    g_host.unit_vbo[kind] = create_buf((vlen + 3u) & ~3u, WGPUBufferUsage_Vertex, verts, vlen);
-    g_host.unit_ibo[kind] = create_buf((ilen + 3u) & ~3u, WGPUBufferUsage_Index, inds, ilen);
+    g_host.unit_vbo[kind] = create_buf((vlen + 3u) & ~3u, WGPUBufferUsage_Vertex, verts, vlen); g_host.unit_ibo[kind] = create_buf((ilen + 3u) & ~3u, WGPUBufferUsage_Index, inds, ilen);
     return (g_host.unit_vbo[kind] && g_host.unit_ibo[kind]) ? 0 : -2;
 }
 static WGPURenderPipeline make_color_pipe(WGPUPipelineLayout layout, WGPUShaderModule mod, const char *vs, const char *fs, const WGPUVertexBufferLayout *vbls, size_t vbl_count, WGPUCullMode cull, int depth_write, WGPUCompareFunction depth_cmp, const WGPUBlendState *blend) {
@@ -295,17 +288,12 @@ int32_t wgpu_host_build_pipelines(void) {
 int32_t wgpu_host_resize(uint32_t width, uint32_t height) {
     if (!g_host.device || !width || !height) return -1;
     if (width == g_host.width && height == g_host.height) return 0;
-    int32_t rc = create_render_targets(width, height);
-    if (rc == 0) configure_attached_surface();
-    return rc;
+    int32_t rc = create_render_targets(width, height); if (rc == 0) configure_attached_surface(); return rc;
 }
-
 int32_t wgpu_host_upload_atlas(const uint8_t *rgba, size_t len, uint32_t w, uint32_t h) {
     if (!g_host.device || !rgba || len < (size_t)w * (size_t)h * 4u) return -1;
-    if (g_host.main_bind_group) { g_api.wgpuBindGroupRelease(g_host.main_bind_group); g_host.main_bind_group = NULL; }
-    if (g_host.bind_group) { g_api.wgpuBindGroupRelease(g_host.bind_group); g_host.bind_group = NULL; }
-    if (g_host.atlas_view) { g_api.wgpuTextureViewRelease(g_host.atlas_view); g_host.atlas_view = NULL; }
-    if (g_host.atlas_tex) { g_api.wgpuTextureRelease(g_host.atlas_tex); g_host.atlas_tex = NULL; }
+    if (g_host.main_bind_group) { g_api.wgpuBindGroupRelease(g_host.main_bind_group); g_host.main_bind_group = NULL; } if (g_host.bind_group) { g_api.wgpuBindGroupRelease(g_host.bind_group); g_host.bind_group = NULL; }
+    if (g_host.atlas_view) { g_api.wgpuTextureViewRelease(g_host.atlas_view); g_host.atlas_view = NULL; } if (g_host.atlas_tex) { g_api.wgpuTextureRelease(g_host.atlas_tex); g_host.atlas_tex = NULL; }
     g_host.atlas_tex = make_tex2d(w, h, WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, &g_host.atlas_view);
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; dst.texture = g_host.atlas_tex; dst.aspect = WGPUTextureAspect_All;
     WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT; layout.bytesPerRow = w * 4u; layout.rowsPerImage = h;

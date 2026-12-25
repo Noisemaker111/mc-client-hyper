@@ -15,10 +15,12 @@ pub const PLAYER_CMD_START_SPRINTING: i32 = 3
 pub const PLAYER_CMD_STOP_SPRINTING: i32 = 4
 pub const S2C_COOLDOWN: i32 = 0x17
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
+pub const S2C_EXPLODE: i32 = 0x1e
 pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const S2C_HURT_ANIMATION: i32 = 0x24
 pub const S2C_INITIALIZE_BORDER: i32 = 0x25
 pub const S2C_LEVEL_EVENT: i32 = 0x28
+pub const S2C_LEVEL_PARTICLES: i32 = 0x29
 pub const S2C_PLAYER_ABILITIES: i32 = 0x38
 pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
 pub const S2C_REMOVE_MOB_EFFECT: i32 = 0x43
@@ -97,6 +99,8 @@ pub struct CombatSyncState {
     pub forced_hotbar_slot: u32
     pub pickup_events: u64
     pub last_pickup_amount: i32
+    pub explosion_events: u64
+    pub particle_events: u64
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -140,6 +144,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         cooldown_events: 0u64, last_cooldown_item: 0, last_cooldown_sec: 0.0f32,
         has_forced_hotbar: false, forced_hotbar_slot: 0u32,
         pickup_events: 0u64, last_pickup_amount: 0,
+        explosion_events: 0u64, particle_events: 0u64,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
@@ -774,6 +779,53 @@ pub fn apply_combat_play_packet(
         }
         return true
     }
+    if pid == S2C_EXPLODE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((ex, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((ey, p2)) {
+                if (try mc_read_f64_be(raw, p2)) is .Ok((ez, p3)) {
+                    if (try mc_read_f32_be(raw, p3)) is .Ok((_pow, p4)) {
+                        if (try mc_read_varint(raw, p4)) is .Ok((cnt, cur)) {
+                            combat.explosion_events += 1u64
+                            let cx = floor_f32_to_i32(ex.to_f32()); let cy = floor_f32_to_i32(ey.to_f32()); let cz = floor_f32_to_i32(ez.to_f32())
+                            let lim = if cnt < 0 { 0u64 } else if cnt > 4096 { 4096u64 } else { cnt.to_u64() }
+                            for _ in 0u64..lim {
+                                if cur + 3u64 > raw.len() { break }
+                                let dx = raw[cur].to_i8().to_i32(); let dy = raw[cur + 1u64].to_i8().to_i32(); let dz = raw[cur + 2u64].to_i8().to_i32()
+                                let _ = world.set_block(cx + dx, cy + dy, cz + dz, STATE_AIR)
+                                cur += 3u64
+                            }
+                            if (try mc_read_f32_be(raw, cur)) is .Ok((kx, k1)) {
+                                if (try mc_read_f32_be(raw, k1)) is .Ok((ky, k2)) {
+                                    if (try mc_read_f32_be(raw, k2)) is .Ok((kz, _k3)) {
+                                        if kx != 0.0f32 || ky != 0.0f32 || kz != 0.0f32 {
+                                            combat.pending_vel = math.Vec3.new(kx * 20.0f32, ky * 20.0f32, kz * 20.0f32)
+                                            combat.has_pending_vel = true
+                                        }
+                                    }
+                                }
+                            }
+                            combat.has_break_burst = true; combat.break_bx = cx; combat.break_by = cy; combat.break_bz = cz
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_LEVEL_PARTICLES {
+        if raw.len() >= 45u64 {
+            if (try mc_read_f64_be(raw, 1u64)) is .Ok((px, p1)) {
+                if (try mc_read_f64_be(raw, p1)) is .Ok((py, p2)) {
+                    if (try mc_read_f64_be(raw, p2)) is .Ok((pz, _p3)) {
+                        combat.particle_events += 1u64
+                        combat.has_break_burst = true
+                        combat.break_bx = floor_f32_to_i32(px.to_f32()); combat.break_by = floor_f32_to_i32(py.to_f32()); combat.break_bz = floor_f32_to_i32(pz.to_f32())
+                    }
+                }
+            }
+        }
+        return true
+    }
     if pid == S2C_SET_ACTION_BAR_TEXT || pid == S2C_SET_TITLE_TEXT || pid == S2C_SET_SUBTITLE_TEXT {
         combat.title_events += 1u64
         if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) && !txt.is_empty() {
@@ -1192,4 +1244,26 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_varint(mut tk_b, 99); mc_write_varint(mut tk_b, 1); mc_write_varint(mut tk_b, 3)
     assert apply_combat_play_packet(S2C_TAKE_ITEM_ENTITY, tk_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.pickup_events == 1u64 && cs.last_pickup_amount == 3 && w.entities.lookup(99).is_none()
+
+    // Wave 16: S2C_EXPLODE (0x1E), S2C_LEVEL_PARTICLES (0x29), and ladder/lava physics
+    let _ = w.set_block(2, 63, 2, STATE_GRASS_BLOCK)
+    let exp_b = std.bytes.Bytes.with_capacity(48u64)
+    mc_write_f64_be(mut exp_b, 2.5); mc_write_f64_be(mut exp_b, 63.5); mc_write_f64_be(mut exp_b, 2.5)
+    mc_write_f32_be(mut exp_b, 3.0f32); mc_write_varint(mut exp_b, 1)
+    exp_b.push_byte(0u8); exp_b.push_byte(0u8); exp_b.push_byte(0u8)
+    mc_write_f32_be(mut exp_b, 0.5f32); mc_write_f32_be(mut exp_b, 0.4f32); mc_write_f32_be(mut exp_b, 0.0f32)
+    assert apply_combat_play_packet(S2C_EXPLODE, exp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.explosion_events == 1u64 && w.get_block(2, 63, 2) == STATE_AIR && cs.pending_vel.x > 9.9f32
+    let lp_b = std.bytes.Bytes.with_capacity(48u64)
+    lp_b.push_byte(0u8); mc_write_f64_be(mut lp_b, 5.5); mc_write_f64_be(mut lp_b, 65.0); mc_write_f64_be(mut lp_b, -3.5)
+    for _ in 0u64..20u64 { lp_b.push_byte(0u8) }
+    assert apply_combat_play_packet(S2C_LEVEL_PARTICLES, lp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.particle_events == 1u64 && cs.break_bx == 5 && cs.break_bz == -4
+    // Ladder climb & lava drag
+    let _ = w.set_block(0, 64, 0, 4_655u16) // minecraft:ladder
+    let lphys = PlayerPhysics.new(math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
+    lphys.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+        forward: true, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+    })
+    assert lphys.feet_pos.y > 64.15f32 && is_lava_state(STATE_LAVA)
 }

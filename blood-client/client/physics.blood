@@ -385,6 +385,20 @@ pub fn is_water_state(state_id: u16) -> bool {
     state_id >= STATE_WATER && state_id <= (STATE_WATER + 15u16)
 }
 
+/// Returns `true` if `state_id` is any Vanilla 1.21.1 lava level (`minecraft:lava` `96..=111`).
+/// @derived net/minecraft/world/level/material/LavaFluid
+pub fn is_lava_state(state_id: u16) -> bool {
+    state_id >= STATE_LAVA && state_id <= (STATE_LAVA + 15u16)
+}
+
+/// Returns `true` if `state_id` is a Vanilla 1.21.1 climbable block (ladder, vine, weeping/twisting vines).
+/// @derived net/minecraft/world/entity/LivingEntity.onClimbable
+pub fn is_climbable_state(state_id: u16) -> bool {
+    (state_id >= 4_655u16 && state_id <= 4_662u16)
+        || (state_id >= 6_868u16 && state_id <= 6_899u16)
+        || (state_id >= 18_611u16 && state_id <= 18_664u16)
+}
+
 /// Returns `true` if the player's body AABB overlaps a water block (`Entity.updateInWaterStateAndDoFluidPushing`).
 /// @derived net/minecraft/world/entity/Entity.updateInWaterStateAndDoFluidPushing & net/minecraft/client/multiplayer/ClientLevel
 pub fn aabb_in_water(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
@@ -393,6 +407,22 @@ pub fn aabb_in_water(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
     let by0 = floor_f32_to_i32(feet_y + 0.1f32)
     let by1 = floor_f32_to_i32(feet_y + 0.9f32)
     is_water_state(world.get_block(bx, by0, bz)) || is_water_state(world.get_block(bx, by1, bz))
+}
+
+/// Returns `true` if the player's body AABB overlaps a lava block (`Entity.isInLava`).
+/// @derived net/minecraft/world/entity/Entity.isInLava
+pub fn aabb_in_lava(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
+    let bx = floor_f32_to_i32(cx); let bz = floor_f32_to_i32(cz)
+    let by0 = floor_f32_to_i32(feet_y + 0.1f32); let by1 = floor_f32_to_i32(feet_y + 0.9f32)
+    is_lava_state(world.get_block(bx, by0, bz)) || is_lava_state(world.get_block(bx, by1, bz))
+}
+
+/// Returns `true` if the player's feet or torso occupy a climbable ladder or vine block.
+/// @derived net/minecraft/world/entity/LivingEntity.onClimbable
+pub fn aabb_on_climbable(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
+    let bx = floor_f32_to_i32(cx); let bz = floor_f32_to_i32(cz)
+    let by0 = floor_f32_to_i32(feet_y + 0.1f32); let by1 = floor_f32_to_i32(feet_y + 1.0f32)
+    is_climbable_state(world.get_block(bx, by0, bz)) || is_climbable_state(world.get_block(bx, by1, bz))
 }
 
 /// Tests whether the player AABB at `(cx, feet_y, cz)` collides with any solid block in `world`.
@@ -696,10 +726,14 @@ pub fn PlayerPhysics.step(
     let wish_horiz = math.Vec3.new(wish.x, 0.0f32, wish.z).normalize_or_zero()
 
     let in_water = !p.flying && aabb_in_water(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
+    let in_lava = !p.flying && !in_water && aabb_in_lava(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
+    let on_ladder = !p.flying && !in_water && !in_lava && aabb_on_climbable(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
     let speed: f32 = if p.flying {
         if input.sprint { PLAYER_FLY_SPRINT_SPEED } else { PLAYER_FLY_SPEED }
     } else if in_water {
         if p.sprinting { PLAYER_SWIM_SPEED * 1.45f32 } else { PLAYER_SWIM_SPEED }
+    } else if in_lava {
+        PLAYER_SWIM_SPEED * 0.65f32
     } else if p.sneaking {
         PLAYER_SNEAK_SPEED
     } else if p.sprinting {
@@ -718,6 +752,11 @@ pub fn PlayerPhysics.step(
         if input.sneak_down { vy -= speed * 0.75f32 }
         p.vel.y = vy
         p.on_ground = false
+    } else if on_ladder {
+        if input.jump_up || input.forward { p.vel.y = 4.0f32 }
+        else if p.sneaking { p.vel.y = 0.0f32 }
+        else { p.vel.y = -3.0f32 }
+        p.on_ground = false
     } else if in_water {
         if input.jump_up {
             p.vel.y = PLAYER_SWIM_UP_SPEED
@@ -727,6 +766,10 @@ pub fn PlayerPhysics.step(
             p.vel.y -= PLAYER_WATER_GRAVITY * dt
             if p.vel.y < -PLAYER_WATER_MAX_SINK { p.vel.y = -PLAYER_WATER_MAX_SINK }
         }
+        p.on_ground = false
+    } else if in_lava {
+        if input.jump_up { p.vel.y = 2.0f32 }
+        else { p.vel.y -= 2.5f32 * dt; if p.vel.y < -1.8f32 { p.vel.y = -1.8f32 } }
         p.on_ground = false
     } else {
         if input.jump_up && p.on_ground {
