@@ -1246,6 +1246,12 @@ const CONTAINER_UI_SCENES = new Set<string>([
   "loom_screen",
   "smithing_screen",
   "hopper_screen",
+  "beacon_screen",
+  "grindstone_screen",
+  "cartography_table_screen",
+  "dispenser_screen",
+  "shulker_box_screen",
+  "crafter_screen",
   "villager_trading",
 ]);
 
@@ -1442,13 +1448,15 @@ async function scoreAgainstTruth(
       gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.ground_band_rgb, sfb.ground_band_rgb, LENIENCIES.fb_region_rgb.tol)),
       `blood=${JSON.stringify(bfb?.ground_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.ground_band_rgb)}${whyColor}`);
 
-    if (scName === "overworld_day") {
-      add("framebuffer_color", "overworld_day.hud_hotbar_pixels",
+    if (scName === "overworld_day" || scName === "held_sword_and_shield") {
+      add("framebuffer_color", `${scName}.hud_hotbar_pixels`,
         gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.hud_hotbar_rgb, sfb.hud_hotbar_rgb, LENIENCIES.fb_hud_rgb.tol) && bfb.hud_hotbar_edge_mae >= sfb.hud_hotbar_edge_mae * LENIENCIES.fb_detail_ratio.tol),
         `blood=${JSON.stringify(bfb?.hud_hotbar_rgb ?? null)} edge=${bfb?.hud_hotbar_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.hud_hotbar_rgb)} edge=${sfb.hud_hotbar_edge_mae}${whyColor}`);
-      add("framebuffer_color", "overworld_day.hud_crosshair_pixels",
-        gpuReady && colorDetailOk && Boolean(bfb && sfb.crosshair_contrast > 0 && bfb.crosshair_contrast >= sfb.crosshair_contrast * LENIENCIES.fb_detail_ratio.tol),
-        `blood_contrast=${bfb?.crosshair_contrast?.toFixed(4) ?? "none"} vs stock=${sfb.crosshair_contrast}${whyColor}`);
+      if (scName === "overworld_day") {
+        add("framebuffer_color", "overworld_day.hud_crosshair_pixels",
+          gpuReady && colorDetailOk && Boolean(bfb && sfb.crosshair_contrast > 0 && bfb.crosshair_contrast >= sfb.crosshair_contrast * LENIENCIES.fb_detail_ratio.tol),
+          `blood_contrast=${bfb?.crosshair_contrast?.toFixed(4) ?? "none"} vs stock=${sfb.crosshair_contrast}${whyColor}`);
+      }
     } else if (CONTAINER_UI_SCENES.has(scName)) {
       const bPanelLuma = bfb ? 0.299 * bfb.center_panel_rgb[0] + 0.587 * bfb.center_panel_rgb[1] + 0.114 * bfb.center_panel_rgb[2] : 0;
       add("framebuffer_color", `${scName}.container_ui_panel_and_scrim`,
@@ -1527,8 +1535,8 @@ async function scoreAgainstTruth(
       add("gpu_pipeline_uniforms", "particles_fluids.drawn_translucent_and_particle",
         gpuReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_particle")),
         `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
-    } else if (scName === "underwater_submerged") {
-      add("gpu_pipeline_uniforms", "underwater_submerged.drawn_translucent_water",
+    } else if (scName === "underwater_submerged" || scName === "underwater_coral_reef" || scName === "underwater_elder_guardian") {
+      add("gpu_pipeline_uniforms", `${scName}.drawn_translucent_water`,
         gpuReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_opaque")),
         `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
     } else if (scName === "architecture_noncube") {
@@ -1721,7 +1729,11 @@ async function main() {
   const t0 = Date.now();
 
   if (baseRef && isFiltered) {
-    console.error("error: --base cannot be combined with --scene or --family (door always runs the full 38-scene pack)");
+    console.error("error: --base cannot be combined with --scene or --family (door always runs the full pack)");
+    process.exit(2);
+  }
+  if (baseRef && explicitExe) {
+    console.error("error: --base cannot be combined with --probe-exe");
     process.exit(2);
   }
 
@@ -1773,9 +1785,8 @@ async function main() {
       built.cleanup();
     }
   }
-  const elapsedMs = Date.now() - t0;
-
   if (jsonMode) {
+    const elapsedMs = Date.now() - t0;
     console.log(
       JSON.stringify({
         client: "Hyper MC client",
@@ -1798,30 +1809,136 @@ async function main() {
 
   let lost: FeatureResult[] = [];
   let baseSummary = "";
-  if (baseRef && !explicitExe) {
-    const hasBase = spawnSync("git", ["cat-file", "-e", `${baseRef}:blood-client/client/main.blood`], { cwd: ROOT, windowsHide: true }).status === 0;
-    if (hasBase) {
-      const baseWt = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-base-"));
-      const addWt = spawnSync("git", ["worktree", "add", "--detach", "-q", baseWt, baseRef], { cwd: ROOT, encoding: "utf8", windowsHide: true });
-      if (addWt.status === 0) {
+  let baseCompared = false;
+  let baseError: string | null = null;
+  if (baseRef) {
+    const treeR = spawnSync("git", ["rev-parse", "--verify", `${baseRef}:blood-client`], {
+      cwd: ROOT,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const hasMain =
+      spawnSync("git", ["cat-file", "-e", `${baseRef}:blood-client/client/main.blood`], {
+        cwd: ROOT,
+        windowsHide: true,
+      }).status === 0;
+    if (treeR.status !== 0 || !treeR.stdout.trim() || !hasMain) {
+      baseError = `base ref '${baseRef}' missing blood-client/client/main.blood (${(treeR.stderr || "").trim() || "git rev-parse failed"})`;
+    } else {
+      const baseTree = treeR.stdout.trim();
+      const bloodVerCmd = process.platform === "win32" ? ["compute", "--here", "--", "blood", "--version"] : ["blood", "--version"];
+      const bloodVerR = spawnSync(bloodVerCmd[0], bloodVerCmd.slice(1), {
+        cwd: ROOT,
+        encoding: "utf8",
+        timeout: 30_000,
+        windowsHide: true,
+      });
+      const spyInfo = ensureWgpuSpy();
+      const realLibStat = spyInfo && fs.existsSync(spyInfo.realLib) ? fs.statSync(spyInfo.realLib) : null;
+      const toolchainSig = `${(bloodVerR.stdout || bloodVerR.stderr || "unknown").trim()}|${process.platform}|${process.arch}|${realLibStat ? `${realLibStat.size}:${Math.trunc(realLibStat.mtimeMs)}` : "nowgpu"}`;
+      const packSha = crypto
+        .createHash("sha256")
+        .update(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_truth.json")))
+        .digest("hex");
+      const scorerSha = crypto
+        .createHash("sha256")
+        .update(fs.readFileSync(path.join(ROOT, "truth-pack", "score.ts")))
+        .digest("hex");
+      const jarStat = fs.statSync(jarPath);
+      const flagsSig = JSON.stringify({
+        jar: path.basename(jarPath),
+        jarSize: jarStat.size,
+        jarMtimeMs: Math.trunc(jarStat.mtimeMs),
+      });
+      const cacheKey = crypto
+        .createHash("sha256")
+        .update(JSON.stringify({ v: 1, baseTree, toolchainSig, packSha, scorerSha, flagsSig }))
+        .digest("hex")
+        .slice(0, 24);
+      const trunkCacheDir = path.join(os.homedir(), ".cache", "truth-pack-build", "trunk-scores");
+      const trunkCacheFile = path.join(trunkCacheDir, `${cacheKey}.json`);
+
+      let baseRes: { matched: number; total: number; features: FeatureResult[]; cannedRejected?: boolean } | null = null;
+      let trunkCached = false;
+      if (fs.existsSync(trunkCacheFile)) {
         try {
-          const baseBuilt = buildClientBinary(path.join(baseWt, "blood-client"), "base");
-          try {
-            const baseRes = await scoreAgainstTruth(baseBuilt.exe, truth, REC_DIR, jarPath);
-            const curMap = new Map(curRes.features.map((f) => [f.id, f]));
-            for (const bf of baseRes.features) {
-              if (bf.pass && !curMap.get(bf.id)?.pass) lost.push(curMap.get(bf.id) ?? bf);
-            }
-            baseSummary = ` (trunk: ${baseRes.matched}/${baseRes.total})`;
-          } finally {
-            baseBuilt.cleanup();
+          const cached = JSON.parse(fs.readFileSync(trunkCacheFile, "utf8"));
+          if (
+            cached &&
+            cached.schema === "mc-tp-trunk-cache-v1" &&
+            cached.cacheKey === cacheKey &&
+            Array.isArray(cached.features) &&
+            cached.features.length > 0 &&
+            !cached.cannedRejected
+          ) {
+            baseRes = { matched: cached.matched, total: cached.total, features: cached.features };
+            trunkCached = true;
           }
-        } finally {
-          spawnSync("git", ["worktree", "remove", "--force", baseWt], { cwd: ROOT, windowsHide: true });
+        } catch {
+          baseRes = null;
         }
+      }
+
+      if (!baseRes) {
+        const baseWt = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-base-"));
+        const addWt = spawnSync("git", ["worktree", "add", "--detach", "-q", baseWt, baseRef], {
+          cwd: ROOT,
+          encoding: "utf8",
+          windowsHide: true,
+        });
+        if (addWt.status !== 0) {
+          try { fs.rmSync(baseWt, { recursive: true, force: true }); } catch {}
+          baseError = `git worktree add failed for '${baseRef}': ${(addWt.stderr || addWt.stdout || "").trim()}`;
+        } else {
+          try {
+            const baseBuilt = buildClientBinary(path.join(baseWt, "blood-client"), "base");
+            try {
+              const scoredBase = await scoreAgainstTruth(baseBuilt.exe, truth, REC_DIR, jarPath);
+              if (scoredBase.cannedRejected || scoredBase.total === 0) {
+                baseError = `trunk run rejected (${scoredBase.cannedReason || "0 features"})`;
+              } else {
+                baseRes = { matched: scoredBase.matched, total: scoredBase.total, features: scoredBase.features };
+                try {
+                  fs.mkdirSync(trunkCacheDir, { recursive: true });
+                  const tmpFile = path.join(trunkCacheDir, `${cacheKey}.${process.pid}.tmp`);
+                  fs.writeFileSync(
+                    tmpFile,
+                    JSON.stringify({
+                      schema: "mc-tp-trunk-cache-v1",
+                      cacheKey,
+                      baseTree,
+                      matched: baseRes.matched,
+                      total: baseRes.total,
+                      features: baseRes.features,
+                    }),
+                  );
+                  fs.renameSync(tmpFile, trunkCacheFile);
+                  pruneOldCachedBins(trunkCacheDir, 32);
+                } catch {}
+              }
+            } finally {
+              baseBuilt.cleanup();
+            }
+          } catch (e: any) {
+            baseError = `trunk build/score failed: ${e?.message ?? String(e)}`;
+          } finally {
+            spawnSync("git", ["worktree", "remove", "--force", baseWt], { cwd: ROOT, windowsHide: true });
+          }
+        }
+      }
+
+      if (baseRes && !baseError) {
+        const curMap = new Map(curRes.features.map((f) => [f.id, f]));
+        for (const bf of baseRes.features) {
+          if (bf.pass && !curMap.get(bf.id)?.pass) lost.push(curMap.get(bf.id) ?? bf);
+        }
+        baseSummary = ` (trunk: ${baseRes.matched}/${baseRes.total}${trunkCached ? ", cached" : ""})`;
+        baseCompared = true;
       }
     }
   }
+
+  const elapsedMs = Date.now() - t0;
 
   const filterDesc = isFiltered
     ? ` [filtered: ${[
@@ -1835,8 +1952,15 @@ async function main() {
     : isFiltered
       ? ""
       : " | held-out: unavailable (recorder-only)";
+  const baseFailed = Boolean(baseRef && !baseCompared);
   const said = `Hyper MC client${filterDesc}: ${curRes.matched} of ${curRes.total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s, gpu_submits=${curRes.gpuSubmittedFrames}${cacheNote})${baseSummary}${hoStr}`;
-  console.log(lost.length ? `${said} (REFUSED: ${lost.length} feature(s) regressed)` : said);
+  console.log(
+    baseFailed
+      ? `${said} (REFUSED: trunk comparison did not run — ${baseError ?? "unknown error"})`
+      : lost.length
+        ? `${said} (REFUSED: ${lost.length} feature(s) regressed)`
+        : said,
+  );
   if (curRes.cannedRejected) console.log(`  [REJECTED] ${curRes.cannedReason}`);
   if (!isFiltered) {
     const bsub = curRes.telemetry.blood_wgpu_submit_only;
@@ -1846,6 +1970,9 @@ async function main() {
   }
   for (const [fam, st] of Object.entries(curRes.families)) {
     console.log(`  ${fam.padEnd(28)} ${st.matched}/${st.total}`);
+  }
+  if (baseFailed) {
+    process.exit(1);
   }
   if (lost.length) {
     for (const f of lost.slice(0, 15)) console.log(`  [LOST] ${f.id} — ${f.detail}`);

@@ -37,12 +37,16 @@ export const LIVE_3D_SCENES = [
   "underground_cave",
   "effect_night_vision_cave",
   "biome_deep_dark",
+  "warden_deep_dark_closeup",
   "underwater_submerged",
+  "underwater_coral_reef",
+  "underwater_elder_guardian",
   "submerged_lava",
   "powder_snow_freeze",
   "effect_blindness",
   "effect_darkness",
   "pumpkin_blur_overlay",
+  "nether_portal_standing",
   // Non-Cube Geometry, Translucency, 1.21.1 Trial Chamber, Beacons & Breaking
   "architecture_noncube",
   "tinted_stained_glass",
@@ -58,7 +62,8 @@ export const LIVE_3D_SCENES = [
   // Fluids, Particles & Block Entities
   "particles_fluids",
   "block_entities",
-  // Eight Real 1.21.1 Overworld Biomes
+  "hanging_signs_chiseled_bookshelf",
+  // Real 1.21.1 Overworld & Cave Biomes
   "biome_desert",
   "biome_snowy_taiga",
   "biome_swamp",
@@ -67,11 +72,20 @@ export const LIVE_3D_SCENES = [
   "biome_ocean",
   "biome_cherry_grove",
   "biome_jungle",
-  // Entities, Mobs, Bosses & Poses
+  "biome_mangrove_swamp",
+  "biome_mushroom_fields",
+  "biome_lush_caves",
+  "biome_dripstone_caves",
+  // Entities, Mobs, Bosses, Held Items & Poses
   "combat_mobs",
   "poses_items_use",
   "aquatic_nonliving_entities",
   "boss_wither_fight",
+  "villager_pillager_raid",
+  "sniffer_camel_armadillo_1_21",
+  "slime_phantom_closeup",
+  "enchanted_armor_banners",
+  "held_sword_and_shield",
   // Container, Workstation & Death UI Screens
   "inventory_open",
   "chest_open",
@@ -85,6 +99,12 @@ export const LIVE_3D_SCENES = [
   "loom_screen",
   "smithing_screen",
   "hopper_screen",
+  "beacon_screen",
+  "grindstone_screen",
+  "cartography_table_screen",
+  "dispenser_screen",
+  "shulker_box_screen",
+  "crafter_screen",
   "villager_trading",
   "hud_death_screen",
   // Nether Biomes, Fortress & End Dimensions
@@ -93,7 +113,11 @@ export const LIVE_3D_SCENES = [
   "nether_soul_sand_valley",
   "nether_warped_forest",
   "nether_basalt_deltas",
+  "nether_crimson_forest",
   "end_dimension",
+  "end_dragon_closeup",
+  "shulker_end_city",
+  "end_gateway_and_portal",
 ] as const;
 
 export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
@@ -108,6 +132,12 @@ export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
   "loom_screen",
   "smithing_screen",
   "hopper_screen",
+  "beacon_screen",
+  "grindstone_screen",
+  "cartography_table_screen",
+  "dispenser_screen",
+  "shulker_box_screen",
+  "crafter_screen",
   "villager_trading",
 ]);
 
