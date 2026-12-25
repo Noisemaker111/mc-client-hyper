@@ -808,3 +808,114 @@ pub fn slice_chat_history_window(lines: [str], scroll_up: u64, max_rows: u64) ->
     for i in start..end { out.push(lines[i].clone()) }
     out
 }
+
+/// Decodes Protocol 767 `S2C_SET_ENTITY_DATA (0x58)` index-2 `DATA_CUSTOM_NAME` (`Optional<Component>`)
+/// and updates `world.entity_names` so both remote players and named mobs display floating nametags.
+/// @derived net/minecraft/world/entity/Entity
+pub fn apply_entity_custom_name_metadata(raw: [u8], mut world: VoxelWorld) -> bool {
+    let .Ok((eid, pos)) = try mc_read_varint(raw, 0u64) else { return false }
+    while pos < raw.len() {
+        let idx = raw[pos]
+        if idx == 0xffu8 { break }
+        pos += 1u64
+        let .Ok((ser, p1)) = try mc_read_varint(raw, pos) else { break }
+        pos = p1
+        if idx == 2u8 && ser == 6 {
+            if pos >= raw.len() { break }
+            let present = raw[pos] != 0u8
+            pos += 1u64
+            if present {
+                if (try extract_network_nbt_text(raw, pos)) is .Ok((cname, _np)) && !cname.is_empty() {
+                    world.entity_names.insert(eid, cname)
+                    return true
+                }
+            } else {
+                let _ = world.entity_names.remove(eid)
+                return true
+            }
+            break
+        }
+        // Skip common preceding Entity metadata indices (0=BYTE, 1=VARINT) to reach index 2
+        if ser == 0 {
+            if pos + 1u64 > raw.len() { break }
+            pos += 1u64
+        } else if ser == 1 {
+            let .Ok((_v, p2)) = try mc_read_varint(raw, pos) else { break }
+            pos = p2
+        } else {
+            break
+        }
+    }
+    false
+}
+
+/// Projects floating Vanilla nametags above BOTH remote players and named mobs (`world.entity_names`)
+/// using each entity's `EntityType.getDimensions()` height + Vanilla `+0.45` offset.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderer.renderNameTag
+pub fn project_all_entity_nameplates(world: VoxelWorld, cam: Camera, sw: f32, sh: f32) -> Vec<NameplateTag> {
+    let tags: Vec<NameplateTag> = []
+    let vp = cam.view_proj_matrix()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let eid = keys[i]
+        let .Some(ent) = world.entities.lookup(eid) else { continue }
+        let .Some(pname) = world.entity_names.lookup(eid) else { continue }
+        if pname.is_empty() { continue }
+        let (_hw, eh) = entity_hitbox_size(ent.entity_type)
+        let wx = ent.x.to_f32(); let wy = ent.y.to_f32() + eh + 0.45f32; let wz = ent.z.to_f32()
+        let dx = wx - cam.position.x; let dy = wy - cam.position.y; let dz = wz - cam.position.z
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < 0.8f32 || dist > 64.0f32 { continue }
+        let clip = vp.mul_vec4(math.Vec4.new(wx, wy, wz, 1.0f32))
+        if clip.w <= 0.15f32 { continue }
+        let inv_w = 1.0f32 / clip.w
+        let ndc_x = clip.x * inv_w; let ndc_y = clip.y * inv_w; let ndc_z = clip.z * inv_w
+        if ndc_x < -1.05f32 || ndc_x > 1.05f32 || ndc_y < -1.05f32 || ndc_y > 1.05f32 || ndc_z < 0.0f32 || ndc_z > 1.0f32 { continue }
+        tags.push(NameplateTag { screen_x: (ndc_x * 0.5f32 + 0.5f32) * sw, screen_y: (0.5f32 - ndc_y * 0.5f32) * sh, dist, name: pname })
+    }
+    tags
+}
+
+/// Interactive Multiplayer server picker state backed by `.minecraft/servers.dat` + direct connect.
+pub struct MultiplayerPickerState {
+    pub servers: Vec<SavedServerEntry>
+    pub selected_idx: u64
+    pub direct_addr: str
+}
+
+/// Loads saved server entries from `.minecraft/servers.dat` (`ServerList::load`).
+/// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
+pub fn discover_saved_servers() -> Vec<SavedServerEntry> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<SavedServerEntry> = []
+    let paths: Vec<str> = []
+    if std.sys.Env.var("APPDATA") is .Some(ap) && !ap.is_empty() { paths.push("${ap}\\.minecraft\\servers.dat") }
+    if std.sys.Env.var("HOME") is .Some(hm) && !hm.is_empty() { paths.push("${hm}/.minecraft/servers.dat") }
+    for i in 0u64..paths.len() {
+        if (try std.sys.Fs.read(paths[i])) is .Ok(raw) {
+            let parsed = parse_servers_dat_entries(raw.view_of())
+            for j in 0u64..parsed.len() { out.push(parsed[j].clone()) }
+            if out.len() > 0u64 { break }
+        }
+    }
+    if out.len() == 0u64 { out.push(SavedServerEntry { name: "Localhost", addr: "127.0.0.1:25565" }) }
+    out
+}
+
+/// Resolves the currently selected server or direct-connect address into `(host, port)`.
+/// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
+pub fn MultiplayerPickerState.selected_target(p: MultiplayerPickerState) -> (str, u16) {
+    if !p.direct_addr.is_empty() { return parse_server_address(p.direct_addr) }
+    if p.selected_idx < p.servers.len() { return parse_server_address(p.servers[p.selected_idx].addr) }
+    ("127.0.0.1", 25565u16)
+}
+
+/// Formats the interactive server list for Mojang `ascii.png` HUD rendering (`JoinMultiplayerScreen`).
+/// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
+pub fn MultiplayerPickerState.format_hud_lines(p: MultiplayerPickerState) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0u64..p.servers.len() {
+        let mark = if i == p.selected_idx { "> " } else { "  " }
+        lines.push("${mark}${i + 1u64}. ${p.servers[i].name} (${p.servers[i].addr})")
+    }
+    lines
+}
