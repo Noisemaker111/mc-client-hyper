@@ -9,6 +9,7 @@ Drop into any existing Minecraft install or modpack across versions and loaders,
 
 ## Build, check, and land
 
+- **Record once, replay in milliseconds:** Record real HotSpot/Minecraft GL, LWJGL, native-call, or wire traces once and iterate offline in sub-second probes/replays — never repeatedly boot or eyeball a full graphical Minecraft client inside an edit-test loop.
 - In `blood-client-runtime/`, the whole edit loop is one `blood test` (use `blood-t3` for heavy Linux runs); add `BLOOD_RT_SCRUB=1 blood test --release` only for memory, FFI, or unsafe changes and releases. The frozen Horizon Rust workspace has no after-land suite; only `launcher/` changes run one. Keep every production unit covered by `reference.json` with `@derived` provenance and 0 `derived-audit` smells; `python3 tools/check_blood_client_parity.py` also runs on land, and `door` runs `blood test` on the changed Blood packages.
 - Keep Mojang JARs, extracted assets, player profiles, and saves read-only and out of Git, and never log or commit launcher credentials.
 - Land via `door` on `main`, and checkpoint and land slices every 20-30 minutes so work stays close to trunk.
