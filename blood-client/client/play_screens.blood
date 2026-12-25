@@ -219,6 +219,44 @@ pub fn McClientConn.send_paddle_boat(mut conn: McClientConn, left: bool, right: 
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
+/// Decodes Protocol 767 `S2C_SOUND (0x68)` or `S2C_SOUND_ENTITY (0x67)` with full 3D world position
+/// `(sound_id, wx, wy, wz, volume, pitch)` and dispatches it directly into `SoundMixerEngine`.
+/// @derived net/minecraft/network/protocol/game/ClientboundSoundPacket & net/minecraft/client/sounds/SoundEngine
+pub fn dispatch_sound_packet_to_mixer(
+    pid: i32,
+    raw: [u8],
+    world: VoxelWorld,
+    mut mixer: SoundMixerEngine,
+) -> bool {
+    if pid == S2C_STOP_SOUND { mixer.stop_all(); return true }
+    if pid != S2C_SOUND && pid != S2C_SOUND_ENTITY { return false }
+    let .Ok((id_p1, cur0)) = try mc_read_varint(raw, 0u64) else { return true }
+    let sid = if id_p1 > 0 { id_p1 - 1 } else { 0 }
+    let cur = cur0
+    if id_p1 == 0 {
+        let .Ok((_name, p1)) = try mc_read_string(raw, cur) else { return true }
+        let .Ok((has_r, p2)) = try mc_read_u8(raw, p1) else { return true }
+        cur = if has_r != 0u8 { p2 + 4u64 } else { p2 }
+    }
+    let .Ok((_cat, p3)) = try mc_read_varint(raw, cur) else { return true }
+    let wx = 0.0f32; let wy = 64.0f32; let wz = 0.0f32; let pos_after = p3
+    if pid == S2C_SOUND_ENTITY {
+        let .Ok((eid, p4)) = try mc_read_varint(raw, p3) else { return true }
+        pos_after = p4
+        if world.entities.lookup(eid) is .Some(ent) { wx = ent.x.to_f32(); wy = ent.y.to_f32(); wz = ent.z.to_f32() }
+    } else {
+        let .Ok((ix, p4)) = try mc_read_i32_be(raw, p3) else { return true }
+        let .Ok((iy, p5)) = try mc_read_i32_be(raw, p4) else { return true }
+        let .Ok((iz, p6)) = try mc_read_i32_be(raw, p5) else { return true }
+        wx = ix.to_f32() / 8.0f32; wy = iy.to_f32() / 8.0f32; wz = iz.to_f32() / 8.0f32
+        pos_after = p6
+    }
+    let .Ok((vol, p7)) = try mc_read_f32_be(raw, pos_after) else { return true }
+    let .Ok((pitch, _p8)) = try mc_read_f32_be(raw, p7) else { return true }
+    mixer.trigger_3d(sid, wx, wy, wz, vol, pitch)
+    true
+}
+
 /// Decodes Protocol 767 `S2C_PLAYER_LOOK_AT (0x3F)` returning target world coordinates `(tx, ty, tz)`.
 /// @derived net/minecraft/network/protocol/game/ClientboundPlayerLookAtPacket
 pub fn decode_player_look_at_packet(raw: [u8]) -> (f64, f64, f64) fails { NetError } {
