@@ -94,13 +94,16 @@ function main() {
   const fromRaw = process.argv.includes("--from-raw");
   fs.mkdirSync(REC_DIR, { recursive: true });
 
-  // Remove retired static-table recordings from the previous generation
+  // Remove retired static-table / v1-v2 recordings from previous generations
   for (const old of [
     "stock_1_21_1_client.json",
     "stock_1_21_1_overworld_normal.json",
     "stock_1_21_1_overworld_normal.wire.b64",
     "stock_1_21_1_nether_end.json",
     "stock_1_21_1_play.wire.b64",
+    "stock_1_21_1_session.wire.b64",
+    "stock_1_21_1_overworld_day.wire.b64",
+    "stock_1_21_1_nether_end.wire.b64",
   ]) {
     fs.rmSync(path.join(REC_DIR, old), { force: true });
   }
@@ -157,6 +160,7 @@ function main() {
     matched: scored.matched,
     total: scored.total,
     heldout: scored.heldout,
+    telemetry: scored.telemetry,
     families: scored.families,
     leniencies: scored.leniencies,
     matching_features: scored.features.filter((f: any) => f.pass).map((f: any) => f.id),

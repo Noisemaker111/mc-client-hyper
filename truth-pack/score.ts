@@ -1,35 +1,35 @@
 #!/usr/bin/env bun
 /**
- * Hyper MC Client Truth Pack Scorer
+ * Hyper MC Client Truth Pack Scorer (v3 — 100% External GPU & Wire Capture, ZERO Self-Grading)
  *
- * Replays our pure-Blood client (`--truth-probe`) offline in seconds against ground truth
- * extracted deterministically from REAL running Stock Mojang Minecraft 1.21.1 captures:
- *   - RenderDoc 1.47 OpenGL GPU frame captures (`.rdc` -> `.zip.xml`) across 27 real scenes
- *   - Live running 1.21.1 JVM engine-state traces (`state/*.jsonl`)
- *   - Passively tapped live Stock server->client Protocol 767 wire captures (`wire/*.wire`)
+ * NEVER calls `--truth-probe` and NEVER reads self-reported JSON from `blood-client`.
+ * Captures `blood-client` externally the EXACT SAME WAY Stock Minecraft 1.21.1 is captured:
+ *   1. Starts an in-process Protocol 767 Stock-Wire Replay Server serving the EXACT real Stock
+ *      Minecraft 1.21.1 Login/Config/Play packets captured from real `server.jar` -> `client.jar`.
+ *   2. Launches real `blood-client --headless --connect 127.0.0.1:<port> --assets 1.21.1/client.jar
+ *      --width 1280 --height 720 --eye ... --look ...` at the exact locked Stock camera poses.
+ *   3. Wraps `wgpu-native` transparently via `wgpu_spy` (`WGPU_NATIVE_LIB` -> `WGPU_REAL_LIB`) to
+ *      capture straight off the real GPU:
+ *        - Full 1280x720 RGBA8 color backbuffer (`color_tex` via `CopyTextureToBuffer`)
+ *        - Full 1280x720 uncleared float32 hardware depth buffer (`depth_tex` upgraded to
+ *          `Depth32Float | CopySrc` and copied right after the 3D world render pass)
+ *        - Actual draw calls, drawn vertices/indices, drawn WGSL pipelines, texture uploads,
+ *          and 352-byte `Uniforms` buffer writes
+ *        - Fair same-scene uncapped GPU frame time / FPS (timed BEFORE readback, reported
+ *          separately under `telemetry.fps` per PLAN.md #9 — never folded into pass/fail!)
+ *   4. Records real C2S Protocol 767 packets sent back over TCP by `blood-client` (Login, Config,
+ *      ConfirmTeleport, ChatMessage, PlayerAction dig, UseItemOn place/interact, SetCarriedItem).
  *
- * REAL GPU VERIFICATION:
- *   Loads a transparent WebGPU C API interposer (`wgpu_spy`) via `WGPU_NATIVE_LIB` that forwards
- *   every WebGPU call to the real `wgpu-native` driver while recording actual GPU device creation,
- *   compiled WGSL shaders, 1280x720 color/depth targets, non-zero texture uploads, 352-byte uniform
- *   buffer writes, bound render pipelines, draw calls, and queue submits to `WGPU_SPY_LOG`.
- *   All `gpu_frame_pipeline` features are scored STRICTLY from `WGPU_SPY_LOG` — offline CPU JSON
- *   math without actual GPU rendering scores 0 on every GPU pipeline feature.
- *
- * Enforces anti-stub / anti-canning verification (empty wire + non-Mojang ZIP control runs)
- * so both a do-nothing stub and a canned-numbers stub score 0.
- *
- * Lists every non-exact tolerance explicitly in LENIENCIES (Audit Bar #4).
- * Scores held-out captures (seed 13379001, outside Git) when available without leaking
- * held-out expected values (Audit Bar #3).
- *
+ * ZERO static constant-table checks. ZERO client self-grading.
  * Builders cannot edit this file or truth-pack/* (cryptographically locked by `door`).
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import zlib from "node:zlib";
+import { spawn, spawnSync } from "node:child_process";
 
 interface FeatureResult {
   id: string;
@@ -38,12 +38,33 @@ interface FeatureResult {
   detail: string;
 }
 
+interface SpyFramebuffer {
+  grid_rgb_16x9: [number, number, number][];
+  sky_band_rgb: [number, number, number];
+  horizon_band_rgb: [number, number, number];
+  horizon_edge_mae: number;
+  ground_band_rgb: [number, number, number];
+  hud_hotbar_rgb: [number, number, number];
+  hud_hotbar_edge_mae: number;
+  crosshair_contrast: number;
+  center_panel_rgb: [number, number, number];
+  outer_scrim_luma: number;
+  boss_bar_magenta_frac: number;
+}
+
+interface SpyDepth {
+  sky_frac: number;
+  geo_frac: number;
+  geo_p50: number;
+  grid_occ_16x9: number[];
+}
+
 interface SpyFrame {
   idx: number;
   passes: number;
   draws: number;
   verts: number;
-  readback: number;
+  gpu_ms: number;
   pipes: string[];
   has_uni: number;
   u: {
@@ -67,6 +88,8 @@ interface WgpuSpySummary {
   hasDepth1280x720: boolean;
   hasNonZeroTexUpload: boolean;
   frames: SpyFrame[];
+  fb: SpyFramebuffer | null;
+  depth: SpyDepth | null;
 }
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -75,35 +98,33 @@ const CLIENT_PKG_DIR = path.join(ROOT, "blood-client");
 const DEFAULT_HELDOUT = path.join(os.homedir(), ".mc-client-recorder", "heldout", "stock_1_21_1_heldout.json");
 
 /**
- * Audit Bar #4: Exact matching (`===`) is used for every integer, string, boolean, ID, count,
- * layout coordinate, and resolution. Every non-exact tolerance is explicitly declared and justified here.
+ * Audit Bar #4: Every non-exact tolerance is explicitly declared and justified here.
  */
 export const LENIENCIES: Record<string, { tol: number; reason: string }> = {
-  gpu_proj_mat: { tol: 0.01, reason: "f32 matrix precision & near/far plane rounding in OpenGL/WGPU projection" },
-  gpu_fog_rgba: { tol: 0.02, reason: "f32 biome/sky/weather color interpolation across render frames" },
+  fb_grid_mae: { tol: 0.10, reason: "16x9 regional RGB MAE across 1280x720 backbuffer (WGPU vs OpenGL shading & cloud drift)" },
+  fb_struct_corr: { tol: 0.30, reason: "1 - Pearson r (>= 0.70) across 144 spatial luminance cells at locked pose" },
+  fb_region_rgb: { tol: 0.08, reason: "mean RGB tolerance on sky/horizon/ground bands across WGPU vs OpenGL lighting" },
+  fb_hud_rgb: { tol: 0.10, reason: "mean RGB tolerance on rendered HUD hotbar & container UI panel regions" },
+  fb_detail_ratio: { tol: 0.4, reason: "minimum textured edge/crosshair contrast ratio vs stock (rejects flat fills)" },
+  fb_scrim_contrast: { tol: 0.12, reason: "minimum luminance contrast between centered container GUI panel and darkened outer scrim" },
+  fb_boss_bar_frac: { tol: 0.03, reason: "minimum magenta/purple pixel fraction in top-center Ender Dragon boss bar region" },
+  depth_sky_frac: { tol: 0.10, reason: "1280x720 hardware sky-depth fraction tolerance (chunk radius & foliage cutouts)" },
+  depth_grid_mae: { tol: 0.12, reason: "16x9 regional 3D geometry depth-occupancy MAE across 144 cells" },
+  depth_quantile: { tol: 0.008, reason: "median non-sky hardware depth quantile (f32 perspective near/far precision)" },
+  gpu_proj_mat: { tol: 0.01, reason: "f32 perspective projection diagonal precision in WGPU vs OpenGL" },
+  gpu_fog_rgba: { tol: 0.02, reason: "f32 biome/weather fog RGB interpolation across frames" },
   gpu_fog_range: { tol: 0.5, reason: "render-distance fog start/end f32 rounding" },
-  lightmap_rgb: { tol: 3, reason: "Stock LightTexture.updateLightTexture adds ±2 subtle torch flicker per frame" },
-  celestial_angle: { tol: 0.02, reason: "partialTick (0..1) interpolation within a single 20Hz game tick" },
-  star_brightness: { tol: 0.02, reason: "f32 partialTick interpolation of ClientLevel.getStarBrightness" },
   sky_rgb: { tol: 0.03, reason: "f32 biome-blended sky color & partialTick interpolation" },
-  camera_vec: { tol: 0.01, reason: "f32 trig (sin/cos) precision in unit look/right/up vectors" },
-  fov_deg: { tol: 0.25, reason: "f32 FOV degree-to-radian conversion" },
-  hitbox_dim: { tol: 0.01, reason: "f32 AABB max-min subtraction rounding" },
-  physics_pos: { tol: 0.15, reason: "f32 vs f64 10-tick movement integration & initial tick phase alignment" },
-  physics_vel: { tol: 0.05, reason: "f32 vs f64 drag/acceleration rounding on end-of-trace velocity" },
-  health_dmg: { tol: 0.05, reason: "f32 armor/fall damage & saturation calculation rounding" },
-  destroy_progress: { tol: 0.02, reason: "f32 per-tick block destroyProgress accumulation" },
+  star_brightness: { tol: 0.02, reason: "f32 partialTick interpolation of star brightness" },
   rain_thunder_level: { tol: 0.02, reason: "partialTick weather interpolation" },
-  biome_temp: { tol: 0.01, reason: "f32 Biome.getBaseTemperature representation" },
-  furnace_progress: { tol: 0.06, reason: "1-2 tick server-client sync variance in AbstractFurnaceMenu burn progress" },
-  air_supply: { tol: 2, reason: "1-2 tick water entry phase alignment in stock LivingEntity.decreaseAirSupply" },
-  item_use_ticks: { tol: 1, reason: "±1 tick frame-sample alignment in LivingEntity.getTicksUsingItem / getUseItemRemainingTicks" },
 };
 
 /**
  * Transparent C11 WebGPU C API interposer compiled once into `~/.cache/truth-pack-build/wgpu-spy/`.
- * Forwards every WebGPU call to the real `WGPU_REAL_LIB` driver and records actual GPU resources,
- * 352-byte Uniforms writes, bound render pipelines, draws, and submits to `WGPU_SPY_LOG`.
+ * Forwards every WebGPU call to the real `WGPU_REAL_LIB` driver while externally capturing:
+ *   - Real 1280x720 RGBA8 color backbuffer (full 16x9 grid + sky/horizon/ground/HUD/crosshair/UI/boss-bar regions)
+ *   - Real 1280x720 uncleared Depth32Float hardware depth buffer (sky_frac, geo_p50, 16x9 occupancy silhouette)
+ *   - Real drawn WGSL pipelines, draw counts, vertex counts, texture uploads, 352-byte Uniforms, and GPU frame ms.
  */
 const WGPU_SPY_C = `
 #define WGPU_SHARED_LIBRARY
@@ -121,11 +142,22 @@ const WGPU_SPY_C = `
 typedef HMODULE DynLib;
 static DynLib spy_open(const char *p) { return LoadLibraryA(p); }
 static void *spy_sym(DynLib l, const char *s) { return (void *)GetProcAddress(l, s); }
+static double spy_now_ms(void) {
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
 #else
 #include <dlfcn.h>
+#include <time.h>
 typedef void *DynLib;
 static DynLib spy_open(const char *p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
 static void *spy_sym(DynLib l, const char *s) { return dlsym(l, s); }
+static double spy_now_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
 #endif
 
 typedef uint64_t WGPUSubmissionIndex;
@@ -154,11 +186,22 @@ static struct {
     ProcDevicePoll wgpuDevicePoll;
     FILE *log;
     int inited;
+    WGPUDevice dev;
+    WGPUTexture color_tex;
+    WGPUTextureFormat color_fmt;
+    WGPUTexture depth_tex;
+    WGPUBuffer color_rb;
+    WGPUBuffer depth_rb;
+    WGPUCommandEncoder cur_enc;
+    int pass_has_color;
+    int pass_has_depth;
+    int depth_copied_enc;
+    int color_copied_enc;
+    int captured_fb;
     int frame_idx;
     int cur_passes;
     int cur_draws;
     uint64_t cur_verts;
-    int cur_readback;
     int has_uni;
     float last_uni[88];
     WGPUBuffer uni_bufs[64];
@@ -169,6 +212,14 @@ static struct {
     char frame_pipes[32][48];
     int frame_pipe_count;
 } S;
+
+typedef struct { int done; int ok; } SpyMap;
+static void spy_on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *u1, void *u2) {
+    (void)m; (void)u2;
+    SpyMap *sm = (SpyMap *)u1;
+    sm->ok = (st == WGPUMapAsyncStatus_Success);
+    sm->done = 1;
+}
 
 static void spy_init(void) {
     if (S.inited) return;
@@ -186,9 +237,7 @@ static void spy_init(void) {
 
 static void add_frame_pipe(const char *fs) {
     if (!fs || !fs[0]) return;
-    for (int i = 0; i < S.frame_pipe_count; i++) {
-        if (strcmp(S.frame_pipes[i], fs) == 0) return;
-    }
+    for (int i = 0; i < S.frame_pipe_count; i++) if (strcmp(S.frame_pipes[i], fs) == 0) return;
     if (S.frame_pipe_count < 32) {
         strncpy(S.frame_pipes[S.frame_pipe_count], fs, 47);
         S.frame_pipes[S.frame_pipe_count][47] = '\\0';
@@ -198,7 +247,154 @@ static void add_frame_pipe(const char *fs) {
 
 static float safe_f(float v) { return isfinite(v) ? v : 0.0f; }
 
-/* Pure pass-through wrappers */
+static void ensure_rb_bufs(void) {
+    if (!S.dev) return;
+    uint64_t sz = 1280ULL * 4ULL * 720ULL;
+    if (!S.color_rb) {
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.size = sz; bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        S.color_rb = S.wgpuDeviceCreateBuffer(S.dev, &bd);
+    }
+    if (!S.depth_rb) {
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.size = sz; bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        S.depth_rb = S.wgpuDeviceCreateBuffer(S.dev, &bd);
+    }
+}
+
+static void emit_color_analysis(const uint8_t *px, int is_bgra) {
+    const int W = 1280, H = 720;
+    #define PX_R(x,y) (px[((y)*W+(x))*4 + (is_bgra ? 2 : 0)])
+    #define PX_G(x,y) (px[((y)*W+(x))*4 + 1])
+    #define PX_B(x,y) (px[((y)*W+(x))*4 + (is_bgra ? 0 : 2)])
+
+    fprintf(S.log, "{\\"ev\\":\\"fb\\",\\"grid_rgb_16x9\\":[");
+    for (int gy = 0; gy < 9; gy++) {
+        for (int gx = 0; gx < 16; gx++) {
+            uint64_t sr = 0, sg = 0, sb = 0, n = 0;
+            for (int y = gy * 80; y < (gy + 1) * 80; y++) {
+                for (int x = gx * 80; x < (gx + 1) * 80; x++) {
+                    sr += PX_R(x, y); sg += PX_G(x, y); sb += PX_B(x, y); n++;
+                }
+            }
+            int idx = gy * 16 + gx;
+            fprintf(S.log, "%s[%u,%u,%u]", idx ? "," : "", (unsigned)((sr + n/2)/n), (unsigned)((sg + n/2)/n), (unsigned)((sb + n/2)/n));
+        }
+    }
+
+    double reg_r[6], reg_g[6], reg_b[6], reg_edge[6], reg_luma[6];
+    const int boxes[6][4] = {
+        {160, 40, 1120, 280},   /* 0: sky */
+        {160, 280, 1120, 540},  /* 1: horizon */
+        {160, 540, 1120, 665},  /* 2: ground */
+        {458, 676, 822, 720},   /* 3: hotbar */
+        {464, 194, 816, 526},   /* 4: center panel */
+        {40, 120, 300, 600},    /* 5: outer scrim */
+    };
+    for (int bi = 0; bi < 6; bi++) {
+        int x0 = boxes[bi][0], y0 = boxes[bi][1], x1 = boxes[bi][2], y1 = boxes[bi][3];
+        double sr = 0, sg = 0, sb = 0, es = 0;
+        uint64_t n = 0, en = 0;
+        for (int y = y0; y < y1; y++) {
+            for (int x = x0; x < x1; x++) {
+                int r = PX_R(x, y), g = PX_G(x, y), b = PX_B(x, y);
+                sr += r; sg += g; sb += b; n++;
+                if (x + 1 < x1) {
+                    int r2 = PX_R(x + 1, y), g2 = PX_G(x + 1, y), b2 = PX_B(x + 1, y);
+                    es += (abs(r - r2) + abs(g - g2) + abs(b - b2)) / (3.0 * 255.0);
+                    en++;
+                }
+            }
+        }
+        reg_r[bi] = sr / (n * 255.0); reg_g[bi] = sg / (n * 255.0); reg_b[bi] = sb / (n * 255.0);
+        reg_edge[bi] = en ? (es / en) : 0.0;
+        reg_luma[bi] = (0.299 * sr + 0.587 * sg + 0.114 * sb) / (n * 255.0);
+    }
+
+    double rSum = 0; uint64_t rN = 0, cN = 0;
+    for (int y = 336; y < 384; y++) {
+        for (int x = 616; x < 664; x++) {
+            double lum = (0.299 * PX_R(x, y) + 0.587 * PX_G(x, y) + 0.114 * PX_B(x, y)) / 255.0;
+            if (!(x >= 632 && x < 648 && y >= 352 && y < 368)) { rSum += lum; rN++; }
+        }
+    }
+    double rMean = rN ? (rSum / rN) : 0.0;
+    double cDiff = 0;
+    for (int y = 352; y < 368; y++) {
+        for (int x = 632; x < 648; x++) {
+            double lum = (0.299 * PX_R(x, y) + 0.587 * PX_G(x, y) + 0.114 * PX_B(x, y)) / 255.0;
+            cDiff += fabs(lum - rMean); cN++;
+        }
+    }
+    double cross_c = cN ? (cDiff / cN) : 0.0;
+
+    uint64_t mag = 0, bbN = 0;
+    for (int y = 18; y < 34; y++) {
+        for (int x = 458; x < 822; x++) {
+            int r = PX_R(x, y), g = PX_G(x, y), b = PX_B(x, y);
+            if (r > 110 && b > 110 && g < 80) mag++;
+            bbN++;
+        }
+    }
+
+    fprintf(S.log, "],\\"sky_band_rgb\\":[%.4f,%.4f,%.4f],\\"horizon_band_rgb\\":[%.4f,%.4f,%.4f],\\"horizon_edge_mae\\":%.5f,\\"ground_band_rgb\\":[%.4f,%.4f,%.4f],\\"hud_hotbar_rgb\\":[%.4f,%.4f,%.4f],\\"hud_hotbar_edge_mae\\":%.5f,\\"crosshair_contrast\\":%.5f,\\"center_panel_rgb\\":[%.4f,%.4f,%.4f],\\"outer_scrim_luma\\":%.4f,\\"boss_bar_magenta_frac\\":%.5f}\\n",
+        reg_r[0], reg_g[0], reg_b[0],
+        reg_r[1], reg_g[1], reg_b[1], reg_edge[1],
+        reg_r[2], reg_g[2], reg_b[2],
+        reg_r[3], reg_g[3], reg_b[3], reg_edge[3],
+        cross_c,
+        reg_r[4], reg_g[4], reg_b[4], reg_luma[5],
+        bbN ? ((double)mag / (double)bbN) : 0.0);
+    fflush(S.log);
+    #undef PX_R
+    #undef PX_G
+    #undef PX_B
+}
+
+static int cmp_f32(const void *a, const void *b) {
+    float fa = *(const float *)a, fb = *(const float *)b;
+    return (fa > fb) - (fa < fb);
+}
+
+static void emit_depth_analysis(const float *d) {
+    const int W = 1280, H = 720, N = W * H;
+    uint64_t sky = 0, geo_n = 0;
+    /* Strided sample (every 4th pixel = 230k samples) for exact fast median */
+    static float sample_buf[240000];
+    uint64_t s_n = 0;
+    for (int i = 0; i < N; i++) {
+        float v = d[i];
+        if (v >= 0.9999f) sky++;
+        else if (v > 0.0001f) {
+            geo_n++;
+            if ((i & 3) == 0 && s_n < 240000) sample_buf[s_n++] = v;
+        }
+    }
+    float p50 = 1.0f;
+    if (s_n > 0) {
+        qsort(sample_buf, (size_t)s_n, sizeof(float), cmp_f32);
+        p50 = sample_buf[s_n / 2];
+    }
+    fprintf(S.log, "{\\"ev\\":\\"depth\\",\\"sky_frac\\":%.5f,\\"geo_frac\\":%.5f,\\"geo_p50\\":%.5f,\\"grid_occ_16x9\\":[",
+        (double)sky / (double)N, (double)geo_n / (double)N, (double)p50);
+    for (int gy = 0; gy < 9; gy++) {
+        for (int gx = 0; gx < 16; gx++) {
+            uint64_t occ = 0, cnt = 0;
+            for (int y = gy * 80; y < (gy + 1) * 80; y++) {
+                for (int x = gx * 80; x < (gx + 1) * 80; x++) {
+                    if (d[y * W + x] < 0.9999f) occ++;
+                    cnt++;
+                }
+            }
+            int idx = gy * 16 + gx;
+            fprintf(S.log, "%s%u", idx ? "," : "", (unsigned)((occ * 100 + cnt/2) / cnt));
+        }
+    }
+    fprintf(S.log, "]}\\n");
+    fflush(S.log);
+}
+
+/* Pass-through wrappers */
 WGPU_EXPORT WGPUInstance wgpuCreateInstance(WGPUInstanceDescriptor const *d) { spy_init(); return S.wgpuCreateInstance ? S.wgpuCreateInstance(d) : NULL; }
 WGPU_EXPORT WGPUFuture wgpuInstanceRequestAdapter(WGPUInstance a, WGPURequestAdapterOptions const *b, WGPURequestAdapterCallbackInfo c) { spy_init(); return S.wgpuInstanceRequestAdapter(a, b, c); }
 WGPU_EXPORT WGPUSurface wgpuInstanceCreateSurface(WGPUInstance a, WGPUSurfaceDescriptor const *b) { spy_init(); return S.wgpuInstanceCreateSurface(a, b); }
@@ -211,11 +407,21 @@ WGPU_EXPORT WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice a, WG
 WGPU_EXPORT WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice a, WGPUPipelineLayoutDescriptor const *b) { spy_init(); return S.wgpuDeviceCreatePipelineLayout(a, b); }
 WGPU_EXPORT WGPUSampler wgpuDeviceCreateSampler(WGPUDevice a, WGPUSamplerDescriptor const *b) { spy_init(); return S.wgpuDeviceCreateSampler(a, b); }
 WGPU_EXPORT WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice a, WGPUBindGroupDescriptor const *b) { spy_init(); return S.wgpuDeviceCreateBindGroup(a, b); }
-WGPU_EXPORT WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice a, WGPUCommandEncoderDescriptor const *b) { spy_init(); return S.wgpuDeviceCreateCommandEncoder(a, b); }
-WGPU_EXPORT void wgpuDeviceRelease(WGPUDevice a) { spy_init(); S.wgpuDeviceRelease(a); }
+WGPU_EXPORT void wgpuDeviceRelease(WGPUDevice a) {
+    spy_init();
+    if (S.color_rb) { S.wgpuBufferRelease(S.color_rb); S.color_rb = NULL; }
+    if (S.depth_rb) { S.wgpuBufferRelease(S.depth_rb); S.depth_rb = NULL; }
+    S.color_tex = NULL; S.depth_tex = NULL; S.dev = NULL;
+    S.wgpuDeviceRelease(a);
+}
 WGPU_EXPORT void wgpuQueueRelease(WGPUQueue a) { spy_init(); S.wgpuQueueRelease(a); }
 WGPU_EXPORT WGPUTextureView wgpuTextureCreateView(WGPUTexture a, WGPUTextureViewDescriptor const *b) { spy_init(); return S.wgpuTextureCreateView(a, b); }
-WGPU_EXPORT void wgpuTextureRelease(WGPUTexture a) { spy_init(); S.wgpuTextureRelease(a); }
+WGPU_EXPORT void wgpuTextureRelease(WGPUTexture a) {
+    spy_init();
+    if (a == S.color_tex) S.color_tex = NULL;
+    if (a == S.depth_tex) S.depth_tex = NULL;
+    S.wgpuTextureRelease(a);
+}
 WGPU_EXPORT void wgpuTextureViewRelease(WGPUTextureView a) { spy_init(); S.wgpuTextureViewRelease(a); }
 WGPU_EXPORT WGPUFuture wgpuBufferMapAsync(WGPUBuffer a, WGPUMapMode b, size_t c, size_t d, WGPUBufferMapCallbackInfo e) { spy_init(); return S.wgpuBufferMapAsync(a, b, c, d, e); }
 WGPU_EXPORT void const *wgpuBufferGetConstMappedRange(WGPUBuffer a, size_t b, size_t c) { spy_init(); return S.wgpuBufferGetConstMappedRange(a, b, c); }
@@ -227,13 +433,11 @@ WGPU_EXPORT void wgpuBindGroupLayoutRelease(WGPUBindGroupLayout a) { spy_init();
 WGPU_EXPORT void wgpuPipelineLayoutRelease(WGPUPipelineLayout a) { spy_init(); S.wgpuPipelineLayoutRelease(a); }
 WGPU_EXPORT void wgpuBindGroupRelease(WGPUBindGroup a) { spy_init(); S.wgpuBindGroupRelease(a); }
 WGPU_EXPORT void wgpuRenderPipelineRelease(WGPURenderPipeline a) { spy_init(); S.wgpuRenderPipelineRelease(a); }
-WGPU_EXPORT WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder a, WGPUCommandBufferDescriptor const *b) { spy_init(); return S.wgpuCommandEncoderFinish(a, b); }
-WGPU_EXPORT void wgpuCommandEncoderRelease(WGPUCommandEncoder a) { spy_init(); S.wgpuCommandEncoderRelease(a); }
+WGPU_EXPORT void wgpuCommandEncoderRelease(WGPUCommandEncoder a) { spy_init(); if (a == S.cur_enc) S.cur_enc = NULL; S.wgpuCommandEncoderRelease(a); }
 WGPU_EXPORT void wgpuCommandBufferRelease(WGPUCommandBuffer a) { spy_init(); S.wgpuCommandBufferRelease(a); }
 WGPU_EXPORT void wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder a, uint32_t b, WGPUBindGroup c, size_t d, uint32_t const *e) { spy_init(); S.wgpuRenderPassEncoderSetBindGroup(a, b, c, d, e); }
 WGPU_EXPORT void wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder a, uint32_t b, WGPUBuffer c, uint64_t d, uint64_t e) { spy_init(); S.wgpuRenderPassEncoderSetVertexBuffer(a, b, c, d, e); }
 WGPU_EXPORT void wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder a, WGPUBuffer b, WGPUIndexFormat c, uint64_t d, uint64_t e) { spy_init(); S.wgpuRenderPassEncoderSetIndexBuffer(a, b, c, d, e); }
-WGPU_EXPORT void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder a) { spy_init(); S.wgpuRenderPassEncoderEnd(a); }
 WGPU_EXPORT void wgpuRenderPassEncoderRelease(WGPURenderPassEncoder a) { spy_init(); S.wgpuRenderPassEncoderRelease(a); }
 WGPU_EXPORT void wgpuSurfaceConfigure(WGPUSurface a, WGPUSurfaceConfiguration const *b) { spy_init(); S.wgpuSurfaceConfigure(a, b); }
 WGPU_EXPORT void wgpuSurfaceGetCurrentTexture(WGPUSurface a, WGPUSurfaceTexture *b) { spy_init(); S.wgpuSurfaceGetCurrentTexture(a, b); }
@@ -244,6 +448,7 @@ WGPU_EXPORT WGPUBool wgpuDevicePoll(WGPUDevice a, WGPUBool b, WGPUSubmissionInde
 /* Instrumented GPU calls */
 WGPU_EXPORT WGPUQueue wgpuDeviceGetQueue(WGPUDevice a) {
     spy_init();
+    S.dev = a;
     WGPUQueue q = S.wgpuDeviceGetQueue(a);
     if (q && S.log) { fprintf(S.log, "{\\"ev\\":\\"device\\",\\"ok\\":1}\\n"); fflush(S.log); }
     return q;
@@ -256,11 +461,32 @@ WGPU_EXPORT WGPUShaderModule wgpuDeviceCreateShaderModule(WGPUDevice a, WGPUShad
 }
 WGPU_EXPORT WGPUTexture wgpuDeviceCreateTexture(WGPUDevice a, WGPUTextureDescriptor const *b) {
     spy_init();
-    WGPUTexture t = S.wgpuDeviceCreateTexture(a, b);
-    if (t && b && S.log) {
-        fprintf(S.log, "{\\"ev\\":\\"tex\\",\\"w\\":%u,\\"h\\":%u,\\"fmt\\":%u,\\"usage\\":%llu}\\n",
-            b->size.width, b->size.height, (unsigned)b->format, (unsigned long long)b->usage);
-        fflush(S.log);
+    S.dev = a;
+    WGPUTextureDescriptor td;
+    WGPUTextureDescriptor const *use = b;
+    int is_main_depth = 0, is_main_color = 0;
+    if (b && b->size.width == 1280 && b->size.height == 720) {
+        td = *b;
+        if (td.format == WGPUTextureFormat_Depth24Plus || td.format == WGPUTextureFormat_Depth32Float) {
+            td.format = WGPUTextureFormat_Depth32Float;
+            td.usage |= WGPUTextureUsage_CopySrc;
+            is_main_depth = 1;
+            use = &td;
+        } else if (td.usage & WGPUTextureUsage_RenderAttachment) {
+            td.usage |= WGPUTextureUsage_CopySrc;
+            is_main_color = 1;
+            use = &td;
+        }
+    }
+    WGPUTexture t = S.wgpuDeviceCreateTexture(a, use);
+    if (t && use) {
+        if (is_main_depth) S.depth_tex = t;
+        if (is_main_color) { S.color_tex = t; S.color_fmt = use->format; }
+        if (S.log) {
+            fprintf(S.log, "{\\"ev\\":\\"tex\\",\\"w\\":%u,\\"h\\":%u,\\"fmt\\":%u,\\"usage\\":%llu}\\n",
+                use->size.width, use->size.height, (unsigned)use->format, (unsigned long long)use->usage);
+            fflush(S.log);
+        }
     }
     return t;
 }
@@ -274,22 +500,40 @@ WGPU_EXPORT WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice a, WGPUBufferDescriptor
 }
 WGPU_EXPORT WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice a, WGPURenderPipelineDescriptor const *b) {
     spy_init();
-    WGPURenderPipeline p = S.wgpuDeviceCreateRenderPipeline(a, b);
-    if (p && b && S.pipe_count < 64) {
+    WGPURenderPipelineDescriptor rpd;
+    WGPUDepthStencilState dss;
+    WGPURenderPipelineDescriptor const *use = b;
+    if (b && b->depthStencil && b->depthStencil->format == WGPUTextureFormat_Depth24Plus) {
+        rpd = *b;
+        dss = *b->depthStencil;
+        dss.format = WGPUTextureFormat_Depth32Float;
+        rpd.depthStencil = &dss;
+        use = &rpd;
+    }
+    WGPURenderPipeline p = S.wgpuDeviceCreateRenderPipeline(a, use);
+    if (p && use && S.pipe_count < 64) {
         S.pipes[S.pipe_count].ptr = p;
         S.pipes[S.pipe_count].fs[0] = '\\0';
-        if (b->fragment && b->fragment->entryPoint.data && b->fragment->entryPoint.length > 0) {
-            size_t n = b->fragment->entryPoint.length < 47 ? b->fragment->entryPoint.length : 47;
-            memcpy(S.pipes[S.pipe_count].fs, b->fragment->entryPoint.data, n);
+        if (use->fragment && use->fragment->entryPoint.data && use->fragment->entryPoint.length > 0) {
+            size_t n = use->fragment->entryPoint.length < 47 ? use->fragment->entryPoint.length : 47;
+            memcpy(S.pipes[S.pipe_count].fs, use->fragment->entryPoint.data, n);
             S.pipes[S.pipe_count].fs[n] = '\\0';
-        } else if (b->vertex.entryPoint.data && b->vertex.entryPoint.length > 0) {
-            size_t n = b->vertex.entryPoint.length < 47 ? b->vertex.entryPoint.length : 47;
-            memcpy(S.pipes[S.pipe_count].fs, b->vertex.entryPoint.data, n);
+        } else if (use->vertex.entryPoint.data && use->vertex.entryPoint.length > 0) {
+            size_t n = use->vertex.entryPoint.length < 47 ? use->vertex.entryPoint.length : 47;
+            memcpy(S.pipes[S.pipe_count].fs, use->vertex.entryPoint.data, n);
             S.pipes[S.pipe_count].fs[n] = '\\0';
         }
         S.pipe_count++;
     }
     return p;
+}
+WGPU_EXPORT WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice a, WGPUCommandEncoderDescriptor const *b) {
+    spy_init();
+    WGPUCommandEncoder enc = S.wgpuDeviceCreateCommandEncoder(a, b);
+    S.cur_enc = enc;
+    S.depth_copied_enc = 0;
+    S.color_copied_enc = 0;
+    return enc;
 }
 WGPU_EXPORT void wgpuQueueWriteTexture(WGPUQueue q, WGPUTexelCopyTextureInfo const *dst, void const *data, size_t dataSize, WGPUTexelCopyBufferLayout const *layout, WGPUExtent3D const *ext) {
     spy_init();
@@ -321,11 +565,12 @@ WGPU_EXPORT WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandE
     spy_init();
     S.cur_passes++;
     S.cur_pipe[0] = '\\0';
+    S.pass_has_color = (desc && desc->colorAttachmentCount > 0) ? 1 : 0;
+    S.pass_has_depth = (desc && desc->depthStencilAttachment != NULL) ? 1 : 0;
     return S.wgpuCommandEncoderBeginRenderPass(enc, desc);
 }
 WGPU_EXPORT void wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder enc, WGPUTexelCopyTextureInfo const *src, WGPUTexelCopyBufferInfo const *dst, WGPUExtent3D const *ext) {
     spy_init();
-    S.cur_readback = 1;
     S.wgpuCommandEncoderCopyTextureToBuffer(enc, src, dst, ext);
 }
 WGPU_EXPORT void wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder pass, WGPURenderPipeline p) {
@@ -354,17 +599,53 @@ WGPU_EXPORT void wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder pass, ui
     }
     S.wgpuRenderPassEncoderDrawIndexed(pass, idx, ic, fi, bv, finst);
 }
+WGPU_EXPORT void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder pass) {
+    spy_init();
+    S.wgpuRenderPassEncoderEnd(pass);
+    /* Capture uncleared 3D world hardware depth right after first color+depth render pass! */
+    if (!S.captured_fb && !S.depth_copied_enc && S.pass_has_color && S.pass_has_depth && S.cur_enc && S.depth_tex && S.cur_draws > 0) {
+        ensure_rb_bufs();
+        if (S.depth_rb) {
+            WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+            src.texture = S.depth_tex; src.aspect = WGPUTextureAspect_DepthOnly;
+            WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+            dst.buffer = S.depth_rb; dst.layout.bytesPerRow = 1280 * 4; dst.layout.rowsPerImage = 720;
+            WGPUExtent3D ext = { 1280, 720, 1 };
+            S.wgpuCommandEncoderCopyTextureToBuffer(S.cur_enc, &src, &dst, &ext);
+            S.depth_copied_enc = 1;
+        }
+    }
+}
+WGPU_EXPORT WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder enc, WGPUCommandBufferDescriptor const *desc) {
+    spy_init();
+    /* Capture final 1280x720 RGBA/BGRA color backbuffer (with world + viewmodel + HUD) on frame 0! */
+    if (!S.captured_fb && !S.color_copied_enc && S.color_tex && S.cur_draws > 0) {
+        ensure_rb_bufs();
+        if (S.color_rb) {
+            WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+            src.texture = S.color_tex; src.aspect = WGPUTextureAspect_All;
+            WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+            dst.buffer = S.color_rb; dst.layout.bytesPerRow = 1280 * 4; dst.layout.rowsPerImage = 720;
+            WGPUExtent3D ext = { 1280, 720, 1 };
+            S.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
+            S.color_copied_enc = 1;
+        }
+    }
+    return S.wgpuCommandEncoderFinish(enc, desc);
+}
 WGPU_EXPORT void wgpuQueueSubmit(WGPUQueue q, size_t cmdCount, WGPUCommandBuffer const *cmds) {
     spy_init();
+    double t0 = spy_now_ms();
     S.wgpuQueueSubmit(q, cmdCount, cmds);
+    if (cmdCount > 0 && S.dev && S.wgpuDevicePoll) S.wgpuDevicePoll(S.dev, WGPU_TRUE, NULL);
+    double gpu_ms = spy_now_ms() - t0;
+
     if (cmdCount > 0 && S.log) {
         int vp_nz = 0;
         for (int i = 0; i < 16; i++) if (isfinite(S.last_uni[i]) && fabsf(S.last_uni[i]) > 1e-6f) { vp_nz = 1; break; }
-        fprintf(S.log, "{\\"ev\\":\\"frame\\",\\"idx\\":%d,\\"passes\\":%d,\\"draws\\":%d,\\"verts\\":%llu,\\"readback\\":%d,\\"pipes\\":[",
-            S.frame_idx++, S.cur_passes, S.cur_draws, (unsigned long long)S.cur_verts, S.cur_readback);
-        for (int i = 0; i < S.frame_pipe_count; i++) {
-            fprintf(S.log, "%s\\"%s\\"", i ? "," : "", S.frame_pipes[i]);
-        }
+        fprintf(S.log, "{\\"ev\\":\\"frame\\",\\"idx\\":%d,\\"passes\\":%d,\\"draws\\":%d,\\"verts\\":%llu,\\"gpu_ms\\":%.4f,\\"pipes\\":[",
+            S.frame_idx++, S.cur_passes, S.cur_draws, (unsigned long long)S.cur_verts, gpu_ms);
+        for (int i = 0; i < S.frame_pipe_count; i++) fprintf(S.log, "%s\\"%s\\"", i ? "," : "", S.frame_pipes[i]);
         if (S.has_uni) {
             fprintf(S.log, "],\\"has_uni\\":1,\\"u\\":{\\"fog_end\\":%.4f,\\"fog_start\\":%.4f,\\"tan_hf\\":%.6f,\\"aspect\\":%.6f,\\"fog_rgb\\":[%.5f,%.5f,%.5f],\\"dim\\":%.2f,\\"sky_rgb\\":[%.5f,%.5f,%.5f],\\"sky_cycle\\":[%.5f,%.5f,%.5f,%.2f],\\"weather\\":[%.5f,%.5f,%.5f,%.5f],\\"vp_nz\\":%d}}\\n",
                 safe_f(S.last_uni[19]), safe_f(S.last_uni[23]), safe_f(S.last_uni[27]), safe_f(S.last_uni[31]),
@@ -377,7 +658,36 @@ WGPU_EXPORT void wgpuQueueSubmit(WGPUQueue q, size_t cmdCount, WGPUCommandBuffer
             fprintf(S.log, "],\\"has_uni\\":0,\\"u\\":null}\\n");
         }
         fflush(S.log);
-        S.cur_passes = 0; S.cur_draws = 0; S.cur_verts = 0; S.cur_readback = 0; S.frame_pipe_count = 0;
+
+        if (!S.captured_fb && (S.color_copied_enc || S.depth_copied_enc) && S.dev) {
+            S.captured_fb = 1;
+            uint64_t sz = 1280ULL * 4ULL * 720ULL;
+            if (S.color_copied_enc && S.color_rb) {
+                SpyMap sm = {0, 0};
+                WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+                mcb.mode = WGPUCallbackMode_AllowSpontaneous; mcb.callback = spy_on_map; mcb.userdata1 = &sm;
+                S.wgpuBufferMapAsync(S.color_rb, WGPUMapMode_Read, 0, (size_t)sz, mcb);
+                S.wgpuDevicePoll(S.dev, WGPU_TRUE, NULL);
+                if (sm.ok) {
+                    const uint8_t *px = (const uint8_t *)S.wgpuBufferGetConstMappedRange(S.color_rb, 0, (size_t)sz);
+                    if (px) emit_color_analysis(px, (S.color_fmt == WGPUTextureFormat_BGRA8Unorm || S.color_fmt == WGPUTextureFormat_BGRA8UnormSrgb));
+                    S.wgpuBufferUnmap(S.color_rb);
+                }
+            }
+            if (S.depth_copied_enc && S.depth_rb) {
+                SpyMap sm = {0, 0};
+                WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+                mcb.mode = WGPUCallbackMode_AllowSpontaneous; mcb.callback = spy_on_map; mcb.userdata1 = &sm;
+                S.wgpuBufferMapAsync(S.depth_rb, WGPUMapMode_Read, 0, (size_t)sz, mcb);
+                S.wgpuDevicePoll(S.dev, WGPU_TRUE, NULL);
+                if (sm.ok) {
+                    const float *df = (const float *)S.wgpuBufferGetConstMappedRange(S.depth_rb, 0, (size_t)sz);
+                    if (df) emit_depth_analysis(df);
+                    S.wgpuBufferUnmap(S.depth_rb);
+                }
+            }
+        }
+        S.cur_passes = 0; S.cur_draws = 0; S.cur_verts = 0; S.frame_pipe_count = 0;
     }
 }
 `;
@@ -395,7 +705,6 @@ function ensureWgpuSpy(): { spyLib: string; realLib: string } | null {
     cachedSpyInfo = null;
     return null;
   }
-
   const spyDir = path.join(home, ".cache", "truth-pack-build", "wgpu-spy");
   fs.mkdirSync(spyDir, { recursive: true });
   const hash = crypto.createHash("sha256").update(WGPU_SPY_C).digest("hex").slice(0, 12);
@@ -407,7 +716,7 @@ function ensureWgpuSpy(): { spyLib: string; realLib: string } | null {
     const incDir = path.join(ROOT, "blood-client", "client", "c", "include");
     const cc = process.platform === "win32" ? "clang" : "cc";
     const ccArgs = process.platform === "win32"
-      ? ["-shared", "-O2", "-I", incDir, srcPath, "-o", spyLib]
+      ? ["-shared", "-O2", "-Wno-deprecated-declarations", "-I", incDir, srcPath, "-o", spyLib]
       : ["-shared", "-fPIC", "-O2", "-I", incDir, srcPath, "-ldl", "-lm", "-o", spyLib];
     const r = spawnSync(cc, ccArgs, { encoding: "utf8", windowsHide: true, timeout: 60_000 });
     if (r.status !== 0 || !fs.existsSync(spyLib)) {
@@ -426,6 +735,8 @@ function parseSpyLog(logPath: string): WgpuSpySummary {
     hasDepth1280x720: false,
     hasNonZeroTexUpload: false,
     frames: [],
+    fb: null,
+    depth: null,
   };
   if (!fs.existsSync(logPath)) return out;
   for (const line of fs.readFileSync(logPath, "utf8").split(/\r?\n/)) {
@@ -434,20 +745,230 @@ function parseSpyLog(logPath: string): WgpuSpySummary {
     try { ev = JSON.parse(line); } catch { continue; }
     if (ev.ev === "device" && ev.ok === 1) out.deviceCreated = true;
     else if (ev.ev === "shader") out.shaderCount++;
-    else if (ev.ev === "tex") {
-      // Exact WGPUTextureFormat enum values from webgpu.h:
-      // Depth16Unorm=0x2D(45), Depth24Plus=0x2E(46), Depth24PlusStencil8=0x2F(47), Depth32Float=0x30(48), Depth32FloatStencil8=0x31(49)
-      if (ev.w === 1280 && ev.h === 720) {
-        if (ev.fmt >= 45 && ev.fmt <= 49) out.hasDepth1280x720 = true;
-        else out.hasColor1280x720 = true;
-      }
-    } else if (ev.ev === "write_tex") {
-      if (ev.nz > 0 && ev.bytes >= 1024) out.hasNonZeroTexUpload = true;
+    else if (ev.ev === "tex" && ev.w === 1280 && ev.h === 720) {
+      if (ev.fmt >= 45 && ev.fmt <= 49) out.hasDepth1280x720 = true;
+      else out.hasColor1280x720 = true;
+    } else if (ev.ev === "write_tex" && ev.nz > 0 && ev.bytes >= 1024) {
+      out.hasNonZeroTexUpload = true;
     } else if (ev.ev === "frame") {
       out.frames.push(ev as SpyFrame);
+    } else if (ev.ev === "fb") {
+      out.fb = ev as SpyFramebuffer;
+    } else if (ev.ev === "depth") {
+      out.depth = ev as SpyDepth;
     }
   }
   return out;
+}
+
+function writeVarInt(v: number): Buffer {
+  const out: number[] = [];
+  let u = v >>> 0;
+  do {
+    let b = u & 0x7f;
+    u >>>= 7;
+    if (u !== 0) b |= 0x80;
+    out.push(b);
+  } while (u !== 0);
+  return Buffer.from(out);
+}
+
+function readVarInt(buf: Buffer, off: number): { val: number; next: number } | null {
+  let num = 0, shift = 0, pos = off;
+  while (pos < buf.length) {
+    const b = buf[pos++];
+    num |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { val: num | 0, next: pos };
+    shift += 7;
+    if (shift >= 35) return null;
+  }
+  return null;
+}
+
+function mcPacket(id: number, payload: Buffer): Buffer {
+  const body = Buffer.concat([writeVarInt(id), payload]);
+  return Buffer.concat([writeVarInt(body.length), body]);
+}
+
+function loadLengthPrefixedFrames(gzB64Path: string): Buffer[] {
+  const gz = Buffer.from(fs.readFileSync(gzB64Path, "utf8").trim(), "base64");
+  const raw = zlib.gunzipSync(gz);
+  const frames: Buffer[] = [];
+  let pos = 0;
+  while (pos + 4 <= raw.length) {
+    const fl = raw.readUInt32LE(pos);
+    pos += 4;
+    if (fl === 0 || pos + fl > raw.length) break;
+    frames.push(raw.subarray(pos, pos + fl));
+    pos += fl;
+  }
+  return frames;
+}
+
+interface ReplayResult {
+  rc: number;
+  spy: WgpuSpySummary;
+  handshakeCompleted: boolean;
+  c2sPlay: { id: number; payload: Buffer }[];
+  expectedTeleportId: number | null;
+}
+
+/**
+ * Runs REAL `blood-client --headless --connect 127.0.0.1:<port>` against our in-process Protocol 767
+ * Stock-Wire Replay Server and captures real GPU framebuffers, hardware depth, pipelines, uniforms,
+ * GPU frame timing, and C2S wire packets externally. NEVER calls `--truth-probe`.
+ */
+async function runHeadlessScene(
+  exe: string,
+  jarPath: string,
+  configFrames: Buffer[],
+  playFrames: Buffer[],
+  extraArgs: string[],
+  timeoutMs = 25_000,
+): Promise<ReplayResult> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-run-"));
+  const outPng = path.join(tmpDir, "frame.png");
+  const spyLog = path.join(tmpDir, "wgpu_spy.jsonl");
+
+  // Extract expected teleportId from last S2C SyncPlayerPos (0x40) in playFrames
+  let expectedTeleportId: number | null = null;
+  for (let i = playFrames.length - 1; i >= 0; i--) {
+    const f = playFrames[i];
+    const lr = readVarInt(f, 0);
+    if (!lr) continue;
+    const pr = readVarInt(f, lr.next);
+    if (pr && pr.val === 0x40) {
+      // SyncPlayerPos: x(8) y(8) z(8) yaw(4) pitch(4) flags(1) teleportId(VarInt)
+      const tid = readVarInt(f, pr.next + 33);
+      if (tid) expectedTeleportId = tid.val;
+      break;
+    }
+  }
+
+  let handshakeCompleted = false;
+  const c2sPlay: { id: number; payload: Buffer }[] = [];
+
+  const srv = net.createServer((sock) => {
+    let phase: "hs" | "login" | "cfg" | "play" = "hs";
+    let buf = Buffer.alloc(0);
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length > 0) {
+        const lr = readVarInt(buf, 0);
+        if (!lr || lr.next + lr.val > buf.length) break;
+        const body = buf.subarray(lr.next, lr.next + lr.val);
+        buf = buf.subarray(lr.next + lr.val);
+        const pr = readVarInt(body, 0);
+        if (!pr) continue;
+        const id = pr.val;
+        const payload = Buffer.from(body.subarray(pr.next));
+
+        if (phase === "hs" && id === 0x00) {
+          phase = "login";
+        } else if (phase === "login" && id === 0x00) {
+          const name = Buffer.from("TruthRecorder");
+          const pay = Buffer.concat([Buffer.alloc(16), writeVarInt(name.length), name, writeVarInt(0), Buffer.from([0])]);
+          sock.write(mcPacket(0x02, pay));
+        } else if (phase === "login" && id === 0x03) {
+          phase = "cfg";
+          if (configFrames.length > 0) sock.write(Buffer.concat(configFrames));
+          sock.write(mcPacket(0x03, Buffer.alloc(0)));
+        } else if (phase === "cfg" && id === 0x03) {
+          phase = "play";
+          handshakeCompleted = true;
+          if (playFrames.length > 0) sock.write(Buffer.concat(playFrames));
+          else sock.end();
+        } else if (phase === "play") {
+          c2sPlay.push({ id, payload });
+          // Echo C2S ChatMessage (0x06) back as S2C SystemChat (0x6c) so live chat loopback settles promptly
+          if (id === 0x06) {
+            const sl = readVarInt(payload, 0);
+            if (sl && sl.next + sl.val <= payload.length) {
+              const txt = payload.subarray(sl.next, sl.next + sl.val).toString("utf8");
+              // NBT string tag (0x08) + u16 len + utf8 + bool overlay=false
+              const tb = Buffer.from(txt, "utf8");
+              const nbt = Buffer.alloc(1 + 2 + tb.length + 1);
+              nbt[0] = 0x08;
+              nbt.writeUInt16BE(tb.length, 1);
+              tb.copy(nbt, 3);
+              nbt[3 + tb.length] = 0;
+              sock.write(mcPacket(0x6c, nbt));
+            }
+          }
+        }
+      }
+    });
+    sock.on("error", () => {});
+  });
+
+  await new Promise<void>((res) => srv.listen(0, "127.0.0.1", () => res()));
+  const port = (srv.address() as net.AddressInfo).port;
+
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const spyInfo = ensureWgpuSpy();
+  if (spyInfo) {
+    env.WGPU_NATIVE_LIB = spyInfo.spyLib;
+    env.WGPU_REAL_LIB = spyInfo.realLib;
+    env.WGPU_SPY_LOG = spyLog;
+  }
+
+  let rc = 1;
+  let spy: WgpuSpySummary = {
+    deviceCreated: false, shaderCount: 0, hasColor1280x720: false,
+    hasDepth1280x720: false, hasNonZeroTexUpload: false, frames: [], fb: null, depth: null,
+  };
+  try {
+    const args = [
+      "--headless",
+      "--connect", `127.0.0.1:${port}`,
+      "--assets", jarPath,
+      "--width", "1280",
+      "--height", "720",
+      "--settle-ms", "40",
+      "--out", outPng,
+      ...extraArgs,
+    ];
+    rc = await new Promise<number>((resolve) => {
+      const child = spawn(exe, args, { cwd: ROOT, env, stdio: "ignore", windowsHide: true });
+      const timer = setTimeout(() => { try { child.kill(); } catch {} resolve(124); }, timeoutMs);
+      child.once("close", (code) => { clearTimeout(timer); resolve(code ?? 1); });
+      child.once("error", () => { clearTimeout(timer); resolve(1); });
+    });
+    spy = parseSpyLog(spyLog);
+  } finally {
+    srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  return { rc, spy, handshakeCompleted, c2sPlay, expectedTeleportId };
+}
+
+/** Runs real `blood-client` headless menu check (no server connection). */
+async function runHeadlessMenu(exe: string, jarPath: string, screenName: string): Promise<WgpuSpySummary> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-menu-"));
+  const outPng = path.join(tmpDir, "menu.png");
+  const spyLog = path.join(tmpDir, "wgpu_spy.jsonl");
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const spyInfo = ensureWgpuSpy();
+  if (spyInfo) {
+    env.WGPU_NATIVE_LIB = spyInfo.spyLib;
+    env.WGPU_REAL_LIB = spyInfo.realLib;
+    env.WGPU_SPY_LOG = spyLog;
+  }
+  try {
+    await new Promise<void>((resolve) => {
+      const child = spawn(
+        exe,
+        ["--headless", "--screen", screenName, "--assets", jarPath, "--width", "1280", "--height", "720", "--out", outPng],
+        { cwd: ROOT, env, stdio: "ignore", windowsHide: true },
+      );
+      const timer = setTimeout(() => { try { child.kill(); } catch {} resolve(); }, 10_000);
+      child.once("close", () => { clearTimeout(timer); resolve(); });
+      child.once("error", () => { clearTimeout(timer); resolve(); });
+    });
+    return parseSpyLog(spyLog);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 function approxEq(a: unknown, b: unknown, tol: number): boolean {
@@ -459,6 +980,38 @@ function approxVec(a: unknown, b: unknown, tol: number): boolean {
   return a.every((v, i) => approxEq(v, b[i], tol));
 }
 
+function gridRgbMae(a: [number, number, number][], b: [number, number, number][]): number {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length === 0) return 1.0;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    sum += (Math.abs(a[i][0] - b[i][0]) + Math.abs(a[i][1] - b[i][1]) + Math.abs(a[i][2] - b[i][2])) / (3 * 255);
+  }
+  return sum / a.length;
+}
+
+function gridLumaCorr(a: [number, number, number][], b: [number, number, number][]): number {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length === 0) return 0;
+  const la = a.map((c) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]);
+  const lb = b.map((c) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]);
+  const ma = la.reduce((s, v) => s + v, 0) / la.length;
+  const mb = lb.reduce((s, v) => s + v, 0) / lb.length;
+  let num = 0, da = 0, db = 0;
+  for (let i = 0; i < la.length; i++) {
+    const x = la[i] - ma, y = lb[i] - mb;
+    num += x * y; da += x * x; db += y * y;
+  }
+  if (da < 1e-6 && db < 1e-6) return 1.0;
+  if (da < 1e-6 || db < 1e-6) return 0.0;
+  return num / Math.sqrt(da * db);
+}
+
+function gridOccMae(a: number[], b: number[]): number {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length === 0) return 1.0;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]) / 100;
+  return sum / a.length;
+}
+
 function findClientJar(): string {
   const home = os.homedir();
   const candidates = [
@@ -468,7 +1021,7 @@ function findClientJar(): string {
     path.join(process.env.APPDATA ?? "", ".minecraft", "versions", "1.21.1", "1.21.1.jar"),
   ].filter(Boolean) as string[];
   for (const c of candidates) if (fs.existsSync(c)) return c;
-  throw new Error(`Real Minecraft 1.21.1 client.jar not found (checked: ${candidates.join(", ")})`);
+  throw new Error(`Real Minecraft 1.21.1 client.jar not found`);
 }
 
 function syncTree(src: string, dst: string) {
@@ -479,9 +1032,8 @@ function syncTree(src: string, dst: string) {
     keep.add(ent.name);
     const sp = path.join(src, ent.name);
     const dp = path.join(dst, ent.name);
-    if (ent.isDirectory()) {
-      syncTree(sp, dp);
-    } else if (/\.(?:blood|c|h|wgsl|lock)$/.test(ent.name) || ent.name === "package.blood" || ent.name === "workspace.blood") {
+    if (ent.isDirectory()) syncTree(sp, dp);
+    else if (/\.(?:blood|c|h|wgsl|lock)$/.test(ent.name) || ent.name === "package.blood" || ent.name === "workspace.blood") {
       const sb = fs.readFileSync(sp);
       if (!fs.existsSync(dp) || !fs.readFileSync(dp).equals(sb)) fs.writeFileSync(dp, sb);
     }
@@ -502,152 +1054,111 @@ function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string;
     ? ["compute", "--here", "--", "blood", "build", "voxel_client.main", "-o", tmpOut]
     : ["blood", "build", "voxel_client.main", "-o", tmpOut];
   const r = spawnSync(cmd[0], cmd.slice(1), {
-    cwd: buildDir,
-    encoding: "utf8",
-    timeout: 180_000,
-    maxBuffer: 32 * 1024 * 1024,
-    windowsHide: true,
+    cwd: buildDir, encoding: "utf8", timeout: 180_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true,
   });
   if (r.status !== 0 || !fs.existsSync(tmpOut)) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     throw new Error(`voxel_client build failed (exit ${r.status}):\n${(r.stderr || r.stdout).slice(-1200)}`);
   }
-  return { exe: tmpOut, cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }) };
+  return { exe: tmpOut, cleanup: () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} } };
 }
 
-/** Valid empty ZIP archive (22-byte EOCD) — contains zero Mojang assets. */
-const EMPTY_ZIP = Buffer.from([
-  0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-]);
+const EMPTY_ZIP = Buffer.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
-function runProbe(
-  exe: string,
-  wireBytes: Buffer,
-  jarPath: string,
-  enableSpy = false,
-): { probe: Record<string, any> | null; spy: WgpuSpySummary; rc: number; err: string } {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-run-"));
-  const outJson = path.join(tmpDir, "probe.json");
-  const wirePath = path.join(tmpDir, "play.wire");
-  const spyLogPath = path.join(tmpDir, "wgpu_spy.jsonl");
-  fs.writeFileSync(wirePath, wireBytes);
-
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  const spyInfo = enableSpy ? ensureWgpuSpy() : null;
-  if (spyInfo) {
-    env.WGPU_NATIVE_LIB = spyInfo.spyLib;
-    env.WGPU_REAL_LIB = spyInfo.realLib;
-    env.WGPU_SPY_LOG = spyLogPath;
-  }
-
-  let probe: Record<string, any> | null = null;
-  let spy: WgpuSpySummary = {
-    deviceCreated: false,
-    shaderCount: 0,
-    hasColor1280x720: false,
-    hasDepth1280x720: false,
-    hasNonZeroTexUpload: false,
-    frames: [],
-  };
-  let rc = 1;
-  let err = "";
-  try {
-    const r = spawnSync(exe, ["--truth-probe", outJson, "--assets", jarPath, "--wire", wirePath], {
-      cwd: ROOT,
-      env,
-      encoding: "utf8",
-      timeout: 30_000,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
-    });
-    rc = r.status ?? 1;
-    err = (r.stderr || r.stdout || "").trim();
-    if (fs.existsSync(outJson)) {
-      try { probe = JSON.parse(fs.readFileSync(outJson, "utf8")); } catch { probe = null; }
+async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const idx = next++;
+      if (idx >= items.length) break;
+      results[idx] = await fn(items[idx]);
     }
-    if (enableSpy) spy = parseSpyLog(spyLogPath);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-  return { probe, spy, rc, err };
+  });
+  await Promise.all(workers);
+  return results;
 }
 
-function loadWireBytes(baseDir: string, fname: string): Buffer {
-  return Buffer.from(fs.readFileSync(path.join(baseDir, fname), "utf8").trim(), "base64");
-}
-
-function scoreAgainstTruth(
+async function scoreAgainstTruth(
   exe: string,
   truth: any,
   wireDir: string,
   jarPath: string,
-): {
-  matched: number;
-  total: number;
-  cannedRejected: boolean;
-  cannedReason: string;
-  gpuSubmittedFrames: number;
-  families: Record<string, { matched: number; total: number }>;
-  features: FeatureResult[];
-} {
-  const sessionWire = loadWireBytes(wireDir, truth.wire.session.file);
-  const owWire = loadWireBytes(wireDir, truth.wire.overworld_day.file);
-  const neWire = loadWireBytes(wireDir, truth.wire.nether_end.file);
+) {
+  const configFrames = loadLengthPrefixedFrames(path.join(wireDir, truth.config_wire.file));
+  const worldScenes = Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire);
+  const menuScenes = Object.entries<any>(truth.scenes).filter(([, s]) => !s.is_world);
 
-  const runSess = runProbe(exe, sessionWire, jarPath, true);
-  const runOw = runProbe(exe, owWire, jarPath, false);
-  const runNe = runProbe(exe, neWire, jarPath, false);
-
-  // Anti-canning controls:
-  //   1. Non-Mojang empty ZIP passed as --assets -> any Mojang outputs or GPU frames => canned stub (0 score).
-  //   2. Empty 0-byte wire passed as --wire -> identical non-zero wire_replay => canned stub (0 score).
-  const ctrlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-ctrl-"));
-  const badJarPath = path.join(ctrlDir, "not_mojang.jar");
-  fs.writeFileSync(badJarPath, EMPTY_ZIP);
-  let runBadJar: ReturnType<typeof runProbe>;
-  let runEmptyWire: ReturnType<typeof runProbe>;
+  // Anti-canning control: empty server (0 chunks sent) + empty non-Mojang ZIP -> a real client
+  // cannot mesh & draw 3D world geometry (verts >= 1000) when given 0 chunks and 0 Mojang assets!
+  const ctrlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-ctrl-"));
+  const badJar = path.join(ctrlDir, "not_mojang.jar");
+  fs.writeFileSync(badJar, EMPTY_ZIP);
+  let cannedRejected = false;
+  let cannedReason = "";
   try {
-    runBadJar = runProbe(exe, Buffer.alloc(0), badJarPath, true);
-    runEmptyWire = runProbe(exe, Buffer.alloc(0), jarPath, false);
+    const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000);
+    if (badRun.rc === 0 && badRun.spy.frames.length > 0 && (badRun.spy.frames[0]?.verts ?? 0) >= 1000) {
+      cannedRejected = true;
+      cannedReason = "canned-numbers stub detected: binary drew 3D world geometry when given 0 server chunks and an empty --assets archive";
+    }
   } finally {
     fs.rmSync(ctrlDir, { recursive: true, force: true });
   }
 
-  let cannedRejected = false;
-  let cannedReason = "";
-  if (runBadJar.rc === 0 && (runBadJar.probe || runBadJar.spy.frames.length > 0)) {
-    const bp = runBadJar.probe;
-    const fakeLang = bp?.menus?.translations?.["menu.singleplayer"] === "Singleplayer";
-    const fakeBlocks = Number(bp?.assets?.blockstates_parsed ?? 0) > 0;
-    const fakeGpu = (bp?.gpu_frames && Object.keys(bp.gpu_frames).length > 0) || runBadJar.spy.frames.length > 0;
-    const fakeWire = Number(bp?.wire_replay?.chunks_decoded ?? 0) > 0;
-    if (fakeLang || fakeBlocks || fakeGpu || fakeWire) {
-      cannedRejected = true;
-      cannedReason = "canned-numbers stub detected: binary produced Mojang/GPU outputs when given an empty non-Mojang --assets archive";
-    }
-  }
+  // Run all 10 live 3D scenes + 1 live multiplayer C2S action run + 2 menu checks concurrently (limit=4)
+  type Job =
+    | { kind: "world"; name: string; sc: any }
+    | { kind: "actions"; sc: any }
+    | { kind: "menu"; name: string; sc: any };
 
-  const ew = runEmptyWire.probe?.wire_replay;
-  const sw = runSess.probe?.wire_replay;
-  if (!cannedRejected && ew && sw && Number(sw.chunks_decoded ?? 0) > 0 && ew.chunks_decoded === sw.chunks_decoded && ew.block_updates === sw.block_updates) {
-    cannedRejected = true;
-    cannedReason = "canned-numbers stub detected: binary returned identical non-zero wire_replay on a 0-byte empty --wire input";
-  }
-  const wireHonest =
-    !cannedRejected &&
-    Boolean(
-      ew &&
-        ew.chunks_decoded === 0 &&
-        ew.entities_decoded === 0 &&
-        ew.block_updates === 0 &&
-        ew.respawns === 0 &&
-        ew.inv_non_empty_slots === 0,
-    );
+  const jobs: Job[] = [
+    ...worldScenes.map(([name, sc]) => ({ kind: "world" as const, name, sc })),
+    { kind: "actions", sc: truth.scenes.overworld_day },
+    ...menuScenes.map(([name, sc]) => ({ kind: "menu" as const, name, sc })),
+  ];
 
-  const probe = cannedRejected ? null : runSess.probe;
-  const spy = runSess.spy;
-  const probeOw = cannedRejected ? null : runOw.probe;
-  const probeNe = cannedRejected ? null : runNe.probe;
+  const worldResults = new Map<string, ReplayResult>();
+  const menuResults = new Map<string, WgpuSpySummary>();
+  let actionResult: ReplayResult | null = null;
+
+  if (!cannedRejected) {
+    await mapConcurrent(jobs, 6, async (job) => {
+      if (job.kind === "world") {
+        const frames = loadLengthPrefixedFrames(path.join(wireDir, job.sc.wire.file));
+        const pos = job.sc.camera.pos as [number, number, number];
+        const look = job.sc.camera.look as [number, number, number];
+        const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
+        const extra = [
+          "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
+          "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
+          "--chunks", String(Math.max(1, job.sc.wire.chunks)),
+          "--bench", job.name === "overworld_day" ? "40" : "0",
+        ];
+        if (job.name === "nether_dimension" || job.name === "end_dimension") {
+          extra.push("--wait-respawn");
+        }
+        const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 25_000);
+        worldResults.set(job.name, res);
+      } else if (job.kind === "actions") {
+        const frames = loadLengthPrefixedFrames(path.join(wireDir, job.sc.wire.file));
+        const res = await runHeadlessScene(
+          exe, jarPath, configFrames, frames,
+          [
+            "--chunks", String(Math.max(1, job.sc.wire.chunks)),
+            "--bench", "0",
+            "--chat", truth.recorded_multiplayer.chat_sent,
+            "--demo-edit",
+          ],
+          20_000,
+        );
+        actionResult = res;
+      } else {
+        const spy = await runHeadlessMenu(exe, jarPath, job.name === "title_menu" ? "title" : "options");
+        menuResults.set(job.name, spy);
+      }
+    });
+  }
 
   const features: FeatureResult[] = [];
   const add = (family: string, id: string, pass: boolean, detail: string) =>
@@ -659,600 +1170,230 @@ function scoreAgainstTruth(
     });
 
   // =========================================================================
-  // 1. MENUS & LIVE UI WIDGETS (menus_ui)
+  // 1. REAL RENDERED 1280x720 COLOR FRAMEBUFFER, HARDWARE DEPTH & GPU PIPELINE
+  //    (ALL measured externally via wgpu_spy on real RTX 3070 GPU buffers!)
   // =========================================================================
-  const pm = probe?.menus;
-  for (const [k, exp] of Object.entries<string>(truth.menus.language)) {
-    const got = pm?.translations?.[k];
-    add("menus_ui", `lang.${k.replace(/\./g, "_")}`, got === exp, `blood=${JSON.stringify(got)} vs stock=${JSON.stringify(exp)}`);
-  }
-  for (const [sample, expW] of Object.entries<number>(truth.menus.font_widths)) {
-    const gotW = pm?.text_widths?.[sample];
-    const slug = sample.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
-    add("menus_ui", `font_width.${slug}`, typeof gotW === "number" && gotW === expW,
-      `blood=${gotW} vs stock=${expW}`);
-  }
-  const titleScr = truth.scenes.title_menu.screen;
-  const gotTitle = probe?.ui_screens?.title_menu;
-  add("menus_ui", "title_screen.gui_size", Boolean(gotTitle && gotTitle.width === titleScr.width && gotTitle.height === titleScr.height),
-    `blood=${gotTitle?.width}x${gotTitle?.height} vs stock=${titleScr.width}x${titleScr.height}`);
-  add("menus_ui", "title_screen.widget_count", gotTitle?.widgets?.length === titleScr.widgets.length,
-    `blood=${gotTitle?.widgets?.length} vs stock=${titleScr.widgets.length}`);
-  for (const w of titleScr.widgets) {
-    if (!w.text) continue;
-    const slug = String(w.text).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
-    const gw = (gotTitle?.widgets ?? []).find((x: any) => x.text === w.text);
-    add("menus_ui", `title_widget.${slug}`,
-      Boolean(gw && gw.x === w.x && gw.y === w.y && gw.w === w.w && gw.h === w.h),
-      `blood=${gw ? `${gw.x},${gw.y},${gw.w}x${gw.h}` : "missing"} vs stock=${w.x},${w.y},${w.w}x${w.h}`);
-  }
-  const optScr = truth.scenes.options_menu.screen;
-  const gotOpt = probe?.ui_screens?.options_menu;
-  add("menus_ui", "options_screen.widget_count", gotOpt?.widgets?.length === optScr.widgets.length,
-    `blood=${gotOpt?.widgets?.length} vs stock=${optScr.widgets.length}`);
-  for (const wantLabel of ["Done", "Video Settings...", "Controls...", "Language...", "Music & Sounds..."]) {
-    const sw = optScr.widgets.find((x: any) => x.text === wantLabel);
-    if (!sw) continue;
-    const slug = wantLabel.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
-    const gw = (gotOpt?.widgets ?? []).find((x: any) => x.text === wantLabel);
-    add("menus_ui", `options_widget.${slug}`,
-      Boolean(gw && gw.x === sw.x && gw.y === sw.y && gw.w === sw.w && gw.h === sw.h),
-      `blood=${gw ? `${gw.x},${gw.y},${gw.w}x${gw.h}` : "missing"} vs stock=${sw.x},${sw.y},${sw.w}x${sw.h}`);
-  }
+  let totalGpuSubmits = 0;
+  for (const [scName, sc] of worldScenes) {
+    const res = worldResults.get(scName);
+    const spy = res?.spy;
+    const sf = spy?.frames?.[0] ?? null;
+    totalGpuSubmits += spy?.frames?.length ?? 0;
 
-  // =========================================================================
-  // 2. REAL SUBMITTED GPU FRAMES VIA WGPU INTERPOSER (gpu_frame_pipeline)
-  //    Scored STRICTLY from WGPU_SPY_LOG (real WebGPU device, shaders, 1280x720 targets,
-  //    non-zero texture upload, 352-byte uniform buffer writes, pipelines & draw submits).
-  //    Offline CPU probe JSON without real GPU rendering scores 0 here!
-  // =========================================================================
-  const gpuReady = spy.deviceCreated && spy.shaderCount >= 3 && spy.hasColor1280x720 && spy.hasDepth1280x720 && spy.hasNonZeroTexUpload;
-  const sceneOrder: string[] = Array.isArray(probe?.gpu_frame_order) ? probe.gpu_frame_order : [];
-  const usedSubmitIdx = new Set<number>();
-  const overlayHudScenes = new Set([
-    "inventory_open", "chest_open", "crafting_table", "furnace_screen",
-    "anvil_screen", "enchanting_screen", "villager_trading",
-  ]);
-
-  for (const [scName, sc] of Object.entries<any>(truth.scenes)) {
-    const sg = sc.gpu;
-    const isWorld = sc.level !== null;
-
-    // Resolve unique submitted GPU frame index from spy log (each scene MUST own its own real submit!)
-    let submitIdx: number = -1;
-    const explicitIdx = probe?.gpu_frames?.[scName]?.submit_index;
-    if (typeof explicitIdx === "number" && Number.isInteger(explicitIdx)) {
-      submitIdx = explicitIdx;
-    } else {
-      const oi = sceneOrder.indexOf(scName);
-      if (oi >= 0) submitIdx = oi;
-    }
-    let sf: SpyFrame | null = null;
-    let uniqueOk = false;
-    if (submitIdx >= 0 && submitIdx < spy.frames.length && !usedSubmitIdx.has(submitIdx)) {
-      usedSubmitIdx.add(submitIdx);
-      sf = spy.frames[submitIdx];
-      uniqueOk = true;
-    }
-    const frameReady = Boolean(
-      gpuReady &&
-        uniqueOk &&
+    const gpuReady = Boolean(
+      spy &&
+        spy.deviceCreated &&
+        spy.shaderCount >= 3 &&
+        spy.hasColor1280x720 &&
+        spy.hasDepth1280x720 &&
+        spy.hasNonZeroTexUpload &&
         sf &&
         sf.passes >= 1 &&
         sf.draws > 0 &&
-        sf.verts > 0 &&
+        sf.verts >= 1000 &&
         sf.has_uni === 1 &&
         sf.u &&
         sf.u.vp_nz === 1,
     );
-    const whyNoGpu = frameReady
+    const why = gpuReady
       ? ""
-      : ` [real_gpu_missing: dev=${spy.deviceCreated} sh=${spy.shaderCount} rt=${spy.hasColor1280x720}/${spy.hasDepth1280x720} tex=${spy.hasNonZeroTexUpload} submits=${spy.frames.length} idx=${submitIdx} unique=${uniqueOk}]`;
+      : ` [ext_gpu_fail: rc=${res?.rc} dev=${spy?.deviceCreated} rt=${spy?.hasColor1280x720}/${spy?.hasDepth1280x720} draws=${sf?.draws ?? 0} verts=${sf?.verts ?? 0}]`;
 
-    if (!isWorld) {
-      add("gpu_frame_pipeline", `${scName}.gpu_hud_pass`,
-        frameReady && Boolean(sf?.pipes.includes("fs_hud")),
-        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])} draws=${sf?.draws ?? 0}${whyNoGpu}`);
-      continue;
+    // --- 1A. Color Framebuffer Parity (1280x720 RGBA) ---
+    const sfb = sc.framebuffer;
+    const bfb = spy?.fb ?? null;
+    const mae = bfb ? gridRgbMae(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 1.0;
+    const corr = bfb ? gridLumaCorr(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 0.0;
+
+    add("framebuffer_color", `${scName}.grid_16x9_rgb_mae`,
+      gpuReady && Boolean(bfb && mae <= LENIENCIES.fb_grid_mae.tol),
+      `mae=${mae.toFixed(4)} (limit=${LENIENCIES.fb_grid_mae.tol})${why}`);
+    add("framebuffer_color", `${scName}.grid_16x9_struct_corr`,
+      gpuReady && Boolean(bfb && (1 - corr) <= LENIENCIES.fb_struct_corr.tol),
+      `r=${corr.toFixed(4)} (min=${(1 - LENIENCIES.fb_struct_corr.tol).toFixed(2)})${why}`);
+    add("framebuffer_color", `${scName}.sky_band_rgb`,
+      gpuReady && Boolean(bfb && approxVec(bfb.sky_band_rgb, sfb.sky_band_rgb, LENIENCIES.fb_region_rgb.tol)),
+      `blood=${JSON.stringify(bfb?.sky_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.sky_band_rgb)}${why}`);
+    add("framebuffer_color", `${scName}.horizon_band_rgb_and_detail`,
+      gpuReady && Boolean(bfb && approxVec(bfb.horizon_band_rgb, sfb.horizon_band_rgb, LENIENCIES.fb_region_rgb.tol) && bfb.horizon_edge_mae >= sfb.horizon_edge_mae * LENIENCIES.fb_detail_ratio.tol),
+      `blood=${JSON.stringify(bfb?.horizon_band_rgb ?? null)} edge=${bfb?.horizon_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.horizon_band_rgb)} edge=${sfb.horizon_edge_mae}${why}`);
+    add("framebuffer_color", `${scName}.ground_band_rgb`,
+      gpuReady && Boolean(bfb && approxVec(bfb.ground_band_rgb, sfb.ground_band_rgb, LENIENCIES.fb_region_rgb.tol)),
+      `blood=${JSON.stringify(bfb?.ground_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.ground_band_rgb)}${why}`);
+
+    if (scName === "overworld_day") {
+      add("framebuffer_color", "overworld_day.hud_hotbar_pixels",
+        gpuReady && Boolean(bfb && approxVec(bfb.hud_hotbar_rgb, sfb.hud_hotbar_rgb, LENIENCIES.fb_hud_rgb.tol) && bfb.hud_hotbar_edge_mae >= sfb.hud_hotbar_edge_mae * LENIENCIES.fb_detail_ratio.tol),
+        `blood=${JSON.stringify(bfb?.hud_hotbar_rgb ?? null)} edge=${bfb?.hud_hotbar_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.hud_hotbar_rgb)} edge=${sfb.hud_hotbar_edge_mae}${why}`);
+      add("framebuffer_color", "overworld_day.hud_crosshair_pixels",
+        gpuReady && Boolean(bfb && sfb.crosshair_contrast > 0 && bfb.crosshair_contrast >= sfb.crosshair_contrast * LENIENCIES.fb_detail_ratio.tol),
+        `blood_contrast=${bfb?.crosshair_contrast?.toFixed(4) ?? "none"} vs stock=${sfb.crosshair_contrast}${why}`);
+    } else if (scName === "chest_open" || scName === "furnace_screen" || scName === "villager_trading") {
+      const bPanelLuma = bfb ? 0.299 * bfb.center_panel_rgb[0] + 0.587 * bfb.center_panel_rgb[1] + 0.114 * bfb.center_panel_rgb[2] : 0;
+      add("framebuffer_color", `${scName}.container_ui_panel_and_scrim`,
+        gpuReady && Boolean(bfb && approxVec(bfb.center_panel_rgb, sfb.center_panel_rgb, LENIENCIES.fb_hud_rgb.tol) && (bPanelLuma - bfb.outer_scrim_luma) >= LENIENCIES.fb_scrim_contrast.tol),
+        `blood_panel=${JSON.stringify(bfb?.center_panel_rgb ?? null)} scrim_diff=${(bPanelLuma - (bfb?.outer_scrim_luma ?? 0)).toFixed(3)} vs stock=${JSON.stringify(sfb.center_panel_rgb)}${why}`);
+    } else if (scName === "end_dimension") {
+      add("framebuffer_color", "end_dimension.ender_dragon_boss_bar_pixels",
+        gpuReady && Boolean(bfb && sfb.boss_bar_magenta_frac > 0.02 && bfb.boss_bar_magenta_frac >= LENIENCIES.fb_boss_bar_frac.tol),
+        `blood_magenta=${bfb?.boss_bar_magenta_frac?.toFixed(4) ?? "none"} vs stock=${sfb.boss_bar_magenta_frac}${why}`);
     }
 
-    // Reconstruct perspective projection diagonal [p00, p11] directly from ACTUAL GPU uniform buffer floats!
+    // --- 1B. Hardware Depth Buffer Parity (1280x720 Depth32Float) ---
+    const sd = sc.depth;
+    const bd = spy?.depth ?? null;
+    if (sd) {
+      const occMae = bd ? gridOccMae(bd.grid_occ_16x9, sd.grid_occ_16x9) : 1.0;
+      add("depth_geometry", `${scName}.sky_fraction`,
+        gpuReady && Boolean(bd && approxEq(bd.sky_frac, sd.sky_frac, LENIENCIES.depth_sky_frac.tol)),
+        `blood=${bd?.sky_frac?.toFixed(4) ?? "none"} vs stock=${sd.sky_frac}${why}`);
+      add("depth_geometry", `${scName}.silhouette_16x9_mae`,
+        gpuReady && Boolean(bd && occMae <= LENIENCIES.depth_grid_mae.tol),
+        `occ_mae=${occMae.toFixed(4)} (limit=${LENIENCIES.depth_grid_mae.tol})${why}`);
+      add("depth_geometry", `${scName}.geo_median_depth`,
+        gpuReady && Boolean(bd && bd.geo_frac > 0.05 && approxEq(bd.geo_p50, sd.geo_p50, LENIENCIES.depth_quantile.tol)),
+        `blood_p50=${bd?.geo_p50?.toFixed(4) ?? "none"} (geo=${bd?.geo_frac?.toFixed(3) ?? "none"}) vs stock_p50=${sd.geo_p50}${why}`);
+    }
+
+    // --- 1C. GPU Pipeline & Uniform Buffer Parity (wgpu_spy vs RenderDoc .zip.xml) ---
+    const sg = sc.gpu;
     const u = sf?.u ?? null;
     const gotP00 = u && u.tan_hf > 1e-4 && u.aspect > 1e-4 ? 1.0 / (u.aspect * u.tan_hf) : null;
     const gotP11 = u && u.tan_hf > 1e-4 ? 1.0 / u.tan_hf : null;
     const expP01 = Array.isArray(sg.proj_mat_diag) ? [sg.proj_mat_diag[0], sg.proj_mat_diag[1]] : null;
-    add("gpu_frame_pipeline", `${scName}.proj_mat_diag`,
-      frameReady && Boolean(expP01 && approxVec([gotP00, gotP11], expP01, LENIENCIES.gpu_proj_mat.tol)),
-      `wgpu_proj=[${gotP00?.toFixed(4) ?? "none"},${gotP11?.toFixed(4) ?? "none"}] vs stock_rdc=${JSON.stringify(expP01)}${whyNoGpu}`);
+    add("gpu_pipeline_uniforms", `${scName}.proj_mat_diag`,
+      gpuReady && Boolean(expP01 && approxVec([gotP00, gotP11], expP01, LENIENCIES.gpu_proj_mat.tol)),
+      `wgpu=[${gotP00?.toFixed(4) ?? "none"},${gotP11?.toFixed(4) ?? "none"}] vs stock_rdc=${JSON.stringify(expP01)}${why}`);
 
-    const expDimId = sc.level.dimension === "minecraft:the_nether" ? 1 : sc.level.dimension === "minecraft:the_end" ? 2 : 0;
+    const expDim = sc.level.dimension === "minecraft:the_nether" ? 1 : sc.level.dimension === "minecraft:the_end" ? 2 : 0;
     const expFogRgb = Array.isArray(sg.fog_color_rgba) ? sg.fog_color_rgba.slice(0, 3) : null;
-    add("gpu_frame_pipeline", `${scName}.fog_color_rgb`,
-      frameReady && Boolean(expFogRgb && u && Math.round(u.dim) === expDimId && approxVec(u.fog_rgb, expFogRgb, LENIENCIES.gpu_fog_rgba.tol)),
-      `wgpu_fog=${JSON.stringify(u?.fog_rgb ?? null)} dim=${u?.dim ?? "none"} vs stock_rdc=${JSON.stringify(expFogRgb)} dim=${expDimId}${whyNoGpu}`);
+    add("gpu_pipeline_uniforms", `${scName}.fog_color_rgb`,
+      gpuReady && Boolean(expFogRgb && u && Math.round(u.dim) === expDim && approxVec(u.fog_rgb, expFogRgb, LENIENCIES.gpu_fog_rgba.tol)),
+      `wgpu=${JSON.stringify(u?.fog_rgb ?? null)} dim=${u?.dim ?? "none"} vs stock_rdc=${JSON.stringify(expFogRgb)} dim=${expDim}${why}`);
 
-    add("gpu_frame_pipeline", `${scName}.fog_range`,
-      frameReady &&
-        Boolean(
-          sg.fog_start !== null &&
-            sg.fog_end !== null &&
-            u &&
-            approxEq(u.fog_start, sg.fog_start, LENIENCIES.gpu_fog_range.tol) &&
-            approxEq(u.fog_end, sg.fog_end, LENIENCIES.gpu_fog_range.tol),
-        ),
-      `wgpu_fog_range=[${u?.fog_start ?? "none"},${u?.fog_end ?? "none"}] vs stock_rdc=[${sg.fog_start},${sg.fog_end}]${whyNoGpu}`);
+    add("gpu_pipeline_uniforms", `${scName}.fog_range`,
+      gpuReady && Boolean(sg.fog_start !== null && sg.fog_end !== null && u && approxEq(u.fog_start, sg.fog_start, LENIENCIES.gpu_fog_range.tol) && approxEq(u.fog_end, sg.fog_end, LENIENCIES.gpu_fog_range.tol)),
+      `wgpu=[${u?.fog_start ?? "none"},${u?.fog_end ?? "none"}] vs stock_rdc=[${sg.fog_start},${sg.fog_end}]${why}`);
 
     if (scName === "overworld_day") {
-      add("gpu_frame_pipeline", "overworld_day.gpu_sky_and_opaque_pass",
-        frameReady && Boolean(sf?.pipes.includes("fs_sky") && sf?.pipes.includes("fs_opaque") && approxVec(u?.sky_rgb, sc.level.sky_rgb, LENIENCIES.sky_rgb.tol)),
-        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])} sky=${JSON.stringify(u?.sky_rgb ?? null)} vs stock=${JSON.stringify(sc.level.sky_rgb)}${whyNoGpu}`);
+      add("gpu_pipeline_uniforms", "overworld_day.drawn_sky_opaque_cutout_hud",
+        gpuReady && Boolean(sf?.pipes.includes("fs_sky") && sf?.pipes.includes("fs_opaque") && sf?.pipes.includes("fs_cutout") && sf?.pipes.includes("fs_hud")),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
     } else if (scName === "overworld_night") {
-      add("gpu_frame_pipeline", "overworld_night.gpu_stars_and_moon_uniform",
-        frameReady && Boolean(sf?.pipes.includes("fs_sky") && u && approxEq(u.sky_cycle[2], sc.level.star_brightness, LENIENCIES.star_brightness.tol) && Math.round(u.sky_cycle[3]) === sc.level.moon_phase),
-        `wgpu_stars=${u?.sky_cycle[2] ?? "none"} moon=${u?.sky_cycle[3] ?? "none"} vs stock=${sc.level.star_brightness} moon=${sc.level.moon_phase}${whyNoGpu}`);
+      add("gpu_pipeline_uniforms", "overworld_night.stars_and_moon_uniform",
+        gpuReady && Boolean(sf?.pipes.includes("fs_sky") && u && approxEq(u.sky_cycle[2], sc.level.star_brightness, LENIENCIES.star_brightness.tol) && Math.round(u.sky_cycle[3]) === sc.level.moon_phase),
+        `stars=${u?.sky_cycle[2] ?? "none"} moon=${u?.sky_cycle[3] ?? "none"} vs stock=${sc.level.star_brightness}/${sc.level.moon_phase}${why}`);
     } else if (scName === "weather_rain") {
-      add("gpu_frame_pipeline", "weather_rain.gpu_weather_pass",
-        frameReady && Boolean(sf?.pipes.includes("fs_weather") && u && approxEq(u.weather[0], sc.level.rain_level, LENIENCIES.rain_thunder_level.tol)),
-        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])} rain=${u?.weather[0] ?? "none"} vs stock=${sc.level.rain_level}${whyNoGpu}`);
-    } else if (scName === "weather_thunder") {
-      add("gpu_frame_pipeline", "weather_thunder.gpu_weather_pass",
-        frameReady && Boolean(sf?.pipes.includes("fs_weather") && u && approxEq(u.weather[0], sc.level.rain_level, LENIENCIES.rain_thunder_level.tol) && approxEq(u.weather[2], sc.level.thunder_level, LENIENCIES.rain_thunder_level.tol)),
-        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])} rain=${u?.weather[0] ?? "none"} thunder=${u?.weather[2] ?? "none"} vs stock=${sc.level.rain_level}/${sc.level.thunder_level}${whyNoGpu}`);
+      add("gpu_pipeline_uniforms", "weather_rain.drawn_weather_pass",
+        gpuReady && Boolean(sf?.pipes.includes("fs_weather") && u && approxEq(u.weather[0], sc.level.rain_level, LENIENCIES.rain_thunder_level.tol)),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])} rain=${u?.weather[0] ?? "none"} vs stock=${sc.level.rain_level}${why}`);
     } else if (scName === "particles_fluids") {
-      add("gpu_frame_pipeline", "particles_fluids.gpu_translucent_and_particle_passes",
-        frameReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_particle")),
-        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])}${whyNoGpu}`);
+      add("gpu_pipeline_uniforms", "particles_fluids.drawn_translucent_and_particle",
+        gpuReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_particle")),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
     } else if (scName === "block_entities") {
-      add("gpu_frame_pipeline", "block_entities.gpu_opaque_and_cutout_passes",
-        frameReady && Boolean(sf?.pipes.includes("fs_opaque") && sf?.pipes.includes("fs_cutout")),
-        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])}${whyNoGpu}`);
-    } else if (overlayHudScenes.has(scName)) {
-      add("gpu_frame_pipeline", `${scName}.gpu_overlay_hud_pass`,
-        frameReady && Boolean(sf?.pipes.includes("fs_hud")),
-        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])}${whyNoGpu}`);
+      add("gpu_pipeline_uniforms", "block_entities.drawn_opaque_and_cutout",
+        gpuReady && Boolean(sf?.pipes.includes("fs_opaque") && sf?.pipes.includes("fs_cutout")),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
+    } else if (scName === "chest_open" || scName === "furnace_screen" || scName === "villager_trading") {
+      add("gpu_pipeline_uniforms", `${scName}.drawn_hud_overlay`,
+        gpuReady && Boolean(sf?.pipes.includes("fs_hud")),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
     }
   }
 
   // =========================================================================
-  // 3. LIVE GPU 16x16 LIGHTMAP RGB ACROSS 6 LIGHTING SCENES (gpu_lightmap_rgb)
+  // 2. MENU SCREEN RENDERING (title_menu, options_menu — external GPU capture!)
   // =========================================================================
-  const lmScenes = ["overworld_day", "overworld_night", "weather_rain", "weather_thunder", "nether_dimension", "end_dimension"];
-  const lmIdxLabels = ["0", "4", "7", "11", "15"];
-  for (const scName of lmScenes) {
-    const sc = truth.scenes[scName];
-    const expSky: number[][] = sc.lightmap_sky_0_4_7_11_15 ?? [];
-    const expBlk: number[][] = sc.lightmap_block_0_4_7_11_15 ?? [];
-    const gotLm = probe?.gpu_lightmaps?.[scName];
-    for (let i = 0; i < expSky.length; i++) {
-      add("gpu_lightmap_rgb", `${scName}.sky_${lmIdxLabels[i]}`,
-        approxVec(gotLm?.sky_0_4_7_11_15?.[i], expSky[i], LENIENCIES.lightmap_rgb.tol),
-        `blood=${JSON.stringify(gotLm?.sky_0_4_7_11_15?.[i])} vs stock=${JSON.stringify(expSky[i])}`);
+  for (const [mName, sc] of menuScenes) {
+    const spy = menuResults.get(mName);
+    const sf = spy?.frames?.[0] ?? null;
+    const bfb = spy?.fb ?? null;
+    const sfb = sc.framebuffer;
+    const ok = Boolean(spy && spy.deviceCreated && spy.hasColor1280x720 && sf && sf.draws > 0 && bfb);
+    const mae = bfb ? gridRgbMae(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 1.0;
+    const corr = bfb ? gridLumaCorr(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 0.0;
+    add("framebuffer_color", `${mName}.menu_grid_16x9_mae`,
+      ok && mae <= LENIENCIES.fb_grid_mae.tol,
+      `mae=${mae.toFixed(4)} (menu_gpu_frames=${spy?.frames?.length ?? 0})`);
+    add("framebuffer_color", `${mName}.menu_struct_corr`,
+      ok && (1 - corr) <= LENIENCIES.fb_struct_corr.tol,
+      `r=${corr.toFixed(4)} (menu_gpu_frames=${spy?.frames?.length ?? 0})`);
+    add("framebuffer_color", `${mName}.menu_center_ui_rgb`,
+      ok && Boolean(bfb && approxVec(bfb.center_panel_rgb, sfb.center_panel_rgb, LENIENCIES.fb_hud_rgb.tol)),
+      `blood=${JSON.stringify(bfb?.center_panel_rgb ?? null)} vs stock=${JSON.stringify(sfb.center_panel_rgb)}`);
+  }
+
+  // =========================================================================
+  // 3. REAL LIVE MULTIPLAYER C2S WIRE ACTIONS (verified externally on TCP!)
+  // =========================================================================
+  const act = actionResult as ReplayResult | null;
+  const c2s = act?.c2sPlay ?? [];
+  const hasC2s = (id: number) => c2s.some((p) => p.id === id);
+
+  add("multiplayer_wire_actions", "handshake_login_config_play",
+    Boolean(act && act.handshakeCompleted && act.rc === 0),
+    `handshake=${act?.handshakeCompleted ?? false} rc=${act?.rc ?? -1}`);
+
+  const tpPkt = c2s.find((p) => p.id === 0x00);
+  const gotTpId = tpPkt ? readVarInt(tpPkt.payload, 0)?.val ?? null : null;
+  add("multiplayer_wire_actions", "confirm_teleport_exact",
+    Boolean(act && act.expectedTeleportId !== null && gotTpId === act.expectedTeleportId),
+    `c2s_tp_id=${gotTpId} vs stock_s2c_tp_id=${act?.expectedTeleportId ?? null}`);
+
+  const chatPkt = c2s.find((p) => p.id === 0x06);
+  let sentChat: string | null = null;
+  if (chatPkt) {
+    const sl = readVarInt(chatPkt.payload, 0);
+    if (sl && sl.next + sl.val <= chatPkt.payload.length) {
+      sentChat = chatPkt.payload.subarray(sl.next, sl.next + sl.val).toString("utf8");
     }
-    add("gpu_lightmap_rgb", `${scName}.block_7_torch_tint`,
-      approxVec(gotLm?.block_0_4_7_11_15?.[2], expBlk[2], LENIENCIES.lightmap_rgb.tol),
-      `blood=${JSON.stringify(gotLm?.block_0_4_7_11_15?.[2])} vs stock=${JSON.stringify(expBlk[2])}`);
   }
+  add("multiplayer_wire_actions", "chat_message_c2s",
+    sentChat === truth.recorded_multiplayer.chat_sent,
+    `c2s_chat=${JSON.stringify(sentChat)} vs expected=${JSON.stringify(truth.recorded_multiplayer.chat_sent)}`);
+
+  const digPkts = c2s.filter((p) => p.id === 0x24);
+  const hasStartDig = digPkts.some((p) => readVarInt(p.payload, 0)?.val === 0);
+  const hasStopDig = digPkts.some((p) => readVarInt(p.payload, 0)?.val === 2);
+  add("multiplayer_wire_actions", "block_dig_start_finish_c2s",
+    hasStartDig && hasStopDig,
+    `c2s_dig_pkts=${digPkts.length} start=${hasStartDig} finish=${hasStopDig}`);
+
+  add("multiplayer_wire_actions", "block_place_use_item_on_c2s",
+    hasC2s(0x38),
+    `c2s_use_item_on_seen=${hasC2s(0x38)}`);
+
+  add("multiplayer_wire_actions", "set_held_item_c2s",
+    hasC2s(0x2f),
+    `c2s_set_held_seen=${hasC2s(0x2f)}`);
+
+  const nethRes = worldResults.get("nether_dimension");
+  add("multiplayer_wire_actions", "nether_respawn_live_render",
+    Boolean(nethRes && nethRes.rc === 0 && nethRes.handshakeCompleted && (nethRes.spy.frames[0]?.verts ?? 0) >= 1000 && Math.round(nethRes.spy.frames[0]?.u?.dim ?? -1) === 1),
+    `rc=${nethRes?.rc} dim=${nethRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${nethRes?.spy.frames[0]?.verts ?? 0}`);
+
+  const endRes = worldResults.get("end_dimension");
+  add("multiplayer_wire_actions", "end_respawn_live_render",
+    Boolean(endRes && endRes.rc === 0 && endRes.handshakeCompleted && (endRes.spy.frames[0]?.verts ?? 0) >= 1000 && Math.round(endRes.spy.frames[0]?.u?.dim ?? -1) === 2),
+    `rc=${endRes?.rc} dim=${endRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${endRes?.spy.frames[0]?.verts ?? 0}`);
 
   // =========================================================================
-  // 4. OVERWORLD, NIGHT & CELESTIAL CYCLE (overworld_sky_night)
+  // 4. FAIR SAME-SCENE FPS TELEMETRY (SEPARATE FROM PASS/FAIL PER PLAN.md #9!)
+  //    Uses frames[1..] on overworld_day (zero readback overhead on bench frames!)
   // =========================================================================
-  const scByTick = new Map<number, any>((probe?.night?.sky_cycles ?? []).map((s: any) => [s.tick, s]));
-  for (const t of [0, 1000, 6000, 12000, 13000, 18000, 22000, 23000]) {
-    const exp = truth.celestial_cycle[String(t)];
-    if (!exp) continue;
-    const got = scByTick.get(t);
-    const gotFrac = got ? (((got.sun_angle_rad / (2 * Math.PI)) % 1) + 1) % 1 : null;
-    add("overworld_sky_night", `celestial_angle.tick_${t}`,
-      approxEq(gotFrac, exp.time_of_day, LENIENCIES.celestial_angle.tol),
-      `blood=${gotFrac?.toFixed(4)} vs stock=${exp.time_of_day}`);
-  }
-  const moonDays = [0, 24000, 72000, 168000];
-  const pMoons: number[] = probe?.night?.moon_phases_days ?? [];
-  for (let i = 0; i < moonDays.length; i++) {
-    const exp = truth.celestial_cycle[String(moonDays[i])]?.moon_phase;
-    add("overworld_sky_night", `moon_phase.day_${i}`, pMoons[i] === exp, `blood=${pMoons[i]} vs stock=${exp}`);
-  }
-  const dayLvl = truth.scenes.overworld_day.level;
-  const nightLvl = truth.scenes.overworld_night.level;
-  const noonSc = scByTick.get(6000);
-  const midSc = scByTick.get(18000);
-  add("overworld_sky_night", "noon.star_brightness",
-    approxEq(noonSc?.star_brightness, dayLvl.star_brightness, LENIENCIES.star_brightness.tol),
-    `blood=${noonSc?.star_brightness} vs stock=${dayLvl.star_brightness}`);
-  add("overworld_sky_night", "midnight.star_brightness",
-    approxEq(midSc?.star_brightness, nightLvl.star_brightness, LENIENCIES.star_brightness.tol),
-    `blood=${midSc?.star_brightness} vs stock=${nightLvl.star_brightness}`);
-  add("overworld_sky_night", "noon.sky_rgb",
-    approxVec(probe?.dimensions?.overworld?.sky_rgb, dayLvl.sky_rgb, LENIENCIES.sky_rgb.tol),
-    `blood=${JSON.stringify(probe?.dimensions?.overworld?.sky_rgb)} vs stock=${JSON.stringify(dayLvl.sky_rgb)}`);
-  add("overworld_sky_night", "noon.fog_rgb",
-    approxVec(probe?.dimensions?.overworld?.fog_rgb, truth.scenes.overworld_day.fog_rgb, LENIENCIES.sky_rgb.tol),
-    `blood=${JSON.stringify(probe?.dimensions?.overworld?.fog_rgb)} vs stock=${JSON.stringify(truth.scenes.overworld_day.fog_rgb)}`);
-  add("overworld_sky_night", "midnight.fog_rgb",
-    approxVec(probe?.night?.midnight_fog_rgb, truth.scenes.overworld_night.fog_rgb, LENIENCIES.sky_rgb.tol),
-    `blood=${JSON.stringify(probe?.night?.midnight_fog_rgb)} vs stock=${JSON.stringify(truth.scenes.overworld_night.fog_rgb)}`);
-  const owW = probeOw?.wire_replay;
-  const expOwChunks = truth.wire.overworld_day.counts.chunks;
-  add("overworld_sky_night", "wire.overworld_chunks_exact",
-    wireHonest && Boolean(owW && owW.chunks_decoded === expOwChunks && expOwChunks > 0),
-    `blood=${owW?.chunks_decoded} vs stock_tapped=${expOwChunks} (wire_honest=${wireHonest})`);
-  add("overworld_sky_night", "mesher.overworld_opaque_cutout_water",
-    wireHonest && Boolean(probeOw?.mesher && probeOw.mesher.opaque_verts > 0 && probeOw.mesher.opaque_inds * 4 === probeOw.mesher.opaque_verts * 6 && probeOw.mesher.cutout_verts > 0),
-    `opaque=${probeOw?.mesher?.opaque_verts} cutout=${probeOw?.mesher?.cutout_verts} water=${probeOw?.mesher?.translucent_verts}`);
-
-  // =========================================================================
-  // 5. SIX REAL OVERWORLD BIOMES (biomes)
-  // =========================================================================
-  for (const [bname, sb] of Object.entries<any>(truth.biomes ?? {})) {
-    const gb = probe?.biomes?.[bname];
-    add("biomes", `${bname}.grass_color`, gb?.grass_color === sb.grass_color,
-      `blood=${gb?.grass_color} vs stock=${sb.grass_color}`);
-    add("biomes", `${bname}.foliage_color`, gb?.foliage_color === sb.foliage_color,
-      `blood=${gb?.foliage_color} vs stock=${sb.foliage_color}`);
-    add("biomes", `${bname}.water_color`, gb?.water_color === sb.water_color,
-      `blood=${gb?.water_color} vs stock=${sb.water_color}`);
-    add("biomes", `${bname}.sky_color`, gb?.sky_color === sb.sky_color,
-      `blood=${gb?.sky_color} vs stock=${sb.sky_color}`);
-    add("biomes", `${bname}.temperature`, approxEq(gb?.temperature, sb.temperature, LENIENCIES.biome_temp.tol),
-      `blood=${gb?.temperature} vs stock=${sb.temperature}`);
-    add("biomes", `${bname}.precipitation`, gb?.precipitation === sb.precipitation,
-      `blood=${JSON.stringify(gb?.precipitation)} vs stock=${JSON.stringify(sb.precipitation)}`);
-    add("biomes", `${bname}.sky_rgb`, approxVec(gb?.sky_rgb, sb.sky_rgb, LENIENCIES.sky_rgb.tol),
-      `blood=${JSON.stringify(gb?.sky_rgb)} vs stock=${JSON.stringify(sb.sky_rgb)}`);
-  }
-
-  // =========================================================================
-  // 6. WEATHER: RAIN & THUNDER (weather)
-  // =========================================================================
-  const rainSc = truth.scenes.weather_rain;
-  const thunSc = truth.scenes.weather_thunder;
-  const pw = probe?.wire_replay;
-  add("weather", "wire.rain_level_exact",
-    wireHonest && approxEq(pw?.rain_level_max, rainSc.level.rain_level, LENIENCIES.rain_thunder_level.tol),
-    `blood=${pw?.rain_level_max} vs stock=${rainSc.level.rain_level}`);
-  add("weather", "wire.thunder_level_exact",
-    wireHonest && approxEq(pw?.thunder_level_max, thunSc.level.thunder_level, LENIENCIES.rain_thunder_level.tol),
-    `blood=${pw?.thunder_level_max} vs stock=${thunSc.level.thunder_level}`);
-  add("weather", "rain.sky_rgb",
-    approxVec(probe?.weather?.rain_sky_rgb, rainSc.level.sky_rgb, LENIENCIES.sky_rgb.tol),
-    `blood=${JSON.stringify(probe?.weather?.rain_sky_rgb)} vs stock=${JSON.stringify(rainSc.level.sky_rgb)}`);
-  add("weather", "rain.fog_rgb",
-    approxVec(probe?.weather?.rain_fog_rgb, rainSc.fog_rgb, LENIENCIES.sky_rgb.tol),
-    `blood=${JSON.stringify(probe?.weather?.rain_fog_rgb)} vs stock=${JSON.stringify(rainSc.fog_rgb)}`);
-  add("weather", "thunder.sky_rgb",
-    approxVec(probe?.weather?.thunder_sky_rgb, thunSc.level.sky_rgb, LENIENCIES.sky_rgb.tol),
-    `blood=${JSON.stringify(probe?.weather?.thunder_sky_rgb)} vs stock=${JSON.stringify(thunSc.level.sky_rgb)}`);
-  add("weather", "thunder.fog_rgb",
-    approxVec(probe?.weather?.thunder_fog_rgb, thunSc.fog_rgb, LENIENCIES.sky_rgb.tol),
-    `blood=${JSON.stringify(probe?.weather?.thunder_fog_rgb)} vs stock=${JSON.stringify(thunSc.fog_rgb)}`);
-
-  // =========================================================================
-  // 7. UNDERGROUND CAVES & BLOCK PROPERTIES (caves_blocks)
-  // =========================================================================
-  const caveLvl = truth.scenes.underground_cave.level;
-  add("caves_blocks", "cave.zero_skylight_at_player",
-    probe?.cave_scene?.player_sky_light === caveLvl.player_sky_light,
-    `blood=${probe?.cave_scene?.player_sky_light} vs stock=${caveLvl.player_sky_light}`);
-  add("caves_blocks", "cave.torch_blocklight_at_player",
-    probe?.cave_scene?.player_block_light === caveLvl.player_block_light,
-    `blood=${probe?.cave_scene?.player_block_light} vs stock=${caveLvl.player_block_light}`);
-  add("caves_blocks", "wire.neg_y_sections_decoded",
-    wireHonest && Boolean(pw && pw.neg_y_sections > 0),
-    `blood=${pw?.neg_y_sections} (wire_honest=${wireHonest})`);
-  for (const [bname, sb] of Object.entries<any>(truth.cave_blocks)) {
-    const pb = probe?.caves_blocks?.[bname];
-    add("caves_blocks", `block.${bname}.state_id`, pb?.state_id === sb.state_id, `blood=${pb?.state_id} vs stock=${sb.state_id}`);
-    add("caves_blocks", `block.${bname}.light_emission`, pb?.light_emission === sb.light_emission, `blood=${pb?.light_emission} vs stock=${sb.light_emission}`);
-    add("caves_blocks", `block.${bname}.light_opacity`, pb?.light_opacity === sb.light_opacity, `blood=${pb?.light_opacity} vs stock=${sb.light_opacity}`);
-    add("caves_blocks", `block.${bname}.can_occlude`, pb?.opaque_occluder === sb.can_occlude, `blood=${pb?.opaque_occluder} vs stock=${sb.can_occlude}`);
-    add("caves_blocks", `block.${bname}.blocks_motion`, pb?.solid_collider === sb.blocks_motion, `blood=${pb?.solid_collider} vs stock=${sb.blocks_motion}`);
-  }
-
-  // =========================================================================
-  // 8. INVENTORY & CHEST CONTAINERS (inventory_containers)
-  // =========================================================================
-  const invScr = truth.scenes.inventory_open.screen;
-  const chScr = truth.scenes.chest_open.screen;
-  add("inventory_containers", "inventory_screen.panel_size",
-    approxVec(probe?.containers?.panel_player, [invScr.container_layout.image_width, invScr.container_layout.image_height], 0),
-    `blood=${JSON.stringify(probe?.containers?.panel_player)} vs stock=[${invScr.container_layout.image_width},${invScr.container_layout.image_height}]`);
-  add("inventory_containers", "inventory_screen.left_top_pos",
-    Boolean(
-      probe?.ui_screens?.inventory_open?.left_pos === invScr.container_layout.left_pos &&
-        probe?.ui_screens?.inventory_open?.top_pos === invScr.container_layout.top_pos,
-    ),
-    `blood=[${probe?.ui_screens?.inventory_open?.left_pos},${probe?.ui_screens?.inventory_open?.top_pos}] vs stock=[${invScr.container_layout.left_pos},${invScr.container_layout.top_pos}]`);
-  add("inventory_containers", "chest_screen.panel_size",
-    approxVec(probe?.containers?.panel_chest27, [chScr.container_layout.image_width, chScr.container_layout.image_height], 0),
-    `blood=${JSON.stringify(probe?.containers?.panel_chest27)} vs stock=[${chScr.container_layout.image_width},${chScr.container_layout.image_height}]`);
-  add("inventory_containers", "chest_screen.left_top_pos",
-    Boolean(
-      probe?.ui_screens?.chest_open?.left_pos === chScr.container_layout.left_pos &&
-        probe?.ui_screens?.chest_open?.top_pos === chScr.container_layout.top_pos,
-    ),
-    `blood=[${probe?.ui_screens?.chest_open?.left_pos},${probe?.ui_screens?.chest_open?.top_pos}] vs stock=[${chScr.container_layout.left_pos},${chScr.container_layout.top_pos}]`);
-  add("inventory_containers", "chest_screen.slot_count",
-    probe?.ui_screens?.chest_open?.menu_slot_count === chScr.menu_slot_count,
-    `blood=${probe?.ui_screens?.chest_open?.menu_slot_count} vs stock=${chScr.menu_slot_count}`);
-
-  for (const cs of (chScr.menu_non_empty_slots ?? []).filter((s: any) => s.slot < 27)) {
-    const gotSlot = (probe?.ui_screens?.chest_open?.menu_non_empty_slots ?? []).find((x: any) => x.slot === cs.slot);
-    add("inventory_containers", `chest_slot_${cs.slot}.item_and_count`,
-      Boolean(gotSlot && gotSlot.item_id === cs.item_id && gotSlot.count === cs.count),
-      `blood=${gotSlot ? `${gotSlot.item_id}x${gotSlot.count}` : "missing"} vs stock=${cs.item_id}x${cs.count} (${cs.item})`);
-  }
-  const stockHotbar: [number, number, string][] = truth.scenes.inventory_open.player.hotbar;
-  const gotHotbar: number[][] = probe?.containers?.hotbar_slots ?? [];
-  for (let i = 0; i < 5; i++) {
-    const [expId, expCnt, expName] = stockHotbar[i];
-    if (expId === 0) continue;
-    add("inventory_containers", `hotbar_slot_${i}.item_id`,
-      wireHonest && gotHotbar[i]?.[0] === expId,
-      `blood=${gotHotbar[i]?.[0]} vs stock=${expId} (${expName})`);
-    add("inventory_containers", `hotbar_slot_${i}.count`,
-      wireHonest && gotHotbar[i]?.[1] === expCnt,
-      `blood=${gotHotbar[i]?.[1]} vs stock=${expCnt} (${expName})`);
-  }
-
-  // =========================================================================
-  // 9. WORKSTATION & VILLAGER TRADING SCREENS (workstations_trading)
-  // =========================================================================
-  for (const [wsName, sw] of Object.entries<any>(truth.workstations ?? {})) {
-    const gw = probe?.workstations?.[wsName];
-    add("workstations_trading", `${wsName}.title`, gw?.title === sw.title,
-      `blood=${JSON.stringify(gw?.title)} vs stock=${JSON.stringify(sw.title)}`);
-    add("workstations_trading", `${wsName}.panel_size`,
-      Boolean(sw.container_layout && gw && gw.image_width === sw.container_layout.image_width && gw.image_height === sw.container_layout.image_height && gw.left_pos === sw.container_layout.left_pos && gw.top_pos === sw.container_layout.top_pos),
-      `blood=${gw ? `${gw.image_width}x${gw.image_height}@${gw.left_pos},${gw.top_pos}` : "missing"} vs stock=${sw.container_layout?.image_width}x${sw.container_layout?.image_height}@${sw.container_layout?.left_pos},${sw.container_layout?.top_pos}`);
-    add("workstations_trading", `${wsName}.slot_count`, gw?.menu_slot_count === sw.menu_slot_count,
-      `blood=${gw?.menu_slot_count} vs stock=${sw.menu_slot_count}`);
-    if (wsName === "furnace_screen" && sw.furnace) {
-      add("workstations_trading", "furnace_screen.is_lit", gw?.furnace?.is_lit === sw.furnace.is_lit,
-        `blood=${gw?.furnace?.is_lit} vs stock=${sw.furnace.is_lit}`);
-      add("workstations_trading", "furnace_screen.burn_progress",
-        approxEq(gw?.furnace?.burn_progress, sw.furnace.burn_progress, LENIENCIES.furnace_progress.tol),
-        `blood=${gw?.furnace?.burn_progress} vs stock=${sw.furnace.burn_progress}`);
-    }
-    if (wsName === "villager_trading" && Array.isArray(sw.merchant_offers)) {
-      for (let oi = 0; oi < sw.merchant_offers.length; oi++) {
-        const eo = sw.merchant_offers[oi];
-        const go = gw?.merchant_offers?.[oi];
-        add("workstations_trading", `villager_trading.offer_${oi}`,
-          Boolean(go && go.cost_item_id === eo.cost_item_id && go.cost_count === eo.cost_count && go.result_item_id === eo.result_item_id && go.result_count === eo.result_count),
-          `blood=${go ? `${go.cost_item_id}x${go.cost_count}->${go.result_item_id}x${go.result_count}` : "missing"} vs stock=${eo.cost_item_id}x${eo.cost_count}->${eo.result_item_id}x${eo.result_count}`);
+  const owFrames = worldResults.get("overworld_day")?.spy.frames ?? [];
+  const benchMs = owFrames.slice(1).map((f) => f.gpu_ms).filter((v) => v > 0).sort((a, b) => a - b);
+  const bloodFpsTelemetry = benchMs.length >= 5
+    ? {
+        frames: benchMs.length,
+        median_ms: Math.round(benchMs[Math.floor(benchMs.length / 2)] * 1000) / 1000,
+        p95_ms: Math.round(benchMs[Math.min(benchMs.length - 1, Math.floor(benchMs.length * 0.95))] * 1000) / 1000,
+        median_fps: Math.round((1000 / benchMs[Math.floor(benchMs.length / 2)]) * 100) / 100,
+        width: 1280,
+        height: 720,
       }
-    }
-  }
-
-  // =========================================================================
-  // 10. BLOCK ENTITIES (CHEST, SIGN, BANNER, BED, SKULL) (block_entities_particles)
-  // =========================================================================
-  const gotBes: any[] = probe?.block_entities ?? [];
-  for (const sbe of truth.block_entities_scene?.entities ?? []) {
-    const shortType = String(sbe.type).replace(/^minecraft:/, "");
-    const gbe = gotBes.find(
-      (x: any) =>
-        Array.isArray(x.pos) &&
-        x.pos[0] === sbe.pos[0] &&
-        x.pos[1] === sbe.pos[1] &&
-        x.pos[2] === sbe.pos[2] &&
-        x.type === sbe.type,
-    );
-    add("block_entities_particles", `block_entity.${shortType}`, Boolean(gbe),
-      `blood=${JSON.stringify(gbe ?? null)} vs stock=${sbe.type}@${JSON.stringify(sbe.pos)}`);
-    if (shortType === "sign" && sbe.sign_line0) {
-      add("block_entities_particles", "sign.front_line0", gbe?.sign_line0 === sbe.sign_line0,
-        `blood=${JSON.stringify(gbe?.sign_line0)} vs stock=${JSON.stringify(sbe.sign_line0)}`);
-    }
-  }
-
-  // =========================================================================
-  // 11. COMBAT, ENTITIES & LIVE TICK-BY-TICK PHYSICS (combat_entities_physics)
-  // =========================================================================
-  const pc = probe?.combat;
-  for (const [ename, eh] of Object.entries<any>(truth.entity_hitboxes)) {
-    if (ename === "item") continue;
-    const gotDim = pc?.hitboxes?.[ename];
-    add("combat_entities_physics", `hitbox.${ename}`,
-      approxVec(gotDim, [eh.half_width, eh.bb_height], LENIENCIES.hitbox_dim.tol),
-      `blood=${JSON.stringify(gotDim)} vs stock=[${eh.half_width},${eh.bb_height}]`);
-    add("combat_entities_physics", `eye_height.${ename}`,
-      approxEq(pc?.eye_heights?.[ename], eh.eye_height, LENIENCIES.hitbox_dim.tol),
-      `blood=${pc?.eye_heights?.[ename]} vs stock=${eh.eye_height}`);
-  }
-  const sp = truth.physics;
-  if (sp.walk_10) {
-    add("combat_entities_physics", "physics.walk_10_dz",
-      approxEq(pc?.physics?.walk_dz, sp.walk_10.dz, LENIENCIES.physics_pos.tol),
-      `blood=${pc?.physics?.walk_dz} vs stock=${sp.walk_10.dz}`);
-    add("combat_entities_physics", "physics.walk_10_mid_tick_5_z",
-      approxEq(pc?.physics?.walk_mid5_z, sp.walk_10.mid_tick_5_pos[2], LENIENCIES.physics_pos.tol),
-      `blood=${pc?.physics?.walk_mid5_z} vs stock=${sp.walk_10.mid_tick_5_pos[2]}`);
-    add("combat_entities_physics", "physics.walk_10_end_vel_z",
-      approxEq(pc?.physics?.walk_end_vz, sp.walk_10.end_vel[2], LENIENCIES.physics_vel.tol),
-      `blood=${pc?.physics?.walk_end_vz} vs stock=${sp.walk_10.end_vel[2]}`);
-  }
-  if (sp.sprint_10) {
-    add("combat_entities_physics", "physics.sprint_10_dz",
-      approxEq(pc?.physics?.sprint_dz, sp.sprint_10.dz, LENIENCIES.physics_pos.tol),
-      `blood=${pc?.physics?.sprint_dz} vs stock=${sp.sprint_10.dz}`);
-    add("combat_entities_physics", "physics.sprint_10_end_vel_z",
-      approxEq(pc?.physics?.sprint_end_vz, sp.sprint_10.end_vel[2], LENIENCIES.physics_vel.tol),
-      `blood=${pc?.physics?.sprint_end_vz} vs stock=${sp.sprint_10.end_vel[2]}`);
-  }
-  if (sp.fall_10blk) {
-    add("combat_entities_physics", "physics.fall_10blk_damage",
-      approxEq(pc?.physics?.fall_dmg_10, sp.fall_10blk.fall_damage_taken, LENIENCIES.health_dmg.tol),
-      `blood=${pc?.physics?.fall_dmg_10} vs stock=${sp.fall_10blk.fall_damage_taken}`);
-  }
-  if (sp.swim_10) {
-    add("combat_entities_physics", "physics.swim_10_dy",
-      Boolean(pc?.physics?.swim_detected && approxEq(pc?.physics?.swim_up_dy, sp.swim_10.dy, LENIENCIES.physics_pos.tol)),
-      `blood=${pc?.physics?.swim_up_dy} vs stock=${sp.swim_10.dy}`);
-    add("combat_entities_physics", "physics.swim_10_dz",
-      approxEq(pc?.physics?.swim_dz, sp.swim_10.dz, LENIENCIES.physics_pos.tol),
-      `blood=${pc?.physics?.swim_dz} vs stock=${sp.swim_10.dz}`);
-    add("combat_entities_physics", "physics.swim_10_air_supply",
-      approxEq(pc?.physics?.swim_min_air, sp.swim_10.min_air, LENIENCIES.air_supply.tol),
-      `blood=${pc?.physics?.swim_min_air} vs stock=${sp.swim_10.min_air}`);
-  }
-  const cm = truth.combat_mechanics;
-  if (cm.armor_damage_10) {
-    add("combat_entities_physics", "combat.diamond_armor_damage_10",
-      approxEq(pc?.armor_dmg_10_20_8, cm.armor_damage_10.damage_taken, LENIENCIES.health_dmg.tol),
-      `blood=${pc?.armor_dmg_10_20_8} vs stock=${cm.armor_damage_10.damage_taken}`);
-  }
-  const xpLevels = [0, 5, 15, 16, 30, 31];
-  for (let i = 0; i < xpLevels.length; i++) {
-    const expXp = cm.xp_needed_by_level[String(xpLevels[i])];
-    if (expXp === undefined) continue;
-    add("combat_entities_physics", `xp_needed.level_${xpLevels[i]}`,
-      pc?.xp_curve?.[i] === expXp,
-      `blood=${pc?.xp_curve?.[i]} vs stock=${expXp}`);
-  }
-
-  // =========================================================================
-  // 12. POSES, DROPPED ITEMS, BOW DRAW & EATING (poses_items_use)
-  // =========================================================================
-  const piu = truth.poses_and_item_use;
-  const gpiu = probe?.poses_and_item_use;
-  if (piu?.crouch) {
-    add("poses_items_use", "crouch.pose", gpiu?.crouch?.pose === piu.crouch.pose,
-      `blood=${JSON.stringify(gpiu?.crouch?.pose)} vs stock=${JSON.stringify(piu.crouch.pose)}`);
-    add("poses_items_use", "crouch.eye_height", approxEq(gpiu?.crouch?.eye_height, piu.crouch.eye_height, LENIENCIES.hitbox_dim.tol),
-      `blood=${gpiu?.crouch?.eye_height} vs stock=${piu.crouch.eye_height}`);
-    add("poses_items_use", "crouch.bb_height", approxEq(gpiu?.crouch?.bb_height, piu.crouch.bb_height, LENIENCIES.hitbox_dim.tol),
-      `blood=${gpiu?.crouch?.bb_height} vs stock=${piu.crouch.bb_height}`);
-  }
-  if (piu?.dropped_item) {
-    add("poses_items_use", "dropped_item.hitbox",
-      approxVec(gpiu?.dropped_item?.hitbox, [piu.dropped_item.half_width, piu.dropped_item.bb_height], LENIENCIES.hitbox_dim.tol),
-      `blood=${JSON.stringify(gpiu?.dropped_item?.hitbox)} vs stock=[${piu.dropped_item.half_width},${piu.dropped_item.bb_height}]`);
-    add("poses_items_use", "dropped_item.eye_height",
-      approxEq(gpiu?.dropped_item?.eye_height, piu.dropped_item.eye_height, LENIENCIES.hitbox_dim.tol),
-      `blood=${gpiu?.dropped_item?.eye_height} vs stock=${piu.dropped_item.eye_height}`);
-  }
-  if (piu?.bow_draw_10) {
-    add("poses_items_use", "bow_draw_10.is_using", gpiu?.bow_draw_10?.is_using_item === piu.bow_draw_10.is_using_item,
-      `blood=${gpiu?.bow_draw_10?.is_using_item} vs stock=${piu.bow_draw_10.is_using_item}`);
-    add("poses_items_use", "bow_draw_10.ticks_using",
-      approxEq(gpiu?.bow_draw_10?.ticks_using_item, piu.bow_draw_10.ticks_using_item, LENIENCIES.item_use_ticks.tol),
-      `blood=${gpiu?.bow_draw_10?.ticks_using_item} vs stock=${piu.bow_draw_10.ticks_using_item}`);
-    add("poses_items_use", "bow_draw_10.remaining_ticks",
-      approxEq(gpiu?.bow_draw_10?.use_item_remaining, piu.bow_draw_10.use_item_remaining, LENIENCIES.item_use_ticks.tol),
-      `blood=${gpiu?.bow_draw_10?.use_item_remaining} vs stock=${piu.bow_draw_10.use_item_remaining}`);
-  }
-  if (piu?.bow_draw_20) {
-    add("poses_items_use", "bow_draw_20.ticks_using",
-      approxEq(gpiu?.bow_draw_20?.ticks_using_item, piu.bow_draw_20.ticks_using_item, LENIENCIES.item_use_ticks.tol),
-      `blood=${gpiu?.bow_draw_20?.ticks_using_item} vs stock=${piu.bow_draw_20.ticks_using_item}`);
-    add("poses_items_use", "bow_draw_20.remaining_ticks",
-      approxEq(gpiu?.bow_draw_20?.use_item_remaining, piu.bow_draw_20.use_item_remaining, LENIENCIES.item_use_ticks.tol),
-      `blood=${gpiu?.bow_draw_20?.use_item_remaining} vs stock=${piu.bow_draw_20.use_item_remaining}`);
-  }
-  if (piu?.eat_mid) {
-    add("poses_items_use", "eat_mid.is_using", gpiu?.eat_mid?.is_using_item === piu.eat_mid.is_using_item,
-      `blood=${gpiu?.eat_mid?.is_using_item} vs stock=${piu.eat_mid.is_using_item}`);
-    add("poses_items_use", "eat_mid.ticks_using",
-      approxEq(gpiu?.eat_mid?.ticks_using_item, piu.eat_mid.ticks_using_item, LENIENCIES.item_use_ticks.tol),
-      `blood=${gpiu?.eat_mid?.ticks_using_item} vs stock=${piu.eat_mid.ticks_using_item}`);
-    add("poses_items_use", "eat_mid.remaining_ticks",
-      approxEq(gpiu?.eat_mid?.use_item_remaining, piu.eat_mid.use_item_remaining, LENIENCIES.item_use_ticks.tol),
-      `blood=${gpiu?.eat_mid?.use_item_remaining} vs stock=${piu.eat_mid.use_item_remaining}`);
-  }
-  if (piu?.eat_food_gained !== null && piu?.eat_food_gained !== undefined) {
-    add("poses_items_use", "eat_cooked_beef.food_gained", gpiu?.eat_food_gained === piu.eat_food_gained,
-      `blood=${gpiu?.eat_food_gained} vs stock=${piu.eat_food_gained}`);
-  }
-  if (piu?.eat_saturation_gained !== null && piu?.eat_saturation_gained !== undefined) {
-    add("poses_items_use", "eat_cooked_beef.saturation_gained",
-      approxEq(gpiu?.eat_saturation_gained, piu.eat_saturation_gained, LENIENCIES.health_dmg.tol),
-      `blood=${gpiu?.eat_saturation_gained} vs stock=${piu.eat_saturation_gained}`);
-  }
-
-  // =========================================================================
-  // 13. BUILDING & SURVIVAL BLOCK BREAKING (building_breaking)
-  // =========================================================================
-  const brk = truth.breaking;
-  add("building_breaking", "wire.block_updates_exact",
-    wireHonest && pw?.block_updates === truth.wire.session.counts.block_update && truth.wire.session.counts.block_update > 0,
-    `blood=${pw?.block_updates} vs stock_tapped=${truth.wire.session.counts.block_update}`);
-  add("building_breaking", "wire.section_blocks_updates_nonzero",
-    wireHonest && Boolean(pw && pw.section_block_updates > 0),
-    `blood=${pw?.section_block_updates} vs stock_tapped_pkts=${truth.wire.session.counts.section_blocks_update}`);
-  for (const idx of [1, 4, 7]) {
-    if (brk.progress_samples[idx] === undefined) continue;
-    add("building_breaking", `dirt_hand_break.tick_${idx}_progress`,
-      approxEq(probe?.building?.break_progress_ticks?.[idx], brk.progress_samples[idx], LENIENCIES.destroy_progress.tol),
-      `blood=${probe?.building?.break_progress_ticks?.[idx]} vs stock=${brk.progress_samples[idx]}`);
-  }
-  add("building_breaking", "dirt_hand_break.max_progress",
-    approxEq(probe?.building?.break_max_progress, brk.max_destroy_progress, LENIENCIES.destroy_progress.tol),
-    `blood=${probe?.building?.break_max_progress} vs stock=${brk.max_destroy_progress}`);
-
-  // =========================================================================
-  // 14. DIMENSIONS: OVERWORLD, NETHER & END (dimensions_nether_end)
-  // =========================================================================
-  const dimScenes: [string, string][] = [
-    ["overworld", "overworld_day"],
-    ["the_nether", "nether_dimension"],
-    ["the_end", "end_dimension"],
-  ];
-  for (const [dkey, scName] of dimScenes) {
-    const sl = truth.scenes[scName].level;
-    const pd = probe?.dimensions?.[dkey];
-    add("dimensions_nether_end", `${dkey}.min_section_y`, pd?.min_section_y === (sl.min_y >> 4),
-      `blood=${pd?.min_section_y} vs stock=${sl.min_y >> 4}`);
-    add("dimensions_nether_end", `${dkey}.has_skylight`, pd?.has_skylight === sl.has_skylight,
-      `blood=${pd?.has_skylight} vs stock=${sl.has_skylight}`);
-    add("dimensions_nether_end", `${dkey}.has_clouds`, pd?.has_clouds === sl.has_clouds,
-      `blood=${pd?.has_clouds} vs stock=${sl.has_clouds}`);
-    add("dimensions_nether_end", `${dkey}.height`, pd?.height === sl.height,
-      `blood=${pd?.height} vs stock=${sl.height}`);
-    add("dimensions_nether_end", `${dkey}.has_ceiling`, pd?.has_ceiling === sl.has_ceiling,
-      `blood=${pd?.has_ceiling} vs stock=${sl.has_ceiling}`);
-    if (dkey !== "overworld") {
-      add("dimensions_nether_end", `${dkey}.fog_rgb`,
-        approxVec(pd?.fog_rgb, truth.scenes[scName].fog_rgb, LENIENCIES.sky_rgb.tol),
-        `blood=${JSON.stringify(pd?.fog_rgb)} vs stock=${JSON.stringify(truth.scenes[scName].fog_rgb)}`);
-    }
-  }
-  const endBoss = truth.scenes.end_dimension.boss_bars?.[0];
-  if (endBoss) {
-    add("dimensions_nether_end", "end.ender_dragon_boss_bar_name",
-      probe?.boss_bar?.name === endBoss.name,
-      `blood=${JSON.stringify(probe?.boss_bar?.name)} vs stock=${JSON.stringify(endBoss.name)}`);
-    add("dimensions_nether_end", "end.ender_dragon_boss_bar_color",
-      probe?.boss_bar?.color === endBoss.color,
-      `blood=${JSON.stringify(probe?.boss_bar?.color)} vs stock=${JSON.stringify(endBoss.color)}`);
-  }
-  const neW = probeNe?.wire_replay;
-  add("dimensions_nether_end", "wire.nether_end_respawns_exact",
-    wireHonest && neW?.respawns === truth.wire.nether_end.counts.respawn && truth.wire.nether_end.counts.respawn >= 2,
-    `blood=${neW?.respawns} vs stock_tapped=${truth.wire.nether_end.counts.respawn}`);
-  add("dimensions_nether_end", "wire.nether_end_chunks_exact",
-    wireHonest && neW?.chunks_decoded === truth.wire.nether_end.counts.chunks && truth.wire.nether_end.counts.chunks > 0,
-    `blood=${neW?.chunks_decoded} vs stock_tapped=${truth.wire.nether_end.counts.chunks}`);
-  add("dimensions_nether_end", "wire.nether_end_final_dim_end",
-    wireHonest && neW?.last_dim_id === 2,
-    `blood=${neW?.last_dim_id} vs stock=2 (minecraft:the_end)`);
-
-  // =========================================================================
-  // 15. CAMERA POSES FROM LIVE RUNNING Camera (camera_poses)
-  // =========================================================================
-  for (const [pname, sp] of Object.entries<any>(truth.camera_poses)) {
-    const pp = probe?.camera_poses?.[pname];
-    const gotFovDeg = typeof pp?.fov_y_rad === "number" ? (pp.fov_y_rad * 180) / Math.PI : null;
-    add("camera_poses", `${pname}.look`,
-      Boolean(pp && approxEq(gotFovDeg, sp.fov_deg, LENIENCIES.fov_deg.tol) && approxVec(pp.forward, sp.look, LENIENCIES.camera_vec.tol)),
-      `blood=${JSON.stringify(pp?.forward)} fov=${gotFovDeg?.toFixed(2)} vs stock=${JSON.stringify(sp.look)} fov=${sp.fov_deg}`);
-    add("camera_poses", `${pname}.right`,
-      approxVec(pp?.right, sp.right, LENIENCIES.camera_vec.tol),
-      `blood=${JSON.stringify(pp?.right)} vs stock=${JSON.stringify(sp.right)}`);
-    add("camera_poses", `${pname}.up`,
-      approxVec(pp?.up, sp.up, LENIENCIES.camera_vec.tol),
-      `blood=${JSON.stringify(pp?.up)} vs stock=${JSON.stringify(sp.up)}`);
-  }
+    : null;
 
   const matched = features.filter((f) => f.pass).length;
   const total = features.length;
@@ -1262,10 +1403,24 @@ function scoreAgainstTruth(
     families[f.family].total++;
     if (f.pass) families[f.family].matched++;
   }
-  return { matched, total, cannedRejected, cannedReason, gpuSubmittedFrames: spy.frames.length, families, features };
+
+  return {
+    matched,
+    total,
+    cannedRejected,
+    cannedReason,
+    gpuSubmittedFrames: totalGpuSubmits,
+    telemetry: {
+      note: "Fair same-scene overworld_day GPU FPS telemetry (1280x720, RD=4, VSync=OFF) — reported separately from pass/fail per PLAN.md #9",
+      stock_overworld_day: truth.stock_fps_telemetry ?? null,
+      blood_overworld_day: bloodFpsTelemetry,
+    },
+    families,
+    features,
+  };
 }
 
-function main() {
+async function main() {
   const args = process.argv.slice(2);
   const flag = (n: string) => (args.includes(n) ? args[args.indexOf(n) + 1] : undefined);
   const jsonMode = args.includes("--json");
@@ -1278,28 +1433,28 @@ function main() {
   const truth = JSON.parse(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_truth.json"), "utf8"));
   const jarPath = findClientJar();
 
-  let curRes: ReturnType<typeof scoreAgainstTruth>;
+  let curRes: Awaited<ReturnType<typeof scoreAgainstTruth>>;
   let heldoutRes: { matched: number; total: number } | null = null;
 
-  const evalExe = (exe: string) => {
-    const pub = scoreAgainstTruth(exe, truth, REC_DIR, jarPath);
+  const evalExe = async (exe: string) => {
+    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath);
     let ho: { matched: number; total: number } | null = null;
     if (heldoutPath && fs.existsSync(heldoutPath)) {
       const hoTruth = JSON.parse(fs.readFileSync(heldoutPath, "utf8"));
-      const hr = scoreAgainstTruth(exe, hoTruth, path.dirname(heldoutPath), jarPath);
+      const hr = await scoreAgainstTruth(exe, hoTruth, path.dirname(heldoutPath), jarPath);
       ho = { matched: hr.matched, total: hr.total };
     }
     return { pub, ho };
   };
 
   if (explicitExe) {
-    const r = evalExe(explicitExe);
+    const r = await evalExe(explicitExe);
     curRes = r.pub;
     heldoutRes = r.ho;
   } else {
     const built = buildClientBinary(CLIENT_PKG_DIR, "cur");
     try {
-      const r = evalExe(built.exe);
+      const r = await evalExe(built.exe);
       curRes = r.pub;
       heldoutRes = r.ho;
     } finally {
@@ -1318,6 +1473,7 @@ function main() {
         gpu_submitted_frames: curRes.gpuSubmittedFrames,
         heldout: heldoutRes ?? "unavailable",
         elapsed_ms: elapsedMs,
+        telemetry: curRes.telemetry,
         leniencies: LENIENCIES,
         families: curRes.families,
         features: curRes.features,
@@ -1329,7 +1485,7 @@ function main() {
   let lost: FeatureResult[] = [];
   let baseSummary = "";
   if (baseRef && !explicitExe) {
-    const hasBase = spawnSync("git", ["cat-file", "-e", `${baseRef}:blood-client/client/truth_probe.blood`], { cwd: ROOT, windowsHide: true }).status === 0;
+    const hasBase = spawnSync("git", ["cat-file", "-e", `${baseRef}:blood-client/client/main.blood`], { cwd: ROOT, windowsHide: true }).status === 0;
     if (hasBase) {
       const baseWt = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-base-"));
       const addWt = spawnSync("git", ["worktree", "add", "--detach", "-q", baseWt, baseRef], { cwd: ROOT, encoding: "utf8", windowsHide: true });
@@ -1337,7 +1493,7 @@ function main() {
         try {
           const baseBuilt = buildClientBinary(path.join(baseWt, "blood-client"), "base");
           try {
-            const baseRes = scoreAgainstTruth(baseBuilt.exe, truth, REC_DIR, jarPath);
+            const baseRes = await scoreAgainstTruth(baseBuilt.exe, truth, REC_DIR, jarPath);
             const curMap = new Map(curRes.features.map((f) => [f.id, f]));
             for (const bf of baseRes.features) {
               if (bf.pass && !curMap.get(bf.id)?.pass) lost.push(curMap.get(bf.id) ?? bf);
@@ -1357,8 +1513,13 @@ function main() {
   const said = `Hyper MC client: ${curRes.matched} of ${curRes.total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s, gpu_submits=${curRes.gpuSubmittedFrames})${baseSummary}${hoStr}`;
   console.log(lost.length ? `${said} (REFUSED: ${lost.length} feature(s) regressed)` : said);
   if (curRes.cannedRejected) console.log(`  [REJECTED] ${curRes.cannedReason}`);
+  const sfps = curRes.telemetry.stock_overworld_day;
+  const bfps = curRes.telemetry.blood_overworld_day;
+  console.log(
+    `  [FPS telemetry, not scored] blood=${bfps ? `${bfps.median_fps} FPS (med ${bfps.median_ms}ms, p95 ${bfps.p95_ms}ms)` : "n/a"} vs stock=${sfps ? `${sfps.median_fps} FPS (med ${sfps.median_ms}ms, p95 ${sfps.p95_ms}ms)` : "n/a"}`,
+  );
   for (const [fam, st] of Object.entries(curRes.families)) {
-    console.log(`  ${fam.padEnd(26)} ${st.matched}/${st.total}`);
+    console.log(`  ${fam.padEnd(28)} ${st.matched}/${st.total}`);
   }
   if (lost.length) {
     for (const f of lost.slice(0, 15)) console.log(`  [LOST] ${f.id} — ${f.detail}`);
@@ -1371,4 +1532,7 @@ function main() {
   }
 }
 
-main();
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

@@ -132,7 +132,9 @@ function writeVarInt(v: number): Buffer {
  */
 class WireTapProxy {
   private server: net.Server;
+  public configFrames: Buffer[] = [];
   public playFrames: { scene: string; packetId: number; rawFrame: Buffer }[] = [];
+  public sceneFrameMarks: Record<string, number> = {};
   public currentScene = "join";
   public c2sCount = 0;
   public s2cCount = 0;
@@ -199,6 +201,9 @@ class WireTapProxy {
           if (phase === "login" && id === 0x03) {
             const th = readVarInt(payload, 0);
             if (th) threshold = th.val;
+          } else if (phase === "config" && id === 0x07) {
+            const uncompressedFrame = Buffer.concat([writeVarInt(data.length), data]);
+            this.configFrames.push(uncompressedFrame);
           } else if (phase === "play") {
             const uncompressedFrame = Buffer.concat([writeVarInt(data.length), data]);
             this.playFrames.push({ scene: this.currentScene, packetId: id, rawFrame: uncompressedFrame });
@@ -220,6 +225,18 @@ class WireTapProxy {
     serverSock.on("close", () => clientSock.destroy());
     clientSock.on("error", () => serverSock.destroy());
     serverSock.on("error", () => clientSock.destroy());
+  }
+
+  writeConfigWireFile(outPath: string): { frames: number; bytes: number } {
+    const chunks: Buffer[] = [];
+    for (const f of this.configFrames) {
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32LE(f.length, 0);
+      chunks.push(hdr, f);
+    }
+    const all = Buffer.concat(chunks);
+    fs.writeFileSync(outPath, all);
+    return { frames: this.configFrames.length, bytes: all.length };
   }
 
   writeWireFile(outPath: string, filterFn?: (f: { scene: string; packetId: number }) => boolean): { frames: number; bytes: number } {
@@ -274,6 +291,7 @@ import com.sun.jna.Function;
 import com.sun.jna.NativeLibrary;
 import com.sun.jna.Pointer;
 import com.sun.jna.ptr.PointerByReference;
+import java.awt.image.BufferedImage;
 import java.io.*;
 import java.lang.classfile.*;
 import java.lang.constant.ClassDesc;
@@ -282,11 +300,15 @@ import java.lang.constant.MethodTypeDesc;
 import java.lang.instrument.*;
 import java.lang.reflect.*;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.ProtectionDomain;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.zip.GZIPOutputStream;
+import javax.imageio.ImageIO;
 
 public class TruthAgent {
     private static volatile boolean rdocTried = false;
@@ -305,6 +327,18 @@ public class TruthAgent {
     private static volatile String pendingCaptureStatePath = null;
     private static volatile CompletableFuture<String> pendingCaptureFuture = null;
     private static volatile boolean inRdocCapture = false;
+    private static volatile boolean depthCapturedThisFrame = false;
+
+    // Live FPS benchmark state (same-scene uncapped GPU timing, outside RenderDoc capture)
+    private static volatile int fpsBenchLeft = 0;
+    private static volatile long fpsLastNs = 0L;
+    private static final List<Long> fpsSamplesNs = new ArrayList<>();
+    private static volatile Path fpsBenchOut = null;
+    private static volatile CompletableFuture<String> fpsBenchFuture = null;
+
+    // Live played SoundEngine events (read-only hook on SoundEngine.play)
+    private static volatile String currentSceneTag = "boot";
+    private static final List<String> recordedSounds = Collections.synchronizedList(new ArrayList<>());
 
     // Pending main-thread tasks
     private static final ConcurrentLinkedQueue<Runnable> tickTasks = new ConcurrentLinkedQueue<>();
@@ -337,6 +371,8 @@ public class TruthAgent {
                 try {
                     if ("org/lwjgl/glfw/GLFW".equals(className)) return transformGlfw(bytes);
                     if ("fgo".equals(className)) return transformMinecraft(bytes);
+                    if ("gex".equals(className)) return transformLevelRenderer(bytes);
+                    if ("gvc".equals(className)) return transformSoundEngine(bytes);
                 } catch (Throwable t) {
                     t.printStackTrace();
                 }
@@ -412,6 +448,136 @@ public class TruthAgent {
         });
     }
 
+    private static byte[] transformLevelRenderer(byte[] bytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel cm = cf.parse(bytes);
+        ClassDesc self = ClassDesc.of("mctruth.TruthAgent");
+        MethodTypeDesc voidMtd = MethodTypeDesc.of(ConstantDescs.CD_void);
+        return cf.transformClass(cm, (clb, cle) -> {
+            if (cle instanceof MethodModel mm && "a".equals(mm.methodName().stringValue())
+                && mm.methodTypeSymbol().parameterCount() == 7
+                && mm.methodTypeSymbol().returnType().equals(ConstantDescs.CD_void)) {
+                clb.transformMethod(mm, MethodTransform.transformingCode((cb, ce) -> {
+                    if (ce instanceof java.lang.classfile.instruction.ReturnInstruction) {
+                        cb.invokestatic(self, "onWorldDepthReady", voidMtd);
+                    }
+                    cb.with(ce);
+                }));
+                return;
+            }
+            clb.with(cle);
+        });
+    }
+
+    private static byte[] transformSoundEngine(byte[] bytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel cm = cf.parse(bytes);
+        ClassDesc self = ClassDesc.of("mctruth.TruthAgent");
+        MethodTypeDesc mtd = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
+        return cf.transformClass(cm, (clb, cle) -> {
+            if (cle instanceof MethodModel mm && "c".equals(mm.methodName().stringValue())
+                && "(Lgua;)V".equals(mm.methodType().stringValue())) {
+                clb.transformMethod(mm, MethodTransform.transformingCode(new CodeTransform() {
+                    boolean injected = false;
+                    @Override public void accept(CodeBuilder cb, CodeElement ce) {
+                        if (!injected) {
+                            injected = true;
+                            cb.aload(1);
+                            cb.invokestatic(self, "onSoundPlay", mtd);
+                        }
+                        cb.with(ce);
+                    }
+                }));
+                return;
+            }
+            clb.with(cle);
+        });
+    }
+
+    public static void onSoundPlay(Object soundInst) {
+        if (soundInst == null) return;
+        try {
+            Object loc = invokeMethod(soundInst, "a", new Class<?>[0]);
+            Object src = invokeMethod(soundInst, "c", new Class<?>[0]);
+            recordedSounds.add(String.format(Locale.ROOT,
+                "{\"kind\":\"sound\",\"scene\":%s,\"tick\":%d,\"sound\":%s,\"source\":%s}",
+                jstr(currentSceneTag), tickCounter, jstr(String.valueOf(loc)), jstr(String.valueOf(src))));
+        } catch (Throwable ignored) {}
+    }
+
+    private static void readMainFboDepth(Object mc, String outGzPath) {
+        try {
+            Object rt = getField(mc, "an"); // mainRenderTarget
+            if (rt == null) return;
+            int w = ((Number) getField(rt, "c")).intValue();
+            int h = ((Number) getField(rt, "d")).intValue();
+            int fbo = ((Number) getField(rt, "h")).intValue();
+            if (w <= 0 || h <= 0) return;
+            ClassLoader cl = mc.getClass().getClassLoader();
+            Class<?> gl11 = cl.loadClass("org.lwjgl.opengl.GL11");
+            Class<?> gl30 = cl.loadClass("org.lwjgl.opengl.GL30");
+            int prevRead = ((Number) gl11.getMethod("glGetInteger", int.class).invoke(null, 0x8CAA)).intValue();
+            gl30.getMethod("glBindFramebuffer", int.class, int.class).invoke(null, 0x8CA8, fbo);
+            ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.LITTLE_ENDIAN);
+            gl11.getMethod("glReadPixels", int.class, int.class, int.class, int.class, int.class, int.class, ByteBuffer.class)
+                .invoke(null, 0, 0, w, h, 0x1902, 0x1406, buf); // GL_DEPTH_COMPONENT, GL_FLOAT
+            gl30.getMethod("glBindFramebuffer", int.class, int.class).invoke(null, 0x8CA8, prevRead);
+            byte[] row = new byte[w * 4];
+            try (GZIPOutputStream gz = new GZIPOutputStream(Files.newOutputStream(Path.of(outGzPath)))) {
+                for (int y = h - 1; y >= 0; y--) {
+                    buf.position(y * w * 4);
+                    buf.get(row);
+                    gz.write(row);
+                }
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    private static void readMainFboColorPng(Object mc, String outPngPath) {
+        try {
+            Object rt = getField(mc, "an"); // mainRenderTarget
+            if (rt == null) return;
+            int w = ((Number) getField(rt, "c")).intValue();
+            int h = ((Number) getField(rt, "d")).intValue();
+            int fbo = ((Number) getField(rt, "h")).intValue();
+            if (w <= 0 || h <= 0) return;
+            ClassLoader cl = mc.getClass().getClassLoader();
+            Class<?> gl11 = cl.loadClass("org.lwjgl.opengl.GL11");
+            Class<?> gl30 = cl.loadClass("org.lwjgl.opengl.GL30");
+            int prevRead = ((Number) gl11.getMethod("glGetInteger", int.class).invoke(null, 0x8CAA)).intValue();
+            gl30.getMethod("glBindFramebuffer", int.class, int.class).invoke(null, 0x8CA8, fbo);
+            ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4);
+            gl11.getMethod("glReadPixels", int.class, int.class, int.class, int.class, int.class, int.class, ByteBuffer.class)
+                .invoke(null, 0, 0, w, h, 0x1908, 0x1401, buf); // GL_RGBA, GL_UNSIGNED_BYTE
+            gl30.getMethod("glBindFramebuffer", int.class, int.class).invoke(null, 0x8CA8, prevRead);
+            BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            int[] rowRgb = new int[w];
+            for (int y = 0; y < h; y++) {
+                int srcRow = (h - 1 - y) * w * 4;
+                for (int x = 0; x < w; x++) {
+                    int off = srcRow + x * 4;
+                    int r = buf.get(off) & 0xff;
+                    int g = buf.get(off + 1) & 0xff;
+                    int b = buf.get(off + 2) & 0xff;
+                    rowRgb[x] = (0xff << 24) | (r << 16) | (g << 8) | b;
+                }
+                img.setRGB(0, y, w, 1, rowRgb, 0, w);
+            }
+            ImageIO.write(img, "png", Path.of(outPngPath).toFile());
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    public static void onWorldDepthReady() {
+        if (inRdocCapture && !depthCapturedThisFrame && mcInstance != null && pendingCapturePrefix != null) {
+            depthCapturedThisFrame = true;
+            readMainFboDepth(mcInstance, pendingCapturePrefix + "_depth.f32.gz");
+        }
+    }
+
     public static void beforeCreateWindow() {
         try {
             Class<?> glfw = Class.forName("org.lwjgl.glfw.GLFW");
@@ -435,6 +601,8 @@ public class TruthAgent {
             System.out.println("[TruthAgent] RENDERDOC_GetAPI(10600) ok=" + ok);
             if (ok == 1 && out.getValue() != null) {
                 Pointer api = out.getValue();
+                Function fnMaskOverlay = Function.getFunction(api.getPointer(8L * 8L));
+                fnMaskOverlay.invokeVoid(new Object[]{ 0, 0 }); // disable RenderDoc top-left HUD overlay
                 fnSetPath = Function.getFunction(api.getPointer(11L * 8L));
                 fnGetNum = Function.getFunction(api.getPointer(13L * 8L));
                 fnStart = Function.getFunction(api.getPointer(19L * 8L));
@@ -472,6 +640,7 @@ public class TruthAgent {
                 if (fnSetPath != null && pendingCapturePrefix != null) {
                     fnSetPath.invokeVoid(new Object[]{ pendingCapturePrefix });
                 }
+                depthCapturedThisFrame = false;
                 fnStart.invokeVoid(new Object[]{ null, null });
                 inRdocCapture = true;
             }
@@ -479,9 +648,37 @@ public class TruthAgent {
     }
 
     public static void onFrameEnd(Object mc) {
+        if (fpsBenchLeft > 0) {
+            long now = System.nanoTime();
+            if (fpsLastNs > 0L) {
+                fpsSamplesNs.add(now - fpsLastNs);
+                fpsBenchLeft--;
+                if (fpsBenchLeft == 0) {
+                    try {
+                        List<Long> sorted = new ArrayList<>(fpsSamplesNs);
+                        Collections.sort(sorted);
+                        double medMs = sorted.get(sorted.size() / 2) / 1_000_000.0;
+                        double p95Ms = sorted.get((int) Math.min(sorted.size() - 1, Math.floor(sorted.size() * 0.95))) / 1_000_000.0;
+                        double medFps = medMs > 0.0 ? 1000.0 / medMs : 0.0;
+                        String rec = String.format(Locale.ROOT,
+                            "{\"kind\":\"fps_benchmark\",\"frames\":%d,\"median_ms\":%.4f,\"p95_ms\":%.4f,\"median_fps\":%.2f,\"width\":1280,\"height\":720,\"render_distance\":4,\"vsync\":false}\n",
+                            sorted.size(), medMs, p95Ms, medFps);
+                        if (fpsBenchOut != null) {
+                            Files.writeString(fpsBenchOut, rec, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                        }
+                        if (fpsBenchFuture != null) fpsBenchFuture.complete("OK fps=" + String.format(Locale.ROOT, "%.1f", medFps));
+                    } catch (Throwable t) {
+                        if (fpsBenchFuture != null) fpsBenchFuture.complete("ERR " + t);
+                    }
+                    fpsLastNs = 0L;
+                }
+            }
+            fpsLastNs = now;
+        }
         if (inRdocCapture) {
             inRdocCapture = false;
             String scene = pendingCaptureScene;
+            String prefix = pendingCapturePrefix;
             String statePath = pendingCaptureStatePath;
             CompletableFuture<String> fut = pendingCaptureFuture;
             pendingCaptureScene = null;
@@ -489,6 +686,9 @@ public class TruthAgent {
             pendingCaptureStatePath = null;
             pendingCaptureFuture = null;
             try {
+                if (prefix != null && !prefix.isEmpty()) {
+                    readMainFboColorPng(mc, prefix + "_color.png");
+                }
                 int ok = fnEnd.invokeInt(new Object[]{ null, null });
                 int num = fnGetNum.invokeInt(new Object[]{});
                 String snap = dumpSceneSnapshot(mc, scene);
@@ -984,6 +1184,148 @@ public class TruthAgent {
                 });
                 return "OK stopping";
             }
+            if ("SET_SCENE_TAG".equals(op)) {
+                currentSceneTag = p[1];
+                return "OK tag=" + currentSceneTag;
+            }
+            if ("BENCH_FPS".equals(op)) {
+                int count = Integer.parseInt(p[1]);
+                Path outPath = Path.of(p[2]);
+                CompletableFuture<String> f = new CompletableFuture<>();
+                frameTasks.add(() -> {
+                    fpsSamplesNs.clear();
+                    fpsLastNs = 0L;
+                    fpsBenchOut = outPath;
+                    fpsBenchFuture = f;
+                    fpsBenchLeft = count;
+                });
+                return f.get(45, TimeUnit.SECONDS);
+            }
+            if ("SEND_CHAT".equals(op)) {
+                String msg = p[1];
+                CompletableFuture<String> f = new CompletableFuture<>();
+                tickTasks.add(() -> {
+                    try {
+                        Object player = getField(mcInstance, "s");
+                        Object conn = getFieldOn(mcInstance.getClass().getClassLoader(), "geb", player, "h");
+                        invokeMethod(conn, "b", new Class<?>[]{ String.class }, msg);
+                        f.complete("OK chat_sent");
+                    } catch (Throwable t) { f.complete("ERR " + t); }
+                });
+                return f.get(10, TimeUnit.SECONDS);
+            }
+            if ("DUMP_CHAT".equals(op)) {
+                String outPath = p[1];
+                CompletableFuture<String> f = new CompletableFuture<>();
+                frameTasks.add(() -> {
+                    try {
+                        Object gui = getField(mcInstance, "l");
+                        Object chat = invokeMethod(gui, "d", new Class<?>[0]);
+                        List<?> msgs = (List<?>) getFieldOn(mcInstance.getClass().getClassLoader(), "fin", chat, "k");
+                        StringBuilder sb = new StringBuilder();
+                        sb.append("{\"kind\":\"chat_log\",\"messages\":[");
+                        boolean first = true;
+                        for (int i = msgs.size() - 1; i >= 0; i--) {
+                            Object gm = msgs.get(i);
+                            Object comp = getFieldOn(mcInstance.getClass().getClassLoader(), "fgi", gm, "b");
+                            String txt = comp != null ? (String) invokeMethod(comp, "getString", new Class<?>[0]) : "";
+                            if (!first) sb.append(",");
+                            first = false;
+                            sb.append(jstr(txt));
+                        }
+                        sb.append("]}\n");
+                        Files.writeString(Path.of(outPath), sb.toString(), StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                        f.complete("OK chat_dumped count=" + msgs.size());
+                    } catch (Throwable t) { f.complete("ERR " + t); }
+                });
+                return f.get(10, TimeUnit.SECONDS);
+            }
+            if ("CLICK_SLOT".equals(op)) {
+                int slot = Integer.parseInt(p[1]);
+                int btn = Integer.parseInt(p[2]);
+                String ctype = p[3];
+                CompletableFuture<String> f = new CompletableFuture<>();
+                tickTasks.add(() -> {
+                    try {
+                        Object mc = mcInstance;
+                        ClassLoader cl = mc.getClass().getClassLoader();
+                        Object gm = getField(mc, "q");
+                        Object player = getField(mc, "s");
+                        Object screen = getField(mc, "y");
+                        Object menu = getFieldOn(cl, "fot", screen, "x");
+                        int cid = ((Number) getFieldOn(cl, "cpu", menu, "j")).intValue();
+                        Class<?> ctCls = cl.loadClass("cqe");
+                        Object ct = ctCls.getField("QUICK_MOVE".equals(ctype) ? "b" : "a").get(null);
+                        invokeMethod(gm, "a", new Class<?>[]{ int.class, int.class, int.class, ctCls, cl.loadClass("cmx") },
+                            cid, slot, btn, ct, player);
+                        f.complete("OK clicked slot=" + slot);
+                    } catch (Throwable t) { f.complete("ERR " + t); }
+                });
+                return f.get(10, TimeUnit.SECONDS);
+            }
+            if ("ATTACK_ENTITY".equals(op)) {
+                String wantType = p[1];
+                String outPath = p[2];
+                CompletableFuture<String> f = new CompletableFuture<>();
+                tickTasks.add(() -> {
+                    try {
+                        Object mc = mcInstance;
+                        ClassLoader cl = mc.getClass().getClassLoader();
+                        Object gm = getField(mc, "q");
+                        Object player = getField(mc, "s");
+                        Object level = getField(mc, "r");
+                        Object entReg = cl.loadClass("lt").getField("f").get(null);
+                        double px = ((Number) invokeMethod(player, "dt", new Class<?>[0])).doubleValue();
+                        double py = ((Number) invokeMethod(player, "dv", new Class<?>[0])).doubleValue();
+                        double pz = ((Number) invokeMethod(player, "dz", new Class<?>[0])).doubleValue();
+                        Object target = null;
+                        double bestD = 1e9;
+                        for (Object e : (Iterable<?>) invokeMethod(level, "e", new Class<?>[0])) {
+                            Object et = invokeMethod(e, "am", new Class<?>[0]);
+                            String ek = String.valueOf(invokeMethod(entReg, "b", new Class<?>[]{ Object.class }, et));
+                            if (!wantType.equals(ek)) continue;
+                            double ex = ((Number) invokeMethod(e, "dt", new Class<?>[0])).doubleValue();
+                            double ey = ((Number) invokeMethod(e, "dv", new Class<?>[0])).doubleValue();
+                            double ez = ((Number) invokeMethod(e, "dz", new Class<?>[0])).doubleValue();
+                            double d2 = (ex-px)*(ex-px) + (ey-py)*(ey-py) + (ez-pz)*(ez-pz);
+                            if (d2 < bestD) { bestD = d2; target = e; }
+                        }
+                        if (target == null) { f.complete("ERR no target " + wantType); return; }
+                        float hpBefore = ((Number) invokeMethod(target, "ew", new Class<?>[0])).floatValue();
+                        invokeMethod(gm, "a", new Class<?>[]{ cl.loadClass("cmx"), cl.loadClass("bsr") }, player, target);
+                        final Object tgt = target;
+                        final float hb = hpBefore;
+                        new Thread(() -> {
+                            try {
+                                Thread.sleep(300);
+                                CompletableFuture<String> inner = new CompletableFuture<>();
+                                tickTasks.add(() -> {
+                                    try {
+                                        float hpAfter = ((Number) invokeMethod(tgt, "ew", new Class<?>[0])).floatValue();
+                                        int hurtT = ((Number) getFieldOn(cl, "btn", tgt, "aO")).intValue();
+                                        String rec = String.format(Locale.ROOT,
+                                            "{\"kind\":\"melee_attack\",\"target\":%s,\"hp_before\":%.3f,\"hp_after\":%.3f,\"damage_dealt\":%.3f,\"hurt_time\":%d}\n",
+                                            jstr(wantType), hb, hpAfter, hb - hpAfter, hurtT);
+                                        Files.writeString(Path.of(outPath), rec, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                                        inner.complete("OK attacked dmg=" + (hb - hpAfter));
+                                    } catch (Throwable t2) { inner.complete("ERR " + t2); }
+                                });
+                                f.complete(inner.get(10, TimeUnit.SECONDS));
+                            } catch (Throwable t3) { f.complete("ERR " + t3); }
+                        }).start();
+                    } catch (Throwable t) { f.complete("ERR " + t); }
+                });
+                return f.get(15, TimeUnit.SECONDS);
+            }
+            if ("DUMP_SOUNDS".equals(op)) {
+                String outPath = p[1];
+                StringBuilder sb = new StringBuilder();
+                synchronized (recordedSounds) {
+                    for (String s : recordedSounds) sb.append(s).append("\n");
+                }
+                Files.writeString(Path.of(outPath), sb.toString(), StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                return "OK sounds=" + recordedSounds.size();
+            }
             return "ERR unknown op: " + op;
         } catch (Throwable t) {
             t.printStackTrace();
@@ -1428,6 +1770,12 @@ public class TruthAgent {
                 }
                 sb.append("]");
             }
+            if ("block_placed".equals(scene)) {
+                Object bp = cl.loadClass("jd").getConstructor(int.class, int.class, int.class).newInstance(0, 100, -2);
+                Object bs = invokeMethod(level, "a_", new Class<?>[]{ bp.getClass() }, bp);
+                sb.append(String.format(Locale.ROOT, ",\"placed_block\":{\"pos\":[0,100,-2],\"block\":%s,\"state_id\":%d}",
+                    jstr(blockKey(cl, bs)), blockStateId(cl, bs)));
+            }
 
             // Live Player state
             double px = ((Number) invokeMethod(player, "dt", new Class<?>[0])).doubleValue();
@@ -1658,6 +2006,7 @@ function writeClientOptions(gameDir: string) {
       "simulationDistance:4",
       "maxFps:60",
       "enableVsync:false",
+      "maxFps:260",
       "narrator:0",
       "soundCategory_master:0.0",
       "realmsNotifications:false",
@@ -1904,21 +2253,37 @@ async function main() {
         new Promise((_, rej) => setTimeout(() => rej(new Error("Phase B agent connect timeout\n" + logB.slice(-1500))), 60_000)),
       ]);
       proxy.currentScene = "overworld_day";
+      const markScene = (sc: string) => {
+        capturedScenes.push(sc);
+        proxy.sceneFrameMarks[sc] = proxy.playFrames.length;
+      };
       await ctrlB.send("WAIT_IN_WORLD\t16", 90_000);
+      srvCmd("gamerule sendCommandFeedback false");
+      srvCmd("gamerule announceAdvancements false");
       srvCmd("op TruthRecorder");
       srvCmd("gamemode survival TruthRecorder");
-      // Place player on a clean open viewpoint over real normal seed=42 terrain (elevated solid platform)
+      // Place player on a clean open viewpoint over real normal terrain (elevated solid platform)
       srvCmd("fill 6 78 6 10 78 10 minecraft:grass_block");
       srvCmd("fill 6 79 6 10 83 10 minecraft:air");
       srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -14.3239");
       srvCmd("time set 6000");
       srvCmd("weather clear 999999");
-      await ctrlB.send("WAIT_TICKS\t25");
+      await ctrlB.send("WAIT_TICKS\t120"); // let transient join toast fade cleanly
 
-      // 1. Overworld Day + 6 real Camera poses
+      // 1. Overworld Day + Fair Same-Scene FPS Benchmark + 6 real Camera poses
+      await ctrlB.send("SET_SCENE_TAG\toverworld_day");
       console.log("[capture]  -> capturing overworld_day...");
       await ctrlB.send(`CAPTURE\toverworld_day\t${path.join(gpuDir, "overworld_day")}\t${path.join(stateDir, "overworld_day.jsonl")}`);
-      capturedScenes.push("overworld_day");
+      markScene("overworld_day");
+      console.log("[capture]  -> benchmarking fair same-scene stock FPS (120 frames on overworld_day)...");
+      await ctrlB.send(`BENCH_FPS\t120\t${path.join(stateDir, "fps_benchmark.jsonl")}`, 60_000);
+
+      // 1b. Live Multiplayer Chat Send & Receive
+      await ctrlB.send("SET_SCENE_TAG\tchat_actions");
+      await ctrlB.send("SEND_CHAT\tHello MC Hyper 1.21.1");
+      srvCmd("tellraw @a {\"translate\":\"chat.type.announcement\",\"with\":[\"Server\",\"Wave 2 Live\"]}");
+      await ctrlB.send("WAIT_TICKS\t10");
+      await ctrlB.send(`DUMP_CHAT\t${path.join(stateDir, "chat_log.jsonl")}`);
 
       const poses: [string, number, number][] = [
         ["overworld_horizon", 0.0, -14.323945],
@@ -1965,7 +2330,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t25");
       console.log("[capture]  -> capturing underground_cave...");
       await ctrlB.send(`CAPTURE\tunderground_cave\t${path.join(gpuDir, "underground_cave")}\t${path.join(stateDir, "underground_cave.jsonl")}`);
-      capturedScenes.push("underground_cave");
+      markScene("underground_cave");
 
       // 3. Inventory Open (real /give items + real InventoryScreen, clear weather)
       proxy.currentScene = "inventory_open";
@@ -1981,7 +2346,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t6");
       console.log("[capture]  -> capturing inventory_open...");
       await ctrlB.send(`CAPTURE\tinventory_open\t${path.join(gpuDir, "inventory_open")}\t${path.join(stateDir, "inventory_open.jsonl")}`);
-      capturedScenes.push("inventory_open");
+      markScene("inventory_open");
       await ctrlB.send("CLOSE_SCREEN");
       await ctrlB.send("WAIT_TICKS\t4");
 
@@ -1998,20 +2363,33 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t6");
       console.log("[capture]  -> capturing chest_open...");
       await ctrlB.send(`CAPTURE\tchest_open\t${path.join(gpuDir, "chest_open")}\t${path.join(stateDir, "chest_open.jsonl")}`);
-      capturedScenes.push("chest_open");
+      markScene("chest_open");
       await ctrlB.send("CLOSE_SCREEN");
       await ctrlB.send("WAIT_TICKS\t4");
 
-      // 4b. Crafting Table Screen (real block + useItemOn)
+      // 4b. Crafting Table Screen (real block + useItemOn + real C2S click-craft oak_log -> 4 oak_planks!)
       proxy.currentScene = "workstations";
+      await ctrlB.send("SET_SCENE_TAG\tcrafting_table");
       srvCmd("setblock 8 79 10 minecraft:crafting_table");
-      await ctrlB.send("WAIT_TICKS\t5");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:oak_log 4");
+      await ctrlB.send("WAIT_TICKS\t6");
       await ctrlB.send("USE_BLOCK\t8\t79\t10");
       await ctrlB.send("WAIT_SCREEN\t*", 15_000);
       await ctrlB.send("WAIT_TICKS\t5");
       console.log("[capture]  -> capturing crafting_table...");
       await ctrlB.send(`CAPTURE\tcrafting_table\t${path.join(gpuDir, "crafting_table")}\t${path.join(stateDir, "crafting_table.jsonl")}`);
-      capturedScenes.push("crafting_table");
+      markScene("crafting_table");
+      // Perform real inventory click: pick up oak_log from hotbar slot 0 (menu slot 37), place 1 (right-click btn=1) in grid slot 1, sample result slot 0, quick-move result!
+      await ctrlB.send("CLICK_SLOT\t37\t0\tPICKUP");
+      await ctrlB.send("WAIT_TICKS\t3");
+      await ctrlB.send("CLICK_SLOT\t1\t1\tPICKUP");
+      await ctrlB.send("WAIT_TICKS\t3");
+      await ctrlB.send("CLICK_SLOT\t37\t0\tPICKUP");
+      await ctrlB.send("WAIT_TICKS\t5");
+      await ctrlB.send(`SAMPLE_STATE\tcraft_preview\t${path.join(stateDir, "gameplay_actions.jsonl")}`);
+      await ctrlB.send("CLICK_SLOT\t0\t0\tQUICK_MOVE");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send(`SAMPLE_STATE\tcraft_after\t${path.join(stateDir, "gameplay_actions.jsonl")}`);
       await ctrlB.send("CLOSE_SCREEN");
       await ctrlB.send("WAIT_TICKS\t4");
 
@@ -2025,7 +2403,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t8");
       console.log("[capture]  -> capturing furnace_screen...");
       await ctrlB.send(`CAPTURE\tfurnace_screen\t${path.join(gpuDir, "furnace_screen")}\t${path.join(stateDir, "furnace_screen.jsonl")}`);
-      capturedScenes.push("furnace_screen");
+      markScene("furnace_screen");
       await ctrlB.send("CLOSE_SCREEN");
       await ctrlB.send("WAIT_TICKS\t4");
 
@@ -2037,7 +2415,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t5");
       console.log("[capture]  -> capturing anvil_screen...");
       await ctrlB.send(`CAPTURE\tanvil_screen\t${path.join(gpuDir, "anvil_screen")}\t${path.join(stateDir, "anvil_screen.jsonl")}`);
-      capturedScenes.push("anvil_screen");
+      markScene("anvil_screen");
       await ctrlB.send("CLOSE_SCREEN");
       await ctrlB.send("WAIT_TICKS\t4");
 
@@ -2052,7 +2430,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t5");
       console.log("[capture]  -> capturing enchanting_screen...");
       await ctrlB.send(`CAPTURE\tenchanting_screen\t${path.join(gpuDir, "enchanting_screen")}\t${path.join(stateDir, "enchanting_screen.jsonl")}`);
-      capturedScenes.push("enchanting_screen");
+      markScene("enchanting_screen");
       await ctrlB.send("CLOSE_SCREEN");
       await ctrlB.send("WAIT_TICKS\t4");
 
@@ -2065,7 +2443,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t6");
       console.log("[capture]  -> capturing villager_trading...");
       await ctrlB.send(`CAPTURE\tvillager_trading\t${path.join(gpuDir, "villager_trading")}\t${path.join(stateDir, "villager_trading.jsonl")}`);
-      capturedScenes.push("villager_trading");
+      markScene("villager_trading");
       await ctrlB.send("CLOSE_SCREEN");
       srvCmd("kill @e[type=minecraft:villager]");
       await ctrlB.send("WAIT_TICKS\t4");
@@ -2084,7 +2462,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t15");
       console.log("[capture]  -> capturing block_entities...");
       await ctrlB.send(`CAPTURE\tblock_entities\t${path.join(gpuDir, "block_entities")}\t${path.join(stateDir, "block_entities.jsonl")}`);
-      capturedScenes.push("block_entities");
+      markScene("block_entities");
 
       // 4h. Particles, Fluids (Water + Lava Translucent Passes) & Clouds Scene
       proxy.currentScene = "particles_fluids";
@@ -2100,7 +2478,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t3");
       console.log("[capture]  -> capturing particles_fluids...");
       await ctrlB.send(`CAPTURE\tparticles_fluids\t${path.join(gpuDir, "particles_fluids")}\t${path.join(stateDir, "particles_fluids.jsonl")}`);
-      capturedScenes.push("particles_fluids");
+      markScene("particles_fluids");
 
       // 4i. Six Real Overworld Biomes (desert, swamp, forest, snowy_taiga, badlands, ocean)
       proxy.currentScene = "biomes";
@@ -2115,7 +2493,7 @@ async function main() {
         const scName = `biome_${b}`;
         console.log(`[capture]  -> capturing ${scName}...`);
         await ctrlB.send(`CAPTURE\t${scName}\t${path.join(gpuDir, scName)}\t${path.join(stateDir, `${scName}.jsonl`)}`);
-        capturedScenes.push(scName);
+        markScene(scName);
       }
       // Restore plains biome for night & weather scenes
       srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:plains");
@@ -2136,7 +2514,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t12");
       console.log("[capture]  -> capturing overworld_night...");
       await ctrlB.send(`CAPTURE\toverworld_night\t${path.join(gpuDir, "overworld_night")}\t${path.join(stateDir, "overworld_night.jsonl")}`);
-      capturedScenes.push("overworld_night");
+      markScene("overworld_night");
       srvCmd("time set 6000");
       await ctrlB.send("WAIT_TIME\t6000");
 
@@ -2165,7 +2543,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t15");
       console.log("[capture]  -> capturing combat_mobs...");
       await ctrlB.send(`CAPTURE\tcombat_mobs\t${path.join(gpuDir, "combat_mobs")}\t${path.join(stateDir, "combat_mobs.jsonl")}`);
-      capturedScenes.push("combat_mobs");
+      markScene("combat_mobs");
 
       // Clear mobs for clean physics track
       srvCmd("kill @e[type=!minecraft:player]");
@@ -2229,7 +2607,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t6");
       console.log("[capture]  -> capturing poses_items_use (crouching + dropped items)...");
       await ctrlB.send(`CAPTURE\tposes_items_use\t${path.join(gpuDir, "poses_items_use")}\t${path.join(stateDir, "poses_items_use.jsonl")}`);
-      capturedScenes.push("poses_items_use");
+      markScene("poses_items_use");
       await ctrlB.send("SET_SHIFT\t0");
       await ctrlB.send("WAIT_TICKS\t4");
 
@@ -2262,8 +2640,9 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t4");
       await ctrlB.send(`SAMPLE_STATE\teat_after\t${path.join(stateDir, "item_use.jsonl")}`);
 
-      // 7. Building & Survival Block Breaking — clear noon!
+      // 7. Building, Real Block Placement, Multi-Block Tool Breaking & Melee Combat Attack — clear noon!
       proxy.currentScene = "building_breaking";
+      await ctrlB.send("SET_SCENE_TAG\tbuilding_breaking");
       srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 20");
       srvCmd("setblock 0 100 -2 minecraft:dirt");
       srvCmd("setblock 1 100 -2 minecraft:stone");
@@ -2273,8 +2652,34 @@ async function main() {
       await ctrlB.send(`RECORD_BREAK\t0\t100\t-2\t8\t${path.join(stateDir, "building_breaking.jsonl")}`);
       console.log("[capture]  -> capturing building_breaking...");
       await ctrlB.send(`CAPTURE\tbuilding_breaking\t${path.join(gpuDir, "building_breaking")}\t${path.join(stateDir, "building_breaking.jsonl")}`);
-      capturedScenes.push("building_breaking");
-      await ctrlB.send(`RECORD_BREAK\t0\t100\t-2\t14\t${path.join(stateDir, "building_breaking.jsonl")}`);
+      markScene("building_breaking");
+      await ctrlB.send(`RECORD_BREAK\t0\t100\t-2\t18\t${path.join(stateDir, "building_breaking.jsonl")}`);
+
+      // 7b. Real Block Placement (place cobblestone on top of (0,99,-2) -> (0,100,-2))
+      srvCmd("clear TruthRecorder");
+      srvCmd("give TruthRecorder minecraft:cobblestone 16");
+      await ctrlB.send("SELECT_SLOT\t0");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send("USE_BLOCK\t0\t99\t-2");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send(`SAMPLE_STATE\tblock_placed\t${path.join(stateDir, "gameplay_actions.jsonl")}`);
+
+      // 7c. Multi-Block Tool Breaking (break stone with iron_pickaxe)
+      srvCmd("clear TruthRecorder");
+      srvCmd("give TruthRecorder minecraft:iron_pickaxe 1");
+      await ctrlB.send("SELECT_SLOT\t0");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send(`RECORD_BREAK\t1\t100\t-2\t12\t${path.join(stateDir, "stone_pickaxe_break.jsonl")}`);
+
+      // 7d. Real Melee Combat Attack (diamond_sword vs live zombie: damage dealt + hurtTime)
+      srvCmd("clear TruthRecorder");
+      srvCmd("give TruthRecorder minecraft:diamond_sword 1");
+      await ctrlB.send("SELECT_SLOT\t0");
+      srvCmd("summon minecraft:zombie 0.5 100.0 -1.5 {NoAI:1b,Silent:1b}");
+      await ctrlB.send("WAIT_TICKS\t12");
+      await ctrlB.send(`ATTACK_ENTITY\tminecraft:zombie\t${path.join(stateDir, "gameplay_actions.jsonl")}`, 20_000);
+      srvCmd("kill @e[type=minecraft:zombie]");
+      await ctrlB.send("WAIT_TICKS\t4");
 
       // 8. Weather Rain
       proxy.currentScene = "weather_rain";
@@ -2285,7 +2690,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t10");
       console.log("[capture]  -> capturing weather_rain...");
       await ctrlB.send(`CAPTURE\tweather_rain\t${path.join(gpuDir, "weather_rain")}\t${path.join(stateDir, "weather_rain.jsonl")}`);
-      capturedScenes.push("weather_rain");
+      markScene("weather_rain");
 
       // 9. Weather Thunder
       proxy.currentScene = "weather_thunder";
@@ -2294,7 +2699,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t10");
       console.log("[capture]  -> capturing weather_thunder...");
       await ctrlB.send(`CAPTURE\tweather_thunder\t${path.join(gpuDir, "weather_thunder")}\t${path.join(stateDir, "weather_thunder.jsonl")}`);
-      capturedScenes.push("weather_thunder");
+      markScene("weather_thunder");
       srvCmd("weather clear 999999");
 
       // 10. Nether Dimension (protected so player stays alive & renders Nether terrain/mobs cleanly)
@@ -2312,7 +2717,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t25");
       console.log("[capture]  -> capturing nether_dimension...");
       await ctrlB.send(`CAPTURE\tnether_dimension\t${path.join(gpuDir, "nether_dimension")}\t${path.join(stateDir, "nether_dimension.jsonl")}`);
-      capturedScenes.push("nether_dimension");
+      markScene("nether_dimension");
 
       // 11. End Dimension (with real alive player, Ender Dragon + End Crystal + Boss Bar)
       proxy.currentScene = "end_dimension";
@@ -2325,8 +2730,9 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t35");
       console.log("[capture]  -> capturing end_dimension...");
       await ctrlB.send(`CAPTURE\tend_dimension\t${path.join(gpuDir, "end_dimension")}\t${path.join(stateDir, "end_dimension.jsonl")}`);
-      capturedScenes.push("end_dimension");
+      markScene("end_dimension");
 
+      await ctrlB.send(`DUMP_SOUNDS\t${path.join(stateDir, "sound_events.jsonl")}`);
       await ctrlB.send("STOP");
       if (procB.exitCode === null) {
         await Promise.race([new Promise<void>((res) => procB.once("exit", () => res())), sleep(15_000)]);
@@ -2350,10 +2756,11 @@ async function main() {
 
     // Write raw Protocol 767 wire captures tapped directly from real stock server -> real stock client
     const fullWire = proxy.writeWireFile(path.join(wireDir, "session_play.wire"));
+    const cfgWire = proxy.writeConfigWireFile(path.join(wireDir, "config_registries.wire"));
     const owWire = proxy.writeWireFile(path.join(wireDir, "overworld_day.wire"), (f) => f.scene === "overworld_day");
     const neWire = proxy.writeWireFile(path.join(wireDir, "nether_end.wire"), (f) => f.scene === "nether_dimension" || f.scene === "end_dimension");
     const wsWire = proxy.writeWireFile(path.join(wireDir, "workstations.wire"), (f) => f.scene === "workstations" || f.scene === "block_entities");
-    console.log(`[capture] Tapped wire: full=${fullWire.frames} frames (${fullWire.bytes} B), ow=${owWire.frames}, ne=${neWire.frames}, ws=${wsWire.frames}`);
+    console.log(`[capture] Tapped wire: full=${fullWire.frames} frames (${fullWire.bytes} B), cfg=${cfgWire.frames}, ow=${owWire.frames}, ne=${neWire.frames}, ws=${wsWire.frames}`);
 
     // Convert every captured RenderDoc .rdc to .zip.xml + .zip
     console.log(`[capture] Converting ${capturedScenes.length} RenderDoc .rdc captures to .zip.xml...`);
@@ -2397,7 +2804,8 @@ async function main() {
       renderdoc_cmd: RENDERDOC_CMD,
       raw_dir: rawDir,
       scenes: capturedScenes,
-      wire_stats: { s2c_total: proxy.s2cCount, c2s_total: proxy.c2sCount, full_play_frames: fullWire.frames },
+      scene_wire_marks: proxy.sceneFrameMarks,
+      wire_stats: { s2c_total: proxy.s2cCount, c2s_total: proxy.c2sCount, full_play_frames: fullWire.frames, config_registry_frames: cfgWire.frames },
       files,
     };
     fs.writeFileSync(path.join(rawDir, "raw_manifest.json"), JSON.stringify(manifest, null, 2) + "\n");

@@ -1,25 +1,49 @@
 #!/usr/bin/env bun
 /**
- * Deterministic Raw-Capture Extractor for Hyper MC Client Truth Pack
+ * Deterministic Raw-Capture Extractor for Hyper MC Client Truth Pack (v3 — External GPU & Wire Capture Only)
  *
  * Reads ONLY raw capture artifacts produced by `truth-pack/capture.ts` on disk:
  *   - `<rawDir>/raw_manifest.json`
- *   - `<rawDir>/gpu/<scene>.zip.xml`  (RenderDoc 1.47 OpenGL frame captures)
- *   - `<rawDir>/state/*.jsonl`        (live running 1.21.1 JVM engine-state traces)
- *   - `<rawDir>/wire/*.wire`          (passively tapped live Stock server->client Protocol 767 wire)
+ *   - `<rawDir>/gpu/<scene>.zip.xml`     (RenderDoc 1.47 OpenGL GPU pipeline captures)
+ *   - `<rawDir>/gpu/<scene>_color.png`   (clean 1280x720 Stock OpenGL RGBA8 color backbuffer)
+ *   - `<rawDir>/gpu/<scene>_depth.f32.gz`(uncleared 1280x720 Stock OpenGL float32 depth buffer)
+ *   - `<rawDir>/state/*.jsonl`           (live camera poses, dimension/weather/time, fair stock FPS)
+ *   - `<rawDir>/wire/*.wire`             (passively tapped real Stock server->client Protocol 767 wire)
  *
- * ZERO `.jar` access. ZERO hand-written Minecraft formulas or constants.
- * Every single expected value in the output JSON is extracted deterministically from those raw files.
+ * ZERO `.jar` constant tables. ZERO hand-written formulas. ZERO client self-grading.
+ * Every expected value comes strictly from real Stock Minecraft 1.21.1 rendered frames,
+ * hardware depth buffers, GPU uniforms/passes, and live Protocol 767 wire traces.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 
 const DEFAULT_RAW_DIR = path.join(os.homedir(), ".cache", "mc-client-truth-pack", "raw-1.21.1");
 const ROOT = path.resolve(import.meta.dir, "..");
 const DEFAULT_OUT = path.join(ROOT, "truth-pack", "recordings", "stock_1_21_1_truth.json");
 const DEFAULT_WIRE_OUT_DIR = path.join(ROOT, "truth-pack", "recordings");
+
+/** Real gameplay scenes replayed externally through blood-client --headless + wgpu_spy. */
+export const LIVE_3D_SCENES = [
+  "overworld_day",
+  "underground_cave",
+  "overworld_night",
+  "weather_rain",
+  "particles_fluids",
+  "block_entities",
+  "biome_desert",
+  "biome_snowy_taiga",
+  "combat_mobs",
+  "chest_open",
+  "furnace_screen",
+  "villager_trading",
+  "nether_dimension",
+  "end_dimension",
+] as const;
+
+export const MENU_SCENES = ["title_menu", "options_menu"] as const;
 
 function sha256Buf(b: Buffer | string): string {
   return crypto.createHash("sha256").update(b).digest("hex");
@@ -53,6 +77,245 @@ function readVarInt(buf: Buffer, off: number): { val: number; next: number } | n
   return null;
 }
 
+/** Pure-TS lossless PNG decoder (8-bit RGB/RGBA, standard scanline filters 0..4). */
+function decodePngRgb(pngPath: string): { w: number; h: number; rgb: Uint8Array } {
+  const buf = fs.readFileSync(pngPath);
+  if (buf.length < 33 || buf.readUInt32BE(0) !== 0x89504e47) {
+    throw new Error(`Invalid PNG signature: ${pngPath}`);
+  }
+  let pos = 8;
+  let w = 0;
+  let h = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idats: Buffer[] = [];
+  while (pos + 12 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.subarray(pos + 4, pos + 8).toString("ascii");
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    pos += 12 + len;
+    if (type === "IHDR") {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === "IDAT") {
+      idats.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+  }
+  if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6)) {
+    throw new Error(`Unsupported PNG format bitDepth=${bitDepth} colorType=${colorType} in ${pngPath}`);
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = w * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const recon = new Uint8Array(h * stride);
+
+  const paeth = (a: number, b: number, c: number) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+
+  for (let y = 0; y < h; y++) {
+    const srcOff = y * (stride + 1);
+    const dstOff = y * stride;
+    const filter = raw[srcOff];
+    for (let i = 0; i < stride; i++) {
+      const x = raw[srcOff + 1 + i];
+      const a = i >= bpp ? recon[dstOff + i - bpp] : 0;
+      const b = y > 0 ? recon[dstOff - stride + i] : 0;
+      const c = y > 0 && i >= bpp ? recon[dstOff - stride + i - bpp] : 0;
+      let v = x;
+      if (filter === 1) v = (x + a) & 0xff;
+      else if (filter === 2) v = (x + b) & 0xff;
+      else if (filter === 3) v = (x + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) v = (x + paeth(a, b, c)) & 0xff;
+      recon[dstOff + i] = v;
+    }
+  }
+
+  const rgb = new Uint8Array(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const si = y * stride + x * bpp;
+      const di = (y * w + x) * 3;
+      rgb[di] = recon[si];
+      rgb[di + 1] = recon[si + 1];
+      rgb[di + 2] = recon[si + 2];
+    }
+  }
+  return { w, h, rgb };
+}
+
+interface FramebufferMetrics {
+  width: number;
+  height: number;
+  /** 16x9 regional RGB grid (144 cells x [R,G,B] in 0..255), covering full 1280x720 at 80x80/cell. */
+  grid_rgb_16x9: [number, number, number][];
+  sky_band_rgb: [number, number, number];
+  horizon_band_rgb: [number, number, number];
+  horizon_edge_mae: number;
+  ground_band_rgb: [number, number, number];
+  hud_hotbar_rgb: [number, number, number];
+  hud_hotbar_edge_mae: number;
+  crosshair_contrast: number;
+  center_panel_rgb: [number, number, number];
+  outer_scrim_luma: number;
+  boss_bar_magenta_frac: number;
+}
+
+/**
+ * Exact 1280x720 framebuffer analyzer. Identical pixel coordinates & formulas are executed in C
+ * inside `wgpu_spy` on `blood-client`'s real GPU color readback buffer.
+ */
+function analyzeColorFramebuffer(w: number, h: number, rgb: Uint8Array): FramebufferMetrics {
+  const regionStats = (x0: number, y0: number, x1: number, y1: number) => {
+    let sr = 0, sg = 0, sb = 0, n = 0, edgeSum = 0, edgeN = 0;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const i = (y * w + x) * 3;
+        const r = rgb[i], g = rgb[i + 1], b = rgb[i + 2];
+        sr += r; sg += g; sb += b; n++;
+        if (x + 1 < x1) {
+          const j = i + 3;
+          edgeSum += (Math.abs(r - rgb[j]) + Math.abs(g - rgb[j + 1]) + Math.abs(b - rgb[j + 2])) / (3 * 255);
+          edgeN++;
+        }
+      }
+    }
+    return {
+      rgb: [roundN(sr / (n * 255), 4), roundN(sg / (n * 255), 4), roundN(sb / (n * 255), 4)] as [number, number, number],
+      edge: edgeN > 0 ? roundN(edgeSum / edgeN, 5) : 0,
+      luma: n > 0 ? roundN((0.299 * sr + 0.587 * sg + 0.114 * sb) / (n * 255), 4) : 0,
+    };
+  };
+
+  // 16x9 grid (80x80 pixels per cell at 1280x720)
+  const grid: [number, number, number][] = [];
+  const cw = Math.floor(w / 16);
+  const ch = Math.floor(h / 9);
+  for (let gy = 0; gy < 9; gy++) {
+    for (let gx = 0; gx < 16; gx++) {
+      let sr = 0, sg = 0, sb = 0, n = 0;
+      for (let y = gy * ch; y < (gy + 1) * ch; y++) {
+        for (let x = gx * cw; x < (gx + 1) * cw; x++) {
+          const i = (y * w + x) * 3;
+          sr += rgb[i]; sg += rgb[i + 1]; sb += rgb[i + 2]; n++;
+        }
+      }
+      grid.push([Math.round(sr / n), Math.round(sg / n), Math.round(sb / n)]);
+    }
+  }
+
+  const sky = regionStats(160, 40, 1120, 280);
+  const hor = regionStats(160, 280, 1120, 540);
+  const gnd = regionStats(160, 540, 1120, 665);
+  const hot = regionStats(458, 676, 822, 720);
+  const panel = regionStats(464, 194, 816, 526);
+  const outer = regionStats(40, 120, 300, 600);
+
+  // Crosshair contrast: 16x16 center (632..648, 352..368) vs surrounding ring (616..664, 336..384)
+  let cSum = 0, cN = 0, rSum = 0, rN = 0;
+  for (let y = 336; y < 384; y++) {
+    for (let x = 616; x < 664; x++) {
+      const i = (y * w + x) * 3;
+      const lum = (0.299 * rgb[i] + 0.587 * rgb[i + 1] + 0.114 * rgb[i + 2]) / 255;
+      if (x >= 632 && x < 648 && y >= 352 && y < 368) { cSum += lum; cN++; }
+      else { rSum += lum; rN++; }
+    }
+  }
+  const ringMean = rN > 0 ? rSum / rN : 0;
+  let crossDiff = 0;
+  for (let y = 352; y < 368; y++) {
+    for (let x = 632; x < 648; x++) {
+      const i = (y * w + x) * 3;
+      const lum = (0.299 * rgb[i] + 0.587 * rgb[i + 1] + 0.114 * rgb[i + 2]) / 255;
+      crossDiff += Math.abs(lum - ringMean);
+    }
+  }
+  const crosshair_contrast = cN > 0 ? roundN(crossDiff / cN, 5) : 0;
+
+  // Ender Dragon magenta/purple boss bar at top center (x=458..822, y=18..34)
+  let mag = 0, bbN = 0;
+  for (let y = 18; y < 34; y++) {
+    for (let x = 458; x < 822; x++) {
+      const i = (y * w + x) * 3;
+      const r = rgb[i], g = rgb[i + 1], b = rgb[i + 2];
+      if (r > 110 && b > 110 && g < 80) mag++;
+      bbN++;
+    }
+  }
+
+  return {
+    width: w,
+    height: h,
+    grid_rgb_16x9: grid,
+    sky_band_rgb: sky.rgb,
+    horizon_band_rgb: hor.rgb,
+    horizon_edge_mae: hor.edge,
+    ground_band_rgb: gnd.rgb,
+    hud_hotbar_rgb: hot.rgb,
+    hud_hotbar_edge_mae: hot.edge,
+    crosshair_contrast,
+    center_panel_rgb: panel.rgb,
+    outer_scrim_luma: outer.luma,
+    boss_bar_magenta_frac: bbN > 0 ? roundN(mag / bbN, 5) : 0,
+  };
+}
+
+interface DepthMetrics {
+  sky_frac: number;
+  geo_frac: number;
+  geo_p50: number;
+  /** 16x9 grid (144 cells) of 3D geometry occupancy fraction (0..100 integer %). */
+  grid_occ_16x9: number[];
+}
+
+function analyzeDepthBuffer(gzPath: string, w = 1280, h = 720): DepthMetrics | null {
+  if (!fs.existsSync(gzPath)) return null;
+  const raw = zlib.gunzipSync(fs.readFileSync(gzPath));
+  const vals = new Float32Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 4));
+  if (vals.length < w * h) return null;
+
+  let sky = 0;
+  const geo: number[] = [];
+  for (let i = 0; i < w * h; i++) {
+    const d = vals[i];
+    if (d >= 0.9999) sky++;
+    else if (d > 0.0001) geo.push(d);
+  }
+  geo.sort((a, b) => a - b);
+  const geo_p50 = geo.length > 0 ? roundN(geo[Math.floor(geo.length / 2)], 5) : 1.0;
+
+  const gridOcc: number[] = [];
+  const cw = Math.floor(w / 16);
+  const ch = Math.floor(h / 9);
+  for (let gy = 0; gy < 9; gy++) {
+    for (let gx = 0; gx < 16; gx++) {
+      let occ = 0, n = 0;
+      for (let y = gy * ch; y < (gy + 1) * ch; y++) {
+        for (let x = gx * cw; x < (gx + 1) * cw; x++) {
+          if (vals[y * w + x] < 0.9999) occ++;
+          n++;
+        }
+      }
+      gridOcc.push(Math.round((occ * 100) / n));
+    }
+  }
+
+  return {
+    sky_frac: roundN(sky / (w * h), 5),
+    geo_frac: roundN(geo.length / (w * h), 5),
+    geo_p50,
+    grid_occ_16x9: gridOcc,
+  };
+}
+
 interface RenderDocFrameSummary {
   viewport: [number, number];
   draw_calls: number;
@@ -66,19 +329,11 @@ interface RenderDocFrameSummary {
   has_color_target: boolean;
   has_lightmap_16x16: boolean;
   has_rain_tex_64x256: boolean;
-  uniform_names_updated: string[];
-  texture_sizes: [number, number][];
 }
 
-/**
- * Deterministic parser for RenderDoc 1.47 `.zip.xml` OpenGL frame exports.
- * Extracts real GL draw calls, shader programs, uniform names/values (`ProjMat`, `FogColor`,
- * `FogStart`, `FogEnd`, etc.), viewports, and bound/initial texture dimensions.
- */
 function parseRenderDocXml(xmlPath: string): RenderDocFrameSummary {
   const xml = fs.readFileSync(xmlPath, "utf8");
   const progUniforms = new Map<string, Map<number, string>>();
-  const texSizes = new Set<string>();
   let hasDepthTarget = false;
   let hasColorTarget = false;
   let hasLightmap16x16 = false;
@@ -88,7 +343,6 @@ function parseRenderDocXml(xmlPath: string): RenderDocFrameSummary {
   let drawCalls = 0;
   let totalVerts = 0;
   const usedProgs = new Set<string>();
-  const uniformNamesUpdated = new Set<string>();
   let projMatDiag: [number, number, number, number] | null = null;
   let fogColor: [number, number, number, number] | null = null;
   let fogStart: number | null = null;
@@ -99,34 +353,25 @@ function parseRenderDocXml(xmlPath: string): RenderDocFrameSummary {
   while ((m = chunkRe.exec(xml)) !== null) {
     const cname = m[1];
     const body = m[2];
-
     if (cname === "Internal::Initial Contents") {
       const typeM = /<enum\s+name="Type"[^>]*string="([^"]+)"/.exec(body);
       const idM = /<ResourceId\s+name="id"[^>]*>(\d+)<\/ResourceId>/.exec(body);
       if (!typeM || !idM) continue;
-      const rtype = typeM[1];
-      const rid = idM[1];
-      if (rtype === "Program") {
+      if (typeM[1] === "Program") {
         const umap = new Map<number, string>();
-        const puRe = /<struct\s+typename="ProgramUniform">([\s\S]*?)<\/struct>\s*(?=<struct\s+typename="ProgramUniform">|<\/array>)/g;
-        // More robust: split on ProgramUniform blocks
         const parts = body.split('<struct typename="ProgramUniform">');
         for (let i = 1; i < parts.length; i++) {
-          const seg = parts[i];
-          const bnM = /<string\s+name="Basename"[^>]*>([^<]+)<\/string>/.exec(seg);
-          const locM = /<int\s+name="Location"[^>]*>(-?\d+)<\/int>/.exec(seg);
+          const bnM = /<string\s+name="Basename"[^>]*>([^<]+)<\/string>/.exec(parts[i]);
+          const locM = /<int\s+name="Location"[^>]*>(-?\d+)<\/int>/.exec(parts[i]);
           if (bnM && locM) umap.set(Number(locM[1]), bnM[1]);
         }
-        progUniforms.set(rid, umap);
-      } else if (rtype === "Texture") {
+        progUniforms.set(idM[1], umap);
+      } else if (typeM[1] === "Texture") {
         const wM = /<uint\s+name="width"[^>]*>(\d+)<\/uint>/.exec(body);
         const hM = /<uint\s+name="height"[^>]*>(\d+)<\/uint>/.exec(body);
         const fmtM = /<enum\s+name="internalformat"[^>]*string="([^"]+)"/.exec(body);
         if (wM && hM) {
-          const w = Number(wM[1]);
-          const h = Number(hM[1]);
-          const fmt = fmtM ? fmtM[1] : "";
-          texSizes.add(`${w}x${h}`);
+          const w = Number(wM[1]), h = Number(hM[1]), fmt = fmtM ? fmtM[1] : "";
           if (w === 16 && h === 16) hasLightmap16x16 = true;
           if (w === 64 && h === 256) hasRainTex64x256 = true;
           if (w >= 1280 && h >= 720 && fmt.includes("DEPTH")) hasDepthTarget = true;
@@ -135,42 +380,34 @@ function parseRenderDocXml(xmlPath: string): RenderDocFrameSummary {
       }
       continue;
     }
-
     if (cname === "glViewport") {
       const wM = /<int\s+name="width"[^>]*>(\d+)<\/int>/.exec(body);
       const hM = /<int\s+name="height"[^>]*>(\d+)<\/int>/.exec(body);
       if (wM && hM) viewports.push([Number(wM[1]), Number(hM[1])]);
       continue;
     }
-
     if (cname === "glUseProgram") {
       const pM = /<ResourceId[^>]*>(\d+)<\/ResourceId>/.exec(body);
       if (pM && pM[1] !== "0") usedProgs.add(pM[1]);
       continue;
     }
-
     if (cname.startsWith("glDraw") || cname.startsWith("glMultiDraw")) {
       drawCalls++;
       const cntM = /<int\s+name="count"[^>]*>(\d+)<\/int>/.exec(body);
       if (cntM) totalVerts += Number(cntM[1]);
       continue;
     }
-
-    if (cname === "glUniformMatrix4fv" || cname === "glUniform4fv" || cname === "glUniform1fv" || cname === "glUniform3fv" || cname === "glUniform1i") {
+    if (cname === "glUniformMatrix4fv" || cname === "glUniform4fv" || cname === "glUniform1fv") {
       const pM = /<ResourceId\s+name="Program"[^>]*>(\d+)<\/ResourceId>/.exec(body);
       const locM = /<int\s+name="location"[^>]*>(-?\d+)<\/int>/.exec(body);
       if (!pM || !locM) continue;
       const uname = progUniforms.get(pM[1])?.get(Number(locM[1]));
       if (!uname) continue;
-      uniformNamesUpdated.add(uname);
-
       const vals: number[] = [];
       const fRe = /<float[^>]*>([^<]+)<\/float>/g;
       let fm: RegExpExecArray | null;
       while ((fm = fRe.exec(body)) !== null) vals.push(Number(fm[1]));
-
       if (uname === "ProjMat" && vals.length === 16) {
-        // Prefer the main 3D perspective matrix (m[15] == 0 and m[5] > 0.5) when available
         const isPersp = Math.abs(vals[15]) < 0.001 && vals[5] > 0.5;
         if (!projMatDiag || (isPersp && Math.abs(projMatDiag[3]) > 0.001)) {
           projMatDiag = [roundN(vals[0], 4), roundN(vals[5], 4), roundN(vals[10], 4), roundN(vals[15], 4)];
@@ -180,26 +417,16 @@ function parseRenderDocXml(xmlPath: string): RenderDocFrameSummary {
         if (!fogColor || (sum > 0 && fogColor[3] === 0)) {
           fogColor = [roundN(vals[0], 4), roundN(vals[1], 4), roundN(vals[2], 4), roundN(vals[3], 4)];
         }
-      } else if (uname === "FogStart" && vals.length === 1) {
-        // Real world terrain fog has 0 < FogStart < 1e10 (3.4e38 is Mojang's RenderSystem.setupNoFog)
-        if (vals[0] > 0 && vals[0] < 1e6 && fogStart === null) {
-          fogStart = roundN(vals[0], 3);
-        }
-      } else if (uname === "FogEnd" && vals.length === 1) {
-        if (vals[0] > 1.5 && vals[0] < 1e6 && fogEnd === null) {
-          fogEnd = roundN(vals[0], 3);
-        }
+      } else if (uname === "FogStart" && vals.length === 1 && vals[0] > 0 && vals[0] < 1e6 && fogStart === null) {
+        fogStart = roundN(vals[0], 3);
+      } else if (uname === "FogEnd" && vals.length === 1 && vals[0] > 1.5 && vals[0] < 1e6 && fogEnd === null) {
+        fogEnd = roundN(vals[0], 3);
       }
     }
   }
 
-  const vp: [number, number] = viewports.length > 0 ? viewports[0] : [0, 0];
-  const sortedTex = [...texSizes]
-    .map((s) => s.split("x").map(Number) as [number, number])
-    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-
   return {
-    viewport: vp,
+    viewport: viewports.length > 0 ? viewports[0] : [0, 0],
     draw_calls: drawCalls,
     total_vertices_drawn: totalVerts,
     programs_bound: usedProgs.size,
@@ -211,101 +438,158 @@ function parseRenderDocXml(xmlPath: string): RenderDocFrameSummary {
     has_color_target: hasColorTarget,
     has_lightmap_16x16: hasLightmap16x16,
     has_rain_tex_64x256: hasRainTex64x256,
-    uniform_names_updated: [...uniformNamesUpdated].sort(),
-    texture_sizes: sortedTex,
   };
 }
 
-/**
- * Extracts a compact, replayable S2C Protocol 767 wire slice from raw tapped `wire/*.wire`
- * keeping only the real state-bearing S2C packets that `blood-client --wire` consumes
- * (and counts packets directly from the emitted wire bytes — zero jar constants).
- */
-function extractCompactWire(rawWirePath: string, maxChunks = 25): { bytes: Buffer; counts: Record<string, number> } {
-  const buf = fs.readFileSync(rawWirePath);
-  const KEPT = new Set([0x27, 0x64, 0x5d, 0x5c, 0x13, 0x15, 0x01, 0x22, 0x09, 0x49, 0x47]);
-  const out: Buffer[] = [];
-  const counts: Record<string, number> = {
-    total_frames: 0,
-    chunks: 0,
-    set_time: 0,
-    set_health: 0,
-    set_xp: 0,
-    container_content: 0,
-    container_slot: 0,
-    add_entity: 0,
-    game_event: 0,
-    block_update: 0,
-    section_blocks_update: 0,
-    respawn: 0,
-  };
+interface RawWireFrame {
+  index: number;
+  packetId: number;
+  payload: Buffer;
+  rawFrame: Buffer;
+}
+
+function readRawWireFrames(wirePath: string): RawWireFrame[] {
+  if (!fs.existsSync(wirePath)) return [];
+  const buf = fs.readFileSync(wirePath);
+  const out: RawWireFrame[] = [];
   let pos = 0;
-  let seenChunks = 0;
+  let idx = 0;
   while (pos + 4 <= buf.length) {
     const flen = buf.readUInt32LE(pos);
     pos += 4;
     if (flen === 0 || pos + flen > buf.length) break;
-    const frame = buf.subarray(pos, pos + flen);
+    const rawFrame = buf.subarray(pos, pos + flen);
     pos += flen;
-
-    const lenR = readVarInt(frame, 0);
-    if (!lenR) continue;
-    const pidR = readVarInt(frame, lenR.next);
-    if (!pidR) continue;
-    const pid = pidR.val;
-    if (!KEPT.has(pid)) continue;
-    if (pid === 0x27) {
-      if (seenChunks >= maxChunks) continue;
-      seenChunks++;
-      counts.chunks++;
-    } else if (pid === 0x64) counts.set_time++;
-    else if (pid === 0x5d) counts.set_health++;
-    else if (pid === 0x5c) counts.set_xp++;
-    else if (pid === 0x13) counts.container_content++;
-    else if (pid === 0x15) counts.container_slot++;
-    else if (pid === 0x01) counts.add_entity++;
-    else if (pid === 0x22) counts.game_event++;
-    else if (pid === 0x09) counts.block_update++;
-    else if (pid === 0x49) counts.section_blocks_update++;
-    else if (pid === 0x47) counts.respawn++;
-
-    const hdr = Buffer.alloc(4);
-    hdr.writeUInt32LE(frame.length, 0);
-    out.push(hdr, frame);
-    counts.total_frames++;
+    const lr = readVarInt(rawFrame, 0);
+    if (!lr) continue;
+    const pr = readVarInt(rawFrame, lr.next);
+    if (!pr) continue;
+    out.push({
+      index: idx++,
+      packetId: pr.val,
+      payload: rawFrame.subarray(pr.next),
+      rawFrame,
+    });
   }
-  return { bytes: Buffer.concat(out), counts };
+  return out;
 }
 
-function summarizeMoveTrace(records: any[], baseTag: string) {
-  const start = records.find((r) => r.tag === `${baseTag}_start`);
-  const ticks = records.filter((r) => r.tag === baseTag);
-  if (!start || ticks.length === 0) return null;
-  const last = ticks[ticks.length - 1];
-  const minY = Math.min(...ticks.map((t) => t.pos[1]));
-  const minHealth = Math.min(...ticks.map((t) => t.health));
-  const minAir = Math.min(...ticks.map((t) => t.air));
-  const anyInWater = ticks.some((t) => t.in_water === true);
-  const anyOnGroundEnd = ticks.slice(-3).some((t) => t.on_ground === true);
-  return {
-    ticks_recorded: ticks.length,
-    start_pos: start.pos.map((v: number) => roundN(v, 5)),
-    end_pos: last.pos.map((v: number) => roundN(v, 5)),
-    dx: roundN(last.pos[0] - start.pos[0], 5),
-    dy: roundN(last.pos[1] - start.pos[1], 5),
-    dz: roundN(last.pos[2] - start.pos[2], 5),
-    mid_tick_5_pos: ticks[Math.min(4, ticks.length - 1)].pos.map((v: number) => roundN(v, 5)),
-    end_vel: last.vel.map((v: number) => roundN(v, 5)),
-    min_y: roundN(minY, 5),
-    start_health: roundN(start.health, 3),
-    end_health: roundN(last.health, 3),
-    min_health: roundN(minHealth, 3),
-    fall_damage_taken: roundN(start.health - minHealth, 3),
-    in_water_detected: anyInWater,
-    min_air: minAir,
-    landed: anyOnGroundEnd,
-    sprinting_end: Boolean(last.sprinting),
-  };
+/**
+ * Deterministically slices the exact real Stock Protocol 767 S2C stream up to `endIdx`
+ * for a single live scene:
+ *  - PlayLogin (0x2b) + latest Respawn (0x47) if in Nether/End
+ *  - Deduplicated latest ChunkData (0x27) within radius 4 of player chunk (px, pz)
+ *  - All post-chunk BlockUpdate (0x09) & SectionBlocksUpdate (0x49)
+ *  - Active AddEntity (0x01) / SetEntityData (0x58) / BossEvent (0x0a)
+ *  - Latest SetTime (0x64), GameEvent (0x22) weather/gamemode, SetHealth (0x5d),
+ *    SetExperience (0x5c), SetHeldItem (0x53), SyncPlayerPos (0x40),
+ *    and (for container scenes) OpenScreen (0x33) + ContainerSetContent (0x13).
+ */
+function buildSceneWireSlice(
+  allFrames: RawWireFrame[],
+  endIdx: number,
+  playerX: number,
+  playerZ: number,
+  includeOpenScreen: boolean,
+): { bytes: Buffer; chunks: number; packets: number } {
+  const slice = allFrames.slice(0, Math.min(endIdx, allFrames.length));
+  const playLogin = slice.find((f) => f.packetId === 0x2b);
+  let lastRespawnIdx = -1;
+  for (let i = slice.length - 1; i >= 0; i--) {
+    if (slice[i].packetId === 0x47) { lastRespawnIdx = i; break; }
+  }
+  const dimStart = lastRespawnIdx >= 0 ? lastRespawnIdx : 0;
+
+  const pcx = Math.floor(playerX / 16);
+  const pcz = Math.floor(playerZ / 16);
+
+  // Deduplicate latest ChunkData per (cx, cz) in active dimension within Chebyshev radius <= 4
+  const latestChunk = new Map<string, RawWireFrame>();
+  const latestChunkIdx = new Map<string, number>();
+  for (let i = dimStart; i < slice.length; i++) {
+    const f = slice[i];
+    if (f.packetId === 0x27 && f.payload.length >= 8) {
+      const cx = f.payload.readInt32BE(0);
+      const cz = f.payload.readInt32BE(4);
+      if (Math.abs(cx - pcx) <= 4 && Math.abs(cz - pcz) <= 4) {
+        const key = `${cx},${cz}`;
+        latestChunk.set(key, f);
+        latestChunkIdx.set(key, i);
+      }
+    }
+  }
+  const minChunkIdx = latestChunkIdx.size > 0 ? Math.min(...latestChunkIdx.values()) : dimStart;
+
+  // Collect ordered packets
+  const chosen: RawWireFrame[] = [];
+  if (playLogin) chosen.push(playLogin);
+  if (lastRespawnIdx >= 0) chosen.push(slice[lastRespawnIdx]);
+
+  // Sort chunks deterministically by (cx, cz)
+  const chunkEntries = [...latestChunk.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [, cf] of chunkEntries) chosen.push(cf);
+
+  // Keep latest singleton state packets & all block mutations after chunks
+  let lastPos: RawWireFrame | null = null;
+  let lastTime: RawWireFrame | null = null;
+  let lastHealth: RawWireFrame | null = null;
+  let lastXp: RawWireFrame | null = null;
+  let lastHeld: RawWireFrame | null = null;
+  let lastOpenScreen: RawWireFrame | null = null;
+  let lastInvContent: RawWireFrame | null = null;
+  let lastWinContent: RawWireFrame | null = null;
+  const winDataPkts: RawWireFrame[] = [];
+  let lastMerchantOffers: RawWireFrame | null = null;
+  const gameEventsByKind = new Map<number, RawWireFrame>();
+  const entities: RawWireFrame[] = [];
+  const bossEvents: RawWireFrame[] = [];
+  const blockUpdates: RawWireFrame[] = [];
+
+  for (let i = dimStart; i < slice.length; i++) {
+    const f = slice[i];
+    if (f.packetId === 0x40) lastPos = f;
+    else if (f.packetId === 0x64) lastTime = f;
+    else if (f.packetId === 0x5d) lastHealth = f;
+    else if (f.packetId === 0x5c) lastXp = f;
+    else if (f.packetId === 0x53) lastHeld = f;
+    else if (f.packetId === 0x22 && f.payload.length >= 1) gameEventsByKind.set(f.payload[0], f);
+    else if (f.packetId === 0x01 || f.packetId === 0x42 || f.packetId === 0x58) entities.push(f);
+    else if (f.packetId === 0x0a) bossEvents.push(f);
+    else if (f.packetId === 0x33) { lastOpenScreen = f; winDataPkts.length = 0; lastMerchantOffers = null; }
+    else if (f.packetId === 0x14) winDataPkts.push(f);
+    else if (f.packetId === 0x2d) lastMerchantOffers = f;
+    else if (f.packetId === 0x13 && f.payload.length >= 1) {
+      if (f.payload[0] === 0) lastInvContent = f;
+      else lastWinContent = f;
+    } else if ((f.packetId === 0x09 || f.packetId === 0x49) && i >= minChunkIdx) {
+      blockUpdates.push(f);
+    }
+  }
+
+  for (const bu of blockUpdates) chosen.push(bu);
+  for (const ev of [...gameEventsByKind.entries()].sort((a, b) => a[0] - b[0])) chosen.push(ev[1]);
+  if (lastTime) chosen.push(lastTime);
+  if (lastHealth) chosen.push(lastHealth);
+  if (lastXp) chosen.push(lastXp);
+  if (lastHeld) chosen.push(lastHeld);
+  if (lastInvContent) chosen.push(lastInvContent);
+  if (includeOpenScreen && lastOpenScreen) {
+    chosen.push(lastOpenScreen);
+    if (lastWinContent) chosen.push(lastWinContent);
+    for (const dp of winDataPkts.slice(-16)) chosen.push(dp);
+    if (lastMerchantOffers) chosen.push(lastMerchantOffers);
+  }
+  for (const e of entities.slice(-64)) chosen.push(e);
+  for (const b of bossEvents.slice(-8)) chosen.push(b);
+  if (lastPos) chosen.push(lastPos);
+
+  const out: Buffer[] = [];
+  for (const f of chosen) {
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt32LE(f.rawFrame.length, 0);
+    out.push(hdr, f.rawFrame);
+  }
+  return { bytes: Buffer.concat(out), chunks: chunkEntries.length, packets: chosen.length };
 }
 
 function main() {
@@ -321,23 +605,59 @@ function main() {
     throw new Error(`Raw capture manifest not found: ${manifestPath}. Run truth-pack/capture.ts first.`);
   }
   const rawManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  const fileHashMap = new Map<string, { size: number; sha256: string; abs: string }>();
-  for (const f of rawManifest.files) fileHashMap.set(f.rel, { size: f.size, sha256: f.sha256, abs: f.abs });
+  const fileHashMap = new Map<string, { size: number; sha256: string }>();
+  for (const f of rawManifest.files) fileHashMap.set(f.rel, { size: f.size, sha256: f.sha256 });
 
-  // Extract every scene's GPU frame (RenderDoc .zip.xml) + live JVM engine state (.jsonl)
+  const allPlayFrames = readRawWireFrames(path.join(rawDir, "wire", "session_play.wire"));
+  const cfgRawPath = path.join(rawDir, "wire", "config_registries.wire");
+  const cfgBytes = fs.existsSync(cfgRawPath) ? fs.readFileSync(cfgRawPath) : Buffer.alloc(0);
+
+  fs.mkdirSync(wireOutDir, { recursive: true });
+  const cfgFileName = `${wirePrefix}_config.wire.b64`;
+  fs.writeFileSync(path.join(wireOutDir, cfgFileName), zlib.gzipSync(cfgBytes).toString("base64") + "\n");
+
   const scenes: Record<string, any> = {};
-  for (const sc of rawManifest.scenes as string[]) {
+  const wantedScenes = [...MENU_SCENES, ...LIVE_3D_SCENES];
+
+  for (const sc of wantedScenes) {
     const xmlRel = `gpu/${sc}.zip.xml`;
     const rdcRel = `gpu/${sc}.rdc`;
+    const colorRel = `gpu/${sc}_color.png`;
+    const depthRel = `gpu/${sc}_depth.f32.gz`;
     const stateRel = `state/${sc}.jsonl`;
+
     const xmlAbs = path.join(rawDir, xmlRel);
+    const colorAbs = path.join(rawDir, colorRel);
+    const depthAbs = path.join(rawDir, depthRel);
     const stateAbs = path.join(rawDir, stateRel);
-    if (!fs.existsSync(xmlAbs) || !fs.existsSync(stateAbs)) {
-      throw new Error(`Missing raw capture file for scene '${sc}'`);
+
+    if (!fs.existsSync(xmlAbs) || !fs.existsSync(colorAbs) || !fs.existsSync(stateAbs)) {
+      throw new Error(`Missing raw capture file for scene '${sc}' (xml/color/state)`);
     }
+
     const gpu = parseRenderDocXml(xmlAbs);
-    const stateRecs = readJsonl(stateAbs);
-    const snap = stateRecs.find((r) => r.kind === "scene_snapshot") ?? stateRecs[0];
+    const { w, h, rgb } = decodePngRgb(colorAbs);
+    const framebuffer = analyzeColorFramebuffer(w, h, rgb);
+    const depth = analyzeDepthBuffer(depthAbs, w, h);
+    const snap = readJsonl(stateAbs).find((r) => r.kind === "scene_snapshot") ?? readJsonl(stateAbs)[0];
+
+    let wireInfo: { file: string; chunks: number; packets: number; sha256: string } | null = null;
+    if ((LIVE_3D_SCENES as readonly string[]).includes(sc)) {
+      const mark: number = rawManifest.scene_wire_marks?.[sc] ?? allPlayFrames.length;
+      const px = snap.player?.pos?.[0] ?? 8.5;
+      const pz = snap.player?.pos?.[2] ?? 8.5;
+      const openScreenScenes = new Set(["chest_open", "furnace_screen", "villager_trading"]);
+      const slice = buildSceneWireSlice(allPlayFrames, mark, px, pz, openScreenScenes.has(sc));
+      const fname = `${wirePrefix}_scene_${sc}.wire.gz.b64`;
+      const gz = zlib.gzipSync(slice.bytes);
+      fs.writeFileSync(path.join(wireOutDir, fname), gz.toString("base64") + "\n");
+      wireInfo = {
+        file: fname,
+        chunks: slice.chunks,
+        packets: slice.packets,
+        sha256: sha256Buf(slice.bytes),
+      };
+    }
 
     scenes[sc] = {
       provenance: {
@@ -345,284 +665,73 @@ function main() {
         rdc_sha256: fileHashMap.get(rdcRel)?.sha256 ?? null,
         xml_rel: xmlRel,
         xml_sha256: fileHashMap.get(xmlRel)?.sha256 ?? null,
+        color_rel: colorRel,
+        color_sha256: fileHashMap.get(colorRel)?.sha256 ?? null,
+        depth_rel: fs.existsSync(depthAbs) ? depthRel : null,
+        depth_sha256: fileHashMap.get(depthRel)?.sha256 ?? null,
         state_rel: stateRel,
         state_sha256: fileHashMap.get(stateRel)?.sha256 ?? null,
       },
+      is_world: Boolean(snap.level),
+      camera: snap.camera
+        ? {
+            pos: snap.camera.pos,
+            look: snap.camera.look,
+            yaw_deg: snap.camera.yaw_deg,
+            pitch_deg: snap.camera.pitch_deg,
+            fov_deg: snap.camera.fov_deg,
+          }
+        : null,
+      level: snap.level
+        ? {
+            dimension: snap.level.dimension,
+            day_time: snap.level.day_time,
+            moon_phase: snap.level.moon_phase,
+            rain_level: snap.level.rain_level,
+            thunder_level: snap.level.thunder_level,
+            star_brightness: snap.level.star_brightness,
+            sky_rgb: snap.level.sky_rgb,
+          }
+        : null,
+      biome_id: snap.biome?.id ?? null,
       gpu,
-      window: snap.window ?? null,
-      screen: snap.screen ?? null,
-      camera: snap.camera ?? null,
-      fog_rgb: snap.fog_rgb ?? null,
-      lightmap_sky_0_4_7_11_15: snap.lightmap_block0_sky0_15
-        ? [0, 4, 7, 11, 15].map((i) => snap.lightmap_block0_sky0_15[i])
-        : null,
-      lightmap_block_0_4_7_11_15: snap.lightmap_sky0_block0_15
-        ? [0, 4, 7, 11, 15].map((i) => snap.lightmap_sky0_block0_15[i])
-        : null,
-      level: snap.level ?? null,
-      biome: snap.biome ?? null,
-      particles_count: snap.particles_count_str !== undefined ? Number(snap.particles_count_str) : null,
-      block_entities: snap.block_entities ?? null,
-      player: snap.player ?? null,
-      hit_result: snap.hit_result ?? null,
-      boss_bars: snap.boss_bars ?? [],
-      entity_count: Array.isArray(snap.entities) ? snap.entities.length : 0,
+      framebuffer,
+      depth,
+      wire: wireInfo,
     };
   }
 
-  // Live language & font widths from running TitleScreen JVM
-  const titleSnap = readJsonl(path.join(rawDir, "state", "title_menu.jsonl"))[0];
-  const menus = {
-    language: titleSnap.language,
-    font_widths: titleSnap.font_widths,
-    title_widgets: titleSnap.screen?.widgets ?? [],
-    options_widgets: readJsonl(path.join(rawDir, "state", "options_menu.jsonl"))[0]?.screen?.widgets ?? [],
-  };
+  // Fair same-scene stock FPS benchmark telemetry (reported separately per PLAN.md #9)
+  const fpsRec = readJsonl(path.join(rawDir, "state", "fps_benchmark.jsonl"))[0] ?? null;
 
-  // Live 6 locked camera poses from camera_poses.jsonl
-  const poseRecs = readJsonl(path.join(rawDir, "state", "camera_poses.jsonl"));
-  const camera_poses: Record<string, any> = {};
-  for (const r of poseRecs) {
-    const name = String(r.scene).replace(/^pose_/, "");
-    if (r.camera) {
-      camera_poses[name] = {
-        yaw_deg: r.camera.yaw_deg,
-        pitch_deg: r.camera.pitch_deg,
-        fov_deg: r.camera.fov_deg,
-        look: r.camera.look,
-        left: r.camera.left,
-        right: r.camera.left.map((v: number) => roundN(-v, 6)),
-        up: r.camera.up,
-      };
-    }
-  }
-
-  // Live celestial cycle samples from celestial_cycle.jsonl
-  const celRecs = readJsonl(path.join(rawDir, "state", "celestial_cycle.jsonl"));
-  const celestial_cycle: Record<string, any> = {};
-  for (const r of celRecs) {
-    const tKey = String(r.scene).replace(/^time_/, "");
-    if (r.level) {
-      celestial_cycle[tKey] = {
-        day_time: r.level.day_time,
-        time_of_day: r.level.time_of_day,
-        moon_phase: r.level.moon_phase,
-        sky_darken: r.level.sky_darken,
-        star_brightness: r.level.star_brightness,
-        sky_rgb: r.level.sky_rgb,
-        fog_rgb: r.fog_rgb,
-      };
-    }
-  }
-
-  // Live underground cave blocks from underground_cave.jsonl
-  const caveSnap = readJsonl(path.join(rawDir, "state", "underground_cave.jsonl"))[0];
-  const cave_blocks: Record<string, any> = {};
-  for (const b of caveSnap.sampled_blocks ?? []) {
-    const shortName = String(b.block).replace(/^minecraft:/, "");
-    if (!cave_blocks[shortName]) {
-      cave_blocks[shortName] = {
-        block: b.block,
-        state_id: b.state_id,
-        light_emission: b.light_emission,
-        light_opacity: b.light_opacity,
-        can_occlude: b.can_occlude,
-        blocks_motion: b.blocks_motion,
-        sky_light: b.sky_light,
-        block_light: b.block_light,
-      };
-    }
-  }
-
-  // Live entity hitboxes from combat_mobs.jsonl, nether_dimension.jsonl, end_dimension.jsonl
-  const entity_hitboxes: Record<string, { bb_width: number; bb_height: number; half_width: number; eye_height: number }> = {};
-  for (const fn of ["combat_mobs.jsonl", "nether_dimension.jsonl", "end_dimension.jsonl"]) {
-    const snap = readJsonl(path.join(rawDir, "state", fn))[0];
-    for (const e of snap?.entities ?? []) {
-      const short = String(e.type).replace(/^minecraft:/, "");
-      if (short === "player" || entity_hitboxes[short]) continue;
-      entity_hitboxes[short] = {
-        bb_width: roundN(e.bb_width, 4),
-        bb_height: roundN(e.bb_height, 4),
-        half_width: roundN(e.bb_width * 0.5, 4),
-        eye_height: roundN(e.eye_height, 4),
-      };
-    }
-  }
-
-  // Live tick-by-tick physics traces from physics_traces.jsonl
-  const physRecs = readJsonl(path.join(rawDir, "state", "physics_traces.jsonl"));
-  const physics = {
-    walk_10: summarizeMoveTrace(physRecs, "walk_10"),
-    sprint_10: summarizeMoveTrace(physRecs, "sprint_10"),
-    fall_10blk: summarizeMoveTrace(physRecs, "fall_10blk"),
-    swim_10: summarizeMoveTrace(physRecs, "swim_10"),
-  };
-
-  // Live armor damage & XP curve from combat_mechanics.jsonl
-  const cmRecs = readJsonl(path.join(rawDir, "state", "combat_mechanics.jsonl"));
-  const armorSnap = cmRecs.find((r) => r.scene === "armor_damage_10");
-  const xp_curve: Record<string, number> = {};
-  for (const r of cmRecs) {
-    if (String(r.scene).startsWith("xp_level_") && r.player) {
-      xp_curve[String(r.scene).replace(/^xp_level_/, "")] = r.player.xp_needed_next;
-    }
-  }
-  const combat_mechanics = {
-    armor_damage_10: armorSnap?.player
-      ? {
-          armor: armorSnap.player.armor,
-          health_after_10_mob_attack: armorSnap.player.health,
-          damage_taken: roundN(20.0 - armorSnap.player.health, 4),
-        }
-      : null,
-    xp_needed_by_level: xp_curve,
-  };
-
-  // Live block breaking from building_breaking.jsonl
-  const brkRecs = readJsonl(path.join(rawDir, "state", "building_breaking.jsonl")).filter((r) => r.kind === "break_tick");
-  const breaking = {
-    block: brkRecs[0]?.block ?? null,
-    initial_state_id: brkRecs[0]?.state_id ?? null,
-    ticks_recorded: brkRecs.length,
-    max_destroy_progress: brkRecs.length ? roundN(Math.max(...brkRecs.map((r) => r.destroy_progress)), 5) : 0,
-    broken_to_air: brkRecs.some((r) => r.block === "minecraft:air"),
-    progress_samples: brkRecs.slice(0, 8).map((r) => roundN(r.destroy_progress, 4)),
-  };
-
-  // Compact replayable wire files extracted directly from passively tapped raw wires
-  fs.mkdirSync(wireOutDir, { recursive: true });
-  const wireSession = extractCompactWire(path.join(rawDir, "wire", "session_play.wire"), 16);
-  const wireOw = extractCompactWire(path.join(rawDir, "wire", "overworld_day.wire"), 12);
-  const wireNe = extractCompactWire(path.join(rawDir, "wire", "nether_end.wire"), 12);
-
-  const wireFiles: Record<string, { file: string; bytes: number; sha256: string; counts: Record<string, number> }> = {};
-  for (const [k, w] of [
-    ["session", wireSession],
-    ["overworld_day", wireOw],
-    ["nether_end", wireNe],
-  ] as const) {
-    const fname = `${wirePrefix}_${k}.wire.b64`;
-    const fpath = path.join(wireOutDir, fname);
-    fs.writeFileSync(fpath, w.bytes.toString("base64") + "\n");
-    wireFiles[k] = {
-      file: fname,
-      bytes: w.bytes.length,
-      sha256: sha256Buf(w.bytes),
-      counts: w.counts,
-    };
-  }
-
-  // Live biomes across 6 real biome scenes
-  const biomes: Record<string, any> = {};
-  for (const b of ["desert", "swamp", "forest", "snowy_taiga", "badlands", "ocean"]) {
-    const sc = scenes[`biome_${b}`];
-    if (sc?.biome) {
-      biomes[b] = {
-        ...sc.biome,
-        sky_rgb: sc.level?.sky_rgb ?? null,
-        fog_rgb: sc.fog_rgb ?? null,
-      };
-    }
-  }
-
-  // Live workstation & trading screens
-  const workstations: Record<string, any> = {};
-  for (const wsc of ["crafting_table", "furnace_screen", "anvil_screen", "enchanting_screen", "villager_trading"]) {
-    const sc = scenes[wsc];
-    if (sc?.screen) {
-      workstations[wsc] = {
-        title: sc.screen.title,
-        container_layout: sc.screen.container_layout ?? null,
-        menu_slot_count: sc.screen.menu_slot_count ?? null,
-        furnace: sc.screen.furnace ?? null,
-        merchant_offers: sc.screen.merchant_offers ?? null,
-      };
-    }
-  }
-
-  // Live block entities & particles/fluids
-  const block_entities_scene = {
-    entities: scenes.block_entities?.block_entities ?? [],
-  };
-  const particles_fluids_scene = {
-    particles_count: scenes.particles_fluids?.particles_count ?? 0,
-  };
-
-  // Live crouching pose, dropped item entity, bow draw, and eating food traces
-  const poseSnap = readJsonl(path.join(rawDir, "state", "poses_items_use.jsonl"))[0];
-  const itemEnt = (poseSnap?.entities ?? []).find((e: any) => e.type === "minecraft:item");
-  const itemUseRecs = readJsonl(path.join(rawDir, "state", "item_use.jsonl"));
-  const pickUse = (tag: string) => {
-    const r = itemUseRecs.find((x) => x.scene === tag);
-    if (!r?.player) return null;
-    return {
-      is_using_item: Boolean(r.player.is_using_item),
-      ticks_using_item: r.player.ticks_using_item,
-      use_item_remaining: r.player.use_item_remaining,
-      food: r.player.food,
-      saturation: roundN(r.player.saturation, 3),
-    };
-  };
-  const eatBefore = pickUse("eat_before");
-  const eatMid = pickUse("eat_mid");
-  const eatAfter = pickUse("eat_after");
-  const poses_and_item_use = {
-    crouch: poseSnap?.player
-      ? {
-          pose: poseSnap.player.pose,
-          eye_height: roundN(poseSnap.player.eye_height, 4),
-          bb_width: roundN(poseSnap.player.bb_width, 4),
-          bb_height: roundN(poseSnap.player.bb_height, 4),
-        }
-      : null,
-    dropped_item: itemEnt
-      ? {
-          bb_width: roundN(itemEnt.bb_width, 4),
-          bb_height: roundN(itemEnt.bb_height, 4),
-          half_width: roundN(itemEnt.bb_width * 0.5, 4),
-          eye_height: roundN(itemEnt.eye_height, 4),
-        }
-      : null,
-    bow_draw_10: pickUse("bow_draw_10"),
-    bow_draw_20: pickUse("bow_draw_20"),
-    eat_before: eatBefore,
-    eat_mid: eatMid,
-    eat_after: eatAfter,
-    eat_food_gained: eatBefore && eatAfter ? eatAfter.food - eatBefore.food : null,
-    eat_saturation_gained: eatBefore && eatAfter ? roundN(eatAfter.saturation - eatBefore.saturation, 3) : null,
-  };
+  // Real recorded multiplayer chat & sound activity provenance
+  const chatRec = readJsonl(path.join(rawDir, "state", "chat_log.jsonl"))[0] ?? { messages: [] };
+  const soundRecs = readJsonl(path.join(rawDir, "state", "sound_events.jsonl"));
 
   const truth = {
-    schema: "mc-stock-1.21.1-real-truth-v2",
-    source: "real-running-stock-mojang-1.21.1-client-renderdoc-and-jvm-trace",
+    schema: "mc-stock-1.21.1-external-gpu-truth-v3",
+    source: "real-running-stock-mojang-1.21.1-external-framebuffer-depth-rdc-and-wire",
     world_seed: rawManifest.world_seed,
     recorded_at: rawManifest.recorded_at,
     stock_client_jar: { name: "1.21.1/client.jar", sha1: rawManifest.stock_client_jar?.sha1 ?? null },
     stock_server_jar: { name: "1.21.1/server.jar", sha1: rawManifest.stock_server_jar?.sha1 ?? null },
     raw_manifest_sha256: sha256Buf(fs.readFileSync(manifestPath)),
     raw_file_count: rawManifest.files.length,
-    menus,
-    camera_poses,
-    celestial_cycle,
-    cave_blocks,
-    entity_hitboxes,
-    physics,
-    combat_mechanics,
-    breaking,
-    biomes,
-    workstations,
-    block_entities_scene,
-    particles_fluids_scene,
-    poses_and_item_use,
-    wire: wireFiles,
+    config_wire: { file: cfgFileName, bytes: cfgBytes.length, sha256: sha256Buf(cfgBytes) },
+    stock_fps_telemetry: fpsRec,
+    recorded_multiplayer: {
+      chat_sent: "Hello MC Hyper 1.21.1",
+      chat_received_sample: (chatRec.messages ?? []).filter((m: string) => m.includes("Hello MC Hyper") || m.includes("Wave 2")),
+      unique_sounds_played: new Set(soundRecs.map((s) => s.sound)).size,
+      total_sound_events: soundRecs.length,
+    },
     scenes,
   };
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(truth, null, 2) + "\n");
   console.log(
-    `[extract] Wrote ${outPath} (${fs.statSync(outPath).size} B) from ${rawManifest.files.length} raw stock capture files across ${Object.keys(scenes).length} real scenes.`,
+    `[extract] Wrote ${outPath} (${fs.statSync(outPath).size} B) from ${rawManifest.files.length} raw stock files across ${Object.keys(scenes).length} external-capture scenes.`,
   );
 }
 
