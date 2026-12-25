@@ -685,6 +685,19 @@ pub fn load_remaining_jar_models_and_anims(
             }
         }
     }
+    let (sh_tid, _sh_cut, _sh_tr) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "misc/shadow", 0u8)
+    if sh_tid != TILE_MISSING {
+        reg.tile_entity_shadow = sh_tid
+        // Scale Vanilla `misc/shadow.png` peak alpha to ~0.38 for soft sunlit ground contact shadows
+        let ox = (sh_tid % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+        let oy = (sh_tid / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX
+        for py in 0u32..ATLAS_TILE_PX {
+            for px in 0u32..ATLAS_TILE_PX {
+                let off = (((oy + py).to_u64() * ATLAS_WIDTH.to_u64()) + (ox + px).to_u64()) * 4u64 + 3u64
+                if off < packer.pixels.len() { packer.pixels[off] = ((packer.pixels[off].to_u32() * 96u32) / 255u32).to_u8() }
+            }
+        }
+    }
     if total_block_models > reg.models_parsed { reg.models_parsed = total_block_models }
 }
 
@@ -746,4 +759,52 @@ pub fn discover_default_server_target() -> (str, u16) needs { std.sys.Env, std.s
         }
     }
     ("127.0.0.1", 25565u16)
+}
+
+/// Emits Vanilla `EntityRenderDispatcher.renderShadow` circular ground contact shadows using
+/// Mojang's `assets/minecraft/textures/misc/shadow.png` onto the translucent entity pass.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.renderShadow
+pub fn append_entity_ground_shadows(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    if reg.tile_entity_shadow == 0u32 { return }
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if !is_supported_mob_type(ent.entity_type) || ent.entity_type == ENTITY_TYPE_ITEM || ent.entity_type == ENTITY_TYPE_ENDER_DRAGON || ent.entity_type == ENTITY_TYPE_END_CRYSTAL { continue }
+        let (hw, _h) = entity_hitbox_size(ent.entity_type)
+        let r = hw * 1.25f32
+        let ex = ent.x.to_f32(); let ey = ent.y.to_f32(); let ez = ent.z.to_f32()
+        let bx = floor_f32_to_i32(ex); let bz = floor_f32_to_i32(ez)
+        let by0 = floor_f32_to_i32(ey - 0.05f32)
+        let ground_y = -9999.0f32
+        for dy in 0i32..3i32 {
+            let cy = by0 - dy
+            if reg.is_solid_collider(world.get_block(bx, cy, bz)) { ground_y = (cy + 1).to_f32(); break }
+        }
+        if ground_y < -9000.0f32 { continue }
+        let dist_y = ey - ground_y
+        if dist_y < -0.25f32 || dist_y > 1.25f32 { continue }
+        let sy = ground_y + 0.018f32
+        let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+        let meta = 0u32 | (3u32 << 3u32) | (1u32 << 5u32) | (255u32 << 8u32)
+        let base = mesh.vertices.len().to_u32()
+        mesh.vertices.push(Vertex { x: ex - r, y: sy, z: ez - r, u: 0.0f32, v: 0.0f32, tile_id: reg.tile_entity_shadow, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: ex - r, y: sy, z: ez + r, u: 0.0f32, v: 1.0f32, tile_id: reg.tile_entity_shadow, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: ex + r, y: sy, z: ez + r, u: 1.0f32, v: 1.0f32, tile_id: reg.tile_entity_shadow, packed_color: col, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: ex + r, y: sy, z: ez - r, u: 1.0f32, v: 0.0f32, tile_id: reg.tile_entity_shadow, packed_color: col, packed_meta: meta })
+        mesh.indices.push(base); mesh.indices.push(base + 1u32); mesh.indices.push(base + 2u32)
+        mesh.indices.push(base); mesh.indices.push(base + 2u32); mesh.indices.push(base + 3u32)
+        mesh.greedy_quads += 1u64
+    }
+}
+
+/// Slices a scrolled window of live chat messages (`ChatComponent.scrollChat`).
+/// @derived net/minecraft/client/gui/components/ChatComponent
+pub fn slice_chat_history_window(lines: [str], scroll_up: u64, max_rows: u64) -> Vec<str> {
+    let n = lines.len()
+    if n == 0u64 || max_rows == 0u64 { return [] }
+    let end = if scroll_up >= n { 1u64 } else { n - scroll_up }
+    let start = if end > max_rows { end - max_rows } else { 0u64 }
+    let out: Vec<str> = Vec.with_capacity(end - start)
+    for i in start..end { out.push(lines[i].clone()) }
+    out
 }
