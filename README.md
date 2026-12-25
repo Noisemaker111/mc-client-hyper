@@ -17,16 +17,16 @@ Full measurements and gaps are tracked in: **[blood-client-runtime/README.md](bl
 
 ## Where the client is now
 
-Measured 2026-12-25, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows 1.21.1 draws the first menu on an RTX 3070 about 2.5 minutes after launch, and Continue reaches the title screen, which matches real Java 21 except the splash text and `(Modded)` ([details](blood-client-runtime/README.md#speed)).
+Measured 2026-12-25, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows 1.21.1 draws the first menu on an RTX 3070 about 2.5 minutes after launch, and Continue reaches the title screen, which matches real Java 21 except the splash text (2026-12-24: the `(Modded)` label is gone on 1.21.1 and 26.3) ([details](blood-client-runtime/README.md#speed)).
 
 | Check | 1.21.1 | 26.3 |
 |---|---|---|
 | The game's own LWJGL opens a window, draws, reads the pixel back | **Works**, same line as real Java (GLFW) | **Works**, same line as real Java (SDL) |
 | First menu ("Welcome to Minecraft!") | **Works**, about 12 minutes on a loaded host | **Works**, about 6 minutes on a loaded host |
-| Title screen | **Works** with real assets: same pixels as real Java outside the random splash and a wrong "(Modded)" label | **Works**, looks the same as real Java apart from the same label |
+| Title screen | **Works** with real assets: same pixels as real Java outside the random splash (counted before the `(Modded)` fix) | **Works**, also on Windows (RTX 3070) with the panorama |
 | Singleplayer | Create New World starts the server; world generation did not finish in the 6 minutes it was given | Create New World starts the server; world generation did not finish in 30 minutes |
 | Multiplayer | **Joins the Blood server** on Windows (RTX 3070): walking, placing, breaking and the debug readout match real Java 21. The stock Java server drops it while it loads the server's registries | Not tried |
-| Sound, gameplay | Windows: the sound engine starts (not listened to); only walking and one block tried | Windows: creates its OpenGL device, then crashes in the game's `shaderc.dll` before the title screen |
+| Sound, gameplay | Windows: the sound engine starts (not listened to); only walking and one block tried | Windows: the sound engine starts and the title screen draws; no world entered |
 
 ## The goal
 

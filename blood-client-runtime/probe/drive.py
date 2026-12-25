@@ -59,8 +59,7 @@ KEYS = {"F2": (0x71, 0x3C), "ESC": (0x1B, 0x01), "W": (0x57, 0x11), "F3": (0x72,
 def act(h, what):
     kind, arg = what.split(":", 1)
     if kind == "focus":
-        for m, w in ((0x1C, 1), (0x6, 1), (0x7, 0)):
-            u32.PostMessageW(h, m, w, 0)
+        u32.PostMessageW(h, 0x7, 0, 0)
     elif kind == "mouse":
         down, up, w = (0x201, 0x202, 1) if arg == "left" else (0x204, 0x205, 2)
         u32.PostMessageW(h, down, w, 240 << 16 | 427)
