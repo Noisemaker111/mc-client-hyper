@@ -25,8 +25,8 @@ Measured 2026-12-25, real Mojang `client.jar` and libraries, Linux with a virtua
 | First menu ("Welcome to Minecraft!") | **Works**, about 12 minutes on a loaded host | **Works**, about 6 minutes on a loaded host |
 | Title screen | **Works** with real assets: same pixels as real Java outside the random splash and a wrong "(Modded)" label | **Works**, looks the same as real Java apart from the same label |
 | Singleplayer | Create New World starts the server; world generation did not finish in the 6 minutes it was given | Create New World starts the server; world generation did not finish in 30 minutes |
-| Multiplayer | **Joins the Blood server** on Windows (RTX 3070): world drawn, walk, place, break. The stock Java server drops it while it loads the server's registries | Not tried |
-| Sound, gameplay | Not tried | Not tried |
+| Multiplayer | **Joins the Blood server** on Windows (RTX 3070): walking, placing, breaking and the debug readout match real Java 21. The stock Java server drops it while it loads the server's registries | Not tried |
+| Sound, gameplay | Windows: the sound engine starts (not listened to); only walking and one block tried | Windows: creates its OpenGL device, then crashes in the game's `shaderc.dll` before the title screen |
 
 ## The goal
 
@@ -52,12 +52,12 @@ No Minecraft logic, UI, items or world generation is rewritten by hand. If the g
 
 - LWJGL's Java runs as bytecode and its natives go to the real libraries. `blood-client-runtime/probe/gl-window.sh` proves it against real Java.
 - Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; `blood-jvm`, which the server shares, has to get there.
-- Far too slow to use: 1-2 frames per second in a flat world where real Java does 60, and about 2.5 minutes from launch to a server connection on Windows. Java threads all share one core.
+- Far too slow to use: 1-2 frames per second in a flat world where real Java does 60, and about 2.5 minutes from launch to a server connection on Windows. Process memory in-world is about 3.0 GB against Java's 1.1 GB. Java threads all share one core.
 - Online services fail on 1.21.1 because of speed: the first encryption key takes about 12 seconds, and the server hangs up before the VM sends its greeting.
-- OSHI/JNA system probes fail and sound cannot open on the test host.
+- OSHI/JNA system probes fail; sound cannot open on the Linux test host.
 - The results above were measured on VMs slightly older than the one now locked.
 
-**Not built or not tried yet:** sound, gameplay beyond walking and one block, mods running in-game.
+**Not built or not tried yet:** gameplay beyond walking and one block, hearing the sound, mods running in-game.
 
 Full detail is in [`blood-client-runtime/README.md`](blood-client-runtime/README.md).
 
