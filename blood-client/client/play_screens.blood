@@ -25,6 +25,8 @@ pub const S2C_SET_DISPLAY_OBJECTIVE: i32 = 0x57
 pub const S2C_SET_ENTITY_LINK: i32 = 0x59
 pub const S2C_SET_OBJECTIVE: i32 = 0x5e
 pub const S2C_SET_SCORE: i32 = 0x60
+pub const S2C_UPDATE_ADVANCEMENTS: i32 = 0x74
+pub const S2C_UPDATE_RECIPES: i32 = 0x77
 
 /// Builds Play C2S `PlaceRecipe (0x22)` payload for crafting table / furnace recipe-book clicks.
 /// @derived net/minecraft/network/protocol/game/ServerboundPlaceRecipePacket
@@ -220,6 +222,44 @@ pub fn McClientConn.send_paddle_boat(mut conn: McClientConn, left: bool, right: 
     let p = build_paddle_boat_payload(left, right)
     queue_packet(mut conn.tx, C2S_PADDLE_BOAT, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Computes Vanilla 1.21.1 XP points needed to advance from `level` to `level + 1` (`Player.getXpNeededForNextLevel`).
+/// @derived net/minecraft/world/entity/player/Player.getXpNeededForNextLevel
+pub fn xp_needed_for_next_level(level: i32) -> i32 {
+    if level >= 30 { return 112 + (level - 30) * 9 }
+    if level >= 15 { return 37 + (level - 15) * 5 }
+    7 + level * 2
+}
+
+/// Computes Vanilla 1.21.1 survival block-breaking duration in ticks (`BlockBehaviour.getDestroyProgress`).
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getDestroyProgress
+pub fn compute_tool_dig_ticks(hardness: f32, tool_speed: f32, can_harvest: bool, haste_mult: f32, in_water: bool, on_ground: bool) -> i32 {
+    if hardness < 0.0f32 { return -1 }
+    if hardness == 0.0f32 { return 0 }
+    let spd = tool_speed * haste_mult
+    if in_water { spd *= 0.2f32 }
+    if !on_ground { spd *= 0.2f32 }
+    let div = if can_harvest { 30.0f32 } else { 100.0f32 }
+    let dmg = spd / hardness / div
+    if dmg >= 1.0f32 { return 0 }
+    if dmg <= 1e-6f32 { return 99999 }
+    let t = 1.0f32 / dmg
+    let ti = t.to_i32()
+    if t > ti.to_f32() { ti + 1 } else { ti }
+}
+
+/// Advances one Vanilla 1.21.1 exhaustion/saturation step (`FoodData.tick`), returning `true` if hunger changed.
+/// @derived net/minecraft/world/food/FoodData.tick
+pub fn step_survival_food_exhaustion(mut food: i32, mut saturation: f32, mut exhaust: f32, difficulty: u8) -> bool {
+    if exhaust < 4.0f32 { return false }
+    exhaust -= 4.0f32
+    if saturation > 0.0f32 {
+        saturation = if saturation > 1.0f32 { saturation - 1.0f32 } else { 0.0f32 }
+        return true
+    }
+    if difficulty > 0u8 && food > 0 { food -= 1; return true }
+    false
 }
 
 /// Computes Vanilla 1.21.1 melee attack recharge scale `[0.0, 1.0]` (`Player.getAttackStrengthScale`).
@@ -438,7 +478,7 @@ pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState
         if raw.len() >= 8u64 { combat.block_events += 1u64 }
         return true
     }
-    if pid == S2C_SET_DISPLAY_OBJECTIVE || pid == S2C_SET_OBJECTIVE || pid == S2C_SET_SCORE {
+    if pid == S2C_SET_DISPLAY_OBJECTIVE || pid == S2C_SET_OBJECTIVE || pid == S2C_SET_SCORE || pid == S2C_UPDATE_ADVANCEMENTS || pid == S2C_UPDATE_RECIPES {
         combat.block_events += 1u64
         return true
     }

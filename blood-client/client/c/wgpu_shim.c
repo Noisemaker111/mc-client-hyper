@@ -391,8 +391,7 @@ int32_t wgpu_host_render_frame(const uint8_t *uni, size_t ulen, uint32_t pass_fl
     MapReq mreq = { -1, 0 }; WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT; mcb.mode = WGPUCallbackMode_AllowSpontaneous; mcb.callback = on_map; mcb.userdata1 = &mreq;
     g_api.wgpuBufferMapAsync(g_host.readback_buf, WGPUMapMode_Read, 0, (size_t)g_host.readback_size, mcb); g_api.wgpuDevicePoll(g_host.device, WGPU_TRUE, NULL);
     if (!mreq.done || mreq.status != 0) return -3;
-    const void *mapped = g_api.wgpuBufferGetConstMappedRange(g_host.readback_buf, 0, (size_t)g_host.readback_size);
-    if (!mapped) { g_api.wgpuBufferUnmap(g_host.readback_buf); return -4; }
+    const void *mapped = g_api.wgpuBufferGetConstMappedRange(g_host.readback_buf, 0, (size_t)g_host.readback_size); if (!mapped) { g_api.wgpuBufferUnmap(g_host.readback_buf); return -4; }
     memcpy(out_bgra, mapped, (size_t)g_host.readback_size); g_api.wgpuBufferUnmap(g_host.readback_buf); return 0;
 }
 int32_t wgpu_host_attach_window_win32(uint64_t hinstance, uint64_t hwnd) {
