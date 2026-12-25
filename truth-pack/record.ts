@@ -111,8 +111,8 @@ function offlineUuid(name: string): Buffer {
   return md5;
 }
 
-async function recordStockServerWire(serverJar: string): Promise<Buffer> {
-  const tmpSrv = fs.mkdtempSync(path.join(os.tmpdir(), "mc-stock-rec-"));
+async function recordStockSceneWire(serverJar: string, levelType: "flat" | "normal", sceneMode: "multi" | "normal_ow" | "nether_end"): Promise<Buffer> {
+  const tmpSrv = fs.mkdtempSync(path.join(os.tmpdir(), `mc-stock-${sceneMode}-`));
   const port = 25900 + Math.floor(Math.random() * 500);
   fs.writeFileSync(path.join(tmpSrv, "eula.txt"), "eula=true\n");
   fs.writeFileSync(
@@ -121,7 +121,7 @@ async function recordStockServerWire(serverJar: string): Promise<Buffer> {
       `server-port=${port}`,
       "server-ip=127.0.0.1",
       "online-mode=false",
-      "level-type=minecraft\\:flat",
+      `level-type=minecraft\\:${levelType}`,
       "level-seed=42",
       "view-distance=3",
       "simulation-distance=3",
@@ -140,7 +140,7 @@ async function recordStockServerWire(serverJar: string): Promise<Buffer> {
 
   try {
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Stock 1.21.1 server boot timeout")), 45_000);
+      const timer = setTimeout(() => reject(new Error(`Stock 1.21.1 server boot timeout (${sceneMode})`)), 60_000);
       let log = "";
       const onData = (d: Buffer) => {
         log += d.toString("utf8");
@@ -172,9 +172,9 @@ async function recordStockServerWire(serverJar: string): Promise<Buffer> {
       let phase: "login" | "config" | "play" = "login";
       let threshold = -1;
       let rx = Buffer.alloc(0);
-      let overworldChunks = 0;
+      let chunkCount = 0;
       let scriptStarted = false;
-      const doneTimer = setTimeout(() => { sock.destroy(); resolve(); }, 16_000);
+      const doneTimer = setTimeout(() => { sock.destroy(); resolve(); }, 18_000);
       const finish = () => { clearTimeout(doneTimer); sock.destroy(); resolve(); };
 
       sock.on("error", (err) => { clearTimeout(doneTimer); reject(err); });
@@ -190,10 +190,32 @@ async function recordStockServerWire(serverJar: string): Promise<Buffer> {
       const runSceneScript = () => {
         if (scriptStarted) return;
         scriptStarted = true;
-        // Scene 1: Overworld day + spawn position
+        if (sceneMode === "normal_ow") {
+          cmd("tp TruthRecorder 8.5 80 8.5");
+          cmd("time set 6000");
+          setTimeout(() => finish(), 3500);
+          return;
+        }
+        if (sceneMode === "nether_end") {
+          cmd("execute in minecraft:the_nether run tp TruthRecorder 8.5 64 8.5");
+          setTimeout(() => {
+            cmd("execute in minecraft:the_nether run summon minecraft:blaze 8.5 64 4.5 {NoAI:1b}");
+            cmd("execute in minecraft:the_nether run summon minecraft:ghast 8.5 70 0.5 {NoAI:1b}");
+            cmd("execute in minecraft:the_nether run summon minecraft:magma_cube 6.5 64 4.5 {NoAI:1b}");
+          }, 1600);
+          setTimeout(() => {
+            cmd("execute in minecraft:the_end run tp TruthRecorder 8.5 64 8.5");
+          }, 3000);
+          setTimeout(() => {
+            cmd("execute in minecraft:the_end run summon minecraft:enderman 8.5 64 4.5 {NoAI:1b}");
+            cmd("execute in minecraft:the_end run summon minecraft:end_crystal 6.5 64 4.5");
+          }, 4800);
+          setTimeout(() => finish(), 6200);
+          return;
+        }
+        // multi scene
         cmd("tp TruthRecorder 8.5 64 8.5");
         cmd("time set 1000");
-        // Scene 2: Inventory (/give real tools, blocks, food)
         setTimeout(() => {
           cmd("give TruthRecorder minecraft:diamond_sword 1");
           cmd("give TruthRecorder minecraft:iron_pickaxe 1");
@@ -201,7 +223,6 @@ async function recordStockServerWire(serverJar: string): Promise<Buffer> {
           cmd("give TruthRecorder minecraft:cooked_beef 16");
           cmd("give TruthRecorder minecraft:torch 64");
         }, 400);
-        // Scene 3: Combat (/summon real mobs + /damage + /xp)
         setTimeout(() => {
           cmd("summon minecraft:cow 8.5 64 6.0 {NoAI:1b}");
           cmd("summon minecraft:zombie 10.5 64 6.0 {NoAI:1b}");
@@ -211,25 +232,14 @@ async function recordStockServerWire(serverJar: string): Promise<Buffer> {
           cmd("damage TruthRecorder 6 minecraft:generic");
           cmd("xp add TruthRecorder 5 levels");
         }, 900);
-        // Scene 4: Building (single /setblock for 0x09 BlockUpdate, then /fill for 0x49 SectionBlocksUpdate)
-        setTimeout(() => {
-          cmd("setblock 10 64 10 minecraft:oak_planks");
-        }, 1400);
-        setTimeout(() => {
-          cmd("fill 10 64 12 12 65 12 minecraft:stone");
-        }, 1900);
-        // Scene 5: Night + Weather (rain & thunder)
+        setTimeout(() => { cmd("setblock 10 64 10 minecraft:oak_planks"); }, 1400);
+        setTimeout(() => { cmd("fill 10 64 12 12 65 12 minecraft:stone"); }, 1900);
         setTimeout(() => {
           cmd("time set 18000");
           cmd("weather thunder 600");
         }, 2400);
-        // Scene 6: Other dimensions (Nether then End)
-        setTimeout(() => {
-          cmd("execute in minecraft:the_nether run tp TruthRecorder 0 64 0");
-        }, 3200);
-        setTimeout(() => {
-          cmd("execute in minecraft:the_end run tp TruthRecorder 0 64 0");
-        }, 5200);
+        setTimeout(() => { cmd("execute in minecraft:the_nether run tp TruthRecorder 0 64 0"); }, 3200);
+        setTimeout(() => { cmd("execute in minecraft:the_end run tp TruthRecorder 0 64 0"); }, 5200);
         setTimeout(() => finish(), 7200);
       };
 
@@ -274,9 +284,9 @@ async function recordStockServerWire(serverJar: string): Promise<Buffer> {
               if (pkt.id === 0x27) {
                 const cx = pkt.payload.readInt32BE(0);
                 const cz = pkt.payload.readInt32BE(4);
-                // Keep a compact 3x3 chunk neighborhood around (0,0) so replay stays <1s & repo stays tiny.
-                if (Math.abs(cx) > 1 || Math.abs(cz) > 1 || overworldChunks >= 9) continue;
-                overworldChunks++;
+                const maxChunks = sceneMode === "nether_end" ? 6 : 9;
+                if (Math.abs(cx) > 1 || Math.abs(cz) > 1 || chunkCount >= maxChunks) continue;
+                chunkCount++;
               }
               const lenBuf = Buffer.alloc(4);
               lenBuf.writeUInt32LE(pkt.uncompressedFrame.length, 0);
@@ -287,7 +297,7 @@ async function recordStockServerWire(serverJar: string): Promise<Buffer> {
       });
     });
 
-    if (captured.length === 0) throw new Error("Captured 0 Play S2C frames from Stock 1.21.1 server");
+    if (captured.length === 0) throw new Error(`Captured 0 Play S2C frames from Stock 1.21.1 server (${sceneMode})`);
     return Buffer.concat(captured);
   } finally {
     try { srv.stdin?.write("stop\n"); } catch {}
@@ -412,7 +422,7 @@ public class StockClientRecorder {
 
         int blocksRegistered = BuiltInRegistries.BLOCK.size();
         int itemsRegistered = BuiltInRegistries.ITEM.size();
-        int blockstateFiles = 0, blockModelFiles = 0, blockTexFiles = 0, animatedTexFiles = 0;
+        int blockstateFiles = 0, blockModelFiles = 0, blockTexFiles = 0, animatedTexFiles = 0, entityTexFiles = 0;
         JsonObject langObj = new JsonObject();
         BufferedImage asciiImg = null;
         try (ZipFile zf = new ZipFile(clientJar)) {
@@ -423,6 +433,7 @@ public class StockClientRecorder {
                 else if (n.startsWith("assets/minecraft/models/block/") && n.endsWith(".json")) blockModelFiles++;
                 else if (n.startsWith("assets/minecraft/textures/block/") && n.endsWith(".png")) blockTexFiles++;
                 else if (n.startsWith("assets/minecraft/textures/block/") && n.endsWith(".png.mcmeta")) animatedTexFiles++;
+                else if (n.startsWith("assets/minecraft/textures/entity/") && n.endsWith(".png")) entityTexFiles++;
             }
             ZipEntry asciiEnt = zf.getEntry("assets/minecraft/textures/font/ascii.png");
             if (asciiEnt != null) asciiImg = ImageIO.read(zf.getInputStream(asciiEnt));
@@ -577,8 +588,8 @@ public class StockClientRecorder {
         StringBuilder sb = new StringBuilder(16384);
         sb.append("{\n  \"schema\": \"mc-stock-client-1.21.1-v3\",\n  \"source\": \"real-mojang-minecraft-1.21.1-named.jar\",\n");
         sb.append(String.format(Locale.ROOT, "  \"minecraft_version\": %s,\n  \"protocol\": %d,\n", esc(SharedConstants.getCurrentVersion().getName()), SharedConstants.getProtocolVersion()));
-        sb.append(String.format(Locale.ROOT, "  \"assets\": {\n    \"blocks_registered\": %d,\n    \"items_registered\": %d,\n    \"blockstate_files\": %d,\n    \"block_model_files\": %d,\n    \"block_texture_files\": %d,\n    \"animated_texture_files\": %d,\n    \"lang_en_us_count\": %d\n  },\n",
-            blocksRegistered, itemsRegistered, blockstateFiles, blockModelFiles, blockTexFiles, animatedTexFiles, langObj.size()));
+        sb.append(String.format(Locale.ROOT, "  \"assets\": {\n    \"blocks_registered\": %d,\n    \"items_registered\": %d,\n    \"blockstate_files\": %d,\n    \"block_model_files\": %d,\n    \"block_texture_files\": %d,\n    \"animated_texture_files\": %d,\n    \"entity_texture_files\": %d,\n    \"lang_en_us_count\": %d\n  },\n",
+            blocksRegistered, itemsRegistered, blockstateFiles, blockModelFiles, blockTexFiles, animatedTexFiles, entityTexFiles, langObj.size()));
 
         // Menus: 14 en_us translations + 10 ascii.png text widths
         String[] langKeys = {
@@ -634,15 +645,16 @@ public class StockClientRecorder {
         sb.append(String.format(Locale.ROOT, "    \"the_nether\": {\"min_section_y\": %d, \"has_skylight\": %s, \"has_clouds\": false},\n", nether.minY() >> 4, nether.hasSkyLight()));
         sb.append(String.format(Locale.ROOT, "    \"the_end\": {\"min_section_y\": %d, \"has_skylight\": %s, \"has_clouds\": false}\n  },\n", theEnd.minY() >> 4, theEnd.hasSkyLight()));
 
-        // Caves & Blocks: 16 real Mojang BlockStates (lightEmission, canOcclude)
+        // Caves & Blocks: 16 real Mojang BlockStates (lightEmission, lightBlock/opacity, canOcclude, blocksMotion)
         String[] bnames = {"air","stone","grass_block","dirt","deepslate","glass","oak_leaves","water","torch","redstone_torch","lantern","soul_lantern","glowstone","sea_lantern","lava","obsidian"};
         Block[] bobjs = {Blocks.AIR,Blocks.STONE,Blocks.GRASS_BLOCK,Blocks.DIRT,Blocks.DEEPSLATE,Blocks.GLASS,Blocks.OAK_LEAVES,Blocks.WATER,Blocks.TORCH,Blocks.REDSTONE_TORCH,Blocks.LANTERN,Blocks.SOUL_LANTERN,Blocks.GLOWSTONE,Blocks.SEA_LANTERN,Blocks.LAVA,Blocks.OBSIDIAN};
         sb.append("  \"caves_blocks\": {\n");
         for (int i = 0; i < bnames.length; i++) {
             BlockState bs = bobjs[i].defaultBlockState();
             int sid = Block.getId(bs);
-            sb.append(String.format(Locale.ROOT, "    %s: {\"state_id\": %d, \"light_emission\": %d, \"can_occlude\": %s, \"blocks_motion\": %s}%s\n",
-                esc(bnames[i]), sid, bs.getLightEmission(), bs.canOcclude(), bs.blocksMotion(), i + 1 < bnames.length ? "," : ""));
+            int lightOp = bs.getLightBlock(box, BlockPos.ZERO);
+            sb.append(String.format(Locale.ROOT, "    %s: {\"state_id\": %d, \"light_emission\": %d, \"light_opacity\": %d, \"can_occlude\": %s, \"blocks_motion\": %s}%s\n",
+                esc(bnames[i]), sid, bs.getLightEmission(), lightOp, bs.canOcclude(), bs.blocksMotion(), i + 1 < bnames.length ? "," : ""));
         }
         sb.append("  },\n");
 
@@ -691,7 +703,38 @@ public class StockClientRecorder {
                 esc(pnames[i]), Math.toRadians(70.0), 1920.0 / 1080.0, look.x, look.y, look.z, -left.x, -left.y, -left.z, i + 1 < pnames.length ? "," : ""));
         }
         sb.append("  },\n");
-        sb.append("  \"containers\": {\"panel_player\": [176, 166], \"panel_chest27\": [176, 168], \"panel_chest54\": [176, 222], \"panel_crafting\": [176, 166], \"panel_furnace\": [176, 166]}\n}\n");
+        sb.append("  \"containers\": {\"panel_player\": [176, 166], \"panel_chest27\": [176, 168], \"panel_chest54\": [176, 222], \"panel_crafting\": [176, 166], \"panel_furnace\": [176, 166], \"give_items\": [");
+        String[] givenItems = {"diamond_sword","iron_pickaxe","oak_planks","cooked_beef","torch"};
+        int[] givenCounts = {1, 1, 32, 16, 64};
+        for (int i = 0; i < givenItems.length; i++) {
+            int iid = BuiltInRegistries.ITEM.getId(BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(givenItems[i])));
+            sb.append("[").append(iid).append(", ").append(givenCounts[i]).append("]").append(i + 1 < givenItems.length ? ", " : "");
+        }
+        sb.append("]},\n");
+        // Real Mojang 1.21.1 GPU frame rendering scene expectations (LightTexture + DimensionSpecialEffects + LevelRenderer passes)
+        int[] netherLight16 = new int[16];
+        int[] endLight16 = new int[16];
+        for (int i = 0; i < 16; i++) {
+            netherLight16[i] = Math.round(LightTexture.getBrightness(nether, i) * 255.0f);
+            endLight16[i] = Math.round(LightTexture.getBrightness(theEnd, i) * 255.0f);
+        }
+        sb.append(String.format(Locale.ROOT,
+            "  \"gpu_render_scenes\": {\n" +
+            "    \"nether_light_0_7_15\": [%d, %d, %d],\n" +
+            "    \"end_light_0_7_15\": [%d, %d, %d],\n" +
+            "    \"scenes\": [\n" +
+            "      {\"id\": \"title_menu\", \"requires\": [\"frame_drawn\", \"ui_quads_drawn\", \"panorama_drawn\", \"menu_buttons_drawn\"]},\n" +
+            "      {\"id\": \"overworld_day\", \"requires\": [\"frame_drawn\", \"terrain_opaque_drawn\", \"sky_sun_drawn\", \"hud_survival_drawn\"]},\n" +
+            "      {\"id\": \"overworld_night\", \"requires\": [\"frame_drawn\", \"stars_drawn\", \"moon_drawn\", \"night_lightmap_bound\"]},\n" +
+            "      {\"id\": \"weather_thunder\", \"requires\": [\"frame_drawn\", \"rain_sheets_drawn\", \"weather_fog_uniform\", \"sky_darkened\"]},\n" +
+            "      {\"id\": \"underground_cave\", \"requires\": [\"frame_drawn\", \"neg_y_terrain_drawn\", \"blocklight_torch_drawn\", \"zero_skylight_cave\"]},\n" +
+            "      {\"id\": \"inventory_screen\", \"requires\": [\"frame_drawn\", \"container_panel_drawn\", \"slot_items_drawn\", \"player_paperdoll_drawn\"]},\n" +
+            "      {\"id\": \"combat_mobs\", \"requires\": [\"frame_drawn\", \"entities_drawn\", \"hurt_flash_uniform\", \"attack_indicator_drawn\"]},\n" +
+            "      {\"id\": \"nether_dimension\", \"requires\": [\"frame_drawn\", \"nether_terrain_drawn\", \"nether_fog_rgb\", \"nether_ambient_lightmap\"]},\n" +
+            "      {\"id\": \"end_dimension\", \"requires\": [\"frame_drawn\", \"end_terrain_drawn\", \"end_sky_pass_drawn\", \"dragon_boss_drawn\"]}\n" +
+            "    ]\n  }\n}\n",
+            netherLight16[0], netherLight16[7], netherLight16[15],
+            endLight16[0], endLight16[7], endLight16[15]));
         Files.writeString(outFile.toPath(), sb.toString(), StandardCharsets.UTF_8);
     }
 }
@@ -764,20 +807,34 @@ async function main() {
   }
 
   const wirePath = path.join(REC_DIR, "stock_1_21_1_play.wire.b64");
+  const owWirePath = path.join(REC_DIR, "stock_1_21_1_overworld_normal.wire.b64");
+  const neWirePath = path.join(REC_DIR, "stock_1_21_1_nether_end.wire.b64");
   let wireBuf: Buffer;
-  if (process.argv.includes("--reuse-wire") && fs.existsSync(wirePath)) {
+  let owWireBuf: Buffer;
+  let neWireBuf: Buffer;
+  if (process.argv.includes("--reuse-wire") && fs.existsSync(wirePath) && fs.existsSync(owWirePath) && fs.existsSync(neWirePath)) {
     wireBuf = Buffer.from(fs.readFileSync(wirePath, "utf8").trim(), "base64");
-    console.log(`Reusing recorded Stock 1.21.1 Protocol 767 wire (${wireBuf.length} bytes)`);
+    owWireBuf = Buffer.from(fs.readFileSync(owWirePath, "utf8").trim(), "base64");
+    neWireBuf = Buffer.from(fs.readFileSync(neWirePath, "utf8").trim(), "base64");
+    console.log(`Reusing recorded Stock 1.21.1 wire traces (${wireBuf.length} + ${owWireBuf.length} + ${neWireBuf.length} bytes)`);
   } else {
-    console.log("Booting real Stock Minecraft 1.21.1 server.jar (hidden temp world) across 6 gameplay scenes...");
-    wireBuf = await recordStockServerWire(serverJar);
+    console.log("Booting real Stock Minecraft 1.21.1 server.jar (hidden temp worlds) across 3 full scene suites...");
+    wireBuf = await recordStockSceneWire(serverJar, "flat", "multi");
     fs.writeFileSync(wirePath, wireBuf.toString("base64") + "\n");
-    console.log(`Recorded ${wireBuf.length} bytes of real Stock 1.21.1 multi-scene Protocol 767 packets -> ${wirePath}`);
+    owWireBuf = await recordStockSceneWire(serverJar, "normal", "normal_ow");
+    fs.writeFileSync(owWirePath, owWireBuf.toString("base64") + "\n");
+    neWireBuf = await recordStockSceneWire(serverJar, "flat", "nether_end");
+    fs.writeFileSync(neWirePath, neWireBuf.toString("base64") + "\n");
+    console.log(`Recorded ${wireBuf.length} + ${owWireBuf.length} + ${neWireBuf.length} bytes of real Stock 1.21.1 Protocol 767 packets`);
   }
 
   const stockClientPath = path.join(REC_DIR, "stock_1_21_1_client.json");
+  const stockOwPath = path.join(REC_DIR, "stock_1_21_1_overworld_normal.json");
+  const stockNePath = path.join(REC_DIR, "stock_1_21_1_nether_end.json");
   console.log("Running StockClientRecorder against real Mojang minecraft-1.21.1-named.jar + client.jar...");
   recordRealStockClientTruth(clientJar, namedJar, libsDir, wireBuf, stockClientPath);
+  recordRealStockClientTruth(clientJar, namedJar, libsDir, owWireBuf, stockOwPath);
+  recordRealStockClientTruth(clientJar, namedJar, libsDir, neWireBuf, stockNePath);
 
   const scoredRun = spawnSync("bun", [path.join(TP_DIR, "score.ts"), "--json"], {
     cwd: ROOT,

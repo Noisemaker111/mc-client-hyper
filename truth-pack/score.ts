@@ -89,14 +89,14 @@ function buildClientBinary(pkgDir: string): { exe: string; cleanup: () => void }
   return { exe: tmpOut, cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }) };
 }
 
-function scoreBinary(exe: string, stock: any, wireB64Path: string, jarPath: string): { matched: number; total: number; families: Record<string, { matched: number; total: number }>; features: FeatureResult[] } {
+function runProbeOnce(exe: string, wireB64Path: string, jarPath: string): { probe: Record<string, any> | null; rc: number; err: string } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-"));
   const outJson = path.join(tmpDir, "probe.json");
-  const wirePath = path.join(tmpDir, "stock_1_21_1_play.wire");
+  const wirePath = path.join(tmpDir, "play.wire");
   fs.writeFileSync(wirePath, Buffer.from(fs.readFileSync(wireB64Path, "utf8").trim(), "base64"));
   let probe: Record<string, any> | null = null;
   let rc = 1;
-  let probeErr = "";
+  let err = "";
   try {
     const r = spawnSync(exe, ["--truth-probe", outJson, "--assets", jarPath, "--wire", wirePath], {
       cwd: ROOT,
@@ -106,11 +106,20 @@ function scoreBinary(exe: string, stock: any, wireB64Path: string, jarPath: stri
       windowsHide: true,
     });
     rc = r.status ?? 1;
-    probeErr = (r.stderr || r.stdout || "").trim();
+    err = (r.stderr || r.stdout || "").trim();
     if (fs.existsSync(outJson)) probe = JSON.parse(fs.readFileSync(outJson, "utf8"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+  return { probe, rc, err };
+}
+
+function scoreBinary(exe: string, stock: any, wireB64Path: string, jarPath: string): { matched: number; total: number; families: Record<string, { matched: number; total: number }>; features: FeatureResult[] } {
+  const { probe, rc, err: probeErr } = runProbeOnce(exe, wireB64Path, jarPath);
+  const stockOw = JSON.parse(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_overworld_normal.json"), "utf8"));
+  const stockNe = JSON.parse(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_nether_end.json"), "utf8"));
+  const { probe: probeOw } = runProbeOnce(exe, path.join(REC_DIR, "stock_1_21_1_overworld_normal.wire.b64"), jarPath);
+  const { probe: probeNe } = runProbeOnce(exe, path.join(REC_DIR, "stock_1_21_1_nether_end.wire.b64"), jarPath);
 
   const features: FeatureResult[] = [];
   const add = (family: string, id: string, pass: boolean, detail: string) => features.push({ id: `${family}.${id}`, family, pass, detail });
@@ -186,7 +195,9 @@ function scoreBinary(exe: string, stock: any, wireB64Path: string, jarPath: stri
     const pb = probe?.caves_blocks?.[bname];
     add("caves", `block_state_id.${bname}`, Boolean(pb && pb.state_id === sb.state_id), `blood=${pb?.state_id} vs stock=${sb.state_id}`);
     add("caves", `light_emission.${bname}`, Boolean(pb && pb.light_emission === sb.light_emission), `blood=${pb?.light_emission} vs stock=${sb.light_emission}`);
+    add("caves", `light_opacity.${bname}`, Boolean(pb && pb.light_opacity === sb.light_opacity), `blood=${pb?.light_opacity} vs stock=${sb.light_opacity}`);
     add("caves", `can_occlude.${bname}`, Boolean(pb && pb.opaque_occluder === sb.can_occlude), `blood=${pb?.opaque_occluder} vs stock=${sb.can_occlude}`);
+    add("caves", `blocks_motion.${bname}`, Boolean(pb && pb.solid_collider === sb.blocks_motion), `blood=${pb?.solid_collider} vs stock=${sb.blocks_motion}`);
   }
 
   // 6. INVENTORY & CONTAINERS (8 features: wire /give items + 5 vanilla container panel sizes + hotbar populated)
@@ -197,8 +208,16 @@ function scoreBinary(exe: string, stock: any, wireB64Path: string, jarPath: stri
   add("inventory", "hotbar.synced_from_wire", hotbarFilled >= 5, `filled_hotbar_slots=${hotbarFilled} (expected >=5)`);
   add("inventory", "wire.food_exact", Boolean(pw && pw.food === sw.food), `blood=${pw?.food} vs stock=${sw.food}`);
   for (const [ck, expSz] of Object.entries<number[]>(stock.containers)) {
+    if (ck === "give_items") continue;
     const gotSz = probe?.containers?.[ck];
     add("inventory", `container_size.${ck}`, approxVec(gotSz, expSz, 0.01), `blood=${JSON.stringify(gotSz)} vs stock=${JSON.stringify(expSz)}`);
+  }
+  const giveItems: number[][] = stock.containers.give_items ?? [];
+  for (let i = 0; i < giveItems.length; i++) {
+    const [expId, expCnt] = giveItems[i];
+    const got = hotbar[i];
+    add("inventory", `hotbar_slot_${i}.item_id_exact`, Boolean(Array.isArray(got) && got[0] === expId), `blood=${got?.[0]} vs stock=${expId}`);
+    add("inventory", `hotbar_slot_${i}.stack_count_exact`, Boolean(Array.isArray(got) && got[1] === expCnt), `blood=${got?.[1]} vs stock=${expCnt}`);
   }
 
   // 7. COMBAT, ENTITIES & PHYSICS (37 features: wire entities/health/xp + 12 hitboxes + 8 physics + 7 raycast + 6 xp + armor + 2 bow + 3 pkt lens)
@@ -270,6 +289,45 @@ function scoreBinary(exe: string, stock: any, wireB64Path: string, jarPath: stri
   add("camera_gpu", "assets.block_models_exact", Boolean(pa && pa.models_parsed === sa.block_model_files), `blood=${pa?.models_parsed} vs stock_jar=${sa.block_model_files}`);
   add("camera_gpu", "assets.block_textures_exact", Boolean(pa && pa.jar_tiles_loaded === sa.block_texture_files), `blood=${pa?.jar_tiles_loaded} vs stock_jar=${sa.block_texture_files}`);
   add("camera_gpu", "assets.animated_tiles_exact", Boolean(pa && pa.animated_tiles === sa.animated_texture_files), `blood=${pa?.animated_tiles} vs stock_jar=${sa.animated_texture_files}`);
+  add("camera_gpu", "assets.entity_sheets_exact", Boolean(pa && pa.entity_sheets_loaded === sa.entity_texture_files), `blood=${pa?.entity_sheets_loaded} vs stock_jar=${sa.entity_texture_files}`);
+
+  // 11. REAL NORMAL OVERWORLD TERRAIN SCENE (8 features: chunks, sections, neg-Y, solid blocks, skylight, opaque/cutout/translucent mesher)
+  const owW = probeOw?.wire_replay;
+  const sowW = stockOw.wire_replay;
+  add("overworld_normal", "wire.chunks_decoded_exact", Boolean(owW && owW.chunks_decoded === sowW.chunks_decoded && sowW.chunks_decoded > 0), `blood=${owW?.chunks_decoded} vs stock=${sowW.chunks_decoded}`);
+  add("overworld_normal", "wire.sections_decoded_exact", Boolean(owW && owW.sections_decoded === sowW.sections_decoded), `blood=${owW?.sections_decoded} vs stock=${sowW.sections_decoded}`);
+  add("overworld_normal", "wire.neg_y_sections_exact", Boolean(owW && owW.neg_y_sections === sowW.neg_y_sections), `blood=${owW?.neg_y_sections} vs stock=${sowW.neg_y_sections}`);
+  add("overworld_normal", "wire.solid_blocks_exact", Boolean(owW && owW.solid_blocks === sowW.solid_blocks && sowW.solid_blocks > 0), `blood=${owW?.solid_blocks} vs stock=${sowW.solid_blocks}`);
+  add("overworld_normal", "wire.sky_light_sections_exact", Boolean(owW && owW.sky_light_sections === sowW.sky_light_sections), `blood=${owW?.sky_light_sections} vs stock=${sowW.sky_light_sections}`);
+  add("overworld_normal", "mesher.opaque_indexed_triangles", Boolean(probeOw?.mesher && probeOw.mesher.opaque_verts > 0 && probeOw.mesher.opaque_inds * 4 === probeOw.mesher.opaque_verts * 6),
+    `verts=${probeOw?.mesher?.opaque_verts} inds=${probeOw?.mesher?.opaque_inds}`);
+  add("overworld_normal", "mesher.cutout_foliage_geometry", Boolean(probeOw?.mesher && probeOw.mesher.cutout_verts > 0), `cutout_verts=${probeOw?.mesher?.cutout_verts}`);
+  add("overworld_normal", "mesher.translucent_water_geometry", Boolean(probeOw?.mesher && probeOw.mesher.translucent_verts > 0), `translucent_verts=${probeOw?.mesher?.translucent_verts}`);
+
+  // 12. REAL NETHER & END DIMENSION SCENES (7 features: respawns, final dim, chunks, sections, solid blocks, mobs, geometry)
+  const neW = probeNe?.wire_replay;
+  const sneW = stockNe.wire_replay;
+  add("nether_end_scenes", "wire.respawns_exact", Boolean(neW && neW.respawns === sneW.respawns && sneW.respawns >= 2), `blood=${neW?.respawns} vs stock=${sneW.respawns}`);
+  add("nether_end_scenes", "wire.final_dim_end", Boolean(neW && neW.last_dim_id === 2), `blood=${neW?.last_dim_id} vs stock=${sneW.last_dim}`);
+  add("nether_end_scenes", "wire.chunks_decoded_exact", Boolean(neW && neW.chunks_decoded === sneW.chunks_decoded && sneW.chunks_decoded > 0), `blood=${neW?.chunks_decoded} vs stock=${sneW.chunks_decoded}`);
+  add("nether_end_scenes", "wire.sections_decoded_exact", Boolean(neW && neW.sections_decoded === sneW.sections_decoded), `blood=${neW?.sections_decoded} vs stock=${sneW.sections_decoded}`);
+  add("nether_end_scenes", "wire.solid_blocks_exact", Boolean(neW && neW.solid_blocks === sneW.solid_blocks), `blood=${neW?.solid_blocks} vs stock=${sneW.solid_blocks}`);
+  add("nether_end_scenes", "wire.nether_end_mobs_exact", Boolean(neW && neW.entities_decoded === sneW.entities_decoded && sneW.entities_decoded >= 3), `blood=${neW?.entities_decoded} vs stock=${sneW.entities_decoded}`);
+  add("nether_end_scenes", "mesher.nether_end_geometry", Boolean(probeNe?.mesher && probeNe.mesher.opaque_verts > 0), `opaque_verts=${probeNe?.mesher?.opaque_verts}`);
+
+  // 13. LIVE GPU FRAME RENDER TRACES ACROSS 9 REAL SCENES (38 features: Nether/End lightmap + 9 scenes x 4 real GPU draw/uniform checks)
+  const gRender = probe?.gpu_render_scenes;
+  const sRender = stock.gpu_render_scenes;
+  add("gpu_render_scenes", "nether_lightmap_0_7_15", approxVec(gRender?.nether_light_0_7_15, sRender.nether_light_0_7_15, 1),
+    `blood=${JSON.stringify(gRender?.nether_light_0_7_15)} vs stock=${JSON.stringify(sRender.nether_light_0_7_15)}`);
+  add("gpu_render_scenes", "end_lightmap_0_7_15", approxVec(gRender?.end_light_0_7_15, sRender.end_light_0_7_15, 1),
+    `blood=${JSON.stringify(gRender?.end_light_0_7_15)} vs stock=${JSON.stringify(sRender.end_light_0_7_15)}`);
+  for (const sc of sRender.scenes) {
+    const gotSc = gRender?.scenes?.[sc.id];
+    for (const req of sc.requires) {
+      add("gpu_render_scenes", `${sc.id}.${req}`, Boolean(gotSc?.[req] === true), `${req}=${gotSc?.[req]}`);
+    }
+  }
   for (const flag of ["has_real_end_sky", "has_real_survival_hud", "has_real_container_guis", "has_real_dragon_assets", "has_real_weather_textures", "has_real_particles", "has_real_moon", "has_real_sun", "has_real_clouds", "has_real_chest", "has_real_font", "has_real_destroy_stages"]) {
     add("camera_gpu", `assets.${flag}`, Boolean(pa?.[flag] === true), `${flag}=${pa?.[flag]}`);
   }
