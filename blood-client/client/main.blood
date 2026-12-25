@@ -1364,40 +1364,35 @@ priv fn run_interactive_window_client(
         mining.step_walk_bob(hspeed, phys.on_ground && !phys.flying, dt)
 
         let hit_opt = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+        let ent_max_d = match hit_opt { .Some(h) => if h.dist < ENTITY_REACH_BLOCKS { h.dist } else { ENTITY_REACH_BLOCKS }, .None => ENTITY_REACH_BLOCKS }
+        let ent_hit = raycast_entities(world, cam.position, cam.forward(), ent_max_d, conn.entity_id)
         let is_creative = conn.game_mode == 1u8
         if !ui_open {
-            if is_creative {
+            if conn.got_health && conn.health <= 0.0f32 && (st.lmb_clicked || st.up) && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_respawn_request()
+            } else if st.lmb_clicked && ent_hit is .Some(eh) {
+                mining.trigger_swing()
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_attack_entity(eh.entity_id, phys.sneaking) }
+            } else if st.rmb_clicked && ent_hit is .Some(eh) {
+                mining.trigger_swing()
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_interact_entity(eh.entity_id, phys.sneaking) }
+            } else if is_creative {
                 let _ = mining.step_dig(false, .None, dt)
-                if hit_opt is .Some(hit) {
-                    if st.lmb_clicked {
-                        mining.trigger_swing()
-                        let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR)
-                        blocks_broken += 1u64
-                        if connected && conn.phase == ClientPhase.Play {
-                            connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id)
-                        }
-                    }
+                if hit_opt is .Some(hit) && st.lmb_clicked {
+                    mining.trigger_swing()
+                    let _ = world.set_block(hit.bx, hit.by, hit.bz, STATE_AIR)
+                    blocks_broken += 1u64
+                    if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
                 }
             } else {
-                // Timed Vanilla survival breaking (`StartDig -> destroy_stage_0..9 -> FinishDig` or `AbortDig`)
                 let dig_act = mining.step_dig(st.lmb_held && st.captured, hit_opt, dt)
                 match dig_act {
-                    MiningAction.StartDig { bx, by, bz, face_id } => {
-                        if connected && conn.phase == ClientPhase.Play {
-                            connected = conn.send_start_dig(bx, by, bz, face_id)
-                        }
-                    },
-                    MiningAction.AbortDig { bx, by, bz, face_id } => {
-                        if connected && conn.phase == ClientPhase.Play {
-                            connected = conn.send_abort_dig(bx, by, bz, face_id)
-                        }
-                    },
+                    MiningAction.StartDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_start_dig(bx, by, bz, face_id) } },
+                    MiningAction.AbortDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
                     MiningAction.FinishDig { bx, by, bz, face_id } => {
                         let _ = world.set_block(bx, by, bz, STATE_AIR)
                         blocks_broken += 1u64
-                        if connected && conn.phase == ClientPhase.Play {
-                            connected = conn.send_finish_dig(bx, by, bz, face_id)
-                        }
+                        if connected && conn.phase == ClientPhase.Play { connected = conn.send_finish_dig(bx, by, bz, face_id) }
                     },
                     MiningAction.Idle => {},
                 }

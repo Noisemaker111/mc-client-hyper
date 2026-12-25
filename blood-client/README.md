@@ -46,7 +46,8 @@ blood build voxel_client.main -o build/voxel_client
 
 ## Measured Results (RTX 3070, 1920×1080, Thin C FFI + Pure-Blood WGSL)
 
-- **Quality gates**: `blood test` **40/40 passed**, `blood check` OK, `check_blood_client_parity.py` **21/21 passed**, `derived-audit` **0 blocking smells**, `wgpu_shim.c` shrunk `2,060 -> 917` lines (`-1,143` C lines).
+- **Quality gates**: `blood test` **41/41 passed**, `blood check` OK, `check_blood_client_parity.py` **21/21 passed**, `derived-audit` **0 blocking smells** (`.derived-baseline.json` ratcheted down `534 -> 508`; `shaders.blood`, `viewmodel.blood`, `weather.blood`, `gpu_ffi.blood`, `combat.blood` all 100% derived / 0 smells), `wgpu_shim.c` shrunk `2,060 -> 917` lines (`-1,143` C lines).
+- **Interactive combat & respawn (`client/combat.blood`)**: Protocol 767 `Interact (0x16)` melee attack & entity interaction + `SwingArm (0x36)`, `ClientCommand (0x09)` survival respawn, and slab ray-vs-entity AABB raycasting (`raycast_entities`) wired into the native Win32 interactive loop.
 - **`[LIVE-STOCK]` Real Mojang `1.21.1/server.jar` (offline-mode, `seed=123456789`, survival `gm=0`, `--demo-edit` live raycast break/place acknowledged `acks=1`) on NVIDIA GeForce RTX 3070 (1920×1080)**:
   - **Native startup**: `assets=100.5 ms`, `gpu_init=709.8 ms` (**`0.81 s`** client boot), `connect=1.8 ms`, `light_mesh_upload=218.6 ms` (Stock server streamed 95 chunks in `4.41 s`).
   - **World & parity**: `95` chunks (`2,280` sections, `595` meshed, `3,015,756` solid blocks), `11` registries, `wire_biomes=true`, `108` live wire entities (`3,056` mob quads), `338,100` tris (`183,014` opaque, `129,570` cutout, `25,516` translucent), `ContainerSetContent` synced (`has_server_inventory=true`, true 1:1 empty survival hotbar & hand), `3,741` packets in / `39` out.

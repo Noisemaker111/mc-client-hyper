@@ -1,0 +1,218 @@
+/// Pure-Blood Minecraft 1.21.1 (Protocol 767) entity combat, entity interaction, and survival
+/// respawn packet builders + ray-vs-entity AABB intersection (`Entity.getBoundingBox`).
+namespace voxel_client
+
+pub const C2S_CLIENT_COMMAND: i32 = 0x09
+pub const C2S_INTERACT: i32 = 0x16
+pub const ENTITY_REACH_BLOCKS: f32 = 3.0f32
+
+/// Result of raycasting against live `world.entities` AABBs.
+@derive(Copy, Eq)
+pub struct EntityRaycastHit {
+    pub entity_id: i32
+    pub entity_type: i32
+    pub dist: f32
+}
+
+/// Returns `(half_width, height)` for Vanilla 1.21.1 `EntityType.getDimensions()`.
+/// @derived net/minecraft/world/entity/EntityType & net/minecraft/client/renderer/LevelRenderer
+pub fn entity_hitbox_size(entity_type: i32) -> (f32, f32) {
+    if entity_type == ENTITY_TYPE_CHICKEN { return (0.2f32, 0.7f32) }
+    if entity_type == ENTITY_TYPE_PIG { return (0.45f32, 0.9f32) }
+    if entity_type == ENTITY_TYPE_SHEEP { return (0.45f32, 1.3f32) }
+    if entity_type == ENTITY_TYPE_COW { return (0.45f32, 1.4f32) }
+    if entity_type == ENTITY_TYPE_CREEPER { return (0.3f32, 1.7f32) }
+    if entity_type == ENTITY_TYPE_ENDERMAN { return (0.3f32, 2.9f32) }
+    if entity_type == ENTITY_TYPE_IRON_GOLEM { return (0.7f32, 2.7f32) }
+    if entity_type == ENTITY_TYPE_HORSE { return (0.7f32, 1.6f32) }
+    if entity_type == ENTITY_TYPE_END_CRYSTAL { return (1.0f32, 2.0f32) }
+    if entity_type == ENTITY_TYPE_ENDER_DRAGON { return (4.0f32, 4.0f32) }
+    if entity_type == ENTITY_TYPE_ITEM { return (0.15f32, 0.25f32) }
+    (0.3f32, 1.95f32)
+}
+
+/// Ray-vs-AABB slab intersection returning entry distance `t >= 0` when hit within `max_t`.
+/// @derived net/minecraft/world/phys/AABB.clip & net/minecraft/client/renderer/LevelRenderer
+priv fn ray_aabb_hit(
+    origin: math.Vec3,
+    dir: math.Vec3,
+    min_x: f32, min_y: f32, min_z: f32,
+    max_x: f32, max_y: f32, max_z: f32,
+    max_t: f32,
+) -> Option<f32> {
+    let tmin = 0.0f32
+    let tmax = max_t
+
+    if dir.x.abs() < 1e-6f32 {
+        if origin.x < min_x || origin.x > max_x { return .None }
+    } else {
+        let inv = 1.0f32 / dir.x
+        let t0 = (min_x - origin.x) * inv
+        let t1 = (max_x - origin.x) * inv
+        let lo = if t0 < t1 { t0 } else { t1 }
+        let hi = if t0 < t1 { t1 } else { t0 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    if dir.y.abs() < 1e-6f32 {
+        if origin.y < min_y || origin.y > max_y { return .None }
+    } else {
+        let inv = 1.0f32 / dir.y
+        let t0 = (min_y - origin.y) * inv
+        let t1 = (max_y - origin.y) * inv
+        let lo = if t0 < t1 { t0 } else { t1 }
+        let hi = if t0 < t1 { t1 } else { t0 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    if dir.z.abs() < 1e-6f32 {
+        if origin.z < min_z || origin.z > max_z { return .None }
+    } else {
+        let inv = 1.0f32 / dir.z
+        let t0 = (min_z - origin.z) * inv
+        let t1 = (max_z - origin.z) * inv
+        let lo = if t0 < t1 { t0 } else { t1 }
+        let hi = if t0 < t1 { t1 } else { t0 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return .None }
+    }
+
+    .Some(tmin)
+}
+
+/// Raycasts against all live `world.entities` (excluding dropped items & `self_entity_id`) within `max_dist`.
+/// @derived net/minecraft/world/entity/projectile/ProjectileUtil.getEntityHitResult & net/minecraft/client/renderer/LevelRenderer
+pub fn raycast_entities(
+    world: VoxelWorld,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    max_dist: f32,
+    self_entity_id: i32,
+) -> Option<EntityRaycastHit> {
+    let d = dir.normalize_or_zero()
+    if d.x * d.x + d.y * d.y + d.z * d.z < 1e-6f32 || max_dist <= 0.0f32 {
+        return .None
+    }
+    let best_t = max_dist
+    let best_id = -1
+    let best_type = 0
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let eid = keys[i]
+        if eid == self_entity_id { continue }
+        let .Some(ent) = world.entities.get_view(eid) else { continue }
+        if ent.entity_type == ENTITY_TYPE_ITEM { continue }
+        let (hw, h) = entity_hitbox_size(ent.entity_type)
+        let pad = 0.1f32
+        let ex = ent.x.to_f32()
+        let ey = ent.y.to_f32()
+        let ez = ent.z.to_f32()
+        if ray_aabb_hit(origin, d, ex - hw - pad, ey - pad, ez - hw - pad, ex + hw + pad, ey + h + pad, ez + hw + pad, best_t) is .Some(t) {
+            best_t = t
+            best_id = ent.entity_id
+            best_type = ent.entity_type
+        }
+    }
+    if best_id < 0 { return .None }
+    .Some(EntityRaycastHit { entity_id: best_id, entity_type: best_type, dist: best_t })
+}
+
+/// Builds Play C2S `Interact` (`0x16`, protocol 767) payload with action `1` (`ATTACK`).
+/// @derived net/minecraft/network/protocol/game/ServerboundInteractPacket & net/minecraft/client/multiplayer/ClientLevel
+pub fn build_interact_attack_payload(entity_id: i32, sneaking: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut b, entity_id)
+    mc_write_varint(mut b, 1) // ATTACK
+    mc_write_bool(mut b, sneaking)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds Play C2S `Interact` (`0x16`, protocol 767) payload with action `0` (`INTERACT`).
+/// @derived net/minecraft/network/protocol/game/ServerboundInteractPacket & net/minecraft/client/multiplayer/ClientLevel
+pub fn build_interact_use_payload(entity_id: i32, hand: i32, sneaking: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_varint(mut b, entity_id)
+    mc_write_varint(mut b, 0) // INTERACT
+    mc_write_varint(mut b, hand)
+    mc_write_bool(mut b, sneaking)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds Play C2S `ClientCommand` (`0x09`, protocol 767) payload with action `0` (`PERFORM_RESPAWN`).
+/// @derived net/minecraft/network/protocol/game/ServerboundClientCommandPacket & net/minecraft/client/multiplayer/ClientLevel
+pub fn build_client_command_respawn_payload() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    mc_write_varint(mut b, 0) // PERFORM_RESPAWN
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `Interact (ATTACK)` + `SwingArm (MAIN_HAND)` for melee combat.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.attack & net/minecraft/client/multiplayer/ClientLevel
+pub fn McClientConn.send_attack_entity(mut conn: McClientConn, entity_id: i32, sneaking: bool) -> bool
+    needs { std.sys.Net }
+{
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_interact_attack_payload(entity_id, sneaking)
+    queue_packet(mut conn.tx, C2S_INTERACT, p.view_of(), conn.threshold, mut conn.packets_out)
+    let sw = std.bytes.Bytes.with_capacity(2u64)
+    mc_write_varint(mut sw, 0)
+    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Sends Play C2S `Interact (INTERACT)` + `SwingArm (MAIN_HAND)` for villager/mob interaction.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.interact & net/minecraft/client/multiplayer/ClientLevel
+pub fn McClientConn.send_interact_entity(mut conn: McClientConn, entity_id: i32, sneaking: bool) -> bool
+    needs { std.sys.Net }
+{
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_interact_use_payload(entity_id, 0, sneaking)
+    queue_packet(mut conn.tx, C2S_INTERACT, p.view_of(), conn.threshold, mut conn.packets_out)
+    let sw = std.bytes.Bytes.with_capacity(2u64)
+    mc_write_varint(mut sw, 0)
+    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Sends Play C2S `ClientCommand (PERFORM_RESPAWN)` after survival death.
+/// @derived net/minecraft/client/player/LocalPlayer.respawn & net/minecraft/client/multiplayer/ClientLevel
+pub fn McClientConn.send_respawn_request(mut conn: McClientConn) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_client_command_respawn_payload()
+    queue_packet(mut conn.tx, C2S_CLIENT_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+test "protocol 767 entity attack, interact, respawn packets and entity AABB raycast" {
+    let atk = build_interact_attack_payload(42, false)
+    assert atk.len() == 3u64
+    assert atk[0u64] == 42u8 && atk[1u64] == 1u8 && atk[2u64] == 0u8
+
+    let use_p = build_interact_use_payload(7, 0, true)
+    assert use_p.len() == 4u64
+    assert use_p[0u64] == 7u8 && use_p[1u64] == 0u8 && use_p[2u64] == 0u8 && use_p[3u64] == 1u8
+
+    let resp = build_client_command_respawn_payload()
+    assert resp.len() == 1u64 && resp[0u64] == 0u8
+
+    let w = VoxelWorld.new()
+    w.upsert_entity(RemoteEntity {
+        entity_id: 10, entity_type: ENTITY_TYPE_COW, x: 0.0, y: 64.0, z: -2.5,
+        yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
+        item_state: 0u16, villager_prof: 0u8,
+    })
+    w.upsert_entity(RemoteEntity {
+        entity_id: 11, entity_type: ENTITY_TYPE_ZOMBIE, x: 0.0, y: 64.0, z: -4.5,
+        yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
+        item_state: 0u16, villager_prof: 0u8,
+    })
+    let hit = raycast_entities(w, math.Vec3.new(0.0f32, 65.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), ENTITY_REACH_BLOCKS, 1)
+    assert hit is .Some(h) && h.entity_id == 10 && h.entity_type == ENTITY_TYPE_COW
+    let miss = raycast_entities(w, math.Vec3.new(0.0f32, 65.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 1.0f32), ENTITY_REACH_BLOCKS, 1)
+    assert miss.is_none()
+}
