@@ -226,30 +226,22 @@ static void init_layouts_and_resources(void) {
     e[2].binding = 2; e[2].visibility = WGPUShaderStage_Fragment; e[2].sampler.type = WGPUSamplerBindingType_Filtering;
     e[3].binding = 3; e[3].visibility = WGPUShaderStage_Fragment; e[3].texture.sampleType = WGPUTextureSampleType_Depth; e[3].texture.viewDimension = WGPUTextureViewDimension_2D;
     e[4].binding = 4; e[4].visibility = WGPUShaderStage_Fragment; e[4].sampler.type = WGPUSamplerBindingType_Comparison;
-    WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT; bgld.entryCount = 3; bgld.entries = e;
-    g_host.bgl = g_api.wgpuDeviceCreateBindGroupLayout(g_host.device, &bgld);
-    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_host.bgl;
-    g_host.pipe_layout = g_api.wgpuDeviceCreatePipelineLayout(g_host.device, &pld);
-    bgld.entryCount = 5; g_host.main_bgl = g_api.wgpuDeviceCreateBindGroupLayout(g_host.device, &bgld);
-    pld.bindGroupLayouts = &g_host.main_bgl; g_host.main_pipe_layout = g_api.wgpuDeviceCreatePipelineLayout(g_host.device, &pld);
+    WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT; bgld.entryCount = 3; bgld.entries = e; g_host.bgl = g_api.wgpuDeviceCreateBindGroupLayout(g_host.device, &bgld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_host.bgl; g_host.pipe_layout = g_api.wgpuDeviceCreatePipelineLayout(g_host.device, &pld);
+    bgld.entryCount = 5; g_host.main_bgl = g_api.wgpuDeviceCreateBindGroupLayout(g_host.device, &bgld); pld.bindGroupLayouts = &g_host.main_bgl; g_host.main_pipe_layout = g_api.wgpuDeviceCreatePipelineLayout(g_host.device, &pld);
     g_host.uniform_buf = create_buf(384, WGPUBufferUsage_Uniform, NULL, 0);
     g_host.shadow_tex = make_tex2d(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, WGPUTextureFormat_Depth32Float, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding, &g_host.shadow_view);
-    g_host.shadow_sampler = make_sampler(WGPUFilterMode_Linear, WGPUCompareFunction_LessEqual);
-    g_host.sampler = make_sampler(WGPUFilterMode_Nearest, WGPUCompareFunction_Undefined);
+    g_host.shadow_sampler = make_sampler(WGPUFilterMode_Linear, WGPUCompareFunction_LessEqual); g_host.sampler = make_sampler(WGPUFilterMode_Nearest, WGPUCompareFunction_Undefined);
 }
-
 int32_t wgpu_host_init(uint32_t width, uint32_t height) {
     int lrc = load_wgpu_api(); if (lrc != 0) return lrc;
     wgpu_host_shutdown(); if (!width || !height) return -1;
-    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    if (!(g_host.instance = g_api.wgpuCreateInstance(&idesc))) return -2;
+    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT; if (!(g_host.instance = g_api.wgpuCreateInstance(&idesc))) return -2;
     WGPURequestAdapterOptions aopt = WGPU_REQUEST_ADAPTER_OPTIONS_INIT; aopt.powerPreference = WGPUPowerPreference_HighPerformance;
-    AdapterReq areq = { NULL, 0 };
-    WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT; acb.mode = WGPUCallbackMode_AllowSpontaneous; acb.callback = on_adapter; acb.userdata1 = &areq;
+    AdapterReq areq = { NULL, 0 }; WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT; acb.mode = WGPUCallbackMode_AllowSpontaneous; acb.callback = on_adapter; acb.userdata1 = &areq;
     g_api.wgpuInstanceRequestAdapter(g_host.instance, &aopt, acb);
     if (!areq.adapter) { aopt.forceFallbackAdapter = WGPU_TRUE; g_api.wgpuInstanceRequestAdapter(g_host.instance, &aopt, acb); }
-    if (!areq.adapter) return -3;
-    g_host.adapter = areq.adapter;
+    if (!(g_host.adapter = areq.adapter)) return -3;
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
     if (g_api.wgpuAdapterGetInfo(g_host.adapter, &info) == WGPUStatus_Success) {
         size_t n = info.device.length < sizeof(g_host.adapter_name) ? info.device.length : sizeof(g_host.adapter_name) - 1;
@@ -257,12 +249,10 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
         g_host.adapter_name[n] = '\0'; g_api.wgpuAdapterInfoFreeMembers(info);
     }
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT; ddesc.label = sv("mc_hyper_blood_device");
-    DeviceReq dreq = { NULL, 0 };
-    WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT; dcb.mode = WGPUCallbackMode_AllowSpontaneous; dcb.callback = on_device; dcb.userdata1 = &dreq;
+    DeviceReq dreq = { NULL, 0 }; WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT; dcb.mode = WGPUCallbackMode_AllowSpontaneous; dcb.callback = on_device; dcb.userdata1 = &dreq;
     g_api.wgpuAdapterRequestDevice(g_host.adapter, &ddesc, dcb);
-    if (!dreq.device) return -4;
-    g_host.device = dreq.device; g_host.queue = g_api.wgpuDeviceGetQueue(g_host.device);
-    init_layouts_and_resources();
+    if (!(g_host.device = dreq.device)) return -4;
+    g_host.queue = g_api.wgpuDeviceGetQueue(g_host.device); init_layouts_and_resources();
     return g_host.shadow_tex ? create_render_targets(width, height) : -22;
 }
 
