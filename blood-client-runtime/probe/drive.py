@@ -2,7 +2,7 @@
 
 usage: drive.py <log> <seconds> <script> <argv...>
 <script> is `;`-separated `at=action`, `at` seconds after launch: `click:x,y` (client pixels), `key:F2`,
-`hold:W:seconds`, `mouse:left|right` (a tap), `focus:on`. With DRIVE_AFTER="<file>|<text>" set, `at` counts from the moment
+`hold:W:seconds`, `mouse:left|right`, `focus:on`. With DRIVE_AFTER="<file>|<text>" set, `at` counts from the moment
 <file> contains <text> instead.
 """
 import ctypes as C, ctypes.wintypes as W, msvcrt, os, subprocess, sys, time
@@ -39,7 +39,7 @@ def window(pid):
         u32.GetWindowThreadProcessId(W.HWND(h), C.byref(owner))
         name = C.create_unicode_buffer(64)
         u32.GetClassNameW(W.HWND(h), name, 64)
-        if owner.value == pid and name.value.startswith("GLFW"):
+        if owner.value == pid and name.value.startswith(("GLFW", "SDL")):
             r = W.RECT()
             u32.GetClientRect(W.HWND(h), C.byref(r))
             title = C.create_unicode_buffer(64)
@@ -59,7 +59,8 @@ KEYS = {"F2": (0x71, 0x3C), "ESC": (0x1B, 0x01), "W": (0x57, 0x11), "F3": (0x72,
 def act(h, what):
     kind, arg = what.split(":", 1)
     if kind == "focus":
-        u32.PostMessageW(h, 0x7, 0, 0)
+        for m, w in ((0x1C, 1), (0x6, 1), (0x7, 0)):
+            u32.PostMessageW(h, m, w, 0)
     elif kind == "mouse":
         down, up, w = (0x201, 0x202, 1) if arg == "left" else (0x204, 0x205, 2)
         u32.PostMessageW(h, down, w, 240 << 16 | 427)
