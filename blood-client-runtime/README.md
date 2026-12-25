@@ -45,7 +45,9 @@ The client is a bytecode interpreter, so startup is slow: 4-12x slower than HotS
 | `build.sh`, VM at `95724af48` | 22.9 s |
 | `build.sh`, VM at `971efaed6` | 19.7-21.6 s |
 
-Use `build.sh` for anything timed; it takes about a minute. A whole boot has not been timed with these builds and is still expected to take several minutes, far from the 90 s goal.
+Those rows used an interpreter-only VM. The VM now compiles hot loops and does not count compiled bytecodes, so later builds are timed by boot milestones. `build.sh` at `5d5c6e311` (plain calls no longer recurse), one `probe` run each on a hidden desktop: LWJGL starts and the vanilla resource reload begins 98-105 s after launch. No frame has been drawn or read back, so the 90 s goal is not met.
+
+Use `build.sh` for anything timed; it takes about 90 s.
 
 ## Windows
 
