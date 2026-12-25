@@ -151,6 +151,66 @@ pub fn decode_ogg_vorbis_pcm16(ogg: [u8], max_frames: u64) -> (Vec<u8>, u32, u32
     (trimmed, sr, ch, written, total)
 }
 
+/// Pure-Blood Vanilla 1.21.1 3D spatial sound attenuation & stereo panning (`SoundEngine.calculateVolume`).
+/// Returns `(left_gain, right_gain)` in `[0.0, 1.0]` for a sound at `(sx, sy, sz)` heard by a listener at `(lx, ly, lz)` with `yaw_rad`.
+/// @derived net/minecraft/client/sounds/SoundEngine.play
+pub fn compute_spatial_stereo_gain(
+    lx: f32, ly: f32, lz: f32, yaw_rad: f32,
+    sx: f32, sy: f32, sz: f32, volume: f32,
+) -> (f32, f32) {
+    let dx = sx - lx; let dy = sy - ly; let dz = sz - lz
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let range = if volume > 1.0f32 { 16.0f32 * volume } else { 16.0f32 }
+    if dist >= range || volume <= 0.0f32 { return (0.0f32, 0.0f32) }
+    let atten = (1.0f32 - dist / range) * (if volume > 1.0f32 { 1.0f32 } else { volume })
+    if dist < 0.01f32 { return (atten, atten) }
+    let rx = std.f32.cos(yaw_rad); let rz = std.f32.sin(yaw_rad)
+    let pan = (dx * rx + dz * rz) / dist
+    let pan_c = if pan < -1.0f32 { -1.0f32 } else if pan > 1.0f32 { 1.0f32 } else { pan }
+    let lg = atten * (0.5f32 * (1.0f32 - pan_c) + 0.5f32)
+    let rg = atten * (0.5f32 * (1.0f32 + pan_c) + 0.5f32)
+    (if lg > 1.0f32 { 1.0f32 } else { lg }, if rg > 1.0f32 { 1.0f32 } else { rg })
+}
+
+/// Mixes a mono 16-bit LE PCM source into an interleaved stereo 16-bit LE output buffer with
+/// linear pitch resampling and `(left_gain, right_gain)` spatial panning.
+/// @derived net/minecraft/client/sounds/ChannelAccess & net/minecraft/client/sounds/SoundEngine
+pub fn mix_mono_pcm16_into_stereo(
+    src_le: [u8],
+    pitch: f32,
+    left_gain: f32,
+    right_gain: f32,
+    mut dst_stereo_le: [u8],
+) -> u64 {
+    let src_frames = src_le.len() / 2u64
+    let dst_frames = dst_stereo_le.len() / 4u64
+    if src_frames == 0u64 || dst_frames == 0u64 || pitch <= 0.01f32 { return 0u64 }
+    let written: u64 = 0u64
+    for i in 0u64..dst_frames {
+        let pos = i.to_f32() * pitch
+        let idx0 = pos.to_u64()
+        if idx0 >= src_frames { break }
+        let idx1 = if idx0 + 1u64 < src_frames { idx0 + 1u64 } else { idx0 }
+        let frac = pos - idx0.to_f32()
+        let s0 = (src_le[idx0 * 2u64].to_u16() | (src_le[idx0 * 2u64 + 1u64].to_u16() << 8u16)).to_i16().to_f32()
+        let s1 = (src_le[idx1 * 2u64].to_u16() | (src_le[idx1 * 2u64 + 1u64].to_u16() << 8u16)).to_i16().to_f32()
+        let samp = s0 + (s1 - s0) * frac
+        let off = i * 4u64
+        let cur_l = (dst_stereo_le[off].to_u16() | (dst_stereo_le[off + 1u64].to_u16() << 8u16)).to_i16().to_i32()
+        let cur_r = (dst_stereo_le[off + 2u64].to_u16() | (dst_stereo_le[off + 3u64].to_u16() << 8u16)).to_i16().to_i32()
+        let nl = cur_l + (samp * left_gain).to_i32()
+        let nr = cur_r + (samp * right_gain).to_i32()
+        let cl = (if nl < -32768 { -32768 } else if nl > 32767 { 32767 } else { nl }).to_i16().to_u16()
+        let cr = (if nr < -32768 { -32768 } else if nr > 32767 { 32767 } else { nr }).to_i16().to_u16()
+        dst_stereo_le[off] = (cl & 0xffu16).to_u8()
+        dst_stereo_le[off + 1u64] = ((cl >> 8u16) & 0xffu16).to_u8()
+        dst_stereo_le[off + 2u64] = (cr & 0xffu16).to_u8()
+        dst_stereo_le[off + 3u64] = ((cr >> 8u16) & 0xffu16).to_u8()
+        written += 1u64
+    }
+    written
+}
+
 /// Parses a Mojang asset index JSON (`{"objects": {"minecraft/sounds/...": {"hash": "...", "size": ...}}}`)
 /// using pure-Blood `std.json.Cursor` and extracts the SHA-1 object hashes for all requested `wanted_keys`.
 /// Resolves Mojang `assets/indexes/*.json` object SHA-1 hashes for sound keys.

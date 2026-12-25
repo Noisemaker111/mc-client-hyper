@@ -43,6 +43,7 @@ pub const S2C_SET_TITLE_TEXT: i32 = 0x65
 pub const S2C_SET_TITLES_ANIMATION: i32 = 0x66
 pub const S2C_SOUND_ENTITY: i32 = 0x67
 pub const S2C_SOUND: i32 = 0x68
+pub const S2C_STOP_SOUND: i32 = 0x6c
 pub const S2C_TAKE_ITEM_ENTITY: i32 = 0x6f
 pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
 pub const MOB_EFFECT_SPEED: i32 = 0
@@ -113,6 +114,8 @@ pub struct CombatSyncState {
     pub difficulty: u8
     pub difficulty_locked: bool
     pub block_events: u64
+    pub online_players: u32
+    pub stop_sound_events: u64
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -159,6 +162,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
         attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32,
         simulation_distance: 10u8, difficulty: 2u8, difficulty_locked: false, block_events: 0u64,
+        online_players: 1u32, stop_sound_events: 0u64,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
@@ -718,6 +722,188 @@ pub fn apply_light_update_packet(raw: [u8], mut world: VoxelWorld) -> u64 fails 
     updated
 }
 
+/// Handles world-sync, border, title, attribute, light, explosion, particle, and player-info Play S2C packets.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+priv fn apply_world_sync_play_packet(
+    pid: i32,
+    raw: [u8],
+    local_eid: i32,
+    mut combat: CombatSyncState,
+    mut chat_messages: Vec<str>,
+    mut world: VoxelWorld,
+) -> bool {
+    if pid == S2C_EXPLODE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((ex, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((ey, p2)) {
+                if (try mc_read_f64_be(raw, p2)) is .Ok((ez, p3)) {
+                    if (try mc_read_f32_be(raw, p3)) is .Ok((_pow, p4)) {
+                        if (try mc_read_varint(raw, p4)) is .Ok((cnt, cur)) {
+                            combat.explosion_events += 1u64
+                            let cx = floor_f32_to_i32(ex.to_f32()); let cy = floor_f32_to_i32(ey.to_f32()); let cz = floor_f32_to_i32(ez.to_f32())
+                            let lim = if cnt < 0 { 0u64 } else if cnt > 4096 { 4096u64 } else { cnt.to_u64() }
+                            for _ in 0u64..lim {
+                                if cur + 3u64 > raw.len() { break }
+                                let dx = raw[cur].to_i8().to_i32(); let dy = raw[cur + 1u64].to_i8().to_i32(); let dz = raw[cur + 2u64].to_i8().to_i32()
+                                let _ = world.set_block(cx + dx, cy + dy, cz + dz, STATE_AIR)
+                                cur += 3u64
+                            }
+                            if (try mc_read_f32_be(raw, cur)) is .Ok((kx, k1)) {
+                                if (try mc_read_f32_be(raw, k1)) is .Ok((ky, k2)) {
+                                    if (try mc_read_f32_be(raw, k2)) is .Ok((kz, _k3)) {
+                                        if kx != 0.0f32 || ky != 0.0f32 || kz != 0.0f32 {
+                                            combat.pending_vel = math.Vec3.new(kx * 20.0f32, ky * 20.0f32, kz * 20.0f32)
+                                            combat.has_pending_vel = true
+                                        }
+                                    }
+                                }
+                            }
+                            combat.has_break_burst = true; combat.break_bx = cx; combat.break_by = cy; combat.break_bz = cz
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_LEVEL_PARTICLES {
+        if raw.len() >= 45u64 {
+            if (try mc_read_f64_be(raw, 1u64)) is .Ok((px, p1)) {
+                if (try mc_read_f64_be(raw, p1)) is .Ok((py, p2)) {
+                    if (try mc_read_f64_be(raw, p2)) is .Ok((pz, _p3)) {
+                        combat.particle_events += 1u64
+                        combat.has_break_burst = true
+                        combat.break_bx = floor_f32_to_i32(px.to_f32()); combat.break_by = floor_f32_to_i32(py.to_f32()); combat.break_bz = floor_f32_to_i32(pz.to_f32())
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_LIGHT_UPDATE {
+        if (try apply_light_update_packet(raw, mut world)) is .Ok(cnt) { combat.light_updates += cnt }
+        return true
+    }
+    if pid == S2C_SET_SIMULATION_DISTANCE {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((sd, _p1)) {
+            combat.simulation_distance = (if sd < 2 { 2 } else if sd > 32 { 32 } else { sd }).to_u8()
+        }
+        return true
+    }
+    if pid == S2C_CHANGE_DIFFICULTY {
+        if raw.len() >= 2u64 { combat.difficulty = raw[0u64]; combat.difficulty_locked = raw[1u64] != 0u8 }
+        return true
+    }
+    if pid == S2C_BLOCK_EVENT { if raw.len() >= 10u64 { combat.block_events += 1u64 }; return true }
+    if pid == S2C_STOP_SOUND { combat.stop_sound_events += 1u64; return true }
+    if pid == S2C_PLAYER_INFO_UPDATE {
+        if (try mc_read_u8(raw, 0u64)) is .Ok((actions, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((cnt, _p2)) {
+                if (actions & 1u8) != 0u8 && cnt > 0 { combat.online_players += cnt.to_u32() }
+            }
+        }
+        return true
+    }
+    if pid == S2C_PLAYER_INFO_REMOVE {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((cnt, _p1)) {
+            if cnt > 0 {
+                let sub = cnt.to_u32()
+                combat.online_players = if combat.online_players > sub { combat.online_players - sub } else { 0u32 }
+            }
+        }
+        return true
+    }
+    if pid == S2C_UPDATE_ATTRIBUTES {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
+                combat.attr_updates += 1u64
+                let lim = if cnt < 0 { 0u64 } else if cnt > 64 { 64u64 } else { cnt.to_u64() }
+                for _ in 0u64..lim {
+                    let .Ok((aid, a1)) = try mc_read_varint(raw, cur) else { break }
+                    let .Ok((base_v, a2)) = try mc_read_f64_be(raw, a1) else { break }
+                    let .Ok((mcnt, mcur)) = try mc_read_varint(raw, a2) else { break }
+                    let add_sum = 0.0; let mul_base = 0.0; let mul_tot = 1.0
+                    let mlim = if mcnt < 0 { 0u64 } else if mcnt > 64 { 64u64 } else { mcnt.to_u64() }
+                    cur = mcur
+                    for _ in 0u64..mlim {
+                        let .Ok((_mid, r1)) = try mc_read_string(raw, cur) else { break }
+                        let .Ok((amt, r2)) = try mc_read_f64_be(raw, r1) else { break }
+                        let .Ok((op, r3)) = try mc_read_u8(raw, r2) else { break }
+                        if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
+                        cur = r3
+                    }
+                    if eid == local_eid {
+                        let val = ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32()
+                        if aid == 17 {
+                            let sc = val / 0.1f32
+                            combat.attr_speed_scale = if sc < 0.1f32 { 0.1f32 } else if sc > 4.0f32 { 4.0f32 } else { sc }
+                        } else if aid == 16 && val >= 1.0f32 { combat.max_health = val }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_ACTION_BAR_TEXT || pid == S2C_SET_TITLE_TEXT || pid == S2C_SET_SUBTITLE_TEXT {
+        combat.title_events += 1u64
+        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) && !txt.is_empty() {
+            let tag = if pid == S2C_SET_ACTION_BAR_TEXT { "[Action] " } else if pid == S2C_SET_TITLE_TEXT { "[Title] " } else { "[Subtitle] " }
+            chat_messages.push("${tag}${txt}")
+            if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+        }
+        return true
+    }
+    if pid == S2C_SET_TITLES_ANIMATION {
+        if (try mc_read_i32_be(raw, 0u64)) is .Ok((fi, p1)) {
+            if (try mc_read_i32_be(raw, p1)) is .Ok((st, p2)) {
+                if (try mc_read_i32_be(raw, p2)) is .Ok((fo, _p3)) {
+                    combat.title_events += 1u64
+                    combat.title_fade_in = fi; combat.title_stay = st; combat.title_fade_out = fo
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_INITIALIZE_BORDER {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((bz, p2)) {
+                if (try mc_read_f64_be(raw, p2)) is .Ok((_old_d, p3)) {
+                    if (try mc_read_f64_be(raw, p3)) is .Ok((new_d, _p4)) {
+                        combat.border_updates += 1u64
+                        combat.border_cx = bx; combat.border_cz = bz
+                        if new_d > 2.0 { combat.border_half_size = new_d * 0.5 }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_CENTER {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((bz, _p2)) {
+                combat.border_updates += 1u64; combat.border_cx = bx; combat.border_cz = bz
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_SIZE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((diam, _p1)) {
+            combat.border_updates += 1u64
+            if diam > 2.0 { combat.border_half_size = diam * 0.5 }
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_LERP_SIZE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((_old_d, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((new_d, _p2)) {
+                combat.border_updates += 1u64
+                if new_d > 2.0 { combat.border_half_size = new_d * 0.5 }
+            }
+        }
+        return true
+    }
+    false
+}
+
 /// Applies Play S2C combat/sync packets (`SetChunkCacheRadius`, `SetEntityMotion`, `HurtAnimation`,
 /// `DamageEvent`, `SetEquipment`) to live client state and tracked remote entities.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
@@ -870,162 +1056,7 @@ pub fn apply_combat_play_packet(
         }
         return true
     }
-    if pid == S2C_EXPLODE {
-        if (try mc_read_f64_be(raw, 0u64)) is .Ok((ex, p1)) {
-            if (try mc_read_f64_be(raw, p1)) is .Ok((ey, p2)) {
-                if (try mc_read_f64_be(raw, p2)) is .Ok((ez, p3)) {
-                    if (try mc_read_f32_be(raw, p3)) is .Ok((_pow, p4)) {
-                        if (try mc_read_varint(raw, p4)) is .Ok((cnt, cur)) {
-                            combat.explosion_events += 1u64
-                            let cx = floor_f32_to_i32(ex.to_f32()); let cy = floor_f32_to_i32(ey.to_f32()); let cz = floor_f32_to_i32(ez.to_f32())
-                            let lim = if cnt < 0 { 0u64 } else if cnt > 4096 { 4096u64 } else { cnt.to_u64() }
-                            for _ in 0u64..lim {
-                                if cur + 3u64 > raw.len() { break }
-                                let dx = raw[cur].to_i8().to_i32(); let dy = raw[cur + 1u64].to_i8().to_i32(); let dz = raw[cur + 2u64].to_i8().to_i32()
-                                let _ = world.set_block(cx + dx, cy + dy, cz + dz, STATE_AIR)
-                                cur += 3u64
-                            }
-                            if (try mc_read_f32_be(raw, cur)) is .Ok((kx, k1)) {
-                                if (try mc_read_f32_be(raw, k1)) is .Ok((ky, k2)) {
-                                    if (try mc_read_f32_be(raw, k2)) is .Ok((kz, _k3)) {
-                                        if kx != 0.0f32 || ky != 0.0f32 || kz != 0.0f32 {
-                                            combat.pending_vel = math.Vec3.new(kx * 20.0f32, ky * 20.0f32, kz * 20.0f32)
-                                            combat.has_pending_vel = true
-                                        }
-                                    }
-                                }
-                            }
-                            combat.has_break_burst = true; combat.break_bx = cx; combat.break_by = cy; combat.break_bz = cz
-                        }
-                    }
-                }
-            }
-        }
-        return true
-    }
-    if pid == S2C_LEVEL_PARTICLES {
-        if raw.len() >= 45u64 {
-            if (try mc_read_f64_be(raw, 1u64)) is .Ok((px, p1)) {
-                if (try mc_read_f64_be(raw, p1)) is .Ok((py, p2)) {
-                    if (try mc_read_f64_be(raw, p2)) is .Ok((pz, _p3)) {
-                        combat.particle_events += 1u64
-                        combat.has_break_burst = true
-                        combat.break_bx = floor_f32_to_i32(px.to_f32()); combat.break_by = floor_f32_to_i32(py.to_f32()); combat.break_bz = floor_f32_to_i32(pz.to_f32())
-                    }
-                }
-            }
-        }
-        return true
-    }
-    if pid == S2C_LIGHT_UPDATE {
-        if (try apply_light_update_packet(raw, mut world)) is .Ok(cnt) {
-            combat.light_updates += cnt
-        }
-        return true
-    }
-    if pid == S2C_SET_SIMULATION_DISTANCE {
-        if (try mc_read_varint(raw, 0u64)) is .Ok((sd, _p1)) {
-            combat.simulation_distance = (if sd < 2 { 2 } else if sd > 32 { 32 } else { sd }).to_u8()
-        }
-        return true
-    }
-    if pid == S2C_CHANGE_DIFFICULTY {
-        if raw.len() >= 2u64 { combat.difficulty = raw[0u64]; combat.difficulty_locked = raw[1u64] != 0u8 }
-        return true
-    }
-    if pid == S2C_BLOCK_EVENT {
-        if raw.len() >= 10u64 { combat.block_events += 1u64 }
-        return true
-    }
-    if pid == S2C_UPDATE_ATTRIBUTES {
-        if (try mc_read_varint(raw, 0u64)) is .Ok((eid, p1)) {
-            if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
-                combat.attr_updates += 1u64
-                let lim = if cnt < 0 { 0u64 } else if cnt > 64 { 64u64 } else { cnt.to_u64() }
-                for _ in 0u64..lim {
-                    let .Ok((aid, a1)) = try mc_read_varint(raw, cur) else { break }
-                    let .Ok((base_v, a2)) = try mc_read_f64_be(raw, a1) else { break }
-                    let .Ok((mcnt, mcur)) = try mc_read_varint(raw, a2) else { break }
-                    let add_sum = 0.0; let mul_base = 0.0; let mul_tot = 1.0
-                    let mlim = if mcnt < 0 { 0u64 } else if mcnt > 64 { 64u64 } else { mcnt.to_u64() }
-                    cur = mcur
-                    for _ in 0u64..mlim {
-                        let .Ok((_mid, r1)) = try mc_read_string(raw, cur) else { break }
-                        let .Ok((amt, r2)) = try mc_read_f64_be(raw, r1) else { break }
-                        let .Ok((op, r3)) = try mc_read_u8(raw, r2) else { break }
-                        if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
-                        cur = r3
-                    }
-                    if eid == local_eid {
-                        let val = ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32()
-                        if aid == 17 {
-                            let sc = val / 0.1f32
-                            combat.attr_speed_scale = if sc < 0.1f32 { 0.1f32 } else if sc > 4.0f32 { 4.0f32 } else { sc }
-                        } else if aid == 16 && val >= 1.0f32 { combat.max_health = val }
-                    }
-                }
-            }
-        }
-        return true
-    }
-    if pid == S2C_SET_ACTION_BAR_TEXT || pid == S2C_SET_TITLE_TEXT || pid == S2C_SET_SUBTITLE_TEXT {
-        combat.title_events += 1u64
-        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) && !txt.is_empty() {
-            let tag = if pid == S2C_SET_ACTION_BAR_TEXT { "[Action] " } else if pid == S2C_SET_TITLE_TEXT { "[Title] " } else { "[Subtitle] " }
-            chat_messages.push("${tag}${txt}")
-            if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
-        }
-        return true
-    }
-    if pid == S2C_SET_TITLES_ANIMATION {
-        if (try mc_read_i32_be(raw, 0u64)) is .Ok((fi, p1)) {
-            if (try mc_read_i32_be(raw, p1)) is .Ok((st, p2)) {
-                if (try mc_read_i32_be(raw, p2)) is .Ok((fo, _p3)) {
-                    combat.title_events += 1u64
-                    combat.title_fade_in = fi; combat.title_stay = st; combat.title_fade_out = fo
-                }
-            }
-        }
-        return true
-    }
-    if pid == S2C_INITIALIZE_BORDER {
-        if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
-            if (try mc_read_f64_be(raw, p1)) is .Ok((bz, p2)) {
-                if (try mc_read_f64_be(raw, p2)) is .Ok((_old_d, p3)) {
-                    if (try mc_read_f64_be(raw, p3)) is .Ok((new_d, _p4)) {
-                        combat.border_updates += 1u64
-                        combat.border_cx = bx; combat.border_cz = bz
-                        if new_d > 2.0 { combat.border_half_size = new_d * 0.5 }
-                    }
-                }
-            }
-        }
-        return true
-    }
-    if pid == S2C_SET_BORDER_CENTER {
-        if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
-            if (try mc_read_f64_be(raw, p1)) is .Ok((bz, _p2)) {
-                combat.border_updates += 1u64; combat.border_cx = bx; combat.border_cz = bz
-            }
-        }
-        return true
-    }
-    if pid == S2C_SET_BORDER_SIZE {
-        if (try mc_read_f64_be(raw, 0u64)) is .Ok((diam, _p1)) {
-            combat.border_updates += 1u64
-            if diam > 2.0 { combat.border_half_size = diam * 0.5 }
-        }
-        return true
-    }
-    if pid == S2C_SET_BORDER_LERP_SIZE {
-        if (try mc_read_f64_be(raw, 0u64)) is .Ok((_old_d, p1)) {
-            if (try mc_read_f64_be(raw, p1)) is .Ok((new_d, _p2)) {
-                combat.border_updates += 1u64
-                if new_d > 2.0 { combat.border_half_size = new_d * 0.5 }
-            }
-        }
-        return true
-    }
+    if apply_world_sync_play_packet(pid, raw, local_eid, mut combat, mut chat_messages, mut world) { return true }
     if pid == S2C_SET_PASSENGERS {
         if (try mc_read_varint(raw, 0u64)) is .Ok((veh_eid, p1)) {
             if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
@@ -1444,4 +1475,18 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     let tcam = Camera.from_angles(math.Vec3.ZERO, 0.0f32, 0.0f32, 1280u32, 720u32)
     tcam.step_sprint_fov(true, 0.1f32)
     assert tcam.fov_y_rad > 1.25f32
+
+    // Wave 19: 3D spatial stereo audio mixer, StopSound (0x6C), PlayerInfoUpdate/Remove (0x3E/0x3D)
+    let (lg, rg) = compute_spatial_stereo_gain(0.0f32, 64.0f32, 0.0f32, 0.0f32, 4.0f32, 64.0f32, 0.0f32, 1.0f32)
+    assert rg > lg && lg > 0.3f32
+    let src_pcm: Vec<u8> = [0x00u8, 0x20u8, 0x00u8, 0x40u8, 0x00u8, 0x20u8, 0x00u8, 0x10u8]
+    let dst_pcm: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let mixed = mix_mono_pcm16_into_stereo(src_pcm.view_of(), 1.0f32, lg, rg, mut dst_pcm.items.slice_mut(0u64, 16u64))
+    assert mixed == 4u64 && (dst_pcm[2u64] != 0u8 || dst_pcm[3u64] != 0u8)
+    let pi_add = std.bytes.Bytes.with_capacity(8u64); pi_add.push_byte(1u8); mc_write_varint(mut pi_add, 2)
+    assert apply_combat_play_packet(S2C_PLAYER_INFO_UPDATE, pi_add.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.online_players == 3u32
+    let pi_rem = std.bytes.Bytes.with_capacity(4u64); mc_write_varint(mut pi_rem, 1)
+    assert apply_combat_play_packet(S2C_PLAYER_INFO_REMOVE, pi_rem.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.online_players == 2u32
+    let ss_b = std.bytes.Bytes.with_capacity(2u64); ss_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_STOP_SOUND, ss_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.stop_sound_events == 1u64
 }

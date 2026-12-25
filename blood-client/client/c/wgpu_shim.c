@@ -19,7 +19,6 @@ typedef void *DynLib;
 static DynLib dyn_open(const char *p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
 static void *dyn_sym(DynLib l, const char *s) { return dlsym(l, s); }
 #endif
-
 typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex const *);
 #define MAX_MESH_SLOTS 4096u
 #define CHUNK_ARENA_SLOT_LIMIT 4080u
@@ -336,8 +335,7 @@ int32_t wgpu_host_set_pass_draw_list(uint32_t pass_id, const uint8_t *slots_le, 
 int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount) {
     if (!g_host.device) return -1;
     g_host.hud_index_count = 0; if (!icount || !verts || !inds || !vlen || !ilen) return 0;
-    if (!upload_dynamic_buf(&g_host.hud_vbo, &g_host.hud_vbo_cap, 32768u, WGPUBufferUsage_Vertex, verts, vlen)) return -2;
-    if (!upload_dynamic_buf(&g_host.hud_ibo, &g_host.hud_ibo_cap, 8192u, WGPUBufferUsage_Index, inds, ilen)) return -2;
+    if (!upload_dynamic_buf(&g_host.hud_vbo, &g_host.hud_vbo_cap, 32768u, WGPUBufferUsage_Vertex, verts, vlen) || !upload_dynamic_buf(&g_host.hud_ibo, &g_host.hud_ibo_cap, 8192u, WGPUBufferUsage_Index, inds, ilen)) return -2;
     g_host.hud_index_count = icount; return 0;
 }
 int32_t wgpu_host_upload_instances(uint32_t kind, const uint8_t *instances, size_t ilen, uint32_t count) {
@@ -346,7 +344,6 @@ int32_t wgpu_host_upload_instances(uint32_t kind, const uint8_t *instances, size
     if (!upload_dynamic_buf(&g_host.inst_buf[kind], &g_host.inst_cap[kind], 32768u, WGPUBufferUsage_Vertex, instances, (size_t)count * 32u)) { g_host.inst_count[kind] = 0; return -2; }
     g_host.inst_count[kind] = count; return 0;
 }
-
 static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uint32_t count) {
     WGPUBuffer cur_vbo = NULL, cur_ibo = NULL; WGPUIndexFormat cur_ifmt = WGPUIndexFormat_Undefined;
     for (uint32_t j = 0; j < count; j++) {
@@ -357,7 +354,6 @@ static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uin
         g_api.wgpuRenderPassEncoderDrawIndexed(pass, ms->index_count, 1, (uint32_t)(ms->ibo_offset / (ms->index_fmt == WGPUIndexFormat_Uint16 ? 2u : 4u)), (int32_t)(ms->vbo_offset / 24u), 0);
     }
 }
-
 static void draw_instanced_unit(WGPURenderPassEncoder pass, WGPURenderPipeline pipe, WGPUBuffer uvbo, WGPUBuffer uibo, WGPUBuffer ibuf, uint32_t icnt, uint32_t ninst) {
     if (!pipe || !ninst || !ibuf || !uvbo || !uibo) return;
     g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, pipe);
