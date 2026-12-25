@@ -271,27 +271,32 @@ static void release_render_targets(void) {
     if (g_host.color_tex) { g_api.wgpuTextureRelease(g_host.color_tex); g_host.color_tex = NULL; }
 }
 
+/* @derived com/mojang/blaze3d/platform/GlStateManager */
+static WGPUTexture make_tex2d(uint32_t w, uint32_t h, WGPUTextureFormat fmt, WGPUTextureUsage usage, WGPUTextureView *out_view) {
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ w, h, 1 }; td.mipLevelCount = 1; td.sampleCount = 1;
+    td.dimension = WGPUTextureDimension_2D; td.format = fmt; td.usage = usage;
+    WGPUTexture tex = g_api.wgpuDeviceCreateTexture(g_host.device, &td);
+    if (out_view) *out_view = tex ? g_api.wgpuTextureCreateView(tex, NULL) : NULL;
+    return tex;
+}
+
+/* @derived com/mojang/blaze3d/platform/GlStateManager */
+static WGPUSampler make_sampler(WGPUFilterMode filt, WGPUCompareFunction cmp) {
+    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sd.addressModeU = sd.addressModeV = sd.addressModeW = WGPUAddressMode_ClampToEdge;
+    sd.magFilter = sd.minFilter = filt; sd.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+    sd.compare = cmp; sd.maxAnisotropy = 1;
+    return g_api.wgpuDeviceCreateSampler(g_host.device, &sd);
+}
+
 static int32_t create_render_targets(uint32_t width, uint32_t height) {
     release_render_targets();
-    g_host.width = width;
-    g_host.height = height;
-
-    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    td.size = (WGPUExtent3D){ width, height, 1 };
-    td.mipLevelCount = 1; td.sampleCount = 1;
-    td.dimension = WGPUTextureDimension_2D;
-    td.format = WGPUTextureFormat_BGRA8Unorm;
-    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
-    g_host.color_tex = g_api.wgpuDeviceCreateTexture(g_host.device, &td);
+    g_host.width = width; g_host.height = height;
+    g_host.color_tex = make_tex2d(width, height, WGPUTextureFormat_BGRA8Unorm, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc, &g_host.color_view);
     if (!g_host.color_tex) return -7;
-    g_host.color_view = g_api.wgpuTextureCreateView(g_host.color_tex, NULL);
-
-    td.format = WGPUTextureFormat_Depth24Plus;
-    td.usage = WGPUTextureUsage_RenderAttachment;
-    g_host.depth_tex = g_api.wgpuDeviceCreateTexture(g_host.device, &td);
+    g_host.depth_tex = make_tex2d(width, height, WGPUTextureFormat_Depth24Plus, WGPUTextureUsage_RenderAttachment, &g_host.depth_view);
     if (!g_host.depth_tex) return -8;
-    g_host.depth_view = g_api.wgpuTextureCreateView(g_host.depth_tex, NULL);
-
     g_host.readback_size = (uint64_t)align256(width * 4u) * (uint64_t)height;
     return 0;
 }
@@ -389,29 +394,9 @@ static void init_layouts_and_resources(void) {
     g_host.main_pipe_layout = g_api.wgpuDeviceCreatePipelineLayout(g_host.device, &pld);
 
     g_host.uniform_buf = create_buf(384, WGPUBufferUsage_Uniform, NULL, 0);
-
-    WGPUTextureDescriptor shtd = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    shtd.size = (WGPUExtent3D){ SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 1 };
-    shtd.mipLevelCount = 1; shtd.sampleCount = 1;
-    shtd.dimension = WGPUTextureDimension_2D; shtd.format = WGPUTextureFormat_Depth32Float;
-    shtd.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
-    g_host.shadow_tex = g_api.wgpuDeviceCreateTexture(g_host.device, &shtd);
-    if (g_host.shadow_tex) g_host.shadow_view = g_api.wgpuTextureCreateView(g_host.shadow_tex, NULL);
-
-    WGPUSamplerDescriptor ssd = WGPU_SAMPLER_DESCRIPTOR_INIT;
-    ssd.addressModeU = WGPUAddressMode_ClampToEdge; ssd.addressModeV = WGPUAddressMode_ClampToEdge;
-    ssd.addressModeW = WGPUAddressMode_ClampToEdge;
-    ssd.magFilter = WGPUFilterMode_Linear; ssd.minFilter = WGPUFilterMode_Linear;
-    ssd.mipmapFilter = WGPUMipmapFilterMode_Nearest; ssd.compare = WGPUCompareFunction_LessEqual;
-    ssd.maxAnisotropy = 1;
-    g_host.shadow_sampler = g_api.wgpuDeviceCreateSampler(g_host.device, &ssd);
-
-    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
-    sd.addressModeU = WGPUAddressMode_ClampToEdge; sd.addressModeV = WGPUAddressMode_ClampToEdge;
-    sd.addressModeW = WGPUAddressMode_ClampToEdge; sd.magFilter = WGPUFilterMode_Nearest;
-    sd.minFilter = WGPUFilterMode_Nearest; sd.mipmapFilter = WGPUMipmapFilterMode_Nearest;
-    sd.maxAnisotropy = 1;
-    g_host.sampler = g_api.wgpuDeviceCreateSampler(g_host.device, &sd);
+    g_host.shadow_tex = make_tex2d(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, WGPUTextureFormat_Depth32Float, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding, &g_host.shadow_view);
+    g_host.shadow_sampler = make_sampler(WGPUFilterMode_Linear, WGPUCompareFunction_LessEqual);
+    g_host.sampler = make_sampler(WGPUFilterMode_Nearest, WGPUCompareFunction_Undefined);
 }
 
 int32_t wgpu_host_init(uint32_t width, uint32_t height) {
@@ -600,12 +585,7 @@ int32_t wgpu_host_upload_atlas(const uint8_t *rgba, size_t len, uint32_t w, uint
     if (g_host.atlas_view) { g_api.wgpuTextureViewRelease(g_host.atlas_view); g_host.atlas_view = NULL; }
     if (g_host.atlas_tex) { g_api.wgpuTextureRelease(g_host.atlas_tex); g_host.atlas_tex = NULL; }
 
-    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    td.size = (WGPUExtent3D){ w, h, 1 }; td.mipLevelCount = 1; td.sampleCount = 1;
-    td.dimension = WGPUTextureDimension_2D; td.format = WGPUTextureFormat_RGBA8Unorm;
-    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
-    g_host.atlas_tex = g_api.wgpuDeviceCreateTexture(g_host.device, &td);
-    g_host.atlas_view = g_api.wgpuTextureCreateView(g_host.atlas_tex, NULL);
+    g_host.atlas_tex = make_tex2d(w, h, WGPUTextureFormat_RGBA8Unorm, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, &g_host.atlas_view);
 
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = g_host.atlas_tex; dst.aspect = WGPUTextureAspect_All;

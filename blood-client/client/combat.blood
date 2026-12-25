@@ -4,7 +4,38 @@ namespace voxel_client
 
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
+pub const S2C_DAMAGE_EVENT: i32 = 0x1a
+pub const S2C_HURT_ANIMATION: i32 = 0x24
+pub const S2C_SET_CHUNK_CACHE_RADIUS: i32 = 0x55
+pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
+pub const S2C_SET_EQUIPMENT: i32 = 0x5b
 pub const ENTITY_REACH_BLOCKS: f32 = 3.0f32
+
+/// Live server-synced combat, knockback velocity, hurt-flash, and equipment counters.
+@derive(Copy, Eq)
+pub struct CombatSyncState {
+    pub pending_vel: math.Vec3
+    pub has_pending_vel: bool
+    pub hurt_yaw_deg: f32
+    pub hurt_flash_sec: f32
+    pub damage_events: u64
+    pub hurt_anims: u64
+    pub equipment_updates: u64
+}
+
+/// Constructs default idle `CombatSyncState`.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+pub fn CombatSyncState.new() -> CombatSyncState {
+    CombatSyncState {
+        pending_vel: math.Vec3.ZERO,
+        has_pending_vel: false,
+        hurt_yaw_deg: 0.0f32,
+        hurt_flash_sec: 0.0f32,
+        damage_events: 0u64,
+        hurt_anims: 0u64,
+        equipment_updates: 0u64,
+    }
+}
 
 /// Result of raycasting against live `world.entities` AABBs.
 @derive(Copy, Eq)
@@ -200,6 +231,118 @@ pub fn decode_forget_chunk_packet(raw: [u8]) -> (i32, i32) {
     (lo.to_i32(), hi.to_i32())
 }
 
+/// Decodes Play S2C `SetEntityMotion` (`0x5A`): `(entity_id, velocity_blocks_per_sec)` from `1/8000` blocks/tick.
+/// @derived net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket
+pub fn decode_set_entity_motion_packet(raw: [u8]) -> (i32, math.Vec3) fails { NetError } {
+    let (eid, p1) = mc_read_varint(raw, 0u64)?
+    let (vx, p2) = mc_read_i16_be(raw, p1)?
+    let (vy, p3) = mc_read_i16_be(raw, p2)?
+    let (vz, _p4) = mc_read_i16_be(raw, p3)?
+    let scale = 20.0f32 / 8000.0f32
+    (eid, math.Vec3.new(vx.to_f32() * scale, vy.to_f32() * scale, vz.to_f32() * scale))
+}
+
+/// Decodes Play S2C `HurtAnimation` (`0x24`): `(entity_id, hurt_yaw_deg)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundHurtAnimationPacket
+pub fn decode_hurt_animation_packet(raw: [u8]) -> (i32, f32) fails { NetError } {
+    let (eid, p1) = mc_read_varint(raw, 0u64)?
+    let (yaw, _p2) = mc_read_f32_be(raw, p1)?
+    (eid, yaw)
+}
+
+/// Decodes Play S2C `DamageEvent` (`0x1A`): `(entity_id, source_type_id, cause_eid, direct_eid)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundDamageEventPacket
+pub fn decode_damage_event_packet(raw: [u8]) -> (i32, i32, i32, i32) fails { NetError } {
+    let (eid, p1) = mc_read_varint(raw, 0u64)?
+    let (stype, p2) = mc_read_varint(raw, p1)?
+    let (cause_p1, p3) = mc_read_varint(raw, p2)?
+    let (direct_p1, _p4) = mc_read_varint(raw, p3)?
+    (eid, stype, if cause_p1 > 0 { cause_p1 - 1 } else { 0 }, if direct_p1 > 0 { direct_p1 - 1 } else { 0 })
+}
+
+/// Decodes Play S2C `SetEquipment` (`0x5B`): `(entity_id, Vec<(slot_id, ContainerSlotItem)>)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundSetEquipmentPacket
+pub fn decode_set_equipment_packet(raw: [u8]) -> (i32, Vec<(u8, ContainerSlotItem)>) fails { NetError } {
+    let (eid, cur) = mc_read_varint(raw, 0u64)?
+    let entries: Vec<(u8, ContainerSlotItem)> = Vec.with_capacity(6u64)
+    let guard = 0u64
+    while cur < raw.len() && guard < 16u64 {
+        let (slot_byte, p1) = mc_read_u8(raw, cur)?
+        let (item, p2) = mc_read_wire_slot_1211(raw, p1)?
+        entries.push((slot_byte & 0x7fu8, item))
+        cur = p2
+        guard += 1u64
+        if (slot_byte & 0x80u8) == 0u8 { break }
+    }
+    (eid, entries)
+}
+
+/// Applies Play S2C combat/sync packets (`SetChunkCacheRadius`, `SetEntityMotion`, `HurtAnimation`,
+/// `DamageEvent`, `SetEquipment`) to live client state and tracked remote entities.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+pub fn apply_combat_play_packet(
+    pid: i32,
+    raw: [u8],
+    local_eid: i32,
+    mut view_distance: u8,
+    mut combat: CombatSyncState,
+    mut world: VoxelWorld,
+) -> bool {
+    if pid == S2C_SET_CHUNK_CACHE_RADIUS {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((rad, _np)) {
+            let clamped = if rad < 2 { 2 } else if rad > 32 { 32 } else { rad }
+            view_distance = clamped.to_u8()
+        }
+        return true
+    }
+    if pid == S2C_SET_ENTITY_MOTION {
+        if (try decode_set_entity_motion_packet(raw)) is .Ok((eid, vel)) {
+            if eid == local_eid {
+                combat.pending_vel = vel
+                combat.has_pending_vel = true
+            }
+        }
+        return true
+    }
+    if pid == S2C_HURT_ANIMATION {
+        if (try decode_hurt_animation_packet(raw)) is .Ok((eid, yaw)) {
+            combat.hurt_anims += 1u64
+            if eid == local_eid {
+                combat.hurt_yaw_deg = yaw
+                combat.hurt_flash_sec = 0.5f32
+            }
+        }
+        return true
+    }
+    if pid == S2C_DAMAGE_EVENT {
+        if (try decode_damage_event_packet(raw)) is .Ok((eid, _st, _c, _d)) {
+            combat.damage_events += 1u64
+            if eid == local_eid { combat.hurt_flash_sec = 0.5f32 }
+        }
+        return true
+    }
+    if pid == S2C_SET_EQUIPMENT {
+        if (try decode_set_equipment_packet(raw)) is .Ok((eid, entries)) {
+            combat.equipment_updates += 1u64
+            for i in 0u64..entries.len() {
+                let (slot_id, item) = entries[i]
+                if slot_id == 0u8 {
+                    if world.entities.lookup(eid) is .Some(ent) {
+                        let next_st = if item.count > 0 { vanilla_item_id_to_block_state(item.item_id) } else { 0u16 }
+                        if ent.item_state != next_st {
+                            ent.item_state = next_st
+                            world.entities.insert(eid, ent)
+                            world.entities_dirty = true
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
 /// Sends Play C2S `PlayerAction (0x24)` for `DROP_ITEM (4)`, `DROP_ALL_ITEMS (3)`, or `SWAP_ITEM_WITH_OFFHAND (6)`.
 /// @derived net/minecraft/network/protocol/game/ServerboundPlayerActionPacket & net/minecraft/client/multiplayer/ClientLevel
 pub fn McClientConn.send_inventory_action(mut conn: McClientConn, action_status: i32) -> bool needs { std.sys.Net } {
@@ -277,4 +420,42 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert fs_dry == 40.0f32 && fe_dry == 96.0f32
     let (fs_uw, fe_uw, a_uw) = apply_underwater_fog(true, 40.0f32, 96.0f32, base_atmo, base_wc)
     assert fs_uw == -8.0f32 && fe_uw == 48.0f32 && a_uw.fog_b > a_uw.fog_r
+
+    // Wave 6: SetChunkCacheRadius (0x55), SetEntityMotion (0x5A), HurtAnimation (0x24), DamageEvent (0x1A), SetEquipment (0x5B)
+    let cs = CombatSyncState.new()
+    let vd: u8 = 10u8
+    let rad_b = std.bytes.Bytes.with_capacity(4u64)
+    mc_write_varint(mut rad_b, 12)
+    assert apply_combat_play_packet(S2C_SET_CHUNK_CACHE_RADIUS, rad_b.view_of(), 1, mut vd, mut cs, mut w) && vd == 12u8
+
+    let mot_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut mot_b, 1)
+    mot_b.push_u16_be(2000u16)
+    mot_b.push_u16_be(3200u16)
+    mot_b.push_u16_be(0u16)
+    assert apply_combat_play_packet(S2C_SET_ENTITY_MOTION, mot_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert cs.has_pending_vel && cs.pending_vel.x > 4.9f32 && cs.pending_vel.y > 7.9f32
+
+    let hurt_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut hurt_b, 1)
+    mc_write_f32_be(mut hurt_b, 90.0f32)
+    assert apply_combat_play_packet(S2C_HURT_ANIMATION, hurt_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert cs.hurt_anims == 1u64 && cs.hurt_yaw_deg == 90.0f32 && cs.hurt_flash_sec > 0.0f32
+
+    let dmg_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut dmg_b, 1)
+    mc_write_varint(mut dmg_b, 7)
+    mc_write_varint(mut dmg_b, 11)
+    mc_write_varint(mut dmg_b, 11)
+    dmg_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_DAMAGE_EVENT, dmg_b.view_of(), 1, mut vd, mut cs, mut w) && cs.damage_events == 1u64
+
+    let eq_b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_varint(mut eq_b, 10)
+    eq_b.push_byte(0x00u8) // main hand, final entry
+    mc_write_varint(mut eq_b, 1) // count=1
+    mc_write_varint(mut eq_b, 1) // stone item id
+    mc_write_varint(mut eq_b, 0) // 0 added components
+    mc_write_varint(mut eq_b, 0) // 0 removed components
+    assert apply_combat_play_packet(S2C_SET_EQUIPMENT, eq_b.view_of(), 1, mut vd, mut cs, mut w) && cs.equipment_updates == 1u64
 }
