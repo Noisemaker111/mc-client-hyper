@@ -45,7 +45,16 @@ The client is a bytecode interpreter, so startup is slow: 4-12x slower than HotS
 | `build.sh`, VM at `95724af48` | 22.9 s |
 | `build.sh`, VM at `971efaed6` | 19.7-21.6 s |
 
-Those rows used an interpreter-only VM. The VM now compiles hot loops and does not count compiled bytecodes, so later builds are timed by boot milestones. `build.sh` at `5d5c6e311` or later (plain calls no longer recurse), one `probe` run each on a hidden desktop: LWJGL starts and the vanilla resource reload begins 98-105 s after launch. The reload had not finished after 6.5 minutes: the game loop keeps running while a worker thread bakes block models, and the process uses only about a third of a core from around 200 s (cause not found). `BLOOD_JVM_DUMP_EVERY=<seconds>` prints every Java thread's stack. No frame has been read back or seen, so the 90 s goal is not met.
+Those rows used an interpreter-only VM. The VM now compiles hot code and does not count compiled bytecodes, so later builds are timed from launch to real frames (`build.sh`, one `probe` run each on a hidden desktop, RTX 3070, 854x480):
+
+| Build (mc-hyper) | First loading-screen frame | First-run menu |
+|---|---:|---:|
+| `e48d7ed19` plus the frame-limiter fix | 124 s | 247-267 s |
+| `fce541e5d` (compiled methods call each other) | 78 s | 161-181 s |
+
+Frames are saved every 20 s, so the menu time is a range. Before the frame-limiter fix the loading screen never finished: `glfwWaitEventsTimeout` held the one OS thread every Java thread runs on. The 2-minute goal is not met.
+
+`BLOOD_RT_FRAME_DIR=<dir>` saves the back buffer to `frame-<seconds>.bmp` at buffer swap, the first and then every 20 s (Windows only). `BLOOD_JVM_DUMP_EVERY=<seconds>` prints every Java thread's stack.
 
 Use `build.sh` for anything timed; it takes about 90 s.
 
@@ -53,7 +62,7 @@ Use `build.sh` for anything timed; it takes about 90 s.
 
 Built and run natively on Windows x86-64 (2026-12-24, JDK 21, Mojang 1.21.1): `verify-boundary` passes (5,096 LWJGL bindings), and `probe` gets through JDK startup, Minecraft's `Bootstrap`, LWJGL and GL context creation on the RTX 3070 and compiles the client's shaders. `java.util.zip` needs no extra DLL.
 
-Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.lpDesktop`), or the game window appears on the user's screen. No frame has been read back or seen on Windows.
+Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.lpDesktop`), or the game window appears on the user's screen. The first-run menu has been read back from the card (see Speed); it has not been compared pixel for pixel with real Java on Windows.
 
 ## Not done
 

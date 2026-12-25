@@ -17,7 +17,7 @@ Full measurements and gaps are tracked in: **[blood-client-runtime/README.md](bl
 
 ## Where the client is now
 
-Measured 2026-12-24, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows 1.21.1 gets as far as creating its OpenGL context on an RTX 3070 and compiling shaders; no frame has been seen there ([details](blood-client-runtime/README.md#windows)).
+Measured 2026-12-24, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows 1.21.1 draws that menu on an RTX 3070 about 3 minutes after launch; the frame has not been compared pixel for pixel with real Java there ([details](blood-client-runtime/README.md#speed)).
 
 | Check | 1.21.1 | 26.3 |
 |---|---|---|
@@ -49,7 +49,7 @@ No Minecraft logic, UI, items or world generation is rewritten by hand. If the g
 
 - LWJGL's Java runs as bytecode and its natives go to the real libraries. `blood-client-runtime/probe/gl-window.sh` proves it against real Java.
 - Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; `blood-jvm`, which the server shares, has to get there.
-- Boot is far too slow to use: about a quarter of an hour to the first menu on a shared host; real Java takes about a minute there.
+- Boot is far too slow to use: about 3 minutes to the first menu on Windows and about a quarter of an hour on a shared Linux host, where real Java takes about a minute.
 - Online services fail on 1.21.1 because of speed: the first encryption key takes about 12 seconds, and the server hangs up before the VM sends its greeting.
 - OSHI/JNA system probes fail and sound cannot open on the test host.
 - The menu results above were measured on an earlier VM than the one now locked; a full boot takes longer than the two-minute command limit and has not been re-run.

@@ -11,6 +11,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <ucontext.h>
@@ -301,6 +302,68 @@ static void callback_handler(void *cif, void *ret, void **args, void *user) {
     level->cargs = (uint64_t)(uintptr_t)args;
     level->pending = 1;
     SWITCH(level->own, level->caller);
+}
+
+// With `BLOOD_RT_FRAME_DIR` set, the back buffer about to be shown is written there as `frame-<seconds>.bmp`: the
+// first one and then one every 20 s. A window on a hidden desktop cannot be screenshotted. Windows only.
+void nh_frame(uint64_t window, uint64_t swap) {
+#ifdef _WIN32
+    static const char *dir;
+    static int read_env;
+    static ULONGLONG start, next;
+    if (!read_env) {
+        read_env = 1;
+        dir = getenv("BLOOD_RT_FRAME_DIR");
+        start = GetTickCount64();
+    }
+    if (!dir || GetTickCount64() < next) return;
+    next = GetTickCount64() + 20000;
+    HMODULE glfw = 0;
+    DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if (!GetModuleHandleExA(flags, (LPCSTR)(uintptr_t)swap, &glfw)) return;
+    void (*size)(void *, int *, int *) = (void (*)(void *, int *, int *))(void *)GetProcAddress(glfw, "glfwGetFramebufferSize");
+    void(__stdcall *pixels)(int, int, int, int, unsigned, unsigned, void *) =
+        (void(__stdcall *)(int, int, int, int, unsigned, unsigned, void *))(void *)GetProcAddress(GetModuleHandleA("opengl32.dll"), "glReadPixels");
+    int w = 0, h = 0;
+    if (!size || !pixels) return;
+    size((void *)(uintptr_t)window, &w, &h);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
+    size_t bytes = (size_t)w * (size_t)h * 4;
+    unsigned char *image = malloc(bytes);
+    if (!image) return;
+    pixels(0, 0, w, h, 0x80E1 /* GL_BGRA */, 0x1401 /* GL_UNSIGNED_BYTE */, image);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/frame-%llu.bmp", dir, (unsigned long long)((GetTickCount64() - start) / 1000));
+    FILE *out = fopen(path, "wb");
+    if (out) {
+        BITMAPFILEHEADER file = {0x4d42, (DWORD)(54 + bytes), 0, 0, 54};
+        BITMAPINFOHEADER info = {40, w, h, 1, 32, BI_RGB, (DWORD)bytes, 0, 0, 0, 0};
+        fwrite(&file, sizeof file, 1, out);
+        fwrite(&info, sizeof info, 1, out);
+        fwrite(image, 1, bytes, out);
+        fclose(out);
+        fprintf(stderr, "frame written: %s %dx%d\n", path, w, h);
+    }
+    free(image);
+#else
+    (void)window;
+    (void)swap;
+#endif
+}
+
+// Whether `address` is the loaded library export `name` (NUL-terminated).
+int32_t nh_symbol_is(uint64_t address, const uint8_t *name, size_t len) {
+    (void)len;
+    void *at = (void *)(uintptr_t)address;
+#ifdef _WIN32
+    HMODULE module = 0;
+    DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if (!GetModuleHandleExA(flags, (LPCSTR)at, &module)) return 0;
+    return (void *)GetProcAddress(module, (const char *)name) == at;
+#else
+    Dl_info info;
+    return dladdr(at, &info) && info.dli_saddr == at && info.dli_sname && strcmp(info.dli_sname, (const char *)name) == 0;
+#endif
 }
 
 uint64_t nh_callback_handler(void) {

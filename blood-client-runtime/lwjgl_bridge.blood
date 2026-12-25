@@ -7,6 +7,7 @@ namespace client_runtime
 /// What a suspended call needs after its Java half ran: saved in the VM's `HostStep`.
 const SAVED_CALL: u64 = 0u64
 const SAVED_CONSTRUCT: u64 = 1u64
+const SAVED_WAIT: u64 = 2u64
 
 /// @derived JNI: the loud failure for a native the client cannot call
 priv fn no_native(owner: str, name: str, descriptor: str, why: str) needs { Native } fails { jvm.JvmError } {
@@ -282,15 +283,40 @@ priv fn call_lwjgl(mut vm: jvm.Vm, owner: str, name: str, descriptor: str, args:
     finish_or_upcall(mut vm, result, saved.view_of())?
 }
 
+/// `glfwWaitEventsTimeout`, the game's frame limiter, would hold the one OS thread every Java thread runs on: sleep
+/// the calling thread instead, then take the events with a zero timeout.
+/// @derived org/lwjgl/glfw/GLFW.glfwWaitEventsTimeout
+priv fn frame_wait(args: [jvm.JvmVal]) -> jvm.HostStep needs { Native } {
+    let .Double { bits } = args[0u64] else { return .Unhandled }
+    let address = long_of(args[1u64])
+    if NativeHost.symbol_is(address, std.bytes.of_str("glfwWaitEventsTimeout\0").view_of()) == 0i32 { return .Unhandled }
+    let seconds = std.f64.from_bits(bits)
+    if !(seconds > 0.0f64 && seconds < 1.0f64) { return .Unhandled }
+    .Sleep { nanos: (seconds * 1_000_000_000.0f64).to_u64(), saved: [SAVED_WAIT, address] }
+}
+
 /// @derived JNI + java/lang/System.load: the client's natives are the real LWJGL, GL and audio libraries
 pub layer Lwjgl: jvm.HostLibs needs { Native } {
     fn native(mut vm: jvm.Vm, class_name: str, name: str, descriptor: str, args: [jvm.JvmVal]) -> jvm.HostStep fails { jvm.JvmError } {
         if !class_name.starts_with("org/lwjgl/") { return .Unhandled }
+        if class_name == "org/lwjgl/system/JNI" && name == "invokeV" && descriptor == "(DJ)V" {
+            let wait = frame_wait(args)
+            if !(wait is .Unhandled) { return wait }
+        }
+        // `glfwSwapBuffers`: the frame is complete and still readable.
+        if class_name == "org/lwjgl/system/JNI" && name == "invokePV" && descriptor == "(JJ)V" {
+            let swap = long_of(args[1u64])
+            if NativeHost.symbol_is(swap, std.bytes.of_str("glfwSwapBuffers\0").view_of()) != 0i32 { NativeHost.frame(long_of(args[0u64]), swap) }
+        }
         call_lwjgl(mut vm, class_name, name, descriptor, args)?
     }
 
     fn resume(mut vm: jvm.Vm, result: Option<jvm.JvmVal>, saved: [u64]) -> jvm.HostStep fails { jvm.JvmError } {
         if saved[0u64] == SAVED_CONSTRUCT { return .Return { value: result } }
+        if saved[0u64] == SAVED_WAIT {
+            let poll: [jvm.JvmVal; 2] = [.Double { bits: 0u64 }, .Long { v: saved[1u64].to_i64() }]
+            return call_lwjgl(mut vm, "org/lwjgl/system/JNI", "invokeV", "(DJ)V", poll[0u64..2u64])?
+        }
         // The Java half of a callback ran (its exception, if any, is held by the VM): let the native call go on.
         finish_or_upcall(mut vm, NativeHost.resume(), saved)?
     }
