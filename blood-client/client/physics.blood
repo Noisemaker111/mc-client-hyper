@@ -3,16 +3,17 @@
 /// with gravity, jump, sneak edge-guard, and double-tap Space / `F` fly toggle.
 namespace voxel_client
 
-pub const RAYCAST_REACH_BLOCKS: f32 = 5.0f32
+pub const RAYCAST_REACH_BLOCKS: f32 = 4.5f32
 
 pub const PLAYER_HALF_WIDTH: f32 = 0.3f32
 pub const PLAYER_HEIGHT: f32 = 1.8f32
+pub const PLAYER_SNEAK_HEIGHT: f32 = 1.5f32
 pub const PLAYER_EYE_HEIGHT: f32 = 1.62f32
-pub const PLAYER_SNEAK_EYE_HEIGHT: f32 = 1.35f32
+pub const PLAYER_SNEAK_EYE_HEIGHT: f32 = 1.27f32
 
 pub const PLAYER_GRAVITY: f32 = 28.0f32
 pub const PLAYER_MAX_FALL_SPEED: f32 = 48.0f32
-pub const PLAYER_JUMP_SPEED: f32 = 9.0f32
+pub const PLAYER_JUMP_SPEED: f32 = 8.4f32
 pub const PLAYER_WALK_SPEED: f32 = 4.317f32
 pub const PLAYER_SPRINT_SPEED: f32 = 5.612f32
 pub const PLAYER_SNEAK_SPEED: f32 = 1.8f32
@@ -756,8 +757,17 @@ pub fn PlayerPhysics.step(
 
     let ticks = dt * 20.0f32
     let eff_speed = if p.flying { speed } else { speed * p.speed_mult * surface_mult }
-    let on_ice = !p.flying && p.on_ground && (ground_st == STATE_ICE || ground_st == STATE_PACKED_ICE || ground_st == STATE_BLUE_ICE)
-    let ground_friction: f32 = if ground_st == STATE_BLUE_ICE { 0.989f32 } else if on_ice { 0.98f32 } else { 0.6f32 }
+    let grounded = !p.flying && (p.on_ground || (p.vel.y <= 0.0f32 && aabb_has_ground_support(world, reg, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)))
+    let on_ice = grounded && (ground_st == STATE_ICE || ground_st == STATE_PACKED_ICE || ground_st == STATE_BLUE_ICE)
+    let ground_friction: f32 = if ground_st == STATE_BLUE_ICE {
+        0.989f32
+    } else if on_ice {
+        0.98f32
+    } else if grounded && ground_st == STATE_SLIME_BLOCK {
+        0.8f32
+    } else {
+        0.6f32
+    }
     if p.flying || in_lava || on_ladder || in_cobweb {
         p.vel.x = wish_horiz.x * eff_speed
         p.vel.z = wish_horiz.z * eff_speed
@@ -766,12 +776,21 @@ pub fn PlayerPhysics.step(
         let w_acc = (if p.sprinting { 0.026f32 } else { 0.02f32 }) * 0.98f32 * 20.0f32 * p.speed_mult
         p.vel.x += wish_horiz.x * w_acc * ticks
         p.vel.z += wish_horiz.z * w_acc * ticks
-    } else {
-        // Exact Vanilla 1.21.1 LivingEntity.travel + aiStep (zza *= 0.98F): 0.1 blocks/tick walk, 0.13 sprint
+    } else if grounded {
+        // Exact Vanilla 1.21.1 LivingEntity.travel + aiStep (zza *= 0.98F):
+        // speed * (0.21600002F / friction^3), where 0.1 walk / 0.13 sprint / 0.03 sneak on 0.6 friction
         let base_t = if p.sneaking { 0.03f32 } else if p.sprinting { 0.13f32 } else { 0.1f32 }
-        let g_acc = base_t * 0.98f32 * 20.0f32 * p.speed_mult * surface_mult
+        let f3 = ground_friction * ground_friction * ground_friction
+        let friction_scale = 0.21600002f32 / f3
+        let g_acc = base_t * friction_scale * 0.98f32 * 20.0f32 * p.speed_mult * surface_mult
         p.vel.x += wish_horiz.x * g_acc * ticks
         p.vel.z += wish_horiz.z * g_acc * ticks
+    } else {
+        // Exact Vanilla 1.21.1 LivingEntity.getFlyingSpeed: 0.02F normal / 0.026F sprinting in mid-air
+        let air_t = if p.sprinting { 0.026f32 } else { 0.02f32 }
+        let a_acc = air_t * 0.98f32 * 20.0f32 * p.speed_mult
+        p.vel.x += wish_horiz.x * a_acc * ticks
+        p.vel.z += wish_horiz.z * a_acc * ticks
     }
 
     if p.flying {
@@ -801,9 +820,14 @@ pub fn PlayerPhysics.step(
         else { p.vel.y -= 2.5f32 * dt; if p.vel.y < -1.8f32 { p.vel.y = -1.8f32 } }
         p.on_ground = false
     } else {
-        if input.jump_up && p.on_ground {
+        if input.jump_up && grounded {
             let j_scale: f32 = if ground_st == STATE_HONEY_BLOCK { 0.5f32 } else { 1.0f32 }
             p.vel.y = (PLAYER_JUMP_SPEED + p.jump_boost) * j_scale
+            // Exact Vanilla 1.21.1 LivingEntity.jumpFromGround sprint-jump +0.2 blocks/tick horizontal boost
+            if p.sprinting {
+                p.vel.x += flat_forward.x * 4.0f32
+                p.vel.z += flat_forward.z * 4.0f32
+            }
             p.on_ground = false
         } else {
             // Exact Vanilla 1.21.1 LivingEntity.travel gravity: vy = (vy - 0.08) * 0.98 per tick
@@ -879,7 +903,9 @@ pub fn PlayerPhysics.step(
         p.vel.y = p.vel.y * wd - 0.4f32 * ticks
         if p.vel.y < -PLAYER_WATER_MAX_SINK { p.vel.y = -PLAYER_WATER_MAX_SINK }
     } else if !p.flying && !in_lava && !on_ladder && !in_cobweb {
-        let gd = std.f32.pow(ground_friction * 0.91f32, ticks)
+        // Exact Vanilla 1.21.1 LivingEntity.travel: friction*0.91 on ground, 0.91 in mid-air
+        let h_drag_base = if p.on_ground { ground_friction * 0.91f32 } else { 0.91f32 }
+        let gd = std.f32.pow(h_drag_base, ticks)
         p.vel.x *= gd; p.vel.z *= gd
     }
     if in_water && input.jump_up && (hit_x || hit_z) {
@@ -1157,4 +1183,31 @@ test "vanilla 1.21.1 water swimming buoyancy, sinking cap, and shore exit" {
     assert translate_chat_line("Player got [advancements.story.enter_the_end.title]", lang43) == "Player got [The End?]"
     assert translate_chat_line("commands.setblock.success", lang43) == "Changed the block"
     assert translate_chat_line("commands.summon.success: Ender Dragon", lang43) == "Summoned new Ender Dragon"
+
+    // Wave 46-48: Cave biomes, OverworldBiomes.calculateSkyColor, rain desaturation, crouch/jump/air physics, & 1.21.1 MenuType IDs
+    assert biome_name_to_kind("minecraft:lush_caves") == BIOME_LUSH_CAVES
+    assert biome_name_to_kind("minecraft:dripstone_caves") == BIOME_DRIPSTONE_CAVES
+    assert biome_name_to_kind("minecraft:deep_dark") == BIOME_DEEP_DARK
+    let (sr_p, sg_p, sb_p) = calculate_vanilla_sky_color(biome_temperature(BIOME_PLAINS))
+    let (sr_d, _sg_d, _sb_d) = calculate_vanilla_sky_color(biome_temperature(BIOME_DESERT))
+    assert sr_p > 0.45f32 && sr_p < 0.50f32 && sg_p > 0.63f32 && sb_p > 0.99f32 && sr_d < sr_p
+    let a_rain = apply_biome_sky_and_rain(dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS), DIM_OVERWORLD, BIOME_DESERT, 1.0f32, 1.0f32)
+    assert a_rain.sky_zenith_b < 0.7f32 && a_rain.sky_zenith_b > 0.4f32
+
+    let p_crouch = PlayerPhysics.new(math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
+    p_crouch.sneaking = true
+    assert (p_crouch.eye_pos().y - 65.27f32).abs() < 0.001f32 && RAYCAST_REACH_BLOCKS == 4.5f32
+    let p_sj = PlayerPhysics.new(math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
+    let flat_w = VoxelWorld.new()
+    for z in -2i32..=2i32 { for x in -2i32..=2i32 { let _ = flat_w.set_block(x, 63, z, STATE_GRASS_BLOCK) } }
+    p_sj.step(flat_w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+        forward: true, backward: false, left: false, right: false,
+        jump_up: true, sneak_down: false, sprint: true, toggle_fly: false, dt_sec: 0.05f32,
+    })
+    assert p_sj.vel.z < -4.0f32 && p_sj.feet_pos.y > 64.35f32
+
+    assert MENU_CRAFTING == 12 && MENU_BREWING_STAND == 11 && MENU_ANVIL == 8 && MENU_HOPPER == 16
+    assert vanilla_menu_slot_count(MENU_BREWING_STAND) == 41u64 && vanilla_menu_slot_count(MENU_ANVIL) == 39u64
+    assert vanilla_menu_panel_size(MENU_HOPPER).1 == 133.0f32 && vanilla_menu_panel_size(MENU_MERCHANT).0 == 276.0f32
+    assert vanilla_menu_texture_path(MENU_ANVIL) == "assets/minecraft/textures/gui/container/anvil.png"
 }

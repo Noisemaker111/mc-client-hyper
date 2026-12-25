@@ -60,17 +60,59 @@ pub fn apply_lava_fog(in_lava: bool, fog_start: f32, fog_end: f32, atmo: Dimensi
     (0.25f32, 2.0f32, out)
 }
 
-/// Applies Vanilla 1.21.1 thunderstorm sky & fog darkening (`1.0 - thunder_level * 0.375`).
+/// Applies Mojang `ClientLevel.getSkyColor` luminance desaturation to one RGB triplet.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+priv fn desaturate_rgb_luma(r: f32, g: f32, b: f32, luma_k: f32, level: f32) -> (f32, f32, f32) {
+    let m = 1.0f32 - level * 0.75f32
+    let l = (r * 0.3f32 + g * 0.59f32 + b * 0.11f32) * luma_k
+    let inv = 1.0f32 - m
+    (r * m + l * inv, g * m + l * inv, b * m + l * inv)
+}
+
+/// Applies Mojang `ClientLevel.getSkyColor` weather desaturation to sky, fog, and ambient channels.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+priv fn apply_weather_desat(atmo: DimensionAtmosphere, luma_k: f32, level: f32) -> DimensionAtmosphere {
+    if level <= 0.01f32 { return atmo }
+    let c = if level > 1.0f32 { 1.0f32 } else { level }
+    let out = atmo
+    let (zr, zg, zb) = desaturate_rgb_luma(out.sky_zenith_r, out.sky_zenith_g, out.sky_zenith_b, luma_k, c)
+    let (fr, fg, fb) = desaturate_rgb_luma(out.fog_r, out.fog_g, out.fog_b, luma_k, c)
+    let (ar, ag, ab) = desaturate_rgb_luma(out.ambient_r, out.ambient_g, out.ambient_b, luma_k, c)
+    out.sky_zenith_r = zr; out.sky_zenith_g = zg; out.sky_zenith_b = zb
+    out.fog_r = fr; out.fog_g = fg; out.fog_b = fb
+    out.ambient_r = ar; out.ambient_g = ag; out.ambient_b = ab
+    out
+}
+
+/// Applies Vanilla 1.21.1 rain sky & fog desaturation (`ClientLevel.getSkyColor`, luma scale `0.6`).
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+pub fn apply_rain_darkening(atmo: DimensionAtmosphere, rain_level: f32) -> DimensionAtmosphere {
+    apply_weather_desat(atmo, 0.6f32, rain_level)
+}
+
+/// Applies Vanilla 1.21.1 thunderstorm sky & fog desaturation (`ClientLevel.getSkyColor`, luma scale `0.2`).
 /// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
 pub fn apply_thunder_darkening(atmo: DimensionAtmosphere, thunder_level: f32) -> DimensionAtmosphere {
-    if thunder_level <= 0.01f32 { return atmo }
-    let t = if thunder_level > 1.0f32 { 1.0f32 } else { thunder_level }
-    let s = 1.0f32 - t * 0.375f32
+    apply_weather_desat(atmo, 0.2f32, thunder_level)
+}
+
+/// Applies per-biome Overworld daytime sky color (`OverworldBiomes.calculateSkyColor`) and
+/// rain desaturation (`ClientLevel.getSkyColor`) onto `atmo`.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+pub fn apply_biome_sky_and_rain(
+    atmo: DimensionAtmosphere,
+    dim: u8,
+    biome_kind: u8,
+    day_factor: f32,
+    rain_level: f32,
+) -> DimensionAtmosphere {
+    if dim != DIM_OVERWORLD { return atmo }
+    let (day_zr, day_zg, day_zb) = calculate_vanilla_sky_color(biome_temperature(biome_kind))
     let out = atmo
-    out.sky_zenith_r *= s; out.sky_zenith_g *= s; out.sky_zenith_b *= s
-    out.fog_r *= s; out.fog_g *= s; out.fog_b *= s
-    out.ambient_r *= s; out.ambient_g *= s; out.ambient_b *= s
-    out
+    out.sky_zenith_r = out.sky_zenith_r + (day_zr - 0.471f32) * day_factor
+    out.sky_zenith_g = out.sky_zenith_g + (day_zg - 0.655f32) * day_factor
+    out.sky_zenith_b = out.sky_zenith_b + (day_zb - 1.000f32) * day_factor
+    apply_rain_darkening(out, rain_level)
 }
 
 /// Returns Vanilla 1.21.1 precipitation kind (`NONE`, `RAIN`, `SNOW`) for `(dimension, biome_kind)`.
