@@ -354,6 +354,13 @@ fn vanilla_lightmap(sky_b: f32, blk_b: f32, dim_mode: f32) -> vec3<f32> {
     col = mix(col, vec3<f32>(0.75), 0.04);
     col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
   }
+  let nv = clamp(u.weather_params.w, 0.0, 1.0);
+  if (nv > 0.001) {
+    let m = max(col.x, max(col.y, col.z));
+    if (m < 1.0 && m > 0.001) {
+      col = mix(col, col * (1.0 / m), nv);
+    }
+  }
   let ng = vec3<f32>(not_gamma_ch(col.x), not_gamma_ch(col.y), not_gamma_ch(col.z));
   col = mix(col, ng, select(0.45, 0.0, dim_mode >= 1.5));
   col = mix(col, vec3<f32>(0.75), 0.04);
@@ -377,7 +384,7 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   let delta = f.world_pos - u.cam_pos.xyz;
   let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5);
   let fog_start = u.sun_dir.w;
-  let fog_end = max(fog_start + 8.0, u.cam_pos.w);
+  let fog_end = max(fog_start + 0.5, u.cam_pos.w);
   let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
   let fog = select(t * t * (3.0 - 2.0 * t), t, fog_start < 0.0);
   return mix(lit, u.fog_color.rgb, fog);
@@ -402,10 +409,13 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
     // ClientLevel.getCloudColor: day=[1,1,1], midnight darkened below horizon fog, plus rain/thunder darkening
     let cf = clamp((u.sky_cycle.x - 0.24) / 0.76, 0.0, 1.0);
     let cloud_raw = vec3<f32>(cf * 0.975 + 0.025, cf * 0.975 + 0.025, cf * 0.96 + 0.04);
-    let cloud_base = darken_cloud_weather(cloud_raw, clamp(u.weather_params.x, 0.0, 1.0), clamp(u.weather_params.z, 0.0, 1.0));
+    let rain_w = clamp(u.weather_params.x, 0.0, 1.0);
+    let thund_w = clamp(u.weather_params.z, 0.0, 1.0);
+    let cloud_base = darken_cloud_weather(cloud_raw, rain_w, thund_w);
     let cloud_twi = cloud_base + u.sun_tint.rgb * (u.sky_cycle.y * 0.25);
     let cloud_rgb = min(cloud_twi * f.shade_ao, vec3<f32>(1.0));
-    return vec4<f32>(mix(cloud_rgb, u.fog_color.rgb, cfog * 0.85), 1.0);
+    let wfog = select(max(cfog * 0.85, max(rain_w * 0.55, thund_w * 0.98)), 1.0, u.cam_pos.w < 30.0);
+    return vec4<f32>(mix(cloud_rgb, u.fog_color.rgb, wfog), 1.0);
   }
   let tex = sample_voxel_tile(f);
   let sun_vis = sample_sun_shadow(f);
@@ -430,10 +440,13 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
     let hdist = length(delta.xz);
     let cfog = clamp((hdist - 150.0) / 180.0, 0.0, 1.0);
     let cloud_raw = vec3<f32>(mix(0.14, 1.0, u.sky_cycle.x));
-    let cloud_base = darken_cloud_weather(cloud_raw, clamp(u.weather_params.x, 0.0, 1.0), clamp(u.weather_params.z, 0.0, 1.0));
+    let rain_w = clamp(u.weather_params.x, 0.0, 1.0);
+    let thund_w = clamp(u.weather_params.z, 0.0, 1.0);
+    let cloud_base = darken_cloud_weather(cloud_raw, rain_w, thund_w);
     let cloud_twi = cloud_base + u.sun_tint.rgb * (u.sky_cycle.y * 0.25);
     let cloud_rgb = min(cloud_twi * f.shade_ao, vec3<f32>(1.0));
-    return vec4<f32>(mix(cloud_rgb, u.fog_color.rgb, cfog * 0.75), 0.80 * (1.0 - cfog));
+    let wfog = select(max(cfog * 0.75, max(rain_w * 0.55, thund_w * 0.98)), 1.0, u.cam_pos.w < 30.0);
+    return vec4<f32>(mix(cloud_rgb, u.fog_color.rgb, wfog), 0.80 * (1.0 - cfog));
   }
   let col = shade_and_fog(tex.rgb, f, sun_vis);
   return vec4<f32>(col, tex.a);
