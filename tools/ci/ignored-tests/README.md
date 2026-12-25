@@ -75,7 +75,7 @@ until it is explicitly scheduled. No tests or assertions are removed from this s
 
 `manual` marks an ignored test that never runs in the daily shards, in `manual-<package>.txt`: WHO runs it
 (`by-hand`, `subprocess` for a child process its parent test starts, or an existing workflow file that runs it,
-such as `ci.yml`) and the note says why (a benchmark, a fixture writer, a real GPU, the OS keychain, ...). The shards
+such as `nightly.yml`) and the note says why (a benchmark, a fixture writer, a real GPU, the OS keychain, ...). The shards
 skip it. Do not name an excluded fork workflow as an owner or substitute a workflow that does not run the test.
 
 A rowless `#[ignore]` in a target a package's shard builds (`horizon-client`'s targets, the other shard packages'

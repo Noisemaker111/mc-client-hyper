@@ -80,6 +80,10 @@ READERS = {
     "horizon-game-discovery": ["crates/horizon-client/src", "crates/horizon-mod-vocab/src"],
     # The shared guest-stack tests read the sources that use its constants, and the jobs they wait on.
     "horizon-guest-stack": ["crates/horizon-client/src", "crates/horizon-threads/src"],
+    "horizon-mmt-bin": ["packaging/executable_link.rs"],
+    "horizon-mmt-host": ["crates/horizon-mmt-net/examples/support/fabric.rs"],
+    "horizon-mmt-net": ["fixtures/golden/tier1/wire-transcript.json"],
+    "horizon-mmt-runtime": ["third_party/mchyper/compare.rs"],
     "horizon-mod-api": MOD_API_GEN,
     "horizon-mod-api-gen": MOD_API_GEN,
     "horizon-mod-api-gen-tests": MOD_API_GEN,
