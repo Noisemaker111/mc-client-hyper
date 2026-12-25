@@ -17,7 +17,7 @@ Full measurements and gaps are tracked in: **[blood-client-runtime/README.md](bl
 
 ## Where the client is now
 
-Measured 2026-12-25, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows 1.21.1 draws the first menu on an RTX 3070 in under 2.5 minutes, and Continue reaches the title screen, which matches real Java 21 except the splash text and `(Modded)` ([details](blood-client-runtime/README.md#speed)).
+Measured 2026-12-25, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows 1.21.1 draws the first menu on an RTX 3070 about 2.5 minutes after launch, and Continue reaches the title screen, which matches real Java 21 except the splash text and `(Modded)` ([details](blood-client-runtime/README.md#speed)).
 
 | Check | 1.21.1 | 26.3 |
 |---|---|---|

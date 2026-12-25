@@ -52,10 +52,11 @@ Those rows used an interpreter-only VM. The VM now compiles hot code and does no
 | `e48d7ed19` plus the frame-limiter fix | 124 s | 247-267 s |
 | `fce541e5d` (compiled methods call each other) | 78 s | 161-181 s |
 | `81667a22a` | 67 s | 127-147 s |
+| `798f9d4f` (frames every 5 s) | 69 s | 150 s |
 
 Frames are saved every 20 s, so the menu time is a range. Before the frame-limiter fix the loading screen never finished: `glfwWaitEventsTimeout` held the one OS thread every Java thread runs on. The 2-minute goal is not met.
 
-`BLOOD_RT_FRAME_DIR=<dir>` saves the back buffer to `frame-<seconds>.bmp` at buffer swap, the first and then every 20 s (Windows only). `BLOOD_JVM_DUMP_EVERY=<seconds>` prints every Java thread's stack.
+`BLOOD_RT_FRAME_DIR=<dir>` saves the back buffer to `frame-<seconds>.bmp` at buffer swap, the first and then every 20 s, or every `BLOOD_RT_FRAME_EVERY` seconds (Windows only). `BLOOD_JVM_DUMP_EVERY=<seconds>` prints every Java thread's stack.
 
 Use `build.sh` for anything timed; it takes about 90 s. Its profiling step needs compiler-rt for Blood's LLVM (`libclang-rt-20-dev`); without it, `blood build client_runtime.main --release --opt 3 --lto thin` is the fallback.
 

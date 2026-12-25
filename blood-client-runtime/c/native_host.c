@@ -310,19 +310,21 @@ static void callback_handler(void *cif, void *ret, void **args, void *user) {
 }
 
 // With `BLOOD_RT_FRAME_DIR` set, the back buffer about to be shown is written there as `frame-<seconds>.bmp`: the
-// first one and then one every 20 s. A window on a hidden desktop cannot be screenshotted. Windows only.
+// first one and then one every 20 s (or every `BLOOD_RT_FRAME_EVERY` seconds). A window on a hidden desktop cannot be screenshotted. Windows only.
 void nh_frame(uint64_t window, uint64_t swap) {
 #ifdef _WIN32
     static const char *dir;
     static int read_env;
-    static ULONGLONG start, next;
+    static ULONGLONG start, next, every = 20000;
     if (!read_env) {
         read_env = 1;
         dir = getenv("BLOOD_RT_FRAME_DIR");
         start = GetTickCount64();
+        const char *seconds = getenv("BLOOD_RT_FRAME_EVERY");
+        if (seconds && atoi(seconds) > 0) every = 1000ULL * (ULONGLONG)atoi(seconds);
     }
     if (!dir || GetTickCount64() < next) return;
-    next = GetTickCount64() + 20000;
+    next = GetTickCount64() + every;
     HMODULE glfw = 0;
     DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     if (!GetModuleHandleExA(flags, (LPCSTR)(uintptr_t)swap, &glfw)) return;
