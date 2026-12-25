@@ -5,21 +5,33 @@ namespace voxel_client
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
+pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const S2C_HURT_ANIMATION: i32 = 0x24
+pub const S2C_LEVEL_EVENT: i32 = 0x28
+pub const S2C_SET_CHUNK_CACHE_CENTER: i32 = 0x54
 pub const S2C_SET_CHUNK_CACHE_RADIUS: i32 = 0x55
+pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
 pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
 pub const S2C_SET_EQUIPMENT: i32 = 0x5b
 pub const ENTITY_REACH_BLOCKS: f32 = 3.0f32
 
-/// Live server-synced combat, knockback velocity, hurt-flash, and equipment counters.
+/// Live server-synced combat, knockback velocity, hurt-flash, spawn/center, and event counters.
 @derive(Copy, Eq)
 pub struct CombatSyncState {
     pub pending_vel: math.Vec3
     pub has_pending_vel: bool
     pub hurt_yaw_deg: f32
     pub hurt_flash_sec: f32
+    pub center_cx: i32
+    pub center_cz: i32
+    pub spawn_x: i32
+    pub spawn_y: i32
+    pub spawn_z: i32
+    pub last_level_event: i32
     pub damage_events: u64
     pub hurt_anims: u64
+    pub entity_events: u64
+    pub level_events: u64
     pub equipment_updates: u64
 }
 
@@ -31,8 +43,13 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         has_pending_vel: false,
         hurt_yaw_deg: 0.0f32,
         hurt_flash_sec: 0.0f32,
+        center_cx: 0, center_cz: 0,
+        spawn_x: 0, spawn_y: 64, spawn_z: 0,
+        last_level_event: 0,
         damage_events: 0u64,
         hurt_anims: 0u64,
+        entity_events: 0u64,
+        level_events: 0u64,
         equipment_updates: 0u64,
     }
 }
@@ -288,6 +305,38 @@ pub fn apply_combat_play_packet(
     mut combat: CombatSyncState,
     mut world: VoxelWorld,
 ) -> bool {
+    if pid == S2C_SET_CHUNK_CACHE_CENTER {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((cx, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((cz, _p2)) {
+                combat.center_cx = cx
+                combat.center_cz = cz
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_DEFAULT_SPAWN {
+        if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, _p1)) {
+            let (sx, sy, sz) = mc_unpack_block_pos_1211(packed.to_u64())
+            combat.spawn_x = sx; combat.spawn_y = sy; combat.spawn_z = sz
+        }
+        return true
+    }
+    if pid == S2C_ENTITY_EVENT {
+        if (try mc_read_i32_be(raw, 0u64)) is .Ok((eid, p1)) {
+            if (try mc_read_u8(raw, p1)) is .Ok((status, _p2)) {
+                combat.entity_events += 1u64
+                if eid == local_eid && status == 2u8 { combat.hurt_flash_sec = 0.5f32 }
+            }
+        }
+        return true
+    }
+    if pid == S2C_LEVEL_EVENT {
+        if (try mc_read_i32_be(raw, 0u64)) is .Ok((ev_id, _p1)) {
+            combat.level_events += 1u64
+            combat.last_level_event = ev_id
+        }
+        return true
+    }
     if pid == S2C_SET_CHUNK_CACHE_RADIUS {
         if (try mc_read_varint(raw, 0u64)) is .Ok((rad, _np)) {
             let clamped = if rad < 2 { 2 } else if rad > 32 { 32 } else { rad }
@@ -458,4 +507,27 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_varint(mut eq_b, 0) // 0 added components
     mc_write_varint(mut eq_b, 0) // 0 removed components
     assert apply_combat_play_packet(S2C_SET_EQUIPMENT, eq_b.view_of(), 1, mut vd, mut cs, mut w) && cs.equipment_updates == 1u64
+
+    // Wave 7: SetChunkCacheCenter (0x54), SetDefaultSpawnPosition (0x56), EntityEvent (0x1F), LevelEvent (0x28)
+    let cc_b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut cc_b, -2); mc_write_varint(mut cc_b, 4)
+    assert apply_combat_play_packet(S2C_SET_CHUNK_CACHE_CENTER, cc_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert cs.center_cx == -2 && cs.center_cz == 4
+
+    let sp_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_i64_be(mut sp_b, mc_pack_block_pos_1211(16, 72, -32).to_i64())
+    mc_write_f32_be(mut sp_b, 0.0f32)
+    assert apply_combat_play_packet(S2C_SET_DEFAULT_SPAWN, sp_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert cs.spawn_x == 16 && cs.spawn_y == 72 && cs.spawn_z == -32
+
+    let ee_b = std.bytes.Bytes.with_capacity(8u64)
+    ee_b.push_u32_be(1u32); ee_b.push_byte(2u8)
+    assert apply_combat_play_packet(S2C_ENTITY_EVENT, ee_b.view_of(), 1, mut vd, mut cs, mut w) && cs.entity_events == 1u64
+
+    let le_b = std.bytes.Bytes.with_capacity(20u64)
+    le_b.push_u32_be(2001u32)
+    mc_write_i64_be(mut le_b, mc_pack_block_pos_1211(4, 64, 5).to_i64())
+    le_b.push_u32_be(1u32); le_b.push_byte(0u8)
+    assert apply_combat_play_packet(S2C_LEVEL_EVENT, le_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert cs.level_events == 1u64 && cs.last_level_event == 2001
 }

@@ -1557,37 +1557,28 @@ priv fn bake_from_pick(
         )
     }
 
-    (BakedBlockModel.air(), false)
+    (BakedBlockModel.air(), true)
 }
 
 priv fn bake_single_block_model(
-    archive: zip.Archive,
-    opts: zip.Options,
-    mut scratch: zip.DecodeScratch,
-    mut raw_buf: Vec<u8>,
-    mut png_buf: Vec<u8>,
-    mut model_cache: Map<str, RawModel>,
-    mut packer: DynamicAtlasPacker,
-    mut all_elements: Vec<BakedElement>,
-    block_name: str,
-    variant_hint: str,
+    archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>, mut png_buf: Vec<u8>, mut model_cache: Map<str, RawModel>,
+    mut packer: DynamicAtlasPacker, mut all_elements: Vec<BakedElement>,
+    block_name: str, variant_hint: str,
 ) -> (BakedBlockModel, bool) {
-    if block_name == "air" || block_name == "cave_air" || block_name == "void_air" {
-        return (BakedBlockModel.air(), false)
-    }
     let bs_path = "assets/minecraft/blockstates/${block_name}.json"
     raw_buf.clear()
-    let bs_res = try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)
-    let .Ok(_n) = bs_res else {
-        return (BakedBlockModel.air(), false)
+    let .Ok(_n) = try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf) else { return (BakedBlockModel.air(), false) }
+    if variant_hint.is_empty() && (block_name.ends_with("_trapdoor") || block_name.ends_with("_fence_gate") || block_name.ends_with("_button")) {
+        let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+        let vkeys = vmap.keys_view()
+        let vbuf: Vec<u8> = Vec.with_capacity(2048u64)
+        for vi in 0u64..vkeys.len() {
+            if vmap.lookup(vkeys[vi]) is .Some(vp) { let _ = resolve_model_chain(archive, opts, mut scratch, mut vbuf, mut model_cache, vp.model_ref) }
+        }
     }
-    let .Some(pick) = parse_blockstate_model_pick(raw_buf.view_of(), variant_hint) else {
-        return (BakedBlockModel.air(), false)
-    }
-    bake_from_pick(
-        archive, opts, mut scratch, mut raw_buf, mut png_buf,
-        mut model_cache, mut packer, mut all_elements, block_name, pick,
-    )
+    let .Some(pick) = parse_blockstate_model_pick(raw_buf.view_of(), variant_hint) else { return (BakedBlockModel.air(), false) }
+    bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut all_elements, block_name, pick)
 }
 
 /// Bakes a real Mojang `"multipart"` blockstate (`oak_fence`, `cobblestone_wall`, `glass_pane`, etc.)

@@ -6,7 +6,6 @@
 namespace voxel_client
 
 pub extern service VorbisHost {
-    fn decode_stats(ogg: [u8], mut out_stats: [u8]) -> i32 = "mc_vorbis_decode_stats"
     fn decode_pcm16(ogg: [u8], mut out_pcm: [u8], mut out_meta: [u8]) -> i32 = "mc_vorbis_decode_pcm16"
 }
 
@@ -74,42 +73,49 @@ pub fn has_ogg_magic(ogg: [u8]) -> bool {
         && ogg[3u64] == 0x53u8
 }
 
-/// Silently decodes a raw `.ogg` Vorbis byte buffer into full 16-bit PCM in memory and returns
-/// verified waveform metrics (sample rate, channel count, frames, peak, RMS, zero crossings, FNV-1a).
-/// Decodes Ogg Vorbis `.ogg` bytes into silent PCM waveform stats.
+/// Decodes Ogg Vorbis `.ogg` bytes into silent PCM waveform stats (computed in pure Blood).
 /// @derived net/minecraft/client/sounds/JOrbisAudioStream & net/minecraft/client/multiplayer/ClientLevel
 pub fn decode_ogg_vorbis_stats(ogg: [u8]) -> VorbisPcmStats
     needs { VorbisHost }
     fails { AudioError }
 {
-    if !has_ogg_magic(ogg) {
-        fail .InvalidOgg
+    let (pcm, sr, ch, written, total_frames) = decode_ogg_vorbis_pcm16(ogg, 480_000u64)?
+    let uframes = written.to_u64()
+    let uch = ch.to_u64()
+    let total_samples = uframes * uch
+    let peak_abs: u32 = 0u32
+    let sum_sq: f64 = 0.0
+    let zero_crossings: u64 = 0u64
+    let fnv: u64 = 14695981039346656037u64
+    let prev_ch0: i32 = 0
+    for f in 0u64..uframes {
+        for c in 0u64..uch {
+            let off = (f * uch + c) * 2u64
+            let b0 = pcm[off]
+            let b1 = pcm[off + 1u64]
+            let u16v: u16 = b0.to_u16() | (b1.to_u16() << 8u16)
+            let s: i32 = u16v.to_i16().to_i32()
+            let a: u32 = (if s < 0 { -s } else { s }).to_u32()
+            if a > peak_abs { peak_abs = a }
+            let sn = s.to_f64() / 32768.0
+            sum_sq += sn * sn
+            fnv = (fnv ^ b0.to_u64()).wrapping_mul(1099511628211u64)
+            fnv = (fnv ^ b1.to_u64()).wrapping_mul(1099511628211u64)
+            if c == 0u64 {
+                if f > 0u64 && ((prev_ch0 < 0 && s >= 0) || (prev_ch0 >= 0 && s < 0)) {
+                    zero_crossings += 1u64
+                }
+                prev_ch0 = s
+            }
+        }
     }
-    let stats_buf: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
-    let rc = VorbisHost.decode_stats(ogg, mut stats_buf.items.slice_mut(0u64, 48u64))
-    if rc != 0 {
-        fail .DecodeFailed
-    }
-    let s = stats_buf.view_of()
-    let sr = read_u32_le_aud(s, 0u64)
-    let ch = read_u32_le_aud(s, 4u64)
-    let frames = read_u64_le_aud(s, 8u64)
-    let total_samples = read_u64_le_aud(s, 16u64)
-    let peak_abs = read_u32_le_aud(s, 24u64)
-    let rms_x10000 = read_u32_le_aud(s, 28u64)
-    let zero_crossings = read_u64_le_aud(s, 32u64)
-    let pcm_fnv1a = read_u64_le_aud(s, 40u64)
-    let dur_ms = if sr > 0u32 { (frames * 1000u64) / sr.to_u64() } else { 0u64 }
+    let rms = if total_samples > 0u64 { std.f64.sqrt(sum_sq / total_samples.to_f64()) } else { 0.0 }
+    let rms_x10000_raw = (rms * 10000.0 + 0.5).to_u64()
+    let rms_x10000: u32 = if rms_x10000_raw > 10000u64 { 10000u32 } else { rms_x10000_raw.to_u32() }
+    let dur_ms = if sr > 0u32 { (total_frames.to_u64() * 1000u64) / sr.to_u64() } else { 0u64 }
     VorbisPcmStats {
-        sample_rate: sr,
-        channels: ch,
-        decoded_frames: frames,
-        total_samples,
-        peak_abs,
-        rms_x10000,
-        zero_crossings,
-        pcm_fnv1a,
-        duration_ms: dur_ms,
+        sample_rate: sr, channels: ch, decoded_frames: total_frames.to_u64(), total_samples,
+        peak_abs, rms_x10000, zero_crossings, pcm_fnv1a: fnv, duration_ms: dur_ms,
     }
 }
 
