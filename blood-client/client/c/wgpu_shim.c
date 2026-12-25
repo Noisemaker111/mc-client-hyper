@@ -98,20 +98,12 @@ typedef struct { int status, done; } MapReq;
 static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *u1, void *u2) { (void)m; (void)u2; MapReq *r = (MapReq *)u1; r->status = (st == WGPUMapAsyncStatus_Success) ? 0 : -1; r->done = 1; }
 static WGPUBuffer create_buf(uint64_t size, WGPUBufferUsage usage, const void *data, size_t dlen) {
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = size; bd.usage = usage | WGPUBufferUsage_CopyDst;
-    WGPUBuffer buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &bd);
-    if (buf && data && dlen > 0) g_api.wgpuQueueWriteBuffer(g_host.queue, buf, 0, data, dlen);
-    return buf;
+    WGPUBuffer buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &bd); if (buf && data && dlen > 0) g_api.wgpuQueueWriteBuffer(g_host.queue, buf, 0, data, dlen); return buf;
 }
-
 /* @derived com/mojang/blaze3d/vertex/VertexBuffer */
 static int upload_dynamic_buf(WGPUBuffer *buf, uint64_t *cap, uint64_t min_cap, WGPUBufferUsage usage, const uint8_t *data, size_t dlen) {
     uint64_t need = ((uint64_t)dlen + 3u) & ~3u;
-    if (!*buf || need > *cap) {
-        if (*buf) g_api.wgpuBufferRelease(*buf);
-        uint64_t ncap = need < min_cap ? min_cap : need;
-        if (!(*buf = create_buf(ncap, usage, NULL, 0))) { *cap = 0; return 0; }
-        *cap = ncap;
-    }
+    if (!*buf || need > *cap) { if (*buf) g_api.wgpuBufferRelease(*buf); uint64_t ncap = need < min_cap ? min_cap : need; if (!(*buf = create_buf(ncap, usage, NULL, 0))) { *cap = 0; return 0; } *cap = ncap; }
     g_api.wgpuQueueWriteBuffer(g_host.queue, *buf, 0, data, (size_t)need); return 1;
 }
 static void release_mesh_slot(uint32_t slot) {

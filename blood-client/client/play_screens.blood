@@ -1,0 +1,125 @@
+/// Pure-Blood Protocol 767 (Minecraft 1.21.1) interactive survival screen & container extensions:
+/// Anvil item renaming (`C2S_RENAME_ITEM 0x2A`), Crafting/Furnace recipe clicks (`C2S_PLACE_RECIPE 0x22`),
+/// Villager trading (`S2C_MERCHANT_OFFERS 0x2D` / `C2S_SELECT_TRADE 0x2E`), Sign editing
+/// (`S2C_OPEN_SIGN_EDITOR 0x34` / `C2S_SIGN_UPDATE 0x35`), and Mount inventories (`S2C_HORSE_SCREEN_OPEN 0x23`).
+namespace voxel_client
+
+pub const C2S_PLACE_RECIPE: i32 = 0x22
+pub const C2S_RENAME_ITEM: i32 = 0x2a
+pub const C2S_SELECT_TRADE: i32 = 0x2e
+pub const C2S_SIGN_UPDATE: i32 = 0x35
+pub const S2C_HORSE_SCREEN_OPEN: i32 = 0x23
+pub const S2C_MERCHANT_OFFERS: i32 = 0x2d
+pub const S2C_OPEN_SIGN_EDITOR: i32 = 0x34
+
+/// Builds Play C2S `PlaceRecipe (0x22)` payload for crafting table / furnace recipe-book clicks.
+/// @derived net/minecraft/network/protocol/game/ServerboundPlaceRecipePacket
+pub fn build_place_recipe_payload(window_id: u8, recipe_id: str, shift_down: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(recipe_id.len() + 8u64)
+    b.push_byte(window_id)
+    mc_write_string(mut b, recipe_id)
+    b.push_byte(if shift_down { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PlaceRecipe (0x22)` for recipe-book autofill.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.handlePlaceRecipe
+pub fn McClientConn.send_place_recipe(mut conn: McClientConn, window_id: u8, recipe_id: str, shift_down: bool) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_place_recipe_payload(window_id, recipe_id, shift_down)
+    queue_packet(mut conn.tx, C2S_PLACE_RECIPE, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Builds Play C2S `RenameItem (0x2A)` payload for Anvil item renaming.
+/// @derived net/minecraft/network/protocol/game/ServerboundRenameItemPacket
+pub fn build_rename_item_payload(new_name: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(new_name.len() + 4u64)
+    mc_write_string(mut b, new_name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `RenameItem (0x2A)` for live Anvil item renaming.
+/// @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.onNameChanged
+pub fn McClientConn.send_rename_item(mut conn: McClientConn, new_name: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_rename_item_payload(new_name)
+    queue_packet(mut conn.tx, C2S_RENAME_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Builds Play C2S `SelectTrade (0x2E)` payload for Villager trading screen selection.
+/// @derived net/minecraft/network/protocol/game/ServerboundSelectTradePacket
+pub fn build_select_trade_payload(trade_slot: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    mc_write_varint(mut b, trade_slot)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `SelectTrade (0x2E)` for Villager trade selection.
+/// @derived net/minecraft/client/gui/screens/inventory/MerchantScreen.postButtonClick
+pub fn McClientConn.send_select_trade(mut conn: McClientConn, trade_slot: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_select_trade_payload(trade_slot)
+    queue_packet(mut conn.tx, C2S_SELECT_TRADE, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Builds Play C2S `SignUpdate (0x35)` payload for editing 4-line sign text (`front` or `back`).
+/// @derived net/minecraft/network/protocol/game/ServerboundSignUpdatePacket
+pub fn build_sign_update_payload(bx: i32, by: i32, bz: i32, is_front: bool, l0: str, l1: str, l2: str, l3: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_i64_be(mut b, mc_pack_block_pos_1211(bx, by, bz).to_i64())
+    b.push_byte(if is_front { 1u8 } else { 0u8 })
+    mc_write_string(mut b, l0); mc_write_string(mut b, l1); mc_write_string(mut b, l2); mc_write_string(mut b, l3)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `SignUpdate (0x35)` to commit edited sign lines to the server.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen.removed
+pub fn McClientConn.send_sign_update(mut conn: McClientConn, bx: i32, by: i32, bz: i32, is_front: bool, l0: str, l1: str, l2: str, l3: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_sign_update_payload(bx, by, bz, is_front, l0, l1, l2, l3)
+    queue_packet(mut conn.tx, C2S_SIGN_UPDATE, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Decodes Protocol 767 `S2C_OPEN_SIGN_EDITOR (0x34)`, `S2C_HORSE_SCREEN_OPEN (0x23)`, and
+/// `S2C_MERCHANT_OFFERS (0x2D)` into live `CombatSyncState` & chat feedback.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState, mut chat_messages: Vec<str>) -> bool {
+    if pid == S2C_OPEN_SIGN_EDITOR {
+        if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, p1)) {
+            let (sx, sy, sz) = mc_unpack_block_pos_1211(packed.to_u64())
+            let is_front = p1 < raw.len() && raw[p1] != 0u8
+            combat.block_events += 1u64
+            let side = if is_front { "front" } else { "back" }
+            chat_messages.push("[Sign] Edit ${side} at (${sx}, ${sy}, ${sz})")
+            if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+        }
+        return true
+    }
+    if pid == S2C_HORSE_SCREEN_OPEN {
+        if (try mc_read_u8(raw, 0u64)) is .Ok((_wid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((slots, p2)) {
+                if (try mc_read_i32_be(raw, p2)) is .Ok((eid, _p3)) {
+                    combat.block_events += 1u64
+                    chat_messages.push("[Mount] Opened inventory (${slots} slots, entity ${eid})")
+                    if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_MERCHANT_OFFERS {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((_wid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((offers, _p2)) {
+                combat.block_events += 1u64
+                chat_messages.push("[Villager] ${offers} trade offer(s) available")
+                if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+            }
+        }
+        return true
+    }
+    false
+}
