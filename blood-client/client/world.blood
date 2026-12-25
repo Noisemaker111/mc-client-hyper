@@ -58,6 +58,19 @@ pub struct ChunkSlotBounds {
 
 pub const ENTITY_BEAM_ACTIVE_BIT: u8 = 1u8
 pub const ENTITY_SHOW_BOTTOM_BIT: u8 = 2u8
+pub const ENTITY_HURT_FLASH_BIT: u8 = 4u8
+
+/// Smooth `LivingEntity.lerpTo` interpolation & hurt-flash timer for a remote entity.
+@derive(Copy, Eq)
+pub struct EntityLerpTarget {
+    pub tx: f64
+    pub ty: f64
+    pub tz: f64
+    pub tyaw: f32
+    pub tpitch: f32
+    pub steps_left: u8
+    pub hurt_sec: f32
+}
 
 /// Tracked remote entity (player, mob, villager, iron golem, Ender Dragon, End Crystal, or dropped 3D item).
 /// Compact 64-byte cache-line-aligned `Copy` layout.
@@ -113,6 +126,7 @@ pub struct VoxelWorld {
     pub next_gpu_slot: u32
     pub entities: Map<i32, RemoteEntity>
     pub entity_names: Map<i32, str>
+    pub entity_lerps: Map<i32, EntityLerpTarget>
     pub entities_dirty: bool
     pub avatar_quads: u64
     pub beams_active: bool
@@ -151,6 +165,7 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         next_gpu_slot: 1u32,
         entities: Map.new(),
         entity_names: Map.new(),
+        entity_lerps: Map.new(),
         entities_dirty: false,
         avatar_quads: 0u64,
         beams_active: false,
@@ -191,6 +206,7 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.next_gpu_slot = 1u32
     world.entities = Map.new()
     world.entity_names = Map.new()
+    world.entity_lerps = Map.new()
     world.entities_dirty = true
     world.avatar_quads = 0u64
     world.beams_active = false
@@ -939,7 +955,15 @@ pub fn VoxelWorld.teleport_entity(
 ) {
     let .Some(ent) = world.entities.lookup(entity_id) else { return }
     let ddx = x - ent.x
+    let ddy = y - ent.y
     let ddz = z - ent.z
+    let d2 = ddx * ddx + ddy * ddy + ddz * ddz
+    if d2 > 0.0001 && d2 < 256.0 {
+        let cur_hurt = if world.entity_lerps.lookup(entity_id) is .Some(lt) { lt.hurt_sec } else { 0.0f32 }
+        world.entity_lerps.insert(entity_id, EntityLerpTarget { tx: x, ty: y, tz: z, tyaw: yaw_deg, tpitch: pitch_deg, steps_left: 3u8, hurt_sec: cur_hurt })
+        world.entities_dirty = true
+        return
+    }
     let step_dist = std.f32.sqrt((ddx * ddx + ddz * ddz).to_f32())
     world.entities.insert(entity_id, RemoteEntity {
         entity_id: ent.entity_id,

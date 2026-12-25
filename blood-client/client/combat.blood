@@ -46,6 +46,7 @@ pub struct CombatSyncState {
     pub sound_events: u64
     pub animate_events: u64
     pub death_events: u64
+    pub level_ups: u64
     pub player_dead: bool
     pub equipment_updates: u64
 }
@@ -70,9 +71,65 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         sound_events: 0u64,
         animate_events: 0u64,
         death_events: 0u64,
+        level_ups: 0u64,
         player_dead: false,
         equipment_updates: 0u64,
     }
+}
+
+/// Records `S2C_SET_EXPERIENCE` level-up feedback when `new_level > prev_level`.
+/// @derived net/minecraft/client/player/LocalPlayer.setExperienceValues
+pub fn record_xp_update(
+    got_prev: bool,
+    prev_level: i32,
+    new_level: i32,
+    mut combat: CombatSyncState,
+    mut chat_messages: Vec<str>,
+) {
+    if got_prev && new_level > prev_level {
+        combat.level_ups += 1u64
+        chat_messages.push("[XP] Level up! Level ${new_level}")
+        if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+    }
+}
+
+/// Advances smooth `S2C_TELEPORT_ENTITY` interpolation and decays remote entity hurt-flash timers.
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
+    if world.entity_lerps.len() == 0u64 { return }
+    let eids: Vec<i32> = Vec.with_capacity(world.entity_lerps.len())
+    let kview = world.entity_lerps.keys_view()
+    for i in 0u64..kview.len() { eids.push(kview[i]) }
+    let done_ids: Vec<i32> = []
+    for i in 0u64..eids.len() {
+        let eid = eids[i]
+        let .Some(lt) = world.entity_lerps.lookup(eid) else { continue }
+        let .Some(ent) = world.entities.lookup(eid) else { done_ids.push(eid); continue }
+        if lt.steps_left > 0u8 {
+            let frac = 1.0 / lt.steps_left.to_f64()
+            let nx = ent.x + (lt.tx - ent.x) * frac
+            let ny = ent.y + (lt.ty - ent.y) * frac
+            let nz = ent.z + (lt.tz - ent.z) * frac
+            let step_d = std.f32.sqrt(((nx - ent.x) * (nx - ent.x) + (nz - ent.z) * (nz - ent.z)).to_f32())
+            ent.x = nx; ent.y = ny; ent.z = nz
+            ent.yaw_deg = lt.tyaw; ent.pitch_deg = lt.tpitch; ent.head_yaw_deg = lt.tyaw
+            ent.walk_phase += step_d * 3.5f32
+            lt.steps_left -= 1u8
+            world.entities_dirty = true
+        }
+        if lt.hurt_sec > 0.0f32 {
+            lt.hurt_sec -= dt_sec
+            if lt.hurt_sec <= 0.0f32 {
+                lt.hurt_sec = 0.0f32
+                ent.beam_flags = ent.beam_flags & (255u8 ^ ENTITY_HURT_FLASH_BIT)
+                world.entities_dirty = true
+            }
+        }
+        world.entities.insert(eid, ent)
+        if lt.steps_left == 0u8 && lt.hurt_sec <= 0.0f32 { done_ids.push(eid) }
+        else { world.entity_lerps.insert(eid, lt) }
+    }
+    for i in 0u64..done_ids.len() { let _ = world.entity_lerps.remove(done_ids[i]) }
 }
 
 /// Decays `hurt_flash_sec` over `dt_sec` and returns Vanilla 1.21.1 `GameRenderer.bobHurt`
@@ -453,6 +510,13 @@ pub fn apply_combat_play_packet(
             if eid == local_eid {
                 combat.hurt_yaw_deg = yaw
                 combat.hurt_flash_sec = 0.5f32
+            } else if world.entities.lookup(eid) is .Some(ent) {
+                ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
+                world.entities.insert(eid, ent)
+                let cur_lt = if world.entity_lerps.lookup(eid) is .Some(l) { l } else { EntityLerpTarget { tx: ent.x, ty: ent.y, tz: ent.z, tyaw: ent.yaw_deg, tpitch: ent.pitch_deg, steps_left: 0u8, hurt_sec: 0.0f32 } }
+                cur_lt.hurt_sec = 0.5f32
+                world.entity_lerps.insert(eid, cur_lt)
+                world.entities_dirty = true
             }
         }
         return true
@@ -653,4 +717,18 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     kill_b.push_byte(8u8); kill_b.push_u16_be(4u16); kill_b.push_bytes(std.bytes.of_str("Dead").view_of())
     assert apply_combat_play_packet(S2C_PLAYER_COMBAT_KILL, kill_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.death_events == 1u64 && cs.player_dead && chat_log.len() == 1u64
+
+    // Wave 10: TeleportEntity smooth interpolation, remote entity hurt-flash tint, and XP level-up feedback
+    w.teleport_entity(10, 3.0, 64.0, -2.5, 45.0f32, 0.0f32)
+    assert w.entity_lerps.lookup(10).is_some()
+    let hurt_mob = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_varint(mut hurt_mob, 10); mc_write_f32_be(mut hurt_mob, 0.0f32)
+    assert apply_combat_play_packet(S2C_HURT_ANIMATION, hurt_mob.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    if w.entities.lookup(10) is .Some(em) { assert (em.beam_flags & ENTITY_HURT_FLASH_BIT) != 0u8 } else { assert false }
+    step_entity_lerps(mut w, 0.25f32)
+    if w.entities.lookup(10) is .Some(em2) { assert em2.x > 0.5 && em2.x < 3.0 } else { assert false }
+    step_entity_lerps(mut w, 0.30f32); step_entity_lerps(mut w, 0.30f32)
+    if w.entities.lookup(10) is .Some(em3) { assert em3.x > 2.99 && (em3.beam_flags & ENTITY_HURT_FLASH_BIT) == 0u8 } else { assert false }
+    record_xp_update(true, 4, 5, mut cs, mut chat_log)
+    assert cs.level_ups == 1u64 && chat_log.len() == 2u64
 }
