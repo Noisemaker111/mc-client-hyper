@@ -360,6 +360,9 @@ function main() {
         ? [0, 4, 7, 11, 15].map((i) => snap.lightmap_sky0_block0_15[i])
         : null,
       level: snap.level ?? null,
+      biome: snap.biome ?? null,
+      particles_count: snap.particles_count_str !== undefined ? Number(snap.particles_count_str) : null,
+      block_entities: snap.block_entities ?? null,
       player: snap.player ?? null,
       hit_result: snap.hit_result ?? null,
       boss_bars: snap.boss_bars ?? [],
@@ -510,8 +513,88 @@ function main() {
     };
   }
 
+  // Live biomes across 6 real biome scenes
+  const biomes: Record<string, any> = {};
+  for (const b of ["desert", "swamp", "forest", "snowy_taiga", "badlands", "ocean"]) {
+    const sc = scenes[`biome_${b}`];
+    if (sc?.biome) {
+      biomes[b] = {
+        ...sc.biome,
+        sky_rgb: sc.level?.sky_rgb ?? null,
+        fog_rgb: sc.fog_rgb ?? null,
+      };
+    }
+  }
+
+  // Live workstation & trading screens
+  const workstations: Record<string, any> = {};
+  for (const wsc of ["crafting_table", "furnace_screen", "anvil_screen", "enchanting_screen", "villager_trading"]) {
+    const sc = scenes[wsc];
+    if (sc?.screen) {
+      workstations[wsc] = {
+        title: sc.screen.title,
+        container_layout: sc.screen.container_layout ?? null,
+        menu_slot_count: sc.screen.menu_slot_count ?? null,
+        furnace: sc.screen.furnace ?? null,
+        merchant_offers: sc.screen.merchant_offers ?? null,
+      };
+    }
+  }
+
+  // Live block entities & particles/fluids
+  const block_entities_scene = {
+    entities: scenes.block_entities?.block_entities ?? [],
+  };
+  const particles_fluids_scene = {
+    particles_count: scenes.particles_fluids?.particles_count ?? 0,
+  };
+
+  // Live crouching pose, dropped item entity, bow draw, and eating food traces
+  const poseSnap = readJsonl(path.join(rawDir, "state", "poses_items_use.jsonl"))[0];
+  const itemEnt = (poseSnap?.entities ?? []).find((e: any) => e.type === "minecraft:item");
+  const itemUseRecs = readJsonl(path.join(rawDir, "state", "item_use.jsonl"));
+  const pickUse = (tag: string) => {
+    const r = itemUseRecs.find((x) => x.scene === tag);
+    if (!r?.player) return null;
+    return {
+      is_using_item: Boolean(r.player.is_using_item),
+      ticks_using_item: r.player.ticks_using_item,
+      use_item_remaining: r.player.use_item_remaining,
+      food: r.player.food,
+      saturation: roundN(r.player.saturation, 3),
+    };
+  };
+  const eatBefore = pickUse("eat_before");
+  const eatMid = pickUse("eat_mid");
+  const eatAfter = pickUse("eat_after");
+  const poses_and_item_use = {
+    crouch: poseSnap?.player
+      ? {
+          pose: poseSnap.player.pose,
+          eye_height: roundN(poseSnap.player.eye_height, 4),
+          bb_width: roundN(poseSnap.player.bb_width, 4),
+          bb_height: roundN(poseSnap.player.bb_height, 4),
+        }
+      : null,
+    dropped_item: itemEnt
+      ? {
+          bb_width: roundN(itemEnt.bb_width, 4),
+          bb_height: roundN(itemEnt.bb_height, 4),
+          half_width: roundN(itemEnt.bb_width * 0.5, 4),
+          eye_height: roundN(itemEnt.eye_height, 4),
+        }
+      : null,
+    bow_draw_10: pickUse("bow_draw_10"),
+    bow_draw_20: pickUse("bow_draw_20"),
+    eat_before: eatBefore,
+    eat_mid: eatMid,
+    eat_after: eatAfter,
+    eat_food_gained: eatBefore && eatAfter ? eatAfter.food - eatBefore.food : null,
+    eat_saturation_gained: eatBefore && eatAfter ? roundN(eatAfter.saturation - eatBefore.saturation, 3) : null,
+  };
+
   const truth = {
-    schema: "mc-stock-1.21.1-real-truth-v1",
+    schema: "mc-stock-1.21.1-real-truth-v2",
     source: "real-running-stock-mojang-1.21.1-client-renderdoc-and-jvm-trace",
     world_seed: rawManifest.world_seed,
     recorded_at: rawManifest.recorded_at,
@@ -527,6 +610,11 @@ function main() {
     physics,
     combat_mechanics,
     breaking,
+    biomes,
+    workstations,
+    block_entities_scene,
+    particles_fluids_scene,
+    poses_and_item_use,
     wire: wireFiles,
     scenes,
   };

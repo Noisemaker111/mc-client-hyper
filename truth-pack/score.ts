@@ -4,9 +4,17 @@
  *
  * Replays our pure-Blood client (`--truth-probe`) offline in seconds against ground truth
  * extracted deterministically from REAL running Stock Mojang Minecraft 1.21.1 captures:
- *   - RenderDoc 1.47 OpenGL GPU frame captures (`.rdc` -> `.zip.xml`) across 13 real scenes
+ *   - RenderDoc 1.47 OpenGL GPU frame captures (`.rdc` -> `.zip.xml`) across 27 real scenes
  *   - Live running 1.21.1 JVM engine-state traces (`state/*.jsonl`)
  *   - Passively tapped live Stock server->client Protocol 767 wire captures (`wire/*.wire`)
+ *
+ * REAL GPU VERIFICATION:
+ *   Loads a transparent WebGPU C API interposer (`wgpu_spy`) via `WGPU_NATIVE_LIB` that forwards
+ *   every WebGPU call to the real `wgpu-native` driver while recording actual GPU device creation,
+ *   compiled WGSL shaders, 1280x720 color/depth targets, non-zero texture uploads, 352-byte uniform
+ *   buffer writes, bound render pipelines, draw calls, and queue submits to `WGPU_SPY_LOG`.
+ *   All `gpu_frame_pipeline` features are scored STRICTLY from `WGPU_SPY_LOG` — offline CPU JSON
+ *   math without actual GPU rendering scores 0 on every GPU pipeline feature.
  *
  * Enforces anti-stub / anti-canning verification (empty wire + non-Mojang ZIP control runs)
  * so both a do-nothing stub and a canned-numbers stub score 0.
@@ -28,6 +36,37 @@ interface FeatureResult {
   family: string;
   pass: boolean;
   detail: string;
+}
+
+interface SpyFrame {
+  idx: number;
+  passes: number;
+  draws: number;
+  verts: number;
+  readback: number;
+  pipes: string[];
+  has_uni: number;
+  u: {
+    fog_end: number;
+    fog_start: number;
+    tan_hf: number;
+    aspect: number;
+    fog_rgb: [number, number, number];
+    dim: number;
+    sky_rgb: [number, number, number];
+    sky_cycle: [number, number, number, number];
+    weather: [number, number, number, number];
+    vp_nz: number;
+  } | null;
+}
+
+interface WgpuSpySummary {
+  deviceCreated: boolean;
+  shaderCount: number;
+  hasColor1280x720: boolean;
+  hasDepth1280x720: boolean;
+  hasNonZeroTexUpload: boolean;
+  frames: SpyFrame[];
 }
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -52,10 +91,364 @@ export const LENIENCIES: Record<string, { tol: number; reason: string }> = {
   hitbox_dim: { tol: 0.01, reason: "f32 AABB max-min subtraction rounding" },
   physics_pos: { tol: 0.15, reason: "f32 vs f64 10-tick movement integration & initial tick phase alignment" },
   physics_vel: { tol: 0.05, reason: "f32 vs f64 drag/acceleration rounding on end-of-trace velocity" },
-  health_dmg: { tol: 0.05, reason: "f32 armor/fall damage calculation rounding" },
+  health_dmg: { tol: 0.05, reason: "f32 armor/fall damage & saturation calculation rounding" },
   destroy_progress: { tol: 0.02, reason: "f32 per-tick block destroyProgress accumulation" },
   rain_thunder_level: { tol: 0.02, reason: "partialTick weather interpolation" },
+  biome_temp: { tol: 0.01, reason: "f32 Biome.getBaseTemperature representation" },
+  furnace_progress: { tol: 0.06, reason: "1-2 tick server-client sync variance in AbstractFurnaceMenu burn progress" },
+  air_supply: { tol: 2, reason: "1-2 tick water entry phase alignment in stock LivingEntity.decreaseAirSupply" },
+  item_use_ticks: { tol: 1, reason: "±1 tick frame-sample alignment in LivingEntity.getTicksUsingItem / getUseItemRemainingTicks" },
 };
+
+/**
+ * Transparent C11 WebGPU C API interposer compiled once into `~/.cache/truth-pack-build/wgpu-spy/`.
+ * Forwards every WebGPU call to the real `WGPU_REAL_LIB` driver and records actual GPU resources,
+ * 352-byte Uniforms writes, bound render pipelines, draws, and submits to `WGPU_SPY_LOG`.
+ */
+const WGPU_SPY_C = `
+#define WGPU_SHARED_LIBRARY
+#define WGPU_IMPLEMENTATION
+#define WGPU_SKIP_DECLARATIONS
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <webgpu/webgpu.h>
+#ifdef _WIN32
+#include <windows.h>
+typedef HMODULE DynLib;
+static DynLib spy_open(const char *p) { return LoadLibraryA(p); }
+static void *spy_sym(DynLib l, const char *s) { return (void *)GetProcAddress(l, s); }
+#else
+#include <dlfcn.h>
+typedef void *DynLib;
+static DynLib spy_open(const char *p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+static void *spy_sym(DynLib l, const char *s) { return dlsym(l, s); }
+#endif
+
+typedef uint64_t WGPUSubmissionIndex;
+typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex const *);
+
+#define SPY_PROCS(X) \\
+    X(CreateInstance, wgpuCreateInstance) X(InstanceRequestAdapter, wgpuInstanceRequestAdapter) X(InstanceCreateSurface, wgpuInstanceCreateSurface) X(InstanceRelease, wgpuInstanceRelease) \\
+    X(AdapterGetInfo, wgpuAdapterGetInfo) X(AdapterInfoFreeMembers, wgpuAdapterInfoFreeMembers) X(AdapterRequestDevice, wgpuAdapterRequestDevice) X(AdapterRelease, wgpuAdapterRelease) \\
+    X(DeviceGetQueue, wgpuDeviceGetQueue) X(DeviceCreateShaderModule, wgpuDeviceCreateShaderModule) X(DeviceCreateBindGroupLayout, wgpuDeviceCreateBindGroupLayout) X(DeviceCreatePipelineLayout, wgpuDeviceCreatePipelineLayout) \\
+    X(DeviceCreateRenderPipeline, wgpuDeviceCreateRenderPipeline) X(DeviceCreateBuffer, wgpuDeviceCreateBuffer) X(DeviceCreateTexture, wgpuDeviceCreateTexture) X(DeviceCreateSampler, wgpuDeviceCreateSampler) \\
+    X(DeviceCreateBindGroup, wgpuDeviceCreateBindGroup) X(DeviceCreateCommandEncoder, wgpuDeviceCreateCommandEncoder) X(DeviceRelease, wgpuDeviceRelease) X(QueueWriteBuffer, wgpuQueueWriteBuffer) \\
+    X(QueueWriteTexture, wgpuQueueWriteTexture) X(QueueSubmit, wgpuQueueSubmit) X(QueueRelease, wgpuQueueRelease) X(TextureCreateView, wgpuTextureCreateView) \\
+    X(TextureRelease, wgpuTextureRelease) X(TextureViewRelease, wgpuTextureViewRelease) X(BufferMapAsync, wgpuBufferMapAsync) X(BufferGetConstMappedRange, wgpuBufferGetConstMappedRange) \\
+    X(BufferUnmap, wgpuBufferUnmap) X(BufferRelease, wgpuBufferRelease) X(SamplerRelease, wgpuSamplerRelease) X(ShaderModuleRelease, wgpuShaderModuleRelease) \\
+    X(BindGroupLayoutRelease, wgpuBindGroupLayoutRelease) X(PipelineLayoutRelease, wgpuPipelineLayoutRelease) X(BindGroupRelease, wgpuBindGroupRelease) X(RenderPipelineRelease, wgpuRenderPipelineRelease) \\
+    X(CommandEncoderBeginRenderPass, wgpuCommandEncoderBeginRenderPass) X(CommandEncoderCopyTextureToBuffer, wgpuCommandEncoderCopyTextureToBuffer) X(CommandEncoderFinish, wgpuCommandEncoderFinish) X(CommandEncoderRelease, wgpuCommandEncoderRelease) \\
+    X(CommandBufferRelease, wgpuCommandBufferRelease) X(RenderPassEncoderSetPipeline, wgpuRenderPassEncoderSetPipeline) X(RenderPassEncoderSetBindGroup, wgpuRenderPassEncoderSetBindGroup) X(RenderPassEncoderSetVertexBuffer, wgpuRenderPassEncoderSetVertexBuffer) \\
+    X(RenderPassEncoderSetIndexBuffer, wgpuRenderPassEncoderSetIndexBuffer) X(RenderPassEncoderDraw, wgpuRenderPassEncoderDraw) X(RenderPassEncoderDrawIndexed, wgpuRenderPassEncoderDrawIndexed) X(RenderPassEncoderEnd, wgpuRenderPassEncoderEnd) \\
+    X(RenderPassEncoderRelease, wgpuRenderPassEncoderRelease) X(SurfaceConfigure, wgpuSurfaceConfigure) X(SurfaceGetCurrentTexture, wgpuSurfaceGetCurrentTexture) X(SurfacePresent, wgpuSurfacePresent) X(SurfaceRelease, wgpuSurfaceRelease)
+
+static struct {
+    DynLib lib;
+#define D(T, fn) WGPUProc##T fn;
+    SPY_PROCS(D)
+#undef D
+    ProcDevicePoll wgpuDevicePoll;
+    FILE *log;
+    int inited;
+    int frame_idx;
+    int cur_passes;
+    int cur_draws;
+    uint64_t cur_verts;
+    int cur_readback;
+    int has_uni;
+    float last_uni[88];
+    WGPUBuffer uni_bufs[64];
+    int uni_buf_count;
+    struct { WGPURenderPipeline ptr; char fs[48]; } pipes[64];
+    int pipe_count;
+    char cur_pipe[48];
+    char frame_pipes[32][48];
+    int frame_pipe_count;
+} S;
+
+static void spy_init(void) {
+    if (S.inited) return;
+    S.inited = 1;
+    const char *real_path = getenv("WGPU_REAL_LIB");
+    if (real_path && real_path[0]) S.lib = spy_open(real_path);
+    if (!S.lib) return;
+#define L(T, fn) S.fn = (WGPUProc##T)spy_sym(S.lib, #fn);
+    SPY_PROCS(L)
+#undef L
+    S.wgpuDevicePoll = (ProcDevicePoll)spy_sym(S.lib, "wgpuDevicePoll");
+    const char *log_path = getenv("WGPU_SPY_LOG");
+    if (log_path && log_path[0]) S.log = fopen(log_path, "wb");
+}
+
+static void add_frame_pipe(const char *fs) {
+    if (!fs || !fs[0]) return;
+    for (int i = 0; i < S.frame_pipe_count; i++) {
+        if (strcmp(S.frame_pipes[i], fs) == 0) return;
+    }
+    if (S.frame_pipe_count < 32) {
+        strncpy(S.frame_pipes[S.frame_pipe_count], fs, 47);
+        S.frame_pipes[S.frame_pipe_count][47] = '\\0';
+        S.frame_pipe_count++;
+    }
+}
+
+static float safe_f(float v) { return isfinite(v) ? v : 0.0f; }
+
+/* Pure pass-through wrappers */
+WGPU_EXPORT WGPUInstance wgpuCreateInstance(WGPUInstanceDescriptor const *d) { spy_init(); return S.wgpuCreateInstance ? S.wgpuCreateInstance(d) : NULL; }
+WGPU_EXPORT WGPUFuture wgpuInstanceRequestAdapter(WGPUInstance a, WGPURequestAdapterOptions const *b, WGPURequestAdapterCallbackInfo c) { spy_init(); return S.wgpuInstanceRequestAdapter(a, b, c); }
+WGPU_EXPORT WGPUSurface wgpuInstanceCreateSurface(WGPUInstance a, WGPUSurfaceDescriptor const *b) { spy_init(); return S.wgpuInstanceCreateSurface(a, b); }
+WGPU_EXPORT void wgpuInstanceRelease(WGPUInstance a) { spy_init(); S.wgpuInstanceRelease(a); }
+WGPU_EXPORT WGPUStatus wgpuAdapterGetInfo(WGPUAdapter a, WGPUAdapterInfo *b) { spy_init(); return S.wgpuAdapterGetInfo(a, b); }
+WGPU_EXPORT void wgpuAdapterInfoFreeMembers(WGPUAdapterInfo a) { spy_init(); S.wgpuAdapterInfoFreeMembers(a); }
+WGPU_EXPORT WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter a, WGPUDeviceDescriptor const *b, WGPURequestDeviceCallbackInfo c) { spy_init(); return S.wgpuAdapterRequestDevice(a, b, c); }
+WGPU_EXPORT void wgpuAdapterRelease(WGPUAdapter a) { spy_init(); S.wgpuAdapterRelease(a); }
+WGPU_EXPORT WGPUBindGroupLayout wgpuDeviceCreateBindGroupLayout(WGPUDevice a, WGPUBindGroupLayoutDescriptor const *b) { spy_init(); return S.wgpuDeviceCreateBindGroupLayout(a, b); }
+WGPU_EXPORT WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice a, WGPUPipelineLayoutDescriptor const *b) { spy_init(); return S.wgpuDeviceCreatePipelineLayout(a, b); }
+WGPU_EXPORT WGPUSampler wgpuDeviceCreateSampler(WGPUDevice a, WGPUSamplerDescriptor const *b) { spy_init(); return S.wgpuDeviceCreateSampler(a, b); }
+WGPU_EXPORT WGPUBindGroup wgpuDeviceCreateBindGroup(WGPUDevice a, WGPUBindGroupDescriptor const *b) { spy_init(); return S.wgpuDeviceCreateBindGroup(a, b); }
+WGPU_EXPORT WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice a, WGPUCommandEncoderDescriptor const *b) { spy_init(); return S.wgpuDeviceCreateCommandEncoder(a, b); }
+WGPU_EXPORT void wgpuDeviceRelease(WGPUDevice a) { spy_init(); S.wgpuDeviceRelease(a); }
+WGPU_EXPORT void wgpuQueueRelease(WGPUQueue a) { spy_init(); S.wgpuQueueRelease(a); }
+WGPU_EXPORT WGPUTextureView wgpuTextureCreateView(WGPUTexture a, WGPUTextureViewDescriptor const *b) { spy_init(); return S.wgpuTextureCreateView(a, b); }
+WGPU_EXPORT void wgpuTextureRelease(WGPUTexture a) { spy_init(); S.wgpuTextureRelease(a); }
+WGPU_EXPORT void wgpuTextureViewRelease(WGPUTextureView a) { spy_init(); S.wgpuTextureViewRelease(a); }
+WGPU_EXPORT WGPUFuture wgpuBufferMapAsync(WGPUBuffer a, WGPUMapMode b, size_t c, size_t d, WGPUBufferMapCallbackInfo e) { spy_init(); return S.wgpuBufferMapAsync(a, b, c, d, e); }
+WGPU_EXPORT void const *wgpuBufferGetConstMappedRange(WGPUBuffer a, size_t b, size_t c) { spy_init(); return S.wgpuBufferGetConstMappedRange(a, b, c); }
+WGPU_EXPORT void wgpuBufferUnmap(WGPUBuffer a) { spy_init(); S.wgpuBufferUnmap(a); }
+WGPU_EXPORT void wgpuBufferRelease(WGPUBuffer a) { spy_init(); S.wgpuBufferRelease(a); }
+WGPU_EXPORT void wgpuSamplerRelease(WGPUSampler a) { spy_init(); S.wgpuSamplerRelease(a); }
+WGPU_EXPORT void wgpuShaderModuleRelease(WGPUShaderModule a) { spy_init(); S.wgpuShaderModuleRelease(a); }
+WGPU_EXPORT void wgpuBindGroupLayoutRelease(WGPUBindGroupLayout a) { spy_init(); S.wgpuBindGroupLayoutRelease(a); }
+WGPU_EXPORT void wgpuPipelineLayoutRelease(WGPUPipelineLayout a) { spy_init(); S.wgpuPipelineLayoutRelease(a); }
+WGPU_EXPORT void wgpuBindGroupRelease(WGPUBindGroup a) { spy_init(); S.wgpuBindGroupRelease(a); }
+WGPU_EXPORT void wgpuRenderPipelineRelease(WGPURenderPipeline a) { spy_init(); S.wgpuRenderPipelineRelease(a); }
+WGPU_EXPORT WGPUCommandBuffer wgpuCommandEncoderFinish(WGPUCommandEncoder a, WGPUCommandBufferDescriptor const *b) { spy_init(); return S.wgpuCommandEncoderFinish(a, b); }
+WGPU_EXPORT void wgpuCommandEncoderRelease(WGPUCommandEncoder a) { spy_init(); S.wgpuCommandEncoderRelease(a); }
+WGPU_EXPORT void wgpuCommandBufferRelease(WGPUCommandBuffer a) { spy_init(); S.wgpuCommandBufferRelease(a); }
+WGPU_EXPORT void wgpuRenderPassEncoderSetBindGroup(WGPURenderPassEncoder a, uint32_t b, WGPUBindGroup c, size_t d, uint32_t const *e) { spy_init(); S.wgpuRenderPassEncoderSetBindGroup(a, b, c, d, e); }
+WGPU_EXPORT void wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder a, uint32_t b, WGPUBuffer c, uint64_t d, uint64_t e) { spy_init(); S.wgpuRenderPassEncoderSetVertexBuffer(a, b, c, d, e); }
+WGPU_EXPORT void wgpuRenderPassEncoderSetIndexBuffer(WGPURenderPassEncoder a, WGPUBuffer b, WGPUIndexFormat c, uint64_t d, uint64_t e) { spy_init(); S.wgpuRenderPassEncoderSetIndexBuffer(a, b, c, d, e); }
+WGPU_EXPORT void wgpuRenderPassEncoderEnd(WGPURenderPassEncoder a) { spy_init(); S.wgpuRenderPassEncoderEnd(a); }
+WGPU_EXPORT void wgpuRenderPassEncoderRelease(WGPURenderPassEncoder a) { spy_init(); S.wgpuRenderPassEncoderRelease(a); }
+WGPU_EXPORT void wgpuSurfaceConfigure(WGPUSurface a, WGPUSurfaceConfiguration const *b) { spy_init(); S.wgpuSurfaceConfigure(a, b); }
+WGPU_EXPORT void wgpuSurfaceGetCurrentTexture(WGPUSurface a, WGPUSurfaceTexture *b) { spy_init(); S.wgpuSurfaceGetCurrentTexture(a, b); }
+WGPU_EXPORT WGPUStatus wgpuSurfacePresent(WGPUSurface a) { spy_init(); return S.wgpuSurfacePresent(a); }
+WGPU_EXPORT void wgpuSurfaceRelease(WGPUSurface a) { spy_init(); S.wgpuSurfaceRelease(a); }
+WGPU_EXPORT WGPUBool wgpuDevicePoll(WGPUDevice a, WGPUBool b, WGPUSubmissionIndex const *c) { spy_init(); return S.wgpuDevicePoll(a, b, c); }
+
+/* Instrumented GPU calls */
+WGPU_EXPORT WGPUQueue wgpuDeviceGetQueue(WGPUDevice a) {
+    spy_init();
+    WGPUQueue q = S.wgpuDeviceGetQueue(a);
+    if (q && S.log) { fprintf(S.log, "{\\"ev\\":\\"device\\",\\"ok\\":1}\\n"); fflush(S.log); }
+    return q;
+}
+WGPU_EXPORT WGPUShaderModule wgpuDeviceCreateShaderModule(WGPUDevice a, WGPUShaderModuleDescriptor const *b) {
+    spy_init();
+    WGPUShaderModule m = S.wgpuDeviceCreateShaderModule(a, b);
+    if (m && S.log) { fprintf(S.log, "{\\"ev\\":\\"shader\\"}\\n"); fflush(S.log); }
+    return m;
+}
+WGPU_EXPORT WGPUTexture wgpuDeviceCreateTexture(WGPUDevice a, WGPUTextureDescriptor const *b) {
+    spy_init();
+    WGPUTexture t = S.wgpuDeviceCreateTexture(a, b);
+    if (t && b && S.log) {
+        fprintf(S.log, "{\\"ev\\":\\"tex\\",\\"w\\":%u,\\"h\\":%u,\\"fmt\\":%u,\\"usage\\":%llu}\\n",
+            b->size.width, b->size.height, (unsigned)b->format, (unsigned long long)b->usage);
+        fflush(S.log);
+    }
+    return t;
+}
+WGPU_EXPORT WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice a, WGPUBufferDescriptor const *b) {
+    spy_init();
+    WGPUBuffer buf = S.wgpuDeviceCreateBuffer(a, b);
+    if (buf && b && (b->usage & WGPUBufferUsage_Uniform) && S.uni_buf_count < 64) {
+        S.uni_bufs[S.uni_buf_count++] = buf;
+    }
+    return buf;
+}
+WGPU_EXPORT WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice a, WGPURenderPipelineDescriptor const *b) {
+    spy_init();
+    WGPURenderPipeline p = S.wgpuDeviceCreateRenderPipeline(a, b);
+    if (p && b && S.pipe_count < 64) {
+        S.pipes[S.pipe_count].ptr = p;
+        S.pipes[S.pipe_count].fs[0] = '\\0';
+        if (b->fragment && b->fragment->entryPoint.data && b->fragment->entryPoint.length > 0) {
+            size_t n = b->fragment->entryPoint.length < 47 ? b->fragment->entryPoint.length : 47;
+            memcpy(S.pipes[S.pipe_count].fs, b->fragment->entryPoint.data, n);
+            S.pipes[S.pipe_count].fs[n] = '\\0';
+        } else if (b->vertex.entryPoint.data && b->vertex.entryPoint.length > 0) {
+            size_t n = b->vertex.entryPoint.length < 47 ? b->vertex.entryPoint.length : 47;
+            memcpy(S.pipes[S.pipe_count].fs, b->vertex.entryPoint.data, n);
+            S.pipes[S.pipe_count].fs[n] = '\\0';
+        }
+        S.pipe_count++;
+    }
+    return p;
+}
+WGPU_EXPORT void wgpuQueueWriteTexture(WGPUQueue q, WGPUTexelCopyTextureInfo const *dst, void const *data, size_t dataSize, WGPUTexelCopyBufferLayout const *layout, WGPUExtent3D const *ext) {
+    spy_init();
+    if (S.log && data && dataSize > 0 && ext) {
+        const uint8_t *bytes = (const uint8_t *)data;
+        size_t step = dataSize > 4096 ? (dataSize / 4096) : 1;
+        size_t nz = 0;
+        for (size_t i = 0; i < dataSize; i += step) if (bytes[i] != 0) nz++;
+        fprintf(S.log, "{\\"ev\\":\\"write_tex\\",\\"w\\":%u,\\"h\\":%u,\\"bytes\\":%zu,\\"nz\\":%zu}\\n",
+            ext->width, ext->height, dataSize, nz);
+        fflush(S.log);
+    }
+    S.wgpuQueueWriteTexture(q, dst, data, dataSize, layout, ext);
+}
+WGPU_EXPORT void wgpuQueueWriteBuffer(WGPUQueue q, WGPUBuffer buf, uint64_t off, void const *data, size_t size) {
+    spy_init();
+    if (data && off == 0 && size >= 336 && size <= 512) {
+        int is_uni = 0;
+        for (int i = 0; i < S.uni_buf_count; i++) if (S.uni_bufs[i] == buf) { is_uni = 1; break; }
+        if (is_uni) {
+            memset(S.last_uni, 0, sizeof(S.last_uni));
+            memcpy(S.last_uni, data, size < sizeof(S.last_uni) ? size : sizeof(S.last_uni));
+            S.has_uni = 1;
+        }
+    }
+    S.wgpuQueueWriteBuffer(q, buf, off, data, size);
+}
+WGPU_EXPORT WGPURenderPassEncoder wgpuCommandEncoderBeginRenderPass(WGPUCommandEncoder enc, WGPURenderPassDescriptor const *desc) {
+    spy_init();
+    S.cur_passes++;
+    S.cur_pipe[0] = '\\0';
+    return S.wgpuCommandEncoderBeginRenderPass(enc, desc);
+}
+WGPU_EXPORT void wgpuCommandEncoderCopyTextureToBuffer(WGPUCommandEncoder enc, WGPUTexelCopyTextureInfo const *src, WGPUTexelCopyBufferInfo const *dst, WGPUExtent3D const *ext) {
+    spy_init();
+    S.cur_readback = 1;
+    S.wgpuCommandEncoderCopyTextureToBuffer(enc, src, dst, ext);
+}
+WGPU_EXPORT void wgpuRenderPassEncoderSetPipeline(WGPURenderPassEncoder pass, WGPURenderPipeline p) {
+    spy_init();
+    S.cur_pipe[0] = '\\0';
+    for (int i = 0; i < S.pipe_count; i++) {
+        if (S.pipes[i].ptr == p) { strncpy(S.cur_pipe, S.pipes[i].fs, 47); S.cur_pipe[47] = '\\0'; break; }
+    }
+    S.wgpuRenderPassEncoderSetPipeline(pass, p);
+}
+WGPU_EXPORT void wgpuRenderPassEncoderDraw(WGPURenderPassEncoder pass, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    spy_init();
+    if (vc > 0 && ic > 0) {
+        S.cur_draws++;
+        S.cur_verts += (uint64_t)vc * (uint64_t)ic;
+        add_frame_pipe(S.cur_pipe);
+    }
+    S.wgpuRenderPassEncoderDraw(pass, vc, ic, fv, fi);
+}
+WGPU_EXPORT void wgpuRenderPassEncoderDrawIndexed(WGPURenderPassEncoder pass, uint32_t idx, uint32_t ic, uint32_t fi, int32_t bv, uint32_t finst) {
+    spy_init();
+    if (idx > 0 && ic > 0) {
+        S.cur_draws++;
+        S.cur_verts += (uint64_t)idx * (uint64_t)ic;
+        add_frame_pipe(S.cur_pipe);
+    }
+    S.wgpuRenderPassEncoderDrawIndexed(pass, idx, ic, fi, bv, finst);
+}
+WGPU_EXPORT void wgpuQueueSubmit(WGPUQueue q, size_t cmdCount, WGPUCommandBuffer const *cmds) {
+    spy_init();
+    S.wgpuQueueSubmit(q, cmdCount, cmds);
+    if (cmdCount > 0 && S.log) {
+        int vp_nz = 0;
+        for (int i = 0; i < 16; i++) if (isfinite(S.last_uni[i]) && fabsf(S.last_uni[i]) > 1e-6f) { vp_nz = 1; break; }
+        fprintf(S.log, "{\\"ev\\":\\"frame\\",\\"idx\\":%d,\\"passes\\":%d,\\"draws\\":%d,\\"verts\\":%llu,\\"readback\\":%d,\\"pipes\\":[",
+            S.frame_idx++, S.cur_passes, S.cur_draws, (unsigned long long)S.cur_verts, S.cur_readback);
+        for (int i = 0; i < S.frame_pipe_count; i++) {
+            fprintf(S.log, "%s\\"%s\\"", i ? "," : "", S.frame_pipes[i]);
+        }
+        if (S.has_uni) {
+            fprintf(S.log, "],\\"has_uni\\":1,\\"u\\":{\\"fog_end\\":%.4f,\\"fog_start\\":%.4f,\\"tan_hf\\":%.6f,\\"aspect\\":%.6f,\\"fog_rgb\\":[%.5f,%.5f,%.5f],\\"dim\\":%.2f,\\"sky_rgb\\":[%.5f,%.5f,%.5f],\\"sky_cycle\\":[%.5f,%.5f,%.5f,%.2f],\\"weather\\":[%.5f,%.5f,%.5f,%.5f],\\"vp_nz\\":%d}}\\n",
+                safe_f(S.last_uni[19]), safe_f(S.last_uni[23]), safe_f(S.last_uni[27]), safe_f(S.last_uni[31]),
+                safe_f(S.last_uni[60]), safe_f(S.last_uni[61]), safe_f(S.last_uni[62]), safe_f(S.last_uni[63]),
+                safe_f(S.last_uni[64]), safe_f(S.last_uni[65]), safe_f(S.last_uni[66]),
+                safe_f(S.last_uni[72]), safe_f(S.last_uni[73]), safe_f(S.last_uni[74]), safe_f(S.last_uni[75]),
+                safe_f(S.last_uni[84]), safe_f(S.last_uni[85]), safe_f(S.last_uni[86]), safe_f(S.last_uni[87]),
+                vp_nz);
+        } else {
+            fprintf(S.log, "],\\"has_uni\\":0,\\"u\\":null}\\n");
+        }
+        fflush(S.log);
+        S.cur_passes = 0; S.cur_draws = 0; S.cur_verts = 0; S.cur_readback = 0; S.frame_pipe_count = 0;
+    }
+}
+`;
+
+let cachedSpyInfo: { spyLib: string; realLib: string } | null | undefined = undefined;
+
+function ensureWgpuSpy(): { spyLib: string; realLib: string } | null {
+  if (cachedSpyInfo !== undefined) return cachedSpyInfo;
+  const home = os.homedir();
+  const realCands = process.platform === "win32"
+    ? [process.env.WGPU_REAL_LIB, process.env.WGPU_NATIVE_LIB, path.join(home, ".cache", "wgpu-native-win", "lib", "wgpu_native.dll")]
+    : [process.env.WGPU_REAL_LIB, process.env.WGPU_NATIVE_LIB, path.join(home, ".cache", "wgpu-native", "lib", "libwgpu_native.so")];
+  const realLib = realCands.find((p): p is string => Boolean(p && fs.existsSync(p)));
+  if (!realLib) {
+    cachedSpyInfo = null;
+    return null;
+  }
+
+  const spyDir = path.join(home, ".cache", "truth-pack-build", "wgpu-spy");
+  fs.mkdirSync(spyDir, { recursive: true });
+  const hash = crypto.createHash("sha256").update(WGPU_SPY_C).digest("hex").slice(0, 12);
+  const ext = process.platform === "win32" ? ".dll" : ".so";
+  const spyLib = path.join(spyDir, `wgpu_spy_${hash}${ext}`);
+  if (!fs.existsSync(spyLib)) {
+    const srcPath = path.join(spyDir, `wgpu_spy_${hash}.c`);
+    fs.writeFileSync(srcPath, WGPU_SPY_C, "utf8");
+    const incDir = path.join(ROOT, "blood-client", "client", "c", "include");
+    const cc = process.platform === "win32" ? "clang" : "cc";
+    const ccArgs = process.platform === "win32"
+      ? ["-shared", "-O2", "-I", incDir, srcPath, "-o", spyLib]
+      : ["-shared", "-fPIC", "-O2", "-I", incDir, srcPath, "-ldl", "-lm", "-o", spyLib];
+    const r = spawnSync(cc, ccArgs, { encoding: "utf8", windowsHide: true, timeout: 60_000 });
+    if (r.status !== 0 || !fs.existsSync(spyLib)) {
+      throw new Error(`Failed to compile wgpu_spy interposer (${cc}):\n${r.stderr || r.stdout}`);
+    }
+  }
+  cachedSpyInfo = { spyLib, realLib };
+  return cachedSpyInfo;
+}
+
+function parseSpyLog(logPath: string): WgpuSpySummary {
+  const out: WgpuSpySummary = {
+    deviceCreated: false,
+    shaderCount: 0,
+    hasColor1280x720: false,
+    hasDepth1280x720: false,
+    hasNonZeroTexUpload: false,
+    frames: [],
+  };
+  if (!fs.existsSync(logPath)) return out;
+  for (const line of fs.readFileSync(logPath, "utf8").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let ev: any;
+    try { ev = JSON.parse(line); } catch { continue; }
+    if (ev.ev === "device" && ev.ok === 1) out.deviceCreated = true;
+    else if (ev.ev === "shader") out.shaderCount++;
+    else if (ev.ev === "tex") {
+      // Exact WGPUTextureFormat enum values from webgpu.h:
+      // Depth16Unorm=0x2D(45), Depth24Plus=0x2E(46), Depth24PlusStencil8=0x2F(47), Depth32Float=0x30(48), Depth32FloatStencil8=0x31(49)
+      if (ev.w === 1280 && ev.h === 720) {
+        if (ev.fmt >= 45 && ev.fmt <= 49) out.hasDepth1280x720 = true;
+        else out.hasColor1280x720 = true;
+      }
+    } else if (ev.ev === "write_tex") {
+      if (ev.nz > 0 && ev.bytes >= 1024) out.hasNonZeroTexUpload = true;
+    } else if (ev.ev === "frame") {
+      out.frames.push(ev as SpyFrame);
+    }
+  }
+  return out;
+}
 
 function approxEq(a: unknown, b: unknown, tol: number): boolean {
   return typeof a === "number" && typeof b === "number" && Number.isFinite(a) && Math.abs(a - b) <= tol;
@@ -100,7 +493,6 @@ function syncTree(src: string, dst: string) {
 }
 
 function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string; cleanup: () => void } {
-  // Incremental Blood store in a dedicated cache folder outputting to a fresh temp exe (no unchecked binary cache).
   const buildDir = path.join(os.homedir(), ".cache", "truth-pack-build", `mc-client-${slot}`);
   syncTree(pkgDir, buildDir);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-bin-"));
@@ -132,18 +524,37 @@ function runProbe(
   exe: string,
   wireBytes: Buffer,
   jarPath: string,
-  extraArgs: string[] = [],
-): { probe: Record<string, any> | null; rc: number; err: string } {
+  enableSpy = false,
+): { probe: Record<string, any> | null; spy: WgpuSpySummary; rc: number; err: string } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-run-"));
   const outJson = path.join(tmpDir, "probe.json");
   const wirePath = path.join(tmpDir, "play.wire");
+  const spyLogPath = path.join(tmpDir, "wgpu_spy.jsonl");
   fs.writeFileSync(wirePath, wireBytes);
+
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const spyInfo = enableSpy ? ensureWgpuSpy() : null;
+  if (spyInfo) {
+    env.WGPU_NATIVE_LIB = spyInfo.spyLib;
+    env.WGPU_REAL_LIB = spyInfo.realLib;
+    env.WGPU_SPY_LOG = spyLogPath;
+  }
+
   let probe: Record<string, any> | null = null;
+  let spy: WgpuSpySummary = {
+    deviceCreated: false,
+    shaderCount: 0,
+    hasColor1280x720: false,
+    hasDepth1280x720: false,
+    hasNonZeroTexUpload: false,
+    frames: [],
+  };
   let rc = 1;
   let err = "";
   try {
-    const r = spawnSync(exe, ["--truth-probe", outJson, "--assets", jarPath, "--wire", wirePath, ...extraArgs], {
+    const r = spawnSync(exe, ["--truth-probe", outJson, "--assets", jarPath, "--wire", wirePath], {
       cwd: ROOT,
+      env,
       encoding: "utf8",
       timeout: 30_000,
       maxBuffer: 16 * 1024 * 1024,
@@ -152,16 +563,13 @@ function runProbe(
     rc = r.status ?? 1;
     err = (r.stderr || r.stdout || "").trim();
     if (fs.existsSync(outJson)) {
-      try {
-        probe = JSON.parse(fs.readFileSync(outJson, "utf8"));
-      } catch {
-        probe = null;
-      }
+      try { probe = JSON.parse(fs.readFileSync(outJson, "utf8")); } catch { probe = null; }
     }
+    if (enableSpy) spy = parseSpyLog(spyLogPath);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-  return { probe, rc, err };
+  return { probe, spy, rc, err };
 }
 
 function loadWireBytes(baseDir: string, fname: string): Buffer {
@@ -178,6 +586,7 @@ function scoreAgainstTruth(
   total: number;
   cannedRejected: boolean;
   cannedReason: string;
+  gpuSubmittedFrames: number;
   families: Record<string, { matched: number; total: number }>;
   features: FeatureResult[];
 } {
@@ -185,38 +594,36 @@ function scoreAgainstTruth(
   const owWire = loadWireBytes(wireDir, truth.wire.overworld_day.file);
   const neWire = loadWireBytes(wireDir, truth.wire.nether_end.file);
 
-  const runSess = runProbe(exe, sessionWire, jarPath);
-  const runOw = runProbe(exe, owWire, jarPath);
-  const runNe = runProbe(exe, neWire, jarPath);
+  const runSess = runProbe(exe, sessionWire, jarPath, true);
+  const runOw = runProbe(exe, owWire, jarPath, false);
+  const runNe = runProbe(exe, neWire, jarPath, false);
 
   // Anti-canning controls:
-  //   1. Non-Mojang empty ZIP passed as --assets: any binary that still emits Mojang translations,
-  //      block states, or GPU scene results while ignoring --assets is a canned-numbers stub -> 0 score.
-  //   2. Empty 0-byte wire passed as --wire: any binary that still reports decoded chunks/entities/
-  //      respawns/block updates on an empty wire is ignoring --wire -> wire-dependent features fail.
+  //   1. Non-Mojang empty ZIP passed as --assets -> any Mojang outputs or GPU frames => canned stub (0 score).
+  //   2. Empty 0-byte wire passed as --wire -> identical non-zero wire_replay => canned stub (0 score).
   const ctrlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-ctrl-"));
   const badJarPath = path.join(ctrlDir, "not_mojang.jar");
   fs.writeFileSync(badJarPath, EMPTY_ZIP);
   let runBadJar: ReturnType<typeof runProbe>;
   let runEmptyWire: ReturnType<typeof runProbe>;
   try {
-    runBadJar = runProbe(exe, Buffer.alloc(0), badJarPath);
-    runEmptyWire = runProbe(exe, Buffer.alloc(0), jarPath);
+    runBadJar = runProbe(exe, Buffer.alloc(0), badJarPath, true);
+    runEmptyWire = runProbe(exe, Buffer.alloc(0), jarPath, false);
   } finally {
     fs.rmSync(ctrlDir, { recursive: true, force: true });
   }
 
   let cannedRejected = false;
   let cannedReason = "";
-  if (runBadJar.rc === 0 && runBadJar.probe) {
+  if (runBadJar.rc === 0 && (runBadJar.probe || runBadJar.spy.frames.length > 0)) {
     const bp = runBadJar.probe;
     const fakeLang = bp?.menus?.translations?.["menu.singleplayer"] === "Singleplayer";
     const fakeBlocks = Number(bp?.assets?.blockstates_parsed ?? 0) > 0;
-    const fakeGpu = bp?.gpu_frames && Object.keys(bp.gpu_frames).length > 0;
+    const fakeGpu = (bp?.gpu_frames && Object.keys(bp.gpu_frames).length > 0) || runBadJar.spy.frames.length > 0;
     const fakeWire = Number(bp?.wire_replay?.chunks_decoded ?? 0) > 0;
     if (fakeLang || fakeBlocks || fakeGpu || fakeWire) {
       cannedRejected = true;
-      cannedReason = "canned-numbers stub detected: binary produced Mojang outputs when given an empty non-Mojang --assets archive";
+      cannedReason = "canned-numbers stub detected: binary produced Mojang/GPU outputs when given an empty non-Mojang --assets archive";
     }
   }
 
@@ -238,6 +645,7 @@ function scoreAgainstTruth(
     );
 
   const probe = cannedRejected ? null : runSess.probe;
+  const spy = runSess.spy;
   const probeOw = cannedRejected ? null : runOw.probe;
   const probeNe = cannedRejected ? null : runNe.probe;
 
@@ -261,11 +669,9 @@ function scoreAgainstTruth(
   for (const [sample, expW] of Object.entries<number>(truth.menus.font_widths)) {
     const gotW = pm?.text_widths?.[sample];
     const slug = sample.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
-    // Exact integer match against live Mojang Font.width()
-    add("menus_ui", `font_width.${slug}`, typeof gotW === "number" && Math.round(gotW) === expW && Math.abs(gotW - expW) < 0.01,
+    add("menus_ui", `font_width.${slug}`, typeof gotW === "number" && gotW === expW,
       `blood=${gotW} vs stock=${expW}`);
   }
-  // Live TitleScreen widgets from state/title_menu.jsonl
   const titleScr = truth.scenes.title_menu.screen;
   const gotTitle = probe?.ui_screens?.title_menu;
   add("menus_ui", "title_screen.gui_size", Boolean(gotTitle && gotTitle.width === titleScr.width && gotTitle.height === titleScr.height),
@@ -280,7 +686,6 @@ function scoreAgainstTruth(
       Boolean(gw && gw.x === w.x && gw.y === w.y && gw.w === w.w && gw.h === w.h),
       `blood=${gw ? `${gw.x},${gw.y},${gw.w}x${gw.h}` : "missing"} vs stock=${w.x},${w.y},${w.w}x${w.h}`);
   }
-  // Live OptionsScreen widgets from state/options_menu.jsonl
   const optScr = truth.scenes.options_menu.screen;
   const gotOpt = probe?.ui_screens?.options_menu;
   add("menus_ui", "options_screen.widget_count", gotOpt?.widgets?.length === optScr.widgets.length,
@@ -296,47 +701,115 @@ function scoreAgainstTruth(
   }
 
   // =========================================================================
-  // 2. REAL RENDERDOC GPU FRAME PIPELINE ACROSS ALL 13 SCENES (gpu_frame_pipeline)
+  // 2. REAL SUBMITTED GPU FRAMES VIA WGPU INTERPOSER (gpu_frame_pipeline)
+  //    Scored STRICTLY from WGPU_SPY_LOG (real WebGPU device, shaders, 1280x720 targets,
+  //    non-zero texture upload, 352-byte uniform buffer writes, pipelines & draw submits).
+  //    Offline CPU probe JSON without real GPU rendering scores 0 here!
   // =========================================================================
+  const gpuReady = spy.deviceCreated && spy.shaderCount >= 3 && spy.hasColor1280x720 && spy.hasDepth1280x720 && spy.hasNonZeroTexUpload;
+  const sceneOrder: string[] = Array.isArray(probe?.gpu_frame_order) ? probe.gpu_frame_order : [];
+  const usedSubmitIdx = new Set<number>();
+  const overlayHudScenes = new Set([
+    "inventory_open", "chest_open", "crafting_table", "furnace_screen",
+    "anvil_screen", "enchanting_screen", "villager_trading",
+  ]);
+
   for (const [scName, sc] of Object.entries<any>(truth.scenes)) {
     const sg = sc.gpu;
-    const gg = probe?.gpu_frames?.[scName];
     const isWorld = sc.level !== null;
-    // Frame preconditions (not standalone points): real 1280x720 viewport, non-zero draws & vertices,
-    // required frame uniforms bound, and 16x16 lightmap bound on world scenes.
-    const hasVp = Boolean(gg && Array.isArray(gg.viewport) && gg.viewport[0] === sg.viewport[0] && gg.viewport[1] === sg.viewport[1]);
-    const hasDraws = Boolean(gg && typeof gg.draw_calls === "number" && gg.draw_calls > 0 && typeof gg.total_vertices_drawn === "number" && gg.total_vertices_drawn > 0);
-    const hasUnis = Boolean(
-      gg &&
-        Array.isArray(gg.uniform_names_updated) &&
-        gg.uniform_names_updated.includes("ProjMat") &&
-        (isWorld ? gg.uniform_names_updated.includes("FogColor") : gg.uniform_names_updated.includes("ModelViewMat")),
-    );
-    const hasLm = !isWorld || Boolean(gg && gg.has_lightmap_16x16 === sg.has_lightmap_16x16);
-    const framePrecond = hasVp && hasDraws && hasUnis && hasLm;
-    const preDetail = framePrecond ? "" : ` [precond failed: vp=${hasVp} draws=${hasDraws} unis=${hasUnis} lm=${hasLm}]`;
 
+    // Resolve unique submitted GPU frame index from spy log (each scene MUST own its own real submit!)
+    let submitIdx: number = -1;
+    const explicitIdx = probe?.gpu_frames?.[scName]?.submit_index;
+    if (typeof explicitIdx === "number" && Number.isInteger(explicitIdx)) {
+      submitIdx = explicitIdx;
+    } else {
+      const oi = sceneOrder.indexOf(scName);
+      if (oi >= 0) submitIdx = oi;
+    }
+    let sf: SpyFrame | null = null;
+    let uniqueOk = false;
+    if (submitIdx >= 0 && submitIdx < spy.frames.length && !usedSubmitIdx.has(submitIdx)) {
+      usedSubmitIdx.add(submitIdx);
+      sf = spy.frames[submitIdx];
+      uniqueOk = true;
+    }
+    const frameReady = Boolean(
+      gpuReady &&
+        uniqueOk &&
+        sf &&
+        sf.passes >= 1 &&
+        sf.draws > 0 &&
+        sf.verts > 0 &&
+        sf.has_uni === 1 &&
+        sf.u &&
+        sf.u.vp_nz === 1,
+    );
+    const whyNoGpu = frameReady
+      ? ""
+      : ` [real_gpu_missing: dev=${spy.deviceCreated} sh=${spy.shaderCount} rt=${spy.hasColor1280x720}/${spy.hasDepth1280x720} tex=${spy.hasNonZeroTexUpload} submits=${spy.frames.length} idx=${submitIdx} unique=${uniqueOk}]`;
+
+    if (!isWorld) {
+      add("gpu_frame_pipeline", `${scName}.gpu_hud_pass`,
+        frameReady && Boolean(sf?.pipes.includes("fs_hud")),
+        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])} draws=${sf?.draws ?? 0}${whyNoGpu}`);
+      continue;
+    }
+
+    // Reconstruct perspective projection diagonal [p00, p11] directly from ACTUAL GPU uniform buffer floats!
+    const u = sf?.u ?? null;
+    const gotP00 = u && u.tan_hf > 1e-4 && u.aspect > 1e-4 ? 1.0 / (u.aspect * u.tan_hf) : null;
+    const gotP11 = u && u.tan_hf > 1e-4 ? 1.0 / u.tan_hf : null;
+    const expP01 = Array.isArray(sg.proj_mat_diag) ? [sg.proj_mat_diag[0], sg.proj_mat_diag[1]] : null;
     add("gpu_frame_pipeline", `${scName}.proj_mat_diag`,
-      framePrecond && Boolean(sg.proj_mat_diag && approxVec(gg?.proj_mat_diag, sg.proj_mat_diag, LENIENCIES.gpu_proj_mat.tol)),
-      `blood=${JSON.stringify(gg?.proj_mat_diag)} vs stock_rdc=${JSON.stringify(sg.proj_mat_diag)}${preDetail}`);
-    if (isWorld) {
-      add("gpu_frame_pipeline", `${scName}.fog_color_rgba`,
-        framePrecond && Boolean(sg.fog_color_rgba && approxVec(gg?.fog_color_rgba, sg.fog_color_rgba, LENIENCIES.gpu_fog_rgba.tol)),
-        `blood=${JSON.stringify(gg?.fog_color_rgba)} vs stock_rdc=${JSON.stringify(sg.fog_color_rgba)}${preDetail}`);
-      add("gpu_frame_pipeline", `${scName}.fog_range`,
-        framePrecond &&
-          Boolean(
-            sg.fog_start !== null &&
-              sg.fog_end !== null &&
-              approxEq(gg?.fog_start, sg.fog_start, LENIENCIES.gpu_fog_range.tol) &&
-              approxEq(gg?.fog_end, sg.fog_end, LENIENCIES.gpu_fog_range.tol),
-          ),
-        `blood=[${gg?.fog_start},${gg?.fog_end}] vs stock_rdc=[${sg.fog_start},${sg.fog_end}]${preDetail}`);
-      if (scName === "weather_rain" || scName === "weather_thunder") {
-        add("gpu_frame_pipeline", `${scName}.rain_sheet_tex_bound`,
-          framePrecond && gg?.has_rain_tex_64x256 === sg.has_rain_tex_64x256,
-          `blood=${gg?.has_rain_tex_64x256} vs stock_rdc=${sg.has_rain_tex_64x256}${preDetail}`);
-      }
+      frameReady && Boolean(expP01 && approxVec([gotP00, gotP11], expP01, LENIENCIES.gpu_proj_mat.tol)),
+      `wgpu_proj=[${gotP00?.toFixed(4) ?? "none"},${gotP11?.toFixed(4) ?? "none"}] vs stock_rdc=${JSON.stringify(expP01)}${whyNoGpu}`);
+
+    const expDimId = sc.level.dimension === "minecraft:the_nether" ? 1 : sc.level.dimension === "minecraft:the_end" ? 2 : 0;
+    const expFogRgb = Array.isArray(sg.fog_color_rgba) ? sg.fog_color_rgba.slice(0, 3) : null;
+    add("gpu_frame_pipeline", `${scName}.fog_color_rgb`,
+      frameReady && Boolean(expFogRgb && u && Math.round(u.dim) === expDimId && approxVec(u.fog_rgb, expFogRgb, LENIENCIES.gpu_fog_rgba.tol)),
+      `wgpu_fog=${JSON.stringify(u?.fog_rgb ?? null)} dim=${u?.dim ?? "none"} vs stock_rdc=${JSON.stringify(expFogRgb)} dim=${expDimId}${whyNoGpu}`);
+
+    add("gpu_frame_pipeline", `${scName}.fog_range`,
+      frameReady &&
+        Boolean(
+          sg.fog_start !== null &&
+            sg.fog_end !== null &&
+            u &&
+            approxEq(u.fog_start, sg.fog_start, LENIENCIES.gpu_fog_range.tol) &&
+            approxEq(u.fog_end, sg.fog_end, LENIENCIES.gpu_fog_range.tol),
+        ),
+      `wgpu_fog_range=[${u?.fog_start ?? "none"},${u?.fog_end ?? "none"}] vs stock_rdc=[${sg.fog_start},${sg.fog_end}]${whyNoGpu}`);
+
+    if (scName === "overworld_day") {
+      add("gpu_frame_pipeline", "overworld_day.gpu_sky_and_opaque_pass",
+        frameReady && Boolean(sf?.pipes.includes("fs_sky") && sf?.pipes.includes("fs_opaque") && approxVec(u?.sky_rgb, sc.level.sky_rgb, LENIENCIES.sky_rgb.tol)),
+        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])} sky=${JSON.stringify(u?.sky_rgb ?? null)} vs stock=${JSON.stringify(sc.level.sky_rgb)}${whyNoGpu}`);
+    } else if (scName === "overworld_night") {
+      add("gpu_frame_pipeline", "overworld_night.gpu_stars_and_moon_uniform",
+        frameReady && Boolean(sf?.pipes.includes("fs_sky") && u && approxEq(u.sky_cycle[2], sc.level.star_brightness, LENIENCIES.star_brightness.tol) && Math.round(u.sky_cycle[3]) === sc.level.moon_phase),
+        `wgpu_stars=${u?.sky_cycle[2] ?? "none"} moon=${u?.sky_cycle[3] ?? "none"} vs stock=${sc.level.star_brightness} moon=${sc.level.moon_phase}${whyNoGpu}`);
+    } else if (scName === "weather_rain") {
+      add("gpu_frame_pipeline", "weather_rain.gpu_weather_pass",
+        frameReady && Boolean(sf?.pipes.includes("fs_weather") && u && approxEq(u.weather[0], sc.level.rain_level, LENIENCIES.rain_thunder_level.tol)),
+        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])} rain=${u?.weather[0] ?? "none"} vs stock=${sc.level.rain_level}${whyNoGpu}`);
+    } else if (scName === "weather_thunder") {
+      add("gpu_frame_pipeline", "weather_thunder.gpu_weather_pass",
+        frameReady && Boolean(sf?.pipes.includes("fs_weather") && u && approxEq(u.weather[0], sc.level.rain_level, LENIENCIES.rain_thunder_level.tol) && approxEq(u.weather[2], sc.level.thunder_level, LENIENCIES.rain_thunder_level.tol)),
+        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])} rain=${u?.weather[0] ?? "none"} thunder=${u?.weather[2] ?? "none"} vs stock=${sc.level.rain_level}/${sc.level.thunder_level}${whyNoGpu}`);
+    } else if (scName === "particles_fluids") {
+      add("gpu_frame_pipeline", "particles_fluids.gpu_translucent_and_particle_passes",
+        frameReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_particle")),
+        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])}${whyNoGpu}`);
+    } else if (scName === "block_entities") {
+      add("gpu_frame_pipeline", "block_entities.gpu_opaque_and_cutout_passes",
+        frameReady && Boolean(sf?.pipes.includes("fs_opaque") && sf?.pipes.includes("fs_cutout")),
+        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])}${whyNoGpu}`);
+    } else if (overlayHudScenes.has(scName)) {
+      add("gpu_frame_pipeline", `${scName}.gpu_overlay_hud_pass`,
+        frameReady && Boolean(sf?.pipes.includes("fs_hud")),
+        `wgpu_pipes=${JSON.stringify(sf?.pipes ?? [])}${whyNoGpu}`);
     }
   }
 
@@ -355,7 +828,6 @@ function scoreAgainstTruth(
         approxVec(gotLm?.sky_0_4_7_11_15?.[i], expSky[i], LENIENCIES.lightmap_rgb.tol),
         `blood=${JSON.stringify(gotLm?.sky_0_4_7_11_15?.[i])} vs stock=${JSON.stringify(expSky[i])}`);
     }
-    // Also check blocklight 7 (warm torch tint) & 15 per scene (skip 0 to avoid duplicating sky_0)
     add("gpu_lightmap_rgb", `${scName}.block_7_torch_tint`,
       approxVec(gotLm?.block_0_4_7_11_15?.[2], expBlk[2], LENIENCIES.lightmap_rgb.tol),
       `blood=${JSON.stringify(gotLm?.block_0_4_7_11_15?.[2])} vs stock=${JSON.stringify(expBlk[2])}`);
@@ -399,7 +871,6 @@ function scoreAgainstTruth(
   add("overworld_sky_night", "midnight.fog_rgb",
     approxVec(probe?.night?.midnight_fog_rgb, truth.scenes.overworld_night.fog_rgb, LENIENCIES.sky_rgb.tol),
     `blood=${JSON.stringify(probe?.night?.midnight_fog_rgb)} vs stock=${JSON.stringify(truth.scenes.overworld_night.fog_rgb)}`);
-  // Real tapped Overworld wire replay (must be wireHonest!)
   const owW = probeOw?.wire_replay;
   const expOwChunks = truth.wire.overworld_day.counts.chunks;
   add("overworld_sky_night", "wire.overworld_chunks_exact",
@@ -410,7 +881,28 @@ function scoreAgainstTruth(
     `opaque=${probeOw?.mesher?.opaque_verts} cutout=${probeOw?.mesher?.cutout_verts} water=${probeOw?.mesher?.translucent_verts}`);
 
   // =========================================================================
-  // 5. WEATHER: RAIN & THUNDER (weather)
+  // 5. SIX REAL OVERWORLD BIOMES (biomes)
+  // =========================================================================
+  for (const [bname, sb] of Object.entries<any>(truth.biomes ?? {})) {
+    const gb = probe?.biomes?.[bname];
+    add("biomes", `${bname}.grass_color`, gb?.grass_color === sb.grass_color,
+      `blood=${gb?.grass_color} vs stock=${sb.grass_color}`);
+    add("biomes", `${bname}.foliage_color`, gb?.foliage_color === sb.foliage_color,
+      `blood=${gb?.foliage_color} vs stock=${sb.foliage_color}`);
+    add("biomes", `${bname}.water_color`, gb?.water_color === sb.water_color,
+      `blood=${gb?.water_color} vs stock=${sb.water_color}`);
+    add("biomes", `${bname}.sky_color`, gb?.sky_color === sb.sky_color,
+      `blood=${gb?.sky_color} vs stock=${sb.sky_color}`);
+    add("biomes", `${bname}.temperature`, approxEq(gb?.temperature, sb.temperature, LENIENCIES.biome_temp.tol),
+      `blood=${gb?.temperature} vs stock=${sb.temperature}`);
+    add("biomes", `${bname}.precipitation`, gb?.precipitation === sb.precipitation,
+      `blood=${JSON.stringify(gb?.precipitation)} vs stock=${JSON.stringify(sb.precipitation)}`);
+    add("biomes", `${bname}.sky_rgb`, approxVec(gb?.sky_rgb, sb.sky_rgb, LENIENCIES.sky_rgb.tol),
+      `blood=${JSON.stringify(gb?.sky_rgb)} vs stock=${JSON.stringify(sb.sky_rgb)}`);
+  }
+
+  // =========================================================================
+  // 6. WEATHER: RAIN & THUNDER (weather)
   // =========================================================================
   const rainSc = truth.scenes.weather_rain;
   const thunSc = truth.scenes.weather_thunder;
@@ -435,7 +927,7 @@ function scoreAgainstTruth(
     `blood=${JSON.stringify(probe?.weather?.thunder_fog_rgb)} vs stock=${JSON.stringify(thunSc.fog_rgb)}`);
 
   // =========================================================================
-  // 6. UNDERGROUND CAVES & BLOCK PROPERTIES (caves_blocks)
+  // 7. UNDERGROUND CAVES & BLOCK PROPERTIES (caves_blocks)
   // =========================================================================
   const caveLvl = truth.scenes.underground_cave.level;
   add("caves_blocks", "cave.zero_skylight_at_player",
@@ -457,7 +949,7 @@ function scoreAgainstTruth(
   }
 
   // =========================================================================
-  // 7. INVENTORY & CHEST CONTAINERS (inventory_containers)
+  // 8. INVENTORY & CHEST CONTAINERS (inventory_containers)
   // =========================================================================
   const invScr = truth.scenes.inventory_open.screen;
   const chScr = truth.scenes.chest_open.screen;
@@ -483,14 +975,12 @@ function scoreAgainstTruth(
     probe?.ui_screens?.chest_open?.menu_slot_count === chScr.menu_slot_count,
     `blood=${probe?.ui_screens?.chest_open?.menu_slot_count} vs stock=${chScr.menu_slot_count}`);
 
-  // Live chest contents from chest_open.jsonl (slots 0..2)
   for (const cs of (chScr.menu_non_empty_slots ?? []).filter((s: any) => s.slot < 27)) {
     const gotSlot = (probe?.ui_screens?.chest_open?.menu_non_empty_slots ?? []).find((x: any) => x.slot === cs.slot);
     add("inventory_containers", `chest_slot_${cs.slot}.item_and_count`,
       Boolean(gotSlot && gotSlot.item_id === cs.item_id && gotSlot.count === cs.count),
       `blood=${gotSlot ? `${gotSlot.item_id}x${gotSlot.count}` : "missing"} vs stock=${cs.item_id}x${cs.count} (${cs.item})`);
   }
-  // Live player hotbar synced from tapped wire vs inventory_open.jsonl
   const stockHotbar: [number, number, string][] = truth.scenes.inventory_open.player.hotbar;
   const gotHotbar: number[][] = probe?.containers?.hotbar_slots ?? [];
   for (let i = 0; i < 5; i++) {
@@ -505,7 +995,59 @@ function scoreAgainstTruth(
   }
 
   // =========================================================================
-  // 8. COMBAT, ENTITIES & LIVE TICK-BY-TICK PHYSICS (combat_entities_physics)
+  // 9. WORKSTATION & VILLAGER TRADING SCREENS (workstations_trading)
+  // =========================================================================
+  for (const [wsName, sw] of Object.entries<any>(truth.workstations ?? {})) {
+    const gw = probe?.workstations?.[wsName];
+    add("workstations_trading", `${wsName}.title`, gw?.title === sw.title,
+      `blood=${JSON.stringify(gw?.title)} vs stock=${JSON.stringify(sw.title)}`);
+    add("workstations_trading", `${wsName}.panel_size`,
+      Boolean(sw.container_layout && gw && gw.image_width === sw.container_layout.image_width && gw.image_height === sw.container_layout.image_height && gw.left_pos === sw.container_layout.left_pos && gw.top_pos === sw.container_layout.top_pos),
+      `blood=${gw ? `${gw.image_width}x${gw.image_height}@${gw.left_pos},${gw.top_pos}` : "missing"} vs stock=${sw.container_layout?.image_width}x${sw.container_layout?.image_height}@${sw.container_layout?.left_pos},${sw.container_layout?.top_pos}`);
+    add("workstations_trading", `${wsName}.slot_count`, gw?.menu_slot_count === sw.menu_slot_count,
+      `blood=${gw?.menu_slot_count} vs stock=${sw.menu_slot_count}`);
+    if (wsName === "furnace_screen" && sw.furnace) {
+      add("workstations_trading", "furnace_screen.is_lit", gw?.furnace?.is_lit === sw.furnace.is_lit,
+        `blood=${gw?.furnace?.is_lit} vs stock=${sw.furnace.is_lit}`);
+      add("workstations_trading", "furnace_screen.burn_progress",
+        approxEq(gw?.furnace?.burn_progress, sw.furnace.burn_progress, LENIENCIES.furnace_progress.tol),
+        `blood=${gw?.furnace?.burn_progress} vs stock=${sw.furnace.burn_progress}`);
+    }
+    if (wsName === "villager_trading" && Array.isArray(sw.merchant_offers)) {
+      for (let oi = 0; oi < sw.merchant_offers.length; oi++) {
+        const eo = sw.merchant_offers[oi];
+        const go = gw?.merchant_offers?.[oi];
+        add("workstations_trading", `villager_trading.offer_${oi}`,
+          Boolean(go && go.cost_item_id === eo.cost_item_id && go.cost_count === eo.cost_count && go.result_item_id === eo.result_item_id && go.result_count === eo.result_count),
+          `blood=${go ? `${go.cost_item_id}x${go.cost_count}->${go.result_item_id}x${go.result_count}` : "missing"} vs stock=${eo.cost_item_id}x${eo.cost_count}->${eo.result_item_id}x${eo.result_count}`);
+      }
+    }
+  }
+
+  // =========================================================================
+  // 10. BLOCK ENTITIES (CHEST, SIGN, BANNER, BED, SKULL) (block_entities_particles)
+  // =========================================================================
+  const gotBes: any[] = probe?.block_entities ?? [];
+  for (const sbe of truth.block_entities_scene?.entities ?? []) {
+    const shortType = String(sbe.type).replace(/^minecraft:/, "");
+    const gbe = gotBes.find(
+      (x: any) =>
+        Array.isArray(x.pos) &&
+        x.pos[0] === sbe.pos[0] &&
+        x.pos[1] === sbe.pos[1] &&
+        x.pos[2] === sbe.pos[2] &&
+        x.type === sbe.type,
+    );
+    add("block_entities_particles", `block_entity.${shortType}`, Boolean(gbe),
+      `blood=${JSON.stringify(gbe ?? null)} vs stock=${sbe.type}@${JSON.stringify(sbe.pos)}`);
+    if (shortType === "sign" && sbe.sign_line0) {
+      add("block_entities_particles", "sign.front_line0", gbe?.sign_line0 === sbe.sign_line0,
+        `blood=${JSON.stringify(gbe?.sign_line0)} vs stock=${JSON.stringify(sbe.sign_line0)}`);
+    }
+  }
+
+  // =========================================================================
+  // 11. COMBAT, ENTITIES & LIVE TICK-BY-TICK PHYSICS (combat_entities_physics)
   // =========================================================================
   const pc = probe?.combat;
   for (const [ename, eh] of Object.entries<any>(truth.entity_hitboxes)) {
@@ -518,7 +1060,6 @@ function scoreAgainstTruth(
       approxEq(pc?.eye_heights?.[ename], eh.eye_height, LENIENCIES.hitbox_dim.tol),
       `blood=${pc?.eye_heights?.[ename]} vs stock=${eh.eye_height}`);
   }
-  // Live tick-by-tick movement trajectories directly from LocalPlayer
   const sp = truth.physics;
   if (sp.walk_10) {
     add("combat_entities_physics", "physics.walk_10_dz",
@@ -552,10 +1093,9 @@ function scoreAgainstTruth(
       approxEq(pc?.physics?.swim_dz, sp.swim_10.dz, LENIENCIES.physics_pos.tol),
       `blood=${pc?.physics?.swim_dz} vs stock=${sp.swim_10.dz}`);
     add("combat_entities_physics", "physics.swim_10_air_supply",
-      pc?.physics?.swim_min_air === sp.swim_10.min_air,
+      approxEq(pc?.physics?.swim_min_air, sp.swim_10.min_air, LENIENCIES.air_supply.tol),
       `blood=${pc?.physics?.swim_min_air} vs stock=${sp.swim_10.min_air}`);
   }
-  // Live armor damage reduction & XP curve
   const cm = truth.combat_mechanics;
   if (cm.armor_damage_10) {
     add("combat_entities_physics", "combat.diamond_armor_damage_10",
@@ -572,7 +1112,66 @@ function scoreAgainstTruth(
   }
 
   // =========================================================================
-  // 9. BUILDING & SURVIVAL BLOCK BREAKING (building_breaking)
+  // 12. POSES, DROPPED ITEMS, BOW DRAW & EATING (poses_items_use)
+  // =========================================================================
+  const piu = truth.poses_and_item_use;
+  const gpiu = probe?.poses_and_item_use;
+  if (piu?.crouch) {
+    add("poses_items_use", "crouch.pose", gpiu?.crouch?.pose === piu.crouch.pose,
+      `blood=${JSON.stringify(gpiu?.crouch?.pose)} vs stock=${JSON.stringify(piu.crouch.pose)}`);
+    add("poses_items_use", "crouch.eye_height", approxEq(gpiu?.crouch?.eye_height, piu.crouch.eye_height, LENIENCIES.hitbox_dim.tol),
+      `blood=${gpiu?.crouch?.eye_height} vs stock=${piu.crouch.eye_height}`);
+    add("poses_items_use", "crouch.bb_height", approxEq(gpiu?.crouch?.bb_height, piu.crouch.bb_height, LENIENCIES.hitbox_dim.tol),
+      `blood=${gpiu?.crouch?.bb_height} vs stock=${piu.crouch.bb_height}`);
+  }
+  if (piu?.dropped_item) {
+    add("poses_items_use", "dropped_item.hitbox",
+      approxVec(gpiu?.dropped_item?.hitbox, [piu.dropped_item.half_width, piu.dropped_item.bb_height], LENIENCIES.hitbox_dim.tol),
+      `blood=${JSON.stringify(gpiu?.dropped_item?.hitbox)} vs stock=[${piu.dropped_item.half_width},${piu.dropped_item.bb_height}]`);
+    add("poses_items_use", "dropped_item.eye_height",
+      approxEq(gpiu?.dropped_item?.eye_height, piu.dropped_item.eye_height, LENIENCIES.hitbox_dim.tol),
+      `blood=${gpiu?.dropped_item?.eye_height} vs stock=${piu.dropped_item.eye_height}`);
+  }
+  if (piu?.bow_draw_10) {
+    add("poses_items_use", "bow_draw_10.is_using", gpiu?.bow_draw_10?.is_using_item === piu.bow_draw_10.is_using_item,
+      `blood=${gpiu?.bow_draw_10?.is_using_item} vs stock=${piu.bow_draw_10.is_using_item}`);
+    add("poses_items_use", "bow_draw_10.ticks_using",
+      approxEq(gpiu?.bow_draw_10?.ticks_using_item, piu.bow_draw_10.ticks_using_item, LENIENCIES.item_use_ticks.tol),
+      `blood=${gpiu?.bow_draw_10?.ticks_using_item} vs stock=${piu.bow_draw_10.ticks_using_item}`);
+    add("poses_items_use", "bow_draw_10.remaining_ticks",
+      approxEq(gpiu?.bow_draw_10?.use_item_remaining, piu.bow_draw_10.use_item_remaining, LENIENCIES.item_use_ticks.tol),
+      `blood=${gpiu?.bow_draw_10?.use_item_remaining} vs stock=${piu.bow_draw_10.use_item_remaining}`);
+  }
+  if (piu?.bow_draw_20) {
+    add("poses_items_use", "bow_draw_20.ticks_using",
+      approxEq(gpiu?.bow_draw_20?.ticks_using_item, piu.bow_draw_20.ticks_using_item, LENIENCIES.item_use_ticks.tol),
+      `blood=${gpiu?.bow_draw_20?.ticks_using_item} vs stock=${piu.bow_draw_20.ticks_using_item}`);
+    add("poses_items_use", "bow_draw_20.remaining_ticks",
+      approxEq(gpiu?.bow_draw_20?.use_item_remaining, piu.bow_draw_20.use_item_remaining, LENIENCIES.item_use_ticks.tol),
+      `blood=${gpiu?.bow_draw_20?.use_item_remaining} vs stock=${piu.bow_draw_20.use_item_remaining}`);
+  }
+  if (piu?.eat_mid) {
+    add("poses_items_use", "eat_mid.is_using", gpiu?.eat_mid?.is_using_item === piu.eat_mid.is_using_item,
+      `blood=${gpiu?.eat_mid?.is_using_item} vs stock=${piu.eat_mid.is_using_item}`);
+    add("poses_items_use", "eat_mid.ticks_using",
+      approxEq(gpiu?.eat_mid?.ticks_using_item, piu.eat_mid.ticks_using_item, LENIENCIES.item_use_ticks.tol),
+      `blood=${gpiu?.eat_mid?.ticks_using_item} vs stock=${piu.eat_mid.ticks_using_item}`);
+    add("poses_items_use", "eat_mid.remaining_ticks",
+      approxEq(gpiu?.eat_mid?.use_item_remaining, piu.eat_mid.use_item_remaining, LENIENCIES.item_use_ticks.tol),
+      `blood=${gpiu?.eat_mid?.use_item_remaining} vs stock=${piu.eat_mid.use_item_remaining}`);
+  }
+  if (piu?.eat_food_gained !== null && piu?.eat_food_gained !== undefined) {
+    add("poses_items_use", "eat_cooked_beef.food_gained", gpiu?.eat_food_gained === piu.eat_food_gained,
+      `blood=${gpiu?.eat_food_gained} vs stock=${piu.eat_food_gained}`);
+  }
+  if (piu?.eat_saturation_gained !== null && piu?.eat_saturation_gained !== undefined) {
+    add("poses_items_use", "eat_cooked_beef.saturation_gained",
+      approxEq(gpiu?.eat_saturation_gained, piu.eat_saturation_gained, LENIENCIES.health_dmg.tol),
+      `blood=${gpiu?.eat_saturation_gained} vs stock=${piu.eat_saturation_gained}`);
+  }
+
+  // =========================================================================
+  // 13. BUILDING & SURVIVAL BLOCK BREAKING (building_breaking)
   // =========================================================================
   const brk = truth.breaking;
   add("building_breaking", "wire.block_updates_exact",
@@ -592,7 +1191,7 @@ function scoreAgainstTruth(
     `blood=${probe?.building?.break_max_progress} vs stock=${brk.max_destroy_progress}`);
 
   // =========================================================================
-  // 10. DIMENSIONS: OVERWORLD, NETHER & END (dimensions_nether_end)
+  // 14. DIMENSIONS: OVERWORLD, NETHER & END (dimensions_nether_end)
   // =========================================================================
   const dimScenes: [string, string][] = [
     ["overworld", "overworld_day"],
@@ -618,7 +1217,6 @@ function scoreAgainstTruth(
         `blood=${JSON.stringify(pd?.fog_rgb)} vs stock=${JSON.stringify(truth.scenes[scName].fog_rgb)}`);
     }
   }
-  // Live Ender Dragon Boss Bar from end_dimension.jsonl
   const endBoss = truth.scenes.end_dimension.boss_bars?.[0];
   if (endBoss) {
     add("dimensions_nether_end", "end.ender_dragon_boss_bar_name",
@@ -640,7 +1238,7 @@ function scoreAgainstTruth(
     `blood=${neW?.last_dim_id} vs stock=2 (minecraft:the_end)`);
 
   // =========================================================================
-  // 11. CAMERA POSES FROM LIVE RUNNING Camera (camera_poses)
+  // 15. CAMERA POSES FROM LIVE RUNNING Camera (camera_poses)
   // =========================================================================
   for (const [pname, sp] of Object.entries<any>(truth.camera_poses)) {
     const pp = probe?.camera_poses?.[pname];
@@ -664,7 +1262,7 @@ function scoreAgainstTruth(
     families[f.family].total++;
     if (f.pass) families[f.family].matched++;
   }
-  return { matched, total, cannedRejected, cannedReason, families, features };
+  return { matched, total, cannedRejected, cannedReason, gpuSubmittedFrames: spy.frames.length, families, features };
 }
 
 function main() {
@@ -717,6 +1315,7 @@ function main() {
         matched: curRes.matched,
         total: curRes.total,
         canned_rejected: curRes.cannedRejected,
+        gpu_submitted_frames: curRes.gpuSubmittedFrames,
         heldout: heldoutRes ?? "unavailable",
         elapsed_ms: elapsedMs,
         leniencies: LENIENCIES,
@@ -755,11 +1354,11 @@ function main() {
   }
 
   const hoStr = heldoutRes ? ` | held-out: ${heldoutRes.matched}/${heldoutRes.total}` : " | held-out: unavailable (recorder-only)";
-  const said = `Hyper MC client: ${curRes.matched} of ${curRes.total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s)${baseSummary}${hoStr}`;
+  const said = `Hyper MC client: ${curRes.matched} of ${curRes.total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s, gpu_submits=${curRes.gpuSubmittedFrames})${baseSummary}${hoStr}`;
   console.log(lost.length ? `${said} (REFUSED: ${lost.length} feature(s) regressed)` : said);
   if (curRes.cannedRejected) console.log(`  [REJECTED] ${curRes.cannedReason}`);
   for (const [fam, st] of Object.entries(curRes.families)) {
-    console.log(`  ${fam.padEnd(24)} ${st.matched}/${st.total}`);
+    console.log(`  ${fam.padEnd(26)} ${st.matched}/${st.total}`);
   }
   if (lost.length) {
     for (const f of lost.slice(0, 15)) console.log(`  [LOST] ${f.id} — ${f.detail}`);
