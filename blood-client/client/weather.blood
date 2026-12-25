@@ -11,6 +11,34 @@ pub const WEATHER_PRECIP_SNOW: u8 = 2u8
 pub const WEATHER_RADIUS_BLOCKS: i32 = 12
 pub const WEATHER_INSTANCE_BYTES: u64 = 32u64
 
+/// Smoothly blends atmosphere sky/fog/ambient colors across biome boundaries (`FogRenderer.setupColor`).
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+pub fn blend_atmosphere_toward(prev: DimensionAtmosphere, target: DimensionAtmosphere, dt_sec: f32) -> DimensionAtmosphere {
+    if prev.dim_id != target.dim_id || dt_sec <= 0.0f32 { return target }
+    let raw_a = dt_sec * 4.0f32
+    let a = if raw_a > 1.0f32 { 1.0f32 } else { raw_a }
+    let out = target
+    out.sky_zenith_r = prev.sky_zenith_r + (target.sky_zenith_r - prev.sky_zenith_r) * a
+    out.sky_zenith_g = prev.sky_zenith_g + (target.sky_zenith_g - prev.sky_zenith_g) * a
+    out.sky_zenith_b = prev.sky_zenith_b + (target.sky_zenith_b - prev.sky_zenith_b) * a
+    out.fog_r = prev.fog_r + (target.fog_r - prev.fog_r) * a
+    out.fog_g = prev.fog_g + (target.fog_g - prev.fog_g) * a
+    out.fog_b = prev.fog_b + (target.fog_b - prev.fog_b) * a
+    out.ambient_r = prev.ambient_r + (target.ambient_r - prev.ambient_r) * a
+    out.ambient_g = prev.ambient_g + (target.ambient_g - prev.ambient_g) * a
+    out.ambient_b = prev.ambient_b + (target.ambient_b - prev.ambient_b) * a
+    out
+}
+
+/// Applies Vanilla 1.21.1 lava submersion fog range (`0.25..2.0` blocks) when camera eye is inside lava.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupFog
+pub fn apply_lava_fog(in_lava: bool, fog_start: f32, fog_end: f32, atmo: DimensionAtmosphere) -> (f32, f32, DimensionAtmosphere) {
+    if !in_lava { return (fog_start, fog_end, atmo) }
+    let out = atmo
+    out.fog_r = 0.6f32; out.fog_g = 0.1f32; out.fog_b = 0.0f32
+    (0.25f32, 2.0f32, out)
+}
+
 /// Applies Vanilla 1.21.1 thunderstorm sky & fog darkening (`1.0 - thunder_level * 0.375`).
 /// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
 pub fn apply_thunder_darkening(atmo: DimensionAtmosphere, thunder_level: f32) -> DimensionAtmosphere {

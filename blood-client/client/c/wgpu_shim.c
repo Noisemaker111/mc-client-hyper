@@ -273,7 +273,6 @@ int32_t wgpu_host_build_pipelines(void) {
     g_host.hud_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[5], "vs_hud", "fs_hud", &hvbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_Always, &blend);
     return (g_host.weather_pipeline && g_host.particle_pipeline && g_host.hud_pipeline) ? 0 : -24;
 }
-
 int32_t wgpu_host_resize(uint32_t width, uint32_t height) {
     if (!g_host.device || !width || !height) return -1;
     if (width == g_host.width && height == g_host.height) return 0;
@@ -299,7 +298,6 @@ int32_t wgpu_host_update_atlas_tile(uint32_t tile_id, const uint8_t *rgba, size_
     WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT; layout.bytesPerRow = 64u; layout.rowsPerImage = 16u;
     WGPUExtent3D ext = { 16u, 16u, 1u }; g_api.wgpuQueueWriteTexture(g_host.queue, &dst, rgba, 1024u, &layout, &ext); return 0;
 }
-
 static int upload_pooled_buf(int use_pool, ArenaPage *pages, uint32_t *page_count, uint64_t page_bytes, WGPUBufferUsage usage, const uint8_t *data, size_t dlen, uint64_t aligned, WGPUBuffer *buf, uint64_t *off, uint64_t *cap, uint8_t *pooled) {
     if (use_pool && *pooled && *buf && aligned <= *cap) { g_api.wgpuQueueWriteBuffer(g_host.queue, *buf, *off, data, (dlen + 3u) & ~3u); return 1; }
     if (*buf && !*pooled) g_api.wgpuBufferRelease(*buf);
@@ -354,7 +352,6 @@ static void draw_instanced_unit(WGPURenderPassEncoder pass, WGPURenderPipeline p
     g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, uvbo, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, ibuf, 0, (uint64_t)ninst * 32u);
     g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, uibo, WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderDrawIndexed(pass, icnt, ninst, 0, 0, 0);
 }
-
 static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, uint32_t pass_flags, int do_readback, uint32_t bpr) {
     if (!g_host.device || !g_host.bind_group || !g_host.main_bind_group || ulen < UNIFORM_BYTES) return -1;
     g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, 0, uni, UNIFORM_BYTES);

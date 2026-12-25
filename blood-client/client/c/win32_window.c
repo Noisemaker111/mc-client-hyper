@@ -83,50 +83,30 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 static void utf8_to_wide(const uint8_t *s, size_t len, wchar_t *dst, int cap) {
     if (!s || !len) { dst[0] = L'\0'; return; }
-    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, dst, cap - 1);
-    dst[n > 0 ? n : 0] = L'\0';
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, dst, cap - 1); dst[n > 0 ? n : 0] = L'\0';
 }
-
 int32_t win32_window_open(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height) {
-    memset(&g_win, 0, sizeof(g_win));
-    g_win.hinst = GetModuleHandleW(NULL);
+    memset(&g_win, 0, sizeof(g_win)); g_win.hinst = GetModuleHandleW(NULL);
     g_win.width = width ? width : 1280u; g_win.height = height ? height : 720u;
-    WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
-    wc.lpfnWndProc = win_proc; wc.hInstance = g_win.hinst;
-    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); wc.lpszClassName = L"McHyperBloodWindow";
-    RegisterClassW(&wc);
+    WNDCLASSW wc; memset(&wc, 0, sizeof(wc)); wc.lpfnWndProc = win_proc; wc.hInstance = g_win.hinst;
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)); wc.lpszClassName = L"McHyperBloodWindow"; RegisterClassW(&wc);
     RECT r = { 0, 0, (LONG)g_win.width, (LONG)g_win.height }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     wchar_t wt[256]; utf8_to_wide(title, title_len, wt, 256);
-    g_win.hwnd = CreateWindowExW(0, wc.lpszClassName, wt[0] ? wt : L"MC Hyper Blood Client",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, g_win.hinst, NULL);
+    g_win.hwnd = CreateWindowExW(0, wc.lpszClassName, wt[0] ? wt : L"MC Hyper Blood Client", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, g_win.hinst, NULL);
     return g_win.hwnd ? 0 : -1;
 }
-
 int32_t win32_window_poll(uint8_t *out, size_t out_len) {
     if (!g_win.hwnd || !out || out_len < 40u) return 0;
     MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    uint32_t flags = (g_win.closed ? 1u : 0u) | (g_win.resized ? 2u : 0u) | (g_win.captured ? 4u : 0u) |
-        (g_win.lmb_clicked ? 8u : 0u) | (g_win.rmb_clicked ? 16u : 0u) | (g_win.toggle_fly ? 32u : 0u) |
-        (g_win.toggle_f3 ? 64u : 0u) | (g_win.toggle_inv ? 128u : 0u) | (g_win.escape_pressed ? 256u : 0u) |
-        (g_win.drop_pressed ? 512u : 0u) | (g_win.swap_offhand ? 1024u : 0u);
+    uint32_t flags = (g_win.closed ? 1u : 0u) | (g_win.resized ? 2u : 0u) | (g_win.captured ? 4u : 0u) | (g_win.lmb_clicked ? 8u : 0u) | (g_win.rmb_clicked ? 16u : 0u) | (g_win.toggle_fly ? 32u : 0u) | (g_win.toggle_f3 ? 64u : 0u) | (g_win.toggle_inv ? 128u : 0u) | (g_win.escape_pressed ? 256u : 0u) | (g_win.drop_pressed ? 512u : 0u) | (g_win.swap_offhand ? 1024u : 0u);
     uint32_t cxy = ((uint32_t)(g_win.last_x & 0xFFFF)) | (((uint32_t)(g_win.last_y & 0xFFFF)) << 16u);
     uint32_t vals[10] = { flags, g_win.keys, g_win.width, g_win.height, (uint32_t)g_win.mouse_dx, (uint32_t)g_win.mouse_dy, (uint32_t)g_win.scroll_delta, g_win.hotbar_key, g_win.buttons_held, cxy };
-    g_win.resized = g_win.mouse_dx = g_win.mouse_dy = g_win.scroll_delta = 0;
-    g_win.lmb_clicked = g_win.rmb_clicked = g_win.toggle_fly = g_win.toggle_f3 = 0;
-    g_win.toggle_inv = g_win.escape_pressed = g_win.drop_pressed = g_win.swap_offhand = 0;
-    g_win.hotbar_key = 0; memcpy(out, vals, sizeof(vals));
-    return g_win.closed ? 0 : 1;
+    g_win.resized = g_win.mouse_dx = g_win.mouse_dy = g_win.scroll_delta = g_win.lmb_clicked = g_win.rmb_clicked = g_win.toggle_fly = g_win.toggle_f3 = g_win.toggle_inv = g_win.escape_pressed = g_win.drop_pressed = g_win.swap_offhand = 0;
+    g_win.hotbar_key = 0; memcpy(out, vals, sizeof(vals)); return g_win.closed ? 0 : 1;
 }
 
-int32_t win32_window_poll_chat(uint8_t *out, size_t out_len) {
-    if (!out || !out_len || !g_win.chat_len) return 0;
-    size_t n = g_win.chat_len < out_len ? g_win.chat_len : out_len; memcpy(out, g_win.chat_queue, n); g_win.chat_len = 0; return (int32_t)n;
-}
-int32_t win32_window_set_title(const uint8_t *title, size_t title_len) {
-    if (!g_win.hwnd) return -1;
-    wchar_t wt[256]; utf8_to_wide(title, title_len, wt, 256); return SetWindowTextW(g_win.hwnd, wt) ? 0 : -1;
-}
-
+int32_t win32_window_poll_chat(uint8_t *out, size_t out_len) { if (!out || !out_len || !g_win.chat_len) return 0; size_t n = g_win.chat_len < out_len ? g_win.chat_len : out_len; memcpy(out, g_win.chat_queue, n); g_win.chat_len = 0; return (int32_t)n; }
+int32_t win32_window_set_title(const uint8_t *title, size_t title_len) { if (!g_win.hwnd) return -1; wchar_t wt[256]; utf8_to_wide(title, title_len, wt, 256); return SetWindowTextW(g_win.hwnd, wt) ? 0 : -1; }
 uint64_t win32_window_hinstance(void) { return (uint64_t)(uintptr_t)g_win.hinst; }
 uint64_t win32_window_hwnd(void) { return (uint64_t)(uintptr_t)g_win.hwnd; }
 int32_t win32_window_close(void) { set_capture_mode(0); if (g_win.hwnd) { DestroyWindow(g_win.hwnd); g_win.hwnd = NULL; } g_win.closed = 1; return 0; }
@@ -135,7 +115,5 @@ int32_t win32_window_open(const uint8_t *t, size_t l, uint32_t w, uint32_t h) { 
 int32_t win32_window_poll(uint8_t *o, size_t l) { (void)o; (void)l; return 0; }
 int32_t win32_window_poll_chat(uint8_t *o, size_t l) { (void)o; (void)l; return 0; }
 int32_t win32_window_set_title(const uint8_t *t, size_t l) { (void)t; (void)l; return -1; }
-uint64_t win32_window_hinstance(void) { return 0; }
-uint64_t win32_window_hwnd(void) { return 0; }
-int32_t win32_window_close(void) { return 0; }
+uint64_t win32_window_hinstance(void) { return 0; } uint64_t win32_window_hwnd(void) { return 0; } int32_t win32_window_close(void) { return 0; }
 #endif
