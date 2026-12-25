@@ -182,18 +182,14 @@ priv fn parse_ivec3_csv(s: str) -> Option<(i32, i32, i32)> {
     .Some((x, y, z))
 }
 
-/// Finds a safe standing ground Y near `(wx, wz)` by scanning downward from `hint_y + 24`.
+/// Finds a dry, non-submerged standing surface Y near `(wx, wz)` (never placing the player underwater/in lava).
 priv fn find_surface_y(world: VoxelWorld, reg: BakedRegistry, wx: i32, hint_y: i32, wz: i32) -> f32 {
-    let start_y = hint_y + 24
-    let min_y = hint_y - 48
-    let y = start_y
+    let y = if world.dimension == DIM_OVERWORLD { 256 } else { hint_y + 24 }
+    let min_y = if world.dimension == DIM_OVERWORLD { 60 } else { hint_y - 48 }
     while y >= min_y {
-        let blk = world.get_block(wx, y, wz)
-        let above1 = world.get_block(wx, y + 1, wz)
-        let above2 = world.get_block(wx, y + 2, wz)
-        if reg.is_solid_collider(blk) && !reg.is_solid_collider(above1) && !reg.is_solid_collider(above2) {
-            return (y + 1).to_f32()
-        }
+        let blk = world.get_block(wx, y, wz); let a1 = world.get_block(wx, y + 1, wz); let a2 = world.get_block(wx, y + 2, wz)
+        let dry = !reg.is_solid_collider(a1) && !reg.is_solid_collider(a2) && !is_water_state(a1) && !is_water_state(a2) && !is_lava_state(a1) && !is_lava_state(a2)
+        if (reg.is_solid_collider(blk) || is_water_state(blk)) && dry { return (y + 1).to_f32() }
         y -= 1
     }
     hint_y.to_f32()
@@ -687,17 +683,11 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let ground_y = find_surface_y(world, assets.registry, floor_f32_to_i32(px_f), floor_f32_to_i32(conn.player_y.to_f32()), floor_f32_to_i32(pz_f))
     let phys = PlayerPhysics.new(math.Vec3.new(px_f, ground_y + 1.5f32, pz_f), false)
     for _ in 0u64..40u64 {
-        phys.step(
-            world,
-            assets.registry,
-            math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
-            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
-            PlayerControlInput {
-                forward: false, backward: false, left: false, right: false,
-                jump_up: false, sneak_down: false, sprint: false, toggle_fly: false,
-                dt_sec: 0.025f32,
-            },
-        )
+        let tread = aabb_in_water(world, phys.feet_pos.x, phys.feet_pos.y, phys.feet_pos.z)
+        phys.step(world, assets.registry, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+            forward: false, backward: false, left: false, right: false,
+            jump_up: tread, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.025f32,
+        })
     }
 
     let selected_slot: u32 = selected_slot_in % HOTBAR_SLOTS
