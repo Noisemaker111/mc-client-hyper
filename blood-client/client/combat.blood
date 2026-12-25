@@ -6,7 +6,13 @@ pub const S2C_ANIMATE: i32 = 0x03
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
 pub const C2S_PLAYER_ABILITIES: i32 = 0x23
+pub const C2S_PLAYER_COMMAND: i32 = 0x25
 pub const C2S_PLAYER_INPUT: i32 = 0x26
+pub const C2S_USE_ITEM: i32 = 0x39
+pub const PLAYER_CMD_PRESS_SHIFT: i32 = 0
+pub const PLAYER_CMD_RELEASE_SHIFT: i32 = 1
+pub const PLAYER_CMD_START_SPRINTING: i32 = 3
+pub const PLAYER_CMD_STOP_SPRINTING: i32 = 4
 pub const S2C_COOLDOWN: i32 = 0x17
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
 pub const S2C_ENTITY_EVENT: i32 = 0x1f
@@ -31,6 +37,7 @@ pub const S2C_SET_TITLE_TEXT: i32 = 0x65
 pub const S2C_SET_TITLES_ANIMATION: i32 = 0x66
 pub const S2C_SOUND_ENTITY: i32 = 0x67
 pub const S2C_SOUND: i32 = 0x68
+pub const S2C_TAKE_ITEM_ENTITY: i32 = 0x6f
 pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
 pub const MOB_EFFECT_SPEED: i32 = 0
 pub const MOB_EFFECT_SLOWNESS: i32 = 1
@@ -88,6 +95,8 @@ pub struct CombatSyncState {
     pub last_cooldown_sec: f32
     pub has_forced_hotbar: bool
     pub forced_hotbar_slot: u32
+    pub pickup_events: u64
+    pub last_pickup_amount: i32
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -130,6 +139,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         fly_speed: 0.05f32, walk_speed: 0.1f32,
         cooldown_events: 0u64, last_cooldown_item: 0, last_cooldown_sec: 0.0f32,
         has_forced_hotbar: false, forced_hotbar_slot: 0u32,
+        pickup_events: 0u64, last_pickup_amount: 0,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
@@ -152,6 +162,42 @@ pub fn McClientConn.send_player_abilities(mut conn: McClientConn, flying: bool) 
     if conn.phase != ClientPhase.Play { return false }
     let p = build_player_abilities_payload(flying)
     queue_packet(mut conn.tx, C2S_PLAYER_ABILITIES, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Builds Play C2S `PlayerCommand` (`0x25`, protocol 767) payload for sprint/sneak transitions.
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerCommandPacket
+pub fn build_player_command_payload(entity_id: i32, action_id: i32, data: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut b, entity_id); mc_write_varint(mut b, action_id); mc_write_varint(mut b, data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PlayerCommand (0x25)` for Start/Stop Sprinting and Press/Release Shift.
+/// @derived net/minecraft/client/player/LocalPlayer.sendIsSprintingIfNeeded
+pub fn McClientConn.send_player_command(mut conn: McClientConn, action_id: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_player_command_payload(conn.entity_id, action_id, 0)
+    queue_packet(mut conn.tx, C2S_PLAYER_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Builds Play C2S `UseItem` (`0x39`, protocol 767) payload (hand, sequence, yaw, pitch) for right-clicking air.
+/// @derived net/minecraft/network/protocol/game/ServerboundUseItemPacket
+pub fn build_use_item_payload(hand: i32, seq: i32, yaw_deg: f32, pitch_deg: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_varint(mut b, hand); mc_write_varint(mut b, seq)
+    mc_write_f32_be(mut b, yaw_deg); mc_write_f32_be(mut b, pitch_deg)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `UseItem (0x39)` for food, ender pearls, bows, shields, and right-click air items.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.useItem
+pub fn McClientConn.send_use_item(mut conn: McClientConn, hand: i32, yaw_deg: f32, pitch_deg: f32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    conn.action_sequence += 1
+    let p = build_use_item_payload(hand, conn.action_sequence, yaw_deg, pitch_deg)
+    queue_packet(mut conn.tx, C2S_USE_ITEM, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
@@ -715,6 +761,19 @@ pub fn apply_combat_play_packet(
         }
         return true
     }
+    if pid == S2C_TAKE_ITEM_ENTITY {
+        if (try mc_read_varint(raw, 0u64)) is .Ok((item_eid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((_collector_eid, p2)) {
+                if (try mc_read_varint(raw, p2)) is .Ok((amount, _p3)) {
+                    combat.pickup_events += 1u64
+                    combat.last_pickup_amount = amount
+                    if world.entities.remove(item_eid).is_some() { world.entities_dirty = true }
+                    let _ = world.entity_lerps.remove(item_eid)
+                }
+            }
+        }
+        return true
+    }
     if pid == S2C_SET_ACTION_BAR_TEXT || pid == S2C_SET_TITLE_TEXT || pid == S2C_SET_SUBTITLE_TEXT {
         combat.title_events += 1u64
         if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) && !txt.is_empty() {
@@ -1118,4 +1177,19 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     hi_b.push_byte(5u8)
     assert apply_combat_play_packet(S2C_SET_HELD_ITEM, hi_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.has_forced_hotbar && cs.forced_hotbar_slot == 5u32
+
+    // Wave 15: UseItem (0x39), PlayerCommand (0x25) sprint/sneak, and TakeItemEntity (0x6F) pickup
+    let ui_p = build_use_item_payload(0, 7, 90.0f32, -15.0f32)
+    assert ui_p.len() == 10u64 && ui_p[0u64] == 0u8 && ui_p[1u64] == 7u8
+    let pc_p = build_player_command_payload(1, PLAYER_CMD_START_SPRINTING, 0)
+    assert pc_p.len() == 3u64 && pc_p[0u64] == 1u8 && pc_p[1u64] == 3u8
+    w.upsert_entity(RemoteEntity {
+        entity_id: 99, entity_type: ENTITY_TYPE_ITEM, x: 1.0, y: 64.0, z: 1.0,
+        yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
+        item_state: STATE_GRASS_BLOCK, villager_prof: 0u8,
+    })
+    let tk_b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut tk_b, 99); mc_write_varint(mut tk_b, 1); mc_write_varint(mut tk_b, 3)
+    assert apply_combat_play_packet(S2C_TAKE_ITEM_ENTITY, tk_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.pickup_events == 1u64 && cs.last_pickup_amount == 3 && w.entities.lookup(99).is_none()
 }

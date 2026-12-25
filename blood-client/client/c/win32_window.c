@@ -18,25 +18,17 @@ typedef struct {
 } WinState;
 static WinState g_win;
 
-static void push_chat_byte(uint8_t b) {
-    if (g_win.chat_len < sizeof(g_win.chat_queue)) g_win.chat_queue[g_win.chat_len++] = b;
-}
+static void push_chat_byte(uint8_t b) { if (g_win.chat_len < sizeof(g_win.chat_queue)) g_win.chat_queue[g_win.chat_len++] = b; }
 
 static void set_capture_mode(int enable) {
     if (!g_win.hwnd || g_win.captured == enable) return;
     g_win.captured = enable;
     if (enable) {
-        RECT r; GetClientRect(g_win.hwnd, &r);
-        POINT tl = { r.left, r.top }, br = { r.right, r.bottom };
-        ClientToScreen(g_win.hwnd, &tl); ClientToScreen(g_win.hwnd, &br);
-        RECT clip = { tl.x, tl.y, br.x, br.y }; ClipCursor(&clip);
+        RECT r; GetClientRect(g_win.hwnd, &r); POINT tl = { r.left, r.top }, br = { r.right, r.bottom };
+        ClientToScreen(g_win.hwnd, &tl); ClientToScreen(g_win.hwnd, &br); RECT clip = { tl.x, tl.y, br.x, br.y }; ClipCursor(&clip);
         if (!g_win.cursor_hidden) { ShowCursor(FALSE); g_win.cursor_hidden = 1; }
-        SetCursorPos((tl.x + br.x) / 2, (tl.y + br.y) / 2);
-        g_win.last_x = (r.right - r.left) / 2; g_win.last_y = (r.bottom - r.top) / 2;
-    } else {
-        ClipCursor(NULL);
-        if (g_win.cursor_hidden) { ShowCursor(TRUE); g_win.cursor_hidden = 0; }
-    }
+        SetCursorPos((tl.x + br.x) / 2, (tl.y + br.y) / 2); g_win.last_x = (r.right - r.left) / 2; g_win.last_y = (r.bottom - r.top) / 2;
+    } else { ClipCursor(NULL); if (g_win.cursor_hidden) { ShowCursor(TRUE); g_win.cursor_hidden = 0; } }
 }
 
 static uint32_t vk_to_bit(WPARAM vk) {
@@ -83,15 +75,11 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONUP: g_win.buttons_held &= ~1u; g_win.ldrag = 0; return 0;
         case WM_RBUTTONDOWN: g_win.buttons_held |= 2u; g_win.rmb_clicked = 1; return 0;
         case WM_RBUTTONUP: g_win.buttons_held &= ~2u; return 0;
-        case WM_MOUSEWHEEL: {
-            int16_t zd = (int16_t)((wp >> 16) & 0xFFFFu);
-            g_win.scroll_delta += (zd > 0) ? 1 : (zd < 0 ? -1 : 0); return 0;
-        }
+        case WM_MOUSEWHEEL: { int16_t zd = (int16_t)((wp >> 16) & 0xFFFFu); g_win.scroll_delta += (zd > 0) ? 1 : (zd < 0 ? -1 : 0); return 0; }
         case WM_MOUSEMOVE: {
             int32_t mx = (int16_t)(lp & 0xFFFFu), my = (int16_t)((lp >> 16) & 0xFFFFu);
             if (g_win.captured) {
-                RECT r; GetClientRect(hwnd, &r);
-                int32_t cx = (r.right - r.left) / 2, cy = (r.bottom - r.top) / 2, dx = mx - cx, dy = my - cy;
+                RECT r; GetClientRect(hwnd, &r); int32_t cx = (r.right - r.left) / 2, cy = (r.bottom - r.top) / 2, dx = mx - cx, dy = my - cy;
                 if (dx || dy) { g_win.mouse_dx += dx; g_win.mouse_dy += dy; POINT pt = { cx, cy }; ClientToScreen(hwnd, &pt); SetCursorPos(pt.x, pt.y); }
             } else if (g_win.ldrag) { g_win.mouse_dx += mx - g_win.last_x; g_win.mouse_dy += my - g_win.last_y; g_win.last_x = mx; g_win.last_y = my; }
             return 0;

@@ -1336,9 +1336,13 @@ priv fn run_interactive_window_client(
                     connected = conn.send_player_input(sw, fw, st.up, st.down)
                 }
             } else if world.loaded_chunks.len() > 0u64 {
-                let was_fly = phys.flying
+                let was_fly = phys.flying; let was_snk = phys.sneaking; let was_spr = phys.sprinting
                 phys.step(world, assets.registry, cam.flat_forward(), cam.right(), PlayerControlInput { forward: st.forward, backward: st.backward, left: st.left, right: st.right, jump_up: st.up, sneak_down: st.down, sprint: st.sprint, toggle_fly: st.toggle_fly, dt_sec: dt })
-                if phys.flying != was_fly && connected && conn.phase == ClientPhase.Play { connected = conn.send_player_abilities(phys.flying) }
+                if connected && conn.phase == ClientPhase.Play {
+                    if phys.flying != was_fly { connected = conn.send_player_abilities(phys.flying) }
+                    if phys.sneaking != was_snk { connected = conn.send_player_command(if phys.sneaking { PLAYER_CMD_PRESS_SHIFT } else { PLAYER_CMD_RELEASE_SHIFT }) }
+                    if phys.sprinting != was_spr { connected = conn.send_player_command(if phys.sprinting { PLAYER_CMD_START_SPRINTING } else { PLAYER_CMD_STOP_SPRINTING }) }
+                }
                 phys.feet_pos = conn.combat.clamp_to_world_border(phys.feet_pos); cam.position = phys.eye_pos()
             }
         }
@@ -1382,30 +1386,24 @@ priv fn run_interactive_window_client(
                 }
             }
 
-            if hit_opt is .Some(hit) {
-                if st.rmb_clicked {
+            if st.rmb_clicked {
+                if hit_opt is .Some(hit) {
                     if is_interactive_container_block(hit.state_id) {
                         mining.trigger_swing()
-                        if connected && conn.phase == ClientPhase.Play {
-                            connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z)
-                        }
+                        if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
                     } else {
-                        let tx = hit.bx + hit.nx
-                        let ty = hit.by + hit.ny
-                        let tz = hit.bz + hit.nz
+                        let tx = hit.bx + hit.nx; let ty = hit.by + hit.ny; let tz = hit.bz + hit.nz
                         if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
                             mining.trigger_swing()
                             let held_it = conn.container.hotbar_item(selected_slot)
-                            if !held_it.is_empty() {
-                                let (_tt, blk_st) = vanilla_item_visual(held_it.item_id)
-                                if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st) }
-                            }
+                            if !held_it.is_empty() { let (_tt, blk_st) = vanilla_item_visual(held_it.item_id); if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st) } }
                             blocks_placed += 1u64
-                            if connected && conn.phase == ClientPhase.Play {
-                                connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z)
-                            }
+                            if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
                         }
                     }
+                } else if ent_hit.is_none() {
+                    mining.trigger_swing()
+                    if connected && conn.phase == ClientPhase.Play { connected = conn.send_use_item(0, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()) }
                 }
             }
         }
