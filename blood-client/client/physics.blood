@@ -880,6 +880,28 @@ pub fn compute_vanilla_fall_damage(fall_distance: f32) -> f32 {
     if d > i.to_f32() { (i + 1).to_f32() } else { i.to_f32() }
 }
 
+/// Advances one Vanilla 1.21.1 Elytra glide step (`LivingEntity.travel` fall-flying aerodynamics):
+/// diving pitches downward to accelerate horizontal speed; pulling up converts airspeed into lift.
+/// @derived net/minecraft/world/entity/LivingEntity.travel
+pub fn step_elytra_glide_vel(vel: math.Vec3, look_dir: math.Vec3, dt_sec: f32) -> math.Vec3 {
+    let dt = if dt_sec > 0.05f32 { 0.05f32 } else if dt_sec < 0.0f32 { 0.0f32 } else { dt_sec }
+    let l = look_dir.normalize_or_zero()
+    let horiz_look = std.f32.sqrt(l.x * l.x + l.z * l.z)
+    let horiz_vel = std.f32.sqrt(vel.x * vel.x + vel.z * vel.z)
+    let pitch_cos_sq = horiz_look * horiz_look
+    let vy = vel.y + (-PLAYER_GRAVITY * (1.0f32 - pitch_cos_sq * 0.75f32)) * dt
+    let vx = vel.x; let vz = vel.z
+    if vy < 0.0f32 && horiz_look > 0.01f32 {
+        let lift = -vy * 0.1f32 * pitch_cos_sq
+        vy += lift; vx += (l.x / horiz_look) * lift; vz += (l.z / horiz_look) * lift
+    }
+    if l.y > 0.0f32 && horiz_look > 0.01f32 && horiz_vel > 0.5f32 {
+        let climb = horiz_vel * l.y * 0.8f32 * dt
+        vy += climb; vx -= (l.x / horiz_look) * climb * 0.5f32; vz -= (l.z / horiz_look) * climb * 0.5f32
+    }
+    math.Vec3.new(vx * 0.99f32, vy * 0.98f32, vz * 0.99f32)
+}
+
 /// Minimal solid-stone/grass + fluid-water `BakedRegistry` for self-contained physics/combat tests.
 /// @derived net/minecraft/world/level/block/Blocks
 pub fn make_minimal_physics_registry() -> BakedRegistry {
@@ -986,4 +1008,11 @@ test "vanilla 1.21.1 water swimming buoyancy, sinking cap, and shore exit" {
     assert apply_screen_sync_packet(S2C_PLAYER_LOOK_AT, la_b.view_of(), mut cs23, mut log23)
     let bc_avg = sample_blended_biome_colors(w, reg, 0, 64, 0)
     assert bc_avg.water_b > 0u8
+
+    // Wave 26: ClientInformation (0x0A), CommandSuggestion (0x0B), PaddleBoat (0x1F), SetEntityLink (0x59), Elytra glide
+    assert build_client_information_payload("en_us", 12u8, 0x7fu8, true).len() == 13u64
+    assert build_command_suggestion_payload(1, "/tp").len() == 5u64
+    assert build_paddle_boat_payload(true, false).len() == 2u64
+    let gvel = step_elytra_glide_vel(math.Vec3.new(0.0f32, -5.0f32, -10.0f32), math.Vec3.new(0.0f32, -0.3f32, -0.95f32), 0.05f32)
+    assert gvel.z < -9.5f32 && gvel.y > -6.0f32
 }

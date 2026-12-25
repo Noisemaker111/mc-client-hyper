@@ -163,15 +163,12 @@ int32_t wgpu_host_shutdown(void) {
     release_render_targets();
     if (g_host.main_bind_group) g_api.wgpuBindGroupRelease(g_host.main_bind_group); if (g_host.bind_group) g_api.wgpuBindGroupRelease(g_host.bind_group);
     if (g_host.shadow_sampler) g_api.wgpuSamplerRelease(g_host.shadow_sampler); if (g_host.sampler) g_api.wgpuSamplerRelease(g_host.sampler);
-    if (g_host.shadow_view) g_api.wgpuTextureViewRelease(g_host.shadow_view); if (g_host.shadow_tex) g_api.wgpuTextureRelease(g_host.shadow_tex);
-    if (g_host.atlas_view) g_api.wgpuTextureViewRelease(g_host.atlas_view); if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
+    if (g_host.shadow_view) g_api.wgpuTextureViewRelease(g_host.shadow_view); if (g_host.shadow_tex) g_api.wgpuTextureRelease(g_host.shadow_tex); if (g_host.atlas_view) g_api.wgpuTextureViewRelease(g_host.atlas_view); if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
     WGPURenderPipeline pipes[] = { g_host.hud_pipeline, g_host.particle_pipeline, g_host.weather_pipeline, g_host.translucent_pipeline, g_host.cutout_pipeline, g_host.pipeline, g_host.sky_pipeline, g_host.shadow_cutout_pipeline, g_host.shadow_opaque_pipeline };
     for (size_t i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) if (pipes[i]) g_api.wgpuRenderPipelineRelease(pipes[i]);
-    if (g_host.main_pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.main_pipe_layout); if (g_host.pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.pipe_layout);
-    if (g_host.main_bgl) g_api.wgpuBindGroupLayoutRelease(g_host.main_bgl); if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
+    if (g_host.main_pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.main_pipe_layout); if (g_host.pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.pipe_layout); if (g_host.main_bgl) g_api.wgpuBindGroupLayoutRelease(g_host.main_bgl); if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
     for (uint32_t i = 0; i < NUM_SHADERS; i++) if (g_host.shaders[i]) g_api.wgpuShaderModuleRelease(g_host.shaders[i]);
-    if (g_host.queue) g_api.wgpuQueueRelease(g_host.queue); if (g_host.device) g_api.wgpuDeviceRelease(g_host.device);
-    if (g_host.adapter) g_api.wgpuAdapterRelease(g_host.adapter); if (g_host.instance) g_api.wgpuInstanceRelease(g_host.instance);
+    if (g_host.queue) g_api.wgpuQueueRelease(g_host.queue); if (g_host.device) g_api.wgpuDeviceRelease(g_host.device); if (g_host.adapter) g_api.wgpuAdapterRelease(g_host.adapter); if (g_host.instance) g_api.wgpuInstanceRelease(g_host.instance);
     memset(&g_host, 0, sizeof(g_host)); return 0;
 }
 static void init_layouts_and_resources(void) {

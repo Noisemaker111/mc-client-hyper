@@ -4,6 +4,9 @@
 /// (`S2C_OPEN_SIGN_EDITOR 0x34` / `C2S_SIGN_UPDATE 0x35`), and Mount inventories (`S2C_HORSE_SCREEN_OPEN 0x23`).
 namespace voxel_client
 
+pub const C2S_CLIENT_INFORMATION_PLAY: i32 = 0x0a
+pub const C2S_COMMAND_SUGGESTION: i32 = 0x0b
+pub const C2S_PADDLE_BOAT: i32 = 0x1f
 pub const C2S_PICK_ITEM: i32 = 0x20
 pub const C2S_PLACE_RECIPE: i32 = 0x22
 pub const C2S_RENAME_ITEM: i32 = 0x2a
@@ -18,6 +21,7 @@ pub const S2C_OPEN_BOOK: i32 = 0x32
 pub const S2C_OPEN_SIGN_EDITOR: i32 = 0x34
 pub const S2C_PLAYER_LOOK_AT: i32 = 0x3f
 pub const S2C_SET_CAMERA: i32 = 0x52
+pub const S2C_SET_ENTITY_LINK: i32 = 0x59
 
 /// Builds Play C2S `PlaceRecipe (0x22)` payload for crafting table / furnace recipe-book clicks.
 /// @derived net/minecraft/network/protocol/game/ServerboundPlaceRecipePacket
@@ -157,6 +161,64 @@ pub fn McClientConn.send_release_use_item(mut conn: McClientConn) -> bool needs 
     conn.send_inventory_action(5)
 }
 
+/// Builds Play C2S `ClientInformation (0x0A)` payload (locale, view_distance, chat_mode, colors, skin_mask, main_hand).
+/// @derived net/minecraft/network/protocol/common/ServerboundClientInformationPacket
+pub fn build_client_information_payload(locale: str, view_distance: u8, skin_mask: u8, right_main_hand: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(locale.len() + 12u64)
+    mc_write_string(mut b, locale)
+    b.push_byte(view_distance)
+    mc_write_varint(mut b, 0) // FULL chat visibility
+    b.push_byte(1u8) // chat colors enabled
+    b.push_byte(skin_mask) // 0x7F = all skin layers
+    mc_write_varint(mut b, if right_main_hand { 1 } else { 0 })
+    b.push_byte(0u8) // disable text filtering
+    b.push_byte(1u8) // allow server listings
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `ClientInformation (0x0A)` to update live view distance and skin visibility on the server.
+/// @derived net/minecraft/client/Options.broadcastOptions
+pub fn McClientConn.send_client_information(mut conn: McClientConn, view_distance: u8) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_client_information_payload("en_us", view_distance, 0x7fu8, true)
+    queue_packet(mut conn.tx, C2S_CLIENT_INFORMATION_PLAY, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Builds Play C2S `CommandSuggestion (0x0B)` payload (`transaction_id`, `partial_command`) for Tab-completion.
+/// @derived net/minecraft/network/protocol/game/ServerboundCommandSuggestionPacket
+pub fn build_command_suggestion_payload(tx_id: i32, text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    mc_write_varint(mut b, tx_id); mc_write_string(mut b, text)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `CommandSuggestion (0x0B)` to request server Tab-completion candidates.
+/// @derived net/minecraft/client/gui/components/CommandSuggestions.updateCommandInfo
+pub fn McClientConn.send_command_suggestion(mut conn: McClientConn, tx_id: i32, text: str) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_command_suggestion_payload(tx_id, text)
+    queue_packet(mut conn.tx, C2S_COMMAND_SUGGESTION, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Builds Play C2S `PaddleBoat (0x1F)` payload (`left_paddle`, `right_paddle`).
+/// @derived net/minecraft/network/protocol/game/ServerboundPaddleBoatPacket
+pub fn build_paddle_boat_payload(left: bool, right: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(if left { 1u8 } else { 0u8 }); b.push_byte(if right { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PaddleBoat (0x1F)` for boat oar animation & steering sync.
+/// @derived net/minecraft/client/player/LocalPlayer.rideTick
+pub fn McClientConn.send_paddle_boat(mut conn: McClientConn, left: bool, right: bool) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_paddle_boat_payload(left, right)
+    queue_packet(mut conn.tx, C2S_PADDLE_BOAT, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
 /// Decodes Protocol 767 `S2C_PLAYER_LOOK_AT (0x3F)` returning target world coordinates `(tx, ty, tz)`.
 /// @derived net/minecraft/network/protocol/game/ClientboundPlayerLookAtPacket
 pub fn decode_player_look_at_packet(raw: [u8]) -> (f64, f64, f64) fails { NetError } {
@@ -224,6 +286,10 @@ pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState
     }
     if pid == S2C_COMMAND_SUGGESTIONS {
         if (try mc_read_varint(raw, 0u64)) is .Ok((_tid, _p1)) { combat.block_events += 1u64 }
+        return true
+    }
+    if pid == S2C_SET_ENTITY_LINK {
+        if raw.len() >= 8u64 { combat.block_events += 1u64 }
         return true
     }
     false
