@@ -25,7 +25,8 @@ Measured 2026-12-25, real Mojang `client.jar` and libraries, Linux with a virtua
 | First menu ("Welcome to Minecraft!") | **Works**, about 12 minutes on a loaded host | **Works**, about 6 minutes on a loaded host |
 | Title screen | **Works** with real assets: same pixels as real Java outside the random splash and a wrong "(Modded)" label | **Works**, looks the same as real Java apart from the same label |
 | Singleplayer | Create New World starts the server; world generation did not finish in the 6 minutes it was given | Create New World starts the server; world generation did not finish in 30 minutes |
-| Multiplayer, sound, gameplay | Not tried | Not tried |
+| Multiplayer | Connects; times out before the world loads | Not tried |
+| Sound, gameplay | Not tried | Not tried |
 
 ## The goal
 
@@ -56,7 +57,7 @@ No Minecraft logic, UI, items or world generation is rewritten by hand. If the g
 - OSHI/JNA system probes fail and sound cannot open on the test host.
 - The results above were measured on VMs slightly older than the one now locked.
 
-**Not built or not tried yet:** keyboard input, entering a world, multiplayer, sound, gameplay, mods running in-game, and any speed comparison against Java.
+**Not built or not tried yet:** keyboard input, entering a world, sound, gameplay, mods running in-game, and any speed comparison against Java.
 
 Full detail is in [`blood-client-runtime/README.md`](blood-client-runtime/README.md).
 
