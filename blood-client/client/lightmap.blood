@@ -9,7 +9,58 @@ pub struct VanillaBiomeRegistry {
     pub wire_to_kind: Vec<u8>
     pub wire_sky_hex: Vec<u32>
     pub wire_fog_hex: Vec<u32>
+    pub wire_water_hex: Vec<u32>
+    pub wire_temp: Vec<f32>
     pub wire_identity: Vec<u8>
+}
+
+/// Parses a signed float JSON field `"<key>": <float>` from a Mojang biome JSON byte slice.
+/// @derived net/minecraft/world/level/biome/Biome
+priv fn parse_biome_json_f32(buf: [u8], key: str, fallback: f32) -> f32 {
+    let needle = "\"${key}\""
+    let nlen = needle.len()
+    let tlen = buf.len()
+    if tlen <= nlen { return fallback }
+    let i: u64 = 0u64
+    while i + nlen < tlen {
+        let matched = true
+        for k in 0u64..nlen {
+            if buf[i + k] != needle.byte(k) { matched = false; break }
+        }
+        if matched {
+            let p = i + nlen
+            while p < tlen && (buf[p] == 32u8 || buf[p] == 58u8 || buf[p] == 9u8 || buf[p] == 10u8 || buf[p] == 13u8) {
+                p += 1u64
+            }
+            let neg = false
+            if p < tlen && buf[p] == 45u8 { neg = true; p += 1u64 }
+            let int_part: f32 = 0.0f32
+            let frac_part: f32 = 0.0f32
+            let frac_scale: f32 = 0.1f32
+            let in_frac = false
+            let digits: u64 = 0u64
+            while p < tlen {
+                let b = buf[p]
+                if b >= 48u8 && b <= 57u8 {
+                    let d = (b - 48u8).to_f32()
+                    if in_frac { frac_part += d * frac_scale; frac_scale *= 0.1f32 } else { int_part = int_part * 10.0f32 + d }
+                    digits += 1u64
+                    p += 1u64
+                } else if b == 46u8 && !in_frac {
+                    in_frac = true
+                    p += 1u64
+                } else {
+                    break
+                }
+            }
+            if digits > 0u64 {
+                let v = int_part + frac_part
+                return if neg { -v } else { v }
+            }
+        }
+        i += 1u64
+    }
+    fallback
 }
 
 /// Parses an integer JSON field `"<key>": <int>` from a Mojang biome JSON byte slice.
@@ -55,7 +106,7 @@ priv fn parse_biome_json_u32(buf: [u8], key: str, fallback: u32) -> u32 {
 pub fn load_vanilla_biome_registry_from_jar(jar_path: str) -> VanillaBiomeRegistry
     needs { std.sys.Fs }
 {
-    let empty = VanillaBiomeRegistry { wire_to_kind: [], wire_sky_hex: [], wire_fog_hex: [], wire_identity: [] }
+    let empty = VanillaBiomeRegistry { wire_to_kind: [], wire_sky_hex: [], wire_fog_hex: [], wire_water_hex: [], wire_temp: [], wire_identity: [] }
     if jar_path.is_empty() { return empty }
     let jar_bytes = try { std.sys.Fs.read(jar_path)? } catch { _ => return empty }
     let opts = jar_zip_options()
@@ -78,6 +129,8 @@ pub fn load_vanilla_biome_registry_from_jar(jar_path: str) -> VanillaBiomeRegist
     let w2k: Vec<u8> = Vec.with_capacity(64u64)
     let wsky: Vec<u32> = Vec.with_capacity(64u64)
     let wfog: Vec<u32> = Vec.with_capacity(64u64)
+    let wwater: Vec<u32> = Vec.with_capacity(64u64)
+    let wtemp: Vec<f32> = Vec.with_capacity(64u64)
     let wid: Vec<u8> = Vec.with_capacity(64u64)
     for idx in 0u64..64u64 {
         let nm = names[idx]
@@ -85,17 +138,44 @@ pub fn load_vanilla_biome_registry_from_jar(jar_path: str) -> VanillaBiomeRegist
         wid.push(idx.to_u8())
         let sky_h: u32 = 0x78A7FFu32
         let fog_h: u32 = 0xC0D8FFu32
+        let water_h: u32 = 4159204u32
+        let temp_v: f32 = 0.8f32
         let path = "data/minecraft/worldgen/biome/${nm}.json"
         buf.clear()
         if (try archive.bytes_into(path, opts, mut scratch, mut buf)) is .Ok(_n) {
             let bv = buf.view_of()
             sky_h = parse_biome_json_u32(bv, "sky_color", sky_h)
             fog_h = parse_biome_json_u32(bv, "fog_color", fog_h)
+            water_h = parse_biome_json_u32(bv, "water_color", water_h)
+            temp_v = parse_biome_json_f32(bv, "temperature", temp_v)
         }
         wsky.push(sky_h)
         wfog.push(fog_h)
+        wwater.push(water_h)
+        wtemp.push(temp_v)
     }
-    VanillaBiomeRegistry { wire_to_kind: w2k, wire_sky_hex: wsky, wire_fog_hex: wfog, wire_identity: wid }
+    VanillaBiomeRegistry { wire_to_kind: w2k, wire_sky_hex: wsky, wire_fog_hex: wfog, wire_water_hex: wwater, wire_temp: wtemp, wire_identity: wid }
+}
+
+/// Returns the Vanilla 1.21.1 alphabetical `minecraft:worldgen/biome` protocol ID for a biome name.
+/// @derived net/minecraft/world/level/biome/Biomes
+pub fn vanilla_biome_wire_id_by_name(name: str) -> u8 {
+    if name == "badlands" { return 0u8 }
+    if name == "desert" { return 14u8 }
+    if name == "forest" { return 21u8 }
+    if name == "ocean" { return 35u8 }
+    if name == "plains" { return 39u8 }
+    if name == "snowy_taiga" { return 47u8 }
+    if name == "swamp" { return 53u8 }
+    39u8
+}
+
+/// Maps `WEATHER_PRECIP_*` code to Mojang `Biome.Precipitation` enum string.
+/// @derived net/minecraft/world/level/biome/Biome$Precipitation
+pub fn precipitation_kind_name(pk: u8) -> str {
+    if pk == WEATHER_PRECIP_NONE { return "NONE" }
+    if pk == WEATHER_PRECIP_SNOW { return "SNOW" }
+    "RAIN"
 }
 
 /// Returns `(sky_hex, fog_hex)` for a protocol biome ID from `VanillaBiomeRegistry`.
@@ -448,6 +528,31 @@ pub fn apply_vanilla_atmosphere_to_gpu(
 ) -> DimensionAtmosphere {
     let (sr, sg, sb) = compute_vanilla_sky_rgb(dim, biome_kind, time_of_day, rain_level, thunder_level)
     let (fr, fg, fb) = compute_vanilla_fog_rgb(dim, biome_kind, time_of_day, rain_level, thunder_level, render_dist_chunks)
+    let out = atmo
+    out.sky_zenith_r = sr
+    out.sky_zenith_g = sg
+    out.sky_zenith_b = sb
+    out.fog_r = fr
+    out.fog_g = fg
+    out.fog_b = fb
+    out
+}
+
+/// Applies exact Mojang 1.21.1 `ClientLevel.getSkyColor` & `FogRenderer.setupColor` RGB channels
+/// from decoded biome `(sky_hex, fog_hex)` onto a live GPU `DimensionAtmosphere` uniform block.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor & net/minecraft/client/multiplayer/ClientLevel.getSkyColor
+pub fn apply_vanilla_atmosphere_to_gpu_hex(
+    atmo: DimensionAtmosphere,
+    dim: u8,
+    sky_hex: u32,
+    fog_hex: u32,
+    time_of_day: i64,
+    rain_level: f32,
+    thunder_level: f32,
+    render_dist_chunks: u32,
+) -> DimensionAtmosphere {
+    let (sr, sg, sb) = compute_vanilla_sky_rgb_hex(dim, sky_hex, time_of_day, rain_level, thunder_level)
+    let (fr, fg, fb) = compute_vanilla_fog_rgb_hex(dim, sky_hex, fog_hex, time_of_day, rain_level, thunder_level, render_dist_chunks)
     let out = atmo
     out.sky_zenith_r = sr
     out.sky_zenith_g = sg

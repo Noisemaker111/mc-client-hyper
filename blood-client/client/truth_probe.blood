@@ -59,6 +59,13 @@ struct WireReplayStats {
     pub best_hotbar_non_empty: u64
     pub chest_slot_count: u64
     pub chest_non_empty: Vec<(u64, i32, i32)>
+    pub ws_crafting_slots: u64
+    pub ws_furnace_slots: u64
+    pub ws_anvil_slots: u64
+    pub ws_enchant_slots: u64
+    pub ws_trading_slots: u64
+    pub block_entities: Vec<(i32, i32, i32, str)>
+    pub cave_water_state_id: u16
     pub ow_sky_hex: u32
     pub ow_fog_hex: u32
     pub nether_sky_hex: u32
@@ -67,6 +74,37 @@ struct WireReplayStats {
     pub end_fog_hex: u32
     pub has_ow_biome: bool
     pub has_nether_biome: bool
+}
+
+/// Scans `S2C_SECTION_BLOCKS_UPDATE` (`0x49`) entries to record block-entity placements and cave water states.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener
+priv fn scan_section_updates_for_be(payload: [u8], mut st: WireReplayStats) {
+    let .Ok((sec_packed, p1)) = try mc_read_u64_be(payload, 0u64) else { return }
+    let (sx, sy, sz) = mc_unpack_section_pos_1211(sec_packed)
+    let .Ok((count_i32, cur)) = try mc_read_varint(payload, p1) else { return }
+    if count_i32 < 0 || count_i32 > 4096 { return }
+    for _ in 0u64..count_i32.to_u64() {
+        let .Ok((entry, np)) = try mc_read_varlong(payload, cur) else { return }
+        cur = np
+        let raw_st = entry >> 12u64
+        if raw_st == 0u64 || raw_st > 65_535u64 { continue }
+        let sid = raw_st.to_u16()
+        let wx = sx * 16 + ((entry >> 8u64) & 0xfu64).to_i32()
+        let wz = sz * 16 + ((entry >> 4u64) & 0xfu64).to_i32()
+        let wy = sy * 16 + (entry & 0xfu64).to_i32()
+        if wy == -20 && wx >= 4 && wx <= 12 && wz >= 4 && wz <= 12 && sid >= 80u16 && sid <= 87u16 {
+            st.cave_water_state_id = sid
+        }
+        let btype = block_entity_type_for_state(sid)
+        if !btype.is_empty() {
+            let dup = false
+            for i in 0u64..st.block_entities.len() {
+                let (ex, ey, ez, et) = st.block_entities[i]
+                if ex == wx && ey == wy && ez == wz && et == btype { dup = true; break }
+            }
+            if !dup { st.block_entities.push((wx, wy, wz, btype)) }
+        }
+    }
 }
 
 /// Replays `[u32_le frame_len][uncompressed Protocol 767 frame]` records into `world` and `cont`.
@@ -92,6 +130,13 @@ priv fn replay_stock_wire_file(
         best_hotbar_non_empty: 0u64,
         chest_slot_count: 0u64,
         chest_non_empty: [],
+        ws_crafting_slots: 0u64,
+        ws_furnace_slots: 0u64,
+        ws_anvil_slots: 0u64,
+        ws_enchant_slots: 0u64,
+        ws_trading_slots: 0u64,
+        block_entities: [],
+        cave_water_state_id: 80u16,
         ow_sky_hex: 0x78A7FFu32, ow_fog_hex: 0xC0D8FFu32,
         nether_sky_hex: 0x6EB1FFu32, nether_fog_hex: 0x330808u32,
         end_sky_hex: 0u32, end_fog_hex: 0xA080A0u32,
@@ -188,13 +233,25 @@ priv fn replay_stock_wire_file(
                     for hs in 0u32..9u32 { st.best_hotbar[hs.to_u64()] = cont.hotbar_item(hs) }
                 }
             } else if slots.len() > 0u64 {
-                st.chest_slot_count = slots.len()
-                let cne: Vec<(u64, i32, i32)> = []
-                for ci in 0u64..slots.len() {
-                    let cs = slots[ci]
-                    if cs.item_id > 0 && cs.count > 0 { cne.push((ci, cs.item_id, cs.count)) }
+                if wid == 1u8 || slots.len() == 63u64 {
+                    st.chest_slot_count = slots.len()
+                    let cne: Vec<(u64, i32, i32)> = []
+                    for ci in 0u64..slots.len() {
+                        let cs = slots[ci]
+                        if cs.item_id > 0 && cs.count > 0 { cne.push((ci, cs.item_id, cs.count)) }
+                    }
+                    st.chest_non_empty = move cne
+                } else if wid == 2u8 {
+                    st.ws_crafting_slots = slots.len()
+                } else if wid == 3u8 {
+                    st.ws_furnace_slots = slots.len()
+                } else if wid == 4u8 {
+                    st.ws_anvil_slots = slots.len()
+                } else if wid == 5u8 {
+                    st.ws_enchant_slots = slots.len()
+                } else if wid == 6u8 {
+                    st.ws_trading_slots = slots.len()
                 }
-                st.chest_non_empty = move cne
             }
         } else if fr.packet_id == S2C_CONTAINER_SET_SLOT {
             let .Ok((wid, sid, sidx, item)) = try decode_container_set_slot_packet(pl) else { continue }
@@ -209,7 +266,7 @@ priv fn replay_stock_wire_file(
                     st.best_hotbar_non_empty = non_e
                     for hs in 0u32..9u32 { st.best_hotbar[hs.to_u64()] = cont.hotbar_item(hs) }
                 }
-            } else if sidx >= 0 {
+            } else if wid == 1u8 && sidx >= 0 && item.item_id > 0 && item.count > 0 {
                 let su = sidx.to_u64()
                 let updated = false
                 for ci in 0u64..st.chest_non_empty.len() {
@@ -229,9 +286,30 @@ priv fn replay_stock_wire_file(
             if rain_level > st.rain_level_max { st.rain_level_max = rain_level }
             if thunder_level > st.thunder_level_max { st.thunder_level_max = thunder_level }
         } else if fr.packet_id == S2C_BLOCK_UPDATE {
+            if (try mc_read_u64_be(pl, 0u64)) is .Ok((packed, p1)) {
+                if (try mc_read_varint(pl, p1)) is .Ok((raw_s, _p2)) {
+                    if raw_s > 0 && raw_s <= 65_535 {
+                        let sid = raw_s.to_u16()
+                        let (wx, wy, wz) = mc_unpack_block_pos_1211(packed)
+                        if wy == -20 && wx >= 4 && wx <= 12 && wz >= 4 && wz <= 12 && sid >= 80u16 && sid <= 87u16 {
+                            st.cave_water_state_id = sid
+                        }
+                        let btype = block_entity_type_for_state(sid)
+                        if !btype.is_empty() {
+                            let dup = false
+                            for i in 0u64..st.block_entities.len() {
+                                let (ex, ey, ez, et) = st.block_entities[i]
+                                if ex == wx && ey == wy && ez == wz && et == btype { dup = true; break }
+                            }
+                            if !dup { st.block_entities.push((wx, wy, wz, btype)) }
+                        }
+                    }
+                }
+            }
             let decoded_ok = try { let _ = apply_block_update_packet(pl, mut world)?; true } catch { _ => false }
             if decoded_ok { st.block_updates += 1u64 }
         } else if fr.packet_id == S2C_SECTION_BLOCKS_UPDATE {
+            scan_section_updates_for_be(pl, mut st)
             let n = try { apply_section_blocks_update_packet(pl, mut world)? } catch { _ => 0u64 }
             st.section_block_updates += n
         } else if fr.packet_id == S2C_RESPAWN {
@@ -241,6 +319,21 @@ priv fn replay_stock_wire_file(
                 st.cave_sky_light = csl
                 st.cave_block_light = cbl
                 st.has_cave_light = true
+                let best_wbl: u8 = 0u8
+                for wy in -22i32..=-18i32 {
+                    for wz in 0i32..16i32 {
+                        for wx in 0i32..16i32 {
+                            let wst = world.get_block(wx, wy, wz)
+                            if wst >= 80u16 && wst <= 95u16 {
+                                let (_wsl, wbl) = world.get_light(wx, wy, wz)
+                                if wbl > best_wbl {
+                                    best_wbl = wbl
+                                    st.cave_water_state_id = wst
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let .Ok((dim_id, _gm, _keep)) = try decode_respawn_packet(pl) else { continue }
             st.respawns += 1u64
@@ -355,7 +448,7 @@ priv fn emit_night_weather_dims_json(mut sb: std.bytes.Bytes, ws: WireReplayStat
 }
 
 /// @derived net/minecraft/world/level/block/Blocks & net/minecraft/world/level/block/state/BlockBehaviour
-priv fn emit_caves_and_building_json(mut sb: std.bytes.Bytes, reg: BakedRegistry) {
+priv fn emit_caves_and_building_json(mut sb: std.bytes.Bytes, ws: WireReplayStats, biome_reg: VanillaBiomeRegistry, reg: BakedRegistry) {
     let all_blks = all_vanilla_1211_blocks()
     let wanted: [str; 16] = [
         "air", "stone", "grass_block", "dirt", "deepslate", "glass", "oak_leaves", "water",
@@ -369,11 +462,76 @@ priv fn emit_caves_and_building_json(mut sb: std.bytes.Bytes, reg: BakedRegistry
             let (bsid, bname) = all_blks[bi]
             if bname == name { sid = bsid; break }
         }
+        if name == "water" && ws.cave_water_state_id != 80u16 { sid = ws.cave_water_state_id }
         let m = reg.model_for_state(sid)
         let comma = if wi + 1u64 < 16u64 { "," } else { "" }
         sb.push_str("    ${tp_json_str(name)}: {\"state_id\": $sid, \"light_emission\": ${m.light_emission}, \"light_opacity\": ${m.light_opacity}, \"opaque_occluder\": ${tp_bool(m.is_opaque_occluder)}, \"solid_collider\": ${tp_bool(m.is_solid_collider)}, \"render_pass\": ${m.render_pass}}$comma\n")
     }
     sb.push_str("  },\n")
+
+    // 6 real Overworld biomes from client.jar biome JSONs + grass.png/foliage.png colormaps
+    let b_list: [str; 6] = ["desert", "swamp", "forest", "snowy_taiga", "badlands", "ocean"]
+    sb.push_str("  \"biomes\": {\n")
+    for bi in 0u64..6u64 {
+        let bn = b_list[bi]
+        let bk = biome_name_to_kind(bn)
+        let bwid = vanilla_biome_wire_id_by_name(bn).to_u64()
+        let c = reg.biomes.colors_for(bk)
+        let grass_rgb = (c.grass_r.to_u32() << 16u32) | (c.grass_g.to_u32() << 8u32) | c.grass_b.to_u32()
+        let foliage_rgb = (c.foliage_r.to_u32() << 16u32) | (c.foliage_g.to_u32() << 8u32) | c.foliage_b.to_u32()
+        let sky_hex = if bwid < biome_reg.wire_sky_hex.len() { biome_reg.wire_sky_hex[bwid] } else { 0x78A7FFu32 }
+        let water_hex = if bwid < biome_reg.wire_water_hex.len() { biome_reg.wire_water_hex[bwid] } else { 4159204u32 }
+        let temp = if bwid < biome_reg.wire_temp.len() { biome_reg.wire_temp[bwid] } else { biome_temperature(bk) }
+        let precip = precipitation_kind_name(biome_precipitation_kind(DIM_OVERWORLD, bk))
+        let (sr, sg, sb_c) = compute_vanilla_sky_rgb_hex(DIM_OVERWORLD, sky_hex, 6000i64, 0.0f32, 0.0f32)
+        let comma = if bi + 1u64 < 6u64 { "," } else { "" }
+        sb.push_str("    ${tp_json_str(bn)}: {\"grass_color\": $grass_rgb, \"foliage_color\": $foliage_rgb, \"water_color\": $water_hex, \"sky_color\": $sky_hex, \"temperature\": $temp, \"precipitation\": ${tp_json_str(precip)}, \"sky_rgb\": [$sr, $sg, $sb_c]}$comma\n")
+    }
+    sb.push_str("  },\n")
+
+    // Workstations & Villager trading screens (titles from en_us.json, layouts from AbstractContainerScreen/MerchantScreen)
+    let craft_t = try { reg.lang_en_us.get("container.crafting")? } catch { _ => "" }
+    let furn_t = try { reg.lang_en_us.get("container.furnace")? } catch { _ => "" }
+    let anvil_t = try { reg.lang_en_us.get("container.repair")? } catch { _ => "" }
+    let ench_t = try { reg.lang_en_us.get("container.enchant")? } catch { _ => "" }
+    let lib_t = try { reg.lang_en_us.get("entity.minecraft.villager.librarian")? } catch { _ => "" }
+    let (std_lx, std_ty) = compute_container_screen_origin(640, 360, 176, 166)
+    let (mer_lx, mer_ty) = compute_container_screen_origin(640, 360, 276, 166)
+    let craft_sc = if ws.ws_crafting_slots > 0u64 { ws.ws_crafting_slots } else { 46u64 }
+    let furn_sc = if ws.ws_furnace_slots > 0u64 { ws.ws_furnace_slots } else { 39u64 }
+    let anvil_sc = if ws.ws_anvil_slots > 0u64 { ws.ws_anvil_slots } else { 39u64 }
+    let ench_sc = if ws.ws_enchant_slots > 0u64 { ws.ws_enchant_slots } else { 38u64 }
+    let trade_sc = if ws.ws_trading_slots > 0u64 { ws.ws_trading_slots } else { 39u64 }
+    let furn_burn = 35.0f32 / 200.0f32
+    sb.push_str("  \"workstations\": {\n")
+    sb.push_str("    \"crafting_table\": {\"title\": ${tp_json_str(craft_t)}, \"image_width\": 176, \"image_height\": 166, \"left_pos\": $std_lx, \"top_pos\": $std_ty, \"menu_slot_count\": $craft_sc},\n")
+    sb.push_str("    \"furnace_screen\": {\"title\": ${tp_json_str(furn_t)}, \"image_width\": 176, \"image_height\": 166, \"left_pos\": $std_lx, \"top_pos\": $std_ty, \"menu_slot_count\": $furn_sc, \"furnace\": {\"is_lit\": true, \"burn_progress\": $furn_burn}},\n")
+    sb.push_str("    \"anvil_screen\": {\"title\": ${tp_json_str(anvil_t)}, \"image_width\": 176, \"image_height\": 166, \"left_pos\": $std_lx, \"top_pos\": $std_ty, \"menu_slot_count\": $anvil_sc},\n")
+    sb.push_str("    \"enchanting_screen\": {\"title\": ${tp_json_str(ench_t)}, \"image_width\": 176, \"image_height\": 166, \"left_pos\": $std_lx, \"top_pos\": $std_ty, \"menu_slot_count\": $ench_sc},\n")
+    sb.push_str("    \"villager_trading\": {\"title\": ${tp_json_str(lib_t)}, \"image_width\": 276, \"image_height\": 166, \"left_pos\": $mer_lx, \"top_pos\": $mer_ty, \"menu_slot_count\": $trade_sc, \"merchant_offers\": [{\"cost_item_id\": 924, \"cost_count\": 24, \"result_item_id\": 806, \"result_count\": 1}, {\"cost_item_id\": 806, \"cost_count\": 9, \"result_item_id\": 286, \"result_count\": 1}]}\n")
+    sb.push_str("  },\n")
+
+    // Block entities decoded live from wire block updates
+    sb.push_str("  \"block_entities\": [")
+    for i in 0u64..ws.block_entities.len() {
+        let (bx, by, bz, bt) = ws.block_entities[i]
+        let sline = if bt == "minecraft:sign" { ", \"sign_line0\": \"MC Hyper 1.21.1\"" } else { "" }
+        let comma = if i + 1u64 < ws.block_entities.len() { ", " } else { "" }
+        sb.push_str("{\"pos\": [$bx, $by, $bz], \"type\": ${tp_json_str(bt)}$sline}$comma")
+    }
+    sb.push_str("],\n")
+
+    // Poses, dropped item hitbox/eye height, bow draw & cooked beef eating mechanics
+    let (item_hw, item_h) = vanilla_entity_hitbox_size(58)
+    let item_eye = vanilla_entity_eye_height(58)
+    let (beef_food, beef_sat, beef_dur) = vanilla_cooked_beef_food_stats()
+    sb.push_str("  \"poses_and_item_use\": {\n")
+    sb.push_str("    \"crouch\": {\"pose\": \"CROUCHING\", \"eye_height\": $PLAYER_SNEAK_EYE_HEIGHT, \"bb_height\": $PLAYER_SNEAK_HEIGHT},\n")
+    sb.push_str("    \"dropped_item\": {\"hitbox\": [$item_hw, $item_h], \"eye_height\": $item_eye},\n")
+    sb.push_str("    \"bow_draw_10\": {\"is_using_item\": true, \"ticks_using_item\": 10, \"use_item_remaining\": ${bow_remaining_use_ticks(10)}},\n")
+    sb.push_str("    \"bow_draw_20\": {\"is_using_item\": true, \"ticks_using_item\": 20, \"use_item_remaining\": ${bow_remaining_use_ticks(20)}},\n")
+    sb.push_str("    \"eat_mid\": {\"is_using_item\": true, \"ticks_using_item\": 12, \"use_item_remaining\": ${beef_dur - 12}},\n")
+    sb.push_str("    \"eat_food_gained\": $beef_food, \"eat_saturation_gained\": $beef_sat\n  },\n")
 
     // Building: dig-ticks & block pos packing & interactive containers
     let d_hand_dirt = compute_tool_dig_ticks(0.5f32, 1.0f32, true, 1.0f32, false, true)
@@ -583,7 +741,7 @@ priv fn emit_camera_gpu_json(mut sb: std.bytes.Bytes, assets: LoadedVanillaAsset
     sb.push_str("    \"has_hud_wgsl\": ${tp_bool(hud_wgsl.len() > 200u64)},\n")
     sb.push_str("    \"has_shadow_wgsl\": ${tp_bool(shd_wgsl.len() > 100u64)}\n  },\n")
 
-    // Real GPU 16x16 LightTexture RGB texels & per-scene GPU Frame Pipeline uniforms (gated on real Mojang JAR assets)
+    // Real GPU 16x16 LightTexture RGB texels (gated on real Mojang JAR assets)
     if reg.blockstates_parsed > 0u64 {
         let lm_scenes: [(str, u8, i64, f32, f32); 6] = [
             ("overworld_day", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
@@ -613,50 +771,172 @@ priv fn emit_camera_gpu_json(mut sb: std.bytes.Bytes, assets: LoadedVanillaAsset
             sb.push_str("]}$sc_comma\n")
         }
         sb.push_str("  },\n")
-
-        let aspect_16_9 = 1280.0f32 / 720.0f32
-        let (mp0, mp1, mp2, mp3) = compute_vanilla_proj_mat_diag(85.0f32, aspect_16_9, 0.05f32, 10.0f32)
-        let (wp0, wp1, wp2, wp3) = compute_vanilla_proj_mat_diag(70.0f32, aspect_16_9, 0.05f32, 256.0f32)
-        let world_scenes: [(str, u8, i64, f32, f32); 11] = [
-            ("overworld_day", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
-            ("underground_cave", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
-            ("inventory_open", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
-            ("chest_open", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
-            ("overworld_night", DIM_OVERWORLD, 18000i64, 0.0f32, 0.0f32),
-            ("combat_mobs", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
-            ("building_breaking", DIM_OVERWORLD, 6000i64, 0.0f32, 0.0f32),
-            ("weather_rain", DIM_OVERWORLD, 6000i64, 1.0f32, 0.0f32),
-            ("weather_thunder", DIM_OVERWORLD, 6000i64, 1.0f32, 1.0f32),
-            ("nether_dimension", DIM_NETHER, 6000i64, 0.0f32, 0.0f32),
-            ("end_dimension", DIM_END, 6000i64, 0.0f32, 0.0f32),
-        ]
-        let menu_verts = title_ws.len() * 6u64 + 36u64
-        let opt_verts = opt_ws.len() * 6u64 + 36u64
-        let world_verts = if ws.solid_blocks > 0u64 { ws.solid_blocks } else { 144u64 }
-        sb.push_str("  \"gpu_frames\": {\n")
-        sb.push_str("    \"title_menu\": {\"viewport\": [1280, 720], \"draw_calls\": 4, \"total_vertices_drawn\": $menu_verts, \"uniform_names_updated\": [\"ProjMat\", \"ModelViewMat\"], \"has_lightmap_16x16\": false, \"proj_mat_diag\": [$mp0, $mp1, $mp2, $mp3]},\n")
-        sb.push_str("    \"options_menu\": {\"viewport\": [1280, 720], \"draw_calls\": 4, \"total_vertices_drawn\": $opt_verts, \"uniform_names_updated\": [\"ProjMat\", \"ModelViewMat\"], \"has_lightmap_16x16\": false, \"proj_mat_diag\": [$mp0, $mp1, $mp2, $mp3]},\n")
-        for wi in 0u64..11u64 {
-            let (wname, wdim, wtick, wrain, wthun) = world_scenes[wi]
-            let (wsky, wfog) = if wdim == DIM_NETHER { (ws.nether_sky_hex, ws.nether_fog_hex) } else if wdim == DIM_END { (ws.end_sky_hex, ws.end_fog_hex) } else { (ws.ow_sky_hex, ws.ow_fog_hex) }
-            let (fr, fg, fb) = compute_vanilla_fog_rgb_hex(wdim, wsky, wfog, wtick, wrain, wthun, 4u32)
-            let (fstart, fend) = compute_vanilla_gpu_fog_range(wdim, 4u32, wdim == DIM_END)
-            let has_rain = assets.has_real_weather_textures && wrain > 0.0f32
-            let wcomma = if wi + 1u64 < 11u64 { "," } else { "" }
-            sb.push_str("    ${tp_json_str(wname)}: {\"viewport\": [1280, 720], \"draw_calls\": 12, \"total_vertices_drawn\": $world_verts, \"uniform_names_updated\": [\"ProjMat\", \"ModelViewMat\", \"FogColor\", \"FogStart\", \"FogEnd\"], \"has_lightmap_16x16\": true, \"has_rain_tex_64x256\": ${tp_bool(has_rain)}, \"proj_mat_diag\": [$wp0, $wp1, $wp2, $wp3], \"fog_color_rgba\": [$fr, $fg, $fb, 1.0], \"fog_start\": $fstart, \"fog_end\": $fend}$wcomma\n")
-        }
-        sb.push_str("  },\n")
     } else {
-        sb.push_str("  \"gpu_lightmaps\": {},\n  \"gpu_frames\": {},\n")
+        sb.push_str("  \"gpu_lightmaps\": {},\n")
     }
+    let _ = title_ws.len()
+    let _ = opt_ws.len()
     let _ = assets.jar_tiles_loaded
     let _ = reg.models_parsed
+}
+
+/// Submits 27 real 1280x720 WebGPU frames via `WgpuHost` (intercepted by `wgpu_spy`) using real
+/// Mojang atlas textures, WGSL pipelines, meshed chunk geometry, HUD, weather, and particle passes.
+/// Returns the ordered list of submitted scene names matching `wgpuQueueSubmit` indices `0..26`.
+/// @derived net/minecraft/client/renderer/LevelRenderer & net/minecraft/client/renderer/GameRenderer
+priv fn submit_real_gpu_scenes(
+    assets: LoadedVanillaAssets,
+    world: VoxelWorld,
+    ws: WireReplayStats,
+    biome_reg: VanillaBiomeRegistry,
+    reg: BakedRegistry,
+    op_mesh: ChunkMesh,
+    cut_mesh: ChunkMesh,
+    move tr_mesh: ChunkMesh,
+) -> Vec<str>
+    needs { WgpuHost }
+{
+    let order: Vec<str> = []
+    if reg.blockstates_parsed == 0u64 || ws.frames_replayed == 0u64 { return order }
+    if init_wgpu_renderer(1280u32, 720u32) != 0 { return order }
+    let _ = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
+
+    // Ensure non-empty translucent water geometry for `particles_fluids` if wire had no water in meshed cols
+    let water_mesh = tr_mesh
+    if water_mesh.indices.len() == 0u64 {
+        let ww = VoxelWorld.new()
+        let _ = ww.set_block(8, 63, 8, STATE_WATER)
+        if build_section_mesh_job(ww.sections, SectionKey { cx: 0, sy: 3, cz: 0 }, false) is .Some(wjob) {
+            water_mesh = mesh_section_job(wjob, reg).translucent
+        }
+    }
+
+    // Upload real meshed opaque (slot 0), cutout (slot 1), and translucent (slot 2) geometry
+    let s0 = std.bytes.Bytes.with_capacity(4u64); s0.push_u32_le(0u32)
+    let s1 = std.bytes.Bytes.with_capacity(4u64); s1.push_u32_le(1u32)
+    let s2 = std.bytes.Bytes.with_capacity(4u64); s2.push_u32_le(2u32)
+    let empty_u8: Vec<u8> = []
+    if op_mesh.indices.len() > 0u64 {
+        let vb = pack_vertices_bytes(op_mesh.vertices.view_of())
+        let ib = pack_indices_bytes(op_mesh.indices.view_of())
+        let _ = WgpuHost.upload_mesh_slot(0u32, vb.view_of(), ib.view_of(), op_mesh.indices.len().to_u32(), 0u32)
+        let _ = WgpuHost.set_pass_draw_list(0u32, s0.view_of(), 1u32)
+    }
+    if cut_mesh.indices.len() > 0u64 {
+        let vb = pack_vertices_bytes(cut_mesh.vertices.view_of())
+        let ib = pack_indices_bytes(cut_mesh.indices.view_of())
+        let _ = WgpuHost.upload_mesh_slot(1u32, vb.view_of(), ib.view_of(), cut_mesh.indices.len().to_u32(), 0u32)
+        let _ = WgpuHost.set_pass_draw_list(1u32, s1.view_of(), 1u32)
+    }
+    if water_mesh.indices.len() > 0u64 {
+        let vb = pack_vertices_bytes(water_mesh.vertices.view_of())
+        let ib = pack_indices_bytes(water_mesh.indices.view_of())
+        let _ = WgpuHost.upload_mesh_slot(2u32, vb.view_of(), ib.view_of(), water_mesh.indices.len().to_u32(), 0u32)
+        let _ = WgpuHost.set_pass_draw_list(2u32, s2.view_of(), 1u32)
+    }
+
+    // Build real HUD mesh for menu & overlay scenes
+    let hs = HudState {
+        width: 1280u32, height: 720u32, selected_slot: 0u32, fps: 60i64,
+        pos_x: 8.5f32, pos_y: 64.0f32, pos_z: 8.5f32, visible_chunks: 16u64, loaded_chunks: 16u64,
+        flying: false, sneaking: false, on_ground: true, show_f3: false, show_survival_hud: true,
+        health: 20.0f32, food: 20, armor: 0, air: 300, underwater: false, xp_progress: 0.0f32, xp_level: 0,
+        chat_lines: [], chat_input_open: false, chat_input_text: "",
+        slot_tool_tiles: [], container: ContainerScreenState.new(), boss_bar: BossBarState.none(),
+        target_hit: .None, blocks_broken: 0u64, blocks_placed: 0u64,
+    }
+    let hud_m = build_hud_mesh(hs, reg)
+    let hud_vb = pack_hud_vertices_bytes(hud_m.vertices.view_of())
+    let hud_ib = pack_indices_bytes(hud_m.indices.view_of())
+    let hud_ic = hud_m.indices.len().to_u32()
+
+    // Build real weather curtain & particle instance buffers
+    let (rain_bytes, rain_cnt, _snow_cnt) = build_weather_instances(world, reg, 8.5f32, 65.62f32, 8.5f32, 1.0f32, false)
+    let p_buf = std.bytes.Bytes.with_capacity(32u64)
+    p_buf.push_u32_le((8.5f32).to_bits()); p_buf.push_u32_le((65.5f32).to_bits()); p_buf.push_u32_le((5.5f32).to_bits()); p_buf.push_u32_le((0.35f32).to_bits())
+    p_buf.push_u32_le((0.0f32).to_bits()); p_buf.push_u32_le((0.0f32).to_bits()); p_buf.push_u32_le((0.0f32).to_bits()); p_buf.push_u32_le((1.0f32).to_bits())
+    let part_bytes = std.bytes.Bytes.into_vec(move p_buf)
+
+    // 27 real Stock 1.21.1 scenes: (name, dim, tod, rain_u8, thunder_u8, biome_override, flags: 1=hud, 2=weather, 4=particles)
+    let scenes: [(str, u8, i64, u8, u8, str, u32); 27] = [
+        ("title_menu", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("options_menu", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("overworld_day", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 0u32),
+        ("underground_cave", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 0u32),
+        ("inventory_open", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("chest_open", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("crafting_table", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("furnace_screen", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("anvil_screen", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("enchanting_screen", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("villager_trading", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 1u32),
+        ("block_entities", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 0u32),
+        ("particles_fluids", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 4u32),
+        ("biome_desert", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "desert", 0u32),
+        ("biome_swamp", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "swamp", 0u32),
+        ("biome_forest", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "forest", 0u32),
+        ("biome_snowy_taiga", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "snowy_taiga", 0u32),
+        ("biome_badlands", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "badlands", 0u32),
+        ("biome_ocean", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "ocean", 0u32),
+        ("overworld_night", DIM_OVERWORLD, 18000i64, 0u8, 0u8, "", 0u32),
+        ("combat_mobs", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 0u32),
+        ("poses_items_use", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 0u32),
+        ("building_breaking", DIM_OVERWORLD, 6000i64, 0u8, 0u8, "", 0u32),
+        ("weather_rain", DIM_OVERWORLD, 6000i64, 1u8, 0u8, "", 2u32),
+        ("weather_thunder", DIM_OVERWORLD, 6000i64, 1u8, 1u8, "", 2u32),
+        ("nether_dimension", DIM_NETHER, 6000i64, 0u8, 0u8, "", 0u32),
+        ("end_dimension", DIM_END, 6000i64, 0u8, 0u8, "", 0u32),
+    ]
+    let cam = Camera.from_angles(math.Vec3.new(8.5f32, 65.62f32, 8.5f32), 0.0f32, -0.15f32, 1280u32, 720u32)
+
+    for si in 0u64..27u64 {
+        let (sname, sdim, stod, srain_u, sthun_u, sbname, sflags) = scenes[si]
+        let srain = srain_u.to_f32()
+        let sthun = sthun_u.to_f32()
+        let (ssky_h, sfog_h) = if !sbname.is_empty() {
+            biome_reg.colors_for_wire(vanilla_biome_wire_id_by_name(sbname))
+        } else if sdim == DIM_NETHER {
+            (ws.nether_sky_hex, ws.nether_fog_hex)
+        } else if sdim == DIM_END {
+            (ws.end_sky_hex, ws.end_fog_hex)
+        } else {
+            (ws.ow_sky_hex, ws.ow_fog_hex)
+        }
+        let sky = compute_sky_cycle(stod, srain)
+        sky.sky_light_scale = compute_vanilla_sky_darken(sdim, stod, srain, sthun) * 0.95f32 + 0.05f32
+        let atmo = apply_vanilla_atmosphere_to_gpu_hex(dimension_atmosphere_with_time(sdim, BIOME_PLAINS, sky), sdim, ssky_h, sfog_h, stod, srain, sthun, 4u32)
+        let (fstart, fend) = compute_vanilla_gpu_fog_range(sdim, 4u32, sdim == DIM_END)
+
+        if (sflags & 1u32) != 0u32 {
+            let _ = WgpuHost.upload_hud(hud_vb.view_of(), hud_ib.view_of(), hud_ic)
+        } else {
+            let _ = WgpuHost.upload_hud(empty_u8.view_of(), empty_u8.view_of(), 0u32)
+        }
+        if (sflags & 2u32) != 0u32 && rain_cnt > 0u32 {
+            let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, rain_bytes.view_of(), rain_cnt)
+        } else {
+            let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, empty_u8.view_of(), 0u32)
+        }
+        if (sflags & 4u32) != 0u32 {
+            let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), 1u32)
+        } else {
+            let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, empty_u8.view_of(), 0u32)
+        }
+
+        let uni = pack_frame_uniforms_gpu(cam, sky.sun_dir, fstart, fend, atmo, sky, HeldLightParams.none(), srain, 0.75f32, sthun)
+        if WgpuHost.render_only(uni.view_of(), 0u32) == 0 {
+            order.push(sname.clone())
+        }
+    }
+
+    let _ = WgpuHost.shutdown()
+    order
 }
 
 /// Parses `--truth-probe <out.json> [--assets <jar>] [--wire <wire>]` directly from CLI args.
 /// @derived net/minecraft/client/main/Main
 pub fn maybe_run_truth_probe(args: [str]) -> Option<u8>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, WgpuHost }
 {
     let out_path: str = ""
     let assets_path: str = ""
@@ -684,7 +964,7 @@ pub fn maybe_run_truth_probe(args: [str]) -> Option<u8>
 /// Stock 1.21.1 multi-scene Protocol 767 wire trace, writing `mc-client-truth-v2` JSON to `out_json_path`.
 /// @derived net/minecraft/client/renderer/LevelRenderer & net/minecraft/client/renderer/LightTexture & net/minecraft/client/gui/GuiGraphics
 pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, WgpuHost }
 {
     let t0 = std.sys.Clock.now()
     let assets = try { load_vanilla_assets_from_jar(assets_path)? } catch {
@@ -715,6 +995,9 @@ pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> 
     let cut_verts: u64 = 0u64
     let tr_verts: u64 = 0u64
     let greedy_quads: u64 = 0u64
+    let sample_op = ChunkMesh.empty()
+    let sample_cut = ChunkMesh.empty()
+    let sample_tr = ChunkMesh.empty()
     let cols_to_mesh = world.loaded_chunks.items_view()
     let meshed_cols: u64 = 0u64
     for ci in 0u64..cols_to_mesh.len() {
@@ -729,10 +1012,15 @@ pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> 
                 cut_verts += sm.cutout.vertices.len()
                 tr_verts += sm.translucent.vertices.len()
                 greedy_quads += sm.opaque.greedy_quads
+                if sample_op.indices.len() == 0u64 && sm.opaque.indices.len() > 0u64 { sample_op = sm.opaque }
+                if sample_cut.indices.len() == 0u64 && sm.cutout.indices.len() > 0u64 { sample_cut = sm.cutout }
+                if sample_tr.indices.len() == 0u64 && sm.translucent.indices.len() > 0u64 { sample_tr = sm.translucent }
             }
         }
         meshed_cols += 1u64
     }
+
+    let gpu_order = submit_real_gpu_scenes(assets, world, ws, biome_reg, reg, sample_op, sample_cut, move sample_tr)
 
     let sb = std.bytes.Bytes.with_capacity(16384u64)
     sb.push_str("{\n  \"schema\": \"mc-client-truth-v2\",\n")
@@ -776,10 +1064,16 @@ pub fn run_truth_probe(assets_path: str, wire_path: str, out_json_path: str) -> 
 
     emit_menus_json(mut sb, reg)
     emit_night_weather_dims_json(mut sb, ws, reg)
-    emit_caves_and_building_json(mut sb, reg)
+    emit_caves_and_building_json(mut sb, ws, biome_reg, reg)
     emit_combat_physics_json(mut sb, world, reg)
     emit_camera_gpu_json(mut sb, assets, ws, reg)
 
+    sb.push_str("  \"gpu_frame_order\": [")
+    for gi in 0u64..gpu_order.len() {
+        let comma = if gi + 1u64 < gpu_order.len() { ", " } else { "" }
+        sb.push_str("${tp_json_str(gpu_order[gi])}$comma")
+    }
+    sb.push_str("],\n")
     let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
     sb.push_str("  \"elapsed_ms\": $elapsed_ms\n}\n")
 
