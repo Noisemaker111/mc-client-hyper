@@ -16,6 +16,8 @@ pub const OVERLAY_VILLAGER_X: u32 = 0u32
 pub const OVERLAY_VILLAGER_Y: u32 = 1_736u32
 pub const OVERLAY_VILLAGER_W: u32 = 276u32
 pub const OVERLAY_VILLAGER_H: u32 = 166u32
+pub const OVERLAY_VIGNETTE_X: u32 = 576u32
+pub const OVERLAY_VIGNETTE_Y: u32 = 1_736u32
 
 /// Blits `assets/minecraft/textures/misc/pumpkinblur.png` and `powder_snow_outline.png` (`256x256`)
 /// straight from `1.21.1/client.jar` into the GPU atlas.
@@ -46,6 +48,17 @@ pub fn blit_screen_overlay_textures(
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/particle/heart.png") is .Some(himg) {
         blit_sprite_exact(mut dst, 72u32, 1_096u32, 8u32, 8u32, himg)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/misc/vignette.png") is .Some(gimg) {
+        let cw = if gimg.w < OVERLAY_TEX_SIZE { gimg.w } else { OVERLAY_TEX_SIZE }
+        let ch = if gimg.h < OVERLAY_TEX_SIZE { gimg.h } else { OVERLAY_TEX_SIZE }
+        for vy in 0u32..ch {
+            for vx in 0u32..cw {
+                let si: u64 = (vy.to_u64() * gimg.w.to_u64() + vx.to_u64()) * 4u64
+                set_rgba_at(mut dst, ATLAS_WIDTH, OVERLAY_VIGNETTE_X + vx, OVERLAY_VIGNETTE_Y + vy, 0u8, 0u8, 0u8, gimg.pixels[si])
+            }
+        }
         loaded += 1u64
     }
 }
@@ -182,8 +195,8 @@ pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState) {
 }
 
 /// Builds and uploads the HUD mesh including live world-eye overlays (`powder_snow`, `carved_pumpkin`,
-/// `lava` fire, `DeathScreen` red gradient) without modifying `hud.blood`.
-/// @derived net/minecraft/client/gui/Gui.render
+/// `lava` fire, `vignette.png`, `DeathScreen` red gradient) without modifying `hud.blood`.
+/// @derived net/minecraft/client/gui/Gui.render & net/minecraft/client/gui/Gui.renderVignette & assets/minecraft/textures/misc/vignette.png
 pub fn upload_hud_with_world_overlays(
     move state: HudState,
     player_dead: bool,
@@ -191,6 +204,7 @@ pub fn upload_hud_with_world_overlays(
     paused: bool,
     tab_held: bool,
     attack_strength: f32,
+    vignette_strength: f32,
     reg: BakedRegistry,
 ) needs { WgpuHost } {
     let st = state
@@ -200,6 +214,9 @@ pub fn upload_hud_with_world_overlays(
     let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
     apply_live_overlay_to_hud_state(mut st, ov)
     let hud = build_hud_mesh(st, reg)
+    if vignette_strength > 0.001f32 {
+        append_fullscreen_atlas_overlay(mut hud, OVERLAY_VIGNETTE_X, OVERLAY_VIGNETTE_Y, vignette_strength)
+    }
     append_merchant_screen_panel(mut hud, st)
     if st.container.player_slots.len() > 5u64 && st.container.player_slots[5u64].item_id == 282 {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
