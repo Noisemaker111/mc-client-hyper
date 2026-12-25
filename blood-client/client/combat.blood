@@ -201,6 +201,23 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert resp.len() == 1u64 && resp[0u64] == 0u8
 
     let w = VoxelWorld.new()
+    let reg = make_test_assets().registry
+    let cont = ContainerScreenState.new()
+    let sc = std.bytes.Bytes.with_capacity(64u64)
+    sc.push_byte(0u8)
+    mc_write_varint(mut sc, 1)
+    mc_write_varint(mut sc, 46)
+    for _ in 0u64..46u64 { mc_write_varint(mut sc, 0) }
+    mc_write_varint(mut sc, 0)
+    let .Ok((wid, sid, slots, carried)) = try decode_container_set_content_packet(sc.view_of()) else { assert false; return }
+    cont.apply_set_content(wid, sid, slots.view_of(), carried)
+    cont.has_server_inventory = true
+    let no_tools: [u32] = []
+    assert wid == 0u8 && slots.len() == 46u64 && resolve_held_item_synced(0u32, cont, no_tools).is_none()
+
+    for z in -2i32..=2i32 {
+        for x in -2i32..=2i32 { let _ = w.set_block(x, 63, z, STATE_GRASS_BLOCK) }
+    }
     w.upsert_entity(RemoteEntity {
         entity_id: 10, entity_type: ENTITY_TYPE_COW, x: 0.0, y: 64.0, z: -2.5,
         yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
@@ -211,8 +228,14 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
         yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32,
         item_state: 0u16, villager_prof: 0u8,
     })
-    let hit = raycast_entities(w, math.Vec3.new(0.0f32, 65.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, -1.0f32), ENTITY_REACH_BLOCKS, 1)
+    let phys = PlayerPhysics.new(math.Vec3.new(0.0f32, 64.0f32, 0.0f32), false)
+    phys.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+        forward: true, backward: false, left: false, right: false,
+        jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+    })
+    assert phys.on_ground && phys.feet_pos.z < 0.0f32
+    let hit = raycast_entities(w, phys.eye_pos(), math.Vec3.new(0.0f32, -0.15f32, -1.0f32), ENTITY_REACH_BLOCKS, 1)
     assert hit is .Some(h) && h.entity_id == 10 && h.entity_type == ENTITY_TYPE_COW
-    let miss = raycast_entities(w, math.Vec3.new(0.0f32, 65.0f32, 0.0f32), math.Vec3.new(0.0f32, 0.0f32, 1.0f32), ENTITY_REACH_BLOCKS, 1)
+    let miss = raycast_entities(w, phys.eye_pos(), math.Vec3.new(0.0f32, 0.0f32, 1.0f32), ENTITY_REACH_BLOCKS, 1)
     assert miss.is_none()
 }

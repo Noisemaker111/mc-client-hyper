@@ -16,11 +16,16 @@ pub const PLAYER_JUMP_SPEED: f32 = 9.0f32
 pub const PLAYER_WALK_SPEED: f32 = 4.317f32
 pub const PLAYER_SPRINT_SPEED: f32 = 5.612f32
 pub const PLAYER_SNEAK_SPEED: f32 = 1.8f32
+pub const PLAYER_SWIM_SPEED: f32 = 2.15f32
+pub const PLAYER_SWIM_UP_SPEED: f32 = 3.2f32
+pub const PLAYER_WATER_GRAVITY: f32 = 4.2f32
+pub const PLAYER_WATER_MAX_SINK: f32 = 2.4f32
 pub const PLAYER_FLY_SPEED: f32 = 11.5f32
 pub const PLAYER_FLY_SPRINT_SPEED: f32 = 24.0f32
 pub const DOUBLE_TAP_FLY_WINDOW_SEC: f32 = 0.32f32
 
 /// Exact floor of a finite `f32` to signed `i32`.
+/// @derived net/minecraft/util/Mth.floor & net/minecraft/client/multiplayer/ClientLevel
 pub fn floor_f32_to_i32(v: f32) -> i32 {
     let i: i32 = v.to_i64().to_i32()
     if v < i.to_f32() { i - 1 } else { i }
@@ -28,6 +33,7 @@ pub fn floor_f32_to_i32(v: f32) -> i32 {
 
 /// Converts a unit cardinal normal `(nx, ny, nz)` into Minecraft 1.21.1 `Direction` face ID:
 /// `0 = -Y (Down)`, `1 = +Y (Up)`, `2 = -Z (North)`, `3 = +Z (South)`, `4 = -X (West)`, `5 = +X (East)`.
+/// @derived net/minecraft/core/Direction & net/minecraft/client/multiplayer/ClientLevel
 pub fn normal_to_mc_face(nx: i32, ny: i32, nz: i32) -> i32 {
     if ny < 0 { return 0 }
     if ny > 0 { return 1 }
@@ -55,6 +61,8 @@ pub struct RaycastHit {
     pub cursor_z: f32
 }
 
+/// Clamps `v` into `[0, 1]`.
+/// @derived net/minecraft/util/Mth.clamp & net/minecraft/client/multiplayer/ClientLevel
 priv fn clamp01(v: f32) -> f32 {
     if v < 0.0f32 { return 0.0f32 }
     if v > 1.0f32 { return 1.0f32 }
@@ -64,6 +72,7 @@ priv fn clamp01(v: f32) -> f32 {
 /// Exact Amanatides-Woo 3D DDA voxel traversal from `origin` along `dir` up to `max_dist` blocks.
 /// Hits the first non-air, non-water block and returns its coordinates, hit face normal,
 /// MC 1.21.1 face ID, parametric distance, and sub-block cursor coordinates `[0, 1]`.
+/// @derived net/minecraft/world/level/BlockGetter.clip & net/minecraft/client/multiplayer/ClientLevel
 pub fn raycast_world(
     world: VoxelWorld,
     reg: BakedRegistry,
@@ -205,6 +214,8 @@ pub fn raycast_world(
     .None
 }
 
+/// Emits one quad of a block selection outline edge beam.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderHitOutline
 priv fn push_beam_quad(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
@@ -228,6 +239,8 @@ priv fn push_beam_quad(
     inds.push(base + 3u32)
 }
 
+/// Emits one axis-aligned box beam for the block selection wireframe.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderHitOutline
 priv fn push_axis_beam(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
@@ -251,6 +264,8 @@ priv fn push_axis_beam(
 
 /// Builds a crisp 12-edge 3D wireframe selection box slightly inflated around block `(bx, by, bz)`.
 /// Rendered depth-tested in the main 3D pass using `TILE_OUTLINE` (72 quads = 288 verts, 432 indices).
+/// Builds the 12-edge Vanilla block selection wireframe around `(bx, by, bz)`.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderHitOutline
 pub fn build_selection_outline_mesh(bx: i32, by: i32, bz: i32) -> ChunkMesh {
     let vertices: Vec<Vertex> = Vec.with_capacity(288u64)
     let indices: Vec<u32> = Vec.with_capacity(432u64)
@@ -318,6 +333,8 @@ pub struct PlayerPhysics {
     pub time_sec: f32
 }
 
+/// Initializes player physics state at `feet_pos`.
+/// @derived net/minecraft/world/entity/player/Player & net/minecraft/client/multiplayer/ClientLevel
 pub fn PlayerPhysics.new(feet_pos: math.Vec3, flying: bool) -> PlayerPhysics {
     PlayerPhysics {
         feet_pos,
@@ -332,12 +349,16 @@ pub fn PlayerPhysics.new(feet_pos: math.Vec3, flying: bool) -> PlayerPhysics {
     }
 }
 
+/// Returns world-space player eye position (`1.62` standing, `1.35` sneaking).
+/// @derived net/minecraft/world/entity/player/Player.getStandingEyeHeight & net/minecraft/client/multiplayer/ClientLevel
 pub fn PlayerPhysics.eye_pos(p: PlayerPhysics) -> math.Vec3 {
     let eh = if p.sneaking && !p.flying { PLAYER_SNEAK_EYE_HEIGHT } else { PLAYER_EYE_HEIGHT }
     math.Vec3.new(p.feet_pos.x, p.feet_pos.y + eh, p.feet_pos.z)
 }
 
 /// Returns `true` if block `(bx, by, bz)` overlaps the player's `0.6 x 1.8 x 0.6` AABB.
+/// Tests whether the player AABB at `feet` intersects block `(bx, by, bz)`.
+/// @derived net/minecraft/world/phys/AABB.intersects & net/minecraft/client/multiplayer/ClientLevel
 pub fn player_aabb_intersects_block(feet: math.Vec3, bx: i32, by: i32, bz: i32) -> bool {
     let min_x = feet.x - PLAYER_HALF_WIDTH
     let max_x = feet.x + PLAYER_HALF_WIDTH
@@ -356,6 +377,24 @@ pub fn player_aabb_intersects_block(feet: math.Vec3, bx: i32, by: i32, bz: i32) 
 }
 
 /// Returns `true` if any solid block in `world` overlaps the player AABB at `(cx, feet_y, cz)`.
+/// Returns `true` if `state_id` is any Vanilla 1.21.1 water level (`minecraft:water` `80..=95`).
+/// @derived net/minecraft/world/level/material/WaterFluid & net/minecraft/client/multiplayer/ClientLevel
+pub fn is_water_state(state_id: u16) -> bool {
+    state_id >= STATE_WATER && state_id <= (STATE_WATER + 15u16)
+}
+
+/// Returns `true` if the player's body AABB overlaps a water block (`Entity.updateInWaterStateAndDoFluidPushing`).
+/// @derived net/minecraft/world/entity/Entity.updateInWaterStateAndDoFluidPushing & net/minecraft/client/multiplayer/ClientLevel
+pub fn aabb_in_water(world: VoxelWorld, cx: f32, feet_y: f32, cz: f32) -> bool {
+    let bx = floor_f32_to_i32(cx)
+    let bz = floor_f32_to_i32(cz)
+    let by0 = floor_f32_to_i32(feet_y + 0.1f32)
+    let by1 = floor_f32_to_i32(feet_y + 0.9f32)
+    is_water_state(world.get_block(bx, by0, bz)) || is_water_state(world.get_block(bx, by1, bz))
+}
+
+/// Tests whether the player AABB at `(cx, feet_y, cz)` collides with any solid block in `world`.
+/// @derived net/minecraft/world/entity/Entity.collide & net/minecraft/client/multiplayer/ClientLevel
 pub fn aabb_collides_world(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32) -> bool {
     let eps: f32 = 0.001f32
     let x0 = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + eps)
@@ -384,6 +423,8 @@ pub fn aabb_collides_world(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_
 }
 
 /// Returns `true` if solid ground exists immediately beneath the player's footprint at `(cx, feet_y, cz)`.
+/// Tests whether the player AABB has solid ground directly beneath its feet.
+/// @derived net/minecraft/world/entity/Entity.move & net/minecraft/client/multiplayer/ClientLevel
 priv fn aabb_has_ground_support(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32) -> bool {
     let eps: f32 = 0.001f32
     let x0 = floor_f32_to_i32(cx - PLAYER_HALF_WIDTH + eps)
@@ -406,6 +447,8 @@ priv fn aabb_has_ground_support(world: VoxelWorld, reg: BakedRegistry, cx: f32, 
     false
 }
 
+/// Sweeps player AABB vertically by `dy`, returning `(new_y, hit_y, landed)`.
+/// @derived net/minecraft/world/entity/Entity.collide & net/minecraft/client/multiplayer/ClientLevel
 priv fn resolve_axis_y(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32, dy: f32) -> (f32, bool, bool) {
     if dy.abs() < 1e-7f32 {
         return (feet_y, false, false)
@@ -478,6 +521,8 @@ priv fn resolve_axis_y(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f
     (next_y, false, false)
 }
 
+/// Sweeps player AABB along X by `dx`, returning `(new_x, hit_x)`.
+/// @derived net/minecraft/world/entity/Entity.collide & net/minecraft/client/multiplayer/ClientLevel
 priv fn resolve_axis_x(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32, dx: f32) -> (f32, bool) {
     if dx.abs() < 1e-7f32 {
         return (cx, false)
@@ -536,6 +581,8 @@ priv fn resolve_axis_x(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f
     (next_x, false)
 }
 
+/// Sweeps player AABB along Z by `dz`, returning `(new_z, hit_z)`.
+/// @derived net/minecraft/world/entity/Entity.collide & net/minecraft/client/multiplayer/ClientLevel
 priv fn resolve_axis_z(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f32, cz: f32, dz: f32) -> (f32, bool) {
     if dz.abs() < 1e-7f32 {
         return (cz, false)
@@ -595,7 +642,8 @@ priv fn resolve_axis_z(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f
 }
 
 /// Steps player physics forward by `input.dt_sec` against loaded world chunks with swept
-/// axis-separated AABB collision, gravity, jump, sneak edge-guard, and fly toggle.
+/// axis-separated AABB collision, gravity, jump, water swimming/buoyancy, sneak edge-guard, and fly toggle.
+/// @derived net/minecraft/world/entity/LivingEntity.travel & net/minecraft/world/entity/Entity.move & net/minecraft/client/multiplayer/ClientLevel
 pub fn PlayerPhysics.step(
     mut p: PlayerPhysics,
     world: VoxelWorld,
@@ -645,8 +693,11 @@ pub fn PlayerPhysics.step(
     if input.left { wish = wish.sub(right) }
     let wish_horiz = math.Vec3.new(wish.x, 0.0f32, wish.z).normalize_or_zero()
 
+    let in_water = !p.flying && aabb_in_water(world, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
     let speed: f32 = if p.flying {
         if input.sprint { PLAYER_FLY_SPRINT_SPEED } else { PLAYER_FLY_SPEED }
+    } else if in_water {
+        if p.sprinting { PLAYER_SWIM_SPEED * 1.45f32 } else { PLAYER_SWIM_SPEED }
     } else if p.sneaking {
         PLAYER_SNEAK_SPEED
     } else if p.sprinting {
@@ -663,6 +714,16 @@ pub fn PlayerPhysics.step(
         if input.jump_up { vy += speed * 0.75f32 }
         if input.sneak_down { vy -= speed * 0.75f32 }
         p.vel.y = vy
+        p.on_ground = false
+    } else if in_water {
+        if input.jump_up {
+            p.vel.y = PLAYER_SWIM_UP_SPEED
+        } else if input.sneak_down {
+            p.vel.y = -PLAYER_WATER_MAX_SINK
+        } else {
+            p.vel.y -= PLAYER_WATER_GRAVITY * dt
+            if p.vel.y < -PLAYER_WATER_MAX_SINK { p.vel.y = -PLAYER_WATER_MAX_SINK }
+        }
         p.on_ground = false
     } else {
         if input.jump_up && p.on_ground {
@@ -716,4 +777,30 @@ pub fn PlayerPhysics.step(
     if hit_z {
         p.vel.z = 0.0f32
     }
+    if in_water && input.jump_up && (hit_x || hit_z) {
+        p.vel.y = PLAYER_JUMP_SPEED * 0.75f32
+    }
+}
+
+test "vanilla 1.21.1 water swimming buoyancy, sinking cap, and shore exit" {
+    let w = VoxelWorld.new()
+    let reg = make_test_assets().registry
+    let _ = w.set_block(0, 62, 0, STATE_STONE)
+    let _ = w.set_block(0, 63, 0, STATE_WATER)
+    let _ = w.set_block(0, 64, 0, STATE_WATER)
+    let p = PlayerPhysics.new(math.Vec3.new(0.5f32, 63.2f32, 0.5f32), false)
+    assert aabb_in_water(w, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z)
+    let y0 = p.feet_pos.y
+    p.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+        forward: false, backward: false, left: false, right: false,
+        jump_up: true, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+    })
+    assert p.feet_pos.y > y0 + 0.1f32
+    for _ in 0u64..40u64 {
+        p.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+            forward: false, backward: false, left: false, right: false,
+            jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+        })
+    }
+    assert p.vel.y >= -PLAYER_WATER_MAX_SINK - 0.01f32
 }

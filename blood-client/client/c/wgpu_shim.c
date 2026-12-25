@@ -808,16 +808,14 @@ static void draw_instanced_unit(
     g_api.wgpuRenderPassEncoderDrawIndexed(pass, idx_count, inst_count, 0, 0, 0);
 }
 
-static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, int do_readback, uint32_t bpr) {
+static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, uint32_t pass_flags, int do_readback, uint32_t bpr) {
     if (!g_host.device || !g_host.bind_group || !g_host.main_bind_group || ulen < UNIFORM_BYTES) return -1;
     g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, 0, uni, ulen);
     g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.uniform_buf, UNIFORM_BYTES, g_host.weather_params, sizeof(g_host.weather_params));
 
     WGPUCommandEncoder enc = g_api.wgpuDeviceCreateCommandEncoder(g_host.device, NULL);
 
-    float shadow_strength = 0.0f;
-    memcpy(&shadow_strength, uni + 232, sizeof(float));
-    if (shadow_strength > 0.001f && g_host.shadow_view && g_host.shadow_opaque_pipeline && g_host.shadow_cutout_pipeline) {
+    if ((pass_flags & 1u) && g_host.shadow_view && g_host.shadow_opaque_pipeline && g_host.shadow_cutout_pipeline) {
         WGPURenderPassDepthStencilAttachment sda = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
         sda.view = g_host.shadow_view; sda.depthLoadOp = WGPULoadOp_Clear;
         sda.depthStoreOp = WGPUStoreOp_Store; sda.depthClearValue = 1.0f;
@@ -919,14 +917,14 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     return 0;
 }
 
-int32_t wgpu_host_render_only(const uint8_t *uni, size_t ulen) {
-    int32_t rc = encode_and_submit(g_host.color_view, uni, ulen, 0, 0);
+int32_t wgpu_host_render_only(const uint8_t *uni, size_t ulen, uint32_t pass_flags) {
+    int32_t rc = encode_and_submit(g_host.color_view, uni, ulen, pass_flags, 0, 0);
     if (rc != 0) return rc;
     g_api.wgpuDevicePoll(g_host.device, WGPU_TRUE, NULL);
     return 0;
 }
 
-int32_t wgpu_host_render_frame(const uint8_t *uni, size_t ulen, uint8_t *out_bgra, size_t out_len, uint32_t bpr) {
+int32_t wgpu_host_render_frame(const uint8_t *uni, size_t ulen, uint32_t pass_flags, uint8_t *out_bgra, size_t out_len, uint32_t bpr) {
     if (!out_bgra || (uint64_t)out_len < g_host.readback_size) return -2;
     if (!g_host.readback_buf) {
         WGPUBufferDescriptor rbd = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -934,7 +932,7 @@ int32_t wgpu_host_render_frame(const uint8_t *uni, size_t ulen, uint8_t *out_bgr
         g_host.readback_buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &rbd);
         if (!g_host.readback_buf) return -9;
     }
-    int32_t rc = encode_and_submit(g_host.color_view, uni, ulen, 1, bpr);
+    int32_t rc = encode_and_submit(g_host.color_view, uni, ulen, pass_flags, 1, bpr);
     if (rc != 0) return rc;
     MapReq mreq = { -1, 0 };
     WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
@@ -975,7 +973,7 @@ int32_t wgpu_host_attach_window_win32(uint64_t hinstance, uint64_t hwnd) {
     return 0;
 }
 
-int32_t wgpu_host_present_window(const uint8_t *uni, size_t ulen) {
+int32_t wgpu_host_present_window(const uint8_t *uni, size_t ulen, uint32_t pass_flags) {
     if (!g_host.surface) return -1;
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     g_api.wgpuSurfaceGetCurrentTexture(g_host.surface, &st);
@@ -987,7 +985,7 @@ int32_t wgpu_host_present_window(const uint8_t *uni, size_t ulen) {
         return 0;
     }
     WGPUTextureView view = g_api.wgpuTextureCreateView(st.texture, NULL);
-    int32_t rc = encode_and_submit(view, uni, ulen, 0, 0);
+    int32_t rc = encode_and_submit(view, uni, ulen, pass_flags, 0, 0);
     g_api.wgpuTextureViewRelease(view);
     if (rc == 0) g_api.wgpuSurfacePresent(g_host.surface);
     g_api.wgpuTextureRelease(st.texture);
