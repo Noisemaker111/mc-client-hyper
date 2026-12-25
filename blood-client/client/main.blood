@@ -1364,6 +1364,8 @@ priv fn run_interactive_window_client(
         let ent_hit = raycast_entities(world, cam.position, cam.forward(), ent_max_d, conn.entity_id)
         let is_creative = conn.game_mode == 1u8
         if !ui_open {
+            if st.drop_pressed && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(if st.sprint { 3 } else { 4 }) }
+            if st.swap_offhand && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(6) }
             if conn.got_health && conn.health <= 0.0f32 && (st.lmb_clicked || st.up) && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_respawn_request()
             } else if st.lmb_clicked && ent_hit is .Some(eh) {
@@ -1474,20 +1476,16 @@ priv fn run_interactive_window_client(
             let _ = WgpuHost.clear_mesh_slot(CLOUDS_GPU_SLOT)
         }
 
-        let (w_bytes, w_cols, _w_snow) = build_weather_instances(
-            world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false,
-        )
+        let (w_bytes, w_cols, _w_snow) = build_weather_instances(world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false)
         let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
-        let (p_bytes, p_cnt, _pf, _ps, _pp) = build_world_particles(
-            world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec,
-        )
+        let (p_bytes, p_cnt, _pf, _ps, _pp) = build_world_particles(world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec)
         let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, p_bytes.view_of(), p_cnt)
 
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
         let chat_copy: Vec<str> = Vec.with_capacity(conn.chat_messages.len())
         for ci in 0u64..conn.chat_messages.len() { chat_copy.push(conn.chat_messages[ci].clone()) }
         let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
-        let is_uw = eye_blk == STATE_WATER || conn.air < 300
+        let is_uw = is_water_state(eye_blk) || conn.air < 300
         let win_nameplates = project_player_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
         upload_hud_state(HudState {
             width: cur_w, height: cur_h, selected_slot, fps: display_fps,
@@ -1516,8 +1514,9 @@ priv fn run_interactive_window_client(
             target_hit: target_after, blocks_broken, blocks_placed,
         }, assets.registry)
 
-        let (fog_s, fog_e) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
-        let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, atmo, sky, held_light, conn.rain_level, anim_time_sec, conn.thunder_level)
+        let (fog_s0, fog_e0) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
+        let (fog_s, fog_e, atmo_eff) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, atmo, assets.registry.biomes.colors_for(eye_bi))
+        let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, atmo_eff, sky, held_light, conn.rain_level, anim_time_sec, conn.thunder_level)
         let prc = WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
         if prc != 0 {
             write_line("error: present_window failed ($prc)")

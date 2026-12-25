@@ -21,7 +21,7 @@ typedef struct {
     uint32_t buttons_held;
     int32_t last_x, last_y;
     int closed, resized, captured, ldrag, cursor_hidden;
-    int lmb_clicked, rmb_clicked, toggle_fly, toggle_f3, toggle_inv, escape_pressed;
+    int lmb_clicked, rmb_clicked, toggle_fly, toggle_f3, toggle_inv, escape_pressed, drop_pressed, swap_offhand;
     int chat_mode;
     uint8_t chat_queue[64];
     uint32_t chat_len;
@@ -116,6 +116,8 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 } else if (wp == 'F') g_win.toggle_fly = 1;
                 else if (wp == 'E') g_win.toggle_inv = 1;
+                else if (wp == 'Q') g_win.drop_pressed = 1;
+                else if (wp == 'G') g_win.swap_offhand = 1;
                 else if (wp == VK_F3) g_win.toggle_f3 = 1;
                 else if (wp >= '1' && wp <= '9') g_win.hotbar_key = (uint32_t)(wp - '0');
             }
@@ -224,15 +226,10 @@ int32_t win32_window_poll(uint8_t *out, size_t out_len) {
         DispatchMessageW(&msg);
     }
     uint32_t flags =
-        (g_win.closed ? 1u : 0u) |
-        (g_win.resized ? 2u : 0u) |
-        (g_win.captured ? 4u : 0u) |
-        (g_win.lmb_clicked ? 8u : 0u) |
-        (g_win.rmb_clicked ? 16u : 0u) |
-        (g_win.toggle_fly ? 32u : 0u) |
-        (g_win.toggle_f3 ? 64u : 0u) |
-        (g_win.toggle_inv ? 128u : 0u) |
-        (g_win.escape_pressed ? 256u : 0u);
+        (g_win.closed ? 1u : 0u) | (g_win.resized ? 2u : 0u) | (g_win.captured ? 4u : 0u) |
+        (g_win.lmb_clicked ? 8u : 0u) | (g_win.rmb_clicked ? 16u : 0u) | (g_win.toggle_fly ? 32u : 0u) |
+        (g_win.toggle_f3 ? 64u : 0u) | (g_win.toggle_inv ? 128u : 0u) | (g_win.escape_pressed ? 256u : 0u) |
+        (g_win.drop_pressed ? 512u : 0u) | (g_win.swap_offhand ? 1024u : 0u);
     uint32_t cursor_xy = ((uint32_t)(g_win.last_x & 0xFFFF)) | (((uint32_t)(g_win.last_y & 0xFFFF)) << 16u);
     uint32_t vals[10] = {
         flags, g_win.keys, g_win.width, g_win.height,
@@ -240,12 +237,10 @@ int32_t win32_window_poll(uint8_t *out, size_t out_len) {
         (uint32_t)g_win.scroll_delta, g_win.hotbar_key,
         g_win.buttons_held, cursor_xy
     };
-    g_win.resized = 0;
-    g_win.mouse_dx = 0; g_win.mouse_dy = 0;
-    g_win.lmb_clicked = 0; g_win.rmb_clicked = 0;
-    g_win.toggle_fly = 0; g_win.toggle_f3 = 0;
-    g_win.toggle_inv = 0; g_win.escape_pressed = 0;
-    g_win.scroll_delta = 0; g_win.hotbar_key = 0;
+    g_win.resized = g_win.mouse_dx = g_win.mouse_dy = g_win.scroll_delta = 0;
+    g_win.lmb_clicked = g_win.rmb_clicked = g_win.toggle_fly = g_win.toggle_f3 = 0;
+    g_win.toggle_inv = g_win.escape_pressed = g_win.drop_pressed = g_win.swap_offhand = 0;
+    g_win.hotbar_key = 0;
     memcpy(out, vals, sizeof(vals));
     return g_win.closed ? 0 : 1;
 }

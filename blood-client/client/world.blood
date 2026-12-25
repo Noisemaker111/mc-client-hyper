@@ -108,6 +108,8 @@ pub struct VoxelWorld {
     pub chunk_gpu_slots: Map<ChunkColKey, ChunkGpuSlots>
     pub chunk_stats: Map<ChunkColKey, ChunkRenderStats>
     pub slot_bounds: Vec<ChunkSlotBounds>
+    pub free_gpu_slots: Vec<ChunkGpuSlots>
+    pub cleared_gpu_slots: Vec<u32>
     pub next_gpu_slot: u32
     pub entities: Map<i32, RemoteEntity>
     pub entity_names: Map<i32, str>
@@ -144,6 +146,8 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         chunk_gpu_slots: Map.new(),
         chunk_stats: Map.new(),
         slot_bounds: Vec.with_capacity(256u64),
+        free_gpu_slots: Vec.new(),
+        cleared_gpu_slots: Vec.new(),
         next_gpu_slot: 1u32,
         entities: Map.new(),
         entity_names: Map.new(),
@@ -182,6 +186,8 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.chunk_gpu_slots = Map.new()
     world.chunk_stats = Map.new()
     world.slot_bounds.clear()
+    world.free_gpu_slots.clear()
+    world.cleared_gpu_slots.clear()
     world.next_gpu_slot = 1u32
     world.entities = Map.new()
     world.entity_names = Map.new()
@@ -966,6 +972,12 @@ priv fn get_or_alloc_gpu_slots(mut world: VoxelWorld, col: ChunkColKey) -> Optio
     if world.chunk_gpu_slots.lookup(col) is .Some(slots) {
         return .Some(slots)
     }
+    if world.free_gpu_slots.len() > 0u64 {
+        if (try world.free_gpu_slots.pop()) is .Ok(reused) {
+            world.chunk_gpu_slots.insert(col, reused)
+            return .Some(reused)
+        }
+    }
     if world.next_gpu_slot + 2u32 > MAX_CHUNK_GPU_SLOTS {
         return .None
     }
@@ -977,6 +989,37 @@ priv fn get_or_alloc_gpu_slots(mut world: VoxelWorld, col: ChunkColKey) -> Optio
     world.next_gpu_slot += 3u32
     world.chunk_gpu_slots.insert(col, slots)
     .Some(slots)
+}
+
+/// Unloads a chunk column `(cx, cz)` on `S2C_FORGET_LEVEL_CHUNK (0x21)`, reclaiming its
+/// sections, bounds, and 3-pass GPU slots for reuse when walking across a live server.
+/// @derived net/minecraft/client/multiplayer/ClientChunkCache
+pub fn VoxelWorld.unload_chunk(mut world: VoxelWorld, cx: i32, cz: i32) -> bool {
+    let col = ChunkColKey { cx, cz }
+    if !world.loaded_chunks.contains(col) { return false }
+    if world.column_ys.remove(col) is .Some(ys) {
+        for i in 0u64..ys.len() { let _ = world.sections.remove(SectionKey { cx, sy: ys[i], cz }) }
+    }
+    let _ = world.loaded_chunks.remove(col)
+    let _ = world.dirty_chunks.remove(col)
+    let _ = world.light_dirty_chunks.remove(col)
+    let _ = world.chunk_stats.remove(col)
+    if world.chunk_gpu_slots.remove(col) is .Some(slots) {
+        let kept: Vec<ChunkSlotBounds> = Vec.with_capacity(world.slot_bounds.len())
+        for i in 0u64..world.slot_bounds.len() {
+            if world.slot_bounds[i].opaque_slot != slots.opaque_slot { kept.push(world.slot_bounds[i]) }
+        }
+        world.slot_bounds = kept
+        world.cleared_gpu_slots.push(slots.opaque_slot)
+        world.cleared_gpu_slots.push(slots.cutout_slot)
+        world.cleared_gpu_slots.push(slots.translucent_slot)
+        world.free_gpu_slots.push(slots)
+    }
+    mark_loaded_neighbor_dirty(mut world, cx - 1, cz)
+    mark_loaded_neighbor_dirty(mut world, cx + 1, cz)
+    mark_loaded_neighbor_dirty(mut world, cx, cz - 1)
+    mark_loaded_neighbor_dirty(mut world, cx, cz + 1)
+    true
 }
 
 /// Returns aggregate mesh totals across all uploaded chunk columns, avatars, and 3D clouds.
@@ -1335,7 +1378,13 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
 {
     if world.gpu_clear_needed {
         let _ = WgpuHost.clear_all_meshes()
+        world.cleared_gpu_slots.clear()
         world.gpu_clear_needed = false
+    } else if world.cleared_gpu_slots.len() > 0u64 {
+        for i in 0u64..world.cleared_gpu_slots.len() {
+            let _ = WgpuHost.clear_mesh_slot(world.cleared_gpu_slots[i])
+        }
+        world.cleared_gpu_slots.clear()
     }
     let uploaded: u64 = 0u64
     let sections_meshed: u64 = 0u64

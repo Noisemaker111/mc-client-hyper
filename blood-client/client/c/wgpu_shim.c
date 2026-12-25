@@ -122,7 +122,7 @@ typedef struct {
     WGPUBuffer uniform_buf, readback_buf;
     WGPUBuffer unit_vbo[2], unit_ibo[2], inst_buf[2], hud_vbo, hud_ibo;
     uint32_t inst_count[2], hud_index_count;
-    uint64_t inst_cap[2];
+    uint64_t inst_cap[2], hud_vbo_cap, hud_ibo_cap;
     WGPUTexture atlas_tex, color_tex, depth_tex, shadow_tex;
     WGPUTextureView atlas_view, color_view, depth_view, shadow_view;
     WGPUSampler sampler, shadow_sampler;
@@ -212,11 +212,24 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *u1, void *u2) 
 
 static WGPUBuffer create_buf(uint64_t size, WGPUBufferUsage usage, const void *data, size_t dlen) {
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    bd.size = size;
-    bd.usage = usage | WGPUBufferUsage_CopyDst;
+    bd.size = size; bd.usage = usage | WGPUBufferUsage_CopyDst;
     WGPUBuffer buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &bd);
     if (buf && data && dlen > 0) g_api.wgpuQueueWriteBuffer(g_host.queue, buf, 0, data, dlen);
     return buf;
+}
+
+/* @derived com/mojang/blaze3d/vertex/VertexBuffer */
+static int upload_dynamic_buf(WGPUBuffer *buf, uint64_t *cap, uint64_t min_cap, WGPUBufferUsage usage, const uint8_t *data, size_t dlen) {
+    uint64_t need = ((uint64_t)dlen + 3u) & ~3u;
+    if (!*buf || need > *cap) {
+        if (*buf) g_api.wgpuBufferRelease(*buf);
+        uint64_t ncap = need < min_cap ? min_cap : need;
+        *buf = create_buf(ncap, usage, NULL, 0);
+        if (!*buf) { *cap = 0; return 0; }
+        *cap = ncap;
+    }
+    g_api.wgpuQueueWriteBuffer(g_host.queue, *buf, 0, data, (size_t)need);
+    return 1;
 }
 
 static void release_mesh_slot(uint32_t slot) {
@@ -299,17 +312,11 @@ static void configure_attached_surface(void) {
 int32_t wgpu_host_clear_all_meshes(void) {
     if (!g_api.lib) { g_host.max_slot_used = 0; return 0; }
     for (uint32_t i = 0; i < g_host.max_slot_used && i < MAX_MESH_SLOTS; i++) release_mesh_slot(i);
-    for (uint32_t i = 0; i < g_host.vbo_page_count; i++) {
-        if (g_host.vbo_pages[i].buf) g_api.wgpuBufferRelease(g_host.vbo_pages[i].buf);
-    }
-    for (uint32_t i = 0; i < g_host.ibo_page_count; i++) {
-        if (g_host.ibo_pages[i].buf) g_api.wgpuBufferRelease(g_host.ibo_pages[i].buf);
-    }
+    for (uint32_t i = 0; i < g_host.vbo_page_count; i++) if (g_host.vbo_pages[i].buf) g_api.wgpuBufferRelease(g_host.vbo_pages[i].buf);
+    for (uint32_t i = 0; i < g_host.ibo_page_count; i++) if (g_host.ibo_pages[i].buf) g_api.wgpuBufferRelease(g_host.ibo_pages[i].buf);
     memset(g_host.vbo_pages, 0, sizeof(g_host.vbo_pages));
     memset(g_host.ibo_pages, 0, sizeof(g_host.ibo_pages));
-    g_host.vbo_page_count = 0;
-    g_host.ibo_page_count = 0;
-    g_host.max_slot_used = 0;
+    g_host.vbo_page_count = g_host.ibo_page_count = g_host.max_slot_used = 0;
     return 0;
 }
 
@@ -320,9 +327,7 @@ int32_t wgpu_host_shutdown(void) {
         g_host.hud_ibo, g_host.hud_vbo, g_host.inst_buf[0], g_host.inst_buf[1],
         g_host.unit_vbo[0], g_host.unit_ibo[0], g_host.unit_vbo[1], g_host.unit_ibo[1], g_host.uniform_buf
     };
-    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
-        if (bufs[i]) g_api.wgpuBufferRelease(bufs[i]);
-    }
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) if (bufs[i]) g_api.wgpuBufferRelease(bufs[i]);
     if (g_host.surface) g_api.wgpuSurfaceRelease(g_host.surface);
     release_render_targets();
     if (g_host.main_bind_group) g_api.wgpuBindGroupRelease(g_host.main_bind_group);
@@ -338,16 +343,12 @@ int32_t wgpu_host_shutdown(void) {
         g_host.translucent_pipeline, g_host.cutout_pipeline, g_host.pipeline,
         g_host.sky_pipeline, g_host.shadow_cutout_pipeline, g_host.shadow_opaque_pipeline
     };
-    for (size_t i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
-        if (pipes[i]) g_api.wgpuRenderPipelineRelease(pipes[i]);
-    }
+    for (size_t i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) if (pipes[i]) g_api.wgpuRenderPipelineRelease(pipes[i]);
     if (g_host.main_pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.main_pipe_layout);
     if (g_host.pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.pipe_layout);
     if (g_host.main_bgl) g_api.wgpuBindGroupLayoutRelease(g_host.main_bgl);
     if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
-    for (uint32_t i = 0; i < NUM_SHADERS; i++) {
-        if (g_host.shaders[i]) g_api.wgpuShaderModuleRelease(g_host.shaders[i]);
-    }
+    for (uint32_t i = 0; i < NUM_SHADERS; i++) if (g_host.shaders[i]) g_api.wgpuShaderModuleRelease(g_host.shaders[i]);
     if (g_host.queue) g_api.wgpuQueueRelease(g_host.queue);
     if (g_host.device) g_api.wgpuDeviceRelease(g_host.device);
     if (g_host.adapter) g_api.wgpuAdapterRelease(g_host.adapter);
@@ -723,13 +724,10 @@ int32_t wgpu_host_set_pass_draw_list(uint32_t pass_id, const uint8_t *slots_le, 
 
 int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen, uint32_t icount) {
     if (!g_host.device) return -1;
-    if (g_host.hud_ibo) { g_api.wgpuBufferRelease(g_host.hud_ibo); g_host.hud_ibo = NULL; }
-    if (g_host.hud_vbo) { g_api.wgpuBufferRelease(g_host.hud_vbo); g_host.hud_vbo = NULL; }
     g_host.hud_index_count = 0;
     if (icount == 0 || !verts || !inds || !vlen || !ilen) return 0;
-    g_host.hud_vbo = create_buf((vlen + 3u) & ~3u, WGPUBufferUsage_Vertex, verts, vlen);
-    g_host.hud_ibo = create_buf((ilen + 3u) & ~3u, WGPUBufferUsage_Index, inds, ilen);
-    if (!g_host.hud_vbo || !g_host.hud_ibo) return -2;
+    if (!upload_dynamic_buf(&g_host.hud_vbo, &g_host.hud_vbo_cap, 32768u, WGPUBufferUsage_Vertex, verts, vlen)) return -2;
+    if (!upload_dynamic_buf(&g_host.hud_ibo, &g_host.hud_ibo_cap, 8192u, WGPUBufferUsage_Index, inds, ilen)) return -2;
     g_host.hud_index_count = icount;
     return 0;
 }
@@ -737,15 +735,10 @@ int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *i
 int32_t wgpu_host_upload_instances(uint32_t kind, const uint8_t *instances, size_t ilen, uint32_t count) {
     if (!g_host.device || kind >= 2u) return -1;
     if (count == 0 || !instances || ilen < (size_t)count * 32u) { g_host.inst_count[kind] = 0; return 0; }
-    uint64_t need = ((uint64_t)count * 32u + 3u) & ~3u;
-    if (!g_host.inst_buf[kind] || need > g_host.inst_cap[kind]) {
-        if (g_host.inst_buf[kind]) g_api.wgpuBufferRelease(g_host.inst_buf[kind]);
-        uint64_t ncap = need < 32768u ? 32768u : need;
-        g_host.inst_buf[kind] = create_buf(ncap, WGPUBufferUsage_Vertex, NULL, 0);
-        if (!g_host.inst_buf[kind]) { g_host.inst_cap[kind] = 0; g_host.inst_count[kind] = 0; return -2; }
-        g_host.inst_cap[kind] = ncap;
+    if (!upload_dynamic_buf(&g_host.inst_buf[kind], &g_host.inst_cap[kind], 32768u, WGPUBufferUsage_Vertex, instances, (size_t)count * 32u)) {
+        g_host.inst_count[kind] = 0;
+        return -2;
     }
-    g_api.wgpuQueueWriteBuffer(g_host.queue, g_host.inst_buf[kind], 0, instances, (size_t)need);
     g_host.inst_count[kind] = count;
     return 0;
 }
@@ -924,30 +917,30 @@ int32_t wgpu_host_render_frame(const uint8_t *uni, size_t ulen, uint32_t pass_fl
     return 0;
 }
 
-int32_t wgpu_host_attach_window_xlib(uint64_t display_ptr, uint64_t window_id) {
-    if (!g_host.instance || !g_host.device || !display_ptr || !window_id) return -1;
+/* @derived com/mojang/blaze3d/platform/Window */
+static int32_t attach_surface_chain(const WGPUChainedStruct *chain) {
+    if (!g_host.instance || !g_host.device) return -1;
     if (g_host.surface) g_api.wgpuSurfaceRelease(g_host.surface);
-    WGPUSurfaceSourceXlibWindow xsrc = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
-    xsrc.display = (void *)(uintptr_t)display_ptr; xsrc.window = window_id;
     WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
-    sdesc.nextInChain = &xsrc.chain;
+    sdesc.nextInChain = chain;
     g_host.surface = g_api.wgpuInstanceCreateSurface(g_host.instance, &sdesc);
     if (!g_host.surface) return -2;
     configure_attached_surface();
     return 0;
 }
 
+int32_t wgpu_host_attach_window_xlib(uint64_t display_ptr, uint64_t window_id) {
+    if (!display_ptr || !window_id) return -1;
+    WGPUSurfaceSourceXlibWindow xsrc = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
+    xsrc.display = (void *)(uintptr_t)display_ptr; xsrc.window = window_id;
+    return attach_surface_chain(&xsrc.chain);
+}
+
 int32_t wgpu_host_attach_window_win32(uint64_t hinstance, uint64_t hwnd) {
-    if (!g_host.instance || !g_host.device || !hwnd) return -1;
-    if (g_host.surface) g_api.wgpuSurfaceRelease(g_host.surface);
+    if (!hwnd) return -1;
     WGPUSurfaceSourceWindowsHWND wsrc = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
     wsrc.hinstance = (void *)(uintptr_t)hinstance; wsrc.hwnd = (void *)(uintptr_t)hwnd;
-    WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
-    sdesc.nextInChain = &wsrc.chain;
-    g_host.surface = g_api.wgpuInstanceCreateSurface(g_host.instance, &sdesc);
-    if (!g_host.surface) return -2;
-    configure_attached_surface();
-    return 0;
+    return attach_surface_chain(&wsrc.chain);
 }
 
 int32_t wgpu_host_present_window(const uint8_t *uni, size_t ulen, uint32_t pass_flags) {

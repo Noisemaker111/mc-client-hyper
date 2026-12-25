@@ -188,6 +188,18 @@ pub fn McClientConn.send_respawn_request(mut conn: McClientConn) -> bool needs {
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
+/// Decodes Play S2C `ForgetLevelChunk` (`0x21`, protocol 767): big-endian `i64` `ChunkPos.asLong(cx, cz)`
+/// where `cx` is the low 32 bits and `cz` is the high 32 bits (`ChunkPos.getX` / `ChunkPos.getZ`).
+/// @derived net/minecraft/network/protocol/game/ClientboundForgetLevelChunkPacket & net/minecraft/world/level/ChunkPos
+pub fn decode_forget_chunk_packet(raw: [u8]) -> (i32, i32) {
+    if raw.len() < 8u64 { return (0, 0) }
+    let hi: u32 = (raw[0u64].to_u32() << 24u32) | (raw[1u64].to_u32() << 16u32)
+        | (raw[2u64].to_u32() << 8u32) | raw[3u64].to_u32()
+    let lo: u32 = (raw[4u64].to_u32() << 24u32) | (raw[5u64].to_u32() << 16u32)
+        | (raw[6u64].to_u32() << 8u32) | raw[7u64].to_u32()
+    (lo.to_i32(), hi.to_i32())
+}
+
 /// Sends Play C2S `PlayerAction (0x24)` for `DROP_ITEM (4)`, `DROP_ALL_ITEMS (3)`, or `SWAP_ITEM_WITH_OFFHAND (6)`.
 /// @derived net/minecraft/network/protocol/game/ServerboundPlayerActionPacket & net/minecraft/client/multiplayer/ClientLevel
 pub fn McClientConn.send_inventory_action(mut conn: McClientConn, action_status: i32) -> bool needs { std.sys.Net } {
@@ -210,7 +222,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert resp.len() == 1u64 && resp[0u64] == 0u8
 
     let w = VoxelWorld.new()
-    let reg = make_test_assets().registry
+    let reg = make_minimal_physics_registry()
     let cont = ContainerScreenState.new()
     let sc = std.bytes.Bytes.with_capacity(64u64)
     sc.push_byte(0u8)
@@ -247,4 +259,22 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert hit is .Some(h) && h.entity_id == 10 && h.entity_type == ENTITY_TYPE_COW
     let miss = raycast_entities(w, phys.eye_pos(), math.Vec3.new(0.0f32, 0.0f32, 1.0f32), ENTITY_REACH_BLOCKS, 1)
     assert miss.is_none()
+
+    // S2C_FORGET_LEVEL_CHUNK (0x21) ChunkPos.asLong(cx=-3, cz=5) decoding & chunk/GPU-slot reclamation
+    let fp = std.bytes.Bytes.with_capacity(8u64)
+    let packed_pos: i64 = (((5i64) << 32i64) | ((-3i32).to_u32().to_i64()))
+    mc_write_i64_be(mut fp, packed_pos)
+    let (fcx, fcz) = decode_forget_chunk_packet(fp.view_of())
+    assert fcx == -3 && fcz == 5
+    assert w.loaded_chunks.contains(ChunkColKey { cx: 0, cz: 0 })
+    assert w.unload_chunk(0, 0) && !w.loaded_chunks.contains(ChunkColKey { cx: 0, cz: 0 })
+    assert !w.unload_chunk(0, 0)
+
+    // Vanilla 1.21.1 underwater fog override (biome-derived water tint)
+    let base_atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
+    let base_wc = reg.biomes.colors_for(BIOME_PLAINS)
+    let (fs_dry, fe_dry, _a_dry) = apply_underwater_fog(false, 40.0f32, 96.0f32, base_atmo, base_wc)
+    assert fs_dry == 40.0f32 && fe_dry == 96.0f32
+    let (fs_uw, fe_uw, a_uw) = apply_underwater_fog(true, 40.0f32, 96.0f32, base_atmo, base_wc)
+    assert fs_uw == -8.0f32 && fe_uw == 48.0f32 && a_uw.fog_b > a_uw.fog_r
 }
