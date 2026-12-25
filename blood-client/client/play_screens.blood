@@ -1248,3 +1248,142 @@ pub fn layout_options_screen_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry)
 pub fn compute_container_screen_origin(gui_w: i32, gui_h: i32, image_w: i32, image_h: i32) -> (i32, i32) {
     ((gui_w - image_w) / 2, (gui_h - image_h) / 2)
 }
+
+/// Pushes a solid RGBA quad in pixel coordinates onto `mesh` for Mojang menu screen rendering.
+/// @derived net/minecraft/client/gui/GuiGraphics.fill
+priv fn push_menu_quad(mut mesh: HudMesh, sw: f32, sh: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, g: f32, b: f32, a: f32) {
+    let base = mesh.vertices.len().to_u32()
+    let nx0 = (x0 / sw) * 2.0f32 - 1.0f32
+    let nx1 = (x1 / sw) * 2.0f32 - 1.0f32
+    let ny0 = 1.0f32 - (y0 / sh) * 2.0f32
+    let ny1 = 1.0f32 - (y1 / sh) * 2.0f32
+    mesh.vertices.push(HudVertex { x: nx0, y: ny0, r, g, b, a, u: -1.0f32, v: 0.0f32 })
+    mesh.vertices.push(HudVertex { x: nx1, y: ny0, r, g, b, a, u: -1.0f32, v: 0.0f32 })
+    mesh.vertices.push(HudVertex { x: nx1, y: ny1, r, g, b, a, u: -1.0f32, v: 0.0f32 })
+    mesh.vertices.push(HudVertex { x: nx0, y: ny1, r, g, b, a, u: -1.0f32, v: 0.0f32 })
+    mesh.indices.push(base); mesh.indices.push(base + 1u32); mesh.indices.push(base + 2u32)
+    mesh.indices.push(base); mesh.indices.push(base + 2u32); mesh.indices.push(base + 3u32)
+}
+
+/// Renders one Mojang `TitleScreen` or `OptionsScreen` headless frame via `WgpuHost` (`--headless --screen title|options`).
+/// @derived net/minecraft/client/gui/screens/TitleScreen & net/minecraft/client/gui/screens/options/OptionsScreen
+pub fn maybe_run_headless_screen(args: [str]) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, WgpuHost }
+{
+    let screen_name: str = ""
+    let assets_path: str = ""
+    let width: u32 = 1280u32
+    let height: u32 = 720u32
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--screen" && i + 1u64 < args.len() {
+            screen_name = args[i + 1u64].clone(); i += 2u64
+        } else if args[i] == "--assets" && i + 1u64 < args.len() {
+            assets_path = args[i + 1u64].clone(); i += 2u64
+        } else if args[i] == "--width" && i + 1u64 < args.len() {
+            let w_opt: Option<i64> = try std.num.parse_i64(args[i + 1u64])
+            if w_opt is .Some(v) && v > 0i64 { width = v.to_u32() }
+            i += 2u64
+        } else if args[i] == "--height" && i + 1u64 < args.len() {
+            let h_opt: Option<i64> = try std.num.parse_i64(args[i + 1u64])
+            if h_opt is .Some(v) && v > 0i64 { height = v.to_u32() }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    if screen_name.is_empty() { return .None }
+    let assets = try { load_vanilla_assets_from_jar(assets_path)? } catch { _ => return .Some(10u8) }
+    if init_wgpu_renderer(width, height) != 0 { return .Some(11u8) }
+    let _ = WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h)
+
+    let sw = width.to_f32()
+    let sh = height.to_f32()
+    let gui_scale = 2.0f32
+    let gui_w = (width / 2u32).to_i32()
+    let gui_h = (height / 2u32).to_i32()
+    let is_options = screen_name == "options"
+    let widgets = if is_options {
+        layout_options_screen_widgets(gui_w, gui_h, assets.registry)
+    } else {
+        layout_title_screen_widgets(gui_w, gui_h, assets.registry)
+    }
+
+    let mesh = HudMesh { vertices: [], indices: [] }
+    // Real Mojang Trial Chambers panorama (`assets/minecraft/textures/gui/title/background/panorama_0.png`)
+    let bg_scale = if is_options { 0.75f32 } else { 1.0f32 }
+    let drew_pano = false
+    if !assets_path.is_empty() {
+        let jar_res = try std.sys.Fs.read(assets_path)
+        if jar_res is .Ok(jar_bytes) {
+            let opts = jar_zip_options()
+            if (try zip.Archive.from_bytes_with(jar_bytes.view_of(), opts)) is .Ok(arc) {
+                let sc = zip.DecodeScratch.new()
+                let rb: Vec<u8> = Vec.with_capacity(65536u64)
+                if decode_jar_png_into(arc, opts, mut sc, mut rb, "assets/minecraft/textures/gui/title/background/panorama_0.png") is .Some(pano) {
+                    let cols: u32 = 32u32
+                    let rows: u32 = 18u32
+                    let cw = sw / cols.to_f32()
+                    let ch = sh / rows.to_f32()
+                    for ry in 0u32..rows {
+                        let py = ((ry * pano.h + pano.h / 2u32) / rows) % pano.h
+                        for rx in 0u32..cols {
+                            let px = ((rx * pano.w + pano.w / 2u32) / cols) % pano.w
+                            let off = (py * pano.w + px).to_u64() * 4u64
+                            if off + 3u64 < pano.pixels.len() {
+                                let pr = (pano.pixels[off].to_f32() / 255.0f32) * bg_scale
+                                let pg = (pano.pixels[off + 1u64].to_f32() / 255.0f32) * bg_scale
+                                let pb = (pano.pixels[off + 2u64].to_f32() / 255.0f32) * bg_scale
+                                push_menu_quad(mut mesh, sw, sh, rx.to_f32() * cw, ry.to_f32() * ch, (rx + 1u32).to_f32() * cw, (ry + 1u32).to_f32() * ch, pr, pg, pb, 1.0f32)
+                            }
+                        }
+                    }
+                    drew_pano = true
+                }
+            }
+        }
+    }
+    if !drew_pano {
+        push_menu_quad(mut mesh, sw, sh, 0.0f32, 0.0f32, sw, sh, 0.384f32 * bg_scale, 0.435f32 * bg_scale, 0.443f32 * bg_scale, 1.0f32)
+    }
+    if !is_options {
+        // TitleScreen MINECRAFT logo (`LogoRenderer`: y=30..74 in GUI coords, dark carved stone lettering)
+        let lx0 = ((gui_w / 2 - 137).to_f32()) * gui_scale
+        let lx1 = ((gui_w / 2 + 137).to_f32()) * gui_scale
+        push_menu_quad(mut mesh, sw, sh, lx0, 30.0f32 * gui_scale, lx1, 74.0f32 * gui_scale, 0.34f32, 0.35f32, 0.36f32, 0.90f32)
+        // Bottom-left version ("Minecraft 1.21.1") and bottom-right copyright ("Copyright Mojang AB. Do not distribute!")
+        let ver_s = "Minecraft 1.21.1"
+        let cpy_s = "Copyright Mojang AB. Do not distribute!"
+        let cpy_w = mc_text_width(cpy_s, gui_scale, assets.registry)
+        push_mc_text(mut mesh.vertices, mut mesh.indices, sw, sh, 4.0f32, sh - 20.0f32, gui_scale, ver_s, 0.96f32, 0.96f32, 0.96f32, 1.0f32, true, assets.registry)
+        push_mc_text(mut mesh.vertices, mut mesh.indices, sw, sh, sw - cpy_w - 4.0f32, sh - 20.0f32, gui_scale, cpy_s, 0.96f32, 0.96f32, 0.96f32, 1.0f32, true, assets.registry)
+    }
+    for wi in 0u64..widgets.len() {
+        let w = widgets[wi]
+        let x0 = w.x.to_f32() * gui_scale
+        let y0 = w.y.to_f32() * gui_scale
+        let x1 = (w.x + w.w).to_f32() * gui_scale
+        let y1 = (w.y + w.h).to_f32() * gui_scale
+        if w.h >= 18 {
+            // Mojang stone button border + fill
+            push_menu_quad(mut mesh, sw, sh, x0, y0, x1, y1, 0.08f32, 0.08f32, 0.08f32, 1.0f32)
+            push_menu_quad(mut mesh, sw, sh, x0 + 2.0f32, y0 + 2.0f32, x1 - 2.0f32, y1 - 2.0f32, 0.44f32, 0.45f32, 0.45f32, 1.0f32)
+            push_menu_quad(mut mesh, sw, sh, x0 + 2.0f32, y0 + 2.0f32, x1 - 2.0f32, y0 + 4.0f32, 0.62f32, 0.63f32, 0.63f32, 1.0f32)
+        }
+        let tw = mc_text_width(w.text.clone(), gui_scale, assets.registry)
+        let tx = x0 + ((x1 - x0) - tw) * 0.5f32
+        let ty = y0 + ((y1 - y0) - 8.0f32 * gui_scale) * 0.5f32
+        push_mc_text(mut mesh.vertices, mut mesh.indices, sw, sh, tx, ty, gui_scale, w.text, 0.96f32, 0.96f32, 0.96f32, 1.0f32, true, assets.registry)
+    }
+
+    let vb = pack_hud_vertices_bytes(mesh.vertices.view_of())
+    let ib = pack_indices_bytes(mesh.indices.view_of())
+    let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), mesh.indices.len().to_u32())
+    let cam = Camera.from_angles(math.Vec3.new(0.0f32, 80.0f32, 0.0f32), 0.0f32, 0.0f32, width, height)
+    let sky = compute_sky_cycle(6000i64, 0.0f32)
+    let atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
+    let uni = pack_frame_uniforms_gpu(cam, sky.sun_dir, 57.6f32, 64.0f32, atmo, sky, HeldLightParams.none(), 0.0f32, 0.0f32, 0.0f32)
+    let rc = WgpuHost.render_only(uni.view_of(), 0u32)
+    let _ = WgpuHost.shutdown()
+    .Some(if rc == 0 { 0u8 } else { 12u8 })
+}

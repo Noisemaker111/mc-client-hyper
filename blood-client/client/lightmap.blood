@@ -157,6 +157,27 @@ pub fn load_vanilla_biome_registry_from_jar(jar_path: str) -> VanillaBiomeRegist
     VanillaBiomeRegistry { wire_to_kind: w2k, wire_sky_hex: wsky, wire_fog_hex: wfog, wire_water_hex: wwater, wire_temp: wtemp, wire_identity: wid }
 }
 
+/// Returns the Vanilla 1.21.1 `BiomeKind` for an alphabetical `minecraft:core` protocol biome ID (`0..63`)
+/// when the server relies on `KnownPacks` (`minecraft:core 1.21.1`) instead of resending `RegistryData`.
+/// @derived net/minecraft/world/level/biome/Biomes & data/minecraft/worldgen/biome/plains.json
+pub fn vanilla_biome_kind_for_wire_id(wire_id: i32) -> u8 {
+    if wire_id < 0 || wire_id >= 64 { return BIOME_PLAINS }
+    let names: [str; 64] = [
+        "badlands", "bamboo_jungle", "basalt_deltas", "beach", "birch_forest", "cherry_grove",
+        "cold_ocean", "crimson_forest", "dark_forest", "deep_cold_ocean", "deep_dark", "deep_frozen_ocean",
+        "deep_lukewarm_ocean", "deep_ocean", "desert", "dripstone_caves", "end_barrens", "end_highlands",
+        "end_midlands", "eroded_badlands", "flower_forest", "forest", "frozen_ocean", "frozen_peaks",
+        "frozen_river", "grove", "ice_spikes", "jagged_peaks", "jungle", "lukewarm_ocean",
+        "lush_caves", "mangrove_swamp", "meadow", "mushroom_fields", "nether_wastes", "ocean",
+        "old_growth_birch_forest", "old_growth_pine_taiga", "old_growth_spruce_taiga", "plains", "river", "savanna",
+        "savanna_plateau", "small_end_islands", "snowy_beach", "snowy_plains", "snowy_slopes", "snowy_taiga",
+        "soul_sand_valley", "sparse_jungle", "stony_peaks", "stony_shore", "sunflower_plains", "swamp",
+        "taiga", "the_end", "the_void", "warm_ocean", "warped_forest", "windswept_forest",
+        "windswept_gravelly_hills", "windswept_hills", "windswept_savanna", "wooded_badlands",
+    ]
+    biome_name_to_kind(names[wire_id.to_u64()])
+}
+
 /// Returns the Vanilla 1.21.1 alphabetical `minecraft:worldgen/biome` protocol ID for a biome name.
 /// @derived net/minecraft/world/level/biome/Biomes
 pub fn vanilla_biome_wire_id_by_name(name: str) -> u8 {
@@ -503,15 +524,16 @@ pub fn build_vanilla_lightmap_rgba16x16(
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Converts loaded chunk count into Mojang chunk render distance (`4..32`).
+/// Converts loaded chunk count (`~(2*rd + 1)^2` Mojang chunk cache) into chunk render distance (`4..32`).
 /// @derived net/minecraft/client/Options
 pub fn render_dist_chunks_from_loaded(loaded_chunks: u64) -> u32 {
     if loaded_chunks == 0u64 { return 4u32 }
     let side = std.f32.sqrt(loaded_chunks.to_f32())
-    let half = (side * 0.5f32 + 0.5f32).to_u32()
-    if half < 4u32 { return 4u32 }
-    if half > 32u32 { return 32u32 }
-    half
+    let raw = (side - 1.0f32) * 0.5f32
+    if raw < 4.0f32 { return 4u32 }
+    let rd = raw.to_u32()
+    if rd > 32u32 { return 32u32 }
+    rd
 }
 
 /// Applies exact Mojang 1.21.1 `ClientLevel.getSkyColor` & `FogRenderer.setupColor` RGB channels

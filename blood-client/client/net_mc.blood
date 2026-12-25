@@ -1123,9 +1123,9 @@ pub fn apply_game_event_packet(
     false
 }
 
-/// Extracts `(entity_id, game_mode, dimension_u8)` from Play S2C `Login` (`0x2B`).
-pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8) {
-    let .Ok((eid, p1)) = try mc_read_i32_be(raw, 0u64) else { return (0, 0u8, DIM_OVERWORLD) }
+/// Extracts `(entity_id, game_mode, dimension_u8, view_distance)` from Play S2C `Login` (`0x2B`).
+pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8, u8) {
+    let .Ok((eid, p1)) = try mc_read_i32_be(raw, 0u64) else { return (0, 0u8, DIM_OVERWORLD, 0u8) }
     let res = try {
         let (_hardcore, p2) = mc_read_u8(raw, p1)?
         let (dim_cnt, cur) = mc_read_varint(raw, p2)?
@@ -1135,7 +1135,7 @@ pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8) {
             cur = np
         }
         let (_maxp, c1) = mc_read_varint(raw, cur)?
-        let (_vd, c2) = mc_read_varint(raw, c1)?
+        let (vd, c2) = mc_read_varint(raw, c1)?
         let (_sd, c3) = mc_read_varint(raw, c2)?
         let (_rd, c4) = mc_read_u8(raw, c3)?
         let (_rs, c5) = mc_read_u8(raw, c4)?
@@ -1144,13 +1144,14 @@ pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8) {
         let (dn2, c8) = mc_read_string(raw, c7)?
         let (_seed, c9) = mc_read_i64_be(raw, c8)?
         let (gm, _c10) = mc_read_u8(raw, c9)?
-        (gm, parse_dimension_id(dn2))
+        let vd_u8: u8 = if vd >= 2 && vd <= 32 { vd.to_u8() } else { 0u8 }
+        (gm, parse_dimension_id(dn2), vd_u8)
     }
-    let (gm, dim) = match res {
+    let (gm, dim, vd_u8) = match res {
         .Ok(v) => v,
-        .Err(_) => (0u8, DIM_OVERWORLD),
+        .Err(_) => (0u8, DIM_OVERWORLD, 0u8),
     }
-    (eid, gm, dim)
+    (eid, gm, dim, vd_u8)
 }
 
 /// Decodes Play S2C `Respawn` (`0x47`, protocol 767 `CommonPlayerSpawnInfo` + `data_kept`),
@@ -1341,7 +1342,7 @@ priv fn map_wire_biome_id(biome_reg: [u8], wire_id: i32) -> u8 {
     if wire_id >= 0 && wire_id.to_u64() < biome_reg.len() {
         return biome_reg[wire_id.to_u64()]
     }
-    BIOME_PLAINS
+    vanilla_biome_kind_for_wire_id(wire_id)
 }
 
 /// Decodes a 1.21.1 `4x4x4` biome paletted container into `chunk.biomes` (`64` `BiomeKind` cells),
@@ -2705,11 +2706,9 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
             } else if conn.phase == ClientPhase.Play {
                 if frame.packet_id == S2C_PLAY_LOGIN {
                     if raw.len() >= 4u64 {
-                        let (eid, gm, dim) = parse_play_login_fields(raw)
-                        conn.entity_id = eid
-                        conn.game_mode = gm
-                        conn.dimension = dim
-                        world.dimension = dim
+                        let (eid, gm, dim, vd) = parse_play_login_fields(raw)
+                        conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim
+                        if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
                     }
                 } else if frame.packet_id == S2C_RESPAWN {
                     if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk)) {

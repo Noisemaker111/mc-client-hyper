@@ -119,14 +119,13 @@ fn star_hash(cell: vec3<f32>) -> f32 {
   let sky_scale = u.sky_cycle.x;
   let twilight = u.sky_cycle.y;
   let star_vis = u.sky_cycle.z;
-  let rain_z = u.ambient_tint.rgb * (0.45 * sky_scale);
-  let rain_h = u.ambient_tint.rgb * (0.60 * sky_scale);
-  let zenith = mix(u.sky_zenith.rgb, rain_z, rain * 0.72);
-  let horizon = mix(u.fog_color.rgb, rain_h, rain * 0.72);
+  let zenith = u.sky_zenith.rgb;
+  let horizon = u.fog_color.rgb;
   let void_col = horizon * mix(0.08, 0.88, sky_scale);
   var col: vec3<f32>;
   if (ray.y >= 0.0) {
-    let h = pow(1.0 - clamp(ray.y, 0.0, 1.0), 2.8);
+    let fog_end = max(u.cam_pos.w, 32.0);
+    let h = smoothstep(0.0, 1.0, clamp((12.6 / max(ray.y, 0.001)) / fog_end, 0.0, 1.0));
     col = mix(zenith, horizon, h);
   } else {
     let d = clamp(-ray.y * 3.5, 0.0, 1.0);
@@ -345,16 +344,16 @@ fn vanilla_lightmap(sky_b: f32, blk_b: f32, dim_mode: f32) -> vec3<f32> {
     col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
   } else {
     if (dim_mode < 0.5) {
-      let sd = clamp(u.sky_cycle.x, 0.0, 1.0);
-      let sky_factor = sd * 0.65 + 0.35;
-      let sky_col = mix(vec3<f32>(sd, sd, 1.0), vec3<f32>(1.0), 0.35);
-      col = col + sky_col * (sky_b * sky_factor);
+      let s_scale = clamp(u.sky_cycle.x, 0.0, 1.0);
+      let sky_darken = clamp((s_scale - 0.05) / 0.95, 0.0, 1.0);
+      let sky_col = mix(vec3<f32>(sky_darken, sky_darken, 1.0), vec3<f32>(1.0), 0.35);
+      col = col + sky_col * (sky_b * s_scale);
     }
     col = mix(col, vec3<f32>(0.75), 0.04);
     col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
   }
   let ng = vec3<f32>(not_gamma_ch(col.x), not_gamma_ch(col.y), not_gamma_ch(col.z));
-  col = mix(col, ng, 0.50);
+  col = mix(col, ng, 0.20);
   col = mix(col, vec3<f32>(0.75), 0.04);
   return clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
 }
@@ -378,7 +377,7 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   let fog_start = u.sun_dir.w;
   let fog_end = max(fog_start + 8.0, u.cam_pos.w);
   let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
-  let fog = select(t * t * (3.0 - 2.0 * t), 1.0 - exp(-t * t * 2.4), dim_mode >= 0.5 && dim_mode < 1.5);
+  let fog = t * t * (3.0 - 2.0 * t);
   return mix(lit, u.fog_color.rgb, fog);
 }
 @fragment fn fs_opaque(f: VOut) -> @location(0) vec4<f32> {
@@ -467,9 +466,9 @@ struct WOut {
   if (tex.a < 0.08) { discard; }
   let hdist = length(f.world_xz - u.cam_pos.xz);
   let dfade = smoothstep(1.2, 2.4, hdist) * (1.0 - smoothstep(6.0, 14.5, hdist));
-  let day_lit = mix(0.42, 1.0, u.sky_cycle.x);
-  let tint = select(vec3<f32>(0.84, 0.91, 1.00), vec3<f32>(0.97, 0.99, 1.00), is_snow > 0.5) * day_lit;
-  let a = tex.a * inst_alpha * dfade * select(0.84, 0.92, is_snow > 0.5);
+  let day_lit = mix(0.35, 0.78, u.sky_cycle.x);
+  let tint = select(vec3<f32>(0.76, 0.82, 0.90), vec3<f32>(0.97, 0.99, 1.00), is_snow > 0.5) * day_lit;
+  let a = tex.a * inst_alpha * dfade * select(0.55, 0.90, is_snow > 0.5);
   return vec4<f32>(tex.rgb * tint, a);
 }
 """)
@@ -555,6 +554,10 @@ struct HOut {
   let tex = textureSample(atlas_tex, atlas_samp, sample_uv);
   if (f.uv.x < 0.0) {
     return f.color;
+  }
+  // Gui.renderCrosshair: high-contrast crosshair against bright sky (ONE_MINUS_DST_COLOR equivalent)
+  if (f.uv.x >= 0.218 && f.uv.x <= 0.235 && f.uv.y >= 0.249 && f.uv.y <= 0.259) {
+    return vec4<f32>(vec3<f32>(0.18), tex.a * f.color.a);
   }
   return vec4<f32>(tex.rgb * f.color.rgb, tex.a * f.color.a);
 }
