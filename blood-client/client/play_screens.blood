@@ -643,10 +643,40 @@ pub fn apply_live_overlay_to_hud_state(mut state: HudState, ov: LiveOverlayState
     }
 }
 
+/// Translates Mojang `en_us.json` localization keys (`[advancements.*]`, `[item.*]`, `commands.*`)
+/// inside a live chat line using Mojang's `assets/minecraft/lang/en_us.json` (`Language.getOrDefault`).
+/// @derived net/minecraft/locale/Language
+pub fn translate_chat_line(line: str, lang: Map<str, str>) -> str {
+    if lang.len() == 0u64 || line.is_empty() { return line.clone() }
+    if lang.lookup(line) is .Some(full) { return full }
+    // Replace any bracketed `[some.mojang.key]` token with its `en_us.json` string
+    let bytes: [u8] = line
+    let open_pos: i64 = -1i64
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 91u8 { open_pos = i.to_i64() }
+        else if bytes[i] == 93u8 && open_pos >= 0i64 {
+            let k0 = (open_pos + 1i64).to_u64()
+            if i > k0 {
+                let key = line[k0..i].clone()
+                if lang.lookup(key) is .Some(val) {
+                    let pre = line[0u64..k0].clone()
+                    let post = line[i..line.len()].clone()
+                    return "${pre}${val}${post}"
+                }
+            }
+            open_pos = -1i64
+        }
+    }
+    line.clone()
+}
+
 /// Builds Mojang HUD mesh with live scoreboard/tab/title/death/pause overlays and uploads to the GPU.
 /// @derived net/minecraft/client/gui/Gui
 pub fn upload_hud_with_overlays(move state: HudState, player_dead: bool, paused: bool, tab_held: bool, attack_strength: f32, reg: BakedRegistry) needs { WgpuHost } {
     let st = state
+    for ci in 0u64..st.chat_lines.len() {
+        st.chat_lines[ci] = translate_chat_line(st.chat_lines[ci].clone(), reg.lang_en_us)
+    }
     let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
     apply_live_overlay_to_hud_state(mut st, ov)
     let hud = build_hud_mesh(st, reg)
@@ -695,6 +725,25 @@ pub fn load_remaining_jar_models_and_anims(
             for px in 0u32..ATLAS_TILE_PX {
                 let off = (((oy + py).to_u64() * ATLAS_WIDTH.to_u64()) + (ox + px).to_u64()) * 4u64 + 3u64
                 if off < packer.pixels.len() { packer.pixels[off] = ((packer.pixels[off].to_u32() * 96u32) / 255u32).to_u8() }
+            }
+        }
+    }
+    if (try archive.bytes_into("assets/minecraft/lang/en_us.json", opts, mut scratch, mut raw_buf)) is .Ok(_ln) {
+        if (try std.text.from_utf8_slice(raw_buf.view_of())) is .Ok(ltxt) {
+            let llines = ltxt.split("\n")
+            for li in 0u64..llines.len() {
+                let parts = llines[li].split("\": \"")
+                if parts.len() == 2u64 {
+                    let kpart = parts[0u64]; let vpart = parts[1u64]
+                    let ksub = kpart.split("\"")
+                    if ksub.len() >= 2u64 {
+                        let k = ksub[1u64].clone()
+                        if k.starts_with("advancements.") || k.starts_with("item.minecraft.") || k.starts_with("block.minecraft.") || k.starts_with("commands.") || k.starts_with("death.") {
+                            let vsub = vpart.split("\"")
+                            if vsub.len() >= 1u64 { reg.lang_en_us.insert(k, vsub[0u64].clone()) }
+                        }
+                    }
+                }
             }
         }
     }
