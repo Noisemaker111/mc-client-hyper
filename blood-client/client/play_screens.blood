@@ -219,6 +219,81 @@ pub fn McClientConn.send_paddle_boat(mut conn: McClientConn, left: bool, right: 
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
+/// Performs Vanilla 1.21.1 client-side container slot click prediction (`AbstractContainerMenu.doClick`)
+/// for Left-click (pickup/place/merge/swap), Right-click (half-split / place-one), and Shift+click quick-move.
+/// @derived net/minecraft/world/inventory/AbstractContainerMenu.doClick
+pub fn predict_container_slot_click(mut cont: ContainerScreenState, slot_idx: i32, button: u8, mode: i32) {
+    if slot_idx < 0 { return }
+    let idx = slot_idx.to_u64()
+    let use_player = cont.window_id == 0u8
+    let slen = if use_player { cont.player_slots.len() } else { cont.open_slots.len() }
+    if idx >= slen { return }
+    let slot = if use_player { cont.player_slots[idx] } else { cont.open_slots[idx] }
+    if mode == 1 {
+        if slot.is_empty() { return }
+        let hotbar_lo = if slen >= 9u64 { slen - 9u64 } else { 0u64 }
+        let (dst_lo, dst_hi) = if idx >= hotbar_lo { (if use_player { 9u64 } else { 0u64 }, hotbar_lo) } else { (hotbar_lo, slen) }
+        for d in dst_lo..dst_hi {
+            let cur = if use_player { cont.player_slots[d] } else { cont.open_slots[d] }
+            if cur.is_empty() {
+                if use_player { cont.player_slots[d] = slot; cont.player_slots[idx] = ContainerSlotItem.empty() }
+                else { cont.open_slots[d] = slot; cont.open_slots[idx] = ContainerSlotItem.empty() }
+                return
+            }
+            if cur.item_id == slot.item_id && cur.enchanted == slot.enchanted && cur.count < 64 {
+                let take = if 64 - cur.count < slot.count { 64 - cur.count } else { slot.count }
+                cur.count += take; slot.count -= take
+                if use_player { cont.player_slots[d] = cur; cont.player_slots[idx] = if slot.count > 0 { slot } else { ContainerSlotItem.empty() } }
+                else { cont.open_slots[d] = cur; cont.open_slots[idx] = if slot.count > 0 { slot } else { ContainerSlotItem.empty() } }
+                if slot.count <= 0 { return }
+            }
+        }
+        return
+    }
+    if mode != 0 { return }
+    if button == 0u8 {
+        if cont.carried.is_empty() {
+            cont.carried = slot; slot = ContainerSlotItem.empty()
+        } else if slot.is_empty() {
+            slot = cont.carried; cont.carried = ContainerSlotItem.empty()
+        } else if slot.item_id == cont.carried.item_id && slot.enchanted == cont.carried.enchanted && slot.count < 64 {
+            let add = if 64 - slot.count < cont.carried.count { 64 - slot.count } else { cont.carried.count }
+            slot.count += add; cont.carried.count -= add
+            if cont.carried.count <= 0 { cont.carried = ContainerSlotItem.empty() }
+        } else {
+            let tmp = slot; slot = cont.carried; cont.carried = tmp
+        }
+    } else if button == 1u8 {
+        if cont.carried.is_empty() && !slot.is_empty() {
+            let half = (slot.count + 1) / 2
+            cont.carried = ContainerSlotItem { item_id: slot.item_id, count: half, enchanted: slot.enchanted }
+            slot.count -= half
+            if slot.count <= 0 { slot = ContainerSlotItem.empty() }
+        } else if !cont.carried.is_empty() {
+            if slot.is_empty() {
+                slot = ContainerSlotItem { item_id: cont.carried.item_id, count: 1, enchanted: cont.carried.enchanted }
+                cont.carried.count -= 1
+                if cont.carried.count <= 0 { cont.carried = ContainerSlotItem.empty() }
+            } else if slot.item_id == cont.carried.item_id && slot.enchanted == cont.carried.enchanted && slot.count < 64 {
+                slot.count += 1; cont.carried.count -= 1
+                if cont.carried.count <= 0 { cont.carried = ContainerSlotItem.empty() }
+            }
+        }
+    }
+    if use_player { cont.player_slots[idx] = slot } else { cont.open_slots[idx] = slot }
+}
+
+/// Decodes Protocol 767 `S2C_SET_ENTITY_DATA (0x58)` index-0 shared entity flags byte
+/// (`0x01=fire, 0x02=crouch, 0x08=sprint, 0x10=swim, 0x20=invis, 0x40=glow, 0x80=elytra`).
+/// @derived net/minecraft/world/entity/Entity.setSharedFlag
+pub fn decode_entity_shared_flags(raw: [u8]) -> Option<(i32, u8)> {
+    let .Ok((eid, p1)) = try mc_read_varint(raw, 0u64) else { return .None }
+    if p1 + 2u64 < raw.len() && raw[p1] == 0u8 && raw[p1 + 1u64] == 0u8 {
+        return .Some((eid, raw[p1 + 2u64]))
+    }
+    .None
+}
+
 /// Decodes Protocol 767 `S2C_SOUND (0x68)` or `S2C_SOUND_ENTITY (0x67)` with full 3D world position
 /// `(sound_id, wx, wy, wz, volume, pitch)` and dispatches it directly into `SoundMixerEngine`.
 /// @derived net/minecraft/network/protocol/game/ClientboundSoundPacket & net/minecraft/client/sounds/SoundEngine
