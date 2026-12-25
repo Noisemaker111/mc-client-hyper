@@ -94,18 +94,11 @@ function main() {
   const fromRaw = process.argv.includes("--from-raw");
   fs.mkdirSync(REC_DIR, { recursive: true });
 
-  // Remove retired static-table / v1-v2 recordings from previous generations
-  for (const old of [
-    "stock_1_21_1_client.json",
-    "stock_1_21_1_overworld_normal.json",
-    "stock_1_21_1_overworld_normal.wire.b64",
-    "stock_1_21_1_nether_end.json",
-    "stock_1_21_1_play.wire.b64",
-    "stock_1_21_1_session.wire.b64",
-    "stock_1_21_1_overworld_day.wire.b64",
-    "stock_1_21_1_nether_end.wire.b64",
-  ]) {
-    fs.rmSync(path.join(REC_DIR, old), { force: true });
+  // Remove retired wire/json files from previous generations before re-extracting
+  for (const f of fs.readdirSync(REC_DIR)) {
+    if (f.endsWith(".wire.b64") || f.endsWith(".wire.gz.b64") || f.endsWith(".pack.gz.b64") || f === "stock_1_21_1_client.json" || f === "stock_1_21_1_overworld_normal.json" || f === "stock_1_21_1_nether_end.json") {
+      fs.rmSync(path.join(REC_DIR, f), { force: true });
+    }
   }
 
   if (!fromRaw) {

@@ -27,21 +27,61 @@ const DEFAULT_WIRE_OUT_DIR = path.join(ROOT, "truth-pack", "recordings");
 
 /** Real gameplay scenes replayed externally through blood-client --headless + wgpu_spy. */
 export const LIVE_3D_SCENES = [
+  // Core Overworld, Time-of-Day & Lighting
   "overworld_day",
-  "underground_cave",
+  "overworld_sunset",
+  "overworld_dawn",
   "overworld_night",
+  "night_torchlight",
+  // Caves, Underwater, Non-Cube Geometry & Block Breaking
+  "underground_cave",
+  "underwater_submerged",
+  "architecture_noncube",
+  "building_breaking",
+  // Weather & Atmospheric Passes
   "weather_rain",
+  "weather_thunder",
+  "weather_snow",
+  // Fluids, Particles & Block Entities
   "particles_fluids",
   "block_entities",
+  // Eight Real 1.21.1 Biomes
   "biome_desert",
   "biome_snowy_taiga",
+  "biome_swamp",
+  "biome_forest",
+  "biome_badlands",
+  "biome_ocean",
+  "biome_cherry_grove",
+  "biome_jungle",
+  // Entities, Mobs, Poses & Non-Living Entities
   "combat_mobs",
+  "poses_items_use",
+  "aquatic_nonliving_entities",
+  // Container & Workstation UI Screens
+  "inventory_open",
   "chest_open",
+  "crafting_table",
   "furnace_screen",
+  "anvil_screen",
+  "enchanting_screen",
+  "brewing_stand_screen",
   "villager_trading",
+  // Nether & End Dimensions
   "nether_dimension",
+  "nether_mobs_fortress",
   "end_dimension",
 ] as const;
+
+export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
+  "chest_open",
+  "crafting_table",
+  "furnace_screen",
+  "anvil_screen",
+  "enchanting_screen",
+  "brewing_stand_screen",
+  "villager_trading",
+]);
 
 export const MENU_SCENES = ["title_menu", "options_menu"] as const;
 
@@ -417,7 +457,7 @@ function parseRenderDocXml(xmlPath: string): RenderDocFrameSummary {
         if (!fogColor || (sum > 0 && fogColor[3] === 0)) {
           fogColor = [roundN(vals[0], 4), roundN(vals[1], 4), roundN(vals[2], 4), roundN(vals[3], 4)];
         }
-      } else if (uname === "FogStart" && vals.length === 1 && vals[0] > 0 && vals[0] < 1e6 && fogStart === null) {
+      } else if (uname === "FogStart" && vals.length === 1 && vals[0] >= -64 && vals[0] !== 0 && vals[0] < 1e6 && fogStart === null) {
         fogStart = roundN(vals[0], 3);
       } else if (uname === "FogEnd" && vals.length === 1 && vals[0] > 1.5 && vals[0] < 1e6 && fogEnd === null) {
         fogEnd = roundN(vals[0], 3);
@@ -477,21 +517,29 @@ function readRawWireFrames(wirePath: string): RawWireFrame[] {
 /**
  * Deterministically slices the exact real Stock Protocol 767 S2C stream up to `endIdx`
  * for a single live scene:
- *  - PlayLogin (0x2b) + latest Respawn (0x47) if in Nether/End
- *  - Deduplicated latest ChunkData (0x27) within radius 4 of player chunk (px, pz)
- *  - All post-chunk BlockUpdate (0x09) & SectionBlocksUpdate (0x49)
- *  - Active AddEntity (0x01) / SetEntityData (0x58) / BossEvent (0x0a)
- *  - Latest SetTime (0x64), GameEvent (0x22) weather/gamemode, SetHealth (0x5d),
- *    SetExperience (0x5c), SetHeldItem (0x53), SyncPlayerPos (0x40),
- *    and (for container scenes) OpenScreen (0x33) + ContainerSetContent (0x13).
+ *  - Header: PlayLogin (0x2b) + latest Respawn (0x47) if in Nether/End
+ *  - Chunks: Deduplicated latest ChunkData (0x27) within radius 4 of player chunk (px, pz),
+ *    stored verbatim in the content-addressed chunk pack (zero byte modification)
+ *  - Tail:
+ *      * All post-chunk BlockUpdate (0x09), SectionBlocksUpdate (0x49), BlockEntityData (0x06)
+ *      * Scene-window BlockDestruction (0x05) & LevelParticles (0x29)
+ *      * Strictly LIVE entities at `endIdx`: AddEntity (0x01) + latest SetEntityData (0x58) +
+ *        latest SetEquipment (0x5b), excluding any entity removed via RemoveEntities (0x42)
+ *      * Active BossEvent (0x0a)
+ *      * Latest SetTime (0x64), GameEvent (0x22) weather/gamemode, SetHealth (0x5d),
+ *        SetExperience (0x5c), SetHeldItem (0x53), SyncPlayerPos (0x40),
+ *        and (for server-opened container scenes) OpenScreen (0x33) + ContainerSetContent (0x13)
+ *        + ContainerSetData (0x14) + MerchantOffers (0x2d).
  */
 function buildSceneWireSlice(
   allFrames: RawWireFrame[],
+  sceneStartIdx: number,
   endIdx: number,
   playerX: number,
   playerZ: number,
   includeOpenScreen: boolean,
-): { bytes: Buffer; chunks: number; packets: number } {
+  chunkPack: Map<string, Buffer>,
+): { nonChunkBytes: Buffer; headerCount: number; chunkHashes: string[]; chunks: number; packets: number; fullSha256: string } {
   const slice = allFrames.slice(0, Math.min(endIdx, allFrames.length));
   const playLogin = slice.find((f) => f.packetId === 0x2b);
   let lastRespawnIdx = -1;
@@ -499,6 +547,7 @@ function buildSceneWireSlice(
     if (slice[i].packetId === 0x47) { lastRespawnIdx = i; break; }
   }
   const dimStart = lastRespawnIdx >= 0 ? lastRespawnIdx : 0;
+  const effSceneStart = Math.max(dimStart, Math.min(sceneStartIdx, slice.length));
 
   const pcx = Math.floor(playerX / 16);
   const pcz = Math.floor(playerZ / 16);
@@ -520,16 +569,23 @@ function buildSceneWireSlice(
   }
   const minChunkIdx = latestChunkIdx.size > 0 ? Math.min(...latestChunkIdx.values()) : dimStart;
 
-  // Collect ordered packets
-  const chosen: RawWireFrame[] = [];
-  if (playLogin) chosen.push(playLogin);
-  if (lastRespawnIdx >= 0) chosen.push(slice[lastRespawnIdx]);
+  // Header packets (before chunks)
+  const header: RawWireFrame[] = [];
+  if (playLogin) header.push(playLogin);
+  if (lastRespawnIdx >= 0) header.push(slice[lastRespawnIdx]);
 
-  // Sort chunks deterministically by (cx, cz)
+  // Content-addressed verbatim ChunkData packets sorted deterministically by (cx, cz)
   const chunkEntries = [...latestChunk.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  for (const [, cf] of chunkEntries) chosen.push(cf);
+  const chunkHashes: string[] = [];
+  const chunkFrames: RawWireFrame[] = [];
+  for (const [, cf] of chunkEntries) {
+    const h = sha256Buf(cf.rawFrame).slice(0, 24);
+    if (!chunkPack.has(h)) chunkPack.set(h, cf.rawFrame);
+    chunkHashes.push(h);
+    chunkFrames.push(cf);
+  }
 
-  // Keep latest singleton state packets & all block mutations after chunks
+  // Keep latest singleton state packets, post-chunk mutations, scene-window particles/cracks, and strictly live entities
   let lastPos: RawWireFrame | null = null;
   let lastTime: RawWireFrame | null = null;
   let lastHealth: RawWireFrame | null = null;
@@ -541,9 +597,12 @@ function buildSceneWireSlice(
   const winDataPkts: RawWireFrame[] = [];
   let lastMerchantOffers: RawWireFrame | null = null;
   const gameEventsByKind = new Map<number, RawWireFrame>();
-  const entities: RawWireFrame[] = [];
+  const liveEntities = new Map<number, { spawn: RawWireFrame; meta: RawWireFrame[]; equip: RawWireFrame | null }>();
   const bossEvents: RawWireFrame[] = [];
   const blockUpdates: RawWireFrame[] = [];
+  const blockEntityData: RawWireFrame[] = [];
+  const blockDestructions: RawWireFrame[] = [];
+  const sceneParticles: RawWireFrame[] = [];
 
   for (let i = dimStart; i < slice.length; i++) {
     const f = slice[i];
@@ -553,8 +612,32 @@ function buildSceneWireSlice(
     else if (f.packetId === 0x5c) lastXp = f;
     else if (f.packetId === 0x53) lastHeld = f;
     else if (f.packetId === 0x22 && f.payload.length >= 1) gameEventsByKind.set(f.payload[0], f);
-    else if (f.packetId === 0x01 || f.packetId === 0x42 || f.packetId === 0x58) entities.push(f);
-    else if (f.packetId === 0x0a) bossEvents.push(f);
+    else if (f.packetId === 0x01) {
+      const eid = readVarInt(f.payload, 0)?.val;
+      if (eid !== undefined) liveEntities.set(eid, { spawn: f, meta: [], equip: null });
+    } else if (f.packetId === 0x42) {
+      const cnt = readVarInt(f.payload, 0);
+      if (cnt) {
+        let off = cnt.next;
+        for (let k = 0; k < cnt.val && off < f.payload.length; k++) {
+          const idr = readVarInt(f.payload, off);
+          if (!idr) break;
+          liveEntities.delete(idr.val);
+          off = idr.next;
+        }
+      }
+    } else if (f.packetId === 0x58) {
+      const eid = readVarInt(f.payload, 0)?.val;
+      const ent = eid !== undefined ? liveEntities.get(eid) : undefined;
+      if (ent) {
+        ent.meta.push(f);
+        if (ent.meta.length > 4) ent.meta.shift();
+      }
+    } else if (f.packetId === 0x5b) {
+      const eid = readVarInt(f.payload, 0)?.val;
+      const ent = eid !== undefined ? liveEntities.get(eid) : undefined;
+      if (ent) ent.equip = f;
+    } else if (f.packetId === 0x0a) bossEvents.push(f);
     else if (f.packetId === 0x33) { lastOpenScreen = f; winDataPkts.length = 0; lastMerchantOffers = null; }
     else if (f.packetId === 0x14) winDataPkts.push(f);
     else if (f.packetId === 0x2d) lastMerchantOffers = f;
@@ -563,33 +646,77 @@ function buildSceneWireSlice(
       else lastWinContent = f;
     } else if ((f.packetId === 0x09 || f.packetId === 0x49) && i >= minChunkIdx) {
       blockUpdates.push(f);
+    } else if (f.packetId === 0x06 && i >= minChunkIdx) {
+      blockEntityData.push(f);
+    } else if (f.packetId === 0x05 && i >= effSceneStart) {
+      blockDestructions.push(f);
+    } else if (f.packetId === 0x29 && i >= effSceneStart) {
+      sceneParticles.push(f);
     }
   }
 
-  for (const bu of blockUpdates) chosen.push(bu);
-  for (const ev of [...gameEventsByKind.entries()].sort((a, b) => a[0] - b[0])) chosen.push(ev[1]);
-  if (lastTime) chosen.push(lastTime);
-  if (lastHealth) chosen.push(lastHealth);
-  if (lastXp) chosen.push(lastXp);
-  if (lastHeld) chosen.push(lastHeld);
-  if (lastInvContent) chosen.push(lastInvContent);
+  const tail: RawWireFrame[] = [];
+  for (const bu of blockUpdates) tail.push(bu);
+  for (const bed of blockEntityData) tail.push(bed);
+  for (const bd of blockDestructions.slice(-8)) tail.push(bd);
+  for (const ev of [...gameEventsByKind.entries()].sort((a, b) => a[0] - b[0])) tail.push(ev[1]);
+  if (lastTime) tail.push(lastTime);
+  if (lastHealth) tail.push(lastHealth);
+  if (lastXp) tail.push(lastXp);
+  if (lastHeld) tail.push(lastHeld);
+  if (lastInvContent) tail.push(lastInvContent);
   if (includeOpenScreen && lastOpenScreen) {
-    chosen.push(lastOpenScreen);
-    if (lastWinContent) chosen.push(lastWinContent);
-    for (const dp of winDataPkts.slice(-16)) chosen.push(dp);
-    if (lastMerchantOffers) chosen.push(lastMerchantOffers);
+    tail.push(lastOpenScreen);
+    if (lastWinContent) tail.push(lastWinContent);
+    for (const dp of winDataPkts.slice(-16)) tail.push(dp);
+    if (lastMerchantOffers) tail.push(lastMerchantOffers);
   }
-  for (const e of entities.slice(-64)) chosen.push(e);
-  for (const b of bossEvents.slice(-8)) chosen.push(b);
-  if (lastPos) chosen.push(lastPos);
+  for (const ent of liveEntities.values()) {
+    tail.push(ent.spawn);
+    for (const m of ent.meta) tail.push(m);
+    if (ent.equip) tail.push(ent.equip);
+  }
+  for (const p of sceneParticles.slice(-32)) tail.push(p);
+  for (const b of bossEvents.slice(-8)) tail.push(b);
+  if (lastPos) tail.push(lastPos);
 
-  const out: Buffer[] = [];
-  for (const f of chosen) {
+  const nonChunkBufs: Buffer[] = [];
+  const fullHash = crypto.createHash("sha256");
+  const packFrame = (f: RawWireFrame, collect: boolean) => {
     const hdr = Buffer.alloc(4);
     hdr.writeUInt32LE(f.rawFrame.length, 0);
-    out.push(hdr, f.rawFrame);
+    fullHash.update(hdr);
+    fullHash.update(f.rawFrame);
+    if (collect) nonChunkBufs.push(hdr, f.rawFrame);
+  };
+  for (const f of header) packFrame(f, true);
+  for (const f of chunkFrames) packFrame(f, false);
+  for (const f of tail) packFrame(f, true);
+
+  return {
+    nonChunkBytes: Buffer.concat(nonChunkBufs),
+    headerCount: header.length,
+    chunkHashes,
+    chunks: chunkEntries.length,
+    packets: header.length + chunkFrames.length + tail.length,
+    fullSha256: fullHash.digest("hex"),
+  };
+}
+
+function writeChunkPack(outPath: string, chunkPack: Map<string, Buffer>): { uniqueChunks: number; sha256: string } {
+  const keys = [...chunkPack.keys()].sort();
+  const parts: Buffer[] = [];
+  for (const k of keys) {
+    const raw = chunkPack.get(k)!;
+    const keyBuf = Buffer.from(k, "ascii"); // 24 ASCII hex bytes
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32LE(raw.length, 0);
+    parts.push(keyBuf, lenBuf, raw);
   }
-  return { bytes: Buffer.concat(out), chunks: chunkEntries.length, packets: chosen.length };
+  const all = Buffer.concat(parts);
+  const gz = zlib.gzipSync(all);
+  fs.writeFileSync(outPath, gz.toString("base64") + "\n");
+  return { uniqueChunks: keys.length, sha256: sha256Buf(all) };
 }
 
 function main() {
@@ -618,6 +745,16 @@ function main() {
 
   const scenes: Record<string, any> = {};
   const wantedScenes = [...MENU_SCENES, ...LIVE_3D_SCENES];
+  const chunkPack = new Map<string, Buffer>();
+
+  // Compute exact scene window start indices in chronological capture order
+  const orderedMarks = Object.entries<number>(rawManifest.scene_wire_marks ?? {}).sort((a, b) => a[1] - b[1]);
+  const sceneStartMap = new Map<string, number>();
+  let prevMark = 0;
+  for (const [scKey, endMark] of orderedMarks) {
+    sceneStartMap.set(scKey, prevMark);
+    prevMark = endMark;
+  }
 
   for (const sc of wantedScenes) {
     const xmlRel = `gpu/${sc}.zip.xml`;
@@ -641,21 +778,30 @@ function main() {
     const depth = analyzeDepthBuffer(depthAbs, w, h);
     const snap = readJsonl(stateAbs).find((r) => r.kind === "scene_snapshot") ?? readJsonl(stateAbs)[0];
 
-    let wireInfo: { file: string; chunks: number; packets: number; sha256: string } | null = null;
+    let wireInfo: {
+      file: string;
+      header_count: number;
+      chunk_hashes: string[];
+      chunks: number;
+      packets: number;
+      sha256: string;
+    } | null = null;
     if ((LIVE_3D_SCENES as readonly string[]).includes(sc)) {
+      const startMark = sceneStartMap.get(sc) ?? 0;
       const mark: number = rawManifest.scene_wire_marks?.[sc] ?? allPlayFrames.length;
       const px = snap.player?.pos?.[0] ?? 8.5;
       const pz = snap.player?.pos?.[2] ?? 8.5;
-      const openScreenScenes = new Set(["chest_open", "furnace_screen", "villager_trading"]);
-      const slice = buildSceneWireSlice(allPlayFrames, mark, px, pz, openScreenScenes.has(sc));
+      const slice = buildSceneWireSlice(allPlayFrames, startMark, mark, px, pz, SERVER_OPEN_SCREEN_SCENES.has(sc), chunkPack);
       const fname = `${wirePrefix}_scene_${sc}.wire.gz.b64`;
-      const gz = zlib.gzipSync(slice.bytes);
+      const gz = zlib.gzipSync(slice.nonChunkBytes);
       fs.writeFileSync(path.join(wireOutDir, fname), gz.toString("base64") + "\n");
       wireInfo = {
         file: fname,
+        header_count: slice.headerCount,
+        chunk_hashes: slice.chunkHashes,
         chunks: slice.chunks,
         packets: slice.packets,
-        sha256: sha256Buf(slice.bytes),
+        sha256: slice.fullSha256,
       };
     }
 
@@ -701,6 +847,10 @@ function main() {
     };
   }
 
+  // Write content-addressed verbatim Stock ChunkData pack once (deduplicates shared chunks across scenes)
+  const chunkPackFileName = `${wirePrefix}_chunks.pack.gz.b64`;
+  const chunkPackInfo = writeChunkPack(path.join(wireOutDir, chunkPackFileName), chunkPack);
+
   // Fair same-scene stock FPS benchmark telemetry (reported separately per PLAN.md #9)
   const fpsRec = readJsonl(path.join(rawDir, "state", "fps_benchmark.jsonl"))[0] ?? null;
 
@@ -709,7 +859,7 @@ function main() {
   const soundRecs = readJsonl(path.join(rawDir, "state", "sound_events.jsonl"));
 
   const truth = {
-    schema: "mc-stock-1.21.1-external-gpu-truth-v3",
+    schema: "mc-stock-1.21.1-external-gpu-truth-v4",
     source: "real-running-stock-mojang-1.21.1-external-framebuffer-depth-rdc-and-wire",
     world_seed: rawManifest.world_seed,
     recorded_at: rawManifest.recorded_at,
@@ -718,6 +868,7 @@ function main() {
     raw_manifest_sha256: sha256Buf(fs.readFileSync(manifestPath)),
     raw_file_count: rawManifest.files.length,
     config_wire: { file: cfgFileName, bytes: cfgBytes.length, sha256: sha256Buf(cfgBytes) },
+    chunk_pack: { file: chunkPackFileName, unique_chunks: chunkPackInfo.uniqueChunks, sha256: chunkPackInfo.sha256 },
     stock_fps_telemetry: fpsRec,
     recorded_multiplayer: {
       chat_sent: "Hello MC Hyper 1.21.1",
@@ -731,7 +882,7 @@ function main() {
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(truth, null, 2) + "\n");
   console.log(
-    `[extract] Wrote ${outPath} (${fs.statSync(outPath).size} B) from ${rawManifest.files.length} raw stock files across ${Object.keys(scenes).length} external-capture scenes.`,
+    `[extract] Wrote ${outPath} (${fs.statSync(outPath).size} B) from ${rawManifest.files.length} raw stock files across ${Object.keys(scenes).length} external-capture scenes (${chunkPackInfo.uniqueChunks} unique verbatim chunks).`,
   );
 }
 

@@ -454,9 +454,10 @@ public class TruthAgent {
         ClassDesc self = ClassDesc.of("mctruth.TruthAgent");
         MethodTypeDesc voidMtd = MethodTypeDesc.of(ConstantDescs.CD_void);
         return cf.transformClass(cm, (clb, cle) -> {
+            // Exact Minecraft 1.21.1 LevelRenderer.renderLevel(DeltaTracker, boolean, Camera, GameRenderer, LightTexture, Matrix4f, Matrix4f)
+            // Must NOT match 7-param renderEntity or renderClouds, which return BEFORE entities/block-entities flush to the depth buffer!
             if (cle instanceof MethodModel mm && "a".equals(mm.methodName().stringValue())
-                && mm.methodTypeSymbol().parameterCount() == 7
-                && mm.methodTypeSymbol().returnType().equals(ConstantDescs.CD_void)) {
+                && "(Lfgf;ZLffy;Lges;Lgey;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V".equals(mm.methodTypeSymbol().descriptorString())) {
                 clb.transformMethod(mm, MethodTransform.transformingCode((cb, ce) -> {
                     if (ce instanceof java.lang.classfile.instruction.ReturnInstruction) {
                         cb.invokestatic(self, "onWorldDepthReady", voidMtd);
@@ -852,8 +853,10 @@ public class TruthAgent {
                 long deadline = System.currentTimeMillis() + 60_000L;
                 while (System.currentTimeMillis() < deadline) {
                     Object mc = mcInstance;
+                    Object overlay = mc != null ? getField(mc, "aW") : null;
+                    Object screen = mc != null ? getField(mc, "y") : null;
                     Object level = mc != null ? getField(mc, "r") : null;
-                    if (level != null) {
+                    if (overlay == null && screen == null && level != null) {
                         String dim = getDimensionId(level);
                         Object cs = invokeMethod(level, "i", new Class<?>[0]);
                         int loaded = cs != null ? ((Number) invokeMethod(cs, "j", new Class<?>[0])).intValue() : 0;
@@ -864,6 +867,20 @@ public class TruthAgent {
                     Thread.sleep(100);
                 }
                 return "ERR timeout waiting for dim=" + wantDim;
+            }
+            if ("WAIT_WEATHER_CLEAR".equals(op)) {
+                long deadline = System.currentTimeMillis() + 30_000L;
+                while (System.currentTimeMillis() < deadline) {
+                    Object mc = mcInstance;
+                    Object level = mc != null ? getField(mc, "r") : null;
+                    if (level != null) {
+                        float rl = ((Number) invokeMethod(level, "d", new Class<?>[]{ float.class }, 1.0f)).floatValue();
+                        float tl = ((Number) invokeMethod(level, "b", new Class<?>[]{ float.class }, 1.0f)).floatValue();
+                        if (rl <= 0.005f && tl <= 0.005f) return String.format(Locale.ROOT, "OK clear rain=%.4f thunder=%.4f", rl, tl);
+                    }
+                    Thread.sleep(100);
+                }
+                return "ERR timeout waiting for clear weather";
             }
             if ("WAIT_TIME".equals(op)) {
                 long wantTime = Long.parseLong(p[1]);
@@ -2262,6 +2279,7 @@ async function main() {
       srvCmd("gamerule sendCommandFeedback false");
       srvCmd("gamerule announceAdvancements false");
       srvCmd("op TruthRecorder");
+      srvCmd("recipe give TruthRecorder *");
       srvCmd("gamemode survival TruthRecorder");
       // Place player on a clean open viewpoint over real normal terrain (elevated solid platform)
       srvCmd("fill 6 78 6 10 78 10 minecraft:grass_block");
@@ -2435,6 +2453,21 @@ async function main() {
       await ctrlB.send("CLOSE_SCREEN");
       await ctrlB.send("WAIT_TICKS\t4");
 
+      // 4e2. Brewing Stand Screen (real block + ingredients + useItemOn -> OpenScreen)
+      srvCmd("fill 6 79 8 10 81 12 minecraft:air");
+      srvCmd("setblock 8 79 10 minecraft:brewing_stand");
+      srvCmd("item replace block 8 79 10 container.3 with minecraft:nether_wart 8");
+      srvCmd("item replace block 8 79 10 container.4 with minecraft:blaze_powder 4");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send("USE_BLOCK\t8\t79\t10");
+      await ctrlB.send("WAIT_SCREEN\t*", 15_000);
+      await ctrlB.send("WAIT_TICKS\t6");
+      console.log("[capture]  -> capturing brewing_stand_screen...");
+      await ctrlB.send(`CAPTURE\tbrewing_stand_screen\t${path.join(gpuDir, "brewing_stand_screen")}\t${path.join(stateDir, "brewing_stand_screen.jsonl")}`);
+      markScene("brewing_stand_screen");
+      await ctrlB.send("CLOSE_SCREEN");
+      await ctrlB.send("WAIT_TICKS\t4");
+
       // 4f. Villager Trading Screen (MerchantScreen with real offers)
       srvCmd("fill 6 79 8 10 81 12 minecraft:air");
       srvCmd("summon minecraft:villager 8.5 79.0 10.5 {NoAI:1b,Invulnerable:1b,Silent:1b,VillagerData:{profession:\"minecraft:librarian\",level:2,type:\"minecraft:plains\"},Offers:{Recipes:[{buy:{id:\"minecraft:paper\",count:24},sell:{id:\"minecraft:emerald\",count:1},maxUses:16},{buy:{id:\"minecraft:emerald\",count:9},sell:{id:\"minecraft:bookshelf\",count:1},maxUses:12}]}}");
@@ -2465,8 +2498,9 @@ async function main() {
       await ctrlB.send(`CAPTURE\tblock_entities\t${path.join(gpuDir, "block_entities")}\t${path.join(stateDir, "block_entities.jsonl")}`);
       markScene("block_entities");
 
-      // 4h. Particles, Fluids (Water + Lava Translucent Passes) & Clouds Scene
+      // 4h. Particles, Fluids (Water + Lava Translucent Passes) & Clouds Scene (clear leftover block entities first!)
       proxy.currentScene = "particles_fluids";
+      srvCmd("fill 4 79 2 12 83 12 minecraft:air");
       srvCmd("fill 5 78 2 11 78 7 minecraft:stone");
       srvCmd("fill 5 79 3 7 79 6 minecraft:water");
       srvCmd("fill 9 79 3 11 79 6 minecraft:lava");
@@ -2481,7 +2515,56 @@ async function main() {
       await ctrlB.send(`CAPTURE\tparticles_fluids\t${path.join(gpuDir, "particles_fluids")}\t${path.join(stateDir, "particles_fluids.jsonl")}`);
       markScene("particles_fluids");
 
-      // 4i. Six Real Overworld Biomes (desert, swamp, forest, snowy_taiga, badlands, ocean)
+      // 4h2. Non-Cube Architecture, Cutout & Translucent Models Scene
+      proxy.currentScene = "architecture_noncube";
+      srvCmd("fill 3 78 1 13 78 12 minecraft:grass_block");
+      srvCmd("fill 3 79 1 13 84 12 minecraft:air");
+      srvCmd("setblock 5 79 5 minecraft:oak_stairs[facing=south]");
+      srvCmd("setblock 6 79 5 minecraft:stone_brick_slab[type=bottom]");
+      srvCmd("setblock 7 79 5 minecraft:oak_fence");
+      srvCmd("setblock 8 79 5 minecraft:cobblestone_wall");
+      srvCmd("setblock 9 79 5 minecraft:iron_bars");
+      srvCmd("setblock 10 79 5 minecraft:glass_pane");
+      srvCmd("setblock 11 79 5 minecraft:oak_trapdoor[facing=south,open=true]");
+      srvCmd("setblock 6 79 4 minecraft:oak_door[facing=south,half=lower]");
+      srvCmd("setblock 6 80 4 minecraft:oak_door[facing=south,half=upper]");
+      srvCmd("setblock 8 79 4 minecraft:campfire[lit=true]");
+      srvCmd("setblock 10 79 4 minecraft:redstone_block");
+      srvCmd("setblock 10 80 4 minecraft:redstone_lamp[lit=true]");
+      srvCmd("setblock 7 80 5 minecraft:lantern");
+      srvCmd("setblock 5 79 6 minecraft:poppy");
+      srvCmd("setblock 6 79 6 minecraft:dandelion");
+      srvCmd("setblock 11 79 6 minecraft:rail[shape=east_west]");
+      srvCmd("setblock 9 79 6 minecraft:flower_pot");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing architecture_noncube...");
+      await ctrlB.send(`CAPTURE\tarchitecture_noncube\t${path.join(gpuDir, "architecture_noncube")}\t${path.join(stateDir, "architecture_noncube.jsonl")}`);
+      markScene("architecture_noncube");
+
+      // 4h3. Submerged Underwater Ocean Basin Scene (real underwater fog, short range, kelp, sea_lantern, aquatic mobs)
+      proxy.currentScene = "underwater_submerged";
+      srvCmd("fillbiome -6 64 -6 22 92 22 minecraft:ocean");
+      await ctrlB.send("WAIT_BIOME\tminecraft:ocean", 20_000);
+      srvCmd("fill 2 72 -4 14 80 10 minecraft:stone");
+      srvCmd("fill 3 72 -3 13 72 9 minecraft:sand");
+      srvCmd("fill 3 73 -3 13 80 9 minecraft:water");
+      srvCmd("setblock 6 73 2 minecraft:prismarine");
+      srvCmd("setblock 8 73 2 minecraft:sea_lantern");
+      srvCmd("setblock 10 73 2 minecraft:prismarine");
+      srvCmd("setblock 7 73 3 minecraft:kelp");
+      srvCmd("setblock 9 73 3 minecraft:seagrass");
+      srvCmd("summon minecraft:squid 7.5 75.5 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:cod 9.5 75.5 4.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 75.0 7.5 180 5");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing underwater_submerged...");
+      await ctrlB.send(`CAPTURE\tunderwater_submerged\t${path.join(gpuDir, "underwater_submerged")}\t${path.join(stateDir, "underwater_submerged.jsonl")}`);
+      markScene("underwater_submerged");
+      srvCmd("kill @e[type=!minecraft:player]");
+      srvCmd("fill 2 72 -4 14 80 10 minecraft:air");
+
+      // 4i. Eight Real Overworld Biomes (desert, swamp, forest, snowy_taiga, badlands, ocean, cherry_grove, jungle)
       proxy.currentScene = "biomes";
       srvCmd("fill 4 78 4 12 78 12 minecraft:grass_block");
       srvCmd("fill 4 79 4 12 83 12 minecraft:air");
@@ -2496,14 +2579,69 @@ async function main() {
         await ctrlB.send(`CAPTURE\t${scName}\t${path.join(gpuDir, scName)}\t${path.join(stateDir, `${scName}.jsonl`)}`);
         markScene(scName);
       }
-      // Restore plains biome for night & weather scenes
+
+      // 4i2. New 1.21.1 Biomes with real biome flora: Cherry Grove & Jungle
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:cherry_grove");
+      await ctrlB.send("WAIT_BIOME\tminecraft:cherry_grove", 20_000);
+      srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("fill 6 79 12 6 82 12 minecraft:cherry_log");
+      srvCmd("fill 5 81 11 7 83 13 minecraft:cherry_leaves[persistent=true]");
+      srvCmd("fill 10 79 12 10 82 12 minecraft:cherry_log");
+      srvCmd("fill 9 81 11 11 83 13 minecraft:cherry_leaves[persistent=true]");
+      srvCmd("setblock 7 79 11 minecraft:pink_petals[flower_amount=4]");
+      srvCmd("setblock 9 79 11 minecraft:pink_petals[flower_amount=4]");
+      srvCmd("fill 7 78 11 9 78 12 minecraft:water");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing biome_cherry_grove...");
+      await ctrlB.send(`CAPTURE\tbiome_cherry_grove\t${path.join(gpuDir, "biome_cherry_grove")}\t${path.join(stateDir, "biome_cherry_grove.jsonl")}`);
+      markScene("biome_cherry_grove");
+
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:jungle");
+      await ctrlB.send("WAIT_BIOME\tminecraft:jungle", 20_000);
+      srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("fill 6 79 12 6 83 12 minecraft:jungle_log");
+      srvCmd("fill 5 82 11 7 84 13 minecraft:jungle_leaves[persistent=true]");
+      srvCmd("fill 10 79 12 10 83 12 minecraft:jungle_log");
+      srvCmd("fill 9 82 11 11 84 13 minecraft:jungle_leaves[persistent=true]");
+      srvCmd("fill 8 79 12 8 83 12 minecraft:bamboo");
+      srvCmd("fill 7 78 11 9 78 12 minecraft:water");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing biome_jungle...");
+      await ctrlB.send(`CAPTURE\tbiome_jungle\t${path.join(gpuDir, "biome_jungle")}\t${path.join(stateDir, "biome_jungle.jsonl")}`);
+      markScene("biome_jungle");
+
+      // Restore clean plains biome & platform for sunset/dawn/night scenes
+      srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
       srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:plains");
       await ctrlB.send("WAIT_BIOME\tminecraft:plains", 20_000);
       await ctrlB.send("WAIT_TICKS\t10");
 
-      // 5. Overworld Night + real celestial cycle samples across 8 ticks & 4 days (still clear weather!)
+      // 5. Overworld Sunset, Dawn, Midnight & Night Torchlight Lighting Scenes (clear weather!)
+      proxy.currentScene = "overworld_sunset";
+      srvCmd("time set 12700");
+      await ctrlB.send("WAIT_TIME\t12700");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 90 -12");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing overworld_sunset...");
+      await ctrlB.send(`CAPTURE\toverworld_sunset\t${path.join(gpuDir, "overworld_sunset")}\t${path.join(stateDir, "overworld_sunset.jsonl")}`);
+      markScene("overworld_sunset");
+
+      proxy.currentScene = "overworld_dawn";
+      srvCmd("time set 23200");
+      await ctrlB.send("WAIT_TIME\t23200");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 -90 -12");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing overworld_dawn...");
+      await ctrlB.send(`CAPTURE\toverworld_dawn\t${path.join(gpuDir, "overworld_dawn")}\t${path.join(stateDir, "overworld_dawn.jsonl")}`);
+      markScene("overworld_dawn");
+
       proxy.currentScene = "overworld_night";
-      await ctrlB.send("LOOK\t0\t-25");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -25");
       for (const t of [0, 1000, 6000, 12000, 13000, 18000, 22000, 23000, 24000, 72000, 168000]) {
         srvCmd(`time set ${t}`);
         await ctrlB.send(`WAIT_TIME\t${t}`);
@@ -2516,6 +2654,24 @@ async function main() {
       console.log("[capture]  -> capturing overworld_night...");
       await ctrlB.send(`CAPTURE\toverworld_night\t${path.join(gpuDir, "overworld_night")}\t${path.join(stateDir, "overworld_night.jsonl")}`);
       markScene("overworld_night");
+
+      // 5b. Night Torchlight Courtyard (warm block light mixing with cold midnight sky light)
+      proxy.currentScene = "night_torchlight";
+      srvCmd("fill 4 78 2 12 78 10 minecraft:stone_bricks");
+      srvCmd("fill 4 79 2 12 83 10 minecraft:air");
+      srvCmd("setblock 6 79 5 minecraft:torch");
+      srvCmd("setblock 8 79 5 minecraft:campfire[lit=true]");
+      srvCmd("setblock 10 79 5 minecraft:lantern");
+      srvCmd("setblock 7 79 4 minecraft:jack_o_lantern");
+      srvCmd("setblock 9 79 4 minecraft:soul_lantern");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 12");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing night_torchlight...");
+      await ctrlB.send(`CAPTURE\tnight_torchlight\t${path.join(gpuDir, "night_torchlight")}\t${path.join(stateDir, "night_torchlight.jsonl")}`);
+      markScene("night_torchlight");
+      srvCmd("fill 4 79 2 12 83 10 minecraft:air");
+      srvCmd("fill 4 78 2 12 78 10 minecraft:grass_block");
+
       srvCmd("time set 6000");
       await ctrlB.send("WAIT_TIME\t6000");
 
@@ -2546,8 +2702,29 @@ async function main() {
       await ctrlB.send(`CAPTURE\tcombat_mobs\t${path.join(gpuDir, "combat_mobs")}\t${path.join(stateDir, "combat_mobs.jsonl")}`);
       markScene("combat_mobs");
 
-      // Clear mobs for clean physics track
+      // Clear mobs for clean aquatic + non-living entity showcase
       srvCmd("kill @e[type=!minecraft:player]");
+      await ctrlB.send("WAIT_TICKS\t5");
+
+      // 6a0. Aquatic Mobs & Non-Living Entities (boat, minecart, armored armor_stand, tnt + glass aquarium)
+      proxy.currentScene = "aquatic_nonliving_entities";
+      srvCmd("fill -5 100 -8 5 103 -5 minecraft:glass");
+      srvCmd("fill -4 100 -7 4 102 -6 minecraft:water");
+      srvCmd("setblock -2 100 -3 minecraft:rail[shape=east_west]");
+      srvCmd("summon minecraft:minecart -1.5 100.1 -2.5");
+      srvCmd("summon minecraft:boat 2.5 100.0 -2.5 {Type:\"oak\"}");
+      srvCmd("summon minecraft:armor_stand 0.5 100.0 -3.0 {ShowArms:1b,ArmorItems:[{id:\"minecraft:diamond_boots\",count:1},{id:\"minecraft:diamond_leggings\",count:1},{id:\"minecraft:diamond_chestplate\",count:1},{id:\"minecraft:diamond_helmet\",count:1}]}");
+      srvCmd("summon minecraft:dolphin -2.5 101.0 -6.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:turtle 0.0 101.0 -6.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:axolotl 2.5 101.0 -6.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:guardian 0.5 101.5 -6.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 8");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing aquatic_nonliving_entities...");
+      await ctrlB.send(`CAPTURE\taquatic_nonliving_entities\t${path.join(gpuDir, "aquatic_nonliving_entities")}\t${path.join(stateDir, "aquatic_nonliving_entities.jsonl")}`);
+      markScene("aquatic_nonliving_entities");
+      srvCmd("kill @e[type=!minecraft:player]");
+      srvCmd("fill -5 100 -8 5 104 -2 minecraft:air");
       await ctrlB.send("WAIT_TICKS\t5");
 
       // 6a. Real 10-tick Walk on grass
@@ -2693,42 +2870,99 @@ async function main() {
       await ctrlB.send(`CAPTURE\tweather_rain\t${path.join(gpuDir, "weather_rain")}\t${path.join(stateDir, "weather_rain.jsonl")}`);
       markScene("weather_rain");
 
-      // 9. Weather Thunder
+      // 8b. Weather Snow (snowfall in snowy_taiga biome over snow/spruce terrain, pure rain=1.0 thunder=0.0!)
+      proxy.currentScene = "weather_snow";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:snowy_taiga");
+      await ctrlB.send("WAIT_BIOME\tminecraft:snowy_taiga", 20_000);
+      srvCmd("fill 4 78 4 12 78 14 minecraft:snow_block");
+      srvCmd("fill 6 79 12 6 82 12 minecraft:spruce_log");
+      srvCmd("fill 5 81 11 7 83 13 minecraft:spruce_leaves[persistent=true]");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -10");
+      await ctrlB.send("WAIT_WEATHER\t0.98\t0.0", 30_000);
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing weather_snow...");
+      await ctrlB.send(`CAPTURE\tweather_snow\t${path.join(gpuDir, "weather_snow")}\t${path.join(stateDir, "weather_snow.jsonl")}`);
+      markScene("weather_snow");
+
+      // 9. Weather Thunder (restore plains biome + grass platform for clean thunderstorm!)
       proxy.currentScene = "weather_thunder";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:plains");
+      await ctrlB.send("WAIT_BIOME\tminecraft:plains", 20_000);
+      srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -10");
       srvCmd("weather thunder 999999");
       await ctrlB.send("WAIT_WEATHER\t0.98\t0.98", 30_000);
       await ctrlB.send("WAIT_TICKS\t10");
       console.log("[capture]  -> capturing weather_thunder...");
       await ctrlB.send(`CAPTURE\tweather_thunder\t${path.join(gpuDir, "weather_thunder")}\t${path.join(stateDir, "weather_thunder.jsonl")}`);
       markScene("weather_thunder");
-      srvCmd("weather clear 999999");
 
-      // 10. Nether Dimension (protected so player stays alive & renders Nether terrain/mobs cleanly)
+      // Clear weather completely before entering Nether so rain/thunder never bleeds across dimensions!
+      srvCmd("weather clear 999999");
+      await ctrlB.send("WAIT_WEATHER_CLEAR", 30_000);
+      await ctrlB.send("WAIT_TICKS\t10");
+
+      // 10. Nether Dimension (tp FIRST so chunks load, THEN carve open scenic Nether gallery, wait for toasts to fade!)
       proxy.currentScene = "nether_dimension";
       srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
       srvCmd("effect give TruthRecorder minecraft:resistance 99999 4 true");
       srvCmd("effect give TruthRecorder minecraft:fire_resistance 99999 0 true");
-      srvCmd("execute in minecraft:the_nether run fill 5 69 5 11 69 11 minecraft:netherrack");
-      srvCmd("execute in minecraft:the_nether run fill 5 70 5 11 75 11 minecraft:air");
-      srvCmd("execute in minecraft:the_nether run setblock 8 70 4 minecraft:glowstone");
       srvCmd("execute in minecraft:the_nether run tp TruthRecorder 8.5 70.0 8.5 180 0");
       await ctrlB.send("WAIT_DIM\tminecraft:the_nether\t9", 60_000);
+      await ctrlB.send("WAIT_TICKS\t10");
+      srvCmd("execute in minecraft:the_nether run fill 2 69 -4 14 69 12 minecraft:netherrack");
+      srvCmd("execute in minecraft:the_nether run fill 2 70 -4 14 78 12 minecraft:air");
+      srvCmd("execute in minecraft:the_nether run fill 5 69 -2 11 69 1 minecraft:lava");
+      srvCmd("execute in minecraft:the_nether run setblock 5 70 4 minecraft:glowstone");
+      srvCmd("execute in minecraft:the_nether run setblock 8 70 4 minecraft:glowstone");
+      srvCmd("execute in minecraft:the_nether run setblock 11 70 4 minecraft:glowstone");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 8.5 70.0 8.5 180 0");
       srvCmd("execute in minecraft:the_nether run summon minecraft:blaze 8.5 70.0 5.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
       srvCmd("execute in minecraft:the_nether run summon minecraft:piglin 6.5 70.0 5.5 {NoAI:1b,Invulnerable:1b,Silent:1b,IsImmuneToZombification:1b}");
-      await ctrlB.send("WAIT_TICKS\t25");
+      // Wait 130 ticks (>6.5s) so client-side advancement toasts ("We Need to Go Deeper") fade completely
+      await ctrlB.send("WAIT_TICKS\t130");
       console.log("[capture]  -> capturing nether_dimension...");
       await ctrlB.send(`CAPTURE\tnether_dimension\t${path.join(gpuDir, "nether_dimension")}\t${path.join(stateDir, "nether_dimension.jsonl")}`);
       markScene("nether_dimension");
 
-      // 11. End Dimension (with real alive player, Ender Dragon + End Crystal + Boss Bar)
+      // 10b. Nether Fortress & Nether Mobs Scene (ghast, wither_skeleton, magma_cube, strider, zombified_piglin)
+      proxy.currentScene = "nether_mobs_fortress";
+      srvCmd("execute in minecraft:the_nether run kill @e[type=!minecraft:player]");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 32.5 70.0 8.5 180 -4");
+      await ctrlB.send("WAIT_TICKS\t15");
+      srvCmd("execute in minecraft:the_nether run fill 25 69 -5 39 69 12 minecraft:nether_bricks");
+      srvCmd("execute in minecraft:the_nether run fill 25 70 -5 39 80 12 minecraft:air");
+      srvCmd("execute in minecraft:the_nether run fill 26 70 2 26 70 10 minecraft:nether_brick_fence");
+      srvCmd("execute in minecraft:the_nether run fill 38 70 2 38 70 10 minecraft:nether_brick_fence");
+      srvCmd("execute in minecraft:the_nether run setblock 28 70 4 minecraft:soul_lantern");
+      srvCmd("execute in minecraft:the_nether run setblock 36 70 4 minecraft:shroomlight");
+      srvCmd("execute in minecraft:the_nether run fill 28 69 -1 30 69 1 minecraft:crimson_nylium");
+      srvCmd("execute in minecraft:the_nether run fill 34 69 -1 36 69 1 minecraft:warped_nylium");
+      srvCmd("execute in minecraft:the_nether run setblock 32 69 2 minecraft:magma_block");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 32.5 70.0 8.5 180 -4");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:wither_skeleton 30.0 70.0 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:zombified_piglin 35.0 70.0 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:magma_cube 32.5 70.0 4.5 {NoAI:1b,Invulnerable:1b,Silent:1b,Size:2}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:strider 28.5 70.0 1.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:ghast 32.5 74.0 -2.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      await ctrlB.send("WAIT_TICKS\t25");
+      console.log("[capture]  -> capturing nether_mobs_fortress...");
+      await ctrlB.send(`CAPTURE\tnether_mobs_fortress\t${path.join(gpuDir, "nether_mobs_fortress")}\t${path.join(stateDir, "nether_mobs_fortress.jsonl")}`);
+      markScene("nether_mobs_fortress");
+
+      // 11. End Dimension (tp FIRST so chunks load, THEN build End platform, wait for toasts to fade!)
       proxy.currentScene = "end_dimension";
       srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
-      srvCmd("execute in minecraft:the_end run fill -3 74 17 3 74 23 minecraft:end_stone");
-      srvCmd("execute in minecraft:the_end run fill -3 75 17 3 80 23 minecraft:air");
       srvCmd("execute in minecraft:the_end run tp TruthRecorder 0.5 75.0 20.5 180 -10");
       await ctrlB.send("WAIT_DIM\tminecraft:the_end\t9", 60_000);
+      await ctrlB.send("WAIT_TICKS\t10");
+      srvCmd("execute in minecraft:the_end run fill -3 74 17 3 74 23 minecraft:end_stone");
+      srvCmd("execute in minecraft:the_end run fill -3 75 15 3 82 23 minecraft:air");
+      srvCmd("execute in minecraft:the_end run tp TruthRecorder 0.5 75.0 20.5 180 -10");
       srvCmd("execute in minecraft:the_end run summon minecraft:end_crystal 0.5 75.0 15.5");
-      await ctrlB.send("WAIT_TICKS\t35");
+      // Wait 130 ticks (>6.5s) so client-side advancement toast ("The End?") fades completely
+      await ctrlB.send("WAIT_TICKS\t130");
       console.log("[capture]  -> capturing end_dimension...");
       await ctrlB.send(`CAPTURE\tend_dimension\t${path.join(gpuDir, "end_dimension")}\t${path.join(stateDir, "end_dimension.jsonl")}`);
       markScene("end_dimension");

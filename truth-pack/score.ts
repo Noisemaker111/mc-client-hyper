@@ -810,6 +810,36 @@ function loadLengthPrefixedFrames(gzB64Path: string): Buffer[] {
   return frames;
 }
 
+function loadChunkPack(gzB64Path: string): Map<string, Buffer> {
+  const map = new Map<string, Buffer>();
+  const gz = Buffer.from(fs.readFileSync(gzB64Path, "utf8").trim(), "base64");
+  const raw = zlib.gunzipSync(gz);
+  let pos = 0;
+  while (pos + 28 <= raw.length) {
+    const key = raw.subarray(pos, pos + 24).toString("ascii");
+    pos += 24;
+    const fl = raw.readUInt32LE(pos);
+    pos += 4;
+    if (fl === 0 || pos + fl > raw.length) break;
+    map.set(key, raw.subarray(pos, pos + fl));
+    pos += fl;
+  }
+  return map;
+}
+
+function resolveSceneWireFrames(wireInfo: any, wireDir: string, chunkPack: Map<string, Buffer> | null): Buffer[] {
+  const nonChunk = loadLengthPrefixedFrames(path.join(wireDir, wireInfo.file));
+  if (!Array.isArray(wireInfo.chunk_hashes) || !chunkPack) return nonChunk;
+  const hc = typeof wireInfo.header_count === "number" ? wireInfo.header_count : 1;
+  const resolvedChunks: Buffer[] = [];
+  for (const h of wireInfo.chunk_hashes) {
+    const buf = chunkPack.get(h);
+    if (!buf) throw new Error(`Missing chunk hash ${h} in chunk pack for ${wireInfo.file}`);
+    resolvedChunks.push(buf);
+  }
+  return [...nonChunk.slice(0, hc), ...resolvedChunks, ...nonChunk.slice(hc)];
+}
+
 interface ReplayResult {
   rc: number;
   spy: WgpuSpySummary;
@@ -1084,6 +1114,17 @@ async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T) => P
   return results;
 }
 
+const CONTAINER_UI_SCENES = new Set<string>([
+  "inventory_open",
+  "chest_open",
+  "crafting_table",
+  "furnace_screen",
+  "anvil_screen",
+  "enchanting_screen",
+  "brewing_stand_screen",
+  "villager_trading",
+]);
+
 async function scoreAgainstTruth(
   exe: string,
   truth: any,
@@ -1091,6 +1132,7 @@ async function scoreAgainstTruth(
   jarPath: string,
 ) {
   const configFrames = loadLengthPrefixedFrames(path.join(wireDir, truth.config_wire.file));
+  const chunkPack = truth.chunk_pack?.file ? loadChunkPack(path.join(wireDir, truth.chunk_pack.file)) : null;
   const worldScenes = Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire);
   const menuScenes = Object.entries<any>(truth.scenes).filter(([, s]) => !s.is_world);
 
@@ -1111,7 +1153,7 @@ async function scoreAgainstTruth(
     try { fs.rmSync(ctrlDir, { recursive: true, force: true }); } catch {}
   }
 
-  // Run all 10 live 3D scenes + 1 live multiplayer C2S action run + 2 menu checks concurrently (limit=4)
+  // Run all live 3D scenes + 1 live multiplayer C2S action run + 2 menu checks concurrently
   type Job =
     | { kind: "world"; name: string; sc: any }
     | { kind: "actions"; sc: any }
@@ -1126,11 +1168,12 @@ async function scoreAgainstTruth(
   const worldResults = new Map<string, ReplayResult>();
   const menuResults = new Map<string, WgpuSpySummary>();
   let actionResult: ReplayResult | null = null;
+  const concurrency = Math.max(6, Math.min(10, Math.floor(os.cpus().length / 2)));
 
   if (!cannedRejected) {
-    await mapConcurrent(jobs, 6, async (job) => {
+    await mapConcurrent(jobs, concurrency, async (job) => {
       if (job.kind === "world") {
-        const frames = loadLengthPrefixedFrames(path.join(wireDir, job.sc.wire.file));
+        const frames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
         const pos = job.sc.camera.pos as [number, number, number];
         const look = job.sc.camera.look as [number, number, number];
         const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
@@ -1140,13 +1183,16 @@ async function scoreAgainstTruth(
           "--chunks", String(Math.max(1, job.sc.wire.chunks)),
           "--bench", job.name === "overworld_day" ? "40" : "0",
         ];
-        if (job.name === "nether_dimension" || job.name === "end_dimension") {
+        if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
           extra.push("--wait-respawn");
+        }
+        if (job.name === "inventory_open") {
+          extra.push("--open-ui", "inventory");
         }
         const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 25_000);
         worldResults.set(job.name, res);
       } else if (job.kind === "actions") {
-        const frames = loadLengthPrefixedFrames(path.join(wireDir, job.sc.wire.file));
+        const frames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
         const res = await runHeadlessScene(
           exe, jarPath, configFrames, frames,
           [
@@ -1242,7 +1288,7 @@ async function scoreAgainstTruth(
       add("framebuffer_color", "overworld_day.hud_crosshair_pixels",
         gpuReady && colorDetailOk && Boolean(bfb && sfb.crosshair_contrast > 0 && bfb.crosshair_contrast >= sfb.crosshair_contrast * LENIENCIES.fb_detail_ratio.tol),
         `blood_contrast=${bfb?.crosshair_contrast?.toFixed(4) ?? "none"} vs stock=${sfb.crosshair_contrast}${whyColor}`);
-    } else if (scName === "chest_open" || scName === "furnace_screen" || scName === "villager_trading") {
+    } else if (CONTAINER_UI_SCENES.has(scName)) {
       const bPanelLuma = bfb ? 0.299 * bfb.center_panel_rgb[0] + 0.587 * bfb.center_panel_rgb[1] + 0.114 * bfb.center_panel_rgb[2] : 0;
       add("framebuffer_color", `${scName}.container_ui_panel_and_scrim`,
         gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.center_panel_rgb, sfb.center_panel_rgb, LENIENCIES.fb_hud_rgb.tol) && (bPanelLuma - bfb.outer_scrim_luma) >= LENIENCIES.fb_scrim_contrast.tol),
@@ -1301,19 +1347,35 @@ async function scoreAgainstTruth(
       add("gpu_pipeline_uniforms", "overworld_night.stars_and_moon_uniform",
         gpuReady && Boolean(sf?.pipes.includes("fs_sky") && u && approxEq(u.sky_cycle[2], sc.level.star_brightness, LENIENCIES.star_brightness.tol) && Math.round(u.sky_cycle[3]) === sc.level.moon_phase),
         `stars=${u?.sky_cycle[2] ?? "none"} moon=${u?.sky_cycle[3] ?? "none"} vs stock=${sc.level.star_brightness}/${sc.level.moon_phase}${why}`);
-    } else if (scName === "weather_rain") {
-      add("gpu_pipeline_uniforms", "weather_rain.drawn_weather_pass",
+    } else if (scName === "overworld_sunset" || scName === "overworld_dawn") {
+      add("gpu_pipeline_uniforms", `${scName}.drawn_sky_and_sun_pass`,
+        gpuReady && Boolean(sf?.pipes.includes("fs_sky") && sf?.pipes.includes("fs_opaque")),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
+    } else if (scName === "weather_rain" || scName === "weather_snow") {
+      add("gpu_pipeline_uniforms", `${scName}.drawn_weather_pass`,
         gpuReady && Boolean(sf?.pipes.includes("fs_weather") && u && approxEq(u.weather[0], sc.level.rain_level, LENIENCIES.rain_thunder_level.tol)),
         `pipes=${JSON.stringify(sf?.pipes ?? [])} rain=${u?.weather[0] ?? "none"} vs stock=${sc.level.rain_level}${why}`);
+    } else if (scName === "weather_thunder") {
+      add("gpu_pipeline_uniforms", "weather_thunder.drawn_thunder_weather_pass",
+        gpuReady && Boolean(sf?.pipes.includes("fs_weather") && u && approxEq(u.weather[0], sc.level.rain_level, LENIENCIES.rain_thunder_level.tol) && approxEq(u.weather[2], sc.level.thunder_level, LENIENCIES.rain_thunder_level.tol)),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])} rain=${u?.weather[0] ?? "none"} thunder=${u?.weather[2] ?? "none"} vs stock=${sc.level.rain_level}/${sc.level.thunder_level}${why}`);
     } else if (scName === "particles_fluids") {
       add("gpu_pipeline_uniforms", "particles_fluids.drawn_translucent_and_particle",
         gpuReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_particle")),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
+    } else if (scName === "underwater_submerged") {
+      add("gpu_pipeline_uniforms", "underwater_submerged.drawn_translucent_water",
+        gpuReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_opaque")),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
+    } else if (scName === "architecture_noncube") {
+      add("gpu_pipeline_uniforms", "architecture_noncube.drawn_opaque_cutout_translucent",
+        gpuReady && Boolean(sf?.pipes.includes("fs_opaque") && sf?.pipes.includes("fs_cutout") && sf?.pipes.includes("fs_translucent")),
         `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
     } else if (scName === "block_entities") {
       add("gpu_pipeline_uniforms", "block_entities.drawn_opaque_and_cutout",
         gpuReady && Boolean(sf?.pipes.includes("fs_opaque") && sf?.pipes.includes("fs_cutout")),
         `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
-    } else if (scName === "chest_open" || scName === "furnace_screen" || scName === "villager_trading") {
+    } else if (CONTAINER_UI_SCENES.has(scName)) {
       add("gpu_pipeline_uniforms", `${scName}.drawn_hud_overlay`,
         gpuReady && Boolean(sf?.pipes.includes("fs_hud")),
         `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
