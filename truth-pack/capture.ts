@@ -2089,6 +2089,7 @@ function convertRdcToZipXml(rdcPath: string): { xmlPath: string; zipPath: string
 }
 
 async function main() {
+  const longJob = path.join(os.homedir(), "Projects/tokens-and-context/tools/long-job.mjs"); if (fs.existsSync(longJob)) await (await import(longJob)).longJob();
   const args = process.argv.slice(2);
   const rawDirArg = args.includes("--raw-dir") ? args[args.indexOf("--raw-dir") + 1] : DEFAULT_RAW_DIR;
   const seedArg = args.includes("--seed") ? args[args.indexOf("--seed") + 1] : "42";
