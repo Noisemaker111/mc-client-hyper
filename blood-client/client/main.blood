@@ -1244,43 +1244,26 @@ priv fn run_interactive_window_client(
     let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
+    let break_bursts: Vec<BreakParticleBurst> = []
 
     loop {
         let st = poll_win32_window()
         if !st.open { break }
         if st.resized && st.width > 0u32 && st.height > 0u32 {
-            let _ = WgpuHost.resize(st.width, st.height)
-            cam.set_viewport(st.width, st.height)
-            cur_w = st.width
-            cur_h = st.height
+            let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
         }
         if st.toggle_f3 { show_f3 = !show_f3 }
         let chat_bytes = poll_win32_chat_bytes()
         if chat_bytes.len() > 0u64 {
-            if chat_input.apply_bytes(chat_bytes.view_of()) is .Some(submitted_chat) {
-                if connected && conn.phase == ClientPhase.Play {
-                    connected = conn.send_chat_or_command(submitted_chat)
-                }
+            if chat_input.apply_bytes(chat_bytes.view_of()) is .Some(submitted_chat) && connected && conn.phase == ClientPhase.Play {
+                connected = conn.send_chat_or_command(submitted_chat)
             }
         }
         if !chat_input.open && st.toggle_inv {
-            if conn.container.is_open() {
-                let wid = conn.container.window_id
-                conn.container.close()
-                if connected && conn.phase == ClientPhase.Play {
-                    connected = conn.send_container_close(wid)
-                }
-            } else {
-                conn.container.open_player_inventory()
-            }
+            if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
+            else { conn.container.open_player_inventory() }
         }
-        if st.escape_pressed && conn.container.is_open() {
-            let wid = conn.container.window_id
-            conn.container.close()
-            if connected && conn.phase == ClientPhase.Play {
-                connected = conn.send_container_close(wid)
-            }
-        }
+        if st.escape_pressed && conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
         let (next_slot, slot_changed) = step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta)
         selected_slot = next_slot
         if slot_changed && connected && conn.phase == ClientPhase.Play {
@@ -1317,6 +1300,18 @@ priv fn run_interactive_window_client(
         last_frame_ns = now
         let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
         anim_time_sec += dt
+        cam.roll_rad = conn.combat.step_hurt_tilt(dt)
+        if conn.combat.has_break_burst {
+            break_bursts.push(BreakParticleBurst { x: conn.combat.break_bx.to_f32(), y: conn.combat.break_by.to_f32(), z: conn.combat.break_bz.to_f32(), age_sec: 0.0f32 })
+            conn.combat.has_break_burst = false
+        }
+        let next_bursts: Vec<BreakParticleBurst> = []
+        for bi in 0u64..break_bursts.len() {
+            let b = break_bursts[bi]
+            b.age_sec += dt
+            if b.age_sec < 0.45f32 { next_bursts.push(b) }
+        }
+        break_bursts = next_bursts
 
         let ui_open = conn.container.is_open() || chat_input.open
         if conn.container.is_open() {
@@ -1476,7 +1471,8 @@ priv fn run_interactive_window_client(
 
         let (w_bytes, w_cols, _w_snow) = build_weather_instances(world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false)
         let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
-        let (p_bytes, p_cnt, _pf, _ps, _pp) = build_world_particles(world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec)
+        let (p_bytes, p_cnt0, _pf, _ps, _pp) = build_world_particles(world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec)
+        let p_cnt = append_break_burst_particles(mut p_bytes, p_cnt0, break_bursts.view_of())
         let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, p_bytes.view_of(), p_cnt)
 
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)

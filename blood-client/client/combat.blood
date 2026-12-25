@@ -13,9 +13,11 @@ pub const S2C_SET_CHUNK_CACHE_RADIUS: i32 = 0x55
 pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
 pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
 pub const S2C_SET_EQUIPMENT: i32 = 0x5b
+pub const S2C_SOUND_ENTITY: i32 = 0x67
+pub const S2C_SOUND: i32 = 0x68
 pub const ENTITY_REACH_BLOCKS: f32 = 3.0f32
 
-/// Live server-synced combat, knockback velocity, hurt-flash, spawn/center, and event counters.
+/// Live server-synced combat, knockback velocity, hurt-flash, spawn/center, break-burst, and sound counters.
 @derive(Copy, Eq)
 pub struct CombatSyncState {
     pub pending_vel: math.Vec3
@@ -28,10 +30,18 @@ pub struct CombatSyncState {
     pub spawn_y: i32
     pub spawn_z: i32
     pub last_level_event: i32
+    pub has_break_burst: bool
+    pub break_bx: i32
+    pub break_by: i32
+    pub break_bz: i32
+    pub last_sound_id: i32
+    pub last_sound_vol: f32
+    pub last_sound_pitch: f32
     pub damage_events: u64
     pub hurt_anims: u64
     pub entity_events: u64
     pub level_events: u64
+    pub sound_events: u64
     pub equipment_updates: u64
 }
 
@@ -46,12 +56,26 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         center_cx: 0, center_cz: 0,
         spawn_x: 0, spawn_y: 64, spawn_z: 0,
         last_level_event: 0,
+        has_break_burst: false, break_bx: 0, break_by: 0, break_bz: 0,
+        last_sound_id: 0, last_sound_vol: 0.0f32, last_sound_pitch: 1.0f32,
         damage_events: 0u64,
         hurt_anims: 0u64,
         entity_events: 0u64,
         level_events: 0u64,
+        sound_events: 0u64,
         equipment_updates: 0u64,
     }
+}
+
+/// Decays `hurt_flash_sec` over `dt_sec` and returns Vanilla 1.21.1 `GameRenderer.bobHurt`
+/// camera roll angle in radians (up to `14 deg * sin(t^2 * pi)`).
+/// @derived net/minecraft/client/renderer/GameRenderer.bobHurt
+pub fn CombatSyncState.step_hurt_tilt(mut combat: CombatSyncState, dt_sec: f32) -> f32 {
+    if combat.hurt_flash_sec <= 0.0f32 { return 0.0f32 }
+    combat.hurt_flash_sec -= dt_sec
+    if combat.hurt_flash_sec < 0.0f32 { combat.hurt_flash_sec = 0.0f32 }
+    let t = combat.hurt_flash_sec / 0.5f32
+    std.f32.sin(t * t * 3.14159265f32) * 0.244346f32
 }
 
 /// Result of raycasting against live `world.entities` AABBs.
@@ -294,6 +318,28 @@ pub fn decode_set_equipment_packet(raw: [u8]) -> (i32, Vec<(u8, ContainerSlotIte
     (eid, entries)
 }
 
+/// Decodes Play S2C `Sound` (`0x68`) or `SoundEntity` (`0x67`) returning `(sound_id, volume, pitch)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundSoundPacket
+pub fn decode_sound_packet(pid: i32, raw: [u8]) -> (i32, f32, f32) fails { NetError } {
+    let (id_p1, cur) = mc_read_varint(raw, 0u64)?
+    let sound_id = if id_p1 > 0 { id_p1 - 1 } else { 0 }
+    if id_p1 == 0 {
+        let (_name, p1) = mc_read_string(raw, cur)?
+        let (has_range, p2) = mc_read_u8(raw, p1)?
+        cur = if has_range != 0u8 { p2 + 4u64 } else { p2 }
+    }
+    let (_cat, p3) = mc_read_varint(raw, cur)?
+    let pos_after = if pid == S2C_SOUND_ENTITY {
+        let (_eid, p4) = mc_read_varint(raw, p3)?
+        p4
+    } else {
+        p3 + 12u64
+    }
+    let (vol, p5) = mc_read_f32_be(raw, pos_after)?
+    let (pitch, _p6) = mc_read_f32_be(raw, p5)?
+    (sound_id, vol, pitch)
+}
+
 /// Applies Play S2C combat/sync packets (`SetChunkCacheRadius`, `SetEntityMotion`, `HurtAnimation`,
 /// `DamageEvent`, `SetEquipment`) to live client state and tracked remote entities.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
@@ -331,9 +377,25 @@ pub fn apply_combat_play_packet(
         return true
     }
     if pid == S2C_LEVEL_EVENT {
-        if (try mc_read_i32_be(raw, 0u64)) is .Ok((ev_id, _p1)) {
+        if (try mc_read_i32_be(raw, 0u64)) is .Ok((ev_id, p1)) {
             combat.level_events += 1u64
             combat.last_level_event = ev_id
+            if ev_id == 2001 {
+                if (try mc_read_i64_be(raw, p1)) is .Ok((packed, _p2)) {
+                    let (bx, by, bz) = mc_unpack_block_pos_1211(packed.to_u64())
+                    combat.has_break_burst = true
+                    combat.break_bx = bx; combat.break_by = by; combat.break_bz = bz
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SOUND || pid == S2C_SOUND_ENTITY {
+        if (try decode_sound_packet(pid, raw)) is .Ok((sid, vol, pitch)) {
+            combat.sound_events += 1u64
+            combat.last_sound_id = sid
+            combat.last_sound_vol = vol
+            combat.last_sound_pitch = pitch
         }
         return true
     }
@@ -529,5 +591,21 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_i64_be(mut le_b, mc_pack_block_pos_1211(4, 64, 5).to_i64())
     le_b.push_u32_be(1u32); le_b.push_byte(0u8)
     assert apply_combat_play_packet(S2C_LEVEL_EVENT, le_b.view_of(), 1, mut vd, mut cs, mut w)
-    assert cs.level_events == 1u64 && cs.last_level_event == 2001
+    assert cs.level_events == 1u64 && cs.last_level_event == 2001 && cs.has_break_burst && cs.break_bx == 4
+
+    // Wave 8: hurt camera roll tilt, block-break particle burst, and Sound (0x68) decoding
+    let roll = cs.step_hurt_tilt(0.1f32)
+    assert roll > 0.05f32 && cs.hurt_flash_sec < 0.5f32
+    let pbuf: Vec<u8> = []
+    let pcnt = append_break_burst_particles(mut pbuf, 0u32, [BreakParticleBurst { x: 4.0f32, y: 64.0f32, z: 5.0f32, age_sec: 0.1f32 }])
+    assert pcnt == 12u32 && pbuf.len() == 12u64 * PARTICLE_INSTANCE_BYTES
+
+    let snd_b = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_varint(mut snd_b, 43) // sound_id=42 (+1)
+    mc_write_varint(mut snd_b, 4) // BLOCKS category
+    snd_b.push_u32_be(32u32); snd_b.push_u32_be(512u32); snd_b.push_u32_be(40u32)
+    mc_write_f32_be(mut snd_b, 0.8f32); mc_write_f32_be(mut snd_b, 1.1f32)
+    mc_write_i64_be(mut snd_b, 99i64)
+    assert apply_combat_play_packet(S2C_SOUND, snd_b.view_of(), 1, mut vd, mut cs, mut w)
+    assert cs.sound_events == 1u64 && cs.last_sound_id == 42 && cs.last_sound_vol > 0.7f32
 }

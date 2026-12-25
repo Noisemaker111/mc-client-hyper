@@ -276,40 +276,30 @@ int32_t wgpu_host_create_shader(uint32_t shader_id, const uint8_t *wgsl, size_t 
 
 int32_t wgpu_host_upload_unit_mesh(uint32_t kind, const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen) {
     if (!g_host.device || kind >= 2u || !verts || !inds || !vlen || !ilen) return -1;
-    if (g_host.unit_vbo[kind]) g_api.wgpuBufferRelease(g_host.unit_vbo[kind]);
-    if (g_host.unit_ibo[kind]) g_api.wgpuBufferRelease(g_host.unit_ibo[kind]);
+    if (g_host.unit_vbo[kind]) g_api.wgpuBufferRelease(g_host.unit_vbo[kind]); if (g_host.unit_ibo[kind]) g_api.wgpuBufferRelease(g_host.unit_ibo[kind]);
     g_host.unit_vbo[kind] = create_buf((vlen + 3u) & ~3u, WGPUBufferUsage_Vertex, verts, vlen);
     g_host.unit_ibo[kind] = create_buf((ilen + 3u) & ~3u, WGPUBufferUsage_Index, inds, ilen);
     return (g_host.unit_vbo[kind] && g_host.unit_ibo[kind]) ? 0 : -2;
 }
-
 static WGPURenderPipeline make_color_pipe(WGPUPipelineLayout layout, WGPUShaderModule mod, const char *vs, const char *fs, const WGPUVertexBufferLayout *vbls, size_t vbl_count, WGPUCullMode cull, int depth_write, WGPUCompareFunction depth_cmp, const WGPUBlendState *blend) {
     WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT; ct.format = WGPUTextureFormat_BGRA8Unorm; ct.writeMask = WGPUColorWriteMask_All; ct.blend = blend;
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT; frag.module = mod; frag.entryPoint = sv(fs); frag.targetCount = 1; frag.targets = &ct;
     WGPUDepthStencilState depth = WGPU_DEPTH_STENCIL_STATE_INIT; depth.format = WGPUTextureFormat_Depth24Plus; depth.depthWriteEnabled = depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False; depth.depthCompare = depth_cmp;
-    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    rpd.layout = layout; rpd.vertex.module = mod; rpd.vertex.entryPoint = sv(vs); rpd.vertex.bufferCount = vbl_count; rpd.vertex.buffers = vbls;
-    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList; rpd.primitive.frontFace = WGPUFrontFace_CCW; rpd.primitive.cullMode = cull;
-    rpd.depthStencil = &depth; rpd.multisample.count = 1; rpd.multisample.mask = 0xFFFFFFFFu; rpd.fragment = &frag;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT; rpd.layout = layout; rpd.vertex.module = mod; rpd.vertex.entryPoint = sv(vs); rpd.vertex.bufferCount = vbl_count; rpd.vertex.buffers = vbls; rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList; rpd.primitive.frontFace = WGPUFrontFace_CCW; rpd.primitive.cullMode = cull; rpd.depthStencil = &depth; rpd.multisample.count = 1; rpd.multisample.mask = 0xFFFFFFFFu; rpd.fragment = &frag;
     return g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &rpd);
 }
-
 int32_t wgpu_host_build_pipelines(void) {
     if (!g_host.device) return -1;
     for (uint32_t i = 0; i < NUM_SHADERS; i++) if (!g_host.shaders[i]) return -15;
     WGPUVertexAttribute vox_attrs[4] = { { NULL, WGPUVertexFormat_Float32x3, 0, 0 }, { NULL, WGPUVertexFormat_Uint32, 12, 1 }, { NULL, WGPUVertexFormat_Uint32, 16, 2 }, { NULL, WGPUVertexFormat_Uint32, 20, 3 } };
     WGPUVertexBufferLayout vox_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT; vox_vbl.stepMode = WGPUVertexStepMode_Vertex; vox_vbl.arrayStride = 24; vox_vbl.attributeCount = 4; vox_vbl.attributes = vox_attrs;
     WGPUVertexBufferLayout pos_vbl = vox_vbl; pos_vbl.attributeCount = 1;
-
     WGPUDepthStencilState sh_depth = WGPU_DEPTH_STENCIL_STATE_INIT; sh_depth.format = WGPUTextureFormat_Depth32Float; sh_depth.depthWriteEnabled = WGPUOptionalBool_True; sh_depth.depthCompare = WGPUCompareFunction_Less; sh_depth.depthBias = 2; sh_depth.depthBiasSlopeScale = 2.0f;
-    WGPURenderPipelineDescriptor shop = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    shop.layout = g_host.pipe_layout; shop.vertex.module = g_host.shaders[1]; shop.vertex.entryPoint = sv("vs_shadow_opaque"); shop.vertex.bufferCount = 1; shop.vertex.buffers = &pos_vbl;
-    shop.primitive.topology = WGPUPrimitiveTopology_TriangleList; shop.primitive.frontFace = WGPUFrontFace_CCW; shop.primitive.cullMode = WGPUCullMode_None; shop.depthStencil = &sh_depth; shop.multisample.count = 1; shop.multisample.mask = 0xFFFFFFFFu;
+    WGPURenderPipelineDescriptor shop = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT; shop.layout = g_host.pipe_layout; shop.vertex.module = g_host.shaders[1]; shop.vertex.entryPoint = sv("vs_shadow_opaque"); shop.vertex.bufferCount = 1; shop.vertex.buffers = &pos_vbl; shop.primitive.topology = WGPUPrimitiveTopology_TriangleList; shop.primitive.frontFace = WGPUFrontFace_CCW; shop.primitive.cullMode = WGPUCullMode_None; shop.depthStencil = &sh_depth; shop.multisample.count = 1; shop.multisample.mask = 0xFFFFFFFFu;
     if (!(g_host.shadow_opaque_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &shop))) return -20;
     WGPUFragmentState shcfrag = WGPU_FRAGMENT_STATE_INIT; shcfrag.module = g_host.shaders[1]; shcfrag.entryPoint = sv("fs_shadow_cutout");
     shop.vertex.entryPoint = sv("vs_shadow_cutout"); shop.vertex.buffers = &vox_vbl; shop.fragment = &shcfrag;
     if (!(g_host.shadow_cutout_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &shop))) return -21;
-
     WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
     blend.color = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha };
     blend.alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
@@ -318,7 +308,6 @@ int32_t wgpu_host_build_pipelines(void) {
     g_host.cutout_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_cutout", &vox_vbl, 1, WGPUCullMode_None, 1, WGPUCompareFunction_Less, NULL);
     g_host.translucent_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_translucent", &vox_vbl, 1, WGPUCullMode_Back, 0, WGPUCompareFunction_Less, &blend);
     if (!g_host.sky_pipeline || !g_host.pipeline || !g_host.cutout_pipeline || !g_host.translucent_pipeline) return -16;
-
     WGPUVertexAttribute iattrs[2] = { { NULL, WGPUVertexFormat_Float32x4, 0, 2 }, { NULL, WGPUVertexFormat_Float32x4, 16, 3 } };
     WGPUVertexAttribute w_vattrs[2] = { { NULL, WGPUVertexFormat_Float32x3, 0, 0 }, { NULL, WGPUVertexFormat_Float32x2, 12, 1 } };
     WGPUVertexBufferLayout w_vbls[2] = { WGPU_VERTEX_BUFFER_LAYOUT_INIT, WGPU_VERTEX_BUFFER_LAYOUT_INIT };

@@ -338,3 +338,48 @@ pub fn build_world_particles(
 
     (std.bytes.Bytes.into_vec(move out), count, flame_cnt, smoke_cnt, portal_cnt)
 }
+
+/// Active block-break particle burst triggered by local mining or `LevelEvent (2001)`.
+@derive(Copy, Eq)
+pub struct BreakParticleBurst {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub age_sec: f32
+}
+
+/// Appends outward-falling block-break puff billboards for all active bursts (`age < 0.45s`)
+/// directly onto the GPU-instanced particle buffer returned by `build_world_particles`.
+/// @derived net/minecraft/client/particle/ParticleEngine.destroy
+pub fn append_break_burst_particles(
+    mut buf: Vec<u8>,
+    count_in: u32,
+    bursts: [BreakParticleBurst],
+) -> u32 {
+    let count: u32 = count_in
+    if bursts.len() == 0u64 || count >= PARTICLE_MAX_INSTANCES { return count }
+    let out = std.bytes.Bytes.with_capacity(bursts.len() * 12u64 * PARTICLE_INSTANCE_BYTES)
+    for bi in 0u64..bursts.len() {
+        let b = bursts[bi]
+        if b.age_sec < 0.0f32 || b.age_sec >= 0.45f32 { continue }
+        let t = b.age_sec / 0.45f32
+        let bx = b.x.to_i32()
+        let by = b.y.to_i32()
+        let bz = b.z.to_i32()
+        for pi in 0u32..12u32 {
+            if count >= PARTICLE_MAX_INSTANCES { break }
+            let h = particle_pos_hash(bx, by, bz, 300u32 + pi)
+            let ang = ((h & 255u32).to_f32() / 256.0f32) * 6.28318f32
+            let spd = 0.6f32 + (((h >> 8u32) & 255u32).to_f32() / 256.0f32) * 1.4f32
+            let vy0 = 1.2f32 + (((h >> 16u32) & 15u32).to_f32() / 16.0f32) * 1.6f32
+            let px = b.x + 0.5f32 + std.f32.cos(ang) * spd * b.age_sec
+            let py = b.y + 0.45f32 + vy0 * b.age_sec - 4.9f32 * b.age_sec * b.age_sec
+            let pz = b.z + 0.5f32 + std.f32.sin(ang) * spd * b.age_sec
+            let frame = (t * 7.0f32).to_i64().to_f32()
+            push_particle_instance(mut out, mut count, px, py, pz, 0.22f32 * (1.0f32 - t * 0.45f32), PARTICLE_KIND_SMOKE, frame, t, 1.0f32 - t)
+        }
+    }
+    let extra = std.bytes.Bytes.into_vec(move out)
+    for i in 0u64..extra.len() { buf.push(extra[i]) }
+    count
+}
