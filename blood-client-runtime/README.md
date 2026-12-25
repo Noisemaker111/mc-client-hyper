@@ -45,7 +45,7 @@ The client is a bytecode interpreter, so startup is slow: 4-12x slower than HotS
 | `build.sh`, VM at `95724af48` | 22.9 s |
 | `build.sh`, VM at `971efaed6` | 19.7-21.6 s |
 
-Those rows used an interpreter-only VM. The VM now compiles hot loops and does not count compiled bytecodes, so later builds are timed by boot milestones. `build.sh` at `5d5c6e311` (plain calls no longer recurse), one `probe` run each on a hidden desktop: LWJGL starts and the vanilla resource reload begins 98-105 s after launch. No frame has been drawn or read back, so the 90 s goal is not met.
+Those rows used an interpreter-only VM. The VM now compiles hot loops and does not count compiled bytecodes, so later builds are timed by boot milestones. `build.sh` at `5d5c6e311` or later (plain calls no longer recurse), one `probe` run each on a hidden desktop: LWJGL starts and the vanilla resource reload begins 98-105 s after launch. The reload had not finished after 6.5 minutes: the game loop keeps running while a worker thread bakes block models, and the process uses only about a third of a core from around 200 s (cause not found). `BLOOD_JVM_DUMP_EVERY=<seconds>` prints every Java thread's stack. No frame has been read back or seen, so the 90 s goal is not met.
 
 Use `build.sh` for anything timed; it takes about 90 s.
 
