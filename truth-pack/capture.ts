@@ -2351,6 +2351,36 @@ async function main() {
       await ctrlB.send(`CAPTURE\tunderground_cave\t${path.join(gpuDir, "underground_cave")}\t${path.join(stateDir, "underground_cave.jsonl")}`);
       markScene("underground_cave");
 
+      // 2b. Night Vision in Dark Enclosed Cave (real Mojang LightTexture night vision boost!)
+      proxy.currentScene = "effect_night_vision_cave";
+      srvCmd("effect give TruthRecorder minecraft:night_vision 60 0 true");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing effect_night_vision_cave...");
+      await ctrlB.send(`CAPTURE\teffect_night_vision_cave\t${path.join(gpuDir, "effect_night_vision_cave")}\t${path.join(stateDir, "effect_night_vision_cave.jsonl")}`);
+      markScene("effect_night_vision_cave");
+      srvCmd("effect clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t12");
+
+      // 2c. Deep Dark Biome + Sculk + Live Warden (real 1.21.1 Deep Dark chamber)
+      proxy.currentScene = "biome_deep_dark";
+      srvCmd("fillbiome 0 -24 0 16 -12 16 minecraft:deep_dark");
+      await ctrlB.send("WAIT_BIOME\tminecraft:deep_dark", 20_000);
+      srvCmd("fill 4 -21 3 12 -21 11 minecraft:sculk");
+      srvCmd("fill 4 -20 3 12 -17 11 minecraft:air");
+      srvCmd("setblock 7 -20 5 minecraft:sculk_catalyst");
+      srvCmd("setblock 9 -20 5 minecraft:sculk_shrieker");
+      srvCmd("setblock 8 -20 4 minecraft:sculk_sensor");
+      srvCmd("setblock 6 -20 5 minecraft:reinforced_deepslate");
+      srvCmd("setblock 10 -20 5 minecraft:soul_lantern");
+      srvCmd("summon minecraft:warden 8.5 -20.0 5.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 -20.0 9.5 180 4");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing biome_deep_dark...");
+      await ctrlB.send(`CAPTURE\tbiome_deep_dark\t${path.join(gpuDir, "biome_deep_dark")}\t${path.join(stateDir, "biome_deep_dark.jsonl")}`);
+      markScene("biome_deep_dark");
+      srvCmd("kill @e[type=!minecraft:player]");
+      await ctrlB.send("WAIT_TICKS\t4");
+
       // 3. Inventory Open (real /give items + real InventoryScreen, clear weather)
       proxy.currentScene = "inventory_open";
       srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 0");
@@ -2468,6 +2498,41 @@ async function main() {
       await ctrlB.send("CLOSE_SCREEN");
       await ctrlB.send("WAIT_TICKS\t4");
 
+      // 4e3. Large Double Chest (54-slot), Stonecutter, Loom, Smithing Table & Hopper Screens
+      srvCmd("fill 6 79 8 10 81 12 minecraft:air");
+      srvCmd("setblock 8 79 10 minecraft:chest[facing=north,type=left]");
+      srvCmd("setblock 9 79 10 minecraft:chest[facing=north,type=right]");
+      srvCmd("item replace block 8 79 10 container.0 with minecraft:emerald 16");
+      srvCmd("item replace block 9 79 10 container.0 with minecraft:netherite_ingot 4");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send("USE_BLOCK\t8\t79\t10");
+      await ctrlB.send("WAIT_SCREEN\t*", 15_000);
+      await ctrlB.send("WAIT_TICKS\t6");
+      console.log("[capture]  -> capturing large_chest_screen...");
+      await ctrlB.send(`CAPTURE\tlarge_chest_screen\t${path.join(gpuDir, "large_chest_screen")}\t${path.join(stateDir, "large_chest_screen.jsonl")}`);
+      markScene("large_chest_screen");
+      await ctrlB.send("CLOSE_SCREEN");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      for (const [scName, blkId] of [
+        ["stonecutter_screen", "minecraft:stonecutter"],
+        ["loom_screen", "minecraft:loom"],
+        ["smithing_screen", "minecraft:smithing_table"],
+        ["hopper_screen", "minecraft:hopper"],
+      ] as const) {
+        srvCmd("fill 7 79 9 10 80 11 minecraft:air");
+        srvCmd(`setblock 8 79 10 ${blkId}`);
+        await ctrlB.send("WAIT_TICKS\t5");
+        await ctrlB.send("USE_BLOCK\t8\t79\t10");
+        await ctrlB.send("WAIT_SCREEN\t*", 15_000);
+        await ctrlB.send("WAIT_TICKS\t5");
+        console.log(`[capture]  -> capturing ${scName}...`);
+        await ctrlB.send(`CAPTURE\t${scName}\t${path.join(gpuDir, scName)}\t${path.join(stateDir, `${scName}.jsonl`)}`);
+        markScene(scName);
+        await ctrlB.send("CLOSE_SCREEN");
+        await ctrlB.send("WAIT_TICKS\t4");
+      }
+
       // 4f. Villager Trading Screen (MerchantScreen with real offers)
       srvCmd("fill 6 79 8 10 81 12 minecraft:air");
       srvCmd("summon minecraft:villager 8.5 79.0 10.5 {NoAI:1b,Invulnerable:1b,Silent:1b,VillagerData:{profession:\"minecraft:librarian\",level:2,type:\"minecraft:plains\"},Offers:{Recipes:[{buy:{id:\"minecraft:paper\",count:24},sell:{id:\"minecraft:emerald\",count:1},maxUses:16},{buy:{id:\"minecraft:emerald\",count:9},sell:{id:\"minecraft:bookshelf\",count:1},maxUses:12}]}}");
@@ -2563,6 +2628,153 @@ async function main() {
       markScene("underwater_submerged");
       srvCmd("kill @e[type=!minecraft:player]");
       srvCmd("fill 2 72 -4 14 80 10 minecraft:air");
+
+      // 4h4. Submerged in Lava (real Mojang FogType.LAVA orange fog [0..3] with fire_resistance)
+      proxy.currentScene = "submerged_lava";
+      srvCmd("effect give TruthRecorder minecraft:fire_resistance 60 0 true");
+      srvCmd("effect give TruthRecorder minecraft:resistance 60 4 true");
+      srvCmd("fill 6 76 6 10 80 10 minecraft:stone");
+      srvCmd("fill 7 77 7 9 80 9 minecraft:lava");
+      srvCmd("tp TruthRecorder 8.5 77.5 8.5 180 0");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing submerged_lava...");
+      await ctrlB.send(`CAPTURE\tsubmerged_lava\t${path.join(gpuDir, "submerged_lava")}\t${path.join(stateDir, "submerged_lava.jsonl")}`);
+      markScene("submerged_lava");
+      srvCmd("fill 6 76 6 10 80 10 minecraft:air");
+      srvCmd("effect clear TruthRecorder");
+
+      // 4h5. Powder Snow Freeze (real Mojang FogType.POWDER_SNOW icy fog [0..2] + frost vignette)
+      proxy.currentScene = "powder_snow_freeze";
+      srvCmd("fill 6 78 6 10 78 10 minecraft:snow_block");
+      srvCmd("fill 7 79 7 9 81 9 minecraft:powder_snow");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 0");
+      await ctrlB.send("WAIT_TICKS\t20");
+      console.log("[capture]  -> capturing powder_snow_freeze...");
+      await ctrlB.send(`CAPTURE\tpowder_snow_freeze\t${path.join(gpuDir, "powder_snow_freeze")}\t${path.join(stateDir, "powder_snow_freeze.jsonl")}`);
+      markScene("powder_snow_freeze");
+      srvCmd("fill 6 78 6 10 82 10 minecraft:air");
+
+      // 4h6. Blindness & Darkness Status Effect Fog (real Mojang BlindnessFogFunction & DarknessFogFunction)
+      proxy.currentScene = "effect_blindness";
+      srvCmd("fill 4 78 4 12 78 12 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 83 12 minecraft:air");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -10");
+      srvCmd("effect give TruthRecorder minecraft:blindness 60 0 true");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing effect_blindness...");
+      await ctrlB.send(`CAPTURE\teffect_blindness\t${path.join(gpuDir, "effect_blindness")}\t${path.join(stateDir, "effect_blindness.jsonl")}`);
+      markScene("effect_blindness");
+      srvCmd("effect clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t15");
+
+      proxy.currentScene = "effect_darkness";
+      srvCmd("effect give TruthRecorder minecraft:darkness 60 0 true");
+      await ctrlB.send("WAIT_TICKS\t25");
+      console.log("[capture]  -> capturing effect_darkness...");
+      await ctrlB.send(`CAPTURE\teffect_darkness\t${path.join(gpuDir, "effect_darkness")}\t${path.join(stateDir, "effect_darkness.jsonl")}`);
+      markScene("effect_darkness");
+      srvCmd("effect clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t20");
+
+      // 4h7. Carved Pumpkin Blur Overlay (real Mojang Gui pumpkin vignette mask via armor.head)
+      proxy.currentScene = "pumpkin_blur_overlay";
+      srvCmd("item replace entity TruthRecorder armor.head with minecraft:carved_pumpkin");
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing pumpkin_blur_overlay...");
+      await ctrlB.send(`CAPTURE\tpumpkin_blur_overlay\t${path.join(gpuDir, "pumpkin_blur_overlay")}\t${path.join(stateDir, "pumpkin_blur_overlay.jsonl")}`);
+      markScene("pumpkin_blur_overlay");
+      srvCmd("item replace entity TruthRecorder armor.head with minecraft:air");
+      await ctrlB.send("WAIT_TICKS\t6");
+
+      // 4h8. Stained Glass, Ice, Slime & Honey Translucent Sorting + Redstone Contraption + 1.21.1 Trial Chamber
+      proxy.currentScene = "tinted_stained_glass";
+      srvCmd("fill 4 78 2 12 78 12 minecraft:stone_bricks");
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("fill 5 79 5 5 81 5 minecraft:red_stained_glass");
+      srvCmd("fill 6 79 5 6 81 5 minecraft:yellow_stained_glass");
+      srvCmd("fill 7 79 5 7 81 5 minecraft:lime_stained_glass");
+      srvCmd("fill 8 79 5 8 81 5 minecraft:blue_stained_glass");
+      srvCmd("fill 9 79 5 9 81 5 minecraft:purple_stained_glass");
+      srvCmd("fill 10 79 5 10 81 5 minecraft:tinted_glass");
+      srvCmd("setblock 11 79 5 minecraft:ice");
+      srvCmd("setblock 11 80 5 minecraft:slime_block");
+      srvCmd("setblock 11 81 5 minecraft:honey_block");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 0");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing tinted_stained_glass...");
+      await ctrlB.send(`CAPTURE\ttinted_stained_glass\t${path.join(gpuDir, "tinted_stained_glass")}\t${path.join(stateDir, "tinted_stained_glass.jsonl")}`);
+      markScene("tinted_stained_glass");
+
+      proxy.currentScene = "trial_chamber_1_21";
+      srvCmd("fill 4 78 2 12 78 12 minecraft:tuff_bricks");
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("setblock 5 79 5 minecraft:copper_grate");
+      srvCmd("setblock 6 79 5 minecraft:chiseled_copper");
+      srvCmd("setblock 7 79 5 minecraft:copper_bulb[lit=true]");
+      srvCmd("setblock 8 79 5 minecraft:trial_spawner");
+      srvCmd("setblock 9 79 5 minecraft:vault");
+      srvCmd("setblock 10 79 5 minecraft:crafter");
+      srvCmd("setblock 11 79 5 minecraft:oxidized_copper_grate");
+      srvCmd("summon minecraft:breeze 7.0 79.0 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:bogged 10.0 79.0 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 6");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing trial_chamber_1_21...");
+      await ctrlB.send(`CAPTURE\ttrial_chamber_1_21\t${path.join(gpuDir, "trial_chamber_1_21")}\t${path.join(stateDir, "trial_chamber_1_21.jsonl")}`);
+      markScene("trial_chamber_1_21");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 4h9. Activated 3D Beacon Beam (iron pyramid + cyan stained glass beam!)
+      proxy.currentScene = "beacon_beam_3d";
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("fill 7 78 4 9 78 6 minecraft:iron_block");
+      srvCmd("setblock 8 79 5 minecraft:beacon");
+      srvCmd("setblock 8 80 5 minecraft:cyan_stained_glass");
+      srvCmd("tp TruthRecorder 8.5 79.0 9.5 180 -18");
+      await ctrlB.send("WAIT_TICKS\t140"); // 80 ticks for pyramid activation + toast fade
+      console.log("[capture]  -> capturing beacon_beam_3d...");
+      await ctrlB.send(`CAPTURE\tbeacon_beam_3d\t${path.join(gpuDir, "beacon_beam_3d")}\t${path.join(stateDir, "beacon_beam_3d.jsonl")}`);
+      markScene("beacon_beam_3d");
+
+      // 4h10. Complex Redstone & Pistons Contraption (lit dust, repeaters, comparators, extended piston, observer, lever, tnt)
+      proxy.currentScene = "redstone_contraption";
+      srvCmd("fill 4 78 2 12 78 12 minecraft:smooth_stone");
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("setblock 5 79 5 minecraft:redstone_block");
+      srvCmd("setblock 6 79 5 minecraft:redstone_wire[east=side,west=side,power=15]");
+      srvCmd("setblock 7 79 5 minecraft:repeater[facing=west,powered=true,delay=2]");
+      srvCmd("setblock 8 79 5 minecraft:comparator[facing=west,powered=true,mode=subtract]");
+      srvCmd("setblock 9 79 5 minecraft:sticky_piston[facing=up,extended=false]");
+      srvCmd("setblock 9 80 5 minecraft:slime_block");
+      srvCmd("setblock 10 79 5 minecraft:observer[facing=south]");
+      srvCmd("setblock 11 79 5 minecraft:tnt");
+      srvCmd("setblock 7 79 4 minecraft:redstone_torch");
+      srvCmd("setblock 8 79 4 minecraft:target");
+      srvCmd("setblock 9 79 4 minecraft:note_block");
+      srvCmd("setblock 10 79 4 minecraft:daylight_detector");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 12");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing redstone_contraption...");
+      await ctrlB.send(`CAPTURE\tredstone_contraption\t${path.join(gpuDir, "redstone_contraption")}\t${path.join(stateDir, "redstone_contraption.jsonl")}`);
+      markScene("redstone_contraption");
+
+      // 4h11. Lit Swirling Nether Portal + Item Frames & Armor Stands
+      proxy.currentScene = "nether_portal_decor";
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("fill 6 79 4 10 83 4 minecraft:obsidian");
+      srvCmd("fill 7 80 4 9 82 4 minecraft:nether_portal[axis=x]");
+      srvCmd("setblock 5 79 5 minecraft:enchanting_table");
+      srvCmd("setblock 11 79 5 minecraft:end_rod[facing=up]");
+      srvCmd("setblock 11 80 5 minecraft:amethyst_cluster[facing=up]");
+      srvCmd("summon minecraft:glow_item_frame 6.5 80.5 4.96875 {Facing:3b,Item:{id:\"minecraft:nether_star\",count:1}}");
+      srvCmd("summon minecraft:glow_item_frame 10.5 80.5 4.96875 {Facing:3b,Item:{id:\"minecraft:diamond_sword\",count:1}}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 -6");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing nether_portal_decor...");
+      await ctrlB.send(`CAPTURE\tnether_portal_decor\t${path.join(gpuDir, "nether_portal_decor")}\t${path.join(stateDir, "nether_portal_decor.jsonl")}`);
+      markScene("nether_portal_decor");
+      srvCmd("kill @e[type=!minecraft:player]");
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
 
       // 4i. Eight Real Overworld Biomes (desert, swamp, forest, snowy_taiga, badlands, ocean, cherry_grove, jungle)
       proxy.currentScene = "biomes";
@@ -2726,6 +2938,17 @@ async function main() {
       srvCmd("kill @e[type=!minecraft:player]");
       srvCmd("fill -5 100 -8 5 104 -2 minecraft:air");
       await ctrlB.send("WAIT_TICKS\t5");
+
+      // 6a0b. Wither Boss Fight (real Wither entity + dark Wither sky + Wither Boss Bar!)
+      proxy.currentScene = "boss_wither_fight";
+      srvCmd("summon minecraft:wither 0.5 101.0 -6.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 -6");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing boss_wither_fight...");
+      await ctrlB.send(`CAPTURE\tboss_wither_fight\t${path.join(gpuDir, "boss_wither_fight")}\t${path.join(stateDir, "boss_wither_fight.jsonl")}`);
+      markScene("boss_wither_fight");
+      srvCmd("kill @e[type=!minecraft:player]");
+      await ctrlB.send("WAIT_TICKS\t8");
 
       // 6a. Real 10-tick Walk on grass
       srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 0");
@@ -2951,6 +3174,53 @@ async function main() {
       await ctrlB.send(`CAPTURE\tnether_mobs_fortress\t${path.join(gpuDir, "nether_mobs_fortress")}\t${path.join(stateDir, "nether_mobs_fortress.jsonl")}`);
       markScene("nether_mobs_fortress");
 
+      // 10c. Distinct Nether Biomes: Soul Sand Valley (cyan fog), Warped Forest (indigo fog), Basalt Deltas (ash fog)
+      srvCmd("execute in minecraft:the_nether run kill @e[type=!minecraft:player]");
+      proxy.currentScene = "nether_soul_sand_valley";
+      srvCmd("execute in minecraft:the_nether run fillbiome 20 60 -15 48 90 20 minecraft:soul_sand_valley");
+      await ctrlB.send("WAIT_BIOME\tminecraft:soul_sand_valley", 20_000);
+      srvCmd("execute in minecraft:the_nether run fill 25 69 -5 39 69 12 minecraft:soul_sand");
+      srvCmd("execute in minecraft:the_nether run fill 25 70 -5 39 76 12 minecraft:air");
+      srvCmd("execute in minecraft:the_nether run setblock 30 70 4 minecraft:soul_fire");
+      srvCmd("execute in minecraft:the_nether run setblock 34 70 4 minecraft:soul_fire");
+      srvCmd("execute in minecraft:the_nether run fill 28 70 1 28 74 1 minecraft:bone_block");
+      srvCmd("execute in minecraft:the_nether run fill 36 70 1 36 74 1 minecraft:bone_block");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 32.5 70.0 8.5 180 -4");
+      await ctrlB.send("WAIT_TICKS\t25");
+      console.log("[capture]  -> capturing nether_soul_sand_valley...");
+      await ctrlB.send(`CAPTURE\tnether_soul_sand_valley\t${path.join(gpuDir, "nether_soul_sand_valley")}\t${path.join(stateDir, "nether_soul_sand_valley.jsonl")}`);
+      markScene("nether_soul_sand_valley");
+
+      proxy.currentScene = "nether_warped_forest";
+      srvCmd("execute in minecraft:the_nether run fillbiome 20 60 -15 48 90 20 minecraft:warped_forest");
+      await ctrlB.send("WAIT_BIOME\tminecraft:warped_forest", 20_000);
+      srvCmd("execute in minecraft:the_nether run fill 25 69 -5 39 69 12 minecraft:warped_nylium");
+      srvCmd("execute in minecraft:the_nether run fill 25 70 -5 39 76 12 minecraft:air");
+      srvCmd("execute in minecraft:the_nether run fill 29 70 3 29 74 3 minecraft:warped_stem");
+      srvCmd("execute in minecraft:the_nether run fill 28 73 2 30 75 4 minecraft:warped_wart_block");
+      srvCmd("execute in minecraft:the_nether run setblock 32 70 4 minecraft:shroomlight");
+      srvCmd("execute in minecraft:the_nether run fill 35 70 3 35 74 3 minecraft:warped_stem");
+      srvCmd("execute in minecraft:the_nether run fill 34 73 2 36 75 4 minecraft:warped_wart_block");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 32.5 70.0 8.5 180 -4");
+      await ctrlB.send("WAIT_TICKS\t25");
+      console.log("[capture]  -> capturing nether_warped_forest...");
+      await ctrlB.send(`CAPTURE\tnether_warped_forest\t${path.join(gpuDir, "nether_warped_forest")}\t${path.join(stateDir, "nether_warped_forest.jsonl")}`);
+      markScene("nether_warped_forest");
+
+      proxy.currentScene = "nether_basalt_deltas";
+      srvCmd("execute in minecraft:the_nether run fillbiome 20 60 -15 48 90 20 minecraft:basalt_deltas");
+      await ctrlB.send("WAIT_BIOME\tminecraft:basalt_deltas", 20_000);
+      srvCmd("execute in minecraft:the_nether run fill 25 69 -5 39 69 12 minecraft:blackstone");
+      srvCmd("execute in minecraft:the_nether run fill 25 70 -5 39 76 12 minecraft:air");
+      srvCmd("execute in minecraft:the_nether run fill 29 70 3 29 74 3 minecraft:basalt");
+      srvCmd("execute in minecraft:the_nether run fill 35 70 3 35 74 3 minecraft:basalt");
+      srvCmd("execute in minecraft:the_nether run fill 31 69 2 33 69 4 minecraft:magma_block");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 32.5 70.0 8.5 180 -4");
+      await ctrlB.send("WAIT_TICKS\t25");
+      console.log("[capture]  -> capturing nether_basalt_deltas...");
+      await ctrlB.send(`CAPTURE\tnether_basalt_deltas\t${path.join(gpuDir, "nether_basalt_deltas")}\t${path.join(stateDir, "nether_basalt_deltas.jsonl")}`);
+      markScene("nether_basalt_deltas");
+
       // 11. End Dimension (tp FIRST so chunks load, THEN build End platform, wait for toasts to fade!)
       proxy.currentScene = "end_dimension";
       srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
@@ -2966,6 +3236,16 @@ async function main() {
       console.log("[capture]  -> capturing end_dimension...");
       await ctrlB.send(`CAPTURE\tend_dimension\t${path.join(gpuDir, "end_dimension")}\t${path.join(stateDir, "end_dimension.jsonl")}`);
       markScene("end_dimension");
+
+      // 12. Real Death Screen (red translucent DeathScreen overlay + Respawn/Title buttons via real server kill!)
+      proxy.currentScene = "hud_death_screen";
+      srvCmd("effect clear TruthRecorder");
+      srvCmd("kill TruthRecorder");
+      await ctrlB.send("WAIT_SCREEN\t*", 15_000);
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing hud_death_screen...");
+      await ctrlB.send(`CAPTURE\thud_death_screen\t${path.join(gpuDir, "hud_death_screen")}\t${path.join(stateDir, "hud_death_screen.jsonl")}`);
+      markScene("hud_death_screen");
 
       await ctrlB.send(`DUMP_SOUNDS\t${path.join(stateDir, "sound_events.jsonl")}`);
       await ctrlB.send("STOP");

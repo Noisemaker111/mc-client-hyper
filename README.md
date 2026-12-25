@@ -14,7 +14,7 @@ And for it, as for all of MC Hyper:
 
 ## Score
 
-- **Hyper MC client:** 430 of 440 recorded features match (scored; `bun truth-pack/score.ts`, locked in `door`; held-out: 402 of 440; fast builder checks: `bun truth-pack/score.ts --scene <name>` or `--family <name>`)
+- **Hyper MC client:** 620 of 695 recorded features match (scored; `bun truth-pack/score.ts`, locked in `door`; held-out: 593 of 695; fast builder checks: `bun truth-pack/score.ts --scene <name>` or `--family <name>`)
 
 A score is what a locked scorer prints after replaying recordings of the real game. Builders' notes on measurements and gaps (not checked) are in [blood-client/README.md](blood-client/README.md). A thin `wgpu-native` + Win32 C layer (`blood-client/client/c/`) is still there, and so are the old Rust `crates/` (inactive), so "all Blood" is not met.
 

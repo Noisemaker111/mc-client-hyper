@@ -1236,11 +1236,16 @@ async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T) => P
 const CONTAINER_UI_SCENES = new Set<string>([
   "inventory_open",
   "chest_open",
+  "large_chest_screen",
   "crafting_table",
   "furnace_screen",
   "anvil_screen",
   "enchanting_screen",
   "brewing_stand_screen",
+  "stonecutter_screen",
+  "loom_screen",
+  "smithing_screen",
+  "hopper_screen",
   "villager_trading",
 ]);
 
@@ -1322,7 +1327,7 @@ async function scoreAgainstTruth(
   const worldResults = new Map<string, ReplayResult>();
   const menuResults = new Map<string, WgpuSpySummary>();
   let actionResult: ReplayResult | null = null;
-  const concurrency = Math.max(6, Math.min(10, Math.floor(os.cpus().length / 2)));
+  const concurrency = Math.max(8, Math.min(12, Math.floor(os.cpus().length / 2)));
 
   if (!cannedRejected && jobs.length > 0) {
     await mapConcurrent(jobs, concurrency, async (job) => {
@@ -1449,8 +1454,8 @@ async function scoreAgainstTruth(
       add("framebuffer_color", `${scName}.container_ui_panel_and_scrim`,
         gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.center_panel_rgb, sfb.center_panel_rgb, LENIENCIES.fb_hud_rgb.tol) && (bPanelLuma - bfb.outer_scrim_luma) >= LENIENCIES.fb_scrim_contrast.tol),
         `blood_panel=${JSON.stringify(bfb?.center_panel_rgb ?? null)} scrim_diff=${(bPanelLuma - (bfb?.outer_scrim_luma ?? 0)).toFixed(3)} vs stock=${JSON.stringify(sfb.center_panel_rgb)}${whyColor}`);
-    } else if (scName === "end_dimension") {
-      add("framebuffer_color", "end_dimension.ender_dragon_boss_bar_pixels",
+    } else if (scName === "end_dimension" || scName === "boss_wither_fight") {
+      add("framebuffer_color", `${scName}.boss_bar_pixels`,
         gpuReady && colorDetailOk && Boolean(bfb && sfb.boss_bar_magenta_frac > 0.02 && bfb.boss_bar_magenta_frac >= LENIENCIES.fb_boss_bar_frac.tol),
         `blood_magenta=${bfb?.boss_bar_magenta_frac?.toFixed(4) ?? "none"} vs stock=${sfb.boss_bar_magenta_frac}${whyColor}`);
     }
@@ -1526,6 +1531,10 @@ async function scoreAgainstTruth(
     } else if (scName === "architecture_noncube") {
       add("gpu_pipeline_uniforms", "architecture_noncube.drawn_opaque_cutout_translucent",
         gpuReady && Boolean(sf?.pipes.includes("fs_opaque") && sf?.pipes.includes("fs_cutout") && sf?.pipes.includes("fs_translucent")),
+        `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
+    } else if (scName === "tinted_stained_glass" || scName === "beacon_beam_3d") {
+      add("gpu_pipeline_uniforms", `${scName}.drawn_translucent_pass`,
+        gpuReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_opaque")),
         `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
     } else if (scName === "block_entities") {
       add("gpu_pipeline_uniforms", "block_entities.drawn_opaque_and_cutout",

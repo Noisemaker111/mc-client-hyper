@@ -33,10 +33,23 @@ export const LIVE_3D_SCENES = [
   "overworld_dawn",
   "overworld_night",
   "night_torchlight",
-  // Caves, Underwater, Non-Cube Geometry & Block Breaking
+  // Caves, Underwater, Lava, Snow, Effects & Overlays
   "underground_cave",
+  "effect_night_vision_cave",
+  "biome_deep_dark",
   "underwater_submerged",
+  "submerged_lava",
+  "powder_snow_freeze",
+  "effect_blindness",
+  "effect_darkness",
+  "pumpkin_blur_overlay",
+  // Non-Cube Geometry, Translucency, 1.21.1 Trial Chamber, Beacons & Breaking
   "architecture_noncube",
+  "tinted_stained_glass",
+  "trial_chamber_1_21",
+  "beacon_beam_3d",
+  "redstone_contraption",
+  "nether_portal_decor",
   "building_breaking",
   // Weather & Atmospheric Passes
   "weather_rain",
@@ -45,7 +58,7 @@ export const LIVE_3D_SCENES = [
   // Fluids, Particles & Block Entities
   "particles_fluids",
   "block_entities",
-  // Eight Real 1.21.1 Biomes
+  // Eight Real 1.21.1 Overworld Biomes
   "biome_desert",
   "biome_snowy_taiga",
   "biome_swamp",
@@ -54,32 +67,47 @@ export const LIVE_3D_SCENES = [
   "biome_ocean",
   "biome_cherry_grove",
   "biome_jungle",
-  // Entities, Mobs, Poses & Non-Living Entities
+  // Entities, Mobs, Bosses & Poses
   "combat_mobs",
   "poses_items_use",
   "aquatic_nonliving_entities",
-  // Container & Workstation UI Screens
+  "boss_wither_fight",
+  // Container, Workstation & Death UI Screens
   "inventory_open",
   "chest_open",
+  "large_chest_screen",
   "crafting_table",
   "furnace_screen",
   "anvil_screen",
   "enchanting_screen",
   "brewing_stand_screen",
+  "stonecutter_screen",
+  "loom_screen",
+  "smithing_screen",
+  "hopper_screen",
   "villager_trading",
-  // Nether & End Dimensions
+  "hud_death_screen",
+  // Nether Biomes, Fortress & End Dimensions
   "nether_dimension",
   "nether_mobs_fortress",
+  "nether_soul_sand_valley",
+  "nether_warped_forest",
+  "nether_basalt_deltas",
   "end_dimension",
 ] as const;
 
 export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
   "chest_open",
+  "large_chest_screen",
   "crafting_table",
   "furnace_screen",
   "anvil_screen",
   "enchanting_screen",
   "brewing_stand_screen",
+  "stonecutter_screen",
+  "loom_screen",
+  "smithing_screen",
+  "hopper_screen",
   "villager_trading",
 ]);
 
@@ -464,6 +492,10 @@ function parseRenderDocXml(xmlPath: string): RenderDocFrameSummary {
       }
     }
   }
+  // Lava (0..3) and Powder Snow (0..2) use FogStart=0.0 in Mojang FogRenderer.setupFog
+  if (fogStart === null && fogEnd !== null && fogEnd <= 16) {
+    fogStart = 0;
+  }
 
   return {
     viewport: viewports.length > 0 ? viewports[0] : [0, 0],
@@ -603,6 +635,8 @@ function buildSceneWireSlice(
   const blockEntityData: RawWireFrame[] = [];
   const blockDestructions: RawWireFrame[] = [];
   const sceneParticles: RawWireFrame[] = [];
+  const mobEffects: RawWireFrame[] = [];
+  const combatKills: RawWireFrame[] = [];
 
   for (let i = dimStart; i < slice.length; i++) {
     const f = slice[i];
@@ -611,6 +645,8 @@ function buildSceneWireSlice(
     else if (f.packetId === 0x5d) lastHealth = f;
     else if (f.packetId === 0x5c) lastXp = f;
     else if (f.packetId === 0x53) lastHeld = f;
+    else if (f.packetId === 0x76 || f.packetId === 0x43) mobEffects.push(f);
+    else if (f.packetId === 0x3c && i >= effSceneStart) combatKills.push(f);
     else if (f.packetId === 0x22 && f.payload.length >= 1) gameEventsByKind.set(f.payload[0], f);
     else if (f.packetId === 0x01) {
       const eid = readVarInt(f.payload, 0)?.val;
@@ -677,6 +713,8 @@ function buildSceneWireSlice(
     if (ent.equip) tail.push(ent.equip);
   }
   for (const p of sceneParticles.slice(-32)) tail.push(p);
+  for (const me of mobEffects.slice(-32)) tail.push(me);
+  for (const ck of combatKills.slice(-4)) tail.push(ck);
   for (const b of bossEvents.slice(-8)) tail.push(b);
   if (lastPos) tail.push(lastPos);
 
