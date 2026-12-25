@@ -113,19 +113,18 @@ pub fn resolve_held_item_synced(
 }
 
 priv fn upload_held_viewmodel_opt(
-    cam: Camera,
-    world: VoxelWorld,
-    reg: BakedRegistry,
-    item_opt: Option<HeldItemKind>,
-    walk_bob_phase: f32,
-    walk_bob_amp: f32,
-    swing_progress: f32,
+    cam: Camera, world: VoxelWorld, reg: BakedRegistry, item_opt: Option<HeldItemKind>,
+    walk_bob_phase: f32, walk_bob_amp: f32, swing_progress: f32,
 ) -> u64 needs { WgpuHost } {
-    let .Some(item) = item_opt else {
-        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
-        return 0u64
+    if item_opt is .Some(item) {
+        return upload_held_viewmodel(cam, world, reg, item, walk_bob_phase, walk_bob_amp, swing_progress)
     }
-    upload_held_viewmodel(cam, world, reg, item, walk_bob_phase, walk_bob_amp, swing_progress)
+    let (sl, bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let vm = build_first_person_right_arm_mesh(cam, walk_bob_phase, walk_bob_amp, swing_progress, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+    let vb = pack_vertices_bytes(vm.vertices.view_of())
+    let (ib, is_u16) = pack_indices_compact(vm.indices.view_of(), vm.vertices.len())
+    let _ = WgpuHost.upload_mesh_slot(VIEWMODEL_GPU_SLOT, vb.view_of(), ib.view_of(), vm.indices.len().to_u32(), is_u16)
+    vm.indices.len() / 3u64
 }
 
 priv fn upload_held_viewmodel(
@@ -899,7 +898,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let sun_dir = if parse_vec3_csv(sun_csv) is .Some(sv) {
         sv.normalize_or_zero()
     } else if use_dynamic_sky {
-        sky.sun_dir
+        vanilla_sun_dir(effective_tod)
     } else {
         math.Vec3.new(
             cam_flat.x * 0.58f32 - cam_r.x * 0.62f32,
