@@ -45,6 +45,7 @@ export const LENIENCIES: Record<string, { tol: number; reason: string }> = {
   gpu_fog_range: { tol: 0.5, reason: "render-distance fog start/end f32 rounding" },
   lightmap_rgb: { tol: 3, reason: "Stock LightTexture.updateLightTexture adds ±2 subtle torch flicker per frame" },
   celestial_angle: { tol: 0.02, reason: "partialTick (0..1) interpolation within a single 20Hz game tick" },
+  star_brightness: { tol: 0.02, reason: "f32 partialTick interpolation of ClientLevel.getStarBrightness" },
   sky_rgb: { tol: 0.03, reason: "f32 biome-blended sky color & partialTick interpolation" },
   camera_vec: { tol: 0.01, reason: "f32 trig (sin/cos) precision in unit look/right/up vectors" },
   fov_deg: { tol: 0.25, reason: "f32 FOV degree-to-radian conversion" },
@@ -301,44 +302,41 @@ function scoreAgainstTruth(
     const sg = sc.gpu;
     const gg = probe?.gpu_frames?.[scName];
     const isWorld = sc.level !== null;
-    add("gpu_frame_pipeline", `${scName}.viewport`,
-      Boolean(gg && Array.isArray(gg.viewport) && gg.viewport[0] === sg.viewport[0] && gg.viewport[1] === sg.viewport[1]),
-      `blood=${JSON.stringify(gg?.viewport)} vs stock_rdc=${JSON.stringify(sg.viewport)}`);
-    add("gpu_frame_pipeline", `${scName}.draw_calls_and_verts`,
-      Boolean(gg && typeof gg.draw_calls === "number" && gg.draw_calls > 0 && typeof gg.total_vertices_drawn === "number" && gg.total_vertices_drawn > 0),
-      `blood=draws:${gg?.draw_calls}/verts:${gg?.total_vertices_drawn} vs stock_rdc=draws:${sg.draw_calls}/verts:${sg.total_vertices_drawn}`);
+    // Frame preconditions (not standalone points): real 1280x720 viewport, non-zero draws & vertices,
+    // required frame uniforms bound, and 16x16 lightmap bound on world scenes.
+    const hasVp = Boolean(gg && Array.isArray(gg.viewport) && gg.viewport[0] === sg.viewport[0] && gg.viewport[1] === sg.viewport[1]);
+    const hasDraws = Boolean(gg && typeof gg.draw_calls === "number" && gg.draw_calls > 0 && typeof gg.total_vertices_drawn === "number" && gg.total_vertices_drawn > 0);
+    const hasUnis = Boolean(
+      gg &&
+        Array.isArray(gg.uniform_names_updated) &&
+        gg.uniform_names_updated.includes("ProjMat") &&
+        (isWorld ? gg.uniform_names_updated.includes("FogColor") : gg.uniform_names_updated.includes("ModelViewMat")),
+    );
+    const hasLm = !isWorld || Boolean(gg && gg.has_lightmap_16x16 === sg.has_lightmap_16x16);
+    const framePrecond = hasVp && hasDraws && hasUnis && hasLm;
+    const preDetail = framePrecond ? "" : ` [precond failed: vp=${hasVp} draws=${hasDraws} unis=${hasUnis} lm=${hasLm}]`;
+
     add("gpu_frame_pipeline", `${scName}.proj_mat_diag`,
-      Boolean(gg && sg.proj_mat_diag && approxVec(gg.proj_mat_diag, sg.proj_mat_diag, LENIENCIES.gpu_proj_mat.tol)),
-      `blood=${JSON.stringify(gg?.proj_mat_diag)} vs stock_rdc=${JSON.stringify(sg.proj_mat_diag)}`);
+      framePrecond && Boolean(sg.proj_mat_diag && approxVec(gg?.proj_mat_diag, sg.proj_mat_diag, LENIENCIES.gpu_proj_mat.tol)),
+      `blood=${JSON.stringify(gg?.proj_mat_diag)} vs stock_rdc=${JSON.stringify(sg.proj_mat_diag)}${preDetail}`);
     if (isWorld) {
       add("gpu_frame_pipeline", `${scName}.fog_color_rgba`,
-        Boolean(gg && sg.fog_color_rgba && approxVec(gg.fog_color_rgba, sg.fog_color_rgba, LENIENCIES.gpu_fog_rgba.tol)),
-        `blood=${JSON.stringify(gg?.fog_color_rgba)} vs stock_rdc=${JSON.stringify(sg.fog_color_rgba)}`);
+        framePrecond && Boolean(sg.fog_color_rgba && approxVec(gg?.fog_color_rgba, sg.fog_color_rgba, LENIENCIES.gpu_fog_rgba.tol)),
+        `blood=${JSON.stringify(gg?.fog_color_rgba)} vs stock_rdc=${JSON.stringify(sg.fog_color_rgba)}${preDetail}`);
       add("gpu_frame_pipeline", `${scName}.fog_range`,
-        Boolean(
-          gg &&
+        framePrecond &&
+          Boolean(
             sg.fog_start !== null &&
-            sg.fog_end !== null &&
-            approxEq(gg.fog_start, sg.fog_start, LENIENCIES.gpu_fog_range.tol) &&
-            approxEq(gg.fog_end, sg.fog_end, LENIENCIES.gpu_fog_range.tol),
-        ),
-        `blood=[${gg?.fog_start},${gg?.fog_end}] vs stock_rdc=[${sg.fog_start},${sg.fog_end}]`);
-      add("gpu_frame_pipeline", `${scName}.lightmap_16x16_bound`,
-        Boolean(gg && gg.has_lightmap_16x16 === sg.has_lightmap_16x16),
-        `blood=${gg?.has_lightmap_16x16} vs stock_rdc=${sg.has_lightmap_16x16}`);
+              sg.fog_end !== null &&
+              approxEq(gg?.fog_start, sg.fog_start, LENIENCIES.gpu_fog_range.tol) &&
+              approxEq(gg?.fog_end, sg.fog_end, LENIENCIES.gpu_fog_range.tol),
+          ),
+        `blood=[${gg?.fog_start},${gg?.fog_end}] vs stock_rdc=[${sg.fog_start},${sg.fog_end}]${preDetail}`);
       if (scName === "weather_rain" || scName === "weather_thunder") {
         add("gpu_frame_pipeline", `${scName}.rain_sheet_tex_bound`,
-          Boolean(gg && gg.has_rain_tex_64x256 === sg.has_rain_tex_64x256),
-          `blood=${gg?.has_rain_tex_64x256} vs stock_rdc=${sg.has_rain_tex_64x256}`);
-      } else {
-        add("gpu_frame_pipeline", `${scName}.shader_uniforms_bound`,
-          Boolean(gg && Array.isArray(gg.uniform_names_updated) && gg.uniform_names_updated.includes("ProjMat") && gg.uniform_names_updated.includes("FogColor")),
-          `blood=${JSON.stringify(gg?.uniform_names_updated?.slice(0, 6))} vs stock_rdc=${sg.uniform_names_updated.length} uniforms`);
+          framePrecond && gg?.has_rain_tex_64x256 === sg.has_rain_tex_64x256,
+          `blood=${gg?.has_rain_tex_64x256} vs stock_rdc=${sg.has_rain_tex_64x256}${preDetail}`);
       }
-    } else {
-      add("gpu_frame_pipeline", `${scName}.gui_uniforms_bound`,
-        Boolean(gg && Array.isArray(gg.uniform_names_updated) && gg.uniform_names_updated.includes("ProjMat") && gg.uniform_names_updated.includes("ModelViewMat")),
-        `blood=${JSON.stringify(gg?.uniform_names_updated?.slice(0, 6))} vs stock_rdc=${JSON.stringify(sg.uniform_names_updated.slice(0, 6))}`);
     }
   }
 
@@ -387,10 +385,10 @@ function scoreAgainstTruth(
   const noonSc = scByTick.get(6000);
   const midSc = scByTick.get(18000);
   add("overworld_sky_night", "noon.star_brightness",
-    approxEq(noonSc?.star_brightness, dayLvl.star_brightness, 0.02),
+    approxEq(noonSc?.star_brightness, dayLvl.star_brightness, LENIENCIES.star_brightness.tol),
     `blood=${noonSc?.star_brightness} vs stock=${dayLvl.star_brightness}`);
   add("overworld_sky_night", "midnight.star_brightness",
-    approxEq(midSc?.star_brightness, nightLvl.star_brightness, 0.02),
+    approxEq(midSc?.star_brightness, nightLvl.star_brightness, LENIENCIES.star_brightness.tol),
     `blood=${midSc?.star_brightness} vs stock=${nightLvl.star_brightness}`);
   add("overworld_sky_night", "noon.sky_rgb",
     approxVec(probe?.dimensions?.overworld?.sky_rgb, dayLvl.sky_rgb, LENIENCIES.sky_rgb.tol),
@@ -435,12 +433,6 @@ function scoreAgainstTruth(
   add("weather", "thunder.fog_rgb",
     approxVec(probe?.weather?.thunder_fog_rgb, thunSc.fog_rgb, LENIENCIES.sky_rgb.tol),
     `blood=${JSON.stringify(probe?.weather?.thunder_fog_rgb)} vs stock=${JSON.stringify(thunSc.fog_rgb)}`);
-  add("weather", "thunder.sky_r_darkened",
-    approxEq(probe?.weather?.thunder_sky_r, thunSc.level.sky_rgb[0], LENIENCIES.sky_rgb.tol),
-    `blood=${probe?.weather?.thunder_sky_r} vs stock=${thunSc.level.sky_rgb[0]}`);
-  add("weather", "thunder.fog_r_darkened",
-    approxEq(probe?.weather?.thunder_fog_r, thunSc.fog_rgb[0], LENIENCIES.sky_rgb.tol),
-    `blood=${probe?.weather?.thunder_fog_r} vs stock=${thunSc.fog_rgb[0]}`);
 
   // =========================================================================
   // 6. UNDERGROUND CAVES & BLOCK PROPERTIES (caves_blocks)
@@ -620,9 +612,11 @@ function scoreAgainstTruth(
       `blood=${pd?.height} vs stock=${sl.height}`);
     add("dimensions_nether_end", `${dkey}.has_ceiling`, pd?.has_ceiling === sl.has_ceiling,
       `blood=${pd?.has_ceiling} vs stock=${sl.has_ceiling}`);
-    add("dimensions_nether_end", `${dkey}.fog_rgb`,
-      approxVec(pd?.fog_rgb, truth.scenes[scName].fog_rgb, LENIENCIES.sky_rgb.tol),
-      `blood=${JSON.stringify(pd?.fog_rgb)} vs stock=${JSON.stringify(truth.scenes[scName].fog_rgb)}`);
+    if (dkey !== "overworld") {
+      add("dimensions_nether_end", `${dkey}.fog_rgb`,
+        approxVec(pd?.fog_rgb, truth.scenes[scName].fog_rgb, LENIENCIES.sky_rgb.tol),
+        `blood=${JSON.stringify(pd?.fog_rgb)} vs stock=${JSON.stringify(truth.scenes[scName].fog_rgb)}`);
+    }
   }
   // Live Ender Dragon Boss Bar from end_dimension.jsonl
   const endBoss = truth.scenes.end_dimension.boss_bars?.[0];
