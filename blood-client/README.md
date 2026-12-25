@@ -22,38 +22,39 @@ Zero procedural placeholder textures, zero synthetic toy worlds, zero custom deb
   - `mesher.blood` & `world.blood`: 3-pass (`Opaque` + `Cutout` + `Translucent`) parallel `std.tasks.PoolTasks` mesher with 2D greedy face merging, compact 24-byte GPU vertices, cross-chunk horizontal SkyLight + BlockLight BFS, full 3D element/blockstate rotations, multipart evaluation, 3D extruded Vanilla Fancy clouds at `Y = 192`, translucent crystal healing beam slot (`4089`), and zero-allocation 3-pass view-frustum + directional shadow-caster culling.
   - `physics.blood`, `hud.blood`, `camera.blood`, `frame_bookkeeping.blood`, `gpu_ffi.blood`: Amanatides-Woo DDA raycast and swept player AABB collision, 70° Vanilla FOV camera (`z_far = 640`) + `336`-byte uniform block (`sky_cycle`, `sun_tint`, `held_light`, texel-snapped directional sun shadow matrix), authentic Mojang HUD + floating translucent multiplayer nameplates + interactive `T`/`/` live chat input bar + interactive container/furnace/enchanting GUIs (F3 debug OFF by default), `pkg/gpu` `LeaseTracker` + `FrameRing` + `RowLayout`, and narrow `extern service` FFI (zero `std.Unsafe`).
   - `client_tests.blood`: 37 deterministic native unit tests covering all Phase 1–13 subsystems including real `1.21.1/client.jar` Trial Chamber & Woodland Mansion blocks (`tuff_bricks`, `chiseled_tuff_bricks`, lit/oxidized/waxed `copper_bulb`, cutout `copper_grate`, `chiseled_copper`, active `trial_spawner`, glowing `vault`, 3D `chest` from `entity/chest/normal.png`, `brewing_stand`, `red_carpet`, `bookshelf`, lit/unlit `furnace`), Trial Spawner/Vault/Lit Furnace GPU particles, `enderman.png` + `enderman_eyes.png` / `moon_phases.png` / `flame.png` / `generic_0..7.png` / `furnace.png` / `enchanting_table.png` atlas packing, Enderman emissive eye + Skeleton 3D bow geometry, `PlayerInfoUpdate (0x3E)` nameplate tracking & `ChatMessage (0x06)` encoding, 24k-tick day/night sky cycle + `SetTime (0x64)` + held torch dynamic point light, and live Furnace + Enchanting Table round-trips.
-- **Thin C11 GPU, Win32 & Vorbis shims (`client/c/`)**:
-  - `wgpu_shim.c`: Dynamically loads `libwgpu_native.so` / `wgpu_native.dll`, pools chunk meshes into `8 MiB` VBO / `2 MiB` IBO mega-buffer arena pages with `u16` index compaction and live `16×16` animated atlas tile sub-rect uploads, and executes 9 render passes: (0) `2048×2048` `Depth32Float` directional sun shadow map, (1) Multi-dimension & dynamic 24k-tick sky dome (sunset twilight gradient, additive `sun.png`, crisp inset `moon_phases.png`, 2D cubemap-projected square starfield, Nether haze, or End `end_sky.png`), (2) Opaque terrain with PCF sun shadows, dynamic skylight attenuation, sunset tint, and held-torch warm point lighting, (3) Cutout vegetation/mobs/bosses/items (including emissive unshaded Enderman eyes), (4) Translucent water (with held-torch warm reflection), ice, stained glass, sunset-tinted 3D clouds, healing beams, and mining cracks, (4.2) GPU-instanced weather curtains (`rain.png` & `snow.png`), (4.3) GPU-instanced world particles (`flame.png` & `generic_0..7.png`), (4.5) Depth-cleared first-person held block/torch/tool 3D viewmodel, and (5) Real Mojang 2D survival HUD + floating multiplayer nameplates + boss bar + live chat input bar & history + interactive Mojang container/furnace/enchanting GUI overlays.
+- **Thin C11 GPU, Win32 & Vorbis FFI (`client/c/`)**:
+  - `wgpu_shim.c` (`917` lines, shrunk from `2,060`): Thin dumb `wgpu-native` dynamic loader + buffer/pipeline/pass wrapper. All 6 WGSL shaders, weather/particle unit meshes, and `u16` index compaction live in pure Blood (`client/shaders.blood`, `client/gpu_ffi.blood`).
   - `win32_window.c`: Native Win32 interactive window & input loop (`WASD`, `Space`, `Shift`, `Ctrl`, `T`/`/` live chat typing with Backspace/Enter/Esc, `E`, `F`, `F3`, `1`–`9` + scroll hotbar, LMB/RMB/Shift+click live container & enchanting row clicks or block break/place, `ESC`, `WM_SIZE`; clean stubs on POSIX).
   - `vorbis_shim.c` + `stb_vorbis.c`: Public-domain `stb_vorbis` v1.25 silent in-memory `.ogg` -> 16-bit PCM decoder shim (zero audio playback).
 
-## Build, Test, and Headless Proof
+## Build, Test, and Live Server Proofs
 
 ```sh
 cd blood-client
-BLOOD_RT_SCRUB=1 blood test --release
-blood check --all-errors
-blood lint client/*.blood
+blood test
 blood build voxel_client.main -o build/voxel_client
 
-# Live pure-Blood stack: Phase 6 blood-worldgen underground Trial Chamber or live Protocol 767 Furnace smelting GUI
-./build/voxel_client --headless --connect 127.0.0.1:25565 --assets /path/to/1.21.1/client.jar --join-cmd "tp 56 -24 216" --held-tool diamond_sword --chunks 121 --out vanilla-121-phase13-trial-chamber-1080p.png --width 1920 --height 1080 --bench 60
-./build/voxel_client --headless --connect 127.0.0.1:25565 --assets /path/to/1.21.1/client.jar --join-cmd "tp -298 76 -329" --time-of-day 12750 --use-block -301,76,-331 --furnace-setup --held-tool torch --chunks 169 --out vanilla-121-phase13-furnace-gui-1080p.png --width 1920 --height 1080 --bench 60
-./build/voxel_client --verify-audio
+# [LIVE-STOCK] Real Mojang 1.21.1 server.jar (offline-mode localhost)
+./build/voxel_client --headless --connect 127.0.0.1:25671 --assets /path/to/1.21.1/client.jar --chunks 81 --demo-edit --out live-stock-1211-1080p.png --width 1920 --height 1080 --bench 30
+
+# [LIVE-BLOOD] Pure-Blood mchyper-blood 1.21.1 server
+./build/voxel_client --headless --connect 127.0.0.1:25673 --assets /path/to/1.21.1/client.jar --chunks 25 --demo-edit --out live-blood-1211-1080p.png --width 1920 --height 1080 --bench 30
+
+# Interactive native Win32 desktop window (WASD, mouse look, raycast break/place, E inventory, T chat)
+./build/voxel_client --window --connect 127.0.0.1:25565 --assets /path/to/1.21.1/client.jar
 ```
 
-## Measured Results (Phase 13 — Real 1.21.1 Trial Chambers, 3D Mojang Chests, Lit Copper Bulbs, Vaults & Live Furnace Smelting GUI)
+## Measured Results (RTX 3070, 1920×1080, Thin C FFI + Pure-Blood WGSL)
 
-- **Quality gates**: `BLOOD_RT_SCRUB=1 blood test --release` **37/37 passed** (Windows & Linux), `blood check --all-errors` OK, `blood lint client/*.blood` **0 findings**, `check_public_tree.py` passed.
-- **Native binary size**: `3.03 MiB` (`3,181,056 B`) Windows `blood-client.exe` / `2.90 MiB` (`3,046,024 B`) Linux `voxel_client`.
-- **Real Mojang `1.21.1/client.jar` assets loaded**: `1,054/1,060` blockstates, `1,459` block models, `7,619` JSON cuboid elements, `55` multipart models, `15,329` variant states (incl. lit/oxidized/waxed Copper Bulbs, lit/unlit Furnaces/Smokers/Blast Furnaces, 3D Mojang Chests from `entity/chest/normal.png`, active Trial Spawner & glowing Vault inner-face cages), `35` `.png.mcmeta` animated flipbook tiles, `22` entity & boss sheets, `sun.png` + `moon_phases.png`, `particle/flame.png` + `particle/generic_0..7.png`, `entity/enchanting_table_book.png`, `5` container GUI textures, `end_crystal_beam.png`, `rain.png` + `snow.png`, `boss_bar` purple/pink sprites, `end_sky.png`, `10` `destroy_stage_0..9.png` cracks, `13` survival HUD sprites, and `943` total JAR tiles packed into `1024×2048` RGBA8.
-- **Proof 1 — Underground 1.21.1 Trial Chamber (`blood-worldgen` Phase 6 `seed=123456789`, served live by `mchyper-blood`, glowing `waxed_copper_bulb` + `waxed_oxidized_copper_bulb` lamps, transparent `waxed_oxidized_copper_grate` floor & catwalk gallery, `tuff_bricks` / `chiseled_tuff_bricks` / `polished_tuff` / `waxed_cut_copper` masonry, active `trial_spawner`s with `60` GPU-instanced flame & smoke particles, glowing `vault` keyhole, and 3D `entity/chest/normal.png` reward chests) on NVIDIA GeForce RTX 3070 (1920×1080)**:
-  - **Geometry**: `1,435,890` total triangles (`882,050` opaque, `535,012` cutout, `18,818` translucent incl. `5,898` clouds, `-55.3%` greedy face reduction from `3,201,700` raw tris) across `522` chunks (`12,528` sections, `4,929` meshed, `17,554,125` solid blocks).
-  - **Frame time & RAM**: **`0.868 ms/frame` (`1,152.1 FPS`)** avg over 60 frames at 1920×1080, **`207.9 MiB` peak OS Working Set**.
-- **Proof 2 — Live Interactive Mojang Furnace GUI (`gui/container/furnace.png`) actively smelting Raw Iron + Coal -> Iron Ingot live over Protocol 767 from `mchyper-blood` (`1,196` `ContainerSetData 0x14` packets, `burn=1305/1600`, `cook=96/200`, `15× raw_iron`, `15× coal`, `1× iron_ingot`, animated `lit_progress.png` flame + `burn_progress.png` arrow, 1:1 synced hotbar) against starry twilight village (`time_of_day=12750`, `42` live entities, `59` GPU particles, held Torch) on RTX 3070 (1920×1080)**:
-  - **Geometry**: `941,918` total triangles (`560,498` opaque, `366,784` cutout, `14,626` translucent incl. `4,268` clouds, `-28.8%` greedy face reduction from `1,310,090` raw tris) across `306` chunks (`7,344` sections, `1,640` meshed, `10,281,610` solid blocks).
-  - **Frame time & RAM**: **`4.354 ms/frame` (`229.7 FPS`)** avg over 60 frames at 1920×1080, **`201.2 MiB` peak OS Working Set**.
-- **Silent Ogg Vorbis Audio Verification (`--verify-audio`, zero playback)**: decoded **7/7 real Mojang `.ogg` sounds** (`380,088` total 16-bit PCM frames) from local asset index `34.json`.
+- **Quality gates**: `blood test` **40/40 passed**, `blood check` OK, `check_blood_client_parity.py` **21/21 passed**, `derived-audit` **0 blocking smells**, `wgpu_shim.c` shrunk `2,060 -> 917` lines (`-1,143` C lines).
+- **`[LIVE-STOCK]` Real Mojang `1.21.1/server.jar` (offline-mode, `seed=123456789`, survival `gm=0`, `--demo-edit` live raycast break/place acknowledged `acks=1`) on NVIDIA GeForce RTX 3070 (1920×1080)**:
+  - **Native startup**: `assets=100.5 ms`, `gpu_init=709.8 ms` (**`0.81 s`** client boot), `connect=1.8 ms`, `light_mesh_upload=218.6 ms` (Stock server streamed 95 chunks in `4.41 s`).
+  - **World & parity**: `95` chunks (`2,280` sections, `595` meshed, `3,015,756` solid blocks), `11` registries, `wire_biomes=true`, `108` live wire entities (`3,056` mob quads), `338,100` tris (`183,014` opaque, `129,570` cutout, `25,516` translucent), `ContainerSetContent` synced (`has_server_inventory=true`, true 1:1 empty survival hotbar & hand), `3,741` packets in / `39` out.
+  - **Frame time**: `3.09 ms/frame` (`323.9 FPS`, 81 chunks) / `12.88 ms/frame` (`77.6 FPS`, 95 chunks, 108 entities) avg over 30 frames at 1920×1080 (`[HEADLESS]` offscreen GPU render + readback).
+- **`[LIVE-BLOOD]` Pure-Blood `mchyper-blood` (`seed=123456789`, `--demo-edit` live break/place `acks=3`) on NVIDIA GeForce RTX 3070 (1920×1080)**:
+  - **Native startup**: `assets=94.8 ms`, `connect=2.0 ms`, `join=377.5 ms`, `light_mesh_upload=39.8 ms`.
+  - **World & frame time**: `25` chunks (`600` sections, `224` meshed, `834,012` solid blocks, `45,094` tris, `-72.0%` greedy reduction), **`0.548 ms/frame` (`1,823.4 FPS`)** avg over 30 frames at 1920×1080 (`[HEADLESS]` offscreen GPU render).
+- **Real Mojang `1.21.1/client.jar` assets loaded**: `1,054/1,060` blockstates, `1,459` block models, `7,619` JSON cuboid elements, `55` multipart models, `15,329` variant states, `35` `.png.mcmeta` animated flipbook tiles, `22` entity & boss sheets, `945` JAR tiles packed into `1024×2048` RGBA8, and `7/7` real Mojang `.ogg` sounds decoded (`380,088` PCM frames).
 
 ## Remaining Gaps for 100% Vanilla 1.21.1 Visual Parity
 

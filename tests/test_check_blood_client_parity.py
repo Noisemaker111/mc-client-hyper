@@ -22,7 +22,7 @@ class TestCheckBloodClientParity(unittest.TestCase):
     def _copy_minimal_client(self, dst: Path) -> None:
         src_client = REPO_ROOT / "blood-client" / "client"
         dst_client = dst / "blood-client" / "client"
-        shutil.copytree(src_client, dst_client)
+        shutil.copytree(src_client, dst_client, ignore=shutil.ignore_patterns(".blood", "build"))
 
     def test_rejects_homemade_5x7_font_helper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

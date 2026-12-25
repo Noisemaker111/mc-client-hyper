@@ -131,6 +131,8 @@ def check_repo(root: Path) -> list[str]:
 
     # 1. Forbid homemade 5x7 font helpers across all .blood sources.
     for path in sorted(client_dir.rglob("*.blood")):
+        if not path.is_file() or ".blood" in path.parts:
+            continue
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
         for pattern, reason in FORBIDDEN_BLOOD_PATTERNS:
