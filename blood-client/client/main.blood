@@ -50,13 +50,6 @@ priv fn sync_selection_outline(
     }
 }
 
-priv fn upload_hud_state(state: HudState, reg: BakedRegistry) needs { WgpuHost } {
-    let hud = build_hud_mesh(state, reg)
-    let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
-    let ib = pack_indices_bytes(hud.indices.view_of())
-    let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
-}
-
 priv fn sync_crack_overlay(
     mut world: VoxelWorld,
     active: bool,
@@ -945,7 +938,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let boss_active_log = live_boss_bar.active
     let boss_title_log = live_boss_bar.title.clone()
     let boss_hp_log = live_boss_bar.health_frac
-    upload_hud_state(HudState {
+    upload_hud_with_overlays(move HudState {
         width,
         height,
         selected_slot,
@@ -976,7 +969,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
-    }, assets.registry)
+    }, false, false, 1.0f32, assets.registry)
 
     // Measure honest multi-frame GPU render time (same shadow + 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
@@ -1229,7 +1222,7 @@ priv fn run_interactive_window_client(
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let break_bursts: Vec<BreakParticleBurst> = []
     let prev_atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
-    let sound_bank = load_interactive_sound_bank(); let prev_snd_events: u64 = 0u64
+    let sound_bank = load_interactive_sound_bank(); let prev_snd_events: u64 = 0u64; let paused = false
 
     loop {
         let st = poll_win32_window()
@@ -1248,7 +1241,7 @@ priv fn run_interactive_window_client(
             if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
             else { conn.container.open_player_inventory() }
         }
-        if st.escape_pressed && conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
+        if st.escape_pressed { if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } } else if !chat_input.open { paused = !paused } }
         let (next_slot, slot_changed) = step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta)
         selected_slot = next_slot
         if slot_changed && connected && conn.phase == ClientPhase.Play { connected = conn.send_set_held_item(selected_slot) }
@@ -1456,7 +1449,7 @@ priv fn run_interactive_window_client(
         let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let is_uw = is_water_state(eye_blk) || conn.air < 300
         let win_nameplates = project_player_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
-        upload_hud_state(HudState {
+        upload_hud_with_overlays(move HudState {
             width: cur_w, height: cur_h, selected_slot, fps: display_fps,
             pos_x: phys.feet_pos.x, pos_y: phys.feet_pos.y, pos_z: phys.feet_pos.z,
             visible_chunks: vis_chunks, loaded_chunks: world.loaded_chunks.len(),
@@ -1481,7 +1474,7 @@ priv fn run_interactive_window_client(
             cursor_x: st.cursor_x.to_f32(),
             cursor_y: st.cursor_y.to_f32(),
             target_hit: target_after, blocks_broken, blocks_placed,
-        }, assets.registry)
+        }, conn.combat.player_dead, paused, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, assets.registry)
 
         let (fog_s0, fog_e0) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
         let (fog_s1, fog_e1, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, apply_thunder_darkening(atmo, conn.thunder_level), assets.registry.biomes.colors_for(eye_bi))

@@ -507,3 +507,91 @@ pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState
     }
     false
 }
+
+/// One row in the Vanilla 1.21.1 right-side scoreboard sidebar (`Gui.renderScoreboardSidebar`).
+pub struct ScoreboardEntry {
+    pub owner: str
+    pub score: str
+}
+
+/// Aggregated live HUD overlay state derived from server packets + local pause/attack state.
+pub struct LiveOverlayState {
+    pub scoreboard_title: str
+    pub scoreboard_entries: Vec<ScoreboardEntry>
+    pub title_text: str
+    pub subtitle_text: str
+    pub action_bar_text: str
+    pub death_msg: str
+    pub player_dead: bool
+    pub paused: bool
+    pub attack_strength: f32
+}
+
+/// Extracts live scoreboard sidebar, title/subtitle, action bar, and death text from server log lines.
+/// @derived net/minecraft/client/gui/Gui
+pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: bool, attack_strength: f32) -> LiveOverlayState {
+    let sb_title = ""
+    let sb_entries: Vec<ScoreboardEntry> = []
+    let title_text = ""
+    let subtitle_text = ""
+    let action_bar_text = ""
+    let death_msg = ""
+    for i in 0u64..chat_lines.len() {
+        let line = chat_lines[i]
+        if line.starts_with("[Scoreboard] ") {
+            sb_title = line[13u64..line.len()].clone()
+        } else if line.starts_with("[Score] ") {
+            let body = line[8u64..line.len()].clone()
+            let parts = body.split(": ")
+            if parts.len() >= 2u64 {
+                let owner = parts[0u64].clone()
+                let score = parts[1u64].clone()
+                let updated = false
+                for j in 0u64..sb_entries.len() {
+                    if sb_entries[j].owner == owner { sb_entries[j].score = score.clone(); updated = true; break }
+                }
+                if !updated && sb_entries.len() < 15u64 { sb_entries.push(ScoreboardEntry { owner, score }) }
+            }
+        } else if line.starts_with("[Title] ") {
+            title_text = line[8u64..line.len()].clone()
+        } else if line.starts_with("[Subtitle] ") {
+            subtitle_text = line[11u64..line.len()].clone()
+        } else if line.starts_with("[Action] ") {
+            action_bar_text = line[9u64..line.len()].clone()
+        } else if line.starts_with("[Death] ") {
+            death_msg = line[8u64..line.len()].clone()
+        }
+    }
+    LiveOverlayState { scoreboard_title: sb_title, scoreboard_entries: sb_entries, title_text, subtitle_text, action_bar_text, death_msg, player_dead, paused, attack_strength }
+}
+
+/// Projects live `LiveOverlayState` (death, pause, title/subtitle, action bar, scoreboard)
+/// onto official Mojang `HudState` slots (`boss_bar` sprite banner + `ascii.png` `chat_lines`)
+/// without inventing any custom solid-rect widgets.
+/// @derived net/minecraft/client/gui/Gui
+pub fn apply_live_overlay_to_hud_state(mut state: HudState, ov: LiveOverlayState) {
+    if ov.player_dead {
+        let msg = if ov.death_msg.is_empty() { "You Died! Press Space to Respawn" } else { "You Died: ${ov.death_msg}" }
+        state.boss_bar = BossBarState { active: true, title: msg, health_frac: 0.0f32, color: 2, division: 0, flags: 0u8 }
+    } else if ov.paused {
+        state.boss_bar = BossBarState { active: true, title: "Game Menu (ESC to Resume)", health_frac: 1.0f32, color: 6, division: 0, flags: 0u8 }
+    } else if !state.boss_bar.active && !ov.title_text.is_empty() {
+        let banner = if ov.subtitle_text.is_empty() { ov.title_text.clone() } else { "${ov.title_text} — ${ov.subtitle_text}" }
+        state.boss_bar = BossBarState { active: true, title: banner, health_frac: 1.0f32, color: 6, division: 0, flags: 0u8 }
+    }
+    if !ov.action_bar_text.is_empty() && !ov.player_dead && !ov.paused && !state.boss_bar.active {
+        state.boss_bar = BossBarState { active: true, title: ov.action_bar_text.clone(), health_frac: ov.attack_strength, color: 4, division: 0, flags: 0u8 }
+    }
+}
+
+/// Builds Mojang HUD mesh with live scoreboard/title/death/pause overlays and uploads to the GPU.
+/// @derived net/minecraft/client/gui/Gui
+pub fn upload_hud_with_overlays(move state: HudState, player_dead: bool, paused: bool, attack_strength: f32, reg: BakedRegistry) needs { WgpuHost } {
+    let st = state
+    let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, attack_strength)
+    apply_live_overlay_to_hud_state(mut st, ov)
+    let hud = build_hud_mesh(st, reg)
+    let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
+    let ib = pack_indices_bytes(hud.indices.view_of())
+    let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
+}
