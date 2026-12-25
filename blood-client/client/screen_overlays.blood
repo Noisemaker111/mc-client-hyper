@@ -1,0 +1,128 @@
+/// Authentic Vanilla Minecraft 1.21.1 fullscreen HUD overlays (`DeathScreen.renderBackground`
+/// red gradient scrim, `Gui.renderTextureOverlay` for `pumpkinblur.png` & `powder_snow_outline.png`)
+/// loaded straight from `1.21.1/client.jar`.
+namespace voxel_client
+
+// Free atlas band (`y = 1480..1736`, well inside `1024x2048`, zero overlap with Nether mob sheets `x = 0..320`).
+pub const OVERLAY_PUMPKIN_BLUR_X: u32 = 320u32
+pub const OVERLAY_PUMPKIN_BLUR_Y: u32 = 1_480u32
+pub const OVERLAY_POWDER_SNOW_X: u32 = 576u32
+pub const OVERLAY_POWDER_SNOW_Y: u32 = 1_480u32
+pub const OVERLAY_TEX_SIZE: u32 = 256u32
+
+/// Blits `assets/minecraft/textures/misc/pumpkinblur.png` and `powder_snow_outline.png` (`256x256`)
+/// straight from `1.21.1/client.jar` into the GPU atlas.
+/// @derived net/minecraft/client/gui/Gui.renderTextureOverlay & assets/minecraft/textures/misc/pumpkinblur.png & assets/minecraft/textures/misc/powder_snow_outline.png
+pub fn blit_screen_overlay_textures(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut dst: [u8],
+    mut loaded: u64,
+) {
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/misc/pumpkinblur.png") is .Some(pimg) {
+        blit_sprite_exact(mut dst, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, OVERLAY_TEX_SIZE, OVERLAY_TEX_SIZE, pimg)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/misc/powder_snow_outline.png") is .Some(simg) {
+        blit_sprite_exact(mut dst, OVERLAY_POWDER_SNOW_X, OVERLAY_POWDER_SNOW_Y, OVERLAY_TEX_SIZE, OVERLAY_TEX_SIZE, simg)
+        loaded += 1u64
+    }
+}
+
+/// Unpacks a Mojang ARGB32 integer (`0xAARRGGBB`) into `(r, g, b, a)` floats in `[0, 1]`.
+/// @derived net/minecraft/util/FastColor$ARGB32
+priv fn unpack_argb32_overlay(argb: u32) -> (f32, f32, f32, f32) {
+    let inv = 1.0f32 / (255u32).to_f32()
+    let a = ((argb >> 24u32) & 0xffu32).to_f32() * inv
+    let r = ((argb >> 16u32) & 0xffu32).to_f32() * inv
+    let g = ((argb >> 8u32) & 0xffu32).to_f32() * inv
+    let b = (argb & 0xffu32).to_f32() * inv
+    (r, g, b, a)
+}
+
+/// Appends Mojang's exact `DeathScreen.renderBackground` fullscreen vertical gradient
+/// (`0x60500000` top to `0xA0803030` bottom) onto `hud` when `player_dead` is true.
+/// @derived net/minecraft/client/gui/screens/DeathScreen.renderBackground
+pub fn append_death_screen_overlay(mut hud: HudMesh, player_dead: bool) {
+    if !player_dead { return }
+    let (tr, tg, tb, ta) = unpack_argb32_overlay(0x60500000u32)
+    let (br, bg, bb, ba) = unpack_argb32_overlay(0xA0803030u32)
+    let base = hud.vertices.len().to_u32()
+    let neg = -1.0f32
+    let pos = 1.0f32
+    hud.vertices.push(HudVertex { x: neg, y: pos, u: neg, v: neg, r: tr, g: tg, b: tb, a: ta })
+    hud.vertices.push(HudVertex { x: pos, y: pos, u: neg, v: neg, r: tr, g: tg, b: tb, a: ta })
+    hud.vertices.push(HudVertex { x: pos, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
+    hud.vertices.push(HudVertex { x: neg, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
+    hud.indices.push(base); hud.indices.push(base + 1u32); hud.indices.push(base + 2u32)
+    hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
+}
+
+/// Appends a fullscreen textured overlay (`pumpkinblur.png` or `powder_snow_outline.png`) onto `hud`.
+/// @derived net/minecraft/client/gui/Gui.renderTextureOverlay
+pub fn append_fullscreen_atlas_overlay(mut hud: HudMesh, ox: u32, oy: u32, alpha: f32) {
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = ox.to_f32() / aw
+    let v0 = oy.to_f32() / ah
+    let u1 = (ox + OVERLAY_TEX_SIZE).to_f32() / aw
+    let v1 = (oy + OVERLAY_TEX_SIZE).to_f32() / ah
+    let base = hud.vertices.len().to_u32()
+    let neg = -1.0f32
+    let pos = 1.0f32
+    hud.vertices.push(HudVertex { x: neg, y: pos, u: u0, v: v0, r: pos, g: pos, b: pos, a: alpha })
+    hud.vertices.push(HudVertex { x: pos, y: pos, u: u1, v: v0, r: pos, g: pos, b: pos, a: alpha })
+    hud.vertices.push(HudVertex { x: pos, y: neg, u: u1, v: v1, r: pos, g: pos, b: pos, a: alpha })
+    hud.vertices.push(HudVertex { x: neg, y: neg, u: u0, v: v1, r: pos, g: pos, b: pos, a: alpha })
+    hud.indices.push(base); hud.indices.push(base + 1u32); hud.indices.push(base + 2u32)
+    hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
+}
+
+/// Appends Mojang's `ScreenEffectRenderer` inside-block powder-snow darkening + `powder_snow_outline.png`
+/// frost overlay when the camera eye is submerged inside `powder_snow` (`19194`).
+/// @derived net/minecraft/client/renderer/ScreenEffectRenderer & net/minecraft/client/gui/Gui.renderTextureOverlay
+pub fn append_powder_snow_overlay(mut hud: HudMesh, in_powder_snow: bool) {
+    if !in_powder_snow { return }
+    let (r, g, b, a) = unpack_argb32_overlay(0x33000000u32)
+    let base = hud.vertices.len().to_u32()
+    let neg = -1.0f32
+    let pos = 1.0f32
+    hud.vertices.push(HudVertex { x: neg, y: pos, u: neg, v: neg, r, g, b, a })
+    hud.vertices.push(HudVertex { x: pos, y: pos, u: neg, v: neg, r, g, b, a })
+    hud.vertices.push(HudVertex { x: pos, y: neg, u: neg, v: neg, r, g, b, a })
+    hud.vertices.push(HudVertex { x: neg, y: neg, u: neg, v: neg, r, g, b, a })
+    hud.indices.push(base); hud.indices.push(base + 1u32); hud.indices.push(base + 2u32)
+    hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
+    append_fullscreen_atlas_overlay(mut hud, OVERLAY_POWDER_SNOW_X, OVERLAY_POWDER_SNOW_Y, 0.18f32)
+}
+
+/// Builds and uploads the HUD mesh including live world-eye overlays (`powder_snow`, `carved_pumpkin`,
+/// `DeathScreen` red gradient) without modifying `hud.blood`.
+/// @derived net/minecraft/client/gui/Gui.render
+pub fn upload_hud_with_world_overlays(
+    move state: HudState,
+    player_dead: bool,
+    in_powder_snow: bool,
+    paused: bool,
+    tab_held: bool,
+    attack_strength: f32,
+    reg: BakedRegistry,
+) needs { WgpuHost } {
+    let st = state
+    for ci in 0u64..st.chat_lines.len() {
+        st.chat_lines[ci] = translate_chat_line(st.chat_lines[ci].clone(), reg.lang_en_us)
+    }
+    let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
+    apply_live_overlay_to_hud_state(mut st, ov)
+    let hud = build_hud_mesh(st, reg)
+    if st.container.player_slots.len() > 5u64 && st.container.player_slots[5u64].item_id == 282 {
+        append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
+    }
+    append_powder_snow_overlay(mut hud, in_powder_snow)
+    append_death_screen_overlay(mut hud, player_dead)
+    let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
+    let ib = pack_indices_bytes(hud.indices.view_of())
+    let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
+}

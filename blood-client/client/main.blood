@@ -891,7 +891,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let op_slots = std.bytes.Bytes.with_capacity(8_192u64); let cut_slots = std.bytes.Bytes.with_capacity(8_192u64); let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64); let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
-    let (def_fs, def_fe) = compute_vanilla_gpu_fog_range(active_dim, rd_chunks, active_dim == DIM_END)
+    let (def_fs, def_fe) = compute_vanilla_gpu_fog_range(active_dim, rd_chunks, active_dim == DIM_END && live_boss_bar.active)
     let (atmo, fog_start, fog_end) = apply_fluid_and_effect_fog(atmo, if uw_fe > 0.0f32 { uw_fs } else { def_fs }, if uw_fe > 0.0f32 { uw_fe } else { def_fe }, active_dim, eye_blk, live_mob_effects, live_boss_bar.active && (live_boss_bar.flags & 1u8) != 0u8)
     let cam_flat = cam.flat_forward()
     let cam_r = cam.right()
@@ -931,7 +931,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let boss_active_log = live_boss_bar.active
     let boss_title_log = live_boss_bar.title.clone()
     let boss_hp_log = live_boss_bar.health_frac
-    upload_hud_with_overlays(move HudState {
+    upload_hud_with_world_overlays(move HudState {
         width,
         height,
         selected_slot,
@@ -962,7 +962,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
-    }, false, false, false, 1.0f32, assets.registry)
+    }, got_hp && live_health <= 0.0f32, eye_blk == 22_318u16 || world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y) - 1, floor_f32_to_i32(cam.position.z)) == 22_318u16, false, false, 1.0f32, assets.registry)
 
     // Measure honest multi-frame GPU render time (same shadow + 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
@@ -1443,7 +1443,7 @@ priv fn run_interactive_window_client(
         let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let is_uw = is_water_state(eye_blk) || conn.air < 300
         let win_nameplates = project_all_entity_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
-        upload_hud_with_overlays(move HudState {
+        upload_hud_with_world_overlays(move HudState {
             width: cur_w, height: cur_h, selected_slot, fps: display_fps,
             pos_x: phys.feet_pos.x, pos_y: phys.feet_pos.y, pos_z: phys.feet_pos.z,
             visible_chunks: vis_chunks, loaded_chunks: world.loaded_chunks.len(),
@@ -1468,7 +1468,7 @@ priv fn run_interactive_window_client(
             cursor_x: st.cursor_x.to_f32(),
             cursor_y: st.cursor_y.to_f32(),
             target_hit: target_after, blocks_broken, blocks_placed,
-        }, conn.combat.player_dead, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, assets.registry)
+        }, conn.combat.player_dead, false, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, assets.registry)
 
         let (fog_s0, fog_e0) = compute_vanilla_gpu_fog_range(world.dimension, rd_chunks, conn.boss_bar.active && world.dimension == DIM_END)
         let (fog_s1, fog_e1, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, apply_thunder_darkening(atmo, conn.thunder_level), assets.registry.biomes.colors_for(eye_bi))
