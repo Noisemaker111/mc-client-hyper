@@ -75,12 +75,12 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
         "must render container titles and stack counts via Mojang ascii.png push_mc_text",
     ),
     (
-        "blood-client/client/c/wgpu_shim.c",
+        "blood-client/client/shaders.blood",
         r"\bfn\s+vanilla_lightmap\b",
-        "must compute Vanilla 1.21.1 LightTexture in VOXEL_WGSL",
+        "must compute Vanilla 1.21.1 LightTexture in pure-Blood WGSL shader",
     ),
     (
-        "blood-client/client/c/wgpu_shim.c",
+        "blood-client/client/shaders.blood",
         r"40\.0\s*/\s*255\.0",
         "must multiply tiled End skybox cube by exact Vanilla 40/255 brightness",
     ),
@@ -110,7 +110,7 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
         "must parse official Mojang display.firstperson_righthand transforms from client.jar",
     ),
     (
-        "blood-client/client/c/wgpu_shim.c",
+        "blood-client/client/shaders.blood",
         r"0\.99\s*,\s*1\.12\s*,\s*1\.0",
         "must preserve exact Vanilla LightTexture forceBrightLightmap End tint (0.99, 1.12, 1.0)",
     ),
@@ -138,16 +138,20 @@ def check_repo(root: Path) -> list[str]:
                 line = text.count("\n", 0, match.start()) + 1
                 errors.append(f"{rel}:{line}: {reason}")
 
-    # 2. Forbid knockoff shader color washes & neon End sky in wgpu_shim.c.
-    shim_path = root / "blood-client" / "client" / "c" / "wgpu_shim.c"
-    if not shim_path.is_file():
-        errors.append("missing blood-client/client/c/wgpu_shim.c")
-    else:
-        shim_text = shim_path.read_text(encoding="utf-8", errors="replace")
+    # 2. Forbid knockoff shader color washes & neon End sky in shaders.blood and wgpu_shim.c,
+    #    and forbid embedding WGSL shader strings back into C.
+    for rel_sh in ("blood-client/client/shaders.blood", "blood-client/client/c/wgpu_shim.c"):
+        sh_path = root / rel_sh
+        if not sh_path.is_file():
+            errors.append(f"missing {rel_sh}")
+            continue
+        sh_text = sh_path.read_text(encoding="utf-8", errors="replace")
         for pattern, reason in FORBIDDEN_SHADER_PATTERNS:
-            for match in re.finditer(pattern, shim_text):
-                line = shim_text.count("\n", 0, match.start()) + 1
-                errors.append(f"blood-client/client/c/wgpu_shim.c:{line}: {reason}")
+            for match in re.finditer(pattern, sh_text):
+                line = sh_text.count("\n", 0, match.start()) + 1
+                errors.append(f"{rel_sh}:{line}: {reason}")
+        if rel_sh.endswith("wgpu_shim.c") and re.search(r"\b(?:SKY|VOXEL|HUD|SHADOW|WEATHER|PARTICLE)_WGSL\b", sh_text):
+            errors.append(f"{rel_sh}: WGSL shaders must live in pure Blood (shaders.blood), not C")
 
     # 3. Forbid enabling custom non-Vanilla directional shadows by default.
     main_path = root / "blood-client" / "client" / "main.blood"

@@ -1,0 +1,658 @@
+/// Pure-Blood Vanilla 1.21.1 WGSL shaders, unit-quad geometry builders, and WebGPU renderer
+/// initialization. Keeps `c/wgpu_shim.c` as a thin, dumb `wgpu-native` FFI bridge with zero
+/// embedded Minecraft shaders or geometry.
+namespace voxel_client
+
+pub const SHADER_SKY: u32 = 0u32
+pub const SHADER_SHADOW: u32 = 1u32
+pub const SHADER_VOXEL: u32 = 2u32
+pub const SHADER_WEATHER: u32 = 3u32
+pub const SHADER_PARTICLE: u32 = 4u32
+pub const SHADER_HUD: u32 = 5u32
+
+pub const UNIT_MESH_WEATHER: u32 = 0u32
+pub const UNIT_MESH_PARTICLE: u32 = 1u32
+
+pub const DRAW_PASS_OPAQUE: u32 = 0u32
+pub const DRAW_PASS_CUTOUT: u32 = 1u32
+pub const DRAW_PASS_TRANSLUCENT: u32 = 2u32
+pub const DRAW_PASS_SHADOW_OPAQUE: u32 = 3u32
+pub const DRAW_PASS_SHADOW_CUTOUT: u32 = 4u32
+
+/// Shared WGSL Uniforms header used across sky, shadow, voxel, weather, and particle passes.
+/// @derived net/minecraft/client/renderer/LevelRenderer & assets/minecraft/shaders/core/rendertype_solid.vsh
+priv fn wgsl_uniforms_header() -> str {
+    """
+struct Uniforms {
+  vp: mat4x4<f32>,
+  cam_pos: vec4<f32>,
+  sun_dir: vec4<f32>,
+  cam_fwd: vec4<f32>,
+  cam_right: vec4<f32>,
+  cam_up: vec4<f32>,
+  atlas_info: vec4<f32>,
+  light_vp: mat4x4<f32>,
+  shadow_params: vec4<f32>,
+  fog_color: vec4<f32>,
+  sky_zenith: vec4<f32>,
+  ambient_tint: vec4<f32>,
+  sky_cycle: vec4<f32>,
+  sun_tint: vec4<f32>,
+  held_light: vec4<f32>,
+  weather_params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(2) var atlas_samp: sampler;
+"""
+}
+
+/// Fullscreen multi-dimension sky dome (Overworld dynamic 24k-tick day/sunset/night + real Mojang
+/// `sun.png` + `moon_phases.png` + starfield, Nether crimson cavern haze, The End tiled `end_sky.png`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderSky & net/minecraft/client/renderer/LevelRenderer.renderEndSky & assets/minecraft/shaders/core/position_tex_color.fsh
+pub fn wgsl_sky_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push("""
+struct SOut { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32>, };
+@vertex fn vs_sky(@builtin(vertex_index) vid: u32) -> SOut {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  var o: SOut;
+  o.clip = vec4<f32>(p[vid], 0.999999, 1.0);
+  o.ndc = p[vid];
+  return o;
+}
+fn star_hash(cell: vec3<f32>) -> f32 {
+  let h = fract(sin(dot(cell, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453);
+  return h;
+}
+@fragment fn fs_sky(f: SOut) -> @location(0) vec4<f32> {
+  let tan_hf = u.cam_fwd.w;
+  let aspect = u.cam_right.w;
+  let ray = normalize(u.cam_fwd.xyz + f.ndc.x * aspect * tan_hf * u.cam_right.xyz + f.ndc.y * tan_hf * u.cam_up.xyz);
+  let dim_mode = u.fog_color.w;
+  let rain = clamp(u.weather_params.x, 0.0, 1.0);
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let sdir = normalize(u.sun_dir.xyz);
+  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(sdir.y) < 0.95);
+  let sun_u = normalize(cross(up_ref, sdir));
+  let sun_v = cross(sdir, sun_u);
+  let sd = dot(ray, sdir);
+  let sun_half = 0.27;
+  let su = (dot(ray, sun_u) / max(sd, 0.001)) / sun_half;
+  let sv = (dot(ray, sun_v) / max(sd, 0.001)) / sun_half;
+  let sun_uv = vec2<f32>((256.0 + clamp(su * 0.5 + 0.5, 0.0, 1.0) * 32.0) / 1024.0,
+                         (512.0 + clamp(0.5 - sv * 0.5, 0.0, 1.0) * 32.0) / ah);
+  let sun_tex = textureSample(atlas_tex, atlas_samp, sun_uv);
+  let mdir = -sdir;
+  let md = dot(ray, mdir);
+  let moon_half = 0.19;
+  let mu = (dot(ray, -sun_u) / max(md, 0.001)) / moon_half;
+  let mv = (dot(ray, sun_v) / max(md, 0.001)) / moon_half;
+  // LevelRenderer.renderSky: 8-phase moon_phases.png (4x2 atlas grid)
+  let mphase = u32(clamp(u.sky_cycle.w, 0.0, 7.0));
+  let mcol = f32(mphase & 3u);
+  let mrow = f32((mphase >> 2u) & 1u);
+  let moon_uv = vec2<f32>((mcol * 32.0 + 0.5 + clamp(mu * 0.5 + 0.5, 0.0, 1.0) * 31.0) / 1024.0,
+                          (1024.0 + mrow * 32.0 + 0.5 + clamp(0.5 - mv * 0.5, 0.0, 1.0) * 31.0) / ah);
+  let moon_tex = textureSample(atlas_tex, atlas_samp, moon_uv);
+  let ear = abs(ray);
+  var ecuv: vec2<f32>;
+  if (ear.x >= ear.y && ear.x >= ear.z) {
+    ecuv = vec2<f32>(ray.z, ray.y) / max(ear.x, 0.0001);
+  } else if (ear.y >= ear.x && ear.y >= ear.z) {
+    ecuv = vec2<f32>(ray.x, ray.z) / max(ear.y, 0.0001);
+  } else {
+    ecuv = vec2<f32>(ray.x, ray.y) / max(ear.z, 0.0001);
+  }
+  let es_tile = fract((ecuv * 0.5 + vec2<f32>(0.5, 0.5)) * 16.0);
+  let end_uv = vec2<f32>((768.0 + es_tile.x * 127.0) / 1024.0, (512.0 + es_tile.y * 127.0) / ah);
+  let end_tex = textureSample(atlas_tex, atlas_samp, end_uv);
+  if (dim_mode >= 1.5) {
+    return vec4<f32>(end_tex.rgb * (40.0 / 255.0), 1.0);
+  }
+  if (dim_mode >= 0.5) {
+    let h = pow(1.0 - clamp(abs(ray.y), 0.0, 1.0), 2.0);
+    let glow_bot = clamp(-ray.y * 1.8, 0.0, 1.0) * 0.16;
+    let ncol = mix(u.sky_zenith.rgb, u.fog_color.rgb, h) + u.fog_color.rgb * glow_bot;
+    return vec4<f32>(ncol, 1.0);
+  }
+  let sky_scale = u.sky_cycle.x;
+  let twilight = u.sky_cycle.y;
+  let star_vis = u.sky_cycle.z;
+  let rain_z = u.ambient_tint.rgb * (0.45 * sky_scale);
+  let rain_h = u.ambient_tint.rgb * (0.60 * sky_scale);
+  let zenith = mix(u.sky_zenith.rgb, rain_z, rain * 0.72);
+  let horizon = mix(u.fog_color.rgb, rain_h, rain * 0.72);
+  let void_col = horizon * mix(0.08, 0.88, sky_scale);
+  var col: vec3<f32>;
+  if (ray.y >= 0.0) {
+    let h = pow(1.0 - clamp(ray.y, 0.0, 1.0), 2.8);
+    col = mix(zenith, horizon, h);
+  } else {
+    let d = clamp(-ray.y * 3.5, 0.0, 1.0);
+    col = mix(horizon, void_col, d);
+  }
+  if (twilight > 0.01) {
+    let sh_len = max(length(sdir.xz), 0.001);
+    let rh_len = max(length(ray.xz), 0.001);
+    let az = max(dot(ray.xz / rh_len, sdir.xz / sh_len), 0.0);
+    let band = exp(-abs(ray.y - 0.035) * 4.8);
+    let core = pow(az, 3.2) * band * twilight;
+    let wide = pow(az, 1.4) * exp(-abs(ray.y - 0.06) * 3.0) * twilight;
+    col = col + u.sun_tint.rgb * (core * 0.78 + wide * 0.34);
+  }
+  let in_moon_box = (md > 0.2) && (abs(mu) <= 1.0) && (abs(mv) <= 1.0);
+  if (star_vis > 0.01 && ray.y > 0.02 && !in_moon_box) {
+    let ca = cos(u.sun_tint.w);
+    let sa = sin(u.sun_tint.w);
+    let rrot = vec3<f32>(ray.x * ca + ray.y * sa, -ray.x * sa + ray.y * ca, ray.z);
+    let ar = abs(rrot);
+    var face_id: f32 = 0.0;
+    var cuv: vec2<f32> = vec2<f32>(0.0, 0.0);
+    if (ar.x >= ar.y && ar.x >= ar.z) {
+      face_id = select(1.0, 0.0, rrot.x >= 0.0);
+      cuv = vec2<f32>(rrot.z, rrot.y) / max(ar.x, 0.0001);
+    } else if (ar.y >= ar.x && ar.y >= ar.z) {
+      face_id = select(3.0, 2.0, rrot.y >= 0.0);
+      cuv = vec2<f32>(rrot.x, rrot.z) / max(ar.y, 0.0001);
+    } else {
+      face_id = select(5.0, 4.0, rrot.z >= 0.0);
+      cuv = vec2<f32>(rrot.x, rrot.y) / max(ar.z, 0.0001);
+    }
+    let sgrid = floor((cuv * 0.5 + vec2<f32>(0.5, 0.5)) * 44.0);
+    let sf = fract((cuv * 0.5 + vec2<f32>(0.5, 0.5)) * 44.0);
+    let sh = star_hash(vec3<f32>(sgrid.x, sgrid.y, face_id * 17.0 + 3.0));
+    if (sh > 0.962) {
+      let jx = 0.25 + 0.50 * fract(sh * 53.7);
+      let jy = 0.25 + 0.50 * fract(sh * 97.3);
+      let sz = 0.09 + 0.06 * fract(sh * 211.1);
+      let sq = step(max(abs(sf.x - jx), abs(sf.y - jy)), sz);
+      let alt_fade = smoothstep(0.02, 0.20, ray.y);
+      let bright = (0.58 + 0.42 * fract(sh * 137.0)) * star_vis * alt_fade * sq;
+      col = col + vec3<f32>(bright);
+    }
+  }
+  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0 && ray.y > -0.10) {
+    let sun_fade = smoothstep(-0.09, 0.02, ray.y) * (1.0 - rain * 0.85);
+    let sun_warm = mix(vec3<f32>(1.0), u.sun_tint.rgb, twilight * 0.80);
+    col = min(col + sun_tex.rgb * sun_tex.a * sun_warm * sun_fade, vec3<f32>(1.0));
+  }
+  if (in_moon_box && ray.y > -0.08) {
+    let moon_fade = smoothstep(-0.06, 0.04, ray.y) * (1.0 - rain * 0.85);
+    let moon_rgb = moon_tex.rgb * moon_tex.a * 1.15 * moon_fade;
+    col = min(col + moon_rgb, vec3<f32>(1.0));
+  }
+  return vec4<f32>(col, 1.0);
+}
+""")
+    s
+}
+
+/// Optional 2048x2048 directional sun shadow map shader (opt-in `--shadows` only).
+/// @derived net/minecraft/client/renderer/LevelRenderer & assets/minecraft/shaders/core/rendertype_cutout.fsh
+pub fn wgsl_shadow_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push("""
+struct VIn {
+  @location(0) pos: vec3<f32>, @location(1) uv_packed: u32,
+  @location(2) packed_color: u32, @location(3) packed_tm: u32,
+};
+@vertex fn vs_shadow_opaque(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+  return u.light_vp * vec4<f32>(pos, 1.0);
+}
+struct ShCutOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) @interpolate(flat) tile_id: u32,
+  @location(2) @interpolate(flat) flags: u32,
+};
+@vertex fn vs_shadow_cutout(v: VIn) -> ShCutOut {
+  var o: ShCutOut;
+  o.clip = u.light_vp * vec4<f32>(v.pos, 1.0);
+  o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * (1.0 / 2048.0);
+  o.tile_id = v.packed_tm & 4095u;
+  let direct = (v.packed_tm >> 15u) & 1u;
+  let is_raw = (v.packed_tm >> 16u) & 1u;
+  o.flags = (direct << 5u) | (is_raw << 6u);
+  return o;
+}
+@fragment fn fs_shadow_cutout(f: ShCutOut) {
+  let is_raw = (f.flags & 64u) != 0u;
+  let tx = f32(f.tile_id & 63u);
+  let ty = f32((f.tile_id >> 6u) & 31u);
+  let is_direct = (f.flags & 32u) != 0u;
+  let raw_uv = select(fract(f.uv), f.uv, is_direct);
+  let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
+  let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
+  let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
+  let tex = textureSample(atlas_tex, atlas_samp, final_uv);
+  if (tex.a < 0.5) {
+    discard;
+  }
+}
+""")
+    s
+}
+
+/// 3-pass voxel terrain + cutout + translucent + 3D clouds shader with Vanilla 1.21.1 LightTexture + smooth AO + fog.
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture & assets/minecraft/shaders/core/rendertype_solid.fsh & assets/minecraft/shaders/core/rendertype_cutout.fsh & assets/minecraft/shaders/core/rendertype_translucent.fsh
+pub fn wgsl_voxel_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push("""
+@group(0) @binding(3) var shadow_tex: texture_depth_2d;
+@group(0) @binding(4) var shadow_samp: sampler_comparison;
+struct VIn {
+  @location(0) pos: vec3<f32>, @location(1) uv_packed: u32,
+  @location(2) packed_color: u32, @location(3) packed_tm: u32,
+};
+struct VOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) @interpolate(flat) tile_id: u32,
+  @location(2) shade_ao: f32,
+  @location(3) world_pos: vec3<f32>,
+  @location(4) sky_blk: vec2<f32>,
+  @location(5) @interpolate(flat) flags: u32,
+  @location(6) tint_rgb: vec3<f32>,
+};
+@vertex fn vs_main(v: VIn) -> VOut {
+  var o: VOut;
+  o.clip = u.vp * vec4<f32>(v.pos, 1.0);
+  o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * (1.0 / 2048.0);
+  let t12 = v.packed_tm & 4095u;
+  o.tile_id = select(t12, 0xfffffffeu, t12 == 4095u);
+  o.tint_rgb = vec3<f32>(f32(v.packed_color & 255u), f32((v.packed_color >> 8u) & 255u), f32((v.packed_color >> 16u) & 255u)) / 255.0;
+  o.shade_ao = f32((v.packed_color >> 24u) & 255u) / 255.0;
+  o.world_pos = v.pos;
+  let ndir = (v.packed_tm >> 12u) & 7u;
+  let direct = (v.packed_tm >> 15u) & 1u;
+  let is_raw = (v.packed_tm >> 16u) & 1u;
+  let no_sh = (v.packed_tm >> 17u) & 1u;
+  let sky_l = f32((v.packed_tm >> 18u) & 127u) / 127.0;
+  let blk_l = f32((v.packed_tm >> 25u) & 127u) / 127.0;
+  o.sky_blk = vec2<f32>(sky_l, blk_l);
+  o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u);
+  return o;
+}
+fn decode_face_normal(ndir: u32) -> vec3<f32> {
+  if (ndir == 0u) { return vec3<f32>(0.0, 1.0, 0.0); }
+  if (ndir == 1u) { return vec3<f32>(0.0, -1.0, 0.0); }
+  if (ndir == 2u) { return vec3<f32>(1.0, 0.0, 0.0); }
+  if (ndir == 3u) { return vec3<f32>(-1.0, 0.0, 0.0); }
+  if (ndir == 4u) { return vec3<f32>(0.0, 0.0, 1.0); }
+  if (ndir == 5u) { return vec3<f32>(0.0, 0.0, -1.0); }
+  return vec3<f32>(0.0, 1.0, 0.0);
+}
+fn sample_voxel_tile(f: VOut) -> vec4<f32> {
+  let is_raw = (f.flags & 64u) != 0u;
+  let tx = f32(f.tile_id & 63u);
+  let ty = f32((f.tile_id >> 6u) & 31u);
+  let is_direct = (f.flags & 32u) != 0u;
+  let raw_uv = select(fract(f.uv), f.uv, is_direct);
+  let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
+  let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
+  let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
+  return textureSample(atlas_tex, atlas_samp, final_uv);
+}
+fn sample_sun_shadow(f: VOut) -> f32 {
+  let ndir = f.flags & 7u;
+  let sdir = normalize(u.sun_dir.xyz);
+  let n = decode_face_normal(ndir);
+  let is_cross = (ndir == 6u) || ((f.flags & 64u) != 0u);
+  let ndotl = select(dot(n, sdir), 0.72, is_cross);
+  let n_off = select(0.052, 0.018, is_cross);
+  let biased_pos = f.world_pos + n * n_off + sdir * 0.032;
+  let lclip = u.light_vp * vec4<f32>(biased_pos, 1.0);
+  let lndc = lclip.xyz / max(lclip.w, 0.0001);
+  let suv = vec2<f32>(lndc.x * 0.5 + 0.5, 0.5 - lndc.y * 0.5);
+  let cuv = clamp(suv, vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
+  let bias = clamp(u.shadow_params.y + (1.0 - max(ndotl, 0.0)) * 0.0012, 0.0003, 0.003);
+  let ref_z = clamp(lndc.z - bias, 0.0, 1.0);
+  let texel = 1.0 / max(u.shadow_params.x, 512.0);
+  var acc: f32 = 0.0;
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>(-texel, -texel), ref_z);
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( 0.0,   -texel), ref_z);
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( texel, -texel), ref_z);
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>(-texel,  0.0),   ref_z);
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv,                             ref_z);
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( texel,  0.0),   ref_z);
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>(-texel,  texel), ref_z);
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( 0.0,    texel), ref_z);
+  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( texel,  texel), ref_z);
+  let pcf = acc * (1.0 / 9.0);
+  let edge = max(abs(lndc.x), abs(lndc.y));
+  let in_z = step(0.0, lndc.z) * step(lndc.z, 1.0);
+  let fade = (1.0 - smoothstep(0.84, 0.98, edge)) * in_z;
+  let facing = select(smoothstep(-0.08, 0.14, ndotl), 1.0, is_cross);
+  let vis = mix(facing, pcf * facing, fade);
+  let no_sh = (f.flags & 128u) != 0u;
+  let strength = clamp(u.shadow_params.z, 0.0, 1.0);
+  return select(mix(1.0, vis, strength), 1.0, no_sh);
+}
+fn not_gamma_ch(x: f32) -> f32 {
+  let inv = 1.0 - clamp(x, 0.0, 1.0);
+  let inv2 = inv * inv;
+  return 1.0 - inv2 * inv2;
+}
+fn vanilla_lightmap(sky_b: f32, blk_b: f32, dim_mode: f32) -> vec3<f32> {
+  let eff_blk = select(blk_b, mix(0.10, 1.0, blk_b), dim_mode >= 0.5 && dim_mode < 1.5);
+  let br = eff_blk * 1.5;
+  let bg = br * ((br * 0.6 + 0.4) * 0.6 + 0.4);
+  let bb = br * (br * br * 0.6 + 0.4);
+  var col = vec3<f32>(br, bg, bb);
+  if (dim_mode >= 1.5) {
+    col = mix(col, vec3<f32>(0.99, 1.12, 1.0), 0.25);
+    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+  } else {
+    if (dim_mode < 0.5) {
+      let sd = clamp(u.sky_cycle.x, 0.0, 1.0);
+      let sky_factor = sd * 0.65 + 0.35;
+      let sky_col = mix(vec3<f32>(sd, sd, 1.0), vec3<f32>(1.0), 0.35);
+      col = col + sky_col * (sky_b * sky_factor);
+    }
+    col = mix(col, vec3<f32>(0.75), 0.04);
+    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+  let ng = vec3<f32>(not_gamma_ch(col.x), not_gamma_ch(col.y), not_gamma_ch(col.z));
+  col = mix(col, ng, 0.50);
+  col = mix(col, vec3<f32>(0.75), 0.04);
+  return clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
+  let dim_mode = u.fog_color.w;
+  let is_emissive = ((f.flags & 192u) == 192u) && (f.sky_blk.x > 0.98) && (f.sky_blk.y > 0.98);
+  var combined: vec3<f32>;
+  if (is_emissive) {
+    combined = vec3<f32>(1.0);
+  } else {
+    var lm = vanilla_lightmap(f.sky_blk.x, f.sky_blk.y, dim_mode);
+    let sh_on = clamp(u.shadow_params.z, 0.0, 1.0);
+    if (sh_on > 0.001 && dim_mode < 0.5) {
+      lm = lm * mix(1.0, 0.62 + 0.38 * sun_vis, sh_on * f.sky_blk.x);
+    }
+    combined = lm * f.shade_ao;
+  }
+  let lit = clamp(rgb * f.tint_rgb * combined, vec3<f32>(0.0), vec3<f32>(1.0));
+  let delta = f.world_pos - u.cam_pos.xyz;
+  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5);
+  let fog_start = u.sun_dir.w;
+  let fog_end = max(fog_start + 8.0, u.cam_pos.w);
+  let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+  let fog = select(t * t * (3.0 - 2.0 * t), 1.0 - exp(-t * t * 2.4), dim_mode >= 0.5 && dim_mode < 1.5);
+  return mix(lit, u.fog_color.rgb, fog);
+}
+@fragment fn fs_opaque(f: VOut) -> @location(0) vec4<f32> {
+  let tex = sample_voxel_tile(f);
+  let sun_vis = sample_sun_shadow(f);
+  if (f.tile_id == 1u) {
+    return vec4<f32>(vec3<f32>(0.05), 1.0);
+  }
+  return vec4<f32>(shade_and_fog(tex.rgb, f, sun_vis), 1.0);
+}
+@fragment fn fs_cutout(f: VOut) -> @location(0) vec4<f32> {
+  let tex = sample_voxel_tile(f);
+  let sun_vis = sample_sun_shadow(f);
+  if (tex.a < 0.5) {
+    discard;
+  }
+  return vec4<f32>(shade_and_fog(tex.rgb, f, sun_vis), 1.0);
+}
+@fragment fn fs_translucent(f: VOut) -> @location(0) vec4<f32> {
+  let tex = sample_voxel_tile(f);
+  let sun_vis = sample_sun_shadow(f);
+  if (f.tile_id == 0xfffffffeu) {
+    let delta = f.world_pos - u.cam_pos.xyz;
+    let hdist = length(delta.xz);
+    let cfog = clamp((hdist - 150.0) / 180.0, 0.0, 1.0);
+    let cloud_base = vec3<f32>(mix(0.14, 1.0, u.sky_cycle.x));
+    let cloud_twi = cloud_base + u.sun_tint.rgb * (u.sky_cycle.y * 0.25);
+    let cloud_rgb = min(cloud_twi * f.shade_ao, vec3<f32>(1.0));
+    return vec4<f32>(mix(cloud_rgb, u.fog_color.rgb, cfog * 0.75), 0.80 * (1.0 - cfog));
+  }
+  let col = shade_and_fog(tex.rgb, f, sun_vis);
+  return vec4<f32>(col, tex.a);
+}
+""")
+    s
+}
+
+/// GPU-instanced Vanilla Minecraft 1.21.1 weather curtains (`environment/rain.png` & `environment/snow.png`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain & assets/minecraft/shaders/core/particle.fsh
+pub fn wgsl_weather_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push("""
+struct WIn {
+  @location(0) local_pos: vec3<f32>,
+  @location(1) local_uv: vec2<f32>,
+  @location(2) col_bounds: vec4<f32>,
+  @location(3) col_meta: vec4<f32>,
+};
+struct WOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) local_u: f32,
+  @location(1) world_y: f32,
+  @location(2) world_xz: vec2<f32>,
+  @location(3) @interpolate(flat) wmeta: vec4<f32>,
+};
+@vertex fn vs_weather(v: WIn) -> WOut {
+  var o: WOut;
+  let is_snow = v.col_meta.x;
+  let phase = v.col_meta.z;
+  let anim_t = u.weather_params.y;
+  let wy = mix(v.col_bounds.y, v.col_bounds.w, v.local_pos.y);
+  let drift = select(0.0, sin(anim_t * 1.35 + phase * 6.28318 + wy * 0.15) * 0.24, is_snow > 0.5);
+  let wp = vec3<f32>(v.col_bounds.x + v.local_pos.x + drift, wy, v.col_bounds.z + v.local_pos.z);
+  o.clip = u.vp * vec4<f32>(wp, 1.0);
+  o.local_u = v.local_uv.x;
+  o.world_y = wy;
+  o.world_xz = wp.xz;
+  o.wmeta = v.col_meta;
+  return o;
+}
+@fragment fn fs_weather(f: WOut) -> @location(0) vec4<f32> {
+  let is_snow = f.wmeta.x;
+  let stripe = f.wmeta.y;
+  let phase = f.wmeta.z;
+  let inst_alpha = f.wmeta.w;
+  let anim_t = u.weather_params.y;
+  let speed = select(3.1, 0.42, is_snow > 0.5);
+  let v_rep = fract(f.world_y * 0.25 + anim_t * speed + phase);
+  let sheet_x = select(896.0, 960.0, is_snow > 0.5);
+  let u_wrap = fract(f.local_u + stripe * 0.25);
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  // LevelRenderer.renderSnowAndRain: rain.png / snow.png atlas sub-rect inset
+  let au = (sheet_x + clamp(u_wrap, 0.01, 0.99) * 64.0) / 1024.0;
+  let av = (512.0 + clamp(v_rep, 0.004, 0.996) * 256.0) / ah;
+  let tex = textureSample(atlas_tex, atlas_samp, vec2<f32>(au, av));
+  if (tex.a < 0.08) { discard; }
+  let hdist = length(f.world_xz - u.cam_pos.xz);
+  let dfade = smoothstep(1.2, 2.4, hdist) * (1.0 - smoothstep(6.0, 14.5, hdist));
+  let day_lit = mix(0.42, 1.0, u.sky_cycle.x);
+  let tint = select(vec3<f32>(0.84, 0.91, 1.00), vec3<f32>(0.97, 0.99, 1.00), is_snow > 0.5) * day_lit;
+  let a = tex.a * inst_alpha * dfade * select(0.84, 0.92, is_snow > 0.5);
+  return vec4<f32>(tex.rgb * tint, a);
+}
+""")
+    s
+}
+
+/// GPU-instanced real Mojang particle sprites (`particle/flame.png`, `particle/generic_0..7.png`).
+/// @derived net/minecraft/client/particle/ParticleEngine.render & assets/minecraft/shaders/core/particle.fsh
+pub fn wgsl_particle_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push("""
+struct PIn {
+  @location(0) corner: vec2<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) pos_size: vec4<f32>,
+  @location(3) pmeta: vec4<f32>,
+};
+struct POut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) @interpolate(flat) pmeta: vec4<f32>,
+};
+@vertex fn vs_particle(v: PIn) -> POut {
+  var o: POut;
+  let sz = v.pos_size.w;
+  let wp = v.pos_size.xyz + u.cam_right.xyz * (v.corner.x * sz) + u.cam_up.xyz * (v.corner.y * sz);
+  o.clip = u.vp * vec4<f32>(wp, 1.0);
+  o.uv = v.uv;
+  o.pmeta = v.pmeta;
+  return o;
+}
+@fragment fn fs_particle(f: POut) -> @location(0) vec4<f32> {
+  let kind = f.pmeta.x;
+  // ParticleEngine.render: flame.png & generic_0..7.png 8-frame atlas strip
+  let frame = floor(clamp(f.pmeta.y, 0.0, 7.0));
+  let inst_alpha = f.pmeta.w;
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let sx = select(8.0 + frame * 8.0, 0.0, kind < 0.5);
+  let au = (sx + clamp(f.uv.x, 0.02, 0.98) * 8.0) / 1024.0;
+  let av = (1096.0 + clamp(f.uv.y, 0.02, 0.98) * 8.0) / ah;
+  let tex = textureSample(atlas_tex, atlas_samp, vec2<f32>(au, av));
+  if (tex.a < 0.12) { discard; }
+  var col: vec3<f32>;
+  if (kind < 0.5) {
+    col = min(tex.rgb * vec3<f32>(1.32, 1.04, 0.72), vec3<f32>(1.0, 1.0, 1.0));
+  } else if (kind < 1.5) {
+    let s_lit = mix(0.24, 0.48, u.sky_cycle.x);
+    col = tex.rgb * vec3<f32>(s_lit, s_lit, s_lit * 1.04);
+  } else {
+    col = tex.rgb * vec3<f32>(0.84, 0.34, 1.00);
+  }
+  return vec4<f32>(col, tex.a * inst_alpha);
+}
+""")
+    s
+}
+
+/// 2D HUD pass for real Mojang Gui sprites and `ascii.png` bitmap font quads.
+/// @derived net/minecraft/client/gui/GuiGraphics & assets/minecraft/shaders/core/position_tex_color.fsh & assets/minecraft/shaders/core/position_color.fsh
+pub fn wgsl_hud_shader() -> str {
+    """
+@group(0) @binding(1) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(2) var atlas_samp: sampler;
+struct HIn {
+  @location(0) pos: vec2<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) color: vec4<f32>,
+};
+struct HOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) color: vec4<f32>,
+};
+@vertex fn vs_hud(v: HIn) -> HOut {
+  var o: HOut;
+  o.clip = vec4<f32>(v.pos, 0.0, 1.0);
+  o.uv = v.uv;
+  o.color = v.color;
+  return o;
+}
+@fragment fn fs_hud(f: HOut) -> @location(0) vec4<f32> {
+  let sample_uv = clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+  let tex = textureSample(atlas_tex, atlas_samp, sample_uv);
+  if (f.uv.x < 0.0) {
+    return f.color;
+  }
+  return vec4<f32>(tex.rgb * f.color.rgb, tex.a * f.color.a);
+}
+"""
+}
+
+/// Packs little-endian `f32` vertex attributes for GPU upload.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+priv fn push_f32s(mut out: std.bytes.Bytes, vals: [f32]) {
+    for i in 0u64..vals.len() {
+        out.push_u32_le(vals[i].to_bits())
+    }
+}
+
+/// Packs little-endian `u16` indices for GPU upload.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+priv fn push_u16s(mut out: std.bytes.Bytes, vals: [u16]) {
+    for i in 0u64..vals.len() {
+        out.push_u16_le(vals[i])
+    }
+}
+
+/// Crossed-quad unit geometry for GPU-instanced weather curtains (8 verts x 20B, 12 u16 indices).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain
+pub fn build_weather_unit_mesh() -> (Vec<u8>, Vec<u8>) {
+    let v = std.bytes.Bytes.with_capacity(160u64)
+    let coords: [f32; 40] = [
+        -0.48f32, 0.0f32, -0.48f32, 0.0f32, 0.0f32,
+         0.48f32, 0.0f32,  0.48f32, 1.0f32, 0.0f32,
+         0.48f32, 1.0f32,  0.48f32, 1.0f32, 1.0f32,
+        -0.48f32, 1.0f32, -0.48f32, 0.0f32, 1.0f32,
+        -0.48f32, 0.0f32,  0.48f32, 0.0f32, 0.0f32,
+         0.48f32, 0.0f32, -0.48f32, 1.0f32, 0.0f32,
+         0.48f32, 1.0f32, -0.48f32, 1.0f32, 1.0f32,
+        -0.48f32, 1.0f32,  0.48f32, 0.0f32, 1.0f32,
+    ]
+    push_f32s(mut v, coords)
+    let ind = std.bytes.Bytes.with_capacity(24u64)
+    let inds: [u16; 12] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16, 4u16, 5u16, 6u16, 4u16, 6u16, 7u16]
+    push_u16s(mut ind, inds)
+    (std.bytes.Bytes.into_vec(move v), std.bytes.Bytes.into_vec(move ind))
+}
+
+/// Billboard unit quad for GPU-instanced particles (4 verts x 16B, 6 u16 indices).
+/// @derived net/minecraft/client/particle/ParticleEngine.render
+pub fn build_particle_unit_mesh() -> (Vec<u8>, Vec<u8>) {
+    let v = std.bytes.Bytes.with_capacity(64u64)
+    let coords: [f32; 16] = [
+        -0.5f32,  0.5f32, 0.0f32, 0.0f32,
+        -0.5f32, -0.5f32, 0.0f32, 1.0f32,
+         0.5f32, -0.5f32, 1.0f32, 1.0f32,
+         0.5f32,  0.5f32, 1.0f32, 0.0f32,
+    ]
+    push_f32s(mut v, coords)
+    let ind = std.bytes.Bytes.with_capacity(12u64)
+    let inds: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+    push_u16s(mut ind, inds)
+    (std.bytes.Bytes.into_vec(move v), std.bytes.Bytes.into_vec(move ind))
+}
+
+/// Initializes the thin `wgpu-native` host, uploads all 6 Blood-owned WGSL shaders and unit
+/// meshes, and compiles the render pipelines.
+/// @derived net/minecraft/client/renderer/LevelRenderer
+pub fn init_wgpu_renderer(width: u32, height: u32) -> i32 needs { WgpuHost } {
+    let rc0 = WgpuHost.init(width, height)
+    if rc0 != 0 { return rc0 }
+
+    let s_sky = std.bytes.of_str(wgsl_sky_shader())
+    let rc1 = WgpuHost.create_shader(SHADER_SKY, s_sky.view_of())
+    if rc1 != 0 { return rc1 }
+
+    let s_sh = std.bytes.of_str(wgsl_shadow_shader())
+    let rc2 = WgpuHost.create_shader(SHADER_SHADOW, s_sh.view_of())
+    if rc2 != 0 { return rc2 }
+
+    let s_vox = std.bytes.of_str(wgsl_voxel_shader())
+    let rc3 = WgpuHost.create_shader(SHADER_VOXEL, s_vox.view_of())
+    if rc3 != 0 { return rc3 }
+
+    let s_w = std.bytes.of_str(wgsl_weather_shader())
+    let rc4 = WgpuHost.create_shader(SHADER_WEATHER, s_w.view_of())
+    if rc4 != 0 { return rc4 }
+
+    let s_p = std.bytes.of_str(wgsl_particle_shader())
+    let rc5 = WgpuHost.create_shader(SHADER_PARTICLE, s_p.view_of())
+    if rc5 != 0 { return rc5 }
+
+    let s_h = std.bytes.of_str(wgsl_hud_shader())
+    let rc6 = WgpuHost.create_shader(SHADER_HUD, s_h.view_of())
+    if rc6 != 0 { return rc6 }
+
+    let (wv, wi) = build_weather_unit_mesh()
+    let rc7 = WgpuHost.upload_unit_mesh(UNIT_MESH_WEATHER, wv.view_of(), wi.view_of())
+    if rc7 != 0 { return rc7 }
+
+    let (pv, pi) = build_particle_unit_mesh()
+    let rc8 = WgpuHost.upload_unit_mesh(UNIT_MESH_PARTICLE, pv.view_of(), pi.view_of())
+    if rc8 != 0 { return rc8 }
+
+    WgpuHost.build_pipelines()
+}

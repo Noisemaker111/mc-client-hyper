@@ -1,8 +1,6 @@
-# [FROZEN LEGACY PROTOTYPE] MC Hyper Hand-Written Blood 3D Client
+# MC Hyper Pure-Blood 3D Minecraft Client
 
-> **Status: Frozen legacy prototype.** Do **not** add new features or hand-patch Minecraft game/HUD/item/entity logic here. All new pure-Blood client work lives in [`blood-client-runtime/`](../blood-client-runtime/README.md), which executes **real unmodified Minecraft `client.jar` + modpack JAR bytecode directly in Blood** with only a thin native bottom boundary (`LWJGL3`, `Unsafe`, `NIO`, `OpenAL`, `STB`, `Netty`).
-
-Standalone pure-Blood (`v0.0.19`) 3D Minecraft 1.21.1 client paired with thin C11 `wgpu-native` (`v29.0.1.1`) and native Win32 window shims, connecting live to our pure-Blood MC 1.21.1 server (`mc-hyper/blood-server`, `mchyper-blood`) or stock Vanilla 1.21.1 servers.
+Standalone pure-Blood (`v0.0.19`) 3D Minecraft 1.21.1 client paired with thin C11 `wgpu-native` (`v29.0.1.1`) and native Win32 window FFI bridges, connecting live to both our pure-Blood MC 1.21.1 server (`mc-hyper/blood-server`, `mchyper-blood`) and real stock Vanilla 1.21.1 servers.
 
 ## Real-Assets-Only 1:1 Vanilla 1.21.1 Visual Parity
 

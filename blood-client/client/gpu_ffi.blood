@@ -6,19 +6,17 @@ namespace voxel_client
 
 pub extern service WgpuHost {
     fn init(width: u32, height: u32) -> i32 = "wgpu_host_init"
+    fn create_shader(shader_id: u32, wgsl: [u8]) -> i32 = "wgpu_host_create_shader"
+    fn upload_unit_mesh(kind: u32, verts: [u8], inds: [u8]) -> i32 = "wgpu_host_upload_unit_mesh"
+    fn build_pipelines() -> i32 = "wgpu_host_build_pipelines"
     fn resize(width: u32, height: u32) -> i32 = "wgpu_host_resize"
     fn upload_atlas(rgba: [u8], width: u32, height: u32) -> i32 = "wgpu_host_upload_atlas"
     fn update_atlas_tile(tile_id: u32, rgba: [u8]) -> i32 = "wgpu_host_update_atlas_tile"
-    fn upload_mesh(vertices: [u8], indices: [u8], index_count: u32) -> i32 = "wgpu_host_upload_mesh"
-    fn upload_mesh_slot(slot: u32, vertices: [u8], indices: [u8], index_count: u32) -> i32 = "wgpu_host_upload_mesh_slot"
+    fn upload_mesh_slot(slot: u32, vertices: [u8], indices: [u8], index_count: u32, is_u16: u32) -> i32 = "wgpu_host_upload_mesh_slot"
     fn clear_mesh_slot(slot: u32) -> i32 = "wgpu_host_clear_mesh_slot"
     fn clear_all_meshes() -> i32 = "wgpu_host_clear_all_meshes"
     fn flush_uploads() -> i32 = "wgpu_host_flush_uploads"
-    fn set_draw_list(slot_ids_le: [u8], slot_count: u32) -> i32 = "wgpu_host_set_draw_list"
-    fn set_cutout_draw_list(slot_ids_le: [u8], slot_count: u32) -> i32 = "wgpu_host_set_cutout_draw_list"
-    fn set_translucent_draw_list(slot_ids_le: [u8], slot_count: u32) -> i32 = "wgpu_host_set_translucent_draw_list"
-    fn set_shadow_opaque_draw_list(slot_ids_le: [u8], slot_count: u32) -> i32 = "wgpu_host_set_shadow_opaque_draw_list"
-    fn set_shadow_cutout_draw_list(slot_ids_le: [u8], slot_count: u32) -> i32 = "wgpu_host_set_shadow_cutout_draw_list"
+    fn set_pass_draw_list(pass_id: u32, slot_ids_le: [u8], slot_count: u32) -> i32 = "wgpu_host_set_pass_draw_list"
     fn upload_hud(vertices: [u8], indices: [u8], index_count: u32) -> i32 = "wgpu_host_upload_hud"
     fn upload_weather(instances: [u8], instance_count: u32, rain_level: f32, anim_time: f32, thunder_level: f32) -> i32 = "wgpu_host_upload_weather"
     fn upload_particles(instances: [u8], instance_count: u32, anim_time: f32) -> i32 = "wgpu_host_upload_particles"
@@ -151,4 +149,21 @@ pub fn query_adapter_name() -> str needs { WgpuHost } {
     } catch {
         std.Malformed { .. } => "unknown"
     }
+}
+
+/// Compacts indices into 4-byte-aligned `u16` little-endian when `vcount <= 65535`, else `u32`.
+/// Returns `(bytes, is_u16)` so the thin `wgpu` FFI uploads directly with zero C malloc/loop.
+pub fn pack_indices_compact(inds: [u32], vcount: u64) -> (Vec<u8>, u32) {
+    if vcount <= 65535u64 {
+        let cap = ((inds.len() * 2u64) + 3u64) & (std.u64.MAX ^ 3u64)
+        let b = std.bytes.Bytes.with_capacity(cap)
+        for i in 0u64..inds.len() {
+            b.push_u16_le(inds[i].to_u16())
+        }
+        if (inds.len() & 1u64) != 0u64 {
+            b.push_u16_le(0u16)
+        }
+        return (std.bytes.Bytes.into_vec(move b), 1u32)
+    }
+    (pack_indices_bytes(inds), 0u32)
 }

@@ -43,9 +43,9 @@ class TestCheckBloodClientParity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._copy_minimal_client(root)
-            shim = root / "blood-client" / "client" / "c" / "wgpu_shim.c"
-            shim.write_text(
-                shim.read_text(encoding="utf-8")
+            sh = root / "blood-client" / "client" / "shaders.blood"
+            sh.write_text(
+                sh.read_text(encoding="utf-8")
                 + "\n// vec3<f32>(1.30, 0.74, 0.28)\n// vec3<f32>(0.42, 0.30, 0.56)\n",
                 encoding="utf-8",
             )

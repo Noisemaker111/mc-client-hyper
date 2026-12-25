@@ -33,13 +33,8 @@ priv fn sync_selection_outline(
         if !last_has || hit.bx != last_bx || hit.by != last_by || hit.bz != last_bz {
             let outline = build_selection_outline_mesh(hit.bx, hit.by, hit.bz)
             let vb = pack_vertices_bytes(outline.vertices.view_of())
-            let ib = pack_indices_bytes(outline.indices.view_of())
-            let _ = WgpuHost.upload_mesh_slot(
-                SELECTION_GPU_SLOT,
-                vb.view_of(),
-                ib.view_of(),
-                outline.indices.len().to_u32(),
-            )
+            let (ib, is_u16) = pack_indices_compact(outline.indices.view_of(), outline.vertices.len())
+            let _ = WgpuHost.upload_mesh_slot(SELECTION_GPU_SLOT, vb.view_of(), ib.view_of(), outline.indices.len().to_u32(), is_u16)
             last_has = true
             last_bx = hit.bx
             last_by = hit.by
@@ -80,8 +75,8 @@ priv fn sync_crack_overlay(
         if !last_active || bx != last_bx || by != last_by || bz != last_bz || stage != last_stage {
             let cm = build_destroy_crack_mesh(bx, by, bz, stage)
             let vb = pack_vertices_bytes(cm.vertices.view_of())
-            let ib = pack_indices_bytes(cm.indices.view_of())
-            let _ = WgpuHost.upload_mesh_slot(CRACK_GPU_SLOT, vb.view_of(), ib.view_of(), cm.indices.len().to_u32())
+            let (ib, is_u16) = pack_indices_compact(cm.indices.view_of(), cm.vertices.len())
+            let _ = WgpuHost.upload_mesh_slot(CRACK_GPU_SLOT, vb.view_of(), ib.view_of(), cm.indices.len().to_u32(), is_u16)
             last_active = true
             last_bx = bx
             last_by = by
@@ -99,47 +94,30 @@ priv fn sync_crack_overlay(
     }
 }
 
-priv fn selected_held_item(selected_slot: u32, slot_tool_tiles: [u32]) -> HeldItemKind {
-    let si = (selected_slot % HOTBAR_SLOTS).to_u64()
-    if si < slot_tool_tiles.len() && slot_tool_tiles[si] > 0u32 {
-        return HeldItemKind.Tool { tile_id: slot_tool_tiles[si] }
-    }
-    HeldItemKind.Block { state_id: hotbar_slot_state(selected_slot) }
-}
-
-/// Single source of truth for the active held item: when server inventory is synced, ALWAYS
-/// matches `container.hotbar_item(selected_slot)` 1:1 so the first-person hand and hotbar slot
-/// NEVER disagree! Returns `.None` when the selected server hotbar slot is empty.
+/// Single source of truth for the active held item: matches `container.hotbar_item(selected_slot)`
+/// 1:1 from live server inventory (`ContainerSetContent` / `ContainerSetSlot`) and returns `.None`
+/// when empty or unsynced (never fabricates client-side items).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderHandsWithItems
 pub fn resolve_held_item_synced(
     selected_slot: u32,
     container: ContainerScreenState,
-    slot_tool_tiles: [u32],
+    _slot_tool_tiles: [u32],
 ) -> Option<HeldItemKind> {
-    if container.has_server_inventory {
-        let slot_item = container.hotbar_item(selected_slot)
-        if slot_item.is_empty() {
-            return .None
-        }
-        let (item_tile, blk_state) = vanilla_item_visual(slot_item.item_id)
-        if item_tile > 0u32 {
-            return .Some(HeldItemKind.Tool { tile_id: item_tile })
-        }
-        if blk_state > 0u16 {
-            return .Some(HeldItemKind.Block { state_id: blk_state })
-        }
+    if !container.has_server_inventory {
         return .None
     }
-    .Some(selected_held_item(selected_slot, slot_tool_tiles))
-}
-
-priv fn parse_tool_item_id(name: str) -> i32 {
-    if name == "iron_pickaxe" { return 835 }
-    if name == "diamond_pickaxe" { return 840 }
-    if name == "iron_sword" { return 833 }
-    if name == "diamond_sword" { return 838 }
-    if name == "torch" { return 291 }
-    if name == "lantern" { return 1_214 }
-    0
+    let slot_item = container.hotbar_item(selected_slot)
+    if slot_item.is_empty() {
+        return .None
+    }
+    let (item_tile, blk_state) = vanilla_item_visual(slot_item.item_id)
+    if item_tile > 0u32 {
+        return .Some(HeldItemKind.Tool { tile_id: item_tile })
+    }
+    if blk_state > 0u16 {
+        return .Some(HeldItemKind.Block { state_id: blk_state })
+    }
+    .None
 }
 
 priv fn upload_held_viewmodel_opt(
@@ -179,19 +157,9 @@ priv fn upload_held_viewmodel(
         return 0u64
     }
     let vb = pack_vertices_bytes(vm.vertices.view_of())
-    let ib = pack_indices_bytes(vm.indices.view_of())
-    let _ = WgpuHost.upload_mesh_slot(VIEWMODEL_GPU_SLOT, vb.view_of(), ib.view_of(), vm.indices.len().to_u32())
+    let (ib, is_u16) = pack_indices_compact(vm.indices.view_of(), vm.vertices.len())
+    let _ = WgpuHost.upload_mesh_slot(VIEWMODEL_GPU_SLOT, vb.view_of(), ib.view_of(), vm.indices.len().to_u32(), is_u16)
     vm.indices.len() / 3u64
-}
-
-priv fn parse_tool_tile_name(name: str) -> u32 {
-    if name == "iron_pickaxe" { return TILE_ITEM_IRON_PICKAXE }
-    if name == "diamond_pickaxe" { return TILE_ITEM_DIAMOND_PICKAXE }
-    if name == "iron_sword" { return TILE_ITEM_IRON_SWORD }
-    if name == "diamond_sword" { return TILE_ITEM_DIAMOND_SWORD }
-    if name == "torch" { return TILE_ITEM_TORCH }
-    if name == "lantern" { return TILE_ITEM_LANTERN }
-    0u32
 }
 
 priv fn parse_open_ui_kind(name: str) -> u8 {
@@ -259,9 +227,9 @@ priv fn push_draw_lists_3pass(
         mut cut_slots,
         mut tr_slots,
     )
-    let _ = WgpuHost.set_draw_list(op_slots.view_of(), oc)
-    let _ = WgpuHost.set_cutout_draw_list(cut_slots.view_of(), cc)
-    let _ = WgpuHost.set_translucent_draw_list(tr_slots.view_of(), tc)
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_OPAQUE, op_slots.view_of(), oc)
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_CUTOUT, cut_slots.view_of(), cc)
+    let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_TRANSLUCENT, tr_slots.view_of(), tc)
 
     if enable_shadows {
         let sh_center = compute_shadow_center(cam)
@@ -272,13 +240,13 @@ priv fn push_draw_lists_3pass(
             mut sh_op_slots,
             mut sh_cut_slots,
         )
-        let _ = WgpuHost.set_shadow_opaque_draw_list(sh_op_slots.view_of(), soc)
-        let _ = WgpuHost.set_shadow_cutout_draw_list(sh_cut_slots.view_of(), scc)
+        let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_SHADOW_OPAQUE, sh_op_slots.view_of(), soc)
+        let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_SHADOW_CUTOUT, sh_cut_slots.view_of(), scc)
     } else {
         sh_op_slots.clear()
         sh_cut_slots.clear()
-        let _ = WgpuHost.set_shadow_opaque_draw_list(sh_op_slots.view_of(), 0u32)
-        let _ = WgpuHost.set_shadow_cutout_draw_list(sh_cut_slots.view_of(), 0u32)
+        let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_SHADOW_OPAQUE, sh_op_slots.view_of(), 0u32)
+        let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_SHADOW_CUTOUT, sh_cut_slots.view_of(), 0u32)
     }
     (vis, oc, cc, tc)
 }
@@ -391,7 +359,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
 
     let t_gpu0 = std.sys.Clock.now()
-    let init_rc = WgpuHost.init(width, height)
+    let init_rc = init_wgpu_renderer(width, height)
     if init_rc != 0 {
         write_line("error: wgpu_host_init failed with code $init_rc")
         return 2u8
@@ -733,14 +701,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
 
     let selected_slot: u32 = selected_slot_in % HOTBAR_SLOTS
-    let slot_tool_tiles: Vec<u32> = Vec.filled<u32>(HOTBAR_SLOTS.to_u64(), 0u32)
-    let tool_tile = parse_tool_tile_name(held_tool_name)
-    if tool_tile > 0u32 {
-        slot_tool_tiles[selected_slot.to_u64()] = tool_tile
-    } else {
-        // Keep real iron pickaxe in slot 0 for survival tool readiness unless another block is requested
-        slot_tool_tiles[0u64] = TILE_ITEM_IRON_PICKAXE
-    }
     let local_broken: u64 = 0u64
     let local_placed: u64 = 0u64
     if demo_edit && alive {
@@ -759,7 +719,11 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
             let ty = phit.by + phit.ny
             let tz = phit.bz + phit.nz
             if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
-                let _ = world.set_block(tx, ty, tz, hotbar_slot_state(selected_slot))
+                let held_it = conn.container.hotbar_item(selected_slot)
+                if !held_it.is_empty() {
+                    let (_tt, blk_st) = vanilla_item_visual(held_it.item_id)
+                    if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st) }
+                }
                 let _ = conn.send_place_block(phit.bx, phit.by, phit.bz, phit.face_id, phit.cursor_x, phit.cursor_y, phit.cursor_z)
                 local_placed += 1u64
             }
@@ -912,19 +876,9 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         }
     }
 
-    // Keep hotbar slot 1:1 synced with `--held-tool` when explicitly requested for headless capture,
-    // so the selected hotbar slot and first-person held viewmodel ALWAYS display the exact same item!
-    let req_tool_item_id = parse_tool_item_id(held_tool_name)
-    if req_tool_item_id > 0 && live_container.has_server_inventory && !live_container.is_open() {
-        let h_idx = 36u64 + selected_slot.to_u64()
-        if h_idx < live_container.player_slots.len() && live_container.player_slots[h_idx].item_id != req_tool_item_id {
-            let cnt = if req_tool_item_id == 291 { 16 } else { 1 }
-            live_container.player_slots[h_idx] = ContainerSlotItem { item_id: req_tool_item_id, count: cnt, enchanted: false }
-        }
-    }
-
     // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
-    let held_item_opt = resolve_held_item_synced(selected_slot, live_container, slot_tool_tiles.view_of())
+    let no_tool_tiles: [u32] = []
+    let held_item_opt = resolve_held_item_synced(selected_slot, live_container, no_tool_tiles)
     let held_light = match held_item_opt {
         .Some(hi) => compute_held_light_params(cam, hi, live_container.hotbar_item(selected_slot)),
         .None => HeldLightParams.none(),
@@ -1026,7 +980,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         xp_level: live_xp_lvl,
         chat_lines: live_chat,
         nameplates: live_nameplates,
-        slot_tool_tiles: slot_tool_tiles,
+        slot_tool_tiles: [],
         container: live_container,
         boss_bar: live_boss_bar,
         target_hit,
@@ -1228,7 +1182,7 @@ priv fn run_interactive_window_client(
         let _wc = Win32Host.close()
     }
 
-    let init_rc = WgpuHost.init(width, height)
+    let init_rc = init_wgpu_renderer(width, height)
     if init_rc != 0 {
         write_line("error: wgpu_host_init failed with code $init_rc")
         return 2u8
@@ -1265,8 +1219,6 @@ priv fn run_interactive_window_client(
     let cam = Camera.look_at(phys.eye_pos(), math.Vec3.new(8.5f32, 72.0f32, 8.5f32), width, height)
     let placed_from_server = false
     let selected_slot: u32 = 2u32
-    let slot_tool_tiles: Vec<u32> = Vec.filled<u32>(HOTBAR_SLOTS.to_u64(), 0u32)
-    slot_tool_tiles[0u64] = TILE_ITEM_IRON_PICKAXE
     let show_f3 = show_f3_initial
     let blocks_broken: u64 = 0u64
     let blocks_placed: u64 = 0u64
@@ -1464,7 +1416,11 @@ priv fn run_interactive_window_client(
                         let tz = hit.bz + hit.nz
                         if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
                             mining.trigger_swing()
-                            let _ = world.set_block(tx, ty, tz, hotbar_slot_state(selected_slot))
+                            let held_it = conn.container.hotbar_item(selected_slot)
+                            if !held_it.is_empty() {
+                                let (_tt, blk_st) = vanilla_item_visual(held_it.item_id)
+                                if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st) }
+                            }
                             blocks_placed += 1u64
                             if connected && conn.phase == ClientPhase.Play {
                                 connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z)
@@ -1493,7 +1449,8 @@ priv fn run_interactive_window_client(
             sync_crack_overlay(mut world, false, 0, 0, 0, -1, mut crack_has, mut crack_bx, mut crack_by, mut crack_bz, mut crack_st)
         }
 
-        let held_item_opt = resolve_held_item_synced(selected_slot, conn.container, slot_tool_tiles.view_of())
+        let no_tool_tiles: [u32] = []
+        let held_item_opt = resolve_held_item_synced(selected_slot, conn.container, no_tool_tiles)
         let held_light = match held_item_opt {
             .Some(hi) => compute_held_light_params(cam, hi, conn.container.hotbar_item(selected_slot)),
             .None => HeldLightParams.none(),
@@ -1538,8 +1495,6 @@ priv fn run_interactive_window_client(
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
         let chat_copy: Vec<str> = Vec.with_capacity(conn.chat_messages.len())
         for ci in 0u64..conn.chat_messages.len() { chat_copy.push(conn.chat_messages[ci].clone()) }
-        let tools_copy: Vec<u32> = Vec.with_capacity(slot_tool_tiles.len())
-        for ti in 0u64..slot_tool_tiles.len() { tools_copy.push(slot_tool_tiles[ti]) }
         let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let is_uw = eye_blk == STATE_WATER || conn.air < 300
         let win_nameplates = project_player_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
@@ -1562,7 +1517,7 @@ priv fn run_interactive_window_client(
             chat_input_open: chat_input.open,
             chat_input_text: chat_input.text.clone(),
             nameplates: win_nameplates,
-            slot_tool_tiles: tools_copy,
+            slot_tool_tiles: [],
             container: conn.container.clone_snapshot(),
             boss_bar: conn.boss_bar.clone_snapshot(),
             cursor_x: st.cursor_x.to_f32(),
