@@ -12,6 +12,10 @@ pub const OVERLAY_TEX_SIZE: u32 = 256u32
 pub const OVERLAY_FIRE_X: u32 = 832u32
 pub const OVERLAY_FIRE_Y: u32 = 1_480u32
 pub const OVERLAY_FIRE_SIZE: u32 = 16u32
+pub const OVERLAY_VILLAGER_X: u32 = 0u32
+pub const OVERLAY_VILLAGER_Y: u32 = 1_736u32
+pub const OVERLAY_VILLAGER_W: u32 = 276u32
+pub const OVERLAY_VILLAGER_H: u32 = 166u32
 
 /// Blits `assets/minecraft/textures/misc/pumpkinblur.png` and `powder_snow_outline.png` (`256x256`)
 /// straight from `1.21.1/client.jar` into the GPU atlas.
@@ -34,6 +38,10 @@ pub fn blit_screen_overlay_textures(
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/block/fire_1.png") is .Some(fimg) {
         blit_sprite_exact(mut dst, OVERLAY_FIRE_X, OVERLAY_FIRE_Y, OVERLAY_FIRE_SIZE, OVERLAY_FIRE_SIZE, fimg)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/container/villager.png") is .Some(vimg) {
+        blit_sprite_exact(mut dst, OVERLAY_VILLAGER_X, OVERLAY_VILLAGER_Y, OVERLAY_VILLAGER_W, OVERLAY_VILLAGER_H, vimg)
         loaded += 1u64
     }
 }
@@ -136,6 +144,39 @@ pub fn append_lava_fire_overlay(mut hud: HudMesh, in_lava: bool) {
     hud.indices.push(b1); hud.indices.push(b1 + 2u32); hud.indices.push(b1 + 3u32)
 }
 
+/// Appends Mojang's `276x166` `MerchantScreen` (`villager.png`) background panel centered at
+/// `gui_scale` when `OpenScreen (0x33)` opened `minecraft:merchant` (`window_type == 19`).
+/// @derived net/minecraft/client/gui/screens/inventory/MerchantScreen.renderBg & assets/minecraft/textures/gui/container/villager.png
+pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState) {
+    if st.container.kind == CONTAINER_NONE || st.container.title != "__merchant__" { return }
+    let w = st.width.to_f32()
+    let h = st.height.to_f32()
+    if w < 1.0f32 || h < 1.0f32 { return }
+    let ui_scale: f32 = if st.height >= 960u32 { 3.0f32 } else { 2.0f32 }
+    let pw = OVERLAY_VILLAGER_W.to_f32() * ui_scale
+    let ph = OVERLAY_VILLAGER_H.to_f32() * ui_scale
+    let x0 = (w - pw) * 0.5f32
+    let y0 = (h - ph) * 0.5f32
+    let nx0 = (x0 / w) * 2.0f32 - 1.0f32
+    let nx1 = ((x0 + pw) / w) * 2.0f32 - 1.0f32
+    let ny0 = 1.0f32 - (y0 / h) * 2.0f32
+    let ny1 = 1.0f32 - ((y0 + ph) / h) * 2.0f32
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = OVERLAY_VILLAGER_X.to_f32() / aw
+    let v0 = OVERLAY_VILLAGER_Y.to_f32() / ah
+    let u1 = (OVERLAY_VILLAGER_X + OVERLAY_VILLAGER_W).to_f32() / aw
+    let v1 = (OVERLAY_VILLAGER_Y + OVERLAY_VILLAGER_H).to_f32() / ah
+    let b = hud.vertices.len().to_u32()
+    let one = 1.0f32
+    hud.vertices.push(HudVertex { x: nx0, y: ny0, u: u0, v: v0, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx1, y: ny0, u: u1, v: v0, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx1, y: ny1, u: u1, v: v1, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
+    hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
+    hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+}
+
 /// Builds and uploads the HUD mesh including live world-eye overlays (`powder_snow`, `carved_pumpkin`,
 /// `lava` fire, `DeathScreen` red gradient) without modifying `hud.blood`.
 /// @derived net/minecraft/client/gui/Gui.render
@@ -155,6 +196,7 @@ pub fn upload_hud_with_world_overlays(
     let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
     apply_live_overlay_to_hud_state(mut st, ov)
     let hud = build_hud_mesh(st, reg)
+    append_merchant_screen_panel(mut hud, st)
     if st.container.player_slots.len() > 5u64 && st.container.player_slots[5u64].item_id == 282 {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
     }
