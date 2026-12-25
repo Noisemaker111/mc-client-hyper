@@ -243,7 +243,7 @@ int32_t wgpu_host_build_pipelines(void) {
     g_host.sky_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[0], "vs_sky", "fs_sky", NULL, 0, WGPUCullMode_None, 0, WGPUCompareFunction_Always, NULL);
     g_host.pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_opaque", &vox_vbl, 1, WGPUCullMode_Back, 1, WGPUCompareFunction_Less, NULL);
     g_host.cutout_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_cutout", &vox_vbl, 1, WGPUCullMode_None, 1, WGPUCompareFunction_Less, NULL);
-    g_host.translucent_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_translucent", &vox_vbl, 1, WGPUCullMode_Back, 0, WGPUCompareFunction_Less, &blend);
+    g_host.translucent_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_translucent", &vox_vbl, 1, WGPUCullMode_Back, 1, WGPUCompareFunction_Less, &blend);
     if (!g_host.sky_pipeline || !g_host.pipeline || !g_host.cutout_pipeline || !g_host.translucent_pipeline) return -16;
     WGPUVertexAttribute iattrs[2] = { { NULL, WGPUVertexFormat_Float32x4, 0, 2 }, { NULL, WGPUVertexFormat_Float32x4, 16, 3 } };
     WGPUVertexAttribute w_vattrs[2] = { { NULL, WGPUVertexFormat_Float32x3, 0, 0 }, { NULL, WGPUVertexFormat_Float32x2, 12, 1 } };

@@ -1,0 +1,151 @@
+/// Protocol 767 (Minecraft 1.21.1) live mob effect tracking (`UpdateMobEffect 0x76` /
+/// `RemoveMobEffect 0x43`), `FogRenderer.setupColor`/`setupFog` fluid & status-effect fog
+/// overrides (lava, blindness, darkness, Wither boss screen darkening), and Nether biome fog colors.
+namespace voxel_client
+
+// Exact Vanilla 1.21.1 `minecraft:mob_effect` protocol registry IDs (`MOB_EFFECT_NIGHT_VISION = 15`,
+// `S2C_UPDATE_MOB_EFFECT = 0x76`, `S2C_REMOVE_MOB_EFFECT = 0x43` live in `combat.blood`).
+pub const MOB_EFFECT_FIRE_RESISTANCE: i32 = 11
+pub const MOB_EFFECT_BLINDNESS: i32 = 14
+pub const MOB_EFFECT_DARKNESS: i32 = 32
+
+/// Active status-effect bitmask tracked on the local player entity (`0..63`).
+/// @derived net/minecraft/world/entity/LivingEntity
+@derive(Copy, Eq)
+pub struct MobEffectsState {
+    pub mask: u64
+}
+
+/// Empty status-effect set.
+/// @derived net/minecraft/world/entity/LivingEntity
+pub fn MobEffectsState.empty() -> MobEffectsState {
+    MobEffectsState { mask: 0u64 }
+}
+
+/// Returns `true` when `effect_id` is currently active on the local player.
+/// @derived net/minecraft/world/entity/LivingEntity.hasEffect
+pub fn MobEffectsState.has(st: MobEffectsState, effect_id: i32) -> bool {
+    if effect_id < 0 || effect_id >= 64 { return false }
+    (st.mask & (1u64 << effect_id.to_u64())) != 0u64
+}
+
+/// Decodes Protocol 767 `ClientboundUpdateMobEffectPacket (0x76)` and updates `st` if it targets `self_eid`.
+/// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket
+pub fn apply_update_mob_effect_1211(raw: [u8], self_eid: i32, mut st: MobEffectsState) {
+    let .Ok((eid, p1)) = try mc_read_varint(raw, 0u64) else { return }
+    if self_eid != 0 && eid != self_eid { return }
+    let .Ok((eff_id, _p2)) = try mc_read_varint(raw, p1) else { return }
+    if eff_id >= 0 && eff_id < 64 {
+        st.mask = st.mask | (1u64 << eff_id.to_u64())
+    }
+}
+
+/// Decodes Protocol 767 `ClientboundRemoveMobEffectPacket (0x43)` and clears `eff_id` if it targets `self_eid`.
+/// @derived net/minecraft/network/protocol/game/ClientboundRemoveMobEffectPacket
+pub fn apply_remove_mob_effect_1211(raw: [u8], self_eid: i32, mut st: MobEffectsState) {
+    let .Ok((eid, p1)) = try mc_read_varint(raw, 0u64) else { return }
+    if self_eid != 0 && eid != self_eid { return }
+    let .Ok((eff_id, _p2)) = try mc_read_varint(raw, p1) else { return }
+    if eff_id >= 0 && eff_id < 64 {
+        st.mask = st.mask & ((1u64 << eff_id.to_u64()) ^ 0xffffffffffffffffu64)
+    }
+}
+
+/// Returns exact Vanilla 1.21.1 `BiomeSpecialEffects.fogColor` RGB24 hex for all 5 Nether biomes.
+/// @derived net/minecraft/data/worldgen/biome/NetherBiomes
+pub fn vanilla_nether_biome_fog_hex(biome_kind: u8) -> u32 {
+    if biome_kind == BIOME_SOUL_SAND_VALLEY { return 0x1B4745u32 }
+    if biome_kind == BIOME_WARPED_FOREST { return 0x1A051Au32 }
+    if biome_kind == BIOME_BASALT_DELTAS { return 0x685F70u32 }
+    if biome_kind == BIOME_CRIMSON_FOREST { return 0x330303u32 }
+    0x330808u32
+}
+
+/// Assigns uniform sky and fog RGB onto `atmo`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+priv fn set_uniform_fog_rgb(atmo: DimensionAtmosphere, r: f32, g: f32, b: f32) -> DimensionAtmosphere {
+    let out = atmo
+    out.fog_r = r; out.fog_g = g; out.fog_b = b
+    out.sky_zenith_r = r; out.sky_zenith_g = g; out.sky_zenith_b = b
+    out
+}
+
+/// Applies `FogType.LAVA` (`[0.6, 0.1, 0.0]`) sky and fog color onto `atmo`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+priv fn apply_lava_fog_color(atmo: DimensionAtmosphere) -> DimensionAtmosphere {
+    set_uniform_fog_rgb(atmo, 0.6f32, 0.1f32, 0.0f32)
+}
+
+/// Clears sky and fog color to black for `BlindnessFogFunction` / `DarknessFogFunction`.
+/// @derived net/minecraft/client/renderer/FogRenderer$BlindnessFogFunction
+priv fn apply_zero_fog_color(atmo: DimensionAtmosphere) -> DimensionAtmosphere {
+    let z = 0.0f32
+    set_uniform_fog_rgb(atmo, z, z, z)
+}
+
+/// Scales Overworld sky and fog channels when a Wither `BossEvent` sets `darkenScreen`.
+/// @derived net/minecraft/client/gui/components/BossHealthOverlay.shouldDarkenScreen
+priv fn apply_boss_darken_atmo(atmo: DimensionAtmosphere) -> DimensionAtmosphere {
+    let kr = 0.732f32; let kg = 0.641f32; let kb = 0.642f32
+    let out = atmo
+    out.fog_r = out.fog_r * kr; out.fog_g = out.fog_g * kg; out.fog_b = out.fog_b * kb
+    out.sky_zenith_r = out.sky_zenith_r * kr; out.sky_zenith_g = out.sky_zenith_g * kg; out.sky_zenith_b = out.sky_zenith_b * kb
+    out
+}
+
+/// Computes `FogRenderer.setupFog` `(near, far)` distance override for `FogType.LAVA`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupFog
+priv fn lava_fog_distances(has_fire_res: bool) -> (f32, f32) {
+    if has_fire_res { return (0.0f32, 5.0f32) }
+    (0.25f32, 1.0f32)
+}
+
+/// Computes `FogRenderer.setupFog` `(near, far)` distance override for `Blindness` or `Darkness`.
+/// @derived net/minecraft/client/renderer/FogRenderer$BlindnessFogFunction
+priv fn status_fog_distances(effects: MobEffectsState, def_start: f32, def_end: f32) -> (f32, f32) {
+    if effects.has(MOB_EFFECT_BLINDNESS) {
+        let fe = (5u32).to_f32()
+        return (fe * 0.25f32, fe)
+    }
+    if effects.has(MOB_EFFECT_DARKNESS) {
+        let fe = (15u32).to_f32()
+        return (fe * 0.75f32, fe)
+    }
+    (def_start, def_end)
+}
+
+/// Applies Mojang 1.21.1 `FogRenderer.setupColor` & `setupFog` overrides for `FogType.LAVA`,
+/// `BlindnessFogFunction`, `DarknessFogFunction`, and Wither `BossEvent.shouldDarkenScreen()`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor & net/minecraft/client/renderer/FogRenderer.setupFog
+pub fn apply_fluid_and_effect_fog(
+    atmo: DimensionAtmosphere,
+    fog_start: f32,
+    fog_end: f32,
+    dim: u8,
+    eye_blk: u16,
+    effects: MobEffectsState,
+    boss_darken: bool,
+) -> (DimensionAtmosphere, f32, f32) {
+    let base = if boss_darken && dim == DIM_OVERWORLD { apply_boss_darken_atmo(atmo) } else { atmo }
+    if eye_blk >= 96u16 && eye_blk <= 111u16 {
+        let (fs, fe) = lava_fog_distances(effects.has(MOB_EFFECT_FIRE_RESISTANCE))
+        return (apply_lava_fog_color(base), fs, fe)
+    }
+    let (fs, fe) = status_fog_distances(effects, fog_start, fog_end)
+    if effects.has(MOB_EFFECT_BLINDNESS) || effects.has(MOB_EFFECT_DARKNESS) {
+        return (apply_zero_fog_color(base), fs, fe)
+    }
+    (base, fs, fe)
+}
+
+/// Stamps `nightVisionScale` (`1.0` when `MOB_EFFECT_NIGHT_VISION` is active) into `weather_params.w`
+/// (bytes `348..352` of the 352-byte GPU uniform buffer).
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
+pub fn stamp_uniforms_night_vision(mut uniforms: Vec<u8>, effects: MobEffectsState) {
+    if uniforms.len() < 352u64 || !effects.has(MOB_EFFECT_NIGHT_VISION) { return }
+    let bits = (1.0f32).to_bits()
+    uniforms[348u64] = (bits & 0xffu32).to_u8()
+    uniforms[349u64] = ((bits >> 8u32) & 0xffu32).to_u8()
+    uniforms[350u64] = ((bits >> 16u32) & 0xffu32).to_u8()
+    uniforms[351u64] = ((bits >> 24u32) & 0xffu32).to_u8()
+}
