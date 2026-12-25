@@ -1461,7 +1461,8 @@ priv fn run_interactive_window_client(
         let (w_bytes, w_cols, _w_snow) = build_weather_instances(world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false)
         let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
         let (p_bytes, p_cnt0, _pf, _ps, _pp) = build_world_particles(world, cam.position.x, cam.position.y, cam.position.z, anim_time_sec)
-        let p_cnt = append_break_burst_particles(mut p_bytes, p_cnt0, break_bursts.view_of())
+        let p_cnt1 = append_break_burst_particles(mut p_bytes, p_cnt0, break_bursts.view_of())
+        let p_cnt = append_sprint_and_splash_particles(mut p_bytes, p_cnt1, phys.feet_pos.x, phys.feet_pos.y, phys.feet_pos.z, is_water_state(world.get_block(floor_f32_to_i32(phys.feet_pos.x), floor_f32_to_i32(phys.feet_pos.y), floor_f32_to_i32(phys.feet_pos.z))), phys.sprinting && phys.on_ground, anim_time_sec)
         let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, p_bytes.view_of(), p_cnt)
 
         let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
@@ -1498,15 +1499,11 @@ priv fn run_interactive_window_client(
         }, assets.registry)
 
         let (fog_s0, fog_e0) = compute_dimension_fog_range(world.dimension, world.loaded_chunks.len(), atmo)
-        let (fog_s, fog_e, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, atmo, assets.registry.biomes.colors_for(eye_bi))
+        let (fog_s, fog_e, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, apply_thunder_darkening(atmo, conn.thunder_level), assets.registry.biomes.colors_for(eye_bi))
         let atmo_eff = apply_night_vision_atmo(conn.combat.has_night_vision, atmo_eff0)
         let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, atmo_eff, sky, held_light, conn.rain_level, anim_time_sec, conn.thunder_level)
         let prc = WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
-        if prc != 0 {
-            write_line("error: present_window failed ($prc)")
-            conn.close()
-            return 22u8
-        }
+        if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
         frames_in_window += 1u64
         if now - last_hud_ns >= 500_000_000u64 {
             let elapsed_sec = ns_to_ms(now - last_hud_ns) / 1000.0

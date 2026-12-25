@@ -339,6 +339,8 @@ pub struct PlayerPhysics {
     pub time_sec: f32
     pub speed_mult: f32 = 1.0f32
     pub jump_boost: f32 = 0.0f32
+    pub fall_distance: f32 = 0.0f32
+    pub air_supply: i32 = 300
 }
 
 /// Initializes player physics state at `feet_pos`.
@@ -804,9 +806,19 @@ pub fn PlayerPhysics.step(
     }
 
     let pre_vy = p.vel.y
+    let prev_y = p.feet_pos.y
     let dy = p.vel.y * dt
     let (ny, hit_y, landed) = resolve_axis_y(world, reg, p.feet_pos.x, p.feet_pos.y, p.feet_pos.z, dy)
     p.feet_pos.y = ny
+    if p.flying || in_water || on_ladder || in_cobweb || landed {
+        p.fall_distance = 0.0f32
+    } else if ny < prev_y {
+        p.fall_distance += prev_y - ny
+    }
+    let eye_sub = is_water_state(world.get_block(floor_f32_to_i32(p.feet_pos.x), floor_f32_to_i32(ny + PLAYER_EYE_HEIGHT), floor_f32_to_i32(p.feet_pos.z)))
+    let air_ticks = (dt * 20.0f32 + 0.5f32).to_i32()
+    if eye_sub && !p.flying { p.air_supply = if p.air_supply > air_ticks { p.air_supply - air_ticks } else { 0 } }
+    else if p.air_supply < 300 { p.air_supply = if p.air_supply + air_ticks * 4 > 300 { 300 } else { p.air_supply + air_ticks * 4 } }
     if hit_y {
         let land_st = world.get_block(floor_f32_to_i32(p.feet_pos.x), floor_f32_to_i32(ny - 0.1f32), floor_f32_to_i32(p.feet_pos.z))
         if landed && !p.sneaking && pre_vy < -3.0f32 && land_st == STATE_SLIME_BLOCK {
@@ -902,4 +914,18 @@ test "vanilla 1.21.1 water swimming buoyancy, sinking cap, and shore exit" {
         })
     }
     assert p.vel.y >= -PLAYER_WATER_MAX_SINK - 0.01f32
+
+    // Wave 20: underwater breath air supply, thunder sky darkening, and sprint/splash particles
+    let _ = w.set_block(0, 65, 0, STATE_WATER)
+    let p_uw = PlayerPhysics.new(math.Vec3.new(0.5f32, 63.2f32, 0.5f32), false)
+    p_uw.step(w, reg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32), math.Vec3.new(1.0f32, 0.0f32, 0.0f32), PlayerControlInput {
+        forward: false, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+    })
+    assert p_uw.air_supply < 300
+    let a0 = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
+    let a1 = apply_thunder_darkening(a0, 1.0f32)
+    assert a1.sky_zenith_b < a0.sky_zenith_b * 0.7f32
+    let sp_buf: Vec<u8> = []
+    let sp_cnt = append_sprint_and_splash_particles(mut sp_buf, 0u32, 0.5f32, 64.0f32, 0.5f32, false, true, 1.2f32)
+    assert sp_cnt == 4u32 && sp_buf.len() == 4u64 * PARTICLE_INSTANCE_BYTES
 }

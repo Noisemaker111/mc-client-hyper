@@ -7,7 +7,6 @@
 #include <string.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
-
 #ifdef _WIN32
 #include <windows.h>
 typedef HMODULE DynLib;
@@ -71,16 +70,13 @@ static uint32_t align256(uint32_t v) { return (v + 255u) & ~255u; }
 
 static int load_wgpu_api(void) {
     if (g_api.lib) return 0;
-    const char *env_path = getenv("WGPU_NATIVE_LIB"), *home_path = NULL;
-    char home_buf[512];
+    const char *env_path = getenv("WGPU_NATIVE_LIB"), *home_path = NULL; char home_buf[512];
 #ifdef _WIN32
     const char *home = getenv("USERPROFILE"), *suffix = "\\.cache\\wgpu-native-win\\lib\\wgpu_native.dll";
 #else
     const char *home = getenv("HOME"), *suffix = "/.cache/wgpu-native/lib/libwgpu_native.so";
 #endif
-    if (home && home[0] && strlen(home) + strlen(suffix) + 1 < sizeof(home_buf)) {
-        memcpy(home_buf, home, strlen(home)); memcpy(home_buf + strlen(home), suffix, strlen(suffix) + 1); home_path = home_buf;
-    }
+    if (home && home[0] && strlen(home) + strlen(suffix) + 1 < sizeof(home_buf)) { memcpy(home_buf, home, strlen(home)); memcpy(home_buf + strlen(home), suffix, strlen(suffix) + 1); home_path = home_buf; }
     const char *cands[] = { env_path,
 #ifdef _WIN32
         "wgpu_native.dll", home_path };
@@ -94,14 +90,12 @@ static int load_wgpu_api(void) {
 #undef LOAD_PROC
     return (g_api.wgpuDevicePoll = (ProcDevicePoll)dyn_sym(g_api.lib, "wgpuDevicePoll")) ? 0 : -12;
 }
-
 typedef struct { WGPUAdapter adapter; int done; } AdapterReq;
 static void on_adapter(WGPURequestAdapterStatus st, WGPUAdapter ad, WGPUStringView m, void *u1, void *u2) { (void)m; (void)u2; AdapterReq *r = (AdapterReq *)u1; if (st == WGPURequestAdapterStatus_Success) r->adapter = ad; r->done = 1; }
 typedef struct { WGPUDevice device; int done; } DeviceReq;
 static void on_device(WGPURequestDeviceStatus st, WGPUDevice dev, WGPUStringView m, void *u1, void *u2) { (void)m; (void)u2; DeviceReq *r = (DeviceReq *)u1; if (st == WGPURequestDeviceStatus_Success) r->device = dev; r->done = 1; }
 typedef struct { int status, done; } MapReq;
 static void on_map(WGPUMapAsyncStatus st, WGPUStringView m, void *u1, void *u2) { (void)m; (void)u2; MapReq *r = (MapReq *)u1; r->status = (st == WGPUMapAsyncStatus_Success) ? 0 : -1; r->done = 1; }
-
 static WGPUBuffer create_buf(uint64_t size, WGPUBufferUsage usage, const void *data, size_t dlen) {
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = size; bd.usage = usage | WGPUBufferUsage_CopyDst;
     WGPUBuffer buf = g_api.wgpuDeviceCreateBuffer(g_host.device, &bd);
