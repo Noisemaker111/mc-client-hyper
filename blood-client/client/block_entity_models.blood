@@ -1,0 +1,275 @@
+/// Baking of Vanilla 1.21.1 `HugeMushroomBlock` 64-state multipart cubes (`red_mushroom_block`,
+/// `brown_mushroom_block`, `mushroom_stem`) and Mojang block-entity-rendered blocks (`chest`,
+/// `trapped_chest`, all 16 dyed `*_bed`, all 16 dyed `*_banner` and `*_wall_banner`) straight from
+/// `client.jar` textures.
+namespace voxel_client
+
+/// Extracts the Mojang `DyeColor` prefix of a dyed block name (e.g. `"red"` from `"red_bed"`).
+/// @derived net/minecraft/world/item/DyeColor
+priv fn dye_prefix_of(bname: str) -> str {
+    if bname.starts_with("light_blue_") { return "light_blue" }
+    if bname.starts_with("light_gray_") { return "light_gray" }
+    if bname.starts_with("orange_") { return "orange" }
+    if bname.starts_with("magenta_") { return "magenta" }
+    if bname.starts_with("yellow_") { return "yellow" }
+    if bname.starts_with("lime_") { return "lime" }
+    if bname.starts_with("pink_") { return "pink" }
+    if bname.starts_with("gray_") { return "gray" }
+    if bname.starts_with("cyan_") { return "cyan" }
+    if bname.starts_with("purple_") { return "purple" }
+    if bname.starts_with("blue_") { return "blue" }
+    if bname.starts_with("brown_") { return "brown" }
+    if bname.starts_with("green_") { return "green" }
+    if bname.starts_with("red_") { return "red" }
+    if bname.starts_with("black_") { return "black" }
+    "white"
+}
+
+/// Bakes all 64 `HugeMushroomBlock` states (`down x east x north x south x up x west`, `true=0, false=1`)
+/// matching `assets/minecraft/blockstates/{brown_mushroom_block,red_mushroom_block,mushroom_stem}.json`.
+/// @derived net/minecraft/world/level/block/HugeMushroomBlock & assets/minecraft/blockstates/red_mushroom_block.json
+priv fn bake_huge_mushroom_block(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut state_to_model: Vec<u16>,
+    bname: str,
+    sid: u16,
+) -> (u16, u64) {
+    let (tile_out, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/${bname}", TINT_NONE)
+    let (tile_in, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/mushroom_block_inside", TINT_NONE)
+    let def_mid: u16 = 0u16
+    for off in 0u16..64u16 {
+        let down_out = ((off >> 5u16) & 1u16) == 0u16
+        let east_out = ((off >> 4u16) & 1u16) == 0u16
+        let north_out = ((off >> 3u16) & 1u16) == 0u16
+        let south_out = ((off >> 2u16) & 1u16) == 0u16
+        let up_out = ((off >> 1u16) & 1u16) == 0u16
+        let west_out = (off & 1u16) == 0u16
+        let mid = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: PASS_OPAQUE,
+            shape_kind: SHAPE_FULL_CUBE,
+            is_solid_collider: true,
+            is_opaque_occluder: true,
+            light_emission: 0u8,
+            light_opacity: 15u8,
+            tint_mode: TINT_NONE,
+            multipart_kind: MP_NONE,
+            multipart_idx: 0u16,
+            base_state_id: 0u16,
+            tile_up: if up_out { tile_out } else { tile_in },
+            tile_down: if down_out { tile_out } else { tile_in },
+            tile_east: if east_out { tile_out } else { tile_in },
+            tile_west: if west_out { tile_out } else { tile_in },
+            tile_south: if south_out { tile_out } else { tile_in },
+            tile_north: if north_out { tile_out } else { tile_in },
+            overlay_side_tile: 0u32,
+            elem_start: 0u32,
+            elem_count: 0u32,
+        })
+        let s = (sid + off).to_u64()
+        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+        if off == 0u16 { def_mid = mid }
+    }
+    (def_mid, 64u64)
+}
+
+/// Helper building an un-culled full-tile `BakedFace` for block-entity geometry.
+/// @derived net/minecraft/client/renderer/blockentity/BlockEntityRenderer
+priv fn be_face(tile_id: u32) -> BakedFace {
+    BakedFace {
+        present: true,
+        tile_id,
+        u0: 0.0f32,
+        v0: 0.0f32,
+        u1: 1.0f32,
+        v1: 1.0f32,
+        cull_dir: -1i8,
+        tint_mode: TINT_NONE,
+    }
+}
+
+/// Helper building an axis-aligned `BakedElement` from pixel coordinates `(0..16)` and blockstate Y rotation.
+/// @derived net/minecraft/client/renderer/block/model/BlockElement
+priv fn be_elem_px(
+    x0_px: u32, y0_px: u32, z0_px: u32,
+    x1_px: u32, y1_px: u32, z1_px: u32,
+    ry: i32,
+    f_up: BakedFace, f_down: BakedFace,
+    f_east: BakedFace, f_west: BakedFace,
+    f_south: BakedFace, f_north: BakedFace,
+) -> BakedElement {
+    let inv: f32 = 1.0f32 / (16u32).to_f32()
+    BakedElement {
+        x0: x0_px.to_f32() * inv, y0: y0_px.to_f32() * inv, z0: z0_px.to_f32() * inv,
+        x1: x1_px.to_f32() * inv, y1: y1_px.to_f32() * inv, z1: z1_px.to_f32() * inv,
+        shade: true,
+        has_rot: false,
+        rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+        rot_axis: 0u8, rot_angle: 0.0f32,
+        bs_rot_x: 0, bs_rot_y: ry,
+        f_up, f_down, f_east, f_west, f_south, f_north,
+    }
+}
+
+/// Bakes all 24 states of `chest` / `trapped_chest` from Mojang `entity/chest/normal.png`.
+/// @derived net/minecraft/client/renderer/blockentity/ChestRenderer & assets/minecraft/textures/entity/chest/normal.png
+priv fn bake_chest_block_states(
+    mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
+    mut state_to_model: Vec<u16>,
+    sid: u16,
+) -> (u16, u64) {
+    let base = sid - 1u16
+    let chest_rots: [i32; 4] = [0, 180, 270, 90]
+    let def_mid: u16 = 0u16
+    let f_top = be_face(TILE_CHEST_TOP)
+    let f_bot = be_face(TILE_CHEST_BOTTOM)
+    let f_frt = be_face(TILE_CHEST_FRONT)
+    let f_sid = be_face(TILE_CHEST_SIDE)
+    let f_lat = be_face(TILE_CHEST_LATCH)
+    for fi in 0u64..4u64 {
+        let ry = chest_rots[fi]
+        let es = elements.len().to_u32()
+        elements.push(be_elem_px(1u32, 0u32, 1u32, 15u32, 14u32, 15u32, ry, f_top, f_bot, f_sid, f_sid, f_sid, f_frt))
+        elements.push(be_elem_px(7u32, 7u32, 0u32, 9u32, 11u32, 1u32, ry, f_lat, f_lat, f_lat, f_lat, f_lat, f_lat))
+        let mid = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+            is_solid_collider: true, is_opaque_occluder: false,
+            light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            tile_up: TILE_CHEST_TOP, tile_down: TILE_CHEST_BOTTOM,
+            tile_east: TILE_CHEST_SIDE, tile_west: TILE_CHEST_SIDE,
+            tile_south: TILE_CHEST_SIDE, tile_north: TILE_CHEST_FRONT,
+            overlay_side_tile: 0u32, elem_start: es, elem_count: 2u32,
+        })
+        for off in 0u64..6u64 {
+            let s = (base + (fi * 6u64 + off).to_u16()).to_u64()
+            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+        }
+        if fi == 0u64 { def_mid = mid }
+    }
+    (def_mid, 24u64)
+}
+
+/// Bakes all 16 states of any dyed `*_bed` (`BedRenderer`: 9/16 mattress + wooden base).
+/// @derived net/minecraft/client/renderer/blockentity/BedRenderer & net/minecraft/world/level/block/BedBlock
+priv fn bake_dyed_bed_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
+    mut state_to_model: Vec<u16>,
+    bname: str,
+    sid: u16,
+) -> (u16, u64) {
+    let color = dye_prefix_of(bname)
+    let (wool_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/${color}_wool", TINT_NONE)
+    let (wood_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/oak_planks", TINT_NONE)
+    let f_wool = be_face(wool_tile)
+    let f_wood = be_face(wood_tile)
+    let es = elements.len().to_u32()
+    elements.push(be_elem_px(0u32, 3u32, 0u32, 16u32, 9u32, 16u32, 0, f_wool, f_wood, f_wool, f_wool, f_wool, f_wool))
+    elements.push(be_elem_px(0u32, 0u32, 0u32, 3u32, 3u32, 3u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
+    elements.push(be_elem_px(13u32, 0u32, 0u32, 16u32, 3u32, 3u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
+    elements.push(be_elem_px(0u32, 0u32, 13u32, 3u32, 3u32, 16u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
+    elements.push(be_elem_px(13u32, 0u32, 13u32, 16u32, 3u32, 16u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
+    let mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+        is_solid_collider: true, is_opaque_occluder: false,
+        light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+        tile_up: wool_tile, tile_down: wood_tile,
+        tile_east: wool_tile, tile_west: wool_tile,
+        tile_south: wool_tile, tile_north: wool_tile,
+        overlay_side_tile: 0u32, elem_start: es, elem_count: 5u32,
+    })
+    let base = sid - 3u16
+    for off in 0u16..16u16 {
+        let s = (base + off).to_u64()
+        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+    }
+    (mid, 16u64)
+}
+
+/// Bakes all states of any dyed `*_banner` (16 states) or `*_wall_banner` (4 states) matching `BannerRenderer`.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer & net/minecraft/world/level/block/BannerBlock
+priv fn bake_dyed_banner_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
+    mut state_to_model: Vec<u16>,
+    bname: str,
+    sid: u16,
+) -> (u16, u64) {
+    let is_wall = bname.ends_with("_wall_banner")
+    let color = dye_prefix_of(bname)
+    let (wool_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/${color}_wool", TINT_NONE)
+    let (wood_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/oak_planks", TINT_NONE)
+    let f_wool = be_face(wool_tile)
+    let f_wood = be_face(wood_tile)
+    let es = elements.len().to_u32()
+    elements.push(be_elem_px(1u32, 4u32, 7u32, 15u32, 31u32, 9u32, 0, f_wool, f_wool, f_wool, f_wool, f_wool, f_wool))
+    elements.push(be_elem_px(7u32, 0u32, 7u32, 9u32, 32u32, 9u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
+    elements.push(be_elem_px(1u32, 30u32, 7u32, 15u32, 32u32, 9u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
+    let mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+        is_solid_collider: false, is_opaque_occluder: false,
+        light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+        tile_up: wood_tile, tile_down: wood_tile,
+        tile_east: wool_tile, tile_west: wool_tile,
+        tile_south: wool_tile, tile_north: wool_tile,
+        overlay_side_tile: 0u32, elem_start: es, elem_count: 3u32,
+    })
+    let count: u16 = if is_wall { 4u16 } else { 16u16 }
+    for off in 0u16..count {
+        let s = (sid + off).to_u64()
+        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+    }
+    (mid, count.to_u64())
+}
+
+/// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`).
+/// Returns `.Some((default_model_id, baked_state_count))` if handled.
+/// @derived net/minecraft/world/level/block/HugeMushroomBlock & net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher
+pub fn try_bake_special_block_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
+    mut state_to_model: Vec<u16>,
+    bname: str,
+    sid: u16,
+) -> Option<(u16, u64)> {
+    if bname == "brown_mushroom_block" || bname == "red_mushroom_block" || bname == "mushroom_stem" {
+        return .Some(bake_huge_mushroom_block(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, bname, sid))
+    }
+    if (bname == "chest" || bname == "trapped_chest") && packer.has_real_chest && sid >= 1u16 {
+        return .Some(bake_chest_block_states(mut models, mut elements, mut state_to_model, sid))
+    }
+    if bname.ends_with("_bed") && sid >= 3u16 {
+        return .Some(bake_dyed_bed_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
+    }
+    if bname.ends_with("_banner") {
+        return .Some(bake_dyed_banner_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
+    }
+    .None
+}
