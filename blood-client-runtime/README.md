@@ -87,13 +87,13 @@ Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.l
 
 ## In a world (2026-12-24)
 
-Windows, RTX 3070, 854x480, 1.21.1, `build.sh` binary with VM `f985074ef`, real asset index, `--quickPlayMultiplayer`. Server: `mchyper-blood` with a copy of a pre-generated flat world and one staged scene. Real Java 21 ran the same scripted input against the same server.
+Windows, RTX 3070, 854x480, 1.21.1, `build.sh` binary with VM `3eedde25f`, real asset index, `--quickPlayMultiplayer`. Server: `mchyper-blood` with a copy of a pre-generated flat world and one staged scene. Real Java 21 ran the same scripted input against the same server. The comparison below was run on VM `f985074ef` with the scene staged 30 s after joining.
 
-- The first frame differs from Java's by more than 32/255 in 0.07% of pixels below the clouds (which drift).
-- Walking, placing and breaking a block work. Feet position, facing, targeted block and loaded chunk section counts read the same on F3.
-- **1-2 fps against Java's 60.** A tap that Java sees as one placement can last several ticks here and place two blocks.
-- **Block light reads 0 where Java reads 7-9** (next to a torch). Not diagnosed.
-- Connect to world takes about 20 s, spent applying registries and tags. The stock 1.21.1 server allows 15 s and disconnects.
+- At every step (start, place, break, walk into the wall) the screenshots match Java's apart from chat lines and the drifting clouds; the first frame has no pixel below the clouds that differs by more than 8/255. F3 reads the same position, target and block light (7, then 9).
+- **1-2 fps against Java's 60.** Holding a mouse button 50 ms is one placement in Java but can last several ticks here.
+- At 1-2 fps the client is still applying the light sent with the chunks tens of seconds after joining. A torch placed 2 s after joining reads block light 0 until a later update; placed after 30 s it matches Java. The game's light engine run on this VM alone gives Java's values.
+- **The stock 1.21.1 server disconnects the client.** It allows 15 s after configuration ends; `Blocks.rebuildCache` alone takes about 18 s here. In a standalone VM (`--release --opt 1`) the call takes 36 s against Java's 0.42 s, the same on a second and third pass.
+- Working set in-world is about 3.0 GB against Java's 1.1 GB (F3's "Mem" is process memory here and heap only in Java). Most of ours is many small allocations: 48 Windows heap segments of 16 MB, about 450 MB in 1 MB blocks and two 256 MB tables.
 - The dark sky and clouds look the same in real Java on this server, so they come from the server.
 
 ## Not done
