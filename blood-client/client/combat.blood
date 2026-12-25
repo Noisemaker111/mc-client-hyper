@@ -5,18 +5,27 @@ namespace voxel_client
 pub const S2C_ANIMATE: i32 = 0x03
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
+pub const C2S_PLAYER_INPUT: i32 = 0x26
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
 pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const S2C_HURT_ANIMATION: i32 = 0x24
+pub const S2C_INITIALIZE_BORDER: i32 = 0x25
 pub const S2C_LEVEL_EVENT: i32 = 0x28
 pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
 pub const S2C_REMOVE_MOB_EFFECT: i32 = 0x43
+pub const S2C_SET_ACTION_BAR_TEXT: i32 = 0x4c
+pub const S2C_SET_BORDER_CENTER: i32 = 0x4d
+pub const S2C_SET_BORDER_LERP_SIZE: i32 = 0x4e
+pub const S2C_SET_BORDER_SIZE: i32 = 0x4f
 pub const S2C_SET_CHUNK_CACHE_CENTER: i32 = 0x54
 pub const S2C_SET_CHUNK_CACHE_RADIUS: i32 = 0x55
 pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
 pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
 pub const S2C_SET_EQUIPMENT: i32 = 0x5b
 pub const S2C_SET_PASSENGERS: i32 = 0x61
+pub const S2C_SET_SUBTITLE_TEXT: i32 = 0x63
+pub const S2C_SET_TITLE_TEXT: i32 = 0x65
+pub const S2C_SET_TITLES_ANIMATION: i32 = 0x66
 pub const S2C_SOUND_ENTITY: i32 = 0x67
 pub const S2C_SOUND: i32 = 0x68
 pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
@@ -58,6 +67,14 @@ pub struct CombatSyncState {
     pub level_ups: u64
     pub mob_effect_updates: u64
     pub passenger_updates: u64
+    pub title_events: u64
+    pub border_updates: u64
+    pub title_fade_in: i32
+    pub title_stay: i32
+    pub title_fade_out: i32
+    pub border_cx: f64
+    pub border_cz: f64
+    pub border_half_size: f64
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -92,12 +109,49 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         level_ups: 0u64,
         mob_effect_updates: 0u64,
         passenger_updates: 0u64,
+        title_events: 0u64,
+        border_updates: 0u64,
+        title_fade_in: 10, title_stay: 70, title_fade_out: 20,
+        border_cx: 0.0, border_cz: 0.0, border_half_size: 29_999_984.0,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
         player_dead: false,
         equipment_updates: 0u64,
     }
+}
+
+/// Clamps horizontal player position `(x, z)` inside the active server WorldBorder.
+/// @derived net/minecraft/world/level/border/WorldBorder.clampToBounds
+pub fn CombatSyncState.clamp_to_world_border(combat: CombatSyncState, pos: math.Vec3) -> math.Vec3 {
+    let half = (combat.border_half_size - 0.5).to_f32()
+    if half <= 1.0f32 { return pos }
+    let cx = combat.border_cx.to_f32(); let cz = combat.border_cz.to_f32()
+    let nx = if pos.x < cx - half { cx - half } else if pos.x > cx + half { cx + half } else { pos.x }
+    let nz = if pos.z < cz - half { cz - half } else if pos.z > cz + half { cz + half } else { pos.z }
+    math.Vec3.new(nx, pos.y, nz)
+}
+
+/// Builds Play C2S `PlayerInput` (`0x26`, protocol 767) payload for vehicle steering and Sneak dismount.
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerInputPacket
+pub fn build_player_input_payload(sideways: f32, forward: f32, jump: bool, unmount: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(10u64)
+    mc_write_f32_be(mut b, sideways)
+    mc_write_f32_be(mut b, forward)
+    let flags: u8 = (if jump { 1u8 } else { 0u8 }) | (if unmount { 2u8 } else { 0u8 })
+    b.push_byte(flags)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PlayerInput (0x26)` for mount/boat/minecart steering and Sneak dismount.
+/// @derived net/minecraft/client/player/LocalPlayer.sendPosition
+pub fn McClientConn.send_player_input(mut conn: McClientConn, sideways: f32, forward: f32, jump: bool, unmount: bool) -> bool
+    needs { std.sys.Net }
+{
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_player_input_payload(sideways, forward, jump, unmount)
+    queue_packet(mut conn.tx, C2S_PLAYER_INPUT, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
 /// Computes Vanilla 1.21.1 survival block-mining speed multiplier from Haste (`2`) and Mining Fatigue (`3`).
@@ -593,6 +647,64 @@ pub fn apply_combat_play_packet(
         }
         return true
     }
+    if pid == S2C_SET_ACTION_BAR_TEXT || pid == S2C_SET_TITLE_TEXT || pid == S2C_SET_SUBTITLE_TEXT {
+        combat.title_events += 1u64
+        if (try extract_network_nbt_text(raw, 0u64)) is .Ok((txt, _np)) && !txt.is_empty() {
+            let tag = if pid == S2C_SET_ACTION_BAR_TEXT { "[Action] " } else if pid == S2C_SET_TITLE_TEXT { "[Title] " } else { "[Subtitle] " }
+            chat_messages.push("${tag}${txt}")
+            if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
+        }
+        return true
+    }
+    if pid == S2C_SET_TITLES_ANIMATION {
+        if (try mc_read_i32_be(raw, 0u64)) is .Ok((fi, p1)) {
+            if (try mc_read_i32_be(raw, p1)) is .Ok((st, p2)) {
+                if (try mc_read_i32_be(raw, p2)) is .Ok((fo, _p3)) {
+                    combat.title_events += 1u64
+                    combat.title_fade_in = fi; combat.title_stay = st; combat.title_fade_out = fo
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_INITIALIZE_BORDER {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((bz, p2)) {
+                if (try mc_read_f64_be(raw, p2)) is .Ok((_old_d, p3)) {
+                    if (try mc_read_f64_be(raw, p3)) is .Ok((new_d, _p4)) {
+                        combat.border_updates += 1u64
+                        combat.border_cx = bx; combat.border_cz = bz
+                        if new_d > 2.0 { combat.border_half_size = new_d * 0.5 }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_CENTER {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((bz, _p2)) {
+                combat.border_updates += 1u64; combat.border_cx = bx; combat.border_cz = bz
+            }
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_SIZE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((diam, _p1)) {
+            combat.border_updates += 1u64
+            if diam > 2.0 { combat.border_half_size = diam * 0.5 }
+        }
+        return true
+    }
+    if pid == S2C_SET_BORDER_LERP_SIZE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((_old_d, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((new_d, _p2)) {
+                combat.border_updates += 1u64
+                if new_d > 2.0 { combat.border_half_size = new_d * 0.5 }
+            }
+        }
+        return true
+    }
     if pid == S2C_SET_PASSENGERS {
         if (try mc_read_varint(raw, 0u64)) is .Ok((veh_eid, p1)) {
             if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
@@ -905,4 +1017,21 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     let dism_b = std.bytes.Bytes.with_capacity(8u64)
     mc_write_varint(mut dism_b, 77); mc_write_varint(mut dism_b, 0)
     assert apply_combat_play_packet(S2C_SET_PASSENGERS, dism_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.riding_vehicle_eid == 0
+
+    // Wave 13: PlayerInput (0x26), ActionBar/Title/TitlesAnimation, and WorldBorder clamping
+    let pi_p = build_player_input_payload(1.0f32, -1.0f32, true, true)
+    assert pi_p.len() == 9u64 && pi_p[8u64] == 3u8
+    let ab_b = std.bytes.Bytes.with_capacity(16u64)
+    ab_b.push_byte(8u8); ab_b.push_u16_be(2u16); ab_b.push_bytes(std.bytes.of_str("Go").view_of())
+    assert apply_combat_play_packet(S2C_SET_ACTION_BAR_TEXT, ab_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.title_events == 1u64 && chat_log.len() == 3u64
+    let ta_b = std.bytes.Bytes.with_capacity(12u64)
+    ta_b.push_u32_be(5u32); ta_b.push_u32_be(40u32); ta_b.push_u32_be(10u32)
+    assert apply_combat_play_packet(S2C_SET_TITLES_ANIMATION, ta_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    assert cs.title_fade_in == 5 && cs.title_stay == 40 && cs.title_fade_out == 10
+    let bd_b = std.bytes.Bytes.with_capacity(16u64)
+    mc_write_f64_be(mut bd_b, 100.0)
+    assert apply_combat_play_packet(S2C_SET_BORDER_SIZE, bd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
+    let clamped = cs.clamp_to_world_border(math.Vec3.new(200.0f32, 64.0f32, -200.0f32))
+    assert clamped.x < 50.0f32 && clamped.z > -50.0f32
 }

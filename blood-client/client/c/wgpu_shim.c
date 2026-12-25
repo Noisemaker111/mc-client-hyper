@@ -47,47 +47,26 @@ typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex con
     X(RenderPassEncoderSetIndexBuffer, wgpuRenderPassEncoderSetIndexBuffer) X(RenderPassEncoderDraw, wgpuRenderPassEncoderDraw) X(RenderPassEncoderDrawIndexed, wgpuRenderPassEncoderDrawIndexed) X(RenderPassEncoderEnd, wgpuRenderPassEncoderEnd) \
     X(RenderPassEncoderRelease, wgpuRenderPassEncoderRelease) X(SurfaceConfigure, wgpuSurfaceConfigure) X(SurfaceGetCurrentTexture, wgpuSurfaceGetCurrentTexture) X(SurfacePresent, wgpuSurfacePresent) X(SurfaceRelease, wgpuSurfaceRelease)
 
-typedef struct {
-    DynLib lib;
+typedef struct { DynLib lib;
 #define DECL_PROC(T, fn) WGPUProc##T fn;
     WGPU_PROCS(DECL_PROC)
 #undef DECL_PROC
-    ProcDevicePoll wgpuDevicePoll;
-} WgpuApi;
-
+    ProcDevicePoll wgpuDevicePoll; } WgpuApi;
 typedef struct { WGPUBuffer buf; uint64_t used, cap; } ArenaPage;
+typedef struct { WGPUBuffer vbo, ibo; uint64_t vbo_offset, vbo_size, vbo_cap, ibo_offset, ibo_size, ibo_cap; uint32_t index_count; WGPUIndexFormat index_fmt; uint8_t active, vbo_pooled, ibo_pooled; } MeshSlot;
 typedef struct {
-    WGPUBuffer vbo, ibo;
-    uint64_t vbo_offset, vbo_size, vbo_cap, ibo_offset, ibo_size, ibo_cap;
-    uint32_t index_count;
-    WGPUIndexFormat index_fmt;
-    uint8_t active, vbo_pooled, ibo_pooled;
-} MeshSlot;
-
-typedef struct {
-    WGPUInstance instance; WGPUAdapter adapter; WGPUDevice device; WGPUQueue queue;
-    WGPUShaderModule shaders[NUM_SHADERS];
+    WGPUInstance instance; WGPUAdapter adapter; WGPUDevice device; WGPUQueue queue; WGPUShaderModule shaders[NUM_SHADERS];
     WGPUBindGroupLayout bgl, main_bgl; WGPUPipelineLayout pipe_layout, main_pipe_layout;
-    WGPURenderPipeline shadow_opaque_pipeline, shadow_cutout_pipeline, sky_pipeline;
-    WGPURenderPipeline pipeline, cutout_pipeline, translucent_pipeline;
-    WGPURenderPipeline weather_pipeline, particle_pipeline, hud_pipeline;
+    WGPURenderPipeline shadow_opaque_pipeline, shadow_cutout_pipeline, sky_pipeline, pipeline, cutout_pipeline, translucent_pipeline, weather_pipeline, particle_pipeline, hud_pipeline;
     WGPUBuffer uniform_buf, readback_buf, unit_vbo[2], unit_ibo[2], inst_buf[2], hud_vbo, hud_ibo;
     uint32_t inst_count[2], hud_index_count, vbo_page_count, ibo_page_count, max_slot_used, width, height;
     uint64_t inst_cap[2], hud_vbo_cap, hud_ibo_cap, readback_size;
-    WGPUTexture atlas_tex, color_tex, depth_tex, shadow_tex;
-    WGPUTextureView atlas_view, color_view, depth_view, shadow_view;
-    WGPUSampler sampler, shadow_sampler;
-    WGPUBindGroup bind_group, main_bind_group;
-    WGPUSurface surface;
-    ArenaPage vbo_pages[MAX_ARENA_PAGES], ibo_pages[MAX_ARENA_PAGES];
-    MeshSlot meshes[MAX_MESH_SLOTS];
-    uint32_t pass_lists[NUM_DRAW_PASSES][MAX_MESH_SLOTS], pass_counts[NUM_DRAW_PASSES];
-    uint8_t pass_active[NUM_DRAW_PASSES];
-    char adapter_name[256];
+    WGPUTexture atlas_tex, color_tex, depth_tex, shadow_tex; WGPUTextureView atlas_view, color_view, depth_view, shadow_view;
+    WGPUSampler sampler, shadow_sampler; WGPUBindGroup bind_group, main_bind_group; WGPUSurface surface;
+    ArenaPage vbo_pages[MAX_ARENA_PAGES], ibo_pages[MAX_ARENA_PAGES]; MeshSlot meshes[MAX_MESH_SLOTS];
+    uint32_t pass_lists[NUM_DRAW_PASSES][MAX_MESH_SLOTS], pass_counts[NUM_DRAW_PASSES]; uint8_t pass_active[NUM_DRAW_PASSES]; char adapter_name[256];
 } HostState;
-
-static WgpuApi g_api;
-static HostState g_host;
+static WgpuApi g_api; static HostState g_host;
 static WGPUStringView sv(const char *s) { return (WGPUStringView){ s, s ? strlen(s) : 0 }; }
 static uint32_t align256(uint32_t v) { return (v + 255u) & ~255u; }
 
@@ -405,12 +384,9 @@ static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uin
 
 static void draw_instanced_unit(WGPURenderPassEncoder pass, WGPURenderPipeline pipe, WGPUBuffer uvbo, WGPUBuffer uibo, WGPUBuffer ibuf, uint32_t icnt, uint32_t ninst) {
     if (!pipe || !ninst || !ibuf || !uvbo || !uibo) return;
-    g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL);
-    g_api.wgpuRenderPassEncoderSetPipeline(pass, pipe);
-    g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, uvbo, 0, WGPU_WHOLE_SIZE);
-    g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, ibuf, 0, (uint64_t)ninst * 32u);
-    g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, uibo, WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE);
-    g_api.wgpuRenderPassEncoderDrawIndexed(pass, icnt, ninst, 0, 0, 0);
+    g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, pipe);
+    g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, uvbo, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, ibuf, 0, (uint64_t)ninst * 32u);
+    g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, uibo, WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderDrawIndexed(pass, icnt, ninst, 0, 0, 0);
 }
 
 static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, uint32_t pass_flags, int do_readback, uint32_t bpr) {
