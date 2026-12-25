@@ -67,43 +67,29 @@ function findClientJar(): string {
   throw new Error(`Real Minecraft 1.21.1 client.jar not found (checked: ${candidates.join(", ")})`);
 }
 
-function ensureClientBinary(): string {
-  const srcHash = hashClientSources().slice(0, 16);
-  const cacheDir = path.join(os.homedir(), ".cache", "truth-pack");
-  fs.mkdirSync(cacheDir, { recursive: true });
+function buildClientBinary(pkgDir: string): { exe: string; cleanup: () => void } {
+  // Always compile into a fresh temp path — never trust an unchecked binary cache that builders could swap.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-bin-"));
   const ext = process.platform === "win32" ? ".exe" : "";
-  const cached = path.join(cacheDir, `mc-client-${srcHash}${ext}`);
-  if (fs.existsSync(cached) && fs.statSync(cached).size > 100_000) return cached;
-
-  const tmpOut = process.platform === "win32" ? `C:/b/tp-mc-${process.pid}.exe` : `${cached}.tmp.${process.pid}${ext}`;
-  if (process.platform === "win32") fs.mkdirSync("C:\\b", { recursive: true });
+  const tmpOut = path.join(tmpDir, `mc-client${ext}`).replace(/\\/g, "/");
   const cmd = process.platform === "win32"
     ? ["compute", "--here", "--", "blood", "build", "voxel_client.main", "-o", tmpOut]
     : ["blood", "build", "voxel_client.main", "-o", tmpOut];
   const r = spawnSync(cmd[0], cmd.slice(1), {
-    cwd: CLIENT_PKG_DIR,
+    cwd: pkgDir,
     encoding: "utf8",
     timeout: 180_000,
     maxBuffer: 32 * 1024 * 1024,
     windowsHide: true,
   });
   if (r.status !== 0 || !fs.existsSync(tmpOut)) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
     throw new Error(`voxel_client build failed (exit ${r.status}):\n${(r.stderr || r.stdout).slice(-1200)}`);
   }
-  try { fs.renameSync(tmpOut, cached); } catch { fs.copyFileSync(tmpOut, cached); try { fs.unlinkSync(tmpOut); } catch {} }
-  return cached;
+  return { exe: tmpOut, cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }) };
 }
 
-function main() {
-  const jsonMode = process.argv.includes("--json");
-  const verbose = process.argv.includes("--verbose");
-  const t0 = Date.now();
-
-  const stock = JSON.parse(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_client.json"), "utf8"));
-  const wireB64Path = path.join(REC_DIR, "stock_1_21_1_play.wire.b64");
-  const jarPath = findClientJar();
-  const exe = ensureClientBinary();
-
+function scoreBinary(exe: string, stock: any, wireB64Path: string, jarPath: string): { matched: number; total: number; families: Record<string, { matched: number; total: number }>; features: FeatureResult[] } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-"));
   const outJson = path.join(tmpDir, "probe.json");
   const wirePath = path.join(tmpDir, "stock_1_21_1_play.wire");
@@ -306,19 +292,74 @@ function main() {
     families[f.family].total++;
     if (f.pass) families[f.family].matched++;
   }
+  return { matched, total, families, features };
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  const flag = (n: string) => (args.includes(n) ? args[args.indexOf(n) + 1] : undefined);
+  const jsonMode = args.includes("--json");
+  const verbose = args.includes("--verbose");
+  const baseRef = flag("--base");
+  const explicitExe = flag("--probe-exe");
+  const t0 = Date.now();
+
+  const stock = JSON.parse(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_client.json"), "utf8"));
+  const wireB64Path = path.join(REC_DIR, "stock_1_21_1_play.wire.b64");
+  const jarPath = findClientJar();
+
+  let curRes: ReturnType<typeof scoreBinary>;
+  if (explicitExe) {
+    curRes = scoreBinary(explicitExe, stock, wireB64Path, jarPath);
+  } else {
+    const built = buildClientBinary(CLIENT_PKG_DIR);
+    try { curRes = scoreBinary(built.exe, stock, wireB64Path, jarPath); } finally { built.cleanup(); }
+  }
   const elapsedMs = Date.now() - t0;
 
   if (jsonMode) {
-    console.log(JSON.stringify({ client: "Hyper MC client", matched, total, elapsed_ms: elapsedMs, families, features }));
+    console.log(JSON.stringify({ client: "Hyper MC client", matched: curRes.matched, total: curRes.total, elapsed_ms: elapsedMs, families: curRes.families, features: curRes.features }));
     return;
   }
 
-  console.log(`Hyper MC client: ${matched} of ${total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s)`);
-  for (const [fam, st] of Object.entries(families)) {
+  let lost: FeatureResult[] = [];
+  let baseSummary = "";
+  if (baseRef && !explicitExe) {
+    const hasBase = spawnSync("git", ["cat-file", "-e", `${baseRef}:blood-client/client/truth_probe.blood`], { cwd: ROOT, windowsHide: true }).status === 0;
+    if (hasBase) {
+      const baseWt = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-base-"));
+      const add = spawnSync("git", ["worktree", "add", "--detach", "-q", baseWt, baseRef], { cwd: ROOT, encoding: "utf8", windowsHide: true });
+      if (add.status === 0) {
+        try {
+          const baseBuilt = buildClientBinary(path.join(baseWt, "blood-client"));
+          try {
+            const baseRes = scoreBinary(baseBuilt.exe, stock, wireB64Path, jarPath);
+            const curMap = new Map(curRes.features.map((f) => [f.id, f]));
+            for (const bf of baseRes.features) {
+              if (bf.pass && !curMap.get(bf.id)?.pass) lost.push(curMap.get(bf.id) ?? bf);
+            }
+            baseSummary = ` (trunk: ${baseRes.matched}/${baseRes.total})`;
+          } finally {
+            baseBuilt.cleanup();
+          }
+        } finally {
+          spawnSync("git", ["worktree", "remove", "--force", baseWt], { cwd: ROOT, windowsHide: true });
+        }
+      }
+    }
+  }
+
+  const said = `Hyper MC client: ${curRes.matched} of ${curRes.total} recorded features match (${(elapsedMs / 1000).toFixed(2)}s)${baseSummary}`;
+  console.log(lost.length ? `${said} (REFUSED: ${lost.length} feature(s) regressed)` : said);
+  for (const [fam, st] of Object.entries(curRes.families)) {
     console.log(`  ${fam.padEnd(14)} ${st.matched}/${st.total}`);
   }
+  if (lost.length) {
+    for (const f of lost.slice(0, 15)) console.log(`  [LOST] ${f.id} — ${f.detail}`);
+    process.exit(1);
+  }
   if (verbose) {
-    for (const f of features) {
+    for (const f of curRes.features) {
       if (!f.pass) console.log(`  [FAIL] ${f.id} — ${f.detail}`);
     }
   }

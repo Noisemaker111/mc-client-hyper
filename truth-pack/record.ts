@@ -531,7 +531,7 @@ public class StockClientRecorder {
             }
         }
 
-        // Physics (10 ticks)
+        // Physics (10 ticks) — exact Mojang 1.21.1 LivingEntity.travel move-then-gravity & getFluidFallingAdjustedMovement (gravity/16.0)
         float grassFriction = Blocks.GRASS_BLOCK.getFriction(), f3 = grassFriction * 0.91f;
         float walkSpeed = 0.1f * (0.21600002f / (grassFriction * grassFriction * grassFriction));
         float sprintSpeed = 0.13f * (0.21600002f / (grassFriction * grassFriction * grassFriction));
@@ -541,11 +541,11 @@ public class StockClientRecorder {
             sprintVz -= sprintSpeed * 0.98; sprintZ += sprintVz; sprintVz *= f3;
         }
         double fallY = 70.0, fallVy = 0.0;
-        for (int t = 0; t < 10; t++) { fallVy = (fallVy - 0.08) * 0.98; fallY += fallVy; }
+        for (int t = 0; t < 10; t++) { fallY += fallVy; fallVy = (fallVy - 0.08) * 0.98; }
         double swimY = 62.0, swimVy = 0.0, swimZ = 0.5, swimVz = 0.0;
         for (int t = 0; t < 10; t++) {
             swimVy += 0.04; swimVz -= 0.02 * 0.98; swimY += swimVy; swimZ += swimVz;
-            swimVy = (swimVy * 0.8) - (0.08 / 4.0); swimVz *= 0.8;
+            swimVy = (swimVy * 0.8) - (0.08 / 16.0); swimVz *= 0.8;
         }
 
         // 6-direction BlockGetter.clip DDA
