@@ -56,7 +56,26 @@ Frames are saved every 20 s, so the menu time is a range. Before the frame-limit
 
 `BLOOD_RT_FRAME_DIR=<dir>` saves the back buffer to `frame-<seconds>.bmp` at buffer swap, the first and then every 20 s (Windows only). `BLOOD_JVM_DUMP_EVERY=<seconds>` prints every Java thread's stack.
 
-Use `build.sh` for anything timed; it takes about 90 s.
+Use `build.sh` for anything timed; it takes about 90 s. Its profiling step needs compiler-rt for Blood's LLVM (`libclang-rt-20-dev`); without it, `blood build client_runtime.main --release --opt 3 --lto thin` is the fallback.
+
+### Whole boot on Linux (2026-12-25)
+
+VM at `5d5c6e311`, thin LTO without a boot profile, Xvfb with software rendering, a shared 8-core host, both versions booting side by side while the load average rose from 6 to about 25. These are upper bounds, not clean benchmarks.
+
+| Milestone, seconds after launch | 1.21.1 | 26.3 |
+|---|---:|---:|
+| LWJGL starts, resource reload begins | 132 | 156 |
+| First menu drawn | about 700 | 376 |
+
+A second 1.21.1 boot, with the real asset index and load 15-25, reached the title screen about 1,030 s after launch. The two-minute goal is not met. Model baking (1.21.1) and noise sampling (world creation) dominate; the compiler only takes methods that contain loops.
+
+### Real assets
+
+By default the client runs with `--assetsDir .`, so the title panorama is a grey placeholder and sounds are missing. Pass a launcher's asset folder after `--`, with the whole argument list, since it replaces the default one:
+
+```sh
+./build/blood-client-runtime probe --client-dir <dir> -- --version 1.21.1 --accessToken 0 --assetsDir <assets> --assetIndex 17 --gameDir . --username BloodProbe --uuid 00000000-0000-0000-0000-000000000000 --userType legacy --versionType release
+```
 
 ## Windows
 
@@ -66,11 +85,13 @@ Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.l
 
 ## Not done
 
-- 1.21.1 and 26.3 draw the first-run menu about 15-17 minutes after launch (Xvfb, software rendering). 1.21.1's frame matches real Java 21 pixel for pixel outside the Narrator button. Nothing past that menu has been tried, and modpacks have not been run.
+- Title screen: with real assets and the panorama held still, 1.21.1's matches real Java 21 in every pixel outside the random splash text and the version line. 26.3's matched real Java 25 by eye without assets; its pixels were not counted.
+- Both versions show "(Modded)" after the version: the VM's `Class.getSigners()` does not return the client jar's signers, so Minecraft takes the jar for altered.
+- Singleplayer: 26.3 reaches Create New World, starts the integrated server and draws "Loading terrain...". The server was still placing stronghold rings (biome noise sampling on one core) after about 30 minutes, so no world has been entered. 1.21.1 reaches "Preparing for world creation...". Multiplayer and modpacks have not been tried.
 - The Narrator reads "Not Available": it loads through JNA, which has no natives wired.
 - 26.3 logs "Failed to create backend OpenGL" and renders with Vulkan. Real Java 25 on the same virtual display does exactly the same, so it is the display, not the VM.
 - JNA has no natives wired.
 - Mojang's HTTPS services fail on 1.21.1 (JDK 21): the VM connects, then spends about 12 s on its first `secp256r1` key pair (later ones take 0.1 s), and the server has closed the connection before the ClientHello arrives. It is interpreter speed, not a TLS bug.
-- The menu timings and frames were measured on the VM before the current lock; the current one has passed the window check, not a full boot.
+- The boots above ran on VMs older than the current lock, which has passed the window check, not a full boot.
 - No frame has been presented to a real display; on Linux, windows are checked under Xvfb with software OpenGL.
 - Mods are on the class path but not woven (no loader boot).

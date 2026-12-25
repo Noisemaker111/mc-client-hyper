@@ -3,7 +3,7 @@
 Running real, unmodified Minecraft (`client.jar` and mod JARs) on a Java bytecode runtime written in [Blood](https://github.com/anomalyco/blood), with no JVM.
 
 > [!IMPORTANT]
-> **Early work. You cannot play Minecraft with this yet.** 1.21.1 and 26.3 start up to the game's first menu, very slowly; nothing past it has been tried.
+> **Early work. You cannot play Minecraft with this yet.** 1.21.1 and 26.3 reach the real title screen, very slowly; no world has been entered yet.
 
 ## The repositories
 
@@ -17,13 +17,15 @@ Full measurements and gaps are tracked in: **[blood-client-runtime/README.md](bl
 
 ## Where the client is now
 
-Measured 2026-12-24, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows 1.21.1 draws that menu on an RTX 3070 about 3 minutes after launch; the frame has not been compared pixel for pixel with real Java there ([details](blood-client-runtime/README.md#speed)).
+Measured 2026-12-25, real Mojang `client.jar` and libraries, Linux with a virtual display (Xvfb, software OpenGL). On Windows 1.21.1 draws the first menu on an RTX 3070 about 3 minutes after launch; that frame has not been compared pixel for pixel with real Java there ([details](blood-client-runtime/README.md#speed)).
 
 | Check | 1.21.1 | 26.3 |
 |---|---|---|
 | The game's own LWJGL opens a window, draws, reads the pixel back | **Works**, same line as real Java (GLFW) | **Works**, same line as real Java (SDL) |
-| Minecraft starts and draws its first menu ("Welcome to Minecraft!") | **Works**, about 15 minutes after launch. Pixel-identical to real Java 21 except the Narrator button | **Draws it**, about 17 minutes after launch; not yet compared with real Java |
-| Clicking, title screen, a world, sound | Not tried | Not tried |
+| First menu ("Welcome to Minecraft!") | **Works**, about 12 minutes on a loaded host | **Works**, about 6 minutes on a loaded host |
+| Title screen | **Works** with real assets: same pixels as real Java outside the random splash and a wrong "(Modded)" label | **Works**, looks the same as real Java apart from the same label |
+| Singleplayer | Click works, "Preparing for world creation..." | Creates a world and starts the server; world generation did not finish in 30 minutes |
+| Multiplayer, sound, gameplay | Not tried | Not tried |
 
 ## The goal
 
@@ -49,12 +51,12 @@ No Minecraft logic, UI, items or world generation is rewritten by hand. If the g
 
 - LWJGL's Java runs as bytecode and its natives go to the real libraries. `blood-client-runtime/probe/gl-window.sh` proves it against real Java.
 - Before the client moved onto the shared VM its own engine ran further into 1.21.1 startup (block registration). That engine is gone; `blood-jvm`, which the server shares, has to get there.
-- Boot is far too slow to use: about 3 minutes to the first menu on Windows and about a quarter of an hour on a shared Linux host, where real Java takes about a minute.
+- Far too slow to use: about 3 minutes to the first menu on Windows and 6-17 minutes on a shared Linux host, where real Java takes about a minute. Java threads all share one core.
 - Online services fail on 1.21.1 because of speed: the first encryption key takes about 12 seconds, and the server hangs up before the VM sends its greeting.
 - OSHI/JNA system probes fail and sound cannot open on the test host.
-- The menu results above were measured on an earlier VM than the one now locked; a full boot takes longer than the two-minute command limit and has not been re-run.
+- The results above were measured on VMs slightly older than the one now locked.
 
-**Not built or not tried yet:** input, the title screen, sound, gameplay, mods running in-game, and any speed comparison against Java.
+**Not built or not tried yet:** keyboard input, entering a world, multiplayer, sound, gameplay, mods running in-game, and any speed comparison against Java.
 
 Full detail is in [`blood-client-runtime/README.md`](blood-client-runtime/README.md).
 

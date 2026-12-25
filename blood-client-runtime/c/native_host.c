@@ -197,6 +197,9 @@ static Level *levels[LEVELS];
 static int depth;
 static int upcalls;
 static int32_t last_failed;
+/* Whether the last nh_call/nh_resume stopped in a callback. The level below may itself be suspended in one, so its
+ * `pending` flag does not say this: every call a callback makes would look like another callback. */
+static int32_t suspended;
 #ifdef _WIN32
 static DWORD main_thread;
 #define ON_MAIN_THREAD() (GetCurrentThreadId() == main_thread)
@@ -253,7 +256,8 @@ static uint64_t run(Level *level) {
     level->caller = GetCurrentFiber();
 #endif
     SWITCH(level->caller, level->own);
-    if (!level->done) return 0;
+    suspended = !level->done;
+    if (suspended) return 0;
     depth--;
     last_failed = level->failed;
     return level->result;
@@ -265,6 +269,7 @@ uint64_t nh_call(uint32_t id, uint64_t fn, const uint64_t *args, size_t n) {
     if (!upcalls) {
         uint64_t result = mmt_call(id, fn, args, n);
         last_failed = mmt_failed();
+        suspended = 0;
         return result;
     }
     if (n > 64) die("too many arguments", n);
@@ -285,7 +290,7 @@ uint64_t nh_resume(void) {
     return run(levels[depth - 1]);
 }
 
-int32_t nh_pending(void) { return depth && levels[depth - 1]->pending; }
+int32_t nh_pending(void) { return suspended; }
 uint64_t nh_pending_user(void) { return levels[depth - 1]->user; }
 uint64_t nh_pending_ret(void) { return levels[depth - 1]->ret; }
 uint64_t nh_pending_args(void) { return levels[depth - 1]->cargs; }

@@ -33,6 +33,12 @@ public class GlWindow {
             GLFW.glfwSwapBuffers(w);
             GLFW.glfwPollEvents();
         }
+        // A callback that itself calls natives, as a click handler does: it must run once and return into the call that raised it.
+        int[] calls = {0};
+        GLFW.glfwSetErrorCallback((code, text) -> calls[0] += GLFW.glfwGetVersionString().isEmpty() ? 100 : 1).free();
+        GLFW.glfwWindowHint(0x7fffffff, 1);
+        GLFW.glfwWindowHint(0x7fffffff, 1);
+        r.append(" cb=").append(calls[0]);
         for (int i = 0; i < 4; i++) r.append(' ').append(px.get(i) & 255);
         r.append(" err=").append(GL11.glGetError()).append(' ').append(GL11.glGetString(GL11.GL_RENDERER));
         GLFW.glfwDestroyWindow(w);
