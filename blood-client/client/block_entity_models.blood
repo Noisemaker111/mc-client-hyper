@@ -343,7 +343,67 @@ priv fn bake_skull_block_states(
     (mid, 16u64)
 }
 
-/// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`, `SignBlock`, `SkullBlock`).
+/// Helper building an un-culled full-tile `BakedFace` with explicit biome tint mode.
+/// @derived net/minecraft/client/renderer/block/model/BlockElementFace
+priv fn be_face_tinted(tile_id: u32, tint_mode: u8) -> BakedFace {
+    BakedFace {
+        present: true,
+        tile_id,
+        u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32,
+        cull_dir: -1i8,
+        tint_mode,
+    }
+}
+
+/// Bakes all 32 states of `vine` (`6837..6868`, `east x north x south x up x west`, `true=0, false=1`)
+/// with `PASS_CUTOUT` and `TINT_FOLIAGE_OAK` so vines never fall back to `melon_stem`.
+/// @derived net/minecraft/world/level/block/VineBlock & assets/minecraft/blockstates/vine.json
+priv fn bake_vine_block_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
+    mut state_to_model: Vec<u16>,
+    sid: u16,
+) -> (u16, u64) {
+    let (vtile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/vine", TINT_FOLIAGE_OAK)
+    let fv = be_face_tinted(vtile, TINT_FOLIAGE_OAK)
+    let base = sid - 31u16
+    let def_mid: u16 = 0u16
+    for off in 0u16..32u16 {
+        let east_on  = ((off >> 4u16) & 1u16) == 0u16
+        let north_on = ((off >> 3u16) & 1u16) == 0u16
+        let south_on = ((off >> 2u16) & 1u16) == 0u16
+        let up_on    = ((off >> 1u16) & 1u16) == 0u16
+        let west_on  = (off & 1u16) == 0u16
+        let es = elements.len().to_u32()
+        if east_on  { elements.push(be_elem_px(15u32, 0u32, 0u32, 16u32, 16u32, 16u32, 0, fv, fv, fv, fv, fv, fv)) }
+        if west_on  { elements.push(be_elem_px(0u32, 0u32, 0u32, 1u32, 16u32, 16u32, 0, fv, fv, fv, fv, fv, fv)) }
+        if north_on { elements.push(be_elem_px(0u32, 0u32, 0u32, 16u32, 16u32, 1u32, 0, fv, fv, fv, fv, fv, fv)) }
+        if south_on { elements.push(be_elem_px(0u32, 0u32, 15u32, 16u32, 16u32, 16u32, 0, fv, fv, fv, fv, fv, fv)) }
+        if up_on    { elements.push(be_elem_px(0u32, 15u32, 0u32, 16u32, 16u32, 16u32, 0, fv, fv, fv, fv, fv, fv)) }
+        let ec = elements.len().to_u32() - es
+        let mid = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: if ec > 0u32 { PASS_CUTOUT } else { 0u8 },
+            shape_kind: SHAPE_ELEMENTS,
+            is_solid_collider: false, is_opaque_occluder: false,
+            light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_FOLIAGE_OAK,
+            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            tile_up: vtile, tile_down: vtile, tile_east: vtile, tile_west: vtile, tile_south: vtile, tile_north: vtile,
+            overlay_side_tile: 0u32, elem_start: es, elem_count: ec,
+        })
+        let s = (base + off).to_u64()
+        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+        if off == 31u16 { def_mid = mid }
+    }
+    (def_mid, 32u64)
+}
+
+/// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`, `SignBlock`, `SkullBlock`, `VineBlock`).
 /// Returns `.Some((default_model_id, baked_state_count))` if handled.
 /// @derived net/minecraft/world/level/block/HugeMushroomBlock & net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher
 pub fn try_bake_special_block_states(
@@ -360,6 +420,9 @@ pub fn try_bake_special_block_states(
 ) -> Option<(u16, u64)> {
     if bname == "brown_mushroom_block" || bname == "red_mushroom_block" || bname == "mushroom_stem" {
         return .Some(bake_huge_mushroom_block(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, bname, sid))
+    }
+    if bname == "vine" && sid >= 31u16 {
+        return .Some(bake_vine_block_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, sid))
     }
     if (bname == "chest" || bname == "trapped_chest") && packer.has_real_chest && sid >= 1u16 {
         return .Some(bake_chest_block_states(mut models, mut elements, mut state_to_model, sid))
