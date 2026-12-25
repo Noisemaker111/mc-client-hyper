@@ -51,6 +51,7 @@ Those rows used an interpreter-only VM. The VM now compiles hot code and does no
 |---|---:|---:|
 | `e48d7ed19` plus the frame-limiter fix | 124 s | 247-267 s |
 | `fce541e5d` (compiled methods call each other) | 78 s | 161-181 s |
+| `81667a22a` | 67 s | 127-147 s |
 
 Frames are saved every 20 s, so the menu time is a range. Before the frame-limiter fix the loading screen never finished: `glfwWaitEventsTimeout` held the one OS thread every Java thread runs on. The 2-minute goal is not met.
 
@@ -85,6 +86,8 @@ Run test probes on a separate Windows desktop (`CreateDesktopW` + `STARTUPINFO.l
 
 ## Not done
 
+- On Windows (RTX 3070) clicking Continue reaches the title screen. Its F2 screenshot differs from real Java 21's (same driver, arguments and fresh game folder) only in the random splash text and `(Modded)`: no other pixel differs. These arguments give no asset index, so neither draws the panorama. Singleplayer and Multiplayer have not been tried on Windows. `python probe/drive.py <log> <seconds> "165=click:426,447;215=key:F2" <command...>` runs a client on a hidden desktop, from the current folder as game folder, and posts real mouse and key messages to its window.
+- The VM's local time zone is UTC: log times and date-based splash texts differ from Java's.
 - Title screen: with real assets and the panorama held still, 1.21.1's matches real Java 21 in every pixel outside the random splash text and the version line. 26.3's matched real Java 25 by eye without assets; its pixels were not counted.
 - Both versions show "(Modded)" after the version: the VM's `Class.getSigners()` does not return the client jar's signers, so Minecraft takes the jar for altered.
 - Singleplayer: 26.3 reaches Create New World, starts the integrated server and draws "Loading terrain...". The server was still placing stronghold rings (biome noise sampling on one core) after about 30 minutes, so no world has been entered. 1.21.1 also reaches Create New World and starts the integrated server; about 6 minutes later it was still searching biomes on one core, and the run was stopped there. Multiplayer and modpacks have not been tried.
