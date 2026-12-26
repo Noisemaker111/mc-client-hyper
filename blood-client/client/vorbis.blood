@@ -1,0 +1,1250 @@
+/// Pure-Blood Ogg Vorbis I audio decoder (Xiph.org Vorbis I specification).
+/// Decodes real Mojang `.ogg` sound assets (mono & stereo, Floor 1, Residue 0/1/2,
+/// channel coupling, radix-2 FFT IMDCT, Vorbis window overlap-add) directly to
+/// 16-bit signed little-endian PCM with zero C dependencies.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+namespace voxel_client
+
+/// Exact Vorbis I specification Floor 1 inverse dB lookup table (256 entries).
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn floor1_inv_db(idx: i32) -> f32 {
+    let c = if idx < 0 { 0 } else if idx > 255 { 255 } else { idx }
+    let t: [f32; 256] = [
+        1.0649863e-07f32, 1.1341951e-07f32, 1.2079015e-07f32, 1.2863978e-07f32,
+        1.3699951e-07f32, 1.4590251e-07f32, 1.5538408e-07f32, 1.6548181e-07f32,
+        1.7623575e-07f32, 1.8768855e-07f32, 1.9988561e-07f32, 2.1287530e-07f32,
+        2.2670913e-07f32, 2.4144197e-07f32, 2.5713223e-07f32, 2.7384213e-07f32,
+        2.9163793e-07f32, 3.1059021e-07f32, 3.3077411e-07f32, 3.5226968e-07f32,
+        3.7516214e-07f32, 3.9954229e-07f32, 4.2550680e-07f32, 4.5315863e-07f32,
+        4.8260743e-07f32, 5.1396998e-07f32, 5.4737065e-07f32, 5.8294187e-07f32,
+        6.2082472e-07f32, 6.6116941e-07f32, 7.0413592e-07f32, 7.4989464e-07f32,
+        7.9862701e-07f32, 8.5052630e-07f32, 9.0579828e-07f32, 9.6466216e-07f32,
+        1.0273513e-06f32, 1.0941144e-06f32, 1.1652161e-06f32, 1.2409384e-06f32,
+        1.3215816e-06f32, 1.4074654e-06f32, 1.4989305e-06f32, 1.5963394e-06f32,
+        1.7000785e-06f32, 1.8105592e-06f32, 1.9282195e-06f32, 2.0535261e-06f32,
+        2.1869758e-06f32, 2.3290978e-06f32, 2.4804557e-06f32, 2.6416497e-06f32,
+        2.8133190e-06f32, 2.9961443e-06f32, 3.1908506e-06f32, 3.3982101e-06f32,
+        3.6190449e-06f32, 3.8542308e-06f32, 4.1047004e-06f32, 4.3714470e-06f32,
+        4.6555282e-06f32, 4.9580707e-06f32, 5.2802740e-06f32, 5.6234160e-06f32,
+        5.9888572e-06f32, 6.3780469e-06f32, 6.7925283e-06f32, 7.2339451e-06f32,
+        7.7040476e-06f32, 8.2047000e-06f32, 8.7378876e-06f32, 9.3057248e-06f32,
+        9.9104632e-06f32, 1.0554501e-05f32, 1.1240392e-05f32, 1.1970856e-05f32,
+        1.2748789e-05f32, 1.3577278e-05f32, 1.4459606e-05f32, 1.5399272e-05f32,
+        1.6400004e-05f32, 1.7465768e-05f32, 1.8600792e-05f32, 1.9809576e-05f32,
+        2.1096914e-05f32, 2.2467911e-05f32, 2.3928002e-05f32, 2.5482978e-05f32,
+        2.7139006e-05f32, 2.8902651e-05f32, 3.0780908e-05f32, 3.2781225e-05f32,
+        3.4911534e-05f32, 3.7180282e-05f32, 3.9596466e-05f32, 4.2169667e-05f32,
+        4.4910090e-05f32, 4.7828601e-05f32, 5.0936773e-05f32, 5.4246931e-05f32,
+        5.7772202e-05f32, 6.1526565e-05f32, 6.5524908e-05f32, 6.9783085e-05f32,
+        7.4317983e-05f32, 7.9147585e-05f32, 8.4291040e-05f32, 8.9768747e-05f32,
+        9.5602426e-05f32, 0.00010181521f32, 0.00010843174f32, 0.00011547824f32,
+        0.00012298267f32, 0.00013097477f32, 0.00013948625f32, 0.00014855085f32,
+        0.00015820453f32, 0.00016848555f32, 0.00017943469f32, 0.00019109536f32,
+        0.00020351382f32, 0.00021673929f32, 0.00023082423f32, 0.00024582449f32,
+        0.00026179955f32, 0.00027881276f32, 0.00029693158f32, 0.00031622787f32,
+        0.00033677814f32, 0.00035866388f32, 0.00038197188f32, 0.00040679456f32,
+        0.00043323036f32, 0.00046138411f32, 0.00049136745f32, 0.00052329927f32,
+        0.00055730621f32, 0.00059352311f32, 0.00063209358f32, 0.00067317058f32,
+        0.00071691700f32, 0.00076350630f32, 0.00081312324f32, 0.00086596457f32,
+        0.00092223983f32, 0.00098217216f32, 0.0010459992f32,  0.0011139742f32,
+        0.0011863665f32,  0.0012634633f32,  0.0013455702f32,  0.0014330129f32,
+        0.0015261382f32,  0.0016253153f32,  0.0017309374f32,  0.0018434235f32,
+        0.0019632195f32,  0.0020908006f32,  0.0022266726f32,  0.0023713743f32,
+        0.0025254795f32,  0.0026895994f32,  0.0028643847f32,  0.0030505286f32,
+        0.0032487691f32,  0.0034598925f32,  0.0036847358f32,  0.0039241906f32,
+        0.0041792066f32,  0.0044507950f32,  0.0047400328f32,  0.0050480668f32,
+        0.0053761186f32,  0.0057254891f32,  0.0060975636f32,  0.0064938176f32,
+        0.0069158225f32,  0.0073652516f32,  0.0078438871f32,  0.0083536271f32,
+        0.0088964928f32,  0.0094746370f32,  0.010090352f32,   0.010746080f32,
+        0.011444421f32,   0.012188144f32,   0.012980198f32,   0.013823725f32,
+        0.014722068f32,   0.015678791f32,   0.016697687f32,   0.017782797f32,
+        0.018938423f32,   0.020169149f32,   0.021479854f32,   0.022875735f32,
+        0.024362330f32,   0.025945531f32,   0.027631618f32,   0.029427276f32,
+        0.031339626f32,   0.033376252f32,   0.035545228f32,   0.037855157f32,
+        0.040315199f32,   0.042935108f32,   0.045725273f32,   0.048696758f32,
+        0.051861348f32,   0.055231591f32,   0.058820850f32,   0.062643361f32,
+        0.066714279f32,   0.071049749f32,   0.075666962f32,   0.080584227f32,
+        0.085821044f32,   0.091398179f32,   0.097337747f32,   0.10366330f32,
+        0.11039993f32,    0.11757434f32,    0.12521498f32,    0.13335215f32,
+        0.14201813f32,    0.015124727f32 * 10.0f32, 0.16107617f32, 0.17154380f32,
+        0.18269168f32,    0.19456402f32,    0.20720788f32,    0.22067342f32,
+        0.23501402f32,    0.25028656f32,    0.26655159f32,    0.28387361f32,
+        0.30232132f32,    0.32196786f32,    0.34289114f32,    0.36517414f32,
+        0.38890521f32,    0.41417847f32,    0.44109412f32,    0.46975890f32,
+        0.50028648f32,    0.53279791f32,    0.56742212f32,    0.60429640f32,
+        0.64356699f32,    0.68538959f32,    0.72993007f32,    0.77736504f32,
+        0.82788260f32,    0.88168307f32,    0.93897980f32,    1.00000000f32,
+    ]
+    t[c.to_u64()]
+}
+
+/// LSB-first bit reader over a single Vorbis packet.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv struct VorbisBitReader {
+    data: Vec<u8>
+    byte_pos: u64
+    bit_pos: u32
+    eof: bool
+}
+
+/// Constructs a bit reader over `pkt`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn VorbisBitReader.new(move pkt: Vec<u8>) -> VorbisBitReader {
+    VorbisBitReader { data: pkt, byte_pos: 0u64, bit_pos: 0u32, eof: false }
+}
+
+/// Reads `n` bits (0..=32) LSB-first from the Vorbis packet.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn VorbisBitReader.read_bits(mut br: VorbisBitReader, n: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    let out: u32 = 0u32
+    let shift: u32 = 0u32
+    let rem = n
+    let dlen = br.data.len()
+    while rem > 0u32 {
+        if br.byte_pos >= dlen {
+            br.eof = true
+            return out
+        }
+        let avail = 8u32 - br.bit_pos
+        let take = if rem < avail { rem } else { avail }
+        let mask = (1u32 << take) - 1u32
+        let bits = ((br.data[br.byte_pos].to_u32()) >> br.bit_pos) & mask
+        out |= bits << shift
+        shift += take
+        rem -= take
+        br.bit_pos += take
+        if br.bit_pos >= 8u32 {
+            br.bit_pos = 0u32
+            br.byte_pos += 1u64
+        }
+    }
+    out
+}
+
+/// Reads a single bit (0 or 1).
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn VorbisBitReader.read_bit(mut br: VorbisBitReader) -> u32 {
+    if br.byte_pos >= br.data.len() {
+        br.eof = true
+        return 0u32
+    }
+    let bit = ((br.data[br.byte_pos].to_u32()) >> br.bit_pos) & 1u32
+    br.bit_pos += 1u32
+    if br.bit_pos >= 8u32 {
+        br.bit_pos = 0u32
+        br.byte_pos += 1u64
+    }
+    bit
+}
+
+/// Reads a 1-bit boolean flag.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn VorbisBitReader.read_flag(mut br: VorbisBitReader) -> bool {
+    br.read_bit() != 0u32
+}
+
+/// Integer bit-width `ilog(x)` per Vorbis I spec §9.2.1.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn vorbis_ilog(x: u32) -> u32 {
+    let v = x
+    let ret: u32 = 0u32
+    while v > 0u32 {
+        ret += 1u32
+        v >>= 1u32
+    }
+    ret
+}
+
+/// Unpacks a 32-bit Vorbis custom float (`float32_unpack`, Vorbis I spec §9.2.2).
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn vorbis_float32_unpack(val: u32) -> f32 {
+    let mant = (val & 0x1fffffu32).to_f64()
+    let sign = (val & 0x80000000u32) != 0u32
+    let exp = ((val & 0x7fe00000u32) >> 21u32).to_i32() - 788
+    let mag = mant * std.f64.pow(2.0, exp.to_f64())
+    (if sign { -mag } else { mag }).to_f32()
+}
+
+/// Computes `lookup1_values(entries, dim)` per Vorbis I spec §9.2.3.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn vorbis_lookup1_values(entries: u32, dim: u32) -> u32 {
+    if dim == 0u32 || entries == 0u32 { return 0u32 }
+    let r = std.f64.floor(std.f64.pow(entries.to_f64(), 1.0 / dim.to_f64())).to_u64()
+    let cur = r
+    loop {
+        let p: u64 = 1u64
+        let next = cur + 1u64
+        let ovf = false
+        for _ in 0u32..dim {
+            if p > entries.to_u64() / next { ovf = true; break }
+            p *= next
+        }
+        if !ovf && p <= entries.to_u64() { cur = next } else { break }
+    }
+    cur.to_u32()
+}
+
+/// Decoded Vorbis I Huffman + VQ codebook.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv struct VorbisCodebook {
+    dim: u32
+    entries: u32
+    lookup_type: u32
+    min_val: f32
+    delta_val: f32
+    sequence_p: bool
+    lookup_vals: u32
+    mults: Vec<u32>
+    // Flat binary Huffman tree (`sym[n] >= 0` means leaf symbol).
+    left: Vec<i32>
+    right: Vec<i32>
+    sym: Vec<i32>
+}
+
+/// Inserts a canonical Huffman codeword (`code` of `len` bits, MSB-first) into the binary tree.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn huff_insert(mut left: Vec<i32>, mut right: Vec<i32>, mut sym: Vec<i32>, code: u32, len: u32, symbol: i32) {
+    let node: i32 = 0
+    let b = len
+    while b > 0u32 {
+        b -= 1u32
+        let bit = (code >> b) & 1u32
+        let ni = node.to_u64()
+        let next = if bit == 0u32 { left[ni] } else { right[ni] }
+        if next < 0 {
+            let new_id = sym.len().to_i32()
+            left.push(-1); right.push(-1); sym.push(-1)
+            if bit == 0u32 { left[ni] = new_id } else { right[ni] = new_id }
+            node = new_id
+        } else {
+            node = next
+        }
+    }
+    sym[node.to_u64()] = symbol
+}
+
+/// Builds the Vorbis I canonical Huffman binary tree from codeword lengths.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn build_vorbis_huff_tree(lens: [u8]) -> Option<(Vec<i32>, Vec<i32>, Vec<i32>)> {
+    let left: Vec<i32> = [-1]
+    let right: Vec<i32> = [-1]
+    let sym: Vec<i32> = [-1]
+    let marker: [u32; 33] = [0u32; 33]
+    let used: u32 = 0u32
+    for i in 0u64..lens.len() {
+        let len = lens[i].to_u32()
+        if len == 0u32 { continue }
+        if len > 32u32 { return .None }
+        used += 1u32
+        let entry = marker[len.to_u64()]
+        if len < 32u32 && (entry >> len) != 0u32 { return .None }
+        huff_insert(mut left, mut right, mut sym, entry, len, i.to_i32())
+        // Update marker per Vorbis I / libvorbis _make_words
+        let j = len
+        while j > 0u32 {
+            let ju = j.to_u64()
+            if (marker[ju] & 1u32) != 0u32 {
+                if j == 1u32 { marker[1u64] += 1u32 } else { marker[ju] = marker[ju - 1u64] << 1u32 }
+                break
+            }
+            marker[ju] += 1u32
+            j -= 1u32
+        }
+        let cur_e = entry
+        let k = len + 1u32
+        while k <= 32u32 {
+            let ku = k.to_u64()
+            if (marker[ku] >> 1u32) == cur_e {
+                cur_e = marker[ku]
+                marker[ku] = marker[ku - 1u64] << 1u32
+                k += 1u32
+            } else {
+                break
+            }
+        }
+    }
+    if used == 0u32 {
+        // Empty codebook (valid in Vorbis when unused)
+        return .Some((left, right, sym))
+    }
+    .Some((left, right, sym))
+}
+
+/// Decodes one scalar Huffman symbol from `br` using codebook `cb`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn vorbis_huff_decode(mut br: VorbisBitReader, cb: VorbisCodebook) -> i32 {
+    if cb.sym.len() == 0u64 { return -1 }
+    let node: i32 = 0
+    while node >= 0 {
+        let ni = node.to_u64()
+        let s = cb.sym[ni]
+        if s >= 0 { return s }
+        if br.eof { return -1 }
+        let bit = br.read_bit()
+        node = if bit == 0u32 { cb.left[ni] } else { cb.right[ni] }
+    }
+    -1
+}
+
+/// Decodes one VQ vector of length `cb.dim` and adds it to `dst[off .. off + dim * step]` with stride `step`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn vorbis_vq_decode_add(mut br: VorbisBitReader, cb: VorbisCodebook, mut dst: Vec<f32>, off: u64, step: u64) -> bool {
+    let entry = vorbis_huff_decode(mut br, cb)
+    if entry < 0 { return false }
+    let e = entry.to_u32()
+    let last: f32 = 0.0f32
+    if cb.lookup_type == 1u32 {
+        let div: u32 = 1u32
+        let lv = if cb.lookup_vals > 0u32 { cb.lookup_vals } else { 1u32 }
+        for j in 0u32..cb.dim {
+            let idx = ((e / div) % lv).to_u64()
+            let mv = if idx < cb.mults.len() { cb.mults[idx].to_f32() } else { 0.0f32 }
+            let val = mv * cb.delta_val + cb.min_val + last
+            let pos = off + j.to_u64() * step
+            if pos < dst.len() { dst[pos] += val }
+            if cb.sequence_p { last = val }
+            div *= lv
+        }
+    } else if cb.lookup_type == 2u32 {
+        let base = e.to_u64() * cb.dim.to_u64()
+        for j in 0u32..cb.dim {
+            let idx = base + j.to_u64()
+            let mv = if idx < cb.mults.len() { cb.mults[idx].to_f32() } else { 0.0f32 }
+            let val = mv * cb.delta_val + cb.min_val + last
+            let pos = off + j.to_u64() * step
+            if pos < dst.len() { dst[pos] += val }
+            if cb.sequence_p { last = val }
+        }
+    }
+    true
+}
+
+/// Parses one Vorbis I codebook from the setup header.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn parse_vorbis_codebook(mut br: VorbisBitReader) -> Option<VorbisCodebook> {
+    if br.read_bits(24u32) != 0x564342u32 { return .None }
+    let dim = br.read_bits(16u32)
+    let entries = br.read_bits(24u32)
+    if entries > 1_048_576u32 { return .None }
+    let lens: Vec<u8> = Vec.filled<u8>(entries.to_u64(), 0u8)
+    let ordered = br.read_flag()
+    if !ordered {
+        let sparse = br.read_flag()
+        for i in 0u64..entries.to_u64() {
+            if sparse {
+                if br.read_flag() { lens[i] = (br.read_bits(5u32) + 1u32).to_u8() }
+            } else {
+                lens[i] = (br.read_bits(5u32) + 1u32).to_u8()
+            }
+        }
+    } else {
+        let cur_len = br.read_bits(5u32) + 1u32
+        let cur_entry: u32 = 0u32
+        while cur_entry < entries {
+            let num = br.read_bits(vorbis_ilog(entries - cur_entry))
+            if cur_entry + num > entries { return .None }
+            for k in 0u32..num {
+                lens[(cur_entry + k).to_u64()] = cur_len.to_u8()
+            }
+            cur_entry += num
+            cur_len += 1u32
+        }
+    }
+    let .Some((left, right, sym)) = build_vorbis_huff_tree(lens.view_of()) else { return .None }
+    let lookup_type = br.read_bits(4u32)
+    let min_val: f32 = 0.0f32
+    let delta_val: f32 = 0.0f32
+    let sequence_p = false
+    let lookup_vals: u32 = 0u32
+    let mults: Vec<u32> = []
+    if lookup_type == 1u32 || lookup_type == 2u32 {
+        min_val = vorbis_float32_unpack(br.read_bits(32u32))
+        delta_val = vorbis_float32_unpack(br.read_bits(32u32))
+        let val_bits = br.read_bits(4u32) + 1u32
+        sequence_p = br.read_flag()
+        lookup_vals = if lookup_type == 1u32 { vorbis_lookup1_values(entries, dim) } else { entries * dim }
+        mults = Vec.with_capacity(lookup_vals.to_u64())
+        for _ in 0u32..lookup_vals {
+            mults.push(br.read_bits(val_bits))
+        }
+    } else if lookup_type != 0u32 {
+        return .None
+    }
+    .Some(VorbisCodebook { dim, entries, lookup_type, min_val, delta_val, sequence_p, lookup_vals, mults, left, right, sym })
+}
+
+/// Vorbis I Floor Type 1 configuration.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv struct VorbisFloor1 {
+    partitions: u32
+    part_classes: Vec<u32>
+    class_dims: Vec<u32>
+    class_subclasses: Vec<u32>
+    class_masterbooks: Vec<u32>
+    subclass_books: Vec<Vec<i32>>
+    multiplier: u32
+    x_list: Vec<i32>
+    x_order: Vec<u32>
+    lo_neigh: Vec<u32>
+    hi_neigh: Vec<u32>
+}
+
+/// Parses one Vorbis I Floor Type 1 header.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn parse_vorbis_floor1(mut br: VorbisBitReader) -> Option<VorbisFloor1> {
+    let partitions = br.read_bits(5u32)
+    let part_classes: Vec<u32> = Vec.with_capacity(partitions.to_u64())
+    let max_class: i32 = -1
+    for _ in 0u32..partitions {
+        let c = br.read_bits(4u32)
+        part_classes.push(c)
+        if c.to_i32() > max_class { max_class = c.to_i32() }
+    }
+    let n_classes = (max_class + 1).to_u64()
+    let class_dims: Vec<u32> = Vec.with_capacity(n_classes)
+    let class_subclasses: Vec<u32> = Vec.with_capacity(n_classes)
+    let class_masterbooks: Vec<u32> = Vec.with_capacity(n_classes)
+    let subclass_books: Vec<Vec<i32>> = Vec.with_capacity(n_classes)
+    for _ in 0u64..n_classes {
+        let cdim = br.read_bits(3u32) + 1u32
+        let csub = br.read_bits(2u32)
+        let mb = if csub != 0u32 { br.read_bits(8u32) } else { 0u32 }
+        let n_sub = 1u32 << csub
+        let sbooks: Vec<i32> = Vec.with_capacity(n_sub.to_u64())
+        for _ in 0u32..n_sub {
+            sbooks.push(br.read_bits(8u32).to_i32() - 1)
+        }
+        class_dims.push(cdim)
+        class_subclasses.push(csub)
+        class_masterbooks.push(mb)
+        subclass_books.push(sbooks)
+    }
+    let multiplier = br.read_bits(2u32) + 1u32
+    let rangebits = br.read_bits(4u32)
+    let x_list: Vec<i32> = [0, (1u32 << rangebits).to_i32()]
+    for p in 0u64..partitions.to_u64() {
+        let cdim = class_dims[part_classes[p].to_u64()]
+        for _ in 0u32..cdim {
+            x_list.push(br.read_bits(rangebits).to_i32())
+        }
+    }
+    let vals = x_list.len()
+    let x_order: Vec<u32> = Vec.with_capacity(vals)
+    for i in 0u64..vals { x_order.push(i.to_u32()) }
+    // Insertion sort `x_order` by ascending `x_list[idx]`
+    for i in 1u64..vals {
+        let key = x_order[i]
+        let kx = x_list[key.to_u64()]
+        let j = i
+        while j > 0u64 && x_list[x_order[j - 1u64].to_u64()] > kx {
+            x_order[j] = x_order[j - 1u64]
+            j -= 1u64
+        }
+        x_order[j] = key
+    }
+    let lo_neigh: Vec<u32> = Vec.filled<u32>(vals, 0u32)
+    let hi_neigh: Vec<u32> = Vec.filled<u32>(vals, 0u32)
+    for i in 2u64..vals {
+        let xi = x_list[i]
+        let best_lo: i32 = -1
+        let best_lo_idx: u32 = 0u32
+        let best_hi: i32 = 1_000_000
+        let best_hi_idx: u32 = 1u32
+        for j in 0u64..i {
+            let xj = x_list[j]
+            if xj < xi && xj > best_lo { best_lo = xj; best_lo_idx = j.to_u32() }
+            if xj > xi && xj < best_hi { best_hi = xj; best_hi_idx = j.to_u32() }
+        }
+        lo_neigh[i] = best_lo_idx
+        hi_neigh[i] = best_hi_idx
+    }
+    .Some(VorbisFloor1 {
+        partitions, part_classes, class_dims, class_subclasses, class_masterbooks,
+        subclass_books, multiplier, x_list, x_order, lo_neigh, hi_neigh,
+    })
+}
+
+/// Vorbis I Floor 1 `render_point` (§9.2.4).
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn floor1_render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+    let dy = y1 - y0
+    let adx = x1 - x0
+    let ady = if dy < 0 { -dy } else { dy }
+    let err = ady * (x - x0)
+    let off = if adx != 0 { err / adx } else { 0 }
+    if dy < 0 { y0 - off } else { y0 + off }
+}
+
+/// Vorbis I Floor 1 `render_line` (§9.2.5) multiplying directly into `dst[0..n2]`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn floor1_render_line_mul(x0: i32, y0: i32, x1: i32, y1: i32, mut dst: Vec<f32>, n2: i32) {
+    let dy = y1 - y0
+    let adx = x1 - x0
+    let ady = if dy < 0 { -dy } else { dy }
+    if adx <= 0 { return }
+    let base = dy / adx
+    let sy = if dy < 0 { base - 1 } else { base + 1 }
+    let abase = if base < 0 { -base } else { base }
+    let ady2 = ady - abase * adx
+    let err: i32 = 0
+    let x = x0
+    let y = y0
+    if x >= 0 && x < n2 { dst[x.to_u64()] *= floor1_inv_db(y) }
+    while x + 1 < x1 {
+        x += 1
+        err += ady2
+        if err >= adx {
+            err -= adx
+            y += sy
+        } else {
+            y += base
+        }
+        if x >= 0 && x < n2 { dst[x.to_u64()] *= floor1_inv_db(y) }
+    }
+}
+
+/// Vorbis I Residue configuration (types 0, 1, and 2).
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv struct VorbisResidue {
+    rtype: u32
+    begin: u32
+    end: u32
+    part_size: u32
+    classifications: u32
+    classbook: u32
+    cascade: Vec<u32>
+    books: Vec<i32> // flat `[cls * 8 + pass]`
+}
+
+/// Parses one Vorbis I Residue header.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn parse_vorbis_residue(mut br: VorbisBitReader, rtype: u32) -> Option<VorbisResidue> {
+    if rtype > 2u32 { return .None }
+    let begin = br.read_bits(24u32)
+    let end = br.read_bits(24u32)
+    let part_size = br.read_bits(24u32) + 1u32
+    let classifications = br.read_bits(6u32) + 1u32
+    let classbook = br.read_bits(8u32)
+    let cascade: Vec<u32> = Vec.with_capacity(classifications.to_u64())
+    for _ in 0u32..classifications {
+        let lo = br.read_bits(3u32)
+        let hi = if br.read_flag() { br.read_bits(5u32) } else { 0u32 }
+        cascade.push((hi << 3u32) | lo)
+    }
+    let books: Vec<i32> = Vec.filled<i32>(classifications.to_u64() * 8u64, -1)
+    for c in 0u64..classifications.to_u64() {
+        for p in 0u32..8u32 {
+            if (cascade[c] & (1u32 << p)) != 0u32 {
+                books[c * 8u64 + p.to_u64()] = br.read_bits(8u32).to_i32()
+            }
+        }
+    }
+    .Some(VorbisResidue { rtype, begin, end, part_size, classifications, classbook, cascade, books })
+}
+
+/// Vorbis I channel mapping configuration.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv struct VorbisMapping {
+    submaps: u32
+    coupling_mag: Vec<u32>
+    coupling_ang: Vec<u32>
+    mux: Vec<u32>
+    submap_floor: Vec<u32>
+    submap_residue: Vec<u32>
+}
+
+/// Vorbis I audio packet mode configuration.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+@derive(Copy, Eq)
+priv struct VorbisMode {
+    blockflag: bool
+    mapping: u32
+}
+
+/// Complete parsed Vorbis I stream decoder state.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv struct VorbisDecoder {
+    channels: u32
+    sample_rate: u32
+    bs0: u32
+    bs1: u32
+    codebooks: Vec<VorbisCodebook>
+    floors: Vec<VorbisFloor1>
+    residues: Vec<VorbisResidue>
+    mappings: Vec<VorbisMapping>
+    modes: Vec<VorbisMode>
+    win0: Vec<f32>
+    win1: Vec<f32>
+}
+
+/// Computes the Vorbis I slope window of length `half` (`sin(pi/2 * sin^2(pi*(i+0.5)/(2*half)))`).
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn build_vorbis_half_window(half: u32) -> Vec<f32> {
+    let w: Vec<f32> = Vec.with_capacity(half.to_u64())
+    let denom = (2u32 * half).to_f64()
+    let pi = 3.14159265358979323846
+    for i in 0u32..half {
+        let s = std.f64.sin((i.to_f64() + 0.5) / denom * pi)
+        w.push(std.f64.sin(0.5 * pi * s * s).to_f32())
+    }
+    w
+}
+
+/// In-place radix-2 Cooley-Tukey complex FFT (`dir = -1.0` forward, `+1.0` inverse, unnormalized).
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn radix2_fft(mut re: Vec<f32>, mut im: Vec<f32>, n: u64, dir: f64) {
+    // Bit-reversal permutation
+    let j: u64 = 0u64
+    for i in 1u64..n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j ^= bit
+            bit >>= 1u64
+        }
+        j ^= bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+    let pi2 = 6.28318530717958647692
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let ang = dir * pi2 / len.to_f64()
+        let wlen_r = std.f64.cos(ang)
+        let wlen_i = std.f64.sin(ang)
+        let i: u64 = 0u64
+        while i < n {
+            let wr: f64 = 1.0
+            let wi: f64 = 0.0
+            for k in 0u64..half {
+                let u_idx = i + k
+                let v_idx = u_idx + half
+                let vr = re[v_idx].to_f64()
+                let vi = im[v_idx].to_f64()
+                let tr = vr * wr - vi * wi
+                let ti = vr * wi + vi * wr
+                let ur = re[u_idx].to_f64()
+                let ui = im[u_idx].to_f64()
+                re[u_idx] = (ur + tr).to_f32()
+                im[u_idx] = (ui + ti).to_f32()
+                re[v_idx] = (ur - tr).to_f32()
+                im[v_idx] = (ui - ti).to_f32()
+                let nwr = wr * wlen_r - wi * wlen_i
+                let nwi = wr * wlen_i + wi * wlen_r
+                wr = nwr
+                wi = nwi
+            }
+            i += len
+        }
+        len <<= 1u64
+    }
+}
+
+/// Fast O(N log N) Vorbis I IMDCT of length `n` (power of 2, `n >= 64`) from `spec[0..n/2]` -> `out[0..n]`.
+/// Matches `y[t] = sum_{k=0}^{n/2-1} spec[k] * cos(2*pi/n * (t + 0.5 + n/4) * (k + 0.5))`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+pub fn vorbis_imdct(spec: [f32], n: u64) -> Vec<f32> {
+    let n2 = n >> 1u64
+    let n4 = n >> 2u64
+    let pi2 = 6.28318530717958647692
+    let inv_n = 1.0 / n.to_f64()
+
+    // Pre-twiddle: Z[k] = (spec[2k] + i * spec[n2 - 1 - 2k]) * exp(-i * 2*pi*(k + 0.125)/n)
+    let re: Vec<f32> = Vec.filled<f32>(n4, 0.0f32)
+    let im: Vec<f32> = Vec.filled<f32>(n4, 0.0f32)
+    for k in 0u64..n4 {
+        let a = spec[2u64 * k].to_f64()
+        let b = spec[n2 - 1u64 - 2u64 * k].to_f64()
+        let ang = pi2 * (k.to_f64() + 0.125) * inv_n
+        let c = std.f64.cos(ang)
+        let s = std.f64.sin(ang)
+        re[k] = (a * c + b * s).to_f32()
+        im[k] = (b * c - a * s).to_f32()
+    }
+
+    // n/4-point complex FFT
+    radix2_fft(mut re, mut im, n4, -1.0)
+
+    // Post-twiddle: W[k] = F[k] * exp(-i * 2*pi*(k + 0.125)/n), C[2k]=Re(W), C[n2-1-2k]=-Im(W)
+    let cbuf: Vec<f32> = Vec.filled<f32>(n2, 0.0f32)
+    for k in 0u64..n4 {
+        let ang = pi2 * (k.to_f64() + 0.125) * inv_n
+        let c = std.f64.cos(ang)
+        let s = std.f64.sin(ang)
+        let r = re[k].to_f64()
+        let m = im[k].to_f64()
+        cbuf[2u64 * k] = (r * c + m * s).to_f32()
+        cbuf[n2 - 1u64 - 2u64 * k] = (r * s - m * c).to_f32()
+    }
+
+    // Unfold DCT-IV C[0..n/2] into IMDCT out[0..n]
+    let out: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    for k in 0u64..n4 {
+        out[k] = cbuf[n4 + k]
+        out[n4 + k] = -cbuf[n2 - 1u64 - k]
+        out[n2 + k] = -cbuf[n4 - 1u64 - k]
+        out[n2 + n4 + k] = -cbuf[k]
+    }
+    out
+}
+
+/// Extracts all Vorbis packets from an Ogg container byte slice.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn extract_ogg_packets(ogg: [u8]) -> Option<Vec<Vec<u8>>> {
+    let ogg_len = ogg.len()
+    if ogg_len < 27u64 { return .None }
+    let packets: Vec<Vec<u8>> = []
+    let cur_pkt: Vec<u8> = []
+    let target_serial: u32 = 0u32
+    let has_serial = false
+    let pos: u64 = 0u64
+    while pos + 27u64 <= ogg_len {
+        if ogg[pos] != 0x4fu8 || ogg[pos + 1u64] != 0x67u8 || ogg[pos + 2u64] != 0x67u8 || ogg[pos + 3u64] != 0x53u8 {
+            // Resync forward for next "OggS"
+            pos += 1u64
+            continue
+        }
+        let serial = ogg[pos + 14u64].to_u32()
+            | (ogg[pos + 15u64].to_u32() << 8u32)
+            | (ogg[pos + 16u64].to_u32() << 16u32)
+            | (ogg[pos + 17u64].to_u32() << 24u32)
+        let n_segs = ogg[pos + 26u64].to_u64()
+        let seg_off = pos + 27u64
+        let body_off = seg_off + n_segs
+        if body_off > ogg_len { break }
+        let page_bytes: u64 = 0u64
+        for s in 0u64..n_segs { page_bytes += ogg[seg_off + s].to_u64() }
+        if body_off + page_bytes > ogg_len { break }
+        if !has_serial {
+            target_serial = serial
+            has_serial = true
+        }
+        if serial == target_serial {
+            let bpos = body_off
+            for s in 0u64..n_segs {
+                let slen = ogg[seg_off + s].to_u64()
+                for bi in 0u64..slen { cur_pkt.push(ogg[bpos + bi]) }
+                bpos += slen
+                if slen < 255u64 {
+                    packets.push(cur_pkt)
+                    cur_pkt = []
+                }
+            }
+        }
+        pos = body_off + page_bytes
+    }
+    if cur_pkt.len() > 0u64 { packets.push(cur_pkt) }
+    if packets.len() < 3u64 { return .None }
+    .Some(packets)
+}
+
+/// Checks for the 7-byte Vorbis header signature `[hdr_type, 'v', 'o', 'r', 'b', 'i', 's']`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn check_vorbis_hdr_sig(pkt: [u8], hdr_type: u8) -> bool {
+    pkt.len() >= 7u64
+        && pkt[0u64] == hdr_type
+        && pkt[1u64] == 0x76u8 && pkt[2u64] == 0x6fu8 && pkt[3u64] == 0x72u8
+        && pkt[4u64] == 0x62u8 && pkt[5u64] == 0x69u8 && pkt[6u64] == 0x73u8
+}
+
+/// Parses Vorbis I identification (packet 0) and setup (packet 2) headers.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn parse_vorbis_headers(id_pkt: [u8], move setup_pkt: Vec<u8>) -> Option<VorbisDecoder> {
+    if !check_vorbis_hdr_sig(id_pkt, 1u8) || id_pkt.len() < 30u64 { return .None }
+    let ver = id_pkt[7u64].to_u32() | (id_pkt[8u64].to_u32() << 8u32) | (id_pkt[9u64].to_u32() << 16u32) | (id_pkt[10u64].to_u32() << 24u32)
+    if ver != 0u32 { return .None }
+    let channels = id_pkt[11u64].to_u32()
+    let sample_rate = id_pkt[12u64].to_u32() | (id_pkt[13u64].to_u32() << 8u32) | (id_pkt[14u64].to_u32() << 16u32) | (id_pkt[15u64].to_u32() << 24u32)
+    let bs_byte = id_pkt[28u64].to_u32()
+    let bs0 = 1u32 << (bs_byte & 15u32)
+    let bs1 = 1u32 << ((bs_byte >> 4u32) & 15u32)
+    if channels == 0u32 || channels > 8u32 || sample_rate == 0u32 || bs0 < 64u32 || bs1 < bs0 || bs1 > 8192u32 { return .None }
+    if (id_pkt[29u64] & 1u8) == 0u8 { return .None }
+
+    if !check_vorbis_hdr_sig(setup_pkt.view_of(), 5u8) { return .None }
+    let br = VorbisBitReader.new(move setup_pkt)
+    let _ = br.read_bits(32u32); let _ = br.read_bits(24u32) // skip 7-byte header signature
+
+    // 1. Codebooks
+    let cb_count = br.read_bits(8u32) + 1u32
+    let codebooks: Vec<VorbisCodebook> = Vec.with_capacity(cb_count.to_u64())
+    for _ in 0u32..cb_count {
+        let .Some(cb) = parse_vorbis_codebook(mut br) else { return .None }
+        codebooks.push(cb)
+    }
+
+    // 2. Time domain transforms (must be 0)
+    let time_count = br.read_bits(6u32) + 1u32
+    for _ in 0u32..time_count {
+        if br.read_bits(16u32) != 0u32 { return .None }
+    }
+
+    // 3. Floors (Floor Type 1)
+    let floor_count = br.read_bits(6u32) + 1u32
+    let floors: Vec<VorbisFloor1> = Vec.with_capacity(floor_count.to_u64())
+    for _ in 0u32..floor_count {
+        if br.read_bits(16u32) != 1u32 { return .None }
+        let .Some(fl) = parse_vorbis_floor1(mut br) else { return .None }
+        floors.push(fl)
+    }
+
+    // 4. Residues
+    let res_count = br.read_bits(6u32) + 1u32
+    let residues: Vec<VorbisResidue> = Vec.with_capacity(res_count.to_u64())
+    for _ in 0u32..res_count {
+        let rtype = br.read_bits(16u32)
+        let .Some(r) = parse_vorbis_residue(mut br, rtype) else { return .None }
+        residues.push(r)
+    }
+
+    // 5. Mappings
+    let map_count = br.read_bits(6u32) + 1u32
+    let mappings: Vec<VorbisMapping> = Vec.with_capacity(map_count.to_u64())
+    let ch_bits = vorbis_ilog(channels - 1u32)
+    for _ in 0u32..map_count {
+        if br.read_bits(16u32) != 0u32 { return .None }
+        let submaps = if br.read_flag() { br.read_bits(4u32) + 1u32 } else { 1u32 }
+        let coupling_mag: Vec<u32> = []
+        let coupling_ang: Vec<u32> = []
+        if br.read_flag() {
+            let steps = br.read_bits(8u32) + 1u32
+            for _ in 0u32..steps {
+                coupling_mag.push(br.read_bits(ch_bits))
+                coupling_ang.push(br.read_bits(ch_bits))
+            }
+        }
+        if br.read_bits(2u32) != 0u32 { return .None }
+        let mux: Vec<u32> = Vec.filled<u32>(channels.to_u64(), 0u32)
+        if submaps > 1u32 {
+            for c in 0u64..channels.to_u64() { mux[c] = br.read_bits(4u32) }
+        }
+        let submap_floor: Vec<u32> = Vec.with_capacity(submaps.to_u64())
+        let submap_residue: Vec<u32> = Vec.with_capacity(submaps.to_u64())
+        for _ in 0u32..submaps {
+            let _ = br.read_bits(8u32) // unused time config
+            submap_floor.push(br.read_bits(8u32))
+            submap_residue.push(br.read_bits(8u32))
+        }
+        mappings.push(VorbisMapping { submaps, coupling_mag, coupling_ang, mux, submap_floor, submap_residue })
+    }
+
+    // 6. Modes
+    let mode_count = br.read_bits(6u32) + 1u32
+    let modes: Vec<VorbisMode> = Vec.with_capacity(mode_count.to_u64())
+    for _ in 0u32..mode_count {
+        let blockflag = br.read_flag()
+        let wtype = br.read_bits(16u32)
+        let ttype = br.read_bits(16u32)
+        let mapping = br.read_bits(8u32)
+        if wtype != 0u32 || ttype != 0u32 || mapping >= map_count { return .None }
+        modes.push(VorbisMode { blockflag, mapping })
+    }
+    if !br.read_flag() { return .None } // framing bit
+
+    let win0 = build_vorbis_half_window(bs0 >> 1u32)
+    let win1 = build_vorbis_half_window(bs1 >> 1u32)
+    .Some(VorbisDecoder { channels, sample_rate, bs0, bs1, codebooks, floors, residues, mappings, modes, win0, win1 })
+}
+
+/// Decodes Floor 1 packet coefficients for one channel; returns `(nonzero, y_values)`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn decode_floor1_packet(mut br: VorbisBitReader, fl: VorbisFloor1, codebooks: [VorbisCodebook]) -> (bool, Vec<i32>) {
+    if !br.read_flag() { return (false, []) }
+    let ranges: [u32; 4] = [256u32, 128u32, 86u32, 64u32]
+    let range = ranges[(fl.multiplier - 1u32).to_u64()]
+    let rbits = vorbis_ilog(range - 1u32)
+    let y: Vec<i32> = Vec.filled<i32>(fl.x_list.len(), 0)
+    y[0u64] = br.read_bits(rbits).to_i32()
+    y[1u64] = br.read_bits(rbits).to_i32()
+    let off: u64 = 2u64
+    for p in 0u64..fl.partitions.to_u64() {
+        let cls = fl.part_classes[p].to_u64()
+        let cdim = fl.class_dims[cls]
+        let csub = fl.class_subclasses[cls]
+        let cbits = (1u32 << csub) - 1u32
+        let cval: u32 = 0u32
+        if csub > 0u32 {
+            let mb = fl.class_masterbooks[cls].to_u64()
+            if mb >= codebooks.len() { return (false, []) }
+            let d = vorbis_huff_decode(mut br, codebooks[mb])
+            if d < 0 { return (false, []) }
+            cval = d.to_u32()
+        }
+        for _ in 0u32..cdim {
+            let book = fl.subclass_books[cls][(cval & cbits).to_u64()]
+            cval >>= csub
+            if book >= 0 {
+                let bu = book.to_u64()
+                if bu >= codebooks.len() { return (false, []) }
+                let d = vorbis_huff_decode(mut br, codebooks[bu])
+                if d < 0 { return (false, []) }
+                y[off] = d
+            } else {
+                y[off] = 0
+            }
+            off += 1u64
+        }
+    }
+    (true, y)
+}
+
+/// Synthesizes Floor 1 curve and multiplies it in-place into `spec[0..n2]`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn apply_floor1_curve(fl: VorbisFloor1, y: [i32], mut spec: Vec<f32>, n2: i32) {
+    let ranges: [i32; 4] = [256, 128, 86, 64]
+    let range = ranges[(fl.multiplier - 1u32).to_u64()]
+    let vals = fl.x_list.len()
+    let step2: Vec<bool> = Vec.filled<bool>(vals, false)
+    let final_y: Vec<i32> = Vec.filled<i32>(vals, 0)
+    step2[0u64] = true; step2[1u64] = true
+    final_y[0u64] = y[0u64]; final_y[1u64] = y[1u64]
+    for i in 2u64..vals {
+        let lo = fl.lo_neigh[i].to_u64()
+        let hi = fl.hi_neigh[i].to_u64()
+        let pred = floor1_render_point(fl.x_list[lo], final_y[lo], fl.x_list[hi], final_y[hi], fl.x_list[i])
+        let val = y[i]
+        let highroom = range - pred
+        let lowroom = pred
+        let room = (if highroom < lowroom { highroom } else { lowroom }) * 2
+        if val != 0 {
+            step2[lo] = true; step2[hi] = true; step2[i] = true
+            if val >= room {
+                final_y[i] = if highroom > lowroom { val - lowroom + pred } else { pred - val + highroom - 1 }
+            } else {
+                final_y[i] = if (val & 1) != 0 { pred - ((val + 1) >> 1) } else { pred + (val >> 1) }
+            }
+        } else {
+            step2[i] = false
+            final_y[i] = pred
+        }
+    }
+    let hx: i32 = 0
+    let hy: i32 = final_y[0u64] * fl.multiplier.to_i32()
+    for i in 1u64..vals {
+        let idx = fl.x_order[i].to_u64()
+        if step2[idx] {
+            let lx = fl.x_list[idx]
+            let ly = final_y[idx] * fl.multiplier.to_i32()
+            floor1_render_line_mul(hx, hy, lx, ly, mut spec, n2)
+            hx = lx
+            hy = ly
+        }
+    }
+    let tail_v = floor1_inv_db(hy)
+    let x = hx
+    while x < n2 {
+        spec[x.to_u64()] *= tail_v
+        x += 1
+    }
+}
+
+/// Decodes Vorbis I Residue (type 0, 1, or 2) into `out_ch[ch_map[j]][0..n2]`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn decode_residue(
+    mut br: VorbisBitReader,
+    r: VorbisResidue,
+    codebooks: [VorbisCodebook],
+    ch_indices: [u64],
+    do_not_decode: [bool],
+    n2: u64,
+    mut ch_bufs: Vec<Vec<f32>>,
+) {
+    let ch = ch_indices.len()
+    if ch == 0u64 { return }
+    let all_skip = true
+    for j in 0u64..ch { if !do_not_decode[j] { all_skip = false; break } }
+    if all_skip { return }
+
+    let cbook_idx = r.classbook.to_u64()
+    if cbook_idx >= codebooks.len() { return }
+    let cbook = codebooks[cbook_idx]
+    let classwords = cbook.dim.to_u64()
+    if classwords == 0u64 { return }
+
+    let actual_size = if r.rtype == 2u32 { n2 * ch } else { n2 }
+    let lim_beg = if r.begin.to_u64() < actual_size { r.begin.to_u64() } else { actual_size }
+    let lim_end = if r.end.to_u64() < actual_size { r.end.to_u64() } else { actual_size }
+    if lim_end <= lim_beg { return }
+    let n_to_read = lim_end - lim_beg
+    let part_sz = r.part_size.to_u64()
+    let part_vals = n_to_read / part_sz
+    if part_vals == 0u64 { return }
+
+    if r.rtype == 2u32 {
+        // Interleaved stereo/multi-channel residue
+        let inter: Vec<f32> = Vec.filled<f32>(actual_size, 0.0f32)
+        let cls_arr: Vec<u32> = Vec.filled<u32>(part_vals + classwords, 0u32)
+        for pass in 0u32..8u32 {
+            let pcount: u64 = 0u64
+            while pcount < part_vals {
+                if pass == 0u32 {
+                    let temp = vorbis_huff_decode(mut br, cbook)
+                    if temp < 0 { break }
+                    let t = temp.to_u32()
+                    let k = classwords
+                    while k > 0u64 {
+                        k -= 1u64
+                        cls_arr[pcount + k] = t % r.classifications
+                        t /= r.classifications
+                    }
+                }
+                for _ in 0u64..classwords {
+                    if pcount >= part_vals { break }
+                    let cls = cls_arr[pcount].to_u64()
+                    let book = r.books[cls * 8u64 + pass.to_u64()]
+                    if book >= 0 && book.to_u64() < codebooks.len() {
+                        let vcb = codebooks[book.to_u64()]
+                        let off = lim_beg + pcount * part_sz
+                        let k: u64 = 0u64
+                        while k < part_sz {
+                            if !vorbis_vq_decode_add(mut br, vcb, mut inter, off + k, 1u64) { break }
+                            k += vcb.dim.to_u64()
+                        }
+                    }
+                    pcount += 1u64
+                }
+            }
+        }
+        // De-interleave into per-channel buffers
+        for i in 0u64..n2 {
+            for j in 0u64..ch {
+                ch_bufs[ch_indices[j]][i] += inter[i * ch + j]
+            }
+        }
+        return
+    }
+
+    // Residue Type 0 (stepped) and Type 1 (contiguous)
+    let cls_arr: Vec<u32> = Vec.filled<u32>(ch * (part_vals + classwords), 0u32)
+    let stride = part_vals + classwords
+    for pass in 0u32..8u32 {
+        let pcount: u64 = 0u64
+        while pcount < part_vals {
+            if pass == 0u32 {
+                for j in 0u64..ch {
+                    if do_not_decode[j] { continue }
+                    let temp = vorbis_huff_decode(mut br, cbook)
+                    if temp < 0 { break }
+                    let t = temp.to_u32()
+                    let k = classwords
+                    while k > 0u64 {
+                        k -= 1u64
+                        cls_arr[j * stride + pcount + k] = t % r.classifications
+                        t /= r.classifications
+                    }
+                }
+            }
+            for _ in 0u64..classwords {
+                if pcount >= part_vals { break }
+                for j in 0u64..ch {
+                    if do_not_decode[j] { continue }
+                    let cls = cls_arr[j * stride + pcount].to_u64()
+                    let book = r.books[cls * 8u64 + pass.to_u64()]
+                    if book >= 0 && book.to_u64() < codebooks.len() {
+                        let vcb = codebooks[book.to_u64()]
+                        let off = lim_beg + pcount * part_sz
+                        let dst_ch = ch_indices[j]
+                        if r.rtype == 0u32 {
+                            let step = part_sz / vcb.dim.to_u64()
+                            for s in 0u64..step {
+                                if !vorbis_vq_decode_add(mut br, vcb, mut ch_bufs[dst_ch], off + s, step) { break }
+                            }
+                        } else {
+                            let k: u64 = 0u64
+                            while k < part_sz {
+                                if !vorbis_vq_decode_add(mut br, vcb, mut ch_bufs[dst_ch], off + k, 1u64) { break }
+                                k += vcb.dim.to_u64()
+                            }
+                        }
+                    }
+                }
+                pcount += 1u64
+            }
+        }
+    }
+}
+
+/// Applies Vorbis I windowing (handling short-to-long and long-to-short transitions) in place.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn apply_vorbis_window(dec: VorbisDecoder, mut samples: Vec<f32>, blockflag: bool, prev_long: bool, next_long: bool) {
+    let n = (if blockflag { dec.bs1 } else { dec.bs0 }).to_u64()
+    let n2 = n >> 1u64
+    let bs0_half = (dec.bs0 >> 1u32).to_u64()
+    let bs1_half = (dec.bs1 >> 1u32).to_u64()
+    // Left half
+    if !blockflag {
+        for i in 0u64..bs0_half { samples[i] *= dec.win0[i] }
+    } else if prev_long {
+        for i in 0u64..bs1_half { samples[i] *= dec.win1[i] }
+    } else {
+        let left_start = (n2 - bs0_half) >> 1u64
+        for i in 0u64..left_start { samples[i] = 0.0f32 }
+        for i in 0u64..bs0_half { samples[left_start + i] *= dec.win0[i] }
+    }
+    // Right half
+    if !blockflag {
+        for i in 0u64..bs0_half { samples[n2 + i] *= dec.win0[bs0_half - 1u64 - i] }
+    } else if next_long {
+        for i in 0u64..bs1_half { samples[n2 + i] *= dec.win1[bs1_half - 1u64 - i] }
+    } else {
+        let right_start = n2 + ((n2 - bs0_half) >> 1u64)
+        for i in 0u64..bs0_half { samples[right_start + i] *= dec.win0[bs0_half - 1u64 - i] }
+        let right_end = right_start + bs0_half
+        for i in right_end..n { samples[i] = 0.0f32 }
+    }
+}
+
+/// Clamps float sample in `[-1.0, 1.0]` to signed 16-bit PCM little-endian bytes.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+priv fn push_f32_pcm16_le(mut out: Vec<u8>, s: f32) {
+    let clamped = if s < -1.0f32 { -1.0f32 } else if s > 1.0f32 { 1.0f32 } else { s }
+    let scaled = (clamped * 32767.0f32).to_i32()
+    let u = (if scaled < -32768 { -32768 } else if scaled > 32767 { 32767 } else { scaled }).to_i16().to_u16()
+    out.push((u & 0xffu16).to_u8())
+    out.push(((u >> 8u16) & 0xffu16).to_u8())
+}
+
+/// Decodes a complete Ogg Vorbis I byte stream in pure Blood into interleaved 16-bit LE PCM.
+/// Returns `(pcm_bytes, sample_rate, channels, frames_written, total_frames)`.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+pub fn vorbis_decode_ogg_pcm16_pure(ogg: [u8], max_frames: u64) -> Option<(Vec<u8>, u32, u32, u32, u32)> {
+    let .Some(packets) = extract_ogg_packets(ogg) else { return .None }
+    if packets.len() < 3u64 { return .None }
+    let .Some(dec) = parse_vorbis_headers(packets[0u64].view_of(), move packets[2u64].clone()) else { return .None }
+
+    let ch_u = dec.channels.to_u64()
+    let mode_bits = vorbis_ilog(dec.modes.len().to_u32() - 1u32)
+    let pcm_out: Vec<u8> = Vec.with_capacity(if max_frames > 0u64 { max_frames * ch_u * 2u64 } else { 0u64 })
+    let frames_written: u64 = 0u64
+    let total_frames: u64 = 0u64
+
+    let prev_right: Vec<Vec<f32>> = Vec.with_capacity(ch_u)
+    for _ in 0u64..ch_u { prev_right.push([]) }
+    let has_prev = false
+    let prev_n: u64 = 0u64
+
+    for pi in 3u64..packets.len() {
+        let pkt = packets[pi].clone()
+        if pkt.len() == 0u64 { continue }
+        let br = VorbisBitReader.new(move pkt)
+        if br.read_bit() != 0u32 { continue } // non-audio packet
+        let mode_idx = br.read_bits(mode_bits).to_u64()
+        if mode_idx >= dec.modes.len() { continue }
+        let mode = dec.modes[mode_idx]
+        let n = (if mode.blockflag { dec.bs1 } else { dec.bs0 }).to_u64()
+        let n2 = n >> 1u64
+        let prev_long = if mode.blockflag { br.read_flag() } else { false }
+        let next_long = if mode.blockflag { br.read_flag() } else { false }
+
+        let mp = dec.mappings[mode.mapping.to_u64()]
+        let nonzero: Vec<bool> = Vec.filled<bool>(ch_u, false)
+        let floor_ys: Vec<Vec<i32>> = Vec.with_capacity(ch_u)
+        for c in 0u64..ch_u {
+            let sub = mp.mux[c].to_u64()
+            let fl = dec.floors[mp.submap_floor[sub].to_u64()]
+            let (nz, fy) = decode_floor1_packet(mut br, fl, dec.codebooks.view_of())
+            nonzero[c] = nz
+            floor_ys.push(fy)
+        }
+        // Nonzero propagation across coupling pairs
+        for ci in 0u64..mp.coupling_mag.len() {
+            let m = mp.coupling_mag[ci].to_u64()
+            let a = mp.coupling_ang[ci].to_u64()
+            if nonzero[m] || nonzero[a] { nonzero[m] = true; nonzero[a] = true }
+        }
+
+        // Residue decode per submap
+        let ch_bufs: Vec<Vec<f32>> = Vec.with_capacity(ch_u)
+        for _ in 0u64..ch_u { ch_bufs.push(Vec.filled<f32>(n2, 0.0f32)) }
+        for s in 0u32..mp.submaps {
+            let ch_idx: Vec<u64> = []
+            let dnd: Vec<bool> = []
+            for c in 0u64..ch_u {
+                if mp.mux[c] == s {
+                    ch_idx.push(c)
+                    dnd.push(!nonzero[c])
+                }
+            }
+            let r = dec.residues[mp.submap_residue[s.to_u64()].to_u64()]
+            decode_residue(mut br, r, dec.codebooks.view_of(), ch_idx.view_of(), dnd.view_of(), n2, mut ch_bufs)
+        }
+
+        // Inverse channel coupling (reverse order)
+        let ci = mp.coupling_mag.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            let m_ch = mp.coupling_mag[ci].to_u64()
+            let a_ch = mp.coupling_ang[ci].to_u64()
+            for k in 0u64..n2 {
+                let m = ch_bufs[m_ch][k]
+                let a = ch_bufs[a_ch][k]
+                if m > 0.0f32 {
+                    if a > 0.0f32 {
+                        ch_bufs[a_ch][k] = m - a
+                    } else {
+                        ch_bufs[m_ch][k] = m + a
+                        ch_bufs[a_ch][k] = m
+                    }
+                } else {
+                    if a > 0.0f32 {
+                        ch_bufs[a_ch][k] = m + a
+                    } else {
+                        ch_bufs[m_ch][k] = m - a
+                        ch_bufs[a_ch][k] = m
+                    }
+                }
+            }
+        }
+
+        // Floor dot product + IMDCT + windowing
+        let time_ch: Vec<Vec<f32>> = Vec.with_capacity(ch_u)
+        for c in 0u64..ch_u {
+            if nonzero[c] {
+                let sub = mp.mux[c].to_u64()
+                let fl = dec.floors[mp.submap_floor[sub].to_u64()]
+                apply_floor1_curve(fl, floor_ys[c].view_of(), mut ch_bufs[c], n2.to_i32())
+                let td = vorbis_imdct(ch_bufs[c].view_of(), n)
+                apply_vorbis_window(dec, mut td, mode.blockflag, prev_long, next_long)
+                time_ch.push(td)
+            } else {
+                time_ch.push(Vec.filled<f32>(n, 0.0f32))
+            }
+        }
+
+        // Overlap-add with previous block's right half
+        if has_prev {
+            let out_len = (prev_n + n) >> 2u64
+            let left_off = if n > prev_n { (n - prev_n) >> 2u64 } else { 0u64 }
+            let prev_off = if prev_n > n { (prev_n - n) >> 2u64 } else { 0u64 }
+            let prev_half = prev_n >> 1u64
+            for i in 0u64..out_len {
+                total_frames += 1u64
+                if frames_written < max_frames {
+                    for c in 0u64..ch_u {
+                        let p_idx = prev_off + i
+                        let p_val = if p_idx < prev_half { prev_right[c][p_idx] } else { 0.0f32 }
+                        let c_idx = left_off + i
+                        let c_val = if c_idx < n2 { time_ch[c][c_idx] } else { 0.0f32 }
+                        push_f32_pcm16_le(mut pcm_out, p_val + c_val)
+                    }
+                    frames_written += 1u64
+                }
+            }
+        }
+
+        // Save right half for next block's overlap-add
+        for c in 0u64..ch_u {
+            let rh: Vec<f32> = Vec.with_capacity(n2)
+            for i in 0u64..n2 { rh.push(time_ch[c][n2 + i]) }
+            prev_right[c] = rh
+        }
+        prev_n = n
+        has_prev = true
+    }
+
+    if total_frames == 0u64 { return .None }
+    .Some((pcm_out, dec.sample_rate, dec.channels, frames_written.to_u32(), total_frames.to_u32()))
+}
