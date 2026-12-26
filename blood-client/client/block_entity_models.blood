@@ -872,26 +872,71 @@ priv fn bake_shulker_box_states(
     (mid, baked)
 }
 
-/// Bakes `soul_fire` (`2872`) as a bright cutout cross using `assets/minecraft/textures/block/soul_fire_0.png`.
-/// @derived assets/minecraft/blockstates/soul_fire.json & assets/minecraft/textures/block/soul_fire_0.png
-priv fn bake_soul_fire_state(
+/// Bakes `fire` (`2360..2871`, `light_emission=15`) and `soul_fire` (`2872`, `light_emission=10`) from
+/// Vanilla `assets/minecraft/blockstates/{fire,soul_fire}.json`: `template_fire_floor.json` (4 angled ±22.5°
+/// planes, `y=0..22.4`) + 4x `template_fire_side.json` (`y=0, 90, 180, 270`, `z=0.01`, `y=0..22.4`, `shade=false`).
+/// @derived assets/minecraft/blockstates/soul_fire.json & assets/minecraft/models/block/template_fire_floor.json & template_fire_side.json
+priv fn bake_fire_multipart_state(
     archive: zip.Archive,
     opts: zip.Options,
     mut scratch: zip.DecodeScratch,
     mut png_buf: Vec<u8>,
     mut packer: DynamicAtlasPacker,
     mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
     mut state_to_model: Vec<u16>,
+    bname: str,
     sid: u16,
 ) -> (u16, u64) {
-    let (tid, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/soul_fire_0", TINT_NONE)
+    let tex = if bname == "soul_fire" { "block/soul_fire_0" } else { "block/fire_0" }
+    let emit: u8 = if bname == "soul_fire" { 10u8 } else { 15u8 }
+    let (tid, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex, TINT_NONE)
+    let f = BakedFace { present: true, tile_id: tid, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+    let no_f = BakedFace { present: false, tile_id: 0u32, u0: 0.0f32, v0: 0.0f32, u1: 0.0f32, v1: 0.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+    let es = elements.len().to_u32()
+    let h = 22.4f32 / 16.0f32
+    // `template_fire_floor.json`: 4 angled ±22.5° flame planes (`origin=[8,8,8]`, `shade=false`).
+    elements.push(BakedElement {
+        x0: 0.0f32, y0: 0.0f32, z0: 8.8f32 / 16.0f32, x1: 1.0f32, y1: h, z1: 8.8f32 / 16.0f32,
+        shade: false, has_rot: true, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+        rot_axis: 0u8, rot_angle: -22.5f32, bs_rot_x: 0, bs_rot_y: 0,
+        f_up: no_f, f_down: no_f, f_east: no_f, f_west: no_f, f_south: f, f_north: f,
+    })
+    elements.push(BakedElement {
+        x0: 0.0f32, y0: 0.0f32, z0: 7.2f32 / 16.0f32, x1: 1.0f32, y1: h, z1: 7.2f32 / 16.0f32,
+        shade: false, has_rot: true, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+        rot_axis: 0u8, rot_angle: 22.5f32, bs_rot_x: 0, bs_rot_y: 0,
+        f_up: no_f, f_down: no_f, f_east: no_f, f_west: no_f, f_south: f, f_north: f,
+    })
+    elements.push(BakedElement {
+        x0: 8.8f32 / 16.0f32, y0: 0.0f32, z0: 0.0f32, x1: 8.8f32 / 16.0f32, y1: h, z1: 1.0f32,
+        shade: false, has_rot: true, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+        rot_axis: 2u8, rot_angle: -22.5f32, bs_rot_x: 0, bs_rot_y: 0,
+        f_up: no_f, f_down: no_f, f_east: f, f_west: f, f_south: no_f, f_north: no_f,
+    })
+    elements.push(BakedElement {
+        x0: 7.2f32 / 16.0f32, y0: 0.0f32, z0: 0.0f32, x1: 7.2f32 / 16.0f32, y1: h, z1: 1.0f32,
+        shade: false, has_rot: true, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+        rot_axis: 2u8, rot_angle: 22.5f32, bs_rot_x: 0, bs_rot_y: 0,
+        f_up: no_f, f_down: no_f, f_east: f, f_west: f, f_south: no_f, f_north: no_f,
+    })
+    // `template_fire_side.json` x4 (`y = 0, 90, 180, 270`, `from=[0,0,0.01], to=[16,22.4,0.01]`).
+    let rots: [i32; 4] = [0, 90, 180, 270]
+    for ri in 0u64..4u64 {
+        elements.push(BakedElement {
+            x0: 0.0f32, y0: 0.0f32, z0: 0.01f32 / 16.0f32, x1: 1.0f32, y1: h, z1: 0.01f32 / 16.0f32,
+            shade: false, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+            rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: rots[ri],
+            f_up: no_f, f_down: no_f, f_east: no_f, f_west: no_f, f_south: f, f_north: f,
+        })
+    }
     let mid = models.len().to_u16()
     models.push(BakedBlockModel {
         render_pass: PASS_CUTOUT,
-        shape_kind: SHAPE_CROSS,
+        shape_kind: SHAPE_ELEMENTS,
         is_solid_collider: false,
         is_opaque_occluder: false,
-        light_emission: 13u8,
+        light_emission: emit,
         light_opacity: 0u8,
         tint_mode: TINT_NONE,
         multipart_kind: MP_NONE,
@@ -899,17 +944,24 @@ priv fn bake_soul_fire_state(
         base_state_id: 0u16,
         tile_up: tid, tile_down: tid, tile_east: tid, tile_west: tid, tile_south: tid, tile_north: tid,
         overlay_side_tile: 0u32,
-        elem_start: 0u32,
-        elem_count: 0u32,
+        elem_start: es,
+        elem_count: 8u32,
     })
+    if bname == "fire" {
+        for s in 2_360u64..2_872u64 {
+            if s < state_to_model.len() { state_to_model[s] = mid }
+        }
+        return (mid, 512u64)
+    }
     let su = sid.to_u64()
     if su < state_to_model.len() { state_to_model[su] = mid }
     (mid, 1u64)
 }
 
 /// Bakes `farmland` moisture states `0..6` (`block/farmland` top + `block/dirt` sides) and
-/// `moisture=7` (`4293`, `block/farmland_moist` top + `block/dirt` sides) from `1.21.1/client.jar`.
-/// @derived assets/minecraft/blockstates/farmland.json & assets/minecraft/textures/block/farmland_moist.png
+/// `moisture=7` (`4293`, `block/farmland_moist` top + `block/dirt` sides) at exact Vanilla 15px height
+/// (`from=[0,0,0], to=[16,15,16]`, side UV `[0,1,16,16]`) from `assets/minecraft/models/block/template_farmland.json`.
+/// @derived assets/minecraft/blockstates/farmland.json & assets/minecraft/models/block/template_farmland.json
 priv fn bake_farmland_states(
     archive: zip.Archive,
     opts: zip.Options,
@@ -917,29 +969,51 @@ priv fn bake_farmland_states(
     mut png_buf: Vec<u8>,
     mut packer: DynamicAtlasPacker,
     mut models: Vec<BakedBlockModel>,
+    mut elements: Vec<BakedElement>,
     mut state_to_model: Vec<u16>,
     sid: u16,
 ) -> (u16, u64) {
     let (dry_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/farmland", TINT_NONE)
     let (moist_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/farmland_moist", TINT_NONE)
     let (dirt_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/dirt", TINT_NONE)
+    let f_dn = BakedFace { present: true, tile_id: dirt_t, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: 1i8, tint_mode: TINT_NONE }
+    let f_e = BakedFace { present: true, tile_id: dirt_t, u0: 0.0f32, v0: 1.0f32 / 16.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: 2i8, tint_mode: TINT_NONE }
+    let f_w = BakedFace { present: true, tile_id: dirt_t, u0: 0.0f32, v0: 1.0f32 / 16.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: 3i8, tint_mode: TINT_NONE }
+    let f_s = BakedFace { present: true, tile_id: dirt_t, u0: 0.0f32, v0: 1.0f32 / 16.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: 4i8, tint_mode: TINT_NONE }
+    let f_n = BakedFace { present: true, tile_id: dirt_t, u0: 0.0f32, v0: 1.0f32 / 16.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: 5i8, tint_mode: TINT_NONE }
+    let f_dry_up = BakedFace { present: true, tile_id: dry_t, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+    let f_moist_up = BakedFace { present: true, tile_id: moist_t, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+    let es_dry = elements.len().to_u32()
+    elements.push(BakedElement {
+        x0: 0.0f32, y0: 0.0f32, z0: 0.0f32, x1: 1.0f32, y1: 15.0f32 / 16.0f32, z1: 1.0f32,
+        shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+        rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: 0,
+        f_up: f_dry_up, f_down: f_dn, f_east: f_e, f_west: f_w, f_south: f_s, f_north: f_n,
+    })
     let dry_mid = models.len().to_u16()
     models.push(BakedBlockModel {
-        render_pass: PASS_OPAQUE, shape_kind: SHAPE_FULL_CUBE,
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
         is_solid_collider: true, is_opaque_occluder: false,
         light_emission: 0u8, light_opacity: 15u8, tint_mode: TINT_NONE,
         multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
         tile_up: dry_t, tile_down: dirt_t, tile_east: dirt_t, tile_west: dirt_t, tile_south: dirt_t, tile_north: dirt_t,
-        overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+        overlay_side_tile: 0u32, elem_start: es_dry, elem_count: 1u32,
+    })
+    let es_moist = elements.len().to_u32()
+    elements.push(BakedElement {
+        x0: 0.0f32, y0: 0.0f32, z0: 0.0f32, x1: 1.0f32, y1: 15.0f32 / 16.0f32, z1: 1.0f32,
+        shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+        rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: 0,
+        f_up: f_moist_up, f_down: f_dn, f_east: f_e, f_west: f_w, f_south: f_s, f_north: f_n,
     })
     let moist_mid = models.len().to_u16()
     models.push(BakedBlockModel {
-        render_pass: PASS_OPAQUE, shape_kind: SHAPE_FULL_CUBE,
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
         is_solid_collider: true, is_opaque_occluder: false,
         light_emission: 0u8, light_opacity: 15u8, tint_mode: TINT_NONE,
         multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
         tile_up: moist_t, tile_down: dirt_t, tile_east: dirt_t, tile_west: dirt_t, tile_south: dirt_t, tile_north: dirt_t,
-        overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+        overlay_side_tile: 0u32, elem_start: es_moist, elem_count: 1u32,
     })
     let base = sid.to_u64()
     for m in 0u64..8u64 {
@@ -1019,11 +1093,11 @@ pub fn try_bake_special_block_states(
     if bname == "shulker_box" || bname.ends_with("_shulker_box") {
         return .Some(bake_shulker_box_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, bname, sid))
     }
-    if bname == "soul_fire" {
-        return .Some(bake_soul_fire_state(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
+    if bname == "fire" || bname == "soul_fire" {
+        return .Some(bake_fire_multipart_state(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
     }
     if bname == "farmland" {
-        return .Some(bake_farmland_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
+        return .Some(bake_farmland_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, sid))
     }
     if bname == "respawn_anchor" {
         return .Some(bake_respawn_anchor_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
