@@ -1349,14 +1349,18 @@ pub fn decode_respawn_packet(payload: [u8]) -> (u8, u8, u8) fails { NetError } {
     (parse_dimension_id(dim_name_s), gm, data_kept)
 }
 
-/// Skips one common Vanilla 1.21.1 `Slot` added data component payload of type `comp_id`.
-priv fn skip_slot_data_component_1211(buf: [u8], pos: u64, comp_id: i32) -> Option<u64> {
-    if comp_id == 0 { // custom_data: network NBT
+/// Skips one Vanilla 1.21.1 `Slot` added data component payload of type `comp_id`
+/// (`net.minecraft.core.component.DataComponents` exact registry order).
+/// @derived net/minecraft/core/component/DataComponents
+priv fn skip_slot_data_component_1211(buf: [u8], pos: u64, comp_id: i32, depth: u32) -> Option<u64> {
+    if depth > 4u32 { return .None }
+    if comp_id == 0 || comp_id == 5 || comp_id == 6 || comp_id == 27 || comp_id == 36 || comp_id == 37 || comp_id == 38 || comp_id == 39 {
+        // custom_data, custom_name, item_name, map_decorations, debug_stick_state, entity_data, bucket_entity_data, block_entity_data: network NBT
         if (try skip_network_nbt(buf, pos)) is .Ok(np) { return .Some(np) }
         return .None
     }
-    if comp_id == 1 || comp_id == 2 || comp_id == 3 || comp_id == 8 || comp_id == 13 || comp_id == 16 || comp_id == 21 {
-        // max_stack_size, max_damage, damage, rarity, custom_model_data, repair_cost, map_id (VarInt)
+    if comp_id == 1 || comp_id == 2 || comp_id == 3 || comp_id == 8 || comp_id == 13 || comp_id == 16 || comp_id == 26 || comp_id == 28 || comp_id == 41 {
+        // max_stack_size, max_damage, damage, rarity, custom_model_data, repair_cost, map_id, map_post_processing, ominous_bottle_amplifier (VarInt)
         if (try mc_read_varint(buf, pos)) is .Ok((_v, np)) { return .Some(np) }
         return .None
     }
@@ -1364,11 +1368,16 @@ priv fn skip_slot_data_component_1211(buf: [u8], pos: u64, comp_id: i32) -> Opti
         if pos + 1u64 <= buf.len() { return .Some(pos + 1u64) }
         return .None
     }
-    if comp_id == 5 || comp_id == 6 { // custom_name, item_name (network NBT text component)
-        if (try skip_network_nbt(buf, pos)) is .Ok(np) { return .Some(np) }
-        return .None
+    if comp_id == 7 { // lore: List<Component>
+        let .Ok((cnt, cur)) = try mc_read_varint(buf, pos) else { return .None }
+        if cnt < 0 || cnt > 64 { return .None }
+        for _ in 0u64..cnt.to_u64() {
+            let .Ok(np) = try skip_network_nbt(buf, cur) else { return .None }
+            cur = np
+        }
+        return .Some(cur)
     }
-    if comp_id == 9 { // enchantments: VarInt count, pairs of (VarInt id, VarInt level), bool show_in_tooltip
+    if comp_id == 9 || comp_id == 23 { // enchantments / stored_enchantments: VarInt count, (id, lvl), bool show_in_tooltip
         let .Ok((cnt, cur)) = try mc_read_varint(buf, pos) else { return .None }
         if cnt < 0 || cnt > 64 { return .None }
         for _ in 0u64..cnt.to_u64() {
@@ -1379,15 +1388,49 @@ priv fn skip_slot_data_component_1211(buf: [u8], pos: u64, comp_id: i32) -> Opti
         if cur + 1u64 <= buf.len() { return .Some(cur + 1u64) }
         return .None
     }
-    if comp_id == 14 || comp_id == 15 || comp_id == 17 || comp_id == 19 {
-        // unit components (0 bytes)
+    if comp_id == 14 || comp_id == 15 || comp_id == 17 || comp_id == 19 || comp_id == 21 {
+        // unit components (0 bytes): hide_additional_tooltip, hide_tooltip, creative_slot_lock, intangible_projectile, fire_resistant
         return .Some(pos)
+    }
+    if comp_id == 24 { // dyed_color: i32 rgb + bool show_in_tooltip
+        if pos + 5u64 <= buf.len() { return .Some(pos + 5u64) }
+        return .None
+    }
+    if comp_id == 25 { // map_color: i32 rgb
+        if pos + 4u64 <= buf.len() { return .Some(pos + 4u64) }
+        return .None
+    }
+    if comp_id == 29 || comp_id == 30 { // charged_projectiles / bundle_contents: List<ItemStack>
+        let .Ok((cnt, cur)) = try mc_read_varint(buf, pos) else { return .None }
+        if cnt < 0 || cnt > 64 { return .None }
+        for _ in 0u64..cnt.to_u64() {
+            let .Ok((_sub, np)) = try mc_read_wire_slot_1211_depth(buf, cur, depth + 1u32) else { return .None }
+            cur = np
+        }
+        return .Some(cur)
+    }
+    if comp_id == 31 { // potion_contents: opt VarInt potion, opt i32 custom_color, List<MobEffectInstance>
+        if pos >= buf.len() { return .None }
+        let cur = pos + 1u64
+        if buf[pos] != 0u8 {
+            let .Ok((_pid, p1)) = try mc_read_varint(buf, cur) else { return .None }
+            cur = p1
+        }
+        if cur >= buf.len() { return .None }
+        let has_col = buf[cur] != 0u8
+        cur += 1u64
+        if has_col {
+            if cur + 4u64 > buf.len() { return .None }
+            cur += 4u64
+        }
+        let .Ok((ecnt, ecur)) = try mc_read_varint(buf, cur) else { return .None }
+        if ecnt != 0 { return .None } // non-empty custom effect list
+        return .Some(ecur)
     }
     .None
 }
 
-/// Decodes one Vanilla 1.21.1 `Slot` wire entry (`count: VarInt`; if `> 0`: `item_id`, `add_c`, `rem_c`, patches).
-pub fn mc_read_wire_slot_1211(buf: [u8], pos: u64) -> (ContainerSlotItem, u64) fails { NetError } {
+priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (ContainerSlotItem, u64) fails { NetError } {
     let (count, p1) = mc_read_varint(buf, pos)?
     if count <= 0 {
         return (ContainerSlotItem.empty(), p1)
@@ -1402,7 +1445,7 @@ pub fn mc_read_wire_slot_1211(buf: [u8], pos: u64) -> (ContainerSlotItem, u64) f
     for _ in 0u64..add_c.to_u64() {
         let (comp_id, c1) = mc_read_varint(buf, cur)?
         if comp_id == 9 { has_ench = true }
-        let .Some(c2) = skip_slot_data_component_1211(buf, c1, comp_id) else {
+        let .Some(c2) = skip_slot_data_component_1211(buf, c1, comp_id, depth) else {
             fail .InvalidData
         }
         cur = c2
@@ -1412,6 +1455,11 @@ pub fn mc_read_wire_slot_1211(buf: [u8], pos: u64) -> (ContainerSlotItem, u64) f
         cur = c1
     }
     (ContainerSlotItem { item_id, count, enchanted: has_ench }, cur)
+}
+
+/// Decodes one Vanilla 1.21.1 `Slot` wire entry (`count: VarInt`; if `> 0`: `item_id`, `add_c`, `rem_c`, patches).
+pub fn mc_read_wire_slot_1211(buf: [u8], pos: u64) -> (ContainerSlotItem, u64) fails { NetError } {
+    mc_read_wire_slot_1211_depth(buf, pos, 0u32)?
 }
 
 /// Decodes Play S2C `SetTime` (`0x64`): `(world_age_ticks, time_of_day_ticks)`.
