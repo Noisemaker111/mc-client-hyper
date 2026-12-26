@@ -173,6 +173,39 @@ priv fn vanilla_weighted_variant_index(wx: i32, wy: i32, wz: i32, total_weight: 
     (mag % total_weight).to_u8()
 }
 
+/// Exact Vanilla 1.21.1 `BlockBehaviour$BlockStateBase.getOffset` (`OffsetType.XZ` & `OffsetType.XYZ`)
+/// using `Mth.getSeed(x, 0, z)` (`maxHorizontalOffset = 0.25f` / `0.125f` for `pointed_dripstone`,
+/// `maxVerticalOffset = 0.2f` for `short_grass`, `fern`, `small_dripleaf`).
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$Properties.offsetType & net/minecraft/world/level/block/PointedDripstoneBlock.getMaxHorizontalOffset
+priv fn vanilla_block_offset(st: u16, wx: i32, wz: i32) -> (f32, f32, f32) {
+    let is_xyz = st == 2_005u16 || st == 2_006u16 || (st >= 24_885u16 && st <= 24_900u16)
+    let is_drip = st >= 24_748u16 && st <= 24_767u16
+    let is_xz = is_drip
+        || (st >= 38u16 && st <= 77u16)
+        || (st >= 2_010u16 && st <= 2_011u16)
+        || (st >= 2_075u16 && st <= 2_088u16)
+        || (st >= 10_748u16 && st <= 10_759u16)
+        || (st >= 12_507u16 && st <= 12_508u16)
+        || (st >= 12_944u16 && st <= 12_956u16)
+        || st == 18_594u16
+        || st == 18_595u16
+        || st == 18_665u16
+        || st == 24_901u16
+    if !is_xyz && !is_xz { return (0.0f32, 0.0f32, 0.0f32) }
+    let x_term: i64 = (wx.wrapping_mul(3_129_871)).to_i64()
+    let z_term: i64 = wz.to_i64().wrapping_mul(116_129_781i64)
+    let h0: i64 = x_term ^ z_term
+    let h1: i64 = h0.wrapping_mul(h0).wrapping_mul(42_317_861i64).wrapping_add(h0.wrapping_mul(11i64))
+    let seed: i64 = h1 >> 16i64
+    let max_h: f32 = if is_drip { 0.125f32 } else { 0.25f32 }
+    let rx_raw: f32 = (((seed & 15i64).to_f32() / 15.0f32) - 0.5f32) * 0.5f32
+    let rz_raw: f32 = ((((seed >> 8i64) & 15i64).to_f32() / 15.0f32) - 0.5f32) * 0.5f32
+    let dx: f32 = if rx_raw < -max_h { -max_h } else if rx_raw > max_h { max_h } else { rx_raw }
+    let dz: f32 = if rz_raw < -max_h { -max_h } else if rz_raw > max_h { max_h } else { rz_raw }
+    let dy: f32 = if is_xyz { ((((seed >> 4i64) & 15i64).to_f32() / 15.0f32) - 1.0f32) * 0.2f32 } else { 0.0f32 }
+    (dx, dy, dz)
+}
+
 /// Computes the exact Vanilla 1.21.1 per-block UV transform (`0=id, 1=90CW, 2=180, 3=270CW, 4=mirrorU, 5=mirrorV`)
 /// for multi-variant full-cube blockstates:
 /// - 4-way `[0, 90, 180, 270]` Y-rotation (`grass_block`, `dirt`, `sand`, `red_sand`, `podzol`, `mycelium`, `rooted_dirt`, `*_concrete_powder`)
@@ -1648,7 +1681,14 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 if m.render_pass == PASS_AIR || m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID {
                     continue
                 }
-                let wx = ox + bx.to_f32()
+                let (off_x, off_y, off_z) = vanilla_block_offset(
+                    raw_st,
+                    job.key.cx * 16 + bx.to_i32(),
+                    job.key.cz * 16 + bz.to_i32(),
+                )
+                let wx = ox + bx.to_f32() + off_x
+                let wy_o = wy + off_y
+                let wz_o = wz + off_z
 
                 if m.shape_kind == SHAPE_CROSS {
                     let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
@@ -1660,8 +1700,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let hi = 0.8535534f32
                     push_lit_quad(
                         mut cut_verts, mut cut_inds,
-                        (wx + lo, wy + 1.0f32, wz + lo), (wx + lo, wy, wz + lo),
-                        (wx + hi, wy, wz + hi), (wx + hi, wy + 1.0f32, wz + hi),
+                        (wx + lo, wy_o + 1.0f32, wz_o + lo), (wx + lo, wy_o, wz_o + lo),
+                        (wx + hi, wy_o, wz_o + hi), (wx + hi, wy_o + 1.0f32, wz_o + hi),
                         0.0f32, 0.0f32, 1.0f32, 1.0f32,
                         m.tile_up, 6u32, PASS_CUTOUT, true, false,
                         tr, tg, tb,
@@ -1669,8 +1709,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     )
                     push_lit_quad(
                         mut cut_verts, mut cut_inds,
-                        (wx + lo, wy + 1.0f32, wz + hi), (wx + lo, wy, wz + hi),
-                        (wx + hi, wy, wz + lo), (wx + hi, wy + 1.0f32, wz + lo),
+                        (wx + lo, wy_o + 1.0f32, wz_o + hi), (wx + lo, wy_o, wz_o + hi),
+                        (wx + hi, wy_o, wz_o + lo), (wx + hi, wy_o + 1.0f32, wz_o + lo),
                         0.0f32, 0.0f32, 1.0f32, 1.0f32,
                         m.tile_up, 6u32, PASS_CUTOUT, true, false,
                         tr, tg, tb,
@@ -1681,7 +1721,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 } else if m.shape_kind == SHAPE_ELEMENTS {
                     emit_element_slice_to_pass(
                         job, reg, m.elem_start.to_u64(), m.elem_count.to_u64(),
-                        bx, by, bz, wx, wy, wz, m.render_pass, m.light_emission, MP_NONE,
+                        bx, by, bz, wx, wy_o, wz_o, m.render_pass, m.light_emission, MP_NONE,
                         mut op_verts, mut op_inds, mut op_raw, mut op_quads,
                         mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads,
                         mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads,
