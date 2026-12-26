@@ -1176,51 +1176,6 @@ priv fn upsert_slot_bounds(mut world: VoxelWorld, b: ChunkSlotBounds) {
     world.slot_bounds.push(b)
 }
 
-priv fn compute_column_bounds_3pass(col: ChunkColKey, m: SectionMeshes, slots: ChunkGpuSlots) -> ChunkSlotBounds {
-    let min_x = (col.cx * 16).to_f32()
-    let max_x = min_x + 16.0f32
-    let min_z = (col.cz * 16).to_f32()
-    let max_z = min_z + 16.0f32
-    let has_op = m.opaque.indices.len() > 0u64
-    let has_cut = m.cutout.indices.len() > 0u64
-    let has_tr = m.translucent.indices.len() > 0u64
-    if !has_op && !has_cut && !has_tr {
-        return ChunkSlotBounds {
-            opaque_slot: slots.opaque_slot,
-            cutout_slot: slots.cutout_slot,
-            translucent_slot: slots.translucent_slot,
-            min_x, min_y: -64.0f32, min_z, max_x, max_y: -64.0f32, max_z,
-            has_opaque: false, has_cutout: false, has_translucent: false,
-        }
-    }
-    let min_y: f32 = 1000.0f32
-    let max_y: f32 = -1000.0f32
-    for i in 0u64..m.opaque.vertices.len() {
-        let vy = m.opaque.vertices[i].y
-        if vy < min_y { min_y = vy }
-        if vy > max_y { max_y = vy }
-    }
-    for i in 0u64..m.cutout.vertices.len() {
-        let vy = m.cutout.vertices[i].y
-        if vy < min_y { min_y = vy }
-        if vy > max_y { max_y = vy }
-    }
-    for i in 0u64..m.translucent.vertices.len() {
-        let vy = m.translucent.vertices[i].y
-        if vy < min_y { min_y = vy }
-        if vy > max_y { max_y = vy }
-    }
-    ChunkSlotBounds {
-        opaque_slot: slots.opaque_slot,
-        cutout_slot: slots.cutout_slot,
-        translucent_slot: slots.translucent_slot,
-        min_x, min_y, min_z, max_x, max_y, max_z,
-        has_opaque: has_op,
-        has_cutout: has_cut,
-        has_translucent: has_tr,
-    }
-}
-
 /// Zero-allocation per-frame frustum culling over all 3 render passes (Opaque, Cutout, Translucent)
 /// with back-to-front translucent sorting relative to camera `(cam_x, cam_z)`.
 /// Writes little-endian `u32` GPU slot lists into the 3 pre-allocated `Bytes` buffers and returns
@@ -1394,10 +1349,91 @@ pub fn VoxelWorld.has_item_entities(world: VoxelWorld) -> bool {
     false
 }
 
-/// Meshes all dirty chunk columns in parallel via `PoolTasks` in compact 64-chunk waves
-/// (keeping peak RAM well under 200 MB even at 625+ chunks!), uploads each dirty column's
-/// Opaque, Cutout, and Translucent GPU VBO/IBO slots, records its exact AABB for frustum culling,
-/// and refreshes the remote-entity & 3D dropped item slot if dirty.
+priv struct PackedPassUpload {
+    verts: Vec<u8>
+    inds: Vec<u8>
+    icount: u32
+    is_u16: u32
+}
+
+priv struct PackedColUpload {
+    col: ChunkColKey
+    stats: ChunkRenderStats
+    min_y: f32
+    max_y: f32
+    op: PackedPassUpload
+    cut: PackedPassUpload
+    tr: PackedPassUpload
+}
+
+/// @derived net/minecraft/client/renderer/chunk/SectionRenderDispatcher
+priv fn pack_pass_upload(m: ChunkMesh) -> PackedPassUpload {
+    if m.indices.len() == 0u64 {
+        return PackedPassUpload { verts: [], inds: [], icount: 0u32, is_u16: 1u32 }
+    }
+    let vb = pack_vertices_bytes(m.vertices.view_of())
+    let (ib, is_u16) = pack_indices_compact(m.indices.view_of(), m.vertices.len())
+    PackedPassUpload { verts: vb, inds: ib, icount: m.indices.len().to_u32(), is_u16 }
+}
+
+/// @derived net/minecraft/client/renderer/chunk/SectionRenderDispatcher
+priv fn pack_col_upload(col: ChunkColKey, sm: SectionMeshes) -> PackedColUpload {
+    let stats = ChunkRenderStats {
+        raw_exposed_faces: sm.opaque.raw_exposed_faces + sm.cutout.raw_exposed_faces + sm.translucent.raw_exposed_faces,
+        greedy_quads: sm.opaque.greedy_quads + sm.cutout.greedy_quads + sm.translucent.greedy_quads,
+        vertices: sm.opaque.vertices.len() + sm.cutout.vertices.len() + sm.translucent.vertices.len(),
+        indices: sm.opaque.indices.len() + sm.cutout.indices.len() + sm.translucent.indices.len(),
+        opaque_tris: sm.opaque.indices.len() / 3u64,
+        cutout_tris: sm.cutout.indices.len() / 3u64,
+        translucent_tris: sm.translucent.indices.len() / 3u64,
+    }
+    let has_any = sm.opaque.indices.len() > 0u64 || sm.cutout.indices.len() > 0u64 || sm.translucent.indices.len() > 0u64
+    let min_y: f32 = if has_any { 1000.0f32 } else { -64.0f32 }
+    let max_y: f32 = if has_any { -1000.0f32 } else { -64.0f32 }
+    if has_any {
+        for i in 0u64..sm.opaque.vertices.len() { let vy = sm.opaque.vertices[i].y; if vy < min_y { min_y = vy }; if vy > max_y { max_y = vy } }
+        for i in 0u64..sm.cutout.vertices.len() { let vy = sm.cutout.vertices[i].y; if vy < min_y { min_y = vy }; if vy > max_y { max_y = vy } }
+        for i in 0u64..sm.translucent.vertices.len() { let vy = sm.translucent.vertices[i].y; if vy < min_y { min_y = vy }; if vy > max_y { max_y = vy } }
+    }
+    PackedColUpload { col, stats, min_y, max_y, op: pack_pass_upload(sm.opaque), cut: pack_pass_upload(sm.cutout), tr: pack_pass_upload(sm.translucent) }
+}
+
+/// @derived net/minecraft/client/renderer/chunk/SectionRenderDispatcher
+priv fn upload_packed_pass(slot: u32, p: PackedPassUpload) needs { WgpuHost } {
+    if p.icount == 0u32 { let _ = WgpuHost.clear_mesh_slot(slot) }
+    else { let _ = WgpuHost.upload_mesh_slot(slot, p.verts.view_of(), p.inds.view_of(), p.icount, p.is_u16) }
+}
+
+/// @derived net/minecraft/client/renderer/chunk/SectionRenderDispatcher
+priv fn upload_packed_wave(mut world: VoxelWorld, built: [(ChunkColKey, SectionMeshes)]) -> u64
+    needs { std.tasks.Tasks, WgpuHost }
+{
+    if built.len() == 0u64 { return 0u64 }
+    let packed = std.tasks.par_map(built, { item => pack_col_upload(item.0, item.1) })
+    let uploaded: u64 = 0u64
+    for i in 0u64..packed.len() {
+        let p = packed[i]
+        let .Some(slots) = get_or_alloc_gpu_slots(mut world, p.col) else { continue }
+        world.chunk_stats.insert(p.col, p.stats)
+        let min_x = (p.col.cx * 16).to_f32(); let min_z = (p.col.cz * 16).to_f32()
+        upsert_slot_bounds(mut world, ChunkSlotBounds {
+            opaque_slot: slots.opaque_slot, cutout_slot: slots.cutout_slot, translucent_slot: slots.translucent_slot,
+            min_x, min_y: p.min_y, min_z, max_x: min_x + 16.0f32, max_y: p.max_y, max_z: min_z + 16.0f32,
+            has_opaque: p.op.icount > 0u32, has_cutout: p.cut.icount > 0u32, has_translucent: p.tr.icount > 0u32,
+        })
+        upload_packed_pass(slots.opaque_slot, p.op)
+        upload_packed_pass(slots.cutout_slot, p.cut)
+        upload_packed_pass(slots.translucent_slot, p.tr)
+        uploaded += 1u64
+    }
+    if uploaded > 0u64 { let _ = WgpuHost.flush_uploads() }
+    uploaded
+}
+
+/// Meshes all dirty chunk columns in parallel via `PoolTasks` in compact 64-chunk waves,
+/// packs GPU vertex/index buffers in parallel, uploads each dirty column's Opaque, Cutout,
+/// and Translucent GPU VBO/IBO slots, records its exact AABB for frustum culling, and
+/// refreshes the remote-entity & 3D dropped item slot if dirty.
 pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> (u64, u64)
     needs { std.tasks.Tasks, WgpuHost }
 {
@@ -1414,71 +1450,23 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
     let uploaded: u64 = 0u64
     let sections_meshed: u64 = 0u64
     let wave_sz: u64 = 64u64
-    let total_dirty = world.dirty_chunks.len()
-    if total_dirty <= wave_sz {
+    if world.dirty_chunks.len() <= wave_sz {
         let (built, wave_secs) = world.mesh_dirty_chunks_parallel(reg)
         sections_meshed += wave_secs
-        for i in 0u64..built.len() {
-            let (col, sm) = built[i]
-            let .Some(slots) = get_or_alloc_gpu_slots(mut world, col) else { continue }
-            let stats = ChunkRenderStats {
-                raw_exposed_faces: sm.opaque.raw_exposed_faces + sm.cutout.raw_exposed_faces + sm.translucent.raw_exposed_faces,
-                greedy_quads: sm.opaque.greedy_quads + sm.cutout.greedy_quads + sm.translucent.greedy_quads,
-                vertices: sm.opaque.vertices.len() + sm.cutout.vertices.len() + sm.translucent.vertices.len(),
-                indices: sm.opaque.indices.len() + sm.cutout.indices.len() + sm.translucent.indices.len(),
-                opaque_tris: sm.opaque.indices.len() / 3u64,
-                cutout_tris: sm.cutout.indices.len() / 3u64,
-                translucent_tris: sm.translucent.indices.len() / 3u64,
-            }
-            world.chunk_stats.insert(col, stats)
-            let bounds = compute_column_bounds_3pass(col, sm, slots)
-            upsert_slot_bounds(mut world, bounds)
-            upload_or_clear_slot(slots.opaque_slot, sm.opaque)
-            upload_or_clear_slot(slots.cutout_slot, sm.cutout)
-            upload_or_clear_slot(slots.translucent_slot, sm.translucent)
-            uploaded += 1u64
-        }
-        if uploaded > 0u64 {
-            let _ = WgpuHost.flush_uploads()
-        }
+        uploaded += upload_packed_wave(mut world, built.view_of())
     } else {
         flush_light_dirty_columns(mut world, reg)
         let dirty_slice = world.dirty_chunks.items_view()
         let dirty_cols: Vec<ChunkColKey> = Vec.with_capacity(dirty_slice.len())
-        for i in 0u64..dirty_slice.len() {
-            dirty_cols.push(dirty_slice[i])
-        }
-        for i in 0u64..dirty_cols.len() {
-            let _ = world.dirty_chunks.remove(dirty_cols[i])
-        }
+        for i in 0u64..dirty_slice.len() { dirty_cols.push(dirty_slice[i]) }
+        for i in 0u64..dirty_cols.len() { let _ = world.dirty_chunks.remove(dirty_cols[i]) }
         let offset: u64 = 0u64
         let n_dirty = dirty_cols.len()
         while offset < n_dirty {
             let end = if offset + wave_sz < n_dirty { offset + wave_sz } else { n_dirty }
             let (built, wave_secs) = mesh_chunk_columns_batch(mut world, dirty_cols.view_of()[offset..end], reg)
             sections_meshed += wave_secs
-            for i in 0u64..built.len() {
-                let (col, sm) = built[i]
-                let .Some(slots) = get_or_alloc_gpu_slots(mut world, col) else { continue }
-                let stats = ChunkRenderStats {
-                    raw_exposed_faces: sm.opaque.raw_exposed_faces + sm.cutout.raw_exposed_faces + sm.translucent.raw_exposed_faces,
-                    greedy_quads: sm.opaque.greedy_quads + sm.cutout.greedy_quads + sm.translucent.greedy_quads,
-                    vertices: sm.opaque.vertices.len() + sm.cutout.vertices.len() + sm.translucent.vertices.len(),
-                    indices: sm.opaque.indices.len() + sm.cutout.indices.len() + sm.translucent.indices.len(),
-                    opaque_tris: sm.opaque.indices.len() / 3u64,
-                    cutout_tris: sm.cutout.indices.len() / 3u64,
-                    translucent_tris: sm.translucent.indices.len() / 3u64,
-                }
-                world.chunk_stats.insert(col, stats)
-                let bounds = compute_column_bounds_3pass(col, sm, slots)
-                upsert_slot_bounds(mut world, bounds)
-                upload_or_clear_slot(slots.opaque_slot, sm.opaque)
-                upload_or_clear_slot(slots.cutout_slot, sm.cutout)
-                upload_or_clear_slot(slots.translucent_slot, sm.translucent)
-                uploaded += 1u64
-            }
-            // Flush wgpu staging buffers immediately after each 16-chunk wave so peak RAM stays tiny!
-            let _ = WgpuHost.flush_uploads()
+            uploaded += upload_packed_wave(mut world, built.view_of())
             offset = end
         }
     }
