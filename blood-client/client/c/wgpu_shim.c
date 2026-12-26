@@ -54,7 +54,7 @@ typedef struct { WGPUBuffer vbo, ibo; uint64_t vbo_offset, vbo_size, vbo_cap, ib
 typedef struct {
     WGPUInstance instance; WGPUAdapter adapter; WGPUDevice device; WGPUQueue queue; WGPUShaderModule shaders[NUM_SHADERS];
     WGPUBindGroupLayout bgl, main_bgl; WGPUPipelineLayout pipe_layout, main_pipe_layout;
-    WGPURenderPipeline shadow_opaque_pipeline, shadow_cutout_pipeline, sky_pipeline, pipeline, cutout_pipeline, translucent_pipeline, weather_pipeline, particle_pipeline, hud_pipeline;
+    WGPURenderPipeline shadow_opaque_pipeline, shadow_cutout_pipeline, sky_pipeline, pipeline, cutout_pipeline, translucent_pipeline, additive_pipeline, weather_pipeline, particle_pipeline, hud_pipeline;
     WGPUBuffer uniform_buf, readback_buf, unit_vbo[2], unit_ibo[2], inst_buf[2], hud_vbo, hud_ibo;
     uint32_t inst_count[2], hud_index_count, vbo_page_count, ibo_page_count, max_slot_used, width, height;
     uint64_t inst_cap[2], hud_vbo_cap, hud_ibo_cap, readback_size;
@@ -164,7 +164,7 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.main_bind_group) g_api.wgpuBindGroupRelease(g_host.main_bind_group); if (g_host.bind_group) g_api.wgpuBindGroupRelease(g_host.bind_group);
     if (g_host.shadow_sampler) g_api.wgpuSamplerRelease(g_host.shadow_sampler); if (g_host.sampler) g_api.wgpuSamplerRelease(g_host.sampler);
     if (g_host.shadow_view) g_api.wgpuTextureViewRelease(g_host.shadow_view); if (g_host.shadow_tex) g_api.wgpuTextureRelease(g_host.shadow_tex); if (g_host.atlas_view) g_api.wgpuTextureViewRelease(g_host.atlas_view); if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
-    WGPURenderPipeline pipes[] = { g_host.hud_pipeline, g_host.particle_pipeline, g_host.weather_pipeline, g_host.translucent_pipeline, g_host.cutout_pipeline, g_host.pipeline, g_host.sky_pipeline, g_host.shadow_cutout_pipeline, g_host.shadow_opaque_pipeline };
+    WGPURenderPipeline pipes[] = { g_host.hud_pipeline, g_host.particle_pipeline, g_host.weather_pipeline, g_host.additive_pipeline, g_host.translucent_pipeline, g_host.cutout_pipeline, g_host.pipeline, g_host.sky_pipeline, g_host.shadow_cutout_pipeline, g_host.shadow_opaque_pipeline };
     for (size_t i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) if (pipes[i]) g_api.wgpuRenderPipelineRelease(pipes[i]);
     if (g_host.main_pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.main_pipe_layout); if (g_host.pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.pipe_layout); if (g_host.main_bgl) g_api.wgpuBindGroupLayoutRelease(g_host.main_bgl); if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
     for (uint32_t i = 0; i < NUM_SHADERS; i++) if (g_host.shaders[i]) g_api.wgpuShaderModuleRelease(g_host.shaders[i]);
@@ -237,14 +237,14 @@ int32_t wgpu_host_build_pipelines(void) {
     WGPUFragmentState shcfrag = WGPU_FRAGMENT_STATE_INIT; shcfrag.module = g_host.shaders[1]; shcfrag.entryPoint = sv("fs_shadow_cutout");
     shop.vertex.entryPoint = sv("vs_shadow_cutout"); shop.vertex.buffers = &vox_vbl; shop.fragment = &shcfrag;
     if (!(g_host.shadow_cutout_pipeline = g_api.wgpuDeviceCreateRenderPipeline(g_host.device, &shop))) return -21;
-    WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
-    blend.color = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha };
-    blend.alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
+    WGPUBlendState blend = WGPU_BLEND_STATE_INIT, add_blend = WGPU_BLEND_STATE_INIT;
+    blend.color = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha }; blend.alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha };
+    add_blend.color = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_One }; add_blend.alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_Zero };
     g_host.sky_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[0], "vs_sky", "fs_sky", NULL, 0, WGPUCullMode_None, 0, WGPUCompareFunction_Always, NULL);
     g_host.pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_opaque", &vox_vbl, 1, WGPUCullMode_Back, 1, WGPUCompareFunction_Less, NULL);
     g_host.cutout_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_cutout", &vox_vbl, 1, WGPUCullMode_None, 1, WGPUCompareFunction_Less, NULL);
-    g_host.translucent_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_translucent", &vox_vbl, 1, WGPUCullMode_Back, 1, WGPUCompareFunction_Less, &blend);
-    if (!g_host.sky_pipeline || !g_host.pipeline || !g_host.cutout_pipeline || !g_host.translucent_pipeline) return -16;
+    g_host.translucent_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_translucent", &vox_vbl, 1, WGPUCullMode_Back, 1, WGPUCompareFunction_Less, &blend); g_host.additive_pipeline = make_color_pipe(g_host.main_pipe_layout, g_host.shaders[2], "vs_main", "fs_translucent", &vox_vbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_Less, &add_blend);
+    if (!g_host.sky_pipeline || !g_host.pipeline || !g_host.cutout_pipeline || !g_host.translucent_pipeline || !g_host.additive_pipeline) return -16;
     WGPUVertexAttribute iattrs[2] = { { NULL, WGPUVertexFormat_Float32x4, 0, 2 }, { NULL, WGPUVertexFormat_Float32x4, 16, 3 } };
     WGPUVertexAttribute w_vattrs[2] = { { NULL, WGPUVertexFormat_Float32x3, 0, 0 }, { NULL, WGPUVertexFormat_Float32x2, 12, 1 } };
     WGPUVertexBufferLayout w_vbls[2] = { WGPU_VERTEX_BUFFER_LAYOUT_INIT, WGPU_VERTEX_BUFFER_LAYOUT_INIT };
@@ -360,8 +360,8 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     if (g_host.pass_active[0]) draw_slot_list(pass, g_host.pass_lists[0], g_host.pass_counts[0]);
     if (g_host.cutout_pipeline && g_host.pass_counts[1] > 0) { g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.cutout_pipeline); draw_slot_list(pass, g_host.pass_lists[1], g_host.pass_counts[1]); }
     if (g_host.translucent_pipeline && g_host.pass_counts[2] > 0) { g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.translucent_pipeline); draw_slot_list(pass, g_host.pass_lists[2], g_host.pass_counts[2]); }
-    draw_instanced_unit(pass, g_host.weather_pipeline, g_host.unit_vbo[0], g_host.unit_ibo[0], g_host.inst_buf[0], 12, g_host.inst_count[0]);
-    draw_instanced_unit(pass, g_host.particle_pipeline, g_host.unit_vbo[1], g_host.unit_ibo[1], g_host.inst_buf[1], 6, g_host.inst_count[1]);
+    draw_instanced_unit(pass, g_host.weather_pipeline, g_host.unit_vbo[0], g_host.unit_ibo[0], g_host.inst_buf[0], 6, g_host.inst_count[0]);
+    if (g_host.additive_pipeline && g_host.meshes[4090u].active) { uint32_t wb_s = 4090u; g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.main_bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.additive_pipeline); draw_slot_list(pass, &wb_s, 1u); } draw_instanced_unit(pass, g_host.particle_pipeline, g_host.unit_vbo[1], g_host.unit_ibo[1], g_host.inst_buf[1], 6, g_host.inst_count[1]);
     MeshSlot *vm = &g_host.meshes[VIEWMODEL_GPU_SLOT];
     if (g_host.cutout_pipeline && vm->active && vm->vbo && vm->ibo && vm->index_count > 0) {
         g_api.wgpuRenderPassEncoderEnd(pass); g_api.wgpuRenderPassEncoderRelease(pass);

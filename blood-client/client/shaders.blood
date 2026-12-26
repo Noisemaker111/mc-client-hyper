@@ -453,8 +453,14 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
 @fragment fn fs_translucent(f: VOut) -> @location(0) vec4<f32> {
   if (f.tile_id == 4094u) {
     // Vanilla `LevelRenderer.renderWorldBorder`: tiled `misc/forcefield.png` (`SPRITE_WORLD_BORDER` at `(840, 1392)`),
-    // `0.5` repeats/block horizontally and vertically, tinted by `BorderStatus.getColor()` (`0x20A0FF`).
-    let wb_tile = fract(vec2<f32>((f.world_pos.x + f.world_pos.z) * 0.5, -f.world_pos.y * 0.5));
+    // exact per-wall UV sign (`maxX/minZ`: `-0.5`, `minX/maxZ`: `+0.5`) and `BorderStatus.getColor()` (`0x20A0FF`).
+    let nd = f.flags & 7u;
+    var wb_u: f32 = 0.0;
+    if (nd == 2u) { wb_u = -f.world_pos.z * 0.5 + f.uv.x; }
+    else if (nd == 3u) { wb_u = f.world_pos.z * 0.5 + f.uv.x; }
+    else if (nd == 4u) { wb_u = f.world_pos.x * 0.5 + f.uv.x; }
+    else { wb_u = -f.world_pos.x * 0.5 + f.uv.x; }
+    let wb_tile = fract(vec2<f32>(wb_u, -f.world_pos.y * 0.5));
     let wb_ah = max(u.atlas_info.y * 16.0, 1024.0);
     let wb_uv = (vec2<f32>(840.0, 1392.0) + wb_tile * 16.0) / vec2<f32>(1024.0, wb_ah);
     let wb_tex = textureSampleLevel(atlas_tex, atlas_samp, wb_uv, 0.0);
@@ -511,18 +517,12 @@ struct WOut {
   let phase = v.col_meta.z;
   let anim_t = u.weather_params.y;
   let wy = mix(v.col_bounds.y, v.col_bounds.w, v.local_pos.y);
-  var wp: vec3<f32>;
-  if (is_snow > 1.5) {
-    let span = (v.local_uv.x * 2.0 - 1.0) * v.col_meta.y;
-    if (is_snow < 2.5) {
-      wp = vec3<f32>(v.col_bounds.x + span, wy, v.col_bounds.z);
-    } else {
-      wp = vec3<f32>(v.col_bounds.x, wy, v.col_bounds.z + span);
-    }
-  } else {
-    let drift = select(0.0, sin(anim_t * 1.35 + phase * 6.28318 + wy * 0.15) * 0.24, is_snow > 0.5);
-    wp = vec3<f32>(v.col_bounds.x + v.local_pos.x + drift, wy, v.col_bounds.z + v.local_pos.z);
-  }
+  let drift = select(0.0, sin(anim_t * 1.35 + phase * 6.28318 + wy * 0.15) * 0.24, is_snow > 0.5);
+  let d_xz = v.col_bounds.xz - u.cam_pos.xz;
+  let d_len = max(length(d_xz), 0.001);
+  let rx = -d_xz.y / d_len;
+  let rz = d_xz.x / d_len;
+  let wp = vec3<f32>(v.col_bounds.x + rx * v.local_pos.x + drift, wy, v.col_bounds.z + rz * v.local_pos.x);
   o.clip = u.vp * vec4<f32>(wp, 1.0);
   o.local_u = v.local_uv.x;
   o.world_y = wy;
@@ -536,16 +536,6 @@ struct WOut {
   let phase = f.wmeta.z;
   let inst_alpha = f.wmeta.w;
   let ah = max(u.atlas_info.y * 16.0, 1024.0);
-  if (is_snow > 1.5) {
-    // Vanilla `LevelRenderer.renderWorldBorder`: tiled `misc/forcefield.png` (`SPRITE_WORLD_BORDER` at `(840, 1392)`),
-    // `depthMask(false)` via `weather_pipeline`, `0.5` repeats/block, `BorderStatus.STATIONARY` `0x20A0FF`.
-    let wb_tile = fract(vec2<f32>((f.world_xz.x + f.world_xz.y) * 0.5, -f.world_y * 0.5));
-    let wb_uv = (vec2<f32>(840.0, 1392.0) + wb_tile * 16.0) / vec2<f32>(1024.0, ah);
-    let wb_tex = textureSampleLevel(atlas_tex, atlas_samp, wb_uv, 0.0);
-    if (wb_tex.a < 0.05) { discard; }
-    let wb_col = vec3<f32>(32.0 / 255.0, 160.0 / 255.0, 1.0) * wb_tex.rgb;
-    return vec4<f32>(wb_col, clamp(wb_tex.a * inst_alpha, 0.0, 1.0));
-  }
   let anim_t = u.weather_params.y;
   let speed = select(3.1, 0.42, is_snow > 0.5);
   let v_rep = fract(f.world_y * 0.25 + anim_t * speed + phase);
@@ -713,23 +703,20 @@ priv fn push_u16s(mut out: std.bytes.Bytes, vals: [u16]) {
     }
 }
 
-/// Crossed-quad unit geometry for GPU-instanced weather curtains (8 verts x 20B, 12 u16 indices).
+/// Single radial quad unit geometry for GPU-instanced Vanilla weather curtains (4 verts x 20B, 6 u16 indices).
+/// Oriented tangentially in `vs_weather` via `rainSizeX = -dz/len`, `rainSizeZ = dx/len` (`LevelRenderer.<init>`).
 /// @derived net/minecraft/client/renderer/LevelRenderer.renderSnowAndRain
 pub fn build_weather_unit_mesh() -> (Vec<u8>, Vec<u8>) {
-    let v = std.bytes.Bytes.with_capacity(160u64)
-    let coords: [f32; 40] = [
-        -0.48f32, 0.0f32, -0.48f32, 0.0f32, 0.0f32,
-         0.48f32, 0.0f32,  0.48f32, 1.0f32, 0.0f32,
-         0.48f32, 1.0f32,  0.48f32, 1.0f32, 1.0f32,
-        -0.48f32, 1.0f32, -0.48f32, 0.0f32, 1.0f32,
-        -0.48f32, 0.0f32,  0.48f32, 0.0f32, 0.0f32,
-         0.48f32, 0.0f32, -0.48f32, 1.0f32, 0.0f32,
-         0.48f32, 1.0f32, -0.48f32, 1.0f32, 1.0f32,
-        -0.48f32, 1.0f32,  0.48f32, 0.0f32, 1.0f32,
+    let v = std.bytes.Bytes.with_capacity(80u64)
+    let coords: [f32; 20] = [
+        -0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+         0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32,
+         0.5f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32,
+        -0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32,
     ]
     push_f32s(mut v, coords)
-    let ind = std.bytes.Bytes.with_capacity(24u64)
-    let inds: [u16; 12] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16, 4u16, 5u16, 6u16, 4u16, 6u16, 7u16]
+    let ind = std.bytes.Bytes.with_capacity(12u64)
+    let inds: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
     push_u16s(mut ind, inds)
     (std.bytes.Bytes.into_vec(move v), std.bytes.Bytes.into_vec(move ind))
 }
