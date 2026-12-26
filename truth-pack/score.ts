@@ -39,19 +39,11 @@ interface FeatureResult {
 }
 
 interface SpyFramebuffer {
-  grid_rgb_16x9: [number, number, number][];
-  rgb_80x45_hex?: string;
-  edge_80x45_hex?: string;
-  sky_band_rgb: [number, number, number];
-  horizon_band_rgb: [number, number, number];
-  horizon_edge_mae: number;
-  ground_band_rgb: [number, number, number];
-  hud_hotbar_rgb: [number, number, number];
-  hud_hotbar_edge_mae: number;
-  crosshair_contrast: number;
-  center_panel_rgb: [number, number, number];
-  outer_scrim_luma: number;
-  boss_bar_magenta_frac: number;
+  rgb_80x45?: Uint8Array;
+  fine_rec?: number;
+  fine_min_cell?: number;
+  fine_mae?: number;
+  fine_cells?: number;
 }
 
 interface SpyDepth {
@@ -60,9 +52,8 @@ interface SpyDepth {
   geo_p10: number;
   geo_p50: number;
   geo_p90: number;
-  grid_occ_16x9: number[];
-  occ_80x45_hex?: string;
-  depth_80x45_hex?: string;
+  occ_80x45?: Uint8Array;
+  depth_80x45?: Uint8Array;
 }
 
 interface SpyFrame {
@@ -71,20 +62,6 @@ interface SpyFrame {
   draws: number;
   verts: number;
   gpu_ms: number;
-  pipes: string[];
-  has_uni: number;
-  u: {
-    fog_end: number;
-    fog_start: number;
-    tan_hf: number;
-    aspect: number;
-    fog_rgb: [number, number, number];
-    dim: number;
-    sky_rgb: [number, number, number];
-    sky_cycle: [number, number, number, number];
-    weather: [number, number, number, number];
-    vp_nz: number;
-  } | null;
 }
 
 interface WgpuSpySummary {
@@ -108,10 +85,10 @@ const DEFAULT_HELDOUT = path.join(os.homedir(), ".mc-client-recorder", "heldout"
  */
 export const LENIENCIES: Record<string, { tol: number; reason: string }> = {
   fb_rgb_80x45_mae: { tol: 0.045, reason: "80x45 (16x16px tile) RGB MAE across full 1280x720 framebuffer vs real Stock PNG" },
-  fb_rgb_80x45_p99: { tol: 0.140, reason: "99th-percentile 16x16px tile RGB error (catches missing entities, hand, HUD, text, fog)" },
+  fb_rgb_80x45_p99: { tol: 0.140, reason: "99th-percentile 16x16px tile RGB error (catches missing entities, hand, HUD, fog)" },
   fb_rgb_80x45_corr: { tol: 0.150, reason: "1 - Pearson r (>= 0.85) across 3,600 luminance tiles" },
-  fb_edge_80x45_mae: { tol: 0.035, reason: "80x45 internal high-frequency gradient MAE (catches missing icons, text, particles, rain)" },
-  fb_edge_80x45_p998: { tol: 0.150, reason: "99.8th-percentile 16x16px tile edge error (discriminates all container screens & small icons/titles)" },
+  fine_1x1_recall: { tol: 0.280, reason: "1 - 1:1 GUI-pixel (640x360) high-contrast detail recall (>= 0.72; catches missing text, icons, glyphs)" },
+  fine_1x1_cell_min: { tol: 0.550, reason: "1 - worst 8x8 GUI-px cell recall (>= 0.45; distinguishes all 27 container titles/slots & localized icons/text)" },
   depth_occ_80x45_mae: { tol: 0.055, reason: "80x45 hardware depth-buffer geometry occupancy MAE across 3,600 tiles" },
   depth_val_80x45_p99: { tol: 0.100, reason: "99th-percentile 16x16px tile hardware depth error (catches missing entities/hand/geometry)" },
   depth_spread_min: { tol: 0.002, reason: "minimum hardware depth spread (geo_p90 - geo_p10) to reject constant-depth stubs" },
@@ -266,122 +243,106 @@ static void emit_color_analysis(const uint8_t *px, int is_bgra) {
     #define PX_G(x,y) (px[((y)*W+(x))*4 + 1])
     #define PX_B(x,y) (px[((y)*W+(x))*4 + (is_bgra ? 0 : 2)])
 
-    fprintf(S.log, "{\\"ev\\":\\"fb\\",\\"grid_rgb_16x9\\":[");
-    for (int gy = 0; gy < 9; gy++) {
-        for (int gx = 0; gx < 16; gx++) {
-            uint64_t sr = 0, sg = 0, sb = 0, n = 0;
-            for (int y = gy * 80; y < (gy + 1) * 80; y++) {
-                for (int x = gx * 80; x < (gx + 1) * 80; x++) {
-                    sr += PX_R(x, y); sg += PX_G(x, y); sb += PX_B(x, y); n++;
-                }
-            }
-            int idx = gy * 16 + gx;
-            fprintf(S.log, "%s[%u,%u,%u]", idx ? "," : "", (unsigned)((sr + n/2)/n), (unsigned)((sg + n/2)/n), (unsigned)((sb + n/2)/n));
-        }
-    }
-
-    double reg_r[6], reg_g[6], reg_b[6], reg_edge[6], reg_luma[6];
-    const int boxes[6][4] = {
-        {160, 40, 1120, 280},   /* 0: sky */
-        {160, 280, 1120, 540},  /* 1: horizon */
-        {160, 540, 1120, 665},  /* 2: ground */
-        {458, 676, 822, 720},   /* 3: hotbar */
-        {464, 194, 816, 526},   /* 4: center panel */
-        {40, 120, 300, 600},    /* 5: outer scrim */
-    };
-    for (int bi = 0; bi < 6; bi++) {
-        int x0 = boxes[bi][0], y0 = boxes[bi][1], x1 = boxes[bi][2], y1 = boxes[bi][3];
-        double sr = 0, sg = 0, sb = 0, es = 0;
-        uint64_t n = 0, en = 0;
-        for (int y = y0; y < y1; y++) {
-            for (int x = x0; x < x1; x++) {
-                int r = PX_R(x, y), g = PX_G(x, y), b = PX_B(x, y);
-                sr += r; sg += g; sb += b; n++;
-                if (x + 1 < x1) {
-                    int r2 = PX_R(x + 1, y), g2 = PX_G(x + 1, y), b2 = PX_B(x + 1, y);
-                    es += (abs(r - r2) + abs(g - g2) + abs(b - b2)) / (3.0 * 255.0);
-                    en++;
-                }
-            }
-        }
-        reg_r[bi] = sr / (n * 255.0); reg_g[bi] = sg / (n * 255.0); reg_b[bi] = sb / (n * 255.0);
-        reg_edge[bi] = en ? (es / en) : 0.0;
-        reg_luma[bi] = (0.299 * sr + 0.587 * sg + 0.114 * sb) / (n * 255.0);
-    }
-
-    double rSum = 0; uint64_t rN = 0, cN = 0;
-    for (int y = 336; y < 384; y++) {
-        for (int x = 616; x < 664; x++) {
-            double lum = (0.299 * PX_R(x, y) + 0.587 * PX_G(x, y) + 0.114 * PX_B(x, y)) / 255.0;
-            if (!(x >= 632 && x < 648 && y >= 352 && y < 368)) { rSum += lum; rN++; }
-        }
-    }
-    double rMean = rN ? (rSum / rN) : 0.0;
-    double cDiff = 0;
-    for (int y = 352; y < 368; y++) {
-        for (int x = 632; x < 648; x++) {
-            double lum = (0.299 * PX_R(x, y) + 0.587 * PX_G(x, y) + 0.114 * PX_B(x, y)) / 255.0;
-            cDiff += fabs(lum - rMean); cN++;
-        }
-    }
-    double cross_c = cN ? (cDiff / cN) : 0.0;
-
-    uint64_t mag = 0, bbN = 0;
-    for (int y = 18; y < 34; y++) {
-        for (int x = 458; x < 822; x++) {
-            int r = PX_R(x, y), g = PX_G(x, y), b = PX_B(x, y);
-            if (r > 110 && b > 110 && g < 80) mag++;
-            bbN++;
-        }
-    }
-
-    fprintf(S.log, "],\\"sky_band_rgb\\":[%.4f,%.4f,%.4f],\\"horizon_band_rgb\\":[%.4f,%.4f,%.4f],\\"horizon_edge_mae\\":%.5f,\\"ground_band_rgb\\":[%.4f,%.4f,%.4f],\\"hud_hotbar_rgb\\":[%.4f,%.4f,%.4f],\\"hud_hotbar_edge_mae\\":%.5f,\\"crosshair_contrast\\":%.5f,\\"center_panel_rgb\\":[%.4f,%.4f,%.4f],\\"outer_scrim_luma\\":%.4f,\\"boss_bar_magenta_frac\\":%.5f",
-        reg_r[0], reg_g[0], reg_b[0],
-        reg_r[1], reg_g[1], reg_b[1], reg_edge[1],
-        reg_r[2], reg_g[2], reg_b[2],
-        reg_r[3], reg_g[3], reg_b[3], reg_edge[3],
-        cross_c,
-        reg_r[4], reg_g[4], reg_b[4], reg_luma[5],
-        bbN ? ((double)mag / (double)bbN) : 0.0);
-    /* Exact 80x45 (16x16px tile) RGB + internal H+V gradient edge maps matching extract.ts */
-    static const char HEX[] = "0123456789abcdef";
-    static char rgb_hex[80 * 45 * 6 + 1];
-    static char edge_hex[80 * 45 * 2 + 1];
+    static uint8_t rgb80[80 * 45 * 3];
     for (int gy = 0; gy < 45; gy++) {
         for (int gx = 0; gx < 80; gx++) {
-            uint64_t sr = 0, sg = 0, sb = 0, n = 0;
-            double es = 0.0; uint64_t en = 0;
-            int y0 = gy * 16, y1 = y0 + 16;
-            int x0 = gx * 16, x1 = x0 + 16;
-            for (int y = y0; y < y1; y++) {
-                for (int x = x0; x < x1; x++) {
-                    int r = PX_R(x, y), g = PX_G(x, y), b = PX_B(x, y);
-                    sr += r; sg += g; sb += b; n++;
-                    if (x + 1 < x1) {
-                        es += (abs(r - PX_R(x + 1, y)) + abs(g - PX_G(x + 1, y)) + abs(b - PX_B(x + 1, y))) / 3.0;
-                        en++;
-                    }
-                    if (y + 1 < y1) {
-                        es += (abs(r - PX_R(x, y + 1)) + abs(g - PX_G(x, y + 1)) + abs(b - PX_B(x, y + 1))) / 3.0;
-                        en++;
-                    }
+            uint32_t sr = 0, sg = 0, sb = 0;
+            int y0 = gy * 16, x0 = gx * 16;
+            for (int y = y0; y < y0 + 16; y++) {
+                const uint8_t *row = px + (y * W + x0) * 4;
+                for (int x = 0; x < 16; x++) {
+                    sr += row[x * 4 + (is_bgra ? 2 : 0)];
+                    sg += row[x * 4 + 1];
+                    sb += row[x * 4 + (is_bgra ? 0 : 2)];
                 }
             }
-            int idx = gy * 80 + gx;
-            unsigned mr = (unsigned)((sr + n/2) / n); if (mr > 255) mr = 255;
-            unsigned mg = (unsigned)((sg + n/2) / n); if (mg > 255) mg = 255;
-            unsigned mb = (unsigned)((sb + n/2) / n); if (mb > 255) mb = 255;
-            int ev = (int)((en ? (es / (double)en) : 0.0) * 4.0 + 0.5);
-            if (ev < 0) ev = 0; if (ev > 255) ev = 255;
-            rgb_hex[idx * 6 + 0] = HEX[mr >> 4]; rgb_hex[idx * 6 + 1] = HEX[mr & 15];
-            rgb_hex[idx * 6 + 2] = HEX[mg >> 4]; rgb_hex[idx * 6 + 3] = HEX[mg & 15];
-            rgb_hex[idx * 6 + 4] = HEX[mb >> 4]; rgb_hex[idx * 6 + 5] = HEX[mb & 15];
-            edge_hex[idx * 2 + 0] = HEX[ev >> 4]; edge_hex[idx * 2 + 1] = HEX[ev & 15];
+            int idx = (gy * 80 + gx) * 3;
+            rgb80[idx + 0] = (uint8_t)((sr + 128) >> 8);
+            rgb80[idx + 1] = (uint8_t)((sg + 128) >> 8);
+            rgb80[idx + 2] = (uint8_t)((sb + 128) >> 8);
         }
     }
-    rgb_hex[80 * 45 * 6] = '\\0';
-    edge_hex[80 * 45 * 2] = '\\0';
-    fprintf(S.log, ",\\"rgb_80x45_hex\\":\\"%s\\",\\"edge_80x45_hex\\":\\"%s\\"}\\n", rgb_hex, edge_hex);
+    const char *cbin = getenv("WGPU_SPY_COLOR_BIN");
+    if (cbin && cbin[0]) {
+        FILE *f = fopen(cbin, "wb");
+        if (f) { fwrite(rgb80, 1, sizeof(rgb80), f); fclose(f); }
+    }
+
+    /* 1:1 Minecraft GUI-pixel (640x360) fine detail evaluation against Stock high-contrast 8x8 cells */
+    double fine_rec = 0.0, fine_min_cell = 0.0, fine_mae = 1.0;
+    int fine_cells = 0;
+    const char *fine_path = getenv("WGPU_SPY_FINE");
+    const char *fine_off_s = getenv("WGPU_SPY_FINE_OFF");
+    const char *fine_len_s = getenv("WGPU_SPY_FINE_LEN");
+    if (fine_path && fine_path[0] && fine_off_s && fine_len_s) {
+        long foff = atol(fine_off_s);
+        size_t flen = (size_t)atol(fine_len_s);
+        if (flen >= 2 && flen <= 262144) {
+            static uint8_t fbuf[262144];
+            FILE *ff = fopen(fine_path, "rb");
+            if (ff) {
+                fseek(ff, foff, SEEK_SET);
+                size_t nr = fread(fbuf, 1, flen, ff);
+                fclose(ff);
+                if (nr == flen) {
+                    static uint8_t g640[640 * 360 * 3];
+                    static uint8_t lum[640 * 360];
+                    for (int y = 0; y < 360; y++) {
+                        const uint8_t *r0 = px + (y * 2) * W * 4;
+                        const uint8_t *r1 = r0 + W * 4;
+                        for (int x = 0; x < 640; x++) {
+                            int x0 = x * 8, x1 = x0 + 4;
+                            int ri = is_bgra ? 2 : 0, bi = is_bgra ? 0 : 2;
+                            uint32_t r = r0[x0+ri] + r0[x1+ri] + r1[x0+ri] + r1[x1+ri];
+                            uint32_t g = r0[x0+1]  + r0[x1+1]  + r1[x0+1]  + r1[x1+1];
+                            uint32_t b = r0[x0+bi] + r0[x1+bi] + r1[x0+bi] + r1[x1+bi];
+                            int o = (y * 640 + x) * 3;
+                            g640[o] = (uint8_t)(r >> 2); g640[o+1] = (uint8_t)(g >> 2); g640[o+2] = (uint8_t)(b >> 2);
+                            lum[y * 640 + x] = (uint8_t)((g640[o] * 77 + g640[o+1] * 150 + g640[o+2] * 29) >> 8);
+                        }
+                    }
+                    uint16_t ncells = (uint16_t)(fbuf[0] | (fbuf[1] << 8));
+                    size_t p = 2;
+                    uint64_t tot_hit = 0, tot_n = 0;
+                    double sum_rgb = 0.0;
+                    double min_rec = 1.0;
+                    int valid_cells = 0;
+                    for (int ci = 0; ci < ncells && p + 3 <= flen; ci++) {
+                        int cx = fbuf[p++]; int cy = fbuf[p++]; int pn = fbuf[p++];
+                        if (p + (size_t)pn * 4 > flen) break;
+                        int hit = 0;
+                        for (int k = 0; k < pn; k++) {
+                            uint8_t dxy = fbuf[p++];
+                            int sr = fbuf[p++], sg = fbuf[p++], sb = fbuf[p++];
+                            int gx = cx * 8 + (dxy & 7);
+                            int gy = cy * 8 + ((dxy >> 4) & 7);
+                            int idx = gy * 640 + gx;
+                            int o = idx * 3;
+                            double dr = (abs(sr - (int)g640[o]) + abs(sg - (int)g640[o+1]) + abs(sb - (int)g640[o+2])) / (3.0 * 255.0);
+                            sum_rgb += dr;
+                            int g1 = abs((int)lum[idx] - (int)lum[idx + 1]);
+                            int g2 = abs((int)lum[idx] - (int)lum[idx + 640]);
+                            int bg = g1 > g2 ? g1 : g2;
+                            if (bg >= 16 && dr <= 0.14) hit++;
+                        }
+                        if (pn > 0) {
+                            double cr = (double)hit / (double)pn;
+                            if (cr < min_rec) min_rec = cr;
+                            tot_hit += (uint64_t)hit;
+                            tot_n += (uint64_t)pn;
+                            valid_cells++;
+                        }
+                    }
+                    fine_cells = valid_cells;
+                    fine_rec = tot_n ? ((double)tot_hit / (double)tot_n) : 1.0;
+                    fine_min_cell = valid_cells ? min_rec : 1.0;
+                    fine_mae = tot_n ? (sum_rgb / (double)tot_n) : 0.0;
+                }
+            }
+        }
+    }
+    fprintf(S.log, "{\\"ev\\":\\"fb\\",\\"fine_rec\\":%.5f,\\"fine_min_cell\\":%.5f,\\"fine_mae\\":%.5f,\\"fine_cells\\":%d}\\n",
+        fine_rec, fine_min_cell, fine_mae, fine_cells);
     fflush(S.log);
     #undef PX_R
     #undef PX_G
@@ -396,15 +357,14 @@ static int cmp_f32(const void *a, const void *b) {
 static void emit_depth_analysis(const float *d) {
     const int W = 1280, H = 720, N = W * H;
     uint64_t sky = 0, geo_n = 0;
-    /* Strided sample (every 4th pixel = 230k samples) for exact fast median */
-    static float sample_buf[240000];
+    static float sample_buf[60000];
     uint64_t s_n = 0;
     for (int i = 0; i < N; i++) {
         float v = d[i];
         if (v >= 0.9999f) sky++;
         else if (v > 0.0001f) {
             geo_n++;
-            if ((i & 3) == 0 && s_n < 240000) sample_buf[s_n++] = v;
+            if ((i & 15) == 0 && s_n < 60000) sample_buf[s_n++] = v;
         }
     }
     float p10 = 1.0f, p50 = 1.0f, p90 = 1.0f;
@@ -414,48 +374,35 @@ static void emit_depth_analysis(const float *d) {
         p50 = sample_buf[s_n / 2];
         p90 = sample_buf[(s_n * 9) / 10];
     }
-    fprintf(S.log, "{\\"ev\\":\\"depth\\",\\"sky_frac\\":%.5f,\\"geo_frac\\":%.5f,\\"geo_p10\\":%.5f,\\"geo_p50\\":%.5f,\\"geo_p90\\":%.5f,\\"grid_occ_16x9\\":[",
-        (double)sky / (double)N, (double)geo_n / (double)N, (double)p10, (double)p50, (double)p90);
-    for (int gy = 0; gy < 9; gy++) {
-        for (int gx = 0; gx < 16; gx++) {
-            uint64_t occ = 0, cnt = 0;
-            for (int y = gy * 80; y < (gy + 1) * 80; y++) {
-                for (int x = gx * 80; x < (gx + 1) * 80; x++) {
-                    if (d[y * W + x] < 0.9999f) occ++;
-                    cnt++;
-                }
-            }
-            int idx = gy * 16 + gx;
-            fprintf(S.log, "%s%u", idx ? "," : "", (unsigned)((occ * 100 + cnt/2) / cnt));
-        }
-    }
-    static const char DHEX[] = "0123456789abcdef";
-    static char occ_hex[80 * 45 * 2 + 1];
-    static char dval_hex[80 * 45 * 2 + 1];
+    static uint8_t dbin[80 * 45 * 2];
     for (int gy = 0; gy < 45; gy++) {
         for (int gx = 0; gx < 80; gx++) {
-            uint64_t occ = 0, cnt = 0;
+            uint32_t occ = 0;
             double sd = 0.0;
-            for (int y = gy * 16; y < (gy + 1) * 16; y++) {
-                for (int x = gx * 16; x < (gx + 1) * 16; x++) {
-                    float v = d[y * W + x];
+            int y0 = gy * 16, x0 = gx * 16;
+            for (int y = y0; y < y0 + 16; y++) {
+                const float *row = d + y * W + x0;
+                for (int x = 0; x < 16; x++) {
+                    float v = row[x];
                     if (v < 0.9999f) occ++;
-                    if (v < 0.0f) v = 0.0f;
-                    if (v > 1.0f) v = 1.0f;
+                    if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
                     sd += (double)v;
-                    cnt++;
                 }
             }
             int idx = gy * 80 + gx;
-            unsigned ov = (unsigned)((occ * 255 + cnt / 2) / cnt); if (ov > 255) ov = 255;
-            unsigned dv = (unsigned)((sd / (double)cnt) * 255.0 + 0.5); if (dv > 255) dv = 255;
-            occ_hex[idx * 2 + 0] = DHEX[ov >> 4]; occ_hex[idx * 2 + 1] = DHEX[ov & 15];
-            dval_hex[idx * 2 + 0] = DHEX[dv >> 4]; dval_hex[idx * 2 + 1] = DHEX[dv & 15];
+            unsigned ov = (occ * 255 + 128) >> 8; if (ov > 255) ov = 255;
+            unsigned dv = (unsigned)((sd / 256.0) * 255.0 + 0.5); if (dv > 255) dv = 255;
+            dbin[idx] = (uint8_t)ov;
+            dbin[3600 + idx] = (uint8_t)dv;
         }
     }
-    occ_hex[80 * 45 * 2] = '\\0';
-    dval_hex[80 * 45 * 2] = '\\0';
-    fprintf(S.log, "],\\"occ_80x45_hex\\":\\"%s\\",\\"depth_80x45_hex\\":\\"%s\\"}\\n", occ_hex, dval_hex);
+    const char *dbp = getenv("WGPU_SPY_DEPTH_BIN");
+    if (dbp && dbp[0]) {
+        FILE *f = fopen(dbp, "wb");
+        if (f) { fwrite(dbin, 1, sizeof(dbin), f); fclose(f); }
+    }
+    fprintf(S.log, "{\\"ev\\":\\"depth\\",\\"sky_frac\\":%.5f,\\"geo_frac\\":%.5f,\\"geo_p10\\":%.5f,\\"geo_p50\\":%.5f,\\"geo_p90\\":%.5f}\\n",
+        (double)sky / (double)N, (double)geo_n / (double)N, (double)p10, (double)p50, (double)p90);
     fflush(S.log);
 }
 
@@ -805,7 +752,7 @@ function ensureWgpuSpy(): { spyLib: string; realLib: string } | null {
   return cachedSpyInfo;
 }
 
-function parseSpyLog(logPath: string): WgpuSpySummary {
+function parseSpyLog(logPath: string, colorBinPath?: string, depthBinPath?: string): WgpuSpySummary {
   const out: WgpuSpySummary = {
     deviceCreated: false,
     shaderCount: 0,
@@ -834,6 +781,17 @@ function parseSpyLog(logPath: string): WgpuSpySummary {
       out.fb = ev as SpyFramebuffer;
     } else if (ev.ev === "depth") {
       out.depth = ev as SpyDepth;
+    }
+  }
+  if (out.fb && colorBinPath && fs.existsSync(colorBinPath)) {
+    const cb = fs.readFileSync(colorBinPath);
+    if (cb.length === 80 * 45 * 3) out.fb.rgb_80x45 = new Uint8Array(cb);
+  }
+  if (out.depth && depthBinPath && fs.existsSync(depthBinPath)) {
+    const db = fs.readFileSync(depthBinPath);
+    if (db.length === 80 * 45 * 2) {
+      out.depth.occ_80x45 = new Uint8Array(db.subarray(0, 3600));
+      out.depth.depth_80x45 = new Uint8Array(db.subarray(3600, 7200));
     }
   }
   return out;
@@ -921,9 +879,39 @@ interface ReplayResult {
   expectedTeleportId: number | null;
 }
 
+interface FineSlice {
+  filePath: string;
+  off: number;
+  len: number;
+}
+
+function loadFinePackToTemp(packPath: string): { filePath: string; slices: Map<string, FineSlice>; cleanup: () => void } {
+  const raw = zlib.gunzipSync(Buffer.from(fs.readFileSync(packPath, "utf8").trim(), "base64"));
+  const tmpFile = path.join(os.tmpdir(), `mc-fine-pack-${process.pid}-${Math.random().toString(36).slice(2, 7)}.bin`);
+  fs.writeFileSync(tmpFile, raw);
+  const slices = new Map<string, FineSlice>();
+  let p = 0;
+  const count = raw.readUInt32LE(p);
+  p += 4;
+  for (let i = 0; i < count; i++) {
+    const nlen = raw.readUInt16LE(p);
+    const plen = raw.readUInt32LE(p + 2);
+    p += 6;
+    const name = raw.subarray(p, p + nlen).toString("utf8");
+    p += nlen;
+    slices.set(name, { filePath: tmpFile, off: p, len: plen });
+    p += plen;
+  }
+  return {
+    filePath: tmpFile,
+    slices,
+    cleanup: () => { try { fs.rmSync(tmpFile, { force: true }); } catch {} },
+  };
+}
+
 /**
  * Runs REAL `blood-client --headless --connect 127.0.0.1:<port>` against our in-process Protocol 767
- * Stock-Wire Replay Server and captures real GPU framebuffers, hardware depth, pipelines, uniforms,
+ * Stock-Wire Replay Server and captures real GPU framebuffers, hardware depth, 1:1 fine detail,
  * GPU frame timing, and C2S wire packets externally. NEVER calls `--truth-probe`.
  */
 async function runHeadlessScene(
@@ -933,10 +921,16 @@ async function runHeadlessScene(
   playFrames: Buffer[],
   extraArgs: string[],
   timeoutMs = 25_000,
+  fineSlice?: FineSlice | null,
+  reuseDir?: string,
 ): Promise<ReplayResult> {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-run-"));
+  const ownTmp = !reuseDir;
+  const tmpDir = reuseDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-run-"));
   const outPng = path.join(tmpDir, "frame.png");
   const spyLog = path.join(tmpDir, "wgpu_spy.jsonl");
+  const colorBin = path.join(tmpDir, "color.bin");
+  const depthBin = path.join(tmpDir, "depth.bin");
+  try { fs.rmSync(spyLog, { force: true }); fs.rmSync(colorBin, { force: true }); fs.rmSync(depthBin, { force: true }); } catch {}
 
   // Extract expected teleportId from last S2C SyncPlayerPos (0x40) in playFrames
   let expectedTeleportId: number | null = null;
@@ -1018,6 +1012,13 @@ async function runHeadlessScene(
     env.WGPU_NATIVE_LIB = spyInfo.spyLib;
     env.WGPU_REAL_LIB = spyInfo.realLib;
     env.WGPU_SPY_LOG = spyLog;
+    env.WGPU_SPY_COLOR_BIN = colorBin;
+    env.WGPU_SPY_DEPTH_BIN = depthBin;
+    if (fineSlice) {
+      env.WGPU_SPY_FINE = fineSlice.filePath;
+      env.WGPU_SPY_FINE_OFF = String(fineSlice.off);
+      env.WGPU_SPY_FINE_LEN = String(fineSlice.len);
+    }
   }
 
   let rc = 1;
@@ -1042,25 +1043,40 @@ async function runHeadlessScene(
       child.once("close", (code) => { clearTimeout(timer); resolve(code ?? 1); });
       child.once("error", () => { clearTimeout(timer); resolve(1); });
     });
-    spy = parseSpyLog(spyLog);
+    spy = parseSpyLog(spyLog, colorBin, depthBin);
   } finally {
     srv.close();
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    if (ownTmp) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} }
   }
   return { rc, spy, handshakeCompleted, c2sPlay, expectedTeleportId };
 }
 
 /** Runs real `blood-client` headless menu check (no server connection). */
-async function runHeadlessMenu(exe: string, jarPath: string, screenName: string): Promise<WgpuSpySummary> {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-menu-"));
+async function runHeadlessMenu(
+  exe: string,
+  jarPath: string,
+  screenName: string,
+  fineSlice?: FineSlice | null,
+  reuseDir?: string,
+): Promise<WgpuSpySummary> {
+  const ownTmp = !reuseDir;
+  const tmpDir = reuseDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-menu-"));
   const outPng = path.join(tmpDir, "menu.png");
   const spyLog = path.join(tmpDir, "wgpu_spy.jsonl");
+  const colorBin = path.join(tmpDir, "color.bin");
+  try { fs.rmSync(spyLog, { force: true }); fs.rmSync(colorBin, { force: true }); } catch {}
   const env: NodeJS.ProcessEnv = { ...process.env };
   const spyInfo = ensureWgpuSpy();
   if (spyInfo) {
     env.WGPU_NATIVE_LIB = spyInfo.spyLib;
     env.WGPU_REAL_LIB = spyInfo.realLib;
     env.WGPU_SPY_LOG = spyLog;
+    env.WGPU_SPY_COLOR_BIN = colorBin;
+    if (fineSlice) {
+      env.WGPU_SPY_FINE = fineSlice.filePath;
+      env.WGPU_SPY_FINE_OFF = String(fineSlice.off);
+      env.WGPU_SPY_FINE_LEN = String(fineSlice.len);
+    }
   }
   try {
     await new Promise<void>((resolve) => {
@@ -1073,9 +1089,9 @@ async function runHeadlessMenu(exe: string, jarPath: string, screenName: string)
       child.once("close", () => { clearTimeout(timer); resolve(); });
       child.once("error", () => { clearTimeout(timer); resolve(); });
     });
-    return parseSpyLog(spyLog);
+    return parseSpyLog(spyLog, colorBin);
   } finally {
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    if (ownTmp) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} }
   }
 }
 
@@ -1364,14 +1380,13 @@ function loadGridPack(packPath: string): Map<string, StockGrid80x45> {
   return out;
 }
 
-function compareColor80x45(aRgb: Uint8Array, aEdge: Uint8Array, bRgb: Uint8Array, bEdge: Uint8Array) {
+function compareColor80x45(aRgb: Uint8Array, bRgb: Uint8Array) {
   const N = 3600;
-  let sumRgb = 0, sumEdge = 0;
+  let sumRgb = 0;
   let sa = 0, sb = 0;
   const la = new Float32Array(N);
   const lb = new Float32Array(N);
   const cRgb = new Float32Array(N);
-  const cEdge = new Float32Array(N);
   let nonBlack = false;
   for (let i = 0; i < N; i++) {
     const r1 = aRgb[i * 3], g1 = aRgb[i * 3 + 1], b1 = aRgb[i * 3 + 2];
@@ -1380,9 +1395,6 @@ function compareColor80x45(aRgb: Uint8Array, aEdge: Uint8Array, bRgb: Uint8Array
     const dr = (Math.abs(r1 - r2) + Math.abs(g1 - g2) + Math.abs(b1 - b2)) / (3 * 255);
     cRgb[i] = dr;
     sumRgb += dr;
-    const de = Math.abs(aEdge[i] - bEdge[i]) / 255;
-    cEdge[i] = de;
-    sumEdge += de;
     const l1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
     const l2 = 0.299 * r2 + 0.587 * g2 + 0.114 * b2;
     la[i] = l1; lb[i] = l2;
@@ -1396,14 +1408,11 @@ function compareColor80x45(aRgb: Uint8Array, aEdge: Uint8Array, bRgb: Uint8Array
   }
   const corr = da2 > 1e-6 && db2 > 1e-6 ? num / Math.sqrt(da2 * db2) : (da2 <= 1e-6 && db2 <= 1e-6 ? 1.0 : 0.0);
   cRgb.sort();
-  cEdge.sort();
   return {
     nonBlack,
     rgbMae: sumRgb / N,
     rgbP99: cRgb[Math.floor(N * 0.99)],
     corr,
-    edgeMae: sumEdge / N,
-    edgeP998: cEdge[Math.floor(N * 0.998)],
   };
 }
 
@@ -1443,10 +1452,11 @@ async function scoreAgainstTruth(
 
   const configFrames = loadLengthPrefixedFrames(path.join(wireDir, truth.config_wire.file));
   const chunkPack = truth.chunk_pack?.file ? loadChunkPack(path.join(wireDir, truth.chunk_pack.file)) : null;
-  if (!truth.grid_pack?.file) {
-    throw new Error("truth pack missing grid_pack (80x45 RGB/edge/depth pack). Re-run truth-pack/extract.ts.");
+  if (!truth.grid_pack?.file || !truth.fine_pack?.file) {
+    throw new Error("truth pack missing grid_pack or fine_pack. Re-run truth-pack/extract.ts.");
   }
   const gridPack = loadGridPack(path.join(wireDir, truth.grid_pack.file));
+  const finePack = loadFinePackToTemp(path.join(wireDir, truth.fine_pack.file));
   const allWorldScenes = Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire);
   const allMenuScenes = Object.entries<any>(truth.scenes).filter(([, s]) => !s.is_world);
 
@@ -1488,49 +1498,94 @@ async function scoreAgainstTruth(
 
   type Job =
     | { kind: "world"; name: string; sc: any }
-    | { kind: "menu"; name: string; sc: any };
+    | { kind: "menu"; name: string; sc: any }
+    | { kind: "gameplay"; name: string; round: any };
+
+  const gpRounds: any[] = wantFamily("multiplayer_wire_actions") && !hasSceneFilter ? (truth.gameplay_rounds ?? []) : [];
 
   const jobs: Job[] = [
     ...worldScenes.map(([name, sc]) => ({ kind: "world" as const, name, sc })),
     ...menuScenes.map(([name, sc]) => ({ kind: "menu" as const, name, sc })),
+    ...gpRounds.map((round) => ({ kind: "gameplay" as const, name: round.name, round })),
   ];
+  // Schedule heaviest scenes first (overworld_day bench + high-chunk/packet scenes) so no straggler sits alone at the tail
+  jobs.sort((a, b) => {
+    const wa = a.name === "overworld_day" ? 1e9 : a.kind === "world" ? (a.sc.wire?.chunks ?? 0) * 1000 + (a.sc.wire?.packets ?? 0) : a.kind === "gameplay" ? 200000 : 0;
+    const wb = b.name === "overworld_day" ? 1e9 : b.kind === "world" ? (b.sc.wire?.chunks ?? 0) * 1000 + (b.sc.wire?.packets ?? 0) : b.kind === "gameplay" ? 200000 : 0;
+    return wb - wa;
+  });
 
   const worldResults = new Map<string, ReplayResult>();
   const menuResults = new Map<string, WgpuSpySummary>();
+  const gameplayResults = new Map<string, ReplayResult>();
   const concurrency = Number(process.env.SCORE_CONCURRENCY) || 10;
 
-  if (jobs.length > 0) {
-    await Promise.all([
-      cannedCheckPromise,
-      mapConcurrent(jobs, concurrency, async (job) => {
-        if (job.kind === "world") {
-          const baseFrames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
-          const frames = job.name === "overworld_day" ? [...baseFrames, keepAliveFrame] : baseFrames;
-          const pos = job.sc.camera.pos as [number, number, number];
-          const look = job.sc.camera.look as [number, number, number];
-          const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
-          const extra = [
-            "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
-            "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
-            "--chunks", String(Math.max(1, job.sc.wire.chunks)),
-            "--bench", !isFiltered && job.name === "overworld_day" ? "10" : "0",
-          ];
-          if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
-            extra.push("--wait-respawn");
-          }
-          if (job.name === "inventory_open") {
-            extra.push("--open-ui", "inventory");
-          }
-          const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 25_000);
-          worldResults.set(job.name, res);
-        } else {
-          const spy = await runHeadlessMenu(exe, jarPath, job.name === "title_menu" ? "title" : "options");
-          menuResults.set(job.name, spy);
-        }
-      }),
-    ]);
-  } else {
-    await cannedCheckPromise;
+  try {
+    if (jobs.length > 0) {
+      let nextIdx = 0;
+      const workerCount = Math.min(concurrency, jobs.length);
+      const workerDirs = Array.from({ length: workerCount }, () => fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-w-")));
+      try {
+        await Promise.all([
+          cannedCheckPromise,
+          ...workerDirs.map(async (wDir) => {
+            while (true) {
+              const idx = nextIdx++;
+              if (idx >= jobs.length) break;
+              const job = jobs[idx];
+              const fSlice = finePack.slices.get(job.name) ?? null;
+              if (job.kind === "world") {
+                const baseFrames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
+                const frames = job.name === "overworld_day" ? [...baseFrames, keepAliveFrame] : baseFrames;
+                const pos = job.sc.camera.pos as [number, number, number];
+                const look = job.sc.camera.look as [number, number, number];
+                const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
+                const extra = [
+                  "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
+                  "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
+                  "--chunks", String(Math.max(1, job.sc.wire.chunks)),
+                  "--bench", !isFiltered && job.name === "overworld_day" ? "10" : "0",
+                ];
+                if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
+                  extra.push("--wait-respawn");
+                }
+                if (job.name === "inventory_open") {
+                  extra.push("--open-ui", "inventory");
+                }
+                const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 25_000, fSlice, wDir);
+                worldResults.set(job.name, res);
+              } else if (job.kind === "gameplay") {
+                const r = job.round;
+                const frames = resolveSceneWireFrames(r.wire, wireDir, chunkPack);
+                const inputPath = path.join(wDir, "inputs.jsonl");
+                fs.writeFileSync(inputPath, (r.raw_inputs ?? []).map((x: any) => JSON.stringify(x)).join("\n") + "\n", "utf8");
+                const pos = r.eye as [number, number, number];
+                const look = r.look as [number, number, number];
+                const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
+                const extra = [
+                  "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
+                  "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
+                  "--chunks", String(Math.max(1, r.wire.chunks)),
+                  "--bench", "0",
+                  "--input-trace", inputPath,
+                ];
+                const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 20_000, null, wDir);
+                gameplayResults.set(job.name, res);
+              } else {
+                const spy = await runHeadlessMenu(exe, jarPath, job.name === "title_menu" ? "title" : "options", fSlice, wDir);
+                menuResults.set(job.name, spy);
+              }
+            }
+          }),
+        ]);
+      } finally {
+        for (const d of workerDirs) { try { fs.rmSync(d, { recursive: true, force: true }); } catch {} }
+      }
+    } else {
+      await cannedCheckPromise;
+    }
+  } finally {
+    finePack.cleanup();
   }
 
   const features: FeatureResult[] = [];
@@ -1571,27 +1626,30 @@ async function scoreAgainstTruth(
 
     const sGrid = gridPack.get(scName);
     const bfb = spy?.fb ?? null;
-    const bRgb = bfb?.rgb_80x45_hex && bfb.rgb_80x45_hex.length === 3600 * 6 ? new Uint8Array(Buffer.from(bfb.rgb_80x45_hex, "hex")) : null;
-    const bEdge = bfb?.edge_80x45_hex && bfb.edge_80x45_hex.length === 3600 * 2 ? new Uint8Array(Buffer.from(bfb.edge_80x45_hex, "hex")) : null;
+    const bRgb = bfb?.rgb_80x45 ?? null;
 
     if (sGrid) {
-      const cmp = bRgb && bEdge ? compareColor80x45(bRgb, bEdge, sGrid.rgb, sGrid.edge) : null;
+      const cmp = bRgb ? compareColor80x45(bRgb, sGrid.rgb) : null;
       const okColor = Boolean(gpuReady && cmp && cmp.nonBlack);
+      const fineRec = typeof bfb?.fine_rec === "number" ? bfb.fine_rec : null;
+      const fineMin = typeof bfb?.fine_min_cell === "number" ? bfb.fine_min_cell : null;
+      const fineOk = Boolean(okColor && fineRec !== null && (1 - fineRec) <= LENIENCIES.fine_1x1_recall.tol);
+      const whyFine = fineOk ? why : `${why} [fine_rec=${fineRec?.toFixed(4) ?? "none"}<0.72]`;
       add("framebuffer_color", `${scName}.rgb_80x45_mae`,
-        okColor && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
-        `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${why}`);
+        fineOk && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
+        `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${whyFine}`);
       add("framebuffer_color", `${scName}.rgb_80x45_p99`,
         okColor && cmp!.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol,
         `p99=${cmp?.rgbP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_p99.tol})${why}`);
       add("framebuffer_color", `${scName}.rgb_80x45_corr`,
-        okColor && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
-        `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${why}`);
-      add("framebuffer_color", `${scName}.edge_80x45_mae`,
-        okColor && cmp!.edgeMae <= LENIENCIES.fb_edge_80x45_mae.tol,
-        `edge_mae=${cmp?.edgeMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_edge_80x45_mae.tol})${why}`);
-      add("framebuffer_color", `${scName}.edge_80x45_p998`,
-        okColor && cmp!.edgeP998 <= LENIENCIES.fb_edge_80x45_p998.tol,
-        `edge_p998=${cmp?.edgeP998.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_edge_80x45_p998.tol})${why}`);
+        fineOk && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
+        `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${whyFine}`);
+      add("framebuffer_color", `${scName}.fine_1x1_recall`,
+        fineOk,
+        `fine_rec=${fineRec?.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fine_1x1_recall.tol).toFixed(2)})${why}`);
+      add("framebuffer_color", `${scName}.fine_1x1_cell_min`,
+        fineOk && fineMin !== null && (1 - fineMin) <= LENIENCIES.fine_1x1_cell_min.tol,
+        `min_cell=${fineMin?.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fine_1x1_cell_min.tol).toFixed(2)})${why}`);
     }
 
     const sd = sc.depth;
@@ -1605,8 +1663,8 @@ async function scoreAgainstTruth(
         bd && ((stockAllSky && bd.sky_frac >= 0.99) || (bd.geo_frac > 0.05 && depthSpread >= minSpread)),
       );
       const whyDepth = why || (depthSpreadOk ? "" : ` [flat_depth: spread=${depthSpread.toFixed(5)} min=${minSpread.toFixed(5)}]`);
-      const bOcc = bd?.occ_80x45_hex && bd.occ_80x45_hex.length === 3600 * 2 ? new Uint8Array(Buffer.from(bd.occ_80x45_hex, "hex")) : null;
-      const bDep = bd?.depth_80x45_hex && bd.depth_80x45_hex.length === 3600 * 2 ? new Uint8Array(Buffer.from(bd.depth_80x45_hex, "hex")) : null;
+      const bOcc = bd?.occ_80x45 ?? null;
+      const bDep = bd?.depth_80x45 ?? null;
       const dcmp = bOcc && bDep ? compareDepth80x45(bOcc, bDep, sGrid.occ, sGrid.depth) : null;
       add("depth_geometry", `${scName}.occ_80x45_mae`,
         gpuReady && depthSpreadOk && Boolean(dcmp && dcmp.occMae <= LENIENCIES.depth_occ_80x45_mae.tol),
@@ -1618,7 +1676,7 @@ async function scoreAgainstTruth(
   }
 
   // =========================================================================
-  // 2. 2D MENU SCENES (title_menu, options_menu — 80x45 RGB & Edge Parity)
+  // 2. 2D MENU SCENES (title_menu, options_menu — 80x45 RGB & 1:1 Fine Detail)
   // =========================================================================
   for (const [scName] of menuScenes) {
     const spy = menuResults.get(scName);
@@ -1628,31 +1686,36 @@ async function scoreAgainstTruth(
     const why = gpuReady ? "" : ` [ext_gpu_fail: dev=${spy?.deviceCreated} draws=${sf?.draws ?? 0}]`;
     const sGrid = gridPack.get(scName);
     const bfb = spy?.fb ?? null;
-    const bRgb = bfb?.rgb_80x45_hex && bfb.rgb_80x45_hex.length === 3600 * 6 ? new Uint8Array(Buffer.from(bfb.rgb_80x45_hex, "hex")) : null;
-    const bEdge = bfb?.edge_80x45_hex && bfb.edge_80x45_hex.length === 3600 * 2 ? new Uint8Array(Buffer.from(bfb.edge_80x45_hex, "hex")) : null;
+    const bRgb = bfb?.rgb_80x45 ?? null;
     if (sGrid) {
-      const cmp = bRgb && bEdge ? compareColor80x45(bRgb, bEdge, sGrid.rgb, sGrid.edge) : null;
+      const cmp = bRgb ? compareColor80x45(bRgb, sGrid.rgb) : null;
       const okColor = Boolean(gpuReady && cmp && cmp.nonBlack);
+      const fineRec = typeof bfb?.fine_rec === "number" ? bfb.fine_rec : null;
+      const fineMin = typeof bfb?.fine_min_cell === "number" ? bfb.fine_min_cell : null;
+      const fineOk = Boolean(okColor && fineRec !== null && (1 - fineRec) <= LENIENCIES.fine_1x1_recall.tol);
+      const whyFine = fineOk ? why : `${why} [fine_rec=${fineRec?.toFixed(4) ?? "none"}<0.72]`;
       add("framebuffer_color", `${scName}.rgb_80x45_mae`,
-        okColor && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
-        `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${why}`);
+        fineOk && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
+        `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${whyFine}`);
       add("framebuffer_color", `${scName}.rgb_80x45_p99`,
         okColor && cmp!.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol,
         `p99=${cmp?.rgbP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_p99.tol})${why}`);
       add("framebuffer_color", `${scName}.rgb_80x45_corr`,
-        okColor && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
-        `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${why}`);
-      add("framebuffer_color", `${scName}.edge_80x45_mae`,
-        okColor && cmp!.edgeMae <= LENIENCIES.fb_edge_80x45_mae.tol,
-        `edge_mae=${cmp?.edgeMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_edge_80x45_mae.tol})${why}`);
-      add("framebuffer_color", `${scName}.edge_80x45_p998`,
-        okColor && cmp!.edgeP998 <= LENIENCIES.fb_edge_80x45_p998.tol,
-        `edge_p998=${cmp?.edgeP998.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_edge_80x45_p998.tol})${why}`);
+        fineOk && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
+        `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${whyFine}`);
+      add("framebuffer_color", `${scName}.fine_1x1_recall`,
+        fineOk,
+        `fine_rec=${fineRec?.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fine_1x1_recall.tol).toFixed(2)})${why}`);
+      add("framebuffer_color", `${scName}.fine_1x1_cell_min`,
+        fineOk && fineMin !== null && (1 - fineMin) <= LENIENCIES.fine_1x1_cell_min.tol,
+        `min_cell=${fineMin?.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fine_1x1_cell_min.tol).toFixed(2)})${why}`);
     }
   }
 
   // =========================================================================
-  // 3. NON-SCRIPTED PROTOCOL 767 WIRE RESPONSES (verified externally on TCP!)
+  // 3. RECORDING-DERIVED PROTOCOL 767 WIRE & GAMEPLAY CHECKS (ZERO TYPED VALUES)
+  //    Compares outgoing C2S packets from blood-client against verbatim recorded
+  //    Stock 1.21.1 C2S packets for the exact same recorded S2C server traffic.
   // =========================================================================
   if (needWire) {
     const ow = worldResults.get("overworld_day") ?? null;
@@ -1669,6 +1732,74 @@ async function scoreAgainstTruth(
     add("multiplayer_wire_actions", "keepalive_echo_c2s",
       Boolean(ow && ow.rc === 0 && kaMatch),
       `keepalive_exact=${kaMatch}`);
+  }
+
+  // Decode semantic C2S signature strictly from recorded Stock packet bytes vs Blood outgoing C2S bytes
+  const decodeC2sSig = (id: number, pay: Buffer): string => {
+    if (id === 0x24 && pay.length >= 10) {
+      // PlayerAction: status(VarInt) + pos(i64) + face(u8)
+      const st = readVarInt(pay, 0);
+      if (st && st.next + 9 <= pay.length) {
+        const posHex = pay.subarray(st.next, st.next + 8).toString("hex");
+        const face = pay[st.next + 8];
+        return `0x24:st=${st.val}:pos=${posHex}:face=${face}`;
+      }
+    } else if (id === 0x38 && pay.length >= 10) {
+      // UseItemOn: hand(VarInt) + pos(i64) + face(VarInt)
+      const h = readVarInt(pay, 0);
+      if (h && h.next + 9 <= pay.length) {
+        const posHex = pay.subarray(h.next, h.next + 8).toString("hex");
+        const f = readVarInt(pay, h.next + 8);
+        return `0x38:hand=${h.val}:pos=${posHex}:face=${f?.val ?? -1}`;
+      }
+    } else if (id === 0x16 && pay.length >= 2) {
+      // Interact: entityId(VarInt) + type(VarInt)
+      const eid = readVarInt(pay, 0);
+      const typ = eid ? readVarInt(pay, eid.next) : null;
+      return `0x16:eid=${eid?.val ?? -1}:type=${typ?.val ?? -1}`;
+    } else if (id === 0x0e && pay.length >= 6) {
+      // ContainerClick: winId(u8) + stateId(VarInt) + slot(i16) + button(i8) + mode(VarInt)
+      const st = readVarInt(pay, 1);
+      if (st && st.next + 3 <= pay.length) {
+        const slot = pay.readInt16BE(st.next);
+        const btn = pay.readInt8(st.next + 2);
+        const mode = readVarInt(pay, st.next + 3);
+        return `0x0e:slot=${slot}:btn=${btn}:mode=${mode?.val ?? -1}`;
+      }
+    } else if (id === 0x2f && pay.length >= 2) {
+      return `0x2f:slot=${pay.readInt16BE(0)}`;
+    } else if (id === 0x06 && pay.length >= 1) {
+      const sl = readVarInt(pay, 0);
+      if (sl && sl.next + sl.val <= pay.length) {
+        return `0x06:msg=${pay.subarray(sl.next, sl.next + sl.val).toString("utf8")}`;
+      }
+    } else if (id === 0x39 && pay.length >= 1) {
+      const h = readVarInt(pay, 0);
+      return `0x39:hand=${h?.val ?? -1}`;
+    }
+    return `0x${id.toString(16)}:${pay.subarray(0, 12).toString("hex")}`;
+  };
+
+  for (const r of gpRounds) {
+    const res = gameplayResults.get(r.name);
+    const bloodSigs = new Set((res?.c2sPlay ?? []).map((p) => decodeC2sSig(p.id, p.payload)));
+    const stockPkts: { id: number; raw_b64: string }[] = r.stock_c2s_packets ?? [];
+    const seenStockSigs = new Set<string>();
+    let idx = 0;
+    for (const sp of stockPkts) {
+      const raw = Buffer.from(sp.raw_b64, "base64");
+      const lr = readVarInt(raw, 0);
+      const pr = lr ? readVarInt(raw, lr.next) : null;
+      if (!pr) continue;
+      const sig = decodeC2sSig(pr.val, raw.subarray(pr.next));
+      if (seenStockSigs.has(sig)) continue;
+      seenStockSigs.add(sig);
+      const matched = Boolean(res && res.handshakeCompleted && res.rc === 0 && bloodSigs.has(sig));
+      add("multiplayer_wire_actions", `${r.name}.c2s_${idx}_${pr.val.toString(16)}`,
+        matched,
+        `stock=${sig} matched=${matched} blood_c2s_count=${res?.c2sPlay?.length ?? 0}`);
+      idx++;
+    }
   }
 
 
@@ -1780,18 +1911,64 @@ async function main() {
 
   if (verifyAcceptance) {
     const gp = loadGridPack(path.join(REC_DIR, truth.grid_pack.file));
+    const fpRaw = zlib.gunzipSync(Buffer.from(fs.readFileSync(path.join(REC_DIR, truth.fine_pack.file), "utf8").trim(), "base64"));
+    const fineCellsByScene = new Map<string, Map<number, { dxy: number; r: number; g: number; b: number }[]>>();
+    {
+      let p = 0;
+      const cnt = fpRaw.readUInt32LE(p); p += 4;
+      for (let i = 0; i < cnt; i++) {
+        const nlen = fpRaw.readUInt16LE(p);
+        const plen = fpRaw.readUInt32LE(p + 2); p += 6;
+        const nm = fpRaw.subarray(p, p + nlen).toString("utf8"); p += nlen;
+        const end = p + plen;
+        const ncells = fpRaw.readUInt16LE(p); p += 2;
+        const cmap = new Map<number, { dxy: number; r: number; g: number; b: number }[]>();
+        for (let ci = 0; ci < ncells && p + 3 <= end; ci++) {
+          const cx = fpRaw[p++], cy = fpRaw[p++], pn = fpRaw[p++];
+          const pts: { dxy: number; r: number; g: number; b: number }[] = [];
+          for (let k = 0; k < pn && p + 4 <= end; k++) {
+            pts.push({ dxy: fpRaw[p++], r: fpRaw[p++], g: fpRaw[p++], b: fpRaw[p++] });
+          }
+          cmap.set((cy << 8) | cx, pts);
+        }
+        p = end;
+        fineCellsByScene.set(nm, cmap);
+      }
+    }
+    const compareFinePacks = (aMap: Map<number, { dxy: number; r: number; g: number; b: number }[]>, bMap: Map<number, { dxy: number; r: number; g: number; b: number }[]>) => {
+      let minRec = 1.0, totHit = 0, totN = 0;
+      for (const [ckey, apts] of aMap) {
+        const bpts = bMap.get(ckey);
+        let hit = 0;
+        if (bpts) {
+          for (const ap of apts) {
+            const bp = bpts.find((x) => x.dxy === ap.dxy);
+            if (bp) {
+              const dr = (Math.abs(ap.r - bp.r) + Math.abs(ap.g - bp.g) + Math.abs(ap.b - bp.b)) / (3 * 255);
+              if (dr <= 0.14) hit++;
+            }
+          }
+        }
+        const cr = apts.length ? hit / apts.length : 1;
+        if (cr < minRec) minRec = cr;
+        totHit += hit; totN += apts.length;
+      }
+      return { rec: totN ? totHit / totN : 1, minCell: minRec };
+    };
     const names = [...gp.keys()].sort();
     // 1. Stock vs itself must pass 100%
     let selfPass = 0, selfTotal = 0;
     for (const n of names) {
       const g = gp.get(n)!;
-      const c = compareColor80x45(g.rgb, g.edge, g.rgb, g.edge);
+      const c = compareColor80x45(g.rgb, g.rgb);
+      const fm = fineCellsByScene.get(n)!;
+      const fself = compareFinePacks(fm, fm);
       selfTotal += 5;
       if (c.nonBlack && c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol) selfPass++;
       if (c.nonBlack && c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol) selfPass++;
       if (c.nonBlack && (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol) selfPass++;
-      if (c.nonBlack && c.edgeMae <= LENIENCIES.fb_edge_80x45_mae.tol) selfPass++;
-      if (c.nonBlack && c.edgeP998 <= LENIENCIES.fb_edge_80x45_p998.tol) selfPass++;
+      if (c.nonBlack && (1 - fself.rec) <= LENIENCIES.fine_1x1_recall.tol) selfPass++;
+      if (c.nonBlack && (1 - fself.minCell) <= LENIENCIES.fine_1x1_cell_min.tol) selfPass++;
       if (g.occ && g.depth) {
         const d = compareDepth80x45(g.occ, g.depth, g.occ, g.depth);
         selfTotal += 2;
@@ -1807,7 +1984,7 @@ async function main() {
         totalPairs++;
         const a = gp.get(names[i])!;
         const b = gp.get(names[j])!;
-        const c = compareColor80x45(a.rgb, a.edge, b.rgb, b.edge);
+        const c = compareColor80x45(a.rgb, b.rgb);
         let depthOk = true;
         if (a.occ && a.depth && b.occ && b.depth) {
           const d = compareDepth80x45(a.occ, a.depth, b.occ, b.depth);
@@ -1815,14 +1992,18 @@ async function main() {
         } else if (Boolean(a.occ) !== Boolean(b.occ)) {
           depthOk = false;
         }
-        const allPass =
+        let allPass =
           c.nonBlack &&
           c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol &&
           c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol &&
           (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol &&
-          c.edgeMae <= LENIENCIES.fb_edge_80x45_mae.tol &&
-          c.edgeP998 <= LENIENCIES.fb_edge_80x45_p998.tol &&
           depthOk;
+        if (allPass) {
+          const fa = fineCellsByScene.get(names[i])!;
+          const fb = fineCellsByScene.get(names[j])!;
+          const fcmp = compareFinePacks(fa, fb);
+          allPass = (1 - fcmp.rec) <= LENIENCIES.fine_1x1_recall.tol && (1 - fcmp.minCell) <= LENIENCIES.fine_1x1_cell_min.tol;
+        }
         if (allPass) crossFails.push(`${names[i]} <-> ${names[j]}`);
       }
     }
@@ -1914,7 +2095,7 @@ async function main() {
           const gainedIds = res.features.filter((f) => intactMap.get(f.id) === false && f.pass).map((f) => f.id);
           const delta = res.matched - intactRes.matched;
           console.log(`[verify-sabotage] ${mut.name.padEnd(26)} ${res.matched}/${res.total} (delta=${delta}, lost=${lostIds.length}, gained=${gainedIds.length}) sample=${JSON.stringify(lostIds.slice(0, 4))}`);
-          if (lostIds.length === 0) allOk = false;
+          if (lostIds.length === 0 || delta >= 0) allOk = false;
         } finally {
           built.cleanup();
         }

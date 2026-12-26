@@ -115,13 +115,15 @@ export const LIVE_3D_SCENES = [
   "overworld_woodland_mansion_mobs",
   "entities_boats_rafts_displays",
   "entities_projectiles_and_lightning",
-  // Container, Workstation & Death UI Screens (distinct GUIs only; redundant empty generic_9x3/furnace/brewing duplicates omitted)
+  // Container, Workstation & Death UI Screens (all 27 real Stock container/workstation screens)
   "inventory_open",
   "chest_open",
   "large_chest_screen",
   "crafting_table",
+  "furnace_screen",
   "anvil_screen",
   "enchanting_screen",
+  "brewing_stand_screen",
   "stonecutter_screen",
   "loom_screen",
   "smithing_screen",
@@ -133,7 +135,11 @@ export const LIVE_3D_SCENES = [
   "shulker_box_screen",
   "crafter_screen",
   "blast_furnace_screen",
+  "smoker_screen",
+  "barrel_screen",
+  "ender_chest_screen",
   "dropper_screen",
+  "trapped_chest_screen",
   "lectern_book_screen",
   "villager_trading",
   "hud_death_screen",
@@ -260,6 +266,18 @@ function readJsonl(filePath: string): any[] {
     .split(/\r?\n/)
     .filter((l) => l.trim().length > 0)
     .map((l) => JSON.parse(l));
+}
+
+function writeVarInt(v: number): Buffer {
+  const out: number[] = [];
+  let u = v >>> 0;
+  do {
+    let b = u & 0x7f;
+    u >>>= 7;
+    if (u !== 0) b |= 0x80;
+    out.push(b);
+  } while (u !== 0);
+  return Buffer.from(out);
 }
 
 function readVarInt(buf: Buffer, off: number): { val: number; next: number } | null {
@@ -767,6 +785,7 @@ function buildSceneWireSlice(
   let lastOpenScreen: RawWireFrame | null = null;
   let lastInvContent: RawWireFrame | null = null;
   let lastWinContent: RawWireFrame | null = null;
+  let openWinSlotCount = 0;
   const invSlotUpdates = new Map<number, RawWireFrame>();
   const winSlotUpdates = new Map<number, RawWireFrame>();
   const winDataPkts: RawWireFrame[] = [];
@@ -843,12 +862,19 @@ function buildSceneWireSlice(
       const ent = eid !== undefined ? liveEntities.get(eid) : undefined;
       if (ent) ent.equip = f;
     } else if (f.packetId === 0x0a) bossEvents.push(f);
-    else if (f.packetId === 0x33) { lastOpenScreen = f; winSlotUpdates.clear(); winDataPkts.length = 0; lastMerchantOffers = null; }
+    else if (f.packetId === 0x33) { lastOpenScreen = f; openWinSlotCount = 0; winSlotUpdates.clear(); winDataPkts.length = 0; lastMerchantOffers = null; }
+    else if (f.packetId === 0x12) { openWinSlotCount = 0; }
     else if (f.packetId === 0x14) winDataPkts.push(f);
     else if (f.packetId === 0x2d) lastMerchantOffers = f;
     else if (f.packetId === 0x13 && f.payload.length >= 1) {
       if (f.payload[0] === 0) { lastInvContent = f; invSlotUpdates.clear(); }
-      else { lastWinContent = f; winSlotUpdates.clear(); }
+      else {
+        lastWinContent = f;
+        winSlotUpdates.clear();
+        const st13 = readVarInt(f.payload, 1);
+        const cnt13 = st13 ? readVarInt(f.payload, st13.next) : null;
+        openWinSlotCount = cnt13 ? cnt13.val : 0;
+      }
     } else if (f.packetId === 0x15 && f.payload.length >= 4) {
       const winId = f.payload.readInt8(0);
       const st = readVarInt(f.payload, 1);
@@ -866,6 +892,15 @@ function buildSceneWireSlice(
           invSlotUpdates.set(canon, f);
         } else if (winId > 0) {
           winSlotUpdates.set(slot, f);
+          // Protocol 767: the last 36 slots of any open container menu mirror player InventoryMenu slots 9..44 (hotbar = 36..44)
+          if (openWinSlotCount >= 36 && slot >= openWinSlotCount - 36 && slot < openWinSlotCount) {
+            const playerSlot = 9 + (slot - (openWinSlotCount - 36));
+            const itemTail = f.payload.subarray(st.next + 2);
+            const win0Pay = Buffer.concat([Buffer.from([0]), writeVarInt(st.val), Buffer.from([(playerSlot >> 8) & 0xff, playerSlot & 0xff]), itemTail]);
+            const win0Body = Buffer.concat([writeVarInt(0x15), win0Pay]);
+            const win0Raw = Buffer.concat([writeVarInt(win0Body.length), win0Body]);
+            invSlotUpdates.set(playerSlot, { index: f.index, packetId: 0x15, payload: win0Pay, rawFrame: win0Raw });
+          }
         }
       }
     } else if (f.packetId === 0x0e && i >= minChunkIdx) {
@@ -1082,6 +1117,81 @@ function main() {
   const wantedScenes = [...MENU_SCENES, ...LIVE_3D_SCENES];
   const chunkPack = new Map<string, Buffer>();
   const gridPack = new Map<string, GridPackEntry>();
+  const finePack = new Map<string, Buffer>();
+
+  function computeFine8x8Payload(w: number, h: number, rgb: Uint8Array): Buffer {
+    // Downsample 1280x720 -> 640x360 (exact 1:1 Minecraft GUI pixel at gui_scale=2)
+    const gw = 640, gh = 360;
+    const g = new Uint8Array(gw * gh * 3);
+    const lum = new Uint8Array(gw * gh);
+    const grad = new Uint8Array(gw * gh);
+    if (w === 1280 && h === 720) {
+      for (let y = 0; y < gh; y++) {
+        for (let x = 0; x < gw; x++) {
+          const i00 = ((y * 2) * 1280 + x * 2) * 3;
+          const i10 = i00 + 3;
+          const i01 = i00 + 1280 * 3;
+          const i11 = i01 + 3;
+          const o = (y * gw + x) * 3;
+          const r = (rgb[i00] + rgb[i10] + rgb[i01] + rgb[i11]) >> 2;
+          const gr = (rgb[i00 + 1] + rgb[i10 + 1] + rgb[i01 + 1] + rgb[i11 + 1]) >> 2;
+          const b = (rgb[i00 + 2] + rgb[i10 + 2] + rgb[i01 + 2] + rgb[i11 + 2]) >> 2;
+          g[o] = r; g[o + 1] = gr; g[o + 2] = b;
+          lum[y * gw + x] = (r * 77 + gr * 150 + b * 29) >> 8;
+        }
+      }
+    }
+    for (let y = 0; y < gh - 1; y++) {
+      for (let x = 0; x < gw - 1; x++) {
+        const i = y * gw + x;
+        const gx = Math.abs(lum[i] - lum[i + 1]);
+        const gy = Math.abs(lum[i] - lum[i + gw]);
+        grad[i] = gx > gy ? gx : gy;
+      }
+    }
+    // 80x45 cells of 8x8 GUI pixels (exact Minecraft 8px font height), up to 8 sharpest pixels (grad >= 26) per cell
+    const cells: { cx: number; cy: number; pts: { dx: number; dy: number; r: number; g: number; b: number }[] }[] = [];
+    for (let cy = 0; cy < 45; cy++) {
+      for (let cx = 0; cx < 80; cx++) {
+        const cands: { dx: number; dy: number; gr: number }[] = [];
+        for (let dy = 0; dy < 8; dy++) {
+          const y = cy * 8 + dy;
+          if (y >= gh - 1) continue;
+          for (let dx = 0; dx < 8; dx++) {
+            const x = cx * 8 + dx;
+            if (x >= gw - 1) continue;
+            const gr = grad[y * gw + x];
+            if (gr >= 26) cands.push({ dx, dy, gr });
+          }
+        }
+        if (cands.length < 4) continue;
+        cands.sort((a, b) => b.gr - a.gr);
+        const pts = cands.slice(0, 8).map((c) => {
+          const o = ((cy * 8 + c.dy) * gw + (cx * 8 + c.dx)) * 3;
+          return { dx: c.dx, dy: c.dy, r: g[o], g: g[o + 1], b: g[o + 2] };
+        });
+        cells.push({ cx, cy, pts });
+      }
+    }
+    // Pack compact binary: u16 cell_count, per cell: u8 cx, u8 cy, u8 pt_count, pt_count * (u8 dxy, u8 r, u8 g, u8 b)
+    let totalBytes = 2;
+    for (const c of cells) totalBytes += 3 + c.pts.length * 4;
+    const buf = Buffer.allocUnsafe(totalBytes);
+    let p = 0;
+    buf.writeUInt16LE(cells.length, p); p += 2;
+    for (const c of cells) {
+      buf[p++] = c.cx;
+      buf[p++] = c.cy;
+      buf[p++] = c.pts.length;
+      for (const pt of c.pts) {
+        buf[p++] = ((pt.dy & 7) << 4) | (pt.dx & 7);
+        buf[p++] = pt.r;
+        buf[p++] = pt.g;
+        buf[p++] = pt.b;
+      }
+    }
+    return buf;
+  }
 
   // Compute exact scene window start indices in chronological capture order
   const orderedMarks = Object.entries<number>(rawManifest.scene_wire_marks ?? {}).sort((a, b) => a[1] - b[1]);
@@ -1120,6 +1230,7 @@ function main() {
       occ80x45: depthGrid?.occ80x45 ?? null,
       depth80x45: depthGrid?.depth80x45 ?? null,
     });
+    finePack.set(sc, computeFine8x8Payload(w, h, rgb));
     const snap = readJsonl(stateAbs).find((r) => r.kind === "scene_snapshot") ?? readJsonl(stateAbs)[0];
 
     let wireInfo: {
@@ -1192,10 +1303,60 @@ function main() {
   }
 
   // Write content-addressed verbatim Stock ChunkData pack once (deduplicates shared chunks across scenes)
+  const gameplayRounds: any[] = [];
+  const gpMetaPath = path.join(rawDir, "gameplay", "gameplay_c2s_s2c.json");
+  const gpS2cWirePath = path.join(rawDir, "gameplay", "gp_session_s2c.wire");
+  if (fs.existsSync(gpMetaPath) && fs.existsSync(gpS2cWirePath)) {
+    const gpMeta = JSON.parse(fs.readFileSync(gpMetaPath, "utf8"));
+    const gpAllS2c = readRawWireFrames(gpS2cWirePath);
+    let prevEnd = 0;
+    for (const r of gpMeta.rounds ?? []) {
+      const slice = buildSceneWireSlice(gpAllS2c, prevEnd, r.s2c_pre_end, r.eye[0], r.eye[2], false, chunkPack);
+      prevEnd = r.s2c_post_end;
+      const fname = `${wirePrefix}_gp_${r.name}.wire.gz.b64`;
+      fs.writeFileSync(path.join(wireOutDir, fname), zlib.gzipSync(slice.nonChunkBytes).toString("base64") + "\n");
+      // Keep only real Stock gameplay action C2S packets (exclude background MovePlayerPos 0x1a..0x1d & KeepAlive 0x18)
+      const actionC2s = (r.c2s_packets ?? []).filter((p: any) => ![0x18, 0x1a, 0x1b, 0x1c, 0x1d].includes(p.id));
+      gameplayRounds.push({
+        name: r.name,
+        eye: r.eye,
+        look: r.look,
+        raw_inputs: r.raw_inputs,
+        wire: {
+          file: fname,
+          header_count: slice.headerCount,
+          chunk_hashes: slice.chunkHashes,
+          chunks: slice.chunks,
+          packets: slice.packets,
+          sha256: slice.fullSha256,
+        },
+        stock_c2s_packets: actionC2s,
+      });
+    }
+  }
+
   const chunkPackFileName = `${wirePrefix}_chunks.pack.gz.b64`;
   const chunkPackInfo = writeChunkPack(path.join(wireOutDir, chunkPackFileName), chunkPack);
   const gridPackFileName = `${wirePrefix}_grids.pack.gz.b64`;
   const gridPackInfo = writeGridPack(path.join(wireOutDir, gridPackFileName), gridPack);
+
+  const finePackFileName = `${wirePrefix}_fine.pack.gz.b64`;
+  const fineEntries = [...finePack.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const fineParts: Buffer[] = [];
+  const fineHdr = Buffer.alloc(4);
+  fineHdr.writeUInt32LE(fineEntries.length, 0);
+  fineParts.push(fineHdr);
+  for (const [name, payload] of fineEntries) {
+    const nb = Buffer.from(name, "utf8");
+    const h = Buffer.alloc(6);
+    h.writeUInt16LE(nb.length, 0);
+    h.writeUInt32LE(payload.length, 2);
+    fineParts.push(h, nb, payload);
+  }
+  const fineRaw = Buffer.concat(fineParts);
+  const fineGz = zlib.gzipSync(fineRaw, { level: 9 });
+  fs.writeFileSync(path.join(wireOutDir, finePackFileName), fineGz.toString("base64") + "\n");
+  const finePackInfo = { scenes: fineEntries.length, bytes: fineRaw.length, sha256: sha256Buf(fineRaw) };
 
   // Fair same-scene stock FPS benchmark telemetry (reported separately per PLAN.md #9)
   const fpsRec = readJsonl(path.join(rawDir, "state", "fps_benchmark.jsonl"))[0] ?? null;
@@ -1216,6 +1377,8 @@ function main() {
     config_wire: { file: cfgFileName, bytes: cfgBytes.length, sha256: sha256Buf(cfgBytes) },
     chunk_pack: { file: chunkPackFileName, unique_chunks: chunkPackInfo.uniqueChunks, sha256: chunkPackInfo.sha256 },
     grid_pack: { file: gridPackFileName, scenes: gridPackInfo.scenes, width: 80, height: 45, sha256: gridPackInfo.sha256 },
+    fine_pack: { file: finePackFileName, scenes: finePackInfo.scenes, width: 640, height: 360, cell: 8, sha256: finePackInfo.sha256 },
+    gameplay_rounds: gameplayRounds,
     stock_fps_telemetry: fpsRec,
     recorded_multiplayer: {
       chat_sent: "Hello MC Hyper 1.21.1",
