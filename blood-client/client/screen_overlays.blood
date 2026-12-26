@@ -142,7 +142,11 @@ priv fn push_overlay_rect(mut hud: HudMesh, sw: f32, sh: f32, x: f32, y: f32, w:
 /// Appends Mojang's exact `DeathScreen.renderBackground` fullscreen vertical gradient
 /// (`0x60500000` top to `0xA0803030` bottom) plus the two centered `200x20` Respawn / Title buttons.
 /// @derived net/minecraft/client/gui/screens/DeathScreen.renderBackground & net/minecraft/client/gui/screens/DeathScreen.init
-pub fn append_death_screen_overlay(mut hud: HudMesh, player_dead: bool, sw: f32, sh: f32) {
+/// Appends Vanilla 1.21.1 `DeathScreen` gradient (`0x60500000` -> `0xA0803030`), 2x `"You Died!"`
+/// title (`y=60`), `causeOfDeath` (`y=85`), `"Score: 0"` (`y=100`), and disabled `"Respawn"` /
+/// `"Title Screen"` buttons (`height/4 + 72`, `height/4 + 96`).
+/// @derived net/minecraft/client/gui/screens/DeathScreen.init & net/minecraft/client/gui/screens/DeathScreen.render & net/minecraft/client/gui/screens/DeathScreen.renderDeathBackground
+pub fn append_death_screen_overlay(mut hud: HudMesh, player_dead: bool, sw: f32, sh: f32, death_msg: str, reg: BakedRegistry) {
     if !player_dead { return }
     let (tr, tg, tb, ta) = unpack_argb32_overlay(0x60500000u32)
     let (br, bg, bb, ba) = unpack_argb32_overlay(0xA0803030u32)
@@ -162,10 +166,31 @@ pub fn append_death_screen_overlay(mut hud: HudMesh, player_dead: bool, sw: f32,
         let bx = (sw - bw) * 0.5f32
         let by0 = sh * 0.25f32 + 72.0f32 * sc
         let by1 = sh * 0.25f32 + 96.0f32 * sc
+        // Disabled buttons during DeathScreen.delayTicker < 20 (`widget/button_disabled.png` dark stone).
         push_overlay_rect(mut hud, sw, sh, bx, by0, bw, bh, 0.05f32, 0.05f32, 0.05f32, 1.0f32)
-        push_overlay_rect(mut hud, sw, sh, bx + sc, by0 + sc, bw - 2.0f32 * sc, bh - 2.0f32 * sc, 0.55f32, 0.55f32, 0.55f32, 1.0f32)
+        push_overlay_rect(mut hud, sw, sh, bx + sc, by0 + sc, bw - 2.0f32 * sc, bh - 2.0f32 * sc, 0.17f32, 0.17f32, 0.17f32, 1.0f32)
         push_overlay_rect(mut hud, sw, sh, bx, by1, bw, bh, 0.05f32, 0.05f32, 0.05f32, 1.0f32)
-        push_overlay_rect(mut hud, sw, sh, bx + sc, by1 + sc, bw - 2.0f32 * sc, bh - 2.0f32 * sc, 0.55f32, 0.55f32, 0.55f32, 1.0f32)
+        push_overlay_rect(mut hud, sw, sh, bx + sc, by1 + sc, bw - 2.0f32 * sc, bh - 2.0f32 * sc, 0.17f32, 0.17f32, 0.17f32, 1.0f32)
+        let title_raw = ui_lang(reg, "deathScreen.title")
+        let title_s = if title_raw.is_empty() { "You Died!" } else { title_raw }
+        let title_w = mc_text_width(title_s.clone(), sc * 2.0f32, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, (sw - title_w) * 0.5f32, 60.0f32 * sc, sc * 2.0f32, title_s, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+        if !death_msg.is_empty() {
+            let dm_w = mc_text_width(death_msg.clone(), sc, reg)
+            push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, (sw - dm_w) * 0.5f32, 85.0f32 * sc, sc, death_msg, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+        }
+        let score_lbl = ui_lang(reg, "deathScreen.score")
+        let score_s = if score_lbl.is_empty() { "Score: 0" } else { "${score_lbl}: 0" }
+        let sc_w = mc_text_width(score_s.clone(), sc, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, (sw - sc_w) * 0.5f32, 100.0f32 * sc, sc, score_s, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+        let resp_raw = ui_lang(reg, "deathScreen.respawn")
+        let resp_s = if resp_raw.is_empty() { "Respawn" } else { resp_raw }
+        let resp_w = mc_text_width(resp_s.clone(), sc, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, (sw - resp_w) * 0.5f32, by0 + 6.0f32 * sc, sc, resp_s, 0.627f32, 0.627f32, 0.627f32, 1.0f32, true, reg)
+        let title_btn_raw = ui_lang(reg, "deathScreen.titleScreen")
+        let title_btn_s = if title_btn_raw.is_empty() { "Title Screen" } else { title_btn_raw }
+        let tb_w = mc_text_width(title_btn_s.clone(), sc, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, (sw - tb_w) * 0.5f32, by1 + 6.0f32 * sc, sc, title_btn_s, 0.627f32, 0.627f32, 0.627f32, 1.0f32, true, reg)
     }
 }
 
@@ -540,7 +565,7 @@ pub fn upload_hud_with_world_overlays(
         let a_w = (ov.action_bar_text.len().to_f32()) * 6.0f32 * a_scale
         push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, (sw_f - a_w) * 0.5f32, sh_f - 68.0f32 * gs, a_scale, ov.action_bar_text, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
     }
-    append_death_screen_overlay(mut hud, player_dead, sw_f, sh_f)
+    append_death_screen_overlay(mut hud, player_dead, sw_f, sh_f, ov.death_msg, reg)
     let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
     let ib = pack_indices_bytes(hud.indices.view_of())
     let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
