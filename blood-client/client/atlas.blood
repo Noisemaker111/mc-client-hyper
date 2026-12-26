@@ -1473,6 +1473,53 @@ pub fn DynamicAtlasPacker.get_or_load_tile(
     res
 }
 
+/// Loads a sub-rectangle `(sx, sy, sw, sh)` of any Mojang PNG (e.g. `entity/skeleton/skeleton`,
+/// `entity/signs/oak`, `entity/bed/red`) into a 16x16 dynamic block atlas tile.
+/// @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer & BedRenderer & SignRenderer
+pub fn DynamicAtlasPacker.get_or_load_subrect_tile(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    tex_rel_path: str,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+) -> u32 {
+    if tex_rel_path.is_empty() || sw == 0u32 || sh == 0u32 { return TILE_MISSING }
+    let key = "${tex_rel_path}@r${sx}_${sy}_${sw}_${sh}"
+    if packer.tile_cache.lookup(key) is .Some(cached) { return cached.0 }
+    if packer.next_tile >= ATLAS_MAX_TILES { return TILE_MISSING }
+    let entry_path = "assets/minecraft/textures/${tex_rel_path}.png"
+    let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, entry_path) else {
+        packer.tile_cache.insert(move key, (TILE_MISSING, false, false))
+        return TILE_MISSING
+    }
+    let tile_id = packer.next_tile
+    packer.next_tile += 1u32
+    let total = packer.pixels.len()
+    let tile_px: Vec<u8> = Vec.with_capacity(1_024u64)
+    for dy in 0u32..16u32 {
+        let py = sy + (dy * sh) / 16u32
+        let cy = if py < img.h { py } else if img.h > 0u32 { img.h - 1u32 } else { 0u32 }
+        for dx in 0u32..16u32 {
+            let px = sx + (dx * sw) / 16u32
+            let cx = if px < img.w { px } else if img.w > 0u32 { img.w - 1u32 } else { 0u32 }
+            let si = (cy.to_u64() * img.w.to_u64() + cx.to_u64()) * 4u64
+            tile_px.push(img.pixels[si])
+            tile_px.push(img.pixels[si + 1u64])
+            tile_px.push(img.pixels[si + 2u64])
+            tile_px.push(255u8)
+        }
+    }
+    blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), tile_id, tile_px.view_of())
+    packer.jar_tiles_loaded += 1u64
+    packer.tile_cache.insert(move key, (tile_id, false, false))
+    tile_id
+}
+
 pub fn DynamicAtlasPacker.into_image(move packer: DynamicAtlasPacker) -> image.Image {
     image.Image {
         w: ATLAS_WIDTH,
