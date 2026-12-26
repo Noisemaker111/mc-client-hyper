@@ -173,6 +173,7 @@ pub linear struct McClientConn {
     pub saturation: f32
     pub armor: i32
     pub air: i32
+    pub self_using_item: bool
     pub view_distance: u8
     pub xp_progress: f32
     pub xp_level: i32
@@ -925,6 +926,30 @@ priv fn skip_entity_metadata_value(payload: [u8], pos: u64, ser: i32) -> Option<
         return .None
     }
     .None
+}
+
+/// Extracts `LivingEntity.DATA_LIVING_ENTITY_FLAGS` (index `8`, byte serializer `0`, bit `0 = IS_USING_ITEM`)
+/// from Play S2C `SetEntityData` (`0x58`) targeting `self_entity_id`.
+/// @derived net/minecraft/world/entity/LivingEntity.DATA_LIVING_ENTITY_FLAGS
+pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_using: bool) -> bool {
+    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return cur_using }
+    if eid != self_entity_id { return cur_using }
+    let out = cur_using
+    while cur < payload.len() {
+        let idx = payload[cur]
+        cur += 1u64
+        if idx == 0xffu8 { break }
+        let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
+        if idx == 8u8 && ser == 0 {
+            if p1 >= payload.len() { break }
+            out = (payload[p1] & 1u8) != 0u8
+            cur = p1 + 1u64
+            continue
+        }
+        let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
+        cur = next_c
+    }
+    out
 }
 
 /// Inspects Play S2C `SetEntityData` (`0x58`) for:
@@ -2257,6 +2282,7 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         saturation: 5.0f32,
         armor: 0,
         air: 300,
+        self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
         xp_level: 0,
@@ -2801,6 +2827,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     }
                 } else if frame.packet_id == S2C_SET_ENTITY_DATA {
                     let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world); conn.air = air_cur
+                    conn.self_using_item = extract_self_using_item_1211(raw, conn.entity_id, conn.self_using_item)
                     let _ = apply_entity_custom_name_metadata(raw, mut world)
                 } else if frame.packet_id == S2C_UPDATE_ATTRIBUTES {
                     if decode_update_attributes_armor(raw, conn.entity_id) is .Some(arm) {
