@@ -557,10 +557,15 @@ struct WOut {
   let tex = textureSample(atlas_tex, atlas_samp, vec2<f32>(au, av));
   if (tex.a < 0.08) { discard; }
   let hdist = length(f.world_xz - u.cam_pos.xz);
-  let dfade = smoothstep(1.2, 2.4, hdist) * (1.0 - smoothstep(6.0, 14.5, hdist));
-  let day_lit = mix(0.25, 0.55, u.sky_cycle.x) * (1.0 - 0.35 * clamp(u.weather_params.z, 0.0, 1.0));
+  // Exact Vanilla `LevelRenderer.renderSnowAndRain` (`bc 1050..1077`): snow alpha `((1 - (d/r)^2) * 0.3 + 0.5) * rainLevel`.
+  let snow_dn = clamp(hdist / 10.0, 0.0, 1.0);
+  let snow_dfade = (1.0 - snow_dn * snow_dn) * 0.3 + 0.5;
+  let rain_dfade = smoothstep(1.2, 2.4, hdist) * (1.0 - smoothstep(6.0, 14.5, hdist));
+  let dfade = select(rain_dfade, snow_dfade, is_snow > 0.5);
+  // Exact Vanilla `LevelRenderer.renderSnowAndRain` (`bc 1096..1105`): snow uses `(skyLight * 3 + 240) / 4` full lightmap brightness.
+  let day_lit = select(mix(0.25, 0.55, u.sky_cycle.x), mix(0.35, 1.0, u.sky_cycle.x), is_snow > 0.5) * (1.0 - 0.35 * clamp(u.weather_params.z, 0.0, 1.0));
   let tint = select(vec3<f32>(0.76, 0.82, 0.90), vec3<f32>(0.97, 0.99, 1.00), is_snow > 0.5) * day_lit;
-  let a = tex.a * inst_alpha * dfade * select(0.55, 0.90, is_snow > 0.5);
+  let a = tex.a * inst_alpha * dfade * select(0.55, 1.0, is_snow > 0.5);
   return vec4<f32>(tex.rgb * tint, a);
 }
 """)

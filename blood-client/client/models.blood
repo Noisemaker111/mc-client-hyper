@@ -1648,12 +1648,26 @@ priv fn bake_from_pick(
 
     // 5. General Mojang multi-element / partial-box models (stairs, slabs, doors, wall torches, snow layers, rails, fire, portal).
     if raw_elems.len() > 0u64 {
+        // Translucent 2-element nested cubes (`honey_block.json`: outer `[0..16]` listed before inner `[1..15]`):
+        // emit inner core before outer shell so `translucent_pipeline` (`depth_write=true`) never depth-culls the core.
+        let ordered_elems = if raw_elems.len() == 2u64
+            && vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, false, false) == PASS_TRANSLUCENT
+            && is_full_unit_element(raw_elems[0u64])
+            && !is_full_unit_element(raw_elems[1u64])
+        {
+            let sw: Vec<RawElement> = Vec.with_capacity(2u64)
+            sw.push(raw_elems[1u64].clone())
+            sw.push(raw_elems[0u64].clone())
+            sw
+        } else {
+            raw_elems
+        }
         let (elem_start, elem_count, icon_tile, any_cut, any_trans) = append_baked_elements(
             archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, raw_elems.view_of(), block_tint, pick.rot_x, pick.rot_y, pick.uvlock,
+            tex_map, ordered_elems.view_of(), block_tint, pick.rot_x, pick.rot_y, pick.uvlock,
         )
         let rpass = vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, any_cut, any_trans)
-        let is_full_rot_cube = raw_elems.len() == 1u64 && is_full_unit_element(raw_elems[0u64])
+        let is_full_rot_cube = ordered_elems.len() == 1u64 && is_full_unit_element(ordered_elems[0u64])
         let is_occ = is_full_rot_cube && rpass == PASS_OPAQUE
         return (
             BakedBlockModel {
@@ -1965,6 +1979,53 @@ pub fn build_vanilla_registry_with_packer(
                 if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
                 continue
             }
+        }
+
+        // 1B2b. `HugeMushroomBlock` (`brown_mushroom_block`, `red_mushroom_block`, `mushroom_stem`, 64 opaque full-cube states).
+        //       Exact `down[2] x east[2] x north[2] x south[2] x up[2] x west[2]` (`0=true` skin, `1=false` `mushroom_block_inside`).
+        // @derived net/minecraft/world/level/block/HugeMushroomBlock.<init> & createBlockStateDefinition
+        if bname == "brown_mushroom_block" || bname == "red_mushroom_block" || bname == "mushroom_stem" {
+            let skin_tex = "block/${bname}"
+            let (skin_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, skin_tex, TINT_NONE)
+            let (in_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/mushroom_block_inside", TINT_NONE)
+            let def_mid: u16 = 0u16
+            for off in 0u16..64u16 {
+                let tw = if (off & 1u16) == 0u16 { skin_tile } else { in_tile }
+                let tu = if ((off >> 1u16) & 1u16) == 0u16 { skin_tile } else { in_tile }
+                let ts = if ((off >> 2u16) & 1u16) == 0u16 { skin_tile } else { in_tile }
+                let tn = if ((off >> 3u16) & 1u16) == 0u16 { skin_tile } else { in_tile }
+                let te = if ((off >> 4u16) & 1u16) == 0u16 { skin_tile } else { in_tile }
+                let td = if ((off >> 5u16) & 1u16) == 0u16 { skin_tile } else { in_tile }
+                let mid = models.len().to_u16()
+                models.push(BakedBlockModel {
+                    render_pass: PASS_OPAQUE,
+                    shape_kind: SHAPE_FULL_CUBE,
+                    is_solid_collider: true,
+                    is_opaque_occluder: true,
+                    light_emission: 0u8,
+                    light_opacity: 15u8,
+                    tint_mode: TINT_NONE,
+                    multipart_kind: MP_NONE,
+                    multipart_idx: 0u16,
+                    base_state_id: 0u16,
+                    tile_up: tu,
+                    tile_down: td,
+                    tile_east: te,
+                    tile_west: tw,
+                    tile_south: ts,
+                    tile_north: tn,
+                    overlay_side_tile: 0u32,
+                    elem_start: 0u32,
+                    elem_count: 0u32,
+                })
+                let s = (sid + off).to_u64()
+                if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                if off == 0u16 { def_mid = mid }
+            }
+            blockstates_parsed += 1u64
+            if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+            variant_states_baked += 64u64
+            continue
         }
 
         // 1B2. Multipart `vine` (32), `glow_lichen`/`sculk_vein` (128), and `chorus_plant` (64)
@@ -3406,6 +3467,98 @@ pub fn build_vanilla_registry_with_packer(
                                 variant_states_baked += 1u64
                             }
                         }
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+        // `BaseCoralWallFanBlock` (all 10 live/dead `*_coral_wall_fan`, 8 states each: `facing[4] x waterlogged[2]`, default=`north,true`=offset 0).
+        // @derived net/minecraft/world/level/block/BaseCoralWallFanBlock.<init> & createBlockStateDefinition
+        if bname.ends_with("_coral_wall_fan") {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for fi in 0u64..4u64 {
+                    let vkey = "facing=${stair_facings[fi]}"
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        bm.render_pass = PASS_CUTOUT
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        let s0 = (sid + (fi * 2u64).to_u16()).to_u64()
+                        let s1 = s0 + 1u64
+                        if s0 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s0] = mid }
+                        if s1 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s1] = mid }
+                        if fi == 0u64 { def_mid = mid }
+                        variant_states_baked += 2u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+        // `BrushableBlock` (`suspicious_sand`, `suspicious_gravel`, 4 states `dusted=0..3`) & `TorchflowerCropBlock` (`age=0..1`).
+        // @derived net/minecraft/world/level/block/BrushableBlock & TorchflowerCropBlock
+        if bname == "suspicious_sand" || bname == "suspicious_gravel" {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for di in 0u64..4u64 {
+                    let vkey = "dusted=${di}"
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        let s = (sid + di.to_u16()).to_u64()
+                        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                        if di == 0u64 { def_mid = mid }
+                        variant_states_baked += 1u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+        if bname == "torchflower_crop" {
+            let bs_path = "assets/minecraft/blockstates/torchflower_crop.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for ai in 0u64..2u64 {
+                    let vkey = "age=${ai}"
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        bm.render_pass = PASS_CUTOUT
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        let s = (sid + ai.to_u16()).to_u64()
+                        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                        if ai == 0u64 { def_mid = mid }
+                        variant_states_baked += 1u64
                     }
                 }
                 if any_ok {
