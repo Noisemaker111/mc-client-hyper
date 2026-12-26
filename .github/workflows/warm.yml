@@ -47,3 +47,39 @@ jobs:
         run: |
           (cd blood-client/client && blood test)
           (cd blood-client-runtime && blood test)
+  score: # trunk's score and compiled client, so the queue scores only the change itself
+    runs-on: ubuntu-24.04 # queue.yml's
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          persist-credentials: false
+      - run: echo "trunk=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+            blood-client/client/.blood
+            blood-client-runtime/.blood
+          key: blood-${{ env.trunk }}
+          restore-keys: blood-
+      - id: kept
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/truth-pack-build
+            ~/.cache/wgpu-native
+            ~/.mmt/game/1.21.1
+          key: score-${{ env.trunk }} # made from nothing each time: a store carried on through many merges stops keeping what it checked
+      - if: steps.kept.outputs.cache-hit != 'true'
+        name: What the scorer needs
+        run: |
+          bash .github/score-setup.sh
+      - if: steps.kept.outputs.cache-hit != 'true'
+        run: |
+          cd /tmp/score-mc-client-hyper && LP_NUM_THREADS=1 bun truth-pack/score.ts --base HEAD
