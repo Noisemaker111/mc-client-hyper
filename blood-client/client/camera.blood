@@ -379,7 +379,7 @@ pub fn HeldLightParams.none() -> HeldLightParams {
     HeldLightParams { pos: math.Vec3.ZERO, intensity: 0.0f32 }
 }
 
-/// Packs 336-byte WGSL uniform block (expanded to 352 B in `wgpu_shim.c` with trailing `weather_params`):
+/// Packs 304-byte WGSL uniform block (expanded to 320 B with trailing `weather_params`):
 ///   - `vp: mat4x4<f32>` (64 B)
 ///   - `cam_pos: vec4<f32>` (`x, y, z, fog_end_blocks`)
 ///   - `sun_dir: vec4<f32>` (`nx, ny, nz, fog_start_blocks`)
@@ -391,10 +391,8 @@ pub fn HeldLightParams.none() -> HeldLightParams {
 ///   - `shadow_params: vec4<f32>` (`2048.0, base_bias, shadow_strength, radius_blocks`)
 ///   - `fog_color: vec4<f32>` (`fog_r, fog_g, fog_b, dim_mode`)
 ///   - `sky_zenith: vec4<f32>` (`zenith_r, zenith_g, zenith_b, ambient_boost`)
-///   - `ambient_tint: vec4<f32>` (`amb_r, amb_g, amb_b, lava_bounce`)
 ///   - `sky_cycle: vec4<f32>` (`sky_light_scale, twilight_factor, star_brightness, moon_phase`)
 ///   - `sun_tint: vec4<f32>` (`sun_r, sun_g, sun_b, sun_angle_rad`)
-///   - `held_light: vec4<f32>` (`pos_x, pos_y, pos_z, intensity_0_to_1`)
 pub fn pack_frame_uniforms_full(
     cam: Camera,
     sun_dir: math.Vec3,
@@ -402,7 +400,6 @@ pub fn pack_frame_uniforms_full(
     fog_end: f32,
     atmo: DimensionAtmosphere,
     sky: SkyCycleState,
-    held_light: HeldLightParams,
 ) -> Vec<u8> {
     let vp = cam.view_proj_matrix()
     let fwd = cam.forward()
@@ -416,7 +413,7 @@ pub fn pack_frame_uniforms_full(
         math.Mat4.IDENTITY
     }
 
-    let b = std.bytes.Bytes.with_capacity(336u64)
+    let b = std.bytes.Bytes.with_capacity(304u64)
 
     // Column 0..3 of VP matrix (64 B)
     push_mat4_le(mut b, vp)
@@ -480,12 +477,6 @@ pub fn pack_frame_uniforms_full(
     b.push_u32_le(atmo.sky_zenith_b.to_bits())
     b.push_u32_le(atmo.ambient_boost.to_bits())
 
-    // ambient_tint + lava_bounce (16 B)
-    b.push_u32_le(atmo.ambient_r.to_bits())
-    b.push_u32_le(atmo.ambient_g.to_bits())
-    b.push_u32_le(atmo.ambient_b.to_bits())
-    b.push_u32_le(atmo.lava_bounce.to_bits())
-
     // sky_cycle: (sky_light_scale, twilight_factor, star_brightness, moon_phase) (16 B)
     b.push_u32_le(sky.sky_light_scale.to_bits())
     b.push_u32_le(sky.twilight_factor.to_bits())
@@ -498,12 +489,6 @@ pub fn pack_frame_uniforms_full(
     b.push_u32_le(sky.sun_tint_b.to_bits())
     b.push_u32_le(sky.sun_angle_rad.to_bits())
 
-    // held_light: (pos_x, pos_y, pos_z, intensity) (16 B)
-    b.push_u32_le(held_light.pos.x.to_bits())
-    b.push_u32_le(held_light.pos.y.to_bits())
-    b.push_u32_le(held_light.pos.z.to_bits())
-    b.push_u32_le(held_light.intensity.to_bits())
-
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -514,10 +499,10 @@ priv fn pack_frame_uniforms_dim(
     fog_end: f32,
     atmo: DimensionAtmosphere,
 ) -> Vec<u8> {
-    pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky_cycle_daytime(), HeldLightParams.none())
+    pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky_cycle_daytime())
 }
 
-/// Packs the full 352-byte GPU uniform block (`336`-byte frame uniforms + `16`-byte `weather_params`:
+/// Packs the full 320-byte GPU uniform block (`304`-byte frame uniforms + `16`-byte `weather_params`:
 /// `(rain_level, anim_time, thunder_level, 0.0)`) so `wgpu_shim.c` uploads uniforms in one dumb write.
 /// @derived net/minecraft/client/renderer/LevelRenderer
 pub fn pack_frame_uniforms_gpu(
@@ -527,13 +512,12 @@ pub fn pack_frame_uniforms_gpu(
     fog_end: f32,
     atmo: DimensionAtmosphere,
     sky: SkyCycleState,
-    held_light: HeldLightParams,
     rain_level: f32,
     anim_time: f32,
     thunder_level: f32,
 ) -> Vec<u8> {
-    let base = pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky, held_light)
-    let b = std.bytes.Bytes.with_capacity(352u64)
+    let base = pack_frame_uniforms_full(cam, sun_dir, fog_start, fog_end, atmo, sky)
+    let b = std.bytes.Bytes.with_capacity(320u64)
     b.push_bytes(base.view_of())
     b.push_u32_le(rain_level.to_bits())
     b.push_u32_le(anim_time.to_bits())

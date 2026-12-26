@@ -23,7 +23,7 @@ typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex con
 #define CHUNK_ARENA_SLOT_LIMIT 4080u
 #define VIEWMODEL_GPU_SLOT 4088u
 #define SHADOW_MAP_SIZE 2048u
-#define UNIFORM_BYTES 352u
+#define UNIFORM_BYTES 320u
 #define MAX_ARENA_PAGES 32u
 #define VBO_PAGE_BYTES (((8u * 1024u * 1024u) / 24u) * 24u)
 #define IBO_PAGE_BYTES (2u * 1024u * 1024u)

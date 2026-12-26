@@ -10,17 +10,19 @@ pub const MOB_EFFECT_FIRE_RESISTANCE: i32 = 11
 pub const MOB_EFFECT_BLINDNESS: i32 = 14
 pub const MOB_EFFECT_DARKNESS: i32 = 32
 
-/// Active status-effect bitmask tracked on the local player entity (`0..63`).
+/// Active status-effect bitmask tracked on the local player entity (`0..63`), plus `speed_amp`
+/// (`-1` when inactive) for Mojang `AbstractClientPlayer.getFieldOfViewModifier` Speed I/II FOV.
 /// @derived net/minecraft/world/entity/LivingEntity
 @derive(Copy, Eq)
 pub struct MobEffectsState {
-    pub mask: u64
+    pub mask: u64,
+    pub speed_amp: i8,
 }
 
 /// Empty status-effect set.
 /// @derived net/minecraft/world/entity/LivingEntity
 pub fn MobEffectsState.empty() -> MobEffectsState {
-    MobEffectsState { mask: 0u64 }
+    MobEffectsState { mask: 0u64, speed_amp: -1i8 }
 }
 
 /// Returns `true` when `effect_id` is currently active on the local player.
@@ -35,9 +37,14 @@ pub fn MobEffectsState.has(st: MobEffectsState, effect_id: i32) -> bool {
 pub fn apply_update_mob_effect_1211(raw: [u8], self_eid: i32, mut st: MobEffectsState) {
     let .Ok((eid, p1)) = try mc_read_varint(raw, 0u64) else { return }
     if self_eid != 0 && eid != self_eid { return }
-    let .Ok((eff_id, _p2)) = try mc_read_varint(raw, p1) else { return }
+    let .Ok((eff_id, p2)) = try mc_read_varint(raw, p1) else { return }
     if eff_id >= 0 && eff_id < 64 {
         st.mask = st.mask | (1u64 << eff_id.to_u64())
+        if eff_id == MOB_EFFECT_SPEED {
+            if (try mc_read_varint(raw, p2)) is .Ok((amp, _p3)) {
+                st.speed_amp = if amp < 0 { 0i8 } else if amp > 127 { 127i8 } else { amp.to_i8() }
+            }
+        }
     }
 }
 
@@ -49,6 +56,9 @@ pub fn apply_remove_mob_effect_1211(raw: [u8], self_eid: i32, mut st: MobEffects
     let .Ok((eff_id, _p2)) = try mc_read_varint(raw, p1) else { return }
     if eff_id >= 0 && eff_id < 64 {
         st.mask = st.mask & ((1u64 << eff_id.to_u64()) ^ 0xffffffffffffffffu64)
+        if eff_id == MOB_EFFECT_SPEED {
+            st.speed_amp = -1i8
+        }
     }
 }
 
@@ -85,9 +95,10 @@ priv fn apply_zero_fog_color(atmo: DimensionAtmosphere) -> DimensionAtmosphere {
 }
 
 /// Scales Overworld sky and fog channels when a Wither `BossEvent` sets `darkenScreen`.
-/// @derived net/minecraft/client/gui/components/BossHealthOverlay.shouldDarkenScreen
+/// Exact Mojang `FogRenderer.setupColor`: `r *= 1 - d*0.3`, `g *= 1 - d*0.4`, `b *= 1 - d*0.4` (`d = 1`).
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor & net/minecraft/client/gui/components/BossHealthOverlay.shouldDarkenScreen
 priv fn apply_boss_darken_atmo(atmo: DimensionAtmosphere) -> DimensionAtmosphere {
-    let kr = 0.763f32; let kg = 0.686f32; let kb = 0.6856f32
+    let kr = 0.7f32; let kg = 0.6f32; let kb = 0.6f32
     let out = atmo
     out.fog_r = out.fog_r * kr; out.fog_g = out.fog_g * kg; out.fog_b = out.fog_b * kb
     out.sky_zenith_r = out.sky_zenith_r * kr; out.sky_zenith_g = out.sky_zenith_g * kg; out.sky_zenith_b = out.sky_zenith_b * kb
@@ -140,13 +151,13 @@ pub fn apply_fluid_and_effect_fog(
 }
 
 /// Stamps `nightVisionScale` (`1.0` when `MOB_EFFECT_NIGHT_VISION` is active) into `weather_params.w`
-/// (bytes `348..352` of the 352-byte GPU uniform buffer).
+/// (bytes `316..320` of the 320-byte GPU uniform buffer).
 /// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
 pub fn stamp_uniforms_night_vision(mut uniforms: Vec<u8>, effects: MobEffectsState) {
-    if uniforms.len() < 352u64 || !effects.has(MOB_EFFECT_NIGHT_VISION) { return }
+    if uniforms.len() < 320u64 || !effects.has(MOB_EFFECT_NIGHT_VISION) { return }
     let bits = (1.0f32).to_bits()
-    uniforms[348u64] = (bits & 0xffu32).to_u8()
-    uniforms[349u64] = ((bits >> 8u32) & 0xffu32).to_u8()
-    uniforms[350u64] = ((bits >> 16u32) & 0xffu32).to_u8()
-    uniforms[351u64] = ((bits >> 24u32) & 0xffu32).to_u8()
+    uniforms[316u64] = (bits & 0xffu32).to_u8()
+    uniforms[317u64] = ((bits >> 8u32) & 0xffu32).to_u8()
+    uniforms[318u64] = ((bits >> 16u32) & 0xffu32).to_u8()
+    uniforms[319u64] = ((bits >> 24u32) & 0xffu32).to_u8()
 }
