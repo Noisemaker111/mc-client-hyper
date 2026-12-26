@@ -969,7 +969,11 @@ async function runHeadlessScene(
           phase = "login";
         } else if (phase === "login" && id === 0x00) {
           const name = Buffer.from("TruthRecorder");
-          const pay = Buffer.concat([Buffer.alloc(16), writeVarInt(name.length), name, writeVarInt(0), Buffer.from([0])]);
+          // Matches Java UUID.nameUUIDFromBytes("OfflinePlayer:TruthRecorder") (356c95ca-3b5f-3f4e-b434-a747da7d0340)
+          const uuid = crypto.createHash("md5").update("OfflinePlayer:TruthRecorder", "utf8").digest();
+          uuid[6] = (uuid[6] & 0x0f) | 0x30;
+          uuid[8] = (uuid[8] & 0x3f) | 0x80;
+          const pay = Buffer.concat([uuid, writeVarInt(name.length), name, writeVarInt(0), Buffer.from([0])]);
           sock.write(mcPacket(0x02, pay));
         } else if (phase === "login" && id === 0x03) {
           phase = "cfg";
