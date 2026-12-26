@@ -48,8 +48,10 @@ function run(cmd: string[], cwd = ROOT): string {
 
 function signManifest(): number {
   if (!fs.existsSync(KEY)) {
-    fs.mkdirSync(path.dirname(KEY), { recursive: true });
-    run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "mc-client-recorder", "-f", KEY]);
+    throw new Error(
+      `Recorder signing key is locked in C:\\ProgramData\\TruthRecorder\\mc-client (not at ${KEY}). ` +
+        `Request a signature with: node ~/Projects/tokens-and-context/tools/request-signature.mjs mc-client <pushed-branch>`,
+    );
   }
   const pubText = fs.readFileSync(`${KEY}.pub`, "utf8").replace(/\r\n/g, "\n");
   fs.writeFileSync(path.join(TP_DIR, "recorder.pub"), pubText);

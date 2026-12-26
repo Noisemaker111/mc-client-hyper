@@ -36,19 +36,27 @@ export const LIVE_3D_SCENES = [
   // Caves, Underwater, Lava, Snow, Effects & Overlays
   "underground_cave",
   "effect_night_vision_cave",
+  "cave_lava_glow_lighting",
   "biome_deep_dark",
+  "warden_deep_dark_closeup",
   "underwater_submerged",
+  "underwater_coral_reef",
+  "underwater_elder_guardian",
+  "underwater_night_vision",
   "submerged_lava",
   "powder_snow_freeze",
   "effect_blindness",
   "effect_darkness",
   "pumpkin_blur_overlay",
+  "nether_portal_standing",
   // Non-Cube Geometry, Translucency, 1.21.1 Trial Chamber, Beacons & Breaking
   "architecture_noncube",
   "tinted_stained_glass",
   "trial_chamber_1_21",
   "beacon_beam_3d",
   "redstone_contraption",
+  "copper_oxidation_and_rails",
+  "campfire_smoke_and_rain_particles",
   "nether_portal_decor",
   "building_breaking",
   // Weather & Atmospheric Passes
@@ -58,7 +66,8 @@ export const LIVE_3D_SCENES = [
   // Fluids, Particles & Block Entities
   "particles_fluids",
   "block_entities",
-  // Eight Real 1.21.1 Overworld Biomes
+  "hanging_signs_chiseled_bookshelf",
+  // Real 1.21.1 Overworld & Cave Biomes
   "biome_desert",
   "biome_snowy_taiga",
   "biome_swamp",
@@ -67,11 +76,27 @@ export const LIVE_3D_SCENES = [
   "biome_ocean",
   "biome_cherry_grove",
   "biome_jungle",
-  // Entities, Mobs, Bosses & Poses
+  "biome_mangrove_swamp",
+  "biome_mushroom_fields",
+  "biome_lush_caves",
+  "biome_dripstone_caves",
+  "biome_savanna",
+  "biome_meadow",
+  "biome_dark_forest",
+  "biome_ice_spikes",
+  "biome_bamboo_jungle",
+  "biome_stony_peaks",
+  // Entities, Mobs, Bosses, Held Items & Poses
   "combat_mobs",
   "poses_items_use",
   "aquatic_nonliving_entities",
   "boss_wither_fight",
+  "villager_pillager_raid",
+  "sniffer_camel_armadillo_1_21",
+  "slime_phantom_closeup",
+  "enchanted_armor_banners",
+  "held_sword_and_shield",
+  "hud_poison_wither_absorption",
   // Container, Workstation & Death UI Screens
   "inventory_open",
   "chest_open",
@@ -85,6 +110,15 @@ export const LIVE_3D_SCENES = [
   "loom_screen",
   "smithing_screen",
   "hopper_screen",
+  "beacon_screen",
+  "grindstone_screen",
+  "cartography_table_screen",
+  "dispenser_screen",
+  "shulker_box_screen",
+  "crafter_screen",
+  "blast_furnace_screen",
+  "smoker_screen",
+  "barrel_screen",
   "villager_trading",
   "hud_death_screen",
   // Nether Biomes, Fortress & End Dimensions
@@ -93,7 +127,13 @@ export const LIVE_3D_SCENES = [
   "nether_soul_sand_valley",
   "nether_warped_forest",
   "nether_basalt_deltas",
+  "nether_crimson_forest",
+  "nether_bastion_gold_piglins",
   "end_dimension",
+  "end_dragon_closeup",
+  "shulker_end_city",
+  "end_gateway_and_portal",
+  "end_obsidian_pillars_crystals",
 ] as const;
 
 export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
@@ -108,6 +148,15 @@ export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
   "loom_screen",
   "smithing_screen",
   "hopper_screen",
+  "beacon_screen",
+  "grindstone_screen",
+  "cartography_table_screen",
+  "dispenser_screen",
+  "shulker_box_screen",
+  "crafter_screen",
+  "blast_furnace_screen",
+  "smoker_screen",
+  "barrel_screen",
   "villager_trading",
 ]);
 
@@ -339,7 +388,9 @@ function analyzeColorFramebuffer(w: number, h: number, rgb: Uint8Array): Framebu
 interface DepthMetrics {
   sky_frac: number;
   geo_frac: number;
+  geo_p10: number;
   geo_p50: number;
+  geo_p90: number;
   /** 16x9 grid (144 cells) of 3D geometry occupancy fraction (0..100 integer %). */
   grid_occ_16x9: number[];
 }
@@ -358,7 +409,9 @@ function analyzeDepthBuffer(gzPath: string, w = 1280, h = 720): DepthMetrics | n
     else if (d > 0.0001) geo.push(d);
   }
   geo.sort((a, b) => a - b);
+  const geo_p10 = geo.length > 0 ? roundN(geo[Math.floor(geo.length / 10)], 5) : 1.0;
   const geo_p50 = geo.length > 0 ? roundN(geo[Math.floor(geo.length / 2)], 5) : 1.0;
+  const geo_p90 = geo.length > 0 ? roundN(geo[Math.floor((geo.length * 9) / 10)], 5) : 1.0;
 
   const gridOcc: number[] = [];
   const cw = Math.floor(w / 16);
@@ -379,7 +432,9 @@ function analyzeDepthBuffer(gzPath: string, w = 1280, h = 720): DepthMetrics | n
   return {
     sky_frac: roundN(sky / (w * h), 5),
     geo_frac: roundN(geo.length / (w * h), 5),
+    geo_p10,
     geo_p50,
+    geo_p90,
     grid_occ_16x9: gridOcc,
   };
 }
@@ -584,7 +639,8 @@ function buildSceneWireSlice(
   const pcx = Math.floor(playerX / 16);
   const pcz = Math.floor(playerZ / 16);
 
-  // Deduplicate latest ChunkData per (cx, cz) in active dimension within Chebyshev radius <= 4
+  // Deduplicate latest ChunkData per (cx, cz) in active dimension within Chebyshev radius <= 5
+  // (full Stock RD=4 11x11 server-sent chunk ring, avoiding -Z/horizon clipping)
   const latestChunk = new Map<string, RawWireFrame>();
   const latestChunkIdx = new Map<string, number>();
   for (let i = dimStart; i < slice.length; i++) {
@@ -592,7 +648,7 @@ function buildSceneWireSlice(
     if (f.packetId === 0x27 && f.payload.length >= 8) {
       const cx = f.payload.readInt32BE(0);
       const cz = f.payload.readInt32BE(4);
-      if (Math.abs(cx - pcx) <= 4 && Math.abs(cz - pcz) <= 4) {
+      if (Math.abs(cx - pcx) <= 5 && Math.abs(cz - pcz) <= 5) {
         const key = `${cx},${cz}`;
         latestChunk.set(key, f);
         latestChunkIdx.set(key, i);
@@ -626,11 +682,14 @@ function buildSceneWireSlice(
   let lastOpenScreen: RawWireFrame | null = null;
   let lastInvContent: RawWireFrame | null = null;
   let lastWinContent: RawWireFrame | null = null;
+  const invSlotUpdates = new Map<number, RawWireFrame>();
+  const winSlotUpdates = new Map<number, RawWireFrame>();
   const winDataPkts: RawWireFrame[] = [];
   let lastMerchantOffers: RawWireFrame | null = null;
   const gameEventsByKind = new Map<number, RawWireFrame>();
   const liveEntities = new Map<number, { spawn: RawWireFrame; meta: RawWireFrame[]; equip: RawWireFrame | null }>();
   const bossEvents: RawWireFrame[] = [];
+  const chunksBiomes: RawWireFrame[] = [];
   const blockUpdates: RawWireFrame[] = [];
   const blockEntityData: RawWireFrame[] = [];
   const blockDestructions: RawWireFrame[] = [];
@@ -674,12 +733,22 @@ function buildSceneWireSlice(
       const ent = eid !== undefined ? liveEntities.get(eid) : undefined;
       if (ent) ent.equip = f;
     } else if (f.packetId === 0x0a) bossEvents.push(f);
-    else if (f.packetId === 0x33) { lastOpenScreen = f; winDataPkts.length = 0; lastMerchantOffers = null; }
+    else if (f.packetId === 0x33) { lastOpenScreen = f; winSlotUpdates.clear(); winDataPkts.length = 0; lastMerchantOffers = null; }
     else if (f.packetId === 0x14) winDataPkts.push(f);
     else if (f.packetId === 0x2d) lastMerchantOffers = f;
     else if (f.packetId === 0x13 && f.payload.length >= 1) {
-      if (f.payload[0] === 0) lastInvContent = f;
-      else lastWinContent = f;
+      if (f.payload[0] === 0) { lastInvContent = f; invSlotUpdates.clear(); }
+      else { lastWinContent = f; winSlotUpdates.clear(); }
+    } else if (f.packetId === 0x15 && f.payload.length >= 4) {
+      const winId = f.payload.readInt8(0);
+      const st = readVarInt(f.payload, 1);
+      if (st && st.next + 2 <= f.payload.length) {
+        const slot = f.payload.readInt16BE(st.next);
+        if (winId === 0) invSlotUpdates.set(slot, f);
+        else if (winId > 0) winSlotUpdates.set(slot, f);
+      }
+    } else if (f.packetId === 0x0e && i >= minChunkIdx) {
+      chunksBiomes.push(f);
     } else if ((f.packetId === 0x09 || f.packetId === 0x49) && i >= minChunkIdx) {
       blockUpdates.push(f);
     } else if (f.packetId === 0x06 && i >= minChunkIdx) {
@@ -692,6 +761,7 @@ function buildSceneWireSlice(
   }
 
   const tail: RawWireFrame[] = [];
+  for (const cb of chunksBiomes) tail.push(cb);
   for (const bu of blockUpdates) tail.push(bu);
   for (const bed of blockEntityData) tail.push(bed);
   for (const bd of blockDestructions.slice(-8)) tail.push(bd);
@@ -701,9 +771,11 @@ function buildSceneWireSlice(
   if (lastXp) tail.push(lastXp);
   if (lastHeld) tail.push(lastHeld);
   if (lastInvContent) tail.push(lastInvContent);
+  for (const [, sf] of [...invSlotUpdates.entries()].sort((a, b) => a[0] - b[0])) tail.push(sf);
   if (includeOpenScreen && lastOpenScreen) {
     tail.push(lastOpenScreen);
     if (lastWinContent) tail.push(lastWinContent);
+    for (const [, sf] of [...winSlotUpdates.entries()].sort((a, b) => a[0] - b[0])) tail.push(sf);
     for (const dp of winDataPkts.slice(-16)) tail.push(dp);
     if (lastMerchantOffers) tail.push(lastMerchantOffers);
   }
