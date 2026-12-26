@@ -1872,9 +1872,11 @@ async function main() {
   const verifySabotage = args.includes("--verify-sabotage");
   const baseRef = flag("--base");
   const explicitExe = flag("--probe-exe");
-  const filterScenes = multiFlag("--scene");
+  const rawScenes = multiFlag("--scene");
+  const filterGroups = multiFlag("--group");
   const filterFamilies = multiFlag("--family");
-  const isFiltered = filterScenes.size > 0 || filterFamilies.size > 0;
+  const listGroups = args.includes("--list-groups");
+  const isFiltered = rawScenes.size > 0 || filterGroups.size > 0 || filterFamilies.size > 0;
   const verbose = args.includes("--verbose") || isFiltered;
   const explicitHeldout = args.includes("--heldout");
   // Targeted builder checks skip held-out by default (unless --heldout is explicitly passed);
@@ -1887,7 +1889,7 @@ async function main() {
   const t0 = Date.now();
 
   if (baseRef && isFiltered) {
-    console.error("error: --base cannot be combined with --scene or --family (door always runs the full pack)");
+    console.error("error: --base cannot be combined with --scene, --group, or --family (door always runs the full pack)");
     process.exit(2);
   }
   if (baseRef && explicitExe) {
@@ -1896,10 +1898,54 @@ async function main() {
   }
 
   const truth = JSON.parse(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_truth.json"), "utf8"));
-  const validSceneNames = new Set(Object.keys(truth.scenes));
-  for (const s of filterScenes) {
-    if (!validSceneNames.has(s)) {
-      console.error(`error: unknown --scene '${s}'. Valid scenes: ${[...validSceneNames].sort().join(", ")}`);
+  const validSceneNames = new Set<string>(Object.keys(truth.scenes));
+  const VALID_GROUPS = ["ui", "biomes", "nether_end", "actions", "mobs", "world"] as const;
+  const classifySceneGroup = (n: string): (typeof VALID_GROUPS)[number] => {
+    if (/_screen$|_ui$|_menu$|^hud_|^chest_open$|^crafting_table$|^inventory_open$|^villager_trading$|^nausea_wither_hearts_hud$|^powder_snow_freeze$|^pumpkin_blur_overlay$|^spyglass_scope_overlay$|^bow_drawn_fov_zoom$/.test(n)) return "ui";
+    if (/^biome_/.test(n)) return "biomes";
+    if (/^nether_|^end_|^shulker_end_city$/.test(n)) return "nether_end";
+    if (/^action_|^held_|^poses_/.test(n)) return "actions";
+    if (/mob|entity|entities|boss_|warden|slime|sniffer|farm_|village|villager|combat|horses|ocean_conduit|elder_guardian|axolotl|breeze/.test(n)) return "mobs";
+    return "world";
+  };
+  const scenesByGroup = new Map<string, string[]>(VALID_GROUPS.map((g) => [g, []]));
+  for (const s of [...validSceneNames].sort()) scenesByGroup.get(classifySceneGroup(s))!.push(s);
+
+  if (listGroups) {
+    for (const g of VALID_GROUPS) {
+      const list = scenesByGroup.get(g)!;
+      console.log(`${g.padEnd(12)} ${String(list.length).padStart(3)} scenes  (${list.slice(0, 4).join(", ")}${list.length > 4 ? ", ..." : ""})`);
+    }
+    return;
+  }
+
+  const filterScenes = new Set<string>();
+  for (const g of filterGroups) {
+    const members = scenesByGroup.get(g);
+    if (!members) {
+      console.error(`error: unknown --group '${g}'. Valid groups: ${VALID_GROUPS.join(", ")}`);
+      process.exit(2);
+    }
+    for (const s of members) filterScenes.add(s);
+  }
+  for (const pat of rawScenes) {
+    if (pat.includes("*")) {
+      const re = new RegExp(`^${pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
+      let hits = 0;
+      for (const s of validSceneNames) {
+        if (re.test(s)) {
+          filterScenes.add(s);
+          hits++;
+        }
+      }
+      if (hits === 0) {
+        console.error(`error: --scene pattern '${pat}' matched 0 scenes. Valid groups: ${VALID_GROUPS.join(", ")}`);
+        process.exit(2);
+      }
+    } else if (validSceneNames.has(pat)) {
+      filterScenes.add(pat);
+    } else {
+      console.error(`error: unknown --scene '${pat}'. Valid scenes: ${[...validSceneNames].sort().join(", ")}`);
       process.exit(2);
     }
   }
@@ -2193,7 +2239,7 @@ async function main() {
     console.log(
       JSON.stringify({
         client: "Hyper MC client",
-        filtered: isFiltered ? { scenes: [...filterScenes], families: [...filterFamilies] } : null,
+        filtered: isFiltered ? { groups: [...filterGroups], scenes: [...filterScenes], families: [...filterFamilies] } : null,
         build_cached: buildCached,
         matched: curRes.matched,
         total: curRes.total,
@@ -2345,9 +2391,10 @@ async function main() {
 
   const filterDesc = isFiltered
     ? ` [filtered: ${[
-        filterScenes.size ? `scene=${[...filterScenes].join(",")}` : "",
+        filterGroups.size ? `group=${[...filterGroups].join(",")}` : "",
+        rawScenes.size ? `scene=${[...rawScenes].join(",")}` : "",
         filterFamilies.size ? `family=${[...filterFamilies].join(",")}` : "",
-      ].filter(Boolean).join(" ")}]`
+      ].filter(Boolean).join(" ")} (${filterScenes.size || validSceneNames.size} scenes)]`
     : "";
   const cacheNote = explicitExe ? "" : buildCached ? ", cached_bin" : ", rebuilt_bin";
   const hoStr = heldoutRes
