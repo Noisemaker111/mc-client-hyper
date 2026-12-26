@@ -135,16 +135,20 @@ priv fn nether_scaled_root_pose(ex: f32, ey: f32, ez: f32, body_yaw_deg: f32, s:
         .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
 }
 
-/// Emits Ghast (`GhastModel`, `GhastRenderer.scale(4.5)`): 16x16x16 body + 9 hanging tentacles.
+/// Emits Ghast (`GhastModel`, `GhastRenderer.scale(4.5)`): 16x16x16 body (`y=17.6-8=9.6`) + 9 hanging tentacles (`y=24.6`).
 /// @derived net/minecraft/client/model/GhastModel.createBodyLayer
 priv fn emit_ghast(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
     let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, 4.5f32)
-    let q = emit_nether_uv_box(mut verts, mut inds, p, [0, 0, -8, 10, -8, 16, 16, 16], ENTITY_SHEET_GHAST_X, ENTITY_SHEET_GHAST_Y, sky8, blk8, false)
+    let p_body = p.mul(Pose4.translation(0.0f32, 17.6f32 / 16.0f32, 0.0f32))
+    let q = emit_nether_uv_box(mut verts, mut inds, p_body, [0, 0, -8, -8, -8, 16, 16, 16], ENTITY_SHEET_GHAST_X, ENTITY_SHEET_GHAST_Y, sky8, blk8, false)
+    // Exact `RandomSource.create(1660L).nextInt(7) + 8` lengths from `GhastModel.createBodyLayer` (bc 50..118).
     let lens: [i32; 9] = [9, 11, 10, 13, 11, 12, 9, 12, 10]
     for ti in 0i32..9i32 {
-        let tx = ((ti % 3) - 1) * 5 - 1
-        let tz = ((ti / 3) - 1) * 5 - 1
-        q += emit_nether_uv_box(mut verts, mut inds, p, [0, 0, tx, 25, tz, 2, lens[ti.to_u64()], 2], ENTITY_SHEET_GHAST_X, ENTITY_SHEET_GHAST_Y, sky8, blk8, false)
+        let fx = (((ti % 3).to_f32() - ((ti / 3) % 2).to_f32() * 0.5f32 + 0.25f32) / 2.0f32 * 2.0f32 - 1.0f32) * 5.0f32
+        let fz = ((ti / 3).to_f32() / 2.0f32 * 2.0f32 - 1.0f32) * 5.0f32
+        let pt = p.mul(Pose4.translation(fx / 16.0f32, 24.6f32 / 16.0f32, fz / 16.0f32))
+            .mul(Pose4.rot_x(0.4f32 + 0.2f32 * std.f32.sin(ti.to_f32())))
+        q += emit_nether_uv_box(mut verts, mut inds, pt, [0, 0, -1, 0, -1, 2, lens[ti.to_u64()], 2], ENTITY_SHEET_GHAST_X, ENTITY_SHEET_GHAST_Y, sky8, blk8, false)
     }
     q
 }
@@ -213,7 +217,8 @@ pub fn append_nether_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
             continue
         }
         let bx = floor_f32_to_i32(ent.x.to_f32())
-        let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
+        let eye_h: f32 = if et == ENTITY_TYPE_GHAST { 2.6f32 } else { 0.8f32 }
+        let by = floor_f32_to_i32(ent.y.to_f32() + eye_h)
         let bz = floor_f32_to_i32(ent.z.to_f32())
         let (sl, bl) = world.get_light(bx, by, bz)
         let sky8 = vanilla_light_to_u8(sl.to_f32())

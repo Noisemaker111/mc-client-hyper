@@ -15,6 +15,9 @@ pub const OVERLAY_FIRE_SIZE: u32 = 16u32
 pub const OVERLAY_PORTAL_X: u32 = 848u32
 pub const OVERLAY_PORTAL_Y: u32 = 1_480u32
 pub const OVERLAY_PORTAL_SIZE: u32 = 16u32
+pub const OVERLAY_UNDERWATER_X: u32 = 816u32
+pub const OVERLAY_UNDERWATER_Y: u32 = 1_392u32
+pub const OVERLAY_UNDERWATER_SIZE: u32 = 16u32
 pub const OVERLAY_VILLAGER_X: u32 = 0u32
 pub const OVERLAY_VILLAGER_Y: u32 = 1_736u32
 pub const OVERLAY_VILLAGER_W: u32 = 276u32
@@ -69,6 +72,10 @@ pub fn blit_screen_overlay_textures(
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/block/nether_portal.png") is .Some(npimg) {
         blit_sprite_exact(mut dst, OVERLAY_PORTAL_X, OVERLAY_PORTAL_Y, OVERLAY_PORTAL_SIZE, OVERLAY_PORTAL_SIZE, npimg)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/misc/underwater.png") is .Some(uwimg) {
+        blit_sprite_exact(mut dst, OVERLAY_UNDERWATER_X, OVERLAY_UNDERWATER_Y, OVERLAY_UNDERWATER_SIZE, OVERLAY_UNDERWATER_SIZE, uwimg)
         loaded += 1u64
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/container/villager.png") is .Some(vimg) {
@@ -243,6 +250,35 @@ pub fn append_fullscreen_atlas_overlay(mut hud: HudMesh, ox: u32, oy: u32, alpha
     hud.vertices.push(HudVertex { x: neg, y: neg, u: u0, v: v1, r: pos, g: pos, b: pos, a: alpha })
     hud.indices.push(base); hud.indices.push(base + 1u32); hud.indices.push(base + 2u32)
     hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
+}
+
+/// Appends Mojang's `ScreenEffectRenderer.renderWater` 4x4 tiled `textures/misc/underwater.png`
+/// fullscreen caustic veil (`alpha = 0.1f`) when the camera eye is submerged in water (`80..95`).
+/// @derived net/minecraft/client/renderer/ScreenEffectRenderer.renderWater & assets/minecraft/textures/misc/underwater.png
+pub fn append_underwater_overlay(mut hud: HudMesh, in_water: bool) {
+    if !in_water { return }
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = OVERLAY_UNDERWATER_X.to_f32() / aw
+    let v0 = OVERLAY_UNDERWATER_Y.to_f32() / ah
+    let u1 = (OVERLAY_UNDERWATER_X + OVERLAY_UNDERWATER_SIZE).to_f32() / aw
+    let v1 = (OVERLAY_UNDERWATER_Y + OVERLAY_UNDERWATER_SIZE).to_f32() / ah
+    let alpha: f32 = 0.1f32
+    for gy in 0i32..4i32 {
+        let y0 = -1.0f32 + gy.to_f32() * 0.5f32
+        let y1 = y0 + 0.5f32
+        for gx in 0i32..4i32 {
+            let x0 = -1.0f32 + gx.to_f32() * 0.5f32
+            let x1 = x0 + 0.5f32
+            let b = hud.vertices.len().to_u32()
+            hud.vertices.push(HudVertex { x: x0, y: y1, u: u0, v: v0, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
+            hud.vertices.push(HudVertex { x: x1, y: y1, u: u1, v: v0, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
+            hud.vertices.push(HudVertex { x: x1, y: y0, u: u1, v: v1, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
+            hud.vertices.push(HudVertex { x: x0, y: y0, u: u0, v: v1, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
+            hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
+            hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+        }
+    }
 }
 
 /// Appends Mojang's `ScreenEffectRenderer` inside-block powder-snow darkening + `powder_snow_outline.png`
@@ -660,7 +696,8 @@ pub fn upload_hud_with_world_overlays(
     st.heart_style = if (mob_effects_mask & (1u64 << 19u64)) != 0u64 { 2u8 } else if (mob_effects_mask & (1u64 << 18u64)) != 0u64 { 1u8 } else { 0u8 }
     if st.absorption_hearts == 0 && (mob_effects_mask & (1u64 << 21u64)) != 0u64 { st.absorption_hearts = 4 }
     let main_hud = build_hud_mesh(st, reg)
-    let hud = HudMesh { vertices: Vec.with_capacity(main_hud.vertices.len() + 16u64), indices: Vec.with_capacity(main_hud.indices.len() + 24u64) }
+    let hud = HudMesh { vertices: Vec.with_capacity(main_hud.vertices.len() + 80u64), indices: Vec.with_capacity(main_hud.indices.len() + 120u64) }
+    append_underwater_overlay(mut hud, eye_blk >= 80u16 && eye_blk <= 95u16)
     let vig = if eye_blk >= 96u16 && eye_blk <= 111u16 { 0.55f32 } else { vignette_strength }
     if vig > 0.001f32 {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_VIGNETTE_X, OVERLAY_VIGNETTE_Y, vig)
