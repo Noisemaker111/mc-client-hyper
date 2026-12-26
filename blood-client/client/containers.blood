@@ -10,14 +10,26 @@ pub const CONTAINER_CHEST_27: u8 = 3u8
 pub const CONTAINER_CHEST_54: u8 = 4u8
 pub const CONTAINER_FURNACE: u8 = 5u8
 pub const CONTAINER_ENCHANTING: u8 = 6u8
+pub const CONTAINER_DYNAMIC: u8 = 7u8
 
+// Exact Protocol 767 `net/minecraft/world/inventory/MenuType` registry IDs (verified via javap -c).
 pub const WINDOW_TYPE_GENERIC_9X3: i32 = 2
 pub const WINDOW_TYPE_GENERIC_9X6: i32 = 5
+pub const WINDOW_TYPE_GENERIC_3X3: i32 = 6
+pub const WINDOW_TYPE_CRAFTER_3X3: i32 = 7
+pub const WINDOW_TYPE_ANVIL: i32 = 8
 pub const WINDOW_TYPE_BLAST_FURNACE: i32 = 10
-pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 11
+pub const WINDOW_TYPE_BREWING_STAND: i32 = 11
+pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 12
 pub const WINDOW_TYPE_ENCHANTMENT: i32 = 13
 pub const WINDOW_TYPE_FURNACE: i32 = 14
+pub const WINDOW_TYPE_GRINDSTONE: i32 = 15
+pub const WINDOW_TYPE_HOPPER: i32 = 16
+pub const WINDOW_TYPE_LOOM: i32 = 18
+pub const WINDOW_TYPE_SMITHING: i32 = 21
 pub const WINDOW_TYPE_SMOKER: i32 = 22
+pub const WINDOW_TYPE_CARTOGRAPHY_TABLE: i32 = 23
+pub const WINDOW_TYPE_STONECUTTER: i32 = 24
 
 pub const PLAYER_INV_MENU_SLOTS: u64 = 46u64
 
@@ -67,6 +79,9 @@ pub struct ContainerScreenState {
     pub enchant_lvl_0: i16 = 0i16
     pub enchant_lvl_1: i16 = 0i16
     pub enchant_lvl_2: i16 = 0i16
+    pub dynamic_tex_path: str = ""
+    pub dynamic_panel_h: u32 = 166u32
+    pub dynamic_wtype: i32 = -1
 }
 
 pub fn ContainerScreenState.new() -> ContainerScreenState {
@@ -134,6 +149,9 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
         enchant_lvl_0: st.enchant_lvl_0,
         enchant_lvl_1: st.enchant_lvl_1,
         enchant_lvl_2: st.enchant_lvl_2,
+        dynamic_tex_path: st.dynamic_tex_path.clone(),
+        dynamic_panel_h: st.dynamic_panel_h,
+        dynamic_wtype: st.dynamic_wtype,
     }
 }
 
@@ -217,8 +235,44 @@ pub fn ContainerScreenState.open_server_window(
                 st.open_slots[54u64 + i] = st.player_slots[9u64 + i]
             }
         }
+    } else if window_type == WINDOW_TYPE_BREWING_STAND
+        || window_type == WINDOW_TYPE_LOOM
+        || window_type == WINDOW_TYPE_ANVIL
+        || window_type == WINDOW_TYPE_GRINDSTONE
+        || window_type == WINDOW_TYPE_SMITHING
+        || window_type == WINDOW_TYPE_STONECUTTER
+        || window_type == WINDOW_TYPE_CARTOGRAPHY_TABLE
+        || window_type == WINDOW_TYPE_HOPPER
+        || window_type == WINDOW_TYPE_GENERIC_3X3
+        || window_type == WINDOW_TYPE_CRAFTER_3X3
+    {
+        st.kind = CONTAINER_DYNAMIC
+        st.dynamic_wtype = window_type
+        let (tex_p, def_t, n_top, ph) = match window_type {
+            WINDOW_TYPE_BREWING_STAND => ("assets/minecraft/textures/gui/container/brewing_stand.png", "Brewing Stand", 5u64, 166u32),
+            WINDOW_TYPE_LOOM => ("assets/minecraft/textures/gui/container/loom.png", "Loom", 4u64, 166u32),
+            WINDOW_TYPE_ANVIL => ("assets/minecraft/textures/gui/container/anvil.png", "Repair & Name", 3u64, 166u32),
+            WINDOW_TYPE_GRINDSTONE => ("assets/minecraft/textures/gui/container/grindstone.png", "Repair & Disenchant", 3u64, 166u32),
+            WINDOW_TYPE_SMITHING => ("assets/minecraft/textures/gui/container/smithing.png", "Upgrade Gear", 4u64, 166u32),
+            WINDOW_TYPE_STONECUTTER => ("assets/minecraft/textures/gui/container/stonecutter.png", "Stonecutter", 2u64, 166u32),
+            WINDOW_TYPE_CARTOGRAPHY_TABLE => ("assets/minecraft/textures/gui/container/cartography_table.png", "Cartography Table", 3u64, 166u32),
+            WINDOW_TYPE_HOPPER => ("assets/minecraft/textures/gui/container/hopper.png", "Item Hopper", 5u64, 133u32),
+            WINDOW_TYPE_GENERIC_3X3 => ("assets/minecraft/textures/gui/container/dispenser.png", "Dispenser", 9u64, 166u32),
+            _ => ("assets/minecraft/textures/gui/container/crafter.png", "Crafter", 10u64, 166u32),
+        }
+        st.dynamic_tex_path = tex_p.clone()
+        st.dynamic_panel_h = ph
+        st.title = if title.is_empty() { def_t.clone() } else { title.clone() }
+        st.open_slots = Vec.filled<ContainerSlotItem>(n_top + 36u64, ContainerSlotItem.empty())
+        for i in 0u64..36u64 {
+            if 9u64 + i < st.player_slots.len() {
+                st.open_slots[n_top + i] = st.player_slots[9u64 + i]
+            }
+        }
     } else {
         st.kind = CONTAINER_CHEST_27
+        st.dynamic_tex_path = ""
+        st.dynamic_wtype = -1
         st.title = if title.is_empty() { "Chest" } else { title.clone() }
         st.open_slots = Vec.filled<ContainerSlotItem>(63u64, ContainerSlotItem.empty())
         for i in 0u64..36u64 {
@@ -584,6 +638,97 @@ pub fn container_slot_gui_pos(kind: u8, slot_idx: u64) -> Option<(f32, f32)> {
     .None
 }
 
+/// Exact Vanilla 1.21.1 slot pixel offsets for all 10 `CONTAINER_DYNAMIC` menu types.
+/// @derived net/minecraft/world/inventory/BrewingStandMenu & LoomMenu & AnvilMenu & GrindstoneMenu & SmithingMenu & StonecutterMenu & CartographyTableMenu & HopperMenu & DispenserMenu & CrafterMenu
+pub fn dynamic_container_slot_gui_pos(wtype: i32, panel_h: u32, slot_idx: u64) -> Option<(f32, f32)> {
+    let n_top: u64 = match wtype {
+        WINDOW_TYPE_BREWING_STAND => 5u64,
+        WINDOW_TYPE_LOOM => 4u64,
+        WINDOW_TYPE_ANVIL => 3u64,
+        WINDOW_TYPE_GRINDSTONE => 3u64,
+        WINDOW_TYPE_SMITHING => 4u64,
+        WINDOW_TYPE_STONECUTTER => 2u64,
+        WINDOW_TYPE_CARTOGRAPHY_TABLE => 3u64,
+        WINDOW_TYPE_HOPPER => 5u64,
+        WINDOW_TYPE_GENERIC_3X3 => 9u64,
+        WINDOW_TYPE_CRAFTER_3X3 => 10u64,
+        _ => 0u64,
+    }
+    if slot_idx < n_top {
+        if wtype == WINDOW_TYPE_BREWING_STAND {
+            return match slot_idx {
+                0u64 => .Some((56.0f32, 51.0f32)),
+                1u64 => .Some((79.0f32, 58.0f32)),
+                2u64 => .Some((102.0f32, 51.0f32)),
+                3u64 => .Some((79.0f32, 17.0f32)),
+                _ => .Some((17.0f32, 17.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_LOOM {
+            return match slot_idx {
+                0u64 => .Some((13.0f32, 26.0f32)),
+                1u64 => .Some((33.0f32, 26.0f32)),
+                2u64 => .Some((23.0f32, 45.0f32)),
+                _ => .Some((143.0f32, 57.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_ANVIL {
+            return match slot_idx {
+                0u64 => .Some((27.0f32, 47.0f32)),
+                1u64 => .Some((76.0f32, 47.0f32)),
+                _ => .Some((134.0f32, 47.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_GRINDSTONE {
+            return match slot_idx {
+                0u64 => .Some((49.0f32, 19.0f32)),
+                1u64 => .Some((49.0f32, 40.0f32)),
+                _ => .Some((129.0f32, 34.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_SMITHING {
+            return match slot_idx {
+                0u64 => .Some((8.0f32, 48.0f32)),
+                1u64 => .Some((26.0f32, 48.0f32)),
+                2u64 => .Some((44.0f32, 48.0f32)),
+                _ => .Some((98.0f32, 48.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_STONECUTTER {
+            return if slot_idx == 0u64 { .Some((20.0f32, 33.0f32)) } else { .Some((143.0f32, 33.0f32)) }
+        }
+        if wtype == WINDOW_TYPE_CARTOGRAPHY_TABLE {
+            return match slot_idx {
+                0u64 => .Some((15.0f32, 15.0f32)),
+                1u64 => .Some((15.0f32, 52.0f32)),
+                _ => .Some((145.0f32, 39.0f32)),
+            }
+        }
+        if wtype == WINDOW_TYPE_HOPPER {
+            return .Some((44.0f32 + slot_idx.to_f32() * 18.0f32, 20.0f32))
+        }
+        if wtype == WINDOW_TYPE_GENERIC_3X3 {
+            return .Some((62.0f32 + (slot_idx % 3u64).to_f32() * 18.0f32, 17.0f32 + (slot_idx / 3u64).to_f32() * 18.0f32))
+        }
+        if wtype == WINDOW_TYPE_CRAFTER_3X3 {
+            if slot_idx < 9u64 {
+                return .Some((26.0f32 + (slot_idx % 3u64).to_f32() * 18.0f32, 17.0f32 + (slot_idx / 3u64).to_f32() * 18.0f32))
+            }
+            return .Some((134.0f32, 35.0f32))
+        }
+    }
+    let inv_y = (panel_h.to_i32() - 82).to_f32()
+    let hot_y = (panel_h.to_i32() - 24).to_f32()
+    let rel = slot_idx - n_top
+    if rel < 27u64 {
+        return .Some((8.0f32 + (rel % 9u64).to_f32() * 18.0f32, inv_y + (rel / 9u64).to_f32() * 18.0f32))
+    }
+    if rel < 36u64 {
+        return .Some((8.0f32 + (rel - 27u64).to_f32() * 18.0f32, hot_y))
+    }
+    .None
+}
+
 /// Hit-tests screen pixel `(mx, my)` against the active container's slot grid, returning slot index or `-1`.
 pub fn container_hit_test_slot(
     st: ContainerScreenState,
@@ -799,11 +944,12 @@ pub fn append_container_overlay_mesh(
     // 1. Authentic Minecraft dimmed translucent backdrop behind the open container over the 3D scene
     push_solid_rect(mut verts, mut inds, sw, sh, 0.0f32, 0.0f32, sw, sh, 0.04f32, 0.04f32, 0.05f32, 0.56f32)
 
-    let (pw, ph) = container_panel_size(st.kind)
+    let (pw, ph0) = container_panel_size(st.kind)
+    let ph = if st.kind == CONTAINER_DYNAMIC { st.dynamic_panel_h.to_f32() } else { ph0 }
     let panel_w = pw * gui_scale
     let panel_h = ph * gui_scale
-    let panel_x = (sw - panel_w) * 0.5f32
-    let panel_y = (sh - panel_h) * 0.5f32
+    let panel_x = ((sw / gui_scale - pw) * 0.5f32).to_i32().to_f32() * gui_scale
+    let panel_y = ((sh / gui_scale - ph) * 0.5f32).to_i32().to_f32() * gui_scale
 
     // 2. Official Mojang container background PNG straight from `1.21.1/client.jar`
     // Vanilla GUI titles use `0x404040` (0.251) with NO drop shadow!
@@ -1008,12 +1154,45 @@ pub fn append_container_overlay_mesh(
                 reg,
             )
         }
+    } else if st.kind == CONTAINER_DYNAMIC {
+        push_sprite_rect(
+            mut verts, mut inds, sw, sh,
+            panel_x, panel_y, panel_w, panel_h,
+            SPRITE_GUI_DYNAMIC_X, SPRITE_GUI_DYNAMIC_Y, 176u32, st.dynamic_panel_h,
+            1.0f32,
+        )
+        let title_str = st.title.clone()
+        let title_x = if st.dynamic_wtype == WINDOW_TYPE_BREWING_STAND || st.dynamic_wtype == WINDOW_TYPE_GENERIC_3X3 {
+            let tw = mc_text_width(title_str.clone(), gui_scale, reg)
+            panel_x + (panel_w - tw) * 0.5f32
+        } else if st.dynamic_wtype == WINDOW_TYPE_ANVIL {
+            panel_x + 60.0f32 * gui_scale
+        } else if st.dynamic_wtype == WINDOW_TYPE_SMITHING {
+            panel_x + 44.0f32 * gui_scale
+        } else {
+            panel_x + 8.0f32 * gui_scale
+        }
+        let title_y = if st.dynamic_wtype == WINDOW_TYPE_LOOM || st.dynamic_wtype == WINDOW_TYPE_CARTOGRAPHY_TABLE {
+            panel_y + 4.0f32 * gui_scale
+        } else if st.dynamic_wtype == WINDOW_TYPE_SMITHING {
+            panel_y + 15.0f32 * gui_scale
+        } else {
+            panel_y + 6.0f32 * gui_scale
+        }
+        push_mc_text(mut verts, mut inds, sw, sh, title_x, title_y, gui_scale, title_str, 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
+        let inv_ly = (st.dynamic_panel_h.to_i32() - 94).to_f32()
+        push_mc_text(mut verts, mut inds, sw, sh, panel_x + 8.0f32 * gui_scale, panel_y + inv_ly * gui_scale, gui_scale, "Inventory", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
     }
 
     // 3. Draw every live populated slot item + count badge + hover highlight!
     let active_slots = if st.kind == CONTAINER_PLAYER_INV { st.player_slots.view_of() } else { st.open_slots.view_of() }
     for si in 0u64..active_slots.len() {
-        let .Some((sx, sy)) = container_slot_gui_pos(st.kind, si) else { continue }
+        let slot_pos = if st.kind == CONTAINER_DYNAMIC {
+            dynamic_container_slot_gui_pos(st.dynamic_wtype, st.dynamic_panel_h, si)
+        } else {
+            container_slot_gui_pos(st.kind, si)
+        }
+        let .Some((sx, sy)) = slot_pos else { continue }
         let dx = panel_x + sx * gui_scale
         let dy = panel_y + sy * gui_scale
         let item = active_slots[si]
