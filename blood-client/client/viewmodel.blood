@@ -668,6 +668,23 @@ pub fn build_held_viewmodel_mesh(
     blk8: u8,
     reg: BakedRegistry,
 ) -> ChunkMesh {
+    build_held_viewmodel_mesh_ex(cam, item, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8, reg, false)
+}
+
+/// Builds the authentic Vanilla 1.21.1 first-person held viewmodel with optional `is_using_item`
+/// (`ItemInHandRenderer.renderArmWithItem` `UseAnim.BOW` / `UseAnim.SPEAR`).
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderArmWithItem
+pub fn build_held_viewmodel_mesh_ex(
+    cam: Camera,
+    item: HeldItemKind,
+    walk_bob_phase: f32,
+    walk_bob_amp: f32,
+    swing_progress: f32,
+    sky8: u8,
+    blk8: u8,
+    reg: BakedRegistry,
+    is_using_item: bool,
+) -> ChunkMesh {
     let vertices: Vec<Vertex> = Vec.with_capacity(48u64)
     let indices: Vec<u32> = Vec.with_capacity(72u64)
 
@@ -727,6 +744,36 @@ pub fn build_held_viewmodel_mesh(
                         .mul(Pose4.rot_y(10.0f32 * 0.0174532925f32))
                 }
                 p0.apply_item_transform(cb_disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+            } else if tile_id == TILE_ITEM_BOW && is_using_item {
+                // `ItemInHandRenderer.renderArmWithItem` `UseAnim.BOW` (bc 793..864) + `bow.json` `firstperson_righthand`
+                let d2r: f32 = 0.0174532925f32
+                let bow_disp = ItemDisplayTransform {
+                    loaded: true,
+                    rot_x: 0.0f32, rot_y: -90.0f32, rot_z: 25.0f32,
+                    tx: 1.13f32 / 16.0f32, ty: 3.2f32 / 16.0f32, tz: 1.13f32 / 16.0f32,
+                    sx: 0.68f32, sy: 0.68f32, sz: 0.68f32,
+                }
+                let p0 = apply_item_arm_transform_right(apply_walk_bob_offset(Pose4.from_camera(cam), walk_bob_phase, walk_bob_amp))
+                    .mul(Pose4.translation(-0.2785682f32, 0.18344387f32, 0.15731531f32))
+                    .mul(Pose4.rot_x(-13.935f32 * d2r))
+                    .mul(Pose4.rot_y(35.3f32 * d2r))
+                    .mul(Pose4.rot_z(-9.785f32 * d2r))
+                p0.apply_item_transform(bow_disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+            } else if tile_id == TILE_ITEM_TRIDENT && is_using_item {
+                // `ItemInHandRenderer.renderArmWithItem` `UseAnim.SPEAR` (bc 1037..1106) + `trident_in_hand.json`
+                let d2r: f32 = 0.0174532925f32
+                let tr_disp = ItemDisplayTransform {
+                    loaded: true,
+                    rot_x: 0.0f32, rot_y: -90.0f32, rot_z: 25.0f32,
+                    tx: -3.0f32 / 16.0f32, ty: 17.0f32 / 16.0f32, tz: 1.0f32 / 16.0f32,
+                    sx: 1.0f32, sy: 1.0f32, sz: 1.0f32,
+                }
+                let p0 = apply_item_arm_transform_right(apply_walk_bob_offset(Pose4.from_camera(cam), walk_bob_phase, walk_bob_amp))
+                    .mul(Pose4.translation(-0.5f32, 0.7f32, 0.1f32))
+                    .mul(Pose4.rot_x(-55.0f32 * d2r))
+                    .mul(Pose4.rot_y(35.3f32 * d2r))
+                    .mul(Pose4.rot_z(-9.785f32 * d2r))
+                p0.apply_item_transform(tr_disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
             } else {
                 let disp = if is_light_src { reg.fp_generated_transform } else { reg.fp_handheld_transform }
                 build_first_person_item_pose(cam, disp, walk_bob_phase, walk_bob_amp, swing_progress)
@@ -850,6 +897,33 @@ pub fn upload_player_skin_from_jar(jar_path: str, uuid_hi: u64, uuid_lo: u64) ->
     is_slim
 }
 
+/// Exact Vanilla 1.21.1 `Lighting.setupLevel` + `assets/minecraft/shaders/include/light.glsl`
+/// `minecraft_mix_light(Light0_Direction, Light1_Direction, world_normal)` for world-space entity/hand normals.
+/// `GameRenderer.renderItemInHand` (bc 37..68) places `rotationMatrix.invert()` on the PoseStack and
+/// `rotationMatrix` on the ModelViewStack, so first-person hand normals are lit in world space.
+/// @derived com/mojang/blaze3d/platform/Lighting.setupLevel & net/minecraft/client/renderer/GameRenderer.renderItemInHand
+priv fn vanilla_entity_mix_light(v0: (f32, f32, f32), v1: (f32, f32, f32), v2: (f32, f32, f32)) -> u8 {
+    let e1x = v1.0 - v0.0; let e1y = v1.1 - v0.1; let e1z = v1.2 - v0.2
+    let e2x = v2.0 - v0.0; let e2y = v2.1 - v0.1; let e2z = v2.2 - v0.2
+    let n = math.Vec3.new(
+        e1y * e2z - e1z * e2y,
+        e1z * e2x - e1x * e2z,
+        e1x * e2y - e1y * e2x,
+    ).normalize_or_zero()
+    // `Lighting.DIFFUSE_LIGHT_0 = normalize(0.2, 1.0, -0.7)`, `DIFFUSE_LIGHT_1 = normalize(-0.2, 1.0, 0.7)`
+    let l0x: f32 = 0.16169041f32
+    let l0y: f32 = 0.80845208f32
+    let l0z: f32 = -0.56591646f32
+    let d0 = n.x * l0x + n.y * l0y + n.z * l0z
+    let d1 = n.x * (-l0x) + n.y * l0y + n.z * (-l0z)
+    let a0 = if d0 > 0.0f32 { d0 } else { 0.0f32 }
+    let a1 = if d1 > 0.0f32 { d1 } else { 0.0f32 }
+    let acc = if a0 + a1 < 1.0f32 { a0 + a1 } else { 1.0f32 }
+    let shade = 0.4f32 + 0.6f32 * acc
+    let s = (shade * 255.0f32 + 0.5f32).to_u32()
+    if s > 255u32 { 255u8 } else { s.to_u8() }
+}
+
 priv fn emit_player_arm_cuboid(
     mut vertices: Vec<Vertex>,
     mut indices: Vec<u32>,
@@ -871,16 +945,24 @@ priv fn emit_player_arm_cuboid(
     let p111 = pose.transform_pt(x1, y1, z1)
     let (u0, v0, u1, v1) = steve_atlas_uv(44u32 + uw, vbase, 44u32 + 2u32 * uw, vbase + 4u32)
     let (bu0, bv0, bu1, bv1) = steve_atlas_uv(44u32, vbase, 44u32 + uw, vbase + 4u32)
-    let (eu0, ev0, eu1, ev1) = steve_atlas_uv(40u32, vbase + 4u32, 44u32, vbase + 16u32)
-    let (wu0, wv0, wu1, wv1) = steve_atlas_uv(44u32 + uw, vbase + 4u32, 48u32 + uw, vbase + 16u32)
+    // `ModelPart$Cube.<init>`: -X (west / outer arm face) uses `u0..u0+d` (40..44);
+    // +X (east / inner arm face) uses `u0+d+w..u0+d+w+d` (44+uw..48+uw).
+    let (wu0, wv0, wu1, wv1) = steve_atlas_uv(40u32, vbase + 4u32, 44u32, vbase + 16u32)
+    let (eu0, ev0, eu1, ev1) = steve_atlas_uv(44u32 + uw, vbase + 4u32, 48u32 + uw, vbase + 16u32)
     let (su0, sv0, su1, sv1) = steve_atlas_uv(44u32, vbase + 4u32, 44u32 + uw, vbase + 16u32)
     let (nu0, nv0, nu1, nv1) = steve_atlas_uv(48u32 + uw, vbase + 4u32, 48u32 + 2u32 * uw, vbase + 16u32)
-    push_lit_quad(mut vertices, mut indices, p010, p011, p111, p110, u0, v0, u1, v1, 0u32, 4u32, pass_id, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p001, p000, p100, p101, bu0, bv0, bu1, bv1, 0u32, 1u32, pass_id, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p111, p101, p100, p110, eu0, ev1, eu1, ev0, 0u32, 2u32, pass_id, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p010, p000, p001, p011, wu0, wv1, wu1, wv0, 0u32, 0u32, pass_id, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p011, p001, p101, p111, nu0, nv1, nu1, nv0, 0u32, 2u32, pass_id, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p110, p100, p000, p010, su0, sv1, su1, sv0, 0u32, 4u32, pass_id, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    let s_py = vanilla_entity_mix_light(p010, p011, p111)
+    let s_ny = vanilla_entity_mix_light(p001, p000, p100)
+    let s_px = vanilla_entity_mix_light(p111, p101, p100)
+    let s_nx = vanilla_entity_mix_light(p010, p000, p001)
+    let s_pz = vanilla_entity_mix_light(p011, p001, p101)
+    let s_nz = vanilla_entity_mix_light(p110, p100, p000)
+    push_lit_quad(mut vertices, mut indices, p010, p011, p111, p110, u0, v0, u1, v1, 0u32, 0u32, pass_id, true, false, s_py, s_py, s_py, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    push_lit_quad(mut vertices, mut indices, p001, p000, p100, p101, bu0, bv0, bu1, bv1, 0u32, 0u32, pass_id, true, false, s_ny, s_ny, s_ny, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    push_lit_quad(mut vertices, mut indices, p111, p101, p100, p110, eu0, ev1, eu1, ev0, 0u32, 0u32, pass_id, true, false, s_px, s_px, s_px, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    push_lit_quad(mut vertices, mut indices, p010, p000, p001, p011, wu1, wv1, wu0, wv0, 0u32, 0u32, pass_id, true, false, s_nx, s_nx, s_nx, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    push_lit_quad(mut vertices, mut indices, p011, p001, p101, p111, nu0, nv1, nu1, nv0, 0u32, 0u32, pass_id, true, false, s_pz, s_pz, s_pz, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    push_lit_quad(mut vertices, mut indices, p110, p100, p000, p010, su1, sv1, su0, sv0, 0u32, 0u32, pass_id, true, false, s_nz, s_nz, s_nz, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
 }
 
 /// Builds the authentic Vanilla 1.21.1 first-person empty right arm + `right_sleeve` outer layer
