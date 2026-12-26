@@ -115,6 +115,10 @@ pub const ENTITY_SHEET_SKELETON_HORSE_Y: u32 = 1_608u32
 pub const ENTITY_SHEET_ZOMBIE_HORSE_X: u32 = 512u32
 pub const ENTITY_SHEET_ZOMBIE_HORSE_Y: u32 = 1_608u32
 pub const ENTITY_SHEET_BLAZE_X: u32 = 320u32
+pub const ENTITY_SHEET_BOGGED_OVERLAY_X: u32 = 0u32
+pub const ENTITY_SHEET_BOGGED_OVERLAY_Y: u32 = 2_816u32
+pub const ENTITY_SHEET_BREEZE_WIND_X: u32 = 64u32
+pub const ENTITY_SHEET_BREEZE_WIND_Y: u32 = 2_816u32
 pub const ENTITY_SHEET_BLAZE_Y: u32 = 1_480u32
 pub const ENTITY_SHEET_TURTLE_X: u32 = 384u32
 pub const ENTITY_SHEET_TURTLE_Y: u32 = 1_480u32
@@ -158,6 +162,8 @@ pub fn blit_more_entity_sheets(
         ("assets/minecraft/textures/entity/squid/squid.png", ENTITY_SHEET_SQUID_X, ENTITY_SHEET_SQUID_Y, 64u32, 32u32),
         ("assets/minecraft/textures/entity/squid/glow_squid.png", ENTITY_SHEET_GLOW_SQUID_X, ENTITY_SHEET_GLOW_SQUID_Y, 64u32, 32u32),
         ("assets/minecraft/textures/entity/skeleton/bogged.png", ENTITY_SHEET_BOGGED_X, ENTITY_SHEET_BOGGED_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/skeleton/bogged_overlay.png", ENTITY_SHEET_BOGGED_OVERLAY_X, ENTITY_SHEET_BOGGED_OVERLAY_Y, 64u32, 32u32),
+        ("assets/minecraft/textures/entity/breeze/breeze_wind.png", ENTITY_SHEET_BREEZE_WIND_X, ENTITY_SHEET_BREEZE_WIND_Y, 128u32, 128u32),
         ("assets/minecraft/textures/entity/skeleton/stray.png", ENTITY_SHEET_STRAY_X, ENTITY_SHEET_STRAY_Y, 64u32, 32u32),
         ("assets/minecraft/textures/entity/cow/red_mooshroom.png", ENTITY_SHEET_MOOSHROOM_X, ENTITY_SHEET_MOOSHROOM_Y, 64u32, 32u32),
         ("assets/minecraft/textures/entity/silverfish.png", ENTITY_SHEET_SILVERFISH_X, ENTITY_SHEET_SILVERFISH_Y, 64u32, 32u32),
@@ -366,7 +372,15 @@ priv fn emit_more_hostile_and_boss(mut verts: Vec<Vertex>, mut inds: Vec<u32>, e
             [0, 16, -6, 10, -6, 12, 4, 12],
             [0, 16, -4, 16, -4, 8, 4, 8],
         ]
-        return emit_more_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, sky8, blk8)
+        let q = emit_more_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, sky8, blk8)
+        // Bright translucent swirling wind funnel (`BreezeWindLayer`, `breeze_wind.png`, `128x128`) around the Breeze core.
+        // @derived net/minecraft/client/renderer/entity/layers/BreezeWindLayer
+        let wind_boxes: [[i32; 8]; 3] = [
+            [0, 0, -9, 10, -9, 18, 6, 18],
+            [0, 0, -6, 15, -6, 12, 5, 12],
+            [0, 0, -4, 20, -4, 8, 4, 8],
+        ]
+        return q + emit_more_box_list(mut verts, mut inds, p, wind_boxes, ENTITY_SHEET_BREEZE_WIND_X, ENTITY_SHEET_BREEZE_WIND_Y, 255u8, 255u8)
     }
     0u64
 }
@@ -386,7 +400,14 @@ priv fn emit_more_variants(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Remo
             [40, 16, -6, 0, -1, 2, 12, 2], [40, 16, 4, 0, -1, 2, 12, 2],
             [0, 16, -3, 12, -1, 2, 12, 2], [0, 16, 1, 12, -1, 2, 12, 2],
         ]
-        return emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+        let q = emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+        if et == ENTITY_TYPE_BOGGED {
+            // Exact `SkeletonClothingLayer` (`bogged_overlay.png`, `CubeDeformation(0.25f)` mossy overcoat shell).
+            // @derived net/minecraft/client/renderer/entity/BoggedRenderer
+            let po = p.mul(Pose4.scaling(1.0625f32, 1.0416667f32, 1.0625f32))
+            q += emit_more_box_list(mut verts, mut inds, po, boxes, ENTITY_SHEET_BOGGED_OVERLAY_X, ENTITY_SHEET_BOGGED_OVERLAY_Y, sky8, blk8)
+        }
+        return q
     }
     if et == ENTITY_TYPE_DROWNED || et == ENTITY_TYPE_HUSK || et == ENTITY_TYPE_ZOMBIE_VILLAGER {
         let (sx, sy, sc) = if et == ENTITY_TYPE_DROWNED { (ENTITY_SHEET_DROWNED_X, ENTITY_SHEET_DROWNED_Y, 1.0f32) }
@@ -550,7 +571,9 @@ priv fn emit_more_projectiles_and_extras(mut verts: Vec<Vertex>, mut inds: Vec<u
             [0, 16, 4, 11, 2, 2, 8, 2], [0, 16, -6, 11, -4, 2, 8, 2],
             [0, 16, -4, 11, 4, 2, 8, 2], [0, 16, 2, 11, -6, 2, 8, 2],
         ]
-        return emit_more_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_BLAZE_X, ENTITY_SHEET_BLAZE_Y, sky8, 160u8)
+        // Exact Vanilla `BlazeRenderer.getBlockLightLevel` = 15 (`255u8`).
+        // @derived net/minecraft/client/renderer/entity/BlazeRenderer.getBlockLightLevel
+        return emit_more_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_BLAZE_X, ENTITY_SHEET_BLAZE_Y, sky8, 255u8)
     }
     if et == ENTITY_TYPE_TURTLE {
         // Exact Vanilla 1.21.1 `TurtleModel.createBodyLayer`: shell `body` `(19x20x6)` & belly `(11x18x3)`
