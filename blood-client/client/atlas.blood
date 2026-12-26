@@ -114,6 +114,30 @@ pub const SPRITE_CROSSHAIR_Y: u32 = 512u32
 pub const SPRITE_CROSSHAIR_W: u32 = 15u32
 pub const SPRITE_CROSSHAIR_H: u32 = 15u32
 
+// Title & Options menu sprites (`gui/title/minecraft.png`, `edition.png`, `gui/sprites/widget/button.png`) in free band `y=1736..1800, x=0..456`.
+pub const SPRITE_MC_LOGO_X: u32 = 0u32
+pub const SPRITE_MC_LOGO_Y: u32 = 1_736u32
+pub const SPRITE_MC_LOGO_W: u32 = 256u32
+pub const SPRITE_MC_LOGO_H: u32 = 64u32
+
+pub const SPRITE_MC_EDITION_X: u32 = 256u32
+pub const SPRITE_MC_EDITION_Y: u32 = 1_736u32
+pub const SPRITE_MC_EDITION_W: u32 = 128u32
+pub const SPRITE_MC_EDITION_H: u32 = 16u32
+
+pub const SPRITE_WIDGET_BTN_X: u32 = 256u32
+pub const SPRITE_WIDGET_BTN_Y: u32 = 1_752u32
+pub const SPRITE_WIDGET_BTN_W: u32 = 200u32
+pub const SPRITE_WIDGET_BTN_H: u32 = 20u32
+
+pub const SPRITE_WIDGET_BTN_DIS_X: u32 = 256u32
+pub const SPRITE_WIDGET_BTN_DIS_Y: u32 = 1_772u32
+pub const SPRITE_WIDGET_SLIDER_X: u32 = 256u32
+pub const SPRITE_WIDGET_SLIDER_Y: u32 = 1_792u32
+pub const SPRITE_WIDGET_SLIDER_HANDLE_X: u32 = 456u32
+pub const SPRITE_WIDGET_SLIDER_HANDLE_Y: u32 = 1_792u32
+pub const SPRITE_WIDGET_SLIDER_HANDLE_W: u32 = 8u32
+
 pub const SPRITE_SUN_X: u32 = 256u32
 pub const SPRITE_SUN_Y: u32 = 512u32
 pub const SPRITE_SUN_W: u32 = 32u32
@@ -527,6 +551,54 @@ pub fn parse_mcmeta_animation(raw: [u8], frame_count: u32) -> Option<McmetaAnima
     }
 
     .Some(McmetaAnimation { frametime, interpolate, seq_frames, seq_times })
+}
+
+/// Box-downsamples a larger Mojang sprite (e.g. `1024x256` `minecraft.png` -> `256x64`) into `(dst_x, dst_y)`.
+pub fn blit_sprite_box_downsample(mut dst: [u8], dst_x: u32, dst_y: u32, dst_w: u32, dst_h: u32, src: image.Image) {
+    if src.w == 0u32 || src.h == 0u32 || dst_w == 0u32 || dst_h == 0u32 { return }
+    for y in 0u32..dst_h {
+        let sy0 = (y.to_u64() * src.h.to_u64()) / dst_h.to_u64()
+        let sy1_raw = ((y.to_u64() + 1u64) * src.h.to_u64()) / dst_h.to_u64()
+        let sy1 = if sy1_raw > sy0 { sy1_raw } else { sy0 + 1u64 }
+        for x in 0u32..dst_w {
+            let sx0 = (x.to_u64() * src.w.to_u64()) / dst_w.to_u64()
+            let sx1_raw = ((x.to_u64() + 1u64) * src.w.to_u64()) / dst_w.to_u64()
+            let sx1 = if sx1_raw > sx0 { sx1_raw } else { sx0 + 1u64 }
+            let sr: u64 = 0u64
+            let sg: u64 = 0u64
+            let sb: u64 = 0u64
+            let sa: u64 = 0u64
+            let cnt: u64 = 0u64
+            let sy = sy0
+            while sy < sy1 && sy < src.h.to_u64() {
+                let sx = sx0
+                while sx < sx1 && sx < src.w.to_u64() {
+                    let si = (sy * src.w.to_u64() + sx) * 4u64
+                    if si + 3u64 < src.pixels.len() {
+                        sr += src.pixels[si].to_u64()
+                        sg += src.pixels[si + 1u64].to_u64()
+                        sb += src.pixels[si + 2u64].to_u64()
+                        sa += src.pixels[si + 3u64].to_u64()
+                        cnt += 1u64
+                    }
+                    sx += 1u64
+                }
+                sy += 1u64
+            }
+            if cnt > 0u64 {
+                set_rgba_at(
+                    mut dst,
+                    ATLAS_WIDTH,
+                    dst_x + x,
+                    dst_y + y,
+                    (sr / cnt).to_u8(),
+                    (sg / cnt).to_u8(),
+                    (sb / cnt).to_u8(),
+                    (sa / cnt).to_u8(),
+                )
+            }
+        }
+    }
 }
 
 /// Blits an exact rectangular Mojang sprite or entity sheet pixel-for-pixel into `(dst_x, dst_y)`
@@ -994,6 +1066,30 @@ pub fn DynamicAtlasPacker.new_from_jar(
         loaded += 1u64
     } else {
         hud_ok = false
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/title/minecraft.png") is .Some(logo) {
+        blit_sprite_box_downsample(mut pixels.items.slice_mut(0u64, total), SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, SPRITE_MC_LOGO_W, SPRITE_MC_LOGO_H, logo)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/title/edition.png") is .Some(ed) {
+        blit_sprite_box_downsample(mut pixels.items.slice_mut(0u64, total), SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, SPRITE_MC_EDITION_W, SPRITE_MC_EDITION_H, ed)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/widget/button.png") is .Some(btn) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_WIDGET_BTN_X, SPRITE_WIDGET_BTN_Y, SPRITE_WIDGET_BTN_W, SPRITE_WIDGET_BTN_H, btn)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/widget/button_disabled.png") is .Some(btn_d) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_WIDGET_BTN_DIS_X, SPRITE_WIDGET_BTN_DIS_Y, SPRITE_WIDGET_BTN_W, SPRITE_WIDGET_BTN_H, btn_d)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/widget/slider.png") is .Some(sl) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_WIDGET_SLIDER_X, SPRITE_WIDGET_SLIDER_Y, SPRITE_WIDGET_BTN_W, SPRITE_WIDGET_BTN_H, sl)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/widget/slider_handle.png") is .Some(sh) {
+        blit_sprite_exact(mut pixels.items.slice_mut(0u64, total), SPRITE_WIDGET_SLIDER_HANDLE_X, SPRITE_WIDGET_SLIDER_HANDLE_Y, SPRITE_WIDGET_SLIDER_HANDLE_W, SPRITE_WIDGET_BTN_H, sh)
+        loaded += 1u64
     }
 
     // Load authentic Vanilla survival HUD sprites (hearts, hunger drumsticks, armor, air bubbles, XP bar).
