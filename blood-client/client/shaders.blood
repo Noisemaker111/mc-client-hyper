@@ -207,10 +207,11 @@ struct ShCutOut {
 @vertex fn vs_shadow_cutout(v: VIn) -> ShCutOut {
   var o: ShCutOut;
   o.clip = u.light_vp * vec4<f32>(v.pos, 1.0);
-  o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * (1.0 / 2048.0);
-  o.tile_id = v.packed_tm & 4095u;
   let direct = (v.packed_tm >> 15u) & 1u;
   let is_raw = (v.packed_tm >> 16u) & 1u;
+  let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, is_raw != 0u);
+  o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
+  o.tile_id = v.packed_tm & 4095u;
   o.flags = (direct << 5u) | (is_raw << 6u);
   return o;
 }
@@ -256,7 +257,9 @@ struct VOut {
 @vertex fn vs_main(v: VIn) -> VOut {
   var o: VOut;
   o.clip = u.vp * vec4<f32>(v.pos, 1.0);
-  o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * (1.0 / 2048.0);
+  let is_raw = (v.packed_tm >> 16u) & 1u;
+  let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, is_raw != 0u);
+  o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
   let t12 = v.packed_tm & 4095u;
   o.tile_id = select(t12, 0xfffffffeu, t12 == 4095u);
   o.tint_rgb = vec3<f32>(f32(v.packed_color & 255u), f32((v.packed_color >> 8u) & 255u), f32((v.packed_color >> 16u) & 255u)) / 255.0;
@@ -264,7 +267,6 @@ struct VOut {
   o.world_pos = v.pos;
   let ndir = (v.packed_tm >> 12u) & 7u;
   let direct = (v.packed_tm >> 15u) & 1u;
-  let is_raw = (v.packed_tm >> 16u) & 1u;
   let no_sh = (v.packed_tm >> 17u) & 1u;
   let sky_l = f32((v.packed_tm >> 18u) & 127u) / 127.0;
   let blk_l = f32((v.packed_tm >> 25u) & 127u) / 127.0;
@@ -615,8 +617,32 @@ struct HOut {
     }
     return f.color;
   }
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  let px = sample_uv.x * 1024.0;
+  let py = sample_uv.y * ah;
+  // Mojang `pumpkinblur.png.mcmeta` & `vignette.png.mcmeta` specify `"blur": true` (GL_LINEAR).
+  let is_pumpkin = px >= 0.0 && px < 256.0 && py >= 2048.0 && py < 2304.0;
+  let is_vignette = px >= 576.0 && px < 832.0 && py >= 1736.0 && py < 1992.0;
+  if (is_pumpkin || is_vignette) {
+    let bx = select(0.0, 576.0, is_vignette);
+    let by = select(2048.0, 1736.0, is_vignette);
+    let lx = clamp(px - bx - 0.5, 0.0, 255.0);
+    let ly = clamp(py - by - 0.5, 0.0, 255.0);
+    let ix0 = i32(floor(lx));
+    let iy0 = i32(floor(ly));
+    let ix1 = min(ix0 + 1, 255);
+    let iy1 = min(iy0 + 1, 255);
+    let fx = lx - f32(ix0);
+    let fy = ly - f32(iy0);
+    let c00 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix0, i32(by) + iy0), 0);
+    let c10 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix1, i32(by) + iy0), 0);
+    let c01 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix0, i32(by) + iy1), 0);
+    let c11 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix1, i32(by) + iy1), 0);
+    let btex = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+    return vec4<f32>(btex.rgb * f.color.rgb, btex.a * f.color.a);
+  }
   // Gui.renderCrosshair: high-contrast crosshair (ONE_MINUS_DST_COLOR equivalent: bright on dark scenes, dark on bright sky)
-  if (f.uv.x >= 0.218 && f.uv.x <= 0.235 && f.uv.y >= 0.249 && f.uv.y <= 0.259) {
+  if (px >= 223.0 && px <= 241.0 && py >= 510.0 && py <= 530.0) {
     let bg_luma = dot(u.fog_color.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let ch_col = select(vec3<f32>(0.90), vec3<f32>(0.18), bg_luma > 0.35);
     return vec4<f32>(ch_col, tex.a * f.color.a);

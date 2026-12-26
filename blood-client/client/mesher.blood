@@ -371,8 +371,8 @@ priv fn simple_mask_can_merge(a: SimpleFaceMask, b: SimpleFaceMask) -> bool {
 ///   - bytes 12..15: `uv_packed: u32` (`u16(u * 2048)` | `u16(v * 2048) << 16`, bit-exact for 1024px atlas & 16x16 greedy tiles)
 ///   - bytes 16..19: `packed_color: u32` (tint RGB + shade_ao)
 ///   - bytes 20..23: `packed_tile_meta: u32` (bits 0..11 tile12 [4095=cloud], 12..14 ndir, 15 direct_uv, 16 raw_atlas, 17 no_shadow, 18..24 sky7, 25..31 blk7)
-priv fn pack_uv_fixed11(val: f32) -> u32 {
-    let scaled = (val * 2048.0f32 + 0.5f32).to_i64()
+priv fn pack_uv_scaled(val: f32, scale: f32) -> u32 {
+    let scaled = (val * scale + 0.5f32).to_i64()
     if scaled < 0i64 { return 0u32 }
     if scaled > 65_535i64 { return 65_535u32 }
     scaled.to_u32()
@@ -382,11 +382,12 @@ pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(verts.len() * 24u64)
     for i in 0u64..verts.len() {
         let v = verts[i]
-        let uv_p = pack_uv_fixed11(v.u) | (pack_uv_fixed11(v.v) << 16u32)
         let tile12: u32 = if v.tile_id == TILE_CLOUD_SENTINEL { 4_095u32 } else { v.tile_id & 4_095u32 }
         let ndir: u32 = v.packed_meta & 7u32
         let direct_bit: u32 = (v.packed_meta >> 5u32) & 1u32
         let raw_bit: u32 = (v.packed_meta >> 6u32) & 1u32
+        let uv_scale: f32 = if raw_bit != 0u32 { 4096.0f32 } else { 2048.0f32 }
+        let uv_p = pack_uv_scaled(v.u, uv_scale) | (pack_uv_scaled(v.v, uv_scale) << 16u32)
         let nosh_bit: u32 = (v.packed_meta >> 7u32) & 1u32
         let sky7: u32 = ((v.packed_meta >> 8u32) & 255u32) >> 1u32
         let blk7: u32 = ((v.packed_meta >> 16u32) & 255u32) >> 1u32

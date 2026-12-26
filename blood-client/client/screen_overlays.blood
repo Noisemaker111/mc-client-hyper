@@ -3,30 +3,30 @@
 /// loaded straight from `1.21.1/client.jar`.
 namespace voxel_client
 
-// Free atlas band (`y = 1480..1736`, well inside `1024x2048`, zero overlap with Nether mob sheets `x = 0..320`).
-pub const OVERLAY_PUMPKIN_BLUR_X: u32 = 320u32
-pub const OVERLAY_PUMPKIN_BLUR_Y: u32 = 1_480u32
-pub const OVERLAY_POWDER_SNOW_X: u32 = 576u32
-pub const OVERLAY_POWDER_SNOW_Y: u32 = 1_480u32
+// Dedicated zero-overlap atlas band (`y = 2048..2304`, well inside `1024x2560`, zero overlap with any entity/UI/bossbar sheet).
+pub const OVERLAY_PUMPKIN_BLUR_X: u32 = 0u32
+pub const OVERLAY_PUMPKIN_BLUR_Y: u32 = 2_048u32
+pub const OVERLAY_POWDER_SNOW_X: u32 = 256u32
+pub const OVERLAY_POWDER_SNOW_Y: u32 = 2_048u32
 pub const OVERLAY_TEX_SIZE: u32 = 256u32
-pub const OVERLAY_FIRE_X: u32 = 832u32
-pub const OVERLAY_FIRE_Y: u32 = 1_480u32
+pub const OVERLAY_FIRE_X: u32 = 512u32
+pub const OVERLAY_FIRE_Y: u32 = 2_048u32
 pub const OVERLAY_FIRE_SIZE: u32 = 16u32
-pub const OVERLAY_PORTAL_X: u32 = 848u32
-pub const OVERLAY_PORTAL_Y: u32 = 1_480u32
+pub const OVERLAY_PORTAL_X: u32 = 528u32
+pub const OVERLAY_PORTAL_Y: u32 = 2_048u32
 pub const OVERLAY_PORTAL_SIZE: u32 = 16u32
-pub const OVERLAY_UNDERWATER_X: u32 = 816u32
-pub const OVERLAY_UNDERWATER_Y: u32 = 1_392u32
+pub const OVERLAY_UNDERWATER_X: u32 = 544u32
+pub const OVERLAY_UNDERWATER_Y: u32 = 2_048u32
 pub const OVERLAY_UNDERWATER_SIZE: u32 = 16u32
-pub const OVERLAY_ICON_LANG_X: u32 = 832u32
-pub const OVERLAY_ICON_LANG_Y: u32 = 1_392u32
-pub const OVERLAY_ICON_ACCESS_X: u32 = 848u32
-pub const OVERLAY_ICON_ACCESS_Y: u32 = 1_392u32
+pub const OVERLAY_ICON_LANG_X: u32 = 560u32
+pub const OVERLAY_ICON_LANG_Y: u32 = 2_048u32
+pub const OVERLAY_ICON_ACCESS_X: u32 = 576u32
+pub const OVERLAY_ICON_ACCESS_Y: u32 = 2_048u32
 pub const OVERLAY_ICON_SIZE: u32 = 15u32
-pub const OVERLAY_HDR_SEP_X: u32 = 864u32
-pub const OVERLAY_HDR_SEP_Y: u32 = 1_392u32
-pub const OVERLAY_FTR_SEP_X: u32 = 864u32
-pub const OVERLAY_FTR_SEP_Y: u32 = 1_394u32
+pub const OVERLAY_HDR_SEP_X: u32 = 592u32
+pub const OVERLAY_HDR_SEP_Y: u32 = 2_048u32
+pub const OVERLAY_FTR_SEP_X: u32 = 592u32
+pub const OVERLAY_FTR_SEP_Y: u32 = 2_050u32
 pub const OVERLAY_SEP_W: u32 = 32u32
 pub const OVERLAY_SEP_H: u32 = 2u32
 pub const OVERLAY_VILLAGER_X: u32 = 0u32
@@ -46,8 +46,8 @@ pub const OVERLAY_VIGNETTE_Y: u32 = 1_736u32
 pub const OVERLAY_EFFECT_BG_X: u32 = 768u32
 pub const OVERLAY_EFFECT_BG_Y: u32 = 1_392u32
 pub const OVERLAY_EFFECT_BG_SIZE: u32 = 24u32
-pub const OVERLAY_RECIPE_BTN_X: u32 = 792u32
-pub const OVERLAY_RECIPE_BTN_Y: u32 = 1_392u32
+pub const OVERLAY_RECIPE_BTN_X: u32 = 624u32
+pub const OVERLAY_RECIPE_BTN_Y: u32 = 2_048u32
 pub const OVERLAY_RECIPE_BTN_W: u32 = 20u32
 pub const OVERLAY_RECIPE_BTN_H: u32 = 18u32
 // 35 Vanilla 1.21.1 `gui/sprites/mob_effect/<name>.png` 18x18 sprites packed in 14x3 grid at `(576..828, 1992..2046)` (100% free band).
@@ -55,8 +55,8 @@ pub const OVERLAY_EFFECT_ICONS_X: u32 = 576u32
 pub const OVERLAY_EFFECT_ICONS_Y: u32 = 1_992u32
 pub const OVERLAY_EFFECT_ICON_SIZE: u32 = 18u32
 pub const OVERLAY_SPYGLASS_X: u32 = 0u32
-pub const OVERLAY_SPYGLASS_Y: u32 = 1_328u32
-pub const OVERLAY_SPYGLASS_SIZE: u32 = 128u32
+pub const OVERLAY_SPYGLASS_Y: u32 = 2_304u32
+pub const OVERLAY_SPYGLASS_SIZE: u32 = 256u32
 
 /// Blits `assets/minecraft/textures/misc/pumpkinblur.png` and `powder_snow_outline.png` (`256x256`)
 /// straight from `1.21.1/client.jar` into the GPU atlas.
@@ -724,11 +724,20 @@ pub fn upload_hud_with_world_overlays(
     if st.absorption_hearts == 0 && (mob_effects_mask & (1u64 << 21u64)) != 0u64 { st.absorption_hearts = 4 }
     let main_hud = build_hud_mesh(st, reg)
     let hud = HudMesh { vertices: Vec.with_capacity(main_hud.vertices.len() + 80u64), indices: Vec.with_capacity(main_hud.indices.len() + 120u64) }
+    // Mojang `ScreenEffectRenderer.renderScreenEffect` + `Gui.renderCameraOverlays` draw BEFORE HUD (hotbar/crosshair/hearts/effects).
     append_underwater_overlay(mut hud, eye_blk >= 80u16 && eye_blk <= 95u16)
+    let has_fire_res = (mob_effects_mask & (1u64 << MOB_EFFECT_FIRE_RESISTANCE.to_u64())) != 0u64
+    append_lava_fire_overlay(mut hud, on_fire || (!has_fire_res && eye_blk >= 96u16 && eye_blk <= 111u16))
     let vig = if eye_blk >= 96u16 && eye_blk <= 111u16 { 0.55f32 } else { vignette_strength }
     if vig > 0.001f32 {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_VIGNETTE_X, OVERLAY_VIGNETTE_Y, vig)
     }
+    if st.container.player_slots.len() > 5u64 && (st.container.player_slots[5u64].item_id == 323 || st.container.player_slots[5u64].item_id == 282) {
+        append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
+    }
+    append_nether_portal_overlay(mut hud, eye_blk == 5_864u16 || eye_blk == 5_865u16)
+    append_powder_snow_overlay(mut hud, eye_blk == 22_318u16)
+    append_spyglass_scope_overlay(mut hud, st, scoping)
     let voff = hud.vertices.len().to_u32()
     for vi in 0u64..main_hud.vertices.len() { hud.vertices.push(main_hud.vertices[vi]) }
     for ii in 0u64..main_hud.indices.len() { hud.indices.push(main_hud.indices[ii] + voff) }
@@ -736,14 +745,6 @@ pub fn upload_hud_with_world_overlays(
     append_beacon_screen_panel(mut hud, st, reg)
     append_lectern_screen_panel(mut hud, st, reg)
     append_status_effect_icons(mut hud, st, mob_effects_mask)
-    if st.container.player_slots.len() > 5u64 && (st.container.player_slots[5u64].item_id == 323 || st.container.player_slots[5u64].item_id == 282) {
-        append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
-    }
-    append_nether_portal_overlay(mut hud, eye_blk == 5_864u16 || eye_blk == 5_865u16)
-    let has_fire_res = (mob_effects_mask & (1u64 << MOB_EFFECT_FIRE_RESISTANCE.to_u64())) != 0u64
-    append_lava_fire_overlay(mut hud, on_fire || (!has_fire_res && eye_blk >= 96u16 && eye_blk <= 111u16))
-    append_powder_snow_overlay(mut hud, eye_blk == 22_318u16)
-    append_spyglass_scope_overlay(mut hud, st, scoping)
     let sw_f = st.width.to_f32()
     let sh_f = st.height.to_f32()
     let gui_s = (st.height / 360u32).to_f32()
