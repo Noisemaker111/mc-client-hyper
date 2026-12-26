@@ -140,8 +140,8 @@ pub const SPRITE_EFFECT_PARTICLE_X: u32 = 808u32
 pub const SPRITE_EFFECT_PARTICLE_Y: u32 = 1_392u32
 pub const SPRITE_ITEM_FRAME_X: u32 = 824u32
 pub const SPRITE_ITEM_FRAME_Y: u32 = 1_392u32
-pub const SPRITE_WORLD_BORDER_X: u32 = 864u32
-pub const SPRITE_WORLD_BORDER_Y: u32 = 1_480u32
+pub const SPRITE_WORLD_BORDER_X: u32 = 840u32
+pub const SPRITE_WORLD_BORDER_Y: u32 = 1_392u32
 
 /// Blits real Mojang 1.21.1 extra mob & shield texture sheets straight from `1.21.1/client.jar`.
 /// @derived net/minecraft/client/renderer/entity/EntityRenderers
@@ -815,4 +815,54 @@ pub fn append_world_border_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x1, y1, z0), (x1, y1, z1), (x1, y0, z1), (x1, y0, z0), SPRITE_WORLD_BORDER_X, SPRITE_WORLD_BORDER_Y, 0, 0, 16, 16, 1.0f32, 255u8, 255u8, true)
     mesh.raw_exposed_faces += q
     mesh.greedy_quads += q
+}
+
+/// Emits raised `ShulkerBoxRenderer` lids (`+0.5` blocks along +Y when `S2C_OPEN_SCREEN` opened
+/// `minecraft:shulker_box`, `wtype == 20`) above loaded shulker boxes (`12562..12663`).
+/// @derived net/minecraft/client/renderer/blockentity/ShulkerBoxRenderer.render
+pub fn append_open_shulker_lids_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
+    if !world.shulker_box_open { return }
+    let skeys = world.sections.keys_view()
+    for si in 0u64..skeys.len() {
+        let sk = skeys[si]
+        let .Some(sec) = world.sections.lookup(sk) else { continue }
+        let has_shulker = if sec.pal_bits == 0u8 {
+            sec.fill_block >= 12_562u16 && sec.fill_block <= 12_663u16
+        } else if sec.pal_bits == 16u8 {
+            sec.blocks.len() == 4_096u64
+        } else {
+            let found = false
+            for pi in 0u64..sec.palette.len() {
+                let st = sec.palette[pi]
+                if st >= 12_562u16 && st <= 12_663u16 { found = true; break }
+            }
+            found
+        }
+        if !has_shulker { continue }
+        for ly in 0i64..16i64 {
+            for lz in 0i64..16i64 {
+                for lx in 0i64..16i64 {
+                    let st = sec.get(lx, ly, lz)
+                    if st < 12_562u16 || st > 12_663u16 { continue }
+                    let bx = sk.cx * 16 + lx.to_i32()
+                    let by = sk.sy * 16 + ly.to_i32()
+                    let bz = sk.cz * 16 + lz.to_i32()
+                    let (sl, bl) = world.get_light(bx, by + 1, bz)
+                    let sky8 = vanilla_light_to_u8(sl.to_f32())
+                    let blk8 = vanilla_light_to_u8(bl.to_f32())
+                    let x0 = bx.to_f32(); let x1 = x0 + 1.0f32
+                    let y0 = by.to_f32() + 0.75f32; let y1 = by.to_f32() + 1.5f32
+                    let z0 = bz.to_f32(); let z1 = z0 + 1.0f32
+                    let q: u64 = 0u64
+                    q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x0, y1, z0), (x1, y1, z0), (x1, y0, z0), (x0, y0, z0), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 0, 16, 16, 12, 0.8f32, sky8, blk8, false)
+                    q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x1, y1, z1), (x0, y1, z1), (x0, y0, z1), (x1, y0, z1), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 0, 16, 16, 12, 0.8f32, sky8, blk8, false)
+                    q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x0, y1, z1), (x0, y1, z0), (x0, y0, z0), (x0, y0, z1), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 0, 16, 16, 12, 0.6f32, sky8, blk8, false)
+                    q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x1, y1, z0), (x1, y1, z1), (x1, y0, z1), (x1, y0, z0), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 0, 16, 16, 12, 0.6f32, sky8, blk8, false)
+                    q += push_extra_quad(mut mesh.vertices, mut mesh.indices, (x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0), ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 16, 0, 16, 16, 1.0f32, sky8, blk8, false)
+                    mesh.raw_exposed_faces += q
+                    mesh.greedy_quads += q
+                }
+            }
+        }
+    }
 }
