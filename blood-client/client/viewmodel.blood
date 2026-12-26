@@ -707,8 +707,30 @@ pub fn build_held_viewmodel_mesh(
         HeldItemKind.Tool { tile_id } => {
             let is_light_src = tile_id == TILE_ITEM_TORCH || tile_id == TILE_ITEM_LANTERN
             let eff_blk8: u8 = if is_light_src { 255u8 } else { blk8 }
-            let disp = if is_light_src { reg.fp_generated_transform } else { reg.fp_handheld_transform }
-            let pose = build_first_person_item_pose(cam, disp, walk_bob_phase, walk_bob_amp, swing_progress)
+            let pose = if tile_id == TILE_ITEM_CROSSBOW {
+                // `assets/minecraft/models/item/crossbow.json` `display.firstperson_righthand`
+                // + `ItemInHandRenderer.renderArmWithItem` (bc 554..565) charged crossbow `-0.641864f` X shift
+                let cb_disp = ItemDisplayTransform {
+                    loaded: true,
+                    rot_x: -90.0f32, rot_y: 0.0f32, rot_z: -55.0f32,
+                    tx: 1.13f32 / 16.0f32, ty: 3.2f32 / 16.0f32, tz: 1.13f32 / 16.0f32,
+                    sx: 0.68f32, sy: 0.68f32, sz: 0.68f32,
+                }
+                let sp = if swing_progress < 0.0f32 { 0.0f32 } else if swing_progress > 1.0f32 { 1.0f32 } else { swing_progress }
+                let p0 = Pose4.from_camera(cam)
+                p0 = apply_walk_bob_offset(p0, walk_bob_phase, walk_bob_amp)
+                p0 = apply_swing_translation(p0, sp)
+                p0 = apply_item_arm_transform_right(p0)
+                p0 = apply_item_arm_attack_transform_right(p0, sp)
+                if sp < 0.001f32 {
+                    p0 = p0.mul(Pose4.translation(-0.641864f32, 0.0f32, 0.0f32))
+                        .mul(Pose4.rot_y(10.0f32 * 0.0174532925f32))
+                }
+                p0.apply_item_transform(cb_disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+            } else {
+                let disp = if is_light_src { reg.fp_generated_transform } else { reg.fp_handheld_transform }
+                build_first_person_item_pose(cam, disp, walk_bob_phase, walk_bob_amp, swing_progress)
+            }
             let quads = emit_item_model_generator_mesh(pose, tile_id, sky8, eff_blk8, reg, mut vertices, mut indices)
             for v in mut vertices {
                 v.packed_meta = v.packed_meta | 128u32
