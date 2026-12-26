@@ -116,6 +116,7 @@ priv fn upload_held_viewmodel_opt(
     cam: Camera, world: VoxelWorld, reg: BakedRegistry, item_opt: Option<HeldItemKind>,
     walk_bob_phase: f32, walk_bob_amp: f32, swing_progress: f32, has_offhand_shield: bool,
     has_mainhand_shield: bool, is_blocking_shield: bool, offhand_tool_tile: u32,
+    is_slim_skin: bool,
 ) -> u64 needs { WgpuHost } {
     let (sl, bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let sky8 = vanilla_light_to_u8(sl.to_f32())
@@ -125,7 +126,7 @@ priv fn upload_held_viewmodel_opt(
     } else if item_opt is .Some(item) {
         build_held_viewmodel_mesh(cam, item, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8, reg)
     } else {
-        build_first_person_right_arm_mesh(cam, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8)
+        build_first_person_right_arm_mesh_ex(cam, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8, is_slim_skin)
     }
     if has_mainhand_shield {
         append_first_person_mainhand_shield(mut vm, cam, is_blocking_shield, sky8, blk8)
@@ -827,6 +828,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let ench_l0 = live_container.enchant_lvl_0
     let ench_l1 = live_container.enchant_lvl_1
     let ench_l2 = live_container.enchant_lvl_2; let live_server_vd = conn.view_distance.to_u32()
+    let live_uuid_hi = conn.player_uuid_hi
+    let live_uuid_lo = conn.player_uuid_lo
     if !input_trace_path.is_empty() {
         let trace_cam = if parse_vec3_csv(eye_csv.clone()) is .Some(ev) && parse_vec3_csv(look_csv.clone()) is .Some(lv) {
             Camera.look_at(ev, lv, width, height)
@@ -937,11 +940,12 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let offhand_item_id = if live_container.player_slots.len() > 45u64 && !live_container.player_slots[45u64].is_empty() { live_container.player_slots[45u64].item_id } else { 0 }
     let (offhand_tool_tile, _off_blk) = if offhand_item_id > 0 && !has_offhand_shield { vanilla_item_visual(offhand_item_id) } else { (0u32, 0u16) }
     let has_mainhand_shield = live_container.hotbar_item(selected_slot).item_id == 1_162
+    let player_is_slim = upload_player_skin_from_jar(assets_path.clone(), live_uuid_hi, live_uuid_lo)
     let vm_tris = if live_player_dead || is_scoping {
         let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
         0u64
     } else {
-        upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item, offhand_tool_tile)
+        upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item, offhand_tool_tile, player_is_slim)
     }
     if !live_player_dead && !is_scoping && (eye_in_water || eye_in_lava) {
         // Mojang GameRenderer.getFov: submerged FOV scales from 70 deg to 60 deg (60/70) for both world and hand
@@ -1067,6 +1071,16 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
             }
         }
     }
+    // Exact Vanilla 1.21.1 `Gui.updateVignetteBrightness` + `LightTexture.getBrightness` from eye-block `(sky_light, block_light)`.
+    // @derived net/minecraft/client/gui/Gui.updateVignetteBrightness & net/minecraft/client/renderer/LightTexture.getBrightness
+    let (vig_sl, vig_bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+    let vig_eff_sl = if active_dim == DIM_OVERWORLD { vig_sl.to_i32() } else { 0 }
+    let vig_max_l = if vig_eff_sl > vig_bl.to_i32() { vig_eff_sl } else { vig_bl.to_i32() }
+    let vig_lf = vig_max_l.to_f32() / 15.0f32
+    let vig_lg = vig_lf / (4.0f32 - 3.0f32 * vig_lf)
+    let vig_amb = if active_dim == DIM_NETHER { 0.1f32 } else { 0.0f32 }
+    let vig_bright = vig_lg * (1.0f32 - vig_amb) + vig_amb
+    let vig_strength = if vig_bright >= 1.0f32 { 0.0f32 } else if vig_bright <= 0.0f32 { 1.0f32 } else { 1.0f32 - vig_bright }
     upload_hud_with_world_overlays(move HudState {
         width,
         height,
@@ -1099,7 +1113,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
-    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.mask, false, false, 1.0f32, live_thunder_level * 0.42f32, assets.registry)
+    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.mask, false, false, 1.0f32, vig_strength, assets.registry)
 
     // Measure honest multi-frame GPU render time (same shadow + 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
@@ -1537,7 +1551,7 @@ priv fn run_interactive_window_client(
         let has_offhand_shield = conn.container.player_slots.len() > 45u64 && conn.container.player_slots[45u64].item_id == 1_162
         let has_mainhand_shield = conn.container.hotbar_item(selected_slot).item_id == 1_162
         let active_using_item = conn.self_using_item || local_using_item
-        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield, has_mainhand_shield, active_using_item, 0u32)
+        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield, has_mainhand_shield, active_using_item, 0u32, false)
 
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
             last_pos_send_ns = now
@@ -1577,6 +1591,14 @@ priv fn run_interactive_window_client(
         let feet_in_fire = (feet_blk >= 2_360u16 && feet_blk <= 2_872u16) || is_lava_state(feet_blk)
         let is_uw = is_water_state(eye_blk) || conn.air < 300
         let win_nameplates = project_all_entity_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
+        let (vig_sl, vig_bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+        let vig_eff_sl = if world.dimension == DIM_OVERWORLD { vig_sl.to_i32() } else { 0 }
+        let vig_max_l = if vig_eff_sl > vig_bl.to_i32() { vig_eff_sl } else { vig_bl.to_i32() }
+        let vig_lf = vig_max_l.to_f32() / 15.0f32
+        let vig_lg = vig_lf / (4.0f32 - 3.0f32 * vig_lf)
+        let vig_amb = if world.dimension == DIM_NETHER { 0.1f32 } else { 0.0f32 }
+        let vig_bright = vig_lg * (1.0f32 - vig_amb) + vig_amb
+        let vig_strength = if vig_bright >= 1.0f32 { 0.0f32 } else if vig_bright <= 0.0f32 { 1.0f32 } else { 1.0f32 - vig_bright }
         upload_hud_with_world_overlays(move HudState {
             width: cur_w, height: cur_h, selected_slot, fps: display_fps,
             pos_x: phys.feet_pos.x, pos_y: phys.feet_pos.y, pos_z: phys.feet_pos.z,
