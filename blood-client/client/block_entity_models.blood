@@ -93,6 +93,29 @@ priv fn be_face(tile_id: u32) -> BakedFace {
     }
 }
 
+/// Helper building an axis-aligned `BakedElement` from fractional pixel coordinates `(0..16)` and blockstate Y rotation.
+/// @derived net/minecraft/client/renderer/block/model/BlockElement
+priv fn be_elem_f(
+    x0_px: f32, y0_px: f32, z0_px: f32,
+    x1_px: f32, y1_px: f32, z1_px: f32,
+    ry: i32,
+    f_up: BakedFace, f_down: BakedFace,
+    f_east: BakedFace, f_west: BakedFace,
+    f_south: BakedFace, f_north: BakedFace,
+) -> BakedElement {
+    let inv: f32 = 1.0f32 / (16u32).to_f32()
+    BakedElement {
+        x0: x0_px * inv, y0: y0_px * inv, z0: z0_px * inv,
+        x1: x1_px * inv, y1: y1_px * inv, z1: z1_px * inv,
+        shade: true,
+        has_rot: false,
+        rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+        rot_axis: 0u8, rot_angle: 0.0f32,
+        bs_rot_x: 0, bs_rot_y: ry,
+        f_up, f_down, f_east, f_west, f_south, f_north,
+    }
+}
+
 /// Helper building an axis-aligned `BakedElement` from pixel coordinates `(0..16)` and blockstate Y rotation.
 /// @derived net/minecraft/client/renderer/block/model/BlockElement
 priv fn be_elem_px(
@@ -477,8 +500,9 @@ priv fn bake_hanging_sign_states(
         let ry = rot_ys[ri]
         let es = elements.len().to_u32()
         elements.push(be_elem_px(1u32, 0u32, 7u32, 15u32, 10u32, 9u32, ry, f_board, f_board, f_board, f_board, f_board, f_board))
-        elements.push(be_elem_px(3u32, 10u32, 7u32, 5u32, 16u32, 9u32, ry, f_chain, f_chain, f_chain, f_chain, f_chain, f_chain))
-        elements.push(be_elem_px(11u32, 10u32, 7u32, 13u32, 16u32, 9u32, ry, f_chain, f_chain, f_chain, f_chain, f_chain, f_chain))
+        // `HangingSignRenderer.createHangingSignLayer`: `chainL1/L2` at `x=-5` (center 3px), `chainR1/R2` at `x=+5` (center 13px).
+        elements.push(be_elem_px(2u32, 10u32, 7u32, 4u32, 16u32, 9u32, ry, f_chain, f_chain, f_chain, f_chain, f_chain, f_chain))
+        elements.push(be_elem_px(12u32, 10u32, 7u32, 14u32, 16u32, 9u32, ry, f_chain, f_chain, f_chain, f_chain, f_chain, f_chain))
         let ec = 3u32
         if is_wall {
             elements.push(be_elem_px(0u32, 14u32, 6u32, 16u32, 16u32, 10u32, ry, f_plank, f_plank, f_plank, f_plank, f_plank, f_plank))
@@ -678,13 +702,17 @@ priv fn bake_skull_block_states(
         let ry = rot_ys[ri]
         let es = elements.len().to_u32()
         let ec: u32 = if bname == "dragon_head" {
-            // `DragonHeadModel` scaled 0.75 per `SkullBlockRenderer`: head (12x12x12) + snout/jaw (9x6x10) + 2 ears (2x3x5).
-            elements.push(be_elem_px(2u32, 0u32, 2u32, 14u32, 12u32, 14u32, ry, ft, ft, fs, fs, ff, fs))
-            elements.push(be_elem_px(4u32, 3u32, 14u32, 12u32, 7u32, 22u32, ry, ft, ft, fs, fs, ff, fs))
-            elements.push(be_elem_px(4u32, 0u32, 14u32, 12u32, 3u32, 22u32, ry, ft, ft, fs, fs, ff, fs))
-            elements.push(be_elem_px(4u32, 12u32, 4u32, 6u32, 15u32, 9u32, ry, ft, ft, fs, fs, fs, fs))
-            elements.push(be_elem_px(10u32, 12u32, 4u32, 12u32, 15u32, 9u32, ry, ft, ft, fs, fs, fs, fs))
-            5u32
+            // Exact `DragonHeadModel.createHeadLayer` + `renderToBuffer` (`scale 0.75`, `translate -0.374375`):
+            // `upper_head` (-8,-8,-10, 16x16x16), `upper_lip` (-6,-1,-24, 12x5x16), `jaw` (-6,0,-16 @ 0,4,-8, 12x4x16),
+            // `scale` ears (-5/+3,-12,-4, 2x4x6), `nostril` (-5/+3,-3,-22, 2x2x4).
+            elements.push(be_elem_f(2.0f32, 0.0f32, 3.5f32, 14.0f32, 12.0f32, 15.5f32, ry, ft, ft, fs, fs, ff, fs))
+            elements.push(be_elem_f(3.5f32, 3.0f32, 14.0f32, 12.5f32, 6.75f32, 26.0f32, ry, ft, ft, fs, fs, ff, fs))
+            elements.push(be_elem_f(3.5f32, 0.0f32, 14.0f32, 12.5f32, 3.0f32, 26.0f32, ry, ft, ft, fs, fs, ff, fs))
+            elements.push(be_elem_f(4.25f32, 12.0f32, 6.5f32, 5.75f32, 15.0f32, 11.0f32, ry, ft, ft, fs, fs, fs, fs))
+            elements.push(be_elem_f(10.25f32, 12.0f32, 6.5f32, 11.75f32, 15.0f32, 11.0f32, ry, ft, ft, fs, fs, fs, fs))
+            elements.push(be_elem_f(4.25f32, 6.75f32, 21.5f32, 5.75f32, 8.25f32, 24.5f32, ry, ft, ft, fs, fs, fs, fs))
+            elements.push(be_elem_f(10.25f32, 6.75f32, 21.5f32, 11.75f32, 8.25f32, 24.5f32, ry, ft, ft, fs, fs, fs, fs))
+            7u32
         } else if bname == "piglin_head" {
             // `PiglinHeadModel`: 10x8x8 head + 4x4x1 snout.
             elements.push(be_elem_px(3u32, 0u32, 4u32, 13u32, 8u32, 12u32, ry, ft, ft, fs, fs, ff, fs))
