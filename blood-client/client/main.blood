@@ -998,6 +998,42 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let boss_hp_log = live_boss_bar.health_frac
     let feet_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y) - 1, floor_f32_to_i32(cam.position.z))
     let feet_in_fire = (feet_blk >= 2_360u16 && feet_blk <= 2_872u16) || (eye_blk >= 2_360u16 && eye_blk <= 2_872u16)
+    if live_container.kind == CONTAINER_DYNAMIC && !live_container.dynamic_tex_path.is_empty() && !assets_path.is_empty() {
+        if (try std.sys.Fs.read(assets_path)) is .Ok(jar_b) {
+            let jopts = jar_zip_options()
+            if (try zip.Archive.from_bytes_with(jar_b.view_of(), jopts)) is .Ok(jar_arc) {
+                let jsc = zip.DecodeScratch.new()
+                let jrb: Vec<u8> = Vec.with_capacity(65_536u64)
+                if decode_jar_png_into(jar_arc, jopts, mut jsc, mut jrb, live_container.dynamic_tex_path) is .Some(gui_png) {
+                    let base_tx = SPRITE_GUI_DYNAMIC_X / 16u32
+                    let base_ty = SPRITE_GUI_DYNAMIC_Y / 16u32
+                    let tile_buf = Vec.filled<u8>(1_024u64, 0u8)
+                    let ty_n = (live_container.dynamic_panel_h + 15u32) / 16u32
+                    for ty in 0u32..ty_n {
+                        for tx in 0u32..11u32 {
+                            for py in 0u32..16u32 {
+                                let sy = ty * 16u32 + py
+                                for px in 0u32..16u32 {
+                                    let sx = tx * 16u32 + px
+                                    let di = (py.to_u64() * 16u64 + px.to_u64()) * 4u64
+                                    if sx < gui_png.w && sy < gui_png.h {
+                                        let si = (sy.to_u64() * gui_png.w.to_u64() + sx.to_u64()) * 4u64
+                                        tile_buf[di] = gui_png.pixels[si]
+                                        tile_buf[di + 1u64] = gui_png.pixels[si + 1u64]
+                                        tile_buf[di + 2u64] = gui_png.pixels[si + 2u64]
+                                        tile_buf[di + 3u64] = gui_png.pixels[si + 3u64]
+                                    } else {
+                                        tile_buf[di] = 0u8; tile_buf[di + 1u64] = 0u8; tile_buf[di + 2u64] = 0u8; tile_buf[di + 3u64] = 0u8
+                                    }
+                                }
+                            }
+                            let _ = WgpuHost.update_atlas_tile((base_ty + ty) * 64u32 + (base_tx + tx), tile_buf.view_of())
+                        }
+                    }
+                }
+            }
+        }
+    }
     upload_hud_with_world_overlays(move HudState {
         width,
         height,
