@@ -485,6 +485,7 @@ pub struct BlockstatePick {
     pub model_ref: str
     pub rot_x: i32
     pub rot_y: i32
+    pub uvlock: bool
 }
 
 priv struct RawMultipartEntry {
@@ -699,6 +700,7 @@ priv fn parse_variant_model_fields(c: std.json.Cursor) -> Option<BlockstatePick>
     let model_ref: str = ""
     let rot_x: i32 = 0
     let rot_y: i32 = 0
+    let uvlock: bool = false
     let cur = c
     loop {
         let nf = try cur.next_field()
@@ -712,12 +714,14 @@ priv fn parse_variant_model_fields(c: std.json.Cursor) -> Option<BlockstatePick>
             rot_x = try { fld.value.as_i64()?.to_i32() } catch { std.json.Bad { .. } => 0 }
         } else if fld.key_eq("y") {
             rot_y = try { fld.value.as_i64()?.to_i32() } catch { std.json.Bad { .. } => 0 }
+        } else if fld.key_eq("uvlock") {
+            uvlock = try { fld.value.as_bool()? } catch { std.json.Bad { .. } => false }
         }
     }
     if model_ref.is_empty() {
         return .None
     }
-    .Some(BlockstatePick { model_ref, rot_x, rot_y })
+    .Some(BlockstatePick { model_ref, rot_x, rot_y, uvlock })
 }
 
 priv fn parse_variant_model_obj(c: std.json.Cursor) -> Option<BlockstatePick> {
@@ -1362,6 +1366,7 @@ priv fn append_baked_elements(
     block_tint: u8,
     bs_rot_x: i32,
     bs_rot_y: i32,
+    uvlock: bool,
 ) -> (u32, u32, u32, bool, bool) {
     let elem_start = all_elements.len().to_u32()
     let any_cut = false
@@ -1396,7 +1401,7 @@ priv fn append_baked_elements(
             rot_ox: rel.rot_ox / 16.0f32,
             rot_oy: rel.rot_oy / 16.0f32,
             rot_oz: rel.rot_oz / 16.0f32,
-            rot_axis: rel.rot_axis,
+            rot_axis: if uvlock { rel.rot_axis | 0x40u8 } else { rel.rot_axis },
             rot_angle: rel.rot_angle,
             bs_rot_x,
             bs_rot_y,
@@ -1603,7 +1608,7 @@ priv fn bake_from_pick(
     if raw_elems.len() > 0u64 {
         let (elem_start, elem_count, icon_tile, any_cut, any_trans) = append_baked_elements(
             archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, raw_elems.view_of(), block_tint, pick.rot_x, pick.rot_y,
+            tex_map, raw_elems.view_of(), block_tint, pick.rot_x, pick.rot_y, pick.uvlock,
         )
         let rpass = vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, any_cut, any_trans)
         let is_full_rot_cube = raw_elems.len() == 1u64 && is_full_unit_element(raw_elems[0u64])
@@ -1731,7 +1736,7 @@ priv fn bake_multipart_block(
 
         let (es, ec, it, hc, ht) = append_baked_elements(
             archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y,
+            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y, entry.apply.uvlock,
         )
         if hc { any_cut = true }
         if ht { any_trans = true }
@@ -2337,6 +2342,247 @@ pub fn build_vanilla_registry_with_packer(
                         if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
                         if s == sid.to_u64() { def_mid = mid }
                         variant_states_baked += 1u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+
+        // `CandleBlock` (`candle` + all 16 dyed `*_candle`, 16 states: `candles[1..4] x lit[true, false] x waterlogged[true, false]`,
+        // default `1, false, false` = `base+3`; `light_emission = 3 * candles` when `lit=true`).
+        // @derived net/minecraft/world/level/block/CandleBlock
+        if (bname == "candle" || bname.ends_with("_candle")) && sid >= 3u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 3u16
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for ci in 0u64..4u64 {
+                    for li in 0u64..2u64 {
+                        let ls = if li == 0u64 { "true" } else { "false" }
+                        let vkey = "candles=${ci + 1u64},lit=${ls}"
+                        let .Some(pk) = vmap.lookup(vkey) else { continue }
+                        let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                        if ok {
+                            bm.light_emission = if li == 0u64 { ((ci + 1u64) * 3u64).to_u8() } else { 0u8 }
+                            any_ok = true
+                            let mid = models.len().to_u16()
+                            models.push(bm)
+                            let s0 = (base + (ci * 4u64 + li * 2u64).to_u16()).to_u64()
+                            let s1 = s0 + 1u64
+                            if s0 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s0] = mid }
+                            if s1 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s1] = mid }
+                            if s1 == sid.to_u64() { def_mid = mid }
+                            variant_states_baked += 2u64
+                        }
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+
+        // `LecternBlock` (16 states: `facing[4] x has_book[2] x powered[2]`, default `north, false, false` = `base+3`).
+        // @derived net/minecraft/world/level/block/LecternBlock
+        if bname == "lectern" && sid >= 3u16 {
+            let bs_path = "assets/minecraft/blockstates/lectern.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 3u16
+                let faces4: [str; 4] = ["north", "south", "west", "east"]
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for fi in 0u64..4u64 {
+                    let vkey = "facing=${faces4[fi]}"
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        for off in 0u64..4u64 {
+                            let s = (base + (fi * 4u64 + off).to_u16()).to_u64()
+                            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                            if s == sid.to_u64() { def_mid = mid }
+                        }
+                        variant_states_baked += 4u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+
+        // `GrindstoneBlock` (12 states: `face[floor, wall, ceiling] x facing[north, south, west, east]`, default `wall, north` = `base+4`).
+        // @derived net/minecraft/world/level/block/GrindstoneBlock
+        if bname == "grindstone" && sid >= 4u16 {
+            let bs_path = "assets/minecraft/blockstates/grindstone.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 4u16
+                let fcs3: [str; 3] = ["floor", "wall", "ceiling"]
+                let faces4: [str; 4] = ["north", "south", "west", "east"]
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for ai in 0u64..3u64 {
+                    for fi in 0u64..4u64 {
+                        let vkey = "face=${fcs3[ai]},facing=${faces4[fi]}"
+                        let .Some(pk) = vmap.lookup(vkey) else { continue }
+                        let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                        if ok {
+                            any_ok = true
+                            let mid = models.len().to_u16()
+                            models.push(bm)
+                            let s = (base + (ai * 4u64 + fi).to_u16()).to_u64()
+                            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                            if s == sid.to_u64() { def_mid = mid }
+                            variant_states_baked += 1u64
+                        }
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+
+        // `CommandBlock` (12 states: `conditional[true, false] x facing[north, east, south, west, up, down]`, default `false, north` = `base+6`).
+        // @derived net/minecraft/world/level/block/CommandBlock
+        if (bname == "command_block" || bname == "chain_command_block" || bname == "repeating_command_block") && sid >= 6u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 6u16
+                let faces6: [str; 6] = ["north", "east", "south", "west", "up", "down"]
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for ci in 0u64..2u64 {
+                    let cs = if ci == 0u64 { "true" } else { "false" }
+                    for fi in 0u64..6u64 {
+                        let vkey = "conditional=${cs},facing=${faces6[fi]}"
+                        let .Some(pk) = vmap.lookup(vkey) else { continue }
+                        let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                        if ok {
+                            any_ok = true
+                            let mid = models.len().to_u16()
+                            models.push(bm)
+                            let s = (base + (ci * 6u64 + fi).to_u16()).to_u64()
+                            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                            if s == sid.to_u64() { def_mid = mid }
+                            variant_states_baked += 1u64
+                        }
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+
+        // `ScaffoldingBlock` (32 states: `bottom[true, false] x distance[0..7] x waterlogged[true, false]`, default `false, 7, false` = `base+31`).
+        // @derived net/minecraft/world/level/block/ScaffoldingBlock
+        if bname == "scaffolding" && sid >= 31u16 {
+            let bs_path = "assets/minecraft/blockstates/scaffolding.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 31u16
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for bi in 0u64..2u64 {
+                    let vkey = if bi == 0u64 { "bottom=true" } else { "bottom=false" }
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        for off in 0u64..16u64 {
+                            let s = (base + (bi * 16u64 + off).to_u16()).to_u64()
+                            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                            if s == sid.to_u64() { def_mid = mid }
+                        }
+                        variant_states_baked += 16u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+
+        // `PowderSnowCauldronBlock` (`level=1..3`), `SnifferEggBlock` (`hatch=0..2`), `TurtleEggBlock` (`eggs=1..4 x hatch=0..2`).
+        // @derived net/minecraft/world/level/block/LayeredCauldronBlock & SnifferEggBlock & TurtleEggBlock
+        if bname == "powder_snow_cauldron" || bname == "sniffer_egg" {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for ki in 0u64..3u64 {
+                    let vkey = if bname == "powder_snow_cauldron" { "level=${ki + 1u64}" } else { "hatch=${ki}" }
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        let s = (sid + ki.to_u16()).to_u64()
+                        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                        if ki == 0u64 { def_mid = mid }
+                        variant_states_baked += 1u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+        if bname == "turtle_egg" {
+            let bs_path = "assets/minecraft/blockstates/turtle_egg.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for ei in 0u64..4u64 {
+                    for hi in 0u64..3u64 {
+                        let vkey = "eggs=${ei + 1u64},hatch=${hi}"
+                        let .Some(pk) = vmap.lookup(vkey) else { continue }
+                        let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                        if ok {
+                            any_ok = true
+                            let mid = models.len().to_u16()
+                            models.push(bm)
+                            let s = (sid + (ei * 3u64 + hi).to_u16()).to_u64()
+                            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                            if ei == 0u64 && hi == 0u64 { def_mid = mid }
+                            variant_states_baked += 1u64
+                        }
                     }
                 }
                 if any_ok {
@@ -3158,11 +3404,11 @@ pub fn build_vanilla_registry_with_packer(
             let leaf_models: [str; 3] = ["", "minecraft:block/bamboo_small_leaves", "minecraft:block/bamboo_large_leaves"]
             for ai in 0u64..2u64 {
                 for li in 0u64..3u64 {
-                    let pk_stalk = BlockstatePick { model_ref: stalk_models[ai].clone(), rot_x: 0, rot_y: 0 }
+                    let pk_stalk = BlockstatePick { model_ref: stalk_models[ai].clone(), rot_x: 0, rot_y: 0, uvlock: false }
                     let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk_stalk)
                     if ok {
                         if li > 0u64 {
-                            let pk_leaf = BlockstatePick { model_ref: leaf_models[li].clone(), rot_x: 0, rot_y: 0 }
+                            let pk_leaf = BlockstatePick { model_ref: leaf_models[li].clone(), rot_x: 0, rot_y: 0, uvlock: false }
                             let (lm, lok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk_leaf)
                             if lok && lm.elem_count > 0u32 {
                                 bm.elem_count = bm.elem_count + lm.elem_count
@@ -3336,7 +3582,7 @@ pub fn build_vanilla_registry_with_packer(
                     let last_bm = BakedBlockModel.air()
                     let q_ok = false
                     for qi in 0u64..amt {
-                        let pk = BlockstatePick { model_ref: pnames[qi].clone(), rot_x: 0, rot_y: yrots[fi] }
+                        let pk = BlockstatePick { model_ref: pnames[qi].clone(), rot_x: 0, rot_y: yrots[fi], uvlock: false }
                         let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
                         if ok { last_bm = bm; q_ok = true }
                     }
