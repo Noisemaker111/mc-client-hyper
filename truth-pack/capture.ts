@@ -2503,6 +2503,7 @@ async function main() {
       await ctrlB.send("WAIT_TICKS\t6");
       await ctrlB.send(`SAMPLE_STATE\tcraft_after\t${path.join(stateDir, "gameplay_actions.jsonl")}`);
       await ctrlB.send("CLOSE_SCREEN");
+      await ctrlB.send("WAIT_TICKS\t6");
       srvCmd("clear TruthRecorder");
       await ctrlB.send("WAIT_TICKS\t4");
 
@@ -4494,9 +4495,282 @@ async function main() {
       await ctrlB.send(`CAPTURE\tactive_brewing_stand_ui\t${path.join(gpuDir, "active_brewing_stand_ui")}\t${path.join(stateDir, "active_brewing_stand_ui.jsonl")}`);
       markScene("active_brewing_stand_ui");
       await ctrlB.send("CLOSE_SCREEN");
+      await ctrlB.send("WAIT_TICKS\t6");
       srvCmd("setblock 8 79 10 minecraft:air");
       srvCmd("clear TruthRecorder");
       await ctrlB.send("WAIT_TICKS\t4");
+
+      // 9d. Wave 6 Visual, Biome, Mob & Block Breadth Expansion (14 Overworld scenes + 1 Nether scene -> 185 total)
+      // 9d1. Biome: Grove (snowy spruce slopes, powder snow, wolf)
+      proxy.currentScene = "biome_grove";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:grove");
+      await ctrlB.send("WAIT_BIOME\tminecraft:grove", 20_000);
+      srvCmd("fill 4 77 4 12 77 14 minecraft:stone");
+      srvCmd("fill 4 78 4 12 78 14 minecraft:snow_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("fill 6 79 12 6 82 12 minecraft:spruce_log");
+      srvCmd("fill 5 81 11 7 83 13 minecraft:spruce_leaves[persistent=true]");
+      srvCmd("setblock 8 78 11 minecraft:powder_snow");
+      srvCmd("summon minecraft:wolf 9.5 79.0 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -4");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing biome_grove...");
+      await ctrlB.send(`CAPTURE\tbiome_grove\t${path.join(gpuDir, "biome_grove")}\t${path.join(stateDir, "biome_grove.jsonl")}`);
+      markScene("biome_grove");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9d2. Biome: Swamp Witch Hut (swamp water, witch, black cat, cauldron, blue orchid)
+      proxy.currentScene = "biome_swamp_witch_hut";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:swamp");
+      await ctrlB.send("WAIT_BIOME\tminecraft:swamp", 20_000);
+      srvCmd("fill 4 78 4 12 78 14 minecraft:water");
+      srvCmd("fill 4 78 4 12 78 9 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("fill 6 79 12 10 79 13 minecraft:spruce_planks");
+      srvCmd("setblock 7 80 12 minecraft:cauldron");
+      srvCmd("setblock 9 80 12 minecraft:crafting_table");
+      srvCmd("setblock 6 79 10 minecraft:lily_pad");
+      srvCmd("setblock 5 79 9 minecraft:blue_orchid");
+      srvCmd("summon minecraft:witch 8.5 80.0 12.2 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd('summon minecraft:cat 10.0 80.0 12.2 {NoAI:1b,Invulnerable:1b,Silent:1b,variant:"minecraft:all_black"}');
+      srvCmd("tp TruthRecorder 8.5 79.0 8.0 0 0");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing biome_swamp_witch_hut...");
+      await ctrlB.send(`CAPTURE\tbiome_swamp_witch_hut\t${path.join(gpuDir, "biome_swamp_witch_hut")}\t${path.join(stateDir, "biome_swamp_witch_hut.jsonl")}`);
+      markScene("biome_swamp_witch_hut");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9d3. Biome: Lush Cave Clay Pool
+      proxy.currentScene = "biome_lush_cave_clay_pool";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:lush_caves");
+      await ctrlB.send("WAIT_BIOME\tminecraft:lush_caves", 20_000);
+      srvCmd("fill 4 78 4 12 78 14 minecraft:clay");
+      srvCmd("fill 5 78 10 11 78 13 minecraft:water");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("setblock 5 79 11 minecraft:moss_carpet");
+      srvCmd("setblock 6 79 12 minecraft:small_dripleaf[half=lower,waterlogged=true]");
+      srvCmd("setblock 10 79 12 minecraft:flowering_azalea");
+      srvCmd("summon minecraft:tropical_fish 8.0 78.6 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:axolotl 9.5 78.6 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b,Variant:2}");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.5 0 8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing biome_lush_cave_clay_pool...");
+      await ctrlB.send(`CAPTURE\tbiome_lush_cave_clay_pool\t${path.join(gpuDir, "biome_lush_cave_clay_pool")}\t${path.join(stateDir, "biome_lush_cave_clay_pool.jsonl")}`);
+      markScene("biome_lush_cave_clay_pool");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9d4. Biome: Warm Ocean Ruins
+      proxy.currentScene = "biome_warm_ocean_ruins";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:warm_ocean");
+      await ctrlB.send("WAIT_BIOME\tminecraft:warm_ocean", 20_000);
+      srvCmd("fill 4 77 4 12 77 14 minecraft:stone");
+      srvCmd("fill 4 78 4 12 78 14 minecraft:sand");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("fill 5 78 10 11 78 13 minecraft:water");
+      srvCmd("fill 6 79 12 10 81 12 minecraft:cut_sandstone");
+      srvCmd("setblock 8 79 11 minecraft:magma_block");
+      srvCmd("setblock 7 79 11 minecraft:sea_pickle[pickles=3]");
+      srvCmd("summon minecraft:drowned 9.5 79.0 11.2 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.5 0 2");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing biome_warm_ocean_ruins...");
+      await ctrlB.send(`CAPTURE\tbiome_warm_ocean_ruins\t${path.join(gpuDir, "biome_warm_ocean_ruins")}\t${path.join(stateDir, "biome_warm_ocean_ruins.jsonl")}`);
+      markScene("biome_warm_ocean_ruins");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9d5. Biome: Snowy Slopes & Goats
+      proxy.currentScene = "biome_snowy_slopes_goats";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:snowy_slopes");
+      await ctrlB.send("WAIT_BIOME\tminecraft:snowy_slopes", 20_000);
+      srvCmd("fill 4 78 4 12 78 14 minecraft:snow_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("fill 5 79 13 11 80 13 minecraft:packed_ice");
+      srvCmd("summon minecraft:goat 7.2 79.0 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:goat 9.8 79.0 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b,IsScreamingGoat:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.5 0 2");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing biome_snowy_slopes_goats...");
+      await ctrlB.send(`CAPTURE\tbiome_snowy_slopes_goats\t${path.join(gpuDir, "biome_snowy_slopes_goats")}\t${path.join(stateDir, "biome_snowy_slopes_goats.jsonl")}`);
+      markScene("biome_snowy_slopes_goats");
+      srvCmd("kill @e[type=!minecraft:player]");
+      srvCmd("fillbiome -6 64 -6 22 92 22 minecraft:plains");
+      await ctrlB.send("WAIT_BIOME\tminecraft:plains", 20_000);
+
+      // 9d6. Illager Patrol (Evoker, Vindicator, Pillager, Ravager)
+      proxy.currentScene = "mobs_illager_patrol";
+      srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("summon minecraft:evoker 6.0 79.0 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:vindicator 7.5 79.0 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:pillager 9.5 79.0 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:ravager 11.0 79.0 12.2 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.0 0 2");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing mobs_illager_patrol...");
+      await ctrlB.send(`CAPTURE\tmobs_illager_patrol\t${path.join(gpuDir, "mobs_illager_patrol")}\t${path.join(stateDir, "mobs_illager_patrol.jsonl")}`);
+      markScene("mobs_illager_patrol");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9d7. Neutral & Tame Mobs (Polar Bear, Llama, Bee, Parrot, Turtle, Ocelot)
+      proxy.currentScene = "mobs_neutral_and_tame";
+      srvCmd("summon minecraft:polar_bear 6.0 79.0 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:llama 7.8 79.0 11.5 {NoAI:1b,Invulnerable:1b,Silent:1b,Variant:2}");
+      srvCmd("summon minecraft:bee 8.5 80.5 10.5 {NoAI:1b,Invulnerable:1b,Silent:1b,HasNectar:1b}");
+      srvCmd("summon minecraft:parrot 9.5 79.5 11.0 {NoAI:1b,Invulnerable:1b,Silent:1b,Variant:0}");
+      srvCmd("summon minecraft:turtle 10.8 79.0 11.2 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:ocelot 7.0 79.0 10.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.0 0 4");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing mobs_neutral_and_tame...");
+      await ctrlB.send(`CAPTURE\tmobs_neutral_and_tame\t${path.join(gpuDir, "mobs_neutral_and_tame")}\t${path.join(stateDir, "mobs_neutral_and_tame.jsonl")}`);
+      markScene("mobs_neutral_and_tame");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9d8. Glazed Terracotta, Concrete & Wool Mosaic
+      proxy.currentScene = "blocks_terracotta_glazed";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("setblock 5 79 12 minecraft:red_glazed_terracotta[facing=north]");
+      srvCmd("setblock 6 79 12 minecraft:orange_glazed_terracotta[facing=east]");
+      srvCmd("setblock 7 79 12 minecraft:yellow_glazed_terracotta[facing=south]");
+      srvCmd("setblock 8 79 12 minecraft:lime_glazed_terracotta[facing=west]");
+      srvCmd("setblock 9 79 12 minecraft:cyan_glazed_terracotta[facing=north]");
+      srvCmd("setblock 10 79 12 minecraft:purple_glazed_terracotta[facing=east]");
+      srvCmd("setblock 11 79 12 minecraft:magenta_glazed_terracotta[facing=south]");
+      srvCmd("setblock 5 80 12 minecraft:red_concrete");
+      srvCmd("setblock 6 80 12 minecraft:orange_concrete");
+      srvCmd("setblock 7 80 12 minecraft:yellow_concrete");
+      srvCmd("setblock 8 80 12 minecraft:lime_concrete");
+      srvCmd("setblock 9 80 12 minecraft:cyan_concrete");
+      srvCmd("setblock 10 80 12 minecraft:purple_concrete");
+      srvCmd("setblock 11 80 12 minecraft:magenta_concrete");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.5 0 -2");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing blocks_terracotta_glazed...");
+      await ctrlB.send(`CAPTURE\tblocks_terracotta_glazed\t${path.join(gpuDir, "blocks_terracotta_glazed")}\t${path.join(stateDir, "blocks_terracotta_glazed.jsonl")}`);
+      markScene("blocks_terracotta_glazed");
+
+      // 9d9. Full Copper Oxidation & 1.21 Copper Variants
+      proxy.currentScene = "blocks_copper_variants_full";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("setblock 5 79 12 minecraft:copper_block");
+      srvCmd("setblock 6 79 12 minecraft:exposed_copper");
+      srvCmd("setblock 7 79 12 minecraft:weathered_copper");
+      srvCmd("setblock 8 79 12 minecraft:oxidized_copper");
+      srvCmd("setblock 9 79 12 minecraft:chiseled_copper");
+      srvCmd("setblock 10 79 12 minecraft:oxidized_copper_grate");
+      srvCmd("setblock 11 79 12 minecraft:oxidized_copper_bulb[lit=true]");
+      srvCmd("setblock 6 80 12 minecraft:exposed_copper_grate");
+      srvCmd("setblock 8 80 12 minecraft:weathered_copper_bulb[lit=true]");
+      srvCmd("setblock 10 80 12 minecraft:lightning_rod");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.5 0 -2");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing blocks_copper_variants_full...");
+      await ctrlB.send(`CAPTURE\tblocks_copper_variants_full\t${path.join(gpuDir, "blocks_copper_variants_full")}\t${path.join(stateDir, "blocks_copper_variants_full.jsonl")}`);
+      markScene("blocks_copper_variants_full");
+
+      // 9d10. All Wood Species Gallery
+      proxy.currentScene = "blocks_wood_species_gallery";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("setblock 4 79 12 minecraft:oak_log");
+      srvCmd("setblock 5 79 12 minecraft:spruce_log");
+      srvCmd("setblock 6 79 12 minecraft:birch_log");
+      srvCmd("setblock 7 79 12 minecraft:jungle_log");
+      srvCmd("setblock 8 79 12 minecraft:acacia_log");
+      srvCmd("setblock 9 79 12 minecraft:dark_oak_log");
+      srvCmd("setblock 10 79 12 minecraft:mangrove_log");
+      srvCmd("setblock 11 79 12 minecraft:cherry_log");
+      srvCmd("setblock 12 79 12 minecraft:bamboo_block");
+      srvCmd("setblock 4 80 12 minecraft:oak_planks");
+      srvCmd("setblock 5 80 12 minecraft:spruce_planks");
+      srvCmd("setblock 6 80 12 minecraft:birch_planks");
+      srvCmd("setblock 7 80 12 minecraft:jungle_planks");
+      srvCmd("setblock 8 80 12 minecraft:acacia_planks");
+      srvCmd("setblock 9 80 12 minecraft:dark_oak_planks");
+      srvCmd("setblock 10 80 12 minecraft:mangrove_planks");
+      srvCmd("setblock 11 80 12 minecraft:cherry_planks");
+      srvCmd("setblock 12 80 12 minecraft:bamboo_planks");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.0 0 -2");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing blocks_wood_species_gallery...");
+      await ctrlB.send(`CAPTURE\tblocks_wood_species_gallery\t${path.join(gpuDir, "blocks_wood_species_gallery")}\t${path.join(stateDir, "blocks_wood_species_gallery.jsonl")}`);
+      markScene("blocks_wood_species_gallery");
+
+      // 9d11. Stone & Deepslate Ores Gallery
+      proxy.currentScene = "blocks_ores_and_deepslate";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("setblock 5 79 12 minecraft:coal_ore");
+      srvCmd("setblock 6 79 12 minecraft:iron_ore");
+      srvCmd("setblock 7 79 12 minecraft:copper_ore");
+      srvCmd("setblock 8 79 12 minecraft:gold_ore");
+      srvCmd("setblock 9 79 12 minecraft:redstone_ore");
+      srvCmd("setblock 10 79 12 minecraft:emerald_ore");
+      srvCmd("setblock 11 79 12 minecraft:diamond_ore");
+      srvCmd("setblock 5 80 12 minecraft:deepslate_lapis_ore");
+      srvCmd("setblock 6 80 12 minecraft:deepslate_iron_ore");
+      srvCmd("setblock 7 80 12 minecraft:deepslate_gold_ore");
+      srvCmd("setblock 8 80 12 minecraft:deepslate_redstone_ore");
+      srvCmd("setblock 9 80 12 minecraft:deepslate_emerald_ore");
+      srvCmd("setblock 10 80 12 minecraft:deepslate_diamond_ore");
+      srvCmd("setblock 11 80 12 minecraft:raw_gold_block");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.5 0 -2");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing blocks_ores_and_deepslate...");
+      await ctrlB.send(`CAPTURE\tblocks_ores_and_deepslate\t${path.join(gpuDir, "blocks_ores_and_deepslate")}\t${path.join(stateDir, "blocks_ores_and_deepslate.jsonl")}`);
+      markScene("blocks_ores_and_deepslate");
+
+      // 9d12. Mob Heads, Skulls & Dragon Egg Display
+      proxy.currentScene = "blocks_heads_skulls_banners";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("fill 5 79 12 11 79 12 minecraft:polished_deepslate");
+      srvCmd("setblock 5 80 12 minecraft:skeleton_skull[rotation=8]");
+      srvCmd("setblock 6 80 12 minecraft:wither_skeleton_skull[rotation=8]");
+      srvCmd("setblock 7 80 12 minecraft:zombie_head[rotation=8]");
+      srvCmd("setblock 8 80 12 minecraft:dragon_egg");
+      srvCmd("setblock 9 80 12 minecraft:creeper_head[rotation=8]");
+      srvCmd("setblock 10 80 12 minecraft:piglin_head[rotation=8]");
+      srvCmd("setblock 11 80 12 minecraft:dragon_head[rotation=8]");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.5 0 -2");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing blocks_heads_skulls_banners...");
+      await ctrlB.send(`CAPTURE\tblocks_heads_skulls_banners\t${path.join(gpuDir, "blocks_heads_skulls_banners")}\t${path.join(stateDir, "blocks_heads_skulls_banners.jsonl")}`);
+      markScene("blocks_heads_skulls_banners");
+
+      // 9d13. Emissive Light Sources Gallery (Froglights, Glowstone, Shroomlight, Candles, Soul Campfire)
+      proxy.currentScene = "blocks_lighting_sources";
+      srvCmd("time set 18000");
+      await ctrlB.send("WAIT_TIME\t18000");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("setblock 5 79 12 minecraft:ochre_froglight");
+      srvCmd("setblock 6 79 12 minecraft:verdant_froglight");
+      srvCmd("setblock 7 79 12 minecraft:pearlescent_froglight");
+      srvCmd("setblock 8 79 12 minecraft:shroomlight");
+      srvCmd("setblock 9 79 12 minecraft:glowstone");
+      srvCmd("setblock 10 79 12 minecraft:jack_o_lantern[facing=north]");
+      srvCmd("setblock 11 79 12 minecraft:sea_lantern");
+      srvCmd("setblock 7 79 11 minecraft:soul_campfire[lit=true]");
+      srvCmd("setblock 9 79 11 minecraft:red_candle[candles=4,lit=true]");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.5 0 2");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing blocks_lighting_sources...");
+      await ctrlB.send(`CAPTURE\tblocks_lighting_sources\t${path.join(gpuDir, "blocks_lighting_sources")}\t${path.join(stateDir, "blocks_lighting_sources.jsonl")}`);
+      markScene("blocks_lighting_sources");
+      srvCmd("time set 6000");
+      await ctrlB.send("WAIT_TIME\t6000");
+
+      // 9d14. Multi-Status-Effect HUD Icons (5 Simultaneous Beneficial Effect Boxes + Absorption Hearts)
+      proxy.currentScene = "hud_effects_multi_icons";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("effect give TruthRecorder minecraft:speed 60 1 false");
+      srvCmd("effect give TruthRecorder minecraft:strength 60 0 false");
+      srvCmd("effect give TruthRecorder minecraft:regeneration 60 0 false");
+      srvCmd("effect give TruthRecorder minecraft:fire_resistance 60 0 false");
+      srvCmd("effect give TruthRecorder minecraft:absorption 60 1 false");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -8");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing hud_effects_multi_icons...");
+      await ctrlB.send(`CAPTURE\thud_effects_multi_icons\t${path.join(gpuDir, "hud_effects_multi_icons")}\t${path.join(stateDir, "hud_effects_multi_icons.jsonl")}`);
+      markScene("hud_effects_multi_icons");
+      srvCmd("effect clear TruthRecorder");
 
       // 10. Nether Dimension (tp FIRST so chunks load, THEN carve open scenic Nether gallery, wait for toasts to fade!)
       proxy.currentScene = "nether_dimension";
@@ -4668,6 +4942,21 @@ async function main() {
       console.log("[capture]  -> capturing nether_blackstone_forge...");
       await ctrlB.send(`CAPTURE\tnether_blackstone_forge\t${path.join(gpuDir, "nether_blackstone_forge")}\t${path.join(stateDir, "nether_blackstone_forge.jsonl")}`);
       markScene("nether_blackstone_forge");
+      srvCmd("execute in minecraft:the_nether run kill @e[type=!minecraft:player]");
+
+      // 10g. Nether Ghast, Large Magma Cube, Blaze & Wither Skeleton
+      proxy.currentScene = "mobs_nether_ghast_magma";
+      srvCmd("execute in minecraft:the_nether run fill 25 69 -5 39 69 12 minecraft:nether_bricks");
+      srvCmd("execute in minecraft:the_nether run fill 25 70 -5 39 78 12 minecraft:air");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:ghast 32.5 73.5 2.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:magma_cube 29.5 70.0 4.5 {NoAI:1b,Invulnerable:1b,Silent:1b,Size:3}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:blaze 35.5 70.5 4.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:wither_skeleton 32.5 70.0 5.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 32.5 70.0 9.0 180 -6");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing mobs_nether_ghast_magma...");
+      await ctrlB.send(`CAPTURE\tmobs_nether_ghast_magma\t${path.join(gpuDir, "mobs_nether_ghast_magma")}\t${path.join(stateDir, "mobs_nether_ghast_magma.jsonl")}`);
+      markScene("mobs_nether_ghast_magma");
       srvCmd("execute in minecraft:the_nether run kill @e[type=!minecraft:player]");
 
       // 11. End Dimension (tp FIRST so chunks load, THEN build End platform, wait for toasts to fade!)
