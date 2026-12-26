@@ -698,10 +698,29 @@ priv fn effective_visual_state(job: SectionMeshJob, bx: i64, by: i64, bz: i64, r
     raw_state
 }
 
+/// Exact Vanilla 1.21.1 `BlockState.getFluidState().is(FluidTags.WATER)` for `LiquidBlockRenderer.isNeighborSameFluid`
+/// and `getHeight`: covers `water`, `bubble_column`, intrinsically waterlogged underwater plants (`seagrass`,
+/// `tall_seagrass`, `kelp`, `kelp_plant`), and `waterlogged=true` corals, sea pickles, conduit, and dripleaves.
+/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.isNeighborSameFluid & net/minecraft/world/level/block/Blocks
+priv fn is_water_filled_state(st: u16) -> bool {
+    if st >= 80u16 && st <= 95u16 { return true }
+    if st == 2_008u16 || st == 2_009u16 || st == 2_010u16 { return true }
+    if st >= 12_760u16 && st <= 12_786u16 { return true }
+    if st == 12_960u16 || st == 12_961u16 { return true }
+    if st >= 12_813u16 && st <= 12_940u16 { return (st & 1u16) == 1u16 }
+    if st == 12_942u16 { return true }
+    if st >= 24_844u16 && st <= 24_899u16 { return (st & 1u16) == 0u16 }
+    false
+}
+
 priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, nb_state: u16, nb_m: BakedBlockModel) -> bool {
     if nb_m.is_opaque_occluder { return true }
     if self_m.render_pass == PASS_TRANSLUCENT {
-        // Cull water_still <-> water_flow, ice <-> ice, water-under-ice, and same stained glass!
+        // Cull water_still <-> water_flow, water <-> waterlogged blocks (LiquidBlockRenderer.isNeighborSameFluid),
+        // ice <-> ice, water-under-ice, and same stained glass!
+        if self_m.shape_kind == SHAPE_FLUID && is_water_filled_state(nb_state) {
+            return true
+        }
         if self_m.shape_kind == SHAPE_FLUID && nb_m.shape_kind == SHAPE_FLUID && self_m.render_pass == nb_m.render_pass {
             return true
         }
@@ -1501,7 +1520,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let lowered = if is_fluid {
                         let above_st = section_job_get_state(job, bx, by + 1, bz)
                         let above_m = reg.model_for_state(above_st)
-                        let above_fills = (above_m.shape_kind == SHAPE_FLUID && above_m.render_pass == m.render_pass) || above_m.shape_kind == SHAPE_FULL_CUBE
+                        let above_fills = (above_m.shape_kind == SHAPE_FLUID && above_m.render_pass == m.render_pass)
+                            || (m.render_pass == PASS_TRANSLUCENT && is_water_filled_state(above_st))
                         !above_fills
                     } else {
                         false
@@ -1583,7 +1603,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let vf = vi.to_f32()
                     let wf = w.to_f32()
                     let hf = h.to_f32()
-                    let top_drop: f32 = if cell.lowered_top { 0.125f32 } else { 0.0f32 }
+                    // Exact Vanilla `LiquidBlockRenderer.tesselate` (`bc 258`: `0.8888889f` = `8/9`, drop `1/9 = 0.1111111f`).
+                    let top_drop: f32 = if cell.lowered_top { 0.1111111f32 } else { 0.0f32 }
 
                     let (p0, p1, p2, p3) = if face_dir == 0u32 {
                         let y_top = sf + 1.0f32 - top_drop
