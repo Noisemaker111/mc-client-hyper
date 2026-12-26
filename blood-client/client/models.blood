@@ -1249,11 +1249,11 @@ priv fn resolve_model_chain(
 }
 
 pub fn rotate_dir_x90(dir: u32) -> u32 {
-    // Clockwise +90 deg around +X: +Y(0)->+Z(4)->-Y(1)->-Z(5)->+Y(0)
-    if dir == 0u32 { return 4u32 }
-    if dir == 4u32 { return 1u32 }
-    if dir == 1u32 { return 5u32 }
-    if dir == 5u32 { return 0u32 }
+    // Exact Vanilla `BlockModelRotation.<init>` (`rotateYXZ(-y, -x, 0)`): -90 deg around +X: +Y(0)->-Z(5)->-Y(1)->+Z(4)->+Y(0)
+    if dir == 0u32 { return 5u32 }
+    if dir == 5u32 { return 1u32 }
+    if dir == 1u32 { return 4u32 }
+    if dir == 4u32 { return 0u32 }
     dir
 }
 
@@ -2392,7 +2392,8 @@ pub fn build_vanilla_registry_with_packer(
         }
 
         // `LecternBlock` (16 states: `facing[4] x has_book[2] x powered[2]`, default `north, false, false` = `base+3`).
-        // @derived net/minecraft/world/level/block/LecternBlock
+        // `LecternRenderer` draws `BookModel` (`entity/enchanting_table_book.png`) sloped `22.5°` on the desk when `has_book=true`.
+        // @derived net/minecraft/world/level/block/LecternBlock & net/minecraft/client/renderer/blockentity/LecternRenderer
         if bname == "lectern" && sid >= 3u16 {
             let bs_path = "assets/minecraft/blockstates/lectern.json"
             raw_buf.clear()
@@ -2400,6 +2401,10 @@ pub fn build_vanilla_registry_with_packer(
                 let vmap = parse_blockstate_all_variants(raw_buf.view_of())
                 let base = sid - 3u16
                 let faces4: [str; 4] = ["north", "south", "west", "east"]
+                let book_cover = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", 0u32, 0u32, 6u32, 10u32)
+                let book_pages = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", 12u32, 10u32, 5u32, 8u32)
+                let f_cov = BakedFace { present: true, tile_id: book_cover, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+                let f_pag = BakedFace { present: true, tile_id: book_pages, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
                 let any_ok = false
                 let def_mid: u16 = 0u16
                 for fi in 0u64..4u64 {
@@ -2408,12 +2413,48 @@ pub fn build_vanilla_registry_with_packer(
                     let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
                     if ok {
                         any_ok = true
-                        let mid = models.len().to_u16()
+                        let empty_mid = models.len().to_u16()
                         models.push(bm)
+                        // Also bake `has_book=true` variant with `BookModel` open pages + leather cover on top of the lectern desk.
+                        let book_mid = empty_mid
+                        if book_pages != 0u32 {
+                            let es = elements.len().to_u32()
+                            let orig_start = bm.elem_start.to_u64()
+                            let orig_end = orig_start + bm.elem_count.to_u64()
+                            for ei in orig_start..orig_end {
+                                elements.push(elements[ei].clone())
+                            }
+                            let inv: f32 = 1.0f32 / (16u32).to_f32()
+                            // Open book cover (`12x1x10` px) + open cream pages (`10x1.5x8` px) tilted `22.5°` around X matching `lectern.json` desk.
+                            elements.push(BakedElement {
+                                x0: 2.0f32 * inv, y0: 15.0f32 * inv, z0: 3.0f32 * inv,
+                                x1: 14.0f32 * inv, y1: 15.6f32 * inv, z1: 13.0f32 * inv,
+                                shade: true, has_rot: true, rot_ox: 0.5f32, rot_oy: 15.0f32 * inv, rot_oz: 0.5f32,
+                                rot_axis: 0u8, rot_angle: 22.5f32, bs_rot_x: pk.rot_x, bs_rot_y: pk.rot_y,
+                                f_up: f_cov, f_down: f_cov, f_east: f_cov, f_west: f_cov, f_south: f_cov, f_north: f_cov,
+                            })
+                            elements.push(BakedElement {
+                                x0: 3.0f32 * inv, y0: 15.6f32 * inv, z0: 4.0f32 * inv,
+                                x1: 13.0f32 * inv, y1: 16.8f32 * inv, z1: 12.0f32 * inv,
+                                shade: true, has_rot: true, rot_ox: 0.5f32, rot_oy: 15.0f32 * inv, rot_oz: 0.5f32,
+                                rot_axis: 0u8, rot_angle: 22.5f32, bs_rot_x: pk.rot_x, bs_rot_y: pk.rot_y,
+                                f_up: f_pag, f_down: f_pag, f_east: f_pag, f_west: f_pag, f_south: f_pag, f_north: f_pag,
+                            })
+                            book_mid = models.len().to_u16()
+                            models.push(BakedBlockModel {
+                                render_pass: bm.render_pass, shape_kind: SHAPE_ELEMENTS,
+                                is_solid_collider: bm.is_solid_collider, is_opaque_occluder: false,
+                                light_emission: bm.light_emission, light_opacity: bm.light_opacity, tint_mode: TINT_NONE,
+                                multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+                                tile_up: bm.tile_up, tile_down: bm.tile_down, tile_east: bm.tile_east,
+                                tile_west: bm.tile_west, tile_south: bm.tile_south, tile_north: bm.tile_north,
+                                overlay_side_tile: 0u32, elem_start: es, elem_count: bm.elem_count + 2u32,
+                            })
+                        }
                         for off in 0u64..4u64 {
                             let s = (base + (fi * 4u64 + off).to_u16()).to_u64()
-                            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
-                            if s == sid.to_u64() { def_mid = mid }
+                            if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = if off < 2u64 { book_mid } else { empty_mid } }
+                            if s == sid.to_u64() { def_mid = empty_mid }
                         }
                         variant_states_baked += 4u64
                     }
