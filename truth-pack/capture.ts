@@ -2190,6 +2190,7 @@ async function main() {
   const longJob = path.join(os.homedir(), "Projects/tokens-and-context/tools/long-job.mjs"); if (fs.existsSync(longJob)) await (await import(longJob)).longJob();
   const args = process.argv.slice(2);
   const gameplayOnly = args.includes("--gameplay-only");
+  const phaseAOnly = args.includes("--phase-a-only");
   const rawDirArg = args.includes("--raw-dir") ? args[args.indexOf("--raw-dir") + 1] : DEFAULT_RAW_DIR;
   const seedArg = args.includes("--seed") ? args[args.indexOf("--seed") + 1] : "42";
   const rawDir = path.resolve(rawDirArg);
@@ -2209,13 +2210,21 @@ async function main() {
   if (actualClientSha1 !== EXPECTED_CLIENT_SHA1) throw new Error(`client.jar SHA-1 mismatch: ${actualClientSha1}`);
   if (actualServerSha1 !== EXPECTED_SERVER_SHA1) throw new Error(`server.jar SHA-1 mismatch: ${actualServerSha1}`);
 
-  if (!gameplayOnly) {
+  if (!gameplayOnly && !phaseAOnly) {
     fs.rmSync(rawDir, { recursive: true, force: true });
   }
   fs.mkdirSync(gpuDir, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true });
   fs.mkdirSync(wireDir, { recursive: true });
   fs.mkdirSync(gpDir, { recursive: true });
+  if (phaseAOnly) {
+    for (const sc of ["title_menu", "options_menu"]) {
+      for (const f of fs.readdirSync(gpuDir)) {
+        if (f.startsWith(sc)) fs.rmSync(path.join(gpuDir, f), { force: true });
+      }
+      fs.rmSync(path.join(stateDir, `${sc}.jsonl`), { force: true });
+    }
+  }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-stock-cap-"));
   const libs = collectClientLibs(libsDir);
@@ -2249,7 +2258,7 @@ async function main() {
         new Promise((_, rej) => setTimeout(() => rej(new Error("Phase A agent connect timeout\n" + logA.slice(-1500))), 45_000)),
       ]);
       await ctrlA.send("WAIT_TITLE");
-      await ctrlA.send("WAIT_TICKS\t10");
+      await ctrlA.send("WAIT_TICKS\t50"); // let TitleScreen 1.0s fadeInStart finish completely (alpha=1.0)
       console.log("[capture]  -> capturing title_menu...");
       await ctrlA.send(`CAPTURE\ttitle_menu\t${path.join(gpuDir, "title_menu")}\t${path.join(stateDir, "title_menu.jsonl")}`);
       capturedScenes.push("title_menu");
@@ -2277,6 +2286,16 @@ async function main() {
       }
     }
     } // end if (!gameplayOnly)
+
+    if (phaseAOnly) {
+      for (const sc of capturedScenes) {
+        const rdc = findCapturedRdc(gpuDir, sc);
+        const { xmlPath } = convertRdcToZipXml(rdc);
+        console.log(`  [${sc}] rdc=${fs.statSync(rdc).size} B, xml=${fs.statSync(xmlPath).size} B`);
+      }
+      console.log(`[capture] DONE --phase-a-only: refreshed ${capturedScenes.join(", ")} in ${rawDir}`);
+      return;
+    }
 
     // =========================================================================
     // PHASE B: Real Stock 1.21.1 Server + Passive Wire Tap + Hidden Stock Client
