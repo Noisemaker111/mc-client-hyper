@@ -50,7 +50,7 @@ function signManifest(): number {
   if (!fs.existsSync(KEY)) {
     throw new Error(
       `Recorder signing key is locked in C:\\ProgramData\\TruthRecorder\\mc-client (not at ${KEY}). ` +
-        `Run from Administrator PowerShell: pwsh -File C:\\Users\\Jk101\\Projects\\tokens-and-context\\tools\\sign-truth-pack.ps1 -Pack mc-client -Repo ${ROOT}`,
+        `Request a signature with: node ~/Projects/tokens-and-context/tools/request-signature.mjs mc-client <pushed-branch>`,
     );
   }
   const pubText = fs.readFileSync(`${KEY}.pub`, "utf8").replace(/\r\n/g, "\n");
