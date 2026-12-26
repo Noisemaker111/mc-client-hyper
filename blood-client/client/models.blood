@@ -1037,14 +1037,13 @@ pub fn vanilla_block_light_emission(block_name: str) -> u8 {
         || block_name == "soul_campfire"
         || block_name == "soul_fire"
         || block_name == "crying_obsidian"
-        || block_name == "weathered_copper_bulb"
-        || block_name == "waxed_weathered_copper_bulb"
-        || block_name == "oxidized_copper_bulb"
-        || block_name == "waxed_oxidized_copper_bulb"
     {
         return 10u8
     }
-    if block_name == "trial_spawner" {
+    if block_name == "trial_spawner"
+        || block_name == "weathered_copper_bulb"
+        || block_name == "waxed_weathered_copper_bulb"
+    {
         return 8u8
     }
     if block_name == "redstone_torch"
@@ -1061,11 +1060,17 @@ pub fn vanilla_block_light_emission(block_name: str) -> u8 {
     if block_name == "amethyst_cluster" {
         return 5u8
     }
-    if block_name == "large_amethyst_bud" {
+    if block_name == "large_amethyst_bud"
+        || block_name == "oxidized_copper_bulb"
+        || block_name == "waxed_oxidized_copper_bulb"
+    {
         return 4u8
     }
     if block_name == "magma_block" {
         return 3u8
+    }
+    if block_name == "medium_amethyst_bud" {
+        return 2u8
     }
     if block_name == "end_portal_frame"
         || block_name == "sculk_sensor"
@@ -1073,6 +1078,7 @@ pub fn vanilla_block_light_emission(block_name: str) -> u8 {
         || block_name == "brewing_stand"
         || block_name == "dragon_egg"
         || block_name == "brown_mushroom"
+        || block_name == "small_amethyst_bud"
     {
         return 1u8
     }
@@ -2140,9 +2146,39 @@ pub fn build_vanilla_registry_with_packer(
             }
         }
 
-        // 1F3b. Redstone Lamp (`lit=true/false`, `light_emission=15/0`), Lantern & Soul Lantern (`hanging=true/false`),
+        // 1F3b. Redstone Lamp (`lit=true/false`, `light_emission=15/0`), Redstone Ore (`lit=true/false`, `light_emission=9/0`),
+        //       Lantern & Soul Lantern (`hanging=true/false`),
         //       Pistons/Sticky Pistons (`extended x facing[6]`), Piston Head (`facing[6] x short x type`), Repeater (`delay x facing[4] x locked x powered`).
-        // @derived net/minecraft/world/level/block/RedstoneLampBlock & LanternBlock & PistonBaseBlock & PistonHeadBlock & RepeaterBlock
+        // @derived net/minecraft/world/level/block/RedstoneLampBlock & RedStoneOreBlock & LanternBlock & PistonBaseBlock & PistonHeadBlock & RepeaterBlock
+        if (bname == "redstone_ore" || bname == "deepslate_redstone_ore") && sid >= 1u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 1u16
+                let pk_opt = vmap.lookup("")
+                if pk_opt is .Some(pk) {
+                    let (bm_lit, ok_lit) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok_lit {
+                        bm_lit.light_emission = 9u8
+                        let mid_lit = models.len().to_u16()
+                        models.push(bm_lit)
+                        let s_lit = base.to_u64()
+                        if s_lit < VANILLA_BLOCK_STATE_COUNT { state_to_model[s_lit] = mid_lit }
+                        let bm_off = bm_lit
+                        bm_off.light_emission = 0u8
+                        let mid_off = models.len().to_u16()
+                        models.push(bm_off)
+                        let s_off = sid.to_u64()
+                        if s_off < VANILLA_BLOCK_STATE_COUNT { state_to_model[s_off] = mid_off }
+                        variant_states_baked += 2u64
+                        blockstates_parsed += 1u64
+                        block_name_to_mid.insert(bname.clone(), mid_off)
+                        continue
+                    }
+                }
+            }
+        }
         if bname == "redstone_lamp" && sid >= 1u16 {
             let bs_path = "assets/minecraft/blockstates/${bname}.json"
             raw_buf.clear()
