@@ -2525,6 +2525,9 @@ async function main() {
         ["dispenser_screen", "minecraft:dispenser"],
         ["shulker_box_screen", "minecraft:purple_shulker_box"],
         ["crafter_screen", "minecraft:crafter"],
+        ["blast_furnace_screen", "minecraft:blast_furnace"],
+        ["smoker_screen", "minecraft:smoker"],
+        ["barrel_screen", "minecraft:barrel"],
       ] as const) {
         srvCmd("fill 7 79 9 10 81 11 minecraft:air");
         srvCmd(`setblock 8 79 10 ${blkId}`);
@@ -2700,6 +2703,15 @@ async function main() {
       console.log("[capture]  -> capturing underwater_elder_guardian...");
       await ctrlB.send(`CAPTURE\tunderwater_elder_guardian\t${path.join(gpuDir, "underwater_elder_guardian")}\t${path.join(stateDir, "underwater_elder_guardian.jsonl")}`);
       markScene("underwater_elder_guardian");
+
+      // 4h3d. Underwater with Night Vision Status Effect (brightened underwater fog & lightmap!)
+      proxy.currentScene = "underwater_night_vision";
+      srvCmd("effect give TruthRecorder minecraft:night_vision 60 0 true");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing underwater_night_vision...");
+      await ctrlB.send(`CAPTURE\tunderwater_night_vision\t${path.join(gpuDir, "underwater_night_vision")}\t${path.join(stateDir, "underwater_night_vision.jsonl")}`);
+      markScene("underwater_night_vision");
+      srvCmd("effect clear TruthRecorder");
       srvCmd("kill @e[type=!minecraft:player]");
       srvCmd("fill 2 72 -4 14 80 10 minecraft:air");
 
@@ -2831,6 +2843,47 @@ async function main() {
       console.log("[capture]  -> capturing redstone_contraption...");
       await ctrlB.send(`CAPTURE\tredstone_contraption\t${path.join(gpuDir, "redstone_contraption")}\t${path.join(stateDir, "redstone_contraption.jsonl")}`);
       markScene("redstone_contraption");
+
+      // 4h10b. Copper Oxidation Stages, Powered Rails, Minecarts & Campfire/Candles/Cobwebs
+      proxy.currentScene = "copper_oxidation_and_rails";
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("setblock 5 79 5 minecraft:copper_block");
+      srvCmd("setblock 6 79 5 minecraft:exposed_copper");
+      srvCmd("setblock 7 79 5 minecraft:weathered_copper");
+      srvCmd("setblock 8 79 5 minecraft:oxidized_copper");
+      srvCmd("setblock 9 79 5 minecraft:copper_bulb[lit=true]");
+      srvCmd("setblock 10 79 5 minecraft:waxed_cut_copper_stairs[facing=south]");
+      srvCmd("setblock 11 79 5 minecraft:copper_door[facing=south,half=lower]");
+      srvCmd("setblock 11 80 5 minecraft:copper_door[facing=south,half=upper]");
+      srvCmd("setblock 6 79 6 minecraft:powered_rail[shape=east_west,powered=true]");
+      srvCmd("setblock 7 79 6 minecraft:detector_rail[shape=east_west]");
+      srvCmd("setblock 8 79 6 minecraft:activator_rail[shape=east_west]");
+      srvCmd("summon minecraft:chest_minecart 6.5 79.1 6.5");
+      srvCmd("summon minecraft:hopper_minecart 8.5 79.1 6.5");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 12");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing copper_oxidation_and_rails...");
+      await ctrlB.send(`CAPTURE\tcopper_oxidation_and_rails\t${path.join(gpuDir, "copper_oxidation_and_rails")}\t${path.join(stateDir, "copper_oxidation_and_rails.jsonl")}`);
+      markScene("copper_oxidation_and_rails");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      proxy.currentScene = "campfire_smoke_and_rain_particles";
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("setblock 6 78 5 minecraft:hay_block");
+      srvCmd("setblock 6 79 5 minecraft:campfire[lit=true,signal_fire=true]");
+      srvCmd("setblock 8 79 5 minecraft:soul_campfire[lit=true]");
+      srvCmd("setblock 10 79 5 minecraft:cobweb");
+      srvCmd("setblock 10 80 5 minecraft:chain");
+      srvCmd("setblock 10 81 5 minecraft:lantern[hanging=true]");
+      srvCmd("setblock 7 79 6 minecraft:white_candle[candles=4,lit=true]");
+      srvCmd("setblock 9 79 6 minecraft:cake[bites=2]");
+      srvCmd("setblock 5 79 6 minecraft:sweet_berry_bush[age=3]");
+      srvCmd("setblock 11 79 6 minecraft:lightning_rod[facing=up]");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 10");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing campfire_smoke_and_rain_particles...");
+      await ctrlB.send(`CAPTURE\tcampfire_smoke_and_rain_particles\t${path.join(gpuDir, "campfire_smoke_and_rain_particles")}\t${path.join(stateDir, "campfire_smoke_and_rain_particles.jsonl")}`);
+      markScene("campfire_smoke_and_rain_particles");
 
       // 4h11. Lit Swirling Nether Portal + Item Frames & Armor Stands
       proxy.currentScene = "nether_portal_decor";
@@ -3004,6 +3057,46 @@ async function main() {
       await ctrlB.send(`CAPTURE\twarden_deep_dark_closeup\t${path.join(gpuDir, "warden_deep_dark_closeup")}\t${path.join(stateDir, "warden_deep_dark_closeup.jsonl")}`);
       markScene("warden_deep_dark_closeup");
       srvCmd("kill @e[type=!minecraft:player]");
+
+      // 4i4. Enclosed Cave Lava + Soul Torch Mixed Blocklight (zero skylight) + 6 Additional Overworld Biomes
+      proxy.currentScene = "cave_lava_glow_lighting";
+      srvCmd("fill 4 78 4 12 84 14 minecraft:deepslate");
+      srvCmd("fill 5 79 5 11 83 13 minecraft:air");
+      srvCmd("fill 6 78 10 8 78 12 minecraft:lava");
+      srvCmd("setblock 9 78 11 minecraft:magma_block");
+      srvCmd("setblock 10 79 11 minecraft:soul_torch");
+      srvCmd("setblock 6 79 12 minecraft:redstone_ore[lit=true]");
+      srvCmd("setblock 10 79 12 minecraft:amethyst_cluster[facing=up]");
+      srvCmd("tp TruthRecorder 8.5 79.0 7.0 0 8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing cave_lava_glow_lighting...");
+      await ctrlB.send(`CAPTURE\tcave_lava_glow_lighting\t${path.join(gpuDir, "cave_lava_glow_lighting")}\t${path.join(stateDir, "cave_lava_glow_lighting.jsonl")}`);
+      markScene("cave_lava_glow_lighting");
+
+      for (const [scName, biomeId, floorBlk, logBlk, leafBlk, accentBlk] of [
+        ["biome_savanna", "savanna", "grass_block", "acacia_log", "acacia_leaves[persistent=true]", "terracotta"],
+        ["biome_meadow", "meadow", "grass_block", "oak_log", "oak_leaves[persistent=true]", "cornflower"],
+        ["biome_dark_forest", "dark_forest", "grass_block", "dark_oak_log", "dark_oak_leaves[persistent=true]", "red_mushroom_block"],
+        ["biome_ice_spikes", "ice_spikes", "snow_block", "packed_ice", "blue_ice", "packed_ice"],
+        ["biome_bamboo_jungle", "bamboo_jungle", "podzol", "bamboo_block", "jungle_leaves[persistent=true]", "bamboo"],
+        ["biome_stony_peaks", "stony_peaks", "stone", "calcite", "diorite", "emerald_ore"],
+      ] as const) {
+        srvCmd(`fillbiome -6 68 -6 22 92 22 minecraft:${biomeId}`);
+        await ctrlB.send(`WAIT_BIOME\tminecraft:${biomeId}`, 20_000);
+        srvCmd(`fill 4 78 4 12 78 14 minecraft:${floorBlk}`);
+        srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+        srvCmd(`fill 6 79 12 6 82 12 minecraft:${logBlk}`);
+        srvCmd(`fill 5 81 11 7 83 13 minecraft:${leafBlk}`);
+        srvCmd(`fill 10 79 12 10 82 12 minecraft:${logBlk}`);
+        srvCmd(`fill 9 81 11 11 83 13 minecraft:${leafBlk}`);
+        srvCmd(`setblock 8 79 11 minecraft:${accentBlk}`);
+        srvCmd("fill 7 78 11 9 78 12 minecraft:water");
+        srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -8");
+        await ctrlB.send("WAIT_TICKS\t12");
+        console.log(`[capture]  -> capturing ${scName}...`);
+        await ctrlB.send(`CAPTURE\t${scName}\t${path.join(gpuDir, scName)}\t${path.join(stateDir, `${scName}.jsonl`)}`);
+        markScene(scName);
+      }
 
       // Restore clean plains biome & platform for sunset/dawn/night scenes
       srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
@@ -3202,8 +3295,24 @@ async function main() {
       console.log("[capture]  -> capturing held_sword_and_shield...");
       await ctrlB.send(`CAPTURE\theld_sword_and_shield\t${path.join(gpuDir, "held_sword_and_shield")}\t${path.join(stateDir, "held_sword_and_shield.jsonl")}`);
       markScene("held_sword_and_shield");
+
+      // 6a0h. Survival HUD with Absorption + Poison Hearts, Status Effect Icons, Offhand Totem & Mainhand Golden Apple
+      proxy.currentScene = "hud_poison_wither_absorption";
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:enchanted_golden_apple 4");
+      srvCmd("item replace entity TruthRecorder weapon.offhand with minecraft:totem_of_undying 1");
+      srvCmd("effect give TruthRecorder minecraft:absorption 60 1 false");
+      srvCmd("effect give TruthRecorder minecraft:poison 60 0 false");
+      srvCmd("effect give TruthRecorder minecraft:speed 60 0 false");
+      srvCmd("effect give TruthRecorder minecraft:regeneration 60 0 false");
+      await ctrlB.send("SELECT_SLOT\t0");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing hud_poison_wither_absorption...");
+      await ctrlB.send(`CAPTURE\thud_poison_wither_absorption\t${path.join(gpuDir, "hud_poison_wither_absorption")}\t${path.join(stateDir, "hud_poison_wither_absorption.jsonl")}`);
+      markScene("hud_poison_wither_absorption");
+      srvCmd("effect clear TruthRecorder");
+      srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
       srvCmd("clear TruthRecorder");
-      await ctrlB.send("WAIT_TICKS\t4");
+      await ctrlB.send("WAIT_TICKS\t6");
 
       // 6a0b. Wither Boss Fight (real Wither entity + dark Wither sky + Wither Boss Bar!)
       proxy.currentScene = "boss_wither_fight";
@@ -3506,6 +3615,27 @@ async function main() {
       markScene("nether_crimson_forest");
       srvCmd("execute in minecraft:the_nether run kill @e[type=!minecraft:player]");
 
+      // 10d. Nether Bastion Remnant (gilded blackstone, gold blocks, crying obsidian, respawn anchor, chains, piglin brutes)
+      proxy.currentScene = "nether_bastion_gold_piglins";
+      srvCmd("execute in minecraft:the_nether run fill 25 69 -5 39 69 12 minecraft:polished_blackstone_bricks");
+      srvCmd("execute in minecraft:the_nether run fill 25 70 -5 39 76 12 minecraft:air");
+      srvCmd("execute in minecraft:the_nether run fill 29 70 2 35 73 2 minecraft:polished_blackstone_bricks");
+      srvCmd("execute in minecraft:the_nether run setblock 30 71 2 minecraft:gilded_blackstone");
+      srvCmd("execute in minecraft:the_nether run setblock 34 71 2 minecraft:gilded_blackstone");
+      srvCmd("execute in minecraft:the_nether run fill 31 70 3 33 71 3 minecraft:gold_block");
+      srvCmd("execute in minecraft:the_nether run setblock 30 70 4 minecraft:crying_obsidian");
+      srvCmd("execute in minecraft:the_nether run setblock 34 70 4 minecraft:respawn_anchor[charges=4]");
+      srvCmd("execute in minecraft:the_nether run setblock 32 73 4 minecraft:chain");
+      srvCmd("execute in minecraft:the_nether run setblock 32 72 4 minecraft:soul_lantern[hanging=true]");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:piglin_brute 31.0 70.0 5.0 {NoAI:1b,Invulnerable:1b,Silent:1b,IsImmuneToZombification:1b,HandItems:[{id:\"minecraft:golden_axe\",count:1},{}]}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:piglin 34.0 70.0 5.0 {NoAI:1b,Invulnerable:1b,Silent:1b,IsImmuneToZombification:1b,HandItems:[{id:\"minecraft:golden_sword\",count:1},{}]}");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 32.5 70.0 8.5 180 -4");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing nether_bastion_gold_piglins...");
+      await ctrlB.send(`CAPTURE\tnether_bastion_gold_piglins\t${path.join(gpuDir, "nether_bastion_gold_piglins")}\t${path.join(stateDir, "nether_bastion_gold_piglins.jsonl")}`);
+      markScene("nether_bastion_gold_piglins");
+      srvCmd("execute in minecraft:the_nether run kill @e[type=!minecraft:player]");
+
       // 11. End Dimension (tp FIRST so chunks load, THEN build End platform, wait for toasts to fade!)
       proxy.currentScene = "end_dimension";
       srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
@@ -3570,6 +3700,23 @@ async function main() {
       console.log("[capture]  -> capturing end_gateway_and_portal...");
       await ctrlB.send(`CAPTURE\tend_gateway_and_portal\t${path.join(gpuDir, "end_gateway_and_portal")}\t${path.join(stateDir, "end_gateway_and_portal.jsonl")}`);
       markScene("end_gateway_and_portal");
+
+      // 11e. End Obsidian Pillars, Iron Bar Cages, End Crystals & Endermen
+      proxy.currentScene = "end_obsidian_pillars_crystals";
+      srvCmd("execute in minecraft:the_end run fill -4 75 12 4 82 22 minecraft:air");
+      srvCmd("execute in minecraft:the_end run fill -3 75 13 -1 80 15 minecraft:obsidian");
+      srvCmd("execute in minecraft:the_end run setblock -2 81 14 minecraft:bedrock");
+      srvCmd("execute in minecraft:the_end run fill 1 75 13 3 79 15 minecraft:obsidian");
+      srvCmd("execute in minecraft:the_end run setblock 2 80 14 minecraft:bedrock");
+      srvCmd("execute in minecraft:the_end run summon minecraft:end_crystal -2.5 82.0 14.5 {ShowBottom:1b,BeamTarget:{X:2,Y:81,Z:14}}");
+      srvCmd("execute in minecraft:the_end run summon minecraft:end_crystal 2.5 81.0 14.5 {ShowBottom:1b}");
+      srvCmd("execute in minecraft:the_end run summon minecraft:enderman 0.5 75.0 15.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_end run tp TruthRecorder 0.5 75.0 20.5 180 -10");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing end_obsidian_pillars_crystals...");
+      await ctrlB.send(`CAPTURE\tend_obsidian_pillars_crystals\t${path.join(gpuDir, "end_obsidian_pillars_crystals")}\t${path.join(stateDir, "end_obsidian_pillars_crystals.jsonl")}`);
+      markScene("end_obsidian_pillars_crystals");
+      srvCmd("execute in minecraft:the_end run kill @e[type=!minecraft:player]");
 
       // 12. Real Death Screen (red translucent DeathScreen overlay + Respawn/Title buttons via real server kill!)
       proxy.currentScene = "hud_death_screen";

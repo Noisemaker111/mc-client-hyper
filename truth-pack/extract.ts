@@ -36,11 +36,13 @@ export const LIVE_3D_SCENES = [
   // Caves, Underwater, Lava, Snow, Effects & Overlays
   "underground_cave",
   "effect_night_vision_cave",
+  "cave_lava_glow_lighting",
   "biome_deep_dark",
   "warden_deep_dark_closeup",
   "underwater_submerged",
   "underwater_coral_reef",
   "underwater_elder_guardian",
+  "underwater_night_vision",
   "submerged_lava",
   "powder_snow_freeze",
   "effect_blindness",
@@ -53,6 +55,8 @@ export const LIVE_3D_SCENES = [
   "trial_chamber_1_21",
   "beacon_beam_3d",
   "redstone_contraption",
+  "copper_oxidation_and_rails",
+  "campfire_smoke_and_rain_particles",
   "nether_portal_decor",
   "building_breaking",
   // Weather & Atmospheric Passes
@@ -76,6 +80,12 @@ export const LIVE_3D_SCENES = [
   "biome_mushroom_fields",
   "biome_lush_caves",
   "biome_dripstone_caves",
+  "biome_savanna",
+  "biome_meadow",
+  "biome_dark_forest",
+  "biome_ice_spikes",
+  "biome_bamboo_jungle",
+  "biome_stony_peaks",
   // Entities, Mobs, Bosses, Held Items & Poses
   "combat_mobs",
   "poses_items_use",
@@ -86,6 +96,7 @@ export const LIVE_3D_SCENES = [
   "slime_phantom_closeup",
   "enchanted_armor_banners",
   "held_sword_and_shield",
+  "hud_poison_wither_absorption",
   // Container, Workstation & Death UI Screens
   "inventory_open",
   "chest_open",
@@ -105,6 +116,9 @@ export const LIVE_3D_SCENES = [
   "dispenser_screen",
   "shulker_box_screen",
   "crafter_screen",
+  "blast_furnace_screen",
+  "smoker_screen",
+  "barrel_screen",
   "villager_trading",
   "hud_death_screen",
   // Nether Biomes, Fortress & End Dimensions
@@ -114,10 +128,12 @@ export const LIVE_3D_SCENES = [
   "nether_warped_forest",
   "nether_basalt_deltas",
   "nether_crimson_forest",
+  "nether_bastion_gold_piglins",
   "end_dimension",
   "end_dragon_closeup",
   "shulker_end_city",
   "end_gateway_and_portal",
+  "end_obsidian_pillars_crystals",
 ] as const;
 
 export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
@@ -138,6 +154,9 @@ export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
   "dispenser_screen",
   "shulker_box_screen",
   "crafter_screen",
+  "blast_furnace_screen",
+  "smoker_screen",
+  "barrel_screen",
   "villager_trading",
 ]);
 
@@ -620,7 +639,8 @@ function buildSceneWireSlice(
   const pcx = Math.floor(playerX / 16);
   const pcz = Math.floor(playerZ / 16);
 
-  // Deduplicate latest ChunkData per (cx, cz) in active dimension within Chebyshev radius <= 4
+  // Deduplicate latest ChunkData per (cx, cz) in active dimension within Chebyshev radius <= 5
+  // (full Stock RD=4 11x11 server-sent chunk ring, avoiding -Z/horizon clipping)
   const latestChunk = new Map<string, RawWireFrame>();
   const latestChunkIdx = new Map<string, number>();
   for (let i = dimStart; i < slice.length; i++) {
@@ -628,7 +648,7 @@ function buildSceneWireSlice(
     if (f.packetId === 0x27 && f.payload.length >= 8) {
       const cx = f.payload.readInt32BE(0);
       const cz = f.payload.readInt32BE(4);
-      if (Math.abs(cx - pcx) <= 4 && Math.abs(cz - pcz) <= 4) {
+      if (Math.abs(cx - pcx) <= 5 && Math.abs(cz - pcz) <= 5) {
         const key = `${cx},${cz}`;
         latestChunk.set(key, f);
         latestChunkIdx.set(key, i);

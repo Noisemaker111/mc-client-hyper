@@ -1252,6 +1252,9 @@ const CONTAINER_UI_SCENES = new Set<string>([
   "dispenser_screen",
   "shulker_box_screen",
   "crafter_screen",
+  "blast_furnace_screen",
+  "smoker_screen",
+  "barrel_screen",
   "villager_trading",
 ]);
 
@@ -1448,7 +1451,7 @@ async function scoreAgainstTruth(
       gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.ground_band_rgb, sfb.ground_band_rgb, LENIENCIES.fb_region_rgb.tol)),
       `blood=${JSON.stringify(bfb?.ground_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.ground_band_rgb)}${whyColor}`);
 
-    if (scName === "overworld_day" || scName === "held_sword_and_shield") {
+    if (scName === "overworld_day" || scName === "held_sword_and_shield" || scName === "hud_poison_wither_absorption") {
       add("framebuffer_color", `${scName}.hud_hotbar_pixels`,
         gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.hud_hotbar_rgb, sfb.hud_hotbar_rgb, LENIENCIES.fb_hud_rgb.tol) && bfb.hud_hotbar_edge_mae >= sfb.hud_hotbar_edge_mae * LENIENCIES.fb_detail_ratio.tol),
         `blood=${JSON.stringify(bfb?.hud_hotbar_rgb ?? null)} edge=${bfb?.hud_hotbar_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.hud_hotbar_rgb)} edge=${sfb.hud_hotbar_edge_mae}${whyColor}`);
@@ -1535,7 +1538,7 @@ async function scoreAgainstTruth(
       add("gpu_pipeline_uniforms", "particles_fluids.drawn_translucent_and_particle",
         gpuReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_particle")),
         `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
-    } else if (scName === "underwater_submerged" || scName === "underwater_coral_reef" || scName === "underwater_elder_guardian") {
+    } else if (scName === "underwater_submerged" || scName === "underwater_coral_reef" || scName === "underwater_elder_guardian" || scName === "underwater_night_vision") {
       add("gpu_pipeline_uniforms", `${scName}.drawn_translucent_water`,
         gpuReady && Boolean(sf?.pipes.includes("fs_translucent") && sf?.pipes.includes("fs_opaque")),
         `pipes=${JSON.stringify(sf?.pipes ?? [])}${why}`);
@@ -1712,6 +1715,7 @@ async function main() {
   };
 
   const jsonMode = args.includes("--json");
+  const verifyStubs = args.includes("--verify-stubs");
   const baseRef = flag("--base");
   const explicitExe = flag("--probe-exe");
   const filterScenes = multiFlag("--scene");
@@ -1754,6 +1758,34 @@ async function main() {
 
   const filter: ScoreFilter | undefined = isFiltered ? { scenes: filterScenes, families: filterFamilies } : undefined;
   const jarPath = findClientJar();
+
+  if (verifyStubs) {
+    const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-stub-"));
+    const stubSrc = path.join(stubDir, "stub.c");
+    const stubExe = path.join(stubDir, process.platform === "win32" ? "stub.exe" : "stub");
+    fs.writeFileSync(stubSrc, "int main(void) { return 0; }\n", "utf8");
+    const cc = process.platform === "win32" ? "clang" : "cc";
+    const cr = spawnSync(cc, [stubSrc, "-o", stubExe], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    try {
+      if (cr.status !== 0 || !fs.existsSync(stubExe)) {
+        throw new Error(`Failed to build stub exe (${cc}): ${cr.stderr || cr.stdout}`);
+      }
+      const stubRes = await scoreAgainstTruth(stubExe, truth, REC_DIR, jarPath, filter);
+      const stubElapsed = Date.now() - t0;
+      console.log(
+        `[verify-stubs] No-op stub scored ${stubRes.matched}/${stubRes.total} (${(stubElapsed / 1000).toFixed(2)}s)`,
+      );
+      if (stubRes.matched !== 0) {
+        for (const f of stubRes.features.filter((x) => x.pass).slice(0, 15)) {
+          console.log(`  [STUB_PASS] ${f.id} — ${f.detail}`);
+        }
+        process.exit(1);
+      }
+      return;
+    } finally {
+      try { fs.rmSync(stubDir, { recursive: true, force: true }); } catch {}
+    }
+  }
 
   let curRes: Awaited<ReturnType<typeof scoreAgainstTruth>>;
   let heldoutRes: { matched: number; total: number } | null = null;
