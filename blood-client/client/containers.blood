@@ -50,6 +50,65 @@ pub fn ContainerSlotItem.is_empty(s: ContainerSlotItem) -> bool {
     s.item_id <= 0 || s.count <= 0
 }
 
+/// One live trade offer parsed from Protocol 767 `MerchantOffers (0x2D)`.
+/// @derived net/minecraft/world/item/trading/MerchantOffer
+@derive(Copy, Eq)
+pub struct MerchantOfferEntry {
+    pub cost_a_id: i32
+    pub cost_a_count: i32
+    pub result_id: i32
+    pub result_count: i32
+}
+
+/// Decodes Protocol 767 `MerchantOffers (0x2D)` trade rows `(offers, villager_level, villager_xp)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundMerchantOffersPacket
+pub fn decode_merchant_offers_1211(raw: [u8]) -> (Vec<MerchantOfferEntry>, i32, i32) {
+    let out: Vec<MerchantOfferEntry> = []
+    let .Ok((_wid, p1)) = try mc_read_varint(raw, 0u64) else { return (out, 1, 0) }
+    let .Ok((cnt, cur)) = try mc_read_varint(raw, p1) else { return (out, 1, 0) }
+    if cnt <= 0 || cnt > 20 { return (out, 1, 0) }
+    for _ in 0..cnt {
+        // ItemCost A: item_id (varint), count (varint), component_count (varint)
+        let .Ok((aid, a1)) = try mc_read_varint(raw, cur) else { return (out, 1, 0) }
+        let .Ok((acnt, a2)) = try mc_read_varint(raw, a1) else { return (out, 1, 0) }
+        let .Ok((acomp, a3)) = try mc_read_varint(raw, a2) else { return (out, 1, 0) }
+        if acomp != 0 { return (out, 1, 0) }
+        // result: ItemStack (count varint, item_id varint, add_c varint, rem_c varint)
+        let .Ok((rcnt, r1)) = try mc_read_varint(raw, a3) else { return (out, 1, 0) }
+        let rid = 0
+        let rcur = r1
+        if rcnt > 0 {
+            let .Ok((r_id, r2)) = try mc_read_varint(raw, r1) else { return (out, 1, 0) }
+            let .Ok((r_add, r3)) = try mc_read_varint(raw, r2) else { return (out, 1, 0) }
+            let .Ok((r_rem, r4)) = try mc_read_varint(raw, r3) else { return (out, 1, 0) }
+            if r_add != 0 || r_rem != 0 { return (out, 1, 0) }
+            rid = r_id; rcur = r4
+        }
+        // opt ItemCost B
+        if rcur >= raw.len() { return (out, 1, 0) }
+        let has_b = raw[rcur] != 0u8
+        rcur += 1u64
+        if has_b {
+            let .Ok((_bid, b1)) = try mc_read_varint(raw, rcur) else { return (out, 1, 0) }
+            let .Ok((_bcnt, b2)) = try mc_read_varint(raw, b1) else { return (out, 1, 0) }
+            let .Ok((bcomp, b3)) = try mc_read_varint(raw, b2) else { return (out, 1, 0) }
+            if bcomp != 0 { return (out, 1, 0) }
+            rcur = b3
+        }
+        // out_of_stock(1) + uses(4) + max_uses(4) + xp(4) + special_price(4) + price_mult(4) + demand(4) = 25 bytes
+        if rcur + 25u64 > raw.len() { return (out, 1, 0) }
+        cur = rcur + 25u64
+        out.push(MerchantOfferEntry { cost_a_id: aid, cost_a_count: acnt, result_id: rid, result_count: rcnt })
+    }
+    let lvl = 1
+    let xp = 0
+    if (try mc_read_varint(raw, cur)) is .Ok((vl, v1)) {
+        lvl = vl
+        if (try mc_read_varint(raw, v1)) is .Ok((vx, _v2)) { xp = vx }
+    }
+    (out, lvl, xp)
+}
+
 /// Live client container & inventory state synced with server `ContainerSetContent`,
 /// `ContainerSetSlot`, and `ContainerSetData` (`0x14`) packets.
 pub struct ContainerScreenState {
@@ -84,8 +143,12 @@ pub struct ContainerScreenState {
     pub dynamic_panel_h: u32 = 166u32
     pub dynamic_wtype: i32 = -1
     pub merchant_offer_count: u8 = 0u8
+    pub merchant_level: i32 = 1
+    pub merchant_xp: i32 = 0
+    pub merchant_offers: Vec<MerchantOfferEntry> = []
     pub brewing_time: i16 = 0i16
     pub brewing_fuel: i16 = 0i16
+    pub lectern_book_page: str = ""
 }
 
 pub fn ContainerScreenState.new() -> ContainerScreenState {
@@ -125,6 +188,8 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
     for i in 0u64..st.player_slots.len() { ps.push(st.player_slots[i]) }
     let os: Vec<ContainerSlotItem> = Vec.with_capacity(st.open_slots.len())
     for i in 0u64..st.open_slots.len() { os.push(st.open_slots[i]) }
+    let mo: Vec<MerchantOfferEntry> = Vec.with_capacity(st.merchant_offers.len())
+    for i in 0u64..st.merchant_offers.len() { mo.push(st.merchant_offers[i]) }
     ContainerScreenState {
         kind: st.kind,
         window_id: st.window_id,
@@ -157,9 +222,65 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
         dynamic_panel_h: st.dynamic_panel_h,
         dynamic_wtype: st.dynamic_wtype,
         merchant_offer_count: st.merchant_offer_count,
+        merchant_level: st.merchant_level,
+        merchant_xp: st.merchant_xp,
+        merchant_offers: mo,
         brewing_time: st.brewing_time,
         brewing_fuel: st.brewing_fuel,
+        lectern_book_page: st.lectern_book_page.clone(),
     }
+}
+
+/// Extracts page 0 plain text from a Protocol 767 `ContainerSetContent (0x13)` packet
+/// containing a `WRITTEN_BOOK_CONTENT` (`component_id = 34`) component on slot 0.
+/// @derived net/minecraft/core/component/DataComponents.WRITTEN_BOOK_CONTENT & net/minecraft/world/item/component/WrittenBookContent
+pub fn extract_written_book_page0(raw: [u8]) -> str {
+    let .Ok((_wid, p1)) = try mc_read_u8(raw, 0u64) else { return "" }
+    let .Ok((_sid, p2)) = try mc_read_varint(raw, p1) else { return "" }
+    let .Ok((cnt, cur)) = try mc_read_varint(raw, p2) else { return "" }
+    if cnt <= 0 { return "" }
+    let .Ok((item_cnt, p3)) = try mc_read_varint(raw, cur) else { return "" }
+    if item_cnt <= 0 { return "" }
+    let .Ok((_item_id, p4)) = try mc_read_varint(raw, p3) else { return "" }
+    let .Ok((add_n, p5)) = try mc_read_varint(raw, p4) else { return "" }
+    let .Ok((_rem_n, p6)) = try mc_read_varint(raw, p5) else { return "" }
+    if add_n <= 0 || add_n > 32 { return "" }
+    let pos = p6
+    for _ in 0..add_n {
+        if pos >= raw.len() { return "" }
+        let .Ok((cid, cp)) = try mc_read_varint(raw, pos) else { return "" }
+        pos = cp
+        if cid == 34 {
+            // Filterable<String> title: raw string + optional filtered string
+            let .Ok((_t, p7)) = try mc_read_string(raw, pos) else { return "" }
+            if p7 >= raw.len() { return "" }
+            let t_has_filt = raw[p7] != 0u8
+            let p8 = p7 + 1u64
+            if t_has_filt {
+                let .Ok((_tf, p9)) = try mc_read_string(raw, p8) else { return "" }
+                p8 = p9
+            }
+            // author: String, generation: VarInt, pages: List<Filterable<Component>>
+            let .Ok((_author, p10)) = try mc_read_string(raw, p8) else { return "" }
+            let .Ok((_gen, p11)) = try mc_read_varint(raw, p10) else { return "" }
+            let .Ok((npages, p12)) = try mc_read_varint(raw, p11) else { return "" }
+            if npages <= 0 || p12 >= raw.len() { return "" }
+            // Network NBT TAG_String (0x08) + u16 BE length + UTF-8 bytes
+            if raw[p12] == 0x08u8 && p12 + 3u64 <= raw.len() {
+                let slen = (raw[p12 + 1u64].to_u64() << 8u64) | raw[p12 + 2u64].to_u64()
+                let s0 = p12 + 3u64
+                if s0 + slen <= raw.len() {
+                    let b = std.bytes.Bytes.with_capacity(slen)
+                    for i in 0u64..slen { b.push_byte(raw[s0 + i]) }
+                    return std.text.from_utf8_lossy(b.view_of())
+                }
+            }
+            return ""
+        } else {
+            return ""
+        }
+    }
+    ""
 }
 
 pub fn ContainerScreenState.is_open(st: ContainerScreenState) -> bool {

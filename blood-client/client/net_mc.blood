@@ -1533,6 +1533,32 @@ priv fn skip_slot_data_component_1211(buf: [u8], pos: u64, comp_id: i32, depth: 
         if ecnt != 0 { return .None } // non-empty custom effect list
         return .Some(ecur)
     }
+    if comp_id == 34 { // written_book_content: Filterable<String> title, String author, VarInt gen, List<Filterable<Component>> pages, bool resolved
+        let .Ok((_t, p1)) = try mc_read_string(buf, pos) else { return .None }
+        if p1 >= buf.len() { return .None }
+        let cur = p1 + 1u64
+        if buf[p1] != 0u8 {
+            let .Ok((_tf, p2)) = try mc_read_string(buf, cur) else { return .None }
+            cur = p2
+        }
+        let .Ok((_author, p3)) = try mc_read_string(buf, cur) else { return .None }
+        let .Ok((_gen, p4)) = try mc_read_varint(buf, p3) else { return .None }
+        let .Ok((npages, p5)) = try mc_read_varint(buf, p4) else { return .None }
+        if npages < 0 || npages > 100 { return .None }
+        cur = p5
+        for _ in 0u64..npages.to_u64() {
+            let .Ok((_pt, np)) = try extract_network_nbt_text(buf, cur) else { return .None }
+            if np >= buf.len() { return .None }
+            let has_pf = buf[np] != 0u8
+            cur = np + 1u64
+            if has_pf {
+                let .Ok((_pf, np2)) = try extract_network_nbt_text(buf, cur) else { return .None }
+                cur = np2
+            }
+        }
+        if cur >= buf.len() { return .None }
+        return .Some(cur + 1u64) // bool resolved
+    }
     .None
 }
 
@@ -3060,11 +3086,11 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                 } else if frame.packet_id == S2C_BOSS_EVENT {
                     let _ = apply_boss_event_packet(raw, mut conn.boss_bar)
                 } else if frame.packet_id == S2C_MERCHANT_OFFERS {
-                    if (try mc_read_varint(raw, 0u64)) is .Ok((_wid, p1)) {
-                        if (try mc_read_varint(raw, p1)) is .Ok((offers, _p2)) {
-                            conn.container.merchant_offer_count = if offers < 0 { 0u8 } else if offers > 20 { 20u8 } else { offers.to_u8() }
-                        }
-                    }
+                    let (offers_vec, vlvl, vxp) = decode_merchant_offers_1211(raw)
+                    conn.container.merchant_offer_count = offers_vec.len().to_u8()
+                    conn.container.merchant_level = vlvl
+                    conn.container.merchant_xp = vxp
+                    conn.container.merchant_offers = offers_vec
                     let _ = apply_screen_sync_packet(frame.packet_id, raw, mut conn.combat, mut conn.chat_messages)
                 } else if frame.packet_id == S2C_OPEN_SCREEN {
                     if (try decode_open_screen_packet(raw)) is .Ok((wid, wtype, title)) {
@@ -3080,6 +3106,10 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     if (try decode_container_set_content_packet(raw)) is .Ok((wid, st_id, slots, carried)) {
                         conn.container.apply_set_content(wid, st_id, slots.view_of(), carried)
                         if wid == 0u8 { conn.container.has_server_inventory = true }
+                        if conn.container.title == "__lectern__" {
+                            let p0 = extract_written_book_page0(raw)
+                            if !p0.is_empty() { conn.container.lectern_book_page = p0 }
+                        }
                     }
                 } else if frame.packet_id == S2C_CONTAINER_SET_DATA {
                     if (try decode_container_set_data_packet(raw)) is .Ok((wid, prop, val)) { conn.container.apply_set_data(wid, prop, val) }
