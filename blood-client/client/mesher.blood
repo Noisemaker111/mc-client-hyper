@@ -185,6 +185,39 @@ pub fn face_directional_shade(face_dir: u32) -> f32 {
     1.00f32
 }
 
+/// Projects a block-local point `(rx, ry, rz)` onto Vanilla `FaceBakery.recomputeUVs` world-axis UV space
+/// for `uvlock: true` rotated blockstate variants (stairs, slabs, fences, walls, trapdoors, doors).
+/// @derived net/minecraft/client/renderer/block/model/FaceBakery.recomputeUVs & net/minecraft/core/BlockMath.getUVLockTransform
+priv fn uvlock_corner_uv(p: (f32, f32, f32), wx: f32, wy: f32, wz: f32, rot_dir: u32) -> (f32, f32) {
+    let rx = p.0 - wx; let ry = p.1 - wy; let rz = p.2 - wz
+    if rot_dir == 0u32 { return (rx, rz) }
+    if rot_dir == 1u32 { return (rx, 1.0f32 - rz) }
+    if rot_dir == 2u32 { return (1.0f32 - rz, 1.0f32 - ry) }
+    if rot_dir == 3u32 { return (rz, 1.0f32 - ry) }
+    if rot_dir == 4u32 { return (rx, 1.0f32 - ry) }
+    (1.0f32 - rx, 1.0f32 - ry)
+}
+
+priv fn push_lit_quad_uv4(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32), p3: (f32, f32, f32),
+    uv0: (f32, f32), uv1: (f32, f32), uv2: (f32, f32), uv3: (f32, f32),
+    tile_id: u32, face_dir: u32, render_pass: u8, shade_on: bool,
+    tr: u8, tg: u8, tb: u8, sky8: u8, blk8: u8,
+) {
+    let base: u32 = verts.len().to_u32()
+    let shade = if shade_on { face_directional_shade(face_dir) } else { 1.00f32 }
+    let col = pack_vertex_color(tr, tg, tb, shade)
+    let meta = pack_vertex_meta(face_dir, render_pass, true, sky8, blk8)
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: uv0.0, v: uv0.1, tile_id, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: uv1.0, v: uv1.1, tile_id, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: uv2.0, v: uv2.1, tile_id, packed_color: col, packed_meta: meta })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: uv3.0, v: uv3.1, tile_id, packed_color: col, packed_meta: meta })
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+}
+
 priv fn push_lit_quad(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
@@ -831,24 +864,36 @@ priv fn emit_baked_element(
             )
         }
 
-        // Exact Vanilla `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` (`bc 18..41`).
-        let (q0, q1, q2, q3) = if uv_rot == 1u8 {
-            (p3, p0, p1, p2)
-        } else if uv_rot == 2u8 {
-            (p2, p3, p0, p1)
-        } else if uv_rot == 3u8 {
-            (p1, p2, p3, p0)
+        if (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0) && uv_rot == 0u8 {
+            push_lit_quad_uv4(
+                mut verts, mut inds, p0, p1, p2, p3,
+                uvlock_corner_uv(p0, wx, wy, wz, rot_dir),
+                uvlock_corner_uv(p1, wx, wy, wz, rot_dir),
+                uvlock_corner_uv(p2, wx, wy, wz, rot_dir),
+                uvlock_corner_uv(p3, wx, wy, wz, rot_dir),
+                bf.tile_id, rot_dir, render_pass, el.shade,
+                tr, tg, tb, s8, b8,
+            )
         } else {
-            (p0, p1, p2, p3)
-        }
+            // Exact Vanilla `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` (`bc 18..41`).
+            let (q0, q1, q2, q3) = if uv_rot == 1u8 {
+                (p3, p0, p1, p2)
+            } else if uv_rot == 2u8 {
+                (p2, p3, p0, p1)
+            } else if uv_rot == 3u8 {
+                (p1, p2, p3, p0)
+            } else {
+                (p0, p1, p2, p3)
+            }
 
-        push_lit_quad(
-            mut verts, mut inds, q0, q1, q2, q3,
-            bf.u0, bf.v0, bf.u1, bf.v1,
-            bf.tile_id, rot_dir, render_pass, true, el.shade,
-            tr, tg, tb,
-            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-        )
+            push_lit_quad(
+                mut verts, mut inds, q0, q1, q2, q3,
+                bf.u0, bf.v0, bf.u1, bf.v1,
+                bf.tile_id, rot_dir, render_pass, true, el.shade,
+                tr, tg, tb,
+                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+            )
+        }
         raw_faces += 1u64
         quads += 1u64
     }
