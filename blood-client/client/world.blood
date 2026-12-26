@@ -146,6 +146,9 @@ pub struct VoxelWorld {
     pub surface_focus_cx: i32
     pub surface_focus_cz: i32
     pub surface_cull_deep: bool
+    pub cam_x: f32
+    pub cam_y: f32
+    pub cam_z: f32
     pub dimension: u8
     pub gpu_clear_needed: bool
     pub server_particles: Vec<ServerParticleBurst>
@@ -189,6 +192,9 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         surface_focus_cx: 0,
         surface_focus_cz: 0,
         surface_cull_deep: false,
+        cam_x: 0.0f32,
+        cam_y: 0.0f32,
+        cam_z: 0.0f32,
         dimension: DIM_OVERWORLD,
         gpu_clear_needed: false,
         server_particles: [],
@@ -256,6 +262,9 @@ pub fn VoxelWorld.set_surface_focus(mut world: VoxelWorld, cam_x: f32, cam_y: f3
     world.surface_focus_cx = floor_div_16(floor_f32_to_i32(cam_x))
     world.surface_focus_cz = floor_div_16(floor_f32_to_i32(cam_z))
     world.surface_cull_deep = world.dimension == DIM_OVERWORLD && cam_y >= 40.0f32
+    world.cam_x = cam_x
+    world.cam_y = cam_y
+    world.cam_z = cam_z
 }
 
 priv fn mark_loaded_neighbor_dirty(mut world: VoxelWorld, cx: i32, cz: i32) {
@@ -1385,8 +1394,73 @@ priv fn pack_pass_upload(m: ChunkMesh) -> PackedPassUpload {
     PackedPassUpload { verts: vb, inds: ib, icount: m.indices.len().to_u32(), is_u16 }
 }
 
+/// Packs a translucent `ChunkMesh` with quads sorted back-to-front by squared distance
+/// from `(cam_x, cam_y, cam_z)` per Vanilla `MeshData.sortQuads` / `VertexSorting.byDistance`.
+/// @derived com/mojang/blaze3d/vertex/MeshData.sortQuads & com/mojang/blaze3d/vertex/VertexSorting.byDistance
+priv fn pack_translucent_pass_sorted(m: ChunkMesh, cam_x: f32, cam_y: f32, cam_z: f32) -> PackedPassUpload {
+    let n_inds = m.indices.len()
+    if n_inds == 0u64 {
+        return PackedPassUpload { verts: [], inds: [], icount: 0u32, is_u16: 1u32 }
+    }
+    let n_quads = n_inds / 6u64
+    if n_quads <= 1u64 || (n_quads * 6u64) != n_inds {
+        return pack_pass_upload(m)
+    }
+    let n_verts = m.vertices.len()
+    let order: Vec<u64> = Vec.with_capacity(n_quads)
+    let dists: Vec<f32> = Vec.with_capacity(n_quads)
+    for q in 0u64..n_quads {
+        let base = q * 6u64
+        let i0 = m.indices[base].to_u64()
+        let i1 = m.indices[base + 1u64].to_u64()
+        let i2 = m.indices[base + 2u64].to_u64()
+        let i3 = m.indices[base + 5u64].to_u64()
+        let d2: f32 = if i0 < n_verts && i1 < n_verts && i2 < n_verts && i3 < n_verts {
+            let v0 = m.vertices[i0]; let v1 = m.vertices[i1]; let v2 = m.vertices[i2]; let v3 = m.vertices[i3]
+            let dx = 0.25f32 * (v0.x + v1.x + v2.x + v3.x) - cam_x
+            let dy = 0.25f32 * (v0.y + v1.y + v2.y + v3.y) - cam_y
+            let dz = 0.25f32 * (v0.z + v1.z + v2.z + v3.z) - cam_z
+            dx * dx + dy * dy + dz * dz
+        } else {
+            0.0f32
+        }
+        order.push(q)
+        dists.push(d2)
+    }
+    // Descending shell sort (farthest quad first -> nearest quad last).
+    let gap = n_quads / 2u64
+    while gap > 0u64 {
+        for i in gap..n_quads {
+            let cur_o = order[i]
+            let cur_d = dists[i]
+            let j = i
+            while j >= gap && dists[j - gap] < cur_d {
+                order[j] = order[j - gap]
+                dists[j] = dists[j - gap]
+                j -= gap
+            }
+            order[j] = cur_o
+            dists[j] = cur_d
+        }
+        gap = gap / 2u64
+    }
+    let sorted_inds: Vec<u32> = Vec.with_capacity(n_inds)
+    for k in 0u64..n_quads {
+        let base = order[k] * 6u64
+        sorted_inds.push(m.indices[base])
+        sorted_inds.push(m.indices[base + 1u64])
+        sorted_inds.push(m.indices[base + 2u64])
+        sorted_inds.push(m.indices[base + 3u64])
+        sorted_inds.push(m.indices[base + 4u64])
+        sorted_inds.push(m.indices[base + 5u64])
+    }
+    let vb = pack_vertices_bytes(m.vertices.view_of())
+    let (ib, is_u16) = pack_indices_compact(sorted_inds.view_of(), n_verts)
+    PackedPassUpload { verts: vb, inds: ib, icount: n_inds.to_u32(), is_u16 }
+}
+
 /// @derived net/minecraft/client/renderer/chunk/SectionRenderDispatcher
-priv fn pack_col_upload(col: ChunkColKey, sm: SectionMeshes) -> PackedColUpload {
+priv fn pack_col_upload(col: ChunkColKey, sm: SectionMeshes, cam_x: f32, cam_y: f32, cam_z: f32) -> PackedColUpload {
     let stats = ChunkRenderStats {
         raw_exposed_faces: sm.opaque.raw_exposed_faces + sm.cutout.raw_exposed_faces + sm.translucent.raw_exposed_faces,
         greedy_quads: sm.opaque.greedy_quads + sm.cutout.greedy_quads + sm.translucent.greedy_quads,
@@ -1404,7 +1478,7 @@ priv fn pack_col_upload(col: ChunkColKey, sm: SectionMeshes) -> PackedColUpload 
         for i in 0u64..sm.cutout.vertices.len() { let vy = sm.cutout.vertices[i].y; if vy < min_y { min_y = vy }; if vy > max_y { max_y = vy } }
         for i in 0u64..sm.translucent.vertices.len() { let vy = sm.translucent.vertices[i].y; if vy < min_y { min_y = vy }; if vy > max_y { max_y = vy } }
     }
-    PackedColUpload { col, stats, min_y, max_y, op: pack_pass_upload(sm.opaque), cut: pack_pass_upload(sm.cutout), tr: pack_pass_upload(sm.translucent) }
+    PackedColUpload { col, stats, min_y, max_y, op: pack_pass_upload(sm.opaque), cut: pack_pass_upload(sm.cutout), tr: pack_translucent_pass_sorted(sm.translucent, cam_x, cam_y, cam_z) }
 }
 
 /// @derived net/minecraft/client/renderer/chunk/SectionRenderDispatcher
@@ -1418,7 +1492,8 @@ priv fn upload_packed_wave(mut world: VoxelWorld, built: [(ChunkColKey, SectionM
     needs { std.tasks.Tasks, WgpuHost }
 {
     if built.len() == 0u64 { return 0u64 }
-    let packed = std.tasks.par_map(built, { item => pack_col_upload(item.0, item.1) })
+    let cx = world.cam_x; let cy = world.cam_y; let cz = world.cam_z
+    let packed = std.tasks.par_map(built, { item => pack_col_upload(item.0, item.1, cx, cy, cz) })
     let uploaded: u64 = 0u64
     for i in 0u64..packed.len() {
         let p = packed[i]
@@ -1485,7 +1560,7 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
         apply_entity_hurt_flash_tint(mut avatar_mesh, world); apply_entity_eye_light_and_equipment(mut avatar_mesh, world, reg)
         world.avatar_quads = avatar_mesh.greedy_quads
         upload_or_clear_slot(AVATAR_GPU_SLOT, avatar_mesh)
-        let beam_mesh = build_crystal_beams_mesh(world, anim_time_sec); append_entity_ground_shadows(mut beam_mesh, world, reg); append_world_border_mesh(mut beam_mesh, world)
+        let beam_mesh = build_crystal_beams_mesh(world, anim_time_sec); append_entity_ground_shadows(mut beam_mesh, world, reg); append_slime_outer_layer_mesh(mut beam_mesh, world); append_world_border_mesh(mut beam_mesh, world)
         world.beams_tris = beam_mesh.indices.len() / 3u64
         world.beams_active = world.beams_tris > 0u64
         upload_or_clear_slot(BEAM_GPU_SLOT, beam_mesh)
