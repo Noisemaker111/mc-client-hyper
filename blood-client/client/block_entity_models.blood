@@ -444,6 +444,44 @@ priv fn bake_conduit_states(
     (mid, 2u64)
 }
 
+/// Bakes `redstone_lamp` (`7417 = lit=true` with `redstone_lamp_on.png` & `light_emission = 15`,
+/// `7418 = lit=false` with `redstone_lamp.png` & `light_emission = 0`).
+/// @derived net/minecraft/world/level/block/RedstoneLampBlock
+priv fn bake_redstone_lamp_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut state_to_model: Vec<u16>,
+    sid: u16,
+) -> (u16, u64) {
+    let (on_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/redstone_lamp_on", TINT_NONE)
+    let (off_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/redstone_lamp", TINT_NONE)
+    let on_mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_FULL_CUBE,
+        is_solid_collider: true, is_opaque_occluder: true,
+        light_emission: 15u8, light_opacity: 15u8, tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+        tile_up: on_t, tile_down: on_t, tile_east: on_t, tile_west: on_t, tile_south: on_t, tile_north: on_t,
+        overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+    })
+    let off_mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_FULL_CUBE,
+        is_solid_collider: true, is_opaque_occluder: true,
+        light_emission: 0u8, light_opacity: 15u8, tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+        tile_up: off_t, tile_down: off_t, tile_east: off_t, tile_west: off_t, tile_south: off_t, tile_north: off_t,
+        overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+    })
+    if sid >= 1u16 && (sid - 1u16).to_u64() < state_to_model.len() { state_to_model[(sid - 1u16).to_u64()] = on_mid }
+    if sid.to_u64() < state_to_model.len() { state_to_model[sid.to_u64()] = off_mid }
+    (off_mid, 2u64)
+}
+
 /// Bakes standing skull blocks (`SkullBlockRenderer`: 8x8x8 head cube).
 /// @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer & net/minecraft/world/level/block/SkullBlock
 priv fn bake_skull_block_states(
@@ -757,6 +795,9 @@ pub fn try_bake_special_block_states(
     }
     if bname == "conduit" {
         return .Some(bake_conduit_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, sid))
+    }
+    if bname == "redstone_lamp" {
+        return .Some(bake_redstone_lamp_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
     }
     if bname.ends_with("_sign") && !bname.ends_with("_hanging_sign") {
         return .Some(bake_sign_block_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
