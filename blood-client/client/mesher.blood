@@ -713,85 +713,6 @@ priv fn is_water_filled_state(st: u16) -> bool {
     false
 }
 
-priv fn is_flowing_fluid_state(st: u16) -> bool {
-    (st >= 81u16 && st <= 95u16) || (st >= 97u16 && st <= 111u16)
-}
-
-priv fn fluid_own_height(st: u16, is_water: bool, reg: BakedRegistry) -> f32 {
-    if is_water {
-        if st >= 80u16 && st <= 95u16 {
-            let lv = st - 80u16
-            if lv >= 8u16 { return 0.8888889f32 }
-            return (8u16 - lv).to_f32() / 9.0f32
-        }
-        if is_water_filled_state(st) { return 0.8888889f32 }
-        let m = reg.model_for_state(st)
-        return if m.is_solid_collider { -1.0f32 } else { 0.0f32 }
-    }
-    if st >= 96u16 && st <= 111u16 {
-        let lv = st - 96u16
-        if lv >= 8u16 { return 0.8888889f32 }
-        return (8u16 - lv).to_f32() / 9.0f32
-    }
-    let m = reg.model_for_state(st)
-    if m.is_solid_collider { -1.0f32 } else { 0.0f32 }
-}
-
-/// Exact Vanilla `LiquidBlockRenderer.getHeight` (`net/minecraft/client/renderer/block/LiquidBlockRenderer`).
-priv fn fluid_cell_height(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64, is_water: bool) -> f32 {
-    let st = section_job_get_state(job, x, y, z)
-    let oh = fluid_own_height(st, is_water, reg)
-    if oh > 0.0f32 {
-        let above_st = section_job_get_state(job, x, y + 1, z)
-        if fluid_own_height(above_st, is_water, reg) > 0.0f32 {
-            return 1.0f32
-        }
-    }
-    oh
-}
-
-/// Exact Vanilla `LiquidBlockRenderer.calculateAverageHeight` + `addWeightedHeight` (`0.8f` -> weight `10.0f`).
-/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.calculateAverageHeight
-priv fn calc_avg_fluid_height(
-    job: SectionMeshJob,
-    reg: BakedRegistry,
-    h_self: f32,
-    h_a: f32,
-    h_b: f32,
-    dx: i64,
-    by: i64,
-    dz: i64,
-    is_water: bool,
-) -> f32 {
-    if h_self >= 1.0f32 || h_a >= 1.0f32 || h_b >= 1.0f32 { return 1.0f32 }
-    let sum: f32 = 0.0f32
-    let w: f32 = 0.0f32
-    if h_self >= 0.8f32 { sum += h_self * 10.0f32; w += 10.0f32 } else if h_self >= 0.0f32 { sum += h_self; w += 1.0f32 }
-    if h_a >= 0.8f32 { sum += h_a * 10.0f32; w += 10.0f32 } else if h_a >= 0.0f32 { sum += h_a; w += 1.0f32 }
-    if h_b >= 0.8f32 { sum += h_b * 10.0f32; w += 10.0f32 } else if h_b >= 0.0f32 { sum += h_b; w += 1.0f32 }
-    if h_a > 0.0f32 || h_b > 0.0f32 {
-        let hd = fluid_cell_height(job, reg, dx, by, dz, is_water)
-        if hd >= 1.0f32 { return 1.0f32 }
-        if hd >= 0.8f32 { sum += hd * 10.0f32; w += 10.0f32 } else if hd >= 0.0f32 { sum += hd; w += 1.0f32 }
-    }
-    if w > 0.0f32 { sum / w } else { 0.0f32 }
-}
-
-priv fn is_sloped_fluid_cell(job: SectionMeshJob, raw_st: u16, m: BakedBlockModel, bx: i64, by: i64, bz: i64) -> bool {
-    if m.shape_kind != SHAPE_FLUID { return false }
-    if is_flowing_fluid_state(raw_st) { return true }
-    let is_water = raw_st >= 80u16 && raw_st <= 95u16
-    for dz in -1i64..=1i64 {
-        for dx in -1i64..=1i64 {
-            if dx == 0 && dz == 0 { continue }
-            let nst = section_job_get_state(job, bx + dx, by, bz + dz)
-            if is_water && nst >= 81u16 && nst <= 95u16 { return true }
-            if !is_water && nst >= 97u16 && nst <= 111u16 { return true }
-        }
-    }
-    false
-}
-
 priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, nb_state: u16, nb_m: BakedBlockModel) -> bool {
     if nb_m.is_opaque_occluder { return true }
     if self_m.render_pass == PASS_TRANSLUCENT {
@@ -1596,7 +1517,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let is_simple_non_opaque = m.render_pass != PASS_AIR
                         && !(m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE)
                         && !is_ao_cutout
-                        && (m.shape_kind == SHAPE_FULL_CUBE || (m.shape_kind == SHAPE_FLUID && !is_sloped_fluid_cell(job, raw_st, m, bx, by, bz)))
+                        && (m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID)
                     if !is_simple_non_opaque {
                         smask[idx] = empty_simple_mask()
                         continue
@@ -1811,96 +1732,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 let raw_st = job.chunk.get(bx, by, bz)
                 if is_air_state(raw_st) { continue }
                 let m = reg.model_for_state(raw_st)
-                if m.render_pass == PASS_AIR || m.shape_kind == SHAPE_FULL_CUBE {
-                    continue
-                }
-                if m.shape_kind == SHAPE_FLUID {
-                    if !is_sloped_fluid_cell(job, raw_st, m, bx, by, bz) {
-                        continue
-                    }
-                    let is_water = raw_st >= 80u16 && raw_st <= 95u16
-                    let h_self = fluid_cell_height(job, reg, bx, by, bz, is_water)
-                    let h_n = fluid_cell_height(job, reg, bx, by, bz - 1, is_water)
-                    let h_s = fluid_cell_height(job, reg, bx, by, bz + 1, is_water)
-                    let h_e = fluid_cell_height(job, reg, bx + 1, by, bz, is_water)
-                    let h_w = fluid_cell_height(job, reg, bx - 1, by, bz, is_water)
-                    let h_nw = calc_avg_fluid_height(job, reg, h_self, h_n, h_w, bx - 1, by, bz - 1, is_water)
-                    let h_ne = calc_avg_fluid_height(job, reg, h_self, h_n, h_e, bx + 1, by, bz - 1, is_water)
-                    let h_sw = calc_avg_fluid_height(job, reg, h_self, h_s, h_w, bx - 1, by, bz + 1, is_water)
-                    let h_se = calc_avg_fluid_height(job, reg, h_self, h_s, h_e, bx + 1, by, bz + 1, is_water)
-                    let wx_f = ox + bx.to_f32()
-                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
-                    let tile = m.face_tile(0u32)
-                    let fdirs: [(u32, i64, i64, i64); 6] = [
-                        (0u32, bx, by + 1, bz),
-                        (1u32, bx, by - 1, bz),
-                        (2u32, bx + 1, by, bz),
-                        (3u32, bx - 1, by, bz),
-                        (4u32, bx, by, bz + 1),
-                        (5u32, bx, by, bz - 1),
-                    ]
-                    for fi in 0u64..6u64 {
-                        let (fd, nx, ny, nz) = fdirs[fi]
-                        let unloaded = (nx >= 16 && job.pos_x.len() == 0u64) || (nx < 0 && job.neg_x.len() == 0u64) || (nz >= 16 && job.pos_z.len() == 0u64) || (nz < 0 && job.neg_z.len() == 0u64)
-                        if unloaded { continue }
-                        let nb_st = section_job_get_state(job, nx, ny, nz)
-                        let nb_m = reg.model_for_state(nb_st)
-                        if should_cull_against_neighbor(raw_st, m, nb_st, nb_m) { continue }
-                        let (ns, nb) = section_job_get_light(job, nx, ny, nz)
-                        let eff_blk = if m.light_emission > nb { m.light_emission } else { nb }
-                        let s8 = vanilla_light_to_u8(ns.to_f32())
-                        let b8 = vanilla_light_to_u8(eff_blk.to_f32())
-                        let (p0, p1, p2, p3) = if fd == 0u32 {
-                            (
-                                (wx_f,          wy + h_nw, wz),
-                                (wx_f,          wy + h_sw, wz + 1.0f32),
-                                (wx_f + 1.0f32, wy + h_se, wz + 1.0f32),
-                                (wx_f + 1.0f32, wy + h_ne, wz),
-                            )
-                        } else if fd == 1u32 {
-                            (
-                                (wx_f,          wy, wz + 1.0f32),
-                                (wx_f,          wy, wz),
-                                (wx_f + 1.0f32, wy, wz),
-                                (wx_f + 1.0f32, wy, wz + 1.0f32),
-                            )
-                        } else if fd == 2u32 {
-                            (
-                                (wx_f + 1.0f32, wy + h_se, wz + 1.0f32),
-                                (wx_f + 1.0f32, wy,        wz + 1.0f32),
-                                (wx_f + 1.0f32, wy,        wz),
-                                (wx_f + 1.0f32, wy + h_ne, wz),
-                            )
-                        } else if fd == 3u32 {
-                            (
-                                (wx_f, wy + h_nw, wz),
-                                (wx_f, wy,        wz),
-                                (wx_f, wy,        wz + 1.0f32),
-                                (wx_f, wy + h_sw, wz + 1.0f32),
-                            )
-                        } else if fd == 4u32 {
-                            (
-                                (wx_f,          wy + h_sw, wz + 1.0f32),
-                                (wx_f,          wy,        wz + 1.0f32),
-                                (wx_f + 1.0f32, wy,        wz + 1.0f32),
-                                (wx_f + 1.0f32, wy + h_se, wz + 1.0f32),
-                            )
-                        } else {
-                            (
-                                (wx_f + 1.0f32, wy + h_ne, wz),
-                                (wx_f + 1.0f32, wy,        wz),
-                                (wx_f,          wy,        wz),
-                                (wx_f,          wy + h_nw, wz),
-                            )
-                        }
-                        if m.render_pass == PASS_TRANSLUCENT {
-                            push_lit_quad(mut tr_verts, mut tr_inds, p0, p1, p2, p3, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tile, fd, PASS_TRANSLUCENT, true, false, tr, tg, tb, 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8)
-                            tr_raw += 1u64; tr_quads += 1u64
-                        } else {
-                            push_lit_quad(mut op_verts, mut op_inds, p0, p1, p2, p3, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tile, fd, PASS_OPAQUE, true, false, tr, tg, tb, 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8)
-                            op_raw += 1u64; op_quads += 1u64
-                        }
-                    }
+                if m.render_pass == PASS_AIR || m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID {
                     continue
                 }
                 let (off_x, off_y, off_z) = vanilla_block_offset(
