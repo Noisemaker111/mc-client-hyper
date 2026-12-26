@@ -122,6 +122,7 @@ pub fn vanilla_light_to_u8(level_f: f32) -> u8 {
 @derive(Copy, Eq)
 priv struct CellMask {
     filled: bool
+    is_cutout: bool
     tile_id: u32
     tint_rgb: u32
     ao0: u8
@@ -141,6 +142,7 @@ priv struct CellMask {
 priv fn empty_mask() -> CellMask {
     CellMask {
         filled: false,
+        is_cutout: false,
         tile_id: 0u32,
         tint_rgb: 0xff_ffffu32,
         ao0: 0u8, ao1: 0u8, ao2: 0u8, ao3: 0u8,
@@ -149,19 +151,26 @@ priv fn empty_mask() -> CellMask {
     }
 }
 
-priv fn vertex_ao(side1: bool, side2: bool, corner: bool) -> u8 {
-    if side1 && side2 { return 0u8 }
-    let occ: u8 = (if side1 { 1u8 } else { 0u8 })
-        + (if side2 { 1u8 } else { 0u8 })
-        + (if corner { 1u8 } else { 0u8 })
-    3u8 - occ
+/// Exact Vanilla 1.21.1 `BlockBehaviour.getShadeBrightness` (`0.2f` for full-collision blocks
+/// including leaves, `1.0f` otherwise) averaged over 4 corner samples in
+/// `ModelBlockRenderer$AmbientOcclusionFace.calculate` (`(c + s1 + s2 + d) * 0.25f`).
+/// Encoding preserves `3u8 -> 1.00f32` for unoccluded entities/viewmodels; `4u8 -> 0.20f32`
+/// covers interior leaf faces surrounded by 4 full-collision blocks.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getShadeBrightness & net/minecraft/client/renderer/block/ModelBlockRenderer$AmbientOcclusionFace.calculate
+priv fn ao_factor(ao: u8) -> f32 {
+    if ao == 4u8 { return 0.20f32 }
+    if ao == 0u8 { return 0.40f32 }
+    if ao == 1u8 { return 0.60f32 }
+    if ao == 2u8 { return 0.80f32 }
+    1.00f32
 }
 
-priv fn ao_factor(ao: u8) -> f32 {
-    if ao == 0u8 { return 0.58f32 }
-    if ao == 1u8 { return 0.72f32 }
-    if ao == 2u8 { return 0.86f32 }
-    1.0f32
+priv fn ao_rank(ao: u8) -> u32 {
+    if ao == 4u8 { return 0u32 }
+    if ao == 0u8 { return 1u32 }
+    if ao == 1u8 { return 2u32 }
+    if ao == 2u8 { return 3u32 }
+    4u32
 }
 
 /// Exact Vanilla 1.21.1 `ClientLevel.getShade(Direction, true)` cardinal face multipliers:
@@ -209,8 +218,8 @@ priv fn push_lit_quad(
     verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id, packed_color: c2, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky2, blk2) })
     verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id, packed_color: c3, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky3, blk3) })
 
-    let s02: u32 = ao0.to_u32() * 64u32 + sky0.to_u32() + ao2.to_u32() * 64u32 + sky2.to_u32()
-    let s13: u32 = ao1.to_u32() * 64u32 + sky1.to_u32() + ao3.to_u32() * 64u32 + sky3.to_u32()
+    let s02: u32 = ao_rank(ao0) * 64u32 + sky0.to_u32() + ao_rank(ao2) * 64u32 + sky2.to_u32()
+    let s13: u32 = ao_rank(ao1) * 64u32 + sky1.to_u32() + ao_rank(ao3) * 64u32 + sky3.to_u32()
     if s02 < s13 {
         inds.push(base + 1u32)
         inds.push(base + 2u32)
@@ -230,6 +239,7 @@ priv fn push_lit_quad(
 
 priv fn mask_same_cell(a: CellMask, b: CellMask) -> bool {
     a.filled && b.filled
+        && a.is_cutout == b.is_cutout
         && a.tile_id == b.tile_id && a.tint_rgb == b.tint_rgb
         && a.ao0 == b.ao0 && a.ao1 == b.ao1 && a.ao2 == b.ao2 && a.ao3 == b.ao3
         && a.sky0 == b.sky0 && a.sky1 == b.sky1 && a.sky2 == b.sky2 && a.sky3 == b.sky3
@@ -441,11 +451,17 @@ priv fn section_job_get_light(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u
     (job.chunk.get_sky_light(cx, cy, cz), job.chunk.get_block_light(cx, cy, cz))
 }
 
-priv fn is_job_occluder(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64) -> bool {
-    reg.is_opaque_occluder(section_job_get_state(job, x, y, z))
+/// True when a block has Vanilla `BlockBehaviour.getShadeBrightness == 0.2f` (full-collision
+/// opaque cubes and Fancy cutout leaves, excluding glass/grates which return `1.0f`).
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getShadeBrightness
+priv fn block_casts_ao_shade(reg: BakedRegistry, st: u16) -> bool {
+    let m = reg.model_for_state(st)
+    m.is_opaque_occluder || (m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_opacity > 0u8)
 }
 
-/// Computes Vanilla Minecraft smooth per-vertex AO + 4-neighbor averaged SkyLight and BlockLight.
+/// Computes Vanilla Minecraft 1.21.1 `ModelBlockRenderer$AmbientOcclusionFace.calculate`
+/// 4-sample smooth per-vertex AO (`0.20..1.00`) + 4-neighbor averaged SkyLight and BlockLight.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer$AmbientOcclusionFace.calculate
 priv fn compute_smooth_corner(
     job: SectionMeshJob,
     reg: BakedRegistry,
@@ -453,11 +469,27 @@ priv fn compute_smooth_corner(
     du_x: i64, du_y: i64, du_z: i64,
     dv_x: i64, dv_y: i64, dv_z: i64,
 ) -> (u8, u8, u8) {
-    let s1_occ = is_job_occluder(job, reg, nx + du_x, ny + du_y, nz + du_z)
-    let s2_occ = is_job_occluder(job, reg, nx + dv_x, ny + dv_y, nz + dv_z)
-    let c_occ = is_job_occluder(job, reg, nx + du_x + dv_x, ny + du_y + dv_y, nz + du_z + dv_z)
-    let ao = vertex_ao(s1_occ, s2_occ, c_occ)
+    let c_st = section_job_get_state(job, nx, ny, nz)
+    let s1_st = section_job_get_state(job, nx + du_x, ny + du_y, nz + du_z)
+    let s2_st = section_job_get_state(job, nx + dv_x, ny + dv_y, nz + dv_z)
+    let s1_occ = reg.is_opaque_occluder(s1_st)
+    let s2_occ = reg.is_opaque_occluder(s2_st)
+    let c_shade = block_casts_ao_shade(reg, c_st)
+    let s1_shade = block_casts_ao_shade(reg, s1_st)
+    let s2_shade = block_casts_ao_shade(reg, s2_st)
+    let diag_st = if s1_occ && s2_occ { s1_st } else { section_job_get_state(job, nx + du_x + dv_x, ny + du_y + dv_y, nz + du_z + dv_z) }
+    let diag_shade = if s1_occ && s2_occ { s1_shade } else { block_casts_ao_shade(reg, diag_st) }
+    let occ_cnt: u8 = (if c_shade { 1u8 } else { 0u8 })
+        + (if s1_shade { 1u8 } else { 0u8 })
+        + (if s2_shade { 1u8 } else { 0u8 })
+        + (if diag_shade { 1u8 } else { 0u8 })
+    let ao: u8 = if occ_cnt == 0u8 { 3u8 }
+        else if occ_cnt == 1u8 { 2u8 }
+        else if occ_cnt == 2u8 { 1u8 }
+        else if occ_cnt == 3u8 { 0u8 }
+        else { 4u8 }
 
+    let c_occ = reg.is_opaque_occluder(diag_st)
     let (cs, cb) = section_job_get_light(job, nx, ny, nz)
     let sky_sum: f32 = cs.to_f32()
     let blk_sum: f32 = cb.to_f32()
@@ -881,7 +913,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let eff_st = effective_visual_state(job, bx, by, bz, raw_st)
                     let m = reg.model_for_state(eff_st)
-                    if m.render_pass != PASS_OPAQUE || m.shape_kind != SHAPE_FULL_CUBE {
+                    let is_ao_cutout = m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_opacity > 0u8
+                    if !((m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE) || is_ao_cutout) {
                         mask[idx] = empty_mask()
                         continue
                     }
@@ -891,11 +924,21 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         continue
                     }
 
-                    let (ao0, s0, b0) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz, -vx, -vy, -vz)
-                    let (ao1, s1, b1) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz,  vx,  vy,  vz)
-                    let (ao2, s2, b2) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz,  vx,  vy,  vz)
-                    let (ao3, s3, b3) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz, -vx, -vy, -vz)
                     let em_u8 = if m.light_emission > 0u8 { vanilla_light_to_u8(m.light_emission.to_f32()) } else { 0u8 }
+                    // Exact Vanilla 1.21.1 `ModelBlockRenderer.tesselateBlock` (bc 7..27):
+                    // `useAmbientOcclusion = Minecraft.useAmbientOcclusion() && state.getLightEmission() == 0 && model.useAmbientOcclusion()`
+                    let (ao0, s0, b0, ao1, s1, b1, ao2, s2, b2, ao3, s3, b3) = if m.light_emission == 0u8 {
+                        let (a0, ls0, lb0) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz, -vx, -vy, -vz)
+                        let (a1, ls1, lb1) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz,  vx,  vy,  vz)
+                        let (a2, ls2, lb2) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz,  vx,  vy,  vz)
+                        let (a3, ls3, lb3) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz, -vx, -vy, -vz)
+                        (a0, ls0, lb0, a1, ls1, lb1, a2, ls2, lb2, a3, ls3, lb3)
+                    } else {
+                        let (ns, nb) = section_job_get_light(job, nx, ny, nz)
+                        let fs = vanilla_light_to_u8(ns.to_f32())
+                        let fb = vanilla_light_to_u8(nb.to_f32())
+                        (3u8, fs, fb, 3u8, fs, fb, 3u8, fs, fb, 3u8, fs, fb)
+                    }
                     let fb0 = if em_u8 > b0 { em_u8 } else { b0 }
                     let fb1 = if em_u8 > b1 { em_u8 } else { b1 }
                     let fb2 = if em_u8 > b2 { em_u8 } else { b2 }
@@ -909,7 +952,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
 
                     any_in_slice = true
-                    op_raw += 1u64
+                    if is_ao_cutout { cut_raw += 1u64 } else { op_raw += 1u64 }
                     let tile = m.face_tile(face_dir)
 
                     // For 2-layer grass_block: top face uses smooth 3x3 biome tint; base side is untinted dirt
@@ -949,6 +992,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
 
                     mask[idx] = CellMask {
                         filled: true,
+                        is_cutout: is_ao_cutout,
                         tile_id: tile,
                         tint_rgb: pack_rgb_u32(tr, tg, tb),
                         ao0, ao1, ao2, ao3,
@@ -1069,17 +1113,31 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let tr = (cell.tint_rgb & 255u32).to_u8()
                     let tg = ((cell.tint_rgb >> 8u32) & 255u32).to_u8()
                     let tb = ((cell.tint_rgb >> 16u32) & 255u32).to_u8()
-                    push_lit_quad(
-                        mut op_verts, mut op_inds,
-                        p0, p1, p2, p3,
-                        0.0f32, 0.0f32, wf, hf,
-                        cell.tile_id, face_dir, PASS_OPAQUE, false, true,
-                        tr, tg, tb,
-                        cell.ao0, cell.ao1, cell.ao2, cell.ao3,
-                        cell.sky0, cell.sky1, cell.sky2, cell.sky3,
-                        cell.blk0, cell.blk1, cell.blk2, cell.blk3,
-                    )
-                    op_quads += 1u64
+                    if cell.is_cutout {
+                        push_lit_quad(
+                            mut cut_verts, mut cut_inds,
+                            p0, p1, p2, p3,
+                            0.0f32, 0.0f32, wf, hf,
+                            cell.tile_id, face_dir, PASS_CUTOUT, false, true,
+                            tr, tg, tb,
+                            cell.ao0, cell.ao1, cell.ao2, cell.ao3,
+                            cell.sky0, cell.sky1, cell.sky2, cell.sky3,
+                            cell.blk0, cell.blk1, cell.blk2, cell.blk3,
+                        )
+                        cut_quads += 1u64
+                    } else {
+                        push_lit_quad(
+                            mut op_verts, mut op_inds,
+                            p0, p1, p2, p3,
+                            0.0f32, 0.0f32, wf, hf,
+                            cell.tile_id, face_dir, PASS_OPAQUE, false, true,
+                            tr, tg, tb,
+                            cell.ao0, cell.ao1, cell.ao2, cell.ao3,
+                            cell.sky0, cell.sky1, cell.sky2, cell.sky3,
+                            cell.blk0, cell.blk1, cell.blk2, cell.blk3,
+                        )
+                        op_quads += 1u64
+                    }
                     ui += w
                 }
             }
@@ -1120,8 +1178,10 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         continue
                     }
                     let m = reg.model_for_state(raw_st)
+                    let is_ao_cutout = m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_opacity > 0u8
                     let is_simple_non_opaque = m.render_pass != PASS_AIR
                         && !(m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE)
+                        && !is_ao_cutout
                         && (m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID)
                     if !is_simple_non_opaque {
                         smask[idx] = empty_simple_mask()
