@@ -95,6 +95,15 @@ pub const ENTITY_SHEET_PANDA_X: u32 = 256u32
 pub const ENTITY_SHEET_PANDA_Y: u32 = 1_956u32
 pub const ENTITY_SHEET_LLAMA_X: u32 = 320u32
 pub const ENTITY_SHEET_LLAMA_Y: u32 = 1_956u32
+// Free atlas band `y = 2752..2816` for Llama variants (`white`, `brown`, `gray`) & `bee_nectar.png`.
+pub const ENTITY_SHEET_LLAMA_WHITE_X: u32 = 0u32
+pub const ENTITY_SHEET_LLAMA_WHITE_Y: u32 = 2_752u32
+pub const ENTITY_SHEET_LLAMA_BROWN_X: u32 = 128u32
+pub const ENTITY_SHEET_LLAMA_BROWN_Y: u32 = 2_752u32
+pub const ENTITY_SHEET_LLAMA_GRAY_X: u32 = 256u32
+pub const ENTITY_SHEET_LLAMA_GRAY_Y: u32 = 2_752u32
+pub const ENTITY_SHEET_BEE_NECTAR_X: u32 = 384u32
+pub const ENTITY_SHEET_BEE_NECTAR_Y: u32 = 2_752u32
 pub const ENTITY_SHEET_GOAT_X: u32 = 448u32
 pub const ENTITY_SHEET_GOAT_Y: u32 = 1_956u32
 pub const ENTITY_SHEET_SNOW_GOLEM_X: u32 = 512u32
@@ -212,6 +221,10 @@ pub fn blit_extra_entity_sheets(
         ("assets/minecraft/textures/entity/shulker/shulker.png", ENTITY_SHEET_SHULKER_X, ENTITY_SHEET_SHULKER_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/panda/panda.png", ENTITY_SHEET_PANDA_X, ENTITY_SHEET_PANDA_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/llama/creamy.png", ENTITY_SHEET_LLAMA_X, ENTITY_SHEET_LLAMA_Y, 128u32, 64u32),
+        ("assets/minecraft/textures/entity/llama/white.png", ENTITY_SHEET_LLAMA_WHITE_X, ENTITY_SHEET_LLAMA_WHITE_Y, 128u32, 64u32),
+        ("assets/minecraft/textures/entity/llama/brown.png", ENTITY_SHEET_LLAMA_BROWN_X, ENTITY_SHEET_LLAMA_BROWN_Y, 128u32, 64u32),
+        ("assets/minecraft/textures/entity/llama/gray.png", ENTITY_SHEET_LLAMA_GRAY_X, ENTITY_SHEET_LLAMA_GRAY_Y, 128u32, 64u32),
+        ("assets/minecraft/textures/entity/bee/bee_nectar.png", ENTITY_SHEET_BEE_NECTAR_X, ENTITY_SHEET_BEE_NECTAR_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/goat/goat.png", ENTITY_SHEET_GOAT_X, ENTITY_SHEET_GOAT_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/snow_golem.png", ENTITY_SHEET_SNOW_GOLEM_X, ENTITY_SHEET_SNOW_GOLEM_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/wolf/wolf.png", ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, 64u32, 32u32),
@@ -485,20 +498,26 @@ priv fn emit_slime_or_phantom(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: R
         return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, sky8, blk8)
     }
     // Exact `PhantomRenderer.scale` (bc 6..35: `scale(1 + 0.15*size)` + `translate(0, 1.3125, 0.1875)`)
-    // & `PhantomModel.createBodyLayer` (bc 13..240).
+    // & `PhantomModel.createBodyLayer` + `setupAnim` wing droop (`±16°` base, `±16°` tip at `t = 0`).
     let psc = 1.0f32 + 0.15f32 * sz.to_f32()
     let p = extra_root_pose(ent, psc).mul(Pose4.translation(0.0f32, 1.3125f32, 0.1875f32))
-    let boxes: [[i32; 8]; 8] = [
-        [0, 8, -3, -2, -8, 5, 3, 9],
-        [0, 0, -4, -1, -13, 7, 3, 5],
-        [23, 12, 2, -2, -8, 6, 2, 9],
-        [16, 24, 8, -2, -8, 13, 1, 9],
-        [23, 12, -9, -2, -8, 6, 2, 9],
-        [16, 24, -22, -2, -8, 13, 1, 9],
-        [3, 20, -2, -2, 1, 3, 2, 6],
-        [4, 29, -1, -1, 7, 1, 1, 6],
+    let body_boxes: [[i32; 8]; 4] = [
+        [0, 8, -3, -2, -8, 5, 3, 9],   // body
+        [0, 0, -4, -1, -13, 7, 3, 5],  // head
+        [3, 20, -2, -2, 1, 3, 2, 6],   // tail_base
+        [4, 29, -1, -1, 7, 1, 1, 6],   // tail_tip
     ]
-    emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, sky8, blk8)
+    let q = emit_box_list(mut verts, mut inds, p, body_boxes, ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, sky8, blk8)
+    let inv16: f32 = 1.0f32 / 16.0f32
+    let w_ang: f32 = 0.2792527f32 // 16 deg
+    let lwb = p.mul(Pose4.translation(2.0f32 * inv16, -2.0f32 * inv16, -8.0f32 * inv16)).mul(Pose4.rot_z(w_ang))
+    let lwt = lwb.mul(Pose4.translation(6.0f32 * inv16, 0.0f32, 0.0f32)).mul(Pose4.rot_z(w_ang))
+    let rwb = p.mul(Pose4.translation(-3.0f32 * inv16, -2.0f32 * inv16, -8.0f32 * inv16)).mul(Pose4.rot_z(-w_ang))
+    let rwt = rwb.mul(Pose4.translation(-6.0f32 * inv16, 0.0f32, 0.0f32)).mul(Pose4.rot_z(-w_ang))
+    q += emit_extra_uv_box(mut verts, mut inds, lwb, [23, 12, 0, 0, 0, 6, 2, 9], ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, sky8, blk8, false)
+    q += emit_extra_uv_box(mut verts, mut inds, lwt, [16, 24, 0, 0, 0, 13, 1, 9], ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, sky8, blk8, false)
+    q += emit_extra_uv_box(mut verts, mut inds, rwb, [23, 12, -6, 0, 0, 6, 2, 9], ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, sky8, blk8, false)
+    q + emit_extra_uv_box(mut verts, mut inds, rwt, [16, 24, -13, 0, 0, 13, 1, 9], ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, sky8, blk8, false)
 }
 
 /// Emits Illagers (`Pillager`, `Vindicator`, `Evoker`, `Witch`) or `Piglin`/`PiglinBrute` or `ArmorStand`.
@@ -716,9 +735,19 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
             [29, 29, -5, 10, 4, 4, 14, 4],
             [29, 29, 2, 10, 4, 4, 14, 4],
         ]
-        let q = emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_LLAMA_X, ENTITY_SHEET_LLAMA_Y, sky8, blk8)
+        let lv = ent.villager_prof & 0x03u8
+        let (lsx, lsy) = if lv == 1u8 {
+            (ENTITY_SHEET_LLAMA_WHITE_X, ENTITY_SHEET_LLAMA_WHITE_Y)
+        } else if lv == 2u8 {
+            (ENTITY_SHEET_LLAMA_BROWN_X, ENTITY_SHEET_LLAMA_BROWN_Y)
+        } else if lv == 3u8 {
+            (ENTITY_SHEET_LLAMA_GRAY_X, ENTITY_SHEET_LLAMA_GRAY_Y)
+        } else {
+            (ENTITY_SHEET_LLAMA_X, ENTITY_SHEET_LLAMA_Y)
+        }
+        let q = emit_box_list(mut verts, mut inds, p, boxes, lsx, lsy, sky8, blk8)
         let bp = p.mul(Pose4.translation(0.0f32, 5.0f32 / 16.0f32, 2.0f32 / 16.0f32)).mul(Pose4.rot_x(1.5707964f32))
-        return q + emit_extra_uv_box(mut verts, mut inds, bp, [29, 0, -6, -10, -7, 12, 18, 10], ENTITY_SHEET_LLAMA_X, ENTITY_SHEET_LLAMA_Y, sky8, blk8, false)
+        return q + emit_extra_uv_box(mut verts, mut inds, bp, [29, 0, -6, -10, -7, 12, 18, 10], lsx, lsy, sky8, blk8, false)
     }
     if et == ENTITY_TYPE_GOAT {
         // `GoatModel.createBodyLayer`: body + front wool coat, 4 legs, head `(1, 14, 0)` with ears/horns, nose `xRot = 0.9599` at `(1, 6, -8)`.
@@ -798,15 +827,25 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
         return q + emit_extra_uv_box(mut verts, mut inds, tp, [30, 0, 2, 0, -1, 4, 9, 5], ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, sky8, blk8, false)
     }
     if et == ENTITY_TYPE_BEE {
-        // Exact `BeeModel.createBodyLayer`: body + antennae + wings.
-        let boxes: [[i32; 8]; 5] = [
-            [0, 0, -3, 15, -5, 7, 7, 10],
-            [2, 0, 1, 15, -8, 1, 2, 3],
-            [2, 3, -2, 15, -8, 1, 2, 3],
-            [0, 18, -10, 15, -3, 9, 1, 6],
-            [0, 18, 1, 15, -3, 9, 1, 6],
+        // Exact `BeeModel.createBodyLayer`: body `(0,19,0)`, stinger, antennae, 3 leg pairs, and distinct left/right wings.
+        // @derived net/minecraft/client/model/BeeModel.createBodyLayer
+        let boxes: [[i32; 8]; 9] = [
+            [0, 0, -3, 15, -5, 7, 7, 10],   // body
+            [26, 7, 0, 18, 5, 0, 1, 2],     // stinger
+            [2, 0, 1, 15, -8, 1, 2, 3],     // left_antenna
+            [2, 3, -2, 15, -8, 1, 2, 3],    // right_antenna
+            [0, 18, -10, 15, -3, 9, 0, 6],  // right_wing
+            [0, 24, 1, 15, -3, 9, 0, 6],    // left_wing
+            [26, 1, -2, 22, -2, 3, 2, 0],   // front_legs
+            [26, 3, -3, 22, 0, 5, 2, 0],    // middle_legs
+            [26, 5, -3, 22, 2, 5, 2, 0],    // back_legs
         ]
-        return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_BEE_X, ENTITY_SHEET_BEE_Y, sky8, blk8)
+        let (bsx, bsy) = if (ent.villager_prof & 0x08u8) != 0u8 {
+            (ENTITY_SHEET_BEE_NECTAR_X, ENTITY_SHEET_BEE_NECTAR_Y)
+        } else {
+            (ENTITY_SHEET_BEE_X, ENTITY_SHEET_BEE_Y)
+        }
+        return emit_box_list(mut verts, mut inds, p, boxes, bsx, bsy, sky8, blk8)
     }
     if et == ENTITY_TYPE_WARDEN {
         let p = extra_root_pose(ent, 1.0f32)
@@ -933,9 +972,15 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
         return emit_box_list(mut verts, mut inds, cp, boxes, sx, sy, sky8, blk8)
     }
     if et == ENTITY_TYPE_PARROT {
-        let boxes: [[i32; 8]; 2] = [
-            [2, 8, -2, 14, -2, 4, 6, 4],
-            [2, 2, -1, 10, -2, 3, 4, 4],
+        // Exact Vanilla 1.21.1 `ParrotModel.createBodyLayer`: body `3x6x3` at `(2,8)` (avoids white `u=14..18` margin),
+        // head `2x3x2`, red/yellow/blue wings `1x5x3` at `(19,8)`, and tail `2x4x1` at `(22,1)`.
+        // @derived net/minecraft/client/model/ParrotModel.createBodyLayer
+        let boxes: [[i32; 8]; 5] = [
+            [2, 8, -1, 16, -1, 3, 6, 3],   // body
+            [2, 2, -1, 13, -1, 2, 3, 2],   // head
+            [19, 8, -2, 16, -1, 1, 5, 3],  // right_wing
+            [19, 8, 1, 16, -1, 1, 5, 3],   // left_wing
+            [22, 1, -1, 20, 1, 2, 4, 1],   // tail
         ]
         return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_PARROT_X, ENTITY_SHEET_PARROT_Y, sky8, blk8)
     }
