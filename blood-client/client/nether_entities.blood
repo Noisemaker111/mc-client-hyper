@@ -4,6 +4,7 @@
 namespace voxel_client
 
 // Exact Vanilla 1.21.1 (protocol 767) `minecraft:entity_type` protocol IDs for Nether mobs.
+pub const ENTITY_TYPE_BLAZE: i32 = 8
 pub const ENTITY_TYPE_GHAST: i32 = 45
 pub const ENTITY_TYPE_MAGMA_CUBE: i32 = 67
 pub const ENTITY_TYPE_STRIDER: i32 = 103
@@ -21,6 +22,8 @@ pub const ENTITY_SHEET_ZOMBIFIED_PIGLIN_X: u32 = 192u32
 pub const ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y: u32 = 1_480u32
 pub const ENTITY_SHEET_STRIDER_X: u32 = 256u32
 pub const ENTITY_SHEET_STRIDER_Y: u32 = 1_480u32
+pub const ENTITY_SHEET_BLAZE_X: u32 = 320u32
+pub const ENTITY_SHEET_BLAZE_Y: u32 = 1_480u32
 
 /// Blits real Mojang 1.21.1 Nether mob entity texture sheets straight from `1.21.1/client.jar`.
 /// @derived net/minecraft/client/renderer/entity/GhastRenderer & MagmaCubeRenderer & WitherSkeletonRenderer & PiglinRenderer & StriderRenderer
@@ -39,6 +42,7 @@ pub fn blit_nether_entity_sheets(
         ("assets/minecraft/textures/entity/skeleton/wither_skeleton.png", ENTITY_SHEET_WITHER_SKELETON_X, ENTITY_SHEET_WITHER_SKELETON_Y, 64u32, 32u32),
         ("assets/minecraft/textures/entity/piglin/zombified_piglin.png", ENTITY_SHEET_ZOMBIFIED_PIGLIN_X, ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/strider/strider.png", ENTITY_SHEET_STRIDER_X, ENTITY_SHEET_STRIDER_Y, 64u32, 128u32),
+        ("assets/minecraft/textures/entity/blaze.png", ENTITY_SHEET_BLAZE_X, ENTITY_SHEET_BLAZE_Y, 64u32, 32u32),
     ]
     for si in 0u64..sheets.len() {
         let (path, dx, dy, mw, mh) = sheets[si]
@@ -149,6 +153,23 @@ priv fn emit_ghast(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity
     q
 }
 
+/// Emits Blaze (`BlazeModel`, `BlazeRenderer.getBlockLightLevel=15`): 8x8x8 head + 12 orbiting rods.
+/// @derived net/minecraft/client/model/BlazeModel.createBodyLayer & net/minecraft/client/renderer/entity/BlazeRenderer
+priv fn emit_blaze(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity) -> u64 {
+    let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, 1.0f32)
+    let q = emit_nether_uv_box(mut verts, mut inds, p, [0, 0, -4, -4, -4, 8, 8, 8], ENTITY_SHEET_BLAZE_X, ENTITY_SHEET_BLAZE_Y, 0u8, 180u8, false)
+    let rods: [[i32; 3]; 12] = [
+        [9, -2, 0], [-11, -2, 0], [0, -2, 9], [0, -2, -11],
+        [5, 2, 5], [-7, 2, 5], [5, 2, -7], [-7, 2, -7],
+        [4, 11, 2], [-6, 11, -4], [-4, 11, 4], [2, 11, -6],
+    ]
+    for ri in 0u64..12u64 {
+        let r = rods[ri]
+        q += emit_nether_uv_box(mut verts, mut inds, p, [0, 16, r[0u64], r[1u64], r[2u64], 2, 8, 2], ENTITY_SHEET_BLAZE_X, ENTITY_SHEET_BLAZE_Y, 0u8, 180u8, false)
+    }
+    q
+}
+
 /// Emits Magma Cube (`LavaSlimeModel`, `MagmaCubeRenderer.getBlockLightLevel=15`): 8 slices + core.
 /// @derived net/minecraft/client/model/LavaSlimeModel.createBodyLayer
 priv fn emit_magma_cube(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity) -> u64 {
@@ -204,7 +225,7 @@ pub fn append_nether_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         let et = ent.entity_type
-        if et != ENTITY_TYPE_GHAST && et != ENTITY_TYPE_MAGMA_CUBE && et != ENTITY_TYPE_STRIDER
+        if et != ENTITY_TYPE_BLAZE && et != ENTITY_TYPE_GHAST && et != ENTITY_TYPE_MAGMA_CUBE && et != ENTITY_TYPE_STRIDER
             && et != ENTITY_TYPE_WITHER_SKELETON && et != ENTITY_TYPE_ZOMBIFIED_PIGLIN
         {
             continue
@@ -215,7 +236,9 @@ pub fn append_nether_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
         let (sl, bl) = world.get_light(bx, by, bz)
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
-        let q = if et == ENTITY_TYPE_GHAST {
+        let q = if et == ENTITY_TYPE_BLAZE {
+            emit_blaze(mut mesh.vertices, mut mesh.indices, ent)
+        } else if et == ENTITY_TYPE_GHAST {
             emit_ghast(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
         } else if et == ENTITY_TYPE_MAGMA_CUBE {
             emit_magma_cube(mut mesh.vertices, mut mesh.indices, ent)

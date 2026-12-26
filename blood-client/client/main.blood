@@ -291,7 +291,6 @@ priv struct HeadlessConfig {
     show_f3: bool
     enable_shadows: bool
     demo_edit: bool
-    gameplay_script_path: str
     out_path: str
     width: u32
     height: u32
@@ -339,7 +338,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let show_f3 = cfg.show_f3
     let enable_shadows = cfg.enable_shadows
     let demo_edit = cfg.demo_edit
-    let gameplay_script_path = cfg.gameplay_script_path
     let out_path = cfg.out_path
     let width = cfg.width
     let height = cfg.height
@@ -734,9 +732,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
             if !conn.poll_step(mut world, 10_000_000u64) { break }
         }
     }
-    if !gameplay_script_path.is_empty() && alive {
-        let _ = run_gameplay_script(gameplay_script_path, mut conn, mut world, assets.registry, mut phys)
-    }
 
     let ack_count = conn.ack_block_changes
     let pkt_in = conn.packets_in
@@ -775,7 +770,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let rem_crack_stage = conn.remote_crack_stage
     let respawn_cnt = conn.respawn_count
     let live_container = conn.container.clone_snapshot()
-    let live_boss_bar = conn.boss_bar.clone_snapshot(); let live_mob_effects = conn.mob_effects
+    let live_boss_bar = conn.boss_bar.clone_snapshot(); let live_mob_effects = conn.mob_effects; let live_speed_amp = live_mob_effects.speed_amp
     let live_rain_level = conn.rain_level
     let live_thunder_level = conn.thunder_level
     let live_weather_events = conn.weather_events_received
@@ -890,10 +885,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
     let no_tool_tiles: [u32] = []
     let held_item_opt = resolve_held_item_synced(selected_slot, live_container, no_tool_tiles)
-    let held_light = match held_item_opt {
-        .Some(hi) => compute_held_light_params(cam, hi, live_container.hotbar_item(selected_slot)),
-        .None => HeldLightParams.none(),
-    }
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
     let has_offhand_shield = live_container.player_slots.len() > 45u64 && live_container.player_slots[45u64].item_id == 1_162
     let offhand_item_id = if live_container.player_slots.len() > 45u64 && !live_container.player_slots[45u64].is_empty() { live_container.player_slots[45u64].item_id } else { 0 }
@@ -912,26 +903,23 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let eye_in_water = eye_blk >= 80u16 && eye_blk <= 95u16
     let eye_in_lava = eye_blk >= 96u16 && eye_blk <= 111u16
-    let eye_in_portal = eye_blk == 5_864u16 || eye_blk == 5_865u16
     let held_item_id = live_container.hotbar_item(selected_slot).item_id
     let is_scoping = live_using_item && held_item_id == 933
     let is_drawing_bow = live_using_item && held_item_id == 801
     if is_scoping {
         // Mojang GameRenderer.getFov: spyglass multiplies FOV by 0.1
-        cam.fov_y_rad = 0.122181f32
+        cam.fov_y_rad = cam.fov_y_rad * 0.1f32
     } else if is_drawing_bow {
         // Mojang AbstractClientPlayer.getFieldOfViewModifier: full-draw bow multiplies FOV by 0.85
-        cam.fov_y_rad = 1.04523f32
+        cam.fov_y_rad = cam.fov_y_rad * 0.85f32
     } else if eye_in_water || eye_in_lava {
-        cam.fov_y_rad = 1.0471976f32
-    } else if got_hp && live_health <= 0.0f32 {
-        cam.fov_y_rad = 1.18757f32
+        // Mojang GameRenderer.getFov: submerged FOV scales from 70 deg to 60 deg (60/70)
+        cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
     } else if live_mob_effects.has(MOB_EFFECT_SPEED) && !live_using_item {
-        cam.fov_y_rad = 1.3400f32
-    } else if eye_in_portal {
-        // Mojang GameRenderer.renderLevel portal spinningEffectIntensity scale(1/f, f, 1)
-        cam.fov_y_rad = 1.19918f32
-        cam.aspect = cam.aspect * 1.0143f32
+        // Mojang AbstractClientPlayer.getFieldOfViewModifier: (speed / 0.1 + 1) / 2
+        let amp = if live_speed_amp >= 0i8 { live_speed_amp.to_i32() } else { 0 }
+        let speed_mult = 1.0f32 + 0.2f32 * (amp + 1).to_f32()
+        cam.fov_y_rad = cam.fov_y_rad * ((speed_mult + 1.0f32) * 0.5f32)
     }
     let use_dynamic_sky = time_of_day_override >= 0i64 || got_wire_time
     let sky = compute_sky_cycle(effective_tod, live_rain_level)
@@ -940,10 +928,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let rd_chunks = if live_server_vd >= 2u32 && live_server_vd <= 32u32 { live_server_vd } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
     let atmo0 = apply_vanilla_atmosphere_to_gpu(dimension_atmosphere_with_time(active_dim, eye_bi, sky), active_dim, eye_bi, effective_tod, live_rain_level, live_thunder_level, rd_chunks)
     let (atmo, uw_fs, uw_fe, sr_r, sr_g, sr_b, sr_a) = apply_camera_fog_and_underwater(atmo0, active_dim, eye_bi, effective_tod, rd_chunks, cam.forward().x, eye_in_water)
-    if eye_in_water && live_mob_effects.has(MOB_EFFECT_NIGHT_VISION) {
-        atmo.fog_r = atmo.fog_r * 1.235f32; atmo.fog_g = atmo.fog_g * 1.235f32; atmo.fog_b = atmo.fog_b * 1.235f32
-        atmo.sky_zenith_r = atmo.fog_r; atmo.sky_zenith_g = atmo.fog_g; atmo.sky_zenith_b = atmo.fog_b
-    }
     if sr_a > 0.001f32 { sky.twilight_factor = sr_a; sky.sun_tint_r = sr_r; sky.sun_tint_g = sr_g; sky.sun_tint_b = sr_b }
     if !enable_shadows { atmo.shadow_strength = 0.0f32 }
     let use_shadows = enable_shadows && atmo.shadow_strength > 0.001f32
@@ -966,7 +950,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         ).normalize_or_zero()
     }
 
-    let uniforms = pack_frame_uniforms_gpu(cam, sun_dir, fog_start, fog_end, atmo, sky, held_light, live_rain_level, 0.75f32, live_thunder_level); stamp_uniforms_night_vision(mut uniforms, live_mob_effects)
+    let uniforms = pack_frame_uniforms_gpu(cam, sun_dir, fog_start, fog_end, atmo, sky, live_rain_level, 0.75f32, live_thunder_level); stamp_uniforms_night_vision(mut uniforms, live_mob_effects)
     let empty_pix: [u8; 4] = [0u8; 4]
     bk.stamp_scene(uniforms.view_of(), empty_pix)
 
@@ -1040,7 +1024,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
                 up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
             })
             let _ = push_draw_lists_3pass(world, b_cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
-            let b_uni = pack_frame_uniforms_gpu(b_cam, sun_dir, fog_start, fog_end, atmo, sky, held_light, live_rain_level, 0.75f32, live_thunder_level)
+            let b_uni = pack_frame_uniforms_gpu(b_cam, sun_dir, fog_start, fog_end, atmo, sky, live_rain_level, 0.75f32, live_thunder_level)
             let b_rc = WgpuHost.render_only(b_uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
             if b_rc != 0 {
                 write_line("error: bench render_only failed at frame $f with code $b_rc")
@@ -1108,7 +1092,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
     write_line("  adapter:       $adapter (${width}x${height}) shadows=${use_shadows}")
     write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} multiparts=${assets.registry.multipart_models_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} enderman_tex=${assets.has_real_enderman} chest_3d=${assets.has_real_chest} moon_tex=${assets.has_real_moon} particle_tex=${assets.has_real_particles} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
-    write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) day=${sky.day_factor} twilight=${sky.twilight_factor} stars=${sky.star_brightness} sky_scale=${sky.sky_light_scale} moon_phase=${sky.moon_phase} held_light=${held_light.intensity} particles=${part_total} (flame=${part_flames} smoke=${part_smoke} portal=${part_portals}) nameplates=${nameplate_count} chat_loopback=${chat_loopback_ok}")
+    write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) day=${sky.day_factor} twilight=${sky.twilight_factor} stars=${sky.star_brightness} sky_scale=${sky.sky_light_scale} moon_phase=${sky.moon_phase} particles=${part_total} (flame=${part_flames} smoke=${part_smoke} portal=${part_portals}) nameplates=${nameplate_count} chat_loopback=${chat_loopback_ok}")
     write_line("  boss_weather:  boss_bar=${boss_active_log} ('${boss_title_log}' hp=${boss_hp_log}) crystal_beam_tris=${world.beams_tris} rain=${live_rain_level} thunder=${live_thunder_level} weather_events=${live_weather_events} weather_cols=${weather_cols} (snow=${weather_snow_cols})")
     let dragon_found = false
     let dragon_x = 0.0f64
@@ -1453,10 +1437,6 @@ priv fn run_interactive_window_client(
 
         let no_tool_tiles: [u32] = []
         let held_item_opt = resolve_held_item_synced(selected_slot, conn.container, no_tool_tiles)
-        let held_light = match held_item_opt {
-            .Some(hi) => compute_held_light_params(cam, hi, conn.container.hotbar_item(selected_slot)),
-            .None => HeldLightParams.none(),
-        }
         let has_offhand_shield = conn.container.player_slots.len() > 45u64 && conn.container.player_slots[45u64].item_id == 1_162
         let has_mainhand_shield = conn.container.hotbar_item(selected_slot).item_id == 1_162
         let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield, has_mainhand_shield, false, 0u32)
@@ -1528,16 +1508,16 @@ priv fn run_interactive_window_client(
 
         let live_held_id = conn.container.hotbar_item(selected_slot).item_id
         if conn.self_using_item && live_held_id == 933 {
-            cam.fov_y_rad = 0.12217305f32
+            cam.fov_y_rad = cam.fov_y_rad * 0.1f32
         } else if conn.self_using_item && live_held_id == 801 {
-            cam.fov_y_rad = 1.04523f32
+            cam.fov_y_rad = cam.fov_y_rad * 0.85f32
         } else if is_water_state(eye_blk) || is_lava_state(eye_blk) {
-            cam.fov_y_rad = 1.0471976f32
+            cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
         }
         let (fog_s0, fog_e0) = compute_vanilla_gpu_fog_range(world.dimension, rd_chunks, conn.boss_bar.active && world.dimension == DIM_END)
         let (fog_s1, fog_e1, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, apply_thunder_darkening(atmo, conn.thunder_level), assets.registry.biomes.colors_for(eye_bi))
         let (atmo_eff1, fog_s, fog_e) = apply_fluid_and_effect_fog(atmo_eff0, fog_s1, fog_e1, world.dimension, eye_blk, conn.mob_effects, conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8)
-        let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, apply_night_vision_atmo(conn.combat.has_night_vision, atmo_eff1), sky, held_light, conn.rain_level, anim_time_sec, conn.thunder_level)
+        let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, apply_night_vision_atmo(conn.combat.has_night_vision, atmo_eff1), sky, conn.rain_level, anim_time_sec, conn.thunder_level)
         stamp_uniforms_night_vision(mut uni, conn.mob_effects)
         let prc = WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
         if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
@@ -1599,7 +1579,6 @@ pub fn main() -> u8 {
         let show_f3 = false
         let enable_shadows = false
         let demo_edit = false
-        let gameplay_script_path: str = ""
         let window_mode = false
         let force_headless = false
 
@@ -1621,9 +1600,6 @@ pub fn main() -> u8 {
             } else if a == "--demo-edit" {
                 demo_edit = true
                 i += 1u64
-            } else if a == "--gameplay-script" && i + 1u64 < args.len() {
-                gameplay_script_path = args[i + 1u64].clone()
-                i += 2u64
             } else if a == "--wait-respawn" {
                 wait_respawn = true
                 i += 1u64
@@ -1764,7 +1740,6 @@ pub fn main() -> u8 {
             }
         }
 
-        if maybe_run_truth_probe(args) is .Some(rc) { return rc }
         if verify_audio_only && connect_host.is_empty() {
             let .Some(arep) = verify_local_mojang_ogg_sounds(assets_dir) else {
                 write_line("error: no local Minecraft assets index found for --verify-audio")
@@ -1819,7 +1794,6 @@ pub fn main() -> u8 {
                 show_f3,
                 enable_shadows,
                 demo_edit,
-                gameplay_script_path,
                 out_path,
                 width,
                 height,
