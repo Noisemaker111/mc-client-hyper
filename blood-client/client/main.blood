@@ -1264,7 +1264,7 @@ priv fn run_interactive_window_client(
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let break_bursts: Vec<BreakParticleBurst> = []
     let prev_atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
-    let sound_bank = load_interactive_sound_bank(); let prev_snd_events: u64 = 0u64; let paused = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64
+    let sound_bank = load_interactive_sound_bank(); let prev_snd_events: u64 = 0u64; let paused = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
 
     loop {
         let st = poll_win32_window()
@@ -1430,9 +1430,14 @@ priv fn run_interactive_window_client(
                     }
                 } else if ent_hit.is_none() {
                     mining.trigger_swing()
+                    local_using_item = true
                     if connected && conn.phase == ClientPhase.Play { connected = conn.send_use_item(0, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()) }
                 }
             }
+        }
+        if local_using_item && (!st.rmb_held || ui_open) {
+            local_using_item = false
+            if connected && conn.phase == ClientPhase.Play { connected = conn.send_release_use_item() }
         }
 
         if world.has_item_entities() { world.entities_dirty = true }
@@ -1459,7 +1464,8 @@ priv fn run_interactive_window_client(
         }
         let has_offhand_shield = conn.container.player_slots.len() > 45u64 && conn.container.player_slots[45u64].item_id == 1_162
         let has_mainhand_shield = conn.container.hotbar_item(selected_slot).item_id == 1_162
-        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield, has_mainhand_shield, false, 0u32)
+        let active_using_item = conn.self_using_item || local_using_item
+        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield, has_mainhand_shield, active_using_item, 0u32)
 
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
             last_pos_send_ns = now
@@ -1524,7 +1530,7 @@ priv fn run_interactive_window_client(
             cursor_x: st.cursor_x.to_f32(),
             cursor_y: st.cursor_y.to_f32(),
             target_hit: target_after, blocks_broken, blocks_placed,
-        }, conn.combat.player_dead, eye_blk, feet_in_fire, conn.self_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, conn.thunder_level * 0.42f32, assets.registry)
+        }, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, conn.thunder_level * 0.42f32, assets.registry)
 
         let live_held_id = conn.container.hotbar_item(selected_slot).item_id
         if conn.self_using_item && live_held_id == 933 {
