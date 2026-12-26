@@ -361,55 +361,89 @@ priv fn bake_hanging_sign_states(
     sid: u16,
 ) -> (u16, u64) {
     let is_wall = bname.ends_with("_wall_hanging_sign")
-    let wood_tex = if bname.starts_with("spruce_") {
-        "block/stripped_spruce_log"
+    let wood_name = if bname.starts_with("spruce_") {
+        "spruce"
     } else if bname.starts_with("birch_") {
-        "block/stripped_birch_log"
+        "birch"
     } else if bname.starts_with("jungle_") {
-        "block/stripped_jungle_log"
+        "jungle"
     } else if bname.starts_with("acacia_") {
-        "block/stripped_acacia_log"
+        "acacia"
     } else if bname.starts_with("dark_oak_") {
-        "block/stripped_dark_oak_log"
+        "dark_oak"
     } else if bname.starts_with("cherry_") {
-        "block/stripped_cherry_log"
+        "cherry"
     } else if bname.starts_with("mangrove_") {
-        "block/stripped_mangrove_log"
+        "mangrove"
     } else if bname.starts_with("crimson_") {
-        "block/stripped_crimson_stem"
+        "crimson"
     } else if bname.starts_with("warped_") {
-        "block/stripped_warped_stem"
+        "warped"
     } else if bname.starts_with("bamboo_") {
-        "block/stripped_bamboo_block"
+        "bamboo"
     } else {
-        "block/stripped_oak_log"
+        "oak"
     }
-    let (wood_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, wood_tex, TINT_NONE)
+    let hs_tex = "entity/signs/hanging/${wood_name}"
+    // `HangingSignRenderer.createHangingSignLayer()` (64x32): board front `(2,14,14,10)`, plank `(4,4,16,2)`.
+    let board_tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, hs_tex.clone(), 2u32, 14u32, 14u32, 10u32)
+    let plank_tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, hs_tex, 4u32, 4u32, 16u32, 2u32)
     let (chain_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/chain", TINT_NONE)
-    let f_wood = be_face(wood_tile)
-    let f_chain = be_face(if chain_tile != 0u32 { chain_tile } else { wood_tile })
-    let es = elements.len().to_u32()
-    elements.push(be_elem_px(1u32, 0u32, 7u32, 15u32, 10u32, 9u32, 0, f_wood, f_wood, f_wood, f_wood, f_wood, f_wood))
-    elements.push(be_elem_px(3u32, 10u32, 7u32, 5u32, 16u32, 9u32, 0, f_chain, f_chain, f_chain, f_chain, f_chain, f_chain))
-    elements.push(be_elem_px(11u32, 10u32, 7u32, 13u32, 16u32, 9u32, 0, f_chain, f_chain, f_chain, f_chain, f_chain, f_chain))
-    let mid = models.len().to_u16()
-    models.push(BakedBlockModel {
-        render_pass: PASS_CUTOUT, shape_kind: SHAPE_ELEMENTS,
-        is_solid_collider: false, is_opaque_occluder: false,
-        light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
-        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
-        tile_up: wood_tile, tile_down: wood_tile,
-        tile_east: wood_tile, tile_west: wood_tile,
-        tile_south: wood_tile, tile_north: wood_tile,
-        overlay_side_tile: 0u32, elem_start: es, elem_count: 3u32,
-    })
+    let f_board = be_face(board_tile)
+    let f_plank = be_face(if plank_tile != 0u32 { plank_tile } else { board_tile })
+    let f_chain = be_face(if chain_tile != 0u32 { chain_tile } else { board_tile })
+    let rot_ys: [i32; 4] = [0, 90, 180, 270]
+    let rot_mids: Vec<u16> = []
+    for ri in 0u64..4u64 {
+        let ry = rot_ys[ri]
+        let es = elements.len().to_u32()
+        elements.push(be_elem_px(1u32, 0u32, 7u32, 15u32, 10u32, 9u32, ry, f_board, f_board, f_board, f_board, f_board, f_board))
+        elements.push(be_elem_px(3u32, 10u32, 7u32, 5u32, 16u32, 9u32, ry, f_chain, f_chain, f_chain, f_chain, f_chain, f_chain))
+        elements.push(be_elem_px(11u32, 10u32, 7u32, 13u32, 16u32, 9u32, ry, f_chain, f_chain, f_chain, f_chain, f_chain, f_chain))
+        let ec = 3u32
+        if is_wall {
+            elements.push(be_elem_px(0u32, 14u32, 6u32, 16u32, 16u32, 10u32, ry, f_plank, f_plank, f_plank, f_plank, f_plank, f_plank))
+            ec = 4u32
+        }
+        let m = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: PASS_CUTOUT, shape_kind: SHAPE_ELEMENTS,
+            is_solid_collider: false, is_opaque_occluder: false,
+            light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            tile_up: board_tile, tile_down: board_tile,
+            tile_east: board_tile, tile_west: board_tile,
+            tile_south: board_tile, tile_north: board_tile,
+            overlay_side_tile: 0u32, elem_start: es, elem_count: ec,
+        })
+        rot_mids.push(m)
+    }
     let count: u16 = if is_wall { 8u16 } else { 64u16 }
-    let base = if sid >= 1u16 { sid - 1u16 } else { sid }
+    // `WallHangingSignBlock`: `facing[4] (N,S,W,E) x waterlogged[2]`, default `facing=north, waterlogged=false` (offset 1).
+    // `CeilingHangingSignBlock`: `attached[2] x rotation[16] x waterlogged[2]`, default `attached=false, rot=0, waterlogged=false` (offset 33).
+    let base = if is_wall {
+        if sid >= 1u16 { sid - 1u16 } else { sid }
+    } else {
+        if sid >= 33u16 { sid - 33u16 } else { sid }
+    }
     for off in 0u16..count {
         let s = (base + off).to_u64()
-        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+        if s >= VANILLA_BLOCK_STATE_COUNT { continue }
+        let r_idx: u64 = if is_wall {
+            // facing: 0=N(0), 1=S(180), 2=W(270), 3=E(90)
+            match (off / 2u16) % 4u16 {
+                0u16 => 0u64,
+                1u16 => 2u64,
+                2u16 => 3u64,
+                _ => 1u64,
+            }
+        } else {
+            let rot16 = ((off / 2u16) % 16u16).to_u64()
+            (((rot16 + 2u64) % 16u64) / 4u64) % 4u64
+        }
+        state_to_model[s] = rot_mids[r_idx]
     }
-    (mid, count.to_u64())
+    (rot_mids[0u64], count.to_u64())
 }
 
 /// Bakes `decorated_pot` (`DecoratedPotRenderer`: 14x16x14 terracotta body + 8x3x8 neck).
