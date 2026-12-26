@@ -1278,15 +1278,16 @@ priv fn run_interactive_window_client(
             if conn.pos_synced_from_server {
                 conn.pos_synced_from_server = false
                 let sx = conn.player_x.to_f32(); let sy = conn.player_y.to_f32(); let sz = conn.player_z.to_f32()
-                let safe_y = if world.loaded_chunks.len() > 0u64 { find_surface_y(world, assets.registry, floor_f32_to_i32(sx), floor_f32_to_i32(sy), floor_f32_to_i32(sz)) } else { sy }
-                phys.feet_pos = math.Vec3.new(sx, safe_y, sz)
+                phys.feet_pos = math.Vec3.new(sx, sy, sz)
                 phys.vel = math.Vec3.ZERO
+                let yr = conn.player_yaw * 0.017453292f32
+                let pr = conn.player_pitch * 0.017453292f32
+                let cp = std.f32.cos(pr)
+                let look_dir = math.Vec3.new(-std.f32.sin(yr) * cp, -std.f32.sin(pr), std.f32.cos(yr) * cp)
+                cam = Camera.look_at(phys.eye_pos(), phys.eye_pos().add(look_dir), cur_w, cur_h)
                 if !placed_from_server {
-                    cam = Camera.look_at(phys.eye_pos(), math.Vec3.new(sx + 8.0f32, safe_y + 1.2f32, sz + 8.0f32), cur_w, cur_h)
                     let _ = conn.send_set_held_item(selected_slot)
                     placed_from_server = true
-                } else {
-                    cam.position = phys.eye_pos()
                 }
             }
             if conn.combat.has_pending_vel { phys.vel = conn.combat.pending_vel; conn.combat.has_pending_vel = false }
@@ -1404,8 +1405,10 @@ priv fn run_interactive_window_client(
                         if !player_aabb_intersects_block(phys.feet_pos, tx, ty, tz) {
                             mining.trigger_swing()
                             let held_it = conn.container.hotbar_item(selected_slot)
-                            if !held_it.is_empty() { let (_tt, blk_st) = vanilla_item_visual(held_it.item_id); if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st) } }
-                            blocks_placed += 1u64
+                            if !held_it.is_empty() {
+                                let (_tt, blk_st) = vanilla_item_visual(held_it.item_id)
+                                if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st); blocks_placed += 1u64 }
+                            }
                             if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
                         }
                     }
@@ -1506,10 +1509,19 @@ priv fn run_interactive_window_client(
             target_hit: target_after, blocks_broken, blocks_placed,
         }, conn.combat.player_dead, eye_blk, feet_in_fire, conn.self_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, conn.thunder_level * 0.42f32, assets.registry)
 
+        let live_held_id = conn.container.hotbar_item(selected_slot).item_id
+        if conn.self_using_item && live_held_id == 933 {
+            cam.fov_y_rad = 0.12217305f32
+        } else if conn.self_using_item && live_held_id == 801 {
+            cam.fov_y_rad = 1.038471f32
+        } else if is_water_state(eye_blk) || is_lava_state(eye_blk) {
+            cam.fov_y_rad = 1.0471976f32
+        }
         let (fog_s0, fog_e0) = compute_vanilla_gpu_fog_range(world.dimension, rd_chunks, conn.boss_bar.active && world.dimension == DIM_END)
         let (fog_s1, fog_e1, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, apply_thunder_darkening(atmo, conn.thunder_level), assets.registry.biomes.colors_for(eye_bi))
-        let (fog_s, fog_e, atmo_eff1) = apply_lava_fog(is_lava_state(eye_blk), fog_s1, fog_e1, atmo_eff0)
+        let (atmo_eff1, fog_s, fog_e) = apply_fluid_and_effect_fog(atmo_eff0, fog_s1, fog_e1, world.dimension, eye_blk, conn.mob_effects, conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8)
         let uni = pack_frame_uniforms_gpu(cam, active_sun, fog_s, fog_e, apply_night_vision_atmo(conn.combat.has_night_vision, atmo_eff1), sky, held_light, conn.rain_level, anim_time_sec, conn.thunder_level)
+        stamp_uniforms_night_vision(mut uni, conn.mob_effects)
         let prc = WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
         if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
         frames_in_window += 1u64
