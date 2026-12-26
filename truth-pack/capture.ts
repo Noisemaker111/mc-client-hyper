@@ -134,6 +134,7 @@ class WireTapProxy {
   private server: net.Server;
   public configFrames: Buffer[] = [];
   public playFrames: { scene: string; packetId: number; rawFrame: Buffer }[] = [];
+  public c2sPlayFrames: { scene: string; packetId: number; rawFrame: Buffer; s2cSeq: number }[] = [];
   public sceneFrameMarks: Record<string, number> = {};
   public currentScene = "join";
   public c2sCount = 0;
@@ -195,6 +196,9 @@ class WireTapProxy {
             phase = "config";
           } else if (phase === "config" && id === 0x03) {
             phase = "play";
+          } else if (phase === "play") {
+            const uncompressedFrame = Buffer.concat([writeVarInt(data.length), data]);
+            this.c2sPlayFrames.push({ scene: this.currentScene, packetId: id, rawFrame: uncompressedFrame, s2cSeq: this.playFrames.length });
           }
         } else {
           this.s2cCount++;
@@ -2169,12 +2173,14 @@ function convertRdcToZipXml(rdcPath: string): { xmlPath: string; zipPath: string
 async function main() {
   const longJob = path.join(os.homedir(), "Projects/tokens-and-context/tools/long-job.mjs"); if (fs.existsSync(longJob)) await (await import(longJob)).longJob();
   const args = process.argv.slice(2);
+  const gameplayOnly = args.includes("--gameplay-only");
   const rawDirArg = args.includes("--raw-dir") ? args[args.indexOf("--raw-dir") + 1] : DEFAULT_RAW_DIR;
   const seedArg = args.includes("--seed") ? args[args.indexOf("--seed") + 1] : "42";
   const rawDir = path.resolve(rawDirArg);
   const gpuDir = path.join(rawDir, "gpu");
   const stateDir = path.join(rawDir, "state");
   const wireDir = path.join(rawDir, "wire");
+  const gpDir = path.join(rawDir, "gameplay");
 
   const clientJar = path.join(GAME_DIR, "client.jar");
   const serverJar = path.join(GAME_DIR, "server.jar");
@@ -2187,10 +2193,13 @@ async function main() {
   if (actualClientSha1 !== EXPECTED_CLIENT_SHA1) throw new Error(`client.jar SHA-1 mismatch: ${actualClientSha1}`);
   if (actualServerSha1 !== EXPECTED_SERVER_SHA1) throw new Error(`server.jar SHA-1 mismatch: ${actualServerSha1}`);
 
-  fs.rmSync(rawDir, { recursive: true, force: true });
+  if (!gameplayOnly) {
+    fs.rmSync(rawDir, { recursive: true, force: true });
+  }
   fs.mkdirSync(gpuDir, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true });
   fs.mkdirSync(wireDir, { recursive: true });
+  fs.mkdirSync(gpDir, { recursive: true });
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-stock-cap-"));
   const libs = collectClientLibs(libsDir);
@@ -2205,6 +2214,7 @@ async function main() {
     // =========================================================================
     // PHASE A: Real Stock Minecraft 1.21.1 Menus (TitleScreen + OptionsScreen)
     // =========================================================================
+    if (!gameplayOnly) {
     console.log("[capture] Phase A: Launching hidden stock Minecraft 1.21.1 client for Title & Options menus...");
     const menuGameDir = path.join(tmpDir, "client-menus");
     writeClientOptions(menuGameDir);
@@ -2250,6 +2260,7 @@ async function main() {
         killProcessTree(null, path.basename(tmpDir));
       }
     }
+    } // end if (!gameplayOnly)
 
     // =========================================================================
     // PHASE B: Real Stock 1.21.1 Server + Passive Wire Tap + Hidden Stock Client
@@ -2383,6 +2394,183 @@ async function main() {
       srvCmd("time set 6000");
       srvCmd("weather clear 999999");
       await ctrlB.send("WAIT_TICKS\t120"); // let transient join toast fade cleanly
+
+      if (gameplayOnly) {
+        console.log("[capture] --gameplay-only: Recording 6 real Stock 1.21.1 C2S+S2C interactive gameplay rounds...");
+        const gpRounds: any[] = [];
+        const runRound = async (name: string, eye: [number, number, number], look: [number, number, number], rawInputs: any[], setup: () => Promise<void>, action: () => Promise<void>) => {
+          proxy.currentScene = `gp_setup_${name}`;
+          await setup();
+          await syncServer();
+          await ctrlB.send("WAIT_TICKS\t6");
+          const s2cStart = proxy.playFrames.length;
+          const c2sStart = proxy.c2sPlayFrames.length;
+          proxy.currentScene = name;
+          await action();
+          await syncServer();
+          await ctrlB.send("WAIT_TICKS\t6");
+          const s2cEnd = proxy.playFrames.length;
+          const c2sEnd = proxy.c2sPlayFrames.length;
+          const c2sSlice = proxy.c2sPlayFrames.slice(c2sStart, c2sEnd);
+          gpRounds.push({
+            name,
+            eye,
+            look,
+            raw_inputs: rawInputs,
+            s2c_pre_end: s2cStart,
+            s2c_post_end: s2cEnd,
+            c2s_packets: c2sSlice.map((f) => ({
+              id: f.packetId,
+              raw_b64: f.rawFrame.toString("base64"),
+            })),
+          });
+          console.log(`[capture]   round ${name}: s2c_pre=${s2cStart} s2c_delta=${s2cEnd - s2cStart} c2s=${c2sSlice.length} ids=[${[...new Set(c2sSlice.map((x) => "0x" + x.packetId.toString(16)))].join(",")}]`);
+        };
+
+        // 1. Block break (dirt at 8,79,11)
+        await runRound(
+          "gp_break_block",
+          [8.5, 80.62, 8.5],
+          [0.0, -0.34202, 0.939693],
+          [{ tick: 1, action: "mouse_left", down: true }, { tick: 19, action: "mouse_left", down: false }],
+          async () => {
+            srvCmd("clear TruthRecorder");
+            srvCmd("fill 6 78 6 12 78 14 minecraft:grass_block");
+            srvCmd("fill 6 79 6 12 83 14 minecraft:air");
+            srvCmd("setblock 8 79 11 minecraft:dirt");
+            srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 20");
+          },
+          async () => {
+            await ctrlB.send(`RECORD_BREAK\t8\t79\t11\t18\t${path.join(gpDir, "gp_break_block.jsonl")}`);
+          },
+        );
+
+        // 2. Block place (cobblestone on top of 8,78,11 -> 8,79,11)
+        await runRound(
+          "gp_place_block",
+          [8.5, 80.62, 8.5],
+          [0.0, -0.60, 0.80],
+          [{ tick: 1, action: "mouse_right", down: true }, { tick: 2, action: "mouse_right", down: false }],
+          async () => {
+            srvCmd("clear TruthRecorder");
+            srvCmd("setblock 8 79 11 minecraft:air");
+            srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:cobblestone 16");
+            srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 36.87");
+            await ctrlB.send("SELECT_SLOT\t0");
+          },
+          async () => {
+            await ctrlB.send("USE_BLOCK\t8\t78\t11");
+          },
+        );
+
+        // 3. Melee attack mob (diamond_sword vs zombie at 8.5, 79.0, 10.5)
+        await runRound(
+          "gp_melee_attack",
+          [8.5, 80.62, 8.5],
+          [0.0, 0.0, 1.0],
+          [{ tick: 1, action: "mouse_left", down: true }, { tick: 2, action: "mouse_left", down: false }],
+          async () => {
+            srvCmd("kill @e[type=minecraft:zombie]");
+            srvCmd("clear TruthRecorder");
+            srvCmd("setblock 8 79 11 minecraft:air");
+            srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:diamond_sword 1");
+            srvCmd("summon minecraft:zombie 8.5 79.0 10.5 {NoAI:1b,Silent:1b}");
+            srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 0");
+            await ctrlB.send("SELECT_SLOT\t0");
+            await ctrlB.send("WAIT_TICKS\t12");
+          },
+          async () => {
+            await ctrlB.send(`ATTACK_ENTITY\tminecraft:zombie\t${path.join(gpDir, "gp_melee_attack.jsonl")}`, 20_000);
+          },
+        );
+        srvCmd("kill @e[type=minecraft:zombie]");
+
+        // 4. Crafting table open + click-craft oak_log -> 4 oak_planks + close
+        await runRound(
+          "gp_craft_planks",
+          [8.5, 80.62, 8.5],
+          [0.0, -0.34202, 0.939693],
+          [
+            { tick: 1, action: "mouse_right", down: true },
+            { tick: 6, action: "screen_click", x: 248, y: 248, button: 0 },
+            { tick: 9, action: "screen_click", x: 270, y: 123, button: 1 },
+            { tick: 12, action: "screen_click", x: 248, y: 248, button: 0 },
+            { tick: 16, action: "screen_click", x: 364, y: 141, button: 0, shift: true },
+            { tick: 20, action: "key_esc" },
+          ],
+          async () => {
+            srvCmd("clear TruthRecorder");
+            srvCmd("setblock 8 79 10 minecraft:crafting_table");
+            srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:oak_log 4");
+            srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 20");
+            await ctrlB.send("SELECT_SLOT\t0");
+          },
+          async () => {
+            await ctrlB.send("USE_BLOCK\t8\t79\t10");
+            await ctrlB.send("WAIT_SCREEN\t*", 15_000);
+            await ctrlB.send("WAIT_TICKS\t3");
+            await ctrlB.send("CLICK_SLOT\t37\t0\tPICKUP");
+            await ctrlB.send("WAIT_TICKS\t3");
+            await ctrlB.send("CLICK_SLOT\t1\t1\tPICKUP");
+            await ctrlB.send("WAIT_TICKS\t3");
+            await ctrlB.send("CLICK_SLOT\t37\t0\tPICKUP");
+            await ctrlB.send("WAIT_TICKS\t4");
+            await ctrlB.send("CLICK_SLOT\t0\t0\tQUICK_MOVE");
+            await ctrlB.send("WAIT_TICKS\t4");
+            await ctrlB.send("CLOSE_SCREEN");
+          },
+        );
+
+        // 5. Hotbar slot switch + chat message
+        await runRound(
+          "gp_hotbar_and_chat",
+          [8.5, 80.62, 8.5],
+          [0.0, 0.0, 1.0],
+          [
+            { tick: 1, action: "hotbar_key", key: 3 },
+            { tick: 3, action: "chat_text", text: "Hello MC Hyper 1.21.1" },
+          ],
+          async () => {
+            srvCmd("clear TruthRecorder");
+            srvCmd("setblock 8 79 10 minecraft:air");
+            await ctrlB.send("SELECT_SLOT\t0");
+          },
+          async () => {
+            await ctrlB.send("SELECT_SLOT\t2");
+            await ctrlB.send("WAIT_TICKS\t2");
+            await ctrlB.send("SEND_CHAT\tHello MC Hyper 1.21.1");
+          },
+        );
+
+        // 6. Shield / item right-click use
+        await runRound(
+          "gp_use_item_shield",
+          [8.5, 80.62, 8.5],
+          [0.0, 0.0, 1.0],
+          [{ tick: 1, action: "mouse_right", down: true }, { tick: 8, action: "mouse_right", down: false }],
+          async () => {
+            srvCmd("clear TruthRecorder");
+            srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:shield 1");
+            await ctrlB.send("SELECT_SLOT\t0");
+          },
+          async () => {
+            await ctrlB.send("START_USE_ITEM");
+            await ctrlB.send("WAIT_TICKS\t6");
+            await ctrlB.send("STOP_USE_ITEM");
+          },
+        );
+
+        proxy.writeConfigWireFile(path.join(gpDir, "gp_config.wire"));
+        proxy.writeWireFile(path.join(gpDir, "gp_session_s2c.wire"));
+        fs.writeFileSync(path.join(gpDir, "gameplay_c2s_s2c.json"), JSON.stringify({
+          schema: "mc-stock-1.21.1-gameplay-c2s-s2c-v1",
+          recorded_at: new Date().toISOString(),
+          rounds: gpRounds,
+        }, null, 2) + "\n");
+        console.log(`[capture] DONE --gameplay-only: recorded ${gpRounds.length} real Stock C2S+S2C gameplay rounds to ${gpDir}`);
+        await ctrlB.send("STOP");
+        return;
+      }
 
       // 1. Overworld Day + Fair Same-Scene FPS Benchmark + 6 real Camera poses
       await ctrlB.send("SET_SCENE_TAG\toverworld_day");
