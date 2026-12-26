@@ -1467,3 +1467,156 @@ pub fn maybe_run_headless_screen(args: [str]) -> Option<u8>
     let _ = WgpuHost.shutdown()
     .Some(if rc == 0 { 0u8 } else { 12u8 })
 }
+
+priv fn trace_find_after(line: str, needle: str) -> Option<u64> {
+    if line.len() < needle.len() { return .None }
+    let lim = line.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= lim {
+        if line[i..(i + needle.len())] == needle { return .Some(i + needle.len()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn trace_json_str(line: str, key: str) -> str {
+    let pat = "\"${key}\":\""
+    let .Some(s0) = trace_find_after(line.clone(), pat) else { return "" }
+    let i = s0
+    while i < line.len() {
+        if line[i..(i + 1u64)] == "\"" { return line[s0..i].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn trace_json_int(line: str, key: str, def_v: i64) -> i64 {
+    let pat = "\"${key}\":"
+    let .Some(s0) = trace_find_after(line.clone(), pat) else { return def_v }
+    let i = s0
+    if i < line.len() && line[i..(i + 1u64)] == "-" { i += 1u64 }
+    while i < line.len() {
+        let ch = line[i..(i + 1u64)]
+        if ch >= "0" && ch <= "9" { i += 1u64 } else { break }
+    }
+    if i <= s0 { return def_v }
+    let parsed: Option<i64> = try std.num.parse_i64(line[s0..i])
+    if parsed is .Some(v) { v } else { def_v }
+}
+
+priv fn trace_json_bool(line: str, key: str) -> bool {
+    let pat = "\"${key}\":true"
+    trace_find_after(line, pat) is .Some(_)
+}
+
+/// Replays raw player inputs (`mouse_left`, `mouse_right`, `screen_click`, `hotbar_key`, `chat_text`, `key_esc`)
+/// through the real client raycasters, GUI slot hit-tester, and Protocol 767 C2S packet senders.
+/// @derived net/minecraft/client/Minecraft.handleKeybinds & net/minecraft/client/gui/screens/inventory/AbstractContainerScreen.mouseClicked
+pub fn run_input_trace_on_conn(
+    mut conn: McClientConn,
+    world: VoxelWorld,
+    reg: BakedRegistry,
+    cam: Camera,
+    width: u32,
+    height: u32,
+    init_slot: u32,
+    trace_path: str,
+) needs { std.sys.Fs, std.sys.Net } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(trace_path)
+    let .Some(content) = raw_opt else { return }
+    let lines = content.split("\n")
+    let digging = false
+    let dig_bx = 0; let dig_by = 0; let dig_bz = 0; let dig_face = 0
+    let dig_start_tick: i64 = 0i64
+    let using_item = false
+    let selected_slot: u32 = init_slot
+    let gui_scale: f32 = if height >= 960u32 { 3.0f32 } else { 2.0f32 }
+    let r2d: f32 = 57.2957795f32
+    for li in 0u64..lines.len() {
+        let line = lines[li].trim()
+        if line.is_empty() { continue }
+        let tick = trace_json_int(line.clone(), "tick", 0i64)
+        let action = trace_json_str(line.clone(), "action")
+        if action == "mouse_left" {
+            let down = trace_json_bool(line.clone(), "down")
+            if down {
+                let b_hit = raycast_world(world, reg, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+                let ent_max_d = if b_hit is .Some(bh) {
+                    let dx = bh.bx.to_f32() + 0.5f32 - cam.position.x
+                    let dy = bh.by.to_f32() + 0.5f32 - cam.position.y
+                    let dz = bh.bz.to_f32() + 0.5f32 - cam.position.z
+                    let bd = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    if bd < ENTITY_REACH_BLOCKS { bd } else { ENTITY_REACH_BLOCKS }
+                } else { ENTITY_REACH_BLOCKS }
+                let e_hit = raycast_entities(world, cam.position, cam.forward(), ent_max_d, conn.entity_id)
+                if e_hit is .Some(eh) {
+                    let _ = conn.send_attack_entity(eh.entity_id, false)
+                } else if b_hit is .Some(bh) {
+                    let _ = conn.send_start_dig(bh.bx, bh.by, bh.bz, bh.face_id)
+                    digging = true; dig_bx = bh.bx; dig_by = bh.by; dig_bz = bh.bz; dig_face = bh.face_id
+                    dig_start_tick = tick
+                }
+            } else if digging {
+                if tick - dig_start_tick >= 10i64 {
+                    let _ = conn.send_finish_dig(dig_bx, dig_by, dig_bz, dig_face)
+                } else {
+                    let _ = conn.send_abort_dig(dig_bx, dig_by, dig_bz, dig_face)
+                }
+                digging = false
+            }
+        } else if action == "mouse_right" {
+            let down = trace_json_bool(line.clone(), "down")
+            if down {
+                let b_hit = raycast_world(world, reg, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
+                if b_hit is .Some(bh) {
+                    let _ = conn.send_place_block(bh.bx, bh.by, bh.bz, bh.face_id, 0.5f32, 0.5f32, 0.5f32)
+                    if bh.state_id == 4_277u16 && !conn.container.is_open() {
+                        conn.container.open_server_window(1u8, WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
+                    }
+                } else {
+                    let main_empty = conn.container.hotbar_item(selected_slot).is_empty()
+                    let off_has = conn.container.player_slots.len() > 45u64 && !conn.container.player_slots[45u64].is_empty()
+                    let hand = if main_empty && off_has { 1 } else { 0 }
+                    let _ = conn.send_use_item(hand, cam.yaw_rad * r2d, cam.pitch_rad * r2d)
+                    using_item = true
+                }
+            } else if using_item {
+                let _ = conn.send_release_use_item()
+                using_item = false
+            }
+        } else if action == "screen_click" {
+            let gx = trace_json_int(line.clone(), "x", -1i64)
+            let gy = trace_json_int(line.clone(), "y", -1i64)
+            let btn = trace_json_int(line.clone(), "button", 0i64)
+            let shift = trace_json_bool(line.clone(), "shift")
+            if gx >= 0i64 && gy >= 0i64 && conn.container.is_open() {
+                let slot = container_hit_test_slot(
+                    conn.container,
+                    width.to_f32(),
+                    height.to_f32(),
+                    gui_scale,
+                    gx.to_f32() * gui_scale,
+                    gy.to_f32() * gui_scale,
+                )
+                if slot >= 0 {
+                    let mode = if shift { 1 } else { 0 }
+                    let _ = conn.send_container_click(conn.container.window_id, conn.container.state_id, slot.to_i16(), btn.to_u8(), mode)
+                }
+            }
+        } else if action == "hotbar_key" {
+            let key = trace_json_int(line.clone(), "key", 1i64)
+            let slot_i = if key >= 1i64 && key <= 9i64 { key - 1i64 } else if key == 0i64 { 0i64 } else { 0i64 }
+            selected_slot = slot_i.to_u32()
+            let _ = conn.send_set_held_item(selected_slot)
+        } else if action == "chat_text" {
+            let txt = trace_json_str(line.clone(), "text")
+            if !txt.is_empty() { let _ = conn.send_chat_message(txt) }
+        } else if action == "key_esc" {
+            if conn.container.is_open() {
+                let wid = conn.container.window_id
+                let _ = conn.send_container_close(wid)
+                conn.container.close()
+            }
+        }
+    }
+}
