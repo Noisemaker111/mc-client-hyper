@@ -777,12 +777,21 @@ public class TruthAgent {
                     ClassLoader cl = mc.getClass().getClassLoader();
                     Object pos = cl.loadClass("jd").getConstructor(int.class, int.class, int.class)
                         .newInstance(activeBreakX, activeBreakY, activeBreakZ);
-                    Object dirUp = cl.loadClass("ji").getField("b").get(null); // Direction.UP
+                    Object dirHit = cl.loadClass("ji").getField("b").get(null); // fallback Direction.UP
+                    try {
+                        Object hr = getField(mc, "v"); // hitResult
+                        if (hr != null && "ewy".equals(hr.getClass().getName())) {
+                            Object d = invokeMethod(hr, "b", new Class<?>[0]); // BlockHitResult.getDirection()
+                            if (d != null) dirHit = d;
+                        }
+                    } catch (Throwable ignored) {}
+                    Object bsPre = invokeMethod(level, "a_", new Class<?>[]{ pos.getClass() }, pos);
+                    int bsidPre = blockStateId(cl, bsPre);
                     if (!activeBreakStarted) {
                         activeBreakStarted = true;
-                        invokeMethod(gm, "a", new Class<?>[]{ pos.getClass(), dirUp.getClass() }, pos, dirUp); // startDestroyBlock
-                    } else {
-                        invokeMethod(gm, "b", new Class<?>[]{ pos.getClass(), dirUp.getClass() }, pos, dirUp); // continueDestroyBlock
+                        invokeMethod(gm, "a", new Class<?>[]{ pos.getClass(), dirHit.getClass() }, pos, dirHit); // startDestroyBlock
+                    } else if (bsidPre != 0) {
+                        invokeMethod(gm, "b", new Class<?>[]{ pos.getClass(), dirHit.getClass() }, pos, dirHit); // continueDestroyBlock
                     }
                     float prog = ((Number) getField(gm, "f")).floatValue();
                     boolean dest = ((Boolean) getField(gm, "i")).booleanValue();
@@ -2445,17 +2454,17 @@ async function main() {
           },
         );
 
-        // 2. Block place (cobblestone on top of 8,78,11 -> 8,79,11)
+        // 2. Block place (cobblestone on top of 8,78,11 -> 8,79,11; ray from 8.5,80.62,8.5 to 8.5,79.0,11.5 = pitch 28.3690 deg)
         await runRound(
           "gp_place_block",
           [8.5, 80.62, 8.5],
-          [0.0, -0.60, 0.80],
+          [0.0, -0.475149, 0.879905],
           [{ tick: 1, action: "mouse_right", down: true }, { tick: 2, action: "mouse_right", down: false }],
           async () => {
             srvCmd("clear TruthRecorder");
             srvCmd("setblock 8 79 11 minecraft:air");
             srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:cobblestone 16");
-            srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 36.87");
+            srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 28.3690");
             await ctrlB.send("SELECT_SLOT\t0");
           },
           async () => {

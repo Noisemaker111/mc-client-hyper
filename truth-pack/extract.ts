@@ -1315,8 +1315,19 @@ function main() {
       prevEnd = r.s2c_post_end;
       const fname = `${wirePrefix}_gp_${r.name}.wire.gz.b64`;
       fs.writeFileSync(path.join(wireOutDir, fname), zlib.gzipSync(slice.nonChunkBytes).toString("base64") + "\n");
-      // Keep only real Stock gameplay action C2S packets (exclude background MovePlayerPos 0x1a..0x1d & KeepAlive 0x18)
-      const actionC2s = (r.c2s_packets ?? []).filter((p: any) => ![0x18, 0x1a, 0x1b, 0x1c, 0x1d].includes(p.id));
+      // Keep only real Stock gameplay action C2S packets (exclude background MovePlayerPos 0x1a..0x1d & KeepAlive 0x18,
+      // and exclude transient 0x24 st=1 ABORT_DESTROY_BLOCK emitted by Stock handleKeybinds when keyAttack isn't physically held)
+      const actionC2s = (r.c2s_packets ?? []).filter((p: any) => {
+        if ([0x18, 0x1a, 0x1b, 0x1c, 0x1d].includes(p.id)) return false;
+        if (p.id === 0x24) {
+          const raw = Buffer.from(p.raw_b64, "base64");
+          const lr = readVarInt(raw, 0);
+          const pr = lr ? readVarInt(raw, lr.next) : null;
+          const st = pr ? readVarInt(raw, pr.next) : null;
+          if (st && st.val === 1) return false;
+        }
+        return true;
+      });
       gameplayRounds.push({
         name: r.name,
         eye: r.eye,
