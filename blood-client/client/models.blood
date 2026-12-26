@@ -4057,6 +4057,61 @@ pub fn build_vanilla_registry_with_packer(
         for s in 2_360u64..2_872u64 { state_to_model[s] = fire_mid }
     }
 
+    // 2C. Bake all 256 `chiseled_bookshelf` multipart states (`2097..2352`: `facing[4] x slot_0..5_occupied[2^6]`)
+    //     from real Mojang `chiseled_bookshelf_{top,side,empty,occupied}.png` + `template_chiseled_bookshelf_slot_*.json`.
+    let (cb_top, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/chiseled_bookshelf_top", TINT_NONE)
+    let (cb_side, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/chiseled_bookshelf_side", TINT_NONE)
+    let (cb_empty, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/chiseled_bookshelf_empty", TINT_NONE)
+    let (cb_occ, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/chiseled_bookshelf_occupied", TINT_NONE)
+    if cb_top != TILE_MISSING && cb_side != TILE_MISSING && cb_empty != TILE_MISSING && cb_occ != TILE_MISSING {
+        let cb_facings: [i32; 4] = [0, 180, 270, 90] // NORTH, SOUTH, WEST, EAST
+        let slot_x0: [f32; 6] = [10.0f32 / 16.0f32, 5.0f32 / 16.0f32, 0.0f32, 10.0f32 / 16.0f32, 5.0f32 / 16.0f32, 0.0f32]
+        let slot_x1: [f32; 6] = [1.0f32, 10.0f32 / 16.0f32, 5.0f32 / 16.0f32, 1.0f32, 10.0f32 / 16.0f32, 5.0f32 / 16.0f32]
+        let slot_y0: [f32; 6] = [8.0f32 / 16.0f32, 8.0f32 / 16.0f32, 8.0f32 / 16.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let slot_y1: [f32; 6] = [1.0f32, 1.0f32, 1.0f32, 8.0f32 / 16.0f32, 8.0f32 / 16.0f32, 8.0f32 / 16.0f32]
+        let slot_u0: [f32; 6] = [0.0f32, 6.0f32 / 16.0f32, 11.0f32 / 16.0f32, 0.0f32, 6.0f32 / 16.0f32, 11.0f32 / 16.0f32]
+        let slot_u1: [f32; 6] = [6.0f32 / 16.0f32, 11.0f32 / 16.0f32, 1.0f32, 6.0f32 / 16.0f32, 11.0f32 / 16.0f32, 1.0f32]
+        let slot_v0: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 8.0f32 / 16.0f32, 8.0f32 / 16.0f32, 8.0f32 / 16.0f32]
+        let slot_v1: [f32; 6] = [8.0f32 / 16.0f32, 8.0f32 / 16.0f32, 8.0f32 / 16.0f32, 1.0f32, 1.0f32, 1.0f32]
+        for fi in 0u64..4u64 {
+            let ry = cb_facings[fi]
+            for mask in 0u64..64u64 {
+                let sid = 2_097u64 + fi * 64u64 + mask
+                let e_start = elements.len().to_u32()
+                let f_top = BakedFace { present: true, tile_id: cb_top, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+                let f_sd = BakedFace { present: true, tile_id: cb_side, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+                elements.push(BakedElement {
+                    x0: 0.0f32, y0: 0.0f32, z0: 0.0f32, x1: 1.0f32, y1: 1.0f32, z1: 1.0f32,
+                    shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32, rot_axis: 1u8, rot_angle: 0.0f32,
+                    bs_rot_x: 0, bs_rot_y: ry,
+                    f_up: f_top, f_down: f_top, f_east: f_sd, f_west: f_sd, f_south: f_sd, f_north: BakedFace.empty(),
+                })
+                for si in 0u64..6u64 {
+                    let is_occ = ((mask >> (5u64 - si)) & 1u64) == 0u64
+                    let stile = if is_occ { cb_occ } else { cb_empty }
+                    let fnorth = BakedFace { present: true, tile_id: stile, u0: slot_u0[si], v0: slot_v0[si], u1: slot_u1[si], v1: slot_v1[si], cull_dir: -1i8, tint_mode: TINT_NONE }
+                    elements.push(BakedElement {
+                        x0: slot_x0[si], y0: slot_y0[si], z0: 0.0f32, x1: slot_x1[si], y1: slot_y1[si], z1: 0.0f32,
+                        shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32, rot_axis: 1u8, rot_angle: 0.0f32,
+                        bs_rot_x: 0, bs_rot_y: ry,
+                        f_up: BakedFace.empty(), f_down: BakedFace.empty(), f_east: BakedFace.empty(), f_west: BakedFace.empty(), f_south: BakedFace.empty(), f_north: fnorth,
+                    })
+                }
+                let mid = models.len().to_u16()
+                models.push(BakedBlockModel {
+                    render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+                    is_solid_collider: true, is_opaque_occluder: true,
+                    light_emission: 0u8, light_opacity: 15u8, tint_mode: TINT_NONE,
+                    multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+                    tile_up: cb_top, tile_down: cb_top, tile_east: cb_side, tile_west: cb_side, tile_south: cb_side, tile_north: cb_empty,
+                    overlay_side_tile: 0u32, elem_start: e_start, elem_count: 7u32,
+                })
+                state_to_model[sid] = mid
+                variant_states_baked += 1u64
+            }
+        }
+    }
+
     // 3. Fill any remaining unmapped state IDs cleanly so every protocol-767 ID resolves in O(1).
     let prev_mid: u16 = 0u16
     for sid_u64 in 1u64..VANILLA_BLOCK_STATE_COUNT {
