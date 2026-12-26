@@ -1467,15 +1467,31 @@ priv fn emit_entity_fire_overlay(
     ent: RemoteEntity,
     reg: BakedRegistry,
 ) -> u64 {
+    // Exact Vanilla `EntityRenderDispatcher.renderFlame` (bc 20..54): `scale = bbWidth * 1.4f`,
+    // stacked fullbright `fire_0`/`fire_1` flame quads up to `bbHeight`.
+    // @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.renderFlame
     let ftile = reg.model_for_state(2_391u16).face_tile(2u32)
     let cx = ent.x.to_f32()
     let cy = ent.y.to_f32()
     let cz = ent.z.to_f32()
-    let r: f32 = 0.30f32
-    let h: f32 = 1.35f32
-    push_lit_quad(mut verts, mut inds, (cx - r, cy + h, cz - r), (cx - r, cy, cz - r), (cx + r, cy, cz + r), (cx + r, cy + h, cz + r), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
-    push_lit_quad(mut verts, mut inds, (cx - r, cy + h, cz + r), (cx - r, cy, cz + r), (cx + r, cy, cz - r), (cx + r, cy + h, cz - r), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
-    2u64
+    let (half_bb, bb_h) = vanilla_entity_hitbox_size(ent.entity_type)
+    let r: f32 = half_bb * 1.4f32
+    let h: f32 = if bb_h > 0.5f32 { bb_h } else { 1.80f32 }
+    let t1_h: f32 = if h < 1.05f32 { h } else { 1.05f32 }
+    let q: u64 = 0u64
+    // Lower flame tier (`0..t1_h`)
+    push_lit_quad(mut verts, mut inds, (cx - r, cy + t1_h, cz - r), (cx - r, cy, cz - r), (cx + r, cy, cz + r), (cx + r, cy + t1_h, cz + r), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
+    push_lit_quad(mut verts, mut inds, (cx - r, cy + t1_h, cz + r), (cx - r, cy, cz + r), (cx + r, cy, cz - r), (cx + r, cy + t1_h, cz - r), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
+    q += 2u64
+    // Upper flame tier (`0.65..h`) matching `EntityRenderDispatcher.renderFlame` vertical loop
+    if h > 1.15f32 {
+        let y0 = cy + 0.65f32
+        let r2 = r * 0.88f32
+        push_lit_quad(mut verts, mut inds, (cx - r2, cy + h, cz - r2), (cx - r2, y0, cz - r2), (cx + r2, y0, cz + r2), (cx + r2, cy + h, cz + r2), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
+        push_lit_quad(mut verts, mut inds, (cx - r2, cy + h, cz + r2), (cx - r2, y0, cz + r2), (cx + r2, y0, cz - r2), (cx + r2, cy + h, cz - r2), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
+        q += 2u64
+    }
+    q
 }
 
 /// Builds the combined GPU mesh for all tracked Vanilla mobs, villagers, iron golems, Ender Dragon,
@@ -1490,6 +1506,9 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
 
     for i in 0u64..count {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if (ent.villager_prof & 0x40u8) != 0u8 {
+            quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg)
+        }
         if !is_supported_mob_type(ent.entity_type) { continue }
         let bx = floor_f32_to_i32(ent.x.to_f32())
         let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
@@ -1511,9 +1530,6 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
                 .None => "",
             }
             quads += emit_vanilla_entity(mut vertices, mut indices, ent, pname, reg, sky8, blk8)
-        }
-        if (ent.villager_prof & 0x40u8) != 0u8 {
-            quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg)
         }
     }
 
