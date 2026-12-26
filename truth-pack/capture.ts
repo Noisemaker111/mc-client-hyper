@@ -2307,9 +2307,33 @@ async function main() {
     srvCmd("gamerule doWeatherCycle false");
     srvCmd("gamerule doMobSpawning false");
     srvCmd("gamerule keepInventory true");
+    srvCmd("scoreboard objectives add __tp_sync dummy");
     srvCmd("time set 6000");
     srvCmd("weather clear 999999");
     await sleep(400);
+
+    let syncSeq = 0;
+    let syncBuf = "";
+    const syncWaiters: { token: string; resolve: () => void }[] = [];
+    srv.stdout?.on("data", (d: Buffer) => {
+      syncBuf += d.toString("utf8");
+      if (syncBuf.length > 65536) syncBuf = syncBuf.slice(-32768);
+      for (let i = syncWaiters.length - 1; i >= 0; i--) {
+        if (syncBuf.includes(syncWaiters[i].token)) {
+          const w = syncWaiters.splice(i, 1)[0];
+          w.resolve();
+        }
+      }
+    });
+    const syncServer = async (timeoutMs = 15_000) => {
+      const token = `tp_sync_${++syncSeq}`;
+      const p = new Promise<void>((resolve) => {
+        const t = setTimeout(() => resolve(), timeoutMs);
+        syncWaiters.push({ token, resolve: () => { clearTimeout(t); resolve(); } });
+      });
+      srvCmd(`scoreboard players get ${token} __tp_sync`);
+      await p;
+    };
 
     const proxy = new WireTapProxy(proxyPort, srvPort);
     await proxy.start();
@@ -2337,6 +2361,14 @@ async function main() {
       const markScene = (sc: string) => {
         capturedScenes.push(sc);
         proxy.sceneFrameMarks[sc] = proxy.playFrames.length;
+      };
+      const rawSendB = ctrlB.send.bind(ctrlB);
+      ctrlB.send = async (cmd: string, timeoutMs?: number) => {
+        if (cmd.startsWith("CAPTURE\t")) {
+          await syncServer();
+          await rawSendB("WAIT_TICKS\t6");
+        }
+        return rawSendB(cmd, timeoutMs);
       };
       await ctrlB.send("WAIT_IN_WORLD\t16", 90_000);
       srvCmd("gamerule sendCommandFeedback false");
