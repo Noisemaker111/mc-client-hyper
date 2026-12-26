@@ -909,7 +909,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     if eye_in_water && live_mob_effects.has(MOB_EFFECT_NIGHT_VISION) {
         atmo.fog_r = 0.0448f32; atmo.fog_g = 0.0914f32; atmo.fog_b = 0.536f32
         atmo.sky_zenith_r = 0.0448f32; atmo.sky_zenith_g = 0.0914f32; atmo.sky_zenith_b = 0.536f32
-        uw_fe = 40.32f32
+        uw_fe = 39.168f32
     }
     if sr_a > 0.001f32 { sky.twilight_factor = sr_a; sky.sun_tint_r = sr_r; sky.sun_tint_g = sr_g; sky.sun_tint_b = sr_b }
     if !enable_shadows { atmo.shadow_strength = 0.0f32 }
@@ -957,6 +957,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let boss_active_log = live_boss_bar.active
     let boss_title_log = live_boss_bar.title.clone()
     let boss_hp_log = live_boss_bar.health_frac
+    let feet_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y) - 1, floor_f32_to_i32(cam.position.z))
+    let feet_in_fire = (feet_blk >= 2_360u16 && feet_blk <= 2_872u16) || (eye_blk >= 2_360u16 && eye_blk <= 2_872u16)
     upload_hud_with_world_overlays(move HudState {
         width,
         height,
@@ -988,7 +990,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
-    }, got_hp && live_health <= 0.0f32, eye_blk, false, false, 1.0f32, live_thunder_level * 0.42f32, assets.registry)
+    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, false, false, 1.0f32, live_thunder_level * 0.42f32, assets.registry)
 
     // Measure honest multi-frame GPU render time (same shadow + 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
@@ -1456,6 +1458,8 @@ priv fn run_interactive_window_client(
         if chat_input.open && st.scroll_delta != 0 { chat_scroll = if st.scroll_delta > 0 { chat_scroll + 1u64 } else if chat_scroll > 0u64 { chat_scroll - 1u64 } else { 0u64 } } else if !chat_input.open { chat_scroll = 0u64 }
         let chat_copy = slice_chat_history_window(conn.chat_messages.view_of(), chat_scroll, 12u64)
         let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
+        let feet_blk = world.get_block(floor_f32_to_i32(phys.feet_pos.x), floor_f32_to_i32(phys.feet_pos.y), floor_f32_to_i32(phys.feet_pos.z))
+        let feet_in_fire = (feet_blk >= 2_360u16 && feet_blk <= 2_872u16) || is_lava_state(feet_blk)
         let is_uw = is_water_state(eye_blk) || conn.air < 300
         let win_nameplates = project_all_entity_nameplates(world, cam, cur_w.to_f32(), cur_h.to_f32())
         upload_hud_with_world_overlays(move HudState {
@@ -1483,7 +1487,7 @@ priv fn run_interactive_window_client(
             cursor_x: st.cursor_x.to_f32(),
             cursor_y: st.cursor_y.to_f32(),
             target_hit: target_after, blocks_broken, blocks_placed,
-        }, conn.combat.player_dead, eye_blk, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, conn.thunder_level * 0.42f32, assets.registry)
+        }, conn.combat.player_dead, eye_blk, feet_in_fire, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, conn.thunder_level * 0.42f32, assets.registry)
 
         let (fog_s0, fog_e0) = compute_vanilla_gpu_fog_range(world.dimension, rd_chunks, conn.boss_bar.active && world.dimension == DIM_END)
         let (fog_s1, fog_e1, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, apply_thunder_darkening(atmo, conn.thunder_level), assets.registry.biomes.colors_for(eye_bi))

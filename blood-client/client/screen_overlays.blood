@@ -23,6 +23,10 @@ pub const OVERLAY_BEACON_X: u32 = 276u32
 pub const OVERLAY_BEACON_Y: u32 = 1_736u32
 pub const OVERLAY_BEACON_W: u32 = 230u32
 pub const OVERLAY_BEACON_H: u32 = 219u32
+pub const OVERLAY_BOOK_X: u32 = 704u32
+pub const OVERLAY_BOOK_Y: u32 = 1_200u32
+pub const OVERLAY_BOOK_W: u32 = 192u32
+pub const OVERLAY_BOOK_H: u32 = 192u32
 pub const OVERLAY_VIGNETTE_X: u32 = 576u32
 pub const OVERLAY_VIGNETTE_Y: u32 = 1_736u32
 
@@ -61,6 +65,10 @@ pub fn blit_screen_overlay_textures(
         blit_sprite_exact(mut dst, OVERLAY_BEACON_X, OVERLAY_BEACON_Y, OVERLAY_BEACON_W, OVERLAY_BEACON_H, bimg)
         loaded += 1u64
     }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/book.png") is .Some(bkimg) {
+        blit_sprite_exact(mut dst, OVERLAY_BOOK_X, OVERLAY_BOOK_Y, OVERLAY_BOOK_W, OVERLAY_BOOK_H, bkimg)
+        loaded += 1u64
+    }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/particle/heart.png") is .Some(himg) {
         blit_sprite_exact(mut dst, 72u32, 1_096u32, 8u32, 8u32, himg)
         loaded += 1u64
@@ -89,10 +97,27 @@ priv fn unpack_argb32_overlay(argb: u32) -> (f32, f32, f32, f32) {
     (r, g, b, a)
 }
 
+/// Appends a solid colored UI quad in pixel coordinates onto `hud`.
+/// @derived net/minecraft/client/gui/GuiGraphics.fill
+priv fn push_overlay_rect(mut hud: HudMesh, sw: f32, sh: f32, x: f32, y: f32, w: f32, h: f32, r: f32, g: f32, b: f32, a: f32) {
+    let nx0 = (x / sw) * 2.0f32 - 1.0f32
+    let nx1 = ((x + w) / sw) * 2.0f32 - 1.0f32
+    let ny0 = 1.0f32 - (y / sh) * 2.0f32
+    let ny1 = 1.0f32 - ((y + h) / sh) * 2.0f32
+    let base = hud.vertices.len().to_u32()
+    let neg = -1.0f32
+    hud.vertices.push(HudVertex { x: nx0, y: ny0, u: neg, v: neg, r, g, b, a })
+    hud.vertices.push(HudVertex { x: nx1, y: ny0, u: neg, v: neg, r, g, b, a })
+    hud.vertices.push(HudVertex { x: nx1, y: ny1, u: neg, v: neg, r, g, b, a })
+    hud.vertices.push(HudVertex { x: nx0, y: ny1, u: neg, v: neg, r, g, b, a })
+    hud.indices.push(base); hud.indices.push(base + 1u32); hud.indices.push(base + 2u32)
+    hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
+}
+
 /// Appends Mojang's exact `DeathScreen.renderBackground` fullscreen vertical gradient
-/// (`0x60500000` top to `0xA0803030` bottom) onto `hud` when `player_dead` is true.
-/// @derived net/minecraft/client/gui/screens/DeathScreen.renderBackground
-pub fn append_death_screen_overlay(mut hud: HudMesh, player_dead: bool) {
+/// (`0x60500000` top to `0xA0803030` bottom) plus the two centered `200x20` Respawn / Title buttons.
+/// @derived net/minecraft/client/gui/screens/DeathScreen.renderBackground & net/minecraft/client/gui/screens/DeathScreen.init
+pub fn append_death_screen_overlay(mut hud: HudMesh, player_dead: bool, sw: f32, sh: f32) {
     if !player_dead { return }
     let (tr, tg, tb, ta) = unpack_argb32_overlay(0x60500000u32)
     let (br, bg, bb, ba) = unpack_argb32_overlay(0xA0803030u32)
@@ -105,6 +130,18 @@ pub fn append_death_screen_overlay(mut hud: HudMesh, player_dead: bool) {
     hud.vertices.push(HudVertex { x: neg, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
     hud.indices.push(base); hud.indices.push(base + 1u32); hud.indices.push(base + 2u32)
     hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
+    if sw > 1.0f32 && sh > 1.0f32 {
+        let sc: f32 = if sh >= 960.0f32 { 3.0f32 } else { 2.0f32 }
+        let bw = 200.0f32 * sc
+        let bh = 20.0f32 * sc
+        let bx = (sw - bw) * 0.5f32
+        let by0 = sh * 0.25f32 + 72.0f32 * sc
+        let by1 = sh * 0.25f32 + 96.0f32 * sc
+        push_overlay_rect(mut hud, sw, sh, bx, by0, bw, bh, 0.05f32, 0.05f32, 0.05f32, 1.0f32)
+        push_overlay_rect(mut hud, sw, sh, bx + sc, by0 + sc, bw - 2.0f32 * sc, bh - 2.0f32 * sc, 0.55f32, 0.55f32, 0.55f32, 1.0f32)
+        push_overlay_rect(mut hud, sw, sh, bx, by1, bw, bh, 0.05f32, 0.05f32, 0.05f32, 1.0f32)
+        push_overlay_rect(mut hud, sw, sh, bx + sc, by1 + sc, bw - 2.0f32 * sc, bh - 2.0f32 * sc, 0.55f32, 0.55f32, 0.55f32, 1.0f32)
+    }
 }
 
 /// Appends a fullscreen textured overlay (`pumpkinblur.png` or `powder_snow_outline.png`) onto `hud`.
@@ -157,7 +194,7 @@ pub fn append_lava_fire_overlay(mut hud: HudMesh, in_lava: bool) {
     let u1 = (OVERLAY_FIRE_X + OVERLAY_FIRE_SIZE).to_f32() / aw
     let v1 = (OVERLAY_FIRE_Y + 14u32).to_f32() / ah
     let tr: f32 = 0.86f32
-    let tg: f32 = 0.58f32
+    let tg: f32 = 0.61f32
     let tb: f32 = 0.08f32
     let alpha: f32 = 0.92f32
     let b0 = hud.vertices.len().to_u32()
@@ -264,13 +301,59 @@ pub fn append_nether_portal_overlay(mut hud: HudMesh, in_portal: bool) {
     hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
 }
 
+/// Appends Mojang's `146x180` `LecternScreen` / `BookViewScreen` (`gui/book.png`) centered at `ui_scale`
+/// when `OpenScreen (0x33)` opened `minecraft:lectern` (`window_type == 17`).
+/// @derived net/minecraft/client/gui/screens/inventory/BookViewScreen.renderBackground & assets/minecraft/textures/gui/book.png
+pub fn append_lectern_screen_panel(mut hud: HudMesh, st: HudState) {
+    if st.container.kind == CONTAINER_NONE || st.container.title != "__lectern__" { return }
+    let w = st.width.to_f32()
+    let h = st.height.to_f32()
+    if w < 1.0f32 || h < 1.0f32 { return }
+    // Mojang Screen.renderTransparentBackground dark vertical gradient (0xC0101010 -> 0xD0101010)
+    let (tr, tg, tb, ta) = unpack_argb32_overlay(0xC0101010u32)
+    let (br, bg, bb, ba) = unpack_argb32_overlay(0xD0101010u32)
+    let sb = hud.vertices.len().to_u32()
+    let neg = -1.0f32
+    let pos = 1.0f32
+    hud.vertices.push(HudVertex { x: neg, y: pos, u: neg, v: neg, r: tr, g: tg, b: tb, a: ta })
+    hud.vertices.push(HudVertex { x: pos, y: pos, u: neg, v: neg, r: tr, g: tg, b: tb, a: ta })
+    hud.vertices.push(HudVertex { x: pos, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
+    hud.vertices.push(HudVertex { x: neg, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
+    hud.indices.push(sb); hud.indices.push(sb + 1u32); hud.indices.push(sb + 2u32)
+    hud.indices.push(sb); hud.indices.push(sb + 2u32); hud.indices.push(sb + 3u32)
+    let ui_scale: f32 = if st.height >= 960u32 { 3.0f32 } else { 2.0f32 }
+    let pw = 146.0f32 * ui_scale
+    let ph = 180.0f32 * ui_scale
+    let x0 = (w - pw) * 0.5f32
+    let y0 = 2.0f32 * ui_scale
+    let nx0 = (x0 / w) * 2.0f32 - 1.0f32
+    let nx1 = ((x0 + pw) / w) * 2.0f32 - 1.0f32
+    let ny0 = 1.0f32 - (y0 / h) * 2.0f32
+    let ny1 = 1.0f32 - ((y0 + ph) / h) * 2.0f32
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = (OVERLAY_BOOK_X + 20u32).to_f32() / aw
+    let v0 = (OVERLAY_BOOK_Y + 1u32).to_f32() / ah
+    let u1 = (OVERLAY_BOOK_X + 166u32).to_f32() / aw
+    let v1 = (OVERLAY_BOOK_Y + 181u32).to_f32() / ah
+    let b = hud.vertices.len().to_u32()
+    let one = 1.0f32
+    hud.vertices.push(HudVertex { x: nx0, y: ny0, u: u0, v: v0, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx1, y: ny0, u: u1, v: v0, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx1, y: ny1, u: u1, v: v1, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
+    hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
+    hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+}
+
 /// Builds and uploads the HUD mesh including live world-eye overlays (`powder_snow`, `carved_pumpkin`,
-/// `lava` fire, `nether_portal`, `vignette.png`, `DeathScreen` red gradient) without modifying `hud.blood`.
+/// `lava`/on-fire, `nether_portal`, `vignette.png`, `DeathScreen` red gradient) without modifying `hud.blood`.
 /// @derived net/minecraft/client/gui/Gui.render & net/minecraft/client/gui/Gui.renderVignette & assets/minecraft/textures/misc/vignette.png
 pub fn upload_hud_with_world_overlays(
     move state: HudState,
     player_dead: bool,
     eye_blk: u16,
+    on_fire: bool,
     paused: bool,
     tab_held: bool,
     attack_strength: f32,
@@ -290,13 +373,14 @@ pub fn upload_hud_with_world_overlays(
     }
     append_merchant_screen_panel(mut hud, st)
     append_beacon_screen_panel(mut hud, st)
+    append_lectern_screen_panel(mut hud, st)
     if st.container.player_slots.len() > 5u64 && (st.container.player_slots[5u64].item_id == 323 || st.container.player_slots[5u64].item_id == 282) {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
     }
     append_nether_portal_overlay(mut hud, eye_blk == 5_864u16 || eye_blk == 5_865u16)
-    append_lava_fire_overlay(mut hud, eye_blk >= 96u16 && eye_blk <= 111u16)
+    append_lava_fire_overlay(mut hud, on_fire || (eye_blk >= 96u16 && eye_blk <= 111u16))
     append_powder_snow_overlay(mut hud, eye_blk == 22_318u16)
-    append_death_screen_overlay(mut hud, player_dead)
+    append_death_screen_overlay(mut hud, player_dead, st.width.to_f32(), st.height.to_f32())
     let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
     let ib = pack_indices_bytes(hud.indices.view_of())
     let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
