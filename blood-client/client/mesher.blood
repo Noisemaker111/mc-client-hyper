@@ -563,23 +563,32 @@ priv fn rotate_local_point(el: BakedElement, px: f32, py: f32, pz: f32) -> (f32,
     let y = py
     let z = pz
 
-    // 1. Element-level Mojang JSON rotation (e.g. angled wall torch `-22.5` deg around origin).
+    // 1. Element-level Mojang JSON rotation + `FaceBakery.applyElementRotation` (bc 155..217) `rescale`.
     if el.has_rot && el.rot_angle.abs() > 0.01f32 {
+        let axis = el.rot_axis & 3u8
+        let rescale = (el.rot_axis & 0x80u8) != 0u8
+        let sc = if !rescale {
+            1.0f32
+        } else if (el.rot_angle.abs() - 22.5f32).abs() < 1.0f32 {
+            1.0823922f32 // `1.0f / cos(22.5 deg)` (`FaceBakery.RESCALE_22_5 + 1`)
+        } else {
+            1.41421356f32 // `1.0f / cos(45 deg)` (`FaceBakery.RESCALE_45 + 1`)
+        }
         let rad = el.rot_angle * 0.0174532925f32
         let s = std.f32.sin(rad)
         let c = std.f32.cos(rad)
         let dx = x - el.rot_ox
         let dy = y - el.rot_oy
         let dz = z - el.rot_oz
-        if el.rot_axis == 0u8 {
-            y = el.rot_oy + dy * c - dz * s
-            z = el.rot_oz + dy * s + dz * c
-        } else if el.rot_axis == 1u8 {
-            x = el.rot_ox + dx * c + dz * s
-            z = el.rot_oz - dx * s + dz * c
+        if axis == 0u8 {
+            y = el.rot_oy + (dy * c - dz * s) * sc
+            z = el.rot_oz + (dy * s + dz * c) * sc
+        } else if axis == 1u8 {
+            x = el.rot_ox + (dx * c + dz * s) * sc
+            z = el.rot_oz + (-dx * s + dz * c) * sc
         } else {
-            x = el.rot_ox + dx * c - dy * s
-            y = el.rot_oy + dx * s + dy * c
+            x = el.rot_ox + (dx * c - dy * s) * sc
+            y = el.rot_oy + (dx * s + dy * c) * sc
         }
     }
 
