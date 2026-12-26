@@ -661,6 +661,13 @@ public class TruthAgent {
                 }
             } catch (Throwable ignored) {}
             if (sectionsReady) {
+                // Clear any transient Stock client toasts (recipe/advancement/system/tutorial)
+                // before capturing so undriven top-right banners never contaminate Stock frames.
+                // Vanilla 1.21.1 mappings: Minecraft.getToasts() -> aw(), ToastComponent.clear() -> a()
+                try {
+                    Object toasts = invokeMethod(mc, "aw", new Class<?>[0]);
+                    if (toasts != null) invokeMethod(toasts, "a", new Class<?>[0]);
+                } catch (Throwable ignored) {}
                 initRdoc();
                 if (fnStart != null) {
                     if (fnSetPath != null && pendingCapturePrefix != null) {
@@ -2322,7 +2329,16 @@ async function main() {
     });
     await srvReady;
 
-    const srvCmd = (s: string) => srv.stdin?.write(s + "\n");
+    const srvCmd = (s: string) => {
+      const m = s.match(/^(execute in [^\s]+ run )?kill\s+(@e\[[^\]]+\])\s*$/);
+      if (m) {
+        const dimClause = m[1] ? m[1].replace(/run $/, "") : "execute ";
+        // Teleport entities far into the void in their own dimension BEFORE killing so neither
+        // 20-tick red dying silhouettes nor white POOF death-smoke clouds leak into the next scene.
+        srv.stdin?.write(`${dimClause}as ${m[2]} at @s run tp @s ~ -200 ~\n`);
+      }
+      srv.stdin?.write(s + "\n");
+    };
     srvCmd("gamerule doDaylightCycle false");
     srvCmd("gamerule doWeatherCycle false");
     srvCmd("gamerule doMobSpawning false");
