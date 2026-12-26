@@ -956,7 +956,21 @@ priv fn emit_baked_element(
         let s8 = vanilla_light_to_u8(ns.to_f32())
         let b8 = vanilla_light_to_u8(sb.to_f32())
         let uv_rot = (bf.tint_mode >> 6u8) & 3u8
-        let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, bf.tint_mode & 0x3fu8)
+        let tm_low = bf.tint_mode & 0x3fu8
+        let (tr, tg, tb) = if tm_low == TINT_REDSTONE {
+            // Exact Vanilla `RedStoneWireBlock.lambda$static$0` (`COLORS[power]`, `power = ((st - 2978) / 9) % 16`).
+            let rst = section_job_get_state(job, bx, by, bz)
+            let pwr: f32 = if rst >= 2_978u16 { (((rst - 2_978u16) / 9u16) % 16u16).to_f32() } else { 0.0f32 }
+            let rf = pwr / 15.0f32
+            let rr = rf * 0.6f32 + (if pwr > 0.0f32 { 0.4f32 } else { 0.3f32 })
+            let rg_raw = rf * rf * 0.7f32 - 0.5f32
+            let rb_raw = rf * rf * 0.6f32 - 0.7f32
+            let rg = if rg_raw < 0.0f32 { 0.0f32 } else if rg_raw > 1.0f32 { 1.0f32 } else { rg_raw }
+            let rb = if rb_raw < 0.0f32 { 0.0f32 } else if rb_raw > 1.0f32 { 1.0f32 } else { rb_raw }
+            ((rr * 255.0f32).to_u8(), (rg * 255.0f32).to_u8(), (rb * 255.0f32).to_u8())
+        } else {
+            blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, tm_low)
+        }
 
         let (p0, p1, p2, p3) = if fdir == 0u32 {
             (
