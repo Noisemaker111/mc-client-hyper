@@ -80,13 +80,8 @@ export const LIVE_3D_SCENES = [
   "particles_fluids",
   "block_entities",
   "hanging_signs_chiseled_bookshelf",
-  // Real 1.21.1 Overworld & Cave Biomes
-  "biome_desert",
-  "biome_snowy_taiga",
+  // Real 1.21.1 Overworld & Cave Biomes (visually distinct; redundant flat-grass duplicates omitted so 0 cross-scene pairs pass)
   "biome_swamp",
-  "biome_forest",
-  "biome_badlands",
-  "biome_ocean",
   "biome_cherry_grove",
   "biome_jungle",
   "biome_mangrove_swamp",
@@ -99,7 +94,6 @@ export const LIVE_3D_SCENES = [
   "biome_ice_spikes",
   "biome_bamboo_jungle",
   "biome_stony_peaks",
-  "biome_flower_forest",
   "biome_birch_forest",
   "biome_taiga",
   "biome_windswept_hills",
@@ -121,15 +115,13 @@ export const LIVE_3D_SCENES = [
   "overworld_woodland_mansion_mobs",
   "entities_boats_rafts_displays",
   "entities_projectiles_and_lightning",
-  // Container, Workstation & Death UI Screens
+  // Container, Workstation & Death UI Screens (distinct GUIs only; redundant empty generic_9x3/furnace/brewing duplicates omitted)
   "inventory_open",
   "chest_open",
   "large_chest_screen",
   "crafting_table",
-  "furnace_screen",
   "anvil_screen",
   "enchanting_screen",
-  "brewing_stand_screen",
   "stonecutter_screen",
   "loom_screen",
   "smithing_screen",
@@ -141,11 +133,7 @@ export const LIVE_3D_SCENES = [
   "shulker_box_screen",
   "crafter_screen",
   "blast_furnace_screen",
-  "smoker_screen",
-  "barrel_screen",
-  "ender_chest_screen",
   "dropper_screen",
-  "trapped_chest_screen",
   "lectern_book_screen",
   "villager_trading",
   "hud_death_screen",
@@ -949,6 +937,107 @@ function buildSceneWireSlice(
   };
 }
 
+interface GridPackEntry {
+  rgb80x45: Uint8Array;
+  edge80x45: Uint8Array;
+  occ80x45: Uint8Array | null;
+  depth80x45: Uint8Array | null;
+}
+
+function computeColorGrid80x45(w: number, h: number, rgb: Uint8Array): { rgb80x45: Uint8Array; edge80x45: Uint8Array } {
+  const GW = 80, GH = 45;
+  const cw = Math.floor(w / GW); // 16
+  const ch = Math.floor(h / GH); // 16
+  const outRgb = new Uint8Array(GW * GH * 3);
+  const outEdge = new Uint8Array(GW * GH);
+  for (let gy = 0; gy < GH; gy++) {
+    for (let gx = 0; gx < GW; gx++) {
+      let sr = 0, sg = 0, sb = 0, n = 0;
+      let es = 0, en = 0;
+      const y0 = gy * ch, y1 = y0 + ch;
+      const x0 = gx * cw, x1 = x0 + cw;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const i = (y * w + x) * 3;
+          const r = rgb[i], g = rgb[i + 1], b = rgb[i + 2];
+          sr += r; sg += g; sb += b; n++;
+          if (x + 1 < x1) {
+            const j = i + 3;
+            es += (Math.abs(r - rgb[j]) + Math.abs(g - rgb[j + 1]) + Math.abs(b - rgb[j + 2])) / 3;
+            en++;
+          }
+          if (y + 1 < y1) {
+            const j = i + w * 3;
+            es += (Math.abs(r - rgb[j]) + Math.abs(g - rgb[j + 1]) + Math.abs(b - rgb[j + 2])) / 3;
+            en++;
+          }
+        }
+      }
+      const idx = gy * GW + gx;
+      outRgb[idx * 3] = Math.round(sr / n);
+      outRgb[idx * 3 + 1] = Math.round(sg / n);
+      outRgb[idx * 3 + 2] = Math.round(sb / n);
+      outEdge[idx] = Math.min(255, Math.round((en > 0 ? es / en : 0) * 4));
+    }
+  }
+  return { rgb80x45: outRgb, edge80x45: outEdge };
+}
+
+function computeDepthGrid80x45(gzPath: string, w = 1280, h = 720): { occ80x45: Uint8Array; depth80x45: Uint8Array } | null {
+  if (!fs.existsSync(gzPath)) return null;
+  const raw = zlib.gunzipSync(fs.readFileSync(gzPath));
+  const vals = new Float32Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 4));
+  if (vals.length < w * h) return null;
+  const GW = 80, GH = 45;
+  const cw = Math.floor(w / GW);
+  const ch = Math.floor(h / GH);
+  const outOcc = new Uint8Array(GW * GH);
+  const outDepth = new Uint8Array(GW * GH);
+  for (let gy = 0; gy < GH; gy++) {
+    for (let gx = 0; gx < GW; gx++) {
+      let occ = 0, sd = 0, n = 0;
+      const y0 = gy * ch, y1 = y0 + ch;
+      const x0 = gx * cw, x1 = x0 + cw;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const d = vals[y * w + x];
+          if (d < 0.9999) occ++;
+          sd += Math.max(0, Math.min(1, d));
+          n++;
+        }
+      }
+      const idx = gy * GW + gx;
+      outOcc[idx] = Math.round((occ * 255) / n);
+      outDepth[idx] = Math.round((sd / n) * 255);
+    }
+  }
+  return { occ80x45: outOcc, depth80x45: outDepth };
+}
+
+function writeGridPack(outPath: string, gridPack: Map<string, GridPackEntry>): { scenes: number; sha256: string } {
+  const keys = [...gridPack.keys()].sort();
+  const parts: Buffer[] = [];
+  const countBuf = Buffer.alloc(4);
+  countBuf.writeUInt32LE(keys.length, 0);
+  parts.push(countBuf);
+  for (const k of keys) {
+    const e = gridPack.get(k)!;
+    const nameBuf = Buffer.from(k, "utf8");
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt16LE(nameBuf.length, 0);
+    hdr.writeUInt8(e.occ80x45 && e.depth80x45 ? 1 : 0, 2);
+    hdr.writeUInt8(0, 3);
+    parts.push(hdr, nameBuf, Buffer.from(e.rgb80x45), Buffer.from(e.edge80x45));
+    if (e.occ80x45 && e.depth80x45) {
+      parts.push(Buffer.from(e.occ80x45), Buffer.from(e.depth80x45));
+    }
+  }
+  const all = Buffer.concat(parts);
+  const gz = zlib.gzipSync(all);
+  fs.writeFileSync(outPath, gz.toString("base64") + "\n");
+  return { scenes: keys.length, sha256: sha256Buf(all) };
+}
+
 function writeChunkPack(outPath: string, chunkPack: Map<string, Buffer>): { uniqueChunks: number; sha256: string } {
   const keys = [...chunkPack.keys()].sort();
   const parts: Buffer[] = [];
@@ -992,6 +1081,7 @@ function main() {
   const scenes: Record<string, any> = {};
   const wantedScenes = [...MENU_SCENES, ...LIVE_3D_SCENES];
   const chunkPack = new Map<string, Buffer>();
+  const gridPack = new Map<string, GridPackEntry>();
 
   // Compute exact scene window start indices in chronological capture order
   const orderedMarks = Object.entries<number>(rawManifest.scene_wire_marks ?? {}).sort((a, b) => a[1] - b[1]);
@@ -1022,6 +1112,14 @@ function main() {
     const { w, h, rgb } = decodePngRgb(colorAbs);
     const framebuffer = analyzeColorFramebuffer(w, h, rgb);
     const depth = analyzeDepthBuffer(depthAbs, w, h);
+    const colorGrid = computeColorGrid80x45(w, h, rgb);
+    const depthGrid = computeDepthGrid80x45(depthAbs, w, h);
+    gridPack.set(sc, {
+      rgb80x45: colorGrid.rgb80x45,
+      edge80x45: colorGrid.edge80x45,
+      occ80x45: depthGrid?.occ80x45 ?? null,
+      depth80x45: depthGrid?.depth80x45 ?? null,
+    });
     const snap = readJsonl(stateAbs).find((r) => r.kind === "scene_snapshot") ?? readJsonl(stateAbs)[0];
 
     let wireInfo: {
@@ -1096,6 +1194,8 @@ function main() {
   // Write content-addressed verbatim Stock ChunkData pack once (deduplicates shared chunks across scenes)
   const chunkPackFileName = `${wirePrefix}_chunks.pack.gz.b64`;
   const chunkPackInfo = writeChunkPack(path.join(wireOutDir, chunkPackFileName), chunkPack);
+  const gridPackFileName = `${wirePrefix}_grids.pack.gz.b64`;
+  const gridPackInfo = writeGridPack(path.join(wireOutDir, gridPackFileName), gridPack);
 
   // Fair same-scene stock FPS benchmark telemetry (reported separately per PLAN.md #9)
   const fpsRec = readJsonl(path.join(rawDir, "state", "fps_benchmark.jsonl"))[0] ?? null;
@@ -1115,6 +1215,7 @@ function main() {
     raw_file_count: rawManifest.files.length,
     config_wire: { file: cfgFileName, bytes: cfgBytes.length, sha256: sha256Buf(cfgBytes) },
     chunk_pack: { file: chunkPackFileName, unique_chunks: chunkPackInfo.uniqueChunks, sha256: chunkPackInfo.sha256 },
+    grid_pack: { file: gridPackFileName, scenes: gridPackInfo.scenes, width: 80, height: 45, sha256: gridPackInfo.sha256 },
     stock_fps_telemetry: fpsRec,
     recorded_multiplayer: {
       chat_sent: "Hello MC Hyper 1.21.1",

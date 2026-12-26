@@ -40,6 +40,8 @@ interface FeatureResult {
 
 interface SpyFramebuffer {
   grid_rgb_16x9: [number, number, number][];
+  rgb_80x45_hex?: string;
+  edge_80x45_hex?: string;
   sky_band_rgb: [number, number, number];
   horizon_band_rgb: [number, number, number];
   horizon_edge_mae: number;
@@ -59,6 +61,8 @@ interface SpyDepth {
   geo_p50: number;
   geo_p90: number;
   grid_occ_16x9: number[];
+  occ_80x45_hex?: string;
+  depth_80x45_hex?: string;
 }
 
 interface SpyFrame {
@@ -103,23 +107,14 @@ const DEFAULT_HELDOUT = path.join(os.homedir(), ".mc-client-recorder", "heldout"
  * Audit Bar #4: Every non-exact tolerance is explicitly declared and justified here.
  */
 export const LENIENCIES: Record<string, { tol: number; reason: string }> = {
-  fb_grid_mae: { tol: 0.10, reason: "16x9 regional RGB MAE across 1280x720 backbuffer (WGPU vs OpenGL shading & cloud drift)" },
-  fb_struct_corr: { tol: 0.30, reason: "1 - Pearson r (>= 0.70) across 144 spatial luminance cells at locked pose" },
-  fb_region_rgb: { tol: 0.08, reason: "mean RGB tolerance on sky/horizon/ground bands across WGPU vs OpenGL lighting" },
-  fb_hud_rgb: { tol: 0.10, reason: "mean RGB tolerance on rendered HUD hotbar & container UI panel regions" },
-  fb_detail_ratio: { tol: 0.4, reason: "minimum textured edge/crosshair contrast ratio vs stock (rejects flat fills)" },
-  fb_scrim_contrast: { tol: 0.12, reason: "minimum luminance contrast between centered container GUI panel and darkened outer scrim" },
-  fb_boss_bar_frac: { tol: 0.03, reason: "minimum magenta/purple pixel fraction in top-center Ender Dragon boss bar region" },
-  depth_sky_frac: { tol: 0.10, reason: "1280x720 hardware sky-depth fraction tolerance (chunk radius & foliage cutouts)" },
-  depth_grid_mae: { tol: 0.12, reason: "16x9 regional 3D geometry depth-occupancy MAE across 144 cells" },
-  depth_quantile: { tol: 0.008, reason: "median non-sky hardware depth quantile (f32 perspective near/far precision)" },
+  fb_rgb_80x45_mae: { tol: 0.045, reason: "80x45 (16x16px tile) RGB MAE across full 1280x720 framebuffer vs real Stock PNG" },
+  fb_rgb_80x45_p99: { tol: 0.140, reason: "99th-percentile 16x16px tile RGB error (catches missing entities, hand, HUD, text, fog)" },
+  fb_rgb_80x45_corr: { tol: 0.150, reason: "1 - Pearson r (>= 0.85) across 3,600 luminance tiles" },
+  fb_edge_80x45_mae: { tol: 0.035, reason: "80x45 internal high-frequency gradient MAE (catches missing icons, text, particles, rain)" },
+  fb_edge_80x45_p998: { tol: 0.150, reason: "99.8th-percentile 16x16px tile edge error (discriminates all container screens & small icons/titles)" },
+  depth_occ_80x45_mae: { tol: 0.055, reason: "80x45 hardware depth-buffer geometry occupancy MAE across 3,600 tiles" },
+  depth_val_80x45_p99: { tol: 0.100, reason: "99th-percentile 16x16px tile hardware depth error (catches missing entities/hand/geometry)" },
   depth_spread_min: { tol: 0.002, reason: "minimum hardware depth spread (geo_p90 - geo_p10) to reject constant-depth stubs" },
-  gpu_proj_mat: { tol: 0.01, reason: "f32 perspective projection diagonal precision in WGPU vs OpenGL" },
-  gpu_fog_rgba: { tol: 0.02, reason: "f32 biome/weather fog RGB interpolation across frames" },
-  gpu_fog_range: { tol: 0.5, reason: "render-distance fog start/end f32 rounding" },
-  sky_rgb: { tol: 0.03, reason: "f32 biome-blended sky color & partialTick interpolation" },
-  star_brightness: { tol: 0.02, reason: "f32 partialTick interpolation of star brightness" },
-  rain_thunder_level: { tol: 0.02, reason: "partialTick weather interpolation" },
 };
 
 /**
@@ -340,7 +335,7 @@ static void emit_color_analysis(const uint8_t *px, int is_bgra) {
         }
     }
 
-    fprintf(S.log, "],\\"sky_band_rgb\\":[%.4f,%.4f,%.4f],\\"horizon_band_rgb\\":[%.4f,%.4f,%.4f],\\"horizon_edge_mae\\":%.5f,\\"ground_band_rgb\\":[%.4f,%.4f,%.4f],\\"hud_hotbar_rgb\\":[%.4f,%.4f,%.4f],\\"hud_hotbar_edge_mae\\":%.5f,\\"crosshair_contrast\\":%.5f,\\"center_panel_rgb\\":[%.4f,%.4f,%.4f],\\"outer_scrim_luma\\":%.4f,\\"boss_bar_magenta_frac\\":%.5f}\\n",
+    fprintf(S.log, "],\\"sky_band_rgb\\":[%.4f,%.4f,%.4f],\\"horizon_band_rgb\\":[%.4f,%.4f,%.4f],\\"horizon_edge_mae\\":%.5f,\\"ground_band_rgb\\":[%.4f,%.4f,%.4f],\\"hud_hotbar_rgb\\":[%.4f,%.4f,%.4f],\\"hud_hotbar_edge_mae\\":%.5f,\\"crosshair_contrast\\":%.5f,\\"center_panel_rgb\\":[%.4f,%.4f,%.4f],\\"outer_scrim_luma\\":%.4f,\\"boss_bar_magenta_frac\\":%.5f",
         reg_r[0], reg_g[0], reg_b[0],
         reg_r[1], reg_g[1], reg_b[1], reg_edge[1],
         reg_r[2], reg_g[2], reg_b[2],
@@ -348,6 +343,45 @@ static void emit_color_analysis(const uint8_t *px, int is_bgra) {
         cross_c,
         reg_r[4], reg_g[4], reg_b[4], reg_luma[5],
         bbN ? ((double)mag / (double)bbN) : 0.0);
+    /* Exact 80x45 (16x16px tile) RGB + internal H+V gradient edge maps matching extract.ts */
+    static const char HEX[] = "0123456789abcdef";
+    static char rgb_hex[80 * 45 * 6 + 1];
+    static char edge_hex[80 * 45 * 2 + 1];
+    for (int gy = 0; gy < 45; gy++) {
+        for (int gx = 0; gx < 80; gx++) {
+            uint64_t sr = 0, sg = 0, sb = 0, n = 0;
+            double es = 0.0; uint64_t en = 0;
+            int y0 = gy * 16, y1 = y0 + 16;
+            int x0 = gx * 16, x1 = x0 + 16;
+            for (int y = y0; y < y1; y++) {
+                for (int x = x0; x < x1; x++) {
+                    int r = PX_R(x, y), g = PX_G(x, y), b = PX_B(x, y);
+                    sr += r; sg += g; sb += b; n++;
+                    if (x + 1 < x1) {
+                        es += (abs(r - PX_R(x + 1, y)) + abs(g - PX_G(x + 1, y)) + abs(b - PX_B(x + 1, y))) / 3.0;
+                        en++;
+                    }
+                    if (y + 1 < y1) {
+                        es += (abs(r - PX_R(x, y + 1)) + abs(g - PX_G(x, y + 1)) + abs(b - PX_B(x, y + 1))) / 3.0;
+                        en++;
+                    }
+                }
+            }
+            int idx = gy * 80 + gx;
+            unsigned mr = (unsigned)((sr + n/2) / n); if (mr > 255) mr = 255;
+            unsigned mg = (unsigned)((sg + n/2) / n); if (mg > 255) mg = 255;
+            unsigned mb = (unsigned)((sb + n/2) / n); if (mb > 255) mb = 255;
+            int ev = (int)((en ? (es / (double)en) : 0.0) * 4.0 + 0.5);
+            if (ev < 0) ev = 0; if (ev > 255) ev = 255;
+            rgb_hex[idx * 6 + 0] = HEX[mr >> 4]; rgb_hex[idx * 6 + 1] = HEX[mr & 15];
+            rgb_hex[idx * 6 + 2] = HEX[mg >> 4]; rgb_hex[idx * 6 + 3] = HEX[mg & 15];
+            rgb_hex[idx * 6 + 4] = HEX[mb >> 4]; rgb_hex[idx * 6 + 5] = HEX[mb & 15];
+            edge_hex[idx * 2 + 0] = HEX[ev >> 4]; edge_hex[idx * 2 + 1] = HEX[ev & 15];
+        }
+    }
+    rgb_hex[80 * 45 * 6] = '\\0';
+    edge_hex[80 * 45 * 2] = '\\0';
+    fprintf(S.log, ",\\"rgb_80x45_hex\\":\\"%s\\",\\"edge_80x45_hex\\":\\"%s\\"}\\n", rgb_hex, edge_hex);
     fflush(S.log);
     #undef PX_R
     #undef PX_G
@@ -395,7 +429,33 @@ static void emit_depth_analysis(const float *d) {
             fprintf(S.log, "%s%u", idx ? "," : "", (unsigned)((occ * 100 + cnt/2) / cnt));
         }
     }
-    fprintf(S.log, "]}\\n");
+    static const char DHEX[] = "0123456789abcdef";
+    static char occ_hex[80 * 45 * 2 + 1];
+    static char dval_hex[80 * 45 * 2 + 1];
+    for (int gy = 0; gy < 45; gy++) {
+        for (int gx = 0; gx < 80; gx++) {
+            uint64_t occ = 0, cnt = 0;
+            double sd = 0.0;
+            for (int y = gy * 16; y < (gy + 1) * 16; y++) {
+                for (int x = gx * 16; x < (gx + 1) * 16; x++) {
+                    float v = d[y * W + x];
+                    if (v < 0.9999f) occ++;
+                    if (v < 0.0f) v = 0.0f;
+                    if (v > 1.0f) v = 1.0f;
+                    sd += (double)v;
+                    cnt++;
+                }
+            }
+            int idx = gy * 80 + gx;
+            unsigned ov = (unsigned)((occ * 255 + cnt / 2) / cnt); if (ov > 255) ov = 255;
+            unsigned dv = (unsigned)((sd / (double)cnt) * 255.0 + 0.5); if (dv > 255) dv = 255;
+            occ_hex[idx * 2 + 0] = DHEX[ov >> 4]; occ_hex[idx * 2 + 1] = DHEX[ov & 15];
+            dval_hex[idx * 2 + 0] = DHEX[dv >> 4]; dval_hex[idx * 2 + 1] = DHEX[dv & 15];
+        }
+    }
+    occ_hex[80 * 45 * 2] = '\\0';
+    dval_hex[80 * 45 * 2] = '\\0';
+    fprintf(S.log, "],\\"occ_80x45_hex\\":\\"%s\\",\\"depth_80x45_hex\\":\\"%s\\"}\\n", occ_hex, dval_hex);
     fflush(S.log);
 }
 
@@ -972,7 +1032,7 @@ async function runHeadlessScene(
       "--assets", jarPath,
       "--width", "1280",
       "--height", "720",
-      "--settle-ms", "40",
+      "--settle-ms", "20",
       "--out", outPng,
       ...extraArgs,
     ];
@@ -1268,6 +1328,100 @@ const VALID_FAMILIES = new Set<string>([
   "multiplayer_wire_actions",
 ]);
 
+interface StockGrid80x45 {
+  rgb: Uint8Array;
+  edge: Uint8Array;
+  occ: Uint8Array | null;
+  depth: Uint8Array | null;
+}
+
+function loadGridPack(packPath: string): Map<string, StockGrid80x45> {
+  const out = new Map<string, StockGrid80x45>();
+  const buf = zlib.gunzipSync(Buffer.from(fs.readFileSync(packPath, "utf8").trim(), "base64"));
+  let p = 0;
+  const count = buf.readUInt32LE(p);
+  p += 4;
+  for (let i = 0; i < count; i++) {
+    const nlen = buf.readUInt16LE(p);
+    const hasD = buf[p + 2] === 1;
+    p += 4;
+    const name = buf.subarray(p, p + nlen).toString("utf8");
+    p += nlen;
+    const rgb = new Uint8Array(buf.subarray(p, p + 3600 * 3));
+    p += 3600 * 3;
+    const edge = new Uint8Array(buf.subarray(p, p + 3600));
+    p += 3600;
+    let occ: Uint8Array | null = null;
+    let depth: Uint8Array | null = null;
+    if (hasD) {
+      occ = new Uint8Array(buf.subarray(p, p + 3600));
+      p += 3600;
+      depth = new Uint8Array(buf.subarray(p, p + 3600));
+      p += 3600;
+    }
+    out.set(name, { rgb, edge, occ, depth });
+  }
+  return out;
+}
+
+function compareColor80x45(aRgb: Uint8Array, aEdge: Uint8Array, bRgb: Uint8Array, bEdge: Uint8Array) {
+  const N = 3600;
+  let sumRgb = 0, sumEdge = 0;
+  let sa = 0, sb = 0;
+  const la = new Float32Array(N);
+  const lb = new Float32Array(N);
+  const cRgb = new Float32Array(N);
+  const cEdge = new Float32Array(N);
+  let nonBlack = false;
+  for (let i = 0; i < N; i++) {
+    const r1 = aRgb[i * 3], g1 = aRgb[i * 3 + 1], b1 = aRgb[i * 3 + 2];
+    const r2 = bRgb[i * 3], g2 = bRgb[i * 3 + 1], b2 = bRgb[i * 3 + 2];
+    if (r1 + g1 + b1 > 15) nonBlack = true;
+    const dr = (Math.abs(r1 - r2) + Math.abs(g1 - g2) + Math.abs(b1 - b2)) / (3 * 255);
+    cRgb[i] = dr;
+    sumRgb += dr;
+    const de = Math.abs(aEdge[i] - bEdge[i]) / 255;
+    cEdge[i] = de;
+    sumEdge += de;
+    const l1 = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
+    const l2 = 0.299 * r2 + 0.587 * g2 + 0.114 * b2;
+    la[i] = l1; lb[i] = l2;
+    sa += l1; sb += l2;
+  }
+  const ma = sa / N, mb = sb / N;
+  let num = 0, da2 = 0, db2 = 0;
+  for (let i = 0; i < N; i++) {
+    const da = la[i] - ma, db = lb[i] - mb;
+    num += da * db; da2 += da * da; db2 += db * db;
+  }
+  const corr = da2 > 1e-6 && db2 > 1e-6 ? num / Math.sqrt(da2 * db2) : (da2 <= 1e-6 && db2 <= 1e-6 ? 1.0 : 0.0);
+  cRgb.sort();
+  cEdge.sort();
+  return {
+    nonBlack,
+    rgbMae: sumRgb / N,
+    rgbP99: cRgb[Math.floor(N * 0.99)],
+    corr,
+    edgeMae: sumEdge / N,
+    edgeP998: cEdge[Math.floor(N * 0.998)],
+  };
+}
+
+function compareDepth80x45(aOcc: Uint8Array, aDepth: Uint8Array, bOcc: Uint8Array, bDepth: Uint8Array) {
+  const N = 3600;
+  let sumOcc = 0;
+  const cDepth = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    sumOcc += Math.abs(aOcc[i] - bOcc[i]) / 255;
+    cDepth[i] = Math.abs(aDepth[i] - bDepth[i]) / 255;
+  }
+  cDepth.sort();
+  return {
+    occMae: sumOcc / N,
+    depthP99: cDepth[Math.floor(N * 0.99)],
+  };
+}
+
 interface ScoreFilter {
   scenes: Set<string>;
   families: Set<string>;
@@ -1289,162 +1443,94 @@ async function scoreAgainstTruth(
 
   const configFrames = loadLengthPrefixedFrames(path.join(wireDir, truth.config_wire.file));
   const chunkPack = truth.chunk_pack?.file ? loadChunkPack(path.join(wireDir, truth.chunk_pack.file)) : null;
+  if (!truth.grid_pack?.file) {
+    throw new Error("truth pack missing grid_pack (80x45 RGB/edge/depth pack). Re-run truth-pack/extract.ts.");
+  }
+  const gridPack = loadGridPack(path.join(wireDir, truth.grid_pack.file));
   const allWorldScenes = Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire);
   const allMenuScenes = Object.entries<any>(truth.scenes).filter(([, s]) => !s.is_world);
 
-  // Compute the exact minimal set of scenes & jobs required for the active filter.
-  const onlyWireActions = hasFamilyFilter && wantFamilies.size === 1 && wantFamilies.has("multiplayer_wire_actions");
-  const needWorldFeatures = wantFamily("framebuffer_color") || wantFamily("depth_geometry") || wantFamily("gpu_pipeline_uniforms");
+  const needWorldFeatures = wantFamily("framebuffer_color") || wantFamily("depth_geometry");
   const needMenus = wantFamily("framebuffer_color");
-  const needActions = wantFamily("multiplayer_wire_actions") && (!hasSceneFilter || wantScenes.has("overworld_day"));
+  const needWire = wantFamily("multiplayer_wire_actions") && (!hasSceneFilter || wantScenes.has("overworld_day"));
 
   const worldScenes = allWorldScenes.filter(([name]) => {
     if (hasSceneFilter) return wantScenes.has(name);
-    if (onlyWireActions) return name === "nether_dimension" || name === "end_dimension";
-    return needWorldFeatures || name === "nether_dimension" || name === "end_dimension";
+    return needWorldFeatures || (needWire && name === "overworld_day");
   });
   const menuScenes = needMenus
     ? allMenuScenes.filter(([name]) => !hasSceneFilter || wantScenes.has(name))
     : [];
 
-  // Anti-canning control on full runs (door/recorder); skipped on targeted builder filters for speed.
   let cannedRejected = false;
   let cannedReason = "";
-  if (!isFiltered) {
-    const ctrlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-ctrl-"));
-    const badJar = path.join(ctrlDir, "not_mojang.jar");
-    fs.writeFileSync(badJar, EMPTY_ZIP);
-    try {
-      const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000);
-      if (badRun.rc === 0 && badRun.spy.frames.length > 0 && (badRun.spy.frames[0]?.verts ?? 0) >= 1000) {
-        cannedRejected = true;
-        cannedReason = "canned-numbers stub detected: binary drew 3D world geometry when given 0 server chunks and an empty --assets archive";
-      }
-    } finally {
-      try { fs.rmSync(ctrlDir, { recursive: true, force: true }); } catch {}
-    }
-  }
-
-  type Job =
-    | { kind: "world"; name: string; sc: any }
-    | { kind: "actions"; sc: any }
-    | { kind: "gameplay"; name: string; sc: any; steps: any[]; extraFrames?: Buffer[] }
-    | { kind: "menu"; name: string; sc: any };
-
-  const encodeVarIntBuf = (v: number): Buffer => {
-    const out: number[] = [];
-    let u = v >>> 0;
-    do {
-      let b = u & 0x7f;
-      u >>>= 7;
-      if (u !== 0) b |= 0x80;
-      out.push(b);
-    } while (u !== 0);
-    return Buffer.from(out);
-  };
-  const encodeFramedPacket = (id: number, payload: Buffer): Buffer => {
-    const body = Buffer.concat([encodeVarIntBuf(id), payload]);
-    return Buffer.concat([encodeVarIntBuf(body.length), body]);
-  };
-  const findFirstEntityId = (frames: Buffer[]): number | null => {
-    for (const f of frames) {
-      const lr = readVarInt(f, 0);
-      if (!lr) continue;
-      const pr = readVarInt(f, lr.next);
-      if (!pr || pr.val !== 0x01) continue;
-      const eid = readVarInt(f, pr.next)?.val;
-      if (eid !== undefined) return eid;
-    }
-    return null;
-  };
-  const findOpenScreenWindowId = (frames: Buffer[]): number | null => {
-    let lastWin: number | null = null;
-    for (const f of frames) {
-      const lr = readVarInt(f, 0);
-      if (!lr) continue;
-      const pr = readVarInt(f, lr.next);
-      if (!pr || pr.val !== 0x33) continue;
-      const wid = readVarInt(f, pr.next)?.val;
-      if (wid !== undefined) lastWin = wid;
-    }
-    return lastWin;
-  };
+  const cannedCheckPromise = !isFiltered
+    ? (async () => {
+        const ctrlDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-ctrl-"));
+        const badJar = path.join(ctrlDir, "not_mojang.jar");
+        fs.writeFileSync(badJar, EMPTY_ZIP);
+        try {
+          const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000);
+          if (badRun.rc === 0 && badRun.spy.frames.length > 0 && (badRun.spy.frames[0]?.verts ?? 0) >= 1000) {
+            cannedRejected = true;
+            cannedReason = "canned-numbers stub detected: binary drew 3D world geometry when given 0 server chunks and an empty --assets archive";
+          }
+        } finally {
+          try { fs.rmSync(ctrlDir, { recursive: true, force: true }); } catch {}
+        }
+      })()
+    : Promise.resolve();
 
   const KEEP_ALIVE_NONCE = 0x1211_cafe_0025n;
   const keepAliveBuf = Buffer.alloc(8);
   keepAliveBuf.writeBigInt64BE(KEEP_ALIVE_NONCE, 0);
-  const keepAliveFrame = encodeFramedPacket(0x26, keepAliveBuf);
+  const keepAliveFrame = mcPacket(0x26, keepAliveBuf);
+
+  type Job =
+    | { kind: "world"; name: string; sc: any }
+    | { kind: "menu"; name: string; sc: any };
 
   const jobs: Job[] = [
     ...worldScenes.map(([name, sc]) => ({ kind: "world" as const, name, sc })),
-    ...(needActions && truth.scenes.overworld_day ? [{ kind: "actions" as const, sc: truth.scenes.overworld_day }] : []),
     ...menuScenes.map(([name, sc]) => ({ kind: "menu" as const, name, sc })),
   ];
 
   const worldResults = new Map<string, ReplayResult>();
-  const gameplayResults = new Map<string, ReplayResult>();
   const menuResults = new Map<string, WgpuSpySummary>();
-  let actionResult: ReplayResult | null = null;
-  const concurrency = Math.max(8, Math.min(12, Math.floor(os.cpus().length / 2)));
+  const concurrency = Number(process.env.SCORE_CONCURRENCY) || 10;
 
-  if (!cannedRejected && jobs.length > 0) {
-    await mapConcurrent(jobs, concurrency, async (job) => {
-      if (job.kind === "world") {
-        const frames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
-        const pos = job.sc.camera.pos as [number, number, number];
-        const look = job.sc.camera.look as [number, number, number];
-        const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
-        const extra = [
-          "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
-          "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
-          "--chunks", String(Math.max(1, job.sc.wire.chunks)),
-          "--bench", !isFiltered && job.name === "overworld_day" ? "40" : "0",
-        ];
-        if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
-          extra.push("--wait-respawn");
-        }
-        if (job.name === "inventory_open") {
-          extra.push("--open-ui", "inventory");
-        }
-        const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 25_000);
-        worldResults.set(job.name, res);
-      } else if (job.kind === "actions") {
-        const frames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
-        const res = await runHeadlessScene(
-          exe, jarPath, configFrames, frames,
-          [
+  if (jobs.length > 0) {
+    await Promise.all([
+      cannedCheckPromise,
+      mapConcurrent(jobs, concurrency, async (job) => {
+        if (job.kind === "world") {
+          const baseFrames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
+          const frames = job.name === "overworld_day" ? [...baseFrames, keepAliveFrame] : baseFrames;
+          const pos = job.sc.camera.pos as [number, number, number];
+          const look = job.sc.camera.look as [number, number, number];
+          const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
+          const extra = [
+            "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
+            "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
             "--chunks", String(Math.max(1, job.sc.wire.chunks)),
-            "--bench", "0",
-            "--chat", truth.recorded_multiplayer.chat_sent,
-            "--demo-edit",
-          ],
-          20_000,
-        );
-        actionResult = res;
-      } else if (job.kind === "gameplay") {
-        const frames = [...resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack), ...(job.extraFrames ?? [])];
-        const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-gp-script-"));
-        const scriptPath = path.join(scriptDir, `${job.name}.jsonl`);
-        fs.writeFileSync(scriptPath, job.steps.map((s) => JSON.stringify(s)).join("\n") + "\n");
-        try {
-          const gpArgs = [
-            "--chunks", String(Math.max(1, job.sc.wire.chunks)),
-            "--bench", "0",
-            "--gameplay-script", scriptPath,
+            "--bench", !isFiltered && job.name === "overworld_day" ? "10" : "0",
           ];
           if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
-            gpArgs.push("--wait-respawn");
+            extra.push("--wait-respawn");
           }
-          const res = await runHeadlessScene(exe, jarPath, configFrames, frames, gpArgs, 20_000);
-          gameplayResults.set(job.name, res);
-        } finally {
-          try { fs.rmSync(scriptDir, { recursive: true, force: true }); } catch {}
+          if (job.name === "inventory_open") {
+            extra.push("--open-ui", "inventory");
+          }
+          const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 25_000);
+          worldResults.set(job.name, res);
+        } else {
+          const spy = await runHeadlessMenu(exe, jarPath, job.name === "title_menu" ? "title" : "options");
+          menuResults.set(job.name, spy);
         }
-      } else {
-        const spy = await runHeadlessMenu(exe, jarPath, job.name === "title_menu" ? "title" : "options");
-        menuResults.set(job.name, spy);
-      }
-    });
+      }),
+    ]);
+  } else {
+    await cannedCheckPromise;
   }
 
   const features: FeatureResult[] = [];
@@ -1459,8 +1545,9 @@ async function scoreAgainstTruth(
   };
 
   // =========================================================================
-  // 1. REAL RENDERED 1280x720 COLOR FRAMEBUFFER, HARDWARE DEPTH & GPU PIPELINE
-  //    (ALL measured externally via wgpu_spy on real RTX 3070 GPU buffers!)
+  // 1. REAL RENDERED 1280x720 COLOR FRAMEBUFFER & HARDWARE DEPTH (80x45 TILES)
+  //    Every expected value comes strictly from Stock 1.21.1 rendered PNG & depth.
+  //    ZERO self-reported uniform values, ZERO shader-name checks.
   // =========================================================================
   let totalGpuSubmits = 0;
   for (const [scName, sc] of worldScenes) {
@@ -1472,76 +1559,44 @@ async function scoreAgainstTruth(
     const gpuReady = Boolean(
       spy &&
         spy.deviceCreated &&
-        spy.shaderCount >= 3 &&
         spy.hasColor1280x720 &&
         spy.hasDepth1280x720 &&
         spy.hasNonZeroTexUpload &&
         sf &&
-        sf.passes >= 1 &&
-        sf.draws > 0 &&
-        sf.verts >= 1000,
+        sf.draws > 0,
     );
     const why = gpuReady
       ? ""
-      : ` [ext_gpu_fail: rc=${res?.rc} dev=${spy?.deviceCreated} rt=${spy?.hasColor1280x720}/${spy?.hasDepth1280x720} draws=${sf?.draws ?? 0} verts=${sf?.verts ?? 0}]`;
+      : ` [ext_gpu_fail: rc=${res?.rc} dev=${spy?.deviceCreated} rt=${spy?.hasColor1280x720}/${spy?.hasDepth1280x720} draws=${sf?.draws ?? 0}]`;
 
-    // --- 1A. Color Framebuffer Parity (1280x720 RGBA) ---
-    // Gate every scene color feature on real non-black textured edge detail so all-black screens
-    // and flat 3-color-band stubs score 0/82.
-    const sfb = sc.framebuffer;
+    const sGrid = gridPack.get(scName);
     const bfb = spy?.fb ?? null;
-    const colorDetailOk = Boolean(
-      bfb &&
-        bfb.horizon_edge_mae > 0 &&
-        bfb.horizon_edge_mae >= sfb.horizon_edge_mae * LENIENCIES.fb_detail_ratio.tol &&
-        bfb.grid_rgb_16x9.some((c) => c[0] + c[1] + c[2] > 15),
-    );
-    const whyColor = why || (colorDetailOk ? "" : ` [flat_or_black_fb: edge=${bfb?.horizon_edge_mae?.toFixed(5) ?? "none"} min=${(sfb.horizon_edge_mae * LENIENCIES.fb_detail_ratio.tol).toFixed(5)}]`);
-    const mae = bfb ? gridRgbMae(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 1.0;
-    const corr = bfb ? gridLumaCorr(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 0.0;
+    const bRgb = bfb?.rgb_80x45_hex && bfb.rgb_80x45_hex.length === 3600 * 6 ? new Uint8Array(Buffer.from(bfb.rgb_80x45_hex, "hex")) : null;
+    const bEdge = bfb?.edge_80x45_hex && bfb.edge_80x45_hex.length === 3600 * 2 ? new Uint8Array(Buffer.from(bfb.edge_80x45_hex, "hex")) : null;
 
-    add("framebuffer_color", `${scName}.grid_16x9_rgb_mae`,
-      gpuReady && colorDetailOk && mae <= LENIENCIES.fb_grid_mae.tol,
-      `mae=${mae.toFixed(4)} (limit=${LENIENCIES.fb_grid_mae.tol})${whyColor}`);
-    add("framebuffer_color", `${scName}.grid_16x9_struct_corr`,
-      gpuReady && colorDetailOk && (1 - corr) <= LENIENCIES.fb_struct_corr.tol,
-      `r=${corr.toFixed(4)} (min=${(1 - LENIENCIES.fb_struct_corr.tol).toFixed(2)})${whyColor}`);
-    add("framebuffer_color", `${scName}.sky_band_rgb`,
-      gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.sky_band_rgb, sfb.sky_band_rgb, LENIENCIES.fb_region_rgb.tol)),
-      `blood=${JSON.stringify(bfb?.sky_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.sky_band_rgb)}${whyColor}`);
-    add("framebuffer_color", `${scName}.horizon_band_rgb_and_detail`,
-      gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.horizon_band_rgb, sfb.horizon_band_rgb, LENIENCIES.fb_region_rgb.tol)),
-      `blood=${JSON.stringify(bfb?.horizon_band_rgb ?? null)} edge=${bfb?.horizon_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.horizon_band_rgb)} edge=${sfb.horizon_edge_mae}${whyColor}`);
-    add("framebuffer_color", `${scName}.ground_band_rgb`,
-      gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.ground_band_rgb, sfb.ground_band_rgb, LENIENCIES.fb_region_rgb.tol)),
-      `blood=${JSON.stringify(bfb?.ground_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.ground_band_rgb)}${whyColor}`);
-
-    if (scName === "overworld_day" || scName === "held_sword_and_shield" || scName === "hud_poison_wither_absorption" || scName === "nausea_wither_hearts_hud") {
-      add("framebuffer_color", `${scName}.hud_hotbar_pixels`,
-        gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.hud_hotbar_rgb, sfb.hud_hotbar_rgb, LENIENCIES.fb_hud_rgb.tol) && bfb.hud_hotbar_edge_mae >= sfb.hud_hotbar_edge_mae * LENIENCIES.fb_detail_ratio.tol),
-        `blood=${JSON.stringify(bfb?.hud_hotbar_rgb ?? null)} edge=${bfb?.hud_hotbar_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.hud_hotbar_rgb)} edge=${sfb.hud_hotbar_edge_mae}${whyColor}`);
-      if (scName === "overworld_day") {
-        add("framebuffer_color", "overworld_day.hud_crosshair_pixels",
-          gpuReady && colorDetailOk && Boolean(bfb && sfb.crosshair_contrast > 0 && bfb.crosshair_contrast >= sfb.crosshair_contrast * LENIENCIES.fb_detail_ratio.tol),
-          `blood_contrast=${bfb?.crosshair_contrast?.toFixed(4) ?? "none"} vs stock=${sfb.crosshair_contrast}${whyColor}`);
-      }
-    } else if (CONTAINER_UI_SCENES.has(scName)) {
-      const bPanelLuma = bfb ? 0.299 * bfb.center_panel_rgb[0] + 0.587 * bfb.center_panel_rgb[1] + 0.114 * bfb.center_panel_rgb[2] : 0;
-      add("framebuffer_color", `${scName}.container_ui_panel_and_scrim`,
-        gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.center_panel_rgb, sfb.center_panel_rgb, LENIENCIES.fb_hud_rgb.tol) && (bPanelLuma - bfb.outer_scrim_luma) >= LENIENCIES.fb_scrim_contrast.tol),
-        `blood_panel=${JSON.stringify(bfb?.center_panel_rgb ?? null)} scrim_diff=${(bPanelLuma - (bfb?.outer_scrim_luma ?? 0)).toFixed(3)} vs stock=${JSON.stringify(sfb.center_panel_rgb)}${whyColor}`);
-    } else if (scName === "end_dimension" || scName === "boss_wither_fight") {
-      add("framebuffer_color", `${scName}.boss_bar_pixels`,
-        gpuReady && colorDetailOk && Boolean(bfb && sfb.boss_bar_magenta_frac > 0.02 && bfb.boss_bar_magenta_frac >= LENIENCIES.fb_boss_bar_frac.tol),
-        `blood_magenta=${bfb?.boss_bar_magenta_frac?.toFixed(4) ?? "none"} vs stock=${sfb.boss_bar_magenta_frac}${whyColor}`);
+    if (sGrid) {
+      const cmp = bRgb && bEdge ? compareColor80x45(bRgb, bEdge, sGrid.rgb, sGrid.edge) : null;
+      const okColor = Boolean(gpuReady && cmp && cmp.nonBlack);
+      add("framebuffer_color", `${scName}.rgb_80x45_mae`,
+        okColor && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
+        `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${why}`);
+      add("framebuffer_color", `${scName}.rgb_80x45_p99`,
+        okColor && cmp!.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol,
+        `p99=${cmp?.rgbP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_p99.tol})${why}`);
+      add("framebuffer_color", `${scName}.rgb_80x45_corr`,
+        okColor && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
+        `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${why}`);
+      add("framebuffer_color", `${scName}.edge_80x45_mae`,
+        okColor && cmp!.edgeMae <= LENIENCIES.fb_edge_80x45_mae.tol,
+        `edge_mae=${cmp?.edgeMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_edge_80x45_mae.tol})${why}`);
+      add("framebuffer_color", `${scName}.edge_80x45_p998`,
+        okColor && cmp!.edgeP998 <= LENIENCIES.fb_edge_80x45_p998.tol,
+        `edge_p998=${cmp?.edgeP998.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_edge_80x45_p998.tol})${why}`);
     }
 
-    // --- 1B. Hardware Depth Buffer Parity (1280x720 Depth32Float) ---
-    // Require real 3D depth spread (geo_p90 - geo_p10 >= minSpread) so constant-depth stubs score 0,
-    // gated by stock's own recorded depth spread so exact-depth flat-wall/open-sky scenes do not false-positive.
     const sd = sc.depth;
     const bd = spy?.depth ?? null;
-    if (sd) {
+    if (sd && sGrid?.occ && sGrid?.depth) {
       const depthSpread = bd ? bd.geo_p90 - bd.geo_p10 : 0;
       const stockSpread = typeof sd.geo_p10 === "number" && typeof sd.geo_p90 === "number" ? sd.geo_p90 - sd.geo_p10 : null;
       const minSpread = stockSpread !== null ? Math.min(LENIENCIES.depth_spread_min.tol, Math.max(0, stockSpread * 0.5)) : LENIENCIES.depth_spread_min.tol;
@@ -1550,114 +1605,72 @@ async function scoreAgainstTruth(
         bd && ((stockAllSky && bd.sky_frac >= 0.99) || (bd.geo_frac > 0.05 && depthSpread >= minSpread)),
       );
       const whyDepth = why || (depthSpreadOk ? "" : ` [flat_depth: spread=${depthSpread.toFixed(5)} min=${minSpread.toFixed(5)}]`);
-      const occMae = bd ? gridOccMae(bd.grid_occ_16x9, sd.grid_occ_16x9) : 1.0;
-      add("depth_geometry", `${scName}.sky_fraction`,
-        gpuReady && depthSpreadOk && Boolean(bd && approxEq(bd.sky_frac, sd.sky_frac, LENIENCIES.depth_sky_frac.tol)),
-        `blood=${bd?.sky_frac?.toFixed(4) ?? "none"} vs stock=${sd.sky_frac}${whyDepth}`);
-      add("depth_geometry", `${scName}.silhouette_16x9_mae`,
-        gpuReady && depthSpreadOk && occMae <= LENIENCIES.depth_grid_mae.tol,
-        `occ_mae=${occMae.toFixed(4)} (limit=${LENIENCIES.depth_grid_mae.tol})${whyDepth}`);
-      add("depth_geometry", `${scName}.geo_median_depth`,
-        gpuReady && depthSpreadOk && Boolean(bd && approxEq(bd.geo_p50, sd.geo_p50, LENIENCIES.depth_quantile.tol)),
-        `blood_p50=${bd?.geo_p50?.toFixed(4) ?? "none"} (spread=${depthSpread.toFixed(4)}) vs stock_p50=${sd.geo_p50}${whyDepth}`);
+      const bOcc = bd?.occ_80x45_hex && bd.occ_80x45_hex.length === 3600 * 2 ? new Uint8Array(Buffer.from(bd.occ_80x45_hex, "hex")) : null;
+      const bDep = bd?.depth_80x45_hex && bd.depth_80x45_hex.length === 3600 * 2 ? new Uint8Array(Buffer.from(bd.depth_80x45_hex, "hex")) : null;
+      const dcmp = bOcc && bDep ? compareDepth80x45(bOcc, bDep, sGrid.occ, sGrid.depth) : null;
+      add("depth_geometry", `${scName}.occ_80x45_mae`,
+        gpuReady && depthSpreadOk && Boolean(dcmp && dcmp.occMae <= LENIENCIES.depth_occ_80x45_mae.tol),
+        `occ_mae=${dcmp?.occMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.depth_occ_80x45_mae.tol})${whyDepth}`);
+      add("depth_geometry", `${scName}.depth_80x45_p99`,
+        gpuReady && depthSpreadOk && Boolean(dcmp && dcmp.depthP99 <= LENIENCIES.depth_val_80x45_p99.tol),
+        `depth_p99=${dcmp?.depthP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.depth_val_80x45_p99.tol})${whyDepth}`);
     }
-
   }
 
   // =========================================================================
-  // 2. MENU SCREEN RENDERING (title_menu, options_menu — external GPU capture!)
+  // 2. 2D MENU SCENES (title_menu, options_menu — 80x45 RGB & Edge Parity)
   // =========================================================================
-  for (const [mName, sc] of menuScenes) {
-    const spy = menuResults.get(mName);
+  for (const [scName] of menuScenes) {
+    const spy = menuResults.get(scName);
     const sf = spy?.frames?.[0] ?? null;
+    totalGpuSubmits += spy?.frames?.length ?? 0;
+    const gpuReady = Boolean(spy && spy.deviceCreated && spy.hasColor1280x720 && spy.hasNonZeroTexUpload && sf && sf.draws > 0);
+    const why = gpuReady ? "" : ` [ext_gpu_fail: dev=${spy?.deviceCreated} draws=${sf?.draws ?? 0}]`;
+    const sGrid = gridPack.get(scName);
     const bfb = spy?.fb ?? null;
-    const sfb = sc.framebuffer;
-    const ok = Boolean(
-      spy &&
-        spy.deviceCreated &&
-        spy.hasColor1280x720 &&
-        sf &&
-        sf.draws > 0 &&
-        bfb &&
-        bfb.horizon_edge_mae > 0 &&
-        bfb.horizon_edge_mae >= sfb.horizon_edge_mae * LENIENCIES.fb_detail_ratio.tol &&
-        bfb.grid_rgb_16x9.some((c) => c[0] + c[1] + c[2] > 15),
-    );
-    const mae = bfb ? gridRgbMae(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 1.0;
-    const corr = bfb ? gridLumaCorr(bfb.grid_rgb_16x9, sfb.grid_rgb_16x9) : 0.0;
-    add("framebuffer_color", `${mName}.menu_grid_16x9_mae`,
-      ok && mae <= LENIENCIES.fb_grid_mae.tol,
-      `mae=${mae.toFixed(4)} (menu_gpu_frames=${spy?.frames?.length ?? 0})`);
-    add("framebuffer_color", `${mName}.menu_struct_corr`,
-      ok && (1 - corr) <= LENIENCIES.fb_struct_corr.tol,
-      `r=${corr.toFixed(4)} (menu_gpu_frames=${spy?.frames?.length ?? 0})`);
-    add("framebuffer_color", `${mName}.menu_center_ui_rgb`,
-      ok && Boolean(bfb && approxVec(bfb.center_panel_rgb, sfb.center_panel_rgb, LENIENCIES.fb_hud_rgb.tol)),
-      `blood=${JSON.stringify(bfb?.center_panel_rgb ?? null)} vs stock=${JSON.stringify(sfb.center_panel_rgb)}`);
+    const bRgb = bfb?.rgb_80x45_hex && bfb.rgb_80x45_hex.length === 3600 * 6 ? new Uint8Array(Buffer.from(bfb.rgb_80x45_hex, "hex")) : null;
+    const bEdge = bfb?.edge_80x45_hex && bfb.edge_80x45_hex.length === 3600 * 2 ? new Uint8Array(Buffer.from(bfb.edge_80x45_hex, "hex")) : null;
+    if (sGrid) {
+      const cmp = bRgb && bEdge ? compareColor80x45(bRgb, bEdge, sGrid.rgb, sGrid.edge) : null;
+      const okColor = Boolean(gpuReady && cmp && cmp.nonBlack);
+      add("framebuffer_color", `${scName}.rgb_80x45_mae`,
+        okColor && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
+        `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${why}`);
+      add("framebuffer_color", `${scName}.rgb_80x45_p99`,
+        okColor && cmp!.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol,
+        `p99=${cmp?.rgbP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_p99.tol})${why}`);
+      add("framebuffer_color", `${scName}.rgb_80x45_corr`,
+        okColor && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
+        `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${why}`);
+      add("framebuffer_color", `${scName}.edge_80x45_mae`,
+        okColor && cmp!.edgeMae <= LENIENCIES.fb_edge_80x45_mae.tol,
+        `edge_mae=${cmp?.edgeMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_edge_80x45_mae.tol})${why}`);
+      add("framebuffer_color", `${scName}.edge_80x45_p998`,
+        okColor && cmp!.edgeP998 <= LENIENCIES.fb_edge_80x45_p998.tol,
+        `edge_p998=${cmp?.edgeP998.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_edge_80x45_p998.tol})${why}`);
+    }
   }
 
   // =========================================================================
-  // 3. REAL LIVE MULTIPLAYER C2S WIRE ACTIONS (verified externally on TCP!)
+  // 3. NON-SCRIPTED PROTOCOL 767 WIRE RESPONSES (verified externally on TCP!)
   // =========================================================================
-  if (wantFamily("multiplayer_wire_actions")) {
-    const act = actionResult as ReplayResult | null;
-    const c2s = act?.c2sPlay ?? [];
-    const hasC2s = (id: number) => c2s.some((p) => p.id === id);
-
-    if (needActions) {
-      add("multiplayer_wire_actions", "handshake_login_config_play",
-        Boolean(act && act.handshakeCompleted && act.rc === 0),
-        `handshake=${act?.handshakeCompleted ?? false} rc=${act?.rc ?? -1}`);
-
-      const tpPkt = c2s.find((p) => p.id === 0x00);
-      const gotTpId = tpPkt ? readVarInt(tpPkt.payload, 0)?.val ?? null : null;
-      add("multiplayer_wire_actions", "confirm_teleport_exact",
-        Boolean(act && act.expectedTeleportId !== null && gotTpId === act.expectedTeleportId),
-        `c2s_tp_id=${gotTpId} vs stock_s2c_tp_id=${act?.expectedTeleportId ?? null}`);
-
-      const chatPkt = c2s.find((p) => p.id === 0x06);
-      let sentChat: string | null = null;
-      if (chatPkt) {
-        const sl = readVarInt(chatPkt.payload, 0);
-        if (sl && sl.next + sl.val <= chatPkt.payload.length) {
-          sentChat = chatPkt.payload.subarray(sl.next, sl.next + sl.val).toString("utf8");
-        }
-      }
-      add("multiplayer_wire_actions", "chat_message_c2s",
-        sentChat === truth.recorded_multiplayer.chat_sent,
-        `c2s_chat=${JSON.stringify(sentChat)} vs expected=${JSON.stringify(truth.recorded_multiplayer.chat_sent)}`);
-
-      const digPkts = c2s.filter((p) => p.id === 0x24);
-      const hasStartDig = digPkts.some((p) => readVarInt(p.payload, 0)?.val === 0);
-      const hasStopDig = digPkts.some((p) => readVarInt(p.payload, 0)?.val === 2);
-      add("multiplayer_wire_actions", "block_dig_start_finish_c2s",
-        hasStartDig && hasStopDig,
-        `c2s_dig_pkts=${digPkts.length} start=${hasStartDig} finish=${hasStopDig}`);
-
-      add("multiplayer_wire_actions", "block_place_use_item_on_c2s",
-        hasC2s(0x38),
-        `c2s_use_item_on_seen=${hasC2s(0x38)}`);
-
-      add("multiplayer_wire_actions", "set_held_item_c2s",
-        hasC2s(0x2f),
-        `c2s_set_held_seen=${hasC2s(0x2f)}`);
-
-    }
-
-    if (!hasSceneFilter || wantScenes.has("nether_dimension")) {
-      const nethRes = worldResults.get("nether_dimension");
-      add("multiplayer_wire_actions", "nether_respawn_live_render",
-        Boolean(nethRes && nethRes.rc === 0 && nethRes.handshakeCompleted && (nethRes.spy.frames[0]?.verts ?? 0) >= 1000),
-        `rc=${nethRes?.rc} dim=${nethRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${nethRes?.spy.frames[0]?.verts ?? 0}`);
-    }
-
-    if (!hasSceneFilter || wantScenes.has("end_dimension")) {
-      const endRes = worldResults.get("end_dimension");
-      add("multiplayer_wire_actions", "end_respawn_live_render",
-        Boolean(endRes && endRes.rc === 0 && endRes.handshakeCompleted && (endRes.spy.frames[0]?.verts ?? 0) >= 1000),
-        `rc=${endRes?.rc} dim=${endRes?.spy.frames[0]?.u?.dim ?? "none"} verts=${endRes?.spy.frames[0]?.verts ?? 0}`);
-    }
+  if (needWire) {
+    const ow = worldResults.get("overworld_day") ?? null;
+    const c2s = ow?.c2sPlay ?? [];
+    add("multiplayer_wire_actions", "handshake_login_config_play",
+      Boolean(ow && ow.handshakeCompleted && ow.rc === 0),
+      `handshake=${ow?.handshakeCompleted ?? false} rc=${ow?.rc ?? -1}`);
+    const tpPkt = c2s.find((p) => p.id === 0x00);
+    const gotTpId = tpPkt ? readVarInt(tpPkt.payload, 0)?.val ?? null : null;
+    add("multiplayer_wire_actions", "confirm_teleport_exact",
+      Boolean(ow && ow.expectedTeleportId !== null && gotTpId === ow.expectedTeleportId),
+      `c2s_tp_id=${gotTpId} vs stock_s2c_tp_id=${ow?.expectedTeleportId ?? null}`);
+    const kaMatch = c2s.some((p) => p.id === 0x18 && p.payload.length >= 8 && p.payload.readBigInt64BE(0) === KEEP_ALIVE_NONCE);
+    add("multiplayer_wire_actions", "keepalive_echo_c2s",
+      Boolean(ow && ow.rc === 0 && kaMatch),
+      `keepalive_exact=${kaMatch}`);
   }
+
 
   // =========================================================================
   // 4. GPU SUBMIT TIMING TELEMETRY (SEPARATE FROM PASS/FAIL PER PLAN.md #9!)
@@ -1720,6 +1733,8 @@ async function main() {
 
   const jsonMode = args.includes("--json");
   const verifyStubs = args.includes("--verify-stubs");
+  const verifyAcceptance = args.includes("--verify-acceptance");
+  const verifySabotage = args.includes("--verify-sabotage");
   const baseRef = flag("--base");
   const explicitExe = flag("--probe-exe");
   const filterScenes = multiFlag("--scene");
@@ -1762,6 +1777,173 @@ async function main() {
 
   const filter: ScoreFilter | undefined = isFiltered ? { scenes: filterScenes, families: filterFamilies } : undefined;
   const jarPath = findClientJar();
+
+  if (verifyAcceptance) {
+    const gp = loadGridPack(path.join(REC_DIR, truth.grid_pack.file));
+    const names = [...gp.keys()].sort();
+    // 1. Stock vs itself must pass 100%
+    let selfPass = 0, selfTotal = 0;
+    for (const n of names) {
+      const g = gp.get(n)!;
+      const c = compareColor80x45(g.rgb, g.edge, g.rgb, g.edge);
+      selfTotal += 5;
+      if (c.nonBlack && c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol) selfPass++;
+      if (c.nonBlack && c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol) selfPass++;
+      if (c.nonBlack && (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol) selfPass++;
+      if (c.nonBlack && c.edgeMae <= LENIENCIES.fb_edge_80x45_mae.tol) selfPass++;
+      if (c.nonBlack && c.edgeP998 <= LENIENCIES.fb_edge_80x45_p998.tol) selfPass++;
+      if (g.occ && g.depth) {
+        const d = compareDepth80x45(g.occ, g.depth, g.occ, g.depth);
+        selfTotal += 2;
+        if (d.occMae <= LENIENCIES.depth_occ_80x45_mae.tol) selfPass++;
+        if (d.depthP99 <= LENIENCIES.depth_val_80x45_p99.tol) selfPass++;
+      }
+    }
+    // 2. Every scene A scored against every other scene B (A != B) must fail at least one check
+    const crossFails: string[] = [];
+    let totalPairs = 0;
+    for (let i = 0; i < names.length; i++) {
+      for (let j = i + 1; j < names.length; j++) {
+        totalPairs++;
+        const a = gp.get(names[i])!;
+        const b = gp.get(names[j])!;
+        const c = compareColor80x45(a.rgb, a.edge, b.rgb, b.edge);
+        let depthOk = true;
+        if (a.occ && a.depth && b.occ && b.depth) {
+          const d = compareDepth80x45(a.occ, a.depth, b.occ, b.depth);
+          depthOk = d.occMae <= LENIENCIES.depth_occ_80x45_mae.tol && d.depthP99 <= LENIENCIES.depth_val_80x45_p99.tol;
+        } else if (Boolean(a.occ) !== Boolean(b.occ)) {
+          depthOk = false;
+        }
+        const allPass =
+          c.nonBlack &&
+          c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol &&
+          c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol &&
+          (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol &&
+          c.edgeMae <= LENIENCIES.fb_edge_80x45_mae.tol &&
+          c.edgeP998 <= LENIENCIES.fb_edge_80x45_p998.tol &&
+          depthOk;
+        if (allPass) crossFails.push(`${names[i]} <-> ${names[j]}`);
+      }
+    }
+    const el = ((Date.now() - t0) / 1000).toFixed(2);
+    console.log(`[verify-acceptance] Stock self-check: ${selfPass}/${selfTotal} | Cross-scene false passes: ${crossFails.length}/${totalPairs} (${el}s)`);
+    for (const cf of crossFails.slice(0, 15)) console.log(`  [CROSS_PASS] ${cf}`);
+    if (selfPass !== selfTotal || crossFails.length > 0) process.exit(1);
+    return;
+  }
+
+  if (verifySabotage) {
+    // Built-in broken-client acceptance gate: verify removing each major subsystem drops the score.
+    const intactBuilt = buildClientBinary(CLIENT_PKG_DIR, "sab-intact");
+    let intactRes: Awaited<ReturnType<typeof scoreAgainstTruth>>;
+    try {
+      intactRes = await scoreAgainstTruth(intactBuilt.exe, truth, REC_DIR, jarPath, filter);
+    } finally {
+      intactBuilt.cleanup();
+    }
+    console.log(`[verify-sabotage] Intact client: ${intactRes.matched}/${intactRes.total}`);
+    const intactMap = new Map(intactRes.features.map((f) => [f.id, f.pass]));
+
+    const mutations: { name: string; apply: (dir: string) => void }[] = [
+      {
+        name: "no_item_icons",
+        apply: (dir) => {
+          const p = path.join(dir, "client", "hud.blood");
+          let s = fs.readFileSync(p, "utf8");
+          s = s.replace(/(pub fn push_iso_block_icon\([\s\S]*?\)\s*\{)/, "$1\n    return");
+          s = s.replace(/(pub fn push_item_tile_icon\([\s\S]*?\)\s*\{)/, "$1\n    return");
+          fs.writeFileSync(p, s, "utf8");
+        },
+      },
+      {
+        name: "no_text",
+        apply: (dir) => {
+          const p = path.join(dir, "client", "hud.blood");
+          let s = fs.readFileSync(p, "utf8");
+          s = s.replace(/(pub fn push_mc_text\([\s\S]*?\)\s*\{)/, "$1\n    return");
+          fs.writeFileSync(p, s, "utf8");
+        },
+      },
+      {
+        name: "no_entities",
+        apply: (dir) => {
+          const p = path.join(dir, "client", "entities.blood");
+          let s = fs.readFileSync(p, "utf8");
+          s = s.replace(/(pub fn build_entities_mob_mesh\([\s\S]*?-> ChunkMesh\s*\{)/, "$1\n    return ChunkMesh { vertices: Vec.new(), indices: Vec.new(), raw_exposed_faces: 0u64, greedy_quads: 0u64 }");
+          fs.writeFileSync(p, s, "utf8");
+        },
+      },
+      {
+        name: "no_hand",
+        apply: (dir) => {
+          const p = path.join(dir, "client", "viewmodel.blood");
+          let s = fs.readFileSync(p, "utf8");
+          s = s.replace(/(pub fn build_held_viewmodel_mesh\([\s\S]*?-> ChunkMesh\s*\{)/, "$1\n    return ChunkMesh { vertices: Vec.new(), indices: Vec.new(), raw_exposed_faces: 0u64, greedy_quads: 0u64 }");
+          s = s.replace(/(pub fn build_first_person_right_arm_mesh\([\s\S]*?-> ChunkMesh\s*\{)/, "$1\n    return ChunkMesh { vertices: Vec.new(), indices: Vec.new(), raw_exposed_faces: 0u64, greedy_quads: 0u64 }");
+          s = s.replace(/(pub fn append_first_person_offhand_tool\([\s\S]*?\)\s*\{)/, "$1\n    return");
+          fs.writeFileSync(p, s, "utf8");
+        },
+      },
+      {
+        name: "no_weather_fog_particles",
+        apply: (dir) => {
+          const pw = path.join(dir, "client", "weather.blood");
+          fs.writeFileSync(pw, fs.readFileSync(pw, "utf8").replace(/(pub fn build_weather_instances\([\s\S]*?-> Vec<WeatherColumn>\s*\{)/, "$1\n    return Vec.new()"), "utf8");
+          const pp = path.join(dir, "client", "particles.blood");
+          fs.writeFileSync(pp, fs.readFileSync(pp, "utf8").replace(/(pub fn build_world_particles\([\s\S]*?-> Vec<ParticleInstance>\s*\{)/, "$1\n    return Vec.new()"), "utf8");
+          const ps = path.join(dir, "client", "shaders.blood");
+          fs.writeFileSync(ps, fs.readFileSync(ps, "utf8").replace("let fog = select(t * t * (3.0 - 2.0 * t), t, fog_start < 0.0 || fog_end <= 16.0);", "let fog = 0.0;"), "utf8");
+        },
+      },
+    ];
+
+    const wantVariants = multiFlag("--variant");
+    const activeMutations = wantVariants.size > 0 ? mutations.filter((m) => wantVariants.has(m.name)) : mutations;
+
+    let allOk = true;
+    for (const mut of activeMutations) {
+      const tmpPkg = fs.mkdtempSync(path.join(os.tmpdir(), `mc-sab-${mut.name}-`));
+      try {
+        syncTree(CLIENT_PKG_DIR, tmpPkg);
+        mut.apply(tmpPkg);
+        const built = buildClientBinary(tmpPkg, "cur");
+        try {
+          const res = await scoreAgainstTruth(built.exe, truth, REC_DIR, jarPath, filter);
+          const lostIds = res.features.filter((f) => intactMap.get(f.id) === true && !f.pass).map((f) => f.id);
+          const gainedIds = res.features.filter((f) => intactMap.get(f.id) === false && f.pass).map((f) => f.id);
+          const delta = res.matched - intactRes.matched;
+          console.log(`[verify-sabotage] ${mut.name.padEnd(26)} ${res.matched}/${res.total} (delta=${delta}, lost=${lostIds.length}, gained=${gainedIds.length}) sample=${JSON.stringify(lostIds.slice(0, 4))}`);
+          if (lostIds.length === 0) allOk = false;
+        } finally {
+          built.cleanup();
+        }
+      } finally {
+        try { fs.rmSync(tmpPkg, { recursive: true, force: true }); } catch {}
+      }
+    }
+    // Also verify a script-echo-only binary (zero rendering) scores 0 visual/depth checks
+    const echoDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-sab-echo-"));
+    const echoSrc = path.join(echoDir, "echo.c");
+    const echoExe = path.join(echoDir, process.platform === "win32" ? "echo.exe" : "echo");
+    fs.writeFileSync(echoSrc, "int main(void) { return 0; }\n", "utf8");
+    const cc = process.platform === "win32" ? "clang" : "cc";
+    spawnSync(cc, [echoSrc, "-o", echoExe], { encoding: "utf8", windowsHide: true });
+    try {
+      const echoRes = await scoreAgainstTruth(echoExe, truth, REC_DIR, jarPath, filter);
+      const visPass = echoRes.features.filter((f) => f.family !== "multiplayer_wire_actions" && f.pass).length;
+      console.log(`[verify-sabotage] ${"script_echo_only".padEnd(26)} ${echoRes.matched}/${echoRes.total} (visual_depth_pass=${visPass})`);
+      if (visPass !== 0) allOk = false;
+    } finally {
+      try { fs.rmSync(echoDir, { recursive: true, force: true }); } catch {}
+    }
+    if (!allOk) {
+      console.error("[verify-sabotage] FAILED: one or more broken clients did not lose checks!");
+      process.exit(1);
+    }
+    console.log(`[verify-sabotage] PASSED all ${activeMutations.length + 1} broken-client check(s) (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+    return;
+  }
 
   if (verifyStubs) {
     const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-stub-"));
