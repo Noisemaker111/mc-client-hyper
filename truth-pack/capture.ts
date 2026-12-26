@@ -2112,10 +2112,11 @@ function launchHiddenStockClient(
 }
 
 function findCapturedRdc(gpuDir: string, scene: string): string {
-  // RenderDoc writes `<scene>_capture.rdc` or `<scene>_frameN.rdc`
+  // RenderDoc writes `<scene>_capture.rdc` or `<scene>_frameN.rdc` (never match another scene that shares a prefix!)
+  const re = new RegExp(`^${scene.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:_capture\\d*|_frame\\d+)?\\.rdc$`);
   const candidates = fs
     .readdirSync(gpuDir)
-    .filter((f) => f.startsWith(`${scene}_`) && f.endsWith(".rdc"))
+    .filter((f) => re.test(f))
     .sort();
   if (!candidates.length) throw new Error(`No RenderDoc .rdc captured for scene '${scene}' in ${gpuDir}`);
   const src = path.join(gpuDir, candidates[candidates.length - 1]);
@@ -2566,9 +2567,19 @@ async function main() {
         ["blast_furnace_screen", "minecraft:blast_furnace"],
         ["smoker_screen", "minecraft:smoker"],
         ["barrel_screen", "minecraft:barrel"],
+        ["ender_chest_screen", "minecraft:ender_chest"],
+        ["dropper_screen", "minecraft:dropper"],
+        ["trapped_chest_screen", "minecraft:trapped_chest"],
       ] as const) {
         srvCmd("fill 7 79 9 10 81 11 minecraft:air");
         srvCmd(`setblock 8 79 10 ${blkId}`);
+        if (scName === "ender_chest_screen") {
+          srvCmd("item replace entity TruthRecorder enderchest.0 with minecraft:elytra 1");
+          srvCmd("item replace entity TruthRecorder enderchest.1 with minecraft:nether_star 4");
+        } else if (scName === "dropper_screen" || scName === "trapped_chest_screen") {
+          srvCmd("item replace block 8 79 10 container.0 with minecraft:redstone 32");
+          srvCmd("item replace block 8 79 10 container.1 with minecraft:diamond_block 2");
+        }
         await ctrlB.send("WAIT_TICKS\t5");
         await ctrlB.send("USE_BLOCK\t8\t79\t10");
         await ctrlB.send("WAIT_SCREEN\t*", 15_000);
@@ -2579,6 +2590,19 @@ async function main() {
         await ctrlB.send("CLOSE_SCREEN");
         await ctrlB.send("WAIT_TICKS\t4");
       }
+
+      // 4e4. Lectern Written Book Screen (real LecternScreen with written_book component)
+      srvCmd("fill 7 79 9 10 81 11 minecraft:air");
+      srvCmd('setblock 8 79 10 minecraft:lectern[facing=north,has_book=true]{Book:{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":{title:{raw:"MC Hyper"},author:"Stock",pages:[{raw:\'"Real Stock 1.21.1 Book Page 1"\'}]}}}}');
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send("USE_BLOCK\t8\t79\t10");
+      await ctrlB.send("WAIT_SCREEN\t*", 15_000);
+      await ctrlB.send("WAIT_TICKS\t5");
+      console.log("[capture]  -> capturing lectern_book_screen...");
+      await ctrlB.send(`CAPTURE\tlectern_book_screen\t${path.join(gpuDir, "lectern_book_screen")}\t${path.join(stateDir, "lectern_book_screen.jsonl")}`);
+      markScene("lectern_book_screen");
+      await ctrlB.send("CLOSE_SCREEN");
+      await ctrlB.send("WAIT_TICKS\t4");
 
       // 4f. Villager Trading Screen (MerchantScreen with real offers)
       srvCmd("fill 6 79 8 10 81 12 minecraft:air");
@@ -2810,6 +2834,66 @@ async function main() {
       srvCmd("item replace entity TruthRecorder armor.head with minecraft:air");
       await ctrlB.send("WAIT_TICKS\t6");
 
+      // 4h7b. First-Person On-Fire Screen Overlay (real ScreenEffectRenderer.renderFire)
+      proxy.currentScene = "effect_on_fire_overlay";
+      srvCmd("effect give TruthRecorder minecraft:fire_resistance 60 0 true");
+      srvCmd("setblock 8 78 8 minecraft:netherrack");
+      srvCmd("setblock 8 79 8 minecraft:fire");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing effect_on_fire_overlay...");
+      await ctrlB.send(`CAPTURE\teffect_on_fire_overlay\t${path.join(gpuDir, "effect_on_fire_overlay")}\t${path.join(stateDir, "effect_on_fire_overlay.jsonl")}`);
+      markScene("effect_on_fire_overlay");
+      srvCmd("setblock 8 79 8 minecraft:water");
+      await ctrlB.send("WAIT_TICKS\t6");
+      srvCmd("setblock 8 79 8 minecraft:air");
+      srvCmd("setblock 8 78 8 minecraft:grass_block");
+      srvCmd("effect clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t6");
+
+      // 4h7c. Active Glowing World Border Wall (real LevelRenderer.renderWorldBorder)
+      proxy.currentScene = "world_border_wall";
+      srvCmd("worldborder center 8.5 8.5");
+      srvCmd("worldborder set 6");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 -4");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing world_border_wall...");
+      await ctrlB.send(`CAPTURE\tworld_border_wall\t${path.join(gpuDir, "world_border_wall")}\t${path.join(stateDir, "world_border_wall.jsonl")}`);
+      markScene("world_border_wall");
+      srvCmd("worldborder set 59999968");
+      srvCmd("worldborder center 0 0");
+      await ctrlB.send("WAIT_TICKS\t6");
+
+      // 4h7d. Spyglass Scope Overlay & 0.1x FOV Zoom + Bow Drawn FOV Zoom
+      proxy.currentScene = "spyglass_scope_overlay";
+      srvCmd("clear TruthRecorder");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:spyglass 1");
+      await ctrlB.send("SELECT_SLOT\t0");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -10");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send("START_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing spyglass_scope_overlay...");
+      await ctrlB.send(`CAPTURE\tspyglass_scope_overlay\t${path.join(gpuDir, "spyglass_scope_overlay")}\t${path.join(stateDir, "spyglass_scope_overlay.jsonl")}`);
+      markScene("spyglass_scope_overlay");
+      await ctrlB.send("STOP_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t6");
+
+      proxy.currentScene = "bow_drawn_fov_zoom";
+      srvCmd("clear TruthRecorder");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:bow 1");
+      srvCmd("item replace entity TruthRecorder hotbar.1 with minecraft:arrow 16");
+      await ctrlB.send("SELECT_SLOT\t0");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send("START_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t20");
+      console.log("[capture]  -> capturing bow_drawn_fov_zoom...");
+      await ctrlB.send(`CAPTURE\tbow_drawn_fov_zoom\t${path.join(gpuDir, "bow_drawn_fov_zoom")}\t${path.join(stateDir, "bow_drawn_fov_zoom.jsonl")}`);
+      markScene("bow_drawn_fov_zoom");
+      await ctrlB.send("STOP_USE_ITEM");
+      srvCmd("clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t6");
+
       // 4h8. Stained Glass, Ice, Slime & Honey Translucent Sorting + Redstone Contraption + 1.21.1 Trial Chamber
       proxy.currentScene = "tinted_stained_glass";
       srvCmd("fill 4 78 2 12 78 12 minecraft:stone_bricks");
@@ -2922,6 +3006,113 @@ async function main() {
       console.log("[capture]  -> capturing campfire_smoke_and_rain_particles...");
       await ctrlB.send(`CAPTURE\tcampfire_smoke_and_rain_particles\t${path.join(gpuDir, "campfire_smoke_and_rain_particles")}\t${path.join(stateDir, "campfire_smoke_and_rain_particles.jsonl")}`);
       markScene("campfire_smoke_and_rain_particles");
+
+      // 4h10c. Farmland Crops, 1.20/1.21 Flora & Orchard
+      proxy.currentScene = "farmland_crops_and_orchard";
+      srvCmd("fill 4 78 2 12 78 12 minecraft:grass_block");
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("fill 5 78 4 11 78 6 minecraft:farmland[moisture=7]");
+      srvCmd("setblock 8 78 5 minecraft:water");
+      srvCmd("setblock 5 79 5 minecraft:wheat[age=7]");
+      srvCmd("setblock 6 79 5 minecraft:carrots[age=7]");
+      srvCmd("setblock 7 79 5 minecraft:potatoes[age=7]");
+      srvCmd("setblock 9 79 5 minecraft:beetroots[age=3]");
+      srvCmd("setblock 10 79 5 minecraft:torchflower");
+      srvCmd("setblock 11 79 5 minecraft:pitcher_plant[half=lower]");
+      srvCmd("setblock 11 80 5 minecraft:pitcher_plant[half=upper]");
+      srvCmd("setblock 6 79 4 minecraft:carved_pumpkin[facing=south]");
+      srvCmd("setblock 7 79 4 minecraft:melon");
+      srvCmd("setblock 9 79 4 minecraft:bee_nest[facing=south,honey_level=5]");
+      srvCmd("setblock 10 79 4 minecraft:hay_block");
+      srvCmd("setblock 8 79 6 minecraft:composter[level=7]");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 12");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing farmland_crops_and_orchard...");
+      await ctrlB.send(`CAPTURE\tfarmland_crops_and_orchard\t${path.join(gpuDir, "farmland_crops_and_orchard")}\t${path.join(stateDir, "farmland_crops_and_orchard.jsonl")}`);
+      markScene("farmland_crops_and_orchard");
+
+      // 4h10d. Amethyst Geode Enclosed Cave + Glow Squid
+      proxy.currentScene = "amethyst_geode_cave";
+      srvCmd("fill 4 78 2 12 84 10 minecraft:smooth_basalt");
+      srvCmd("fill 5 79 3 11 83 9 minecraft:air");
+      srvCmd("fill 5 78 3 11 78 9 minecraft:calcite");
+      srvCmd("fill 6 79 4 10 82 4 minecraft:amethyst_block");
+      srvCmd("setblock 7 80 4 minecraft:budding_amethyst");
+      srvCmd("setblock 9 80 4 minecraft:budding_amethyst");
+      srvCmd("setblock 7 80 5 minecraft:amethyst_cluster[facing=south]");
+      srvCmd("setblock 9 80 5 minecraft:large_amethyst_bud[facing=south]");
+      srvCmd("setblock 6 79 5 minecraft:amethyst_cluster[facing=up]");
+      srvCmd("setblock 10 79 5 minecraft:medium_amethyst_bud[facing=up]");
+      srvCmd("setblock 8 82 5 minecraft:end_rod[facing=down]");
+      srvCmd("fill 7 78 5 9 78 7 minecraft:water");
+      srvCmd("summon minecraft:glow_squid 8.5 80.5 6.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 0");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing amethyst_geode_cave...");
+      await ctrlB.send(`CAPTURE\tamethyst_geode_cave\t${path.join(gpuDir, "amethyst_geode_cave")}\t${path.join(stateDir, "amethyst_geode_cave.jsonl")}`);
+      markScene("amethyst_geode_cave");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 4h10e. Ancient City Reinforced Deepslate Portal Frame & Sculk Chamber
+      proxy.currentScene = "ancient_city_portal_frame";
+      srvCmd("fill 4 78 2 12 85 10 minecraft:deepslate_tiles");
+      srvCmd("fill 5 79 3 11 84 9 minecraft:air");
+      srvCmd("fill 5 78 3 11 78 9 minecraft:gray_wool");
+      srvCmd("fill 6 79 4 10 83 4 minecraft:reinforced_deepslate");
+      srvCmd("fill 7 80 4 9 82 4 minecraft:air");
+      srvCmd("setblock 6 79 5 minecraft:sculk_catalyst");
+      srvCmd("setblock 10 79 5 minecraft:sculk_shrieker[can_summon=true]");
+      srvCmd("setblock 8 78 5 minecraft:soul_soil");
+      srvCmd("setblock 8 79 5 minecraft:soul_fire");
+      srvCmd("setblock 7 79 6 minecraft:white_candle[candles=4,lit=true]");
+      srvCmd("setblock 9 79 6 minecraft:blue_ice");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 -6");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing ancient_city_portal_frame...");
+      await ctrlB.send(`CAPTURE\tancient_city_portal_frame\t${path.join(gpuDir, "ancient_city_portal_frame")}\t${path.join(stateDir, "ancient_city_portal_frame.jsonl")}`);
+      markScene("ancient_city_portal_frame");
+
+      // 4h10f. Mossy Monster Spawner Dungeon (spinning spawner cage + cobwebs + iron bars + chest)
+      proxy.currentScene = "spawner_and_dungeon_mossy";
+      srvCmd("fill 4 78 2 12 84 10 minecraft:mossy_cobblestone");
+      srvCmd("fill 5 79 3 11 83 9 minecraft:air");
+      srvCmd("fill 5 78 3 11 78 9 minecraft:cobblestone");
+      srvCmd("setblock 8 79 5 minecraft:spawner{SpawnData:{entity:{id:\"minecraft:skeleton\"}}}");
+      srvCmd("setblock 6 79 5 minecraft:chest[facing=south]");
+      srvCmd("setblock 10 79 5 minecraft:chest[facing=south]");
+      srvCmd("setblock 6 82 4 minecraft:cobweb");
+      srvCmd("setblock 10 82 4 minecraft:cobweb");
+      srvCmd("setblock 7 79 4 minecraft:iron_bars");
+      srvCmd("setblock 9 79 4 minecraft:iron_bars");
+      srvCmd("setblock 7 79 6 minecraft:torch");
+      srvCmd("setblock 9 79 6 minecraft:redstone_torch");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 6");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing spawner_and_dungeon_mossy...");
+      await ctrlB.send(`CAPTURE\tspawner_and_dungeon_mossy\t${path.join(gpuDir, "spawner_and_dungeon_mossy")}\t${path.join(stateDir, "spawner_and_dungeon_mossy.jsonl")}`);
+      markScene("spawner_and_dungeon_mossy");
+
+      // 4h10g. Stained Glass Pane Cathedral, Quartz Pillars & Froglight Emissive Gallery
+      proxy.currentScene = "stained_glass_beacon_cathedral";
+      srvCmd("fill 4 78 2 12 78 12 minecraft:chiseled_quartz_block");
+      srvCmd("fill 4 79 2 12 85 12 minecraft:air");
+      srvCmd("fill 5 79 4 5 83 4 minecraft:quartz_pillar");
+      srvCmd("fill 11 79 4 11 83 4 minecraft:quartz_pillar");
+      srvCmd("fill 6 79 4 6 82 4 minecraft:red_stained_glass_pane");
+      srvCmd("fill 7 79 4 7 82 4 minecraft:orange_stained_glass_pane");
+      srvCmd("fill 8 79 4 8 82 4 minecraft:cyan_stained_glass_pane");
+      srvCmd("fill 9 79 4 9 82 4 minecraft:magenta_stained_glass_pane");
+      srvCmd("fill 10 79 4 10 82 4 minecraft:lime_stained_glass_pane");
+      srvCmd("setblock 6 79 6 minecraft:ochre_froglight");
+      srvCmd("setblock 8 79 6 minecraft:verdant_froglight");
+      srvCmd("setblock 10 79 6 minecraft:pearlescent_froglight");
+      srvCmd("setblock 7 79 6 minecraft:sea_lantern");
+      srvCmd("setblock 9 79 6 minecraft:shroomlight");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 -4");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing stained_glass_beacon_cathedral...");
+      await ctrlB.send(`CAPTURE\tstained_glass_beacon_cathedral\t${path.join(gpuDir, "stained_glass_beacon_cathedral")}\t${path.join(stateDir, "stained_glass_beacon_cathedral.jsonl")}`);
+      markScene("stained_glass_beacon_cathedral");
 
       // 4h11. Lit Swirling Nether Portal + Item Frames & Armor Stands
       proxy.currentScene = "nether_portal_decor";
@@ -3118,9 +3309,16 @@ async function main() {
         ["biome_ice_spikes", "ice_spikes", "snow_block", "packed_ice", "blue_ice", "packed_ice"],
         ["biome_bamboo_jungle", "bamboo_jungle", "podzol", "bamboo_block", "jungle_leaves[persistent=true]", "bamboo"],
         ["biome_stony_peaks", "stony_peaks", "stone", "calcite", "diorite", "emerald_ore"],
+        ["biome_flower_forest", "flower_forest", "grass_block", "birch_log", "birch_leaves[persistent=true]", "allium"],
+        ["biome_birch_forest", "birch_forest", "grass_block", "birch_log", "birch_leaves[persistent=true]", "lily_of_the_valley"],
+        ["biome_taiga", "taiga", "podzol", "spruce_log", "spruce_leaves[persistent=true]", "sweet_berry_bush[age=3]"],
+        ["biome_windswept_hills", "windswept_hills", "gravel", "spruce_log", "spruce_leaves[persistent=true]", "emerald_ore"],
+        ["biome_beach_shipwreck", "beach", "sand", "oak_planks", "oak_stairs[facing=south]", "chest[facing=north]"],
+        ["biome_frozen_ocean", "frozen_ocean", "snow_block", "blue_ice", "packed_ice", "sea_lantern"],
       ] as const) {
         srvCmd(`fillbiome -6 68 -6 22 92 22 minecraft:${biomeId}`);
         await ctrlB.send(`WAIT_BIOME\tminecraft:${biomeId}`, 20_000);
+        srvCmd("fill 4 77 4 12 77 14 minecraft:stone");
         srvCmd(`fill 4 78 4 12 78 14 minecraft:${floorBlk}`);
         srvCmd("fill 4 79 4 12 85 14 minecraft:air");
         srvCmd(`fill 6 79 12 6 82 12 minecraft:${logBlk}`);
@@ -3152,6 +3350,23 @@ async function main() {
       console.log("[capture]  -> capturing overworld_sunset...");
       await ctrlB.send(`CAPTURE\toverworld_sunset\t${path.join(gpuDir, "overworld_sunset")}\t${path.join(stateDir, "overworld_sunset.jsonl")}`);
       markScene("overworld_sunset");
+
+      // 5a2. Sunset Over Ocean Horizon (golden-orange sunset reflection over water + spruce boat)
+      proxy.currentScene = "sunset_ocean_horizon";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:ocean");
+      await ctrlB.send("WAIT_BIOME\tminecraft:ocean", 20_000);
+      srvCmd("fill 0 78 2 10 78 14 minecraft:water");
+      srvCmd("setblock 8 78 8 minecraft:oak_planks");
+      srvCmd("summon minecraft:boat 4.5 78.6 8.5 {Type:\"spruce\"}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 90 -8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing sunset_ocean_horizon...");
+      await ctrlB.send(`CAPTURE\tsunset_ocean_horizon\t${path.join(gpuDir, "sunset_ocean_horizon")}\t${path.join(stateDir, "sunset_ocean_horizon.jsonl")}`);
+      markScene("sunset_ocean_horizon");
+      srvCmd("kill @e[type=!minecraft:player]");
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:plains");
+      await ctrlB.send("WAIT_BIOME\tminecraft:plains", 20_000);
+      srvCmd("fill 0 78 2 12 78 14 minecraft:grass_block");
 
       proxy.currentScene = "overworld_dawn";
       srvCmd("time set 23200");
@@ -3191,6 +3406,60 @@ async function main() {
       console.log("[capture]  -> capturing night_torchlight...");
       await ctrlB.send(`CAPTURE\tnight_torchlight\t${path.join(gpuDir, "night_torchlight")}\t${path.join(stateDir, "night_torchlight.jsonl")}`);
       markScene("night_torchlight");
+
+      // 5c. Midnight Full Moon & Starfield Zenith (looking up at moon + stars + lantern silhouette)
+      proxy.currentScene = "overworld_midnight_full_moon";
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -62");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing overworld_midnight_full_moon...");
+      await ctrlB.send(`CAPTURE\toverworld_midnight_full_moon\t${path.join(gpuDir, "overworld_midnight_full_moon")}\t${path.join(stateDir, "overworld_midnight_full_moon.jsonl")}`);
+      markScene("overworld_midnight_full_moon");
+
+      // 5d. Snowy Night Village & Campfire Glow (snow layers, spruce cabin, lantern, snowy villager, snow golem)
+      proxy.currentScene = "snowy_village_and_campfire_night";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:snowy_plains");
+      await ctrlB.send("WAIT_BIOME\tminecraft:snowy_plains", 20_000);
+      srvCmd("fill 4 78 2 12 78 10 minecraft:snow_block");
+      srvCmd("fill 4 79 2 12 83 10 minecraft:air");
+      srvCmd("setblock 5 79 5 minecraft:snow[layers=3]");
+      srvCmd("setblock 6 79 5 minecraft:snow[layers=6]");
+      srvCmd("fill 7 79 4 9 81 4 minecraft:spruce_planks");
+      srvCmd("setblock 8 80 4 minecraft:glass_pane");
+      srvCmd("setblock 8 79 5 minecraft:campfire[lit=true]");
+      srvCmd("setblock 10 79 5 minecraft:jack_o_lantern[facing=south]");
+      srvCmd("setblock 11 79 5 minecraft:lantern");
+      srvCmd("summon minecraft:villager 6.5 79.0 6.0 {NoAI:1b,Invulnerable:1b,Silent:1b,VillagerData:{profession:\"minecraft:armorer\",level:1,type:\"minecraft:snow\"}}");
+      srvCmd("summon minecraft:snow_golem 10.5 79.0 6.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 6");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing snowy_village_and_campfire_night...");
+      await ctrlB.send(`CAPTURE\tsnowy_village_and_campfire_night\t${path.join(gpuDir, "snowy_village_and_campfire_night")}\t${path.join(stateDir, "snowy_village_and_campfire_night.jsonl")}`);
+      markScene("snowy_village_and_campfire_night");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 5e. Midnight Undead & Charged Creeper Mob Showcase (drowned w/ trident, husk, stray, charged creeper, cave_spider, silverfish, endermite)
+      proxy.currentScene = "overworld_night_undead_mobs";
+      srvCmd("fillbiome -6 68 -6 22 92 22 minecraft:plains");
+      await ctrlB.send("WAIT_BIOME\tminecraft:plains", 20_000);
+      srvCmd("fill 4 78 2 12 78 10 minecraft:stone_bricks");
+      srvCmd("fill 4 79 2 12 83 10 minecraft:air");
+      srvCmd("setblock 5 79 6 minecraft:torch");
+      srvCmd("setblock 11 79 6 minecraft:torch");
+      srvCmd("summon minecraft:creeper 8.5 79.0 5.0 {NoAI:1b,Invulnerable:1b,Silent:1b,powered:1b}");
+      srvCmd("summon minecraft:drowned 6.5 79.0 5.0 {NoAI:1b,Invulnerable:1b,Silent:1b,HandItems:[{id:\"minecraft:trident\",count:1},{}]}");
+      srvCmd("summon minecraft:husk 10.5 79.0 5.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:stray 7.5 79.0 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b,HandItems:[{id:\"minecraft:bow\",count:1},{}]}");
+      srvCmd("summon minecraft:zombie_villager 9.5 79.0 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:cave_spider 6.0 79.0 6.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:silverfish 8.0 79.0 6.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:endermite 9.0 79.0 6.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 180 8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing overworld_night_undead_mobs...");
+      await ctrlB.send(`CAPTURE\toverworld_night_undead_mobs\t${path.join(gpuDir, "overworld_night_undead_mobs")}\t${path.join(stateDir, "overworld_night_undead_mobs.jsonl")}`);
+      markScene("overworld_night_undead_mobs");
+      srvCmd("kill @e[type=!minecraft:player]");
+
       srvCmd("fill 4 79 2 12 83 10 minecraft:air");
       srvCmd("fill 4 78 2 12 78 10 minecraft:grass_block");
 
@@ -3350,6 +3619,94 @@ async function main() {
       srvCmd("effect clear TruthRecorder");
       srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
       srvCmd("clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t6");
+
+      // 6a0i. Overworld Horses, Mounts & Wandering Trader
+      proxy.currentScene = "overworld_horses_and_mounts";
+      srvCmd("summon minecraft:horse -2.5 100.0 -4.0 {NoAI:1b,Invulnerable:1b,Silent:1b,Tame:1b,SaddleItem:{id:\"minecraft:saddle\",count:1},body_armor_item:{id:\"minecraft:diamond_horse_armor\",count:1}}");
+      srvCmd("summon minecraft:skeleton_horse 0.5 100.0 -4.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:zombie_horse 3.0 100.0 -4.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:donkey -1.5 100.0 -6.5 {NoAI:1b,Invulnerable:1b,Silent:1b,ChestedHorse:1b}");
+      srvCmd("summon minecraft:wandering_trader 1.5 100.0 -6.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:trader_llama 3.5 100.0 -6.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 6");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing overworld_horses_and_mounts...");
+      await ctrlB.send(`CAPTURE\toverworld_horses_and_mounts\t${path.join(gpuDir, "overworld_horses_and_mounts")}\t${path.join(stateDir, "overworld_horses_and_mounts.jsonl")}`);
+      markScene("overworld_horses_and_mounts");
+      srvCmd("kill @e[type=!minecraft:player]");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 6a0j. Woodland Mansion & Forest Critters (vex, parrot, ocelot, rabbit, bat, evoker)
+      proxy.currentScene = "overworld_woodland_mansion_mobs";
+      srvCmd("summon minecraft:vex -1.0 101.5 -3.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:vex 2.0 101.5 -3.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:parrot -2.0 100.0 -3.0 {NoAI:1b,Invulnerable:1b,Silent:1b,Variant:0}");
+      srvCmd("summon minecraft:ocelot 0.5 100.0 -3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:rabbit 2.5 100.0 -3.0 {NoAI:1b,Invulnerable:1b,Silent:1b,RabbitType:2}");
+      srvCmd("summon minecraft:bat 0.5 102.2 -3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("summon minecraft:polar_bear 0.5 100.0 -6.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 6");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing overworld_woodland_mansion_mobs...");
+      await ctrlB.send(`CAPTURE\toverworld_woodland_mansion_mobs\t${path.join(gpuDir, "overworld_woodland_mansion_mobs")}\t${path.join(stateDir, "overworld_woodland_mansion_mobs.jsonl")}`);
+      markScene("overworld_woodland_mansion_mobs");
+      srvCmd("kill @e[type=!minecraft:player]");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 6a0k. Boats, Bamboo Raft, Chest Boat, Minecarts, Paintings & 1.21 Display Entities
+      proxy.currentScene = "entities_boats_rafts_displays";
+      srvCmd("fill -3 100 -5 3 103 -5 minecraft:oak_planks");
+      srvCmd("summon minecraft:painting 0.5 101.5 -4.0 {facing:3b,variant:\"minecraft:kebab\"}");
+      srvCmd("summon minecraft:boat -2.5 100.0 -3.0 {Type:\"bamboo\"}");
+      srvCmd("summon minecraft:chest_boat 0.5 100.0 -3.0 {Type:\"cherry\"}");
+      srvCmd("setblock 3 100 -3 minecraft:rail[shape=east_west]");
+      srvCmd("summon minecraft:tnt_minecart 3.5 100.1 -2.5");
+      srvCmd('summon minecraft:text_display 0.5 102.6 -3.5 {text:\'"MC Hyper 1.21.1"\',billboard:"center"}');
+      srvCmd('summon minecraft:block_display -1.5 101.5 -3.5 {block_state:{Name:"minecraft:diamond_block"}}');
+      srvCmd('summon minecraft:item_display 2.5 101.8 -3.5 {item:{id:"minecraft:netherite_sword",count:1}}');
+      srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 4");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing entities_boats_rafts_displays...");
+      await ctrlB.send(`CAPTURE\tentities_boats_rafts_displays\t${path.join(gpuDir, "entities_boats_rafts_displays")}\t${path.join(stateDir, "entities_boats_rafts_displays.jsonl")}`);
+      markScene("entities_boats_rafts_displays");
+      srvCmd("kill @e[type=!minecraft:player]");
+      srvCmd("fill -3 100 -5 3 104 -2 minecraft:air");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 6a0l. Projectiles, Stuck Arrows/Trident, Area Effect Cloud & Experience Orbs
+      proxy.currentScene = "entities_projectiles_and_lightning";
+      srvCmd("setblock 0 100 -4 minecraft:target");
+      srvCmd("setblock 0 101 -4 minecraft:target");
+      srvCmd("summon minecraft:arrow 0.5 101.5 -3.4 {NoGravity:1b,inGround:1b}");
+      srvCmd("summon minecraft:spectral_arrow 0.2 101.2 -3.4 {NoGravity:1b,inGround:1b}");
+      srvCmd("summon minecraft:trident 0.8 101.3 -3.4 {NoGravity:1b,inGround:1b}");
+      srvCmd("summon minecraft:area_effect_cloud 0.5 100.1 -3.0 {Radius:2.2f,Duration:600,Color:11141375}");
+      srvCmd("summon minecraft:experience_orb -1.5 100.5 -3.0 {Value:50}");
+      srvCmd("summon minecraft:experience_orb 2.5 100.5 -3.0 {Value:250}");
+      srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 8");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing entities_projectiles_and_lightning...");
+      await ctrlB.send(`CAPTURE\tentities_projectiles_and_lightning\t${path.join(gpuDir, "entities_projectiles_and_lightning")}\t${path.join(stateDir, "entities_projectiles_and_lightning.jsonl")}`);
+      markScene("entities_projectiles_and_lightning");
+      srvCmd("kill @e[type=!minecraft:player]");
+      srvCmd("fill -1 100 -4 1 102 -4 minecraft:air");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 6a0m. Survival HUD with Wither Black Hearts, Hunger Green Shanks & Low Health
+      proxy.currentScene = "nausea_wither_hearts_hud";
+      srvCmd("effect give TruthRecorder minecraft:wither 60 0 false");
+      srvCmd("effect give TruthRecorder minecraft:hunger 60 0 false");
+      srvCmd("effect give TruthRecorder minecraft:hero_of_the_village 60 0 false");
+      srvCmd("damage TruthRecorder 8 minecraft:generic");
+      srvCmd("tp TruthRecorder 0.5 100.0 0.5 180 6");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing nausea_wither_hearts_hud...");
+      await ctrlB.send(`CAPTURE\tnausea_wither_hearts_hud\t${path.join(gpuDir, "nausea_wither_hearts_hud")}\t${path.join(stateDir, "nausea_wither_hearts_hud.jsonl")}`);
+      markScene("nausea_wither_hearts_hud");
+      srvCmd("effect clear TruthRecorder");
+      srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
+      srvCmd("effect give TruthRecorder minecraft:saturation 1 10 true");
       await ctrlB.send("WAIT_TICKS\t6");
 
       // 6a0b. Wither Boss Fight (real Wither entity + dark Wither sky + Wither Boss Bar!)
@@ -3674,6 +4031,24 @@ async function main() {
       markScene("nether_bastion_gold_piglins");
       srvCmd("execute in minecraft:the_nether run kill @e[type=!minecraft:player]");
 
+      // 10e. Nether Lava Lake with Striders, Hoglin & Zoglin
+      proxy.currentScene = "nether_strider_hoglin_zoglin";
+      srvCmd("execute in minecraft:the_nether run fillbiome 20 60 -15 48 90 20 minecraft:nether_wastes");
+      await ctrlB.send("WAIT_BIOME\tminecraft:nether_wastes", 20_000);
+      srvCmd("execute in minecraft:the_nether run fill 25 69 -5 39 69 12 minecraft:netherrack");
+      srvCmd("execute in minecraft:the_nether run fill 25 70 -5 39 76 12 minecraft:air");
+      srvCmd("execute in minecraft:the_nether run fill 27 69 1 37 69 5 minecraft:lava");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:strider 30.5 70.0 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b,Saddle:1b}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:strider 34.5 70.0 3.5 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:zoglin 29.0 70.0 6.0 {NoAI:1b,Invulnerable:1b,Silent:1b}");
+      srvCmd("execute in minecraft:the_nether run summon minecraft:hoglin 36.0 70.0 6.0 {NoAI:1b,Invulnerable:1b,Silent:1b,IsImmuneToZombification:1b}");
+      srvCmd("execute in minecraft:the_nether run tp TruthRecorder 32.5 70.0 8.5 180 6");
+      await ctrlB.send("WAIT_TICKS\t15");
+      console.log("[capture]  -> capturing nether_strider_hoglin_zoglin...");
+      await ctrlB.send(`CAPTURE\tnether_strider_hoglin_zoglin\t${path.join(gpuDir, "nether_strider_hoglin_zoglin")}\t${path.join(stateDir, "nether_strider_hoglin_zoglin.jsonl")}`);
+      markScene("nether_strider_hoglin_zoglin");
+      srvCmd("execute in minecraft:the_nether run kill @e[type=!minecraft:player]");
+
       // 11. End Dimension (tp FIRST so chunks load, THEN build End platform, wait for toasts to fade!)
       proxy.currentScene = "end_dimension";
       srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
@@ -3754,6 +4129,26 @@ async function main() {
       console.log("[capture]  -> capturing end_obsidian_pillars_crystals...");
       await ctrlB.send(`CAPTURE\tend_obsidian_pillars_crystals\t${path.join(gpuDir, "end_obsidian_pillars_crystals")}\t${path.join(stateDir, "end_obsidian_pillars_crystals.jsonl")}`);
       markScene("end_obsidian_pillars_crystals");
+      srvCmd("execute in minecraft:the_end run kill @e[type=!minecraft:player]");
+
+      // 11f. End Ship Deck with Elytra Item Frame, Brewing Stand, Ender Chest, Shulker & Dragon Head
+      proxy.currentScene = "end_ship_elytra_gallery";
+      srvCmd("execute in minecraft:the_end run fill -4 74 12 4 74 22 minecraft:purpur_block");
+      srvCmd("execute in minecraft:the_end run fill -4 75 12 4 82 22 minecraft:air");
+      srvCmd("execute in minecraft:the_end run fill -3 75 14 3 78 14 minecraft:purpur_block");
+      srvCmd("execute in minecraft:the_end run setblock -2 75 15 minecraft:chest[facing=south]");
+      srvCmd("execute in minecraft:the_end run setblock 2 75 15 minecraft:ender_chest[facing=south]");
+      srvCmd("execute in minecraft:the_end run setblock 0 75 15 minecraft:brewing_stand");
+      srvCmd("execute in minecraft:the_end run setblock -3 76 15 minecraft:magenta_stained_glass_pane");
+      srvCmd("execute in minecraft:the_end run setblock 3 76 15 minecraft:magenta_stained_glass_pane");
+      srvCmd("execute in minecraft:the_end run setblock 0 77 15 minecraft:end_rod[facing=south]");
+      srvCmd('execute in minecraft:the_end run summon minecraft:item_frame 0.5 76.5 14.96875 {Facing:3b,Item:{id:"minecraft:elytra",count:1}}');
+      srvCmd("execute in minecraft:the_end run summon minecraft:shulker -2.5 76.0 15.5 {NoAI:1b,Invulnerable:1b,Silent:1b,Peek:70b,Color:10b}");
+      srvCmd("execute in minecraft:the_end run tp TruthRecorder 0.5 75.0 20.5 180 2");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing end_ship_elytra_gallery...");
+      await ctrlB.send(`CAPTURE\tend_ship_elytra_gallery\t${path.join(gpuDir, "end_ship_elytra_gallery")}\t${path.join(stateDir, "end_ship_elytra_gallery.jsonl")}`);
+      markScene("end_ship_elytra_gallery");
       srvCmd("execute in minecraft:the_end run kill @e[type=!minecraft:player]");
 
       // 12. Real Death Screen (red translucent DeathScreen overlay + Respawn/Title buttons via real server kill!)
