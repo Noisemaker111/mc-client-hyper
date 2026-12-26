@@ -22,6 +22,7 @@ priv fn ns_to_ms(ns: u64) -> f64 {
 
 priv fn sync_selection_outline(
     mut world: VoxelWorld,
+    reg: BakedRegistry,
     hit_opt: Option<RaycastHit>,
     mut last_has: bool,
     mut last_bx: i32,
@@ -30,7 +31,33 @@ priv fn sync_selection_outline(
 ) needs { WgpuHost } {
     if hit_opt is .Some(hit) {
         if !last_has || hit.bx != last_bx || hit.by != last_by || hit.bz != last_bz {
-            let outline = build_selection_outline_mesh(hit.bx, hit.by, hit.bz)
+            let st = world.get_block(hit.bx, hit.by, hit.bz)
+            let bm = reg.model_for_state(st)
+            let fx = hit.bx.to_f32()
+            let fy = hit.by.to_f32()
+            let fz = hit.bz.to_f32()
+            let outline = if bm.shape_kind == SHAPE_ELEMENTS && bm.elem_count > 0u32 {
+                let mn_x: f32 = 1.0f32; let mn_y: f32 = 1.0f32; let mn_z: f32 = 1.0f32
+                let mx_x: f32 = 0.0f32; let mx_y: f32 = 0.0f32; let mx_z: f32 = 0.0f32
+                let es = bm.elem_start.to_u64()
+                let ee = es + bm.elem_count.to_u64()
+                for ei in es..ee {
+                    let el = reg.elements[ei]
+                    if el.x0 < mn_x { mn_x = el.x0 }
+                    if el.y0 < mn_y { mn_y = el.y0 }
+                    if el.z0 < mn_z { mn_z = el.z0 }
+                    if el.x1 > mx_x { mx_x = el.x1 }
+                    if el.y1 > mx_y { mx_y = el.y1 }
+                    if el.z1 > mx_z { mx_z = el.z1 }
+                }
+                if mx_x > mn_x && mx_y > mn_y && mx_z > mn_z {
+                    build_selection_outline_box(fx + mn_x, fy + mn_y, fz + mn_z, fx + mx_x, fy + mx_y, fz + mx_z)
+                } else {
+                    build_selection_outline_mesh(hit.bx, hit.by, hit.bz)
+                }
+            } else {
+                build_selection_outline_mesh(hit.bx, hit.by, hit.bz)
+            }
             let vb = pack_vertices_bytes(outline.vertices.view_of())
             let (ib, is_u16) = pack_indices_compact(outline.indices.view_of(), outline.vertices.len())
             let _ = WgpuHost.upload_mesh_slot(SELECTION_GPU_SLOT, vb.view_of(), ib.view_of(), outline.indices.len().to_u32(), is_u16)
@@ -881,7 +908,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let sel_bx = 0
     let sel_by = 0
     let sel_bz = 0
-    sync_selection_outline(mut world, target_hit, mut sel_has, mut sel_bx, mut sel_by, mut sel_bz)
+    sync_selection_outline(mut world, assets.registry, target_hit, mut sel_has, mut sel_bx, mut sel_by, mut sel_bz)
 
     let crack_has = false
     let crack_bx = 0
@@ -1540,7 +1567,7 @@ priv fn run_interactive_window_client(
         }
 
         let target_after = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
-        sync_selection_outline(mut world, target_after, mut sel_has, mut sel_bx, mut sel_by, mut sel_bz)
+        sync_selection_outline(mut world, assets.registry, target_after, mut sel_has, mut sel_bx, mut sel_by, mut sel_bz)
         if mining.active && mining.stage >= 0 {
             sync_crack_overlay(mut world, true, mining.bx, mining.by, mining.bz, mining.stage, mut crack_has, mut crack_bx, mut crack_by, mut crack_bz, mut crack_st)
         } else if conn.remote_crack_active && conn.remote_crack_stage >= 0 {
