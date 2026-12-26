@@ -123,6 +123,7 @@ pub fn vanilla_light_to_u8(level_f: f32) -> u8 {
 priv struct CellMask {
     filled: bool
     is_cutout: bool
+    rot_y: u8
     tile_id: u32
     tint_rgb: u32
     ao0: u8
@@ -143,12 +144,73 @@ priv fn empty_mask() -> CellMask {
     CellMask {
         filled: false,
         is_cutout: false,
+        rot_y: 0u8,
         tile_id: 0u32,
         tint_rgb: 0xff_ffffu32,
         ao0: 0u8, ao1: 0u8, ao2: 0u8, ao3: 0u8,
         sky0: 0u8, sky1: 0u8, sky2: 0u8, sky3: 0u8,
         blk0: 0u8, blk1: 0u8, blk2: 0u8, blk3: 0u8,
     }
+}
+
+/// Exact Vanilla 1.21.1 `Mth.getSeed(x, y, z)` + `SingleThreadedRandomSource.nextLong` +
+/// `WeightedBakedModel.getQuads` (`Math.abs((int)random.nextLong()) % total_weight`).
+/// @derived net/minecraft/util/Mth.getSeed & net/minecraft/world/level/levelgen/SingleThreadedRandomSource & net/minecraft/client/resources/model/WeightedBakedModel.getQuads
+priv fn vanilla_weighted_variant_index(wx: i32, wy: i32, wz: i32, total_weight: i32) -> u8 {
+    let x_term: i64 = (wx.wrapping_mul(3_129_871)).to_i64()
+    let z_term: i64 = wz.to_i64().wrapping_mul(116_129_781i64)
+    let h0: i64 = x_term ^ z_term ^ wy.to_i64()
+    let h1: i64 = h0.wrapping_mul(h0).wrapping_mul(42_317_861i64).wrapping_add(h0.wrapping_mul(11i64))
+    let seed_in: u64 = (h1 >> 16i64).to_u64()
+    let mask48: u64 = 281_474_976_710_655u64
+    let mult: u64 = 25_214_903_917u64
+    let s0: u64 = (seed_in ^ mult) & mask48
+    let s1: u64 = (s0.wrapping_mul(mult).wrapping_add(11u64)) & mask48
+    let s2: u64 = (s1.wrapping_mul(mult).wrapping_add(11u64)) & mask48
+    let lo: i32 = (s2 >> 16u64).to_u32().to_i32()
+    if lo == -2_147_483_648i32 { return 0u8 }
+    let mag: i32 = if lo < 0 { -lo } else { lo }
+    (mag % total_weight).to_u8()
+}
+
+/// Computes the exact Vanilla 1.21.1 per-block UV transform (`0=id, 1=90CW, 2=180, 3=270CW, 4=mirrorU, 5=mirrorV`)
+/// for multi-variant full-cube blockstates:
+/// - 4-way `[0, 90, 180, 270]` Y-rotation (`grass_block`, `dirt`, `sand`, `red_sand`, `podzol`, `mycelium`, `rooted_dirt`, `*_concrete_powder`)
+/// - 4-way mirrored+180 (`stone`, `deepslate`, `sculk`, `bedrock`, `infested_stone`, `infested_deepslate`)
+/// - 16-way X*Y rotation (`netherrack`)
+/// @derived assets/minecraft/blockstates/grass_block.json & stone.json & sculk.json & deepslate.json & netherrack.json
+priv fn vanilla_cube_face_uv_xform(st: u16, face_dir: u32, wx: i32, wy: i32, wz: i32) -> u8 {
+    // 1. 4-way Y-rotation (`0, 90, 180, 270`): rotates top (+Y) and bottom (-Y) faces.
+    if st == 9u16 || st == 10u16 || st == 13u16 || st == 112u16 || st == 117u16
+        || st == 7_270u16 || (st >= 12_744u16 && st <= 12_759u16) || st == 24_902u16
+    {
+        if face_dir != 0u32 && face_dir != 1u32 { return 0u8 }
+        return vanilla_weighted_variant_index(wx, wy, wz, 4)
+    }
+    // 2. 4-way `[normal, mirrored, y=180, mirrored+y=180]`: `stone`, `bedrock`, `infested_stone`, `sculk`, `deepslate (axis=y)`, `infested_deepslate (axis=y)`.
+    if st == 1u16 || st == 79u16 || st == 6_543u16 || st == 22_799u16 || st == 24_905u16 || st == 26_555u16 {
+        let idx = vanilla_weighted_variant_index(wx, wy, wz, 4)
+        if idx == 0u8 { return 0u8 }
+        if idx == 1u8 { return 4u8 }
+        if idx == 2u8 { return if face_dir == 0u32 || face_dir == 1u32 { 2u8 } else { 0u8 } }
+        return if face_dir == 0u32 || face_dir == 1u32 { 5u8 } else { 4u8 }
+    }
+    // 3. 16-way `x={0,90,180,270} x y={0,90,180,270}` (`netherrack`, `cube_all`).
+    if st == 5_849u16 {
+        let idx = vanilla_weighted_variant_index(wx, wy, wz, 16)
+        let rx = idx & 3u8
+        let ry = idx >> 2u8
+        if face_dir == 0u32 || face_dir == 1u32 {
+            // Top/bottom: X-rot 0/180 flips by 180; 90/270 brings vertical side face onto top/bottom, then Y rotates.
+            let base_r: u8 = if rx == 2u8 { 2u8 } else { 0u8 }
+            return (base_r + ry) & 3u8
+        }
+        // Side faces: rotated around X by `rx*90` on E/W, flipped by `180` when `rx == 2`.
+        if face_dir == 2u32 { return (4u8 - rx) & 3u8 }
+        if face_dir == 3u32 { return rx }
+        return if rx == 2u8 { 2u8 } else { 0u8 }
+    }
+    0u8
 }
 
 /// Exact Vanilla 1.21.1 `BlockBehaviour.getShadeBrightness` (`0.2f` for full-collision blocks
@@ -311,6 +373,7 @@ priv fn push_lit_quad(
 priv fn mask_same_cell(a: CellMask, b: CellMask) -> bool {
     a.filled && b.filled
         && a.is_cutout == b.is_cutout
+        && a.rot_y == b.rot_y
         && a.tile_id == b.tile_id && a.tint_rgb == b.tint_rgb
         && a.ao0 == b.ao0 && a.ao1 == b.ao1 && a.ao2 == b.ao2 && a.ao3 == b.ao3
         && a.sky0 == b.sky0 && a.sky1 == b.sky1 && a.sky2 == b.sky2 && a.sky3 == b.sky3
@@ -320,7 +383,8 @@ priv fn mask_same_cell(a: CellMask, b: CellMask) -> bool {
 /// True when vertex AO/light is constant along the horizontal `u` axis (`p0==p3` and `p1==p2`),
 /// allowing exact horizontal greedy strip merging with bit-identical smooth shading.
 priv fn mask_is_u_const(a: CellMask) -> bool {
-    a.ao0 == a.ao3 && a.ao1 == a.ao2
+    a.rot_y == 0u8
+        && a.ao0 == a.ao3 && a.ao1 == a.ao2
         && a.sky0 == a.sky3 && a.sky1 == a.sky2
         && a.blk0 == a.blk3 && a.blk1 == a.blk2
 }
@@ -328,7 +392,8 @@ priv fn mask_is_u_const(a: CellMask) -> bool {
 /// True when vertex AO/light is constant along the vertical `v` axis (`p0==p1` and `p3==p2`),
 /// allowing exact vertical greedy strip merging with bit-identical smooth shading.
 priv fn mask_is_v_const(a: CellMask) -> bool {
-    a.ao0 == a.ao1 && a.ao3 == a.ao2
+    a.rot_y == 0u8
+        && a.ao0 == a.ao1 && a.ao3 == a.ao2
         && a.sky0 == a.sky1 && a.sky3 == a.sky2
         && a.blk0 == a.blk1 && a.blk3 == a.blk2
 }
@@ -1140,9 +1205,17 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         cut_quads += 1u64
                     }
 
+                    let rot_y: u8 = vanilla_cube_face_uv_xform(
+                        raw_st,
+                        face_dir,
+                        job.key.cx * 16 + bx.to_i32(),
+                        job.key.sy * 16 + by.to_i32(),
+                        job.key.cz * 16 + bz.to_i32(),
+                    )
                     mask[idx] = CellMask {
                         filled: true,
                         is_cutout: is_ao_cutout,
+                        rot_y,
                         tile_id: tile,
                         tint_rgb: pack_rgb_u32(tr, tg, tb),
                         ao0, ao1, ao2, ao3,
@@ -1275,6 +1348,33 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                             cell.blk0, cell.blk1, cell.blk2, cell.blk3,
                         )
                         cut_quads += 1u64
+                    } else if cell.rot_y != 0u8 {
+                        let (uv0, uv1, uv2, uv3) = if cell.rot_y == 4u8 {
+                            // Mirror U (`cube_mirrored.json`: `uv: [16, 0, 0, 16]`)
+                            ((1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32), (0.0f32, 0.0f32))
+                        } else if cell.rot_y == 5u8 {
+                            // Mirror U + 180° = Mirror V
+                            ((0.0f32, 1.0f32), (0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32))
+                        } else if face_dir == 1u32 {
+                            if cell.rot_y == 1u8 { ((1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32)) }
+                            else if cell.rot_y == 2u8 { ((1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32)) }
+                            else { ((0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32)) }
+                        } else {
+                            if cell.rot_y == 1u8 { ((0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32)) }
+                            else if cell.rot_y == 2u8 { ((1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32)) }
+                            else { ((1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32)) }
+                        }
+                        push_lit_quad_uv4_ao(
+                            mut op_verts, mut op_inds,
+                            p0, p1, p2, p3,
+                            uv0, uv1, uv2, uv3,
+                            cell.tile_id, face_dir, PASS_OPAQUE, true,
+                            tr, tg, tb,
+                            ao_factor(cell.ao0), ao_factor(cell.ao1), ao_factor(cell.ao2), ao_factor(cell.ao3),
+                            cell.sky0, cell.sky1, cell.sky2, cell.sky3,
+                            cell.blk0, cell.blk1, cell.blk2, cell.blk3,
+                        )
+                        op_quads += 1u64
                     } else {
                         push_lit_quad(
                             mut op_verts, mut op_inds,
