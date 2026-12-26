@@ -1058,6 +1058,63 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        if !is_self && etype == ENTITY_TYPE_MOOSHROOM && idx == 17u8 && ser == 4 {
+            // Exact Vanilla `MushroomCow.DATA_TYPE` (metadata index 17, String `"red"` or `"brown"`).
+            // @derived net/minecraft/world/entity/animal/MushroomCow
+            let .Ok((mtype, p2)) = try mc_read_string(payload, p1) else { break }
+            let code: u8 = if mtype == "brown" { 1u8 } else { 0u8 }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.villager_prof = (e1.villager_prof & 0xc0u8) | code
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
+        if !is_self && etype == ENTITY_TYPE_BAT && idx == 16u8 && ser == 0 && p1 < payload.len() {
+            // Exact Vanilla `Bat.DATA_ID_FLAGS` (metadata index 16, Byte, bit 0 = `FLAG_RESTING`).
+            // @derived net/minecraft/world/entity/ambient/Bat
+            let bf = payload[p1] & 1u8
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.villager_prof = bf
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
+        if !is_self && etype == ENTITY_TYPE_AXOLOTL && idx == 17u8 && ser == 1 {
+            // Exact Vanilla `Axolotl.DATA_VARIANT` (metadata index 17, VarInt `0..4`).
+            // @derived net/minecraft/world/entity/animal/axolotl/Axolotl
+            let .Ok((av, p2)) = try mc_read_varint(payload, p1) else { break }
+            let av_u8: u8 = if av >= 0 && av <= 4 { av.to_u8() } else { 0u8 }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.villager_prof = (e1.villager_prof & 0xc0u8) | av_u8
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
+        if !is_self && etype == ENTITY_TYPE_WOLF && idx == 22u8 && ser == 23 {
+            // Exact Vanilla `Wolf.DATA_VARIANT_ID` (metadata index 22, `WOLF_VARIANT` Holder VarInt `registryId + 1`).
+            // @derived net/minecraft/world/entity/animal/Wolf & net/minecraft/world/entity/animal/WolfVariants
+            let .Ok((wv, p2)) = try mc_read_varint(payload, p1) else { break }
+            if wv > 0 && wv <= 15 {
+                if world.entities.lookup(eid) is .Some(e0) {
+                    let e1 = e0
+                    e1.villager_prof = (e1.villager_prof & 0xc0u8) | wv.to_u8()
+                    world.upsert_entity(e1)
+                    applied = true
+                }
+                cur = p2
+                continue
+            }
+            break
+        }
         if !is_self && etype == ENTITY_TYPE_TNT && idx == 8u8 && ser == 1 {
             // Exact Vanilla `PrimedTnt.DATA_FUSE_ID` (metadata index 8, VarInt fuse ticks)
             // @derived net/minecraft/world/entity/item/PrimedTnt
@@ -1117,6 +1174,19 @@ pub fn apply_set_entity_data_packet(
                 let st = vanilla_item_id_to_block_state(item_id)
                 world.set_entity_item_state(eid, st)
                 return true
+            }
+            break
+        }
+        if (etype == ENTITY_TYPE_ITEM_FRAME || etype == ENTITY_TYPE_GLOW_ITEM_FRAME) && idx == 8u8 && ser == 7 {
+            // Exact Vanilla `ItemFrame.DATA_ITEM` (metadata index 8, ItemStack).
+            // @derived net/minecraft/world/entity/decoration/ItemFrame
+            let .Ok((cnt, p2)) = try mc_read_varint(payload, p1) else { break }
+            if cnt > 0 {
+                let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
+                if item_id > 0 && item_id <= 65_535 {
+                    world.set_entity_item_state(eid, item_id.to_u16())
+                    return true
+                }
             }
             break
         }

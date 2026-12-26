@@ -329,34 +329,45 @@ pub fn append_powder_snow_overlay(mut hud: HudMesh, in_powder_snow: bool) {
 }
 
 /// Appends Mojang's `ScreenEffectRenderer.renderFire` two overlapping first-person `fire_1.png`
-/// flame quads across the lower viewport when the player camera is submerged in lava.
+/// flame quads (`translate(±0.24, -0.3, 0)`, `rotateY(∓10°)`, `(-0.5..+0.5, -0.5..+0.5, -0.5)`,
+/// `color(1.0, 1.0, 1.0, 0.9)`) projected at Vanilla `fov = 70°`.
 /// @derived net/minecraft/client/renderer/ScreenEffectRenderer.renderFire & assets/minecraft/textures/block/fire_1.png
-pub fn append_lava_fire_overlay(mut hud: HudMesh, in_lava: bool) {
-    if !in_lava { return }
+pub fn append_lava_fire_overlay(mut hud: HudMesh, in_lava: bool, sw: u32, sh: u32) {
+    if !in_lava || sw == 0u32 || sh == 0u32 { return }
     let aw = ATLAS_WIDTH.to_f32()
     let ah = ATLAS_HEIGHT.to_f32()
     let u0 = OVERLAY_FIRE_X.to_f32() / aw
     let v0 = OVERLAY_FIRE_Y.to_f32() / ah
     let u1 = (OVERLAY_FIRE_X + OVERLAY_FIRE_SIZE).to_f32() / aw
-    let v1 = (OVERLAY_FIRE_Y + 14u32).to_f32() / ah
-    let tr: f32 = 0.86f32
-    let tg: f32 = 0.61f32
-    let tb: f32 = 0.08f32
-    let alpha: f32 = 0.92f32
-    let b0 = hud.vertices.len().to_u32()
-    hud.vertices.push(HudVertex { x: -1.0f32, y: 0.54f32, u: u0, v: v0, r: tr, g: tg, b: tb, a: alpha })
-    hud.vertices.push(HudVertex { x: -0.04f32, y: 0.54f32, u: u1, v: v0, r: tr, g: tg, b: tb, a: alpha })
-    hud.vertices.push(HudVertex { x: 0.08f32, y: -1.0f32, u: u1, v: v1, r: tr, g: tg, b: tb, a: alpha })
-    hud.vertices.push(HudVertex { x: -1.0f32, y: -1.0f32, u: u0, v: v1, r: tr, g: tg, b: tb, a: alpha })
-    hud.indices.push(b0); hud.indices.push(b0 + 1u32); hud.indices.push(b0 + 2u32)
-    hud.indices.push(b0); hud.indices.push(b0 + 2u32); hud.indices.push(b0 + 3u32)
-    let b1 = hud.vertices.len().to_u32()
-    hud.vertices.push(HudVertex { x: 0.04f32, y: 0.54f32, u: u1, v: v0, r: tr, g: tg, b: tb, a: alpha })
-    hud.vertices.push(HudVertex { x: 1.0f32, y: 0.54f32, u: u0, v: v0, r: tr, g: tg, b: tb, a: alpha })
-    hud.vertices.push(HudVertex { x: 1.0f32, y: -1.0f32, u: u0, v: v1, r: tr, g: tg, b: tb, a: alpha })
-    hud.vertices.push(HudVertex { x: -0.08f32, y: -1.0f32, u: u1, v: v1, r: tr, g: tg, b: tb, a: alpha })
-    hud.indices.push(b1); hud.indices.push(b1 + 1u32); hud.indices.push(b1 + 2u32)
-    hud.indices.push(b1); hud.indices.push(b1 + 2u32); hud.indices.push(b1 + 3u32)
+    let v1 = (OVERLAY_FIRE_Y + OVERLAY_FIRE_SIZE).to_f32() / ah
+    let aspect = sw.to_f32() / sh.to_f32()
+    let tan35: f32 = 0.70020753f32
+    let c10: f32 = 0.98480775f32
+    let s10: f32 = 0.17364818f32
+    let one: f32 = 1.0f32
+    let alpha: f32 = 0.9f32
+    for i in 0i32..2i32 {
+        let sign = (i * 2 - 1).to_f32()
+        let tx = -sign * 0.24f32
+        let sn = sign * s10
+        // 4 corners in local `(-0.5..+0.5, -0.5..+0.5, -0.5)`: TL, TR, BR, BL
+        let lxs: [f32; 4] = [-0.5f32, 0.5f32, 0.5f32, -0.5f32]
+        let lys: [f32; 4] = [0.5f32, 0.5f32, -0.5f32, -0.5f32]
+        let us: [f32; 4] = [u1, u0, u0, u1]
+        let vs: [f32; 4] = [v0, v0, v1, v1]
+        let b = hud.vertices.len().to_u32()
+        for ci in 0u64..4u64 {
+            let vx = lxs[ci]; let vy = lys[ci]; let vz = -0.5f32
+            let rx = vx * c10 + vz * sn + tx
+            let ry = vy - 0.3f32
+            let rz = -vx * sn + vz * c10
+            let ndc_x = rx / (-rz * tan35 * aspect)
+            let ndc_y = ry / (-rz * tan35)
+            hud.vertices.push(HudVertex { x: ndc_x, y: ndc_y, u: us[ci], v: vs[ci], r: one, g: one, b: one, a: alpha })
+        }
+        hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
+        hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+    }
 }
 
 /// Appends Mojang's `276x166` `MerchantScreen` (`villager.png`) background panel centered at
@@ -733,7 +744,7 @@ pub fn upload_hud_with_world_overlays(
     // Mojang `ScreenEffectRenderer.renderScreenEffect` + `Gui.renderCameraOverlays` draw BEFORE HUD (hotbar/crosshair/hearts/effects).
     append_underwater_overlay(mut hud, eye_blk >= 80u16 && eye_blk <= 95u16)
     let has_fire_res = (mob_effects_mask & (1u64 << MOB_EFFECT_FIRE_RESISTANCE.to_u64())) != 0u64
-    append_lava_fire_overlay(mut hud, on_fire || (!has_fire_res && eye_blk >= 96u16 && eye_blk <= 111u16))
+    append_lava_fire_overlay(mut hud, on_fire || (!has_fire_res && eye_blk >= 96u16 && eye_blk <= 111u16), st.width, st.height)
     let vig = if eye_blk >= 96u16 && eye_blk <= 111u16 { 0.55f32 } else { vignette_strength }
     if vig > 0.001f32 {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_VIGNETTE_X, OVERLAY_VIGNETTE_Y, vig)
