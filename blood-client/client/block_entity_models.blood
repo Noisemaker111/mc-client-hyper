@@ -518,11 +518,29 @@ priv fn bake_skull_block_states(
     bname: str,
     sid: u16,
 ) -> (u16, u64) {
-    let tex = if bname.starts_with("wither_") { "block/coal_block" } else { "block/bone_block_side" }
+    let tex = if bname.starts_with("wither_") {
+        "block/coal_block"
+    } else if bname == "zombie_head" {
+        "block/green_terracotta"
+    } else if bname == "creeper_head" {
+        "block/lime_terracotta"
+    } else if bname == "dragon_head" {
+        "block/black_concrete"
+    } else if bname == "piglin_head" {
+        "block/terracotta"
+    } else if bname == "player_head" {
+        "block/oak_planks"
+    } else {
+        "block/bone_block_side"
+    }
     let (tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex, TINT_NONE)
     let f = be_face(tile)
     let es = elements.len().to_u32()
-    elements.push(be_elem_px(4u32, 0u32, 4u32, 12u32, 8u32, 12u32, 0, f, f, f, f, f, f))
+    if bname == "dragon_head" {
+        elements.push(be_elem_px(2u32, 0u32, 2u32, 14u32, 12u32, 14u32, 0, f, f, f, f, f, f))
+    } else {
+        elements.push(be_elem_px(4u32, 0u32, 4u32, 12u32, 8u32, 12u32, 0, f, f, f, f, f, f))
+    }
     let mid = models.len().to_u16()
     models.push(BakedBlockModel {
         render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
@@ -532,11 +550,12 @@ priv fn bake_skull_block_states(
         tile_up: tile, tile_down: tile, tile_east: tile, tile_west: tile, tile_south: tile, tile_north: tile,
         overlay_side_tile: 0u32, elem_start: es, elem_count: 1u32,
     })
-    for off in 0u16..16u16 {
-        let s = (sid + off).to_u64()
+    let base = if sid >= 16u16 { sid - 16u16 } else { sid }
+    for off in 0u16..32u16 {
+        let s = (base + off).to_u64()
         if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
     }
-    (mid, 16u64)
+    (mid, 32u64)
 }
 
 /// Helper building an un-culled full-tile `BakedFace` with explicit biome tint mode.
@@ -824,7 +843,33 @@ pub fn try_bake_special_block_states(
     if bname.ends_with("_sign") && !bname.ends_with("_hanging_sign") {
         return .Some(bake_sign_block_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
     }
-    if bname == "skeleton_skull" || bname == "wither_skeleton_skull" {
+    if bname == "end_portal" {
+        // `TheEndPortalRenderer.getOffsetUp() = 0.75f` (12px tall portal plane, light_emission=15).
+        let (tid, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/black_concrete", TINT_NONE)
+        let f = be_face(tid)
+        let es = elements.len().to_u32()
+        elements.push(be_elem_px(0u32, 0u32, 0u32, 16u32, 12u32, 16u32, 0, f, f, f, f, f, f))
+        let mid = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+            is_solid_collider: false, is_opaque_occluder: false,
+            light_emission: 15u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            tile_up: tid, tile_down: tid, tile_east: tid, tile_west: tid, tile_south: tid, tile_north: tid,
+            overlay_side_tile: 0u32, elem_start: es, elem_count: 1u32,
+        })
+        let s = sid.to_u64()
+        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+        return .Some((mid, 1u64))
+    }
+    if bname == "skeleton_skull"
+        || bname == "wither_skeleton_skull"
+        || bname == "zombie_head"
+        || bname == "player_head"
+        || bname == "creeper_head"
+        || bname == "dragon_head"
+        || bname == "piglin_head"
+    {
         return .Some(bake_skull_block_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, bname, sid))
     }
     .None
