@@ -742,6 +742,13 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let live_food = conn.food
     let live_armor = if armor_override >= 0 { armor_override } else { conn.armor }
     let live_air = if air_override >= 0 { air_override } else { conn.air }
+    let live_using_item = conn.self_using_item
+    if conn.combat.border_updates > 0u64 {
+        world.border_cx = conn.combat.border_cx
+        world.border_cz = conn.combat.border_cz
+        world.border_half_size = conn.combat.border_half_size
+        world.entities_dirty = true
+    }
     let live_xp_bar = conn.xp_progress
     let live_xp_lvl = conn.xp_level
     let got_hp = conn.got_health
@@ -890,7 +897,14 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let eye_in_water = eye_blk >= 80u16 && eye_blk <= 95u16
     let eye_in_lava = eye_blk >= 96u16 && eye_blk <= 111u16
     let eye_in_portal = eye_blk == 5_864u16 || eye_blk == 5_865u16
-    if eye_in_water || eye_in_lava {
+    let held_item_id = live_container.hotbar_item(selected_slot).item_id
+    let is_scoping = live_using_item && held_item_id == 933
+    let is_drawing_bow = live_using_item && held_item_id == 801
+    if is_scoping {
+        cam.fov_y_rad = 0.1230f32
+    } else if is_drawing_bow {
+        cam.fov_y_rad = 1.0640f32
+    } else if eye_in_water || eye_in_lava {
         cam.fov_y_rad = 1.0471976f32
     } else if got_hp && live_health <= 0.0f32 {
         cam.fov_y_rad = 1.1810f32
@@ -992,7 +1006,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
-    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, live_mob_effects.mask, false, false, 1.0f32, live_thunder_level * 0.42f32, assets.registry)
+    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.mask, false, false, 1.0f32, live_thunder_level * 0.42f32, assets.registry)
 
     // Measure honest multi-frame GPU render time (same shadow + 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
@@ -1489,7 +1503,7 @@ priv fn run_interactive_window_client(
             cursor_x: st.cursor_x.to_f32(),
             cursor_y: st.cursor_y.to_f32(),
             target_hit: target_after, blocks_broken, blocks_placed,
-        }, conn.combat.player_dead, eye_blk, feet_in_fire, conn.mob_effects.mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, conn.thunder_level * 0.42f32, assets.registry)
+        }, conn.combat.player_dead, eye_blk, feet_in_fire, conn.self_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, conn.thunder_level * 0.42f32, assets.registry)
 
         let (fog_s0, fog_e0) = compute_vanilla_gpu_fog_range(world.dimension, rd_chunks, conn.boss_bar.active && world.dimension == DIM_END)
         let (fog_s1, fog_e1, atmo_eff0) = apply_underwater_fog(is_water_state(eye_blk), fog_s0, fog_e0, apply_thunder_darkening(atmo, conn.thunder_level), assets.registry.biomes.colors_for(eye_bi))

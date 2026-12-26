@@ -32,6 +32,9 @@ pub const OVERLAY_VIGNETTE_Y: u32 = 1_736u32
 pub const OVERLAY_EFFECT_BG_X: u32 = 768u32
 pub const OVERLAY_EFFECT_BG_Y: u32 = 1_392u32
 pub const OVERLAY_EFFECT_BG_SIZE: u32 = 24u32
+pub const OVERLAY_SPYGLASS_X: u32 = 0u32
+pub const OVERLAY_SPYGLASS_Y: u32 = 1_328u32
+pub const OVERLAY_SPYGLASS_SIZE: u32 = 128u32
 
 /// Blits `assets/minecraft/textures/misc/pumpkinblur.png` and `powder_snow_outline.png` (`256x256`)
 /// straight from `1.21.1/client.jar` into the GPU atlas.
@@ -74,6 +77,21 @@ pub fn blit_screen_overlay_textures(
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/effect_background.png") is .Some(efimg) {
         blit_sprite_exact(mut dst, OVERLAY_EFFECT_BG_X, OVERLAY_EFFECT_BG_Y, OVERLAY_EFFECT_BG_SIZE, OVERLAY_EFFECT_BG_SIZE, efimg)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/misc/spyglass_scope.png") is .Some(spimg) {
+        for py in 0u32..OVERLAY_SPYGLASS_SIZE {
+            let sy = (py * spimg.h) / OVERLAY_SPYGLASS_SIZE
+            for px in 0u32..OVERLAY_SPYGLASS_SIZE {
+                let sx = (px * spimg.w) / OVERLAY_SPYGLASS_SIZE
+                let soff = (sy.to_u64() * spimg.w.to_u64() + sx.to_u64()) * 4u64
+                let doff = ((OVERLAY_SPYGLASS_Y + py).to_u64() * ATLAS_WIDTH.to_u64() + (OVERLAY_SPYGLASS_X + px).to_u64()) * 4u64
+                if soff + 3u64 < spimg.pixels.len() && doff + 3u64 < dst.len() {
+                    dst[doff] = spimg.pixels[soff]; dst[doff + 1u64] = spimg.pixels[soff + 1u64]
+                    dst[doff + 2u64] = spimg.pixels[soff + 2u64]; dst[doff + 3u64] = spimg.pixels[soff + 3u64]
+                }
+            }
+        }
         loaded += 1u64
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/particle/heart.png") is .Some(himg) {
@@ -421,6 +439,45 @@ pub fn append_status_effect_icons(mut hud: HudMesh, st: HudState, mob_effects_ma
     }
 }
 
+/// Appends Mojang's `Gui.renderSpyglassOverlay` black letterbox bars and centered `spyglass_scope.png`
+/// circular frame when the player is actively using a Spyglass (`IS_USING_ITEM` + `item_id == 933`).
+/// @derived net/minecraft/client/gui/Gui.renderSpyglassOverlay & assets/minecraft/textures/misc/spyglass_scope.png
+pub fn append_spyglass_scope_overlay(mut hud: HudMesh, st: HudState, scoping: bool) {
+    if !scoping { return }
+    let w = st.width.to_f32()
+    let h = st.height.to_f32()
+    if w < 1.0f32 || h < 1.0f32 { return }
+    let side = if w < h { w } else { h }
+    let x0 = (w - side) * 0.5f32
+    let y0 = (h - side) * 0.5f32
+    if x0 > 0.5f32 {
+        push_overlay_rect(mut hud, w, h, 0.0f32, 0.0f32, x0, h, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        push_overlay_rect(mut hud, w, h, x0 + side, 0.0f32, w - (x0 + side), h, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    if y0 > 0.5f32 {
+        push_overlay_rect(mut hud, w, h, x0, 0.0f32, side, y0, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        push_overlay_rect(mut hud, w, h, x0, y0 + side, side, h - (y0 + side), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let nx0 = (x0 / w) * 2.0f32 - 1.0f32
+    let nx1 = ((x0 + side) / w) * 2.0f32 - 1.0f32
+    let ny0 = 1.0f32 - (y0 / h) * 2.0f32
+    let ny1 = 1.0f32 - ((y0 + side) / h) * 2.0f32
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = OVERLAY_SPYGLASS_X.to_f32() / aw
+    let v0 = OVERLAY_SPYGLASS_Y.to_f32() / ah
+    let u1 = (OVERLAY_SPYGLASS_X + OVERLAY_SPYGLASS_SIZE).to_f32() / aw
+    let v1 = (OVERLAY_SPYGLASS_Y + OVERLAY_SPYGLASS_SIZE).to_f32() / ah
+    let b = hud.vertices.len().to_u32()
+    let one = 1.0f32
+    hud.vertices.push(HudVertex { x: nx0, y: ny0, u: u0, v: v0, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx1, y: ny0, u: u1, v: v0, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx1, y: ny1, u: u1, v: v1, r: one, g: one, b: one, a: one })
+    hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
+    hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
+    hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+}
+
 /// Builds and uploads the HUD mesh including live world-eye overlays (`powder_snow`, `carved_pumpkin`,
 /// `lava`/on-fire, `nether_portal`, `vignette.png`, `DeathScreen` red gradient) without modifying `hud.blood`.
 /// @derived net/minecraft/client/gui/Gui.render & net/minecraft/client/gui/Gui.renderVignette & assets/minecraft/textures/misc/vignette.png
@@ -429,6 +486,7 @@ pub fn upload_hud_with_world_overlays(
     player_dead: bool,
     eye_blk: u16,
     on_fire: bool,
+    scoping: bool,
     mob_effects_mask: u64,
     paused: bool,
     tab_held: bool,
@@ -457,6 +515,7 @@ pub fn upload_hud_with_world_overlays(
     append_nether_portal_overlay(mut hud, eye_blk == 5_864u16 || eye_blk == 5_865u16)
     append_lava_fire_overlay(mut hud, on_fire || (eye_blk >= 96u16 && eye_blk <= 111u16))
     append_powder_snow_overlay(mut hud, eye_blk == 22_318u16)
+    append_spyglass_scope_overlay(mut hud, st, scoping)
     append_death_screen_overlay(mut hud, player_dead, st.width.to_f32(), st.height.to_f32())
     let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
     let ib = pack_indices_bytes(hud.indices.view_of())
