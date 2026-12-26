@@ -403,7 +403,87 @@ priv fn bake_vine_block_states(
     (def_mid, 32u64)
 }
 
-/// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`, `SignBlock`, `SkullBlock`, `VineBlock`).
+/// Bakes all 6 facing states (`sid - 4 .. sid + 1`) of `shulker_box` or any dyed `*_shulker_box`
+/// using its real `assets/minecraft/textures/block/<bname>.png` texture (`ShulkerBoxRenderer`).
+/// @derived net/minecraft/client/renderer/blockentity/ShulkerBoxRenderer & assets/minecraft/textures/block/shulker_box.png
+priv fn bake_shulker_box_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut state_to_model: Vec<u16>,
+    bname: str,
+    sid: u16,
+) -> (u16, u64) {
+    let (tid, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/${bname}", TINT_NONE)
+    let mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE,
+        shape_kind: SHAPE_FULL_CUBE,
+        is_solid_collider: true,
+        is_opaque_occluder: true,
+        light_emission: 0u8,
+        light_opacity: 15u8,
+        tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE,
+        multipart_idx: 0u16,
+        base_state_id: 0u16,
+        tile_up: tid, tile_down: tid, tile_east: tid, tile_west: tid, tile_south: tid, tile_north: tid,
+        overlay_side_tile: 0u32,
+        elem_start: 0u32,
+        elem_count: 0u32,
+    })
+    let start_s = if sid >= 4u16 { sid - 4u16 } else { 0u16 }
+    let end_s = sid + 1u16
+    let baked: u64 = 0u64
+    for s in start_s..=end_s {
+        let su = s.to_u64()
+        if su < state_to_model.len() {
+            state_to_model[su] = mid
+            baked += 1u64
+        }
+    }
+    (mid, baked)
+}
+
+/// Bakes `soul_fire` (`2872`) as a bright cutout cross using `assets/minecraft/textures/block/soul_fire_0.png`.
+/// @derived assets/minecraft/blockstates/soul_fire.json & assets/minecraft/textures/block/soul_fire_0.png
+priv fn bake_soul_fire_state(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut state_to_model: Vec<u16>,
+    sid: u16,
+) -> (u16, u64) {
+    let (tid, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/soul_fire_0", TINT_NONE)
+    let mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_CUTOUT,
+        shape_kind: SHAPE_CROSS,
+        is_solid_collider: false,
+        is_opaque_occluder: false,
+        light_emission: 13u8,
+        light_opacity: 0u8,
+        tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE,
+        multipart_idx: 0u16,
+        base_state_id: 0u16,
+        tile_up: tid, tile_down: tid, tile_east: tid, tile_west: tid, tile_south: tid, tile_north: tid,
+        overlay_side_tile: 0u32,
+        elem_start: 0u32,
+        elem_count: 0u32,
+    })
+    let su = sid.to_u64()
+    if su < state_to_model.len() { state_to_model[su] = mid }
+    (mid, 1u64)
+}
+
+/// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`, `SignBlock`, `SkullBlock`, `VineBlock`, `ShulkerBoxBlock`, `SoulFireBlock`).
 /// Returns `.Some((default_model_id, baked_state_count))` if handled.
 /// @derived net/minecraft/world/level/block/HugeMushroomBlock & net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher
 pub fn try_bake_special_block_states(
@@ -423,6 +503,12 @@ pub fn try_bake_special_block_states(
     }
     if bname == "vine" && sid >= 31u16 {
         return .Some(bake_vine_block_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut elements, mut state_to_model, sid))
+    }
+    if bname == "shulker_box" || bname.ends_with("_shulker_box") {
+        return .Some(bake_shulker_box_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, bname, sid))
+    }
+    if bname == "soul_fire" {
+        return .Some(bake_soul_fire_state(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
     }
     if (bname == "chest" || bname == "trapped_chest") && packer.has_real_chest && sid >= 1u16 {
         return .Some(bake_chest_block_states(mut models, mut elements, mut state_to_model, sid))
