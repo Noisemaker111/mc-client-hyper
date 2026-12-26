@@ -1067,7 +1067,10 @@ pub fn apply_entity_eye_light_and_equipment(mut mesh: ChunkMesh, world: VoxelWor
     // 1. Upgrade any mob vertices whose feet-sampled sky_light was 0 while eye-level sky_light > 0
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        let (eye_sky, eye_blk) = sample_entity_eye_light(world, ent)
+        let is_glowing = (ent.villager_prof & 0x80u8) != 0u8
+        let (eye_sky0, eye_blk0) = sample_entity_eye_light(world, ent)
+        let eye_sky = if is_glowing { 255u8 } else { eye_sky0 }
+        let eye_blk = if is_glowing { 255u8 } else { eye_blk0 }
         if eye_sky == 0u8 && eye_blk == 0u8 { continue }
         let ex = ent.x.to_f32(); let ey = ent.y.to_f32(); let ez = ent.z.to_f32()
         for vi in 0u64..mesh.vertices.len() {
@@ -1075,10 +1078,11 @@ pub fn apply_entity_eye_light_and_equipment(mut mesh: ChunkMesh, world: VoxelWor
             if (v.x - ex).abs() < 1.2f32 && (v.z - ez).abs() < 1.2f32 && v.y >= ey - 0.5f32 && v.y <= ey + 2.6f32 {
                 let cur_sky = ((v.packed_meta >> 8u32) & 255u32).to_u8()
                 let cur_blk = ((v.packed_meta >> 16u32) & 255u32).to_u8()
-                if eye_sky > cur_sky || eye_blk > cur_blk {
+                if eye_sky > cur_sky || eye_blk > cur_blk || is_glowing {
                     let ns = if eye_sky > cur_sky { eye_sky } else { cur_sky }
                     let nb = if eye_blk > cur_blk { eye_blk } else { cur_blk }
-                    mesh.vertices[vi].packed_meta = (v.packed_meta & 0xff00_00ffu32) | (ns.to_u32() << 8u32) | (nb.to_u32() << 16u32)
+                    let base_flags = if is_glowing { (v.packed_meta & 0xff00_00ffu32) | 192u32 } else { v.packed_meta & 0xff00_00ffu32 }
+                    mesh.vertices[vi].packed_meta = base_flags | (ns.to_u32() << 8u32) | (nb.to_u32() << 16u32)
                 }
             }
         }
