@@ -32,6 +32,10 @@ pub const OVERLAY_VIGNETTE_Y: u32 = 1_736u32
 pub const OVERLAY_EFFECT_BG_X: u32 = 768u32
 pub const OVERLAY_EFFECT_BG_Y: u32 = 1_392u32
 pub const OVERLAY_EFFECT_BG_SIZE: u32 = 24u32
+// 35 Vanilla 1.21.1 `gui/sprites/mob_effect/<name>.png` 18x18 sprites packed in 14x3 grid at `(576..828, 1992..2046)` (100% free band).
+pub const OVERLAY_EFFECT_ICONS_X: u32 = 576u32
+pub const OVERLAY_EFFECT_ICONS_Y: u32 = 1_992u32
+pub const OVERLAY_EFFECT_ICON_SIZE: u32 = 18u32
 pub const OVERLAY_SPYGLASS_X: u32 = 0u32
 pub const OVERLAY_SPYGLASS_Y: u32 = 1_328u32
 pub const OVERLAY_SPYGLASS_SIZE: u32 = 128u32
@@ -78,6 +82,25 @@ pub fn blit_screen_overlay_textures(
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/effect_background.png") is .Some(efimg) {
         blit_sprite_exact(mut dst, OVERLAY_EFFECT_BG_X, OVERLAY_EFFECT_BG_Y, OVERLAY_EFFECT_BG_SIZE, OVERLAY_EFFECT_BG_SIZE, efimg)
         loaded += 1u64
+    }
+    // Blit all 35 Vanilla 1.21.1 `MobEffects` 18x18 icons (`net/minecraft/world/effect/MobEffects` IDs 0..34).
+    let eff_names: [str; 35] = [
+        "speed", "slowness", "haste", "mining_fatigue", "strength",
+        "instant_health", "instant_damage", "jump_boost", "nausea", "regeneration",
+        "resistance", "fire_resistance", "water_breathing", "invisibility", "blindness",
+        "night_vision", "hunger", "weakness", "poison", "wither",
+        "health_boost", "absorption", "saturation", "glowing", "levitation",
+        "luck", "unluck", "slow_falling", "conduit_power", "dolphins_grace",
+        "bad_omen", "hero_of_the_village", "darkness", "trial_omen", "raid_omen",
+    ]
+    for ei in 0u64..35u64 {
+        let ep = "assets/minecraft/textures/gui/sprites/mob_effect/${eff_names[ei]}.png"
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, ep) is .Some(eimg) {
+            let ex = OVERLAY_EFFECT_ICONS_X + (ei.to_u32() % 14u32) * OVERLAY_EFFECT_ICON_SIZE
+            let ey = OVERLAY_EFFECT_ICONS_Y + (ei.to_u32() / 14u32) * OVERLAY_EFFECT_ICON_SIZE
+            blit_sprite_exact(mut dst, ex, ey, OVERLAY_EFFECT_ICON_SIZE, OVERLAY_EFFECT_ICON_SIZE, eimg)
+            loaded += 1u64
+        }
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/misc/spyglass_scope.png") is .Some(spimg) {
         for py in 0u32..OVERLAY_SPYGLASS_SIZE {
@@ -296,19 +319,23 @@ pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState) {
     hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
 }
 
-/// Appends Mojang's `230x219` `BeaconScreen` (`beacon.png`) background panel centered at
-/// `gui_scale` when `OpenScreen (0x33)` opened `minecraft:beacon` (`window_type == 9`).
-/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen.renderBg & assets/minecraft/textures/gui/container/beacon.png
-pub fn append_beacon_screen_panel(mut hud: HudMesh, st: HudState) {
+/// Appends Mojang's `230x219` `BeaconScreen` (`beacon.png`) background panel + `BeaconScreen.renderLabels`
+/// ("Primary Power" at `(62, 10)` and "Secondary Power" at `(169, 10)`, color `0xE0E0E0`) centered at `gui_scale`.
+/// @derived net/minecraft/client/gui/screens/inventory/BeaconScreen.renderBg & net/minecraft/client/gui/screens/inventory/BeaconScreen.renderLabels & assets/minecraft/textures/gui/container/beacon.png
+pub fn append_beacon_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRegistry) {
     if st.container.kind == CONTAINER_NONE || st.container.title != "__beacon__" { return }
     let w = st.width.to_f32()
     let h = st.height.to_f32()
     if w < 1.0f32 || h < 1.0f32 { return }
     let ui_scale: f32 = if st.height >= 960u32 { 3.0f32 } else { 2.0f32 }
+    let gui_w = (st.width / ui_scale.to_u32())
+    let gui_h = (st.height / ui_scale.to_u32())
+    let gx0 = ((gui_w - OVERLAY_BEACON_W) / 2u32).to_f32()
+    let gy0 = ((gui_h - OVERLAY_BEACON_H) / 2u32).to_f32()
     let pw = OVERLAY_BEACON_W.to_f32() * ui_scale
     let ph = OVERLAY_BEACON_H.to_f32() * ui_scale
-    let x0 = (w - pw) * 0.5f32
-    let y0 = (h - ph) * 0.5f32
+    let x0 = gx0 * ui_scale
+    let y0 = gy0 * ui_scale
     let nx0 = (x0 / w) * 2.0f32 - 1.0f32
     let nx1 = ((x0 + pw) / w) * 2.0f32 - 1.0f32
     let ny0 = 1.0f32 - (y0 / h) * 2.0f32
@@ -327,6 +354,11 @@ pub fn append_beacon_screen_panel(mut hud: HudMesh, st: HudState) {
     hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
     hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
     hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+    let c = 224.0f32 / 255.0f32
+    let pw1 = mc_text_width("Primary Power", ui_scale, reg)
+    let pw2 = mc_text_width("Secondary Power", ui_scale, reg)
+    push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + 62.0f32 * ui_scale - pw1 * 0.5f32, y0 + 10.0f32 * ui_scale, ui_scale, "Primary Power", c, c, c, 1.0f32, true, reg)
+    push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + 169.0f32 * ui_scale - pw2 * 0.5f32, y0 + 10.0f32 * ui_scale, ui_scale, "Secondary Power", c, c, c, 1.0f32, true, reg)
 }
 
 /// Appends Mojang's `Gui.renderPortalOverlay` fullscreen `nether_portal.png` tint when standing inside a Nether Portal.
@@ -351,10 +383,49 @@ pub fn append_nether_portal_overlay(mut hud: HudMesh, in_portal: bool) {
     hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
 }
 
-/// Appends Mojang's `146x180` `LecternScreen` / `BookViewScreen` (`gui/book.png`) centered at `ui_scale`
-/// when `OpenScreen (0x33)` opened `minecraft:lectern` (`window_type == 17`).
-/// @derived net/minecraft/client/gui/screens/inventory/BookViewScreen.renderBackground & assets/minecraft/textures/gui/book.png
-pub fn append_lectern_screen_panel(mut hud: HudMesh, st: HudState) {
+priv fn push_widget_btn_3slice(
+    mut hud: HudMesh,
+    sw: f32, sh: f32,
+    bx: f32, by: f32, bw: f32, bh: f32,
+    sc: f32,
+    label: str,
+    reg: BakedRegistry,
+) {
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let cap: f32 = 4.0f32 * sc
+    let sx = SPRITE_WIDGET_BTN_X.to_f32()
+    let sy = SPRITE_WIDGET_BTN_Y.to_f32()
+    let sv0 = sy / ah
+    let sv1 = (sy + 20.0f32) / ah
+    let segs: [(f32, f32, f32, f32); 3] = [
+        (bx, bx + cap, sx / aw, (sx + 4.0f32) / aw),
+        (bx + cap, bx + bw - cap, (sx + 4.0f32) / aw, (sx + 196.0f32) / aw),
+        (bx + bw - cap, bx + bw, (sx + 196.0f32) / aw, (sx + 200.0f32) / aw),
+    ]
+    let ny0 = 1.0f32 - (by / sh) * 2.0f32
+    let ny1 = 1.0f32 - ((by + bh) / sh) * 2.0f32
+    let one = 1.0f32
+    for si in 0u64..3u64 {
+        let (x0, x1, u0, u1) = segs[si]
+        let nx0 = (x0 / sw) * 2.0f32 - 1.0f32
+        let nx1 = (x1 / sw) * 2.0f32 - 1.0f32
+        let b = hud.vertices.len().to_u32()
+        hud.vertices.push(HudVertex { x: nx0, y: ny0, u: u0, v: sv0, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx1, y: ny0, u: u1, v: sv0, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx1, y: ny1, u: u1, v: sv1, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: sv1, r: one, g: one, b: one, a: one })
+        hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
+        hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+    }
+    let tw = mc_text_width(label.clone(), sc, reg)
+    push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, bx + (bw - tw) * 0.5f32, by + 6.0f32 * sc, sc, label, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+}
+
+/// Appends Mojang's `192x192` `LecternScreen` / `BookViewScreen` (`gui/book.png`) + `"Done"` & `"Take Book"` buttons
+/// (`LecternScreen.createMenuControls` bc 13..91: `width/2 - 100, 196, 98, 20` and `width/2 + 2, 196, 98, 20`).
+/// @derived net/minecraft/client/gui/screens/inventory/BookViewScreen.renderBackground & net/minecraft/client/gui/screens/inventory/LecternScreen.createMenuControls & assets/minecraft/textures/gui/book.png
+pub fn append_lectern_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRegistry) {
     if st.container.kind == CONTAINER_NONE || st.container.title != "__lectern__" { return }
     let w = st.width.to_f32()
     let h = st.height.to_f32()
@@ -372,20 +443,23 @@ pub fn append_lectern_screen_panel(mut hud: HudMesh, st: HudState) {
     hud.indices.push(sb); hud.indices.push(sb + 1u32); hud.indices.push(sb + 2u32)
     hud.indices.push(sb); hud.indices.push(sb + 2u32); hud.indices.push(sb + 3u32)
     let ui_scale: f32 = if st.height >= 960u32 { 3.0f32 } else { 2.0f32 }
-    let pw = 146.0f32 * ui_scale
-    let ph = 180.0f32 * ui_scale
-    let x0 = (w - pw) * 0.5f32
+    // Exact Vanilla 1.21.1 `BookViewScreen.renderBackground` (bc 5..28):
+    // `blit(BOOK_LOCATION, (width - 192) / 2, 2, 0, 0, 192, 192)`
+    let gui_w = st.width / ui_scale.to_u32()
+    let x0 = ((gui_w - 192u32) / 2u32).to_f32() * ui_scale
     let y0 = 2.0f32 * ui_scale
+    let pw = 192.0f32 * ui_scale
+    let ph = 192.0f32 * ui_scale
     let nx0 = (x0 / w) * 2.0f32 - 1.0f32
     let nx1 = ((x0 + pw) / w) * 2.0f32 - 1.0f32
     let ny0 = 1.0f32 - (y0 / h) * 2.0f32
     let ny1 = 1.0f32 - ((y0 + ph) / h) * 2.0f32
     let aw = ATLAS_WIDTH.to_f32()
     let ah = ATLAS_HEIGHT.to_f32()
-    let u0 = (OVERLAY_BOOK_X + 20u32).to_f32() / aw
-    let v0 = (OVERLAY_BOOK_Y + 1u32).to_f32() / ah
-    let u1 = (OVERLAY_BOOK_X + 166u32).to_f32() / aw
-    let v1 = (OVERLAY_BOOK_Y + 181u32).to_f32() / ah
+    let u0 = OVERLAY_BOOK_X.to_f32() / aw
+    let v0 = OVERLAY_BOOK_Y.to_f32() / ah
+    let u1 = (OVERLAY_BOOK_X + 192u32).to_f32() / aw
+    let v1 = (OVERLAY_BOOK_Y + 192u32).to_f32() / ah
     let b = hud.vertices.len().to_u32()
     let one = 1.0f32
     hud.vertices.push(HudVertex { x: nx0, y: ny0, u: u0, v: v0, r: one, g: one, b: one, a: one })
@@ -394,6 +468,9 @@ pub fn append_lectern_screen_panel(mut hud: HudMesh, st: HudState) {
     hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
     hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
     hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+    let half_gui_w = (gui_w / 2u32).to_f32()
+    push_widget_btn_3slice(mut hud, w, h, (half_gui_w - 100.0f32) * ui_scale, 196.0f32 * ui_scale, 98.0f32 * ui_scale, 20.0f32 * ui_scale, ui_scale, "Done", reg)
+    push_widget_btn_3slice(mut hud, w, h, (half_gui_w + 2.0f32) * ui_scale, 196.0f32 * ui_scale, 98.0f32 * ui_scale, 20.0f32 * ui_scale, ui_scale, "Take Book", reg)
 }
 
 /// Appends Mojang's `Gui.renderEffects` top-right `24x24` status-effect icon boxes (`hud/effect_background.png`)
@@ -434,33 +511,27 @@ pub fn append_status_effect_icons(mut hud: HudMesh, st: HudState, mob_effects_ma
         hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
         hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
         hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
-    }
-    // Mojang LivingEntity.tickEffects: ambient status-effect swirl particles (`particle/effect_4.png`)
-    // drifting across the player's field of view when multiple potion effects are active.
-    let total_eff = ben_col + harm_col
-    if total_eff >= 2 && (mob_effects_mask & (1u64 << 14u64)) == 0u64 && (mob_effects_mask & (1u64 << 32u64)) == 0u64 {
-        let pu0 = SPRITE_EFFECT_PARTICLE_X.to_f32() / aw
-        let pv0 = SPRITE_EFFECT_PARTICLE_Y.to_f32() / ah
-        let pu1 = (SPRITE_EFFECT_PARTICLE_X + 16u32).to_f32() / aw
-        let pv1 = (SPRITE_EFFECT_PARTICLE_Y + 16u32).to_f32() / ah
-        let psz = 24.0f32 * sc
-        for pi in 0i32..24i32 {
-            let fx = 0.04f32 + (pi.to_f32() * 0.039f32)
-            let fy = 0.36f32 + ((pi * 3) % 5).to_f32() * 0.060f32
-            let px0 = fx * w
-            let py0 = fy * h
-            let pnx0 = (px0 / w) * 2.0f32 - 1.0f32
-            let pnx1 = ((px0 + psz) / w) * 2.0f32 - 1.0f32
-            let pny0 = 1.0f32 - (py0 / h) * 2.0f32
-            let pny1 = 1.0f32 - ((py0 + psz) / h) * 2.0f32
-            let pb = hud.vertices.len().to_u32()
-            hud.vertices.push(HudVertex { x: pnx0, y: pny0, u: pu0, v: pv0, r: 0.55f32, g: 0.72f32, b: 0.45f32, a: 0.78f32 })
-            hud.vertices.push(HudVertex { x: pnx1, y: pny0, u: pu1, v: pv0, r: 0.55f32, g: 0.72f32, b: 0.45f32, a: 0.78f32 })
-            hud.vertices.push(HudVertex { x: pnx1, y: pny1, u: pu1, v: pv1, r: 0.55f32, g: 0.72f32, b: 0.45f32, a: 0.78f32 })
-            hud.vertices.push(HudVertex { x: pnx0, y: pny1, u: pu0, v: pv1, r: 0.55f32, g: 0.72f32, b: 0.45f32, a: 0.78f32 })
-            hud.indices.push(pb); hud.indices.push(pb + 1u32); hud.indices.push(pb + 2u32)
-            hud.indices.push(pb); hud.indices.push(pb + 2u32); hud.indices.push(pb + 3u32)
-        }
+        // Draw exact Vanilla 1.21.1 `Gui.renderEffects` 18x18 `mob_effect/<name>.png` icon at `(x0 + 3, y0 + 3)`.
+        let ex = OVERLAY_EFFECT_ICONS_X + (bit.to_u32() % 14u32) * OVERLAY_EFFECT_ICON_SIZE
+        let ey = OVERLAY_EFFECT_ICONS_Y + (bit.to_u32() / 14u32) * OVERLAY_EFFECT_ICON_SIZE
+        let iu0 = ex.to_f32() / aw
+        let iv0 = ey.to_f32() / ah
+        let iu1 = (ex + OVERLAY_EFFECT_ICON_SIZE).to_f32() / aw
+        let iv1 = (ey + OVERLAY_EFFECT_ICON_SIZE).to_f32() / ah
+        let ix0 = x0 + 3.0f32 * sc
+        let iy0 = y0 + 3.0f32 * sc
+        let isz = 18.0f32 * sc
+        let inx0 = (ix0 / w) * 2.0f32 - 1.0f32
+        let inx1 = ((ix0 + isz) / w) * 2.0f32 - 1.0f32
+        let iny0 = 1.0f32 - (iy0 / h) * 2.0f32
+        let iny1 = 1.0f32 - ((iy0 + isz) / h) * 2.0f32
+        let ib = hud.vertices.len().to_u32()
+        hud.vertices.push(HudVertex { x: inx0, y: iny0, u: iu0, v: iv0, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: inx1, y: iny0, u: iu1, v: iv0, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: inx1, y: iny1, u: iu1, v: iv1, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: inx0, y: iny1, u: iu0, v: iv1, r: one, g: one, b: one, a: one })
+        hud.indices.push(ib); hud.indices.push(ib + 1u32); hud.indices.push(ib + 2u32)
+        hud.indices.push(ib); hud.indices.push(ib + 2u32); hud.indices.push(ib + 3u32)
     }
 }
 
@@ -535,8 +606,8 @@ pub fn upload_hud_with_world_overlays(
     for vi in 0u64..main_hud.vertices.len() { hud.vertices.push(main_hud.vertices[vi]) }
     for ii in 0u64..main_hud.indices.len() { hud.indices.push(main_hud.indices[ii] + voff) }
     append_merchant_screen_panel(mut hud, st)
-    append_beacon_screen_panel(mut hud, st)
-    append_lectern_screen_panel(mut hud, st)
+    append_beacon_screen_panel(mut hud, st, reg)
+    append_lectern_screen_panel(mut hud, st, reg)
     append_status_effect_icons(mut hud, st, mob_effects_mask)
     if st.container.player_slots.len() > 5u64 && (st.container.player_slots[5u64].item_id == 323 || st.container.player_slots[5u64].item_id == 282) {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
