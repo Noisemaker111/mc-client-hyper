@@ -14,9 +14,9 @@ And for it, as for all of MC Hyper:
 
 ## Score
 
-- **Hyper MC client:** 620 of 695 recorded features match (scored; `bun truth-pack/score.ts`, locked; held-out: 593 of 695; fast builder checks: `bun truth-pack/score.ts --scene <name>` or `--family <name>`)
+- **Hyper MC client:** [![recorded features matched](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Noisemaker111/mc-client-hyper/score/badge.json)](https://github.com/Noisemaker111/mc-client-hyper/blob/score/README.md) (`bun truth-pack/score.ts`, locked; fast builder checks: `bun truth-pack/score.ts --scene <name>` or `--family <name>`)
 
-A score is what a locked scorer prints after replaying recordings of the real game. Builders' notes on measurements and gaps (not checked) are in [blood-client/README.md](blood-client/README.md). A thin `wgpu-native` + Win32 C layer (`blood-client/client/c/`) is still there, and so are the old Rust `crates/` (inactive), so "all Blood" is not met.
+A score is what a locked scorer prints after replaying recordings of the real game. The queue that merges a change writes the number above from its own run; nobody types it. It runs on builder machines and is not independently audited. Builders' notes on measurements and gaps (not checked) are in [blood-client/README.md](blood-client/README.md). A thin `wgpu-native` + Win32 C layer (`blood-client/client/c/`) is still there, and so are the old Rust `crates/` (inactive), so "all Blood" is not met.
 
 ## The repositories
 
