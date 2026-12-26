@@ -1116,6 +1116,7 @@ priv fn vanilla_block_render_pass(block_name: str, shape_kind: u8, has_cutout_al
         return PASS_AIR
     }
     if block_name == "water"
+        || block_name == "bubble_column"
         || block_name == "ice"
         || block_name == "frosted_ice"
         || block_name == "slime_block"
@@ -3467,6 +3468,143 @@ pub fn build_vanilla_registry_with_packer(
                                 variant_states_baked += 1u64
                             }
                         }
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+        // `CandleCakeBlock` (`candle_cake` + 16 dyed `*_candle_cake`, 2 states: `lit=true/false`, default `false`=`base+1`, light=3 when lit).
+        // @derived net/minecraft/world/level/block/CandleCakeBlock & Blocks.<clinit> litBlockEmission(3)
+        if (bname == "candle_cake" || bname.ends_with("_candle_cake")) && sid >= 1u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 1u16
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for li in 0u64..2u64 {
+                    let is_lit = li == 0u64
+                    let vkey = if is_lit { "lit=true" } else { "lit=false" }
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        bm.light_emission = if is_lit { 3u8 } else { 0u8 }
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        let s = (base + li.to_u16()).to_u64()
+                        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                        if !is_lit { def_mid = mid }
+                        variant_states_baked += 1u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+        // `TripWireHookBlock` (16 states: `attached[2] x facing[4] x powered[2]`, default `false,north,false` = `base+9`),
+        // `StructureBlock` (4 states: `mode=save,load,corner,data`, default `load` = `base+1`),
+        // `JigsawBlock` (12 states: `orientation=FrontAndTop[12]`, default `north_up(10)` = `base+10`).
+        // @derived net/minecraft/world/level/block/TripWireHookBlock & StructureBlock & JigsawBlock
+        if bname == "tripwire_hook" && sid >= 9u16 {
+            let bs_path = "assets/minecraft/blockstates/tripwire_hook.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 9u16
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for ai in 0u64..2u64 {
+                    let as_s = if ai == 0u64 { "true" } else { "false" }
+                    for fi in 0u64..4u64 {
+                        for pi in 0u64..2u64 {
+                            let ps = if pi == 0u64 { "true" } else { "false" }
+                            let vkey = "attached=${as_s},facing=${stair_facings[fi]},powered=${ps}"
+                            let .Some(pk) = vmap.lookup(vkey) else { continue }
+                            let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                            if ok {
+                                bm.render_pass = PASS_CUTOUT
+                                any_ok = true
+                                let mid = models.len().to_u16()
+                                models.push(bm)
+                                let s = (base + (ai * 8u64 + fi * 2u64 + pi).to_u16()).to_u64()
+                                if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                                if s == sid.to_u64() { def_mid = mid }
+                                variant_states_baked += 1u64
+                            }
+                        }
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+        if bname == "structure_block" && sid >= 1u16 {
+            let bs_path = "assets/minecraft/blockstates/structure_block.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 1u16
+                let modes: [str; 4] = ["save", "load", "corner", "data"]
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for mi in 0u64..4u64 {
+                    let vkey = "mode=${modes[mi]}"
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        let s = (base + mi.to_u16()).to_u64()
+                        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                        if s == sid.to_u64() { def_mid = mid }
+                        variant_states_baked += 1u64
+                    }
+                }
+                if any_ok {
+                    blockstates_parsed += 1u64
+                    if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                    continue
+                }
+            }
+        }
+        if bname == "jigsaw" && sid >= 10u16 {
+            let bs_path = "assets/minecraft/blockstates/jigsaw.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                let base = sid - 10u16
+                let orients: [str; 12] = [
+                    "down_east", "down_north", "down_south", "down_west",
+                    "up_east", "up_north", "up_south", "up_west",
+                    "west_up", "east_up", "north_up", "south_up",
+                ]
+                let any_ok = false
+                let def_mid: u16 = 0u16
+                for oi in 0u64..12u64 {
+                    let vkey = "orientation=${orients[oi]}"
+                    let .Some(pk) = vmap.lookup(vkey) else { continue }
+                    let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
+                    if ok {
+                        any_ok = true
+                        let mid = models.len().to_u16()
+                        models.push(bm)
+                        let s = (base + oi.to_u16()).to_u64()
+                        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                        if s == sid.to_u64() { def_mid = mid }
+                        variant_states_baked += 1u64
                     }
                 }
                 if any_ok {
