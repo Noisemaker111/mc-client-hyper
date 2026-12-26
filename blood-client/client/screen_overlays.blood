@@ -509,8 +509,32 @@ pub fn append_status_effect_icons(mut hud: HudMesh, st: HudState, mob_effects_ma
     let v1 = (OVERLAY_EFFECT_BG_Y + OVERLAY_EFFECT_BG_SIZE).to_f32() / ah
     let ben_col: i32 = 0
     let harm_col: i32 = 0
+    // Exact Vanilla `Gui.renderEffects` (bc 82..89) `Ordering.natural().reverse()` using `MobEffect.getColor()`
+    // descending tie-breaker (`MobEffectInstance.compareTo` bc 131..164) for all 35 Vanilla 1.21.1 `MobEffects`.
+    let eff_colors: [u32; 35] = [
+        0x33EBFFu32, 0x8BAFE0u32, 0xD9C043u32, 0x4A4217u32, 0xFFC700u32,
+        0xF82423u32, 0xA9656Au32, 0xFDFF84u32, 0x551D4Au32, 0xCD5CABu32,
+        0x9146F0u32, 0xFF9900u32, 0x98DAC0u32, 0xF6F6F6u32, 0x1F1F23u32,
+        0xC2FF66u32, 0x587653u32, 0x484D48u32, 0x87A363u32, 0x736156u32,
+        0xF87D23u32, 0x2552A5u32, 0xF82423u32, 0x94A061u32, 0xCEFFFFu32,
+        0x59C106u32, 0xC0A44Du32, 0xF3CFB9u32, 0x1DC2D1u32, 0x88A3BEu32,
+        0x0B6138u32, 0x44FF44u32, 0x292721u32, 0x16A6A6u32, 0xDE4058u32,
+    ]
+    let order: Vec<u64> = []
     for bit in 0u64..35u64 {
-        if (mob_effects_mask & (1u64 << bit)) == 0u64 { continue }
+        if (mob_effects_mask & (1u64 << bit)) != 0u64 { order.push(bit) }
+    }
+    for oi in 0u64..order.len() {
+        for oj in (oi + 1u64)..order.len() {
+            if eff_colors[order[oj]] > eff_colors[order[oi]] {
+                let tmp = order[oi]
+                order[oi] = order[oj]
+                order[oj] = tmp
+            }
+        }
+    }
+    for oi in 0u64..order.len() {
+        let bit = order[oi]
         let is_harm = bit == 1u64 || bit == 3u64 || bit == 6u64 || bit == 8u64 || bit == 14u64 || bit == 16u64 || bit == 17u64 || bit == 18u64 || bit == 19u64 || bit == 24u64 || bit == 26u64 || bit == 30u64 || bit == 32u64
         let col = if is_harm { harm_col } else { ben_col }
         if is_harm { harm_col += 1 } else { ben_col += 1 }
@@ -614,7 +638,7 @@ pub fn upload_hud_with_world_overlays(
     let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
     apply_live_overlay_to_hud_state(mut st, ov)
     st.heart_style = if (mob_effects_mask & (1u64 << 19u64)) != 0u64 { 2u8 } else if (mob_effects_mask & (1u64 << 18u64)) != 0u64 { 1u8 } else { 0u8 }
-    st.absorption_hearts = if (mob_effects_mask & (1u64 << 21u64)) != 0u64 { 4 } else { 0 }
+    if st.absorption_hearts == 0 && (mob_effects_mask & (1u64 << 21u64)) != 0u64 { st.absorption_hearts = 4 }
     let main_hud = build_hud_mesh(st, reg)
     let hud = HudMesh { vertices: Vec.with_capacity(main_hud.vertices.len() + 16u64), indices: Vec.with_capacity(main_hud.indices.len() + 24u64) }
     let vig = if eye_blk >= 96u16 && eye_blk <= 111u16 { 0.55f32 } else { vignette_strength }
