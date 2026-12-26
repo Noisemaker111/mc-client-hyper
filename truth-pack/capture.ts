@@ -796,6 +796,17 @@ public class TruthAgent {
             }
         } catch (Throwable t) {
             System.out.println("[TruthAgent] control loop ended: " + t);
+        } finally {
+            // If control disconnects (normal STOP or harness crash), never leave an orphaned hidden client running.
+            frameTasks.add(() -> {
+                try { if (mcInstance != null) invokeMethod(mcInstance, "q", new Class<?>[0]); } catch (Throwable ignored) {}
+            });
+            Thread killer = new Thread(() -> {
+                try { Thread.sleep(4000L); } catch (InterruptedException ignored) {}
+                Runtime.getRuntime().halt(0);
+            }, "TruthAgent-ExitWatchdog");
+            killer.setDaemon(true);
+            killer.start();
         }
     }
 
@@ -2034,6 +2045,31 @@ function writeClientOptions(gameDir: string) {
   );
 }
 
+function killProcessTree(proc: ReturnType<typeof spawn> | null, ownedTag?: string) {
+  if (proc && proc.pid) {
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 5_000 });
+    } else {
+      try { proc.kill("SIGKILL"); } catch {}
+    }
+  }
+  if (ownedTag && process.platform === "win32") {
+    // RenderDoc's renderdoccmd.exe can detach from its child java.exe; sweep any java.exe owned by this run's unique temp dir.
+    const safeTag = ownedTag.replace(/[^a-zA-Z0-9_-]/g, "");
+    if (safeTag.length >= 8) {
+      spawnSync(
+        "pwsh",
+        [
+          "-NoProfile",
+          "-Command",
+          `Get-CimInstance Win32_Process -Filter "Name='java.exe'" | Where-Object { $_.CommandLine -like '*${safeTag}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        ],
+        { windowsHide: true, stdio: "ignore", timeout: 10_000 },
+      );
+    }
+  }
+}
+
 function launchHiddenStockClient(
   javaExe: string,
   agentJar: string,
@@ -2183,8 +2219,10 @@ async function main() {
     } finally {
       ctrlA.close();
       if (procA.exitCode === null) {
-        try { procA.kill(); } catch {}
+        killProcessTree(procA, path.basename(tmpDir));
         await Promise.race([new Promise<void>((res) => procA.once("exit", () => res())), sleep(5000)]);
+      } else {
+        killProcessTree(null, path.basename(tmpDir));
       }
     }
 
@@ -3739,13 +3777,15 @@ async function main() {
     } finally {
       ctrlB.close();
       if (procB.exitCode === null) {
-        try { procB.kill(); } catch {}
+        killProcessTree(procB, path.basename(tmpDir));
         await Promise.race([new Promise<void>((res) => procB.once("exit", () => res())), sleep(5000)]);
+      } else {
+        killProcessTree(null, path.basename(tmpDir));
       }
       proxy.close();
       srvCmd("stop");
       await new Promise<void>((res) => {
-        const t = setTimeout(() => { try { srv.kill(); } catch {} res(); }, 15_000);
+        const t = setTimeout(() => { killProcessTree(srv, path.basename(tmpDir)); res(); }, 15_000);
         srv.once("exit", () => { clearTimeout(t); res(); });
       });
     }
@@ -3807,6 +3847,7 @@ async function main() {
     fs.writeFileSync(path.join(rawDir, "raw_manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
     console.log(`[capture] DONE: ${capturedScenes.length} real stock scenes, ${files.length} raw capture files written to ${rawDir}`);
   } finally {
+    killProcessTree(null, path.basename(tmpDir));
     await sleep(500);
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
