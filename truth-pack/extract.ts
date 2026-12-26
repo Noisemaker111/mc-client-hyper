@@ -185,6 +185,27 @@ export const LIVE_3D_SCENES = [
   "ocean_conduit_and_guardians",
   "nether_blackstone_forge",
   "end_chorus_forest_island",
+  // Wave 5 Interactive Live Gameplay & Active HUD Expansion (150 -> 170 scenes)
+  "action_block_break_stage7",
+  "action_melee_hurt_mob",
+  "action_shield_blocking",
+  "action_eating_golden_apple",
+  "action_drinking_potion",
+  "action_trident_riptide_charge",
+  "action_fishing_bobber_water",
+  "action_sneaking_crouch_view",
+  "action_riding_oak_boat",
+  "action_riding_minecart_rail",
+  "action_riding_saddled_horse",
+  "action_primed_tnt_fuse",
+  "action_burning_mob_fire",
+  "action_firework_rocket_burst",
+  "hud_scoreboard_sidebar",
+  "hud_title_subtitle_actionbar",
+  "hud_chat_messages_visible",
+  "hud_raid_bossbar_omen",
+  "active_furnace_smelting_ui",
+  "active_brewing_stand_ui",
 ] as const;
 
 export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
@@ -213,6 +234,8 @@ export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
   "trapped_chest_screen",
   "lectern_book_screen",
   "villager_trading",
+  "active_furnace_smelting_ui",
+  "active_brewing_stand_ui",
 ]);
 
 export const MENU_SCENES = ["title_menu", "options_menu"] as const;
@@ -754,6 +777,7 @@ function buildSceneWireSlice(
   const sceneParticles: RawWireFrame[] = [];
   const mobEffects: RawWireFrame[] = [];
   const combatKills: RawWireFrame[] = [];
+  const sceneHudAndActionPkts: RawWireFrame[] = [];
 
   for (let i = dimStart; i < slice.length; i++) {
     const f = slice[i];
@@ -766,6 +790,23 @@ function buildSceneWireSlice(
     else if (f.packetId >= 0x4d && f.packetId <= 0x51) { borderEvents.push(f); }
     else if (f.packetId === 0x76 || f.packetId === 0x43) mobEffects.push(f);
     else if (f.packetId === 0x3c && i >= effSceneStart) combatKills.push(f);
+    else if (
+      i >= effSceneStart &&
+      (f.packetId === 0x5f || // SetPassengers
+        f.packetId === 0x57 || // SetDisplayObjective
+        f.packetId === 0x5e || // SetObjective
+        f.packetId === 0x61 || // SetScore
+        f.packetId === 0x4c || // SetActionBarText
+        f.packetId === 0x63 || // SetSubtitleText
+        f.packetId === 0x65 || // SetTitleText
+        f.packetId === 0x66 || // SetTitlesAnimation
+        f.packetId === 0x6c || // SystemChat
+        f.packetId === 0x24 || // HurtAnimation
+        f.packetId === 0x1a || // DamageEvent
+        f.packetId === 0x1f)   // EntityEvent
+    ) {
+      sceneHudAndActionPkts.push(f);
+    }
     else if (f.packetId === 0x22 && f.payload.length >= 1) gameEventsByKind.set(f.payload[0], f);
     else if (f.packetId === 0x01) {
       const eid = readVarInt(f.payload, 0)?.val;
@@ -855,6 +896,7 @@ function buildSceneWireSlice(
   for (const me of mobEffects.slice(-32)) tail.push(me);
   for (const ck of combatKills.slice(-4)) tail.push(ck);
   for (const b of bossEvents.slice(-8)) tail.push(b);
+  for (const sp of sceneHudAndActionPkts.slice(-32)) tail.push(sp);
   if (lastPos) tail.push(lastPos);
 
   const nonChunkBufs: Buffer[] = [];
