@@ -454,13 +454,21 @@ priv fn chat_formatting_rgb(code: u8) -> Option<(f32, f32, f32)> {
 pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
     let raw: [u8] = text
     let total_px: u32 = 0u32
+    let bold = false
     let i: u64 = 0u64
     while i < raw.len() {
         if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
+            let code = raw[i + 2u64]
+            if code == 108u8 {
+                bold = true
+            } else if code == 114u8 || chat_formatting_rgb(code) is .Some(_) {
+                bold = false
+            }
             i += 3u64
             continue
         }
-        total_px += reg.char_advance(raw[i])
+        let adv = reg.char_advance(raw[i])
+        total_px += if bold { adv + 1u32 } else { adv }
         i += 1u64
     }
     total_px.to_f32() * scale
@@ -490,14 +498,17 @@ pub fn push_mc_text(
     let raw: [u8] = text
     let cx = x
     let cr = r; let cg = g; let cb = b
+    let bold = false
     let i: u64 = 0u64
     while i < raw.len() {
         if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
             let code = raw[i + 2u64]
             if code == 114u8 { // 'r' reset
-                cr = r; cg = g; cb = b
+                cr = r; cg = g; cb = b; bold = false
+            } else if code == 108u8 { // 'l' bold
+                bold = true
             } else if chat_formatting_rgb(code) is .Some((nr, ng, nb)) {
-                cr = nr; cg = ng; cb = nb
+                cr = nr; cg = ng; cb = nb; bold = false
             }
             i += 3u64
             continue
@@ -518,6 +529,14 @@ pub fn push_mc_text(
                     cell_x, cell_y, draw_w, 8u32,
                     cr * 0.25f32, cg * 0.25f32, cb * 0.25f32, a,
                 )
+                if bold {
+                    push_sprite_rect_tinted(
+                        mut verts, mut inds, sw, sh,
+                        cx + scale * 2.0f32, y + scale, dw, dh,
+                        cell_x, cell_y, draw_w, 8u32,
+                        cr * 0.25f32, cg * 0.25f32, cb * 0.25f32, a,
+                    )
+                }
             }
             push_sprite_rect_tinted(
                 mut verts, mut inds, sw, sh,
@@ -525,8 +544,16 @@ pub fn push_mc_text(
                 cell_x, cell_y, draw_w, 8u32,
                 cr, cg, cb, a,
             )
+            if bold {
+                push_sprite_rect_tinted(
+                    mut verts, mut inds, sw, sh,
+                    cx + scale, y, dw, dh,
+                    cell_x, cell_y, draw_w, 8u32,
+                    cr, cg, cb, a,
+                )
+            }
         }
-        cx += adv.to_f32() * scale
+        cx += (if bold { adv + 1u32 } else { adv }).to_f32() * scale
         i += 1u64
     }
 }
