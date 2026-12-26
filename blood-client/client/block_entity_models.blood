@@ -629,6 +629,51 @@ priv fn bake_farmland_states(
     (dry_mid, 8u64)
 }
 
+/// Bakes `respawn_anchor` (`19450..19454`, `charges=0..4`) with Mojang `RespawnAnchorBlock.getScaledChargeLevel`
+/// light emission (`0, 3, 7, 11, 15`) and `respawn_anchor_top.png` / `respawn_anchor_side*.png` textures.
+/// @derived net/minecraft/world/level/block/RespawnAnchorBlock.getScaledChargeLevel
+priv fn bake_respawn_anchor_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut state_to_model: Vec<u16>,
+    sid: u16,
+) -> (u16, u64) {
+    let (bot_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/respawn_anchor_bottom", TINT_NONE)
+    let (top_off, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/respawn_anchor_top_off", TINT_NONE)
+    let (top_on, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/respawn_anchor_top", TINT_NONE)
+    let side_names: [str; 5] = [
+        "block/respawn_anchor_side0",
+        "block/respawn_anchor_side1",
+        "block/respawn_anchor_side2",
+        "block/respawn_anchor_side3",
+        "block/respawn_anchor_side4",
+    ]
+    let emit_levels: [u8; 5] = [0u8, 3u8, 7u8, 11u8, 15u8]
+    let def_mid: u16 = 0u16
+    let base = sid.to_u64()
+    for ci in 0u64..5u64 {
+        let (st_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, side_names[ci], TINT_NONE)
+        let top_t = if ci == 0u64 { top_off } else { top_on }
+        let mid = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: PASS_OPAQUE, shape_kind: SHAPE_FULL_CUBE,
+            is_solid_collider: true, is_opaque_occluder: true,
+            light_emission: emit_levels[ci], light_opacity: 15u8, tint_mode: TINT_NONE,
+            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            tile_up: top_t, tile_down: bot_t,
+            tile_east: st_tile, tile_west: st_tile, tile_south: st_tile, tile_north: st_tile,
+            overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+        })
+        if ci == 0u64 { def_mid = mid }
+        if base + ci < state_to_model.len() { state_to_model[base + ci] = mid }
+    }
+    (def_mid, 5u64)
+}
+
 /// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`, `SignBlock`, `SkullBlock`, `VineBlock`, `ShulkerBoxBlock`, `SoulFireBlock`).
 /// Returns `.Some((default_model_id, baked_state_count))` if handled.
 /// @derived net/minecraft/world/level/block/HugeMushroomBlock & net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher
@@ -658,6 +703,9 @@ pub fn try_bake_special_block_states(
     }
     if bname == "farmland" {
         return .Some(bake_farmland_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
+    }
+    if bname == "respawn_anchor" {
+        return .Some(bake_respawn_anchor_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
     }
     if (bname == "chest" || bname == "trapped_chest") && packer.has_real_chest && sid >= 1u16 {
         return .Some(bake_chest_block_states(mut models, mut elements, mut state_to_model, sid))
