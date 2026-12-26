@@ -29,6 +29,9 @@ pub const OVERLAY_BOOK_W: u32 = 192u32
 pub const OVERLAY_BOOK_H: u32 = 192u32
 pub const OVERLAY_VIGNETTE_X: u32 = 576u32
 pub const OVERLAY_VIGNETTE_Y: u32 = 1_736u32
+pub const OVERLAY_EFFECT_BG_X: u32 = 768u32
+pub const OVERLAY_EFFECT_BG_Y: u32 = 1_392u32
+pub const OVERLAY_EFFECT_BG_SIZE: u32 = 24u32
 
 /// Blits `assets/minecraft/textures/misc/pumpkinblur.png` and `powder_snow_outline.png` (`256x256`)
 /// straight from `1.21.1/client.jar` into the GPU atlas.
@@ -67,6 +70,10 @@ pub fn blit_screen_overlay_textures(
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/book.png") is .Some(bkimg) {
         blit_sprite_exact(mut dst, OVERLAY_BOOK_X, OVERLAY_BOOK_Y, OVERLAY_BOOK_W, OVERLAY_BOOK_H, bkimg)
+        loaded += 1u64
+    }
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/effect_background.png") is .Some(efimg) {
+        blit_sprite_exact(mut dst, OVERLAY_EFFECT_BG_X, OVERLAY_EFFECT_BG_Y, OVERLAY_EFFECT_BG_SIZE, OVERLAY_EFFECT_BG_SIZE, efimg)
         loaded += 1u64
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/particle/heart.png") is .Some(himg) {
@@ -346,6 +353,47 @@ pub fn append_lectern_screen_panel(mut hud: HudMesh, st: HudState) {
     hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
 }
 
+/// Appends Mojang's `Gui.renderEffects` top-right `24x24` status-effect icon boxes (`hud/effect_background.png`)
+/// for each active mob effect bit in `mob_effects_mask`.
+/// @derived net/minecraft/client/gui/Gui.renderEffects & assets/minecraft/textures/gui/sprites/hud/effect_background.png
+pub fn append_status_effect_icons(mut hud: HudMesh, st: HudState, mob_effects_mask: u64) {
+    if mob_effects_mask == 0u64 || st.container.kind != CONTAINER_NONE { return }
+    let w = st.width.to_f32()
+    let h = st.height.to_f32()
+    if w < 1.0f32 || h < 1.0f32 { return }
+    let sc: f32 = if st.height >= 960u32 { 3.0f32 } else { 2.0f32 }
+    let box_sz = 24.0f32 * sc
+    let step = 25.0f32 * sc
+    let aw = ATLAS_WIDTH.to_f32()
+    let ah = ATLAS_HEIGHT.to_f32()
+    let u0 = OVERLAY_EFFECT_BG_X.to_f32() / aw
+    let v0 = OVERLAY_EFFECT_BG_Y.to_f32() / ah
+    let u1 = (OVERLAY_EFFECT_BG_X + OVERLAY_EFFECT_BG_SIZE).to_f32() / aw
+    let v1 = (OVERLAY_EFFECT_BG_Y + OVERLAY_EFFECT_BG_SIZE).to_f32() / ah
+    let ben_col: i32 = 0
+    let harm_col: i32 = 0
+    for bit in 0u64..35u64 {
+        if (mob_effects_mask & (1u64 << bit)) == 0u64 { continue }
+        let is_harm = bit == 1u64 || bit == 3u64 || bit == 6u64 || bit == 8u64 || bit == 14u64 || bit == 16u64 || bit == 17u64 || bit == 18u64 || bit == 19u64 || bit == 24u64 || bit == 26u64 || bit == 30u64 || bit == 32u64
+        let col = if is_harm { harm_col } else { ben_col }
+        if is_harm { harm_col += 1 } else { ben_col += 1 }
+        let x0 = w - step * (col + 1).to_f32()
+        let y0 = if is_harm { 27.0f32 * sc } else { 1.0f32 * sc }
+        let nx0 = (x0 / w) * 2.0f32 - 1.0f32
+        let nx1 = ((x0 + box_sz) / w) * 2.0f32 - 1.0f32
+        let ny0 = 1.0f32 - (y0 / h) * 2.0f32
+        let ny1 = 1.0f32 - ((y0 + box_sz) / h) * 2.0f32
+        let b = hud.vertices.len().to_u32()
+        let one = 1.0f32
+        hud.vertices.push(HudVertex { x: nx0, y: ny0, u: u0, v: v0, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx1, y: ny0, u: u1, v: v0, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx1, y: ny1, u: u1, v: v1, r: one, g: one, b: one, a: one })
+        hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
+        hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
+        hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+    }
+}
+
 /// Builds and uploads the HUD mesh including live world-eye overlays (`powder_snow`, `carved_pumpkin`,
 /// `lava`/on-fire, `nether_portal`, `vignette.png`, `DeathScreen` red gradient) without modifying `hud.blood`.
 /// @derived net/minecraft/client/gui/Gui.render & net/minecraft/client/gui/Gui.renderVignette & assets/minecraft/textures/misc/vignette.png
@@ -354,6 +402,7 @@ pub fn upload_hud_with_world_overlays(
     player_dead: bool,
     eye_blk: u16,
     on_fire: bool,
+    mob_effects_mask: u64,
     paused: bool,
     tab_held: bool,
     attack_strength: f32,
@@ -374,6 +423,7 @@ pub fn upload_hud_with_world_overlays(
     append_merchant_screen_panel(mut hud, st)
     append_beacon_screen_panel(mut hud, st)
     append_lectern_screen_panel(mut hud, st)
+    append_status_effect_icons(mut hud, st, mob_effects_mask)
     if st.container.player_slots.len() > 5u64 && (st.container.player_slots[5u64].item_id == 323 || st.container.player_slots[5u64].item_id == 282) {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
     }
