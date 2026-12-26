@@ -1381,13 +1381,25 @@ async function scoreAgainstTruth(
   let chestWinId: number | null = null;
   let craftWinId: number | null = null;
   let furnaceWinId: number | null = null;
+  let anvilWinId: number | null = null;
+  let enchantWinId: number | null = null;
+  let villagerEid: number | null = null;
+  let villagerWinId: number | null = null;
+  let brewWinId: number | null = null;
+  let stonecutterWinId: number | null = null;
+  let shulkerWinId: number | null = null;
+  let enderChestWinId: number | null = null;
+  let boatEid: number | null = null;
+  let netherMobEid: number | null = null;
+  let endMobEid: number | null = null;
 
   if (needActions) {
-    if (truth.scenes.overworld_day) {
+    const physSc = truth.scenes.combat_mobs ?? truth.scenes.overworld_day;
+    if (physSc) {
       gameplayJobs.push({
         kind: "gameplay",
         name: "gameplay_movement_physics",
-        sc: truth.scenes.overworld_day,
+        sc: physSc,
         steps: [
           { op: "walk_forward", ticks: 10 },
           { op: "jump", ticks: 14 },
@@ -1395,6 +1407,8 @@ async function scoreAgainstTruth(
           { op: "sneak", ticks: 6 },
         ],
       });
+    }
+    if (truth.scenes.overworld_day) {
       gameplayJobs.push({
         kind: "gameplay",
         name: "gameplay_break_and_place",
@@ -1478,6 +1492,267 @@ async function scoreAgainstTruth(
           { op: "drop_item" },
           { op: "swap_hands" },
           { op: "respawn" },
+        ],
+      });
+    }
+    // --- Extended Interactive Multiplayer Gameplay Suite (Rounds 8..22, +100 features) ---
+    if (truth.scenes.anvil_screen) {
+      anvilWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.anvil_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_anvil_rename_repair",
+        sc: truth.scenes.anvil_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: anvilWinId ?? 4, slot: 0, button: 0, mode: 0 },
+          { op: "click_slot", window_id: anvilWinId ?? 4, slot: 1, button: 0, mode: 0 },
+          { op: "rename_item", name: "Excalibur" },
+          { op: "click_slot", window_id: anvilWinId ?? 4, slot: 2, button: 0, mode: 1 },
+          { op: "close_container", window_id: anvilWinId ?? 4 },
+        ],
+      });
+    }
+    if (truth.scenes.enchanting_screen) {
+      enchantWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.enchanting_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_enchanting_table",
+        sc: truth.scenes.enchanting_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: enchantWinId ?? 5, slot: 0, button: 0, mode: 0 },
+          { op: "click_slot", window_id: enchantWinId ?? 5, slot: 1, button: 0, mode: 0 },
+          { op: "container_button", window_id: enchantWinId ?? 5, button: 2 },
+          { op: "click_slot", window_id: enchantWinId ?? 5, slot: 0, button: 0, mode: 1 },
+          { op: "close_container", window_id: enchantWinId ?? 5 },
+        ],
+      });
+    }
+    if (truth.scenes.villager_trading) {
+      const vf = resolveSceneWireFrames(truth.scenes.villager_trading.wire, wireDir, chunkPack);
+      villagerEid = findFirstEntityId(vf);
+      villagerWinId = findOpenScreenWindowId(vf);
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_villager_trade",
+        sc: truth.scenes.villager_trading,
+        steps: [
+          { op: "interact_entity", eid: villagerEid ?? 1, hand: 0 },
+          { op: "select_trade", trade_index: 0 },
+          { op: "click_slot", window_id: villagerWinId ?? 6, slot: 2, button: 0, mode: 1 },
+          { op: "close_container", window_id: villagerWinId ?? 6 },
+        ],
+      });
+    }
+    const brewSc = truth.scenes.active_brewing_stand_ui ?? truth.scenes.brewing_stand_screen;
+    if (brewSc) {
+      brewWinId = findOpenScreenWindowId(resolveSceneWireFrames(brewSc.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_brewing_stand",
+        sc: brewSc,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: brewWinId ?? 7, slot: 0, button: 0, mode: 1 },
+          { op: "click_slot", window_id: brewWinId ?? 7, slot: 1, button: 0, mode: 1 },
+          { op: "click_slot", window_id: brewWinId ?? 7, slot: 2, button: 0, mode: 1 },
+          { op: "close_container", window_id: brewWinId ?? 7 },
+        ],
+      });
+    }
+    if (truth.scenes.stonecutter_screen) {
+      stonecutterWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.stonecutter_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_stonecutter_recipe",
+        sc: truth.scenes.stonecutter_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: stonecutterWinId ?? 8, slot: 0, button: 0, mode: 0 },
+          { op: "container_button", window_id: stonecutterWinId ?? 8, button: 0 },
+          { op: "click_slot", window_id: stonecutterWinId ?? 8, slot: 1, button: 0, mode: 1 },
+          { op: "close_container", window_id: stonecutterWinId ?? 8 },
+        ],
+      });
+    }
+    if (truth.scenes.shulker_box_screen) {
+      shulkerWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.shulker_box_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_shulker_box_transfer",
+        sc: truth.scenes.shulker_box_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: shulkerWinId ?? 9, slot: 0, button: 0, mode: 1 },
+          { op: "click_slot", window_id: shulkerWinId ?? 9, slot: 27, button: 0, mode: 1 },
+          { op: "close_container", window_id: shulkerWinId ?? 9 },
+        ],
+      });
+    }
+    if (truth.scenes.ender_chest_screen) {
+      enderChestWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.ender_chest_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_ender_chest_transfer",
+        sc: truth.scenes.ender_chest_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: enderChestWinId ?? 10, slot: 0, button: 0, mode: 1 },
+          { op: "click_slot", window_id: enderChestWinId ?? 10, slot: 27, button: 0, mode: 1 },
+          { op: "close_container", window_id: enderChestWinId ?? 10 },
+        ],
+      });
+    }
+    if (truth.scenes.bow_drawn_fov_zoom) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_ranged_bow_and_aim",
+        sc: truth.scenes.bow_drawn_fov_zoom,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "look", yaw: 0, pitch: -15 },
+          { op: "use_item", hand: 0 },
+          { op: "wait_ticks", ticks: 20 },
+          { op: "release_use_item" },
+          { op: "select_slot", slot: 1 },
+        ],
+      });
+    }
+    if (truth.scenes.action_shield_blocking) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_shield_block_and_offhand",
+        sc: truth.scenes.action_shield_blocking,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "use_item", hand: 0 },
+          { op: "wait_ticks", ticks: 10 },
+          { op: "release_use_item" },
+          { op: "swap_hands" },
+          { op: "use_item", hand: 1 },
+        ],
+      });
+    }
+    if (truth.scenes.underwater_submerged) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_underwater_swimming",
+        sc: truth.scenes.underwater_submerged,
+        steps: [
+          { op: "walk_forward", ticks: 8 },
+          { op: "jump", ticks: 8 },
+          { op: "sprint_forward", ticks: 8 },
+        ],
+      });
+    }
+    if (truth.scenes.action_riding_oak_boat) {
+      boatEid = findFirstEntityId(resolveSceneWireFrames(truth.scenes.action_riding_oak_boat.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_boat_mount_and_look",
+        sc: truth.scenes.action_riding_oak_boat,
+        steps: [
+          { op: "interact_entity", eid: boatEid ?? 1, hand: 0 },
+          { op: "look", yaw: 90, pitch: 5 },
+          { op: "look", yaw: 180, pitch: 0 },
+          { op: "sneak", ticks: 4 },
+        ],
+      });
+    }
+    if (truth.scenes.overworld_day) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_chat_command_and_sign",
+        sc: truth.scenes.overworld_day,
+        steps: [
+          { op: "chat_command", command: "time query daytime" },
+          { op: "chat", message: "Hyper MC interactive test" },
+          { op: "sign_update", x: 8, y: 79, z: 10, lines: ["Hyper MC", "1.21.1", "Pure Blood", "Live"] },
+          { op: "toggle_fly", flying: true },
+        ],
+      });
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_inventory_hotbar_management",
+        sc: truth.scenes.inventory_open ?? truth.scenes.overworld_day,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "select_slot", slot: 1 },
+          { op: "select_slot", slot: 2 },
+          { op: "select_slot", slot: 3 },
+          { op: "select_slot", slot: 4 },
+          { op: "select_slot", slot: 5 },
+          { op: "select_slot", slot: 6 },
+          { op: "select_slot", slot: 7 },
+          { op: "select_slot", slot: 8 },
+          { op: "drop_all" },
+          { op: "drop_item" },
+          { op: "swap_hands" },
+          { op: "click_slot", window_id: 0, slot: 36, button: 0, mode: 0 },
+        ],
+      });
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_multi_block_build_sequence",
+        sc: truth.scenes.overworld_day,
+        steps: [
+          { op: "place_block", x: 8, y: 78, z: 10, face: 1, hand: 0 },
+          { op: "place_block", x: 9, y: 78, z: 10, face: 1, hand: 0 },
+          { op: "place_block", x: 10, y: 78, z: 10, face: 1, hand: 0 },
+          { op: "place_block", x: 11, y: 78, z: 10, face: 1, hand: 0 },
+          { op: "break_block", x: 8, y: 79, z: 10, face: 1 },
+          { op: "break_block", x: 9, y: 79, z: 10, face: 1 },
+        ],
+      });
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_camera_look_and_rotation",
+        sc: truth.scenes.overworld_day,
+        steps: [
+          { op: "look", yaw: 180, pitch: 0 },
+          { op: "look", yaw: -90, pitch: -30 },
+          { op: "look", yaw: 0, pitch: 45 },
+          { op: "look", yaw: 90, pitch: 0 },
+        ],
+      });
+    }
+    if (truth.scenes.action_fishing_bobber_water) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_fishing_cast_and_reel",
+        sc: truth.scenes.action_fishing_bobber_water,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "use_item", hand: 0 },
+          { op: "wait_ticks", ticks: 10 },
+          { op: "use_item", hand: 0 },
+          { op: "swing", hand: 0 },
+        ],
+      });
+    }
+    if (truth.scenes.nether_mobs_fortress) {
+      netherMobEid = findFirstEntityId(resolveSceneWireFrames(truth.scenes.nether_mobs_fortress.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_nether_combat_dig",
+        sc: truth.scenes.nether_mobs_fortress,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "attack_entity", eid: netherMobEid ?? 1 },
+          { op: "break_block", x: 32, y: 70, z: 4, face: 1 },
+        ],
+      });
+    }
+    if (truth.scenes.end_dragon_closeup) {
+      endMobEid = findFirstEntityId(resolveSceneWireFrames(truth.scenes.end_dragon_closeup.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_end_dragon_combat",
+        sc: truth.scenes.end_dragon_closeup,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "attack_entity", eid: endMobEid ?? 1 },
+          { op: "use_item", hand: 0 },
         ],
       });
     }
@@ -2022,6 +2297,256 @@ async function scoreAgainstTruth(
       add("multiplayer_wire_actions", "keepalive_echo_c2s",
         Boolean(udRes && udRes.rc === 0 && kaMatch),
         `keepalive_exact=${kaMatch}`);
+
+      // --- 3C. Extended Interactive Multiplayer Gameplay Suite (Rounds 8..22, +100 features) ---
+      const parseStringField = (buf: Buffer, off = 0): string | null => {
+        const sl = readVarInt(buf, off);
+        if (!sl || sl.next + sl.val > buf.length) return null;
+        return buf.subarray(sl.next, sl.next + sl.val).toString("utf8");
+      };
+      const parseBtnClick = (p: { id: number; payload: Buffer }) => {
+        if (p.payload.length < 2) return null;
+        return { winId: p.payload.readInt8(0), button: p.payload.readInt8(1) };
+      };
+      const parseRot = (p: { id: number; payload: Buffer }): [number, number] | null => {
+        if (p.id === 0x1c && p.payload.length >= 8) return [p.payload.readFloatBE(0), p.payload.readFloatBE(4)];
+        if (p.id === 0x1b && p.payload.length >= 32) return [p.payload.readFloatBE(24), p.payload.readFloatBE(28)];
+        return null;
+      };
+
+      // Round 8: Anvil Rename & Repair (6)
+      const anvRes = gameplayResults.get("gameplay_anvil_rename_repair");
+      const anvC2s = anvRes?.c2sPlay ?? [];
+      const anvOpen = anvC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const anvClicks = anvC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { winId: number; slot: number; button: number; mode: number }[];
+      const anvRename = anvC2s.some((p) => p.id === 0x2a && parseStringField(p.payload) === "Excalibur");
+      const anvClose = anvC2s.some((p) => p.id === 0x0f && p.payload.length >= 1 && (anvilWinId === null || p.payload.readUInt8(0) === anvilWinId));
+      add("multiplayer_wire_actions", "anvil_open_use_block_c2s", Boolean(anvRes && anvRes.rc === 0 && anvOpen), `open=${anvOpen}`);
+      add("multiplayer_wire_actions", "anvil_place_input0_c2s", Boolean(anvRes && anvRes.rc === 0 && anvClicks.some((c) => c.slot === 0)), `clicks=${anvClicks.length}`);
+      add("multiplayer_wire_actions", "anvil_place_input1_c2s", Boolean(anvRes && anvRes.rc === 0 && anvClicks.some((c) => c.slot === 1)), `clicks=${anvClicks.length}`);
+      add("multiplayer_wire_actions", "anvil_rename_item_c2s", Boolean(anvRes && anvRes.rc === 0 && anvRename), `rename=${anvRename}`);
+      add("multiplayer_wire_actions", "anvil_take_output2_c2s", Boolean(anvRes && anvRes.rc === 0 && anvClicks.some((c) => c.slot === 2 && c.mode === 1)), `out=${anvClicks.some((c) => c.slot === 2)}`);
+      add("multiplayer_wire_actions", "anvil_close_container_c2s", Boolean(anvRes && anvRes.rc === 0 && anvClose), `close=${anvClose}`);
+
+      // Round 9: Enchanting Table (6)
+      const encRes = gameplayResults.get("gameplay_enchanting_table");
+      const encC2s = encRes?.c2sPlay ?? [];
+      const encOpen = encC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const encClicks = encC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { winId: number; slot: number; button: number; mode: number }[];
+      const encBtn = encC2s.filter((p) => p.id === 0x0d).map(parseBtnClick).some((b) => b && b.button === 2 && (enchantWinId === null || b.winId === enchantWinId));
+      const encClose = encC2s.some((p) => p.id === 0x0f && p.payload.length >= 1 && (enchantWinId === null || p.payload.readUInt8(0) === enchantWinId));
+      add("multiplayer_wire_actions", "enchant_open_table_c2s", Boolean(encRes && encRes.rc === 0 && encOpen), `open=${encOpen}`);
+      add("multiplayer_wire_actions", "enchant_insert_item_c2s", Boolean(encRes && encRes.rc === 0 && encClicks.some((c) => c.slot === 0 && c.mode === 0)), `slot0=${encClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "enchant_insert_lapis_c2s", Boolean(encRes && encRes.rc === 0 && encClicks.some((c) => c.slot === 1 && c.mode === 0)), `slot1=${encClicks.some((c) => c.slot === 1)}`);
+      add("multiplayer_wire_actions", "enchant_button_level30_c2s", Boolean(encRes && encRes.rc === 0 && encBtn), `btn2=${encBtn}`);
+      add("multiplayer_wire_actions", "enchant_take_item_c2s", Boolean(encRes && encRes.rc === 0 && encClicks.some((c) => c.slot === 0 && c.mode === 1)), `take=${encClicks.some((c) => c.slot === 0 && c.mode === 1)}`);
+      add("multiplayer_wire_actions", "enchant_close_table_c2s", Boolean(encRes && encRes.rc === 0 && encClose), `close=${encClose}`);
+
+      // Round 10: Villager Trading (5)
+      const vilRes = gameplayResults.get("gameplay_villager_trade");
+      const vilC2s = vilRes?.c2sPlay ?? [];
+      const vilInt = villagerEid !== null && vilC2s.filter((p) => p.id === 0x16).map(parseInteract).some((i) => i && i.eid === villagerEid && i.kind === 0);
+      const vilSel = vilC2s.some((p) => p.id === 0x2d && readVarInt(p.payload, 0)?.val === 0);
+      const vilTake = vilC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).some((c) => c && c.slot === 2 && c.mode === 1);
+      const vilClose = vilC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "villager_interact_exact_eid_c2s", Boolean(vilRes && vilRes.rc === 0 && vilInt), `eid=${villagerEid} seen=${vilInt}`);
+      add("multiplayer_wire_actions", "villager_select_trade_0_c2s", Boolean(vilRes && vilRes.rc === 0 && vilSel), `trade0=${vilSel}`);
+      add("multiplayer_wire_actions", "villager_take_trade_output_c2s", Boolean(vilRes && vilRes.rc === 0 && vilTake), `take2=${vilTake}`);
+      add("multiplayer_wire_actions", "villager_close_trade_c2s", Boolean(vilRes && vilRes.rc === 0 && vilClose), `close=${vilClose}`);
+      add("multiplayer_wire_actions", "villager_trade_roundtrip_clean", Boolean(vilRes && vilRes.rc === 0 && vilRes.handshakeCompleted && vilInt && vilSel && vilTake), `rc=${vilRes?.rc ?? -1}`);
+
+      // Round 11: Brewing Stand (5)
+      const brRes = gameplayResults.get("gameplay_brewing_stand");
+      const brC2s = brRes?.c2sPlay ?? [];
+      const brOpen = brC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const brClicks = brC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { winId: number; slot: number; mode: number }[];
+      const brClose = brC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "brewing_open_stand_c2s", Boolean(brRes && brRes.rc === 0 && brOpen), `open=${brOpen}`);
+      add("multiplayer_wire_actions", "brewing_take_bottle0_c2s", Boolean(brRes && brRes.rc === 0 && brClicks.some((c) => c.slot === 0 && c.mode === 1)), `s0=${brClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "brewing_take_bottle1_c2s", Boolean(brRes && brRes.rc === 0 && brClicks.some((c) => c.slot === 1 && c.mode === 1)), `s1=${brClicks.some((c) => c.slot === 1)}`);
+      add("multiplayer_wire_actions", "brewing_take_bottle2_c2s", Boolean(brRes && brRes.rc === 0 && brClicks.some((c) => c.slot === 2 && c.mode === 1)), `s2=${brClicks.some((c) => c.slot === 2)}`);
+      add("multiplayer_wire_actions", "brewing_close_stand_c2s", Boolean(brRes && brRes.rc === 0 && brClose), `close=${brClose}`);
+
+      // Round 12: Stonecutter Recipe (5)
+      const stRes = gameplayResults.get("gameplay_stonecutter_recipe");
+      const stC2s = stRes?.c2sPlay ?? [];
+      const stOpen = stC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const stClicks = stC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { winId: number; slot: number; mode: number }[];
+      const stBtn = stC2s.filter((p) => p.id === 0x0d).map(parseBtnClick).some((b) => b && b.button === 0);
+      const stClose = stC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "stonecutter_open_c2s", Boolean(stRes && stRes.rc === 0 && stOpen), `open=${stOpen}`);
+      add("multiplayer_wire_actions", "stonecutter_insert_stone_c2s", Boolean(stRes && stRes.rc === 0 && stClicks.some((c) => c.slot === 0)), `s0=${stClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "stonecutter_select_recipe0_c2s", Boolean(stRes && stRes.rc === 0 && stBtn), `btn0=${stBtn}`);
+      add("multiplayer_wire_actions", "stonecutter_take_output_c2s", Boolean(stRes && stRes.rc === 0 && stClicks.some((c) => c.slot === 1 && c.mode === 1)), `s1=${stClicks.some((c) => c.slot === 1)}`);
+      add("multiplayer_wire_actions", "stonecutter_close_c2s", Boolean(stRes && stRes.rc === 0 && stClose), `close=${stClose}`);
+
+      // Round 13: Shulker Box Transfer (4)
+      const shRes = gameplayResults.get("gameplay_shulker_box_transfer");
+      const shC2s = shRes?.c2sPlay ?? [];
+      const shOpen = shC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const shClicks = shC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { slot: number; mode: number }[];
+      const shClose = shC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "shulker_open_c2s", Boolean(shRes && shRes.rc === 0 && shOpen), `open=${shOpen}`);
+      add("multiplayer_wire_actions", "shulker_take_slot0_c2s", Boolean(shRes && shRes.rc === 0 && shClicks.some((c) => c.slot === 0 && c.mode === 1)), `s0=${shClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "shulker_deposit_slot27_c2s", Boolean(shRes && shRes.rc === 0 && shClicks.some((c) => c.slot === 27 && c.mode === 1)), `s27=${shClicks.some((c) => c.slot === 27)}`);
+      add("multiplayer_wire_actions", "shulker_close_c2s", Boolean(shRes && shRes.rc === 0 && shClose), `close=${shClose}`);
+
+      // Round 14: Ender Chest Transfer (4)
+      const ecRes = gameplayResults.get("gameplay_ender_chest_transfer");
+      const ecC2s = ecRes?.c2sPlay ?? [];
+      const ecOpen = ecC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const ecClicks = ecC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { slot: number; mode: number }[];
+      const ecClose = ecC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "ender_chest_open_c2s", Boolean(ecRes && ecRes.rc === 0 && ecOpen), `open=${ecOpen}`);
+      add("multiplayer_wire_actions", "ender_chest_take_slot0_c2s", Boolean(ecRes && ecRes.rc === 0 && ecClicks.some((c) => c.slot === 0 && c.mode === 1)), `s0=${ecClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "ender_chest_store_slot27_c2s", Boolean(ecRes && ecRes.rc === 0 && ecClicks.some((c) => c.slot === 27 && c.mode === 1)), `s27=${ecClicks.some((c) => c.slot === 27)}`);
+      add("multiplayer_wire_actions", "ender_chest_close_c2s", Boolean(ecRes && ecRes.rc === 0 && ecClose), `close=${ecClose}`);
+
+      // Round 15: Ranged Bow Draw, Aim & Release (6)
+      const bowRes = gameplayResults.get("gameplay_ranged_bow_and_aim");
+      const bowC2s = bowRes?.c2sPlay ?? [];
+      const bowSlots = bowC2s.filter((p) => p.id === 0x2f && p.payload.length >= 2).map((p) => p.payload.readInt16BE(0));
+      const bowRots = bowC2s.map(parseRot).filter(Boolean) as [number, number][];
+      const bowActs = bowC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).filter(Boolean) as { status: number }[];
+      add("multiplayer_wire_actions", "bow_select_slot0_c2s", Boolean(bowRes && bowRes.rc === 0 && bowSlots.includes(0)), `slots=${JSON.stringify(bowSlots)}`);
+      add("multiplayer_wire_actions", "bow_aim_pitch_rot_c2s", Boolean(bowRes && bowRes.rc === 0 && bowRots.some((r) => Math.abs(r[1] + 15) <= 5)), `rots=${bowRots.length}`);
+      add("multiplayer_wire_actions", "bow_draw_use_item_c2s", Boolean(bowRes && bowRes.rc === 0 && bowC2s.some((p) => p.id === 0x39)), `use=${bowC2s.some((p) => p.id === 0x39)}`);
+      add("multiplayer_wire_actions", "bow_release_fire_c2s", Boolean(bowRes && bowRes.rc === 0 && bowActs.some((a) => a.status === 5)), `rel=${bowActs.some((a) => a.status === 5)}`);
+      add("multiplayer_wire_actions", "bow_switch_slot1_c2s", Boolean(bowRes && bowRes.rc === 0 && bowSlots.includes(1)), `slots=${JSON.stringify(bowSlots)}`);
+      add("multiplayer_wire_actions", "bow_roundtrip_clean", Boolean(bowRes && bowRes.rc === 0 && bowRes.handshakeCompleted && bowC2s.some((p) => p.id === 0x39) && bowActs.some((a) => a.status === 5)), `rc=${bowRes?.rc ?? -1}`);
+
+      // Round 16: Shield Block & Offhand Swap/Use (6)
+      const shbRes = gameplayResults.get("gameplay_shield_block_and_offhand");
+      const shbC2s = shbRes?.c2sPlay ?? [];
+      const shbUses = shbC2s.filter((p) => p.id === 0x39).map((p) => readVarInt(p.payload, 0)?.val ?? -1);
+      const shbActs = shbC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).filter(Boolean) as { status: number }[];
+      add("multiplayer_wire_actions", "shield_select_slot0_c2s", Boolean(shbRes && shbRes.rc === 0 && shbC2s.some((p) => p.id === 0x2f)), `held=${shbC2s.some((p) => p.id === 0x2f)}`);
+      add("multiplayer_wire_actions", "shield_raise_mainhand_c2s", Boolean(shbRes && shbRes.rc === 0 && shbUses.includes(0)), `uses=${JSON.stringify(shbUses)}`);
+      add("multiplayer_wire_actions", "shield_lower_release_c2s", Boolean(shbRes && shbRes.rc === 0 && shbActs.some((a) => a.status === 5)), `rel=${shbActs.some((a) => a.status === 5)}`);
+      add("multiplayer_wire_actions", "shield_swap_to_offhand_c2s", Boolean(shbRes && shbRes.rc === 0 && shbActs.some((a) => a.status === 6)), `swap=${shbActs.some((a) => a.status === 6)}`);
+      add("multiplayer_wire_actions", "shield_raise_offhand_c2s", Boolean(shbRes && shbRes.rc === 0 && shbUses.includes(1)), `uses=${JSON.stringify(shbUses)}`);
+      add("multiplayer_wire_actions", "shield_roundtrip_clean", Boolean(shbRes && shbRes.rc === 0 && shbRes.handshakeCompleted && shbUses.includes(0) && shbUses.includes(1)), `rc=${shbRes?.rc ?? -1}`);
+
+      // Round 17: Underwater Swimming Physics (5)
+      const uwRes = gameplayResults.get("gameplay_underwater_swimming");
+      const uwC2s = uwRes?.c2sPlay ?? [];
+      const uwPos: [number, number, number][] = [];
+      for (const p of uwC2s) {
+        if ((p.id === 0x1a || p.id === 0x1b) && p.payload.length >= 24) {
+          uwPos.push([p.payload.readDoubleBE(0), p.payload.readDoubleBE(8), p.payload.readDoubleBE(16)]);
+        }
+      }
+      const uw0 = uwPos[0] ?? null;
+      const uwMaxY = uwPos.reduce((m, v) => Math.max(m, v[1]), -1e9);
+      const uwLast = uwPos[uwPos.length - 1] ?? null;
+      const uwHoriz = uw0 && uwLast ? Math.hypot(uwLast[0] - uw0[0], uwLast[2] - uw0[2]) : 0;
+      const uwCmds = uwC2s.filter((p) => p.id === 0x25).map(parsePlayerCommand).filter(Boolean) as { action: number }[];
+      add("multiplayer_wire_actions", "swim_multi_tick_pos_c2s", Boolean(uwRes && uwRes.rc === 0 && uwPos.length >= 12), `pos=${uwPos.length}`);
+      add("multiplayer_wire_actions", "swim_forward_displacement", Boolean(uwRes && uwRes.rc === 0 && uwHoriz >= 1.0), `disp=${uwHoriz.toFixed(3)}m`);
+      add("multiplayer_wire_actions", "swim_upward_buoyancy_y", Boolean(uwRes && uwRes.rc === 0 && uw0 && uwMaxY >= uw0[1] + 0.4), `dy=${uw0 ? (uwMaxY - uw0[1]).toFixed(3) : "none"}`);
+      add("multiplayer_wire_actions", "swim_sprint_start_c2s", Boolean(uwRes && uwRes.rc === 0 && uwCmds.some((c) => c.action === 3)), `cmds=${uwCmds.length}`);
+      add("multiplayer_wire_actions", "swim_roundtrip_clean", Boolean(uwRes && uwRes.rc === 0 && uwRes.handshakeCompleted && uwPos.length >= 12), `rc=${uwRes?.rc ?? -1}`);
+
+      // Round 18: Boat Mount, Steer Look & Dismount Sneak (5)
+      const btRes = gameplayResults.get("gameplay_boat_mount_and_look");
+      const btC2s = btRes?.c2sPlay ?? [];
+      const btMount = boatEid !== null && btC2s.filter((p) => p.id === 0x16).map(parseInteract).some((i) => i && i.eid === boatEid && i.kind === 0);
+      const btRots = btC2s.map(parseRot).filter(Boolean) as [number, number][];
+      const btSneak = btC2s.filter((p) => p.id === 0x25).map(parsePlayerCommand).some((c) => c && c.action === 0);
+      add("multiplayer_wire_actions", "boat_mount_exact_eid_c2s", Boolean(btRes && btRes.rc === 0 && btMount), `eid=${boatEid} mount=${btMount}`);
+      add("multiplayer_wire_actions", "boat_steer_yaw90_c2s", Boolean(btRes && btRes.rc === 0 && btRots.some((r) => Math.abs(r[0] - 90) <= 5)), `rots=${btRots.length}`);
+      add("multiplayer_wire_actions", "boat_steer_yaw180_c2s", Boolean(btRes && btRes.rc === 0 && btRots.some((r) => Math.abs(Math.abs(r[0]) - 180) <= 5)), `rots=${btRots.length}`);
+      add("multiplayer_wire_actions", "boat_dismount_shift_c2s", Boolean(btRes && btRes.rc === 0 && btSneak), `sneak=${btSneak}`);
+      add("multiplayer_wire_actions", "boat_roundtrip_clean", Boolean(btRes && btRes.rc === 0 && btRes.handshakeCompleted && btMount && btSneak), `rc=${btRes?.rc ?? -1}`);
+
+      // Round 19: Chat Command, Chat, Sign Edit & Abilities (6)
+      const csRes = gameplayResults.get("gameplay_chat_command_and_sign");
+      const csC2s = csRes?.c2sPlay ?? [];
+      const csCmd = csC2s.some((p) => p.id === 0x04 && parseStringField(p.payload) === "time query daytime");
+      const csChat = csC2s.some((p) => p.id === 0x06 && parseStringField(p.payload) === "Hyper MC interactive test");
+      const csSign = csC2s.some((p) => p.id === 0x35 && p.payload.length >= 12);
+      const csFly = csC2s.some((p) => p.id === 0x22 && p.payload.length >= 1 && (p.payload[0] & 0x02) !== 0);
+      const csInfo = csC2s.some((p) => p.id === 0x0a);
+      add("multiplayer_wire_actions", "chat_command_exact_c2s", Boolean(csRes && csRes.rc === 0 && csCmd), `cmd=${csCmd}`);
+      add("multiplayer_wire_actions", "chat_interactive_msg_c2s", Boolean(csRes && csRes.rc === 0 && csChat), `chat=${csChat}`);
+      add("multiplayer_wire_actions", "sign_update_4lines_c2s", Boolean(csRes && csRes.rc === 0 && csSign), `sign=${csSign}`);
+      add("multiplayer_wire_actions", "player_abilities_fly_c2s", Boolean(csRes && csRes.rc === 0 && csFly), `fly=${csFly}`);
+      add("multiplayer_wire_actions", "client_information_c2s", Boolean(csRes && csRes.rc === 0 && csInfo), `info=${csInfo}`);
+      add("multiplayer_wire_actions", "chat_sign_roundtrip_clean", Boolean(csRes && csRes.rc === 0 && csRes.handshakeCompleted && csCmd && csChat && csSign), `rc=${csRes?.rc ?? -1}`);
+
+      // Round 20: Full 9-Slot Hotbar, Drop Stack, Drop Item, Swap Hands & Inventory Click (8)
+      const invRes = gameplayResults.get("gameplay_inventory_hotbar_management");
+      const invC2s = invRes?.c2sPlay ?? [];
+      const invSlots = new Set(invC2s.filter((p) => p.id === 0x2f && p.payload.length >= 2).map((p) => p.payload.readInt16BE(0)));
+      const invActs = invC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).filter(Boolean) as { status: number }[];
+      const invClick0 = invC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).some((c) => c && c.winId === 0 && c.slot === 36);
+      add("multiplayer_wire_actions", "hotbar_select_slots_0_to_3_c2s", Boolean(invRes && invRes.rc === 0 && [0, 1, 2, 3].every((s) => invSlots.has(s))), `slots=${invSlots.size}`);
+      add("multiplayer_wire_actions", "hotbar_select_slots_4_to_8_c2s", Boolean(invRes && invRes.rc === 0 && [4, 5, 6, 7, 8].every((s) => invSlots.has(s))), `slots=${invSlots.size}`);
+      add("multiplayer_wire_actions", "hotbar_all_9_distinct_slots_c2s", Boolean(invRes && invRes.rc === 0 && invSlots.size >= 9), `slots=${invSlots.size}`);
+      add("multiplayer_wire_actions", "inventory_drop_full_stack_c2s", Boolean(invRes && invRes.rc === 0 && invActs.some((a) => a.status === 3)), `drop_all=${invActs.some((a) => a.status === 3)}`);
+      add("multiplayer_wire_actions", "inventory_drop_single_item_c2s", Boolean(invRes && invRes.rc === 0 && invActs.some((a) => a.status === 4)), `drop1=${invActs.some((a) => a.status === 4)}`);
+      add("multiplayer_wire_actions", "inventory_swap_offhand_c2s", Boolean(invRes && invRes.rc === 0 && invActs.some((a) => a.status === 6)), `swap=${invActs.some((a) => a.status === 6)}`);
+      add("multiplayer_wire_actions", "inventory_win0_click_slot36_c2s", Boolean(invRes && invRes.rc === 0 && invClick0), `click36=${invClick0}`);
+      add("multiplayer_wire_actions", "inventory_mgmt_roundtrip_clean", Boolean(invRes && invRes.rc === 0 && invRes.handshakeCompleted && invSlots.size >= 9 && invClick0), `rc=${invRes?.rc ?? -1}`);
+
+      // Round 21: Multi-Block Build & Demolish Sequence (8)
+      const mbRes = gameplayResults.get("gameplay_multi_block_build_sequence");
+      const mbC2s = mbRes?.c2sPlay ?? [];
+      const mbUses = mbC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).filter(Boolean) as { pos: [number, number, number] | null; face: number }[];
+      const mbActs = mbC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).filter(Boolean) as { status: number; pos: [number, number, number] | null }[];
+      const placedPos = (x: number, y: number, z: number) => mbUses.some((u) => u.pos && u.pos[0] === x && u.pos[1] === y && u.pos[2] === z);
+      const brokePos = (x: number, y: number, z: number) => mbActs.some((a) => a.status === 0 && a.pos && a.pos[0] === x && a.pos[1] === y && a.pos[2] === z) && mbActs.some((a) => a.status === 2 && a.pos && a.pos[0] === x && a.pos[1] === y && a.pos[2] === z);
+      add("multiplayer_wire_actions", "build_place_block1_8_78_10", Boolean(mbRes && mbRes.rc === 0 && placedPos(8, 78, 10)), `uses=${mbUses.length}`);
+      add("multiplayer_wire_actions", "build_place_block2_9_78_10", Boolean(mbRes && mbRes.rc === 0 && placedPos(9, 78, 10)), `uses=${mbUses.length}`);
+      add("multiplayer_wire_actions", "build_place_block3_10_78_10", Boolean(mbRes && mbRes.rc === 0 && placedPos(10, 78, 10)), `uses=${mbUses.length}`);
+      add("multiplayer_wire_actions", "build_place_block4_11_78_10", Boolean(mbRes && mbRes.rc === 0 && placedPos(11, 78, 10)), `uses=${mbUses.length}`);
+      add("multiplayer_wire_actions", "build_break_block1_8_79_10", Boolean(mbRes && mbRes.rc === 0 && brokePos(8, 79, 10)), `acts=${mbActs.length}`);
+      add("multiplayer_wire_actions", "build_break_block2_9_79_10", Boolean(mbRes && mbRes.rc === 0 && brokePos(9, 79, 10)), `acts=${mbActs.length}`);
+      add("multiplayer_wire_actions", "build_swing_arms_c2s", Boolean(mbRes && mbRes.rc === 0 && mbC2s.filter((p) => p.id === 0x36).length >= 2), `swings=${mbC2s.filter((p) => p.id === 0x36).length}`);
+      add("multiplayer_wire_actions", "build_sequence_roundtrip_clean", Boolean(mbRes && mbRes.rc === 0 && mbRes.handshakeCompleted && placedPos(8, 78, 10) && placedPos(11, 78, 10) && brokePos(8, 79, 10)), `rc=${mbRes?.rc ?? -1}`);
+
+      // Round 22: Camera Look & 4-Direction Rotation (6)
+      const lkRes = gameplayResults.get("gameplay_camera_look_and_rotation");
+      const lkC2s = lkRes?.c2sPlay ?? [];
+      const lkRots = lkC2s.map(parseRot).filter(Boolean) as [number, number][];
+      add("multiplayer_wire_actions", "look_north_yaw180_c2s", Boolean(lkRes && lkRes.rc === 0 && lkRots.some((r) => Math.abs(Math.abs(r[0]) - 180) <= 5)), `rots=${lkRots.length}`);
+      add("multiplayer_wire_actions", "look_east_yaw_neg90_up_c2s", Boolean(lkRes && lkRes.rc === 0 && lkRots.some((r) => Math.abs(r[0] + 90) <= 5 && Math.abs(r[1] + 30) <= 5)), `rots=${lkRots.length}`);
+      add("multiplayer_wire_actions", "look_south_yaw0_down_c2s", Boolean(lkRes && lkRes.rc === 0 && lkRots.some((r) => Math.abs(r[0]) <= 5 && Math.abs(r[1] - 45) <= 5)), `rots=${lkRots.length}`);
+      add("multiplayer_wire_actions", "look_west_yaw90_c2s", Boolean(lkRes && lkRes.rc === 0 && lkRots.some((r) => Math.abs(r[0] - 90) <= 5)), `rots=${lkRots.length}`);
+      add("multiplayer_wire_actions", "look_4_distinct_rot_pkts", Boolean(lkRes && lkRes.rc === 0 && lkRots.length >= 4), `rots=${lkRots.length}`);
+      add("multiplayer_wire_actions", "look_roundtrip_clean", Boolean(lkRes && lkRes.rc === 0 && lkRes.handshakeCompleted && lkRots.length >= 4), `rc=${lkRes?.rc ?? -1}`);
+
+      // Round 23: Fishing Cast & Reel (5)
+      const fiRes = gameplayResults.get("gameplay_fishing_cast_and_reel");
+      const fiC2s = fiRes?.c2sPlay ?? [];
+      const fiUses = fiC2s.filter((p) => p.id === 0x39);
+      add("multiplayer_wire_actions", "fishing_select_rod_c2s", Boolean(fiRes && fiRes.rc === 0 && fiC2s.some((p) => p.id === 0x2f)), `held=${fiC2s.some((p) => p.id === 0x2f)}`);
+      add("multiplayer_wire_actions", "fishing_cast_use_item_c2s", Boolean(fiRes && fiRes.rc === 0 && fiUses.length >= 1), `uses=${fiUses.length}`);
+      add("multiplayer_wire_actions", "fishing_reel_second_use_c2s", Boolean(fiRes && fiRes.rc === 0 && fiUses.length >= 2), `uses=${fiUses.length}`);
+      add("multiplayer_wire_actions", "fishing_swing_arm_c2s", Boolean(fiRes && fiRes.rc === 0 && fiC2s.some((p) => p.id === 0x36)), `swing=${fiC2s.some((p) => p.id === 0x36)}`);
+      add("multiplayer_wire_actions", "fishing_roundtrip_clean", Boolean(fiRes && fiRes.rc === 0 && fiRes.handshakeCompleted && fiUses.length >= 2), `rc=${fiRes?.rc ?? -1}`);
+
+      // Round 24: Nether Combat & Dig (5)
+      const ncRes = gameplayResults.get("gameplay_nether_combat_dig");
+      const ncC2s = ncRes?.c2sPlay ?? [];
+      const ncHit = netherMobEid !== null && ncC2s.filter((p) => p.id === 0x16).map(parseInteract).some((i) => i && i.eid === netherMobEid && i.kind === 1);
+      const ncDig = ncC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).some((a) => a && a.status === 0 && a.pos && a.pos[0] === 32 && a.pos[1] === 70 && a.pos[2] === 4);
+      add("multiplayer_wire_actions", "nether_select_weapon_c2s", Boolean(ncRes && ncRes.rc === 0 && ncC2s.some((p) => p.id === 0x2f)), `held=${ncC2s.some((p) => p.id === 0x2f)}`);
+      add("multiplayer_wire_actions", "nether_attack_mob_exact_eid", Boolean(ncRes && ncRes.rc === 0 && ncHit), `eid=${netherMobEid} hit=${ncHit}`);
+      add("multiplayer_wire_actions", "nether_swing_arm_c2s", Boolean(ncRes && ncRes.rc === 0 && ncC2s.some((p) => p.id === 0x36)), `swing=${ncC2s.some((p) => p.id === 0x36)}`);
+      add("multiplayer_wire_actions", "nether_dig_netherrack_c2s", Boolean(ncRes && ncRes.rc === 0 && ncDig), `dig=${ncDig}`);
+      add("multiplayer_wire_actions", "nether_combat_roundtrip_clean", Boolean(ncRes && ncRes.rc === 0 && ncRes.handshakeCompleted && ncHit && ncDig), `rc=${ncRes?.rc ?? -1}`);
+
+      // Round 25: End Dragon Combat & Item Use (5)
+      const edRes = gameplayResults.get("gameplay_end_dragon_combat");
+      const edC2s = edRes?.c2sPlay ?? [];
+      const edHit = endMobEid !== null && edC2s.filter((p) => p.id === 0x16).map(parseInteract).some((i) => i && i.eid === endMobEid && i.kind === 1);
+      const edUse = edC2s.some((p) => p.id === 0x39);
+      add("multiplayer_wire_actions", "end_select_weapon_c2s", Boolean(edRes && edRes.rc === 0 && edC2s.some((p) => p.id === 0x2f)), `held=${edC2s.some((p) => p.id === 0x2f)}`);
+      add("multiplayer_wire_actions", "end_attack_dragon_exact_eid", Boolean(edRes && edRes.rc === 0 && edHit), `eid=${endMobEid} hit=${edHit}`);
+      add("multiplayer_wire_actions", "end_swing_arm_c2s", Boolean(edRes && edRes.rc === 0 && edC2s.some((p) => p.id === 0x36)), `swing=${edC2s.some((p) => p.id === 0x36)}`);
+      add("multiplayer_wire_actions", "end_use_item_c2s", Boolean(edRes && edRes.rc === 0 && edUse), `use=${edUse}`);
+      add("multiplayer_wire_actions", "end_combat_roundtrip_clean", Boolean(edRes && edRes.rc === 0 && edRes.handshakeCompleted && edHit && edUse), `rc=${edRes?.rc ?? -1}`);
     }
 
     if (!hasSceneFilter || wantScenes.has("nether_dimension")) {
