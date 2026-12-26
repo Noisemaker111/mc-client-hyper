@@ -206,6 +206,22 @@ export const LIVE_3D_SCENES = [
   "hud_raid_bossbar_omen",
   "active_furnace_smelting_ui",
   "active_brewing_stand_ui",
+  // Wave 6 Visual & Biome/Mob/Block Breadth Expansion (170 -> 185 scenes)
+  "biome_grove",
+  "biome_swamp_witch_hut",
+  "biome_lush_cave_clay_pool",
+  "biome_warm_ocean_ruins",
+  "biome_snowy_slopes_goats",
+  "mobs_illager_patrol",
+  "mobs_neutral_and_tame",
+  "blocks_terracotta_glazed",
+  "blocks_copper_variants_full",
+  "blocks_wood_species_gallery",
+  "blocks_ores_and_deepslate",
+  "blocks_heads_skulls_banners",
+  "blocks_lighting_sources",
+  "hud_effects_multi_icons",
+  "mobs_nether_ghast_magma",
 ] as const;
 
 export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
@@ -763,7 +779,7 @@ function buildSceneWireSlice(
   let lastOpenScreen: RawWireFrame | null = null;
   let lastInvContent: RawWireFrame | null = null;
   let lastWinContent: RawWireFrame | null = null;
-  const invSlotUpdates = new Map<string, RawWireFrame>();
+  const invSlotUpdates = new Map<number, RawWireFrame>();
   const winSlotUpdates = new Map<number, RawWireFrame>();
   const winDataPkts: RawWireFrame[] = [];
   let lastMerchantOffers: RawWireFrame | null = null;
@@ -850,8 +866,19 @@ function buildSceneWireSlice(
       const st = readVarInt(f.payload, 1);
       if (st && st.next + 2 <= f.payload.length) {
         const slot = f.payload.readInt16BE(st.next);
-        if (winId === 0 || winId === -2) invSlotUpdates.set(`${winId}:${slot}`, f);
-        else if (winId > 0) winSlotUpdates.set(slot, f);
+        if (winId === 0) {
+          invSlotUpdates.set(slot, f);
+        } else if (winId === -2) {
+          // Canonicalize InventoryMenu slots: -2 hotbar 0..8 -> 36..44, armor 36..39 -> 8..5, offhand 40 -> 45
+          const canon =
+            slot >= 0 && slot <= 8 ? 36 + slot
+            : slot >= 36 && slot <= 39 ? 8 - (slot - 36)
+            : slot === 40 ? 45
+            : slot;
+          invSlotUpdates.set(canon, f);
+        } else if (winId > 0) {
+          winSlotUpdates.set(slot, f);
+        }
       }
     } else if (f.packetId === 0x0e && i >= minChunkIdx) {
       chunksBiomes.push(f);
@@ -878,7 +905,7 @@ function buildSceneWireSlice(
   if (lastXp) tail.push(lastXp);
   if (lastHeld) tail.push(lastHeld);
   if (lastInvContent) tail.push(lastInvContent);
-  for (const [, sf] of [...invSlotUpdates.entries()].sort((a, b) => a[0].localeCompare(b[0]))) tail.push(sf);
+  for (const sf of [...invSlotUpdates.values()].sort((a, b) => a.index - b.index)) tail.push(sf);
   for (const sm of selfMeta) tail.push(sm);
   if (includeOpenScreen && lastOpenScreen) {
     tail.push(lastOpenScreen);

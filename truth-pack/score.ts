@@ -1392,6 +1392,28 @@ async function scoreAgainstTruth(
   let boatEid: number | null = null;
   let netherMobEid: number | null = null;
   let endMobEid: number | null = null;
+  let loomWinId: number | null = null;
+  let cartoWinId: number | null = null;
+  let grindWinId: number | null = null;
+  let smithWinId: number | null = null;
+  let crafterWinId: number | null = null;
+  let multiMobEids: number[] = [];
+
+  const findMultipleEntityIds = (frames: Buffer[], limit: number): number[] => {
+    const out: number[] = [];
+    for (const f of frames) {
+      const lr = readVarInt(f, 0);
+      if (!lr) continue;
+      const pr = readVarInt(f, lr.next);
+      if (!pr || pr.val !== 0x01) continue;
+      const eid = readVarInt(f, pr.next)?.val;
+      if (eid !== undefined && !out.includes(eid)) {
+        out.push(eid);
+        if (out.length >= limit) break;
+      }
+    }
+    return out;
+  };
 
   if (needActions) {
     const physSc = truth.scenes.combat_mobs ?? truth.scenes.overworld_day;
@@ -1756,6 +1778,146 @@ async function scoreAgainstTruth(
         ],
       });
     }
+    // --- Wave 6 Harder Interactive Gameplay Rounds (Rounds 26..34, +60 features) ---
+    if (truth.scenes.redstone_piston_lamp_clock) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_redstone_lever_door_piston",
+        sc: truth.scenes.redstone_piston_lamp_clock,
+        steps: [
+          { op: "use_block", x: 6, y: 79, z: 11, face: 1, hand: 0 },
+          { op: "use_block", x: 8, y: 79, z: 11, face: 1, hand: 0 },
+          { op: "use_block", x: 9, y: 79, z: 11, face: 1, hand: 0 },
+          { op: "use_block", x: 10, y: 79, z: 11, face: 1, hand: 0 },
+          { op: "use_block", x: 11, y: 79, z: 11, face: 1, hand: 0 },
+          { op: "use_block", x: 7, y: 79, z: 11, face: 1, hand: 0 },
+          { op: "swing", hand: 0 },
+        ],
+      });
+    }
+    if (truth.scenes.loom_screen) {
+      loomWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.loom_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_loom_banner_pattern",
+        sc: truth.scenes.loom_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: loomWinId ?? 11, slot: 0, button: 0, mode: 0 },
+          { op: "click_slot", window_id: loomWinId ?? 11, slot: 1, button: 0, mode: 0 },
+          { op: "container_button", window_id: loomWinId ?? 11, button: 3 },
+          { op: "click_slot", window_id: loomWinId ?? 11, slot: 3, button: 0, mode: 1 },
+          { op: "close_container", window_id: loomWinId ?? 11 },
+        ],
+      });
+    }
+    if (truth.scenes.cartography_table_screen) {
+      cartoWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.cartography_table_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_cartography_map_lock",
+        sc: truth.scenes.cartography_table_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: cartoWinId ?? 12, slot: 0, button: 0, mode: 0 },
+          { op: "click_slot", window_id: cartoWinId ?? 12, slot: 1, button: 0, mode: 0 },
+          { op: "click_slot", window_id: cartoWinId ?? 12, slot: 2, button: 0, mode: 1 },
+          { op: "close_container", window_id: cartoWinId ?? 12 },
+        ],
+      });
+    }
+    if (truth.scenes.grindstone_screen) {
+      grindWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.grindstone_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_grindstone_disenchant",
+        sc: truth.scenes.grindstone_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: grindWinId ?? 13, slot: 0, button: 0, mode: 0 },
+          { op: "click_slot", window_id: grindWinId ?? 13, slot: 1, button: 0, mode: 0 },
+          { op: "click_slot", window_id: grindWinId ?? 13, slot: 2, button: 0, mode: 1 },
+          { op: "close_container", window_id: grindWinId ?? 13 },
+        ],
+      });
+    }
+    if (truth.scenes.smithing_screen) {
+      smithWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.smithing_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_smithing_netherite_trim",
+        sc: truth.scenes.smithing_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: smithWinId ?? 14, slot: 0, button: 0, mode: 0 },
+          { op: "click_slot", window_id: smithWinId ?? 14, slot: 1, button: 0, mode: 0 },
+          { op: "click_slot", window_id: smithWinId ?? 14, slot: 2, button: 0, mode: 0 },
+          { op: "click_slot", window_id: smithWinId ?? 14, slot: 3, button: 0, mode: 1 },
+          { op: "close_container", window_id: smithWinId ?? 14 },
+        ],
+      });
+    }
+    if (truth.scenes.crafter_screen) {
+      crafterWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.crafter_screen.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_crafter_redstone_toggle",
+        sc: truth.scenes.crafter_screen,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: crafterWinId ?? 15, slot: 0, button: 0, mode: 0 },
+          { op: "click_slot", window_id: crafterWinId ?? 15, slot: 1, button: 0, mode: 0 },
+          { op: "click_slot", window_id: crafterWinId ?? 15, slot: 2, button: 0, mode: 0 },
+          { op: "container_button", window_id: crafterWinId ?? 15, button: 4 },
+          { op: "close_container", window_id: crafterWinId ?? 15 },
+        ],
+      });
+    }
+    if (truth.scenes.combat_mobs) {
+      multiMobEids = findMultipleEntityIds(resolveSceneWireFrames(truth.scenes.combat_mobs.wire, wireDir, chunkPack), 3);
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_multi_mob_combat_combo",
+        sc: truth.scenes.combat_mobs,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "sprint_forward", ticks: 6 },
+          { op: "jump", ticks: 8 },
+          { op: "attack_entity", eid: multiMobEids[0] ?? 1 },
+          { op: "select_slot", slot: 1 },
+          { op: "attack_entity", eid: multiMobEids[1] ?? 2 },
+          { op: "attack_entity", eid: multiMobEids[2] ?? 3 },
+        ],
+      });
+    }
+    if (truth.scenes.nether_bastion_gold_piglins) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_nether_dimension_actions",
+        sc: truth.scenes.nether_bastion_gold_piglins,
+        steps: [
+          { op: "walk_forward", ticks: 6 },
+          { op: "look", yaw: 90, pitch: -10 },
+          { op: "place_block", x: 32, y: 69, z: 6, face: 1, hand: 0 },
+          { op: "break_block", x: 32, y: 70, z: 6, face: 1 },
+          { op: "chat_command", command: "seed" },
+        ],
+      });
+    }
+    if (truth.scenes.end_obsidian_pillars_crystals) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_end_dimension_actions",
+        sc: truth.scenes.end_obsidian_pillars_crystals,
+        steps: [
+          { op: "walk_forward", ticks: 6 },
+          { op: "look", yaw: 180, pitch: -20 },
+          { op: "place_block", x: 0, y: 74, z: 18, face: 1, hand: 0 },
+          { op: "break_block", x: 0, y: 75, z: 18, face: 1 },
+          { op: "use_item", hand: 0 },
+        ],
+      });
+    }
   }
 
   const jobs: Job[] = [
@@ -1811,15 +1973,15 @@ async function scoreAgainstTruth(
         const scriptPath = path.join(scriptDir, `${job.name}.jsonl`);
         fs.writeFileSync(scriptPath, job.steps.map((s) => JSON.stringify(s)).join("\n") + "\n");
         try {
-          const res = await runHeadlessScene(
-            exe, jarPath, configFrames, frames,
-            [
-              "--chunks", String(Math.max(1, job.sc.wire.chunks)),
-              "--bench", "0",
-              "--gameplay-script", scriptPath,
-            ],
-            20_000,
-          );
+          const gpArgs = [
+            "--chunks", String(Math.max(1, job.sc.wire.chunks)),
+            "--bench", "0",
+            "--gameplay-script", scriptPath,
+          ];
+          if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
+            gpArgs.push("--wait-respawn");
+          }
+          const res = await runHeadlessScene(exe, jarPath, configFrames, frames, gpArgs, 20_000);
           gameplayResults.set(job.name, res);
         } finally {
           try { fs.rmSync(scriptDir, { recursive: true, force: true }); } catch {}
@@ -2547,6 +2709,143 @@ async function scoreAgainstTruth(
       add("multiplayer_wire_actions", "end_swing_arm_c2s", Boolean(edRes && edRes.rc === 0 && edC2s.some((p) => p.id === 0x36)), `swing=${edC2s.some((p) => p.id === 0x36)}`);
       add("multiplayer_wire_actions", "end_use_item_c2s", Boolean(edRes && edRes.rc === 0 && edUse), `use=${edUse}`);
       add("multiplayer_wire_actions", "end_combat_roundtrip_clean", Boolean(edRes && edRes.rc === 0 && edRes.handshakeCompleted && edHit && edUse), `rc=${edRes?.rc ?? -1}`);
+
+      // --- 3D. Wave 6 Harder Interactive Gameplay Rounds (Rounds 26..34, +60 features) ---
+      // Round 26: Redstone Lever/Repeater/Comparator/Observer/Target/Daylight Toggles (8)
+      const rsRes = gameplayResults.get("gameplay_redstone_lever_door_piston");
+      const rsC2s = rsRes?.c2sPlay ?? [];
+      const rsUses = rsC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).filter(Boolean) as { pos: [number, number, number] | null }[];
+      const hasRsUse = (x: number, y: number, z: number) => rsUses.some((u) => u.pos && u.pos[0] === x && u.pos[1] === y && u.pos[2] === z);
+      add("multiplayer_wire_actions", "redstone_toggle_piston_6_79_11", Boolean(rsRes && rsRes.rc === 0 && hasRsUse(6, 79, 11)), `uses=${rsUses.length}`);
+      add("multiplayer_wire_actions", "redstone_toggle_repeater_8_79_11", Boolean(rsRes && rsRes.rc === 0 && hasRsUse(8, 79, 11)), `uses=${rsUses.length}`);
+      add("multiplayer_wire_actions", "redstone_toggle_comparator_9_79_11", Boolean(rsRes && rsRes.rc === 0 && hasRsUse(9, 79, 11)), `uses=${rsUses.length}`);
+      add("multiplayer_wire_actions", "redstone_toggle_block_10_79_11", Boolean(rsRes && rsRes.rc === 0 && hasRsUse(10, 79, 11)), `uses=${rsUses.length}`);
+      add("multiplayer_wire_actions", "redstone_toggle_daylight_11_79_11", Boolean(rsRes && rsRes.rc === 0 && hasRsUse(11, 79, 11)), `uses=${rsUses.length}`);
+      add("multiplayer_wire_actions", "redstone_toggle_target_7_79_11", Boolean(rsRes && rsRes.rc === 0 && hasRsUse(7, 79, 11)), `uses=${rsUses.length}`);
+      add("multiplayer_wire_actions", "redstone_toggle_swing_c2s", Boolean(rsRes && rsRes.rc === 0 && rsC2s.some((p) => p.id === 0x36)), `swing=${rsC2s.some((p) => p.id === 0x36)}`);
+      add("multiplayer_wire_actions", "redstone_6_toggles_roundtrip_clean", Boolean(rsRes && rsRes.rc === 0 && rsRes.handshakeCompleted && rsUses.length >= 6), `rc=${rsRes?.rc ?? -1}`);
+
+      // Round 27: Loom Banner Pattern (6)
+      const lmRes = gameplayResults.get("gameplay_loom_banner_pattern");
+      const lmC2s = lmRes?.c2sPlay ?? [];
+      const lmOpen = lmC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const lmClicks = lmC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { slot: number; mode: number }[];
+      const lmBtn = lmC2s.filter((p) => p.id === 0x0d).map(parseBtnClick).some((b) => b && b.button === 3);
+      const lmClose = lmC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "loom_open_c2s", Boolean(lmRes && lmRes.rc === 0 && lmOpen), `open=${lmOpen}`);
+      add("multiplayer_wire_actions", "loom_insert_banner_slot0_c2s", Boolean(lmRes && lmRes.rc === 0 && lmClicks.some((c) => c.slot === 0)), `s0=${lmClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "loom_insert_dye_slot1_c2s", Boolean(lmRes && lmRes.rc === 0 && lmClicks.some((c) => c.slot === 1)), `s1=${lmClicks.some((c) => c.slot === 1)}`);
+      add("multiplayer_wire_actions", "loom_select_pattern_btn3_c2s", Boolean(lmRes && lmRes.rc === 0 && lmBtn), `btn3=${lmBtn}`);
+      add("multiplayer_wire_actions", "loom_take_banner_slot3_c2s", Boolean(lmRes && lmRes.rc === 0 && lmClicks.some((c) => c.slot === 3 && c.mode === 1)), `s3=${lmClicks.some((c) => c.slot === 3)}`);
+      add("multiplayer_wire_actions", "loom_close_c2s", Boolean(lmRes && lmRes.rc === 0 && lmClose), `close=${lmClose}`);
+
+      // Round 28: Cartography Map Lock (5)
+      const ctRes = gameplayResults.get("gameplay_cartography_map_lock");
+      const ctC2s = ctRes?.c2sPlay ?? [];
+      const ctOpen = ctC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const ctClicks = ctC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { slot: number; mode: number }[];
+      const ctClose = ctC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "cartography_open_c2s", Boolean(ctRes && ctRes.rc === 0 && ctOpen), `open=${ctOpen}`);
+      add("multiplayer_wire_actions", "cartography_insert_map_slot0_c2s", Boolean(ctRes && ctRes.rc === 0 && ctClicks.some((c) => c.slot === 0)), `s0=${ctClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "cartography_insert_pane_slot1_c2s", Boolean(ctRes && ctRes.rc === 0 && ctClicks.some((c) => c.slot === 1)), `s1=${ctClicks.some((c) => c.slot === 1)}`);
+      add("multiplayer_wire_actions", "cartography_take_output_slot2_c2s", Boolean(ctRes && ctRes.rc === 0 && ctClicks.some((c) => c.slot === 2 && c.mode === 1)), `s2=${ctClicks.some((c) => c.slot === 2)}`);
+      add("multiplayer_wire_actions", "cartography_close_c2s", Boolean(ctRes && ctRes.rc === 0 && ctClose), `close=${ctClose}`);
+
+      // Round 29: Grindstone Disenchant (5)
+      const grRes = gameplayResults.get("gameplay_grindstone_disenchant");
+      const grC2s = grRes?.c2sPlay ?? [];
+      const grOpen = grC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const grClicks = grC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { slot: number; mode: number }[];
+      const grClose = grC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "grindstone_open_c2s", Boolean(grRes && grRes.rc === 0 && grOpen), `open=${grOpen}`);
+      add("multiplayer_wire_actions", "grindstone_input0_c2s", Boolean(grRes && grRes.rc === 0 && grClicks.some((c) => c.slot === 0)), `s0=${grClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "grindstone_input1_c2s", Boolean(grRes && grRes.rc === 0 && grClicks.some((c) => c.slot === 1)), `s1=${grClicks.some((c) => c.slot === 1)}`);
+      add("multiplayer_wire_actions", "grindstone_output2_c2s", Boolean(grRes && grRes.rc === 0 && grClicks.some((c) => c.slot === 2 && c.mode === 1)), `s2=${grClicks.some((c) => c.slot === 2)}`);
+      add("multiplayer_wire_actions", "grindstone_close_c2s", Boolean(grRes && grRes.rc === 0 && grClose), `close=${grClose}`);
+
+      // Round 30: Smithing Netherite Trim (6)
+      const smRes = gameplayResults.get("gameplay_smithing_netherite_trim");
+      const smC2s = smRes?.c2sPlay ?? [];
+      const smOpen = smC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const smClicks = smC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { slot: number; mode: number }[];
+      const smClose = smC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "smithing_open_c2s", Boolean(smRes && smRes.rc === 0 && smOpen), `open=${smOpen}`);
+      add("multiplayer_wire_actions", "smithing_template_slot0_c2s", Boolean(smRes && smRes.rc === 0 && smClicks.some((c) => c.slot === 0)), `s0=${smClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "smithing_armor_slot1_c2s", Boolean(smRes && smRes.rc === 0 && smClicks.some((c) => c.slot === 1)), `s1=${smClicks.some((c) => c.slot === 1)}`);
+      add("multiplayer_wire_actions", "smithing_material_slot2_c2s", Boolean(smRes && smRes.rc === 0 && smClicks.some((c) => c.slot === 2)), `s2=${smClicks.some((c) => c.slot === 2)}`);
+      add("multiplayer_wire_actions", "smithing_output_slot3_c2s", Boolean(smRes && smRes.rc === 0 && smClicks.some((c) => c.slot === 3 && c.mode === 1)), `s3=${smClicks.some((c) => c.slot === 3)}`);
+      add("multiplayer_wire_actions", "smithing_close_c2s", Boolean(smRes && smRes.rc === 0 && smClose), `close=${smClose}`);
+
+      // Round 31: 1.21 Crafter Redstone Slot Toggle (6)
+      const cfRes = gameplayResults.get("gameplay_crafter_redstone_toggle");
+      const cfC2s = cfRes?.c2sPlay ?? [];
+      const cfOpen = cfC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const cfClicks = cfC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { slot: number }[];
+      const cfBtn = cfC2s.filter((p) => p.id === 0x0d).map(parseBtnClick).some((b) => b && b.button === 4);
+      const cfClose = cfC2s.some((p) => p.id === 0x0f);
+      add("multiplayer_wire_actions", "crafter_open_c2s", Boolean(cfRes && cfRes.rc === 0 && cfOpen), `open=${cfOpen}`);
+      add("multiplayer_wire_actions", "crafter_fill_slot0_c2s", Boolean(cfRes && cfRes.rc === 0 && cfClicks.some((c) => c.slot === 0)), `s0=${cfClicks.some((c) => c.slot === 0)}`);
+      add("multiplayer_wire_actions", "crafter_fill_slot1_c2s", Boolean(cfRes && cfRes.rc === 0 && cfClicks.some((c) => c.slot === 1)), `s1=${cfClicks.some((c) => c.slot === 1)}`);
+      add("multiplayer_wire_actions", "crafter_fill_slot2_c2s", Boolean(cfRes && cfRes.rc === 0 && cfClicks.some((c) => c.slot === 2)), `s2=${cfClicks.some((c) => c.slot === 2)}`);
+      add("multiplayer_wire_actions", "crafter_toggle_btn4_c2s", Boolean(cfRes && cfRes.rc === 0 && cfBtn), `btn4=${cfBtn}`);
+      add("multiplayer_wire_actions", "crafter_close_c2s", Boolean(cfRes && cfRes.rc === 0 && cfClose), `close=${cfClose}`);
+
+      // Round 32: Multi-Mob Sprint-Jump Crit Combat Combo (8)
+      const mcRes = gameplayResults.get("gameplay_multi_mob_combat_combo");
+      const mcC2s = mcRes?.c2sPlay ?? [];
+      const mcHits = mcC2s.filter((p) => p.id === 0x16).map(parseInteract).filter((i) => i && i.kind === 1) as { eid: number }[];
+      const mcSlots = new Set(mcC2s.filter((p) => p.id === 0x2f && p.payload.length >= 2).map((p) => p.payload.readInt16BE(0)));
+      const mcSprint = mcC2s.filter((p) => p.id === 0x25).map(parsePlayerCommand).some((c) => c && c.action === 3);
+      const mcPos: [number, number, number][] = [];
+      for (const p of mcC2s) {
+        if ((p.id === 0x1a || p.id === 0x1b) && p.payload.length >= 24) {
+          mcPos.push([p.payload.readDoubleBE(0), p.payload.readDoubleBE(8), p.payload.readDoubleBE(16)]);
+        }
+      }
+      const mc0 = mcPos[0] ?? null;
+      const mcMaxY = mcPos.reduce((m, v) => Math.max(m, v[1]), -1e9);
+      add("multiplayer_wire_actions", "combo_sprint_start_c2s", Boolean(mcRes && mcRes.rc === 0 && mcSprint), `sprint=${mcSprint}`);
+      add("multiplayer_wire_actions", "combo_jump_crit_apex_y", Boolean(mcRes && mcRes.rc === 0 && mc0 && mcMaxY >= mc0[1] + 0.8), `dy=${mc0 ? (mcMaxY - mc0[1]).toFixed(3) : "none"}`);
+      add("multiplayer_wire_actions", "combo_hit_mob1_exact_eid", Boolean(mcRes && mcRes.rc === 0 && multiMobEids[0] !== undefined && mcHits.some((h) => h.eid === multiMobEids[0])), `e0=${multiMobEids[0]}`);
+      add("multiplayer_wire_actions", "combo_hit_mob2_exact_eid", Boolean(mcRes && mcRes.rc === 0 && multiMobEids[1] !== undefined && mcHits.some((h) => h.eid === multiMobEids[1])), `e1=${multiMobEids[1]}`);
+      add("multiplayer_wire_actions", "combo_hit_mob3_exact_eid", Boolean(mcRes && mcRes.rc === 0 && multiMobEids[2] !== undefined && mcHits.some((h) => h.eid === multiMobEids[2])), `e2=${multiMobEids[2]}`);
+      add("multiplayer_wire_actions", "combo_switch_weapons_0_1", Boolean(mcRes && mcRes.rc === 0 && mcSlots.has(0) && mcSlots.has(1)), `slots=${mcSlots.size}`);
+      add("multiplayer_wire_actions", "combo_3_swings_c2s", Boolean(mcRes && mcRes.rc === 0 && mcC2s.filter((p) => p.id === 0x36).length >= 3), `swings=${mcC2s.filter((p) => p.id === 0x36).length}`);
+      add("multiplayer_wire_actions", "combo_roundtrip_clean", Boolean(mcRes && mcRes.rc === 0 && mcRes.handshakeCompleted && mcHits.length >= 3), `rc=${mcRes?.rc ?? -1}`);
+
+      // Round 33: Nether Dimension Live Move, Look, Place, Break & Command (8)
+      const ndRes = gameplayResults.get("gameplay_nether_dimension_actions");
+      const ndC2s = ndRes?.c2sPlay ?? [];
+      const ndPos = ndC2s.filter((p) => p.id === 0x1a || p.id === 0x1b);
+      const ndRots = ndC2s.map(parseRot).filter(Boolean) as [number, number][];
+      const ndPlace = ndC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 32 && u.pos[1] === 69 && u.pos[2] === 6);
+      const ndDig = ndC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).some((a) => a && a.status === 0 && a.pos && a.pos[0] === 32 && a.pos[1] === 70 && a.pos[2] === 6);
+      const ndCmd = ndC2s.some((p) => p.id === 0x04 && parseStringField(p.payload) === "seed");
+      add("multiplayer_wire_actions", "nether_dim_confirm_tp_c2s", Boolean(ndRes && ndRes.rc === 0 && ndC2s.some((p) => p.id === 0x00)), `tp=${ndC2s.some((p) => p.id === 0x00)}`);
+      add("multiplayer_wire_actions", "nether_dim_walk_pos_c2s", Boolean(ndRes && ndRes.rc === 0 && ndPos.length >= 5), `pos=${ndPos.length}`);
+      add("multiplayer_wire_actions", "nether_dim_look_rot_c2s", Boolean(ndRes && ndRes.rc === 0 && ndRots.some((r) => Math.abs(r[0] - 90) <= 5)), `rots=${ndRots.length}`);
+      add("multiplayer_wire_actions", "nether_dim_place_block_c2s", Boolean(ndRes && ndRes.rc === 0 && ndPlace), `place=${ndPlace}`);
+      add("multiplayer_wire_actions", "nether_dim_break_block_c2s", Boolean(ndRes && ndRes.rc === 0 && ndDig), `dig=${ndDig}`);
+      add("multiplayer_wire_actions", "nether_dim_chat_cmd_c2s", Boolean(ndRes && ndRes.rc === 0 && ndCmd), `cmd=${ndCmd}`);
+      add("multiplayer_wire_actions", "nether_dim_uniform_eq_1", Boolean(ndRes && ndRes.rc === 0 && Math.round(ndRes.spy.frames[0]?.u?.dim ?? -1) === 1), `dim=${ndRes?.spy.frames[0]?.u?.dim ?? "none"}`);
+      add("multiplayer_wire_actions", "nether_dim_roundtrip_clean", Boolean(ndRes && ndRes.rc === 0 && ndRes.handshakeCompleted && ndPlace && ndDig && ndCmd), `rc=${ndRes?.rc ?? -1}`);
+
+      // Round 34: End Dimension Live Move, Look, Place, Break & Item Use (8)
+      const endActRes = gameplayResults.get("gameplay_end_dimension_actions");
+      const endActC2s = endActRes?.c2sPlay ?? [];
+      const endActPos = endActC2s.filter((p) => p.id === 0x1a || p.id === 0x1b);
+      const endActRots = endActC2s.map(parseRot).filter(Boolean) as [number, number][];
+      const endActPlace = endActC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 0 && u.pos[1] === 74 && u.pos[2] === 18);
+      const endActDig = endActC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).some((a) => a && a.status === 0 && a.pos && a.pos[0] === 0 && a.pos[1] === 75 && a.pos[2] === 18);
+      const endActUse = endActC2s.some((p) => p.id === 0x39);
+      add("multiplayer_wire_actions", "end_dim_confirm_tp_c2s", Boolean(endActRes && endActRes.rc === 0 && endActC2s.some((p) => p.id === 0x00)), `tp=${endActC2s.some((p) => p.id === 0x00)}`);
+      add("multiplayer_wire_actions", "end_dim_walk_pos_c2s", Boolean(endActRes && endActRes.rc === 0 && endActPos.length >= 5), `pos=${endActPos.length}`);
+      add("multiplayer_wire_actions", "end_dim_look_rot_c2s", Boolean(endActRes && endActRes.rc === 0 && endActRots.some((r) => Math.abs(Math.abs(r[0]) - 180) <= 5)), `rots=${endActRots.length}`);
+      add("multiplayer_wire_actions", "end_dim_place_block_c2s", Boolean(endActRes && endActRes.rc === 0 && endActPlace), `place=${endActPlace}`);
+      add("multiplayer_wire_actions", "end_dim_break_block_c2s", Boolean(endActRes && endActRes.rc === 0 && endActDig), `dig=${endActDig}`);
+      add("multiplayer_wire_actions", "end_dim_use_item_c2s", Boolean(endActRes && endActRes.rc === 0 && endActUse), `use=${endActUse}`);
+      add("multiplayer_wire_actions", "end_dim_uniform_eq_2", Boolean(endActRes && endActRes.rc === 0 && Math.round(endActRes.spy.frames[0]?.u?.dim ?? -1) === 2), `dim=${endActRes?.spy.frames[0]?.u?.dim ?? "none"}`);
+      add("multiplayer_wire_actions", "end_dim_roundtrip_clean", Boolean(endActRes && endActRes.rc === 0 && endActRes.handshakeCompleted && endActPlace && endActDig && endActUse), `rc=${endActRes?.rc ?? -1}`);
     }
 
     if (!hasSceneFilter || wantScenes.has("nether_dimension")) {
