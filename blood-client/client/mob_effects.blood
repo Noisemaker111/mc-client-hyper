@@ -10,12 +10,14 @@ pub const MOB_EFFECT_FIRE_RESISTANCE: i32 = 11
 pub const MOB_EFFECT_BLINDNESS: i32 = 14
 pub const MOB_EFFECT_DARKNESS: i32 = 32
 
-/// Active status-effect bitmask tracked on the local player entity (`0..63`), plus `speed_amp`
+/// Active status-effect bitmask tracked on the local player entity (`0..63`), plus `icon_mask`
+/// (`ClientboundUpdateMobEffectPacket.FLAG_SHOW_ICON = 0x04` for `Gui.renderEffects`) and `speed_amp`
 /// (`-1` when inactive) for Mojang `AbstractClientPlayer.getFieldOfViewModifier` Speed I/II FOV.
-/// @derived net/minecraft/world/entity/LivingEntity
+/// @derived net/minecraft/world/entity/LivingEntity & net/minecraft/client/gui/Gui.renderEffects
 @derive(Copy, Eq)
 pub struct MobEffectsState {
     pub mask: u64,
+    pub icon_mask: u64,
     pub speed_amp: i8,
     pub slowness_amp: i8,
     pub absorption_amp: i8,
@@ -24,36 +26,48 @@ pub struct MobEffectsState {
 /// Empty status-effect set.
 /// @derived net/minecraft/world/entity/LivingEntity
 pub fn MobEffectsState.empty() -> MobEffectsState {
-    MobEffectsState { mask: 0u64, speed_amp: -1i8, slowness_amp: -1i8, absorption_amp: -1i8 }
+    MobEffectsState { mask: 0u64, icon_mask: 0u64, speed_amp: -1i8, slowness_amp: -1i8, absorption_amp: -1i8 }
 }
 
 /// Returns `true` when `effect_id` is currently active on the local player.
 /// @derived net/minecraft/world/entity/LivingEntity.hasEffect
 pub fn MobEffectsState.has(st: MobEffectsState, effect_id: i32) -> bool {
     if effect_id < 0 || effect_id >= 64 { return false }
-    (st.mask & (1u64 << effect_id.to_u64())) != 0u64
+    (st.mask & (1u64 << eff_id_bit(effect_id))) != 0u64
 }
 
+priv fn eff_id_bit(effect_id: i32) -> u64 { effect_id.to_u64() }
+
 /// Decodes Protocol 767 `ClientboundUpdateMobEffectPacket (0x76)` and updates `st` if it targets `self_eid`.
+/// Tracks `FLAG_SHOW_ICON (0x04)` in `st.icon_mask` per `Gui.renderEffects` (`MobEffectInstance.showIcon()`).
 /// @derived net/minecraft/network/protocol/game/ClientboundUpdateMobEffectPacket
 pub fn apply_update_mob_effect_1211(raw: [u8], self_eid: i32, mut st: MobEffectsState) {
     let .Ok((eid, p1)) = try mc_read_varint(raw, 0u64) else { return }
     if self_eid != 0 && eid != self_eid { return }
     let .Ok((eff_id, p2)) = try mc_read_varint(raw, p1) else { return }
     if eff_id >= 0 && eff_id < 64 {
-        st.mask = st.mask | (1u64 << eff_id.to_u64())
-        if eff_id == MOB_EFFECT_SPEED {
-            if (try mc_read_varint(raw, p2)) is .Ok((amp, _p3)) {
-                st.speed_amp = if amp < 0 { 0i8 } else if amp > 127 { 127i8 } else { amp.to_i8() }
+        let bit = 1u64 << eff_id.to_u64()
+        st.mask = st.mask | bit
+        let show_icon = true
+        if (try mc_read_varint(raw, p2)) is .Ok((amp, p3)) {
+            let amp8 = if amp < 0 { 0i8 } else if amp > 127 { 127i8 } else { amp.to_i8() }
+            if eff_id == MOB_EFFECT_SPEED {
+                st.speed_amp = amp8
+            } else if eff_id == 1 {
+                st.slowness_amp = amp8
+            } else if eff_id == 21 {
+                st.absorption_amp = amp8
             }
-        } else if eff_id == 1 {
-            if (try mc_read_varint(raw, p2)) is .Ok((amp, _p3)) {
-                st.slowness_amp = if amp < 0 { 0i8 } else if amp > 127 { 127i8 } else { amp.to_i8() }
+            if (try mc_read_varint(raw, p3)) is .Ok((_dur, p4)) {
+                if p4 < raw.len() {
+                    show_icon = (raw[p4] & 0x04u8) != 0u8
+                }
             }
-        } else if eff_id == 21 {
-            if (try mc_read_varint(raw, p2)) is .Ok((amp, _p3)) {
-                st.absorption_amp = if amp < 0 { 0i8 } else if amp > 127 { 127i8 } else { amp.to_i8() }
-            }
+        }
+        if show_icon {
+            st.icon_mask = st.icon_mask | bit
+        } else {
+            st.icon_mask = st.icon_mask & (bit ^ 0xffffffffffffffffu64)
         }
     }
 }
@@ -65,7 +79,9 @@ pub fn apply_remove_mob_effect_1211(raw: [u8], self_eid: i32, mut st: MobEffects
     if self_eid != 0 && eid != self_eid { return }
     let .Ok((eff_id, _p2)) = try mc_read_varint(raw, p1) else { return }
     if eff_id >= 0 && eff_id < 64 {
-        st.mask = st.mask & ((1u64 << eff_id.to_u64()) ^ 0xffffffffffffffffu64)
+        let clear = (1u64 << eff_id.to_u64()) ^ 0xffffffffffffffffu64
+        st.mask = st.mask & clear
+        st.icon_mask = st.icon_mask & clear
         if eff_id == MOB_EFFECT_SPEED {
             st.speed_amp = -1i8
         } else if eff_id == 1 {
