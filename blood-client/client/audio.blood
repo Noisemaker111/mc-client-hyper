@@ -2,12 +2,8 @@
 /// Discovers local Minecraft asset indexes (`~/.mmt/client/assets` or `~/.minecraft/assets`),
 /// resolves real `.ogg` hashes (`step/grass1`, `step/stone1`, `dig/grass1`, `dig/stone1`,
 /// `block/chest/open`, `ambient/nether/basalt_deltas/active1`) via pure-Blood `std.json.Cursor`,
-/// and decodes them silently into 16-bit signed PCM via `stb_vorbis` (never plays audio unattended).
+/// and decodes them silently into 16-bit signed PCM in pure Blood (`vorbis.blood`, never plays audio unattended).
 namespace voxel_client
-
-pub extern service VorbisHost {
-    fn decode_pcm16(ogg: [u8], mut out_pcm: [u8], mut out_meta: [u8]) -> i32 = "mc_vorbis_decode_pcm16"
-}
 
 @derive(Copy, Eq, Show)
 pub enum AudioError {
@@ -76,7 +72,6 @@ pub fn has_ogg_magic(ogg: [u8]) -> bool {
 /// Decodes Ogg Vorbis `.ogg` bytes into silent PCM waveform stats (computed in pure Blood).
 /// @derived net/minecraft/client/sounds/JOrbisAudioStream & net/minecraft/client/multiplayer/ClientLevel
 pub fn decode_ogg_vorbis_stats(ogg: [u8]) -> VorbisPcmStats
-    needs { VorbisHost }
     fails { AudioError }
 {
     let (pcm, sr, ch, written, total_frames) = decode_ogg_vorbis_pcm16(ogg, 480_000u64)?
@@ -124,31 +119,15 @@ pub fn decode_ogg_vorbis_stats(ogg: [u8]) -> VorbisPcmStats
 /// Decodes Ogg Vorbis `.ogg` bytes into 16-bit PCM samples.
 /// @derived net/minecraft/client/sounds/JOrbisAudioStream & net/minecraft/client/multiplayer/ClientLevel
 pub fn decode_ogg_vorbis_pcm16(ogg: [u8], max_frames: u64) -> (Vec<u8>, u32, u32, u32, u32)
-    needs { VorbisHost }
     fails { AudioError }
 {
     if !has_ogg_magic(ogg) {
         fail .InvalidOgg
     }
-    let cap_bytes = max_frames * 4u64 // up to stereo 16-bit
-    let pcm_buf: Vec<u8> = Vec.filled<u8>(cap_bytes, 0u8)
-    let meta_buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
-    let rc = VorbisHost.decode_pcm16(
-        ogg,
-        mut pcm_buf.items.slice_mut(0u64, cap_bytes),
-        mut meta_buf.items.slice_mut(0u64, 16u64),
-    )
-    if rc != 0 {
+    let .Some(res) = vorbis_decode_ogg_pcm16_pure(ogg, max_frames) else {
         fail .DecodeFailed
     }
-    let m = meta_buf.view_of()
-    let sr = read_u32_le_aud(m, 0u64)
-    let ch = read_u32_le_aud(m, 4u64)
-    let written = read_u32_le_aud(m, 8u64)
-    let total = read_u32_le_aud(m, 12u64)
-    let used_bytes = written.to_u64() * ch.to_u64() * 2u64
-    let trimmed = if used_bytes < pcm_buf.len() { pcm_buf.slice(0u64, used_bytes) } else { pcm_buf }
-    (trimmed, sr, ch, written, total)
+    res
 }
 
 /// Pure-Blood Vanilla 1.21.1 3D spatial sound attenuation & stereo panning (`SoundEngine.calculateVolume`).
@@ -422,7 +401,7 @@ pub fn discover_mc_assets_index(explicit_assets_dir: str) -> Option<(str, str)>
 /// Verifies real local Mojang `.ogg` sounds by decoding into silent PCM stats.
 /// @derived net/minecraft/client/sounds/SoundManager & net/minecraft/client/multiplayer/ClientLevel
 pub fn verify_local_mojang_ogg_sounds(explicit_assets_dir: str) -> Option<AudioVerifyReport>
-    needs { std.sys.Env, std.sys.Fs, VorbisHost }
+    needs { std.sys.Env, std.sys.Fs }
 {
     let .Some((root, index_file)) = discover_mc_assets_index(explicit_assets_dir) else {
         return .None
@@ -473,7 +452,7 @@ pub struct InteractiveSoundBank {
 /// Decodes one Mojang `.ogg` asset key into a stereo 16-bit RIFF/WAVE buffer (empty if missing).
 /// @derived net/minecraft/client/sounds/SoundBufferLibrary
 priv fn decode_mojang_ogg_to_wav(root: str, hashes: Map<str, str>, key: str) -> Vec<u8>
-    needs { std.sys.Fs, VorbisHost }
+    needs { std.sys.Fs }
 {
     let .Some(h) = hashes.lookup(key) else { return [] }
     if h.len() < 4u64 { return [] }
@@ -489,7 +468,7 @@ priv fn decode_mojang_ogg_to_wav(root: str, hashes: Map<str, str>, key: str) -> 
 /// Loads real Mojang `.ogg` block/chest sounds into memory as RIFF/WAVE buffers for interactive `--window` play.
 /// @derived net/minecraft/client/sounds/SoundManager & net/minecraft/client/sounds/SoundEngine
 pub fn load_interactive_sound_bank() -> InteractiveSoundBank
-    needs { std.sys.Env, std.sys.Fs, VorbisHost }
+    needs { std.sys.Env, std.sys.Fs }
 {
     let empty = InteractiveSoundBank { dig_stone_wav: [], dig_grass_wav: [], chest_open_wav: [], loaded_count: 0u64 }
     let .Some((root, index_file)) = discover_mc_assets_index("") else { return empty }

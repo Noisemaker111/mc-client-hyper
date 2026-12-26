@@ -1207,16 +1207,28 @@ test "silent Ogg Vorbis audio asset-index parser, invalid-magic rejection, and r
     assert found.lookup("minecraft/sounds/step/grass1.ogg") == .Some("6d68d6671234567890abcdef")
     assert found.lookup("minecraft/sounds/block/chest/open.ogg") == .Some("cad8f949abcdef0123456789")
 
-    // 2. Reject invalid non-OggS bytes cleanly via VorbisHost
+    // 2. Reject invalid non-OggS bytes cleanly in pure Blood
     let bad: Vec<u8> = Vec.filled<u8>(64u64, 0x41u8)
     assert !has_ogg_magic(bad.view_of())
-    provide { VorbisHost } {
-        let bad_res = try decode_ogg_vorbis_stats(bad.view_of())
-        assert bad_res == .Err(.InvalidOgg)
+    let bad_res = try decode_ogg_vorbis_stats(bad.view_of())
+    assert bad_res == .Err(.InvalidOgg)
+
+    // 3. Verify pure-Blood IMDCT exactness against the direct mathematical definition.
+    let spec: Vec<f32> = Vec.filled<f32>(32u64, 0.0f32)
+    for k in 0u64..32u64 { spec[k] = ((k.to_i32() * 7 - 11) % 13).to_f32() * 0.1f32 }
+    let fast_y = vorbis_imdct(spec.view_of(), 64u64)
+    let pi = 3.14159265358979323846
+    for t in 0u64..64u64 {
+        let ref_v: f64 = 0.0
+        for k in 0u64..32u64 {
+            ref_v += spec[k].to_f64() * std.f64.cos(2.0 * pi / 64.0 * (t.to_f64() + 0.5 + 16.0) * (k.to_f64() + 0.5))
+        }
+        let diff = fast_y[t].to_f64() - ref_v
+        assert diff > -0.001 && diff < 0.001
     }
 
-    // 3. When real local Minecraft `.ogg` assets exist on disk, verify silent 16-bit PCM decoding end-to-end!
-    provide { std.sys.Host, VorbisHost } {
+    // 4. When real local Minecraft `.ogg` assets exist on disk, verify pure-Blood 16-bit PCM decoding end-to-end!
+    provide { std.sys.Host } {
         if verify_local_mojang_ogg_sounds("") is .Some(rep) {
             assert rep.entries.len() >= 5u64
             for i in 0u64..rep.entries.len() {
