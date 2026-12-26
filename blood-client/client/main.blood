@@ -114,13 +114,23 @@ pub fn resolve_held_item_synced(
 
 priv fn upload_held_viewmodel_opt(
     cam: Camera, world: VoxelWorld, reg: BakedRegistry, item_opt: Option<HeldItemKind>,
-    walk_bob_phase: f32, walk_bob_amp: f32, swing_progress: f32,
+    walk_bob_phase: f32, walk_bob_amp: f32, swing_progress: f32, has_offhand_shield: bool,
 ) -> u64 needs { WgpuHost } {
-    if item_opt is .Some(item) {
-        return upload_held_viewmodel(cam, world, reg, item, walk_bob_phase, walk_bob_amp, swing_progress)
-    }
     let (sl, bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
-    let vm = build_first_person_right_arm_mesh(cam, walk_bob_phase, walk_bob_amp, swing_progress, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+    let sky8 = vanilla_light_to_u8(sl.to_f32())
+    let blk8 = vanilla_light_to_u8(bl.to_f32())
+    let vm = if item_opt is .Some(item) {
+        build_held_viewmodel_mesh(cam, item, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8, reg)
+    } else {
+        build_first_person_right_arm_mesh(cam, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8)
+    }
+    if has_offhand_shield {
+        append_first_person_offhand_shield(mut vm, cam, sky8, blk8)
+    }
+    if vm.indices.len() == 0u64 {
+        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
+        return 0u64
+    }
     let vb = pack_vertices_bytes(vm.vertices.view_of())
     let (ib, is_u16) = pack_indices_compact(vm.indices.view_of(), vm.vertices.len())
     let _ = WgpuHost.upload_mesh_slot(VIEWMODEL_GPU_SLOT, vb.view_of(), ib.view_of(), vm.indices.len().to_u32(), is_u16)
@@ -865,7 +875,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         .None => HeldLightParams.none(),
     }
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
-    let vm_tris = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing)
+    let has_offhand_shield = live_container.player_slots.len() > 45u64 && live_container.player_slots[45u64].item_id == 1_162
+    let vm_tris = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield)
 
     // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
     let effective_tod: i64 = if time_of_day_override >= 0i64 {
@@ -877,7 +888,17 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
     let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let eye_in_water = eye_blk >= 80u16 && eye_blk <= 95u16
-    if eye_in_water { cam.fov_y_rad = 1.0471976f32 } else if got_hp && live_health <= 0.0f32 { cam.fov_y_rad = 1.15039f32 }
+    let eye_in_lava = eye_blk >= 96u16 && eye_blk <= 111u16
+    let eye_in_portal = eye_blk == 5_864u16 || eye_blk == 5_865u16
+    if eye_in_water || eye_in_lava {
+        cam.fov_y_rad = 1.0471976f32
+    } else if got_hp && live_health <= 0.0f32 {
+        cam.fov_y_rad = 1.1810f32
+    } else if live_mob_effects.has(MOB_EFFECT_SPEED) {
+        cam.fov_y_rad = 1.3400f32
+    } else if eye_in_portal {
+        cam.fov_y_rad = 1.2150f32
+    }
     let use_dynamic_sky = time_of_day_override >= 0i64 || got_wire_time
     let sky = compute_sky_cycle(effective_tod, live_rain_level)
     sky.sky_light_scale = (compute_vanilla_sky_darken(active_dim, effective_tod, live_rain_level, live_thunder_level) * 0.95f32 + 0.05f32) * (if live_boss_bar.active && (live_boss_bar.flags & 1u8) != 0u8 { 0.90f32 } else { 1.0f32 })
@@ -885,6 +906,11 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let rd_chunks = if live_server_vd >= 2u32 && live_server_vd <= 32u32 { live_server_vd } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
     let atmo0 = apply_vanilla_atmosphere_to_gpu(dimension_atmosphere_with_time(active_dim, eye_bi, sky), active_dim, eye_bi, effective_tod, live_rain_level, live_thunder_level, rd_chunks)
     let (atmo, uw_fs, uw_fe, sr_r, sr_g, sr_b, sr_a) = apply_camera_fog_and_underwater(atmo0, active_dim, eye_bi, effective_tod, rd_chunks, cam.forward().x, eye_in_water)
+    if eye_in_water && live_mob_effects.has(MOB_EFFECT_NIGHT_VISION) {
+        atmo.fog_r = 0.0448f32; atmo.fog_g = 0.0914f32; atmo.fog_b = 0.536f32
+        atmo.sky_zenith_r = 0.0448f32; atmo.sky_zenith_g = 0.0914f32; atmo.sky_zenith_b = 0.536f32
+        uw_fe = 40.32f32
+    }
     if sr_a > 0.001f32 { sky.twilight_factor = sr_a; sky.sun_tint_r = sr_r; sky.sun_tint_g = sr_g; sky.sun_tint_b = sr_b }
     if !enable_shadows { atmo.shadow_strength = 0.0f32 }
     let use_shadows = enable_shadows && atmo.shadow_strength > 0.001f32
@@ -1393,7 +1419,8 @@ priv fn run_interactive_window_client(
             .Some(hi) => compute_held_light_params(cam, hi, conn.container.hotbar_item(selected_slot)),
             .None => HeldLightParams.none(),
         }
-        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress)
+        let has_offhand_shield = conn.container.player_slots.len() > 45u64 && conn.container.player_slots[45u64].item_id == 1_162
+        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield)
 
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
             last_pos_send_ns = now
@@ -1499,7 +1526,7 @@ pub fn main() -> u8 {
         let look_csv: str = ""
         let sun_csv: str = ""
         let time_of_day_override: i64 = -1i64
-        let selected_slot: u32 = 2u32
+        let selected_slot: u32 = 0u32
         let held_tool_name: str = ""
         let crack_stage_in: i32 = -1
         let armor_override: i32 = -1
