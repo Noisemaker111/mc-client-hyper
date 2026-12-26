@@ -536,8 +536,8 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
         let sx = if et == ENTITY_TYPE_ELDER_GUARDIAN { ENTITY_SHEET_ELDER_GUARDIAN_X } else { ENTITY_SHEET_GUARDIAN_X }
         let sy = if et == ENTITY_TYPE_ELDER_GUARDIAN { ENTITY_SHEET_ELDER_GUARDIAN_Y } else { ENTITY_SHEET_GUARDIAN_Y }
         let p = extra_root_pose(ent, sc)
-        // Exact `GuardianModel.createBodyLayer` (bc 0..419): 5-box head + eye + 3-part tail + fin + 8 spikes.
-        let boxes: [[i32; 8]; 18] = [
+        // Exact `GuardianModel.createBodyLayer` (bc 0..419): 5-box head + eye + 3-part tail + fin + 12 rotated spikes.
+        let boxes: [[i32; 8]; 10] = [
             [0, 0, -6, 10, -8, 12, 12, 16],
             [0, 28, -8, 10, -6, 2, 12, 12],
             [0, 28, 6, 10, -6, 2, 12, 12],
@@ -548,16 +548,25 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
             [0, 54, -2, 14, 14, 3, 3, 7],
             [41, 32, -1, 15, 20, 2, 2, 6],
             [25, 19, 0, 11, 23, 1, 9, 9],
-            [0, 0, -9, 6, -9, 2, 9, 2],
-            [0, 0, 7, 6, -9, 2, 9, 2],
-            [0, 0, -9, 6, 7, 2, 9, 2],
-            [0, 0, 7, 6, 7, 2, 9, 2],
-            [0, 0, -1, 3, -9, 2, 9, 2],
-            [0, 0, -1, 3, 7, 2, 9, 2],
-            [0, 0, -9, 15, -1, 2, 9, 2],
-            [0, 0, 7, 15, -1, 2, 9, 2],
         ]
-        return emit_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+        let q = emit_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+        // Exact `GuardianModel.<clinit>` 12-spike tables (`SPIKE_X/Y/Z` & `SPIKE_X/Y/Z_ROT * PI`).
+        let sp_x: [f32; 12] = [0.0f32, 0.0f32, 8.0f32, -8.0f32, -8.0f32, 8.0f32, 8.0f32, -8.0f32, 0.0f32, 0.0f32, 8.0f32, -8.0f32]
+        let sp_y: [f32; 12] = [-8.0f32, -8.0f32, -8.0f32, -8.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 8.0f32, 8.0f32, 8.0f32, 8.0f32]
+        let sp_z: [f32; 12] = [8.0f32, -8.0f32, 0.0f32, 0.0f32, -8.0f32, -8.0f32, 8.0f32, 8.0f32, 8.0f32, -8.0f32, 0.0f32, 0.0f32]
+        let rx_pi: [f32; 12] = [1.75f32, 0.25f32, 0.0f32, 0.0f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 1.25f32, 0.75f32, 0.0f32, 0.0f32]
+        let ry_pi: [f32; 12] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.25f32, 1.75f32, 1.25f32, 0.75f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let rz_pi: [f32; 12] = [0.0f32, 0.0f32, 0.25f32, 1.75f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.75f32, 1.25f32]
+        let pi: f32 = 3.1415927f32
+        let inv16: f32 = 1.0f32 / 16.0f32
+        for si in 0u64..12u64 {
+            let sp = p.mul(Pose4.translation(sp_x[si] * inv16, (16.0f32 + sp_y[si]) * inv16, sp_z[si] * inv16))
+                .mul(Pose4.rot_z(rz_pi[si] * pi))
+                .mul(Pose4.rot_y(ry_pi[si] * pi))
+                .mul(Pose4.rot_x(rx_pi[si] * pi))
+            q += emit_extra_uv_box(mut verts, mut inds, sp, [0, 0, -1, -4, -1, 2, 9, 2], sx, sy, sky8, blk8, false)
+        }
+        return q
     }
     if et == ENTITY_TYPE_SHULKER {
         let p = extra_root_pose(ent, 1.0f32)
@@ -651,21 +660,53 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
         return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_SNOW_GOLEM_X, ENTITY_SHEET_SNOW_GOLEM_Y, sky8, blk8)
     }
     if et == ENTITY_TYPE_WOLF {
-        let boxes: [[i32; 8]; 2] = [
-            [18, 14, -3, 10, -5, 6, 6, 12],
-            [0, 0, -3, 10, -10, 6, 6, 4],
+        // Exact `WolfModel.createMeshDefinition`: head/ears/nose, rotated body + mane (`xRot = PI/2`), 4 legs, tail.
+        let boxes: [[i32; 8]; 8] = [
+            [0, 0, -3, 10, -9, 6, 6, 4],
+            [16, 14, -3, 8, -7, 2, 2, 1],
+            [16, 14, 1, 8, -7, 2, 2, 1],
+            [0, 10, -1, 13, -12, 3, 3, 4],
+            [0, 18, -2, 16, 6, 2, 8, 2],
+            [0, 18, 0, 16, 6, 2, 8, 2],
+            [0, 18, -2, 16, -5, 2, 8, 2],
+            [0, 18, 0, 16, -5, 2, 8, 2],
         ]
-        return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, sky8, blk8)
+        let q = emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, sky8, blk8)
+        let bp = p.mul(Pose4.translation(0.0f32, 14.0f32 / 16.0f32, 2.0f32 / 16.0f32)).mul(Pose4.rot_x(1.5707964f32))
+        let mp = p.mul(Pose4.translation(-1.0f32 / 16.0f32, 14.0f32 / 16.0f32, -3.0f32 / 16.0f32)).mul(Pose4.rot_x(1.5707964f32))
+        let tp = p.mul(Pose4.translation(-1.0f32 / 16.0f32, 12.0f32 / 16.0f32, 8.0f32 / 16.0f32)).mul(Pose4.rot_x(1.0f32))
+        q += emit_extra_uv_box(mut verts, mut inds, bp, [18, 14, -3, -2, -3, 6, 9, 6], ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, sky8, blk8, false)
+        q += emit_extra_uv_box(mut verts, mut inds, mp, [21, 0, -3, -3, -3, 8, 6, 7], ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, sky8, blk8, false)
+        return q + emit_extra_uv_box(mut verts, mut inds, tp, [9, 18, 0, 0, -1, 2, 8, 2], ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, sky8, blk8, false)
     }
     if et == ENTITY_TYPE_FOX {
-        let boxes: [[i32; 8]; 2] = [
-            [24, 15, -3, 12, -5, 6, 6, 11],
-            [1, 5, -4, 11, -10, 8, 6, 6],
+        // Exact `FoxModel.createBodyLayer`: head/ears/nose, rotated body + tail (`xRot = PI/2`), 4 legs.
+        let boxes: [[i32; 8]; 8] = [
+            [1, 5, -4, 14, -8, 8, 6, 6],
+            [8, 1, -4, 12, -7, 2, 2, 1],
+            [15, 1, 2, 12, -7, 2, 2, 1],
+            [6, 18, -2, 18, -11, 4, 2, 3],
+            [13, 24, -5, 18, 7, 2, 6, 2],
+            [4, 24, -1, 18, 7, 2, 6, 2],
+            [13, 24, -5, 18, 0, 2, 6, 2],
+            [4, 24, -1, 18, 0, 2, 6, 2],
         ]
-        return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, sky8, blk8)
+        let q = emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, sky8, blk8)
+        let bp = p.mul(Pose4.translation(0.0f32, 16.0f32 / 16.0f32, -6.0f32 / 16.0f32)).mul(Pose4.rot_x(1.5707964f32))
+        let tp = p.mul(Pose4.translation(-4.0f32 / 16.0f32, 17.0f32 / 16.0f32, 9.0f32 / 16.0f32)).mul(Pose4.rot_x(1.5707964f32))
+        q += emit_extra_uv_box(mut verts, mut inds, bp, [24, 15, -3, 3, -3, 6, 11, 6], ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, sky8, blk8, false)
+        return q + emit_extra_uv_box(mut verts, mut inds, tp, [30, 0, 2, 0, -1, 4, 9, 5], ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, sky8, blk8, false)
     }
     if et == ENTITY_TYPE_BEE {
-        return emit_extra_uv_box(mut verts, mut inds, p, [0, 0, -3, 14, -5, 7, 7, 10], ENTITY_SHEET_BEE_X, ENTITY_SHEET_BEE_Y, sky8, blk8, false)
+        // Exact `BeeModel.createBodyLayer`: body + antennae + wings.
+        let boxes: [[i32; 8]; 5] = [
+            [0, 0, -3, 15, -5, 7, 7, 10],
+            [2, 0, 1, 15, -8, 1, 2, 3],
+            [2, 3, -2, 15, -8, 1, 2, 3],
+            [0, 18, -10, 15, -3, 9, 1, 6],
+            [0, 18, 1, 15, -3, 9, 1, 6],
+        ]
+        return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_BEE_X, ENTITY_SHEET_BEE_Y, sky8, blk8)
     }
     if et == ENTITY_TYPE_WARDEN {
         let p = extra_root_pose(ent, 1.0f32)
