@@ -401,29 +401,36 @@ priv fn emit_ravager(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEnti
     q4 + emit_extra_uv_box(mut verts, mut inds, p_lh, [74, 55, 0, -14, -2, 2, 14, 4], ENTITY_SHEET_RAVAGER_X, ENTITY_SHEET_RAVAGER_Y, sky8, blk8, false)
 }
 
-/// Emits Slime (`SlimeModel`, outer cube + inner core) or Phantom (`PhantomModel`).
-/// @derived net/minecraft/client/model/SlimeModel & net/minecraft/client/model/PhantomModel
+/// Emits Slime inner core + eyes + mouth (`SlimeModel.createInnerBodyLayer`) or Phantom (`PhantomModel.createBodyLayer` + `PhantomRenderer.scale`).
+/// @derived net/minecraft/client/model/SlimeModel & net/minecraft/client/model/PhantomModel & net/minecraft/client/renderer/entity/PhantomRenderer.scale
 priv fn emit_slime_or_phantom(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
     let sz = ent.villager_prof & 0x3fu8
     if ent.entity_type == ENTITY_TYPE_SLIME {
+        // Exact `SlimeRenderer.scale` (`0.999f * size`) & `SlimeModel.createInnerBodyLayer` (bc 16..135).
+        // Translucent outer gelatin shell (`SlimeOuterLayer`) is emitted in `append_slime_outer_layer_mesh` (`BEAM_GPU_SLOT`).
         let sc = (if sz > 0u8 { sz.to_f32() } else { 1.0f32 }) * 0.999f32
         let p = extra_root_pose(ent, sc)
-        let boxes: [[i32; 8]; 2] = [
-            [0, 0, -4, 16, -4, 8, 8, 8],
+        let boxes: [[i32; 8]; 4] = [
             [0, 16, -3, 17, -3, 6, 6, 6],
+            [32, 0, -3, 18, -3, 2, 2, 2],
+            [32, 4, 1, 18, -3, 2, 2, 2],
+            [32, 8, 0, 21, -3, 1, 1, 1],
         ]
         return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, sky8, blk8)
     }
+    // Exact `PhantomRenderer.scale` (bc 6..35: `scale(1 + 0.15*size)` + `translate(0, 1.3125, 0.1875)`)
+    // & `PhantomModel.createBodyLayer` (bc 13..240).
     let psc = 1.0f32 + 0.15f32 * sz.to_f32()
-    let p = extra_root_pose(ent, psc)
-    let boxes: [[i32; 8]; 7] = [
-        [0, 8, -3, 16, -8, 5, 3, 9],
-        [0, 0, -4, 17, -13, 7, 3, 5],
-        [23, 12, 2, 16, -8, 6, 2, 9],
-        [16, 24, 8, 16, -8, 13, 1, 9],
-        [23, 12, -9, 16, -8, 6, 2, 9],
-        [16, 24, -22, 16, -8, 13, 1, 9],
-        [3, 20, -2, 16, 1, 3, 2, 6],
+    let p = extra_root_pose(ent, psc).mul(Pose4.translation(0.0f32, 1.3125f32, 0.1875f32))
+    let boxes: [[i32; 8]; 8] = [
+        [0, 8, -3, -2, -8, 5, 3, 9],
+        [0, 0, -4, -1, -13, 7, 3, 5],
+        [23, 12, 2, -2, -8, 6, 2, 9],
+        [16, 24, 8, -2, -8, 13, 1, 9],
+        [23, 12, -9, -2, -8, 6, 2, 9],
+        [16, 24, -22, -2, -8, 13, 1, 9],
+        [3, 20, -2, -2, 1, 3, 2, 6],
+        [4, 29, -1, -1, 7, 1, 1, 6],
     ]
     emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, sky8, blk8)
 }
@@ -796,13 +803,26 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
         return push_extra_quad(mut verts, mut inds, (ex - r, ey + r, ez + 0.06f32), (ex + r, ey + r, ez + 0.06f32), (ex + r, ey - r, ez + 0.06f32), (ex - r, ey - r, ez + 0.06f32), SPRITE_ITEM_FRAME_X, SPRITE_ITEM_FRAME_Y, 0, 0, 16, 16, 1.0f32, sky8, b8, true)
     }
     if et == ENTITY_TYPE_CAT || et == ENTITY_TYPE_OCELOT {
-        let sx = if et == ENTITY_TYPE_OCELOT { ENTITY_SHEET_OCELOT_X } else { ENTITY_SHEET_CAT_X }
-        let sy = if et == ENTITY_TYPE_OCELOT { ENTITY_SHEET_OCELOT_Y } else { ENTITY_SHEET_CAT_Y }
-        let boxes: [[i32; 8]; 2] = [
+        // Exact Vanilla `CatRenderer.scale` (`0.8f`) vs `OcelotRenderer` (`1.0f`) & `OcelotModel.createBodyMesh`.
+        let is_ocelot = et == ENTITY_TYPE_OCELOT
+        let sx = if is_ocelot { ENTITY_SHEET_OCELOT_X } else { ENTITY_SHEET_CAT_X }
+        let sy = if is_ocelot { ENTITY_SHEET_OCELOT_Y } else { ENTITY_SHEET_CAT_Y }
+        let cp = extra_root_pose(ent, if is_ocelot { 1.0f32 } else { 0.8f32 })
+        let boxes: [[i32; 8]; 9] = [
+            // head + nose + ears (pivot y=15, z=-9)
+            [0, 0, -2, 13, -12, 5, 4, 5],
+            [0, 24, -1, 15, -13, 3, 2, 2],
+            [0, 10, -2, 12, -9, 1, 1, 2],
+            [6, 10, 1, 12, -9, 1, 1, 2],
+            // body (y=12, z=-10, rotated xRot=PI/2 -> horizontal 4x6x16)
             [20, 0, -2, 14, -6, 4, 6, 16],
-            [0, 0, -2, 13, -10, 5, 4, 5],
+            // 4 legs (back y=18 z=5 2x6x2, front y=14 z=-5 2x10x2)
+            [8, 13, -2, 18, 4, 2, 6, 2],
+            [8, 13, 0, 18, 4, 2, 6, 2],
+            [40, 0, -2, 14, -6, 2, 10, 2],
+            [40, 0, 0, 14, -6, 2, 10, 2],
         ]
-        return emit_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+        return emit_box_list(mut verts, mut inds, cp, boxes, sx, sy, sky8, blk8)
     }
     if et == ENTITY_TYPE_PARROT {
         let boxes: [[i32; 8]; 2] = [
@@ -858,8 +878,9 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
 }
 
 /// Appends first-person left-hand offhand Shield (`ShieldModel`, `12x22x1` plate + `2x6x6` handle)
-/// textured from `entity/shield_base_nopattern.png` when offhand slot `45` holds `minecraft:shield (1162)`.
-/// @derived net/minecraft/client/model/ShieldModel & net/minecraft/client/renderer/ItemInHandRenderer
+/// textured from `entity/shield_base_nopattern.png` using exact `ItemInHandRenderer.applyItemArmTransform(LEFT)`
+/// + `assets/minecraft/models/item/shield.json` `firstperson_lefthand` + `ItemRenderer.render` + `BlockEntityWithoutLevelRenderer`.
+/// @derived net/minecraft/client/model/ShieldModel & net/minecraft/client/renderer/BlockEntityWithoutLevelRenderer.renderByItem
 pub fn append_first_person_offhand_shield(
     mut vm: ChunkMesh,
     cam: Camera,
@@ -868,17 +889,23 @@ pub fn append_first_person_offhand_shield(
 ) {
     let d2r: f32 = 0.0174532925f32
     let p = Pose4.from_camera(cam)
-        .mul(Pose4.translation(-0.52f32, -0.46f32, -0.78f32))
-        .mul(Pose4.rot_y(180.0f32 * d2r))
-        .mul(Pose4.scaling(0.48f32, -0.48f32, 0.48f32))
-    let q = emit_extra_uv_box(mut vm.vertices, mut vm.indices, p, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, true)
-    vm.raw_exposed_faces += q
-    vm.greedy_quads += q
+        .mul(Pose4.translation(-0.56f32, -0.52f32, -0.72f32))
+        .mul(Pose4.translation(-10.0f32 / 16.0f32, 0.0f32, -10.0f32 / 16.0f32))
+        .mul(Pose4.rot_y(-180.0f32 * d2r))
+        .mul(Pose4.rot_z(-5.0f32 * d2r))
+        .mul(Pose4.scaling(1.25f32, 1.25f32, 1.25f32))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        .mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
+    let q0 = emit_extra_uv_box(mut vm.vertices, mut vm.indices, p, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, true)
+    let q1 = emit_extra_uv_box(mut vm.vertices, mut vm.indices, p, [26, 0, -1, -3, -1, 2, 6, 6], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, true)
+    vm.raw_exposed_faces += q0 + q1
+    vm.greedy_quads += q0 + q1
 }
 
 /// Appends Mojang's authentic first-person main-hand `ShieldModel` (`entity/shield_base_nopattern.png`),
-/// raised into the Vanilla `shield_blocking.json` pose when `blocking` is true.
-/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderArmWithItem & assets/minecraft/models/item/shield_blocking.json
+/// using exact `ItemInHandRenderer.applyItemArmTransform(RIGHT)` + `shield.json` / `shield_blocking.json`
+/// `firstperson_righthand` + `ItemRenderer.render` `translate(-0.5)` + `BlockEntityWithoutLevelRenderer` `scale(1,-1,-1)`.
+/// @derived net/minecraft/client/renderer/BlockEntityWithoutLevelRenderer.renderByItem & assets/minecraft/models/item/shield_blocking.json
 pub fn append_first_person_mainhand_shield(
     mut vm: ChunkMesh,
     cam: Camera,
@@ -887,18 +914,22 @@ pub fn append_first_person_mainhand_shield(
     blk8: u8,
 ) {
     let d2r: f32 = 0.0174532925f32
-    let tx: f32 = if blocking { 0.165f32 } else { 0.52f32 }
-    let ty: f32 = if blocking { -0.26f32 } else { -0.46f32 }
-    let tz: f32 = if blocking { -0.42f32 } else { -0.78f32 }
-    let ry: f32 = if blocking { 172.0f32 } else { 180.0f32 }
-    let sc: f32 = if blocking { 0.42f32 } else { 0.48f32 }
+    let tx: f32 = if blocking { -15.0f32 / 16.0f32 } else { -10.0f32 / 16.0f32 }
+    let ty: f32 = if blocking { 5.0f32 / 16.0f32 } else { 2.0f32 / 16.0f32 }
+    let tz: f32 = if blocking { -11.0f32 / 16.0f32 } else { -10.0f32 / 16.0f32 }
+    let rz: f32 = if blocking { -5.0f32 } else { 5.0f32 }
     let p = Pose4.from_camera(cam)
+        .mul(Pose4.translation(0.56f32, -0.52f32, -0.72f32))
         .mul(Pose4.translation(tx, ty, tz))
-        .mul(Pose4.rot_y(ry * d2r))
-        .mul(Pose4.scaling(sc, -sc, sc))
-    let q = emit_extra_uv_box(mut vm.vertices, mut vm.indices, p, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, true)
-    vm.raw_exposed_faces += q
-    vm.greedy_quads += q
+        .mul(Pose4.rot_y(180.0f32 * d2r))
+        .mul(Pose4.rot_z(rz * d2r))
+        .mul(Pose4.scaling(1.25f32, 1.25f32, 1.25f32))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        .mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
+    let q0 = emit_extra_uv_box(mut vm.vertices, mut vm.indices, p, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, true)
+    let q1 = emit_extra_uv_box(mut vm.vertices, mut vm.indices, p, [26, 0, -1, -3, -1, 2, 6, 6], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, true)
+    vm.raw_exposed_faces += q0 + q1
+    vm.greedy_quads += q0 + q1
 }
 
 /// Appends GPU geometry for tracked Vanilla 1.21.1 extra mobs (Sniffer, Camel, Armadillo, Slime,
@@ -1069,6 +1100,29 @@ pub fn append_beacon_beams_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
                 }
             }
         }
+    }
+}
+
+/// Appends translucent `SlimeOuterLayer` (`SlimeModel.createOuterBodyLayer`: `[-4, 16, -4, 8, 8, 8]`)
+/// into the translucent entity pass (`BEAM_GPU_SLOT`) so the inner core and eyes remain visible inside.
+/// @derived net/minecraft/client/renderer/entity/layers/SlimeOuterLayer & net/minecraft/client/model/SlimeModel.createOuterBodyLayer
+pub fn append_slime_outer_layer_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_SLIME { continue }
+        let bx = floor_f32_to_i32(ent.x.to_f32())
+        let by = floor_f32_to_i32(ent.y.to_f32() + 0.5f32)
+        let bz = floor_f32_to_i32(ent.z.to_f32())
+        let (sl, bl) = world.get_light(bx, by, bz)
+        let sky8 = vanilla_light_to_u8(sl.to_f32())
+        let blk8 = vanilla_light_to_u8(bl.to_f32())
+        let sz = ent.villager_prof & 0x3fu8
+        let sc = (if sz > 0u8 { sz.to_f32() } else { 1.0f32 }) * 0.999f32
+        let p = extra_root_pose(ent, sc)
+        let q = emit_extra_uv_box(mut mesh.vertices, mut mesh.indices, p, [0, 0, -4, 16, -4, 8, 8, 8], ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, sky8, blk8, false)
+        mesh.raw_exposed_faces += q
+        mesh.greedy_quads += q
     }
 }
 
