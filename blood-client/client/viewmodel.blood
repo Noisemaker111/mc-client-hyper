@@ -453,15 +453,25 @@ pub fn Pose4.transform_pt(p: Pose4, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
 }
 
 /// Right-handed camera-space (`+X = right, +Y = up, -Z = forward`) to world-space frame.
-/// @derived net/minecraft/client/renderer/GameRenderer.renderItemInHand
+/// Compensates `right`/`up` by `tan(cam.fov_y_rad / 2) / tan(35 deg)` so `VIEWMODEL_GPU_SLOT`
+/// projects at Vanilla's fixed 70 deg hand FOV (`GameRenderer.getFov(..., false)`) even when
+/// Speed/Slowness/Bow modifies world `u.vp`.
+/// @derived net/minecraft/client/renderer/GameRenderer.renderItemInHand & net/minecraft/client/renderer/GameRenderer.getFov
 pub fn Pose4.from_camera(cam: Camera) -> Pose4 {
     let fwd = cam.forward()
     let right = fwd.cross(math.Vec3.Y).normalize_or_zero()
     let up = right.cross(fwd).normalize_or_zero()
+    let hand_half_rad: f32 = 35.0f32 * 0.0174532925f32
+    let world_half_rad: f32 = cam.fov_y_rad * 0.5f32
+    let k: f32 = if world_half_rad > 0.05f32 && (world_half_rad - hand_half_rad).abs() > 0.001f32 {
+        std.f32.tan(world_half_rad) / std.f32.tan(hand_half_rad)
+    } else {
+        1.0f32
+    }
     Pose4 {
-        m00: right.x, m01: up.x, m02: -fwd.x, m03: cam.position.x,
-        m10: right.y, m11: up.y, m12: -fwd.y, m13: cam.position.y,
-        m20: right.z, m21: up.z, m22: -fwd.z, m23: cam.position.z,
+        m00: right.x * k, m01: up.x * k, m02: -fwd.x, m03: cam.position.x,
+        m10: right.y * k, m11: up.y * k, m12: -fwd.y, m13: cam.position.y,
+        m20: right.z * k, m21: up.z * k, m22: -fwd.z, m23: cam.position.z,
     }
 }
 

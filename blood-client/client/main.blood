@@ -893,30 +893,10 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         }
     }
 
-    // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
-    let no_tool_tiles: [u32] = []
-    let held_item_opt = resolve_held_item_synced(selected_slot, live_container, no_tool_tiles)
-    let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
-    let has_offhand_shield = live_container.player_slots.len() > 45u64 && live_container.player_slots[45u64].item_id == 1_162
-    let offhand_item_id = if live_container.player_slots.len() > 45u64 && !live_container.player_slots[45u64].is_empty() { live_container.player_slots[45u64].item_id } else { 0 }
-    let (offhand_tool_tile, _off_blk) = if offhand_item_id > 0 && !has_offhand_shield { vanilla_item_visual(offhand_item_id) } else { (0u32, 0u16) }
-    let has_mainhand_shield = live_container.hotbar_item(selected_slot).item_id == 1_162
+    // Apply world-only FOV modifiers (Speed/Slowness/Bow/Spyglass/Death) BEFORE building the
+    // first-person viewmodel so `Pose4.from_camera` compensates back to Vanilla's fixed 70 deg
+    // hand FOV (`GameRenderer.getFov(..., false)`), then apply submerged 60/70 scaling to both.
     let live_player_dead = got_hp && live_health <= 0.0f32
-    let vm_tris = if live_player_dead {
-        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
-        0u64
-    } else {
-        upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item, offhand_tool_tile)
-    }
-
-    // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
-    let effective_tod: i64 = if time_of_day_override >= 0i64 {
-        time_of_day_override
-    } else if got_wire_time {
-        live_time_of_day
-    } else {
-        4_500i64
-    }
     let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let eye_in_water = eye_blk >= 80u16 && eye_blk <= 95u16
     let eye_in_lava = eye_blk >= 96u16 && eye_blk <= 111u16
@@ -934,14 +914,47 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     } else if is_drawing_bow {
         // Mojang AbstractClientPlayer.getFieldOfViewModifier: full-draw bow multiplies FOV by 0.85
         cam.fov_y_rad = cam.fov_y_rad * 0.85f32
-    } else if eye_in_water || eye_in_lava {
-        // Mojang GameRenderer.getFov: submerged FOV scales from 70 deg to 60 deg (60/70)
-        cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
-    } else if live_mob_effects.has(MOB_EFFECT_SPEED) && !live_using_item {
+    } else if (live_mob_effects.has(MOB_EFFECT_SPEED) || live_mob_effects.has(1)) && !live_using_item {
         // Mojang AbstractClientPlayer.getFieldOfViewModifier: (speed / 0.1 + 1) / 2
-        let amp = if live_speed_amp >= 0i8 { live_speed_amp.to_i32() } else { 0 }
-        let speed_mult = 1.0f32 + 0.2f32 * (amp + 1).to_f32()
+        let sm_sp = if live_mob_effects.has(MOB_EFFECT_SPEED) {
+            let amp = if live_speed_amp >= 0i8 { live_speed_amp.to_i32() } else { 0 }
+            1.0f32 + 0.2f32 * (amp + 1).to_f32()
+        } else { 1.0f32 }
+        let sm_sl = if live_mob_effects.has(1) {
+            let amp = if live_mob_effects.slowness_amp >= 0i8 { live_mob_effects.slowness_amp.to_i32() } else { 0 }
+            let v = 1.0f32 - 0.15f32 * (amp + 1).to_f32()
+            if v < 0.0f32 { 0.0f32 } else { v }
+        } else { 1.0f32 }
+        let speed_mult = sm_sp * sm_sl
         cam.fov_y_rad = cam.fov_y_rad * ((speed_mult + 1.0f32) * 0.5f32)
+    }
+
+    // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
+    let no_tool_tiles: [u32] = []
+    let held_item_opt = resolve_held_item_synced(selected_slot, live_container, no_tool_tiles)
+    let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
+    let has_offhand_shield = live_container.player_slots.len() > 45u64 && live_container.player_slots[45u64].item_id == 1_162
+    let offhand_item_id = if live_container.player_slots.len() > 45u64 && !live_container.player_slots[45u64].is_empty() { live_container.player_slots[45u64].item_id } else { 0 }
+    let (offhand_tool_tile, _off_blk) = if offhand_item_id > 0 && !has_offhand_shield { vanilla_item_visual(offhand_item_id) } else { (0u32, 0u16) }
+    let has_mainhand_shield = live_container.hotbar_item(selected_slot).item_id == 1_162
+    let vm_tris = if live_player_dead || is_scoping {
+        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
+        0u64
+    } else {
+        upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item, offhand_tool_tile)
+    }
+    if !live_player_dead && !is_scoping && (eye_in_water || eye_in_lava) {
+        // Mojang GameRenderer.getFov: submerged FOV scales from 70 deg to 60 deg (60/70) for both world and hand
+        cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
+    }
+
+    // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
+    let effective_tod: i64 = if time_of_day_override >= 0i64 {
+        time_of_day_override
+    } else if got_wire_time {
+        live_time_of_day
+    } else {
+        4_500i64
     }
     let use_dynamic_sky = time_of_day_override >= 0i64 || got_wire_time
     let sky = compute_sky_cycle(effective_tod, live_rain_level)
@@ -1082,6 +1095,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         slot_tool_tiles: [],
         container: live_container,
         boss_bar: live_boss_bar,
+        absorption_hearts: if live_mob_effects.has(21) { (if live_mob_effects.absorption_amp >= 0i8 { live_mob_effects.absorption_amp.to_i32() + 1 } else { 1 }) * 4 } else { 0 },
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
