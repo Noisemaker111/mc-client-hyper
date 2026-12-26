@@ -483,6 +483,49 @@ priv fn bake_soul_fire_state(
     (mid, 1u64)
 }
 
+/// Bakes `farmland` moisture states `0..6` (`block/farmland` top + `block/dirt` sides) and
+/// `moisture=7` (`4293`, `block/farmland_moist` top + `block/dirt` sides) from `1.21.1/client.jar`.
+/// @derived assets/minecraft/blockstates/farmland.json & assets/minecraft/textures/block/farmland_moist.png
+priv fn bake_farmland_states(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut models: Vec<BakedBlockModel>,
+    mut state_to_model: Vec<u16>,
+    sid: u16,
+) -> (u16, u64) {
+    let (dry_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/farmland", TINT_NONE)
+    let (moist_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/farmland_moist", TINT_NONE)
+    let (dirt_t, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/dirt", TINT_NONE)
+    let dry_mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_FULL_CUBE,
+        is_solid_collider: true, is_opaque_occluder: false,
+        light_emission: 0u8, light_opacity: 15u8, tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+        tile_up: dry_t, tile_down: dirt_t, tile_east: dirt_t, tile_west: dirt_t, tile_south: dirt_t, tile_north: dirt_t,
+        overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+    })
+    let moist_mid = models.len().to_u16()
+    models.push(BakedBlockModel {
+        render_pass: PASS_OPAQUE, shape_kind: SHAPE_FULL_CUBE,
+        is_solid_collider: true, is_opaque_occluder: false,
+        light_emission: 0u8, light_opacity: 15u8, tint_mode: TINT_NONE,
+        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+        tile_up: moist_t, tile_down: dirt_t, tile_east: dirt_t, tile_west: dirt_t, tile_south: dirt_t, tile_north: dirt_t,
+        overlay_side_tile: 0u32, elem_start: 0u32, elem_count: 0u32,
+    })
+    let base = sid.to_u64()
+    for m in 0u64..8u64 {
+        if base + m < state_to_model.len() {
+            state_to_model[base + m] = if m == 7u64 { moist_mid } else { dry_mid }
+        }
+    }
+    (dry_mid, 8u64)
+}
+
 /// Dispatches special Vanilla 1.21.1 block families (`HugeMushroomBlock`, `ChestBlock`, `BedBlock`, `BannerBlock`, `SignBlock`, `SkullBlock`, `VineBlock`, `ShulkerBoxBlock`, `SoulFireBlock`).
 /// Returns `.Some((default_model_id, baked_state_count))` if handled.
 /// @derived net/minecraft/world/level/block/HugeMushroomBlock & net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher
@@ -509,6 +552,9 @@ pub fn try_bake_special_block_states(
     }
     if bname == "soul_fire" {
         return .Some(bake_soul_fire_state(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
+    }
+    if bname == "farmland" {
+        return .Some(bake_farmland_states(archive, opts, mut scratch, mut png_buf, mut packer, mut models, mut state_to_model, sid))
     }
     if (bname == "chest" || bname == "trapped_chest") && packer.has_real_chest && sid >= 1u16 {
         return .Some(bake_chest_block_states(mut models, mut elements, mut state_to_model, sid))
