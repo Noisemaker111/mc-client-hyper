@@ -1484,7 +1484,10 @@ async function scoreAgainstTruth(
       const depthSpread = bd ? bd.geo_p90 - bd.geo_p10 : 0;
       const stockSpread = typeof sd.geo_p10 === "number" && typeof sd.geo_p90 === "number" ? sd.geo_p90 - sd.geo_p10 : null;
       const minSpread = stockSpread !== null ? Math.min(LENIENCIES.depth_spread_min.tol, Math.max(0, stockSpread * 0.5)) : LENIENCIES.depth_spread_min.tol;
-      const depthSpreadOk = Boolean(bd && bd.geo_frac > 0.05 && depthSpread >= minSpread);
+      const stockAllSky = typeof sd.sky_frac === "number" && sd.sky_frac >= 0.99;
+      const depthSpreadOk = Boolean(
+        bd && ((stockAllSky && bd.sky_frac >= 0.99) || (bd.geo_frac > 0.05 && depthSpread >= minSpread)),
+      );
       const whyDepth = why || (depthSpreadOk ? "" : ` [flat_depth: spread=${depthSpread.toFixed(5)} min=${minSpread.toFixed(5)}]`);
       const occMae = bd ? gridOccMae(bd.grid_occ_16x9, sd.grid_occ_16x9) : 1.0;
       add("depth_geometry", `${scName}.sky_fraction`,

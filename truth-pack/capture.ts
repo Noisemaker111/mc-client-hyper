@@ -326,6 +326,8 @@ public class TruthAgent {
     private static volatile String pendingCapturePrefix = null;
     private static volatile String pendingCaptureStatePath = null;
     private static volatile CompletableFuture<String> pendingCaptureFuture = null;
+    private static volatile long pendingCaptureArmedNs = 0L;
+    private static volatile int pendingCaptureReadyStreak = 0;
     private static volatile boolean inRdocCapture = false;
     private static volatile boolean depthCapturedThisFrame = false;
 
@@ -636,14 +638,34 @@ public class TruthAgent {
         }
 
         if (pendingCaptureScene != null && !inRdocCapture) {
-            initRdoc();
-            if (fnStart != null) {
-                if (fnSetPath != null && pendingCapturePrefix != null) {
-                    fnSetPath.invokeVoid(new Object[]{ pendingCapturePrefix });
+            boolean sectionsReady = true;
+            try {
+                Object lvl = getField(mc, "r");
+                if (lvl != null) {
+                    Object lr = getField(mc, "f");
+                    if (lr != null) {
+                        boolean q = Boolean.TRUE.equals(invokeMethod(lr, "q", new Class<?>[0]));
+                        if (q) {
+                            pendingCaptureReadyStreak++;
+                        } else {
+                            pendingCaptureReadyStreak = 0;
+                        }
+                        if (pendingCaptureReadyStreak < 3 && (System.nanoTime() - pendingCaptureArmedNs) < 6_000_000_000L) {
+                            sectionsReady = false;
+                        }
+                    }
                 }
-                depthCapturedThisFrame = false;
-                fnStart.invokeVoid(new Object[]{ null, null });
-                inRdocCapture = true;
+            } catch (Throwable ignored) {}
+            if (sectionsReady) {
+                initRdoc();
+                if (fnStart != null) {
+                    if (fnSetPath != null && pendingCapturePrefix != null) {
+                        fnSetPath.invokeVoid(new Object[]{ pendingCapturePrefix });
+                    }
+                    depthCapturedThisFrame = false;
+                    fnStart.invokeVoid(new Object[]{ null, null });
+                    inRdocCapture = true;
+                }
             }
         }
     }
@@ -1203,6 +1225,8 @@ public class TruthAgent {
                 pendingCapturePrefix = rdcPrefix;
                 pendingCaptureStatePath = stateOut;
                 pendingCaptureFuture = f;
+                pendingCaptureArmedNs = System.nanoTime();
+                pendingCaptureReadyStreak = 0;
                 pendingCaptureScene = scene; // volatile publish last
                 return f.get(30, TimeUnit.SECONDS);
             }
