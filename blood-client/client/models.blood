@@ -32,6 +32,9 @@ pub const MP_NONE: u8 = 0u8
 pub const MP_FENCE: u8 = 1u8         // 32 states: east[2] x north[2] x south[2] x waterlogged[2] x west[2] (FenceBlock)
 pub const MP_PANE_OR_BARS: u8 = 2u8  // 32 states: east[2] x north[2] x south[2] x waterlogged[2] x west[2] (IronBarsBlock)
 pub const MP_WALL: u8 = 3u8          // 324 states: east[3] x north[3] x south[3] x up[2] x waterlogged[2] x west[3] (WallBlock)
+pub const MP_VINE: u8 = 4u8          // 32 states: east[2] x north[2] x south[2] x up[2] x west[2] (VineBlock)
+pub const MP_MULTIFACE: u8 = 5u8     // 128 states: down[2] x east[2] x north[2] x south[2] x up[2] x waterlogged[2] x west[2] (MultifaceBlock)
+pub const MP_SIXWAY: u8 = 6u8        // 64 states: down[2] x east[2] x north[2] x south[2] x up[2] x west[2] (PipeBlock/HugeMushroomBlock)
 pub const MP_FENCE_OR_PANE: u8 = 2u8 // legacy alias for tests
 
 /// One baked face of a Mojang JSON model element (`0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z`).
@@ -95,6 +98,7 @@ pub struct MultipartWhenClause {
     pub east: str
     pub west: str
     pub up: str
+    pub down: str
 }
 
 /// One Mojang `multipart` entry (`when` OR-list + baked `apply` element slice).
@@ -285,14 +289,15 @@ pub struct MultipartProps {
     pub east: str
     pub west: str
     pub up: str
+    pub down: str
 }
 
-/// Decodes `(north, south, east, west, up)` property strings for a multipart `state_id`
+/// Decodes `(north, south, east, west, up, down)` property strings for a multipart `state_id`
 /// in O(1) arithmetic using Mojang's exact Vanilla 1.21.1 Cartesian property ordering.
-/// @derived net/minecraft/world/level/block/CrossCollisionBlock & net/minecraft/world/level/block/WallBlock
+/// @derived net/minecraft/world/level/block/CrossCollisionBlock & net/minecraft/world/level/block/WallBlock & net/minecraft/world/level/block/VineBlock & net/minecraft/world/level/block/MultifaceBlock & net/minecraft/world/level/block/PipeBlock
 pub fn decode_multipart_props(m: BakedBlockModel, state_id: u16) -> MultipartProps {
     if state_id < m.base_state_id {
-        return MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true" }
+        return MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true", down: "false" }
     }
     let off = (state_id - m.base_state_id).to_u32()
     if m.multipart_kind == MP_FENCE || m.multipart_kind == MP_PANE_OR_BARS {
@@ -307,6 +312,57 @@ pub fn decode_multipart_props(m: BakedBlockModel, state_id: u16) -> MultipartPro
             east: bool_prop_str(east),
             west: bool_prop_str(west),
             up: "true",
+            down: "false",
+        }
+    }
+    if m.multipart_kind == MP_VINE {
+        // east[2] x north[2] x south[2] x up[2] x west[2] (0 = true, 1 = false)
+        let west = (off & 1u32) == 0u32
+        let up_v = ((off >> 1u32) & 1u32) == 0u32
+        let south = ((off >> 2u32) & 1u32) == 0u32
+        let north = ((off >> 3u32) & 1u32) == 0u32
+        let east = ((off >> 4u32) & 1u32) == 0u32
+        return MultipartProps {
+            north: bool_prop_str(north),
+            south: bool_prop_str(south),
+            east: bool_prop_str(east),
+            west: bool_prop_str(west),
+            up: bool_prop_str(up_v),
+            down: "false",
+        }
+    }
+    if m.multipart_kind == MP_MULTIFACE {
+        // down[2] x east[2] x north[2] x south[2] x up[2] x waterlogged[2] x west[2] (0 = true, 1 = false)
+        let west = (off & 1u32) == 0u32
+        let up_v = ((off >> 2u32) & 1u32) == 0u32
+        let south = ((off >> 3u32) & 1u32) == 0u32
+        let north = ((off >> 4u32) & 1u32) == 0u32
+        let east = ((off >> 5u32) & 1u32) == 0u32
+        let down_v = ((off >> 6u32) & 1u32) == 0u32
+        return MultipartProps {
+            north: bool_prop_str(north),
+            south: bool_prop_str(south),
+            east: bool_prop_str(east),
+            west: bool_prop_str(west),
+            up: bool_prop_str(up_v),
+            down: bool_prop_str(down_v),
+        }
+    }
+    if m.multipart_kind == MP_SIXWAY {
+        // down[2] x east[2] x north[2] x south[2] x up[2] x west[2] (0 = true, 1 = false)
+        let west = (off & 1u32) == 0u32
+        let up_v = ((off >> 1u32) & 1u32) == 0u32
+        let south = ((off >> 2u32) & 1u32) == 0u32
+        let north = ((off >> 3u32) & 1u32) == 0u32
+        let east = ((off >> 4u32) & 1u32) == 0u32
+        let down_v = ((off >> 5u32) & 1u32) == 0u32
+        return MultipartProps {
+            north: bool_prop_str(north),
+            south: bool_prop_str(south),
+            east: bool_prop_str(east),
+            west: bool_prop_str(west),
+            up: bool_prop_str(up_v),
+            down: bool_prop_str(down_v),
         }
     }
     if m.multipart_kind == MP_WALL {
@@ -326,9 +382,10 @@ pub fn decode_multipart_props(m: BakedBlockModel, state_id: u16) -> MultipartPro
             east: wall_side_str(east),
             west: wall_side_str(west),
             up: bool_prop_str(up_v),
+            down: "false",
         }
     }
-    MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true" }
+    MultipartProps { north: "false", south: "false", east: "false", west: "false", up: "true", down: "false" }
 }
 
 priv fn match_prop_val(expected: str, actual: str) -> bool {
@@ -355,6 +412,7 @@ pub fn multipart_part_matches(part: MultipartPart, props: MultipartProps) -> boo
             && match_prop_val(cl.east, props.east)
             && match_prop_val(cl.west, props.west)
             && match_prop_val(cl.up, props.up)
+            && match_prop_val(cl.down, props.down)
         {
             return true
         }
@@ -676,7 +734,7 @@ priv fn parse_json_prop_value(c: std.json.Cursor) -> str {
 }
 
 priv fn parse_when_clause(c: std.json.Cursor) -> MultipartWhenClause {
-    let cl = MultipartWhenClause { north: "", south: "", east: "", west: "", up: "" }
+    let cl = MultipartWhenClause { north: "", south: "", east: "", west: "", up: "", down: "" }
     let cur = c
     loop {
         let nf = try cur.next_field()
@@ -688,13 +746,14 @@ priv fn parse_when_clause(c: std.json.Cursor) -> MultipartWhenClause {
         else if fld.key_eq("east") { cl.east = v }
         else if fld.key_eq("west") { cl.west = v }
         else if fld.key_eq("up") { cl.up = v }
+        else if fld.key_eq("down") { cl.down = v }
     }
     cl
 }
 
 priv fn parse_when_block(c: std.json.Cursor) -> Vec<MultipartWhenClause> {
     let out: Vec<MultipartWhenClause> = []
-    let single = MultipartWhenClause { north: "", south: "", east: "", west: "", up: "" }
+    let single = MultipartWhenClause { north: "", south: "", east: "", west: "", up: "", down: "" }
     let has_single = false
     let cur = c
     loop {
@@ -716,6 +775,7 @@ priv fn parse_when_block(c: std.json.Cursor) -> Vec<MultipartWhenClause> {
             else if fld.key_eq("east") { single.east = v; has_single = true }
             else if fld.key_eq("west") { single.west = v; has_single = true }
             else if fld.key_eq("up") { single.up = v; has_single = true }
+            else if fld.key_eq("down") { single.down = v; has_single = true }
         }
     }
     if has_single {
@@ -1748,6 +1808,36 @@ pub fn build_vanilla_registry_with_packer(
                     if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
                 }
                 variant_states_baked += 324u64
+                continue
+            }
+        }
+
+        // 1B2. Multipart `vine` (32), `glow_lichen`/`sculk_vein` (128), and `chorus_plant` (64)
+        if (bname == "vine" && sid >= 31u16)
+            || ((bname == "glow_lichen" || bname == "sculk_vein") && sid >= 127u16)
+            || (bname == "chorus_plant" && sid >= 63u16)
+        {
+            let (base, cnt, mpk): (u16, u16, u8) = if bname == "vine" {
+                (sid - 31u16, 32u16, MP_VINE)
+            } else if bname == "glow_lichen" || bname == "sculk_vein" {
+                (sid - 127u16, 128u16, MP_MULTIFACE)
+            } else {
+                (sid - 63u16, 64u16, MP_SIXWAY)
+            }
+            if bake_multipart_block(
+                archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                mut model_cache, mut packer, mut elements, mut multiparts,
+                bname, base, mpk,
+            ) is .Some(m) {
+                blockstates_parsed += 1u64
+                let mid = models.len().to_u16()
+                models.push(m)
+                block_name_to_mid.insert(bname.clone(), mid)
+                for off in 0u16..cnt {
+                    let s = (base + off).to_u64()
+                    if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+                }
+                variant_states_baked += cnt.to_u64()
                 continue
             }
         }
