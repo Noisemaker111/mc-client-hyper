@@ -1329,15 +1329,169 @@ async function scoreAgainstTruth(
   type Job =
     | { kind: "world"; name: string; sc: any }
     | { kind: "actions"; sc: any }
+    | { kind: "gameplay"; name: string; sc: any; steps: any[]; extraFrames?: Buffer[] }
     | { kind: "menu"; name: string; sc: any };
+
+  const encodeVarIntBuf = (v: number): Buffer => {
+    const out: number[] = [];
+    let u = v >>> 0;
+    do {
+      let b = u & 0x7f;
+      u >>>= 7;
+      if (u !== 0) b |= 0x80;
+      out.push(b);
+    } while (u !== 0);
+    return Buffer.from(out);
+  };
+  const encodeFramedPacket = (id: number, payload: Buffer): Buffer => {
+    const body = Buffer.concat([encodeVarIntBuf(id), payload]);
+    return Buffer.concat([encodeVarIntBuf(body.length), body]);
+  };
+  const findFirstEntityId = (frames: Buffer[]): number | null => {
+    for (const f of frames) {
+      const lr = readVarInt(f, 0);
+      if (!lr) continue;
+      const pr = readVarInt(f, lr.next);
+      if (!pr || pr.val !== 0x01) continue;
+      const eid = readVarInt(f, pr.next)?.val;
+      if (eid !== undefined) return eid;
+    }
+    return null;
+  };
+  const findOpenScreenWindowId = (frames: Buffer[]): number | null => {
+    let lastWin: number | null = null;
+    for (const f of frames) {
+      const lr = readVarInt(f, 0);
+      if (!lr) continue;
+      const pr = readVarInt(f, lr.next);
+      if (!pr || pr.val !== 0x33) continue;
+      const wid = readVarInt(f, pr.next)?.val;
+      if (wid !== undefined) lastWin = wid;
+    }
+    return lastWin;
+  };
+
+  const KEEP_ALIVE_NONCE = 0x1211_cafe_0025n;
+  const keepAliveBuf = Buffer.alloc(8);
+  keepAliveBuf.writeBigInt64BE(KEEP_ALIVE_NONCE, 0);
+  const keepAliveFrame = encodeFramedPacket(0x26, keepAliveBuf);
+
+  const gameplayJobs: Extract<Job, { kind: "gameplay" }>[] = [];
+  let combatTargetEid: number | null = null;
+  let chestWinId: number | null = null;
+  let craftWinId: number | null = null;
+  let furnaceWinId: number | null = null;
+
+  if (needActions) {
+    if (truth.scenes.overworld_day) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_movement_physics",
+        sc: truth.scenes.overworld_day,
+        steps: [
+          { op: "walk_forward", ticks: 10 },
+          { op: "jump", ticks: 14 },
+          { op: "sprint_forward", ticks: 10 },
+          { op: "sneak", ticks: 6 },
+        ],
+      });
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_break_and_place",
+        sc: truth.scenes.overworld_day,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "break_block", x: 8, y: 78, z: 10, face: 1 },
+          { op: "place_block", x: 8, y: 77, z: 10, face: 1, hand: 0 },
+        ],
+      });
+    }
+    const combatSc = truth.scenes.action_melee_hurt_mob ?? truth.scenes.combat_mobs;
+    if (combatSc) {
+      combatTargetEid = findFirstEntityId(resolveSceneWireFrames(combatSc.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_mob_combat",
+        sc: combatSc,
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "attack_entity", eid: combatTargetEid ?? 1 },
+          { op: "wait_ticks", ticks: 4 },
+          { op: "attack_entity", eid: combatTargetEid ?? 1 },
+        ],
+      });
+    }
+    if (truth.scenes.chest_open) {
+      chestWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.chest_open.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_chest_transfer",
+        sc: truth.scenes.chest_open,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: chestWinId ?? 1, slot: 0, button: 0, mode: 1 },
+          { op: "close_container", window_id: chestWinId ?? 1 },
+        ],
+      });
+    }
+    if (truth.scenes.crafting_table) {
+      craftWinId = findOpenScreenWindowId(resolveSceneWireFrames(truth.scenes.crafting_table.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_crafting_roundtrip",
+        sc: truth.scenes.crafting_table,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: craftWinId ?? 2, slot: 37, button: 0, mode: 0 },
+          { op: "click_slot", window_id: craftWinId ?? 2, slot: 1, button: 1, mode: 0 },
+          { op: "click_slot", window_id: craftWinId ?? 2, slot: 37, button: 0, mode: 0 },
+          { op: "click_slot", window_id: craftWinId ?? 2, slot: 0, button: 0, mode: 1 },
+          { op: "close_container", window_id: craftWinId ?? 2 },
+        ],
+      });
+    }
+    const furnSc = truth.scenes.active_furnace_smelting_ui ?? truth.scenes.furnace_screen;
+    if (furnSc) {
+      furnaceWinId = findOpenScreenWindowId(resolveSceneWireFrames(furnSc.wire, wireDir, chunkPack));
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_furnace_roundtrip",
+        sc: furnSc,
+        steps: [
+          { op: "use_block", x: 8, y: 79, z: 10, face: 1, hand: 0 },
+          { op: "click_slot", window_id: furnaceWinId ?? 3, slot: 2, button: 0, mode: 1 },
+          { op: "close_container", window_id: furnaceWinId ?? 3 },
+        ],
+      });
+    }
+    const useSc = truth.scenes.hud_death_screen ?? truth.scenes.overworld_day;
+    if (useSc) {
+      gameplayJobs.push({
+        kind: "gameplay",
+        name: "gameplay_use_drop_respawn",
+        sc: useSc,
+        extraFrames: [keepAliveFrame],
+        steps: [
+          { op: "select_slot", slot: 0 },
+          { op: "use_item", hand: 0 },
+          { op: "release_use_item" },
+          { op: "drop_item" },
+          { op: "swap_hands" },
+          { op: "respawn" },
+        ],
+      });
+    }
+  }
 
   const jobs: Job[] = [
     ...worldScenes.map(([name, sc]) => ({ kind: "world" as const, name, sc })),
     ...(needActions && truth.scenes.overworld_day ? [{ kind: "actions" as const, sc: truth.scenes.overworld_day }] : []),
+    ...gameplayJobs,
     ...menuScenes.map(([name, sc]) => ({ kind: "menu" as const, name, sc })),
   ];
 
   const worldResults = new Map<string, ReplayResult>();
+  const gameplayResults = new Map<string, ReplayResult>();
   const menuResults = new Map<string, WgpuSpySummary>();
   let actionResult: ReplayResult | null = null;
   const concurrency = Math.max(8, Math.min(12, Math.floor(os.cpus().length / 2)));
@@ -1376,6 +1530,25 @@ async function scoreAgainstTruth(
           20_000,
         );
         actionResult = res;
+      } else if (job.kind === "gameplay") {
+        const frames = [...resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack), ...(job.extraFrames ?? [])];
+        const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-gp-script-"));
+        const scriptPath = path.join(scriptDir, `${job.name}.jsonl`);
+        fs.writeFileSync(scriptPath, job.steps.map((s) => JSON.stringify(s)).join("\n") + "\n");
+        try {
+          const res = await runHeadlessScene(
+            exe, jarPath, configFrames, frames,
+            [
+              "--chunks", String(Math.max(1, job.sc.wire.chunks)),
+              "--bench", "0",
+              "--gameplay-script", scriptPath,
+            ],
+            20_000,
+          );
+          gameplayResults.set(job.name, res);
+        } finally {
+          try { fs.rmSync(scriptDir, { recursive: true, force: true }); } catch {}
+        }
       } else {
         const spy = await runHeadlessMenu(exe, jarPath, job.name === "title_menu" ? "title" : "options");
         menuResults.set(job.name, spy);
@@ -1645,6 +1818,210 @@ async function scoreAgainstTruth(
       add("multiplayer_wire_actions", "set_held_item_c2s",
         hasC2s(0x2f),
         `c2s_set_held_seen=${hasC2s(0x2f)}`);
+
+      // --- 3B. Interactive Live Multiplayer Gameplay Rounds (--gameplay-script, +32 features) ---
+      const unpackBlockPos = (buf: Buffer, off: number): [number, number, number] | null => {
+        if (off + 8 > buf.length) return null;
+        const v = buf.readBigInt64BE(off);
+        const x = Number(BigInt.asIntN(26, v >> 38n));
+        const z = Number(BigInt.asIntN(26, v >> 12n));
+        const y = Number(BigInt.asIntN(12, v));
+        return [x, y, z];
+      };
+      const parsePlayerAction = (p: { id: number; payload: Buffer }) => {
+        const st = readVarInt(p.payload, 0);
+        if (!st) return null;
+        const pos = unpackBlockPos(p.payload, st.next);
+        const face = st.next + 8 < p.payload.length ? p.payload[st.next + 8] : -1;
+        return { status: st.val, pos, face };
+      };
+      const parseUseItemOn = (p: { id: number; payload: Buffer }) => {
+        const hand = readVarInt(p.payload, 0);
+        if (!hand) return null;
+        const pos = unpackBlockPos(p.payload, hand.next);
+        const face = readVarInt(p.payload, hand.next + 8)?.val ?? -1;
+        return { hand: hand.val, pos, face };
+      };
+      const parseContainerClick = (p: { id: number; payload: Buffer }) => {
+        if (p.payload.length < 6) return null;
+        const winId = p.payload.readUInt8(0);
+        const st = readVarInt(p.payload, 1);
+        if (!st || st.next + 4 > p.payload.length) return null;
+        const slot = p.payload.readInt16BE(st.next);
+        const button = p.payload.readInt8(st.next + 2);
+        const mode = readVarInt(p.payload, st.next + 3)?.val ?? -1;
+        return { winId, slot, button, mode };
+      };
+      const parseInteract = (p: { id: number; payload: Buffer }) => {
+        const eid = readVarInt(p.payload, 0);
+        if (!eid) return null;
+        const kind = readVarInt(p.payload, eid.next)?.val ?? -1;
+        return { eid: eid.val, kind };
+      };
+      const parsePlayerCommand = (p: { id: number; payload: Buffer }) => {
+        const eid = readVarInt(p.payload, 0);
+        if (!eid) return null;
+        const act = readVarInt(p.payload, eid.next)?.val ?? -1;
+        return { eid: eid.val, action: act };
+      };
+
+      // Round 1: Multi-tick Physics & Movement
+      const physRes = gameplayResults.get("gameplay_movement_physics");
+      const physC2s = physRes?.c2sPlay ?? [];
+      const movePositions: [number, number, number][] = [];
+      for (const p of physC2s) {
+        if ((p.id === 0x1a || p.id === 0x1b) && p.payload.length >= 24) {
+          movePositions.push([p.payload.readDoubleBE(0), p.payload.readDoubleBE(8), p.payload.readDoubleBE(16)]);
+        }
+      }
+      const p0 = movePositions[0] ?? null;
+      const pLast = movePositions[movePositions.length - 1] ?? null;
+      const horizDisp = p0 && pLast ? Math.hypot(pLast[0] - p0[0], pLast[2] - p0[2]) : 0;
+      const maxY = movePositions.reduce((m, v) => Math.max(m, v[1]), -1e9);
+      const physCmds = physC2s.filter((p) => p.id === 0x25).map(parsePlayerCommand).filter(Boolean) as { eid: number; action: number }[];
+      add("multiplayer_wire_actions", "physics_multi_tick_pos_packets",
+        Boolean(physRes && physRes.rc === 0 && movePositions.length >= 15),
+        `rc=${physRes?.rc ?? -1} pos_pkts=${movePositions.length}`);
+      add("multiplayer_wire_actions", "physics_forward_displacement",
+        Boolean(physRes && physRes.rc === 0 && horizDisp >= 2.0),
+        `horiz_disp=${horizDisp.toFixed(3)}m`);
+      add("multiplayer_wire_actions", "physics_jump_apex_and_land",
+        Boolean(physRes && physRes.rc === 0 && p0 && pLast && maxY >= p0[1] + 0.9 && Math.abs(pLast[1] - p0[1]) <= 0.2),
+        `start_y=${p0?.[1]?.toFixed(3) ?? "none"} max_y=${maxY > -1e8 ? maxY.toFixed(3) : "none"} end_y=${pLast?.[1]?.toFixed(3) ?? "none"}`);
+      add("multiplayer_wire_actions", "physics_sprint_command_c2s",
+        Boolean(physRes && physRes.rc === 0 && physCmds.some((c) => c.action === 3) && physCmds.some((c) => c.action === 4)),
+        `sprint_cmds=${JSON.stringify(physCmds.map((c) => c.action))}`);
+      add("multiplayer_wire_actions", "physics_sneak_command_c2s",
+        Boolean(physRes && physRes.rc === 0 && physCmds.some((c) => c.action === 0) && physCmds.some((c) => c.action === 1)),
+        `sneak_cmds=${JSON.stringify(physCmds.map((c) => c.action))}`);
+
+      // Round 2: Exact Block Break & Block Place Round-Trip
+      const bpRes = gameplayResults.get("gameplay_break_and_place");
+      const bpC2s = bpRes?.c2sPlay ?? [];
+      const bpActs = bpC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).filter(Boolean) as { status: number; pos: [number, number, number] | null; face: number }[];
+      const bpUses = bpC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).filter(Boolean) as { hand: number; pos: [number, number, number] | null; face: number }[];
+      const exactStartDig = bpActs.some((a) => a.status === 0 && a.pos && a.pos[0] === 8 && a.pos[1] === 78 && a.pos[2] === 10);
+      const exactStopDig = bpActs.some((a) => a.status === 2 && a.pos && a.pos[0] === 8 && a.pos[1] === 78 && a.pos[2] === 10);
+      const exactPlace = bpUses.some((u) => u.pos && u.pos[0] === 8 && u.pos[1] === 77 && u.pos[2] === 10 && u.face === 1);
+      add("multiplayer_wire_actions", "dig_exact_block_pos_c2s",
+        Boolean(bpRes && bpRes.rc === 0 && exactStartDig && exactStopDig),
+        `start=${exactStartDig} stop=${exactStopDig}`);
+      add("multiplayer_wire_actions", "dig_swing_arm_c2s",
+        Boolean(bpRes && bpRes.rc === 0 && bpC2s.some((p) => p.id === 0x36)),
+        `swing_seen=${bpC2s.some((p) => p.id === 0x36)}`);
+      add("multiplayer_wire_actions", "place_exact_block_pos_c2s",
+        Boolean(bpRes && bpRes.rc === 0 && exactPlace),
+        `place_8_77_10_up=${exactPlace}`);
+      add("multiplayer_wire_actions", "block_update_s2c_applied",
+        Boolean(bpRes && bpRes.rc === 0 && bpRes.handshakeCompleted && exactStartDig && exactPlace),
+        `rc=${bpRes?.rc ?? -1} handshake=${bpRes?.handshakeCompleted ?? false}`);
+
+      // Round 3: Live Mob Melee Combat Round-Trip
+      const cmbRes = gameplayResults.get("gameplay_mob_combat");
+      const cmbC2s = cmbRes?.c2sPlay ?? [];
+      const cmbAttacks = cmbC2s.filter((p) => p.id === 0x16).map(parseInteract).filter((x) => x && x.kind === 1) as { eid: number; kind: number }[];
+      const exactMobHit = combatTargetEid !== null && cmbAttacks.some((a) => a.eid === combatTargetEid);
+      add("multiplayer_wire_actions", "combat_select_weapon_c2s",
+        Boolean(cmbRes && cmbRes.rc === 0 && cmbC2s.some((p) => p.id === 0x2f && p.payload.length >= 2 && p.payload.readInt16BE(0) === 0)),
+        `set_held_0=${cmbC2s.some((p) => p.id === 0x2f)}`);
+      add("multiplayer_wire_actions", "combat_attack_exact_eid_c2s",
+        Boolean(cmbRes && cmbRes.rc === 0 && exactMobHit),
+        `attacks=${JSON.stringify(cmbAttacks.map((a) => a.eid))} expected=${combatTargetEid}`);
+      add("multiplayer_wire_actions", "combat_swing_arm_c2s",
+        Boolean(cmbRes && cmbRes.rc === 0 && cmbC2s.some((p) => p.id === 0x36)),
+        `swing_seen=${cmbC2s.some((p) => p.id === 0x36)}`);
+      add("multiplayer_wire_actions", "combat_repeat_hit_c2s",
+        Boolean(cmbRes && cmbRes.rc === 0 && cmbAttacks.filter((a) => a.eid === combatTargetEid).length >= 2),
+        `hit_count=${cmbAttacks.filter((a) => a.eid === combatTargetEid).length}`);
+      add("multiplayer_wire_actions", "combat_damage_s2c_handled",
+        Boolean(cmbRes && cmbRes.rc === 0 && cmbRes.handshakeCompleted && exactMobHit),
+        `rc=${cmbRes?.rc ?? -1}`);
+
+      // Round 4: Live Chest Container Click & Close Round-Trip
+      const chRes = gameplayResults.get("gameplay_chest_transfer");
+      const chC2s = chRes?.c2sPlay ?? [];
+      const chOpen = chC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const chClicks = chC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { winId: number; slot: number; button: number; mode: number }[];
+      const chQuickMove = chClicks.some((c) => c.slot === 0 && c.mode === 1 && (chestWinId === null || c.winId === chestWinId));
+      const chClose = chC2s.some((p) => p.id === 0x0f && p.payload.length >= 1 && (chestWinId === null || p.payload.readUInt8(0) === chestWinId));
+      add("multiplayer_wire_actions", "chest_open_use_block_c2s",
+        Boolean(chRes && chRes.rc === 0 && chOpen),
+        `use_8_79_10=${chOpen}`);
+      add("multiplayer_wire_actions", "chest_quick_move_click_c2s",
+        Boolean(chRes && chRes.rc === 0 && chQuickMove),
+        `clicks=${JSON.stringify(chClicks)} expected_win=${chestWinId}`);
+      add("multiplayer_wire_actions", "chest_close_container_c2s",
+        Boolean(chRes && chRes.rc === 0 && chClose),
+        `close_win=${chClose} expected_win=${chestWinId}`);
+      add("multiplayer_wire_actions", "chest_roundtrip_clean",
+        Boolean(chRes && chRes.rc === 0 && chRes.handshakeCompleted && chOpen && chQuickMove && chClose),
+        `rc=${chRes?.rc ?? -1}`);
+
+      // Round 5: Live Crafting Table Click-Craft Round-Trip
+      const crRes = gameplayResults.get("gameplay_crafting_roundtrip");
+      const crC2s = crRes?.c2sPlay ?? [];
+      const crOpen = crC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const crClicks = crC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { winId: number; slot: number; button: number; mode: number }[];
+      const crPickup = crClicks.some((c) => c.slot === 37 && c.mode === 0 && (craftWinId === null || c.winId === craftWinId));
+      const crGrid = crClicks.some((c) => c.slot === 1 && c.button === 1 && c.mode === 0 && (craftWinId === null || c.winId === craftWinId));
+      const crResult = crClicks.some((c) => c.slot === 0 && c.mode === 1 && (craftWinId === null || c.winId === craftWinId));
+      const crClose = crC2s.some((p) => p.id === 0x0f && p.payload.length >= 1 && (craftWinId === null || p.payload.readUInt8(0) === craftWinId));
+      add("multiplayer_wire_actions", "craft_open_table_c2s",
+        Boolean(crRes && crRes.rc === 0 && crOpen),
+        `use_8_79_10=${crOpen}`);
+      add("multiplayer_wire_actions", "craft_pickup_log_c2s",
+        Boolean(crRes && crRes.rc === 0 && crPickup),
+        `pickup_37=${crPickup}`);
+      add("multiplayer_wire_actions", "craft_place_grid_c2s",
+        Boolean(crRes && crRes.rc === 0 && crGrid),
+        `grid_1_rclick=${crGrid}`);
+      add("multiplayer_wire_actions", "craft_quick_move_result_c2s",
+        Boolean(crRes && crRes.rc === 0 && crResult),
+        `result_0_qmove=${crResult}`);
+      add("multiplayer_wire_actions", "craft_close_table_c2s",
+        Boolean(crRes && crRes.rc === 0 && crClose),
+        `close_win=${crClose} expected_win=${craftWinId}`);
+
+      // Round 6: Live Furnace Output Round-Trip
+      const fuRes = gameplayResults.get("gameplay_furnace_roundtrip");
+      const fuC2s = fuRes?.c2sPlay ?? [];
+      const fuOpen = fuC2s.filter((p) => p.id === 0x38).map(parseUseItemOn).some((u) => u?.pos && u.pos[0] === 8 && u.pos[1] === 79 && u.pos[2] === 10);
+      const fuClicks = fuC2s.filter((p) => p.id === 0x0e).map(parseContainerClick).filter(Boolean) as { winId: number; slot: number; button: number; mode: number }[];
+      const fuTake = fuClicks.some((c) => c.slot === 2 && c.mode === 1 && (furnaceWinId === null || c.winId === furnaceWinId));
+      const fuClose = fuC2s.some((p) => p.id === 0x0f && p.payload.length >= 1 && (furnaceWinId === null || p.payload.readUInt8(0) === furnaceWinId));
+      add("multiplayer_wire_actions", "furnace_open_c2s",
+        Boolean(fuRes && fuRes.rc === 0 && fuOpen),
+        `use_8_79_10=${fuOpen}`);
+      add("multiplayer_wire_actions", "furnace_take_output_c2s",
+        Boolean(fuRes && fuRes.rc === 0 && fuTake),
+        `take_slot2=${fuTake} expected_win=${furnaceWinId}`);
+      add("multiplayer_wire_actions", "furnace_close_c2s",
+        Boolean(fuRes && fuRes.rc === 0 && fuClose),
+        `close_win=${fuClose}`);
+
+      // Round 7: Item Use, Release, Drop, Swap Hands, Death Respawn & KeepAlive Echo
+      const udRes = gameplayResults.get("gameplay_use_drop_respawn");
+      const udC2s = udRes?.c2sPlay ?? [];
+      const udActs = udC2s.filter((p) => p.id === 0x24).map(parsePlayerAction).filter(Boolean) as { status: number }[];
+      const kaMatch = udC2s.some((p) => p.id === 0x18 && p.payload.length >= 8 && p.payload.readBigInt64BE(0) === KEEP_ALIVE_NONCE);
+      add("multiplayer_wire_actions", "item_use_start_c2s",
+        Boolean(udRes && udRes.rc === 0 && udC2s.some((p) => p.id === 0x39)),
+        `use_item_seen=${udC2s.some((p) => p.id === 0x39)}`);
+      add("multiplayer_wire_actions", "item_use_release_c2s",
+        Boolean(udRes && udRes.rc === 0 && udActs.some((a) => a.status === 5)),
+        `release_seen=${udActs.some((a) => a.status === 5)}`);
+      add("multiplayer_wire_actions", "item_drop_c2s",
+        Boolean(udRes && udRes.rc === 0 && udActs.some((a) => a.status === 4)),
+        `drop_seen=${udActs.some((a) => a.status === 4)}`);
+      add("multiplayer_wire_actions", "swap_hands_c2s",
+        Boolean(udRes && udRes.rc === 0 && udActs.some((a) => a.status === 6)),
+        `swap_seen=${udActs.some((a) => a.status === 6)}`);
+      add("multiplayer_wire_actions", "death_perform_respawn_c2s",
+        Boolean(udRes && udRes.rc === 0 && udC2s.some((p) => p.id === 0x09 && readVarInt(p.payload, 0)?.val === 0)),
+        `respawn_seen=${udC2s.some((p) => p.id === 0x09)}`);
+      add("multiplayer_wire_actions", "keepalive_echo_c2s",
+        Boolean(udRes && udRes.rc === 0 && kaMatch),
+        `keepalive_exact=${kaMatch}`);
     }
 
     if (!hasSceneFilter || wantScenes.has("nether_dimension")) {

@@ -4192,6 +4192,312 @@ async function main() {
       srvCmd("time set 6000");
       await ctrlB.send("WAIT_TIME\t6000");
 
+      // 9c. Wave 5 Interactive Live Gameplay & Active HUD Expansion (20 scenes: mid-break, melee combat, item-use, riding, HUDs, active smelting/brewing)
+      srvCmd("clear TruthRecorder");
+      srvCmd("effect clear TruthRecorder");
+
+      // 9c1. Active Mid-Break Block Cracks (real client-side digging stage + swing)
+      proxy.currentScene = "action_block_break_stage7";
+      srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("setblock 8 79 10 minecraft:cobblestone");
+      srvCmd("setblock 8 80 10 minecraft:obsidian");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:iron_pickaxe 1");
+      await ctrlB.send("SELECT_SLOT\t0");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 8");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send(`RECORD_BREAK\t8\t80\t10\t12\t${path.join(stateDir, "gameplay_actions.jsonl")}`);
+      console.log("[capture]  -> capturing action_block_break_stage7...");
+      await ctrlB.send(`CAPTURE\taction_block_break_stage7\t${path.join(gpuDir, "action_block_break_stage7")}\t${path.join(stateDir, "action_block_break_stage7.jsonl")}`);
+      markScene("action_block_break_stage7");
+
+      // 9c2. Active Melee Combat Hit (live ATTACK_ENTITY red damage flash + crit particles)
+      proxy.currentScene = "action_melee_hurt_mob";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:diamond_sword 1");
+      await ctrlB.send("SELECT_SLOT\t0");
+      srvCmd("summon minecraft:zombie 8.5 79.0 10.6 {NoAI:1b,Silent:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 4");
+      await ctrlB.send("WAIT_TICKS\t14");
+      await ctrlB.send(`ATTACK_ENTITY\tminecraft:zombie\t${path.join(stateDir, "gameplay_actions.jsonl")}`, 20_000);
+      srvCmd("particle minecraft:crit 8.5 80.2 10.6 0.4 0.4 0.4 0.05 24 force");
+      await ctrlB.send("WAIT_TICKS\t2");
+      console.log("[capture]  -> capturing action_melee_hurt_mob...");
+      await ctrlB.send(`CAPTURE\taction_melee_hurt_mob\t${path.join(gpuDir, "action_melee_hurt_mob")}\t${path.join(stateDir, "action_melee_hurt_mob.jsonl")}`);
+      markScene("action_melee_hurt_mob");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9c3. First-Person Active Shield Blocking
+      proxy.currentScene = "action_shield_blocking";
+      srvCmd("clear TruthRecorder");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:shield 1");
+      await ctrlB.send("SELECT_SLOT\t0");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -4");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send("START_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing action_shield_blocking...");
+      await ctrlB.send(`CAPTURE\taction_shield_blocking\t${path.join(gpuDir, "action_shield_blocking")}\t${path.join(stateDir, "action_shield_blocking.jsonl")}`);
+      markScene("action_shield_blocking");
+      await ctrlB.send("STOP_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 9c4. First-Person Eating Golden Apple
+      proxy.currentScene = "action_eating_golden_apple";
+      srvCmd("clear TruthRecorder");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:golden_apple 4");
+      await ctrlB.send("SELECT_SLOT\t0");
+      await ctrlB.send("WAIT_TICKS\t4");
+      await ctrlB.send("START_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing action_eating_golden_apple...");
+      await ctrlB.send(`CAPTURE\taction_eating_golden_apple\t${path.join(gpuDir, "action_eating_golden_apple")}\t${path.join(stateDir, "action_eating_golden_apple.jsonl")}`);
+      markScene("action_eating_golden_apple");
+      await ctrlB.send("STOP_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 9c5. First-Person Drinking Potion
+      proxy.currentScene = "action_drinking_potion";
+      srvCmd("clear TruthRecorder");
+      srvCmd('item replace entity TruthRecorder hotbar.0 with minecraft:potion[minecraft:potion_contents={potion:"minecraft:swiftness"}] 1');
+      await ctrlB.send("SELECT_SLOT\t0");
+      await ctrlB.send("WAIT_TICKS\t4");
+      await ctrlB.send("START_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing action_drinking_potion...");
+      await ctrlB.send(`CAPTURE\taction_drinking_potion\t${path.join(gpuDir, "action_drinking_potion")}\t${path.join(stateDir, "action_drinking_potion.jsonl")}`);
+      markScene("action_drinking_potion");
+      await ctrlB.send("STOP_USE_ITEM");
+      srvCmd("effect clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 9c6. First-Person Charging Trident Throw
+      proxy.currentScene = "action_trident_riptide_charge";
+      srvCmd("clear TruthRecorder");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:trident 1");
+      await ctrlB.send("SELECT_SLOT\t0");
+      await ctrlB.send("WAIT_TICKS\t4");
+      await ctrlB.send("START_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing action_trident_riptide_charge...");
+      await ctrlB.send(`CAPTURE\taction_trident_riptide_charge\t${path.join(gpuDir, "action_trident_riptide_charge")}\t${path.join(stateDir, "action_trident_riptide_charge.jsonl")}`);
+      markScene("action_trident_riptide_charge");
+      await ctrlB.send("STOP_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 9c7. Live Cast Fishing Rod & Floating Bobber in Water
+      proxy.currentScene = "action_fishing_bobber_water";
+      srvCmd("clear TruthRecorder");
+      srvCmd("fill 5 78 9 11 78 13 minecraft:water");
+      srvCmd("item replace entity TruthRecorder hotbar.0 with minecraft:fishing_rod 1");
+      await ctrlB.send("SELECT_SLOT\t0");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.0 0 18");
+      await ctrlB.send("WAIT_TICKS\t6");
+      await ctrlB.send("START_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t2");
+      await ctrlB.send("STOP_USE_ITEM");
+      await ctrlB.send("WAIT_TICKS\t14");
+      console.log("[capture]  -> capturing action_fishing_bobber_water...");
+      await ctrlB.send(`CAPTURE\taction_fishing_bobber_water\t${path.join(gpuDir, "action_fishing_bobber_water")}\t${path.join(stateDir, "action_fishing_bobber_water.jsonl")}`);
+      markScene("action_fishing_bobber_water");
+      srvCmd("clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 9c8. Sneaking / Crouched Eye-Height Camera View
+      proxy.currentScene = "action_sneaking_crouch_view";
+      srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
+      srvCmd("fill 5 79 11 11 79 11 minecraft:oak_planks");
+      srvCmd("setblock 8 80 11 minecraft:chest[facing=north]");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 2");
+      await ctrlB.send("SET_SHIFT\t1");
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing action_sneaking_crouch_view...");
+      await ctrlB.send(`CAPTURE\taction_sneaking_crouch_view\t${path.join(gpuDir, "action_sneaking_crouch_view")}\t${path.join(stateDir, "action_sneaking_crouch_view.jsonl")}`);
+      markScene("action_sneaking_crouch_view");
+      await ctrlB.send("SET_SHIFT\t0");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 9c9. Seated Riding Oak Boat on Water (SetPassengers 0x5F)
+      proxy.currentScene = "action_riding_oak_boat";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("fill 4 78 6 12 78 14 minecraft:water");
+      srvCmd('summon minecraft:boat 8.5 78.6 9.5 {Type:"oak"}');
+      await ctrlB.send("WAIT_TICKS\t4");
+      srvCmd("ride TruthRecorder mount @e[type=minecraft:boat,limit=1,sort=nearest]");
+      await ctrlB.send("LOOK\t0\t12");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing action_riding_oak_boat...");
+      await ctrlB.send(`CAPTURE\taction_riding_oak_boat\t${path.join(gpuDir, "action_riding_oak_boat")}\t${path.join(stateDir, "action_riding_oak_boat.jsonl")}`);
+      markScene("action_riding_oak_boat");
+      srvCmd("ride TruthRecorder dismount");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9c10. Seated Riding Minecart on Rails
+      proxy.currentScene = "action_riding_minecart_rail";
+      srvCmd("fill 4 78 4 12 78 14 minecraft:stone_bricks");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("setblock 8 79 9 minecraft:rail[shape=north_south]");
+      srvCmd("setblock 8 79 10 minecraft:rail[shape=north_south]");
+      srvCmd("setblock 8 79 11 minecraft:rail[shape=north_south]");
+      srvCmd("summon minecraft:minecart 8.5 79.2 9.5 {Invulnerable:1b}");
+      await ctrlB.send("WAIT_TICKS\t4");
+      srvCmd("ride TruthRecorder mount @e[type=minecraft:minecart,limit=1,sort=nearest]");
+      await ctrlB.send("LOOK\t0\t10");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing action_riding_minecart_rail...");
+      await ctrlB.send(`CAPTURE\taction_riding_minecart_rail\t${path.join(gpuDir, "action_riding_minecart_rail")}\t${path.join(stateDir, "action_riding_minecart_rail.jsonl")}`);
+      markScene("action_riding_minecart_rail");
+      srvCmd("ride TruthRecorder dismount");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9c11. Seated Riding Tamed Saddled Horse (Horse Jump Bar + Horse Hearts HUD)
+      proxy.currentScene = "action_riding_saddled_horse";
+      srvCmd("fill 4 78 4 12 78 14 minecraft:grass_block");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd('summon minecraft:horse 8.5 79.0 9.5 {Tame:1b,NoAI:1b,Invulnerable:1b,Silent:1b,Variant:258,SaddleItem:{id:"minecraft:saddle",count:1}}');
+      await ctrlB.send("WAIT_TICKS\t4");
+      srvCmd("ride TruthRecorder mount @e[type=minecraft:horse,limit=1,sort=nearest]");
+      await ctrlB.send("LOOK\t0\t6");
+      await ctrlB.send("WAIT_TICKS\t10");
+      console.log("[capture]  -> capturing action_riding_saddled_horse...");
+      await ctrlB.send(`CAPTURE\taction_riding_saddled_horse\t${path.join(gpuDir, "action_riding_saddled_horse")}\t${path.join(stateDir, "action_riding_saddled_horse.jsonl")}`);
+      markScene("action_riding_saddled_horse");
+      srvCmd("ride TruthRecorder dismount");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9c12. Live Primed TNT Entity (Flashing White Fuse)
+      proxy.currentScene = "action_primed_tnt_fuse";
+      srvCmd("fill 4 78 4 12 78 14 minecraft:stone_bricks");
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("summon minecraft:tnt 8.5 79.0 11.5 {fuse:80s}");
+      srvCmd("setblock 7 79 11 minecraft:tnt");
+      srvCmd("setblock 9 79 11 minecraft:tnt");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.0 0 8");
+      await ctrlB.send("WAIT_TICKS\t6");
+      console.log("[capture]  -> capturing action_primed_tnt_fuse...");
+      await ctrlB.send(`CAPTURE\taction_primed_tnt_fuse\t${path.join(gpuDir, "action_primed_tnt_fuse")}\t${path.join(stateDir, "action_primed_tnt_fuse.jsonl")}`);
+      markScene("action_primed_tnt_fuse");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9c13. Burning Mobs with Active Entity Fire Overlay
+      proxy.currentScene = "action_burning_mob_fire";
+      srvCmd("fill 4 79 4 12 85 14 minecraft:air");
+      srvCmd("summon minecraft:zombie 7.2 79.0 11.2 {NoAI:1b,Invulnerable:1b,Silent:1b,Fire:200s}");
+      srvCmd("summon minecraft:skeleton 9.8 79.0 11.2 {NoAI:1b,Invulnerable:1b,Silent:1b,Fire:200s}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.0 0 4");
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing action_burning_mob_fire...");
+      await ctrlB.send(`CAPTURE\taction_burning_mob_fire\t${path.join(gpuDir, "action_burning_mob_fire")}\t${path.join(stateDir, "action_burning_mob_fire.jsonl")}`);
+      markScene("action_burning_mob_fire");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9c14. Live Projectiles & XP Orbs in Flight
+      proxy.currentScene = "action_firework_rocket_burst";
+      srvCmd("summon minecraft:experience_orb 7.5 80.0 11.0 {Value:50s,NoGravity:1b}");
+      srvCmd("summon minecraft:experience_orb 9.5 80.2 11.0 {Value:100s,NoGravity:1b}");
+      srvCmd("summon minecraft:snowball 8.5 80.5 11.0 {NoGravity:1b}");
+      srvCmd("summon minecraft:ender_pearl 8.0 80.8 11.2 {NoGravity:1b}");
+      srvCmd("summon minecraft:firework_rocket 9.0 80.4 11.2 {LifeTime:100,NoGravity:1b}");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.0 0 -2");
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing action_firework_rocket_burst...");
+      await ctrlB.send(`CAPTURE\taction_firework_rocket_burst\t${path.join(gpuDir, "action_firework_rocket_burst")}\t${path.join(stateDir, "action_firework_rocket_burst.jsonl")}`);
+      markScene("action_firework_rocket_burst");
+      srvCmd("kill @e[type=!minecraft:player]");
+
+      // 9c15. Live Scoreboard Sidebar HUD Overlay
+      proxy.currentScene = "hud_scoreboard_sidebar";
+      srvCmd('scoreboard objectives add tp_score dummy {"text":"HYPER MC","color":"gold","bold":true}');
+      srvCmd("scoreboard objectives setdisplay sidebar tp_score");
+      srvCmd("scoreboard players set Diamonds tp_score 64");
+      srvCmd("scoreboard players set Emeralds tp_score 32");
+      srvCmd("scoreboard players set Iron tp_score 128");
+      srvCmd("scoreboard players set Gold tp_score 16");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 -8");
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing hud_scoreboard_sidebar...");
+      await ctrlB.send(`CAPTURE\thud_scoreboard_sidebar\t${path.join(gpuDir, "hud_scoreboard_sidebar")}\t${path.join(stateDir, "hud_scoreboard_sidebar.jsonl")}`);
+      markScene("hud_scoreboard_sidebar");
+      srvCmd("scoreboard objectives remove tp_score");
+
+      // 9c16. Live Title, Subtitle & Actionbar HUD Overlay
+      proxy.currentScene = "hud_title_subtitle_actionbar";
+      srvCmd("title TruthRecorder times 0 100 0");
+      srvCmd('title TruthRecorder title {"text":"VICTORY","color":"gold","bold":true}');
+      srvCmd('title TruthRecorder subtitle {"text":"Wave 5 Live Gameplay","color":"aqua"}');
+      srvCmd('title TruthRecorder actionbar {"text":"Actionbar Status: Ready","color":"green"}');
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing hud_title_subtitle_actionbar...");
+      await ctrlB.send(`CAPTURE\thud_title_subtitle_actionbar\t${path.join(gpuDir, "hud_title_subtitle_actionbar")}\t${path.join(stateDir, "hud_title_subtitle_actionbar.jsonl")}`);
+      markScene("hud_title_subtitle_actionbar");
+      srvCmd("title TruthRecorder clear");
+
+      // 9c17. Live Colored Multi-Line Chat HUD Overlay
+      proxy.currentScene = "hud_chat_messages_visible";
+      srvCmd('tellraw TruthRecorder [{"text":"[Server] ","color":"gold"},{"text":"Welcome to Hyper MC 1.21.1!","color":"white"}]');
+      srvCmd('tellraw TruthRecorder [{"text":"<Alex> ","color":"aqua"},{"text":"Mining diamonds at Y=-59","color":"green"}]');
+      srvCmd('tellraw TruthRecorder [{"text":"<Steve> ","color":"yellow"},{"text":"Crafting enchanted gear now","color":"light_purple"}]');
+      await ctrlB.send("WAIT_TICKS\t6");
+      console.log("[capture]  -> capturing hud_chat_messages_visible...");
+      await ctrlB.send(`CAPTURE\thud_chat_messages_visible\t${path.join(gpuDir, "hud_chat_messages_visible")}\t${path.join(stateDir, "hud_chat_messages_visible.jsonl")}`);
+      markScene("hud_chat_messages_visible");
+
+      // 9c18. Live Custom Bossbars (Red + Blue Notched Top HUD Bars)
+      proxy.currentScene = "hud_raid_bossbar_omen";
+      srvCmd('bossbar add tp_raid {"text":"Raid - Wave 3","color":"red"}');
+      srvCmd("bossbar set tp_raid color red");
+      srvCmd("bossbar set tp_raid style notched_10");
+      srvCmd("bossbar set tp_raid value 75");
+      srvCmd("bossbar set tp_raid players TruthRecorder");
+      srvCmd('bossbar add tp_shield {"text":"Shield Charge","color":"blue"}');
+      srvCmd("bossbar set tp_shield color blue");
+      srvCmd("bossbar set tp_shield style notched_6");
+      srvCmd("bossbar set tp_shield value 50");
+      srvCmd("bossbar set tp_shield players TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t8");
+      console.log("[capture]  -> capturing hud_raid_bossbar_omen...");
+      await ctrlB.send(`CAPTURE\thud_raid_bossbar_omen\t${path.join(gpuDir, "hud_raid_bossbar_omen")}\t${path.join(stateDir, "hud_raid_bossbar_omen.jsonl")}`);
+      markScene("hud_raid_bossbar_omen");
+      srvCmd("bossbar remove tp_raid");
+      srvCmd("bossbar remove tp_shield");
+
+      // 9c19. Active Mid-Smelt Furnace Screen (live flame + progress arrow + smelted iron ingot in output slot)
+      proxy.currentScene = "active_furnace_smelting_ui";
+      srvCmd("setblock 8 79 10 minecraft:furnace[facing=north]");
+      srvCmd("item replace block 8 79 10 container.0 with minecraft:raw_iron 16");
+      srvCmd("item replace block 8 79 10 container.1 with minecraft:coal 8");
+      srvCmd("item replace block 8 79 10 container.2 with minecraft:iron_ingot 3");
+      srvCmd("tp TruthRecorder 8.5 79.0 8.5 0 20");
+      await ctrlB.send("WAIT_TICKS\t50");
+      await ctrlB.send("USE_BLOCK\t8\t79\t10");
+      await ctrlB.send("WAIT_SCREEN\t*", 15_000);
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing active_furnace_smelting_ui...");
+      await ctrlB.send(`CAPTURE\tactive_furnace_smelting_ui\t${path.join(gpuDir, "active_furnace_smelting_ui")}\t${path.join(stateDir, "active_furnace_smelting_ui.jsonl")}`);
+      markScene("active_furnace_smelting_ui");
+      await ctrlB.send("CLOSE_SCREEN");
+      await ctrlB.send("WAIT_TICKS\t4");
+
+      // 9c20. Active Mid-Brew Brewing Stand Screen (blaze fuel + nether wart + 3 water bottles mid-brew)
+      proxy.currentScene = "active_brewing_stand_ui";
+      srvCmd("setblock 8 79 10 minecraft:brewing_stand");
+      srvCmd("item replace block 8 79 10 container.4 with minecraft:blaze_powder 8");
+      srvCmd("item replace block 8 79 10 container.3 with minecraft:nether_wart 4");
+      srvCmd('item replace block 8 79 10 container.0 with minecraft:potion[minecraft:potion_contents={potion:"minecraft:water"}] 1');
+      srvCmd('item replace block 8 79 10 container.1 with minecraft:potion[minecraft:potion_contents={potion:"minecraft:water"}] 1');
+      srvCmd('item replace block 8 79 10 container.2 with minecraft:potion[minecraft:potion_contents={potion:"minecraft:water"}] 1');
+      await ctrlB.send("WAIT_TICKS\t50");
+      await ctrlB.send("USE_BLOCK\t8\t79\t10");
+      await ctrlB.send("WAIT_SCREEN\t*", 15_000);
+      await ctrlB.send("WAIT_TICKS\t12");
+      console.log("[capture]  -> capturing active_brewing_stand_ui...");
+      await ctrlB.send(`CAPTURE\tactive_brewing_stand_ui\t${path.join(gpuDir, "active_brewing_stand_ui")}\t${path.join(stateDir, "active_brewing_stand_ui.jsonl")}`);
+      markScene("active_brewing_stand_ui");
+      await ctrlB.send("CLOSE_SCREEN");
+      srvCmd("setblock 8 79 10 minecraft:air");
+      srvCmd("clear TruthRecorder");
+      await ctrlB.send("WAIT_TICKS\t4");
+
       // 10. Nether Dimension (tp FIRST so chunks load, THEN carve open scenic Nether gallery, wait for toasts to fade!)
       proxy.currentScene = "nether_dimension";
       srvCmd("effect give TruthRecorder minecraft:instant_health 1 10 true");
