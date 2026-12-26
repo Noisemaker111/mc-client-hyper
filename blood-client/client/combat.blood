@@ -7,7 +7,7 @@ pub const S2C_BLOCK_EVENT: i32 = 0x08
 pub const S2C_CHANGE_DIFFICULTY: i32 = 0x0b
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
-pub const C2S_PLAYER_ABILITIES: i32 = 0x23
+pub const C2S_PLAYER_ABILITIES: i32 = 0x22
 pub const C2S_PLAYER_COMMAND: i32 = 0x25
 pub const C2S_PLAYER_INPUT: i32 = 0x26
 pub const C2S_USE_ITEM: i32 = 0x39
@@ -1153,6 +1153,261 @@ pub fn McClientConn.send_inventory_action(mut conn: McClientConn, action_status:
     let p = build_player_action_payload(action_status, 0, 0, 0, 0u8, 0)
     queue_packet(mut conn.tx, C2S_PLAYER_ACTION, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
+/// Executes a JSON-lines interactive multiplayer gameplay script (`--gameplay-script <path.jsonl>`)
+/// over a live Protocol 767 TCP connection using real `PlayerPhysics.step` and real C2S packets.
+/// @derived net/minecraft/client/player/LocalPlayer & net/minecraft/client/multiplayer/MultiPlayerGameMode
+pub fn run_gameplay_script(
+    script_path: str,
+    mut conn: McClientConn,
+    mut world: VoxelWorld,
+    reg: BakedRegistry,
+    mut phys: PlayerPhysics,
+) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let .Ok(raw) = try std.sys.Fs.read(script_path) else { return 0u64 }
+    let yaw_deg = conn.player_yaw
+    let pitch_deg = conn.player_pitch
+    let yaw_rad = yaw_deg * 0.0174532925f32
+    let flat_fwd = math.Vec3.new(-std.f32.sin(yaw_rad), 0.0f32, std.f32.cos(yaw_rad)).normalize_or_zero()
+    let right = flat_fwd.cross(math.Vec3.Y).normalize_or_zero()
+    phys.flying = false
+    let _ = conn.send_client_information(8u8)
+    let _ = conn.poll_step(mut world, 5_000_000u64)
+
+    let executed: u64 = 0u64
+    let start: u64 = 0u64
+    let n = raw.len()
+    while start < n {
+        let end = start
+        while end < n && raw[end] != 10u8 { end += 1u64 }
+        let line_end = end
+        if line_end > start && raw[line_end - 1u64] == 13u8 { line_end -= 1u64 }
+        if line_end > start {
+            let line_slice = raw.slice(start, line_end)
+            let cur = std.json.Cursor.new(line_slice)
+            let op: str = ""
+            let ticks: i64 = 1i64
+            let slot: i64 = 0i64
+            let bx: i64 = 0i64
+            let by: i64 = 0i64
+            let bz: i64 = 0i64
+            let face: i64 = 1i64
+            let hand: i64 = 0i64
+            let eid: i64 = 0i64
+            let window_id: i64 = 0i64
+            let button: i64 = 0i64
+            let mode: i64 = 0i64
+            let trade_index: i64 = 0i64
+            let name_str: str = ""
+            let cmd_str: str = ""
+            let msg_str: str = ""
+            let look_yaw: f64 = yaw_deg.to_f64()
+            let look_pitch: f64 = pitch_deg.to_f64()
+            let flying_flag = false
+            let sign_l0: str = ""
+            let sign_l1: str = ""
+            let sign_l2: str = ""
+            let sign_l3: str = ""
+            loop {
+                let nf = try cur.next_field()
+                let .Ok(opt) = nf else { break }
+                let .Some(fld) = opt else { break }
+                if fld.key_eq("op") {
+                    if (try fld.value.as_str()) is .Ok(s) { op = s }
+                } else if fld.key_eq("ticks") {
+                    ticks = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 1i64 }
+                } else if fld.key_eq("slot") {
+                    slot = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("x") {
+                    bx = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("y") {
+                    by = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("z") {
+                    bz = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("face") {
+                    face = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 1i64 }
+                } else if fld.key_eq("hand") {
+                    hand = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("eid") {
+                    eid = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("window_id") {
+                    window_id = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("button") {
+                    button = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("mode") {
+                    mode = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("trade_index") {
+                    trade_index = try { fld.value.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+                } else if fld.key_eq("name") {
+                    if (try fld.value.as_str()) is .Ok(s) { name_str = s }
+                } else if fld.key_eq("command") {
+                    if (try fld.value.as_str()) is .Ok(s) { cmd_str = s }
+                } else if fld.key_eq("message") {
+                    if (try fld.value.as_str()) is .Ok(s) { msg_str = s }
+                } else if fld.key_eq("yaw") {
+                    look_yaw = try { fld.value.as_f64()? } catch { std.json.Bad { .. } => yaw_deg.to_f64() }
+                } else if fld.key_eq("pitch") {
+                    look_pitch = try { fld.value.as_f64()? } catch { std.json.Bad { .. } => pitch_deg.to_f64() }
+                } else if fld.key_eq("flying") {
+                    flying_flag = try { fld.value.as_bool()? } catch { std.json.Bad { .. } => false }
+                } else if fld.key_eq("lines") {
+                    let ac = fld.value
+                    let li: u64 = 0u64
+                    loop {
+                        let ne = try ac.next_elem()
+                        let .Ok(eopt) = ne else { break }
+                        let .Some(ev) = eopt else { break }
+                        if (try ev.as_str()) is .Ok(ls) {
+                            if li == 0u64 { sign_l0 = ls }
+                            else if li == 1u64 { sign_l1 = ls }
+                            else if li == 2u64 { sign_l2 = ls }
+                            else if li == 3u64 { sign_l3 = ls }
+                        }
+                        li += 1u64
+                    }
+                }
+            }
+            if op == "walk_forward" {
+                let tc = if ticks > 0i64 { ticks.to_u64() } else { 1u64 }
+                for _ in 0u64..tc {
+                    phys.step(world, reg, flat_fwd, right, PlayerControlInput {
+                        forward: true, backward: false, left: false, right: false,
+                        jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+                    })
+                    let _ = conn.send_player_pos_rot(phys.feet_pos.x.to_f64(), phys.feet_pos.y.to_f64(), phys.feet_pos.z.to_f64(), yaw_deg, pitch_deg, phys.on_ground)
+                    let _ = conn.poll_step(mut world, 2_000_000u64)
+                }
+                executed += 1u64
+            } else if op == "jump" {
+                let tc = if ticks > 0i64 { ticks.to_u64() } else { 14u64 }
+                phys.prev_jump_down = false
+                for ti in 0u64..tc {
+                    phys.step(world, reg, flat_fwd, right, PlayerControlInput {
+                        forward: false, backward: false, left: false, right: false,
+                        jump_up: ti == 0u64, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+                    })
+                    let _ = conn.send_player_pos_rot(phys.feet_pos.x.to_f64(), phys.feet_pos.y.to_f64(), phys.feet_pos.z.to_f64(), yaw_deg, pitch_deg, phys.on_ground)
+                    let _ = conn.poll_step(mut world, 2_000_000u64)
+                }
+                executed += 1u64
+            } else if op == "sprint_forward" {
+                let tc = if ticks > 0i64 { ticks.to_u64() } else { 10u64 }
+                let _ = conn.send_player_command(3)
+                for _ in 0u64..tc {
+                    phys.step(world, reg, flat_fwd, right, PlayerControlInput {
+                        forward: true, backward: false, left: false, right: false,
+                        jump_up: false, sneak_down: false, sprint: true, toggle_fly: false, dt_sec: 0.05f32,
+                    })
+                    let _ = conn.send_player_pos_rot(phys.feet_pos.x.to_f64(), phys.feet_pos.y.to_f64(), phys.feet_pos.z.to_f64(), yaw_deg, pitch_deg, phys.on_ground)
+                    let _ = conn.poll_step(mut world, 2_000_000u64)
+                }
+                let _ = conn.send_player_command(4)
+                executed += 1u64
+            } else if op == "sneak" {
+                let tc = if ticks > 0i64 { ticks.to_u64() } else { 6u64 }
+                let _ = conn.send_player_command(0)
+                for _ in 0u64..tc {
+                    phys.step(world, reg, flat_fwd, right, PlayerControlInput {
+                        forward: false, backward: false, left: false, right: false,
+                        jump_up: false, sneak_down: true, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
+                    })
+                    let _ = conn.send_player_pos_rot(phys.feet_pos.x.to_f64(), phys.feet_pos.y.to_f64(), phys.feet_pos.z.to_f64(), yaw_deg, pitch_deg, phys.on_ground)
+                    let _ = conn.poll_step(mut world, 2_000_000u64)
+                }
+                let _ = conn.send_player_command(1)
+                executed += 1u64
+            } else if op == "select_slot" {
+                let _ = conn.send_set_held_item(slot.to_u32())
+                executed += 1u64
+            } else if op == "break_block" {
+                let _ = conn.send_start_dig(bx.to_i32(), by.to_i32(), bz.to_i32(), face.to_i32())
+                let _ = conn.send_finish_dig(bx.to_i32(), by.to_i32(), bz.to_i32(), face.to_i32())
+                let _ = world.set_block(bx.to_i32(), by.to_i32(), bz.to_i32(), STATE_AIR)
+                executed += 1u64
+            } else if op == "place_block" || op == "use_block" {
+                let _ = conn.send_place_block(bx.to_i32(), by.to_i32(), bz.to_i32(), face.to_i32(), 0.5f32, 1.0f32, 0.5f32)
+                executed += 1u64
+            } else if op == "attack_entity" {
+                let _ = conn.send_attack_entity(eid.to_i32(), false)
+                executed += 1u64
+            } else if op == "wait_ticks" {
+                let tc = if ticks > 0i64 { ticks.to_u64() } else { 1u64 }
+                for _ in 0u64..tc { let _ = conn.poll_step(mut world, 5_000_000u64) }
+                executed += 1u64
+            } else if op == "click_slot" {
+                let _ = conn.send_container_click(window_id.to_u8(), conn.container.state_id, slot.to_i16(), button.to_u8(), mode.to_i32())
+                executed += 1u64
+            } else if op == "close_container" {
+                let _ = conn.send_container_close(window_id.to_u8())
+                executed += 1u64
+            } else if op == "use_item" {
+                let _ = conn.send_use_item(hand.to_i32(), yaw_deg, pitch_deg)
+                executed += 1u64
+            } else if op == "release_use_item" {
+                let _ = conn.send_release_use_item()
+                executed += 1u64
+            } else if op == "drop_item" {
+                let _ = conn.send_inventory_action(4)
+                executed += 1u64
+            } else if op == "drop_all" {
+                let _ = conn.send_inventory_action(3)
+                executed += 1u64
+            } else if op == "swap_hands" {
+                let _ = conn.send_inventory_action(6)
+                executed += 1u64
+            } else if op == "respawn" {
+                let _ = conn.send_respawn_request()
+                executed += 1u64
+            } else if op == "rename_item" {
+                let _ = conn.send_rename_item(name_str)
+                executed += 1u64
+            } else if op == "container_button" {
+                let _ = conn.send_container_button_click(window_id.to_u8(), button.to_u8())
+                executed += 1u64
+            } else if op == "interact_entity" {
+                let _ = conn.send_interact_entity(eid.to_i32(), false)
+                executed += 1u64
+            } else if op == "select_trade" {
+                let _ = conn.send_select_trade(trade_index.to_i32())
+                executed += 1u64
+            } else if op == "look" {
+                yaw_deg = look_yaw.to_f32()
+                pitch_deg = look_pitch.to_f32()
+                let yr = yaw_deg * 0.0174532925f32
+                flat_fwd = math.Vec3.new(-std.f32.sin(yr), 0.0f32, std.f32.cos(yr)).normalize_or_zero()
+                right = flat_fwd.cross(math.Vec3.Y).normalize_or_zero()
+                let _ = conn.send_player_pos_rot(phys.feet_pos.x.to_f64(), phys.feet_pos.y.to_f64(), phys.feet_pos.z.to_f64(), yaw_deg, pitch_deg, phys.on_ground)
+                executed += 1u64
+            } else if op == "chat_command" {
+                let _ = conn.send_chat_command(cmd_str)
+                executed += 1u64
+            } else if op == "chat" {
+                let _ = conn.send_chat_message(msg_str)
+                executed += 1u64
+            } else if op == "sign_update" {
+                let _ = conn.send_sign_update(bx.to_i32(), by.to_i32(), bz.to_i32(), true, sign_l0, sign_l1, sign_l2, sign_l3)
+                executed += 1u64
+            } else if op == "toggle_fly" {
+                phys.flying = flying_flag
+                let _ = conn.send_player_abilities(flying_flag)
+                executed += 1u64
+            } else if op == "swing" {
+                let sw = std.bytes.Bytes.with_capacity(2u64)
+                mc_write_varint(mut sw, hand.to_i32())
+                queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
+                let _ = flush_tx_nonblocking(conn.fd, mut conn.tx)
+                executed += 1u64
+            }
+            let _ = conn.poll_step(mut world, 3_000_000u64)
+        }
+        start = if end < n { end + 1u64 } else { n }
+    }
+    let pump_end = std.sys.Clock.now() + 80_000_000u64
+    while std.sys.Clock.now() < pump_end {
+        if !conn.poll_step(mut world, 5_000_000u64) { break }
+    }
+    executed
 }
 
 test "protocol 767 entity attack, interact, respawn packets and entity AABB raycast" {
