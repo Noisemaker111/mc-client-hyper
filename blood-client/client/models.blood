@@ -434,6 +434,7 @@ priv struct RawFace {
     v1: f32
     tint_index: i32
     cull_dir: i8
+    uv_rot: u8 // 0=0, 1=90, 2=180, 3=270 (BlockFaceUV.rotation)
 }
 
 priv fn raw_face_empty() -> RawFace {
@@ -447,6 +448,7 @@ priv fn raw_face_empty() -> RawFace {
         v1: 16.0f32,
         tint_index: -1,
         cull_dir: -1i8,
+        uv_rot: 0u8,
     }
 }
 
@@ -573,6 +575,10 @@ priv fn parse_raw_face(c: std.json.Cursor) -> RawFace {
             if (try fld.value.as_str()) is .Ok(cf) {
                 f.cull_dir = face_name_to_dir(cf)
             }
+        } else if fld.key_eq("rotation") {
+            let rdeg = try { fld.value.as_i64()?.to_i32() } catch { std.json.Bad { .. } => 0 }
+            let r90 = ((rdeg / 90) % 4 + 4) % 4
+            f.uv_rot = r90.to_u8()
         }
     }
     f
@@ -1336,7 +1342,7 @@ priv fn bake_face_from_raw(
             u1,
             v1,
             cull_dir: rotate_cull_dir(rf.cull_dir, bs_rot_x, bs_rot_y),
-            tint_mode: tint,
+            tint_mode: (tint & 0x3fu8) | ((rf.uv_rot & 3u8) << 6u8),
         },
         has_cut,
         has_trans,
@@ -1539,7 +1545,17 @@ priv fn bake_from_pick(
     }
 
     // 4. Standard single full-cube models (`cube_all`, `cube_column`, `cube_bottom_top`, `leaves`, `ice`, `glass`, double slabs).
-    if raw_elems.len() == 1u64 && is_full_unit_element(raw_elems[0u64]) {
+    // Note: rotated full cubes (`pick.rot_x != 0 || pick.rot_y != 0`, e.g. horizontal logs/pillars/basalt/deepslate and
+    // rotated glazed terracotta) fall through to Step 5 (`SHAPE_ELEMENTS`) so `rotate_local_point` preserves exact 90/180/270
+    // texture UV orientation while keeping `is_opaque_occluder` & `light_opacity = 15`.
+    let has_face_uv_rot = if raw_elems.len() == 1u64 {
+        let e0 = raw_elems[0u64]
+        e0.f_up.uv_rot != 0u8 || e0.f_down.uv_rot != 0u8 || e0.f_east.uv_rot != 0u8
+            || e0.f_west.uv_rot != 0u8 || e0.f_south.uv_rot != 0u8 || e0.f_north.uv_rot != 0u8
+    } else {
+        false
+    }
+    if raw_elems.len() == 1u64 && is_full_unit_element(raw_elems[0u64]) && pick.rot_x == 0 && pick.rot_y == 0 && !has_face_uv_rot {
         let el = raw_elems[0u64]
         let (f_up, hc0, ht0) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_up, 0u32, block_tint, 0, 0)
         let (f_down, hc1, ht1) = bake_face_from_raw(mut packer, archive, opts, mut scratch, mut png_buf, tex_map, el, el.f_down, 1u32, block_tint, 0, 0)
@@ -1590,14 +1606,16 @@ priv fn bake_from_pick(
             tex_map, raw_elems.view_of(), block_tint, pick.rot_x, pick.rot_y,
         )
         let rpass = vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, any_cut, any_trans)
+        let is_full_rot_cube = raw_elems.len() == 1u64 && is_full_unit_element(raw_elems[0u64])
+        let is_occ = is_full_rot_cube && rpass == PASS_OPAQUE
         return (
             BakedBlockModel {
                 render_pass: rpass,
                 shape_kind: SHAPE_ELEMENTS,
                 is_solid_collider: vanilla_block_is_solid_collider(block_name, SHAPE_ELEMENTS),
-                is_opaque_occluder: false,
+                is_opaque_occluder: is_occ,
                 light_emission: emission,
-                light_opacity: if block_name == "powder_snow" { 1u8 } else if block_name.ends_with("_stairs") { 4u8 } else { 0u8 },
+                light_opacity: if is_occ { 15u8 } else if block_name == "powder_snow" { 1u8 } else if block_name.ends_with("_stairs") { 4u8 } else { 0u8 },
                 tint_mode: block_tint,
                 multipart_kind: MP_NONE,
                 multipart_idx: 0u16,
