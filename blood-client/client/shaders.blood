@@ -511,8 +511,18 @@ struct WOut {
   let phase = v.col_meta.z;
   let anim_t = u.weather_params.y;
   let wy = mix(v.col_bounds.y, v.col_bounds.w, v.local_pos.y);
-  let drift = select(0.0, sin(anim_t * 1.35 + phase * 6.28318 + wy * 0.15) * 0.24, is_snow > 0.5);
-  let wp = vec3<f32>(v.col_bounds.x + v.local_pos.x + drift, wy, v.col_bounds.z + v.local_pos.z);
+  var wp: vec3<f32>;
+  if (is_snow > 1.5) {
+    let span = (v.local_uv.x * 2.0 - 1.0) * v.col_meta.y;
+    if (is_snow < 2.5) {
+      wp = vec3<f32>(v.col_bounds.x + span, wy, v.col_bounds.z);
+    } else {
+      wp = vec3<f32>(v.col_bounds.x, wy, v.col_bounds.z + span);
+    }
+  } else {
+    let drift = select(0.0, sin(anim_t * 1.35 + phase * 6.28318 + wy * 0.15) * 0.24, is_snow > 0.5);
+    wp = vec3<f32>(v.col_bounds.x + v.local_pos.x + drift, wy, v.col_bounds.z + v.local_pos.z);
+  }
   o.clip = u.vp * vec4<f32>(wp, 1.0);
   o.local_u = v.local_uv.x;
   o.world_y = wy;
@@ -525,12 +535,22 @@ struct WOut {
   let stripe = f.wmeta.y;
   let phase = f.wmeta.z;
   let inst_alpha = f.wmeta.w;
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  if (is_snow > 1.5) {
+    // Vanilla `LevelRenderer.renderWorldBorder`: tiled `misc/forcefield.png` (`SPRITE_WORLD_BORDER` at `(840, 1392)`),
+    // `depthMask(false)` via `weather_pipeline`, `0.5` repeats/block, `BorderStatus.STATIONARY` `0x20A0FF`.
+    let wb_tile = fract(vec2<f32>((f.world_xz.x + f.world_xz.y) * 0.5, -f.world_y * 0.5));
+    let wb_uv = (vec2<f32>(840.0, 1392.0) + wb_tile * 16.0) / vec2<f32>(1024.0, ah);
+    let wb_tex = textureSampleLevel(atlas_tex, atlas_samp, wb_uv, 0.0);
+    if (wb_tex.a < 0.05) { discard; }
+    let wb_col = min(vec3<f32>(32.0 / 255.0, 160.0 / 255.0, 1.0) * 1.6 + vec3<f32>(0.55, 0.35, 0.15) * wb_tex.r, vec3<f32>(1.0));
+    return vec4<f32>(wb_col, clamp(wb_tex.a * inst_alpha, 0.0, 1.0));
+  }
   let anim_t = u.weather_params.y;
   let speed = select(3.1, 0.42, is_snow > 0.5);
   let v_rep = fract(f.world_y * 0.25 + anim_t * speed + phase);
   let sheet_x = select(896.0, 960.0, is_snow > 0.5);
   let u_wrap = fract(f.local_u + stripe * 0.25);
-  let ah = max(u.atlas_info.y * 16.0, 1024.0);
   // LevelRenderer.renderSnowAndRain: rain.png / snow.png atlas sub-rect inset
   let au = (sheet_x + clamp(u_wrap, 0.01, 0.99) * 64.0) / 1024.0;
   let av = (512.0 + clamp(v_rep, 0.004, 0.996) * 256.0) / ah;

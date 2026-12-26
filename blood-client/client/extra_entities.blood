@@ -397,11 +397,12 @@ priv fn emit_box_list(
 /// Emits Sniffer (`SnifferModel.createBodyLayer`): 25x19x40 body + head + 6 legs.
 /// @derived net/minecraft/client/model/SnifferModel.createBodyLayer
 priv fn emit_sniffer(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
-    // `SnifferModel.createBodyLayer`: `root` at `(0, 5, 0)`, body `[-12.5, -14, -20, 25, 29, 40]` + green moss outer shell `[62, 0]` (`25x24x40`).
+    // Exact Vanilla `SnifferModel.createBodyLayer`: `root` at `(0, 5, 0)`, body `[-12.5, -14, -20, 25, 29, 40]`,
+    // plus green moss outer shell `[62, 0]` (`25x24x40` with `CubeDeformation(0.5f)` preserving exact undeformed UV net).
+    // @derived net/minecraft/client/model/SnifferModel.createBodyLayer
     let p = extra_root_pose(ent, 1.0f32).mul(Pose4.translation(0.0f32, 5.0f32 / 16.0f32, 0.0f32))
-    let boxes: [[i32; 8]; 12] = [
+    let boxes: [[i32; 8]; 11] = [
         [62, 68, -12, -14, -20, 25, 29, 40],
-        [62, 0, -13, -15, -21, 27, 25, 42],
         [8, 15, -6, -1, -31, 13, 18, 11],
         [10, 45, -6, 0, -40, 13, 7, 9],
         [10, 57, -6, 2, -40, 13, 12, 9],
@@ -414,6 +415,8 @@ priv fn emit_sniffer(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEnti
         [0, 123, -11, 10, 11, 7, 10, 8],
     ]
     let q = emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_SNIFFER_X, ENTITY_SHEET_SNIFFER_Y, sky8, blk8)
+    let p_moss = p.mul(Pose4.scaling(26.0f32 / 25.0f32, 25.0f32 / 24.0f32, 41.0f32 / 40.0f32))
+    q += emit_extra_uv_box(mut verts, mut inds, p_moss, [62, 0, -12, -14, -20, 25, 24, 40], ENTITY_SHEET_SNIFFER_X, ENTITY_SHEET_SNIFFER_Y, sky8, blk8, false)
     q + emit_extra_uv_box(mut verts, mut inds, p, [32, 123, 4, 10, 11, 7, 10, 8], ENTITY_SHEET_SNIFFER_X, ENTITY_SHEET_SNIFFER_Y, sky8, blk8, false)
 }
 
@@ -546,16 +549,30 @@ priv fn emit_humanoid_extra(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Rem
     } else {
         (ENTITY_SHEET_WITCH_X, ENTITY_SHEET_WITCH_Y)
     }
-    let boxes: [[i32; 8]; 7] = [
+    let body_boxes: [[i32; 8]; 5] = [
         [0, 0, -4, -10, -4, 8, 10, 8],
         [24, 0, -1, -3, -6, 2, 4, 2],
         [16, 20, -4, 0, -3, 8, 12, 6],
-        [40, 46, -8, 0, -2, 4, 12, 4],
-        [40, 46, 4, 0, -2, 4, 12, 4],
         [0, 22, -4, 12, -2, 4, 12, 4],
         [0, 22, 0, 12, -2, 4, 12, 4],
     ]
-    let q = emit_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+    let q = emit_box_list(mut verts, mut inds, p, body_boxes, sx, sy, sky8, blk8)
+    if et == ENTITY_TYPE_PILLAGER {
+        // `IllagerModel.createBodyLayer`: `right_arm`/`left_arm` at `texOffs(40, 46)` (Pillager holds crossbow).
+        let arm_boxes: [[i32; 8]; 2] = [
+            [40, 46, -8, 0, -2, 4, 12, 4],
+            [40, 46, 4, 0, -2, 4, 12, 4],
+        ]
+        q += emit_box_list(mut verts, mut inds, p, arm_boxes, sx, sy, sky8, blk8)
+    } else {
+        // Exact `VillagerModel.createBodyModel` (bc 247..333) / `IllagerModel` crossed `arms`:
+        // `PartPose.offsetAndRotation(0, 3, -1, -0.75f, 0, 0)` with `(44, 22)` sleeves + `(40, 38)` crossed center.
+        // @derived net/minecraft/client/model/VillagerModel.createBodyModel
+        let ap = p.mul(Pose4.translation(0.0f32, 3.0f32 / 16.0f32, -1.0f32 / 16.0f32)).mul(Pose4.rot_x(-0.75f32))
+        q += emit_extra_uv_box(mut verts, mut inds, ap, [44, 22, -8, -2, -2, 4, 8, 4], sx, sy, sky8, blk8, false)
+        q += emit_extra_uv_box(mut verts, mut inds, ap, [44, 22, 4, -2, -2, 4, 8, 4], sx, sy, sky8, blk8, true)
+        q += emit_extra_uv_box(mut verts, mut inds, ap, [40, 38, -4, 2, -2, 8, 4, 4], sx, sy, sky8, blk8, false)
+    }
     if et == ENTITY_TYPE_WITCH {
         // Exact Vanilla `WitchModel.createBodyLayer` 4-tier pointed hat + villager coat (`witch.png` 64x128)
         // @derived net/minecraft/client/model/WitchModel.createBodyLayer
@@ -820,17 +837,25 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
         return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_BOAT_X, ENTITY_SHEET_BOAT_Y, sky8, blk8)
     }
     if et == ENTITY_TYPE_POLAR_BEAR {
-        // `PolarBearRenderer.scale` (bc 1..7): `poseStack.scale(1.2F, 1.2F, 1.2F)`.
+        // Exact Vanilla `PolarBearRenderer.scale` (`1.2f`) + `PolarBearModel.createBodyLayer`:
+        // `head` at `(0, 10, -16)` + `mouth` + `ears`; `body` at `(-2, 9, 12)` rotated `xRot = PI/2` (`14x14x11` + `12x12x10`); 4 legs.
+        // @derived net/minecraft/client/model/PolarBearModel.createBodyLayer & net/minecraft/client/renderer/entity/PolarBearRenderer.scale
         let p = extra_root_pose(ent, 1.2f32)
-        let boxes: [[i32; 8]; 6] = [
-            [0, 19, -7, 2, -13, 14, 14, 24],
-            [0, 0, -4, 4, -20, 8, 7, 7],
-            [50, 22, -6, 14, -10, 4, 10, 4],
-            [50, 22, 2, 14, -10, 4, 10, 4],
-            [50, 40, -6, 14, 6, 4, 10, 4],
-            [50, 40, 2, 14, 6, 4, 10, 4],
+        let bp = p.mul(Pose4.translation(-2.0f32 / 16.0f32, 9.0f32 / 16.0f32, 12.0f32 / 16.0f32)).mul(Pose4.rot_x(1.5707964f32))
+        let q: u64 = 0u64
+        q += emit_extra_uv_box(mut verts, mut inds, bp, [0, 19, -5, -13, -7, 14, 14, 11], ENTITY_SHEET_POLAR_BEAR_X, ENTITY_SHEET_POLAR_BEAR_Y, sky8, blk8, false)
+        q += emit_extra_uv_box(mut verts, mut inds, bp, [39, 0, -4, -25, -7, 12, 12, 10], ENTITY_SHEET_POLAR_BEAR_X, ENTITY_SHEET_POLAR_BEAR_Y, sky8, blk8, false)
+        let boxes: [[i32; 8]; 8] = [
+            [0, 0, -4, 7, -19, 7, 7, 7],
+            [0, 44, -2, 11, -22, 5, 3, 3],
+            [26, 0, -4, 6, -17, 2, 2, 1],
+            [26, 0, 2, 6, -17, 2, 2, 1],
+            [50, 22, -6, 14, 4, 4, 10, 8],
+            [50, 22, 2, 14, 4, 4, 10, 8],
+            [50, 40, -6, 14, -10, 4, 10, 6],
+            [50, 40, 2, 14, -10, 4, 10, 6],
         ]
-        return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_POLAR_BEAR_X, ENTITY_SHEET_POLAR_BEAR_Y, sky8, blk8)
+        return q + emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_POLAR_BEAR_X, ENTITY_SHEET_POLAR_BEAR_Y, sky8, blk8)
     }
     // `ThrownTridentRenderer.render` (bc 5..58) + `TridentModel.createLayer` (pole 1x25x1, base 3x2x1, 3 spikes).
     if et == ENTITY_TYPE_TRIDENT {
