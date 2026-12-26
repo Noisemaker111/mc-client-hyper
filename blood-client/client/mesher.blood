@@ -784,7 +784,8 @@ priv fn emit_baked_element(
         let sb = if emissive > nb { emissive } else { nb }
         let s8 = vanilla_light_to_u8(ns.to_f32())
         let b8 = vanilla_light_to_u8(sb.to_f32())
-        let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, bf.tint_mode)
+        let uv_rot = (bf.tint_mode >> 6u8) & 3u8
+        let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, bf.tint_mode & 0x3fu8)
 
         let (p0, p1, p2, p3) = if fdir == 0u32 {
             (
@@ -830,8 +831,19 @@ priv fn emit_baked_element(
             )
         }
 
+        // Exact Vanilla `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` (`bc 18..41`).
+        let (q0, q1, q2, q3) = if uv_rot == 1u8 {
+            (p3, p0, p1, p2)
+        } else if uv_rot == 2u8 {
+            (p2, p3, p0, p1)
+        } else if uv_rot == 3u8 {
+            (p1, p2, p3, p0)
+        } else {
+            (p0, p1, p2, p3)
+        }
+
         push_lit_quad(
-            mut verts, mut inds, p0, p1, p2, p3,
+            mut verts, mut inds, q0, q1, q2, q3,
             bf.u0, bf.v0, bf.u1, bf.v1,
             bf.tile_id, rot_dir, render_pass, true, el.shade,
             tr, tg, tb,
