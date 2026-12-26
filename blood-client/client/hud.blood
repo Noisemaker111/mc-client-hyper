@@ -185,6 +185,8 @@ pub struct HudState {
     pub slot_tool_tiles: Vec<u32>
     pub container: ContainerScreenState
     pub boss_bar: BossBarState = BossBarState.none()
+    pub heart_style: u8 = 0u8
+    pub absorption_hearts: i32 = 0
     pub cursor_x: f32 = -1.0f32
     pub cursor_y: f32 = -1.0f32
     pub target_hit: Option<RaycastHit>
@@ -610,9 +612,17 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             )
         }
 
-        // 5b. Official Mojang 10 survival hearts (`heart/container.png`, `full.png`, `half.png`, 9x9 at 8px step)
+        // 5b. Official Mojang 10 survival hearts (`heart/container.png`, `full.png`, `poisoned_*`, `withered_*`, `absorbing_*`)
+        // @derived net/minecraft/client/gui/Gui.renderHearts & Gui$HeartType.forPlayer
         let hp_raw = (state.health + 0.5f32).to_i64().to_i32()
         let hp = if hp_raw < 0 { 0 } else if hp_raw > 20 { 20 } else { hp_raw }
+        let (hf_x, hf_y, hh_x, hh_y) = if state.heart_style == 2u8 {
+            (SPRITE_HEART_WITHER_FULL_X, SPRITE_HEART_WITHER_FULL_Y, SPRITE_HEART_WITHER_HALF_X, SPRITE_HEART_WITHER_HALF_Y)
+        } else if state.heart_style == 1u8 {
+            (SPRITE_HEART_POISON_FULL_X, SPRITE_HEART_POISON_FULL_Y, SPRITE_HEART_POISON_HALF_X, SPRITE_HEART_POISON_HALF_Y)
+        } else {
+            (SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y, SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y)
+        }
         let status_y = sh - 39.0f32 * gui_scale
         for hi in 0i32..10i32 {
             let hx = bar_x + (hi * 8).to_f32() * gui_scale
@@ -632,7 +642,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                     hx, status_y,
                     SPRITE_HEART_W.to_f32() * gui_scale,
                     SPRITE_HEART_H.to_f32() * gui_scale,
-                    SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y, SPRITE_HEART_W, SPRITE_HEART_H,
+                    hf_x, hf_y, SPRITE_HEART_W, SPRITE_HEART_H,
                     1.0f32,
                 )
             } else if hp == half_th {
@@ -641,9 +651,23 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                     hx, status_y,
                     SPRITE_HEART_W.to_f32() * gui_scale,
                     SPRITE_HEART_H.to_f32() * gui_scale,
-                    SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y, SPRITE_HEART_W, SPRITE_HEART_H,
+                    hh_x, hh_y, SPRITE_HEART_W, SPRITE_HEART_H,
                     1.0f32,
                 )
+            }
+        }
+        if state.absorption_hearts > 0 {
+            let abs_n = if state.absorption_hearts > 20 { 20 } else { state.absorption_hearts }
+            let abs_cnt = (abs_n + 1) / 2
+            let abs_y = status_y - 10.0f32 * gui_scale
+            for ai in 0i32..abs_cnt {
+                let ax = bar_x + (ai * 8).to_f32() * gui_scale
+                push_sprite_rect(mut vertices, mut indices, sw, sh, ax, abs_y, SPRITE_HEART_W.to_f32() * gui_scale, SPRITE_HEART_H.to_f32() * gui_scale, SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+                if abs_n >= (ai + 1) * 2 {
+                    push_sprite_rect(mut vertices, mut indices, sw, sh, ax, abs_y, SPRITE_HEART_W.to_f32() * gui_scale, SPRITE_HEART_H.to_f32() * gui_scale, SPRITE_HEART_ABSORB_FULL_X, SPRITE_HEART_ABSORB_FULL_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+                } else {
+                    push_sprite_rect(mut vertices, mut indices, sw, sh, ax, abs_y, SPRITE_HEART_W.to_f32() * gui_scale, SPRITE_HEART_H.to_f32() * gui_scale, SPRITE_HEART_ABSORB_HALF_X, SPRITE_HEART_ABSORB_HALF_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+                }
             }
         }
 
