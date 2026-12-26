@@ -115,7 +115,7 @@ pub fn resolve_held_item_synced(
 priv fn upload_held_viewmodel_opt(
     cam: Camera, world: VoxelWorld, reg: BakedRegistry, item_opt: Option<HeldItemKind>,
     walk_bob_phase: f32, walk_bob_amp: f32, swing_progress: f32, has_offhand_shield: bool,
-    has_mainhand_shield: bool, is_blocking_shield: bool,
+    has_mainhand_shield: bool, is_blocking_shield: bool, offhand_tool_tile: u32,
 ) -> u64 needs { WgpuHost } {
     let (sl, bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let sky8 = vanilla_light_to_u8(sl.to_f32())
@@ -132,6 +132,8 @@ priv fn upload_held_viewmodel_opt(
     }
     if has_offhand_shield {
         append_first_person_offhand_shield(mut vm, cam, sky8, blk8)
+    } else if offhand_tool_tile > 0u32 {
+        append_first_person_offhand_tool(mut vm, cam, offhand_tool_tile, sky8, blk8, reg)
     }
     if vm.indices.len() == 0u64 {
         let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
@@ -894,8 +896,10 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
     let has_offhand_shield = live_container.player_slots.len() > 45u64 && live_container.player_slots[45u64].item_id == 1_162
+    let offhand_item_id = if live_container.player_slots.len() > 45u64 && !live_container.player_slots[45u64].is_empty() { live_container.player_slots[45u64].item_id } else { 0 }
+    let (offhand_tool_tile, _off_blk) = if offhand_item_id > 0 && !has_offhand_shield { vanilla_item_visual(offhand_item_id) } else { (0u32, 0u16) }
     let has_mainhand_shield = live_container.hotbar_item(selected_slot).item_id == 1_162
-    let vm_tris = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item)
+    let vm_tris = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item, offhand_tool_tile)
 
     // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
     let effective_tod: i64 = if time_of_day_override >= 0i64 {
@@ -1455,7 +1459,7 @@ priv fn run_interactive_window_client(
         }
         let has_offhand_shield = conn.container.player_slots.len() > 45u64 && conn.container.player_slots[45u64].item_id == 1_162
         let has_mainhand_shield = conn.container.hotbar_item(selected_slot).item_id == 1_162
-        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield, has_mainhand_shield, false)
+        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield, has_mainhand_shield, false, 0u32)
 
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
             last_pos_send_ns = now
