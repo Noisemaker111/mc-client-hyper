@@ -890,7 +890,13 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let offhand_item_id = if live_container.player_slots.len() > 45u64 && !live_container.player_slots[45u64].is_empty() { live_container.player_slots[45u64].item_id } else { 0 }
     let (offhand_tool_tile, _off_blk) = if offhand_item_id > 0 && !has_offhand_shield { vanilla_item_visual(offhand_item_id) } else { (0u32, 0u16) }
     let has_mainhand_shield = live_container.hotbar_item(selected_slot).item_id == 1_162
-    let vm_tris = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item, offhand_tool_tile)
+    let live_player_dead = got_hp && live_health <= 0.0f32
+    let vm_tris = if live_player_dead {
+        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
+        0u64
+    } else {
+        upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item, offhand_tool_tile)
+    }
 
     // Resolve active dimension + dynamic 24,000-tick day/night sky cycle (SetTime 0x64 or --time-of-day).
     let effective_tod: i64 = if time_of_day_override >= 0i64 {
@@ -906,7 +912,12 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let held_item_id = live_container.hotbar_item(selected_slot).item_id
     let is_scoping = live_using_item && held_item_id == 933
     let is_drawing_bow = live_using_item && held_item_id == 801
-    if is_scoping {
+    if live_player_dead {
+        // Mojang GameRenderer.getFov (bc 83..124) & GameRenderer.bobHurt (bc 39..77) at steady-state deathTime=20:
+        let death_t: f32 = 20.0f32
+        cam.fov_y_rad = cam.fov_y_rad / ((1.0f32 - 500.0f32 / (death_t + 500.0f32)) * 2.0f32 + 1.0f32)
+        cam.roll_rad = (40.0f32 - 8000.0f32 / (death_t + 200.0f32)) * 0.0174532925f32
+    } else if is_scoping {
         // Mojang GameRenderer.getFov: spyglass multiplies FOV by 0.1
         cam.fov_y_rad = cam.fov_y_rad * 0.1f32
     } else if is_drawing_bow {
