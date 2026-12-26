@@ -198,24 +198,62 @@ priv fn uvlock_corner_uv(p: (f32, f32, f32), wx: f32, wy: f32, wz: f32, rot_dir:
     (1.0f32 - rx, 1.0f32 - ry)
 }
 
-priv fn push_lit_quad_uv4(
+priv fn elem_corner_uv_st(p: (f32, f32, f32), wx: f32, wy: f32, wz: f32, rot_dir: u32) -> (f32, f32) {
+    let rx = p.0 - wx; let ry = p.1 - wy; let rz = p.2 - wz
+    let (u, v) = if rot_dir == 0u32 || rot_dir == 1u32 { (rx, rz) }
+        else if rot_dir == 2u32 || rot_dir == 3u32 { (rz, ry) }
+        else { (rx, ry) }
+    let cu = if u < 0.0f32 { 0.0f32 } else if u > 1.0f32 { 1.0f32 } else { u }
+    let cv = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    (cu, cv)
+}
+
+priv fn bilerp_ao_light(
+    su: f32, sv: f32,
+    a00: f32, a01: f32, a10: f32, a11: f32,
+    s00: f32, s01: f32, s10: f32, s11: f32,
+    b00: f32, b01: f32, b10: f32, b11: f32,
+) -> (f32, u8, u8) {
+    let w00 = (1.0f32 - su) * (1.0f32 - sv)
+    let w01 = (1.0f32 - su) * sv
+    let w10 = su * (1.0f32 - sv)
+    let w11 = su * sv
+    let af = w00 * a00 + w01 * a01 + w10 * a10 + w11 * a11
+    let sf = w00 * s00 + w01 * s01 + w10 * s10 + w11 * s11
+    let bf = w00 * b00 + w01 * b01 + w10 * b10 + w11 * b11
+    let si = (sf + 0.5f32).to_u32()
+    let bi = (bf + 0.5f32).to_u32()
+    (af, if si > 255u32 { 255u8 } else { si.to_u8() }, if bi > 255u32 { 255u8 } else { bi.to_u8() })
+}
+
+priv fn push_lit_quad_uv4_ao(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
     p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32), p3: (f32, f32, f32),
     uv0: (f32, f32), uv1: (f32, f32), uv2: (f32, f32), uv3: (f32, f32),
     tile_id: u32, face_dir: u32, render_pass: u8, shade_on: bool,
-    tr: u8, tg: u8, tb: u8, sky8: u8, blk8: u8,
+    tr: u8, tg: u8, tb: u8,
+    ao0: f32, ao1: f32, ao2: f32, ao3: f32,
+    s0: u8, s1: u8, s2: u8, s3: u8,
+    b0: u8, b1: u8, b2: u8, b3: u8,
 ) {
     let base: u32 = verts.len().to_u32()
     let shade = if shade_on { face_directional_shade(face_dir) } else { 1.00f32 }
-    let col = pack_vertex_color(tr, tg, tb, shade)
-    let meta = pack_vertex_meta(face_dir, render_pass, true, sky8, blk8)
-    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: uv0.0, v: uv0.1, tile_id, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: uv1.0, v: uv1.1, tile_id, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: uv2.0, v: uv2.1, tile_id, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: uv3.0, v: uv3.1, tile_id, packed_color: col, packed_meta: meta })
-    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
-    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    let c0 = pack_vertex_color(tr, tg, tb, shade * ao0)
+    let c1 = pack_vertex_color(tr, tg, tb, shade * ao1)
+    let c2 = pack_vertex_color(tr, tg, tb, shade * ao2)
+    let c3 = pack_vertex_color(tr, tg, tb, shade * ao3)
+    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: uv0.0, v: uv0.1, tile_id, packed_color: c0, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s0, b0) })
+    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: uv1.0, v: uv1.1, tile_id, packed_color: c1, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s1, b1) })
+    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: uv2.0, v: uv2.1, tile_id, packed_color: c2, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s2, b2) })
+    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: uv3.0, v: uv3.1, tile_id, packed_color: c3, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s3, b3) })
+    if ao0 + ao2 < ao1 + ao3 {
+        inds.push(base + 1u32); inds.push(base + 2u32); inds.push(base + 3u32)
+        inds.push(base + 1u32); inds.push(base + 3u32); inds.push(base)
+    } else {
+        inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+        inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    }
 }
 
 priv fn push_lit_quad(
@@ -864,19 +902,17 @@ priv fn emit_baked_element(
             )
         }
 
-        if (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0) && uv_rot == 0u8 {
-            push_lit_quad_uv4(
-                mut verts, mut inds, p0, p1, p2, p3,
+        let (q0, q1, q2, q3, uv0, uv1, uv2, uv3) = if (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0) && uv_rot == 0u8 {
+            (
+                p0, p1, p2, p3,
                 uvlock_corner_uv(p0, wx, wy, wz, rot_dir),
                 uvlock_corner_uv(p1, wx, wy, wz, rot_dir),
                 uvlock_corner_uv(p2, wx, wy, wz, rot_dir),
                 uvlock_corner_uv(p3, wx, wy, wz, rot_dir),
-                bf.tile_id, rot_dir, render_pass, el.shade,
-                tr, tg, tb, s8, b8,
             )
         } else {
             // Exact Vanilla `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` (`bc 18..41`).
-            let (q0, q1, q2, q3) = if uv_rot == 1u8 {
+            let (r0, r1, r2, r3) = if uv_rot == 1u8 {
                 (p3, p0, p1, p2)
             } else if uv_rot == 2u8 {
                 (p2, p3, p0, p1)
@@ -885,13 +921,54 @@ priv fn emit_baked_element(
             } else {
                 (p0, p1, p2, p3)
             }
+            (r0, r1, r2, r3, (bf.u0, bf.v0), (bf.u0, bf.v1), (bf.u1, bf.v1), (bf.u1, bf.v0))
+        }
 
-            push_lit_quad(
-                mut verts, mut inds, q0, q1, q2, q3,
-                bf.u0, bf.v0, bf.u1, bf.v1,
-                bf.tile_id, rot_dir, render_pass, true, el.shade,
-                tr, tg, tb,
-                3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+        // Exact Vanilla `ModelBlockRenderer$AmbientOcclusionFace.calculate` smooth AO + light interpolation
+        // on non-emissive shaded elements (boundary faces sample neighbor `(bx+ndx, by+ndy, bz+ndz)`,
+        // recessed faces like slab tops / stair steps / walls sample local `(bx, by, bz)`).
+        if (on_boundary || render_pass != PASS_TRANSLUCENT) && emissive == 0u8 && el.shade {
+            let (ux, uy, uz, vx, vy, vz): (i64, i64, i64, i64, i64, i64) = if rot_dir == 0u32 || rot_dir == 1u32 {
+                (1, 0, 0, 0, 0, 1)
+            } else if rot_dir == 2u32 || rot_dir == 3u32 {
+                (0, 0, 1, 0, 1, 0)
+            } else {
+                (1, 0, 0, 0, 1, 0)
+            }
+            let nx = if on_boundary { bx + ndx } else { bx }
+            let ny = if on_boundary { by + ndy } else { by }
+            let nz = if on_boundary { bz + ndz } else { bz }
+            let (ac00, sc00, bc00) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz, -vx, -vy, -vz)
+            let (ac01, sc01, bc01) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz,  vx,  vy,  vz)
+            let (ac10, sc10, bc10) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz, -vx, -vy, -vz)
+            let (ac11, sc11, bc11) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz,  vx,  vy,  vz)
+            let a00 = ao_factor(ac00); let a01 = ao_factor(ac01); let a10 = ao_factor(ac10); let a11 = ao_factor(ac11)
+            let s00 = if sc00 > s8 || on_boundary { sc00.to_f32() } else { s8.to_f32() }
+            let s01 = if sc01 > s8 || on_boundary { sc01.to_f32() } else { s8.to_f32() }
+            let s10 = if sc10 > s8 || on_boundary { sc10.to_f32() } else { s8.to_f32() }
+            let s11 = if sc11 > s8 || on_boundary { sc11.to_f32() } else { s8.to_f32() }
+            let b00 = if bc00 > b8 || on_boundary { bc00.to_f32() } else { b8.to_f32() }
+            let b01 = if bc01 > b8 || on_boundary { bc01.to_f32() } else { b8.to_f32() }
+            let b10 = if bc10 > b8 || on_boundary { bc10.to_f32() } else { b8.to_f32() }
+            let b11 = if bc11 > b8 || on_boundary { bc11.to_f32() } else { b8.to_f32() }
+            let (su0, sv0) = elem_corner_uv_st(q0, wx, wy, wz, rot_dir)
+            let (su1, sv1) = elem_corner_uv_st(q1, wx, wy, wz, rot_dir)
+            let (su2, sv2) = elem_corner_uv_st(q2, wx, wy, wz, rot_dir)
+            let (su3, sv3) = elem_corner_uv_st(q3, wx, wy, wz, rot_dir)
+            let (fa0, fs0, fb0) = bilerp_ao_light(su0, sv0, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
+            let (fa1, fs1, fb1) = bilerp_ao_light(su1, sv1, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
+            let (fa2, fs2, fb2) = bilerp_ao_light(su2, sv2, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
+            let (fa3, fs3, fb3) = bilerp_ao_light(su3, sv3, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
+            push_lit_quad_uv4_ao(
+                mut verts, mut inds, q0, q1, q2, q3, uv0, uv1, uv2, uv3,
+                bf.tile_id, rot_dir, render_pass, el.shade,
+                tr, tg, tb, fa0, fa1, fa2, fa3, fs0, fs1, fs2, fs3, fb0, fb1, fb2, fb3,
+            )
+        } else {
+            push_lit_quad_uv4_ao(
+                mut verts, mut inds, q0, q1, q2, q3, uv0, uv1, uv2, uv3,
+                bf.tile_id, rot_dir, render_pass, el.shade,
+                tr, tg, tb, 1.0f32, 1.0f32, 1.0f32, 1.0f32, s8, s8, s8, s8, b8, b8, b8, b8,
             )
         }
         raw_faces += 1u64
