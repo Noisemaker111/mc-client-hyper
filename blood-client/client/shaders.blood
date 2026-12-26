@@ -570,9 +570,8 @@ struct POut {
 /// 2D HUD pass for real Mojang Gui sprites and `ascii.png` bitmap font quads.
 /// @derived net/minecraft/client/gui/GuiGraphics & assets/minecraft/shaders/core/position_tex_color.fsh & assets/minecraft/shaders/core/position_color.fsh
 pub fn wgsl_hud_shader() -> str {
-    """
-@group(0) @binding(1) var atlas_tex: texture_2d<f32>;
-@group(0) @binding(2) var atlas_samp: sampler;
+    let s = wgsl_uniforms_header()
+    s.push("""
 struct HIn {
   @location(0) pos: vec2<f32>,
   @location(1) uv: vec2<f32>,
@@ -601,13 +600,16 @@ struct HOut {
     }
     return f.color;
   }
-  // Gui.renderCrosshair: high-contrast crosshair against bright sky (ONE_MINUS_DST_COLOR equivalent)
+  // Gui.renderCrosshair: high-contrast crosshair (ONE_MINUS_DST_COLOR equivalent: bright on dark scenes, dark on bright sky)
   if (f.uv.x >= 0.218 && f.uv.x <= 0.235 && f.uv.y >= 0.249 && f.uv.y <= 0.259) {
-    return vec4<f32>(vec3<f32>(0.18), tex.a * f.color.a);
+    let bg_luma = dot(u.fog_color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let ch_col = select(vec3<f32>(0.90), vec3<f32>(0.18), bg_luma > 0.35);
+    return vec4<f32>(ch_col, tex.a * f.color.a);
   }
   return vec4<f32>(tex.rgb * f.color.rgb, tex.a * f.color.a);
 }
-"""
+""")
+    s
 }
 
 /// Packs little-endian `f32` vertex attributes for GPU upload.
