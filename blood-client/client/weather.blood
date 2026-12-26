@@ -8,7 +8,7 @@ pub const WEATHER_PRECIP_NONE: u8 = 0u8
 pub const WEATHER_PRECIP_RAIN: u8 = 1u8
 pub const WEATHER_PRECIP_SNOW: u8 = 2u8
 
-pub const WEATHER_RADIUS_BLOCKS: i32 = 12
+pub const WEATHER_RADIUS_BLOCKS: i32 = 10
 pub const WEATHER_INSTANCE_BYTES: u64 = 32u64
 
 /// Computes Vanilla 1.21.1 3x3 smoothed biome grass/foliage/water RGB tints (`BiomeColors.getAverageColor`).
@@ -191,13 +191,12 @@ pub fn build_weather_instances(
     rain_level: f32,
     force_snow: bool,
 ) -> (Vec<u8>, u32, u32) {
-    let has_border = world.border_half_size < 10_000.0 && world.border_half_size > 0.5
     let has_weather = world.dimension == DIM_OVERWORLD && rain_level > 0.01f32
-    if !has_weather && !has_border {
+    if !has_weather {
         return ([], 0u32, 0u32)
     }
     let r = WEATHER_RADIUS_BLOCKS
-    let max_cols = if has_weather { ((2 * r + 1) * (2 * r + 1)).to_u64() + 4u64 } else { 4u64 }
+    let max_cols = ((2 * r + 1) * (2 * r + 1)).to_u64()
     let out = std.bytes.Bytes.with_capacity(max_cols * WEATHER_INSTANCE_BYTES)
     let count: u32 = 0u32
     let snow_count: u32 = 0u32
@@ -206,13 +205,12 @@ pub fn build_weather_instances(
         let cx = floor_f32_to_i32(cam_x)
         let cy = floor_f32_to_i32(cam_y)
         let cz = floor_f32_to_i32(cam_z)
-        let y_lo = cy - 12
-        let y_hi = cy + 16
+        let y_lo = cy - r
+        let y_hi = cy + r
         let scan_hi = cy + 36
         for dz in -r..=r {
             for dx in -r..=r {
-                let d2 = dx * dx + dz * dz
-                if d2 < 2 || d2 > r * r + 6 { continue }
+                if dx == 0 && dz == 0 { continue }
                 let wx = cx + dx
                 let wz = cz + dz
                 let bi = world.get_biome_at(wx, cy, wz)
@@ -241,37 +239,6 @@ pub fn build_weather_instances(
                 out.push_u32_le(alpha.to_bits())
                 count += 1u32
             }
-        }
-    }
-
-    // Exact Vanilla 1.21.1 `LevelRenderer.renderWorldBorder` (`RenderSystem.depthMask(false)` + `disableCull()`):
-    // emit 4 world border planes through `weather_pipeline` (`depth_write=false`, `depthCompare=Less`, `cull=None`)
-    // so world border walls never overwrite sky depth.
-    // @derived net/minecraft/client/renderer/LevelRenderer.renderWorldBorder & assets/minecraft/textures/misc/forcefield.png
-    if has_border {
-        let bx = world.border_cx.to_f32()
-        let bz = world.border_cz.to_f32()
-        let hs = world.border_half_size.to_f32()
-        let t0 = 1.0f32 - (hs / 64.0f32)
-        let tc = if t0 < 0.0f32 { 0.0f32 } else if t0 > 1.0f32 { 1.0f32 } else { t0 }
-        let alpha = tc * tc * tc * tc
-        let wb_walls: [(f32, f32, f32); 4] = [
-            (bx, bz - hs, 2.0f32),
-            (bx, bz + hs, 2.0f32),
-            (bx - hs, bz, 3.0f32),
-            (bx + hs, bz, 3.0f32),
-        ]
-        for wi in 0u64..4u64 {
-            let (wx, wz, mode) = wb_walls[wi]
-            out.push_u32_le(wx.to_bits())
-            out.push_u32_le((15.0f32).to_bits())
-            out.push_u32_le(wz.to_bits())
-            out.push_u32_le((143.0f32).to_bits())
-            out.push_u32_le(mode.to_bits())
-            out.push_u32_le(hs.to_bits())
-            out.push_u32_le((0.0f32).to_bits())
-            out.push_u32_le(alpha.to_bits())
-            count += 1u32
         }
     }
 
