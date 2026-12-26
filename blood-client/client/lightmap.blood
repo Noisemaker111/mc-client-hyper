@@ -575,15 +575,39 @@ priv fn vanilla_sunrise_rgb(pi: f32) -> (f32, f32, f32) {
     (pi * 0.3f32 + 0.7f32, pi * pi * 0.7f32 + base, base)
 }
 
+/// Exact Vanilla 1.21.1 `LocalPlayer.getWaterVision()` (`bc 12..96` in `minecraft-1.21.1-named.jar`).
+/// @derived net/minecraft/client/player/LocalPlayer.getWaterVision
+pub fn vanilla_water_vision(water_vision_ticks: i32) -> f32 {
+    if water_vision_ticks <= 0 { return 0.0f32 }
+    if water_vision_ticks >= 600 { return 1.0f32 }
+    let t = water_vision_ticks.to_f32()
+    let fast = lm_clamp01(t / 100.0f32)
+    let slow = if t < 100.0f32 { 0.0f32 } else { lm_clamp01((t - 100.0f32) / 500.0f32) }
+    fast * 0.6f32 + slow * 0.39999998f32
+}
+
+/// Exact Vanilla 1.21.1 `FogRenderer.setupColor` fog brightening (`bc 1110..1217` in `minecraft-1.21.1-named.jar`):
+/// `invMax = min(1/r, min(1/g, 1/b))`, `c = c * (1 - s) + c * invMax * s`.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+pub fn apply_fog_vision_scale(r: f32, g: f32, b: f32, scale_factor: f32) -> (f32, f32, f32) {
+    if scale_factor <= 0.0f32 || r <= 0.0f32 || g <= 0.0f32 || b <= 0.0f32 {
+        return (lm_clamp01(r), lm_clamp01(g), lm_clamp01(b))
+    }
+    let ir = 1.0f32 / r; let ig = 1.0f32 / g; let ib = 1.0f32 / b
+    let m0 = if ig < ib { ig } else { ib }
+    let inv_max = if ir < m0 { ir } else { m0 }
+    let k = (1.0f32 - scale_factor) + inv_max * scale_factor
+    (lm_clamp01(r * k), lm_clamp01(g * k), lm_clamp01(b * k))
+}
+
 /// Applies Mojang 1.21.1 `FogRenderer.setupColor` & `setupFog` for `FogType.WATER` (underwater
-/// biome water fog color and `[-8, 24]` range).
+/// biome water fog color with `LocalPlayer.getWaterVision()` brightening and `[-8, 24]` range).
 /// @derived net/minecraft/client/renderer/FogRenderer.setupColor & net/minecraft/client/renderer/FogRenderer.setupFog
 priv fn apply_water_fog_override(atmo: DimensionAtmosphere, biome_kind: u8) -> (DimensionAtmosphere, f32, f32) {
     let out = atmo
     let (wr, wg, wb) = unpack_mc_rgb24(vanilla_biome_water_fog_hex(biome_kind))
-    let fr = lm_clamp01(wr)
-    let fg = lm_clamp01(wg)
-    let fb = lm_clamp01(wb)
+    let wv = vanilla_water_vision(16)
+    let (fr, fg, fb) = apply_fog_vision_scale(wr, wg, wb, wv)
     out.fog_r = fr; out.fog_g = fg; out.fog_b = fb
     out.sky_zenith_r = fr; out.sky_zenith_g = fg; out.sky_zenith_b = fb
     (out, -8.0f32, 24.0f32)
