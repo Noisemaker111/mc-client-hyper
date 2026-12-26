@@ -673,6 +673,26 @@ priv fn format_vanilla_translate(key: str, args: [str]) -> str {
     key.clone()
 }
 
+priv fn chat_color_name_to_section(name: str) -> str {
+    if name == "black" { return "§0" }
+    if name == "dark_blue" { return "§1" }
+    if name == "dark_green" { return "§2" }
+    if name == "dark_aqua" { return "§3" }
+    if name == "dark_red" { return "§4" }
+    if name == "dark_purple" { return "§5" }
+    if name == "gold" { return "§6" }
+    if name == "gray" { return "§7" }
+    if name == "dark_gray" { return "§8" }
+    if name == "blue" { return "§9" }
+    if name == "green" { return "§a" }
+    if name == "aqua" { return "§b" }
+    if name == "red" { return "§c" }
+    if name == "light_purple" { return "§d" }
+    if name == "yellow" { return "§e" }
+    if name == "white" { return "§f" }
+    ""
+}
+
 priv fn extract_nbt_component_payload(buf: [u8], pos: u64, tag_type: u8, depth: u32) -> (str, u64) fails { NetError } {
     if depth > 16u32 {
         let end = skip_nbt_payload(buf, pos, tag_type, depth)?
@@ -684,6 +704,7 @@ priv fn extract_nbt_component_payload(buf: [u8], pos: u64, tag_type: u8, depth: 
     if tag_type == 10u8 {
         let base_text: str = ""
         let translate_key: str = ""
+        let color_code: str = ""
         let with_args: Vec<str> = []
         let extra_text: str = ""
         let cur = pos
@@ -701,6 +722,10 @@ priv fn extract_nbt_component_payload(buf: [u8], pos: u64, tag_type: u8, depth: 
             } else if fname == "translate" && ct == 8u8 {
                 let (k, p3) = read_nbt_u16_str(buf, p2)?
                 translate_key = k
+                cur = p3
+            } else if fname == "color" && ct == 8u8 {
+                let (c, p3) = read_nbt_u16_str(buf, p2)?
+                color_code = chat_color_name_to_section(c)
                 cur = p3
             } else if fname == "with" && ct == 9u8 {
                 let (et, p3) = mc_read_u8(buf, p2)?
@@ -728,10 +753,15 @@ priv fn extract_nbt_component_payload(buf: [u8], pos: u64, tag_type: u8, depth: 
                 cur = skip_nbt_payload(buf, p2, ct, depth + 1u32)?
             }
         }
-        let out: str = if !translate_key.is_empty() {
+        let body: str = if !translate_key.is_empty() {
             format_vanilla_translate(translate_key, with_args.view_of())
         } else {
             base_text
+        }
+        let out: str = if !color_code.is_empty() {
+            "${color_code}${body}"
+        } else {
+            body
         }
         if !extra_text.is_empty() {
             out.push(extra_text)
@@ -1111,9 +1141,13 @@ pub fn apply_set_entity_data_packet(
 }
 
 /// Applies Play S2C `BossEvent` (`0x0A`) actions (`Add`, `Remove`, `UpdateHealth`, `UpdateTitle`,
-/// `UpdateStyle`, `UpdateFlags`) onto `boss_bar` (e.g. Ender Dragon purple boss bar in `DIM1`).
+/// `UpdateStyle`, `UpdateFlags`) onto `boss_bar`, keying multiple simultaneous bars by 16-byte UUID
+/// (`BossHealthOverlay.events`).
+/// @derived net/minecraft/client/gui/components/BossHealthOverlay
 pub fn apply_boss_event_packet(payload: [u8], mut boss_bar: BossBarState) -> bool {
     if payload.len() < 17u64 { return false }
+    let .Ok((uuid_hi, p_hi)) = try mc_read_u64_be(payload, 0u64) else { return false }
+    let .Ok((uuid_lo, _p_lo)) = try mc_read_u64_be(payload, p_hi) else { return false }
     let .Ok((action, p1)) = try mc_read_varint(payload, 16u64) else { return false }
     if action == 0 { // Add
         let .Ok((title, p2)) = try extract_network_nbt_text(payload, p1) else { return false }
@@ -1121,37 +1155,102 @@ pub fn apply_boss_event_packet(payload: [u8], mut boss_bar: BossBarState) -> boo
         let .Ok((color, p4)) = try mc_read_varint(payload, p3) else { return false }
         let .Ok((div, p5)) = try mc_read_varint(payload, p4) else { return false }
         let flags = if p5 < payload.len() { payload[p5] } else { 0u8 }
-        boss_bar.active = true
-        boss_bar.title = title
-        boss_bar.health_frac = if hp < 0.0f32 { 0.0f32 } else if hp > 1.0f32 { 1.0f32 } else { hp }
-        boss_bar.color = color
-        boss_bar.division = div
-        boss_bar.flags = flags
+        let hfc = if hp < 0.0f32 { 0.0f32 } else if hp > 1.0f32 { 1.0f32 } else { hp }
+        if !boss_bar.active || (boss_bar.uuid_hi == uuid_hi && boss_bar.uuid_lo == uuid_lo) {
+            boss_bar.active = true
+            boss_bar.uuid_hi = uuid_hi
+            boss_bar.uuid_lo = uuid_lo
+            boss_bar.title = title
+            boss_bar.health_frac = hfc
+            boss_bar.color = color
+            boss_bar.division = div
+            boss_bar.flags = flags
+            return true
+        }
+        for i in 0u64..boss_bar.extra_bars.len() {
+            if boss_bar.extra_bars[i].uuid_hi == uuid_hi && boss_bar.extra_bars[i].uuid_lo == uuid_lo {
+                boss_bar.extra_bars[i].title = title
+                boss_bar.extra_bars[i].health_frac = hfc
+                boss_bar.extra_bars[i].color = color
+                boss_bar.extra_bars[i].division = div
+                boss_bar.extra_bars[i].flags = flags
+                return true
+            }
+        }
+        boss_bar.extra_bars.push(BossBarEntry {
+            uuid_hi,
+            uuid_lo,
+            title,
+            health_frac: hfc,
+            color,
+            division: div,
+            flags,
+        })
         return true
     }
+    let is_primary = boss_bar.active && ((boss_bar.uuid_hi == uuid_hi && boss_bar.uuid_lo == uuid_lo) || (boss_bar.uuid_hi == 0u64 && boss_bar.uuid_lo == 0u64))
+    let extra_idx: i64 = -1i64
+    if !is_primary {
+        for i in 0u64..boss_bar.extra_bars.len() {
+            if boss_bar.extra_bars[i].uuid_hi == uuid_hi && boss_bar.extra_bars[i].uuid_lo == uuid_lo {
+                extra_idx = i.to_i64()
+                break
+            }
+        }
+    }
     if action == 1 { // Remove
-        boss_bar.active = false
+        if is_primary {
+            if boss_bar.extra_bars.len() > 0u64 {
+                let first = boss_bar.extra_bars[0u64]
+                boss_bar.uuid_hi = first.uuid_hi
+                boss_bar.uuid_lo = first.uuid_lo
+                boss_bar.title = first.title.clone()
+                boss_bar.health_frac = first.health_frac
+                boss_bar.color = first.color
+                boss_bar.division = first.division
+                boss_bar.flags = first.flags
+                let rest: Vec<BossBarEntry> = []
+                for j in 1u64..boss_bar.extra_bars.len() {
+                    let e = boss_bar.extra_bars[j]
+                    rest.push(BossBarEntry { uuid_hi: e.uuid_hi, uuid_lo: e.uuid_lo, title: e.title.clone(), health_frac: e.health_frac, color: e.color, division: e.division, flags: e.flags })
+                }
+                boss_bar.extra_bars = rest
+            } else {
+                boss_bar.active = false
+            }
+        } else if extra_idx >= 0i64 {
+            let rest: Vec<BossBarEntry> = []
+            for j in 0u64..boss_bar.extra_bars.len() {
+                if j.to_i64() != extra_idx {
+                    let e = boss_bar.extra_bars[j]
+                    rest.push(BossBarEntry { uuid_hi: e.uuid_hi, uuid_lo: e.uuid_lo, title: e.title.clone(), health_frac: e.health_frac, color: e.color, division: e.division, flags: e.flags })
+                }
+            }
+            boss_bar.extra_bars = rest
+        }
         return true
     }
     if action == 2 { // UpdateHealth
         let .Ok((hp, _p2)) = try mc_read_f32_be(payload, p1) else { return false }
-        boss_bar.health_frac = if hp < 0.0f32 { 0.0f32 } else if hp > 1.0f32 { 1.0f32 } else { hp }
+        let hfc = if hp < 0.0f32 { 0.0f32 } else if hp > 1.0f32 { 1.0f32 } else { hp }
+        if is_primary { boss_bar.health_frac = hfc } else if extra_idx >= 0i64 { boss_bar.extra_bars[extra_idx.to_u64()].health_frac = hfc }
         return true
     }
     if action == 3 { // UpdateTitle
         let .Ok((title, _p2)) = try extract_network_nbt_text(payload, p1) else { return false }
-        boss_bar.title = title
+        if is_primary { boss_bar.title = title } else if extra_idx >= 0i64 { boss_bar.extra_bars[extra_idx.to_u64()].title = title }
         return true
     }
     if action == 4 { // UpdateStyle
         let .Ok((color, p2)) = try mc_read_varint(payload, p1) else { return false }
         let .Ok((div, _p3)) = try mc_read_varint(payload, p2) else { return false }
-        boss_bar.color = color
-        boss_bar.division = div
+        if is_primary { boss_bar.color = color; boss_bar.division = div } else if extra_idx >= 0i64 { boss_bar.extra_bars[extra_idx.to_u64()].color = color; boss_bar.extra_bars[extra_idx.to_u64()].division = div }
         return true
     }
     if action == 5 { // UpdateFlags
-        if p1 < payload.len() { boss_bar.flags = payload[p1] }
+        if p1 < payload.len() {
+            if is_primary { boss_bar.flags = payload[p1] } else if extra_idx >= 0i64 { boss_bar.extra_bars[extra_idx.to_u64()].flags = payload[p1] }
+        }
         return true
     }
     false
@@ -2801,6 +2900,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                         conn.pos_synced_from_server = false
                         conn.container.close()
                         conn.boss_bar.active = false
+                        conn.boss_bar.extra_bars.clear()
                         world.reset_for_dimension(new_dim)
                     }
                 } else if frame.packet_id == S2C_BOSS_EVENT {

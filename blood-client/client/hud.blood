@@ -29,7 +29,20 @@ pub struct HudMesh {
     pub indices: Vec<u32>
 }
 
-/// Live Protocol 767 `BossEvent (0x0A)` boss bar state (e.g. Ender Dragon purple boss bar).
+/// One additional active `BossEvent (0x0A)` boss bar entry (stacked at `y = 12 + idx * 19`).
+/// @derived net/minecraft/client/gui/components/BossHealthOverlay.render
+pub struct BossBarEntry {
+    pub uuid_hi: u64
+    pub uuid_lo: u64
+    pub title: str
+    pub health_frac: f32
+    pub color: i32
+    pub division: i32
+    pub flags: u8
+}
+
+/// Live Protocol 767 `BossEvent (0x0A)` boss bar state (supports multiple stacked boss bars).
+/// @derived net/minecraft/client/gui/components/BossHealthOverlay
 pub struct BossBarState {
     pub active: bool
     pub title: str
@@ -37,6 +50,9 @@ pub struct BossBarState {
     pub color: i32
     pub division: i32
     pub flags: u8
+    pub uuid_hi: u64 = 0u64
+    pub uuid_lo: u64 = 0u64
+    pub extra_bars: Vec<BossBarEntry> = []
 }
 
 pub fn BossBarState.none() -> BossBarState {
@@ -47,10 +63,26 @@ pub fn BossBarState.none() -> BossBarState {
         color: 5, // BOSS_COLOR_PURPLE
         division: 0,
         flags: 0u8,
+        uuid_hi: 0u64,
+        uuid_lo: 0u64,
+        extra_bars: [],
     }
 }
 
 pub fn BossBarState.clone_snapshot(b: BossBarState) -> BossBarState {
+    let extras: Vec<BossBarEntry> = []
+    for i in 0u64..b.extra_bars.len() {
+        let e = b.extra_bars[i]
+        extras.push(BossBarEntry {
+            uuid_hi: e.uuid_hi,
+            uuid_lo: e.uuid_lo,
+            title: e.title.clone(),
+            health_frac: e.health_frac,
+            color: e.color,
+            division: e.division,
+            flags: e.flags,
+        })
+    }
     BossBarState {
         active: b.active,
         title: b.title.clone(),
@@ -58,6 +90,9 @@ pub fn BossBarState.clone_snapshot(b: BossBarState) -> BossBarState {
         color: b.color,
         division: b.division,
         flags: b.flags,
+        uuid_hi: b.uuid_hi,
+        uuid_lo: b.uuid_lo,
+        extra_bars: extras,
     }
 }
 
@@ -386,18 +421,56 @@ pub fn push_iso_block_icon(
 
 /// Measures the exact pixel width of `text` rendered with Mojang's `assets/minecraft/textures/font/ascii.png`
 /// at `scale` (where `1.0` = 1 Mojang GUI pixel, `gui_scale = 3.0` on 1080p).
+/// Exact Vanilla 1.21.1 `ChatFormatting` RGB color table (`§0..§f`).
+/// @derived net/minecraft/ChatFormatting
+priv fn chat_formatting_rgb(code: u8) -> Option<(f32, f32, f32)> {
+    let rgb: i32 = match code {
+        48u8 => 0,           // '0' BLACK
+        49u8 => 170,         // '1' DARK_BLUE
+        50u8 => 43_520,      // '2' DARK_GREEN
+        51u8 => 43_690,      // '3' DARK_AQUA
+        52u8 => 11_141_120,  // '4' DARK_RED
+        53u8 => 11_141_290,  // '5' DARK_PURPLE
+        54u8 => 16_755_200,  // '6' GOLD
+        55u8 => 11_184_810,  // '7' GRAY
+        56u8 => 5_592_405,   // '8' DARK_GRAY
+        57u8 => 5_592_575,   // '9' BLUE
+        97u8 => 5_635_925,   // 'a' GREEN
+        98u8 => 5_636_095,   // 'b' AQUA
+        99u8 => 16_733_525,  // 'c' RED
+        100u8 => 16_733_695, // 'd' LIGHT_PURPLE
+        101u8 => 16_777_045, // 'e' YELLOW
+        102u8 => 16_777_215, // 'f' WHITE
+        _ => -1,
+    }
+    if rgb < 0 { return .None }
+    .Some((
+        ((rgb >> 16) & 255).to_f32() / 255.0f32,
+        ((rgb >> 8) & 255).to_f32() / 255.0f32,
+        (rgb & 255).to_f32() / 255.0f32,
+    ))
+}
+
 pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
     let raw: [u8] = text
     let total_px: u32 = 0u32
-    for i in 0u64..raw.len() {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
+            i += 3u64
+            continue
+        }
         total_px += reg.char_advance(raw[i])
+        i += 1u64
     }
     total_px.to_f32() * scale
 }
 
 /// Renders authentic mixed-case Vanilla Minecraft 1.21.1 text directly from Mojang's
 /// `assets/minecraft/textures/font/ascii.png` bitmap sheet (`128x128`, 16x16 grid of 8x8 glyphs)
-/// with exact per-glyph pixel advance widths and optional Vanilla 1px drop shadow (`0.25x` RGB at `(+1, +1)`).
+/// with exact per-glyph pixel advance widths, `ChatFormatting` `§0..§f`/`§r` colors,
+/// and optional Vanilla 1px drop shadow (`0.25x` RGB at `(+1, +1)`).
+/// @derived net/minecraft/client/gui/Font & net/minecraft/ChatFormatting
 pub fn push_mc_text(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
@@ -416,7 +489,19 @@ pub fn push_mc_text(
 ) {
     let raw: [u8] = text
     let cx = x
-    for i in 0u64..raw.len() {
+    let cr = r; let cg = g; let cb = b
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
+            let code = raw[i + 2u64]
+            if code == 114u8 { // 'r' reset
+                cr = r; cg = g; cb = b
+            } else if chat_formatting_rgb(code) is .Some((nr, ng, nb)) {
+                cr = nr; cg = ng; cb = nb
+            }
+            i += 3u64
+            continue
+        }
         let ch = raw[i]
         let adv = reg.char_advance(ch)
         if ch > 32u8 && ch < 128u8 {
@@ -431,17 +516,18 @@ pub fn push_mc_text(
                     mut verts, mut inds, sw, sh,
                     cx + scale, y + scale, dw, dh,
                     cell_x, cell_y, draw_w, 8u32,
-                    r * 0.25f32, g * 0.25f32, b * 0.25f32, a,
+                    cr * 0.25f32, cg * 0.25f32, cb * 0.25f32, a,
                 )
             }
             push_sprite_rect_tinted(
                 mut verts, mut inds, sw, sh,
                 cx, y, dw, dh,
                 cell_x, cell_y, draw_w, 8u32,
-                r, g, b, a,
+                cr, cg, cb, a,
             )
         }
         cx += adv.to_f32() * scale
+        i += 1u64
     }
 }
 
@@ -879,51 +965,60 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         }
     }
 
-    // 7.5 Authentic Vanilla 1.21.1 top-center Boss Bar (`BossEvent 0x0A`, e.g. purple Ender Dragon bar)
+    // 7.5 Authentic Vanilla 1.21.1 top-center Boss Bars (`BossHealthOverlay.render`, `y = 12 + idx * 19`)
     if state.boss_bar.active {
         let bw = SPRITE_BOSS_BAR_W.to_f32() * gui_scale
         let bh = SPRITE_BOSS_BAR_H.to_f32() * gui_scale
         let bx = (sw - bw) * 0.5f32
-        let by = 12.0f32 * gui_scale
-        let (bg_x, bg_y, fg_x, fg_y) = match state.boss_bar.color {
-            0 => (SPRITE_BOSS_PINK_BG_X, SPRITE_BOSS_PINK_BG_Y, SPRITE_BOSS_PINK_FILL_X, SPRITE_BOSS_PINK_FILL_Y),
-            1 => (SPRITE_BOSS_BLUE_BG_X, SPRITE_BOSS_BLUE_BG_Y, SPRITE_BOSS_BLUE_FILL_X, SPRITE_BOSS_BLUE_FILL_Y),
-            2 => (SPRITE_BOSS_RED_BG_X, SPRITE_BOSS_RED_BG_Y, SPRITE_BOSS_RED_FILL_X, SPRITE_BOSS_RED_FILL_Y),
-            3 => (SPRITE_BOSS_GREEN_BG_X, SPRITE_BOSS_GREEN_BG_Y, SPRITE_BOSS_GREEN_FILL_X, SPRITE_BOSS_GREEN_FILL_Y),
-            4 => (SPRITE_BOSS_YELLOW_BG_X, SPRITE_BOSS_YELLOW_BG_Y, SPRITE_BOSS_YELLOW_FILL_X, SPRITE_BOSS_YELLOW_FILL_Y),
-            6 => (SPRITE_BOSS_WHITE_BG_X, SPRITE_BOSS_WHITE_BG_Y, SPRITE_BOSS_WHITE_FILL_X, SPRITE_BOSS_WHITE_FILL_Y),
-            _ => (SPRITE_BOSS_PURPLE_BG_X, SPRITE_BOSS_PURPLE_BG_Y, SPRITE_BOSS_PURPLE_FILL_X, SPRITE_BOSS_PURPLE_FILL_Y),
-        }
-
-        push_sprite_rect(
-            mut vertices, mut indices, sw, sh,
-            bx, by, bw, bh,
-            bg_x, bg_y, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H,
-            1.0f32,
-        )
-        let frac = if state.boss_bar.health_frac < 0.0f32 {
-            0.0f32
-        } else if state.boss_bar.health_frac > 1.0f32 {
-            1.0f32
-        } else {
-            state.boss_bar.health_frac
-        }
-        let fill_px = (frac * SPRITE_BOSS_BAR_W.to_f32() + 0.5f32).to_u32()
-        let fill_w = if fill_px > SPRITE_BOSS_BAR_W { SPRITE_BOSS_BAR_W } else { fill_px }
-        if fill_w > 0u32 {
+        let total_bars = 1u64 + state.boss_bar.extra_bars.len()
+        for bi in 0u64..total_bars {
+            let by = (12.0f32 + bi.to_f32() * 19.0f32) * gui_scale
+            if by >= sh / 3.0f32 { break }
+            let (b_color, b_hp, b_title) = if bi == 0u64 {
+                (state.boss_bar.color, state.boss_bar.health_frac, state.boss_bar.title.clone())
+            } else {
+                let e = state.boss_bar.extra_bars[bi - 1u64]
+                (e.color, e.health_frac, e.title.clone())
+            }
+            let (bg_x, bg_y, fg_x, fg_y) = match b_color {
+                0 => (SPRITE_BOSS_PINK_BG_X, SPRITE_BOSS_PINK_BG_Y, SPRITE_BOSS_PINK_FILL_X, SPRITE_BOSS_PINK_FILL_Y),
+                1 => (SPRITE_BOSS_BLUE_BG_X, SPRITE_BOSS_BLUE_BG_Y, SPRITE_BOSS_BLUE_FILL_X, SPRITE_BOSS_BLUE_FILL_Y),
+                2 => (SPRITE_BOSS_RED_BG_X, SPRITE_BOSS_RED_BG_Y, SPRITE_BOSS_RED_FILL_X, SPRITE_BOSS_RED_FILL_Y),
+                3 => (SPRITE_BOSS_GREEN_BG_X, SPRITE_BOSS_GREEN_BG_Y, SPRITE_BOSS_GREEN_FILL_X, SPRITE_BOSS_GREEN_FILL_Y),
+                4 => (SPRITE_BOSS_YELLOW_BG_X, SPRITE_BOSS_YELLOW_BG_Y, SPRITE_BOSS_YELLOW_FILL_X, SPRITE_BOSS_YELLOW_FILL_Y),
+                6 => (SPRITE_BOSS_WHITE_BG_X, SPRITE_BOSS_WHITE_BG_Y, SPRITE_BOSS_WHITE_FILL_X, SPRITE_BOSS_WHITE_FILL_Y),
+                _ => (SPRITE_BOSS_PURPLE_BG_X, SPRITE_BOSS_PURPLE_BG_Y, SPRITE_BOSS_PURPLE_FILL_X, SPRITE_BOSS_PURPLE_FILL_Y),
+            }
             push_sprite_rect(
                 mut vertices, mut indices, sw, sh,
-                bx, by,
-                fill_w.to_f32() * gui_scale, bh,
-                fg_x, fg_y, fill_w, SPRITE_BOSS_BAR_H,
+                bx, by, bw, bh,
+                bg_x, bg_y, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H,
                 1.0f32,
             )
+            let frac = if b_hp < 0.0f32 {
+                0.0f32
+            } else if b_hp > 1.0f32 {
+                1.0f32
+            } else {
+                b_hp
+            }
+            let fill_px = (frac * SPRITE_BOSS_BAR_W.to_f32() + 0.5f32).to_u32()
+            let fill_w = if fill_px > SPRITE_BOSS_BAR_W { SPRITE_BOSS_BAR_W } else { fill_px }
+            if fill_w > 0u32 {
+                push_sprite_rect(
+                    mut vertices, mut indices, sw, sh,
+                    bx, by,
+                    fill_w.to_f32() * gui_scale, bh,
+                    fg_x, fg_y, fill_w, SPRITE_BOSS_BAR_H,
+                    1.0f32,
+                )
+            }
+            let btitle = if b_title.is_empty() { "Ender Dragon" } else { b_title }
+            let tw = mc_text_width(btitle, gui_scale, reg)
+            let tx = (sw - tw) * 0.5f32
+            let ty = by - 9.0f32 * gui_scale
+            push_mc_text(mut vertices, mut indices, sw, sh, tx, ty, gui_scale, btitle, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
         }
-        let btitle = if state.boss_bar.title.is_empty() { "Ender Dragon" } else { state.boss_bar.title }
-        let tw = mc_text_width(btitle, gui_scale, reg)
-        let tx = (sw - tw) * 0.5f32
-        let ty = by - 9.0f32 * gui_scale
-        push_mc_text(mut vertices, mut indices, sw, sh, tx, ty, gui_scale, btitle, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
     }
 
     // 8. Real Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`, `generic_54.png`, `furnace.png`, `enchanting_table.png`)
