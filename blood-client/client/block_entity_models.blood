@@ -184,8 +184,8 @@ priv fn bake_dyed_bed_states(
     let f_ftop = be_face(foot_top)
     let f_hside = BakedFace { present: true, tile_id: head_side, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: 64u8 }
     let f_fside = BakedFace { present: true, tile_id: foot_side, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: 64u8 }
-    let f_hend = be_face(head_end)
-    let f_fend = be_face(foot_end)
+    let f_hend = BakedFace { present: true, tile_id: head_end, u0: 0.0f32, v0: 1.0f32, u1: 1.0f32, v1: 0.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+    let f_fend = BakedFace { present: true, tile_id: foot_end, u0: 0.0f32, v0: 1.0f32, u1: 1.0f32, v1: 0.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
     let f_wood = be_face(wood_tile)
     // Vanilla `BedBlock` 16 states: `facing(north, south, west, east) x occupied(true, false) x part(head, foot)`.
     // @derived net/minecraft/client/renderer/blockentity/BedRenderer.createHeadLayer & createFootLayer
@@ -668,27 +668,50 @@ priv fn bake_skull_block_states(
     let ff = be_face(tile_face)
     let ft = be_face(tile_top)
     let fs = be_face(tile_side)
-    let es = elements.len().to_u32()
-    if bname == "dragon_head" {
-        elements.push(be_elem_px(2u32, 0u32, 2u32, 14u32, 12u32, 14u32, 0, ft, ft, fs, fs, ff, fs))
-    } else {
-        elements.push(be_elem_px(4u32, 0u32, 4u32, 12u32, 8u32, 12u32, 0, ft, ft, fs, fs, ff, fs))
+    // Exact Vanilla `SkullBlock.ROTATION` (0..15, `powered=true/false` -> 32 states; `base = sid - 16`, `rotation = off % 16`):
+    // `RotationSegment.convertToDegrees(rot)`: 0=South(0), 4=West(90), 8=North(180), 12=East(270).
+    // @derived net/minecraft/client/renderer/blockentity/SkullBlockRenderer.renderSkull & net/minecraft/client/model/dragon/DragonHeadModel.createHeadLayer
+    let rot_ys: [i32; 4] = [0, 90, 180, 270]
+    let rot_mids: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    for ri in 0u64..4u64 {
+        let ry = rot_ys[ri]
+        let es = elements.len().to_u32()
+        let ec: u32 = if bname == "dragon_head" {
+            // `DragonHeadModel` scaled 0.75 per `SkullBlockRenderer`: head (12x12x12) + snout/jaw (9x6x10) + 2 ears (2x3x5).
+            elements.push(be_elem_px(2u32, 0u32, 2u32, 14u32, 12u32, 14u32, ry, ft, ft, fs, fs, ff, fs))
+            elements.push(be_elem_px(4u32, 3u32, 14u32, 12u32, 7u32, 22u32, ry, ft, ft, fs, fs, ff, fs))
+            elements.push(be_elem_px(4u32, 0u32, 14u32, 12u32, 3u32, 22u32, ry, ft, ft, fs, fs, ff, fs))
+            elements.push(be_elem_px(4u32, 12u32, 4u32, 6u32, 15u32, 9u32, ry, ft, ft, fs, fs, fs, fs))
+            elements.push(be_elem_px(10u32, 12u32, 4u32, 12u32, 15u32, 9u32, ry, ft, ft, fs, fs, fs, fs))
+            5u32
+        } else if bname == "piglin_head" {
+            // `PiglinHeadModel`: 10x8x8 head + 4x4x1 snout.
+            elements.push(be_elem_px(3u32, 0u32, 4u32, 13u32, 8u32, 12u32, ry, ft, ft, fs, fs, ff, fs))
+            elements.push(be_elem_px(6u32, 0u32, 12u32, 10u32, 4u32, 13u32, ry, ff, ff, fs, fs, ff, fs))
+            2u32
+        } else {
+            elements.push(be_elem_px(4u32, 0u32, 4u32, 12u32, 8u32, 12u32, ry, ft, ft, fs, fs, ff, fs))
+            1u32
+        }
+        let mid = models.len().to_u16()
+        models.push(BakedBlockModel {
+            render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
+            is_solid_collider: false, is_opaque_occluder: false,
+            light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
+            multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
+            tile_up: tile_top, tile_down: tile_top, tile_east: tile_side, tile_west: tile_side, tile_south: tile_face, tile_north: tile_side,
+            overlay_side_tile: 0u32, elem_start: es, elem_count: ec,
+        })
+        rot_mids[ri] = mid
     }
-    let mid = models.len().to_u16()
-    models.push(BakedBlockModel {
-        render_pass: PASS_OPAQUE, shape_kind: SHAPE_ELEMENTS,
-        is_solid_collider: false, is_opaque_occluder: false,
-        light_emission: 0u8, light_opacity: 0u8, tint_mode: TINT_NONE,
-        multipart_kind: MP_NONE, multipart_idx: 0u16, base_state_id: 0u16,
-        tile_up: tile_top, tile_down: tile_top, tile_east: tile_side, tile_west: tile_side, tile_south: tile_face, tile_north: tile_side,
-        overlay_side_tile: 0u32, elem_start: es, elem_count: 1u32,
-    })
     let base = if sid >= 16u16 { sid - 16u16 } else { sid }
     for off in 0u16..32u16 {
         let s = (base + off).to_u64()
-        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = mid }
+        let rot16 = (off % 16u16).to_u64()
+        let ri = ((rot16 + 2u64) / 4u64) % 4u64
+        if s < VANILLA_BLOCK_STATE_COUNT { state_to_model[s] = rot_mids[ri] }
     }
-    (mid, 32u64)
+    (rot_mids[0u64], 32u64)
 }
 
 /// Helper building an un-culled full-tile `BakedFace` with explicit biome tint mode.

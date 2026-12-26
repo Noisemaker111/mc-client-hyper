@@ -964,9 +964,58 @@ priv fn emit_vanilla_entity(
     let swing = std.f32.sin(ent.walk_phase) * 0.42f32
     let et = ent.entity_type
 
-    if et == ENTITY_TYPE_COW {
+    if et == ENTITY_TYPE_COW || et == ENTITY_TYPE_MOOSHROOM {
         let anim = default_mob_anim(head_rel_y, swing)
-        return render_layer_definition(mut verts, mut inds, cow_layer_definition(), root_pose, anim, ENTITY_SHEET_COW_X, ENTITY_SHEET_COW_Y, sky8, blk8, false)
+        let is_brown = et == ENTITY_TYPE_MOOSHROOM && (ent.villager_prof & 0x0fu8) == 1u8
+        let (csx, csy) = if et == ENTITY_TYPE_COW {
+            (ENTITY_SHEET_COW_X, ENTITY_SHEET_COW_Y)
+        } else if is_brown {
+            (ENTITY_SHEET_MOOSHROOM_BROWN_X, ENTITY_SHEET_MOOSHROOM_BROWN_Y)
+        } else {
+            (ENTITY_SHEET_MOOSHROOM_X, ENTITY_SHEET_MOOSHROOM_Y)
+        }
+        let q = render_layer_definition(mut verts, mut inds, cow_layer_definition(), root_pose, anim, csx, csy, sky8, blk8, false)
+        if et == ENTITY_TYPE_MOOSHROOM {
+            // Exact Vanilla `MushroomCowMushroomLayer.render` (`javap -c` bc 82..312): 2 back mushrooms + 1 head mushroom.
+            // @derived net/minecraft/client/renderer/entity/layers/MushroomCowMushroomLayer.render
+            let d2r: f32 = 0.0174532925f32
+            let (msx, msy) = if is_brown { (SPRITE_BROWN_MUSHROOM_X, SPRITE_BROWN_MUSHROOM_Y) } else { (SPRITE_RED_MUSHROOM_X, SPRITE_RED_MUSHROOM_Y) }
+            let flip_unit = Pose4.scaling(-1.0f32, -1.0f32, 1.0f32).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+            let mp1 = root_pose
+                .mul(Pose4.translation(0.2f32, -0.35f32, 0.5f32))
+                .mul(Pose4.rot_y(-48.0f32 * d2r))
+                .mul(flip_unit)
+            let mp2 = root_pose
+                .mul(Pose4.translation(0.2f32, -0.35f32, 0.5f32))
+                .mul(Pose4.rot_y(42.0f32 * d2r))
+                .mul(Pose4.translation(0.1f32, 0.0f32, -0.6f32))
+                .mul(Pose4.rot_y(-48.0f32 * d2r))
+                .mul(flip_unit)
+            let mp3 = root_pose
+                .apply_model_part(0.0f32, 4.0f32, -8.0f32, 0.0f32, head_rel_y, 0.0f32)
+                .mul(Pose4.translation(0.0f32, -0.7f32, -0.2f32))
+                .mul(Pose4.rot_y(-78.0f32 * d2r))
+                .mul(flip_unit)
+            let mposes: [Pose4; 3] = [mp1, mp2, mp3]
+            let lo: f32 = 0.1464466f32
+            let hi: f32 = 0.8535534f32
+            for mi in 0u64..3u64 {
+                let mp = mposes[mi]
+                q += push_model_part_polygon(
+                    mut verts, mut inds,
+                    mp.transform_pt(lo, 1.0f32, lo), mp.transform_pt(hi, 1.0f32, hi),
+                    mp.transform_pt(hi, 0.0f32, hi), mp.transform_pt(lo, 0.0f32, lo),
+                    msx, msy, 0.0f32, 0.0f32, 16.0f32, 16.0f32, false, true, 0.90f32, sky8, blk8, false,
+                )
+                q += push_model_part_polygon(
+                    mut verts, mut inds,
+                    mp.transform_pt(lo, 1.0f32, hi), mp.transform_pt(hi, 1.0f32, lo),
+                    mp.transform_pt(hi, 0.0f32, lo), mp.transform_pt(lo, 0.0f32, hi),
+                    msx, msy, 0.0f32, 0.0f32, 16.0f32, 16.0f32, false, true, 0.90f32, sky8, blk8, false,
+                )
+            }
+        }
+        return q
     }
     if et == ENTITY_TYPE_PIG {
         let anim = default_mob_anim(head_rel_y, swing)

@@ -125,8 +125,10 @@ fn star_hash(cell: vec3<f32>) -> f32 {
   let void_col = horizon * mix(0.08, 0.88, sky_scale);
   var col: vec3<f32>;
   if (ray.y >= 0.0) {
+    // Exact Vanilla `LevelRenderer.buildSkyDisc(..., 16.0f)` + `FogRenderer.setupFog(FOG_SKY)` (`FogShape.CYLINDER`, `0..viewDistance`, `bc 382..409`).
     let fog_end = max(u.cam_pos.w, 32.0);
-    let h = smoothstep(0.0, 1.0, clamp((12.6 / max(ray.y, 0.001)) / fog_end, 0.0, 1.0));
+    let cyl_dist = max(16.0 * length(ray.xz) / max(ray.y, 0.001), 16.0);
+    let h = smoothstep(0.0, 1.0, clamp(cyl_dist / fog_end, 0.0, 1.0));
     col = mix(zenith, horizon, h);
   } else {
     let d = clamp(-ray.y * 3.5, 0.0, 1.0);
@@ -394,7 +396,7 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   // Vanilla `assets/minecraft/shaders/include/fog.glsl` (`linear_fog` + `fog_distance`):
   // spherical distance for Nether/End/underwater (`FogShape.SPHERE`), cylindrical for Overworld terrain,
   // and `smoothstep(fogStart, fogEnd, dist)` for all fog modes.
-  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5 || fog_start < 0.0);
+  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5 || fog_start < 0.0 || fog_end <= 16.0);
   let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
   let fog = t * t * (3.0 - 2.0 * t);
   return mix(lit, u.fog_color.rgb, fog);
@@ -449,6 +451,19 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
   return vec4<f32>(shade_and_fog(tex.rgb, f, sun_vis), 1.0);
 }
 @fragment fn fs_translucent(f: VOut) -> @location(0) vec4<f32> {
+  if (f.tile_id == 4094u) {
+    // Vanilla `LevelRenderer.renderWorldBorder`: tiled `misc/forcefield.png` (`SPRITE_WORLD_BORDER` at `(840, 1392)`),
+    // `0.5` repeats/block horizontally and vertically, tinted by `BorderStatus.getColor()` (`0x20A0FF`).
+    let wb_tile = fract(vec2<f32>((f.world_pos.x + f.world_pos.z) * 0.5, -f.world_pos.y * 0.5));
+    let wb_ah = max(u.atlas_info.y * 16.0, 1024.0);
+    let wb_uv = (vec2<f32>(840.0, 1392.0) + wb_tile * 16.0) / vec2<f32>(1024.0, wb_ah);
+    let wb_tex = textureSampleLevel(atlas_tex, atlas_samp, wb_uv, 0.0);
+    if (wb_tex.a < 0.05) {
+      discard;
+    }
+    let wb_col = min(f.tint_rgb * 1.6 + vec3<f32>(0.55, 0.35, 0.15) * wb_tex.r, vec3<f32>(1.0));
+    return vec4<f32>(wb_col, clamp(wb_tex.a * f.shade_ao, 0.0, 1.0));
+  }
   let tex = sample_voxel_tile(f);
   let sun_vis = sample_sun_shadow(f);
   if (f.tile_id == 0xfffffffeu) {
