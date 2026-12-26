@@ -164,6 +164,27 @@ export const LIVE_3D_SCENES = [
   "end_gateway_and_portal",
   "end_obsidian_pillars_crystals",
   "end_ship_elytra_gallery",
+  // Wave 4 Expansion (130 -> 150 scenes): 1.21 Trial/Sculk/Cherry/Lush/Dripstone, 5 New Biomes, Mobs, Held Items, Nether/End
+  "trial_chamber_breeze_bogged",
+  "sculk_catalyst_shrieker_active",
+  "cherry_bamboo_pagoda",
+  "lush_cave_glow_berries_axolotl",
+  "dripstone_speleothems_lava",
+  "biome_old_growth_pine_taiga",
+  "biome_eroded_badlands",
+  "biome_jagged_peaks",
+  "biome_sunflower_plains",
+  "biome_river_lilypads",
+  "redstone_piston_lamp_clock",
+  "minecart_rail_station",
+  "held_crossbow_charged",
+  "held_trident_and_lantern",
+  "effect_glowing_mobs_night",
+  "village_professions_market",
+  "farm_dyed_sheep_panda",
+  "ocean_conduit_and_guardians",
+  "nether_blackstone_forge",
+  "end_chorus_forest_island",
 ] as const;
 
 export const SERVER_OPEN_SCREEN_SCENES = new Set<string>([
@@ -708,6 +729,9 @@ function buildSceneWireSlice(
   }
 
   // Keep latest singleton state packets, post-chunk mutations, scene-window particles/cracks, and strictly live entities
+  const selfEid = playLogin && playLogin.payload.length >= 4 ? playLogin.payload.readInt32BE(0) : null;
+  const selfMeta: RawWireFrame[] = [];
+  const borderEvents: RawWireFrame[] = [];
   let lastPos: RawWireFrame | null = null;
   let lastTime: RawWireFrame | null = null;
   let lastHealth: RawWireFrame | null = null;
@@ -716,7 +740,7 @@ function buildSceneWireSlice(
   let lastOpenScreen: RawWireFrame | null = null;
   let lastInvContent: RawWireFrame | null = null;
   let lastWinContent: RawWireFrame | null = null;
-  const invSlotUpdates = new Map<number, RawWireFrame>();
+  const invSlotUpdates = new Map<string, RawWireFrame>();
   const winSlotUpdates = new Map<number, RawWireFrame>();
   const winDataPkts: RawWireFrame[] = [];
   let lastMerchantOffers: RawWireFrame | null = null;
@@ -738,6 +762,8 @@ function buildSceneWireSlice(
     else if (f.packetId === 0x5d) lastHealth = f;
     else if (f.packetId === 0x5c) lastXp = f;
     else if (f.packetId === 0x53) lastHeld = f;
+    else if (f.packetId === 0x25) { borderEvents.length = 0; borderEvents.push(f); }
+    else if (f.packetId >= 0x4d && f.packetId <= 0x51) { borderEvents.push(f); }
     else if (f.packetId === 0x76 || f.packetId === 0x43) mobEffects.push(f);
     else if (f.packetId === 0x3c && i >= effSceneStart) combatKills.push(f);
     else if (f.packetId === 0x22 && f.payload.length >= 1) gameEventsByKind.set(f.payload[0], f);
@@ -757,10 +783,15 @@ function buildSceneWireSlice(
       }
     } else if (f.packetId === 0x58) {
       const eid = readVarInt(f.payload, 0)?.val;
-      const ent = eid !== undefined ? liveEntities.get(eid) : undefined;
-      if (ent) {
-        ent.meta.push(f);
-        if (ent.meta.length > 4) ent.meta.shift();
+      if (eid !== undefined && selfEid !== null && eid === selfEid) {
+        selfMeta.push(f);
+        if (selfMeta.length > 16) selfMeta.shift();
+      } else {
+        const ent = eid !== undefined ? liveEntities.get(eid) : undefined;
+        if (ent) {
+          ent.meta.push(f);
+          if (ent.meta.length > 4) ent.meta.shift();
+        }
       }
     } else if (f.packetId === 0x5b) {
       const eid = readVarInt(f.payload, 0)?.val;
@@ -778,7 +809,7 @@ function buildSceneWireSlice(
       const st = readVarInt(f.payload, 1);
       if (st && st.next + 2 <= f.payload.length) {
         const slot = f.payload.readInt16BE(st.next);
-        if (winId === 0) invSlotUpdates.set(slot, f);
+        if (winId === 0 || winId === -2) invSlotUpdates.set(`${winId}:${slot}`, f);
         else if (winId > 0) winSlotUpdates.set(slot, f);
       }
     } else if (f.packetId === 0x0e && i >= minChunkIdx) {
@@ -795,17 +826,19 @@ function buildSceneWireSlice(
   }
 
   const tail: RawWireFrame[] = [];
-  for (const cb of chunksBiomes) tail.push(cb);
   for (const bu of blockUpdates) tail.push(bu);
+  for (const cb of chunksBiomes) tail.push(cb);
   for (const bed of blockEntityData) tail.push(bed);
   for (const bd of blockDestructions.slice(-8)) tail.push(bd);
   for (const ev of [...gameEventsByKind.entries()].sort((a, b) => a[0] - b[0])) tail.push(ev[1]);
+  for (const be of borderEvents) tail.push(be);
   if (lastTime) tail.push(lastTime);
   if (lastHealth) tail.push(lastHealth);
   if (lastXp) tail.push(lastXp);
   if (lastHeld) tail.push(lastHeld);
   if (lastInvContent) tail.push(lastInvContent);
-  for (const [, sf] of [...invSlotUpdates.entries()].sort((a, b) => a[0] - b[0])) tail.push(sf);
+  for (const [, sf] of [...invSlotUpdates.entries()].sort((a, b) => a[0].localeCompare(b[0]))) tail.push(sf);
+  for (const sm of selfMeta) tail.push(sm);
   if (includeOpenScreen && lastOpenScreen) {
     tail.push(lastOpenScreen);
     if (lastWinContent) tail.push(lastWinContent);
