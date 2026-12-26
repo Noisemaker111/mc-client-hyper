@@ -1255,6 +1255,10 @@ const CONTAINER_UI_SCENES = new Set<string>([
   "blast_furnace_screen",
   "smoker_screen",
   "barrel_screen",
+  "ender_chest_screen",
+  "dropper_screen",
+  "trapped_chest_screen",
+  "lectern_book_screen",
   "villager_trading",
 ]);
 
@@ -1451,7 +1455,7 @@ async function scoreAgainstTruth(
       gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.ground_band_rgb, sfb.ground_band_rgb, LENIENCIES.fb_region_rgb.tol)),
       `blood=${JSON.stringify(bfb?.ground_band_rgb ?? null)} vs stock=${JSON.stringify(sfb.ground_band_rgb)}${whyColor}`);
 
-    if (scName === "overworld_day" || scName === "held_sword_and_shield" || scName === "hud_poison_wither_absorption") {
+    if (scName === "overworld_day" || scName === "held_sword_and_shield" || scName === "hud_poison_wither_absorption" || scName === "nausea_wither_hearts_hud") {
       add("framebuffer_color", `${scName}.hud_hotbar_pixels`,
         gpuReady && colorDetailOk && Boolean(bfb && approxVec(bfb.hud_hotbar_rgb, sfb.hud_hotbar_rgb, LENIENCIES.fb_hud_rgb.tol) && bfb.hud_hotbar_edge_mae >= sfb.hud_hotbar_edge_mae * LENIENCIES.fb_detail_ratio.tol),
         `blood=${JSON.stringify(bfb?.hud_hotbar_rgb ?? null)} edge=${bfb?.hud_hotbar_edge_mae?.toFixed(4) ?? "none"} vs stock=${JSON.stringify(sfb.hud_hotbar_rgb)} edge=${sfb.hud_hotbar_edge_mae}${whyColor}`);
