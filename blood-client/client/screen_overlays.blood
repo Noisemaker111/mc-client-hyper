@@ -289,16 +289,18 @@ pub fn append_lava_fire_overlay(mut hud: HudMesh, in_lava: bool) {
 /// Appends Mojang's `276x166` `MerchantScreen` (`villager.png`) background panel centered at
 /// `gui_scale` when `OpenScreen (0x33)` opened `minecraft:merchant` (`window_type == 19`).
 /// @derived net/minecraft/client/gui/screens/inventory/MerchantScreen.renderBg & assets/minecraft/textures/gui/container/villager.png
-pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState) {
-    if st.container.kind == CONTAINER_NONE || st.container.title != "__merchant__" { return }
+pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRegistry) {
+    if st.container.kind == CONTAINER_NONE || !st.container.title.starts_with("__merchant__") { return }
     let w = st.width.to_f32()
     let h = st.height.to_f32()
     if w < 1.0f32 || h < 1.0f32 { return }
     let ui_scale: f32 = if st.height >= 960u32 { 3.0f32 } else { 2.0f32 }
+    let gui_w = st.width / ui_scale.to_u32()
+    let gui_h = st.height / ui_scale.to_u32()
+    let x0 = ((gui_w - OVERLAY_VILLAGER_W) / 2u32).to_f32() * ui_scale
+    let y0 = ((gui_h - OVERLAY_VILLAGER_H) / 2u32).to_f32() * ui_scale
     let pw = OVERLAY_VILLAGER_W.to_f32() * ui_scale
     let ph = OVERLAY_VILLAGER_H.to_f32() * ui_scale
-    let x0 = (w - pw) * 0.5f32
-    let y0 = (h - ph) * 0.5f32
     let nx0 = (x0 / w) * 2.0f32 - 1.0f32
     let nx1 = ((x0 + pw) / w) * 2.0f32 - 1.0f32
     let ny0 = 1.0f32 - (y0 / h) * 2.0f32
@@ -317,6 +319,21 @@ pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState) {
     hud.vertices.push(HudVertex { x: nx0, y: ny1, u: u0, v: v1, r: one, g: one, b: one, a: one })
     hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
     hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
+    // Exact Vanilla `MerchantScreen.renderLabels` (0x404040 dark grey, no drop shadow)
+    let tc = 64.0f32 / 255.0f32
+    let tr_w = mc_text_width("Trades", ui_scale, reg)
+    push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + (5.0f32 + 48.5f32) * ui_scale - tr_w * 0.5f32, y0 + 6.0f32 * ui_scale, ui_scale, "Trades", tc, tc, tc, 1.0f32, false, reg)
+    let mt_lbl = if st.container.title.len() > 13u64 {
+        let out_b = std.bytes.Bytes.with_capacity(st.container.title.len() - 13u64)
+        for bi in 13u64..st.container.title.len() { out_b.push_byte(st.container.title.byte(bi)) }
+        let s = std.text.from_utf8_lossy(out_b.view_of())
+        if s.is_empty() { "Villager" } else { s }
+    } else {
+        "Villager"
+    }
+    let mt_w = mc_text_width(mt_lbl.clone(), ui_scale, reg)
+    push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + (107.0f32 + 84.5f32) * ui_scale - mt_w * 0.5f32, y0 + 6.0f32 * ui_scale, ui_scale, mt_lbl, tc, tc, tc, 1.0f32, false, reg)
+    push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + 107.0f32 * ui_scale, y0 + 72.0f32 * ui_scale, ui_scale, "Inventory", tc, tc, tc, 1.0f32, false, reg)
 }
 
 /// Appends Mojang's `230x219` `BeaconScreen` (`beacon.png`) background panel + `BeaconScreen.renderLabels`
@@ -596,6 +613,8 @@ pub fn upload_hud_with_world_overlays(
     }
     let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
     apply_live_overlay_to_hud_state(mut st, ov)
+    st.heart_style = if (mob_effects_mask & (1u64 << 19u64)) != 0u64 { 2u8 } else if (mob_effects_mask & (1u64 << 18u64)) != 0u64 { 1u8 } else { 0u8 }
+    st.absorption_hearts = if (mob_effects_mask & (1u64 << 21u64)) != 0u64 { 4 } else { 0 }
     let main_hud = build_hud_mesh(st, reg)
     let hud = HudMesh { vertices: Vec.with_capacity(main_hud.vertices.len() + 16u64), indices: Vec.with_capacity(main_hud.indices.len() + 24u64) }
     let vig = if eye_blk >= 96u16 && eye_blk <= 111u16 { 0.55f32 } else { vignette_strength }
@@ -605,7 +624,7 @@ pub fn upload_hud_with_world_overlays(
     let voff = hud.vertices.len().to_u32()
     for vi in 0u64..main_hud.vertices.len() { hud.vertices.push(main_hud.vertices[vi]) }
     for ii in 0u64..main_hud.indices.len() { hud.indices.push(main_hud.indices[ii] + voff) }
-    append_merchant_screen_panel(mut hud, st)
+    append_merchant_screen_panel(mut hud, st, reg)
     append_beacon_screen_panel(mut hud, st, reg)
     append_lectern_screen_panel(mut hud, st, reg)
     append_status_effect_icons(mut hud, st, mob_effects_mask)
@@ -623,17 +642,17 @@ pub fn upload_hud_with_world_overlays(
     let gs = if gui_s < 1.0f32 { 1.0f32 } else { gui_s }
     if !ov.title_text.is_empty() && !player_dead {
         let t_scale = gs * 4.0f32
-        let t_w = (ov.title_text.len().to_f32()) * 6.0f32 * t_scale
-        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, (sw_f - t_w) * 0.5f32, sh_f * 0.5f32 - 10.0f32 * gs - 16.0f32 * gs, t_scale, ov.title_text, 1.0f32, 0.85f32, 0.25f32, 1.0f32, true, reg)
+        let t_w = mc_text_width(ov.title_text.clone(), t_scale, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, (sw_f - t_w) * 0.5f32, sh_f * 0.5f32 - 40.0f32 * gs, t_scale, ov.title_text, 1.0f32, 0.85f32, 0.25f32, 1.0f32, true, reg)
     }
     if !ov.subtitle_text.is_empty() && !player_dead {
         let s_scale = gs * 2.0f32
-        let s_w = (ov.subtitle_text.len().to_f32()) * 6.0f32 * s_scale
-        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, (sw_f - s_w) * 0.5f32, sh_f * 0.5f32 + 5.0f32 * gs, s_scale, ov.subtitle_text, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+        let s_w = mc_text_width(ov.subtitle_text.clone(), s_scale, reg)
+        push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, (sw_f - s_w) * 0.5f32, sh_f * 0.5f32 + 10.0f32 * gs, s_scale, ov.subtitle_text, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
     }
     if !ov.action_bar_text.is_empty() && !player_dead {
         let a_scale = gs
-        let a_w = (ov.action_bar_text.len().to_f32()) * 6.0f32 * a_scale
+        let a_w = mc_text_width(ov.action_bar_text.clone(), a_scale, reg)
         push_mc_text(mut hud.vertices, mut hud.indices, sw_f, sh_f, (sw_f - a_w) * 0.5f32, sh_f - 68.0f32 * gs, a_scale, ov.action_bar_text, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
     }
     append_death_screen_overlay(mut hud, player_dead, sw_f, sh_f, ov.death_msg, reg)
