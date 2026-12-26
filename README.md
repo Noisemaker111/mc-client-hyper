@@ -18,7 +18,7 @@ And for it, as for all of MC Hyper:
 
 **This number overstates the client.** An independent audit on 2026-12-26 deleted whole features from the client and re-scored it: with all item icons removed the score did not change, and with text, entities, the first-person hand or the gameplay layer removed it moved by under 2%. About half the checks compare real output with the recording; the rest read what the client reports about itself or values typed into the scorer. The recorder is correcting the scorer, and removes this paragraph when a pack lands whose checks fail those broken clients.
 
-A score is what a locked scorer prints after replaying recordings of the real game. The queue that merges a change writes the number above from its own run; nobody types it. It runs on builder machines. Builders' notes on measurements and gaps (not checked) are in [blood-client/README.md](blood-client/README.md). A thin `wgpu-native` + Win32 C layer (`blood-client/client/c/`) is still there, and so are the old Rust `crates/` (inactive), so "all Blood" is not met.
+A score is what a locked scorer prints after replaying recordings of the real game. The queue that merges a change writes the number above from its own run; nobody types it. It runs on GitHub's machines. Builders' notes on measurements and gaps (not checked) are in [blood-client/README.md](blood-client/README.md). A thin `wgpu-native` + Win32 C layer (`blood-client/client/c/`) is still there, and so are the old Rust `crates/` (inactive), so "all Blood" is not met.
 
 ## The repositories
 

@@ -20,7 +20,8 @@ concurrency:
 jobs:
   queue:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository }}
-    runs-on: [self-hosted, queue] # a runner of its own, ahead of everything else on that machine
+    # Not ubuntu-latest: its newer Mesa draws one recorded picture differently, so the score would not be the same score.
+    runs-on: ubuntu-24.04
     # Many judgements, each held to 5 minutes by the tool.
     timeout-minutes: 60
     steps:
@@ -28,7 +29,42 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          filter: blob:none # every commit, but only the files checked out: the whole history is 720 MB
           persist-credentials: false
-      - run: node /opt/checks/tokens-and-context/tools/merge-queue.mjs main
+      - uses: actions/checkout@v5
+        with:
+          repository: Noisemaker111/tokens-and-context
+          ssh-key: ${{ secrets.QUEUE_TOOLS_KEY }} # reads that one repo, writes nothing
+          path: .queue-tools
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+            blood-client/client/.blood
+            blood-client-runtime/.blood
+          key: blood-${{ github.sha }}
+          restore-keys: blood-
+      - uses: actions/cache/restore@v4 # warm.yml saves it: trunk's score, its compiled client and what the scorer reads
+        with:
+          path: |
+            ~/.cache/truth-pack-build
+            ~/.cache/wgpu-native
+            ~/.mmt/game/1.21.1
+          key: score-${{ github.sha }}
+          restore-keys: score-
+      - name: What the scorer needs
+        run: |
+          bash .github/score-setup.sh
+      - run: node .queue-tools/tools/merge-queue.mjs main
         env:
           GH_TOKEN: ${{ github.token }}
+          LP_NUM_THREADS: "1" # the scorer draws ten scenes at once on four cores
