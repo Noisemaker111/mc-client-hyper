@@ -788,7 +788,7 @@ function buildSceneWireSlice(
   let openWinSlotCount = 0;
   const invSlotUpdates = new Map<number, RawWireFrame>();
   const winSlotUpdates = new Map<number, RawWireFrame>();
-  const winDataPkts: RawWireFrame[] = [];
+  const winDataByProp = new Map<string, RawWireFrame>();
   let lastMerchantOffers: RawWireFrame | null = null;
   const gameEventsByKind = new Map<number, RawWireFrame>();
   const liveEntities = new Map<number, { spawn: RawWireFrame; meta: RawWireFrame[]; equip: RawWireFrame | null }>();
@@ -862,9 +862,14 @@ function buildSceneWireSlice(
       const ent = eid !== undefined ? liveEntities.get(eid) : undefined;
       if (ent) ent.equip = f;
     } else if (f.packetId === 0x0a) bossEvents.push(f);
-    else if (f.packetId === 0x33) { lastOpenScreen = f; openWinSlotCount = 0; winSlotUpdates.clear(); winDataPkts.length = 0; lastMerchantOffers = null; }
+    else if (f.packetId === 0x33) { lastOpenScreen = f; openWinSlotCount = 0; winSlotUpdates.clear(); winDataByProp.clear(); lastMerchantOffers = null; }
     else if (f.packetId === 0x12) { openWinSlotCount = 0; }
-    else if (f.packetId === 0x14) winDataPkts.push(f);
+    else if (f.packetId === 0x14 && f.payload.length >= 3) {
+      // Key by (containerId, propertyId) so high-frequency prop=0 ticks (e.g. brewing_time)
+      // never evict initial prop=1..3 values (e.g. brewing_fuel, furnace burnDuration).
+      const propKey = `${f.payload[0]}:${f.payload.readInt16BE(1)}`;
+      winDataByProp.set(propKey, f);
+    }
     else if (f.packetId === 0x2d) lastMerchantOffers = f;
     else if (f.packetId === 0x13 && f.payload.length >= 1) {
       if (f.payload[0] === 0) { lastInvContent = f; invSlotUpdates.clear(); }
@@ -934,7 +939,7 @@ function buildSceneWireSlice(
     tail.push(lastOpenScreen);
     if (lastWinContent) tail.push(lastWinContent);
     for (const [, sf] of [...winSlotUpdates.entries()].sort((a, b) => a[0] - b[0])) tail.push(sf);
-    for (const dp of winDataPkts.slice(-16)) tail.push(dp);
+    for (const dp of [...winDataByProp.values()].sort((a, b) => a.index - b.index)) tail.push(dp);
     if (lastMerchantOffers) tail.push(lastMerchantOffers);
   }
   for (const ent of liveEntities.values()) {

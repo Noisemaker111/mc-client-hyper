@@ -320,9 +320,20 @@ static void emit_color_analysis(const uint8_t *px, int is_bgra) {
                             int o = idx * 3;
                             double dr = (abs(sr - (int)g640[o]) + abs(sg - (int)g640[o+1]) + abs(sb - (int)g640[o+2])) / (3.0 * 255.0);
                             sum_rgb += dr;
-                            int g1 = abs((int)lum[idx] - (int)lum[idx + 1]);
-                            int g2 = abs((int)lum[idx] - (int)lum[idx + 640]);
-                            int bg = g1 > g2 ? g1 : g2;
+                            int bg = 0;
+                            for (int dy = -1; dy <= 1; dy++) {
+                                int ny = gy + dy;
+                                if (ny < 0 || ny >= 359) continue;
+                                for (int dx = -1; dx <= 1; dx++) {
+                                    int nx = gx + dx;
+                                    if (nx < 0 || nx >= 639) continue;
+                                    int nidx = ny * 640 + nx;
+                                    int g1 = abs((int)lum[nidx] - (int)lum[nidx + 1]);
+                                    int g2 = abs((int)lum[nidx] - (int)lum[nidx + 640]);
+                                    if (g1 > bg) bg = g1;
+                                    if (g2 > bg) bg = g2;
+                                }
+                            }
                             if (bg >= 16 && dr <= 0.14) hit++;
                         }
                         if (pn > 0) {

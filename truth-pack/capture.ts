@@ -668,6 +668,17 @@ public class TruthAgent {
                     Object toasts = invokeMethod(mc, "aw", new Class<?>[0]);
                     if (toasts != null) invokeMethod(toasts, "a", new Class<?>[0]);
                 } catch (Throwable ignored) {}
+                // Clear stale bottom-left command chat lines on every scene except hud_chat_messages_visible.
+                // Vanilla 1.21.1 mappings: Minecraft.gui -> l, Gui.getChat() -> d(), ChatComponent.clearMessages(boolean) -> a(boolean)
+                if (!"hud_chat_messages_visible".equals(pendingCaptureScene)) {
+                    try {
+                        Object gui = getField(mc, "l");
+                        if (gui != null) {
+                            Object chat = invokeMethod(gui, "d", new Class<?>[0]);
+                            if (chat != null) invokeMethod(chat, "a", new Class<?>[]{ boolean.class }, Boolean.FALSE);
+                        }
+                    } catch (Throwable ignored) {}
+                }
                 initRdoc();
                 if (fnStart != null) {
                     if (fnSetPath != null && pendingCapturePrefix != null) {
