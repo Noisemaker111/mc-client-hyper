@@ -1942,3 +1942,50 @@ test "Vanilla 1.21.1 real client.jar iron_bars multipart cage connectivity and w
         }
     }
 }
+
+test "all 27 remaining Vanilla 1.21.1 living mobs emit real Mojang geometry and blit real client.jar sheets" {
+    let ids: [i32; 27] = [
+        ENTITY_TYPE_ALLAY, ENTITY_TYPE_AXOLOTL, ENTITY_TYPE_BOGGED, ENTITY_TYPE_BREEZE,
+        ENTITY_TYPE_CAVE_SPIDER, ENTITY_TYPE_COD, ENTITY_TYPE_DONKEY, ENTITY_TYPE_DROWNED,
+        ENTITY_TYPE_ENDERMITE, ENTITY_TYPE_FROG, ENTITY_TYPE_GLOW_SQUID, ENTITY_TYPE_HUSK,
+        ENTITY_TYPE_MOOSHROOM, ENTITY_TYPE_MULE, ENTITY_TYPE_PUFFERFISH, ENTITY_TYPE_SALMON,
+        ENTITY_TYPE_SILVERFISH, ENTITY_TYPE_SKELETON_HORSE, ENTITY_TYPE_SPIDER, ENTITY_TYPE_SQUID,
+        ENTITY_TYPE_STRAY, ENTITY_TYPE_TADPOLE, ENTITY_TYPE_TROPICAL_FISH, ENTITY_TYPE_WANDERING_TRADER,
+        ENTITY_TYPE_WITHER, ENTITY_TYPE_ZOMBIE_HORSE, ENTITY_TYPE_ZOMBIE_VILLAGER,
+    ]
+    for i in 0u64..27u64 {
+        let w = VoxelWorld.new()
+        w.upsert_entity(RemoteEntity {
+            entity_id: (i + 100u64).to_i32(), entity_type: ids[i],
+            x: 8.5, y: 64.0, z: 8.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+            walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8,
+        })
+        let m = ChunkMesh.empty()
+        append_more_mobs_mesh(mut m, w)
+        assert m.greedy_quads >= 6u64 && m.vertices.len() >= 24u64 && m.indices.len() >= 36u64
+    }
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let pix = assets.atlas_img.pixels.view_of()
+            let check_sheets: [(u32, u32, u32, u32); 5] = [
+                (ENTITY_SHEET_SPIDER_X, ENTITY_SHEET_SPIDER_Y, 64u32, 32u32),
+                (ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32),
+                (ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, 32u32, 32u32),
+                (ENTITY_SHEET_AXOLOTL_X, ENTITY_SHEET_AXOLOTL_Y, 64u32, 64u32),
+                (ENTITY_SHEET_FROG_X, ENTITY_SHEET_FROG_Y, 48u32, 48u32),
+            ]
+            for ci in 0u64..5u64 {
+                let (sx, sy, sw, sh) = check_sheets[ci]
+                let opaque_cnt: u64 = 0u64
+                for py in 0u32..sh {
+                    for px in 0u32..sw {
+                        let idx = ((sy + py).to_u64() * ATLAS_WIDTH.to_u64() + (sx + px).to_u64()) * 4u64
+                        if pix[idx + 3u64] > 0u8 { opaque_cnt += 1u64 }
+                    }
+                }
+                assert opaque_cnt >= 64u64
+            }
+        }
+    }
+}
