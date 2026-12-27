@@ -329,8 +329,8 @@ pub fn record_xp_update(
     }
 }
 
-/// One client tick of every flying projectile: move, drag 0.99, gravity, face along the
-/// velocity, and stay where it first strikes a solid block.
+/// One client tick of every flying projectile and falling item: move, drag, gravity, and stay
+/// where it first strikes a solid block. Projectiles face along their velocity.
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
 pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
     if world.projectile_motion.len() == 0u64 { return }
@@ -342,8 +342,11 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
         let .Some(m) = world.projectile_motion.lookup(eid) else { continue }
         let .Some(ent) = world.entities.lookup(eid) else { let _ = world.projectile_motion.remove(eid); continue }
         let flat = std.f32.sqrt((m.vx * m.vx + m.vz * m.vz).to_f32())
-        ent.yaw_deg = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
-        ent.pitch_deg = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
+        let is_item = ent.entity_type == ENTITY_TYPE_ITEM
+        if !is_item {
+            ent.yaw_deg = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
+            ent.pitch_deg = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
+        }
         let struck = false
         for s in 1i32..17i32 {
             let f = s.to_f64() / 16.0
@@ -352,7 +355,9 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
             let nz = ent.z + m.vz * f
             let st = world.get_block(floor_f32_to_i32(nx.to_f32()), floor_f32_to_i32(ny.to_f32()), floor_f32_to_i32(nz.to_f32()))
             if reg.is_solid_collider(st) {
-                ent.x = nx; ent.y = ny; ent.z = nz
+                // A falling item rests on top of the block it lands on.
+                ent.x = nx; ent.z = nz
+                ent.y = if is_item && m.vy < 0.0 { (floor_f32_to_i32(ny.to_f32()) + 1).to_f64() } else { ny }
                 struck = true
                 break
             }
@@ -361,7 +366,7 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
             let _ = world.projectile_motion.remove(eid)
         } else {
             ent.x += m.vx; ent.y += m.vy; ent.z += m.vz
-            world.projectile_motion.insert(eid, ProjectileMotion { vx: m.vx * 0.99, vy: m.vy * 0.99 - m.gravity, vz: m.vz * 0.99, gravity: m.gravity })
+            world.projectile_motion.insert(eid, ProjectileMotion { vx: m.vx * m.drag, vy: m.vy * m.drag - m.gravity, vz: m.vz * m.drag, gravity: m.gravity, drag: m.drag })
         }
         world.entities.insert(eid, ent)
         world.entities_dirty = true
@@ -1174,6 +1179,12 @@ pub fn apply_combat_play_packet(
                     let (itile, bst) = vanilla_item_visual(item.item_id)
                     let next_st = if item.count <= 0 { 0u16 } else if itile > 0u32 { (30_000u32 + itile).to_u16() } else if bst != 0u16 { bst } else { vanilla_item_id_to_block_state(item.item_id) }
                     if ent.item_state != next_st { ent.item_state = next_st; world.entities.insert(eid, ent); world.entities_dirty = true }
+                } else if slot_id == 6u8 && world.entities.lookup(eid) is .Some(ent) && ent.entity_type == ENTITY_TYPE_HORSE {
+                    // Body slot: horse armour material in flag bits 4..6 (iron, gold, diamond, leather).
+                    let material: u8 = if item.count > 0 && item.item_id >= 1_124 && item.item_id <= 1_127 { (item.item_id - 1_123).to_u8() } else { 0u8 }
+                    ent.beam_flags = (ent.beam_flags & 0x0fu8) | (material << 4u8)
+                    world.entities.insert(eid, ent)
+                    world.entities_dirty = true
                 } else if slot_id >= 2u8 && slot_id <= 5u8 && world.entities.lookup(eid) is .Some(ent) {
                     let bit = 1u8 << (slot_id + 2u8); let nf0 = if item.count > 0 { ent.beam_flags | bit } else { ent.beam_flags & (255u8 ^ bit) }
                     let nf = if slot_id == 5u8 && item.count > 0 && item.item_id == 323 { nf0 | 8u8 } else { nf0 }
