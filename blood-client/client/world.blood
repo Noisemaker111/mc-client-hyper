@@ -11,6 +11,7 @@ pub const CLOUDS_GPU_SLOT: u32 = 4_086u32
 pub const CRACK_GPU_SLOT: u32 = 4_087u32
 pub const VIEWMODEL_GPU_SLOT: u32 = 4_088u32
 pub const BEAM_GPU_SLOT: u32 = 4_089u32
+pub const WORLD_BORDER_GPU_SLOT: u32 = 4_090u32
 
 /// 2D chunk column coordinate `(chunk_x, chunk_z)`.
 @derive(Copy, Eq, Hash)
@@ -1514,6 +1515,59 @@ priv fn upload_packed_wave(mut world: VoxelWorld, built: [(ChunkColKey, SectionM
     uploaded
 }
 
+/// Builds single-sided Vanilla 1.21.1 `LevelRenderer.renderWorldBorder` vertical `misc/forcefield.png`
+/// walls for `WORLD_BORDER_GPU_SLOT` (rendered with `additive_pipeline`: `SRC_ALPHA, ONE`, `depthMask(false)`, `cull=None`).
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderWorldBorder & net/minecraft/world/level/border/BorderStatus
+priv fn build_world_border_mesh(world: VoxelWorld) -> ChunkMesh {
+    let mesh = ChunkMesh.empty()
+    if world.border_half_size >= 10_000.0 || world.border_half_size <= 0.5 { return mesh }
+    let cx = world.border_cx.to_f32()
+    let cz = world.border_cz.to_f32()
+    let hs = world.border_half_size.to_f32()
+    let x0 = cx - hs; let x1 = cx + hs
+    let z0 = cz - hs; let z1 = cz + hs
+    let y0: f32 = 15.0f32
+    let y1: f32 = 143.0f32
+    let dx0 = world.cam_x - x0; let dx1 = x1 - world.cam_x
+    let dz0 = world.cam_z - z0; let dz1 = z1 - world.cam_z
+    let dmin_x = if dx0 < dx1 { dx0 } else { dx1 }
+    let dmin_z = if dz0 < dz1 { dz0 } else { dz1 }
+    let dist_raw = if dmin_x < dmin_z { dmin_x } else { dmin_z }
+    let dist = if dist_raw < 0.0f32 { 0.0f32 } else { dist_raw }
+    let t0 = 1.0f32 - (dist / 64.0f32)
+    let tc = if t0 < 0.0f32 { 0.0f32 } else if t0 > 1.0f32 { 1.0f32 } else { t0 }
+    let alpha = tc * tc * tc * tc
+    let cyan = pack_vertex_color(32u8, 160u8, 255u8, alpha)
+    let f25_z = if (z0.floor().to_i32() & 1) != 0 { 0.5f32 } else { 0.0f32 }
+    let f25_x = if (x0.floor().to_i32() & 1) != 0 { 0.5f32 } else { 0.0f32 }
+    let uo_max_x = ((-f25_z + z0 * 0.5f32) - (-f25_z + z0 * 0.5f32).floor())
+    let uo_min_x = ((f25_z - z0 * 0.5f32) - (f25_z - z0 * 0.5f32).floor())
+    let uo_max_z = ((f25_x - x0 * 0.5f32) - (f25_x - x0 * 0.5f32).floor())
+    let uo_min_z = ((-f25_x + x0 * 0.5f32) - (-f25_x + x0 * 0.5f32).floor())
+    // Exact `LevelRenderer.renderWorldBorder` bc 391..1358 wall order & UV signs:
+    // ndir=5 (minZ: -x*0.5), ndir=4 (maxZ: +x*0.5), ndir=3 (minX: +z*0.5), ndir=2 (maxX: -z*0.5).
+    let walls: [((f32, f32, f32), (f32, f32, f32), (f32, f32, f32), (f32, f32, f32), u32, f32); 4] = [
+        ((x0, y1, z0), (x1, y1, z0), (x1, y0, z0), (x0, y0, z0), 5u32, uo_min_z),
+        ((x1, y1, z1), (x0, y1, z1), (x0, y0, z1), (x1, y0, z1), 4u32, uo_max_z),
+        ((x0, y1, z1), (x0, y1, z0), (x0, y0, z0), (x0, y0, z1), 3u32, uo_min_x),
+        ((x1, y1, z0), (x1, y1, z1), (x1, y0, z1), (x1, y0, z0), 2u32, uo_max_x),
+    ]
+    for wi in 0u64..4u64 {
+        let (p0, p1, p2, p3, ndir, uo) = walls[wi]
+        let meta = pack_vertex_meta_uv(ndir, PASS_TRANSLUCENT, UV_MODE_RAW_ATLAS, 255u8, 255u8) | 128u32
+        let b0 = mesh.vertices.len().to_u32()
+        mesh.vertices.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: uo, v: 0.0f32, tile_id: 4_094u32, packed_color: cyan, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: uo, v: 0.0f32, tile_id: 4_094u32, packed_color: cyan, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: uo, v: 0.0f32, tile_id: 4_094u32, packed_color: cyan, packed_meta: meta })
+        mesh.vertices.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: uo, v: 0.0f32, tile_id: 4_094u32, packed_color: cyan, packed_meta: meta })
+        mesh.indices.push(b0); mesh.indices.push(b0 + 1u32); mesh.indices.push(b0 + 2u32)
+        mesh.indices.push(b0); mesh.indices.push(b0 + 2u32); mesh.indices.push(b0 + 3u32)
+        mesh.raw_exposed_faces += 1u64
+        mesh.greedy_quads += 1u64
+    }
+    mesh
+}
+
 /// Meshes all dirty chunk columns in parallel via `PoolTasks` in compact 64-chunk waves,
 /// packs GPU vertex/index buffers in parallel, uploads each dirty column's Opaque, Cutout,
 /// and Translucent GPU VBO/IBO slots, records its exact AABB for frustum culling, and
@@ -1566,6 +1620,8 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
         upload_or_clear_slot(BEAM_GPU_SLOT, beam_mesh)
         world.entities_dirty = false
     }
+    let wb_mesh = build_world_border_mesh(world)
+    upload_or_clear_slot(WORLD_BORDER_GPU_SLOT, wb_mesh)
 
     (uploaded, sections_meshed)
 }

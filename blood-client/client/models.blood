@@ -501,6 +501,8 @@ priv struct RawModel {
     textures: Map<str, str>
     elements: Vec<RawElement>
     has_elements: bool
+    has_ao_set: bool
+    ambient_occlusion: bool
 }
 
 pub struct BlockstatePick {
@@ -682,6 +684,8 @@ pub fn parse_raw_model_json(raw: [u8]) -> RawModel {
         textures: Map.new(),
         elements: [],
         has_elements: false,
+        has_ao_set: false,
+        ambient_occlusion: true,
     }
     let cur = std.json.Cursor.new(raw)
     loop {
@@ -691,6 +695,11 @@ pub fn parse_raw_model_json(raw: [u8]) -> RawModel {
         if fld.key_eq("parent") {
             if (try fld.value.as_str()) is .Ok(p) {
                 m.parent = strip_mc_namespace(p)
+            }
+        } else if fld.key_eq("ambientocclusion") {
+            if (try fld.value.as_bool()) is .Ok(ao) {
+                m.has_ao_set = true
+                m.ambient_occlusion = ao
             }
         } else if fld.key_eq("textures") {
             let tcur = fld.value
@@ -1240,7 +1249,8 @@ priv fn raw_model_load_cached(
     cache.lookup(model_ref)
 }
 
-/// Resolves a Mojang model's full `parent` inheritance chain (textures + elements).
+/// Resolves a Mojang model's full `parent` inheritance chain (textures, elements, and `ambientocclusion`).
+/// @derived net/minecraft/client/renderer/block/model/BlockModel.hasAmbientOcclusion
 priv fn resolve_model_chain(
     archive: zip.Archive,
     opts: zip.Options,
@@ -1248,7 +1258,7 @@ priv fn resolve_model_chain(
     mut raw_buf: Vec<u8>,
     mut cache: Map<str, RawModel>,
     model_ref: str,
-) -> Option<(Map<str, str>, Vec<RawElement>)> {
+) -> Option<(Map<str, str>, Vec<RawElement>, bool)> {
     let chain: Vec<str> = []
     let cur = model_ref.clone()
     for _ in 0u64..12u64 {
@@ -1266,6 +1276,7 @@ priv fn resolve_model_chain(
 
     let merged_tex: Map<str, str> = Map.new()
     let elements: Vec<RawElement> = []
+    let use_ao: bool = true
     let idx = chain.len()
     while idx > 0u64 {
         idx -= 1u64
@@ -1280,8 +1291,11 @@ priv fn resolve_model_chain(
         if rm.has_elements {
             elements = rm.elements
         }
+        if rm.has_ao_set {
+            use_ao = rm.ambient_occlusion
+        }
     }
-    .Some((merged_tex, elements))
+    .Some((merged_tex, elements, use_ao))
 }
 
 pub fn rotate_dir_x90(dir: u32) -> u32 {
@@ -1410,6 +1424,7 @@ priv fn append_baked_elements(
     bs_rot_x: i32,
     bs_rot_y: i32,
     uvlock: bool,
+    use_ao: bool,
 ) -> (u32, u32, u32, bool, bool) {
     let elem_start = all_elements.len().to_u32()
     let any_cut = false
@@ -1444,7 +1459,7 @@ priv fn append_baked_elements(
             rot_ox: rel.rot_ox / 16.0f32,
             rot_oy: rel.rot_oy / 16.0f32,
             rot_oz: rel.rot_oz / 16.0f32,
-            rot_axis: if uvlock { rel.rot_axis | 0x40u8 } else { rel.rot_axis },
+            rot_axis: rel.rot_axis | (if uvlock { 0x40u8 } else { 0u8 }) | (if !use_ao { 0x20u8 } else { 0u8 }),
             rot_angle: rel.rot_angle,
             bs_rot_x,
             bs_rot_y,
@@ -1473,7 +1488,7 @@ priv fn bake_from_pick(
     block_name: str,
     pick: BlockstatePick,
 ) -> (BakedBlockModel, bool) {
-    let .Some((tex_map, raw_elems)) = resolve_model_chain(
+    let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
         archive,
         opts,
         mut scratch,
@@ -1520,8 +1535,10 @@ priv fn bake_from_pick(
         )
     }
 
-    // 2. Cross / tinted_cross vegetation models.
-    if is_cross_model_elements(raw_elems.view_of()) {
+    // 2. Unrotated cross / tinted_cross vegetation models.
+    //    Rotated cross models (`amethyst_cluster`, `*_amethyst_bud` with `x: 90/180, y: 90/180/270`)
+    //    fall through to Step 5 (`SHAPE_ELEMENTS`) so `bs_rot_x`/`bs_rot_y` orient them properly.
+    if is_cross_model_elements(raw_elems.view_of()) && pick.rot_x == 0 && pick.rot_y == 0 {
         let e0 = raw_elems[0u64]
         let face_ref = if e0.f_north.present { e0.f_north } else if e0.f_south.present { e0.f_south } else if e0.f_east.present { e0.f_east } else { e0.f_west }
         let tex_path = resolve_texture_var(tex_map, face_ref.texture_ref)
@@ -1665,7 +1682,7 @@ priv fn bake_from_pick(
         }
         let (elem_start, elem_count, icon_tile, any_cut, any_trans) = append_baked_elements(
             archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, ordered_elems.view_of(), block_tint, pick.rot_x, pick.rot_y, pick.uvlock,
+            tex_map, ordered_elems.view_of(), block_tint, pick.rot_x, pick.rot_y, pick.uvlock, use_ao,
         )
         let rpass = vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, any_cut, any_trans)
         let is_full_rot_cube = ordered_elems.len() == 1u64 && is_full_unit_element(ordered_elems[0u64])
@@ -1786,14 +1803,14 @@ priv fn bake_multipart_block(
 
     for ei in 0u64..entries.len() {
         let entry = entries[ei]
-        let .Some((tex_map, raw_elems)) = resolve_model_chain(
+        let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
             archive, opts, mut scratch, mut raw_buf, mut model_cache, entry.apply.model_ref,
         ) else { continue }
         if raw_elems.len() == 0u64 { continue }
 
         let (es, ec, it, hc, ht) = append_baked_elements(
             archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y, entry.apply.uvlock,
+            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y, entry.apply.uvlock, use_ao,
         )
         if hc { any_cut = true }
         if ht { any_trans = true }
@@ -4399,11 +4416,12 @@ pub fn build_vanilla_registry_with_packer(
                 let .Some(pk) = vmap.lookup("") else { continue }
                 let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
                 if ok {
-                    let (cov_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/red_terracotta", TINT_NONE)
-                    let (pg_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/birch_planks", TINT_NONE)
+                    let cov_tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", 0u32, 0u32, 6u32, 10u32)
+                    let pg_tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", 1u32, 11u32, 5u32, 8u32)
                     let cf = BakedFace { present: true, tile_id: cov_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
                     let pf = BakedFace { present: true, tile_id: pg_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                    // Closed/resting book hovering at `y = 14..17` (`0.875..1.0625`), `6x3x8` px centered.
+                    // `EnchantTableRenderer.render` (`translate(0.5, 0.75 + 0.1, 0.5)`):
+                    // `BookModel` hovering at `y = 14..17` (`0.875..1.0625`), `6x3x8` px with real `entity/enchanting_table_book.png`.
                     elements.push(BakedElement {
                         x0: 5.0f32 / 16.0f32, y0: 14.0f32 / 16.0f32, z0: 4.0f32 / 16.0f32,
                         x1: 11.0f32 / 16.0f32, y1: 17.0f32 / 16.0f32, z1: 12.0f32 / 16.0f32,
@@ -4424,13 +4442,17 @@ pub fn build_vanilla_registry_with_packer(
         }
 
         // `EnderChestBlock` (`7513..7520`: `facing[north, south, west, east] x waterlogged[true, false]`, default `north, false` = `sid`).
-        // Exact `ChestRenderer.createSingleBodyLayer` 14x14x14 chest + 2x4x1 golden latch.
-        // @derived net/minecraft/client/renderer/blockentity/ChestRenderer & net/minecraft/world/level/block/EnderChestBlock
+        // Exact `ChestRenderer.createSingleBodyLayer` 14x14x14 chest (body y=0..10, lid y=9..14, latch 2x4x1) from `entity/chest/ender.png`.
+        // @derived net/minecraft/client/renderer/blockentity/ChestRenderer & assets/minecraft/textures/entity/chest/ender.png
         if bname == "ender_chest" && sid >= 1u16 {
-            let (ec_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/dark_prismarine", TINT_NONE)
-            let (gl_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/gold_block", TINT_NONE)
-            let ef = BakedFace { present: true, tile_id: ec_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-            let lf = BakedFace { present: true, tile_id: gl_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            let ec_top = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/chest/ender", 14u32, 0u32, 14u32, 14u32)
+            let ec_lid = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/chest/ender", 14u32, 14u32, 14u32, 5u32)
+            let ec_body = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/chest/ender", 14u32, 33u32, 14u32, 10u32)
+            let ec_lat = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/chest/ender", 1u32, 1u32, 2u32, 4u32)
+            let ft = BakedFace { present: true, tile_id: ec_top, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            let fl = BakedFace { present: true, tile_id: ec_lid, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            let fb = BakedFace { present: true, tile_id: ec_body, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+            let lf = BakedFace { present: true, tile_id: ec_lat, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
             let base = sid - 1u16
             let yrots: [i32; 4] = [0, 180, 270, 90]
             let def_mid: u16 = 0u16
@@ -4439,10 +4461,17 @@ pub fn build_vanilla_registry_with_packer(
                 let ry = yrots[fi]
                 elements.push(BakedElement {
                     x0: 1.0f32 / 16.0f32, y0: 0.0f32, z0: 1.0f32 / 16.0f32,
+                    x1: 15.0f32 / 16.0f32, y1: 10.0f32 / 16.0f32, z1: 15.0f32 / 16.0f32,
+                    shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
+                    rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: ry,
+                    f_up: ft, f_down: ft, f_east: fb, f_west: fb, f_south: fb, f_north: fb,
+                })
+                elements.push(BakedElement {
+                    x0: 1.0f32 / 16.0f32, y0: 10.0f32 / 16.0f32, z0: 1.0f32 / 16.0f32,
                     x1: 15.0f32 / 16.0f32, y1: 14.0f32 / 16.0f32, z1: 15.0f32 / 16.0f32,
                     shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
                     rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: ry,
-                    f_up: ef, f_down: ef, f_east: ef, f_west: ef, f_south: ef, f_north: ef,
+                    f_up: ft, f_down: ft, f_east: fl, f_west: fl, f_south: fl, f_north: fl,
                 })
                 elements.push(BakedElement {
                     x0: 7.0f32 / 16.0f32, y0: 7.0f32 / 16.0f32, z0: 0.0f32,
@@ -4463,11 +4492,11 @@ pub fn build_vanilla_registry_with_packer(
                     multipart_kind: MP_NONE,
                     multipart_idx: 0u16,
                     base_state_id: base,
-                    tile_up: ec_tile, tile_down: ec_tile, tile_east: ec_tile,
-                    tile_west: ec_tile, tile_south: ec_tile, tile_north: ec_tile,
+                    tile_up: ec_top, tile_down: ec_top, tile_east: ec_body,
+                    tile_west: ec_body, tile_south: ec_body, tile_north: ec_body,
                     overlay_side_tile: 0u32,
                     elem_start: es,
-                    elem_count: 2u32,
+                    elem_count: 3u32,
                 })
                 let s0 = (base + (fi * 2u64).to_u16()).to_u64()
                 let s1 = s0 + 1u64
@@ -4498,22 +4527,26 @@ pub fn build_vanilla_registry_with_packer(
                         if ok {
                             any_ok = true
                             // Append Vanilla `BellRenderer.createBodyLayer` (bc 20..90) golden bell body & rim
-                            // (`[5..11, 6..13, 5..11]` + `[4..12, 4..6, 4..12]`) inside the baked block frame.
-                            let (gold_tile, _, _) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/gold_block", TINT_NONE)
-                            let gf = BakedFace { present: true, tile_id: gold_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+                            // (`[5..11, 6..13, 5..11]` + `[4..12, 4..6, 4..12]`) from real `entity/bell/bell_body.png` (`32x32`).
+                            let b_top = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 6u32, 0u32, 6u32, 6u32)
+                            let b_side = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 6u32, 6u32, 6u32, 7u32)
+                            let b_rim = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 8u32, 21u32, 8u32, 2u32)
+                            let ft = BakedFace { present: true, tile_id: b_top, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+                            let fs = BakedFace { present: true, tile_id: b_side, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
+                            let fr = BakedFace { present: true, tile_id: b_rim, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
                             elements.push(BakedElement {
                                 x0: 5.0f32 / 16.0f32, y0: 6.0f32 / 16.0f32, z0: 5.0f32 / 16.0f32,
                                 x1: 11.0f32 / 16.0f32, y1: 13.0f32 / 16.0f32, z1: 11.0f32 / 16.0f32,
                                 shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
                                 rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: 0,
-                                f_up: gf, f_down: gf, f_east: gf, f_west: gf, f_south: gf, f_north: gf,
+                                f_up: ft, f_down: ft, f_east: fs, f_west: fs, f_south: fs, f_north: fs,
                             })
                             elements.push(BakedElement {
                                 x0: 4.0f32 / 16.0f32, y0: 4.0f32 / 16.0f32, z0: 4.0f32 / 16.0f32,
                                 x1: 12.0f32 / 16.0f32, y1: 6.0f32 / 16.0f32, z1: 12.0f32 / 16.0f32,
                                 shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
                                 rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: 0,
-                                f_up: gf, f_down: gf, f_east: gf, f_west: gf, f_south: gf, f_north: gf,
+                                f_up: ft, f_down: ft, f_east: fr, f_west: fr, f_south: fr, f_north: fr,
                             })
                             let bm_bell = bm
                             bm_bell.elem_count = bm.elem_count + 2u32
