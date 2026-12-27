@@ -1570,38 +1570,47 @@ priv fn emit_primed_tnt_entity(
     6u64
 }
 
-/// Renders crossed fullbright `fire_0` flame quads on entities with `FLAG_ONFIRE` (`0x01`).
+/// `EntityRenderDispatcher.renderFlame`: full-bright flame cards facing the camera's yaw, `bbWidth * 1.4`
+/// wide, stacked every 0.45 of that unit up to the entity's height, narrowing and stepping back as they rise.
 /// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.renderFlame
 priv fn emit_entity_fire_overlay(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
     ent: RemoteEntity,
     reg: BakedRegistry,
+    view_yaw_deg: f32,
 ) -> u64 {
-    // Exact Vanilla `EntityRenderDispatcher.renderFlame` (bc 20..54): `scale = bbWidth * 1.4f`,
-    // stacked fullbright `fire_0`/`fire_1` flame quads up to `bbHeight`.
-    // @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.renderFlame
-    let ftile = reg.model_for_state(2_391u16).face_tile(2u32)
-    let cx = ent.x.to_f32()
-    let cy = ent.y.to_f32()
-    let cz = ent.z.to_f32()
+    let fire_0 = reg.model_for_state(2_391u16).face_tile(2u32)
+    let fire_1 = if reg.tile_fire_1 != 0u32 { reg.tile_fire_1 } else { fire_0 }
     let (half_bb, bb_h) = vanilla_entity_hitbox_size(ent.entity_type)
-    let r: f32 = half_bb * 1.4f32
-    let h: f32 = if bb_h > 0.5f32 { bb_h } else { 1.80f32 }
-    let t1_h: f32 = if h < 1.05f32 { h } else { 1.05f32 }
+    let unit: f32 = half_bb * 2.0f32 * 1.4f32
+    if unit <= 0.0f32 { return 0u64 }
+    let yaw = view_yaw_deg * 0.0174532925f32
+    let fx = -std.f32.sin(yaw); let fz = std.f32.cos(yaw)
+    let rx = -fz; let rz = fx
+    let left: f32 = bb_h / unit
+    let lift: f32 = 0.0f32
+    let half: f32 = 0.5f32
+    let depth: f32 = 0.3f32 - left.to_i32().to_f32() * 0.02f32
+    let tier: u32 = 0u32
     let q: u64 = 0u64
-    // Lower flame tier (`0..t1_h`): cardinal cross eliminates diagonal Z-skew perspective shift.
-    push_lit_quad(mut verts, mut inds, (cx - r, cy + t1_h, cz), (cx - r, cy, cz), (cx + r, cy, cz), (cx + r, cy + t1_h, cz), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
-    push_lit_quad(mut verts, mut inds, (cx, cy + t1_h, cz - r), (cx, cy, cz - r), (cx, cy, cz + r), (cx, cy + t1_h, cz + r), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
-    q += 2u64
-    // Upper flame tier matching `EntityRenderDispatcher.renderFlame` loop (`f4 + 1.4F * f` reaches ~`1.22 * bbHeight`).
-    if h > 1.15f32 {
-        let y0 = cy + 0.65f32
-        let y1 = cy + h * 1.22f32
-        let r2 = r * 0.88f32
-        push_lit_quad(mut verts, mut inds, (cx - r2, y1, cz), (cx - r2, y0, cz), (cx + r2, y0, cz), (cx + r2, y1, cz), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
-        push_lit_quad(mut verts, mut inds, (cx, y1, cz - r2), (cx, y0, cz - r2), (cx, y0, cz + r2), (cx, y1, cz + r2), 0.0f32, 0.0f32, 1.0f32, 1.0f32, ftile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
-        q += 2u64
+    while left > 0.0f32 {
+        let tile = if tier % 2u32 == 0u32 { fire_0 } else { fire_1 }
+        let cx = ent.x.to_f32() - fx * depth * unit
+        let cz = ent.z.to_f32() - fz * depth * unit
+        let y0 = ent.y.to_f32() - lift * unit
+        let y1 = y0 + 1.4f32 * unit
+        let ax = rx * half * unit; let az = rz * half * unit
+        let mirrored = (tier / 2u32) % 2u32 != 0u32
+        let u0 = if mirrored { 1.0f32 } else { 0.0f32 }
+        let u1 = 1.0f32 - u0
+        push_lit_quad(mut verts, mut inds, (cx - ax, y1, cz - az), (cx - ax, y0, cz - az), (cx + ax, y0, cz + az), (cx + ax, y1, cz + az), u0, 0.0f32, u1, 1.0f32, tile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
+        q += 1u64
+        left -= 0.45f32
+        lift -= 0.45f32
+        half *= 0.9f32
+        depth -= 0.03f32
+        tier += 1u32
     }
     q
 }
@@ -1766,7 +1775,7 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
     for i in 0u64..count {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         if (ent.villager_prof & 0x40u8) != 0u8 {
-            quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg)
+            quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world.view_yaw_deg)
         }
         if !is_supported_mob_type(ent.entity_type) { continue }
         let bx = floor_f32_to_i32(ent.x.to_f32())
