@@ -298,6 +298,15 @@ fn decode_face_normal(ndir: u32) -> vec3<f32> {
   if (ndir == 5u) { return vec3<f32>(0.0, 0.0, -1.0); }
   return vec3<f32>(0.0, 1.0, 0.0);
 }
+// One vanilla mip level of a block tile, from its slot 224 rows down (`mipmaps.blood`).
+fn sample_mip(tx: f32, ty: f32, local: vec2<f32>, level: i32) -> vec4<f32> {
+  if (level == 0) {
+    return textureSampleLevel(atlas_tex, atlas_samp, (vec2<f32>(tx, ty) + local) * u.atlas_info.zw, 0.0);
+  }
+  var xs = array<f32, 5>(0.0, 0.0, 8.0, 12.0, 14.0);
+  let px = vec2<f32>(tx * 16.0 + xs[level], (ty + 224.0) * 16.0) + local * f32(16 >> u32(level));
+  return textureSampleLevel(atlas_tex, atlas_samp, px * u.atlas_info.zw / 16.0, 0.0);
+}
 fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   let is_raw = (f.flags & 64u) != 0u;
   let tx = f32(f.tile_id & 63u);
@@ -307,7 +316,16 @@ fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
   let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
   let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
-  return textureSample(atlas_tex, atlas_samp, final_uv);
+  let base = textureSample(atlas_tex, atlas_samp, final_uv);
+  // `NEAREST_MIPMAP_LINEAR` over 4 levels. Crosses, torches and other loose shapes are vanilla's unmipped `cutout`.
+  let dx = dpdx(f.uv) * 16.0;
+  let dy = dpdy(f.uv) * 16.0;
+  let lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0)), 0.0, 4.0);
+  if (is_raw || (f.flags & 7u) >= 6u || lod <= 0.0 || sample_mip(tx, ty, local, 1).a * 255.0 > 0.5 && sample_mip(tx, ty, local, 1).a * 255.0 < 1.5) {
+    return base;
+  }
+  let lo = i32(floor(lod));
+  return mix(sample_mip(tx, ty, local, lo), sample_mip(tx, ty, local, min(lo + 1, 4)), fract(lod));
 }
 fn sample_sun_shadow(f: VOut) -> f32 {
   let ndir = f.flags & 7u;
