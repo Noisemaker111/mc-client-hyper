@@ -4,9 +4,9 @@ name: queue
 on:
   workflow_run:
     workflows: [checks]
-    types: [requested, completed] # at the push too: a change is scored while its own checks run
-  schedule:
-    - cron: "*/10 * * * *" # one opened, or taken out of draft, after its checks had ended
+    types: [completed]
+  pull_request_target: # one opened, or taken out of draft, after its checks had ended; runs trunk's copy of this file
+    types: [opened, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
   contents: write
@@ -19,11 +19,13 @@ concurrency:
   cancel-in-progress: false
 jobs:
   queue:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository }}
+    if: >-
+      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) &&
+      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
     # Not ubuntu-latest: its newer Mesa draws one recorded picture differently, so the score would not be the same score.
     runs-on: ubuntu-24.04
     # Many judgements, each held to 5 minutes by the tool.
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
@@ -56,9 +58,9 @@ jobs:
       - name: Trunk's score, when warm.yml is still making it
         # Without it the scorer works out trunk's too, inside the five minutes a score may take (260 s once).
         run: |
-          trunk=$(git rev-parse HEAD); echo "trunk=$trunk" >> "$GITHUB_ENV"
+          score_key=$(bash .github/score-key.sh); echo "score_key=$score_key" >> "$GITHUB_ENV"
           for i in $(seq 60); do
-            [ "$(gh api "repos/{owner}/{repo}/actions/caches?key=score-$trunk" --jq .total_count)" = 0 ] || break
+            [ "$(gh api "repos/{owner}/{repo}/actions/caches?key=score-client-v2-$score_key" --jq .total_count)" = 0 ] || break
             [ "$(gh run list -w warm --limit 5 --json status --jq '[.[]|select(.status!="completed")]|length')" != 0 ] || break
             [ "$(gh pr list --json isDraft --jq '[.[]|select(.isDraft|not)]|length')" != 0 ] || break
             sleep 5
@@ -71,8 +73,8 @@ jobs:
             ~/.cache/truth-pack-build
             ~/.cache/wgpu-native
             ~/.mmt/game/1.21.1
-          key: score-${{ env.trunk }}
-          restore-keys: score-
+          key: score-client-v2-${{ env.score_key }}
+          restore-keys: score-client-v2-
       - name: What the scorer needs
         run: |
           bash .github/score-setup.sh
