@@ -2,7 +2,7 @@
 
 Active client development in `mc-client-hyper` lives in [`blood-client/`](../blood-client/README.md): a standalone pure-Blood (`v0.0.19`) 3D Minecraft 1.21.1 client paired with a thin C11 `wgpu-native v29` dynamic-load shim (`wgpu_native.dll` on Windows, `libwgpu_native.so` on Linux) and Win32 windowing. It connects live to MC Hyper's pure-Blood Minecraft 1.21.1 server (`mchyper-blood` in sibling `mc-hyper/blood-server/`), pairs with zero-JVM mod execution (`mc-hyper/blood-jvm/` and `blood-mod-aot/`), and works against Vanilla 1.21.1 servers.
 
-The earlier Horizon Rust fork (`crates/horizon-mmt*`, `HORIZON_HOME`, `tools/hyper/sift.ts`, `third_party/mchyper`) is stopped and reference-only. Leave those Rust crates untouched except when reading upstream Horizon for parity or architecture notes.
+The Horizon Rust fork (`crates/`, `launcher/`) is frozen; what is kept, and why, is at the end of this page.
 
 ## Real 1:1 Minecraft asset and world standard
 
@@ -67,6 +67,6 @@ blood build voxel_client.main -o build/voxel_client
 - **Version knowledge and oracles (`modding-accelerator` / MMT):** owns cross-version mappings, loader rules, and stock Java comparison references.
 - **Landing changes:** commit and run `door` to fast-forward `main` after format, public-tree, and hygiene checks pass.
 
-## Legacy Horizon Rust fork (reference only)
+## Horizon Rust (frozen)
 
-`crates/horizon-mmt*`, `tools/hyper/*`, `third_party/mchyper`, and upstream Horizon crates remain in this checkout as read-only reference for vanilla parity and engine architecture (see [Horizon architecture](architecture.md)). Do not add features to Horizon Rust crates or run new client work through `HORIZON_HOME` or `bun tools/hyper/sift.ts`.
+`crates/`, `launcher/` and `third_party/` hold the upstream Horizon client. It stays because Blood still lacks what it does: the launcher and updates, account sign-in, singleplayer, Linux and macOS, saved settings and keys, full audio, gamepads, shader and resource packs, and the mod API (see [Horizon architecture](architecture.md)). Do not add features to it. The Rust Java-mod runtime (`horizon-mmt*`, `third_party/mchyper`, `tools/hyper`) was deleted; `mc-hyper/blood-jvm/` and `blood-mod-aot/` do that work.

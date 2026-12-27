@@ -18,13 +18,13 @@ And for it, as for all of MC Hyper:
 
 **This number overstates the client.** An independent audit on 2026-12-26 deleted whole features from the client and re-scored it: with all item icons removed the score did not change, and with text, entities, the first-person hand or the gameplay layer removed it moved by under 2%. About half the checks compare real output with the recording; the rest read what the client reports about itself or values typed into the scorer. The recorder is correcting the scorer, and removes this paragraph when a pack lands whose checks fail those broken clients.
 
-A score is what a locked scorer prints after replaying recordings of the real game. The queue that merges a change writes the number above from its own run; nobody types it. It runs on GitHub's machines. Builders' notes on measurements and gaps (not checked) are in [blood-client/README.md](blood-client/README.md). A thin `wgpu-native` + Win32 C layer (`blood-client/client/c/`) is still there, and so are the old Rust `crates/` (inactive), so "all Blood" is not met.
+A score is what a locked scorer prints after replaying recordings of the real game. The queue that merges a change writes the number above from its own run; nobody types it. It runs on GitHub's machines. Builders' notes on measurements and gaps (not checked) are in [blood-client/README.md](blood-client/README.md). A thin `wgpu-native` + Win32 C layer (`blood-client/client/c/`) is still there, and so is the Rust Horizon client (`crates/`, `launcher/`), kept for what Blood cannot do yet: the launcher, account sign-in, singleplayer, other platforms, full audio, saved settings, packs and the mod API. So "all Blood" is not met.
 
 ## The repositories
 
 | Repository | What it is |
 | --- | --- |
-| **[mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper)** (this one, `main`) | The pure-Blood client (`blood-client/`), to be moved into MC Hyper. `blood-client-runtime/` (Java reader) and `crates/` are inactive |
+| **[mc-client-hyper](https://github.com/Noisemaker111/mc-client-hyper)** (this one, `main`) | The pure-Blood client (`blood-client/`), to be moved into MC Hyper. `blood-client-runtime/` (Java reader) and the Rust `crates/` and `launcher/` are inactive |
 | [mc-hyper](https://github.com/Noisemaker111/mc-hyper) | The home of MC Hyper: drop-in, Blood server, and this client once moved |
 | [minecraft-modding-tools](https://github.com/Noisemaker111/minecraft-modding-tools) | Minecraft Modding Tools (MMT): the home of the mod-loader tooling |
 

@@ -4,17 +4,16 @@ Active client rendering and live-play performance is measured in [`blood-client/
 
 ## Historical: Wave 4 pack-ingestion ledger (stopped Horizon Rust/Bun fork)
 
-The measurements below come from the earlier Horizon Rust/Bun fork (`tools/hyper/startup-bench.ts`, now reference-only) and remain useful as ATM10 pack-ingestion and RTX 3070 stock-frame baselines.
+The measurements below come from the earlier Horizon Rust/Bun fork (its scripts, `tools/hyper/`, are deleted) and remain useful as ATM10 pack-ingestion and RTX 3070 stock-frame baselines.
 
 The number a pack-installer/loader user feels: **cold time from a 494-jar modpack
 directory to a fully indexed, census-complete pack state**, and the warm time after that.
 Secondary: CPU-seconds, peak RSS, bytes actually read.
 
-`bun tools/hyper/startup-bench.ts --tier atm10 --runs 3` measures it permanently.
-Stages (per run, cold then warm, one JSONL line each in `.tmp/startup-bench.jsonl`):
+Stages (per run, cold then warm, one JSONL line each):
 
 - **A** — directory discovery + metadata + SHA-256 hashing (content-address key for every cache below)
-- **B** — ZIP central-directory + class constant-pool family census (`tools/hyper/jar-census.ts`)
+- **B** — ZIP central-directory + class constant-pool family census
 - **C** — per-jar blockstate/model/recipe/asset/metadata index scan from the central directory only
 
 > ⚠️ Honesty note: A+B+C is the pack-ingestion pipeline that precedes launch, **not** a
@@ -41,8 +40,7 @@ Stages (per run, cold then warm, one JSONL line each in `.tmp/startup-bench.json
 | └ B census | 1,248–1,507 ms, 10.2 CPU-s/run-1 | 2 ms | `B_census_*` |
 | └ C index | 327–427 ms, 124,034,499 bytes read | 0–1 ms | `C_index_*` |
 
-Tier slices (same bench): Tier-1 (3 jars) cold 55 ms / warm 0 ms; Tier-2 (20 jars,
-`tools/hyper/tier2-slice.json`) cold 220 ms / warm 1 ms.
+Tier slices (same bench): Tier-1 (3 jars) cold 55 ms / warm 0 ms; Tier-2 (20 jars) cold 220 ms / warm 1 ms.
 
 Peak RSS during the ATM10 bench: ~400 MB (Stage A), ~300 MB (Stage B) — versus the
 10+ GB stock-Java figure above. CPU-seconds per cold run: A 2.14 s, B 10.17 s, C 0.38 s.
