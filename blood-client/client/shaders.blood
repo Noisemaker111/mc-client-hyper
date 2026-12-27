@@ -156,12 +156,10 @@ fn star_vertex(vid: u32) -> SOut {
     let ncol = mix(u.sky_zenith.rgb, u.fog_color.rgb, h) + u.fog_color.rgb * glow_bot;
     return vec4<f32>(ncol, 1.0);
   }
-  let sky_scale = u.sky_cycle.x;
   let twilight = u.sky_cycle.y;
   let star_vis = u.sky_cycle.z;
   let zenith = u.sky_zenith.rgb;
   let horizon = u.fog_color.rgb;
-  let void_col = horizon * mix(0.08, 0.88, sky_scale);
   var col: vec3<f32>;
   if (ray.y >= 0.0) {
     // Exact Vanilla `LevelRenderer.buildSkyDisc(..., 16.0f)` + `FogRenderer.setupFog(FOG_SKY)` (`FogShape.CYLINDER`, `0..viewDistance`, `bc 382..409`).
@@ -169,9 +167,12 @@ fn star_vertex(vid: u32) -> SOut {
     let cyl_dist = max(16.0 * length(ray.xz) / max(ray.y, 0.001), 16.0);
     let h = smoothstep(0.0, 1.0, clamp(cyl_dist / fog_end, 0.0, 1.0));
     col = mix(zenith, horizon, h);
+  } else if (u.cam_pos.y < 63.0) {
+    // `renderSky` draws the black `darkBuffer` disc, 4 blocks under the eye, only below the horizon height.
+    let cyl_dist = 4.0 * length(ray.xz) / max(-ray.y, 0.001);
+    col = horizon * smoothstep(0.0, 1.0, clamp(cyl_dist / max(u.cam_pos.w, 32.0), 0.0, 1.0));
   } else {
-    let d = clamp(-ray.y * 3.5, 0.0, 1.0);
-    col = mix(horizon, void_col, d);
+    col = horizon;
   }
   if (twilight > 0.01) {
     let sh_len = max(length(sdir.xz), 0.001);
@@ -186,13 +187,13 @@ fn star_vertex(vid: u32) -> SOut {
   if (f.star > 0u) {
     col = min(col + vec3<f32>(star_vis * star_vis), vec3<f32>(1.0));
   }
-  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0 && ray.y > -0.10) {
-    let sun_fade = smoothstep(-0.09, 0.02, ray.y) * (1.0 - rain * 0.85);
-    col = min(col + sun_tex.rgb * sun_tex.a * sun_fade, vec3<f32>(1.0));
+  // `renderSky` draws both at alpha `1 - rainLevel` wherever they are; only terrain hides them.
+  let body_alpha = 1.0 - rain;
+  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0) {
+    col = min(col + sun_tex.rgb * sun_tex.a * body_alpha, vec3<f32>(1.0));
   }
-  if (in_moon_box && ray.y > -0.08) {
-    let moon_fade = smoothstep(-0.06, 0.04, ray.y) * (1.0 - rain * 0.85);
-    let moon_rgb = moon_tex.rgb * moon_tex.a * moon_fade;
+  if (in_moon_box) {
+    let moon_rgb = moon_tex.rgb * moon_tex.a * body_alpha;
     col = min(col + moon_rgb, vec3<f32>(1.0));
   }
   return vec4<f32>(col, 1.0);
