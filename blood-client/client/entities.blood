@@ -1061,23 +1061,7 @@ priv fn emit_vanilla_entity(
         return render_layer_definition(mut verts, mut inds, creeper_layer_definition(), root_pose, anim, ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, sky8, blk8, false)
     }
     if et == ENTITY_TYPE_SKELETON {
-        // Exact Vanilla `HumanoidModel.poseRightArm` (`ArmPose.BOW_AND_ARROW`):
-        // rightArm.yRot = -0.1 + head.yRot; leftArm.yRot = 0.1 + head.yRot + 0.4; both xRot = -PI/2 + head.xRot
-        let anim = MobAnimPose {
-            head_x: 0.0f32,
-            head_y: head_rel_y,
-            r_arm_x: -1.5707963f32,
-            r_arm_y: -0.1f32 + head_rel_y,
-            r_arm_z: 0.0f32,
-            l_arm_x: -1.5707963f32,
-            l_arm_y: 0.5f32 + head_rel_y,
-            l_arm_z: 0.0f32,
-            r_leg_x: swing * 0.45f32,
-            l_leg_x: -swing * 0.45f32,
-            rf_leg_x: 0.0f32,
-            lf_leg_x: 0.0f32,
-            tail_x: 0.0f32,
-        }
+        let anim = humanoid_anim(ent)
         let skel_layer = skeleton_layer_definition()
         let r_arm_pose = skel_layer.parts[2u64].pose
         let q = render_layer_definition(mut verts, mut inds, skel_layer, root_pose, anim, ENTITY_SHEET_SKELETON_X, ENTITY_SHEET_SKELETON_Y, sky8, blk8, false)
@@ -1106,22 +1090,7 @@ priv fn emit_vanilla_entity(
         return q
     }
     if et == ENTITY_TYPE_ZOMBIE {
-        // Exact Vanilla `AnimationUtils.animateZombieArms`: xRot = -PI / 2.25 (-1.3962634), yRot = +/-0.1
-        let anim = MobAnimPose {
-            head_x: 0.0f32,
-            head_y: head_rel_y,
-            r_arm_x: -1.3962634f32,
-            r_arm_y: -0.1f32,
-            r_arm_z: 0.0f32,
-            l_arm_x: -1.3962634f32,
-            l_arm_y: 0.1f32,
-            l_arm_z: 0.0f32,
-            r_leg_x: swing,
-            l_leg_x: -swing,
-            rf_leg_x: 0.0f32,
-            lf_leg_x: 0.0f32,
-            tail_x: 0.0f32,
-        }
+        let anim = humanoid_anim(ent)
         return render_layer_definition(mut verts, mut inds, zombie_layer_definition(), root_pose, anim, ENTITY_SHEET_ZOMBIE_X, ENTITY_SHEET_ZOMBIE_Y, sky8, blk8, false)
     }
     if et == ENTITY_TYPE_VILLAGER {
@@ -1192,8 +1161,220 @@ priv fn emit_vanilla_entity(
     let is_slim = player_name == "Alex" || player_name == "alex" || player_name == "ALEX"
     let sx = if is_slim { ENTITY_SHEET_ALEX_X } else { ENTITY_SHEET_STEVE_X }
     let sy = if is_slim { ENTITY_SHEET_ALEX_Y } else { ENTITY_SHEET_STEVE_Y }
-    let anim = default_mob_anim(head_rel_y, swing * 0.40f32)
+    let anim = humanoid_anim(ent)
     render_layer_definition(mut verts, mut inds, player_layer_definition(is_slim), pp, anim, sx, sy, sky8, blk8, false)
+}
+
+/// `setupAnim` pose of a biped, shared by its body and the layers worn over it.
+/// @derived net/minecraft/client/model/HumanoidModel.setupAnim & AnimationUtils.animateZombieArms
+priv fn humanoid_anim(ent: RemoteEntity) -> MobAnimPose {
+    let head_y = (ent.head_yaw_deg - ent.yaw_deg) * 0.0174532925f32
+    let swing = std.f32.sin(ent.walk_phase) * 0.42f32
+    let et = ent.entity_type
+    // Armour stand limbs are posed by the model itself.
+    if et == ENTITY_TYPE_ARMOR_STAND { return default_mob_anim(0.0f32, 0.0f32) }
+    if et == ENTITY_TYPE_PLAYER { return default_mob_anim(head_y, swing * 0.40f32) }
+    let anim = default_mob_anim(head_y, swing)
+    if et == ENTITY_TYPE_SKELETON || et == ENTITY_TYPE_STRAY || et == ENTITY_TYPE_BOGGED || et == ENTITY_TYPE_WITHER_SKELETON {
+        // `ArmPose.BOW_AND_ARROW`
+        anim.r_arm_x = -1.5707963f32
+        anim.r_arm_y = -0.1f32 + head_y
+        anim.r_arm_z = 0.0f32
+        anim.l_arm_x = -1.5707963f32
+        anim.l_arm_y = 0.5f32 + head_y
+        anim.l_arm_z = 0.0f32
+        anim.r_leg_x = swing * 0.45f32
+        anim.l_leg_x = -swing * 0.45f32
+    } else if et == ENTITY_TYPE_ZOMBIE || et == ENTITY_TYPE_HUSK || et == ENTITY_TYPE_DROWNED || et == ENTITY_TYPE_ZOMBIE_VILLAGER {
+        anim.r_arm_x = -1.3962634f32
+        anim.r_arm_y = -0.1f32
+        anim.r_arm_z = 0.0f32
+        anim.l_arm_x = -1.3962634f32
+        anim.l_arm_y = 0.1f32
+        anim.l_arm_z = 0.0f32
+    }
+    anim
+}
+
+/// Rest poses of the six biped parts: head, body, right arm, left arm, right leg, left leg.
+/// An armour stand holds `ArmorStand.DEFAULT_*_POSE`.
+/// @derived net/minecraft/world/entity/decoration/ArmorStand & net/minecraft/client/model/HumanoidModel.createMesh
+priv fn biped_part_pose(part: u8, stand: bool) -> PartPose {
+    let deg: f32 = if stand { 0.0174532925f32 } else { 0.0f32 }
+    let leg_x: f32 = if stand { 1.9f32 } else { 2.0f32 }
+    if part == 2u8 { return PartPose.offset_rot(-5.0f32, 2.0f32, 0.0f32, -15.0f32 * deg, 0.0f32, 10.0f32 * deg) }
+    if part == 3u8 { return PartPose.offset_rot(5.0f32, 2.0f32, 0.0f32, -10.0f32 * deg, 0.0f32, -10.0f32 * deg) }
+    if part == 4u8 { return PartPose.offset_rot(-leg_x, 12.0f32, 0.0f32, deg, 0.0f32, deg) }
+    if part == 5u8 { return PartPose.offset_rot(leg_x, 12.0f32, 0.0f32, -deg, 0.0f32, -deg) }
+    PartPose.zero()
+}
+
+priv fn biped_part_role(part: u8) -> u8 {
+    if part == 0u8 { PART_ROLE_HEAD }
+    else if part == 2u8 { PART_ROLE_RIGHT_ARM }
+    else if part == 3u8 { PART_ROLE_LEFT_ARM }
+    else if part == 4u8 { PART_ROLE_RIGHT_LEG }
+    else if part == 5u8 { PART_ROLE_LEFT_LEG }
+    else { PART_ROLE_BODY }
+}
+
+/// The parts `HumanoidArmorLayer.setPartVisibility` shows for one slot (0 boots .. 3 helmet):
+/// leggings use the inner model (`CubeDeformation` 0.5), everything else the outer one (1.0).
+/// @derived net/minecraft/client/renderer/entity/layers/HumanoidArmorLayer & ArmorStandArmorModel.createBodyLayer
+priv fn armor_layer_definition(slot: u32, stand: bool) -> LayerDefinition {
+    let grow: f32 = if slot == 1u32 { 0.5f32 } else { 1.0f32 }
+    let body = CubeDef { tex_u: 16.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: grow, mirror: false }
+    let arm = CubeDef { tex_u: 40.0f32, tex_v: 16.0f32, ox: -3.0f32, oy: -2.0f32, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: grow, mirror: false }
+    let leg = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: if stand { -1.0f32 } else { 0.0f32 }, oz: -2.0f32, dx: 4.0f32, dy: 12.0f32, dz: 4.0f32, inflate: grow - 0.1f32, mirror: false }
+    if stand { leg.oy = 0.0f32 }
+    let parts: Vec<PartDefinition> = Vec.new()
+    if slot == 3u32 {
+        let head_y: f32 = if stand { 1.0f32 } else { 0.0f32 }
+        let pose = PartPose.offset(0.0f32, head_y, 0.0f32)
+        parts.push(PartDefinition { role: PART_ROLE_HEAD, parent: -1, pose, cubes: [
+            CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: grow, mirror: false },
+            CubeDef { tex_u: 32.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: grow + 0.5f32, mirror: false },
+        ] })
+    }
+    if slot == 2u32 || slot == 1u32 {
+        parts.push(PartDefinition { role: PART_ROLE_BODY, parent: -1, pose: biped_part_pose(1u8, stand), cubes: [body] })
+    }
+    if slot == 2u32 {
+        let left = arm
+        left.ox = -1.0f32
+        left.mirror = true
+        parts.push(PartDefinition { role: PART_ROLE_RIGHT_ARM, parent: -1, pose: biped_part_pose(2u8, stand), cubes: [arm] })
+        parts.push(PartDefinition { role: PART_ROLE_LEFT_ARM, parent: -1, pose: biped_part_pose(3u8, stand), cubes: [left] })
+    }
+    if slot <= 1u32 {
+        let left = leg
+        left.mirror = true
+        parts.push(PartDefinition { role: PART_ROLE_RIGHT_LEG, parent: -1, pose: biped_part_pose(4u8, stand), cubes: [leg] })
+        parts.push(PartDefinition { role: PART_ROLE_LEFT_LEG, parent: -1, pose: biped_part_pose(5u8, stand), cubes: [left] })
+    }
+    LayerDefinition { uv_scale: 1.0f32, parts }
+}
+
+/// @derived net/minecraft/client/model/ElytraModel.createLayer & setupAnim
+priv fn elytra_layer_definition() -> LayerDefinition {
+    let tilt: f32 = 0.2617994f32
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition {
+                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(5.0f32, 0.0f32, 2.0f32, tilt, 0.0f32, -tilt),
+                cubes: [CubeDef { tex_u: 22.0f32, tex_v: 0.0f32, ox: -10.0f32, oy: 0.0f32, oz: 0.0f32, dx: 10.0f32, dy: 20.0f32, dz: 2.0f32, inflate: 1.0f32, mirror: false }],
+            },
+            PartDefinition {
+                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(-5.0f32, 0.0f32, 2.0f32, tilt, 0.0f32, tilt),
+                cubes: [CubeDef { tex_u: 22.0f32, tex_v: 0.0f32, ox: 0.0f32, oy: 0.0f32, oz: 0.0f32, dx: 10.0f32, dy: 20.0f32, dz: 2.0f32, inflate: 1.0f32, mirror: true }],
+            },
+        ],
+    }
+}
+
+priv fn tint_vertices(mut verts: Vec<Vertex>, from: u64, r: u32, g: u32, b: u32) {
+    let rgb = r | (g << 8u32) | (b << 16u32)
+    for i in from..verts.len() {
+        verts[i].packed_color = (verts[i].packed_color & 0xff00_0000u32) | rgb
+    }
+}
+
+/// `HumanoidArmorLayer`, `ElytraLayer` and the block half of `CustomHeadLayer` over one biped.
+/// @derived net/minecraft/client/renderer/entity/layers/HumanoidArmorLayer & ElytraLayer & CustomHeadLayer
+pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    if ent.gear == 0u16 { return 0u64 }
+    let et = ent.entity_type
+    let stand = et == ENTITY_TYPE_ARMOR_STAND
+    let s: f32 = if et == ENTITY_TYPE_PLAYER { 0.9375f32 } else { 1.0f32 }
+    let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
+        .mul(Pose4.scaling(-s, -s, s))
+        .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+    let anim = humanoid_anim(ent)
+    let q: u64 = 0u64
+    for slot in 0u32..4u32 {
+        let material = ((ent.gear >> (slot.to_u16() * 4u16)) & 0x000fu16).to_u32()
+        if material == ARMOR_NONE { continue }
+        if material == ARMOR_PUMPKIN {
+            let pose = root.apply_model_part(0.0f32, if stand { 1.0f32 } else { 0.0f32 }, 0.0f32, anim.head_x, anim.head_y, 0.0f32)
+                .mul(Pose4.translation(0.0f32, -0.25f32, 0.0f32))
+                .mul(Pose4.rot_y(3.1415927f32))
+                .mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32))
+                .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+            q += append_posed_block_model(mut verts, mut inds, reg, 5_866u16, pose, sky8, blk8)
+        } else if material == ARMOR_ELYTRA {
+            q += render_layer_definition(mut verts, mut inds, elytra_layer_definition(), root, anim, ELYTRA_SHEET_X, ARMOR_SHEETS_Y, sky8, blk8, false)
+        } else {
+            let sheet_x = (material - 1u32) * 64u32
+            let sheet_y = ARMOR_SHEETS_Y + if slot == 1u32 { 32u32 } else { 0u32 }
+            let from = verts.len()
+            q += render_layer_definition(mut verts, mut inds, armor_layer_definition(slot, stand), root, anim, sheet_x, sheet_y, sky8, blk8, false)
+            if material == ARMOR_LEATHER {
+                // `DyeColor` default leather tint 0xA06540 under the untinted stitching overlay.
+                tint_vertices(mut verts, from, 160u32, 101u32, 64u32)
+                q += render_layer_definition(mut verts, mut inds, armor_layer_definition(slot, stand), root, anim, LEATHER_OVERLAY_SHEET_X, sheet_y, sky8, blk8, false)
+            }
+        }
+    }
+    q
+}
+
+/// `ArmorStandModel`: thin wooden limbs, arms only with `ShowArms`, the base plate unless `NoBasePlate`.
+/// The entity's `villager_prof` carries the stand's client flags.
+/// @derived net/minecraft/client/model/ArmorStandModel.createBodyLayer
+pub fn emit_armor_stand(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let show_arms = (ent.villager_prof & 0x04u8) != 0u8
+    let no_plate = (ent.villager_prof & 0x08u8) != 0u8
+    let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
+    let parts: Vec<PartDefinition> = [
+        PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(0.0f32, 1.0f32, 0.0f32),
+            cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: -7.0f32, oz: -1.0f32, dx: 2.0f32, dy: 7.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false }] },
+        PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+            CubeDef { tex_u: 0.0f32, tex_v: 26.0f32, ox: -6.0f32, oy: 0.0f32, oz: -1.5f32, dx: 12.0f32, dy: 3.0f32, dz: 3.0f32, inflate: 0.0f32, mirror: false },
+            CubeDef { tex_u: 16.0f32, tex_v: 0.0f32, ox: -3.0f32, oy: 3.0f32, oz: -1.0f32, dx: 2.0f32, dy: 7.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false },
+            CubeDef { tex_u: 48.0f32, tex_v: 16.0f32, ox: 1.0f32, oy: 3.0f32, oz: -1.0f32, dx: 2.0f32, dy: 7.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false },
+            CubeDef { tex_u: 0.0f32, tex_v: 48.0f32, ox: -4.0f32, oy: 10.0f32, oz: -1.0f32, dx: 8.0f32, dy: 2.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false },
+        ] },
+        PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: biped_part_pose(4u8, true),
+            cubes: [CubeDef { tex_u: 8.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: 0.0f32, oz: -1.0f32, dx: 2.0f32, dy: 11.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false }] },
+        PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: biped_part_pose(5u8, true),
+            cubes: [CubeDef { tex_u: 40.0f32, tex_v: 16.0f32, ox: -1.0f32, oy: 0.0f32, oz: -1.0f32, dx: 2.0f32, dy: 11.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: true }] },
+    ]
+    if show_arms {
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: biped_part_pose(2u8, true),
+            cubes: [CubeDef { tex_u: 24.0f32, tex_v: 0.0f32, ox: -2.0f32, oy: -2.0f32, oz: -1.0f32, dx: 2.0f32, dy: 12.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false }] })
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: biped_part_pose(3u8, true),
+            cubes: [CubeDef { tex_u: 32.0f32, tex_v: 16.0f32, ox: 0.0f32, oy: -2.0f32, oz: -1.0f32, dx: 2.0f32, dy: 12.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: true }] })
+    }
+    if !no_plate {
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(0.0f32, 12.0f32, 0.0f32),
+            cubes: [CubeDef { tex_u: 0.0f32, tex_v: 32.0f32, ox: -6.0f32, oy: 11.0f32, oz: -6.0f32, dx: 12.0f32, dy: 1.0f32, dz: 12.0f32, inflate: 0.0f32, mirror: false }] })
+    }
+    render_layer_definition(mut verts, mut inds, LayerDefinition { uv_scale: 1.0f32, parts }, root, default_mob_anim(0.0f32, 0.0f32), ENTITY_SHEET_ARMOR_STAND_X, ENTITY_SHEET_ARMOR_STAND_Y, sky8, blk8, false)
+}
+
+/// Worn-armour materials stored per slot in `RemoteEntity.gear`; 1..7 also index the armour sheets.
+pub const ARMOR_NONE: u32 = 0u32
+pub const ARMOR_LEATHER: u32 = 1u32
+pub const ARMOR_ELYTRA: u32 = 8u32
+pub const ARMOR_PUMPKIN: u32 = 9u32
+/// `models/armor/<material>_layer_1.png`, layer 2 below it; then the leather overlay and the elytra.
+pub const ARMOR_SHEETS_Y: u32 = 3_712u32
+pub const LEATHER_OVERLAY_SHEET_X: u32 = 448u32
+pub const ELYTRA_SHEET_X: u32 = 512u32
+
+/// Item registry id to worn material.
+/// @derived net/minecraft/world/item/ArmorMaterials
+pub fn worn_armor_material(item_id: i32) -> u16 {
+    if item_id >= 856 && item_id <= 879 {
+        // leather, chainmail, iron, diamond, golden, netherite: four pieces each.
+        let set = (item_id - 856) / 4
+        if set == 3 { 4u16 } else if set == 4 { 5u16 } else { (set + 1).to_u16() }
+    } else if item_id == 794 { 7u16 }
+    else if item_id == 773 { 8u16 }
+    else if item_id == 323 { 9u16 }
+    else { 0u16 }
 }
 
 priv fn rot_y_item_pt(cx: f32, cy: f32, cz: f32, lx: f32, ly: f32, lz: f32, sy: f32, cy_r: f32) -> (f32, f32, f32) {
