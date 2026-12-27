@@ -9,18 +9,18 @@ permissions:
   contents: read
 concurrency:
   group: warm
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
-  blood:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  warm:
+    runs-on: ubuntu-24.04 # queue.yml's
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v5
         with:
           ref: main
           persist-credentials: false
       - run: echo "trunk=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - id: kept
+      - id: blood
         uses: actions/cache@v4
         with:
           path: |
@@ -30,46 +30,16 @@ jobs:
             blood-client-runtime/.blood
           key: blood-${{ env.trunk }}
           restore-keys: blood-
-      - if: steps.kept.outputs.cache-hit != 'true'
-        name: Blood
-        run: |
-          command -v ld.lld || sudo ln -s "$(ls /usr/bin/ld.lld-* | tail -1)" /usr/local/bin/ld.lld
-          if [ ! -x ~/.blood/bin/blood ]; then
-            curl -fsSL --retry 6 --retry-all-errors https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$RUNNER_TEMP/blood.sh"
-            sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
-          fi
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - if: steps.kept.outputs.cache-hit != 'true'
-        run: |
-          (cd blood-client/client && blood pkg fetch)
-          (cd blood-client-runtime && blood pkg fetch)
-      - if: steps.kept.outputs.cache-hit != 'true'
-        run: |
-          (cd blood-client/client && blood test)
-          (cd blood-client-runtime && blood test)
-  score: # trunk's score and compiled client, so the queue scores only the change itself
-    runs-on: ubuntu-24.04 # queue.yml's
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: main
-          persist-credentials: false
+      - if: steps.blood.outputs.cache-hit != 'true'
+        name: Blood tests
+        run: bash .github/blood-tests.sh
+      # Trunk's score and compiled client, so the queue scores only the change itself.
       - run: |
           score_key=$(bash .github/score-key.sh)
           echo "score_key=$score_key" >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.blood
-            ~/.cache/blood
-            blood-client/client/.blood
-            blood-client-runtime/.blood
-          key: blood-${{ github.sha }}
-          restore-keys: blood-
       - id: kept
         uses: actions/cache@v4
         with:
