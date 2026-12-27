@@ -50,18 +50,57 @@ struct Uniforms {
 /// @derived net/minecraft/client/renderer/LevelRenderer.renderSky & net/minecraft/client/renderer/LevelRenderer.renderEndSky & assets/minecraft/shaders/core/position_tex_color.fsh
 pub fn wgsl_sky_shader() -> str {
     let s = wgsl_uniforms_header()
+    let (quads, spins) = star_table()
+    s.push("const STAR_QUADS = array<vec4<u32>, ${spins.len()}>(")
+    let i: u64 = 0u64
+    while i < quads.len() {
+        s.push("vec4<u32>(${quads[i]}u, ${quads[i + 1u64]}u, ${quads[i + 2u64]}u, ${quads[i + 3u64]}u),")
+        i += 4u64
+    }
+    s.push(");\nconst STAR_SPINS = array<u32, ${spins.len()}>(")
+    for spin in spins { s.push("${spin}u,") }
+    s.push(");")
     s.push("""
-struct SOut { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32>, };
+struct SOut { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(linear) ndc: vec2<f32>, @location(1) @interpolate(flat) star: u32, };
+// Vertices 0..3 are the fullscreen sky; the rest are the star quads, turned with the sun (`YP(-90) XP(timeOfDay)`).
+fn star_vertex(vid: u32) -> SOut {
+  var o: SOut;
+  let i = vid / 6u;
+  // Vanilla adds each corner onto the last (`Vector3f.add` writes into the star's own vector), so a star is a diamond.
+  var corner = array<vec2<f32>, 6>(vec2<f32>(1.0, -1.0), vec2<f32>(2.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0));
+  let st = bitcast<vec4<f32>>(STAR_QUADS[i]);
+  let a = bitcast<f32>(STAR_SPINS[i]);
+  let c = corner[vid % 6u] * st.w;
+  let r = vec3<f32>(c.x * cos(a) - c.y * sin(a), c.x * sin(a) + c.y * cos(a), 0.0);
+  let t = st.xyz;
+  let half = sqrt((1.0 - t.z) * 2.0);
+  let q = vec3<f32>(t.y / half, -t.x / half, 0.0);
+  let p = t * 100.0 + r + 2.0 * cross(q, cross(q, r) + r * (half * 0.5));
+  let sdir = normalize(u.sun_dir.xyz);
+  let ct = sdir.y;
+  let sn = -sdir.x;
+  let w = vec3<f32>(-(p.y * sn + p.z * ct), p.y * ct - p.z * sn, p.x);
+  let z = dot(w, u.cam_fwd.xyz);
+  let x = dot(w, u.cam_right.xyz) / (u.cam_right.w * u.cam_fwd.w);
+  let y = dot(w, u.cam_up.xyz) / u.cam_fwd.w;
+  o.clip = vec4<f32>(x, y, 0.999999 * z, z);
+  o.ndc = vec2<f32>(x, y) / z;
+  o.star = 1u;
+  if (u.sky_cycle.z <= 0.0) {
+    o.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  }
+  return o;
+}
 @vertex fn vs_sky(@builtin(vertex_index) vid: u32) -> SOut {
   var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  if (vid >= 3u) {
+    return star_vertex(vid - 3u);
+  }
   var o: SOut;
   o.clip = vec4<f32>(p[vid], 0.999999, 1.0);
   o.ndc = p[vid];
+  o.star = 0u;
   return o;
-}
-fn star_hash(cell: vec3<f32>) -> f32 {
-  let h = fract(sin(dot(cell, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453);
-  return h;
 }
 @fragment fn fs_sky(f: SOut) -> @location(0) vec4<f32> {
   let tan_hf = u.cam_fwd.w;
@@ -71,9 +110,9 @@ fn star_hash(cell: vec3<f32>) -> f32 {
   let rain = clamp(u.weather_params.x, 0.0, 1.0);
   let ah = max(u.atlas_info.y * 16.0, 1024.0);
   let sdir = normalize(u.sun_dir.xyz);
-  let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(sdir.y) < 0.95);
-  let sun_u = normalize(cross(up_ref, sdir));
-  let sun_v = cross(sdir, sun_u);
+  // The quads' own axes under `YP(-90) XP(timeOfDay)`: east-west stays fixed, the other turns with the sun.
+  let sun_u = vec3<f32>(0.0, 0.0, 1.0);
+  let sun_v = vec3<f32>(sdir.y, -sdir.x, 0.0);
   let sd = dot(ray, sdir);
   let sun_half = 0.30;
   let su = (dot(ray, sun_u) / max(sd, 0.001)) / sun_half;
@@ -90,8 +129,8 @@ fn star_hash(cell: vec3<f32>) -> f32 {
   let mphase = u32(clamp(u.sky_cycle.w, 0.0, 7.0));
   let mcol = f32(mphase & 3u);
   let mrow = f32((mphase >> 2u) & 1u);
-  let moon_uv = vec2<f32>((mcol * 32.0 + 0.5 + clamp(mu * 0.5 + 0.5, 0.0, 1.0) * 31.0) / 1024.0,
-                          (1024.0 + mrow * 32.0 + 0.5 + clamp(0.5 - mv * 0.5, 0.0, 1.0) * 31.0) / ah);
+  let moon_uv = vec2<f32>((mcol * 32.0 + clamp(mu * 0.5 + 0.5, 0.0, 0.999) * 32.0) / 1024.0,
+                          (1024.0 + mrow * 32.0 + clamp(0.5 - mv * 0.5, 0.0, 0.999) * 32.0) / ah);
   let moon_tex = textureSample(atlas_tex, atlas_samp, moon_uv);
   let ear = abs(ray);
   var ecuv: vec2<f32>;
@@ -117,12 +156,10 @@ fn star_hash(cell: vec3<f32>) -> f32 {
     let ncol = mix(u.sky_zenith.rgb, u.fog_color.rgb, h) + u.fog_color.rgb * glow_bot;
     return vec4<f32>(ncol, 1.0);
   }
-  let sky_scale = u.sky_cycle.x;
   let twilight = u.sky_cycle.y;
   let star_vis = u.sky_cycle.z;
   let zenith = u.sky_zenith.rgb;
   let horizon = u.fog_color.rgb;
-  let void_col = horizon * mix(0.08, 0.88, sky_scale);
   var col: vec3<f32>;
   if (ray.y >= 0.0) {
     // Exact Vanilla `LevelRenderer.buildSkyDisc(..., 16.0f)` + `FogRenderer.setupFog(FOG_SKY)` (`FogShape.CYLINDER`, `0..viewDistance`, `bc 382..409`).
@@ -130,9 +167,12 @@ fn star_hash(cell: vec3<f32>) -> f32 {
     let cyl_dist = max(16.0 * length(ray.xz) / max(ray.y, 0.001), 16.0);
     let h = smoothstep(0.0, 1.0, clamp(cyl_dist / fog_end, 0.0, 1.0));
     col = mix(zenith, horizon, h);
+  } else if (u.cam_pos.y < 63.0) {
+    // `renderSky` draws the black `darkBuffer` disc, 4 blocks under the eye, only below the horizon height.
+    let cyl_dist = 4.0 * length(ray.xz) / max(-ray.y, 0.001);
+    col = horizon * smoothstep(0.0, 1.0, clamp(cyl_dist / max(u.cam_pos.w, 32.0), 0.0, 1.0));
   } else {
-    let d = clamp(-ray.y * 3.5, 0.0, 1.0);
-    col = mix(horizon, void_col, d);
+    col = horizon;
   }
   if (twilight > 0.01) {
     let sh_len = max(length(sdir.xz), 0.001);
@@ -143,43 +183,17 @@ fn star_hash(cell: vec3<f32>) -> f32 {
     col = mix(col, u.sun_tint.rgb, fan_a);
   }
   let in_moon_box = (md > 0.2) && (abs(mu) <= 1.0) && (abs(mv) <= 1.0);
-  if (star_vis > 0.01 && ray.y > 0.02 && !in_moon_box) {
-    let ca = cos(u.sun_tint.w);
-    let sa = sin(u.sun_tint.w);
-    let rrot = vec3<f32>(ray.x * ca + ray.y * sa, -ray.x * sa + ray.y * ca, ray.z);
-    let ar = abs(rrot);
-    var face_id: f32 = 0.0;
-    var cuv: vec2<f32> = vec2<f32>(0.0, 0.0);
-    if (ar.x >= ar.y && ar.x >= ar.z) {
-      face_id = select(1.0, 0.0, rrot.x >= 0.0);
-      cuv = vec2<f32>(rrot.z, rrot.y) / max(ar.x, 0.0001);
-    } else if (ar.y >= ar.x && ar.y >= ar.z) {
-      face_id = select(3.0, 2.0, rrot.y >= 0.0);
-      cuv = vec2<f32>(rrot.x, rrot.z) / max(ar.y, 0.0001);
-    } else {
-      face_id = select(5.0, 4.0, rrot.z >= 0.0);
-      cuv = vec2<f32>(rrot.x, rrot.y) / max(ar.z, 0.0001);
-    }
-    let sgrid = floor((cuv * 0.5 + vec2<f32>(0.5, 0.5)) * 44.0);
-    let sf = fract((cuv * 0.5 + vec2<f32>(0.5, 0.5)) * 44.0);
-    let sh = star_hash(vec3<f32>(sgrid.x, sgrid.y, face_id * 17.0 + 3.0));
-    if (sh > 0.955) {
-      let jx = 0.25 + 0.50 * fract(sh * 53.7);
-      let jy = 0.25 + 0.50 * fract(sh * 97.3);
-      let sz = 0.026 + 0.014 * fract(sh * 211.1);
-      let sq = step(max(abs(sf.x - jx), abs(sf.y - jy)), sz);
-      let alt_fade = smoothstep(0.02, 0.20, ray.y);
-      let bright = (0.38 + 0.26 * fract(sh * 137.0)) * star_vis * alt_fade * sq;
-      col = col + vec3<f32>(bright);
-    }
+  // Vanilla adds each star as (b, b, b, b) under `SRC_ALPHA, ONE`.
+  if (f.star > 0u) {
+    col = min(col + vec3<f32>(star_vis * star_vis), vec3<f32>(1.0));
   }
-  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0 && ray.y > -0.10) {
-    let sun_fade = smoothstep(-0.09, 0.02, ray.y) * (1.0 - rain * 0.85);
-    col = min(col + sun_tex.rgb * sun_tex.a * sun_fade, vec3<f32>(1.0));
+  // `renderSky` draws both at alpha `1 - rainLevel` wherever they are; only terrain hides them.
+  let body_alpha = 1.0 - rain;
+  if (sd > 0.2 && abs(su) <= 1.0 && abs(sv) <= 1.0) {
+    col = min(col + sun_tex.rgb * sun_tex.a * body_alpha, vec3<f32>(1.0));
   }
-  if (in_moon_box && ray.y > -0.08) {
-    let moon_fade = smoothstep(-0.06, 0.04, ray.y) * (1.0 - rain * 0.85);
-    let moon_rgb = moon_tex.rgb * moon_tex.a * moon_fade;
+  if (in_moon_box) {
+    let moon_rgb = moon_tex.rgb * moon_tex.a * body_alpha;
     col = min(col + moon_rgb, vec3<f32>(1.0));
   }
   return vec4<f32>(col, 1.0);
@@ -285,6 +299,15 @@ fn decode_face_normal(ndir: u32) -> vec3<f32> {
   if (ndir == 5u) { return vec3<f32>(0.0, 0.0, -1.0); }
   return vec3<f32>(0.0, 1.0, 0.0);
 }
+// One vanilla mip level of a block tile, from its slot 224 rows down (`mipmaps.blood`).
+fn sample_mip(tx: f32, ty: f32, local: vec2<f32>, level: i32) -> vec4<f32> {
+  if (level == 0) {
+    return textureSampleLevel(atlas_tex, atlas_samp, (vec2<f32>(tx, ty) + local) * u.atlas_info.zw, 0.0);
+  }
+  var xs = array<f32, 5>(0.0, 0.0, 8.0, 12.0, 14.0);
+  let px = vec2<f32>(tx * 16.0 + xs[level], (ty + 224.0) * 16.0) + local * f32(16 >> u32(level));
+  return textureSampleLevel(atlas_tex, atlas_samp, px * u.atlas_info.zw / 16.0, 0.0);
+}
 fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   let is_raw = (f.flags & 64u) != 0u;
   let tx = f32(f.tile_id & 63u);
@@ -294,7 +317,16 @@ fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
   let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
   let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
-  return textureSample(atlas_tex, atlas_samp, final_uv);
+  let base = textureSample(atlas_tex, atlas_samp, final_uv);
+  // `NEAREST_MIPMAP_LINEAR` over 4 levels. Crosses, torches and other loose shapes are vanilla's unmipped `cutout`.
+  let dx = dpdx(f.uv) * 16.0;
+  let dy = dpdy(f.uv) * 16.0;
+  let lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0)), 0.0, 4.0);
+  if (is_raw || (f.flags & 7u) >= 6u || lod <= 0.0 || sample_mip(tx, ty, local, 1).a * 255.0 > 0.5 && sample_mip(tx, ty, local, 1).a * 255.0 < 1.5) {
+    return base;
+  }
+  let lo = i32(floor(lod));
+  return mix(sample_mip(tx, ty, local, lo), sample_mip(tx, ty, local, min(lo + 1, 4)), fract(lod));
 }
 fn sample_sun_shadow(f: VOut) -> f32 {
   let ndir = f.flags & 7u;
