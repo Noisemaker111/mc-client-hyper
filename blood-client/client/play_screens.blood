@@ -867,9 +867,12 @@ pub fn append_entity_ground_shadows(mut mesh: ChunkMesh, world: VoxelWorld, reg:
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        if !is_supported_mob_type(ent.entity_type) || ent.entity_type == ENTITY_TYPE_ITEM || ent.entity_type == ENTITY_TYPE_ENDER_DRAGON || ent.entity_type == ENTITY_TYPE_END_CRYSTAL { continue }
-        let (hw, _h) = entity_hitbox_size(ent.entity_type)
-        let r = hw * 1.25f32
+        if ent.entity_type == ENTITY_TYPE_ITEM || ent.entity_type == ENTITY_TYPE_ENDER_DRAGON || ent.entity_type == ENTITY_TYPE_END_CRYSTAL { continue }
+        // `SlimeRenderer` and `MagmaCubeRenderer` grow the shadow with the cube's size.
+        let sized = ent.entity_type == ENTITY_TYPE_SLIME || ent.entity_type == ENTITY_TYPE_MAGMA_CUBE
+        let size = ent.villager_prof & 0x3fu8
+        let r = vanilla_entity_shadow_radius(ent.entity_type) * (if sized && size > 0u8 { size.to_f32() } else { 1.0f32 })
+        if r <= 0.0f32 { continue }
         let ex = ent.x.to_f32(); let ey = ent.y.to_f32(); let ez = ent.z.to_f32()
         let bx = floor_f32_to_i32(ex); let bz = floor_f32_to_i32(ez)
         let by0 = floor_f32_to_i32(ey - 0.05f32)
@@ -881,6 +884,10 @@ pub fn append_entity_ground_shadows(mut mesh: ChunkMesh, world: VoxelWorld, reg:
         if ground_y < -9000.0f32 { continue }
         let dist_y = ey - ground_y
         if dist_y < -0.25f32 || dist_y > 1.25f32 { continue }
+        // `renderBlockShadow` draws only above raw brightness 3; up to 4 its opacity is under 5%.
+        let (sky, blk) = world.get_light(bx, floor_f32_to_i32(ground_y), bz)
+        let sky_left = sky.to_i32() - world.sky_darken_levels.to_i32()
+        if sky_left <= 4 && blk.to_i32() <= 4 { continue }
         let sy = ground_y + 0.018f32
         let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
         let meta = 0u32 | (3u32 << 3u32) | (1u32 << 5u32) | (255u32 << 8u32)
