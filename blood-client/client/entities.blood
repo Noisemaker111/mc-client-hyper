@@ -1510,12 +1510,8 @@ pub const HELD_BLOCK: u64 = 4u64
 pub const TRIDENT_SHEET_X: u32 = 256u32
 pub const TRIDENT_SHEET_Y: u32 = 3_136u32
 
-priv fn rot_y_item_pt(cx: f32, cy: f32, cz: f32, lx: f32, ly: f32, lz: f32, sy: f32, cy_r: f32) -> (f32, f32, f32) {
-    (cx + lx * cy_r + lz * sy, cy + ly, cz - lx * sy + lz * cy_r)
-}
-
-/// Emits a rotating, gently bobbing 3D miniature block cube (`0.28` blocks) for a dropped
-/// `minecraft:item` entity sampled straight from `BakedRegistry`.
+/// A dropped `minecraft:item`: bobbing and spinning, its model under the `ground` display transform
+/// (`item/generated`: up 2px at half size; `block/block`: up 3px at quarter size).
 /// @derived net/minecraft/client/renderer/entity/ItemEntityRenderer.render
 priv fn emit_dropped_item_entity(
     mut verts: Vec<Vertex>,
@@ -1526,40 +1522,23 @@ priv fn emit_dropped_item_entity(
     sky8: u8,
     blk8: u8,
 ) -> u64 {
-    // An item this client has no block for draws nothing rather than someone else's cube.
+    // An item this client has no model for draws nothing rather than someone else's cube.
     if ent.item_state == STATE_AIR { return 0u64 }
-    let st = ent.item_state
-    let m = reg.model_for_state(st)
-    let cx = ent.x.to_f32()
-    let cy = ent.y.to_f32() + 0.24f32 + std.f32.sin(anim_time_sec * 3.0f32 + ent.entity_id.to_f32()) * 0.08f32
-    let cz = ent.z.to_f32()
-    let ang = anim_time_sec * 1.4f32 + ent.entity_id.to_f32() * 0.7f32
-    let sy = std.f32.sin(ang)
-    let cy_r = std.f32.cos(ang)
-    let hs: f32 = 0.14f32
-
-    let (tr, tg, tb) = reg.biomes.tint_for_mode(BIOME_PLAINS, m.tint_mode)
-    let side_tinted = m.overlay_side_tile == 0u32
-    let sr = if side_tinted { tr } else { 255u8 }
-    let sg = if side_tinted { tg } else { 255u8 }
-    let sb = if side_tinted { tb } else { 255u8 }
-
-    let p000 = rot_y_item_pt(cx, cy, cz, -hs, -hs, -hs, sy, cy_r)
-    let p001 = rot_y_item_pt(cx, cy, cz, -hs, -hs,  hs, sy, cy_r)
-    let p010 = rot_y_item_pt(cx, cy, cz, -hs,  hs, -hs, sy, cy_r)
-    let p011 = rot_y_item_pt(cx, cy, cz, -hs,  hs,  hs, sy, cy_r)
-    let p100 = rot_y_item_pt(cx, cy, cz,  hs, -hs, -hs, sy, cy_r)
-    let p101 = rot_y_item_pt(cx, cy, cz,  hs, -hs,  hs, sy, cy_r)
-    let p110 = rot_y_item_pt(cx, cy, cz,  hs,  hs, -hs, sy, cy_r)
-    let p111 = rot_y_item_pt(cx, cy, cz,  hs,  hs,  hs, sy, cy_r)
-
-    push_lit_quad(mut verts, mut inds, p010, p011, p111, p110, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(0u32), 0u32, PASS_CUTOUT, true, true, tr, tg, tb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p001, p000, p100, p101, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(1u32), 1u32, PASS_CUTOUT, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p111, p101, p100, p110, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(2u32), 2u32, PASS_CUTOUT, true, true, sr, sg, sb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p010, p000, p001, p011, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(3u32), 3u32, PASS_CUTOUT, true, true, sr, sg, sb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p011, p001, p101, p111, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(4u32), 4u32, PASS_CUTOUT, true, true, sr, sg, sb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut verts, mut inds, p110, p100, p000, p010, 0.0f32, 0.0f32, 1.0f32, 1.0f32, m.face_tile(5u32), 5u32, PASS_CUTOUT, true, true, sr, sg, sb, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    6u64
+    let flat = ent.item_state >= 30_000u16
+    let scale: f32 = if flat { 0.5f32 } else { 0.25f32 }
+    let lift: f32 = if flat { 2.0f32 } else { 3.0f32 }
+    // `ItemEntity.bobOffs` is a client-side random phase; the entity id stands in for it.
+    let phase = ent.entity_id.to_f32() * 0.7f32
+    let bob = std.f32.sin(anim_time_sec * 2.0f32 + phase) * 0.1f32 + 0.1f32
+    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + bob + 0.25f32 * scale, ent.z.to_f32())
+        .mul(Pose4.rot_y(anim_time_sec + phase))
+        .mul(Pose4.translation(0.0f32, lift / 16.0f32, 0.0f32))
+        .mul(Pose4.scaling(scale, scale, scale))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    if flat {
+        return emit_item_model_generator_mesh(pose, (ent.item_state - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
+    }
+    append_posed_block_model(mut verts, mut inds, reg, ent.item_state, pose, sky8, blk8)
 }
 
 // -----------------------------------------------------------------------------
