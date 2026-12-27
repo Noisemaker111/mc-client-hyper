@@ -886,6 +886,12 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
     world.set_surface_focus(cam.position.x, cam.position.y, cam.position.z)
 
+    // A client has ticked for a second by the time anyone sees the world: finish server
+    // teleport interpolation and fly projectiles from their spawn velocity.
+    for _ in 0u32..20u32 {
+        step_entity_lerps(mut world, 0.05f32)
+        step_projectiles(mut world, assets.registry)
+    }
     let t_mesh0 = std.sys.Clock.now()
     world.view_yaw_deg = cam.yaw_rad * 57.29578f32
     world.sky_darken_levels = sky_darken_levels(active_dim, if time_of_day_override >= 0i64 { time_of_day_override } else { live_time_of_day }, live_rain_level, live_thunder_level)
@@ -1372,6 +1378,7 @@ priv fn run_interactive_window_client(
     let sel_has = false; let sel_bx = 0; let sel_by = 0; let sel_bz = 0
     let crack_has = false; let crack_bx = 0; let crack_by = 0; let crack_bz = 0; let crack_st = -1
     let anim_time_sec: f32 = 0.0f32
+    let tick_accum_sec: f32 = 0.0f32
     let cur_w = width
     let cur_h = height
     let display_fps: i64 = 0i64
@@ -1445,6 +1452,8 @@ priv fn run_interactive_window_client(
         let held_name_alpha = if held_name_left >= 0.5f32 { 1.0f32 } else if held_name_left > 0.0f32 { held_name_left / 0.5f32 } else { 0.0f32 }
         anim_time_sec += dt
         cam.roll_rad = conn.combat.step_hurt_tilt(dt); cam.step_sprint_fov(phys.sprinting, dt); step_entity_lerps(mut world, dt)
+        tick_accum_sec += dt
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; step_projectiles(mut world, assets.registry) }
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
         if conn.combat.has_break_burst {
             break_bursts.push(BreakParticleBurst { x: conn.combat.break_bx.to_f32(), y: conn.combat.break_by.to_f32(), z: conn.combat.break_bz.to_f32(), age_sec: 0.0f32 })

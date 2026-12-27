@@ -329,6 +329,45 @@ pub fn record_xp_update(
     }
 }
 
+/// One client tick of every flying projectile: move, drag 0.99, gravity, face along the
+/// velocity, and stay where it first strikes a solid block.
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
+pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
+    if world.projectile_motion.len() == 0u64 { return }
+    let eids: Vec<i32> = []
+    let kview = world.projectile_motion.keys_view()
+    for i in 0u64..kview.len() { eids.push(kview[i]) }
+    for i in 0u64..eids.len() {
+        let eid = eids[i]
+        let .Some(m) = world.projectile_motion.lookup(eid) else { continue }
+        let .Some(ent) = world.entities.lookup(eid) else { let _ = world.projectile_motion.remove(eid); continue }
+        let flat = std.f32.sqrt((m.vx * m.vx + m.vz * m.vz).to_f32())
+        ent.yaw_deg = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
+        ent.pitch_deg = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
+        let struck = false
+        for s in 1i32..17i32 {
+            let f = s.to_f64() / 16.0
+            let nx = ent.x + m.vx * f
+            let ny = ent.y + m.vy * f
+            let nz = ent.z + m.vz * f
+            let st = world.get_block(floor_f32_to_i32(nx.to_f32()), floor_f32_to_i32(ny.to_f32()), floor_f32_to_i32(nz.to_f32()))
+            if reg.is_solid_collider(st) {
+                ent.x = nx; ent.y = ny; ent.z = nz
+                struck = true
+                break
+            }
+        }
+        if struck {
+            let _ = world.projectile_motion.remove(eid)
+        } else {
+            ent.x += m.vx; ent.y += m.vy; ent.z += m.vz
+            world.projectile_motion.insert(eid, ProjectileMotion { vx: m.vx * 0.99, vy: m.vy * 0.99 - m.gravity, vz: m.vz * 0.99, gravity: m.gravity })
+        }
+        world.entities.insert(eid, ent)
+        world.entities_dirty = true
+    }
+}
+
 /// Advances smooth `S2C_TELEPORT_ENTITY` interpolation and decays remote entity hurt-flash timers.
 /// @derived net/minecraft/world/entity/LivingEntity.aiStep
 pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
