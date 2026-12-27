@@ -122,7 +122,7 @@ pub fn vanilla_light_to_u8(level_f: f32) -> u8 {
 @derive(Copy, Eq)
 priv struct CellMask {
     filled: bool
-    is_cutout: bool
+    render_pass: u8
     rot_y: u8
     tile_id: u32
     tint_rgb: u32
@@ -143,7 +143,7 @@ priv struct CellMask {
 priv fn empty_mask() -> CellMask {
     CellMask {
         filled: false,
-        is_cutout: false,
+        render_pass: PASS_AIR,
         rot_y: 0u8,
         tile_id: 0u32,
         tint_rgb: 0xff_ffffu32,
@@ -405,7 +405,7 @@ priv fn push_lit_quad(
 
 priv fn mask_same_cell(a: CellMask, b: CellMask) -> bool {
     a.filled && b.filled
-        && a.is_cutout == b.is_cutout
+        && a.render_pass == b.render_pass
         && a.rot_y == b.rot_y
         && a.tile_id == b.tile_id && a.tint_rgb == b.tint_rgb
         && a.ao0 == b.ao0 && a.ao1 == b.ao1 && a.ao2 == b.ao2 && a.ao3 == b.ao3
@@ -740,6 +740,11 @@ priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, n
     if self_state == STATE_GLASS && nb_state == STATE_GLASS {
         return true
     }
+    // Exact Vanilla `HalfTransparentBlock.skipRendering` (`bc 0..17`) for `WaterloggedTransparentBlock`
+    // copper grates (`24676..24691`: 8 variants x 2 waterlogged states).
+    if self_state >= 24_676u16 && self_state <= 24_691u16 && (self_state & 0xfffeu16) == (nb_state & 0xfffeu16) {
+        return true
+    }
     false
 }
 
@@ -1068,10 +1073,10 @@ priv fn emit_baked_element(
             (r0, r1, r2, r3, (bf.u0, bf.v0), (bf.u0, bf.v1), (bf.u1, bf.v1), (bf.u1, bf.v0))
         }
 
-        // Exact Vanilla `ModelBlockRenderer$AmbientOcclusionFace.calculate` smooth AO + light interpolation
-        // on non-emissive shaded elements (boundary faces sample neighbor `(bx+ndx, by+ndy, bz+ndz)`,
-        // recessed faces like slab tops / stair steps / walls sample local `(bx, by, bz)`).
-        if (on_boundary || render_pass != PASS_TRANSLUCENT) && emissive == 0u8 && el.shade {
+        // Exact Vanilla `ModelBlockRenderer.tesselateBlock` (`bc 0..27`): use smooth AO only when
+        // `emissive == 0`, `el.shade`, AND `BakedModel.useAmbientOcclusion()` (`(rot_axis & 0x20) == 0`).
+        let use_ao = (el.rot_axis & 0x20u8) == 0u8
+        if (on_boundary || render_pass != PASS_TRANSLUCENT) && emissive == 0u8 && el.shade && use_ao {
             let (ux, uy, uz, vx, vy, vz): (i64, i64, i64, i64, i64, i64) = if rot_dir == 0u32 || rot_dir == 1u32 {
                 (1, 0, 0, 0, 0, 1)
             } else if rot_dir == 2u32 || rot_dir == 3u32 {
@@ -1205,13 +1210,17 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let eff_st = effective_visual_state(job, bx, by, bz, raw_st)
                     let m = reg.model_for_state(eff_st)
-                    let is_ao_cutout = m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_opacity > 0u8
-                    if !((m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE) || is_ao_cutout) {
+                    let is_ao_full_cube = m.shape_kind == SHAPE_FULL_CUBE
+                        && (m.render_pass == PASS_OPAQUE
+                            || (m.render_pass == PASS_CUTOUT && m.light_emission == 0u8)
+                            || (m.render_pass == PASS_TRANSLUCENT && m.light_emission == 0u8))
+                    if !is_ao_full_cube {
                         mask[idx] = empty_mask()
                         continue
                     }
                     let nb_st = section_job_get_state(job, nx, ny, nz)
-                    if reg.is_opaque_occluder(nb_st) {
+                    let nb_m = reg.model_for_state(nb_st)
+                    if should_cull_against_neighbor(eff_st, m, nb_st, nb_m) {
                         mask[idx] = empty_mask()
                         continue
                     }
@@ -1252,7 +1261,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
 
                     any_in_slice = true
-                    if is_ao_cutout { cut_raw += 1u64 } else { op_raw += 1u64 }
+                    if m.render_pass == PASS_CUTOUT { cut_raw += 1u64 } else if m.render_pass == PASS_TRANSLUCENT { tr_raw += 1u64 } else { op_raw += 1u64 }
                     let tile = m.face_tile(face_dir)
 
                     // For 2-layer grass_block: top face uses smooth 3x3 biome tint; base side is untinted dirt
@@ -1299,7 +1308,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     )
                     mask[idx] = CellMask {
                         filled: true,
-                        is_cutout: is_ao_cutout,
+                        render_pass: m.render_pass,
                         rot_y,
                         tile_id: tile,
                         tint_rgb: pack_rgb_u32(tr, tg, tb),
@@ -1421,7 +1430,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let tr = (cell.tint_rgb & 255u32).to_u8()
                     let tg = ((cell.tint_rgb >> 8u32) & 255u32).to_u8()
                     let tb = ((cell.tint_rgb >> 16u32) & 255u32).to_u8()
-                    if cell.is_cutout {
+                    if cell.render_pass == PASS_CUTOUT {
                         push_lit_quad(
                             mut cut_verts, mut cut_inds,
                             p0, p1, p2, p3,
@@ -1433,6 +1442,18 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                             cell.blk0, cell.blk1, cell.blk2, cell.blk3,
                         )
                         cut_quads += 1u64
+                    } else if cell.render_pass == PASS_TRANSLUCENT {
+                        push_lit_quad(
+                            mut tr_verts, mut tr_inds,
+                            p0, p1, p2, p3,
+                            0.0f32, 0.0f32, wf, hf,
+                            cell.tile_id, face_dir, PASS_TRANSLUCENT, false, true,
+                            tr, tg, tb,
+                            cell.ao0, cell.ao1, cell.ao2, cell.ao3,
+                            cell.sky0, cell.sky1, cell.sky2, cell.sky3,
+                            cell.blk0, cell.blk1, cell.blk2, cell.blk3,
+                        )
+                        tr_quads += 1u64
                     } else if cell.rot_y != 0u8 {
                         let (uv0, uv1, uv2, uv3) = if cell.rot_y == 4u8 {
                             // Mirror U (`cube_mirrored.json`: `uv: [16, 0, 0, 16]`)
@@ -1513,10 +1534,12 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         continue
                     }
                     let m = reg.model_for_state(raw_st)
-                    let is_ao_cutout = m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_opacity > 0u8
+                    let is_ao_full_cube = m.shape_kind == SHAPE_FULL_CUBE
+                        && (m.render_pass == PASS_OPAQUE
+                            || (m.render_pass == PASS_CUTOUT && m.light_emission == 0u8)
+                            || (m.render_pass == PASS_TRANSLUCENT && m.light_emission == 0u8))
                     let is_simple_non_opaque = m.render_pass != PASS_AIR
-                        && !(m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE)
-                        && !is_ao_cutout
+                        && !is_ao_full_cube
                         && (m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID)
                     if !is_simple_non_opaque {
                         smask[idx] = empty_simple_mask()
