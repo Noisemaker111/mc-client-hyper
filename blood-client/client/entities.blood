@@ -1163,7 +1163,24 @@ priv fn emit_vanilla_entity(
     }
     if et == ENTITY_TYPE_HORSE {
         let anim = default_mob_anim(head_rel_y, swing * 0.6f32)
-        return render_layer_definition(mut verts, mut inds, horse_layer_definition(), root_pose, anim, ENTITY_SHEET_HORSE_X, ENTITY_SHEET_HORSE_Y, sky8, blk8, false)
+        // `HorseRenderer`: coat, then `HorseMarkingLayer`, then `HorseArmorLayer` (inflated 0.1px).
+        // `HorseRenderer` draws at 1.1 scale, applied between the model flip and its 1.501 drop.
+        let horse_pose = root_pose.mul(Pose4.translation(0.0f32, 1.501f32, 0.0f32)).mul(Pose4.scaling(1.1f32, 1.1f32, 1.1f32)).mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+        let colour = (ent.villager_prof & 7u8).to_u32()
+        let marking = ((ent.villager_prof >> 3u8) & 7u8).to_u32()
+        let armour = ((ent.beam_flags >> 4u8) & 7u8).to_u32()
+        let q = render_layer_definition(mut verts, mut inds, horse_layer_definition(), horse_pose, anim, 64u32 * (if colour < 7u32 { colour } else { 0u32 }), HORSE_LAYERS_Y, sky8, blk8, false)
+        if marking >= 1u32 && marking <= 4u32 {
+            let start = verts.len()
+            q += render_layer_definition(mut verts, mut inds, horse_layer_definition(), horse_pose, anim, 448u32 + 64u32 * (marking - 1u32), HORSE_LAYERS_Y, sky8, blk8, false)
+            inflate_quads(mut verts, start, 0.001f32)
+        }
+        if armour >= 1u32 && armour <= 4u32 {
+            let start = verts.len()
+            q += render_layer_definition(mut verts, mut inds, horse_layer_definition(), horse_pose, anim, 704u32 + 64u32 * (armour - 1u32), HORSE_LAYERS_Y, sky8, blk8, false)
+            inflate_quads(mut verts, start, 0.1f32 / 16.0f32)
+        }
+        return q
     }
 
     // Player (`entity/player/slim/alex.png` with 3px slim arms for Alex, or `wide/steve.png` with 4px arms for Steve)
@@ -1195,7 +1212,9 @@ priv fn emit_dropped_item_entity(
     sky8: u8,
     blk8: u8,
 ) -> u64 {
-    let st = if ent.item_state != STATE_AIR { ent.item_state } else { STATE_COBBLESTONE }
+    // An item this client has no block for draws nothing rather than someone else's cube.
+    if ent.item_state == STATE_AIR { return 0u64 }
+    let st = ent.item_state
     let m = reg.model_for_state(st)
     let cx = ent.x.to_f32()
     let cy = ent.y.to_f32() + 0.24f32 + std.f32.sin(anim_time_sec * 3.0f32 + ent.entity_id.to_f32()) * 0.08f32
@@ -1613,6 +1632,36 @@ priv fn emit_entity_fire_overlay(
         tier += 1u32
     }
     q
+}
+
+/// `CubeDeformation` for a layer drawn over a model: grows every quad from `start` outward by
+/// `pad` along its two edges and its outward normal.
+priv fn inflate_quads(mut verts: Vec<Vertex>, start: u64, pad: f32) {
+    let qi = start
+    while qi + 3u64 < verts.len() {
+        let v0 = verts[qi]
+        let v1 = verts[qi + 1u64]
+        let v3 = verts[qi + 3u64]
+        let (ax, ay, az) = unit3(v1.x - v0.x, v1.y - v0.y, v1.z - v0.z)
+        let (bx, by, bz) = unit3(v3.x - v0.x, v3.y - v0.y, v3.z - v0.z)
+        let nx = by * az - bz * ay
+        let ny = bz * ax - bx * az
+        let nz = bx * ay - by * ax
+        for k in 0u64..4u64 {
+            let sa: f32 = if k == 1u64 || k == 2u64 { pad } else { -pad }
+            let sb: f32 = if k >= 2u64 { pad } else { -pad }
+            verts[qi + k].x += ax * sa + bx * sb - nx * pad
+            verts[qi + k].y += ay * sa + by * sb - ny * pad
+            verts[qi + k].z += az * sa + bz * sb - nz * pad
+        }
+        qi += 4u64
+    }
+}
+
+priv fn unit3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let len = std.f32.sqrt(x * x + y * y + z * z)
+    if len < 1.0e-6f32 { return (0.0f32, 0.0f32, 0.0f32) }
+    (x / len, y / len, z / len)
 }
 
 /// Emits an exact per-part inverted-hull glowing outline for entities with `FLAG_GLOWING` (`0x40`,

@@ -851,7 +851,7 @@ pub fn vanilla_item_id_to_block_state(item_id: i32) -> u16 {
     if item_id == 246 { return STATE_GLASS }
     if item_id == 254 { return STATE_TORCH }
     if item_id == 297 { return STATE_GLOWSTONE }
-    STATE_OAK_PLANKS
+    STATE_AIR
 }
 
 /// Decodes Play S2C `UpdateAttributes` (`0x75`) for `self_entity_id` and returns `.Some(armor_i32)`
@@ -1192,6 +1192,13 @@ pub fn apply_set_entity_data_packet(
                 world.remove_entity(eid)
                 return true
             }
+            cur = p2
+            continue
+        }
+        if etype == ENTITY_TYPE_HORSE && idx == 18u8 && ser == 1 {
+            // `Horse.DATA_ID_TYPE_VARIANT`: colour in the low byte, markings in the next.
+            let .Ok((variant, p2)) = try mc_read_varint(payload, p1) else { break }
+            world.set_horse_variant(eid, (variant & 255).to_u8(), ((variant >> 8) & 255).to_u8())
             cur = p2
             continue
         }
@@ -2364,7 +2371,7 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 pitch_deg: mc_unquantize_angle(qpitch),
                 head_yaw_deg: mc_unquantize_angle(qhead),
                 walk_phase: 0.0f32,
-                item_state: STATE_OAK_PLANKS,
+                item_state: STATE_AIR,
                 villager_prof: VILLAGER_PROF_NONE,
             })
             // `ClientboundAddEntityPacket`: data varint, then velocity in 1/8000 block per tick.
@@ -2373,6 +2380,8 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 0.05
             } else if etype == ENTITY_TYPE_SNOWBALL || etype == ENTITY_TYPE_EGG || etype == ENTITY_TYPE_ENDER_PEARL {
                 0.03
+            } else if etype == ENTITY_TYPE_ITEM {
+                0.04
             } else {
                 0.0
             }
@@ -2381,8 +2390,9 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 let (vx, v1) = mc_read_i16_be(payload, v0)?
                 let (vy, v2) = mc_read_i16_be(payload, v1)?
                 let (vz, _v3) = mc_read_i16_be(payload, v2)?
-                if vx != 0i16 || vy != 0i16 || vz != 0i16 {
-                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: vy.to_f64() / 8000.0, vz: vz.to_f64() / 8000.0, gravity })
+                let drag: f64 = if etype == ENTITY_TYPE_ITEM { 0.98 } else { 0.99 }
+                if etype == ENTITY_TYPE_ITEM || vx != 0i16 || vy != 0i16 || vz != 0i16 {
+                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: vy.to_f64() / 8000.0, vz: vz.to_f64() / 8000.0, gravity, drag })
                 }
             }
         }
