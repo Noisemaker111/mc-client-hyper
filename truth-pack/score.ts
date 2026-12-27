@@ -882,7 +882,98 @@ function resolveSceneWireFrames(wireInfo: any, wireDir: string, chunkPack: Map<s
   return [...nonChunk.slice(0, hc), ...resolvedChunks, ...nonChunk.slice(hc)];
 }
 
+/**
+ * A client that no longer draws is named within seconds, with its own last lines. Every scene trunk's client runs draws a
+ * frame, so this many without one (in a row, or in all) is not a score to finish: waiting out each scene's time limit
+ * took longer than the landing tool allows the whole score, and it was killed with the client's errors unsaid.
+ */
+const NO_FRAME_IN_A_ROW = 8;
+const NO_FRAME_IN_ALL = 24;
+/** The landing tool kills a scorer at 300 s, saying nothing about why; this one says why first. */
+const SCORER_LIMIT_MS = 270_000;
+
+interface ClientRun {
+  scene: string;
+  drew: boolean;
+  how: string;
+  said: string[];
+}
+
+class ClientHealth {
+  /** Why the client counts as not drawing; null while it draws. */
+  dead: string | null = null;
+  ran = 0;
+  private inARow = 0;
+  private none = 0;
+  /** The first scene that gave no frame, and what the client said there. */
+  first: ClientRun | null = null;
+  latest: ClientRun | null = null;
+  private readonly children = new Set<ReturnType<typeof spawn>>();
+
+  note(run: ClientRun) {
+    if (this.dead) return;
+    this.ran++;
+    this.latest = run;
+    if (run.drew) {
+      this.inARow = 0;
+      return;
+    }
+    this.first ??= run;
+    this.inARow++;
+    this.none++;
+    if (this.inARow >= NO_FRAME_IN_A_ROW) this.stop(`${this.inARow} scenes in a row gave no frame`);
+    else if (this.none >= NO_FRAME_IN_ALL) this.stop(`${this.none} of ${this.ran} scenes gave no frame`);
+  }
+
+  stop(why: string) {
+    this.dead ??= why;
+    for (const c of this.children) c.kill("SIGKILL");
+  }
+
+  /** Runs the client once, keeping the end of what it prints; code 124 is one still running at its time limit. */
+  run(exe: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number; how: string; said: string[] }> {
+    return new Promise((resolve) => {
+      const child = spawn(exe, args, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      this.children.add(child);
+      let text = "";
+      for (const s of [child.stdout, child.stderr]) s?.on("data", (d) => (text = (text + d).slice(-4_000)));
+      let late = false;
+      let done = false;
+      const finish = (code: number, how: string) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.children.delete(child);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        resolve({ code, how, said: text.split(/\r?\n/).filter((l) => l.trim()).slice(-6).map((l) => l.slice(0, 200)) });
+      };
+      const timer = setTimeout(() => {
+        late = true;
+        child.kill("SIGKILL");
+      }, timeoutMs);
+      child.once("close", (code, signal) => {
+        if (late) finish(124, `was still running after ${timeoutMs / 1000} s`);
+        else finish(code ?? 1, code === null ? `was killed by ${signal}` : `ended with exit ${code}`);
+      });
+      child.once("error", (e) => finish(1, `did not start (${e.message})`));
+    });
+  }
+
+  /** What to tell whoever's change this is: how it stopped, and the client's own last lines. */
+  report(): string[] {
+    const run = this.first ?? this.latest;
+    if (!run) return [];
+    return [
+      `  [CLIENT] ${this.dead ?? "a scene gave no frame"}. Scene ${run.scene}: the client ${run.how}; ${run.said.length ? "its last lines:" : "it printed nothing."}`,
+      ...run.said.map((l) => `  [CLIENT]   ${l}`),
+    ];
+  }
+}
+
 interface ReplayResult {
+  how: string;
+  said: string[];
   rc: number;
   spy: WgpuSpySummary;
   handshakeCompleted: boolean;
@@ -931,9 +1022,10 @@ async function runHeadlessScene(
   configFrames: Buffer[],
   playFrames: Buffer[],
   extraArgs: string[],
-  timeoutMs = 25_000,
-  fineSlice?: FineSlice | null,
-  reuseDir?: string,
+  timeoutMs: number,
+  fineSlice: FineSlice | null,
+  reuseDir: string | undefined,
+  health: ClientHealth,
 ): Promise<ReplayResult> {
   const ownTmp = !reuseDir;
   const tmpDir = reuseDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-run-"));
@@ -1037,6 +1129,8 @@ async function runHeadlessScene(
   }
 
   let rc = 1;
+  let how = "did not run";
+  let said: string[] = [];
   let spy: WgpuSpySummary = {
     deviceCreated: false, shaderCount: 0, hasColor1280x720: false,
     hasDepth1280x720: false, hasNonZeroTexUpload: false, frames: [], fb: null, depth: null,
@@ -1052,18 +1146,13 @@ async function runHeadlessScene(
       "--out", outPng,
       ...extraArgs,
     ];
-    rc = await new Promise<number>((resolve) => {
-      const child = spawn(exe, args, { cwd: ROOT, env, stdio: "ignore", windowsHide: true });
-      const timer = setTimeout(() => { try { child.kill(); } catch {} resolve(124); }, timeoutMs);
-      child.once("close", (code) => { clearTimeout(timer); resolve(code ?? 1); });
-      child.once("error", () => { clearTimeout(timer); resolve(1); });
-    });
+    ({ code: rc, how, said } = await health.run(exe, args, env, timeoutMs));
     spy = parseSpyLog(spyLog, colorBin, depthBin);
   } finally {
     srv.close();
     if (ownTmp) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} }
   }
-  return { rc, spy, handshakeCompleted, c2sPlay, expectedTeleportId };
+  return { rc, how, said, spy, handshakeCompleted, c2sPlay, expectedTeleportId };
 }
 
 /** Runs real `blood-client` headless menu check (no server connection). */
@@ -1071,9 +1160,10 @@ async function runHeadlessMenu(
   exe: string,
   jarPath: string,
   screenName: string,
-  fineSlice?: FineSlice | null,
-  reuseDir?: string,
-): Promise<WgpuSpySummary> {
+  fineSlice: FineSlice | null,
+  reuseDir: string | undefined,
+  health: ClientHealth,
+): Promise<{ spy: WgpuSpySummary; how: string; said: string[] }> {
   const ownTmp = !reuseDir;
   const tmpDir = reuseDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-menu-"));
   const outPng = path.join(tmpDir, "menu.png");
@@ -1094,17 +1184,13 @@ async function runHeadlessMenu(
     }
   }
   try {
-    await new Promise<void>((resolve) => {
-      const child = spawn(
-        exe,
-        ["--headless", "--screen", screenName, "--assets", jarPath, "--width", "1280", "--height", "720", "--out", outPng],
-        { cwd: ROOT, env, stdio: "ignore", windowsHide: true },
-      );
-      const timer = setTimeout(() => { try { child.kill(); } catch {} resolve(); }, 10_000);
-      child.once("close", () => { clearTimeout(timer); resolve(); });
-      child.once("error", () => { clearTimeout(timer); resolve(); });
-    });
-    return parseSpyLog(spyLog, colorBin);
+    const { how, said } = await health.run(
+      exe,
+      ["--headless", "--screen", screenName, "--assets", jarPath, "--width", "1280", "--height", "720", "--out", outPng],
+      env,
+      10_000,
+    );
+    return { spy: parseSpyLog(spyLog, colorBin), how, said };
   } finally {
     if (ownTmp) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} }
   }
@@ -1457,6 +1543,7 @@ async function scoreAgainstTruth(
   wireDir: string,
   jarPath: string,
   filter?: ScoreFilter,
+  health = new ClientHealth(),
 ) {
   const wantScenes = filter?.scenes ?? new Set<string>();
   const wantFamilies = filter?.families ?? new Set<string>();
@@ -1495,7 +1582,7 @@ async function scoreAgainstTruth(
         const badJar = path.join(ctrlDir, "not_mojang.jar");
         fs.writeFileSync(badJar, EMPTY_ZIP);
         try {
-          const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000);
+          const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000, null, undefined, new ClientHealth());
           if (badRun.rc === 0 && badRun.spy.frames.length > 0 && (badRun.spy.frames[0]?.verts ?? 0) >= 1000) {
             cannedRejected = true;
             cannedReason = "canned-numbers stub detected: binary drew 3D world geometry when given 0 server chunks and an empty --assets archive";
@@ -1538,59 +1625,67 @@ async function scoreAgainstTruth(
   try {
     if (jobs.length > 0) {
       let nextIdx = 0;
+      const runJob = async (job: Job, wDir: string) => {
+        const fSlice = finePack.slices.get(job.name) ?? null;
+        if (job.kind === "world") {
+          const baseFrames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
+          const frames = job.name === "overworld_day" ? [...baseFrames, keepAliveFrame] : baseFrames;
+          const pos = job.sc.camera.pos as [number, number, number];
+          const look = job.sc.camera.look as [number, number, number];
+          const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
+          const extra = [
+            "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
+            "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
+            "--chunks", String(Math.max(1, job.sc.wire.chunks)),
+            "--bench", !isFiltered && job.name === "overworld_day" ? "10" : "0",
+          ];
+          if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
+            extra.push("--wait-respawn");
+          }
+          if (job.name === "inventory_open") {
+            extra.push("--open-ui", "inventory");
+          }
+          const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 25_000, fSlice, wDir, health);
+          worldResults.set(job.name, res);
+          health.note({ scene: job.name, drew: res.spy.frames.length > 0, how: res.how, said: res.said });
+        } else if (job.kind === "gameplay") {
+          const r = job.round;
+          const frames = resolveSceneWireFrames(r.wire, wireDir, chunkPack);
+          const inputPath = path.join(wDir, "inputs.jsonl");
+          fs.writeFileSync(inputPath, (r.raw_inputs ?? []).map((x: any) => JSON.stringify(x)).join("\n") + "\n", "utf8");
+          const pos = r.eye as [number, number, number];
+          const look = r.look as [number, number, number];
+          const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
+          const extra = [
+            "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
+            "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
+            "--chunks", String(Math.max(1, r.wire.chunks)),
+            "--bench", "0",
+            "--input-trace", inputPath,
+          ];
+          const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 20_000, null, wDir, health);
+          gameplayResults.set(job.name, res);
+          health.note({ scene: job.name, drew: res.spy.frames.length > 0, how: res.how, said: res.said });
+        } else {
+          const res = await runHeadlessMenu(exe, jarPath, job.name === "title_menu" ? "title" : "options", fSlice, wDir, health);
+          menuResults.set(job.name, res.spy);
+          health.note({ scene: job.name, drew: res.spy.frames.length > 0, how: res.how, said: res.said });
+        }
+      };
       const workerCount = Math.min(concurrency, jobs.length);
       const workerDirs = Array.from({ length: workerCount }, () => fs.mkdtempSync(path.join(os.tmpdir(), "mc-ext-w-")));
       try {
+        // Two of the lightest world scenes go first, alone, so a client that cannot start graphics is named in seconds.
+        const first = isFiltered ? [] : jobs.filter((j) => j.kind === "world").slice(-2);
+        await Promise.all(first.map((job, i) => runJob(job, workerDirs[i])));
+        if (first.length && first.every((j) => !worldResults.get(j.name)?.spy.frames.length)) {
+          health.stop("neither of the first two scenes gave a frame");
+        }
+        const rest = jobs.filter((j) => !first.includes(j));
         await Promise.all([
           cannedCheckPromise,
           ...workerDirs.map(async (wDir) => {
-            while (true) {
-              const idx = nextIdx++;
-              if (idx >= jobs.length) break;
-              const job = jobs[idx];
-              const fSlice = finePack.slices.get(job.name) ?? null;
-              if (job.kind === "world") {
-                const baseFrames = resolveSceneWireFrames(job.sc.wire, wireDir, chunkPack);
-                const frames = job.name === "overworld_day" ? [...baseFrames, keepAliveFrame] : baseFrames;
-                const pos = job.sc.camera.pos as [number, number, number];
-                const look = job.sc.camera.look as [number, number, number];
-                const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
-                const extra = [
-                  "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
-                  "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
-                  "--chunks", String(Math.max(1, job.sc.wire.chunks)),
-                  "--bench", !isFiltered && job.name === "overworld_day" ? "10" : "0",
-                ];
-                if (job.sc.level?.dimension && job.sc.level.dimension !== "minecraft:overworld") {
-                  extra.push("--wait-respawn");
-                }
-                if (job.name === "inventory_open") {
-                  extra.push("--open-ui", "inventory");
-                }
-                const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 25_000, fSlice, wDir);
-                worldResults.set(job.name, res);
-              } else if (job.kind === "gameplay") {
-                const r = job.round;
-                const frames = resolveSceneWireFrames(r.wire, wireDir, chunkPack);
-                const inputPath = path.join(wDir, "inputs.jsonl");
-                fs.writeFileSync(inputPath, (r.raw_inputs ?? []).map((x: any) => JSON.stringify(x)).join("\n") + "\n", "utf8");
-                const pos = r.eye as [number, number, number];
-                const look = r.look as [number, number, number];
-                const tgt = [pos[0] + look[0] * 16, pos[1] + look[1] * 16, pos[2] + look[2] * 16];
-                const extra = [
-                  "--eye", `${pos[0].toFixed(4)},${pos[1].toFixed(4)},${pos[2].toFixed(4)}`,
-                  "--look", `${tgt[0].toFixed(4)},${tgt[1].toFixed(4)},${tgt[2].toFixed(4)}`,
-                  "--chunks", String(Math.max(1, r.wire.chunks)),
-                  "--bench", "0",
-                  "--input-trace", inputPath,
-                ];
-                const res = await runHeadlessScene(exe, jarPath, configFrames, frames, extra, 20_000, null, wDir);
-                gameplayResults.set(job.name, res);
-              } else {
-                const spy = await runHeadlessMenu(exe, jarPath, job.name === "title_menu" ? "title" : "options", fSlice, wDir);
-                menuResults.set(job.name, spy);
-              }
-            }
+            while (!health.dead && nextIdx < rest.length) await runJob(rest[nextIdx++], wDir);
           }),
         ]);
       } finally {
@@ -1851,6 +1946,7 @@ async function scoreAgainstTruth(
     cannedRejected,
     cannedReason,
     gpuSubmittedFrames: totalGpuSubmits,
+    health,
     telemetry: {
       note: "wgpuQueueSubmit+Poll submit_ms_only telemetry (not scored per PLAN.md #9; stock FPS comparison omitted because stock capture runs under RenderDoc OpenGL hooks)",
       blood_wgpu_submit_only: bloodSubmitTelemetry,
@@ -2218,11 +2314,21 @@ async function main() {
   let curRes: Awaited<ReturnType<typeof scoreAgainstTruth>>;
   let heldoutRes: { matched: number; total: number } | null = null;
   let buildCached = false;
+  const health = new ClientHealth();
+  let phase = "building the client under test";
+  const limit = setTimeout(() => {
+    health.stop(`the scorer reached its ${SCORER_LIMIT_MS / 1000} s limit`);
+    console.log(`Hyper MC client: no score (still ${phase} after ${SCORER_LIMIT_MS / 1000} s; ${health.ran} of its scenes ran)`);
+    for (const l of health.report()) console.log(l);
+    process.exit(1);
+  }, SCORER_LIMIT_MS);
+  limit.unref();
 
   const evalExe = async (exe: string) => {
-    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath, filter);
+    phase = "running the client under test";
+    const pub = await scoreAgainstTruth(exe, truth, REC_DIR, jarPath, filter, health);
     let ho: { matched: number; total: number } | null = null;
-    if (heldoutPath && fs.existsSync(heldoutPath)) {
+    if (!pub.health.dead && heldoutPath && fs.existsSync(heldoutPath)) {
       const hoTruth = JSON.parse(fs.readFileSync(heldoutPath, "utf8"));
       const hr = await scoreAgainstTruth(exe, hoTruth, path.dirname(heldoutPath), jarPath, filter);
       ho = { matched: hr.matched, total: hr.total };
@@ -2339,7 +2445,10 @@ async function main() {
         }
       }
 
-      if (!baseRes) {
+      // A client that draws nothing is this change's doing only if trunk's draws here: a broken machine stops both.
+      const needsProof = health.dead !== null && baseRes !== null;
+      if (!baseRes || needsProof) {
+        phase = "building or running trunk's client";
         const baseWt = fs.mkdtempSync(path.join(os.tmpdir(), "mc-tp-base-"));
         const addWt = spawnSync("git", ["worktree", "add", "--detach", "-q", baseWt, baseRef], {
           cwd: ROOT,
@@ -2353,8 +2462,16 @@ async function main() {
           try {
             const baseBuilt = buildClientBinary(path.join(baseWt, "blood-client"), "base");
             try {
-              const scoredBase = await scoreAgainstTruth(baseBuilt.exe, truth, REC_DIR, jarPath);
-              if (scoredBase.cannedRejected || scoredBase.total === 0) {
+              const trunk = new ClientHealth();
+              // Trunk's kept score stands; only whether it draws on this machine is asked again, in two scenes.
+              const proof = needsProof ? { scenes: new Set(Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire).slice(0, 2).map(([n]) => n)), families: new Set<string>() } : undefined;
+              const scoredBase = await scoreAgainstTruth(baseBuilt.exe, truth, REC_DIR, jarPath, proof, trunk);
+              if (trunk.dead || (needsProof && !scoredBase.gpuSubmittedFrames)) {
+                baseRes = null;
+                baseError = `trunk's client draws nothing on this machine either, so the machine or the scorer is at fault\n${trunk.report().join("\n")}`;
+              } else if (needsProof) {
+                // Trunk draws here.
+              } else if (scoredBase.cannedRejected || scoredBase.total === 0) {
                 baseError = `trunk run rejected (${scoredBase.cannedReason || "0 features"})`;
               } else {
                 baseRes = { matched: scoredBase.matched, total: scoredBase.total, features: scoredBase.features };
@@ -2432,11 +2549,17 @@ async function main() {
   for (const [fam, st] of Object.entries(curRes.families)) {
     console.log(`  ${fam.padEnd(28)} ${st.matched}/${st.total}`);
   }
+  // Last, so that they are in the lines the landing tool keeps.
+  const sayClient = () => {
+    if (curRes.health.first) for (const l of curRes.health.report()) console.log(l);
+  };
   if (baseFailed) {
+    sayClient();
     process.exit(1);
   }
   if (lost.length) {
-    for (const f of lost.slice(0, 15)) console.log(`  [LOST] ${f.id} — ${f.detail}`);
+    for (const f of lost.slice(0, curRes.health.first ? 8 : 15)) console.log(`  [LOST] ${f.id} — ${f.detail}`);
+    sayClient();
     process.exit(1);
   }
   if (verbose) {
