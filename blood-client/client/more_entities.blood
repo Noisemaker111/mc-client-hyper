@@ -87,6 +87,7 @@ pub const ENTITY_SHEET_SALMON_Y: u32 = 1_512u32
 
 pub const ENTITY_SHEET_WITHER_X: u32 = 320u32
 pub const ENTITY_SHEET_WITHER_Y: u32 = 1_544u32
+pub const DROWNED_OUTER_Y: u32 = 3_136u32
 pub const ENTITY_SHEET_DROWNED_X: u32 = 384u32
 pub const ENTITY_SHEET_DROWNED_Y: u32 = 1_544u32
 pub const ENTITY_SHEET_HUSK_X: u32 = 448u32
@@ -176,6 +177,7 @@ pub fn blit_more_entity_sheets(
         ("assets/minecraft/textures/entity/fish/cod.png", ENTITY_SHEET_COD_X, ENTITY_SHEET_COD_Y, 32u32, 32u32),
         ("assets/minecraft/textures/entity/fish/salmon.png", ENTITY_SHEET_SALMON_X, ENTITY_SHEET_SALMON_Y, 32u32, 32u32),
         ("assets/minecraft/textures/entity/wither/wither.png", ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/zombie/drowned_outer_layer.png", 0u32, DROWNED_OUTER_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/zombie/drowned.png", ENTITY_SHEET_DROWNED_X, ENTITY_SHEET_DROWNED_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/zombie/husk.png", ENTITY_SHEET_HUSK_X, ENTITY_SHEET_HUSK_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/zombie_villager/zombie_villager.png", ENTITY_SHEET_ZOMBIE_VILLAGER_X, ENTITY_SHEET_ZOMBIE_VILLAGER_Y, 64u32, 64u32),
@@ -450,12 +452,14 @@ priv fn emit_more_variants(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Remo
         let (sx, sy, sc) = if et == ENTITY_TYPE_DROWNED { (ENTITY_SHEET_DROWNED_X, ENTITY_SHEET_DROWNED_Y, 1.0f32) }
             else { (ENTITY_SHEET_HUSK_X, ENTITY_SHEET_HUSK_Y, 1.0625f32) }
         let p = more_root_pose(ex, ey, ez, ent.yaw_deg, sc)
-        let boxes: [[i32; 8]; 6] = [
-            [0, 0, -4, -8, -4, 8, 8, 8], [16, 16, -4, 0, -2, 8, 12, 4],
-            [40, 16, -8, 0, -2, 4, 12, 4], [40, 16, 4, 0, -2, 4, 12, 4],
-            [0, 16, -4, 12, -2, 4, 12, 4], [0, 16, 0, 12, -2, 4, 12, 4],
-        ]
-        return emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+        let q = emit_zombie_body(mut verts, mut inds, p, sx, sy, sky8, blk8)
+        if et == ENTITY_TYPE_DROWNED {
+            // `DrownedOuterLayer`: the same model again from its own sheet, inflated 0.25px.
+            let start = verts.len()
+            q += emit_zombie_body(mut verts, mut inds, p, 0u32, DROWNED_OUTER_Y, sky8, blk8)
+            inflate_quads(mut verts, start, 0.25f32 / 16.0f32)
+        }
+        return q
     }
     if et == ENTITY_TYPE_WANDERING_TRADER {
         // Exact Vanilla 1.21.1 `WanderingTraderRenderer.scale` (`0.9375f`) + `VillagerModel` crossed `arms`.
@@ -646,6 +650,22 @@ priv fn emit_crossed_sprite_entity(
     let q = push_more_quad(mut verts, mut inds, (ex - half_w, y1, ez), (ex + half_w, y1, ez), (ex + half_w, y0, ez), (ex - half_w, y0, ez), sx, sy, 0, 0, sw, sh, 1.0f32, sky8, blk8)
     q += push_more_quad(mut verts, mut inds, (ex, y1, ez - half_w), (ex, y1, ez + half_w), (ex, y0, ez + half_w), (ex, y0, ez - half_w), sx, sy, 0, 0, sw, sh, 1.0f32, sky8, blk8)
     q
+}
+
+/// `HumanoidModel` with a zombie's arms: an idle `AnimationUtils.animateZombieArms` holds them
+/// forward at -80 degrees from the shoulders, turned 0.1 radians apart.
+/// @derived net/minecraft/client/model/AnimationUtils.animateZombieArms
+priv fn emit_zombie_body(mut verts: Vec<Vertex>, mut inds: Vec<u32>, p: Pose4, sx: u32, sy: u32, sky8: u8, blk8: u8) -> u64 {
+    let boxes: [[i32; 8]; 4] = [
+        [0, 0, -4, -8, -4, 8, 8, 8], [16, 16, -4, 0, -2, 8, 12, 4],
+        [0, 16, -4, 12, -2, 4, 12, 4], [0, 16, 0, 12, -2, 4, 12, 4],
+    ]
+    let q = emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+    let px: f32 = 1.0f32 / 16.0f32
+    let right = p.mul(Pose4.translation(-5.0f32 * px, 2.0f32 * px, 0.0f32)).mul(Pose4.rot_y(-0.1f32)).mul(Pose4.rot_x(-1.396263f32))
+    q += emit_more_uv_box(mut verts, mut inds, right, [40, 16, -3, -2, -2, 4, 12, 4], sx, sy, sky8, blk8)
+    let left = p.mul(Pose4.translation(5.0f32 * px, 2.0f32 * px, 0.0f32)).mul(Pose4.rot_y(0.1f32)).mul(Pose4.rot_x(-1.396263f32))
+    q + emit_more_uv_box(mut verts, mut inds, left, [40, 16, -1, -2, -2, 4, 12, 4], sx, sy, sky8, blk8)
 }
 
 /// Emits Blaze, Turtle, TraderLlama, minecart variants, and all Vanilla 1.21.1 projectiles / orbs / lightning.
