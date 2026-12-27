@@ -501,6 +501,8 @@ priv struct RawModel {
     textures: Map<str, str>
     elements: Vec<RawElement>
     has_elements: bool
+    has_ao_set: bool
+    ambient_occlusion: bool
 }
 
 pub struct BlockstatePick {
@@ -682,6 +684,8 @@ pub fn parse_raw_model_json(raw: [u8]) -> RawModel {
         textures: Map.new(),
         elements: [],
         has_elements: false,
+        has_ao_set: false,
+        ambient_occlusion: true,
     }
     let cur = std.json.Cursor.new(raw)
     loop {
@@ -691,6 +695,11 @@ pub fn parse_raw_model_json(raw: [u8]) -> RawModel {
         if fld.key_eq("parent") {
             if (try fld.value.as_str()) is .Ok(p) {
                 m.parent = strip_mc_namespace(p)
+            }
+        } else if fld.key_eq("ambientocclusion") {
+            if (try fld.value.as_bool()) is .Ok(ao) {
+                m.has_ao_set = true
+                m.ambient_occlusion = ao
             }
         } else if fld.key_eq("textures") {
             let tcur = fld.value
@@ -1240,7 +1249,8 @@ priv fn raw_model_load_cached(
     cache.lookup(model_ref)
 }
 
-/// Resolves a Mojang model's full `parent` inheritance chain (textures + elements).
+/// Resolves a Mojang model's full `parent` inheritance chain (textures, elements, and `ambientocclusion`).
+/// @derived net/minecraft/client/renderer/block/model/BlockModel.hasAmbientOcclusion
 priv fn resolve_model_chain(
     archive: zip.Archive,
     opts: zip.Options,
@@ -1248,7 +1258,7 @@ priv fn resolve_model_chain(
     mut raw_buf: Vec<u8>,
     mut cache: Map<str, RawModel>,
     model_ref: str,
-) -> Option<(Map<str, str>, Vec<RawElement>)> {
+) -> Option<(Map<str, str>, Vec<RawElement>, bool)> {
     let chain: Vec<str> = []
     let cur = model_ref.clone()
     for _ in 0u64..12u64 {
@@ -1266,6 +1276,7 @@ priv fn resolve_model_chain(
 
     let merged_tex: Map<str, str> = Map.new()
     let elements: Vec<RawElement> = []
+    let use_ao: bool = true
     let idx = chain.len()
     while idx > 0u64 {
         idx -= 1u64
@@ -1280,8 +1291,11 @@ priv fn resolve_model_chain(
         if rm.has_elements {
             elements = rm.elements
         }
+        if rm.has_ao_set {
+            use_ao = rm.ambient_occlusion
+        }
     }
-    .Some((merged_tex, elements))
+    .Some((merged_tex, elements, use_ao))
 }
 
 pub fn rotate_dir_x90(dir: u32) -> u32 {
@@ -1410,6 +1424,7 @@ priv fn append_baked_elements(
     bs_rot_x: i32,
     bs_rot_y: i32,
     uvlock: bool,
+    use_ao: bool,
 ) -> (u32, u32, u32, bool, bool) {
     let elem_start = all_elements.len().to_u32()
     let any_cut = false
@@ -1444,7 +1459,7 @@ priv fn append_baked_elements(
             rot_ox: rel.rot_ox / 16.0f32,
             rot_oy: rel.rot_oy / 16.0f32,
             rot_oz: rel.rot_oz / 16.0f32,
-            rot_axis: if uvlock { rel.rot_axis | 0x40u8 } else { rel.rot_axis },
+            rot_axis: rel.rot_axis | (if uvlock { 0x40u8 } else { 0u8 }) | (if !use_ao { 0x20u8 } else { 0u8 }),
             rot_angle: rel.rot_angle,
             bs_rot_x,
             bs_rot_y,
@@ -1473,7 +1488,7 @@ priv fn bake_from_pick(
     block_name: str,
     pick: BlockstatePick,
 ) -> (BakedBlockModel, bool) {
-    let .Some((tex_map, raw_elems)) = resolve_model_chain(
+    let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
         archive,
         opts,
         mut scratch,
@@ -1665,7 +1680,7 @@ priv fn bake_from_pick(
         }
         let (elem_start, elem_count, icon_tile, any_cut, any_trans) = append_baked_elements(
             archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, ordered_elems.view_of(), block_tint, pick.rot_x, pick.rot_y, pick.uvlock,
+            tex_map, ordered_elems.view_of(), block_tint, pick.rot_x, pick.rot_y, pick.uvlock, use_ao,
         )
         let rpass = vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, any_cut, any_trans)
         let is_full_rot_cube = ordered_elems.len() == 1u64 && is_full_unit_element(ordered_elems[0u64])
@@ -1786,14 +1801,14 @@ priv fn bake_multipart_block(
 
     for ei in 0u64..entries.len() {
         let entry = entries[ei]
-        let .Some((tex_map, raw_elems)) = resolve_model_chain(
+        let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
             archive, opts, mut scratch, mut raw_buf, mut model_cache, entry.apply.model_ref,
         ) else { continue }
         if raw_elems.len() == 0u64 { continue }
 
         let (es, ec, it, hc, ht) = append_baked_elements(
             archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
-            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y, entry.apply.uvlock,
+            tex_map, raw_elems.view_of(), block_tint, entry.apply.rot_x, entry.apply.rot_y, entry.apply.uvlock, use_ao,
         )
         if hc { any_cut = true }
         if ht { any_trans = true }
