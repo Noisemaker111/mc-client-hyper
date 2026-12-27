@@ -740,6 +740,11 @@ priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, n
     if self_state == STATE_GLASS && nb_state == STATE_GLASS {
         return true
     }
+    // Exact Vanilla `HalfTransparentBlock.skipRendering` (`bc 0..17`) for `WaterloggedTransparentBlock`
+    // copper grates (`24676..24691`: 8 variants x 2 waterlogged states).
+    if self_state >= 24_676u16 && self_state <= 24_691u16 && (self_state & 0xfffeu16) == (nb_state & 0xfffeu16) {
+        return true
+    }
     false
 }
 
@@ -1068,10 +1073,10 @@ priv fn emit_baked_element(
             (r0, r1, r2, r3, (bf.u0, bf.v0), (bf.u0, bf.v1), (bf.u1, bf.v1), (bf.u1, bf.v0))
         }
 
-        // Exact Vanilla `ModelBlockRenderer$AmbientOcclusionFace.calculate` smooth AO + light interpolation
-        // on non-emissive shaded elements (boundary faces sample neighbor `(bx+ndx, by+ndy, bz+ndz)`,
-        // recessed faces like slab tops / stair steps / walls sample local `(bx, by, bz)`).
-        if (on_boundary || render_pass != PASS_TRANSLUCENT) && emissive == 0u8 && el.shade {
+        // Exact Vanilla `ModelBlockRenderer.tesselateBlock` (`bc 0..27`): use smooth AO only when
+        // `emissive == 0`, `el.shade`, AND `BakedModel.useAmbientOcclusion()` (`(rot_axis & 0x20) == 0`).
+        let use_ao = (el.rot_axis & 0x20u8) == 0u8
+        if (on_boundary || render_pass != PASS_TRANSLUCENT) && emissive == 0u8 && el.shade && use_ao {
             let (ux, uy, uz, vx, vy, vz): (i64, i64, i64, i64, i64, i64) = if rot_dir == 0u32 || rot_dir == 1u32 {
                 (1, 0, 0, 0, 0, 1)
             } else if rot_dir == 2u32 || rot_dir == 3u32 {
@@ -1205,7 +1210,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let eff_st = effective_visual_state(job, bx, by, bz, raw_st)
                     let m = reg.model_for_state(eff_st)
-                    let is_ao_cutout = m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_opacity > 0u8
+                    let is_ao_cutout = m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_emission == 0u8
                     if !((m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE) || is_ao_cutout) {
                         mask[idx] = empty_mask()
                         continue
@@ -1513,7 +1518,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         continue
                     }
                     let m = reg.model_for_state(raw_st)
-                    let is_ao_cutout = m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_opacity > 0u8
+                    let is_ao_cutout = m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_emission == 0u8
                     let is_simple_non_opaque = m.render_pass != PASS_AIR
                         && !(m.render_pass == PASS_OPAQUE && m.shape_kind == SHAPE_FULL_CUBE)
                         && !is_ao_cutout
