@@ -2325,41 +2325,19 @@ pub fn apply_entity_packet_with_names(
     mut player_entity_by_uuid: Map<str, i32>,
     mut world: VoxelWorld,
 ) -> bool fails { NetError } {
+    let handled = apply_entity_packet(packet_id, payload, self_entity_id, mut world)?
     if packet_id == S2C_ADD_ENTITY {
         let (eid, p1) = mc_read_varint(payload, 0u64)?
         let uuid_hex = mc_uuid_to_hex(payload, p1)?
-        let p2 = p1 + 16u64
-        let (etype, p3) = mc_read_varint(payload, p2)?
-        let (ex, p4) = mc_read_f64_be(payload, p3)?
-        let (ey, p5) = mc_read_f64_be(payload, p4)?
-        let (ez, p6) = mc_read_f64_be(payload, p5)?
-        let (qpitch, p7) = mc_read_u8(payload, p6)?
-        let (qyaw, p8) = mc_read_u8(payload, p7)?
-        let (qhead, _p9) = mc_read_u8(payload, p8)?
-        if eid != self_entity_id {
-            world.upsert_entity(RemoteEntity {
-                entity_id: eid,
-                entity_type: etype,
-                x: ex,
-                y: ey,
-                z: ez,
-                yaw_deg: mc_unquantize_angle(qyaw),
-                pitch_deg: mc_unquantize_angle(qpitch),
-                head_yaw_deg: mc_unquantize_angle(qhead),
-                walk_phase: 0.0f32,
-                item_state: STATE_OAK_PLANKS,
-                villager_prof: VILLAGER_PROF_NONE,
-            })
-            if etype == ENTITY_TYPE_PLAYER {
-                player_entity_by_uuid.insert(uuid_hex.clone(), eid)
-                if player_names_by_uuid.lookup(uuid_hex) is .Some(pname) {
-                    world.set_entity_name(eid, pname)
-                }
+        let (etype, _p3) = mc_read_varint(payload, p1 + 16u64)?
+        if eid != self_entity_id && etype == ENTITY_TYPE_PLAYER {
+            player_entity_by_uuid.insert(uuid_hex.clone(), eid)
+            if player_names_by_uuid.lookup(uuid_hex) is .Some(pname) {
+                world.set_entity_name(eid, pname)
             }
         }
-        return true
     }
-    apply_entity_packet(packet_id, payload, self_entity_id, mut world)?
+    handled
 }
 
 /// Applies entity spawn/move/teleport/rotate/remove Play S2C packets to `world`.
@@ -2389,6 +2367,24 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 item_state: STATE_OAK_PLANKS,
                 villager_prof: VILLAGER_PROF_NONE,
             })
+            // `ClientboundAddEntityPacket`: data varint, then velocity in 1/8000 block per tick.
+            // `AbstractArrow` falls by 0.05 a tick, `ThrowableProjectile` by 0.03.
+            let gravity: f64 = if etype == ENTITY_TYPE_ARROW || etype == ENTITY_TYPE_SPECTRAL_ARROW || etype == ENTITY_TYPE_TRIDENT {
+                0.05
+            } else if etype == ENTITY_TYPE_SNOWBALL || etype == ENTITY_TYPE_EGG || etype == ENTITY_TYPE_ENDER_PEARL {
+                0.03
+            } else {
+                0.0
+            }
+            if gravity > 0.0f64 {
+                let (_data, v0) = mc_read_varint(payload, _p9)?
+                let (vx, v1) = mc_read_i16_be(payload, v0)?
+                let (vy, v2) = mc_read_i16_be(payload, v1)?
+                let (vz, _v3) = mc_read_i16_be(payload, v2)?
+                if vx != 0i16 || vy != 0i16 || vz != 0i16 {
+                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: vy.to_f64() / 8000.0, vz: vz.to_f64() / 8000.0, gravity })
+                }
+            }
         }
         return true
     }
