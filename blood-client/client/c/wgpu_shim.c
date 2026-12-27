@@ -355,7 +355,7 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT; da.view = g_host.depth_view; da.depthLoadOp = WGPULoadOp_Clear; da.depthStoreOp = WGPUStoreOp_Store; da.depthClearValue = 1.0f;
     WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT; rp.colorAttachmentCount = 1; rp.colorAttachments = &ca; rp.depthStencilAttachment = &da;
     WGPURenderPassEncoder pass = g_api.wgpuCommandEncoderBeginRenderPass(enc, &rp);
-    if (g_host.sky_pipeline) { g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.sky_pipeline); g_api.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0); }
+    if (g_host.sky_pipeline) { g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.sky_pipeline); g_api.wgpuRenderPassEncoderDraw(pass, 3 + 6 * 780, 1, 0, 0); /* the sky, then STAR_COUNT quads */ }
     g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.main_bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.pipeline);
     if (g_host.pass_active[0]) draw_slot_list(pass, g_host.pass_lists[0], g_host.pass_counts[0]);
     if (g_host.cutout_pipeline && g_host.pass_counts[1] > 0) { g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.cutout_pipeline); draw_slot_list(pass, g_host.pass_lists[1], g_host.pass_counts[1]); }
