@@ -54,7 +54,7 @@ typedef struct { WGPUBuffer vbo, ibo; uint64_t vbo_offset, vbo_size, vbo_cap, ib
 typedef struct {
     WGPUInstance instance; WGPUAdapter adapter; WGPUDevice device; WGPUQueue queue; WGPUShaderModule shaders[NUM_SHADERS];
     WGPUBindGroupLayout bgl, main_bgl; WGPUPipelineLayout pipe_layout, main_pipe_layout;
-    WGPURenderPipeline shadow_opaque_pipeline, shadow_cutout_pipeline, sky_pipeline, pipeline, cutout_pipeline, translucent_pipeline, additive_pipeline, weather_pipeline, particle_pipeline, hud_pipeline;
+    WGPURenderPipeline shadow_opaque_pipeline, shadow_cutout_pipeline, sky_pipeline, pipeline, cutout_pipeline, translucent_pipeline, additive_pipeline, weather_pipeline, particle_pipeline, hud_pipeline, hud_invert_pipeline;
     WGPUBuffer uniform_buf, readback_buf, unit_vbo[2], unit_ibo[2], inst_buf[2], hud_vbo, hud_ibo;
     uint32_t inst_count[2], hud_index_count, vbo_page_count, ibo_page_count, max_slot_used, width, height;
     uint64_t inst_cap[2], hud_vbo_cap, hud_ibo_cap, readback_size;
@@ -164,7 +164,7 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.main_bind_group) g_api.wgpuBindGroupRelease(g_host.main_bind_group); if (g_host.bind_group) g_api.wgpuBindGroupRelease(g_host.bind_group);
     if (g_host.shadow_sampler) g_api.wgpuSamplerRelease(g_host.shadow_sampler); if (g_host.sampler) g_api.wgpuSamplerRelease(g_host.sampler);
     if (g_host.shadow_view) g_api.wgpuTextureViewRelease(g_host.shadow_view); if (g_host.shadow_tex) g_api.wgpuTextureRelease(g_host.shadow_tex); if (g_host.atlas_view) g_api.wgpuTextureViewRelease(g_host.atlas_view); if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
-    WGPURenderPipeline pipes[] = { g_host.hud_pipeline, g_host.particle_pipeline, g_host.weather_pipeline, g_host.additive_pipeline, g_host.translucent_pipeline, g_host.cutout_pipeline, g_host.pipeline, g_host.sky_pipeline, g_host.shadow_cutout_pipeline, g_host.shadow_opaque_pipeline };
+    WGPURenderPipeline pipes[] = { g_host.hud_invert_pipeline, g_host.hud_pipeline, g_host.particle_pipeline, g_host.weather_pipeline, g_host.additive_pipeline, g_host.translucent_pipeline, g_host.cutout_pipeline, g_host.pipeline, g_host.sky_pipeline, g_host.shadow_cutout_pipeline, g_host.shadow_opaque_pipeline };
     for (size_t i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) if (pipes[i]) g_api.wgpuRenderPipelineRelease(pipes[i]);
     if (g_host.main_pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.main_pipe_layout); if (g_host.pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.pipe_layout); if (g_host.main_bgl) g_api.wgpuBindGroupLayoutRelease(g_host.main_bgl); if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
     for (uint32_t i = 0; i < NUM_SHADERS; i++) if (g_host.shaders[i]) g_api.wgpuShaderModuleRelease(g_host.shaders[i]);
@@ -255,9 +255,9 @@ int32_t wgpu_host_build_pipelines(void) {
     WGPUVertexBufferLayout p_vbls[2] = { w_vbls[0], w_vbls[1] }; p_vbls[0].arrayStride = 16; p_vbls[0].attributes = p_vattrs;
     g_host.particle_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[4], "vs_particle", "fs_particle", p_vbls, 2, WGPUCullMode_None, 0, WGPUCompareFunction_Less, &blend);
     WGPUVertexAttribute hattrs[3] = { { NULL, WGPUVertexFormat_Float32x2, 0, 0 }, { NULL, WGPUVertexFormat_Float32x2, 8, 1 }, { NULL, WGPUVertexFormat_Float32x4, 16, 2 } };
-    WGPUVertexBufferLayout hvbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT; hvbl.stepMode = WGPUVertexStepMode_Vertex; hvbl.arrayStride = 32; hvbl.attributeCount = 3; hvbl.attributes = hattrs;
-    g_host.hud_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[5], "vs_hud", "fs_hud", &hvbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_Always, &blend);
-    return (g_host.weather_pipeline && g_host.particle_pipeline && g_host.hud_pipeline) ? 0 : -24;
+    WGPUVertexBufferLayout hvbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT; hvbl.stepMode = WGPUVertexStepMode_Vertex; hvbl.arrayStride = 32; hvbl.attributeCount = 3; hvbl.attributes = hattrs; WGPUBlendState inv_blend = WGPU_BLEND_STATE_INIT; inv_blend.color = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_OneMinusDst, WGPUBlendFactor_OneMinusSrc }; inv_blend.alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_Zero };
+    g_host.hud_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[5], "vs_hud", "fs_hud", &hvbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_Always, &blend); g_host.hud_invert_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[5], "vs_hud", "fs_hud_invert", &hvbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_Always, &inv_blend);
+    return (g_host.weather_pipeline && g_host.particle_pipeline && g_host.hud_pipeline && g_host.hud_invert_pipeline) ? 0 : -24;
 }
 int32_t wgpu_host_resize(uint32_t width, uint32_t height) {
     if (!g_host.device || !width || !height) return -1;
@@ -371,7 +371,7 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     }
     if (g_host.hud_pipeline && g_host.hud_vbo && g_host.hud_ibo && g_host.hud_index_count > 0) {
         g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.hud_pipeline);
-        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_host.hud_vbo, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, g_host.hud_ibo, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderDrawIndexed(pass, g_host.hud_index_count, 1, 0, 0, 0);
+        g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_host.hud_vbo, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, g_host.hud_ibo, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderDrawIndexed(pass, g_host.hud_index_count, 1, 0, 0, 0); if (g_host.hud_invert_pipeline) { g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.hud_invert_pipeline); g_api.wgpuRenderPassEncoderDrawIndexed(pass, g_host.hud_index_count, 1, 0, 0, 0); }
     }
     g_api.wgpuRenderPassEncoderEnd(pass); g_api.wgpuRenderPassEncoderRelease(pass);
     if (do_readback) {
