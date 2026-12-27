@@ -1198,9 +1198,31 @@ pub fn apply_set_entity_data_packet(
         if etype == ENTITY_TYPE_HORSE && idx == 18u8 && ser == 1 {
             // `Horse.DATA_ID_TYPE_VARIANT`: colour in the low byte, markings in the next.
             let .Ok((variant, p2)) = try mc_read_varint(payload, p1) else { break }
-            world.set_horse_variant(eid, (variant & 255).to_u8(), ((variant >> 8) & 255).to_u8())
+            world.set_entity_variant(eid, ((variant & 7) | (((variant >> 8) & 7) << 3)).to_u8())
             cur = p2
             continue
+        }
+        if (etype == ENTITY_TYPE_BOAT || etype == ENTITY_TYPE_CHEST_BOAT) && idx == 11u8 && ser == 1 {
+            // `Boat.DATA_ID_TYPE`.
+            let .Ok((wood, p2)) = try mc_read_varint(payload, p1) else { break }
+            world.set_entity_variant(eid, (wood & 15).to_u8())
+            cur = p2
+            continue
+        }
+        if etype == ENTITY_TYPE_BLOCK_DISPLAY && idx == 23u8 && ser == 14 {
+            let .Ok((state, p2)) = try mc_read_varint(payload, p1) else { break }
+            if state > 0 && state <= 65_535 { world.set_entity_item_state(eid, state.to_u16()) }
+            cur = p2
+            continue
+        }
+        if etype == ENTITY_TYPE_ITEM_DISPLAY && idx == 23u8 && ser == 7 {
+            let .Ok((cnt, p2)) = try mc_read_varint(payload, p1) else { break }
+            if cnt > 0 {
+                let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
+                let (tile, block) = vanilla_item_visual(item_id)
+                world.set_entity_item_state(eid, if tile > 0u32 { (30_000u32 + tile).to_u16() } else { block })
+            }
+            break
         }
         if etype == ENTITY_TYPE_ITEM && idx == 8u8 && ser == 7 {
             let .Ok((cnt, p2)) = try mc_read_varint(payload, p1) else { break }
