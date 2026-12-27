@@ -7,7 +7,7 @@ description: Build and test the active pure-Blood client runtime in mc-client-hy
 
 Active client work lives in `blood-client-runtime/`: it runs unmodified Mojang `client.jar` and mod JARs in Blood, paired with `mc-hyper/blood-server/` (`mchyper-blood`) and the shared JVM core in `mc-hyper/blood-jvm/` and `blood-mod-aot/`.
 
-`blood-client/`, the Horizon Rust crates (`crates/horizon-mmt*`), `tools/hyper/sift.ts`, `HORIZON_HOME` and `third_party/mchyper` are frozen reference. Do not add code to them.
+`blood-client/`, and the Horizon Rust in `crates/` and `launcher/` are frozen reference. Do not add code to them.
 
 ## Real 1:1 standard
 
