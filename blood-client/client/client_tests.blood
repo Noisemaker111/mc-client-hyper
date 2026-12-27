@@ -2005,3 +2005,30 @@ test "all 27 remaining Vanilla 1.21.1 living mobs emit real Mojang geometry and 
         }
     }
 }
+
+test "painting variant comes from the server registry and sizes the painting" {
+    let reg_b = std.bytes.Bytes.new()
+    mc_write_string(mut reg_b, "minecraft:painting_variant")
+    mc_write_varint(mut reg_b, 2)
+    mc_write_string(mut reg_b, "minecraft:kebab")
+    reg_b.push_byte(0u8)
+    mc_write_string(mut reg_b, "minecraft:sea")
+    reg_b.push_byte(0u8)
+    let world = VoxelWorld.new()
+    assert parse_painting_registry_packet(reg_b.view_of(), mut world.painting_registry)
+    world.upsert_entity(RemoteEntity { entity_id: 5, entity_type: ENTITY_TYPE_PAINTING, x: 0.5, y: 64.0, z: 0.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8 })
+    let md = std.bytes.Bytes.new()
+    mc_write_varint(mut md, 5)
+    md.push_byte(8u8)
+    mc_write_varint(mut md, 26)
+    mc_write_varint(mut md, 2)
+    md.push_byte(0xffu8)
+    let air = 0
+    assert apply_set_entity_data_packet(md.view_of(), 999, mut air, mut world)
+    let reg = make_minimal_physics_registry()
+    reg.paintings.push(PaintingArt { name: "sea", w: 2u32, h: 1u32, x: 0u32, y: PAINTING_ATLAS_Y })
+    let mesh = ChunkMesh.empty()
+    append_paintings_mesh(mut mesh, world, reg)
+    // One front, two back tiles, two top and two bottom edges, one edge on each side.
+    assert mesh.greedy_quads == 9u64
+}
