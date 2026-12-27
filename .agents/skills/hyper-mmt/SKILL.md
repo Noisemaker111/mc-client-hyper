@@ -17,4 +17,4 @@ Active client work lives in `blood-client-runtime/`: it runs unmodified Mojang `
 
 ## Build and test
 
-The edit loop is one `blood test` (from Windows, `blood-t3 blood-client-runtime -- test`). Add `BLOOD_RT_SCRUB=1 blood test --release` only for memory, FFI or unsafe changes and releases. Build and run details are in `blood-client-runtime/README.md`.
+The edit loop is one `blood test`. Add `BLOOD_RT_SCRUB=1 blood test --release` only for memory, FFI or unsafe changes and releases. Build and run details are in `blood-client-runtime/README.md`.
