@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - run: echo "trunk=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - id: blood
-        uses: actions/cache/restore@v4
+        uses: actions/cache@v4
         with:
           path: |
             ~/.blood
@@ -30,6 +30,9 @@ jobs:
             blood-client-runtime/.blood
           key: blood-${{ env.trunk }}
           restore-keys: blood-
+      - if: steps.blood.outputs.cache-hit != 'true'
+        name: Blood tests
+        run: bash .github/blood-tests.sh
       # Trunk's score and compiled client, so the queue scores only the change itself.
       - run: |
           score_key=$(bash .github/score-key.sh)
@@ -38,7 +41,7 @@ jobs:
         with:
           bun-version: 1.4.5
       - id: kept
-        uses: actions/cache/restore@v4
+        uses: actions/cache@v4
         with:
           path: |
             ~/.cache/truth-pack-build
@@ -63,24 +66,3 @@ jobs:
           LP_NUM_THREADS=1 bun truth-pack/score.ts --base HEAD > "$RUNNER_TEMP/score.log" 2>&1 || true
           grep "recorded features match" "$RUNNER_TEMP/score.log" || tail -30 "$RUNNER_TEMP/score.log"
           ls ~/.cache/truth-pack-build/trunk-scores/*.json
-      # Saved here and not when the job ends: the queue waits for this score, and the Blood tests below are not part of it.
-      - if: steps.kept.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cache/truth-pack-build
-            ~/.cache/wgpu-native
-            ~/.mmt/game/1.21.1
-          key: score-client-v2-${{ env.score_key }}
-      - if: steps.blood.outputs.cache-hit != 'true'
-        name: Blood tests
-        run: bash .github/blood-tests.sh
-      - if: steps.blood.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.blood
-            ~/.cache/blood
-            blood-client/client/.blood
-            blood-client-runtime/.blood
-          key: blood-${{ env.trunk }}
