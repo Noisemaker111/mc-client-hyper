@@ -242,6 +242,11 @@ pub const SPRITE_FOOD_HALF_X: u32 = 240u32
 pub const SPRITE_FOOD_HALF_Y: u32 = 824u32
 pub const SPRITE_FOOD_FULL_X: u32 = 252u32
 pub const SPRITE_FOOD_FULL_Y: u32 = 824u32
+// `food_empty|half|full_hunger.png`: the drumsticks while the player has Hunger.
+pub const SPRITE_FOOD_HUNGER_Y: u32 = 846u32
+pub const SPRITE_FOOD_HUNGER_BG_X: u32 = 228u32
+pub const SPRITE_FOOD_HUNGER_HALF_X: u32 = 240u32
+pub const SPRITE_FOOD_HUNGER_FULL_X: u32 = 252u32
 pub const SPRITE_FOOD_W: u32 = 9u32
 pub const SPRITE_FOOD_H: u32 = 9u32
 
@@ -1224,6 +1229,9 @@ pub fn DynamicAtlasPacker.new_from_jar(
         ("assets/minecraft/textures/gui/sprites/hud/food_empty.png", SPRITE_FOOD_BG_X, SPRITE_FOOD_BG_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
         ("assets/minecraft/textures/gui/sprites/hud/food_half.png", SPRITE_FOOD_HALF_X, SPRITE_FOOD_HALF_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
         ("assets/minecraft/textures/gui/sprites/hud/food_full.png", SPRITE_FOOD_FULL_X, SPRITE_FOOD_FULL_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_empty_hunger.png", SPRITE_FOOD_HUNGER_BG_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_half_hunger.png", SPRITE_FOOD_HUNGER_HALF_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
+        ("assets/minecraft/textures/gui/sprites/hud/food_full_hunger.png", SPRITE_FOOD_HUNGER_FULL_X, SPRITE_FOOD_HUNGER_Y, SPRITE_FOOD_W, SPRITE_FOOD_H),
         ("assets/minecraft/textures/gui/sprites/hud/armor_empty.png", SPRITE_ARMOR_EMPTY_X, SPRITE_ARMOR_EMPTY_Y, SPRITE_ARMOR_W, SPRITE_ARMOR_H),
         ("assets/minecraft/textures/gui/sprites/hud/armor_half.png", SPRITE_ARMOR_HALF_X, SPRITE_ARMOR_HALF_Y, SPRITE_ARMOR_W, SPRITE_ARMOR_H),
         ("assets/minecraft/textures/gui/sprites/hud/armor_full.png", SPRITE_ARMOR_FULL_X, SPRITE_ARMOR_FULL_Y, SPRITE_ARMOR_W, SPRITE_ARMOR_H),
@@ -1680,9 +1688,11 @@ pub fn LoadedVanillaAssets.tick_animations_gpu(mut assets: LoadedVanillaAssets, 
                 blend_buf.push(v.to_u8())
             }
             let _ = WgpuHost.update_atlas_tile(tid, blend_buf.view_of())
+            let _ = WgpuHost.update_atlas_tile(tid + MIP_SLOT_OFFSET, mip_slot(blend_buf.view_of(), false).view_of())
         } else {
             let src0 = assets.animated_tiles[i].frames_rgba[f0.to_u64()].view_of()
             let _ = WgpuHost.update_atlas_tile(tid, src0)
+            let _ = WgpuHost.update_atlas_tile(tid + MIP_SLOT_OFFSET, mip_slot(src0, false).view_of())
         }
         assets.animated_tiles[i].last_tick_uploaded = tick_i64
         uploaded += 1u64
@@ -1792,6 +1802,29 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     // Extract 16-row opacity bitmasks for every packed 16x16 tile so Mojang `ItemModelGenerator`
     // 3D held-item extrusion builds watertight solid side walls with zero slice gaps!
     let tile_count = packer.next_tile.to_u64()
+    let unmipped: Vec<bool> = Vec.filled<bool>(tile_count, false)
+    for key in packer.tile_cache.keys_view() {
+        if key.starts_with("block/glass") || key.starts_with("block/spawner") || key.starts_with("block/trial_spawner") || key.starts_with("block/vault") || key.contains("copper_grate") {
+            if packer.tile_cache.lookup(key) is .Some(cached) { unmipped[cached.0.to_u64()] = true }
+        }
+    }
+    for tid in 0u64..tile_count {
+        let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let ty = (tid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let tile: Vec<u8> = Vec.with_capacity(1_024u64)
+        for py in 0u64..16u64 {
+            let off = ((ty + py) * ATLAS_WIDTH.to_u64() + tx) * 4u64
+            for b in 0u64..64u64 { tile.push(packer.pixels[off + b]) }
+        }
+        let slot = mip_slot(tile.view_of(), unmipped[tid])
+        let sid = tid + MIP_SLOT_OFFSET.to_u64()
+        let sx = (sid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let sy = (sid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        for py in 0u64..16u64 {
+            let off = ((sy + py) * ATLAS_WIDTH.to_u64() + sx) * 4u64
+            for b in 0u64..64u64 { packer.pixels[off + b] = slot[py * 64u64 + b] }
+        }
+    }
     let row_masks: Vec<u32> = Vec.filled<u32>(tile_count * 16u64, 0u32)
     for tid in 0u64..tile_count {
         let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()

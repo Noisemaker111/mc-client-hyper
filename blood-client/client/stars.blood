@@ -1,0 +1,50 @@
+/// The vanilla night sky's stars: the same seeded set the game builds once, written into the sky shader.
+namespace voxel_client
+
+/// Stars that survive vanilla's sphere rejection out of its 1500 attempts; the sky draw in `c/wgpu_shim.c` covers them.
+pub const STAR_COUNT: u32 = 780u32
+
+fn star_next(seed: u64, bits: u32) -> (u64, u64) {
+    let s: u64 = (seed.wrapping_mul(25214903917u64).wrapping_add(11u64)) & 281474976710655u64
+    (s, s >> (48u32 - bits))
+}
+
+fn star_float(seed: u64) -> (u64, f32) {
+    let (s, v) = star_next(seed, 24u32)
+    (s, v.to_f32() * 0.000000059604645f32)
+}
+
+/// `LevelRenderer.drawStars`: per accepted attempt, the unit direction and half size, then the spin, as f32 bit patterns.
+/// @derived net/minecraft/client/renderer/LevelRenderer.drawStars
+pub fn star_table() -> (Vec<u32>, Vec<u32>) {
+    let seed: u64 = 10842u64 ^ 25214903917u64
+    let quads: Vec<u32> = Vec.new()
+    let spins: Vec<u32> = Vec.new()
+    let i: u32 = 0u32
+    while i < 1500u32 {
+        i += 1u32
+        let (s1, a) = star_float(seed)
+        let (s2, b) = star_float(s1)
+        let (s3, c) = star_float(s2)
+        let (s4, d) = star_float(s3)
+        seed = s4
+        let x = a * 2.0f32 - 1.0f32
+        let y = b * 2.0f32 - 1.0f32
+        let z = c * 2.0f32 - 1.0f32
+        let size = 0.15f32 + d * 0.1f32
+        let len_sq = x * x + y * y + z * z
+        if len_sq <= 0.010000001f32 || len_sq >= 1.0f32 { continue }
+        let (s5, hi) = star_next(seed, 26u32)
+        let (s6, lo) = star_next(s5, 27u32)
+        seed = s6
+        let unit = ((hi << 27u32) + lo).to_f64() * 0.00000000000000011102230246251565f64
+        let spin = (unit * 3.1415927410125732f64 * 2.0f64).to_f32()
+        let inv = 1.0f32 / std.f32.sqrt(len_sq)
+        quads.push((x * inv).to_bits())
+        quads.push((y * inv).to_bits())
+        quads.push((z * inv).to_bits())
+        quads.push(size.to_bits())
+        spins.push(spin.to_bits())
+    }
+    (quads, spins)
+}

@@ -304,6 +304,14 @@ priv fn push_model_part_polygon(
     1u64
 }
 
+/// `minecraft_mix_light` for one cube face; a mirrored cube winds the other way round, and emissive
+/// layers (`RenderType.eyes`) take no diffuse light.
+/// @derived assets/minecraft/shaders/include/light.glsl
+priv fn model_face_light(a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32), mirror: bool, emissive: bool) -> f32 {
+    if emissive { return 1.0f32 }
+    if mirror { vanilla_entity_mix_light_f32(c, b, a) } else { vanilla_entity_mix_light_f32(a, b, c) }
+}
+
 /// Compiles one Mojang `ModelPart.Cube` into GPU quads with exact Vanilla UV net, mirror handling,
 /// and `dy == 0` double-sided wing membrane support (`RenderType.entityCutoutNoCull`).
 /// @derived net/minecraft/client/model/geom/ModelPart$Cube.compile
@@ -353,23 +361,23 @@ priv fn compile_model_part_cube(
         return push_model_part_polygon(
             mut verts, mut inds, v24, v23, v19, v20,
             sheet_x, sheet_y, u1, v0, u2, v1,
-            c.mirror, true, 0.94f32, sky8, blk8, emissive,
+            c.mirror, true, model_face_light(v24, v23, v19, c.mirror, emissive), sky8, blk8, emissive,
         )
     }
 
     let q: u64 = 0u64
-    // Model DOWN = World Top (+Y), shade 1.00
-    q += push_model_part_polygon(mut verts, mut inds, v24, v23, v19, v20, sheet_x, sheet_y, u1, v0, u2, v1, c.mirror, false, 1.00f32, sky8, blk8, emissive)
-    // Model UP = World Bottom (-Y), shade 0.56
-    q += push_model_part_polygon(mut verts, mut inds, v21, v22, v26, v25, sheet_x, sheet_y, u2, v1, u3, v0, c.mirror, false, 0.56f32, sky8, blk8, emissive)
-    // Model WEST = World Right, shade 0.74
-    q += push_model_part_polygon(mut verts, mut inds, v19, v23, v26, v22, sheet_x, sheet_y, u0, v1, u1, v2, c.mirror, false, 0.74f32, sky8, blk8, emissive)
-    // Model NORTH = World Front, shade 0.94
-    q += push_model_part_polygon(mut verts, mut inds, v20, v19, v22, v21, sheet_x, sheet_y, u1, v1, u2, v2, c.mirror, false, 0.94f32, sky8, blk8, emissive)
-    // Model EAST = World Left, shade 0.84
-    q += push_model_part_polygon(mut verts, mut inds, v24, v20, v21, v25, sheet_x, sheet_y, u2, v1, u4, v2, c.mirror, false, 0.84f32, sky8, blk8, emissive)
-    // Model SOUTH = World Back, shade 0.78
-    q += push_model_part_polygon(mut verts, mut inds, v23, v24, v25, v26, sheet_x, sheet_y, u4, v1, u5, v2, c.mirror, false, 0.78f32, sky8, blk8, emissive)
+    // Model DOWN = World Top (+Y)
+    q += push_model_part_polygon(mut verts, mut inds, v24, v23, v19, v20, sheet_x, sheet_y, u1, v0, u2, v1, c.mirror, false, model_face_light(v24, v23, v19, c.mirror, emissive), sky8, blk8, emissive)
+    // Model UP = World Bottom (-Y)
+    q += push_model_part_polygon(mut verts, mut inds, v21, v22, v26, v25, sheet_x, sheet_y, u2, v1, u3, v0, c.mirror, false, model_face_light(v21, v22, v26, c.mirror, emissive), sky8, blk8, emissive)
+    // Model WEST = World Right
+    q += push_model_part_polygon(mut verts, mut inds, v19, v23, v26, v22, sheet_x, sheet_y, u0, v1, u1, v2, c.mirror, false, model_face_light(v19, v23, v26, c.mirror, emissive), sky8, blk8, emissive)
+    // Model NORTH = World Front
+    q += push_model_part_polygon(mut verts, mut inds, v20, v19, v22, v21, sheet_x, sheet_y, u1, v1, u2, v2, c.mirror, false, model_face_light(v20, v19, v22, c.mirror, emissive), sky8, blk8, emissive)
+    // Model EAST = World Left
+    q += push_model_part_polygon(mut verts, mut inds, v24, v20, v21, v25, sheet_x, sheet_y, u2, v1, u4, v2, c.mirror, false, model_face_light(v24, v20, v21, c.mirror, emissive), sky8, blk8, emissive)
+    // Model SOUTH = World Back
+    q += push_model_part_polygon(mut verts, mut inds, v23, v24, v25, v26, sheet_x, sheet_y, u4, v1, u5, v2, c.mirror, false, model_face_light(v23, v24, v25, c.mirror, emissive), sky8, blk8, emissive)
     q
 }
 
@@ -453,6 +461,35 @@ priv fn render_layer_definition(
 // -----------------------------------------------------------------------------
 // Exact Vanilla 1.21.1 `LayerDefinition` tables (1:1 from Mojang `createBodyLayer()`)
 // -----------------------------------------------------------------------------
+
+priv fn grown_cube(u: f32, v: f32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, inflate: f32) -> CubeDef {
+    CubeDef { tex_u: u, tex_v: v, ox, oy, oz, dx, dy, dz, inflate, mirror: false }
+}
+
+/// `LlamaDecorLayer`: the trader llama's blanket, the llama model grown by half a pixel.
+/// @derived net/minecraft/client/renderer/entity/layers/LlamaDecorLayer & net/minecraft/client/model/LlamaModel.createBodyLayer
+pub fn emit_trader_llama_decor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let layer = LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
+                grown_cube(0.0f32, 0.0f32, -2.0f32, -7.0f32, -16.0f32, 4.0f32, 4.0f32, 9.0f32, 0.5f32),
+                grown_cube(0.0f32, 14.0f32, -4.0f32, -9.0f32, -12.0f32, 8.0f32, 18.0f32, 6.0f32, 0.5f32),
+                grown_cube(17.0f32, 0.0f32, -4.0f32, -12.0f32, -10.0f32, 3.0f32, 3.0f32, 2.0f32, 0.5f32),
+                grown_cube(17.0f32, 0.0f32, 1.0f32, -12.0f32, -10.0f32, 3.0f32, 3.0f32, 2.0f32, 0.5f32),
+                grown_cube(29.0f32, 29.0f32, -5.0f32, 10.0f32, -7.0f32, 4.0f32, 14.0f32, 4.0f32, 0.5f32),
+                grown_cube(29.0f32, 29.0f32, 2.0f32, 10.0f32, -7.0f32, 4.0f32, 14.0f32, 4.0f32, 0.5f32),
+                grown_cube(29.0f32, 29.0f32, -5.0f32, 10.0f32, 4.0f32, 4.0f32, 14.0f32, 4.0f32, 0.5f32),
+                grown_cube(29.0f32, 29.0f32, 2.0f32, 10.0f32, 4.0f32, 4.0f32, 14.0f32, 4.0f32, 0.5f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, 5.0f32, 2.0f32, 1.5707964f32, 0.0f32, 0.0f32), cubes: [
+                grown_cube(29.0f32, 0.0f32, -6.0f32, -10.0f32, -7.0f32, 12.0f32, 18.0f32, 10.0f32, 0.5f32),
+            ] },
+        ],
+    }
+    let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
+    render_layer_definition(mut verts, mut inds, layer, root, default_mob_anim(0.0f32, 0.0f32), TRADER_LLAMA_DECOR_X, TRADER_LLAMA_DECOR_Y, sky8, blk8, false)
+}
 
 /// @derived net/minecraft/client/model/CowModel.createBodyLayer
 priv fn cow_layer_definition() -> LayerDefinition {
