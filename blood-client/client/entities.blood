@@ -1677,6 +1677,84 @@ priv fn append_entity_glowing_outline(
 /// Builds the combined GPU mesh for all tracked Vanilla mobs, villagers, iron golems, Ender Dragon,
 /// End Crystals, remote players, and rotating 3D dropped item entities using Mojang `LayerDefinition` models!
 /// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.render
+/// `MinecartRenderer`: a cart on a rail is drawn on the rail's centre line, turned and pitched by the
+/// rail's shape, whatever yaw the server sent. Shapes are `north_south`, `east_west`, four slopes, four corners.
+/// @derived net/minecraft/client/renderer/entity/MinecartRenderer.render & net/minecraft/world/entity/vehicle/AbstractMinecart.getPos
+pub fn align_minecart_to_rail(world: VoxelWorld, ent: RemoteEntity) -> RemoteEntity {
+    let t = ent.entity_type
+    let is_cart = t == ENTITY_TYPE_MINECART || t == ENTITY_TYPE_CHEST_MINECART || t == ENTITY_TYPE_HOPPER_MINECART ||
+        t == ENTITY_TYPE_TNT_MINECART || t == ENTITY_TYPE_COMMAND_BLOCK_MINECART || t == ENTITY_TYPE_FURNACE_MINECART ||
+        t == ENTITY_TYPE_SPAWNER_MINECART
+    let out = ent
+    if !is_cart { return out }
+    let bx = floor_f32_to_i32(ent.x.to_f32())
+    let bz = floor_f32_to_i32(ent.z.to_f32())
+    let by = floor_f32_to_i32(ent.y.to_f32())
+    for dy in 0i32..2i32 {
+        let state = world.get_block(bx, by - dy, bz).to_i32()
+        let shape = if state >= 4_662 && state <= 4_681 { (state - 4_662) / 2 }
+            else if state >= 1_944 && state <= 1_991 { ((state - 1_944) % 12) / 2 }
+            else if state >= 9_320 && state <= 9_343 { ((state - 9_320) % 12) / 2 }
+            else { -1 }
+        if shape < 0 { continue }
+        let (yaw, pitch) = match shape {
+            0 => (90.0f32, 0.0f32),
+            1 => (0.0f32, 0.0f32),
+            2 => (180.0f32, -45.0f32),
+            3 => (0.0f32, -45.0f32),
+            4 => (-90.0f32, 45.0f32),
+            5 => (-90.0f32, -45.0f32),
+            6 => (135.0f32, 0.0f32),
+            8 => (-45.0f32, 0.0f32),
+            _ => (45.0f32, 0.0f32),
+        }
+        out.yaw_deg = yaw
+        out.pitch_deg = pitch
+        if shape == 0 || shape == 4 || shape == 5 { out.x = bx.to_f64() + 0.5 }
+        if shape >= 1 && shape <= 3 { out.z = bz.to_f64() + 0.5 }
+        out.y = (by - dy).to_f64() + (if shape >= 2 && shape <= 5 { 0.5625 } else { 0.0625 })
+        break
+    }
+    out
+}
+
+/// Draws what every cart in the world carries.
+/// @derived net/minecraft/client/renderer/entity/MinecartRenderer.render
+pub fn append_minecart_contents_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(found) = world.entities.lookup(keys[i]) else { continue }
+        let ent = align_minecart_to_rail(world, found)
+        let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let q = append_minecart_contents(mut mesh.vertices, mut mesh.indices, ent, reg, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+        mesh.raw_exposed_faces += q
+        mesh.greedy_quads += q
+    }
+}
+
+/// The block a chest, TNT, hopper, furnace, spawner or command-block cart carries, at three quarters size.
+/// @derived net/minecraft/client/renderer/entity/MinecartRenderer.renderMinecartContents
+priv fn append_minecart_contents(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    let t = ent.entity_type
+    // `getDisplayBlockState` and `getDisplayOffset` of each cart type.
+    let (state, offset): (u16, f32) = if t == ENTITY_TYPE_CHEST_MINECART { (2_955u16, 8.0f32) }
+        else if t == ENTITY_TYPE_TNT_MINECART { (2_095u16, 6.0f32) }
+        else if t == ENTITY_TYPE_HOPPER_MINECART { (9_225u16, 1.0f32) }
+        else if t == ENTITY_TYPE_FURNACE_MINECART { (4_295u16, 6.0f32) }
+        else if t == ENTITY_TYPE_SPAWNER_MINECART { (2_873u16, 6.0f32) }
+        else if t == ENTITY_TYPE_COMMAND_BLOCK_MINECART { (7_912u16, 6.0f32) }
+        else { return 0u64 }
+    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.375f32, ent.z.to_f32())
+        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
+        .mul(Pose4.rot_z(-ent.pitch_deg * 0.0174532925f32))
+        .mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32))
+        .mul(Pose4.translation(-0.5f32, (offset - 8.0f32) / 16.0f32, 0.5f32))
+        .mul(Pose4.rot_y(1.5707964f32))
+    append_posed_block_model(mut verts, mut inds, reg, state, pose, sky8, blk8)
+}
+
 pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> ChunkMesh {
     let keys = world.entities.keys_view()
     let count = keys.len()

@@ -1153,6 +1153,42 @@ priv fn emit_element_slice_to_pass(
     }
 }
 
+/// Appends the baked model of `state_id` as part of an entity: meshed alone, then carried from the unit
+/// block at the origin through `pose` and lit with the entity's own light (`BlockRenderDispatcher.renderSingleBlock`).
+/// @derived net/minecraft/client/renderer/block/BlockRenderDispatcher.renderSingleBlock
+pub fn append_posed_block_model(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, sky8: u8, blk8: u8,
+) -> u64 {
+    let chunk = Chunk.new_empty()
+    chunk.set(8, 8, 8, state_id)
+    let meshes = mesh_section_job(SectionMeshJob {
+        key: SectionKey { cx: 0, sy: 0, cz: 0 },
+        chunk,
+        cull_buried_dark_caves: false,
+        biome_grid: Vec.filled<u8>(JOB_BIOME_GRID_SIZE, BIOME_PLAINS),
+        pos_y: [], neg_y: [], pos_x: [], neg_x: [], pos_z: [], neg_z: [],
+        pos_y_sky: [], neg_y_sky: [], pos_x_sky: [], neg_x_sky: [], pos_z_sky: [], neg_z_sky: [],
+        pos_y_blk: [], neg_y_blk: [], pos_x_blk: [], neg_x_blk: [], pos_z_blk: [], neg_z_blk: [],
+    }, reg)
+    let parts: [ChunkMesh; 2] = [meshes.opaque, meshes.cutout]
+    let quads: u64 = 0u64
+    for pi in 0u64..parts.len() {
+        let base = verts.len().to_u32()
+        for vi in 0u64..parts[pi].vertices.len() {
+            let v = parts[pi].vertices[vi]
+            let (x, y, z) = pose.transform_pt(v.x - 8.0f32, v.y - 8.0f32, v.z - 8.0f32)
+            v.x = x
+            v.y = y
+            v.z = z
+            v.packed_meta = (v.packed_meta & 255u32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
+            verts.push(v)
+        }
+        for ii in 0u64..parts[pi].indices.len() { inds.push(parts[pi].indices[ii] + base) }
+        quads += parts[pi].greedy_quads
+    }
+    quads
+}
+
 /// Meshes one `SectionMeshJob` into 3 separate GPU passes (`opaque`, `cutout`, `translucent`)
 /// in world-space coordinates `(cx*16, sy*16, cz*16)` with smooth 3x3 biome blending,
 /// smooth SkyLight/BlockLight + AO, rotated variants, and multipart models!

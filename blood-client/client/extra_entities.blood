@@ -389,6 +389,30 @@ priv fn extra_root_pose(ent: RemoteEntity, s: f32) -> Pose4 {
         .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
 }
 
+/// Emits `MinecartModel`: a floor turned flat and four 16x8x2 walls turned outward, all from the same
+/// `minecart.png` net, placed by `MinecartRenderer` (`translate(0, 0.375, 0)`, `scale(-1, -1, 1)`).
+/// @derived net/minecraft/client/model/MinecartModel.createBodyLayer & net/minecraft/client/renderer/entity/MinecartRenderer
+pub fn emit_minecart(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let px = 1.0f32 / 16.0f32
+    let quarter = 1.5707964f32
+    let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.375f32, ent.z.to_f32())
+        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
+        .mul(Pose4.rot_z(-ent.pitch_deg * 0.0174532925f32))
+        .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
+    let floor = root.mul(Pose4.translation(0.0f32, 4.0f32 * px, 0.0f32)).mul(Pose4.rot_x(quarter))
+    let q = emit_extra_uv_box(mut verts, mut inds, floor, [0, 10, -10, -8, -1, 20, 16, 2], ENTITY_SHEET_MINECART_X, ENTITY_SHEET_MINECART_Y, sky8, blk8, false)
+    let walls: [(f32, f32, f32); 4] = [
+        (-9.0f32, 0.0f32, 3.0f32 * quarter), (9.0f32, 0.0f32, quarter),
+        (0.0f32, -7.0f32, 2.0f32 * quarter), (0.0f32, 7.0f32, 0.0f32),
+    ]
+    for wi in 0u64..walls.len() {
+        let (ox, oz, turn) = walls[wi]
+        let wall = root.mul(Pose4.translation(ox * px, 4.0f32 * px, oz * px)).mul(Pose4.rot_y(turn))
+        q += emit_extra_uv_box(mut verts, mut inds, wall, [0, 0, -8, -9, -1, 16, 8, 2], ENTITY_SHEET_MINECART_X, ENTITY_SHEET_MINECART_Y, sky8, blk8, false)
+    }
+    q
+}
+
 /// Emits a list of Mojang cuboids sharing the same pose and texture sheet.
 /// @derived net/minecraft/client/model/geom/ModelPart
 priv fn emit_box_list(
@@ -890,19 +914,7 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
         return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_WARDEN_X, ENTITY_SHEET_WARDEN_Y, sky8, blk8)
     }
     if et == ENTITY_TYPE_MINECART || et == ENTITY_TYPE_CHEST_MINECART || et == ENTITY_TYPE_HOPPER_MINECART || et == ENTITY_TYPE_TNT_MINECART {
-        // Exact Vanilla 1.21.1 `MinecartModel.createBodyLayer` hollow 5-panel cart (`minecart.png` 64x32).
-        // `MinecartRenderer` renders at `y=0.375` with `scale(-1,-1,1)`; in `extra_root_pose` (`y=24` at feet):
-        // bottom `(20x16x2)` + 4 walls `(8 tall, 2 thick)` facing outward so the bright iron exterior is visible.
-        // @derived net/minecraft/client/model/MinecartModel.createBodyLayer
-        let p = extra_root_pose(ent, 1.0f32)
-        let boxes: [[i32; 8]; 5] = [
-            [0, 10, -10, 22, -8, 20, 2, 16],  // bottom
-            [0, 0, -10, 14, -8, 2, 8, 16],    // back (-X)
-            [0, 0, 8, 14, -8, 2, 8, 16],      // front (+X)
-            [0, 0, -8, 14, -8, 16, 8, 2],     // left (-Z)
-            [0, 0, -8, 14, 6, 16, 8, 2],      // right (+Z)
-        ]
-        return emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_MINECART_X, ENTITY_SHEET_MINECART_Y, sky8, blk8)
+        return emit_minecart(mut verts, mut inds, ent, sky8, blk8)
     }
     if et == ENTITY_TYPE_BOAT || et == ENTITY_TYPE_CHEST_BOAT {
         // Exact Vanilla 1.21.1 `BoatModel.createBodyLayer` hollow 5-panel hull (`oak.png` 128x64).
@@ -1187,7 +1199,8 @@ pub fn append_first_person_mainhand_shield(
 pub fn append_extra_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
-        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let .Some(found) = world.entities.lookup(keys[i]) else { continue }
+        let ent = align_minecart_to_rail(world, found)
         let et = ent.entity_type
         let bx = floor_f32_to_i32(ent.x.to_f32())
         let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
