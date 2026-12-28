@@ -1,0 +1,44 @@
+namespace voxel_client
+
+/// Water five blocks across with a conduit in the middle and `most` blocks of its three rings built.
+priv fn conduit_pool(most: u64) -> VoxelWorld {
+    let world = VoxelWorld.new()
+    let built = 0u64
+    for x in -2i32..3i32 { for y in -2i32..3i32 { for z in -2i32..3i32 {
+        let flat = (if x == 0 { 1i32 } else { 0i32 }) + (if y == 0 { 1i32 } else { 0i32 }) + (if z == 0 { 1i32 } else { 0i32 })
+        let edge = far(x) == 2 || far(y) == 2 || far(z) == 2
+        let ring = edge && flat >= 1
+        let s = if x == 0 && y == 0 && z == 0 { CONDUIT_STATES } else if ring && built < most { 10_464u16 } else { STATE_WATER }
+        if s == 10_464u16 { built += 1u64 }
+        let _ = world.set_block(8 + x, 40 + y, 8 + z, s)
+    } } }
+    world
+}
+
+test "a conduit wakes with sixteen frame blocks, hunts with forty-two and sleeps out of water" {
+    for (most, awake, hunting) in [(15u64, false, false), (16u64, true, false), (41u64, true, false), (42u64, true, true)] {
+        let world = conduit_pool(most)
+        world.tick_conduits()
+        let .Some(c) = world.conduits.lookup(mc_pack_block_pos_1211(8, 40, 8)) else { assert false; return }
+        assert (most, c.awake, c.hunting) == (most, awake, hunting)
+    }
+    let world = conduit_pool(42u64)
+    let _ = world.set_block(9, 41, 9, STATE_AIR)
+    world.tick_conduits()
+    let .Some(dry) = world.conduits.lookup(mc_pack_block_pos_1211(8, 40, 8)) else { assert false; return }
+    assert !dry.awake && dry.frame.len() == 0u64
+}
+
+test "an awake conduit is a cage, two winds and an eye, and is forgotten when it is gone" {
+    let world = conduit_pool(42u64)
+    for _ in 0i32..3i32 { world.tick_conduits() }
+    let at = mc_pack_block_pos_1211(8, 40, 8)
+    let .Some(c) = world.conduits.lookup(at) else { assert false; return }
+    assert c.ticks == 3i64 && c.turned == 3i64
+    let verts: Vec<Vertex> = []
+    let inds: Vec<u32> = []
+    assert emit_awake_conduit(mut verts, mut inds, c, 0.0f32, 0.0f32, 0.0f32, Pose4.translation(8.0f32, 40.0f32, 8.0f32), 0u8, 255u8) == 24u64
+    let _ = world.set_block(8, 40, 8, STATE_WATER)
+    for _ in 0i32..40i32 { world.tick_conduits() }
+    assert world.conduits.len() == 0u64
+}
