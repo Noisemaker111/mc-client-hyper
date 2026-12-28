@@ -121,6 +121,8 @@ pub struct ContainerScreenState {
     pub carried: ContainerSlotItem
     pub hovered_slot: i32
     pub hovered_enchant_row: i32 = -1
+    /// The local skin has 3px arms (the inventory doll's model).
+    pub player_slim: bool = false
     pub has_server_inventory: bool
     pub content_packets_received: u64
     pub slot_packets_received: u64
@@ -192,6 +194,7 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
     for i in 0u64..st.merchant_offers.len() { mo.push(st.merchant_offers[i]) }
     ContainerScreenState {
         kind: st.kind,
+        player_slim: st.player_slim,
         window_id: st.window_id,
         state_id: st.state_id,
         title: st.title.clone(),
@@ -1014,9 +1017,83 @@ pub fn push_slot_item_with_count(
     }
 }
 
-/// Draws a 2D standing player figure inside the `inventory.png` dark player viewport (`x=26..75, y=8..78`)
-/// at exact Vanilla `InventoryScreen.renderEntityInInventoryFollowsMouse` scale (`30.0`, `1.875` px/model unit,
-/// `base_y = 71.125`), sampling the live player skin in `ENTITY_SHEET_STEVE_X/Y` including the hat layer.
+/// Projects a model (feet at the origin) into a GUI box the way `renderEntityInInventory` does: turned half
+/// round, tilted by `tilt`, `scale` GUI pixels per block, lit by the inventory's own two lights.
+/// `tilt_first` applies the tilt before the half turn (player) rather than after it (armor stand).
+/// @derived net/minecraft/client/gui/screens/inventory/InventoryScreen.renderEntityInInventory & com/mojang/blaze3d/platform/Lighting.setupForEntityInInventory
+priv fn push_gui_model(
+    mut verts: Vec<HudVertex>,
+    mut inds: Vec<u32>,
+    sw: f32,
+    sh: f32,
+    model: [Vertex],
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    lift: f32,
+    tilt: f32,
+    tilt_first: bool,
+) {
+    let ct = std.f32.cos(tilt)
+    let st = std.f32.sin(tilt)
+    let pts: Vec<math.Vec3> = Vec.with_capacity(model.len())
+    for i in 0u64..model.len() {
+        let v = model[i]
+        let p = if tilt_first {
+            let y = v.y * ct - v.z * st
+            math.Vec3.new(-v.x, -y, v.y * st + v.z * ct)
+        } else {
+            math.Vec3.new(-v.x, -v.y * ct - v.z * st, -v.y * st + v.z * ct)
+        }
+        pts.push(math.Vec3.new(p.x, p.y + lift, p.z))
+    }
+    // Painter's order, farthest first: the camera looks toward increasing model z.
+    let order: Vec<u64> = []
+    let depth: Vec<f32> = []
+    for q in 0u64..(model.len() / 4u64) {
+        let b = q * 4u64
+        let z = (pts[b].z + pts[b + 2u64].z) * 0.5f32
+        order.push(q)
+        depth.push(z)
+        let at = order.len() - 1u64
+        while at > 0u64 && depth[at - 1u64] < z {
+            depth[at] = depth[at - 1u64]
+            order[at] = order[at - 1u64]
+            at -= 1u64
+        }
+        depth[at] = z
+        order[at] = q
+    }
+    for n in 0u64..order.len() {
+        let b = order[n] * 4u64
+        let a = pts[b]
+        let e1x = pts[b + 1u64].x - a.x; let e1y = pts[b + 1u64].y - a.y; let e1z = pts[b + 1u64].z - a.z
+        let e2x = pts[b + 2u64].x - a.x; let e2y = pts[b + 2u64].y - a.y; let e2z = pts[b + 2u64].z - a.z
+        let norm = math.Vec3.new(e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x).normalize_or_zero()
+        if norm.z >= 0.0f32 { continue }
+        // `INVENTORY_DIFFUSE_LIGHT_0 = (0.2, -1, 1)`, `_1 = (-0.2, -1, 0)`, in pose space (z flipped).
+        let d0 = (norm.x * 0.2f32 - norm.y - norm.z) / 1.4282857f32
+        let d1 = (-norm.x * 0.2f32 - norm.y) / 1.0198039f32
+        let lit = (if d0 > 0.0f32 { d0 } else { 0.0f32 }) + (if d1 > 0.0f32 { d1 } else { 0.0f32 })
+        let shade = 0.4f32 + 0.6f32 * (if lit < 1.0f32 { lit } else { 1.0f32 })
+        let base = verts.len().to_u32()
+        for k in 0u64..4u64 {
+            let col = model[b + k].packed_color
+            let r = shade * (col & 255u32).to_f32() / 255.0f32
+            let g = shade * ((col >> 8u32) & 255u32).to_f32() / 255.0f32
+            let bl = shade * ((col >> 16u32) & 255u32).to_f32() / 255.0f32
+            verts.push(HudVertex {
+                x: px_to_ndc_x(cx + scale * pts[b + k].x, sw), y: px_to_ndc_y(cy + scale * pts[b + k].y, sh),
+                u: model[b + k].u, v: model[b + k].v, r, g, b: bl, a: 1.0f32,
+            })
+        }
+        inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+        inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    }
+}
+
+/// The inventory's player doll. It looks at the cursor, which vanilla centres when the screen opens.
+/// @derived net/minecraft/client/gui/screens/inventory/InventoryScreen.renderBg
 priv fn push_inventory_player_preview(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
@@ -1025,21 +1102,17 @@ priv fn push_inventory_player_preview(
     panel_x: f32,
     panel_y: f32,
     s: f32,
+    st: ContainerScreenState,
 ) {
-    let u = 1.875f32 * s
-    let cx = panel_x + 51.0f32 * s
-    let top_y = panel_y + 11.125f32 * s
-    // Head (`8x8` at `(8, 8)`) + hat overlay (`(40, 8)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 4.0f32 * u, top_y, 8.0f32 * u, 8.0f32 * u, ENTITY_SHEET_STEVE_X + 8u32, ENTITY_SHEET_STEVE_Y + 8u32, 8u32, 8u32, 1.0f32)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 4.5f32 * u, top_y - 0.5f32 * u, 9.0f32 * u, 9.0f32 * u, ENTITY_SHEET_STEVE_X + 40u32, ENTITY_SHEET_STEVE_Y + 8u32, 8u32, 8u32, 1.0f32)
-    // Torso (`8x12` at `(20, 20)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 4.0f32 * u, top_y + 8.0f32 * u, 8.0f32 * u, 12.0f32 * u, ENTITY_SHEET_STEVE_X + 20u32, ENTITY_SHEET_STEVE_Y + 20u32, 8u32, 12u32, 1.0f32)
-    // Right arm (`4x12` at `(44, 20)`) and left arm (`4x12` at `(36, 52)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 8.0f32 * u, top_y + 8.0f32 * u, 4.0f32 * u, 12.0f32 * u, ENTITY_SHEET_STEVE_X + 44u32, ENTITY_SHEET_STEVE_Y + 20u32, 4u32, 12u32, 1.0f32)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx + 4.0f32 * u, top_y + 8.0f32 * u, 4.0f32 * u, 12.0f32 * u, ENTITY_SHEET_STEVE_X + 36u32, ENTITY_SHEET_STEVE_Y + 52u32, 4u32, 12u32, 1.0f32)
-    // Right leg (`4x12` at `(4, 20)`) and left leg (`4x12` at `(20, 52)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 4.0f32 * u, top_y + 20.0f32 * u, 4.0f32 * u, 12.0f32 * u, ENTITY_SHEET_STEVE_X + 4u32, ENTITY_SHEET_STEVE_Y + 20u32, 4u32, 12u32, 1.0f32)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx, top_y + 20.0f32 * u, 4.0f32 * u, 12.0f32 * u, ENTITY_SHEET_STEVE_X + 20u32, ENTITY_SHEET_STEVE_Y + 52u32, 4u32, 12u32, 1.0f32)
+    let cx = panel_x + 50.5f32 * s
+    let cy = panel_y + 43.0f32 * s
+    let look_x = std.f32.atan((cx - sw * 0.5f32) / s / 40.0f32)
+    let look_y = std.f32.atan((cy - sh * 0.5f32) / s / 40.0f32)
+    let d2r: f32 = 0.0174532925f32
+    let model: Vec<Vertex> = Vec.with_capacity(288u64)
+    let model_inds: Vec<u32> = Vec.with_capacity(432u64)
+    emit_gui_player_model(mut model, mut model_inds, 180.0f32 + look_x * 20.0f32, look_x * 20.0f32 * d2r, -look_y * 20.0f32 * d2r, st.player_slim)
+    push_gui_model(mut verts, mut inds, sw, sh, model.view_of(), cx, cy, 30.0f32 * s, 0.9625f32, look_y * 20.0f32 * d2r, true)
 }
 
 /// The linear part of `renderBook`'s pose: `scale(-40, 40, 40)`, `XP(25)`, `YP(yaw)`, `XP(180)`.
@@ -1117,9 +1190,8 @@ priv fn push_enchanting_book(
     }
 }
 
-/// Draws the Vanilla 1.21.1 `SmithingScreen` wooden ArmorStand preview at `(left + 141, top + 75)`
-/// sampling authentic oak wood & stone base plate pixels from `entity/armorstand/wood.png`.
-/// @derived net/minecraft/client/gui/screens/inventory/SmithingScreen.renderBg & assets/minecraft/textures/entity/armorstand/wood.png
+/// The smithing table's armor stand: arms shown, no base plate, turned to 210 degrees and tipped 25.
+/// @derived net/minecraft/client/gui/screens/inventory/SmithingScreen.renderBg
 priv fn push_smithing_armor_stand_preview(
     mut verts: Vec<HudVertex>,
     mut inds: Vec<u32>,
@@ -1129,27 +1201,15 @@ priv fn push_smithing_armor_stand_preview(
     panel_y: f32,
     s: f32,
 ) {
-    let sx = ENTITY_SHEET_ARMOR_STAND_X
-    let sy = ENTITY_SHEET_ARMOR_STAND_Y
-    let cx = panel_x + 141.0f32 * s
-    let base_y = panel_y + 75.0f32 * s
-    // Stone base plate (`12x1x12` at UV `(0, 32)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 10.0f32 * s, base_y - 3.0f32 * s, 20.0f32 * s, 3.0f32 * s, sx + 12u32, sy + 44u32, 12u32, 1u32, 1.0f32)
-    // Left and right legs (`2x11` at UV `(8, 0)` and `(40, 16)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 4.5f32 * s, base_y - 19.0f32 * s, 3.2f32 * s, 16.0f32 * s, sx + 10u32, sy + 2u32, 2u32, 11u32, 1.0f32)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx + 1.3f32 * s, base_y - 19.0f32 * s, 3.2f32 * s, 16.0f32 * s, sx + 10u32, sy + 2u32, 2u32, 11u32, 1.0f32)
-    // Waist bar (`8x2` at UV `(16, 48)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 6.0f32 * s, base_y - 22.0f32 * s, 12.0f32 * s, 3.2f32 * s, sx + 18u32, sy + 50u32, 8u32, 2u32, 1.0f32)
-    // Two vertical torso posts (`2x7` at UV `(16, 0)` and `(48, 16)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 5.0f32 * s, base_y - 33.0f32 * s, 3.2f32 * s, 11.0f32 * s, sx + 18u32, sy + 2u32, 2u32, 7u32, 1.0f32)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx + 1.8f32 * s, base_y - 33.0f32 * s, 3.2f32 * s, 11.0f32 * s, sx + 18u32, sy + 2u32, 2u32, 7u32, 1.0f32)
-    // Shoulder crossbar (`12x3` at UV `(0, 26)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 9.5f32 * s, base_y - 37.0f32 * s, 19.0f32 * s, 4.5f32 * s, sx + 3u32, sy + 29u32, 12u32, 3u32, 1.0f32)
-    // Arms (`2x12` at UV `(24, 0)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 10.5f32 * s, base_y - 34.0f32 * s, 3.2f32 * s, 17.0f32 * s, sx + 26u32, sy + 2u32, 2u32, 12u32, 1.0f32)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx + 7.3f32 * s, base_y - 34.0f32 * s, 3.2f32 * s, 17.0f32 * s, sx + 26u32, sy + 2u32, 2u32, 12u32, 1.0f32)
-    // Head post (`2x7` at UV `(0, 0)`)
-    push_sprite_rect(mut verts, mut inds, sw, sh, cx - 1.6f32 * s, base_y - 47.0f32 * s, 3.2f32 * s, 10.5f32 * s, sx + 2u32, sy + 2u32, 2u32, 7u32, 1.0f32)
+    let stand = RemoteEntity {
+        entity_id: 0, entity_type: ENTITY_TYPE_ARMOR_STAND, x: 0.0, y: 0.0, z: 0.0,
+        yaw_deg: 210.0f32, pitch_deg: 25.0f32, head_yaw_deg: 210.0f32, walk_phase: 0.0f32,
+        item_state: 0u16, villager_prof: 0x0cu8,
+    }
+    let model: Vec<Vertex> = Vec.with_capacity(216u64)
+    let model_inds: Vec<u32> = Vec.with_capacity(324u64)
+    let _ = emit_armor_stand(mut model, mut model_inds, stand, 255u8, 255u8)
+    push_gui_model(mut verts, mut inds, sw, sh, model.view_of(), panel_x + 141.0f32 * s, panel_y + 75.0f32 * s, 25.0f32 * s, 0.0f32, 0.43633232f32, false)
 }
 
 /// Appends the authentic Mojang 1.21.1 container GUI overlay (`inventory.png`, `crafting_table.png`,
@@ -1188,7 +1248,7 @@ pub fn append_container_overlay_mesh(
             SPRITE_GUI_INV_X, SPRITE_GUI_INV_Y, SPRITE_GUI_INV_W, SPRITE_GUI_INV_H,
             1.0f32,
         )
-        push_inventory_player_preview(mut verts, mut inds, sw, sh, panel_x, panel_y, gui_scale)
+        push_inventory_player_preview(mut verts, mut inds, sw, sh, panel_x, panel_y, gui_scale, st)
         // Exact Vanilla `InventoryScreen.<init>` (`fpt.class:29`) + `AbstractContainerScreen` (`fot.class:72`): `titleLabelX=97, titleLabelY=6`.
         push_mc_text(mut verts, mut inds, sw, sh, panel_x + 97.0f32 * gui_scale, panel_y + 6.0f32 * gui_scale, gui_scale, "Crafting", 0.251f32, 0.251f32, 0.251f32, 1.0f32, false, reg)
         // Empty armor & offhand slot silhouettes (`InventoryMenu`).
