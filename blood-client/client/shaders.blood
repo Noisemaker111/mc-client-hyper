@@ -236,7 +236,7 @@ struct ShCutOut {
   let tx = f32(f.tile_id & 63u);
   let ty = f32((f.tile_id >> 6u) & 31u);
   let is_direct = (f.flags & 32u) != 0u;
-  let raw_uv = select(fract(f.uv), f.uv, is_direct);
+  let raw_uv = select(mix(fract(f.uv), vec2<f32>(0.5), 1.0 / 256.0), f.uv, is_direct);
   let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
   let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
   let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
@@ -313,7 +313,8 @@ fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   var tx = f32(f.tile_id & 63u);
   let ty = f32((f.tile_id >> 6u) & 31u);
   let is_direct = (f.flags & 32u) != 0u;
-  var raw_uv = select(fract(f.uv), f.uv, is_direct);
+  // `FaceBakery.bakeQuad` draws a whole face's texture a 256th smaller, about its middle; loose shapes come so from the mesher.
+  var raw_uv = select(mix(fract(f.uv), vec2<f32>(0.5), 1.0 / 256.0), f.uv, is_direct);
   // A 32-pixel sprite (the flowing fluids) lies in four tiles, one per quarter.
   var texels = 16.0;
   if ((f.tile_id & 2048u) != 0u && f.tile_id < 4000u) {
@@ -329,10 +330,14 @@ fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   // `NEAREST_MIPMAP_LINEAR` over 4 levels. Crosses, torches and other loose shapes are vanilla's unmipped `cutout`.
   let dx = dpdx(f.uv) * texels;
   let dy = dpdy(f.uv) * texels;
-  let lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0)), 0.0, 4.0);
+  var lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0)), 0.0, 4.0);
   if (is_raw || (f.flags & 7u) >= 6u || lod <= 0.0 || sample_mip(tx, ty, local, 1).a * 255.0 > 0.5 && sample_mip(tx, ty, local, 1).a * 255.0 < 1.5) {
     return base;
   }
+  // The driver the recordings come from blends two levels a quarter steeper than their share, as drivers' trilinear shortcuts
+  // do: exact blending leaves holes in far leaves that the recordings show filled.
+  let whole = floor(lod);
+  lod = whole + clamp((lod - whole) * 1.25 - 0.125, 0.0, 1.0);
   let lo = i32(floor(lod));
   return mix(sample_mip(tx, ty, local, lo), sample_mip(tx, ty, local, min(lo + 1, 4)), fract(lod));
 }

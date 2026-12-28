@@ -370,7 +370,7 @@ pub fn record_xp_update(
     }
 }
 
-/// One client tick of every flying projectile and falling item: move, drag, gravity, and stay
+/// One client tick of every flying projectile: move, drag, gravity, and stay
 /// where it first strikes a solid block. Projectiles face along their velocity.
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
 pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
@@ -383,11 +383,8 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
         let .Some(m) = world.projectile_motion.lookup(eid) else { continue }
         let .Some(ent) = world.entities.lookup(eid) else { let _ = world.projectile_motion.remove(eid); continue }
         let flat = std.f32.sqrt((m.vx * m.vx + m.vz * m.vz).to_f32())
-        let is_item = ent.entity_type == ENTITY_TYPE_ITEM
-        if !is_item {
-            ent.yaw_deg = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
-            ent.pitch_deg = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
-        }
+        ent.yaw_deg = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
+        ent.pitch_deg = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
         let struck = false
         for s in 1i32..17i32 {
             let f = s.to_f64() / 16.0
@@ -396,9 +393,8 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
             let nz = ent.z + m.vz * f
             let st = world.get_block(floor_f32_to_i32(nx.to_f32()), floor_f32_to_i32(ny.to_f32()), floor_f32_to_i32(nz.to_f32()))
             if reg.is_solid_collider(st) {
-                // A falling item rests on top of the block it lands on.
                 ent.x = nx; ent.z = nz
-                ent.y = if is_item && m.vy < 0.0 { (floor_f32_to_i32(ny.to_f32()) + 1).to_f64() } else { ny }
+                ent.y = ny
                 struck = true
                 break
             }
@@ -414,48 +410,57 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
     }
 }
 
-/// Advances smooth `S2C_TELEPORT_ENTITY` interpolation and decays remote entity hurt-flash timers.
-/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+/// Runs as many whole client ticks of every entity as `dt_sec` completes.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.tickNonPassenger
 pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
-    if world.entities.len() > 0u64 { world.entities_dirty = true }
-    if world.entity_lerps.len() == 0u64 { return }
-    let eids: Vec<i32> = Vec.with_capacity(world.entity_lerps.len())
-    let kview = world.entity_lerps.keys_view()
+    if world.entities.len() == 0u64 { return }
+    world.entity_tick_accum += dt_sec
+    while world.entity_tick_accum >= 0.0499f32 {
+        world.entity_tick_accum -= 0.05f32
+        tick_entities(mut world)
+    }
+}
+
+/// One tick: timers, the arm swing, a third of what is left of a move (two left: half), then
+/// `WalkAnimationState` from how far that took it.
+/// @derived net/minecraft/world/entity/LivingEntity.tick, aiStep & calculateEntityAnimation
+priv fn tick_entities(mut world: VoxelWorld) {
+    let eids: Vec<i32> = Vec.with_capacity(world.entities.len())
+    let kview = world.entities.keys_view()
     for i in 0u64..kview.len() { eids.push(kview[i]) }
-    let done_ids: Vec<i32> = []
     for i in 0u64..eids.len() {
         let eid = eids[i]
-        let .Some(lt) = world.entity_lerps.lookup(eid) else { continue }
-        let .Some(ent) = world.entities.lookup(eid) else { done_ids.push(eid); continue }
-        if lt.steps_left > 0u8 {
+        let .Some(ent) = world.entities.lookup(eid) else { continue }
+        ent.age += 1u32
+        if ent.hurt_ticks > 0u8 {
+            ent.hurt_ticks -= 1u8
+            if ent.hurt_ticks == 0u8 && !ent.dead { ent.beam_flags = ent.beam_flags & (255u8 ^ ENTITY_HURT_FLASH_BIT) }
+        }
+        if ent.dead && ent.death_ticks < 20u8 { ent.death_ticks += 1u8 }
+        // `updateSwingTime`: a swing lasts six ticks.
+        if ent.swinging {
+            ent.swing_tick += 1u8
+            if ent.swing_tick > 6u8 { ent.swinging = false; ent.swing_tick = 0u8 }
+        }
+        let ox = ent.x; let oz = ent.z
+        if world.entity_lerps.lookup(eid) is .Some(lt) {
             let frac = 1.0 / lt.steps_left.to_f64()
-            let nx = ent.x + (lt.tx - ent.x) * frac
-            let ny = ent.y + (lt.ty - ent.y) * frac
-            let nz = ent.z + (lt.tz - ent.z) * frac
-            let step_d = std.f32.sqrt(((nx - ent.x) * (nx - ent.x) + (nz - ent.z) * (nz - ent.z)).to_f32())
-            ent.x = nx; ent.y = ny; ent.z = nz
-            ent.yaw_deg = lt.tyaw; ent.pitch_deg = lt.tpitch; ent.head_yaw_deg = lt.tyaw
-            ent.walk_phase += step_d * 3.5f32
+            ent.x += (lt.tx - ent.x) * frac
+            ent.y += (lt.ty - ent.y) * frac
+            ent.z += (lt.tz - ent.z) * frac
+            ent.yaw_deg += wrap_degrees(lt.tyaw - ent.yaw_deg) * frac.to_f32()
+            ent.pitch_deg += (lt.tpitch - ent.pitch_deg) * frac.to_f32()
             lt.steps_left -= 1u8
-            world.entities_dirty = true
-        } else if ent.walk_phase.abs() > 0.001f32 {
-            let decay = dt_sec * 6.0f32
-            ent.walk_phase = if ent.walk_phase.abs() <= decay { 0.0f32 } else if ent.walk_phase > 0.0f32 { ent.walk_phase - decay } else { ent.walk_phase + decay }
-            world.entities_dirty = true
+            if lt.steps_left == 0u8 { let _ = world.entity_lerps.remove(eid) }
+            else { world.entity_lerps.insert(eid, lt) }
         }
-        if lt.hurt_sec > 0.0f32 {
-            lt.hurt_sec -= dt_sec
-            if lt.hurt_sec <= 0.0f32 {
-                lt.hurt_sec = 0.0f32
-                ent.beam_flags = ent.beam_flags & (255u8 ^ ENTITY_HURT_FLASH_BIT)
-                world.entities_dirty = true
-            }
-        }
+        let moved = std.f32.sqrt(((ent.x - ox) * (ent.x - ox) + (ent.z - oz) * (ent.z - oz)).to_f32()) * 4.0f32
+        let target: f32 = if moved > 1.0f32 { 1.0f32 } else { moved }
+        ent.walk_speed += (target - ent.walk_speed) * 0.4f32
+        ent.walk_phase += ent.walk_speed
         world.entities.insert(eid, ent)
-        if lt.steps_left == 0u8 && lt.hurt_sec <= 0.0f32 { done_ids.push(eid) }
-        else { world.entity_lerps.insert(eid, lt) }
     }
-    for i in 0u64..done_ids.len() { let _ = world.entity_lerps.remove(done_ids[i]) }
+    world.entities_dirty = true
 }
 
 /// Decays `hurt_flash_sec` over `dt_sec` and returns Vanilla 1.21.1 `GameRenderer.bobHurt`
@@ -1004,7 +1009,8 @@ pub fn apply_combat_play_packet(
             if (try mc_read_u8(raw, p1)) is .Ok((action, _p2)) {
                 combat.animate_events += 1u64
                 if (action == 0u8 || action == 3u8) && world.entities.lookup(eid) is .Some(ent) {
-                    ent.walk_phase += 1.57f32
+                    // `LivingEntity.swing`: a swing past half way starts over.
+                    if !ent.swinging || ent.swing_tick > 3u8 || ent.swing_tick == 0u8 { ent.swinging = true; ent.swing_tick = 0u8 }
                     world.entities.insert(eid, ent)
                     world.entities_dirty = true
                 }
@@ -1042,6 +1048,13 @@ pub fn apply_combat_play_packet(
         if (try mc_read_i32_be(raw, 0u64)) is .Ok((eid, p1)) {
             if (try mc_read_u8(raw, p1)) is .Ok((status, _p2)) {
                 combat.entity_events += 1u64
+                // `EntityEvent.DEATH`.
+                if status == 3u8 && world.entities.lookup(eid) is .Some(ent) {
+                    ent.dead = true
+                    ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
+                    world.entities.insert(eid, ent)
+                    world.entities_dirty = true
+                }
                 if eid == local_eid && status == 2u8 { combat.hurt_flash_sec = 0.5f32 }
             }
         }
@@ -1199,10 +1212,8 @@ pub fn apply_combat_play_packet(
                 combat.hurt_flash_sec = 0.5f32
             } else if world.entities.lookup(eid) is .Some(ent) {
                 ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
+                ent.hurt_ticks = 10u8
                 world.entities.insert(eid, ent)
-                let cur_lt = if world.entity_lerps.lookup(eid) is .Some(l) { l } else { EntityLerpTarget { tx: ent.x, ty: ent.y, tz: ent.z, tyaw: ent.yaw_deg, tpitch: ent.pitch_deg, steps_left: 0u8, hurt_sec: 0.0f32 } }
-                cur_lt.hurt_sec = 0.5f32
-                world.entity_lerps.insert(eid, cur_lt)
                 world.entities_dirty = true
             }
         }
@@ -1212,6 +1223,14 @@ pub fn apply_combat_play_packet(
         if (try decode_damage_event_packet(raw)) is .Ok((eid, _st, _c, _d)) {
             combat.damage_events += 1u64
             if eid == local_eid { combat.hurt_flash_sec = 0.5f32 }
+            else if world.entities.lookup(eid) is .Some(ent) {
+                // `LivingEntity.handleDamageEvent`: hurt, with the legs kicking.
+                ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
+                ent.hurt_ticks = 10u8
+                ent.walk_speed = 1.5f32
+                world.entities.insert(eid, ent)
+                world.entities_dirty = true
+            }
         }
         return true
     }
@@ -1426,7 +1445,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_varint(mut hurt_mob, 10); mc_write_f32_be(mut hurt_mob, 0.0f32)
     assert apply_combat_play_packet(S2C_HURT_ANIMATION, hurt_mob.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     if w.entities.lookup(10) is .Some(em) { assert (em.beam_flags & ENTITY_HURT_FLASH_BIT) != 0u8 } else { assert false }
-    step_entity_lerps(mut w, 0.25f32)
+    step_entity_lerps(mut w, 0.05f32)
     if w.entities.lookup(10) is .Some(em2) { assert em2.x > 0.5 && em2.x < 3.0 } else { assert false }
     step_entity_lerps(mut w, 0.30f32); step_entity_lerps(mut w, 0.30f32)
     if w.entities.lookup(10) is .Some(em3) { assert em3.x > 2.99 && (em3.beam_flags & ENTITY_HURT_FLASH_BIT) == 0u8 } else { assert false }

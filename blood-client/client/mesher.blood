@@ -1,6 +1,6 @@
 /// 3-pass (Opaque + Cutout + Translucent) Minecraft 1.21.1 voxel mesher driven directly
 /// by `BakedRegistry` (parsed from real Mojang `blockstates/*.json` + `models/block/*.json`):
-///   - Greedy-merged opaque full cubes with smooth 3x3 cross-chunk biome tinting,
+///   - Greedy-merged opaque full cubes with smooth 5x5 cross-chunk biome tinting,
 ///     4-neighbor SkyLight/BlockLight + AO, and smooth-tinted `grass_block` side overlays
 ///   - Cutout pass for Fancy leaves, glass, cross-quad vegetation, angled wall torches, doors,
 ///     fences, glass panes, iron bars, and fire
@@ -14,7 +14,7 @@ pub const TILE_CLOUD_SENTINEL: u32 = 0xffff_fffeu32
 
 /// 32-byte GPU vertex layout matching the WGSL shader vertex buffer layout.
 /// `packed_color` bit layout:
-///   - bits 0..7:   tint R (0..255, smooth 3x3 biome tint or 255 for untinted)
+///   - bits 0..7:   tint R (0..255, smooth 5x5 biome tint or 255 for untinted)
 ///   - bits 8..15:  tint G (0..255)
 ///   - bits 16..23: tint B (0..255)
 ///   - bits 24..31: shade_ao (0..255 = directional shade * AO)
@@ -262,14 +262,6 @@ priv fn ao_factor(ao: u8) -> f32 {
     1.00f32
 }
 
-priv fn ao_rank(ao: u8) -> u32 {
-    if ao == 4u8 { return 0u32 }
-    if ao == 0u8 { return 1u32 }
-    if ao == 1u8 { return 2u32 }
-    if ao == 2u8 { return 3u32 }
-    4u32
-}
-
 /// Exact Vanilla 1.21.1 `ClientLevel.getShade(Direction, true)` cardinal face multipliers:
 /// `up=1.0`, `north/south=0.8`, `east/west=0.6`, `down=0.5`, unshaded cross=`1.0`.
 pub fn face_directional_shade(face_dir: u32) -> f32 {
@@ -344,13 +336,8 @@ priv fn push_lit_quad_uv4_ao(
     verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: uv1.0, v: uv1.1, tile_id, packed_color: c1, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s1, b1) })
     verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: uv2.0, v: uv2.1, tile_id, packed_color: c2, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s2, b2) })
     verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: uv3.0, v: uv3.1, tile_id, packed_color: c3, packed_meta: pack_vertex_meta(face_dir, render_pass, true, s3, b3) })
-    if ao0 + ao2 < ao1 + ao3 {
-        inds.push(base + 1u32); inds.push(base + 2u32); inds.push(base + 3u32)
-        inds.push(base + 1u32); inds.push(base + 3u32); inds.push(base)
-    } else {
-        inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
-        inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
-    }
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
 }
 
 /// `LecternRenderer.render`: the book at `(0.5, 1.0625, 0.5)`, turned by `-yaw`, tipped `67.5`
@@ -432,23 +419,10 @@ priv fn push_lit_quad(
     verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id, packed_color: c2, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky2, blk2) })
     verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id, packed_color: c3, packed_meta: pack_vertex_meta(face_dir, render_pass, direct_uv, sky3, blk3) })
 
-    let s02: u32 = ao_rank(ao0) * 64u32 + sky0.to_u32() + ao_rank(ao2) * 64u32 + sky2.to_u32()
-    let s13: u32 = ao_rank(ao1) * 64u32 + sky1.to_u32() + ao_rank(ao3) * 64u32 + sky3.to_u32()
-    if s02 < s13 {
-        inds.push(base + 1u32)
-        inds.push(base + 2u32)
-        inds.push(base + 3u32)
-        inds.push(base + 1u32)
-        inds.push(base + 3u32)
-        inds.push(base)
-    } else {
-        inds.push(base)
-        inds.push(base + 1u32)
-        inds.push(base + 2u32)
-        inds.push(base)
-        inds.push(base + 2u32)
-        inds.push(base + 3u32)
-    }
+    // Vanilla draws every quad as 0-1-2 and 0-2-3, however its corners are shaded.
+    // @derived com/mojang/blaze3d/vertex/VertexFormat$Mode.QUADS
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
 }
 
 priv fn mask_same_cell(a: CellMask, b: CellMask) -> bool {
@@ -560,110 +534,91 @@ pub fn pack_indices_bytes(inds: [u32]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Self-contained meshing work item for one `16x16x16` world section plus 6 neighbor boundary
-/// slices (blocks + sky light + block light) AND a `4x6x6` (`144`-cell) cross-chunk biome
-/// neighborhood for seamless 3x3 biome colormap blending across chunk borders!
+/// Blocks copied around a section on every side: a face's corner shade looks two blocks out.
+priv const JOB_PAD: i64 = 2i64
+priv const JOB_SPAN: i64 = 20i64
+priv const JOB_CELLS: u64 = 8_000u64
+
+/// Everything one `16x16x16` section is meshed from: its own blocks and light with two blocks around them
+/// (edges and corners included, as vanilla's `RenderChunkRegion` has), and the biome of each block column.
 pub struct SectionMeshJob {
     pub key: SectionKey
-    pub chunk: Chunk
     pub cull_buried_dark_caves: bool
-    pub biome_grid: Vec<u8> // 144 bytes: 4 Y-quarts x 6 Z-quarts (-1..=4) x 6 X-quarts (-1..=4)
-    pub pos_y: Vec<u16>
-    pub neg_y: Vec<u16>
-    pub pos_x: Vec<u16>
-    pub neg_x: Vec<u16>
-    pub pos_z: Vec<u16>
-    pub neg_z: Vec<u16>
-    pub pos_y_sky: Vec<u8>
-    pub neg_y_sky: Vec<u8>
-    pub pos_x_sky: Vec<u8>
-    pub neg_x_sky: Vec<u8>
-    pub pos_z_sky: Vec<u8>
-    pub neg_z_sky: Vec<u8>
-    pub pos_y_blk: Vec<u8>
-    pub neg_y_blk: Vec<u8>
-    pub pos_x_blk: Vec<u8>
-    pub neg_x_blk: Vec<u8>
-    pub pos_z_blk: Vec<u8>
-    pub neg_z_blk: Vec<u8>
+    /// `JOB_SPAN` cubed, x fastest, then z, then y.
+    pub states: Vec<u16>
+    /// Sky light in the low four bits, block light in the high four.
+    pub light: Vec<u8>
+    /// Which of the nine columns around are loaded, bit `(dz + 1) * 3 + dx + 1`.
+    pub loaded: u32
+    /// One biome for all of it, or one for each block `blend_biome_tint` may ask for.
+    pub biomes: Vec<u8>
 }
 
+@inline
+priv fn job_index(x: i64, y: i64, z: i64) -> u64 {
+    (((y + JOB_PAD) * JOB_SPAN + z + JOB_PAD) * JOB_SPAN + x + JOB_PAD).to_u64()
+}
+
+@inline
 priv fn section_job_get_state(job: SectionMeshJob, x: i64, y: i64, z: i64) -> u16 {
-    if x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16 {
-        return job.chunk.get(x, y, z)
-    }
-    if y == 16 && x >= 0 && x < 16 && z >= 0 && z < 16 {
-        if job.pos_y.len() == 256u64 { return job.pos_y[(z * 16 + x).to_u64()] }
-        return STATE_AIR
-    }
-    if y == -1 && x >= 0 && x < 16 && z >= 0 && z < 16 {
-        if job.neg_y.len() == 256u64 { return job.neg_y[(z * 16 + x).to_u64()] }
-        return STATE_AIR
-    }
-    if x == 16 && y >= 0 && y < 16 && z >= 0 && z < 16 {
-        if job.pos_x.len() == 256u64 { return job.pos_x[(y * 16 + z).to_u64()] }
-        return STATE_AIR
-    }
-    if x == -1 && y >= 0 && y < 16 && z >= 0 && z < 16 {
-        if job.neg_x.len() == 256u64 { return job.neg_x[(y * 16 + z).to_u64()] }
-        return STATE_AIR
-    }
-    if z == 16 && x >= 0 && x < 16 && y >= 0 && y < 16 {
-        if job.pos_z.len() == 256u64 { return job.pos_z[(y * 16 + x).to_u64()] }
-        return STATE_AIR
-    }
-    if z == -1 && x >= 0 && x < 16 && y >= 0 && y < 16 {
-        if job.neg_z.len() == 256u64 { return job.neg_z[(y * 16 + x).to_u64()] }
-        return STATE_AIR
-    }
-    STATE_AIR
+    job.states[job_index(x, y, z)]
 }
 
+@inline
 priv fn section_job_get_light(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u8, u8) {
-    if x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16 {
-        return (job.chunk.get_sky_light(x, y, z), job.chunk.get_block_light(x, y, z))
+    let l = job.light[job_index(x, y, z)]
+    (l & 15u8, l >> 4u8)
+}
+
+priv fn section_job_tint(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64, tint_mode: u8) -> (u8, u8, u8) {
+    blend_biome_tint(job.biomes.view_of(), reg.biomes, job.key.cx.to_i64() * 16i64, job.key.cz.to_i64() * 16i64, x, y, z, tint_mode)
+}
+
+/// Whether the column holding `(x, z)` is loaded.
+priv fn section_job_loaded(job: SectionMeshJob, x: i64, z: i64) -> bool {
+    let dx: u32 = if x < 0 { 0u32 } else if x > 15 { 2u32 } else { 1u32 }
+    let dz: u32 = if z < 0 { 0u32 } else if z > 15 { 2u32 } else { 1u32 }
+    ((job.loaded >> (dz * 3u32 + dx)) & 1u32) == 1u32
+}
+
+/// The part of the job's cells, along one axis, that the section `d` away fills.
+priv fn job_span_of(d: i32) -> (i64, i64) {
+    if d < 0 { return (-JOB_PAD, 0i64) }
+    if d > 0 { return (16i64, 16i64 + JOB_PAD) }
+    (0i64, 16i64)
+}
+
+priv fn copy_section_into(mut states: Vec<u16>, mut light: Vec<u8>, c: Chunk, dx: i32, dy: i32, dz: i32) {
+    let (x0, x1) = job_span_of(dx)
+    let (y0, y1) = job_span_of(dy)
+    let (z0, z1) = job_span_of(dz)
+    for y in y0..y1 {
+        for z in z0..z1 {
+            let from = chunk_index((x0 & 15i64).to_u64(), (y & 15i64).to_u64(), (z & 15i64).to_u64())
+            let to = job_index(x0, y, z)
+            for i in 0u64..(x1 - x0).to_u64() {
+                states[to + i] = c.get_idx(from + i)
+                light[to + i] = c.get_sky_idx(from + i) | (c.get_blk_idx(from + i) << 4u8)
+            }
+        }
     }
-    if y == 16 && x >= 0 && x < 16 && z >= 0 && z < 16 {
-        let idx = (z * 16 + x).to_u64()
-        let s = if job.pos_y_sky.len() == 256u64 { job.pos_y_sky[idx] } else { 15u8 }
-        let b = if job.pos_y_blk.len() == 256u64 { job.pos_y_blk[idx] } else { 0u8 }
-        return (s, b)
+}
+
+/// A job for one section with open air and full sky light all around it.
+pub fn SectionMeshJob.alone(chunk: Chunk) -> SectionMeshJob {
+    let states: Vec<u16> = Vec.filled<u16>(JOB_CELLS, STATE_AIR)
+    let light: Vec<u8> = Vec.filled<u8>(JOB_CELLS, 15u8)
+    copy_section_into(mut states, mut light, chunk, 0, 0, 0)
+    SectionMeshJob {
+        key: SectionKey { cx: 0, sy: 0, cz: 0 }, cull_buried_dark_caves: false,
+        states, light, loaded: 16u32, biomes: [BIOME_PLAINS],
     }
-    if y == -1 && x >= 0 && x < 16 && z >= 0 && z < 16 {
-        let idx = (z * 16 + x).to_u64()
-        let fallback_sky: u8 = if job.key.sy <= OVERWORLD_MIN_SECTION_Y { 0u8 } else { 15u8 }
-        let s = if job.neg_y_sky.len() == 256u64 { job.neg_y_sky[idx] } else { fallback_sky }
-        let b = if job.neg_y_blk.len() == 256u64 { job.neg_y_blk[idx] } else { 0u8 }
-        return (s, b)
-    }
-    if x == 16 && y >= 0 && y < 16 && z >= 0 && z < 16 {
-        let idx = (y * 16 + z).to_u64()
-        let s = if job.pos_x_sky.len() == 256u64 { job.pos_x_sky[idx] } else { 15u8 }
-        let b = if job.pos_x_blk.len() == 256u64 { job.pos_x_blk[idx] } else { 0u8 }
-        return (s, b)
-    }
-    if x == -1 && y >= 0 && y < 16 && z >= 0 && z < 16 {
-        let idx = (y * 16 + z).to_u64()
-        let s = if job.neg_x_sky.len() == 256u64 { job.neg_x_sky[idx] } else { 15u8 }
-        let b = if job.neg_x_blk.len() == 256u64 { job.neg_x_blk[idx] } else { 0u8 }
-        return (s, b)
-    }
-    if z == 16 && x >= 0 && x < 16 && y >= 0 && y < 16 {
-        let idx = (y * 16 + x).to_u64()
-        let s = if job.pos_z_sky.len() == 256u64 { job.pos_z_sky[idx] } else { 15u8 }
-        let b = if job.pos_z_blk.len() == 256u64 { job.pos_z_blk[idx] } else { 0u8 }
-        return (s, b)
-    }
-    if z == -1 && x >= 0 && x < 16 && y >= 0 && y < 16 {
-        let idx = (y * 16 + x).to_u64()
-        let s = if job.neg_z_sky.len() == 256u64 { job.neg_z_sky[idx] } else { 15u8 }
-        let b = if job.neg_z_blk.len() == 256u64 { job.neg_z_blk[idx] } else { 0u8 }
-        return (s, b)
-    }
-    let cx = if x < 0 { 0 } else if x > 15 { 15 } else { x }
-    let cy = if y < 0 { 0 } else if y > 15 { 15 } else { y }
-    let cz = if z < 0 { 0 } else if z > 15 { 15 } else { z }
-    (job.chunk.get_sky_light(cx, cy, cz), job.chunk.get_block_light(cx, cy, cz))
+}
+
+/// Ice and slime: see-through, but `HalfTransparentBlock` leaves them as dark and as blocking as stone.
+/// @derived net/minecraft/world/level/block/HalfTransparentBlock & net/minecraft/world/level/block/Blocks
+priv fn is_half_transparent_cube(st: u16) -> bool {
+    st == 5_780u16 || st == 10_364u16 || (st >= 12_539u16 && st <= 12_542u16)
 }
 
 /// True when a block has Vanilla `BlockBehaviour.getShadeBrightness == 0.2f` (full-collision
@@ -672,64 +627,105 @@ priv fn section_job_get_light(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u
 priv fn block_casts_ao_shade(reg: BakedRegistry, st: u16) -> bool {
     let m = reg.model_for_state(st)
     m.is_opaque_occluder || (m.render_pass == PASS_CUTOUT && m.shape_kind == SHAPE_FULL_CUBE && m.light_opacity > 0u8)
+        || is_half_transparent_cube(st)
 }
 
-/// Computes Vanilla Minecraft 1.21.1 `ModelBlockRenderer$AmbientOcclusionFace.calculate`
-/// 4-sample smooth per-vertex AO (`0.20..1.00`) + 4-neighbor averaged SkyLight and BlockLight.
+/// `emissiveRendering`: a magma block, and a sculk sensor while it is triggered, are drawn at full brightness.
+/// @derived net/minecraft/world/level/block/Blocks
+priv fn is_emissive_state(st: u16) -> bool {
+    st == 12_543u16 || (st >= 22_319u16 && st < 22_799u16 && ((st - 22_319u16) >> 1u16) % 3u16 == 1u16)
+}
+
+/// The light a face takes from a cell: a block that glows counts as at least its own glow.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getLightColor
+priv fn section_job_light_color(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64) -> (u32, u32) {
+    let st = section_job_get_state(job, x, y, z)
+    if is_emissive_state(st) { return (15u32, 15u32) }
+    let (sky, blk) = section_job_get_light(job, x, y, z)
+    let glow = if is_air_state(st) { 0u8 } else { reg.model_for_state(st).light_emission }
+    (sky.to_u32(), (if glow > blk { glow } else { blk }).to_u32())
+}
+
+@derive(Copy)
+priv struct AoSample {
+    dark: u8
+    sky: u32
+    blk: u32
+}
+
+priv fn ao_sample(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64) -> AoSample {
+    let (sky, blk) = section_job_light_color(job, reg, x, y, z)
+    AoSample { dark: if block_casts_ao_shade(reg, section_job_get_state(job, x, y, z)) { 1u8 } else { 0u8 }, sky, blk }
+}
+
+priv fn ao_view_blocking(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64) -> bool {
+    let st = section_job_get_state(job, x, y, z)
+    reg.is_opaque_occluder(st) || is_half_transparent_cube(st)
+}
+
+/// The shade and light of a face's four corners, in the order `(-u, -v), (-u, +v), (+u, +v), (+u, -v)`.
+/// `b` is the cell the face looks into (the block's own for an inset face) and `centre` the cell its
+/// middle is lit from. A corner's diagonal is hidden when the two cells beside it, one step further out,
+/// block the view; vanilla then counts its first side cell again.
 /// @derived net/minecraft/client/renderer/block/ModelBlockRenderer$AmbientOcclusionFace.calculate
-priv fn compute_smooth_corner(
+priv fn compute_ao_face(
     job: SectionMeshJob,
     reg: BakedRegistry,
-    nx: i64, ny: i64, nz: i64,
-    du_x: i64, du_y: i64, du_z: i64,
-    dv_x: i64, dv_y: i64, dv_z: i64,
-) -> (u8, u8, u8) {
-    let c_st = section_job_get_state(job, nx, ny, nz)
-    let s1_st = section_job_get_state(job, nx + du_x, ny + du_y, nz + du_z)
-    let s2_st = section_job_get_state(job, nx + dv_x, ny + dv_y, nz + dv_z)
-    let s1_occ = reg.is_opaque_occluder(s1_st)
-    let s2_occ = reg.is_opaque_occluder(s2_st)
-    let c_shade = block_casts_ao_shade(reg, c_st)
-    let s1_shade = block_casts_ao_shade(reg, s1_st)
-    let s2_shade = block_casts_ao_shade(reg, s2_st)
-    let diag_st = if s1_occ && s2_occ { s1_st } else { section_job_get_state(job, nx + du_x + dv_x, ny + du_y + dv_y, nz + du_z + dv_z) }
-    let diag_shade = if s1_occ && s2_occ { s1_shade } else { block_casts_ao_shade(reg, diag_st) }
-    let occ_cnt: u8 = (if c_shade { 1u8 } else { 0u8 })
-        + (if s1_shade { 1u8 } else { 0u8 })
-        + (if s2_shade { 1u8 } else { 0u8 })
-        + (if diag_shade { 1u8 } else { 0u8 })
-    let ao: u8 = if occ_cnt == 0u8 { 3u8 }
-        else if occ_cnt == 1u8 { 2u8 }
-        else if occ_cnt == 2u8 { 1u8 }
-        else if occ_cnt == 3u8 { 0u8 }
-        else { 4u8 }
+    b: (i64, i64, i64),
+    centre: (i64, i64, i64),
+    face_dir: u32,
+    u: (i64, i64, i64),
+    v: (i64, i64, i64),
+) -> [(u8, u8, u8); 4] {
+    let (fx, fy, fz) = neighbor_offset_for_dir(face_dir)
+    // `AdjacencyInfo.corners[0]`: down west, up east, north up, south west, west up, east down.
+    let first: (i64, i64, i64) = if face_dir == 0u32 { (1, 0, 0) }
+        else if face_dir == 1u32 || face_dir == 4u32 { (-1, 0, 0) }
+        else if face_dir == 2u32 { (0, -1, 0) }
+        else { (0, 1, 0) }
 
-    let c_occ = reg.is_opaque_occluder(diag_st)
-    let (cs, cb) = section_job_get_light(job, nx, ny, nz)
-    let sky_sum: f32 = cs.to_f32()
-    let blk_sum: f32 = cb.to_f32()
-    let samples: f32 = 1.0f32
+    let c = ao_sample(job, reg, b.0, b.1, b.2)
+    let (csky, cblk) = section_job_light_color(job, reg, centre.0, centre.1, centre.2)
+    c.sky = csky
+    c.blk = cblk
 
-    if !s1_occ {
-        let (ls, lb) = section_job_get_light(job, nx + du_x, ny + du_y, nz + du_z)
-        sky_sum += ls.to_f32()
-        blk_sum += lb.to_f32()
-        samples += 1.0f32
-    }
-    if !s2_occ {
-        let (ls, lb) = section_job_get_light(job, nx + dv_x, ny + dv_y, nz + dv_z)
-        sky_sum += ls.to_f32()
-        blk_sum += lb.to_f32()
-        samples += 1.0f32
-    }
-    if !(s1_occ && s2_occ) && !c_occ {
-        let (ls, lb) = section_job_get_light(job, nx + du_x + dv_x, ny + du_y + dv_y, nz + du_z + dv_z)
-        sky_sum += ls.to_f32()
-        blk_sum += lb.to_f32()
-        samples += 1.0f32
+    let sides: [(i64, i64, i64); 4] = [(-u.0, -u.1, -u.2), u, (-v.0, -v.1, -v.2), v]
+    let near: [AoSample; 4] = [c; 4]
+    let hides: [bool; 4] = [false; 4]
+    let first_i: u64 = 0u64
+    for i in 0u64..4u64 {
+        let (x, y, z) = (b.0 + sides[i].0, b.1 + sides[i].1, b.2 + sides[i].2)
+        near[i] = ao_sample(job, reg, x, y, z)
+        hides[i] = ao_view_blocking(job, reg, x + fx, y + fy, z + fz)
+        if sides[i].0 == first.0 && sides[i].1 == first.1 && sides[i].2 == first.2 { first_i = i }
     }
 
-    (ao, vanilla_light_to_u8(sky_sum / samples), vanilla_light_to_u8(blk_sum / samples))
+    let out: [(u8, u8, u8); 4] = [(0u8, 0u8, 0u8); 4]
+    let picks: [(u64, u64); 4] = [(0u64, 2u64), (0u64, 3u64), (1u64, 3u64), (1u64, 2u64)]
+    for k in 0u64..4u64 {
+        let (i, j) = picks[k]
+        let diag = if hides[i] && hides[j] {
+            near[first_i]
+        } else {
+            ao_sample(job, reg, b.0 + sides[i].0 + sides[j].0, b.1 + sides[i].1 + sides[j].1, b.2 + sides[i].2 + sides[j].2)
+        }
+        let dark = c.dark + near[i].dark + near[j].dark + diag.dark
+        let around: [AoSample; 3] = [near[i], near[j], diag]
+        // `blend`: a sample with no light at all counts as the middle one.
+        let sky: u32 = c.sky
+        let blk: u32 = c.blk
+        for s in 0u64..3u64 {
+            let unlit = around[s].sky == 0u32 && around[s].blk == 0u32
+            sky += if unlit { c.sky } else { around[s].sky }
+            blk += if unlit { c.blk } else { around[s].blk }
+        }
+        out[k] = (
+            if dark == 4u8 { 4u8 } else { 3u8 - dark },
+            vanilla_light_to_u8(sky.to_f32() / 4.0f32),
+            vanilla_light_to_u8(blk.to_f32() / 4.0f32),
+        )
+    }
+    out
 }
 
 /// Resolves the effective Vanilla state ID for visual meshing (e.g. grass under snow -> snowy grass side).
@@ -932,8 +928,16 @@ priv fn resolve_multipart_props_with_neighbors(
 }
 
 /// Emits one Mojang JSON `BakedElement` cuboid with full element-level & blockstate `(x, y)`
-/// 3D rotations, rotated culling/lighting normals, and smooth 3x3 biome tinting!
+/// 3D rotations, rotated culling/lighting normals, and smooth 5x5 biome tinting!
 /// @derived net/minecraft/client/renderer/block/model/FaceBakery.bakeQuad & net/minecraft/world/level/block/IronBarsBlock.skipRendering
+/// `4 / atlasSize` for vanilla's 1024-wide block atlas.
+/// @derived net/minecraft/client/renderer/texture/TextureAtlasSprite.uvShrinkRatio
+const UV_SHRINK: f32 = 0.00390625f32
+
+priv fn shrink_uv(uv: (f32, f32), mid: (f32, f32)) -> (f32, f32) {
+    (uv.0 + (mid.0 - uv.0) * UV_SHRINK, uv.1 + (mid.1 - uv.1) * UV_SHRINK)
+}
+
 priv fn emit_baked_element(
     job: SectionMeshJob,
     reg: BakedRegistry,
@@ -1021,7 +1025,7 @@ priv fn emit_baked_element(
             }
             (age * 32u8, 255u8 - age * 8u8, age * 4u8)
         } else {
-            blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, tm_low)
+            section_job_tint(job, reg, bx, by, bz, tm_low)
         }
 
         let (p0, p1, p2, p3) = if fdir == 0u32 {
@@ -1090,6 +1094,11 @@ priv fn emit_baked_element(
             (r0, r1, r2, r3, (bf.u0, bf.v0), (bf.u0, bf.v1), (bf.u1, bf.v1), (bf.u1, bf.v0))
         }
 
+        // Vanilla draws each face's texture a 256th smaller, about the middle of its own part.
+        // @derived net/minecraft/client/renderer/block/model/FaceBakery.bakeQuad
+        let mid = ((uv0.0 + uv2.0) * 0.5f32, (uv0.1 + uv2.1) * 0.5f32)
+        uv0 = shrink_uv(uv0, mid); uv1 = shrink_uv(uv1, mid); uv2 = shrink_uv(uv2, mid); uv3 = shrink_uv(uv3, mid)
+
         // Exact Vanilla `ModelBlockRenderer.tesselateBlock` (`bc 0..27`): use smooth AO only when
         // `emissive == 0`, `el.shade`, AND `BakedModel.useAmbientOcclusion()` (`(rot_axis & 0x20) == 0`).
         let use_ao = (el.rot_axis & 0x20u8) == 0u8
@@ -1101,22 +1110,15 @@ priv fn emit_baked_element(
             } else {
                 (1, 0, 0, 0, 1, 0)
             }
-            let nx = if on_boundary { bx + ndx } else { bx }
-            let ny = if on_boundary { by + ndy } else { by }
-            let nz = if on_boundary { bz + ndz } else { bz }
-            let (ac00, sc00, bc00) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz, -vx, -vy, -vz)
-            let (ac01, sc01, bc01) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz,  vx,  vy,  vz)
-            let (ac10, sc10, bc10) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz, -vx, -vy, -vz)
-            let (ac11, sc11, bc11) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz,  vx,  vy,  vz)
-            let a00 = ao_factor(ac00); let a01 = ao_factor(ac01); let a10 = ao_factor(ac10); let a11 = ao_factor(ac11)
-            let s00 = if sc00 > s8 || on_boundary { sc00.to_f32() } else { s8.to_f32() }
-            let s01 = if sc01 > s8 || on_boundary { sc01.to_f32() } else { s8.to_f32() }
-            let s10 = if sc10 > s8 || on_boundary { sc10.to_f32() } else { s8.to_f32() }
-            let s11 = if sc11 > s8 || on_boundary { sc11.to_f32() } else { s8.to_f32() }
-            let b00 = if bc00 > b8 || on_boundary { bc00.to_f32() } else { b8.to_f32() }
-            let b01 = if bc01 > b8 || on_boundary { bc01.to_f32() } else { b8.to_f32() }
-            let b10 = if bc10 > b8 || on_boundary { bc10.to_f32() } else { b8.to_f32() }
-            let b11 = if bc11 > b8 || on_boundary { bc11.to_f32() } else { b8.to_f32() }
+            // A whole block's face looks into the next cell even where its model is inset (`calculateShape`).
+            let outward = on_boundary || block_casts_ao_shade(reg, section_job_get_state(job, bx, by, bz))
+            let next = (bx + ndx, by + ndy, bz + ndz)
+            let base = if outward { next } else { (bx, by, bz) }
+            let centre = if outward || !reg.is_opaque_occluder(section_job_get_state(job, next.0, next.1, next.2)) { next } else { base }
+            let c = compute_ao_face(job, reg, base, centre, rot_dir, (ux, uy, uz), (vx, vy, vz))
+            let a00 = ao_factor(c[0u64].0); let a01 = ao_factor(c[1u64].0); let a11 = ao_factor(c[2u64].0); let a10 = ao_factor(c[3u64].0)
+            let s00 = c[0u64].1.to_f32(); let s01 = c[1u64].1.to_f32(); let s11 = c[2u64].1.to_f32(); let s10 = c[3u64].1.to_f32()
+            let b00 = c[0u64].2.to_f32(); let b01 = c[1u64].2.to_f32(); let b11 = c[2u64].2.to_f32(); let b10 = c[3u64].2.to_f32()
             let (su0, sv0) = elem_corner_uv_st(q0, wx, wy, wz, rot_dir)
             let (su1, sv1) = elem_corner_uv_st(q1, wx, wy, wz, rot_dir)
             let (su2, sv2) = elem_corner_uv_st(q2, wx, wy, wz, rot_dir)
@@ -1170,6 +1172,35 @@ priv fn emit_element_slice_to_pass(
     }
 }
 
+/// Quads from `first` on, shaded as blocks, take an entity's two diffuse lights by their normal instead.
+/// @derived assets/minecraft/shaders/core/rendertype_entity_cutout.vsh
+priv fn light_quads_as_entity(mut verts: Vec<Vertex>, first: u64) {
+    let i = first
+    while i + 3u64 < verts.len() {
+        let (a, b, c) = (verts[i], verts[i + 1u64], verts[i + 2u64])
+        // A whole cube carries its shade in the fourth byte, any other box in its colour.
+        let apart = (a.packed_color >> 24u32) != 255u32
+        let was = if apart { 1.0f32 } else { face_directional_shade(a.packed_meta & 7u32) }
+        let lit = vanilla_entity_mix_light_f32((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z))
+        for k in i..i + 4u64 {
+            let v = verts[k]
+            let r = scale_channel(v.packed_color & 255u32, was, lit)
+            let g = scale_channel((v.packed_color >> 8u32) & 255u32, was, lit)
+            let bl = scale_channel((v.packed_color >> 16u32) & 255u32, was, lit)
+            v.packed_color = 0xff00_0000u32 | r | (g << 8u32) | (bl << 16u32)
+            verts[k] = v
+        }
+        i += 4u64
+    }
+}
+
+/// A colour channel with its block shade taken off (a face drawn without shade is already whole) and `lit` put on.
+priv fn scale_channel(c: u32, was: f32, lit: f32) -> u32 {
+    let whole = c.to_f32() / was
+    let v = (if whole > 255.0f32 { 255.0f32 } else { whole }) * lit + 0.5f32
+    if v > 255.0f32 { 255u32 } else { v.to_u32() }
+}
+
 /// Appends the baked model of `state_id` as part of an entity: meshed alone, then carried from the unit
 /// block at the origin through `pose` and lit with the entity's own light (`BlockRenderDispatcher.renderSingleBlock`).
 /// @derived net/minecraft/client/renderer/block/BlockRenderDispatcher.renderSingleBlock
@@ -1181,15 +1212,7 @@ pub fn append_posed_block_model(
     }
     let chunk = Chunk.new_empty()
     chunk.set(8, 8, 8, state_id)
-    let meshes = mesh_section_job(SectionMeshJob {
-        key: SectionKey { cx: 0, sy: 0, cz: 0 },
-        chunk,
-        cull_buried_dark_caves: false,
-        biome_grid: Vec.filled<u8>(JOB_BIOME_GRID_SIZE, BIOME_PLAINS),
-        pos_y: [], neg_y: [], pos_x: [], neg_x: [], pos_z: [], neg_z: [],
-        pos_y_sky: [], neg_y_sky: [], pos_x_sky: [], neg_x_sky: [], pos_z_sky: [], neg_z_sky: [],
-        pos_y_blk: [], neg_y_blk: [], pos_x_blk: [], neg_x_blk: [], pos_z_blk: [], neg_z_blk: [],
-    }, reg)
+    let meshes = mesh_section_job(SectionMeshJob.alone(chunk), reg)
     let parts: [ChunkMesh; 2] = [meshes.opaque, meshes.cutout]
     let quads: u64 = 0u64
     for pi in 0u64..parts.len() {
@@ -1203,6 +1226,7 @@ pub fn append_posed_block_model(
             v.packed_meta = (v.packed_meta & 255u32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
             verts.push(v)
         }
+        light_quads_as_entity(mut verts, base.to_u64())
         for ii in 0u64..parts[pi].indices.len() { inds.push(parts[pi].indices[ii] + base) }
         quads += parts[pi].greedy_quads
     }
@@ -1210,7 +1234,7 @@ pub fn append_posed_block_model(
 }
 
 /// Meshes one `SectionMeshJob` into 3 separate GPU passes (`opaque`, `cutout`, `translucent`)
-/// in world-space coordinates `(cx*16, sy*16, cz*16)` with smooth 3x3 biome blending,
+/// in world-space coordinates `(cx*16, sy*16, cz*16)` with smooth 5x5 biome blending,
 /// smooth SkyLight/BlockLight + AO, rotated variants, and multipart models!
 pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshes {
     let ox: f32 = (job.key.cx * 16).to_f32()
@@ -1259,7 +1283,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let (bx, by, bz, nx, ny, nz, ux, uy, uz, vx, vy, vz) = coords
 
                     let idx: u64 = (vi * 16 + ui).to_u64()
-                    let raw_st = job.chunk.get(bx, by, bz)
+                    let raw_st = section_job_get_state(job, bx, by, bz)
                     if is_air_state(raw_st) {
                         mask[idx] = empty_mask()
                         continue
@@ -1293,14 +1317,11 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     // Exact Vanilla 1.21.1 `ModelBlockRenderer.tesselateBlock` (bc 7..27):
                     // `useAmbientOcclusion = Minecraft.useAmbientOcclusion() && state.getLightEmission() == 0 && model.useAmbientOcclusion()`
                     let (ao0, s0, b0, ao1, s1, b1, ao2, s2, b2, ao3, s3, b3) = if m.light_emission == 0u8 {
-                        let (a0, ls0, lb0) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz, -vx, -vy, -vz)
-                        let (a1, ls1, lb1) = compute_smooth_corner(job, reg, nx, ny, nz, -ux, -uy, -uz,  vx,  vy,  vz)
-                        let (a2, ls2, lb2) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz,  vx,  vy,  vz)
-                        let (a3, ls3, lb3) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz, -vx, -vy, -vz)
-                        (a0, ls0, lb0, a1, ls1, lb1, a2, ls2, lb2, a3, ls3, lb3)
+                        let c = compute_ao_face(job, reg, (nx, ny, nz), (nx, ny, nz), face_dir, (ux, uy, uz), (vx, vy, vz))
+                        (c[0u64].0, c[0u64].1, c[0u64].2, c[1u64].0, c[1u64].1, c[1u64].2, c[2u64].0, c[2u64].1, c[2u64].2, c[3u64].0, c[3u64].1, c[3u64].2)
                     } else {
                         let (ns, nb) = section_job_get_light(job, nx, ny, nz)
-                        let fs = vanilla_light_to_u8(ns.to_f32())
+                        let fs = if is_emissive_state(raw_st) { 255u8 } else { vanilla_light_to_u8(ns.to_f32()) }
                         let fb = vanilla_light_to_u8(nb.to_f32())
                         (3u8, fs, fb, 3u8, fs, fb, 3u8, fs, fb, 3u8, fs, fb)
                     }
@@ -1320,17 +1341,17 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     if m.render_pass == PASS_CUTOUT { cut_raw += 1u64 } else if m.render_pass == PASS_TRANSLUCENT { tr_raw += 1u64 } else { op_raw += 1u64 }
                     let tile = m.face_tile(face_dir)
 
-                    // For 2-layer grass_block: top face uses smooth 3x3 biome tint; base side is untinted dirt
-                    // while `overlay_side_tile` emits a smooth 3x3 biome-tinted grass lip in the Cutout pass!
+                    // For 2-layer grass_block: top face uses smooth 5x5 biome tint; base side is untinted dirt
+                    // while `overlay_side_tile` emits a smooth 5x5 biome-tinted grass lip in the Cutout pass!
                     let face_tint_mode = if m.overlay_side_tile != 0u32 {
                         if face_dir == 0u32 { m.tint_mode } else { TINT_NONE }
                     } else {
                         m.tint_mode
                     }
-                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, face_tint_mode)
+                    let (tr, tg, tb) = section_job_tint(job, reg, bx, by, bz, face_tint_mode)
 
                     if m.overlay_side_tile != 0u32 && face_dir >= 2u32 {
-                        let (otr, otg, otb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
+                        let (otr, otg, otb) = section_job_tint(job, reg, bx, by, bz, m.tint_mode)
                         let wx = ox + bx.to_f32()
                         let wy = oy + by.to_f32()
                         let wz = oz + bz.to_f32()
@@ -1347,7 +1368,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         push_lit_quad(
                             mut cut_verts, mut cut_inds, op0, op1, op2, op3,
                             0.0f32, 0.0f32, 1.0f32, 1.0f32,
-                            m.overlay_side_tile, face_dir, PASS_CUTOUT, true, true,
+                            m.overlay_side_tile, face_dir, PASS_CUTOUT, false, true,
                             otr, otg, otb,
                             ao0, ao1, ao2, ao3, s0, s1, s2, s3, fb0, fb1, fb2, fb3,
                         )
@@ -1526,10 +1547,11 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                             else if cell.rot_y == 2u8 { ((1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32)) }
                             else { ((1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32)) }
                         }
+                        let mid = (0.5f32, 0.5f32)
                         push_lit_quad_uv4_ao(
                             mut op_verts, mut op_inds,
                             p0, p1, p2, p3,
-                            uv0, uv1, uv2, uv3,
+                            shrink_uv(uv0, mid), shrink_uv(uv1, mid), shrink_uv(uv2, mid), shrink_uv(uv3, mid),
                             cell.tile_id, face_dir, PASS_OPAQUE, true,
                             tr, tg, tb,
                             ao_factor(cell.ao0), ao_factor(cell.ao1), ao_factor(cell.ao2), ao_factor(cell.ao3),
@@ -1584,7 +1606,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let (bx, by, bz, nx, ny, nz) = coords
                     let idx: u64 = (vi * 16 + ui).to_u64()
-                    let raw_st = job.chunk.get(bx, by, bz)
+                    let raw_st = section_job_get_state(job, bx, by, bz)
                     if is_air_state(raw_st) {
                         smask[idx] = empty_simple_mask()
                         continue
@@ -1613,7 +1635,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let s8 = vanilla_light_to_u8(ns.to_f32())
                     let b8 = vanilla_light_to_u8(eff_blk.to_f32())
-                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
+                    let (tr, tg, tb) = section_job_tint(job, reg, bx, by, bz, m.tint_mode)
                     let tile = m.face_tile(face_dir)
 
                     any_s = true
@@ -1743,7 +1765,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let tb = ((cell.tint_rgb >> 16u32) & 255u32).to_u8()
                     let s8 = cell.sky8
                     let b8 = cell.blk8
-                    let direct = (w == 1 && h == 1)
+                    let direct = w == 1 && h == 1 && face_dir != 0u32
                     let u1_f = if direct { 1.0f32 } else { wf }
                     let v1_f = if direct { 1.0f32 } else { hf }
 
@@ -1793,7 +1815,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
         for bz in 0i64..16i64 {
             let wz = oz + bz.to_f32()
             for bx in 0i64..16i64 {
-                let raw_st = job.chunk.get(bx, by, bz)
+                let raw_st = section_job_get_state(job, bx, by, bz)
                 if is_air_state(raw_st) { continue }
                 let m = reg.model_for_state(raw_st)
                 if m.render_pass == PASS_AIR || m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID {
@@ -1813,7 +1835,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let eff_blk = if m.light_emission > loc_blk { m.light_emission } else { loc_blk }
                     let s8 = vanilla_light_to_u8(loc_sky.to_f32())
                     let b8 = vanilla_light_to_u8(eff_blk.to_f32())
-                    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
+                    let (tr, tg, tb) = section_job_tint(job, reg, bx, by, bz, m.tint_mode)
                     // `block/cross`: 0.8..15.2 px, turned 45 degrees and rescaled by 1/cos(45).
                     let lo = 0.05f32
                     let hi = 0.95f32
@@ -1885,110 +1907,63 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
     }
 }
 
-priv fn extract_y_slice_blocks(sections: Map<SectionKey, Chunk>, key: SectionKey, y: i64) -> (Vec<u16>, Vec<u8>, Vec<u8>) {
-    let .Some(c) = sections.get_view(key) else {
-        return ([], [], [])
-    }
-    let blks: Vec<u16> = Vec.with_capacity(256u64)
-    let skys: Vec<u8> = Vec.with_capacity(256u64)
-    let blkl: Vec<u8> = Vec.with_capacity(256u64)
-    for z in 0i64..16i64 {
-        for x in 0i64..16i64 {
-            let idx = chunk_index(x.to_u64(), y.to_u64(), z.to_u64())
-            blks.push(c.get_idx(idx))
-            skys.push(c.get_sky_idx(idx))
-            blkl.push(c.get_blk_idx(idx))
-        }
-    }
-    (blks, skys, blkl)
-}
-
-priv fn extract_x_slice_blocks(sections: Map<SectionKey, Chunk>, key: SectionKey, x: i64) -> (Vec<u16>, Vec<u8>, Vec<u8>) {
-    let .Some(c) = sections.get_view(key) else {
-        return ([], [], [])
-    }
-    let blks: Vec<u16> = Vec.with_capacity(256u64)
-    let skys: Vec<u8> = Vec.with_capacity(256u64)
-    let blkl: Vec<u8> = Vec.with_capacity(256u64)
-    for y in 0i64..16i64 {
-        for z in 0i64..16i64 {
-            let idx = chunk_index(x.to_u64(), y.to_u64(), z.to_u64())
-            blks.push(c.get_idx(idx))
-            skys.push(c.get_sky_idx(idx))
-            blkl.push(c.get_blk_idx(idx))
-        }
-    }
-    (blks, skys, blkl)
-}
-
-priv fn extract_z_slice_blocks(sections: Map<SectionKey, Chunk>, key: SectionKey, z: i64) -> (Vec<u16>, Vec<u8>, Vec<u8>) {
-    let .Some(c) = sections.get_view(key) else {
-        return ([], [], [])
-    }
-    let blks: Vec<u16> = Vec.with_capacity(256u64)
-    let skys: Vec<u8> = Vec.with_capacity(256u64)
-    let blkl: Vec<u8> = Vec.with_capacity(256u64)
-    for y in 0i64..16i64 {
-        for x in 0i64..16i64 {
-            let idx = chunk_index(x.to_u64(), y.to_u64(), z.to_u64())
-            blks.push(c.get_idx(idx))
-            skys.push(c.get_sky_idx(idx))
-            blkl.push(c.get_blk_idx(idx))
-        }
-    }
-    (blks, skys, blkl)
-}
-
-/// Builds the `4x6x6` (`144`-cell) quart-biome neighborhood for `key` from `key` plus all 8
-/// horizontal neighbor chunk sections so 3x3 biome blending flows seamlessly across chunk borders.
-priv fn build_job_biome_grid(sections: Map<SectionKey, Chunk>, key: SectionKey, center: Chunk) -> Vec<u8> {
-    let grid: Vec<u8> = Vec.filled<u8>(JOB_BIOME_GRID_SIZE, BIOME_PLAINS)
-    for qy in 0u64..4u64 {
-        for qz_s in 0u64..6u64 {
-            let dcz: i32 = if qz_s == 0u64 { -1 } else if qz_s == 5u64 { 1 } else { 0 }
-            let nqz: u64 = if qz_s == 0u64 { 3u64 } else if qz_s == 5u64 { 0u64 } else { qz_s - 1u64 }
-            let cz_clamp: u64 = if qz_s == 0u64 { 0u64 } else if qz_s == 5u64 { 3u64 } else { qz_s - 1u64 }
-            for qx_s in 0u64..6u64 {
-                let dcx: i32 = if qx_s == 0u64 { -1 } else if qx_s == 5u64 { 1 } else { 0 }
-                let nqx: u64 = if qx_s == 0u64 { 3u64 } else if qx_s == 5u64 { 0u64 } else { qx_s - 1u64 }
-                let cx_clamp: u64 = if qx_s == 0u64 { 0u64 } else if qx_s == 5u64 { 3u64 } else { qx_s - 1u64 }
-
-                let kind = if dcx == 0 && dcz == 0 {
-                    center.get_biome_quart(nqx, qy, nqz)
+/// The biomes a section's tints are mixed from: a single one when every quart around agrees, else the
+/// zoomed biome of each block from two columns before the section to two after it.
+/// @derived net/minecraft/world/level/biome/BiomeManager.getBiome
+priv fn build_job_biomes(sections: Map<SectionKey, Chunk>, key: SectionKey, zoom_seed: i64) -> Vec<u8> {
+    let quarts: Vec<u8> = Vec.with_capacity(216u64)
+    let same = true
+    for qy in -1i64..5i64 {
+        for qz in -1i64..5i64 {
+            for qx in -1i64..5i64 {
+                let at = SectionKey { cx: key.cx + (qx >> 2i64).to_i32(), sy: key.sy + (qy >> 2i64).to_i32(), cz: key.cz + (qz >> 2i64).to_i32() }
+                let kind: u8 = if sections.get_view(at) is .Some(c) {
+                    c.get_biome_quart((qx & 3i64).to_u64(), (qy & 3i64).to_u64(), (qz & 3i64).to_u64())
+                } else if sections.get_view(key) is .Some(own) {
+                    let cx = if qx < 0 { 0i64 } else if qx > 3 { 3i64 } else { qx }
+                    let cy = if qy < 0 { 0i64 } else if qy > 3 { 3i64 } else { qy }
+                    let cz = if qz < 0 { 0i64 } else if qz > 3 { 3i64 } else { qz }
+                    own.get_biome_quart(cx.to_u64(), cy.to_u64(), cz.to_u64())
                 } else {
-                    let nkey = SectionKey { cx: key.cx + dcx, sy: key.sy, cz: key.cz + dcz }
-                    if sections.get_view(nkey) is .Some(nc) {
-                        nc.get_biome_quart(nqx, qy, nqz)
-                    } else {
-                        center.get_biome_quart(cx_clamp, qy, cz_clamp)
-                    }
+                    BIOME_PLAINS
                 }
-                grid[job_biome_index(qx_s, qy, qz_s)] = kind
+                quarts.push(kind)
+                if kind != quarts[0u64] { same = false }
             }
         }
     }
-    grid
+    if same { return [quarts[0u64]] }
+    zoom_section_biomes(quarts.view_of(), key.cx.to_i64() * 4i64, key.sy.to_i64() * 4i64, key.cz.to_i64() * 4i64, zoom_seed)
 }
 
-/// Builds a self-contained `SectionMeshJob` for `key` with all 6 cross-section neighbor block/light
-/// slices AND the `4x6x6` cross-chunk biome neighborhood!
-pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey, cull_buried_dark_caves: bool) -> Option<SectionMeshJob> {
-    let .Some(chunk) = sections.lookup(key) else {
-        return .None
+/// Gathers what `key` is meshed from out of the 27 sections around it. `biome_zoom_seed` is the hashed
+/// seed the server names at login, which shapes the borders between biomes.
+/// @derived net/minecraft/client/renderer/chunk/RenderRegionCache.createRegion
+pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey, cull_buried_dark_caves: bool, biome_zoom_seed: i64 = 0i64) -> Option<SectionMeshJob> {
+    if sections.get_view(key) is .None { return .None }
+    let states: Vec<u16> = Vec.filled<u16>(JOB_CELLS, STATE_AIR)
+    let light: Vec<u8> = Vec.filled<u8>(JOB_CELLS, 15u8)
+    let loaded: u32 = 0u32
+    for dy in -1i32..2i32 {
+        for dz in -1i32..2i32 {
+            for dx in -1i32..2i32 {
+                if sections.get_view(SectionKey { cx: key.cx + dx, sy: key.sy + dy, cz: key.cz + dz }) is .Some(c) {
+                    copy_section_into(mut states, mut light, c, dx, dy, dz)
+                    if dy == 0 { loaded = loaded | (1u32 << ((dz + 1) * 3 + dx + 1).to_u32()) }
+                } else if dy < 0 && key.sy <= OVERWORLD_MIN_SECTION_Y {
+                    // Nothing under the world is lit.
+                    let (x0, x1) = job_span_of(dx)
+                    let (z0, z1) = job_span_of(dz)
+                    for y in -JOB_PAD..0i64 {
+                        for z in z0..z1 {
+                            for x in x0..x1 { light[job_index(x, y, z)] = 0u8 }
+                        }
+                    }
+                }
+            }
+        }
     }
-    let biome_grid = build_job_biome_grid(sections, key, chunk)
-    let (pos_y, pos_y_sky, pos_y_blk) = extract_y_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy + 1, cz: key.cz }, 0)
-    let (neg_y, neg_y_sky, neg_y_blk) = extract_y_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy - 1, cz: key.cz }, 15)
-    let (pos_x, pos_x_sky, pos_x_blk) = extract_x_slice_blocks(sections, SectionKey { cx: key.cx + 1, sy: key.sy, cz: key.cz }, 0)
-    let (neg_x, neg_x_sky, neg_x_blk) = extract_x_slice_blocks(sections, SectionKey { cx: key.cx - 1, sy: key.sy, cz: key.cz }, 15)
-    let (pos_z, pos_z_sky, pos_z_blk) = extract_z_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz + 1 }, 0)
-    let (neg_z, neg_z_sky, neg_z_blk) = extract_z_slice_blocks(sections, SectionKey { cx: key.cx, sy: key.sy, cz: key.cz - 1 }, 15)
-    .Some(SectionMeshJob {
-        key, chunk, cull_buried_dark_caves, biome_grid,
-        pos_y, neg_y, pos_x, neg_x, pos_z, neg_z,
-        pos_y_sky, neg_y_sky, pos_x_sky, neg_x_sky, pos_z_sky, neg_z_sky,
-        pos_y_blk, neg_y_blk, pos_x_blk, neg_x_blk, pos_z_blk, neg_z_blk,
-    })
+    .Some(SectionMeshJob { key, cull_buried_dark_caves, states, light, loaded, biomes: build_job_biomes(sections, key, biome_zoom_seed) })
 }
 
 /// Merges a slice of `ChunkMesh`es into one combined GPU mesh with rebased vertex indices.

@@ -238,15 +238,7 @@ pub fn make_test_assets() -> LoadedVanillaAssets {
 }
 
 priv fn test_mesh_single_chunk(move chunk: Chunk, reg: BakedRegistry) -> SectionMeshes {
-    mesh_section_job(SectionMeshJob {
-        key: SectionKey { cx: 0, sy: 0, cz: 0 },
-        chunk,
-        cull_buried_dark_caves: false,
-        biome_grid: Vec.filled<u8>(JOB_BIOME_GRID_SIZE, BIOME_PLAINS),
-        pos_y: [], neg_y: [], pos_x: [], neg_x: [], pos_z: [], neg_z: [],
-        pos_y_sky: [], neg_y_sky: [], pos_x_sky: [], neg_x_sky: [], pos_z_sky: [], neg_z_sky: [],
-        pos_y_blk: [], neg_y_blk: [], pos_x_blk: [], neg_x_blk: [], pos_z_blk: [], neg_z_blk: [],
-    }, reg)
+    mesh_section_job(SectionMeshJob.alone(chunk), reg)
 }
 
 test "mojang json blockstates, parent chains, dynamic 1024x1024 atlas, and HUD/sky sprites load cleanly" {
@@ -729,31 +721,20 @@ test "vanilla 2d hud uses official mojang sprites, survival hearts/hunger/xp, an
     assert hud_chat.vertices.len() > hud_surv.vertices.len()
 }
 
-test "smooth 3x3 biome colormap blending smoothly transitions across biome and chunk borders" {
+test "biome tints average the 5x5 columns around a block, over borders shaped by the seed" {
     let assets = make_test_assets()
     let reg = assets.registry
-
-    // Place chunk (0,0) = BIOME_PLAINS and neighbor chunk (1,0) = BIOME_SWAMP
-    let grid: Vec<u8> = Vec.filled<u8>(JOB_BIOME_GRID_SIZE, BIOME_PLAINS)
-    for qy in 0u64..4u64 {
-        for qz in 0u64..6u64 {
-            grid[job_biome_index(5u64, qy, qz)] = BIOME_SWAMP
-        }
-    }
+    let quarts: Vec<u8> = Vec.filled<u8>(216u64, BIOME_PLAINS)
+    for i in 0u64..216u64 { if i % 6u64 == 5u64 { quarts[i] = BIOME_SWAMP } }
+    let cells = zoom_section_biomes(quarts.view_of(), 0, 0, 0, 0i64)
+    assert cells.len() == 6400u64
     let plains = reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_GRASS)
     let swamp = reg.biomes.tint_for_mode(BIOME_SWAMP, TINT_GRASS)
-    let interior = blend_biome_tint_3x3(grid.view_of(), reg.biomes, 6, 4, 6, TINT_GRASS)
-    let border = blend_biome_tint_3x3(grid.view_of(), reg.biomes, 15, 4, 6, TINT_GRASS)
-
-    assert interior.0 == plains.0 && interior.1 == plains.1 && interior.2 == plains.2
-    // Border at x=15 blends 6 plains samples + 3 swamp samples -> strictly between plains and swamp!
+    assert blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 6, 4, 6, TINT_GRASS) == plains
+    let border = blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 15, 4, 6, TINT_GRASS)
     assert border.1 < plains.1 && border.1 > swamp.1
-
-    // Water tint also blends smoothly between plains (#3F76E4) and swamp (#617B64)!
-    let w_plains = reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_WATER)
-    let w_swamp = reg.biomes.tint_for_mode(BIOME_SWAMP, TINT_WATER)
-    let w_border = blend_biome_tint_3x3(grid.view_of(), reg.biomes, 15, 4, 6, TINT_WATER)
-    assert w_border.2 < w_plains.2 && w_border.2 > w_swamp.2
+    let water = blend_biome_tint(cells.view_of(), reg.biomes, 0, 0, 15, 4, 6, TINT_WATER)
+    assert water.2 < reg.biomes.tint_for_mode(BIOME_PLAINS, TINT_WATER).2 && water.2 > reg.biomes.tint_for_mode(BIOME_SWAMP, TINT_WATER).2
 }
 
 test "cross-chunk horizontal skylight and blocklight BFS propagate seamlessly across chunk edges" {
@@ -863,7 +844,7 @@ test "vanilla mob UV-box renderer builds all 10 mobs (including villager, iron g
     world.upsert_entity(RemoteEntity { entity_id: 2, entity_type: ENTITY_TYPE_PIG, x: 4.0, y: 64.0, z: 2.0, yaw_deg: 45.0f32, pitch_deg: 0.0f32, head_yaw_deg: 45.0f32, walk_phase: 1.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
     world.upsert_entity(RemoteEntity { entity_id: 3, entity_type: ENTITY_TYPE_SHEEP, x: 6.0, y: 64.0, z: 2.0, yaw_deg: 90.0f32, pitch_deg: 0.0f32, head_yaw_deg: 90.0f32, walk_phase: 1.5f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
     world.upsert_entity(RemoteEntity { entity_id: 4, entity_type: ENTITY_TYPE_ZOMBIE, x: 8.0, y: 64.0, z: 2.0, yaw_deg: 180.0f32, pitch_deg: 0.0f32, head_yaw_deg: 180.0f32, walk_phase: 2.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
-    world.upsert_entity(RemoteEntity { entity_id: 5, entity_type: ENTITY_TYPE_SKELETON, x: 10.0, y: 64.0, z: 2.0, yaw_deg: 270.0f32, pitch_deg: 0.0f32, head_yaw_deg: 270.0f32, walk_phase: 2.5f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.upsert_entity(RemoteEntity { entity_id: 5, entity_type: ENTITY_TYPE_SKELETON, x: 10.0, y: 64.0, z: 2.0, yaw_deg: 270.0f32, pitch_deg: 0.0f32, head_yaw_deg: 270.0f32, walk_phase: 2.5f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE, main_item: ITEM_ID_BOW })
     world.upsert_entity(RemoteEntity { entity_id: 6, entity_type: ENTITY_TYPE_CREEPER, x: 12.0, y: 64.0, z: 2.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 3.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
     world.upsert_entity(RemoteEntity { entity_id: 7, entity_type: ENTITY_TYPE_VILLAGER, x: 14.0, y: 64.0, z: 2.0, yaw_deg: 30.0f32, pitch_deg: 0.0f32, head_yaw_deg: 30.0f32, walk_phase: 0.8f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
     world.upsert_entity(RemoteEntity { entity_id: 8, entity_type: ENTITY_TYPE_IRON_GOLEM, x: 16.0, y: 64.0, z: 2.0, yaw_deg: 60.0f32, pitch_deg: 0.0f32, head_yaw_deg: 60.0f32, walk_phase: 1.2f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
@@ -904,8 +885,8 @@ test "first-person held block and tool viewmodel, timed survival mining, and des
     let vm_swing = build_held_viewmodel_mesh(cam, HeldItemKind.Block { state_id: STATE_OAK_PLANKS }, 1.2f32, 1.0f32, 0.35f32, 255u8, 0u8, assets.registry)
     let vm_tool = build_held_viewmodel_mesh(cam, HeldItemKind.Tool { tile_id: TILE_ITEM_IRON_PICKAXE }, 0.0f32, 0.0f32, 0.0f32, 255u8, 0u8, assets.registry)
     assert vm_idle.greedy_quads == 6u64
-    // Watertight Mojang ItemModelGenerator extrusion on solid 16x16 test tile: 2 front/back + 64 perimeter edge quads
-    assert vm_tool.greedy_quads == 66u64
+    // A solid tile: its front, its back and one wall along each side.
+    assert vm_tool.greedy_quads == 6u64
     assert (vm_idle.vertices[0u64].x - vm_swing.vertices[0u64].x).abs() > 0.05f32
 
     // 2. Timed survival mining progression (`StartDig -> stage 0..9 -> FinishDig`)
@@ -1088,7 +1069,7 @@ test "multi-dimension Respawn (0x47) switches Overworld -> Nether -> End, clears
     mc_write_bool(mut r_nether, false) // has_death_location
     mc_write_varint(mut r_nether, 0)   // portal_cooldown
     r_nether.push_byte(0x03u8)         // data_kept
-    let .Ok((dim_n, gm_n, dk_n)) = try decode_respawn_packet(r_nether.view_of()) else { assert false; return }
+    let .Ok((dim_n, gm_n, dk_n, _seed_n)) = try decode_respawn_packet(r_nether.view_of()) else { assert false; return }
     assert dim_n == DIM_NETHER && gm_n == 0u8 && dk_n == 3u8
     assert dim_min_section_y(dim_n) == 0 && !dim_has_skylight(dim_n) && !dim_has_clouds(dim_n)
 
@@ -1105,7 +1086,7 @@ test "multi-dimension Respawn (0x47) switches Overworld -> Nether -> End, clears
     r_end.push_u64_be(mc_pack_block_pos_1211(10, 64, -20))
     mc_write_varint(mut r_end, 20)
     r_end.push_byte(0x01u8)
-    let .Ok((dim_e, gm_e, dk_e)) = try decode_respawn_packet(r_end.view_of()) else { assert false; return }
+    let .Ok((dim_e, gm_e, dk_e, _seed_e)) = try decode_respawn_packet(r_end.view_of()) else { assert false; return }
     assert dim_e == DIM_END && gm_e == 1u8 && dk_e == 1u8
     assert dim_min_section_y(dim_e) == 0 && !dim_has_skylight(dim_e) && !dim_has_clouds(dim_e)
 
@@ -1608,8 +1589,8 @@ test "Phase 12 hostile night mobs (Enderman glowing eyes, Skeleton bow, Creeper,
     }
     assert world.entities.len() == 4u64
     let mesh = build_entities_mob_mesh(world, reg, 0.75f32)
-    // Exact Mojang LayerDefinition totals: Creeper (36) + Zombie (36) + Skeleton w/ ItemModelGenerator bow (38) + Enderman w/ hat & glowing eyes (48) = 158 quads!
-    assert mesh.greedy_quads == 158u64
+    // Exact Mojang LayerDefinition totals: Creeper (36) + Zombie (36) + empty-handed Skeleton (36) + Enderman w/ hat & glowing eyes (48).
+    assert mesh.greedy_quads == 156u64
     // Verify Enderman glowing eye quad has emissive bit (128 | 64) + full sky/blk light (255, 255)
     let has_emissive = false
     for vi in 0u64..mesh.vertices.len() {
@@ -1852,18 +1833,17 @@ test "Vanilla 1.21.1 1:1 visual parity: Mojang ascii.png font, LightTexture shad
             push_mc_text(mut hv, mut hi, 1920.0f32, 1080.0f32, 100.0f32, 100.0f32, 3.0f32, "Ender Dragon", 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
             assert hv.len() == 88u64 && hv[0u64].u >= 0.0f32 && hv[0u64].v >= (SPRITE_FONT_ASCII_Y.to_f32() / ATLAS_HEIGHT.to_f32())
 
-            // Verify Alex uses `ENTITY_SHEET_ALEX` slim model (12 boxes w/ 2nd skin layers = 72 quads)
+            // The slim `alex` default skin with every outer layer switched on (12 boxes = 72 quads).
             let w = VoxelWorld.new()
             w.entities.insert(99, RemoteEntity {
                 entity_id: 99, entity_type: ENTITY_TYPE_PLAYER,
                 x: 0.0f64, y: 64.0f64, z: 0.0f64,
                 yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
-                walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8,
+                walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8, skin: 0u8, skin_parts: 127u8,
             })
-            w.entity_names.insert(99, "Alex")
             let am = build_entities_mob_mesh(w, reg, 0.0f32)
             assert am.greedy_quads == 72u64
-            let alex_v_min = ENTITY_SHEET_ALEX_Y.to_f32() / ATLAS_HEIGHT.to_f32()
+            let alex_v_min = DEFAULT_SKINS_Y.to_f32() / ATLAS_HEIGHT.to_f32()
             assert am.vertices[0u64].v >= alex_v_min
         }
     }
@@ -1923,7 +1903,7 @@ test "Vanilla 1.21.1 real client.jar iron_bars multipart cage connectivity and w
             w_sk.upsert_entity(RemoteEntity {
                 entity_id: 77, entity_type: ENTITY_TYPE_SKELETON,
                 x: 0.0, y: 64.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
-                walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE,
+                walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE, main_item: ITEM_ID_BOW,
             })
             let m_sk = build_entities_mob_mesh(w_sk, reg, 0.0f32)
             assert m_sk.greedy_quads > 80u64
@@ -1960,21 +1940,21 @@ test "Vanilla 1.21.1 real client.jar iron_bars multipart cage connectivity and w
 }
 
 test "all 27 remaining Vanilla 1.21.1 living mobs emit real Mojang geometry and blit real client.jar sheets" {
-    let ids: [i32; 49] = [
+    let ids: [i32; 41] = [
         ENTITY_TYPE_ALLAY, ENTITY_TYPE_AXOLOTL, ENTITY_TYPE_BLAZE, ENTITY_TYPE_BOGGED, ENTITY_TYPE_BREEZE,
         ENTITY_TYPE_BREEZE_WIND_CHARGE, ENTITY_TYPE_CAVE_SPIDER, ENTITY_TYPE_COD, ENTITY_TYPE_COMMAND_BLOCK_MINECART,
-        ENTITY_TYPE_DONKEY, ENTITY_TYPE_DRAGON_FIREBALL, ENTITY_TYPE_DROWNED, ENTITY_TYPE_EGG,
-        ENTITY_TYPE_ENDER_PEARL, ENTITY_TYPE_ENDERMITE, ENTITY_TYPE_EXPERIENCE_BOTTLE, ENTITY_TYPE_EXPERIENCE_ORB,
-        ENTITY_TYPE_EYE_OF_ENDER, ENTITY_TYPE_FIREWORK_ROCKET, ENTITY_TYPE_FROG, ENTITY_TYPE_FURNACE_MINECART,
-        ENTITY_TYPE_GLOW_SQUID, ENTITY_TYPE_HUSK, ENTITY_TYPE_FIREBALL, ENTITY_TYPE_LIGHTNING_BOLT,
-        ENTITY_TYPE_MULE, ENTITY_TYPE_POTION, ENTITY_TYPE_PUFFERFISH, ENTITY_TYPE_SALMON,
-        ENTITY_TYPE_SHULKER_BULLET, ENTITY_TYPE_SILVERFISH, ENTITY_TYPE_SKELETON_HORSE, ENTITY_TYPE_SMALL_FIREBALL,
-        ENTITY_TYPE_SNOWBALL, ENTITY_TYPE_SPAWNER_MINECART, ENTITY_TYPE_SPIDER, ENTITY_TYPE_SQUID,
+        ENTITY_TYPE_DONKEY, ENTITY_TYPE_DRAGON_FIREBALL, ENTITY_TYPE_DROWNED,
+        ENTITY_TYPE_ENDERMITE, ENTITY_TYPE_EXPERIENCE_ORB,
+        ENTITY_TYPE_FIREWORK_ROCKET, ENTITY_TYPE_FROG, ENTITY_TYPE_FURNACE_MINECART,
+        ENTITY_TYPE_GLOW_SQUID, ENTITY_TYPE_HUSK, ENTITY_TYPE_LIGHTNING_BOLT,
+        ENTITY_TYPE_MULE, ENTITY_TYPE_PUFFERFISH, ENTITY_TYPE_SALMON,
+        ENTITY_TYPE_SHULKER_BULLET, ENTITY_TYPE_SILVERFISH, ENTITY_TYPE_SKELETON_HORSE,
+        ENTITY_TYPE_SPAWNER_MINECART, ENTITY_TYPE_SPIDER, ENTITY_TYPE_SQUID,
         ENTITY_TYPE_STRAY, ENTITY_TYPE_TADPOLE, ENTITY_TYPE_TRADER_LLAMA, ENTITY_TYPE_TROPICAL_FISH,
         ENTITY_TYPE_TURTLE, ENTITY_TYPE_WANDERING_TRADER, ENTITY_TYPE_WIND_CHARGE, ENTITY_TYPE_WITHER,
         ENTITY_TYPE_WITHER_SKULL, ENTITY_TYPE_ZOMBIE_HORSE, ENTITY_TYPE_ZOMBIE_VILLAGER, ENTITY_TYPE_FISHING_BOBBER,
     ]
-    for i in 0u64..49u64 {
+    for i in 0u64..41u64 {
         let w = VoxelWorld.new()
         w.upsert_entity(RemoteEntity {
             entity_id: (i + 100u64).to_i32(), entity_type: ids[i],
