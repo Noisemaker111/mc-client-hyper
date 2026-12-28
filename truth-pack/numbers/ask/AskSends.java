@@ -122,6 +122,8 @@ public class AskSends {
         for (String id : new String[] { "stone", "oak_planks", "diamond_pickaxe" }) for (boolean all : new boolean[] { false, true }) for (int w : new int[] { 1, 7 })
             say("play/place_recipe", new ServerboundPlaceRecipePacket(w, new net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.Recipe<?>>(ResourceLocation.withDefaultNamespace(id), null), all), w, "minecraft:" + id, all);
 
+        // What the client says when the server takes it back to be configured.
+        say("play/configuration_acknowledged", ServerboundConfigurationAcknowledgedPacket.INSTANCE);
         // How the client is set.
         for (String[] s : new String[][] { { "en_us", "12", "0", "1", "127", "1", "1" }, { "de_de", "2", "1", "0", "0", "0", "0" }, { "ja_jp", "32", "2", "1", "85", "1", "0" }, { "en_us", "8", "0", "0", "42", "0", "1" } })
             say("play/client_information", new net.minecraft.network.protocol.common.ServerboundClientInformationPacket(new net.minecraft.server.level.ClientInformation(s[0], Integer.parseInt(s[1]),
