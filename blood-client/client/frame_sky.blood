@@ -25,6 +25,74 @@ pub struct SkyMoment {
     pub gamma: f32 = 0.5f32
     /// How much brighter or dimmer block light flickers this tick.
     pub flicker: f32 = 0.0f32
+    /// The air's colours blended from the biomes around the eye (`VoxelWorld.air_around`); none where the eye's own
+    /// biome reaches all round.
+    pub air: Option<AirColours> = .None
+    /// The water's colour on its way from one biome's to the next; none where it is the eye's biome's own.
+    pub water_fog: Option<math.Vec3> = .None
+    /// What is left of a lightning flash: 1 fresh, 0 none.
+    pub flash: f32 = 0.0f32
+}
+
+/// The colours a biome gives the air: its sky at noon, and its fog.
+@derive(Copy)
+pub struct AirColours {
+    pub sky: math.Vec3
+    pub fog: math.Vec3
+}
+
+/// @derived net/minecraft/world/level/biome/Biome.getSkyColor & net/minecraft/world/level/biome/Biome.getFogColor
+priv fn biome_air(dim: u8, biome_kind: u8) -> AirColours {
+    let (r, g, b) = calculate_vanilla_sky_color(biome_temperature(biome_kind))
+    let fog = if dim == DIM_NETHER { vanilla_nether_biome_fog_hex(biome_kind) } else if dim == DIM_END { 0xA080A0u32 } else { 0xC0D8FFu32 }
+    // `Mth.hsvToRgb` answers in whole steps of 255.
+    let sky = ((r * 255.0f32).to_u32() << 16u32) | ((g * 255.0f32).to_u32() << 8u32) | (b * 255.0f32).to_u32()
+    AirColours { sky: rgb24(sky), fog: rgb24(fog) }
+}
+
+/// The air's colours at `eye`: a bell-shaped mean over the biomes up to about ten blocks away, so that they change
+/// slowly on the way from one to the next.
+/// @derived net/minecraft/util/CubicSampler.gaussianSampleVec3
+pub fn VoxelWorld.air_around(world: VoxelWorld, eye: math.Vec3) -> AirColours {
+    let bell: [f32; 7] = [0.0f32, 1.0f32, 4.0f32, 6.0f32, 4.0f32, 1.0f32, 0.0f32]
+    let at: [f32; 3] = [(eye.x - 2.0f32) * 0.25f32, (eye.y - 2.0f32) * 0.25f32, (eye.z - 2.0f32) * 0.25f32]
+    let first: [i32; 3] = [0i32; 3]
+    let weights: [[f32; 6]; 3] = [[0.0f32; 6]; 3]
+    for a in 0u64..3u64 {
+        let whole = floor_f32_to_i32(at[a])
+        let part = at[a] - whole.to_f32()
+        first[a] = whole - 2i32
+        for i in 0u64..6u64 { weights[a][i] = bell[i + 1u64] + (bell[i] - bell[i + 1u64]) * part }
+    }
+    let kind = world.get_biome_at(first[0u64] * 4i32, first[1u64] * 4i32, first[2u64] * 4i32)
+    let air = biome_air(world.dimension, kind)
+    let sky = math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+    let fog = sky
+    let sum: f32 = 0.0f32
+    for x in 0u64..6u64 {
+        for y in 0u64..6u64 {
+            for z in 0u64..6u64 {
+                let here = world.get_biome_at((first[0u64] + x.to_i32()) * 4i32, (first[1u64] + y.to_i32()) * 4i32, (first[2u64] + z.to_i32()) * 4i32)
+                if here != kind {
+                    kind = here
+                    air = biome_air(world.dimension, kind)
+                }
+                let w = weights[0u64][x] * weights[1u64][y] * weights[2u64][z]
+                sum += w
+                sky = sky.add(air.sky.scale(w))
+                fog = fog.add(air.fog.scale(w))
+            }
+        }
+    }
+    AirColours { sky: sky.scale(1.0f32 / sum), fog: fog.scale(1.0f32 / sum) }
+}
+
+/// A lightning bolt's flicker: lit for a tick or two, dark for up to ten, one to three times over.
+@derive(Copy)
+priv struct BoltFlicker {
+    id: i32
+    life: i32
+    flashes: i32
 }
 
 /// What the eye and the light do from tick to tick in the running game.
@@ -33,6 +101,14 @@ pub struct EyeClock {
     pub age: u64 = 0u64
     pub water_ticks: i32 = 0i32
     pub flicker: f32 = 0.0f32
+    /// Ticks run by the last `advance`.
+    fresh: u64 = 0u64
+    bolts: Vec<BoltFlicker> = []
+    flash_ticks: i32 = 0i32
+    pub flash: f32 = 0.0f32
+    water_since_ns: u64 = 0u64
+    water_from: u32 = 0u32
+    water_to: u32 = 0u32
     dice: u64 = 0x9e37_79b9_7f4a_7c15u64
 }
 
@@ -55,11 +131,70 @@ pub fn EyeClock.advance(mut c: EyeClock, now_ns: u64, under_water: bool) {
         c.ticked_ns += passed * 50_000_000u64
     }
     c.age += passed
+    c.fresh = passed
     for _ in 0u64..passed {
         c.water_ticks += if under_water { 1i32 } else { -10i32 }
         if c.water_ticks < 0i32 { c.water_ticks = 0i32 } else if c.water_ticks > 600i32 { c.water_ticks = 600i32 }
         c.flicker = (c.flicker + (c.roll() - c.roll()) * c.roll() * c.roll() * 0.1f32) * 0.9f32
     }
+}
+
+/// The sky lights up with the bolts in sight, `ids`, through the ticks `advance` just ran.
+/// @derived net/minecraft/world/entity/LightningBolt.tick & net/minecraft/client/multiplayer/ClientLevel.setSkyFlashTime
+pub fn EyeClock.see_lightning(mut c: EyeClock, now_ns: u64, ids: [i32]) {
+    let kept: Vec<BoltFlicker> = []
+    for i in 0u64..ids.len() {
+        let bolt = BoltFlicker { id: ids[i], life: 2i32, flashes: 0i32 }
+        let known = false
+        for k in 0u64..c.bolts.len() {
+            if c.bolts[k].id == ids[i] {
+                bolt = c.bolts[k]
+                known = true
+            }
+        }
+        if !known { bolt.flashes = (c.roll() * 3.0f32).to_i32() + 1i32 }
+        kept.push(bolt)
+    }
+    for _ in 0u64..c.fresh {
+        for k in 0u64..kept.len() {
+            let bolt = kept[k]
+            bolt.life -= 1i32
+            if bolt.life < 0i32 && bolt.flashes > 0i32 && bolt.life < -(c.roll() * 10.0f32).to_i32() {
+                bolt.flashes -= 1i32
+                bolt.life = 1i32
+            }
+            if bolt.life >= 0i32 { c.flash_ticks = 2i32 }
+            kept[k] = bolt
+        }
+        if c.flash_ticks > 0i32 { c.flash_ticks -= 1i32 }
+    }
+    c.bolts = move kept
+    let left = c.flash_ticks.to_f32() - (now_ns - c.ticked_ns).to_f32() / 50_000_000.0f32
+    c.flash = unit_f32(left)
+}
+
+/// The colour of the water the eye is in, which takes five seconds to turn from one biome's to the next. Out of water it
+/// is forgotten.
+/// @derived net/minecraft/client/renderer/FogRenderer.setupColor
+pub fn EyeClock.water_colour(mut c: EyeClock, now_ns: u64, biome_kind: u8, under_water: bool) -> Option<math.Vec3> {
+    if !under_water {
+        c.water_since_ns = 0u64
+        return .None
+    }
+    let here = vanilla_biome_water_fog_hex(biome_kind)
+    if c.water_since_ns == 0u64 {
+        c.water_since_ns = now_ns
+        c.water_from = here
+        c.water_to = here
+    }
+    let turned = unit_f32((now_ns - c.water_since_ns).to_f32() / 5_000_000_000.0f32)
+    let now = rgb24(c.water_from).lerp(rgb24(c.water_to), turned)
+    if c.water_to != here {
+        c.water_from = ((now.x * 255.0f32 + 0.001f32).to_u32() << 16u32) | ((now.y * 255.0f32 + 0.001f32).to_u32() << 8u32) | (now.z * 255.0f32 + 0.001f32).to_u32()
+        c.water_to = here
+        c.water_since_ns = now_ns
+    }
+    .Some(now)
 }
 
 /// A clear noon over the plains, behind the screens that have no world.
@@ -91,7 +226,7 @@ pub struct FrameAir {
 /// What `LightTexture.updateLightTexture` colours the light with, beside the dimension.
 @derive(Copy)
 pub struct FrameLight {
-    /// `ClientLevel.getSkyDarken`: 0.2 at night, 1 by day.
+    /// `ClientLevel.getSkyDarken`: 0.2 at night, 1 by day and in a flash of lightning.
     pub sky_darken: f32
     pub night_vision: f32
     /// The darkness effect's pulse, taken off every colour.
@@ -132,13 +267,17 @@ priv fn weathered(c: math.Vec3, level: f32, grey: f32, most: f32) -> math.Vec3 {
     math.Vec3.new(c.x * keep + dull * (1.0f32 - keep), c.y * keep + dull * (1.0f32 - keep), c.z * keep + dull * (1.0f32 - keep))
 }
 
+priv fn air_of(m: SkyMoment) -> AirColours {
+    if m.air is .Some(blended) { blended } else { biome_air(m.dim, m.biome_kind) }
+}
+
 /// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyColor
 priv fn sky_colour(m: SkyMoment) -> math.Vec3 {
     if m.dim == DIM_END { return math.Vec3.new(0.0f32, 0.0f32, 0.0f32) }
     let bright = unit_f32(std.f32.cos(sky_angle(m.dim, m.time_of_day)) * 2.0f32 + 0.5f32)
-    let (r, g, b) = calculate_vanilla_sky_color(biome_temperature(m.biome_kind))
-    let clear = math.Vec3.new(r * bright, g * bright, b * bright)
-    weathered(weathered(clear, m.rain_level, 0.6f32, 0.75f32), m.thunder_level, 0.2f32, 0.75f32)
+    let clear = air_of(m).sky.scale(bright)
+    let c = weathered(weathered(clear, m.rain_level, 0.6f32, 0.75f32), m.thunder_level, 0.2f32, 0.75f32)
+    if m.flash > 0.0f32 { c.lerp(math.Vec3.new(0.8f32, 0.8f32, 1.0f32), m.flash * 0.45f32) } else { c }
 }
 
 /// @derived net/minecraft/client/multiplayer/ClientLevel.getSkyDarken
@@ -150,10 +289,10 @@ priv fn sky_darken(m: SkyMoment) -> f32 {
 /// The biome's fog colour at this hour, before the sky mixes into it.
 /// @derived net/minecraft/client/renderer/DimensionSpecialEffects.getBrightnessDependentFogColor
 priv fn biome_fog_colour(m: SkyMoment) -> math.Vec3 {
-    if m.dim == DIM_NETHER { return rgb24(vanilla_nether_biome_fog_hex(m.biome_kind)) }
-    if m.dim == DIM_END { return rgb24(0xA080A0u32).scale(0.15f32) }
+    let c = air_of(m).fog
+    if m.dim == DIM_NETHER { return c }
+    if m.dim == DIM_END { return c.scale(0.15f32) }
     let day = unit_f32(std.f32.cos(sky_angle(m.dim, m.time_of_day)) * 2.0f32 + 0.5f32)
-    let c = rgb24(0xC0D8FFu32)
     math.Vec3.new(c.x * (day * 0.94f32 + 0.06f32), c.y * (day * 0.94f32 + 0.06f32), c.z * (day * 0.91f32 + 0.09f32))
 }
 
@@ -187,7 +326,7 @@ priv fn eye_in(block: u16) -> EyeIn {
 priv fn fog_colour(cam: Camera, m: SkyMoment, eye: EyeIn, sky: math.Vec3, glow: (f32, f32, f32, f32)) -> math.Vec3 {
     let c = biome_fog_colour(m)
     match eye {
-        EyeIn.Water => { c = rgb24(vanilla_biome_water_fog_hex(m.biome_kind)) }
+        EyeIn.Water => { c = if m.water_fog is .Some(turning) { turning } else { rgb24(vanilla_biome_water_fog_hex(m.biome_kind)) } }
         EyeIn.Lava => { return math.Vec3.new(0.6f32, 0.1f32, 0.0f32) }
         EyeIn.PowderSnow => { c = math.Vec3.new(0.623f32, 0.734f32, 0.785f32) }
         EyeIn.Air => {
@@ -257,7 +396,8 @@ pub fn frame_sky(cam: Camera, m: SkyMoment) -> FrameSky {
             shadow_strength: if m.dim == DIM_OVERWORLD { unit_f32(vanilla_sun_dir(m.time_of_day).y * 5.0f32) } else { 0.0f32 },
         },
         light: FrameLight {
-            sky_darken: sky_darken(m),
+            // Lightning lights the ground as noon does.
+            sky_darken: if m.flash > 0.0f32 { 1.0f32 } else { sky_darken(m) },
             night_vision: if m.effects.has(MOB_EFFECT_NIGHT_VISION) { 1.0f32 } else { 0.0f32 },
             darkness: if pulse > 0.0f32 { pulse } else { 0.0f32 },
             flicker: m.flicker,
