@@ -1,4 +1,4 @@
-/// The video settings that change what is drawn, as a new player has them.
+/// The video settings that change what is drawn: as a new player has them, and as they were left last time.
 namespace voxel_client
 
 pub const GRAPHICS_FAST: u8 = 0u8
@@ -47,4 +47,61 @@ pub fn VoxelWorld.set_video(mut world: VoxelWorld, next: VideoOptions) {
     if !leaves { return }
     let cols = world.column_ys.keys_view().clone()
     for i in 0u64..cols.len() { let _ = world.dirty_chunks.insert(cols[i]) }
+}
+
+/// Reads vanilla's own lines, `name:value`, passing over names it does not keep and values vanilla would refuse.
+/// @derived net/minecraft/client/Options.load & net/minecraft/client/CloudStatus.CODEC & net/minecraft/client/GraphicsStatus.byId & net/minecraft/server/level/ParticleStatus.byId
+pub fn VideoOptions.read_lines(text: str) -> VideoOptions {
+    let v = VideoOptions {}
+    let lines = text.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if (try line.strip_prefix("graphicsMode:")) is .Ok(to) {
+            // Fabulous draws as fancy does here.
+            if to == "0" { v.graphics = GRAPHICS_FAST } else if to == "1" || to == "2" { v.graphics = GRAPHICS_FANCY }
+        } else if (try line.strip_prefix("renderClouds:")) is .Ok(to) {
+            let bare = to.replace("\"", "")
+            if bare == "false" { v.clouds = CLOUDS_OFF } else if bare == "fast" { v.clouds = CLOUDS_FAST } else if bare == "true" { v.clouds = CLOUDS_FANCY }
+        } else if (try line.strip_prefix("particles:")) is .Ok(to) {
+            if to == "0" { v.particles = PARTICLES_ALL } else if to == "1" { v.particles = PARTICLES_DECREASED } else if to == "2" { v.particles = PARTICLES_MINIMAL }
+        }
+    }
+    v
+}
+
+/// The same lines as vanilla writes them.
+/// @derived net/minecraft/client/Options.save
+pub fn VideoOptions.lines(v: VideoOptions) -> str {
+    let clouds = if v.clouds == CLOUDS_OFF { "false" } else if v.clouds == CLOUDS_FAST { "fast" } else { "true" }
+    let thrown = if v.particles == PARTICLES_ALL { 0i32 } else if v.particles == PARTICLES_DECREASED { 1i32 } else { 2i32 }
+    "graphicsMode:${v.graphics}\nparticles:${thrown}\nrenderClouds:\"${clouds}\"\n"
+}
+
+/// This client's own folder: never the player's `.minecraft`, whose settings belong to their other game.
+priv fn own_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("APPDATA") is .Some(ap) && !ap.is_empty() { return "${ap}/.hyper-mc" }
+    if std.sys.Env.var("HOME") is .Some(hm) && !hm.is_empty() { return "${hm}/.hyper-mc" }
+    ".hyper-mc"
+}
+
+/// The settings as they were left, or a new player's where none were kept yet.
+pub fn VideoOptions.kept() -> VideoOptions needs { std.sys.Env, std.sys.Fs } {
+    VideoOptions.kept_in(own_folder())
+}
+
+pub fn VideoOptions.kept_in(folder: str) -> VideoOptions needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read("${folder}/options.txt") else { return VideoOptions {} }
+    let .Ok(text) = try std.text.from_utf8(raw) else { return VideoOptions {} }
+    VideoOptions.read_lines(text)
+}
+
+/// Keeps the settings for next time; false when they could not be written.
+pub fn VideoOptions.keep(v: VideoOptions) -> bool needs { std.sys.Env, std.sys.Fs } { v.keep_in(own_folder()) }
+
+pub fn VideoOptions.keep_in(v: VideoOptions, folder: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("${folder}/options.txt", std.bytes.of_str(v.lines()))?
+        true
+    } catch { _ => false }
 }
