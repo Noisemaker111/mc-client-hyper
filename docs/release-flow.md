@@ -14,9 +14,8 @@ reopened; labels never start it):
 | Job | Runs on | What | Time |
 | --- | --- | --- | --- |
 | `verify` | Blacksmith's runners for every pull request (approved forks' included), the merge queue and main's pushes. `SELF_HOSTED_CI=all` sends this repository's own to our checks runners (label `horizon-checks`, the CI VPS's); forks' pull requests see no repository variable, so no switch moves them ([CI runners](ci-runners.md)) | One job per part, side by side: the public-tree check and the Python tests (`verify (tree and Python tests)`), rustfmt and clippy with warnings denied (`verify (format and lint)`), clippy of the server build (`verify (server build lint)`), the launcher's checks (`verify (launcher)`) and the Rust tests (`verify (Rust tests)`); `verify` waits for them and passes when each passed or had nothing to do. Each Rust part keeps its build folder between runs (a sticky disk on Blacksmith's, the runner's own on ours) | ~8 min |
-| `parity / parity` | A registered runner with the label `horizon-game`; no current repository runner advertises this label | Only for a change to a harness, an oracle, a probe or the runner (or the `run-parity` label), and a harness change only with `SELF_HOSTED_PARITY=true`: the vanilla harnesses the change can affect (`tools/parity.py --changed <base>`). Other pull requests skip it: [parity-main](#parity-on-main) checks them on main | seconds when nothing is affected; minutes per affected harness |
 
-Pushes to main run `verify` only; the nightly audit covers main's harnesses.
+Pushes to main run `verify` only; [parity-main](#parity-on-main) covers main's harnesses.
 
 `verify` is the check main requires, so it has no condition and runs in every run of `checks`: GitHub counts a
 *skipped* required check as passed, and labels used to start runs whose `verify` was skipped, which let
@@ -26,71 +25,11 @@ its own commits (`--range base..head`); a push to main that the merge queue didn
 reachable from `HEAD` (`--history`), on a full clone, since reading old blobs through a partial clone takes over 30
 minutes.
 
-### The parity job
-
-The job is `.github/workflows/parity.yml`, a reusable workflow: `checks` calls it for pull requests from this
-repository, `run-parity.yml` for a fork's pull request a maintainer labels `run-parity`.
-
-A pull request every harness reaches (a crate split moves files every probe links: #2160 ran all 352 harnesses) carries
-the `full-parity` label. Its job uses the `horizon-game` route when a runner is registered. No current repository
-runner advertises that label, so this remains advisory and waits for the route to return. Labels don't start `checks`:
-add it when opening the pull request (`gh pr create --label full-parity`), or before the next push.
-
-A pull request that must leave the picture alone (HDR, shader packs) carries the `frame-identity` label: its job also
-runs `frame_identity` ([parity-workflow.md](parity-workflow.md)), which no automatic selection picks, since it fails
-any change that moves the picture on purpose. Like `full-parity`, it is read when the job starts.
-
-Horizon never downloads the game, so pull-request harnesses run only on a registered `horizon-game` runner with
-the maintainer's own copy. No current repository runner advertises that label, so automatic pull-request parity
-(a harness change with no label) is skipped while `SELF_HOSTED_PARITY` is unset instead of queueing for a day
-(#21695); a `run-parity` or `frame-identity` label still queues the job on purpose. Main's batch runs use the dedicated
-`horizon-parity-main` runner, and hosted parity remains the advisory route on Blacksmith.
-
-The job tests the pull request's head merged into main's current tip, which is what merging it would land: harness
-and game fixes that reached main after the branch was made apply to it too, and an old branch runs main's runner
-scripts and selection unless it changes them. The base for the selection is that main commit, so only the pull
-request's own changes count. The job summary names the main commit. A head that conflicts with main is tested
-alone, with a warning. The check is still reported on the head.
-
-1. `tools/ci/runner-env.sh` puts the machine's Python 3.13 and the JDK `research-lock.json` pins on the PATH
-   (Homebrew and `java_home` on the Mac; on Linux what `linux-runner.sh` pinned, else nixpkgs), and sccache when
-   the machine has it.
-2. `tools/ci/vanilla-data.sh` links `.local/` to the runner's copy of the vanilla data, cloned once from
-   `~/code/horizon-parity/shared-local` into `~/.actions-runners/horizon/_work/horizon/shared-local`, and
-   prepares `.local/horizon-client` with the pull request's own `horizon-prepare` once per preparer version
-   (its sources, the exporters in `mods/horizon/src/test/java` and `research-lock.json`). The game's sounds, which
-   depend only on the Minecraft version, are kept once in `shared-local/sounds/<version>/` (copied from a folder
-   `horizon-prepare sounds` made from the maintainer's own game; the Mac mini has no official launcher of its own)
-   and cloned into each preparation (not linked: vanilla's packs refuse symbolic links), for the audio harnesses.
-   `tools/prepare_output.py check` then compares what was prepared with `crates/horizon-prepare/output-versions.txt`:
-   launchers keep a player's prepared resources across releases whose preparer declares the same `OUTPUT_VERSION`
-   (`crates/horizon-prepare/src/lib.rs`), so a change to the prepared files fails here until it bumps the number
-   and appends the new digest (the error gives both lines).
-3. `tools/parity.py --changed <base sha>` picks the harnesses whose traced dependencies (their script, Python
-   modules, Java oracles and every Rust source their probes compile) changed since the merge base, plus any
-   harness nothing is recorded about yet, and runs those that have no pass for their current inputs. A change to
-   `Cargo.lock` or `research-lock.json` affects every harness. Each harness has 25 minutes, the job 45.
-
-Failed harnesses' logs are uploaded as the `parity-logs` artifact.
-
-**Hosted parity.** A push to main runs the full hosted selection on Blacksmith's runners, away from the Mac mini,
-at most every 3 hours, and a maintainer can run harnesses there too:
-`gh workflow run parity-hosted.yml --ref <branch> -f harnesses="..."`, or `-f base=<commit>` for what the branch's
-changes reach. The data comes encrypted from the maintainers' private `horizon-rust/vanilla-data`. The only thing
-that leaves the runner is the harness logs: the first-attempt and failure logs, holding compared values, log tails and
-names, as this job's public logs already do ([ci-runners.md](ci-runners.md#hosted-parity)). Its result is advisory;
-this job is still the check.
-
-**Platform-specific harnesses.** A harness listed under `linux_only` in `tools/parity_hosts.json` gives
-different results on macOS for a reason that is not a Horizon bug (the reason is printed). `parity.py` skips it on
-other platforms unless it is named on the command line. Today it holds only `save_roundtrip` (it needs `vscreen`):
-`options`, `chunk_generation`, `world_border_render` and `mob_ai`, which once differed on macOS through the
-platform's libm, pass on the Mac mini since `horizon_core::jmath` computes what HotSpot computes (checked
-2026-10-14).
-
-**Pull requests from forks** never run code on `horizon-parity-main`. A maintainer who has read the change can add the
-`run-parity` label, which queues the job on `horizon-game` when that runner route is available. The current repository
-has no runner advertising `horizon-game`, so the job remains advisory until an approved host returns.
+Pull requests run no vanilla harness: [parity-main](#parity-on-main) checks them on main, and
+`python3 tools/parity.py --changed origin/main` runs the ones a change can affect by hand. A change to the prepared
+files must bump `OUTPUT_VERSION` (`crates/horizon-prepare/src/lib.rs`; `python3 tools/prepare_output.py check` gives the
+lines). A harness listed under `linux_only` in `tools/parity_hosts.json` gives different results on macOS for a reason
+that is not a Horizon bug, and `parity.py` skips it there unless it is named.
 
 ## Merging
 
@@ -107,53 +46,13 @@ ordinary pull request doesn't wait for them.
 
 **An ordinary pull request merges on CI.** A Team member:
 
-1. reads the whole diff (for a fork, before adding `run-parity`: that runs the fork's code on a maintainer's machine);
-2. adds `run-parity` to a fork's pull request; our own branches run `parity` by themselves when
-   `SELF_HOSTED_PARITY=true`, and `run-parity` only asks for it deliberately otherwise. Since #2448 it tests
-   the pull request merged into main;
-3. merges once `verify` passes, `parity` too when `SELF_HOSTED_PARITY=true` or `run-parity` asked for it, nobody's
+1. reads the whole diff;
+2. merges once `verify` passes, nobody's
    change request is open, and every comment has been read (a "don't merge" from anyone holds it). A gameplay
    change waits for its `needs-proof` proof first.
 
 Never merge your own pull request: another Team member reviews and merges it. Never push to, force-push or rebase a
 contributor's branch.
-
-**The one exception: the nightly translations pull request merges itself.** `l10n/crowdin`, which
-`.github/workflows/crowdin.yml` opens, carries only `lang/*.json` and `tools/lang_review/game/*.json`, and nothing on
-it is a person's judgement: the strings come from Crowdin's approved export. So with the repository variable
-`CROWDIN_AUTOMERGE` set, the run that opens it waits for `verify` and `l10n (changed paths)` by name on
-the commit it pushed, and then adds it to the merge queue (`enqueuePullRequest`, bound with
-`expectedHeadOid` to that same commit). Every other condition above still
-applies, and three of them are checked by machine rather than by a reader:
-
-- `tools/l10n_merge_guard.py` reads the branch's whole diff before anything is queued: every changed path must be a
-  language file or a review record (`en_us.json`, the source, never), and every changed string must be one the
-  export the run downloaded with `export_only_approved` carries; the record's mark alone is not enough,
-  because a person may add one by hand and a proofreader may withdraw one. A string the export does not
-  carry queues nothing, so a language with no proofreader, or a translator's unproofread edit, flows through the pull request as
-  it always did: a Team member reads and merges it.
-- `l10n (changed paths)` (`.github/workflows/l10n-paths.yml`) is the same path allowlist as a required check, so a
-  later push cannot add a workflow, a tool or a manifest to the branch after it was queued. The workflow runs on
-  `pull_request_target`, so the definition that decides is main's: the branch is fetched as git objects, diffed
-  from its merge base and never checked out, and the verdict is reported on the branch's own commit. The guard it
-  runs is main's copy too, never the branch's, so a pull request cannot grade its own work, and it answers
-  `merge_group` as well, or a required check that only speaks for pull requests would stall the queue.
-- The token is the whole job's, not the sync's: `crowdin.yml` imports with the built-in token and hands its files
-  to a second job that pushes, opens and queues, and only that one holds `CROWDIN_PAT` — repository-scoped, with
-  `contents` and `pull requests` write and no ruleset bypass.
-- The switch stays off until a language has an active proofreader in Crowdin: until then every string is unproofread
-  and the pull request holds itself for a person.
-
-Nothing here judges how a translation is formatted: a conversion the game cannot render still passes `verify` and
-reaches a player as the raw template ([#19966](https://github.com/horizon-rust/horizon/issues/19966) tracks that
-check), so that part of translation quality is not covered by this exception.
-
-Setting it up takes nothing in Settings: `main` already requires the merge queue, and this repository's
-`autoMergeAllowed` is `false` on purpose, so "Allow auto-merge" is not a switch that enables this and `gh pr merge
---auto` has nothing to enable — which is why the run stays until the checks are done and then adds the entry itself.
-It takes the variable `CROWDIN_AUTOMERGE=true`, the secret `CROWDIN_PAT` (a fine-grained token with `contents` and
-`pull requests` write, so the pull request's checks start), and the ruleset on `main` listing `l10n (changed paths)`
-among its required checks ([translations.md](translations.md#crowdin)).
 
 **A risky pull request gets the `needs-proof` label** and waits for an agent's local proof (both single-player
 paths, `lan_e2e`, a screenshot for anything visible) before it merges. Risky means any of:
@@ -165,22 +64,13 @@ paths, `lan_e2e`, a screenshot for anything visible) before it merges. Risky mea
 - world generation (`worldgen/`): seeds must keep generating the same terrain;
 - the launcher's installs and updates, or the mod runtime;
 - the harnesses themselves (`tools/test_*_parity.py`, the Java oracles): a wrong harness hides regressions;
-- over ~3000 lines of code ([what counts](../CONTRIBUTING.md#pull-requests)), or `parity` failed, was skipped or ran no harness for gameplay code.
+- over ~3000 lines of code ([what counts](../CONTRIBUTING.md#pull-requests)).
 
 Unsure? Add `needs-proof`: it costs a few hours, a broken release costs more.
 
-`parity` becomes required once it has run green on pull requests for a while (a week without a false failure):
-
-```sh
-gh api -X POST repos/horizon-rust/horizon/branches/main/protection/required_status_checks/contexts -f 'contexts[]=parity / parity'
-```
-
-A skipped `parity` (a fork's pull request without the label) counts as passed, so requiring it never blocks a
-fork's pull request: the Team member decides whether to run it, and a skipped run makes the pull request risky.
-
 ## Parity on main
 
-Most pull requests merge on `verify` alone and leave the vanilla harnesses to `.github/workflows/parity-main.yml`,
+Pull requests merge on `verify` alone and leave the vanilla harnesses to `.github/workflows/parity-main.yml`,
 which runs them on main a batch of merges at a time, on the dedicated z2-mini Linux runner:
 
 - It starts on every push to main, one run at a time (`concurrency: parity-main`). A run that started always
@@ -226,12 +116,6 @@ which runs them on main a batch of merges at a time, on the dedicated z2-mini Li
   fails parity-main, so main's last green commit moves on and later merges are checked and bisected on their own.
   From 2026-11-15 to 11-17 one batch of regressions kept every run red and no Nightly could ship. Harnesses whose
   difference harms players (crashes, saves, multiplayer) stay off the registry: they hold the Nightly until fixed.
-
-A pull request still runs its own parity job when it changes a harness script, an oracle
-(`mods/horizon/src/test/`), a probe (`crates/*/examples/`, `game/*_fixture.rs`, `game/*_harness.rs`), the runner
-(`tools/parity*.py`, `tools/lab.py`, `tools/parity_hosts.json`, `tools/differences/`, `parity*.yml`), or carries the `run-parity` label
-(`run-parity.yml` runs it when the label is added) — a harness change with no label queues only with
-`SELF_HOSTED_PARITY=true`, since no repository runner advertises `horizon-game` now (#21695).
 
 ## Game releases
 
@@ -359,12 +243,9 @@ There is no daily run: `daily.yml` and the workflows it called (`ignored-tests.y
 | `ci.yml` (`Windows x64 game and launcher tests`) | Manual dispatch with `-f windows=true` only, a [try run](ci-runners.md#try-runs) | On Windows x64: the launcher's tests; the game's release build, uploaded for 3 days |
 | `launcher.yml` (`build`) | See the workflow's `on:` (pushes to `main`, `launcher` and `launcher-*` within its path filter, a schedule, manual dispatch) and its `decide` job: it builds when a launcher release is due, and on every dry run (every run off main, and a dispatch with `dry_run`, the default), which publishes nothing | The launcher's tests on Linux, macOS (two builds, one for x86-64) and Windows (x64, ARM64) |
 | `game-build.yml`, from `nightly-build.yml` | Each Nightly build | On Windows x64, in release, in its own job (`polytone windows`) beside the Windows build, which `sign` and `publish` wait for as for the builds: `horizon-client-render`'s `particles::polytone::tests::` |
-| `perf-wasm.yml` | Pull requests and pushes to main that change `crates/horizon-perf/`, `crates/horizon-perf-format/`, `crates/horizon-bench/`, `xtask/`, `Cargo.lock`, `Cargo.toml` or the workflow itself; manual dispatch | On Linux: `horizon-perf`'s `wasm` test |
 | `mod-registry.yml` | Pull requests and pushes to main that change `crates/horizon-mod-package/`, `crates/horizon-mod-registry/` or the workflow itself | On Linux: `horizon-mod-registry`'s tests |
 | `telemetry-server.yml` | Pull requests and pushes to main that change `crates/horizon-telemetry/`, `crates/horizon-telemetry-server/` or the workflow itself | On Linux: `horizon-telemetry-server`'s tests |
-| `parity.yml`, from `ci.yml` (`parity`) and `run-parity.yml` | A pull request from this repository that changes a harness, an oracle, a probe or the runner (automatic only with `SELF_HOSTED_PARITY=true`), or carries the `run-parity` or `frame-identity` label; the `run-parity` label being added | On a registered self-hosted `horizon-game` runner: the harnesses the change can affect (`tools/parity.py --changed`); no current repository runner advertises this label |
 | `parity-main.yml` | Pushes to main; manual dispatch on `main` | On z2-mini's self-hosted Linux `horizon-parity-main` runner: the harnesses the push can affect |
-| `nightly.yml` (`audit`) | Manual dispatch only (no schedule since the Mac mini left in 2026-12) | On a self-hosted macOS `horizon-game` runner, which no machine provides now: every harness (`tools/parity.py --all`) |
 
 An `#[ignore]`d test also runs when something else starts it:
 
@@ -445,9 +326,6 @@ keep a working build until they update themselves. `.github/release-line.txt` st
 | `feature` | Listed under **New** in the Nightly's and the launcher's notes |
 | `release-now` | A Nightly as soon as main's checks and parity-main pass, past the batch rule and the day's cap |
 | `skip-release` | Doesn't trigger a Nightly or a launcher release and isn't listed in the notes |
-| `run-parity` | Runs the parity job once on a fork's pull request |
-| `full-parity` | Requests every affected harness on the `horizon-game` route; no current repository runner advertises this label |
-| `parity-regression` | Opened by the nightly audit for a harness that fails on main |
 | `release-blocker` | On an issue: no Nightly is published while it is open ([When it releases](#when-it-releases)) |
 
 Pull requests without `feature` are listed under **Fixed**. Titles are written for players, since they become
@@ -477,7 +355,7 @@ the world has loaded) on hosted `ubuntu-24.04`, on the CPU (Xvfb and Mesa's lava
 `horizon-prepare` makes from the vanilla data (`tools/ci/game_smoke.sh`: frames drawn, chunks generated and meshed, a
 player, no error). The Mac builds no longer draw a world before they ship, as the Mac mini's did: GitHub's Macs have
 no game files of their own, and the data's secret steps run on Linux only. `exporters`, which every leg packages,
-takes the same data the same way. Both follow [hosted parity's rules](ci-runners.md#hosted-parity).
+takes the same data the same way. Both follow [the vanilla data rules](ci-runners.md#vanilla-data-in-ci).
 
 The musl archive is an optional manual download for musl-based Linux desktops; see
 [installation and updates](native-client.md#musl-linux-manual-installation). The launcher still selects the
@@ -832,34 +710,12 @@ commit's source to build them ([modding/src/how-to/native-mods.md](modding/src/h
 
 ### Trusted reviewers
 
-One list, `.github/trusted-reviewers.txt`, governs two things for the people on it (kacpherek, rdbtCVS and
-Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with no repository role: `/nightly` (below) and triage by comment.
+One list, `.github/trusted-reviewers.txt`, governs `/nightly` for the people on it (kacpherek, rdbtCVS and
+Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with no repository role (below).
 
-```text
-/close                    closes an issue as completed; a pull request is closed without merging
-/close not planned        closes an issue as not planned
-/close duplicate of #123  comments "Duplicate of #123", closes as a duplicate
-/reopen
-/label bug, good first issue    existing labels only; never creates one
-/unlabel bug
-/unclaim @login           releases someone else's claim on an issue (anyone can `/claim` and `/unclaim` their own)
-```
-
-- **Where.** On the first line of a comment on the issue or pull request (`.github/workflows/triage-command.yml`,
-  `tools/ci/triage_command.py`). The workflow answers with one comment, `🤖 Triage: <action>, on behalf of @login`,
-  linking the comment that asked; a refusal answers too. Claims are their own workflow
-  (`.github/workflows/claim-command.yml`, `tools/ci/claim_command.py`), open to everyone for their own claim.
-- **Refused.** Any label with `release` in its name (`release-now`, `release-blocker`, `skip-release`) and
-  `full-parity`, `run-parity`, and removing `needs-proof` (adding it is fine); anything on Ludovic's own issues and pull requests; a merged pull request; a locked thread; more
-  than 60 actions per reviewer in 24 hours (counted from the workflow's own comments).
-- **Safety.** Same as `/nightly`: main's copy of the workflow runs, no pull request's code is checked out or run,
-  the comment reaches the script as env vars, and the token has `issues` and `pull-requests` write only.
-- **`needs-info`.** `/label needs-info` on an issue asks its author for more. A person's comment takes it off
-  (bots' don't count); with no answer in 7 days, `.github/workflows/needs-info.yml` (`tools/ci/needs_info.py`)
-  closes the issue as not planned. It can be reopened once the details are there.
 - **The council stays in charge.** A one-line pull request removing a reviewer's line revokes it as soon as it merges
-  (the council reviews the file under CODEOWNERS). A line `paused` stops `/nightly`, the triage commands and the
-  reviewers' claim powers for every reviewer; the council's own still work.
+  (the council reviews the file under CODEOWNERS). A line `paused` stops `/nightly` for every
+  reviewer; the council's own still work.
 - **Accounts, not names.** Each line is `<numeric GitHub ID> <login>`, and every command decides by the comment
   author's ID (`AUTHOR_ID`, from `github.event.comment.user.id`), never by the login: GitHub hands a renamed or deleted
   account's login to whoever claims it next, while an ID is never reused. The council's members are listed the same way in `.github/council.txt` (and the founder is `OWNER_ID` in
@@ -914,8 +770,8 @@ After approving the current head commit, put `/merge` on the first line of a com
   `release-now` label on a delegated entry at verification time fails the group's `verify`. This includes labels
   added after enqueue. A maintainer's
   own queue entries keep their usual checks. The rules of
-  [Merging](#merging) still bind the reviewer: read the whole diff, wait for `parity` on gameplay code, and a "don't
-  merge" from anyone holds it. A fork's workflow runs and `run-parity` still take a Team member.
+  [Merging](#merging) still bind the reviewer: read the whole diff, and a "don't
+  merge" from anyone holds it. A fork's workflow runs still take a Team member.
 - **Where.** `.github/workflows/merge-command.yml`, `tools/ci/merge_command.py`. Main's copy of the workflow runs,
   on GitHub's own runner; no pull request's code is checked out or run, and the comment reaches the script as env
   vars.
@@ -935,22 +791,6 @@ After approving the current head commit, put `/merge` on the first line of a com
   `gh api 'users/<app-slug>%5Bbot%5D' --jq .id`. `/merge` verifies the token's bot account before using it, and
   `verify` uses that ID to identify the app's queue entries. With the ID unset, delegation checks are off and
   other bots keep their usual checks. Let the app's entries leave the queue before removing or replacing the ID.
-
-### Stale pull requests
-
-`.github/workflows/stale-prs.yml` (`tools/ci/stale_prs.py`, daily) closes pull requests left waiting on their author.
-An open pull request to main gets the `stale` label and one comment naming the reason when it conflicts with main
-and saw no activity from its author for 4 days, or when its head is still the commit a changes-requested review
-looked at 7 days later and that reviewer hasn't been asked to look again, or when it is a draft and its author has
-done nothing on it for 7 days. A draft is only ever swept for that last reason, however long it has also conflicted
-or waited on a review: the longer window replaces the other two for drafts. Any push or person's comment takes
-the label off, as does marking a draft ready for review; unchanged 3 days after the notice, it is closed with a
-comment (its unfinished checks are cancelled, as `cancel-on-close.yml` would), and reopening it starts again. The merge
-queue, other bases and the labels `keep-open`, `pinned`, `proposal`, `tracker` and `release-now` are never touched, nor
-is a pull request whose mergeable state GitHub hasn't worked out yet; each one is read again right before it is
-labelled or closed. At most 30 actions a run. A dry run by hand: `gh workflow run stale-prs.yml` (its `dry_run` box is
-ticked by default), or locally `python3 tools/ci/stale_prs.py`, which only reads. Before the first scheduled run,
-`python3 tools/ci/stale_prs.py create --apply` creates the labels.
 
 ### Trusted reviewers pick the Nightly's pull requests
 
@@ -992,7 +832,7 @@ comment on any issue or pull request (`.github/workflows/nightly-command.yml`, `
     only come back when a council member adds it.
   - A one-line pull request removing a login from `.github/trusted-reviewers.txt` revokes it as soon as it merges
     (the council reviews the file under CODEOWNERS).
-  - A line `paused` in that file stops every reviewer's `/nightly` (and triage commands); the council's still work.
+  - A line `paused` in that file stops every reviewer's `/nightly`; the council's still works.
   - Main and the gate don't change, but a pick reaches every player with the next Nightly.
 
 - **Jobs.** `pick` assembles the commit and writes the notes: what reached main since the previous Nightly (New and
@@ -1009,7 +849,7 @@ comment on any issue or pull request (`.github/workflows/nightly-command.yml`, `
   schedule and `issue_comment` run the default branch; `uses: ./…` takes the caller's commit), never a merge
   request's `.github/`, and a pull request that changes `.github/` or `tools/ci/` is refused. `build` compiles the
   merge with a read-only token that isn't kept in the checkout and no signing key or Developer ID. Its `exporters` and
-  `smoke` jobs alone get the vanilla data's two secrets, by hosted parity's rules, and only when the build is main's
+  `smoke` jobs alone get the vanilla data's two secrets, by the [vanilla data rules](ci-runners.md#vanilla-data-in-ci), and only when the build is main's
   commit or an off-main dry run's (below). `sign` is the only job with the key, and checks out only main's `tools/ci/sign_release.sh`, which
   hashes the archives with the runner's `sha256sum` and signs with its OpenSSL: it never runs what `build` made.
   `publish` runs main's `horizon-release-sign`, never the archives.
@@ -1050,25 +890,6 @@ reusable workflows and `nightly.py pick`, so a fix to those can't be proven this
 
 An off-main dry run builds with `trusted: false` on GitHub's own runners, as every Nightly does, and never saves
 the Rust cache.
-
-## Nightly audit
-
-`.github/workflows/nightly.yml` runs every harness from scratch (`tools/parity.py --all`) on main, on a registered
-self-hosted `horizon-game` runner, after preparing the resources again if the preparer or its exporters changed. The
-Mac mini route left in 2026-12, so it has no schedule now and runs only by hand where such a runner exists. Hosted
-parity's runs of main ([ci-runners.md](ci-runners.md#hosted-parity))
-run every harness hosted runners can run, but file no `parity-regression` issues.
-`tools/ci/parity_issues.py` then compares the results with the previous audit
-(`.local/parity-runner/audit.json` in the runner's checkout):
-
-- a harness that fails now and passed last night, or is in its first audit, gets an issue labelled
-  `parity-regression`, titled `Parity regression: <harness>`, with the commit, the run and the end of its log (one
-  issue per harness: an open one gets a comment instead);
-- a harness with an open issue that passes again gets its issue closed.
-
-The bugs session picks the issues up. The audit's logs are the run's `nightly-parity-logs` artifact; harnesses
-listed `linux_only` are skipped there (see above). By hand: `gh workflow run "nightly audit"` (add
-`-f dry_run=true` to leave issues alone).
 
 ## Disk
 

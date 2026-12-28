@@ -210,8 +210,7 @@ pull requests switch each client over.
 - **Holding releases back or speeding one up**: maintainers label an issue `release-blocker` to hold every release
   until it is closed; the Horizon Team labels a pull request `release-now` to release it as soon as it merges.
 - **Creating the GitHub App**: an organisation owner creates and installs the `horizon-agent` GitHub App.
-- **Fork pull requests**: their checks run only after a maintainer approves them, and they run on the parity runner only
-  after a maintainer has read them and added `run-parity`.
+- **Fork pull requests**: their checks run only after a maintainer approves them.
 - **A leaked key**: its holder rotates it (docs/release-flow.md, "Signed checksums"). Launchers older than the new
   key then refuse new versions until players download the launcher again. Once clients read the signed lists
   (above), a rotation is a new roles file instead.
@@ -227,8 +226,7 @@ For version-pinned records of what a source review actually covered, see
   within minutes of merging.
 - **Until agents switch to the App**, they still work with a maintainer's GitHub account, so nothing technical separates
   the maintainer's actions from the agents'. Code owners' reviews are switched on together with the App.
-- **The Mac mini** builds the macOS release and also runs pull requests' parity checks: a pull request from this
-  repository runs its code there before review, and a fork's does once a maintainer adds `run-parity`. Code
+- **The Mac mini** builds the macOS release. Code
   running there as the runner's user could tamper with what the next release builds. Releases check out clean
   (#1024), which removes anything a pull request left in the work folder by accident, but
   not a deliberate attack. The protection is review: only agents and maintainers push to this repository, and a

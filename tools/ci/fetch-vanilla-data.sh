@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The vanilla data for a hosted runner (.github/workflows/parity-hosted.yml): datasets of the private repository
+# The vanilla data for a hosted runner (.github/workflows/game-build.yml): datasets of the private repository
 # horizon-rust/vanilla-data, the maintainers' own game files, encrypted, each unpacked into DESTINATION, a folder
 # outside the checkout. Horizon's code never downloads the game; this reads only that repository.
 #

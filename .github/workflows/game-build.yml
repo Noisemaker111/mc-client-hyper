@@ -6,9 +6,9 @@ name: game build
 # Nightly, which release.yml starts), always from main's copy of this file: the caller's commit, never the one being
 # built.
 # Two jobs need the maintainers' vanilla data: `exporters` (the pinned jars) and `smoke` (resources prepared from
-# them). Only they receive its two secrets, and they take the data by hosted parity's rules
-# (docs/ci-runners.md#hosted-parity): `plan` first checks that `ref` is main's own commit or one a dry-run/* branch
-# holds; the one step that holds a secret is hosted parity's, line for line (tests/test_ci_parity_fuzz.py); no
+# them). Only they receive its two secrets, and they take the data by the rules of
+# docs/ci-runners.md#vanilla-data-in-ci: `plan` first checks that `ref` is main's own commit or one a dry-run/* branch
+# holds; the one step that holds a secret runs only main's fetch script (tests/test_ci_game_data.py); no
 # cache is read or written there and no Cargo runs there; only our exporter classes and the smoke report leave them.
 # No job holds a signing key: signing the checksums is the callers' own job, which never runs what this one built.
 # See docs/release-flow.md.
@@ -39,7 +39,7 @@ on:
         # Hosted Macs have no keychain with the identity, so a caller has to ask for it.
         default: false
     secrets:
-      # The maintainers' vanilla data (docs/ci-runners.md#hosted-parity), for `exporters` and `smoke` only.
+      # The maintainers' vanilla data (docs/ci-runners.md#vanilla-data-in-ci), for `exporters` and `smoke` only.
       VANILLA_DATA_DEPLOY_KEY:
         required: false
       VANILLA_DATA_PASSPHRASE:
@@ -87,7 +87,6 @@ jobs:
       java: ${{ steps.java.outputs.java }}
       trusted: ${{ steps.trusted.outputs.sha }}
     steps:
-      # As hosted parity's plan job, line for line.
       - name: Access to the vanilla data
         id: access
         env:
@@ -113,12 +112,7 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no commit for heads/$DEFAULT"; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/contents/tools/ci/fetch-vanilla-data.sh?ref=$sha" --silent ||
             { echo "::error::no tools/ci/fetch-vanilla-data.sh on $DEFAULT"; exit 1; }
-          sealed=true
-          if ! gh api "repos/$GITHUB_REPOSITORY/contents/tools/ci/sealed-cache.sh?ref=$sha" --silent 2> /dev/null; then
-            sealed=false
-            echo "::warning::no tools/ci/sealed-cache.sh on $DEFAULT: no sealed cache this run"
-          fi
-          { echo "sha=$sha"; echo "sealed=$sealed"; } >> "$GITHUB_OUTPUT"
+          { echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
       # Main's commit (what every Nightly builds), or an off-main dry run's (tools/ci/nightly.py `off_main_base`),
       # asked of the API by SHA: no checkout, nothing of `ref` runs here.
       - name: The commit to build, on main or a dry-run/* branch
@@ -155,8 +149,8 @@ jobs:
           [[ "$java" =~ ^[0-9]+$ ]] || { echo "::error::no java_major in research-lock.json"; exit 1; }
           echo "java=$java" >> "$GITHUB_OUTPUT"
 
-  # The preparer (horizon-prepare), built from `ref` with no secret, no data and no cache, as parity-fuzz builds
-  # it: the data jobs run this program and build nothing, so no build script runs beside the maintainers' files.
+  # The preparer (horizon-prepare), built from `ref` with no secret, no data and no cache: the data jobs run this
+  # program and build nothing, so no build script runs beside the maintainers' files.
   preparer:
     name: preparer (no secret, no data)
     needs: plan
@@ -204,10 +198,8 @@ jobs:
             echo "HORIZON_PREPARED_CACHE=$RUNNER_TEMP/vanilla/prepared"
             echo "PARITY_SHARED=$RUNNER_TEMP/vanilla/parity-shared"
             echo "VANILLA_DATA_CACHE=$RUNNER_TEMP/vanilla-encrypted"
-            echo "SEALED=$RUNNER_TEMP/sealed"
-            echo "UNSEALED=$RUNNER_TEMP/unsealed"
             # The oracle shim's memo of JDK file hashes, guarded by this machine's stat data (tools/parity_shim.py):
-            # never sealed, restored or placed.
+            # never restored or placed.
             echo "RUNTIME_MEMO=$GITHUB_WORKSPACE/.local/parity-runner/runtime-memo"
             # This run's harness logs: one restored from an earlier run would read as this run's (a first-run log as
             # an unfinished retry).
@@ -235,7 +227,7 @@ jobs:
           BASH_ENV: ''
           ENV: ''
         run: |
-          # The trusted script in a fixed environment (see the run job's comment).
+          # The trusted script in a fixed environment (tests/test_ci_game_data.py).
           export PATH=/usr/bin:/bin
           unset BASH_ENV ENV CDPATH
           if [ -w /usr/bin ] || [ -w /bin ]; then echo "::error::/usr/bin is writable: no step with a secret"; exit 1; fi
@@ -651,10 +643,8 @@ jobs:
             echo "HORIZON_PREPARED_CACHE=$RUNNER_TEMP/vanilla/prepared"
             echo "PARITY_SHARED=$RUNNER_TEMP/vanilla/parity-shared"
             echo "VANILLA_DATA_CACHE=$RUNNER_TEMP/vanilla-encrypted"
-            echo "SEALED=$RUNNER_TEMP/sealed"
-            echo "UNSEALED=$RUNNER_TEMP/unsealed"
             # The oracle shim's memo of JDK file hashes, guarded by this machine's stat data (tools/parity_shim.py):
-            # never sealed, restored or placed.
+            # never restored or placed.
             echo "RUNTIME_MEMO=$GITHUB_WORKSPACE/.local/parity-runner/runtime-memo"
             # This run's harness logs: one restored from an earlier run would read as this run's (a first-run log as
             # an unfinished retry).
@@ -682,7 +672,7 @@ jobs:
           BASH_ENV: ''
           ENV: ''
         run: |
-          # The trusted script in a fixed environment (see the run job's comment).
+          # The trusted script in a fixed environment (tests/test_ci_game_data.py).
           export PATH=/usr/bin:/bin
           unset BASH_ENV ENV CDPATH
           if [ -w /usr/bin ] || [ -w /bin ]; then echo "::error::/usr/bin is writable: no step with a secret"; exit 1; fi
