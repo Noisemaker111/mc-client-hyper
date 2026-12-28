@@ -219,6 +219,18 @@ priv fn dress(layer: u64, mut poses: Vec<ModelPose>, over: str, under: str) {
     poses[model_part(layer, over)] = poses[model_part(layer, under)]
 }
 
+/// `CreeperRenderer.getWhiteOverlayProgress`: a fusing creeper blinks white, a tenth of the swell on and a tenth
+/// off, brighter as it goes. The step of white, 0 for none.
+/// @derived net/minecraft/client/renderer/entity/CreeperRenderer.getWhiteOverlayProgress
+priv fn creeper_white(ent: RemoteEntity) -> u32 {
+    let swelling = ent.swell.to_u32().to_f32() / 28.0f32
+    if (swelling * 10.0f32).to_u32() % 2u32 == 0u32 { return 0u32 }
+    let progress = std.f32.min(std.f32.max(swelling, 0.5f32), 1.0f32)
+    // `OverlayTexture`'s column, whose white is a twentieth stronger each step.
+    let column = (progress * 15.0f32).to_u32()
+    std.f32.max((column.to_f32() * 0.05f32 - 0.35f32) * 15.0f32 + 1.5f32, 1.0f32).to_u32()
+}
+
 /// `CreeperPowerLayer`'s grown model; the caller tints it.
 pub fn emit_creeper_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity) -> u64 {
     render_model(mut verts, mut inds, MODEL_CREEPER_ARMOR, creeper_root(ent), creeper_poses(MODEL_CREEPER_ARMOR, ent), model_sheet(SPRITE_CREEPER_ARMOR_X, SPRITE_CREEPER_ARMOR_Y, 64u32, 32u32), 255u8, 255u8)
@@ -380,7 +392,11 @@ pub fn emit_vanilla_model_mob(
     let none = (0.0f32, 0.0f32, 0.0f32)
 
     if et == ENTITY_TYPE_CREEPER {
-        return .Some(render_model(mut verts, mut inds, MODEL_CREEPER, creeper_root(ent), creeper_poses(MODEL_CREEPER, ent), model_sheet(ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, 64u32, 32u32), sky8, blk8))
+        let first = verts.len()
+        let q = render_model(mut verts, mut inds, MODEL_CREEPER, creeper_root(ent), creeper_poses(MODEL_CREEPER, ent), model_sheet(ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, 64u32, 32u32), sky8, blk8)
+        let white = creeper_white(ent)
+        if white != 0u32 { for i in first..verts.len() { verts[i].packed_meta = verts[i].packed_meta | (white << ENTITY_WHITE_SHIFT) } }
+        return .Some(q)
     }
     if et == ENTITY_TYPE_SILVERFISH {
         let l = MODEL_SILVERFISH
