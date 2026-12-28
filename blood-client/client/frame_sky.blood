@@ -226,8 +226,10 @@ pub struct FrameAir {
 /// What `LightTexture.updateLightTexture` colours the light with, beside the dimension.
 @derive(Copy)
 pub struct FrameLight {
-    /// `ClientLevel.getSkyDarken`: 0.2 at night, 1 by day and in a flash of lightning.
+    /// `ClientLevel.getSkyDarken`: 0.2 at night, 1 by day.
     pub sky_darken: f32
+    /// Lightning makes the sky's light as strong as noon's, but leaves it the hour's own tint.
+    pub flashing: bool
     pub night_vision: f32
     /// The darkness effect's pulse, taken off every colour.
     pub darkness: f32
@@ -396,8 +398,8 @@ pub fn frame_sky(cam: Camera, m: SkyMoment) -> FrameSky {
             shadow_strength: if m.dim == DIM_OVERWORLD { unit_f32(vanilla_sun_dir(m.time_of_day).y * 5.0f32) } else { 0.0f32 },
         },
         light: FrameLight {
-            // Lightning lights the ground as noon does.
-            sky_darken: if m.flash > 0.0f32 { 1.0f32 } else { sky_darken(m) },
+            sky_darken: sky_darken(m),
+            flashing: m.flash > 0.0f32,
             night_vision: if m.effects.has(MOB_EFFECT_NIGHT_VISION) { 1.0f32 } else { 0.0f32 },
             darkness: if pulse > 0.0f32 { pulse } else { 0.0f32 },
             flicker: m.flicker,
@@ -439,7 +441,7 @@ pub fn frame_uniforms(cam: Camera, m: SkyMoment, f: FrameSky, anim_time_sec: f32
     push_vec4(mut b, SHADOW_MAP_RES_F32, f.light.flicker, a.shadow_strength, f.light.gamma)
     push_vec4(mut b, a.fog_r, a.fog_g, a.fog_b, m.dim.to_f32())
     push_vec4(mut b, a.sky_r, a.sky_g, a.sky_b, f.light.darkness)
-    push_vec4(mut b, f.light.sky_darken * 0.95f32 + 0.05f32, if f.sky_drawn { 1.0f32 } else { 0.0f32 }, f.star_brightness, f.moon_phase.to_f32())
+    push_vec4(mut b, f.light.sky_darken * 0.95f32 + 0.05f32, (if f.sky_drawn { 1.0f32 } else { 0.0f32 }) + (if f.light.flashing { 2.0f32 } else { 0.0f32 }), f.star_brightness, f.moon_phase.to_f32())
     push_vec4(mut b, a.glow_r, a.glow_g, a.glow_b, a.glow_a)
     // One number holds both: 1 for night vision and 2 for a boss that darkens the world.
     push_vec4(mut b, m.rain_level, anim_time_sec, m.thunder_level, f.light.night_vision + f.light.boss_darken * 2.0f32)
