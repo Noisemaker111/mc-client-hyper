@@ -109,7 +109,6 @@ pub struct CombatSyncState {
     pub difficulty: u8
     pub difficulty_locked: bool
     pub block_events: u64
-    pub online_players: u32
     pub riding_vehicle_eid: i32
     pub speed_amp: i8
     pub slowness_amp: i8
@@ -153,7 +152,6 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
         attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32,
         simulation_distance: 10u8, difficulty: 2u8, difficulty_locked: false, block_events: 0u64,
-        online_players: 1u32,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
         has_night_vision: false,
@@ -928,23 +926,6 @@ priv fn apply_world_sync_play_packet(
     if apply_screen_sync_packet(pid, raw, mut combat, mut chat_messages) { return true }
     if pid == S2C_STOP_SOUND {
         if (try read_stop_sound_packet(raw)) is .Ok(cue) && world.sounds.len() < 4_096u64 { world.sounds.push(move cue) }
-        return true
-    }
-    if pid == S2C_PLAYER_INFO_UPDATE {
-        if (try mc_read_u8(raw, 0u64)) is .Ok((actions, p1)) {
-            if (try mc_read_varint(raw, p1)) is .Ok((cnt, _p2)) {
-                if (actions & 1u8) != 0u8 && cnt > 0 { combat.online_players += cnt.to_u32(); let pnames = decode_player_info_add_names(raw); for pi in 0u64..pnames.len() { chat_messages.push("[Player] ${pnames[pi]}") } }
-            }
-        }
-        return true
-    }
-    if pid == S2C_PLAYER_INFO_REMOVE {
-        if (try mc_read_varint(raw, 0u64)) is .Ok((cnt, _p1)) {
-            if cnt > 0 {
-                let sub = cnt.to_u32()
-                combat.online_players = if combat.online_players > sub { combat.online_players - sub } else { 0u32 }
-            }
-        }
         return true
     }
     if pid == S2C_UPDATE_ATTRIBUTES {
@@ -1755,11 +1736,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     tcam.step_sprint_fov(true, 0.1f32)
     assert tcam.fov_y_rad > 1.25f32
 
-    // Wave 19: StopSound (0x6C), PlayerInfoUpdate/Remove (0x3E/0x3D)
-    let pi_add = std.bytes.Bytes.with_capacity(8u64); pi_add.push_byte(1u8); mc_write_varint(mut pi_add, 2)
-    assert apply_combat_play_packet(S2C_PLAYER_INFO_UPDATE, pi_add.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.online_players == 3u32
-    let pi_rem = std.bytes.Bytes.with_capacity(4u64); mc_write_varint(mut pi_rem, 1)
-    assert apply_combat_play_packet(S2C_PLAYER_INFO_REMOVE, pi_rem.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.online_players == 2u32
+    // Wave 19: StopSound (0x6C)
     let ss_b = std.bytes.Bytes.with_capacity(2u64); ss_b.push_byte(0u8)
     assert apply_combat_play_packet(S2C_STOP_SOUND, ss_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && w.sounds[w.sounds.len() - 1u64].stop
 }
