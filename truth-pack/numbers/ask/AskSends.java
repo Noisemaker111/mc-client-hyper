@@ -160,6 +160,11 @@ public class AskSends {
 
         for (int w : new int[] { 1, 7, 100 }) for (int b : new int[] { 0, 2, 19 })
             did("handleInventoryButtonClick", ServerboundContainerButtonClickPacket.class, () -> mode.handleInventoryButtonClick(w, b), w, b);
+        // A crafter's slot switched off or on, said by the game mode and as the packet alone.
+        for (int slot : new int[] { 0, 4, 8 }) for (int w : new int[] { 1, 100 }) for (boolean takes : new boolean[] { false, true }) {
+            did("handleSlotStateChanged", ServerboundContainerSlotStateChangedPacket.class, () -> mode.handleSlotStateChanged(slot, w, takes), slot, w, takes);
+            say("play/container_slot_state_changed", new ServerboundContainerSlotStateChangedPacket(slot, w, takes), slot, w, takes);
+        }
         for (int slot : new int[] { 0, 9, 35 }) did("handlePickItem", ServerboundPickItemPacket.class, () -> mode.handlePickItem(slot), slot);
         for (String id : new String[] { "stone", "oak_planks", "diamond_pickaxe" }) for (boolean all : new boolean[] { false, true }) for (int w : new int[] { 1, 7 })
             did("handlePlaceRecipe", ServerboundPlaceRecipePacket.class, () -> mode.handlePlaceRecipe(w, new net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.Recipe<?>>(ResourceLocation.withDefaultNamespace(id), null), all), w, "minecraft:" + id, all);
