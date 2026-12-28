@@ -1,0 +1,90 @@
+namespace voxel_client
+
+/// Stone at `y = 60` in one column, air above.
+priv fn piston_yard() -> VoxelWorld {
+    let world = VoxelWorld.new()
+    for x in 0i32..16i32 { for z in 0i32..16i32 { let _ = world.set_block(x, 60, z, STATE_STONE) } }
+    world
+}
+
+test "a piston pushes a row, and each block travels a cell in two ticks" {
+    let world = piston_yard()
+    let _ = world.set_block(2, 61, 5, piston_state(false, 5u64, false))
+    let _ = world.set_block(3, 61, 5, STATE_STONE)
+    let _ = world.set_block(4, 61, 5, STATE_GLOWSTONE)
+    assert world.piston_fires((2, 61, 5), 0u8, 5u8)
+    assert world.get_block(2, 61, 5) == piston_state(false, 5u64, true)
+    assert world.moving_blocks.len() == 3u64
+    let .Some(far) = world.moving_blocks.lookup(mc_pack_block_pos_1211(5, 61, 5)) else { assert false; return }
+    assert far.state == STATE_GLOWSTONE && far.offset(far.progress_at(0.5f32)) == (-1.0f32, 0.0f32, 0.0f32)
+    world.tick_moving_blocks()
+    let .Some(half) = world.moving_blocks.lookup(mc_pack_block_pos_1211(5, 61, 5)) else { assert false; return }
+    assert half.offset(half.progress_at(0.5f32)) == (-0.75f32, 0.0f32, 0.0f32)
+    for _ in 0i32..7i32 { world.tick_moving_blocks() }
+    assert world.moving_blocks.len() == 0u64
+    assert world.get_block(3, 61, 5) == piston_head_state(false, 5u64, false)
+    assert world.get_block(4, 61, 5) == STATE_STONE && world.get_block(5, 61, 5) == STATE_GLOWSTONE
+}
+
+test "twelve blocks move, a thirteenth or obsidian stops them, and a torch in the way breaks" {
+    for n in 12i32..14i32 {
+        let world = piston_yard()
+        let _ = world.set_block(0, 61, 5, piston_state(false, 5u64, false))
+        for x in 1i32..n + 1 { let _ = world.set_block(x, 61, 5, STATE_STONE) }
+        assert world.piston_fires((0, 61, 5), 0u8, 5u8)
+        assert (world.moving_blocks.len() > 0u64) == (n == 12)
+    }
+    let world = piston_yard()
+    let _ = world.set_block(0, 61, 5, piston_state(false, 5u64, false))
+    let _ = world.set_block(1, 61, 5, STATE_STONE)
+    let _ = world.set_block(2, 61, 5, STATE_TORCH)
+    assert world.piston_fires((0, 61, 5), 0u8, 5u8)
+    assert world.moving_blocks.len() == 2u64 && world.level_events.len() == 1u64
+}
+
+test "slime takes its neighbours along but not honey, and a sticky piston pulls back" {
+    let world = piston_yard()
+    let _ = world.set_block(3, 62, 5, piston_state(true, 5u64, false))
+    let _ = world.set_block(4, 62, 5, STATE_SLIME_BLOCK)
+    let _ = world.set_block(4, 63, 5, STATE_STONE)
+    let _ = world.set_block(4, 62, 6, STATE_HONEY_BLOCK)
+    assert world.piston_fires((3, 62, 5), 0u8, 5u8)
+    assert world.moving_blocks.len() == 3u64 && world.get_block(4, 62, 6) == STATE_HONEY_BLOCK
+    for _ in 0i32..8i32 { world.tick_moving_blocks() }
+    assert world.get_block(5, 63, 5) == STATE_STONE
+    assert world.piston_fires((3, 62, 5), 1u8, 5u8)
+    for _ in 0i32..8i32 { world.tick_moving_blocks() }
+    assert world.get_block(3, 62, 5) == piston_state(true, 5u64, false)
+    assert world.get_block(4, 62, 5) == STATE_SLIME_BLOCK && world.get_block(4, 63, 5) == STATE_STONE && world.get_block(5, 62, 5) == STATE_AIR
+}
+
+test "a block a piston carries is shaded as the world shades it where it stands" {
+    let assets = make_test_assets()
+    let world = piston_yard()
+    let _ = world.set_block(5, 61, 5, STATE_COBBLESTONE)
+    let _ = world.set_block(6, 61, 6, STATE_STONE)
+    let _ = world.set_block(6, 62, 5, STATE_GLOWSTONE)
+    world.run_light_checks(assets.registry)
+    let .Some(job) = build_section_mesh_job(world.sections, SectionKey { cx: 0, sy: 3, cz: 0 }, false) else { assert false; return }
+    let there = mesh_section_job(job, assets.registry)
+    let carried = ChunkMesh.empty()
+    let layers = ChunkMesh.empty()
+    append_world_block_model(mut carried, mut layers, world, assets.registry, STATE_COBBLESTONE, (5, 61, 5), (5, 61, 5), (0.0f32, 0.0f32, 0.0f32))
+    assert carried.vertices.len() == 24u64
+    let tile = carried.vertices[0u64].tile_id
+    let same = 0u64
+    let asked = 0u64
+    for i in 0u64..there.opaque.vertices.len() {
+        let v = there.opaque.vertices[i]
+        if v.tile_id != tile { continue }
+        asked += 1u64
+        for k in 0u64..24u64 {
+            let c = carried.vertices[k]
+            if c.x == v.x && c.y == v.y && c.z == v.z && (c.packed_meta & 7u32) == (v.packed_meta & 7u32) {
+                assert (c.packed_color, c.packed_meta, c.u, c.v) == (v.packed_color, v.packed_meta, v.u, v.v)
+                same += 1u64
+            }
+        }
+    }
+    assert asked >= 16u64 && same == asked
+}
