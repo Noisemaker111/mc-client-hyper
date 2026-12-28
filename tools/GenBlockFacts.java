@@ -43,7 +43,8 @@ public final class GenBlockFacts {
             var states = b.getStateDefinition().getPossibleStates();
             int base = Block.getId(states.get(0));
             blocks.append(BuiltInRegistries.BLOCK.getKey(b).getPath()).append(' ').append(base).append(' ').append(states.size());
-            int dust = -1;
+            // `FallingDustParticle.Provider`: a falling block's own dust colour, else what `BlockColors.getColor` falls back to.
+            int dust = b.defaultBlockState().getMapColor(none, at).col;
             if (b instanceof FallingBlock f) dust = f.getDustColor(b.defaultBlockState(), none, at) & 0xFFFFFF;
             int ignite = 0;
             var odds = FireBlock.class.getDeclaredFields();
@@ -97,7 +98,7 @@ public final class GenBlockFacts {
         for (var t : BuiltInRegistries.PARTICLE_TYPE) types.append(BuiltInRegistries.PARTICLE_TYPE.getKey(t).getPath()).append(t.getOverrideLimiter() ? " far" : "").append('\n');
         String out = "/// Written by `tools/GenBlockFacts.java` from vanilla 1.21.1's own code; do not edit by hand.\n"
             + "namespace voxel_client\n\n"
-            + "/// One block to a line, in registry order: name, first state, states, falling-dust colour (-1: not a falling block),\n"
+            + "/// One block to a line, in registry order: name, first state, states, falling-dust colour where no tint applies,\n"
             + "/// whether fire takes to it, then each property with its values in the order state numbers count them.\n"
             + "/// @derived net/minecraft/world/level/block/Blocks\n"
             + "pub const BLOCK_FACTS_BLOCKS: str = \"\"\"\n" + blocks + "\"\"\"\n\n"
