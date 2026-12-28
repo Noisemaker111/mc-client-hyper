@@ -268,6 +268,20 @@ priv fn only_parts(layer: u64, poses: Vec<ModelPose>, names: [str; 5]) -> Vec<Mo
     out
 }
 
+/// `Squid.xBodyRot` of one out of water: it leans towards a right angle by a fiftieth each tick.
+priv fn squid_pitch(age: f32) -> f32 {
+    let lean: f32 = 0.0f32
+    let tick: f32 = 1.0f32
+    while tick < age {
+        lean = lean + (-90.0f32 - lean) * 0.02f32
+        tick = tick + 1.0f32
+    }
+    lean
+}
+
+pub const WITHER_SHIELDED_X: u32 = 896u32
+pub const WITHER_SHIELDED_Y: u32 = 2_688u32
+
 /// The mobs this file draws; `.None` leaves the entity to the other emitters.
 pub fn emit_vanilla_model_mob(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, dimension: u8, wet: bool, sky8: u8, blk8: u8,
@@ -435,7 +449,19 @@ pub fn emit_vanilla_model_mob(
         place_part(l, mut poses, "tail", -2.0f32, 6.9f32 + model_cos(ribs) * 10.0f32, -0.5f32 + model_sin(ribs) * 10.0f32)
         turn_part(l, mut poses, "tail", (0.265f32 + 0.1f32 * breath) * pi, 0.0f32, 0.0f32)
         turn_part(l, mut poses, "center_head", head_x, head_y, 0.0f32)
-        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, (2.0f32, 2.0f32, 2.0f32), none), poses, model_sheet(ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32), sky8, 255u8))
+        // `WitherBoss.aiStep` turns an idle side head from zero to the body's yaw, ten degrees a tick.
+        let away = wrap_degrees(ent.yaw_deg)
+        let turned = std.f32.min(std.f32.max(away, -10.0f32 * (age - 1.0f32)), 10.0f32 * (age - 1.0f32))
+        let side = (turned - away) * d2r
+        turn_part(l, mut poses, "right_head", 0.0f32, side, 0.0f32)
+        turn_part(l, mut poses, "left_head", 0.0f32, side, 0.0f32)
+        // `WitherBossRenderer`: newly summoned it is smaller and wears its blue skin, blinking as it ends.
+        let shielded = if ent.variant > 0 { ent.variant } else { 0 }
+        let size: f32 = if shielded > 0 { 2.0f32 - shielded.to_f32() / 440.0f32 } else { 2.0f32 }
+        let blue = shielded > 80 || (shielded > 0 && (shielded / 5) % 2 != 1)
+        let sheet = if blue { model_sheet(WITHER_SHIELDED_X, WITHER_SHIELDED_Y, 64u32, 64u32) }
+            else { model_sheet(ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32) }
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, (size, size, size), none), poses, sheet, sky8, 255u8))
     }
     if et == ENTITY_TYPE_SHULKER {
         let l = MODEL_SHULKER
@@ -499,11 +525,19 @@ pub fn emit_vanilla_model_mob(
         // `SquidRenderer.setupRotations`: turned about a point half a block up, then lowered 1.2.
         let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.5f32, ent.z.to_f32())
             .mul(Pose4.rot_y((180.0f32 - yaw) * d2r))
+            .mul(Pose4.rot_x(squid_pitch(age) * d2r))
             .mul(Pose4.translation(0.0f32, -1.2f32, 0.0f32))
             .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
             .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
         // A glow squid lights itself.
-        return .Some(render_model(mut verts, mut inds, l, root, model_poses(l), model_sheet(sx, sy, 64u32, 32u32), sky8, if glow { 255u8 } else { blk8 }))
+        // `Squid.aiStep` out of water: the arms open with `tentacleMovement`, which a client stops at a full turn.
+        let ticks = age - 1.0f32
+        let moved = std.f32.min(0.13333334f32 * ticks, 6.2831855f32)
+        let opened = model_sin(moved)
+        let angle = (if opened < 0.0f32 { -opened } else { opened }) * pi * 0.25f32
+        let poses = model_poses(l)
+        for i in 0i64..8i64 { turn_part(l, mut poses, "tentacle$i", angle, poses[model_part(l, "tentacle$i")].yr, 0.0f32) }
+        return .Some(render_model(mut verts, mut inds, l, root, poses, model_sheet(sx, sy, 64u32, 32u32), sky8, if glow { 255u8 } else { blk8 }))
     }
     if is_villager_model(et) { return .Some(emit_villager_model(mut verts, mut inds, ent, age, sky8, blk8)) }
     if is_small_model(et) { return .Some(emit_small_model(mut verts, mut inds, ent, age, sky8, blk8)) }
