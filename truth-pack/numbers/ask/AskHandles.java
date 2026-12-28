@@ -406,6 +406,21 @@ public class AskHandles {
         for (int n : new int[] { 0, 7, -1, 2000000000 })
             say("ping", new net.minecraft.network.protocol.common.ClientboundPingPacket(n), () -> List.of());
 
+        // The configuration before play: the same answers over its own protocol, and which packs the client says it holds.
+        for (long n : new long[] { 0, -1, 987654321L })
+            configuring("keep_alive", new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(n), p -> p.handle(Stage.connection));
+        for (int n : new int[] { 0, -1, 424242 })
+            configuring("ping", new net.minecraft.network.protocol.common.ClientboundPingPacket(n), p -> p.handle(Stage.connection));
+        var configuration = Vanilla.blank(net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl.class);
+        Vanilla.set(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection",
+            Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection"));
+        Vanilla.set(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "minecraft", mc);
+        Vanilla.set(configuration, configuration.getClass(), "knownPacks", new net.minecraft.client.multiplayer.KnownPacksManager());
+        var core = net.minecraft.server.packs.repository.KnownPack.vanilla("core");
+        for (var offered : List.of(List.<net.minecraft.server.packs.repository.KnownPack>of(), List.of(core), List.of(new net.minecraft.server.packs.repository.KnownPack("mod", "extra", "1")),
+                List.of(new net.minecraft.server.packs.repository.KnownPack("minecraft", "core", "1.20"))))
+            configuring("select_known_packs", new net.minecraft.network.protocol.configuration.ClientboundSelectKnownPacks(offered), p -> p.handle(configuration));
+
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
         write(out + "/handles.said.gz", saidBytes);
@@ -488,6 +503,34 @@ public class AskHandles {
         for (int n : ABOUT) asked.writeInt(n);
         ABOUT.clear();
         said.writeUTF("handles play/" + name);
+        said.writeByte(lines.size());
+        for (String line : lines) said.writeUTF(line);
+        cases++;
+    }
+
+    static <L extends net.minecraft.network.PacketListener, P extends Packet<? super L>> void configuring(String name, P packet, java.util.function.Consumer<P> handle) throws IOException {
+        @SuppressWarnings("unchecked") var in = (ProtocolInfo<net.minecraft.network.protocol.configuration.ClientConfigurationPacketListener>) (ProtocolInfo<?>) net.minecraft.network.protocol.configuration.ConfigurationProtocols.CLIENTBOUND;
+        var buf = Unpooled.buffer();
+        @SuppressWarnings("unchecked") var told = (Packet<? super net.minecraft.network.protocol.configuration.ClientConfigurationPacketListener>) (Packet<?>) packet;
+        in.codec().encode(buf, told);
+        var bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        replied.clear();
+        handle.accept(packet);
+        var lines = new ArrayList<String>();
+        for (var reply : replied) {
+            var back = Unpooled.buffer();
+            @SuppressWarnings("unchecked") var one = (Packet<? super net.minecraft.network.protocol.configuration.ServerConfigurationPacketListener>) reply;
+            net.minecraft.network.protocol.configuration.ConfigurationProtocols.SERVERBOUND.codec().encode(back, one);
+            var answer = new byte[back.readableBytes()];
+            back.readBytes(answer);
+            lines.add("reply " + HexFormat.of().formatHex(answer));
+        }
+        asked.writeUTF("configuration/" + name);
+        asked.writeShort(bytes.length);
+        asked.write(bytes);
+        asked.writeByte(0);
+        said.writeUTF("handles configuration/" + name);
         said.writeByte(lines.size());
         for (String line : lines) said.writeUTF(line);
         cases++;
