@@ -213,6 +213,11 @@ pub struct HudState {
     pub underwater: bool
     pub xp_progress: f32
     pub xp_level: i32
+    /// The ridden mob's hearts (0 on foot or in a boat), its health in half hearts, and the jump bar.
+    pub vehicle_hearts: i32 = 0
+    pub vehicle_health: i32 = 0
+    pub jump_bar: bool = false
+    pub jump_scale: f32 = 0.0f32
     pub chat_lines: Vec<str>
     pub chat_input_open: bool = false
     pub chat_input_text: str = ""
@@ -753,15 +758,21 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     if state.show_survival_hud {
         // 5a. Official Mojang `experience_bar_background.png` + `experience_bar_progress.png` (182x5)
         let xp_y = sh - 29.0f32 * gui_scale
+        // `renderJumpMeter` takes the experience bar's place on a saddled mount.
+        let (bg_x, bg_y, fill_x, fill_y, progress) = if state.jump_bar {
+            (SPRITE_JUMP_BG_X, SPRITE_JUMP_BG_Y, SPRITE_JUMP_FILL_X, SPRITE_JUMP_FILL_Y, state.jump_scale)
+        } else {
+            (SPRITE_XP_BG_X, SPRITE_XP_BG_Y, SPRITE_XP_FILL_X, SPRITE_XP_FILL_Y, state.xp_progress)
+        }
         push_sprite_rect(
             mut vertices, mut indices, sw, sh,
             bar_x, xp_y,
             SPRITE_XP_BG_W.to_f32() * gui_scale,
             SPRITE_XP_BG_H.to_f32() * gui_scale,
-            SPRITE_XP_BG_X, SPRITE_XP_BG_Y, SPRITE_XP_BG_W, SPRITE_XP_BG_H,
+            bg_x, bg_y, SPRITE_XP_BG_W, SPRITE_XP_BG_H,
             1.0f32,
         )
-        let xp_clamped = if state.xp_progress < 0.0f32 { 0.0f32 } else if state.xp_progress > 1.0f32 { 1.0f32 } else { state.xp_progress }
+        let xp_clamped = if progress < 0.0f32 { 0.0f32 } else if progress > 1.0f32 { 1.0f32 } else { progress }
         let fill_px = (xp_clamped * SPRITE_XP_FILL_W.to_f32() + 0.5f32).to_u32()
         let fill_w = if fill_px > SPRITE_XP_FILL_W { SPRITE_XP_FILL_W } else { fill_px }
         if fill_w > 0u32 {
@@ -770,7 +781,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 bar_x, xp_y,
                 fill_w.to_f32() * gui_scale,
                 SPRITE_XP_FILL_H.to_f32() * gui_scale,
-                SPRITE_XP_FILL_X, SPRITE_XP_FILL_Y, fill_w, SPRITE_XP_FILL_H,
+                fill_x, fill_y, fill_w, SPRITE_XP_FILL_H,
                 1.0f32,
             )
         }
@@ -842,7 +853,21 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         } else {
             (SPRITE_FOOD_BG_X, SPRITE_FOOD_BG_Y, SPRITE_FOOD_FULL_X, SPRITE_FOOD_FULL_Y, SPRITE_FOOD_HALF_X, SPRITE_FOOD_HALF_Y)
         }
-        for fi in 0i32..10i32 {
+        // `renderVehicleHealth`: the mount's hearts stand where the drumsticks were, ten to a row.
+        let vehicle_rows = (state.vehicle_hearts + 9) / 10
+        for vi in 0i32..state.vehicle_hearts {
+            let vx = bar_x + (182 - 9 - (vi % 10) * 8).to_f32() * gui_scale
+            let vy = sh - (39 + (vi / 10) * 10).to_f32() * gui_scale
+            let size = SPRITE_HEART_W.to_f32() * gui_scale
+            push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_BG_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            if vi * 2 + 1 < state.vehicle_health {
+                push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_FULL_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            } else if vi * 2 + 1 == state.vehicle_health {
+                push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_HALF_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            }
+        }
+        let drumsticks = if state.vehicle_hearts > 0 { 0 } else { 10 }
+        for fi in 0i32..drumsticks {
             let fx = bar_x + (182 - 9 - fi * 8).to_f32() * gui_scale
             push_sprite_rect(
                 mut vertices, mut indices, sw, sh,
@@ -921,7 +946,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 }
                 push_sprite_rect(
                     mut vertices, mut indices, sw, sh,
-                    bx, arm_row_y,
+                    bx, arm_row_y - (if vehicle_rows > 1 { (vehicle_rows - 1) * 10 } else { 0 }).to_f32() * gui_scale,
                     SPRITE_AIR_W.to_f32() * gui_scale,
                     SPRITE_AIR_H.to_f32() * gui_scale,
                     bsx, bsy, SPRITE_AIR_W, SPRITE_AIR_H,
@@ -931,7 +956,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         }
 
         // 5f. Authentic Vanilla lime-green XP level badge with 1px black 4-way outline centered above XP bar
-        if state.xp_level > 0 {
+        if state.xp_level > 0 && !state.jump_bar {
             let lvl_txt = "${state.xp_level}"
             let tw = mc_text_width(lvl_txt, gui_scale, reg)
             // `Gui.renderExperienceLevel`: `(guiWidth - fontWidth) / 2` in whole GUI pixels.
