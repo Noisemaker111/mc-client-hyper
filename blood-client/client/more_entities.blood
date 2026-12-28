@@ -773,22 +773,26 @@ priv fn emit_more_projectiles_and_extras(mut verts: Vec<Vertex>, mut inds: Vec<u
 }
 
 /// A squid summoned in the air falls on the client itself (`Squid.aiStep` out of water), so the server
-/// sends no movement: draw it where it lands, on the first solid block below.
+/// sends no movement: gravity pulls it down each tick until it reaches water or a block.
 /// @derived net/minecraft/world/entity/animal/Squid.aiStep
 pub fn settle_squid(world: VoxelWorld, ent: RemoteEntity) -> RemoteEntity {
     let out = ent
     if ent.entity_type != ENTITY_TYPE_SQUID && ent.entity_type != ENTITY_TYPE_GLOW_SQUID { return out }
     let bx = floor_f32_to_i32(ent.x.to_f32())
-    let by = floor_f32_to_i32(ent.y.to_f32())
     let bz = floor_f32_to_i32(ent.z.to_f32())
-    if world.get_block(bx, by, bz) != 0u16 { return out }
-    for dy in 1i32..16i32 {
-        let state = world.get_block(bx, by - dy, bz)
-        if state == 0u16 || (state >= 80u16 && state <= 95u16) { continue }
-        out.y = (by - dy + 1).to_f64()
-        break
+    let fall = 0.0
+    for _tick in 0u32..40u32 {
+        let by = floor_f32_to_i32(out.y.to_f32())
+        let state = world.get_block(bx, by, bz)
+        if state >= 80u16 && state <= 95u16 && out.y - by.to_f64() < 8.0 / 9.0 { return out }
+        if state != 0u16 && (state < 80u16 || state > 95u16) {
+            out.y = (by + 1).to_f64()
+            return out
+        }
+        fall = (fall + 0.08) * 0.98
+        out.y = out.y - fall
     }
-    out
+    ent
 }
 
 /// Appends GPU geometry for the remaining Vanilla 1.21.1 living mobs and projectiles onto the live entity mesh.
