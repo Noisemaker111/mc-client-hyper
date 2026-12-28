@@ -1,0 +1,252 @@
+/// The letters past ASCII, from the game's own bitmap font sheets, and the reading of text that holds them.
+/// @derived net/minecraft/client/gui/font/providers/BitmapProvider & net/minecraft/client/gui/font/FontSet
+namespace voxel_client
+
+/// One letter on a font sheet: where it is in the atlas, the size of its cell, how far its top is above
+/// the baseline, and how far the next letter starts.
+@derive(Copy)
+pub struct Glyph {
+    pub code: u32
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub ascent: i32
+    pub advance: u32
+}
+
+/// The letter at byte `at` of UTF-8 text and the byte after it.
+pub fn letter_at(raw: [u8], at: u64) -> (u32, u64) {
+    let first = raw[at].to_u32()
+    let (more, start) = if first < 0x80u32 { (0u64, first) }
+        else if first >= 0xf0u32 { (3u64, first & 7u32) }
+        else if first >= 0xe0u32 { (2u64, first & 15u32) }
+        else { (1u64, first & 31u32) }
+    let code = start
+    let i = at + 1u64
+    while i < at + 1u64 + more && i < raw.len() {
+        code = (code << 6u32) | (raw[i].to_u32() & 63u32)
+        i += 1u64
+    }
+    (code, i)
+}
+
+/// The letter `code` among `glyphs`, which are in the order of their codes.
+pub fn find_glyph(glyphs: [Glyph], code: u32) -> Option<Glyph> {
+    let low: u64 = 0u64
+    let high = glyphs.len()
+    while low < high {
+        let middle = (low + high) / 2u64
+        if glyphs[middle].code == code { return .Some(glyphs[middle]) }
+        if glyphs[middle].code < code { low = middle + 1u64 } else { high = middle }
+    }
+    .None
+}
+
+/// Puts one bitmap provider's sheet into the atlas at `(at_x, at_y)` and adds the letters `rows` names on
+/// it, but for any an earlier provider had.
+priv fn add_sheet(mut glyphs: Vec<Glyph>, mut taken: Vec<bool>, sheet: image.Image, at: (u32, u32), rows: [str], height: u32, ascent: i32) {
+    if rows.len() == 0u64 { return }
+    let first: [u8] = rows[0u64]
+    let columns: u32 = 0u32
+    let k: u64 = 0u64
+    while k < first.len() { let (_, next) = letter_at(first, k); k = next; columns += 1u32 }
+    if columns == 0u32 { return }
+    let cell_w = sheet.w / columns
+    let cell_h = sheet.h / rows.len().to_u32()
+    for r in 0u64..rows.len() {
+        let raw: [u8] = rows[r]
+        let i: u64 = 0u64
+        let column: u32 = 0u32
+        while i < raw.len() {
+            let (code, next) = letter_at(raw, i)
+            i = next
+            let left = column * cell_w
+            let top = r.to_u32() * cell_h
+            column += 1u32
+            if code < 128u32 || code >= 0x1_0000u32 || taken[code.to_u64()] { continue }
+            let ink: u32 = 0u32
+            for gx in 0u32..cell_w {
+                for gy in 0u32..cell_h {
+                    if sheet.pixels[((top + gy).to_u64() * sheet.w.to_u64() + (left + gx).to_u64()) * 4u64 + 3u64] > 0u8 { ink = gx + 1u32; break }
+                }
+            }
+            taken[code.to_u64()] = true
+            // `(int)(0.5 + inked width * scale) + 1`
+            glyphs.push(Glyph { code, x: at.0 + left, y: at.1 + top, w: cell_w, h: cell_h, ascent, advance: (ink * height * 2u32 + cell_h) / (cell_h * 2u32) + 1u32 })
+        }
+    }
+}
+
+/// One bitmap font of the provider list.
+struct Provider {
+    file: str
+    ascent: i32
+    height: u32
+    rows: Vec<str>
+}
+
+priv fn hex_at(raw: [u8], at: u64) -> u32 {
+    let v: u32 = 0u32
+    for k in 0u64..4u64 {
+        let c = raw[at + k].to_u32()
+        v = v * 16u32 + (if c >= 97u32 { c - 87u32 } else if c >= 65u32 { c - 55u32 } else { c - 48u32 })
+    }
+    v
+}
+
+priv fn push_letter(mut out: Vec<u8>, code: u32) {
+    if code < 0x80u32 { out.push(code.to_u8()); return }
+    let more: u32 = if code >= 0x1_0000u32 { 3u32 } else if code >= 0x800u32 { 2u32 } else { 1u32 }
+    let lead: u32 = if more == 3u32 { 0xf0u32 } else if more == 2u32 { 0xe0u32 } else { 0xc0u32 }
+    out.push((lead | (code >> (6u32 * more))).to_u8())
+    for k in 0u32..more { out.push((0x80u32 | ((code >> (6u32 * (more - 1u32 - k))) & 63u32)).to_u8()) }
+}
+
+/// The JSON string opening at `at` and the byte after it. Read by hand for the letters past U+FFFF, which the
+/// list writes as surrogate pairs.
+priv fn quoted(raw: [u8], at: u64) -> (str, u64) {
+    let out: Vec<u8> = []
+    let i = at + 1u64
+    while i < raw.len() && raw[i] != 34u8 {
+        if raw[i] != 92u8 || i + 1u64 >= raw.len() {
+            out.push(raw[i])
+            i += 1u64
+        } else if raw[i + 1u64] == 117u8 && i + 5u64 < raw.len() {
+            let code = hex_at(raw, i + 2u64)
+            i += 6u64
+            if code >= 0xd800u32 && code < 0xdc00u32 && i + 5u64 < raw.len() && raw[i] == 92u8 {
+                code = 0x1_0000u32 + ((code - 0xd800u32) << 10u32) + (hex_at(raw, i + 2u64) - 0xdc00u32)
+                i += 6u64
+            }
+            push_letter(mut out, code)
+        } else {
+            out.push(raw[i + 1u64])
+            i += 2u64
+        }
+    }
+    (std.text.from_utf8_lossy(out.view_of()), i + 1u64)
+}
+
+/// The providers of `include/default.json`, each begun by its `type`.
+priv fn providers(raw: [u8]) -> Vec<Provider> {
+    let found: Vec<Provider> = []
+    let key = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 34u8 {
+            let (text, next) = quoted(raw, i)
+            i = next
+            let after = i
+            while after < raw.len() && (raw[after] == 32u8 || raw[after] == 10u8 || raw[after] == 13u8 || raw[after] == 9u8) { after += 1u64 }
+            if after < raw.len() && raw[after] == 58u8 {
+                key = text
+                if key == "type" { found.push(Provider { file: "", ascent: 7, height: 8u32, rows: [] }) }
+            } else if found.len() > 0u64 {
+                let last = found.len() - 1u64
+                if key == "file" { found[last].file = strip_mc_namespace(text) }
+                if key == "chars" { found[last].rows.push(text) }
+            }
+            continue
+        }
+        if raw[i] >= 48u8 && raw[i] <= 57u8 && found.len() > 0u64 {
+            let n: u32 = 0u32
+            while i < raw.len() && raw[i] >= 48u8 && raw[i] <= 57u8 { n = n * 10u32 + (raw[i] - 48u8).to_u32(); i += 1u64 }
+            let last = found.len() - 1u64
+            if key == "ascent" { found[last].ascent = n.to_i32() }
+            if key == "height" { found[last].height = n }
+            continue
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// Every letter past ASCII of the default font, in the order of their codes, its sheets put in the atlas.
+pub fn load_font_glyphs(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, mut dst: [u8]) -> Vec<Glyph> {
+    let found: Vec<Glyph> = []
+    let taken: Vec<bool> = Vec.filled<bool>(65_536u64, false)
+    let fonts: Vec<Provider> = []
+    // Longer than the buffer pictures are read into.
+    let list: Vec<u8> = Vec.with_capacity(65_536u64)
+    if (try archive.bytes_into("assets/minecraft/font/include/default.json", opts, mut scratch, mut list)) is .Ok(_n) {
+        fonts = providers(list.view_of())
+    }
+    for i in 0u64..fonts.len() {
+        let file = fonts[i].file.clone()
+        let at = if file == "font/nonlatin_european.png" { (FONT_SHEETS_X, FONT_SHEETS_Y) }
+            else if file == "font/accented.png" { (FONT_SHEETS_X + 128u32, FONT_SHEETS_Y) }
+            else if file == "font/ascii.png" { (SPRITE_FONT_ASCII_X, SPRITE_FONT_ASCII_Y) }
+            else { continue }
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/${file}") is .Some(sheet) {
+            if at.1 != SPRITE_FONT_ASCII_Y { blit_sprite_exact(mut dst, at.0, at.1, sheet.w, sheet.h, sheet) }
+            add_sheet(mut found, mut taken, sheet, at, fonts[i].rows.view_of(), fonts[i].height, fonts[i].ascent)
+        }
+    }
+    // By code, for `find_glyph`.
+    let glyphs: Vec<Glyph> = []
+    let by_code: Vec<u32> = Vec.filled<u32>(65_536u64, 0u32)
+    for i in 0u64..found.len() { by_code[found[i].code.to_u64()] = i.to_u32() + 1u32 }
+    for code in 0u64..65_536u64 { if by_code[code] > 0u32 { glyphs.push(found[(by_code[code] - 1u32).to_u64()]) } }
+    glyphs
+}
+
+/// `ChatComponent`'s lines of a message: broken at spaces to `width` pixels, the lines after the first
+/// set in by a space, each keeping the colour and styles it was cut off in.
+/// @derived net/minecraft/client/gui/components/ComponentRenderUtils.wrapComponents & net/minecraft/client/StringSplitter
+pub fn wrap_chat(text: str, width: i32, reg: BakedRegistry) -> Vec<str> {
+    let lines: Vec<str> = []
+    let raw: [u8] = text
+    let from: u64 = 0u64
+    let carried: Vec<u8> = []
+    loop {
+        let styles: Vec<u8> = []
+        for i in 0u64..carried.len() { styles.push(carried[i]) }
+        // The furthest the line reaches, and the last space it could break at.
+        let at = from
+        let used: u32 = 0u32
+        let bold = false
+        for i in 0u64..carried.len() { if carried[i] == 108u8 { bold = true } }
+        let space: u64 = 0u64
+        let full = false
+        while at < raw.len() {
+            if raw[at] == 10u8 { break }
+            let (code, next) = letter_at(raw, at)
+            if code == 0xa7u32 && next < raw.len() {
+                if raw[next] == 108u8 { bold = true } else if raw[next] == 114u8 || chat_formatting_rgb(raw[next]) is .Some(_) { bold = false }
+                let (_, past) = letter_at(raw, next)
+                at = past
+                continue
+            }
+            let step = reg.letter_advance(code) + (if bold { 1u32 } else { 0u32 })
+            if used + step > width.to_u32() && at > from { full = true; break }
+            if code == 32u32 { space = at }
+            used += step
+            at = next
+        }
+        let mut_end = at
+        let resume = at
+        if full {
+            if raw[at] == 32u8 { resume = at + 1u64 }
+            else if space > from { mut_end = space; resume = space + 1u64 }
+        } else if at < raw.len() {
+            resume = at + 1u64
+        }
+        let out: Vec<u8> = []
+        if lines.len() > 0u64 { out.push(32u8) }
+        for i in 0u64..styles.len() { out.push(0xc2u8); out.push(0xa7u8); out.push(styles[i]) }
+        for i in from..mut_end { out.push(raw[i]) }
+        lines.push(std.text.from_utf8_lossy(out.view_of()))
+        // What was still in force where the line was cut.
+        for i in from..mut_end {
+            if raw[i] == 0xa7u8 && i > 0u64 && raw[i - 1u64] == 0xc2u8 && i + 1u64 < mut_end {
+                let code = raw[i + 1u64]
+                if code == 114u8 || chat_formatting_rgb(code) is .Some(_) { carried.clear() }
+                if code != 114u8 { carried.push(code) }
+            }
+        }
+        if resume >= raw.len() { break }
+        from = resume
+    }
+    lines
+}
