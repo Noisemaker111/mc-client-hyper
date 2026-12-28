@@ -99,6 +99,13 @@ final class Stage extends ClientLevel {
     @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types t, int x, int z) { return top != null ? top : ground == null ? super.getHeight(t, x, z) : floor == null || t.isOpaque().test(floor) ? ground : ground - 1; }
     @Override public int getBrightness(LightLayer l, BlockPos p) { return ground != null ? l == LightLayer.SKY ? 15 : 0 : l == LightLayer.SKY ? open : torch; }
     @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(torch, open - darken); }
+    /** Who is breaking what, and how far along, as the renderer would be told. */
+    Map<Integer, String> cracked = new HashMap<>();
+    @Override public void destroyBlockProgress(int breaker, BlockPos p, int stage) {
+        if (cracked == null) cracked = new HashMap<>();
+        if (stage >= 0 && stage < 10) cracked.put(breaker, p.getX() + " " + p.getY() + " " + p.getZ() + " " + stage);
+        else cracked.remove(breaker);
+    }
     /** Only when particles are what is asked about. */
     boolean particles;
     @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (fallen != null) fallen.add(new Object[] { o, a, b, c, d, e, f }); if (particles) super.addParticle(o, a, b, c, d, e, f); }

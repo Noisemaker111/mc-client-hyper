@@ -464,6 +464,25 @@ public class AskHandles {
                 List.of(new net.minecraft.server.packs.repository.KnownPack("minecraft", "core", "1.20"))))
             configuring("select_known_packs", new net.minecraft.network.protocol.configuration.ClientboundSelectKnownPacks(offered), p -> p.handle(configuration));
 
+        // Chunks arriving in batches: how many a tick the client asks for back. A batch this large is timed at the floor of
+        // what the last ones took whatever the clock says, so the answer is the same every time it is asked.
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "chunkBatchSizeCalculator", new net.minecraft.client.multiplayer.ChunkBatchSizeCalculator());
+        for (int n : new int[] { 0, 1_000_000_000, 1_000_000_000, 1_000_000_000, 0 }) {
+            say("chunk_batch_start", ClientboundChunkBatchStartPacket.INSTANCE, List::of);
+            say("chunk_batch_finished", new ClientboundChunkBatchFinishedPacket(n), List::of);
+        }
+        // A fight beginning and ending changes nothing the player holds.
+        say("player_combat_enter", ClientboundPlayerCombatEnterPacket.INSTANCE, List::of);
+        for (int n : new int[] { 0, 600 }) say("player_combat_end", new ClientboundPlayerCombatEndPacket(n), List::of);
+        // How far gone a block someone else is breaking looks; past the ninth stage it is mended.
+        for (int[] c : new int[][] { { 501, 3, 64, -7, 0 }, { 501, 3, 64, -7, 9 }, { 501, 3, 64, -7, 10 }, { 77, -30000, -60, 29999, 4 }, { 77, 1, 319, -1, 7 }, { 77, 1, 319, -1, -1 } }) {
+            ABOUT.add(c[0]);
+            say("block_destruction", new ClientboundBlockDestructionPacket(c[0], new BlockPos(c[1], c[2], c[3]), c[4]), () -> {
+                var crack = stage.cracked.get(c[0]);
+                return List.of(crack == null ? "whole" : "crack " + crack);
+            });
+        }
+
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
         write(out + "/handles.said.gz", saidBytes);
