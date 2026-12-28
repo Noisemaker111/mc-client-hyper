@@ -56,7 +56,7 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
       const all = Array.from({ length: kept }, (_, k) => { o.at = start + (n > MOST ? (k * 2654435761) % 4294967296 % n : k) * 80; return drawn(Array.from({ length: 20 }, () => o.f32())); });
       o.at = start + n * 80;
       const ours: Air = { count: n / moments, at: [0, 1, 2].map((i) => spots(all.map((p) => p.at[i]!))), size: spots(all.map((p) => p.size)), look: [0, 1, 2, 3].map((k) => all.reduce((sum, p) => sum + p.look[k]!, 0) / Math.max(1, kept)) };
-      const when = ticks.length ? `after ${ticks[t]} ticks: ` : "", group = thing.startsWith("sent") ? "sent by the server" : thing.startsWith("broken") ? "of a broken block" : /^(the air|under)/.test(thing) ? "of the air itself" : "around a block";
+      const when = ticks.length ? `after ${ticks[t]} ticks: ` : "", group = thing.startsWith("level event") ? `of a level event (LevelRenderer.levelEvent ${thing.split(" ")[2]})` : thing.startsWith("sent") ? "sent by the server" : thing.startsWith("broken") ? "of a broken block" : /^(the air|under)/.test(thing) ? "of the air itself" : "around a block";
       const wrong = (check: string, what: string, detail: string) => report.wrong(`${thing}/${check}`, `${what}, ${group}${check === "amount" && ours.count === 0 ? ` (${kinds})` : ""}`, thing, `${when}${detail} (${kinds || "none"})`);
       if (theirs.count < 0.02) {
         report.asked(`${thing}/amount`);
@@ -77,4 +77,4 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
   }
 }
 
-export const families = { "particles": compareParticles };
+export const families = { "particles": compareParticles, "level-events": compareParticles };
