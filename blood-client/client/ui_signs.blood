@@ -1,0 +1,163 @@
+/// Writing on a sign or a hanging sign.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen & SignEditScreen & HangingSignEditScreen
+namespace voxel_client
+
+/// The sign the server has asked the player to write on.
+pub struct SignEdit {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub front: bool
+    pub hanging: bool
+    pub wood: str
+    pub lines: Vec<str>
+    pub line: u64
+    /// The dye's text colour as the board shows it, RGB.
+    pub colour: u32
+}
+
+pub fn is_sign_screen(name: str) -> bool { name == "SignEditScreen" || name == "HangingSignEditScreen" }
+
+pub fn SignEdit.screen(sign: SignEdit) -> str { if sign.hanging { "HangingSignEditScreen" } else { "SignEditScreen" } }
+
+/// `SignText`'s colour in the editor: the dye's, at two fifths unless it glows.
+/// @derived net/minecraft/world/item/DyeColor.getTextColor & net/minecraft/client/renderer/blockentity/SignRenderer.getDarkColor
+priv fn text_colour(dye: str, glows: bool) -> u32 {
+    let colours: [u32; 16] = [0xffffffu32, 0xff681fu32, 0xff00ffu32, 0x9ac0cdu32, 0xffff00u32, 0xbfff00u32, 0xff69b4u32, 0x808080u32, 0xd3d3d3u32, 0x00ffffu32, 0xa020f0u32, 0x0000ffu32, 0x8b4513u32, 0x00ff00u32, 0xff0000u32, 0x000000u32]
+    for i in 0u64..16u64 {
+        if DYE_NAMES[i] != dye { continue }
+        let c = colours[i]
+        if glows { return c }
+        return ((((c >> 16u32) * 2u32) / 5u32) << 16u32) | (((((c >> 8u32) & 255u32) * 2u32) / 5u32) << 8u32) | (((c & 255u32) * 2u32) / 5u32)
+    }
+    0u32
+}
+
+/// The words of a sign's line as saved: a JSON text component.
+priv fn line_words(saved: str) -> str {
+    let raw: [u8] = saved
+    if raw.len() < 2u64 { return "" }
+    let at: u64 = 0u64
+    if raw[0u64] == 34u8 {
+        at = 1u64
+    } else {
+        let key = "\"text\":\""
+        if !saved.contains(key) { return "" }
+        let parts = saved.split(key)
+        return line_words("\"${parts[1u64]}")
+    }
+    let out: Vec<u8> = []
+    while at < raw.len() && raw[at] != 34u8 {
+        if raw[at] == 92u8 && at + 1u64 < raw.len() { at += 1u64 }
+        out.push(raw[at])
+        at += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The sign at `(x, y, z)` as it stands, ready to be written on.
+pub fn SignEdit.of(world: VoxelWorld, x: i32, y: i32, z: i32, front: bool) -> SignEdit {
+    let (block, _) = vanilla_state_to_name_and_variant(world.get_block(x, y, z))
+    let wood = "oak"
+    // The longest that fits, so dark oak is not taken for oak.
+    for i in 0u64..11u64 { if block.starts_with("${SIGN_WOODS[i]}_") { wood = SIGN_WOODS[i].clone() } }
+    let sign = SignEdit { x, y, z, front, hanging: block.ends_with("_hanging_sign"), wood, lines: ["", "", "", ""], line: 0u64, colour: 0u32 }
+    let key = mc_pack_block_pos_1211(x, y, z)
+    if world.block_entities.lookup(key) is .Some(held) {
+        let said = if front { held.sign_front.clone() } else { held.sign_back.clone() }
+        for i in 0u64..said.len() { if i < 4u64 { sign.lines[i] = line_words(said[i]) } }
+        let (dye, glows) = if front { (held.sign_front_dye.clone(), held.sign_front_glows) } else { (held.sign_back_dye.clone(), held.sign_back_glows) }
+        sign.colour = text_colour(dye, glows)
+    }
+    sign
+}
+
+/// Types the window's key bytes into the sign. `true` once Escape closes it.
+/// @derived net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen.keyPressed & charTyped
+pub fn SignEdit.type_bytes(mut sign: SignEdit, bytes: [u8], reg: BakedRegistry) -> bool {
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 0x1bu8 { return true }
+        if b == 0x0du8 {
+            sign.line = (sign.line + 1u64) % 4u64
+            continue
+        }
+        let text: [u8] = sign.lines[sign.line]
+        let out: Vec<u8> = []
+        let keep = if b == 0x08u8 {
+            // Back over one character, however many bytes it is.
+            let end = text.len()
+            while end > 0u64 { end -= 1u64; if (text[end] & 0xc0u8) != 0x80u8 { break } }
+            end
+        } else { text.len() }
+        for k in 0u64..keep { out.push(text[k]) }
+        if b >= 32u8 && b <= 126u8 { out.push(b) }
+        let next = std.text.from_utf8_lossy(out.view_of())
+        let widest = if sign.hanging { 60 } else { 90 }
+        if b == 0x08u8 || ui_text_width(next.clone(), reg) <= widest { sign.lines[sign.line] = next }
+    }
+    false
+}
+
+/// The editor's widgets. `words` is the wood, the four lines, the line being written and its colour;
+/// with none, a blank oak sign.
+pub fn sign_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    if !is_sign_screen(name) { return .None }
+    let hanging = name == "HangingSignEditScreen"
+    let told = words.len() == 7u64
+    let wood: i32 = 0
+    if told { for i in 0u64..11u64 { if SIGN_WOODS[i] == words[0u64] { wood = i.to_u32().to_i32() } } }
+    let line: u64 = 0u64
+    let colour: u32 = 0u32
+    if told {
+        line = try { std.num.parse_u64(words[5u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        colour = (try { std.num.parse_u64(words[6u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u32()
+    }
+    let cx = gui_w / 2
+    let out: Vec<UiWidget> = []
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 100, y: gui_h / 4 + 144, w: 200, h: 20, text: ui_lang(reg, "gui.done"), action: ACTION_DONE })
+    out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 40, w: gui_w, h: 9, text: ui_lang(reg, if hanging { "hanging_sign.edit" } else { "sign.edit" }) })
+    out.push(UiWidget { kind: if hanging { WIDGET_HANGING_BOARD } else { WIDGET_SIGN_BOARD }, x: cx, y: 0, w: 0, h: 0, text: "", active: false, colour: wood.to_u32() })
+    for i in 0u64..4u64 {
+        let text = if told { words[i + 1u64].clone() } else { "" }
+        let row = i.to_u32().to_i32()
+        out.push(UiWidget { kind: WIDGET_SIGN_LINE, x: cx, y: row, w: if hanging && told { 9 } else { 10 }, h: if hanging { 1 } else { 0 }, text: text.clone(), active: false, colour, value: if i == line { 1.0f32 } else { 0.0f32 } })
+    }
+    .Some(out)
+}
+
+priv fn SignEdit.duplicate(sign: SignEdit) -> SignEdit {
+    let lines: Vec<str> = []
+    for i in 0u64..sign.lines.len() { lines.push(sign.lines[i].clone()) }
+    SignEdit { x: sign.x, y: sign.y, z: sign.z, front: sign.front, hanging: sign.hanging, wood: sign.wood.clone(), lines, line: sign.line, colour: sign.colour }
+}
+
+/// Types the window's key bytes into the sign being edited. `true` once Escape closes it.
+pub fn McClientConn.type_on_sign(mut conn: McClientConn, bytes: [u8], reg: BakedRegistry) -> bool {
+    let closed = false
+    let next: Option<SignEdit> = .None
+    if conn.sign_edit is .Some(sign) {
+        let typed = sign.duplicate()
+        closed = typed.type_bytes(bytes, reg)
+        next = .Some(typed)
+    }
+    conn.sign_edit = next
+    closed
+}
+
+/// The screen of the sign being edited, or "".
+pub fn McClientConn.sign_screen(conn: McClientConn) -> str {
+    if conn.sign_edit is .Some(sign) { return sign.screen() }
+    ""
+}
+
+/// The words `sign_widgets` draws the sign being edited from, or none.
+pub fn McClientConn.sign_words(conn: McClientConn) -> Vec<str> {
+    if conn.sign_edit is .Some(sign) { return sign.words() }
+    []
+}
+
+/// The words `sign_widgets` draws this sign from.
+pub fn SignEdit.words(sign: SignEdit) -> Vec<str> {
+    [sign.wood.clone(), sign.lines[0u64].clone(), sign.lines[1u64].clone(), sign.lines[2u64].clone(), sign.lines[3u64].clone(), "${sign.line}", "${sign.colour}"]
+}
