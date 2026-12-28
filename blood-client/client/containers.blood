@@ -185,6 +185,9 @@ pub struct ContainerScreenState {
     pub brewing_time: i16 = 0i16
     pub brewing_fuel: i16 = 0i16
     pub lectern_book_page: str = ""
+    /// Which of a crafter's nine grid slots are switched off, a bit each, and whether it has a redstone signal.
+    pub crafter_disabled: u32 = 0u32
+    pub crafter_powered: bool = false
 }
 
 pub fn ContainerScreenState.new() -> ContainerScreenState {
@@ -264,6 +267,7 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
         merchant_offers: mo,
         brewing_time: st.brewing_time,
         brewing_fuel: st.brewing_fuel,
+        crafter_disabled: st.crafter_disabled, crafter_powered: st.crafter_powered,
         lectern_book_page: st.lectern_book_page.clone(),
     }
 }
@@ -346,6 +350,8 @@ pub fn ContainerScreenState.open_server_window(
     st.furnace_cook_total = 200i16
     st.brewing_time = 0i16
     st.brewing_fuel = 0i16
+    st.crafter_disabled = 0u32
+    st.crafter_powered = false
     st.enchant_cost_0 = 0i16
     st.enchant_cost_1 = 0i16
     st.enchant_cost_2 = 0i16
@@ -427,7 +433,7 @@ pub fn ContainerScreenState.open_server_window(
             WINDOW_TYPE_HOPPER => ("assets/minecraft/textures/gui/container/hopper.png", "Item Hopper", 5u64, 133u32),
             WINDOW_TYPE_GENERIC_3X3 => ("assets/minecraft/textures/gui/container/dispenser.png", "Dispenser", 9u64, 166u32),
             WINDOW_TYPE_SHULKER_BOX => ("assets/minecraft/textures/gui/container/shulker_box.png", "Shulker Box", 27u64, 167u32),
-            _ => ("assets/minecraft/textures/gui/container/crafter.png", "Crafter", 10u64, 166u32),
+            _ => ("assets/minecraft/textures/gui/container/crafter.png", "Crafter", 9u64, 166u32),
         }
         st.dynamic_tex_path = tex_p.clone()
         st.dynamic_panel_h = ph
@@ -438,6 +444,8 @@ pub fn ContainerScreenState.open_server_window(
                 st.open_slots[n_top + i] = st.player_slots[9u64 + i]
             }
         }
+        // `CrafterMenu` adds its result after the player's slots.
+        if window_type == WINDOW_TYPE_CRAFTER_3X3 { st.open_slots.push(ContainerSlotItem.empty()) }
     } else if chest_rows(window_type) > 0u32 || window_type == WINDOW_TYPE_BEACON || window_type == WINDOW_TYPE_MERCHANT {
         st.kind = CONTAINER_DYNAMIC
         st.dynamic_wtype = window_type
@@ -534,6 +542,13 @@ pub fn ContainerScreenState.apply_set_data(
             _ => {},
         }
     }
+    // `CrafterMenu`'s data: one flag for each grid slot, then whether it is triggered.
+    if st.kind == CONTAINER_DYNAMIC && st.dynamic_wtype == WINDOW_TYPE_CRAFTER_3X3 && prop >= 0i16 && prop <= 9i16 {
+        if prop == 9i16 { st.crafter_powered = val == 1i16 } else {
+            let bit = 1u32 << prop.to_i64().to_u64().to_u32()
+            st.crafter_disabled = if val == 1i16 { st.crafter_disabled | bit } else { st.crafter_disabled & (511u32 - bit) }
+        }
+    }
 }
 
 pub fn ContainerScreenState.apply_set_content(
@@ -583,7 +598,9 @@ pub fn ContainerScreenState.apply_set_content(
         // Mirror the trailing 36 player-inventory slots (27 main + 9 hotbar) back into `player_slots[9..45]`
         // so the bottom HUD hotbar stays in exact 1:1 lockstep with the open server container!
         if slots.len() >= 36u64 && st.player_slots.len() >= PLAYER_INV_MENU_SLOTS {
-            let p_base = slots.len() - 36u64
+            // A crafter's result comes after the player's slots rather than before them.
+            let crafter = st.kind == CONTAINER_DYNAMIC && st.dynamic_wtype == WINDOW_TYPE_CRAFTER_3X3
+            let p_base = if crafter { 9u64 } else { slots.len() - 36u64 }
             for i in 0u64..36u64 {
                 st.player_slots[9u64 + i] = slots[p_base + i]
             }
@@ -861,7 +878,7 @@ pub fn dynamic_container_slot_gui_pos(wtype: i32, panel_h: u32, slot_idx: u64) -
         WINDOW_TYPE_CARTOGRAPHY_TABLE => 3u64,
         WINDOW_TYPE_HOPPER => 5u64,
         WINDOW_TYPE_GENERIC_3X3 => 9u64,
-        WINDOW_TYPE_CRAFTER_3X3 => 10u64,
+        WINDOW_TYPE_CRAFTER_3X3 => 9u64,
         WINDOW_TYPE_SHULKER_BOX => 27u64,
         _ => (rows * 9u32).to_u64(),
     }
@@ -945,10 +962,7 @@ pub fn dynamic_container_slot_gui_pos(wtype: i32, panel_h: u32, slot_idx: u64) -
             return .Some((62.0f32 + (slot_idx % 3u64).to_f32() * 18.0f32, 17.0f32 + (slot_idx / 3u64).to_f32() * 18.0f32))
         }
         if wtype == WINDOW_TYPE_CRAFTER_3X3 {
-            if slot_idx < 9u64 {
-                return .Some((26.0f32 + (slot_idx % 3u64).to_f32() * 18.0f32, 17.0f32 + (slot_idx / 3u64).to_f32() * 18.0f32))
-            }
-            return .Some((134.0f32, 35.0f32))
+            return .Some((26.0f32 + (slot_idx % 3u64).to_f32() * 18.0f32, 17.0f32 + (slot_idx / 3u64).to_f32() * 18.0f32))
         }
     }
     let inv_y = if wtype == WINDOW_TYPE_SHULKER_BOX { 84.0f32 } else { (panel_h.to_i32() - 82).to_f32() }
@@ -960,6 +974,7 @@ pub fn dynamic_container_slot_gui_pos(wtype: i32, panel_h: u32, slot_idx: u64) -
     if rel < 36u64 {
         return .Some((8.0f32 + (rel - 27u64).to_f32() * 18.0f32, hot_y))
     }
+    if wtype == WINDOW_TYPE_CRAFTER_3X3 && rel == 36u64 { return .Some((134.0f32, 35.0f32)) }
     .None
 }
 
@@ -1710,7 +1725,12 @@ pub fn append_container_overlay_mesh(
             push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 67.0f32 * gui_scale, panel_y + 13.0f32 * gui_scale, 66.0f32 * gui_scale, 66.0f32 * gui_scale, SPRITE_CARTOGRAPHY_MAP_X, SPRITE_CARTOGRAPHY_MAP_Y, 66u32, 66u32, 1.0f32)
         } else if st.dynamic_wtype == WINDOW_TYPE_CRAFTER_3X3 {
             // `CrafterScreen.renderRedstone` (bc 0..55): `x = width / 2 + 9 = leftPos + 97`, `y = height / 2 - 48 = topPos + 35`.
-            push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 97.0f32 * gui_scale, panel_y + 35.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, SPRITE_CRAFTER_UNPOWERED_X, SPRITE_CRAFTER_UNPOWERED_Y, 16u32, 16u32, 1.0f32)
+            push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 97.0f32 * gui_scale, panel_y + 35.0f32 * gui_scale, 16.0f32 * gui_scale, 16.0f32 * gui_scale, if st.crafter_powered { SPRITE_CRAFTER_POWERED_X } else { SPRITE_CRAFTER_UNPOWERED_X }, SPRITE_CRAFTER_UNPOWERED_Y, 16u32, 16u32, 1.0f32)
+            // `CrafterScreen.renderSlot`: a switched-off slot is covered.
+            for i in 0u32..9u32 {
+                if st.crafter_disabled & (1u32 << i) == 0u32 { continue }
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + (25u32 + (i % 3u32) * 18u32).to_f32() * gui_scale, panel_y + (16u32 + (i / 3u32) * 18u32).to_f32() * gui_scale, 18.0f32 * gui_scale, 18.0f32 * gui_scale, SPRITE_CRAFTER_DISABLED_X, SPRITE_CRAFTER_DISABLED_Y, 18u32, 18u32, 1.0f32)
+            }
         } else if st.dynamic_wtype == WINDOW_TYPE_ANVIL {
             if st.open_slots.len() == 0u64 || st.open_slots[0u64].is_empty() {
                 push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 59.0f32 * gui_scale, panel_y + 20.0f32 * gui_scale, 110.0f32 * gui_scale, 16.0f32 * gui_scale, SPRITE_ANVIL_TEXT_DIS_X, SPRITE_ANVIL_TEXT_DIS_Y, 110u32, 16u32, 1.0f32)
