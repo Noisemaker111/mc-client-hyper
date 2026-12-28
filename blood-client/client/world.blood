@@ -219,6 +219,10 @@ pub struct RemoteEntity {
     /// An arm swing under way, and its tick (`LivingEntity.swinging` and `swingTime`).
     pub swinging: bool = false
     pub swing_tick: u8 = 0u8
+    /// `Player.DATA_PLAYER_MAIN_HAND`: the left arm is the one that does things.
+    pub lefty: bool = false
+    /// Whether it has a fishing hook out, set as it is drawn: its rod is then drawn cast.
+    pub casting: bool = false
     /// `LivingEntity.hurtTime` and `deathTime`, in ticks.
     pub hurt_ticks: u8 = 0u8
     pub death_ticks: u8 = 0u8
@@ -452,6 +456,11 @@ pub struct VoxelWorld {
     pub needles: Needles = Needles {}
     /// The player's own fishing bobber, or 0.
     pub own_bobber: i32 = 0
+    /// Whose each fishing bobber is, by the bobber's entity id.
+    pub hooks: Map<i32, i32> = Map.new()
+    /// The fishing lines as they stand this frame, and the eye they are seen from.
+    pub line_points: Vec<math.Vec3> = Vec.new()
+    pub line_eye: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
     pub border_cx: f64
     pub border_cz: f64
     pub border_half_size: f64
@@ -582,6 +591,7 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.entity_names = Map.new()
     world.entity_texts = Map.new()
     world.displays = Map.new()
+    world.hooks = Map.new()
     world.entity_lerps = Map.new()
     world.projectile_motion = Map.new()
     world.fall_starts = Map.new()
@@ -1376,6 +1386,7 @@ pub fn VoxelWorld.remove_entity(mut world: VoxelWorld, entity_id: i32) {
     let _ = world.entity_names.remove(entity_id)
     let _ = world.entity_texts.remove(entity_id)
     let _ = world.displays.remove(entity_id)
+    let _ = world.hooks.remove(entity_id)
     let _ = world.projectile_motion.remove(entity_id)
     let _ = world.entity_motion.remove(entity_id)
     let _ = world.mount_attributes.remove(entity_id)
@@ -2074,6 +2085,8 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
         world.beams_tris = beam_mesh.indices.len() / 3u64
         world.beams_active = world.beams_tris > 0u64
         light_as_entities(mut beam_mesh)
+        // Lines are no entity's quads: added after its light is read, in the frame's own mesh.
+        append_fishing_lines(mut beam_mesh, world.line_points, world.line_eye)
         // The boats' masks go in a slot of their own, which draws ahead of the water, and the charges in the
         // additive one below.
         let masks = ChunkMesh.empty()

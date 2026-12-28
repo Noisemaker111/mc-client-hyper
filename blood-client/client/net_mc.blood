@@ -1279,6 +1279,16 @@ pub fn apply_set_entity_data_packet(
             cur = after
             continue
         }
+        if !is_self && etype == ENTITY_TYPE_PLAYER && idx == 18u8 && ser == 0 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.lefty = payload[p1] == 0u8
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
         // `LivingEntity.DATA_ARROW_COUNT_ID` (12) and `DATA_STINGER_COUNT_ID` (13).
         if !is_self && etype == ENTITY_TYPE_PLAYER && (idx == 12u8 || idx == 13u8) && ser == 1 {
             let .Ok((count, p2)) = try mc_read_varint(payload, p1) else { break }
@@ -3101,7 +3111,10 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (qpitch, p7) = mc_read_u8(payload, p6)?
         let (qyaw, p8) = mc_read_u8(payload, p7)?
         let (qhead, _p9) = mc_read_u8(payload, p8)?
-        if etype == ENTITY_TYPE_FISHING_BOBBER && (try mc_read_varint(payload, p8 + 1u64)) is .Ok((owner, _)) && owner == self_entity_id { world.own_bobber = eid }
+        if etype == ENTITY_TYPE_FISHING_BOBBER && (try mc_read_varint(payload, p8 + 1u64)) is .Ok((owner, _)) {
+            world.hooks.insert(eid, owner)
+            if owner == self_entity_id { world.own_bobber = eid }
+        }
         if eid != self_entity_id {
             // `DefaultPlayerSkin.get`: `floorMod(UUID.hashCode(), 18)`.
             let (hi, _) = mc_read_u64_be(payload, p1)?

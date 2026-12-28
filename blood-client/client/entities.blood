@@ -1829,25 +1829,26 @@ priv fn emit_hand_item(
     // An illager's arms are its own model's, which does not breathe as a man's do.
     let at = if illager { illager_hand_frame(ent, left) }
         else { biped_root_pose(ent).apply_model_part(arm.x + shift, arm.y + if anim.crouch { 3.2f32 } else { 0.0f32 }, arm.z, xr, yr, zr) }
-    emit_item_from_hand(mut verts, mut inds, at, item, left, reg, sky8, blk8)
+    // `ItemProperties` `cast`: the rod in the main hand, else the one in the other.
+    let rod = item.to_u32().to_u64().to_i32() == ITEM_ID_FISHING_ROD
+    let cast = ent.casting && rod && (item == ent.main_item || ent.main_item.to_u32().to_u64().to_i32() != ITEM_ID_FISHING_ROD)
+    emit_item_from_hand(mut verts, mut inds, at, item, left, reg, sky8, blk8, cast)
 }
 
 /// The rest of `renderArmWithItem`, once the pose stands where the arm's `translateToHand` leaves it.
 priv fn emit_item_from_hand(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, hand: Pose4, item: u16, left: bool, reg: BakedRegistry, sky8: u8, blk8: u8,
-) -> u64 {
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, hand: Pose4, item: u16, left: bool, reg: BakedRegistry, sky8: u8, blk8: u8, cast: bool) -> u64 {
     let side: f32 = if left { -1.0f32 } else { 1.0f32 }
     let at = hand.mul(Pose4.rot_x(-1.5707963f32)).mul(Pose4.rot_y(3.1415927f32))
         .mul(Pose4.translation(side / 16.0f32, 0.125f32, -0.625f32))
-    emit_item_shown(mut verts, mut inds, at, item, left, false, reg, sky8, blk8)
+    emit_item_shown(mut verts, mut inds, at, item, left, false, reg, sky8, blk8, cast)
 }
 
 /// `ItemRenderer.render`: the model's display transform for where it is seen, then the model about its middle.
 /// @derived net/minecraft/client/renderer/entity/ItemRenderer.render
 priv fn emit_item_shown(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, at: Pose4, item: u16, left: bool, ground: bool,
-    reg: BakedRegistry, sky8: u8, blk8: u8,
-) -> u64 {
+    reg: BakedRegistry, sky8: u8, blk8: u8, cast: bool) -> u64 {
     if item == 0u16 { return 0u64 }
     let id = item.to_u32().to_u64().to_i32()
     // A trident lying or carried in a mouth is its flat picture.
@@ -1900,6 +1901,11 @@ priv fn emit_item_shown(
     }
     if tile > 0u32 {
         if id == ITEM_ID_CROSSBOW && reg.looks.len() > id.to_u64() { tile = reg.looks[id.to_u64()].layers[0u64] }
+        if cast {
+            let held = ContainerSlotItem { item_id: id, count: 1, turn: 1.0f32 }
+            let look = reg.look_of(held, ItemUse.none())
+            if look < reg.looks.len() && reg.looks[look].layers.len() > 0u64 { tile = reg.looks[look].layers[0u64] }
+        }
         return emit_item_model_generator_mesh(pose, tile, sky8, blk8, reg, mut verts, mut inds)
     }
     append_posed_item_block(mut verts, mut inds, reg, block, pose, sky8, blk8)
@@ -1909,10 +1915,10 @@ priv fn emit_item_shown(
 pub fn emit_held_items(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
     let main: u16 = if ent.entity_type == ENTITY_TYPE_SKELETON && ent.main_item == 801u16 { 0u16 } else { ent.main_item }
     let first = verts.len()
-    let q = emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
+    let q = emit_hand_item(mut verts, mut inds, ent, main, ent.lefty, reg, sky8, blk8)
     if reg.entity_foil(ent.foils, FOIL_MAIN, main.to_i32()) { glint_over(mut verts, first, item_glint_tile(main.to_i32())) }
     let other = verts.len()
-    q += emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+    q += emit_hand_item(mut verts, mut inds, ent, ent.off_item, !ent.lefty, reg, sky8, blk8)
     if reg.entity_foil(ent.foils, FOIL_OFF, ent.off_item.to_i32()) { glint_over(mut verts, other, item_glint_tile(ent.off_item.to_i32())) }
     q
 }
