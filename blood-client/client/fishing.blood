@@ -1,0 +1,118 @@
+/// The fishing bobber and the line from it to whoever holds the rod.
+/// @derived net/minecraft/client/renderer/entity/FishingHookRenderer
+namespace voxel_client
+
+pub const ITEM_ID_ROD_HELD: u16 = 931u16
+
+/// Whether this one has a hook out: what a rod in its hand is drawn cast by.
+/// @derived net/minecraft/client/renderer/item/ItemProperties
+pub fn has_hook(world: VoxelWorld, owner: i32) -> bool {
+    let ids = world.hooks.keys_view()
+    for i in 0u64..ids.len() {
+        if world.hooks.lookup(ids[i]) is .Some(by) && by == owner { return true }
+    }
+    false
+}
+
+/// Seventeen points from the hook to the hand, sagging.
+/// @derived net/minecraft/client/renderer/entity/FishingHookRenderer.stringVertex
+priv fn push_line(hook: math.Vec3, hand: math.Vec3, mut points: Vec<math.Vec3>) {
+    let d = hand.sub(hook.add(math.Vec3.new(0.0f32, 0.25f32, 0.0f32)))
+    for i in 0u32..17u32 {
+        let t = i.to_f32() / 16.0f32
+        points.push(math.Vec3.new(hook.x + d.x * t, hook.y + d.y * (t * t + t) * 0.5f32 + 0.25f32, hook.z + d.z * t))
+    }
+}
+
+/// Where one's own hand holds the rod as the eye sees it: a point of the near plane, swung.
+/// @derived net/minecraft/client/renderer/entity/FishingHookRenderer.getPlayerHandPos & net/minecraft/client/Camera$NearPlane
+priv fn own_hand(eye: Camera, fov: f32, swing: f32, side: f32) -> math.Vec3 {
+    let swung = std.f32.sin(std.f32.sqrt(swing) * 3.1415927f32)
+    let fwd = eye.forward()
+    let right = eye.right()
+    let up = right.cross(fwd).normalize_or_zero()
+    let half_high = std.f32.tan(fov * 0.017453292f32 * 0.5f32) * 0.05f32
+    let at = fwd.scale(0.05f32)
+        .add(up.scale(-0.1f32 * half_high))
+        .add(right.scale(side * 0.525f32 * half_high * eye.aspect))
+        .scale(960.0f32 / fov)
+    let turn = swung * 0.5f32
+    let ct = std.f32.cos(turn); let st = std.f32.sin(turn)
+    let turned = math.Vec3.new(at.x * ct + at.z * st, at.y, at.z * ct - at.x * st)
+    let tip = -swung * 0.7f32
+    let cp = std.f32.cos(tip); let sp = std.f32.sin(tip)
+    eye.position.add(math.Vec3.new(turned.x, turned.y * cp + turned.z * sp, turned.z * cp - turned.y * sp))
+}
+
+/// The line of every hook in the water, from the hook to the hand, point by point. `me` holds one's own rod, seen
+/// by `eye` through the `fov` of the options, `swing` through its swing, in the main hand or the other.
+/// @derived net/minecraft/client/renderer/entity/FishingHookRenderer.render
+pub fn fishing_line_points(world: VoxelWorld, me: i32, eye: Camera, fov: f32, swing: f32, main_hand: bool, mut points: Vec<math.Vec3>) {
+    let ids = world.hooks.keys_view()
+    for i in 0u64..ids.len() {
+        let .Some(owner) = world.hooks.lookup(ids[i]) else { continue }
+        let .Some(bobber) = world.entities.lookup(ids[i]) else { continue }
+        let at = math.Vec3.new(bobber.x.to_f32(), bobber.y.to_f32(), bobber.z.to_f32())
+        if owner == me {
+            push_line(at, own_hand(eye, fov, swing, if main_hand { 1.0f32 } else { -1.0f32 }), mut points)
+            continue
+        }
+        let .Some(angler) = world.entities.lookup(owner) else { continue }
+        let side: f32 = if angler.lefty != (angler.main_item != ITEM_ID_ROD_HELD) { -1.0f32 } else { 1.0f32 }
+        let body = angler.yaw_deg * 0.017453292f32
+        let s = std.f32.sin(body); let c = std.f32.cos(body)
+        let out = side * 0.35f32
+        let ahead = 0.8f32
+        let crouching = (angler.stance & 0x40u8) != 0u8
+        let low: f32 = if crouching { -0.1875f32 } else { 0.0f32 }
+        let eyes: f32 = if crouching { 1.27f32 } else { 1.62f32 }
+        let hand = math.Vec3.new(
+            angler.x.to_f32() - c * out - s * ahead,
+            angler.y.to_f32() + eyes + low - 0.45f32,
+            angler.z.to_f32() - s * out + c * ahead,
+        )
+        push_line(at, hand, mut points)
+    }
+}
+
+/// The bobber: one half-block card turned to whoever looks.
+/// @derived net/minecraft/client/renderer/entity/FishingHookRenderer.render
+pub fn emit_fishing_bobber(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, view_yaw: f32, view_pitch: f32, sky8: u8, blk8: u8) -> u64 {
+    let d2r = 0.017453292f32
+    let p = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.rot_y((180.0f32 - view_yaw) * d2r))
+        .mul(Pose4.rot_x(-view_pitch * d2r))
+        .mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32))
+    // Its one normal points up the card, and lights it by how the view is tipped.
+    let (ux, uy, uz) = p.transform_pt(0.0f32, 1.0f32, 0.0f32)
+    let (ox, oy, oz) = p.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let shade = entity_light_of_normal(math.Vec3.new(ux - ox, uy - oy, uz - oz).normalize_or_zero())
+    push_more_quad(mut verts, mut inds, p.transform_pt(0.5f32, 0.5f32, 0.0f32), p.transform_pt(-0.5f32, 0.5f32, 0.0f32), p.transform_pt(-0.5f32, -0.5f32, 0.0f32), p.transform_pt(0.5f32, -0.5f32, 0.0f32), SPRITE_FISHING_HOOK_X, SPRITE_FISHING_HOOK_Y, 0, 0, 8, 8, shade, sky8, blk8)
+}
+
+/// The lines as thin black ribbons turned to the eye. Vanilla draws them 2.5 window pixels wide.
+/// @derived net/minecraft/client/renderer/RenderStateShard$LineStateShard
+pub fn append_fishing_lines(mut mesh: ChunkMesh, points: Vec<math.Vec3>, eye: math.Vec3) {
+    let meta = pack_vertex_meta_uv(6u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, 0u8, 0u8)
+    let black = pack_vertex_color(0u8, 0u8, 0u8, 1.0f32)
+    let u = (SPRITE_TEXT_BACKDROP_X + 1u32).to_f32() / ATLAS_WIDTH.to_f32()
+    let v = (SPRITE_TEXT_BACKDROP_Y + 1u32).to_f32() / ATLAS_HEIGHT.to_f32()
+    // Seventeen points to a line.
+    for i in 1u64..points.len() {
+        if i % 17u64 == 0u64 { continue }
+        let a = points[i - 1u64]
+        let b = points[i]
+        let base = mesh.vertices.len().to_u32()
+        for (at, flip) in [(a, 1.0f32), (a, -1.0f32), (b, -1.0f32), (b, 1.0f32)] {
+            let from = at.sub(eye)
+            // Half of 2.5 pixels of 720 at vanilla's 70 degrees, as far off as the point is.
+            let half = std.f32.sqrt(from.x * from.x + from.y * from.y + from.z * from.z) * 0.0024f32
+            let side = b.sub(a).cross(from).normalize_or_zero().scale(half * flip)
+            let p = at.add(side)
+            mesh.vertices.push(Vertex { x: p.x, y: p.y, z: p.z, u, v, tile_id: 0u32, packed_color: black, packed_meta: meta })
+        }
+        mesh.indices.push(base); mesh.indices.push(base + 1u32); mesh.indices.push(base + 2u32)
+        mesh.indices.push(base); mesh.indices.push(base + 2u32); mesh.indices.push(base + 3u32)
+        mesh.greedy_quads += 1u64
+    }
+}
