@@ -89,3 +89,32 @@ test "the player's own Minecraft has every sound of the rain" {
         }
     }
 }
+
+test "music waits, begins, gives way to the End's and lets a biome's finish" {
+    let music = MusicManager { dice: JavaRandom.seeded(3u64) }
+    let game = Music.game()
+    for _ in 0u32..100u32 { assert music.tick(Music.game(), false).play.is_empty() }
+    assert music.tick(Music.game(), false).play == "music.game"
+    assert music.tick(Music.creative(), true).stop.is_empty() && music.current == "music.game"
+    let turned = music.tick(Music.end(), true)
+    assert turned.stop == "music.game" && music.current.is_empty() && music.delay < 3_000
+    assert game.min_delay == 12_000
+}
+
+test "the Nether's air cross-fades and its darkness brings noises" {
+    let waste = read_biome_sounds(std.bytes.of_str("{\"effects\":{\"ambient_sound\":\"minecraft:ambient.nether_wastes.loop\",\"mood_sound\":{\"sound\":\"minecraft:ambient.nether_wastes.mood\",\"tick_delay\":6000,\"block_search_extent\":8,\"offset\":2.0},\"music\":{\"sound\":\"minecraft:music.nether.nether_wastes\",\"min_delay\":12000,\"max_delay\":24000,\"replace_current_music\":false}}}").view_of())
+    assert waste.music == "music.nether.nether_wastes"
+    assert situational_music(MusicSituation { dimension: DIM_NETHER, creative: true }, waste).sound == "music.nether.nether_wastes"
+    assert situational_music(MusicSituation { dimension: DIM_END, boss_music: true }, waste).sound == "music.dragon"
+    let world = VoxelWorld.new()
+    let ambience = Ambience { dice: JavaRandom.seeded(9u64) }
+    let here = AmbientMoment { x: 0.5, y: 64.0, z: 0.5, eye_y: 65.62 }
+    let cues: Vec<SoundCue> = []
+    for _ in 0u32..40u32 { ambience.tick(here, 1, waste, world, mut cues) }
+    let heard = ambience.heard()
+    assert heard.len() == 1u64 && heard[0u64].0 == "ambient.nether_wastes.loop" && heard[0u64].1 == 1.0f32
+    let quiet = BiomeSounds {}
+    for _ in 0u32..20u32 { ambience.tick(here, 2, quiet, world, mut cues) }
+    let fading = ambience.heard()
+    assert fading.len() == 1u64 && fading[0u64].1 == 0.5f32
+}
