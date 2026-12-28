@@ -29,6 +29,10 @@ pub const WIDGET_PAGE_BACKWARD: u8 = 15u8
 pub const WIDGET_SIGN_BOARD: u8 = 16u8
 pub const WIDGET_HANGING_BOARD: u8 = 17u8
 pub const WIDGET_SIGN_LINE: u8 = 18u8
+/// The panel the demo's welcome is printed on.
+pub const WIDGET_DEMO_PANEL: u8 = 22u8
+/// A 15-pixel icon on a button: `colour` 0 language, 1 accessibility.
+pub const WIDGET_ICON: u8 = 23u8
 /// A scrolling box's black ground and lit border (`AbstractScrollWidget.renderBorder`), its thumb, and a line under text.
 pub const WIDGET_SCROLL_BOX: u8 = 19u8
 pub const WIDGET_THUMB: u8 = 20u8
@@ -98,7 +102,7 @@ priv fn title_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidge
     out.push(opener(cx - 100, top, 200, ui_lang(reg, "menu.singleplayer"), "SelectWorldScreen"))
     out.push(opener(cx - 100, top + 24, 200, ui_lang(reg, "menu.multiplayer"), "JoinMultiplayerScreen"))
     out.push(button(cx - 100, top + 48, 200, ui_lang(reg, "menu.online"), ACTION_NONE))
-    out.push(UiWidget { kind: WIDGET_ICON_LANGUAGE, x: cx - 124, y: top + 84, w: 20, h: 20, text: "" })
+    out.push(UiWidget { kind: WIDGET_ICON_LANGUAGE, x: cx - 124, y: top + 84, w: 20, h: 20, text: "", action: ACTION_OPEN, opens: "LanguageSelectScreen" })
     out.push(opener(cx - 100, top + 84, 98, ui_lang(reg, "menu.options"), "OptionsScreen"))
     out.push(button(cx + 2, top + 84, 98, ui_lang(reg, "menu.quit"), ACTION_NONE))
     out.push(UiWidget { kind: WIDGET_ICON_ACCESSIBILITY, x: cx + 104, y: top + 84, w: 20, h: 20, text: "" })
@@ -118,7 +122,7 @@ priv fn options_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWid
     out.push(button(right, 29, 150, ui_lang(reg, "options.online"), ACTION_NONE))
     let keys = ["options.skinCustomisation", "options.sounds", "options.video", "options.controls", "options.language",
         "options.chat", "options.resourcepack", "options.accessibility", "options.telemetry", "options.credits_and_attribution"]
-    let screens = ["SkinCustomizationScreen", "SoundOptionsScreen", "VideoSettingsScreen", "ControlsScreen", "",
+    let screens = ["SkinCustomizationScreen", "SoundOptionsScreen", "VideoSettingsScreen", "ControlsScreen", "LanguageSelectScreen",
         "ChatOptionsScreen", "", "AccessibilityOptionsScreen", "TelemetryInfoScreen", ""]
     for i in 0u64..keys.len() {
         let x = if i % 2u64 == 0u64 { left } else { right }
@@ -162,6 +166,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if block_editor_widgets(name, turned.view_of(), gui_w, gui_h, reg) is .Some(editor) { return .Some(editor) }
     if book_widgets(name, words, turned.view_of(), gui_w, reg) is .Some(book) { return .Some(book) }
     if sign_widgets(name, words, gui_w, gui_h, reg) is .Some(sign) { return .Some(sign) }
+    if prompt_widgets(name, words, gui_w, gui_h, reg) is .Some(prompt) { return .Some(prompt) }
     if notice_widgets(name, words, gui_w, gui_h, reg) is .Some(notice) { return .Some(notice) }
     if telemetry_widgets(name, gui_w, gui_h, scroll, reg) is .Some(telemetry) { return .Some(telemetry) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
@@ -170,7 +175,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
 /// The screen that Done or Escape goes back to; `""` closes the menu.
 pub fn menu_parent(name: str, in_world: bool) -> str {
     if name == "MouseSettingsScreen" || name == "KeyBindsScreen" { return "ControlsScreen" }
-    if !options_title_key(name).is_empty() { return "OptionsScreen" }
+    if !options_title_key(name).is_empty() || name == "LanguageSelectScreen" { return "OptionsScreen" }
     if name == "OptionsScreen" { return if in_world { "PauseScreen" } else { "TitleScreen" } }
     if name == "JoinMultiplayerScreen" || name == "SelectWorldScreen" { return "TitleScreen" }
     if name == "TelemetryInfoScreen" { return "OptionsScreen" }
@@ -191,7 +196,7 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 /// Whether `name` is a menu drawn over a world.
 pub fn is_world_menu(name: str) -> bool {
     name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
-        || is_world_setup_screen(name) || is_sign_screen(name) || is_block_editor(name) || is_notice_screen(name) || name == "BookViewScreen" || name == "BookEditScreen" || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
+        || is_world_setup_screen(name) || is_sign_screen(name) || is_block_editor(name) || is_notice_screen(name) || is_prompt_screen(name) || name == "BookViewScreen" || name == "BookEditScreen" || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
         || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen" || name == "TelemetryInfoScreen"
 }
 
@@ -335,6 +340,8 @@ priv fn MenuCanvas.tab(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, hovered: b
 priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
     if !options_title_key(name).is_empty() || is_row_list(name) || name == "CreateBuffetWorldScreen" || name == "ServerLinksScreen" { return .Some((33, gui_h - 33)) }
     if name == "CreateFlatWorldScreen" { return .Some((43, gui_h - 60)) }
+    if name == "LanguageSelectScreen" { return .Some((33, gui_h - 53)) }
+    if name == "ConfirmExperimentalFeaturesScreen$$DetailsScreen" { return .Some((33, gui_h - 33)) }
     if name == "PresetFlatWorldScreen" { return .Some((80, gui_h - 37)) }
     if name == "JoinMultiplayerScreen" { return .Some((32, gui_h - 64)) }
     if name == "SelectWorldScreen" { return .Some((48, gui_h - 64)) }
@@ -347,10 +354,16 @@ priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
 pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, height: u32, mouse_x: i32, mouse_y: i32, in_world: bool, reg: BakedRegistry) {
     let c = MenuCanvas { sw: width.to_f32(), sh: height.to_f32(), scale: 2.0f32 }
     let (gui_w, gui_h) = ((width / 2u32).to_i32(), (height / 2u32).to_i32())
-    if name == "TitleScreen" {
+    if name == "TitleScreen" || name == "AccessibilityOnboardingScreen" {
+        if name != "TitleScreen" { c.backdrop(mut mesh, gui_w, gui_h, in_world) }
         // `LogoRenderer.renderLogo`: `minecraft.png` then `edition.png`.
         c.blit(mut mesh, gui_w / 2 - 128, 30, 256, 44, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32)
         c.blit(mut mesh, gui_w / 2 - 64, 67, 128, 14, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32)
+    } else if name == "ErrorScreen" {
+        push_gradient(mut mesh.vertices, mut mesh.indices, 0xFF402020u32, 0xFF501010u32)
+    } else if name == "DeathScreen$$TitleConfirmScreen" {
+        // `DeathScreen.renderDeathBackground`.
+        push_gradient(mut mesh.vertices, mut mesh.indices, 0x60500000u32, 0xA0803030u32)
     } else if is_sign_screen(name) || is_block_editor(name) || is_book_screen(name) {
         push_transparent_background(mut mesh.vertices, mut mesh.indices)
     } else if create_world_tab(name) >= 0 {
@@ -453,7 +466,12 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         // A label may carry its own grey.
         let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT || w.kind == WIDGET_UNDERLINE
         let shade = if label && w.value > 0.0f32 { w.value } else if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
-        if w.kind == WIDGET_SIGN_BOARD {
+        if w.kind == WIDGET_ICON {
+            let (ix, iy) = if w.colour == 0u32 { (OVERLAY_ICON_LANG_X, OVERLAY_ICON_LANG_Y) } else { (OVERLAY_ICON_ACCESS_X, OVERLAY_ICON_ACCESS_Y) }
+            c.blit(mut mesh, w.x, w.y, 15, 15, ix, iy, OVERLAY_ICON_SIZE, OVERLAY_ICON_SIZE)
+        } else if w.kind == WIDGET_DEMO_PANEL {
+            c.blit(mut mesh, w.x, w.y, 248, 166, SPRITE_DEMO_X, SPRITE_DEMO_Y, 248u32, 166u32)
+        } else if w.kind == WIDGET_SIGN_BOARD {
             // The board and its post, the sign's model seen from the front at 93.75 pixels to the block.
             let (at, top) = wide_sheet(w.colour)
             let x = w.x.to_f32()
@@ -495,7 +513,7 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             c.blit(mut mesh, w.x, w.y, 23, 13, SPRITE_PAGE_ARROW_X + at, SPRITE_PAGE_ARROW_Y, 23u32, 13u32)
         } else if w.kind == WIDGET_FILL {
             // Black, edged in the grey of an unfocused `MultiLineTextWidget`'s outline.
-            let edge = 160.0f32 / 255.0f32
+            let edge = (if w.colour > 0u32 { w.colour } else { 160u32 }).to_f32() / 255.0f32
             let sides: [(i32, i32, i32, i32, f32); 2] = [(0, 0, w.w, w.h, edge), (1, 1, w.w - 2, w.h - 2, 0.0f32)]
             for i in 0u64..sides.len() {
                 let (dx, dy, wide, tall, grey) = sides[i]
@@ -543,7 +561,7 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         } else {
             let (ax, ay) = if !w.active {
                 (SPRITE_WIDGET_BTN_DIS_X, SPRITE_WIDGET_BTN_DIS_Y)
-            } else if hovered {
+            } else if hovered || w.value > 0.5f32 {
                 (SPRITE_WIDGET_BTN_HOVER_X, SPRITE_WIDGET_BTN_HOVER_Y)
             } else {
                 (SPRITE_WIDGET_BTN_X, SPRITE_WIDGET_BTN_Y)

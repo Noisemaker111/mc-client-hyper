@@ -690,6 +690,35 @@ priv fn resolve_axis_z(world: VoxelWorld, reg: BakedRegistry, cx: f32, feet_y: f
     (next_z, false)
 }
 
+/// Every bubble column block the player's box is in lifts or drags them, harder at the top, where air is above it.
+/// @derived net/minecraft/world/level/block/BubbleColumnBlock.entityInside & net/minecraft/world/entity/Entity.onAboveBubbleCol, onInsideBubbleColumn
+priv fn push_of_bubble_columns(mut p: PlayerPhysics, world: VoxelWorld, ticks: f32) -> bool {
+    let feet = p.feet_pos
+    let inside = false
+    for y in floor_f32_to_i32(feet.y + 0.001f32)..floor_f32_to_i32(feet.y + PLAYER_HEIGHT - 0.001f32) + 1 {
+        for x in floor_f32_to_i32(feet.x - PLAYER_HALF_WIDTH + 0.001f32)..floor_f32_to_i32(feet.x + PLAYER_HALF_WIDTH - 0.001f32) + 1 {
+            for z in floor_f32_to_i32(feet.z - PLAYER_HALF_WIDTH + 0.001f32)..floor_f32_to_i32(feet.z + PLAYER_HALF_WIDTH - 0.001f32) + 1 {
+                let st = world.get_block(x, y, z)
+                if st != STATE_BUBBLE_COLUMN_DRAG && st != STATE_BUBBLE_COLUMN_LIFT { continue }
+                inside = true
+                let over = world.get_block(x, y + 1, z)
+                let top = over == 0u16 || over == 12_958u16 || over == 12_959u16
+                // Vanilla's blocks a tick, at 20 ticks a second.
+                if st == STATE_BUBBLE_COLUMN_DRAG {
+                    p.vel.y = std.f32.max(if top { -18.0f32 } else { -6.0f32 }, p.vel.y - 0.6f32 * ticks)
+                } else {
+                    p.vel.y = std.f32.min(if top { 36.0f32 } else { 14.0f32 }, p.vel.y + (if top { 2.0f32 } else { 1.2f32 }) * ticks)
+                }
+                if !top { p.fall_distance = 0.0f32 }
+            }
+        }
+    }
+    inside
+}
+
+priv const STATE_BUBBLE_COLUMN_DRAG: u16 = 12_960u16
+priv const STATE_BUBBLE_COLUMN_LIFT: u16 = 12_961u16
+
 /// Steps player physics forward by `input.dt_sec` against loaded world chunks with swept
 /// axis-separated AABB collision, gravity, jump, water swimming/buoyancy, sneak edge-guard, and fly toggle.
 /// @derived net/minecraft/world/entity/LivingEntity.travel & net/minecraft/world/entity/Entity.move & net/minecraft/client/multiplayer/ClientLevel
@@ -901,12 +930,13 @@ pub fn PlayerPhysics.step(
         p.feet_pos.z = nz
         if hit_z { p.vel.z = 0.0f32 }
     }
+    let in_column = !p.flying && push_of_bubble_columns(mut p, world, ticks)
     if in_water {
         let wd = std.f32.pow(0.8f32, ticks)
         p.vel.x *= wd; p.vel.z *= wd
         // Exact Vanilla 1.21.1 LivingEntity.getFluidFallingAdjustedMovement: gravity / 16.0 (0.005 blk/tick = 0.1 blk/s per tick)
         p.vel.y = p.vel.y * wd - 0.1f32 * ticks
-        if p.vel.y < -PLAYER_WATER_MAX_SINK { p.vel.y = -PLAYER_WATER_MAX_SINK }
+        if !in_column && p.vel.y < -PLAYER_WATER_MAX_SINK { p.vel.y = -PLAYER_WATER_MAX_SINK }
     } else if !p.flying && !in_lava && !on_ladder && !in_cobweb {
         // Exact Vanilla 1.21.1 LivingEntity.travel: move FIRST, then apply gravity (vy - 0.08) * 0.98 per tick
         if !p.on_ground {

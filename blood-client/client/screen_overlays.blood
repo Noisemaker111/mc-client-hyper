@@ -152,6 +152,14 @@ pub fn blit_screen_overlay_textures(
         blit_sprite_exact(mut dst, OVERLAY_BOOK_X, OVERLAY_BOOK_Y, OVERLAY_BOOK_W, OVERLAY_BOOK_H, bkimg)
         loaded += 1u64
     }
+    // The book's page is drawn from one corner of a 256 x 256 sheet.
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/recipe_book.png") is .Some(sheet) {
+        for y in 0u32..166u32 {
+            for x in 0u32..147u32 { let si = ((y + 1u32).to_u64() * sheet.w.to_u64() + (x + 1u32).to_u64()) * 4u64
+                set_rgba_at(mut dst, ATLAS_WIDTH, SPRITE_BOOK_PANEL_X + x, SPRITE_BOOK_PANEL_Y + y, sheet.pixels[si], sheet.pixels[si + 1u64], sheet.pixels[si + 2u64], sheet.pixels[si + 3u64]) }
+        }
+        loaded += 1u64
+    }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/hud/effect_background_ambient.png") is .Some(aimg) {
         blit_sprite_exact(mut dst, OVERLAY_EFFECT_AMBIENT_X, OVERLAY_EFFECT_AMBIENT_Y, OVERLAY_EFFECT_BG_SIZE, OVERLAY_EFFECT_BG_SIZE, aimg)
         loaded += 1u64
@@ -660,10 +668,10 @@ pub fn append_beacon_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRegi
     push_window_slots(mut hud.vertices, mut hud.indices, w, h, ui_scale, st.container, reg, st.cooldowns.view_of())
 }
 
-/// Appends Mojang's `Gui.renderPortalOverlay` fullscreen `nether_portal.png` tint when standing inside a Nether Portal.
+/// Appends Mojang's `Gui.renderPortalOverlay` fullscreen `nether_portal.png` tint, as solid as the swirl has come on.
 /// @derived net/minecraft/client/gui/Gui.renderPortalOverlay & assets/minecraft/textures/block/nether_portal.png
-pub fn append_nether_portal_overlay(mut hud: HudMesh, in_portal: bool, portal_tile: u32) {
-    if !in_portal || portal_tile == 0u32 { return }
+pub fn append_nether_portal_overlay(mut hud: HudMesh, intensity: f32, portal_tile: u32) {
+    if intensity <= 0.0f32 || portal_tile == 0u32 { return }
     let aw = ATLAS_WIDTH.to_f32()
     let ah = ATLAS_HEIGHT.to_f32()
     // The portal block's particle sprite, whose atlas tile the texture ticker updates.
@@ -676,7 +684,7 @@ pub fn append_nether_portal_overlay(mut hud: HudMesh, in_portal: bool, portal_ti
     let base = hud.vertices.len().to_u32()
     let neg = -1.0f32
     let pos = 1.0f32
-    let alpha = 0.22f32
+    let alpha = portal_overlay_alpha(intensity)
     hud.vertices.push(HudVertex { x: neg, y: pos, u: u0, v: v0, r: pos, g: pos, b: pos, a: alpha })
     hud.vertices.push(HudVertex { x: pos, y: pos, u: u1, v: v0, r: pos, g: pos, b: pos, a: alpha })
     hud.vertices.push(HudVertex { x: pos, y: neg, u: u1, v: v1, r: pos, g: pos, b: pos, a: alpha })
@@ -689,8 +697,14 @@ pub fn append_nether_portal_overlay(mut hud: HudMesh, in_portal: bool, portal_ti
 /// `Screen.renderTransparentBackground`: the whole window under 0xC0101010 fading down to 0xD0101010.
 /// @derived net/minecraft/client/gui/screens/Screen.renderTransparentBackground
 pub fn push_transparent_background(mut verts: Vec<HudVertex>, mut inds: Vec<u32>) {
-    let (tr, tg, tb, ta) = unpack_argb32_overlay(0xC0101010u32)
-    let (br, bg, bb, ba) = unpack_argb32_overlay(0xD0101010u32)
+    push_gradient(mut verts, mut inds, 0xC0101010u32, 0xD0101010u32)
+}
+
+/// `GuiGraphics.fillGradient` over the whole window, `0xAARRGGBB` at the top and at the bottom.
+/// @derived net/minecraft/client/gui/GuiGraphics.fillGradient
+pub fn push_gradient(mut verts: Vec<HudVertex>, mut inds: Vec<u32>, top: u32, bottom: u32) {
+    let (tr, tg, tb, ta) = unpack_argb32_overlay(top)
+    let (br, bg, bb, ba) = unpack_argb32_overlay(bottom)
     let sb = verts.len().to_u32()
     let neg = -1.0f32
     let pos = 1.0f32
@@ -959,7 +973,7 @@ pub fn build_hud_with_world_overlays(
     if st.container.player_slots.len() > 5u64 && (st.container.player_slots[5u64].item_id == 323 || st.container.player_slots[5u64].item_id == 282) {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_PUMPKIN_BLUR_X, OVERLAY_PUMPKIN_BLUR_Y, 1.0f32)
     }
-    append_nether_portal_overlay(mut hud, eye_blk == 5_864u16 || eye_blk == 5_865u16, reg.model_for_state(5_864u16).face_tile(2u32))
+    append_nether_portal_overlay(mut hud, st.portal_intensity, reg.model_for_state(5_864u16).face_tile(2u32))
     append_powder_snow_overlay(mut hud, st.ticks_frozen)
     append_spyglass_scope_overlay(mut hud, st, scoping)
     let voff = hud.vertices.len().to_u32()
@@ -1033,6 +1047,26 @@ pub fn blit_menu_sprites(archive: zip.Archive, opts: zip.Options, mut scratch: z
         ("assets/minecraft/textures/gui/tab_header_background.png", SPRITE_TAB_HEADER_X, SPRITE_TAB_Y, 16u32, 24u32),
         ("assets/minecraft/textures/gui/inworld_header_separator.png", SPRITE_INWORLD_HDR_SEP_X, SPRITE_INWORLD_SEP_Y, OVERLAY_SEP_W, OVERLAY_SEP_H),
         ("assets/minecraft/textures/gui/inworld_footer_separator.png", SPRITE_INWORLD_FTR_SEP_X, SPRITE_INWORLD_SEP_Y, OVERLAY_SEP_W, OVERLAY_SEP_H),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/tab.png", SPRITE_BOOK_TAB_X, SPRITE_BOOK_TAB_Y, 35u32, 27u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/tab_selected.png", SPRITE_BOOK_TAB_X + 35u32, SPRITE_BOOK_TAB_Y, 35u32, 27u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/slot_craftable.png", SPRITE_BOOK_SLOT_X + 0u32, SPRITE_BOOK_SLOT_Y, 25u32, 25u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/slot_uncraftable.png", SPRITE_BOOK_SLOT_X + 25u32, SPRITE_BOOK_SLOT_Y, 25u32, 25u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/slot_many_craftable.png", SPRITE_BOOK_SLOT_X + 50u32, SPRITE_BOOK_SLOT_Y, 25u32, 25u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/slot_many_uncraftable.png", SPRITE_BOOK_SLOT_X + 75u32, SPRITE_BOOK_SLOT_Y, 25u32, 25u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/filter_disabled.png", SPRITE_BOOK_FILTER_X + 0u32, SPRITE_BOOK_FILTER_Y, 26u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/filter_disabled_highlighted.png", SPRITE_BOOK_FILTER_X + 26u32, SPRITE_BOOK_FILTER_Y, 26u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/filter_enabled.png", SPRITE_BOOK_FILTER_X + 52u32, SPRITE_BOOK_FILTER_Y, 26u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/filter_enabled_highlighted.png", SPRITE_BOOK_FILTER_X + 78u32, SPRITE_BOOK_FILTER_Y, 26u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/furnace_filter_disabled.png", SPRITE_BOOK_FILTER_X + 104u32, SPRITE_BOOK_FILTER_Y, 26u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/furnace_filter_disabled_highlighted.png", SPRITE_BOOK_FILTER_X + 130u32, SPRITE_BOOK_FILTER_Y, 26u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/furnace_filter_enabled.png", SPRITE_BOOK_FILTER_X + 156u32, SPRITE_BOOK_FILTER_Y, 26u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/furnace_filter_enabled_highlighted.png", SPRITE_BOOK_FILTER_X + 182u32, SPRITE_BOOK_FILTER_Y, 26u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/page_forward.png", SPRITE_BOOK_ARROW_X + 0u32, SPRITE_BOOK_ARROW_Y, 12u32, 17u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/page_forward_highlighted.png", SPRITE_BOOK_ARROW_X + 12u32, SPRITE_BOOK_ARROW_Y, 12u32, 17u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/page_backward.png", SPRITE_BOOK_ARROW_X + 24u32, SPRITE_BOOK_ARROW_Y, 12u32, 17u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/page_backward_highlighted.png", SPRITE_BOOK_ARROW_X + 36u32, SPRITE_BOOK_ARROW_Y, 12u32, 17u32),
+        ("assets/minecraft/textures/gui/sprites/recipe_book/button_highlighted.png", SPRITE_BOOK_BUTTON_X, SPRITE_BOOK_BUTTON_Y, 20u32, 18u32),
+        ("assets/minecraft/textures/gui/demo_background.png", SPRITE_DEMO_X, SPRITE_DEMO_Y, 248u32, 166u32),
         ("assets/minecraft/textures/gui/sprites/widget/checkbox.png", SPRITE_CHECKBOX_X, SPRITE_CHECKBOX_Y, 20u32, 20u32),
         ("assets/minecraft/textures/gui/sprites/widget/page_forward.png", SPRITE_PAGE_ARROW_X, SPRITE_PAGE_ARROW_Y, 23u32, 13u32),
         ("assets/minecraft/textures/gui/sprites/widget/page_forward_highlighted.png", SPRITE_PAGE_ARROW_X + 24u32, SPRITE_PAGE_ARROW_Y, 23u32, 13u32),
