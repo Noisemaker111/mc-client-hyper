@@ -25,7 +25,7 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 public class AskList {
     static final TreeMap<String, String> lines = new TreeMap<>();
     static void add(String kind, String thing, String where, String proof) {
-        if (kind.equals("movement rule")) proof = "^movement\\." + quote(thing) + "/"; // vanilla's own player says which of them it came by; the others stay unasked
+        if (kind.equals("movement rule")) proof = "^(movement|riding)\\." + quote(thing) + "/"; // vanilla's own player, on foot and riding, says which of them it came by; the others stay unasked
         lines.merge(kind + "\t" + thing + "\t" + where, proof, (a, b) -> a.isEmpty() ? b : b.isEmpty() || a.equals(b) ? a : a + "|" + b);
     }
     static void add(String kind, String thing, String where) { add(kind, thing, where, ""); }
@@ -166,13 +166,12 @@ public class AskList {
             String name = s.contents().name().getPath();
             if (used.containsKey(s) || s.contents().createTicker() != null) add("block picture", name, "assets/minecraft/textures/" + name + ".png", "^textures\\." + quote(name) + ", ");
         }
-        // What each level event sounds like is asked; what it throws up is not yet.
         for (Field f : net.minecraft.world.level.block.LevelEvent.class.getDeclaredFields()) {
             if (f.getType() != int.class) continue;
             int n = f.getInt(null);
             String at = "net/minecraft/client/renderer/LevelRenderer.levelEvent", name = f.getName().toLowerCase(Locale.ROOT) + " " + n;
             add("level event", name + ", heard", at, n == 2001 ? "^block-sounds\\..*/broken, " : n == 3008 ? "^block-sounds\\..*/brushed away, " : "^block-sounds\\.level event " + n + "/");
-            add("level event", name + ", seen", at);
+            add("level event", name + ", seen", at, "^level-events\\.level event " + n + " ");
         }
     }
 
