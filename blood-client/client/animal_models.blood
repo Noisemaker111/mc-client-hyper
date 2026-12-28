@@ -157,12 +157,12 @@ priv fn trot(layer: u64, mut poses: Vec<ModelPose>, g: Gait, reach: f32) {
 /// @derived net/minecraft/client/model/AgeableListModel.renderToBuffer
 priv fn young_model(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: u64, root: Pose4, head: str, head_scale: f32, y: f32, z: f32,
-    body_scale: f32, poses: Vec<ModelPose>, sheet: ModelSheet, sky8: u8, blk8: u8,
+    body_scale: f32, drop: f32, poses: Vec<ModelPose>, sheet: ModelSheet, sky8: u8, blk8: u8,
 ) -> u64 {
     let hs: f32 = if head_scale > 0.0f32 { 1.5f32 / head_scale } else { 1.0f32 }
     let head_root = root.mul(Pose4.scaling(hs, hs, hs)).mul(Pose4.translation(0.0f32, y / 16.0f32, z / 16.0f32))
     let bs = 1.0f32 / body_scale
-    let body_root = root.mul(Pose4.scaling(bs, bs, bs)).mul(Pose4.translation(0.0f32, 1.5f32, 0.0f32))
+    let body_root = root.mul(Pose4.scaling(bs, bs, bs)).mul(Pose4.translation(0.0f32, drop / 16.0f32, 0.0f32))
     let apart: Vec<(str, Pose4)> = [(head.clone(), head_root)]
     render_model_apart(mut verts, mut inds, layer, body_root, apart, poses, sheet, sky8, blk8)
 }
@@ -335,6 +335,92 @@ pub fn is_animal_model(et: i32) -> bool {
         || et == ENTITY_TYPE_GOAT || et == ENTITY_TYPE_RABBIT || et == ENTITY_TYPE_BEE || et == ENTITY_TYPE_LLAMA
         || et == ENTITY_TYPE_TRADER_LLAMA || et == ENTITY_TYPE_COD || et == ENTITY_TYPE_SALMON
         || et == ENTITY_TYPE_TROPICAL_FISH || et == ENTITY_TYPE_TADPOLE || et == ENTITY_TYPE_DOLPHIN || et == ENTITY_TYPE_TURTLE
+        || et == ENTITY_TYPE_HORSE || et == ENTITY_TYPE_DONKEY || et == ENTITY_TYPE_MULE
+        || et == ENTITY_TYPE_SKELETON_HORSE || et == ENTITY_TYPE_ZOMBIE_HORSE
+}
+
+/// `HorseModel.prepareMobModel` & `setupAnim` for a horse on its four feet, saddled and ridden or not.
+/// @derived net/minecraft/client/model/HorseModel.prepareMobModel & setupAnim
+priv fn pose_horse(world_saddled: bool, ridden: bool, layer: u64, ent: RemoteEntity, wet: bool, mut poses: Vec<ModelPose>) {
+    let g = gait(ent)
+    let amt = g.amount
+    let limit: f32 = 0.34906585f32
+    let yaw = std.f32.min(std.f32.max(g.head_y, -limit), limit)
+    let bob: f32 = if amt > 0.2f32 { std.f32.cos(g.swing * 0.8f32) * 0.15f32 * amt } else { 0.0f32 }
+    place_part(layer, mut poses, "head_parts", 0.0f32, 4.0f32, -12.0f32)
+    turn_part(layer, mut poses, "head_parts", 0.5235988f32 + g.head_x + bob, yaw, 0.0f32)
+    let pace: f32 = if wet { 0.2f32 } else { 1.0f32 }
+    let step = std.f32.cos(pace * g.swing * 0.6662f32 + 3.1415927f32)
+    let front = step * 0.8f32 * amt
+    let body = poses[model_part(layer, "body")]
+    place_part(layer, mut poses, "body", body.x, 11.0f32, body.z)
+    for (name, x, turn) in [("left_front_leg", 4.0f32, front), ("right_front_leg", -4.0f32, -front)] {
+        place_part(layer, mut poses, name, x, 14.0f32, -10.0f32)
+        pitch_part(layer, mut poses, name, turn)
+    }
+    pitch_part(layer, mut poses, "left_hind_leg", -step * 0.5f32 * amt)
+    pitch_part(layer, mut poses, "right_hind_leg", step * 0.5f32 * amt)
+    // The tail hangs from the body.
+    place_part(layer, mut poses, "tail", 0.0f32, -5.0f32 + amt, 2.0f32 + amt * 2.0f32)
+    pitch_part(layer, mut poses, "tail", 0.5235988f32 + amt * 0.75f32)
+    for (grown, young) in [("left_hind_leg", "left_hind_baby_leg"), ("right_hind_leg", "right_hind_baby_leg"), ("left_front_leg", "left_front_baby_leg"), ("right_front_leg", "right_front_baby_leg")] {
+        let leg = poses[model_part(layer, grown)]
+        place_part(layer, mut poses, young, leg.x, leg.y, leg.z)
+        pitch_part(layer, mut poses, young, leg.xr)
+        hide_part(layer, mut poses, if ent.baby { grown } else { young })
+    }
+    if !world_saddled {
+        for name in ["saddle", "left_saddle_mouth", "right_saddle_mouth", "head_saddle", "mouth_saddle_wrap"] { hide_part(layer, mut poses, name) }
+    }
+    if !(world_saddled && ridden) {
+        hide_part(layer, mut poses, "left_saddle_line")
+        hide_part(layer, mut poses, "right_saddle_line")
+    }
+}
+
+/// One skin over the horse model: the coat, the markings or the armour.
+priv fn horse_skin(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, l: u64, root: Pose4, ent: RemoteEntity, saddled: bool, ridden: bool, wet: bool,
+    sheet: ModelSheet, sky8: u8, blk8: u8,
+) -> u64 {
+    let poses = model_poses(l)
+    pose_horse(saddled, ridden, l, ent, wet, mut poses)
+    if l == MODEL_DONKEY && (ent.baby || (ent.mob_flags & 0x01u8) == 0u8) {
+        hide_part(l, mut poses, "left_chest")
+        hide_part(l, mut poses, "right_chest")
+    }
+    if !ent.baby { return render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8) }
+    young_model(mut verts, mut inds, l, root, "head_parts", 2.7272f32, 16.2f32, 1.36f32, 2.0f32, 20.0f32, poses, sheet, sky8, blk8)
+}
+
+/// `AbstractHorseRenderer`, with a horse's markings and armour over it.
+/// @derived net/minecraft/client/renderer/entity/HorseRenderer & ChestedHorseRenderer & UndeadHorseRenderer
+priv fn horse(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, saddled: bool, ridden: bool, wet: bool, sky8: u8, blk8: u8) -> u64 {
+    let et = ent.entity_type
+    let colour = (ent.villager_prof & 7u8).to_u32()
+    let (layer, size, sx, sy) = if et == ENTITY_TYPE_HORSE { (MODEL_HORSE, 1.1f32, 64u32 * (if colour < 7u32 { colour } else { 0u32 }), HORSE_LAYERS_Y) }
+        else if et == ENTITY_TYPE_DONKEY { (MODEL_DONKEY, 0.87f32, ENTITY_SHEET_DONKEY_X, ENTITY_SHEET_DONKEY_Y) }
+        else if et == ENTITY_TYPE_MULE { (MODEL_DONKEY, 0.92f32, ENTITY_SHEET_MULE_X, ENTITY_SHEET_MULE_Y) }
+        else if et == ENTITY_TYPE_SKELETON_HORSE { (MODEL_SKELETON_HORSE, 1.0f32, ENTITY_SHEET_SKELETON_HORSE_X, ENTITY_SHEET_SKELETON_HORSE_Y) }
+        else { (MODEL_ZOMBIE_HORSE, 1.0f32, ENTITY_SHEET_ZOMBIE_HORSE_X, ENTITY_SHEET_ZOMBIE_HORSE_Y) }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), (0.0f32, 0.0f32, 0.0f32))
+    let q = 0u64
+    q += horse_skin(mut verts, mut inds, layer, root, ent, saddled, ridden, wet, model_sheet(sx, sy, 64u32, 64u32), sky8, blk8)
+    if et != ENTITY_TYPE_HORSE { return q }
+    let marking = ((ent.villager_prof >> 3u8) & 7u8).to_u32()
+    if marking >= 1u32 && marking <= 4u32 {
+        q += horse_skin(mut verts, mut inds, MODEL_HORSE, root, ent, saddled, ridden, wet, model_sheet(448u32 + 64u32 * (marking - 1u32), HORSE_LAYERS_Y, 64u32, 64u32), sky8, blk8)
+    }
+    let armour = ((ent.beam_flags >> 4u8) & 7u8).to_u32()
+    if armour >= 1u32 && armour <= 4u32 {
+        let sheet = model_sheet(704u32 + 64u32 * (armour - 1u32), HORSE_LAYERS_Y, 64u32, 64u32)
+        // Undyed leather is `0xA06540`.
+        if armour == 4u32 { sheet.tint = (160u8, 101u8, 64u8) }
+        let first = verts.len()
+        q += horse_skin(mut verts, mut inds, MODEL_HORSE_ARMOR, root, ent, saddled, ridden, wet, sheet, sky8, blk8)
+        never_redden(mut verts, first)
+    }
+    q
 }
 
 /// The animals this file draws; `.None` leaves the entity to the other emitters.
@@ -347,6 +433,11 @@ pub fn emit_animal_model(
     let one = (1.0f32, 1.0f32, 1.0f32)
     let none = (0.0f32, 0.0f32, 0.0f32)
     let root = model_root(ent, ent.yaw_deg, 0.0f32, one, none)
+    if et == ENTITY_TYPE_HORSE || et == ENTITY_TYPE_DONKEY || et == ENTITY_TYPE_MULE || et == ENTITY_TYPE_SKELETON_HORSE || et == ENTITY_TYPE_ZOMBIE_HORSE {
+        let saddled = (ent.stance & 0x08u8) != 0u8
+        let ridden = (ent.stance & 0x10u8) != 0u8
+        return .Some(horse(mut verts, mut inds, ent, saddled, ridden, wet, sky8, blk8))
+    }
     if et == ENTITY_TYPE_COD || et == ENTITY_TYPE_SALMON || et == ENTITY_TYPE_TROPICAL_FISH {
         return .Some(fish(mut verts, mut inds, ent, age, wet, sky8, blk8))
     }
@@ -403,7 +494,7 @@ pub fn emit_animal_model(
             else { model_sheet(ENTITY_SHEET_WOLF_X, ENTITY_SHEET_WOLF_Y, 64u32, 32u32) }
         let poses = model_poses(MODEL_WOLF)
         pose_wolf(ent, mut poses, g)
-        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_WOLF, root, "head", 0.0f32, 5.0f32, 2.0f32, 2.0f32, poses, sheet, sky8, blk8) }
+        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_WOLF, root, "head", 0.0f32, 5.0f32, 2.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
             else { render_model(mut verts, mut inds, MODEL_WOLF, root, poses, sheet, sky8, blk8) })
     }
     if et == ENTITY_TYPE_CAT || et == ENTITY_TYPE_OCELOT {
@@ -415,7 +506,7 @@ pub fn emit_animal_model(
         let at = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), none)
         let poses = model_poses(l)
         pose_cat(l, ent, mut poses, g)
-        return .Some(if ent.baby { young_model(mut verts, mut inds, l, at, "head", 2.0f32, 10.0f32, 4.0f32, 2.0f32, poses, sheet, sky8, blk8) }
+        return .Some(if ent.baby { young_model(mut verts, mut inds, l, at, "head", 2.0f32, 10.0f32, 4.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
             else { render_model(mut verts, mut inds, l, at, poses, sheet, sky8, blk8) })
     }
     if et == ENTITY_TYPE_FOX {
@@ -426,7 +517,7 @@ pub fn emit_animal_model(
             else { model_sheet(ENTITY_SHEET_FOX_X, ENTITY_SHEET_FOX_Y, 48u32, 32u32) }
         let poses = model_poses(MODEL_FOX)
         pose_fox(ent, mut poses, g, age)
-        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_FOX, root, "head", 2.0f32, 8.0f32, 3.35f32, 2.0f32, poses, sheet, sky8, blk8) }
+        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_FOX, root, "head", 2.0f32, 8.0f32, 3.35f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
             else { render_model(mut verts, mut inds, MODEL_FOX, root, poses, sheet, sky8, blk8) })
     }
     if et == ENTITY_TYPE_GOAT {
@@ -434,7 +525,7 @@ pub fn emit_animal_model(
         let poses = model_poses(MODEL_GOAT)
         turn_part(MODEL_GOAT, mut poses, "head", g.head_x, g.head_y, 0.0f32)
         trot(MODEL_GOAT, mut poses, g, 1.4f32)
-        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_GOAT, root, "head", 2.5f32, 19.0f32, 1.0f32, 2.0f32, poses, sheet, sky8, blk8) }
+        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_GOAT, root, "head", 2.5f32, 19.0f32, 1.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
             else { render_model(mut verts, mut inds, MODEL_GOAT, root, poses, sheet, sky8, blk8) })
     }
     if et == ENTITY_TYPE_RABBIT {
@@ -458,7 +549,7 @@ pub fn emit_animal_model(
             else { model_sheet(ENTITY_SHEET_BEE_X, ENTITY_SHEET_BEE_Y, 64u32, 64u32) }
         let poses = model_poses(MODEL_BEE)
         pose_bee(ent, mut poses, age)
-        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_BEE, root, "", 0.0f32, 0.0f32, 0.0f32, 2.0f32, poses, sheet, sky8, blk8) }
+        return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_BEE, root, "", 0.0f32, 0.0f32, 0.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
             else { render_model(mut verts, mut inds, MODEL_BEE, root, poses, sheet, sky8, blk8) })
     }
     let trader = et == ENTITY_TYPE_TRADER_LLAMA

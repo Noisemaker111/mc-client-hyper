@@ -18,6 +18,7 @@ public final class DumpEntityModels {
         "dolphin", "cod", "salmon", "tadpole", "turtle", "tropical_fish_small", "tropical_fish_large",
         "tropical_fish_small#pattern", "tropical_fish_large#pattern",
         "allay", "enderman", "warden",
+        "horse", "donkey", "skeleton_horse", "zombie_horse", "horse_armor",
     };
 
     static Object get(Object of, String name) throws Exception {
