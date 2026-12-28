@@ -269,8 +269,10 @@ pub fn ParticleEngine.level_event(mut e: ParticleEngine, world: VoxelWorld, reg:
         } else {
             e.growth(world, reg, x, y, z, count, 0.5, outline_top(world, art, x, y, z), true)
         }
-    } else if kind == 2000 || kind == 2010 {
-        e.puff(world, reg, if kind == 2000 { "smoke" } else { "white_smoke" }, x, y, z, data.to_u32())
+    } else if kind == 2000 || kind == 2010 || kind == 1051 {
+        // `Direction.from3DDataValue`; a wind charge's shot (1051) falls through to the white puff.
+        let way = data % 6
+        e.puff(world, reg, if kind == 2000 { "smoke" } else { "white_smoke" }, x, y, z, (if way < 0 { -way } else { way }).to_u32())
     } else if kind == 2001 || kind == 3008 || kind == PISTON_BREAK_EVENT {
         e.destroy_block(world, reg, x, y, z, data.to_u16())
     } else if kind == 2002 || kind == 2007 || kind == 2003 {
@@ -393,6 +395,110 @@ pub fn ParticleEngine.level_event(mut e: ParticleEngine, world: VoxelWorld, reg:
         }
     } else if kind == 3009 {
         e.on_faces(world, reg, "egg_crack", x, y, z)
+    } else if kind == 3011 || kind == 3012 || kind == 3021 {
+        // `TrialSpawner.FlameParticle.decode`.
+        e.spawner_burst(world, reg, if data == 1 { "soul_fire_flame" } else { "flame" }, x, y, z)
+    } else if kind == 3013 || kind == 3019 {
+        e.spawner_detects(world, reg, if kind == 3013 { "trial_spawner_detection" } else { "trial_spawner_detection_ominous" }, x, y, z, data)
+    } else if kind == 3014 || kind == 3017 {
+        e.spawner_ejects(world, reg, x, y, z)
+    } else if kind == 3015 {
+        if art.facts.name(world.get_block(x, y, z)) == "vault" {
+            e.vault_activates(world, reg, if data == 0 { "small_flame" } else { "soul_fire_flame" }, x, y, z)
+        }
+    } else if kind == 3016 {
+        e.vault_deactivates(world, reg, if data == 0 { "small_flame" } else { "soul_fire_flame" }, x, y, z)
+    } else if kind == 3018 {
+        for _ in 0u32..10u32 {
+            let vx = e.random.gaussian() * 0.02
+            let vy = e.random.gaussian() * 0.02
+            let vz = e.random.gaussian() * 0.02
+            let px = fx + e.unit()
+            let py = fy + e.unit()
+            let pz = fz + e.unit()
+            e.emit(world, reg, "poof", px, py, pz, vx, vy, vz)
+        }
+    } else if kind == 3020 {
+        e.spawner_detects(world, reg, "trial_spawner_detection_ominous", x, y, z, 0)
+        e.spawner_turns_ominous(world, reg, x, y, z)
+    }
+}
+
+/// Smoke and flame all round a trial spawner as it makes a mob or an item.
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.addSpawnParticles
+priv fn ParticleEngine.spawner_burst(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, flame: str, x: i32, y: i32, z: i32) {
+    for _ in 0u32..20u32 {
+        let px = x.to_f64() + 0.5 + (e.unit() - 0.5) * 2.0
+        let py = y.to_f64() + 0.5 + (e.unit() - 0.5) * 2.0
+        let pz = z.to_f64() + 0.5 + (e.unit() - 0.5) * 2.0
+        e.emit(world, reg, "smoke", px, py, pz, 0.0, 0.0, 0.0)
+        e.emit(world, reg, flame, px, py, pz, 0.0, 0.0, 0.0)
+    }
+}
+
+/// More of them for each player a trial spawner saw, up to ten.
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.addDetectPlayerParticles
+priv fn ParticleEngine.spawner_detects(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, name: str, x: i32, y: i32, z: i32, players: i32) {
+    let count = 30 + (if players < 10 { players } else { 10 }) * 5
+    for _ in 0..count {
+        let dx = (2.0f32 * e.random.float() - 1.0f32).to_f64() * 0.65
+        let dz = (2.0f32 * e.random.float() - 1.0f32).to_f64() * 0.65
+        let px = x.to_f64() + 0.5 + dx
+        let py = y.to_f64() + 0.1 + e.random.float().to_f64() * 0.8
+        let pz = z.to_f64() + 0.5 + dz
+        e.emit(world, reg, name, px, py, pz, 0.0, 0.0, 0.0)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.addBecomeOminousParticles
+priv fn ParticleEngine.spawner_turns_ominous(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    for _ in 0u32..20u32 {
+        let px = x.to_f64() + 0.5 + (e.unit() - 0.5) * 2.0
+        let py = y.to_f64() + 0.5 + (e.unit() - 0.5) * 2.0
+        let pz = z.to_f64() + 0.5 + (e.unit() - 0.5) * 2.0
+        let vx = e.random.gaussian() * 0.02
+        let vy = e.random.gaussian() * 0.02
+        let vz = e.random.gaussian() * 0.02
+        e.emit(world, reg, "trial_omen", px, py, pz, vx, vy, vz)
+        e.emit(world, reg, "soul_fire_flame", px, py, pz, vx, vy, vz)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.addEjectItemParticles
+priv fn ParticleEngine.spawner_ejects(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    for _ in 0u32..20u32 {
+        let px = x.to_f64() + 0.4 + e.unit() * 0.2
+        let py = y.to_f64() + 0.4 + e.unit() * 0.2
+        let pz = z.to_f64() + 0.4 + e.unit() * 0.2
+        let vx = e.random.gaussian() * 0.02
+        let vy = e.random.gaussian() * 0.02
+        let vz = e.random.gaussian() * 0.02
+        e.emit(world, reg, "small_flame", px, py, pz, vx, vy, vz * 0.25)
+        e.emit(world, reg, "smoke", px, py, pz, vx, vy, vz)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/vault/VaultBlockEntity$Client.emitActivationParticles
+priv fn ParticleEngine.vault_activates(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, flame: str, x: i32, y: i32, z: i32) {
+    for _ in 0u32..20u32 {
+        let px = x.to_f64() + 0.1 + e.unit() * 0.8
+        let py = y.to_f64() + 0.25 + e.unit() * 0.5
+        let pz = z.to_f64() + 0.1 + e.unit() * 0.8
+        e.emit(world, reg, "smoke", px, py, pz, 0.0, 0.0, 0.0)
+        e.emit(world, reg, flame, px, py, pz, 0.0, 0.0, 0.0)
+    }
+}
+
+/// @derived net/minecraft/world/level/block/entity/vault/VaultBlockEntity$Client.emitDeactivationParticles
+priv fn ParticleEngine.vault_deactivates(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, flame: str, x: i32, y: i32, z: i32) {
+    for _ in 0u32..20u32 {
+        let px = x.to_f64() + 0.4 + e.unit() * 0.2
+        let py = y.to_f64() + 0.4 + e.unit() * 0.2
+        let pz = z.to_f64() + 0.4 + e.unit() * 0.2
+        let vx = e.random.gaussian() * 0.02
+        let vy = e.random.gaussian() * 0.02
+        let vz = e.random.gaussian() * 0.02
+        e.emit(world, reg, flame, px, py, pz, vx, vy, vz)
     }
 }
 
@@ -406,7 +512,9 @@ priv fn ParticleEngine.drip_from_stalactite(mut e: ParticleEngine, world: VoxelW
         let over = world.get_block(x, y + up + 1, z)
         let lava = (art.facts.state(over).fluid & 3u32) == FLUID_LAVA
         let name = if lava { "dripping_dripstone_lava" } else { "dripping_dripstone_water" }
-        e.emit(world, reg, name, x.to_f64() + 0.5, y.to_f64() + 1.0 - 0.6875 - 0.0625, z.to_f64() + 0.5, 0.0, 0.0, 0.0)
+        // The tip stands off the middle of its block (`BlockState.getOffset`).
+        let (ox, _, oz) = vanilla_block_offset(reg.state_offset_kind(world.get_block(x, y, z)), x, z)
+        e.emit(world, reg, name, x.to_f64() + 0.5 + ox.to_f64(), y.to_f64() + 1.0 - 0.6875 - 0.0625, z.to_f64() + 0.5 + oz.to_f64(), 0.0, 0.0, 0.0)
         return
     }
 }
