@@ -12,14 +12,16 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { compareBlocks } from "./compare-blocks";
-import { compareBlockEntities, compareDrawn } from "./compare-drawn";
+import { compareBlockEntities, compareDrawn, compareHands } from "./compare-drawn";
+import { compareParticles } from "./compare-particles";
 import { compareSky } from "./compare-sky";
+import { compareSlots } from "./compare-slots";
 import { Jar } from "./jar";
 import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky };
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles };
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
@@ -53,7 +55,7 @@ export function scoreNumbers(exe: string, jar: string, family: string): Report {
     const ran = spawnSync(exe, ["answer", jar, family, asked, answered], { encoding: "utf8", timeout: 120_000, windowsHide: true });
     const ours = ran.status === 0 && fs.existsSync(answered) ? fs.readFileSync(answered) : null;
     if (ours) {
-      try { COMPARE[family]!(read("said"), ours, report, () => new Jar(jar)); } catch (e: any) { report.wrong("no answer", "the client's answer cannot be read", family, String(e?.message ?? e)); }
+      try { COMPARE[family]!(read("said"), ours, report, () => new Jar(jar), fs.existsSync(path.join(RECORDED, `${family}.how.gz`)) ? read("how") : undefined); } catch (e: any) { report.wrong("no answer", "the client's answer cannot be read", family, String(e?.message ?? e)); }
     } else report.wrong("no answer", `the client gave no answer (exit ${ran.status ?? ran.signal})`, family, (ran.stderr || "").trim().split("\n").slice(0, 3).join(" | "));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
