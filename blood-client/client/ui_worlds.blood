@@ -1,0 +1,193 @@
+/// The screens a world is made and changed on: Create New World and its tabs, Edit World, and the
+/// buffet, flat and preset customizers.
+/// @derived net/minecraft/client/gui/screens/worldselection/CreateWorldScreen & EditWorldScreen & net/minecraft/client/gui/screens/CreateBuffetWorldScreen & CreateFlatWorldScreen & PresetFlatWorldScreen
+namespace voxel_client
+
+const BUFFET_ROW: i32 = 16
+const BUFFET_PREFIX: str = "biome.minecraft."
+
+/// The tab of Create New World that `name` shows (0 Game, 1 World, 2 More), or -1 for another screen.
+pub fn create_world_tab(name: str) -> i32 {
+    if name == "CreateWorldScreen" { return 0 }
+    if name == "CreateWorldScreen:world" { return 1 }
+    if name == "CreateWorldScreen:more" { return 2 }
+    -1
+}
+
+pub fn is_world_setup_screen(name: str) -> bool {
+    create_world_tab(name) >= 0 || name == "EditWorldScreen" || name == "CreateBuffetWorldScreen"
+        || name == "CreateFlatWorldScreen" || name == "PresetFlatWorldScreen"
+}
+
+/// Every biome by the name it is listed under, in that order.
+priv fn biome_names(reg: BakedRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = reg.lang_en_us.keys_view().clone()
+    for i in 0u64..keys.len() {
+        if !keys[i].starts_with(BUFFET_PREFIX) { continue }
+        let name = ui_lang(reg, keys[i])
+        out.push(name)
+        let k = out.len() - 1u64
+        while k > 0u64 && name_before(out[k], out[k - 1u64]) {
+            let above = out[k - 1u64].clone()
+            out[k - 1u64] = out[k].clone()
+            out[k] = above
+            k -= 1u64
+        }
+    }
+    out
+}
+
+/// How far the buffet's biome list scrolls.
+pub fn buffet_scroll_max(gui_h: i32, reg: BakedRegistry) -> i32 {
+    let most = biome_names(reg).len().to_u32().to_i32() * BUFFET_ROW + 4 - (gui_h - 66)
+    if most > 0 { most } else { 0 }
+}
+
+priv fn pressed(turned: [str], key: str) -> i32 {
+    let n: i32 = 0
+    for i in 0u64..turned.len() { if turned[i] == key { n += 1 } }
+    n
+}
+
+priv fn push_button_at(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, text: str, active: bool, action: u8, opens: str) {
+    out.push(UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), active, action, opens: opens.clone() })
+}
+
+priv fn push_title(mut out: Vec<UiWidget>, y: i32, gui_w: i32, text: str) {
+    out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y, w: gui_w, h: 9, text: text.clone() })
+}
+
+/// Text from its own corner, in a grey of `grey` out of 255, or white for 255.
+priv fn push_label(mut out: Vec<UiWidget>, x: i32, y: i32, text: str, grey: i32) {
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x, y, w: 0, h: 9, text: text.clone(), value: grey.to_f32() / 255.0f32 })
+}
+
+priv fn create_world_widgets(tab: i32, turned: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    let tabs = ["game", "world", "more"]
+    let opens = ["CreateWorldScreen", "CreateWorldScreen:world", "CreateWorldScreen:more"]
+    let span = (if gui_w < 400 { gui_w } else { 400 }) - 28
+    let wide = span / 3
+    for i in 0u64..tabs.len() {
+        let n = i.to_u32().to_i32()
+        out.push(UiWidget { kind: WIDGET_TAB, x: (gui_w - wide * 3) / 2 + n * wide, y: 0, w: wide, h: 24, text: ui_lang(reg, "createWorld.tab.${tabs[i]}.title"), value: if n == tab { 1.0f32 } else { 0.0f32 }, action: ACTION_OPEN, opens: opens[i].clone() })
+    }
+    push_button_at(mut out, cx - 154, gui_h - 26, 150, ui_lang(reg, "selectWorld.create"), true, ACTION_NONE, "")
+    push_button_at(mut out, cx + 4, gui_h - 26, 150, ui_lang(reg, "gui.cancel"), true, ACTION_DONE, "")
+
+    // Survival, then hardcore, then creative.
+    let mode = pressed(turned, "gameMode") % 3
+    let hardcore = mode == 1
+    if tab == 0 {
+        push_label(mut out, cx - 104, 55, ui_lang(reg, "selectWorld.enterName"), 255)
+        let focused = turned.is_empty()
+        out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: cx - 104, y: 68, w: 208, h: 20, text: ui_lang(reg, "selectWorld.newWorld"), value: if focused { 1.0f32 } else { 0.0f32 } })
+        let modes = ["survival", "hardcore", "creative"]
+        push_button_at(mut out, cx - 105, 96, 210, "${ui_lang(reg, "selectWorld.gameMode")}: ${ui_lang(reg, "selectWorld.gameMode.${modes[mode.to_u32().to_u64()]}")}", true, ACTION_TURN, "gameMode")
+        let difficulties = ["peaceful", "easy", "normal", "hard"]
+        let difficulty = if hardcore { 3 } else { (2 + pressed(turned, "difficulty")) % 4 }
+        push_button_at(mut out, cx - 105, 124, 210, "${ui_lang(reg, "options.difficulty")}: ${ui_lang(reg, "options.difficulty.${difficulties[difficulty.to_u32().to_u64()]}")}", !hardcore, ACTION_TURN, "difficulty")
+        // Creative worlds allow commands unless turned off.
+        let cheats = !hardcore && ((mode == 2) != (pressed(turned, "commands") % 2 == 1))
+        push_button_at(mut out, cx - 105, 152, 210, "${ui_lang(reg, "selectWorld.allowCommands.new")}: ${ui_lang(reg, if cheats { "options.on" } else { "options.off" })}", !hardcore, ACTION_TURN, "commands")
+    } else if tab == 1 {
+        push_button_at(mut out, cx - 155, 55, 150, "${ui_lang(reg, "selectWorld.mapType")}: ${ui_lang(reg, "generator.minecraft.normal")}", true, ACTION_NONE, "")
+        push_button_at(mut out, cx + 5, 55, 150, ui_lang(reg, "selectWorld.customizeType"), false, ACTION_NONE, "")
+        push_label(mut out, cx - 155, 83, ui_lang(reg, "selectWorld.enterSeed"), 255)
+        out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: cx - 155, y: 96, w: 308, h: 20, text: "" })
+        push_label(mut out, cx - 151, 102, ui_lang(reg, "selectWorld.seedInfo"), 85)
+        let switches = ["selectWorld.mapFeatures", "selectWorld.bonusItems"]
+        for i in 0u64..switches.len() {
+            let y = 128 + i.to_u32().to_i32() * 24
+            let on = (i == 0u64) != (pressed(turned, switches[i]) % 2 == 1)
+            push_label(mut out, cx - 155, y + 6, ui_lang(reg, switches[i]), 255)
+            push_button_at(mut out, cx + 111, y, 44, ui_lang(reg, if on { "options.on" } else { "options.off" }), true, ACTION_TURN, switches[i])
+        }
+    } else {
+        push_button_at(mut out, cx - 105, 61, 210, ui_lang(reg, "selectWorld.gameRules"), true, ACTION_OPEN, "EditGameRulesScreen")
+        push_button_at(mut out, cx - 105, 89, 210, ui_lang(reg, "selectWorld.experiments"), true, ACTION_NONE, "")
+        push_button_at(mut out, cx - 105, 117, 210, ui_lang(reg, "selectWorld.dataPacks"), true, ACTION_NONE, "")
+    }
+    out
+}
+
+priv fn edit_world_widgets(words: [str], gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let out: Vec<UiWidget> = []
+    let left = gui_w / 2 - 100
+    let name = if words.len() > 0u64 { words[0u64].clone() } else { "" }
+    push_label(mut out, left, 88, ui_lang(reg, "selectWorld.enterName"), 170)
+    out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: left, y: 102, w: 200, h: 20, text: name, value: 1.0f32 })
+    let keys = ["selectWorld.edit.resetIcon", "selectWorld.edit.openFolder", "selectWorld.edit.backup", "selectWorld.edit.backupFolder", "selectWorld.edit.optimize"]
+    for i in 0u64..keys.len() {
+        push_button_at(mut out, left, 127 + i.to_u32().to_i32() * 25, 200, ui_lang(reg, keys[i]), i != 0u64, ACTION_NONE, "")
+    }
+    push_button_at(mut out, left, 277, 98, ui_lang(reg, "selectWorld.edit.save"), true, ACTION_DONE, "")
+    push_button_at(mut out, left + 102, 277, 98, ui_lang(reg, "gui.cancel"), true, ACTION_DONE, "")
+    push_title(mut out, 15, gui_w, ui_lang(reg, "selectWorld.edit.title"))
+    out
+}
+
+priv fn buffet_widgets(gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    out.push(layout_title(4, gui_w, ui_lang(reg, "createWorld.customize.buffet.title"), reg))
+    let subtitle = layout_title(21, gui_w, ui_lang(reg, "createWorld.customize.buffet.biome"), reg)
+    subtitle.value = 128.0f32 / 255.0f32
+    out.push(subtitle)
+    let names = biome_names(reg)
+    let most = buffet_scroll_max(gui_h, reg)
+    let at = if scroll <= 0 { 0 } else if scroll > most { most } else { scroll }
+    for i in 0u64..names.len() {
+        let y = 39 + i.to_u32().to_i32() * BUFFET_ROW - at
+        if y + 9 <= 33 || y >= gui_h - 33 { continue }
+        out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx - 103, y, w: 0, h: 9, text: names[i].clone(), listed: true })
+    }
+    if most > 0 {
+        let view = gui_h - 66
+        let thumb = view * view / (most + view)
+        let thumb = if thumb < 32 { 32 } else if thumb > view - 8 { view - 8 } else { thumb }
+        out.push(UiWidget { kind: WIDGET_SCROLLBAR, x: cx + 120, y: 33 + at * (view - thumb) / most, w: 6, h: thumb, text: "" })
+    }
+    push_button_at(mut out, cx - 154, gui_h - 26, 150, ui_lang(reg, "gui.done"), true, ACTION_DONE, "")
+    push_button_at(mut out, cx + 4, gui_h - 26, 150, ui_lang(reg, "gui.cancel"), true, ACTION_DONE, "")
+    out
+}
+
+priv fn flat_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    push_button_at(mut out, cx - 155, gui_h - 52, 150, ui_lang(reg, "createWorld.customize.flat.removeLayer"), false, ACTION_NONE, "")
+    push_button_at(mut out, cx + 5, gui_h - 52, 150, ui_lang(reg, "createWorld.customize.presets"), true, ACTION_OPEN, "PresetFlatWorldScreen")
+    push_button_at(mut out, cx - 155, gui_h - 28, 150, ui_lang(reg, "gui.done"), true, ACTION_DONE, "")
+    push_button_at(mut out, cx + 5, gui_h - 28, 150, ui_lang(reg, "gui.cancel"), true, ACTION_DONE, "")
+    push_title(mut out, 8, gui_w, ui_lang(reg, "createWorld.customize.flat.title"))
+    push_label(mut out, cx - 108, 32, ui_lang(reg, "createWorld.customize.flat.tile"), 255)
+    push_label(mut out, cx + 77, 32, ui_lang(reg, "createWorld.customize.flat.height"), 255)
+    out
+}
+
+priv fn preset_widgets(words: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    push_button_at(mut out, cx - 155, gui_h - 28, 150, ui_lang(reg, "createWorld.customize.presets.select"), true, ACTION_DONE, "")
+    push_button_at(mut out, cx + 5, gui_h - 28, 150, ui_lang(reg, "gui.cancel"), true, ACTION_DONE, "")
+    push_title(mut out, 8, gui_w, ui_lang(reg, "createWorld.customize.presets.title"))
+    push_label(mut out, 51, 30, ui_lang(reg, "createWorld.customize.presets.share"), 160)
+    push_label(mut out, 51, 68, ui_lang(reg, "createWorld.customize.presets.list"), 160)
+    let preset = if words.len() > 0u64 { words[0u64].clone() } else { "" }
+    out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: 50, y: 40, w: gui_w - 100, h: 20, text: preset })
+    out
+}
+
+/// The widgets of a world setup screen, its buttons pressed as `turned` says; `.None` for any other.
+pub fn world_setup_widgets(name: str, words: [str], turned: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    let tab = create_world_tab(name)
+    if tab >= 0 { return .Some(create_world_widgets(tab, turned, gui_w, gui_h, reg)) }
+    if name == "EditWorldScreen" { return .Some(edit_world_widgets(words, gui_w, reg)) }
+    if name == "CreateBuffetWorldScreen" { return .Some(buffet_widgets(gui_w, gui_h, scroll, reg)) }
+    if name == "CreateFlatWorldScreen" { return .Some(flat_widgets(gui_w, gui_h, reg)) }
+    if name == "PresetFlatWorldScreen" { return .Some(preset_widgets(words, gui_w, gui_h, reg)) }
+    .None
+}
