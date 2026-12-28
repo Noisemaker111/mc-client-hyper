@@ -1519,9 +1519,9 @@ pub fn apply_game_event_packet(
     false
 }
 
-/// Extracts `(entity_id, game_mode, dimension_u8, view_distance)` from Play S2C `Login` (`0x2B`).
-pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8, u8) {
-    let .Ok((eid, p1)) = try mc_read_i32_be(raw, 0u64) else { return (0, 0u8, DIM_OVERWORLD, 0u8) }
+/// Extracts `(entity_id, game_mode, dimension_u8, view_distance, hashed_seed)` from Play S2C `Login` (`0x2B`).
+pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8, u8, i64) {
+    let .Ok((eid, p1)) = try mc_read_i32_be(raw, 0u64) else { return (0, 0u8, DIM_OVERWORLD, 0u8, 0i64) }
     let res = try {
         let (_hardcore, p2) = mc_read_u8(raw, p1)?
         let (dim_cnt, cur) = mc_read_varint(raw, p2)?
@@ -1538,25 +1538,25 @@ pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8, u8) {
         let (_lc, c6) = mc_read_u8(raw, c5)?
         let (_dt, c7) = mc_read_varint(raw, c6)?
         let (dn2, c8) = mc_read_string(raw, c7)?
-        let (_seed, c9) = mc_read_i64_be(raw, c8)?
+        let (seed, c9) = mc_read_i64_be(raw, c8)?
         let (gm, _c10) = mc_read_u8(raw, c9)?
         let vd_u8: u8 = if vd >= 2 && vd <= 32 { vd.to_u8() } else { 0u8 }
-        (gm, parse_dimension_id(dn2), vd_u8)
+        (gm, parse_dimension_id(dn2), vd_u8, seed)
     }
-    let (gm, dim, vd_u8) = match res {
+    let (gm, dim, vd_u8, seed) = match res {
         .Ok(v) => v,
-        .Err(_) => (0u8, DIM_OVERWORLD, 0u8),
+        .Err(_) => (0u8, DIM_OVERWORLD, 0u8, 0i64),
     }
-    (eid, gm, dim, vd_u8)
+    (eid, gm, dim, vd_u8, seed)
 }
 
 /// Decodes Play S2C `Respawn` (`0x47`, protocol 767 `CommonPlayerSpawnInfo` + `data_kept`),
-/// returning `(dimension_u8, game_mode, data_kept)` so the client switches seamlessly between
+/// returning `(dimension_u8, game_mode, data_kept, hashed_seed)` so the client switches seamlessly between
 /// `minecraft:overworld`, `minecraft:the_nether` (`DIM-1`), and `minecraft:the_end` (`DIM1`).
-pub fn decode_respawn_packet(payload: [u8]) -> (u8, u8, u8) fails { NetError } {
+pub fn decode_respawn_packet(payload: [u8]) -> (u8, u8, u8, i64) fails { NetError } {
     let (_dim_type, p1) = mc_read_varint(payload, 0u64)?
     let (dim_name_s, p2) = mc_read_string(payload, p1)?
-    let (_hashed_seed, p3) = mc_read_i64_be(payload, p2)?
+    let (hashed_seed, p3) = mc_read_i64_be(payload, p2)?
     let (gm, p4) = mc_read_u8(payload, p3)?
     let (_prev_gm, p5) = mc_read_u8(payload, p4)?
     let (_is_debug, p6) = mc_read_u8(payload, p5)?
@@ -1570,7 +1570,7 @@ pub fn decode_respawn_packet(payload: [u8]) -> (u8, u8, u8) fails { NetError } {
     }
     let (_portal_cd, p9) = mc_read_varint(payload, cur)?
     let data_kept = if p9 < payload.len() { payload[p9] } else { 0u8 }
-    (parse_dimension_id(dim_name_s), gm, data_kept)
+    (parse_dimension_id(dim_name_s), gm, data_kept, hashed_seed)
 }
 
 /// Skips one Vanilla 1.21.1 `Slot` added data component payload of type `comp_id`
@@ -3211,12 +3211,12 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
             } else if conn.phase == ClientPhase.Play {
                 if frame.packet_id == S2C_PLAY_LOGIN {
                     if raw.len() >= 4u64 {
-                        let (eid, gm, dim, vd) = parse_play_login_fields(raw)
-                        conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim
+                        let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
+                        conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim; world.biome_zoom_seed = seed
                         if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
                     }
                 } else if frame.packet_id == S2C_RESPAWN {
-                    if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk)) {
+                    if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk, seed)) {
                         conn.dimension = new_dim
                         conn.game_mode = new_gm
                         conn.respawn_count += 1u64
@@ -3227,6 +3227,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                         conn.boss_bar.active = false
                         conn.boss_bar.extra_bars.clear()
                         world.reset_for_dimension(new_dim)
+                        world.biome_zoom_seed = seed
                     }
                 } else if frame.packet_id == S2C_BOSS_EVENT {
                     let _ = apply_boss_event_packet(raw, mut conn.boss_bar)
