@@ -88,6 +88,12 @@ pub const ENTITY_SHEET_SALMON_Y: u32 = 1_512u32
 pub const ENTITY_SHEET_WITHER_X: u32 = 320u32
 pub const ENTITY_SHEET_WITHER_Y: u32 = 1_544u32
 pub const DROWNED_OUTER_Y: u32 = 3_136u32
+/// `entity/zombie_villager/type/plains.png`
+pub const ZOMBIE_VILLAGER_PLAINS_X: u32 = 64u32
+pub const ZOMBIE_VILLAGER_PLAINS_Y: u32 = 3_136u32
+/// `entity/skeleton/stray_overlay.png`
+pub const ENTITY_SHEET_STRAY_OVERLAY_X: u32 = 288u32
+pub const ENTITY_SHEET_STRAY_OVERLAY_Y: u32 = 3_136u32
 /// `entity/llama/decor/trader_llama.png`
 pub const TRADER_LLAMA_DECOR_X: u32 = 128u32
 pub const TRADER_LLAMA_DECOR_Y: u32 = 3_136u32
@@ -181,6 +187,8 @@ pub fn blit_more_entity_sheets(
         ("assets/minecraft/textures/entity/fish/salmon.png", ENTITY_SHEET_SALMON_X, ENTITY_SHEET_SALMON_Y, 32u32, 32u32),
         ("assets/minecraft/textures/entity/wither/wither.png", ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/zombie/drowned_outer_layer.png", 0u32, DROWNED_OUTER_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/zombie_villager/type/plains.png", ZOMBIE_VILLAGER_PLAINS_X, ZOMBIE_VILLAGER_PLAINS_Y, 64u32, 64u32),
+        ("assets/minecraft/textures/entity/skeleton/stray_overlay.png", ENTITY_SHEET_STRAY_OVERLAY_X, ENTITY_SHEET_STRAY_OVERLAY_Y, 64u32, 32u32),
         ("assets/minecraft/textures/entity/llama/decor/trader_llama.png", TRADER_LLAMA_DECOR_X, TRADER_LLAMA_DECOR_Y, 128u32, 64u32),
         ("assets/minecraft/textures/entity/zombie/drowned.png", ENTITY_SHEET_DROWNED_X, ENTITY_SHEET_DROWNED_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/zombie/husk.png", ENTITY_SHEET_HUSK_X, ENTITY_SHEET_HUSK_Y, 64u32, 64u32),
@@ -426,28 +434,20 @@ priv fn emit_more_variants(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Remo
             [0, 16, -3, 12, -1, 2, 12, 2], [0, 16, 1, 12, -1, 2, 12, 2],
         ]
         let q = emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
-        if et == ENTITY_TYPE_BOGGED {
-            // Exact `SkeletonClothingLayer` (`bogged_overlay.png`, `CubeDeformation(0.25f)` mossy overcoat shell).
-            // @derived net/minecraft/client/renderer/entity/BoggedRenderer
-            let po = p.mul(Pose4.scaling(1.0625f32, 1.0416667f32, 1.0625f32))
-            q += emit_more_box_list(mut verts, mut inds, po, boxes, ENTITY_SHEET_BOGGED_OVERLAY_X, ENTITY_SHEET_BOGGED_OVERLAY_Y, sky8, blk8)
-        }
+        // `SkeletonClothingLayer`, drawn for both.
+        let (ox, oy, grow) = if et == ENTITY_TYPE_BOGGED { (ENTITY_SHEET_BOGGED_OVERLAY_X, ENTITY_SHEET_BOGGED_OVERLAY_Y, 0.2f32) }
+            else { (ENTITY_SHEET_STRAY_OVERLAY_X, ENTITY_SHEET_STRAY_OVERLAY_Y, 0.25f32) }
+        q += emit_still_model(mut verts, mut inds, skeleton_clothing_layer_definition(grow), p, ox, oy, sky8, blk8)
         return q
     }
     if et == ENTITY_TYPE_ZOMBIE_VILLAGER {
-        // Exact Vanilla 1.21.1 `ZombieVillagerModel.createBodyLayer` (10px tall head, nose, 8x12x6 torso, arms, legs).
-        // @derived net/minecraft/client/model/ZombieVillagerModel.createBodyLayer
         let p = more_root_pose(ex, ey, ez, ent.yaw_deg, 1.0f32)
-        let boxes: [[i32; 8]; 7] = [
-            [0, 0, -4, -10, -4, 8, 10, 8],   // head
-            [24, 0, -1, -3, -6, 2, 4, 2],    // nose
-            [16, 20, -4, 0, -3, 8, 12, 6],   // body
-            [44, 22, -8, 0, -2, 4, 12, 4],   // right_arm
-            [44, 22, 4, 0, -2, 4, 12, 4],    // left_arm
-            [0, 22, -4, 12, -2, 4, 12, 4],   // right_leg
-            [0, 22, 0, 12, -2, 4, 12, 4],    // left_leg
-        ]
-        return emit_more_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_ZOMBIE_VILLAGER_X, ENTITY_SHEET_ZOMBIE_VILLAGER_Y, sky8, blk8)
+        let q = emit_still_model(mut verts, mut inds, zombie_villager_layer_definition(), p, ENTITY_SHEET_ZOMBIE_VILLAGER_X, ENTITY_SHEET_ZOMBIE_VILLAGER_Y, sky8, blk8)
+        // `VillagerProfessionLayer`: the biome's clothes over the same model, grown enough to win the depth test.
+        let start = verts.len()
+        q += emit_still_model(mut verts, mut inds, zombie_villager_layer_definition(), p, ZOMBIE_VILLAGER_PLAINS_X, ZOMBIE_VILLAGER_PLAINS_Y, sky8, blk8)
+        inflate_quads(mut verts, start, 0.02f32 / 16.0f32)
+        return q
     }
     if et == ENTITY_TYPE_DROWNED || et == ENTITY_TYPE_HUSK {
         let (sx, sy, sc) = if et == ENTITY_TYPE_DROWNED { (ENTITY_SHEET_DROWNED_X, ENTITY_SHEET_DROWNED_Y, 1.0f32) }
