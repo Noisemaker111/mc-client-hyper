@@ -113,7 +113,7 @@ public final class DumpMovement {
 
     // ---- a client level of blocks and nothing else ----
 
-    static final class Yard extends ClientLevel {
+    static class Yard extends ClientLevel {
         int x0, y0, z0, nx, ny, nz;
         BlockState[] blocks = new BlockState[0];
         /** A chunk that has not come. */
@@ -546,14 +546,19 @@ public final class DumpMovement {
         try (var f = new RandomAccessFile(to, "rw")) { f.writeInt(n); }
     }
 
-    public static void main(String[] args) throws Exception {
-        start();
+    /** What every place is made from, once the game's own lists are there. */
+    static void ready() {
         // The box of a flowing fluid is kept from the first place it is asked at: what it is in one place would hang on every place before.
         for (var fluid : List.of(net.minecraft.world.level.material.Fluids.WATER, net.minecraft.world.level.material.Fluids.FLOWING_WATER)) Vanilla.set(fluid, net.minecraft.world.level.material.FlowingFluid.class, "shapes", new IdentityHashMap<FluidState, VoxelShape>() {
             @Override public VoxelShape computeIfAbsent(FluidState k, java.util.function.Function<? super FluidState, ? extends VoxelShape> how) { return how.apply(k); }
         });
         for (BlockState s : Block.BLOCK_STATE_REGISTRY) all.add(s);
         for (Block b : BuiltInRegistries.BLOCK) kinds.add(b);
+    }
+
+    public static void main(String[] args) throws Exception {
+        start();
+        ready();
         if (args[0].equals("facts")) { Files.writeString(Path.of(args[1]), facts()); System.out.println(shapes.size() + " shapes"); System.exit(0); }
         // answers <file> <every nth state> <mixed places> <ticks> <seed> <whole|hashes>
         boolean kept = args[1].endsWith(".blood");
