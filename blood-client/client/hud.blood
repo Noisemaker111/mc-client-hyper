@@ -244,6 +244,8 @@ pub struct HudState {
     pub absorption_hearts: i32 = 0
     /// `DeathScreen.delayTicker`.
     pub dead_ticks: u32 = 0u32
+    /// `generic.max_health`, in half hearts.
+    pub max_health: f32 = 20.0f32
     /// Client ticks so far, which `Gui` seeds its HUD shaking with.
     pub ticks: u64 = 0u64
     pub cursor_x: f32 = -1.0f32
@@ -791,7 +793,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         // 5b. Official Mojang 10 survival hearts (`heart/container.png`, `full.png`, `poisoned_*`, `withered_*`, `absorbing_*`)
         // @derived net/minecraft/client/gui/Gui.renderHearts & Gui$HeartType.forPlayer
         let hp_raw = (state.health + 0.5f32).to_i64().to_i32()
-        let hp = if hp_raw < 0 { 0 } else if hp_raw > 20 { 20 } else { hp_raw }
+        let hp = if hp_raw < 0 { 0 } else { hp_raw }
         let (hf_x, hf_y, hh_x, hh_y) = if state.heart_style == 2u8 {
             (SPRITE_HEART_WITHER_FULL_X, SPRITE_HEART_WITHER_FULL_Y, SPRITE_HEART_WITHER_HALF_X, SPRITE_HEART_WITHER_HALF_Y)
         } else if state.heart_style == 1u8 {
@@ -800,63 +802,37 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             (SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y, SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y)
         }
         let status_y = sh - 39.0f32 * gui_scale
-        // At four half hearts or fewer every heart hops a pixel or not, drawn anew each tick, last heart first.
+        // `renderHearts`: a container for every two points of `max_health`, golden ones after them, ten to a row
+        // going up, drawn from the last to the first. At four half hearts or fewer each hops a pixel or not.
         // @derived net/minecraft/client/gui/Gui.renderPlayerHealth & Gui.renderHearts
-        let abs_hearts = if state.absorption_hearts > 20 { 10 } else { (state.absorption_hearts + 1) / 2 }
-        let hops: Vec<f32> = []
-        for _ in 0i32..10i32 + abs_hearts { hops.push(0.0f32) }
+        let top_health = if state.max_health > hp.to_f32() { state.max_health } else { hp.to_f32() }
+        let containers = ((top_health + 1.999f32) / 2.0f32).to_i64().to_i32()
+        let gold = if state.absorption_hearts > 0 { state.absorption_hearts } else { 0 }
+        let rows = (containers + (gold + 1) / 2 + 9) / 10
+        let row_h = if 12 - rows > 3 { 12 - rows } else { 3 }
         // `this.random.setSeed(tickCount * 312871)` in Java's 32-bit arithmetic; hearts draw from it first, then food.
         let low = state.ticks.wrapping_mul(312_871u64) & 0xFFFF_FFFFu64
         let rand = JavaRandom.seeded(if low >= 0x8000_0000u64 { low | 0xFFFF_FFFF_0000_0000u64 } else { low })
-        if hp + state.absorption_hearts <= 4 {
-            for back in 0u64..hops.len() { hops[hops.len() - 1u64 - back] = rand.below(2u64).to_f32() * gui_scale }
-        }
-        for hi in 0i32..10i32 {
-            let hx = bar_x + (hi * 8).to_f32() * gui_scale
-            let status_y = status_y + hops[hi.to_u64()]
-            push_sprite_rect(
-                mut vertices, mut indices, sw, sh,
-                hx, status_y,
-                SPRITE_HEART_W.to_f32() * gui_scale,
-                SPRITE_HEART_H.to_f32() * gui_scale,
-                SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y, SPRITE_HEART_W, SPRITE_HEART_H,
-                1.0f32,
-            )
-            let full_th = (hi + 1) * 2
-            let half_th = hi * 2 + 1
-            if hp >= full_th {
-                push_sprite_rect(
-                    mut vertices, mut indices, sw, sh,
-                    hx, status_y,
-                    SPRITE_HEART_W.to_f32() * gui_scale,
-                    SPRITE_HEART_H.to_f32() * gui_scale,
-                    hf_x, hf_y, SPRITE_HEART_W, SPRITE_HEART_H,
-                    1.0f32,
-                )
-            } else if hp == half_th {
-                push_sprite_rect(
-                    mut vertices, mut indices, sw, sh,
-                    hx, status_y,
-                    SPRITE_HEART_W.to_f32() * gui_scale,
-                    SPRITE_HEART_H.to_f32() * gui_scale,
-                    hh_x, hh_y, SPRITE_HEART_W, SPRITE_HEART_H,
-                    1.0f32,
-                )
-            }
-        }
-        if state.absorption_hearts > 0 {
-            let abs_n = if state.absorption_hearts > 20 { 20 } else { state.absorption_hearts }
-            let abs_cnt = (abs_n + 1) / 2
-            let abs_y = status_y - 10.0f32 * gui_scale
-            for ai in 0i32..abs_cnt {
-                let ax = bar_x + (ai * 8).to_f32() * gui_scale
-                let abs_y = abs_y + hops[10u64 + ai.to_u64()]
-                push_sprite_rect(mut vertices, mut indices, sw, sh, ax, abs_y, SPRITE_HEART_W.to_f32() * gui_scale, SPRITE_HEART_H.to_f32() * gui_scale, SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
-                if abs_n >= (ai + 1) * 2 {
-                    push_sprite_rect(mut vertices, mut indices, sw, sh, ax, abs_y, SPRITE_HEART_W.to_f32() * gui_scale, SPRITE_HEART_H.to_f32() * gui_scale, SPRITE_HEART_ABSORB_FULL_X, SPRITE_HEART_ABSORB_FULL_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
-                } else {
-                    push_sprite_rect(mut vertices, mut indices, sw, sh, ax, abs_y, SPRITE_HEART_W.to_f32() * gui_scale, SPRITE_HEART_H.to_f32() * gui_scale, SPRITE_HEART_ABSORB_HALF_X, SPRITE_HEART_ABSORB_HALF_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+        let size_w = SPRITE_HEART_W.to_f32() * gui_scale
+        let size_h = SPRITE_HEART_H.to_f32() * gui_scale
+        let i = containers + (gold + 1) / 2
+        while i > 0 {
+            i -= 1
+            let hx = bar_x + (i % 10 * 8).to_f32() * gui_scale
+            let hy = status_y - (i / 10 * row_h).to_f32() * gui_scale
+            if hp + gold <= 4 { hy += rand.below(2u64).to_f32() * gui_scale }
+            push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            if i >= containers {
+                let j = (i - containers) * 2
+                let (ax, ay, bx, by) = if state.heart_style == 2u8 { (hf_x, hf_y, hh_x, hh_y) }
+                    else { (SPRITE_HEART_ABSORB_FULL_X, SPRITE_HEART_ABSORB_FULL_Y, SPRITE_HEART_ABSORB_HALF_X, SPRITE_HEART_ABSORB_HALF_Y) }
+                if j < gold {
+                    push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, if j + 1 == gold { bx } else { ax }, if j + 1 == gold { by } else { ay }, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
                 }
+            }
+            if i * 2 < hp && i < containers {
+                let half = i * 2 + 1 == hp
+                push_sprite_rect(mut vertices, mut indices, sw, sh, hx, hy, size_w, size_h, if half { hh_x } else { hf_x }, if half { hh_y } else { hf_y }, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
             }
         }
 
@@ -922,8 +898,8 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let arm_row_y = sh - 49.0f32 * gui_scale
         // Armor sits one row above the top heart row, which absorption pushes up.
         // @derived net/minecraft/client/gui/Gui.renderPlayerHealth
-        let heart_rows = (20 + state.absorption_hearts + 19) / 20
-        let heart_row_h = if 12 - heart_rows > 3 { 12 - heart_rows } else { 3 }
+        let heart_rows = rows
+        let heart_row_h = row_h
         let armor_y = sh - (49 + (heart_rows - 1) * heart_row_h).to_f32() * gui_scale
         if state.armor > 0 {
             let arm = if state.armor > 20 { 20 } else { state.armor }
