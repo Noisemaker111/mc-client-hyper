@@ -1,0 +1,72 @@
+/**
+ * What is in the air. Vanilla's particles are random, so no single one can be compared: vanilla was watched for thousands
+ * of ticks, and here the client's are watched too. Compared is how many there are, where they are, how big and how they look.
+ */
+import type { Jar } from "./jar";
+import { Reader } from "./reader";
+import type { Report } from "./report";
+import { compileShader } from "./wgsl";
+
+const PLACE = 0.08, SIZE = 0.15, AMOUNT = 0.25, LOOK = 16 / 255; // blocks, share, share, of 1
+const SPOTS = [0.1, 0.5, 0.9]; // of all, sorted: the edge, the middle, the other edge
+
+interface Air { count: number; at: number[][]; size: number[]; look: number[] }
+
+export function compareParticles(said: Buffer, answered: Buffer, report: Report, _jar: () => Jar) {
+  const s = new Reader(said), o = new Reader(answered, true);
+  const length = o.u32(), shader = compileShader(answered.toString("utf8", o.at, (o.at += length)));
+  const rows = o.u32(), atlas = answered.subarray(o.at, (o.at += rows * 4096));
+  shader.host.sample = (_, uv) => { const x = Math.min(1023, Math.max(0, Math.floor(uv[0]! * 1024))), y = Math.min(rows - 1, Math.max(0, Math.floor(uv[1]! * rows))), p = (y * 1024 + x) * 4; return [0, 1, 2, 3].map((i) => atlas[p + i]! / 255); };
+  const u = (shader.host.u = shader.uniforms(answered.subarray(o.at, (o.at += 320))));
+  const looks = new Map<string, number[]>();
+
+  /** One of the client's, as its own shader puts it: where its corners land, and what is left of it from far off. */
+  const drawn = (raw: number[]) => {
+    const pos_size = raw.slice(0, 4), pmeta = raw.slice(4);
+    const corner = (x: number, y: number) => { const c = shader.run.vs_particle!({ corner: [x, y], uv: [x + 0.5, 0.5 - y], pos_size, pmeta }).clip as number[]; const tan = u.cam_fwd[3]; return [c[0]! * u.cam_right[3] * tan, c[1]! * tan, c[3]!]; };
+    const a = corner(-0.5, -0.5), b = corner(0.5, 0.5);
+    const mid = [0, 1, 2].map((i) => (a[i]! + b[i]!) / 2);
+    const at = [0, 1, 2].map((i) => u.cam_pos[i] + mid[0]! * u.cam_right[i] + mid[1]! * u.cam_up[i] + mid[2]! * u.cam_fwd[i] - [8.5, 65, 8.5][i]!);
+    const key = [pmeta[0], pmeta[1], pmeta[3]!.toFixed(2)].join();
+    let look = looks.get(key);
+    if (!look) {
+      look = [0, 0, 0, 0];
+      for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) {
+        const c = shader.run.fs_particle!({ clip: [0, 0, 0, 1], uv: [(i + 0.5) / 8, (j + 0.5) / 8], pmeta }) as number[] | null;
+        if (c) { for (let k = 0; k < 3; k++) look[k]! += (c[k]! * c[3]!) / 64; look[3]! += c[3]! / 64; }
+      }
+      looks.set(key, look);
+    }
+    return { at, size: Math.abs(b[0]! - a[0]!) / 2, look };
+  };
+  const spots = (v: number[]) => { v.sort((a, b) => a - b); return SPOTS.map((p) => v[Math.floor(p * (v.length - 1))] ?? 0); };
+  const floats = (n: number) => Array.from({ length: n }, () => s.f32());
+
+  for (let cases = s.i32(); cases > 0; cases--) {
+    const thing = s.utf(), kinds = s.utf(), ticks = Array.from({ length: s.u8() }, () => s.u16());
+    const times = o.u32();
+    if (times !== Math.max(1, ticks.length)) throw new Error(`${thing} was asked ${ticks.length} times and answered ${times}`);
+    for (let t = 0; t < times; t++) {
+      const theirs: Air = { count: s.f32(), at: [floats(3), floats(3), floats(3)], size: floats(3), look: floats(4) };
+      const moments = o.u32(), n = o.u32(), all = Array.from({ length: n }, () => drawn(Array.from({ length: 8 }, () => o.f32())));
+      const ours: Air = { count: n / moments, at: [0, 1, 2].map((i) => spots(all.map((p) => p.at[i]!))), size: spots(all.map((p) => p.size)), look: [0, 1, 2, 3].map((k) => all.reduce((sum, p) => sum + p.look[k]!, 0) / Math.max(1, n)) };
+      const when = ticks.length ? `after ${ticks[t]} ticks: ` : "", group = thing.startsWith("sent") ? "sent by the server" : thing.startsWith("broken") ? "of a broken block" : /^(the air|under)/.test(thing) ? "of the air itself" : "around a block";
+      const wrong = (check: string, what: string, detail: string) => report.wrong(`${thing}/${check}`, `${what}, ${group}${check === "amount" && ours.count === 0 ? ` (${kinds})` : ""}`, thing, `${when}${detail} (${kinds || "none"})`);
+      if (theirs.count < 0.02) {
+        report.asked(`${thing}/amount`);
+        if (ours.count > 0.02) wrong("amount", "particles where vanilla has none", `true ${theirs.count.toFixed(2)} ours ${ours.count.toFixed(2)}`);
+        continue;
+      }
+      for (const check of ["amount", "place", "size", "look"]) report.asked(`${thing}/${check}`);
+      if (ours.count === 0) { for (const check of ["amount", "place", "size", "look"]) wrong(check, "none drawn", `true ${theirs.count.toFixed(2)} at a time, ours none`); continue; }
+      const show = (v: number[]) => v.map((x) => x.toFixed(2)).join(" ");
+      if (Math.abs(ours.count - theirs.count) > Math.max(0.1, theirs.count * AMOUNT)) wrong("amount", "too many or too few", `true ${theirs.count.toFixed(2)} at a time, ours ${ours.count.toFixed(2)}`);
+      // A wide cloud is known less exactly than a narrow one.
+      const spread = (v: number[]) => Math.max(PLACE, (v[2]! - v[0]!) * 0.15);
+      const off = [0, 1, 2].find((i) => theirs.at[i]!.some((x, k) => Math.abs(x - ours.at[i]![k]!) > spread(theirs.at[i]!)));
+      if (off !== undefined) wrong("place", "in the wrong place", `${["east", "up", "south"][off]} of the middle of the block's floor, edge to edge: true ${show(theirs.at[off]!)} ours ${show(ours.at[off]!)}`);
+      if (theirs.size.some((x, k) => Math.abs(x - ours.size[k]!) > Math.max(0.01, x * SIZE))) wrong("size", "the wrong size", `half as wide as: true ${show(theirs.size)} ours ${show(ours.size)}`);
+      if (theirs.look.some((x, k) => Math.abs(x - ours.look[k]!) > LOOK)) wrong("look", "the wrong look", `red green blue and how much is covered: true ${show(theirs.look)} ours ${show(ours.look)}`);
+    }
+  }
+}

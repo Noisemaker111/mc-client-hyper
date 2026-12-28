@@ -1,0 +1,249 @@
+import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import java.io.*;
+import java.nio.file.Path;
+import java.util.*;
+import net.minecraft.client.multiplayer.*;
+import net.minecraft.client.particle.*;
+import net.minecraft.client.renderer.*;
+import net.minecraft.client.renderer.texture.*;
+import net.minecraft.core.*;
+import net.minecraft.core.particles.*;
+import net.minecraft.core.registries.*;
+import net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.biome.*;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.*;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3f;
+
+/**
+ * What vanilla's particle engine has in the air: around each block that gives some off, after each particle a server can
+ * send, after a block breaks, and in the air of each biome. Particles are random, so each case is run long or often and
+ * what is kept is how many there are, where, how big and how they look.
+ */
+final class AskParticles {
+    static final double EYE_X = 8.5, EYE_Y = 66.5, EYE_Z = 12.5;
+    static Stage level;
+    static ParticleEngine engine;
+    static net.minecraft.client.Camera camera;
+    static BlockState AIR;
+
+    /** One run of the engine's drawing, a particle at a time. */
+    static final class Corners implements VertexConsumer {
+        final List<float[]> at = new ArrayList<>(); int colour = -1;
+        @Override public VertexConsumer addVertex(float x, float y, float z) { at.add(new float[] { x, y, z, 0, 0 }); return this; }
+        @Override public VertexConsumer setColor(int r, int g, int b, int a) { colour = a << 24 | r << 16 | g << 8 | b; return this; }
+        @Override public VertexConsumer setUv(float u, float v) { float[] p = at.getLast(); p[3] = u; p[4] = v; return this; }
+        @Override public VertexConsumer setUv1(int u, int v) { return this; }
+        @Override public VertexConsumer setUv2(int u, int v) { return this; }
+        @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
+    }
+
+    static final class Seen {
+        int moments; final List<float[]> particles = new ArrayList<>(); final TreeMap<String, Integer> kinds = new TreeMap<>();
+        void look() throws Exception {
+            moments++;
+            var queues = (Map<ParticleRenderType, Queue<Particle>>) Vanilla.get(engine, ParticleEngine.class, "particles");
+            for (var e : queues.entrySet()) {
+                if (e.getKey() == ParticleRenderType.NO_RENDER || e.getKey() == ParticleRenderType.CUSTOM) continue;
+                SHEET = e.getKey() != ParticleRenderType.TERRAIN_SHEET;
+                for (Particle p : e.getValue()) {
+                    Corners c = new Corners();
+                    p.render(c, camera, 1f);
+                    for (int i = 0; i + 3 < c.at.size(); i += 4) add(p, c.at.subList(i, i + 4), c.colour);
+                }
+            }
+        }
+        void add(Particle p, List<float[]> q, int colour) {
+            float x = 0, y = 0, z = 0, u0 = 9, v0 = 9, u1 = -9, v1 = -9;
+            for (float[] c : q) { x += c[0] / 4; y += c[1] / 4; z += c[2] / 4; u0 = Math.min(u0, c[3]); u1 = Math.max(u1, c[3]); v0 = Math.min(v0, c[4]); v1 = Math.max(v1, c[4]); }
+            float size = (float) Math.sqrt(Math.pow(q.get(0)[0] - q.get(1)[0], 2) + Math.pow(q.get(0)[1] - q.get(1)[1], 2) + Math.pow(q.get(0)[2] - q.get(1)[2], 2)) / 2;
+            float[] l = AskParticles.look(u0, v0, u1, v1);
+            float a = (colour >>> 24) / 255f;
+            particles.add(new float[] { (float) (x + EYE_X - 8.5), (float) (y + EYE_Y - 65), (float) (z + EYE_Z - 8.5), size, l[0] * (colour >> 16 & 255) / 255f * a, l[1] * (colour >> 8 & 255) / 255f * a, l[2] * (colour & 255) / 255f * a, l[3] * a });
+            kinds.merge(p.getClass().getSimpleName(), 1, Integer::sum);
+        }
+        void write(DataOutputStream o) throws IOException {
+            o.writeFloat((float) particles.size() / moments);
+            for (int k = 0; k < 4; k++) { int m = k; float[] v = new float[particles.size()]; for (int i = 0; i < v.length; i++) v[i] = particles.get(i)[m]; Arrays.sort(v); for (float at : new float[] { 0.1f, 0.5f, 0.9f }) o.writeFloat(v.length == 0 ? 0 : v[(int) (at * (v.length - 1))]); }
+            for (int k = 4; k < 8; k++) { double sum = 0; for (float[] p : particles) sum += p[k]; o.writeFloat(particles.isEmpty() ? 0 : (float) (sum / particles.size())); }
+        }
+    }
+
+    static final Map<Long, float[]> looks = new HashMap<>();
+    /** The mean colour of a piece of an atlas, times its alpha, and that alpha: what is left of it from far off. */
+    static float[] look(float u0, float v0, float u1, float v1) {
+        for (String name : new String[] { "particles", "blocks" }) for (TextureAtlasSprite s : Vanilla.atlases.get(ResourceLocation.withDefaultNamespace("textures/atlas/" + name + ".png")).values()) {
+            float mu = (u0 + u1) / 2, mv = (v0 + v1) / 2;
+            if (mu < s.getU0() || mu > s.getU1() || mv < s.getV0() || mv > s.getV1() || SHEET != name.equals("particles")) continue;
+            long key = ((long) System.identityHashCode(s) << 32) ^ Float.floatToIntBits(u0) * 31L ^ Float.floatToIntBits(v0);
+            return looks.computeIfAbsent(key, k -> {
+                NativeImage image = (NativeImage) Vanilla.get(s.contents(), SpriteContents.class, "originalImage");
+                float[] sum = new float[4];
+                for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) {
+                    float u = (u0 + (u1 - u0) * (i + 0.5f) / 8 - s.getU0()) / (s.getU1() - s.getU0()), v = (v0 + (v1 - v0) * (j + 0.5f) / 8 - s.getV0()) / (s.getV1() - s.getV0());
+                    int c = image.getPixelRGBA(Math.clamp((int) (u * s.contents().width()), 0, s.contents().width() - 1), Math.clamp((int) (v * s.contents().height()), 0, s.contents().height() - 1));
+                    float a = (c >>> 24) / 255f;
+                    if (a < 0.1f) continue; // `particle.fsh` drops these
+                    sum[0] += (c & 255) / 255f * a / 64; sum[1] += (c >> 8 & 255) / 255f * a / 64; sum[2] += (c >> 16 & 255) / 255f * a / 64; sum[3] += a / 64;
+                }
+                return sum;
+            });
+        }
+        throw new IllegalStateException("a particle drawn from no sprite");
+    }
+    /** Particles have an atlas of their own; bits of blocks and items come from the blocks'. */
+    static boolean SHEET;
+
+    record Case(String thing, int kind, int biome, BlockState block, BlockState under, BlockState everywhere, byte[] packet, int[] ticks) {}
+    static final List<Case> cases = new ArrayList<>();
+    static int plains;
+
+    static ParticleOptions options(ParticleType<?> t) {
+        if (t instanceof SimpleParticleType s) return s;
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        for (ParticleOptions o : new ParticleOptions[] {
+            new BlockParticleOption(ParticleTypes.BLOCK, stone), new BlockParticleOption(ParticleTypes.BLOCK_MARKER, Blocks.BARRIER.defaultBlockState()), new BlockParticleOption(ParticleTypes.FALLING_DUST, Blocks.SAND.defaultBlockState()),
+            new BlockParticleOption(ParticleTypes.DUST_PILLAR, stone), new DustParticleOptions(new Vector3f(1, 0, 0), 1), new DustColorTransitionOptions(new Vector3f(1, 0, 0), new Vector3f(0, 0, 1), 1),
+            ColorParticleOption.create(ParticleTypes.ENTITY_EFFECT, 0xff3355cc), new ItemParticleOption(ParticleTypes.ITEM, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.APPLE)),
+            new SculkChargeParticleOptions(0), new ShriekParticleOption(0), new VibrationParticleOption(new net.minecraft.world.level.gameevent.BlockPositionSource(new BlockPos(8, 70, 8)), 20) }) if (o.getType() == t) return o;
+        return null;
+    }
+
+    static boolean gives(Block b) { try { return b.getClass().getMethod("animateTick", BlockState.class, net.minecraft.world.level.Level.class, BlockPos.class, net.minecraft.util.RandomSource.class).getDeclaringClass() != Block.class; } catch (NoSuchMethodException e) { throw new IllegalStateException(e); } }
+
+    static void questions() throws Exception {
+        AIR = Blocks.AIR.defaultBlockState(); plains = World.biomeId("plains");
+        for (Block b : BuiltInRegistries.BLOCK) {
+            if (!gives(b) && b != Blocks.LAVA && b != Blocks.WATER) continue;
+            // Which way it faces and whether it burns change what it gives off; the rest of its states do not.
+            Set<String> seen = new HashSet<>();
+            for (BlockState s : b.getStateDefinition().getPossibleStates()) {
+                StringBuilder how = new StringBuilder(BuiltInRegistries.BLOCK.getKey(b).getPath());
+                boolean plain = true;
+                for (Property<?> p : s.getProperties()) {
+                    if (Set.of("facing", "face", "lit", "candles", "level", "vault_state", "trial_spawner_state", "axis", "hanging").contains(p.getName())) {
+                        if (p.getName().equals("level") && !Set.of("0", "3").contains(s.getValue(p).toString())) plain = false;
+                        how.append(' ').append(p.getName()).append('=').append(s.getValue(p));
+                    } else if (p.getName().equals("power")) plain &= s.getValue(p).equals(15);
+                    else plain &= s.getValue(p).equals(b.defaultBlockState().getValue(p));
+                }
+                if (plain && seen.add(how.toString())) cases.add(new Case(how.toString(), 0, plains, s, b instanceof BaseFireBlock ? Blocks.STONE.defaultBlockState() : AIR, AIR, new byte[0], new int[0]));
+            }
+        }
+        for (ParticleType<?> t : BuiltInRegistries.PARTICLE_TYPE) {
+            ParticleOptions o = options(t);
+            if (o == null) throw new IllegalStateException("no way to ask for " + BuiltInRegistries.PARTICLE_TYPE.getKey(t));
+            byte[] sent = BlockEntities.encode(new ClientboundLevelParticlesPacket(o, true, 8.5, 65.5, 8.5, 0.25f, 0.25f, 0.25f, 0.1f, 30));
+            cases.add(new Case("sent " + BuiltInRegistries.PARTICLE_TYPE.getKey(t).getPath(), 1, plains, AIR, AIR, AIR, sent, new int[] { 1, 4, 10, 20, 40 }));
+        }
+        for (Block b : List.of(Blocks.STONE, Blocks.OAK_PLANKS, Blocks.GRASS_BLOCK, Blocks.GLASS, Blocks.OAK_LEAVES, Blocks.STONE_SLAB, Blocks.TORCH, Blocks.SAND, Blocks.OAK_FENCE))
+            cases.add(new Case("broken " + BuiltInRegistries.BLOCK.getKey(b).getPath(), 2, plains, b.defaultBlockState(), AIR, AIR, new byte[0], new int[] { 1, 4, 10, 20 }));
+        for (String b : List.of("crimson_forest", "warped_forest", "soul_sand_valley", "basalt_deltas")) cases.add(new Case("the air of " + b, 3, World.biomeId(b), AIR, AIR, AIR, new byte[0], new int[0]));
+        cases.add(new Case("under water", 3, plains, AIR, AIR, Blocks.WATER.defaultBlockState(), new byte[0], new int[0]));
+    }
+
+    static void start(Case c) {
+        engine.setLevel(level); // forgets every particle
+        var biome = Stage.access.registryOrThrow(Registries.BIOME).getHolderOrThrow(World.biomes.get(c.biome).key());
+        Vanilla.set(level, net.minecraft.world.level.Level.class, "biomeManager", new BiomeManager((x, y, z) -> biome, 0));
+        level.block = c.kind == 2 ? AIR : c.block; level.under = c.under; level.everywhere = c.everywhere;
+        // A campfire's smoke comes from the block entity's own ticks.
+        level.held = level.block.getBlock() instanceof EntityBlock e ? e.newBlockEntity(Stage.AT, level.block) : null;
+        if (level.held != null) level.held.setLevel(level);
+        ticker = level.held == null ? null : level.block.getTicker(level, (net.minecraft.world.level.block.entity.BlockEntityType) level.held.getType());
+    }
+    static final Random LUCK = new Random(1);
+    /**
+     * `animateTick` tries 667 blocks up to 16 away and 667 up to 32 away, so the one block beside the viewer is hit once in
+     * 4,096 and once in 32,768 of them. Told to look no further than 0 away, it hits that block every time.
+     */
+    static void step(Case c) {
+        if (c.kind == 3) level.animateTick(8, 65, 8);
+        else for (int i = 0; i < 667; i++) {
+            if (LUCK.nextInt(4096) == 0) hit();
+            if (LUCK.nextInt(32768) == 0) hit();
+        }
+        if (ticker != null) ticker.tick(level, Stage.AT, level.block, level.held);
+        engine.tick();
+    }
+    static net.minecraft.world.level.block.entity.BlockEntityTicker ticker;
+    static void hit() { level.doAnimateTick(8, 65, 8, 1, level.random, null, new BlockPos.MutableBlockPos()); }
+
+    static List<Seen> run(Case c) throws Exception {
+        List<Seen> all = new ArrayList<>();
+        if (c.ticks.length == 0) {
+            start(c);
+            for (int t = 0; t < 400; t++) step(c);
+            Seen s = new Seen();
+            for (int t = 0; t < (c.kind == 3 ? 400 : 4000); t++) { step(c); if (t % (c.kind == 3 ? 40 : 5) == 0) s.look(); }
+            return List.of(s);
+        }
+        for (int t : c.ticks) all.add(new Seen());
+        for (int again = 0; again < 60; again++) {
+            start(c);
+            if (c.kind == 1) ((ClientboundLevelParticlesPacket) BlockEntities.codecPacket(c.packet)).handle(Stage.connection);
+            else engine.destroy(Stage.AT, c.block);
+            for (int t = 1, i = 0; i < c.ticks.length; t++) { engine.tick(); if (t == c.ticks[i]) all.get(i++).look(); }
+        }
+        return all;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Vanilla.start();
+        level = Stage.start();
+        var mc = Vanilla.minecraft;
+        Class<?> game = net.minecraft.client.Minecraft.class;
+        Vanilla.atlas("particles", "particles", 0);
+        Vanilla.set(null, com.mojang.blaze3d.systems.RenderSystem.class, "renderThread", Thread.currentThread());
+        Vanilla.set(null, com.mojang.blaze3d.systems.RenderSystem.class, "MAX_SUPPORTED_TEXTURE_SIZE", 16384);
+        // `createParticle` finds sprites by name; the description of each particle names them.
+        engine = new ParticleEngine(level, (TextureManager) Vanilla.get(mc, game, "textureManager"));
+        var sprites = Vanilla.atlases.get(ResourceLocation.withDefaultNamespace("textures/atlas/particles.png"));
+        for (var e : ((Map<ResourceLocation, Object>) Vanilla.get(engine, ParticleEngine.class, "spriteSets")).entrySet()) {
+            ResourceLocation file = ResourceLocation.fromNamespaceAndPath(e.getKey().getNamespace(), "particles/" + e.getKey().getPath() + ".json");
+            var named = (Optional<List<ResourceLocation>>) Vanilla.call(ParticleEngine.class, engine, "loadParticleDescription", e.getKey(), Vanilla.resources.getResource(file).orElseThrow());
+            List<TextureAtlasSprite> list = new ArrayList<>();
+            for (ResourceLocation id : named.orElse(List.of())) list.add(Objects.requireNonNull(sprites.get(id), id.toString()));
+            Vanilla.set(e.getValue(), e.getValue().getClass(), "sprites", list);
+        }
+        Vanilla.set(mc, game, "particleEngine", engine);
+        Vanilla.set(mc, game, "gameThread", Thread.currentThread());
+        var mode = Vanilla.blank(MultiPlayerGameMode.class);
+        Vanilla.set(mode, MultiPlayerGameMode.class, "localPlayerMode", net.minecraft.world.level.GameType.SURVIVAL);
+        Vanilla.set(mc, game, "gameMode", mode);
+        camera = new net.minecraft.client.Camera();
+        Vanilla.call(net.minecraft.client.Camera.class, camera, "setRotation", 180f, 0f);
+        Vanilla.set(camera, net.minecraft.client.Camera.class, "position", new Vec3(EYE_X, EYE_Y, EYE_Z)); Vanilla.set(camera, net.minecraft.client.Camera.class, "initialized", true);
+        GameRenderer renderer = Vanilla.blank(GameRenderer.class);
+        Vanilla.set(renderer, GameRenderer.class, "mainCamera", camera);
+        Vanilla.set(mc, game, "gameRenderer", renderer);
+        Vanilla.set(Vanilla.get(level, ClientLevel.class, "levelRenderer"), LevelRenderer.class, "minecraft", mc);
+        level.particles = true;
+        AskEntities.codec = (net.minecraft.network.codec.StreamCodec) net.minecraft.network.protocol.game.GameProtocols.CLIENTBOUND_TEMPLATE.bind(net.minecraft.network.RegistryFriendlyByteBuf.decorator(Stage.access)).codec();
+
+        questions();
+        Map<String, Set<String>> left = new TreeMap<>();
+        var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
+        var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
+        int n = 0;
+        for (Case c : cases) {
+            List<Seen> all;
+            try { all = run(c); } catch (RuntimeException e) { left.computeIfAbsent(e + " " + Arrays.stream(e.getStackTrace()).limit(3).toList(), k -> new TreeSet<>()).add(c.thing); continue; }
+            Set<String> kinds = new TreeSet<>(); for (Seen s : all) kinds.addAll(s.kinds.keySet());
+            if (kinds.isEmpty()) { left.computeIfAbsent("nothing in the air", k -> new TreeSet<>()).add(c.thing); if (c.kind != 0) continue; }
+            q.writeByte(c.kind); q.writeByte(c.biome); q.writeShort(Block.getId(c.block)); q.writeShort(Block.getId(c.under)); q.writeShort(Block.getId(c.everywhere)); q.writeShort(c.packet.length); q.write(c.packet); q.writeByte(c.ticks.length); for (int t : c.ticks) q.writeShort(t);
+            o.writeUTF(c.thing); o.writeUTF(String.join(", ", kinds)); o.writeByte(c.ticks.length); for (int t : c.ticks) o.writeShort(t);
+            for (Seen s : all) s.write(o);
+            n++;
+        }
+        var whole = new ByteArrayOutputStream(); new DataOutputStream(whole).writeInt(n); asked.writeTo(whole);
+        var told = new ByteArrayOutputStream(); new DataOutputStream(told).writeInt(n); said.writeTo(told);
+        AskEntities.write(Path.of(args[0]).resolve("particles.asked.gz"), whole); AskEntities.write(Path.of(args[0]).resolve("particles.said.gz"), told);
+        System.out.println("particles " + n + ", raw " + said.size());
+        left.forEach((why, what) -> System.out.println("left out, " + why + ": " + what));
+    }
+}
