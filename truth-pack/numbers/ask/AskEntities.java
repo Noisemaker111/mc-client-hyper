@@ -82,6 +82,9 @@ final class Stage extends ClientLevel {
     List<Object[]> fallen;
     /** Whether it is a real piece of world, whose blocks are put down and change as they do in play; and what has broken in it. */
     boolean real;
+    /** A level event is only particles and sound, which no renderer here draws. */
+    boolean silentEvents;
+    @Override public void levelEvent(net.minecraft.world.entity.player.Player by, int type, BlockPos at, int data) { if (!silentEvents) super.levelEvent(by, type, at, data); }
     List<Object[]> broken;
     @Override public void addDestroyBlockEffect(BlockPos p, BlockState s) { if (real) broken.add(new Object[] { p, s }); else super.addDestroyBlockEffect(p, s); }
     @Override public BlockState getBlockState(BlockPos p) { return real ? super.getBlockState(p) : around != null ? around.getOrDefault(p, Blocks.AIR.defaultBlockState()) : floor != null ? p.getY() < ground - 1 ? Blocks.STONE.defaultBlockState() : p.getY() < ground ? floor : everywhere : p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
@@ -100,8 +103,6 @@ final class Stage extends ClientLevel {
     boolean particles;
     @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (fallen != null) fallen.add(new Object[] { o, a, b, c, d, e, f }); if (particles) super.addParticle(o, a, b, c, d, e, f); }
     @Override public void addParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addParticle(o, z, a, b, c, d, e, f); }
-    /** What flies about bumps into the blocks that stand there. */
-    @Override public net.minecraft.world.level.BlockGetter getChunkForCollisions(int x, int z) { return particles && !real ? this : super.getChunkForCollisions(x, z); }
     @Override public void addAlwaysVisibleParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, a, b, c, d, e, f); }
     @Override public void addAlwaysVisibleParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, z, a, b, c, d, e, f); }
     @Override public void playSeededSound(Player p, double x, double y, double z, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
