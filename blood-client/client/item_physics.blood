@@ -41,24 +41,13 @@ priv fn floor_block(v: f64) -> i32 {
 
 /// The solid boxes of the block at a place, in world coordinates.
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getCollisionShape
-priv fn push_solid_boxes(mut out: Vec<SolidBox>, world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: i32) {
+priv fn push_solid_boxes(mut out: Vec<SolidBox>, world: VoxelWorld, bx: i32, by: i32, bz: i32) {
     let st = world.get_block(bx, by, bz)
-    if is_air_state(st) || !reg.is_solid_collider(st) { return }
-    let m = reg.model_for_state(st)
-    let (x, y, z) = (bx.to_f64(), by.to_f64(), bz.to_f64())
-    if m.shape_kind != SHAPE_ELEMENTS || m.elem_count == 0u32 {
-        out.push(SolidBox { x0: x, y0: y, z0: z, x1: x + 1.0, y1: y + 1.0, z1: z + 1.0 })
-        return
-    }
-    for i in m.elem_start.to_u64()..(m.elem_start + m.elem_count).to_u64() {
-        let el = reg.elements[i]
-        let a = transform_elem_pt(el, 0.0f32, 0.0f32, 0.0f32, el.x0, el.y0, el.z0)
-        let b = transform_elem_pt(el, 0.0f32, 0.0f32, 0.0f32, el.x1, el.y1, el.z1)
-        out.push(SolidBox {
-            x0: x + (if a.0 < b.0 { a.0 } else { b.0 }).to_f64(), x1: x + (if a.0 < b.0 { b.0 } else { a.0 }).to_f64(),
-            y0: y + (if a.1 < b.1 { a.1 } else { b.1 }).to_f64(), y1: y + (if a.1 < b.1 { b.1 } else { a.1 }).to_f64(),
-            z0: z + (if a.2 < b.2 { a.2 } else { b.2 }).to_f64(), z1: z + (if a.2 < b.2 { b.2 } else { a.2 }).to_f64(),
-        })
+    if is_air_state(st) { return }
+    let boxes = mc_rules.shape_boxes(st.to_u32(), mc_rules.BlockPos { x: bx, y: by, z: bz }, false)
+    for i in boxes.first..boxes.end {
+        let b = boxes.at_box(i)
+        out.push(SolidBox { x0: b.lo[0], y0: b.lo[1], z0: b.lo[2], x1: b.hi[0], y1: b.hi[1], z1: b.hi[2] })
     }
 }
 
@@ -80,7 +69,7 @@ priv fn spans_cross(lo: f64, hi: f64, solid_lo: f64, solid_hi: f64) -> bool {
 
 /// Moves the item's box down or up first, then along its slower and its faster side.
 /// @derived net/minecraft/world/entity/Entity.collideWithShapes
-priv fn collide_item(world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+priv fn collide_item(world: VoxelWorld, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
     let solids: Vec<SolidBox> = []
     let x_lo = floor_block(x - ITEM_HALF + (if dx < 0.0 { dx } else { 0.0 }) - 0.0000001)
     let x_hi = floor_block(x + ITEM_HALF + (if dx > 0.0 { dx } else { 0.0 }) + 0.0000001)
@@ -91,7 +80,7 @@ priv fn collide_item(world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: f
     let z_hi = floor_block(z + ITEM_HALF + (if dz > 0.0 { dz } else { 0.0 }) + 0.0000001)
     for by in y_lo..=y_hi {
         for bz in z_lo..=z_hi {
-            for bx in x_lo..=x_hi { push_solid_boxes(mut solids, world, reg, bx, by, bz) }
+            for bx in x_lo..=x_hi { push_solid_boxes(mut solids, world, bx, by, bz) }
         }
     }
     let my = dy
@@ -223,7 +212,7 @@ pub fn step_item(world: VoxelWorld, reg: BakedRegistry, eid: i32, x: f64, y: f64
     }
     let (nx, ny, nz) = (x, y, z)
     if !m.on_ground || m.vx * m.vx + m.vz * m.vz > 0.00001 || (m.age + eid) % 4i32 == 0i32 {
-        let (dx, dy, dz) = collide_item(world, reg, x, y, z, m.vx, m.vy, m.vz)
+        let (dx, dy, dz) = collide_item(world, x, y, z, m.vx, m.vy, m.vz)
         if dx * dx + dy * dy + dz * dz > 0.0000001 { nx += dx; ny += dy; nz += dz }
         m.on_ground = dy != m.vy && m.vy < 0.0
         if (dx - m.vx).abs() >= 0.00001 { m.vx = 0.0 }
@@ -272,4 +261,14 @@ test "a dropped item falls out of the block it starts in, rests on the next, and
     let float_at: (f64, f64, f64) = (2.5, 61.3, 9.5)
     for _ in 0u32..40u32 { float_at = step_item(world, reg, 2i32, float_at.0, float_at.1, float_at.2, mut w) }
     assert float_at.0 > 3.0
+}
+
+test "a dropped item rests on a bottom slab and passes through a torch" {
+    let world = VoxelWorld.new()
+    let slab = mc_rules.block_default_state("minecraft:oak_slab") ?? 0u32
+    let torch = mc_rules.block_default_state("minecraft:torch") ?? 0u32
+    let _ = world.set_block(4, 60, 4, mc_rules.state_with_prop(slab, "type", "bottom").to_u16())
+    let _ = world.set_block(4, 61, 4, torch.to_u16())
+    let travel = collide_item(world, 4.5, 62.0, 4.5, 0.0, -2.0, 0.0)
+    assert travel.1 == -1.5
 }

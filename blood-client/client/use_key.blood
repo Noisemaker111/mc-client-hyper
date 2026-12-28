@@ -7,7 +7,7 @@ namespace voxel_client
 pub struct UseStarted {
     pub swing: bool = false
     pub held: u8 = 0u8
-    pub placed: Option<mc_placing.Put> = .None
+    pub placed: Option<mc_rules.Put> = .None
 }
 
 /// Where the player is and what the crosshair is on.
@@ -87,13 +87,19 @@ pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hot
         if aim.entity is .None && aim.block is .Some(hit) {
             let _ = conn.send_use_on(h.to_u8(), hit)
             out.swing = true
+            // A bare click can change a block even with an empty hand. It takes the press without placing an item.
+            let bypass = aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())
+            if !bypass && mc_rules.hand_change(hit.state_id.to_u32(), aim.yaw) is .Some(_) {
+                let _ = predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, false, aim.feet, true)
+                return out
+            }
             if !item.is_empty() {
                 if predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, aim.sneaking, aim.feet) is .Some(put) {
                     out.placed = .Some(put)
                     return out
                 }
                 // A block that will not go there ends the press, unless it can be eaten instead.
-                if mc_placing.places_block(item.item_id) && item_use_of(name).0 != USE_EAT { return out }
+                if mc_rules.places_block(item.item_id) && item_use_of(name).0 != USE_EAT { return out }
                 if acts_on_blocks(name, hit.state_id) { return out }
             }
         }
@@ -192,6 +198,27 @@ test "bread is eaten while looking at a block, and a shield in the other hand ri
         conn.container.player_slots[36u64] = pressed_stack("bread")
         conn.container.player_slots[45u64] = ContainerSlotItem.empty()
         assert conn.start_use(mut world, 0u32, UseAim {}).held == 0u8
+        conn.close()
+    }
+}
+
+test "using a gate swings it away without placing the held block" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        conn.phase = ClientPhase.Play
+        while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
+        conn.container.player_slots[36u64] = pressed_stack("stone")
+        let gate = mc_rules.block_default_state("minecraft:oak_fence_gate") ?? 0u32
+        let state = mc_rules.state_with_prop(gate, "facing", "north").to_u16()
+        let _ = world.set_block(8, 63, 8, state)
+        let hit = RaycastHit { bx: 8, by: 63, bz: 8, nx: 0, ny: 0, nz: -1, face_id: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, dist: 2.0f32, state_id: state }
+        let used = conn.start_use(mut world, 0u32, UseAim { block: .Some(hit) })
+        assert used.swing && used.placed is .None && used.held == 0u8
+        let opened = world.get_block(8, 63, 8).to_u32()
+        assert mc_rules.state_prop(opened, "open") == .Some("true")
+        assert mc_rules.state_prop(opened, "facing") == .Some("south")
+        assert world.get_block(8, 63, 7) == STATE_AIR
         conn.close()
     }
 }
