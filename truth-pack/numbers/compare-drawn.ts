@@ -1,28 +1,35 @@
 /** What vanilla's entity, block entity and item renderers draw against what the client draws: where, in what colour, how lit. */
 import type { Jar, Picture } from "./jar";
 import { Reader } from "./reader";
+import { firstWrong, readHow } from "./how";
 import type { Report } from "./report";
 
-const POSITION = 0.004, COLOUR = 6, LIGHT = 5; // blocks, 0..255, 0..240 (16 a level)
+const POSITION = 0.004 /* blocks */, COLOUR = 6, LIGHT = 5; // 0..255, 0..240 (16 a level)
 const ACROSS = [0.08, 0.31, 0.69, 0.92]; // as answer.blood samples a quad
 const MIDDLE = [8.5, 65, 8.5]; // where the asked entity stands
+const PLAIN = /^(standing|in the main hand$)/; // how a thing is asked first: what is wrong here is wrong in every other case too
 const UNLIT = /^(eyes|energy_swirl|entity_translucent_emissive|beacon_beam|lightning|dragon_|end_portal|end_gateway)/;
-const SHADED = /^(entity_(?!alpha|shadow|glint)|item_entity|armor_cutout|breeze_wind)/; // the shaders that mix two lights by the normal
+export const SHADED = /^(entity_(?!alpha|shadow|glint)|item_entity|armor_cutout|breeze_wind)/; // the shaders that mix two lights by the normal
 const BLENDED = /translucent|breeze_wind|energy_swirl|eyes|beacon_beam|shadow|lightning/;
 
-interface Quad { pos: number[]; look: Float32Array /* 16 points of r g b a, before light */; sky: number; blk: number; seen: boolean; blended: boolean; from: string; texture: string; known: boolean; used?: boolean }
+interface Quad { pos: number[]; look: Float32Array /* 16 points of r g b a, before light */; sky: number; blk: number; seen: boolean; blended: boolean; from: string; texture: string; known: boolean; shade?: number /* how much light its normal takes */; used?: boolean }
 
 const L0 = unit([0.2, 1, -0.7]), L1 = unit([-0.2, 1, 0.7]);
 function unit(v: number[]) { const n = Math.hypot(v[0]!, v[1]!, v[2]!); return v.map((x) => x / n); }
 const levelOf = (v: number) => { const b = v / 255; return (240 * 4 * b) / (1 + 3 * b); };
 
 /** Block entities, whose quads may come from the client's section mesh as well as from its entity meshes. */
-export const compareBlockEntities = (said: Buffer, ours: Buffer, report: Report, jar: () => Jar) => compareDrawn(said, ours, report, jar, 5);
+export const compareBlockEntities = (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => compareDrawn(said, ours, report, jar, how, 5);
+
+/** The viewer's own hands: one mesh, where the eye is. */
+export const compareHands = (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => compareDrawn(said, ours, report, jar, how, 1);
 
 /** Skips one case's quads, so the names at the end can be read first. */
 function skip(r: Reader) { for (let n = r.i32(); n > 0; n--) { r.at += 9; const looks = r.u8(); r.at += looks * 8 + 40; } }
 
-export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar: () => Jar, meshes = 2) {
+export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar: () => Jar, how?: Buffer, meshes = 2) {
+  const steps = how ? readHow(how) : null;
+  let nthCase = -1;
   const jar = openJar();
   const end = new Reader(said);
   for (let n = end.i32(); n > 0; n--) { end.utf(); end.utf(); end.utf(); skip(end); }
@@ -37,6 +44,7 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
   const atRest = new Map<string, Set<string>>(); // what was already wrong with a thing standing still
   const asked = new Map<string, number>();
   for (let cases = s.i32(); cases > 0; cases--) {
+    nthCase++;
     const thing = s.utf(), kind = s.utf(), renderer = s.utf();
     const theirs = vanillaQuads(s, words, jar, renderer);
     const own: Quad[] = [];
@@ -48,8 +56,8 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
     if (!atRest.has(thing)) atRest.set(thing, new Set());
     const known = atRest.get(thing)!;
     const wrong = (check: string, what: string, detail: string) => {
-      if (kind.startsWith("standing")) known.add(what);
-      report.wrong(`${name}/${check}`, kind.startsWith("standing") || known.has(what) ? what : `${kind}: ${what}`, thing, `${kind}: ${detail}`);
+      if (PLAIN.test(kind)) known.add(what);
+      report.wrong(`${name}/${check}`, PLAIN.test(kind) || known.has(what) ? what : `${kind}: ${what}`, thing, `${kind}: ${detail}`);
     };
     const visible = piled(theirs.filter((q) => q.seen)), drawn = piled(own.filter((q) => q.seen));
     if (visible.length > 0 && drawn.length === 0) {
@@ -72,15 +80,20 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
       q.used = true;
       if (t.known) {
         const d = difference(t, q, corners(t.pos, q.pos)!);
-        if (d > COLOUR && !again) wrong("colour", `colour or texture differs (${t.from})`, `${t.texture} ${shown(t)}, ours ${shown(q)}`);
+        if (d > COLOUR && !again) { const [step, by] = paint(t, q, corners(t.pos, q.pos)!); wrong("colour", `${step} (${t.from})`, `${t.texture} ${by}${shown(t)}, ours ${shown(q)}`); }
       }
       if (!again && (Math.abs(t.sky - q.sky) > LIGHT || Math.abs(t.blk - q.blk) > LIGHT)) wrong("light", `light differs (${t.from})`, `sky ${t.sky} block ${t.blk}, ours sky ${Math.round(q.sky)} block ${Math.round(q.blk)}`);
     }
     // With nothing in the right place there is no colour and no light to praise.
     const matched = visible.length - left.length;
     if (visible.length > 0 && matched === 0) for (const check of ["colour", "light"]) wrong(check, `quad in the wrong place (${left[0]!.from})`, "no quad is where vanilla's is");
+    const at = steps && left.length > 0 ? firstWrong(steps[nthCase]!, theirs, own,
+      (i) => own.some((q) => q.seen && corners(theirs[i]!.pos, q.pos)), (i) => own[i]!.used === true,
+      (i, pos, k) => { const map = corners(pos, own[k]!.pos, 0.012); return map && difference(theirs[i]!, own[k]!, map); }) : null;
     const spare = drawn.filter((q) => !q.used);
     for (const t of left) {
+      const first = at?.get(theirs.indexOf(t));
+      if (first) { for (const k of first.ours) own[k]!.used = true; wrong("shape", first.cause, first.detail); continue; }
       let near: Quad | null = null, by = 1.2;
       for (const q of spare) { if (q.used) continue; const d = apart(t, q); if (d < by) { by = d; near = q; } }
       if (near) { near.used = true; wrong("shape", `quad in the wrong place (${t.from})`, `${t.texture} ${show(t.pos)}, ours ${show(near.pos)}`); }
@@ -104,9 +117,10 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
     const path = texture.startsWith("sprite:") ? `textures/${texture.slice(7)}.png` : texture;
     const picture = (path && (jar.picture(path) ?? jar.picture(path.replace("textures/", "textures/painting/")))) || null;
     const l = looks[0]!, unlit = UNLIT.test(type);
-    const quad: Quad = { pos, look: new Float32Array(64), sky: unlit ? 240 : l.sky, blk: unlit ? 240 : l.blk, seen: false, blended: BLENDED.test(type), from: /glint/.test(type) ? `enchantment glint, ${from}` : from, texture: `${path || "no texture"} (${type})`, known: picture !== null || /^(leash|lightning|dragon_rays)/.test(type) };
+    const quad: Quad = { pos, look: new Float32Array(64), sky: unlit ? 240 : l.sky, blk: unlit ? 240 : l.blk, seen: false, blended: BLENDED.test(type), from: /glint/.test(type) ? `enchantment glint, ${from}` : from, texture: `${path || "no texture"} (${type})`, known: !/glint/.test(type) && (picture !== null || /^(leash|lightning|dragon_rays)/.test(type)) /* a glint moves with the clock, from wherever its sprite sits in vanilla's atlas */ };
     const shade = SHADED.test(type) ? Math.min(1, (Math.max(0, dot(L0, normal)) + Math.max(0, dot(L1, normal))) * 0.6 + 0.4) : 1;
     // OverlayTexture: rows under 8 are the red of being hurt, the others whiten by their column.
+    if (SHADED.test(type)) quad.shade = shade;
     const red = l.ov < 8, keep = red ? 0.698 : 1 - (l.ou / 15) * 0.75, over = red ? [255, 0, 0] : [255, 255, 255];
     for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
       const a = ACROSS[i]!, b = ACROSS[j]!, w = [(1 - a) * (1 - b), a * (1 - b), a * b, (1 - a) * b];
@@ -137,7 +151,7 @@ function* clientQuads(o: Reader): Generator<Quad> {
   for (let n = o.u32(); n > 0; n--) {
     const pos: number[] = [], colour: number[] = [];
     let meta = 0;
-    for (let k = 0; k < 4; k++) { for (let c = 0; c < 3; c++) pos.push(o.f32() - MIDDLE[c]!); colour.push(o.u32()); const m = o.u32(); if (k === 0) meta = m; }
+    for (let k = 0; k < 4; k++) { for (let c = 0; c < 3; c++) pos.push(Math.round((o.f32() - MIDDLE[c]!) * 1024) / 1024); /* as vanilla's are written, or two layers a hair apart are one pile there and two here */ colour.push(o.u32()); const m = o.u32(); if (k === 0) meta = m; }
     const pass = (meta >> 3) & 3;
     const quad: Quad = { pos, look: new Float32Array(64), sky: levelOf((meta >> 8) & 255), blk: levelOf((meta >> 16) & 255), seen: false, blended: pass === 3, from: "", texture: "", known: true };
     for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
@@ -146,6 +160,11 @@ function* clientQuads(o: Reader): Generator<Quad> {
       for (let k = 0; k < 4; k++) for (let m = 0; m < 4; m++) c[m]! += ((colour[k]! >>> (m * 8)) & 255) * w[k]!;
       for (let m = 0; m < 3; m++) quad.look[at + m] = (o.b[o.at + at + m]! * c[m]! * c[3]!) / 65025;
       quad.look[at + 3] = o.b[o.at + at + 3]!;
+      if ((meta >>> 25) & 1) { // hurt or dying: the red the client's shader lays over it
+        quad.look[at] = (quad.look[at]! * 178) / 255 + 77;
+        quad.look[at + 1]! *= 178 / 255;
+        quad.look[at + 2]! *= 178 / 255;
+      }
     }
     o.at += 64;
     finish(quad, 0.5);
@@ -167,17 +186,35 @@ const cross = (a: number[], b: number[]) => [a[1]! * b[2]! - a[2]! * b[1]!, a[2]
 const dot = (a: number[], b: number[]) => a[0]! * b[0]! + a[1]! * b[1]! + a[2]! * b[2]!;
 
 /** Which corner of `b` each corner of `a` is, or null when they are different quads. */
-function corners(a: number[], b: number[]): number[] | null {
+function corners(a: number[], b: number[], by = POSITION): number[] | null {
   const map: number[] = [];
   let taken = 0;
   for (let i = 0; i < 4; i++) {
     let hit = -1;
-    for (let k = 0; k < 4; k++) if (!(taken & (1 << k)) && Math.abs(a[i * 3]! - b[k * 3]!) < POSITION && Math.abs(a[i * 3 + 1]! - b[k * 3 + 1]!) < POSITION && Math.abs(a[i * 3 + 2]! - b[k * 3 + 2]!) < POSITION) { hit = k; break; }
+    for (let k = 0; k < 4; k++) if (!(taken & (1 << k)) && Math.abs(a[i * 3]! - b[k * 3]!) < by && Math.abs(a[i * 3 + 1]! - b[k * 3 + 1]!) < by && Math.abs(a[i * 3 + 2]! - b[k * 3 + 2]!) < by) { hit = k; break; }
     if (hit < 0) return null;
     taken |= 1 << hit;
     map.push(hit);
   }
   return map;
+}
+
+/** Which of the things multiplied into a colour came out different: the light by the normal, the tint, or the picture itself. */
+function paint(t: Quad, q: Quad, map: number[]): [string, string] {
+  const place = places(map), rate: number[][] = [[], [], []];
+  let holes = 0, off = 0;
+  for (let i = 0; i < 16; i++) {
+    const a = i * 4, b = place[i]! * 4;
+    if (t.look[a + 3]! < 3 !== q.look[b + 3]! < 3) holes++;
+    if ([0, 1, 2, 3].some((m) => Math.abs(t.look[a + m]! - q.look[b + m]!) > COLOUR)) off++;
+    if (t.look[a + 3]! < 3 || q.look[b + 3]! < 3) continue;
+    for (let m = 0; m < 3; m++) if (t.look[a + m]! > 24 && q.look[b + m]! < 250) rate[m]!.push(q.look[b + m]! / t.look[a + m]!);
+  }
+  const spread = (v: number[]) => (v.length ? Math.max(...v) - Math.min(...v) : 0), mean = (v: number[]) => v.reduce((x, y) => x + y, 0) / v.length;
+  const all = rate.flat();
+  if (holes > 0 || all.length < 4 || rate.some((v) => spread(v) > 0.06 * Math.max(1, mean(v)))) return ["another picture, or another place on it", `${off} of 16 points differ: `];
+  if (spread(all) < 0.08 * mean(all)) return t.shade === undefined ? ["brightness differs", `${mean(all).toFixed(2)} times as bright: `] : ["light by the normal differs", `takes ${t.shade.toFixed(2)} of the light, ours ${(t.shade * mean(all)).toFixed(2)}: `];
+  return ["tint differs", `red green blue ${rate.map((v) => (v.length ? mean(v).toFixed(2) : "?")).join(" ")} times vanilla's: `];
 }
 
 /** The mean difference of colour over the sixteen points, each compared where it lies on the other quad. */
