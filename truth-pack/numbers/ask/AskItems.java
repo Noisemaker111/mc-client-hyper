@@ -581,7 +581,6 @@ final class EveryScreen {
     static final class NoSky extends PanoramaRenderer { NoSky() { super(null); } @Override public void render(GuiGraphics g, int w, int h, float a, float b) {} }
 
     static void start() throws Exception {
-<<<<<<< HEAD
         Stage.open = 15;
         // Nobody is called. The game's own thread is turned away at once; one beside it gets a line that never answers, so what waits is always drawn waiting.
         silence = new java.net.ServerSocket(0, 4096, java.net.InetAddress.getLoopbackAddress());
@@ -592,9 +591,6 @@ final class EveryScreen {
         });
         // What is read from disk beside the game is there at once, never on some later frame.
         Vanilla.set(null, net.minecraft.Util.class, "BACKGROUND_EXECUTOR", com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService());
-=======
-        for (String s : new String[] { "http", "https" }) { System.setProperty(s + ".proxyHost", "127.0.0.1"); System.setProperty(s + ".proxyPort", "9"); } // nobody is called
->>>>>>> origin/main
         Screens.start();
         AskEntities.codec = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(Stage.access)).codec();
         for (String quiet : new String[] { "net.minecraft.client", "com.mojang.realmsclient" }) org.apache.logging.log4j.core.config.Configurator.setLevel(quiet, org.apache.logging.log4j.Level.OFF); // it can save no settings, and says so each time
@@ -652,27 +648,19 @@ final class EveryScreen {
         net.minecraft.Util.timeSource = () -> clock; // what moves by itself stands where it does this long after the game began
     }
     static long clock;
-<<<<<<< HEAD
     private static final long SAVED = 1_700_000_000_000L;
     private static java.net.ServerSocket silence;
-=======
->>>>>>> origin/main
     /** What the list of worlds reads of a saved one. */
     private static void saved(Path to, String name, int n) throws IOException {
         var data = new net.minecraft.nbt.CompoundTag(); var version = new net.minecraft.nbt.CompoundTag(); var level = new net.minecraft.nbt.CompoundTag();
         version.putInt("Id", 3955); version.putString("Name", "1.21.1"); version.putString("Series", "main"); version.putBoolean("Snapshot", false);
-<<<<<<< HEAD
         level.put("Version", version); level.putInt("version", 19133); level.putInt("DataVersion", 3955); level.putString("LevelName", name); level.putLong("LastPlayed", SAVED - n * 86_400_000L);
-=======
-        level.put("Version", version); level.putInt("version", 19133); level.putInt("DataVersion", 3955); level.putString("LevelName", name); level.putLong("LastPlayed", 1_700_000_000_000L - n * 86_400_000L);
->>>>>>> origin/main
         level.putInt("GameType", n == 1 ? 1 : 0); level.putBoolean("hardcore", n == 2); level.putBoolean("allowCommands", n == 1); level.putByte("Difficulty", (byte) 2);
         data.put("Data", level);
         java.nio.file.Files.createDirectories(to);
         WORLDS.add(to.getFileName() + "|" + name + "|" + level.getLong("LastPlayed") + "|" + level.getInt("GameType") + "|" + level.getBoolean("hardcore") + "|" + level.getBoolean("allowCommands"));
         net.minecraft.nbt.NbtIo.writeCompressed(data, to.resolve("level.dat"));
     }
-<<<<<<< HEAD
     /** A world whose file is broken and whose backup is whole: file, when it was written and what is wrong with it, as the question's words. */
     private static net.minecraft.world.level.storage.LevelStorageSource.LevelStorageAccess damaged(Minecraft mc) throws IOException {
         var access = mc.getLevelSource().createAccess("a_world");
@@ -685,8 +673,6 @@ final class EveryScreen {
         return access;
     }
     private static final List<String> DAMAGED = new ArrayList<>();
-=======
->>>>>>> origin/main
     static net.minecraft.server.packs.repository.PackRepository packs;
 
     /** Every screen class in the game that is a screen of its own. */
@@ -731,11 +717,7 @@ final class EveryScreen {
         if (t == net.minecraft.core.RegistryAccess.class) return Stage.access;
         if (t == com.mojang.datafixers.DataFixer.class) return mc.getFixerUpper();
         if (t == net.minecraft.server.ServerLinks.class) return new net.minecraft.server.ServerLinks(List.of(net.minecraft.server.ServerLinks.KnownLinkType.BUG_REPORT.create(java.net.URI.create("https://example.com/bugs")), net.minecraft.server.ServerLinks.KnownLinkType.WEBSITE.create(java.net.URI.create("https://example.com"))));
-<<<<<<< HEAD
         if (t == net.minecraft.world.level.storage.LevelStorageSource.LevelStorageAccess.class) { if (world == null) world = damaged(mc); return world; }
-=======
-        if (t == net.minecraft.world.level.storage.LevelStorageSource.LevelStorageAccess.class) { if (world == null) world = mc.getLevelSource().createAccess("a_world"); return world; }
->>>>>>> origin/main
         if (t == net.minecraft.server.packs.repository.PackRepository.class) return packs;
         if (t == net.minecraft.client.gui.screens.worldselection.WorldCreationContext.class) return new net.minecraft.client.gui.screens.worldselection.WorldCreationContext(
             new net.minecraft.world.level.levelgen.WorldOptions(0, true, false), new net.minecraft.core.MappedRegistry<>(Registries.LEVEL_STEM, com.mojang.serialization.Lifecycle.stable()).freeze(), net.minecraft.world.level.levelgen.presets.WorldPresets.createNormalWorldDimensions(Stage.access), Stage.joined, Vanilla.blank(net.minecraft.server.ReloadableServerResources.class), net.minecraft.world.level.WorldDataConfiguration.DEFAULT);
@@ -937,10 +919,7 @@ final class EveryScreen {
         if (a.type != null && a.type != Told.class) {
             var s = (Screen) made(a.type, new int[1], true, 0);
             if (c(a, "SelectWorldScreen")) a.words.addAll(WORLDS); // it reads them from disk
-<<<<<<< HEAD
             if (c(a, "RecoverWorldDataScreen")) a.words.addAll(DAMAGED);
-=======
->>>>>>> origin/main
             mc.setScreen(s);
         }
         open = mc.screen;
@@ -1219,18 +1198,12 @@ final class EveryScreen {
         var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
         o.writeShort(textures.size()); for (String t : textures.keySet()) o.writeUTF(t);
         o.writeShort(whos.size()); for (String w : whos.keySet()) o.writeUTF(w);
-<<<<<<< HEAD
         // Only what a kept question drew: one left out may have drawn something new each time.
         var every = List.copyOf(quads.keySet()); var used = new LinkedHashMap<Integer, Integer>();
         for (Ask a : asks) for (int q : a.quads) used.putIfAbsent(q, used.size());
         o.writeInt(used.size()); for (int q : used.keySet()) o.write(every.get(q).array());
         o.writeInt(asks.size());
         for (Ask a : asks) { o.writeUTF(a.shown); o.writeUTF(a.kind); o.writeInt(a.quads.size()); for (int q : a.quads) o.writeInt(used.get(q)); }
-=======
-        o.writeInt(quads.size()); for (var q : quads.keySet()) o.write(q.array());
-        o.writeInt(asks.size());
-        for (Ask a : asks) { o.writeUTF(a.shown); o.writeUTF(a.kind); o.writeInt(a.quads.size()); for (int q : a.quads) o.writeInt(q); }
->>>>>>> origin/main
         AskEntities.write(to.resolve("ui.said.gz"), said);
         var asked = new ByteArrayOutputStream(); o = new DataOutputStream(asked);
         o.writeInt(asks.size());
@@ -1243,11 +1216,7 @@ final class EveryScreen {
             o.writeInt(a.ticks); o.writeShort(a.x); o.writeShort(a.y); o.writeShort(a.held);
         }
         AskEntities.write(to.resolve("ui.asked.gz"), asked);
-<<<<<<< HEAD
         System.out.println("screens and HUD: " + asks.size() + " states, " + asks.stream().mapToInt(a -> a.quads.size()).sum() + " rectangles, " + used.size() + " of them different");
-=======
-        System.out.println("screens and HUD: " + asks.size() + " states, " + asks.stream().mapToInt(a -> a.quads.size()).sum() + " rectangles, " + quads.size() + " of them different");
->>>>>>> origin/main
         not.forEach((k, v) -> System.out.println("  not asked: " + k + ": " + v));
         System.exit(0); // vanilla leaves threads waiting for a server nobody calls
     }
