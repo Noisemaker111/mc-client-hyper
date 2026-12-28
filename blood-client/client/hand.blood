@@ -8,6 +8,9 @@ pub struct HandMoment {
     /// The hand whose item is being used: 0 none, 1 main, 2 off, and for how many ticks.
     pub using: u8
     pub use_ticks: f32
+    /// How far up each hand is, 0 to 1: it sinks out of sight and comes back when what it holds changes.
+    pub main_raised: f32
+    pub off_raised: f32
     pub swing: f32
     pub walk_bob_phase: f32
     pub walk_bob_amp: f32
@@ -24,6 +27,17 @@ pub fn held_item_kind(item: ContainerSlotItem, reg: BakedRegistry) -> Option<Hel
     .None
 }
 
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.applyItemArmTransform
+priv fn sink(mut vm: ChunkMesh, from: u64, cam: Camera, raised: f32) {
+    if raised >= 1.0f32 { return }
+    let down = cam.right().cross(cam.forward()).scale(-0.6f32 * (1.0f32 - raised))
+    for i in from..vm.vertices.len() {
+        vm.vertices[i].x += down.x
+        vm.vertices[i].y += down.y
+        vm.vertices[i].z += down.z
+    }
+}
+
 /// Both hands and what is in them, in world space around the camera.
 /// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderHandsWithItems & net/minecraft/client/renderer/ItemInHandRenderer.evaluateWhichHandsToRender
 pub fn build_hand_mesh(cam: Camera, hand: HandMoment, sky8: u8, blk8: u8, reg: BakedRegistry) -> ChunkMesh {
@@ -38,6 +52,8 @@ pub fn build_hand_mesh(cam: Camera, hand: HandMoment, sky8: u8, blk8: u8, reg: B
         build_first_person_right_arm_mesh_ex(cam, hand.walk_bob_phase, hand.walk_bob_amp, hand.swing, sky8, blk8, hand.slim_arms)
     }
     if main == ITEM_ID_SHIELD { append_first_person_mainhand_shield(mut vm, cam, hand.using != 0u8, sky8, blk8) }
+    sink(mut vm, 0u64, cam, hand.main_raised)
+    let main_corners = vm.vertices.len()
     // A bow being drawn and a crossbow take both hands.
     if main == ITEM_ID_CROSSBOW || (hand.using != 0u8 && main == ITEM_ID_BOW) { return vm }
     if hand.off.item_id == ITEM_ID_SHIELD {
@@ -46,5 +62,6 @@ pub fn build_hand_mesh(cam: Camera, hand: HandMoment, sky8: u8, blk8: u8, reg: B
         let (tile, _) = reg.item_visual(hand.off.item_id)
         if tile > 0u32 { append_first_person_offhand_tool(mut vm, cam, tile, sky8, blk8, reg) }
     }
+    sink(mut vm, main_corners, cam, hand.off_raised)
     vm
 }
