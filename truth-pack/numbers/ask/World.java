@@ -99,6 +99,7 @@ final class World implements BlockAndTintGetter {
         out.writeByte(n.length); out.write(n);
         out.writeInt(cx); out.writeInt(sy); out.writeInt(cz);
         out.writeByte(nx); out.writeByte(ny); out.writeByte(nz);
+        out.writeLong(BIOME_SEED);
         for (char s : states) out.writeShort(s);
         out.write(light); out.write(biome);
     }
