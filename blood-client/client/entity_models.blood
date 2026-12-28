@@ -341,24 +341,29 @@ priv fn carry_shoulders(layer: u64, mut poses: Vec<ModelPose>, turn: f32) {
 
 /// `AllayModel.setupAnim` for a hovering allay: the body bobs, the arms sway and the wings beat.
 /// @derived net/minecraft/client/model/AllayModel.setupAnim
-priv fn pose_allay(layer: u64, mut poses: Vec<ModelPose>, age: f32, head_x: f32, head_y: f32) {
+priv fn pose_allay(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, head_x: f32, head_y: f32) {
     let beat = age * 9.0f32 * 0.0174532925f32
-    let flap = model_cos(age * 20.0f32 * 0.0174532925f32) * 3.1415927f32 * 0.15f32
-    let arm_out = 0.43633232f32 - model_cos(beat + 4.7123890f32) * 3.1415927f32 * 0.075f32
+    // The faster it flies the more it leans, and the less it bobs and waves its arms.
+    let lean = std.f32.min(g.amount / 0.3f32, 1.0f32)
+    let flap = model_cos(age * 20.0f32 * 0.0174532925f32 + g.swing) * 3.1415927f32 * 0.15f32 + g.amount
+    let arm_out = 0.43633232f32 - model_cos(beat + 4.7123890f32) * 3.1415927f32 * 0.075f32 * (1.0f32 - lean)
     // The part the body hangs from is the layer root's one child, also called `root`.
     let hover = poses[1u64]
-    hover.y += model_cos(beat) * 0.25f32
+    hover.y += model_cos(beat) * 0.25f32 * (1.0f32 - lean)
     poses[1u64] = hover
     turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
     turn_part(layer, mut poses, "right_arm", 0.0f32, 0.0f32, arm_out)
     turn_part(layer, mut poses, "left_arm", 0.0f32, 0.0f32, -arm_out)
-    turn_part(layer, mut poses, "right_wing", 0.43633232f32, -0.7853982f32 + flap, 0.0f32)
-    turn_part(layer, mut poses, "left_wing", 0.43633232f32, 0.7853982f32 - flap, 0.0f32)
+    turn_part(layer, mut poses, "right_wing", 0.43633232f32 * (1.0f32 - lean), -0.7853982f32 + flap, 0.0f32)
+    turn_part(layer, mut poses, "left_wing", 0.43633232f32 * (1.0f32 - lean), 0.7853982f32 - flap, 0.0f32)
+    let body = poses[model_part(layer, "body")]
+    turn_part(layer, mut poses, "body", lean * 0.7853982f32, body.yr, body.zr)
 }
 
 /// `EndermanModel.setupAnim`: a humanoid with half the arm and leg swing, its legs and head raised.
 /// @derived net/minecraft/client/model/EndermanModel.setupAnim & HumanoidModel.setupAnim
-priv fn pose_enderman(layer: u64, mut poses: Vec<ModelPose>, age: f32, swing: f32, head_x: f32, head_y: f32, attack: f32) {
+priv fn pose_enderman(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, head_x: f32, head_y: f32, attack: f32, carrying: bool) {
+    let swing = model_cos(g.swing * 0.6662f32) * g.amount
     turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
     let head = poses[model_part(layer, "head")]
     place_part(layer, mut poses, "head", head.x, -13.0f32, 0.0f32)
@@ -381,7 +386,12 @@ priv fn pose_enderman(layer: u64, mut poses: Vec<ModelPose>, age: f32, swing: f3
     let other = std.f32.min(std.f32.max((swing - nod + turn) * 0.5f32, -0.4f32), 0.4f32)
     turn_part(layer, mut poses, "right_arm", arm, turn * 3.0f32, roll + tip)
     turn_part(layer, mut poses, "left_arm", other, turn, -roll)
-    let step = std.f32.min(std.f32.max(swing * 0.5f32, -0.4f32), 0.4f32)
+    // Both arms under the block it carries.
+    if carrying {
+        turn_part(layer, mut poses, "right_arm", -0.5f32, turn * 3.0f32, 0.05f32)
+        turn_part(layer, mut poses, "left_arm", -0.5f32, turn, -0.05f32)
+    }
+    let step = std.f32.min(std.f32.max(swing * 1.4f32 * 0.5f32, -0.4f32), 0.4f32)
     for (name, x, turn) in [("right_leg", step, 0.005f32), ("left_leg", -step, -0.005f32)] {
         turn_part(layer, mut poses, name, x, turn, turn)
         let leg = poses[model_part(layer, name)]
@@ -649,7 +659,10 @@ pub fn emit_vanilla_model_mob(
             let p = poses[model_part(l, name)]
             turn_part(l, mut poses, name, p.xr, p.yr, lean)
         }
-        turn_part(l, mut poses, "head", 0.87266463f32, head_y, 0.0f32)
+        // `Hoglin.getAttackAnimationRemainingTicks`: ten ticks of tossing its head up and back.
+        let left = if ent.event_kind == ENTITY_EVENT_ATTACK { std.f32.max(10.0f32 - (ent.age - ent.event_at).to_f32(), 0.0f32) } else { 0.0f32 }
+        let toss = if left == 0.0f32 { 0.0f32 } else { 1.0f32 - std.f32.abs(10.0f32 - 2.0f32 * left) / 10.0f32 }
+        turn_part(l, mut poses, "head", 0.87266463f32 + toss * (-0.34906587f32 - 0.87266463f32), head_y, 0.0f32)
         let head = poses[model_part(l, "head")]
         place_part(l, mut poses, "head", head.x, 2.0f32, head.z)
         let mane = poses[model_part(l, "mane")]
@@ -712,13 +725,13 @@ pub fn emit_vanilla_model_mob(
         // An allay lights itself.
         let l = MODEL_ALLAY
         let poses = model_poses(l)
-        pose_allay(l, mut poses, age, head_x, head_y)
+        pose_allay(l, mut poses, age, gait(ent), head_x, head_y)
         return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_ALLAY_X, ENTITY_SHEET_ALLAY_Y, 32u32, 32u32), sky8, 255u8))
     }
     if et == ENTITY_TYPE_ENDERMAN {
         let l = MODEL_ENDERMAN
         let poses = model_poses(l)
-        pose_enderman(l, mut poses, age, std.f32.sin(ent.walk_phase) * 0.42f32, head_x, head_y, attack_time(ent))
+        pose_enderman(l, mut poses, age, gait(ent), head_x, head_y, attack_time(ent), ent.item_state != STATE_AIR)
         let root = model_root(ent, yaw, 0.0f32, one, none)
         let q = render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_ENDERMAN_X, ENTITY_SHEET_ENDERMAN_Y, 64u32, 32u32), sky8, blk8)
         // `EnderEyesLayer`: the model again with the eyes' texture, lit full, just proud of the skin.
@@ -749,7 +762,6 @@ pub fn emit_vanilla_model_mob(
             .mul(Pose4.translation(0.0f32, -1.2f32, 0.0f32))
             .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
             .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
-        // A glow squid lights itself.
         // `Squid.aiStep` out of water: the arms open with `tentacleMovement`, which a client stops at a full turn.
         let ticks = age - 1.0f32
         let moved = std.f32.min(0.13333334f32 * ticks, 6.2831855f32)
@@ -757,7 +769,10 @@ pub fn emit_vanilla_model_mob(
         let angle = (if opened < 0.0f32 { -opened } else { opened }) * pi * 0.25f32
         let poses = model_poses(l)
         for i in 0i64..8i64 { turn_part(l, mut poses, "tentacle$i", angle, poses[model_part(l, "tentacle$i")].yr, 0.0f32) }
-        return .Some(render_model(mut verts, mut inds, l, root, poses, model_sheet(sx, sy, 64u32, 32u32), sky8, if glow { 255u8 } else { blk8 }))
+        // `GlowSquidRenderer.getBlockLightLevel`: full light of its own, gone for a while after a hit.
+        let shine = std.f32.min(std.f32.max(15.0f32 * (1.0f32 - ent.dark_ticks.to_f32() / 10.0f32), 0.0f32), 15.0f32)
+        let own = vanilla_light_to_u8(std.f32.floor(shine))
+        return .Some(render_model(mut verts, mut inds, l, root, poses, model_sheet(sx, sy, 64u32, 32u32), sky8, if glow && own > blk8 { own } else { blk8 }))
     }
     // `append_breeze_mesh` draws all of a breeze.
     if et == ENTITY_TYPE_BREEZE { return .Some(0u64) }

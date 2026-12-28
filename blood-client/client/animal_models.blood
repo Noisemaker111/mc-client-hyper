@@ -215,7 +215,8 @@ priv fn pose_cat(layer: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Ga
     pitch_part(layer, mut poses, "body", 3.1415927f32 / 2.0f32)
     // `OcelotModel` steps with the other diagonal first.
     trot(layer, mut poses, g, -1.0f32)
-    let crouching = (ent.stance & 0x40u8) != 0u8
+    // `isCrouching` is the pose; the shared flag says the same a moment earlier.
+    let crouching = (ent.stance & 0x40u8) != 0u8 || ent.pose == 5u8
     let sprinting = !crouching && (ent.stance & 0x80u8) != 0u8
     let sway: f32 = if crouching { 0.47123894f32 } else if sprinting { 3.1415927f32 / 10.0f32 } else { 3.1415927f32 / 4.0f32 }
     pitch_part(layer, mut poses, "tail2", 1.7278761f32 + sway * std.f32.cos(g.swing) * g.amount)
@@ -312,8 +313,14 @@ priv fn pose_bee(ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32) {
     let beat = std.f32.cos(age * 120.32113f32 * 0.0174532925f32) * 3.1415927f32 * 0.15f32
     turn_part(l, mut poses, "right_wing", 0.0f32, 0.0f32, beat)
     turn_part(l, mut poses, "left_wing", 0.0f32, 0.0f32, -beat)
-    for name in ["front_legs", "middle_legs", "back_legs"] { pitch_part(l, mut poses, name, 3.1415927f32 / 4.0f32) }
-    if (ent.mob_flags & 0x80u8) == 0u8 {
+    // Standing on the ground its wings lie folded and its legs hang straight.
+    let landed = (ent.stance & 0x20u8) != 0u8
+    if landed {
+        turn_part(l, mut poses, "right_wing", 0.0f32, -0.2618f32, 0.0f32)
+        turn_part(l, mut poses, "left_wing", 0.0f32, 0.2618f32, 0.0f32)
+    }
+    for name in ["front_legs", "middle_legs", "back_legs"] { pitch_part(l, mut poses, name, if landed { 0.0f32 } else { 3.1415927f32 / 4.0f32 }) }
+    if (ent.mob_flags & 0x80u8) == 0u8 && !landed {
         let c = std.f32.cos(age * 0.18f32)
         pitch_part(l, mut poses, "bone", 0.1f32 + c * 3.1415927f32 * 0.025f32)
         for name in ["left_antenna", "right_antenna"] { pitch_part(l, mut poses, name, c * 3.1415927f32 * 0.03f32) }
@@ -696,6 +703,8 @@ pub fn emit_animal_model(
         let neck: f32 = 0.2617994f32
         turn_part(MODEL_GOAT, mut poses, "head", g.head_x, std.f32.min(std.f32.max(g.head_y, -neck), neck), 0.0f32)
         trot(MODEL_GOAT, mut poses, g, 1.4f32)
+        // `Goat.getRammingXHeadRot`: the head goes down thirty degrees to ram.
+        if ent.head_low > 0u8 { pitch_part(MODEL_GOAT, mut poses, "head", ent.head_low.to_f32() / 20.0f32 * 0.5235988f32) }
         return .Some(if ent.baby { young_model(mut verts, mut inds, MODEL_GOAT, root, "head", 2.5f32, 19.0f32, 1.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8) }
             else { render_model(mut verts, mut inds, MODEL_GOAT, root, poses, sheet, sky8, blk8) })
     }
