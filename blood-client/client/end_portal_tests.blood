@@ -1,0 +1,43 @@
+namespace voxel_client
+
+priv fn same_pixels(atlas: image.Image, ax: u32, ay: u32, img: image.Image, x: u32, y: u32, w: u32, h: u32) -> bool {
+    for py in 0u32..h {
+        for px in 0u32..w {
+            let a = ((ay + py).to_u64() * atlas.w.to_u64() + (ax + px).to_u64()) * 4u64
+            let b = ((y + py).to_u64() * img.w.to_u64() + (x + px).to_u64()) * 4u64
+            if img.pixels[b + 3u64] == 0u8 { continue }
+            for c in 0u64..3u64 { if atlas.pixels[a + c] != img.pixels[b + c] { return false } }
+        }
+    }
+    true
+}
+
+test "nothing that fills the atlas later covers the portal's lights, the map's paper and marks, or the maps' own rows" {
+    provide { std.sys.Host } {
+        let .Some(jar_path) = discover_mc_1211_jar("") else { return }
+        let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+        let .Ok(jar) = try std.sys.Fs.read(jar_path) else { assert false; return }
+        let opts = jar_zip_options()
+        let .Ok(archive) = try zip.Archive.from_bytes_with(jar.view_of(), opts) else { assert false; return }
+        let scratch = zip.DecodeScratch.new()
+        let buf: Vec<u8> = []
+        let .Some(lights) = decode_jar_png_into(archive, opts, mut scratch, mut buf, "assets/minecraft/textures/entity/end_portal.png") else { assert false; return }
+        for tile in 0u32..256u32 {
+            assert same_pixels(assets.atlas_img, tile % 64u32 * 16u32, PORTAL_ROWS[(tile / 64u32).to_u64()], lights, tile % 16u32 * 16u32, tile / 16u32 * 16u32, 16u32, 16u32)
+        }
+        let .Some(paper) = decode_jar_png_into(archive, opts, mut scratch, mut buf, "assets/minecraft/textures/map/map_background.png") else { assert false; return }
+        assert same_pixels(assets.atlas_img, PAPER_AT.0, PAPER_AT.1, paper, 0u32, 0u32, 64u32, 64u32)
+        let .Some(chequers) = decode_jar_png_into(archive, opts, mut scratch, mut buf, "assets/minecraft/textures/map/map_background_checkerboard.png") else { assert false; return }
+        assert same_pixels(assets.atlas_img, CHEQUERED_PAPER_AT.0, CHEQUERED_PAPER_AT.1, chequers, 0u32, 0u32, 128u32, 128u32)
+        let marks: [(u32, str); 3] = [(0u32, "player"), (10u32, "white_banner"), (34u32, "trial_chambers")]
+        for i in 0u64..3u64 {
+            let name = marks[i].1
+            let .Some(mark) = decode_jar_png_into(archive, opts, mut scratch, mut buf, "assets/minecraft/textures/map/decorations/${name}.png") else { assert false; return }
+            assert same_pixels(assets.atlas_img, marks[i].0 * 8u32, MARKS_Y, mark, 0u32, 0u32, 8u32, 8u32)
+        }
+        for i in 0u64..MAP_SHEETS {
+            let from = MAP_SHEET_ROWS[i].to_u64() * 16u64 * 1_024u64 * 4u64
+            for b in from..from + 65_536u64 { assert assets.atlas_img.pixels[b] == 0u8 }
+        }
+    }
+}

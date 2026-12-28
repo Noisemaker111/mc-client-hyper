@@ -179,6 +179,8 @@ pub linear struct McClientConn {
     pub saturation: f32
     pub armor: i32
     pub air: i32
+    /// Golden half hearts the server last said this player has.
+    pub absorption: f32
     pub self_using_item: bool
     pub view_distance: u8
     pub xp_progress: f32
@@ -995,6 +997,30 @@ pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_usin
     out
 }
 
+/// `Player.DATA_PLAYER_ABSORPTION_ID` (index 15, a float) from `SetEntityData` about this player: its golden
+/// half hearts.
+/// @derived net/minecraft/world/entity/player/Player.DATA_PLAYER_ABSORPTION_ID
+pub fn extract_self_absorption_1211(payload: [u8], self_entity_id: i32, was: f32) -> f32 {
+    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return was }
+    if eid != self_entity_id { return was }
+    let out = was
+    while cur < payload.len() {
+        let idx = payload[cur]
+        cur += 1u64
+        if idx == 0xffu8 { break }
+        let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
+        if idx == 15u8 && ser == 3 {
+            let .Ok((v, p2)) = try mc_read_f32_be(payload, p1) else { break }
+            out = v
+            cur = p2
+            continue
+        }
+        let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
+        cur = next_c
+    }
+    out
+}
+
 /// The types that extend `AgeableMob`.
 priv fn is_ageable_type(et: i32) -> bool {
     et == ENTITY_TYPE_COW || et == ENTITY_TYPE_MOOSHROOM || et == ENTITY_TYPE_PIG || et == ENTITY_TYPE_SHEEP
@@ -1472,7 +1498,8 @@ pub fn apply_set_entity_data_packet(
             let .Ok((puff, p2)) = try mc_read_varint(payload, p1) else { break }
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
-                e1.villager_prof = if puff >= 0 && puff <= 2 { puff.to_u8() } else { 0u8 }
+                // `PufferfishRenderer.render` draws any other value fully puffed.
+                e1.villager_prof = if puff == 0 { 0u8 } else if puff == 1 { 1u8 } else { 2u8 }
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -3134,7 +3161,7 @@ pub fn McClientConn.offline() -> McClientConn {
         food: 20,
         saturation: 5.0f32,
         armor: 0,
-        air: 300,
+        air: 300, absorption: 0.0f32,
         self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
@@ -3288,7 +3315,7 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         food: 20,
         saturation: 5.0f32,
         armor: 0,
-        air: 300,
+        air: 300, absorption: 0.0f32,
         self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
@@ -3672,6 +3699,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if (try decode_set_time_packet(raw)) is .Ok((wage, tod)) {
             conn.world_age = wage
             world.game_time = wage
+            world.clock_lead = (((wage - world.anim_ticks.to_i64()) % 24_000i64 + 24_000i64) % 24_000i64).to_u32()
             world.entities_dirty = true
             conn.time_of_day = tod
             conn.got_time_of_day = true
@@ -3735,6 +3763,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     } else if packet_id == S2C_SET_ENTITY_DATA {
         let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world); conn.air = air_cur
         conn.self_using_item = extract_self_using_item_1211(raw, conn.entity_id, conn.self_using_item)
+        conn.absorption = extract_self_absorption_1211(raw, conn.entity_id, conn.absorption)
         let _ = apply_entity_custom_name_metadata(raw, mut world)
     } else if packet_id == S2C_UPDATE_ATTRIBUTES {
         if decode_update_attributes_armor(raw, conn.entity_id) is .Some(arm) {

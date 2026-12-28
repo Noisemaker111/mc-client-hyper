@@ -432,13 +432,46 @@ priv fn pose_enderman(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, 
     }
 }
 
-/// `WardenModel.setupAnim` for a warden standing still: it looks, and its head and body sway.
-/// @derived net/minecraft/client/model/WardenModel.animateHeadLookTarget & animateIdlePose
-priv fn pose_warden(layer: u64, mut poses: Vec<ModelPose>, age: f32, head_x: f32, head_y: f32) {
+/// `WardenModel.setupAnim` for a warden standing still: it looks, its head and body sway, its tendrils shiver,
+/// and its attack, sonic boom and poses play their keyframes.
+/// @derived net/minecraft/client/model/WardenModel.setupAnim & world/entity/monster/warden/Warden.handleEntityEvent
+priv fn pose_warden(layer: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32, head_x: f32, head_y: f32) {
     let sway = model_cos(age * 0.1f32)
     let nod = model_sin(age * 0.1f32)
-    turn_part(layer, mut poses, "head", head_x + 0.06f32 * nod, head_y, 0.06f32 * sway)
-    turn_part(layer, mut poses, "body", 0.025f32 * sway, 0.0f32, 0.025f32 * nod)
+    // `animateWalk`, under the idle sway.
+    let g = gait(ent)
+    let step = std.f32.min(0.5f32, 3.0f32 * g.amount)
+    let lift = std.f32.min(0.35f32, step)
+    let turn = g.swing * 0.8662f32
+    let across = model_cos(turn)
+    let along = model_sin(turn)
+    let nodding = model_cos(turn + 1.5707964f32)
+    turn_part(layer, mut poses, "head", head_x + 1.2f32 * nodding * lift + 0.06f32 * nod, head_y, 0.3f32 * along * step + 0.06f32 * sway)
+    turn_part(layer, mut poses, "body", across * lift + 0.025f32 * sway, 0.0f32, 0.1f32 * along * step + 0.025f32 * nod)
+    for (name, swung) in [("left_leg", across * step), ("right_leg", model_cos(turn + 3.1415927f32) * step),
+        ("left_arm", -(0.8f32 * across * step)), ("right_arm", -(0.8f32 * along * step))] {
+        turn_part(layer, mut poses, name, swung, 0.0f32, 0.0f32)
+    }
+    // `tendrilAnimation` starts at ten and loses one a tick.
+    let shivering = ent.age + 1u32 - ent.tendril_at
+    if ent.tendril_at > 0u32 && shivering < 10u32 {
+        let swing = (10u32 - shivering).to_f32() / 10.0f32 * model_cos(age * 2.25f32) * 3.1415927f32 * 0.1f32
+        for (name, turn) in [("left_tendril", swing), ("right_tendril", -swing)] {
+            let p = poses[model_part(layer, name)]
+            turn_part(layer, mut poses, name, turn, p.yr, p.zr)
+        }
+    }
+    let since = (ent.age + 1u32 - ent.event_at).to_f32() * 0.05f32
+    if ent.event_kind == ENTITY_EVENT_ATTACK { animate_model(layer, mut poses, ANIM_WARDEN_ATTACK, since, 1.0f32) }
+    if ent.event_kind == 62u8 { animate_model(layer, mut poses, ANIM_WARDEN_SONIC_BOOM, since, 1.0f32) }
+    // Roaring (11, which an attack cuts short), sniffing (12), emerging (13) and digging (14).
+    let held = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
+    if ent.pose == 14u8 { animate_model(layer, mut poses, ANIM_WARDEN_DIG, held, 1.0f32) }
+    else if ent.pose == 13u8 { animate_model(layer, mut poses, ANIM_WARDEN_EMERGE, held, 1.0f32) }
+    else if ent.pose == 11u8 && !(ent.event_kind == ENTITY_EVENT_ATTACK && ent.event_at >= ent.pose_since) {
+        animate_model(layer, mut poses, ANIM_WARDEN_ROAR, held, 1.0f32)
+    }
+    else if ent.pose == 12u8 { animate_model(layer, mut poses, ANIM_WARDEN_SNIFF, held, 1.0f32) }
 }
 
 /// A layer that draws only the parts called `names` (`ModelPart.skipDraw` on the rest).
@@ -794,7 +827,7 @@ pub fn emit_vanilla_model_mob(
     if et == ENTITY_TYPE_WARDEN {
         let l = MODEL_WARDEN
         let poses = model_poses(l)
-        pose_warden(l, mut poses, age, head_x, head_y)
+        pose_warden(l, ent, mut poses, age, head_x, head_y)
         return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_WARDEN_X, ENTITY_SHEET_WARDEN_Y, 128u32, 128u32), sky8, blk8))
     }
     if et == ENTITY_TYPE_SQUID || et == ENTITY_TYPE_GLOW_SQUID {
@@ -835,7 +868,7 @@ pub fn emit_warden_glow(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteE
     let d2r: f32 = 0.0174532925f32
     let l = MODEL_WARDEN
     let poses = model_poses(l)
-    pose_warden(l, mut poses, age, ent.pitch_deg * d2r, (ent.head_yaw_deg - ent.yaw_deg) * d2r)
+    pose_warden(l, ent, mut poses, age, ent.pitch_deg * d2r, (ent.head_yaw_deg - ent.yaw_deg) * d2r)
     let lit = only_parts(l, poses, ["head", "left_arm", "right_arm", "left_leg", "right_leg"])
     let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
     let first = verts.len()
