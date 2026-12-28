@@ -165,8 +165,18 @@ priv fn ParticleEngine.torch(
     e.at_rest(world, reg, flame, x, y, z)
 }
 
+/// One roll both smokes and, when it is low enough, crackles: half a block past the flame, as vanilla has it.
+/// @derived net/minecraft/world/level/block/AbstractCandleBlock.addParticlesAndSound
 priv fn ParticleEngine.candle(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: f64) {
-    if e.random.float() < 0.3f32 { e.at_rest(world, reg, "smoke", x, y, z) }
+    let roll = e.random.float()
+    if roll < 0.3f32 {
+        e.at_rest(world, reg, "smoke", x, y, z)
+        if roll < 0.17f32 {
+            let volume = 1.0f32 + e.random.float()
+            let pitch = e.random.float() * 0.7f32 + 0.3f32
+            e.hear("block.candle.ambient", x + 0.5, y + 0.5, z + 0.5, volume, pitch)
+        }
+    }
     e.at_rest(world, reg, "small_flame", x, y, z)
 }
 
@@ -250,8 +260,17 @@ priv fn is_free(art: ParticleArt, st: u16) -> bool {
     name == "fire" || name == "soul_fire"
 }
 
-priv fn ParticleEngine.hear(mut e: ParticleEngine, name: str, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
+pub fn ParticleEngine.hear(mut e: ParticleEngine, name: str, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
     e.sounds.push(SoundCue { name: name.clone(), source: SOUND_BLOCKS, x, y, z, volume, pitch })
+}
+
+/// One tick in fifty, from the middle of the block: how a trial spawner and a vault sound while they wait.
+/// @derived net/minecraft/world/level/block/entity/trialspawner/TrialSpawner.tickClient & net/minecraft/world/level/block/entity/vault/VaultBlockEntity
+priv fn ParticleEngine.hum(mut e: ParticleEngine, name: str, x: f64, y: f64, z: f64) {
+    if e.random.float() > 0.02f32 { return }
+    let volume = e.random.float() * 0.25f32 + 0.75f32
+    let pitch = e.random.float() + 0.5f32
+    e.hear(name, x + 0.5, y + 0.5, z + 0.5, volume, pitch)
 }
 
 /// `BubbleColumnBlock`, `LavaFluid`: quiet and near its own pitch.
@@ -722,13 +741,21 @@ pub fn ParticleEngine.tick_block_entity(mut e: ParticleEngine, world: VoxelWorld
                 for _ in 0..count { e.at_rest(world, reg, "smoke", fx + 0.5, fy + 1.0, fz + 0.5) }
             }
         }
+        // `TrialSpawnerState.isCapableOfSpawning`.
+        if state == "waiting_for_players" || state == "active" {
+            e.hum(if art.facts.prop(st, "ominous") == "true" { "block.trial_spawner.ambient_ominous" } else { "block.trial_spawner.ambient" }, fx, fy, fz)
+        }
     } else if name == "vault" {
-        if art.facts.prop(st, "vault_state") == "inactive" || !e.random.flip() { return }
-        let px = fx + e.between(0.1, 0.9)
-        let py = fy + e.between(0.25, 0.75)
-        let pz = fz + e.between(0.1, 0.9)
-        e.at_rest(world, reg, "smoke", px, py, pz)
-        e.at_rest(world, reg, if art.facts.prop(st, "ominous") == "true" { "soul_fire_flame" } else { "small_flame" }, px, py, pz)
+        // `VaultBlockEntity.Client.shouldDisplayActiveEffects`: only a vault showing a prize burns and hums.
+        let shows = if world.block_entities.get_view(mc_pack_block_pos_1211(x, y, z)) is .Some(data) { data.items.len() > 0u64 } else { false }
+        if e.random.float() <= 0.5f32 {
+            let px = fx + e.between(0.1, 0.9)
+            let py = fy + e.between(0.25, 0.75)
+            let pz = fz + e.between(0.1, 0.9)
+            e.at_rest(world, reg, "smoke", px, py, pz)
+            if shows { e.at_rest(world, reg, if art.facts.prop(st, "ominous") == "true" { "soul_fire_flame" } else { "small_flame" }, px, py, pz) }
+        }
+        if shows { e.hum("block.vault.ambient", fx, fy, fz) }
     }
 }
 
