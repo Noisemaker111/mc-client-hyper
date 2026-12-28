@@ -76,9 +76,10 @@ export function compareWeather(said: Buffer, answered: Buffer, report: Report, o
     const extra = [...ours.keys()].filter((k) => !met.has(k)).length;
     if (count === 0) { if (extra) for (const check of ["where it falls", "place", "look"]) wrong(check, "falls where vanilla has none", `${extra} columns`); continue; }
     if (met.size === missing) { for (const check of ["where it falls", "place", "look"]) wrong(check, "nothing falls (Biome.getPrecipitationAt)", `${missing} columns, ours none`); continue; }
-    if (missing || extra) wrong("where it falls", "falls in other columns", `${missing} columns missing, ${extra} that vanilla leaves dry`);
-    if (placed) wrong("place", "hangs elsewhere", placed);
-    if (off > points * 0.02) {
+    // A curtain that is not there has no place and no look to praise.
+    if (missing || extra) for (const check of missing ? ["where it falls", "place", "look"] : ["where it falls"]) wrong(check, "falls in other columns", `${missing} columns missing, ${extra} that vanilla leaves dry`);
+    if (placed && !missing) wrong("place", "hangs elsewhere", placed);
+    if (off > points * 0.02 && !missing) {
       const all = sum.map((v) => v.map((x) => x / points)), near = all[0]!.every((v, i) => Math.abs(v - all[1]![i]!) < 0.12 * Math.max(0.05, v));
       wrong("look", near ? "falls in another place of its picture: the seed of each column, or how fast it falls" : "another colour or strength over all: its light, its alpha", `${Math.round((100 * off) / points)}% of its points; over all true ${show(all[0]!)} ours ${show(all[1]!)}; ${look}`);
     }
