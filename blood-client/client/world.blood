@@ -168,7 +168,31 @@ pub fn floor_mod_16(v: i32) -> i64 {
 }
 
 /// Multi-chunk streaming world state with 3-pass GPU slot caching and real lighting.
+/// `ClientboundBlockEventPacket` as it last arrived: its parameter (how many look into a chest or shulker box,
+/// which way a bell was struck), when, and how far a lid was raised then.
+pub struct BlockEventState {
+    pub param: u8
+    pub at: f32
+    pub from: f32
+}
+
+/// What a block entity renderer moves by: how far a lid is raised, the ticks since the block's last event and that
+/// event's parameter, and the level's ticks.
+pub struct BlockMotion {
+    pub open: f32
+    pub since: f32
+    pub param: u8
+    pub time: f32
+}
+
+pub fn BlockMotion.still() -> BlockMotion {
+    BlockMotion { open: 0.0f32, since: 1_000.0f32, param: 0u8, time: 0.0f32 }
+}
+
 pub struct VoxelWorld {
+    /// The last block event at each position, keyed by the packed position, and the ticks it is timed in.
+    pub block_events: Map<u64, BlockEventState>
+    pub anim_ticks: f32 = 0.0f32
     pub sections: Map<SectionKey, Chunk>
     pub column_ys: Map<ChunkColKey, Vec<i32>>
     pub loaded_chunks: Set<ChunkColKey>
@@ -248,6 +272,7 @@ pub struct VoxelWorld {
 }
 pub fn VoxelWorld.new() -> VoxelWorld {
     VoxelWorld {
+        block_events: Map.new(),
         sections: Map.new(),
         column_ys: Map.new(),
         loaded_chunks: Set.new(),
@@ -302,9 +327,29 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         shulker_box_open: false,
     }
 }
+/// `ChestLidController`: a tenth of the way each tick, towards open while anyone looks in.
+pub fn VoxelWorld.lid_openness(world: VoxelWorld, pos: u64) -> f32 {
+    let .Some(e) = world.block_events.lookup(pos) else { return 0.0f32 }
+    let moved = (world.anim_ticks - e.at) * 0.1f32
+    let now = if e.param > 0u8 { e.from + moved } else { e.from - moved }
+    if now < 0.0f32 { 0.0f32 } else if now > 1.0f32 { 1.0f32 } else { now }
+}
+
+pub fn VoxelWorld.block_motion(world: VoxelWorld, pos: u64) -> BlockMotion {
+    let still = BlockMotion.still()
+    still.time = world.anim_ticks
+    if world.block_events.lookup(pos) is .Some(e) {
+        still.open = world.lid_openness(pos)
+        still.since = world.anim_ticks - e.at
+        still.param = e.param
+    }
+    still
+}
+
 /// Clears all loaded chunks, meshes, entities, and lighting caches on `Respawn (0x47)`.
 pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.sections = Map.new()
+    world.block_events = Map.new()
     world.column_ys = Map.new()
     world.loaded_chunks = Set.new()
     world.dirty_chunks = Set.new()

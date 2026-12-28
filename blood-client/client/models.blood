@@ -183,6 +183,8 @@ pub fn ItemDisplayTransform.identity() -> ItemDisplayTransform {
 /// Provides O(1) array indexing from any Vanilla 1.21.1 `state_id: u16` (`0..26683`)
 /// to its `BakedBlockModel`, Mojang JSON `BakedElement`s, and `BiomeColorTable`.
 pub struct BakedRegistry {
+    /// States whose block entity renderer draws beside the block model.
+    pub beside_states: Set<u16>
     pub state_to_model: Vec<u16>
     pub models: Vec<BakedBlockModel>
     pub elements: Vec<BakedElement>
@@ -215,13 +217,12 @@ pub struct BakedRegistry {
     /// The atlas's alpha, row by row, kept for drawing on the CPU after the pixels go to the GPU.
     pub atlas_alpha: Vec<u8> = []
     pub atlas_width: u32 = 0u32
-    pub fp_block_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
-    pub fp_generated_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
-    pub fp_handheld_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
     pub tp_bow_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
     pub gui_shield_transform: ItemDisplayTransform = ItemDisplayTransform.identity()
     /// Third-person (right, left) display transforms by `HELD_*` kind.
     pub held_transforms: Vec<ItemDisplayTransform> = []
+    /// `(start, count)` into `elements` of the item frame's model, then the glow item frame's.
+    pub frame_models: Vec<u32> = []
     /// Item ids whose model descends from `item/handheld`.
     pub handheld_items: Vec<bool> = []
     pub tile_entity_shadow: u32 = 0u32
@@ -232,6 +233,17 @@ pub struct BakedRegistry {
     pub item_blocks: Vec<u16> = []
     /// The single textures, each with its tint, of a tile stacked from several: in the world every layer is its own shape.
     pub tile_layers: Map<u32, Vec<(u32, u32)>> = Map.new()
+    /// By item: its right and left hand's first-person display transforms, and the shield's while it blocks.
+    pub item_hands: Vec<ItemDisplayTransform> = []
+    pub blocking_hands: Vec<ItemDisplayTransform> = []
+    /// By item: `UseAnim` and the ticks a use lasts.
+    pub item_uses: Vec<(u8, u32)> = []
+    /// By item: the colour of its tinted faces, its model's `gui` transform, and its slot icon when it has a shape.
+    pub item_tints: Vec<u32> = []
+    pub item_gui: Vec<ItemDisplayTransform> = []
+    pub item_icons: Vec<Vec<HudVertex>> = []
+    /// A bow drawn (three), a crossbow drawn (three), and loaded with an arrow or a rocket.
+    pub pull_tiles: Vec<u32> = []
     /// By item: its model's `ground` display transform.
     pub item_grounds: Vec<ItemDisplayTransform> = []
     /// Filled bottles by brew: `BREW_COUNT` tiles for the potion, then the splash, then the lingering one.
@@ -4132,42 +4144,6 @@ pub fn build_vanilla_registry_with_packer(
                 }
             }
         }
-        // `EnchantmentTableBlock` (`7389`): append floating `BookModel` (`EnchantTableRenderer.render` `y = 0.75 + 0.1`).
-        // @derived net/minecraft/client/renderer/blockentity/EnchantTableRenderer & net/minecraft/client/model/BookModel
-        if bname == "enchanting_table" {
-            let bs_path = "assets/minecraft/blockstates/enchanting_table.json"
-            raw_buf.clear()
-            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
-                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
-                let .Some(pk) = vmap.lookup("") else { continue }
-                let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
-                if ok {
-                    let cov_tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", 0u32, 0u32, 6u32, 10u32)
-                    let pg_tile = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", 1u32, 11u32, 5u32, 8u32)
-                    let cf = BakedFace { present: true, tile_id: cov_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                    let pf = BakedFace { present: true, tile_id: pg_tile, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                    // `EnchantTableRenderer.render` (`translate(0.5, 0.75 + 0.1, 0.5)`):
-                    // `BookModel` hovering at `y = 14..17` (`0.875..1.0625`), `6x3x8` px with real `entity/enchanting_table_book.png`.
-                    elements.push(BakedElement {
-                        x0: 5.0f32 / 16.0f32, y0: 14.0f32 / 16.0f32, z0: 4.0f32 / 16.0f32,
-                        x1: 11.0f32 / 16.0f32, y1: 17.0f32 / 16.0f32, z1: 12.0f32 / 16.0f32,
-                        shade: true, has_rot: true, rot_ox: 0.5f32, rot_oy: 15.5f32 / 16.0f32, rot_oz: 0.5f32,
-                        rot_axis: 2u8, rot_angle: 22.5f32, bs_rot_x: 0, bs_rot_y: 0,
-                        f_up: pf, f_down: cf, f_east: cf, f_west: cf, f_south: pf, f_north: pf,
-                        renderer_part: true,
-                    })
-                    let bm_et = bm
-                    bm_et.elem_count = bm.elem_count + 1u32
-                    let mid = models.len().to_u16()
-                    models.push(bm_et)
-                    if sid.to_u64() < VANILLA_BLOCK_STATE_COUNT { state_to_model[sid.to_u64()] = mid }
-                    blockstates_parsed += 1u64
-                    block_name_to_mid.insert(bname.clone(), mid)
-                    continue
-                }
-            }
-        }
-
         // `EnderChestBlock` (`7513..7520`: `facing[north, south, west, east] x waterlogged[true, false]`, default `north, false` = `sid`).
         // Exact `ChestRenderer.createSingleBodyLayer` 14x14x14 chest (body y=0..10, lid y=9..14, latch 2x4x1) from `entity/chest/ender.png`.
         // @derived net/minecraft/client/renderer/blockentity/ChestRenderer & assets/minecraft/textures/entity/chest/ender.png
@@ -4251,34 +4227,8 @@ pub fn build_vanilla_registry_with_packer(
                         let (bm, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements, bname, pk)
                         if ok {
                             any_ok = true
-                            // Append Vanilla `BellRenderer.createBodyLayer` (bc 20..90) golden bell body & rim
-                            // (`[5..11, 6..13, 5..11]` + `[4..12, 4..6, 4..12]`) from real `entity/bell/bell_body.png` (`32x32`).
-                            let b_top = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 6u32, 0u32, 6u32, 6u32)
-                            let b_side = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 6u32, 6u32, 6u32, 7u32)
-                            let b_rim = packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/bell/bell_body", 8u32, 21u32, 8u32, 2u32)
-                            let ft = BakedFace { present: true, tile_id: b_top, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                            let fs = BakedFace { present: true, tile_id: b_side, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                            let fr = BakedFace { present: true, tile_id: b_rim, u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32, cull_dir: -1i8, tint_mode: TINT_NONE }
-                            elements.push(BakedElement {
-                                renderer_part: true,
-                                x0: 5.0f32 / 16.0f32, y0: 6.0f32 / 16.0f32, z0: 5.0f32 / 16.0f32,
-                                x1: 11.0f32 / 16.0f32, y1: 13.0f32 / 16.0f32, z1: 11.0f32 / 16.0f32,
-                                shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
-                                rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: 0,
-                                f_up: ft, f_down: ft, f_east: fs, f_west: fs, f_south: fs, f_north: fs,
-                            })
-                            elements.push(BakedElement {
-                                renderer_part: true,
-                                x0: 4.0f32 / 16.0f32, y0: 4.0f32 / 16.0f32, z0: 4.0f32 / 16.0f32,
-                                x1: 12.0f32 / 16.0f32, y1: 6.0f32 / 16.0f32, z1: 12.0f32 / 16.0f32,
-                                shade: true, has_rot: false, rot_ox: 0.5f32, rot_oy: 0.5f32, rot_oz: 0.5f32,
-                                rot_axis: 1u8, rot_angle: 0.0f32, bs_rot_x: 0, bs_rot_y: 0,
-                                f_up: ft, f_down: ft, f_east: fr, f_west: fr, f_south: fr, f_north: fr,
-                            })
-                            let bm_bell = bm
-                            bm_bell.elem_count = bm.elem_count + 2u32
                             let mid = models.len().to_u16()
-                            models.push(bm_bell)
+                            models.push(bm)
                             let s0 = (base + (ai * 8u64 + fi * 2u64).to_u16()).to_u64()
                             let s1 = s0 + 1u64
                             if s0 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s0] = mid }
@@ -4513,15 +4463,6 @@ pub fn build_vanilla_registry_with_packer(
 
     // Parse official Mojang `display.firstperson_righthand` & `thirdperson_righthand` transforms straight from `1.21.1/client.jar`
     // (`block/block.json`, `item/generated.json`, `item/handheld.json`, `item/bow.json` — zero hardcoded guesses!).
-    let fp_block_transform = parse_jar_display_transform(
-        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/block/block.json", "firstperson_righthand",
-    )
-    let fp_generated_transform = parse_jar_display_transform(
-        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/generated.json", "firstperson_righthand",
-    )
-    let fp_handheld_transform = parse_jar_display_transform(
-        archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/handheld.json", "firstperson_righthand",
-    )
     let tp_bow_transform = parse_jar_display_transform(
         archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/item/bow.json", "thirdperson_righthand",
     )
@@ -4550,7 +4491,21 @@ pub fn build_vanilla_registry_with_packer(
         lectern_book_tiles.push(packer.get_or_load_subrect_tile(archive, opts, mut scratch, mut png_buf, "entity/enchanting_table_book", u0.to_u32(), v0.to_u32(), 16u32, 16u32))
     }
 
-    BakedRegistry {
+    // The models no block state names, which entity renderers draw.
+    let frame_models: Vec<u32> = []
+    let frame_names: [str; 2] = ["block/item_frame", "block/glow_item_frame"]
+    for i in 0u64..2u64 {
+        let start = elements.len().to_u32()
+        if resolve_model_chain(archive, opts, mut scratch, mut raw_buf, mut model_cache, frame_names[i].clone()) is .Some((tex_map, raw_elems, use_ao)) {
+            let _ = append_baked_elements(archive, opts, mut scratch, mut png_buf, mut packer, mut elements, tex_map, raw_elems.view_of(), TINT_NONE, 0, 0, false, use_ao)
+        }
+        frame_models.push(start)
+        frame_models.push(elements.len().to_u32() - start)
+    }
+
+    let reg = BakedRegistry {
+        beside_states: Set.new(),
+        frame_models,
         state_emission: expand_runs(STATE_EMISSION_RUNS),
         state_placement: expand_runs(STATE_PLACEMENT_RUNS),
         state_shading,
@@ -4576,14 +4531,13 @@ pub fn build_vanilla_registry_with_packer(
         tile_player_legs: TILE_PLAYER_LEGS,
         font_advances,
         paintings,
-        fp_block_transform,
-        fp_generated_transform,
-        fp_handheld_transform,
         tp_bow_transform,
         gui_shield_transform,
         held_transforms,
         handheld_items,
     }
+    reg.mark_renderer_blocks()
+    reg
 }
 
 /// Which items hold like tools: their model's parent is `item/handheld` or a child of it.
@@ -4662,36 +4616,41 @@ priv fn parse_jar_display_transform(
     out
 }
 
-/// Default vertex colour of a tinted `layer0`: undyed leather, and a potion with no contents.
-/// @derived net/minecraft/client/color/item/ItemColors.createDefault
-priv fn item_layer0_tint(name: str) -> (u32, u32, u32) {
-    if name.starts_with("leather_") { return (160u32, 101u32, 64u32) }
-    if name == "splash_potion" || name == "lingering_potion" || name == "tipped_arrow" { return (56u32, 93u32, 198u32) }
-    (255u32, 255u32, 255u32)
+/// A tint from 0xRRGGBB to the byte order of a vertex colour.
+priv fn vertex_tint(rgb: u32) -> u32 {
+    ((rgb >> 16u32) & 255u32) | (rgb & 0xff00u32) | ((rgb & 255u32) << 16u32)
 }
 
-priv fn keep_tile_layers(mut reg: BakedRegistry, tile: u32, layers: [u32], tint: (u32, u32, u32)) {
+priv fn layer_tint(tints: (u32, u32), layer: u64) -> u32 {
+    if layer == 0u64 { tints.0 } else if layer == 1u64 { tints.1 } else { 0xffffffu32 }
+}
+
+priv fn keep_tile_layers(mut reg: BakedRegistry, tile: u32, layers: [u32], tints: (u32, u32)) {
     if tile == TILE_MISSING { return }
     let kept: Vec<(u32, u32)> = []
-    for i in 0u64..layers.len() { kept.push((layers[i], if i == 0u64 { tint.0 | (tint.1 << 8u32) | (tint.2 << 16u32) } else { 0x00ff_ffffu32 })) }
+    for i in 0u64..layers.len() {
+        let tint = layer_tint(tints, i)
+        if tint != LAYER_HIDDEN { kept.push((layers[i], vertex_tint(tint))) }
+    }
     reg.tile_layers.insert(tile, kept)
 }
 
 /// Stacks a generated item's `layer0`, `layer1`, ... textures into one new atlas tile.
 /// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.generateBlockModel
-priv fn stack_item_layers(mut packer: DynamicAtlasPacker, layers: [u32], tint: (u32, u32, u32)) -> u32 {
+priv fn stack_item_layers(mut packer: DynamicAtlasPacker, layers: [u32], tints: (u32, u32)) -> u32 {
     if packer.next_tile >= ATLAS_MAX_TILES { return TILE_MISSING }
     let tile = packer.next_tile
     packer.next_tile += 1u32
-    let (tr, tg, tb) = tint
     let row = ATLAS_WIDTH.to_u64() * 4u64
     for py in 0u32..ATLAS_TILE_PX {
         for px in 0u32..ATLAS_TILE_PX {
             let dst = ((tile / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + py).to_u64() * row + (((tile % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + px) * 4u32).to_u64()
             for li in 0u64..layers.len() {
+                let tint = layer_tint(tints, li)
+                if tint == LAYER_HIDDEN { continue }
                 let src = ((layers[li] / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + py).to_u64() * row + (((layers[li] % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + px) * 4u32).to_u64()
                 if packer.pixels[src + 3u64] < 128u8 { continue }
-                let (mr, mg, mb) = if li == 0u64 { (tr, tg, tb) } else { (255u32, 255u32, 255u32) }
+                let (mr, mg, mb) = ((tint >> 16u32) & 255u32, (tint >> 8u32) & 255u32, tint & 255u32)
                 packer.pixels[dst] = ((packer.pixels[src].to_u32() * mr) / 255u32).to_u8()
                 packer.pixels[dst + 1u64] = ((packer.pixels[src + 1u64].to_u32() * mg) / 255u32).to_u8()
                 packer.pixels[dst + 2u64] = ((packer.pixels[src + 2u64].to_u32() * mb) / 255u32).to_u8()
@@ -4700,6 +4659,27 @@ priv fn stack_item_layers(mut packer: DynamicAtlasPacker, layers: [u32], tint: (
         }
     }
     tile
+}
+
+/// A model chain's display transform `key`; a file that names only `else_key` (the right hand, for the left) gives
+/// that instead.
+/// @derived net/minecraft/client/renderer/block/model/ItemTransforms$Deserializer
+priv fn inherited_display(
+    archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut raw_buf: Vec<u8>,
+    mut cache: Map<str, RawModel>, model: str, key: str, else_key: str,
+) -> ItemDisplayTransform {
+    let found = ItemDisplayTransform.identity()
+    let cur = model.clone()
+    for _ in 0u64..12u64 {
+        let path = "assets/minecraft/models/${cur}.json"
+        found = parse_jar_display_transform(archive, opts, mut scratch, mut raw_buf, path.clone(), key)
+        if !found.loaded && key != else_key { found = parse_jar_display_transform(archive, opts, mut scratch, mut raw_buf, path, else_key) }
+        if found.loaded { break }
+        let .Some(rm) = raw_model_load_cached(archive, opts, mut scratch, mut raw_buf, mut cache, cur) else { break }
+        if rm.parent.is_empty() || rm.parent.starts_with("builtin/") { break }
+        cur = rm.parent.clone()
+    }
+    found
 }
 
 /// Fills `reg.item_tiles` / `reg.item_blocks` for every item from its `client.jar` model: a chain ending in
@@ -4769,15 +4749,14 @@ pub fn bake_item_visuals(
                 let (tile, _cut, _trans) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex)
                 if tile != TILE_MISSING { layers.push(tile) }
             }
-            let tint = item_layer0_tint(name)
-            let (tr, tg, tb) = tint
+            let tints = item_layer_tints(name)
             let flat = if layers.len() == 0u64 {
                 0u32
-            } else if layers.len() == 1u64 && tr + tg + tb == 765u32 {
+            } else if layers.len() == 1u64 && tints.0 == 0xffffffu32 {
                 layers[0u64]
             } else {
-                let tile = stack_item_layers(mut packer, layers.view_of(), tint)
-                keep_tile_layers(mut reg, tile, layers.view_of(), tint)
+                let tile = stack_item_layers(mut packer, layers.view_of(), tints)
+                keep_tile_layers(mut reg, tile, layers.view_of(), tints)
                 tile
             }
             reg.item_tiles.push(flat)
@@ -4802,6 +4781,22 @@ pub fn bake_item_visuals(
             cur = rm.parent.clone()
         }
         reg.item_grounds.push(ground)
+        reg.item_uses.push(item_use_of(names[id]))
+        reg.item_tints.push(item_tint_of(names[id]))
+        reg.item_gui.push(inherited_display(archive, opts, mut scratch, mut raw_buf, mut cache, "item/${names[id]}", "gui", "gui"))
+        // `ItemRenderer.getModel` hands a held trident to its in-hand model.
+        let in_hand = if names[id] == "trident" { "item/trident_in_hand" } else { "item/${names[id]}" }
+        for side in 0u32..2u32 {
+            reg.item_hands.push(inherited_display(archive, opts, mut scratch, mut raw_buf, mut cache, in_hand, if side == 1u32 { "firstperson_lefthand" } else { "firstperson_righthand" }, "firstperson_righthand"))
+        }
+    }
+    for side in 0u32..2u32 {
+        reg.blocking_hands.push(inherited_display(archive, opts, mut scratch, mut raw_buf, mut cache, "item/shield_blocking", if side == 1u32 { "firstperson_lefthand" } else { "firstperson_righthand" }, "firstperson_righthand"))
+    }
+    let pulls: [str; 8] = ["item/bow_pulling_0", "item/bow_pulling_1", "item/bow_pulling_2", "item/crossbow_pulling_0", "item/crossbow_pulling_1", "item/crossbow_pulling_2", "item/crossbow_arrow", "item/crossbow_firework"]
+    for i in 0u64..8u64 {
+        let (tile, _pc, _pt) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, pulls[i])
+        reg.pull_tiles.push(if tile == TILE_MISSING { 0u32 } else { tile })
     }
     let (overlay, _oc, _ot) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "item/potion_overlay")
     let (standby, _sc, _st) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "item/crossbow_standby")
@@ -4819,9 +4814,8 @@ pub fn bake_item_visuals(
                 continue
             }
             let layers: Vec<u32> = [overlay, glass]
-            let tint = (c >> 16u32, (c >> 8u32) & 255u32, c & 255u32)
-            let tile = stack_item_layers(mut packer, layers.view_of(), tint)
-            keep_tile_layers(mut reg, tile, layers.view_of(), tint)
+            let tile = stack_item_layers(mut packer, layers.view_of(), (c, 0xffffffu32))
+            keep_tile_layers(mut reg, tile, layers.view_of(), (c, 0xffffffu32))
             reg.brew_tiles.push(tile)
         }
     }

@@ -668,6 +668,58 @@ priv fn neighbor_offset_for_dir(dir: u32) -> (i64, i64, i64) {
     (0, 0, -1)
 }
 
+/// The four corners of an element's face, in `FaceBakery`'s order.
+priv fn element_face_corners(el: BakedElement, fdir: u32) -> ((f32, f32, f32), (f32, f32, f32), (f32, f32, f32), (f32, f32, f32)) {
+    let x0 = el.x0; let y0 = el.y0; let z0 = el.z0
+    let x1 = el.x1; let y1 = el.y1; let z1 = el.z1
+    if fdir == 0u32 {
+        ((x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0))
+    } else if fdir == 1u32 {
+        ((x0, y0, z1), (x0, y0, z0), (x1, y0, z0), (x1, y0, z1))
+    } else if fdir == 2u32 {
+        ((x1, y1, z1), (x1, y0, z1), (x1, y0, z0), (x1, y1, z0))
+    } else if fdir == 3u32 {
+        ((x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1))
+    } else if fdir == 4u32 {
+        ((x0, y1, z1), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1))
+    } else {
+        ((x1, y1, z0), (x1, y0, z0), (x0, y0, z0), (x0, y1, z0))
+    }
+}
+
+/// A model's elements drawn by an entity renderer: carried through `pose` and lit by the entity's two lights.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer.renderModel
+pub fn emit_posed_elements(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, start: u32, count: u32, pose: Pose4, sky8: u8, blk8: u8,
+) -> u64 {
+    let quads: u64 = 0u64
+    for ei in start..start + count {
+        let el = reg.elements[ei.to_u64()]
+        let faces: [BakedFace; 6] = [el.f_up, el.f_down, el.f_east, el.f_west, el.f_south, el.f_north]
+        for fdir in 0u32..6u32 {
+            let bf = faces[fdir.to_u64()]
+            if !bf.present { continue }
+            let (v0, v1, v2, v3) = element_face_corners(el, fdir)
+            let a = rotate_local_point(el, v0.0, v0.1, v0.2); let b = rotate_local_point(el, v1.0, v1.1, v1.2)
+            let c = rotate_local_point(el, v2.0, v2.1, v2.2); let d = rotate_local_point(el, v3.0, v3.1, v3.2)
+            let p0 = pose.transform_pt(a.0, a.1, a.2); let p1 = pose.transform_pt(b.0, b.1, b.2)
+            let p2 = pose.transform_pt(c.0, c.1, c.2); let p3 = pose.transform_pt(d.0, d.1, d.2)
+            let turn = (bf.tint_mode >> 6u8) & 3u8
+            let (q0, q1, q2, q3) = if turn == 1u8 { (p3, p0, p1, p2) } else if turn == 2u8 { (p2, p3, p0, p1) } else if turn == 3u8 { (p1, p2, p3, p0) } else { (p0, p1, p2, p3) }
+            let light = vanilla_entity_mix_light_f32(p0, p1, p2)
+            push_lit_quad(mut verts, mut inds, q0, q1, q2, q3, bf.u0, bf.v0, bf.u1, bf.v1, bf.tile_id, 6u32, PASS_CUTOUT, true, false,
+                255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+            for k in verts.len() - 4u64..verts.len() {
+                let v = verts[k]
+                v.packed_color = pack_vertex_color(255u8, 255u8, 255u8, light)
+                verts[k] = v
+            }
+            quads += 1u64
+        }
+    }
+    quads
+}
+
 /// `4 / atlasSize` for vanilla's 1024-wide block atlas.
 /// @derived net/minecraft/client/renderer/texture/TextureAtlasSprite.uvShrinkRatio
 const UV_SHRINK: f32 = 0.00390625f32
@@ -955,35 +1007,6 @@ pub fn light_as_entities(mut mesh: ChunkMesh) {
     }
 }
 
-/// Quads from `first` on, shaded as blocks, take an entity's two diffuse lights by their normal instead.
-/// @derived assets/minecraft/shaders/core/rendertype_entity_cutout.vsh
-priv fn light_quads_as_entity(mut verts: Vec<Vertex>, first: u64) {
-    let i = first
-    while i + 3u64 < verts.len() {
-        let (a, b, c) = (verts[i], verts[i + 1u64], verts[i + 2u64])
-        // A whole cube carries its shade in the fourth byte, any other box in its colour.
-        let apart = (a.packed_color >> 24u32) != 255u32
-        let was = if apart { 1.0f32 } else { face_directional_shade(a.packed_meta & 7u32) }
-        let lit = vanilla_entity_mix_light_f32((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z))
-        for k in i..i + 4u64 {
-            let v = verts[k]
-            let r = scale_channel(v.packed_color & 255u32, was, lit)
-            let g = scale_channel((v.packed_color >> 8u32) & 255u32, was, lit)
-            let bl = scale_channel((v.packed_color >> 16u32) & 255u32, was, lit)
-            v.packed_color = 0xff00_0000u32 | r | (g << 8u32) | (bl << 16u32)
-            verts[k] = v
-        }
-        i += 4u64
-    }
-}
-
-/// A colour channel with its block shade taken off (a face drawn without shade is already whole) and `lit` put on.
-priv fn scale_channel(c: u32, was: f32, lit: f32) -> u32 {
-    let whole = c.to_f32() / was
-    let v = (if whole > 255.0f32 { 255.0f32 } else { whole }) * lit + 0.5f32
-    if v > 255.0f32 { 255u32 } else { v.to_u32() }
-}
-
 /// Appends the baked model of `state_id` as part of an entity: meshed alone, then carried from the unit
 /// block at the origin through `pose` and lit with the entity's own light (`BlockRenderDispatcher.renderSingleBlock`).
 /// @derived net/minecraft/client/renderer/block/BlockRenderDispatcher.renderSingleBlock
@@ -1007,12 +1030,12 @@ priv fn append_single_block(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, at: (i64, i64, i64), sky8: u8, blk8: u8,
 ) -> u64 {
     if reg.model_for_state(state_id).shape_kind == SHAPE_BLOCK_ENTITY {
-        return emit_block_entity(mut verts, mut inds, state_id, pose, 0.0f32, sky8, blk8)
+        return emit_block_entity(mut verts, mut inds, state_id, pose, 0.0f32, BlockMotion.still(), sky8, blk8)
     }
     let chunk = Chunk.new_empty()
     chunk.set(at.0, at.1, at.2, state_id)
     let meshes = mesh_section_job(SectionMeshJob.alone(chunk), reg)
-    let parts: [ChunkMesh; 2] = [meshes.opaque, meshes.cutout]
+    let parts: [ChunkMesh; 3] = [meshes.opaque, meshes.cutout, meshes.translucent]
     let quads: u64 = 0u64
     for pi in 0u64..parts.len() {
         let base = verts.len().to_u32()
@@ -1025,7 +1048,6 @@ priv fn append_single_block(
             v.packed_meta = (v.packed_meta & 255u32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
             verts.push(v)
         }
-        light_quads_as_entity(mut verts, base.to_u64())
         for ii in 0u64..parts[pi].indices.len() { inds.push(parts[pi].indices[ii] + base) }
         // A block drawn as part of an entity takes the two diffuse lights by its normal, not a block's face shades.
         let q0 = base.to_u64()
