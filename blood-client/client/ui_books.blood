@@ -1,0 +1,147 @@
+/// Books: reading a written one, writing in a book and quill, and the one open on a lectern.
+/// @derived net/minecraft/client/gui/screens/inventory/BookViewScreen & BookEditScreen & LecternScreen
+namespace voxel_client
+
+pub const ITEM_ID_WRITABLE_BOOK: i32 = 1_091
+pub const ITEM_ID_WRITTEN_BOOK: i32 = 1_092
+
+pub fn is_book_screen(name: str) -> bool {
+    name == "BookViewScreen" || name == "BookEditScreen" || name == "LecternScreen"
+}
+
+/// The page `turned`'s "next"s and "prev"s leave a book of `pages` on, and how many it then has. Turning
+/// past the end of one being written adds a page.
+priv fn page_after(name: str, pages: u64, turned: [str]) -> (i32, i32) {
+    let count = if pages == 0u64 { 1 } else { pages.to_u32().to_i32() }
+    let page: i32 = 0
+    for i in 0u64..turned.len() {
+        if turned[i] == "next" {
+            if page + 1 < count { page += 1 } else if name == "BookEditScreen" { page += 1; count += 1 }
+        } else if turned[i] == "prev" && page > 0 {
+            page -= 1
+        }
+    }
+    (page, count)
+}
+
+/// The bytes `from..to` of `text`, cut between characters.
+priv fn piece(text: str, from: u64, to: u64) -> str {
+    let raw: [u8] = text
+    std.text.from_utf8_lossy(raw[from..to])
+}
+
+/// `Font.splitText` at the page's 114 pixels: lines break at spaces, or inside a word longer than a line.
+priv fn page_lines(text: str, reg: BakedRegistry) -> Vec<str> {
+    let lines: Vec<str> = []
+    let paragraphs = text.split("\n")
+    for p in 0u64..paragraphs.len() {
+        let words = paragraphs[p].split(" ")
+        let line = ""
+        for w in 0u64..words.len() {
+            let joined = if w == 0u64 || line.is_empty() { words[w].clone() } else { "${line} ${words[w]}" }
+            if ui_text_width(joined.clone(), reg) <= 114 { line = joined; continue }
+            if !line.is_empty() { lines.push(line.clone()) }
+            line = words[w].clone()
+            while ui_text_width(line.clone(), reg) > 114 {
+                let cut: u64 = 1u64
+                let raw: [u8] = line
+                let at: u64 = 1u64
+                while at < raw.len() {
+                    // Only between characters.
+                    if (raw[at] & 0xc0u8) != 0x80u8 {
+                        if ui_text_width(piece(line, 0u64, at), reg) > 114 { break }
+                        cut = at
+                    }
+                    at += 1u64
+                }
+                lines.push(piece(line, 0u64, cut))
+                line = piece(line, cut, raw.len())
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn ink(mut out: Vec<UiWidget>, x: i32, y: i32, text: str) {
+    out.push(UiWidget { kind: WIDGET_INK, x, y, w: 0, h: 9, text: text.clone(), active: false })
+}
+
+priv fn book_button(x: i32, w: i32, text: str, action: u8, opens: str) -> UiWidget {
+    UiWidget { kind: WIDGET_BUTTON, x, y: 196, w, h: 20, text: text.clone(), action, opens: opens.clone() }
+}
+
+/// The book open at `page` of `count`.
+pub fn book_page_widgets(name: str, pages: [str], page: i32, count: i32, gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let left = (gui_w - 192) / 2
+    let cx = gui_w / 2
+    let out: Vec<UiWidget> = []
+    out.push(UiWidget { kind: WIDGET_BOOK, x: left, y: 2, w: 192, h: 192, text: "", active: false })
+    if name == "BookViewScreen" {
+        out.push(book_button(cx - 100, 200, ui_lang(reg, "gui.done"), ACTION_DONE, ""))
+    } else if name == "BookEditScreen" {
+        // Signing has no screen yet.
+        out.push(book_button(cx - 100, 98, ui_lang(reg, "book.signButton"), ACTION_NONE, ""))
+        out.push(book_button(cx + 2, 98, ui_lang(reg, "gui.done"), ACTION_DONE, ""))
+    } else {
+        out.push(book_button(cx - 100, 98, ui_lang(reg, "gui.done"), ACTION_DONE, ""))
+        out.push(book_button(cx + 2, 98, ui_lang(reg, "lectern.take_book"), ACTION_TURN, "take"))
+    }
+    if page + 1 < count || name == "BookEditScreen" {
+        out.push(UiWidget { kind: WIDGET_PAGE_FORWARD, x: left + 116, y: 159, w: 23, h: 13, text: "", action: ACTION_TURN, opens: "next" })
+    }
+    if page > 0 {
+        out.push(UiWidget { kind: WIDGET_PAGE_BACKWARD, x: left + 43, y: 159, w: 23, h: 13, text: "", action: ACTION_TURN, opens: "prev" })
+    }
+    let number = ui_lang(reg, "book.pageIndicator").replace("%1$$s", "${page + 1}").replace("%2$$s", "${count}")
+    ink(mut out, left + 148 - ui_text_width(number.clone(), reg), 18, number)
+    let text = if page.to_u32().to_u64() < pages.len() { pages[page.to_u32().to_u64()].clone() } else { "" }
+    let lines = page_lines(text, reg)
+    let shown = if lines.len() > 14u64 { 14u64 } else { lines.len() }
+    for i in 0u64..shown { ink(mut out, left + 36, 32 + i.to_u32().to_i32() * 9, lines[i].clone()) }
+    if name == "BookEditScreen" {
+        // The cursor after the last character, shown before its first blink.
+        let last = lines.len() - 1u64
+        let end = if last < 14u64 { last } else { 13u64 }
+        ink(mut out, left + 36 + ui_text_width(lines[end].clone(), reg), 32 + end.to_u32().to_i32() * 9, "_")
+    }
+    out
+}
+
+/// A book screen's widgets after the page turns in `turned`, or `.None` for another screen.
+pub fn book_widgets(name: str, pages: [str], turned: [str], gui_w: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    if !is_book_screen(name) { return .None }
+    let (page, count) = page_after(name, pages.len(), turned)
+    .Some(book_page_widgets(name, pages, page, count, gui_w, reg))
+}
+
+/// A lectern's book, open where the server says.
+pub fn lectern_widgets(container: ContainerScreenState, gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let count = if container.lectern_pages.is_empty() { 1 } else { container.lectern_pages.len().to_u32().to_i32() }
+    let page = if container.lectern_page < 0 { 0 } else if container.lectern_page >= count { count - 1 } else { container.lectern_page }
+    book_page_widgets("LecternScreen", container.lectern_pages.view_of(), page, count, gui_w, reg)
+}
+
+/// The pages of the stacks a `ContainerSetContent` or `ContainerSetSlot` carries, by the slot each is in.
+pub fn read_set_content_books(payload: [u8]) -> Vec<(i32, Vec<str>)> {
+    let found: Vec<(i32, Vec<str>)> = []
+    let .Ok((_wid, p1)) = try mc_read_u8(payload, 0u64) else { return found }
+    let .Ok((_state, p2)) = try mc_read_varint(payload, p1) else { return found }
+    let .Ok((count, cur)) = try mc_read_varint(payload, p2) else { return found }
+    for slot in 0i32..count {
+        let .Ok((pages, next)) = try mc_read_wire_book_1211(payload, cur) else { break }
+        if pages.len() > 0u64 { found.push((slot, pages)) }
+        cur = next
+    }
+    found
+}
+
+pub fn read_set_slot_pages(payload: [u8]) -> Vec<str> {
+    let none: Vec<str> = []
+    let .Ok((_wid, p1)) = try mc_read_u8(payload, 0u64) else { return none }
+    let .Ok((_state, p2)) = try mc_read_varint(payload, p1) else { return none }
+    let .Ok((_slot, p3)) = try mc_read_i16_be(payload, p2) else { return none }
+    let .Ok((pages, _end)) = try mc_read_wire_book_1211(payload, p3) else { return none }
+    pages
+}
+
