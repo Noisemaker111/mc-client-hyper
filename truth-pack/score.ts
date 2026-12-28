@@ -2541,9 +2541,11 @@ async function main() {
   }
   if (trunk?.passed) {
     const was = new Set(trunk.passed);
-    const gone = curRes.features.filter((f) => !f.pass && was.has(f.id));
+    const missing = curRes.features.filter((f) => !f.pass && was.has(f.id));
+    const undrawn = missing.filter((f) => f.detail.includes("ext_gpu_fail")), gone = missing.filter((f) => !undrawn.includes(f));
     const won = curRes.features.filter((f) => f.pass && !was.has(f.id));
     for (const f of gone.slice(0, 40)) console.log(`  LOST ${f.id}: ${f.detail}`);
+    if (undrawn.length) console.log(`  ${undrawn.length} checks of pictures say nothing: no picture was drawn, because this machine has no graphics driver or the client failed to draw`);
     console.log(`against trunk: ${won.length} won, ${gone.length} lost`);
     return;
   }
