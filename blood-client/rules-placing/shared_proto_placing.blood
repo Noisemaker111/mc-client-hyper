@@ -1,0 +1,502 @@
+/// Copied by tools/share-server-rules.py from mc-hyper's blood-server/mc-proto/placing.blood: change it there.
+namespace mc_placing
+
+/// A click that puts a block down: the cell it goes into, the face clicked and where, from 0 to 1 within that cell, and
+/// how the player stands. `into` when that cell is the one clicked, and `held` the block in hand as it is to begin with.
+///
+/// @derived net/minecraft/world/item/context/BlockPlaceContext
+@derive(Copy)
+struct Placing {
+    pos: BlockPos
+    face: u64
+    hit: (f64, f64, f64)
+    yaw: f32
+    pitch: f32
+    sneaking: bool
+    into: bool
+    held: u32
+}
+
+/// @derived net/minecraft/world/phys/AABB.intersects
+priv fn any_meets(boxes: [Box], body: Box) -> bool {
+    for b in boxes {
+        let apart = false
+        for axis in 0u64..3u64 { if b.hi[axis] <= body.lo[axis] + 0.0000001 || b.lo[axis] >= body.hi[axis] - 0.0000001 { apart = true } }
+        if !apart { return true }
+    }
+    false
+}
+
+/// The click as it lands: in the cell clicked if what is there gives way, else in the one before the clicked face.
+/// `.None` when neither has room.
+///
+/// @derived net/minecraft/world/item/context/BlockPlaceContext.<init>
+/// @derived net/minecraft/world/item/context/BlockPlaceContext.canPlace
+fn lands_at(host: WorldHost, p: Placing) -> Option<Placing> {
+    let out: Placing = p
+    out.into = true
+    if makes_room(host, out, get_block_or_air(host, p.pos)) { return .Some(out) }
+    out.into = false
+    out.pos = step(p.pos, p.face)
+    out.hit = (p.hit.0 - (out.pos.x - p.pos.x).to_f64(), p.hit.1 - (out.pos.y - p.pos.y).to_f64(), p.hit.2 - (out.pos.z - p.pos.z).to_f64())
+    if makes_room(host, out, get_block_or_air(host, out.pos)) { .Some(out) } else { .None }
+}
+
+/// How the block `state`, whose rule is that of `class`, lies where it is put; `.None` where it does not go.
+///
+/// @derived net/minecraft/world/level/block/Block.getStateForPlacement
+fn lies(mut host: WorldHost, p: Placing, state: u32, class: str) -> Option<u32> {
+    let pos: BlockPos = p.pos
+    let here: u32 = get_block_or_air(host, pos)
+    let above: u32 = get_block_or_air(host, step(pos, UP))
+    let below: u32 = get_block_or_air(host, step(pos, DOWN))
+    let there: Fluid = fluid_of(here)
+    let deep: bool = there.kind == FLUID_WATER && there.amount == 8
+    let ahead: u64 = facing_ahead(p.yaw)
+    let looked: u64 = ways_looked(p.yaw, p.pitch)[0u64]
+    // Most of what can stand in water does so where a source is.
+    let wet: u32 = waterlogged(state, there.kind == FLUID_WATER && there.source)
+    match class {
+        "Block" | "PitcherCropBlock" => .Some(state),
+        "BarrierBlock" | "MangroveRootsBlock" | "SculkSensorBlock" | "SculkShriekerBlock" | "HeavyCoreBlock" | "WaterloggedTransparentBlock" | "HangingRootsBlock" => .Some(wet),
+        "BaseCoralPlantTypeBlock" | "ConduitBlock" => .Some(waterlogged(state, deep)),
+        "AbstractFurnaceBlock" | "BeehiveBlock" | "CarvedPumpkinBlock" | "ChiseledBookShelfBlock" | "EndPortalFrameBlock" | "GlazedTerracottaBlock" | "LoomBlock"
+        | "StonecutterBlock" | "VaultBlock" | "EnderChestBlock" | "LecternBlock" | "DiodeBlock" => .Some(shape_with(wet, "facing", side_name(opposite(ahead)))),
+        "RepeaterBlock" => {
+            let turned: u32 = shape_with(state, "facing", side_name(opposite(ahead)))
+            .Some(with_flag(turned, "locked", diode_sides(host, pos, turned) > 0))
+        },
+        "DecoratedPotBlock" | "CalibratedSculkSensorBlock" => .Some(shape_with(wet, "facing", side_name(ahead))),
+        "CampfireBlock" => {
+            let lit: u32 = with_flag(shape_with(wet, "facing", side_name(ahead)), "lit", !is_on(wet, "waterlogged"))
+            .Some(with_flag(lit, "signal_fire", short_name(below) == "hay_block"))
+        },
+        "AnvilBlock" => .Some(shape_with(state, "facing", side_name(clockwise(ahead)))),
+        "BarrelBlock" | "CommandBlock" | "DispenserBlock" | "PistonBaseBlock" => .Some(shape_with(state, "facing", way_name(opposite(looked)))),
+        "ObserverBlock" => .Some(shape_with(state, "facing", way_name(looked))),
+        "AmethystClusterBlock" | "LightningRodBlock" | "ShulkerBoxBlock" => .Some(shape_with(wet, "facing", way_name(p.face))),
+        "EndRodBlock" => {
+            let behind: u32 = get_block_or_air(host, step(pos, opposite(p.face)))
+            let mirrors: bool = same_kind(behind, state) && facing_of(behind) == p.face
+            .Some(shape_with(state, "facing", way_name(if mirrors { opposite(p.face) } else { p.face })))
+        },
+        "RotatedPillarBlock" | "InfestedRotatedPillarBlock" | "ChainBlock" => .Some(shape_with(wet, "axis", if p.face < NORTH { "y" } else if p.face < WEST { "z" } else { "x" })),
+        "BannerBlock" | "StandingSignBlock" => .Some(shape_with(wet, "rotation", sixteenth(p.yaw + 180.0f32))),
+        "SkullBlock" => .Some(with_flag(shape_with(state, "rotation", sixteenth(p.yaw)), "powered", has_signal(host, pos))),
+        "WallSkullBlock" => {
+            let powered: u32 = with_flag(state, "powered", has_signal(host, pos))
+            for way in ways_tried(p).view_of() {
+                if way >= NORTH && !makes_room(host, p, get_block_or_air(host, step(pos, way))) { return .Some(shape_with(powered, "facing", side_name(opposite(way)))) }
+            }
+            .None
+        },
+        "WallBannerBlock" | "WallSignBlock" | "WallTorchBlock" | "RedstoneWallTorchBlock" | "TripWireHookBlock" => leaning(host, p, wet, true),
+        "BaseCoralWallFanBlock" => leaning(host, p, waterlogged(state, deep), true),
+        "LadderBlock" => {
+            let clicked: u32 = get_block_or_air(host, step(pos, opposite(p.face)))
+            if !p.into && same_kind(clicked, state) && facing_of(clicked) == p.face { .None } else { leaning(host, p, wet, true) }
+        },
+        "CocoaBlock" => leaning(host, p, state, false),
+        "WallHangingSignBlock" => {
+            for way in ways_tried(p).view_of() {
+                if way < NORTH || same_axis(way, p.face) { continue }
+                let turned: u32 = shape_with(wet, "facing", side_name(opposite(way)))
+                if can_go(host, DIM_OVERWORLD, pos, turned) { return .Some(turned) }
+            }
+            .None
+        },
+        "CeilingHangingSignBlock" => {
+            let along_z: bool = ahead == NORTH || ahead == SOUTH
+            let attached: bool = !hangs_flat(host, above) || p.sneaking
+            if !p.sneaking && short_name(above).ends_with("_hanging_sign") {
+                let turn: i32 = number_prop(above, "rotation")
+                let theirs: str = shape_prop(above, "facing")
+                let lines_up: bool = if theirs != "" { (side_of(theirs) < WEST) == along_z } else { turn % 4 == 0 && (turn % 8 == 0) == along_z }
+                if lines_up { attached = false }
+            }
+            let turn: str = if attached { sixteenth(p.yaw + 180.0f32) } else { "${((yaw_quadrant(p.yaw) + 2u64) % 4u64) * 4u64}" }
+            .Some(shape_with(with_flag(wet, "attached", attached), "rotation", turn))
+        },
+        "BambooStalkBlock" => {
+            if there.kind != 0u8 || !supported_at(host, DIM_OVERWORLD, pos, state) { return .None }
+            if short_name(below) == "bamboo_sapling" { return .Some(aged(state, 0)) }
+            if same_kind(below, state) { return .Some(aged(state, if number_prop(below, "age") > 0 { 1 } else { 0 })) }
+            .Some(if same_kind(above, state) { aged(state, number_prop(above, "age")) } else { block_named("bamboo_sapling") })
+        },
+        "BaseRailBlock" => .Some(shape_with(wet, "shape", if ahead == WEST || ahead == EAST { "east_west" } else { "north_south" })),
+        "BedBlock" => if makes_room(host, p, get_block_or_air(host, step(pos, ahead))) { .Some(shape_with(state, "facing", side_name(ahead))) } else { .None },
+        "BellBlock" => bell_lies(host, p, state, ahead),
+        "BigDripleafBlock" => {
+            let on: str = short_name(below)
+            let toward: str = if on == "big_dripleaf" || on == "big_dripleaf_stem" { shape_prop(below, "facing") } else { side_name(opposite(ahead)) }
+            .Some(shape_with(wet, "facing", toward))
+        },
+        "CandleBlock" | "SeaPickleBlock" | "TurtleEggBlock" | "PinkPetalsBlock" | "SnowLayerBlock" => {
+            if same_kind(here, state) {
+                let (count, most): (str, i32) = if pile_of(here) is .Some(c) { (c, 4) } else { ("layers", 8) }
+                return .Some(shape_with(here, count, "${std.num.min(most, number_prop(here, count) + 1)}"))
+            }
+            .Some(if class == "PinkPetalsBlock" { shape_with(wet, "facing", side_name(opposite(ahead))) } else { wet })
+        },
+        "ChestBlock" => {
+            let toward: u64 = opposite(ahead)
+            if p.sneaking {
+                // Sneaking, it joins only the chest clicked.
+                let partner: u64 = if p.face >= NORTH { chest_candidate(host, DIM_OVERWORLD, pos, wet, opposite(p.face)) } else { NO_SIDE }
+                if partner == NO_SIDE || same_axis(partner, p.face) { return .Some(shape_with(wet, "facing", side_name(toward))) }
+                return .Some(shape_with(shape_with(wet, "facing", side_name(partner)), "type", if counter_clockwise(partner) == opposite(p.face) { "right" } else { "left" }))
+            }
+            .Some(chest_placement(host, DIM_OVERWORLD, pos, shape_with(wet, "facing", side_name(toward))))
+        },
+        "ChorusPlantBlock" => .Some(chorus_connections(host, DIM_OVERWORLD, pos, state)),
+        "ConcretePowderBlock" => .Some(if there.kind == FLUID_WATER { hard_concrete(state) } else { hardened_powder(host, pos, state) ?? state }),
+        "CoralBlock" => {
+            if !coral_is_wet(host, pos, state) { tick_later(mut host, pos, state, 60i64 + java_next_int(mut host.dice, 40).to_i64(), 0i8) }
+            .Some(state)
+        },
+        "CrafterBlock" => {
+            let front: u64 = opposite(looked)
+            let top: u64 = if front == DOWN { opposite(ahead) } else if front == UP { ahead } else { UP }
+            .Some(with_flag(shape_with(state, "orientation", "${way_name(front)}_${way_name(top)}"), "triggered", has_signal(host, pos)))
+        },
+        "DirtPathBlock" | "FarmBlock" => .Some(if supported_at(host, DIM_OVERWORLD, pos, state) { state } else { block_named("dirt") }),
+        "DoorBlock" => {
+            if pos.y >= dim_max_y(host.tick_sched.dim) || !makes_room(host, p, above) { return .None }
+            let open: bool = has_signal(host, pos) || has_signal(host, step(pos, UP))
+            let hinge: str = door_hinge(host, DIM_OVERWORLD, pos, ahead, p.hit.0, p.hit.2)
+            .Some(with_flag(with_flag(shape_with(shape_with(state, "facing", side_name(ahead)), "hinge", hinge), "powered", open), "open", open))
+        },
+        "DoublePlantBlock" | "SmallDripleafBlock" => {
+            if pos.y >= dim_max_y(host.tick_sched.dim) || !makes_room(host, p, above) { return .None }
+            // A dripleaf's own rule takes running water for water too.
+            .Some(if class == "SmallDripleafBlock" { shape_with(waterlogged(state, there.kind == FLUID_WATER), "facing", side_name(opposite(ahead))) } else { state })
+        },
+        "FaceAttachedHorizontalDirectionalBlock" => {
+            for way in ways_tried(p).view_of() {
+                let on: str = if way == UP { "ceiling" } else if way == DOWN { "floor" } else { "wall" }
+                let turned: u32 = shape_with(shape_with(state, "face", on), "facing", side_name(if way < NORTH { ahead } else { opposite(way) }))
+                if supported_at(host, DIM_OVERWORLD, pos, turned) { return .Some(turned) }
+            }
+            .None
+        },
+        "FenceBlock" | "IronBarsBlock" | "WallBlock" => .Some(updated_shape(host, DIM_OVERWORLD, pos, wet, NO_SIDE)),
+        "StairBlock" => {
+            let turned: u32 = shape_with(shape_with(wet, "facing", side_name(ahead)), "half", if on_top(p) { "top" } else { "bottom" })
+            .Some(updated_shape(host, DIM_OVERWORLD, pos, turned, NO_SIDE))
+        },
+        "FenceGateBlock" => {
+            let open: bool = has_signal(host, pos)
+            let turned: u32 = with_flag(with_flag(shape_with(state, "facing", side_name(ahead)), "open", open), "powered", open)
+            .Some(updated_shape(host, DIM_OVERWORLD, pos, turned, NO_SIDE))
+        },
+        "GrowingPlantBlock" | "KelpBlock" => {
+            if class == "KelpBlock" && !deep { return .None }
+            let tip: str = short_name(state)
+            let on: str = short_name(if tip == "kelp" || tip == "twisting_vines" { above } else { below })
+            if on == tip || on == "${tip}_plant" { return .Some(block_named("${tip}_plant")) }
+            .Some(aged(state, java_next_int(mut host.dice, 25)))
+        },
+        "HopperBlock" => .Some(shape_with(state, "facing", way_name(if p.face < NORTH { DOWN } else { opposite(p.face) }))),
+        "HugeMushroomBlock" => {
+            let out: u32 = state
+            for side in DOWN..(EAST + 1u64) { out = with_flag(out, way_name(side), !same_kind(get_block_or_air(host, step(pos, side)), state)) }
+            .Some(out)
+        },
+        "JigsawBlock" => .Some(shape_with(state, "orientation", "${way_name(p.face)}_${way_name(if p.face < NORTH { opposite(ahead) } else { UP })}")),
+        "LanternBlock" => {
+            for way in ways_tried(p).view_of() {
+                let hung: u32 = with_flag(wet, "hanging", way == UP)
+                if way < NORTH && supported_at(host, DIM_OVERWORLD, pos, hung) { return .Some(hung) }
+            }
+            .None
+        },
+        "LeavesBlock" => {
+            let near: i32 = 7
+            for way in DOWN..(EAST + 1u64) { near = std.num.min(near, log_distance(get_block_or_air(host, step(pos, way))) + 1) }
+            .Some(shape_with(with_flag(wet, "persistent", true), "distance", "$near"))
+        },
+        "MangrovePropaguleBlock" => .Some(aged(wet, 4)),
+        "MultifaceBlock" => {
+            let more: bool = same_kind(here, state)
+            for way in ways_tried(p).view_of() {
+                if more && is_on(here, way_name(way)) || !clings_to(host, get_block_or_air(host, step(pos, way)), way) { continue }
+                return .Some(with_flag(if more { here } else { wet }, way_name(way), true))
+            }
+            .None
+        },
+        "NoteBlock" => .Some(shape_with(state, "instrument", note_tune(host, pos))),
+        "PointedDripstoneBlock" => {
+            let wanted: str = if p.pitch < 0.0f32 { "down" } else { "up" }
+            let other: str = if wanted == "up" { "down" } else { "up" }
+            let way: str = if dripstone_survives(host, DIM_OVERWORLD, pos, wanted) { wanted } else { other }
+            if !dripstone_survives(host, DIM_OVERWORLD, pos, way) { return .None }
+            .Some(shape_with(shape_with(wet, "vertical_direction", way), "thickness", drip_thickness(host, DIM_OVERWORLD, pos, way, !p.sneaking)))
+        },
+        "RedStoneWireBlock" => .Some(wire_connections(host, DIM_OVERWORLD, pos, wire_cross(state))),
+        "RedstoneLampBlock" => .Some(with_flag(state, "lit", has_signal(host, pos))),
+        "ScaffoldingBlock" => .Some(scaffold_form(host, DIM_OVERWORLD, pos, wet, scaffold_distance(host, DIM_OVERWORLD, pos))),
+        "SeagrassBlock" => if deep { .Some(state) } else { .None },
+        "SlabBlock" => if same_kind(here, state) { .Some(with_flag(shape_with(here, "type", "double"), "waterlogged", false)) } else { .Some(shape_with(wet, "type", if on_top(p) { "top" } else { "bottom" })) },
+        "SnowyDirtBlock" => .Some(shaped_by_kind(mut host, pos, ACTS_SNOWY_DIRT, state, UP, above) ?? state),
+        "TrapDoorBlock" => {
+            let side: bool = !p.into && p.face >= NORTH
+            let turned: u32 = shape_with(wet, "facing", side_name(if side { p.face } else { opposite(ahead) }))
+            let high: bool = if side { p.hit.1 > 0.5 } else { p.face != UP }
+            let open: bool = has_signal(host, pos)
+            .Some(with_flag(with_flag(shape_with(turned, "half", if high { "top" } else { "bottom" }), "open", open), "powered", open))
+        },
+        "TripWireBlock" => {
+            let out: u32 = state
+            for side in NORTH..(EAST + 1u64) { out = shaped_by_kind(mut host, pos, ACTS_TRIPWIRE, out, side, get_block_or_air(host, step(pos, side))) ?? out }
+            .Some(out)
+        },
+        "VineBlock" => {
+            let more: bool = same_kind(here, state)
+            let out: u32 = if more { here } else { state }
+            for way in ways_tried(p).view_of() {
+                if way == DOWN || more && is_on(here, way_name(way)) || !vine_face_held(host, DIM_OVERWORLD, pos, state, way) { continue }
+                return .Some(with_flag(out, way_name(way), true))
+            }
+            if more { .Some(out) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Which row of the table an item has.
+///
+/// @derived net/minecraft/world/item/BlockItem.getBlock
+priv fn placing_row(item: i32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = PLACING_ITEM.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        let there: i32 = PLACING_ITEM[mid].to_i32()
+        if there == item { return .Some(mid) }
+        if there < item { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// What the item of `row` puts down for a click that has landed, and where; `.None` when it does not go there.
+/// `master` for a creative operator, the only one who may place command blocks and their like.
+///
+/// @derived net/minecraft/world/item/BlockItem.getPlacementState
+/// @derived net/minecraft/world/item/StandingAndWallBlockItem.getPlacementState
+/// @derived net/minecraft/world/item/HangingSignItem.canPlace
+/// @derived net/minecraft/world/item/GameMasterBlockItem.getPlacementState
+fn put_down(mut host: WorldHost, landed: Placing, row: u64, master: bool) -> Option<(Placing, u32)> {
+    let how: str = nth_word(PLACING_CLASSES, PLACING_HOW[row].to_u64())
+    let class: str = nth_word(PLACING_CLASSES, PLACING_LIES[row].to_u64())
+    let block: u32 = PLACING_BLOCK[row].to_u32()
+    if how == "GameMasterBlockItem" && !master { return .None }
+    if how == "ScaffoldingBlockItem" {
+        let .Some(end) = scaffold_end(host, landed) else { return .None }
+        let .Some(state) = lies(mut host, end, block, class) else { return .None }
+        return .Some((end, state))
+    }
+    if PLACING_WALL[row] == 0u16 {
+        let .Some(state) = lies(mut host, landed, block, class) else { return .None }
+        return if supported_at(host, DIM_OVERWORLD, landed.pos, state) { .Some((landed, state)) } else { .None }
+    }
+    let onto: u64 = if how == "HangingSignItem" { UP } else { DOWN }
+    let wall: Option<u32> = lies(mut host, landed, PLACING_WALL[row].to_u32(), nth_word(PLACING_CLASSES, PLACING_WALL_LIES[row].to_u64()))
+    for way in ways_tried(landed).view_of() {
+        if way == opposite(onto) { continue }
+        let form: Option<u32> = if way == onto { lies(mut host, landed, block, class) } else { wall }
+        if form is .Some(state) && can_go(host, DIM_OVERWORLD, landed.pos, state) { return .Some((landed, state)) }
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
+priv fn waterlogged(state: u32, wet: bool) -> u32 { if shape_prop(state, "waterlogged") == "" { state } else { with_flag(state, "waterlogged", wet) } }
+
+/// The ways a block tries to lean, nearest look first; against the block clicked before all of them.
+///
+/// @derived net/minecraft/world/item/context/BlockPlaceContext.getNearestLookingDirections
+priv fn ways_tried(p: Placing) -> Vec<u64> {
+    let first: u64 = opposite(p.face)
+    let out: Vec<u64> = if p.into { [] } else { [first] }
+    for way in ways_looked(p.yaw, p.pitch) { if p.into || way != first { out.push(way) } }
+    out
+}
+
+/// A bell stands on a floor, hangs from a ceiling, or from the wall clicked, from two walls if there are two.
+///
+/// @derived net/minecraft/world/level/block/BellBlock.getStateForPlacement
+priv fn bell_lies(host: WorldHost, p: Placing, state: u32, ahead: u64) -> Option<u32> {
+    let tries: Vec<(u64, str)> = if p.face < NORTH {
+        [(ahead, if p.face == DOWN { "ceiling" } else { "floor" })]
+    } else {
+        let both: bool = sturdy(host, get_block_or_air(host, step(p.pos, p.face)), opposite(p.face)) && sturdy(host, get_block_or_air(host, step(p.pos, opposite(p.face))), p.face)
+        let floor: bool = sturdy(host, get_block_or_air(host, step(p.pos, DOWN)), UP)
+        [(opposite(p.face), if both { "double_wall" } else { "single_wall" }), (opposite(p.face), if floor { "floor" } else { "ceiling" })]
+    }
+    for (way, hung) in tries.view_of() {
+        let turned: u32 = shape_with(shape_with(state, "facing", side_name(way)), "attachment", hung)
+        if supported_at(host, DIM_OVERWORLD, p.pos, turned) { return .Some(turned) }
+    }
+    .None
+}
+
+/// The way someone turned to `yaw` faces, up and down left out.
+///
+/// @derived net/minecraft/core/Direction.fromYRot
+fn facing_ahead(yaw: f32) -> u64 {
+    let ways: [u64; 4] = [SOUTH, WEST, NORTH, EAST]
+    ways[yaw_quadrant(yaw)]
+}
+
+/// Whether a sign's chains meet a face that fills the cell above.
+///
+/// @derived net/minecraft/world/level/block/Block.isFaceFull
+priv fn hangs_flat(host: WorldHost, above: u32) -> bool { !vanilla_passable(above) && face_fills(host, above) }
+
+/// `state` turned the first way, of those a player looks along, in which something holds it; `off` for one that faces off
+/// what it hangs on, as a torch does and cocoa does not.
+///
+/// @derived net/minecraft/world/level/block/WallTorchBlock.getStateForPlacement
+priv fn leaning(host: WorldHost, p: Placing, state: u32, off: bool) -> Option<u32> {
+    for way in ways_tried(p).view_of() {
+        if way < NORTH { continue }
+        let turned: u32 = shape_with(state, "facing", side_name(if off { opposite(way) } else { way }))
+        if supported_at(host, DIM_OVERWORLD, p.pos, turned) { return .Some(turned) }
+    }
+    .None
+}
+
+/// Whether what stands at a cell gives way to the block in hand: grass and water to anything, a slab or a candle to
+/// another of its own.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canBeReplaced
+/// @derived net/minecraft/world/level/block/SlabBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/SnowLayerBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/CandleBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/SeaPickleBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/PinkPetalsBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/ScaffoldingBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/MultifaceBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/GlowLichenBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/SculkVeinBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/VineBlock.canBeReplaced
+/// @derived net/minecraft/world/level/block/GrowingPlantBodyBlock.canBeReplaced
+fn makes_room(host: WorldHost, p: Placing, state: u32) -> bool {
+    if state.to_u64() >= VANILLA_1211_STATE_COUNT { return gives_place(host, state) }
+    let more: bool = p.held != AIR_STATE && same_kind(p.held, state)
+    let kind: u16 = update_kind(state)
+    if kind == ACTS_SCAFFOLDING { return more }
+    if kind == ACTS_MULTIFACE { return !more || faces_left(state, DOWN) }
+    if kind == ACTS_VINE { return faces_left(state, UP) }
+    if state_prop(state, "layers") is .Some(deep) {
+        if !more || deep == "8" { return deep == "1" }
+        return !p.into || p.face == UP
+    }
+    let half: str = shape_prop(state, "type")
+    if half == "double" { return false }
+    if half == "top" || half == "bottom" {
+        if !more || !p.into { return more }
+        let high: bool = p.hit.1 > 0.5
+        return if half == "bottom" { p.face == UP || high && p.face >= NORTH } else { p.face == DOWN || !high && p.face >= NORTH }
+    }
+    if more {
+        return !p.sneaking && pile_of(state) is .Some(count) && number_prop(state, count) < 4
+    }
+    gives_place(host, state) && short_name(state) != "pitcher_crop"
+}
+
+/// Whether a slab, stair or the like goes to the upper half.
+///
+/// @derived net/minecraft/world/level/block/SlabBlock.getStateForPlacement
+priv fn on_top(p: Placing) -> bool { p.face == DOWN || p.face != UP && p.hit.1 > 0.5 }
+
+/// What a block that stands several to a cell counts them by.
+///
+/// @derived net/minecraft/world/level/block/CandleBlock.CANDLES
+priv fn pile_of(state: u32) -> Option<str> {
+    for count in ["candles", "pickles", "eggs", "flower_amount"] { if shape_prop(state, count) != "" { return .Some(count.clone()) } }
+    .None
+}
+
+/// Scaffolding used on scaffolding goes on the end of it: up, or the way the player faces when they click the top.
+/// `.None` when there is no room within seven blocks.
+///
+/// @derived net/minecraft/world/item/ScaffoldingBlockItem.updatePlacementContext
+priv fn scaffold_end(host: WorldHost, p: Placing) -> Option<Placing> {
+    if update_kind(get_block_or_air(host, p.pos)) != ACTS_SCAFFOLDING {
+        return if scaffold_distance(host, DIM_OVERWORLD, p.pos) == 7u64 { .None } else { .Some(p) }
+    }
+    let way: u64 = if p.sneaking { p.face } else if p.face == UP { facing_ahead(p.yaw) } else { UP }
+    let out: Placing = p
+    out.face = way
+    out.into = true
+    out.pos = step(p.pos, way)
+    let along: u64 = 0u64
+    while along < 7u64 && out.pos.y >= dim_min_y(host.tick_sched.dim) && out.pos.y <= dim_max_y(host.tick_sched.dim) {
+        let state: u32 = get_block_or_air(host, out.pos)
+        if update_kind(state) != ACTS_SCAFFOLDING { return if makes_room(host, out, state) { .Some(out) } else { .None } }
+        out.pos = step(out.pos, way)
+        if way >= NORTH { along += 1u64 }
+    }
+    .None
+}
+
+/// Which of sixteen turns `yaw` is nearest to, as signs, banners and heads count them.
+///
+/// @derived net/minecraft/world/level/block/state/properties/RotationSegment.convertToSegment
+priv fn sixteenth(yaw: f32) -> str {
+    let turns: i64 = std.f64.floor(yaw.to_f64() / 22.5 + 0.5).to_i64()
+    "${((turns % 16i64) + 16i64) % 16i64}"
+}
+
+/// The six ways from the one a player looks most along to the one behind them.
+///
+/// @derived net/minecraft/core/Direction.orderedByNearest
+priv fn ways_looked(yaw: f32, pitch: f32) -> [u64; 6] {
+    let tilt: f64 = pitch.to_f64() * 0.017453292519943295
+    let turn: f64 = 0.0 - yaw.to_f64() * 0.017453292519943295
+    let up_down: f64 = std.f64.sin(tilt)
+    let level: f64 = std.f64.cos(tilt)
+    let east_west: f64 = std.f64.sin(turn)
+    let south_north: f64 = std.f64.cos(turn)
+    let x: u64 = if east_west > 0.0 { EAST } else { WEST }
+    let y: u64 = if up_down < 0.0 { UP } else { DOWN }
+    let z: u64 = if south_north > 0.0 { SOUTH } else { NORTH }
+    let ax: f64 = std.f64.abs(east_west) * level
+    let ay: f64 = std.f64.abs(up_down)
+    let az: f64 = std.f64.abs(south_north) * level
+    let (a, b, c): (u64, u64, u64) = if ax > az {
+        if ay > ax { (y, x, z) } else if az > ay { (x, z, y) } else { (x, y, z) }
+    } else if ay > az {
+        (y, z, x)
+    } else if ax > ay {
+        (z, x, y)
+    } else {
+        (z, y, x)
+    }
+    [a, b, c, opposite(c), opposite(b), opposite(a)]
+}
+
+/// @derived net/minecraft/world/level/block/Block.isFaceFull
+priv fn face_fills(host: WorldHost, state: u32) -> bool {
+    let boxes: Vec<Box> = []
+    push_boxes(mut boxes, host.books.pack.facts, state, BlockPos { x: 0, y: 0, z: 0 }, false)
+    let covered: f64 = 0.0
+    for b in boxes.view_of() { if b.lo[1u64] <= 0.0 { covered += (b.hi[0u64] - b.lo[0u64]) * (b.hi[2u64] - b.lo[2u64]) } }
+    covered >= 0.999999
+}
+
+/// @derived net/minecraft/world/level/block/MultifaceBlock.hasAnyVacantFace
+priv fn faces_left(state: u32, from: u64) -> bool {
+    for side in from..(EAST + 1u64) { if !is_on(state, way_name(side)) { return true } }
+    false
+}
+
+/// Vanilla's four horizontal facings in yaw order: south, west, north, east.
+///
+/// @derived net/minecraft/core/Direction.fromYRot
+fn yaw_quadrant(yaw: f32) -> u64 {
+    let turns: i64 = std.f64.floor(yaw.to_f64() / 90.0 + 0.5).to_i64()
+    (((turns % 4i64) + 4i64) % 4i64).to_u64()
+}

@@ -1,0 +1,117 @@
+/// Copied by tools/share-server-rules.py from mc-hyper's blood-server/mc-proto/block_kinds.blood: change it there.
+namespace mc_placing
+
+/// What the neighbour on `side`, now `other`, makes of a block whose class has a rule of its own; `.None` for one shaped
+/// by what holds it.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+priv fn shaped_by_kind(mut host: WorldHost, pos: BlockPos, kind: u16, state: u32, side: u64, other: u32) -> Option<u32> {
+    if kind == ACTS_CHORUS_PLANT {
+        let joins: bool = same_kind(other, state) || update_kind(other) == ACTS_CHORUS_FLOWER || side == DOWN && short_name(other) == "end_stone"
+        return .Some(with_flag(state, way_name(side), joins))
+    }
+    if kind < ACTS_RAIL { return .None }
+    if kind == ACTS_SNOWY_DIRT {
+        // Before 1.13 the player's own game worked out the snow.
+        if side != UP || host.begun_in < NAMED_SINCE { return .Some(state) }
+        let on: str = short_name(other)
+        return .Some(with_flag(state, "snowy", on == "snow" || on == "snow_block" || on == "powder_snow"))
+    }
+    if kind == ACTS_CAMPFIRE { return .Some(if side == DOWN { with_flag(state, "signal_fire", short_name(other) == "hay_block") } else { state }) }
+    if kind == ACTS_BRUSHABLE {
+        tick_later(mut host, pos, state, 2i64, 0i8)
+        return .Some(state)
+    }
+    if kind == ACTS_HUGE_MUSHROOM { return .Some(if same_kind(other, state) { with_flag(state, way_name(side), false) } else { state }) }
+    if is_live_coral(kind) {
+        if kind != ACTS_CORAL_BLOCK && side == coral_root(kind, state) && !supported_at(host, DIM_OVERWORLD, pos, state) { return .Some(AIR_STATE) }
+        coral_dries(mut host, pos, state)
+        return .Some(state)
+    }
+    if kind == ACTS_BIG_DRIPLEAF {
+        if side == DOWN && !supported_at(host, DIM_OVERWORLD, pos, state) { return .Some(AIR_STATE) }
+        return .Some(if side == UP && same_kind(other, state) { as_was("big_dripleaf_stem", state) } else { state })
+    }
+    if kind == ACTS_TRIPWIRE {
+        if side < NORTH { return .Some(state) }
+        let joins: bool = same_kind(other, state) || update_kind(other) == ACTS_HOOK && facing_of(other) == opposite(side)
+        return .Some(with_flag(state, way_name(side), joins))
+    }
+    if kind == ACTS_ATTACHED_STEM && side == facing_of(state) {
+        let melon: bool = short_name(state) == "attached_melon_stem"
+        if short_name(other) != (if melon { "melon" } else { "pumpkin" }) { return .Some(aged(block_named(if melon { "melon_stem" } else { "pumpkin_stem" }), 7)) }
+    }
+    if kind == ACTS_PORTAL {
+        let along_x: bool = shape_prop(state, "axis") == "x"
+        let across: bool = side >= NORTH && (side == NORTH || side == SOUTH) == along_x
+        return .Some(if across || same_kind(other, state) || portal_is_whole(host, DIM_OVERWORLD, pos, along_x) { state } else { AIR_STATE })
+    }
+    .None
+}
+
+/// @derived net/minecraft/world/level/block/BaseCoralPlantTypeBlock.tryScheduleDieTick
+priv fn coral_dries(mut host: WorldHost, pos: BlockPos, state: u32) {
+    if !coral_is_wet(host, pos, state) { tick_later(mut host, pos, state, 60i64 + java_next_int(mut host.dice, 40).to_i64(), 0i8) }
+}
+
+/// @derived net/minecraft/world/level/block/BaseCoralPlantTypeBlock.scanForWater
+priv fn coral_is_wet(host: WorldHost, pos: BlockPos, state: u32) -> bool {
+    if stands_in_water(state) { return true }
+    for side in DOWN..(EAST + 1u64) { if fluid_of(get_block_or_air(host, step(pos, side))).kind == FLUID_WATER { return true } }
+    false
+}
+
+/// The side a coral, or a dripleaf, is held from.
+///
+/// @derived net/minecraft/world/level/block/CoralWallFanBlock.updateShape
+priv fn coral_root(kind: u16, state: u32) -> u64 { if kind == ACTS_CORAL_WALL_FAN { opposite(facing_of(state)) } else { DOWN } }
+
+/// @derived net/minecraft/world/level/block/BaseCoralPlantTypeBlock
+priv fn is_live_coral(kind: u16) -> bool { kind >= ACTS_CORAL_BLOCK && kind <= ACTS_CORAL_WALL_FAN }
+
+/// Whether the light at `pos` is at least `need`, counting `dimmed` off the sky's. Light is followed back from `pos` to
+/// what gives it, no further than `need` lets it come.
+///
+/// @derived net/minecraft/world/level/LevelReader.getRawBrightness
+pub fn lit_to(host: WorldHost, dim: u8, pos: BlockPos, need: i32, dimmed: i32) -> bool {
+    if need <= 0 { return true }
+    let sky: bool = dim == DIM_OVERWORLD && host.tick_sched.dim == DIM_OVERWORLD
+    let cells: Vec<LitCell> = [LitCell { pos, lost: 0 }]
+    let at: u64 = 0u64
+    while at < cells.len() {
+        let cell: LitCell = cells[at]
+        at += 1u64
+        let here: u32 = peek(host, dim, cell.pos)
+        if host.light_props.shines(here) - cell.lost >= need { return true }
+        if sky && 15 - dimmed - cell.lost >= need && open_to_sky(host, dim, cell.pos) { return true }
+        for side in DOWN..(EAST + 1u64) {
+            let beside: BlockPos = step(cell.pos, side)
+            let .Some(loss) = host.light_props.lost(peek(host, dim, beside), here, opposite(side).to_u32()) else { continue }
+            let lost: i32 = cell.lost + std.num.max(loss, 1)
+            if 15 - lost < need { continue }
+            let known: bool = for i in 0u64..cells.len() { if cells[i].pos == beside && cells[i].lost <= lost { break true } } else { false }
+            if !known { cells.push(LitCell { pos: beside, lost }) }
+        }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/BlockAndTintGetter.getBrightness
+priv struct LitCell {
+    pos: BlockPos
+    lost: i32
+}
+
+/// Whether the sky's full light comes straight down to `pos`, through glass or not.
+///
+/// @derived net/minecraft/world/level/lighting/SkyLightSectionStorage.getLightValue
+priv fn open_to_sky(host: WorldHost, dim: u8, pos: BlockPos) -> bool {
+    let top: i32 = host.surface_y_at(pos.x, pos.z)
+    let at: BlockPos = pos
+    while at.y < top {
+        let over: BlockPos = step(at, UP)
+        if host.light_props.lost(peek(host, dim, over), peek(host, dim, at), 0u32) != .Some(0) { return false }
+        at = over
+    }
+    host.light_props.lost(AIR_STATE, peek(host, dim, at), 0u32) == .Some(0)
+}

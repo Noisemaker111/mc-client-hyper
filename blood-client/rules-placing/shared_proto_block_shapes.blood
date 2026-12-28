@@ -1,0 +1,73 @@
+/// Copied by tools/share-server-rules.py from mc-hyper's blood-server/mc-proto/block_shapes.blood: change it there.
+namespace mc_placing
+
+/// @derived net/minecraft/world/phys/AABB
+@derive(Copy, Eq, Show)
+pub struct Box {
+    pub lo: [f64; 3]
+    pub hi: [f64; 3]
+}
+
+/// Adds the boxes of `state` at `pos` to `out`: those a player aims at, or those that stop them.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getCollisionShape
+priv fn push_boxes(mut out: Vec<Box>, mods: ModFacts, state: u32, pos: BlockPos, aimed: bool) {
+    if mods.of(state) is .Some(f) {
+        let off: (f64, f64) = if f.shifts { off_middle(state, pos) } else { (0.0, 0.0) }
+        for b in mods.shape(if aimed { f.aimed } else { f.solid }) { out.push(shifted(b, [pos.x.to_f64() + off.0, pos.y.to_f64(), pos.z.to_f64() + off.1])) }
+        return
+    }
+    let word: u32 = shape_word(state)
+    let shape: u64 = (if aimed { word & 32767u32 } else { word >> 16u32 }).to_u64()
+    let first: u64 = SHAPE_FIRST_BOX[shape].to_u64()
+    let end: u64 = SHAPE_FIRST_BOX[shape + 1u64].to_u64()
+    if first == end { return }
+    let off: (f64, f64) = if word & 32768u32 != 0u32 { off_middle(state, pos) } else { (0.0, 0.0) }
+    let at: [f64; 3] = [pos.x.to_f64() + off.0, pos.y.to_f64(), pos.z.to_f64() + off.1]
+    for i in first..end {
+        let b = Box { lo: at, hi: at }
+        for axis in 0u64..3u64 {
+            b.lo[axis] += ((SHAPE_BOXES[i] >> axis * 10u64 & 1023u64).to_i64() - 256i64).to_f64() / 64.0
+            b.hi[axis] += ((SHAPE_BOXES[i] >> axis * 10u64 + 30u64 & 1023u64).to_i64() - 256i64).to_f64() / 64.0
+        }
+        out.push(b)
+    }
+}
+
+/// How far flowers and the like stand from the middle of their place, east and south.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$Properties.offsetType
+priv fn off_middle(state: u32, pos: BlockPos) -> (f64, f64) {
+    let low: i64 = pos.x.to_i64() * 3129871i64
+    let x: i64 = ((low & 4294967295i64) ^ 2147483648i64) - 2147483648i64
+    let mixed: i64 = x ^ pos.z.to_i64().wrapping_mul(116129781i64)
+    let seed: i64 = mixed.wrapping_mul(mixed).wrapping_mul(42317861i64).wrapping_add(mixed.wrapping_mul(11i64)) >> 16i64
+    let most: f64 = if state_name(state) == "minecraft:pointed_dripstone" { 0.125 } else { 0.25 }
+    let east: f64 = ((seed & 15i64).to_f64() / 15.0 - 0.5) * 0.5
+    let south: f64 = ((seed >> 8i64 & 15i64).to_f64() / 15.0 - 0.5) * 0.5
+    (std.f64.max(-most, std.f64.min(east, most)), std.f64.max(-most, std.f64.min(south, most)))
+}
+
+/// The word of a state: its aimed shape, bit 15 for one off the middle, its solid shape from bit 16.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getShape
+priv fn shape_word(number: u32) -> u32 {
+    let state: u16 = vanilla_state(number)
+    let lo: u64 = 0u64
+    let hi: u64 = SHAPE_BLOCK_START.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        if SHAPE_BLOCK_START[mid] <= state { lo = mid } else { hi = mid }
+    }
+    SHAPE_WORDS[SHAPE_BLOCK_WORDS[lo].to_u64() + (state - SHAPE_BLOCK_START[lo]).to_u64()]
+}
+
+/// @derived net/minecraft/world/phys/AABB.move
+priv fn shifted(b: Box, by: [f64; 3]) -> Box {
+    let out: Box = b
+    for axis in 0u64..3u64 {
+        out.lo[axis] += by[axis]
+        out.hi[axis] += by[axis]
+    }
+    out
+}

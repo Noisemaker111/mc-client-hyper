@@ -1,0 +1,38 @@
+/// Copied by tools/share-server-rules.py from mc-hyper's blood-server/mc-proto/block_updates.blood: change it there.
+namespace mc_placing
+
+/// What a note block at `pos` plays: the head on it, or else the block under it.
+///
+/// @derived net/minecraft/world/level/block/NoteBlock.setInstrument
+pub fn note_tune(host: WorldHost, pos: BlockPos) -> str {
+    let above: str = tune_of(get_block_or_air(host, step(pos, UP)))
+    if above.ends_with("+") { return above[0u64..above.len() - 1u64].clone() }
+    let below: str = tune_of(get_block_or_air(host, step(pos, DOWN)))
+    if below.ends_with("+") { "harp" } else { below }
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.is
+priv fn same_kind(a: u32, b: u32) -> bool {
+    // A mod's block has none of the game's own rules, so any other state of it is a new block here.
+    if std.num.max(a, b).to_u64() >= VANILLA_1211_STATE_COUNT { return a == b }
+    state_block_idx(a) == state_block_idx(b)
+}
+
+/// Schedules a tick for the block at `pos`, unless it already waits for one.
+///
+/// @derived net/minecraft/world/level/LevelAccessor.scheduleTick
+pub fn tick_later(mut host: WorldHost, pos: BlockPos, state: u32, delay: i64, priority: i8) {
+    let block: u32 = state_block_idx(state).to_u32()
+    let _ = host.tick_sched.schedule_for(host.world_age + delay, priority, pos, TICK_KIND_BLOCK, block)
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.instrument
+priv fn tune_of(state: u32) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = NOTE_RUN_START.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if NOTE_RUN_START[mid] <= state { lo = mid } else { hi = mid }
+    }
+    nth_word(NOTE_TUNES_1211, NOTE_RUN_TUNE[lo].to_u64())
+}

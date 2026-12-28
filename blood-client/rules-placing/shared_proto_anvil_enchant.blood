@@ -1,0 +1,51 @@
+/// Copied by tools/share-server-rules.py from mc-hyper's blood-server/mc-proto/anvil_enchant.blood: change it there.
+namespace mc_placing
+
+/// A random source: Java's own generator by its seed, or one of the world's named sequences.
+///
+/// @derived net/minecraft/util/RandomSource
+@derive(Copy)
+pub struct JavaRandom {
+    pub seed: u64
+    pub named: Option<Xoroshiro128PlusPlus> = .None
+}
+
+/// @derived net/minecraft/util/RandomSource.nextInt
+pub fn java_next_int(mut r: JavaRandom, bound: i32) -> i32 {
+    if r.named is .Some(at) {
+        let drawn: u32 = at.next_int_bound(bound.to_u32())
+        r.named = .Some(at)
+        return drawn.to_i32()
+    }
+    let wide: u64 = bound.to_i64().to_u64()
+    if wide & (wide - 1u64) == 0u64 { return ((wide * next_bits(mut r, 31u64)) >> 31u64).to_u32().to_i32() }
+    loop {
+        let bits: u64 = next_bits(mut r, 31u64)
+        let value: u64 = bits % wide
+        // The last partial block of 31-bit values is drawn again.
+        if bits - value + (wide - 1u64) <= 0x7FFFFFFFu64 { return value.to_u32().to_i32() }
+    }
+}
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.setSeed
+pub fn JavaRandom.new(seed: i32) -> JavaRandom { JavaRandom.from_long(seed.to_i64()) }
+
+/// @derived net/minecraft/world/level/levelgen/LegacyRandomSource.setSeed
+@overflow(wrap)
+pub fn JavaRandom.from_long(seed: i64) -> JavaRandom { JavaRandom { seed: (seed.to_u64() ^ JAVA_MULT) & JAVA_MASK } }
+
+/// @derived net/minecraft/world/level/levelgen/BitRandomSource.next
+@overflow(wrap)
+priv fn next_bits(mut r: JavaRandom, bits: u64) -> u64 {
+    if r.named is .Some(at) {
+        let drawn: u64 = at.next_bits(bits)
+        r.named = .Some(at)
+        return drawn
+    }
+    r.seed = (r.seed * JAVA_MULT + 0xBu64) & JAVA_MASK
+    r.seed >> (48u64 - bits)
+}
+
+priv const JAVA_MASK: u64 = 0xFFFFFFFFFFFFu64
+
+priv const JAVA_MULT: u64 = 0x5DEECE66Du64
