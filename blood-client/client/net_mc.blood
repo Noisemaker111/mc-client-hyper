@@ -1082,6 +1082,31 @@ pub fn apply_set_entity_data_packet(
             cur = after
             continue
         }
+        // What an illager or villager is doing: `Mob.DATA_MOB_FLAGS_ID` (15, aggressive is 4), `Raider.IS_CELEBRATING`
+        // (16), `Pillager.IS_CHARGING_CROSSBOW` and `SpellcasterIllager.DATA_SPELL_CASTING_ID` (17), and
+        // `AbstractVillager.DATA_UNHAPPY_COUNTER` (17).
+        let illager = etype == ENTITY_TYPE_PILLAGER || etype == ENTITY_TYPE_VINDICATOR || etype == ENTITY_TYPE_EVOKER || etype == ENTITY_TYPE_ILLUSIONER
+        let trader = etype == ENTITY_TYPE_VILLAGER || etype == ENTITY_TYPE_WANDERING_TRADER
+        if !is_self && p1 < payload.len() && ((illager && ((idx == 15u8 && ser == 0) || (idx == 16u8 && ser == 8) || (idx == 17u8 && (ser == 8 || ser == 0))))
+            || (trader && idx == 17u8 && ser == 1)) {
+            let (bit, on) = if trader { (0x08u8, payload[p1] != 0u8) }
+                else if idx == 15u8 { (0x40u8, (payload[p1] & 0x04u8) != 0u8) }
+                else if idx == 16u8 { (0x01u8, payload[p1] != 0u8) }
+                else if ser == 8 { (0x02u8, payload[p1] != 0u8) }
+                else { (0x04u8, payload[p1] != 0u8) }
+            let after = if trader {
+                let .Ok((_, p2)) = try mc_read_varint(payload, p1) else { break }
+                p2
+            } else { p1 + 1u64 }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.mob_flags = (e1.mob_flags & (0xffu8 ^ bit)) | (if on { bit } else { 0u8 })
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = after
+            continue
+        }
         // `Turtle.HAS_EGG` (18).
         if !is_self && etype == ENTITY_TYPE_TURTLE && idx == 18u8 && ser == 8 && p1 < payload.len() {
             if world.entities.lookup(eid) is .Some(e0) {

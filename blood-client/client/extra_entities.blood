@@ -642,69 +642,10 @@ priv fn emit_slime(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity
     emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, sky8, blk8)
 }
 
-/// Emits Illagers (`Pillager`, `Vindicator`, `Evoker`, `Witch`) or `Piglin`/`PiglinBrute` or `ArmorStand`.
-/// @derived net/minecraft/client/model/IllagerModel & PiglinModel & ArmorStandModel
+/// Emits the `ArmorStand`, the one humanoid left here.
 priv fn emit_humanoid_extra(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
-    let et = ent.entity_type
-    let is_illager_or_witch = et == ENTITY_TYPE_PILLAGER || et == ENTITY_TYPE_VINDICATOR || et == ENTITY_TYPE_EVOKER || et == ENTITY_TYPE_WITCH
-    let p = extra_root_pose(ent, if is_illager_or_witch { 0.9375f32 } else { 1.0f32 })
-    if et == ENTITY_TYPE_ARMOR_STAND { return emit_armor_stand(mut verts, mut inds, ent, sky8, blk8) }
-    let (sx, sy) = if et == ENTITY_TYPE_PILLAGER {
-        (ENTITY_SHEET_PILLAGER_X, ENTITY_SHEET_PILLAGER_Y)
-    } else if et == ENTITY_TYPE_VINDICATOR {
-        (ENTITY_SHEET_VINDICATOR_X, ENTITY_SHEET_VINDICATOR_Y)
-    } else if et == ENTITY_TYPE_EVOKER {
-        (ENTITY_SHEET_EVOKER_X, ENTITY_SHEET_EVOKER_Y)
-    } else {
-        (ENTITY_SHEET_WITCH_X, ENTITY_SHEET_WITCH_Y)
-    }
-    let body_boxes: [[i32; 8]; 5] = [
-        [0, 0, -4, -10, -4, 8, 10, 8],
-        [24, 0, -1, -3, -6, 2, 4, 2],
-        [16, 20, -4, 0, -3, 8, 12, 6],
-        [0, 22, -4, 12, -2, 4, 12, 4],
-        [0, 22, 0, 12, -2, 4, 12, 4],
-    ]
-    let q = emit_box_list(mut verts, mut inds, p, body_boxes, sx, sy, sky8, blk8)
-    q += emit_still_model(mut verts, mut inds, illager_robe_layer_definition(), p, sx, sy, sky8, blk8)
-    if et == ENTITY_TYPE_PILLAGER {
-        // `IllagerModel.createBodyLayer`: `right_arm`/`left_arm` at `texOffs(40, 46)` (Pillager holds crossbow).
-        if ent.main_item.to_u32().to_u64().to_i32() == ITEM_ID_CROSSBOW {
-            let (rx, ry, lx, ly) = crossbow_hold((ent.head_yaw_deg - ent.yaw_deg) * 0.0174532925f32, ent.pitch_deg * 0.0174532925f32)
-            let right = p.mul(Pose4.translation(-5.0f32 / 16.0f32, 2.0f32 / 16.0f32, 0.0f32)).mul(Pose4.rot_y(ry)).mul(Pose4.rot_x(rx))
-            let left = p.mul(Pose4.translation(5.0f32 / 16.0f32, 2.0f32 / 16.0f32, 0.0f32)).mul(Pose4.rot_y(ly)).mul(Pose4.rot_x(lx))
-            q += emit_extra_uv_box(mut verts, mut inds, right, [40, 46, -3, -2, -2, 4, 12, 4], sx, sy, sky8, blk8, false)
-            q += emit_extra_uv_box(mut verts, mut inds, left, [40, 46, -1, -2, -2, 4, 12, 4], sx, sy, sky8, blk8, true)
-        } else {
-            let arm_boxes: [[i32; 8]; 2] = [
-                [40, 46, -8, 0, -2, 4, 12, 4],
-                [40, 46, 4, 0, -2, 4, 12, 4],
-            ]
-            q += emit_box_list(mut verts, mut inds, p, arm_boxes, sx, sy, sky8, blk8)
-        }
-    } else {
-        // Exact `VillagerModel.createBodyModel` (bc 247..333) / `IllagerModel` crossed `arms`:
-        // `PartPose.offsetAndRotation(0, 3, -1, -0.75f, 0, 0)` with `(44, 22)` sleeves + `(40, 38)` crossed center.
-        // @derived net/minecraft/client/model/VillagerModel.createBodyModel
-        let ap = p.mul(Pose4.translation(0.0f32, 3.0f32 / 16.0f32, -1.0f32 / 16.0f32)).mul(Pose4.rot_x(-0.75f32))
-        q += emit_extra_uv_box(mut verts, mut inds, ap, [44, 22, -8, -2, -2, 4, 8, 4], sx, sy, sky8, blk8, false)
-        q += emit_extra_uv_box(mut verts, mut inds, ap, [44, 22, 4, -2, -2, 4, 8, 4], sx, sy, sky8, blk8, true)
-        q += emit_extra_uv_box(mut verts, mut inds, ap, [40, 38, -4, 2, -2, 8, 4, 4], sx, sy, sky8, blk8, false)
-    }
-    if et == ENTITY_TYPE_WITCH {
-        // Exact Vanilla 1.21.1 `WitchModel.createBodyLayer` villager coat + 4-tier chained tilted hat (`witch.png` 64x128)
-        // @derived net/minecraft/client/model/WitchModel.createBodyLayer
-        q += emit_extra_uv_box(mut verts, mut inds, p, [0, 38, -4, 0, -3, 8, 20, 6], sx, sy, sky8, blk8, false)
-        let h1 = p.mul(Pose4.translation(-5.0f32 / 16.0f32, -10.03125f32 / 16.0f32, -5.0f32 / 16.0f32))
-        q += emit_extra_uv_box(mut verts, mut inds, h1, [0, 64, 0, 0, 0, 10, 2, 10], sx, sy, sky8, blk8, false)
-        let h2 = h1.mul(Pose4.translation(1.75f32 / 16.0f32, -4.0f32 / 16.0f32, 2.0f32 / 16.0f32)).mul(Pose4.rot_x(-0.05235988f32)).mul(Pose4.rot_z(0.02617994f32))
-        q += emit_extra_uv_box(mut verts, mut inds, h2, [0, 76, 0, 0, 0, 7, 4, 7], sx, sy, sky8, blk8, false)
-        let h3 = h2.mul(Pose4.translation(1.75f32 / 16.0f32, -4.0f32 / 16.0f32, 2.0f32 / 16.0f32)).mul(Pose4.rot_x(-0.10471976f32)).mul(Pose4.rot_z(0.05235988f32))
-        q += emit_extra_uv_box(mut verts, mut inds, h3, [0, 87, 0, 0, 0, 4, 4, 4], sx, sy, sky8, blk8, false)
-        let h4 = h3.mul(Pose4.translation(1.75f32 / 16.0f32, -2.0f32 / 16.0f32, 2.0f32 / 16.0f32)).mul(Pose4.rot_x(-0.20943952f32)).mul(Pose4.rot_z(0.10471976f32))
-        q += emit_extra_uv_box(mut verts, mut inds, h4, [0, 95, 0, 0, 0, 1, 2, 1], sx, sy, sky8, blk8, false)
-    }
-    q
+    if ent.entity_type == ENTITY_TYPE_ARMOR_STAND { return emit_armor_stand(mut verts, mut inds, ent, sky8, blk8) }
+    0u64
 }
 
 /// Emits Hoglin, Guardian/ElderGuardian, Shulker, Armadillo, Panda, Llama, Goat, SnowGolem, Wolf, Fox, Bee, Cat.

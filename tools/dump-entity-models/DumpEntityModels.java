@@ -14,6 +14,7 @@ public final class DumpEntityModels {
         "silverfish", "endermite", "blaze", "phantom", "vex", "guardian", "strider", "hoglin", "ghast",
         "magma_cube", "wither", "shulker", "piglin", "piglin_brute", "zombified_piglin", "squid", "glow_squid",
         "wolf", "cat", "ocelot", "fox", "goat", "rabbit", "bee", "llama", "llama#decor",
+        "villager", "wandering_trader", "witch", "pillager", "vindicator", "evoker", "illusioner",
         "dolphin", "cod", "salmon", "tadpole", "turtle", "tropical_fish_small", "tropical_fish_large",
         "tropical_fish_small#pattern", "tropical_fish_large#pattern",
     };

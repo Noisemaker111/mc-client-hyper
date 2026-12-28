@@ -1,0 +1,171 @@
+/// Villagers, the wandering trader, witches and illagers, from vanilla's own model layers.
+namespace voxel_client
+
+pub const ENTITY_TYPE_ILLUSIONER: i32 = 55
+
+/// `LivingEntity.getAttackAnim` after `updateSwingTime`.
+priv fn attack_of(ent: RemoteEntity) -> f32 {
+    let swung: f32 = if ent.swinging && ent.swing_tick > 0u8 { (ent.swing_tick.to_u32().to_f32() - 1.0f32) / 6.0f32 } else { 0.0f32 }
+    if swung < 1.0f32 { swung } else { 0.0f32 }
+}
+
+/// The arms `IllagerModel.setupAnim` shows for what an illager is doing (`AbstractIllager.getArmPose`).
+/// @derived net/minecraft/client/model/IllagerModel.setupAnim & AnimationUtils
+priv fn pose_illager(layer: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32) {
+    let g = gait(ent)
+    let pi: f32 = 3.1415927f32
+    turn_part(layer, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    let step = std.f32.cos(g.swing * 0.6662f32) * g.amount
+    pitch_part(layer, mut poses, "right_arm", -step)
+    pitch_part(layer, mut poses, "left_arm", step)
+    pitch_part(layer, mut poses, "right_leg", step * 0.7f32)
+    pitch_part(layer, mut poses, "left_leg", -step * 0.7f32)
+    // Only the illusioner wears a hat.
+    if ent.entity_type != ENTITY_TYPE_ILLUSIONER { hide_part(layer, mut poses, "hat") }
+
+    let casting = (ent.mob_flags & 0x04u8) != 0u8
+    let aggressive = (ent.mob_flags & 0x40u8) != 0u8
+    let celebrating = (ent.mob_flags & 0x01u8) != 0u8
+    let armed = ent.main_item != 0u16
+    let crossbow = ent.main_item.to_u32().to_u64().to_i32() == ITEM_ID_CROSSBOW
+    let et = ent.entity_type
+    let attack = attack_of(ent)
+    let f = std.f32.sin(attack * pi)
+    let g2 = std.f32.sin((1.0f32 - (1.0f32 - attack) * (1.0f32 - attack)) * pi)
+    let roll = std.f32.cos(age * 0.09f32) * 0.05f32 + 0.05f32
+    let nod = std.f32.sin(age * 0.067f32) * 0.05f32
+    let crossed = false
+    if et == ENTITY_TYPE_PILLAGER && (ent.mob_flags & 0x02u8) != 0u8 {
+        turn_part(layer, mut poses, "right_arm", -0.97079635f32, -0.8f32, 0.0f32)
+        turn_part(layer, mut poses, "left_arm", -0.97079635f32, 0.4f32, 0.0f32)
+    } else if et == ENTITY_TYPE_PILLAGER && crossbow {
+        let (rx, ry, lx, ly) = crossbow_hold(g.head_y, g.head_x)
+        turn_part(layer, mut poses, "right_arm", rx, ry, 0.0f32)
+        turn_part(layer, mut poses, "left_arm", lx, ly, 0.0f32)
+    } else if aggressive && (et == ENTITY_TYPE_PILLAGER || et == ENTITY_TYPE_VINDICATOR) {
+        if armed {
+            // `AnimationUtils.swingWeaponDown`, right handed.
+            turn_part(layer, mut poses, "right_arm",
+                -1.8849558f32 + std.f32.cos(age * 0.09f32) * 0.15f32 + f * 2.2f32 - g2 * 0.4f32 + nod, pi / 20.0f32, roll)
+            turn_part(layer, mut poses, "left_arm",
+                std.f32.cos(age * 0.19f32) * 0.5f32 + f * 1.2f32 - g2 * 0.4f32 - nod, -pi / 20.0f32, -roll)
+        } else {
+            let reach = -pi / 1.5f32 + f * 1.2f32 - g2 * 0.4f32
+            turn_part(layer, mut poses, "right_arm", reach + nod, -(0.1f32 - f * 0.6f32), roll)
+            turn_part(layer, mut poses, "left_arm", reach - nod, 0.1f32 - f * 0.6f32, -roll)
+        }
+    } else if casting {
+        let wave = std.f32.cos(age * 0.6662f32) * 0.25f32
+        place_part(layer, mut poses, "right_arm", -5.0f32, 2.0f32, 0.0f32)
+        place_part(layer, mut poses, "left_arm", 5.0f32, 2.0f32, 0.0f32)
+        turn_part(layer, mut poses, "right_arm", wave, 0.0f32, pi * 0.75f32)
+        turn_part(layer, mut poses, "left_arm", wave, 0.0f32, -pi * 0.75f32)
+    } else if aggressive && et == ENTITY_TYPE_ILLUSIONER {
+        turn_part(layer, mut poses, "right_arm", -pi / 2.0f32 + g.head_x, -0.1f32 + g.head_y, 0.0f32)
+        turn_part(layer, mut poses, "left_arm", -0.9424779f32 + g.head_x, g.head_y - 0.4f32, pi / 2.0f32)
+    } else if celebrating {
+        let wave = std.f32.cos(age * 0.6662f32) * 0.05f32
+        place_part(layer, mut poses, "right_arm", -5.0f32, 2.0f32, 0.0f32)
+        place_part(layer, mut poses, "left_arm", 5.0f32, 2.0f32, 0.0f32)
+        turn_part(layer, mut poses, "right_arm", wave, 0.0f32, 2.670354f32)
+        turn_part(layer, mut poses, "left_arm", wave, 0.0f32, -pi * 0.75f32)
+    } else {
+        crossed = et != ENTITY_TYPE_PILLAGER
+    }
+    if crossed {
+        hide_part(layer, mut poses, "right_arm")
+        hide_part(layer, mut poses, "left_arm")
+    } else {
+        hide_part(layer, mut poses, "arms")
+    }
+}
+
+/// `VillagerModel.setupAnim` and `WitchModel`'s twitching nose.
+/// @derived net/minecraft/client/model/VillagerModel.setupAnim & WitchModel.setupAnim
+priv fn pose_villager(layer: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32) {
+    let g = gait(ent)
+    if (ent.mob_flags & 0x08u8) != 0u8 {
+        turn_part(layer, mut poses, "head", 0.4f32, g.head_y, 0.3f32 * std.f32.sin(0.45f32 * age))
+    } else {
+        turn_part(layer, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    }
+    let step = std.f32.cos(g.swing * 0.6662f32) * 0.7f32 * g.amount
+    pitch_part(layer, mut poses, "right_leg", step)
+    pitch_part(layer, mut poses, "left_leg", -step)
+    if ent.entity_type != ENTITY_TYPE_WITCH { return }
+    let ticks = ent.age.to_f32() + 1.0f32
+    let pace = 0.01f32 * (ent.entity_id % 10).to_f32()
+    let d2r: f32 = 0.0174532925f32
+    if ent.main_item != 0u16 {
+        place_part(layer, mut poses, "nose", 0.0f32, 1.0f32, -1.5f32)
+        turn_part(layer, mut poses, "nose", -0.9f32, 0.0f32, std.f32.cos(ticks * pace) * 2.5f32 * d2r)
+    } else {
+        turn_part(layer, mut poses, "nose", std.f32.sin(ticks * pace) * 4.5f32 * d2r, 0.0f32, std.f32.cos(ticks * pace) * 2.5f32 * d2r)
+    }
+}
+
+/// `VillagerProfessionLayer` over a villager: the biome's clothes, the profession's, then the level badge. A
+/// profession's hat replaces the biome's head.
+/// @derived net/minecraft/client/renderer/entity/layers/VillagerProfessionLayer.render
+priv fn villager_clothes(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, root: Pose4, age: f32, sky8: u8, blk8: u8) -> u64 {
+    let kind = ent.villager_look & 15u8
+    let prof = ent.villager_prof & 15u8
+    let type_hat_full = kind == 1u8 || kind == 4u8
+    let prof_hat_full = prof == VILLAGER_PROF_FARMER || prof == VILLAGER_PROF_FISHERMAN || prof == VILLAGER_PROF_FLETCHER
+        || prof == VILLAGER_PROF_LIBRARIAN || prof == VILLAGER_PROF_SHEPHERD
+    let type_hat = !(prof_hat_full || (prof == VILLAGER_PROF_BUTCHER && type_hat_full))
+    let l = MODEL_VILLAGER
+    let poses = model_poses(l)
+    pose_villager(l, ent, mut poses, age)
+    if !type_hat { hide_part(l, mut poses, "head") }
+    let (tx, ty) = villager_type_sheet_origin(kind)
+    let q = render_model(mut verts, mut inds, l, root, poses, model_sheet(tx, ty, 64u32, 64u32), sky8, blk8)
+    if ent.baby { return q }
+    if villager_prof_sheet_origin(prof) is .Some((ox, oy)) {
+        let worn = model_poses(l)
+        pose_villager(l, ent, mut worn, age)
+        q += render_model(mut verts, mut inds, l, root, worn, model_sheet(ox, oy, 64u32, 64u32), sky8, blk8)
+        if prof != VILLAGER_PROF_NITWIT {
+            let badged = model_poses(l)
+            pose_villager(l, ent, mut badged, age)
+            let (bx, by) = villager_badge_sheet_origin(ent.villager_look >> 4u8)
+            q += render_model(mut verts, mut inds, l, root, badged, model_sheet(bx, by, 64u32, 64u32), sky8, blk8)
+        }
+    }
+    q
+}
+
+pub fn is_villager_model(et: i32) -> bool {
+    et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_WANDERING_TRADER || et == ENTITY_TYPE_WITCH
+        || et == ENTITY_TYPE_PILLAGER || et == ENTITY_TYPE_VINDICATOR || et == ENTITY_TYPE_EVOKER || et == ENTITY_TYPE_ILLUSIONER
+}
+
+pub fn emit_villager_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8) -> u64 {
+    let et = ent.entity_type
+    // Every one is drawn at 15/16, and a young villager at half that.
+    let size: f32 = if ent.baby && et == ENTITY_TYPE_VILLAGER { 0.46875f32 } else { 0.9375f32 }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), (0.0f32, 0.0f32, 0.0f32))
+    if et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_WANDERING_TRADER || et == ENTITY_TYPE_WITCH {
+        let l = if et == ENTITY_TYPE_VILLAGER { MODEL_VILLAGER } else if et == ENTITY_TYPE_WITCH { MODEL_WITCH } else { MODEL_WANDERING_TRADER }
+        let sheet = if et == ENTITY_TYPE_VILLAGER { model_sheet(ENTITY_SHEET_VILLAGER_X, ENTITY_SHEET_VILLAGER_Y, 64u32, 64u32) }
+            else if et == ENTITY_TYPE_WITCH { model_sheet(ENTITY_SHEET_WITCH_X, ENTITY_SHEET_WITCH_Y, 64u32, 128u32) }
+            else { model_sheet(ENTITY_SHEET_WANDERING_TRADER_X, ENTITY_SHEET_WANDERING_TRADER_Y, 64u32, 64u32) }
+        let poses = model_poses(l)
+        pose_villager(l, ent, mut poses, age)
+        let q = render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)
+        if et != ENTITY_TYPE_VILLAGER { return q }
+        return q + villager_clothes(mut verts, mut inds, ent, root, age, sky8, blk8)
+    }
+    let (l, sheet) = if et == ENTITY_TYPE_PILLAGER {
+        (MODEL_PILLAGER, model_sheet(ENTITY_SHEET_PILLAGER_X, ENTITY_SHEET_PILLAGER_Y, 64u32, 64u32))
+    } else if et == ENTITY_TYPE_VINDICATOR {
+        (MODEL_VINDICATOR, model_sheet(ENTITY_SHEET_VINDICATOR_X, ENTITY_SHEET_VINDICATOR_Y, 64u32, 64u32))
+    } else if et == ENTITY_TYPE_EVOKER {
+        (MODEL_EVOKER, model_sheet(ENTITY_SHEET_EVOKER_X, ENTITY_SHEET_EVOKER_Y, 64u32, 64u32))
+    } else {
+        (MODEL_ILLUSIONER, variant_sheet(54u32, 64u32, 64u32))
+    }
+    let poses = model_poses(l)
+    pose_illager(l, ent, mut poses, age)
+    render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)
+}

@@ -4,7 +4,7 @@ namespace voxel_client
 
 /// One part's pose this frame, in model pixels and radians.
 @derive(Copy, Eq)
-priv struct ModelPose {
+struct ModelPose {
     x: f32
     y: f32
     z: f32
@@ -14,7 +14,7 @@ priv struct ModelPose {
     hidden: bool
 }
 
-priv fn model_poses(layer: u64) -> Vec<ModelPose> {
+fn model_poses(layer: u64) -> Vec<ModelPose> {
     let (first, count) = MODEL_LAYER_PARTS[layer]
     let out: Vec<ModelPose> = Vec.with_capacity(count.to_u64())
     for i in first.to_u64()..(first + count).to_u64() {
@@ -35,7 +35,7 @@ priv fn model_part(layer: u64, name: str) -> u64 {
 
 /// The texture a layer is drawn with: its place and size in the atlas.
 @derive(Copy, Eq)
-priv struct ModelSheet {
+struct ModelSheet {
     x: u32
     y: u32
     w: u32
@@ -44,11 +44,11 @@ priv struct ModelSheet {
     tint: (u8, u8, u8)
 }
 
-priv fn model_sheet(x: u32, y: u32, w: u32, h: u32) -> ModelSheet { ModelSheet { x, y, w, h, tint: (255u8, 255u8, 255u8) } }
+fn model_sheet(x: u32, y: u32, w: u32, h: u32) -> ModelSheet { ModelSheet { x, y, w, h, tint: (255u8, 255u8, 255u8) } }
 
 /// `ModelPart.render`: every part under its parent's pose, each polygon as vanilla baked it.
 /// @derived net/minecraft/client/model/geom/ModelPart.render
-priv fn render_model(
+fn render_model(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: u64, root: Pose4, poses: Vec<ModelPose>,
     sheet: ModelSheet, sky8: u8, blk8: u8,
 ) -> u64 {
@@ -64,6 +64,7 @@ priv fn render_model_apart(
 ) -> u64 {
     let (first, count) = MODEL_LAYER_PARTS[layer]
     let world: Vec<Pose4> = Vec.with_capacity(count.to_u64())
+    let unseen: Vec<bool> = Vec.with_capacity(count.to_u64())
     let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
     let quads: u64 = 0u64
     let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
@@ -76,7 +77,8 @@ priv fn render_model_apart(
         let p = poses[i]
         let pose = above.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
         world.push(pose)
-        if p.hidden { continue }
+        unseen.push(p.hidden || (parent >= 0 && unseen[parent.to_u64()]))
+        if unseen[i] { continue }
         for q in quad.to_u64()..(quad + n).to_u64() {
             let at = q * 20u64
             let c: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
@@ -101,7 +103,7 @@ priv fn render_model_apart(
 /// `LivingEntityRenderer.render`: stand at the entity, turn to the body, flip into model space, apply the
 /// renderer's own `scale`, then drop by the model's feet height.
 /// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render
-priv fn model_root(ent: RemoteEntity, yaw_deg: f32, pitch_deg: f32, scale: (f32, f32, f32), shift: (f32, f32, f32)) -> Pose4 {
+fn model_root(ent: RemoteEntity, yaw_deg: f32, pitch_deg: f32, scale: (f32, f32, f32), shift: (f32, f32, f32)) -> Pose4 {
     let d2r: f32 = 0.0174532925f32
     living_turn(ent, yaw_deg)
         .mul(Pose4.rot_x(pitch_deg * d2r))
@@ -137,14 +139,14 @@ priv fn ride(layer: u64, mut poses: Vec<ModelPose>, rider: str, under: str, slid
     poses[at] = p
 }
 
-priv fn turn_part(layer: u64, mut poses: Vec<ModelPose>, name: str, xr: f32, yr: f32, zr: f32) {
+fn turn_part(layer: u64, mut poses: Vec<ModelPose>, name: str, xr: f32, yr: f32, zr: f32) {
     let at = model_part(layer, name)
     let p = poses[at]
     p.xr = xr; p.yr = yr; p.zr = zr
     poses[at] = p
 }
 
-priv fn place_part(layer: u64, mut poses: Vec<ModelPose>, name: str, x: f32, y: f32, z: f32) {
+fn place_part(layer: u64, mut poses: Vec<ModelPose>, name: str, x: f32, y: f32, z: f32) {
     let at = model_part(layer, name)
     let p = poses[at]
     p.x = x; p.y = y; p.z = z
@@ -157,7 +159,7 @@ pub fn is_model_mob(et: i32) -> bool {
         || et == ENTITY_TYPE_HOGLIN || et == ENTITY_TYPE_ZOGLIN || et == ENTITY_TYPE_GHAST || et == ENTITY_TYPE_MAGMA_CUBE
         || et == ENTITY_TYPE_WITHER || et == ENTITY_TYPE_SHULKER || et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE
         || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN || et == ENTITY_TYPE_SQUID || et == ENTITY_TYPE_GLOW_SQUID
-        || is_animal_model(et)
+        || is_animal_model(et) || is_villager_model(et)
 }
 
 /// Gives `over` the pose of `under`, as `ModelPart.copyFrom` does for clothes over a limb.
@@ -397,5 +399,6 @@ pub fn emit_vanilla_model_mob(
         // A glow squid lights itself.
         return .Some(render_model(mut verts, mut inds, l, root, model_poses(l), model_sheet(sx, sy, 64u32, 32u32), sky8, if glow { 255u8 } else { blk8 }))
     }
+    if is_villager_model(et) { return .Some(emit_villager_model(mut verts, mut inds, ent, age, sky8, blk8)) }
     emit_animal_model(mut verts, mut inds, ent, age, wet, sky8, blk8)
 }
