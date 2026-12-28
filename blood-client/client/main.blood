@@ -1192,6 +1192,12 @@ priv fn step_hotbar_selection(current: u32, hotbar_key: u32, scroll_delta: i32) 
     (next, false)
 }
 
+/// The screen that is up: the book being written in, or else the menu `name`.
+priv fn screen_widgets(draft: BookDraft, author: str, name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions, turned: Vec<str>) -> Option<Vec<UiWidget>> {
+    if draft.open { return .Some(draft.widgets(author, gui_w, reg)) }
+    menu_widgets(name, words, gui_w, gui_h, scroll, reg, video, turned)
+}
+
 /// Interactive native Win32 desktop client connected live to a Minecraft 1.21.1 server
 /// with 100% real Mojang 1.21.1 assets, 3-pass rendering, sky/sun/clouds, and real Mojang HUD.
 priv fn run_interactive_window_client(
@@ -1298,7 +1304,9 @@ priv fn run_interactive_window_client(
     let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now());
     if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
     sounds.ready("weather.rain")
-    let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let draft = BookDraft.closed(); let author = username.clone(); let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
+    let draft = BookDraft.closed()
+    let author: str = username.clone()
+    let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
     let eye_clock = EyeClock {}
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
@@ -1344,7 +1352,7 @@ priv fn run_interactive_window_client(
             menu_scroll = menu_scrolled(menu_name, menu_scroll, st.scroll_delta, (cur_h / 2u32).to_i32())
         }
         if paused && st.lmb_clicked {
-            let shown = if draft.open { .Some(draft.widgets(author.clone(), (cur_w / 2u32).to_i32(), assets.registry)) } else { menu_widgets(menu_name, menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone()) }
+            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone())
             if shown is .Some(widgets) {
                 let (action, opens) = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
                 if action == ACTION_BACK_TO_GAME { paused = false }
@@ -1356,12 +1364,15 @@ priv fn run_interactive_window_client(
                     world.set_video(video)
                 }
                 if action == ACTION_SLIDE { sliding = opens.clone() }
-                if action == ACTION_OPEN { menu_name = opens; menu_scroll = 0 }
                 // Done saves the book; signing it saves it too.
-                if draft.open && (action == ACTION_DONE || (action == ACTION_TURN && draft.press(opens.clone()))) {
-                    if connected { connected = conn.send_edit_book(draft) }
-                    draft.open = false; paused = false
+                if draft.open {
+                    let signed = action == ACTION_TURN && draft.press(opens.clone())
+                    if action == ACTION_DONE || signed {
+                        if connected { connected = conn.send_edit_book(draft) }
+                        draft.open = false; paused = false
+                    }
                 }
+                if action == ACTION_OPEN { menu_name = opens; menu_scroll = 0 }
                 if action == ACTION_DONE && is_sign_screen(menu_name) {
                     if connected { connected = conn.send_sign_edit() }
                 }
@@ -1670,7 +1681,7 @@ priv fn run_interactive_window_client(
         if wanted != window_mode { window_mode = wanted; set_win32_mode(wanted) }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
         if paused {
-            let shown = if draft.open { .Some(draft.widgets(author.clone(), (cur_w / 2u32).to_i32(), assets.registry)) } else { menu_widgets(menu_name, menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone()) }
+            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone())
             if shown is .Some(widgets) {
                 draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry)
             }
