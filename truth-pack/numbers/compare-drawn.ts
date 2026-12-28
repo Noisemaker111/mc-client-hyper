@@ -152,15 +152,16 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
   return out;
 }
 
-/** The parts of a quad along which its texture runs more than once, each within one run of it. */
+/** The parts of a quad along which its texture starts over, each within one run of it. */
 function repeats(pos: number[], uv: number[]): [number[], number[]][] | null {
   for (const axis of [0, 1]) for (const [a, b, c, d] of [[0, 1, 2, 3], [1, 2, 3, 0]] as const) { // it runs from side a-d to side b-c
     const at = (k: number) => uv[k * 2 + axis]!, from = at(a), to = at(b), low = Math.min(from, to), high = Math.max(from, to);
-    if (high - low <= 1.001 || Math.abs(at(d) - from) > 1e-3 || Math.abs(at(c) - to) > 1e-3) continue;
+    if (Math.abs(at(d) - from) > 1e-3 || Math.abs(at(c) - to) > 1e-3) continue;
     const marks = [low];
     for (let m = Math.floor(low + 1e-3) + 1; m < high - 1e-3; m++) marks.push(m);
     marks.push(high);
-    if (marks.length > 200) return null;
+    if (marks.length === 2) continue;
+    if (marks.length > 4000) return null;
     return marks.slice(1).map((end, i) => {
       const p = [...pos], t = [...uv];
       for (const [k, near, far, v] of [[a, a, b, marks[i]!], [d, d, c, marks[i]!], [b, a, b, end], [c, d, c, end]] as const) {

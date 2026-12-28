@@ -145,7 +145,8 @@ priv fn write_drawn(mut out: std.bytes.Bytes, mesh: ChunkMesh, pixels: Vec<u8>) 
             out.push_u32_le(v[k].y.to_bits())
             out.push_u32_le(v[k].z.to_bits())
             out.push_u32_le(v[k].packed_color)
-            out.push_u32_le(v[k].packed_meta)
+            // A beam's glow is drawn with what lets light through, whatever its quads say.
+            out.push_u32_le(if v[k].tile_id == 4_093u32 { v[k].packed_meta | 24u32 } else { v[k].packed_meta })
         }
         let tile = v[0u64].tile_id & 4_095u32
         let raw = (v[0u64].packed_meta & 64u32) != 0u32
@@ -159,7 +160,10 @@ priv fn write_drawn(mut out: std.bytes.Bytes, mesh: ChunkMesh, pixels: Vec<u8>) 
                 let py = if raw { w * ah } else { ((tile >> 6u32) & 31u32).to_f32() * 16.0f32 + w * 16.0f32 }
                 let x = px.max(0.0f32).min(aw - 1.0f32).to_u64(); let y = py.max(0.0f32).min(ah - 1.0f32).to_u64()
                 let at = (y * ATLAS_WIDTH.to_u64() + x) * 4u64
-                for c in 0u64..4u64 { out.push_byte(pixels[at + c]) }
+                for c in 0u64..3u64 { out.push_byte(pixels[at + c]) }
+                // As `fs_translucent` draws a beam's glow.
+                let a = pixels[at + 3u64]
+                out.push_byte(if v[0u64].tile_id == 4_093u32 { (a.to_u32() * 32u32 / 255u32).to_u8() } else { a })
             }
         }
     }
