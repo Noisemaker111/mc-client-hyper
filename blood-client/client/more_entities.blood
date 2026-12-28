@@ -146,6 +146,8 @@ pub const SPRITE_FISHING_HOOK_X: u32 = 704u32
 pub const SPRITE_FISHING_HOOK_Y: u32 = 1_608u32
 pub const SPRITE_FIRE_CHARGE_X: u32 = 736u32
 pub const SPRITE_FIRE_CHARGE_Y: u32 = 1_608u32
+pub const SPRITE_DRAGON_FIREBALL_X: u32 = 752u32
+pub const SPRITE_DRAGON_FIREBALL_Y: u32 = 1_608u32
 
 /// Blits all 27 real Mojang 1.21.1 entity texture sheets straight from `1.21.1/client.jar`.
 /// @derived net/minecraft/client/renderer/entity/EntityRenderers
@@ -209,6 +211,7 @@ pub fn blit_more_entity_sheets(
         ("assets/minecraft/textures/entity/projectiles/wind_charge.png", ENTITY_SHEET_WIND_CHARGE_X + 64u32, ENTITY_SHEET_WIND_CHARGE_Y, 64u32, 32u32),
         ("assets/minecraft/textures/entity/fishing_hook.png", SPRITE_FISHING_HOOK_X, SPRITE_FISHING_HOOK_Y, 8u32, 8u32),
         ("assets/minecraft/textures/item/fire_charge.png", SPRITE_FIRE_CHARGE_X, SPRITE_FIRE_CHARGE_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/entity/enderdragon/dragon_fireball.png", SPRITE_DRAGON_FIREBALL_X, SPRITE_DRAGON_FIREBALL_Y, 16u32, 16u32),
     ]
     for si in 0u64..sheets.len() {
         let (path, dx, dy, mw, mh) = sheets[si]
@@ -395,6 +398,17 @@ priv fn emit_crossed_sprite_entity(
     q
 }
 
+/// `DragonFireballRenderer.render`: one card twice the usual size, turned to face the camera, at full block light.
+/// @derived net/minecraft/client/renderer/entity/DragonFireballRenderer.render
+priv fn emit_dragon_fireball(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, view_yaw: f32, view_pitch: f32, sky8: u8) -> u64 {
+    let d2r: f32 = 0.0174532925f32
+    let p = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.rot_y((180.0f32 - view_yaw) * d2r))
+        .mul(Pose4.rot_x(-view_pitch * d2r))
+        .mul(Pose4.scaling(2.0f32, 2.0f32, 2.0f32))
+    push_more_quad(mut verts, mut inds, p.transform_pt(-0.5f32, 0.75f32, 0.0f32), p.transform_pt(0.5f32, 0.75f32, 0.0f32), p.transform_pt(0.5f32, -0.25f32, 0.0f32), p.transform_pt(-0.5f32, -0.25f32, 0.0f32), SPRITE_DRAGON_FIREBALL_X, SPRITE_DRAGON_FIREBALL_Y, 0, 0, 16, 16, 1.0f32, sky8, 255u8)
+}
+
 /// Emits Blaze, Turtle, TraderLlama, minecart variants, and all Vanilla 1.21.1 projectiles / orbs / lightning.
 /// @derived net/minecraft/client/model/BlazeModel & TurtleModel & WindChargeModel & LightningBoltRenderer
 priv fn emit_more_projectiles_and_extras(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
@@ -409,9 +423,6 @@ priv fn emit_more_projectiles_and_extras(mut verts: Vec<Vertex>, mut inds: Vec<u
     }
     if et == ENTITY_TYPE_FISHING_BOBBER { return emit_crossed_sprite_entity(mut verts, mut inds, ex, ey, ez, 0.25f32, 0.50f32, SPRITE_FISHING_HOOK_X, SPRITE_FISHING_HOOK_Y, 8, 8, sky8, blk8) }
     if et == ENTITY_TYPE_EXPERIENCE_ORB { return emit_crossed_sprite_entity(mut verts, mut inds, ex, ey, ez, 0.18f32, 0.36f32, ENTITY_SHEET_XP_ORB_X, ENTITY_SHEET_XP_ORB_Y, 16, 16, 255u8, 255u8) }
-    if et == ENTITY_TYPE_DRAGON_FIREBALL {
-        return emit_crossed_sprite_entity(mut verts, mut inds, ex, ey, ez, 0.45f32, 0.90f32, SPRITE_FIRE_CHARGE_X, SPRITE_FIRE_CHARGE_Y, 16, 16, 255u8, 255u8)
-    }
     if et == ENTITY_TYPE_LIGHTNING_BOLT { return emit_crossed_sprite_entity(mut verts, mut inds, ex, ey, ez, 0.35f32, 48.0f32, SPRITE_BEACON_BEAM_X, SPRITE_BEACON_BEAM_Y, 16, 16, 255u8, 255u8) }
     0u64
 }
@@ -457,6 +468,7 @@ pub fn append_more_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
         let q = emit_more_hostile_and_boss(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
         if q == 0u64 { q = emit_more_variants(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8) }
         if q == 0u64 { q = emit_more_small_and_aquatic(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8) }
+        if q == 0u64 && ent.entity_type == ENTITY_TYPE_DRAGON_FIREBALL { q = emit_dragon_fireball(mut mesh.vertices, mut mesh.indices, ent, world.view_yaw_deg, world.view_pitch_deg, sky8) }
         if q == 0u64 { q = emit_more_projectiles_and_extras(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8) }
         mesh.raw_exposed_faces += q
         q += emit_worn_skull(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
