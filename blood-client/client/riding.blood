@@ -6,13 +6,18 @@ namespace voxel_client
 pub const STEED_BOAT: u8 = 1u8
 pub const STEED_RAFT: u8 = 2u8
 pub const STEED_CHEST_BOAT: u8 = 3u8
-pub const STEED_CART: u8 = 4u8
-pub const STEED_HORSE: u8 = 5u8
-pub const STEED_DONKEY: u8 = 6u8
-pub const STEED_CAMEL: u8 = 7u8
-pub const STEED_PIG: u8 = 8u8
-pub const STEED_STRIDER: u8 = 9u8
-pub const STEED_MULE: u8 = 10u8
+pub const STEED_CHEST_RAFT: u8 = 4u8
+pub const STEED_CART: u8 = 5u8
+pub const STEED_HORSE: u8 = 6u8
+pub const STEED_DONKEY: u8 = 7u8
+pub const STEED_MULE: u8 = 8u8
+pub const STEED_SKELETON_HORSE: u8 = 9u8
+pub const STEED_ZOMBIE_HORSE: u8 = 10u8
+pub const STEED_CAMEL: u8 = 11u8
+pub const STEED_PIG: u8 = 12u8
+pub const STEED_STRIDER: u8 = 13u8
+/// Whatever else a player can be put on, which goes its own way.
+pub const STEED_OTHER: u8 = 14u8
 
 /// In vanilla's own order.
 pub const POSE_SAT: u8 = 10u8
@@ -80,6 +85,9 @@ pub struct Steed {
     pub dash_wait: i32
     pub dashing: bool
     pub idles: i32
+    /// Where one sits on what has no seat of its own here, up and ahead.
+    pub high_seat: f64
+    pub back_seat: f64
     pub stride: f32
     pub strode: f32
     /// How the rider last looked and what it asked for.
@@ -98,7 +106,7 @@ pub fn Steed.new(kind: u8, at: [f64; 3]) -> Steed {
     Steed {
         mover: move mover, gone: false, traits: MoveTraits {}, saddled: false, lured: false, seat: 0u64, taken: 1u64, time: 0i64, bound: at, bound_yaw: 0.0, bound_pitch: 0.0, bound_in: 0,
         pending: 0.0f32, leaping: false, slides: false, rears: false, rise: 0.0f32, rise_was: 0.0f32, quiet: 0, boosting: false, boosted: 0, boosts_for: 0, shivers: false,
-        posed: 0i64, dash_wait: 0, dashing: false, idles: 0, stride: 0.0f32, strode: 0.0f32,
+        posed: 0i64, dash_wait: 0, dashing: false, idles: 0, high_seat: 0.0, back_seat: 0.0, stride: 0.0f32, strode: 0.0f32,
         rider_yaw: 0.0f32, rider_pitch: 0.0f32, rider_left: 0.0f32, rider_ahead: 0.0f32, rider_sprints: false,
     }
 }
@@ -107,9 +115,9 @@ pub fn Steed.new(kind: u8, at: [f64; 3]) -> Steed {
 /// @derived net/minecraft/world/entity/EntityType
 pub fn body_size(kind: u8, pose: u8) -> [f32; 3] {
     match kind {
-        STEED_BOAT | STEED_RAFT | STEED_CHEST_BOAT => [1.375f32, 0.5625f32, 0.5625f32],
+        STEED_BOAT | STEED_RAFT | STEED_CHEST_BOAT | STEED_CHEST_RAFT => [1.375f32, 0.5625f32, 0.5625f32],
         STEED_CART => [0.98f32, 0.7f32, 0.595f32],
-        STEED_HORSE | STEED_MULE => [1.3964844f32, 1.6f32, 1.52f32],
+        STEED_HORSE | STEED_MULE | STEED_SKELETON_HORSE | STEED_ZOMBIE_HORSE => [1.3964844f32, 1.6f32, 1.52f32],
         STEED_DONKEY => [1.3964844f32, 1.5f32, 1.425f32],
         STEED_CAMEL => if pose == POSE_SAT { [1.7f32, 2.375f32 - 1.43f32, 0.845f32] } else { [1.7f32, 2.375f32, 2.275f32] },
         STEED_PIG => [0.9f32, 0.9f32, 0.9f32 * 0.85f32],
@@ -125,17 +133,17 @@ pub fn box_of_body(kind: u8, pose: u8, at: [f64; 3]) -> MoveBox {
     MoveBox { lo: [at[0u64] - half, at[1u64], at[2u64] - half], hi: [at[0u64] + half, at[1u64] + size[1u64].to_f64(), at[2u64] + half] }
 }
 
-priv fn is_boat(kind: u8) -> bool { kind >= STEED_BOAT && kind <= STEED_CHEST_BOAT }
+pub fn is_boat(kind: u8) -> bool { kind >= STEED_BOAT && kind <= STEED_CHEST_RAFT }
 
 /// Nothing on hooves climbs, `on_climbable` asks.
 /// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.onClimbable
-pub fn Mover.is_horse(m: Mover) -> bool { m.body == STEED_HORSE || m.body == STEED_DONKEY || m.body == STEED_MULE || m.body == STEED_CAMEL }
+pub fn Mover.is_horse(m: Mover) -> bool { m.body >= STEED_HORSE && m.body <= STEED_CAMEL }
 
 /// Whether the player steers it: from the first seat, with a saddle on it or the right stick in hand.
 /// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.getControllingPassenger & net/minecraft/world/entity/animal/Pig.getControllingPassenger & net/minecraft/world/entity/monster/Strider.getControllingPassenger & net/minecraft/world/entity/vehicle/Boat.getControllingPassenger
 pub fn Steed.led(s: Steed) -> bool {
     let kind = s.mover.body
-    if s.gone || s.seat != 0u64 || kind == STEED_CART { return false }
+    if s.gone || s.seat != 0u64 || kind == STEED_CART || kind == STEED_OTHER { return false }
     if is_boat(kind) { return true }
     s.saddled && (s.mover.is_horse() || s.lured)
 }
@@ -150,6 +158,8 @@ pub struct Bystander {
     /// Boats and shulkers stand as walls do.
     pub solid: bool
     pub boat: bool
+    /// Other players, parrots, vexes and carts are run into by a boat but shove nobody.
+    pub shoves: bool = true
 }
 
 /// Sets out what stands in this one's way: walls for all, and for boats and carts everyone who can be pushed.
@@ -175,6 +185,7 @@ pub fn jostle<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, others: [Bys
     let b = m.box_now()
     for i in 0u64..others.len() {
         let o = others[i]
+        if !o.shoves { continue }
         let near = o.body
         if o.boat {
             if b.lo[1u64] > o.body.lo[1u64] { continue }
@@ -241,6 +252,11 @@ priv fn Steed.near_bound(mut s: Steed) {
 /// @derived net/minecraft/world/entity/Entity.checkBelowWorld
 priv fn Steed.falls_out(s: Steed, room: MoveRoom) -> bool { s.mover.at[1u64] < (room.floor - 64).to_f64() }
 
+/// Its rider as it sits there now.
+pub fn Steed.seat_now(mut s: Steed, rider: Mover) {
+    s.mover.seated = .Some(Seated { at: rider.at, v: rider.v, leads: s.led(), safe_fall: rider.traits.safe_fall, fall_damage: rider.traits.fall_damage, may_fly: rider.traits.may_fly })
+}
+
 /// One tick of what is ridden, before its rider's own.
 /// @derived net/minecraft/client/multiplayer/ClientLevel.tickNonPassenger
 pub fn tick_steed<P: MovePlace>(mut s: Steed, rider: Mover, place: P, room: MoveRoom, time: i64) {
@@ -248,7 +264,7 @@ pub fn tick_steed<P: MovePlace>(mut s: Steed, rider: Mover, place: P, room: Move
     s.mover.from = s.mover.at
     s.mover.age += 1
     s.mover.under_water = s.mover.eyes_in_water
-    s.mover.seated = .Some(Seated { at: rider.at, v: rider.v, leads: s.led(), safe_fall: rider.traits.safe_fall, fall_damage: rider.traits.fall_damage, may_fly: rider.traits.may_fly })
+    s.seat_now(rider)
     let kind = s.mover.body
     s.rider_yaw = rider.yaw
     s.rider_pitch = rider.pitch
@@ -290,6 +306,7 @@ priv fn tick_animal<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom) {
     if s.led() { s.bound_in = 0 }
     if s.bound_in > 0 { s.near_bound() } else { for a in 0u64..3u64 { s.mover.v[a] = s.mover.v[a] * 0.98 } }
     for a in 0u64..3u64 { if std.f64.abs(s.mover.v[a]) < 0.003 { s.mover.v[a] = 0.0 } }
+    if s.traits.slow_falling || s.traits.levitation >= 0 { s.mover.fall = 0.0f32 }
     if s.led() { carry(mut s, place, room) }
     s.walk_on()
     if s.mover.is_horse() { s.rear() }
@@ -308,7 +325,7 @@ priv fn Steed.speak(mut s: Steed) {
     if !due { return }
     let horse = s.mover.is_horse()
     s.quiet = if horse { -400 } else { -120 }
-    s.says(match s.mover.body { STEED_HORSE => "entity.horse.ambient", STEED_DONKEY => "entity.donkey.ambient", STEED_MULE => "entity.mule.ambient", STEED_CAMEL => "entity.camel.ambient", STEED_PIG => "entity.pig.ambient", _ => "entity.strider.ambient" })
+    s.says(match s.mover.body { STEED_HORSE => "entity.horse.ambient", STEED_DONKEY => "entity.donkey.ambient", STEED_MULE => "entity.mule.ambient", STEED_SKELETON_HORSE => if s.mover.eyes_in_water { "entity.skeleton_horse.ambient_water" } else { "entity.skeleton_horse.ambient" }, STEED_ZOMBIE_HORSE => "entity.zombie_horse.ambient", STEED_CAMEL => "entity.camel.ambient", STEED_PIG => "entity.pig.ambient", _ => "entity.strider.ambient" })
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.makeSound
@@ -319,12 +336,14 @@ priv fn Steed.says(mut s: Steed, what: str) {
 }
 
 /// How far the legs have gone.
-/// @derived net/minecraft/world/entity/LivingEntity.calculateEntityAnimation & net/minecraft/world/entity/WalkAnimationState.update
+/// @derived net/minecraft/world/entity/LivingEntity.calculateEntityAnimation & net/minecraft/world/entity/WalkAnimationState.update & net/minecraft/world/entity/animal/camel/Camel.updateWalkAnimation
 priv fn Steed.walk_on(mut s: Steed) {
     let x = s.mover.at[0u64] - s.mover.from[0u64]
     let z = s.mover.at[2u64] - s.mover.from[2u64]
     let far = std.f64.sqrt(x * x + z * z).to_f32()
-    s.stride = s.stride + (std.f32.min(far * 4.0f32, 1.0f32) - s.stride) * 0.4f32
+    let camel = s.mover.body == STEED_CAMEL
+    let quick = if !camel { 4.0f32 } else if s.mover.pose == POSE_STANDING && !s.dashing { 6.0f32 } else { 0.0f32 }
+    s.stride = s.stride + (std.f32.min(far * quick, 1.0f32) - s.stride) * (if camel { 0.2f32 } else { 0.4f32 })
     s.strode = s.strode + s.stride
 }
 
@@ -338,6 +357,20 @@ priv fn Steed.rear(mut s: Steed) {
     }
     s.slides = false
     s.rise = std.f32.max(0.0f32, s.rise + ((0.8f32 * s.rise * s.rise * s.rise - s.rise) * 0.6f32 - 0.05f32))
+}
+
+/// Where one that this player only sits on has got to: the server says, and its rider goes along.
+/// @derived net/minecraft/world/entity/Entity.positionRider
+pub fn Steed.taken_to(mut s: Steed, at: [f64; 3], yaw: f32, pitch: f32, time: i64) {
+    s.time = time
+    s.bound_in = 0
+    s.mover.from = s.mover.at
+    s.mover.at = at
+    s.mover.v = [0.0; 3]
+    s.mover.fall = 0.0f32
+    s.mover.yaw = yaw
+    s.mover.pitch = pitch
+    if s.mover.is_horse() { s.rear() }
 }
 
 /// Moves as its rider would have it.
@@ -398,7 +431,7 @@ priv fn leap_with<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom, ahead: f
     let much = s.pending
     let strength = s.traits.jump_strength.to_f32()
     if s.mover.body == STEED_CAMEL {
-        let up = (strength * 1.0f32 * jump_factor(s.mover, place, room)).to_f64()
+        let up = (strength * 1.0f32 * jump_factor(s.mover, place, room) + s.traits.jump_boosts()).to_f64()
         let look = look_of(s.mover.pitch, s.mover.yaw)
         let way = unit_of([look[0u64], look[1u64] * 0.0, look[2u64]])
         let far = (22.2222f32 * much).to_f64() * s.traits.speed * speed_factor(s.mover, place, room).to_f64()
@@ -407,7 +440,7 @@ priv fn leap_with<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom, ahead: f
         s.dashing = true
         return
     }
-    s.mover.v[1u64] = (strength * much * jump_factor(s.mover, place, room)).to_f64()
+    s.mover.v[1u64] = (strength * much * jump_factor(s.mover, place, room) + s.traits.jump_boosts()).to_f64()
     s.leaping = true
     if ahead > 0.0f32 {
         let turn = s.mover.yaw * (HALF_TURN / 180.0f32)
@@ -516,7 +549,7 @@ pub fn steed_steps(mut m: Mover, own: u16, above: u16, k: MoveKind) {
     let loud = s.volume * 0.15f32
     let step = SOUND_EVENT_NAMES[s.step.to_u64()]
     let wood = step == "block.wood.step" || step == "block.nether_wood.step" || step == "block.stem.step" || step == "block.cherry_wood.step" || step == "block.bamboo_wood.step"
-    if m.body != STEED_HORSE {
+    if m.body == STEED_DONKEY || m.body == STEED_MULE {
         m.sound(if wood { "entity.horse.step_wood" } else { "entity.horse.step" }, loud, s.pitch)
         return
     }
@@ -524,7 +557,7 @@ pub fn steed_steps(mut m: Mover, own: u16, above: u16, k: MoveKind) {
     if m.gallops <= 5 { m.sound("entity.horse.step_wood", loud, s.pitch); return }
     if m.gallops % 3 != 0 { return }
     m.sound("entity.horse.gallop", loud, s.pitch)
-    if m.dice.below(10u64) == 0u64 { m.sound("entity.horse.breathe", s.volume * 0.6f32, s.pitch) }
+    if m.body == STEED_HORSE && m.dice.below(10u64) == 0u64 { m.sound("entity.horse.breathe", s.volume * 0.6f32, s.pitch) }
 }
 
 // ---- boats ----
@@ -532,6 +565,7 @@ pub fn steed_steps(mut m: Mover, own: u16, above: u16, k: MoveKind) {
 /// @derived net/minecraft/world/entity/vehicle/Boat.isUnderWater
 pub fn Mover.boat_sunk(m: Mover) -> bool { m.boat.is == BOAT_UNDER_WATER || m.boat.is == BOAT_UNDER_FLOWING_WATER }
 
+/// Heard at once: what the boat does for itself is told by the server.
 /// @derived net/minecraft/world/entity/vehicle/Boat.onAboveBubbleCol
 pub fn rock_on_bubbles(mut m: Mover) {
     let x = m.at[0u64] + m.dice.next_f32().to_f64()
@@ -539,7 +573,9 @@ pub fn rock_on_bubbles(mut m: Mover) {
     m.particle("splash", 0u16, at, [0.0; 3])
     if m.dice.below(20u64) == 0u64 {
         let pitch = 0.8f32 + 0.4f32 * m.dice.next_f32()
-        m.sound("entity.generic.splash", 1.0f32, pitch)
+        let from = m.at
+        m.heard_here = .Some(m.gave.len())
+        m.gave.push(.Sound { name: "entity.generic.splash", source: HEARD_NEUTRAL, at: from, volume: 1.0f32, pitch })
     }
 }
 
@@ -760,11 +796,12 @@ pub fn sit(mut m: Mover, s: Steed) {
     let kind = s.mover.body
     let first = s.seat == 0u64
     let seat: [f64; 3] = match kind {
-        STEED_BOAT | STEED_RAFT | STEED_CHEST_BOAT => {
+        STEED_BOAT | STEED_RAFT | STEED_CHEST_BOAT | STEED_CHEST_RAFT => {
             let tall = body_size(kind, 0u8)[1u64]
-            turned_seat(yaw, (if kind == STEED_RAFT { tall * 0.8888889f32 } else { tall / 3.0f32 }).to_f64(), (if s.taken > 1u64 { if first { 0.2f32 } else { -0.6f32 } } else if kind == STEED_CHEST_BOAT { 0.15f32 } else { 0.0f32 }).to_f64())
+            turned_seat(yaw, (if kind == STEED_RAFT || kind == STEED_CHEST_RAFT { tall * 0.8888889f32 } else { tall / 3.0f32 }).to_f64(), (if s.taken > 1u64 { if first { 0.2f32 } else { -0.6f32 } } else if kind == STEED_CHEST_BOAT || kind == STEED_CHEST_RAFT { 0.15f32 } else { 0.0f32 }).to_f64())
         }
         STEED_CART => [0.0, (0.1875f32).to_f64(), 0.0],
+        STEED_OTHER => turned_seat(yaw, s.high_seat, s.back_seat),
         STEED_CAMEL => turned_seat(yaw, s.back_height(first).to_f32().to_f64(), (if first { 0.5f32 } else { -0.7f32 }).to_f64()),
         STEED_PIG => [0.0, (0.86875f32).to_f64(), 0.0],
         STEED_STRIDER => {
@@ -774,7 +811,7 @@ pub fn sit(mut m: Mover, s: Steed) {
         _ => {
             let up = s.rise_was.to_f64()
             let back = turned_seat(yaw, 0.15 * up, -0.7 * up)
-            [back[0u64], (if kind == STEED_HORSE { 1.44375f32 } else if kind == STEED_DONKEY { 1.1125f32 } else { 1.2125f32 }).to_f64() + back[1u64], back[2u64]]
+            [back[0u64], (if kind == STEED_HORSE { 1.44375f32 } else if kind == STEED_DONKEY { 1.1125f32 } else if kind == STEED_MULE { 1.2125f32 } else { 1.31875f32 }).to_f64() + back[1u64], back[2u64]]
         }
     }
     let hips = if m.pose == POSE_STANDING || m.pose == POSE_CROUCHING { 0.6 * m.scale.to_f64() } else { 0.0 }

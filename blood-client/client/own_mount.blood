@@ -1,0 +1,419 @@
+//! What your own player rides in the running game, and who stands about them both: `riding.blood` moves it, by what the server says of it.
+namespace voxel_client
+
+/// @derived net/minecraft/world/entity/Entity.getVehicle
+pub struct OwnMount {
+    pub steed: Steed
+    /// Which entity it is; 0 on foot.
+    pub id: i32
+    /// Where the last tick began, for the frames between two.
+    pub was: [f64; 3]
+    pub yaw_was: f32
+    /// How many dashes and boosts were told by the last tick.
+    pub dashes: u32
+    pub boosts: u32
+}
+
+pub fn OwnMount.none() -> OwnMount {
+    OwnMount { steed: Steed.new(STEED_OTHER, [0.0; 3]), id: 0, was: [0.0; 3], yaw_was: 0.0f32, dashes: 0u32, boosts: 0u32 }
+}
+
+priv const BOAT_OF_BAMBOO: i32 = 8
+/// @derived net/minecraft/world/item/Items.CARROT_ON_A_STICK & net/minecraft/world/item/Items.WARPED_FUNGUS_ON_A_STICK
+priv const ITEM_ID_CARROT_ON_A_STICK: i32 = 771
+priv const ITEM_ID_WARPED_FUNGUS_ON_A_STICK: i32 = 772
+
+/// What this entity is to whoever rides it.
+/// @derived net/minecraft/world/entity/EntityType
+pub fn steed_kind(e: RemoteEntity) -> u8 {
+    let et = e.entity_type
+    if et == ENTITY_TYPE_BOAT { return if e.variant == BOAT_OF_BAMBOO { STEED_RAFT } else { STEED_BOAT } }
+    if et == ENTITY_TYPE_CHEST_BOAT { return if e.variant == BOAT_OF_BAMBOO { STEED_CHEST_RAFT } else { STEED_CHEST_BOAT } }
+    if is_minecart(et) { return STEED_CART }
+    if et == ENTITY_TYPE_HORSE { return STEED_HORSE }
+    if et == ENTITY_TYPE_DONKEY { return STEED_DONKEY }
+    if et == ENTITY_TYPE_MULE { return STEED_MULE }
+    if et == ENTITY_TYPE_SKELETON_HORSE { return STEED_SKELETON_HORSE }
+    if et == ENTITY_TYPE_ZOMBIE_HORSE { return STEED_ZOMBIE_HORSE }
+    if et == ENTITY_TYPE_CAMEL { return STEED_CAMEL }
+    if et == ENTITY_TYPE_PIG { return STEED_PIG }
+    if et == ENTITY_TYPE_STRIDER { return STEED_STRIDER }
+    STEED_OTHER
+}
+
+/// How each mount moves: what its kind starts with, but for what the server said of this one.
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.createBaseHorseAttributes & net/minecraft/world/entity/animal/horse/AbstractChestedHorse.createBaseChestedHorseAttributes & net/minecraft/world/entity/animal/horse/SkeletonHorse.createAttributes & net/minecraft/world/entity/animal/camel/Camel.createAttributes & net/minecraft/world/entity/animal/Pig.createAttributes & net/minecraft/world/entity/monster/Strider.createAttributes
+pub fn steed_traits(world: VoxelWorld, id: i32, kind: u8) -> MoveTraits {
+    let horse = kind >= STEED_HORSE && kind <= STEED_CAMEL
+    let a: [f64; 32] = [0.0; 32]
+    a[7u64] = 1.0
+    a[10u64] = if horse { 0.5 } else { 1.0 }
+    a[13u64] = 0.08
+    a[14u64] = match kind { STEED_HORSE | STEED_SKELETON_HORSE | STEED_ZOMBIE_HORSE => 0.7, STEED_DONKEY | STEED_MULE => 0.5, _ => (0.42f32).to_f64() }
+    a[21u64] = match kind {
+        STEED_HORSE => (0.225f32).to_f64(),
+        STEED_DONKEY | STEED_MULE | STEED_STRIDER => (0.175f32).to_f64(),
+        STEED_SKELETON_HORSE | STEED_ZOMBIE_HORSE => (0.2f32).to_f64(),
+        STEED_CAMEL => (0.09f32).to_f64(),
+        _ => 0.25,
+    }
+    a[23u64] = if horse { 6.0 } else { 3.0 }
+    a[24u64] = 1.0
+    a[27u64] = if kind == STEED_CAMEL { 1.5 } else if horse { 1.0 } else { 0.6 }
+    if world.mount_attributes.lookup(id) is .Some(told) { for i in 0u64..32u64 { if !std.f64.is_nan(told[i]) { a[i] = told[i] } } }
+    let fx = match world.mount_effects.lookup(id) { .Some(on) => on, .None => MobEffectsState.empty() }
+    MoveTraits {
+        speed: a[21u64], step_height: a[27u64], gravity: a[13u64], jump_strength: a[14u64], movement_efficiency: a[20u64], water_efficiency: a[30u64], scale: a[24u64],
+        burning_time: a[7u64], fall_damage: a[10u64], safe_fall: a[23u64], ultrawarm: world.dimension == DIM_NETHER,
+        jump_boost: fx.level(7), levitation: fx.level(24), slow_falling: fx.has(27), dolphins_grace: fx.has(29), weaving: fx.has(36),
+    }
+}
+
+pub fn VoxelWorld.rides_along(world: VoxelWorld, id: i32) -> bool {
+    for i in 0u64..world.party.len() { if world.party[i] == id { return true } }
+    false
+}
+
+/// The space another takes up.
+/// @derived net/minecraft/world/entity/Entity.makeBoundingBox
+priv fn body_of(e: RemoteEntity) -> MoveBox {
+    let at: [f64; 3] = [e.x, e.y, e.z]
+    let kind = steed_kind(e)
+    if kind != STEED_OTHER && !e.baby { return box_of_body(kind, e.pose, at) }
+    let (half, tall) = entity_hitbox_size(e.entity_type)
+    if e.entity_type == ENTITY_TYPE_PLAYER { tall = pose_height(e.pose) }
+    let many = if e.entity_type == ENTITY_TYPE_SLIME || e.entity_type == ENTITY_TYPE_MAGMA_CUBE { std.num.max(e.size, 1).to_f32() } else if e.baby { 0.5f32 } else { 1.0f32 }
+    let wide = (half * many).to_f64()
+    MoveBox { lo: [e.x - wide, e.y, e.z - wide], hi: [e.x + wide, e.y + (tall * many).to_f64(), e.z + wide] }
+}
+
+/// Everyone near enough to `at` to be walked into, but for `at`'s own mount and who rides it.
+/// @derived net/minecraft/world/entity/LivingEntity.isPushable & net/minecraft/world/entity/LivingEntity.pushEntities & net/minecraft/world/entity/Entity.canBeCollidedWith
+/// @derived net/minecraft/world/entity/ambient/Bat.isPushable & net/minecraft/world/entity/decoration/ArmorStand.isPushable & net/minecraft/world/entity/animal/Parrot.doPush & net/minecraft/client/player/RemotePlayer & net/minecraft/world/entity/vehicle/AbstractMinecart.isPushable
+pub fn stand_about(world: VoxelWorld, me: i32, at: [f64; 3]) -> Vec<Bystander> {
+    let out: Vec<Bystander> = []
+    let ids = world.entities.keys_view()
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if id == me || world.mounted != 0 && (id == world.mounted || world.rides_along(id)) { continue }
+        let .Some(e) = world.entities.get_view(id) else { continue }
+        if std.f64.abs(e.x - at[0u64]) > 6.0 || std.f64.abs(e.y - at[1u64]) > 8.0 || std.f64.abs(e.z - at[2u64]) > 6.0 { continue }
+        let et = e.entity_type
+        let boat = et == ENTITY_TYPE_BOAT || et == ENTITY_TYPE_CHEST_BOAT
+        let lives = is_living_type(et) && !e.dead && et != ENTITY_TYPE_BAT && et != ENTITY_TYPE_ARMOR_STAND && et != ENTITY_TYPE_ENDER_DRAGON && et != ENTITY_TYPE_ITEM_FRAME && et != ENTITY_TYPE_GLOW_ITEM_FRAME && et != ENTITY_TYPE_END_CRYSTAL && et != ENTITY_TYPE_TNT
+        if !boat && !lives && !is_minecart(et) { continue }
+        out.push(Bystander { at: [e.x, e.y, e.z], body: body_of(e), solid: boat || et == ENTITY_TYPE_SHULKER, boat, shoves: et != ENTITY_TYPE_PLAYER && et != ENTITY_TYPE_PARROT && et != ENTITY_TYPE_VEX && !is_minecart(et) })
+    }
+    out
+}
+
+/// What the server has said of this mount since the last tick.
+/// @derived net/minecraft/world/entity/ItemBasedSteering.onSynced
+/// @derived net/minecraft/world/entity/animal/camel/Camel.onSyncedDataUpdated
+priv fn OwnMount.heed(mut r: OwnMount, world: VoxelWorld, e: RemoteEntity, me: i32, hands: [i32; 2], rained_on: bool) {
+    let kind = steed_kind(e)
+    let fresh = r.id != e.entity_id
+    let at: [f64; 3] = [e.x, e.y, e.z]
+    if fresh {
+        r.steed = Steed.new(kind, at)
+        r.id = e.entity_id
+        r.dashes = e.dashes
+        r.boosts = 0u32
+        let (high, back) = vanilla_entity_seat(e.entity_type)
+        r.steed.high_seat = high.to_f64()
+        r.steed.back_seat = back.to_f64()
+    }
+    r.steed.mover.body = kind
+    r.steed.mover.id = e.entity_id
+    r.steed.traits = steed_traits(world, e.entity_id, kind)
+    r.steed.traits.rained_on = rained_on
+    r.steed.saddled = if kind == STEED_PIG { (e.mob_flags & 1u8) != 0u8 } else if kind == STEED_STRIDER { (e.villager_prof & 1u8) != 0u8 } else { world.saddled.contains(e.entity_id) }
+    let stick = if kind == STEED_PIG { ITEM_ID_CARROT_ON_A_STICK } else { ITEM_ID_WARPED_FUNGUS_ON_A_STICK }
+    r.steed.lured = hands[0u64] == stick || hands[1u64] == stick
+    r.steed.taken = std.num.max(world.party.len(), 1u64)
+    r.steed.seat = 0u64
+    for i in 0u64..world.party.len() { if world.party[i] == me { r.steed.seat = i } }
+    r.steed.rears = e.rears
+    if kind == STEED_CAMEL {
+        r.steed.mover.pose = if e.pose == POSE_SAT { POSE_SAT } else { POSE_STANDING }
+        r.steed.posed = e.pose_tick
+        r.steed.dashing = e.dashing
+        if r.dashes != e.dashes && r.steed.dash_wait == 0 { r.steed.dash_wait = 55 }
+        r.dashes = e.dashes
+    }
+    if r.boosts != e.boosts {
+        r.boosts = e.boosts
+        r.steed.boosting = true
+        r.steed.boosted = 0
+        r.steed.boosts_for = e.boost_ticks
+    }
+    r.steed.mover.at = at
+    if fresh { r.steed.mover.yaw = facing_of(e); r.steed.mover.pitch = e.pitch_deg }
+    r.was = at
+    r.yaw_was = r.steed.mover.yaw
+}
+
+priv fn facing_of(e: RemoteEntity) -> f32 { if turns_body(e.entity_type) { e.y_rot } else { e.yaw_deg } }
+
+/// Where it got to under this player, for everything that draws it, hits it or hears it.
+pub fn OwnMount.tell(r: OwnMount, mut world: VoxelWorld) {
+    let .Some(e) = world.entities.lookup(r.id) else { return }
+    let s = r.steed
+    e.x = s.mover.at[0u64]
+    e.y = s.mover.at[1u64]
+    e.z = s.mover.at[2u64]
+    e.yaw_deg = s.mover.yaw
+    e.y_rot = s.mover.yaw
+    e.head_yaw_deg = s.mover.yaw
+    e.head_to = s.mover.yaw
+    e.head_steps = 0u8
+    e.pitch_deg = s.mover.pitch
+    e.walk_speed = s.stride
+    e.walk_phase = s.strode
+    if is_boat(s.mover.body) {
+        let b = s.mover.boat
+        e.paddle_left_at = if !b.rows[0u64] { 0u32 } else if e.paddle_left_at != 0u32 { e.paddle_left_at } else { e.age + 1u32 }
+        e.paddle_right_at = if !b.rows[1u64] { 0u32 } else if e.paddle_right_at != 0u32 { e.paddle_right_at } else { e.age + 1u32 }
+    }
+    if s.mover.body == STEED_CAMEL {
+        if e.pose != s.mover.pose {
+            e.left_pose = e.pose
+            e.left_at = e.age
+            e.pose = s.mover.pose
+            e.pose_since = e.age
+        }
+        e.pose_tick = s.posed
+        if s.dashing && !e.dashing { e.dashed_at = e.age }
+        e.dashing = s.dashing
+    }
+    world.entities.insert(r.id, e)
+    let _ = world.entity_lerps.remove(r.id)
+    world.entities_dirty = true
+}
+
+/// What the mount gives off is this player's to pass on, but for the sounds the server sends.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.playSeededSound
+pub fn OwnPlayer.hear_mount(mut p: OwnPlayer) {
+    let gave = std.mem.take(mut p.mount.steed.mover.gave)
+    let here = match p.mount.steed.mover.heard_here { .Some(i) => i + 1u64, .None => 0u64 }
+    p.mount.steed.mover.heard_here = .None
+    for i in 0u64..gave.len() {
+        if gave[i] is .Sound { source, .. } && source != HEARD_PLAYERS && here != i + 1u64 { continue }
+        p.mover.gave.push(gave[i].clone())
+    }
+}
+
+/// A tick of what this player rides and then of this player on it; both leave what they give off with the player.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.tickNonPassenger & net/minecraft/client/multiplayer/ClientLevel.tickPassenger
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleMoveVehicle
+pub fn OwnPlayer.ride(mut p: OwnPlayer, mut world: VoxelWorld, keys: MoveKeys, hands: [i32; 2], rained_on: bool) {
+    let .Some(e) = world.entities.lookup(world.mounted) else { return }
+    p.begin(world)
+    p.mount.heed(world, e, p.mover.id, hands, rained_on)
+    let led = p.mount.steed.led()
+    world.steers = led
+    let at = p.mount.steed.mover.at
+    if led {
+        if world.mount_put is .Some(to) {
+            p.mount.steed.mover.at = [to[0u64], to[1u64], to[2u64]]
+            p.mount.steed.mover.yaw = to[3u64].to_f32() % 360.0f32
+            p.mount.steed.mover.pitch = std.f32.max(-90.0f32, std.f32.min(90.0f32, to[4u64].to_f32())) % 360.0f32
+            at = p.mount.steed.mover.at
+            p.mount.was = at
+            p.mount.yaw_was = p.mount.steed.mover.yaw
+            let sent = vehicle_packet(at, p.mount.steed.mover.yaw, p.mount.steed.mover.pitch)
+            p.mover.gave.push(.Packet { bytes: move sent })
+        }
+        if world.mount_thrown is .Some(v) { p.mount.steed.mover.v = v }
+        let others = stand_about(world, p.mover.id, at)
+        set_walls(mut p.room, world, others, p.mount.steed.mover.body <= STEED_CART)
+        tick_steed(mut p.mount.steed, p.mover, world, p.room, world.game_time)
+    } else {
+        p.mount.steed.taken_to(at, facing_of(e), e.pitch_deg, world.game_time)
+        p.mount.was = p.mount.steed.mover.from
+        p.mount.steed.stride = e.walk_speed
+        p.mount.steed.strode = e.walk_phase
+    }
+    world.mount_put = .None
+    world.mount_thrown = .None
+    p.hear_mount()
+    if p.mount.steed.gone {
+        world.remove_entity(p.mount.id)
+    } else if led { p.mount.tell(mut world) }
+    let near = stand_about(world, p.mover.id, p.mover.at)
+    set_walls(mut p.room, world, near, false)
+    let yaw = p.mover.yaw
+    tick_rider(mut p.mover, mut p.mount.steed, world, p.room, keys)
+    p.turned = p.mover.yaw - yaw
+    p.settle()
+}
+
+/// Draws what is ridden `part` of the way from the last tick to the next, as the view goes along with it. Gives back what to put in its place again.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderEntity
+pub fn OwnPlayer.ease_mount(p: OwnPlayer, mut world: VoxelWorld, part: f32) -> Option<RemoteEntity> {
+    if p.mount.id == 0 { return .None }
+    let .Some(true_one) = world.entities.lookup(p.mount.id) else { return .None }
+    let e = true_one
+    let left = 1.0 - part.to_f64()
+    let now = p.mount.steed.mover.at
+    e.x = now[0u64] - (now[0u64] - p.mount.was[0u64]) * left
+    e.y = now[1u64] - (now[1u64] - p.mount.was[1u64]) * left
+    e.z = now[2u64] - (now[2u64] - p.mount.was[2u64]) * left
+    if world.steers {
+        let back = wrap_degrees(p.mount.steed.mover.yaw - p.mount.yaw_was) * left.to_f32()
+        e.yaw_deg -= back
+        e.head_yaw_deg -= back
+    }
+    world.entities.insert(p.mount.id, e)
+    world.entities_dirty = true
+    .Some(true_one)
+}
+
+/// Off again: on foot from the next tick.
+/// @derived net/minecraft/world/entity/Entity.removeVehicle
+pub fn OwnPlayer.get_off(mut p: OwnPlayer, mut world: VoxelWorld) {
+    world.mounted = 0
+    world.steers = false
+    world.mount_put = .None
+    world.mount_thrown = .None
+    if p.mount.id == 0 { return }
+    p.mount = OwnMount.none()
+    p.mover.mount = .None
+}
+
+priv fn numbers(of: [i32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..of.len() { mc_write_varint(mut b, of[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn told_of_packets(gave: Vec<MoverGave>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..gave.len() { if gave[i] is .Packet { bytes } { out.push(bytes[0u64]) } }
+    out
+}
+
+priv fn stands(id: i32, et: i32, x: f64, y: f64, z: f64) -> RemoteEntity {
+    RemoteEntity { entity_id: id, entity_type: et, x, y, z, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE }
+}
+
+priv fn there(world: VoxelWorld, id: i32) -> RemoteEntity { match world.entities.lookup(id) { .Some(e) => e, .None => stands(-1, 0, 0.0, 0.0, 0.0) } }
+
+test "a boat is rowed from its first seat, tells the server, and goes where the server puts it" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        let reg = make_minimal_physics_registry()
+        for x in -8i32..8 { for z in -8i32..24 { let _ = world.set_block(x, 62, z, STATE_STONE); let _ = world.set_block(x, 63, z, 80u16) } }
+        conn.phase = ClientPhase.Play
+        conn.entity_id = 1
+        world.upsert_entity(stands(5, ENTITY_TYPE_BOAT, 0.5, 63.6, 0.5))
+        conn.apply_play_packet(mut world, S2C_SET_PASSENGERS, numbers([5, 1, 1]).view_of())
+        let own = OwnPlayer.new([0.5, 64.0, 0.5])
+        own.obey(mut conn)
+        let particles = ParticleEngine.new(1u64)
+        let loops = EntitySounds {}
+        let cues: Vec<SoundCue> = []
+        let cam = Camera.from_angles(own.eye_at(1.0f32), 1.0f32, 0.0f32, 16u32, 9u32)
+        for _ in 0..20 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState { forward: true }, mut cam, 0u32, false, false) }
+        let boat = there(world, 5)
+        // It looks along z, and so does whoever got in.
+        assert world.steers && boat.z > 2.0 && std.f64.abs(boat.x - 0.5) < 0.001 && std.f32.abs(cam.yaw_rad) < 0.001f32
+        assert boat.paddle_left_at != 0u32 && boat.paddle_right_at != 0u32
+        assert std.f64.abs(own.mover.at[2u64] - boat.z) < 0.001 && cues.len() == 0u64
+        // Drawn half way between two ticks, and put back.
+        if own.ease_mount(mut world, 0.5f32) is .Some(whole) {
+            let seen = there(world, 5)
+            assert std.f64.abs(seen.z - (own.mount.was[2u64] + boat.z) / 2.0) < 0.000001 && whole.z == boat.z
+            world.entities.insert(5, whole)
+        } else { assert false }
+        // What it does by itself is not the server's to move, unless the server says so outright.
+        world.move_entity_delta(5, 4.0, 0.0, 0.0, false, 0.0f32, 0.0f32)
+        assert world.entity_lerps.lookup(5).is_none()
+        // Turned to the right, the view goes with it, but not all at once.
+        let yaw = cam.yaw_rad
+        let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState { right: true }, mut cam, 0u32, false, false)
+        let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState { right: true }, mut cam, 0u32, false, false)
+        let before = cam.yaw_rad
+        own.follow_turn(mut cam, 0.5f32)
+        let half = cam.yaw_rad
+        own.follow_turn(mut cam, 1.0f32)
+        assert half > before && before >= yaw && std.f32.abs(cam.yaw_rad - half - (half - before)) < 0.00001f32
+        // Nobody looks over the back of it.
+        cam.yaw_rad += 3.0f32
+        own.hold_view(mut cam)
+        assert std.f32.abs(cam.to_mc_yaw_deg() - own.mount.steed.mover.yaw - 105.0f32) < 0.01f32
+        let to = std.bytes.Bytes.with_capacity(32u64)
+        for v in [3.5f64, 63.6, -2.5] { mc_write_f64_be(mut to, v) }
+        mc_write_f32_be(mut to, 90.0f32); mc_write_f32_be(mut to, 0.0f32)
+        conn.apply_play_packet(mut world, S2C_MOVE_VEHICLE, to.view_of())
+        own.ride(mut world, MoveKeys {}, [0; 2], false)
+        // The answer to that, then what goes out each tick: oars, look, keys and boat.
+        let packets = told_of_packets(own.mover.gave)
+        assert packets.len() == 5u64 && packets[0u64] == C2S_MOVE_VEHICLE.to_u8() && packets[4u64] == C2S_MOVE_VEHICLE.to_u8()
+        assert std.f64.abs(own.mount.steed.mover.at[0u64] - 3.5) < 0.5 && own.mount.yaw_was == 90.0f32
+        own.mover.gave.clear()
+        // Off again, it is as solid as a step: just low enough to walk up on.
+        conn.apply_play_packet(mut world, S2C_SET_PASSENGERS, numbers([5, 0]).view_of())
+        world.upsert_entity(stands(5, ENTITY_TYPE_BOAT, 0.5, 64.0, 3.0))
+        let _ = world.set_block(0, 63, 0, STATE_STONE)
+        for x in -8i32..8 { for z in -8i32..24 { let _ = world.set_block(x, 63, z, STATE_STONE) } }
+        own.put(0.5, 64.0, 0.5, 0u8)
+        cam.yaw_rad = 0.0f32
+        let top = 0.0
+        for _ in 0..30 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState { forward: true }, mut cam, 0u32, false, false); top = std.f64.max(top, own.mover.at[1u64]) }
+        assert !world.steers && world.mounted == 0 && own.mover.mount.is_none()
+        assert std.f64.abs(top - 64.5625) < 0.000001 && own.mover.at[2u64] > 5.0
+        conn.close()
+    }
+}
+
+test "a horse carries its rider once it is saddled, by what the server says of it" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        for x in -8i32..8 { for z in -8i32..40 { let _ = world.set_block(x, 63, z, STATE_STONE) } }
+        conn.phase = ClientPhase.Play
+        conn.entity_id = 1
+        world.upsert_entity(stands(5, ENTITY_TYPE_HORSE, 0.5, 64.0, 0.5))
+        conn.apply_play_packet(mut world, S2C_SET_PASSENGERS, numbers([5, 1, 1]).view_of())
+        // Speed, `generic.movement_speed`, at 0.3.
+        let fast = std.bytes.Bytes.with_capacity(24u64)
+        mc_write_varint(mut fast, 5); mc_write_varint(mut fast, 1); mc_write_varint(mut fast, 21); mc_write_f64_be(mut fast, 0.3); mc_write_varint(mut fast, 0)
+        conn.apply_play_packet(mut world, S2C_UPDATE_ATTRIBUTES, fast.view_of())
+        // Jump boost II.
+        let high = std.bytes.Bytes.with_capacity(24u64)
+        for v in [5i32, 7, 1, 200] { mc_write_varint(mut high, v) }
+        high.push_byte(0u8)
+        conn.apply_play_packet(mut world, S2C_UPDATE_MOB_EFFECT, high.view_of())
+        let traits = steed_traits(world, 5, STEED_HORSE)
+        assert traits.speed == 0.3 && traits.jump_boost == 1 && traits.jump_strength == 0.7 && traits.step_height == 1.0
+        let own = OwnPlayer.new([0.5, 64.0, 0.5])
+        own.obey(mut conn)
+        world.mounted = 5
+        for _ in 0..10 { own.ride(mut world, MoveKeys { up: true }, [0; 2], false) }
+        assert !world.steers && own.mount.steed.mover.at[2u64] == 0.5 && own.mover.at[1u64] > 64.8
+        world.saddled.insert(5)
+        for _ in 0..10 { own.ride(mut world, MoveKeys { up: true }, [0; 2], false) }
+        let horse = there(world, 5)
+        assert world.steers && horse.z > 1.5 && horse.walk_speed > 0.5f32
+        // A leap: the bar fills while the key is held, and letting go of it takes the horse up.
+        for _ in 0..12 { own.ride(mut world, MoveKeys { up: true, jump: true }, [0; 2], false) }
+        assert own.mover.charged > 0.8f32
+        for _ in 0..5 { own.ride(mut world, MoveKeys { up: true }, [0; 2], false) }
+        assert own.mount.steed.mover.at[1u64] > 65.5
+        conn.close()
+    }
+}
+
+test "whoever stands too near shoves a player, and a bat does not" {
+    let world = VoxelWorld.new()
+    for x in -4i32..4 { for z in -4i32..4 { let _ = world.set_block(x, 63, z, STATE_STONE) } }
+    let p = OwnPlayer.new([0.5, 64.0, 0.5])
+    world.upsert_entity(stands(9, ENTITY_TYPE_BAT, 0.7, 64.0, 0.5))
+    for _ in 0..10 { p.tick(world, MoveKeys {}) }
+    assert p.mover.at[0u64] == 0.5
+    world.upsert_entity(stands(8, ENTITY_TYPE_PIG, 0.8, 64.0, 0.5))
+    for _ in 0..10 { p.tick(world, MoveKeys {}) }
+    assert p.mover.at[0u64] < 0.4 && p.mover.at[2u64] == 0.5
+}

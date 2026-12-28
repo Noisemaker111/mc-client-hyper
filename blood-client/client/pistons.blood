@@ -318,30 +318,38 @@ pub fn VoxelWorld.piston_fires(mut world: VoxelWorld, at: (i32, i32, i32), actio
 /// Moves every moving block on by a tick. One that has arrived waits for the server's word for five ticks more.
 /// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.tick
 pub fn VoxelWorld.tick_moving_blocks(mut world: VoxelWorld) {
-    if world.moving_blocks.len() == 0u64 { return }
+    let cells = world.moving_cells()
+    for i in 0u64..cells.len() { world.move_on(cells[i]) }
+}
+
+pub fn VoxelWorld.moving_cells(world: VoxelWorld) -> Vec<u64> {
     let cells: Vec<u64> = []
     let keys = world.moving_blocks.keys_view()
     for i in 0u64..keys.len() { cells.push(keys[i]) }
-    for i in 0u64..cells.len() {
-        let .Some(b) = world.moving_blocks.lookup(cells[i]) else { continue }
-        b.before = b.progress
-        if b.before >= 1.0f32 {
-            if b.waited >= 5u32 {
-                let (x, y, z) = mc_unpack_block_pos_1211(cells[i])
-                let _ = world.moving_blocks.remove(cells[i])
-                if is_moving_piston(world.get_block(x, y, z)) {
-                    let state = mc_rules.arrival_1211(b.state, world.piston_neighbors((x, y, z)))
-                    world.settle_piece((x, y, z), state)
-                }
-                continue
-            }
-            b.waited += 1u32
-        } else {
-            b.progress = if b.progress + 0.5f32 > 1.0f32 { 1.0f32 } else { b.progress + 0.5f32 }
-        }
-        world.moving_blocks.insert(cells[i], b)
-    }
+    cells
+}
+
+/// One of them, by a tick.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.tick
+pub fn VoxelWorld.move_on(mut world: VoxelWorld, cell: u64) {
+    let .Some(b) = world.moving_blocks.lookup(cell) else { return }
     world.entities_dirty = true
+    b.before = b.progress
+    if b.before >= 1.0f32 {
+        if b.waited >= 5u32 {
+            let (x, y, z) = mc_unpack_block_pos_1211(cell)
+            let _ = world.moving_blocks.remove(cell)
+            if is_moving_piston(world.get_block(x, y, z)) {
+                let state = mc_rules.arrival_1211(b.state, world.piston_neighbors((x, y, z)))
+                world.settle_piece((x, y, z), state)
+            }
+            return
+        }
+        b.waited += 1u32
+    } else {
+        b.progress = if b.progress + 0.5f32 > 1.0f32 { 1.0f32 } else { b.progress + 0.5f32 }
+    }
+    world.moving_blocks.insert(cell, b)
 }
 
 /// What is drawn for a moving block `part` of the way into the tick: each state, and whether it travels.
@@ -363,7 +371,7 @@ pub fn MovingBlock.drawn(b: MovingBlock, part: f32) -> Vec<(u16, bool)> {
 /// Every moving block within 68 blocks of the camera. It is lit as it stood in the cell it left.
 /// @derived net/minecraft/client/renderer/blockentity/PistonHeadRenderer.render
 pub fn append_moving_blocks(mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
-    let part = world.tick_part()
+    let part = world.blocks_part ?? world.tick_part()
     let keys = world.moving_blocks.keys_view()
     for i in 0u64..keys.len() {
         let .Some(b) = world.moving_blocks.lookup(keys[i]) else { continue }

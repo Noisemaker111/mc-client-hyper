@@ -1299,8 +1299,8 @@ pub fn apply_set_entity_data_packet(
         if etype == ENTITY_TYPE_CAMEL && idx == 19u8 && ser == 2 {
             let .Ok((tick, p2)) = try mc_read_varlong(payload, p1) else { break }
             let .Some(camel) = world.entities.lookup(eid) else { break }
-            // Below zero means sitting; only that and the size of a standing tick are read.
-            camel.pose_tick = if (tick >> 63u64) != 0u64 { -1i64 } else { tick.to_i64() }
+            // Below zero means sitting, since that tick turned round.
+            camel.pose_tick = if (tick >> 63u64) != 0u64 { -((tick ^ 0xffffffffffffffffu64).to_i64() + 1i64) } else { tick.to_i64() }
             world.upsert_entity(camel)
             applied = true
             cur = p2
@@ -1313,6 +1313,7 @@ pub fn apply_set_entity_data_packet(
                 let on = payload[p1] != 0u8
                 if on && !e1.dashing { e1.dashed_at = e1.age }
                 e1.dashing = on
+                e1.dashes += 1u32
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -1750,7 +1751,22 @@ pub fn apply_set_entity_data_packet(
         // `AbstractHorse.DATA_ID_FLAGS` bit 4: saddled, so it can be made to jump.
         if is_horse_like(etype) && idx == 17u8 && ser == 0 && p1 < payload.len() {
             if (payload[p1] & 4u8) != 0u8 { world.saddled.insert(eid) } else { let _ = world.saddled.remove(eid) }
+            let .Some(horse) = world.entities.lookup(eid) else { break }
+            horse.rears = (payload[p1] & 32u8) != 0u8
+            world.upsert_entity(horse)
+            applied = true
             cur = p1 + 1u64
+            continue
+        }
+        // `Pig.DATA_BOOST_TIME` (18) and `Strider.DATA_BOOST_TIME` (17): told each time the stick is used.
+        if (etype == ENTITY_TYPE_PIG && idx == 18u8 || etype == ENTITY_TYPE_STRIDER && idx == 17u8) && ser == 1 {
+            let .Ok((lasts, p2)) = try mc_read_varint(payload, p1) else { break }
+            let .Some(runs) = world.entities.lookup(eid) else { break }
+            runs.boost_ticks = lasts
+            runs.boosts += 1u32
+            world.upsert_entity(runs)
+            applied = true
+            cur = p2
             continue
         }
         if etype == ENTITY_TYPE_HORSE && idx == 18u8 && ser == 1 {
@@ -4045,9 +4061,11 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         }
     } else if packet_id == S2C_UPDATE_MOB_EFFECT {
         apply_update_mob_effect_1211(raw, conn.entity_id, mut conn.mob_effects)
+        world.effect_on_mount(raw, true)
         let _ = apply_combat_play_packet(packet_id, raw, conn.entity_id, mut conn.view_distance, mut conn.combat, mut conn.chat_messages, mut world)
     } else if packet_id == S2C_REMOVE_MOB_EFFECT {
         apply_remove_mob_effect_1211(raw, conn.entity_id, mut conn.mob_effects)
+        world.effect_on_mount(raw, false)
         let _ = apply_combat_play_packet(packet_id, raw, conn.entity_id, mut conn.view_distance, mut conn.combat, mut conn.chat_messages, mut world)
     } else if packet_id == S2C_PLAY_KEEP_ALIVE {
         let .Ok((ka, _np)) = try mc_read_i64_be(raw, 0u64) else { conn.last_error = .Some(.ProtocolError); return }

@@ -122,10 +122,14 @@ pub struct MoveRoom {
     pub kinds: Vec<MoveKind>
     pub states: Vec<u16>
     pub shapes: MoveShapes
-    /// How many of the shapes are the table's own; the rest are this tick's.
+    /// How many of the shapes are the table's own and the moving blocks'; the rest are this tick's.
     pub own_shapes: u64
+    pub table_shapes: u64
     /// Boats, shulkers and whatever else stands as a wall does.
     pub walls: Vec<Collider>
+    /// The blocks pistons are moving hereabouts, and the way that goes through them just now, for who is being shoved.
+    pub moving: Vec<MovingAt>
+    pub passes: u64
     /// The world border's sides: least x, least z, most x, most z.
     pub border: [f64; 4]
     pub border_shape: u32
@@ -229,7 +233,7 @@ pub fn MoveRoom.load() -> MoveRoom {
     shapes.at.push(ShapeAt { line, n: [3u32, 1u32, 3u32], cell: shapes.cells.len().to_u32() })
     for i in 0..9 { shapes.cells.push(i != 4) }
     let own_shapes = shapes.at.len()
-    let room = MoveRoom { kinds, states, shapes, own_shapes, walls: [], border: [0.0; 4], border_shape, lava_shape, floor: -64, ceiling: 320 }
+    let room = MoveRoom { kinds, states, shapes, own_shapes, table_shapes: own_shapes, walls: [], moving: [], passes: PASSES_NONE, border: [0.0; 4], border_shape, lava_shape, floor: -64, ceiling: 320 }
     room.set_border([-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0])
     room
 }
@@ -296,11 +300,11 @@ pub fn MoveBox.grown(b: MoveBox, by: f64) -> MoveBox {
 }
 
 /// Where one of a placed shape's lines stands.
-priv fn MoveRoom.line(room: MoveRoom, c: Collider, s: ShapeAt, axis: u64, i: u32) -> f64 {
+pub fn MoveRoom.line(room: MoveRoom, c: Collider, s: ShapeAt, axis: u64, i: u32) -> f64 {
     room.shapes.lines[(s.line[axis] + i).to_u64()] + c.sway[axis] + c.at[axis].to_f64()
 }
 
-priv fn MoveRoom.filled(room: MoveRoom, s: ShapeAt, x: u32, y: u32, z: u32) -> bool {
+pub fn MoveRoom.filled(room: MoveRoom, s: ShapeAt, x: u32, y: u32, z: u32) -> bool {
     room.shapes.cells[(s.cell + (x * s.n[1u64] + y) * s.n[2u64] + z).to_u64()]
 }
 
@@ -364,7 +368,7 @@ pub fn MoveRoom.meets(room: MoveRoom, c: Collider, b: MoveBox) -> bool {
 
 /// The last line at or before a place, or -1 before them all.
 /// @derived net/minecraft/world/phys/shapes/VoxelShape.findIndex
-priv fn MoveRoom.cell_of(room: MoveRoom, c: Collider, s: ShapeAt, axis: u64, v: f64) -> i32 {
+pub fn MoveRoom.cell_of(room: MoveRoom, c: Collider, s: ShapeAt, axis: u64, v: f64) -> i32 {
     let i = 0u32
     while i <= s.n[axis] && !(v < room.line(c, s, axis, i)) { i += 1u32 }
     i.to_i32() - 1
@@ -492,6 +496,10 @@ pub fn ground_friction<P: MovePlace>(place: P, room: MoveRoom, b: MoveBox) -> f3
             if sides > 0 && (y == y0 || y == y1) { continue }
             let state = place.state_at(x, y, z)
             let k = room.kind(state)
+            if k.does == DOES_MOVING_PISTON {
+                if room.meets(room.moving_shape(x, y, z), under) { sum += k.friction; count += 1 }
+                continue
+            }
             let (shape, _) = shape_for(k, who, y)
             if shape == SHAPE_NONE || state == STATE_LILY_PAD { continue }
             if !room.meets(Collider { shape, sway: if k.sway > 0.0 { sway_at(k.sway, x, z) } else { [0.0; 3] }, at: [x, y, z] }, under) { continue }
@@ -520,6 +528,13 @@ pub fn blocks_met<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, b: M
                 if suffocating && k.flags & MOVES_SUFFOCATES == 0u32 { continue }
                 if edges == 1 && k.flags & MOVES_LARGE == 0u32 { continue }
                 if edges == 2 && k.does != DOES_MOVING_PISTON { continue }
+                if k.does == DOES_MOVING_PISTON {
+                    let c = room.moving_shape(x, y, z)
+                    if c.shape == SHAPE_NONE || !place.loaded(x, z) || !room.meets(c, b) { continue }
+                    out.push(c)
+                    if one { return }
+                    continue
+                }
                 let (shape, whole) = if who.walks_on_lava && k.fluid == 2u8 { (if still_lava_holds(place, room, k, who, x, y, z) { room.lava_shape } else { SHAPE_NONE }, false) } else { shape_for(k, who, y) }
                 if shape == SHAPE_NONE || !place.loaded(x, z) { continue }
                 let c = Collider { shape, sway: if k.sway > 0.0 { sway_at(k.sway, x, z) } else { [0.0; 3] }, at: [x, y, z] }
@@ -657,7 +672,7 @@ pub fn fluid_pull<P: MovePlace>(place: P, room: MoveRoom, k: MoveKind, x: i32, y
             let walled = false
             for up in 0i32..2i32 {
                 let by = room.kind(place.state_at(x + ways[w][0u64], y + up, z + ways[w][1u64]))
-                if by.fluid != k.fluid && by.flags & MOVES_ICE == 0u32 && by.flags & (MOVES_STURDY << ways[w][2u64].to_u32()) != 0u32 { walled = true }
+                if by.fluid != k.fluid && by.flags & MOVES_ICE == 0u32 && (by.flags & (MOVES_STURDY << ways[w][2u64].to_u32()) != 0u32 || by.does == DOES_MOVING_PISTON && room.moving_face_full([x + ways[w][0u64], y + up, z + ways[w][1u64]], ways[w][0u64], ways[w][1u64])) { walled = true }
             }
             if walled {
                 pull = unit_of(pull)
@@ -750,7 +765,8 @@ priv fn MoveRoom.top_of(room: MoveRoom, shape: u32) -> f64 {
 
 /// How high a block's shape stands where it is for who asks, or `.None` where nothing does.
 pub fn stands_at<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, x: i32, y: i32, z: i32) -> Option<f64> {
-    let (shape, _) = shape_for(room.kind(place.state_at(x, y, z)), who, y)
+    let k = room.kind(place.state_at(x, y, z))
+    let shape = if k.does == DOES_MOVING_PISTON { room.moving_shape(x, y, z).shape } else { shape_for(k, who, y).0 }
     if shape == SHAPE_NONE { return .None }
     .Some(room.top_of(shape))
 }
