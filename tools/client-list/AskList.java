@@ -180,7 +180,8 @@ public class AskList {
     /** What the client sends back on its own, seen on what the handles family had it take in. */
     static final Map<String, String> REPLIED = Map.of("sends configuration/keep_alive", "configuration/keep_alive", "sends configuration/pong", "configuration/ping",
         "sends configuration/select_known_packs", "configuration/select_known_packs", "sends play/keep_alive", "play/keep_alive", "sends play/pong", "play/ping",
-        "sends play/accept_teleportation", "play/player_position", "sends play/move_player_pos_rot", "play/player_position");
+        "sends play/accept_teleportation", "play/player_position", "sends play/move_player_pos_rot", "play/player_position",
+        "sends play/chunk_batch_received", "play/chunk_batch_finished");
     /** Messages another family hands the client as the server sends them, and compares what comes of it. */
     static final Map<String, String> SEEN = Map.ofEntries(Map.entry("handles play/open_screen", "^ui\\.ContainerScreen: generic_9x3/"),
         Map.entry("handles play/merchant_offers", "^ui\\.MerchantScreen: merchant at"),
