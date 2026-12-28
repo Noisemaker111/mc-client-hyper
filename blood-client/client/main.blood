@@ -784,6 +784,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
     let live_xp_bar = conn.xp_progress
     let live_xp_lvl = conn.xp_level
+    let (live_hearts, live_mount_hp, live_jump_bar) = vehicle_hud(world, conn.combat.riding_vehicle_eid)
     let got_hp = conn.got_health
     let got_xp = conn.got_experience
     let got_armor = conn.got_armor
@@ -1138,6 +1139,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         underwater: is_underwater,
         xp_progress: live_xp_bar,
         xp_level: live_xp_lvl,
+        vehicle_hearts: live_hearts, vehicle_health: live_mount_hp, jump_bar: live_jump_bar,
         chat_lines: live_chat,
         nameplates: live_nameplates,
         slot_tool_tiles: [],
@@ -1375,6 +1377,7 @@ priv fn run_interactive_window_client(
     let crack_has = false; let crack_bx = 0; let crack_by = 0; let crack_bz = 0; let crack_st = -1
     let anim_time_sec: f32 = 0.0f32
     let tick_accum_sec: f32 = 0.0f32
+    let jump_held_sec: f32 = 0.0f32
     let cur_w = width
     let cur_h = height
     let display_fps: i64 = 0i64
@@ -1486,6 +1489,11 @@ priv fn run_interactive_window_client(
 
             if conn.combat.riding_vehicle_eid > 0 && world.entities.lookup(conn.combat.riding_vehicle_eid) is .Some(veh) {
                 phys.feet_pos = math.Vec3.new(veh.x.to_f32(), veh.y.to_f32() + 0.5f32, veh.z.to_f32()); phys.vel = math.Vec3.ZERO; cam.position = phys.eye_pos()
+                // Holding jump charges a saddled mount's bar; letting go sends the jump.
+                if st.up { jump_held_sec += dt } else if jump_held_sec > 0.0f32 {
+                    if connected { connected = conn.send_riding_jump(riding_jump_scale((jump_held_sec * 20.0f32).to_i64().to_i32())) }
+                    jump_held_sec = 0.0f32
+                }
                 if connected && conn.phase == ClientPhase.Play && (st.down || st.up || st.forward || st.backward || st.left || st.right) {
                     let sw = (if st.left { 1.0f32 } else { 0.0f32 }) - (if st.right { 1.0f32 } else { 0.0f32 })
                     let fw = (if st.forward { 1.0f32 } else { 0.0f32 }) - (if st.backward { 1.0f32 } else { 0.0f32 })
@@ -1646,6 +1654,7 @@ priv fn run_interactive_window_client(
         let vig_amb = if world.dimension == DIM_NETHER { 0.1f32 } else { 0.0f32 }
         let vig_bright = vig_lg * (1.0f32 - vig_amb) + vig_amb
         let vig_strength = if vig_bright >= 1.0f32 { 0.0f32 } else if vig_bright <= 0.0f32 { 1.0f32 } else { 1.0f32 - vig_bright }
+        let (mount_hearts, mount_hp, mount_jumps) = vehicle_hud(world, conn.combat.riding_vehicle_eid)
         upload_hud_with_world_overlays(move HudState {
             width: cur_w, height: cur_h, selected_slot, fps: display_fps,
             held_name_alpha,
@@ -1662,6 +1671,7 @@ priv fn run_interactive_window_client(
             underwater: is_uw,
             xp_progress: conn.xp_progress,
             xp_level: conn.xp_level,
+            vehicle_hearts: mount_hearts, vehicle_health: mount_hp, jump_bar: mount_jumps, jump_scale: riding_jump_scale((jump_held_sec * 20.0f32).to_i64().to_i32()),
             chat_lines: chat_copy,
             chat_input_open: chat_input.open,
             chat_input_text: chat_input.text.clone(),
