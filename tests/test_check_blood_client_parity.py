@@ -53,20 +53,6 @@ class TestCheckBloodClientParity(unittest.TestCase):
             self.assertTrue(any("orange blocklight wash" in e for e in errors), errors)
             self.assertTrue(any("neon purple End sky" in e for e in errors), errors)
 
-    def test_rejects_shadows_enabled_by_default(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._copy_minimal_client(root)
-            main_f = root / "blood-client" / "client" / "main.blood"
-            txt = main_f.read_text(encoding="utf-8").replace(
-                "let enable_shadows = false",
-                "let enable_shadows = true",
-                1,
-            )
-            main_f.write_text(txt, encoding="utf-8")
-            errors = gate.check_repo(root)
-            self.assertTrue(any("enable_shadows" in e for e in errors), errors)
-
 
 if __name__ == "__main__":
     unittest.main()

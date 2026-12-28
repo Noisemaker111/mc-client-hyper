@@ -1,0 +1,435 @@
+/// The passes the finished picture goes through: another creature's eyes, and whatever a resource pack makes of them. They
+/// are the game's own files, `shaders/post` naming programs of `shaders/program`, run as they are written.
+namespace voxel_client
+
+/// The chains this client plays, and those of the game's it does not.
+priv const PLAYED: [str; 3] = ["creeper", "spider", "invert"]
+priv const NOT_PLAYED: [str; 3] = ["blur", "entity_outline", "transparency"]
+
+/// The files the played chains read, under `assets/minecraft`, and where their pictures lie in the atlas.
+@derive(std.Default)
+pub struct EffectBook {
+    pub files: Map<str, str> = Map.new()
+    /// The names passes give for what they look at beside the target before them, targets among them.
+    pub asked: Vec<str> = []
+    pub pictures: Map<str, (u32, u32, u32, u32)> = Map.new()
+}
+
+/// What a pass looks at beside the target before it.
+@derive(Copy)
+priv enum Looked { Target { at: u32 }, Depth, Picture { x: u32, y: u32, w: u32, h: u32, smooth: bool } }
+
+priv struct ExtraPicture {
+    name: str = ""
+    id: str = ""
+    wide: f32 = 0.0f32
+    high: f32 = 0.0f32
+    smooth: bool = false
+}
+
+priv struct EffectPass {
+    program: str = ""
+    from: str = ""
+    into: str = ""
+    smooth: bool = false
+    extra: Vec<ExtraPicture> = []
+    values: Vec<(str, Vec<f32>)> = []
+}
+
+priv struct EffectChain {
+    /// Each target's name and its size, 0 for the screen's.
+    targets: Vec<(str, u32, u32)> = []
+    passes: Vec<EffectPass> = []
+}
+
+/// A program's list: its two shaders, the pictures it knows, its uniforms and how it blends.
+priv struct EffectProgram {
+    vertex: str = ""
+    fragment: str = ""
+    pictures: Vec<str> = []
+    values: Vec<(str, Vec<f32>)> = []
+    way: str = "add"
+    colour: str = "one"
+    clear: str = "one"
+}
+
+priv fn read_numbers(at: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
+    let out: Vec<f32> = []
+    let list = at
+    while list.next_elem()? is .Some(one) { out.push(one.as_f64()?.to_f32()) }
+    out
+}
+
+/// @derived net/minecraft/client/renderer/PostChain.load & net/minecraft/client/renderer/PostChain.parsePassNode
+priv fn read_chain(raw: [u8]) -> EffectChain fails { std.json.Bad } {
+    let chain = EffectChain {}
+    let top = std.json.Cursor.new(raw)
+    while top.next_field()? is .Some(part) {
+        if part.key_eq("targets") {
+            let list = part.value
+            while list.next_elem()? is .Some(one) {
+                if (try one.as_str()) is .Ok(name) { chain.targets.push((name, 0u32, 0u32)); continue }
+                let (name, w, h) = ("", 0u32, 0u32)
+                let fields = one
+                while fields.next_field()? is .Some(f) {
+                    if f.key_eq("name") { name = f.value.as_str()? }
+                    else if f.key_eq("width") { w = f.value.as_f64()?.to_u32() }
+                    else if f.key_eq("height") { h = f.value.as_f64()?.to_u32() }
+                }
+                chain.targets.push((name, w, h))
+            }
+        } else if part.key_eq("passes") {
+            let list = part.value
+            while list.next_elem()? is .Some(one) {
+                let pass = EffectPass {}
+                let fields = one
+                while fields.next_field()? is .Some(f) {
+                    if f.key_eq("name") { pass.program = f.value.as_str()? }
+                    else if f.key_eq("intarget") { pass.from = f.value.as_str()? }
+                    else if f.key_eq("outtarget") { pass.into = f.value.as_str()? }
+                    else if f.key_eq("use_linear_filter") { pass.smooth = f.value.as_bool()? }
+                    else if f.key_eq("auxtargets") {
+                        let extras = f.value
+                        while extras.next_elem()? is .Some(each) {
+                            let extra = ExtraPicture {}
+                            let about = each
+                            while about.next_field()? is .Some(g) {
+                                if g.key_eq("name") { extra.name = g.value.as_str()? }
+                                else if g.key_eq("id") { extra.id = g.value.as_str()? }
+                                else if g.key_eq("width") { extra.wide = g.value.as_f64()?.to_f32() }
+                                else if g.key_eq("height") { extra.high = g.value.as_f64()?.to_f32() }
+                                else if g.key_eq("bilinear") { extra.smooth = g.value.as_bool()? }
+                            }
+                            pass.extra.push(move extra)
+                        }
+                    } else if f.key_eq("uniforms") { pass.values = read_values(f.value)? }
+                }
+                chain.passes.push(move pass)
+            }
+        }
+    }
+    chain
+}
+
+/// A list of uniforms; one number for several stands for each of them.
+/// @derived net/minecraft/client/renderer/EffectInstance.parseUniformNode
+priv fn read_values(at: std.json.Cursor) -> Vec<(str, Vec<f32>)> fails { std.json.Bad } {
+    let out: Vec<(str, Vec<f32>)> = []
+    let list = at
+    while list.next_elem()? is .Some(one) {
+        let name = ""
+        let count = 0u64
+        let numbers: Vec<f32> = []
+        let fields = one
+        while fields.next_field()? is .Some(f) {
+            if f.key_eq("name") { name = f.value.as_str()? }
+            else if f.key_eq("count") { count = f.value.as_u64()? }
+            else if f.key_eq("values") { numbers = read_numbers(f.value)? }
+        }
+        if numbers.len() == 1u64 { while numbers.len() < count { numbers.push(numbers[0u64]) } }
+        out.push((name, move numbers))
+    }
+    out
+}
+
+/// @derived net/minecraft/client/renderer/EffectInstance & com/mojang/blaze3d/shaders/BlendMode.stringToBlendFactor
+priv fn read_program(raw: [u8]) -> EffectProgram fails { std.json.Bad } {
+    let program = EffectProgram {}
+    let clear = ""
+    let top = std.json.Cursor.new(raw)
+    while top.next_field()? is .Some(part) {
+        if part.key_eq("vertex") { program.vertex = part.value.as_str()? }
+        else if part.key_eq("fragment") { program.fragment = part.value.as_str()? }
+        else if part.key_eq("uniforms") { program.values = read_values(part.value)? }
+        else if part.key_eq("samplers") {
+            let list = part.value
+            while list.next_elem()? is .Some(one) {
+                let fields = one
+                while fields.next_field()? is .Some(f) { if f.key_eq("name") { program.pictures.push(f.value.as_str()?) } }
+            }
+        } else if part.key_eq("blend") {
+            let fields = part.value
+            while fields.next_field()? is .Some(f) {
+                if f.key_eq("func") { program.way = f.value.as_str()? }
+                else if f.key_eq("srcrgb") { program.colour = f.value.as_str()? }
+                else if f.key_eq("srcalpha") { clear = f.value.as_str()? }
+            }
+        }
+    }
+    program.clear = if clear.is_empty() { program.colour.clone() } else { clear }
+    program
+}
+
+/// What a colour laid on a cleared target is multiplied by.
+priv fn blend_share(named: str) -> str {
+    let how = named.replace("_", "").replace("one", "1").replace("zero", "0").replace("minus", "-")
+    match how {
+        "0" | "dstcolor" | "dstalpha" => "vec4(0.0)",
+        "srccolor" => "c",
+        "1-srccolor" => "1.0 - c",
+        "srcalpha" => "vec4(c.a)",
+        "1-srcalpha" => "vec4(1.0 - c.a)",
+        _ => "vec4(1.0)",
+    }
+}
+
+/// Reads what chains name, down to their shaders, and which pictures they ask for.
+priv fn effects_read(archive: zip.Archive, opts: zip.Options, chains: [str]) -> EffectBook {
+    let book = EffectBook {}
+    for i in 0u64..chains.len() {
+        let path = "shaders/post/${chains[i]}.json"
+        if !book.read(archive, opts, path) { continue }
+        let .Some(said) = book.files.get_view(path) else { continue }
+        let .Ok(chain) = try read_chain(said) else { continue }
+        for k in 0u64..chain.passes.len() {
+            for e in 0u64..chain.passes[k].extra.len() { book.asked.push(chain.passes[k].extra[e].id.clone()) }
+            let list = "shaders/program/${chain.passes[k].program}.json"
+            if !book.read(archive, opts, list) { continue }
+            let .Some(text) = book.files.get_view(list) else { continue }
+            let .Ok(program) = try read_program(text) else { continue }
+            let _ = book.read(archive, opts, "shaders/program/${program.vertex}.vsh")
+            let _ = book.read(archive, opts, "shaders/program/${program.fragment}.fsh")
+        }
+    }
+    book
+}
+
+/// What the played chains read, with their pictures put in the atlas.
+pub fn load_effects(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, mut dst: [u8], mut room: LetterRoom) -> EffectBook {
+    let book = effects_read(archive, opts, PLAYED)
+    for i in 0u64..book.asked.len() {
+        let id = book.asked[i].clone()
+        if book.pictures.contains(id) { continue }
+        let .Some(picture) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, asset_file("textures/effect", id, ".png")) else { continue }
+        let .Some((x, y)) = room.place(picture.w, picture.h) else { continue }
+        blit_sprite_exact(mut dst, x, y, picture.w, picture.h, picture)
+        book.pictures.insert(id, (x, y, picture.w, picture.h))
+    }
+    book
+}
+
+/// The files under `assets/minecraft` that nothing but a chain the client does not play asks for.
+pub fn effects_left_out(archive: zip.Archive, opts: zip.Options) -> Set<str> {
+    let played = effects_read(archive, opts, PLAYED)
+    let others = effects_read(archive, opts, NOT_PLAYED)
+    let out: Set<str> = Set.new()
+    let paths = others.files.keys_view()
+    for i in 0u64..paths.len() { if !played.files.contains(paths[i]) { let _ = out.insert(paths[i].clone()) } }
+    out
+}
+
+priv fn EffectBook.read(mut book: EffectBook, archive: zip.Archive, opts: zip.Options, path: str) -> bool {
+    if book.files.contains(path) { return true }
+    let .Ok(raw) = try archive.bytes("assets/minecraft/${path}", opts) else { return false }
+    let .Ok(text) = try std.text.from_utf8(raw) else { return false }
+    book.files.insert(path.clone(), text)
+    true
+}
+
+/// The passes to run, as `wgpu_host_set_chain` takes them: first the target the world is drawn to, last the window.
+pub struct ChainPlan {
+    wide: u32
+    high: u32
+    /// Passes that come before the part of the HUD that lies under a screen.
+    before: u32 = 0u32
+    sizes: Vec<(u32, u32)> = []
+    passes: Vec<[u32; 12]> = []
+    text: str = ""
+}
+
+pub fn ChainPlan.new(wide: u32, high: u32) -> ChainPlan { ChainPlan { wide, high, sizes: [(wide, high)] } }
+
+/// Adds a chain's passes; none of them when any cannot be run, and then the picture stays as it is.
+/// @derived net/minecraft/client/renderer/PostChain.addPass & net/minecraft/client/renderer/PostChain.updateOrthoMatrix
+pub fn ChainPlan.add(mut plan: ChainPlan, book: EffectBook, name: str) -> bool {
+    let .Some(said) = book.files.get_view("shaders/post/${name}.json") else { return false }
+    let .Ok(chain) = try read_chain(said) else { return false }
+    let kept = (plan.sizes.len(), plan.passes.len(), plan.text.clone())
+    let places: Map<str, u32> = Map.new()
+    places.insert("minecraft:main", 0u32)
+    for i in 0u64..chain.targets.len() {
+        let (target, w, h) = chain.targets[i].clone()
+        if places.contains(target) { return false }
+        places.insert(target, plan.sizes.len().to_u32())
+        plan.sizes.push((if w == 0u32 { plan.wide } else { w }, if h == 0u32 { plan.high } else { h }))
+    }
+    for i in 0u64..chain.passes.len() {
+        if plan.add_pass(book, chain.passes[i], places) { continue }
+        while plan.sizes.len() > kept.0 { let _ = try plan.sizes.pop() }
+        while plan.passes.len() > kept.1 { let _ = try plan.passes.pop() }
+        plan.text = kept.2.clone()
+        return false
+    }
+    true
+}
+
+/// @derived net/minecraft/client/renderer/PostPass.process & net/minecraft/client/renderer/PostChain.parsePassNode
+priv fn ChainPlan.add_pass(mut plan: ChainPlan, book: EffectBook, pass: EffectPass, places: Map<str, u32>) -> bool {
+    let .Some(list) = book.files.get_view("shaders/program/${pass.program}.json") else { return false }
+    let .Ok(program) = try read_program(list) else { return false }
+    let .Some(vertex) = book.files.get_view("shaders/program/${program.vertex}.vsh") else { return false }
+    let .Some(fragment) = book.files.get_view("shaders/program/${program.fragment}.fsh") else { return false }
+    let .Some(from) = places.lookup(pass.from) else { return false }
+    let .Some(into) = places.lookup(pass.into) else { return false }
+    let (from_w, from_h) = plan.sizes[from.to_u64()]
+    let (into_w, into_h) = plan.sizes[into.to_u64()]
+
+    let values: Map<str, Vec<f32>> = Map.new()
+    for i in 0u64..program.values.len() { values.insert(program.values[i].0.clone(), program.values[i].1.clone()) }
+    for i in 0u64..pass.values.len() {
+        if !values.contains(pass.values[i].0) { return false }
+        values.insert(pass.values[i].0.clone(), pass.values[i].1.clone())
+    }
+    let (w, h) = (plan.wide.to_f32(), plan.high.to_f32())
+    // A program only hears of these when its list names them.
+    let own: Vec<(str, Vec<f32>)> = []
+    own.push(("ProjMat", [2.0f32 / w, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32 / h, 0.0f32, 0.0f32, 0.0f32, 0.0f32, -2.0f32 / 999.9f32, 0.0f32, -1.0f32, -1.0f32, -1_000.1f32 / 999.9f32, 1.0f32]))
+    own.push(("InSize", [from_w.to_f32(), from_h.to_f32()]))
+    own.push(("OutSize", [into_w.to_f32(), into_h.to_f32()]))
+    own.push(("ScreenSize", [w, h]))
+
+    let looks: Map<str, Looked> = Map.new()
+    for i in 0u64..pass.extra.len() {
+        let extra = pass.extra[i].clone()
+        let deep = extra.id.ends_with(":depth")
+        let target = if deep { extra.id[0u64..extra.id.len() - ":depth".len()].clone() } else { extra.id.clone() }
+        let size = (extra.wide, extra.high)
+        if places.lookup(target) is .Some(at) {
+            let (tw, th) = plan.sizes[at.to_u64()]
+            size = (tw.to_f32(), th.to_f32())
+            looks.insert(extra.name.clone(), if deep { Looked.Depth } else { Looked.Target { at } })
+        } else {
+            if deep { return false }
+            let .Some((px, py, pw, ph)) = book.pictures.lookup(extra.id) else { return false }
+            looks.insert(extra.name.clone(), Looked.Picture { x: px, y: py, w: pw, h: ph, smooth: extra.smooth })
+        }
+        own.push(("AuxSize${i}", [size.0, size.1]))
+    }
+    for i in 0u64..own.len() { if values.contains(own[i].0) { values.insert(own[i].0.clone(), own[i].1.clone()) } }
+
+    let .Some(first) = read_glsl(vertex) else { return false }
+    let .Some(second) = read_glsl(fragment) else { return false }
+    // The screen's pictures first, each stage naming the same ones the same way.
+    let inputs: [u32; 12] = [into, if pass.smooth { 1u32 } else { 0u32 }, 0u32, 0u32, 255u32, 255u32, 255u32, 255u32, 255u32, 255u32, 255u32, 255u32]
+    let used = 0u64
+    let seen: Map<str, str> = Map.new()
+    for stage in [first.pictures.clone(), second.pictures.clone()] {
+        for i in 0u64..stage.len() {
+            let name = stage[i].clone()
+            if seen.contains(name) { continue }
+            let what = Looked.Target { at: from }
+            if name != "DiffuseSampler" && program.pictures.contains(name) { if looks.lookup(name) is .Some(found) { what = found } }
+            let (place, lies) = match what {
+                Looked.Target { at } => {
+                    if used >= GLSL_PICTURES || at == into { return false }
+                    inputs[4u64 + used] = at
+                    used += 1u64
+                    ("layout(set = 0, binding = ${2u64 + used}) uniform texture2D ${name}_t;\n", if pass.smooth { "0.0" } else { "1.0, 0.0, 0.0, 0.0" })
+                }
+                Looked.Depth => ("#define ${name}_t pack_atlas\n", "0.0, 0.0, 0.0, 1.0")
+                Looked.Picture { x, y, w: pw, h: ph, smooth } => ("#define ${name}_t pack_atlas\n", "${x}.0, ${y}.0, ${pw}.0, ${if smooth { "-" } else { "" }}${ph}.0")
+            }
+            seen.insert(name.clone(), "${place}#define ${name}_s pack_sampler\nconst vec4 ${name}_r = vec4(${lies});\n")
+        }
+    }
+
+    let passed: Map<str, u64> = Map.new()
+    for i in 0u64..first.gives.len() { passed.insert(first.gives[i].name.clone(), i) }
+    let .Some(top) = outside(first, values, seen) else { return false }
+    let .Some(bottom) = outside(second, values, seen) else { return false }
+    let v = "${glsl_start()}${top}int pack_VertexID;\nvec4 pack_FragCoord;\n"
+    for i in 0u64..first.takes.len() { v.push("${first.takes[i].kind} ${first.takes[i].name};\n") }
+    for i in 0u64..first.gives.len() { v.push("layout(location = ${i}) ${if first.gives[i].flat { "flat " } else { "" }}out ${first.gives[i].kind} ${first.gives[i].name};\n") }
+    v.push(first.code())
+    v.push("\nvoid main() {\n  int corners[6] = int[6](0, 1, 2, 2, 3, 0);\n  pack_VertexID = corners[gl_VertexIndex];\n")
+    v.push("  float right = pack_VertexID == 1 || pack_VertexID == 2 ? ${into_w}.0 : 0.0;\n  float upper = pack_VertexID >= 2 ? ${into_h}.0 : 0.0;\n")
+    for i in 0u64..first.takes.len() {
+        if first.takes[i].name != "Position" { continue }
+        v.push(if first.takes[i].kind == "vec3" { "  Position = vec3(right, upper, 500.0);\n" } else { "  Position = vec4(right, upper, 500.0, 1.0);\n" })
+    }
+    v.push(timed(first))
+    // OpenGL's depths run from -1, everyone else's from 0.
+    v.push("  pack_main();\n  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n}\n")
+
+    let f = "${glsl_start()}${bottom}int pack_VertexID;\nvec4 pack_FragCoord;\n"
+    for i in 0u64..second.takes.len() {
+        let it = second.takes[i]
+        if passed.lookup(it.name) is .Some(at) { f.push("layout(location = ${at}) ${if it.flat { "flat " } else { "" }}in ${it.kind} ${it.name};\n") }
+        else { f.push("${it.kind} ${it.name};\n") }
+    }
+    if second.gives.len() != 1u64 || second.gives[0u64].kind != "vec4" { return false }
+    let colour = second.gives[0u64].name.clone()
+    f.push("layout(location = 0) out vec4 ${colour};\n")
+    f.push(second.code())
+    f.push("\nvoid main() {\n  pack_FragCoord = vec4(gl_FragCoord.x, ${into_h}.0 - gl_FragCoord.y, gl_FragCoord.z, gl_FragCoord.w);\n")
+    f.push(timed(second))
+    // Its target is cleared to nothing, so what it blends with is 0.
+    let sign = match program.way.trim() { "reversesubtract" | "reverse_subtract" | "min" => "0.0 * ", _ => "" }
+    let plain = program.way.trim() == "max"
+    let (rgb, a) = if plain { ("vec4(1.0)", "vec4(1.0)") } else { (blend_share(program.colour), blend_share(program.clear)) }
+    f.push("  pack_main();\n  vec4 c = clamp(${colour}, vec4(0.0), vec4(1.0));\n  vec4 rgb = ${rgb};\n  vec4 a = ${a};\n  ${colour} = ${sign}vec4(c.rgb * rgb.rgb, c.a * a.a);\n}\n")
+    inputs[2u64] = v.len().to_u32()
+    inputs[3u64] = f.len().to_u32()
+    plan.text.push(v)
+    plan.text.push(f)
+    plan.passes.push(inputs)
+    true
+}
+
+/// A stage's uniforms and pictures, written out; the time alone changes from frame to frame.
+priv fn outside(stage: GlslStage, values: Map<str, Vec<f32>>, seen: Map<str, str>) -> Option<str> {
+    let out = ""
+    let none: Vec<f32> = []
+    for i in 0u64..stage.pictures.len() { if seen.lookup(stage.pictures[i]) is .Some(text) { out.push(text) } }
+    for i in 0u64..stage.uniforms.len() {
+        let one = stage.uniforms[i].clone()
+        if one.name == "Time" && one.kind == "float" { if values.contains("Time") { out.push("float Time;\n") } else { out.push("const float Time = 0.0;\n") }; continue }
+        let .Some(said) = glsl_constant(one, values.lookup(one.name) ?? none.clone()) else { return .None }
+        out.push(said)
+    }
+    .Some(out)
+}
+
+/// `PostChain.process` counts the time in seconds and starts over at each.
+priv fn timed(stage: GlslStage) -> str {
+    for i in 0u64..stage.uniforms.len() { if stage.uniforms[i].name == "Time" && stage.uniforms[i].kind == "float" { return "  Time = fract(pack_weather.y);\n" } }
+    ""
+}
+
+/// Everything after this lies over the HUD's lower part.
+pub fn ChainPlan.under_a_screen(mut plan: ChainPlan) { plan.before = plan.passes.len().to_u32() }
+
+/// Hands the passes to the graphics library, a plain copy to the window last. True when it took them.
+pub fn ChainPlan.play(mut plan: ChainPlan) -> bool needs { WgpuHost } {
+    let b = std.bytes.Bytes.new()
+    if plan.passes.is_empty() { return WgpuHost.set_chain(b.view_of(), b.view_of()) == 0 }
+    let v = "#version 450\nlayout(location = 0) out vec2 at;\nvoid main() {\n  at = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));\n  gl_Position = vec4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);\n}\n"
+    let f = "#version 450\nlayout(location = 0) in vec2 at;\nlayout(location = 0) out vec4 colour;\nlayout(set = 0, binding = 1) uniform sampler near;\nlayout(set = 0, binding = 3) uniform texture2D whole;\nvoid main() { colour = vec4(textureLod(sampler2D(whole, near), at, 0.0).rgb, 1.0); }\n"
+    b.push_u32_le(plan.sizes.len().to_u32())
+    b.push_u32_le(plan.passes.len().to_u32() + 1u32)
+    b.push_u32_le(plan.before)
+    b.push_u32_le(0u32)
+    for i in 0u64..plan.sizes.len() { b.push_u32_le(plan.sizes[i].0); b.push_u32_le(plan.sizes[i].1) }
+    for i in 0u64..plan.passes.len() { for k in 0u64..12u64 { b.push_u32_le(plan.passes[i][k]) } }
+    let last: [u32; 12] = [plan.sizes.len().to_u32(), 0u32, v.len().to_u32(), f.len().to_u32(), 0u32, 255u32, 255u32, 255u32, 255u32, 255u32, 255u32, 255u32]
+    for k in 0u64..12u64 { b.push_u32_le(last[k]) }
+    let text = std.bytes.of_str("${plan.text}${v}${f}")
+    WgpuHost.set_chain(b.view_of(), text.view_of()) == 0
+}
+
+/// The chain for each kind of eyes `eyes_of` tells apart.
+priv const EYES: [str; 4] = ["", "creeper", "spider", "invert"]
+
+/// What the finished picture goes through right now.
+pub struct ScreenEffects { shown: str = "" }
+
+/// Sees that a frame of this size goes through the chain of the eyes it is seen with. A chain that cannot be run leaves it as it is.
+/// @derived net/minecraft/client/renderer/GameRenderer.loadEffect
+pub fn ScreenEffects.show(mut e: ScreenEffects, book: EffectBook, eyes: u32, wide: u32, high: u32) needs { WgpuHost } {
+    let wanted = if eyes == 0u32 { "" } else { "${eyes} ${wide} ${high}" }
+    if e.shown == wanted { return }
+    e.shown = wanted
+    let plan = ChainPlan.new(wide, high)
+    if eyes != 0u32 { let _ = plan.add(book, EYES[eyes.to_u64()]) }
+    let _ = plan.play()
+}
