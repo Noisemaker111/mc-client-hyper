@@ -593,6 +593,40 @@ pub fn parse_server_address(addr: str) -> (str, u16) {
     (addr.clone(), 25565u16)
 }
 
+/// The fifteen rows a sidebar shows: highest score first, then by name with no regard to case.
+/// @derived net/minecraft/client/gui/Gui.displayScoreboardSidebar
+priv fn sidebar_rows(entries: [ScoreboardEntry]) -> Vec<ScoreboardEntry> {
+    let rows: Vec<ScoreboardEntry> = []
+    let taken: Vec<bool> = []
+    for _ in 0u64..entries.len() { taken.push(false) }
+    while rows.len() < entries.len() && rows.len() < 15u64 {
+        let best = entries.len()
+        for i in 0u64..entries.len() {
+            if !taken[i] && (best == entries.len() || ranks_above(entries[i].owner, entries[i].score, entries[best].owner, entries[best].score)) { best = i }
+        }
+        taken[best] = true
+        rows.push(ScoreboardEntry { owner: entries[best].owner.clone(), score: entries[best].score.clone() })
+    }
+    rows
+}
+
+priv fn ranks_above(a: str, a_score: str, b: str, b_score: str) -> bool {
+    let x = try { std.num.parse_i64(a_score)? } catch { _ => 0i64 }
+    let y = try { std.num.parse_i64(b_score)? } catch { _ => 0i64 }
+    if x != y { return x > y }
+    let an = std.bytes.of_str(a)
+    let bn = std.bytes.of_str(b)
+    let av = an.view_of()
+    let bv = bn.view_of()
+    for i in 0u64..av.len() {
+        if i >= bv.len() { return false }
+        let c = if av[i] >= 65u8 && av[i] <= 90u8 { av[i] + 32u8 } else { av[i] }
+        let d = if bv[i] >= 65u8 && bv[i] <= 90u8 { bv[i] + 32u8 } else { bv[i] }
+        if c != d { return c < d }
+    }
+    av.len() < bv.len()
+}
+
 /// Extracts live scoreboard sidebar, online player list, title/subtitle, action bar, and death text.
 /// @derived net/minecraft/client/gui/Gui
 pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: bool, tab_held: bool, attack_strength: f32) -> LiveOverlayState {
@@ -617,7 +651,7 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
                 for j in 0u64..sb_entries.len() {
                     if sb_entries[j].owner == owner { sb_entries[j].score = score.clone(); updated = true; break }
                 }
-                if !updated && sb_entries.len() < 15u64 { sb_entries.push(ScoreboardEntry { owner, score }) }
+                if !updated { sb_entries.push(ScoreboardEntry { owner, score }) }
             }
         } else if line.starts_with("[Player] ") {
             let pname = line[9u64..line.len()].clone()
@@ -640,7 +674,7 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
             }
         }
     }
-    LiveOverlayState { scoreboard_title: sb_title, scoreboard_entries: sb_entries, online_players, title_text, subtitle_text, action_bar_text, death_msg, player_dead, paused, tab_held, attack_strength }
+    LiveOverlayState { scoreboard_title: sb_title, scoreboard_entries: sidebar_rows(sb_entries.view_of()), online_players, title_text, subtitle_text, action_bar_text, death_msg, player_dead, paused, tab_held, attack_strength }
 }
 
 /// Projects live `LiveOverlayState` (death, pause, Tab player list, title/subtitle, action bar)
@@ -803,6 +837,7 @@ pub fn load_remaining_jar_models_and_anims(
     reg.particle_art = ParticleArt.load(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
     // Every texture is packed by now.
     reg.tile_row_masks = packer.tile_row_masks()
+    reg.see_through_tiles = packer.see_through_tiles()
     reg.bake_item_icons()
 }
 
