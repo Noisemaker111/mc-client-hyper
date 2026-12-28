@@ -33,10 +33,14 @@ pub const WIDGET_SIGN_LINE: u8 = 18u8
 pub const WIDGET_DEMO_PANEL: u8 = 22u8
 /// A 15-pixel icon on a button: `colour` 0 language, 1 accessibility.
 pub const WIDGET_ICON: u8 = 23u8
+/// Text in the colour `colour`, with its shadow.
+pub const WIDGET_INK_SHADOWED: u8 = 26u8
 /// A scrolling box's black ground and lit border (`AbstractScrollWidget.renderBorder`), its thumb, and a line under text.
 pub const WIDGET_SCROLL_BOX: u8 = 19u8
 pub const WIDGET_THUMB: u8 = 20u8
 pub const WIDGET_UNDERLINE: u8 = 21u8
+/// A picture; `colour` says which of `realms_art`'s.
+pub const WIDGET_ART: u8 = 24u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -67,6 +71,8 @@ pub struct UiWidget {
     /// The rows a listed widget is cut to, where they are not the list's between its header and footer.
     pub clip_top: i32 = 0
     pub clip_bottom: i32 = 0
+    /// A press left the focus here.
+    pub focused: bool = false
 }
 
 /// The English string for `key`, or nothing.
@@ -101,7 +107,7 @@ priv fn title_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidge
     let out: Vec<UiWidget> = []
     out.push(opener(cx - 100, top, 200, ui_lang(reg, "menu.singleplayer"), "SelectWorldScreen"))
     out.push(opener(cx - 100, top + 24, 200, ui_lang(reg, "menu.multiplayer"), "JoinMultiplayerScreen"))
-    out.push(button(cx - 100, top + 48, 200, ui_lang(reg, "menu.online"), ACTION_NONE))
+    out.push(opener(cx - 100, top + 48, 200, ui_lang(reg, "menu.online"), "RealmsGenericErrorScreen"))
     out.push(UiWidget { kind: WIDGET_ICON_LANGUAGE, x: cx - 124, y: top + 84, w: 20, h: 20, text: "", action: ACTION_OPEN, opens: "LanguageSelectScreen" })
     out.push(opener(cx - 100, top + 84, 98, ui_lang(reg, "menu.options"), "OptionsScreen"))
     out.push(button(cx + 2, top + 84, 98, ui_lang(reg, "menu.quit"), ACTION_NONE))
@@ -154,10 +160,20 @@ priv fn pause_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidge
     out
 }
 
+/// Whether the question a screen is asked with was answered no: the pause without its menu, a link or a pack not trusted.
+pub fn answered_no(turned: [str]) -> bool {
+    for i in 0u64..turned.len() { if turned[i] == ANSWERED_NO { return true } }
+    false
+}
+
+pub const ANSWERED_NO: str = "answered:no"
+
 /// The widgets of screen `name` (vanilla's class name), or `.None` for one not built yet.
 pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}, turned: Vec<str> = []) -> Option<Vec<UiWidget>> {
     if name == "TitleScreen" { return .Some(title_widgets(gui_w, gui_h, reg)) }
     if name == "OptionsScreen" { return .Some(options_widgets(gui_w, gui_h, reg)) }
+    // A pause that hides its menu says only that the game is paused.
+    if name == "PauseScreen" && answered_no(turned.view_of()) { return .Some([layout_title(10, gui_w, ui_lang(reg, "menu.paused"), reg)]) }
     if name == "PauseScreen" { return .Some(pause_widgets(gui_w, gui_h, reg)) }
     if name == "KeyBindsScreen" { return .Some(key_binds_widgets(gui_w, gui_h, scroll, reg)) }
     if name == "EditGameRulesScreen" { return .Some(game_rules_widgets(gui_w, gui_h, scroll, reg)) }
@@ -167,8 +183,9 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if book_widgets(name, words, turned.view_of(), gui_w, reg) is .Some(book) { return .Some(book) }
     if sign_widgets(name, words, gui_w, gui_h, reg) is .Some(sign) { return .Some(sign) }
     if prompt_widgets(name, words, gui_w, gui_h, reg) is .Some(prompt) { return .Some(prompt) }
-    if notice_widgets(name, words, gui_w, gui_h, reg) is .Some(notice) { return .Some(notice) }
+    if notice_widgets(name, words, gui_w, gui_h, reg, answered_no(turned.view_of())) is .Some(notice) { return .Some(notice) }
     if telemetry_widgets(name, gui_w, gui_h, scroll, reg) is .Some(telemetry) { return .Some(telemetry) }
+    if realms_widgets(name, words, gui_w, gui_h, reg) is .Some(realms) { return .Some(realms) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
 
@@ -179,6 +196,7 @@ pub fn menu_parent(name: str, in_world: bool) -> str {
     if name == "OptionsScreen" { return if in_world { "PauseScreen" } else { "TitleScreen" } }
     if name == "JoinMultiplayerScreen" || name == "SelectWorldScreen" { return "TitleScreen" }
     if name == "TelemetryInfoScreen" { return "OptionsScreen" }
+    if is_realms_screen(name) { return "TitleScreen" }
     if name == "DirectJoinServerScreen" || name == "EditServerScreen" { return "JoinMultiplayerScreen" }
     if create_world_tab(name) >= 0 || name == "EditWorldScreen" { return "SelectWorldScreen" }
     if name == "PresetFlatWorldScreen" { return "CreateFlatWorldScreen" }
@@ -197,7 +215,7 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 pub fn is_world_menu(name: str) -> bool {
     name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
         || is_world_setup_screen(name) || is_sign_screen(name) || is_block_editor(name) || is_notice_screen(name) || is_prompt_screen(name) || name == "BookViewScreen" || name == "BookEditScreen" || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
-        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen" || name == "TelemetryInfoScreen"
+        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen" || name == "TelemetryInfoScreen" || is_realms_screen(name)
 }
 
 /// A list's scroll after `notches` of the wheel (up is positive): half a row a notch, within the list.
@@ -345,7 +363,7 @@ priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
     if name == "PresetFlatWorldScreen" { return .Some((80, gui_h - 37)) }
     if name == "JoinMultiplayerScreen" { return .Some((32, gui_h - 64)) }
     if name == "SelectWorldScreen" { return .Some((48, gui_h - 64)) }
-    .None
+    realms_list_bounds(name, gui_h)
 }
 
 /// Draws screen `name` over whatever `mesh` already holds, on a window of `width` x `height` at GUI
@@ -359,6 +377,10 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         // `LogoRenderer.renderLogo`: `minecraft.png` then `edition.png`.
         c.blit(mut mesh, gui_w / 2 - 128, 30, 256, 44, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32)
         c.blit(mut mesh, gui_w / 2 - 64, 67, 128, 14, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32)
+    } else if name == "PauseScreen" && widgets.len() == 1u64 {
+    } else if name == "ReceivingLevelScreen" {
+        let tile = reg.model_for_state(5_864u16).face_tile(2u32)
+        append_nether_portal_overlay(mut mesh, 1.0f32, tile)
     } else if name == "ErrorScreen" {
         push_gradient(mut mesh.vertices, mut mesh.indices, 0xFF402020u32, 0xFF501010u32)
     } else if name == "DeathScreen$$TitleConfirmScreen" {
@@ -461,12 +483,14 @@ priv fn clip_quads(mut mesh: HudMesh, from: u64, sh: f32, top: f32, bottom: f32)
 }
 
 priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x: i32, mouse_y: i32, reg: BakedRegistry) {
-        let hovered = widget_under(w, mouse_x, mouse_y)
+        let hovered = w.focused || widget_under(w, mouse_x, mouse_y)
         let label_w = ui_text_width(w.text.clone(), reg)
         // A label may carry its own grey.
         let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT || w.kind == WIDGET_UNDERLINE
         let shade = if label && w.value > 0.0f32 { w.value } else if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
-        if w.kind == WIDGET_ICON {
+        if w.kind == WIDGET_INK_SHADOWED {
+            push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, w.x.to_f32() * c.scale, w.y.to_f32() * c.scale, c.scale, w.text.clone(), ((w.colour >> 16u32) & 255u32).to_f32() / 255.0f32, ((w.colour >> 8u32) & 255u32).to_f32() / 255.0f32, (w.colour & 255u32).to_f32() / 255.0f32, 1.0f32, true, reg)
+        } else if w.kind == WIDGET_ICON {
             let (ix, iy) = if w.colour == 0u32 { (OVERLAY_ICON_LANG_X, OVERLAY_ICON_LANG_Y) } else { (OVERLAY_ICON_ACCESS_X, OVERLAY_ICON_ACCESS_Y) }
             c.blit(mut mesh, w.x, w.y, 15, 15, ix, iy, OVERLAY_ICON_SIZE, OVERLAY_ICON_SIZE)
         } else if w.kind == WIDGET_DEMO_PANEL {
@@ -520,7 +544,12 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
                 push_solid_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (w.x + dx).to_f32() * c.scale, (w.y + dy).to_f32() * c.scale, wide.to_f32() * c.scale, tall.to_f32() * c.scale, grey, grey, grey, 1.0f32)
             }
         } else if w.kind == WIDGET_CHECKBOX {
-            c.blit(mut mesh, w.x, w.y, 17, 17, SPRITE_CHECKBOX_X, SPRITE_CHECKBOX_Y, 20u32, 20u32)
+            let ticked = w.value > 0.5f32
+            let (bx, by) = if ticked && w.focused { (SPRITE_CHECKBOX_TICKED_X + 20u32, SPRITE_CHECKBOX_TICKED_Y) }
+                else if ticked { (SPRITE_CHECKBOX_TICKED_X, SPRITE_CHECKBOX_TICKED_Y) }
+                else if w.focused { (SPRITE_CHECKBOX_TICKED_X + 40u32, SPRITE_CHECKBOX_TICKED_Y) }
+                else { (SPRITE_CHECKBOX_X, SPRITE_CHECKBOX_Y) }
+            c.blit(mut mesh, w.x, w.y, 17, 17, bx, by, 20u32, 20u32)
         } else if w.kind == WIDGET_TAB {
             c.tab(mut mesh, w, hovered, reg)
         } else if w.kind == WIDGET_SCROLLBAR {
@@ -528,6 +557,22 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             let (_, gui_h) = c.gui()
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, 33, 6, gui_h - 66, (SPRITE_SCROLLER_BG_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, 6, w.h, (SPRITE_SCROLLER_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
+        } else if w.kind == WIDGET_ART {
+            let (_, ax, ay, aw, ah) = realms_art(w.colour)
+            c.blit(mut mesh, w.x, w.y, w.w, w.h, ax, ay, aw, ah)
+        } else if (w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT || w.kind == WIDGET_UNDERLINE) && w.colour != 0u32 {
+            // A colour of its own, its shadow a quarter as bright.
+            let (r, g, b) = (((w.colour >> 16u32) & 255u32).to_f32() / 255.0f32, ((w.colour >> 8u32) & 255u32).to_f32() / 255.0f32, (w.colour & 255u32).to_f32() / 255.0f32)
+            if w.kind == WIDGET_UNDERLINE {
+                let passes: [(i32, f32); 2] = [(1, 0.25f32), (0, 1.0f32)]
+                for p in 0u64..2u64 {
+                    let (off, by) = passes[p]
+                    push_solid_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (w.x + off).to_f32() * c.scale, (w.y + off).to_f32() * c.scale, w.w.to_f32() * c.scale, c.scale, r * by, g * by, b * by, 1.0f32)
+                }
+            } else {
+                let x = if w.kind == WIDGET_TEXT { w.x + w.w / 2 - label_w / 2 } else { w.x }
+                push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, x.to_f32() * c.scale, w.y.to_f32() * c.scale, c.scale, w.text.clone(), r, g, b, 1.0f32, true, reg)
+            }
         } else if w.kind == WIDGET_SCROLL_BOX {
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_TEXT_FIELD_X, SPRITE_TEXT_FIELD_HOVER_Y), (200, 20), (1, 1, 1, 1))
         } else if w.kind == WIDGET_THUMB {
@@ -552,7 +597,8 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         } else if w.kind == WIDGET_PLAIN_TEXT {
             c.text(mut mesh, w.x, w.y, w.text, shade, reg)
         } else if w.kind == WIDGET_SLIDER {
-            c.plate(mut mesh, w.x, w.y, w.w, SPRITE_WIDGET_SLIDER_X, SPRITE_WIDGET_SLIDER_Y, 1)
+            let (sx, sy) = if w.focused { (SPRITE_SLIDER_FOCUS_X, SPRITE_SLIDER_FOCUS_Y) } else { (SPRITE_WIDGET_SLIDER_X, SPRITE_WIDGET_SLIDER_Y) }
+            c.plate(mut mesh, w.x, w.y, w.w, sx, sy, 1)
             let knob = w.x + (w.value * (w.w - 8).to_f32()).to_i32()
             let knob_y = if hovered { SPRITE_WIDGET_HANDLE_HOVER_Y } else { SPRITE_WIDGET_SLIDER_HANDLE_Y }
             let knob_x = if hovered { SPRITE_WIDGET_HANDLE_HOVER_X } else { SPRITE_WIDGET_SLIDER_HANDLE_X }

@@ -57,6 +57,18 @@ public class GL14 extends GL11 {
     public static void glBlendEquation(int how) {}
 }
 JAVA
+cat > "$classes/src/AL10.java" <<'JAVA'
+package org.lwjgl.openal;
+public class AL10 {
+    /** What the sound card was last told of a sound, by OpenAL's numbers. */
+    public static final java.util.Map<Integer, float[]> TOLD = new java.util.TreeMap<>();
+    public static int alGetError() { return 0; }
+    public static void alGenSources(int[] all) { java.util.Arrays.fill(all, 1); }
+    public static void alSourcei(int which, int what, int to) { TOLD.put(what, new float[] { to }); }
+    public static void alSourcef(int which, int what, float to) { TOLD.put(what, new float[] { to }); }
+    public static void alSourcefv(int which, int what, float[] to) { TOLD.put(what, to.clone()); }
+}
+JAVA
 cat > "$classes/src/GLFW.java" <<'JAVA'
 package org.lwjgl.glfw;
 public class GLFW {
@@ -100,8 +112,8 @@ JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
 javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
-for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds Light Textures Pistons}; do
-  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard; [ "$ask" = Light ] && main=Lit; [ "$ask" = Pistons ] && main=Pushed; [ "$ask" = Textures ] && main=Moving
+for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds Light Textures Pistons BlockSounds SoundEvents}; do
+  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard; [ "$ask" = Light ] && main=Lit; [ "$ask" = SoundEvents ] && main=Played; [ "$ask" = BlockSounds ] && main=Noises; [ "$ask" = Pistons ] && main=Pushed; [ "$ask" = Textures ] && main=Moving
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
-  (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$out" 2>&1) | grep -v '^WARNING\|^$'
+  (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$out" "$game" 2>&1) | grep -v '^WARNING\|^$'
 done

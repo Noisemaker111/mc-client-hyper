@@ -120,11 +120,35 @@ public class AskList {
         }
     }
 
+    // ---- what each block does besides being drawn ----
+    static void blocksAtWork() throws Exception {
+        for (Block b : BuiltInRegistries.BLOCK) {
+            if (b.defaultBlockState().isAir()) continue;
+            String name = id(BuiltInRegistries.BLOCK.getKey(b));
+            add("block light", name, "net/minecraft/world/level/lighting/LightEngine.runLightUpdates", "^light\\." + quote(name) + "/");
+            add("block sound", name, "net/minecraft/world/level/block/SoundType", "^block-sounds\\." + quote(name) + "/");
+            add("block pushed", name, "net/minecraft/world/level/block/piston/PistonBaseBlock.moveBlocks", "^pistons\\." + quote(name) + ": ");
+        }
+        var used = Moving.used();
+        for (var s : Vanilla.atlases.get(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS).values()) {
+            String name = s.contents().name().getPath();
+            if (used.containsKey(s) || s.contents().createTicker() != null) add("block picture", name, "assets/minecraft/textures/" + name + ".png", "^textures\\." + quote(name) + ", ");
+        }
+        // What each level event sounds like is asked; what it throws up is not yet.
+        for (Field f : net.minecraft.world.level.block.LevelEvent.class.getDeclaredFields()) {
+            if (f.getType() != int.class) continue;
+            int n = f.getInt(null);
+            String at = "net/minecraft/client/renderer/LevelRenderer.levelEvent", name = f.getName().toLowerCase(Locale.ROOT) + " " + n;
+            add("level event", name + ", heard", at, n == 2001 ? "^block-sounds\\..*/broken, " : n == 3008 ? "^block-sounds\\..*/brushed away, " : "^block-sounds\\.level event " + n + "/");
+            add("level event", name + ", seen", at);
+        }
+    }
+
     // ---- what is heard ----
     /** The scorer's check of a day spent in one biome. */
     static String day(String biome, String what) { return "^sounds\\.a day in " + quote(biome) + "/" + what + "$"; }
     static void sounds() {
-        for (var s : BuiltInRegistries.SOUND_EVENT) add("sound event", id(s.getLocation()), "net/minecraft/sounds/SoundEvents");
+        for (var s : BuiltInRegistries.SOUND_EVENT) add("sound event", id(s.getLocation()), "net/minecraft/sounds/SoundEvents", "^soundevents\\." + quote(id(s.getLocation())) + "/");
         var biomes = Stage.access.registryOrThrow(Registries.BIOME);
         biomes.holders().forEach(h -> {
             String name = h.key().location().getPath();
@@ -182,6 +206,9 @@ public class AskList {
         });
         methods("sky renderer", net.minecraft.client.renderer.LevelRenderer.class, "");
         lines.keySet().removeIf(k -> k.startsWith("sky renderer\t") && !k.matches("(?i).*(sky|star|cloud|rain|snow|weather|border|outline|breaking|global|levelevent).*"));
+        String[][] sky = { { "renderSnowAndRain", "^weather\\." }, { "tickRain", "^rainfall\\." }, { "renderClouds", "^clouds\\." }, { "buildClouds", "^clouds\\." }, { "playJukeboxSong", "^block-sounds\\.level event 1010/" },
+            { "renderSky", "^sky\\..*/(sky|sun|moon|sunrise|stars|where the stars are|below the horizon)$" }, { "createStars", "^sky\\..*/where the stars are$" }, { "drawStars", "^sky\\..*/where the stars are$" }, { "createLightSky", "^sky\\..*/sky$" }, { "createDarkSky", "^sky\\..*/below the horizon$" }, { "renderEndSky", "^sky\\..*the_end.*/sky$" } };
+        for (String[] w : sky) add("sky renderer", "LevelRenderer." + w[0], "net/minecraft/client/renderer/LevelRenderer." + w[0], w[1]);
         methods("camera effect", net.minecraft.client.renderer.GameRenderer.class, "");
         lines.keySet().removeIf(k -> k.startsWith("camera effect\t") && !k.matches("(?i)camera effect\tGameRenderer\\.(getFov|tickFov|bobHurt|bobView|getNightVisionScale|getDarkenWorldAmount|displayItemActivation|renderItemActivationAnimation|renderConfusionOverlay|renderItemInHand|pick|checkEntityPostEffect)\t.*"));
     }
@@ -231,13 +258,21 @@ public class AskList {
     // ---- screens, HUD, and the kinds of file a pack may hold ----
     static void screensAndPacks(Path jar) throws Exception {
         methods("hud element", net.minecraft.client.gui.Gui.class, "");
+        // The states each part of the HUD is asked in; a part without any is asked nowhere yet.
+        String hearts = "((absorbing|frozen|hardcore|poisoned|withered) )*hearts at ";
+        String[][] hud = { { "render", "" }, { "renderArmor", "armour at " }, { "renderFood", "food " }, { "renderHeart", hearts }, { "renderHearts", hearts }, { "renderPlayerHealth", hearts + "|armour at |food |air at " }, { "renderEffects", "effects? " },
+            { "renderExperienceBar", "level " }, { "renderExperienceLevel", "level " }, { "renderChat", "(a long line of |[0-9]+ lines of )?chat" }, { "renderScoreboardSidebar", "[0-9]+ scores" }, { "renderOverlayMessage", "word over the bar " },
+            { "renderTitle", "title " }, { "renderSelectedItemName", "name (of|given) " }, { "renderHotbarAndDecorations", "full bar|slot |level |survival|creative|spectator" }, { "renderItemHotbar", "full bar|slot |(something|many) in the other hand" }, { "renderSlot", "full bar|cooling down |worn by " },
+            { "renderTextureOverlay", "through a pumpkin|freezing " }, { "renderCameraOverlays", "through a pumpkin|freezing " }, { "renderCrosshair", "survival|creative|spectator|cooling down " } };
+        for (String[] h : hud) add("hud element", "Gui." + h[0], path(net.minecraft.client.gui.Gui.class) + "." + h[0], "^ui\\.HUD: (" + h[1] + ")");
+        add("hud element", "Gui.renderVignette", path(net.minecraft.client.gui.Gui.class) + ".renderVignette", "^ui\\.HUD: .*/vignette");
         lines.keySet().removeIf(k -> k.startsWith("hud element\t") && !k.startsWith("hud element\tGui.render"));
         try (var zip = new ZipFile(jar.toFile())) {
             for (var e : zip.stream().toList()) {
                 String n = e.getName();
                 if (n.startsWith("net/minecraft/client/gui/screens/") && n.endsWith(".class") && !n.contains("$")) {
                     Class<?> c = Class.forName(n.substring(0, n.length() - 6).replace('/', '.'), false, AskList.class.getClassLoader());
-                    if (net.minecraft.client.gui.screens.Screen.class.isAssignableFrom(c) && !Modifier.isAbstract(c.getModifiers())) add("screen", simple(c), path(c));
+                    if (net.minecraft.client.gui.screens.Screen.class.isAssignableFrom(c) && !Modifier.isAbstract(c.getModifiers())) add("screen", simple(c), path(c), "^ui\\." + quote(simple(c)) + "[$:]");
                 }
                 if (e.isDirectory()) continue;
                 if (n.startsWith("assets/minecraft/")) {
@@ -273,6 +308,7 @@ public class AskList {
         packets("play", net.minecraft.network.protocol.game.GameProtocols.CLIENTBOUND_TEMPLATE);
         renderers();
         blocksAndItems();
+        blocksAtWork();
         sounds();
         air();
         options();
