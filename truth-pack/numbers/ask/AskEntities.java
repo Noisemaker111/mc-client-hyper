@@ -68,9 +68,11 @@ final class Stage extends ClientLevel {
     BlockState block = Blocks.AIR.defaultBlockState();
     net.minecraft.world.level.block.entity.BlockEntity held;
 
-    @Override public BlockState getBlockState(BlockPos p) { return p.equals(AT) ? block : Blocks.AIR.defaultBlockState(); }
+    @Override public BlockState getBlockState(BlockPos p) { return p.equals(AT) ? block : everywhere; }
     @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { return p.equals(AT) ? held : null; }
-    @Override public FluidState getFluidState(BlockPos p) { return Fluids.EMPTY.defaultFluidState(); }
+    /** What fills all of it, when an eye is asked to look through something. */
+    BlockState everywhere = Blocks.AIR.defaultBlockState();
+    @Override public FluidState getFluidState(BlockPos p) { return everywhere.getFluidState(); }
     @Override public int getBrightness(LightLayer l, BlockPos p) { return l == LightLayer.SKY ? SKY : BLOCK; }
     @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(BLOCK, SKY - darken); }
     @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) {}
