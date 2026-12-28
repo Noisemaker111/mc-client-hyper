@@ -1,0 +1,116 @@
+/// What is done to the view, and the sounds that follow something, asked of the client's own functions.
+namespace voxel_client
+
+priv fn Question.float(mut q: Question) -> f32 { f32.from_bits(q.int().to_u32()) }
+
+priv fn say_floats(mut out: std.bytes.Bytes, said: [f32]) {
+    out.push_u32_le(said.len().to_u32())
+    for i in 0u64..said.len() { out.push_u32_le(said[i].to_bits()) }
+}
+
+/// Each view asked about: the matrix put before it, how wide it is, or how bright or dark a sense has it.
+pub fn answer_camera(mut q: Question, mut out: std.bytes.Bytes) {
+    let cases = q.int()
+    for _ in 0..cases {
+        let what = q.byte()
+        let n = q.short().to_u64()
+        let a: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0u64..n { a.push(q.float()) }
+        let said: Vec<f32> = Vec.new()
+        if what == 0u8 {
+            let own = OwnPlayer.new([0.0, 0.0, 0.0])
+            own.walked_was = a[0u64]; own.mover.walked = a[1u64]
+            own.bob_was = a[2u64]; own.mover.bob = a[3u64]
+            let (stride, swing) = own.stride(a[4u64])
+            // Turned about, the eye at rest looks along the axes themselves: what is left of its view is the stride.
+            let cam = Camera.from_angles(math.Vec3.ZERO, 3.1415927f32, 0.0f32, 1280u32, 720u32)
+            cam.stride = stride; cam.swing = swing
+            let m = cam.view_matrix()
+            for axis in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { said.push(axis.x); said.push(axis.y); said.push(axis.z); said.push(axis.w) }
+        } else if what == 1u8 {
+            blow_tilt(a[0u64], a[1u64], a[2u64], a[3u64], a[4u64], mut said)
+        } else if what == 2u8 {
+            let ticks = (n - 5u64) / 5u64
+            let speed: Vec<f32> = Vec.new(); let walking: Vec<f32> = Vec.new(); let flying: Vec<bool> = Vec.new(); let drawn: Vec<i32> = Vec.new(); let scoping: Vec<bool> = Vec.new()
+            for i in 0u64..ticks {
+                let at = 5u64 + i * 5u64
+                speed.push(a[at]); walking.push(a[at + 1u64]); flying.push(a[at + 2u64] != 0.0f32); drawn.push(a[at + 3u64].to_i32()); scoping.push(a[at + 4u64] != 0.0f32)
+            }
+            view_widths(speed, walking, flying, drawn, scoping, a[0u64], a[1u64], a[2u64].to_u32().to_u8(), a[3u64], a[4u64], mut said)
+        } else if what == 3u8 {
+            let effects = MobEffectsState.empty()
+            effects.mask = 1u64 << MOB_EFFECT_NIGHT_VISION.to_u32()
+            effects.duration[MOB_EFFECT_NIGHT_VISION.to_u64()] = a[0u64].to_i32()
+            said.push(night_vision_scale(effects))
+        } else {
+            let clock = EyeClock {}
+            let near = a[0u64].to_i32(); let all = near + a[1u64].to_i32()
+            for i in 0i32..all {
+                clock.advance((i + 1i32).to_u32().to_u64() * 50_000_000u64, false)
+                clock.lie_and_darken(i < near, false)
+                said.push(clock.darkened)
+            }
+        }
+        say_floats(mut out, said.view_of())
+    }
+}
+
+priv struct FollowedNow { name: str, source: u8, relative: bool, looping: bool, entity: i32, volume: f32, pitch: f32 }
+
+/// Every tick of every asked thing that sounds: its packets through the client's own handlers, then a tick of `EntitySounds`, then what is still heard.
+pub fn answer_moving_sounds(mut q: Question, mut out: std.bytes.Bytes) {
+    let cases = q.int()
+    for _ in 0..cases {
+        let world = VoxelWorld.new()
+        let names: Map<str, str> = Map.new(); let by_uuid: Map<str, i32> = Map.new()
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []; let air_ticks = 300
+        let sounds = EntitySounds {}
+        let heard: Vec<FollowedNow> = []
+        let glided = false
+        let ticks = q.short()
+        for _ in 0u32..ticks {
+            let told = q.byte()
+            for _ in 0u8..told {
+                let len = q.int().to_u64()
+                let packet = q.raw.slice(q.at, q.at + len)
+                q.at += len
+                let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+                let payload = q.raw.slice(q.at - len + body, q.at)
+                if pid == S2C_SET_ENTITY_DATA {
+                    let _ = apply_set_entity_data_packet(payload, 1, mut air_ticks, mut world)
+                } else if apply_combat_play_packet(pid, payload, 1, mut view, mut combat, mut chat, mut world) {
+                } else {
+                    let _ = try apply_entity_packet_with_names(pid, payload, 1, names, mut by_uuid, mut world)
+                }
+            }
+            let vehicle = q.int()
+            let how = q.byte()
+            let gliding = (how & 2u8) != 0u8
+            let me = Rider { vehicle, underwater: (how & 1u8) != 0u8, gliding, rush: q.float() }
+            let cues: Vec<SoundCue> = []
+            if gliding && !glided { sounds.starts("item.elytra.flying", 1.0f32, 1.0f32, mut cues) }
+            glided = gliding
+            sounds.tick(mut world, me, mut cues)
+            for i in 0u64..cues.len() {
+                let c = cues[i]
+                let next: Vec<FollowedNow> = []
+                while (try heard.pop()) is .Ok(h) {
+                    if h.name == c.name && h.entity == c.entity {
+                        if c.stop || !c.steer { continue }
+                        h.volume = c.volume; h.pitch = c.pitch
+                    }
+                    next.push(move h)
+                }
+                heard = move next
+                if !c.stop && !c.steer { heard.push(FollowedNow { name: c.name.clone(), source: c.source, relative: c.relative, looping: c.looping, entity: c.entity, volume: c.volume, pitch: c.pitch }) }
+            }
+            out.push_u32_le(heard.len().to_u32())
+            for i in 0u64..heard.len() {
+                write_text(mut out, heard[i].name)
+                out.push_byte(heard[i].source)
+                out.push_byte((if heard[i].relative { 1u8 } else { 0u8 }) | (if heard[i].looping { 2u8 } else { 0u8 }))
+                out.push_u32_le(heard[i].volume.to_bits()); out.push_u32_le(heard[i].pitch.to_bits())
+            }
+        }
+    }
+}

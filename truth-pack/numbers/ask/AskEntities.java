@@ -1637,3 +1637,280 @@ final class Moved {
     }
     static byte[] pass(DataInputStream from, DataOutputStream to, int n) throws IOException { byte[] b = from.readNBytes(n); if (b.length != n) throw new EOFException(); to.write(b); return b; }
 }
+
+/** The sounds that follow something: a cart on its rails, the one ridden in, a bee, a guardian's beam, a digging sniffer and the wind over an elytra, as loud and as high as vanilla has them tick by tick. */
+final class Followed {
+    /** The client's own player in one tick: what it rides, whether its head is under, whether it glides, and how fast it goes. */
+    record Me(int vehicle, boolean under, boolean gliding, float speed) {}
+    static final class Case {
+        final String thing; final EntityType<?> type; final int ticks;
+        final TreeMap<Integer, List<byte[]>> told = new TreeMap<>(); final TreeMap<Integer, Me> me = new TreeMap<>();
+        final Entity there; // as the server has it
+        boolean ages; // a guardian counts how long it has aimed as it ticks
+        Case(String thing, EntityType<?> type, int ticks) { this.thing = thing; this.type = type; this.ticks = ticks; there = type == null ? null : AskEntities.server(type); }
+        Case send(int tick, Packet<?> p) { told.computeIfAbsent(tick, k -> new ArrayList<>()).add(BlockEntities.encode(p)); return this; }
+        /** It comes into sight, after whatever is done to it first. */
+        Case comes(int tick, Consumer<Entity> with) { with.accept(there); new ServerEntity(null, there, 3, false, p -> {}).sendPairingData(null, p -> { if (!(p instanceof ClientboundUpdateAttributesPacket)) send(tick, p); }); there.getEntityData().packDirty(); return this; }
+        Case turns(int tick, Consumer<Entity> into) { into.accept(there); var d = there.getEntityData().packDirty(); if (d == null) throw new IllegalStateException(thing + " does not change at " + tick); return send(tick, new ClientboundSetEntityDataPacket(AskEntities.ID, d)); }
+        Case goes(int tick, double x, double y, double z) { return send(tick, new ClientboundSetEntityMotionPacket(AskEntities.ID, new net.minecraft.world.phys.Vec3(x, y, z))); }
+        Case event(int tick, int what) { return send(tick, new ClientboundEntityEventPacket(there, (byte) what)); }
+        Case gone(int tick) { return send(tick, new ClientboundRemoveEntitiesPacket(AskEntities.ID)); }
+        Case me(int tick, Me m) { me.put(tick, m); return this; }
+        Me at(int tick) { var e = me.floorEntry(tick); return e == null ? new Me(0, false, false, 0) : e.getValue(); }
+        /** Standing, creeping, and faster and faster, then still again: from `from` on, five ticks each. */
+        Case paces(int from) { double[] v = { 0, 0.006, 0.02, 0.2, 0.45, 0.9, 0, 0.3 }; for (int i = 0; i < v.length; i++) goes(from + 5 * i, v[i] * 0.6, i % 2 * 0.4, v[i] * -0.8); return this; }
+    }
+    static final List<Case> cases = new ArrayList<>();
+    static Case ask(String thing, EntityType<?> type, int ticks) { var c = new Case(thing, type, ticks); cases.add(c); return c; }
+
+    static void questions() {
+        Consumer<Entity> plain = e -> {}, silent = e -> e.setSilent(true), aloud = e -> e.setSilent(false);
+        for (var t : List.of(EntityType.MINECART, EntityType.CHEST_MINECART, EntityType.FURNACE_MINECART, EntityType.TNT_MINECART, EntityType.HOPPER_MINECART, EntityType.SPAWNER_MINECART, EntityType.COMMAND_BLOCK_MINECART))
+            ask(t.toShortString() + " at every pace", t, 45).comes(0, plain).paces(2);
+        ask("a minecart that keeps going", EntityType.MINECART, 450).comes(0, plain).goes(1, 0.3, 0, 0.2);
+        ask("a minecart that goes away", EntityType.MINECART, 14).comes(0, plain).goes(1, 0.4, 0, 0).gone(8);
+        ask("a silent minecart", EntityType.MINECART, 14).comes(0, silent).goes(1, 0.4, 0, 0).turns(6, aloud);
+        ask("a minecart falling silent", EntityType.MINECART, 20).comes(0, plain).goes(1, 0.4, 0, 0).turns(6, silent).turns(12, aloud);
+        Consumer<Entity> small = e -> ((AgeableMob) e).setBaby(true), grown = e -> ((AgeableMob) e).setBaby(false), angry = e -> ((net.minecraft.world.entity.animal.Bee) e).setRemainingPersistentAngerTime(400), calm = e -> ((net.minecraft.world.entity.animal.Bee) e).setRemainingPersistentAngerTime(0);
+        ask("a bee at every pace", EntityType.BEE, 45).comes(0, plain).paces(2);
+        ask("a small bee at every pace", EntityType.BEE, 45).comes(0, small).paces(2);
+        ask("an angry bee at every pace", EntityType.BEE, 45).comes(0, angry).paces(2);
+        ask("a small angry bee at every pace", EntityType.BEE, 45).comes(0, small.andThen(angry)).paces(2);
+        ask("a bee losing its temper and finding it", EntityType.BEE, 30).comes(0, plain).goes(1, 0.2, 0.1, 0.2).turns(6, angry).turns(16, calm);
+        ask("a bee growing up", EntityType.BEE, 16).comes(0, small).goes(1, 0.2, 0.1, 0.2).turns(8, grown);
+        ask("a bee that goes away", EntityType.BEE, 14).comes(0, plain).goes(1, 0.2, 0.1, 0.2).gone(8);
+        ask("a silent bee", EntityType.BEE, 14).comes(0, silent).goes(1, 0.2, 0.1, 0.2).turns(6, aloud);
+        ask("a bee falling silent", EntityType.BEE, 14).comes(0, plain).goes(1, 0.2, 0.1, 0.2).turns(6, silent);
+        Me in = new Me(AskEntities.ID, false, false, 0), under = new Me(AskEntities.ID, true, false, 0), out = new Me(0, false, false, 0);
+        ask("riding a minecart at every pace", EntityType.MINECART, 48).comes(0, plain).me(3, in).paces(4);
+        ask("riding a minecart under water at every pace", EntityType.MINECART, 48).comes(0, plain).me(3, under).paces(4);
+        ask("riding a minecart into water and out", EntityType.MINECART, 30).comes(0, plain).goes(1, 0.4, 0, 0).me(3, in).me(10, under).me(20, in);
+        ask("getting out of a minecart and in again", EntityType.MINECART, 30).comes(0, plain).goes(1, 0.4, 0, 0).me(3, in).me(10, out).me(20, in);
+        ask("riding a silent minecart", EntityType.MINECART, 14).comes(0, silent).goes(1, 0.4, 0, 0).me(3, in);
+        ask("riding a minecart that goes away", EntityType.MINECART, 14).comes(0, plain).goes(1, 0.4, 0, 0).me(3, in).me(9, out).gone(9);
+        ask("riding a pig", EntityType.PIG, 14).comes(0, plain).goes(1, 0.4, 0, 0).me(3, in);
+        for (EntityType<?> t : List.of(EntityType.GUARDIAN, EntityType.ELDER_GUARDIAN)) {
+            Consumer<Entity> aims = e -> Vanilla.call(net.minecraft.world.entity.monster.Guardian.class, e, "setActiveAttackTarget", 1), rests = e -> Vanilla.call(net.minecraft.world.entity.monster.Guardian.class, e, "setActiveAttackTarget", 0);
+            String it = t.toShortString();
+            for (var c : List.of(
+                ask(it + " aiming for long", t, 110).comes(0, plain).turns(2, aims).event(2, 21),
+                ask(it + " aiming and giving up", t, 60).comes(0, plain).turns(2, aims).event(2, 21).turns(30, rests),
+                ask(it + " aiming, giving up and aiming again", t, 60).comes(0, plain).turns(2, aims).event(2, 21).turns(20, rests).turns(25, aims).event(25, 21),
+                ask(it + " aiming and gone", t, 40).comes(0, plain).turns(2, aims).event(2, 21).gone(20),
+                ask(it + " aiming in silence", t, 20).comes(0, silent).turns(2, aims).event(2, 21),
+                ask(it + " told to aim at nothing", t, 20).comes(0, plain).event(2, 21))) c.ages = true;
+        }
+        Class<?> S = net.minecraft.world.entity.animal.sniffer.Sniffer.class;
+        for (var state : net.minecraft.world.entity.animal.sniffer.Sniffer.State.values()) {
+            Consumer<Entity> does = e -> e.getEntityData().set((EntityDataAccessor<net.minecraft.world.entity.animal.sniffer.Sniffer.State>) Vanilla.get(null, S, "DATA_STATE"), state, true);
+            ask("a sniffer told to dig while " + state.name().toLowerCase(), EntityType.SNIFFER, 12).comes(0, does).event(2, 63);
+        }
+        Consumer<Entity> digs = e -> e.getEntityData().set((EntityDataAccessor<net.minecraft.world.entity.animal.sniffer.Sniffer.State>) Vanilla.get(null, S, "DATA_STATE"), net.minecraft.world.entity.animal.sniffer.Sniffer.State.DIGGING), rises = e -> e.getEntityData().set((EntityDataAccessor<net.minecraft.world.entity.animal.sniffer.Sniffer.State>) Vanilla.get(null, S, "DATA_STATE"), net.minecraft.world.entity.animal.sniffer.Sniffer.State.RISING);
+        ask("a sniffer digging and rising", EntityType.SNIFFER, 30).comes(0, plain).turns(2, digs).event(2, 63).turns(15, rises);
+        ask("a sniffer digging and gone", EntityType.SNIFFER, 30).comes(0, plain).turns(2, digs).event(2, 63).gone(15);
+        ask("a sniffer digging in silence", EntityType.SNIFFER, 12).comes(0, silent).turns(2, digs).event(2, 63);
+        for (float v : new float[] { 0, 0.0002f, 0.3f, 1f, 1.7f, 1.85f, 2.5f }) ask("gliding at " + v, null, 60).me(2, new Me(0, false, true, v));
+        ask("gliding for a moment", null, 60).me(2, new Me(0, false, true, 1.2f)).me(8, new Me(0, false, false, 1.2f));
+        ask("gliding, landing and gliding again", null, 120).me(2, new Me(0, false, true, 1.2f)).me(35, new Me(0, false, false, 0.2f)).me(50, new Me(0, false, true, 1.6f));
+        ask("gliding faster and slower", null, 90).me(2, new Me(0, false, true, 0.5f)).me(30, new Me(0, false, true, 1.5f)).me(50, new Me(0, false, true, 2.2f)).me(70, new Me(0, false, true, 0.1f));
+    }
+
+    /** As `SoundEngine` takes what follows something: what is queued begins at the next tick, and what may not be heard is stopped before it ticks. */
+    static final class Ears extends net.minecraft.client.sounds.SoundManager {
+        List<net.minecraft.client.resources.sounds.TickableSoundInstance> live, queued;
+        Ears() { super(null); }
+        void start() { live = new ArrayList<>(); queued = new ArrayList<>(); }
+        @Override public void play(net.minecraft.client.resources.sounds.SoundInstance s) {
+            if (!s.canPlaySound() || Heard.number(s, "volume") <= 0 && !s.canStartSilent()) return;
+            if (s instanceof net.minecraft.client.resources.sounds.TickableSoundInstance t) live.add(t); else throw new IllegalStateException("a sound that follows nothing: " + s.getLocation());
+        }
+        @Override public void queueTickingSound(net.minecraft.client.resources.sounds.TickableSoundInstance t) { queued.add(t); }
+        void turn() {
+            var now = List.copyOf(queued); queued.clear(); now.forEach(this::play);
+            for (var t : List.copyOf(live)) { boolean may = t.canPlaySound(); t.tick(); if (!may || t.isStopped()) live.remove(t); }
+        }
+    }
+
+    static void run(Case c, DataOutputStream q, DataOutputStream o) throws Exception {
+        Stage stage = AskEntities.stage;
+        stage.clear();
+        var me = AskItems.me;
+        Vanilla.set(me, Entity.class, "removalReason", null);
+        me.stopRiding(); Vanilla.call(Entity.class, me, "setSharedFlag", 7, false); flag(me, "wasFallFlying", false); me.setPos(Stage.X, Stage.Y, Stage.Z);
+        stage.addEntity(me);
+        var ears = (Ears) Vanilla.minecraft.getSoundManager(); ears.start();
+        q.writeShort(c.ticks); o.writeUTF(c.thing); o.writeShort(c.ticks);
+        for (int tick = 0; tick < c.ticks; tick++) {
+            var told = c.told.getOrDefault(tick, List.of());
+            q.writeByte(told.size());
+            for (byte[] raw : told) { q.writeInt(raw.length); q.write(raw); ((Packet<ClientGamePacketListener>) BlockEntities.codecPacket(raw)).handle(Stage.connection); }
+            Me now = c.at(tick);
+            Entity it = stage.getEntity(AskEntities.ID);
+            q.writeInt(now.vehicle); q.writeByte((now.under ? 1 : 0) | (now.gliding ? 2 : 0)); q.writeInt(Float.floatToIntBits(now.speed * now.speed));
+            if (now.vehicle != 0 && me.getVehicle() == null) me.startRiding(it, true);
+            if (now.vehicle == 0 && me.getVehicle() != null) me.stopRiding();
+            flag(me, "wasUnderwater", now.under);
+            me.setDeltaMovement(now.speed, 0, 0);
+            if (now.gliding != me.isFallFlying()) Vanilla.call(Entity.class, me, "setSharedFlag", 7, now.gliding);
+            flag(me, "wasFallFlying", now.gliding);
+            if (c.ages && it != null) stage.tickNonPassenger(it);
+            ears.turn();
+            o.writeByte(ears.live.size());
+            for (var t : ears.live) { o.writeUTF(t.getLocation().getPath()); o.writeByte(t.getSource().ordinal()); o.writeByte((t.isRelative() ? 1 : 0) | (t.isLooping() ? 2 : 0)); o.writeFloat(Heard.number(t, "volume")); o.writeFloat(Heard.number(t, "pitch")); }
+        }
+    }
+    static void flag(Entity e, String name, boolean on) {
+        for (Class<?> c = e.getClass(); c != null; c = c.getSuperclass()) for (var f : c.getDeclaredFields()) if (f.getName().equals(name)) { Vanilla.UNSAFE.putBoolean(e, Vanilla.UNSAFE.objectFieldOffset(f), on); return; }
+        throw new IllegalStateException("no " + name);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void main(String[] args) throws Exception {
+        AskItems.ready();
+        AskEntities.stage = AskItems.stage;
+        AskEntities.codec = (net.minecraft.network.codec.StreamCodec) GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(Stage.access)).codec();
+        Vanilla.set(Vanilla.minecraft, net.minecraft.client.Minecraft.class, "soundManager", Vanilla.blank(Ears.class));
+        questions();
+        var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
+        var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
+        q.writeInt(cases.size()); o.writeInt(cases.size());
+        for (Case c : cases) run(c, q, o);
+        AskEntities.write(Path.of(args[0]).resolve("moving-sounds.asked.gz"), asked); AskEntities.write(Path.of(args[0]).resolve("moving-sounds.said.gz"), said);
+        System.out.println("sounds that follow " + cases.size() + ", ticks " + cases.stream().mapToInt(c -> c.ticks).sum() + ", raw " + said.size());
+        System.exit(0);
+    }
+}
+
+/** What is done to the view before anything is drawn in it: the stride, a blow, how wide it is, how bright night vision is and how dark a boss makes the world. */
+final class Shaken {
+    static final Class<?> G = GameRenderer.class;
+    static DataOutputStream q, o;
+    static int cases;
+    static void ask(int what, String thing, String kind, float[] asked, float... said) throws IOException {
+        cases++;
+        q.writeByte(what); q.writeShort(asked.length); for (float f : asked) q.writeInt(Float.floatToIntBits(f));
+        o.writeUTF(thing); o.writeUTF(kind); o.writeShort(said.length); for (float f : said) o.writeFloat(f);
+    }
+    static void number(Object of, Class<?> in, String field, float to) { Vanilla.UNSAFE.putFloat(of, Vanilla.UNSAFE.objectFieldOffset(Vanilla.field(in, field)), to); }
+    static float[] moved(String by, float part) throws Exception { var pose = new PoseStack(); Vanilla.call(G, Vanilla.minecraft.gameRenderer, by, pose, part); return pose.last().pose().get(new float[16]); }
+
+    public static void main(String[] args) throws Exception {
+        AskItems.ready();
+        var mc = Vanilla.minecraft; Class<?> MC = net.minecraft.client.Minecraft.class;
+        var me = AskItems.me; Stage stage = AskItems.stage;
+        Vanilla.set(mc, MC, "cameraEntity", me);
+        window();
+        Vanilla.set(mc, MC, "gui", Vanilla.blank(net.minecraft.client.gui.Gui.class));
+        var game = mc.gameRenderer;
+        Vanilla.set(game, G, "minecraft", mc);
+        var drops = Vanilla.blank(LevelRenderer.class); Vanilla.set(drops, LevelRenderer.class, "minecraft", mc); // asked for the splashes of rain, which there is none of
+        Vanilla.set(mc, MC, "levelRenderer", drops);
+        Vanilla.set(game, G, "itemInHandRenderer", AskItems.hands);
+        Vanilla.set(game, G, "lightTexture", Vanilla.blank(Still.class));
+        var camera = new net.minecraft.client.Camera();
+        camera.setup(stage, me, false, false, 1f);
+        Vanilla.set(game, G, "mainCamera", camera);
+        var asked = new ByteArrayOutputStream(); q = new DataOutputStream(asked);
+        var said = new ByteArrayOutputStream(); o = new DataOutputStream(said);
+        Random r = new Random(5);
+
+        // How far it has walked before and after the tick, how strongly it swings before and after, and how far between the two it is seen.
+        for (int i = 0; i < 60; i++) {
+            float far = i < 4 ? 0 : r.nextFloat() * (i % 3 == 0 ? 2000 : 6), on = far + (i % 5 == 0 ? 0 : r.nextFloat() * 0.2f), was = i % 7 == 0 ? 0 : r.nextFloat() * 0.1f, is = i % 11 == 0 ? 0 : r.nextFloat() * 0.1f, part = i % 4 / 4f;
+            me.walkDistO = far; me.walkDist = on; me.oBob = was; me.bob = is;
+            ask(0, "stride", "walked " + on + ", swinging " + is + ", " + part + " on", new float[] { far, on, was, is, part }, moved("bobView", part));
+        }
+        // A blow: ticks left of so many, from which side, with the tilt the options ask for, dead for so long.
+        for (float strength : new float[] { 1, 0.5f, 0 }) for (float from : new float[] { 0, 90, -45, 170 }) for (int left : new int[] { 10, 9, 7, 4, 1, 0 }) for (float part : new float[] { 0, 0.5f }) {
+            if (strength != 1 && (from != 90 || part != 0)) continue;
+            me.hurtTime = left; me.hurtDuration = 10; number(me, Player.class, "hurtDir", from); me.setHealth(20); me.deathTime = 0;
+            Vanilla.set(mc.options.damageTiltStrength(), net.minecraft.client.OptionInstance.class, "value", (double) strength);
+            ask(1, "blow", left + " ticks left from " + (int) from + ", " + part + " on, tilt " + strength, new float[] { left - part, 10, from, strength, -1 }, moved("bobHurt", part));
+        }
+        Vanilla.set(mc.options.damageTiltStrength(), net.minecraft.client.OptionInstance.class, "value", 1.0);
+        for (int dead : new int[] { 0, 1, 5, 12, 19, 20, 40 }) for (int left : new int[] { 0, 6 }) {
+            me.hurtTime = left; me.hurtDuration = 10; number(me, Player.class, "hurtDir", 30); me.setHealth(0); me.deathTime = dead;
+            ask(1, "blow", "dead for " + dead + " ticks, " + left + " ticks left", new float[] { left - 0.25f, 10, 30, 1, dead + 0.25f }, moved("bobHurt", 0.25f));
+        }
+        me.setHealth(20); me.deathTime = 0; me.hurtTime = 0;
+
+        // How wide the view is: tick after tick of walking speed, flying, a bow drawn and a spyglass, then what the eye is in and how long it has been dead.
+        record Eye(float speed, float walking, boolean flying, int drawn, boolean scoping) {}
+        Eye walks = new Eye(0.1f, 0.1f, false, -1, false), runs = new Eye(0.13f, 0.1f, false, -1, false), flies = new Eye(0.1f, 0.1f, true, -1, false), scopes = new Eye(0.1f, 0.1f, false, -1, true);
+        var views = new LinkedHashMap<String, Eye[]>();
+        java.util.function.BiFunction<Eye, Integer, Eye[]> keep = (e, n) -> { var all = new Eye[n]; Arrays.fill(all, e); return all; };
+        java.util.function.BinaryOperator<Eye[]> then = (a, b) -> java.util.stream.Stream.concat(Arrays.stream(a), Arrays.stream(b)).toArray(Eye[]::new);
+        views.put("walking", keep.apply(walks, 6)); views.put("running", keep.apply(runs, 12)); views.put("running and stopping", then.apply(keep.apply(runs, 8), keep.apply(walks, 8)));
+        views.put("flying", keep.apply(flies, 10)); views.put("flying fast", keep.apply(new Eye(0.13f, 0.1f, true, -1, false), 10));
+        for (int level = 1; level <= 5; level++) { views.put("speed " + level, keep.apply(new Eye(0.1f * (1 + 0.2f * level), 0.1f, false, -1, false), 10)); views.put("slowness " + level, keep.apply(new Eye(0.1f * Math.max(0, 1 - 0.15f * level), 0.1f, false, -1, false), 10)); }
+        views.put("faster than the view can widen", keep.apply(new Eye(1.5f, 0.1f, false, -1, false), 12)); views.put("with no walking speed", keep.apply(new Eye(0.1f, 0, false, -1, false), 4));
+        var bow = new Eye[30]; for (int i = 0; i < bow.length; i++) bow[i] = new Eye(0.1f, 0.1f, false, i, false);
+        views.put("drawing a bow", bow); views.put("drawing a bow and letting go", then.apply(Arrays.copyOf(bow, 15), keep.apply(walks, 8)));
+        views.put("through a spyglass", keep.apply(scopes, 10)); views.put("through a spyglass and back", then.apply(keep.apply(scopes, 8), keep.apply(walks, 8)));
+        float[][] ways = { { 70, 1, 0, -1, 1 }, { 70, 1, 0, -1, 0.5f }, { 30, 1, 0, -1, 1 }, { 110, 0.5f, 0, -1, 1 }, { 70, 0, 0, -1, 1 }, { 70, 1, 1, -1, 1 }, { 70, 1, 2, -1, 1 }, { 70, 0.4f, 1, -1, 1 }, { 70, 1, 0, 3, 1 }, { 70, 1, 0, 30, 1 } }; // the option, how much of it effects may change, what the eye is in, dead for, part
+        for (var v : views.entrySet()) for (float[] w : ways) {
+            if (w != ways[0] && w != ways[1] && !v.getKey().equals("running and stopping") && !v.getKey().equals("drawing a bow and letting go")) continue;
+            number(game, G, "fov", 1); number(game, G, "oldFov", 1);
+            Vanilla.set(mc.options.fov(), net.minecraft.client.OptionInstance.class, "value", (int) w[0]);
+            Vanilla.set(mc.options.fovEffectScale(), net.minecraft.client.OptionInstance.class, "value", (double) w[1]);
+            stage.everywhere = w[2] == 1 ? Blocks.WATER.defaultBlockState() : w[2] == 2 ? Blocks.LAVA.defaultBlockState() : Blocks.AIR.defaultBlockState();
+            me.setHealth(w[3] < 0 ? 20 : 0); me.deathTime = Math.max(0, (int) w[3]);
+            Eye[] eyes = v.getValue();
+            float[] in = new float[5 + eyes.length * 5], out = new float[eyes.length];
+            System.arraycopy(w, 0, in, 0, 5); if (w[3] >= 0) in[3] = w[3] + w[4];
+            for (int i = 0; i < eyes.length; i++) {
+                Eye e = eyes[i];
+                me.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.MOVEMENT_SPEED).setBaseValue(e.speed);
+                me.getAbilities().setWalkingSpeed(e.walking); me.getAbilities().flying = e.flying;
+                me.stopUsingItem();
+                if (e.drawn >= 0 || e.scoping) {
+                    var s = new ItemStack(e.scoping ? Items.SPYGLASS : Items.BOW);
+                    me.getInventory().selected = 0; me.getInventory().items.set(0, s); me.startUsingItem(net.minecraft.world.InteractionHand.MAIN_HAND);
+                    Vanilla.set(me, LivingEntity.class, "useItemRemaining", s.getUseDuration(me) - Math.max(0, e.drawn));
+                }
+                Vanilla.call(G, game, "tickFov");
+                out[i] = ((Double) Vanilla.call(G, game, "getFov", camera, w[4], true)).floatValue();
+                float[] one = { e.speed, e.walking, e.flying ? 1 : 0, e.drawn, e.scoping ? 1 : 0 };
+                System.arraycopy(one, 0, in, 5 + i * 5, 5);
+            }
+            ask(2, "width of the view", v.getKey() + ", option " + (int) w[0] + ", effects " + w[1] + (w[2] == 1 ? ", in water" : w[2] == 2 ? ", in lava" : "") + (w[3] >= 0 ? ", dead for " + (int) w[3] : "") + ", " + w[4] + " on", in, out);
+        }
+        me.setHealth(20); me.deathTime = 0; me.stopUsingItem(); stage.everywhere = Blocks.AIR.defaultBlockState();
+
+        var night = net.minecraft.world.effect.MobEffects.NIGHT_VISION;
+        for (int left : new int[] { -1, 1, 2, 3, 5, 8, 10, 13, 50, 99, 150, 199, 200, 201, 202, 3600 }) {
+            me.removeAllEffects(); me.forceAddEffect(new net.minecraft.world.effect.MobEffectInstance(night, left), null);
+            ask(3, "night vision", left + " ticks left", new float[] { left }, GameRenderer.getNightVisionScale(me, 0));
+        }
+        me.removeAllEffects();
+
+        for (int[] span : new int[][] { { 5, 5 }, { 25, 30 }, { 25, 100 }, { 1, 90 } }) {
+            var overlay = new net.minecraft.client.gui.components.BossHealthOverlay(mc);
+            Vanilla.set(mc.gui, net.minecraft.client.gui.Gui.class, "bossOverlay", overlay);
+            number(game, G, "darkenWorldAmount", 0); number(game, G, "darkenWorldAmountO", 0);
+            var boss = new net.minecraft.server.level.ServerBossEvent(net.minecraft.network.chat.Component.literal("a wither"), net.minecraft.world.BossEvent.BossBarColor.PURPLE, net.minecraft.world.BossEvent.BossBarOverlay.PROGRESS); boss.setDarkenScreen(true);
+            overlay.update(ClientboundBossEventPacket.createAddPacket(boss));
+            float[] out = new float[span[0] + span[1]];
+            for (int i = 0; i < out.length; i++) {
+                if (i == span[0]) overlay.update(ClientboundBossEventPacket.createRemovePacket(boss.getId()));
+                game.tick();
+                out[i] = game.getDarkenWorldAmount(1);
+            }
+            ask(4, "a boss's darkness", span[0] + " ticks near it and " + span[1] + " after", new float[] { span[0], span[1] }, out);
+        }
+
+        var first = new ByteArrayOutputStream(); new DataOutputStream(first).writeInt(cases); asked.writeTo(first);
+        var second = new ByteArrayOutputStream(); new DataOutputStream(second).writeInt(cases); said.writeTo(second);
+        AskEntities.write(Path.of(args[0]).resolve("camera.asked.gz"), first); AskEntities.write(Path.of(args[0]).resolve("camera.said.gz"), second);
+        System.out.println("views " + cases + ", raw " + second.size());
+        System.exit(0);
+    }
+    /** As large as `Camera.from_angles` is told: how near the eye the picture lies depends on its shape. */
+    static void window() {
+        var window = Vanilla.blank(com.mojang.blaze3d.platform.Window.class);
+        for (String f : new String[] { "width", "framebufferWidth" }) Vanilla.set(window, com.mojang.blaze3d.platform.Window.class, f, 1280);
+        for (String f : new String[] { "height", "framebufferHeight" }) Vanilla.set(window, com.mojang.blaze3d.platform.Window.class, f, 720);
+        Vanilla.set(Vanilla.minecraft, net.minecraft.client.Minecraft.class, "window", window);
+    }
+    static final class Still extends LightTexture { Still() { super(null, null); } @Override public void tick() {} }
+}
