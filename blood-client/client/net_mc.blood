@@ -59,6 +59,8 @@ pub const C2S_CONTAINER_BUTTON_CLICK: i32 = 0x0d
 pub const C2S_CONTAINER_CLICK: i32 = 0x0e
 pub const C2S_CONTAINER_CLOSE: i32 = 0x0f
 pub const C2S_PLAY_KEEP_ALIVE: i32 = 0x18
+pub const C2S_PLAY_PONG: i32 = 0x27
+pub const S2C_PLAY_PING: i32 = 0x35
 pub const C2S_MOVE_PLAYER_POS_ROT: i32 = 0x1b
 pub const C2S_PLAYER_ACTION: i32 = 0x24
 pub const C2S_SET_HELD_ITEM: i32 = 0x2f
@@ -3273,7 +3275,8 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (grounded, _p4) = mc_read_u8(payload, p3)?
         if eid != self_entity_id {
             ground_entity(mut world, eid, grounded != 0u8)
-            world.rotate_entity(eid, mc_unquantize_angle(qyaw), mc_unquantize_angle(qpitch))
+            // It comes round over the same three ticks as a step, and one still on its way keeps going.
+            world.move_entity_delta(eid, 0.0, 0.0, 0.0, true, mc_unquantize_angle(qyaw), mc_unquantize_angle(qpitch))
         }
         return true
     }
@@ -4308,6 +4311,9 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.keepalive_id = ka; conn.got_keepalive = true
         let ka_out = std.bytes.Bytes.with_capacity(8u64); mc_write_i64_be(mut ka_out, ka)
         queue_packet(mut conn.tx, C2S_PLAY_KEEP_ALIVE, ka_out.view_of(), conn.threshold, mut conn.packets_out)
+    } else if packet_id == S2C_PLAY_PING && raw.len() >= 4u64 {
+        // The server times the round trip by the number coming back.
+        queue_packet(mut conn.tx, C2S_PLAY_PONG, raw[0u64..4u64], conn.threshold, mut conn.packets_out)
     } else if packet_id == S2C_ACK_BLOCK_CHANGE {
         conn.ack_block_changes += 1u64
     } else if packet_id == S2C_BLOCK_UPDATE {
