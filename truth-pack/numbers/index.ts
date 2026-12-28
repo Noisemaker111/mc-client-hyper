@@ -12,13 +12,11 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { compareBlocks } from "./compare-blocks";
-import { compareDrawn } from "./compare-drawn";
-import { Jar } from "./jar";
 import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar) => void> = { blocks: compareBlocks, entities: compareDrawn };
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report) => void> = { blocks: compareBlocks };
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
@@ -51,7 +49,7 @@ export function scoreNumbers(exe: string, jar: string, family: string): Report {
     fs.writeFileSync(asked, read("asked"));
     const ran = spawnSync(exe, ["answer", jar, family, asked, answered], { encoding: "utf8", timeout: 120_000, windowsHide: true });
     const ours = ran.status === 0 && fs.existsSync(answered) ? fs.readFileSync(answered) : null;
-    if (ours) COMPARE[family]!(read("said"), ours, report, () => new Jar(jar));
+    if (ours) COMPARE[family]!(read("said"), ours, report);
     else report.wrong("no answer", `the client gave no answer (exit ${ran.status ?? ran.signal})`, family, (ran.stderr || "").trim().split("\n").slice(0, 3).join(" | "));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

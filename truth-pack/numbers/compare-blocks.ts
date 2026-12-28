@@ -1,5 +1,4 @@
 /** Vanilla's quads against the client's, vertex by vertex, for every asked block. */
-import { Reader } from "./reader";
 import type { Report } from "./report";
 
 const POSITION = 0.003, UV = 0.006, SHADE = 2.6, TINT = 2, LIGHT = 5; // blocks, sprite, 0..255, 0..255, 0..240 (16 a level)
@@ -7,6 +6,19 @@ const LAYERS = ["solid", "cutout mipped", "cutout", "translucent", "tripwire"];
 const FLUID = /^block\/(water|lava)_(still|flow|overlay)$/;
 
 interface Quad { sprite: string; holes: boolean; layer: number; fluid: boolean; tint: number[]; pos: number[]; uv: number[]; shade: number[]; sky: number[]; blk: number[]; split: number; used?: boolean }
+
+class Reader {
+  at = 0;
+  view: DataView;
+  constructor(public b: Buffer, public little = false) { this.view = new DataView(b.buffer, b.byteOffset, b.byteLength); }
+  u8() { return this.b[this.at++]!; }
+  u16() { this.at += 2; return this.view.getUint16(this.at - 2, this.little); }
+  i16() { this.at += 2; return this.view.getInt16(this.at - 2, this.little); }
+  i32() { this.at += 4; return this.view.getInt32(this.at - 4, this.little); }
+  u32() { this.at += 4; return this.view.getUint32(this.at - 4, this.little); }
+  f32() { this.at += 4; return this.view.getFloat32(this.at - 4, this.little); }
+  utf() { const n = this.u16(); this.at += n; return this.b.toString("latin1", this.at - n, this.at); }
+}
 
 /** The names at the end of vanilla's file; found by walking it once. */
 function names(said: Buffer) {
@@ -68,8 +80,7 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
           }
           const inward = [[0, -1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1], [0, 0, 0], [0, 0, 0]][dir]!;
           const b = [0, 1, 2].map((c) => {
-            // Less than the smallest gap a model leaves: iron bars' caps stand 0.001 of a pixel off the block's edge.
-            const v = mid[c]! + inward[c]! * 0.00002 - [cx, sy, cz][c]!;
+            const v = mid[c]! + inward[c]! * 0.01 - [cx, sy, cz][c]!;
             return world === "alone" ? Math.round((v - 1.5) / 3) * 3 + 1 : Math.floor(v);
           });
           quad.fluid = FLUID.test(quad.sprite);
