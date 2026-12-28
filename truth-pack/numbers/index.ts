@@ -22,6 +22,7 @@ import { compareLight } from "./compare-light";
 import { compareSoundEvents } from "./compare-soundevents";
 import { compareBlockSounds } from "./compare-block-sounds";
 import { compareOptions } from "./compare-options";
+import { comparePacks } from "./compare-packs";
 import { comparePistons } from "./compare-pistons";
 import { comparePortals } from "./compare-portals";
 import { compareTextures } from "./compare-textures";
@@ -54,6 +55,7 @@ const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: 
   movement: compareMovement,
   camera: compareCamera,
   "moving-sounds": compareMovingSounds,
+  packs: comparePacks,
   portals: comparePortals,
   maps: compareMaps,
   figures: compareFigures,

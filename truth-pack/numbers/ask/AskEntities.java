@@ -1914,3 +1914,127 @@ final class Shaken {
     }
     static final class Still extends LightTexture { Still() { super(null, null); } @Override public void tick() {} }
 }
+
+/** What the game has of each kind of file once resource packs lie over its own: which pack's file counts, which are added, and which are taken away. */
+final class Packed {
+    /** The kinds of file the client's list names, each a folder or a file of `assets/minecraft`. */
+    static final String[] KINDS = { "atlases", "blockstates", "font", "font/include", "gpu_warnlist.json", "lang", "models/block", "models/item", "particles", "regional_compliancies.json", "shaders/core", "shaders/include", "shaders/post", "shaders/program", "sounds", "sounds.json", "texts", "textures/block", "textures/colormap", "textures/effect", "textures/entity", "textures/environment", "textures/font", "textures/gui", "textures/item", "textures/map", "textures/misc", "textures/mob_effect", "textures/models", "textures/painting", "textures/particle", "textures/trims" };
+    static final Path AT = Path.of("packs");
+
+    public static void main(String[] args) throws Exception {
+        net.minecraft.SharedConstants.tryDetectVersion(); net.minecraft.server.Bootstrap.bootStrap();
+        Files.createDirectories(AT);
+        var jar = new net.minecraft.server.packs.FilePackResources.FileResourcesSupplier(Path.of(args[1], "client.jar")).openPrimary(place("vanilla"));
+        var alone = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(jar));
+
+        // Packs that each do one thing to every kind: to its first file, its second, and so on.
+        var replaces = new TreeMap<String, String>(); var takes = new ArrayList<String>(); var over = new TreeMap<String, String>(); var broken = new TreeMap<String, String>();
+        var twice = new TreeMap<String, String>(); var last = new TreeMap<String, String>();
+        var why = new TreeMap<String, String>();
+        for (String kind : KINDS) {
+            if (kind.equals("lang")) continue;
+            boolean one = kind.contains(".");
+            var has = listed(alone, kind).keySet();
+            List<String> own = one ? List.of(kind) : has.stream().filter(p -> !p.endsWith(".mcmeta")).toList();
+            String end = one ? "" : own.isEmpty() ? ".ogg" : own.get(0).substring(own.get(0).lastIndexOf('.'));
+            String[] does = { "a pack replaces", "a pack takes away", "a pack's part for this version replaces", "a pack without its card is left out", "the higher of two packs counts" };
+            for (int i = 0; i < does.length && i < own.size(); i++) {
+                String path = own.get(i);
+                if (why.putIfAbsent(path, does[i]) != null) continue;
+                String text = "{\"" + does[i] + "\":\"" + path + "\"}";
+                switch (i) {
+                    case 0 -> replaces.put("assets/minecraft/" + path, text);
+                    case 1 -> takes.add(path);
+                    case 2 -> { over.put("newer/assets/minecraft/" + path, text); over.put("too_new/assets/minecraft/" + path, "{}"); }
+                    case 3 -> broken.put("assets/minecraft/" + path, text);
+                    case 4 -> { twice.put("assets/minecraft/" + path, "{\"lower\":1}"); last.put("assets/minecraft/" + path, text); }
+                }
+            }
+            if (one) continue;
+            // What goes with a picture (how it moves, how it stretches) counts only from its own pack or one above.
+            for (String path : own) if (has.contains(path + ".mcmeta") && !why.containsKey(path)) {
+                replaces.put("assets/minecraft/" + path, "{\"bare\":1}"); why.put(path, "a pack replaces"); why.put(path + ".mcmeta", "a pack's picture without its card is still");
+                break;
+            }
+            String added = kind + "/of_a_pack" + end, deeper = kind + "/deeper/of_a_pack" + end, shouted = kind + "/Of_A_Pack" + end;
+            replaces.put("assets/minecraft/" + added, "{\"added\":1}"); why.put(added, "a pack adds");
+            replaces.put("assets/minecraft/" + deeper, "{\"deeper\":1}"); why.put(deeper, "a pack adds in a folder of its own");
+            replaces.put("assets/minecraft/" + shouted, "{}"); why.put(shouted, "a name with capitals is left out");
+            replaces.put("assets/of_a_pack/" + added, "{\"space\":1}"); why.put("of_a_pack:" + added, "a pack adds in a name space of its own");
+        }
+        var english = new TreeMap<>(words(alone)); var keys = List.copyOf(english.keySet());
+        replaces.put("assets/minecraft/lang/en_us.json", "{\"" + keys.get(0) + "\":\"replaced \u00e9 \u2603\",\"of.a.pack\":\"added %s\",\"of.a.pack.number\":\"%1$.2f of %d\"}");
+        why.put(keys.get(0), "a pack replaces"); why.put("of.a.pack", "a pack adds"); why.put("of.a.pack.number", "number formats become words");
+        over.put("newer/assets/minecraft/lang/en_us.json", "{\"" + keys.get(2) + "\":\"newer\"}"); why.put(keys.get(2), "a pack's part for this version replaces");
+        broken.put("assets/minecraft/lang/en_us.json", "{\"" + keys.get(3) + "\":\"broken\"}"); why.put(keys.get(3), "a pack without its card is left out");
+        twice.put("assets/minecraft/lang/en_us.json", "{\"" + keys.get(4) + "\":\"lower\"}"); last.put("assets/minecraft/lang/en_us.json", "{\"" + keys.get(4) + "\":\"higher\"}"); why.put(keys.get(4), "the higher of two packs counts");
+
+        String card = "\"pack\":{\"pack_format\":34,\"description\":\"asked\"}";
+        replaces.put("pack.mcmeta", "{" + card + "}"); twice.put("pack.mcmeta", "{" + card + "}"); last.put("pack.mcmeta", "{\"pack\":{\"pack_format\":15,\"description\":\"older\"}}");
+        broken.put("pack.mcmeta", "{\"pack\":{\"description\":\"no version\"}}");
+        over.put("pack.mcmeta", "{" + card + ",\"overlays\":{\"entries\":[{\"formats\":[30,40],\"directory\":\"newer\"},{\"formats\":[90,99],\"directory\":\"too_new\"}]}}");
+        var filters = new StringJoiner(","); for (String path : takes) filters.add("{\"namespace\":\"minecraft\",\"path\":\"" + path.replace(".", "\\\\.") + "\"}");
+        var filter = new TreeMap<>(Map.of("pack.mcmeta", "{" + card + ",\"filter\":{\"block\":[" + filters + "]}}"));
+
+        var packs = new ArrayList<byte[]>(); var open = new ArrayList<net.minecraft.server.packs.PackResources>(List.of(jar));
+        int n = 0;
+        for (var what : List.of(replaces, filter, over, broken, twice, last)) {
+            Path at = AT.resolve(n++ + ".zip");
+            try (var zip = new java.util.zip.ZipOutputStream(Files.newOutputStream(at))) {
+                for (var e : what.entrySet()) { var entry = new java.util.zip.ZipEntry(e.getKey()); entry.setTime(0); zip.putNextEntry(entry); zip.write(e.getValue().getBytes("UTF-8")); }
+            }
+            packs.add(Files.readAllBytes(at));
+            var pack = net.minecraft.server.packs.repository.Pack.readMetaAndCreate(place("file/" + at.getFileName()), new net.minecraft.server.packs.FilePackResources.FileResourcesSupplier(at), PackType.CLIENT_RESOURCES, new net.minecraft.server.packs.PackSelectionConfig(false, net.minecraft.server.packs.repository.Pack.Position.TOP, false));
+            if (pack != null) open.add(pack.open());
+            System.out.println("pack " + at.getFileName() + (pack == null ? " is not listed" : " is " + pack.getCompatibility()));
+        }
+        var under = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, open);
+
+        var asks = new ByteArrayOutputStream(); var asked = new DataOutputStream(asks);
+        var says = new ByteArrayOutputStream(); var said = new DataOutputStream(says);
+        asked.writeByte(packs.size()); for (byte[] p : packs) { asked.writeInt(p.length); asked.write(p); }
+        asked.writeByte(KINDS.length); said.writeByte(KINDS.length);
+        for (String kind : KINDS) {
+            asked.writeUTF(kind); said.writeUTF(kind);
+            var before = held(alone, kind); var after = held(under, kind);
+            said.writeInt(before.size()); for (var e : before.entrySet()) { said.writeUTF(e.getKey()); said.write(e.getValue()); }
+            // What packs did: each file that is otherwise than before, and each that a pack tried to change and could not.
+            var changed = new TreeSet<String>();
+            for (String path : after.keySet()) if (!Arrays.equals(before.get(path), after.get(path))) changed.add(path);
+            for (String path : before.keySet()) if (!after.containsKey(path)) changed.add(path);
+            for (String path : why.keySet()) if (kind.equals("lang") ? !path.contains("/") && !KIND_FILES.contains(path) : path.substring(path.indexOf(':') + 1).startsWith(kind + "/") || path.equals(kind)) changed.add(path);
+            said.writeInt(changed.size());
+            for (String path : changed) {
+                if (path.endsWith(".mcmeta") && why.containsKey(path.substring(0, path.length() - 7))) why.putIfAbsent(path, "a pack's picture without its card is still");
+                if (!why.containsKey(path)) throw new IllegalStateException(kind + " has " + path + " otherwise and no pack touched it");
+                said.writeUTF(path); said.writeUTF(why.get(path)); said.writeBoolean(after.containsKey(path)); if (after.containsKey(path)) said.write(after.get(path));
+            }
+            System.out.println(kind + ": " + before.size() + " held, " + changed.size() + " touched");
+        }
+        AskEntities.write(Path.of(args[0], "packs.asked.gz"), asks); AskEntities.write(Path.of(args[0], "packs.said.gz"), says);
+        System.exit(0);
+    }
+
+    static final Set<String> KIND_FILES = Set.of("gpu_warnlist.json", "regional_compliancies.json", "sounds.json");
+    static net.minecraft.server.packs.PackLocationInfo place(String id) { return new net.minecraft.server.packs.PackLocationInfo(id, net.minecraft.network.chat.Component.literal(id), net.minecraft.server.packs.repository.PackSource.DEFAULT, Optional.empty()); }
+    static String name(ResourceLocation at) { return at.getNamespace().equals("minecraft") ? at.getPath() : at.toString(); }
+    static Map<String, net.minecraft.server.packs.resources.Resource> listed(MultiPackResourceManager all, String kind) throws IOException {
+        var out = new TreeMap<String, net.minecraft.server.packs.resources.Resource>();
+        if (kind.contains(".")) all.getResource(ResourceLocation.withDefaultNamespace(kind)).ifPresent(r -> out.put(kind, r));
+        else for (var e : all.listResources(kind, at -> true).entrySet()) {
+            out.put(name(e.getKey()), e.getValue());
+            var card = e.getKey().withSuffix(".mcmeta");
+            if (e.getValue().metadata() != net.minecraft.server.packs.resources.ResourceMetadata.EMPTY) out.put(name(card), all.getResource(card).get());
+        }
+        return out;
+    }
+    static Map<String, String> words(MultiPackResourceManager all) throws Exception { return (Map<String, String>) Vanilla.get(net.minecraft.client.resources.language.ClientLanguage.loadFrom(all, List.of("en_us"), false), net.minecraft.client.resources.language.ClientLanguage.class, "storage"); }
+    /** How long each is, and the start of its SHA-1. English is held as words, not as a file. */
+    static TreeMap<String, byte[]> held(MultiPackResourceManager all, String kind) throws Exception {
+        var out = new TreeMap<String, byte[]>();
+        if (kind.equals("lang")) for (var e : words(all).entrySet()) out.put(e.getKey(), sum(e.getValue().getBytes("UTF-8")));
+        else for (var e : listed(all, kind).entrySet()) try (var in = e.getValue().open()) { out.put(e.getKey(), sum(in.readAllBytes())); }
+        return out;
+    }
+    static byte[] sum(byte[] b) throws Exception { return java.nio.ByteBuffer.allocate(12).putInt(b.length).put(java.security.MessageDigest.getInstance("SHA-1").digest(b), 0, 8).array(); }
+}
