@@ -119,75 +119,17 @@ pub fn resolve_held_item_synced(
     if !container.has_server_inventory {
         return .None
     }
-    let slot_item = container.hotbar_item(selected_slot)
-    if slot_item.is_empty() {
-        return .None
-    }
-    let (item_tile, blk_state) = reg.stack_visual(slot_item)
-    if item_tile > 0u32 {
-        return .Some(HeldItemKind.Tool { tile_id: item_tile })
-    }
-    if blk_state > 0u16 {
-        return .Some(HeldItemKind.Block { state_id: blk_state })
-    }
-    .None
+    held_item_kind(container.hotbar_item(selected_slot), reg)
 }
 
-priv fn upload_held_viewmodel_opt(
-    cam: Camera, world: VoxelWorld, reg: BakedRegistry, item_opt: Option<HeldItemKind>,
-    walk_bob_phase: f32, walk_bob_amp: f32, swing_progress: f32, has_offhand_shield: bool,
-    has_mainhand_shield: bool, is_blocking_shield: bool, offhand_tool_tile: u32,
-    is_slim_skin: bool,
-) -> u64 needs { WgpuHost } {
+priv fn upload_hand(cam: Camera, world: VoxelWorld, reg: BakedRegistry, hand: HandMoment) -> u64 needs { WgpuHost } {
     let (sl, bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
-    let sky8 = vanilla_light_to_u8(sl.to_f32())
-    let blk8 = vanilla_light_to_u8(bl.to_f32())
-    let vm = if has_mainhand_shield {
-        ChunkMesh.empty()
-    } else if item_opt is .Some(item) {
-        build_held_viewmodel_mesh_ex(cam, item, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8, reg, is_blocking_shield)
-    } else {
-        build_first_person_right_arm_mesh_ex(cam, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8, is_slim_skin)
-    }
-    if has_mainhand_shield {
-        append_first_person_mainhand_shield(mut vm, cam, is_blocking_shield, sky8, blk8)
-    }
-    if has_offhand_shield {
-        append_first_person_offhand_shield(mut vm, cam, sky8, blk8)
-    } else if offhand_tool_tile > 0u32 {
-        append_first_person_offhand_tool(mut vm, cam, offhand_tool_tile, sky8, blk8, reg)
-    }
+    let vm = build_hand_mesh(cam, hand, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()), reg)
     if vm.indices.len() == 0u64 {
         let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
         return 0u64
     }
     if world.dimension == DIM_NETHER { relight_quads_for_nether(mut vm) }
-    let vb = pack_vertices_bytes(vm.vertices.view_of())
-    let (ib, is_u16) = pack_indices_compact(vm.indices.view_of(), vm.vertices.len())
-    let _ = WgpuHost.upload_mesh_slot(VIEWMODEL_GPU_SLOT, vb.view_of(), ib.view_of(), vm.indices.len().to_u32(), is_u16)
-    vm.indices.len() / 3u64
-}
-
-priv fn upload_held_viewmodel(
-    cam: Camera,
-    world: VoxelWorld,
-    reg: BakedRegistry,
-    item: HeldItemKind,
-    walk_bob_phase: f32,
-    walk_bob_amp: f32,
-    swing_progress: f32,
-) -> u64 needs { WgpuHost } {
-    let ex = floor_f32_to_i32(cam.position.x)
-    let ey = floor_f32_to_i32(cam.position.y)
-    let ez = floor_f32_to_i32(cam.position.z)
-    let (sl, bl) = world.get_light(ex, ey, ez)
-    let sky8 = vanilla_light_to_u8(sl.to_f32())
-    let blk8 = vanilla_light_to_u8(bl.to_f32())
-    let vm = build_held_viewmodel_mesh(cam, item, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8, reg)
-    if vm.indices.len() == 0u64 {
-        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
-        return 0u64
-    }
     let vb = pack_vertices_bytes(vm.vertices.view_of())
     let (ib, is_u16) = pack_indices_compact(vm.indices.view_of(), vm.vertices.len())
     let _ = WgpuHost.upload_mesh_slot(VIEWMODEL_GPU_SLOT, vb.view_of(), ib.view_of(), vm.indices.len().to_u32(), is_u16)
@@ -964,25 +906,15 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
 
     // Upload authentic first-person held block / tool viewmodel (rendered in depth-cleared Pass 4.5).
-    let no_tool_tiles: [u32] = []
-    let held_item_opt = resolve_held_item_synced(selected_slot, live_container, assets.registry, no_tool_tiles)
     let vm_swing: f32 = if crack_has { 0.35f32 } else { 0.0f32 }
-    // `ItemInHandRenderer.evaluateWhichHandsToRender` (bc 89..98) & `selectionUsingItemWhileHoldingBowLike`:
-    // charged crossbow or drawing bow in main hand renders main hand only (hides offhand).
-    let hide_offhand = held_item_id == 1_192 || is_drawing_bow
-    let has_offhand_shield = !hide_offhand && live_container.player_slots.len() > 45u64 && live_container.player_slots[45u64].item_id == 1_162
-    let offhand_item_id = if !hide_offhand && live_container.player_slots.len() > 45u64 && !live_container.player_slots[45u64].is_empty() { live_container.player_slots[45u64].item_id } else { 0 }
-    let (offhand_tool_tile, _off_blk) = if offhand_item_id > 0 && !has_offhand_shield { assets.registry.item_visual(offhand_item_id) } else { (0u32, 0u16) }
-    let has_mainhand_shield = live_container.hotbar_item(selected_slot).item_id == 1_162
     let player_is_slim = upload_player_skin_from_jar(assets_path.clone(), live_uuid_hi, live_uuid_lo)
     live_container.player_slim = player_is_slim
     // The death screen keeps the hand (`GameRenderer.renderItemInHand` has no death check).
-    let vm_tris = if is_scoping {
-        let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
-        0u64
-    } else {
-        upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, 0.0f32, 0.0f32, vm_swing, has_offhand_shield, has_mainhand_shield, live_using_item, offhand_tool_tile, player_is_slim)
+    let hand = HandMoment {
+        main: live_container.hotbar_item(selected_slot), off: live_container.off_hand_item(), using: if live_using_item { 1u8 } else { 0u8 }, use_ticks: 20.0f32,
+        main_raised: 1.0f32, off_raised: 1.0f32, swing: vm_swing, walk_bob_phase: 0.0f32, walk_bob_amp: 0.0f32, slim_arms: player_is_slim,
     }
+    let vm_tris = upload_hand(cam, world, assets.registry, hand)
     if !live_player_dead && !is_scoping && (eye_in_water || eye_in_lava) {
         // Mojang GameRenderer.getFov: submerged FOV scales from 70 deg to 60 deg (60/70) for both world and hand
         cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
@@ -1361,6 +1293,7 @@ priv fn run_interactive_window_client(
     let anim_time_sec: f32 = 0.0f32
     let tick_accum_sec: f32 = 0.0f32
     let jump_held_sec: f32 = 0.0f32
+    let use_ticks: f32 = 0.0f32
     let cur_w = width
     let cur_h = height
     let display_fps: i64 = 0i64
@@ -1581,12 +1514,13 @@ priv fn run_interactive_window_client(
             sync_crack_overlay(mut world, false, 0, 0, 0, -1, mut crack_has, mut crack_bx, mut crack_by, mut crack_bz, mut crack_st)
         }
 
-        let no_tool_tiles: [u32] = []
-        let held_item_opt = resolve_held_item_synced(selected_slot, conn.container, assets.registry, no_tool_tiles)
-        let has_offhand_shield = conn.container.player_slots.len() > 45u64 && conn.container.player_slots[45u64].item_id == 1_162
-        let has_mainhand_shield = conn.container.hotbar_item(selected_slot).item_id == 1_162
         let active_using_item = conn.self_using_item || local_using_item
-        let _ = upload_held_viewmodel_opt(cam, world, assets.registry, held_item_opt, mining.walk_bob_phase, mining.walk_bob_amp, mining.swing_progress, has_offhand_shield, has_mainhand_shield, active_using_item, 0u32, false)
+        use_ticks = if active_using_item { use_ticks + dt * 20.0f32 } else { 0.0f32 }
+        let hand = HandMoment {
+            main: conn.container.hotbar_item(selected_slot), off: conn.container.off_hand_item(), using: if active_using_item { 1u8 } else { 0u8 }, use_ticks,
+            main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, walk_bob_phase: mining.walk_bob_phase, walk_bob_amp: mining.walk_bob_amp, slim_arms: conn.container.player_slim,
+        }
+        let _ = upload_hand(cam, world, assets.registry, hand)
 
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
             last_pos_send_ns = now
