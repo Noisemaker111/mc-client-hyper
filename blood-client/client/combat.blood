@@ -19,6 +19,8 @@ pub const S2C_COOLDOWN: i32 = 0x17
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
 pub const S2C_EXPLODE: i32 = 0x1e
 pub const S2C_ENTITY_EVENT: i32 = 0x1f
+pub const ENTITY_EVENT_ATTACK: u8 = 4u8
+pub const ENTITY_EVENT_STUNNED: u8 = 39u8
 pub const S2C_HURT_ANIMATION: i32 = 0x24
 pub const S2C_INITIALIZE_BORDER: i32 = 0x25
 pub const S2C_LEVEL_EVENT: i32 = 0x28
@@ -403,6 +405,8 @@ priv fn tick_entities(mut world: VoxelWorld) {
         let eid = eids[i]
         let .Some(ent) = world.entities.lookup(eid) else { continue }
         ent.age += 1u32
+        // `Creeper.tick`.
+        if ent.swelling || ent.ignited { if ent.swell < 30u8 { ent.swell += 1u8 } } else if ent.swell > 0u8 { ent.swell -= 1u8 }
         if ent.hurt_ticks > 0u8 {
             ent.hurt_ticks -= 1u8
             if ent.hurt_ticks == 0u8 && !ent.dead { ent.beam_flags = ent.beam_flags & (255u8 ^ ENTITY_HURT_FLASH_BIT) }
@@ -1055,6 +1059,13 @@ pub fn apply_combat_play_packet(
                     ent.dead = true
                     ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
                     world.entities.insert(eid, ent)
+                    world.entities_dirty = true
+                }
+                // `Ravager.handleEntityEvent`: the bite, and the stun a shield gives it.
+                if (status == ENTITY_EVENT_ATTACK || status == ENTITY_EVENT_STUNNED) && world.entities.lookup(eid) is .Some(mob) {
+                    mob.event_kind = status
+                    mob.event_at = mob.age
+                    world.entities.insert(eid, mob)
                     world.entities_dirty = true
                 }
                 if eid == local_eid && status == 2u8 { combat.hurt_flash_sec = 0.5f32 }
