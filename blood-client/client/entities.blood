@@ -2111,10 +2111,41 @@ priv fn emit_primed_tnt_entity(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: 
         .mul(Pose4.translation(-0.5f32, -0.5f32, 0.5f32))
         .mul(Pose4.rot_y(1.5707964f32))
     let first = verts.len()
-    let quads = append_posed_block_model(mut verts, mut inds, reg, 2_095u16, pose, sky8, blk8)
+    // TNT itself until `PrimedTnt.DATA_BLOCK_STATE_ID` names another block.
+    let state: u16 = if ent.variant > 0 { ent.variant.to_u32().to_u16() } else { 2_095u16 }
+    let quads = append_posed_block_model(mut verts, mut inds, reg, state, pose, sky8, blk8)
     let fuse = if ent.item_state > 0u16 { ent.item_state - 1u16 } else { 80u16 }
     if ((fuse / 5u16) % 2u16) == 0u16 { wash_block_white(mut verts, first) }
     quads
+}
+
+/// Where the `copy`th of an unseen illusioner's four stands from it: `getIllusionOffsets` between the last two
+/// scatters, then the renderer's own slow sway.
+/// @derived net/minecraft/world/entity/monster/Illusioner.getIllusionOffsets & aiStep & IllusionerRenderer.render
+priv fn illusion_offset(world: VoxelWorld, ent: RemoteEntity, copy: u32) -> (f32, f32, f32) {
+    let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+    let (tx, ty, tz) = illusion_scatter(ent, ent.illusion_to, copy)
+    if ent.illusion_ticks > 0u8 {
+        let left = std.f32.sqrt(std.f32.sqrt(std.f32.max((ent.illusion_ticks.to_u32().to_f32() - part) / 3.0f32, 0.0f32)))
+        let (fx, fy, fz) = illusion_scatter(ent, ent.illusion_from, copy)
+        tx += (fx - tx) * left; ty += (fy - ty) * left; tz += (fz - tz) * left
+    }
+    let at = copy.to_f32()
+    let age = ent.age.to_f32() + 1.0f32 + part
+    (tx + std.f32.cos(at + age * 0.5f32) * 0.025f32, ty + std.f32.cos(at + age * 0.75f32) * 0.0125f32,
+        tz + std.f32.cos(at + age * 0.7f32) * 0.025f32)
+}
+
+/// One copy's place in the scatter named `seed`, in the range vanilla rolls: up to three blocks along the ground, one up.
+priv fn illusion_scatter(ent: RemoteEntity, seed: u32, copy: u32) -> (f32, f32, f32) {
+    if seed == 0u32 { return (0.0f32, 0.0f32, 0.0f32) }
+    let mixed = (ent.entity_id.to_i64() * 31i64 + seed.to_i64()) * 4i64 + copy.to_i64()
+    let roll = (mixed * 2_654_435_761i64) % 1_000_003i64
+    let r = if roll < 0i64 { -roll } else { roll }
+    let along = ((r % 13i64).to_f32() - 6.0f32) * 0.5f32
+    let up = std.f32.max(((r / 13i64) % 6i64).to_f32() - 4.0f32, 0.0f32)
+    let across = (((r / 78i64) % 13i64).to_f32() - 6.0f32) * 0.5f32
+    (along, up, across)
 }
 
 /// The white end of `OverlayTexture`'s white row on block quads: only a quad read straight from the atlas carries it,
@@ -2612,8 +2643,18 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
             quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world)
         }
         if ent.entity_type == ENTITY_TYPE_VEX || ent.entity_type == ENTITY_TYPE_ALLAY || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) && thrown_item(ent.entity_type) is .None && !is_drawn_projectile(ent.entity_type) && ent.entity_type != ENTITY_TYPE_OMINOUS_ITEM_SPAWNER { continue }
-        // Item frames hide their own wood; a shulker its own shell; an illusioner's copies are drawn all the same.
-        if ent.invisible && is_living_type(ent.entity_type) && ent.entity_type != ENTITY_TYPE_SHULKER && ent.entity_type != ENTITY_TYPE_ILLUSIONER {
+        // `IllusionerRenderer.render`: an unseen illusioner is four of itself, each swaying about its own place.
+        if ent.invisible && ent.entity_type == ENTITY_TYPE_ILLUSIONER {
+            for copy in 0u32..4u32 {
+                let (dx, dy, dz) = illusion_offset(world, ent, copy)
+                let one = ent
+                one.x += dx.to_f64(); one.y += dy.to_f64(); one.z += dz.to_f64()
+                quads += emit_entity_body(mut vertices, mut indices, world, one, reg, anim_time_sec)
+            }
+            continue
+        }
+        // Item frames hide their own wood; a shulker its own shell.
+        if ent.invisible && is_living_type(ent.entity_type) && ent.entity_type != ENTITY_TYPE_SHULKER {
             let body: Vec<Vertex> = Vec.new()
             let order: Vec<u32> = Vec.new()
             let _ = emit_entity_body(mut body, mut order, world, ent, reg, anim_time_sec)
