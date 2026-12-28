@@ -94,6 +94,8 @@ priv struct BoltFlicker {
     id: i32
     life: i32
     flashes: i32
+    /// What its forks are drawn from, anew with each flash.
+    seed: u64
 }
 
 /// What the eye and the light do from tick to tick in the running game.
@@ -167,7 +169,7 @@ pub fn EyeClock.lie_and_darken(mut c: EyeClock, boss_darkens: bool, sleeping: bo
 pub fn EyeClock.see_lightning(mut c: EyeClock, now_ns: u64, ids: [i32]) {
     let kept: Vec<BoltFlicker> = []
     for i in 0u64..ids.len() {
-        let bolt = BoltFlicker { id: ids[i], life: 2i32, flashes: 0i32 }
+        let bolt = BoltFlicker { id: ids[i], life: 2i32, flashes: 0i32, seed: 0u64 }
         let known = false
         for k in 0u64..c.bolts.len() {
             if c.bolts[k].id == ids[i] {
@@ -177,6 +179,7 @@ pub fn EyeClock.see_lightning(mut c: EyeClock, now_ns: u64, ids: [i32]) {
         }
         if !known {
             bolt.flashes = (c.roll() * 3.0f32).to_i32() + 1i32
+            bolt.seed = c.dice
             c.struck.push(ids[i])
         }
         kept.push(bolt)
@@ -188,6 +191,8 @@ pub fn EyeClock.see_lightning(mut c: EyeClock, now_ns: u64, ids: [i32]) {
             if bolt.life < 0i32 && bolt.flashes > 0i32 && bolt.life < -(c.roll() * 10.0f32).to_i32() {
                 bolt.flashes -= 1i32
                 bolt.life = 1i32
+                let _ = c.roll()
+                bolt.seed = c.dice
             }
             if bolt.life >= 0i32 { c.flash_ticks = 2i32 }
             kept[k] = bolt
@@ -197,6 +202,14 @@ pub fn EyeClock.see_lightning(mut c: EyeClock, now_ns: u64, ids: [i32]) {
     c.bolts = move kept
     let left = c.flash_ticks.to_f32() - (now_ns - c.ticked_ns).to_f32() / 50_000_000.0f32
     c.flash = unit_f32(left)
+}
+
+/// The bolts in sight and what each is forked from.
+/// @derived net/minecraft/world/entity/LightningBolt.seed
+pub fn EyeClock.forks(c: EyeClock) -> Vec<(i32, u64)> {
+    let out: Vec<(i32, u64)> = []
+    for i in 0u64..c.bolts.len() { out.push((c.bolts[i].id, c.bolts[i].seed)) }
+    out
 }
 
 /// The colour of the water the eye is in, which takes five seconds to turn from one biome's to the next. Out of water it
