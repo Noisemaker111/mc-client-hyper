@@ -1,0 +1,153 @@
+/// One screen or HUD state, asked for with no window and no card: the client's own packet handling and
+/// drawing code, from a question to the quads the player would see.
+namespace voxel_client
+
+/// Something done to an open screen: kind 0 a left click at `x,y`, 1 the wheel turned `by` at `x,y`
+/// (negative is down), 2 a GLFW key code in `x`, 3 a typed letter in `x`.
+pub struct UiAct {
+    pub kind: u8
+    pub x: i32
+    pub y: i32
+    pub by: i32
+}
+
+pub struct UiQuestion {
+    pub screen: str
+    pub words: Vec<str>
+    pub yes: Vec<bool>
+    pub packets: Vec<Vec<u8>>
+    pub ticks: i32
+    pub acts: Vec<UiAct>
+    pub mouse_x: i32
+    pub mouse_y: i32
+    pub held_key: i32
+}
+
+const UI_WIDTH: u32 = 1_280u32
+const UI_HEIGHT: u32 = 720u32
+const UI_GUI_SCALE: f32 = 2.0f32
+const KEY_TAB: i32 = 258
+
+/// The HUD as far as the server's state decides it; the caller adds what only its window knows
+/// (cursor, chat box, F3, the targeted block).
+/// @derived net/minecraft/client/gui/Gui.render
+pub fn hud_state_from_play(conn: McClientConn, world: VoxelWorld, width: u32, height: u32, selected_slot: u32) -> HudState {
+    let is_creative = conn.game_mode == 1u8
+    let (mount_hearts, mount_hp, mount_jumps) = vehicle_hud(world, conn.combat.riding_vehicle_eid)
+    HudState {
+        width, height, selected_slot, fps: 0i64,
+        pos_x: conn.player_x.to_f32(), pos_y: conn.player_y.to_f32(), pos_z: conn.player_z.to_f32(),
+        visible_chunks: 0u64, loaded_chunks: world.loaded_chunks.len(),
+        flying: false, sneaking: false, on_ground: true,
+        show_f3: false,
+        show_survival_hud: !is_creative,
+        ticks: world.anim_ticks.to_u64(),
+        is_creative,
+        health: conn.health,
+        food: conn.food,
+        armor: if conn.got_armor { conn.armor } else { worn_armor_points(conn.container.player_slots.view_of()) },
+        air: conn.air,
+        underwater: false,
+        xp_progress: conn.xp_progress,
+        xp_level: conn.xp_level,
+        vehicle_hearts: mount_hearts, vehicle_health: mount_hp, jump_bar: mount_jumps,
+        chat_lines: conn.chat_messages.clone(),
+        slot_tool_tiles: [],
+        container: conn.container.clone_snapshot(),
+        boss_bar: conn.boss_bar.clone_snapshot(),
+        target_hit: .None,
+        blocks_broken: 0u64, blocks_placed: 0u64,
+    }
+}
+
+/// `Gui.updateVignetteBrightness`: how dark the screen's edges are, from the light where the eye is.
+/// @derived net/minecraft/client/gui/Gui.updateVignetteBrightness & net/minecraft/client/renderer/LightTexture.getBrightness
+pub fn vignette_strength_at(world: VoxelWorld, eye: math.Vec3) -> f32 {
+    let (sky, block) = world.get_light(floor_f32_to_i32(eye.x), floor_f32_to_i32(eye.y), floor_f32_to_i32(eye.z))
+    let sky_level = if world.dimension == DIM_OVERWORLD { sky.to_i32() } else { 0 }
+    let level = if sky_level > block.to_i32() { sky_level } else { block.to_i32() }
+    let f = level.to_f32() / 15.0f32
+    let curved = f / (4.0f32 - 3.0f32 * f)
+    let ambient = if world.dimension == DIM_NETHER { 0.1f32 } else { 0.0f32 }
+    let bright = curved * (1.0f32 - ambient) + ambient
+    if bright >= 1.0f32 { 0.0f32 } else if bright <= 0.0f32 { 1.0f32 } else { 1.0f32 - bright }
+}
+
+priv fn ui_is_container_screen(name: str) -> bool {
+    name == "ContainerScreen" || name == "DispenserScreen" || name == "CrafterScreen" || name == "AnvilScreen"
+        || name == "BeaconScreen" || name == "BlastFurnaceScreen" || name == "BrewingStandScreen"
+        || name == "CraftingScreen" || name == "EnchantmentScreen" || name == "FurnaceScreen"
+        || name == "GrindstoneScreen" || name == "HopperScreen" || name == "LecternScreen" || name == "LoomScreen"
+        || name == "MerchantScreen" || name == "ShulkerBoxScreen" || name == "SmithingScreen"
+        || name == "SmokerScreen" || name == "CartographyTableScreen" || name == "StonecutterScreen"
+}
+
+/// The quads for `q` on a 1280 x 720 window at GUI scale 2, or `.None` for a screen this client does
+/// not have yet.
+pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
+    // No screen takes clicks or keys through this function yet.
+    if q.acts.len() > 0u64 { return .None }
+    if q.packets.len() == 0u64 {
+        if q.screen == "TitleScreen" { return .Some(menu_screen_mesh(false, UI_WIDTH, UI_HEIGHT, .None, reg)) }
+        if q.screen == "OptionsScreen" { return .Some(menu_screen_mesh(true, UI_WIDTH, UI_HEIGHT, .None, reg)) }
+        return .None
+    }
+
+    let conn = McClientConn.offline()
+    let world = VoxelWorld.new()
+    for i in 0u64..q.packets.len() {
+        let packet = q.packets[i].view_of()
+        if (try mc_read_varint(packet, 0u64)) is .Ok((id, at)) {
+            conn.apply_play_packet(mut world, id, packet[at..packet.len()])
+        }
+    }
+    let mesh = ui_mesh_of_play(q, mut conn, world, reg)
+    conn.discard()
+    mesh
+}
+
+priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld, reg: BakedRegistry) -> Option<HudMesh> {
+    let dead = conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32)
+    let chat_open = q.screen == "ChatScreen"
+    if q.screen == "InventoryScreen" {
+        if !conn.container.is_open() { conn.container.open_player_inventory() }
+    } else if ui_is_container_screen(q.screen) {
+        if !conn.container.is_open() { return .None }
+    } else if q.screen == "DeathScreen" {
+        if !dead { return .None }
+    } else if !q.screen.is_empty() && !chat_open {
+        return .None
+    }
+
+    let cursor_x = q.mouse_x.to_f32() * UI_GUI_SCALE
+    let cursor_y = q.mouse_y.to_f32() * UI_GUI_SCALE
+    let (w, h) = (UI_WIDTH.to_f32(), UI_HEIGHT.to_f32())
+    if conn.container.is_open() {
+        let slot = container_hit_test_slot(conn.container, w, h, UI_GUI_SCALE, cursor_x, cursor_y)
+        conn.container.hovered_slot = slot
+        let row = container_hit_test_enchant_row(conn.container, w, h, UI_GUI_SCALE, cursor_x, cursor_y)
+        conn.container.hovered_enchant_row = row
+    }
+
+    let selected = if conn.combat.has_forced_hotbar { conn.combat.forced_hotbar_slot } else { 0u32 }
+    let eye = math.Vec3.new(conn.player_x.to_f32(), conn.player_y.to_f32() + 1.62f32, conn.player_z.to_f32())
+    let eye_block = world.get_block(floor_f32_to_i32(eye.x), floor_f32_to_i32(eye.y), floor_f32_to_i32(eye.z))
+    let feet_block = world.get_block(floor_f32_to_i32(eye.x), floor_f32_to_i32(conn.player_y.to_f32()), floor_f32_to_i32(eye.z))
+    let (sky, block) = world.get_light(floor_f32_to_i32(eye.x), floor_f32_to_i32(eye.y), floor_f32_to_i32(eye.z))
+    let ambient = if world.dimension == DIM_NETHER { 0.1f32 } else { 0.0f32 }
+    let water = water_view(sky, block, world.sky_darken_levels, ambient, conn.player_yaw, conn.player_pitch)
+
+    let state = hud_state_from_play(conn, world, UI_WIDTH, UI_HEIGHT, selected)
+    state.ticks = q.ticks.to_u64()
+    // `Gui.tick`: a held item shows its name for 40 ticks, fading over the last 10.
+    let name_left = 40 - q.ticks
+    state.held_name_alpha = if name_left >= 10 { 1.0f32 } else if name_left > 0 { name_left.to_f32() / 10.0f32 } else { 0.0f32 }
+    state.underwater = is_water_state(eye_block) || conn.air < 300
+    state.chat_input_open = chat_open
+    state.cursor_x = cursor_x
+    state.cursor_y = cursor_y
+
+    let scoping = conn.self_using_item && conn.container.hotbar_item(selected).item_id == 933
+    let glow = HudMesh { vertices: [], indices: [] }
+    .Some(build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette_strength_at(world, eye), reg, glow, water))
+}
