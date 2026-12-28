@@ -329,3 +329,77 @@ pub fn emit_stuck_in_body(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Remot
     }
     q
 }
+
+/// Which of vanilla's armour layers `et` wears: the leggings' inner one or the outer one. Zero for one that wears none.
+/// @derived net/minecraft/client/model/geom/LayerDefinitions.createRoots
+priv fn armor_model(ent: RemoteEntity, inner: bool) -> u64 {
+    let et = ent.entity_type
+    if et == ENTITY_TYPE_ZOMBIE { return if inner { MODEL_ZOMBIE_INNER_ARMOR } else { MODEL_ZOMBIE_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_HUSK { return if inner { MODEL_HUSK_INNER_ARMOR } else { MODEL_HUSK_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_DROWNED { return if inner { MODEL_DROWNED_INNER_ARMOR } else { MODEL_DROWNED_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_ZOMBIE_VILLAGER { return if inner { MODEL_ZOMBIE_VILLAGER_INNER_ARMOR } else { MODEL_ZOMBIE_VILLAGER_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_GIANT { return if inner { MODEL_GIANT_INNER_ARMOR } else { MODEL_GIANT_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_PIGLIN { return if inner { MODEL_PIGLIN_INNER_ARMOR } else { MODEL_PIGLIN_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_PIGLIN_BRUTE { return if inner { MODEL_PIGLIN_BRUTE_INNER_ARMOR } else { MODEL_PIGLIN_BRUTE_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_ZOMBIFIED_PIGLIN { return if inner { MODEL_ZOMBIFIED_PIGLIN_INNER_ARMOR } else { MODEL_ZOMBIFIED_PIGLIN_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_SKELETON { return if inner { MODEL_SKELETON_INNER_ARMOR } else { MODEL_SKELETON_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_STRAY { return if inner { MODEL_STRAY_INNER_ARMOR } else { MODEL_STRAY_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_WITHER_SKELETON { return if inner { MODEL_WITHER_SKELETON_INNER_ARMOR } else { MODEL_WITHER_SKELETON_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_ARMOR_STAND { return if inner { MODEL_ARMOR_STAND_INNER_ARMOR } else { MODEL_ARMOR_STAND_OUTER_ARMOR } }
+    if et == ENTITY_TYPE_PLAYER {
+        // Skins 0..8 have the slim arms.
+        if ent.skin.to_u32() < 9u32 { return if inner { MODEL_PLAYER_SLIM_INNER_ARMOR } else { MODEL_PLAYER_SLIM_OUTER_ARMOR } }
+        return if inner { MODEL_PLAYER_INNER_ARMOR } else { MODEL_PLAYER_OUTER_ARMOR }
+    }
+    // `BoggedRenderer` borrows the skeleton's.
+    if et == ENTITY_TYPE_BOGGED { return if inner { MODEL_SKELETON_INNER_ARMOR } else { MODEL_SKELETON_OUTER_ARMOR } }
+    0u64
+}
+
+/// `HumanoidArmorLayer.renderArmorPiece`: the parts `setPartVisibility` leaves for `slot` (0 feet, 1 legs, 2 chest,
+/// 3 head), posed as the wearer is.
+/// @derived net/minecraft/client/renderer/entity/layers/HumanoidArmorLayer
+pub fn emit_armor_piece(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, slot: u32, root: Pose4, anim: MobAnimPose, sx: u32, sy: u32, sky8: u8, blk8: u8) -> u64 {
+    let l = armor_model(ent, slot == 1u32)
+    if l == 0u64 { return 0u64 }
+    let poses = model_poses(l)
+    let head = model_part(l, "head")
+    let hat = model_part(l, "hat")
+    let body = model_part(l, "body")
+    let right_arm = model_part(l, "right_arm")
+    let left_arm = model_part(l, "left_arm")
+    let right_leg = model_part(l, "right_leg")
+    let left_leg = model_part(l, "left_leg")
+    for i in 1u64..poses.len() {
+        let worn = if slot == 3u32 { i == head || i == hat } else if slot == 2u32 { i == body || i == right_arm || i == left_arm }
+            else if slot == 1u32 { i == body || i == right_leg || i == left_leg } else { i == right_leg || i == left_leg }
+        let p = poses[i]
+        if i == head || i == hat { p.xr = p.xr + anim.head_x; p.yr = p.yr + anim.head_y }
+        else if i == body { p.yr = p.yr + anim.body_y }
+        else if i == right_arm || i == left_arm {
+            let side: f32 = if i == right_arm { 1.0f32 } else { -1.0f32 }
+            // `HumanoidModel.setupAnim` sets both arms' height, over the slim model's own.
+            if ent.entity_type != ENTITY_TYPE_ARMOR_STAND { p.y = 2.0f32 }
+            p.x = p.x + side * anim.arm_in; p.z = p.z + side * anim.arm_back
+            p.xr = p.xr + if i == right_arm { anim.r_arm_x } else { anim.l_arm_x }
+            p.yr = p.yr + if i == right_arm { anim.r_arm_y } else { anim.l_arm_y }
+            p.zr = p.zr + if i == right_arm { anim.r_arm_z } else { anim.l_arm_z }
+        } else if i == right_leg || i == left_leg {
+            let side: f32 = if i == right_leg { 1.0f32 } else { -1.0f32 }
+            // `copyPropertiesTo`: the armour stands where the wearer's legs do, and a skeleton's are 2 apart, not 1.9.
+            let et = ent.entity_type
+            if et == ENTITY_TYPE_SKELETON || et == ENTITY_TYPE_STRAY || et == ENTITY_TYPE_BOGGED || et == ENTITY_TYPE_WITHER_SKELETON { p.x = -2.0f32 * side }
+            p.xr = p.xr + if i == right_leg { anim.r_leg_x } else { anim.l_leg_x }
+            p.yr = p.yr + side * anim.leg_twist; p.zr = p.zr + side * anim.leg_twist
+        }
+        p.hidden = !worn
+        poses[i] = p
+    }
+    let sheet = model_sheet(sx, sy, 64u32, 32u32)
+    if !anim.baby { return render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8) }
+    // `AgeableListModel.renderToBuffer`: a big head on a half-size body.
+    let big = root.mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32))
+    let small = root.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(0.0f32, 1.5f32, 0.0f32))
+    let apart: Vec<(str, Pose4)> = [("head", big)]
+    render_model_apart(mut verts, mut inds, l, small, apart, poses, sheet, sky8, blk8)
+}
