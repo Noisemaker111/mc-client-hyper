@@ -1,0 +1,170 @@
+/// What vanilla's own code says of each block state (`block_facts_table.blood`), read once into flat lists.
+namespace voxel_client
+
+pub const FACT_AIR: u32 = 1u32
+pub const FACT_OCCLUDES: u32 = 2u32
+pub const FACT_SOLID_RENDER: u32 = 4u32
+pub const FACT_FULL_BLOCK: u32 = 8u32
+/// Six bits from here, one a direction in `DIR_*` order.
+pub const FACT_STURDY: u32 = 16u32
+pub const FACT_REPLACEABLE: u32 = 1_024u32
+pub const FACT_INVISIBLE: u32 = 2_048u32
+pub const FACT_TERRAIN_PARTICLES: u32 = 4_096u32
+
+pub const DIR_DOWN: u32 = 0u32
+pub const DIR_UP: u32 = 1u32
+pub const DIR_NORTH: u32 = 2u32
+pub const DIR_SOUTH: u32 = 3u32
+pub const DIR_WEST: u32 = 4u32
+pub const DIR_EAST: u32 = 5u32
+
+pub const FLUID_NONE: u32 = 0u32
+pub const FLUID_WATER: u32 = 1u32
+pub const FLUID_LAVA: u32 = 2u32
+
+/// One box of a block's shape, in blocks from its corner.
+@derive(Copy)
+pub struct ShapeBox {
+    pub x0: f64
+    pub y0: f64
+    pub z0: f64
+    pub x1: f64
+    pub y1: f64
+    pub z1: f64
+}
+
+@derive(Copy)
+pub struct BlockState {
+    pub block: u32
+    pub coll: u32
+    pub outline: u32
+    pub flags: u32
+    pub fluid: u32
+}
+
+pub struct FactBlock {
+    pub name: str
+    pub base: u32
+    pub count: u32
+    /// Its falling dust where no tint applies: a falling block's own colour, else its map colour.
+    pub dust: i64
+    pub burns: bool
+    pub prop_names: Vec<str>
+    /// Each property's values joined by `|`, in the order state numbers count them.
+    pub prop_values: Vec<str>
+}
+
+pub struct BlockFacts {
+    pub blocks: Vec<FactBlock>
+    pub states: Vec<BlockState>
+    pub shape_start: Vec<u32>
+    pub boxes: Vec<ShapeBox>
+    pub types: Vec<str>
+    /// One entry per type: whether `getOverrideLimiter` shows it at any distance.
+    pub far: Vec<bool>
+}
+
+priv fn fact_int(s: str) -> i64 {
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+/// @derived net/minecraft/world/level/block/Blocks
+pub fn BlockFacts.load() -> BlockFacts {
+    let blocks: Vec<FactBlock> = Vec.with_capacity(1_100u64)
+    for line in BLOCK_FACTS_BLOCKS.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 5u64 { continue }
+        let prop_names: Vec<str> = []
+        let prop_values: Vec<str> = []
+        for i in 5u64..parts.len() {
+            let kv = parts[i].split("=")
+            if kv.len() == 2u64 {
+                prop_names.push(kv[0u64].clone())
+                prop_values.push(kv[1u64].clone())
+            }
+        }
+        blocks.push(FactBlock {
+            name: parts[0u64].clone(),
+            base: fact_int(parts[1u64]).to_u32(),
+            count: fact_int(parts[2u64]).to_u32(),
+            dust: fact_int(parts[3u64]),
+            burns: parts[4u64] == "1",
+            prop_names,
+            prop_values,
+        })
+    }
+    let owner: Vec<u32> = Vec.with_capacity(VANILLA_BLOCK_STATE_COUNT)
+    for b in 0u64..blocks.len() {
+        for _ in 0u32..blocks[b].count { owner.push(b.to_u32()) }
+    }
+    let states: Vec<BlockState> = Vec.with_capacity(VANILLA_BLOCK_STATE_COUNT)
+    for line in BLOCK_FACTS_STATES.lines() {
+        let p = line.split(",")
+        if p.len() != 5u64 { continue }
+        let run = fact_int(p[0u64]).to_u32()
+        let coll = fact_int(p[1u64]).to_u32()
+        let outline = fact_int(p[2u64]).to_u32()
+        let flags = fact_int(p[3u64]).to_u32()
+        let fluid = fact_int(p[4u64]).to_u32()
+        for _ in 0u32..run {
+            let at = states.len()
+            let block = if at < owner.len() { owner[at] } else { 0u32 }
+            states.push(BlockState { block, coll, outline, flags, fluid })
+        }
+    }
+    let shape_start: Vec<u32> = []
+    let boxes: Vec<ShapeBox> = []
+    for line in BLOCK_FACTS_SHAPES.lines() {
+        shape_start.push(boxes.len().to_u32())
+        let p = line.split(",")
+        let i: u64 = 0u64
+        while i + 6u64 <= p.len() {
+            let v: [f64; 6] = [0.0; 6]
+            for k in 0u64..6u64 { v[k] = fact_int(p[i + k]).to_f64() / 256.0 }
+            boxes.push(ShapeBox { x0: v[0u64], y0: v[1u64], z0: v[2u64], x1: v[3u64], y1: v[4u64], z1: v[5u64] })
+            i += 6u64
+        }
+    }
+    shape_start.push(boxes.len().to_u32())
+    let types: Vec<str> = []
+    let far: Vec<bool> = []
+    for line in PARTICLE_TYPE_NAMES.lines() {
+        let p = line.split(" ")
+        if line.is_empty() { continue }
+        types.push(p[0u64].clone())
+        far.push(p.len() > 1u64)
+    }
+    BlockFacts { blocks, states, shape_start, boxes, types, far }
+}
+
+pub fn BlockFacts.state(f: BlockFacts, st: u16) -> BlockState {
+    if st.to_u64() < f.states.len() { f.states[st.to_u64()] } else { f.states[0u64] }
+}
+
+pub fn BlockFacts.name(f: BlockFacts, st: u16) -> str {
+    f.blocks[f.state(st).block.to_u64()].name.clone()
+}
+
+/// The value of one property of a state, or `""` when its block has none of that name.
+pub fn BlockFacts.prop(f: BlockFacts, st: u16, prop: str) -> str {
+    let b = f.state(st).block.to_u64()
+    let rel = st.to_u32() - f.blocks[b].base
+    let stride: u32 = 1u32
+    let i = f.blocks[b].prop_names.len()
+    while i > 0u64 {
+        i -= 1u64
+        let values = f.blocks[b].prop_values[i].split("|")
+        let n = values.len().to_u32()
+        if f.blocks[b].prop_names[i] == prop { return values[((rel / stride) % n).to_u64()].clone() }
+        stride = stride * n
+    }
+    ""
+}
+
+/// The protocol's number of a particle type.
+pub fn BlockFacts.type_id(f: BlockFacts, name: str) -> u32 {
+    for i in 0u64..f.types.len() {
+        if f.types[i] == name { return i.to_u32() }
+    }
+    0u32
+}

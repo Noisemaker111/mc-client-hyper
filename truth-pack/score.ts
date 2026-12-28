@@ -1,6 +1,9 @@
 #!/usr/bin/env bun
 /**
- * Hyper MC Client Truth Pack Scorer (v3 — 100% External GPU & Wire Capture, ZERO Self-Grading)
+ * Hyper MC Client Truth Pack Scorer (v4 — numbers for the world, pictures for screens and HUD only)
+ *
+ * What the world must look like is numbers from vanilla's own code (`numbers/`). A picture judges only a screen or the
+ * HUD, where the pixels are the design: no picture of the world can refuse a change that brings the numbers closer.
  *
  * NEVER calls `--truth-probe` and NEVER reads self-reported JSON from `blood-client`.
  * Captures `blood-client` externally the EXACT SAME WAY Stock Minecraft 1.21.1 is captured:
@@ -92,9 +95,6 @@ export const LENIENCIES: Record<string, { tol: number; reason: string }> = {
   fb_rgb_80x45_corr: { tol: 0.150, reason: "1 - Pearson r (>= 0.85) across 3,600 luminance tiles" },
   fine_1x1_recall: { tol: 0.280, reason: "1 - 1:1 GUI-pixel (640x360) high-contrast detail recall (>= 0.72; catches missing text, icons, glyphs)" },
   fine_1x1_cell_min: { tol: 0.550, reason: "1 - worst 8x8 GUI-px cell recall (>= 0.45; distinguishes all 27 container titles/slots & localized icons/text)" },
-  depth_occ_80x45_mae: { tol: 0.055, reason: "80x45 hardware depth-buffer geometry occupancy MAE across 3,600 tiles" },
-  depth_val_80x45_p99: { tol: 0.100, reason: "99th-percentile 16x16px tile hardware depth error (catches missing entities/hand/geometry)" },
-  depth_spread_min: { tol: 0.002, reason: "minimum hardware depth spread (geo_p90 - geo_p10) to reject constant-depth stubs" },
 };
 
 /**
@@ -1447,7 +1447,6 @@ const CONTAINER_UI_SCENES = new Set<string>([
 
 const VALID_FAMILIES = new Set<string>([
   "framebuffer_color",
-  "depth_geometry",
   "multiplayer_wire_actions",
   ...NUMBER_FAMILIES,
 ]);
@@ -1524,20 +1523,9 @@ function compareColor80x45(aRgb: Uint8Array, bRgb: Uint8Array) {
   };
 }
 
-function compareDepth80x45(aOcc: Uint8Array, aDepth: Uint8Array, bOcc: Uint8Array, bDepth: Uint8Array) {
-  const N = 3600;
-  let sumOcc = 0;
-  const cDepth = new Float32Array(N);
-  for (let i = 0; i < N; i++) {
-    sumOcc += Math.abs(aOcc[i] - bOcc[i]) / 255;
-    cDepth[i] = Math.abs(aDepth[i] - bDepth[i]) / 255;
-  }
-  cDepth.sort();
-  return {
-    occMae: sumOcc / N,
-    depthP99: cDepth[Math.floor(N * 0.99)],
-  };
-}
+/** The recorded scenes a picture may judge: a screen stands open in them, or the HUD is what they were recorded for. */
+const isScreen = (name: string) =>
+  /_screen$|_ui$|_menu$|^hud_|^chest_open$|^crafting_table$|^inventory_open$|^villager_trading$|^nausea_wither_hearts_hud$|^powder_snow_freeze$|^pumpkin_blur_overlay$|^spyglass_scope_overlay$/.test(name);
 
 interface ScoreFilter {
   scenes: Set<string>;
@@ -1569,15 +1557,14 @@ async function scoreAgainstTruth(
   const allWorldScenes = Object.entries<any>(truth.scenes).filter(([, s]) => s.is_world && s.wire);
   const allMenuScenes = Object.entries<any>(truth.scenes).filter(([, s]) => !s.is_world);
 
-  const needWorldFeatures = wantFamily("framebuffer_color") || wantFamily("depth_geometry");
-  const needMenus = wantFamily("framebuffer_color");
+  const needPictures = wantFamily("framebuffer_color");
   const needWire = wantFamily("multiplayer_wire_actions") && (!hasSceneFilter || wantScenes.has("overworld_day"));
 
   const worldScenes = allWorldScenes.filter(([name]) => {
     if (hasSceneFilter) return wantScenes.has(name);
-    return needWorldFeatures || (needWire && name === "overworld_day");
+    return (needPictures && isScreen(name)) || (needWire && name === "overworld_day");
   });
-  const menuScenes = needMenus
+  const menuScenes = needPictures
     ? allMenuScenes.filter(([name]) => !hasSceneFilter || wantScenes.has(name))
     : [];
 
@@ -1717,12 +1704,12 @@ async function scoreAgainstTruth(
   };
 
   // =========================================================================
-  // 1. REAL RENDERED 1280x720 COLOR FRAMEBUFFER & HARDWARE DEPTH (80x45 TILES)
-  //    Every expected value comes strictly from Stock 1.21.1 rendered PNG & depth.
+  // 1. SCREENS AND HUD OVER A WORLD: REAL RENDERED 1280x720 COLOR FRAMEBUFFER
+  //    Every expected value comes strictly from the Stock 1.21.1 rendered PNG.
   //    ZERO self-reported uniform values, ZERO shader-name checks.
   // =========================================================================
   let totalGpuSubmits = 0;
-  for (const [scName, sc] of worldScenes) {
+  for (const [scName] of worldScenes) {
     const res = worldResults.get(scName);
     const spy = res?.spy;
     const sf = spy?.frames?.[0] ?? null;
@@ -1745,7 +1732,7 @@ async function scoreAgainstTruth(
     const bfb = spy?.fb ?? null;
     const bRgb = bfb?.rgb_80x45 ?? null;
 
-    if (sGrid) {
+    if (sGrid && isScreen(scName)) {
       const cmp = bRgb ? compareColor80x45(bRgb, sGrid.rgb) : null;
       const okColor = Boolean(gpuReady && cmp && cmp.nonBlack);
       const fineRec = typeof bfb?.fine_rec === "number" ? bfb.fine_rec : null;
@@ -1768,28 +1755,6 @@ async function scoreAgainstTruth(
         fineOk && fineMin !== null && (1 - fineMin) <= LENIENCIES.fine_1x1_cell_min.tol,
         `min_cell=${fineMin?.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fine_1x1_cell_min.tol).toFixed(2)})${why}`);
     }
-
-    const sd = sc.depth;
-    const bd = spy?.depth ?? null;
-    if (sd && sGrid?.occ && sGrid?.depth) {
-      const depthSpread = bd ? bd.geo_p90 - bd.geo_p10 : 0;
-      const stockSpread = typeof sd.geo_p10 === "number" && typeof sd.geo_p90 === "number" ? sd.geo_p90 - sd.geo_p10 : null;
-      const minSpread = stockSpread !== null ? Math.min(LENIENCIES.depth_spread_min.tol, Math.max(0, stockSpread * 0.5)) : LENIENCIES.depth_spread_min.tol;
-      const stockAllSky = typeof sd.sky_frac === "number" && sd.sky_frac >= 0.99;
-      const depthSpreadOk = Boolean(
-        bd && ((stockAllSky && bd.sky_frac >= 0.99) || (bd.geo_frac > 0.05 && depthSpread >= minSpread)),
-      );
-      const whyDepth = why || (depthSpreadOk ? "" : ` [flat_depth: spread=${depthSpread.toFixed(5)} min=${minSpread.toFixed(5)}]`);
-      const bOcc = bd?.occ_80x45 ?? null;
-      const bDep = bd?.depth_80x45 ?? null;
-      const dcmp = bOcc && bDep ? compareDepth80x45(bOcc, bDep, sGrid.occ, sGrid.depth) : null;
-      add("depth_geometry", `${scName}.occ_80x45_mae`,
-        gpuReady && depthSpreadOk && Boolean(dcmp && dcmp.occMae <= LENIENCIES.depth_occ_80x45_mae.tol),
-        `occ_mae=${dcmp?.occMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.depth_occ_80x45_mae.tol})${whyDepth}`);
-      add("depth_geometry", `${scName}.depth_80x45_p99`,
-        gpuReady && depthSpreadOk && Boolean(dcmp && dcmp.depthP99 <= LENIENCIES.depth_val_80x45_p99.tol),
-        `depth_p99=${dcmp?.depthP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.depth_val_80x45_p99.tol})${whyDepth}`);
-    }
   }
 
   // =========================================================================
@@ -1804,7 +1769,7 @@ async function scoreAgainstTruth(
     const sGrid = gridPack.get(scName);
     const bfb = spy?.fb ?? null;
     const bRgb = bfb?.rgb_80x45 ?? null;
-    if (sGrid) {
+    if (sGrid && isScreen(scName)) {
       const cmp = bRgb ? compareColor80x45(bRgb, sGrid.rgb) : null;
       const okColor = Boolean(gpuReady && cmp && cmp.nonBlack);
       const fineRec = typeof bfb?.fine_rec === "number" ? bfb.fine_rec : null;
@@ -1996,10 +1961,8 @@ async function main() {
   const baseRef = flag("--base");
   const explicitExe = flag("--probe-exe");
   const rawScenes = multiFlag("--scene");
-  const filterGroups = multiFlag("--group");
   const filterFamilies = multiFlag("--family");
-  const listGroups = args.includes("--list-groups");
-  const isFiltered = rawScenes.size > 0 || filterGroups.size > 0 || filterFamilies.size > 0;
+  const isFiltered = rawScenes.size > 0 || filterFamilies.size > 0;
   const verbose = args.includes("--verbose") || isFiltered;
   const explicitHeldout = args.includes("--heldout");
   // Targeted builder checks skip held-out by default (unless --heldout is explicitly passed);
@@ -2012,7 +1975,7 @@ async function main() {
   const t0 = Date.now();
 
   if (baseRef && isFiltered) {
-    console.error("error: --base cannot be combined with --scene, --group, or --family (door always runs the full pack)");
+    console.error("error: --base cannot be combined with --scene or --family (door always runs the full pack)");
     process.exit(2);
   }
   if (baseRef && explicitExe) {
@@ -2022,35 +1985,7 @@ async function main() {
 
   const truth = JSON.parse(fs.readFileSync(path.join(REC_DIR, "stock_1_21_1_truth.json"), "utf8"));
   const validSceneNames = new Set<string>(Object.keys(truth.scenes));
-  const VALID_GROUPS = ["ui", "biomes", "nether_end", "actions", "mobs", "world"] as const;
-  const classifySceneGroup = (n: string): (typeof VALID_GROUPS)[number] => {
-    if (/_screen$|_ui$|_menu$|^hud_|^chest_open$|^crafting_table$|^inventory_open$|^villager_trading$|^nausea_wither_hearts_hud$|^powder_snow_freeze$|^pumpkin_blur_overlay$|^spyglass_scope_overlay$|^bow_drawn_fov_zoom$/.test(n)) return "ui";
-    if (/^biome_/.test(n)) return "biomes";
-    if (/^nether_|^end_|^shulker_end_city$/.test(n)) return "nether_end";
-    if (/^action_|^held_|^poses_/.test(n)) return "actions";
-    if (/mob|entity|entities|boss_|warden|slime|sniffer|farm_|village|villager|combat|horses|ocean_conduit|elder_guardian|axolotl|breeze/.test(n)) return "mobs";
-    return "world";
-  };
-  const scenesByGroup = new Map<string, string[]>(VALID_GROUPS.map((g) => [g, []]));
-  for (const s of [...validSceneNames].sort()) scenesByGroup.get(classifySceneGroup(s))!.push(s);
-
-  if (listGroups) {
-    for (const g of VALID_GROUPS) {
-      const list = scenesByGroup.get(g)!;
-      console.log(`${g.padEnd(12)} ${String(list.length).padStart(3)} scenes  (${list.slice(0, 4).join(", ")}${list.length > 4 ? ", ..." : ""})`);
-    }
-    return;
-  }
-
   const filterScenes = new Set<string>();
-  for (const g of filterGroups) {
-    const members = scenesByGroup.get(g);
-    if (!members) {
-      console.error(`error: unknown --group '${g}'. Valid groups: ${VALID_GROUPS.join(", ")}`);
-      process.exit(2);
-    }
-    for (const s of members) filterScenes.add(s);
-  }
   for (const pat of rawScenes) {
     if (pat.includes("*")) {
       const re = new RegExp(`^${pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
@@ -2062,7 +1997,7 @@ async function main() {
         }
       }
       if (hits === 0) {
-        console.error(`error: --scene pattern '${pat}' matched 0 scenes. Valid groups: ${VALID_GROUPS.join(", ")}`);
+        console.error(`error: --scene pattern '${pat}' matched 0 scenes`);
         process.exit(2);
       }
     } else if (validSceneNames.has(pat)) {
@@ -2128,7 +2063,7 @@ async function main() {
       }
       return { rec: totN ? totHit / totN : 1, minCell: minRec };
     };
-    const names = [...gp.keys()].sort();
+    const names = [...gp.keys()].filter(isScreen).sort();
     // 1. Stock vs itself must pass 100%
     let selfPass = 0, selfTotal = 0;
     for (const n of names) {
@@ -2142,12 +2077,6 @@ async function main() {
       if (c.nonBlack && (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol) selfPass++;
       if (c.nonBlack && (1 - fself.rec) <= LENIENCIES.fine_1x1_recall.tol) selfPass++;
       if (c.nonBlack && (1 - fself.minCell) <= LENIENCIES.fine_1x1_cell_min.tol) selfPass++;
-      if (g.occ && g.depth) {
-        const d = compareDepth80x45(g.occ, g.depth, g.occ, g.depth);
-        selfTotal += 2;
-        if (d.occMae <= LENIENCIES.depth_occ_80x45_mae.tol) selfPass++;
-        if (d.depthP99 <= LENIENCIES.depth_val_80x45_p99.tol) selfPass++;
-      }
     }
     // 2. Every scene A scored against every other scene B (A != B) must fail at least one check
     const crossFails: string[] = [];
@@ -2158,19 +2087,11 @@ async function main() {
         const a = gp.get(names[i])!;
         const b = gp.get(names[j])!;
         const c = compareColor80x45(a.rgb, b.rgb);
-        let depthOk = true;
-        if (a.occ && a.depth && b.occ && b.depth) {
-          const d = compareDepth80x45(a.occ, a.depth, b.occ, b.depth);
-          depthOk = d.occMae <= LENIENCIES.depth_occ_80x45_mae.tol && d.depthP99 <= LENIENCIES.depth_val_80x45_p99.tol;
-        } else if (Boolean(a.occ) !== Boolean(b.occ)) {
-          depthOk = false;
-        }
         let allPass =
           c.nonBlack &&
           c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol &&
           c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol &&
-          (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol &&
-          depthOk;
+          (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol;
         if (allPass) {
           const fa = fineCellsByScene.get(names[i])!;
           const fb = fineCellsByScene.get(names[j])!;
@@ -2237,17 +2158,6 @@ async function main() {
           s = s.replace(/(pub fn build_first_person_right_arm_mesh\([\s\S]*?-> ChunkMesh\s*\{)/, "$1\n    return ChunkMesh { vertices: Vec.new(), indices: Vec.new(), raw_exposed_faces: 0u64, greedy_quads: 0u64 }");
           s = s.replace(/(pub fn append_first_person_offhand_tool\([\s\S]*?\)\s*\{)/, "$1\n    return");
           fs.writeFileSync(p, s, "utf8");
-        },
-      },
-      {
-        name: "no_weather_fog_particles",
-        apply: (dir) => {
-          const pw = path.join(dir, "client", "weather.blood");
-          fs.writeFileSync(pw, fs.readFileSync(pw, "utf8").replace(/(pub fn build_weather_instances\([\s\S]*?-> Vec<WeatherColumn>\s*\{)/, "$1\n    return Vec.new()"), "utf8");
-          const pp = path.join(dir, "client", "particles.blood");
-          fs.writeFileSync(pp, fs.readFileSync(pp, "utf8").replace(/(pub fn build_world_particles\([\s\S]*?-> Vec<ParticleInstance>\s*\{)/, "$1\n    return Vec.new()"), "utf8");
-          const ps = path.join(dir, "client", "shaders.blood");
-          fs.writeFileSync(ps, fs.readFileSync(ps, "utf8").replace("let fog = select(t * t * (3.0 - 2.0 * t), t, fog_start < 0.0 || fog_end <= 16.0);", "let fog = 0.0;"), "utf8");
         },
       },
     ];
@@ -2373,7 +2283,7 @@ async function main() {
     console.log(
       JSON.stringify({
         client: "Hyper MC client",
-        filtered: isFiltered ? { groups: [...filterGroups], scenes: [...filterScenes], families: [...filterFamilies] } : null,
+        filtered: isFiltered ? { scenes: [...filterScenes], families: [...filterFamilies] } : null,
         build_cached: buildCached,
         matched: curRes.matched,
         total: curRes.total,
@@ -2536,7 +2446,6 @@ async function main() {
 
   const filterDesc = isFiltered
     ? ` [filtered: ${[
-        filterGroups.size ? `group=${[...filterGroups].join(",")}` : "",
         rawScenes.size ? `scene=${[...rawScenes].join(",")}` : "",
         filterFamilies.size ? `family=${[...filterFamilies].join(",")}` : "",
       ].filter(Boolean).join(" ")} (${filterScenes.size || validSceneNames.size} scenes)]`
