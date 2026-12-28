@@ -121,3 +121,61 @@ test "rain throws drops up from what it lands on, smokes on magma, and is heard 
         }
     }
 }
+
+/// The first state of a block that has every one of these properties.
+priv fn state_having(facts: BlockFacts, name: str, wanted: [(str, str)]) -> u16 {
+    let first = first_state(facts, name)
+    for st in first..first + 512u16 {
+        if facts.name(st) != name { break }
+        let all = true
+        for i in 0u64..wanted.len() { if facts.prop(st, wanted[i].0) != wanted[i].1 { all = false } }
+        if all { return st }
+    }
+    0u16
+}
+
+/// How often a sound was heard, taking everything heard out.
+priv fn times_heard(mut e: ParticleEngine, name: str) -> u64 {
+    let n: u64 = 0u64
+    while (try e.sounds.pop()) is .Ok(cue) { if cue.name == name { n += 1u64 } }
+    n
+}
+
+test "candles crackle, trial spawners and full vaults hum, and a composter is heard filling" {
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let reg = assets.registry
+            let facts = reg.particle_art.facts
+            let world = VoxelWorld.new()
+            let e = ParticleEngine.new(11u64)
+            let candles = state_having(facts, "candle", [("candles", "4"), ("lit", "true")])
+            let waiting = state_having(facts, "trial_spawner", [("trial_spawner_state", "active"), ("ominous", "true")])
+            let resting = state_having(facts, "trial_spawner", [("trial_spawner_state", "cooldown"), ("ominous", "false")])
+            let vault = state_having(facts, "vault", [("vault_state", "active"), ("ominous", "false")])
+            assert candles != 0u16 && waiting != 0u16 && resting != 0u16 && vault != 0u16
+            let _ = world.set_block(0, 65, 0, candles)
+            let _ = world.set_block(2, 65, 0, waiting)
+            let _ = world.set_block(4, 65, 0, resting)
+            let _ = world.set_block(6, 65, 0, vault)
+            // Four flames, each heard 17 times in a hundred.
+            for _ in 0u32..1_000u32 { e.animate_block(world, reg, 0, 65, 0) }
+            let crackles = times_heard(mut e, "block.candle.ambient")
+            assert crackles > 580u64 && crackles < 780u64
+            for _ in 0u32..5_000u32 { e.tick_block_entity(world, reg, 2, 65, 0) }
+            let hums = times_heard(mut e, "block.trial_spawner.ambient_ominous")
+            assert hums > 60u64 && hums < 145u64
+            for _ in 0u32..1_000u32 { e.tick_block_entity(world, reg, 4, 65, 0); e.tick_block_entity(world, reg, 6, 65, 0) }
+            assert e.sounds.is_empty()
+            let holding = BlockEntityData { kind: KIND_VAULT }
+            holding.items.push((0u8, ContainerSlotItem { item_id: 810, count: 1 }))
+            world.block_entities.insert(mc_pack_block_pos_1211(6, 65, 0), holding)
+            for _ in 0u32..5_000u32 { e.tick_block_entity(world, reg, 6, 65, 0) }
+            let prize = times_heard(mut e, "block.vault.ambient")
+            assert prize > 60u64 && prize < 145u64
+            let _ = world.set_block(8, 65, 0, first_state(facts, "composter"))
+            e.level_event(world, reg, LevelEvent { kind: 1500, x: 8, y: 65, z: 0, data: 1 })
+            assert e.sounds.len() == 1u64 && e.sounds[0].name == "block.composter.fill_success" && e.sounds[0].x == 8.5 && e.sounds[0].volume == 1.0f32
+        }
+    }
+}
