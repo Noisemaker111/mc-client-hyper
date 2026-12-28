@@ -72,6 +72,8 @@ pub fn pack_rgb_u32(r: u8, g: u8, b: u8) -> u32 {
     r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32)
 }
 
+/// A loose upright face the cutout pass culls from behind (`decode_face_normal` lights it as a top).
+pub const FACE_ONE_SIDED: u32 = 7u32
 pub const UV_MODE_TILED: u32 = 0u32
 pub const UV_MODE_DIRECT: u32 = 32u32
 pub const UV_MODE_RAW_ATLAS: u32 = 96u32
@@ -481,7 +483,6 @@ priv fn mask_is_v_const(a: CellMask) -> bool {
 priv struct SimpleFaceMask {
     filled: bool
     render_pass: u8
-    lowered_top: bool
     tile_id: u32
     tint_rgb: u32
     sky8: u8
@@ -492,7 +493,6 @@ priv fn empty_simple_mask() -> SimpleFaceMask {
     SimpleFaceMask {
         filled: false,
         render_pass: PASS_AIR,
-        lowered_top: false,
         tile_id: 0u32,
         tint_rgb: 0xff_ffffu32,
         sky8: 0u8,
@@ -503,7 +503,6 @@ priv fn empty_simple_mask() -> SimpleFaceMask {
 priv fn simple_mask_can_merge(a: SimpleFaceMask, b: SimpleFaceMask) -> bool {
     a.filled && b.filled
         && a.render_pass == b.render_pass
-        && a.lowered_top == b.lowered_top
         && a.tile_id == b.tile_id
         && a.tint_rgb == b.tint_rgb
         && a.sky8 == b.sky8
@@ -744,115 +743,16 @@ priv fn effective_visual_state(job: SectionMeshJob, bx: i64, by: i64, bz: i64, r
     raw_state
 }
 
-/// Exact Vanilla 1.21.1 `BlockState.getFluidState().is(FluidTags.WATER)` for `LiquidBlockRenderer.isNeighborSameFluid`
-/// and `getHeight`: covers `water`, `bubble_column`, intrinsically waterlogged underwater plants (`seagrass`,
-/// `tall_seagrass`, `kelp`, `kelp_plant`), and `waterlogged=true` corals, sea pickles, conduit, and dripleaves.
-/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.isNeighborSameFluid & net/minecraft/world/level/block/Blocks
-priv fn is_water_filled_state(st: u16) -> bool {
-    if st >= 80u16 && st <= 95u16 { return true }
-    if st == 2_008u16 || st == 2_009u16 || st == 2_010u16 { return true }
-    if st >= 12_760u16 && st <= 12_786u16 { return true }
-    if st == 12_960u16 || st == 12_961u16 { return true }
-    if st >= 12_813u16 && st <= 12_940u16 { return (st & 1u16) == 1u16 }
-    if st == 12_942u16 { return true }
-    if st >= 24_844u16 && st <= 24_899u16 { return (st & 1u16) == 0u16 }
-    false
-}
-
-priv const WATER_SOURCE_STATE: u16 = 80u16
-
-/// `FlowingFluid.getOwnHeight`: sources and falling fluid are eight ninths, flowing level `L` is `(8 - L)` ninths.
-/// @derived net/minecraft/world/level/material/FlowingFluid.getOwnHeight
-priv fn fluid_own_height(st: u16) -> f32 {
-    let level: u16 = if st >= 80u16 && st <= 95u16 { st - 80u16 }
-        else if st >= 96u16 && st <= 111u16 { st - 96u16 }
-        else { 0u16 }
-    if level == 0u16 || level >= 8u16 { return 0.8888889f32 }
-    (8u16 - level).to_f32() / 9.0f32
-}
-
-priv fn is_same_fluid(self_st: u16, other: u16) -> bool {
-    if self_st >= 96u16 && self_st <= 111u16 { return other >= 96u16 && other <= 111u16 }
-    is_water_filled_state(other)
-}
-
-/// `LiquidBlockRenderer.getHeight`: full under the same fluid, else the fluid's own height; an open
-/// neighbour counts as empty and a solid or unloaded one (-1) does not count.
-/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.getHeight
-priv fn fluid_height_at(job: SectionMeshJob, reg: BakedRegistry, self_st: u16, x: i64, y: i64, z: i64) -> f32 {
-    if (x < 0 || x > 15) && (z < 0 || z > 15) { return -1.0f32 }
-    if x > 15 && job.pos_x.len() == 0u64 { return -1.0f32 }
-    if x < 0 && job.neg_x.len() == 0u64 { return -1.0f32 }
-    if z > 15 && job.pos_z.len() == 0u64 { return -1.0f32 }
-    if z < 0 && job.neg_z.len() == 0u64 { return -1.0f32 }
-    let st = section_job_get_state(job, x, y, z)
-    if is_same_fluid(self_st, st) {
-        if is_same_fluid(self_st, section_job_get_state(job, x, y + 1, z)) { return 1.0f32 }
-        return fluid_own_height(st)
-    }
-    if reg.model_for_state(st).is_solid_collider { -1.0f32 } else { 0.0f32 }
-}
-
-priv fn fluid_weight(h: f32) -> (f32, f32) {
-    if h >= 0.8f32 { (h * 10.0f32, 10.0f32) } else if h >= 0.0f32 { (h, 1.0f32) } else { (0.0f32, 0.0f32) }
-}
-
-/// `LiquidBlockRenderer.calculateAverageHeight`: one corner from this cell, its two sides and the diagonal.
-/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.calculateAverageHeight
-priv fn fluid_corner_height(own: f32, a: f32, b: f32, diagonal: f32) -> f32 {
-    if a >= 1.0f32 || b >= 1.0f32 { return 1.0f32 }
-    let sum = 0.0f32
-    let weight = 0.0f32
-    if a > 0.0f32 || b > 0.0f32 {
-        if diagonal >= 1.0f32 { return 1.0f32 }
-        let (s, w) = fluid_weight(diagonal)
-        sum += s; weight += w
-    }
-    let (s0, w0) = fluid_weight(own)
-    let (s1, w1) = fluid_weight(a)
-    let (s2, w2) = fluid_weight(b)
-    (sum + s0 + s1 + s2) / (weight + w0 + w1 + w2)
-}
-
-/// Corner heights (north-west, north-east, south-west, south-east) of the fluid surface in one cell.
-priv fn fluid_corners(job: SectionMeshJob, reg: BakedRegistry, st: u16, x: i64, y: i64, z: i64) -> (f32, f32, f32, f32) {
-    if is_same_fluid(st, section_job_get_state(job, x, y + 1, z)) { return (1.0f32, 1.0f32, 1.0f32, 1.0f32) }
-    let own = fluid_own_height(st)
-    let n = fluid_height_at(job, reg, st, x, y, z - 1)
-    let s = fluid_height_at(job, reg, st, x, y, z + 1)
-    let w = fluid_height_at(job, reg, st, x - 1, y, z)
-    let e = fluid_height_at(job, reg, st, x + 1, y, z)
-    (
-        fluid_corner_height(own, n, w, fluid_height_at(job, reg, st, x - 1, y, z - 1)),
-        fluid_corner_height(own, n, e, fluid_height_at(job, reg, st, x + 1, y, z - 1)),
-        fluid_corner_height(own, s, w, fluid_height_at(job, reg, st, x - 1, y, z + 1)),
-        fluid_corner_height(own, s, e, fluid_height_at(job, reg, st, x + 1, y, z + 1)),
-    )
-}
-
 priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, nb_state: u16, nb_m: BakedBlockModel) -> bool {
     if nb_m.is_opaque_occluder { return true }
     if self_m.render_pass == PASS_TRANSLUCENT {
-        // Cull water_still <-> water_flow, water <-> waterlogged blocks (LiquidBlockRenderer.isNeighborSameFluid),
-        // ice <-> ice, water-under-ice, and same stained glass!
-        if self_m.shape_kind == SHAPE_FLUID && is_water_filled_state(nb_state) {
-            return true
-        }
-        if self_m.shape_kind == SHAPE_FLUID && nb_m.shape_kind == SHAPE_FLUID && self_m.render_pass == nb_m.render_pass {
-            return true
-        }
-        if self_m.shape_kind == SHAPE_FLUID && nb_m.render_pass == PASS_TRANSLUCENT && nb_m.shape_kind == SHAPE_FULL_CUBE {
-            return true
-        }
+        // ice <-> ice, ice against water, and same stained glass!
         if self_m.shape_kind == SHAPE_FULL_CUBE && nb_m.shape_kind == SHAPE_FLUID && self_state == STATE_ICE {
             return true
         }
         if self_state == nb_state {
             return true
         }
-    }
-    if self_m.shape_kind == SHAPE_FLUID && nb_m.shape_kind == SHAPE_FLUID && self_m.render_pass == nb_m.render_pass {
-        return true
     }
     if self_state == STATE_GLASS && nb_state == STATE_GLASS {
         return true
@@ -1703,10 +1603,6 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         smask[idx] = empty_simple_mask()
                         continue
                     }
-                    // A waterlogged plant holds a source of water around its own model (`LiquidBlockRenderer`).
-                    // Its model is meshed elsewhere; this pass adds only the water.
-                    let own = reg.model_for_state(raw_st)
-                    if is_water_filled_state(raw_st) && own.shape_kind != SHAPE_FLUID { raw_st = WATER_SOURCE_STATE }
                     let m = reg.model_for_state(raw_st)
                     let is_ao_full_cube = m.shape_kind == SHAPE_FULL_CUBE
                         && (m.render_pass == PASS_OPAQUE
@@ -1714,26 +1610,15 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                             || (m.render_pass == PASS_TRANSLUCENT && m.light_emission == 0u8))
                     let is_simple_non_opaque = m.render_pass != PASS_AIR
                         && !is_ao_full_cube
-                        && (m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID)
+                        && m.shape_kind == SHAPE_FULL_CUBE
                     if !is_simple_non_opaque {
                         smask[idx] = empty_simple_mask()
                         continue
                     }
                     let nb_st = section_job_get_state(job, nx, ny, nz)
                     let nb_m = reg.model_for_state(nb_st)
-                    let unloaded_fluid = m.shape_kind == SHAPE_FLUID && ((nx >= 16 && job.pos_x.len() == 0u64) || (nx < 0 && job.neg_x.len() == 0u64) || (nz >= 16 && job.pos_z.len() == 0u64) || (nz < 0 && job.neg_z.len() == 0u64))
-                    if unloaded_fluid || should_cull_against_neighbor(raw_st, m, nb_st, nb_m) { smask[idx] = empty_simple_mask(); continue }
+                    if should_cull_against_neighbor(raw_st, m, nb_st, nb_m) { smask[idx] = empty_simple_mask(); continue }
 
-                    let is_fluid = m.shape_kind == SHAPE_FLUID
-                    let lowered = if is_fluid {
-                        let above_st = section_job_get_state(job, bx, by + 1, bz)
-                        let above_m = reg.model_for_state(above_st)
-                        let above_fills = (above_m.shape_kind == SHAPE_FLUID && above_m.render_pass == m.render_pass)
-                            || (m.render_pass == PASS_TRANSLUCENT && is_water_filled_state(above_st))
-                        !above_fills
-                    } else {
-                        false
-                    }
                     let (ns, nb) = section_job_get_light(job, nx, ny, nz)
                     let eff_blk = if m.light_emission > nb { m.light_emission } else { nb }
                     if job.cull_buried_dark_caves && (job.key.sy * 16 + by.to_i32()) < 54 && ns == 0u8 && eff_blk == 0u8 {
@@ -1744,47 +1629,6 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let b8 = vanilla_light_to_u8(eff_blk.to_f32())
                     let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
                     let tile = m.face_tile(face_dir)
-
-                    // A sloped surface cannot merge: such a face is its own quad with its own corner heights.
-                    if lowered && face_dir != 1u32 {
-                        let (nw, ne, sw, se) = fluid_corners(job, reg, raw_st, bx, by, bz)
-                        let level_h: f32 = 0.8888889f32
-                        if (nw - level_h).abs() > 0.001f32 || (ne - level_h).abs() > 0.001f32 || (sw - level_h).abs() > 0.001f32 || (se - level_h).abs() > 0.001f32 {
-                            let x0 = ox + bx.to_f32(); let x1 = x0 + 1.0f32
-                            let y0 = oy + by.to_f32()
-                            let z0 = oz + bz.to_f32(); let z1 = z0 + 1.0f32
-                            // `v0` crops the side texture to the surface height (`LiquidBlockRenderer` v = 1 - h).
-                            let (p0, p1, p2, p3, v0) = if face_dir == 0u32 {
-                                ((x0, y0 + nw, z0), (x0, y0 + sw, z1), (x1, y0 + se, z1), (x1, y0 + ne, z0), 0.0f32)
-                            } else if face_dir == 2u32 {
-                                ((x1, y0 + se, z1), (x1, y0, z1), (x1, y0, z0), (x1, y0 + ne, z0), 1.0f32 - (se + ne) * 0.5f32)
-                            } else if face_dir == 3u32 {
-                                ((x0, y0 + nw, z0), (x0, y0, z0), (x0, y0, z1), (x0, y0 + sw, z1), 1.0f32 - (nw + sw) * 0.5f32)
-                            } else if face_dir == 4u32 {
-                                ((x0, y0 + sw, z1), (x0, y0, z1), (x1, y0, z1), (x1, y0 + se, z1), 1.0f32 - (sw + se) * 0.5f32)
-                            } else {
-                                ((x1, y0 + ne, z0), (x1, y0, z0), (x0, y0, z0), (x0, y0 + nw, z0), 1.0f32 - (ne + nw) * 0.5f32)
-                            }
-                            let cr = tr; let cg = tg; let cb = tb
-                            if m.render_pass == PASS_TRANSLUCENT {
-                                push_lit_quad(
-                                    mut tr_verts, mut tr_inds, p0, p1, p2, p3, 0.0f32, v0, 1.0f32, 1.0f32,
-                                    tile, face_dir, PASS_TRANSLUCENT, true, true, cr, cg, cb,
-                                    3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                                )
-                                tr_raw += 1u64; tr_quads += 1u64
-                            } else {
-                                push_lit_quad(
-                                    mut op_verts, mut op_inds, p0, p1, p2, p3, 0.0f32, v0, 1.0f32, 1.0f32,
-                                    tile, face_dir, PASS_OPAQUE, true, true, cr, cg, cb,
-                                    3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                                )
-                                op_raw += 1u64; op_quads += 1u64
-                            }
-                            smask[idx] = empty_simple_mask()
-                            continue
-                        }
-                    }
 
                     any_s = true
                     if m.render_pass == PASS_TRANSLUCENT {
@@ -1797,7 +1641,6 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     smask[idx] = SimpleFaceMask {
                         filled: true,
                         render_pass: m.render_pass,
-                        lowered_top: lowered,
                         tile_id: tile,
                         tint_rgb: pack_rgb_u32(tr, tg, tb),
                         sky8: s8,
@@ -1825,20 +1668,16 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         w += 1
                     }
 
-                    // Side faces of lowered fluid blocks (`y_top = y + 0.875`) merge horizontally only (`h = 1`).
-                    let allow_v_merge = !(cell.lowered_top && face_dir >= 2u32)
                     let h: i64 = 1
-                    if allow_v_merge {
-                        while vi + h < 16 {
-                            let row_ok: bool = for du in 0i64..w {
-                                let c2 = smask[((vi + h) * 16 + ui + du).to_u64()]
-                                if !simple_mask_can_merge(cell, c2) { break false }
-                            } else {
-                                true
-                            }
-                            if !row_ok { break }
-                            h += 1
+                    while vi + h < 16 {
+                        let row_ok: bool = for du in 0i64..w {
+                            let c2 = smask[((vi + h) * 16 + ui + du).to_u64()]
+                            if !simple_mask_can_merge(cell, c2) { break false }
+                        } else {
+                            true
                         }
+                        if !row_ok { break }
+                        h += 1
                     }
 
                     for dv in 0i64..h {
@@ -1852,11 +1691,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let vf = vi.to_f32()
                     let wf = w.to_f32()
                     let hf = h.to_f32()
-                    // Exact Vanilla `LiquidBlockRenderer.tesselate` (`bc 258`: `0.8888889f` = `8/9`, drop `1/9 = 0.1111111f`).
-                    let top_drop: f32 = if cell.lowered_top { 0.1111111f32 } else { 0.0f32 }
-
                     let (p0, p1, p2, p3) = if face_dir == 0u32 {
-                        let y_top = sf + 1.0f32 - top_drop
+                        let y_top = sf + 1.0f32
                         (
                             (ox + uf,      oy + y_top, oz + vf),
                             (ox + uf,      oy + y_top, oz + vf + hf),
@@ -1877,7 +1713,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         let z0 = 16.0f32 - uf
                         let z1 = 16.0f32 - (uf + wf)
                         let y1 = 16.0f32 - (vf + hf)
-                        let y0 = 16.0f32 - vf - top_drop
+                        let y0 = 16.0f32 - vf
                         (
                             (ox + x_p, oy + y0, oz + z0),
                             (ox + x_p, oy + y1, oz + z0),
@@ -1886,7 +1722,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         )
                     } else if face_dir == 3u32 {
                         let y1 = 16.0f32 - (vf + hf)
-                        let y0 = 16.0f32 - vf - top_drop
+                        let y0 = 16.0f32 - vf
                         (
                             (ox + sf, oy + y0, oz + uf),
                             (ox + sf, oy + y1, oz + uf),
@@ -1896,7 +1732,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     } else if face_dir == 4u32 {
                         let z_p = sf + 1.0f32
                         let y1 = 16.0f32 - (vf + hf)
-                        let y0 = 16.0f32 - vf - top_drop
+                        let y0 = 16.0f32 - vf
                         (
                             (ox + uf,      oy + y0, oz + z_p),
                             (ox + uf,      oy + y1, oz + z_p),
@@ -1907,7 +1743,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         let x0 = 16.0f32 - uf
                         let x1 = 16.0f32 - (uf + wf)
                         let y1 = 16.0f32 - (vf + hf)
-                        let y0 = 16.0f32 - vf - top_drop
+                        let y0 = 16.0f32 - vf
                         (
                             (ox + x0, oy + y0, oz + sf),
                             (ox + x0, oy + y1, oz + sf),
@@ -1959,6 +1795,10 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
         }
     }
 
+    let (fluid_op_raw, fluid_op_quads, fluid_tr_raw, fluid_tr_quads) = mesh_section_fluids(job, reg, mut op_verts, mut op_inds, mut tr_verts, mut tr_inds)
+    op_raw += fluid_op_raw; op_quads += fluid_op_quads
+    tr_raw += fluid_tr_raw; tr_quads += fluid_tr_quads
+
     // 3. Non-cube pass: Cross vegetation, Mojang JSON rotated multi-element models
     //    (stairs, slabs, doors, wall torches, snow layers, rails), and Mojang JSON multipart models
     //    (fences, cobblestone walls, glass panes, iron bars)!
@@ -1991,26 +1831,27 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     // `block/cross`: 0.8..15.2 px, turned 45 degrees and rescaled by 1/cos(45).
                     let lo = 0.05f32
                     let hi = 0.95f32
-                    push_lit_quad(
-                        mut cut_verts, mut cut_inds,
-                        (wx + lo, wy_o + 1.0f32, wz_o + lo), (wx + lo, wy_o, wz_o + lo),
-                        (wx + hi, wy_o, wz_o + hi), (wx + hi, wy_o + 1.0f32, wz_o + hi),
-                        0.0f32, 0.0f32, 1.0f32, 1.0f32,
-                        m.tile_up, 6u32, PASS_CUTOUT, true, false,
-                        tr, tg, tb,
-                        3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                    )
-                    push_lit_quad(
-                        mut cut_verts, mut cut_inds,
-                        (wx + lo, wy_o + 1.0f32, wz_o + hi), (wx + lo, wy_o, wz_o + hi),
-                        (wx + hi, wy_o, wz_o + lo), (wx + hi, wy_o + 1.0f32, wz_o + lo),
-                        0.0f32, 0.0f32, 1.0f32, 1.0f32,
-                        m.tile_up, 6u32, PASS_CUTOUT, true, false,
-                        tr, tg, tb,
-                        3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
-                    )
-                    cut_raw += 2u64
-                    cut_quads += 2u64
+                    // Each plane has a north and a south face, each reading the texture from its own left.
+                    let planes: [(f32, f32); 2] = [(lo, hi), (hi, lo)]
+                    for k in 0u64..2u64 {
+                        let (za, zb) = planes[k]
+                        let a_top = (wx + lo, wy_o + 1.0f32, wz_o + za); let a_low = (wx + lo, wy_o, wz_o + za)
+                        let b_low = (wx + hi, wy_o, wz_o + zb); let b_top = (wx + hi, wy_o + 1.0f32, wz_o + zb)
+                        push_lit_quad(
+                            mut cut_verts, mut cut_inds, a_top, a_low, b_low, b_top,
+                            0.0f32, 0.0f32, 1.0f32, 1.0f32, m.tile_up, FACE_ONE_SIDED, PASS_CUTOUT, true, false,
+                            tr, tg, tb,
+                            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+                        )
+                        push_lit_quad(
+                            mut cut_verts, mut cut_inds, b_top, b_low, a_low, a_top,
+                            0.0f32, 0.0f32, 1.0f32, 1.0f32, m.tile_up, FACE_ONE_SIDED, PASS_CUTOUT, true, false,
+                            tr, tg, tb,
+                            3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+                        )
+                    }
+                    cut_raw += 4u64
+                    cut_quads += 4u64
                 } else if m.shape_kind == SHAPE_ELEMENTS {
                     if reg.lectern_base > 0u16 && raw_st >= reg.lectern_base && raw_st < reg.lectern_base + 16u16 && (raw_st - reg.lectern_base) % 4u16 < 2u16 {
                         let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
