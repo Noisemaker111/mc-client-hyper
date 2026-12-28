@@ -1,0 +1,101 @@
+/// The player's own feet: each step on a block, and coming down hard on one. The server plays these for everyone else,
+/// so the client plays its own.
+namespace voxel_client
+
+/// `#inside_step_sound_blocks`: what is walked through and heard in place of the block under it.
+priv fn steps_inside(st: u16) -> bool {
+    (st >= 10_728u16 && st <= 10_743u16) || st == 24_826u16 || (st >= 5_772u16 && st <= 5_779u16)
+        || st == 18_594u16 || st == 18_595u16 || st == 18_665u16
+}
+
+/// `#combination_step_sound_blocks`: heard, and the block under it muffled along with it.
+priv fn steps_over(st: u16) -> bool {
+    st == 22_318u16 || (st >= 22_800u16 && st <= 22_927u16) || (st >= 6_869u16 && st <= 6_996u16) || st == 7_271u16
+        || (st >= 21_069u16 && st <= 21_080u16) || (st >= 24_827u16 && st <= 24_842u16)
+}
+
+priv fn step_cue(st: u16, feet: (f64, f64, f64), loud: f32, pitch: f32) -> SoundCue {
+    let s = block_sounds(st)
+    SoundCue {
+        name: SOUND_EVENT_NAMES[s.step.to_u64()].clone(), source: SOUND_PLAYERS,
+        x: feet.0, y: feet.1, z: feet.2, volume: s.volume * loud, pitch: s.pitch * pitch,
+    }
+}
+
+/// A step on the block at `x y z`, or on the carpet or the like lying on it.
+/// @derived net/minecraft/world/entity/player/Player.playStepSound & net/minecraft/world/entity/Entity.playStepSound, playCombinationStepSounds, playMuffledStepSound, getPrimaryStepSoundBlockPos
+pub fn block_step_cues(world: VoxelWorld, x: i32, y: i32, z: i32, feet: (f64, f64, f64), mut cues: Vec<SoundCue>) {
+    let under = world.get_block(x, y, z)
+    let above = world.get_block(x, y + 1, z)
+    if steps_over(above) {
+        cues.push(step_cue(above, feet, 0.15f32, 1.0f32))
+        cues.push(step_cue(under, feet, 0.05f32, 0.8f32))
+    } else {
+        cues.push(step_cue(if steps_inside(above) { above } else { under }, feet, 0.15f32, 1.0f32))
+    }
+}
+
+/// The thud of the block landed on.
+/// @derived net/minecraft/world/entity/LivingEntity.playBlockFallSound
+pub fn block_fall_cues(world: VoxelWorld, feet: (f64, f64, f64), mut cues: Vec<SoundCue>) {
+    let st = world.get_block(std.f64.floor(feet.0).to_i32(), std.f64.floor(feet.1 - 0.2).to_i32(), std.f64.floor(feet.2).to_i32())
+    if st == 0u16 || st == 12_958u16 || st == 12_959u16 { return }
+    let s = block_sounds(st)
+    cues.push(SoundCue {
+        name: SOUND_EVENT_NAMES[s.fall.to_u64()].clone(), source: SOUND_PLAYERS,
+        x: feet.0, y: feet.1, z: feet.2, volume: s.volume * 0.5f32, pitch: s.pitch * 0.75f32,
+    })
+}
+
+/// How far the player has walked since the last step was heard.
+pub struct Footsteps {
+    pub walked: f32 = 0.0f32
+    pub next: f32 = 1.0f32
+    pub last: math.Vec3
+    pub started: bool = false
+}
+
+/// The player's body after a tick of moving.
+pub struct Footing {
+    pub feet: math.Vec3
+    pub on_ground: bool
+    pub climbing: bool
+    pub flying: bool
+    pub sneaking: bool
+    /// How far the fall that ended this tick was, or 0.
+    pub fell: f32
+}
+
+/// A step is heard every five thirds of a block walked, and a fall that hurts is heard as it ends.
+/// @derived net/minecraft/world/entity/Entity.move, vibrationAndSoundEffectsFromBlock, nextStep & net/minecraft/world/entity/LivingEntity.causeFallDamage & net/minecraft/world/entity/player/Player.getMovementEmission
+pub fn Footsteps.tick(mut f: Footsteps, world: VoxelWorld, p: Footing, mut cues: Vec<SoundCue>) {
+    let (dx, dy, dz) = (p.feet.x - f.last.x, p.feet.y - f.last.y, p.feet.z - f.last.z)
+    let started = f.started
+    f.last = p.feet
+    f.started = true
+    if !started || p.flying { return }
+    let at = (p.feet.x.to_f64(), p.feet.y.to_f64(), p.feet.z.to_f64())
+    let (x, z) = (std.f64.floor(at.0).to_i32(), std.f64.floor(at.2).to_i32())
+    let y = std.f64.floor(at.1 - 0.2).to_i32()
+    let st = world.get_block(x, y, z)
+    // What it lands on counts for the damage: hay and honey take most of it, a bed half, slime all of it.
+    let taken: f32 = if st >= 10_725u16 && st <= 10_727u16 || st == 19_445u16 { 0.2f32 }
+        else if st >= 1_688u16 && st <= 1_943u16 { 0.5f32 }
+        else if st == 10_364u16 && !p.sneaking { 0.0f32 }
+        else { 1.0f32 }
+    let damage = std.f32.ceil((p.fell - 3.0f32) * taken)
+    if p.fell > 3.0f32 && damage > 0.0f32 {
+        cues.push(SoundCue { name: if damage > 4.0f32 { "entity.player.big_fall" } else { "entity.player.small_fall" }, source: SOUND_PLAYERS, x: at.0, y: at.1, z: at.2 })
+        block_fall_cues(world, at, mut cues)
+    }
+    let climbed = if p.climbing { dy * dy } else { 0.0f32 }
+    let moved = std.f32.sqrt(dx * dx + climbed + dz * dz)
+    // A teleport is not walking.
+    if moved > 8.0f32 { return }
+    f.walked += moved * 0.6f32
+    if f.walked <= f.next || st == 0u16 || st == 12_958u16 || st == 12_959u16 { return }
+    if (p.on_ground && !p.sneaking) || p.climbing {
+        block_step_cues(world, x, y, z, at, mut cues)
+        f.next = std.f32.floor(f.walked) + 1.0f32
+    }
+}
