@@ -56,6 +56,10 @@ public class Drive {
         // The whole windowless client the screens are asked of: its fonts, its gui and everything a screen reaches.
         Stage.start();
         EveryScreen.start();
+        // The window our client is given, so one cursor position is one place in both.
+        var window = mc.getWindow();
+        for (String f : new String[] { "width", "framebufferWidth", "guiScaledWidth", "height", "framebufferHeight", "guiScaledHeight" })
+            Vanilla.set(window, com.mojang.blaze3d.platform.Window.class, f, f.equals("guiScaledWidth") ? 427 : f.equals("guiScaledHeight") ? 240 : f.endsWith("idth") ? 854 : 480);
         Vanilla.set(null, net.minecraft.Util.class, "timeSource", (net.minecraft.util.TimeSource.NanoTimeSource) System::nanoTime);
         java.net.ProxySelector.setDefault(java.net.ProxySelector.of(null));
         String host = args[0], name = args[2];
@@ -128,6 +132,10 @@ public class Drive {
         set("timer", new DeltaTracker.Timer(20.0f, 0L, f -> f));
         set("metricsRecorder", net.minecraft.util.profiling.metrics.profiling.InactiveMetricsRecorder.INSTANCE);
         set("chatListener", new net.minecraft.client.multiplayer.chat.ChatListener(mc));
+        var narrator = Vanilla.blank(net.minecraft.client.GameNarrator.class);
+        Vanilla.set(narrator, net.minecraft.client.GameNarrator.class, "minecraft", mc);
+        Vanilla.set(narrator, net.minecraft.client.GameNarrator.class, "narrator", com.mojang.text2speech.Narrator.EMPTY);
+        set("narrator", narrator);
         set("gui", new net.minecraft.client.gui.Gui(mc));
         set("tutorial", new net.minecraft.client.tutorial.Tutorial(mc, mc.options));
         Vanilla.set(mc.gameRenderer, net.minecraft.client.renderer.GameRenderer.class, "minecraft", mc);
@@ -178,6 +186,11 @@ public class Drive {
             case "down" -> press(p[1], 1);
             case "up" -> press(p[1], 0);
             case "click" -> { press(p[1], 1); press(p[1], 0); }
+            case "cursor" -> {
+                var at = p[1].split(",");
+                Vanilla.set(mc.mouseHandler, MouseHandler.class, "xpos", Double.parseDouble(at[0]));
+                Vanilla.set(mc.mouseHandler, MouseHandler.class, "ypos", Double.parseDouble(at[1]));
+            }
             case "turn" -> { var by = p[1].split(","); if (mc.player != null && mc.screen == null) mc.player.turn(Double.parseDouble(by[0]), Double.parseDouble(by[1])); }
             default -> throw new IllegalArgumentException(what);
         }
@@ -187,6 +200,14 @@ public class Drive {
         if (name.equals("key.escape")) { Vanilla.call(KeyboardHandler.class, mc.keyboardHandler, "keyPress", 0L, 256, 0, action, 0); return; }
         var on = (com.mojang.blaze3d.platform.InputConstants.Key) Vanilla.get(key(name), KeyMapping.class, "key");
         if (on.getType() == com.mojang.blaze3d.platform.InputConstants.Type.MOUSE) {
+            // A click on a screen is handed to the screen as `MouseHandler.onPress` hands it, which here reaches nothing.
+            if (mc.screen != null) {
+                var window = mc.getWindow();
+                double x = (double) Vanilla.get(mc.mouseHandler, MouseHandler.class, "xpos") * window.getGuiScaledWidth() / window.getScreenWidth();
+                double y = (double) Vanilla.get(mc.mouseHandler, MouseHandler.class, "ypos") * window.getGuiScaledHeight() / window.getScreenHeight();
+                if (action == 1) mc.screen.mouseClicked(x, y, on.getValue()); else mc.screen.mouseReleased(x, y, on.getValue());
+                return;
+            }
             Vanilla.call(MouseHandler.class, mc.mouseHandler, "onPress", 0L, on.getValue(), action, 0);
         } else {
             if (action == 1) org.lwjgl.glfw.GLFW.DOWN.add(on.getValue()); else org.lwjgl.glfw.GLFW.DOWN.remove(on.getValue());

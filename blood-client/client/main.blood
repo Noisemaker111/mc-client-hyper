@@ -1439,7 +1439,8 @@ priv fn run_interactive_window_client(
         cam.mouse_sensitivity = (sense ?? 0.5).to_f32()
         let given: Vec<SoundCue> = []
         if trims_told != conn.registries_received { trims_told = conn.registries_received; assets.registry.learn_trims(world.registries); world.trims_new = true }
-        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32
+        let ticked = 0u32
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; ticked += 1u32
             let speed = conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()] * (if own.mover.sped { 1.3 } else { 1.0 })
             let pace = ViewPace { speed: speed.to_f32(), walking: conn.combat.walk_speed, flying: own.mover.flying, drawn: if in_use && used_item == ITEM_ID_BOW { .Some(use_ticks.to_i32()) } else { .None }, scoping }
             view_clock.tick(if world.watched != 0 { 1.0f32 } else { pace.width(fov_effects) })
@@ -1567,18 +1568,24 @@ priv fn run_interactive_window_client(
         let ent_max_d = match hit_opt { .Some(h) => if h.dist < ENTITY_REACH_BLOCKS { h.dist } else { ENTITY_REACH_BLOCKS }, .None => ENTITY_REACH_BLOCKS }
         let ent_hit = raycast_entities(world, cam.position, cam.forward(), ent_max_d, conn.entity_id)
         let is_creative = conn.game_mode == 1u8
+        mining.animate(dt)
         if !ui_open {
             if st.drop_pressed && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(if st.sprint { 3 } else { 4 }) }
             if st.swap_offhand && connected && conn.phase == ClientPhase.Play { connected = conn.send_inventory_action(6) }
-            if (conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32)) && (st.lmb_clicked || st.up) && connected && conn.phase == ClientPhase.Play {
-                conn.combat.player_dead = false; connected = conn.send_respawn_request()
+            if conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32) {
+                // `DeathScreen`: only a click on Respawn, once its buttons are live, comes back.
+                let on = death_button_at(cur_w.to_f32(), cur_h.to_f32(), if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, st.cursor_x.to_f32(), st.cursor_y.to_f32())
+                if on == 0 && st.lmb_clicked && conn.combat.dead_ticks >= 20u32 && connected && conn.phase == ClientPhase.Play {
+                    conn.combat.player_dead = false; connected = conn.send_respawn_request()
+                }
             } else if st.lmb_clicked && ent_hit is .Some(eh) {
                 mining.trigger_swing()
                 if connected && conn.phase == ClientPhase.Play { connected = conn.send_attack_entity(eh.entity_id, own.mover.keys.sneak) }
             } else if st.rmb_clicked && ent_hit is .Some(_) {
                 // The use key below says it: nothing is dug meanwhile.
             } else if is_creative {
-                let _ = mining.step_dig(false, .None, dt)
+                let none: Vec<MiningAction> = []
+                mining.step_dig(false, .None, 0.0f32, mut none)
                 if hit_opt is .Some(hit) && st.lmb_clicked && !may_break(item_name_of(conn.container.hotbar_item(selected_slot)), true) {
                     mining.trigger_swing()
                 } else if hit_opt is .Some(hit) && st.lmb_clicked {
@@ -1589,20 +1596,35 @@ priv fn run_interactive_window_client(
                     if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
                 }
             } else {
-                let dig_act = mining.step_dig(st.lmb_held && st.captured, hit_opt, dt * conn.combat.mining_speed_mult())
-                match dig_act {
-                    MiningAction.StartDig { bx, by, bz, face_id } => {
-                        predict_attack(mut world, bx, by, bz)
-                        if connected && conn.phase == ClientPhase.Play { connected = conn.send_start_dig(bx, by, bz, face_id) }
-                    },
-                    MiningAction.AbortDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
-                    MiningAction.FinishDig { bx, by, bz, face_id } => {
-                        particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
-                        world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
-                        predict_break(mut world, bx, by, bz); blocks_broken += 1u64
-                        if connected && conn.phase == ClientPhase.Play { connected = conn.send_finish_dig(bx, by, bz, face_id) }
-                    },
-                    MiningAction.Idle => {},
+                if st.lmb_clicked && st.captured { mining.pressed = true }
+                for _ in 0u32..ticked {
+                    let held_id = conn.container.hotbar_item(selected_slot)
+                    let per_tick = match hit_opt { .Some(h) => dig_per_tick(world.get_block(h.bx, h.by, h.bz), if held_id.is_empty() { 0 } else { held_id.item_id }, conn.combat.own_attributes, conn.combat.mining_speed_mult(), is_water_state(world.get_block(eye[0u64].to_i64().to_i32(), eye[1u64].to_i64().to_i32(), eye[2u64].to_i64().to_i32())), own.mover.on_ground), .None => 0.0f32 }
+                    let acts: Vec<MiningAction> = []
+                    mining.step_dig(st.lmb_held && st.captured, hit_opt, per_tick, mut acts)
+                    for i in 0u64..acts.len() {
+                        let live = connected && conn.phase == ClientPhase.Play
+                        match acts[i] {
+                            MiningAction.StartDig { bx, by, bz, face_id } => {
+                                predict_attack(mut world, bx, by, bz)
+                                if live { connected = conn.send_start_dig(bx, by, bz, face_id) }
+                            },
+                            MiningAction.AbortDig { bx, by, bz, face_id } => { if live { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
+                            MiningAction.FinishDig { bx, by, bz, face_id } => {
+                                particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                                world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                                predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                                if live { connected = conn.send_finish_dig(bx, by, bz, face_id) }
+                            },
+                            MiningAction.Broke { bx, by, bz } => {
+                                particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))
+                                world.sounds.push(block_break_cue(world.get_block(bx, by, bz), bx, by, bz))
+                                predict_break(mut world, bx, by, bz); blocks_broken += 1u64
+                            },
+                            MiningAction.Swing => { if live { connected = conn.send_swing(0) } },
+                            MiningAction.Idle => {},
+                        }
+                    }
                 }
             }
 
