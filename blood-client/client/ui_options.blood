@@ -13,6 +13,8 @@ priv struct OptionRow {
     opens: str
     /// Whether a press changes the setting.
     turns: bool = false
+    /// A press writes the line in `opens`.
+    pressed: bool = false
 }
 
 priv fn choice(key: str, value: str) -> OptionRow {
@@ -55,121 +57,155 @@ pub fn options_title_key(name: str) -> str {
     ""
 }
 
-priv fn option_rows(name: str, reg: BakedRegistry, video: VideoOptions) -> Vec<OptionRow> {
-    let on = ui_lang(reg, "options.on")
-    let off = ui_lang(reg, "options.off")
+/// A switch for one part of the skin's outer layer, which `options.txt` keeps as true or false.
+priv fn skin_part_row(part: str, reg: BakedRegistry, lines: [str]) -> OptionRow {
+    let shown = if setting_value(lines, "modelPart_${part}") is .Some(value) { value != "false" } else { true }
+    OptionRow {
+        key: "options.modelPart.${part}", value: ui_lang(reg, if shown { "options.on" } else { "options.off" }),
+        slider: -1.0f32, big: false, opens: "modelPart_${part}:${!shown}", turns: false, pressed: true,
+    }
+}
+
+/// A setting of `options.txt`, as its table has it.
+priv fn kept(name: str, lines: [str]) -> OptionRow {
+    let .Some(step) = setting_step(lines, name) else { return choice(name, "") }
+    let slider = if step.slider { step.at } else { -1.0f32 }
+    OptionRow { key: "", value: step.label.clone(), slider, big: false, opens: if step.slider { name.clone() } else { setting_next(lines, name) }, turns: true }
+}
+
+priv fn option_rows(name: str, reg: BakedRegistry, video: VideoOptions, lines: [str]) -> Vec<OptionRow> {
     let rows: Vec<OptionRow> = []
     if name == "VideoSettingsScreen" {
         rows.push(wide(slide("options.fullscreen.resolution", ui_lang(reg, "options.fullscreen.current"), 0.0f32)))
         rows.push(slider("options.biomeBlendRadius", video, reg))
         rows.push(turn("options.graphics", video, reg))
-        rows.push(slide("options.renderDistance", "12 chunks", 10.0f32 / 30.0f32))
-        rows.push(choice("options.prioritizeChunkUpdates", ui_lang(reg, "options.prioritizeChunkUpdates.none")))
-        rows.push(slide("options.simulationDistance", "12 chunks", 7.0f32 / 27.0f32))
+        rows.push(kept("renderDistance", lines))
+        rows.push(kept("prioritizeChunkUpdates", lines))
+        rows.push(kept("simulationDistance", lines))
         rows.push(turn("options.ao", video, reg))
-        rows.push(slide("options.framerateLimit", "120 fps", 11.0f32 / 25.0f32))
-        rows.push(choice("options.vsync", on.clone()))
-        rows.push(choice("options.viewBobbing", on.clone()))
+        rows.push(kept("maxFps", lines))
+        rows.push(kept("enableVsync", lines))
+        rows.push(kept("bobView", lines))
         rows.push(slide("options.guiScale", ui_lang(reg, "options.guiScale.auto"), 0.0f32))
-        rows.push(choice("options.attackIndicator", ui_lang(reg, "options.attack.crosshair")))
-        rows.push(slide("options.gamma", ui_lang(reg, "options.gamma.default"), 0.5f32))
+        rows.push(kept("attackIndicator", lines))
+        rows.push(kept("gamma", lines))
         rows.push(turn("options.renderClouds", video, reg))
-        rows.push(choice("options.fullscreen", off.clone()))
+        rows.push(kept("fullscreen", lines))
         rows.push(turn("options.particles", video, reg))
-        rows.push(slide("options.mipmapLevels", "4", 1.0f32))
-        rows.push(choice("options.entityShadows", on.clone()))
-        rows.push(slide("options.screenEffectScale", "100%", 1.0f32))
-        rows.push(slide("options.entityDistanceScaling", "100%", 0.5f32 / 4.5f32))
-        rows.push(slide("options.fovEffectScale", "100%", 1.0f32))
-        rows.push(choice("options.autosaveIndicator", on.clone()))
-        rows.push(slide("options.glintSpeed", "50%", 0.5f32))
-        rows.push(slide("options.glintStrength", "75%", 0.75f32))
-        rows.push(slide("options.accessibility.menu_background_blurriness", "5", 0.5f32))
+        rows.push(kept("mipmapLevels", lines))
+        rows.push(kept("entityShadows", lines))
+        rows.push(kept("screenEffectScale", lines))
+        rows.push(kept("entityDistanceScaling", lines))
+        rows.push(kept("fovEffectScale", lines))
+        rows.push(kept("showAutosaveIndicator", lines))
+        rows.push(kept("glintSpeed", lines))
+        rows.push(kept("glintStrength", lines))
+        rows.push(kept("menuBackgroundBlurriness", lines))
     } else if name == "SoundOptionsScreen" {
-        rows.push(wide(slide("soundCategory.master", "100%", 1.0f32)))
-        let sources = ["music", "record", "weather", "block", "hostile", "neutral", "player", "ambient", "voice"]
-        for i in 0u64..sources.len() { rows.push(slide("soundCategory.${sources[i]}", "100%", 1.0f32)) }
+        rows.push(wide(kept("soundCategory_master", lines)))
+        rows.push(kept("soundCategory_music", lines))
+        rows.push(kept("soundCategory_record", lines))
+        rows.push(kept("soundCategory_weather", lines))
+        rows.push(kept("soundCategory_block", lines))
+        rows.push(kept("soundCategory_hostile", lines))
+        rows.push(kept("soundCategory_neutral", lines))
+        rows.push(kept("soundCategory_player", lines))
+        rows.push(kept("soundCategory_ambient", lines))
+        rows.push(kept("soundCategory_voice", lines))
         rows.push(wide(choice("options.audioDevice", ui_lang(reg, "options.audioDevice.default"))))
-        rows.push(choice("options.showSubtitles", off.clone()))
-        rows.push(choice("options.directionalAudio", off.clone()))
+        rows.push(kept("showSubtitles", lines))
+        rows.push(kept("directionalAudio", lines))
     } else if name == "ControlsScreen" {
         rows.push(link("options.mouse_settings", "MouseSettingsScreen"))
         rows.push(link("controls.keybinds", "KeyBindsScreen"))
-        rows.push(choice("key.sneak", ui_lang(reg, "options.key.hold")))
-        rows.push(choice("key.sprint", ui_lang(reg, "options.key.hold")))
-        rows.push(choice("options.autoJump", off.clone()))
-        rows.push(choice("options.operatorItemsTab", off.clone()))
+        rows.push(kept("toggleCrouch", lines))
+        rows.push(kept("toggleSprint", lines))
+        rows.push(kept("autoJump", lines))
+        rows.push(kept("operatorItemsTab", lines))
     } else if name == "MouseSettingsScreen" {
-        rows.push(slide("options.sensitivity", "100%", 0.5f32))
-        rows.push(choice("options.invertMouse", off.clone()))
-        rows.push(slide("options.mouseWheelSensitivity", "1.00", 2.0f32 / 3.0f32))
-        rows.push(choice("options.discrete_mouse_scroll", off.clone()))
-        rows.push(choice("options.touchscreen", off.clone()))
-        rows.push(choice("options.rawMouseInput", on.clone()))
+        rows.push(kept("mouseSensitivity", lines))
+        rows.push(kept("invertYMouse", lines))
+        rows.push(kept("mouseWheelSensitivity", lines))
+        rows.push(kept("discrete_mouse_scroll", lines))
+        rows.push(kept("touchscreen", lines))
+        rows.push(kept("rawMouseInput", lines))
     } else if name == "SkinCustomizationScreen" {
-        let parts = ["cape", "jacket", "left_sleeve", "right_sleeve", "left_pants_leg", "right_pants_leg", "hat"]
-        for i in 0u64..parts.len() { rows.push(choice("options.modelPart.${parts[i]}", on.clone())) }
-        rows.push(choice("options.mainHand", ui_lang(reg, "options.mainHand.right")))
+        rows.push(skin_part_row("cape", reg, lines))
+        rows.push(skin_part_row("jacket", reg, lines))
+        rows.push(skin_part_row("left_sleeve", reg, lines))
+        rows.push(skin_part_row("right_sleeve", reg, lines))
+        rows.push(skin_part_row("left_pants_leg", reg, lines))
+        rows.push(skin_part_row("right_pants_leg", reg, lines))
+        rows.push(skin_part_row("hat", reg, lines))
+        rows.push(kept("mainHand", lines))
     } else if name == "OnlineOptionsScreen" {
-        rows.push(choice("options.realmsNotifications", on.clone()))
-        rows.push(choice("options.allowServerListing", on.clone()))
+        rows.push(kept("realmsNotifications", lines))
+        rows.push(kept("allowServerListing", lines))
     } else if name == "FontOptionsScreen" {
-        rows.push(choice("options.forceUnicodeFont", off.clone()))
-        rows.push(choice("options.japaneseGlyphVariants", off.clone()))
+        rows.push(kept("forceUnicodeFont", lines))
+        rows.push(kept("japaneseGlyphVariants", lines))
     } else if name == "ChatOptionsScreen" {
-        rows.push(choice("options.chat.visibility", ui_lang(reg, "options.chat.visibility.full")))
-        rows.push(choice("options.chat.color", on.clone()))
-        rows.push(choice("options.chat.links", on.clone()))
-        rows.push(choice("options.chat.links.prompt", on.clone()))
-        rows.push(slide("options.chat.opacity", "100%", 1.0f32))
-        rows.push(slide("options.accessibility.text_background_opacity", "50%", 0.5f32))
-        rows.push(slide("options.chat.scale", "100%", 1.0f32))
-        rows.push(slide("options.chat.line_spacing", "0%", 0.0f32))
-        rows.push(slide("options.chat.delay_none", "", 0.0f32))
-        rows.push(slide("options.chat.width", "320px", 1.0f32))
-        rows.push(slide("options.chat.height.focused", "180px", 1.0f32))
-        rows.push(slide("options.chat.height.unfocused", "90px", 0.4375f32))
+        rows.push(kept("chatVisibility", lines))
+        rows.push(kept("chatColors", lines))
+        rows.push(kept("chatLinks", lines))
+        rows.push(kept("chatLinksPrompt", lines))
+        rows.push(kept("chatOpacity", lines))
+        rows.push(kept("textBackgroundOpacity", lines))
+        rows.push(kept("chatScale", lines))
+        rows.push(kept("chatLineSpacing", lines))
+        rows.push(kept("chatDelay", lines))
+        rows.push(kept("chatWidth", lines))
+        rows.push(kept("chatHeightFocused", lines))
+        rows.push(kept("chatHeightUnfocused", lines))
         rows.push(choice("options.narrator", ui_lang(reg, "options.narrator.off")))
-        rows.push(choice("options.autoSuggestCommands", on.clone()))
-        rows.push(choice("options.hideMatchedNames", on.clone()))
-        rows.push(choice("options.reducedDebugInfo", off.clone()))
-        rows.push(choice("options.onlyShowSecureChat", off.clone()))
+        rows.push(kept("autoSuggestions", lines))
+        rows.push(kept("hideMatchedNames", lines))
+        rows.push(kept("reducedDebugInfo", lines))
+        rows.push(kept("onlyShowSecureChat", lines))
     } else if name == "AccessibilityOptionsScreen" {
         rows.push(choice("options.narrator", ui_lang(reg, "options.narrator.off")))
-        rows.push(choice("options.showSubtitles", off.clone()))
-        rows.push(choice("options.accessibility.high_contrast", off.clone()))
-        rows.push(choice("options.autoJump", off.clone()))
-        rows.push(slide("options.accessibility.menu_background_blurriness", "5", 0.5f32))
-        rows.push(slide("options.accessibility.text_background_opacity", "50%", 0.5f32))
-        rows.push(choice("options.accessibility.text_background", ui_lang(reg, "options.accessibility.text_background.chat")))
-        rows.push(slide("options.chat.opacity", "100%", 1.0f32))
-        rows.push(slide("options.chat.line_spacing", "0%", 0.0f32))
-        rows.push(slide("options.chat.delay_none", "", 0.0f32))
-        rows.push(slide("options.notifications.display_time", "1.0x", 1.0f32 / 19.0f32))
-        rows.push(choice("options.viewBobbing", on.clone()))
-        rows.push(choice("key.sneak", ui_lang(reg, "options.key.hold")))
-        rows.push(choice("key.sprint", ui_lang(reg, "options.key.hold")))
-        rows.push(slide("options.screenEffectScale", "100%", 1.0f32))
-        rows.push(slide("options.fovEffectScale", "100%", 1.0f32))
-        rows.push(slide("options.darknessEffectScale", "100%", 1.0f32))
-        rows.push(slide("options.damageTiltStrength", "100%", 1.0f32))
-        rows.push(slide("options.glintSpeed", "50%", 0.5f32))
-        rows.push(slide("options.glintStrength", "75%", 0.75f32))
-        rows.push(choice("options.hideLightningFlashes", off.clone()))
-        rows.push(choice("options.darkMojangStudiosBackgroundColor", off.clone()))
-        rows.push(slide("options.accessibility.panorama_speed", "100%", 1.0f32))
-        rows.push(choice("options.hideSplashTexts", off.clone()))
-        rows.push(choice("options.accessibility.narrator_hotkey", on.clone()))
+        rows.push(kept("showSubtitles", lines))
+        rows.push(kept("highContrast", lines))
+        rows.push(kept("autoJump", lines))
+        rows.push(kept("menuBackgroundBlurriness", lines))
+        rows.push(kept("textBackgroundOpacity", lines))
+        rows.push(kept("backgroundForChatOnly", lines))
+        rows.push(kept("chatOpacity", lines))
+        rows.push(kept("chatLineSpacing", lines))
+        rows.push(kept("chatDelay", lines))
+        rows.push(kept("notificationDisplayTime", lines))
+        rows.push(kept("bobView", lines))
+        rows.push(kept("toggleCrouch", lines))
+        rows.push(kept("toggleSprint", lines))
+        rows.push(kept("screenEffectScale", lines))
+        rows.push(kept("fovEffectScale", lines))
+        rows.push(kept("darknessEffectScale", lines))
+        rows.push(kept("damageTiltStrength", lines))
+        rows.push(kept("glintSpeed", lines))
+        rows.push(kept("glintStrength", lines))
+        rows.push(kept("hideLightningFlashes", lines))
+        rows.push(kept("darkMojangStudiosBackground", lines))
+        rows.push(kept("panoramaScrollSpeed", lines))
+        rows.push(kept("hideSplashTexts", lines))
+        rows.push(kept("narratorHotkey", lines))
     }
     rows
 }
 
 /// The list and footer of an options sub-screen, scrolled down by `scroll` GUI pixels; `.None` for any
 /// other screen. Rows are 25 apart from 4 under the 33-pixel header.
-pub fn options_list_widgets(name: str, gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}) -> Option<Vec<UiWidget>> {
+pub fn options_list_widgets(name: str, gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}, turned: [str] = []) -> Option<Vec<UiWidget>> {
     let title = options_title_key(name)
     if title.is_empty() { return .None }
-    let rows = option_rows(name, reg, video)
+    // What has been changed since the screen was opened lies over what was kept.
+    let chosen = video
+    for i in 0u64..turned.len() {
+        if turned[i].contains(":") {
+            let both = VideoOptions.read_lines("${chosen.lines()}${turned[i]}\n")
+            chosen = both
+        } else { chosen.press(turned[i]) }
+    }
+    let rows = option_rows(name, reg, chosen, turned)
     let out: Vec<UiWidget> = []
     let line: i32 = 0
     let column: i32 = 0
@@ -187,13 +223,13 @@ pub fn options_list_widgets(name: str, gui_w: i32, gui_h: i32, scroll: i32, reg:
         let (row_line, row_column) = places[i]
         let y = 37 + row_line * 25 - at
         if y + 20 <= 33 || y >= gui_h - 33 { continue }
-        let caption = ui_lang(reg, row.key)
-        let text = if row.value.is_empty() { caption } else { "${caption}: ${row.value}" }
+        let caption = if row.key.is_empty() { "" } else { ui_lang(reg, row.key) }
+        let text = if row.key.is_empty() { row.value.clone() } else if row.value.is_empty() { caption } else { "${caption}: ${row.value}" }
         out.push(UiWidget {
             kind: if row.slider >= 0.0f32 { WIDGET_SLIDER } else { WIDGET_BUTTON },
             x: gui_w / 2 - 155 + row_column * 160, y, w: if row.big { 310 } else { 150 }, h: 20, text,
-            action: if row.turns { if row.slider >= 0.0f32 { ACTION_SLIDE } else { ACTION_TURN } } else if row.opens.is_empty() { ACTION_NONE } else { ACTION_OPEN },
-            opens: if row.turns { row.key.clone() } else { row.opens.clone() },
+            action: if row.pressed { ACTION_TURN } else if row.turns { if row.slider >= 0.0f32 { ACTION_SLIDE } else { ACTION_TURN } } else if row.opens.is_empty() { ACTION_NONE } else { ACTION_OPEN },
+            opens: if row.turns && !row.key.is_empty() { row.key.clone() } else { row.opens.clone() },
             value: if row.slider < 0.0f32 { 0.0f32 } else { row.slider }, listed: true,
         })
     }
