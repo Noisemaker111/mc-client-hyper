@@ -11,10 +11,17 @@ priv struct OptionRow {
     slider: f32
     big: bool
     opens: str
+    /// Whether a press changes the setting.
+    turns: bool = false
 }
 
 priv fn choice(key: str, value: str) -> OptionRow {
     OptionRow { key: key.clone(), value: value.clone(), slider: -1.0f32, big: false, opens: "" }
+}
+
+/// A button that goes through a setting's values.
+priv fn turn(key: str, video: VideoOptions, reg: BakedRegistry) -> OptionRow {
+    OptionRow { key: key.clone(), value: ui_lang(reg, video.shown(key)), slider: -1.0f32, big: false, opens: "", turns: true }
 }
 
 priv fn slide(key: str, value: str, at: f32) -> OptionRow {
@@ -42,14 +49,14 @@ pub fn options_title_key(name: str) -> str {
     ""
 }
 
-priv fn option_rows(name: str, reg: BakedRegistry) -> Vec<OptionRow> {
+priv fn option_rows(name: str, reg: BakedRegistry, video: VideoOptions) -> Vec<OptionRow> {
     let on = ui_lang(reg, "options.on")
     let off = ui_lang(reg, "options.off")
     let rows: Vec<OptionRow> = []
     if name == "VideoSettingsScreen" {
         rows.push(wide(slide("options.fullscreen.resolution", ui_lang(reg, "options.fullscreen.current"), 0.0f32)))
         rows.push(wide(slide("options.biomeBlendRadius", ui_lang(reg, "options.biomeBlendRadius.5"), 2.0f32 / 7.0f32)))
-        rows.push(choice("options.graphics", ui_lang(reg, "options.graphics.fancy")))
+        rows.push(turn("options.graphics", video, reg))
         rows.push(slide("options.renderDistance", "12 chunks", 10.0f32 / 30.0f32))
         rows.push(choice("options.prioritizeChunkUpdates", ui_lang(reg, "options.prioritizeChunkUpdates.none")))
         rows.push(slide("options.simulationDistance", "12 chunks", 7.0f32 / 27.0f32))
@@ -60,9 +67,9 @@ priv fn option_rows(name: str, reg: BakedRegistry) -> Vec<OptionRow> {
         rows.push(slide("options.guiScale", ui_lang(reg, "options.guiScale.auto"), 0.0f32))
         rows.push(choice("options.attackIndicator", ui_lang(reg, "options.attack.crosshair")))
         rows.push(slide("options.gamma", ui_lang(reg, "options.gamma.default"), 0.5f32))
-        rows.push(choice("options.renderClouds", ui_lang(reg, "options.clouds.fancy")))
+        rows.push(turn("options.renderClouds", video, reg))
         rows.push(choice("options.fullscreen", off.clone()))
-        rows.push(choice("options.particles", ui_lang(reg, "options.particles.all")))
+        rows.push(turn("options.particles", video, reg))
         rows.push(slide("options.mipmapLevels", "4", 1.0f32))
         rows.push(choice("options.entityShadows", on.clone()))
         rows.push(slide("options.screenEffectScale", "100%", 1.0f32))
@@ -150,10 +157,10 @@ priv fn option_rows(name: str, reg: BakedRegistry) -> Vec<OptionRow> {
 
 /// The list and footer of an options sub-screen, scrolled down by `scroll` GUI pixels; `.None` for any
 /// other screen. Rows are 25 apart from 4 under the 33-pixel header.
-pub fn options_list_widgets(name: str, gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+pub fn options_list_widgets(name: str, gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}) -> Option<Vec<UiWidget>> {
     let title = options_title_key(name)
     if title.is_empty() { return .None }
-    let rows = option_rows(name, reg)
+    let rows = option_rows(name, reg, video)
     let out: Vec<UiWidget> = []
     let line: i32 = 0
     let column: i32 = 0
@@ -176,7 +183,8 @@ pub fn options_list_widgets(name: str, gui_w: i32, gui_h: i32, scroll: i32, reg:
         out.push(UiWidget {
             kind: if row.slider >= 0.0f32 { WIDGET_SLIDER } else { WIDGET_BUTTON },
             x: gui_w / 2 - 155 + row_column * 160, y, w: if row.big { 310 } else { 150 }, h: 20, text,
-            action: if row.opens.is_empty() { ACTION_NONE } else { ACTION_OPEN }, opens: row.opens.clone(),
+            action: if row.turns { ACTION_TURN } else if row.opens.is_empty() { ACTION_NONE } else { ACTION_OPEN },
+            opens: if row.turns { row.key.clone() } else { row.opens.clone() },
             value: if row.slider < 0.0f32 { 0.0f32 } else { row.slider }, listed: true,
         })
     }

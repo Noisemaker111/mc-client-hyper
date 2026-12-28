@@ -1,0 +1,50 @@
+/// The video settings that change what is drawn, as a new player has them.
+namespace voxel_client
+
+pub const GRAPHICS_FAST: u8 = 0u8
+pub const GRAPHICS_FANCY: u8 = 1u8
+pub const CLOUDS_OFF: u8 = 0u8
+pub const CLOUDS_FAST: u8 = 1u8
+pub const CLOUDS_FANCY: u8 = 2u8
+
+@derive(Copy, Eq)
+pub struct VideoOptions {
+    pub graphics: u8 = GRAPHICS_FANCY
+    pub clouds: u8 = CLOUDS_FANCY
+    pub particles: u8 = PARTICLES_ALL
+}
+
+/// @derived net/minecraft/client/Minecraft.useFancyGraphics
+pub fn VideoOptions.fancy(v: VideoOptions) -> bool { v.graphics >= GRAPHICS_FANCY }
+
+/// The translation key of the value a setting's button shows, or `""` for one that is not kept here.
+/// @derived net/minecraft/client/GraphicsStatus.getKey & net/minecraft/client/CloudStatus.getKey & net/minecraft/server/level/ParticleStatus.getKey
+pub fn VideoOptions.shown(v: VideoOptions, setting: str) -> str {
+    if setting == "options.graphics" { return if v.fancy() { "options.graphics.fancy" } else { "options.graphics.fast" } }
+    if setting == "options.renderClouds" {
+        return if v.clouds == CLOUDS_OFF { "options.off" } else if v.clouds == CLOUDS_FAST { "options.clouds.fast" } else { "options.clouds.fancy" }
+    }
+    if setting == "options.particles" {
+        return if v.particles == PARTICLES_ALL { "options.particles.all" } else if v.particles == PARTICLES_DECREASED { "options.particles.decreased" } else { "options.particles.minimal" }
+    }
+    ""
+}
+
+/// A press of a setting's button: its next value. Graphics go between fast and fancy, as in vanilla where the card is
+/// kept from fabulous.
+/// @derived net/minecraft/client/gui/components/CycleButton.cycleValue & net/minecraft/client/Options.graphicsMode
+pub fn VideoOptions.press(mut v: VideoOptions, setting: str) {
+    if setting == "options.graphics" { v.graphics = if v.fancy() { GRAPHICS_FAST } else { GRAPHICS_FANCY } }
+    if setting == "options.renderClouds" { v.clouds = (v.clouds + 1u8) % 3u8 }
+    if setting == "options.particles" { v.particles = (v.particles + 1u8) % 3u8 }
+}
+
+/// Sets the world drawing by `next`: leaves are built into the chunks, so those are built again when leaves change.
+/// @derived net/minecraft/client/renderer/LevelRenderer.allChanged
+pub fn VoxelWorld.set_video(mut world: VoxelWorld, next: VideoOptions) {
+    let leaves = next.fancy() != world.video.fancy()
+    world.video = next
+    if !leaves { return }
+    let cols = world.column_ys.keys_view().clone()
+    for i in 0u64..cols.len() { let _ = world.dirty_chunks.insert(cols[i]) }
+}
