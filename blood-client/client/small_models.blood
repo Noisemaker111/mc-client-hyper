@@ -2,7 +2,7 @@
 namespace voxel_client
 
 pub fn is_small_model(et: i32) -> bool {
-    et == ENTITY_TYPE_SLIME || et == ENTITY_TYPE_PARROT || et == ENTITY_TYPE_ARMOR_STAND || et == ENTITY_TYPE_PUFFERFISH || et == ENTITY_TYPE_FROG
+    et == ENTITY_TYPE_SLIME || et == ENTITY_TYPE_PARROT || et == ENTITY_TYPE_ARMOR_STAND || et == ENTITY_TYPE_PUFFERFISH || et == ENTITY_TYPE_FROG || et == ENTITY_TYPE_BAT || et == ENTITY_TYPE_SNIFFER
 }
 
 /// `SlimeRenderer.scale`: a hair under its size, and lifted by the same hair.
@@ -117,6 +117,35 @@ priv fn frog(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age:
     render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_FROG_X, ENTITY_SHEET_FROG_Y, 48u32, 48u32), sky8, blk8)
 }
 
+/// `BatModel.setupAnim`: flying or hanging by its own keyframes, the head still looking about while it hangs.
+/// @derived net/minecraft/client/model/BatModel.setupAnim
+priv fn bat(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_BAT
+    let poses = model_poses(l)
+    let resting = (ent.villager_prof & 0x01u8) != 0u8
+    if resting { turn_part(l, mut poses, "head", 0.0f32, gait(ent).head_y, 0.0f32) }
+    // `flyAnimationState` and `restAnimationState` start with its first tick.
+    if age > 1.0f32 { animate_model(l, mut poses, if resting { ANIM_BAT_RESTING } else { ANIM_BAT_FLYING }, (age - 1.0f32) * 0.05f32, 1.0f32) }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_BAT_X, ENTITY_SHEET_BAT_Y, 32u32, 32u32), sky8, blk8)
+}
+
+/// `SnifferModel.setupAnim`: the head follows the look, the walk plays by the distance walked, and a snifflet's
+/// parts are regrown by `BABY_TRANSFORM`.
+/// @derived net/minecraft/client/model/SnifferModel.setupAnim
+priv fn sniffer(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_SNIFFER
+    let poses = model_poses(l)
+    let g = gait(ent)
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    let gone = std.f32.floor(g.swing * 50.0f32 * 9.0f32) / 1000.0f32
+    animate_model(l, mut poses, ANIM_SNIFFER_WALK, gone, std.f32.min(g.amount * 100.0f32, 1.0f32))
+    let size: f32 = if ent.baby { 0.5f32 } else { 1.0f32 }
+    if ent.baby { animate_model(l, mut poses, ANIM_BABY_TRANSFORM, 0.0f32, 1.0f32) }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), (0.0f32, 0.0f32, 0.0f32))
+    render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_SNIFFER_X, ENTITY_SHEET_SNIFFER_Y, 192u32, 192u32), sky8, blk8)
+}
+
 pub fn emit_small_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, wet: bool, sky8: u8, blk8: u8) -> u64 {
     if ent.entity_type == ENTITY_TYPE_ARMOR_STAND { return armor_stand(mut verts, mut inds, ent, sky8, blk8) }
     if ent.entity_type == ENTITY_TYPE_SLIME {
@@ -124,6 +153,8 @@ pub fn emit_small_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteE
     }
     if ent.entity_type == ENTITY_TYPE_PUFFERFISH { return pufferfish(mut verts, mut inds, ent, age, sky8, blk8) }
     if ent.entity_type == ENTITY_TYPE_FROG { return frog(mut verts, mut inds, ent, age, wet, sky8, blk8) }
+    if ent.entity_type == ENTITY_TYPE_BAT { return bat(mut verts, mut inds, ent, age, sky8, blk8) }
+    if ent.entity_type == ENTITY_TYPE_SNIFFER { return sniffer(mut verts, mut inds, ent, sky8, blk8) }
     let poses = model_poses(MODEL_PARROT)
     pose_parrot(ent, mut poses, age)
     let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))

@@ -15,6 +15,8 @@ struct ModelPose {
     hidden: bool
     /// `ModelPart.skipDraw`: its own cubes are left out, its children still drawn.
     skipped: bool
+    /// `ModelPart.xScale` and the other two, which keyframes only ever set alike.
+    scale: f32
 }
 
 fn model_poses(layer: u64) -> Vec<ModelPose> {
@@ -22,7 +24,7 @@ fn model_poses(layer: u64) -> Vec<ModelPose> {
     let out: Vec<ModelPose> = Vec.with_capacity(count.to_u64())
     for i in first.to_u64()..(first + count).to_u64() {
         let (_, x, y, z, xr, yr, zr, _, _) = MODEL_PARTS[i]
-        out.push(ModelPose { x, y, z, xr, yr, zr, hidden: false, skipped: false })
+        out.push(ModelPose { x, y, z, xr, yr, zr, hidden: false, skipped: false, scale: 1.0f32 })
     }
     out
 }
@@ -82,7 +84,8 @@ fn animate_model(layer: u64, mut poses: Vec<ModelPose>, anim: u64, seconds: f32,
         let at = model_part(layer, bone)
         let p = poses[at]
         if target == 0u8 { p.x = p.x + x * scale; p.y = p.y + y * scale; p.z = p.z + z * scale }
-        else { p.xr = p.xr + x * scale; p.yr = p.yr + y * scale; p.zr = p.zr + z * scale }
+        else if target == 1u8 { p.xr = p.xr + x * scale; p.yr = p.yr + y * scale; p.zr = p.zr + z * scale }
+        else { p.scale = p.scale + x * scale }
         poses[at] = p
     }
 }
@@ -116,7 +119,8 @@ priv fn render_model_apart(
             for (name, own) in apart { if name == MODEL_PART_NAMES[first.to_u64() + i] { above = own } }
         }
         let p = poses[i]
-        let pose = above.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
+        let turned = above.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
+        let pose = if p.scale == 1.0f32 { turned } else { turned.mul(Pose4.scaling(p.scale, p.scale, p.scale)) }
         world.push(pose)
         unseen.push(p.hidden || (parent >= 0 && unseen[parent.to_u64()]))
         if unseen[i] || p.skipped { continue }
