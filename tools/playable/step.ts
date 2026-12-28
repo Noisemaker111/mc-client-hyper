@@ -40,6 +40,8 @@ function built(what: string, sources: string[], make: (to: string) => void) {
   mkdirSync(part, { recursive: true });
   make(part);
   renameSync(part, to);
+  // Builds of what the sources said before are not used again.
+  for (const old of readdirSync(cache)) if (old.startsWith(`${what}-`) && join(cache, old) !== to) rmSync(join(cache, old), { recursive: true, force: true });
   return to;
 }
 
@@ -172,6 +174,8 @@ async function play(who: "vanilla" | "ours", server: string, name: string): Prom
     proc.kill(9);
     wire.close();
     await srv.stop();
+    // A world is tens of megabytes and no run reads another's.
+    rmSync(dir, { recursive: true, force: true });
   }
   return run;
 }
