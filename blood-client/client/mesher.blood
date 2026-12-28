@@ -1085,9 +1085,11 @@ pub fn append_posed_block_model(
 /// (`ModelBlockRenderer.tesselateBlock`), not an entity's two lights.
 /// @derived net/minecraft/client/renderer/entity/FallingBlockRenderer.render
 pub fn append_falling_block_model(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, sky8: u8, blk8: u8,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, start: (i32, i32, i32), sky8: u8, blk8: u8,
 ) -> u64 {
-    append_single_block(mut verts, mut inds, reg, state_id, pose, (7, 1, 3), true, sky8, blk8)
+    // Weighted models are picked by the seed of the block it fell from.
+    let at = (start.0.to_i64(), start.1.to_i64(), start.2.to_i64())
+    append_single_block(mut verts, mut inds, reg, state_id, pose, at, true, sky8, blk8)
 }
 
 /// A block held or dropped is its item model, which has no variants: the block at (1, 1, 1) picks the first.
@@ -1108,8 +1110,12 @@ priv fn append_single_block(
         return emit_item_block_entity(mut verts, mut inds, state_id, pose, sky8, blk8)
     }
     let chunk = Chunk.new_empty()
-    chunk.set(at.0, at.1, at.2, state_id)
-    let meshes = mesh_section_job(SectionMeshJob.alone(chunk), reg)
+    // The block stands at `at` in the world, which its weighted variants are picked by.
+    let cell = (floor_mod_16(at.0.to_i32()), floor_mod_16(at.1.to_i32()), floor_mod_16(at.2.to_i32()))
+    chunk.set(cell.0, cell.1, cell.2, state_id)
+    let job = SectionMeshJob.alone(chunk)
+    job.key = SectionKey { cx: floor_div_16(at.0.to_i32()), sy: floor_div_16(at.1.to_i32()), cz: floor_div_16(at.2.to_i32()) }
+    let meshes = mesh_section_job(job, reg)
     let parts: [ChunkMesh; 3] = [meshes.opaque, meshes.cutout, meshes.translucent]
     // `BlockColors` with no level to ask: grass and leaves take their default colour, not a biome's. A falling block
     // has its level's. A lily pad's block and item colours differ, and it is left as meshed.
