@@ -133,11 +133,13 @@ final class Vanilla {
         throw new IllegalStateException(owner + " has no method " + name);
     }
 
-    static void atlas(String id, String info, int mips) throws Exception {
+    static void atlas(String id, String info, int mips) throws Exception { atlas(id, info, mips, SpriteLoader.DEFAULT_METADATA_SECTIONS); }
+    /** `told`: what is read of each picture's .mcmeta; the screens' own atlas also reads how a sprite is stretched. */
+    static void atlas(String id, String info, int mips, java.util.Collection<net.minecraft.server.packs.metadata.MetadataSectionSerializer<?>> told) throws Exception {
         ResourceLocation where = ResourceLocation.withDefaultNamespace("textures/atlas/" + id + ".png");
         // 16384: any size a real card reports; the stitcher takes the smallest that fits, so sizes and UVs are the game's.
         SpriteLoader.Preparations p = new SpriteLoader(where, 16384, 0, 0)
-            .loadAndStitch(resources, ResourceLocation.withDefaultNamespace(info), mips, HERE).get();
+            .loadAndStitch(resources, ResourceLocation.withDefaultNamespace(info), mips, HERE, told).get();
         p.readyForUpload().get();
         atlases.put(where, p.regions());
         missing.put(where, p.missing());

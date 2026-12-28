@@ -55,6 +55,7 @@ import net.minecraft.util.profiling.InactiveProfiler;
 /** Vanilla's client level with nothing in it but what is asked about: air, even light, no sound and no particles. */
 final class Stage extends ClientLevel {
     static final int SKY = 11, BLOCK = 4;
+    static int open = SKY; // the screens are asked under open sky, which needs no telling
     static final double X = 8.5, Y = 65, Z = 8.5;
     static RegistryAccess.Frozen access;
     static net.minecraft.core.LayeredRegistryAccess<net.minecraft.server.RegistryLayer> joined;
@@ -83,8 +84,8 @@ final class Stage extends ClientLevel {
     /** The first free height of every column, when rain is asked about; under it all is ground, over it open sky. */
     Integer ground;
     @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types t, int x, int z) { return ground == null ? super.getHeight(t, x, z) : floor == null || t.isOpaque().test(floor) ? ground : ground - 1; }
-    @Override public int getBrightness(LightLayer l, BlockPos p) { return ground != null ? l == LightLayer.SKY ? 15 : 0 : l == LightLayer.SKY ? SKY : BLOCK; }
-    @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(BLOCK, SKY - darken); }
+    @Override public int getBrightness(LightLayer l, BlockPos p) { return ground != null ? l == LightLayer.SKY ? 15 : 0 : l == LightLayer.SKY ? open : BLOCK; }
+    @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(BLOCK, open - darken); }
     /** Only when particles are what is asked about. */
     boolean particles;
     @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (fallen != null) fallen.add(new Object[] { o, a, b, c, d, e, f }); if (particles) super.addParticle(o, a, b, c, d, e, f); }
