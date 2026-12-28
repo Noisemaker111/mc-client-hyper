@@ -138,6 +138,18 @@ public class AskSends {
         // Looking at a server from the list, over the status protocol's own codec.
         var status = net.minecraft.network.protocol.status.StatusProtocols.SERVERBOUND;
         said("status/status_request", encode(status, net.minecraft.network.protocol.status.ServerboundStatusRequestPacket.INSTANCE));
+        // What an operator's command screen sends, for a block and for a minecart.
+        for (int[] c : CELLS) for (var mode : net.minecraft.world.level.block.entity.CommandBlockEntity.Mode.values()) for (int flags = 0; flags < 8; flags += 3) for (String command : new String[] { "", "say hello world" })
+            say("play/set_command_block", new ServerboundSetCommandBlockPacket(new BlockPos(c[0], c[1], c[2]), command, mode, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0), c[0], c[1], c[2], command, mode.ordinal(), flags);
+        for (int id : NUMBERS) for (boolean tracks : new boolean[] { false, true }) for (String command : WORDS) {
+            var buf = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer());
+            buf.writeVarInt(id);
+            buf.writeUtf(command);
+            buf.writeBoolean(tracks);
+            var make = ServerboundSetCommandMinecartPacket.class.getDeclaredConstructor(net.minecraft.network.FriendlyByteBuf.class);
+            make.setAccessible(true);
+            say("play/set_command_minecart", make.newInstance(buf), id, tracks, command);
+        }
         for (long stamp : new long[] { 0, 1, 987654321L, -1 })
             said("status/ping_request", encode(status, new net.minecraft.network.protocol.ping.ServerboundPingRequestPacket(stamp)), Long.toString(stamp));
 
