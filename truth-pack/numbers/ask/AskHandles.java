@@ -35,6 +35,7 @@ public class AskHandles {
     static Gui gui;
     static int cases;
     static String disconnected;
+    static int suggested;
     static Supplier<List<String>> keeps = List::of;
     /** Nothing is read aloud: what a narrator would say is not what a packet leaves behind. */
     static final class Quiet extends net.minecraft.client.GameNarrator {
@@ -549,6 +550,29 @@ public class AskHandles {
                     lines.add("glows " + flag(text.hasGlowingText()));
                 }
                 return lines;
+            });
+        }
+
+        // What the server offers to finish a command with. Only the answer to the last asking is taken.
+        var provider = new net.minecraft.client.multiplayer.ClientSuggestionProvider(Stage.connection, mc);
+        Vanilla.set(Stage.connection, ClientPacketListener.class, "suggestionsProvider", provider);
+        var providing = net.minecraft.client.multiplayer.ClientSuggestionProvider.class;
+        for (Object[] offer : new Object[][] { { 0, 10, 1, new String[] { "spectator", "survival" } }, { 0, 1, 3, new String[] { "give" } }, { 0, 6, 0, new String[] {} }, { 0, 0, 0, new String[] { "日本語 ✓", "a b" } }, { 1, 3, 2, new String[] { "late" } } }) {
+            var taken = new java.util.concurrent.CompletableFuture<com.mojang.brigadier.suggestion.Suggestions>();
+            Vanilla.set(provider, providing, "pendingSuggestionsFuture", taken);
+            int asking = ++suggested;
+            Vanilla.set(provider, providing, "pendingSuggestionsId", asking);
+            var words = new ArrayList<net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket.Entry>();
+            for (String w : (String[]) offer[3]) words.add(new net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket.Entry(w, words.isEmpty() ? Optional.of(Component.literal("a note")) : Optional.empty()));
+            // The last answers an asking that has been passed by.
+            int number = asking - (int) offer[0];
+            ABOUT.add(asking);
+            say("command_suggestions", new ClientboundCommandSuggestionsPacket(number, (int) offer[1], (int) offer[2], words), () -> {
+                var lines = new ArrayList<String>();
+                var got = taken.getNow(null);
+                if (got == null) return List.of("nothing taken");
+                for (var one : got.getList()) lines.add("offer " + one.getRange().getStart() + " " + one.getRange().getLength() + " " + one.getText());
+                return lines.isEmpty() ? List.of("nothing taken") : lines;
             });
         }
 
