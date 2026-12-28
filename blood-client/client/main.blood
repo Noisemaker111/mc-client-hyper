@@ -1331,6 +1331,13 @@ priv fn run_interactive_window_client(
                 if connected { connected = conn.send_sign_edit() }
                 paused = false
             }
+        } else if conn.container.kind == CONTAINER_CREATIVE {
+            // The search tab takes the keys; Escape closes the screen.
+            for i in 0u64..chat_bytes.len() {
+                if chat_bytes[i] != 27u8 { type_in_creative(mut conn.container, chat_bytes[i]); continue }
+                conn.container.close()
+                break
+            }
         } else if conn.container.is_open() && conn.container.recipes.typing {
             // The book's search box takes the keys; Escape closes the screen as it does otherwise.
             for i in 0u64..chat_bytes.len() {
@@ -1347,7 +1354,7 @@ priv fn run_interactive_window_client(
         }
         if !chat_input.open && st.toggle_inv {
             if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
-            else { conn.container.open_player_inventory() }
+            else if conn.game_mode == 1u8 { conn.container.open_creative() } else { conn.container.open_player_inventory() }
         }
         if st.escape_pressed && !writing { if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } } else if !chat_input.open {
             // Escape opens the pause menu, steps back through its screens, and closes it.
@@ -1469,7 +1476,17 @@ priv fn run_interactive_window_client(
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
 
         let ui_open = conn.container.is_open() || chat_input.open || paused
-        if conn.container.is_open() {
+        if conn.container.kind == CONTAINER_CREATIVE {
+            let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
+            let (at_x, at_y) = ((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32())
+            refresh_creative(mut conn.container, assets.registry, at_x, at_y)
+            if st.scroll_delta != 0 { scroll_creative(mut conn.container, st.scroll_delta) }
+            if st.lmb_clicked || st.rmb_clicked {
+                let asks = click_creative(mut conn.container, at_x, at_y, (cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32(), st.down, st.rmb_clicked)
+                if connected && asks.len() > 0u64 { connected = conn.send_creative(asks.view_of()) }
+                refresh_creative(mut conn.container, assets.registry, at_x, at_y)
+            }
+        } else if conn.container.is_open() {
             let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
             let hov = container_hit_test_slot(conn.container, cur_w.to_f32(), cur_h.to_f32(), g_scale, st.cursor_x.to_f32(), st.cursor_y.to_f32())
             conn.container.hovered_slot = hov
@@ -1714,7 +1731,7 @@ priv fn run_interactive_window_client(
             upload_gui_background(jar_bytes.view_of(), conn.container)
         }
         // A screen takes the cursor from the world, and a sign the keys as well.
-        let wanted: i32 = if conn.sign_edit.is_some() || draft.open || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
+        let wanted: i32 = if conn.sign_edit.is_some() || draft.open || (conn.container.kind == CONTAINER_CREATIVE && conn.container.creative.tab == 6u64) || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
         if wanted != window_mode { window_mode = wanted; set_win32_mode(wanted) }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
         if paused {
