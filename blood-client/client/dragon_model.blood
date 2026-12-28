@@ -1,0 +1,217 @@
+/// The ender dragon, drawn from vanilla's own model layer: its neck and tail trail the way it has just flown.
+namespace voxel_client
+
+/// What `EnderDragon` keeps of its flight: where it faced and how high it was each of the last 64 ticks
+/// (`positions`), how far through a wing beat it is, and the velocity the server last sent.
+@derive(Copy, Eq)
+pub struct DragonTrail {
+    pub yaw: [f32; 64]
+    pub y: [f64; 64]
+    /// `posPointer`: -1 until its first tick.
+    pub at: i32
+    pub flap: f32
+    /// What the last tick added to `flap`.
+    pub beat: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+}
+
+pub fn DragonTrail.still() -> DragonTrail {
+    DragonTrail { yaw: [0.0f32; 64], y: [0.0; 64], at: -1, flap: 0.0f32, beat: 0.0f32, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32 }
+}
+
+/// `EnderDragonPhase.isSitting`: the three perched phases and hovering.
+priv fn dragon_sits(phase: u8) -> bool { (phase >= 5u8 && phase <= 7u8) || phase == 10u8 }
+
+/// One client tick, before the dragon moves to what the server says: the wing beat, then where it is.
+/// @derived net/minecraft/world/entity/boss/enderdragon/EnderDragon.aiStep & tickDeath
+pub fn tick_dragon(mut world: VoxelWorld, mut ent: RemoteEntity) {
+    // A dying dragon rises, its wings stop and nothing more is recorded. It has no red death of its own.
+    if ent.dead {
+        ent.y += 0.1
+        ent.death_ticks = 0u8
+        if ent.hurt_ticks == 0u8 { ent.beam_flags = ent.beam_flags & (255u8 ^ ENTITY_HURT_FLASH_BIT) }
+        return
+    }
+    let t = if world.dragon_trails.lookup(ent.entity_id) is .Some(found) { found } else { DragonTrail.still() }
+    let level = std.f32.sqrt(t.vx * t.vx + t.vz * t.vz)
+    t.beat = if dragon_sits(ent.dragon_phase) { 0.1f32 } else { 0.2f32 / (level * 10.0f32 + 1.0f32) * std.f32.exp(t.vy * 0.69314718f32) }
+    t.flap += t.beat
+    let yaw = wrap_degrees(ent.yaw_deg)
+    if t.at < 0 {
+        for i in 0u64..64u64 { t.yaw[i] = yaw; t.y[i] = ent.y }
+    }
+    t.at = (t.at + 1) & 63
+    t.yaw[t.at.to_u64()] = yaw
+    t.y[t.at.to_u64()] = ent.y
+    world.dragon_trails.insert(ent.entity_id, t)
+}
+
+/// `getLatencyPos` at a whole tick: the yaw and height `back` ticks ago.
+priv fn latency(t: DragonTrail, back: i32) -> (f32, f32) {
+    let i = ((t.at - back) & 63).to_u64()
+    (t.yaw[i], t.y[i].to_f32())
+}
+
+/// `getHeadPartYOffset` of neck segment `part` (the head is 6).
+/// @derived net/minecraft/world/entity/boss/enderdragon/EnderDragon.getHeadPartYOffset
+priv fn head_part_drop(world: VoxelWorld, ent: RemoteEntity, part: i32, base: f32, own: f32) -> f32 {
+    if ent.dragon_phase == 3u8 || ent.dragon_phase == 4u8 {
+        // Landing and taking off: by how near the exit portal's top block is.
+        let top: i32 = 255
+        while top > 0 {
+            let state = world.get_block(0, top, 0).to_u64()
+            if state < world.colliders.len() && world.colliders[state] { break }
+            top -= 1
+        }
+        let dx = 0.5 - ent.x; let dy = (top + 1).to_f64() + 0.5 - ent.y; let dz = 0.5 - ent.z
+        let far = std.f32.max(std.f32.sqrt((dx * dx + dy * dy + dz * dz).to_f32()) / 4.0f32, 1.0f32)
+        part.to_f32() / far
+    } else if dragon_sits(ent.dragon_phase) {
+        part.to_f32()
+    } else if part == 6 {
+        0.0f32
+    } else {
+        own - base
+    }
+}
+
+/// The poses with only the named children of the root left to draw, each with its own children.
+priv fn dragon_parts(poses: Vec<ModelPose>, names: [str; 4]) -> Vec<ModelPose> {
+    let (first, count) = MODEL_LAYER_PARTS[MODEL_ENDER_DRAGON]
+    let out: Vec<ModelPose> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let p = poses[i]
+        let (parent, _, _, _, _, _, _, _, _) = MODEL_PARTS[first.to_u64() + i]
+        if parent == 0 {
+            let name = MODEL_PART_NAMES[first.to_u64() + i]
+            p.hidden = name != names[0u64] && name != names[1u64] && name != names[2u64] && name != names[3u64]
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// `DragonModel.renderToBuffer` over one sheet: five neck segments and the head, the body with its wings and legs,
+/// and twelve tail segments, each posed from the trail.
+priv fn draw_dragon(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, t: DragonTrail, flap: f32,
+    root: Pose4, sheet: ModelSheet, sky8: u8, blk8: u8,
+) -> u64 {
+    let d2r: f32 = 0.0174532925f32
+    let l = MODEL_ENDER_DRAGON
+    let turn = flap * 6.2831853f32
+    let bob_s = std.f32.sin(turn - 1.0f32) + 1.0f32
+    let bob = (bob_s * bob_s + bob_s * 2.0f32) * 0.05f32
+    let (base_yaw, base_y) = latency(t, 6)
+    let bank = wrap_degrees(latency(t, 5).0 - latency(t, 10).0)
+    let lean = wrap_degrees(latency(t, 5).0 + bank / 2.0f32)
+    let quads: u64 = 0u64
+    let x: f32 = 0.0f32
+    let y: f32 = 20.0f32
+    let z: f32 = -12.0f32
+    for i in 0i32..5i32 {
+        let (yaw, high) = latency(t, 5 - i)
+        let yr = wrap_degrees(yaw - base_yaw) * d2r * 1.5f32
+        let xr = std.f32.cos(i.to_f32() * 0.45f32 + turn) * 0.15f32 + head_part_drop(world, ent, i, base_y, high) * d2r * 1.5f32 * 5.0f32
+        let zr = -wrap_degrees(yaw - lean) * d2r * 1.5f32
+        let poses = model_poses(l)
+        place_part(l, mut poses, "neck", x, y, z)
+        turn_part(l, mut poses, "neck", xr, yr, zr)
+        quads += render_model(mut verts, mut inds, l, root, dragon_parts(poses, ["neck", "neck", "neck", "neck"]), sheet, sky8, blk8)
+        y += std.f32.sin(xr) * 10.0f32
+        z -= std.f32.cos(yr) * std.f32.cos(xr) * 10.0f32
+        x -= std.f32.sin(yr) * std.f32.cos(xr) * 10.0f32
+    }
+    let (head_yaw, head_high) = latency(t, 0)
+    let poses = model_poses(l)
+    place_part(l, mut poses, "head", x, y, z)
+    turn_part(l, mut poses, "head",
+        wrap_degrees(head_part_drop(world, ent, 6, base_y, head_high)) * d2r * 1.5f32 * 5.0f32,
+        wrap_degrees(head_yaw - base_yaw) * d2r,
+        -wrap_degrees(head_yaw - lean) * d2r)
+    turn_part(l, mut poses, "jaw", (std.f32.sin(turn) + 1.0f32) * 0.2f32, 0.0f32, 0.0f32)
+    quads += render_model(mut verts, mut inds, l, root, dragon_parts(poses, ["head", "head", "head", "head"]), sheet, sky8, blk8)
+
+    let banked = root.mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32)).mul(Pose4.rot_z(-bank * 1.5f32 * d2r)).mul(Pose4.translation(0.0f32, -1.0f32, 0.0f32))
+    let flank = model_poses(l)
+    let wing_x = 0.125f32 - std.f32.cos(turn) * 0.2f32
+    let wing_z = -(std.f32.sin(turn) + 0.125f32) * 0.8f32
+    let tip_z = (std.f32.sin(turn + 2.0f32) + 0.5f32) * 0.75f32
+    turn_part(l, mut flank, "left_wing", wing_x, -0.25f32, wing_z)
+    turn_part(l, mut flank, "left_wing_tip", 0.0f32, 0.0f32, tip_z)
+    turn_part(l, mut flank, "right_wing", wing_x, 0.25f32, -wing_z)
+    turn_part(l, mut flank, "right_wing_tip", 0.0f32, 0.0f32, -tip_z)
+    let tuck = bob * 0.1f32
+    let legs: [(str, f32); 12] = [
+        ("left_hind_leg", 1.0f32 + tuck), ("left_hind_leg_tip", 0.5f32 + tuck), ("left_hind_foot", 0.75f32 + tuck),
+        ("left_front_leg", 1.3f32 + tuck), ("left_front_leg_tip", -0.5f32 - tuck), ("left_front_foot", 0.75f32 + tuck),
+        ("right_hind_leg", 1.0f32 + tuck), ("right_hind_leg_tip", 0.5f32 + tuck), ("right_hind_foot", 0.75f32 + tuck),
+        ("right_front_leg", 1.3f32 + tuck), ("right_front_leg_tip", -0.5f32 - tuck), ("right_front_foot", 0.75f32 + tuck),
+    ]
+    for (name, xr) in legs { turn_part(l, mut flank, name, xr, 0.0f32, 0.0f32) }
+    quads += render_model(mut verts, mut inds, l, banked, dragon_parts(flank, ["body", "body", "body", "body"]), sheet, sky8, blk8)
+    quads += render_model(mut verts, mut inds, l, banked, dragon_parts(flank, ["left_wing", "left_front_leg", "left_hind_leg", "left_wing"]), sheet, sky8, blk8)
+    quads += render_model(mut verts, mut inds, l, banked, dragon_parts(flank, ["right_wing", "right_front_leg", "right_hind_leg", "right_wing"]), sheet, sky8, blk8)
+
+    let wave: f32 = 0.0f32
+    let tx: f32 = 0.0f32
+    let ty: f32 = 10.0f32
+    let tz: f32 = 60.0f32
+    let (from_yaw, from_high) = latency(t, 11)
+    for i in 0i32..12i32 {
+        let (yaw, high) = latency(t, 12 + i)
+        wave += std.f32.sin(i.to_f32() * 0.45f32 + turn) * 0.05f32
+        let yr = (wrap_degrees(yaw - from_yaw) * 1.5f32 + 180.0f32) * d2r
+        let xr = wave + (high - from_high) * d2r * 1.5f32 * 5.0f32
+        let zr = wrap_degrees(yaw - lean) * d2r * 1.5f32
+        let tail = model_poses(l)
+        place_part(l, mut tail, "neck", tx, ty, tz)
+        turn_part(l, mut tail, "neck", xr, yr, zr)
+        quads += render_model(mut verts, mut inds, l, banked, dragon_parts(tail, ["neck", "neck", "neck", "neck"]), sheet, sky8, blk8)
+        ty += std.f32.sin(xr) * 10.0f32
+        tz -= std.f32.cos(yr) * std.f32.cos(xr) * 10.0f32
+        tx -= std.f32.sin(yr) * std.f32.cos(xr) * 10.0f32
+    }
+    quads
+}
+
+/// `EnderDragonRenderer.render`: faced and tipped by where it was a few ticks ago, then the model again for its eyes.
+/// @derived net/minecraft/client/renderer/entity/EnderDragonRenderer.render
+pub fn emit_ender_dragon(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let d2r: f32 = 0.0174532925f32
+    let t = if world.dragon_trails.lookup(ent.entity_id) is .Some(found) { found } else { DragonTrail.still() }
+    // `getLatencyPos` of a dying dragon reads a tick further back.
+    if ent.dead && t.at >= 0 { t.at = (t.at - 1) & 63 }
+    // Between ticks the wings carry on at the last tick's rate.
+    let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+    let flap = if ent.dead { t.flap } else { t.flap + t.beat * part }
+    let bob_s = std.f32.sin(flap * 6.2831853f32 - 1.0f32) + 1.0f32
+    let bob = (bob_s * bob_s + bob_s * 2.0f32) * 0.05f32
+    let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.rot_y(-latency(t, 7).0 * d2r))
+        .mul(Pose4.rot_x((latency(t, 5).1 - latency(t, 10).1) * 10.0f32 * d2r))
+        .mul(Pose4.translation(0.0f32, 0.0f32, 1.0f32))
+        .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
+        .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+        .mul(Pose4.translation(0.0f32, bob - 2.0f32, -3.0f32))
+        .mul(Pose4.rot_x(bob * 2.0f32 * d2r))
+    let quads = draw_dragon(mut verts, mut inds, world, ent, t, flap, root, model_sheet(ENTITY_SHEET_DRAGON_X, ENTITY_SHEET_DRAGON_Y, 256u32, 256u32), sky8, blk8)
+    let first = verts.len()
+    quads += draw_dragon(mut verts, mut inds, world, ent, t, flap, root, model_sheet(ENTITY_SHEET_DRAGON_EYES_X, ENTITY_SHEET_DRAGON_EYES_Y, 256u32, 256u32), 255u8, 255u8)
+    inflate_quads(mut verts, first, 0.001f32)
+    // `RenderType.eyes` takes no diffuse shade and no lightmap.
+    for i in first..verts.len() {
+        verts[i].packed_color = verts[i].packed_color | 0xff000000u32
+        verts[i].packed_meta = verts[i].packed_meta | 128u32
+    }
+    quads
+}
+
+/// The velocity the server gives the dragon, in blocks a tick, which its wings beat slower the faster it goes level.
+pub fn dragon_velocity(mut world: VoxelWorld, eid: i32, vel: (f32, f32, f32)) {
+    let t = if world.dragon_trails.lookup(eid) is .Some(found) { found } else { DragonTrail.still() }
+    t.vx = vel.0; t.vy = vel.1; t.vz = vel.2
+    world.dragon_trails.insert(eid, t)
+}
