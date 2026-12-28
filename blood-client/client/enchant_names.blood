@@ -1,0 +1,107 @@
+/// The words of an enchanting table's offers, in the standard galactic alphabet.
+/// @derived net/minecraft/client/gui/screens/inventory/EnchantmentNames & assets/minecraft/font/alt.json
+namespace voxel_client
+
+/// Where the lower case letters of `ascii_sga.png` lie in the atlas: its rows of `a` to `z`.
+priv const SGA_X: u32 = 860u32
+priv const SGA_Y: u32 = 6_016u32
+
+priv const WORDS: str = "the elder scrolls klaatu berata niktu xyzzy bless curse light darkness fire air earth water hot dry cold wet ignite snuff embiggen twist shorten stretch fiddle destroy imbue galvanize enchant free limited range of towards inside sphere cube self other ball mental physical grow shrink demon elemental spirit animal creature beast humanoid undead fresh stale phnglui mglwnafh cthulhu rlyeh wgahnagl fhtagn baguette"
+
+/// Puts the letters in the atlas and returns how far each of `a` to `z` moves the next: its width and one.
+/// @derived net/minecraft/client/gui/font/providers/BitmapProvider$Definition.load
+pub fn load_galactic_font(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, mut dst: [u8]) -> Vec<u8> {
+    let advances: Vec<u8> = []
+    let .Some(sheet) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/font/ascii_sga.png") else { return advances }
+    if sheet.w != 128u32 || sheet.h != 128u32 { return advances }
+    for y in 0u32..16u32 {
+        for x in 0u32..128u32 {
+            let at = ((48u32 + y) * 128u32 + x).to_u64() * 4u64
+            set_rgba_at(mut dst, ATLAS_WIDTH, SGA_X + x, SGA_Y + y, sheet.pixels[at], sheet.pixels[at + 1u64], sheet.pixels[at + 2u64], sheet.pixels[at + 3u64])
+        }
+    }
+    for letter in 97u32..123u32 {
+        let wide = 8u32
+        while wide > 0u32 {
+            let column = (letter & 15u32) * 8u32 + wide - 1u32
+            let inked = false
+            for y in 0u32..8u32 {
+                let at = (((letter >> 4u32) * 8u32 + y) * 128u32 + column).to_u64() * 4u64 + 3u64
+                if sheet.pixels[at] != 0u8 { inked = true }
+            }
+            if inked { break }
+            wide -= 1u32
+        }
+        advances.push((wide + 1u32).to_u8())
+    }
+    advances
+}
+
+/// Two to four words drawn from the table's dice, cut to what is no wider than `wide`.
+/// @derived net/minecraft/client/gui/screens/inventory/EnchantmentNames.getRandomName
+pub fn enchantment_name(mut dice: JavaRandom, wide: i32, advances: [u8]) -> str {
+    let words = WORDS.split(" ")
+    let count = dice.below(2u64) + 3u64
+    let name = ""
+    for i in 0u64..count {
+        if i > 0u64 { name.push(" ") }
+        name.push(words[dice.below(words.len())])
+    }
+    let used = 0
+    let fits = 0u64
+    while fits < name.len() {
+        used += galactic_advance(name.byte(fits), advances)
+        if used > wide { break }
+        fits += 1u64
+    }
+    name[0u64..fits].clone()
+}
+
+priv fn galactic_advance(letter: u8, advances: [u8]) -> i32 {
+    if letter >= 97u8 && (letter - 97u8).to_u64() < advances.len() { advances[(letter - 97u8).to_u64()].to_i32() } else { 4 }
+}
+
+/// The name at `(x, y)`, with no shadow.
+pub fn push_galactic(mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, x: f32, y: f32, scale: f32, name: str, r: f32, g: f32, b: f32, advances: [u8]) {
+    let at = x
+    for i in 0u64..name.len() {
+        let letter = name.byte(i)
+        let step = galactic_advance(letter, advances)
+        if letter >= 97u8 {
+            let code = letter.to_u32()
+            let cell = (step - 1).to_u32()
+            push_sprite_rect_tinted(mut verts, mut inds, sw, sh, at, y, cell.to_f32() * scale, 8.0f32 * scale, SGA_X + (code & 15u32) * 8u32, SGA_Y + ((code >> 4u32) - 6u32) * 8u32, cell, 8u32, r, g, b, 1.0f32)
+        }
+        at += step.to_f32() * scale
+    }
+}
+
+/// Over an offer: one enchantment it will give, and what it asks.
+/// @derived net/minecraft/client/gui/screens/inventory/EnchantmentScreen.render
+pub fn append_enchant_tooltip(mut hud: HudMesh, st: HudState, reg: BakedRegistry) {
+    let row = st.container.hovered_enchant_row
+    if st.container.kind != CONTAINER_ENCHANTING || row < 0 || row > 2 { return }
+    let costs: [i16; 3] = [st.container.enchant_cost_0, st.container.enchant_cost_1, st.container.enchant_cost_2]
+    let ids: [i16; 3] = [st.container.enchant_id_0, st.container.enchant_id_1, st.container.enchant_id_2]
+    let levels: [i16; 3] = [st.container.enchant_lvl_0, st.container.enchant_lvl_1, st.container.enchant_lvl_2]
+    let at = row.to_u32().to_u64()
+    let cost = costs[at].to_i32()
+    if cost <= 0 || ids[at] < 0i16 { return }
+    let (white, grey, red) = (1.0f32, 170.0f32 / 255.0f32, 85.0f32 / 255.0f32)
+    let lines: Vec<TooltipLine> = [TooltipLine { text: ui_lang(reg, "container.enchant.clue").replace("%s", format_enchant_clue(ids[at], levels[at])), r: white, g: white, b: white }]
+    if !st.is_creative {
+        lines.push(TooltipLine { text: "", r: white, g: white, b: white })
+        if st.xp_level < cost {
+            lines.push(TooltipLine { text: ui_lang(reg, "container.enchant.level.requirement").replace("%s", "$cost"), r: 1.0f32, g: red, b: red })
+        } else {
+            let asks = row + 1
+            let lapis = if st.container.open_slots.len() > 1u64 && !st.container.open_slots[1u64].is_empty() { st.container.open_slots[1u64].count } else { 0 }
+            let lapis_line = if asks == 1 { ui_lang(reg, "container.enchant.lapis.one") } else { ui_lang(reg, "container.enchant.lapis.many").replace("%s", "$asks") }
+            let enough = lapis >= asks
+            lines.push(TooltipLine { text: lapis_line, r: if enough { grey } else { 1.0f32 }, g: if enough { grey } else { red }, b: if enough { grey } else { red } })
+            let level_line = if asks == 1 { ui_lang(reg, "container.enchant.level.one") } else { ui_lang(reg, "container.enchant.level.many").replace("%s", "$asks") }
+            lines.push(TooltipLine { text: level_line, r: grey, g: grey, b: grey })
+        }
+    }
+    append_tooltip(mut hud, lines.view_of(), (st.cursor_x / 2.0f32).to_i32(), (st.cursor_y / 2.0f32).to_i32(), st.width, st.height, reg)
+}
