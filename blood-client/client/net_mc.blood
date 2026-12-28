@@ -4144,6 +4144,8 @@ pub fn McClientConn.send_own(mut conn: McClientConn, packet: [u8]) -> bool needs
 /// One play packet, `[id][payload]` as the server sent it, applied to the client's state. Replies are
 /// queued on `tx`; a packet that cannot be read sets `last_error`.
 pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWorld, packet_id: i32, raw: [u8]) {
+    // Who sits on an entity this world does not hold, or looks through its eyes, is nothing to it.
+    if (packet_id == S2C_SET_PASSENGERS || packet_id == S2C_SET_CAMERA) && (try mc_read_varint(raw, 0u64)) is .Ok((of, _end)) && of != conn.entity_id && world.entities.lookup(of).is_none() { return }
     conn.scoreboard.apply(packet_id, raw)
     if packet_id == S2C_PLAY_LOGIN {
         if raw.len() >= 4u64 {
@@ -4421,6 +4423,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             return
         }
     } else if packet_id == S2C_DISCONNECT_PLAY {
+        conn.disconnect_reason = component_said(raw)
         conn.last_error = .Some(.UnexpectedDisconnect)
         return
     }
@@ -4533,7 +4536,6 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
             } else if conn.phase == ClientPhase.Config {
                 conn.apply_config_packet(mut world, frame.packet_id, raw)
             } else if conn.phase == ClientPhase.Play {
-                if frame.packet_id == 0x1d { conn.disconnect_reason = component_said(raw) }
                 conn.cookie_packet(true, frame.packet_id, raw)
                 if frame.packet_id == S2C_CHUNK_BATCH_START { conn.batch_began = std.sys.Clock.now() }
                 if frame.packet_id == S2C_CHUNK_BATCH_FINISHED { conn.batch_took = std.sys.Clock.now() - conn.batch_began }
