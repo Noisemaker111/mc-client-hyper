@@ -2,6 +2,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import java.io.*;
 import java.nio.file.Path;
 import java.util.*;
+import net.minecraft.client.CloudStatus;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.*;
@@ -230,6 +231,8 @@ final class AskSky {
         me.getActiveEffectsMap().clear();
         Vanilla.set(me, Entity.class, "fluidOnEyes", Set.of());
         Weather.ask(to, stages[0], biomes, light, pixels);
+        Clouds.ask(to, stages);
+        Rainfall.ask(to, stages[0], biomes);
         AskEntities.write(to.resolve("sky.asked.gz"), asked); AskEntities.write(to.resolve("sky.said.gz"), said);
         System.out.println("sky moments " + moments.size() + ", raw " + said.size());
     }
@@ -307,5 +310,137 @@ final class Weather {
         level.ground = null;
         AskEntities.write(to.resolve("weather.asked.gz"), asked); AskEntities.write(to.resolve("weather.said.gz"), said);
         System.out.println("weather cases " + cases.size() + ", curtains " + curtains + ", raw " + said.size());
+    }
+}
+
+/** The clouds' own shape and place, from below, within and above, wherever and whenever one looks: `LevelRenderer.renderClouds`. */
+final class Clouds {
+    record Case(String about, int dimension, CloudStatus how, double x, double y, double z, int ticks, float partial) {}
+
+    static void ask(Path to, Stage[] levels) throws Exception {
+        List<Case> cases = new ArrayList<>();
+        for (CloudStatus how : new CloudStatus[] { CloudStatus.FANCY, CloudStatus.FAST }) {
+            // The layer is from 192.33 to 196.33; vanilla leaves the top or the bottom out from far enough off.
+            for (float y : new float[] { 66.62f, 170, 186, 190, 192.2f, 193, 194.4f, 196, 196.5f, 199, 204, 260 }) cases.add(new Case("from each height", 0, how, 8.3, y, 8.6, 100, 0));
+            for (double[] at : new double[][] { { 0.02, 0.02 }, { -8.3, -8.6 }, { -1000.7, 2345.2 }, { 1531.4, -3071.9 }, { 20000.4, -20000.7 } }) cases.add(new Case("from each place", 0, how, at[0], 66.62f, at[1], 100, 0));
+            for (int t : new int[] { 0, 1, 399, 400, 12345, 102399, 102400, 5000000 }) cases.add(new Case("as they drift", 0, how, 8.3, 66.62f, 8.6, t, 0.5f));
+        }
+        cases.add(new Case("where there are none", 1, CloudStatus.FANCY, 8.3, 66.62f, 8.6, 100, 0));
+        cases.add(new Case("where there are none", 2, CloudStatus.FANCY, 8.3, 66.62f, 8.6, 100, 0));
+
+        var mc = Vanilla.minecraft;
+        var texture = Vanilla.blank(net.minecraft.client.renderer.texture.SimpleTexture.class);
+        Vanilla.set(texture, net.minecraft.client.renderer.texture.AbstractTexture.class, "id", 1);
+        ((Map<net.minecraft.resources.ResourceLocation, Object>) Vanilla.get(mc.getTextureManager(), net.minecraft.client.renderer.texture.TextureManager.class, "byPath")).put((net.minecraft.resources.ResourceLocation) Vanilla.get(null, LevelRenderer.class, "CLOUDS_LOCATION"), texture);
+        var drawn = (List<org.joml.Matrix4f>) Vanilla.get(null, com.mojang.blaze3d.vertex.VertexBuffer.class, "DRAWN");
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameRenderer", Vanilla.blank(GameRenderer.class));
+
+        var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
+        var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
+        q.writeInt(cases.size()); o.writeInt(cases.size());
+        int quads = 0;
+        for (Case m : cases) {
+            Stage level = levels[m.dimension];
+            level.setDayTime(6000); level.getLevelData().setGameTime(6000); level.setRainLevel(0); level.setThunderLevel(0);
+            var renderer = Vanilla.blank(LevelRenderer.class); // a new one builds them anew
+            Vanilla.set(renderer, LevelRenderer.class, "minecraft", mc);
+            Vanilla.set(renderer, LevelRenderer.class, "level", level);
+            Vanilla.set(renderer, LevelRenderer.class, "ticks", m.ticks);
+            Vanilla.set(renderer, LevelRenderer.class, "generateClouds", true);
+            Vanilla.set(renderer, LevelRenderer.class, "prevCloudColor", net.minecraft.world.phys.Vec3.ZERO);
+            Vanilla.set(mc.options.cloudStatus(), net.minecraft.client.OptionInstance.class, "value", m.how);
+            // getCloudsType has none for a view of under four chunks.
+            Vanilla.set(mc.options.renderDistance(), net.minecraft.client.OptionInstance.class, "value", 12);
+            drawn.clear();
+            renderer.renderClouds(new com.mojang.blaze3d.vertex.PoseStack(), new org.joml.Matrix4f(), new org.joml.Matrix4f(), m.partial, m.x, m.y, m.z);
+
+            q.writeByte(m.dimension); q.writeByte(m.how == CloudStatus.FANCY ? 2 : 1);
+            for (double d : new double[] { m.x, m.y, m.z }) q.writeInt(Float.floatToIntBits((float) d));
+            q.writeInt(m.ticks); q.writeInt(Float.floatToIntBits(m.partial));
+            o.writeUTF(m.about); o.writeByte(m.dimension); o.writeByte(m.how == CloudStatus.FANCY ? 2 : 1);
+            for (double d : new double[] { m.x, m.y, m.z }) o.writeFloat((float) d);
+            o.writeInt(m.ticks); o.writeFloat(m.partial);
+            if (drawn.isEmpty()) { o.writeInt(0); continue; }
+            // Fancy clouds are drawn twice from the same place, first only how deep they are.
+            var mesh = (com.mojang.blaze3d.vertex.MeshData) Vanilla.get(null, com.mojang.blaze3d.vertex.VertexBuffer.class, "mesh");
+            var at = mesh.vertexBuffer().order(java.nio.ByteOrder.nativeOrder());
+            int corners = mesh.drawState().vertexCount(), size = mesh.drawState().format().getVertexSize();
+            if (at.remaining() != corners * size || size != 28) throw new IllegalStateException("a corner of a cloud is not place, picture, colour and side: " + size);
+            o.writeInt(corners / 4);
+            for (int i = 0; i < corners; i++) {
+                int b = at.position() + i * size;
+                var p = drawn.getFirst().transformPosition(at.getFloat(b), at.getFloat(b + 4), at.getFloat(b + 8), new org.joml.Vector3f());
+                o.writeFloat(p.x); o.writeFloat(p.y); o.writeFloat(p.z); o.writeFloat(at.getFloat(b + 12)); o.writeFloat(at.getFloat(b + 16)); o.writeInt(at.getInt(b + 20)); o.write(at.get(b + 24)); o.write(at.get(b + 25)); o.write(at.get(b + 26));
+            }
+            mesh.close();
+            quads += corners / 4;
+        }
+        AskEntities.write(to.resolve("clouds.asked.gz"), asked); AskEntities.write(to.resolve("clouds.said.gz"), said);
+        System.out.println("cloud cases " + cases.size() + ", quads " + quads + ", raw " + said.size());
+    }
+}
+
+/** What rain throws up where it lands and how it sounds, tick after tick: `LevelRenderer.tickRain`. */
+final class Rainfall {
+    /** A run of ticks: the sound of one waits on those before it. */
+    record Case(String about, int biome, BlockState floor, int ground, double x, float y, double z, float rain, boolean fancy, net.minecraft.client.ParticleStatus particles, int from, int ticks) {}
+
+    static void ask(Path to, Stage level, net.minecraft.core.Registry<Biome> biomes) throws Exception {
+        var ALL = net.minecraft.client.ParticleStatus.ALL;
+        int plains = World.biomeId("plains");
+        List<Case> cases = new ArrayList<>();
+        var stone = Blocks.STONE.defaultBlockState();
+        var campfire = Blocks.CAMPFIRE.defaultBlockState();
+        for (BlockState floor : new BlockState[] { stone, Blocks.STONE_SLAB.defaultBlockState(), Blocks.OAK_STAIRS.defaultBlockState(), Blocks.OAK_FENCE.defaultBlockState(), Blocks.CHEST.defaultBlockState(), Blocks.HOPPER.defaultBlockState(), Blocks.OAK_LEAVES.defaultBlockState(), Blocks.SNOW.defaultBlockState().setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS, 5),
+            Blocks.WATER.defaultBlockState(), Blocks.LAVA.defaultBlockState(), Blocks.MAGMA_BLOCK.defaultBlockState(), campfire, campfire.setValue(net.minecraft.world.level.block.CampfireBlock.LIT, false), Blocks.SOUL_CAMPFIRE.defaultBlockState() })
+            cases.add(new Case("on each kind of ground", plains, floor, 65, 8.3, 66.62f, 8.6, 1, true, ALL, 100, 2));
+        for (int g : new int[] { 50, 56, 57, 66, 67, 68, 69, 76, 77, 80 }) cases.add(new Case("over ground at each height", plains, stone, g, 8.3, 66.62f, 8.6, 1, true, ALL, 100, 12));
+        for (float r : new float[] { 0, 0.09f, 0.1f, 0.3f, 0.55f, 0.8f }) cases.add(new Case("starting and ending", plains, stone, 65, 8.3, 66.62f, 8.6, r, true, ALL, 100, 20));
+        for (String b : new String[] { "desert", "snowy_plains", "jungle", "windswept_hills" }) cases.add(new Case("in other biomes", World.biomeId(b), stone, 65, 8.3, 66.62f, 8.6, 1, true, ALL, 100, 4));
+        cases.add(new Case("where it turns to snow", World.biomeId("windswept_hills"), stone, 160, 8.3, 161.62f, 8.6, 1, true, ALL, 100, 4));
+        for (var p : net.minecraft.client.ParticleStatus.values()) for (boolean fancy : new boolean[] { true, false }) cases.add(new Case("with each setting", plains, stone, 65, 8.3, 66.62f, 8.6, 1, fancy, p, 100, 20));
+        for (double[] at : new double[][] { { -8.3, -8.6 }, { -1000.7, 2345.2 }, { 20000.4, -20000.7 } }) cases.add(new Case("from each place", plains, stone, 65, at[0], 66.62f, at[1], 1, true, ALL, 100, 4));
+        for (int t : new int[] { 0, 1, 7777, 5000000 }) cases.add(new Case("as time goes by", plains, stone, 65, 8.3, 66.62f, 8.6, 1, true, ALL, t, 30));
+
+        var mc = Vanilla.minecraft;
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "level", level);
+        Class<?> c = LevelRenderer.class, option = net.minecraft.client.OptionInstance.class;
+        var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
+        var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
+        q.writeInt(cases.size()); o.writeInt(cases.size());
+        int drops = 0, sounds = 0;
+        for (Case m : cases) {
+            Holder<Biome> biome = biomes.getHolderOrThrow(World.biomes.get(m.biome).key());
+            Vanilla.set(level, net.minecraft.world.level.Level.class, "biomeManager", new BiomeManager((a, b, d) -> biome, 0));
+            level.setRainLevel(m.rain); level.setThunderLevel(0); level.everywhere = AskSky.AIR; level.ground = m.ground; level.floor = m.floor;
+            Vanilla.set(mc.options.particles(), option, "value", m.particles);
+            Vanilla.set(mc.options.graphicsMode(), option, "value", m.fancy ? net.minecraft.client.GraphicsStatus.FANCY : net.minecraft.client.GraphicsStatus.FAST);
+            var camera = new net.minecraft.client.Camera();
+            Vanilla.set(camera, net.minecraft.client.Camera.class, "position", new Vec3(m.x, m.y, m.z));
+            var renderer = Vanilla.blank(LevelRenderer.class);
+            Vanilla.set(renderer, c, "minecraft", mc);
+
+            int state = net.minecraft.world.level.block.Block.getId(m.floor);
+            q.writeByte(m.biome); q.writeShort(state); q.writeInt(m.ground); q.writeInt(Float.floatToIntBits((float) m.x)); q.writeInt(Float.floatToIntBits(m.y)); q.writeInt(Float.floatToIntBits((float) m.z));
+            q.writeInt(Float.floatToIntBits(m.rain)); q.writeByte(m.fancy ? 1 : 0); q.writeByte(m.particles.getId()); q.writeInt(m.from); q.writeByte(m.ticks);
+            o.writeUTF(m.about); o.writeUTF(World.biomes.get(m.biome).key().location().getPath()); o.writeUTF(m.floor.toString().replaceAll("Block\\{minecraft:|\\}", "")); o.writeInt(m.ground); o.writeFloat((float) m.x); o.writeFloat(m.y); o.writeFloat((float) m.z);
+            o.writeFloat(m.rain); o.writeBoolean(m.fancy); o.writeUTF(m.particles.name().toLowerCase(Locale.ROOT)); o.writeInt(m.from); o.writeByte(m.ticks);
+            for (int t = 0; t < m.ticks; t++) {
+                Vanilla.set(renderer, c, "ticks", m.from + t);
+                level.fallen = new ArrayList<>();
+                renderer.tickRain(camera);
+                var thrown = level.fallen.stream().filter(f -> f[0] instanceof net.minecraft.core.particles.ParticleOptions).toList();
+                var heard = level.fallen.stream().filter(f -> f[0] instanceof net.minecraft.sounds.SoundEvent).toList();
+                o.writeShort(thrown.size());
+                for (Object[] f : thrown) { o.writeByte(f[0] == net.minecraft.core.particles.ParticleTypes.SMOKE ? 1 : 0); for (int i = 1; i < 4; i++) o.writeDouble((Double) f[i]); }
+                o.writeByte(heard.size());
+                for (Object[] f : heard) { o.writeUTF(((net.minecraft.sounds.SoundEvent) f[0]).getLocation().getPath()); for (int i = 1; i < 4; i++) o.writeDouble((Double) f[i]); o.writeFloat((Float) f[4]); o.writeFloat((Float) f[5]); }
+                drops += thrown.size(); sounds += heard.size();
+            }
+        }
+        level.fallen = null; level.floor = null; level.ground = null;
+        Vanilla.set(mc.options.graphicsMode(), option, "value", net.minecraft.client.GraphicsStatus.FANCY); Vanilla.set(mc.options.particles(), option, "value", ALL);
+        AskEntities.write(to.resolve("rainfall.asked.gz"), asked); AskEntities.write(to.resolve("rainfall.said.gz"), said);
+        System.out.println("rainfall cases " + cases.size() + ", thrown up " + drops + ", heard " + sounds + ", raw " + said.size());
     }
 }
