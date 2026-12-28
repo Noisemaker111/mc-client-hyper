@@ -2845,6 +2845,7 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (qpitch, p7) = mc_read_u8(payload, p6)?
         let (qyaw, p8) = mc_read_u8(payload, p7)?
         let (qhead, _p9) = mc_read_u8(payload, p8)?
+        if etype == ENTITY_TYPE_FISHING_BOBBER && (try mc_read_varint(payload, p8 + 1u64)) is .Ok((owner, _)) && owner == self_entity_id { world.own_bobber = eid }
         if eid != self_entity_id {
             // `DefaultPlayerSkin.get`: `floorMod(UUID.hashCode(), 18)`.
             let (hi, _) = mc_read_u64_be(payload, p1)?
@@ -3574,6 +3575,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if raw.len() >= 4u64 {
             let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
             conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim; world.biome_zoom_seed = seed
+            if (try login_spawn_info(raw)) is .Ok(at) && (try read_last_death(raw, at)) is .Ok(death) { world.needles.death = death }
             if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
         }
     } else if packet_id == S2C_RESPAWN {
@@ -3589,6 +3591,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             conn.boss_bar.extra_bars.clear()
             world.reset_for_dimension(new_dim)
             world.biome_zoom_seed = seed
+            world.needles.spawn = (8i32, 64i32, 8i32)
+            if (try read_last_death(raw, 0u64)) is .Ok(death) { world.needles.death = death }
         }
     } else if packet_id == S2C_BOSS_EVENT {
         let _ = apply_boss_event_packet(raw, mut conn.boss_bar)

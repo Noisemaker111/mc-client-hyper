@@ -33,6 +33,7 @@ ORIGINAL_JDK_TOOLS = {
     # Original dumpers that call the player's own copy of vanilla and write what it returns; no game code in them.
     "tools/dump-entity-models/DumpEntityModels.java",
     "tools/dump-fluid-states/DumpFluidStates.java",
+    "tools/dump-sounds/DumpSounds.java",
     "tools/JavaBlockStateFacts.java",
     "tools/GenBlockFacts.java",
     "tests/java/JfrFixture.java",
