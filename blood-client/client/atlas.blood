@@ -48,7 +48,7 @@ pub const ATLAS_TILE_ROWS: u32 = 32u32
 pub const ATLAS_MAX_TILES: u32 = 2_048u32
 pub const ATLAS_TILE_PX: u32 = 16u32
 pub const ATLAS_WIDTH: u32 = 1_024u32
-pub const ATLAS_HEIGHT: u32 = 4_416u32
+pub const ATLAS_HEIGHT: u32 = 4_448u32
 
 // Reserved fixed tile IDs inside the top 64x32 block-tile region.
 pub const TILE_MISSING: u32 = 0u32
@@ -549,7 +549,7 @@ pub struct AnimatedTile {
     pub seq_times: Vec<u32>
     pub total_ticks: u32
     pub interpolate: bool
-    /// Each frame's mip slot, made when the textures load.
+    /// Each frame's mip slot, made when the textures load; none for a tile past the blocks', which is never drawn smaller.
     pub smaller: Vec<Vec<u8>> = []
     pub shown: Option<TileMoment> = .None
 }
@@ -1967,10 +1967,11 @@ pub fn LoadedVanillaAssets.tick_animations_gpu(mut assets: LoadedVanillaAssets, 
         let to = now.next.to_u64()
         if now.passed == 0u32 {
             let _ = WgpuHost.update_atlas_tile(tile, assets.animated_tiles[i].frames_rgba[from].view_of())
-            let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, assets.animated_tiles[i].smaller[from].view_of())
+            if assets.animated_tiles[i].smaller.len() > from { let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, assets.animated_tiles[i].smaller[from].view_of()) }
         } else {
             mix_frames(assets.animated_tiles[i].frames_rgba[from].view_of(), assets.animated_tiles[i].frames_rgba[to].view_of(), now.passed, now.time, mut mixed)
             let _ = WgpuHost.update_atlas_tile(tile, mixed.view_of())
+            if assets.animated_tiles[i].smaller.is_empty() { uploaded += 1u64; continue }
             mix_frames(assets.animated_tiles[i].smaller[from].view_of(), assets.animated_tiles[i].smaller[to].view_of(), now.passed, now.time, mut mixed)
             let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, mixed.view_of())
         }
@@ -2057,6 +2058,7 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
     let reg = build_vanilla_registry_with_packer(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
     let unmipped = reg.sharp_tiles(mut packer)
+    packer.load_conduit(archive, opts, mut scratch, mut png_buf)
     load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
     let has_hud = packer.has_real_hud_sprites
     let has_surv = packer.has_real_survival_hud
@@ -2102,6 +2104,7 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
         }
     }
     for i in 0u64..anims.len() {
+        if anims[i].tile_id >= ATLAS_MAX_TILES { continue }
         let clear = false
         for f in 0u64..anims[i].frames_rgba.len() { if has_clear_texel(anims[i].frames_rgba[f].view_of()) { clear = true } }
         let smaller: Vec<Vec<u8>> = Vec.with_capacity(anims[i].frames_rgba.len())
