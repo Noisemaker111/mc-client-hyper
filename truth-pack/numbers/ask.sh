@@ -112,8 +112,8 @@ JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
 javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
-for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds Light Textures Pistons BlockSounds SoundEvents}; do
-  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard; [ "$ask" = Light ] && main=Lit; [ "$ask" = SoundEvents ] && main=Played; [ "$ask" = BlockSounds ] && main=Noises; [ "$ask" = Pistons ] && main=Pushed; [ "$ask" = Textures ] && main=Moving
+for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds Light Textures Pistons BlockSounds SoundEvents Maps Portals}; do
+  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard; [ "$ask" = Light ] && main=Lit; [ "$ask" = Portals ] && main=Portals; [ "$ask" = Maps ] && main=Maps; [ "$ask" = SoundEvents ] && main=Played; [ "$ask" = BlockSounds ] && main=Noises; [ "$ask" = Pistons ] && main=Pushed; [ "$ask" = Textures ] && main=Moving
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
   (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$out" "$game" 2>&1) | grep -v '^WARNING\|^$'
 done

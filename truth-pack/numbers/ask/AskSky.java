@@ -240,7 +240,7 @@ final class AskSky {
 
 /** The curtains of rain and snow around the eye, for each biome, time, strength, height and tick: `LevelRenderer.renderSnowAndRain`. */
 final class Weather {
-    record Case(String about, int biome, int time, float rain, int ticks, float y, int ground) {}
+    record Case(String about, int biome, int time, float rain, int ticks, float y, int ground, boolean fancy) { Case(String about, int biome, int time, float rain, int ticks, float y, int ground) { this(about, biome, time, rain, ticks, y, ground, true); } }
 
     static void ask(Path to, Stage level, net.minecraft.core.Registry<Biome> biomes, LightTexture light, com.mojang.blaze3d.platform.NativeImage pixels) throws Exception {
         List<Case> cases = new ArrayList<>();
@@ -253,6 +253,8 @@ final class Weather {
             for (int n : new int[] { 101, 103, 117, 400, 5000 }) cases.add(new Case("as it falls", b, 6000, 1, n, 66.6f, 65));
             for (int g : new int[] { 40, 58, 63, 67, 70, 74, 80 }) cases.add(new Case("over ground at another height", b, 6000, 1, 100, 66.6f, g));
         }
+        // Everything again with fast graphics, which reach half as far.
+        for (Case m : List.copyOf(cases)) cases.add(new Case(m.about + ", fast graphics", m.biome, m.time, m.rain, m.ticks, m.y, m.ground, false));
         Class<?> c = LevelRenderer.class;
         LevelRenderer renderer = Vanilla.blank(LevelRenderer.class);
         var mc = Vanilla.minecraft;
@@ -285,10 +287,11 @@ final class Weather {
             Vanilla.set(light, LightTexture.class, "updateLightTexture", true);
             light.updateLightTexture(1f);
             Vanilla.set(renderer, c, "ticks", m.ticks);
+            Vanilla.set(mc.options.graphicsMode(), net.minecraft.client.OptionInstance.class, "value", m.fancy ? net.minecraft.client.GraphicsStatus.FANCY : net.minecraft.client.GraphicsStatus.FAST);
             kept.clear();
             Vanilla.call(c, renderer, "renderSnowAndRain", light, 0f, 8.3, (double) m.y, 8.6);
 
-            q.writeByte(m.biome); q.writeInt(m.time); q.writeInt(Float.floatToIntBits(m.rain)); q.writeInt(m.ticks); q.writeInt(Float.floatToIntBits(m.y)); q.writeInt(m.ground);
+            q.writeByte(m.biome); q.writeInt(m.time); q.writeInt(Float.floatToIntBits(m.rain)); q.writeInt(m.ticks); q.writeInt(Float.floatToIntBits(m.y)); q.writeInt(m.ground); q.writeByte(m.fancy ? 1 : 0);
             o.writeUTF(m.about); o.writeUTF(World.biomes.get(m.biome).key().location().getPath()); o.writeInt(m.time); o.writeFloat(m.rain); o.writeInt(m.ticks); o.writeFloat(m.y); o.writeInt(m.ground);
             for (int s = 0; s < 16; s++) for (int b = 0; b < 16; b++) { int p = pixels.getPixelRGBA(b, s); o.writeByte(p); o.writeByte(p >> 8); o.writeByte(p >> 16); }
             var body = new ByteArrayOutputStream(); var w = new DataOutputStream(body);
@@ -308,6 +311,7 @@ final class Weather {
             curtains += n;
         }
         level.ground = null;
+        Vanilla.set(mc.options.graphicsMode(), net.minecraft.client.OptionInstance.class, "value", net.minecraft.client.GraphicsStatus.FANCY);
         AskEntities.write(to.resolve("weather.asked.gz"), asked); AskEntities.write(to.resolve("weather.said.gz"), said);
         System.out.println("weather cases " + cases.size() + ", curtains " + curtains + ", raw " + said.size());
     }
@@ -442,5 +446,95 @@ final class Rainfall {
         Vanilla.set(mc.options.graphicsMode(), option, "value", net.minecraft.client.GraphicsStatus.FANCY); Vanilla.set(mc.options.particles(), option, "value", ALL);
         AskEntities.write(to.resolve("rainfall.asked.gz"), asked); AskEntities.write(to.resolve("rainfall.said.gz"), said);
         System.out.println("rainfall cases " + cases.size() + ", thrown up " + drops + ", heard " + sounds + ", raw " + said.size());
+    }
+}
+
+/** What an End portal and a gateway show: windows on a sky that stays put on the screen. Which sides there are, and with which shader, pictures and clock. */
+final class Portals {
+    public static void main(String[] args) throws Exception {
+        Vanilla.start();
+        com.mojang.blaze3d.systems.RenderSystem.initRenderThread();
+        var level = Stage.start();
+        level.around = new HashMap<>();
+        var mc = net.minecraft.client.Minecraft.getInstance();
+        // The two shaders by name, and every texture by its number: a card would hold them.
+        var shaders = new IdentityHashMap<Object, String>();
+        for (String[] s : new String[][] { { "rendertypeEndPortalShader", "rendertype_end_portal" }, { "rendertypeEndGatewayShader", "rendertype_end_gateway" } }) {
+            var shader = Vanilla.blank(net.minecraft.client.renderer.ShaderInstance.class);
+            Vanilla.set(null, net.minecraft.client.renderer.GameRenderer.class, s[0], shader);
+            shaders.put(shader, s[1]);
+        }
+        final class Numbered extends net.minecraft.client.renderer.texture.AbstractTexture {
+            Numbered(int n) { id = n; }
+            @Override public void load(net.minecraft.server.packs.resources.ResourceManager r) {}
+            boolean smooth() { return blur || mipmap; }
+        }
+        var known = (Map<net.minecraft.resources.ResourceLocation, Object>) Vanilla.get(mc.getTextureManager(), net.minecraft.client.renderer.texture.TextureManager.class, "byPath");
+        var places = new ArrayList<net.minecraft.resources.ResourceLocation>(); var textures = new ArrayList<Numbered>();
+        for (var l : List.of(net.minecraft.client.renderer.blockentity.TheEndPortalRenderer.END_SKY_LOCATION, net.minecraft.client.renderer.blockentity.TheEndPortalRenderer.END_PORTAL_LOCATION)) {
+            var t = new Numbered(100 + places.size()); places.add(l); textures.add(t); known.put(l, t);
+        }
+
+        var asks = new ByteArrayOutputStream(); var asked = new DataOutputStream(asks);
+        var says = new ByteArrayOutputStream(); var said = new DataOutputStream(says);
+        var air = Blocks.AIR.defaultBlockState();
+        var stone = Blocks.STONE.defaultBlockState();
+        var beside = new LinkedHashMap<String, BlockState>();
+        beside.put("nothing", air); beside.put("stone", stone); beside.put("glass", Blocks.GLASS.defaultBlockState()); beside.put("bedrock", Blocks.BEDROCK.defaultBlockState());
+        beside.put("a lower slab", Blocks.STONE_SLAB.defaultBlockState()); beside.put("an upper slab", Blocks.STONE_SLAB.defaultBlockState().setValue(net.minecraft.world.level.block.SlabBlock.TYPE, net.minecraft.world.level.block.state.properties.SlabType.TOP));
+        beside.put("stairs", Blocks.STONE_STAIRS.defaultBlockState()); beside.put("leaves", Blocks.OAK_LEAVES.defaultBlockState()); beside.put("water", Blocks.WATER.defaultBlockState()); beside.put("snow", Blocks.SNOW.defaultBlockState());
+        long[] times = { 0, 1, 777, 12_000, 23_999, 24_000, 1_234_567, 98_765_432_100L };
+        float[] partials = { 0, 0.5f, 0.25f, 0.9f };
+        float[][] views = { { 8.5f, 68, 4.5f, 0, 40 }, { 8.5f, 62.5f, 12, 180, -35 }, { 3, 66, 8, -90, 5 }, { 13, 65.2f, 13, 135, 0 }, { 8.4f, 66.4f, 8.6f, 77, 80 } };
+        int cases = 0;
+        for (boolean gateway : new boolean[] { false, true }) {
+            var state = (gateway ? Blocks.END_GATEWAY : Blocks.END_PORTAL).defaultBlockState();
+            var block = gateway ? new net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity(Stage.AT, state) : new net.minecraft.world.level.block.entity.TheEndPortalBlockEntity(Stage.AT, state);
+            block.setLevel(level);
+            net.minecraft.client.renderer.blockentity.BlockEntityRenderer renderer = gateway ? new net.minecraft.client.renderer.blockentity.TheEndGatewayRenderer(null) : new net.minecraft.client.renderer.blockentity.TheEndPortalRenderer<>(null);
+            var asking = new ArrayList<Object[]>();
+            for (int t = 0; t < times.length; t++) for (int v = 0; v < views.length; v++) asking.add(new Object[] { "nothing", times[t], partials[(t + v) % partials.length], v });
+            for (String b : beside.keySet()) asking.add(new Object[] { b, 5_000L, 0.5f, 0 });
+            for (Object[] a : asking) {
+                long time = (Long) a[1]; float partial = (Float) a[2]; float[] view = views[(Integer) a[3]];
+                level.around.clear(); level.around.put(Stage.AT, state);
+                asked.writeByte(gateway ? 1 : 0); asked.writeLong(time); asked.writeFloat(partial);
+                for (float f : view) asked.writeFloat(f);
+                asked.writeShort(net.minecraft.world.level.block.Block.getId(beside.get(a[0])));
+                for (var d : net.minecraft.core.Direction.values()) level.around.put(Stage.AT.relative(d), beside.get(a[0]));
+                said.writeUTF((gateway ? "end_gateway" : "end_portal") + " beside " + a[0] + ", tick " + time + " and " + partial + ", from " + view[0] + " " + view[1] + " " + view[2]);
+                com.mojang.blaze3d.systems.RenderSystem.setShaderGameTime(time, partial);
+                var shown = new String[1];
+                var corners = new ArrayList<float[]>();
+                renderer.render(block, partial, new com.mojang.blaze3d.vertex.PoseStack(), (net.minecraft.client.renderer.MultiBufferSource) type -> {
+                    // A gateway's beam is asked with the block entities.
+                    boolean window = type == net.minecraft.client.renderer.RenderType.endPortal() || type == net.minecraft.client.renderer.RenderType.endGateway();
+                    if (window) {
+                        type.setupRenderState();
+                        shown[0] = shaders.get(com.mojang.blaze3d.systems.RenderSystem.getShader());
+                    }
+                    return new com.mojang.blaze3d.vertex.VertexConsumer() {
+                        public com.mojang.blaze3d.vertex.VertexConsumer addVertex(float x, float y, float z) { if (window) corners.add(new float[] { x, y, z }); return this; }
+                        public com.mojang.blaze3d.vertex.VertexConsumer setColor(int r, int g, int b, int c) { return this; }
+                        public com.mojang.blaze3d.vertex.VertexConsumer setUv(float u, float v) { return this; }
+                        public com.mojang.blaze3d.vertex.VertexConsumer setUv1(int u, int v) { return this; }
+                        public com.mojang.blaze3d.vertex.VertexConsumer setUv2(int u, int v) { return this; }
+                        public com.mojang.blaze3d.vertex.VertexConsumer setNormal(float x, float y, float z) { return this; }
+                    };
+                }, 0xF000F0, 0);
+                said.writeUTF(shown[0]); said.writeFloat(com.mojang.blaze3d.systems.RenderSystem.getShaderGameTime());
+                for (int i = 0; i < 2; i++) {
+                    int n = com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(i) - 100;
+                    said.writeUTF(places.get(n).getPath()); said.writeByte(textures.get(n).smooth() ? 1 : 0);
+                }
+                said.writeInt(corners.size() / 4);
+                for (float[] c : corners) for (float f : c) said.writeFloat(f);
+                cases++;
+            }
+        }
+        var qs = new ByteArrayOutputStream(); new DataOutputStream(qs).writeInt(cases); asks.writeTo(qs);
+        var ss = new ByteArrayOutputStream(); new DataOutputStream(ss).writeInt(cases); says.writeTo(ss);
+        AskEntities.write(Path.of(args[0], "portals.asked.gz"), qs); AskEntities.write(Path.of(args[0], "portals.said.gz"), ss);
+        System.out.println("portals: " + cases + " moments");
     }
 }
