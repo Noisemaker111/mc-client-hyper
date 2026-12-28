@@ -264,6 +264,8 @@ pub struct HudState {
     pub boss_bar: BossBarState = BossBarState.none()
     pub cooldowns: Vec<ItemCooldown> = []
     pub sidebar: Sidebar = Sidebar {}
+    /// The active effects, for which are ambient and how long each has left.
+    pub effects: MobEffectsState = MobEffectsState.empty()
     pub heart_style: u8 = 0u8
     /// A hardcore world's hearts have eyes.
     pub hardcore: bool = false
@@ -1004,7 +1006,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     if state.held_name_alpha > 0.0f32 && !held_stack.is_empty() {
         let label = stack_hover_name(held_stack, reg.lang_en_us)
         if !label.is_empty() {
-            let (lr, lg, lb) = item_rarity_rgb(held_stack.item_id, held_stack.enchanted)
+            let (lr, lg, lb) = item_rarity_rgb(held_stack.item_id, held_stack.enchanted, held_stack.rarity)
             let text_w = (mc_text_width(label, 1.0f32, reg) + 0.5f32).to_i32()
             let tx = ((sw / gui_scale).to_i32() - text_w) / 2
             let ty = (sh / gui_scale).to_i32() - (if state.show_survival_hud { 59 } else { 45 })
@@ -1135,6 +1137,8 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 let e = state.boss_bar.extra_bars[bi - 1u64]
                 (e.color, e.health_frac, e.title.clone())
             }
+            // Six, ten, twelve or twenty notches lie over the bar and over its filled part.
+            let notches = if bi == 0u64 { state.boss_bar.division } else { state.boss_bar.extra_bars[bi - 1u64].division }
             let (bg_x, bg_y, fg_x, fg_y) = match b_color {
                 0 => (SPRITE_BOSS_PINK_BG_X, SPRITE_BOSS_PINK_BG_Y, SPRITE_BOSS_PINK_FILL_X, SPRITE_BOSS_PINK_FILL_Y),
                 1 => (SPRITE_BOSS_BLUE_BG_X, SPRITE_BOSS_BLUE_BG_Y, SPRITE_BOSS_BLUE_FILL_X, SPRITE_BOSS_BLUE_FILL_Y),
@@ -1150,6 +1154,10 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 bg_x, bg_y, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H,
                 1.0f32,
             )
+            let notch_x: Option<u32> = if notches >= 1 && notches <= 4 { .Some(SPRITE_NOTCH_X + (notches - 1).to_i64().to_u64().to_u32() * 184u32) } else { .None }
+            if notch_x is .Some(nx) {
+                push_sprite_rect(mut vertices, mut indices, sw, sh, bx, by, bw, bh, nx, SPRITE_NOTCH_Y, SPRITE_BOSS_BAR_W, SPRITE_BOSS_BAR_H, 1.0f32)
+            }
             let frac = if b_hp < 0.0f32 {
                 0.0f32
             } else if b_hp > 1.0f32 {
@@ -1167,6 +1175,9 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                     fg_x, fg_y, fill_w, SPRITE_BOSS_BAR_H,
                     1.0f32,
                 )
+                if notch_x is .Some(nx) {
+                    push_sprite_rect(mut vertices, mut indices, sw, sh, bx, by, fill_w.to_f32() * gui_scale, bh, nx, SPRITE_NOTCH_Y + 6u32, fill_w, SPRITE_BOSS_BAR_H, 1.0f32)
+                }
             }
             let btitle = if b_title.is_empty() { "Ender Dragon" } else { b_title }
             let tw = mc_text_width(btitle, gui_scale, reg)
