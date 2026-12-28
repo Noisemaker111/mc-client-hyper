@@ -1,6 +1,6 @@
-# Hyper MC client: 107659 of 108206 recorded features match
+# Hyper MC client: 108297 of 109375 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`5b52bacfd`](https://github.com/Noisemaker111/mc-client-hyper/commit/5b52bacfdb1bf1c9624b675ad3b909b74e42b281), 2026-12-28 15:30 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`7391f8c57`](https://github.com/Noisemaker111/mc-client-hyper/commit/7391f8c57aea6aff62daaf37aa80dc5c85718edc), 2026-12-28 15:38 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -8,7 +8,7 @@ Written by the merge queue from the locked scorer's own output at [`5b52bacfd`](
 | multiplayer_wire_actions | 15 of 15 |
 | blocks | 12018 of 12018 |
 | entities | 6960 of 6963 |
-| block-entities | 4929 of 4929 |
+| block-entities | 5409 of 5670 |
 | sky | 3542 of 3542 |
 | hands | 4404 of 4404 |
 | slots | 2720 of 2720 |
@@ -21,6 +21,7 @@ Written by the merge queue from the locked scorer's own output at [`5b52bacfd`](
 | movement | 166 of 166 |
 | portals | 198 of 198 |
 | maps | 141 of 141 |
+| figures | 158 of 428 |
 | soundevents | 8011 of 8011 |
 | block-sounds | 17161 of 17161 |
 | pistons | 8377 of 8406 |
