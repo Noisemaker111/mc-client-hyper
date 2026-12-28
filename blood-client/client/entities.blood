@@ -1213,18 +1213,18 @@ pub fn piglin_clothes_layer_definition(arm_x: f32, arm_y: f32) -> LayerDefinitio
 }
 
 /// @derived net/minecraft/client/model/CreeperModel.createBodyLayer
-priv fn creeper_layer_definition() -> LayerDefinition {
-    let leg = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 6.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }
+priv fn creeper_layer_definition(grow: f32) -> LayerDefinition {
+    let leg = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 6.0f32, dz: 4.0f32, inflate: grow, mirror: false }
     LayerDefinition {
         uv_scale: 1.0f32,
         parts: [
             PartDefinition {
                 role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, 6.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false }],
+                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: grow, mirror: false }],
             },
             PartDefinition {
                 role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset(0.0f32, 6.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 16.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }],
+                cubes: [CubeDef { tex_u: 16.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: grow, mirror: false }],
             },
             PartDefinition { role: PART_ROLE_RIGHT_HIND_LEG, parent: -1, pose: PartPose.offset(-2.0f32, 18.0f32, 4.0f32), cubes: [leg] },
             PartDefinition { role: PART_ROLE_LEFT_HIND_LEG, parent: -1, pose: PartPose.offset(2.0f32, 18.0f32, 4.0f32), cubes: [leg] },
@@ -1717,7 +1717,7 @@ priv fn emit_vanilla_entity(
     }
     if et == ENTITY_TYPE_CREEPER {
         let anim = default_mob_anim(head_rel_y, swing)
-        return render_layer_definition(mut verts, mut inds, creeper_layer_definition(), root_pose, anim, ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, sky8, blk8, false)
+        return render_layer_definition(mut verts, mut inds, creeper_layer_definition(0.0f32), root_pose, anim, ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, sky8, blk8, false)
     }
     if et == ENTITY_TYPE_SKELETON {
         let anim = humanoid_anim(ent)
@@ -2797,6 +2797,34 @@ priv fn append_minecart_contents(
         .mul(Pose4.rot_y(1.5707964f32))
     append_posed_block_model(mut verts, mut inds, reg, state, pose, sky8, blk8)
 }
+
+/// `CreeperPowerLayer`: a powered creeper's model grown by 2px, its armour sheet added over the frame
+/// at half brightness and full light. The sheet's age scroll is drawn at age zero.
+/// @derived net/minecraft/client/renderer/entity/layers/EnergySwirlLayer.render
+pub fn append_creeper_power_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_CREEPER || (ent.villager_prof & 1u8) == 0u8 { continue }
+        let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
+        let anim = default_mob_anim((ent.head_yaw_deg - ent.yaw_deg) * 0.0174532925f32, std.f32.sin(ent.walk_phase) * 0.42f32)
+        let first = mesh.vertices.len()
+        let q = render_layer_definition(mut mesh.vertices, mut mesh.indices, creeper_layer_definition(2.0f32), root, anim, SPRITE_CREEPER_ARMOR_X, SPRITE_CREEPER_ARMOR_Y, 255u8, 255u8, false)
+        for vi in first..mesh.vertices.len() {
+            let pc = mesh.vertices[vi].packed_color
+            let r0 = (pc & 255u32) / 2u32
+            let g0 = ((pc >> 8u32) & 255u32) / 2u32
+            let b0 = ((pc >> 16u32) & 255u32) / 2u32
+            mesh.vertices[vi].packed_color = (pc & 0xff00_0000u32) | (b0 << 16u32) | (g0 << 8u32) | r0
+        }
+        mesh.raw_exposed_faces += q
+        mesh.greedy_quads += q
+    }
+}
+
+/// `entity/creeper/creeper_armor.png`
+pub const SPRITE_CREEPER_ARMOR_X: u32 = 352u32
+pub const SPRITE_CREEPER_ARMOR_Y: u32 = 3_136u32
 
 pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> ChunkMesh {
     let keys = world.entities.keys_view()
