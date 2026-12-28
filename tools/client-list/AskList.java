@@ -350,7 +350,12 @@ public class AskList {
         }
         pack("sounds.json");
         pack("sounds");
-        for (var r : RegistryDataLoader.WORLDGEN_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
+        var sent = new HashSet<Object>(); for (var r : RegistryDataLoader.SYNCHRONIZED_REGISTRIES) sent.add(r.key());
+        for (var r : RegistryDataLoader.WORLDGEN_REGISTRIES) {
+            String kind = r.key().location().getPath();
+            if (sent.contains(r.key())) add("data pack kind", kind, "net/minecraft/resources/RegistryDataLoader", "^registries\\." + quote(kind) + "/");
+            else add("data pack kind", kind, "net/minecraft/resources/RegistryDataLoader");
+        }
         for (var r : RegistryDataLoader.DIMENSION_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
         add("data pack kind", "tags", "net/minecraft/tags/TagLoader");
         add("data pack kind", "recipe", "net/minecraft/world/item/crafting/RecipeManager");
