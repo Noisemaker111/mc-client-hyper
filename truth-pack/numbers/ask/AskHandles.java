@@ -34,6 +34,12 @@ public class AskHandles {
     static LocalPlayer me;
     static Gui gui;
     static int cases;
+    static String disconnected;
+    /** Nothing is read aloud: what a narrator would say is not what a packet leaves behind. */
+    static final class Quiet extends net.minecraft.client.GameNarrator {
+        Quiet() { super(null); }
+        @Override public void sayNow(Component what) {}
+    }
     static final ByteArrayOutputStream askedBytes = new ByteArrayOutputStream(), saidBytes = new ByteArrayOutputStream();
     static final DataOutputStream asked = new DataOutputStream(askedBytes), said = new DataOutputStream(saidBytes);
 
@@ -57,6 +63,7 @@ public class AskHandles {
         answers = net.minecraft.network.protocol.game.GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(access));
         Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.CLIENTBOUND) {
             @Override public void send(Packet<?> packet) { replied.add(packet); }
+            @Override public void disconnect(Component why) { disconnected = why.getString(); }
         });
         gui = Vanilla.blank(Gui.class);
         var tab = Vanilla.blank(net.minecraft.client.gui.components.PlayerTabOverlay.class);
@@ -482,6 +489,37 @@ public class AskHandles {
                 return List.of(crack == null ? "whole" : "crack " + crack);
             });
         }
+
+        // Who sits on what, whose eyes are looked through, and being sent away.
+        me.setId(99);
+        stage.addEntity(me);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "options", Vanilla.blank(net.minecraft.client.Options.class));
+        Vanilla.set(mc.options, net.minecraft.client.Options.class, "keyShift", new net.minecraft.client.KeyMapping("key.sneak", 340, "key.categories.movement"));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameRenderer", Vanilla.blank(net.minecraft.client.renderer.GameRenderer.class));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "narrator", Vanilla.blank(Quiet.class));
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "cameraEntity", me);
+        for (int id : new int[] { 900, 901 }) {
+            ABOUT.add(id);
+            say("add_entity", new ClientboundAddEntityPacket(id, new UUID(1, id), id - 898.5, 70, 4.5, 0, 0, net.minecraft.world.entity.EntityType.PIG, 0, net.minecraft.world.phys.Vec3.ZERO, 0),
+                () -> { var e = stage.getEntity(id); return List.of("present 1", "type " + BuiltInRegistries.ENTITY_TYPE.getId(e.getType()), "at " + part(e.getX()) + " " + part(e.getY()) + " " + part(e.getZ()), "yaw 0", "pitch 0"); });
+        }
+        for (int[] c : new int[][] { { 900, 99 }, { 900 }, { 901, 900, 99 }, { 901, 99 }, { 900, 99 }, { 900, 901 }, { 4040, 99 }, { 900 } }) {
+            var buf = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer());
+            buf.writeVarInt(c[0]);
+            buf.writeVarIntArray(Arrays.copyOfRange(c, 1, c.length));
+            ABOUT.add(c[0]);
+            say("set_passengers", ClientboundSetPassengersPacket.STREAM_CODEC.decode(buf), () -> {
+                var vehicle = stage.getEntity(c[0]);
+                return List.of("riding " + (me.getVehicle() == null ? 0 : me.getVehicle().getId()), "ridden " + flag(vehicle != null && !vehicle.getPassengers().isEmpty()));
+            });
+        }
+        for (int id : new int[] { 900, 901, 99, 4040 }) {
+            var buf = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer());
+            buf.writeVarInt(id);
+            say("set_camera", ClientboundSetCameraPacket.STREAM_CODEC.decode(buf), () -> List.of("watches " + (mc.getCameraEntity() == me ? 0 : mc.getCameraEntity().getId())));
+        }
+        for (String why : new String[] { "", "Kicked", "Server closed", "日本語 ✓" })
+            say("disconnect", new net.minecraft.network.protocol.common.ClientboundDisconnectPacket(Component.literal(why)), () -> List.of("reason " + disconnected));
 
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
