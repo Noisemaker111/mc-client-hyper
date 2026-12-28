@@ -8,6 +8,8 @@ pub struct UseStarted {
     pub swing: bool = false
     pub held: u8 = 0u8
     pub placed: Option<mc_rules.Put> = .None
+    /// The command screen the press opens.
+    pub commands: Option<CommandEdit> = .None
 }
 
 /// Where the player is and what the crosshair is on.
@@ -122,7 +124,12 @@ pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hot
     for i in 0u64..conn.container.player_slots.len() {
         if item_name_of(conn.container.player_slots[i]).ends_with("arrow") { has_arrow = true }
     }
+    // `Player.canUseGameMasterBlocks`: such a player's click on a command block or its minecart writes in it.
+    let operator = creative && conn.combat.permission >= PERMISSION_GAME_MASTER
     if aim.entity is .Some((eid, kind)) {
+        if operator && kind == ENTITY_TYPE_COMMAND_BLOCK_MINECART {
+            out.commands = .Some(CommandEdit { open: true, cart: true, entity: eid })
+        }
         // Where it was hit, then the plain interaction, which an armour stand that is not a marker never gets to
         // unless a name tag is held.
         let _ = conn.send_interact_at(eid, aim.entity_at, aim.sneaking)
@@ -133,6 +140,11 @@ pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hot
         if is_ageable_type(kind) || rocks(kind) {
             return out
         }
+    } else if aim.block is .Some(hit) && operator && is_command_block(hit.state_id) && !(aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())) {
+        let _ = conn.send_use_on(0u8, hit)
+        out.swing = true
+        out.commands = .Some(CommandEdit { open: true, x: hit.bx, y: hit.by, z: hit.bz })
+        return out
     } else if aim.block is .Some(hit) && is_interactive_container_block(hit.state_id) && !(aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())) {
         let _ = conn.send_use_on(0u8, hit)
         out.swing = true
