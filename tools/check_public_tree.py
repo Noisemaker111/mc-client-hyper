@@ -34,6 +34,7 @@ ORIGINAL_JDK_TOOLS = {
     "tools/dump-entity-models/DumpEntityModels.java",
     "tools/dump-fluid-states/DumpFluidStates.java",
     "tools/JavaBlockStateFacts.java",
+    "tools/GenBlockFacts.java",
     "tests/java/JfrFixture.java",
     # HISTORY-ONLY: original JDK-only arithmetic and exception oracle for two synthetic jars, no longer in the current tree.
     "crates/horizon-mmt-runtime/tests/Dispatch.java",
