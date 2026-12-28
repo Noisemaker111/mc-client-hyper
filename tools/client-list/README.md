@@ -11,3 +11,5 @@ bash tools/client-list/ask.sh                      # rewrite the list from vanil
 ```
 
 **Proven** means the scorer asked vanilla about that thing and every answer of ours equals it. **There** means our sources have it: a `@derived` note names the vanilla function, the client uses the name or packet number, or a check of it passes. It says somebody wrote it, not that it is right. After every merge `warm.yml` adds the totals to the `client-list` branch.
+
+`reasons.tsv` says why a thing that is not there stays so (`kind`, `name`, reason). It moves no count; a kind's listing shows it.
