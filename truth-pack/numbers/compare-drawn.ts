@@ -7,8 +7,8 @@ import type { Report } from "./report";
 const POSITION = 0.004 /* blocks */, COLOUR = 6, LIGHT = 5; // 0..255, 0..240 (16 a level)
 const ACROSS = [0.08, 0.31, 0.69, 0.92]; // as answer.blood samples a quad
 const MIDDLE = [8.5, 65, 8.5]; // where the asked entity stands
-const PLAIN = /^(standing|in the main hand$)/; // how a thing is asked first: what is wrong here is wrong in every other case too
-const UNLIT = /^(eyes|energy_swirl|entity_translucent_emissive|beacon_beam|lightning|dragon_|end_portal|end_gateway)/;
+const PLAIN = /^(standing|on [0-4] layers$|in the main hand$|forked by|thrown to|one's own)/; // how a thing is asked first: what is wrong here is wrong in every other case too
+const UNLIT = /^(text_(background_)?see_through|eyes|energy_swirl|entity_translucent_emissive|beacon_beam|lightning|dragon_|end_portal|end_gateway)/;
 export const SHADED = /^(entity_(?!alpha|shadow|glint)|item_entity|armor_cutout|breeze_wind)/; // the shaders that mix two lights by the normal
 const BLENDED = /translucent|entity_no_outline|^text|breeze_wind|energy_swirl|eyes|beacon_beam|shadow|lightning/;
 
@@ -29,6 +29,28 @@ export function compareMaps(said: Buffer, ours: Buffer, report: Report, openJar:
   const s = new Reader(said), jar = openJar();
   for (let n = s.u16(); n > 0; n--) { const path = s.utf(), w = s.u16(), h = s.u16(); jar.keep(path, { w, h, rgba: said.subarray(s.at, (s.at += w * h * 4)) }); }
   compareDrawn(said.subarray(s.at), ours, report, () => jar, how, 1);
+}
+
+/** Writing in the air, lightning and fishing lines: each line point by point, then quads as with maps, a bolt's in a third mesh. */
+export function compareFigures(said: Buffer, ours: Buffer, report: Report, openJar: () => Jar, how?: Buffer) {
+  const s = new Reader(said), o = new Reader(ours, true), lines: [number[], number[]][] = [];
+  for (let n = s.i32(); n > 0; n--) {
+    const theirs = Array.from({ length: s.u8() * 3 }, () => s.f32());
+    lines.push([theirs, Array.from({ length: o.u32() * 3 }, (_, i) => o.f32() - MIDDLE[i % 3]!)]);
+  }
+  const jar = openJar();
+  for (let n = s.u16(); n > 0; n--) { const path = s.utf(), w = s.u16(), h = s.u16(); jar.keep(path, { w, h, rgba: said.subarray(s.at, (s.at += w * h * 4)) }); }
+  const names = new Reader(said.subarray(s.at));
+  names.i32();
+  for (const [theirs, own] of lines) {
+    const thing = names.utf(), kind = names.utf(); names.utf(); skip(names);
+    if (theirs.length === 0 && own.length === 0) continue;
+    report.asked(`${thing} ${kind}/line`);
+    const off = theirs.findIndex((v, i) => !(Math.abs(v - own[i]!) < POSITION)), at = Math.floor(off / 3);
+    if (own.length === 0) report.wrong(`${thing} ${kind}/line`, "its line is not drawn (FishingHookRenderer.render)", thing, `${kind}: from ${show(theirs.slice(-3))} to ${show(theirs.slice(0, 3))} in ${theirs.length / 3 - 1} pieces`);
+    else if (off >= 0 || own.length !== theirs.length) report.wrong(`${thing} ${kind}/line`, "its line runs elsewhere (FishingHookRenderer.getPlayerHandPos)", thing, `${kind}: point ${Math.max(0, at)} of ${theirs.length / 3} ${show(theirs.slice(at * 3, at * 3 + 3))}, ours ${show(own.slice(at * 3, at * 3 + 3))} of ${own.length / 3}`);
+  }
+  compareDrawn(said.subarray(s.at), ours.subarray(o.at), report, () => jar, how, 3);
 }
 
 /** Skips one case's quads, so the names at the end can be read first. */
@@ -66,10 +88,10 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
       if (PLAIN.test(kind)) known.add(what);
       report.wrong(`${name}/${check}`, PLAIN.test(kind) || known.has(what) ? what : `${kind}: ${what}`, thing, `${kind}: ${detail}`);
     };
-    const drawn = piled(own.filter((q) => q.seen)), whole = new Map<Quad, Quad>();
+    const drawn = piled(own.filter((q) => q.seen)), whole = new Map<Quad, Quad>(), there = new ByHeight(drawn), all = new ByHeight(own.filter((q) => q.seen));
     // A texture that repeats along one quad is right too as several quads, cut where it starts over: an atlas cannot repeat.
     const visible = piled(theirs.filter((q) => q.seen && shimmers(q, theirs)).flatMap((q) => {
-      if (!q.pieces || drawn.some((o) => corners(q.pos, o.pos))) return [q];
+      if (!q.pieces || there.near(q.pos).some((o) => corners(q.pos, o.pos))) return [q];
       for (const p of q.pieces) whole.set(p, q);
       return q.pieces.filter((p) => p.seen);
     }));
@@ -80,7 +102,7 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
     const left: Quad[] = [];
     for (const t of visible) {
       let best: { q: Quad; off: number } | null = null;
-      for (const q of drawn) {
+      for (const q of there.near(t.pos)) {
         const map = corners(t.pos, q.pos);
         if (!map) continue;
         const off = difference(t, q, map) + (q.used ? 1000 : 0);
@@ -97,8 +119,9 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
       }
       if (!again && (Math.abs(t.sky - q.sky) > LIGHT || Math.abs(t.blk - q.blk) > LIGHT)) wrong("light", `light differs (${t.from})`, `sky ${t.sky} block ${t.blk}, ours sky ${Math.round(q.sky)} block ${Math.round(q.blk)}`);
     }
-    const at = steps && left.length > 0 ? firstWrong(steps[nthCase]!, theirs, own,
-      (i) => (theirs[i]!.pieces ?? [theirs[i]!]).every((t) => own.some((q) => q.seen && corners(t.pos, q.pos))) || own.some((q) => q.seen && corners(theirs[i]!.pos, q.pos)), (i) => own[i]!.used === true,
+    // A beam starts over thousands of times and stands on one step: there is no first wrong one to look for.
+    const at = steps && left.length > 0 && !theirs.some((t) => (t.pieces?.length ?? 0) > 100) ? firstWrong(steps[nthCase]!, theirs, own,
+      (i) => (theirs[i]!.pieces ?? [theirs[i]!]).every((t) => all.near(t.pos).some((q) => corners(t.pos, q.pos))) || all.near(theirs[i]!.pos).some((q) => corners(theirs[i]!.pos, q.pos)), (i) => own[i]!.used === true,
       (i, pos, k) => { const map = corners(pos, own[k]!.pos, 0.012); return map && difference(theirs[i]!, own[k]!, map); }) : null;
     const spare = drawn.filter((q) => !q.used);
     // A quad that is not where vanilla's is has no colour and no light to praise: those wait for the same cause.
@@ -299,12 +322,24 @@ function shimmers(q: Quad, all: Quad[]) {
   return under.length === 0 || under.some((u) => u.seen);
 }
 
+/** Quads by how high their middles are: what is in one place is found without looking at a beam's ten thousand others. */
+class ByHeight {
+  private readonly at = new Map<number, Quad[]>();
+  constructor(quads: Quad[]) { for (const q of quads) this.add(q); }
+  private static height(p: number[]) { return p[1]! + p[4]! + p[7]! + p[10]!; }
+  add(q: Quad) { const k = Math.floor(ByHeight.height(q.pos)), held = this.at.get(k); if (held) held.push(q); else this.at.set(k, [q]); }
+  near(p: number[]): Quad[] {
+    const h = ByHeight.height(p), low = Math.floor(h - 8 * POSITION), high = Math.floor(h + 8 * POSITION);
+    return low === high ? this.at.get(low) ?? [] : [...(this.at.get(low) ?? []), ...(this.at.get(high) ?? [])];
+  }
+}
+
 /** Quads drawn in one place, later ones over earlier: a banner's colours over its cloth, a villager's coat over the villager. */
 function piled(quads: Quad[]): Quad[] {
-  const out: Quad[] = [];
+  const out: Quad[] = [], below = new ByHeight([]);
   for (const q of quads) {
-    const under = isGlint(q) ? undefined : out.find((u) => !isGlint(u) && Math.abs(u.pos[0]! + u.pos[3]! + u.pos[6]! + u.pos[9]! - q.pos[0]! - q.pos[3]! - q.pos[6]! - q.pos[9]!) < 4 * POSITION && corners(u.pos, q.pos));
-    if (!under) { out.push(q); continue; }
+    const under = isGlint(q) ? undefined : below.near(q.pos).find((u) => !isGlint(u) && Math.abs(u.pos[0]! + u.pos[3]! + u.pos[6]! + u.pos[9]! - q.pos[0]! - q.pos[3]! - q.pos[6]! - q.pos[9]!) < 4 * POSITION && corners(u.pos, q.pos));
+    if (!under) { out.push(q); below.add(q); continue; }
     const at = places(corners(under.pos, q.pos)!);
     let shows = 0;
     for (let i = 0; i < 16; i++) {

@@ -146,8 +146,8 @@ priv fn write_drawn(mut out: std.bytes.Bytes, mesh: ChunkMesh, pixels: Vec<u8>) 
             out.push_u32_le(v[k].y.to_bits())
             out.push_u32_le(v[k].z.to_bits())
             out.push_u32_le(v[k].packed_color)
-            // A beam's glow is drawn with what lets light through, whatever its quads say.
-            out.push_u32_le(if v[k].tile_id == 4_093u32 { v[k].packed_meta | 24u32 } else { v[k].packed_meta })
+            // A beam's glow and a bolt are drawn with what lets light through, whatever their quads say.
+            out.push_u32_le(if v[k].tile_id == 4_093u32 || v[k].tile_id == LIGHTNING_TILE { v[k].packed_meta | 24u32 } else { v[k].packed_meta })
         }
         let tile = v[0u64].tile_id & 4_095u32
         let raw = (v[0u64].packed_meta & 64u32) != 0u32
@@ -161,6 +161,12 @@ priv fn write_drawn(mut out: std.bytes.Bytes, mesh: ChunkMesh, pixels: Vec<u8>) 
                 let py = if raw { w * ah } else { ((tile >> 6u32) & 31u32).to_f32() * 16.0f32 + w * 16.0f32 }
                 let x = px.max(0.0f32).min(aw - 1.0f32).to_u64(); let y = py.max(0.0f32).min(ah - 1.0f32).to_u64()
                 let at = (y * ATLAS_WIDTH.to_u64() + x) * 4u64
+                // As `fs_translucent` draws a bolt: its colour with no picture, three tenths of it.
+                if v[0u64].tile_id == LIGHTNING_TILE {
+                    for _ in 0..3 { out.push_byte(255u8) }
+                    out.push_byte(76u8)
+                    continue
+                }
                 for c in 0u64..3u64 { out.push_byte(pixels[at + c]) }
                 // As `fs_translucent` draws a beam's glow, and a raw quad's own opacity.
                 let a = pixels[at + 3u64]
@@ -235,6 +241,7 @@ priv fn answer_block_entities(mut q: Question, mut out: std.bytes.Bytes, reg: Ba
         let world = VoxelWorld.new()
         world.view_yaw_deg = view_yaw; world.view_pitch_deg = view_pitch
         for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in 3i32..6i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        world.cam_z = -5_000.0f32 // whoever looks is far off: a spawner turns only near one
         let held = air.clone()
         held.set(8i64, 1i64, 8i64, state)
         world.sections.insert(key, held)
@@ -248,7 +255,7 @@ priv fn answer_block_entities(mut q: Question, mut out: std.bytes.Bytes, reg: Ba
                 built = true
                 let puts = q.short()
                 for _ in 0u32..puts {
-                    let x = 6 + q.byte().to_i32(); let y = 63 + q.byte().to_i32(); let z = 6 + q.byte().to_i32()
+                    let x = q.byte().to_i32() - 56; let y = q.byte().to_i32() + 1; let z = q.byte().to_i32() - 56
                     let _ = world.set_block(x, y, z, q.short().to_u16())
                 }
                 continue
@@ -564,6 +571,66 @@ priv fn answer_maps(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistr
         }
         write_drawn(mut out, mesh, pixels)
     }
+}
+
+/// Writing in the air, lightning and fishing lines: the points of each line, then the quads as with every other entity, a bolt's in a mesh of their own.
+priv fn answer_figures(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let turn = 0.017453292f32
+    let sky = q.byte(); let blk = q.byte()
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let drawn = std.bytes.Bytes.with_capacity(4_194_304u64)
+    let cases = q.int()
+    for _ in 0..cases {
+        let yaw = f32.from_bits(q.int().to_u32()); let pitch = f32.from_bits(q.int().to_u32())
+        let fov = f32.from_bits(q.int().to_u32()); let swing = f32.from_bits(q.int().to_u32())
+        let own = q.byte()
+        let seed = (q.int().to_u32().to_u64() << 32u64) | q.int().to_u32().to_u64()
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = yaw; world.view_pitch_deg = pitch
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in -4i32..13i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        let names: Map<str, str> = Map.new(); let by_uuid: Map<str, i32> = Map.new()
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []; let air_ticks = 300
+        let ticks = 0
+        let steps = q.short()
+        for _ in 0u32..steps {
+            if q.byte() == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32) }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let payload = q.raw.slice(q.at - len + body, q.at)
+            if pid == S2C_SET_ENTITY_DATA {
+                let _ = apply_set_entity_data_packet(payload, 1, mut air_ticks, mut world)
+            } else if apply_combat_play_packet(pid, payload, 1, mut view, mut combat, mut chat, mut world) {
+            } else if pid == S2C_PLAYER_INFO_UPDATE {
+                let _ = try apply_player_info_update_packet(payload, mut names, by_uuid, mut world)
+            } else {
+                let _ = try apply_entity_packet_with_names(pid, payload, 1, names, mut by_uuid, mut world)
+            }
+        }
+        world.bolts.clear()
+        if world.entities.lookup(77) is .Some(e) && e.entity_type == ENTITY_TYPE_LIGHTNING_BOLT { world.bolts.push((77, seed)) }
+        let eye = Camera.from_angles(math.Vec3.new(8.5f32, 65.0f32 + 1.62f32, 8.5f32), yaw * turn, pitch * turn, 1280u32, 720u32)
+        let points: Vec<math.Vec3> = Vec.new()
+        fishing_line_points(world, 1, eye, fov, swing, own != 2u8, mut points)
+        out.push_u32_le(points.len().to_u32())
+        for i in 0u64..points.len() { out.push_u32_le(points[i].x.to_bits()); out.push_u32_le(points[i].y.to_bits()); out.push_u32_le(points[i].z.to_bits()) }
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        let bolt = ChunkMesh.empty()
+        append_lightning_mesh(mut bolt, world)
+        write_drawn(mut drawn, m.solid, packer.pixels)
+        write_drawn(mut drawn, m.see_through, packer.pixels)
+        write_drawn(mut drawn, bolt, packer.pixels)
+    }
+    write_tiles(mut out, packer)
+    write_models(mut out, reg)
+    out.push_bytes(drawn.view_of())
 }
 
 /// Each item in the middle of a slot on a canvas of 32 by 32 GUI pixels, with the atlas it is drawn from.
@@ -1271,6 +1338,8 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
         answer_soundevents(mut q, mut out, sounds_json.view_of())
     } else if args[2u64] == "portals" {
         answer_portals(mut q, mut out, reg, packer)
+    } else if args[2u64] == "figures" {
+        answer_figures(mut q, mut out, reg, packer)
     } else if args[2u64] == "movement" {
         answer_movement(mut q, mut out)
     } else if args[2u64] == "clouds" {
