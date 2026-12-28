@@ -16,6 +16,9 @@ pub const WIDGET_EDIT_BOX: u8 = 7u8
 pub const WIDGET_TOOLTIP: u8 = 8u8
 /// A tab of a tab bar; `value` 1 is the one shown.
 pub const WIDGET_TAB: u8 = 9u8
+/// A black box behind text.
+pub const WIDGET_FILL: u8 = 10u8
+pub const WIDGET_CHECKBOX: u8 = 11u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -139,6 +142,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if options_list_widgets(name, gui_w, gui_h, scroll, reg, video) is .Some(list) { return .Some(list) }
     if world_setup_widgets(name, words, turned.view_of(), gui_w, gui_h, scroll, reg) is .Some(setup) { return .Some(setup) }
     if block_editor_widgets(name, turned.view_of(), gui_w, gui_h, reg) is .Some(editor) { return .Some(editor) }
+    if notice_widgets(name, words, gui_w, gui_h, reg) is .Some(notice) { return .Some(notice) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
 
@@ -165,7 +169,7 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 /// Whether `name` is a menu drawn over a world.
 pub fn is_world_menu(name: str) -> bool {
     name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
-        || is_world_setup_screen(name) || is_block_editor(name) || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
+        || is_world_setup_screen(name) || is_block_editor(name) || is_notice_screen(name) || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
         || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen"
 }
 
@@ -307,7 +311,7 @@ priv fn MenuCanvas.tab(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, hovered: b
 
 /// Where a screen's list runs from and to, in GUI pixels.
 priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
-    if !options_title_key(name).is_empty() || is_row_list(name) || name == "CreateBuffetWorldScreen" { return .Some((33, gui_h - 33)) }
+    if !options_title_key(name).is_empty() || is_row_list(name) || name == "CreateBuffetWorldScreen" || name == "ServerLinksScreen" { return .Some((33, gui_h - 33)) }
     if name == "CreateFlatWorldScreen" { return .Some((43, gui_h - 60)) }
     if name == "PresetFlatWorldScreen" { return .Some((80, gui_h - 37)) }
     if name == "JoinMultiplayerScreen" { return .Some((32, gui_h - 64)) }
@@ -411,7 +415,17 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         // A label may carry its own grey.
         let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT
         let shade = if label && w.value > 0.0f32 { w.value } else if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
-        if w.kind == WIDGET_TAB {
+        if w.kind == WIDGET_FILL {
+            // Black, edged in the grey of an unfocused `MultiLineTextWidget`'s outline.
+            let edge = 160.0f32 / 255.0f32
+            let sides: [(i32, i32, i32, i32, f32); 2] = [(0, 0, w.w, w.h, edge), (1, 1, w.w - 2, w.h - 2, 0.0f32)]
+            for i in 0u64..sides.len() {
+                let (dx, dy, wide, tall, grey) = sides[i]
+                push_solid_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (w.x + dx).to_f32() * c.scale, (w.y + dy).to_f32() * c.scale, wide.to_f32() * c.scale, tall.to_f32() * c.scale, grey, grey, grey, 1.0f32)
+            }
+        } else if w.kind == WIDGET_CHECKBOX {
+            c.blit(mut mesh, w.x, w.y, 17, 17, SPRITE_CHECKBOX_X, SPRITE_CHECKBOX_Y, 20u32, 20u32)
+        } else if w.kind == WIDGET_TAB {
             c.tab(mut mesh, w, hovered, reg)
         } else if w.kind == WIDGET_SCROLLBAR {
             // The track runs the height of the list; the thumb is the widget's box.
