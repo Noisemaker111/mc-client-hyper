@@ -51,6 +51,7 @@ public class AskList {
         Map.entry("handlePlaceRecipe", "^sends\\.sends mode/handlePlaceRecipe, "),
         Map.entry("releaseUsingItem", "^sends\\.sends mode/releaseUsingItem, "),
         Map.entry("ensureHasSentCarriedItem", "^sends\\.sends mode/ensureHasSentCarriedItem, "),
+        Map.entry("handleSlotStateChanged", "^sends\\.sends mode/handleSlotStateChanged, "),
         Map.entry("attack", "^sends\\.sends mode/attack, "),
         Map.entry("interact", "^sends\\.sends mode/interact, "),
         Map.entry("interactAt", "^sends\\.sends mode/interactAt, "),
@@ -85,7 +86,8 @@ public class AskList {
         "sends play/cookie_response",
         "sends handshake/intention");
     /** What the sends family has the client's own senders say, to compare with vanilla's bytes. */
-    static final Set<String> SAID = Set.of("sends play/configuration_acknowledged",
+    static final Set<String> SAID = Set.of("sends play/container_slot_state_changed",
+        "sends play/configuration_acknowledged",
         "sends play/client_information",
         "sends play/move_player_pos",
         "sends play/move_player_rot",
