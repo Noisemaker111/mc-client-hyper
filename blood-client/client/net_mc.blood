@@ -1215,6 +1215,11 @@ pub fn apply_set_entity_data_packet(
         }
         // Your own `Entity.DATA_POSE` (6): `Pose.SLEEPING` is 2.
         if is_self && idx == 6u8 && ser == 21 && p1 < payload.len() { world.self_sleeping = payload[p1] == 2u8 }
+        // `LivingEntity.SLEEPING_POS_ID` (14), an optional block position: the bed the player is now put in.
+        if is_self && idx == 14u8 && ser == 11 && p1 + 9u64 <= payload.len() && payload[p1] != 0u8 && (try mc_read_i64_be(payload, p1 + 1u64)) is .Ok((packed, _)) {
+            let (bx, by, bz) = mc_unpack_block_pos_1211(packed.to_u64())
+            world.put_to_bed = .Some([bx.to_f64() + 0.5, by.to_f64() + 0.6875, bz.to_f64() + 0.5])
+        }
 
         if is_self && idx == 1u8 && ser == 1 {
             let .Ok((air_v, p2)) = try mc_read_varint(payload, p1) else { break }
@@ -2047,6 +2052,11 @@ pub fn apply_set_entity_data_packet(
                 let st: u16 = if item_id > 0 && item_id < 25_536 { (40_000 + item_id).to_u16() } else { STATE_AIR }
                 world.set_entity_variant(eid, shown_item_count(cnt))
                 world.set_entity_item_state(eid, st)
+                if world.entities.lookup(eid) is .Some(e0) {
+                    let held = e0
+                    held.stack = cnt
+                    world.entities.insert(eid, held)
+                }
                 return true
             }
             break
@@ -4402,6 +4412,33 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     }
 }
 
+/// One packet of the configuration before play, as the server sends it: what it says is kept, and its answer queued.
+/// @derived net/minecraft/client/multiplayer/ClientConfigurationPacketListenerImpl
+pub fn McClientConn.apply_config_packet(mut conn: McClientConn, mut world: VoxelWorld, packet_id: i32, raw: [u8]) {
+    if packet_id == 0x0e {
+        let skp = known_packs(raw)
+        queue_packet(mut conn.tx, 0x07, skp.view_of(), conn.threshold, mut conn.packets_out)
+    } else if packet_id == 0x07 {
+        conn.registries_received += 1u64
+        take_registry(raw, mut world.registries)
+        conn.container.enchantment_keys = enchantment_keys(world.registries)
+        let _ = parse_biome_registry_packet(raw, mut conn.biome_registry)
+        let _ = parse_painting_registry_packet(raw, mut world.painting_registry)
+        let _ = parse_registry_names_packet(raw, "minecraft:jukebox_song", mut world.jukebox_songs)
+    } else if packet_id == 0x04 || packet_id == 0x05 {
+        queue_packet(mut conn.tx, packet_id, raw, conn.threshold, mut conn.packets_out)
+    } else if packet_id == 0x03 {
+        let empty: [u8] = []
+        queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
+        conn.phase = ClientPhase.Play
+    } else if packet_id == 0x02 {
+        conn.disconnect_reason = component_said(raw)
+        conn.last_error = .Some(.UnexpectedDisconnect)
+    } else {
+        conn.cookie_packet(false, packet_id, raw)
+    }
+}
+
 /// Pumps one non-blocking network poll cycle (waiting up to `wait_ns`), decoding all incoming
 /// packets directly into `world`. Returns `false` if the connection closed or errored.
 pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wait_ns: u64) -> bool
@@ -4441,29 +4478,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     .Broken => { conn.last_error = .Some(.ProtocolError) },
                 }
             } else if conn.phase == ClientPhase.Config {
-                if frame.packet_id == 0x0e {
-                    let skp = known_packs(raw)
-                    queue_packet(mut conn.tx, 0x07, skp.view_of(), conn.threshold, mut conn.packets_out)
-                } else if frame.packet_id == 0x07 {
-                    conn.registries_received += 1u64
-                    take_registry(raw, mut world.registries)
-                    conn.container.enchantment_keys = enchantment_keys(world.registries)
-                    let _ = parse_biome_registry_packet(raw, mut conn.biome_registry)
-                    let _ = parse_painting_registry_packet(raw, mut world.painting_registry)
-                    let _ = parse_registry_names_packet(raw, "minecraft:jukebox_song", mut world.jukebox_songs)
-                } else if frame.packet_id == 0x04 || frame.packet_id == 0x05 {
-                    queue_packet(mut conn.tx, frame.packet_id, raw, conn.threshold, mut conn.packets_out)
-                } else if frame.packet_id == 0x03 {
-                    let empty: [u8] = []
-                    queue_packet(mut conn.tx, 0x03, empty, conn.threshold, mut conn.packets_out)
-                    conn.phase = ClientPhase.Play
-                } else if frame.packet_id == 0x02 {
-                    conn.disconnect_reason = component_said(raw)
-                    conn.last_error = .Some(.UnexpectedDisconnect)
-                    break
-                } else {
-                    conn.cookie_packet(false, frame.packet_id, raw)
-                }
+                conn.apply_config_packet(mut world, frame.packet_id, raw)
             } else if conn.phase == ClientPhase.Play {
                 if frame.packet_id == 0x1d { conn.disconnect_reason = component_said(raw) }
                 conn.cookie_packet(true, frame.packet_id, raw)
