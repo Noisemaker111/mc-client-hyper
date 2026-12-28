@@ -23,4 +23,21 @@ touch -d @1000000000 $jar $wgpu/lib/libwgpu_native.so # trunk's saved score is k
 # The queue scores in this folder, and a build is only quick in the folder it was last built in. Building trunk here, before
 # the queue's five minutes for a score begin, leaves only the change itself to compile.
 git worktree add -q --detach /tmp/score-mc-client-hyper HEAD
-cd /tmp/score-mc-client-hyper && bun truth-pack/score.ts --family multiplayer_wire_actions | head -1
+cd /tmp/score-mc-client-hyper
+# Trunk's own score is made here too when the cache has none: inside those five minutes, trunk and the change together took
+# 197 s of pure CPU on these four cores, and a slower machine ran over. The scorer keeps a score only of the trunk it
+# compares with, so beside it goes a client that ends at once; it loses everything, and the exit code says nothing.
+if [ "${SCORE_KEPT:-}" != true ]; then
+  export WGPU_BACKEND=vulkan HORIZON_NO_AUDIO=1 LP_NUM_THREADS=1
+  sed -i 's/^pub fn main() -> u8 {$/&\n    if true { return 1u8 }/' blood-client/client/main.blood
+  bun truth-pack/score.ts --base HEAD > "$RUNNER_TEMP/score.log" 2>&1 || true
+  # No trunk score made is a failed setup: warm.yml would cache that as made, and the queue would look no further.
+  grep "recorded features match.*(trunk: " "$RUNNER_TEMP/score.log" || { tail -30 "$RUNNER_TEMP/score.log"; exit 1; }
+  git checkout -q -- blood-client/client/main.blood
+  # Made with no time limit, a trunk that hangs on this machine's CPU still gets a score (16 of 1,264 once), and beside 16
+  # every change passes. Below the truth pack's own baseline it is no measure: fail here, keeping nothing.
+  made=$(grep -om1 '(trunk: [0-9]*' "$RUNNER_TEMP/score.log" | grep -o '[0-9]*$')
+  floor=$(python3 -c 'import json; print(json.load(open("truth-pack/baseline.json"))["matched"])')
+  [ "$made" -ge "$floor" ] || { echo "::error::trunk's client scored $made on this machine, below the baseline's $floor"; lscpu | grep 'Model name'; exit 1; }
+fi
+bun truth-pack/score.ts --family multiplayer_wire_actions | head -1
