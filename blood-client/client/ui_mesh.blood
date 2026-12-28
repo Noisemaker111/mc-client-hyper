@@ -194,6 +194,7 @@ pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
     // A sign the server opened is a screen over whatever was asked.
     let sign = conn.sign_screen()
     let sign_words = conn.sign_words()
+    if menu == "OnlineOptionsScreen" { turned.push("${SERVER_DIFFICULTY}${conn.combat.difficulty}") }
     let drawn = ui_mesh_of_play(q, mut conn, world, reg)
     conn.discard()
     let .Some(under) = drawn else { return .None }
@@ -227,7 +228,6 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
             conn.container.open_server_window(1u8, kind, window_tag(kind, if q.words.len() > 0u64 { q.words[0u64].clone() } else { "" }))
         }
     } else if q.screen == "DeathScreen" {
-        if !dead { return .None }
     } else if !q.screen.is_empty() && !chat_open && !is_world_menu(q.screen) {
         return .None
     }
@@ -277,5 +277,15 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
     let vignette = target + gap
     let scoping = conn.self_using_item && conn.container.hotbar_item(selected).item_id == 933
     let glow = HudMesh { vertices: [], indices: [] }
-    .Some(build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette, reg, glow, water))
+    // Asked by name of a player who is alive: the screen over the game, with the cause it is handed.
+    let named = q.screen == "DeathScreen" && !dead
+    let death = hud_state_from_play(conn, world, UI_WIDTH, UI_HEIGHT, selected)
+    death.cursor_x = cursor_x
+    death.cursor_y = cursor_y
+    death.dead_ticks = q.ticks.to_u32()
+    death.hardcore = q.yes.len() > 0u64 && q.yes[0u64]
+    let cause = if q.words.len() > 0u64 { q.words[0u64].clone() } else { "" }
+    let hud = build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette, reg, glow, water)
+    if named { append_death_screen_overlay(mut hud, true, death, cause, reg) }
+    .Some(hud)
 }
