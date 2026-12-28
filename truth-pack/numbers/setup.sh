@@ -18,6 +18,9 @@ fi
 get https://piston-meta.mojang.com/v1/packages/467f556e32880aa59b8eb2d209e83d96202cf94a/1.21.1.json "$game/version.json" 467f556e32880aa59b8eb2d209e83d96202cf94a
 get https://piston-data.mojang.com/v1/objects/30c73b1c5da787909b2f73340419fdf13b9def88/client.jar "$game/client.jar" 30c73b1c5da787909b2f73340419fdf13b9def88
 get https://piston-data.mojang.com/v1/objects/2244b6f072256667bcd9a73df124d6c58de77992/client.txt "$game/client.txt" 2244b6f072256667bcd9a73df124d6c58de77992
+# Which sounds there are, and the names of all the game's files that are not in its jar.
+get https://piston-meta.mojang.com/v1/packages/c1feca4b523888876f22164a64feb377e463085f/17.json "$game/assets.json" c1feca4b523888876f22164a64feb377e463085f
+get https://resources.download.minecraft.net/09/09eab141cce7550f9a74c65db0e9abbb342cf50f "$game/sounds.json" 09eab141cce7550f9a74c65db0e9abbb342cf50f
 python3 -I - "$game/version.json" <<'P' | while read -r url file sha; do get "$url" "$game/libs/$file" "$sha"; done
 import json, sys
 for lib in json.load(open(sys.argv[1]))["libraries"]:
