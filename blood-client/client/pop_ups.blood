@@ -1,0 +1,364 @@
+/// The notices that slide in at the top right: an advancement made, recipes unlocked, and the game's own words.
+/// @derived net/minecraft/client/gui/components/toasts/ToastComponent & SystemToast & AdvancementToast & RecipeToast
+namespace voxel_client
+
+/// Where the three grounds lie in the atlas, side by side: the game's own, an advancement's and the recipes'.
+priv const GROUNDS: [str; 3] = ["system", "advancement", "recipe"]
+priv const GROUND_X: u32 = 0u32
+priv const GROUND_Y: u32 = 6_952u32
+pub const POP_UP_SYSTEM: u8 = 0u8
+pub const POP_UP_ADVANCEMENT: u8 = 1u8
+pub const POP_UP_RECIPES: u8 = 2u8
+/// How long one slides, and how many slots of 32 there are down the screen.
+priv const SLIDE_MS: i64 = 600i64
+priv const SLOTS: u64 = 5u64
+
+pub struct PopUp {
+    pub kind: u8
+    pub title: str = ""
+    pub message: str = ""
+    /// An advancement's kind: 0 a task, 1 a challenge, 2 a goal.
+    pub frame: i32 = 0
+    /// An advancement's picture; for recipes, what each is made on and what it makes.
+    pub items: Vec<(ContainerSlotItem, ContainerSlotItem)> = []
+    /// Recipes were added since it was drawn, which starts its time over.
+    changed: bool = false
+    since: i64 = 0i64
+    played: bool = false
+    // Its place on the screen: the first slot, and when it began to slide and stood whole.
+    slot: u64 = 0u64
+    slots: u64 = 1u64
+    slid_at: i64 = -1i64
+    seen_at: i64 = 0i64
+    leaving: bool = false
+}
+
+pub struct PopUps {
+    waiting: Vec<PopUp> = []
+    shown: Vec<PopUp> = []
+}
+
+pub fn PopUps.add(mut p: PopUps, one: PopUp) { p.waiting.push(one.clone()) }
+
+/// Recipes unlocked while others are still shown join them.
+/// @derived net/minecraft/client/gui/components/toasts/RecipeToast.addOrUpdate
+pub fn PopUps.add_recipe(mut p: PopUps, made_on: ContainerSlotItem, makes: ContainerSlotItem) {
+    for i in 0u64..p.shown.len() { if p.shown[i].kind == POP_UP_RECIPES { p.shown[i].items.push((made_on, makes)); p.shown[i].changed = true; return } }
+    for i in 0u64..p.waiting.len() { if p.waiting[i].kind == POP_UP_RECIPES { p.waiting[i].items.push((made_on, makes)); p.waiting[i].changed = true; return } }
+    p.waiting.push(PopUp { kind: POP_UP_RECIPES, items: [(made_on, makes)] })
+}
+
+/// Width and height in GUI pixels.
+priv fn PopUp.size(t: PopUp, reg: BakedRegistry) -> (i32, i32) {
+    if t.kind != POP_UP_SYSTEM { return (160, 32) }
+    let (a, b) = (30 + mc_text_width(t.title, 1.0f32, reg).to_i32(), 30 + mc_text_width(t.message, 1.0f32, reg).to_i32())
+    let wide = if a > b { a } else { b }
+    (if wide > 160 { wide } else { 160 }, 32)
+}
+
+/// How much of it is on the screen, 0 to 1.
+/// @derived net/minecraft/client/gui/components/toasts/ToastComponent$ToastInstance.getVisibility
+priv fn PopUp.out(t: PopUp, now: i64) -> f32 {
+    let part = std.f32.min(std.f32.max((now - t.slid_at).to_f32() / 600.0f32, 0.0f32), 1.0f32)
+    if t.leaving { 1.0f32 - part * part } else { part * part }
+}
+
+priv fn PopUps.free_slot(p: PopUps, want: u64) -> Option<u64> {
+    for first in 0u64..SLOTS {
+        if first + want > SLOTS { break }
+        let taken = false
+        for i in 0u64..p.shown.len() { if p.shown[i].slot < first + want && first < p.shown[i].slot + p.shown[i].slots { taken = true } }
+        if !taken { return .Some(first) }
+    }
+    .None
+}
+
+/// Draws every notice at `now` in milliseconds, takes in those waiting and lets go of those gone. `stay` is the option
+/// for how long they stay up, and what they sound like goes to `heard`.
+/// @derived net/minecraft/client/gui/components/toasts/ToastComponent.render & net/minecraft/client/gui/components/toasts/ToastComponent$ToastInstance.render
+pub fn PopUps.draw(mut p: PopUps, mut mesh: HudMesh, width: u32, height: u32, gui_scale: f32, now: i64, stay: f64, mut heard: Vec<SoundCue>, reg: BakedRegistry) {
+    let (sw, sh) = (width.to_f32(), height.to_f32())
+    let gui_w = std.f32.ceil(sw / gui_scale).to_i32()
+    let i = 0u64
+    while i < p.shown.len() {
+        let t = p.shown[i].clone()
+        if t.slid_at == -1i64 { t.slid_at = now; heard.push(notice_sound("ui.toast.in")) }
+        if !t.leaving && now - t.slid_at <= SLIDE_MS { t.seen_at = now }
+        let (wide, _) = t.size(reg)
+        let first = mesh.vertices.len()
+        let going = t.draw(mut mesh, sw, sh, gui_scale, gui_w - wide, t.slot.to_u32().to_i32() * 32, now - t.seen_at, stay, mut heard, reg)
+        // Drawn where it stands when it is all there, then moved: whole letters keep to its ground.
+        let aside = wide.to_f32() * (1.0f32 - t.out(now)) * gui_scale * 2.0f32 / sw
+        for k in first..mesh.vertices.len() { let v = mesh.vertices[k]; v.x += aside; mesh.vertices[k] = v }
+        if going != t.leaving {
+            t.slid_at = now - ((1.0f32 - t.out(now)) * 600.0f32).to_i64()
+            t.leaving = going
+            heard.push(notice_sound(if going { "ui.toast.out" } else { "ui.toast.in" }))
+        }
+        if t.leaving && now - t.slid_at > SLIDE_MS { let _ = try p.shown.remove(i); continue }
+        p.shown[i] = move t
+        i += 1u64
+    }
+    let w = 0u64
+    while w < p.waiting.len() {
+        let t = p.waiting[w].clone()
+        t.slots = ((t.size(reg).1 + 31) / 32).to_u32().to_u64()
+        let .Some(at) = p.free_slot(t.slots) else { w += 1u64; continue }
+        t.slot = at
+        p.shown.push(move t)
+        let _ = try p.waiting.remove(w)
+    }
+}
+
+/// @derived net/minecraft/client/resources/sounds/SimpleSoundInstance.forUI
+priv fn notice_sound(name: str) -> SoundCue { SoundCue { name: name.clone(), source: 0u8, relative: true } }
+
+/// Draws one with its corner at `(x, y)`, `time` milliseconds after it stood whole, and says whether it is done.
+priv fn PopUp.draw(mut t: PopUp, mut mesh: HudMesh, sw: f32, sh: f32, sc: f32, x: i32, y: i32, time: i64, stay: f64, mut heard: Vec<SoundCue>, reg: BakedRegistry) -> bool {
+    if t.changed { t.since = time; t.changed = false }
+    let (wide, _) = t.size(reg)
+    if wide == 160 { t.ground(mut mesh, sw, sh, sc, x, y, 0, 0, 160, 32) } else {
+        // A wide one is the same ground with its middle laid again and again, in three rows.
+        let rows: [(i32, i32, i32); 2] = [(0, 0, 28), (28, 28, 4)]
+        for row in rows {
+            let (v, down, tall) = row
+            let left = if v == 0 { 20 } else { 5 }
+            let right = if wide - left < 60 { wide - left } else { 60 }
+            t.ground(mut mesh, sw, sh, sc, x, y + down, 0, v, left, tall)
+            let at = left
+            while at < wide - right {
+                let part = if wide - at - right < 64 { wide - at - right } else { 64 }
+                t.ground(mut mesh, sw, sh, sc, x + at, y + down, 32, v, part, tall)
+                at += 64
+            }
+            t.ground(mut mesh, sw, sh, sc, x + wide - right, y + down, 160 - right, v, right, tall)
+        }
+    }
+    let up = (time - t.since).to_f64()
+    if t.kind == POP_UP_SYSTEM {
+        t.words(mut mesh, sw, sh, sc, x + 18, y + (if t.message.is_empty() { 12 } else { 7 }), t.title, 0xffff00u32, 1.0f32, reg)
+        if !t.message.is_empty() { t.words(mut mesh, sw, sh, sc, x + 18, y + 18, t.message, 0xffffffu32, 1.0f32, reg) }
+        return up >= 5_000.0 * stay
+    }
+    if t.kind == POP_UP_RECIPES {
+        if t.items.len() == 0u64 { return true }
+        t.words(mut mesh, sw, sh, sc, x + 30, y + 7, ui_lang(reg, "recipe.toast.title"), 0x500050u32, 1.0f32, reg)
+        t.words(mut mesh, sw, sh, sc, x + 30, y + 18, ui_lang(reg, "recipe.toast.description"), 0u32, 1.0f32, reg)
+        let count = t.items.len().to_f64()
+        let each = 5_000.0 * stay / count
+        let turn = (time.to_f64() / (if each > 1.0 { each } else { 1.0 })).to_i64().to_u64() % t.items.len()
+        let (made_on, makes) = t.items[turn]
+        push_slot_item_with_count(mut mesh.vertices, mut mesh.indices, sw, sh, sc * 0.6f32, (x.to_f32() + 6.6f32) * sc, (y.to_f32() + 6.6f32) * sc, one_of(made_on), reg)
+        push_slot_item_with_count(mut mesh.vertices, mut mesh.indices, sw, sh, sc, (x + 16).to_f32() * sc, (y + 16).to_f32() * sc, one_of(makes), reg)
+        return up >= 5_000.0 * stay
+    }
+    let ink = if t.frame == 1 { 0xff88ffu32 } else { 0xffff00u32 }
+    let name = ui_lang(reg, if t.frame == 1 { "advancements.toast.challenge" } else if t.frame == 2 { "advancements.toast.goal" } else { "advancements.toast.task" })
+    let lines = wrap_text(translate_chat_line(t.title, reg.lang_en_us), 125, false, reg)
+    if lines.len() == 1u64 {
+        t.words(mut mesh, sw, sh, sc, x + 30, y + 7, name, ink, 1.0f32, reg)
+        t.words(mut mesh, sw, sh, sc, x + 30, y + 18, lines[0u64], 0xffffffu32, 1.0f32, reg)
+    } else {
+        // A long title takes the place of the first line after a second and a half.
+        let part = std.f32.min((1_500i64 - time).abs().to_f32() / 300.0f32, 1.0f32)
+        if time < 1_500i64 { t.words(mut mesh, sw, sh, sc, x + 30, y + 11, name, ink, std.f32.floor(part * 255.0f32) / 255.0f32, reg) }
+        else {
+            let count = lines.len().to_u32().to_i32()
+            for l in 0u64..lines.len() { t.words(mut mesh, sw, sh, sc, x + 30, y + 16 - count * 9 / 2 + l.to_u32().to_i32() * 9, lines[l], 0xffffffu32, std.f32.floor(part * 252.0f32) / 255.0f32, reg) }
+        }
+    }
+    if !t.played && time > 0i64 {
+        t.played = true
+        if t.frame == 1 { heard.push(notice_sound("ui.toast.challenge_complete")) }
+    }
+    if t.items.len() > 0u64 { push_slot_item_with_count(mut mesh.vertices, mut mesh.indices, sw, sh, sc, (x + 16).to_f32() * sc, (y + 16).to_f32() * sc, one_of(t.items[0u64].1), reg) }
+    time.to_f64() >= 5_000.0 * stay
+}
+
+/// Without its count, which a notice does not write.
+priv fn one_of(item: ContainerSlotItem) -> ContainerSlotItem {
+    let one = item
+    if one.count > 1 { one.count = 1 }
+    one
+}
+
+priv fn PopUp.ground(t: PopUp, mut mesh: HudMesh, sw: f32, sh: f32, sc: f32, x: i32, y: i32, u: i32, v: i32, w: i32, h: i32) {
+    push_sprite_rect(mut mesh.vertices, mut mesh.indices, sw, sh, x.to_f32() * sc, y.to_f32() * sc, w.to_f32() * sc, h.to_f32() * sc,
+        GROUND_X + t.kind.to_u32() * 160u32 + u.to_u32(), GROUND_Y + v.to_u32(), w.to_u32(), h.to_u32(), 1.0f32)
+}
+
+priv fn PopUp.words(t: PopUp, mut mesh: HudMesh, sw: f32, sh: f32, sc: f32, x: i32, y: i32, text: str, rgb: u32, alpha: f32, reg: BakedRegistry) {
+    push_mc_text(mut mesh.vertices, mut mesh.indices, sw, sh, x.to_f32() * sc, y.to_f32() * sc, sc, text,
+        ((rgb >> 16u32) & 255u32).to_f32() / 255.0f32, ((rgb >> 8u32) & 255u32).to_f32() / 255.0f32, (rgb & 255u32).to_f32() / 255.0f32, alpha, false, reg)
+}
+
+pub fn blit_pop_ups(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, mut dst: [u8]) {
+    for i in 0u32..3u32 {
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/toast/${GROUNDS[i.to_u64()]}.png") is .Some(img) {
+            blit_sprite_exact(mut dst, GROUND_X + i * 160u32, GROUND_Y, 160u32, 32u32, img)
+        }
+    }
+}
+
+/// What the server has said of one advancement that shows itself when it is made.
+struct Advancement {
+    title: str = ""
+    icon: ContainerSlotItem = ContainerSlotItem.empty()
+    frame: i32 = 0
+    told: bool = false
+    /// It is made when each list has one that is.
+    needs: Vec<Vec<str>> = []
+}
+
+pub struct Advancements { all: Map<str, Advancement> = Map.new() }
+
+/// `ClientboundUpdateAdvancementsPacket`: the advancements there are, those gone, and how far the player is with each.
+/// Those made since the first message, which starts over, are announced.
+/// @derived net/minecraft/client/multiplayer/ClientAdvancements.update & net/minecraft/advancements/Advancement.read & net/minecraft/advancements/DisplayInfo.fromNetwork & net/minecraft/advancements/AdvancementProgress.isDone
+pub fn Advancements.learn(mut a: Advancements, raw: [u8], mut up: PopUps) fails { NetError } {
+    let (reset, p) = mc_read_u8(raw, 0u64)?
+    if reset != 0u8 { a.all = Map.new() }
+    let (count, p) = wire_count(raw, p)?
+    for _ in 0u64..count {
+        let (id, p1) = mc_read_string(raw, p)?
+        let (parent, p2) = mc_read_u8(raw, p1)?
+        p = p2
+        if parent != 0u8 { p = mc_read_string(raw, p)?.1 }
+        let one = Advancement {}
+        let (display, p3) = mc_read_u8(raw, p)?
+        p = p3
+        if display != 0u8 {
+            let (title, d1) = extract_network_nbt_text(raw, p)?
+            let (_, d2) = extract_network_nbt_text(raw, d1)?
+            let (icon, d3) = mc_read_wire_slot_1211(raw, d2)?
+            let (frame, d4) = mc_read_varint(raw, d3)?
+            let (flags, d5) = mc_read_i32_be(raw, d4)?
+            p = if flags & 1 != 0 { mc_read_string(raw, d5)?.1 } else { d5 }
+            p += 8u64
+            one = Advancement { title, icon, frame, told: flags & 2 != 0 }
+        }
+        let (lists, p4) = wire_count(raw, p)?
+        p = p4
+        for _ in 0u64..lists {
+            let (any, p5) = wire_count(raw, p)?
+            p = p5
+            let of: Vec<str> = []
+            for _ in 0u64..any { let (name, next) = mc_read_string(raw, p)?; of.push(name); p = next }
+            one.needs.push(move of)
+        }
+        p += 1u64
+        a.all.insert(id, move one)
+    }
+    let (gone, p6) = wire_count(raw, p)?
+    p = p6
+    for _ in 0u64..gone { let (id, next) = mc_read_string(raw, p)?; let _ = a.all.remove(id); p = next }
+    let (with, p7) = wire_count(raw, p)?
+    p = p7
+    for _ in 0u64..with {
+        let (id, p8) = mc_read_string(raw, p)?
+        let (parts, p9) = wire_count(raw, p8)?
+        p = p9
+        let made: Vec<str> = []
+        for _ in 0u64..parts {
+            let (name, q1) = mc_read_string(raw, p)?
+            let (done, q2) = mc_read_u8(raw, q1)?
+            p = if done != 0u8 { made.push(name); q2 + 8u64 } else { q2 }
+        }
+        let .Some(one) = a.all.get_view(id) else { continue }
+        if reset == 0u8 && one.told && one.is_made(made.view_of()) {
+            up.add(PopUp { kind: POP_UP_ADVANCEMENT, title: one.title.clone(), frame: one.frame, items: [(ContainerSlotItem.empty(), one.icon)] })
+        }
+    }
+}
+
+priv fn wire_count(raw: [u8], at: u64) -> (u64, u64) fails { NetError } {
+    let (n, next) = mc_read_varint(raw, at)?
+    if n < 0 || n.to_u64() > raw.len() { fail .InvalidLength }
+    (n.to_u64(), next)
+}
+
+/// @derived net/minecraft/advancements/AdvancementRequirements.test
+priv fn Advancement.is_made(a: Advancement, made: [str]) -> bool {
+    for i in 0u64..a.needs.len() {
+        let any = false
+        for j in 0u64..a.needs[i].len() { for k in 0u64..made.len() { if made[k] == a.needs[i][j] { any = true } } }
+        if !any { return false }
+    }
+    a.needs.len() > 0u64
+}
+
+/// One notice a country's law asks for, in minutes of play.
+struct Regional { delay: i64 = 0i64, period: i64 = 0i64, title: str = "", message: str = "" }
+
+/// The notices of `regional_compliancies.json` for the country the computer is set to, each at its own times.
+pub struct RegionalNotices {
+    all: Vec<Regional> = []
+    /// Minutes of play the last look was at, and how far apart looks are.
+    elapsed: i64 = 0i64
+    apart: i64 = 0i64
+}
+
+/// `country` is its three letters, as in `KOR`.
+/// @derived net/minecraft/client/PeriodicNotificationManager.prepare & .apply & .calculateInitialDelay & .calculateOptimalPeriod
+pub fn RegionalNotices.of(raw: [u8], country: str) -> RegionalNotices {
+    let n = RegionalNotices {}
+    let all: Vec<Regional> = []
+    let .Ok(_) = try read_regional(std.json.Cursor.new(raw), country, mut all) else { return n }
+    if all.len() == 0u64 { return n }
+    let first = all[0u64].delay
+    for i in 0u64..all.len() {
+        if all[i].period == 0i64 { return n }
+        if all[i].delay == 0i64 { all[i].delay = all[i].period }
+        if i == 0u64 || all[i].delay < first { first = all[i].delay }
+    }
+    let apart = 0i64
+    for i in 0u64..all.len() {
+        let (a, b) = (all[i].delay - first, all[i].period)
+        while b != 0i64 { let rest = a % b; a = b; b = rest }
+        let (c, d) = (apart, a)
+        while d != 0i64 { let rest = c % d; c = d; d = rest }
+        apart = c
+    }
+    n.all = move all
+    n.elapsed = first
+    n.apart = apart
+    n
+}
+
+priv fn read_regional(c: std.json.Cursor, country: str, mut all: Vec<Regional>) -> bool fails { std.json.Bad } {
+    let top = c
+    while top.next_field()? is .Some(land) {
+        if !land.key_eq(country) { continue }
+        let list = land.value
+        while list.next_elem()? is .Some(entry) {
+            let one = Regional {}
+            let fields = entry
+            while fields.next_field()? is .Some(f) {
+                if f.key_eq("delay") { one.delay = f.value.as_i64()? }
+                else if f.key_eq("period") { one.period = f.value.as_i64()? }
+                else if f.key_eq("title") { one.title = f.value.as_str()? }
+                else if f.key_eq("message") { one.message = f.value.as_str()? }
+            }
+            all.push(move one)
+        }
+    }
+    true
+}
+
+/// Shows what is due once the game has run for `minutes`: one notice a look.
+/// @derived net/minecraft/client/PeriodicNotificationManager$NotificationTask.run
+pub fn RegionalNotices.at(mut n: RegionalNotices, minutes: i64, mut up: PopUps, reg: BakedRegistry) {
+    if n.all.len() == 0u64 || n.apart <= 0i64 { return }
+    while n.elapsed <= minutes {
+        let from = n.elapsed
+        n.elapsed += n.apart
+        for i in 0u64..n.all.len() {
+            let one = n.all[i].clone()
+            if from < one.delay { continue }
+            let times = from / one.period
+            if n.elapsed / one.period == times { continue }
+            up.add(PopUp { kind: POP_UP_SYSTEM, title: ui_lang(reg, one.title).replace("%s", "${times}"), message: ui_lang(reg, one.message).replace("%s", "${times}") })
+            break
+        }
+    }
+}

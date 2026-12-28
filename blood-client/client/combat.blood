@@ -1183,6 +1183,23 @@ priv fn apply_world_sync_play_packet(
     false
 }
 
+/// What has been picked up goes: a stack only once all of it is taken, and an experience orb not by this.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleTakeItemEntity
+priv fn take_from(mut world: VoxelWorld, eid: i32, amount: i32) {
+    let .Some(e0) = world.entities.lookup(eid) else { return }
+    let e = e0
+    if e.entity_type == ENTITY_TYPE_EXPERIENCE_ORB { return }
+    if e.entity_type == ENTITY_TYPE_ITEM && e.stack > amount {
+        e.stack -= amount
+        world.entities.insert(eid, e)
+        world.set_entity_variant(eid, shown_item_count(e.stack))
+    } else {
+        let _ = world.entities.remove(eid)
+        let _ = world.entity_lerps.remove(eid)
+    }
+    world.entities_dirty = true
+}
+
 /// Applies Play S2C combat/sync packets (`SetChunkCacheRadius`, `SetEntityMotion`, `HurtAnimation`,
 /// `DamageEvent`, `SetEquipment`) to live client state and tracked remote entities.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
@@ -1429,8 +1446,7 @@ pub fn apply_combat_play_packet(
                 if (try mc_read_varint(raw, p2)) is .Ok((amount, _p3)) {
                     combat.pickup_events += 1u64
                     combat.last_pickup_amount = amount
-                    if world.entities.remove(item_eid).is_some() { world.entities_dirty = true }
-                    let _ = world.entity_lerps.remove(item_eid)
+                    take_from(mut world, item_eid, amount)
                 }
             }
         }
