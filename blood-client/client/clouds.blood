@@ -1,0 +1,146 @@
+/// The clouds over the Overworld: Mojang's `clouds.png` laid out twelve blocks a texel, solid or flat.
+namespace voxel_client
+
+/// How far below a cell's own edge vanilla draws its top and its two far sides.
+priv const CLOUD_LIP: f32 = 0.0009765625f32
+
+/// The blocks a second the clouds drift by, three hundredths a tick.
+pub const CLOUD_DRIFT_A_TICK: f32 = 0.03f32
+
+/// After this many blocks the picture repeats.
+pub const CLOUD_PERIOD: f32 = 3_072.0f32
+
+/// Which clouds are built: the eye's cell, the band of four blocks it is above or below them, the setting and the drift then.
+@derive(Copy)
+pub struct CloudView {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub fancy: bool
+    pub drift: f32
+}
+
+/// Whether other clouds than these must be built.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderClouds
+pub fn CloudView.outdated(built: CloudView, now: CloudView) -> bool {
+    built.x != now.x || built.y != now.y || built.z != now.z || built.fancy != now.fancy || now.drift < built.drift
+}
+
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderClouds
+pub fn CloudView.of(eye: math.Vec3, cloud_height: f32, drift: f32, fancy: bool) -> CloudView {
+    CloudView {
+        x: std.f32.floor((eye.x + drift) / 12.0f32).to_i32(),
+        y: std.f32.floor((cloud_height - eye.y + 0.33f32) / 4.0f32).to_i32(),
+        z: std.f32.floor(eye.z / 12.0f32 + 0.33f32).to_i32(),
+        fancy, drift,
+    }
+}
+
+priv fn cloud_cell_filled(bitmap: [u8], gx: i32, gz: i32) -> bool {
+    let wx = ((gx % 256) + 256) % 256
+    let wz = ((gz % 256) + 256) % 256
+    bitmap[(wz * 256 + wx).to_u64()] != 0u8
+}
+
+/// One face of a cell, its corners anticlockwise as seen from the side it shows, and again from the other when `both`.
+priv fn push_cloud_face(mut mesh: ChunkMesh, facing: u32, light: f32, both: bool, a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32), d: (f32, f32, f32)) {
+    let colour = pack_vertex_color(255u8, 255u8, 255u8, light)
+    let meta = pack_vertex_meta(facing, PASS_TRANSLUCENT, true, 255u8, 0u8) | 128u32
+    let first = mesh.vertices.len().to_u32()
+    for p in [a, b, c, d] { mesh.vertices.push(Vertex { x: p.0, y: p.1, z: p.2, u: 0.0f32, v: 0.0f32, tile_id: TILE_CLOUD_SENTINEL, packed_color: colour, packed_meta: meta }) }
+    for k in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { mesh.indices.push(first + k) }
+    if both { for k in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { mesh.indices.push(first + k) } }
+    mesh.raw_exposed_faces += 1u64
+    mesh.greedy_quads += 1u64
+}
+
+/// The clouds as seen from `eye`, `drift` blocks after they set out: 24 cells back from its own to 39 ahead, or from 32
+/// back to 31 ahead when flat. Vanilla draws them first for depth alone, so one seen through another never shows; here the
+/// nearest come first, which leaves the same.
+/// @derived net/minecraft/client/renderer/LevelRenderer.buildClouds & renderClouds
+pub fn build_vanilla_clouds_mesh(clouds_bitmap: [u8], eye: math.Vec3, cloud_height: f32, drift: f32, fancy: bool) -> ChunkMesh {
+    let mesh = ChunkMesh.empty()
+    if clouds_bitmap.len() < 65_536u64 { return mesh }
+    let at = CloudView.of(eye, cloud_height, drift, fancy)
+    let low = cloud_height + 0.33f32
+    let back: i32 = if fancy { -24i32 } else { -32i32 }
+    let ahead: i32 = if fancy { 39i32 } else { 31i32 }
+    // Inside a cloud nothing hides the walls between its cells.
+    let within = fancy && at.y == -1 && cloud_cell_filled(clouds_bitmap, at.x, at.z)
+    for far in 0i32..=78i32 {
+        for dx in -far..=far {
+            if dx < back || dx > ahead { continue }
+            let across = far - dx.abs()
+            for side in 0i32..(if across == 0i32 { 1i32 } else { 2i32 }) {
+                let dz = if side == 0i32 { across } else { -across }
+                if dz < back || dz > ahead { continue }
+                let gx = at.x + dx
+                let gz = at.z + dz
+                if !cloud_cell_filled(clouds_bitmap, gx, gz) { continue }
+                let x0 = gx.to_f32() * 12.0f32 - drift
+                let z0 = gz.to_f32() * 12.0f32 - 3.96f32
+                let x1 = x0 + 12.0f32
+                let z1 = z0 + 12.0f32
+                if !fancy {
+                    if at.y >= 0i32 {
+                        push_cloud_face(mut mesh, 1u32, 1.0f32, false, (x0, low, z1), (x0, low, z0), (x1, low, z0), (x1, low, z1))
+                    } else {
+                        push_cloud_face(mut mesh, 1u32, 1.0f32, false, (x0, low, z0), (x0, low, z1), (x1, low, z1), (x1, low, z0))
+                    }
+                    continue
+                }
+                let high = low + 4.0f32
+                let own = within && far == 0i32
+                if at.y >= -1i32 { push_cloud_face(mut mesh, 1u32, 0.7f32, own, (x0, low, z1), (x0, low, z0), (x1, low, z0), (x1, low, z1)) }
+                if at.y <= 1i32 { push_cloud_face(mut mesh, 0u32, 1.0f32, own, (x0, high - CLOUD_LIP, z0), (x0, high - CLOUD_LIP, z1), (x1, high - CLOUD_LIP, z1), (x1, high - CLOUD_LIP, z0)) }
+                let (xe, ze) = (x1 - 12.0f32 * CLOUD_LIP, z1 - 12.0f32 * CLOUD_LIP)
+                if dx >= 0i32 && (within || !cloud_cell_filled(clouds_bitmap, gx - 1i32, gz)) {
+                    push_cloud_face(mut mesh, 3u32, 0.9f32, own, (x0, high, z0), (x0, low, z0), (x0, low, z1), (x0, high, z1))
+                }
+                if dx < 16i32 && (within || !cloud_cell_filled(clouds_bitmap, gx + 1i32, gz)) {
+                    push_cloud_face(mut mesh, 2u32, 0.9f32, own, (xe, high, z1), (xe, low, z1), (xe, low, z0), (xe, high, z0))
+                }
+                if dz >= 0i32 && (within || !cloud_cell_filled(clouds_bitmap, gx, gz - 1i32)) {
+                    push_cloud_face(mut mesh, 5u32, 0.8f32, own, (x1, high, z0), (x1, low, z0), (x0, low, z0), (x0, high, z0))
+                }
+                if dz < 16i32 && (within || !cloud_cell_filled(clouds_bitmap, gx, gz + 1i32)) {
+                    push_cloud_face(mut mesh, 4u32, 0.8f32, own, (x0, high, ze), (x0, low, ze), (x1, low, ze), (x1, high, ze))
+                }
+            }
+        }
+    }
+    mesh
+}
+
+/// How far the clouds have drifted since the client met its level.
+pub fn VoxelWorld.cloud_drift(world: VoxelWorld) -> f32 {
+    let far = world.anim_ticks * CLOUD_DRIFT_A_TICK
+    far - std.f32.floor(far / CLOUD_PERIOD) * CLOUD_PERIOD
+}
+
+/// Keeps the clouds of the Overworld around the eye, and says how far they have drifted since they were built.
+/// @derived net/minecraft/client/renderer/LevelRenderer.renderClouds
+pub fn VoxelWorld.keep_clouds(mut world: VoxelWorld, clouds_bitmap: [u8], eye: math.Vec3, drift: f32) -> f32
+    needs { WgpuHost }
+{
+    if !dim_has_clouds(world.dimension) {
+        if world.clouds_active {
+            world.clouds_active = false
+            world.clouds_tris = 0u64
+            let _ = WgpuHost.clear_mesh_slot(CLOUDS_GPU_SLOT)
+        }
+        return 0.0f32
+    }
+    let now = CloudView.of(eye, CLOUD_HEIGHT, drift, world.clouds_fancy)
+    if !world.clouds_active || world.cloud_view.outdated(now) {
+        let mesh = build_vanilla_clouds_mesh(clouds_bitmap, eye, CLOUD_HEIGHT, drift, world.clouds_fancy)
+        world.clouds_tris = mesh.indices.len() / 3u64
+        upload_or_clear_slot(CLOUDS_GPU_SLOT, mesh)
+        world.clouds_active = true
+        world.cloud_view = now
+    }
+    drift - world.cloud_view.drift
+}
+
+/// `DimensionSpecialEffects.OverworldEffects`: how high the clouds hang.
+pub const CLOUD_HEIGHT: f32 = 192.0f32
