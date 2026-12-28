@@ -10,7 +10,7 @@ const MIDDLE = [8.5, 65, 8.5]; // where the asked entity stands
 const PLAIN = /^(standing|in the main hand$)/; // how a thing is asked first: what is wrong here is wrong in every other case too
 const UNLIT = /^(eyes|energy_swirl|entity_translucent_emissive|beacon_beam|lightning|dragon_|end_portal|end_gateway)/;
 export const SHADED = /^(entity_(?!alpha|shadow|glint)|item_entity|armor_cutout|breeze_wind)/; // the shaders that mix two lights by the normal
-const BLENDED = /translucent|breeze_wind|energy_swirl|eyes|beacon_beam|shadow|lightning/;
+const BLENDED = /translucent|entity_no_outline|^text|breeze_wind|energy_swirl|eyes|beacon_beam|shadow|lightning/;
 
 interface Quad { pos: number[]; look: Float32Array /* 16 points of r g b a, before light */; sky: number; blk: number; seen: boolean; blended: boolean; from: string; texture: string; known: boolean; shade?: number /* how much light its normal takes */; used?: boolean }
 
@@ -25,7 +25,7 @@ export const compareBlockEntities = (said: Buffer, ours: Buffer, report: Report,
 export const compareHands = (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => compareDrawn(said, ours, report, jar, how, 1);
 
 /** Skips one case's quads, so the names at the end can be read first. */
-function skip(r: Reader) { for (let n = r.i32(); n > 0; n--) { r.at += 9; const looks = r.u8(); r.at += looks * 8 + 40; } }
+function skip(r: Reader) { for (let n = r.i32(); n > 0; n--) { r.at += 9; const looks = r.u8(); r.at += looks * 8 + 80; } }
 
 export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar: () => Jar, how?: Buffer, meshes = 2) {
   const steps = how ? readHow(how) : null;
@@ -59,7 +59,7 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
       if (PLAIN.test(kind)) known.add(what);
       report.wrong(`${name}/${check}`, PLAIN.test(kind) || known.has(what) ? what : `${kind}: ${what}`, thing, `${kind}: ${detail}`);
     };
-    const visible = piled(theirs.filter((q) => q.seen)), drawn = piled(own.filter((q) => q.seen));
+    const visible = piled(theirs.filter((q) => q.seen && shimmers(q, theirs))), drawn = piled(own.filter((q) => q.seen));
     if (visible.length > 0 && drawn.length === 0) {
       for (const check of ["shape", "colour", "light"]) wrong(check, `not drawn at all (${renderer})`, `${visible.length} quads, ours none`);
       continue;
@@ -112,7 +112,7 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
     const looks: { rgba: number; ou: number; ov: number; blk: number; sky: number }[] = [];
     for (let k = s.u8(); k > 0; k--) looks.push({ rgba: s.u32(), ou: s.u8(), ov: s.u8(), blk: s.u8(), sky: s.u8() });
     const pos: number[] = [], uv: number[] = [];
-    for (let k = 0; k < 4; k++) { for (let c = 0; c < 3; c++) pos.push(s.i16() / 1024); uv.push(s.i16() / 8192, s.i16() / 8192); }
+    for (let k = 0; k < 4; k++) { for (let c = 0; c < 3; c++) pos.push(s.i32() / 1024); uv.push(s.i32() / 8192, s.i32() / 8192); }
     const from = /^(LivingEntityRenderer\.render|\?)$/.test(source) ? renderer : source;
     const path = texture.startsWith("sprite:") ? `textures/${texture.slice(7)}.png` : texture;
     const picture = (path && (jar.picture(path) ?? jar.picture(path.replace("textures/", "textures/painting/")))) || null;
@@ -236,11 +236,19 @@ function difference(t: Quad, q: Quad, map: number[]) {
   return points ? sum / points : 0;
 }
 
+const isGlint = (q: Quad) => q.from.startsWith("enchantment glint");
+/** Vanilla's shimmer lands only at the depth of what is drawn already: over a quad that shows nothing it shows nothing. */
+function shimmers(q: Quad, all: Quad[]) {
+  if (!isGlint(q)) return true;
+  const under = all.filter((u) => !isGlint(u) && corners(u.pos, q.pos));
+  return under.length === 0 || under.some((u) => u.seen);
+}
+
 /** Quads drawn in one place, later ones over earlier: a banner's colours over its cloth, a villager's coat over the villager. */
 function piled(quads: Quad[]): Quad[] {
   const out: Quad[] = [];
   for (const q of quads) {
-    const under = q.from.startsWith("enchantment glint") ? undefined : out.find((u) => !u.from.startsWith("enchantment glint") && Math.abs(u.pos[0]! + u.pos[3]! + u.pos[6]! + u.pos[9]! - q.pos[0]! - q.pos[3]! - q.pos[6]! - q.pos[9]!) < 4 * POSITION && corners(u.pos, q.pos));
+    const under = isGlint(q) ? undefined : out.find((u) => !isGlint(u) && Math.abs(u.pos[0]! + u.pos[3]! + u.pos[6]! + u.pos[9]! - q.pos[0]! - q.pos[3]! - q.pos[6]! - q.pos[9]!) < 4 * POSITION && corners(u.pos, q.pos));
     if (!under) { out.push(q); continue; }
     const at = places(corners(under.pos, q.pos)!);
     let shows = 0;

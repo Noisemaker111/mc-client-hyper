@@ -32,7 +32,7 @@ struct Uniforms {
   cam_up: vec4<f32>, // w: 1 for fog measured as a cylinder, 0 as a sphere
   atlas_info: vec4<f32>,
   light_vp: mat4x4<f32>,
-  shadow_params: vec4<f32>, // map size, block light flicker, strength, brightness setting
+  shadow_params: vec4<f32>, // how far the clouds have drifted since they were built, block light flicker, strength, brightness setting
   fog_color: vec4<f32>, // w: the dimension
   sky_zenith: vec4<f32>, // w: the darkness effect's pulse
   sky_cycle: vec4<f32>, // sky light, 1 where a sky is drawn + 2 in a flash of lightning, stars, moon phase
@@ -385,7 +385,8 @@ fn world_light(sky: f32, blk: f32, whole: bool) -> vec3<f32> {
 }
 @vertex fn vs_main(v: VIn) -> VOut {
   var o: VOut;
-  o.clip = u.vp * vec4<f32>(v.pos, 1.0);
+  let pos = v.pos - vec3<f32>(select(0.0, u.shadow_params.x, (v.packed_tm & 4095u) == 4095u), 0.0, 0.0);
+  o.clip = u.vp * vec4<f32>(pos, 1.0);
   // Raw without direct marks a tile-local quad the cutout pass culls from behind (`META_CULL_BACK`).
   let r16 = (v.packed_tm >> 16u) & 1u;
   let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, r16 != 0u);
@@ -395,7 +396,7 @@ fn world_light(sky: f32, blk: f32, whole: bool) -> vec3<f32> {
   o.tile_id = select(t12, 0xfffffffeu, t12 == 4095u);
   o.tint_rgb = vec3<f32>(f32(v.packed_color & 255u), f32((v.packed_color >> 8u) & 255u), f32((v.packed_color >> 16u) & 255u)) / 255.0;
   o.shade_ao = f32((v.packed_color >> 24u) & 255u) / 255.0;
-  o.world_pos = v.pos;
+  o.world_pos = pos;
   let ndir = (v.packed_tm >> 12u) & 7u;
   let d15 = (v.packed_tm >> 15u) & 1u;
   let culled = r16 & (1u - d15);
@@ -487,7 +488,7 @@ fn sample_sun_shadow(f: VOut) -> f32 {
   let cuv = clamp(suv, vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
   let bias = clamp(0.00055 + (1.0 - max(ndotl, 0.0)) * 0.0012, 0.0003, 0.003);
   let ref_z = clamp(lndc.z - bias, 0.0, 1.0);
-  let texel = 1.0 / max(u.shadow_params.x, 512.0);
+  let texel = 1.0 / 2048.0;
   var acc: f32 = 0.0;
   acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>(-texel, -texel), ref_z);
   acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( 0.0,   -texel), ref_z);

@@ -854,10 +854,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         return 12u8
     }
 
-    // Build & upload authentic 3D Vanilla Fancy Clouds from `environment/clouds.png` at Y = 192.0 (Overworld only!).
-    if dim_has_clouds(active_dim) {
-        world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.33f32, (live_world_age % 102_400i64).to_f32() * 0.03f32)
-    }
+    let _ = world.keep_clouds(assets.clouds_bitmap.view_of(), cam.position, (live_world_age % 102_400i64).to_f32() * CLOUD_DRIFT_A_TICK)
     let stats = world.aggregate_stats()
 
     // Raycast from camera eye for authentic wireframe block selection (and optional live crack stage overlay).
@@ -1295,7 +1292,6 @@ priv fn run_interactive_window_client(
 
     let world = VoxelWorld.new()
     world.learn_colliders(assets.registry)
-    world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), 0.0f32, 0.0f32, 192.33f32, 0.0f32)
     let phys = PlayerPhysics.new(math.Vec3.new(0.5f32, 72.0f32, 0.5f32), false)
     let cam = Camera.look_at(phys.eye_pos(), math.Vec3.new(8.5f32, 72.0f32, 8.5f32), width, height)
     let placed_from_server = false
@@ -1549,13 +1545,8 @@ priv fn run_interactive_window_client(
         let rd_chunks = if conn.view_distance >= 2u8 && conn.view_distance <= 32u8 { conn.view_distance.to_u32() } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
         world.draw_radius_chunks = rd_chunks.to_i32()
         let use_shadows = false
-        if dim_has_clouds(world.dimension) && !world.clouds_active {
-            world.upload_vanilla_clouds(assets.clouds_bitmap.view_of(), cam.position.x, cam.position.z, 192.33f32, (conn.world_age % 102_400i64).to_f32() * 0.03f32)
-        } else if !dim_has_clouds(world.dimension) && world.clouds_active {
-            world.clouds_active = false
-            world.clouds_tris = 0u64
-            let _ = WgpuHost.clear_mesh_slot(CLOUDS_GPU_SLOT)
-        }
+        let cloud_drift = world.cloud_drift()
+        let cloud_shift = world.keep_clouds(assets.clouds_bitmap.view_of(), cam.position, cloud_drift)
 
         if now - last_fx_ns >= 50_000_000u64 {
             last_fx_ns = now; let (w_bytes, w_cols, _w_snow) = build_weather_instances(world, assets.registry, cam.position.x, cam.position.y, cam.position.z, conn.rain_level, false); let _ = WgpuHost.upload_instances(UNIT_MESH_WEATHER, w_bytes.view_of(), w_cols)
@@ -1636,6 +1627,7 @@ priv fn run_interactive_window_client(
         eye_clock.see_lightning(now, bolts.view_of())
         let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, water_ticks: eye_clock.water_ticks, player_age: (eye_clock.age).to_f32(), flicker: eye_clock.flicker, air: .Some(world.air_around(cam.position)), water_fog: eye_clock.water_colour(now, eye_bi, is_water_state(eye_blk)), flash: eye_clock.flash }
         let frame = frame_sky(cam, moment)
+        frame.cloud_shift = cloud_shift
         frame.atmo.shadow_strength = 0.0f32
         let uni = frame_uniforms(cam, moment, frame, anim_time_sec)
         let prc = WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
