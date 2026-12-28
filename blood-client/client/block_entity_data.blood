@@ -1,0 +1,137 @@
+/// What a server says a block entity holds: a banner's patterns, a pot's sherds, the food on a campfire, the mob in a spawner.
+namespace voxel_client
+
+/// Every banner pattern the game draws besides the plain one, by the name of its texture.
+/// @derived net/minecraft/world/level/block/entity/BannerPatterns & assets/minecraft/textures/entity/banner
+pub const BANNER_PATTERNS: [str; 42] = ["border", "bricks", "circle", "creeper", "cross", "curly_border", "diagonal_left", "diagonal_right", "diagonal_up_left", "diagonal_up_right", "flow", "flower", "globe", "gradient", "gradient_up", "guster", "half_horizontal", "half_horizontal_bottom", "half_vertical", "half_vertical_right", "mojang", "piglin", "rhombus", "skull", "small_stripes", "square_bottom_left", "square_bottom_right", "square_top_left", "square_top_right", "straight_cross", "stripe_bottom", "stripe_center", "stripe_downleft", "stripe_downright", "stripe_left", "stripe_middle", "stripe_right", "stripe_top", "triangle_bottom", "triangle_top", "triangles_bottom", "triangles_top"]
+
+/// The sherds a pot can be made of, by what comes before `_pottery_sherd`.
+/// @derived net/minecraft/world/level/block/entity/DecoratedPotPatterns
+pub const POTTERY_SHERDS: [str; 23] = ["angler", "archer", "arms_up", "blade", "brewer", "burn", "danger", "explorer", "flow", "friend", "guster", "heart", "heartbreak", "howl", "miner", "mourner", "plenty", "prize", "scrape", "sheaf", "shelter", "skull", "snort"]
+
+/// `minecraft:entity_type` in registry order.
+/// @derived net/minecraft/world/entity/EntityType
+priv const ENTITY_TYPE_NAMES: str = "allay area_effect_cloud armadillo armor_stand arrow axolotl bat bee blaze block_display boat bogged breeze breeze_wind_charge camel cat cave_spider chest_boat chest_minecart chicken cod command_block_minecart cow creeper dolphin donkey dragon_fireball drowned egg elder_guardian end_crystal ender_dragon ender_pearl enderman endermite evoker evoker_fangs experience_bottle experience_orb eye_of_ender falling_block firework_rocket fox frog furnace_minecart ghast giant glow_item_frame glow_squid goat guardian hoglin hopper_minecart horse husk illusioner interaction iron_golem item item_display item_frame ominous_item_spawner fireball leash_knot lightning_bolt llama llama_spit magma_cube marker minecart mooshroom mule ocelot painting panda parrot phantom pig piglin piglin_brute pillager polar_bear potion pufferfish rabbit ravager salmon sheep shulker shulker_bullet silverfish skeleton skeleton_horse slime small_fireball sniffer snow_golem snowball spawner_minecart spectral_arrow spider squid stray strider tadpole text_display tnt tnt_minecart trader_llama trident tropical_fish turtle vex villager vindicator wandering_trader warden wind_charge witch wither wither_skeleton wither_skull wolf zoglin zombie zombie_horse zombie_villager zombified_piglin player fishing_bobber"
+
+/// One value of an NBT tree: a number, a text, a list, or named children.
+/// @derived net/minecraft/nbt/Tag
+pub struct NbtTag {
+    pub number: f64 = 0.0
+    pub text: str = ""
+    pub names: Vec<str> = []
+    pub items: Vec<NbtTag> = []
+}
+
+/// @derived net/minecraft/nbt/CompoundTag.get
+pub fn NbtTag.child(tag: NbtTag, name: str) -> Option<NbtTag> {
+    for i in 0u64..tag.names.len() { if tag.names[i] == name { return .Some(tag.items[i].clone()) } }
+    .None
+}
+
+pub fn NbtTag.child_text(tag: NbtTag, name: str) -> str {
+    if tag.child(name) is .Some(c) { return strip_mc_namespace(c.text) }
+    ""
+}
+
+pub fn NbtTag.child_number(tag: NbtTag, name: str, otherwise: f64) -> f64 {
+    if tag.child(name) is .Some(c) { return c.number }
+    otherwise
+}
+
+/// @derived net/minecraft/nbt/TagTypes
+priv fn read_nbt_payload(buf: [u8], pos: u64, kind: u8, depth: u32) -> (NbtTag, u64) fails { NetError } {
+    if depth > 64u32 { fail .InvalidNbt }
+    let tag = NbtTag {}
+    if kind == 8u8 {
+        let (text, end) = read_nbt_u16_str(buf, pos)?
+        tag.text = text
+        return (tag, end)
+    }
+    if kind == 9u8 {
+        let (each, p1) = mc_read_u8(buf, pos)?
+        let (count, p2) = mc_read_i32_be(buf, p1)?
+        if count < 0 { fail .InvalidNbt }
+        let at = p2
+        for _ in 0i32..count {
+            let (item, next) = read_nbt_payload(buf, at, each, depth + 1u32)?
+            tag.items.push(item)
+            at = next
+        }
+        return (tag, at)
+    }
+    if kind == 10u8 {
+        let at = pos
+        loop {
+            let (each, p1) = mc_read_u8(buf, at)?
+            if each == 0u8 { return (tag, p1) }
+            let (name, p2) = read_nbt_u16_str(buf, p1)?
+            let (item, next) = read_nbt_payload(buf, p2, each, depth + 1u32)?
+            tag.names.push(name)
+            tag.items.push(item)
+            at = next
+        }
+    }
+    let end = skip_nbt_value(buf, pos, kind)?
+    if kind == 1u8 { let (v, _) = mc_read_u8(buf, pos)?; tag.number = (if v > 127u8 { v.to_i32() - 256 } else { v.to_i32() }).to_f64() }
+    if kind == 2u8 { let (v, _) = mc_read_i16_be(buf, pos)?; tag.number = v.to_i32().to_f64() }
+    if kind == 3u8 { let (v, _) = mc_read_i32_be(buf, pos)?; tag.number = v.to_f64() }
+    if kind == 4u8 { let (v, _) = mc_read_i64_be(buf, pos)?; tag.number = v.to_f64() }
+    if kind == 5u8 { let (v, _) = mc_read_u32_be(buf, pos)?; tag.number = f32.from_bits(v).to_f64() }
+    if kind == 6u8 { let (v, _) = mc_read_u64_be(buf, pos)?; tag.number = f64.from_bits(v) }
+    (tag, end)
+}
+
+/// A nameless root compound, or nothing at all, as 1.20.2 and later send it.
+/// @derived net/minecraft/network/FriendlyByteBuf.readNbt
+pub fn read_network_nbt(buf: [u8], pos: u64) -> (NbtTag, u64) fails { NetError } {
+    let (kind, p1) = mc_read_u8(buf, pos)?
+    if kind == 0u8 { return (NbtTag {}, p1) }
+    if kind != 10u8 { fail .InvalidNbt }
+    read_nbt_payload(buf, p1, kind, 0u32)?
+}
+
+/// What one block entity holds that shows.
+pub struct BlockEntityData {
+    /// A banner's layers over its own colour: the pattern's place in `BANNER_PATTERNS`, or -1 for the plain one, and its dye.
+    pub patterns: Vec<(i32, u8)> = []
+    /// The back, left, right and front of a pot: a place in `POTTERY_SHERDS`, or -1 for a plain brick.
+    pub sherds: [i32; 4] = [-1; 4]
+}
+
+priv fn index_of(names: [str], name: str) -> i32 {
+    for i in 0u64..names.len() { if names[i] == name { return i.to_i32() } }
+    -1
+}
+
+/// @derived net/minecraft/world/level/block/entity/BannerPatternLayers.CODEC & PotDecorations.CODEC
+pub fn read_block_entity_data(tag: NbtTag) -> BlockEntityData {
+    let data = BlockEntityData {}
+    if tag.child("patterns") is .Some(layers) {
+        for i in 0u64..layers.items.len() {
+            let layer = layers.items[i]
+            let name = layer.child_text("pattern")
+            // A pattern written out in place names its texture itself.
+            if layer.child("pattern") is .Some(own) && own.names.len() > 0u64 { name = own.child_text("asset_id") }
+            let at = index_of(BANNER_PATTERNS, name)
+            let dye = index_of(DYE_NAMES, layer.child_text("color"))
+            if (at >= 0 || name == "base") && dye >= 0 { data.patterns.push((at, dye.to_u8())) }
+        }
+    }
+    if tag.child("sherds") is .Some(sides) {
+        for i in 0u64..(if sides.items.len() < 4u64 { sides.items.len() } else { 4u64 }) {
+            data.sherds[i] = index_of(POTTERY_SHERDS, strip_mc_namespace(sides.items[i].text).replace("_pottery_sherd", ""))
+        }
+    }
+    data
+}
+
+/// `ClientboundBlockEntityDataPacket`: where, of which type, and what it holds now.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleBlockEntityData
+pub fn apply_block_entity_data_packet(raw: [u8], mut world: VoxelWorld) -> bool {
+    let .Ok((packed, p1)) = try mc_read_i64_be(raw, 0u64) else { return false }
+    let .Ok((_kind, p2)) = try mc_read_varint(raw, p1) else { return false }
+    let .Ok((tag, _)) = try read_network_nbt(raw, p2) else { return false }
+    world.block_entities.insert(packed.to_u64(), read_block_entity_data(tag))
+    world.entities_dirty = true
+    true
+}

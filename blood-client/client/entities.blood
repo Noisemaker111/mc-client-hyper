@@ -856,23 +856,14 @@ priv fn emit_banner(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, sky8: u8, blk8: u8,
 ) -> u64 {
     let (bname, _) = vanilla_state_to_name_and_variant(state)
-    let on_wall = bname.ends_with("_wall_banner")
-    // States of one banner are consecutive: facing north, south, west, east, or `rotation` 0..15.
-    let off = block_state_offset(state, bname)
-    let wall_yaws: [f32; 4] = [180.0f32, 0.0f32, 90.0f32, 270.0f32]
-    let yaw = if on_wall { wall_yaws[(off % 4u16).to_u64()] } else { off.to_f32() * 22.5f32 }
+    let (on_wall, yaw) = banner_stand(state, bname)
     emit_banner_model(mut verts, mut inds, bname, on_wall, yaw, root, phase, sky8, blk8)
 }
 
 priv fn emit_banner_model(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, on_wall: bool, yaw: f32, root: Pose4, phase: f32, sky8: u8, blk8: u8,
 ) -> u64 {
-    let centre = Pose4.translation(0.5f32, if on_wall { -0.16666667f32 } else { 0.5f32 }, 0.5f32)
-    let turned = root.mul(centre).mul(Pose4.rot_y(-yaw * 0.0174532925f32))
-    let hung = if on_wall { turned.mul(Pose4.translation(0.0f32, -0.3125f32, -0.4375f32)) } else { turned }
-    let pose = hung.mul(Pose4.scaling(0.6666667f32, -0.6666667f32, -0.6666667f32))
-    let swing = (-0.0125f32 + 0.01f32 * std.f32.cos(6.2831853f32 * phase)) * 3.14159265f32
-    let anim = MobAnimPose {}
+    let pose = banner_pose(on_wall, yaw, root)
     let wood: Vec<PartDefinition> = Vec.new()
     wood.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.zero(), cubes: [
         vbox(0.0f32, 42.0f32, -10.0f32, -32.0f32, -1.0f32, 20.0f32, 2.0f32, 2.0f32, 0.0f32),
@@ -882,21 +873,63 @@ priv fn emit_banner_model(
             vbox(44.0f32, 0.0f32, -1.0f32, -30.0f32, -1.0f32, 2.0f32, 42.0f32, 2.0f32, 0.0f32),
         ] })
     }
+    let q = render_layer_definition(mut verts, mut inds, LayerDefinition { uv_scale: 1.0f32, parts: wood }, pose, MobAnimPose {}, SPRITE_BANNER_BASE_X, SPRITE_BANNER_Y, sky8, blk8, false)
+    // `renderPatterns`' base layer: `entity/banner/base.png` in the dye's colour, over the whole flag.
+    q + emit_banner_flag(mut verts, mut inds, pose, phase, (SPRITE_BANNER_PATTERN_X, SPRITE_BANNER_Y), dye_diffuse_rgb(bname), sky8, blk8)
+}
+
+/// Whether a banner hangs on a wall, and which way it faces.
+priv fn banner_stand(state: u16, bname: str) -> (bool, f32) {
+    let on_wall = bname.ends_with("_wall_banner")
+    // States of one banner are consecutive: facing north, south, west, east, or `rotation` 0..15.
+    let off = block_state_offset(state, bname)
+    let wall_yaws: [f32; 4] = [180.0f32, 0.0f32, 90.0f32, 270.0f32]
+    (on_wall, if on_wall { wall_yaws[(off % 4u16).to_u64()] } else { off.to_f32() * 22.5f32 })
+}
+
+/// A banner's space, on its pole or its wall.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.render
+priv fn banner_pose(on_wall: bool, yaw: f32, root: Pose4) -> Pose4 {
+    let centre = Pose4.translation(0.5f32, if on_wall { -0.16666667f32 } else { 0.5f32 }, 0.5f32)
+    let turned = root.mul(centre).mul(Pose4.rot_y(-yaw * 0.0174532925f32))
+    let hung = if on_wall { turned.mul(Pose4.translation(0.0f32, -0.3125f32, -0.4375f32)) } else { turned }
+    hung.mul(Pose4.scaling(0.6666667f32, -0.6666667f32, -0.6666667f32))
+}
+
+/// The flag alone, from the sheet at `at` in a dye's colour, `phase` through its sway.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.renderPatternLayer
+priv fn emit_banner_flag(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, phase: f32, at: (u32, u32), rgb: (u8, u8, u8), sky8: u8, blk8: u8) -> u64 {
+    let swing = (-0.0125f32 + 0.01f32 * std.f32.cos(6.2831853f32 * phase)) * 3.14159265f32
     let flag = LayerDefinition { uv_scale: 1.0f32, parts: [
         PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, -32.0f32, 0.0f32, swing, 0.0f32, 0.0f32), cubes: [
             vbox(0.0f32, 0.0f32, -10.0f32, 0.0f32, -2.0f32, 20.0f32, 40.0f32, 1.0f32, 0.0f32),
         ] },
     ] }
-    let q = render_layer_definition(mut verts, mut inds, LayerDefinition { uv_scale: 1.0f32, parts: wood }, pose, anim, SPRITE_BANNER_BASE_X, SPRITE_BANNER_Y, sky8, blk8, false)
-    // `renderPatterns`' base layer: `entity/banner/base.png` in the dye's colour, over the whole flag.
     let first = verts.len()
-    q += render_layer_definition(mut verts, mut inds, flag, pose, anim, SPRITE_BANNER_PATTERN_X, SPRITE_BANNER_Y, sky8, blk8, false)
-    let (r, g, b) = dye_diffuse_rgb(bname)
+    let q = render_layer_definition(mut verts, mut inds, flag, pose, MobAnimPose {}, at.0, at.1, sky8, blk8, false)
     for i in first..verts.len() {
-        let v = verts[i]
-        let shade = (v.packed_color >> 24u32).to_f32() / 255.0f32
-        verts[i] = Vertex { x: v.x, y: v.y, z: v.z, u: v.u, v: v.v, tile_id: v.tile_id, packed_color: pack_vertex_color(r, g, b, shade), packed_meta: v.packed_meta }
+        verts[i].packed_color = pack_vertex_color(rgb.0, rgb.1, rgb.2, (verts[i].packed_color >> 24u32).to_f32() / 255.0f32)
     }
+    q
+}
+
+/// The patterns a banner bears, one over another on its flag; the first sixteen are drawn.
+/// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.renderPatterns
+priv fn emit_banner_patterns(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, patterns: [(i32, u8)], sky8: u8, blk8: u8,
+) -> u64 {
+    if patterns.len() == 0u64 { return 0u64 }
+    let (bname, _) = vanilla_state_to_name_and_variant(state)
+    if !bname.ends_with("_banner") { return 0u64 }
+    let (on_wall, yaw) = banner_stand(state, bname)
+    let pose = banner_pose(on_wall, yaw, root)
+    let first = verts.len()
+    let q: u64 = 0u64
+    for i in 0u64..(if patterns.len() < 16u64 { patterns.len() } else { 16u64 }) {
+        let at = if patterns[i].0 < 0 { (SPRITE_BANNER_PATTERN_X, SPRITE_BANNER_Y) } else { banner_pattern_at(patterns[i].0.to_u32()) }
+        q += emit_banner_flag(mut verts, mut inds, pose, phase, at, dye_diffuse_rgb("${DYE_NAMES[patterns[i].1.to_u64()]}_"), sky8, blk8)
+    }
+    mark_see_through(mut verts, first)
     q
 }
 
@@ -985,19 +1018,19 @@ priv fn emit_skull(
 }
 
 /// Draws the block entity of `state`. `root` maps the block's own space (0..1 a side) into the mesh,
-/// `phase` is how far a banner is through its sway and `motion` what its events have set moving.
+/// `phase` is how far a banner is through its sway, `motion` what its events have set moving and `held` what it holds.
 pub fn emit_block_entity(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, motion: BlockMotion, sky8: u8, blk8: u8,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, state: u16, root: Pose4, phase: f32, motion: BlockMotion, held: BlockEntityData, sky8: u8, blk8: u8,
 ) -> u64 {
     let (bname, _) = vanilla_state_to_name_and_variant(state)
     if bname.ends_with("_banner") { return emit_banner(mut verts, mut inds, state, root, phase, sky8, blk8) }
-    if emit_renderer_block(mut verts, mut inds, bname, block_state_offset(state, bname), root, motion, sky8, blk8) is .Some(q) { return q }
+    if emit_renderer_block(mut verts, mut inds, bname, block_state_offset(state, bname), root, motion, held, sky8, blk8) is .Some(q) { return q }
     emit_skull(mut verts, mut inds, state, bname, root, sky8, blk8)
 }
 
 /// Every block entity in the loaded sections, a banner's flag swaying with the game time and its position.
 /// @derived net/minecraft/client/renderer/blockentity/BannerRenderer.render & SkullBlockRenderer.render
-pub fn append_block_entities_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+pub fn append_block_entities_mesh(mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
     let skeys = world.sections.keys_view()
     for si in 0u64..skeys.len() {
         let sk = skeys[si]
@@ -1025,10 +1058,20 @@ pub fn append_block_entities_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: B
                     let ticks = (bx.to_i64() * 7i64 + by.to_i64() * 9i64 + bz.to_i64() * 13i64 + world.game_time) % 100i64
                     let phase = (if ticks < 0i64 { ticks + 100i64 } else { ticks }).to_i32().to_f32() / 100.0f32
                     let (sl, bl) = world.get_light(bx, by, bz)
-                    let motion = world.block_motion(mc_pack_block_pos_1211(bx, by, bz))
-                    let q = emit_block_entity(mut mesh.vertices, mut mesh.indices, st, Pose4.translation(bx.to_f32(), by.to_f32(), bz.to_f32()), phase, motion, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8((if reg.model_for_state(st).light_emission > bl { reg.model_for_state(st).light_emission } else { bl }).to_f32()))
+                    let at = mc_pack_block_pos_1211(bx, by, bz)
+                    let motion = world.block_motion(at)
+                    let held = BlockEntityData {}
+                    if world.block_entities.lookup(at) is .Some(told) { held = told }
+                    let root = Pose4.translation(bx.to_f32(), by.to_f32(), bz.to_f32())
+                    let sky8 = vanilla_light_to_u8(sl.to_f32())
+                    let glows = reg.model_for_state(st).light_emission
+                    let blk8 = vanilla_light_to_u8((if glows > bl { glows } else { bl }).to_f32())
+                    let q = emit_block_entity(mut mesh.vertices, mut mesh.indices, st, root, phase, motion, held, sky8, blk8)
                     mesh.raw_exposed_faces += q
                     mesh.greedy_quads += q
+                    let l = emit_banner_patterns(mut layers.vertices, mut layers.indices, st, root, phase, held.patterns.view_of(), sky8, blk8)
+                    layers.raw_exposed_faces += l
+                    layers.greedy_quads += l
                 }
             }
         }

@@ -103,6 +103,8 @@ pub struct DecodedChunk {
     pub block_light_sections: u64
     pub has_varied_wire_light: bool
     pub has_varied_wire_biomes: bool
+    /// What each block entity in it holds, by packed position.
+    pub block_entities: Vec<(u64, BlockEntityData)> = []
 }
 
 pub struct JoinedWorld {
@@ -631,7 +633,7 @@ pub fn skip_network_nbt(buf: [u8], pos: u64) -> u64 fails { NetError } {
     skip_nbt_payload(buf, p1, root_tag, 0u32)?
 }
 
-priv fn read_nbt_u16_str(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
+pub fn read_nbt_u16_str(buf: [u8], pos: u64) -> (str, u64) fails { NetError } {
     let (slen, p1) = mc_read_u16_be(buf, pos)?
     let n = slen.to_u64()
     if p1 + n > buf.len() { fail .Truncated }
@@ -2364,16 +2366,19 @@ pub fn decode_chunk_data_1211_with_biomes(payload: [u8], min_section_y: i32, bio
     let sky_light_sections: u64 = 0u64
     let block_light_sections: u64 = 0u64
     let has_varied_wire_light = false
+    let block_entities: Vec<(u64, BlockEntityData)> = []
 
     if data_end < payload.len() {
         let (be_cnt, be_cur) = mc_read_varint(payload, data_end)?
         if be_cnt < 0 || be_cnt > 4096 { fail .InvalidLength }
         let lcur = be_cur
         for _ in 0u64..be_cnt.to_u64() {
-            let (_pxz, b1) = mc_read_u8(payload, lcur)?
-            let (_by, b2) = mc_read_i16_be(payload, b1)?
+            let (pxz, b1) = mc_read_u8(payload, lcur)?
+            let (by, b2) = mc_read_i16_be(payload, b1)?
             let (_btype, b3) = mc_read_varint(payload, b2)?
-            lcur = skip_network_nbt(payload, b3)?
+            let (tag, b4) = read_network_nbt(payload, b3)?
+            if tag.names.len() > 0u64 { block_entities.push((mc_pack_block_pos_1211(cx * 16 + (pxz >> 4u8).to_i32(), by.to_i32(), cz * 16 + (pxz & 15u8).to_i32()), read_block_entity_data(tag))) }
+            lcur = b4
         }
 
         if lcur < payload.len() {
