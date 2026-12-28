@@ -351,6 +351,52 @@ priv fn push_lit_quad_uv4_ao(
     }
 }
 
+/// `LecternRenderer.render`: the book at `(0.5, 1.0625, 0.5)`, turned by `-yaw`, tipped `67.5`
+/// degrees and dropped `0.125`, under the level's two diffuse lights.
+/// @derived net/minecraft/client/renderer/blockentity/LecternRenderer.render
+priv fn emit_lectern_book(
+    mut verts: Vec<Vertex>,
+    mut inds: Vec<u32>,
+    reg: BakedRegistry,
+    at: (f32, f32, f32),
+    yaw_deg: f32,
+    sky8: u8,
+    blk8: u8,
+) {
+    let d2r: f32 = 0.0174532925f32
+    let tip_c = std.f32.cos(67.5f32 * d2r)
+    let tip_s = std.f32.sin(67.5f32 * d2r)
+    for fi in 0u64..reg.lectern_book.len() {
+        let face = reg.lectern_book[fi]
+        let n0 = face.normal
+        let n = rot_y3((n0.0 * tip_c - n0.1 * tip_s, n0.0 * tip_s + n0.1 * tip_c, n0.2), -yaw_deg * d2r)
+        // Lights `(0.2, 1, -0.7)` and `(-0.2, 1, 0.7)`, normalized.
+        let d0 = (0.2f32 * n.0 + n.1 - 0.7f32 * n.2) * 0.80845f32
+        let d1 = (-0.2f32 * n.0 + n.1 + 0.7f32 * n.2) * 0.80845f32
+        let lit = (if d0 > 0.0f32 { d0 } else { 0.0f32 } + if d1 > 0.0f32 { d1 } else { 0.0f32 }) * 0.6f32 + 0.4f32
+        let l = if lit > 1.0f32 { 1.0f32 } else { lit }
+        let (u0, v0) = book_face_uv_origin(face)
+        let p: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
+        let uv: [(f32, f32); 4] = [(0.0f32, 0.0f32); 4]
+        for k in 0u64..4u64 {
+            let c = face.corners[k]
+            let y = c.1 - 0.125f32
+            let q = rot_y3((c.0 * tip_c - y * tip_s, c.0 * tip_s + y * tip_c, c.2), -yaw_deg * d2r)
+            p[k] = (at.0 + 0.5f32 + q.0, at.1 + 1.0625f32 + q.1, at.2 + 0.5f32 + q.2)
+            uv[k] = ((face.uvs[k].0 - u0) / 16.0f32, (face.uvs[k].1 - v0) / 16.0f32)
+        }
+        push_lit_quad_uv4_ao(
+            mut verts, mut inds,
+            p[0u64], p[1u64], p[2u64], p[3u64],
+            uv[0u64], uv[1u64], uv[2u64], uv[3u64],
+            reg.lectern_book_tiles[fi], 1u32, PASS_CUTOUT, false,
+            255u8, 255u8, 255u8,
+            l, l, l, l,
+            sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8,
+        )
+    }
+}
+
 priv fn push_lit_quad(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
@@ -1832,6 +1878,15 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     cut_raw += 2u64
                     cut_quads += 2u64
                 } else if m.shape_kind == SHAPE_ELEMENTS {
+                    if reg.lectern_base > 0u16 && raw_st >= reg.lectern_base && raw_st < reg.lectern_base + 16u16 && (raw_st - reg.lectern_base) % 4u16 < 2u16 {
+                        let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
+                        // `facing` order north, south, west, east; `yRot` of `facing.getClockWise()`.
+                        let yaws: [f32; 4] = [270.0f32, 90.0f32, 180.0f32, 0.0f32]
+                        let yaw = yaws[((raw_st - reg.lectern_base) / 4u16).to_u64()]
+                        emit_lectern_book(mut cut_verts, mut cut_inds, reg, (wx, wy_o, wz_o), yaw, vanilla_light_to_u8(loc_sky.to_f32()), vanilla_light_to_u8(loc_blk.to_f32()))
+                        cut_raw += reg.lectern_book.len()
+                        cut_quads += reg.lectern_book.len()
+                    }
                     emit_element_slice_to_pass(
                         job, reg, m.elem_start.to_u64(), m.elem_count.to_u64(),
                         bx, by, bz, wx, wy_o, wz_o, m.render_pass, m.light_emission, MP_NONE,
