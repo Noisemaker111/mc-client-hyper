@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Asks vanilla 1.21.1's own code everything the scorer compares, and records its answers. Recorder only; needs no game.
 #   bash truth-pack/numbers/ask.sh            # every family
-#   bash truth-pack/numbers/ask.sh Blocks     # one: the name of its Ask*.java, Screens, Sounds or Light
+#   bash truth-pack/numbers/ask.sh Blocks     # one: the name of its Ask*.java
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bash "$here/setup.sh"
@@ -112,27 +112,19 @@ JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
 javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
-# What is asked, a line each, and the class that asks it: two added at once are not one change.
-declare -A by=(
-  [Screens]=EveryScreen
-  [Sounds]=Heard
-  [Light]=Lit
-  [Textures]=Moving
-  [Pistons]=Pushed
-  [BlockSounds]=Noises
-  [SoundEvents]=Played
-  [Maps]=Maps
-  [Portals]=Portals
-  [Movement]=Moved
-  [Figures]=Figures
-  [FollowedSounds]=Followed
-  [Camera]=Shaken
-  [Packs]=Packed
-)
-for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') ${!by[*]}}; do
-  main=${by[$ask]:-Ask$ask}
-  # How a player moves is asked by the program that also writes the client's table of it: every state of every block, and as many places again of anything beside anything.
-  [ "$ask" = Movement ] && bash "$here/../../tools/dump-movement/run.sh" answers "$classes/moved.bin" 1 30000 60 3 hashes
+# Each Ask file has one entry point. Some also define helpers in the same source.
+declare -A by=()
+for source in "$here"/ask/Ask*.java; do
+  ask=${source##*/Ask}
+  main=$(awk '/^(public |final )*class / { for (i=1;i<NF;i++) if ($i=="class") name=$(i+1) }
+              /public static void main\(/ { print name }' "$source")
+  [[ $main =~ ^[a-zA-Z0-9_]+$ ]] || { echo "Expected one entry point in $source" >&2; exit 1; }
+  by[${ask%.java}]=$main
+done
+if [ "$#" = 0 ]; then set -- "${!by[@]}"; fi
+for ask in "$@"; do
+  main=${by[$ask]:?unknown question family}
+  if [ -f "$here/ask/Ask$ask.sh" ]; then source "$here/ask/Ask$ask.sh"; fi
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
   (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$out" "$game" "$classes" 2>&1) | grep -v '^WARNING\|^$'
 done
