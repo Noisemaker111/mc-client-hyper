@@ -3312,17 +3312,12 @@ priv fn profile_bytes(hex: str) -> Vec<u8> {
     out
 }
 
+/// The id a player with no account has: the MD5 of `OfflinePlayer:` and the name, marked as a version 3 id.
+/// @derived net/minecraft/core/UUIDUtil.createOfflinePlayerUUID
 priv fn make_offline_uuid(username: str) -> Vec<u8> {
-    let raw: [u8] = username
+    let digest = std.crypto.md5(std.bytes.of_str("OfflinePlayer:${username}").view_of())
     let out: Vec<u8> = Vec.with_capacity(16u64)
-    for i in 0u64..16u64 {
-        let b: u8 = if raw.len() > 0u64 {
-            raw[i % raw.len()] ^ ((i * 37u64 + 19u64) & 0xffu64).to_u8()
-        } else {
-            (i + 1u64).to_u8()
-        }
-        out.push(b)
-    }
+    for i in 0u64..16u64 { out.push(digest[i]) }
     out[6u64] = (out[6u64] & 0x0fu8) | 0x30u8
     out[8u64] = (out[8u64] & 0x3fu8) | 0x80u8
     out
@@ -3382,6 +3377,32 @@ pub fn McClientConn.enter_configuration(mut conn: McClientConn, uuid_hi: u64, uu
     conn.phase = ClientPhase.Config
     let said = login_joined(conn.view_distance)
     for i in 0u64..said.len() { queue_packet(mut conn.tx, said[i].id, said[i].body.view_of(), conn.threshold, mut conn.packets_out) }
+}
+
+/// Of the data packs a server offers, those this client has in its jar: what comes from them arrives by name only.
+/// @derived net/minecraft/client/multiplayer/KnownPacksManager.trySelectingPacks
+priv fn known_packs(offered: [u8]) -> std.bytes.Bytes {
+    let held: Vec<(str, str, str)> = []
+    if (try mc_read_varint(offered, 0u64)) is .Ok((count, first)) {
+        let at = first
+        let more = count
+        while more > 0 {
+            let .Ok((space, a)) = try mc_read_string(offered, at) else { break }
+            let .Ok((id, b)) = try mc_read_string(offered, a) else { break }
+            let .Ok((version, c)) = try mc_read_string(offered, b) else { break }
+            if space == "minecraft" && id == "core" && version == "1.21.1" { held.push((space, id, version)) }
+            at = c
+            more -= 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_varint(mut out, held.len().to_i32())
+    for i in 0u64..held.len() {
+        mc_write_string(mut out, held[i].0)
+        mc_write_string(mut out, held[i].1)
+        mc_write_string(mut out, held[i].2)
+    }
+    out
 }
 
 /// Waits up to `wait_ns` for the socket, sending what waits and taking in what came, deciphered. False when the
@@ -3520,7 +3541,7 @@ pub fn McClientConn.offline() -> McClientConn {
         armor: 0,
         air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
         self_using_item: false, move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
-        view_distance: 16u8,
+        view_distance: 12u8,
         xp_progress: 0.0f32,
         xp_level: 0,
         xp_total: 0,
@@ -3724,7 +3745,7 @@ priv fn McClientConn.open(host: str, dial: str, port: u16, username: str, accoun
         armor: 0,
         air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
         self_using_item: false, move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
-        view_distance: 16u8,
+        view_distance: 12u8,
         xp_progress: 0.0f32,
         xp_level: 0,
         xp_total: 0,
@@ -4365,8 +4386,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                 }
             } else if conn.phase == ClientPhase.Config {
                 if frame.packet_id == 0x0e {
-                    let skp = std.bytes.Bytes.with_capacity(4u64)
-                    mc_write_varint(mut skp, 0)
+                    let skp = known_packs(raw)
                     queue_packet(mut conn.tx, 0x07, skp.view_of(), conn.threshold, mut conn.packets_out)
                 } else if frame.packet_id == 0x07 {
                     conn.registries_received += 1u64
