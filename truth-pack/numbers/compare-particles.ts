@@ -7,8 +7,9 @@ import { Reader } from "./reader";
 import type { Report } from "./report";
 import { compileShader } from "./wgsl";
 
-const PLACE = 0.08, SIZE = 0.15, AMOUNT = 0.25, LOOK = 16 / 255; // blocks, share, share, of 1
-const SPOTS = [0.1, 0.5, 0.9]; // of all, sorted: the edge, the middle, the other edge
+const PLACE = 0.08, SIZE = 0.15, AMOUNT = 0.25, LOOK = 0.08; // blocks, share, share, share
+const LUCK = 3 * Math.SQRT2; // three times what luck does to a number, which it does to theirs and to ours
+const MOST = 1000; // drawn of what was seen at a moment, picked by lot: all of it says the same
 
 interface Air { count: number; at: number[][]; size: number[]; look: number[] }
 
@@ -42,7 +43,7 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
     }
     return { at, size: Math.hypot(a[0]! - c[0]!, a[1]! - c[1]!, a[2]! - c[2]!) / 2, look };
   };
-  const spots = (v: number[]) => { v.sort((a, b) => a - b); return SPOTS.map((p) => v[Math.floor(p * (v.length - 1))] ?? 0); };
+  const spots = (v: number[]) => { v.sort((a, b) => a - b); const at = (p: number) => v[Math.floor(p * (v.length - 1))] ?? 0; return [at(0.1), v.reduce((x, y) => x + y, 0) / Math.max(1, v.length), at(0.9)]; }; // the edge, the average, the other edge
   const floats = (n: number) => Array.from({ length: n }, () => s.f32());
 
   for (let cases = s.i32(); cases > 0; cases--) {
@@ -50,9 +51,11 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
     const times = o.u32();
     if (times !== Math.max(1, ticks.length)) throw new Error(`${thing} was asked ${ticks.length} times and answered ${times}`);
     for (let t = 0; t < times; t++) {
-      const theirs: Air = { count: s.f32(), at: [floats(3), floats(3), floats(3)], size: floats(3), look: floats(4) };
-      const moments = o.u32(), n = o.u32(), all = Array.from({ length: n }, () => drawn(Array.from({ length: 20 }, () => o.f32())));
-      const ours: Air = { count: n / moments, at: [0, 1, 2].map((i) => spots(all.map((p) => p.at[i]!))), size: spots(all.map((p) => p.size)), look: [0, 1, 2, 3].map((k) => all.reduce((sum, p) => sum + p.look[k]!, 0) / Math.max(1, n)) };
+      const theirs: Air = { count: s.f32(), at: [floats(3), floats(3), floats(3)], size: floats(3), look: floats(4) }, luck = [floats(3), floats(3), floats(3), floats(3), floats(4)];
+      const moments = o.u32(), n = o.u32(), start = o.at, kept = Math.min(n, MOST);
+      const all = Array.from({ length: kept }, (_, k) => { o.at = start + (n > MOST ? (k * 2654435761) % 4294967296 % n : k) * 80; return drawn(Array.from({ length: 20 }, () => o.f32())); });
+      o.at = start + n * 80;
+      const ours: Air = { count: n / moments, at: [0, 1, 2].map((i) => spots(all.map((p) => p.at[i]!))), size: spots(all.map((p) => p.size)), look: [0, 1, 2, 3].map((k) => all.reduce((sum, p) => sum + p.look[k]!, 0) / Math.max(1, kept)) };
       const when = ticks.length ? `after ${ticks[t]} ticks: ` : "", group = thing.startsWith("sent") ? "sent by the server" : thing.startsWith("broken") ? "of a broken block" : /^(the air|under)/.test(thing) ? "of the air itself" : "around a block";
       const wrong = (check: string, what: string, detail: string) => report.wrong(`${thing}/${check}`, `${what}, ${group}${check === "amount" && ours.count === 0 ? ` (${kinds})` : ""}`, thing, `${when}${detail} (${kinds || "none"})`);
       if (theirs.count < 0.02) {
@@ -66,10 +69,10 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
       if (Math.abs(ours.count - theirs.count) > Math.max(0.1, theirs.count * AMOUNT)) wrong("amount", "too many or too few", `true ${theirs.count.toFixed(2)} at a time, ours ${ours.count.toFixed(2)}`);
       // A wide cloud is known less exactly than a narrow one.
       const spread = (v: number[]) => Math.max(PLACE, (v[2]! - v[0]!) * 0.15);
-      const off = [0, 1, 2].find((i) => theirs.at[i]!.some((x, k) => Math.abs(x - ours.at[i]![k]!) > spread(theirs.at[i]!)));
+      const off = [0, 1, 2].find((i) => theirs.at[i]!.some((x, k) => Math.abs(x - ours.at[i]![k]!) > spread(theirs.at[i]!) + LUCK * luck[i]![k]!));
       if (off !== undefined) wrong("place", "in the wrong place", `${["east", "up", "south"][off]} of the middle of the block's floor, edge to edge: true ${show(theirs.at[off]!)} ours ${show(ours.at[off]!)}`);
-      if (theirs.size.some((x, k) => Math.abs(x - ours.size[k]!) > Math.max(0.01, x * SIZE))) wrong("size", "the wrong size", `half as wide as: true ${show(theirs.size)} ours ${show(ours.size)}`);
-      if (theirs.look.some((x, k) => Math.abs(x - ours.look[k]!) > LOOK)) wrong("look", "the wrong look", `red green blue and how much is covered: true ${show(theirs.look)} ours ${show(ours.look)}`);
+      if (theirs.size.some((x, k) => Math.abs(x - ours.size[k]!) > Math.max(0.01, x * SIZE) + LUCK * luck[3]![k]!)) wrong("size", "the wrong size", `half as wide as: true ${show(theirs.size)} ours ${show(ours.size)}`);
+      if (theirs.look.some((x, k) => Math.abs(x - ours.look[k]!) > Math.max(4 / 255, x * LOOK) + LUCK * luck[4]![k]!)) wrong("look", "the wrong look", `red green blue and how much is covered: true ${show(theirs.look)} ours ${show(ours.look)}`);
     }
   }
 }

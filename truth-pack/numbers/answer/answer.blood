@@ -639,9 +639,12 @@ priv fn step_particles(mut engine: ParticleEngine, mut luck: ParticleRandom, wor
     engine.tick(world, reg)
 }
 
+/// How many particles say where they go and how they look, whatever the luck.
+priv const ENOUGH_PARTICLES: u64 = 6_000u64
+
 /// What is in the air for each asked block, packet, broken block and biome, at each asked tick; a case without ticks is
-/// run for 400 ticks and then looked at every few ticks, and one with ticks is done sixty times over. The scorer runs the
-/// particle shader on it.
+/// run for 400 ticks and then looked at every few ticks, and one with ticks is done over and over. Both go on until enough
+/// is seen, as `AskParticles.run` does. The scorer runs the particle shader on it.
 priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
     let shader = std.bytes.of_str(wgsl_engine_particle_shader())
     out.push_u32_le(shader.len().to_u32())
@@ -693,12 +696,14 @@ priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRe
         let all = std.bytes.Bytes.new()
         if ticks.len() == 0u64 {
             for _ in 0u32..400u32 { step_particles(mut engine, mut luck, world, reg, kind) }
-            let runs: u32 = if kind == 3u8 { 400u32 } else { 4_000u32 }
-            let every: u32 = if kind == 3u8 { 40u32 } else { 5u32 }
+            let runs: u32 = if kind == 3u8 { 400u32 } else { 8_000u32 }
+            let every: u32 = if kind == 3u8 { 40u32 } else { 10u32 }
             let moments: u32 = 0u32
-            for t in 0u32..runs {
+            let t: u32 = 0u32
+            while t < runs || (t < 240_000u32 && all.len() > 0u64 && all.len() < ENOUGH_PARTICLES * 80u64) {
                 step_particles(mut engine, mut luck, world, reg, kind)
                 if t % every == 0u32 { look_at_particles(engine, world, reg, cam, mut all); moments += 1u32 }
+                t += 1u32
             }
             out.push_u32_le(1u32)
             out.push_u32_le(moments)
@@ -707,7 +712,10 @@ priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRe
         } else {
             let seen: Vec<Vec<u8>> = Vec.new()
             for _ in 0u64..ticks.len() { seen.push(Vec.new()) }
-            for _ in 0u32..60u32 {
+            let tries: u32 = 0u32
+            let more = true
+            while tries < 60u32 || (tries < 1_000u32 && more) {
+                tries += 1u32
                 engine.clear()
                 if kind == 1u8 { engine.add_packet(packet.slice(1u64, packet.len()), world, reg) } // after the packet's number
                 if kind == 2u8 { engine.destroy_block(world, reg, 8, 65, 8, block) }
@@ -724,10 +732,12 @@ priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRe
                     }
                     t += 1u32
                 }
+                more = false
+                for k in 0u64..ticks.len() { if seen[k].len() > 0u64 && seen[k].len() < ENOUGH_PARTICLES * 80u64 { more = true } }
             }
             out.push_u32_le(ticks.len().to_u32())
             for i in 0u64..ticks.len() {
-                out.push_u32_le(60u32)
+                out.push_u32_le(tries)
                 out.push_u32_le(seen[i].len().to_u32() / 80u32)
                 out.push_bytes(seen[i].view_of())
             }
