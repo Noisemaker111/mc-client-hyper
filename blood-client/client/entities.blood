@@ -479,7 +479,15 @@ pub fn render_layer_definition(
         } else if pd.role == PART_ROLE_TAIL {
             xr += anim.tail_x
         }
-        let part_pose = base_pose.apply_model_part(px, pd.pose.y, pz, xr, yr, zr)
+        let py = pd.pose.y
+        if anim.crouch && pd.parent < 0 {
+            // `HumanoidModel.setupAnim` of a crouching figure.
+            if pd.role == PART_ROLE_HEAD { py += 4.2f32 }
+            else if pd.role == PART_ROLE_BODY { py += 3.2f32; xr += 0.5f32 }
+            else if pd.role == PART_ROLE_RIGHT_ARM || pd.role == PART_ROLE_LEFT_ARM { py += 3.2f32 }
+            else if pd.role == PART_ROLE_RIGHT_LEG || pd.role == PART_ROLE_LEFT_LEG { py += 0.2f32; pz += 4.0f32 }
+        }
+        let part_pose = base_pose.apply_model_part(px, py, pz, xr, yr, zr)
         world_poses.push(part_pose)
         for ci in 0u64..pd.cubes.len() {
             quads += compile_model_part_cube(
@@ -712,7 +720,7 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
         hide_part(MODEL_BREEZE_WIND, mut wind, "head"); hide_part(MODEL_BREEZE_WIND, mut wind, "rods")
         let w = render_model(mut translucent.vertices, mut translucent.indices, MODEL_BREEZE_WIND, root, wind, model_sheet(ENTITY_SHEET_BREEZE_WIND_X, ENTITY_SHEET_BREEZE_WIND_Y, 128u32, 128u32), sky8, blk8)
         mark_see_through(mut translucent.vertices, first)
-        let turns = (age - 1.0f32) * 0.02f32
+        let turns = age * 0.02f32
         let shift = (turns - turns.to_u32().to_f32()) * 128.0f32
         scroll_quads(mut translucent.vertices, mut translucent.indices, first, shift)
         translucent.raw_exposed_faces += w
@@ -735,7 +743,7 @@ priv fn append_wind_charge(mut translucent: ChunkMesh, world: VoxelWorld, ent: R
     let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
     let q = render_model(mut translucent.vertices, mut translucent.indices, l, root, poses, model_sheet(ENTITY_SHEET_WIND_CHARGE_X, ENTITY_SHEET_WIND_CHARGE_Y, 64u32, 32u32), vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
     mark_see_through(mut translucent.vertices, first)
-    let turns = (own - 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)) * 0.03f32
+    let turns = (own + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)) * 0.03f32
     scroll_quads(mut translucent.vertices, mut translucent.indices, first, (turns - turns.to_u32().to_f32()) * 64.0f32)
     translucent.raw_exposed_faces += q
     translucent.greedy_quads += q
@@ -1687,7 +1695,7 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
         let first = verts.len()
         if material == ARMOR_PUMPKIN {
             // `CustomHeadLayer.translateToHead`, a villager's a little lower.
-            let pose = root.apply_model_part(0.0f32, if stand { 1.0f32 } else { 0.0f32 }, 0.0f32, anim.head_x, anim.head_y, 0.0f32)
+            let pose = root.apply_model_part(0.0f32, if stand { 1.0f32 } else if anim.crouch { 4.2f32 } else { 0.0f32 }, 0.0f32, anim.head_x, anim.head_y, 0.0f32)
                 .mul(Pose4.translation(0.0f32, -0.25f32, 0.0f32))
                 .mul(Pose4.rot_y(3.1415927f32))
                 .mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32))
@@ -1792,7 +1800,7 @@ priv fn emit_hand_item(
         || ent.entity_type == ENTITY_TYPE_EVOKER || ent.entity_type == ENTITY_TYPE_ILLUSIONER
     // An illager's arms are its own model's, which does not breathe as a man's do.
     let at = if illager { illager_hand_frame(ent, left) }
-        else { biped_root_pose(ent).apply_model_part(arm.x + shift, arm.y, arm.z, xr, yr, zr) }
+        else { biped_root_pose(ent).apply_model_part(arm.x + shift, arm.y + if anim.crouch { 3.2f32 } else { 0.0f32 }, arm.z, xr, yr, zr) }
     emit_item_from_hand(mut verts, mut inds, at, item, left, reg, sky8, blk8)
 }
 
@@ -2308,7 +2316,7 @@ pub fn emit_worn_skull(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     if ent.baby && et != ENTITY_TYPE_VILLAGER && et != ENTITY_TYPE_ZOMBIE_VILLAGER {
         pose = pose.mul(Pose4.translation(0.0f32, 0.03125f32, 0.0f32)).mul(Pose4.scaling(0.7f32, 0.7f32, 0.7f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32))
     }
-    pose = pose.apply_model_part(neck.x, if stand { 1.0f32 } else { 0.0f32 }, neck.z, nod, turn, 0.0f32)
+    pose = pose.apply_model_part(neck.x, if stand { 1.0f32 } else if crouches(ent) { 4.2f32 } else { 0.0f32 }, neck.z, nod, turn, 0.0f32)
     if banner {
         // `CustomHeadLayer.translateToHead`, the item model's `display.head` and `ItemRenderer`'s half block back.
         let hung = pose.mul(Pose4.translation(0.0f32, -0.25f32, 0.0f32)).mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32))
@@ -2588,7 +2596,7 @@ priv fn append_minecart_contents(
 }
 
 /// `CreeperPowerLayer`: a powered creeper's model grown by 2px, its armour sheet added over the frame
-/// at half brightness and full light. The sheet's age scroll is drawn at age zero.
+/// at half brightness and full light, the sheet sliding along both ways.
 /// @derived net/minecraft/client/renderer/entity/layers/EnergySwirlLayer.render
 pub fn append_creeper_power_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     let keys = world.entities.keys_view()
@@ -2600,7 +2608,7 @@ pub fn append_creeper_power_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
         if !creeper && !wither { continue }
         let first = mesh.vertices.len()
         let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
-        let q = if creeper { emit_creeper_armor(mut mesh.vertices, mut mesh.indices, ent) }
+        let q = if creeper { emit_creeper_armor(mut mesh.vertices, mut mesh.indices, ent, age) }
             else { emit_wither_armor(mut mesh.vertices, mut mesh.indices, ent, age) }
         for vi in first..mesh.vertices.len() {
             let pc = mesh.vertices[vi].packed_color
@@ -2621,8 +2629,8 @@ pub fn append_creeper_power_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
 pub const ADDITIVE_TILE: u32 = 4_090u32
 
 /// `entity/creeper/creeper_armor.png`
-pub const SPRITE_CREEPER_ARMOR_X: u32 = 352u32
-pub const SPRITE_CREEPER_ARMOR_Y: u32 = 3_136u32
+pub const SPRITE_CREEPER_ARMOR_X: u32 = 768u32
+pub const SPRITE_CREEPER_ARMOR_Y: u32 = 4_224u32
 
 pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_sec: f32) -> ChunkMesh {
     let keys = world.entities.keys_view()

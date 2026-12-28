@@ -12,6 +12,10 @@ pub struct VideoOptions {
     pub graphics: u8 = GRAPHICS_FANCY
     pub clouds: u8 = CLOUDS_FANCY
     pub particles: u8 = PARTICLES_ALL
+    /// Smooth lighting.
+    pub smooth: bool = true
+    /// Biome blend: how many columns each way a tint is mixed from, 0 to 7.
+    pub blend: u8 = 2u8
 }
 
 /// @derived net/minecraft/client/Minecraft.useFancyGraphics
@@ -27,7 +31,25 @@ pub fn VideoOptions.shown(v: VideoOptions, setting: str) -> str {
     if setting == "options.particles" {
         return if v.particles == PARTICLES_ALL { "options.particles.all" } else if v.particles == PARTICLES_DECREASED { "options.particles.decreased" } else { "options.particles.minimal" }
     }
+    if setting == "options.ao" { return if v.smooth { "options.on" } else { "options.off" } }
+    if setting == "options.biomeBlendRadius" { return "options.biomeBlendRadius.${v.blend.to_u32() * 2u32 + 1u32}" }
     ""
+}
+
+priv const MOST_BIOME_BLEND: u8 = 7u8
+
+/// Where a slider stands, 0 to 1: in the middle of its value's share, and at the very end for the first and the last.
+/// @derived net/minecraft/client/OptionInstance$IntRangeBase.toSliderValue
+pub fn VideoOptions.slid(v: VideoOptions, setting: str) -> f32 {
+    if setting != "options.biomeBlendRadius" || v.blend == 0u8 { return 0.0f32 }
+    if v.blend == MOST_BIOME_BLEND { 1.0f32 } else { (v.blend.to_f32() + 0.5f32) / (MOST_BIOME_BLEND.to_f32() + 1.0f32) }
+}
+
+/// Takes a slider to `at`, 0 to 1.
+/// @derived net/minecraft/client/OptionInstance$IntRangeBase.fromSliderValue
+pub fn VideoOptions.slide(mut v: VideoOptions, setting: str, at: f32) {
+    let to = if at >= 1.0f32 { 0.99999f32 } else if at < 0.0f32 { 0.0f32 } else { at }
+    if setting == "options.biomeBlendRadius" { v.blend = (to * (MOST_BIOME_BLEND.to_f32() + 1.0f32)).to_u32().to_u8() }
 }
 
 /// A press of a setting's button: its next value. Graphics go between fast and fancy, as in vanilla where the card is
@@ -37,14 +59,15 @@ pub fn VideoOptions.press(mut v: VideoOptions, setting: str) {
     if setting == "options.graphics" { v.graphics = if v.fancy() { GRAPHICS_FAST } else { GRAPHICS_FANCY } }
     if setting == "options.renderClouds" { v.clouds = (v.clouds + 1u8) % 3u8 }
     if setting == "options.particles" { v.particles = (v.particles + 1u8) % 3u8 }
+    if setting == "options.ao" { v.smooth = !v.smooth }
 }
 
-/// Sets the world drawing by `next`: leaves are built into the chunks, so those are built again when leaves change.
+/// Sets the world drawing by `next`: leaves, shade and tints are built into the chunks, so those are built again when one changes.
 /// @derived net/minecraft/client/renderer/LevelRenderer.allChanged
 pub fn VoxelWorld.set_video(mut world: VoxelWorld, next: VideoOptions) {
-    let leaves = next.fancy() != world.video.fancy()
+    let built = next.fancy() != world.video.fancy() || next.smooth != world.video.smooth || next.blend != world.video.blend
     world.video = next
-    if !leaves { return }
+    if !built { return }
     let cols = world.column_ys.keys_view().clone()
     for i in 0u64..cols.len() { let _ = world.dirty_chunks.insert(cols[i]) }
 }
@@ -62,6 +85,10 @@ pub fn VideoOptions.read_lines(text: str) -> VideoOptions {
         } else if (try line.strip_prefix("renderClouds:")) is .Ok(to) {
             let bare = to.replace("\"", "")
             if bare == "false" { v.clouds = CLOUDS_OFF } else if bare == "fast" { v.clouds = CLOUDS_FAST } else if bare == "true" { v.clouds = CLOUDS_FANCY }
+        } else if (try line.strip_prefix("ao:")) is .Ok(to) {
+            if to == "true" { v.smooth = true } else if to == "false" { v.smooth = false }
+        } else if (try line.strip_prefix("biomeBlendRadius:")) is .Ok(to) {
+            for r in 0u8..=MOST_BIOME_BLEND { if to == "${r}" { v.blend = r } }
         } else if (try line.strip_prefix("particles:")) is .Ok(to) {
             if to == "0" { v.particles = PARTICLES_ALL } else if to == "1" { v.particles = PARTICLES_DECREASED } else if to == "2" { v.particles = PARTICLES_MINIMAL }
         }
@@ -74,7 +101,7 @@ pub fn VideoOptions.read_lines(text: str) -> VideoOptions {
 pub fn VideoOptions.lines(v: VideoOptions) -> str {
     let clouds = if v.clouds == CLOUDS_OFF { "false" } else if v.clouds == CLOUDS_FAST { "fast" } else { "true" }
     let thrown = if v.particles == PARTICLES_ALL { 0i32 } else if v.particles == PARTICLES_DECREASED { 1i32 } else { 2i32 }
-    "graphicsMode:${v.graphics}\nparticles:${thrown}\nrenderClouds:\"${clouds}\"\n"
+    "ao:${v.smooth}\nbiomeBlendRadius:${v.blend}\ngraphicsMode:${v.graphics}\nparticles:${thrown}\nrenderClouds:\"${clouds}\"\n"
 }
 
 /// This client's own folder: never the player's `.minecraft`, whose settings belong to their other game.
