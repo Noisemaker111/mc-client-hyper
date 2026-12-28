@@ -176,7 +176,7 @@ public class AskList {
         }
         ModelLayers.getKnownLocations().forEach(l -> {
             String name = l.getModel().getPath() + (l.getLayer().equals("main") ? "" : "#" + l.getLayer());
-            add("model layer", name, "net/minecraft/client/model/geom/ModelLayers", layerProof.getOrDefault(name, ""));
+            add("model layer", name, "net/minecraft/client/model/geom/ModelLayers", String.join("|", new TreeSet<>(List.of(layerProof.getOrDefault(name, "").split("\\|(?=\\^)")))));
         });
     }
 
@@ -297,7 +297,8 @@ public class AskList {
         // `PistonHeadRenderer` is asked among the pistons, not the block entities.
         add("block entity renderer", "piston", "net/minecraft/client/renderer/blockentity/PistonHeadRenderer", "^pistons\\..*how it is drawn$");
         methods("camera effect", net.minecraft.client.renderer.GameRenderer.class, "");
-        String[][] view = { { "bobView", "stride" }, { "bobHurt", "blow" }, { "tickFov", "width of the view" }, { "getFov", "width of the view" }, { "getNightVisionScale", "night vision" }, { "getDarkenWorldAmount", "a boss's darkness" } };
+        String[][] view = { { "bobView", "stride" }, { "bobHurt", "blow" }, { "tickFov", "width of the view" }, { "getFov", "width of the view" }, { "getNightVisionScale", "night vision" }, { "getDarkenWorldAmount", "a boss's darkness" },
+            { "displayItemActivation", "a used totem" }, { "renderItemActivationAnimation", "a used totem" }, { "renderConfusionOverlay", "nausea" }, { "checkEntityPostEffect", "through another's eyes" } };
         for (String[] v : view) add("camera effect", "GameRenderer." + v[0], path(net.minecraft.client.renderer.GameRenderer.class) + "." + v[0], "^camera\\." + v[1] + ": ");
         lines.keySet().removeIf(k -> k.startsWith("camera effect\t") && !k.matches("(?i)camera effect\tGameRenderer\\.(getFov|tickFov|bobHurt|bobView|getNightVisionScale|getDarkenWorldAmount|displayItemActivation|renderItemActivationAnimation|renderConfusionOverlay|renderItemInHand|pick|checkEntityPostEffect)\t.*"));
     }
