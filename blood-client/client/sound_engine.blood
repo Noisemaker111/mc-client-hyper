@@ -4,6 +4,7 @@ namespace voxel_client
 
 /// `SoundSource`, as the protocol counts them.
 pub const SOUND_MUSIC: u8 = 1u8
+pub const SOUND_RECORDS: u8 = 2u8
 pub const SOUND_WEATHER: u8 = 3u8
 pub const SOUND_BLOCKS: u8 = 4u8
 pub const SOUND_HOSTILE: u8 = 5u8
@@ -39,6 +40,8 @@ pub struct SoundCue {
     pub relative: bool = false
     /// Begins again when it ends.
     pub looping: bool = false
+    /// Not a new sound: `volume` and `pitch` are what the one playing on `entity` has become.
+    pub steer: bool = false
 }
 
 /// `SoundType.getBreakSound` as a block breaks, `getPlaceSound` as it is placed, `getHitSound` as it is dug.
@@ -462,13 +465,28 @@ pub fn voicing(choice: SoundChoice, cue_volume: f32, cue_pitch: f32) -> Option<V
     })
 }
 
+fn unit(g: f32) -> f32 { if g < 0.0f32 { 0.0f32 } else if g > 1.0f32 { 1.0f32 } else { g } }
+
 /// Starts or stops what a cue asks. Music, loops and what `sounds.json` says to stream are decoded as they are heard.
 /// @derived net/minecraft/client/sounds/SoundEngine.play & net/minecraft/client/sounds/SoundEngine.stop
 pub fn SoundPlayer.cue(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, c: SoundCue) needs { std.sys.Fs } {
+    // `AbstractTickableSoundInstance`: a sound that stays on something is told how loud and high it now is.
+    if c.steer {
+        for i in 0u64..p.voices.len() {
+            if p.voices[i].source != c.source || p.voices[i].entity != c.entity || p.voices[i].name != c.name { continue }
+            p.voices[i].gain = unit(c.volume * p.voices[i].own_volume)
+            let speed = if c.pitch < 0.5f32 { 0.5f32 } else if c.pitch > 2.0f32 { 2.0f32 } else { c.pitch }
+            let rate: u32 = if p.voices[i].stream is .Some(stream) { stream.decoder.rate } else { 0u32 }
+            if rate > 0u32 { p.voices[i].step = (speed.to_f64() * rate.to_f64() / MIX_RATE.to_f64() * 65_536.0 + 0.5).to_u64() }
+        }
+        return
+    }
     if c.stop {
         let kept: Vec<SoundVoice> = []
         while (try p.voices.pop()) is .Ok(v) {
-            if (c.source != 255u8 && c.source != v.source) || (!c.name.is_empty() && c.name != v.name) { kept.push(move v) }
+            if (c.source != 255u8 && c.source != v.source) || (!c.name.is_empty() && c.name != v.name) || (c.entity != 0 && c.entity != v.entity)
+                // A jukebox is told apart by where it stands.
+                || (c.source == SOUND_RECORDS && (c.x != v.x || c.y != v.y || c.z != v.z)) { kept.push(move v) }
         }
         p.voices = move kept
         return
@@ -497,7 +515,10 @@ pub fn SoundPlayer.cue(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, c: Sou
         rate = wave.rate
     }
     let chance = if c.wobble > 0.0f32 { (p.dice.next_f32() - p.dice.next_f32()) * c.wobble } else { 0.0f32 }
-    let .Some(heard) = voicing(choice, c.volume, c.pitch * (1.0f32 + chance)) else { return }
+    let voiced = voicing(choice, c.volume, c.pitch * (1.0f32 + chance))
+    // `canStartSilent`: a loop may begin unheard and rise later.
+    if voiced.is_none() && !c.looping { return }
+    let heard = voiced.unwrap_or(Voicing { gain: 0.0f32, range: choice.range, speed: 1.0f32 })
     p.voices.push(SoundVoice {
         name: c.name.clone(), file: choice.name.clone(), source: c.source, entity: c.entity, x, y, z,
         gain: heard.gain, range: heard.range,
