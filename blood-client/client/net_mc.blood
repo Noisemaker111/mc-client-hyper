@@ -181,6 +181,10 @@ pub linear struct McClientConn {
     pub air: i32
     /// Golden half hearts the server last said this player has.
     pub absorption: f32
+    /// `Entity.DATA_TICKS_FROZEN` of this player.
+    pub ticks_frozen: i32
+    /// Whether the world joined is a hardcore one.
+    pub hardcore: bool
     pub self_using_item: bool
     pub view_distance: u8
     pub xp_progress: f32
@@ -1012,6 +1016,29 @@ pub fn extract_self_absorption_1211(payload: [u8], self_entity_id: i32, was: f32
         if idx == 15u8 && ser == 3 {
             let .Ok((v, p2)) = try mc_read_f32_be(payload, p1) else { break }
             out = v
+            cur = p2
+            continue
+        }
+        let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
+        cur = next_c
+    }
+    out
+}
+
+/// This player's `Entity.DATA_TICKS_FROZEN` after an entity data packet.
+/// @derived net/minecraft/world/entity/Entity.DATA_TICKS_FROZEN
+priv fn extract_self_ticks_frozen(payload: [u8], self_entity_id: i32, was: i32) -> i32 {
+    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return was }
+    if eid != self_entity_id { return was }
+    let out = was
+    while cur < payload.len() {
+        let idx = payload[cur]
+        cur += 1u64
+        if idx == 0xffu8 { break }
+        let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
+        if idx == 7u8 && ser == 1 {
+            let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
+            out = value
             cur = p2
             continue
         }
@@ -3172,7 +3199,7 @@ pub fn McClientConn.offline() -> McClientConn {
         food: 20,
         saturation: 5.0f32,
         armor: 0,
-        air: 300, absorption: 0.0f32,
+        air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
         self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
@@ -3326,7 +3353,7 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         food: 20,
         saturation: 5.0f32,
         armor: 0,
-        air: 300, absorption: 0.0f32,
+        air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
         self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
@@ -3654,6 +3681,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     if packet_id == S2C_PLAY_LOGIN {
         if raw.len() >= 4u64 {
             let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
+            // The byte after the entity's id.
+            conn.hardcore = raw.len() > 4u64 && raw[4u64] != 0u8
             conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim; world.biome_zoom_seed = seed
             if (try login_spawn_info(raw)) is .Ok(at) && (try read_last_death(raw, at)) is .Ok(death) { world.needles.death = death }
             if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
@@ -3775,6 +3804,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world); conn.air = air_cur
         conn.self_using_item = extract_self_using_item_1211(raw, conn.entity_id, conn.self_using_item)
         conn.absorption = extract_self_absorption_1211(raw, conn.entity_id, conn.absorption)
+        conn.ticks_frozen = extract_self_ticks_frozen(raw, conn.entity_id, conn.ticks_frozen)
         let _ = apply_entity_custom_name_metadata(raw, mut world)
     } else if packet_id == S2C_UPDATE_ATTRIBUTES {
         if decode_update_attributes_armor(raw, conn.entity_id) is .Some(arm) {
