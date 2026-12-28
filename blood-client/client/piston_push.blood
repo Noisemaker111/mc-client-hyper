@@ -1,0 +1,311 @@
+//! What a moving block does to whoever is in its way: it stands as a wall does while it moves, and shoves, throws or carries them.
+namespace voxel_client
+
+/// A block on its way, the cell it is going to, and what stands there: all of it, or what is left for whoever goes through the block.
+@derive(Copy)
+pub struct MovingAt {
+    pub cell: [i32; 3]
+    pub block: MovingBlock
+    pub all: u32 = SHAPE_NONE
+    pub rest: u32 = SHAPE_NONE
+}
+
+pub const PASSES_NONE: u64 = 6u64
+
+/// Asked for nobody, as a piston does.
+priv const NOBODY: WhoCollides = WhoCollides { bottom: 1.7976931348623157e308, sneaks: false, fall: 0.0f32, walks_on_snow: false, walks_on_lava: false }
+
+/// A state's shape, `off` its own cell.
+priv fn MoveRoom.shape_of(room: MoveRoom, state: u16, cell: [i32; 3], off: [f64; 3]) -> Collider {
+    let k = room.kind(state)
+    let (shape, _) = shape_for(k, NOBODY, cell[1u64])
+    let sway: [f64; 3] = if k.sway > 0.0 { sway_at(k.sway, cell[0u64], cell[2u64]) } else { [0.0; 3] }
+    for a in 0u64..3u64 { sway[a] += off[a] }
+    Collider { shape, sway, at: [0; 3] }
+}
+
+priv fn offset_of(b: MovingBlock) -> [f64; 3] {
+    let (x, y, z) = b.offset(b.progress)
+    [x.to_f64(), y.to_f64(), z.to_f64()]
+}
+
+/// Sets out the blocks on their way, as far as each has come. Whatever else stood about is forgotten.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.getCollisionShape & net/minecraft/world/level/block/piston/MovingPistonBlock.getCollisionShape
+pub fn MoveRoom.set_moving(mut room: MoveRoom, all: Vec<MovingAt>) {
+    if all.len() == 0u64 && room.moving.len() == 0u64 { return }
+    room.own_shapes = room.table_shapes
+    room.clear_walls()
+    room.moving.clear()
+    for i in 0u64..all.len() {
+        let on = all[i]
+        let b = on.block
+        let none = Collider { shape: SHAPE_NONE, sway: [0.0; 3], at: [0; 3] }
+        let base = if !b.extending && b.source && is_piston(b.state) { room.shape_of(piston_state(is_sticky_piston(b.state), piston_way(b.state), true), on.cell, [0.0; 3]) } else { none }
+        let state = if b.source { piston_head_state(false, b.way, b.extending != (1.0f32 - b.progress < 0.25f32)) } else { b.state }
+        let block = room.shape_of(state, on.cell, offset_of(b))
+        on.rest = base.shape
+        let joined = room.joined(base, block)
+        on.all = room.simplified(joined)
+        room.moving.push(on)
+    }
+    room.own_shapes = room.shapes.at.len()
+}
+
+/// What stands in a cell a block is moving to.
+pub fn MoveRoom.moving_shape(room: MoveRoom, x: i32, y: i32, z: i32) -> Collider {
+    let cell: [i32; 3] = [x, y, z]
+    for i in 0u64..room.moving.len() {
+        let on = room.moving[i]
+        if on.cell == cell { return Collider { shape: if on.block.progress < 1.0f32 && room.passes == on.block.heading() { on.rest } else { on.all }, sway: [0.0; 3], at: cell } }
+    }
+    Collider { shape: SHAPE_NONE, sway: [0.0; 3], at: cell }
+}
+
+/// Two shapes as one, cut along the lines of both.
+/// @derived net/minecraft/world/phys/shapes/Shapes.joinUnoptimized & net/minecraft/world/phys/shapes/IndirectMerger
+priv fn MoveRoom.joined(mut room: MoveRoom, a: Collider, b: Collider) -> Collider {
+    if a.shape == SHAPE_NONE { return b }
+    if b.shape == SHAPE_NONE { return a }
+    let (s, t) = (room.shapes.at[a.shape.to_u64()], room.shapes.at[b.shape.to_u64()])
+    let cuts: Vec<f64> = []
+    let from_a: Vec<i32> = []
+    let from_b: Vec<i32> = []
+    let first: [u64; 4] = [0u64; 4]
+    for axis in 0u64..3u64 {
+        let (i, k) = (0u32, 0u32)
+        while i <= s.n[axis] || k <= t.n[axis] {
+            let of_a = i <= s.n[axis] && (k > t.n[axis] || room.line(a, s, axis, i) < room.line(b, t, axis, k) + 0.0000001)
+            let v = if of_a { room.line(a, s, axis, i) } else { room.line(b, t, axis, k) }
+            if of_a { i += 1u32 } else { k += 1u32 }
+            if cuts.len() > first[axis] && cuts[cuts.len() - 1u64] >= v - 0.0000001 {
+                from_a[from_a.len() - 1u64] = i.to_i32() - 1
+                from_b[from_b.len() - 1u64] = k.to_i32() - 1
+                continue
+            }
+            cuts.push(v)
+            from_a.push(i.to_i32() - 1)
+            from_b.push(k.to_i32() - 1)
+        }
+        first[axis + 1u64] = cuts.len()
+    }
+    let line: [u32; 3] = [0u32; 3]
+    let n: [u32; 3] = [0u32; 3]
+    for axis in 0u64..3u64 {
+        line[axis] = room.shapes.lines.len().to_u32()
+        n[axis] = (first[axis + 1u64] - first[axis]).to_u32() - 1u32
+        for i in first[axis]..first[axis + 1u64] { room.shapes.lines.push(cuts[i]) }
+    }
+    let cell = room.shapes.cells.len().to_u32()
+    for x in first[0u64]..first[1u64] - 1u64 { for y in first[1u64]..first[2u64] - 1u64 { for z in first[2u64]..first[3u64] - 1u64 {
+        room.shapes.cells.push(room.holds(s, from_a[x], from_a[y], from_a[z]) || room.holds(t, from_b[x], from_b[y], from_b[z]))
+    } } }
+    room.shapes.at.push(ShapeAt { line, n, cell })
+    Collider { shape: (room.shapes.at.len() - 1u64).to_u32(), sway: [0.0; 3], at: [0; 3] }
+}
+
+priv fn MoveRoom.holds(room: MoveRoom, s: ShapeAt, x: i32, y: i32, z: i32) -> bool {
+    x >= 0 && y >= 0 && z >= 0 && x < s.n[0u64].to_i32() && y < s.n[1u64].to_i32() && z < s.n[2u64].to_i32() && room.filled(s, x.to_u32(), y.to_u32(), z.to_u32())
+}
+
+/// How finely a box is cut: into halves this many times, or -1 where eighths are not enough.
+/// @derived net/minecraft/world/phys/shapes/Shapes.findBits
+priv fn halvings(lo: f64, hi: f64) -> i32 {
+    if lo < -0.0000001 || hi > 1.0000001 { return -1 }
+    for bits in 0i32..4 {
+        let many = (1i32 << bits).to_f64()
+        if std.f64.abs(lo * many - std.f64.floor(lo * many + 0.5)) < 0.0000001 * many && std.f64.abs(hi * many - std.f64.floor(hi * many + 0.5)) < 0.0000001 * many { return bits }
+    }
+    -1
+}
+
+/// A shape put together again from its fewest boxes, which cuts it only where those are cut.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.optimize & net/minecraft/world/phys/shapes/Shapes.create
+priv fn MoveRoom.simplified(mut room: MoveRoom, c: Collider) -> u32 {
+    let sum = Collider { shape: SHAPE_NONE, sway: [0.0; 3], at: [0; 3] }
+    if c.shape == SHAPE_NONE { return SHAPE_NONE }
+    let boxes = room.boxes_of(c)
+    for b in 0u64..boxes.len() {
+        let bits: [i32; 3] = [0; 3]
+        let fine = true
+        for a in 0u64..3u64 {
+            bits[a] = halvings(boxes[b].lo[a], boxes[b].hi[a])
+            if bits[a] < 0 { fine = false }
+        }
+        if !fine {
+            let shape = room.shapes.push_box(boxes[b].lo, boxes[b].hi)
+            sum = room.joined(sum, Collider { shape, sway: [0.0; 3], at: [0; 3] })
+            continue
+        }
+        let line: [u32; 3] = [0u32; 3]
+        let n: [u32; 3] = [0u32; 3]
+        for a in 0u64..3u64 {
+            let many = 1i32 << bits[a]
+            line[a] = room.shapes.lines.len().to_u32()
+            n[a] = many.to_u32()
+            for i in 0..=many { room.shapes.lines.push(i.to_f64() / many.to_f64()) }
+        }
+        let cell = room.shapes.cells.len().to_u32()
+        for x in 0u32..n[0u64] { for y in 0u32..n[1u64] { for z in 0u32..n[2u64] {
+            let at: [u32; 3] = [x, y, z]
+            let full = true
+            for a in 0u64..3u64 {
+                let mid = (at[a].to_f64() + 0.5) / n[a].to_f64()
+                if mid < boxes[b].lo[a] || mid > boxes[b].hi[a] { full = false }
+            }
+            room.shapes.cells.push(full)
+        } } }
+        room.shapes.at.push(ShapeAt { line, n, cell })
+        sum = room.joined(sum, Collider { shape: (room.shapes.at.len() - 1u64).to_u32(), sway: [0.0; 3], at: [0; 3] })
+    }
+    sum.shape
+}
+
+/// A state's boxes as its shape alone has them, in the world.
+priv fn MoveRoom.boxes_at(room: MoveRoom, state: u16, cell: [i32; 3], off: [f64; 3]) -> Vec<MoveBox> {
+    let boxes = room.boxes_of(room.shape_of(state, cell, [0.0; 3]))
+    let by: [f64; 3] = [0.0; 3]
+    for a in 0u64..3u64 { by[a] = cell[a].to_f64() + off[a] }
+    for i in 0u64..boxes.len() { boxes[i] = boxes[i].moved(by) }
+    boxes
+}
+
+priv fn grown_around(all: [MoveBox]) -> MoveBox {
+    let b = all[0u64]
+    for i in 1u64..all.len() { for a in 0u64..3u64 {
+        b.lo[a] = std.f64.min(b.lo[a], all[i].lo[a])
+        b.hi[a] = std.f64.max(b.hi[a], all[i].hi[a])
+    } }
+    b
+}
+
+/// The room a box sweeps ahead of it, going this far.
+/// @derived net/minecraft/world/level/block/piston/PistonMath.getMovementArea
+priv fn swept(b: MoveBox, way: u64, far: f64) -> MoveBox {
+    let axis = push_axis(way)
+    let out = b
+    if way % 2u64 == 0u64 {
+        out.lo[axis] = b.lo[axis] - far
+        out.hi[axis] = b.lo[axis]
+    } else {
+        out.lo[axis] = b.hi[axis]
+        out.hi[axis] = b.hi[axis] + far
+    }
+    out
+}
+
+priv fn push_axis(way: u64) -> u64 { if way < 2u64 { 1u64 } else if way < 4u64 { 2u64 } else { 0u64 } }
+
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.getMovement
+priv fn how_deep(area: MoveBox, way: u64, b: MoveBox) -> f64 {
+    let axis = push_axis(way)
+    if way % 2u64 == 1u64 { area.hi[axis] - b.lo[axis] } else { b.hi[axis] - area.lo[axis] }
+}
+
+/// Pistons move nobody more than half a block along each axis in one tick.
+/// @derived net/minecraft/world/entity/Entity.limitPistonMovement & net/minecraft/world/entity/Entity.applyPistonMovementRestriction
+priv fn Mover.held_to_half(mut m: Mover, way: u64, far: f64) -> [f64; 3] {
+    let axis = push_axis(way)
+    let by: [f64; 3] = [0.0; 3]
+    by[axis] = far * (if way % 2u64 == 1u64 { 1.0 } else { -1.0 })
+    if by[axis] * by[axis] <= 0.0000001 { return by }
+    let all = std.f64.max(-0.51, std.f64.min(0.51, by[axis] + m.pushed[axis]))
+    by[axis] = all - m.pushed[axis]
+    m.pushed[axis] = all
+    if std.f64.abs(by[axis]) <= (0.00001f32).to_f64() { by[axis] = 0.0 }
+    by
+}
+
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.moveEntityByPiston
+priv fn shove<P: MovePlace>(mut m: Mover, place: P, mut room: MoveRoom, through: u64, way: u64, far: f64) {
+    let by = m.held_to_half(way, far)
+    if by[0u64] == 0.0 && by[1u64] == 0.0 && by[2u64] == 0.0 { return }
+    room.passes = through
+    go(mut m, place, room, by, false)
+    room.passes = PASSES_NONE
+}
+
+/// A moving block is about to go on by half its way: whoever is in front of it is shoved along, and slime throws them. `at` is the
+/// block as it is before.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.moveCollidedEntities
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.fixEntityWithinPistonBase
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.getCollisionRelatedBlockState
+pub fn block_shoves<P: MovePlace>(at: MovingAt, mut m: Mover, place: P, mut room: MoveRoom) {
+    let b = at.block
+    if m.traits.ghost || b.progress >= 1.0f32 { return }
+    let way = b.heading()
+    let far = 0.5
+    let state = if !b.extending && b.source && is_piston(b.state) { piston_head_state(is_sticky_piston(b.state), piston_way(b.state), b.progress > 0.25f32) } else { b.state }
+    let boxes = room.boxes_at(state, at.cell, offset_of(b))
+    if boxes.len() == 0u64 { return }
+    let around = grown_around(boxes)
+    let reach = swept(around, way, far)
+    for a in 0u64..3u64 {
+        reach.lo[a] = std.f64.min(reach.lo[a], around.lo[a])
+        reach.hi[a] = std.f64.max(reach.hi[a], around.hi[a])
+    }
+    let own = m.box_now()
+    if !boxes_cross(own, reach) { return }
+    if b.state == STATE_SLIME_BLOCK { m.v[push_axis(way)] = if way % 2u64 == 1u64 { 1.0 } else { -1.0 } }
+    let much = 0.0
+    for k in 0u64..boxes.len() {
+        let area = swept(boxes[k], way, far)
+        if !boxes_cross(area, own) { continue }
+        much = std.f64.max(much, how_deep(area, way, own))
+        if much >= far { break }
+    }
+    if much <= 0.0 { return }
+    shove(mut m, place, mut room, way, way, std.f64.min(much, far) + 0.01)
+    if b.extending || !b.source { return }
+    own = m.box_now()
+    let c: [f64; 3] = [at.cell[0u64].to_f64(), at.cell[1u64].to_f64(), at.cell[2u64].to_f64()]
+    let base = MoveBox { lo: c, hi: [c[0u64] + 1.0, c[1u64] + 1.0, c[2u64] + 1.0] }
+    if !boxes_cross(own, base) { return }
+    let back = way ^ 1u64
+    let shared = own
+    for a in 0u64..3u64 {
+        shared.lo[a] = std.f64.max(own.lo[a], base.lo[a])
+        shared.hi[a] = std.f64.min(own.hi[a], base.hi[a])
+    }
+    let out = how_deep(base, back, own) + 0.01
+    if std.f64.abs(out - (how_deep(base, back, shared) + 0.01)) < 0.01 { shove(mut m, place, mut room, way, back, std.f64.min(out, far) + 0.01) }
+}
+
+/// Honey takes along who stands on it.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.moveStuckEntities
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.matchesStickyCritera
+pub fn block_carries<P: MovePlace>(at: MovingAt, mut m: Mover, place: P, mut room: MoveRoom) {
+    let b = at.block
+    let way = b.heading()
+    if m.traits.ghost || b.progress >= 1.0f32 || b.state != STATE_HONEY_BLOCK || way < 2u64 || !m.on_ground { return }
+    let off = offset_of(b)
+    let boxes = room.boxes_at(b.state, [0; 3], [0.0; 3])
+    let c: [f64; 3] = [at.cell[0u64].to_f64() + off[0u64], at.cell[1u64].to_f64() + off[1u64], at.cell[2u64].to_f64() + off[2u64]]
+    let over = MoveBox { lo: [c[0u64], c[1u64] + boxes[0u64].hi[1u64], c[2u64]], hi: [c[0u64] + 1.0, c[1u64] + 1.5000010000000001, c[2u64] + 1.0] }
+    if !boxes_cross(m.box_now(), over) { return }
+    let on = m.held_by is .Some(held) && held == at.cell
+    if on || (m.at[0u64] >= over.lo[0u64] && m.at[0u64] <= over.hi[0u64] && m.at[2u64] >= over.lo[2u64] && m.at[2u64] <= over.hi[2u64]) { shove(mut m, place, mut room, way, way, 0.5) }
+}
+
+/// Whether a moving block fills one of its cell's upright sides, no more and no less.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.calculateFace & net/minecraft/world/level/block/SupportType.isSupporting
+pub fn MoveRoom.moving_face_full(room: MoveRoom, cell: [i32; 3], dx: i32, dz: i32) -> bool {
+    let c = room.moving_shape(cell[0u64], cell[1u64], cell[2u64])
+    if c.shape == SHAPE_NONE { return false }
+    c.at = [0; 3]
+    let s = room.shapes.at[c.shape.to_u64()]
+    let axis = if dx != 0 { 0u64 } else { 2u64 }
+    let other = 2u64 - axis
+    let i = room.cell_of(c, s, axis, if dx + dz > 0 { 0.9999999 } else { 0.0000001 })
+    if i < 0 || i >= s.n[axis].to_i32() { return false }
+    let full = 0.0
+    for y in 0u32..s.n[1u64] { for k in 0u32..s.n[other] {
+        let at: [u32; 3] = [i.to_u32(), y, k]
+        if axis == 2u64 { at = [k, y, i.to_u32()] }
+        if !room.filled(s, at[0u64], at[1u64], at[2u64]) { continue }
+        let (low, high) = (room.line(c, s, 1u64, y), room.line(c, s, 1u64, y + 1u32))
+        let (near, far) = (room.line(c, s, other, k), room.line(c, s, other, k + 1u32))
+        if low < -0.0000001 || near < -0.0000001 || high > 1.0000001 || far > 1.0000001 { return false }
+        full += (high - low) * (far - near)
+    } }
+    full > 0.999999
+}

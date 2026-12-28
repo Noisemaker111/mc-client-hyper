@@ -51,6 +51,7 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
         m.dice = JavaRandom.seeded(from)
         m.traits = MoveTraits { ultrawarm: hot, rained_on: f & 2u64 != 0u64 }
         let steed = Steed.new(kind, stands)
+        room.set_moving([])
         steed.time = 1000i64
         if kind == 0u8 {
             m.v = goes
@@ -86,10 +87,15 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
         }
         let ticks = s.next(2u64)
         let keys_at = s.at
-        for _ in 0u64..ticks {
+        for t in 0u64..ticks {
             if s.next(1u64) & 128u64 != 0u64 { s.at += 8u64 }
             let acts = s.next(1u64)
             s.at += if acts == 1u64 { 24u64 } else if acts == 2u64 { 32u64 } else { 0u64 }
+            if f & 256u64 != 0u64 && t % 6u64 == 0u64 { while true {
+                let is = s.next(1u64)
+                if is == 0u64 { break }
+                if is == 1u64 { s.at += 16u64 }
+            } }
         }
         let answer = s.next(8u64)
         let ran: Vec<u64> = []
@@ -111,6 +117,22 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
                 steed.bind_for(to, s.float(), s.float(), 3)
             }
             let keys = MoveKeys { up: k & 1u64 != 0u64, down: k & 2u64 != 0u64, left: k & 4u64 != 0u64, right: k & 8u64 != 0u64, jump: k & 16u64 != 0u64, sneak: k & 32u64 != 0u64, sprint: k & 64u64 != 0u64 }
+            if f & 256u64 != 0u64 && t % 6u64 == 0u64 {
+                for i in 0u64..room.moving.len() { yard.put(room.moving[i].cell, STATE_AIR) }
+                let sets_off: Vec<MovingAt> = []
+                while true {
+                    let is = s.next(1u64)
+                    if is == 0u64 { break }
+                    if is != 1u64 { continue }
+                    let cell: [i32; 3] = [s.int(), s.int(), s.int()]
+                    let state = s.next(2u64).to_u16()
+                    let way = s.next(1u64)
+                    let how = s.next(1u64)
+                    sets_off.push(MovingAt { cell, block: MovingBlock { state, way, extending: how & 1u64 != 0u64, source: how & 2u64 != 0u64 } })
+                    yard.put(cell, MOVING_PISTON_STATES)
+                }
+                room.set_moving(sets_off)
+            }
             let ours = ""
             let was = if kind == 0u8 { (m.box_now(), m.v, m.on_ground) } else { (steed.mover.box_now(), steed.mover.v, steed.mover.on_ground) }
             if kind == 0u8 {
@@ -133,6 +155,35 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
             }
             m.gave.clear()
             jostle(mut m, yard, room, others)
+            m.pushed = [0.0; 3]
+            steed.mover.pushed = [0.0; 3]
+            let taken = steed.led() && !steed.gone && kind != 0u8
+            for i in 0u64..room.moving.len() {
+                let at = room.moving[i]
+                if at.block.progress >= 1.0f32 { continue }
+                for turn in 0u64..4u64 {
+                    if turn % 2u64 == 1u64 {
+                        if !taken { continue }
+                        set_walls(mut room, yard, others, kind <= STEED_CART)
+                        steed.mover.world_dice = world_dice.clone()
+                        steed.seat_now(m)
+                        if turn == 1u64 { block_shoves(at, mut steed.mover, yard, mut room) } else { block_carries(at, mut steed.mover, yard, mut room) }
+                        world_dice = steed.mover.world_dice.clone()
+                        ours.push(told_of(steed.mover, mut yard))
+                        steed.mover.gave.clear()
+                    } else {
+                        set_walls(mut room, yard, others, false)
+                        m.world_dice = world_dice.clone()
+                        if turn == 0u64 { block_shoves(at, mut m, yard, mut room) } else { block_carries(at, mut m, yard, mut room) }
+                        world_dice = m.world_dice.clone()
+                        ours.push(told_of(m, mut yard))
+                        m.gave.clear()
+                    }
+                }
+                let further = room.moving.clone()
+                further[i].block.progress = at.block.progress + 0.5f32
+                room.set_moving(further)
+            }
             ticks_run += 1u64
             let words: Vec<u64> = []
             if kind != 0u8 { for w in state_words(steed.mover) { words.push(w) } }
@@ -169,6 +220,7 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
                         let there = yard.state_at(x, y, z)
                         if there != STATE_AIR { told.push(" $x,$y,$z:$there") }
                     } } }
+                    for i in 0u64..room.moving.len() { let on = room.moving[i]; told.push(" moving ${on.cell[0u64]},${on.cell[1u64]},${on.cell[2u64]}:${on.block.state} way ${on.block.way} out ${on.block.extending} source ${on.block.source} now ${on.block.progress}") }
                     for i in 0u64..others.len() { told.push(" someone ${place_of(others[i].body.lo)} to ${place_of(others[i].body.hi)}") }
                     told.push("\n")
                 }
