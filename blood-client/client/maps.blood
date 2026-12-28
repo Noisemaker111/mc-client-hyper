@@ -1,0 +1,327 @@
+/// Filled maps: what the server has shown of each, and the sheet of paper they are drawn on in the hand.
+namespace voxel_client
+
+pub const S2C_MAP_ITEM_DATA: i32 = 0x2c
+pub const ITEM_ID_FILLED_MAP: i32 = 982
+
+priv const MAP_SIDE: u64 = 128u64
+/// Maps on show at once. Each takes a row of the atlas's 16-pixel tiles, all 64: its own eight rows of eight end to end.
+priv const MAP_SHEETS: u64 = 4u64
+priv const MAP_SHEET_ROWS: [u32; 4] = [214u32, 215u32, 246u32, 247u32]
+
+/// Where the paper lies in the atlas, plain and with the chequers an unseen part shows, and the marks, eight pixels
+/// each, in the registry's order.
+priv const PAPER_AT: (u32, u32) = (448u32, 3_136u32)
+priv const CHEQUERED_PAPER_AT: (u32, u32) = (864u32, 3_456u32)
+priv const MARKS_Y: u32 = 4_000u32
+priv const NAME_BACKDROP_AT: (u32, u32) = (288u32, 4_000u32)
+
+/// `BuiltInRegistries.MAP_DECORATION_TYPE`; a `-` is left off maps in frames.
+/// @derived net/minecraft/world/level/saveddata/maps/MapDecorationTypes
+priv const MAP_MARKS: [str; 35] = [
+    "player-", "frame", "red_marker-", "blue_marker-", "target_x", "target_point", "player_off_map-", "player_off_limits-",
+    "woodland_mansion", "ocean_monument", "white_banner", "orange_banner", "magenta_banner", "light_blue_banner",
+    "yellow_banner", "lime_banner", "pink_banner", "gray_banner", "light_gray_banner", "cyan_banner", "purple_banner",
+    "blue_banner", "brown_banner", "green_banner", "red_banner", "black_banner", "red_x", "desert_village", "plains_village",
+    "savanna_village", "snowy_village", "taiga_village", "jungle_temple", "swamp_hut", "trial_chambers",
+]
+
+/// `MapColor.MATERIAL_COLORS`, by number.
+/// @derived net/minecraft/world/level/material/MapColor
+priv const MAP_COLOURS: [u32; 64] = [
+    0x000000u32, 0x7fb238u32, 0xf7e9a3u32, 0xc7c7c7u32, 0xff0000u32, 0xa0a0ffu32, 0xa7a7a7u32, 0x007c00u32,
+    0xffffffu32, 0xa4a8b8u32, 0x976d4du32, 0x707070u32, 0x4040ffu32, 0x8f7748u32, 0xfffcf5u32, 0xd87f33u32,
+    0xb24cd8u32, 0x6699d8u32, 0xe5e533u32, 0x7fcc19u32, 0xf27fa5u32, 0x4c4c4cu32, 0x999999u32, 0x4c7f99u32,
+    0x7f3fb2u32, 0x334cb2u32, 0x664c33u32, 0x667f33u32, 0x993333u32, 0x191919u32, 0xfaee4du32, 0x5cdbd5u32,
+    0x4a80ffu32, 0x00d93au32, 0x815631u32, 0x700200u32, 0xd1b1a1u32, 0x9f5224u32, 0x95576cu32, 0x706c8au32,
+    0xba8524u32, 0x677535u32, 0xa04d4eu32, 0x392923u32, 0x876b62u32, 0x575c5cu32, 0x7a4958u32, 0x4c3e5cu32,
+    0x4c3223u32, 0x4c522au32, 0x8e3c2eu32, 0x251610u32, 0xbd3031u32, 0x943f61u32, 0x5c191du32, 0x167e86u32,
+    0x3a8e8cu32, 0x562c3eu32, 0x14b485u32, 0x646464u32, 0xd8af93u32, 0x7fa796u32, 0x000000u32, 0x000000u32,
+]
+
+/// The colour a byte of a map stands for: which of the 64 and how bright. Colour 0 is not there at all.
+/// @derived net/minecraft/world/level/material/MapColor.getColorFromPackedId
+pub fn map_pixel(packed: u8) -> [u8; 4] {
+    let id = (packed >> 2u8).to_u64()
+    if id == 0u64 { return [0u8, 0u8, 0u8, 0u8] }
+    let bright = packed & 3u8
+    let part = if bright == 0u8 { 180u32 } else if bright == 1u8 { 220u32 } else if bright == 2u8 { 255u32 } else { 135u32 }
+    let c = MAP_COLOURS[id]
+    [(((c >> 16u32) & 255u32) * part / 255u32).to_u8(), (((c >> 8u32) & 255u32) * part / 255u32).to_u8(), ((c & 255u32) * part / 255u32).to_u8(), 255u8]
+}
+
+/// `MapDecoration`
+pub struct MapMark {
+    pub kind: u32
+    pub x: i8
+    pub y: i8
+    /// Sixteenths of a turn.
+    pub turn: i8
+    pub name: str
+}
+
+pub struct MapData {
+    pub id: i32
+    pub colours: Vec<u8>
+    pub marks: Vec<MapMark>
+    /// Its row of the atlas, or -1 while it is not on show.
+    pub sheet: i32
+    pub changed: bool
+    pub last_shown: u64
+}
+
+pub struct MapStore {
+    pub maps: Vec<MapData>
+    pub shown: u64
+}
+
+/// A map as it is about to be drawn: which sheet holds it, and what is marked on it.
+pub struct MapFace {
+    pub sheet: u32
+    pub marks: Vec<MapMark>
+}
+
+pub fn MapStore.new() -> MapStore { MapStore { maps: [], shown: 0u64 } }
+
+priv fn MapStore.index_of(s: MapStore, id: i32) -> Option<u64> {
+    for i in 0u64..s.maps.len() { if s.maps[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// `ClientboundMapItemDataPacket`: a patch of colours, the marks when they changed, or both.
+/// @derived net/minecraft/network/protocol/game/ClientboundMapItemDataPacket.applyToMap
+pub fn MapStore.read(mut s: MapStore, raw: [u8]) fails { NetError } {
+    let (id, p1) = mc_read_varint(raw, 0u64)?
+    let (_scale, p2) = mc_read_u8(raw, p1)?
+    let (_locked, p3) = mc_read_u8(raw, p2)?
+    let (has_marks, at) = mc_read_u8(raw, p3)?
+    let marks: Vec<MapMark> = []
+    if has_marks != 0u8 {
+        let (n, first) = mc_read_varint(raw, at)?
+        at = first
+        for _ in 0i32..n {
+            let (kind, q1) = mc_read_varint(raw, at)?
+            let (x, q2) = mc_read_u8(raw, q1)?
+            let (y, q3) = mc_read_u8(raw, q2)?
+            let (turn, q4) = mc_read_u8(raw, q3)?
+            let (named, q5) = mc_read_u8(raw, q4)?
+            let name = ""
+            at = q5
+            if named != 0u8 {
+                let (text, q6) = extract_network_nbt_text(raw, q5)?
+                name = text
+                at = q6
+            }
+            marks.push(MapMark { kind: kind.to_u32(), x: x.to_i8(), y: y.to_i8(), turn: turn.to_i8(), name })
+        }
+    }
+    let (wide, p4) = mc_read_u8(raw, at)?
+    let known = s.index_of(id)
+    let i = known.unwrap_or(s.maps.len())
+    if known is .None {
+        s.maps.push(MapData { id, colours: Vec.filled<u8>(MAP_SIDE * MAP_SIDE, 0u8), marks: [], sheet: -1i32, changed: true, last_shown: 0u64 })
+    }
+    if has_marks != 0u8 { s.maps[i].marks = move marks }
+    if wide != 0u8 && p4 + 3u64 <= raw.len() {
+        let (high, from_x, from_y) = (raw[p4].to_u64(), raw[p4 + 1u64].to_u64(), raw[p4 + 2u64].to_u64())
+        if (try mc_read_varint(raw, p4 + 3u64)) is .Ok((_len, body)) && body + high * wide.to_u64() <= raw.len() && from_x + wide.to_u64() <= MAP_SIDE && from_y + high <= MAP_SIDE {
+            for y in 0u64..high {
+                for x in 0u64..wide.to_u64() { s.maps[i].colours[(from_y + y) * MAP_SIDE + from_x + x] = raw[body + y * wide.to_u64() + x] }
+            }
+            s.maps[i].changed = true
+        }
+    }
+}
+
+/// The map `id` ready to be drawn, given the sheet shown longest ago when it has none; `.None` until the server has sent
+/// any of it.
+pub fn MapStore.show(mut s: MapStore, id: i32) -> Option<MapFace> {
+    let .Some(i) = s.index_of(id) else { return .None }
+    s.shown += 1u64
+    if s.maps[i].sheet < 0i32 {
+        let sheet = 0i32
+        let oldest = 18_446_744_073_709_551_615u64
+        for k in 0i32..MAP_SHEETS.to_i32() {
+            let last = 0u64
+            for m in 0u64..s.maps.len() { if s.maps[m].sheet == k { last = s.maps[m].last_shown } }
+            if last < oldest {
+                oldest = last
+                sheet = k
+            }
+        }
+        for m in 0u64..s.maps.len() { if s.maps[m].sheet == sheet { s.maps[m].sheet = -1i32 } }
+        s.maps[i].sheet = sheet
+        s.maps[i].changed = true
+    }
+    s.maps[i].last_shown = s.shown
+    .Some(MapFace { sheet: s.maps[i].sheet.to_u32(), marks: s.maps[i].marks.clone() })
+}
+
+/// The tiles of every sheet on show that changed: where each goes in the atlas and its pixels.
+/// @derived net/minecraft/client/gui/MapRenderer$MapInstance.updateTexture
+pub fn MapStore.changed_tiles(mut s: MapStore) -> Vec<(u32, Vec<u8>)> {
+    let out: Vec<(u32, Vec<u8>)> = []
+    for i in 0u64..s.maps.len() {
+        if !s.maps[i].changed || s.maps[i].sheet < 0i32 { continue }
+        for tile in 0u64..64u64 {
+            let pixels: Vec<u8> = Vec.with_capacity(1_024u64)
+            for y in 0u64..16u64 {
+                for x in 0u64..16u64 {
+                    let c = map_pixel(s.maps[i].colours[(tile / 8u64 * 16u64 + y) * MAP_SIDE + tile % 8u64 * 16u64 + x])
+                    for k in 0u64..4u64 { pixels.push(c[k]) }
+                }
+            }
+            out.push((MAP_SHEET_ROWS[s.maps[i].sheet.to_u64()] * 64u32 + tile.to_u32(), move pixels))
+        }
+        s.maps[i].changed = false
+    }
+    out
+}
+
+pub fn blit_map_sheets(
+    archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, mut pixels: [u8], mut loaded: u64,
+) {
+    let papers: [(str, (u32, u32), u32); 2] = [("map_background", PAPER_AT, 64u32), ("map_background_checkerboard", CHEQUERED_PAPER_AT, 128u32)]
+    for i in 0u64..2u64 {
+        let (name, at, size) = papers[i]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/map/${name}.png") is .Some(img) {
+            blit_sprite_exact(mut pixels, at.0, at.1, size, size, img)
+            loaded += 1u64
+        }
+    }
+    for i in 0u64..MAP_MARKS.len() {
+        let name = MAP_MARKS[i].replace("-", "")
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/map/decorations/${name}.png") is .Some(img) {
+            blit_sprite_exact(mut pixels, i.to_u32() * 8u32, MARKS_Y, 8u32, 8u32, img)
+            loaded += 1u64
+        }
+    }
+    // `Font.drawInBatch`'s ground behind a mark's name: half black.
+    for y in 0u32..4u32 { for x in 0u32..4u32 { set_rgba_at(mut pixels, ATLAS_WIDTH, NAME_BACKDROP_AT.0 + x, NAME_BACKDROP_AT.1 + y, 0u8, 0u8, 0u8, 128u8) } }
+}
+
+/// One flat quad of `RenderType.text`: `corners` on the map, `at` its pixels in the atlas, lit by the place alone.
+priv fn map_quad(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, corners: [(f32, f32); 4], z: f32, at: [(f32, f32); 4], pass: u8, sky8: u8, blk8: u8,
+) {
+    let colour = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+    let meta = pack_vertex_meta_uv(6u32, pass, UV_MODE_RAW_ATLAS, sky8, blk8)
+    let base = verts.len().to_u32()
+    for k in 0u64..4u64 {
+        let p = pose.transform_pt(corners[k].0, corners[k].1, z)
+        verts.push(Vertex { x: p.0, y: p.1, z: p.2, u: at[k].0 / ATLAS_WIDTH.to_f32(), v: at[k].1 / ATLAS_HEIGHT.to_f32(), tile_id: 0u32, packed_color: colour, packed_meta: meta })
+    }
+    for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { inds.push(base + i) }
+}
+
+/// A square of the atlas, named from its foot's left corner on as `MapRenderer` names its corners.
+priv fn square_at(x: f32, y: f32, w: f32, h: f32) -> [(f32, f32); 4] { [(x, y + h), (x + w, y + h), (x + w, y), (x, y)] }
+
+/// What the server has shown of a map, and its marks, on 128 by 128 units of `pose`.
+/// @derived net/minecraft/client/gui/MapRenderer$MapInstance.draw
+pub fn emit_map_face(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, face: MapFace, framed: bool, sky8: u8, blk8: u8, reg: BakedRegistry) -> u64 {
+    let quads = 64u64
+    let row = MAP_SHEET_ROWS[face.sheet.to_u64()].to_f32() * 16.0f32
+    for tile in 0u64..64u64 {
+        let (x, y) = ((tile % 8u64).to_f32() * 16.0f32, (tile / 8u64).to_f32() * 16.0f32)
+        // A hair inside its tile: the one beside it in the atlas is not the one beside it on the map.
+        map_quad(mut verts, mut inds, pose, square_at(x, y, 16.0f32, 16.0f32), -0.01f32, square_at(tile.to_f32() * 16.0f32 + 0.01f32, row + 0.01f32, 15.98f32, 15.98f32), PASS_CUTOUT, sky8, blk8)
+    }
+    let drawn = 0.0f32
+    for i in 0u64..face.marks.len() {
+        let mark = face.marks[i]
+        let kind = mark.kind.to_u64()
+        if kind >= MAP_MARKS.len() || (framed && MAP_MARKS[kind].ends_with("-")) { continue }
+        let (cx, cy) = (mark.x.to_f32() / 2.0f32 + 64.0f32, mark.y.to_f32() / 2.0f32 + 64.0f32)
+        let turned = pose.mul(Pose4.translation(cx, cy, -0.02f32)).mul(Pose4.rot_z(mark.turn.to_f32() * 22.5f32 * 0.0174532925f32))
+            .mul(Pose4.scaling(4.0f32, 4.0f32, 3.0f32)).mul(Pose4.translation(-0.125f32, 0.125f32, 0.0f32))
+        let u = mark.kind.to_f32() * 8.0f32
+        let v = MARKS_Y.to_f32()
+        map_quad(mut verts, mut inds, turned, [(-1.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, -1.0f32), (-1.0f32, -1.0f32)], drawn * -0.001f32,
+            [(u, v), (u + 8.0f32, v), (u + 8.0f32, v + 8.0f32), (u, v + 8.0f32)], PASS_CUTOUT, sky8, blk8)
+        quads += 1u64
+        drawn += 1.0f32
+        if !mark.name.is_empty() { quads += emit_mark_name(mut verts, mut inds, pose, cx, cy, mark.name.clone(), sky8, blk8, reg) }
+    }
+    quads
+}
+
+/// A mark's name, centred under it and no wider than 25 units.
+priv fn emit_mark_name(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, cx: f32, cy: f32, name: str, sky8: u8, blk8: u8, reg: BakedRegistry) -> u64 {
+    let width = mc_text_width(name.clone(), 1.0f32, reg)
+    if width <= 0.0f32 { return 0u64 }
+    let fit = 25.0f32 / width
+    let scale = if fit > 0.6666667f32 { 0.6666667f32 } else { fit }
+    let line = pose.mul(Pose4.translation(cx - width * scale / 2.0f32, cy + 4.0f32, -0.025f32)).mul(Pose4.scaling(scale, scale, 1.0f32))
+        .mul(Pose4.translation(0.0f32, 0.0f32, -0.1f32))
+    map_quad(mut verts, mut inds, line, square_at(-1.0f32, -1.0f32, width + 1.0f32, 10.0f32), 0.01f32,
+        square_at(NAME_BACKDROP_AT.0.to_f32() + 1.0f32, NAME_BACKDROP_AT.1.to_f32() + 1.0f32, 2.0f32, 2.0f32), PASS_TRANSLUCENT, sky8, blk8)
+    let quads = 1u64
+    let x = 0.0f32
+    let letters: [u8] = name
+    for i in 0u64..letters.len() {
+        let ch = letters[i]
+        let step = reg.char_advance(ch)
+        if ch > 32u8 && ch < 128u8 {
+            let ink = (if step > 9u32 { 8u32 } else if step > 1u32 { step - 1u32 } else { 1u32 }).to_f32()
+            map_quad(mut verts, mut inds, line, square_at(x, 0.0f32, ink, 8.0f32), 0.0f32,
+                square_at((SPRITE_FONT_ASCII_X + (ch.to_u32() & 15u32) * 8u32).to_f32(), (SPRITE_FONT_ASCII_Y + (ch.to_u32() >> 4u32) * 8u32).to_f32(), ink, 8.0f32), PASS_CUTOUT, sky8, blk8)
+            quads += 1u64
+        }
+        x += step.to_f32()
+    }
+    quads
+}
+
+/// The paper and what is on it, from where the hand holds it.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderMap
+priv fn emit_held_map(mut verts: Vec<Vertex>, mut inds: Vec<u32>, held: Pose4, face: Option<MapFace>, sky8: u8, blk8: u8, reg: BakedRegistry) -> u64 {
+    let pi: f32 = 3.14159265f32
+    let pose = held.mul(Pose4.rot_y(pi)).mul(Pose4.rot_z(pi)).mul(Pose4.scaling(0.38f32, 0.38f32, 0.38f32))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, 0.0f32)).mul(Pose4.scaling(0.0078125f32, 0.0078125f32, 0.0078125f32))
+    let (at, size) = if face is .None { (PAPER_AT, 64.0f32) } else { (CHEQUERED_PAPER_AT, 128.0f32) }
+    map_quad(mut verts, mut inds, pose, square_at(-7.0f32, -7.0f32, 142.0f32, 142.0f32), 0.0f32, square_at(at.0.to_f32(), at.1.to_f32(), size, size), PASS_CUTOUT, sky8, blk8)
+    if face is .Some(shown) { return 1u64 + emit_map_face(mut verts, mut inds, pose, shown, false, sky8, blk8, reg) }
+    1u64
+}
+
+/// A map in the main hand with the other empty: both hands hold it up, lower the higher the holder looks.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderTwoHandedMap & net/minecraft/client/renderer/ItemInHandRenderer.renderMapHand
+pub fn emit_two_handed_map(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, view: Pose4, face: Option<MapFace>, pitch_deg: f32, raised: f32, swing: f32, slim: bool, sky8: u8, blk8: u8, reg: BakedRegistry,
+) -> u64 {
+    let pi: f32 = 3.14159265f32
+    let d2r: f32 = 0.0174532925f32
+    let root = std.f32.sqrt(swing)
+    let down = 1.1f32 - pitch_deg / 45.0f32
+    let tilt = 0.5f32 - std.f32.cos((if down < 0.0f32 { 0.0f32 } else if down > 1.0f32 { 1.0f32 } else { down }) * pi) * 0.5f32
+    let held = view.mul(Pose4.translation(0.0f32, 0.1f32 * std.f32.sin(swing * pi), -0.4f32 * std.f32.sin(root * pi)))
+        .mul(Pose4.translation(0.0f32, 0.04f32 - 1.2f32 * (1.0f32 - raised) - 0.5f32 * tilt, -0.72f32)).mul(Pose4.rot_x(tilt * -85.0f32 * d2r))
+    let quads = 0u64
+    for left in [false, true] {
+        let i: f32 = if left { -1.0f32 } else { 1.0f32 }
+        let arm = held.mul(Pose4.rot_y(90.0f32 * d2r)).mul(Pose4.rot_y(92.0f32 * d2r)).mul(Pose4.rot_x(45.0f32 * d2r)).mul(Pose4.rot_z(i * -41.0f32 * d2r))
+            .mul(Pose4.translation(i * 0.3f32, -1.1f32, 0.45f32))
+        quads += emit_player_arm(mut verts, mut inds, arm, left, slim, sky8, blk8)
+    }
+    let paper = held.mul(Pose4.rot_x(std.f32.sin(root * pi) * 20.0f32 * d2r)).mul(Pose4.scaling(2.0f32, 2.0f32, 2.0f32))
+    quads + emit_held_map(mut verts, mut inds, paper, face, sky8, blk8, reg)
+}
+
+/// A map in one hand, smaller and to its side.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderOneHandedMap
+pub fn emit_one_handed_map(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, view: Pose4, face: Option<MapFace>, left: bool, raised: f32, swing: f32, slim: bool, sky8: u8, blk8: u8, reg: BakedRegistry,
+) -> u64 {
+    let pi: f32 = 3.14159265f32
+    let d2r: f32 = 0.0174532925f32
+    let i: f32 = if left { -1.0f32 } else { 1.0f32 }
+    let side = view.mul(Pose4.translation(i * 0.125f32, -0.125f32, 0.0f32))
+    let quads = emit_player_arm(mut verts, mut inds, side.mul(Pose4.rot_z(i * 10.0f32 * d2r)).player_arm(left, raised, swing), left, slim, sky8, blk8)
+    let root = std.f32.sqrt(swing)
+    let push = std.f32.sin(root * pi)
+    let paper = side.mul(Pose4.translation(i * 0.51f32, -0.08f32 - 1.2f32 * (1.0f32 - raised), -0.75f32))
+        .mul(Pose4.translation(i * -0.5f32 * push, 0.4f32 * std.f32.sin(root * pi * 2.0f32) - 0.3f32 * push, -0.3f32 * std.f32.sin(swing * pi)))
+        .mul(Pose4.rot_x(push * -45.0f32 * d2r)).mul(Pose4.rot_y(i * push * -30.0f32 * d2r))
+    quads + emit_held_map(mut verts, mut inds, paper, face, sky8, blk8, reg)
+}
