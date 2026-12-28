@@ -27,6 +27,7 @@ ORIGINAL_JDK_TOOLS = {
     "truth-pack/numbers/ask/AskOptions.java",
     "truth-pack/numbers/ask/AskParticles.java",
     "truth-pack/numbers/ask/AskSky.java",
+    "truth-pack/numbers/ask/AskUses.java",
     "truth-pack/numbers/ask/Vanilla.java",
     "truth-pack/numbers/ask/World.java",
     "tools/client-list/AskList.java",
