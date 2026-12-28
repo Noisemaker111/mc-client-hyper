@@ -483,6 +483,25 @@ public class AskHandles {
             });
         }
 
+        // Whole chunk columns, as the server first sends them, and what then stands in them.
+        var laid = new Block[] { Blocks.STONE, Blocks.OAK_PLANKS, Blocks.GLASS, Blocks.WATER, Blocks.OAK_STAIRS };
+        for (int[] column : new int[][] { { 0, 0 }, { -2, 3 }, { 5, -5 } }) {
+            var chunk = new net.minecraft.world.level.chunk.LevelChunk(stage, new net.minecraft.world.level.ChunkPos(column[0], column[1]));
+            var inColumn = new ArrayList<BlockPos>();
+            for (int i = 0; i < 20; i++) {
+                var p = new BlockPos(column[0] * 16 + (i * 5) % 16, -64 + i * 19, column[1] * 16 + (i * 7) % 16);
+                chunk.setBlockState(p, laid[i % laid.length].defaultBlockState(), false);
+                inColumn.add(p);
+            }
+            inColumn.add(new BlockPos(column[0] * 16 + 8, 200, column[1] * 16 + 8));
+            for (var p : inColumn) Collections.addAll(ABOUT, p.getX(), p.getY(), p.getZ());
+            say("level_chunk_with_light", new ClientboundLevelChunkWithLightPacket(chunk, stage.getLightEngine(), null, null), () -> {
+                var words = new StringBuilder("cells");
+                for (var p : inColumn) words.append(' ').append(p.getX()).append(',').append(p.getY()).append(',').append(p.getZ()).append(':').append(Block.getId(stage.getChunk(column[0], column[1]).getBlockState(p)));
+                return List.of(words.toString());
+            });
+        }
+
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
         write(out + "/handles.said.gz", saidBytes);
