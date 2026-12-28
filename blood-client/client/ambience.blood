@@ -1,0 +1,406 @@
+/// What is heard that no one sends: the music of the place, the air of a biome, caves and water. Vanilla's own handlers,
+/// run by the client on its own dice.
+namespace voxel_client
+
+/// `Music`: an event, the least and most ticks of quiet before it, and whether it cuts another off.
+pub struct Music {
+    pub sound: str
+    pub min_delay: i32
+    pub max_delay: i32
+    pub replace: bool
+}
+
+/// @derived net/minecraft/sounds/Musics
+pub fn Music.menu() -> Music { Music { sound: "music.menu", min_delay: 20, max_delay: 600, replace: true } }
+pub fn Music.creative() -> Music { Music { sound: "music.creative", min_delay: 12_000, max_delay: 24_000, replace: false } }
+pub fn Music.dragon() -> Music { Music { sound: "music.dragon", min_delay: 0, max_delay: 0, replace: true } }
+pub fn Music.end() -> Music { Music { sound: "music.end", min_delay: 6_000, max_delay: 24_000, replace: true } }
+pub fn Music.under_water() -> Music { Music { sound: "music.under_water", min_delay: 12_000, max_delay: 24_000, replace: false } }
+pub fn Music.game() -> Music { Music { sound: "music.game", min_delay: 12_000, max_delay: 24_000, replace: false } }
+
+/// What a biome's data says is heard in it. An empty name is a sound it does not have.
+pub struct BiomeSounds {
+    pub loop_sound: str = ""
+    pub mood: str = ""
+    pub mood_delay: i32 = 6_000
+    pub mood_extent: i32 = 8
+    pub mood_offset: f64 = 2.0
+    pub additions: str = ""
+    pub additions_chance: f64 = 0.0
+    pub music: str = ""
+    pub music_min: i32 = 12_000
+    pub music_max: i32 = 24_000
+    pub music_replace: bool = false
+    /// `BiomeTags.PLAYS_UNDERWATER_MUSIC`
+    pub underwater_music: bool = false
+}
+
+priv fn number(c: std.json.Cursor, otherwise: f64) -> f64 {
+    try { c.as_f64()? } catch { std.json.Bad { .. } => otherwise }
+}
+
+priv fn event_name(c: std.json.Cursor) -> str {
+    if (try c.as_str()) is .Ok(s) { return strip_mc_namespace(s) }
+    ""
+}
+
+/// `effects` of a biome's JSON.
+/// @derived net/minecraft/world/level/biome/BiomeSpecialEffects
+pub fn read_biome_sounds(raw: [u8]) -> BiomeSounds {
+    let out = BiomeSounds {}
+    let cur = std.json.Cursor.new(raw)
+    loop {
+        let .Ok(.Some(part)) = try cur.next_field() else { break }
+        if !part.key_eq("effects") { continue }
+        let effects = part.value
+        loop {
+            let .Ok(.Some(e)) = try effects.next_field() else { break }
+            if e.key_eq("ambient_sound") { out.loop_sound = event_name(e.value) }
+            else if e.key_eq("mood_sound") {
+                let m = e.value
+                loop {
+                    let .Ok(.Some(f)) = try m.next_field() else { break }
+                    if f.key_eq("sound") { out.mood = event_name(f.value) }
+                    else if f.key_eq("tick_delay") { out.mood_delay = number(f.value, 6_000.0).to_i32() }
+                    else if f.key_eq("block_search_extent") { out.mood_extent = number(f.value, 8.0).to_i32() }
+                    else if f.key_eq("offset") { out.mood_offset = number(f.value, 2.0) }
+                }
+            } else if e.key_eq("additions_sound") {
+                let m = e.value
+                loop {
+                    let .Ok(.Some(f)) = try m.next_field() else { break }
+                    if f.key_eq("sound") { out.additions = event_name(f.value) }
+                    else if f.key_eq("tick_chance") { out.additions_chance = number(f.value, 0.0) }
+                }
+            } else if e.key_eq("music") {
+                let m = e.value
+                loop {
+                    let .Ok(.Some(f)) = try m.next_field() else { break }
+                    if f.key_eq("sound") { out.music = event_name(f.value) }
+                    else if f.key_eq("min_delay") { out.music_min = number(f.value, 12_000.0).to_i32() }
+                    else if f.key_eq("max_delay") { out.music_max = number(f.value, 24_000.0).to_i32() }
+                    else if f.key_eq("replace_current_music") { out.music_replace = try { f.value.as_bool()? } catch { std.json.Bad { .. } => false } }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The biomes that stand for their `BIOME_*` kind where several share one.
+priv fn stands_for_kind(name: str) -> bool {
+    name == "plains" || name == "forest" || name == "birch_forest" || name == "taiga" || name == "snowy_plains" || name == "jagged_peaks"
+        || name == "savanna" || name == "jungle" || name == "badlands" || name == "lukewarm_ocean" || name == "cold_ocean" || name == "ocean"
+        || name == "windswept_hills" || name == "the_end"
+}
+
+/// Every biome's sounds, by `BIOME_*` kind, from the player's own jar.
+pub fn load_biome_sounds(jar_path: str) -> Vec<BiomeSounds> needs { std.sys.Fs } {
+    let out: Vec<BiomeSounds> = []
+    for _ in 0u64..BIOME_COUNT { out.push(BiomeSounds {}) }
+    if jar_path.is_empty() { return out }
+    let jar_bytes = try { std.sys.Fs.read(jar_path)? } catch { _ => return out }
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(jar_bytes.view_of(), opts)? } catch { _ => return out }
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    let filled: Vec<bool> = Vec.filled<bool>(BIOME_COUNT, false)
+    for wire in 0i32..64i32 {
+        let name = VANILLA_BIOME_NAMES[wire.to_u64()].clone()
+        let kind = vanilla_biome_kind_for_wire_id(wire).to_u64()
+        if kind >= BIOME_COUNT || (filled[kind] && !stands_for_kind(name.clone())) { continue }
+        buf.clear()
+        if (try archive.bytes_into("data/minecraft/worldgen/biome/${name}.json", opts, mut scratch, mut buf)) is .Ok(_n) {
+            let sounds = read_biome_sounds(buf.view_of())
+            // `data/minecraft/tags/worldgen/biome/plays_underwater_music.json`: the oceans and the rivers.
+            sounds.underwater_music = name.ends_with("ocean") || name.ends_with("river")
+            out[kind] = move sounds
+            filled[kind] = true
+        }
+    }
+    out
+}
+
+/// Where the player is, as `Minecraft.getSituationalMusic` asks it.
+pub struct MusicSituation {
+    /// No level: the title screen.
+    pub menu: bool = false
+    pub dimension: u8 = 0u8
+    /// A boss bar that plays its own music is up.
+    pub boss_music: bool = false
+    pub under_water: bool = false
+    pub creative: bool = false
+    /// Underwater music is already playing.
+    pub playing_under_water: bool = false
+}
+
+/// @derived net/minecraft/client/Minecraft.getSituationalMusic
+pub fn situational_music(s: MusicSituation, biome: BiomeSounds) -> Music {
+    if s.menu { return Music.menu() }
+    if s.dimension == DIM_END { return if s.boss_music { Music.dragon() } else { Music.end() } }
+    if (s.playing_under_water || s.under_water) && biome.underwater_music { return Music.under_water() }
+    if s.dimension != DIM_NETHER && s.creative { return Music.creative() }
+    if biome.music.is_empty() { return Music.game() }
+    Music { sound: biome.music.clone(), min_delay: biome.music_min, max_delay: biome.music_max, replace: biome.music_replace }
+}
+
+/// `MusicManager`: what is playing and the ticks of quiet left.
+pub struct MusicManager {
+    pub current: str = ""
+    pub delay: i32 = 100
+    pub dice: JavaRandom
+}
+
+/// What a tick of the manager asks of the speakers.
+pub struct MusicStep {
+    pub stop: str = ""
+    pub play: str = ""
+}
+
+priv fn lesser(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn greater(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// `Mth.nextInt`: between the two, both ends in.
+priv fn next_between(mut dice: JavaRandom, low: i32, high: i32) -> i32 {
+    if low >= high { return low }
+    dice.below((high - low + 1).to_u64()).to_i32() + low
+}
+
+/// @derived net/minecraft/client/sounds/MusicManager.tick
+pub fn MusicManager.tick(mut m: MusicManager, music: Music, active: bool) -> MusicStep {
+    let step = MusicStep {}
+    if !m.current.is_empty() {
+        let playing = active
+        if m.current != music.sound && music.replace {
+            step.stop = m.current.clone()
+            playing = false
+            m.delay = next_between(mut m.dice, 0, music.min_delay / 2)
+        }
+        if !playing {
+            m.current = ""
+            m.delay = lesser(m.delay, next_between(mut m.dice, music.min_delay, music.max_delay))
+        }
+    }
+    m.delay = lesser(m.delay, music.max_delay)
+    if m.current.is_empty() {
+        let due = m.delay <= 0
+        m.delay -= 1
+        if due {
+            m.current = music.sound.clone()
+            step.play = music.sound.clone()
+            m.delay = 2_147_483_647
+        }
+    }
+    step
+}
+
+/// A looping sound and how far it has faded in: it is as loud as its fade over 40.
+pub struct FadingLoop {
+    pub sound: str
+    pub fade: i32 = 0
+    pub way: i32 = 1
+}
+
+/// The player's ambient handlers: the biome's loop, mood and additions, the water and the bubble columns.
+pub struct Ambience {
+    pub loops: Vec<FadingLoop> = []
+    pub biome: i32 = -1
+    pub moodiness: f32 = 0.0f32
+    pub was_under: bool = false
+    pub under_fade: i32 = 0
+    /// The water's own loop is running, fading in or out.
+    pub under_loop: bool = false
+    pub in_column: bool = false
+    pub ticked: bool = false
+    pub dice: JavaRandom
+}
+
+/// What the handlers ask the world about the player, a tick.
+pub struct AmbientMoment {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub eye_y: f64
+    pub under_water: bool = false
+    /// The bubble column the player's body is in: 0 none, 1 rising, 2 sinking.
+    pub column: u8 = 0u8
+    pub spectator: bool = false
+}
+
+/// A sound that plays in the head, wherever the head is.
+priv fn in_head(name: str) -> SoundCue {
+    SoundCue { name: name.clone(), source: SOUND_AMBIENT, relative: true }
+}
+
+/// @derived net/minecraft/client/player/LocalPlayer.updateIsUnderwater & net/minecraft/client/resources/sounds/UnderwaterAmbientSoundHandler & net/minecraft/client/resources/sounds/UnderwaterAmbientSoundInstances$UnderwaterAmbientSoundInstance.tick
+priv fn Ambience.water(mut a: Ambience, m: AmbientMoment, mut cues: Vec<SoundCue>) {
+    if m.under_water != a.was_under && !m.spectator {
+        cues.push(SoundCue { name: if m.under_water { "ambient.underwater.enter" } else { "ambient.underwater.exit" }, source: SOUND_AMBIENT, x: m.x, y: m.y, z: m.z })
+        if m.under_water { a.under_loop = true }
+        a.was_under = m.under_water
+    }
+    if a.under_loop {
+        if a.under_fade < 0 {
+            a.under_loop = false
+            a.under_fade = 0
+        } else {
+            a.under_fade = lesser(a.under_fade + (if m.under_water { 1 } else { -2 }), 40)
+        }
+    }
+    if m.under_water {
+        let roll = a.dice.next_f32()
+        if roll < 0.0001f32 { cues.push(in_head("ambient.underwater.loop.additions.ultra_rare")) }
+        else if roll < 0.001f32 { cues.push(in_head("ambient.underwater.loop.additions.rare")) }
+        else if roll < 0.01f32 { cues.push(in_head("ambient.underwater.loop.additions")) }
+    }
+}
+
+/// @derived net/minecraft/client/resources/sounds/BubbleColumnAmbientSoundHandler.tick
+priv fn Ambience.bubbles(mut a: Ambience, m: AmbientMoment, mut cues: Vec<SoundCue>) {
+    if m.column != 0u8 && !a.in_column && a.ticked && !m.spectator {
+        let name = if m.column == 2u8 { "block.bubble_column.whirlpool_inside" } else { "block.bubble_column.upwards_inside" }
+        cues.push(SoundCue { name, source: SOUND_PLAYERS, x: m.x, y: m.y, z: m.z })
+    }
+    a.in_column = m.column != 0u8
+}
+
+/// The biome's loops cross-fade over 40 ticks as the player walks from one to another.
+/// @derived net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler.tick & net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler$LoopSoundInstance
+priv fn Ambience.enter_biome(mut a: Ambience, biome: i32, sounds: BiomeSounds) {
+    let kept: Vec<FadingLoop> = []
+    while (try a.loops.pop()) is .Ok(l) { if l.fade >= 0 { kept.push(move l) } }
+    a.loops = move kept
+    if biome != a.biome {
+        a.biome = biome
+        let found = false
+        for i in 0u64..a.loops.len() {
+            let own = !sounds.loop_sound.is_empty() && a.loops[i].sound == sounds.loop_sound
+            if own {
+                found = true
+                a.loops[i].fade = greater(a.loops[i].fade, 0)
+                a.loops[i].way = 1
+            } else {
+                a.loops[i].fade = lesser(a.loops[i].fade, 40)
+                a.loops[i].way = -1
+            }
+        }
+        if !found && !sounds.loop_sound.is_empty() { a.loops.push(FadingLoop { sound: sounds.loop_sound.clone() }) }
+    }
+    for i in 0u64..a.loops.len() { a.loops[i].fade += a.loops[i].way }
+}
+
+/// Vanilla's cave noises: the longer the player stays where little light reaches, the nearer the next one.
+/// @derived net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler.tick & net/minecraft/client/resources/sounds/SimpleSoundInstance.forAmbientMood
+priv fn Ambience.mood(mut a: Ambience, m: AmbientMoment, sounds: BiomeSounds, world: VoxelWorld, mut cues: Vec<SoundCue>) {
+    if sounds.mood.is_empty() { return }
+    let extent = sounds.mood_extent
+    let across = (extent * 2 + 1).to_u64()
+    let x = m.x + a.dice.below(across).to_i32().to_f64() - extent.to_f64()
+    let y = m.eye_y + a.dice.below(across).to_i32().to_f64() - extent.to_f64()
+    let z = m.z + a.dice.below(across).to_i32().to_f64() - extent.to_f64()
+    let (bx, by, bz) = (std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32())
+    let (sky, block) = world.get_light(bx, by, bz)
+    if sky > 0u8 { a.moodiness -= sky.to_f32() / 15.0f32 * 0.001f32 }
+    else { a.moodiness -= (block.to_f32() - 1.0f32) / sounds.mood_delay.to_f32() }
+    if a.moodiness < 1.0f32 {
+        a.moodiness = std.f32.max(a.moodiness, 0.0f32)
+        return
+    }
+    let (dx, dy, dz) = (bx.to_f64() + 0.5 - m.x, by.to_f64() + 0.5 - m.eye_y, bz.to_f64() + 0.5 - m.z)
+    let far = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let out = far + sounds.mood_offset
+    cues.push(SoundCue { name: sounds.mood.clone(), source: SOUND_AMBIENT, x: m.x + dx / far * out, y: m.eye_y + dy / far * out, z: m.z + dz / far * out })
+    a.moodiness = 0.0f32
+}
+
+/// A tick of every ambient handler. What is to start goes into `cues`; `loops` says how loud each loop now is.
+/// @derived net/minecraft/client/player/LocalPlayer.tick
+pub fn Ambience.tick(mut a: Ambience, m: AmbientMoment, biome: i32, sounds: BiomeSounds, world: VoxelWorld, mut cues: Vec<SoundCue>) {
+    a.water(m, mut cues)
+    a.bubbles(m, mut cues)
+    a.enter_biome(biome, sounds)
+    if !sounds.additions.is_empty() && a.dice.next_f64() < sounds.additions_chance { cues.push(in_head(sounds.additions.clone())) }
+    a.mood(m, sounds, world, mut cues)
+    a.ticked = true
+}
+
+/// The loops that should be heard now, and how loud.
+pub fn Ambience.heard(a: Ambience) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    for i in 0u64..a.loops.len() {
+        if a.loops[i].fade >= 0 { out.push((a.loops[i].sound.clone(), std.f32.min(a.loops[i].fade.to_f32() / 40.0f32, 1.0f32))) }
+    }
+    if a.under_loop && a.under_fade >= 0 { out.push(("ambient.underwater.loop", std.f32.max(0.0f32, std.f32.min(a.under_fade.to_f32() / 40.0f32, 1.0f32)))) }
+    out
+}
+
+/// Everything of a place that is heard: its music and its air.
+pub struct Soundscape {
+    /// By `BIOME_*` kind.
+    pub biomes: Vec<BiomeSounds>
+    pub ambience: Ambience
+    pub music: MusicManager
+}
+
+/// The player, as the handlers see them.
+pub struct Hearer {
+    pub feet: math.Vec3
+    pub eye: math.Vec3
+    pub game_mode: u8
+    /// A boss bar that asks for its music is up.
+    pub boss_music: bool
+}
+
+pub fn Soundscape.new(jar_path: str, seed: u64) -> Soundscape needs { std.sys.Fs } {
+    Soundscape { biomes: load_biome_sounds(jar_path), ambience: Ambience { dice: JavaRandom.seeded(seed) }, music: MusicManager { dice: JavaRandom.seeded(seed ^ 0x9E37_79B9u64) } }
+}
+
+priv fn cell(v: f32) -> i32 { std.f32.floor(v).to_i32() }
+
+/// Whether the eyes are below the water's surface.
+/// @derived net/minecraft/world/entity/Entity.updateFluidOnEyes
+fn eyes_in_water(world: VoxelWorld, eye: math.Vec3) -> bool {
+    let (x, y, z) = (cell(eye.x), cell(eye.y), cell(eye.z))
+    if !holds_water(world.get_block(x, y, z)) { return false }
+    holds_water(world.get_block(x, y + 1, z)) || eye.y - y.to_f32() < 8.0f32 / 9.0f32
+}
+
+/// The bubble column the player's box, less 0.4 above and below, is in: 0 none, 1 rising, 2 sinking.
+priv fn column_at(world: VoxelWorld, facts: BlockFacts, feet: math.Vec3) -> u8 {
+    for y in cell(feet.y + 0.401f32)..cell(feet.y + PLAYER_HEIGHT - 0.401f32) + 1 {
+        for x in cell(feet.x - PLAYER_HALF_WIDTH + 0.001f32)..cell(feet.x + PLAYER_HALF_WIDTH - 0.001f32) + 1 {
+            for z in cell(feet.z - PLAYER_HALF_WIDTH + 0.001f32)..cell(feet.z + PLAYER_HALF_WIDTH - 0.001f32) + 1 {
+                let st = world.get_block(x, y, z)
+                if facts.name(st) == "bubble_column" { return if facts.prop(st, "drag") == "true" { 2u8 } else { 1u8 } }
+            }
+        }
+    }
+    0u8
+}
+
+/// One client tick: the biome's air, then the music of the place.
+/// @derived net/minecraft/client/Minecraft.tick
+pub fn Soundscape.tick(mut s: Soundscape, mut player: SoundPlayer, world: VoxelWorld, facts: BlockFacts, ears: Ears, h: Hearer) needs { std.sys.Fs } {
+    let kind = world.get_biome_at(cell(h.feet.x), cell(h.feet.y), cell(h.feet.z))
+    let k = if kind.to_u64() < s.biomes.len() { kind.to_u64() } else { 0u64 }
+    if s.biomes.is_empty() { return }
+    let spectator = h.game_mode == 3u8
+    let moment = AmbientMoment {
+        x: h.feet.x.to_f64(), y: h.feet.y.to_f64(), z: h.feet.z.to_f64(), eye_y: h.eye.y.to_f64(),
+        under_water: eyes_in_water(world, h.eye), column: column_at(world, facts, h.feet), spectator,
+    }
+    let cues: Vec<SoundCue> = []
+    s.ambience.tick(moment, kind.to_i32(), s.biomes[k], world, mut cues)
+    for i in 0u64..cues.len() { player.cue(world, ears, cues[i]) }
+    let heard = s.ambience.heard()
+    player.hold_loops(world, ears, heard.view_of())
+
+    let situation = MusicSituation {
+        dimension: world.dimension, boss_music: h.boss_music, under_water: moment.under_water, creative: h.game_mode == 1u8,
+        playing_under_water: s.music.current == "music.under_water",
+    }
+    let music = situational_music(situation, s.biomes[k])
+    let step = s.music.tick(music, player.playing(SOUND_MUSIC, s.music.current.clone()))
+    if !step.stop.is_empty() { player.cue(world, ears, SoundCue { name: step.stop.clone(), source: SOUND_MUSIC, stop: true }) }
+    if !step.play.is_empty() { player.cue(world, ears, SoundCue { name: step.play.clone(), source: SOUND_MUSIC, relative: true }) }
+}

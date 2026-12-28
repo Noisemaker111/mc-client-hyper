@@ -3,8 +3,11 @@
 namespace voxel_client
 
 /// `SoundSource`, as the protocol counts them.
+pub const SOUND_MUSIC: u8 = 1u8
 pub const SOUND_WEATHER: u8 = 3u8
 pub const SOUND_BLOCKS: u8 = 4u8
+pub const SOUND_PLAYERS: u8 = 7u8
+pub const SOUND_AMBIENT: u8 = 8u8
 
 /// `Library.DEFAULT_CHANNEL_COUNT` less the eight kept for music: a sound past these is not played.
 pub const MAX_VOICES: u64 = 247u64
@@ -30,6 +33,10 @@ pub struct SoundCue {
     /// The entity it moves with, or 0.
     pub entity: i32 = 0
     pub stop: bool = false
+    /// Heard in the head, wherever it is.
+    pub relative: bool = false
+    /// Begins again when it ends.
+    pub looping: bool = false
 }
 
 /// `SoundType.getBreakSound` as a block breaks, `getPlaceSound` as it is placed, `getHitSound` as it is dug.
@@ -264,6 +271,38 @@ pub struct SoundWave {
     pub rate: u32
 }
 
+/// A file decoded as it is heard, as vanilla streams its music and loops.
+pub struct SoundStream {
+    /// The file, kept to begin a loop again.
+    pub ogg: Vec<u8>
+    pub decoder: VorbisStream
+    pub channels: u64
+    pub pcm: Vec<u8>
+    /// The frame of the whole that `pcm` begins at.
+    pub from: u64
+}
+
+/// Decodes until frame `until` of the whole is held, and lets go of what is before `from`.
+/// @derived net/minecraft/client/sounds/LoopingAudioStream & com/mojang/blaze3d/audio/Channel.pumpBuffers
+pub fn SoundStream.fill(mut s: SoundStream, from: u64, until: u64, looping: bool) {
+    let frame = s.channels * 2u64
+    let held = s.from + s.pcm.len() / frame
+    if from > s.from {
+        let first = if from < held { from } else { held }
+        let kept: Vec<u8> = []
+        for i in (first - s.from) * frame..s.pcm.len() { kept.push(s.pcm[i]) }
+        s.from = first
+        s.pcm = move kept
+    }
+    while s.from + s.pcm.len() / frame < until {
+        if s.decoder.next_block(mut s.pcm, 1_000_000u64) is .None {
+            if !looping { return }
+            let .Some(again) = VorbisStream.open(s.ogg.view_of()) else { return }
+            s.decoder = move again
+        }
+    }
+}
+
 pub struct SoundVoice {
     pub name: str
     pub file: str
@@ -281,6 +320,11 @@ pub struct SoundVoice {
     /// What each speaker had at the end of the last block; below zero before the first.
     pub left: f32
     pub right: f32
+    pub relative: bool = false
+    pub looping: bool = false
+    /// The choice's own volume, which a loop's fade is multiplied into.
+    pub own_volume: f32 = 1.0f32
+    pub stream: Option<SoundStream> = .None
 }
 
 pub struct SoundPlayer {
@@ -345,6 +389,14 @@ priv fn SoundPlayer.load(mut p: SoundPlayer, file: str) -> bool needs { std.sys.
     true
 }
 
+priv fn SoundPlayer.open_stream(p: SoundPlayer, file: str) -> Option<SoundStream> needs { std.sys.Fs } {
+    let .Some(book) = p.book else { return .None }
+    let .Some(ogg) = read_asset(book.root.clone(), book.hashes, "minecraft/sounds/${file}.ogg") else { return .None }
+    let .Some(decoder) = VorbisStream.open(ogg.view_of()) else { return .None }
+    let channels = decoder.channels.to_u64()
+    .Some(SoundStream { ogg, decoder: move decoder, channels, pcm: [], from: 0u64 })
+}
+
 /// Where an entity is; the player's own is at the ears.
 priv fn SoundPlayer.place_of(p: SoundPlayer, world: VoxelWorld, ears: Ears, id: i32) -> Option<(f64, f64, f64)> {
     if id == p.self_id { return .Some((ears.x, ears.y, ears.z)) }
@@ -352,8 +404,41 @@ priv fn SoundPlayer.place_of(p: SoundPlayer, world: VoxelWorld, ears: Ears, id: 
     .Some((e.x, e.y, e.z))
 }
 
-/// Starts or stops what a cue asks. Music and the nether's loops, which vanilla streams, are asked for by neither
-/// the server nor the world, and are left out.
+/// Whether a sound of this name from this source is still playing.
+/// @derived net/minecraft/client/sounds/SoundEngine.isActive
+pub fn SoundPlayer.playing(p: SoundPlayer, source: u8, name: str) -> bool {
+    for i in 0u64..p.voices.len() { if p.voices[i].source == source && p.voices[i].name == name { return true } }
+    false
+}
+
+/// Keeps the loops as loud as `heard` says, starting those not yet playing and ending those not in it.
+/// @derived net/minecraft/client/sounds/SoundEngine.tickNonPaused
+pub fn SoundPlayer.hold_loops(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, heard: [(str, f32)]) needs { std.sys.Fs } {
+    let kept: Vec<SoundVoice> = []
+    let held: Vec<bool> = Vec.filled<bool>(heard.len(), false)
+    let voices = std.mem.take(mut p.voices)
+    while (try voices.pop()) is .Ok(v) {
+        if !v.looping {
+            kept.push(move v)
+            continue
+        }
+        for i in 0u64..heard.len() {
+            let (name, level) = (heard[i].0.clone(), heard[i].1)
+            if held[i] || name != v.name { continue }
+            held[i] = true
+            v.gain = std.f32.min(level * v.own_volume, 1.0f32)
+            kept.push(move v)
+            break
+        }
+    }
+    p.voices = move kept
+    for i in 0u64..heard.len() {
+        let (name, level) = (heard[i].0.clone(), heard[i].1)
+        if !held[i] && level > 0.0f32 { p.cue(world, ears, SoundCue { name, source: SOUND_AMBIENT, volume: level, relative: true, looping: true }) }
+    }
+}
+
+/// Starts or stops what a cue asks. Music, loops and what `sounds.json` says to stream are decoded as they are heard.
 /// @derived net/minecraft/client/sounds/SoundEngine.play & net/minecraft/client/sounds/SoundEngine.stop
 pub fn SoundPlayer.cue(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, c: SoundCue) needs { std.sys.Fs } {
     if c.stop {
@@ -364,12 +449,13 @@ pub fn SoundPlayer.cue(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, c: Sou
         p.voices = move kept
         return
     }
-    if p.voices.len() >= MAX_VOICES { return }
+    // Music has channels of its own.
+    if c.source != SOUND_MUSIC && p.voices.len() >= MAX_VOICES { return }
     let dice = JavaRandom.seeded(if c.seed is .Some(s) { s } else { (p.dice.bits(32u64) << 32u64) | p.dice.bits(32u64) })
     let picked: Option<SoundChoice> = if p.book is .Some(book) { book.pick(c.name.clone(), mut dice) } else { .None }
     let .Some(choice) = picked else { return }
     let volume = c.volume * choice.volume
-    if volume <= 0.0f32 || choice.stream { return }
+    if volume <= 0.0f32 { return }
     let (x, y, z) = (c.x, c.y, c.z)
     if c.entity != 0 {
         let .Some(at) = p.place_of(world, ears, c.entity) else { return }
@@ -377,15 +463,25 @@ pub fn SoundPlayer.cue(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, c: Sou
         y = at.1
         z = at.2
     }
-    if !p.load(choice.name.clone()) { return }
-    let .Some(wave) = p.waves.get_view(choice.name) else { return }
+    let stream: Option<SoundStream> = .None
+    let rate = 0u32
+    if choice.stream || c.looping {
+        let .Some(opened) = p.open_stream(choice.name.clone()) else { return }
+        rate = opened.decoder.rate
+        stream = .Some(move opened)
+    } else {
+        if !p.load(choice.name.clone()) { return }
+        let .Some(wave) = p.waves.get_view(choice.name) else { return }
+        rate = wave.rate
+    }
     let chance = if c.wobble > 0.0f32 { (p.dice.next_f32() - p.dice.next_f32()) * c.wobble } else { 0.0f32 }
     let pitch = c.pitch * (1.0f32 + chance) * choice.pitch
     let speed = if pitch < 0.5f32 { 0.5f32 } else if pitch > 2.0f32 { 2.0f32 } else { pitch }
     p.voices.push(SoundVoice {
         name: c.name.clone(), file: choice.name.clone(), source: c.source, entity: c.entity, x, y, z,
         gain: if volume > 1.0f32 { 1.0f32 } else { volume }, range: (if volume > 1.0f32 { volume } else { 1.0f32 }) * choice.range,
-        step: (speed.to_f64() * wave.rate.to_f64() / MIX_RATE.to_f64() * 65_536.0 + 0.5).to_u64(), cursor: 0u64, left: -1.0f32, right: -1.0f32,
+        step: (speed.to_f64() * rate.to_f64() / MIX_RATE.to_f64() * 65_536.0 + 0.5).to_u64(), cursor: 0u64, left: -1.0f32, right: -1.0f32,
+        relative: c.relative, looping: c.looping, own_volume: choice.volume, stream: move stream,
     })
 }
 
@@ -420,6 +516,41 @@ priv fn sample_at(pcm: [u8], i: u64) -> f32 {
     (pcm[at].to_u16() | (pcm[at + 1u64].to_u16() << 8u16)).to_i16().to_f32()
 }
 
+/// Adds a voice's next block to `sum`. `pcm` begins at frame `from` of its file.
+priv fn mix_voice(mut v: SoundVoice, pcm: [u8], channels: u64, from: u64, ears: Ears, mut sum: Vec<f32>) {
+    let frames = sum.len() / 2u64
+    let d = math.Vec3.new((v.x - ears.x).to_f32(), (v.y - ears.y).to_f32(), (v.z - ears.z).to_f32())
+    let placed = channels == 1u64
+    let (l, r) = if !placed { (1.0f32, 1.0f32) }
+    else if v.relative { speaker_gains(0.0f32, 0.0f32, 0.0f32, v.range) }
+    else { speaker_gains(d.dot(ears.right), d.dot(ears.up), d.dot(ears.ahead), v.range) }
+    let (to_l, to_r) = (l * v.gain, r * v.gain)
+    if v.left < 0.0f32 {
+        v.left = to_l
+        v.right = to_r
+    }
+    let length = from + pcm.len() / 2u64 / channels
+    for i in 0u64..frames {
+        let whole = v.cursor >> 16u64
+        if whole >= length { break }
+        let at = whole - from
+        let part = (v.cursor & 65_535u64).to_f32() / 65_536.0f32
+        let t = i.to_f32() / frames.to_f32()
+        let a = sample_at(pcm, at * channels)
+        let left = a + (sample_at(pcm, (at + 1u64) * channels) - a) * part
+        let right = left
+        if !placed {
+            let b = sample_at(pcm, at * channels + 1u64)
+            right = b + (sample_at(pcm, (at + 1u64) * channels + 1u64) - b) * part
+        }
+        sum[i * 2u64] += left * (v.left + (to_l - v.left) * t)
+        sum[i * 2u64 + 1u64] += right * (v.right + (to_r - v.right) * t)
+        v.cursor += v.step
+    }
+    v.left = to_l
+    v.right = to_r
+}
+
 /// The next `frames` of everything playing, as 16-bit stereo. A stereo file has no place: it is heard as it is.
 /// @derived net/minecraft/client/sounds/SoundEngine.tickNonPaused & com/mojang/blaze3d/audio/Channel
 pub fn SoundPlayer.mix(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, frames: u64) -> Vec<u8> {
@@ -433,36 +564,22 @@ pub fn SoundPlayer.mix(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, frames
             v.y = at.1
             v.z = at.2
         }
-        let .Some(wave) = p.waves.get_view(v.file) else { continue }
-        let d = math.Vec3.new((v.x - ears.x).to_f32(), (v.y - ears.y).to_f32(), (v.z - ears.z).to_f32())
-        let placed = wave.channels == 1u64
-        let (l, r) = if placed { speaker_gains(d.dot(ears.right), d.dot(ears.up), d.dot(ears.ahead), v.range) } else { (1.0f32, 1.0f32) }
-        let (to_l, to_r) = (l * v.gain, r * v.gain)
-        if v.left < 0.0f32 {
-            v.left = to_l
-            v.right = to_r
+        // The stream is taken out while the voice moves on: borrowed from inside it, it would be copied whole.
+        let taken = std.mem.take(mut v.stream)
+        if taken is .Some(_) {
+            let .Some(stream) = move taken else { continue }
+            // Far enough for this block and the sample after its last.
+            stream.fill(v.cursor >> 16u64, ((v.cursor + v.step * frames) >> 16u64) + 2u64, v.looping)
+            let length = stream.from + stream.pcm.len() / 2u64 / stream.channels
+            mix_voice(mut v, stream.pcm.view_of(), stream.channels, stream.from, ears, mut sum)
+            v.stream = .Some(move stream)
+            if (v.cursor >> 16u64) < length { kept.push(move v) }
+        } else {
+            let .Some(wave) = p.waves.get_view(v.file) else { continue }
+            let length = wave.pcm.len() / 2u64 / wave.channels
+            mix_voice(mut v, wave.pcm.view_of(), wave.channels, 0u64, ears, mut sum)
+            if (v.cursor >> 16u64) < length { kept.push(move v) }
         }
-        let length = wave.pcm.len() / 2u64 / wave.channels
-        let pcm = wave.pcm.view_of()
-        for i in 0u64..frames {
-            let whole = v.cursor >> 16u64
-            if whole >= length { break }
-            let part = (v.cursor & 65_535u64).to_f32() / 65_536.0f32
-            let t = i.to_f32() / frames.to_f32()
-            let a = sample_at(pcm, whole * wave.channels)
-            let left = a + (sample_at(pcm, (whole + 1u64) * wave.channels) - a) * part
-            let right = left
-            if !placed {
-                let b = sample_at(pcm, whole * wave.channels + 1u64)
-                right = b + (sample_at(pcm, (whole + 1u64) * wave.channels + 1u64) - b) * part
-            }
-            sum[i * 2u64] += left * (v.left + (to_l - v.left) * t)
-            sum[i * 2u64 + 1u64] += right * (v.right + (to_r - v.right) * t)
-            v.cursor += v.step
-        }
-        v.left = to_l
-        v.right = to_r
-        if (v.cursor >> 16u64) < length { kept.push(move v) }
     }
     p.voices = move kept
     let out = std.bytes.Bytes.with_capacity(frames * 4u64)
