@@ -1,0 +1,358 @@
+/// Blocks a piston moves: the server only says that a piston fired, and every client works out what moves, and moves it.
+namespace voxel_client
+
+pub const STICKY_PISTON_STATES: u16 = 1_992u16
+pub const PISTON_STATES: u16 = 2_011u16
+pub const PISTON_HEAD_STATES: u16 = 2_023u16
+pub const MOVING_PISTON_STATES: u16 = 2_063u16
+priv const MOST_PUSHED: u64 = 12u64
+
+/// Down, up, north, south, west and east, as `Direction` numbers them; the opposite of `d` is `d ^ 1`.
+pub const PISTON_WAYS: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+/// A state's `facing` (north, east, south, west, up, down) by those numbers, and back.
+priv const FACING_OF_WAY: [u16; 6] = [5u16, 4u16, 0u16, 2u16, 3u16, 1u16]
+priv const WAY_OF_FACING: [u64; 6] = [2u64, 5u64, 3u64, 4u64, 1u64, 0u64]
+
+/// A block on its way, standing in the cell it is going to.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity
+@derive(Copy)
+pub struct MovingBlock {
+    pub state: u16
+    /// The way the piston looks.
+    pub way: u64
+    pub extending: bool
+    /// Whether it is the piston's own head.
+    pub source: bool
+    pub progress: f32 = 0.0f32
+    pub before: f32 = 0.0f32
+    pub waited: u32 = 0u32
+}
+
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.getProgress
+pub fn MovingBlock.progress_at(b: MovingBlock, part: f32) -> f32 {
+    let p = if part > 1.0f32 { 1.0f32 } else { part }
+    b.before + p * (b.progress - b.before)
+}
+
+/// How far from its cell it is drawn.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.getXOff
+pub fn MovingBlock.offset(b: MovingBlock, progress: f32) -> (f32, f32, f32) {
+    let far = if b.extending { progress - 1.0f32 } else { 1.0f32 - progress }
+    let (x, y, z) = PISTON_WAYS[b.way]
+    (x.to_f32() * far, y.to_f32() * far, z.to_f32() * far)
+}
+
+/// The way it moves, which for one pulled back is not the way its piston looks.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.getMovementDirection
+pub fn MovingBlock.heading(b: MovingBlock) -> u64 { if b.extending { b.way } else { b.way ^ 1u64 } }
+
+pub fn is_sticky_piston(state: u16) -> bool { state >= STICKY_PISTON_STATES && state < STICKY_PISTON_STATES + 12u16 }
+pub fn is_piston(state: u16) -> bool { is_sticky_piston(state) || (state >= PISTON_STATES && state < PISTON_STATES + 12u16) }
+pub fn is_piston_head(state: u16) -> bool { state >= PISTON_HEAD_STATES && state < PISTON_HEAD_STATES + 24u16 }
+pub fn is_moving_piston(state: u16) -> bool { state >= MOVING_PISTON_STATES && state < MOVING_PISTON_STATES + 12u16 }
+
+/// The way a piston or its head looks.
+pub fn piston_way(state: u16) -> u64 {
+    if is_piston_head(state) { return WAY_OF_FACING[((state - PISTON_HEAD_STATES) / 4u16).to_u64()] }
+    let first = if is_sticky_piston(state) { STICKY_PISTON_STATES } else { PISTON_STATES }
+    WAY_OF_FACING[((state - first) % 6u16).to_u64()]
+}
+
+pub fn piston_state(sticky: bool, way: u64, extended: bool) -> u16 {
+    (if sticky { STICKY_PISTON_STATES } else { PISTON_STATES }) + (if extended { 0u16 } else { 6u16 }) + FACING_OF_WAY[way]
+}
+
+pub fn piston_head_state(sticky: bool, way: u64, short: bool) -> u16 {
+    PISTON_HEAD_STATES + FACING_OF_WAY[way] * 4u16 + (if short { 0u16 } else { 2u16 }) + (if sticky { 1u16 } else { 0u16 })
+}
+
+priv fn moving_piston_state(sticky: bool, way: u64) -> u16 {
+    MOVING_PISTON_STATES + FACING_OF_WAY[way] * 2u16 + (if sticky { 1u16 } else { 0u16 })
+}
+
+priv fn step_to(at: (i32, i32, i32), way: u64, far: i32) -> (i32, i32, i32) {
+    let (x, y, z) = PISTON_WAYS[way]
+    (at.0 + x * far, at.1 + y * far, at.2 + z * far)
+}
+
+priv fn pack_cell(at: (i32, i32, i32)) -> u64 { mc_pack_block_pos_1211(at.0, at.1, at.2) }
+
+priv fn VoxelWorld.push_of(world: VoxelWorld, state: u16) -> u16 {
+    if state.to_u64() < world.push_facts.len() { world.push_facts[state.to_u64()] } else { PUSH_NEVER }
+}
+
+/// Whether a piston can move `state` the way `heading`; `breaks` counts what breaks when pushed.
+/// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.isPushable
+priv fn VoxelWorld.is_pushable(world: VoxelWorld, state: u16, at: (i32, i32, i32), heading: u64, breaks: bool, way: u64) -> bool {
+    let low = dim_min_section_y(world.dimension) * 16
+    let high = low + (if world.dimension == DIM_OVERWORLD { 384 } else { 256 })
+    if at.1 < low || at.1 >= high { return false }
+    if is_air_state(state) { return true }
+    if (heading == 0u64 && at.1 == low) || (heading == 1u64 && at.1 == high - 1) { return false }
+    let facts = world.push_of(state)
+    if (facts & PUSH_NEVER) != 0u16 { return false }
+    let reaction = facts & 7u16
+    if reaction == PUSH_BLOCK { return false }
+    if reaction == PUSH_DESTROY { return breaks }
+    if reaction == PUSH_PUSH_ONLY { return heading == way }
+    (facts & PUSH_HOLDS) == 0u16
+}
+
+/// What one push moves and what it breaks, nearest the piston first.
+/// @derived net/minecraft/world/level/block/piston/PistonStructureResolver
+priv struct Push {
+    piston: (i32, i32, i32)
+    way: u64
+    heading: u64
+    moved: Vec<(i32, i32, i32)>
+    broken: Vec<(i32, i32, i32)>
+}
+
+/// `BlockTags.FIRE`, whose flames break off nothing.
+priv fn is_fire(state: u16) -> bool { state >= 2_360u16 && state <= 2_872u16 }
+
+priv fn is_glue(state: u16) -> bool { state == STATE_SLIME_BLOCK || state == STATE_HONEY_BLOCK }
+
+/// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.canStickToEachOther
+priv fn sticks(a: u16, b: u16) -> bool { (is_glue(a) || is_glue(b)) && !(is_glue(a) && is_glue(b) && a != b) }
+
+priv fn Push.place(p: Push, at: (i32, i32, i32)) -> Option<u64> {
+    for i in 0u64..p.moved.len() { if p.moved[i] == at { return .Some(i) } }
+    .None
+}
+
+/// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.resolve
+priv fn Push.resolve(mut p: Push, world: VoxelWorld, extending: bool) -> bool {
+    let start = step_to(p.piston, p.way, if extending { 1 } else { 2 })
+    let first = world.get_block(start.0, start.1, start.2)
+    if !world.is_pushable(first, start, p.heading, false, p.way) {
+        if !extending || (world.push_of(first) & 7u16) != PUSH_DESTROY { return false }
+        p.broken.push(start)
+        return true
+    }
+    if !p.add_line(world, start, p.heading) { return false }
+    let i = 0u64
+    while i < p.moved.len() {
+        let at = p.moved[i]
+        if is_glue(world.get_block(at.0, at.1, at.2)) && !p.add_branches(world, at) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.addBlockLine
+priv fn Push.add_line(mut p: Push, world: VoxelWorld, at: (i32, i32, i32), way: u64) -> bool {
+    let state = world.get_block(at.0, at.1, at.2)
+    if is_air_state(state) || !world.is_pushable(state, at, p.heading, false, way) || at == p.piston || p.place(at).is_some() { return true }
+    let behind = 1u64
+    if behind + p.moved.len() > MOST_PUSHED { return false }
+    while is_glue(state) {
+        let next = step_to(at, p.heading ^ 1u64, behind.to_i32())
+        let glue = state
+        state = world.get_block(next.0, next.1, next.2)
+        if is_air_state(state) || !sticks(glue, state) || !world.is_pushable(state, next, p.heading, false, p.heading ^ 1u64) || next == p.piston { break }
+        behind += 1u64
+        if behind + p.moved.len() > MOST_PUSHED { return false }
+    }
+    let added = 0u64
+    let back = behind
+    while back > 0u64 {
+        back -= 1u64
+        p.moved.push(step_to(at, p.heading ^ 1u64, back.to_i32()))
+        added += 1u64
+    }
+    let ahead = 1i32
+    while true {
+        let next = step_to(at, p.heading, ahead)
+        if p.place(next) is .Some(met) {
+            p.reorder(added, met)
+            let i = 0u64
+            while i <= met + added && i < p.moved.len() {
+                let c = p.moved[i]
+                if is_glue(world.get_block(c.0, c.1, c.2)) && !p.add_branches(world, c) { return false }
+                i += 1u64
+            }
+            return true
+        }
+        let there = world.get_block(next.0, next.1, next.2)
+        if is_air_state(there) { return true }
+        if !world.is_pushable(there, next, p.heading, true, p.heading) || next == p.piston { return false }
+        if (world.push_of(there) & 7u16) == PUSH_DESTROY {
+            p.broken.push(next)
+            return true
+        }
+        if p.moved.len() >= MOST_PUSHED { return false }
+        p.moved.push(next)
+        added += 1u64
+        ahead += 1
+    }
+    false
+}
+
+/// The `added` blocks at the end go in front of those from `met` on.
+/// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.reorderListAtCollision
+priv fn Push.reorder(mut p: Push, added: u64, met: u64) {
+    let old = p.moved.clone()
+    let end = old.len() - added
+    p.moved.clear()
+    for i in 0u64..met { p.moved.push(old[i]) }
+    for i in end..old.len() { p.moved.push(old[i]) }
+    for i in met..end { p.moved.push(old[i]) }
+}
+
+/// @derived net/minecraft/world/level/block/piston/PistonStructureResolver.addBranchingBlocks
+priv fn Push.add_branches(mut p: Push, world: VoxelWorld, at: (i32, i32, i32)) -> bool {
+    let state = world.get_block(at.0, at.1, at.2)
+    for way in 0u64..6u64 {
+        if way / 2u64 == p.heading / 2u64 { continue }
+        let next = step_to(at, way, 1)
+        if sticks(world.get_block(next.0, next.1, next.2), state) && !p.add_line(world, next, way) { return false }
+    }
+    true
+}
+
+priv fn VoxelWorld.put_moving(mut world: VoxelWorld, at: (i32, i32, i32), sticky: bool, block: MovingBlock) {
+    let _ = world.set_block(at.0, at.1, at.2, moving_piston_state(sticky, block.way))
+    world.moving_blocks.insert(pack_cell(at), block)
+}
+
+/// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.moveBlocks
+priv fn VoxelWorld.move_blocks(mut world: VoxelWorld, piston: (i32, i32, i32), way: u64, sticky: bool, extending: bool) -> bool {
+    let front = step_to(piston, way, 1)
+    if !extending && is_piston_head(world.get_block(front.0, front.1, front.2)) { let _ = world.set_block(front.0, front.1, front.2, STATE_AIR) }
+    let heading = if extending { way } else { way ^ 1u64 }
+    let p = Push { piston, way, heading, moved: [], broken: [] }
+    if !p.resolve(world, extending) { return false }
+    let states: Vec<u16> = []
+    for i in 0u64..p.moved.len() { states.push(world.get_block(p.moved[i].0, p.moved[i].1, p.moved[i].2)) }
+    let b = p.broken.len()
+    while b > 0u64 {
+        b -= 1u64
+        let at = p.broken[b]
+        let state = world.get_block(at.0, at.1, at.2)
+        let _ = world.set_block(at.0, at.1, at.2, STATE_AIR)
+        if !is_fire(state) { world.level_events.push(LevelEvent { kind: PISTON_BREAK_EVENT, x: at.0, y: at.1, z: at.2, data: state.to_i32() }) }
+    }
+    let filled: Vec<(i32, i32, i32)> = []
+    let i = p.moved.len()
+    while i > 0u64 {
+        i -= 1u64
+        let to = step_to(p.moved[i], heading, 1)
+        world.put_moving(to, false, MovingBlock { state: states[i], way, extending, source: false })
+        filled.push(to)
+    }
+    if extending {
+        world.put_moving(front, sticky, MovingBlock { state: piston_head_state(sticky, way, false), way, extending: true, source: true })
+        filled.push(front)
+    }
+    for k in 0u64..p.moved.len() {
+        let stays = false
+        for j in 0u64..filled.len() { if filled[j] == p.moved[k] { stays = true } }
+        if !stays { let _ = world.set_block(p.moved[k].0, p.moved[k].1, p.moved[k].2, STATE_AIR) }
+    }
+    true
+}
+
+/// Puts a moving block down where it is going, at once.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.finalTick
+priv fn VoxelWorld.end_move(mut world: VoxelWorld, at: (i32, i32, i32)) {
+    let .Some(b) = world.moving_blocks.remove(pack_cell(at)) else { return }
+    if is_moving_piston(world.get_block(at.0, at.1, at.2)) { let _ = world.set_block(at.0, at.1, at.2, if b.source { STATE_AIR } else { b.state }) }
+}
+
+/// A piston at `at` fires: 0 pushes, 1 pulls back, 2 lets go of what it holds. Says whether there is a piston.
+/// @derived net/minecraft/world/level/block/piston/PistonBaseBlock.triggerEvent
+pub fn VoxelWorld.piston_fires(mut world: VoxelWorld, at: (i32, i32, i32), action: u8, param: u8) -> bool {
+    let piston = world.get_block(at.0, at.1, at.2)
+    if !is_piston(piston) { return false }
+    if world.push_facts.is_empty() { world.push_facts = expand_runs(STATE_PUSH_RUNS) }
+    let sticky = is_sticky_piston(piston)
+    let way = piston_way(piston)
+    world.entities_dirty = true
+    if action == 0u8 {
+        if world.move_blocks(at, way, sticky, true) { let _ = world.set_block(at.0, at.1, at.2, piston_state(sticky, way, true)) }
+        return true
+    }
+    let front = step_to(at, way, 1)
+    world.end_move(front)
+    world.put_moving(at, sticky, MovingBlock { state: piston_state(sticky, (param & 7u8).to_u64() % 6u64, false), way, extending: false, source: true })
+    if sticky {
+        let far = step_to(at, way, 2)
+        let held = world.get_block(far.0, far.1, far.2)
+        if is_moving_piston(held) && world.moving_blocks.lookup(pack_cell(far)) is .Some(b) && b.way == way && b.extending {
+            world.end_move(far)
+            return true
+        }
+        let reaction = world.push_of(held) & 7u16
+        if action == 1u8 && !is_air_state(held) && world.is_pushable(held, far, way ^ 1u64, false, way) && reaction == PUSH_NORMAL {
+            let _ = world.move_blocks(at, way, sticky, false)
+            return true
+        }
+    }
+    let _ = world.set_block(front.0, front.1, front.2, STATE_AIR)
+    true
+}
+
+/// Moves every moving block on by a tick. One that has arrived waits for the server's word for five ticks more.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.tick
+pub fn VoxelWorld.tick_moving_blocks(mut world: VoxelWorld) {
+    if world.moving_blocks.len() == 0u64 { return }
+    let cells: Vec<u64> = []
+    let keys = world.moving_blocks.keys_view()
+    for i in 0u64..keys.len() { cells.push(keys[i]) }
+    for i in 0u64..cells.len() {
+        let .Some(b) = world.moving_blocks.lookup(cells[i]) else { continue }
+        b.before = b.progress
+        if b.before >= 1.0f32 {
+            if b.waited >= 5u32 {
+                let (x, y, z) = mc_unpack_block_pos_1211(cells[i])
+                let _ = world.moving_blocks.remove(cells[i])
+                if is_moving_piston(world.get_block(x, y, z)) { let _ = world.set_block(x, y, z, b.state) }
+                continue
+            }
+            b.waited += 1u32
+        } else {
+            b.progress = if b.progress + 0.5f32 > 1.0f32 { 1.0f32 } else { b.progress + 0.5f32 }
+        }
+        world.moving_blocks.insert(cells[i], b)
+    }
+    world.entities_dirty = true
+}
+
+/// What is drawn for a moving block `part` of the way into the tick: each state, and whether it travels.
+/// @derived net/minecraft/client/renderer/blockentity/PistonHeadRenderer.render
+pub fn MovingBlock.drawn(b: MovingBlock, part: f32) -> Vec<(u16, bool)> {
+    let progress = b.progress_at(part)
+    if is_air_state(b.state) { return [] }
+    if is_piston_head(b.state) {
+        return [(piston_head_state((b.state - PISTON_HEAD_STATES) % 2u16 == 1u16, piston_way(b.state), progress <= 0.5f32), true)]
+    }
+    if b.source && !b.extending {
+        let sticky = is_sticky_piston(b.state)
+        let way = piston_way(b.state)
+        return [(piston_head_state(sticky, way, progress >= 0.5f32), true), (piston_state(sticky, way, true), false)]
+    }
+    [(b.state, true)]
+}
+
+/// Every moving block within 68 blocks of the camera. It is lit as it stood in the cell it left.
+/// @derived net/minecraft/client/renderer/blockentity/PistonHeadRenderer.render
+pub fn append_moving_blocks(mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let part = world.tick_part()
+    let keys = world.moving_blocks.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(b) = world.moving_blocks.lookup(keys[i]) else { continue }
+        let to = mc_unpack_block_pos_1211(keys[i])
+        let dx = to.0.to_f32() + 0.5f32 - world.cam_x
+        let dy = to.1.to_f32() + 0.5f32 - world.cam_y
+        let dz = to.2.to_f32() + 0.5f32 - world.cam_z
+        if dx * dx + dy * dy + dz * dz >= 68.0f32 * 68.0f32 { continue }
+        let off = b.offset(b.progress_at(part))
+        let left = step_to(to, b.heading() ^ 1u64, 1)
+        let drawn = b.drawn(part)
+        for k in 0u64..drawn.len() {
+            let (state, travels) = drawn[k]
+            append_world_block_model(mut mesh, mut layers, world, reg, state, if travels { left } else { to }, to, if travels { off } else { (0.0f32, 0.0f32, 0.0f32) })
+        }
+    }
+}
