@@ -130,6 +130,12 @@ public class AskSends {
                 net.minecraft.world.entity.player.ChatVisiblity.byId(Integer.parseInt(s[2])), s[3].equals("1"), Integer.parseInt(s[4]), net.minecraft.world.entity.HumanoidArm.values()[Integer.parseInt(s[5])], false, s[6].equals("1"))), (Object[]) s);
         gameMode();
 
+        // Looking at a server from the list, over the status protocol's own codec.
+        var status = net.minecraft.network.protocol.status.StatusProtocols.SERVERBOUND;
+        said("status/status_request", encode(status, net.minecraft.network.protocol.status.ServerboundStatusRequestPacket.INSTANCE));
+        for (long stamp : new long[] { 0, 1, 987654321L, -1 })
+            said("status/ping_request", encode(status, new net.minecraft.network.protocol.ping.ServerboundPingRequestPacket(stamp)), Long.toString(stamp));
+
         String out = args[0];
         write(out + "/sends.asked.gz", askedBytes);
         write(out + "/sends.said.gz", saidBytes);
@@ -215,10 +221,19 @@ public class AskSends {
     }
 
     static void say(String name, Packet<? super ServerGamePacketListener> packet, Object... values) throws IOException {
+        said(name, encode(play, packet), values);
+    }
+
+    @SuppressWarnings("unchecked")
+    static <L extends net.minecraft.network.PacketListener, B extends io.netty.buffer.ByteBuf> byte[] encode(ProtocolInfo<L> protocol, Packet<? super L> packet) {
         var buf = Unpooled.buffer();
-        play.codec().encode(buf, packet);
+        ((net.minecraft.network.codec.StreamCodec<io.netty.buffer.ByteBuf, Packet<? super L>>) (net.minecraft.network.codec.StreamCodec<?, ?>) protocol.codec()).encode(buf, packet);
         var bytes = new byte[buf.readableBytes()];
         buf.readBytes(bytes);
+        return bytes;
+    }
+
+    static void said(String name, byte[] bytes, Object... values) throws IOException {
         asked.writeUTF(name);
         asked.writeByte(values.length);
         var told = new StringBuilder();
