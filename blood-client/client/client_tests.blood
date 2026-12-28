@@ -2047,3 +2047,31 @@ test "a banner's patterns and a pot's sherds are read from block entity data, an
     let _ = world.unload_chunk(0, -1)
     assert world.block_entities.len() == 0u64
 }
+
+test "a spawner's mob turns only near the player and ever faster, and keeps its turn when the server speaks again" {
+    let world = VoxelWorld.new()
+    let at = mc_pack_block_pos_1211(3, 70, 2)
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(at)
+    mc_write_varint(mut raw, KIND_MOB_SPAWNER)
+    raw.push_byte(10u8)
+    push_nbt_name(mut raw, 10u8, "SpawnData")
+    push_nbt_name(mut raw, 10u8, "entity")
+    push_nbt_name(mut raw, 8u8, "id")
+    raw.push_u16_be(13u16); raw.push_str("minecraft:pig")
+    raw.push_byte(0u8); raw.push_byte(0u8)
+    push_nbt_name(mut raw, 2u8, "Delay")
+    raw.push_u16_be(2u16)
+    raw.push_byte(0u8)
+    assert apply_block_entity_data_packet(raw.view_of(), mut world)
+    tick_block_entities(mut world)
+    let .Some(far) = world.block_entities.lookup(at) else { assert false; return }
+    assert far.mob.entity_type == ENTITY_TYPE_PIG && far.spin == 0.0f32 && far.delay == 2i64
+    world.cam_x = 3.5f32; world.cam_y = 72.0f32; world.cam_z = 2.5f32
+    tick_block_entities(mut world)
+    let .Some(near) = world.block_entities.lookup(at) else { assert false; return }
+    assert near.delay == 1i64 && (near.spin - 1_000.0f32 / 201.0f32).abs() < 0.001f32
+    assert apply_block_entity_data_packet(raw.view_of(), mut world)
+    let .Some(again) = world.block_entities.lookup(at) else { assert false; return }
+    assert again.spin == near.spin && again.delay == 2i64
+}

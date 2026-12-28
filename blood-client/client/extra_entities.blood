@@ -717,12 +717,12 @@ const BEACON_GLOW_TILE: u32 = 4_093u32
 /// @derived net/minecraft/client/renderer/blockentity/BeaconRenderer.renderQuad
 priv fn push_beam_wall(
     mut mesh: ChunkMesh, wx: f32, wz: f32, a: (f32, f32), b: (f32, f32), y0: f32, y1: f32,
-    v0: f32, per_block: f32, colour: u32, tile: u32,
+    v0: f32, per_block: f32, sheet: (u32, u32), colour: u32, tile: u32,
 ) {
     let aw = ATLAS_WIDTH.to_f32()
     let ah = ATLAS_HEIGHT.to_f32()
-    let ua = SPRITE_BEACON_BEAM_X.to_f32() / aw
-    let ub = (SPRITE_BEACON_BEAM_X + 16u32).to_f32() / aw
+    let ua = sheet.0.to_f32() / aw
+    let ub = (sheet.0 + 16u32).to_f32() / aw
     let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, 255u8, 255u8) | 128u32
     let top = v0 + (y1 - y0) * per_block
     let v = v0
@@ -731,8 +731,8 @@ priv fn push_beam_wall(
         let next = std.f32.min(tile_start + 1.0f32, top)
         let lo = y0 + (v - v0) / per_block
         let hi = y0 + (next - v0) / per_block
-        let v_lo = (SPRITE_BEACON_BEAM_Y.to_f32() + (v - tile_start) * 16.0f32) / ah
-        let v_hi = (SPRITE_BEACON_BEAM_Y.to_f32() + (next - tile_start) * 16.0f32) / ah
+        let v_lo = (sheet.1.to_f32() + (v - tile_start) * 16.0f32) / ah
+        let v_hi = (sheet.1.to_f32() + (next - tile_start) * 16.0f32) / ah
         let base = mesh.vertices.len().to_u32()
         mesh.vertices.push(Vertex { x: wx + a.0, y: hi, z: wz + a.1, u: ub, v: v_hi, tile_id: tile, packed_color: colour, packed_meta: meta })
         mesh.vertices.push(Vertex { x: wx + a.0, y: lo, z: wz + a.1, u: ub, v: v_lo, tile_id: tile, packed_color: colour, packed_meta: meta })
@@ -751,9 +751,8 @@ priv fn push_beam_wall(
 /// @derived net/minecraft/client/renderer/blockentity/BeaconRenderer.renderBeaconBeam
 priv fn push_beacon_beam_segment(
     mut mesh: ChunkMesh, mut glow: ChunkMesh, wx: f32, wz: f32, y0: f32, y1: f32,
-    radius: f32, glow_radius: f32, game_time: i64, cr: u8, cg: u8, cb: u8,
+    radius: f32, glow_radius: f32, stretch: f32, sheet: (u32, u32), ticks: f32, cr: u8, cg: u8, cb: u8,
 ) {
-    let ticks = (game_time % 40i64).to_i32().to_f32()
     let slide = -ticks * 0.2f32 - std.f32.floor(-ticks * 0.1f32)
     let phase = slide - std.f32.floor(slide)
     let turn = (ticks * 2.25f32 - 45.0f32) * 0.0174532925f32
@@ -762,17 +761,43 @@ priv fn push_beacon_beam_segment(
     // The corners `(0, r)`, `(r, 0)`, `(-r, 0)`, `(0, -r)` turned about the vertical axis.
     let north = (s, c); let east = (c, -s); let west = (-c, s); let south = (-s, -c)
     let colour = pack_vertex_color(cr, cg, cb, 1.0f32)
-    let core_rate = 0.5f32 / radius
-    push_beam_wall(mut mesh, wx, wz, north, east, y0, y1, phase, core_rate, colour, 0u32)
-    push_beam_wall(mut mesh, wx, wz, south, west, y0, y1, phase, core_rate, colour, 0u32)
-    push_beam_wall(mut mesh, wx, wz, east, south, y0, y1, phase, core_rate, colour, 0u32)
-    push_beam_wall(mut mesh, wx, wz, west, north, y0, y1, phase, core_rate, colour, 0u32)
+    let core_rate = 0.5f32 / radius * stretch
+    push_beam_wall(mut mesh, wx, wz, north, east, y0, y1, phase, core_rate, sheet, colour, 0u32)
+    push_beam_wall(mut mesh, wx, wz, south, west, y0, y1, phase, core_rate, sheet, colour, 0u32)
+    push_beam_wall(mut mesh, wx, wz, east, south, y0, y1, phase, core_rate, sheet, colour, 0u32)
+    push_beam_wall(mut mesh, wx, wz, west, north, y0, y1, phase, core_rate, sheet, colour, 0u32)
     let g = glow_radius
     let p = (-g, -g); let q = (g, -g); let r = (-g, g); let t = (g, g)
-    push_beam_wall(mut glow, wx, wz, p, q, y0, y1, phase, 1.0f32, colour, BEACON_GLOW_TILE)
-    push_beam_wall(mut glow, wx, wz, t, r, y0, y1, phase, 1.0f32, colour, BEACON_GLOW_TILE)
-    push_beam_wall(mut glow, wx, wz, q, t, y0, y1, phase, 1.0f32, colour, BEACON_GLOW_TILE)
-    push_beam_wall(mut glow, wx, wz, r, p, y0, y1, phase, 1.0f32, colour, BEACON_GLOW_TILE)
+    push_beam_wall(mut glow, wx, wz, p, q, y0, y1, phase, stretch, sheet, colour, BEACON_GLOW_TILE)
+    push_beam_wall(mut glow, wx, wz, t, r, y0, y1, phase, stretch, sheet, colour, BEACON_GLOW_TILE)
+    push_beam_wall(mut glow, wx, wz, q, t, y0, y1, phase, stretch, sheet, colour, BEACON_GLOW_TILE)
+    push_beam_wall(mut glow, wx, wz, r, p, y0, y1, phase, stretch, sheet, colour, BEACON_GLOW_TILE)
+}
+
+priv const BEACON_BEAM_AT: (u32, u32) = (SPRITE_BEACON_BEAM_X, SPRITE_BEACON_BEAM_Y)
+
+/// The ticks a beam turns and climbs by: they start over every two seconds.
+priv fn VoxelWorld.beam_ticks(world: VoxelWorld) -> f32 {
+    (world.game_time % 40i64).to_i32().to_f32() + 1.0f32 + world.tick_part()
+}
+
+/// The beam a gateway sends both ways: rising and falling over its first ten seconds, and for two after it takes someone.
+/// @derived net/minecraft/client/renderer/blockentity/TheEndGatewayRenderer.render & net/minecraft/world/level/block/entity/TheEndGatewayBlockEntity.getSpawnPercent, getCooldownPercent
+priv fn append_gateway_beam(mut mesh: ChunkMesh, mut glow: ChunkMesh, world: VoxelWorld, x: i32, y: i32, z: i32) {
+    let at = mc_pack_block_pos_1211(x, y, z)
+    let ticks = world.tick_part() + 1.0f32
+    // One the server has told nothing of is as old as the level is here.
+    let age = if world.block_entities.lookup(at) is .Some(data) { data.age.to_f32() + ticks } else { world.anim_ticks + 1.0f32 }
+    let since = world.block_motion(at).since + 1.0f32
+    let fresh = age < 201.0f32
+    if !fresh && since >= 41.0f32 { return }
+    let done = if fresh { age / 200.0f32 } else { since / 40.0f32 }
+    let part = std.f32.sin((if done > 1.0f32 { 1.0f32 } else { done }) * 3.1415927f32)
+    let top = if world.dimension == DIM_OVERWORLD { 320.0f32 } else { 256.0f32 }
+    let reach = std.f32.floor(part * (if fresh { top } else { 50.0f32 }))
+    if reach < 1.0f32 { return }
+    let (r, g, b) = if fresh { (199u8, 78u8, 189u8) } else { (137u8, 50u8, 184u8) }
+    push_beacon_beam_segment(mut mesh, mut glow, x.to_f32() + 0.5f32, z.to_f32() + 0.5f32, y.to_f32() - reach, y.to_f32() + reach, 0.15f32, 0.175f32, part, GATEWAY_BEAM_AT, world.beam_ticks(), r, g, b)
 }
 
 /// Emits vertical 3D Beacon Beams (`BeaconRenderer.renderBeaconBeam`, `entity/beacon_beam.png`)
@@ -801,11 +826,7 @@ pub fn append_beacon_beams_mesh(mut mesh: ChunkMesh, mut glow: ChunkMesh, world:
                 for lx in 0i64..16i64 {
                     let blk_st = sec.get(lx, ly, lz)
                     if blk_st == 12_514u16 {
-                        // `TheEndGatewayRenderer.render`: newly spawned End Gateway emits a vertical `DyeColor.MAGENTA` (`0xC74EBD`) beam.
-                        let bx = sk.cx * 16 + lx.to_i32()
-                        let by = sk.sy * 16 + ly.to_i32()
-                        let bz = sk.cz * 16 + lz.to_i32()
-                        push_beacon_beam_segment(mut mesh, mut glow, bx.to_f32() + 0.5f32, bz.to_f32() + 0.5f32, (by - 64).to_f32(), (by + 64).to_f32(), 0.15f32, 0.175f32, world.game_time, 199u8, 78u8, 189u8)
+                        append_gateway_beam(mut mesh, mut glow, world, sk.cx * 16 + lx.to_i32(), sk.sy * 16 + ly.to_i32(), sk.cz * 16 + lz.to_i32())
                         continue
                     }
                     if blk_st != 7_918u16 { continue }
@@ -832,7 +853,7 @@ pub fn append_beacon_beams_mesh(mut mesh: ChunkMesh, mut glow: ChunkMesh, world:
                             let nb: u8 = if !has_tinted { db } else { ((cur_b.to_u32() + db.to_u32()) / 2u32).to_u8() }
                             if !has_tinted || nr != cur_r || ng != cur_g || nb != cur_b {
                                 if y > seg_y0 {
-                                    push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), y.to_f32(), 0.2f32, 0.25f32, world.game_time, cur_r, cur_g, cur_b)
+                                    push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), y.to_f32(), 0.2f32, 0.25f32, 1.0f32, BEACON_BEAM_AT, world.beam_ticks(), cur_r, cur_g, cur_b)
                                 }
                                 seg_y0 = y
                                 cur_r = nr; cur_g = ng; cur_b = nb
@@ -842,7 +863,7 @@ pub fn append_beacon_beams_mesh(mut mesh: ChunkMesh, mut glow: ChunkMesh, world:
                         y += 1
                     }
                     if max_y > seg_y0 {
-                        push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), max_y.to_f32(), 0.2f32, 0.25f32, world.game_time, cur_r, cur_g, cur_b)
+                        push_beacon_beam_segment(mut mesh, mut glow, wx, wz, seg_y0.to_f32(), max_y.to_f32(), 0.2f32, 0.25f32, 1.0f32, BEACON_BEAM_AT, world.beam_ticks(), cur_r, cur_g, cur_b)
                     }
                 }
             }
