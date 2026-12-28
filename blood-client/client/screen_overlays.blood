@@ -61,6 +61,11 @@ pub const OVERLAY_VILLAGER_ARROW_Y: u32 = 2_048u32
 pub const OVERLAY_VILLAGER_ARROW_W: u32 = 10u32
 pub const OVERLAY_VILLAGER_ARROW_H: u32 = 9u32
 pub const OVERLAY_VILLAGER_XP_BG_X: u32 = 748u32
+/// The struck-through line over an old price, the arrow of a trade that is sold out, and the green of the bar.
+pub const OVERLAY_VILLAGER_STRUCK_X: u32 = 860u32
+pub const OVERLAY_VILLAGER_SOLD_X: u32 = 872u32
+pub const OVERLAY_VILLAGER_XP_FULL_X: u32 = 886u32
+pub const OVERLAY_VILLAGER_EXTRAS_Y: u32 = 6_008u32
 pub const OVERLAY_VILLAGER_XP_BG_Y: u32 = 2_048u32
 pub const OVERLAY_VILLAGER_XP_W: u32 = 102u32
 pub const OVERLAY_VILLAGER_XP_H: u32 = 5u32
@@ -191,6 +196,14 @@ pub fn blit_screen_overlay_textures(
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/container/villager/trade_arrow.png") is .Some(vaimg) {
         blit_sprite_exact(mut dst, OVERLAY_VILLAGER_ARROW_X, OVERLAY_VILLAGER_ARROW_Y, OVERLAY_VILLAGER_ARROW_W, OVERLAY_VILLAGER_ARROW_H, vaimg)
         loaded += 1u64
+    }
+    let extras: [(str, u32, u32, u32); 3] = [("discount_strikethrough", OVERLAY_VILLAGER_STRUCK_X, 9u32, 2u32), ("trade_arrow_out_of_stock", OVERLAY_VILLAGER_SOLD_X, 10u32, 9u32), ("experience_bar_current", OVERLAY_VILLAGER_XP_FULL_X, 102u32, 5u32)]
+    for i in 0u64..3u64 {
+        let (name, x, sw, sh) = extras[i]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/container/villager/${name}.png") is .Some(sprite) {
+            blit_sprite_exact(mut dst, x, OVERLAY_VILLAGER_EXTRAS_Y, sw, sh, sprite)
+            loaded += 1u64
+        }
     }
     if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/gui/sprites/container/villager/experience_bar_background.png") is .Some(vximg) {
         blit_sprite_exact(mut dst, OVERLAY_VILLAGER_XP_BG_X, OVERLAY_VILLAGER_XP_BG_Y, OVERLAY_VILLAGER_XP_W, OVERLAY_VILLAGER_XP_H, vximg)
@@ -557,8 +570,19 @@ pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRe
     let mt_half = ((mt_w / ui_scale + 0.5f32).to_i32() / 2).to_f32() * ui_scale
     push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + 187.0f32 * ui_scale - mt_half, y0 + 6.0f32 * ui_scale, ui_scale, full_title, tc, tc, tc, 1.0f32, false, reg)
     push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + 107.0f32 * ui_scale, y0 + 72.0f32 * ui_scale, ui_scale, "Inventory", tc, tc, tc, 1.0f32, false, reg)
-    // Exact Vanilla `MerchantScreen.renderProgressBar` (`102x5` at `(left + 136, top + 16)`)
-    push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, x0 + 136.0f32 * ui_scale, y0 + 16.0f32 * ui_scale, OVERLAY_VILLAGER_XP_W.to_f32() * ui_scale, OVERLAY_VILLAGER_XP_H.to_f32() * ui_scale, OVERLAY_VILLAGER_XP_BG_X, OVERLAY_VILLAGER_XP_BG_Y, OVERLAY_VILLAGER_XP_W, OVERLAY_VILLAGER_XP_H, 1.0f32)
+    // `MerchantScreen.renderProgressBar`: a master has none; below that, how far to the next level.
+    let level = st.container.merchant_level
+    if level >= 1 && level < 5 {
+        push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, x0 + 136.0f32 * ui_scale, y0 + 16.0f32 * ui_scale, OVERLAY_VILLAGER_XP_W.to_f32() * ui_scale, OVERLAY_VILLAGER_XP_H.to_f32() * ui_scale, OVERLAY_VILLAGER_XP_BG_X, OVERLAY_VILLAGER_XP_BG_Y, OVERLAY_VILLAGER_XP_W, OVERLAY_VILLAGER_XP_H, 1.0f32)
+        let needs: [i32; 5] = [0, 10, 70, 150, 250]
+        let (from, to) = (needs[(level - 1).to_u64()], needs[level.to_u64()])
+        let gained = st.container.merchant_xp - from
+        if gained >= 0 {
+            let full = std.f32.floor(102.0f32 / (to - from).to_f32() * gained.to_f32()).to_i32()
+            let green = if full > 102 { 102 } else { full }
+            if green > 0 { push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, x0 + 136.0f32 * ui_scale, y0 + 16.0f32 * ui_scale, green.to_f32() * ui_scale, 5.0f32 * ui_scale, OVERLAY_VILLAGER_XP_FULL_X, OVERLAY_VILLAGER_EXTRAS_Y, green.to_u32(), 5u32, 1.0f32) }
+        }
+    }
     // Exact Vanilla `MerchantScreen.renderScroller` (`6x27` at `(left + 94, top + 18)`)
     let scroller_x = if st.container.merchant_offer_count > 7u8 { OVERLAY_VILLAGER_SCROLLER_X } else { OVERLAY_VILLAGER_SCROLLER_DIS_X }
     push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, x0 + 94.0f32 * ui_scale, y0 + 18.0f32 * ui_scale, OVERLAY_VILLAGER_SCROLLER_W.to_f32() * ui_scale, OVERLAY_VILLAGER_SCROLLER_H.to_f32() * ui_scale, scroller_x, OVERLAY_VILLAGER_SCROLLER_Y, OVERLAY_VILLAGER_SCROLLER_W, OVERLAY_VILLAGER_SCROLLER_H, 1.0f32)
@@ -579,9 +603,23 @@ pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRe
             // `iload 17 = top + 19 + row*20 = by0 + 1`; costA `(left+10, by0+1)` center `(bx0+13, by0+9)`,
             // arrow `(left+5+35+20, by0+1+3) = (bx0+55, by0+4)`, result `(left+73, by0+1)` center `(bx0+76, by0+9)`.
             if off.cost_a_id > 0 && off.cost_a_count > 0 {
-                push_slot_stack(mut hud.vertices, mut hud.indices, w, h, ui_scale, bx0 + 13.0f32 * ui_scale, by0 + 9.0f32 * ui_scale, ContainerSlotItem { item_id: off.cost_a_id, count: off.cost_a_count }, reg)
+                if off.base_count == off.cost_a_count {
+                    push_slot_stack(mut hud.vertices, mut hud.indices, w, h, ui_scale, bx0 + 13.0f32 * ui_scale, by0 + 9.0f32 * ui_scale, ContainerSlotItem { item_id: off.cost_a_id, count: off.cost_a_count }, reg)
+                } else {
+                    // A changed price: the old one struck through, the new one beside it.
+                    push_slot_stack(mut hud.vertices, mut hud.indices, w, h, ui_scale, bx0 + 13.0f32 * ui_scale, by0 + 9.0f32 * ui_scale, ContainerSlotItem { item_id: off.cost_a_id, count: off.base_count }, reg)
+                    let number = "${off.cost_a_count}"
+                    if off.cost_a_count != 1 {
+                        push_mc_text(mut hud.vertices, mut hud.indices, w, h, bx0 + 36.0f32 * ui_scale - mc_text_width(number.clone(), ui_scale, reg), by0 + 10.0f32 * ui_scale, ui_scale, number, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+                    }
+                    push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, bx0 + 12.0f32 * ui_scale, by0 + 13.0f32 * ui_scale, 9.0f32 * ui_scale, 2.0f32 * ui_scale, OVERLAY_VILLAGER_STRUCK_X, OVERLAY_VILLAGER_EXTRAS_Y, 9u32, 2u32, 1.0f32)
+                }
             }
-            push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, bx0 + 55.0f32 * ui_scale, by0 + 4.0f32 * ui_scale, OVERLAY_VILLAGER_ARROW_W.to_f32() * ui_scale, OVERLAY_VILLAGER_ARROW_H.to_f32() * ui_scale, OVERLAY_VILLAGER_ARROW_X, OVERLAY_VILLAGER_ARROW_Y, OVERLAY_VILLAGER_ARROW_W, OVERLAY_VILLAGER_ARROW_H, 1.0f32)
+            if off.cost_b_id > 0 && off.cost_b_count > 0 {
+                push_slot_stack(mut hud.vertices, mut hud.indices, w, h, ui_scale, bx0 + 43.0f32 * ui_scale, by0 + 9.0f32 * ui_scale, ContainerSlotItem { item_id: off.cost_b_id, count: off.cost_b_count }, reg)
+            }
+            let (arrow_x, arrow_y) = if off.out_of_stock { (OVERLAY_VILLAGER_SOLD_X, OVERLAY_VILLAGER_EXTRAS_Y) } else { (OVERLAY_VILLAGER_ARROW_X, OVERLAY_VILLAGER_ARROW_Y) }
+            push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, bx0 + 55.0f32 * ui_scale, by0 + 4.0f32 * ui_scale, OVERLAY_VILLAGER_ARROW_W.to_f32() * ui_scale, OVERLAY_VILLAGER_ARROW_H.to_f32() * ui_scale, arrow_x, arrow_y, OVERLAY_VILLAGER_ARROW_W, OVERLAY_VILLAGER_ARROW_H, 1.0f32)
             if off.result_id > 0 && off.result_count > 0 {
                 push_slot_stack(mut hud.vertices, mut hud.indices, w, h, ui_scale, bx0 + 76.0f32 * ui_scale, by0 + 9.0f32 * ui_scale, ContainerSlotItem { item_id: off.result_id, count: off.result_count }, reg)
             }
@@ -630,21 +668,21 @@ pub fn append_beacon_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRegi
     let pw2 = mc_text_width("Secondary Power", ui_scale, reg)
     push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + 62.0f32 * ui_scale - pw1 * 0.5f32, y0 + 10.0f32 * ui_scale, ui_scale, "Primary Power", c, c, c, 1.0f32, true, reg)
     push_mc_text(mut hud.vertices, mut hud.indices, w, h, x0 + 169.0f32 * ui_scale - pw2 * 0.5f32, y0 + 10.0f32 * ui_scale, ui_scale, "Secondary Power", c, c, c, 1.0f32, true, reg)
-    // Exact Vanilla 1.21.1 `BeaconScreen.init` power buttons (disabled by default at beacon level 0) + confirm/cancel buttons.
-    // @derived net/minecraft/client/gui/screens/inventory/BeaconScreen.init & BeaconScreen.renderBg
-    let btn_xs: [f32; 7] = [53.0f32, 77.0f32, 53.0f32, 77.0f32, 65.0f32, 144.0f32, 168.0f32]
-    let btn_ys: [f32; 7] = [22.0f32, 22.0f32, 47.0f32, 47.0f32, 72.0f32, 47.0f32, 47.0f32]
-    let btn_effs: [u32; 7] = [0u32, 2u32, 10u32, 7u32, 4u32, 9u32, 0u32]
-    for bi in 0u64..7u64 {
-        let bx = x0 + btn_xs[bi] * ui_scale
-        let by = y0 + btn_ys[bi] * ui_scale
-        push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, bx, by, 22.0f32 * ui_scale, 22.0f32 * ui_scale, OVERLAY_BEACON_BTN_DIS_X, OVERLAY_BEACON_BTN_DIS_Y, OVERLAY_BEACON_BTN_SIZE, OVERLAY_BEACON_BTN_SIZE, 1.0f32)
-        if bi < 6u64 {
-            let eid = btn_effs[bi]
-            let ex = OVERLAY_EFFECT_ICONS_X + (eid % 14u32) * OVERLAY_EFFECT_ICON_SIZE
-            let ey = OVERLAY_EFFECT_ICONS_Y + (eid / 14u32) * OVERLAY_EFFECT_ICON_SIZE
-            push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, bx + 2.0f32 * ui_scale, by + 2.0f32 * ui_scale, 18.0f32 * ui_scale, 18.0f32 * ui_scale, ex, ey, OVERLAY_EFFECT_ICON_SIZE, OVERLAY_EFFECT_ICON_SIZE, 1.0f32)
-        }
+    let mx = (st.cursor_x / ui_scale).to_i32() - gx0.to_i32()
+    let my = (st.cursor_y / ui_scale).to_i32() - gy0.to_i32()
+    let buttons = beacon_buttons(st.container)
+    let tip = ""
+    for bi in 0u64..buttons.len() {
+        let button = buttons[bi]
+        let over = mx >= button.x && mx < button.x + 22 && my >= button.y && my < button.y + 22
+        let bx = x0 + button.x.to_f32() * ui_scale
+        let by = y0 + button.y.to_f32() * ui_scale
+        push_beacon_button(mut hud, w, h, bx, by, ui_scale, button.active, button.selected, over)
+        let eid = button.effect.to_u32()
+        let ex = OVERLAY_EFFECT_ICONS_X + (eid % 14u32) * OVERLAY_EFFECT_ICON_SIZE
+        let ey = OVERLAY_EFFECT_ICONS_Y + (eid / 14u32) * OVERLAY_EFFECT_ICON_SIZE
+        push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, bx + 2.0f32 * ui_scale, by + 2.0f32 * ui_scale, 18.0f32 * ui_scale, 18.0f32 * ui_scale, ex, ey, OVERLAY_EFFECT_ICON_SIZE, OVERLAY_EFFECT_ICON_SIZE, 1.0f32)
+        if over { tip = beacon_power_name(button.effect, button.second, reg) }
     }
     // Payment item preview icons along `y = 109` (`BeaconScreen.renderBg`: netherite_ingot, emerald, diamond, gold_ingot, iron_ingot)
     let pay_xs: [f32; 5] = [20.0f32, 41.0f32, 63.0f32, 86.0f32, 108.0f32]
@@ -658,15 +696,22 @@ pub fn append_beacon_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRegi
             reg,
         )
     }
-    // Confirm (disabled at level 0) & Cancel (active) at (left + 164, top + 107) and (left + 190, top + 107)
-    let cx = x0 + 164.0f32 * ui_scale
-    let cy = y0 + 107.0f32 * ui_scale
-    push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, cx, cy, 22.0f32 * ui_scale, 22.0f32 * ui_scale, OVERLAY_BEACON_BTN_DIS_X, OVERLAY_BEACON_BTN_DIS_Y, OVERLAY_BEACON_BTN_SIZE, OVERLAY_BEACON_BTN_SIZE, 1.0f32)
-    push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, cx + 2.0f32 * ui_scale, cy + 2.0f32 * ui_scale, 18.0f32 * ui_scale, 18.0f32 * ui_scale, OVERLAY_BEACON_CONFIRM_X, OVERLAY_BEACON_CONFIRM_Y, OVERLAY_BEACON_ICON_SIZE, OVERLAY_BEACON_ICON_SIZE, 1.0f32)
-    let xx = x0 + 190.0f32 * ui_scale
-    push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, xx, cy, 22.0f32 * ui_scale, 22.0f32 * ui_scale, OVERLAY_BEACON_BTN_X, OVERLAY_BEACON_BTN_Y, OVERLAY_BEACON_BTN_SIZE, OVERLAY_BEACON_BTN_SIZE, 1.0f32)
-    push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, xx + 2.0f32 * ui_scale, cy + 2.0f32 * ui_scale, 18.0f32 * ui_scale, 18.0f32 * ui_scale, OVERLAY_BEACON_CANCEL_X, OVERLAY_BEACON_CANCEL_Y, OVERLAY_BEACON_ICON_SIZE, OVERLAY_BEACON_ICON_SIZE, 1.0f32)
+    // Done needs a payment and a first power; Cancel is always there.
+    let paid = st.container.open_slots.len() > 0u64 && !st.container.open_slots[0u64].is_empty()
+    for k in 0u64..2u64 {
+        let at = 164 + k.to_u32().to_i32() * 26
+        let over = mx >= at && mx < at + 22 && my >= 107 && my < 129
+        let bx = x0 + at.to_f32() * ui_scale
+        let by = y0 + 107.0f32 * ui_scale
+        push_beacon_button(mut hud, w, h, bx, by, ui_scale, k == 1u64 || (paid && st.container.beacon_primary > 0i16), false, over)
+        let (ix, iy) = if k == 0u64 { (OVERLAY_BEACON_CONFIRM_X, OVERLAY_BEACON_CONFIRM_Y) } else { (OVERLAY_BEACON_CANCEL_X, OVERLAY_BEACON_CANCEL_Y) }
+        push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, bx + 2.0f32 * ui_scale, by + 2.0f32 * ui_scale, 18.0f32 * ui_scale, 18.0f32 * ui_scale, ix, iy, OVERLAY_BEACON_ICON_SIZE, OVERLAY_BEACON_ICON_SIZE, 1.0f32)
+    }
     push_window_slots(mut hud.vertices, mut hud.indices, w, h, ui_scale, st.container, reg, st.cooldowns.view_of())
+    if !tip.is_empty() {
+        let lines: Vec<TooltipLine> = [TooltipLine { text: tip, r: 1.0f32, g: 1.0f32, b: 1.0f32 }]
+        append_tooltip(mut hud, lines.view_of(), (st.cursor_x / ui_scale).to_i32(), (st.cursor_y / ui_scale).to_i32(), st.width, st.height, reg)
+    }
 }
 
 /// Appends Mojang's `Gui.renderPortalOverlay` fullscreen `nether_portal.png` tint, as solid as the swirl has come on.

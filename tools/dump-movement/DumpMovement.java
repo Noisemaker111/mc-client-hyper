@@ -339,7 +339,7 @@ public final class DumpMovement {
                 : b instanceof ScaffoldingBlock ? s.getValue(ScaffoldingBlock.DISTANCE) != 0 && s.getValue(ScaffoldingBlock.BOTTOM) ? 10 : 9
                 : s.is(Blocks.MOVING_PISTON) ? 11 : s.is(Blocks.WATER) ? 12
                 : b instanceof HayBlock ? 13 : b instanceof PointedDripstoneBlock && s.getValue(PointedDripstoneBlock.TIP_DIRECTION) == Direction.UP && s.getValue(PointedDripstoneBlock.THICKNESS) == DripstoneThickness.TIP ? 14
-                : b instanceof RedStoneOreBlock ? s.getValue(RedStoneOreBlock.LIT) ? 16 : 15 : b instanceof NetherPortalBlock ? 17 : b instanceof LavaCauldronBlock ? 18 : 0;
+                : b instanceof RedStoneOreBlock ? s.getValue(RedStoneOreBlock.LIT) ? 16 : 15 : b instanceof NetherPortalBlock ? 17 : b instanceof LavaCauldronBlock ? 18 : b instanceof EndPortalBlock ? 19 : 0;
             FluidState w = s.getFluidState();
             int fluid = w.isEmpty() ? 0 : (w.is(net.minecraft.tags.FluidTags.WATER) ? 1 : 2) | (w.hasProperty(net.minecraft.world.level.material.FlowingFluid.FALLING) && w.getValue(net.minecraft.world.level.material.FlowingFluid.FALLING) ? 4 : 0) | w.getAmount() << 3;
             int now = alike.computeIfAbsent(shape(c, dx, dz) + "," + f + "," + does + "," + fluid + "," + sway + "," + Float.floatToIntBits(b.getFriction()) + "," + Float.floatToIntBits(b.getSpeedFactor()) + "," + Float.floatToIntBits(b.getJumpFactor()), k -> alike.size());
@@ -529,21 +529,21 @@ public final class DumpMovement {
     static long bits(double v) { return Double.doubleToLongBits(v + 0.0); }
 
     /** Every state of every block among stone, then as many places again of anything beside anything. */
-    static byte[] questions(int every, int mixed, int ticks, long from, boolean whole) throws Exception {
-        var bytes = new ByteArrayOutputStream(); var o = new DataOutputStream(bytes);
+    static void questions(File to, int every, int mixed, int ticks, long from, boolean whole) throws Exception {
+        var b = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(to), 1 << 20));
+        b.writeInt(0); b.writeByte(whole ? 1 : 0);
+        b.writeShort(Ran.rules.size()); for (String rule : Ran.rules) b.writeUTF(rule);
         Random r = new Random(from);
-        var body = new ByteArrayOutputStream(); var b = new DataOutputStream(body);
         int n = 0;
         var stone = Blocks.STONE.defaultBlockState();
-        for (Block one : kinds) if (Ran.number.keySet().stream().anyMatch(k -> k.startsWith("block " + BuiltInRegistries.BLOCK.getKey(one).getPath() + " "))) { ruled.addAll(one.getStateDefinition().getPossibleStates()); for (int go = 0, goes = !whole ? 1 : !(one instanceof BedBlock) && Ran.number.containsKey("block " + BuiltInRegistries.BLOCK.getKey(one).getPath() + " fallOn") ? 1500 : 60; go < goes; go++, n++) ask(b, r, List.of(stone, one.defaultBlockState()), go < 20 ? ticks : 12, false, whole); }
+        for (Block one : kinds) if (Ran.number.keySet().stream().anyMatch(k -> k.startsWith("block " + BuiltInRegistries.BLOCK.getKey(one).getPath() + " "))) { ruled.addAll(one.getStateDefinition().getPossibleStates()); for (int go = 0, goes = mixed < 5000 ? 1 : !(one instanceof BedBlock) && Ran.number.containsKey("block " + BuiltInRegistries.BLOCK.getKey(one).getPath() + " fallOn") ? 1500 : 250; go < goes; go++, n++) ask(b, r, List.of(stone, one.defaultBlockState()), go < 20 ? ticks : 12, false, whole); }
         for (int i = 0; every > 0 && i < all.size(); i += every) { ask(b, r, List.of(stone, all.get(i)), ticks, (i & 1) == 0, whole); n++; }
         for (int i = 0; i < mixed; i++) {
             var palette = new ArrayList<BlockState>(); for (int k = 2 + r.nextInt(6); k > 0; k--) palette.add(any(r));
             ask(b, r, palette, ticks, false, whole); n++;
         }
-        o.writeInt(n); o.writeByte(whole ? 1 : 0);
-        o.writeShort(Ran.rules.size()); for (String rule : Ran.rules) o.writeUTF(rule); o.write(body.toByteArray());
-        return bytes.toByteArray();
+        b.close();
+        try (var f = new RandomAccessFile(to, "rw")) { f.writeInt(n); }
     }
 
     /** What every place is made from, once the game's own lists are there. */
@@ -561,12 +561,13 @@ public final class DumpMovement {
         ready();
         if (args[0].equals("facts")) { Files.writeString(Path.of(args[1]), facts()); System.out.println(shapes.size() + " shapes"); System.exit(0); }
         // answers <file> <every nth state> <mixed places> <ticks> <seed> <whole|hashes>
-        byte[] said = questions(Integer.parseInt(args[2]), Integer.parseInt(args[3]), Integer.parseInt(args[4]), Long.parseLong(args[5]), args[6].equals("whole"));
-        if (args[1].endsWith(".blood")) Files.writeString(Path.of(args[1]), "/// Written by `tools/dump-movement/run.sh answers` from vanilla 1.21.1's own player; do not edit by hand.\nnamespace voxel_client\n\n"
+        boolean kept = args[1].endsWith(".blood");
+        File to = kept ? File.createTempFile("asked", ".bin", new File(".")) : new File(args[1]);
+        questions(to, Integer.parseInt(args[2]), Integer.parseInt(args[3]), Integer.parseInt(args[4]), Long.parseLong(args[5]), args[6].equals("whole"));
+        if (kept) Files.writeString(Path.of(args[1]), "/// Written by `tools/dump-movement/run.sh answers` from vanilla 1.21.1's own player; do not edit by hand.\nnamespace voxel_client\n\n"
             + "/// Made-up places, what the keys did there, and the sum of where vanilla's player was after every tick; `movement_tests.blood` reads it.\n"
-            + "/// @derived net/minecraft/client/player/LocalPlayer.tick\npub const MOVEMENT_ANSWERS: str = \"\"\"\n" + Base64.getMimeEncoder(160, new byte[] { 10 }).encodeToString(said) + "\n\"\"\"\n");
-        else Files.write(Path.of(args[1]), said);
-        System.out.println(said.length + " bytes; of " + asked + " pitches " + odd_cosines + " have a cosine Java rounds oddly");
+            + "/// @derived net/minecraft/client/player/LocalPlayer.tick\npub const MOVEMENT_ANSWERS: str = \"\"\"\n" + Base64.getMimeEncoder(160, new byte[] { 10 }).encodeToString(Files.readAllBytes(to.toPath())) + "\n\"\"\"\n");
+        System.out.println(to.length() + " bytes; of " + asked + " pitches " + odd_cosines + " have a cosine Java rounds oddly");
         System.exit(0);
     }
 }

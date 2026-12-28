@@ -1,0 +1,220 @@
+/// Copied by tools/share-server-rules.py from mc-hyper's blood-server/mc-proto/support_reach.blood: change it there.
+namespace mc_placing
+
+/// @derived net/minecraft/world/level/block/ChorusPlantBlock.getStateWithConnections
+priv fn chorus_connections(host: WorldHost, dim: u8, pos: BlockPos, state: u32) -> u32 {
+    let names: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+    let out: u32 = state
+    for side in 0u64..6u64 {
+        let other: u32 = peek(host, dim, step(pos, side))
+        let kind: u8 = reach_kind(other)
+        let joins: bool = kind == REACH_CHORUS_PLANT || kind == REACH_CHORUS_FLOWER
+            || side == 0u64 && reach_name(other) == "minecraft:end_stone"
+        out = state_with_prop(out, names[side], if joins { "true" } else { "false" })
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.calculateDripstoneThickness
+priv fn drip_thickness(host: WorldHost, dim: u8, pos: BlockPos, way: str, merge: bool) -> str {
+    let tip: u64 = dripstone_root(way) ^ 1u64
+    let back: str = if way == "up" { "down" } else { "up" }
+    let ahead: u32 = peek(host, dim, step(pos, tip))
+    if drips(ahead, back) { return if !merge && reach_prop(ahead, "thickness") != "tip_merge" { "tip" } else { "tip_merge" } }
+    if !drips(ahead, way) { return "tip" }
+    let theirs: str = reach_prop(ahead, "thickness")
+    if theirs == "tip" || theirs == "tip_merge" { return "frustum" }
+    if drips(peek(host, dim, step(pos, tip ^ 1u64)), way) { "middle" } else { "base" }
+}
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.isValidPointedDripstonePlacement
+priv fn dripstone_survives(host: WorldHost, dim: u8, pos: BlockPos, way: str) -> bool {
+    let root: u64 = dripstone_root(way)
+    let other: u32 = peek(host, dim, step(pos, root))
+    sturdy(host, other, root ^ 1u64) || drips(other, way)
+}
+
+/// Whether `state` can stay at `pos`, for the blocks above; `.None` for every other block.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.canSurvive
+pub fn reach_survives(host: WorldHost, dim: u8, pos: BlockPos, state: u32) -> Option<bool> {
+    let kind: u8 = reach_kind(state)
+    if kind == REACH_NONE { return .None }
+    .Some(if kind == REACH_CANE {
+        cane_survives(host, dim, pos)
+    } else if kind == REACH_CHORUS_PLANT {
+        chorus_plant_survives(host, dim, pos)
+    } else if kind == REACH_CHORUS_FLOWER {
+        chorus_flower_survives(host, dim, pos)
+    } else if kind == REACH_DRIPSTONE {
+        dripstone_survives(host, dim, pos, reach_prop(state, "vertical_direction"))
+    } else if kind == REACH_STEM {
+        stem_survives(host, dim, pos)
+    } else {
+        scaffold_distance(host, dim, pos) < 7u64
+    })
+}
+
+/// How far the scaffolding at `pos` is from something that holds it up; 7 is too far.
+///
+/// @derived net/minecraft/world/level/block/ScaffoldingBlock.getDistance
+priv fn scaffold_distance(host: WorldHost, dim: u8, pos: BlockPos) -> u64 {
+    let below: u32 = peek(host, dim, step(pos, 0u64))
+    let best: u64 = 7u64
+    if reach_kind(below) == REACH_SCAFFOLDING {
+        best = std.num.parse_u64(reach_prop(below, "distance")) catch { std.Malformed { .. } => 7u64, std.Overflow { .. } => 7u64 }
+    } else if sturdy(host, below, 1u64) {
+        return 0u64
+    }
+    for side in 2u64..6u64 {
+        let other: u32 = peek(host, dim, step(pos, side))
+        if reach_kind(other) != REACH_SCAFFOLDING { continue }
+        let theirs: u64 = std.num.parse_u64(reach_prop(other, "distance")) catch { std.Malformed { .. } => 7u64, std.Overflow { .. } => 7u64 }
+        best = std.num.min(best, theirs + 1u64)
+    }
+    best
+}
+
+/// @derived net/minecraft/world/level/block/ScaffoldingBlock.getStateForPlacement
+priv fn scaffold_form(host: WorldHost, dim: u8, pos: BlockPos, state: u32, distance: u64) -> u32 {
+    let bottom: bool = distance > 0u64 && reach_kind(peek(host, dim, step(pos, 0u64))) != REACH_SCAFFOLDING
+    let far: u32 = state_with_prop(state, "distance", "$distance")
+    state_with_prop(far, "bottom", if bottom { "true" } else { "false" })
+}
+
+priv const REACH_CANE: u8 = 1
+
+priv const REACH_CHORUS_FLOWER: u8 = 3
+
+priv const REACH_CHORUS_PLANT: u8 = 2
+
+priv const REACH_DRIPSTONE: u8 = 4
+
+priv const REACH_NONE: u8 = 0
+
+priv const REACH_SCAFFOLDING: u8 = 5
+
+priv const REACH_STEM: u8 = 6
+
+/// @derived net/minecraft/world/level/block/SugarCaneBlock.canSurvive
+priv fn cane_survives(host: WorldHost, dim: u8, pos: BlockPos) -> bool {
+    let under: BlockPos = step(pos, 0u64)
+    let soil: u32 = peek(host, dim, under)
+    if reach_kind(soil) == REACH_CANE { return true }
+    if !cane_soil(soil) { return false }
+    for side in 2u64..6u64 {
+        if holds_water(peek(host, dim, step(under, side))) { return true }
+    }
+    false
+}
+
+/// @derived net/minecraft/world/level/block/ChorusFlowerBlock.canSurvive
+priv fn chorus_flower_survives(host: WorldHost, dim: u8, pos: BlockPos) -> bool {
+    let below: u32 = peek(host, dim, step(pos, 0u64))
+    if chorus_base(below) { return true }
+    if !is_air_state(below) { return false }
+    let stems: u64 = 0u64
+    for side in 2u64..6u64 {
+        let beside: u32 = peek(host, dim, step(pos, side))
+        if reach_kind(beside) == REACH_CHORUS_PLANT { stems += 1u64 } else if !is_air_state(beside) { return false }
+    }
+    stems == 1u64
+}
+
+/// @derived net/minecraft/world/level/block/ChorusPlantBlock.canSurvive
+priv fn chorus_plant_survives(host: WorldHost, dim: u8, pos: BlockPos) -> bool {
+    let below: u32 = peek(host, dim, step(pos, 0u64))
+    let boxed: bool = !is_air_state(peek(host, dim, step(pos, 1u64))) && !is_air_state(below)
+    for side in 2u64..6u64 {
+        let beside: BlockPos = step(pos, side)
+        if reach_kind(peek(host, dim, beside)) != REACH_CHORUS_PLANT { continue }
+        if boxed { return false }
+        if chorus_base(peek(host, dim, step(beside, 0u64))) { return true }
+    }
+    chorus_base(below)
+}
+
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.isPointedDripstoneWithDirection
+priv fn drips(state: u32, way: str) -> bool { reach_kind(state) == REACH_DRIPSTONE && reach_prop(state, "vertical_direction") == way }
+
+/// The side a dripstone with this tip hangs from or stands on.
+///
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.isValidPointedDripstonePlacement
+priv fn dripstone_root(way: str) -> u64 { if way == "up" { 0u64 } else { 1u64 } }
+
+/// Which of these rules `state` follows, if any.
+///
+/// @derived net/minecraft/world/level/block/Blocks
+pub fn reach_kind(state: u32) -> u8 {
+    let name: str = reach_name(state)
+    if name == "minecraft:sugar_cane" { return REACH_CANE }
+    if name == "minecraft:chorus_plant" { return REACH_CHORUS_PLANT }
+    if name == "minecraft:chorus_flower" { return REACH_CHORUS_FLOWER }
+    if name == "minecraft:pointed_dripstone" { return REACH_DRIPSTONE }
+    if name == "minecraft:scaffolding" { return REACH_SCAFFOLDING }
+    if name == "minecraft:big_dripleaf_stem" { return REACH_STEM }
+    REACH_NONE
+}
+
+/// @derived net/minecraft/world/level/block/Blocks
+priv fn reach_name(state: u32) -> str { state_name(state) }
+
+/// @derived net/minecraft/world/level/block/state/StateHolder.getValue
+priv fn reach_prop(state: u32, key: str) -> str { state_prop(state, key) ?? "" }
+
+/// What one of these blocks becomes when a neighbour changes; `.None` while it stays as it is. With nothing to hold it
+/// it stays too, until the tick it asks for.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+pub fn reach_update(host: WorldHost, dim: u8, pos: BlockPos, state: u32) -> Option<u32> {
+    let kind: u8 = reach_kind(state)
+    let next: u32 = if kind == REACH_CHORUS_PLANT {
+        chorus_connections(host, dim, pos, state)
+    } else if kind == REACH_DRIPSTONE {
+        let way: str = reach_prop(state, "vertical_direction")
+        state_with_prop(state, "thickness", drip_thickness(host, dim, pos, way, reach_prop(state, "thickness") == "tip_merge"))
+    } else if kind == REACH_SCAFFOLDING {
+        scaffold_form(host, dim, pos, state, scaffold_distance(host, dim, pos))
+    } else {
+        state
+    }
+    if next == state { .None } else { .Some(next) }
+}
+
+/// A big dripleaf's stem stands on soil or more stem, under more stem or the leaf.
+///
+/// @derived net/minecraft/world/level/block/BigDripleafStemBlock.canSurvive
+priv fn stem_survives(host: WorldHost, dim: u8, pos: BlockPos) -> bool {
+    let below: str = reach_name(peek(host, dim, step(pos, 0u64)))
+    let above: str = reach_name(peek(host, dim, step(pos, 1u64)))
+    if above != "minecraft:big_dripleaf_stem" && above != "minecraft:big_dripleaf" { return false }
+    match below {
+        "minecraft:big_dripleaf_stem" | "minecraft:clay" | "minecraft:moss_block" | "minecraft:farmland" | "minecraft:dirt" | "minecraft:grass_block"
+        | "minecraft:podzol" | "minecraft:coarse_dirt" | "minecraft:mycelium" | "minecraft:rooted_dirt" | "minecraft:mud" | "minecraft:muddy_mangrove_roots" => true,
+        _ => false,
+    }
+}
+
+/// The `dirt` and `sand` block tags.
+///
+/// @derived net/minecraft/tags/BlockTags.DIRT
+priv fn cane_soil(state: u32) -> bool {
+    let name: str = reach_name(state)
+    name == "minecraft:dirt" || name == "minecraft:grass_block" || name == "minecraft:podzol"
+        || name == "minecraft:coarse_dirt" || name == "minecraft:mycelium" || name == "minecraft:rooted_dirt"
+        || name == "minecraft:moss_block" || name == "minecraft:mud" || name == "minecraft:muddy_mangrove_roots"
+        || name == "minecraft:sand" || name == "minecraft:red_sand" || name == "minecraft:suspicious_sand"
+}
+
+/// @derived net/minecraft/world/level/block/ChorusPlantBlock.canSurvive
+priv fn chorus_base(state: u32) -> bool {
+    reach_kind(state) == REACH_CHORUS_PLANT || reach_name(state) == "minecraft:end_stone"
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getFluidState
+priv fn holds_water(state: u32) -> bool {
+    let name: str = reach_name(state)
+    name == "minecraft:water" || name == "minecraft:frosted_ice" || name == "minecraft:bubble_column"
+        || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" || name == "minecraft:kelp"
+        || name == "minecraft:kelp_plant" || reach_prop(state, "waterlogged") == "true"
+}

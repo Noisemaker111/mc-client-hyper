@@ -1,0 +1,57 @@
+/// Copied by tools/share-server-rules.py from mc-hyper's blood-worldgen/rng.blood: change it there.
+namespace mc_placing
+
+/// Bit-exact Minecraft 1.21.1 `Xoroshiro128PlusPlus` PRNG.
+@derive(Copy, Eq, Show)
+pub struct Xoroshiro128PlusPlus {
+    pub seed_lo: u64
+    pub seed_hi: u64
+}
+
+@inline(always)
+pub fn Xoroshiro128PlusPlus.next_bits(mut r: Xoroshiro128PlusPlus, bits: u64) -> u64 {
+    r.next_long() >> (64u64 - bits)
+}
+
+/// Exact `XoroshiroRandomSource.nextInt(int bound)` (Lemire unbiased rejection sampling).
+@overflow(wrap)
+pub fn Xoroshiro128PlusPlus.next_int_bound(mut r: Xoroshiro128PlusPlus, bound: u32) -> u32 requires bound > 0u32 {
+    let b64: u64 = bound.to_u64()
+    let l: u64 = r.next_int().to_u32().to_u64()
+    let m: u64 = l * b64
+    let n: u64 = m & 0xFFFF_FFFFu64
+    if n < b64 {
+        let neg_b: u32 = (bound ^ 0xFFFF_FFFFu32) + 1u32
+        let threshold: u64 = (neg_b % bound).to_u64()
+        while n < threshold {
+            l = r.next_int().to_u32().to_u64()
+            m = l * b64
+            n = m & 0xFFFF_FFFFu64
+        }
+    }
+    (m >> 32u64).to_u32()
+}
+
+@inline(always)
+pub fn Xoroshiro128PlusPlus.next_int(mut r: Xoroshiro128PlusPlus) -> i32 {
+    (r.next_long() & 0xFFFF_FFFFu64).to_u32().to_i32()
+}
+
+/// Exact `Xoroshiro128PlusPlus.nextLong()`.
+@inline(always)
+@overflow(wrap)
+pub fn Xoroshiro128PlusPlus.next_long(mut r: Xoroshiro128PlusPlus) -> u64 {
+    let l: u64 = r.seed_lo
+    let m: u64 = r.seed_hi
+    let n: u64 = rotl64(l + m, 17u64) + l
+    let xm: u64 = m ^ l
+    r.seed_lo = rotl64(l, 49u64) ^ xm ^ (xm << 21u64)
+    r.seed_hi = rotl64(xm, 28u64)
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64u64 - k))
+}

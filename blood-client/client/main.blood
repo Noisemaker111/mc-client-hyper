@@ -1529,6 +1529,17 @@ priv fn run_interactive_window_client(
             if book_took {
             } else if st.lmb_clicked && hov_erow >= 0 && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_container_button_click(conn.container.window_id, hov_erow.to_u8())
+            } else if st.lmb_clicked && conn.container.title == "__beacon__" && hov < 0 {
+                let left = ((cur_w / 2u32).to_i32() - OVERLAY_BEACON_W.to_i32()) / 2
+                let top = ((cur_h / 2u32).to_i32() - OVERLAY_BEACON_H.to_i32()) / 2
+                let did = beacon_click(mut conn.container, st.cursor_x / 2 - left, st.cursor_y / 2 - top)
+                if did > 0u8 && connected && conn.phase == ClientPhase.Play {
+                    // The powers go as effect ids, -1 for none.
+                    if did == 1u8 { connected = conn.send_set_beacon(conn.container.beacon_primary.to_i32() - 1, conn.container.beacon_secondary.to_i32() - 1) }
+                    let wid = conn.container.window_id
+                    conn.container.close()
+                    if connected { connected = conn.send_container_close(wid) }
+                }
             } else if st.lmb_clicked && conn.container.title == "__lectern__" {
                 let widgets = lectern_widgets(conn.container, (cur_w / 2u32).to_i32(), assets.registry)
                 let (action, opens) = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
@@ -1612,18 +1623,14 @@ priv fn run_interactive_window_client(
                         mining.trigger_swing()
                         if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
                     } else {
-                        let tx = hit.bx + hit.nx; let ty = hit.by + hit.ny; let tz = hit.bz + hit.nz
-                        if !player_aabb_intersects_block(own.feet(), tx, ty, tz) {
-                            mining.trigger_swing()
-                            let held_it = conn.container.hotbar_item(selected_slot)
-                            if !held_it.is_empty() {
-                                let (_tt, blk_st) = assets.registry.item_visual(held_it.item_id)
-                                if blk_st > 0u16 { let _ = world.set_block(tx, ty, tz, blk_st); blocks_placed += 1u64; world.sounds.push(block_place_cue(blk_st, tx, ty, tz)) }
-                            }
-                            if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
-                            // A written book is read by using it, at a block or not.
-                            if held_it.item_id == ITEM_ID_WRITTEN_BOOK && connected && conn.phase == ClientPhase.Play { connected = conn.send_use_item(0, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()) }
+                        mining.trigger_swing()
+                        let held_it = conn.container.hotbar_item(selected_slot)
+                        if !held_it.is_empty() && predict_place(mut world, held_it.item_id, hit, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), own.mover.keys.sneak, own.feet()) is .Some(put) {
+                            blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z))
                         }
+                        if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
+                        // A written book is read by using it, at a block or not.
+                        if held_it.item_id == ITEM_ID_WRITTEN_BOOK && connected && conn.phase == ClientPhase.Play { connected = conn.send_use_item(0, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()) }
                     }
                 } else if ent_hit.is_none() {
                     mining.trigger_swing()

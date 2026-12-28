@@ -251,7 +251,7 @@ public class AskList {
         methods("predicted action", net.minecraft.client.multiplayer.MultiPlayerGameMode.class, "");
         for (Block b : BuiltInRegistries.BLOCK) {
             String name = id(BuiltInRegistries.BLOCK.getKey(b));
-            for (String m : BLOCK_USE) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("predicted action", "block " + name + " " + m, path(own) + "." + m); }
+            for (String m : BLOCK_USE) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("predicted action", "block " + name + " " + m, path(own) + "." + m, "^uses\\." + quote("block " + name + " " + m) + ","); }
             for (String m : TOUCH) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("movement rule", "block " + name + " " + m, path(own) + "." + m); }
             if (b.getFriction() != 0.6f) add("movement rule", "block " + name + " friction " + b.getFriction(), "net/minecraft/world/level/block/Block.getFriction");
             if (b.getSpeedFactor() != 1f) add("movement rule", "block " + name + " speed " + b.getSpeedFactor(), "net/minecraft/world/level/block/Block.getSpeedFactor");
@@ -259,7 +259,7 @@ public class AskList {
         }
         for (var item : BuiltInRegistries.ITEM) {
             String name = id(BuiltInRegistries.ITEM.getKey(item));
-            for (String m : ITEM_USE) { Class<?> own = owner(item.getClass(), net.minecraft.world.item.Item.class, m); if (own != null) add("predicted action", "item " + name + " " + m, path(own) + "." + m); }
+            for (String m : ITEM_USE) { Class<?> own = owner(item.getClass(), net.minecraft.world.item.Item.class, m); if (own != null) add("predicted action", "item " + name + " " + m, path(own) + "." + m, "^uses\\." + quote("item " + name + " " + m) + ","); }
         }
         Set<String> move = Set.of(MOVE);
         for (Class<?> c : new Class<?>[] { net.minecraft.world.entity.Entity.class, net.minecraft.world.entity.LivingEntity.class, net.minecraft.world.entity.player.Player.class, net.minecraft.client.player.LocalPlayer.class, net.minecraft.world.entity.vehicle.Boat.class, net.minecraft.world.entity.vehicle.AbstractMinecart.class, net.minecraft.world.entity.animal.horse.AbstractHorse.class, net.minecraft.world.entity.animal.camel.Camel.class, net.minecraft.world.entity.animal.Pig.class, net.minecraft.world.entity.monster.Strider.class })

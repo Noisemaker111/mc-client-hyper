@@ -1,0 +1,37 @@
+/// A block put down as the client sees it at once, by the rules the server places it by (`rules-placing/`).
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.useItemOn
+namespace voxel_client
+
+/// How far about the clicked block the rules may look: scaffolding reaches seven along.
+priv const PLACE_REACH: i32 = 8
+
+/// Changes the client's own world as a use of `item` on the block looked at would, before the server says so. The
+/// state that was put down, for its sound, or `.None` when nothing goes there.
+pub fn predict_place(mut world: VoxelWorld, item: i32, hit: RaycastHit, yaw: f32, pitch: f32, sneaking: bool, feet: math.Vec3) -> Option<mc_placing.Put> {
+    if !mc_placing.places_block(item) { return .None }
+    let host = mc_placing.WorldHost.new(0u8)
+    for dy in -PLACE_REACH..(PLACE_REACH + 1) {
+        for dz in -PLACE_REACH..(PLACE_REACH + 1) {
+            for dx in -PLACE_REACH..(PLACE_REACH + 1) {
+                let x = hit.bx + dx; let y = hit.by + dy; let z = hit.bz + dz
+                let state = world.get_block(x, y, z)
+                if state != STATE_AIR { let _ = host.cells.insert(mc_placing.BlockPos { x, y, z }, state.to_u32()) }
+            }
+        }
+    }
+    let puts = mc_placing.predict_placing(mut host, mc_placing.Use {
+        item, pos: mc_placing.BlockPos { x: hit.bx, y: hit.by, z: hit.bz }, face: hit.face_id.to_i64().to_u64(),
+        hit: (hit.cursor_x.to_f64(), hit.cursor_y.to_f64(), hit.cursor_z.to_f64()), yaw, pitch, sneaking
+    })
+    let half = PLAYER_HALF_WIDTH.to_f64()
+    let lo: [f64; 3] = [feet.x.to_f64() - half, feet.y.to_f64(), feet.z.to_f64() - half]
+    let hi: [f64; 3] = [feet.x.to_f64() + half, feet.y.to_f64() + PLAYER_HEIGHT.to_f64(), feet.z.to_f64() + half]
+    if mc_placing.put_in_body(host, puts.view_of(), lo, hi) { return .None }
+    let placed: Option<mc_placing.Put> = .None
+    for i in 0u64..puts.len() {
+        let at = puts[i].pos
+        let _ = world.set_block(at.x, at.y, at.z, puts[i].state.to_u16())
+        if placed is .None && puts[i].state != 0u32 { placed = .Some(puts[i]) }
+    }
+    placed
+}

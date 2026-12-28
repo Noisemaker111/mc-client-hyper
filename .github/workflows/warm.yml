@@ -99,3 +99,27 @@ jobs:
           git fetch -q origin client-list && parent=$(git rev-parse FETCH_HEAD) || parent=
           new=$(git -c user.name=client-list -c user.email=client-list@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Client, whole list: $said at ${commit:0:9}")
           git push -q origin "$new:refs/heads/client-list"
+
+  # Which steps of an evening of survival pass (tools/playable), on a branch of their own.
+  playable:
+    needs: warm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun tools/playable/playable.ts --json "$RUNNER_TEMP/totals.json" --marks "$RUNNER_TEMP/marks.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: |
+          commit=$(git rev-parse HEAD)
+          said=$(jq -r '"\(.passed) of \(.total) steps pass"' "$RUNNER_TEMP/totals.json")
+          jq --arg commit "$commit" --arg at "$(date -u +%FT%TZ)" '. + {commit: $commit, at: $at}' "$RUNNER_TEMP/totals.json" >"$RUNNER_TEMP/score.json"
+          tree=$(printf '100644 blob %s\tmarks.tsv\n100644 blob %s\tscore.json\n' "$(git hash-object -w "$RUNNER_TEMP/marks.tsv")" "$(git hash-object -w "$RUNNER_TEMP/score.json")" | git mktree)
+          git fetch -q origin playable && parent=$(git rev-parse FETCH_HEAD) || parent=
+          new=$(git -c user.name=playable -c user.email=playable@users.noreply.github.com commit-tree "$tree" ${parent:+-p "$parent"} -m "Survival evening: $said at ${commit:0:9}")
+          git push -q origin "$new:refs/heads/playable"
