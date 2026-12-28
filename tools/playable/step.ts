@@ -172,13 +172,13 @@ async function play(who: "vanilla" | "ours", server: string, name: string): Prom
       remote.close();
     } else for (let i = 0; i < 20; i++) await beat("");
   } catch (error) {
-    run.stopped = `${(error as Error).message}; ${readFileSync(join(dir, "client-err.txt"), "utf8").trim().split("\n").filter((l) => /Exception|Error|Caused/.test(l)).slice(0, 4).join(" | ")}`;
+    run.stopped = `${(error as Error).message}; ${readFileSync(join(dir, "client-err.txt"), "utf8").trim().split("\n").filter((l, i, all) => /Exception|Caused by/.test(l) || i >= all.length - 3).slice(0, 6).join(" | ")}`;
   } finally {
     proc.kill(9);
     wire.close();
     await srv.stop();
     // A world is tens of megabytes and no run reads another's.
-    rmSync(dir, { recursive: true, force: true });
+    if (!process.env.STEP_KEEP) rmSync(dir, { recursive: true, force: true });
   }
   return run;
 }
