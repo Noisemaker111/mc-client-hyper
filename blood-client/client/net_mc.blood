@@ -1248,6 +1248,28 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `Player.DATA_PLAYER_MODE_CUSTOMISATION`: which outer layers of the skin show.
+        if !is_self && etype == ENTITY_TYPE_PLAYER && idx == 17u8 && ser == 0 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.skin_parts = payload[p1]
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
+        // `Zombie.DATA_BABY_ID`.
+        if !is_self && (etype == ENTITY_TYPE_ZOMBIE || etype == ENTITY_TYPE_HUSK || etype == ENTITY_TYPE_DROWNED || etype == ENTITY_TYPE_ZOMBIE_VILLAGER) && idx == 16u8 && ser == 8 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.baby = payload[p1] != 0u8
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
         // `Mob.DATA_MOB_FLAGS_ID`: no AI, left handed, aggressive.
         if !is_self && (etype == ENTITY_TYPE_SKELETON || etype == ENTITY_TYPE_STRAY || etype == ENTITY_TYPE_BOGGED || etype == ENTITY_TYPE_WITHER_SKELETON) && idx == 15u8 && ser == 0 && p1 < payload.len() {
             if world.entities.lookup(eid) is .Some(e0) {
@@ -1550,11 +1572,12 @@ pub fn apply_set_entity_data_packet(
             }
             break
         }
-        if etype == ENTITY_TYPE_ITEM && idx == 8u8 && ser == 7 {
+        if (etype == ENTITY_TYPE_ITEM || thrown_item(etype) is .Some(_)) && idx == 8u8 && ser == 7 {
             let .Ok((cnt, p2)) = try mc_read_varint(payload, p1) else { break }
             if cnt > 0 {
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
                 let st: u16 = if item_id > 0 && item_id < 25_536 { (40_000 + item_id).to_u16() } else { STATE_AIR }
+                world.set_entity_variant(eid, shown_item_count(cnt))
                 world.set_entity_item_state(eid, st)
                 return true
             }
@@ -1572,6 +1595,18 @@ pub fn apply_set_entity_data_packet(
                 }
             }
             break
+        }
+        if (etype == ENTITY_TYPE_ITEM_FRAME || etype == ENTITY_TYPE_GLOW_ITEM_FRAME) && idx == 9u8 && ser == 1 {
+            // `ItemFrame.DATA_ROTATION`: eighths of a turn, kept in the low bits.
+            let .Ok((turns, p2)) = try mc_read_varint(payload, p1) else { break }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.villager_prof = (e1.villager_prof & 0xc0u8) | ((turns & 7).to_u8())
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p2
+            continue
         }
         if ((etype == ENTITY_TYPE_VILLAGER && idx == 18u8) || (etype == ENTITY_TYPE_ZOMBIE_VILLAGER && idx == 20u8)) && ser == 19 {
             let .Ok((vtype, p2)) = try mc_read_varint(payload, p1) else { break }
@@ -1784,9 +1819,9 @@ pub fn apply_game_event_packet(
     false
 }
 
-/// Extracts `(entity_id, game_mode, dimension_u8, view_distance)` from Play S2C `Login` (`0x2B`).
-pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8, u8) {
-    let .Ok((eid, p1)) = try mc_read_i32_be(raw, 0u64) else { return (0, 0u8, DIM_OVERWORLD, 0u8) }
+/// Extracts `(entity_id, game_mode, dimension_u8, view_distance, hashed_seed)` from Play S2C `Login` (`0x2B`).
+pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8, u8, i64) {
+    let .Ok((eid, p1)) = try mc_read_i32_be(raw, 0u64) else { return (0, 0u8, DIM_OVERWORLD, 0u8, 0i64) }
     let res = try {
         let (_hardcore, p2) = mc_read_u8(raw, p1)?
         let (dim_cnt, cur) = mc_read_varint(raw, p2)?
@@ -1803,25 +1838,25 @@ pub fn parse_play_login_fields(raw: [u8]) -> (i32, u8, u8, u8) {
         let (_lc, c6) = mc_read_u8(raw, c5)?
         let (_dt, c7) = mc_read_varint(raw, c6)?
         let (dn2, c8) = mc_read_string(raw, c7)?
-        let (_seed, c9) = mc_read_i64_be(raw, c8)?
+        let (seed, c9) = mc_read_i64_be(raw, c8)?
         let (gm, _c10) = mc_read_u8(raw, c9)?
         let vd_u8: u8 = if vd >= 2 && vd <= 32 { vd.to_u8() } else { 0u8 }
-        (gm, parse_dimension_id(dn2), vd_u8)
+        (gm, parse_dimension_id(dn2), vd_u8, seed)
     }
-    let (gm, dim, vd_u8) = match res {
+    let (gm, dim, vd_u8, seed) = match res {
         .Ok(v) => v,
-        .Err(_) => (0u8, DIM_OVERWORLD, 0u8),
+        .Err(_) => (0u8, DIM_OVERWORLD, 0u8, 0i64),
     }
-    (eid, gm, dim, vd_u8)
+    (eid, gm, dim, vd_u8, seed)
 }
 
 /// Decodes Play S2C `Respawn` (`0x47`, protocol 767 `CommonPlayerSpawnInfo` + `data_kept`),
-/// returning `(dimension_u8, game_mode, data_kept)` so the client switches seamlessly between
+/// returning `(dimension_u8, game_mode, data_kept, hashed_seed)` so the client switches seamlessly between
 /// `minecraft:overworld`, `minecraft:the_nether` (`DIM-1`), and `minecraft:the_end` (`DIM1`).
-pub fn decode_respawn_packet(payload: [u8]) -> (u8, u8, u8) fails { NetError } {
+pub fn decode_respawn_packet(payload: [u8]) -> (u8, u8, u8, i64) fails { NetError } {
     let (_dim_type, p1) = mc_read_varint(payload, 0u64)?
     let (dim_name_s, p2) = mc_read_string(payload, p1)?
-    let (_hashed_seed, p3) = mc_read_i64_be(payload, p2)?
+    let (hashed_seed, p3) = mc_read_i64_be(payload, p2)?
     let (gm, p4) = mc_read_u8(payload, p3)?
     let (_prev_gm, p5) = mc_read_u8(payload, p4)?
     let (_is_debug, p6) = mc_read_u8(payload, p5)?
@@ -1835,7 +1870,7 @@ pub fn decode_respawn_packet(payload: [u8]) -> (u8, u8, u8) fails { NetError } {
     }
     let (_portal_cd, p9) = mc_read_varint(payload, cur)?
     let data_kept = if p9 < payload.len() { payload[p9] } else { 0u8 }
-    (parse_dimension_id(dim_name_s), gm, data_kept)
+    (parse_dimension_id(dim_name_s), gm, data_kept, hashed_seed)
 }
 
 /// Skips one Vanilla 1.21.1 `Slot` added data component payload of type `comp_id`
@@ -1945,6 +1980,8 @@ priv fn skip_slot_data_component_1211(buf: [u8], pos: u64, comp_id: i32, depth: 
     .None
 }
 
+priv const ITEM_ID_FIREWORK_ROCKET: i32 = 1_112
+
 priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (ContainerSlotItem, u64) fails { NetError } {
     let (count, p1) = mc_read_varint(buf, pos)?
     if count <= 0 {
@@ -1958,12 +1995,20 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
     }
     let has_ench = false
     let potion: i32 = 0
+    let charged: u8 = 0u8
     let dye: i32 = -1
     for _ in 0u64..add_c.to_u64() {
         let (comp_id, c1) = mc_read_varint(buf, cur)?
         if comp_id == 9 { has_ench = true }
         if comp_id == 24 && c1 + 4u64 <= buf.len() {
             dye = (buf[c1 + 1u64].to_u32().to_i32() << 16) | (buf[c1 + 2u64].to_u32().to_i32() << 8) | buf[c1 + 3u64].to_u32().to_i32()
+        }
+        if comp_id == 29 {
+            let (loaded, q1) = mc_read_varint(buf, c1)?
+            if loaded > 0 && depth < 4u32 {
+                let (first, _q2) = mc_read_wire_slot_1211_depth(buf, q1, depth + 1u32)?
+                charged = if first.item_id == ITEM_ID_FIREWORK_ROCKET { 2u8 } else { 1u8 }
+            }
         }
         if comp_id == 31 && c1 < buf.len() && buf[c1] != 0u8 {
             let (pid, _end) = mc_read_varint(buf, c1 + 1u64)?
@@ -1978,7 +2023,7 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
         let (_rem_id, c1) = mc_read_varint(buf, cur)?
         cur = c1
     }
-    (ContainerSlotItem { item_id, count, enchanted: has_ench, potion, dye }, cur)
+    (ContainerSlotItem { item_id, count, enchanted: has_ench, potion, charged, dye }, cur)
 }
 
 /// Decodes one Vanilla 1.21.1 `Slot` wire entry (`count: VarInt`; if `> 0`: `item_id`, `add_c`, `rem_c`, patches).
@@ -2776,19 +2821,18 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 0.05
             } else if etype == ENTITY_TYPE_SNOWBALL || etype == ENTITY_TYPE_EGG || etype == ENTITY_TYPE_ENDER_PEARL {
                 0.03
-            } else if etype == ENTITY_TYPE_ITEM {
-                0.04
             } else {
                 0.0
             }
-            if gravity > 0.0f64 {
+            if gravity > 0.0f64 || etype == ENTITY_TYPE_ITEM {
                 let (_data, v0) = mc_read_varint(payload, _p9)?
                 let (vx, v1) = mc_read_i16_be(payload, v0)?
                 let (vy, v2) = mc_read_i16_be(payload, v1)?
                 let (vz, _v3) = mc_read_i16_be(payload, v2)?
-                let drag: f64 = if etype == ENTITY_TYPE_ITEM { 0.98 } else { 0.99 }
-                if etype == ENTITY_TYPE_ITEM || vx != 0i16 || vy != 0i16 || vz != 0i16 {
-                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: vy.to_f64() / 8000.0, vz: vz.to_f64() / 8000.0, gravity, drag })
+                if etype == ENTITY_TYPE_ITEM {
+                    world.item_motion.insert(eid, ItemMotion.thrown(vx.to_f64() / 8000.0, vy.to_f64() / 8000.0, vz.to_f64() / 8000.0, if world.items_bob_apart { item_bob_start(eid) } else { 0.0f32 }))
+                } else if vx != 0i16 || vy != 0i16 || vz != 0i16 {
+                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: vy.to_f64() / 8000.0, vz: vz.to_f64() / 8000.0, gravity, drag: 0.99 })
                 }
             }
         }
@@ -3504,12 +3548,12 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
             } else if conn.phase == ClientPhase.Play {
                 if frame.packet_id == S2C_PLAY_LOGIN {
                     if raw.len() >= 4u64 {
-                        let (eid, gm, dim, vd) = parse_play_login_fields(raw)
-                        conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim
+                        let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
+                        conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim; world.biome_zoom_seed = seed
                         if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
                     }
                 } else if frame.packet_id == S2C_RESPAWN {
-                    if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk)) {
+                    if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk, seed)) {
                         conn.dimension = new_dim
                         conn.game_mode = new_gm
                         conn.respawn_count += 1u64
@@ -3520,6 +3564,7 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                         conn.boss_bar.active = false
                         conn.boss_bar.extra_bars.clear()
                         world.reset_for_dimension(new_dim)
+                        world.biome_zoom_seed = seed
                     }
                 } else if frame.packet_id == S2C_BOSS_EVENT {
                     let _ = apply_boss_event_packet(raw, mut conn.boss_bar)
