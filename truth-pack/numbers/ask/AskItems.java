@@ -1,25 +1,40 @@
-import com.mojang.blaze3d.platform.Lighting;
+import com.mojang.blaze3d.font.*;
+import com.mojang.blaze3d.platform.*;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
 import io.netty.buffer.*;
 import java.io.*;
 import java.nio.file.Path;
 import java.util.*;
-import net.minecraft.client.ClientRecipeBook;
+import net.minecraft.client.*;
+import net.minecraft.client.gui.*;
+import net.minecraft.client.gui.font.*;
+import net.minecraft.client.gui.font.glyphs.*;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.multiplayer.*;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.*;
-import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.client.renderer.texture.*;
+import net.minecraft.client.resources.*;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.*;
 import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.*;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.stats.StatsCounter;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.*;
 import net.minecraft.world.item.alchemy.*;
 import net.minecraft.world.item.component.*;
+import net.minecraft.world.item.crafting.RecipeManager;
 import org.joml.Vector3f;
 
 /** Every item as it is held in either hand, at rest, swung and in use, and as it lies in a slot. */
@@ -188,6 +203,7 @@ final class AskItems {
         me.stopUsingItem();
         Steps.write(to.resolve("hands.how.gz"), kept);
         left.forEach((why, what) -> System.out.println("not asked, " + why + ": " + what));
+        Screens.write(to);
     }
 
     static void write(Path to, String family, int n, ByteArrayOutputStream asked, ByteArrayOutputStream said, ByteArrayOutputStream body) throws IOException {
@@ -195,5 +211,259 @@ final class AskItems {
         o.writeInt(n); body.writeTo(o); words(o);
         var whole = new ByteArrayOutputStream(); new DataOutputStream(whole).writeInt(n); asked.writeTo(whole);
         AskEntities.write(to.resolve(family + ".asked.gz"), whole); AskEntities.write(to.resolve(family + ".said.gz"), said);
+    }
+}
+
+/**
+ * Which pixels of each recorded screen and HUD are vanilla's own: its Gui and its screens are drawn from what the server sent in that scene,
+ * and a pixel counts where something solid lands on it. Everywhere else the recorded picture shows the world, which no picture may judge.
+ */
+final class Screens {
+    static final int W = 640, H = 360; // the recordings' window, in GUI pixels: 1280 x 720 at scale 2
+    private static final Class<?> MC = Minecraft.class, NET = ClientPacketListener.class;
+    private static final Map<Integer, Texture> byId = new HashMap<>();
+
+    /** A texture that is only ever looked at here: how solid it is at a place. */
+    static final class Texture extends AbstractTexture {
+        final int number = byId.size() + 1;
+        final ResourceLocation where;
+        NativeImage image; int left, top, wide, high; // a glyph is a part of its image
+        boolean asked;
+        Texture(ResourceLocation where) { this.where = where; byId.put(number, this); }
+        @Override public void load(ResourceManager r) {}
+        @Override public int getId() { return number; }
+        @Override public void setFilter(boolean blur, boolean mip) {}
+        @Override public void bind() {}
+        int alpha(float u, float v) throws IOException {
+            if (where.getPath().contains("enchanted_glint")) return 0; // a shimmer added to an item that is there already
+            Map<ResourceLocation, TextureAtlasSprite> sprites = Vanilla.atlases.get(where);
+            if (sprites != null) {
+                for (TextureAtlasSprite s : sprites.values()) if (u >= s.getU0() && u < s.getU1() && v >= s.getV0() && v < s.getV1()) {
+                    NativeImage i = (NativeImage) Vanilla.get(s.contents(), SpriteContents.class, "originalImage");
+                    return i.getPixelRGBA((int) ((u - s.getU0()) / (s.getU1() - s.getU0()) * s.contents().width()), (int) ((v - s.getV0()) / (s.getV1() - s.getV0()) * s.contents().height())) >>> 24;
+                }
+                return 0;
+            }
+            if (image == null && !asked) {
+                asked = true;
+                try (InputStream in = Vanilla.resources.open(where)) { image = NativeImage.read(in); }
+                wide = image.getWidth(); high = image.getHeight();
+            }
+            return image.getPixelRGBA(left + Math.clamp((int) (u * wide), 0, wide - 1), top + Math.clamp((int) (v * high), 0, high - 1)) >>> 24;
+        }
+    }
+    static final class Textures extends TextureManager {
+        final Map<ResourceLocation, AbstractTexture> all = new HashMap<>();
+        Textures() { super(Vanilla.resources); }
+        @Override public AbstractTexture getTexture(ResourceLocation l) { return all.computeIfAbsent(l, Texture::new); }
+        @Override public AbstractTexture getTexture(ResourceLocation l, AbstractTexture d) { return getTexture(l); }
+        @Override public void bindForSetup(ResourceLocation l) {}
+        @Override public void register(ResourceLocation l, AbstractTexture t) {}
+    }
+    /** Vanilla's font with each letter a texture of its own. */
+    static final class Letters extends FontSet {
+        private final List<GlyphProvider> from = new ArrayList<>();
+        private final Map<Integer, BakedGlyph> baked = new HashMap<>();
+        private final Textures textures; private final ResourceLocation name;
+        Letters(Textures textures, ResourceLocation name, List<GlyphProvider.Conditional> providers) {
+            super(textures, name); this.textures = textures; this.name = name;
+            for (var p : providers.reversed()) if (p.filter().apply(Set.of())) from.add(p.provider());
+        }
+        private GlyphInfo info(int c) { for (var p : from) { GlyphInfo g = p.getGlyph(c); if (g != null) return g; } return SpecialGlyphs.MISSING; }
+        @Override public GlyphInfo getGlyphInfo(int c, boolean fishy) { return info(c); }
+        @Override public BakedGlyph getRandomGlyph(GlyphInfo g) { return getGlyph('x'); }
+        @Override public BakedGlyph getGlyph(int c) {
+            return baked.computeIfAbsent(c, k -> {
+                GlyphInfo g = info(c);
+                return g.bake(s -> {
+                    if (!g.getClass().getSimpleName().equals("Glyph") || !g.getClass().getName().contains("BitmapProvider")) throw new IllegalStateException("no picture of letter " + c + " in " + g.getClass());
+                    ResourceLocation at = ResourceLocation.withDefaultNamespace("letter/" + name.getPath() + "/" + c);
+                    Texture t = (Texture) textures.getTexture(at);
+                    t.image = (NativeImage) Vanilla.call(g.getClass(), g, "image");
+                    t.left = (Integer) Vanilla.call(g.getClass(), g, "offsetX"); t.top = (Integer) Vanilla.call(g.getClass(), g, "offsetY");
+                    t.wide = s.getPixelWidth(); t.high = s.getPixelHeight();
+                    return new BakedGlyph(GlyphRenderTypes.createForColorTexture(at), 0, 1, 0, 1, s.getLeft(), s.getRight(), s.getTop(), s.getBottom());
+                });
+            });
+        }
+        @Override public BakedGlyph whiteGlyph() { throw new IllegalStateException("underlined text is not asked"); }
+    }
+    static final class Lamp extends LightTexture { Lamp() { super(null, null); } @Override public void turnOnLightLayer() {} @Override public void turnOffLightLayer() {} }
+    static final class Hurt extends OverlayTexture { @Override public void setupOverlayColor() {} @Override public void teardownOverlayColor() {} }
+    static final class Silent extends GameNarrator { Silent(Minecraft m) { super(m); } @Override public boolean isActive() { return false; } @Override public void sayNow(String s) {} @Override public void sayNow(Component c) {} @Override public void say(Component c) {} }
+
+    private static TextureAtlas atlas(String id) throws Exception {
+        Vanilla.atlas(id, id, 0);
+        ResourceLocation at = ResourceLocation.withDefaultNamespace("textures/atlas/" + id + ".png");
+        TextureAtlas a = Vanilla.blank(TextureAtlas.class);
+        Vanilla.set(a, TextureAtlas.class, "texturesByName", Vanilla.atlases.get(at));
+        Vanilla.set(a, TextureAtlas.class, "missingSprite", Vanilla.missing.get(at));
+        Vanilla.set(a, TextureAtlas.class, "location", at);
+        return a;
+    }
+    @SuppressWarnings("unchecked")
+    private static void start() throws Exception {
+        var mc = Vanilla.minecraft;
+        Vanilla.set(null, RenderSystem.class, "renderThread", Thread.currentThread());
+        Tesselator.init();
+        var textures = new Textures();
+        Vanilla.set(mc, MC, "textureManager", textures);
+        var window = Vanilla.blank(Window.class);
+        for (String f : new String[] { "width", "framebufferWidth" }) Vanilla.set(window, Window.class, f, 2 * W);
+        for (String f : new String[] { "height", "framebufferHeight" }) Vanilla.set(window, Window.class, f, 2 * H);
+        Vanilla.UNSAFE.putDouble(window, Vanilla.UNSAFE.objectFieldOffset(Vanilla.field(Window.class, "guiScale")), 2.0);
+        Vanilla.set(window, Window.class, "guiScaledWidth", W); Vanilla.set(window, Window.class, "guiScaledHeight", H);
+        Vanilla.set(mc, MC, "window", window);
+        Object loaded = ((java.util.concurrent.CompletableFuture<?>) Vanilla.call(FontManager.class, Vanilla.blank(FontManager.class), "prepare", Vanilla.resources, Vanilla.HERE)).get();
+        Map<ResourceLocation, FontSet> fonts = new HashMap<>();
+        ((Map<ResourceLocation, List<GlyphProvider.Conditional>>) Vanilla.call(loaded.getClass(), loaded, "fontSets")).forEach((k, v) -> fonts.put(k, new Letters(textures, k, v)));
+        Vanilla.set(mc, MC, "font", new Font(fonts::get, false));
+        var sprites = Vanilla.blank(GuiSpriteManager.class);
+        Vanilla.set(sprites, TextureAtlasHolder.class, "textureAtlas", atlas("gui"));
+        Vanilla.set(mc, MC, "guiSprites", sprites);
+        var icons = Vanilla.blank(MobEffectTextureManager.class);
+        Vanilla.set(icons, TextureAtlasHolder.class, "textureAtlas", atlas("mob_effects"));
+        Vanilla.set(mc, MC, "mobEffectTextures", icons);
+        var renderer = Vanilla.blank(GameRenderer.class);
+        for (var f : GameRenderer.class.getDeclaredFields()) {
+            if (f.getType() == LightTexture.class) Vanilla.set(renderer, GameRenderer.class, f.getName(), Vanilla.blank(Lamp.class));
+            if (f.getType() == OverlayTexture.class) Vanilla.set(renderer, GameRenderer.class, f.getName(), Vanilla.blank(Hurt.class));
+        }
+        Vanilla.set(mc, MC, "gameRenderer", renderer);
+        for (var f : MC.getDeclaredFields()) if (f.getType() == DeltaTracker.Timer.class) Vanilla.set(mc, MC, f.getName(), new DeltaTracker.Timer(20f, 0L, t -> t));
+        Vanilla.set(mc, MC, "commandHistory", new CommandHistory(Path.of("/nonexistent")));
+        Vanilla.set(mc, MC, "chatListener", new net.minecraft.client.multiplayer.chat.ChatListener(mc));
+        Vanilla.set(mc, MC, "reportingContext", Vanilla.blank(net.minecraft.client.multiplayer.chat.report.ReportingContext.class));
+        Vanilla.set(mc, MC, "lastInputType", InputType.NONE);
+        Vanilla.set(mc, MC, "narrator", Vanilla.blank(Silent.class));
+        Vanilla.set(mc, MC, "mouseHandler", Vanilla.blank(MouseHandler.class));
+        Vanilla.set(Stage.connection, NET, "localGameProfile", new com.mojang.authlib.GameProfile(new UUID(0, 0), "TruthRecorder"));
+        Vanilla.set(Stage.connection, NET, "recipeManager", new RecipeManager(Stage.access));
+        BufferUploader.KEPT.clear();
+    }
+
+    /** Marks where what was drawn since the last time is solid, by quarter GUI pixels: those are the window's own. */
+    private static void mark(BitSet solid) throws IOException {
+        for (Object[] kept : BufferUploader.KEPT) {
+            MeshData mesh = (MeshData) kept[0];
+            Texture texture = byId.get((Integer) kept[1]);
+            var state = mesh.drawState(); var format = state.format(); var bytes = mesh.vertexBuffer().order(java.nio.ByteOrder.nativeOrder());
+            if (state.mode() != VertexFormat.Mode.QUADS) throw new IllegalStateException("drawn in " + state.mode());
+            int[] only = kept[3] == null ? new int[] { 0, 0, 2 * W, 2 * H } : (int[]) kept[3];
+            boolean uv = format.contains(VertexFormatElement.UV0), coloured = format.contains(VertexFormatElement.COLOR);
+            float[] x = new float[4], y = new float[4], u = new float[4], v = new float[4], a = new float[4];
+            for (int q = 0; q + 3 < state.vertexCount(); q += 4) {
+                for (int i = 0; i < 4; i++) {
+                    int at = bytes.position() + (q + i) * format.getVertexSize();
+                    x[i] = 2 * bytes.getFloat(at); y[i] = 2 * bytes.getFloat(at + 4);
+                    if (uv) { int t = at + format.getOffset(VertexFormatElement.UV0); u[i] = bytes.getFloat(t); v[i] = bytes.getFloat(t + 4); }
+                    a[i] = (Float) kept[2] * (coloured ? bytes.get(at + format.getOffset(VertexFormatElement.COLOR) + 3) & 255 : 255);
+                }
+                for (int[] t : new int[][] { { 0, 1, 2 }, { 2, 3, 0 } }) {
+                    int i = t[0], j = t[1], k = t[2];
+                    float area = (x[j] - x[i]) * (y[k] - y[i]) - (x[k] - x[i]) * (y[j] - y[i]);
+                    if (area == 0) continue;
+                    int right = Math.min(2 * W - 1, (int) Math.max(x[i], Math.max(x[j], x[k]))), low = Math.min(2 * H - 1, (int) Math.max(y[i], Math.max(y[j], y[k])));
+                    for (int py = Math.max(0, (int) Math.min(y[i], Math.min(y[j], y[k]))); py <= low; py++) for (int px = Math.max(0, (int) Math.min(x[i], Math.min(x[j], x[k]))); px <= right; px++) {
+                        float cx = px + 0.5f, cy = py + 0.5f;
+                        float bj = ((cx - x[i]) * (y[k] - y[i]) - (x[k] - x[i]) * (cy - y[i])) / area, bk = ((x[j] - x[i]) * (cy - y[i]) - (cx - x[i]) * (y[j] - y[i])) / area, bi = 1 - bj - bk;
+                        if (bi < 0 || bj < 0 || bk < 0 || px < only[0] || px >= only[0] + only[2] || 2 * H - 1 - py < only[1] || 2 * H - 1 - py >= only[1] + only[3]) continue;
+                        float alpha = bi * a[i] + bj * a[j] + bk * a[k];
+                        if (uv && alpha >= 254) alpha = Math.min(alpha, texture.alpha(bi * u[i] + bj * u[j] + bk * u[k], bi * v[i] + bj * v[j] + bk * v[k]));
+                        if (alpha >= 254) solid.set(py * 2 * W + px);
+                    }
+                }
+            }
+            mesh.close();
+        }
+        BufferUploader.KEPT.clear();
+    }
+
+    private static byte[] scene(String name, byte[] wire) throws Exception {
+        var mc = Vanilla.minecraft; var client = Stage.connection;
+        Vanilla.set(client, NET, "scoreboard", new net.minecraft.world.scores.Scoreboard());
+        var me = new LocalPlayer(mc, (Stage) mc.level, client, new StatsCounter(), new ClientRecipeBook(), false, false);
+        Vanilla.set(mc, MC, "player", me); Vanilla.set(mc, MC, "cameraEntity", me);
+        var mode = Vanilla.blank(MultiPlayerGameMode.class);
+        Vanilla.set(mode, MultiPlayerGameMode.class, "localPlayerMode", net.minecraft.world.level.GameType.SURVIVAL);
+        Vanilla.set(mc, MC, "gameMode", mode);
+        var gui = new Gui(mc);
+        Vanilla.set(mc, MC, "gui", gui);
+        var codec = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(Stage.access)).codec();
+        var in = java.nio.ByteBuffer.wrap(wire).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        Screen screen = name.equals("inventory_open") ? new InventoryScreen(me) : null; // opened by its key: the server never hears of it
+        AbstractContainerMenu menu = me.inventoryMenu;
+        int self = -1;
+        while (in.remaining() > 4) {
+            int n = in.getInt();
+            if (n <= 0 || n > in.remaining()) break;
+            byte[] frame = new byte[n]; in.get(frame);
+            ByteBuf b = Unpooled.wrappedBuffer(frame);
+            net.minecraft.network.VarInt.read(b);
+            if (WORLD.contains((int) b.getUnsignedByte(b.readerIndex()))) continue;
+            switch (codec.decode(b)) {
+                case ClientboundLoginPacket p -> { self = p.playerId(); me.setId(self); Vanilla.set(mode, MultiPlayerGameMode.class, "localPlayerMode", p.commonPlayerSpawnInfo().gameType()); }
+                case ClientboundSetHealthPacket p -> { me.setHealth(p.getHealth()); me.getFoodData().setFoodLevel(p.getFood()); me.getFoodData().setSaturation(p.getSaturation()); }
+                case ClientboundSetExperiencePacket p -> me.setExperienceValues(p.getExperienceProgress(), p.getTotalExperience(), p.getExperienceLevel());
+                case ClientboundUpdateMobEffectPacket p -> { if (p.getEntityId() == self) me.forceAddEffect(new MobEffectInstance(p.getEffect(), p.getEffectDurationTicks(), p.getEffectAmplifier(), p.isEffectAmbient(), p.isEffectVisible(), p.effectShowsIcon()), null); }
+                case ClientboundRemoveMobEffectPacket p -> { if (p.entityId() == self) me.getActiveEffectsMap().remove(p.effect()); }
+                case ClientboundSetEntityDataPacket p -> { if (p.id() == self) me.getEntityData().assignValues(p.packedItems()); }
+                case ClientboundUpdateAttributesPacket p -> { if (p.getEntityId() == self) for (var s : p.getValues()) { var a = me.getAttributes().getInstance(s.attribute()); if (a != null) { a.setBaseValue(s.base()); a.removeModifiers(); s.modifiers().forEach(a::addTransientModifier); } } }
+                case ClientboundBossEventPacket p -> gui.getBossOverlay().update(p);
+                case ClientboundSetTitleTextPacket p -> gui.setTitle(p.text());
+                case ClientboundSetSubtitleTextPacket p -> gui.setSubtitle(p.text());
+                case ClientboundSetTitlesAnimationPacket p -> gui.setTimes(p.getFadeIn(), p.getStay(), p.getFadeOut());
+                case ClientboundSetActionBarTextPacket p -> gui.setOverlayMessage(p.text(), false);
+                case ClientboundSystemChatPacket p -> { if (p.overlay()) gui.setOverlayMessage(p.content(), false); else gui.getChat().addMessage(p.content()); }
+                case ClientboundSetObjectivePacket p -> p.handle(client);
+                case ClientboundSetDisplayObjectivePacket p -> p.handle(client);
+                case ClientboundSetScorePacket p -> p.handle(client);
+                case ClientboundResetScorePacket p -> p.handle(client);
+                case ClientboundSetPlayerTeamPacket p -> p.handle(client);
+                case ClientboundSetCarriedItemPacket p -> me.getInventory().selected = p.getSlot();
+                case ClientboundContainerSetContentPacket p -> { var m = p.getContainerId() == 0 ? me.inventoryMenu : menu; if (m.containerId == p.getContainerId()) m.initializeContents(p.getStateId(), p.getItems(), p.getCarriedItem()); }
+                case ClientboundContainerSetSlotPacket p -> { var m = p.getContainerId() == 0 ? me.inventoryMenu : menu; if (p.getContainerId() == -2) me.getInventory().setItem(p.getSlot(), p.getItem()); else if (m.containerId == p.getContainerId()) m.setItem(p.getSlot(), p.getStateId(), p.getItem()); }
+                case ClientboundContainerSetDataPacket p -> { if (p.getContainerId() == menu.containerId) menu.setData(p.getId(), p.getValue()); }
+                case ClientboundOpenScreenPacket p -> {
+                    me.containerMenu = menu = p.getType().create(p.getContainerId(), me.getInventory());
+                    Object make = Vanilla.call(net.minecraft.client.gui.screens.MenuScreens.class, null, "getConstructor", p.getType());
+                    for (var m : make.getClass().getMethods()) if (m.getName().equals("create") && m.getParameterCount() == 3) { m.setAccessible(true); screen = (Screen) m.invoke(make, menu, me.getInventory(), p.getTitle()); break; }
+                }
+                case ClientboundMerchantOffersPacket p -> { var m = (net.minecraft.world.inventory.MerchantMenu) menu; m.setOffers(p.getOffers()); m.setXp(p.getVillagerXp()); m.setMerchantLevel(p.getVillagerLevel()); m.setShowProgressBar(p.showProgress()); m.setCanRestock(p.canRestock()); }
+                case ClientboundPlayerCombatKillPacket p -> screen = new net.minecraft.client.gui.screens.DeathScreen(p.message(), false);
+                default -> {} // nothing a screen or the HUD is drawn from
+            }
+        }
+        Vanilla.set(gui, Gui.class, "titleTime", 60); // between fading in and fading out
+        var g = new GuiGraphics(mc, new RenderBuffers(1).bufferSource());
+        BitSet solid = new BitSet();
+        // Not the crosshair: it is the world behind it, turned to its opposite colour.
+        for (String part : new String[] { "renderHotbarAndDecorations", "renderExperienceLevel", "renderEffects", "renderTitle", "renderOverlayMessage", "renderScoreboardSidebar", "renderChat" }) Vanilla.call(Gui.class, gui, part, g, DeltaTracker.ONE);
+        gui.getBossOverlay().render(g);
+        g.flush(); mark(solid);
+        if (screen != null) { screen.init(mc, W, H); screen.renderWithTooltip(g, -1000, -1000, 1f); g.flush(); mark(solid); }
+        byte[] own = new byte[W * H / 8];
+        int n = 0;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int at = 2 * y * 2 * W + 2 * x;
+            if (solid.get(at) && solid.get(at + 1) && solid.get(at + 2 * W) && solid.get(at + 2 * W + 1)) { own[(y * W + x) >> 3] |= (byte) (1 << (x & 7)); n++; }
+        }
+        System.out.println("  " + name + ": " + n + " of " + W * H + " pixels are " + (screen == null ? "the HUD's" : "the HUD's or " + screen.getClass().getSimpleName() + "'s"));
+        return own;
+    }
+    // Entities, chunks and light: nothing drawn here comes from them, and they are most of what is sent.
+    private static final Set<Integer> WORLD = Set.of(0x05, 0x09, 0x0e, 0x25, 0x27, 0x49);
+
+    static void write(Path to) throws Exception {
+        start();
+        Path recordings = to.toAbsolutePath().normalize().getParent();
+        var scenes = com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(recordings.resolve("stock_1_21_1_truth.json"))).getAsJsonObject().getAsJsonObject("scenes");
+        var body = new ByteArrayOutputStream(); var o = new DataOutputStream(body);
+        for (var s : scenes.entrySet()) {
+            if (!s.getKey().matches(".*_screen|.*_ui|hud_.*|.*_hud|chest_open|crafting_table|inventory_open|villager_trading")) continue;
+            String wire = java.nio.file.Files.readString(recordings.resolve(s.getValue().getAsJsonObject().getAsJsonObject("wire").get("file").getAsString())).strip();
+            try (var z = new java.util.zip.GZIPInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(wire)))) { byte[] own = scene(s.getKey(), z.readAllBytes()); o.writeUTF(s.getKey()); o.write(own); }
+        }
+        AskEntities.write(to.resolve("screens.own.gz"), body);
     }
 }
