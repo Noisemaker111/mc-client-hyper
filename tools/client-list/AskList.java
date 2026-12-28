@@ -100,6 +100,8 @@ public class AskList {
         "sends handshake/intention");
     /** What the sends family has the client's own senders say, to compare with vanilla's bytes. */
     static final Set<String> SAID = Set.of("sends status/status_request", "sends status/ping_request",
+        "sends play/set_command_block", "sends play/set_command_minecart", "sends play/set_structure_block",
+        "sends play/set_jigsaw_block", "sends play/jigsaw_generate",
         "sends play/container_slot_state_changed",
         "sends play/configuration_acknowledged",
         "sends play/client_information",
