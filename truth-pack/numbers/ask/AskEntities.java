@@ -1,3 +1,4 @@
+import net.minecraft.client.sounds.*;
 import com.mojang.authlib.GameProfile;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
@@ -1218,7 +1219,11 @@ final class Noises {
             if (quiet) ask(STANDS, name(b), "standing there " + told(b.defaultBlockState()), 0, 0, b.defaultBlockState(), stone, 6000, stands(b.defaultBlockState(), at, luck));
             for (int i = 0; i < loud.size(); i += Math.max(1, loud.size() / 6)) ask(STANDS, name(b), "standing there " + told(loud.get(i)), 0, 0, loud.get(i), stone, 6000, stands(loud.get(i), at, luck));
         }
-        var q = new ByteArrayOutputStream(); new DataOutputStream(q).writeInt(cases); asks.writeTo(q);
+        // A jukebox is told its song by number: the names in their order, as the server tells them on joining.
+        var songs = Stage.access.registryOrThrow(Registries.JUKEBOX_SONG);
+        var q = new ByteArrayOutputStream(); var head = new DataOutputStream(q);
+        head.writeShort(songs.size()); for (var song : songs) head.writeUTF(songs.getKey(song).toString());
+        head.writeInt(cases); asks.writeTo(q);
         var o = new ByteArrayOutputStream(); new DataOutputStream(o).writeInt(cases); says.writeTo(o);
         AskEntities.write(Path.of(args[0]).resolve("block-sounds.asked.gz"), q); AskEntities.write(Path.of(args[0]).resolve("block-sounds.said.gz"), o);
         System.out.println("cases " + cases + ", sounds " + sounds + ", raw " + o.size());

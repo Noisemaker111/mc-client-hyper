@@ -218,8 +218,9 @@ public class AskList {
         Class<?> access = Class.forName("net.minecraft.client.Options$FieldAccess");
         Object visitor = Proxy.newProxyInstance(access.getClassLoader(), new Class<?>[] { access }, (proxy, method, args) -> {
             String name = (String) args[0];
-            if (name.startsWith("key_")) add("key", name.substring(4), "net/minecraft/client/Options.keyMappings");
-            else add("option", name, "net/minecraft/client/Options." + name);
+            String proof = "^options\\." + quote(name) + ",";
+            if (name.startsWith("key_")) add("key", name.substring(4), "net/minecraft/client/Options.keyMappings", proof);
+            else add("option", name, "net/minecraft/client/Options." + name, proof);
             return method.getReturnType() == void.class ? null : args[1];
         });
         Method process = Options.class.getDeclaredMethod("processOptions", access);

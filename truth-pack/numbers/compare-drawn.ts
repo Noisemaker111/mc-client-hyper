@@ -24,6 +24,13 @@ export const compareBlockEntities = (said: Buffer, ours: Buffer, report: Report,
 /** The viewer's own hands: one mesh, where the eye is. */
 export const compareHands = (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => compareDrawn(said, ours, report, jar, how, 1);
 
+/** Maps in the hand: as hands, with the pictures vanilla made of them put first. */
+export function compareMaps(said: Buffer, ours: Buffer, report: Report, openJar: () => Jar, how?: Buffer) {
+  const s = new Reader(said), jar = openJar();
+  for (let n = s.u16(); n > 0; n--) { const path = s.utf(), w = s.u16(), h = s.u16(); jar.keep(path, { w, h, rgba: said.subarray(s.at, (s.at += w * h * 4)) }); }
+  compareDrawn(said.subarray(s.at), ours, report, () => jar, how, 1);
+}
+
 /** Skips one case's quads, so the names at the end can be read first. */
 function skip(r: Reader) { for (let n = r.i32(); n > 0; n--) { r.at += 9; const looks = r.u8(); r.at += looks * 8 + 80; } }
 
@@ -121,7 +128,7 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
     for (let k = 0; k < 4; k++) { for (let c = 0; c < 3; c++) pos.push(s.i32() / 1024); uv.push(s.i32() / 8192, s.i32() / 8192); }
     const from = /^(LivingEntityRenderer\.render|\?)$/.test(source) ? renderer : source;
     const path = texture.startsWith("sprite:") ? `textures/${texture.slice(7)}.png` : texture;
-    const picture = (path && (jar.picture(path) ?? jar.picture(path.replace("textures/", "textures/painting/")))) || null;
+    const picture = (path && (jar.picture(path) ?? jar.picture(path.replace("textures/", "textures/painting/")) ?? jar.picture(path.replace("textures/", "textures/map/decorations/")))) || null;
     const l = looks[0]!, unlit = UNLIT.test(type);
     const colours = [0, 1, 2, 3].map((k) => [24, 16, 8, 0].map((b) => ((looks[k] ?? l).rgba >>> b) & 255));
     const make = (pos: number[], uv: number[], tint = colours) => {
@@ -147,7 +154,7 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
       finish(quad, 0.1);
       return quad;
     };
-    const quad = make(pos, uv), cut = picture ? repeats(pos, uv) : null;
+    const quad = make(pos, uv), cut = !picture ? null : /^dynamic\/map\//.test(path) ? squares(pos, uv, 8) : repeats(pos, uv);
     if (cut) quad.pieces = cut.map(([p, t, mix]) => make(p, t, mix.map(([near, far, f]) => colours[near]!.map((x, m) => x + (colours[far]![m]! - x) * f))));
     out.push(quad);
   }
@@ -155,6 +162,15 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
 }
 
 /** The parts of a quad along which its texture starts over, each within one run of it. */
+/** A map's own picture in so many squares each way: an atlas has no room for it in one piece. */
+function squares(pos: number[], uv: number[], n: number): ReturnType<typeof repeats> {
+  const at = (v: number[], size: number, a: number, b: number) => Array.from({ length: size }, (_, i) => (v[i]! * (1 - a) + v[size + i]! * a) * (1 - b) + (v[3 * size + i]! * (1 - a) + v[2 * size + i]! * a) * b);
+  return Array.from({ length: n * n }, (_, k) => {
+    const x = k % n, y = Math.floor(k / n), corners = [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1]] as const;
+    return [corners.flatMap(([a, b]) => at(pos, 3, a / n, b / n)), corners.flatMap(([a, b]) => at(uv, 2, a / n, b / n)), corners.map((_, i) => [i, i, 0] as [number, number, number])];
+  });
+}
+
 /** Its pieces, and between which two of its corners, how far along, each corner of a piece lies. */
 function repeats(pos: number[], uv: number[]): [number[], number[], [number, number, number][]][] | null {
   for (const axis of [0, 1]) for (const [a, b, c, d] of [[0, 1, 2, 3], [1, 2, 3, 0]] as const) { // it runs from side a-d to side b-c
