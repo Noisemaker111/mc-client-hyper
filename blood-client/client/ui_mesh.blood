@@ -199,9 +199,12 @@ pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
     let sign_words = conn.sign_words()
     if menu == "OnlineOptionsScreen" { turned.push("${SERVER_DIFFICULTY}${conn.combat.difficulty}") }
     let drawn = ui_mesh_of_play(q, mut conn, world, reg)
+    let switcher = GameModeSwitcher {}
+    if q.screen == "GameModeSwitcherScreen" { switcher.show(conn.game_mode, conn.previous_game_mode) }
     conn.discard()
     let .Some(under) = drawn else { return .None }
     let mesh = under
+    push_game_mode_switcher(mut mesh, switcher, UI_WIDTH, UI_HEIGHT, UI_GUI_SCALE, reg)
     if !sign.is_empty() {
         if menu_widgets(sign, sign_words.view_of(), gui_w, gui_h, 0, reg) is .Some(widgets) {
             draw_menu(mut mesh, sign, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, true, reg)
@@ -225,17 +228,22 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
         refresh_creative(mut conn.container, reg, q.mouse_x, q.mouse_y)
     } else if q.screen == "InventoryScreen" {
         if !conn.container.is_open() { conn.container.open_player_inventory() }
+    } else if q.screen == "HorseInventoryScreen" {
+        // Asked by name: a horse, with the one column of chest slots vanilla is asked with.
+        if !conn.container.is_open() { conn.container.open_horse_window(1u8, 1u32, ENTITY_TYPE_HORSE, 1, "entity.minecraft.horse") }
     } else if ui_is_container_screen(q.screen) {
         // Asked by name with no window opened: the screen as the server's opening it would make it.
         if !conn.container.is_open() {
             let .Some(kind) = window_type_of(q.screen) else { return .None }
             conn.container.open_server_window(1u8, kind, window_tag(kind, if q.words.len() > 0u64 { q.words[0u64].clone() } else { "" }))
         }
-    } else if q.screen == "DeathScreen" {
+    } else if q.screen == "DeathScreen" || q.screen == "GameModeSwitcherScreen" {
     } else if !q.screen.is_empty() && !chat_open && !is_world_menu(q.screen) {
         return .None
     }
 
+    // A mount's window shows the mount, however it was opened.
+    refresh_mount(mut conn.container, world, reg, q.mouse_x, q.mouse_y, (UI_WIDTH / 2u32).to_i32(), (UI_HEIGHT / 2u32).to_i32())
     let cursor_x = q.mouse_x.to_f32() * UI_GUI_SCALE
     let cursor_y = q.mouse_y.to_f32() * UI_GUI_SCALE
     let (w, h) = (UI_WIDTH.to_f32(), UI_HEIGHT.to_f32())

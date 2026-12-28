@@ -175,6 +175,8 @@ pub linear struct McClientConn {
     pub action_sequence: i32
     pub ack_block_changes: u64
     pub game_mode: u8
+    /// The mode before this one, if there was one.
+    pub previous_game_mode: Option<u8> = .None
     pub health: f32
     pub food: i32
     pub saturation: f32
@@ -3340,6 +3342,7 @@ pub fn McClientConn.offline() -> McClientConn {
         action_sequence: 1,
         ack_block_changes: 0u64,
         game_mode: 0u8,
+        previous_game_mode: .None,
         health: 20.0f32,
         food: 20,
         saturation: 5.0f32,
@@ -3489,6 +3492,7 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         action_sequence: 1,
         ack_block_changes: 0u64,
         game_mode: 0u8,
+        previous_game_mode: .None,
         health: 20.0f32,
         food: 20,
         saturation: 5.0f32,
@@ -3837,12 +3841,16 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             // The byte after the entity's id.
             conn.hardcore = raw.len() > 4u64 && raw[4u64] != 0u8
             conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim; world.biome_zoom_seed = seed
-            if (try login_spawn_info(raw)) is .Ok(at) && (try read_last_death(raw, at)) is .Ok(death) { world.needles.death = death }
+            if (try login_spawn_info(raw)) is .Ok(at) {
+                if (try read_last_death(raw, at)) is .Ok(death) { world.needles.death = death }
+                if (try login_previous_mode(raw, at)) is .Ok(before) { conn.previous_game_mode = before }
+            }
             if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
         }
     } else if packet_id == S2C_RESPAWN {
         if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk, seed)) {
             conn.dimension = new_dim
+            if conn.game_mode != new_gm { conn.previous_game_mode = .Some(conn.game_mode) }
             conn.game_mode = new_gm
             conn.respawn_count += 1u64
             conn.chunks_received = 0u64
@@ -3865,6 +3873,25 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.container.merchant_xp = vxp
         conn.container.merchant_offers = offers_vec
         let _ = apply_screen_sync_packet(packet_id, raw, mut conn.combat, mut conn.chat_messages)
+    } else if packet_id == S2C_HORSE_SCREEN_OPEN {
+        // Which window, how many chest columns, and which mob it is of.
+        if (try mc_read_u8(raw, 0u64)) is .Ok((wid, p1)) {
+            if (try mc_read_varint(raw, p1)) is .Ok((columns, p2)) {
+                if (try mc_read_i32_be(raw, p2)) is .Ok((eid, _end)) {
+                    if world.entities.lookup(eid) is .Some(mob) && columns >= 0 && columns <= 5 {
+                        let kind = mob.entity_type.to_u64()
+                        let title = match world.entity_names.lookup(eid) {
+                            .Some(named) => named,
+                            .None => {
+                                let names = ENTITY_TYPE_NAMES.split(" ")
+                                if kind < names.len() { "entity.minecraft.${names[kind]}" } else { "" }
+                            },
+                        }
+                        conn.container.open_horse_window(wid, columns.to_u32(), mob.entity_type, eid, title)
+                    }
+                }
+            }
+        }
     } else if packet_id == S2C_UPDATE_RECIPES {
         if (try decode_recipes(raw)) is .Ok(all) { conn.shelf.all = all }
     } else if packet_id == S2C_RECIPE_BOOK {
@@ -3914,6 +3941,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             world.entities_dirty = true
         }
     } else if packet_id == S2C_GAME_EVENT {
+        let mode_before = conn.game_mode
         let _ = apply_game_event_packet(
             raw,
             mut conn.game_mode,
@@ -3921,6 +3949,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             mut conn.thunder_level,
             mut conn.weather_events_received,
         )
+        if conn.game_mode != mode_before { conn.previous_game_mode = .Some(mode_before) }
     } else if packet_id == S2C_SET_HEALTH {
         if (try decode_set_health_packet(raw)) is .Ok((hp, fd, sat)) {
             conn.health = hp

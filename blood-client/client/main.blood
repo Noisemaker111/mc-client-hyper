@@ -1277,7 +1277,7 @@ priv fn run_interactive_window_client(
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
     let author: str = username.clone()
-    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}
+    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let switcher = GameModeSwitcher {}; let f4_was = false
     let eye_clock = EyeClock {}
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
@@ -1290,6 +1290,18 @@ priv fn run_interactive_window_client(
             let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
         }
         if st.toggle_f3 { show_f3 = !show_f3 }
+        // F4 with F3 held opens the game mode switcher or picks its next slot; letting F3 go takes the pick.
+        if st.f4_held && !f4_was && st.f3_held && connected && conn.phase == ClientPhase.Play && !paused && !conn.container.is_open() {
+            if switcher.open { switcher.next() }
+            else if conn.combat.permission >= PERMISSION_GAME_MASTER { switcher.show(conn.game_mode, conn.previous_game_mode); show_f3 = !show_f3 }
+            else { conn.chat_messages.push(ui_lang(assets.registry, "debug.creative_spectator.error")) }
+        }
+        f4_was = st.f4_held
+        if switcher.open {
+            let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
+            switcher.point((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32(), (cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32())
+            if !st.f3_held && switcher.choose(conn.game_mode, conn.combat.permission) is .Some(command) && connected && conn.phase == ClientPhase.Play { connected = conn.send_chat_command(command) }
+        }
         let chat_bytes = poll_win32_chat_bytes()
         // A sign being written on takes the keys; Escape closes it and sends what it says.
         let writing = conn.sign_edit.is_some() || draft.open
@@ -1325,6 +1337,10 @@ priv fn run_interactive_window_client(
         }
         if !chat_input.open && st.toggle_inv {
             if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
+            else if rides_with_inventory(world, conn.combat.riding_vehicle_eid) {
+                // `LocalPlayer.isServerControlledInventory`: the server opens the mount's window.
+                if connected && conn.phase == ClientPhase.Play { connected = conn.send_player_command(PLAYER_CMD_OPEN_INVENTORY) }
+            }
             else if conn.game_mode == 1u8 { conn.container.open_creative() } else { conn.container.open_player_inventory() }
         }
         // Escape in bed gets up, as it closes `InBedChatScreen`.
@@ -1447,7 +1463,7 @@ priv fn run_interactive_window_client(
         ease_axolotls(mut world, anim_time_sec * 20.0f32)
         // Ten ticks at most are caught up with after a stall.
         tick_accum_sec += if raw_dt > 0.5 { 0.5f32 } else { raw_dt.to_f32() }
-        let ui_open = conn.container.is_open() || chat_input.open || paused
+        let ui_open = conn.container.is_open() || chat_input.open || paused || switcher.open
         let auto_jump = (setting_value(settings.view_of(), "autoJump") ?? "false") == "true"
         let given: Vec<SoundCue> = []
         while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; world.tick_cracks(); needle_ticks += 1u32
@@ -1469,6 +1485,10 @@ priv fn run_interactive_window_client(
             while (try swirl.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         }
         while (try given.pop()) is .Ok(cue) { world.sounds.push(move cue) }
+        if conn.container.kind == CONTAINER_DYNAMIC {
+            let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
+            refresh_mount(mut conn.container, world, assets.registry, (st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32(), (cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32())
+        }
         if conn.container.kind == CONTAINER_CREATIVE {
             let g_scale: f32 = if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }
             let (at_x, at_y) = ((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32())
@@ -1693,7 +1713,7 @@ priv fn run_interactive_window_client(
             upload_gui_background(jar_bytes.view_of(), conn.container)
         }
         // A screen takes the cursor from the world, and a sign the keys as well.
-        let wanted: i32 = if conn.sign_edit.is_some() || draft.open || (conn.container.kind == CONTAINER_CREATIVE && conn.container.creative.tab == 6u64) || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
+        let wanted: i32 = if conn.sign_edit.is_some() || draft.open || (conn.container.kind == CONTAINER_CREATIVE && conn.container.creative.tab == 6u64) || (conn.container.is_open() && conn.container.recipes.typing) { 2 } else if paused || switcher.open || conn.container.is_open() || conn.combat.player_dead { 1 } else { 0 }
         if wanted != window_mode { window_mode = wanted; set_win32_mode(wanted) }
         // A screen newly shown has nothing focused.
         if !paused || menu_name != focused_screen { menu_focus = UiFocus {}; focused_screen = menu_name.clone() }
@@ -1702,9 +1722,10 @@ priv fn run_interactive_window_client(
             let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
             if shown is .Some(widgets) {
                 focus_show(mut widgets, menu_focus)
-                draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry)
+                draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry, now / 1_000_000u64)
             }
         }
+        push_game_mode_switcher(mut menu_mesh, switcher, cur_w, cur_h, if cur_h >= 960u32 { 3.0f32 } else { 2.0f32 }, assets.registry)
         // Nausea warps the view instead of showing the portal.
         hud.sleep_ticks = eye_clock.sleep_ticks
         hud.portal_intensity = if conn.mob_effects.has(EFFECT_NAUSEA) { 0.0f32 } else { portal.intensity }

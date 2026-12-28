@@ -280,6 +280,8 @@ priv struct MenuCanvas {
     sw: f32
     sh: f32
     scale: f32
+    /// Milliseconds now, which a label too long for its button scrolls by.
+    clock_ms: u64 = 0u64
 }
 
 priv fn MenuCanvas.gui(c: MenuCanvas) -> (i32, i32) {
@@ -297,6 +299,47 @@ priv fn MenuCanvas.plate(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, w: i3
 
 priv fn MenuCanvas.text(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, text: str, shade: f32, reg: BakedRegistry) {
     push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, x.to_f32() * c.scale, y.to_f32() * c.scale, c.scale, text, shade, shade, shade, 1.0f32, true, reg)
+}
+
+/// A button's or slider's label: centred, or if wider than the button, cut to it and swung end to end.
+/// @derived net/minecraft/client/gui/components/AbstractWidget.renderScrollingString
+priv fn MenuCanvas.button_label(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, label_w: i32, shade: f32, reg: BakedRegistry) {
+    let room = w.w - 4
+    if label_w <= room {
+        c.text(mut mesh, w.x + w.w / 2 - label_w / 2, w.y + 6, w.text, shade, reg)
+        return
+    }
+    let over = (label_w - room).to_f64()
+    let period = std.f64.max(over * 0.5, 3.0)
+    let turn = std.f64.cos(6.283185307179586 * (c.clock_ms.to_f64() / 1000.0) / period)
+    let along = std.f64.sin(1.5707963267948966 * turn) / 2.0 + 0.5
+    let from = mesh.vertices.len()
+    c.text(mut mesh, w.x + 2 - (along * over).to_i64().to_i32(), w.y + 6, w.text, shade, reg)
+    clip_quads_across(mut mesh, from, c.sw, (w.x + 2).to_f32() * c.scale, (w.x + w.w - 2).to_f32() * c.scale)
+}
+
+/// Cuts the upright quads added since vertex `from` to the window columns `left..right`, moving their
+/// texture coordinates with their edges.
+priv fn clip_quads_across(mut mesh: HudMesh, from: u64, sw: f32, left: f32, right: f32) {
+    let low = (left / sw) * 2.0f32 - 1.0f32
+    let high = (right / sw) * 2.0f32 - 1.0f32
+    let first = from
+    while first + 3u64 < mesh.vertices.len() {
+        let a = mesh.vertices[first]
+        let d = a
+        for k in 1u64..4u64 { if mesh.vertices[first + k].x != a.x { d = mesh.vertices[first + k] } }
+        let span = d.x - a.x
+        for k in 0u64..4u64 {
+            let v = mesh.vertices[first + k]
+            let x = if v.x > high { high } else if v.x < low { low } else { v.x }
+            if x != v.x && span != 0.0f32 {
+                v.u = a.u + (d.u - a.u) * ((x - a.x) / span)
+                v.x = x
+                mesh.vertices[first + k] = v
+            }
+        }
+        first += 4u64
+    }
 }
 
 /// `Screen.renderMenuBackground` and the header and footer rules of a `HeaderAndFooterLayout`.
@@ -400,8 +443,8 @@ priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
 /// Draws screen `name` over whatever `mesh` already holds, on a window of `width` x `height` at GUI
 /// scale 2. `in_world` is whether a world is behind it.
 /// @derived net/minecraft/client/gui/screens/Screen.render & net/minecraft/client/gui/components/AbstractButton.renderWidget
-pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, height: u32, mouse_x: i32, mouse_y: i32, in_world: bool, reg: BakedRegistry) {
-    let c = MenuCanvas { sw: width.to_f32(), sh: height.to_f32(), scale: 2.0f32 }
+pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, height: u32, mouse_x: i32, mouse_y: i32, in_world: bool, reg: BakedRegistry, clock_ms: u64 = 0u64) {
+    let c = MenuCanvas { sw: width.to_f32(), sh: height.to_f32(), scale: 2.0f32, clock_ms }
     let (gui_w, gui_h) = ((width / 2u32).to_i32(), (height / 2u32).to_i32())
     if name == "TitleScreen" || name == "AccessibilityOnboardingScreen" {
         if name != "TitleScreen" { c.backdrop(mut mesh, gui_w, gui_h, in_world) }
@@ -646,7 +689,7 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             let knob_y = if hovered { SPRITE_WIDGET_HANDLE_HOVER_Y } else { SPRITE_WIDGET_SLIDER_HANDLE_Y }
             let knob_x = if hovered { SPRITE_WIDGET_HANDLE_HOVER_X } else { SPRITE_WIDGET_SLIDER_HANDLE_X }
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, knob, w.y, 8, 20, (knob_x, knob_y), (8, 20), (2, 2, 2, 3))
-            c.text(mut mesh, w.x + w.w / 2 - label_w / 2, w.y + 6, w.text, shade, reg)
+            c.button_label(mut mesh, w, label_w, shade, reg)
         } else {
             let (ax, ay) = if !w.active {
                 (SPRITE_WIDGET_BTN_DIS_X, SPRITE_WIDGET_BTN_DIS_Y)
@@ -661,7 +704,7 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
                 let (ix, iy) = if w.kind == WIDGET_ICON_LANGUAGE { (OVERLAY_ICON_LANG_X, OVERLAY_ICON_LANG_Y) } else { (OVERLAY_ICON_ACCESS_X, OVERLAY_ICON_ACCESS_Y) }
                 c.blit(mut mesh, w.x + 3, w.y + 3, 15, 15, ix, iy, OVERLAY_ICON_SIZE, OVERLAY_ICON_SIZE)
             } else {
-                c.text(mut mesh, w.x + w.w / 2 - label_w / 2, w.y + 6, w.text, shade, reg)
+                c.button_label(mut mesh, w, label_w, shade, reg)
             }
         }
     }

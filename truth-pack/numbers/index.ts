@@ -15,6 +15,8 @@ import { compareBlocks } from "./compare-blocks";
 import { compareClouds } from "./compare-clouds";
 import { compareRainfall } from "./compare-rainfall";
 import { compareBlockEntities, compareDrawn, compareHands, compareMaps, compareFigures } from "./compare-drawn";
+import { compareCamera } from "./compare-camera";
+import { compareMovingSounds } from "./compare-moving-sounds";
 import { compareMovement } from "./compare-movement";
 import { compareLight } from "./compare-light";
 import { compareSoundEvents } from "./compare-soundevents";
@@ -35,7 +37,34 @@ import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, movement: compareMovement, portals: comparePortals, maps: compareMaps, figures: compareFigures, soundevents: compareSoundEvents, "block-sounds": compareBlockSounds, pistons: comparePistons, textures: compareTextures, ui: compareUi, options: compareOptions, uses: compareUses };
+// A line each: two families added at once are not one change.
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = {
+  blocks: compareBlocks,
+  entities: compareDrawn,
+  "block-entities": compareBlockEntities,
+  sky: compareSky,
+  hands: compareHands,
+  slots: compareSlots,
+  particles: compareParticles,
+  weather: compareWeather,
+  clouds: compareClouds,
+  rainfall: compareRainfall,
+  sounds: compareSounds,
+  light: compareLight,
+  movement: compareMovement,
+  camera: compareCamera,
+  "moving-sounds": compareMovingSounds,
+  portals: comparePortals,
+  maps: compareMaps,
+  figures: compareFigures,
+  soundevents: compareSoundEvents,
+  "block-sounds": compareBlockSounds,
+  pistons: comparePistons,
+  textures: compareTextures,
+  ui: compareUi,
+  options: compareOptions,
+  uses: compareUses,
+};
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
@@ -51,6 +80,13 @@ const NOT_YET: Record<string, string> = {
   block_step_cues: "(world: VoxelWorld, x: i32, y: i32, z: i32, feet: (f64, f64, f64), mut cues: Vec<SoundCue>)",
   // Landing (`LivingEntity.playBlockFallSound`).
   block_fall_cues: "(world: VoxelWorld, feet: (f64, f64, f64), mut cues: Vec<SoundCue>)",
+  // What a blow does to the view (`GameRenderer.bobHurt`), as sixteen numbers, a column after another: `left` of its `lasts` ticks to go
+  // (less than none once it is over), from `side` in degrees, `strength` of the options' tilt, and dead for `dead` ticks, or -1.
+  blow_tilt: "(left: f32, lasts: f32, side: f32, strength: f32, dead: f32, mut view: Vec<f32>)",
+  // How many degrees high the view is after each tick (`GameRenderer.tickFov`, then `getFov` `part` on), by what
+  // `AbstractClientPlayer.getFieldOfViewModifier` looks at in it: the speed attribute, the abilities' own, flying, ticks a bow has been drawn or -1,
+  // and a spyglass. Then the option, how much of it effects may change, 1 with the eye in water and 2 in lava, and ticks dead or -1.
+  view_widths: "(speed: Vec<f32>, walking: Vec<f32>, flying: Vec<bool>, drawn: Vec<i32>, scoping: Vec<bool>, option: f32, effects: f32, fluid: u8, dead: f32, part: f32, mut degrees: Vec<f32>)",
   // The line of every hook in the water, from the hook to the hand (`FishingHookRenderer.render`), point by point. `me` holds one's own
   // rod, seen by `eye` through the `fov` of the options, `swing` through its swing, in the main hand or the other.
   fishing_line_points: "(world: VoxelWorld, me: i32, eye: Camera, fov: f32, swing: f32, main_hand: bool, mut points: Vec<math.Vec3>)",
