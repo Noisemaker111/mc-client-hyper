@@ -6,11 +6,20 @@ namespace voxel_client
 pub fn is_prompt_screen(name: str) -> bool {
     name == "DemoIntroScreen" || name == "PauseScreen$$FeedbackSubScreen" || name == "ExperimentsScreen"
         || name == "ConfirmExperimentalFeaturesScreen$$DetailsScreen" || name == "DatapackLoadFailureScreen"
-        || name == "ConnectScreen" || name == "GenericWaitingScreen" || name == "LanguageSelectScreen"
+        || name == "ConnectScreen" || name == "GenericWaitingScreen" || name == "LanguageSelectScreen" || name == "ErrorScreen" || name == "DeathScreen$$TitleConfirmScreen"
+        || name == "GenericMessageScreen" || name == "AccessibilityOnboardingScreen"
 }
 
 priv fn prompt_button(x: i32, y: i32, w: i32, text: str, action: u8) -> UiWidget {
     UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), action }
+}
+
+priv fn given_word(words: [str], i: u64) -> str {
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+priv fn prompt_line(y: i32, gui_w: i32, text: str) -> UiWidget {
+    UiWidget { kind: WIDGET_TEXT, x: 0, y, w: gui_w, h: 9, text: text.clone() }
 }
 
 /// Text with no shadow in the grey `grey`.
@@ -74,6 +83,39 @@ pub fn prompt_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: Bake
         out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 80, w: gui_w, h: 9, text: title })
         let lines = wrap_lines(message, 370, reg)
         for i in 0u64..lines.len() { out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 120 + i.to_u32().to_i32() * 9, w: gui_w, h: 9, text: lines[i].clone() }) }
+    } else if name == "ErrorScreen" {
+        out.push(prompt_button(cx - 100, 140, 200, ui_lang(reg, "gui.cancel"), ACTION_DONE))
+        out.push(prompt_line(90, gui_w, given_word(words, 0u64)))
+        out.push(prompt_line(110, gui_w, given_word(words, 1u64)))
+    } else if name == "DeathScreen$$TitleConfirmScreen" {
+        out.push(prompt_button(cx - 155, gui_h / 6 + 96, 150, given_word(words, 2u64), ACTION_DONE))
+        out.push(prompt_button(cx + 5, gui_h / 6 + 96, 150, given_word(words, 3u64), ACTION_DONE))
+        out.push(prompt_line(80, gui_w, given_word(words, 0u64)))
+        let lines = wrap_lines(given_word(words, 1u64), gui_w - 50, reg)
+        for i in 0u64..lines.len() { out.push(prompt_line(100 + i.to_u32().to_i32() * 9, gui_w, lines[i].clone())) }
+    } else if name == "GenericMessageScreen" {
+        let said = given_word(words, 0u64)
+        let wide = ui_text_width(said.clone(), reg)
+        out.push(UiWidget { kind: WIDGET_FILL, x: (gui_w - wide) / 2 - 12, y: gui_h / 2 - 16, w: wide + 24, h: 33, text: "" })
+        out.push(prompt_line(gui_h / 2 - 4, gui_w, said))
+    } else if name == "AccessibilityOnboardingScreen" {
+        out.push(UiWidget { kind: WIDGET_FILL, x: cx - 187, y: 124, w: 373, h: 35, text: "" })
+        let welcome = ui_lang(reg, "accessibility.onboarding.screen.title").split("\n")
+        // The text widget's box is an odd number wide, so its middle is a pixel left of the window's.
+        for i in 0u64..welcome.len() { out.push(prompt_line(128 + i.to_u32().to_i32() * 9, gui_w - 2, welcome[i].clone())) }
+        // There is no narrator here, and vanilla says so the same way where it has none.
+        out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 76, y: 167, w: 150, h: 20, text: "${ui_lang(reg, "options.narrator")}: ${ui_lang(reg, "options.narrator.notavailable")}", active: false })
+        let asks = ["accessibility.onboarding.accessibility.button", "options.language"]
+        let opens = ["AccessibilityOptionsScreen", "LanguageSelectScreen"]
+        let text_at = [cx - 56, cx - 28]
+        for i in 0u64..2u64 {
+            let y = 195 + i.to_u32().to_i32() * 28
+            let said = ui_lang(reg, asks[i])
+            out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 76, y, w: 150, h: 20, text: "", action: ACTION_OPEN, opens: opens[i].clone() })
+            out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: text_at[i], y: y + 6, w: ui_text_width(said.clone(), reg), h: 9, text: said })
+            out.push(UiWidget { kind: WIDGET_ICON, x: cx + 57, y: y + 3, w: 15, h: 15, text: "", colour: if i == 0u64 { 1u32 } else { 0u32 } })
+        }
+        out.push(prompt_button(cx - 75, gui_h - 26, 150, ui_lang(reg, "gui.continue"), ACTION_DONE))
     } else {
         out.push(layout_title(12, gui_w, ui_lang(reg, "options.language.title"), reg))
         // Only the game's own English is in its jar; it is the one chosen.
