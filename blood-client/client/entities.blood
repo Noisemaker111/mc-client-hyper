@@ -1726,9 +1726,41 @@ priv fn emit_hand_item(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, item: u16, left: bool,
     reg: BakedRegistry, sky8: u8, blk8: u8,
 ) -> u64 {
+    let stand = ent.entity_type == ENTITY_TYPE_ARMOR_STAND
+    let anim = humanoid_anim(ent)
+    let arm = biped_part_pose(if left { 3u8 } else { 2u8 }, stand)
+    let xr = arm.x_rot + if left { anim.l_arm_x } else { anim.r_arm_x }
+    let yr = arm.y_rot + if left { anim.l_arm_y } else { anim.r_arm_y }
+    let zr = arm.z_rot + if left { anim.l_arm_z } else { anim.r_arm_z }
+    let side: f32 = if left { -1.0f32 } else { 1.0f32 }
+    // `SkeletonModel.translateToHand`: a skeleton's arm is thin, so what it holds sits a pixel inwards.
+    let thin = ent.entity_type == ENTITY_TYPE_SKELETON || ent.entity_type == ENTITY_TYPE_STRAY
+        || ent.entity_type == ENTITY_TYPE_WITHER_SKELETON || ent.entity_type == ENTITY_TYPE_BOGGED
+    let at = biped_root_pose(ent)
+        .apply_model_part(if thin { arm.x + side } else { arm.x }, arm.y, arm.z, xr, yr, zr)
+    emit_item_from_hand(mut verts, mut inds, at, item, left, reg, sky8, blk8)
+}
+
+/// The rest of `renderArmWithItem`, once the pose stands where the arm's `translateToHand` leaves it.
+priv fn emit_item_from_hand(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, hand: Pose4, item: u16, left: bool, reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    let side: f32 = if left { -1.0f32 } else { 1.0f32 }
+    let at = hand.mul(Pose4.rot_x(-1.5707963f32)).mul(Pose4.rot_y(3.1415927f32))
+        .mul(Pose4.translation(side / 16.0f32, 0.125f32, -0.625f32))
+    emit_item_shown(mut verts, mut inds, at, item, left, false, reg, sky8, blk8)
+}
+
+/// `ItemRenderer.render`: the model's display transform for where it is seen, then the model about its middle.
+/// @derived net/minecraft/client/renderer/entity/ItemRenderer.render
+priv fn emit_item_shown(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, at: Pose4, item: u16, left: bool, ground: bool,
+    reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
     if item == 0u16 { return 0u64 }
     let id = item.to_u32().to_u64().to_i32()
-    let trident = id == ITEM_ID_TRIDENT
+    // A trident lying or carried in a mouth is its flat picture.
+    let trident = id == ITEM_ID_TRIDENT && !ground
     let shield = id == ITEM_ID_SHIELD
     let (tile, _) = reg.item_visual(id)
     let block = reg.resolve_item_state(40_000u16 + item)
@@ -1741,33 +1773,17 @@ priv fn emit_hand_item(
         else if tile == 0u32 { HELD_BLOCK }
         else if item.to_u64() < reg.handheld_items.len() && reg.handheld_items[item.to_u64()] { HELD_HANDHELD }
         else { HELD_GENERATED }
-    let index = kind * 2u64 + if left { 1u64 } else { 0u64 }
+    let index = if ground { 16u64 + kind } else { kind * 2u64 + if left { 1u64 } else { 0u64 } }
     if index >= reg.held_transforms.len() { return 0u64 }
     let disp = reg.held_transforms[index]
     // A model without its own left-hand entry uses the right-hand one.
-    if !disp.loaded { disp = reg.held_transforms[kind * 2u64] }
+    if !disp.loaded && !ground { disp = reg.held_transforms[kind * 2u64] }
     if left {
         disp.tx = -disp.tx
         disp.rot_y = -disp.rot_y
         disp.rot_z = -disp.rot_z
     }
-    let stand = ent.entity_type == ENTITY_TYPE_ARMOR_STAND
-    let anim = humanoid_anim(ent)
-    let arm = biped_part_pose(if left { 3u8 } else { 2u8 }, stand)
-    let xr = arm.x_rot + if left { anim.l_arm_x } else { anim.r_arm_x }
-    let yr = arm.y_rot + if left { anim.l_arm_y } else { anim.r_arm_y }
-    let zr = arm.z_rot + if left { anim.l_arm_z } else { anim.r_arm_z }
-    let side: f32 = if left { -1.0f32 } else { 1.0f32 }
-    // `SkeletonModel.translateToHand`: a skeleton's arm is thin, so what it holds sits a pixel inwards.
-    let thin = ent.entity_type == ENTITY_TYPE_SKELETON || ent.entity_type == ENTITY_TYPE_STRAY
-        || ent.entity_type == ENTITY_TYPE_WITHER_SKELETON || ent.entity_type == ENTITY_TYPE_BOGGED
-    let pose = biped_root_pose(ent)
-        .apply_model_part(if thin { arm.x + side } else { arm.x }, arm.y, arm.z, xr, yr, zr)
-        .mul(Pose4.rot_x(-1.5707963f32))
-        .mul(Pose4.rot_y(3.1415927f32))
-        .mul(Pose4.translation(side / 16.0f32, 0.125f32, -0.625f32))
-        .apply_item_transform(disp)
-        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let pose = at.apply_item_transform(disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
     if trident || shield {
         // `BlockEntityWithoutLevelRenderer`: `scale(1, -1, -1)` over the entity model.
         let model = pose.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))

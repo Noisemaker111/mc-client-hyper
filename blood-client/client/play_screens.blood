@@ -1095,6 +1095,17 @@ pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg:
             || ent.entity_type == ENTITY_TYPE_WITCH
             || ent.entity_type == ENTITY_TYPE_GIANT
             || ent.entity_type == ENTITY_TYPE_ILLUSIONER
+        let beast = ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX
+            || ent.entity_type == ENTITY_TYPE_FOX || ent.entity_type == ENTITY_TYPE_DOLPHIN
+        if beast {
+            let (sky8, blk8) = sample_entity_eye_light(world, ent)
+            let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+            // `AllayRenderer` and `VexRenderer` light these two, and what they hold, as fully as any lamp.
+            let lit = if ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX { 255u8 } else { blk8 }
+            let q = emit_beast_items(mut mesh.vertices, mut mesh.indices, ent, age, reg, sky8, lit)
+            mesh.greedy_quads += q
+            continue
+        }
         // A villager wears only what goes on its head, and holds things in its folded arms.
         let trader = ent.entity_type == ENTITY_TYPE_VILLAGER || ent.entity_type == ENTITY_TYPE_WANDERING_TRADER
         if !is_hum && !trader { continue }
@@ -1102,11 +1113,30 @@ pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg:
         let ent = shaken(world, ent)
         let worn = emit_worn_armor(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
         mesh.greedy_quads += worn
-        if !trader {
+        // A witch wears like a man but holds like a villager.
+        if !trader && ent.entity_type != ENTITY_TYPE_WITCH {
             let held = emit_held_items(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
+            mesh.greedy_quads += held
+        } else {
+            let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+            let at = crossed_arms_frame(ent, age)
+            let held = emit_item_shown(mut mesh.vertices, mut mesh.indices, at, ent.main_item, false, true, reg, sky8, blk8)
             mesh.greedy_quads += held
         }
     }
+}
+
+/// What an allay or a vex has in its hands, and what a fox or a dolphin has in its mouth.
+/// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer, FoxHeldItemLayer & DolphinCarryingItemLayer
+priv fn emit_beast_items(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, reg: BakedRegistry, sky8: u8, blk8: u8,
+) -> u64 {
+    if ent.entity_type == ENTITY_TYPE_ALLAY || ent.entity_type == ENTITY_TYPE_VEX {
+        let q = emit_item_from_hand(mut verts, mut inds, small_hand_frame(ent, age, false), ent.main_item, false, reg, sky8, blk8)
+        return q + emit_item_from_hand(mut verts, mut inds, small_hand_frame(ent, age, true), ent.off_item, true, reg, sky8, blk8)
+    }
+    let at = if ent.entity_type == ENTITY_TYPE_FOX { fox_mouth_frame(ent, age) } else { dolphin_mouth_frame(ent) }
+    emit_item_shown(mut verts, mut inds, at, ent.main_item, false, true, reg, sky8, blk8)
 }
 
 /// Runs the pre-connect interactive Multiplayer Server Picker inside the live Win32 + wgpu window
