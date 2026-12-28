@@ -263,7 +263,7 @@ priv fn creeper_poses(l: u64, ent: RemoteEntity) -> Vec<ModelPose> {
 
 /// `PiglinModel.setupAnim` for a piglin walking or standing, over `HumanoidModel`'s head, limbs and arm bob.
 /// @derived net/minecraft/client/model/PiglinModel.setupAnim & AnimationUtils.bobModelPart
-priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, head_x: f32, head_y: f32, zombified: bool, aggressive: bool) {
+priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, head_x: f32, head_y: f32, zombified: bool, aggressive: bool, attack: f32) {
     turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
     // The ears flap with time and with the walk, wider the faster it goes.
     let flap = age * 0.1f32 + g.swing * 0.5f32
@@ -284,6 +284,23 @@ priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, he
     }
     turn_part(layer, mut poses, "right_leg", stride * 1.4f32, 0.005f32, 0.005f32)
     turn_part(layer, mut poses, "left_leg", -stride * 1.4f32, -0.005f32, -0.005f32)
+    if attack > 0.0f32 {
+        let (turn, chop, tip) = attack_blow(attack, head_x)
+        carry_shoulders(layer, mut poses, turn)
+        let right = poses[model_part(layer, "right_arm")]
+        let left = poses[model_part(layer, "left_arm")]
+        if zombified {
+            // `AnimationUtils.animateZombieArms` takes both arms through the blow together.
+            let f = model_sin(attack * 3.1415927f32)
+            let g = model_sin((1.0f32 - (1.0f32 - attack) * (1.0f32 - attack)) * 3.1415927f32)
+            let through = f * 1.2f32 - g * 0.4f32
+            turn_part(layer, mut poses, "right_arm", right.xr + through, -(0.1f32 - f * 0.6f32), right.zr)
+            turn_part(layer, mut poses, "left_arm", left.xr + through, 0.1f32 - f * 0.6f32, left.zr)
+        } else {
+            turn_part(layer, mut poses, "right_arm", right.xr - chop, right.yr + turn * 3.0f32, right.zr + tip)
+            turn_part(layer, mut poses, "left_arm", left.xr + turn, left.yr + turn, left.zr)
+        }
+    }
     dress(layer, mut poses, "hat", "head")
     for (over, under) in [("right_sleeve", "right_arm"), ("left_sleeve", "left_arm"), ("right_pants", "right_leg"), ("left_pants", "left_leg"), ("jacket", "body")] {
         dress(layer, mut poses, over, under)
@@ -295,6 +312,30 @@ priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, he
         let p = poses[at]
         p.hidden = true
         poses[at] = p
+    }
+}
+
+/// `LivingEntity.getAttackAnim`: how far through a swing of the arm, from 0 to 1.
+priv fn attack_time(ent: RemoteEntity) -> f32 {
+    let swung: f32 = if ent.swinging && ent.swing_tick > 0u8 { (ent.swing_tick.to_u32().to_f32() - 1.0f32) / 6.0f32 } else { 0.0f32 }
+    if swung < 1.0f32 { swung } else { 0.0f32 }
+}
+
+/// `HumanoidModel.setupAttackAnim`, on the right arm: how far the body turns into the blow and the arm chops.
+priv fn attack_blow(attack: f32, head_x: f32) -> (f32, f32, f32) {
+    let turn = model_sin(std.f32.sqrt(attack) * 6.2831855f32) * 0.2f32
+    let left = 1.0f32 - attack
+    let ease = model_sin((1.0f32 - left * left * left * left) * 3.1415927f32)
+    let chop = ease * 1.2f32 + model_sin(attack * 3.1415927f32) * -(head_x - 0.7f32) * 0.75f32
+    (turn, chop, model_sin(attack * 3.1415927f32) * -0.4f32)
+}
+
+/// The body turns, and carries the shoulders round with it.
+priv fn carry_shoulders(layer: u64, mut poses: Vec<ModelPose>, turn: f32) {
+    turn_part(layer, mut poses, "body", 0.0f32, turn, 0.0f32)
+    for (name, side) in [("right_arm", -1.0f32), ("left_arm", 1.0f32)] {
+        let p = poses[model_part(layer, name)]
+        place_part(layer, mut poses, name, side * model_cos(turn) * 5.0f32, p.y, -side * model_sin(turn) * 5.0f32)
     }
 }
 
@@ -317,7 +358,7 @@ priv fn pose_allay(layer: u64, mut poses: Vec<ModelPose>, age: f32, head_x: f32,
 
 /// `EndermanModel.setupAnim`: a humanoid with half the arm and leg swing, its legs and head raised.
 /// @derived net/minecraft/client/model/EndermanModel.setupAnim & HumanoidModel.setupAnim
-priv fn pose_enderman(layer: u64, mut poses: Vec<ModelPose>, age: f32, swing: f32, head_x: f32, head_y: f32) {
+priv fn pose_enderman(layer: u64, mut poses: Vec<ModelPose>, age: f32, swing: f32, head_x: f32, head_y: f32, attack: f32) {
     turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
     let head = poses[model_part(layer, "head")]
     place_part(layer, mut poses, "head", head.x, -13.0f32, 0.0f32)
@@ -326,10 +367,20 @@ priv fn pose_enderman(layer: u64, mut poses: Vec<ModelPose>, age: f32, swing: f3
     place_part(layer, mut poses, "body", body.x, -14.0f32, 0.0f32)
     let roll = model_cos(age * 0.09f32) * 0.05f32 + 0.05f32
     let nod = model_sin(age * 0.067f32) * 0.05f32
-    let arm = std.f32.min(std.f32.max((nod - swing) * 0.5f32, -0.4f32), 0.4f32)
-    let other = std.f32.min(std.f32.max((swing - nod) * 0.5f32, -0.4f32), 0.4f32)
-    turn_part(layer, mut poses, "right_arm", arm, 0.0f32, roll)
-    turn_part(layer, mut poses, "left_arm", other, 0.0f32, -roll)
+    let (turn, chop, tip) = if attack > 0.0f32 { attack_blow(attack, head_x) } else { (0.0f32, 0.0f32, 0.0f32) }
+    if attack > 0.0f32 {
+        carry_shoulders(layer, mut poses, turn)
+        // `EndermanModel` puts its arms back level with its body.
+        for name in ["right_arm", "left_arm"] {
+            let p = poses[model_part(layer, name)]
+            place_part(layer, mut poses, name, p.x, p.y, 0.0f32)
+        }
+    }
+    // `EndermanModel` halves what the humanoid arms swing by and holds it short.
+    let arm = std.f32.min(std.f32.max((nod - swing - chop) * 0.5f32, -0.4f32), 0.4f32)
+    let other = std.f32.min(std.f32.max((swing - nod + turn) * 0.5f32, -0.4f32), 0.4f32)
+    turn_part(layer, mut poses, "right_arm", arm, turn * 3.0f32, roll + tip)
+    turn_part(layer, mut poses, "left_arm", other, turn, -roll)
     let step = std.f32.min(std.f32.max(swing * 0.5f32, -0.4f32), 0.4f32)
     for (name, x, turn) in [("right_leg", step, 0.005f32), ("left_leg", -step, -0.005f32)] {
         turn_part(layer, mut poses, name, x, turn, turn)
@@ -439,7 +490,7 @@ pub fn emit_vanilla_model_mob(
         for name in ["left_wing_base", "left_wing_tip"] { turn_part(l, mut poses, name, 0.0f32, 0.0f32, wing) }
         for name in ["right_wing_base", "right_wing_tip"] { turn_part(l, mut poses, name, 0.0f32, 0.0f32, -wing) }
         for name in ["tail_base", "tail_tip"] { turn_part(l, mut poses, name, tail, 0.0f32, 0.0f32) }
-        let grown = 1.0f32 + 0.15f32 * (ent.villager_prof & 0x3fu8).to_f32()
+        let grown = 1.0f32 + 0.15f32 * ent.size.to_f32()
         let root = model_root(ent, yaw, ent.pitch_deg, (grown, grown, grown), (0.0f32, 1.3125f32, 0.1875f32))
         return .Some(render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_PHANTOM_X, ENTITY_SHEET_PHANTOM_Y, 64u32, 64u32), sky8, blk8))
     }
@@ -546,7 +597,7 @@ pub fn emit_vanilla_model_mob(
         return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, (4.5f32, 4.5f32, 4.5f32), none), poses, model_sheet(ENTITY_SHEET_GHAST_X, ENTITY_SHEET_GHAST_Y, 64u32, 32u32), sky8, blk8))
     }
     if et == ENTITY_TYPE_MAGMA_CUBE {
-        let size = (ent.villager_prof & 0x3fu8).to_f32()
+        let size = ent.size.to_f32()
         let grown = if size > 0.0f32 { size } else { 1.0f32 }
         let root = model_root(ent, yaw, 0.0f32, (grown, grown, grown), none)
         return .Some(render_model(mut verts, mut inds, MODEL_MAGMA_CUBE, root, model_poses(MODEL_MAGMA_CUBE), model_sheet(ENTITY_SHEET_MAGMA_CUBE_X, ENTITY_SHEET_MAGMA_CUBE_Y, 64u32, 32u32), sky8, 255u8))
@@ -594,7 +645,7 @@ pub fn emit_vanilla_model_mob(
             else if et == ENTITY_TYPE_PIGLIN_BRUTE { (MODEL_PIGLIN_BRUTE, ENTITY_SHEET_PIGLIN_BRUTE_X, ENTITY_SHEET_PIGLIN_BRUTE_Y) }
             else { (MODEL_ZOMBIFIED_PIGLIN, ENTITY_SHEET_ZOMBIFIED_PIGLIN_X, ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y) }
         let poses = model_poses(l)
-        pose_piglin(l, mut poses, age, gait(ent), head_x, head_y, et == ENTITY_TYPE_ZOMBIFIED_PIGLIN, ent.aggressive)
+        pose_piglin(l, mut poses, age, gait(ent), head_x, head_y, et == ENTITY_TYPE_ZOMBIFIED_PIGLIN, ent.aggressive, attack_time(ent))
         return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(sx, sy, 64u32, 64u32), sky8, blk8))
     }
     if et == ENTITY_TYPE_ALLAY {
@@ -607,7 +658,7 @@ pub fn emit_vanilla_model_mob(
     if et == ENTITY_TYPE_ENDERMAN {
         let l = MODEL_ENDERMAN
         let poses = model_poses(l)
-        pose_enderman(l, mut poses, age, std.f32.sin(ent.walk_phase) * 0.42f32, head_x, head_y)
+        pose_enderman(l, mut poses, age, std.f32.sin(ent.walk_phase) * 0.42f32, head_x, head_y, attack_time(ent))
         let root = model_root(ent, yaw, 0.0f32, one, none)
         let q = render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_ENDERMAN_X, ENTITY_SHEET_ENDERMAN_Y, 64u32, 32u32), sky8, blk8)
         // `EnderEyesLayer`: the model again with the eyes' texture, lit full, just proud of the skin.

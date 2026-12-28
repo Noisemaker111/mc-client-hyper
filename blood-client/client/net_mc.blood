@@ -1275,6 +1275,31 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `Boat.DATA_ID_PADDLE_LEFT` (12) and `_RIGHT` (13).
+        if (etype == ENTITY_TYPE_BOAT || etype == ENTITY_TYPE_CHEST_BOAT) && (idx == 12u8 || idx == 13u8) && ser == 8 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                let held = if idx == 12u8 { e1.paddle_left_at } else { e1.paddle_right_at }
+                let next: u32 = if payload[p1] == 0u8 { 0u32 } else if held != 0u32 { held } else { e1.age + 1u32 }
+                if idx == 12u8 { e1.paddle_left_at = next } else { e1.paddle_right_at = next }
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
+        // `Arrow.ID_EFFECT_COLOR` (11, an int): -1 without a potion.
+        if etype == ENTITY_TYPE_ARROW && idx == 11u8 && ser == 1 {
+            let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.tipped = value != -1
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
         // `Mob.DATA_MOB_FLAGS_ID`: no AI, left handed, aggressive.
         if !is_self && (etype == ENTITY_TYPE_SKELETON || etype == ENTITY_TYPE_STRAY || etype == ENTITY_TYPE_BOGGED || etype == ENTITY_TYPE_WITHER_SKELETON) && idx == 15u8 && ser == 0 && p1 < payload.len() {
             if world.entities.lookup(eid) is .Some(e0) {
@@ -1520,14 +1545,24 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `EnderDragon.DATA_PHASE`.
+        if !is_self && etype == ENTITY_TYPE_ENDER_DRAGON && idx == 16u8 && ser == 1 {
+            let .Ok((phase, p2)) = try mc_read_varint(payload, p1) else { break }
+            if world.entities.lookup(eid) is .Some(dragon) {
+                dragon.dragon_phase = if phase >= 0 && phase <= 10 { phase.to_u8() } else { 0u8 }
+                world.upsert_entity(dragon)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
         if !is_self && (etype == ENTITY_TYPE_SLIME || etype == ENTITY_TYPE_MAGMA_CUBE || etype == ENTITY_TYPE_PHANTOM) && idx == 16u8 && ser == 1 {
             // Exact Vanilla `Slime.ID_SIZE` / `Phantom.ID_SIZE` (metadata index 16, VarInt)
             // @derived net/minecraft/world/entity/monster/Slime & net/minecraft/world/entity/monster/Phantom
             let .Ok((sz_v, p2)) = try mc_read_varint(payload, p1) else { break }
-            let sz_c = if sz_v < 0 { 0u8 } else if sz_v > 63 { 63u8 } else { sz_v.to_u8() }
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
-                e1.villager_prof = (e1.villager_prof & 0xc0u8) | sz_c
+                e1.size = if sz_v < 0 { 0u8 } else if sz_v > 127 { 127u8 } else { sz_v.to_u8() }
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -2698,13 +2733,33 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 villager_prof: VILLAGER_PROF_NONE,
             })
             // `ClientboundAddEntityPacket`: data varint, then velocity in 1/8000 block per tick.
-            // `AbstractArrow` falls by 0.05 a tick, `ThrowableProjectile` by 0.03.
-            let gravity: f64 = if etype == ENTITY_TYPE_ARROW || etype == ENTITY_TYPE_SPECTRAL_ARROW || etype == ENTITY_TYPE_TRIDENT {
+            // What a tick takes off its climb: `getDefaultGravity` of each, and its drag.
+            let gravity: f64 = if etype == ENTITY_TYPE_ARROW || etype == ENTITY_TYPE_SPECTRAL_ARROW || etype == ENTITY_TYPE_TRIDENT || etype == ENTITY_TYPE_POTION {
                 0.05
             } else if etype == ENTITY_TYPE_SNOWBALL || etype == ENTITY_TYPE_EGG || etype == ENTITY_TYPE_ENDER_PEARL {
                 0.03
+            } else if etype == ENTITY_TYPE_EXPERIENCE_BOTTLE {
+                0.07
+            } else if etype == ENTITY_TYPE_LLAMA_SPIT {
+                0.06
+            } else if etype == ENTITY_TYPE_FALLING_BLOCK {
+                0.04
             } else {
                 0.0
+            }
+            // These fall from rest; an arrow at rest may be stuck, which `step_projectiles` looks for.
+            let falls = gravity > 0.0f64 && etype != ENTITY_TYPE_TRIDENT
+            // `FallingBlockEntity.recreateFromPacket`: the data is the block state.
+            if etype == ENTITY_TYPE_FALLING_BLOCK {
+                let (data, _) = mc_read_varint(payload, _p9)?
+                if data > 0 && data < 30_000 { world.set_entity_item_state(eid, data.to_u16()) }
+            }
+            if etype == ENTITY_TYPE_ENDER_DRAGON {
+                let (_data, v0) = mc_read_varint(payload, _p9)?
+                let (vx, v1) = mc_read_i16_be(payload, v0)?
+                let (vy, v2) = mc_read_i16_be(payload, v1)?
+                let (vz, _v3) = mc_read_i16_be(payload, v2)?
+                dragon_velocity(mut world, eid, (vx.to_f32() / 8000.0f32, vy.to_f32() / 8000.0f32, vz.to_f32() / 8000.0f32))
             }
             if gravity > 0.0f64 || etype == ENTITY_TYPE_ITEM {
                 let (_data, v0) = mc_read_varint(payload, _p9)?
@@ -2713,8 +2768,11 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 let (vz, _v3) = mc_read_i16_be(payload, v2)?
                 if etype == ENTITY_TYPE_ITEM {
                     world.item_motion.insert(eid, ItemMotion.thrown(vx.to_f64() / 8000.0, vy.to_f64() / 8000.0, vz.to_f64() / 8000.0, if world.items_bob_apart { item_bob_start(eid) } else { 0.0f32 }))
-                } else if vx != 0i16 || vy != 0i16 || vz != 0i16 {
-                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: vy.to_f64() / 8000.0, vz: vz.to_f64() / 8000.0, gravity, drag: 0.99 })
+                } else if falls || vx != 0i16 || vy != 0i16 || vz != 0i16 {
+                    // `FallingBlockEntity.tick` takes gravity before it moves, the others after.
+                    let block = etype == ENTITY_TYPE_FALLING_BLOCK
+                    let first = if block { vy.to_f64() / 8000.0 - gravity } else { vy.to_f64() / 8000.0 }
+                    world.projectile_motion.insert(eid, ProjectileMotion { vx: vx.to_f64() / 8000.0, vy: first, vz: vz.to_f64() / 8000.0, gravity, drag: if block { 0.98 } else { 0.99 } })
                 }
             }
         }
@@ -3604,7 +3662,6 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                     mc_write_f32_be(mut mv, pyaw); mc_write_f32_be(mut mv, ppitch); mc_write_bool(mut mv, true)
                     queue_packet(mut conn.tx, C2S_MOVE_PLAYER_POS_ROT, mv.view_of(), conn.threshold, mut conn.packets_out)
                 } else if frame.packet_id == S2C_LEVEL_PARTICLES {
-                    if decode_level_particles_packet(raw) is .Some(pb) { if world.server_particles.len() < 64u64 { world.server_particles.push(pb) } }
                     if world.particle_packets.len() < 4_096u64 {
                         let body: Vec<u8> = Vec.with_capacity(raw.len())
                         for i in 0u64..raw.len() { body.push(raw[i]) }

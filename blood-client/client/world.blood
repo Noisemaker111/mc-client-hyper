@@ -128,6 +128,13 @@ pub struct RemoteEntity {
     pub dashing: bool = false
     /// `Mob.isAggressive` of a zombie, which holds its arms higher.
     pub aggressive: bool = false
+    /// `Slime.ID_SIZE` or `Phantom.ID_SIZE` as sent; zero until one is.
+    pub size: u8 = 0u8
+    /// `Boat.DATA_ID_PADDLE_LEFT` and right: one more than the age each started pulling at, or zero.
+    pub paddle_left_at: u32 = 0u32
+    pub paddle_right_at: u32 = 0u32
+    /// `Arrow.ID_EFFECT_COLOR` above -1: a potion on its tip.
+    pub tipped: bool = false
     /// `FireworkRocketEntity`: shot from a crossbow or dispenser, and carrying a gliding player.
     pub shot_at_angle: bool = false
     pub attached: bool = false
@@ -162,6 +169,8 @@ pub struct RemoteEntity {
     pub hurt_ticks: u8 = 0u8
     pub death_ticks: u8 = 0u8
     pub dead: bool = false
+    /// `EnderDragon.DATA_PHASE`; hovering until it says otherwise.
+    pub dragon_phase: u8 = 10u8
     pub baby: bool = false
     /// A player's `DefaultPlayerSkin` (0..17, slim before wide) and `DATA_PLAYER_MODE_CUSTOMISATION`.
     pub skin: u8 = 15u8
@@ -233,12 +242,15 @@ pub struct VoxelWorld {
     /// Vehicles with a passenger.
     pub ridden: Set<i32>
     pub entity_lerps: Map<i32, EntityLerpTarget>
+    pub dragon_trails: Map<i32, DragonTrail>
     /// Flying arrows, tridents and thrown snowballs, eggs and pearls: blocks per tick, until they strike a block.
     pub projectile_motion: Map<i32, ProjectileMotion>
     /// Dropped items on the move: they fall, slide and float until they are taken.
     pub item_motion: Map<i32, ItemMotion>
     /// Set while a game is played: items then bob each from its own start. A drawn scene starts them all level.
     pub items_bob_apart: bool = false
+    /// Which block states stop a thing in flight, by state id: `learn_colliders` fills it from the baked blocks.
+    pub colliders: Vec<bool>
     pub entities_dirty: bool
     /// Time not yet made into a whole client tick for the entities.
     pub entity_tick_accum: f32 = 0.0f32
@@ -280,7 +292,6 @@ pub struct VoxelWorld {
     pub cam_z: f32
     pub dimension: u8
     pub gpu_clear_needed: bool
-    pub server_particles: Vec<ServerParticleBurst>
     /// `ClientboundLevelParticlesPacket` bodies and level events the particle engine has yet to take.
     pub particle_packets: Vec<Vec<u8>> = []
     pub level_events: Vec<LevelEvent> = []
@@ -292,6 +303,7 @@ pub struct VoxelWorld {
 pub fn VoxelWorld.new() -> VoxelWorld {
     VoxelWorld {
         block_events: Map.new(),
+        colliders: Vec.new(),
         sections: Map.new(),
         column_ys: Map.new(),
         loaded_chunks: Set.new(),
@@ -312,6 +324,7 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         entity_texts: Map.new(),
         painting_registry: Vec.new(),
         entity_lerps: Map.new(),
+        dragon_trails: Map.new(),
         projectile_motion: Map.new(),
         item_motion: Map.new(),
         entities_dirty: false,
@@ -339,7 +352,6 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         cam_z: 0.0f32,
         dimension: DIM_OVERWORLD,
         gpu_clear_needed: false,
-        server_particles: [],
         border_cx: 0.0,
         border_cz: 0.0,
         border_half_size: 29_999_984.0,
@@ -389,7 +401,7 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.avatar_quads = 0u64
     world.beams_active = false
     world.beams_tris = 0u64
-    world.selection_active = false; world.crack_active = false; world.server_particles.clear(); world.particle_packets.clear(); world.level_events.clear()
+    world.selection_active = false; world.crack_active = false; world.particle_packets.clear(); world.level_events.clear()
     world.clouds_active = false
     world.clouds_tris = 0u64
     world.surface_cull_deep = false
@@ -1160,6 +1172,7 @@ pub fn VoxelWorld.remove_entity(mut world: VoxelWorld, entity_id: i32) {
     let _ = world.entity_texts.remove(entity_id)
     let _ = world.projectile_motion.remove(entity_id)
     let _ = world.item_motion.remove(entity_id)
+    let _ = world.dragon_trails.remove(entity_id)
     if world.entities.remove(entity_id).is_some() {
         world.entities_dirty = true
     }

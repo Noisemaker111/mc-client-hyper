@@ -222,7 +222,6 @@ pub fn make_test_assets() -> LoadedVanillaAssets {
             has_real_end_sky: false,
             has_real_dragon_assets: false,
             has_real_weather_textures: false,
-            has_real_particles: false,
             has_real_boss_bar: false,
             has_real_container_guis: false,
             has_real_station_guis: false,
@@ -1428,19 +1427,8 @@ test "Phase 11 dynamic 24k-tick day/night sky cycle, SetTime (0x64), moon phases
     assert hl_torch.intensity > 0.99f32 && hl_lantern.intensity > 0.99f32 && hl_pick.intensity == 0.0f32
 }
 
-test "Phase 11 GPU particle emitter (flame/smoke/portal) and Furnace + Enchanting Table GUIs & live packets" {
+test "Phase 11 Furnace + Enchanting Table GUIs & live packets" {
     let reg = make_test_assets().registry
-
-    // 1. World particle scan: standing torch, campfire, lantern, and enchanting table emit flame/smoke/portal billboards
-    let world = VoxelWorld.new()
-    let _ = world.set_block(2, 65, 2, STATE_TORCH)
-    let _ = world.set_block(4, 65, 2, 18_514u16) // campfire
-    let _ = world.set_block(6, 65, 2, 18_506u16) // lantern
-    let _ = world.set_block(8, 65, 2, 7_389u16)  // enchanting_table
-    let _ = world.set_block(10, 65, 2, 5_864u16) // nether_portal
-    let (pbytes, ptotal, pflames, psmoke, pportals) = build_world_particles(world, 5.0f32, 66.0f32, 5.0f32, 1.25f32)
-    assert ptotal >= 10u32 && pflames >= 4u32 && psmoke >= 4u32 && pportals >= 4u32
-    assert pbytes.len() == ptotal.to_u64() * PARTICLE_INSTANCE_BYTES
 
     // 2. Furnace GUI (`WINDOW_TYPE_FURNACE = 14`) + ContainerSetData (0x14) burn/cook progress
     assert is_interactive_container_block(4_295u16) // furnace
@@ -1518,7 +1506,6 @@ test "Phase 11 real 1.21.1 client.jar moon_phases, flame/generic particles, and 
         if discover_mc_1211_jar("") is .Some(jar_path) {
             let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
             assert assets.has_real_moon
-            assert assets.has_real_particles
             assert assets.has_real_station_guis
             let pix = assets.atlas_img.pixels.view_of()
             // Full moon cell `(0..32, 1024..1056)` center pixel should be opaque bright white
@@ -1586,9 +1573,6 @@ test "Phase 12 hostile night mobs (Enderman glowing eyes, Skeleton bow, Creeper,
     }
     assert has_emissive
 
-    // Verify Blaze Spawner emits flame/smoke AND live Enderman emits purple portal sparkles!
-    let (_pb, ptotal, pflames, psmoke, pportals) = build_world_particles(world, 5.0f32, 66.0f32, 5.0f32, 1.0f32)
-    assert ptotal >= 9u32 && pflames >= 3u32 && psmoke >= 1u32 && pportals >= 5u32
 }
 
 test "Phase 12 PlayerInfoUpdate nameplates, live T-key ChatInputState, and ChatMessage (0x06) encoding" {
@@ -1743,21 +1727,10 @@ test "Phase 13 real 1.21.1 client.jar Trial Chamber, Woodland Mansion, 3D Chest,
     }
 }
 
-test "Phase 13 Trial Spawner, Vault, and Lit Furnace GPU particles plus live Furnace GUI smelting" {
-    assert block_particle_emitter_kind(26_644u16) == 10u8
-    assert block_particle_emitter_kind(26_654u16) == 11u8
-    assert block_particle_emitter_kind(4_294u16) == 9u8
-    assert block_particle_emitter_kind(4_295u16) == 0u8
+test "Phase 13 live Furnace GUI smelting" {
     assert is_interactive_container_block(4_294u16)
     assert is_interactive_container_block(4_295u16)
     assert is_interactive_container_block(2_955u16)
-
-    let world = VoxelWorld.new()
-    world.set_block(4, 65, 4, 26_644u16) // trial_spawner
-    world.set_block(6, 65, 4, 26_654u16) // vault
-    world.set_block(8, 65, 4, 4_294u16)  // lit furnace
-    let (_pb, ptotal, pflames, psmoke, _pport) = build_world_particles(world, 6.0f32, 66.0f32, 4.0f32, 0.75f32)
-    assert ptotal >= 7u32 && pflames >= 6u32 && psmoke >= 1u32
 
     // Live Furnace GUI actively smelting raw_iron (810) + coal (803) -> iron_ingot (811)
     let reg = make_test_assets().registry
@@ -1910,7 +1883,7 @@ test "Vanilla 1.21.1 real client.jar iron bars show the sides their state joins,
 }
 
 test "all 27 remaining Vanilla 1.21.1 living mobs emit real Mojang geometry and blit real client.jar sheets" {
-    let ids: [i32; 40] = [
+    let ids: [i32; 39] = [
         ENTITY_TYPE_ALLAY, ENTITY_TYPE_AXOLOTL, ENTITY_TYPE_BLAZE, ENTITY_TYPE_BOGGED, ENTITY_TYPE_BREEZE,
         ENTITY_TYPE_BREEZE_WIND_CHARGE, ENTITY_TYPE_CAVE_SPIDER, ENTITY_TYPE_COD, ENTITY_TYPE_COMMAND_BLOCK_MINECART,
         ENTITY_TYPE_DONKEY, ENTITY_TYPE_DRAGON_FIREBALL, ENTITY_TYPE_DROWNED,
@@ -1918,13 +1891,13 @@ test "all 27 remaining Vanilla 1.21.1 living mobs emit real Mojang geometry and 
         ENTITY_TYPE_FROG, ENTITY_TYPE_FURNACE_MINECART,
         ENTITY_TYPE_GLOW_SQUID, ENTITY_TYPE_HUSK, ENTITY_TYPE_LIGHTNING_BOLT,
         ENTITY_TYPE_MULE, ENTITY_TYPE_PUFFERFISH, ENTITY_TYPE_SALMON,
-        ENTITY_TYPE_SHULKER_BULLET, ENTITY_TYPE_SILVERFISH, ENTITY_TYPE_SKELETON_HORSE,
+        ENTITY_TYPE_SILVERFISH, ENTITY_TYPE_SKELETON_HORSE,
         ENTITY_TYPE_SPAWNER_MINECART, ENTITY_TYPE_SPIDER, ENTITY_TYPE_SQUID,
         ENTITY_TYPE_STRAY, ENTITY_TYPE_TADPOLE, ENTITY_TYPE_TRADER_LLAMA, ENTITY_TYPE_TROPICAL_FISH,
         ENTITY_TYPE_TURTLE, ENTITY_TYPE_WANDERING_TRADER, ENTITY_TYPE_WIND_CHARGE, ENTITY_TYPE_WITHER,
         ENTITY_TYPE_WITHER_SKULL, ENTITY_TYPE_ZOMBIE_HORSE, ENTITY_TYPE_ZOMBIE_VILLAGER, ENTITY_TYPE_FISHING_BOBBER,
     ]
-    for i in 0u64..40u64 {
+    for i in 0u64..39u64 {
         let w = VoxelWorld.new()
         w.upsert_entity(RemoteEntity {
             entity_id: (i + 100u64).to_i32(), entity_type: ids[i],

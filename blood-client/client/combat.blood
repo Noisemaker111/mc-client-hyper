@@ -341,10 +341,28 @@ pub fn record_xp_update(
     }
 }
 
+priv fn stops_flight(world: VoxelWorld, state: u16) -> bool {
+    state.to_u64() < world.colliders.len() && world.colliders[state.to_u64()]
+}
+
+/// Notes which block states stop a thing in flight, once for a world.
+pub fn VoxelWorld.learn_colliders(mut world: VoxelWorld, reg: BakedRegistry) {
+    world.colliders = Vec.with_capacity(30_000u64)
+    for state in 0u16..30_000u16 { world.colliders.push(reg.is_solid_collider(state)) }
+}
+
+priv fn touches_solid(world: VoxelWorld, x: f64, y: f64, z: f64) -> bool {
+    let ways: [(f64, f64, f64); 6] = [(0.06, 0.0, 0.0), (-0.06, 0.0, 0.0), (0.0, 0.06, 0.0), (0.0, -0.06, 0.0), (0.0, 0.0, 0.06), (0.0, 0.0, -0.06)]
+    for (dx, dy, dz) in ways {
+        if stops_flight(world, world.get_block(floor_f32_to_i32((x + dx).to_f32()), floor_f32_to_i32((y + dy).to_f32()), floor_f32_to_i32((z + dz).to_f32()))) { return true }
+    }
+    false
+}
+
 /// One client tick of every flying projectile: move, drag, gravity, and stay
 /// where it first strikes a solid block. Projectiles face along their velocity.
 /// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
-pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
+pub fn step_projectiles(mut world: VoxelWorld) {
     if world.projectile_motion.len() == 0u64 { return }
     let eids: Vec<i32> = []
     let kview = world.projectile_motion.keys_view()
@@ -353,6 +371,12 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
         let eid = eids[i]
         let .Some(m) = world.projectile_motion.lookup(eid) else { continue }
         let .Some(ent) = world.entities.lookup(eid) else { let _ = world.projectile_motion.remove(eid); continue }
+        // `AbstractArrow.shouldFall`: one at rest with a block within 0.06 of it stays stuck there.
+        let arrow = ent.entity_type == ENTITY_TYPE_ARROW || ent.entity_type == ENTITY_TYPE_SPECTRAL_ARROW
+        if arrow && m.vx == 0.0 && m.vy == 0.0 && m.vz == 0.0 && touches_solid(world, ent.x, ent.y, ent.z) {
+            let _ = world.projectile_motion.remove(eid)
+            continue
+        }
         let flat = std.f32.sqrt((m.vx * m.vx + m.vz * m.vz).to_f32())
         ent.yaw_deg = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
         ent.pitch_deg = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
@@ -363,7 +387,7 @@ pub fn step_projectiles(mut world: VoxelWorld, reg: BakedRegistry) {
             let ny = ent.y + m.vy * f
             let nz = ent.z + m.vz * f
             let st = world.get_block(floor_f32_to_i32(nx.to_f32()), floor_f32_to_i32(ny.to_f32()), floor_f32_to_i32(nz.to_f32()))
-            if reg.is_solid_collider(st) {
+            if stops_flight(world, st) {
                 ent.x = nx; ent.z = nz
                 ent.y = ny
                 struck = true
@@ -391,6 +415,7 @@ pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
     while world.entity_tick_accum >= 0.0499f32 {
         world.entity_tick_accum -= 0.05f32
         tick_entities(mut world)
+        step_projectiles(mut world)
     }
 }
 
@@ -419,6 +444,7 @@ priv fn tick_entities(mut world: VoxelWorld) {
             ent.swing_tick += 1u8
             if ent.swing_tick > 6u8 { ent.swinging = false; ent.swing_tick = 0u8 }
         }
+        if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON { tick_dragon(mut world, mut ent) }
         let ox = ent.x; let oz = ent.z
         if world.entity_lerps.lookup(eid) is .Some(lt) {
             let frac = 1.0 / lt.steps_left.to_f64()
@@ -847,8 +873,6 @@ priv fn apply_world_sync_play_packet(
                 if (try mc_read_f64_be(raw, p1)) is .Ok((py, p2)) {
                     if (try mc_read_f64_be(raw, p2)) is .Ok((pz, _p3)) {
                         combat.particle_events += 1u64
-                        combat.has_break_burst = true
-                        combat.break_bx = floor_f32_to_i32(px.to_f32()); combat.break_by = floor_f32_to_i32(py.to_f32()); combat.break_bz = floor_f32_to_i32(pz.to_f32())
                     }
                 }
             }
@@ -1227,6 +1251,8 @@ pub fn apply_combat_play_packet(
             if eid == local_eid {
                 combat.pending_vel = vel
                 combat.has_pending_vel = true
+            } else if world.entities.lookup(eid) is .Some(mover) && mover.entity_type == ENTITY_TYPE_ENDER_DRAGON {
+                dragon_velocity(mut world, eid, (vel.x / 20.0f32, vel.y / 20.0f32, vel.z / 20.0f32))
             }
         }
         return true
@@ -1500,13 +1526,9 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert apply_combat_play_packet(S2C_LEVEL_EVENT, le_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.level_events == 1u64 && cs.last_level_event == 2001 && cs.has_break_burst && cs.break_bx == 4
 
-    // Wave 8: hurt camera roll tilt, block-break particle burst, and Sound (0x68) decoding
+    // Wave 8: hurt camera roll tilt and Sound (0x68) decoding
     let roll = cs.step_hurt_tilt(0.1f32)
     assert roll > 0.05f32 && cs.hurt_flash_sec < 0.5f32
-    let pbuf: Vec<u8> = []
-    let pcnt = append_break_burst_particles(mut pbuf, 0u32, [BreakParticleBurst { x: 4.0f32, y: 64.0f32, z: 5.0f32, age_sec: 0.1f32 }])
-    assert pcnt == 12u32 && pbuf.len() == 12u64 * PARTICLE_INSTANCE_BYTES
-
     let snd_b = std.bytes.Bytes.with_capacity(32u64)
     mc_write_varint(mut snd_b, 43) // sound_id=42 (+1)
     mc_write_varint(mut snd_b, 4) // BLOCKS category
@@ -1639,7 +1661,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     lp_b.push_byte(0u8); mc_write_f64_be(mut lp_b, 5.5); mc_write_f64_be(mut lp_b, 65.0); mc_write_f64_be(mut lp_b, -3.5)
     for _ in 0u64..20u64 { lp_b.push_byte(0u8) }
     assert apply_combat_play_packet(S2C_LEVEL_PARTICLES, lp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.particle_events == 1u64 && cs.break_bx == 5 && cs.break_bz == -4
+    assert cs.particle_events == 1u64
     // Ladder climb & lava drag
     let _ = w.set_block(0, 64, 0, 4_655u16) // minecraft:ladder
     let lphys = PlayerPhysics.new(math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
