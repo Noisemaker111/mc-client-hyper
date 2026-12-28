@@ -2,7 +2,7 @@
 namespace voxel_client
 
 pub fn is_small_model(et: i32) -> bool {
-    et == ENTITY_TYPE_SLIME || et == ENTITY_TYPE_PARROT || et == ENTITY_TYPE_ARMOR_STAND || et == ENTITY_TYPE_PUFFERFISH
+    et == ENTITY_TYPE_SLIME || et == ENTITY_TYPE_PARROT || et == ENTITY_TYPE_ARMOR_STAND || et == ENTITY_TYPE_PUFFERFISH || et == ENTITY_TYPE_FROG
 }
 
 /// `SlimeRenderer.scale`: a hair under its size, and lifted by the same hair.
@@ -101,12 +101,29 @@ priv fn pufferfish(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity
     render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_PUFFERFISH_X, ENTITY_SHEET_PUFFERFISH_Y, 32u32, 32u32), sky8, blk8)
 }
 
-pub fn emit_small_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8) -> u64 {
+/// `FrogModel.setupAnim`: the walk or the swim by how far it has gone, and treading water while still.
+/// @derived net/minecraft/client/model/FrogModel.setupAnim & HierarchicalModel.animateWalk
+priv fn frog(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, wet: bool, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_FROG
+    let poses = model_poses(l)
+    let g = gait(ent)
+    let speed: f32 = if wet { 1.0f32 } else { 1.5f32 }
+    let gone = std.f32.floor(g.swing * 50.0f32 * speed) / 1000.0f32
+    animate_model(l, mut poses, if wet { ANIM_FROG_SWIM } else { ANIM_FROG_WALK }, gone, std.f32.min(g.amount * 2.5f32, 1.0f32))
+    if wet && g.amount <= 0.00001f32 { animate_model(l, mut poses, ANIM_FROG_IDLE_WATER, (age - 1.0f32) * 0.05f32, 1.0f32) }
+    // The throat shows only while it croaks.
+    hide_part(l, mut poses, "croaking_body")
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_FROG_X, ENTITY_SHEET_FROG_Y, 48u32, 48u32), sky8, blk8)
+}
+
+pub fn emit_small_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, wet: bool, sky8: u8, blk8: u8) -> u64 {
     if ent.entity_type == ENTITY_TYPE_ARMOR_STAND { return armor_stand(mut verts, mut inds, ent, sky8, blk8) }
     if ent.entity_type == ENTITY_TYPE_SLIME {
         return render_model(mut verts, mut inds, MODEL_SLIME, slime_root(ent), model_poses(MODEL_SLIME), model_sheet(ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, 64u32, 32u32), sky8, blk8)
     }
     if ent.entity_type == ENTITY_TYPE_PUFFERFISH { return pufferfish(mut verts, mut inds, ent, age, sky8, blk8) }
+    if ent.entity_type == ENTITY_TYPE_FROG { return frog(mut verts, mut inds, ent, age, wet, sky8, blk8) }
     let poses = model_poses(MODEL_PARROT)
     pose_parrot(ent, mut poses, age)
     let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))

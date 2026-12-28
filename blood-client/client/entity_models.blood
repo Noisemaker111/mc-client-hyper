@@ -49,6 +49,44 @@ struct ModelSheet {
 
 fn model_sheet(x: u32, y: u32, w: u32, h: u32) -> ModelSheet { ModelSheet { x, y, w, h, tint: (255u8, 255u8, 255u8) } }
 
+/// `KeyframeAnimations.animate`: adds to each bone of `layer` what clip `anim` says `seconds` in, `scale` of it.
+/// @derived net/minecraft/client/animation/KeyframeAnimations.animate & AnimationChannel.Interpolations
+fn animate_model(layer: u64, mut poses: Vec<ModelPose>, anim: u64, seconds: f32, scale: f32) {
+    let (length, looping, first, count) = MODEL_ANIMS[anim]
+    let t = if looping { seconds - std.f32.floor(seconds / length) * length } else { seconds }
+    for c in first.to_u64()..(first + count).to_u64() {
+        let (bone, target, start, n) = ANIM_CHANNELS[c]
+        let from = start.to_u64()
+        let last = from + n.to_u64() - 1u64
+        // The key before the first at or after `t`, and the one after it.
+        let i = from
+        while i < last {
+            let (next, _, _, _, _) = ANIM_KEYS[i + 1u64]
+            if next >= t { break }
+            i += 1u64
+        }
+        let j = if i < last { i + 1u64 } else { last }
+        let (ti, xi, yi, zi, _) = ANIM_KEYS[i]
+        let (tj, xj, yj, zj, spline) = ANIM_KEYS[j]
+        let a = if j != i { std.f32.min(std.f32.max((t - ti) / (tj - ti), 0.0f32), 1.0f32) } else { 0.0f32 }
+        let x: f32 = xi + a * (xj - xi)
+        let y: f32 = yi + a * (yj - yi)
+        let z: f32 = zi + a * (zj - zi)
+        if spline {
+            let (_, xh, yh, zh, _) = ANIM_KEYS[if i > from { i - 1u64 } else { from }]
+            let (_, xk, yk, zk, _) = ANIM_KEYS[if j < last { j + 1u64 } else { last }]
+            x = catmull_rom(a, xh, xi, xj, xk)
+            y = catmull_rom(a, yh, yi, yj, yk)
+            z = catmull_rom(a, zh, zi, zj, zk)
+        }
+        let at = model_part(layer, bone)
+        let p = poses[at]
+        if target == 0u8 { p.x = p.x + x * scale; p.y = p.y + y * scale; p.z = p.z + z * scale }
+        else { p.xr = p.xr + x * scale; p.yr = p.yr + y * scale; p.zr = p.zr + z * scale }
+        poses[at] = p
+    }
+}
+
 /// `ModelPart.render`: every part under its parent's pose, each polygon as vanilla baked it.
 /// @derived net/minecraft/client/model/geom/ModelPart.render
 fn render_model(
@@ -553,7 +591,7 @@ pub fn emit_vanilla_model_mob(
         return .Some(render_model(mut verts, mut inds, l, root, poses, model_sheet(sx, sy, 64u32, 32u32), sky8, if glow { 255u8 } else { blk8 }))
     }
     if is_villager_model(et) { return .Some(emit_villager_model(mut verts, mut inds, ent, age, sky8, blk8)) }
-    if is_small_model(et) { return .Some(emit_small_model(mut verts, mut inds, ent, age, sky8, blk8)) }
+    if is_small_model(et) { return .Some(emit_small_model(mut verts, mut inds, ent, age, wet, sky8, blk8)) }
     if is_farm_model(et) { return .Some(emit_farm_model(mut verts, mut inds, ent, age, sky8, blk8)) }
     emit_animal_model(mut verts, mut inds, ent, age, wet, sky8, blk8)
 }
