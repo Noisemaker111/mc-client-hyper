@@ -38,6 +38,7 @@ ORIGINAL_JDK_TOOLS = {
     "tools/dump-light/DumpLight.java",
     "tools/dump-layers/DumpLayers.java",
     "tools/dump-movement/DumpMovement.java",
+    "tools/dump-movement/DumpRiding.java",
     "tools/dump-pistons/DumpPistons.java",
     "tools/dump-sounds/DumpSounds.java",
     "tools/JavaBlockStateFacts.java",

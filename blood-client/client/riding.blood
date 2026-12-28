@@ -1,0 +1,782 @@
+//! What a player rides, tick by tick: boats, horses and their kin, camels, pigs, striders and carts, and whoever stands in the way.
+//! Each moves as `movement.blood` moves a player, but for what is written here.
+namespace voxel_client
+
+/// What a mover is, where it is not a player.
+pub const STEED_BOAT: u8 = 1u8
+pub const STEED_RAFT: u8 = 2u8
+pub const STEED_CHEST_BOAT: u8 = 3u8
+pub const STEED_CART: u8 = 4u8
+pub const STEED_HORSE: u8 = 5u8
+pub const STEED_DONKEY: u8 = 6u8
+pub const STEED_CAMEL: u8 = 7u8
+pub const STEED_PIG: u8 = 8u8
+pub const STEED_STRIDER: u8 = 9u8
+pub const STEED_MULE: u8 = 10u8
+
+/// In vanilla's own order.
+pub const POSE_SAT: u8 = 10u8
+
+pub const BOAT_IN_WATER: u8 = 1u8
+pub const BOAT_UNDER_WATER: u8 = 2u8
+pub const BOAT_UNDER_FLOWING_WATER: u8 = 3u8
+pub const BOAT_ON_LAND: u8 = 4u8
+pub const BOAT_IN_AIR: u8 = 5u8
+
+priv const HALF_TURN: f32 = 3.1415927f32
+priv const STROKE: f32 = 0.3926991f32
+
+/// How a boat lies, and where its oars are.
+/// @derived net/minecraft/world/entity/vehicle/Boat
+@derive(Copy)
+pub struct BoatFloats {
+    pub is: u8 = 0u8
+    pub fell_at: f64 = 0.0
+    pub level: f64 = 0.0
+    pub keeps: f32 = 0.0f32
+    pub land: f32 = 0.0f32
+    pub turning: f32 = 0.0f32
+    pub left: bool = false
+    pub right: bool = false
+    pub up: bool = false
+    pub down: bool = false
+    pub rows: [bool; 2] = [false; 2]
+    pub strokes: [f32; 2] = [0.0f32; 2]
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse & net/minecraft/world/entity/animal/camel/Camel & net/minecraft/world/entity/ItemBasedSteering & net/minecraft/world/entity/vehicle/Boat & net/minecraft/world/entity/vehicle/AbstractMinecart
+pub struct Steed {
+    pub mover: Mover
+    /// Fallen out of the world, which takes away what is not alive.
+    pub gone: bool
+    /// As the server says it is, before riding changes any of it.
+    pub traits: MoveTraits
+    pub saddled: bool
+    /// Whether the rider holds the stick this one follows.
+    pub lured: bool
+    /// Which seat the player has, of how many taken.
+    pub seat: u64
+    pub taken: u64
+    /// The world's time, that a camel's sitting down is counted by.
+    pub time: i64
+    /// Where the server last said it is, and in how many ticks it is to be there.
+    pub bound: [f64; 3]
+    pub bound_yaw: f64
+    pub bound_pitch: f64
+    pub bound_in: i32
+    pub pending: f32
+    pub leaping: bool
+    pub slides: bool
+    pub rears: bool
+    pub rise: f32
+    pub rise_was: f32
+    pub quiet: i32
+    pub boosting: bool
+    pub boosted: i32
+    pub boosts_for: i32
+    pub shivers: bool
+    /// When a camel last sat down, less than nothing, or got up.
+    pub posed: i64
+    pub dash_wait: i32
+    pub dashing: bool
+    pub idles: i32
+    pub stride: f32
+    pub strode: f32
+    /// How the rider last looked and what it asked for.
+    pub rider_yaw: f32
+    pub rider_pitch: f32
+    pub rider_left: f32
+    pub rider_ahead: f32
+    pub rider_sprints: bool
+}
+
+pub fn Steed.new(kind: u8, at: [f64; 3]) -> Steed {
+    let mover = Mover.new(at)
+    mover.body = kind
+    mover.burned = -1
+    mover.hops = false
+    Steed {
+        mover: move mover, gone: false, traits: MoveTraits {}, saddled: false, lured: false, seat: 0u64, taken: 1u64, time: 0i64, bound: at, bound_yaw: 0.0, bound_pitch: 0.0, bound_in: 0,
+        pending: 0.0f32, leaping: false, slides: false, rears: false, rise: 0.0f32, rise_was: 0.0f32, quiet: 0, boosting: false, boosted: 0, boosts_for: 0, shivers: false,
+        posed: 0i64, dash_wait: 0, dashing: false, idles: 0, stride: 0.0f32, strode: 0.0f32,
+        rider_yaw: 0.0f32, rider_pitch: 0.0f32, rider_left: 0.0f32, rider_ahead: 0.0f32, rider_sprints: false,
+    }
+}
+
+/// How wide and how tall each body is, and how high its eyes are.
+/// @derived net/minecraft/world/entity/EntityType
+pub fn body_size(kind: u8, pose: u8) -> [f32; 3] {
+    match kind {
+        STEED_BOAT | STEED_RAFT | STEED_CHEST_BOAT => [1.375f32, 0.5625f32, 0.5625f32],
+        STEED_CART => [0.98f32, 0.7f32, 0.595f32],
+        STEED_HORSE | STEED_MULE => [1.3964844f32, 1.6f32, 1.52f32],
+        STEED_DONKEY => [1.3964844f32, 1.5f32, 1.425f32],
+        STEED_CAMEL => if pose == POSE_SAT { [1.7f32, 2.375f32 - 1.43f32, 0.845f32] } else { [1.7f32, 2.375f32, 2.275f32] },
+        STEED_PIG => [0.9f32, 0.9f32, 0.9f32 * 0.85f32],
+        STEED_STRIDER => [0.9f32, 1.7f32, 1.7f32 * 0.85f32],
+        _ => [0.6f32, 1.8f32, 1.62f32],
+    }
+}
+
+/// @derived net/minecraft/world/entity/EntityDimensions.makeBoundingBox
+pub fn box_of_body(kind: u8, pose: u8, at: [f64; 3]) -> MoveBox {
+    let size = body_size(kind, pose)
+    let half = (size[0u64] / 2.0f32).to_f64()
+    MoveBox { lo: [at[0u64] - half, at[1u64], at[2u64] - half], hi: [at[0u64] + half, at[1u64] + size[1u64].to_f64(), at[2u64] + half] }
+}
+
+priv fn is_boat(kind: u8) -> bool { kind >= STEED_BOAT && kind <= STEED_CHEST_BOAT }
+
+/// Nothing on hooves climbs, `on_climbable` asks.
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.onClimbable
+pub fn Mover.is_horse(m: Mover) -> bool { m.body == STEED_HORSE || m.body == STEED_DONKEY || m.body == STEED_MULE || m.body == STEED_CAMEL }
+
+/// Whether the player steers it: from the first seat, with a saddle on it or the right stick in hand.
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.getControllingPassenger & net/minecraft/world/entity/animal/Pig.getControllingPassenger & net/minecraft/world/entity/monster/Strider.getControllingPassenger & net/minecraft/world/entity/vehicle/Boat.getControllingPassenger
+pub fn Steed.led(s: Steed) -> bool {
+    let kind = s.mover.body
+    if s.gone || s.seat != 0u64 || kind == STEED_CART { return false }
+    if is_boat(kind) { return true }
+    s.saddled && (s.mover.is_horse() || s.lured)
+}
+
+// ---- whoever stands about ----
+
+/// Someone or something else, where it stands this tick.
+@derive(Copy)
+pub struct Bystander {
+    pub at: [f64; 3]
+    pub body: MoveBox
+    /// Boats and shulkers stand as walls do.
+    pub solid: bool
+    pub boat: bool
+}
+
+/// Sets out what stands in this one's way: walls for all, and for boats and carts everyone who can be pushed.
+/// @derived net/minecraft/world/level/EntityGetter.getEntityCollisions
+/// @derived net/minecraft/world/entity/vehicle/Boat.canVehicleCollide
+pub fn set_walls<P: MovePlace>(mut room: MoveRoom, place: P, others: [Bystander], hits_all: bool) {
+    room.clear_walls()
+    for i in 0u64..others.len() {
+        let o = others[i]
+        if !o.solid && (!hits_all || climbs_at(place, room, [floor_int(o.at[0u64]), floor_int(o.at[1u64]), floor_int(o.at[2u64])])) { continue }
+        let shape = room.shapes.push_box(o.body.lo, o.body.hi)
+        room.walls.push(Collider { shape, sway: [0.0; 3], at: [0; 3] })
+    }
+}
+
+/// Everyone who overlaps this player shoves it a little away.
+/// @derived net/minecraft/world/entity/Entity.push
+/// @derived net/minecraft/world/entity/LivingEntity.push
+/// @derived net/minecraft/world/entity/vehicle/Boat.push
+/// @derived net/minecraft/world/entity/LivingEntity.pushEntities
+pub fn jostle<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, others: [Bystander]) {
+    if m.traits.ghost || on_climbable(m, place, room) { return }
+    let b = m.box_now()
+    for i in 0u64..others.len() {
+        let o = others[i]
+        let near = o.body
+        if o.boat {
+            if b.lo[1u64] > o.body.lo[1u64] { continue }
+            let by: [f64; 3] = [(0.2f32).to_f64(), (-0.01f32).to_f64(), (0.2f32).to_f64()]
+            for a in 0u64..3u64 {
+                near.lo[a] -= by[a]
+                near.hi[a] += by[a]
+            }
+        }
+        if !boxes_cross(near, b) { continue }
+        let x = o.at[0u64] - m.at[0u64]
+        let z = o.at[2u64] - m.at[2u64]
+        let far = std.f64.max(std.f64.abs(x), std.f64.abs(z))
+        if far < (0.01f32).to_f64() { continue }
+        far = std.f64.sqrt(far)
+        let less = std.f64.min(1.0 / far, 1.0)
+        m.v[0u64] -= x / far * less * (0.05f32).to_f64()
+        m.v[2u64] -= z / far * less * (0.05f32).to_f64()
+    }
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.knockback
+pub fn Mover.knock(mut m: Mover, power: f64, x: f64, z: f64) {
+    if power <= 0.0 { return }
+    let way = unit_of([x, 0.0, z])
+    m.v = [m.v[0u64] / 2.0 - way[0u64] * power, if m.on_ground { std.f64.min(0.4, m.v[1u64] / 2.0 + power) } else { m.v[1u64] }, m.v[2u64] / 2.0 - way[2u64] * power]
+}
+
+// ---- where the server says it is ----
+
+/// @derived net/minecraft/world/entity/LivingEntity.lerpTo & net/minecraft/world/entity/vehicle/Boat.lerpTo & net/minecraft/world/entity/vehicle/AbstractMinecart.lerpTo
+pub fn Steed.bind_for(mut s: Steed, at: [f64; 3], yaw: f32, pitch: f32, ticks: i32) {
+    s.bound = at
+    s.bound_yaw = yaw.to_f64()
+    s.bound_pitch = pitch.to_f64()
+    s.bound_in = if is_boat(s.mover.body) { 10 } else if s.mover.body == STEED_CART { ticks + 2 } else { ticks }
+    if s.mover.body == STEED_CART { s.mover.v = [0.0; 3] }
+}
+
+priv fn wrapped_wide(v: f64) -> f64 {
+    let a = v % 360.0
+    if a >= 180.0 { a -= 360.0 }
+    if a < -180.0 { a += 360.0 }
+    a
+}
+
+priv fn Steed.turn_to(mut s: Steed, yaw: f32, pitch: f32) {
+    s.mover.yaw = yaw % 360.0f32
+    s.mover.pitch = pitch % 360.0f32
+}
+
+/// @derived net/minecraft/world/entity/Entity.lerpPositionAndRotationStep
+priv fn Steed.near_bound(mut s: Steed) {
+    let part = 1.0 / s.bound_in.to_f64()
+    for a in 0u64..3u64 { s.mover.at[a] += part * (s.bound[a] - s.mover.at[a]) }
+    let yaw = s.mover.yaw.to_f64()
+    let pitch = s.mover.pitch.to_f64()
+    s.turn_to((yaw + part * wrapped_wide(s.bound_yaw - yaw)).to_f32(), (pitch + part * (s.bound_pitch - pitch)).to_f32())
+    s.bound_in -= 1
+}
+
+// ---- a tick of each ----
+
+/// @derived net/minecraft/world/entity/Entity.checkBelowWorld
+priv fn Steed.falls_out(s: Steed, room: MoveRoom) -> bool { s.mover.at[1u64] < (room.floor - 64).to_f64() }
+
+/// One tick of what is ridden, before its rider's own.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.tickNonPassenger
+pub fn tick_steed<P: MovePlace>(mut s: Steed, rider: Mover, place: P, room: MoveRoom, time: i64) {
+    s.time = time
+    s.mover.from = s.mover.at
+    s.mover.age += 1
+    s.mover.under_water = s.mover.eyes_in_water
+    s.mover.seated = .Some(Seated { at: rider.at, v: rider.v, leads: s.led(), safe_fall: rider.traits.safe_fall, fall_damage: rider.traits.fall_damage, may_fly: rider.traits.may_fly })
+    let kind = s.mover.body
+    s.rider_yaw = rider.yaw
+    s.rider_pitch = rider.pitch
+    s.rider_left = rider.sideways
+    s.rider_ahead = rider.ahead
+    s.rider_sprints = rider.sprinting
+    s.mover.traits = s.traits
+    if is_boat(kind) {
+        s.mover.traits.step_height = 0.0
+        tick_boat(mut s, place, room)
+    } else if kind == STEED_CART {
+        tick_cart(mut s, room)
+    } else {
+        if s.led() { s.mover.traits.step_height = std.f32.max(s.traits.step_height.to_f32(), 1.0f32).to_f64() }
+        tick_animal(mut s, place, room)
+    }
+}
+
+/// On a client a cart only goes where the server says it is.
+/// @derived net/minecraft/world/entity/vehicle/AbstractMinecart.tick
+priv fn tick_cart(mut s: Steed, room: MoveRoom) {
+    s.gone = s.falls_out(room)
+    if s.bound_in > 0 { s.near_bound() } else { s.turn_to(s.mover.yaw, s.mover.pitch) }
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.aiStep
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.tick
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.aiStep
+/// @derived net/minecraft/world/entity/monster/Strider.tick
+priv fn tick_animal<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom) {
+    let kind = s.mover.body
+    if kind == STEED_STRIDER {
+        let under = block_under(s.mover, place, room, 0.2f32)
+        s.shivers = kind_at(place, room, s.mover.block_at()).fluid != 2u8 && kind_at(place, room, under).fluid != 2u8 && !(s.mover.lava_depth > 0.0)
+    }
+    base_tick(mut s.mover, place, room)
+    s.speak()
+    if s.mover.is_horse() { let _ = s.mover.dice.below(200u64) } // its tail
+    if s.led() { s.bound_in = 0 }
+    if s.bound_in > 0 { s.near_bound() } else { for a in 0u64..3u64 { s.mover.v[a] = s.mover.v[a] * 0.98 } }
+    for a in 0u64..3u64 { if std.f64.abs(s.mover.v[a]) < 0.003 { s.mover.v[a] = 0.0 } }
+    if s.led() { carry(mut s, place, room) }
+    s.walk_on()
+    if s.mover.is_horse() { s.rear() }
+    if kind == STEED_CAMEL { tick_camel(mut s) }
+    if kind == STEED_STRIDER {
+        float_on_lava(mut s.mover, place, room)
+        touch_blocks(mut s.mover, place, room)
+    }
+}
+
+/// @derived net/minecraft/world/entity/Mob.baseTick & net/minecraft/world/entity/LivingEntity.getVoicePitch
+priv fn Steed.speak(mut s: Steed) {
+    let roll = s.mover.dice.below(1000u64).to_i32()
+    let due = roll < s.quiet
+    s.quiet += 1
+    if !due { return }
+    let horse = s.mover.is_horse()
+    s.quiet = if horse { -400 } else { -120 }
+    s.says(match s.mover.body { STEED_HORSE => "entity.horse.ambient", STEED_DONKEY => "entity.donkey.ambient", STEED_MULE => "entity.mule.ambient", STEED_CAMEL => "entity.camel.ambient", STEED_PIG => "entity.pig.ambient", _ => "entity.strider.ambient" })
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.makeSound
+priv fn Steed.says(mut s: Steed, what: str) {
+    let a = s.mover.dice.next_f32()
+    let pitch = (a - s.mover.dice.next_f32()) * 0.2f32 + 1.0f32
+    s.mover.sound(what, if s.mover.is_horse() { 0.8f32 } else { 1.0f32 }, pitch)
+}
+
+/// How far the legs have gone.
+/// @derived net/minecraft/world/entity/LivingEntity.calculateEntityAnimation & net/minecraft/world/entity/WalkAnimationState.update
+priv fn Steed.walk_on(mut s: Steed) {
+    let x = s.mover.at[0u64] - s.mover.from[0u64]
+    let z = s.mover.at[2u64] - s.mover.from[2u64]
+    let far = std.f64.sqrt(x * x + z * z).to_f32()
+    s.stride = s.stride + (std.f32.min(far * 4.0f32, 1.0f32) - s.stride) * 0.4f32
+    s.strode = s.strode + s.stride
+}
+
+/// Up on its hind legs, as the server says, and down again.
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.tick
+priv fn Steed.rear(mut s: Steed) {
+    s.rise_was = s.rise
+    if s.rears {
+        s.rise = std.f32.min(1.0f32, s.rise + (1.0f32 - s.rise) * 0.4f32 + 0.05f32)
+        return
+    }
+    s.slides = false
+    s.rise = std.f32.max(0.0f32, s.rise + ((0.8f32 * s.rise * s.rise * s.rise - s.rise) * 0.6f32 - 0.05f32))
+}
+
+/// Moves as its rider would have it.
+/// @derived net/minecraft/world/entity/LivingEntity.travelRidden
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.tickRidden
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.getRiddenInput
+/// @derived net/minecraft/world/entity/animal/camel/Camel.travel
+priv fn carry<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom) {
+    let kind = s.mover.body
+    let (yaw, pitch) = (s.rider_yaw, s.rider_pitch)
+    let (left, ahead) = (0.0f32, 1.0f32)
+    let speed = s.traits.speed
+    if s.mover.is_horse() {
+        let refuses = s.refuses()
+        left = s.rider_left * 0.5f32
+        ahead = if s.rider_ahead <= 0.0f32 { s.rider_ahead * 0.25f32 } else { s.rider_ahead }
+        if refuses || (s.mover.on_ground && s.pending == 0.0f32 && s.rears && !s.slides) { left = 0.0f32; ahead = 0.0f32 }
+        if refuses { s.turn_to(s.mover.yaw, s.mover.pitch) } else { s.turn_to(yaw, pitch * 0.5f32) }
+        if ahead <= 0.0f32 { s.mover.gallops = 0 }
+        if s.mover.on_ground {
+            s.leaping = false
+            if s.pending > 0.0f32 { leap_with(mut s, place, room, ahead) }
+            s.pending = 0.0f32
+        }
+        if kind == STEED_CAMEL {
+            if s.rider_ahead > 0.0f32 && s.posed < 0i64 && !s.changes_pose() { s.stand_up() }
+            speed = (speed.to_f32() + (if s.rider_sprints && s.dash_wait == 0 { 0.1f32 } else { 0.0f32 })).to_f64()
+        }
+    } else {
+        s.turn_to(yaw, pitch * 0.5f32)
+        if s.boosting {
+            if s.boosted > s.boosts_for { s.boosting = false }
+            s.boosted += 1
+        }
+        let boost = if s.boosting { 1.0f32 + 1.15f32 * table_sin(s.boosted.to_f32() / s.boosts_for.to_f32() * HALF_TURN) } else { 1.0f32 }
+        if kind == STEED_PIG {
+            speed = speed * 0.225 * boost.to_f64()
+        } else {
+            if s.shivers { speed = speed + speed * (-0.34f32).to_f64() }
+            speed = speed * (if s.shivers { 0.35f32 } else { 0.55f32 }).to_f64() * boost.to_f64()
+        }
+    }
+    s.mover.traits.speed = speed
+    if kind == STEED_CAMEL && s.refuses() && s.mover.on_ground {
+        s.mover.v[0u64] = s.mover.v[0u64] * 0.0
+        s.mover.v[2u64] = s.mover.v[2u64] * 0.0
+        left = 0.0f32
+        ahead = 0.0f32
+    }
+    s.mover.sideways = left
+    s.mover.ahead = ahead
+    travel_through(mut s.mover, place, room)
+}
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.executeRidersJump
+/// @derived net/minecraft/world/entity/animal/camel/Camel.executeRidersJump
+priv fn leap_with<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom, ahead: f32) {
+    let much = s.pending
+    let strength = s.traits.jump_strength.to_f32()
+    if s.mover.body == STEED_CAMEL {
+        let up = (strength * 1.0f32 * jump_factor(s.mover, place, room)).to_f64()
+        let look = look_of(s.mover.pitch, s.mover.yaw)
+        let way = unit_of([look[0u64], look[1u64] * 0.0, look[2u64]])
+        let far = (22.2222f32 * much).to_f64() * s.traits.speed * speed_factor(s.mover, place, room).to_f64()
+        s.mover.v = [s.mover.v[0u64] + way[0u64] * far, s.mover.v[1u64] + (way[1u64] * far + (1.4285f32 * much).to_f64() * up), s.mover.v[2u64] + way[2u64] * far]
+        s.dash_wait = 55
+        s.dashing = true
+        return
+    }
+    s.mover.v[1u64] = (strength * much * jump_factor(s.mover, place, room)).to_f64()
+    s.leaping = true
+    if ahead > 0.0f32 {
+        let turn = s.mover.yaw * (HALF_TURN / 180.0f32)
+        s.mover.v[0u64] += (-0.4f32 * table_sin(turn) * much).to_f64()
+        s.mover.v[2u64] += (0.4f32 * table_cos(turn) * much).to_f64()
+    }
+}
+
+/// The rider let go of a leap this high, of a hundred.
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.onPlayerJump & net/minecraft/world/entity/animal/camel/Camel.onPlayerJump
+pub fn Steed.leap(mut s: Steed, much: i32) {
+    if !s.saddled || (s.mover.body == STEED_CAMEL && (s.dash_wait > 0 || !s.mover.on_ground)) { return }
+    if much >= 0 { s.slides = true }
+    s.pending = if much >= 90 { 1.0f32 } else { 0.4f32 + 0.4f32 * std.num.max(much, 0).to_f32() / 90.0f32 }
+}
+
+// ---- camels ----
+
+priv fn Steed.pose_time(s: Steed) -> i64 { s.time - (if s.posed < 0i64 { -s.posed } else { s.posed }) }
+
+/// @derived net/minecraft/world/entity/animal/camel/Camel.isInPoseTransition
+priv fn Steed.changes_pose(s: Steed) -> bool { s.pose_time() < (if s.posed < 0i64 { 40i64 } else { 52i64 }) }
+
+/// @derived net/minecraft/world/entity/animal/camel/Camel.refuseToMove
+pub fn Steed.refuses(s: Steed) -> bool { s.mover.body == STEED_CAMEL && (s.posed < 0i64 || s.changes_pose()) }
+
+/// @derived net/minecraft/world/entity/animal/camel/Camel.standUp
+priv fn Steed.stand_up(mut s: Steed) {
+    s.says("entity.camel.stand")
+    s.mover.pose = POSE_STANDING
+    s.posed = s.time
+}
+
+/// @derived net/minecraft/world/entity/animal/camel/Camel.tick
+priv fn tick_camel(mut s: Steed) {
+    if s.dashing && s.dash_wait < 50 && (s.mover.on_ground || s.mover.in_water || s.mover.in_lava()) {
+        s.dashing = false
+        if s.dash_wait == 0 { s.dash_wait = 55 }
+    }
+    if s.dash_wait > 0 {
+        s.dash_wait -= 1
+        if s.dash_wait == 0 {
+            let b = s.mover.block_at()
+            s.mover.gave.push(.Sound { name: "entity.camel.dash_ready", source: HEARD_NEUTRAL, at: [b[0u64].to_f64() + 0.5, b[1u64].to_f64() + 0.5, b[2u64].to_f64() + 0.5], volume: 1.0f32, pitch: 1.0f32 })
+        }
+    }
+    if s.idles <= 0 { s.idles = s.mover.dice.below(40u64).to_i32() + 80 } else { s.idles -= 1 }
+    if s.posed < 0i64 && s.mover.in_water {
+        s.mover.pose = POSE_STANDING
+        s.posed = std.num.max(0i64, s.time - 53i64)
+    }
+}
+
+/// How high a camel's back is while it sits down or gets up.
+/// @derived net/minecraft/world/entity/animal/camel/Camel.getBodyAnchorAnimationYOffset
+priv fn Steed.back_height(s: Steed, first: bool) -> f64 {
+    let y = (body_size(STEED_CAMEL, s.mover.pose)[1u64] - 0.375f32).to_f64()
+    let tall = s.mover.scale * 1.43f32
+    let drop = tall - s.mover.scale * 0.2f32
+    let low = tall - drop
+    let sits = s.posed < 0i64
+    if !s.changes_pose() { return if sits { y + low.to_f64() } else { y } }
+    let lasts: i32 = if sits { 40 } else { 52 }
+    let turns: i32 = if sits { 28 } else if first { 24 } else { 32 }
+    let share = if sits { if first { 0.5f32 } else { 0.1f32 } } else if first { 0.6f32 } else { 0.35f32 }
+    let t = std.f32.max(0.0f32, std.f32.min(lasts.to_f32(), s.pose_time().to_f32()))
+    let early = t < turns.to_f32()
+    let part = if early { t / turns.to_f32() } else { (t - turns.to_f32()) / (lasts - turns).to_f32() }
+    let mid = tall - share * drop
+    let (a, b) = if sits { (if early { tall } else { mid }, if early { mid } else { low }) } else { (if early { low - tall } else { low - mid }, if early { low - mid } else { 0.0f32 }) }
+    y + (a + part * (b - a)).to_f64()
+}
+
+// ---- striders ----
+
+/// @derived net/minecraft/world/entity/monster/Strider.floatStrider
+priv fn float_on_lava<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
+    if !m.in_lava() { return }
+    let at = m.block_at()
+    if m.at[1u64] > at[1u64].to_f64() + 0.5 - (0.00001f32).to_f64() && kind_at(place, room, [at[0u64], at[1u64] + 1, at[2u64]]).fluid != 2u8 {
+        m.on_ground = true
+        find_support(mut m, place, room, .None)
+    } else {
+        m.v = [m.v[0u64] * 0.5, m.v[1u64] * 0.5 + 0.05, m.v[2u64] * 0.5]
+    }
+}
+
+// ---- steps ----
+
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.playStepSound
+/// @derived net/minecraft/world/entity/animal/horse/Horse.playGallopSound
+/// @derived net/minecraft/world/entity/animal/camel/Camel.playStepSound
+/// @derived net/minecraft/world/entity/animal/Pig.playStepSound
+/// @derived net/minecraft/world/entity/monster/Strider.playStepSound
+pub fn steed_steps(mut m: Mover, own: u16, above: u16, k: MoveKind) {
+    if m.body == STEED_PIG { m.sound("entity.pig.step", 0.15f32, 1.0f32); return }
+    if m.body == STEED_STRIDER { m.sound(if m.in_lava() { "entity.strider.step_lava" } else { "entity.strider.step" }, 1.0f32, 1.0f32); return }
+    let (name, _) = vanilla_state_to_name_and_variant(own)
+    if m.body == STEED_CAMEL {
+        m.sound(if name == "sand" || name == "red_sand" || name == "suspicious_sand" || name.ends_with("_concrete_powder") { "entity.camel.step_sand" } else { "entity.camel.step" }, 1.0f32, 1.0f32)
+        return
+    }
+    if k.does == DOES_WATER || k.does == DOES_BUBBLES_UP || k.does == DOES_BUBBLES_DOWN || k.fluid == 2u8 { return }
+    let (over, _) = vanilla_state_to_name_and_variant(above)
+    let s = block_sounds(if over == "snow" { above } else { own })
+    let loud = s.volume * 0.15f32
+    let step = SOUND_EVENT_NAMES[s.step.to_u64()]
+    let wood = step == "block.wood.step" || step == "block.nether_wood.step" || step == "block.stem.step" || step == "block.cherry_wood.step" || step == "block.bamboo_wood.step"
+    if m.body != STEED_HORSE {
+        m.sound(if wood { "entity.horse.step_wood" } else { "entity.horse.step" }, loud, s.pitch)
+        return
+    }
+    m.gallops += 1
+    if m.gallops <= 5 { m.sound("entity.horse.step_wood", loud, s.pitch); return }
+    if m.gallops % 3 != 0 { return }
+    m.sound("entity.horse.gallop", loud, s.pitch)
+    if m.dice.below(10u64) == 0u64 { m.sound("entity.horse.breathe", s.volume * 0.6f32, s.pitch) }
+}
+
+// ---- boats ----
+
+/// @derived net/minecraft/world/entity/vehicle/Boat.isUnderWater
+pub fn Mover.boat_sunk(m: Mover) -> bool { m.boat.is == BOAT_UNDER_WATER || m.boat.is == BOAT_UNDER_FLOWING_WATER }
+
+/// @derived net/minecraft/world/entity/vehicle/Boat.onAboveBubbleCol
+pub fn rock_on_bubbles(mut m: Mover) {
+    let x = m.at[0u64] + m.dice.next_f32().to_f64()
+    let at: [f64; 3] = [x, m.at[1u64] + 0.7, m.at[2u64] + m.dice.next_f32().to_f64()]
+    m.particle("splash", 0u16, at, [0.0; 3])
+    if m.dice.below(20u64) == 0u64 {
+        let pitch = 0.8f32 + 0.4f32 * m.dice.next_f32()
+        m.sound("entity.generic.splash", 1.0f32, pitch)
+    }
+}
+
+priv fn water_at<P: MovePlace>(place: P, room: MoveRoom, x: i32, y: i32, z: i32) -> Option<f32> {
+    let k = room.kind(place.state_at(x, y, z))
+    if k.fluid != 1u8 { return .None }
+    .Some(fluid_top(place, room, k, x, y, z))
+}
+
+/// How the boat lies in or on what is there.
+/// @derived net/minecraft/world/entity/vehicle/Boat.getStatus
+/// @derived net/minecraft/world/entity/vehicle/Boat.isUnderwater
+/// @derived net/minecraft/world/entity/vehicle/Boat.checkInWater
+priv fn boat_lies<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) -> u8 {
+    let b = m.box_now()
+    let top = b.hi[1u64] + 0.001
+    let (x0, x1, z0, z1) = (floor_int(b.lo[0u64]), ceil_int(b.hi[0u64]), floor_int(b.lo[2u64]), ceil_int(b.hi[2u64]))
+    let under = false
+    for x in x0..x1 { for y in floor_int(b.hi[1u64])..ceil_int(top) { for z in z0..z1 {
+        let .Some(high) = water_at(place, room, x, y, z) else { continue }
+        if !(top < (y.to_f32() + high).to_f64()) { continue }
+        let k = room.kind(place.state_at(x, y, z))
+        // What stands in a block is lying still, however it is told.
+        if k.amount != 8u8 || (k.falling && k.does == DOES_WATER) { m.boat.level = b.hi[1u64]; return BOAT_UNDER_FLOWING_WATER }
+        under = true
+    } } }
+    if under { m.boat.level = b.hi[1u64]; return BOAT_UNDER_WATER }
+    let wet = false
+    m.boat.level = -std.f64.MAX
+    for x in x0..x1 { for y in floor_int(b.lo[1u64])..ceil_int(b.lo[1u64] + 0.001) { for z in z0..z1 {
+        let .Some(high) = water_at(place, room, x, y, z) else { continue }
+        let level = (y.to_f32() + high).to_f64()
+        m.boat.level = std.f64.max(level, m.boat.level)
+        if b.lo[1u64] < level { wet = true }
+    } } }
+    if wet { return BOAT_IN_WATER }
+    let slip = ground_friction(place, room, b)
+    if !(slip > 0.0f32) { return BOAT_IN_AIR }
+    m.boat.land = slip
+    BOAT_ON_LAND
+}
+
+/// @derived net/minecraft/world/entity/vehicle/Boat.getWaterLevelAbove
+priv fn water_over<P: MovePlace>(m: Mover, place: P, room: MoveRoom) -> f32 {
+    let b = m.box_now()
+    let end = ceil_int(b.hi[1u64] - m.boat.fell_at)
+    for y in floor_int(b.hi[1u64])..end {
+        let high = 0.0f32
+        for x in floor_int(b.lo[0u64])..ceil_int(b.hi[0u64]) { for z in floor_int(b.lo[2u64])..ceil_int(b.hi[2u64]) {
+            if high < 1.0f32 { if water_at(place, room, x, y, z) is .Some(h) { high = std.f32.max(high, h) } }
+        } }
+        if high < 1.0f32 { return y.to_f32() + high }
+    }
+    (end + 1).to_f32()
+}
+
+/// @derived net/minecraft/world/entity/vehicle/Boat.tick
+priv fn tick_boat<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom) {
+    let was = s.mover.boat.is
+    let is = boat_lies(mut s.mover, place, room)
+    s.mover.boat.is = is
+    base_tick(mut s.mover, place, room)
+    s.gone = s.falls_out(room)
+    let led = s.led()
+    if led {
+        s.bound_in = 0
+        float_boat(mut s.mover, place, room, was)
+        steer_boat(mut s.mover)
+        let rows = s.mover.boat.rows
+        s.mover.gave.push(.Packet { bytes: [C2S_PADDLE_BOAT.to_u8(), if rows[0u64] { 1u8 } else { 0u8 }, if rows[1u64] { 1u8 } else { 0u8 }] })
+        let by = s.mover.v
+        shift(mut s.mover, place, room, by, false)
+    } else {
+        if s.bound_in > 0 { s.near_bound() }
+        s.mover.v = [0.0; 3]
+    }
+    for side in 0u64..2u64 {
+        if !s.mover.boat.rows[side] { s.mover.boat.strokes[side] = 0.0f32; continue }
+        let at = s.mover.boat.strokes[side]
+        let round = HALF_TURN * 2.0f32
+        if at % round <= HALF_TURN / 4.0f32 && (at + STROKE) % round >= HALF_TURN / 4.0f32 {
+            let lies = boat_lies(mut s.mover, place, room)
+            if lies != BOAT_IN_AIR {
+                let look = look_of(s.mover.pitch, s.mover.yaw)
+                let to: [f64; 3] = if side == 1u64 { [-look[2u64], 0.0, look[0u64]] } else { [look[2u64], 0.0, -look[0u64]] }
+                let from = s.mover.at
+                let pitch = 0.8f32 + 0.4f32 * s.mover.dice.next_f32()
+                s.mover.gave.push(.Sound { name: if lies == BOAT_ON_LAND { "entity.boat.paddle_land" } else { "entity.boat.paddle_water" }, source: HEARD_NEUTRAL, at: [from[0u64] + to[0u64], from[1u64], from[2u64] + to[2u64]], volume: 1.0f32, pitch })
+            }
+        }
+        s.mover.boat.strokes[side] = at + STROKE
+    }
+    touch_blocks(mut s.mover, place, room)
+}
+
+/// @derived net/minecraft/world/entity/vehicle/Boat.floatBoat
+priv fn float_boat<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, was: u8) {
+    let sinks = -0.04
+    let lift = 0.0
+    let tall = body_size(m.body, m.pose)[1u64]
+    m.boat.keeps = 0.05f32
+    if was == BOAT_IN_AIR && m.boat.is != BOAT_IN_AIR && m.boat.is != BOAT_ON_LAND {
+        m.boat.level = m.at[1u64] + tall.to_f64()
+        let y = (water_over(m, place, room) - tall).to_f64() + 0.101
+        let b = m.box_now().moved([0.0, y - m.at[1u64], 0.0])
+        if box_is_clear(place, room, m.who(), b) && !room.border_stops(m.at, b) {
+            m.at[1u64] = y
+            m.v[1u64] = m.v[1u64] * 0.0
+            m.boat.fell_at = 0.0
+        }
+        m.boat.is = BOAT_IN_WATER
+        return
+    }
+    match m.boat.is {
+        BOAT_IN_WATER => { lift = (m.boat.level - m.at[1u64]) / tall.to_f64(); m.boat.keeps = 0.9f32 }
+        BOAT_UNDER_FLOWING_WATER => { sinks = -0.0007f64; m.boat.keeps = 0.9f32 }
+        BOAT_UNDER_WATER => { lift = (0.01f32).to_f64(); m.boat.keeps = 0.45f32 }
+        BOAT_IN_AIR => { m.boat.keeps = 0.9f32 }
+        _ => { m.boat.keeps = m.boat.land; m.boat.land = m.boat.land / 2.0f32 }
+    }
+    let keeps = m.boat.keeps.to_f64()
+    m.v = [m.v[0u64] * keeps, m.v[1u64] + sinks, m.v[2u64] * keeps]
+    m.boat.turning = m.boat.turning * m.boat.keeps
+    if lift > 0.0 { m.v[1u64] = (m.v[1u64] + lift * (0.04 / 0.65)) * 0.75 }
+}
+
+/// @derived net/minecraft/world/entity/vehicle/Boat.controlBoat
+priv fn steer_boat(mut m: Mover) {
+    let push = 0.0f32
+    let b = m.boat
+    if b.left { m.boat.turning -= 1.0f32 }
+    if b.right { m.boat.turning += 1.0f32 }
+    if b.right != b.left && !b.up && !b.down { push += 0.005f32 }
+    m.yaw = m.yaw + m.boat.turning
+    if b.up { push += 0.04f32 }
+    if b.down { push -= 0.005f32 }
+    m.v[0u64] += (table_sin(-m.yaw * (HALF_TURN / 180.0f32)) * push).to_f64()
+    m.v[2u64] += (table_cos(m.yaw * (HALF_TURN / 180.0f32)) * push).to_f64()
+    m.boat.rows = [(b.right && !b.left) || b.up, (b.left && !b.right) || b.up]
+}
+
+/// How far through its stroke an oar is, `part` of the way to the next tick.
+/// @derived net/minecraft/world/entity/vehicle/Boat.getRowingTime
+pub fn BoatFloats.rowing(b: BoatFloats, side: u64, part: f32) -> f32 {
+    if !b.rows[side] { return 0.0f32 }
+    let from = b.strokes[side] - STROKE
+    from + part * (b.strokes[side] - from)
+}
+
+// ---- the rider ----
+
+/// The rider's own tick, after its mount's; on foot again where that is gone.
+/// @derived net/minecraft/world/entity/Entity.rideTick
+/// @derived net/minecraft/world/entity/LivingEntity.rideTick
+/// @derived net/minecraft/world/entity/player/Player.rideTick
+/// @derived net/minecraft/client/player/LocalPlayer.rideTick
+pub fn tick_rider<P: MovePlace>(mut m: Mover, mut s: Steed, place: P, room: MoveRoom, keys: MoveKeys) {
+    if s.gone {
+        if m.mount is .Some(_) && is_boat(s.mover.body) {
+            // Its last tick finds the player no longer aboard, and in its way.
+            let v = m.v
+            m.v = [0.0; 3]
+            jostle(mut m, place, room, [Bystander { at: s.mover.at, body: s.mover.box_now(), solid: true, boat: true }])
+            for a in 0u64..3u64 {
+                s.mover.v[a] -= m.v[a]
+                m.v[a] = v[a] + m.v[a]
+            }
+        }
+        m.mount = .None
+        tick_mover(mut m, place, room, keys)
+        return
+    }
+    let b = s.mover.box_now()
+    let kind = s.mover.body
+    m.mount = .Some(Mounted {
+        leads: s.led(), on_ground: s.mover.on_ground, can_sprint: kind == STEED_CAMEL, charges: s.led() && s.mover.is_horse() && !s.refuses(), resting: s.dash_wait == 0,
+        dry: is_boat(kind) && !s.mover.boat_sunk(), low: b.lo[1u64], high: b.hi[1u64], at: s.mover.at, yaw: s.mover.yaw, pitch: s.mover.pitch,
+    })
+    m.v = [0.0; 3]
+    tick_mover(mut m, place, room, keys)
+    if m.leapt is .Some(much) { s.leap(much) }
+    m.leapt = .None
+    sit(mut m, s)
+    if is_boat(kind) {
+        m.yaw = m.yaw + s.mover.boat.turning
+        s.face_ahead(mut m)
+    }
+    m.fall = 0.0f32
+    m.bob = 0.0f32
+    if is_boat(kind) && s.led() {
+        s.mover.boat.left = keys.left
+        s.mover.boat.right = keys.right
+        s.mover.boat.up = keys.up
+        s.mover.boat.down = keys.down
+    }
+}
+
+/// Nobody in a boat looks further back than this.
+/// @derived net/minecraft/world/entity/vehicle/Boat.clampRotation
+pub fn Steed.face_ahead(s: Steed, mut m: Mover) {
+    if s.gone || !is_boat(s.mover.body) { return }
+    let off = wrap_degrees(m.yaw - s.mover.yaw)
+    let kept = std.f32.max(-105.0f32, std.f32.min(105.0f32, off))
+    m.yaw = m.yaw + kept - off
+}
+
+/// @derived net/minecraft/world/phys/Vec3.yRot
+priv fn turned_seat(yaw: f32, y: f64, z: f64) -> [f64; 3] {
+    let turn = -yaw * (HALF_TURN / 180.0f32)
+    [z * table_sin(turn).to_f64(), y, z * table_cos(turn).to_f64()]
+}
+
+/// Puts the rider in its seat.
+/// @derived net/minecraft/world/entity/Entity.positionRider
+/// @derived net/minecraft/world/entity/vehicle/Boat.getPassengerAttachmentPoint & net/minecraft/world/entity/animal/horse/AbstractHorse.getPassengerAttachmentPoint & net/minecraft/world/entity/animal/camel/Camel.getPassengerAttachmentPoint & net/minecraft/world/entity/monster/Strider.getPassengerAttachmentPoint
+pub fn sit(mut m: Mover, s: Steed) {
+    let yaw = s.mover.yaw
+    let kind = s.mover.body
+    let first = s.seat == 0u64
+    let seat: [f64; 3] = match kind {
+        STEED_BOAT | STEED_RAFT | STEED_CHEST_BOAT => {
+            let tall = body_size(kind, 0u8)[1u64]
+            turned_seat(yaw, (if kind == STEED_RAFT { tall * 0.8888889f32 } else { tall / 3.0f32 }).to_f64(), (if s.taken > 1u64 { if first { 0.2f32 } else { -0.6f32 } } else if kind == STEED_CHEST_BOAT { 0.15f32 } else { 0.0f32 }).to_f64())
+        }
+        STEED_CART => [0.0, (0.1875f32).to_f64(), 0.0],
+        STEED_CAMEL => turned_seat(yaw, s.back_height(first).to_f32().to_f64(), (if first { 0.5f32 } else { -0.7f32 }).to_f64()),
+        STEED_PIG => [0.0, (0.86875f32).to_f64(), 0.0],
+        STEED_STRIDER => {
+            let sways = 0.12f32 * table_cos(s.strode * 1.5f32) * 2.0f32 * std.f32.min(0.25f32, s.stride)
+            [0.0, (1.7f32).to_f64() + sways.to_f64(), 0.0]
+        }
+        _ => {
+            let up = s.rise_was.to_f64()
+            let back = turned_seat(yaw, 0.15 * up, -0.7 * up)
+            [back[0u64], (if kind == STEED_HORSE { 1.44375f32 } else if kind == STEED_DONKEY { 1.1125f32 } else { 1.2125f32 }).to_f64() + back[1u64], back[2u64]]
+        }
+    }
+    let hips = if m.pose == POSE_STANDING || m.pose == POSE_CROUCHING { 0.6 * m.scale.to_f64() } else { 0.0 }
+    m.at = [s.mover.at[0u64] + seat[0u64], s.mover.at[1u64] + seat[1u64] - hips, s.mover.at[2u64] + seat[2u64]]
+}
