@@ -123,7 +123,8 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
     const path = texture.startsWith("sprite:") ? `textures/${texture.slice(7)}.png` : texture;
     const picture = (path && (jar.picture(path) ?? jar.picture(path.replace("textures/", "textures/painting/")))) || null;
     const l = looks[0]!, unlit = UNLIT.test(type);
-    const make = (pos: number[], uv: number[]) => {
+    const colours = [0, 1, 2, 3].map((k) => [24, 16, 8, 0].map((b) => ((looks[k] ?? l).rgba >>> b) & 255));
+    const make = (pos: number[], uv: number[], tint = colours) => {
       const quad: Quad = { pos, look: new Float32Array(64), sky: unlit ? 240 : l.sky, blk: unlit ? 240 : l.blk, seen: false, blended: BLENDED.test(type), from: /glint/.test(type) ? `enchantment glint, ${from}` : from, texture: `${path || "no texture"} (${type})`, known: !/glint/.test(type) && (picture !== null || /^(leash|lightning|dragon_rays)/.test(type)) /* a glint moves with the clock, from wherever its sprite sits in vanilla's atlas */ };
       const shade = SHADED.test(type) ? Math.min(1, (Math.max(0, dot(L0, normal)) + Math.max(0, dot(L1, normal))) * 0.6 + 0.4) : 1;
       // OverlayTexture: rows under 8 are the red of being hurt, the others whiten by their column.
@@ -135,8 +136,7 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
         const c = [0, 0, 0, 0];
         for (let k = 0; k < 4; k++) {
           u += uv[k * 2]! * w[k]!; v += uv[k * 2 + 1]! * w[k]!;
-          const col = (looks[k] ?? l).rgba;
-          for (let m = 0; m < 4; m++) c[m]! += ((col >>> (24 - m * 8)) & 255) * w[k]!;
+          for (let m = 0; m < 4; m++) c[m]! += tint[k]![m]! * w[k]!;
         }
         const t = texel(picture, u, v), at = (j * 4 + i) * 4;
         for (let m = 0; m < 3; m++) quad.look[at + m] = ((t[m]! * c[m]! * shade) / 255) * keep + over[m]! * (1 - keep);
@@ -146,14 +146,15 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
       return quad;
     };
     const quad = make(pos, uv), cut = picture ? repeats(pos, uv) : null;
-    if (cut) quad.pieces = cut.map(([p, t]) => make(p, t));
+    if (cut) quad.pieces = cut.map(([p, t, mix]) => make(p, t, mix.map(([near, far, f]) => colours[near]!.map((x, m) => x + (colours[far]![m]! - x) * f))));
     out.push(quad);
   }
   return out;
 }
 
 /** The parts of a quad along which its texture starts over, each within one run of it. */
-function repeats(pos: number[], uv: number[]): [number[], number[]][] | null {
+/** Its pieces, and between which two of its corners, how far along, each corner of a piece lies. */
+function repeats(pos: number[], uv: number[]): [number[], number[], [number, number, number][]][] | null {
   for (const axis of [0, 1]) for (const [a, b, c, d] of [[0, 1, 2, 3], [1, 2, 3, 0]] as const) { // it runs from side a-d to side b-c
     const at = (k: number) => uv[k * 2 + axis]!, from = at(a), to = at(b), low = Math.min(from, to), high = Math.max(from, to);
     if (Math.abs(at(d) - from) > 1e-3 || Math.abs(at(c) - to) > 1e-3) continue;
@@ -163,14 +164,15 @@ function repeats(pos: number[], uv: number[]): [number[], number[]][] | null {
     if (marks.length === 2) continue;
     if (marks.length > 4000) return null;
     return marks.slice(1).map((end, i) => {
-      const p = [...pos], t = [...uv];
+      const p = [...pos], t = [...uv], mix: [number, number, number][] = [];
       for (const [k, near, far, v] of [[a, a, b, marks[i]!], [d, d, c, marks[i]!], [b, a, b, end], [c, d, c, end]] as const) {
         const share = (v - low) / (high - low), f = to > from ? share : 1 - share;
+        mix[k] = [near, far, f];
         for (let n = 0; n < 3; n++) p[k * 3 + n] = pos[near * 3 + n]! + (pos[far * 3 + n]! - pos[near * 3 + n]!) * f;
         t[k * 2 + axis] = v - marks[i]! + (marks[i]! - Math.floor(marks[i]! + 1e-3)); // within the one run
         const other = 1 - axis; t[k * 2 + other] = uv[near * 2 + other]! + (uv[far * 2 + other]! - uv[near * 2 + other]!) * f;
       }
-      return [p, t];
+      return [p, t, mix];
     });
   }
   return null;
@@ -187,7 +189,7 @@ function* clientQuads(o: Reader): Generator<Quad> {
     const pos: number[] = [], colour: number[] = [];
     let meta = 0;
     for (let k = 0; k < 4; k++) { for (let c = 0; c < 3; c++) pos.push(Math.round((o.f32() - MIDDLE[c]!) * 1024) / 1024); /* as vanilla's are written, or two layers a hair apart are one pile there and two here */ colour.push(o.u32()); const m = o.u32(); if (k === 0) meta = m; }
-    const pass = (meta >> 3) & 3;
+    const pass = (meta >> 3) & 3, white = (meta >>> 27) & 7;
     const quad: Quad = { pos, look: new Float32Array(64), sky: levelOf((meta >> 8) & 255), blk: levelOf((meta >> 16) & 255), seen: false, blended: pass === 3, from: "", texture: "", known: true };
     for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
       const a = ACROSS[i]!, b = ACROSS[j]!, w = [(1 - a) * (1 - b), a * (1 - b), a * b, (1 - a) * b], at = (j * 4 + i) * 4;
@@ -199,7 +201,7 @@ function* clientQuads(o: Reader): Generator<Quad> {
         quad.look[at] = (quad.look[at]! * 178) / 255 + 77;
         quad.look[at + 1]! *= 178 / 255;
         quad.look[at + 2]! *= 178 / 255;
-      }
+      } else if (white) for (let m = 0; m < 3; m++) quad.look[at + m]! += (255 - quad.look[at + m]!) * (0.35 + (white - 1) / 15); // about to go off: whitened in seven steps
     }
     o.at += 64;
     finish(quad, 0.5);
