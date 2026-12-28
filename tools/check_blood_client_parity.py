@@ -7,7 +7,6 @@ Fails pre-land in `door` if knockoff shortcuts are reintroduced:
   - Fake orange/sepia lightmap wash or bright neon purple End skybox
   - Missing Vanilla `LightTexture` (`light_texel`), `40.0 / 255.0` End sky scaling,
     or exact `ClientLevel.getShade` directional face multipliers (1.0 / 0.8 / 0.6 / 0.5)
-  - Custom directional shadows turned on by default (opt-in `--shadows` only)
   - Hotbar / first-person held-item sync (`resolve_held_item_synced`) removed
 """
 
@@ -100,9 +99,9 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
         "must keep first-person held item and selected hotbar slot 1:1 synchronized",
     ),
     (
-        "blood-client/client/atlas.blood",
-        r"assets/minecraft/font/include/space\.json",
-        "must parse official Mojang font/include/space.json advances from client.jar",
+        "blood-client/client/font.blood",
+        r'key_eq\("advances"\)',
+        "must read the space widths of the game's own font files",
     ),
     (
         "blood-client/client/shaders.blood",
@@ -150,16 +149,7 @@ def check_repo(root: Path) -> list[str]:
         if rel_sh.endswith("wgpu_shim.c") and re.search(r"\b(?:SKY|VOXEL|HUD|SHADOW|WEATHER|PARTICLE)_WGSL\b", sh_text):
             errors.append(f"{rel_sh}: WGSL shaders must live in pure Blood (shaders.blood), not C")
 
-    # 3. Forbid enabling custom non-Vanilla directional shadows by default.
-    main_path = root / "blood-client" / "client" / "main.blood"
-    if main_path.is_file():
-        main_text = main_path.read_text(encoding="utf-8", errors="replace")
-        if re.search(r"\blet\s+enable_shadows(?:\s*:\s*bool)?\s*=\s*true\b", main_text):
-            errors.append(
-                "blood-client/client/main.blood: enable_shadows must default to false (1:1 Vanilla LightTexture + smooth AO; use opt-in --shadows)"
-            )
-
-    # 4. Enforce required Vanilla 1.21.1 reference hooks.
+    # 3. Enforce required Vanilla 1.21.1 reference hooks.
     for rel, pattern, reason in REQUIRED_FILE_PATTERNS:
         target = root / rel
         if not target.is_file():

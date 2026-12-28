@@ -142,12 +142,9 @@ priv fn parse_vec3_csv(s: str) -> Option<math.Vec3> {
 priv fn push_draw_lists_3pass(
     world: VoxelWorld,
     cam: Camera,
-    enable_shadows: bool,
     mut op_slots: std.bytes.Bytes,
     mut cut_slots: std.bytes.Bytes,
     mut tr_slots: std.bytes.Bytes,
-    mut sh_op_slots: std.bytes.Bytes,
-    mut sh_cut_slots: std.bytes.Bytes,
 ) -> (u64, u32, u32, u32) needs { WgpuHost } {
     let (vis, oc, cc, tc) = world.cull_visible_slots_3pass(
         cam.frustum(),
@@ -161,23 +158,6 @@ priv fn push_draw_lists_3pass(
     let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_CUTOUT, cut_slots.view_of(), cc)
     let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_TRANSLUCENT, tr_slots.view_of(), tc)
 
-    if enable_shadows {
-        let sh_center = compute_shadow_center(cam)
-        let (soc, scc) = world.cull_shadow_slots(
-            sh_center.x,
-            sh_center.z,
-            SHADOW_RADIUS_BLOCKS,
-            mut sh_op_slots,
-            mut sh_cut_slots,
-        )
-        let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_SHADOW_OPAQUE, sh_op_slots.view_of(), soc)
-        let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_SHADOW_CUTOUT, sh_cut_slots.view_of(), scc)
-    } else {
-        sh_op_slots.clear()
-        sh_cut_slots.clear()
-        let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_SHADOW_OPAQUE, sh_op_slots.view_of(), 0u32)
-        let _ = WgpuHost.set_pass_draw_list(DRAW_PASS_SHADOW_CUTOUT, sh_cut_slots.view_of(), 0u32)
-    }
     (vis, oc, cc, tc)
 }
 
@@ -215,7 +195,6 @@ priv struct HeadlessConfig {
     verify_container_sync: bool
     input_trace_path: str
     show_f3: bool
-    enable_shadows: bool
     demo_edit: bool
     out_path: str
     width: u32
@@ -263,7 +242,6 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let verify_container_sync = cfg.verify_container_sync
     let input_trace_path = cfg.input_trace_path
     let show_f3 = cfg.show_f3
-    let enable_shadows = cfg.enable_shadows
     let demo_edit = cfg.demo_edit
     let out_path = cfg.out_path
     let width = cfg.width
@@ -817,8 +795,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     cam.fov_y_rad = ViewClock.at_rest(live_pace.width(1.0f32)).degrees(70.0f32, 1.0f32, eye_in_fluid, lying, 1.0f32) * 0.017453292f32
     cam.hand_fov_rad = view_height(70.0f32, 1.0f32, eye_in_fluid, lying) * 0.017453292f32
     if lying >= 0.0f32 { cam.blow = .Some(blow_matrix(-1.0f32, HURT_LASTS.to_f32(), 0.0f32, 1.0f32, lying)) }
-    // One still picture: columns this camera does not see are not built, unless a shadow can come from one of those.
-    let unseen = if enable_shadows { 0u64 } else { world.leave_out_unseen_columns(cam.frustum(), assets.registry) }
+    // One still picture: columns this camera does not see are not built.
+    let unseen = world.leave_out_unseen_columns(cam.frustum(), assets.registry)
     let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu(assets.registry, 0.75f32)
     let t_mesh1 = std.sys.Clock.now()
 
@@ -871,11 +849,9 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let moment = SkyMoment { dim: active_dim, biome_kind: eye_bi, time_of_day: effective_tod, rain_level: live_rain_level, thunder_level: live_thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: live_mob_effects, boss_fog: active_dim == DIM_END && live_boss_bar.active, boss_darkens: live_boss_bar.active && (live_boss_bar.flags & 1u8) != 0u8, water_ticks: 16i32, air: .Some(world.air_around(cam.position)) }
     let frame = frame_sky(cam, moment)
     if parse_vec3_csv(sun_csv) is .Some(sv) { frame.sun_dir = sv.normalize_or_zero() }
-    if !enable_shadows { frame.atmo.shadow_strength = 0.0f32 }
-    let use_shadows = enable_shadows && frame.atmo.shadow_strength > 0.001f32
+    frame.atmo.shadow_strength = 0.0f32
     let op_slots = std.bytes.Bytes.with_capacity(8_192u64); let cut_slots = std.bytes.Bytes.with_capacity(8_192u64); let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64); let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
+    let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
     let uniforms = frame_uniforms(cam, moment, frame, 0.75f32)
     let empty_pix: [u8; 4] = [0u8; 4]
     bk.stamp_scene(uniforms.view_of(), empty_pix)
@@ -922,7 +898,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let vig_amb = if active_dim == DIM_NETHER { 0.1f32 } else { 0.0f32 }
     let vig_bright = vig_lg * (1.0f32 - vig_amb) + vig_amb
     let vig_strength = if vig_bright >= 1.0f32 { 0.0f32 } else if vig_bright <= 0.0f32 { 1.0f32 } else { 1.0f32 - vig_bright }
-    upload_hud_with_world_overlays(move HudState {
+    let _ = upload_hud_with_world_overlays(move HudState {
         width,
         height,
         selected_slot,
@@ -965,7 +941,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         blocks_placed: local_placed,
     }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.icon_mask, false, false, 1.0f32, vig_strength, assets.registry, build_glow_outline(world, assets.registry, cam, width, height, 0.0f32), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), HudMesh { vertices: [], indices: [] })
 
-    // Measure honest multi-frame GPU render time (same shadow + 3-pass + sky + clouds + HUD workload).
+    // Measure honest multi-frame GPU render time (same 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
     if bench_frames > 0u64 {
         let b_cam = cam
@@ -979,9 +955,9 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
                 forward: false, backward: false, left: false, right: false,
                 up: false, down: false, mouse_dx: 0.3f32, mouse_dy: 0.0f32, dt_sec: 0.016667f32,
             })
-            let _ = push_draw_lists_3pass(world, b_cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
+            let _ = push_draw_lists_3pass(world, b_cam, mut op_slots, mut cut_slots, mut tr_slots)
             let b_uni = frame_uniforms(b_cam, moment, frame, 0.75f32)
-            let b_rc = WgpuHost.render_only(b_uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
+            let b_rc = WgpuHost.render_only(b_uni.view_of(), 0u32)
             if b_rc != 0 {
                 write_line("error: bench render_only failed at frame $f with code $b_rc")
                 return 7u8
@@ -992,7 +968,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
 
     // Restore exact capture view and render final 1080p PNG!
-    let (final_vis, final_oc, final_cc, final_tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
+    let (final_vis, final_oc, final_cc, final_tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
     let .Ok((_ring_slice, fence)) = try bk.begin_and_submit(uniforms.len()) else {
         write_line("error: pkg/gpu submit failed")
         return 5u8
@@ -1003,7 +979,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let bgra_buf: Vec<u8> = Vec.filled<u8>(total_readback, 0u8)
 
     let t_render0 = std.sys.Clock.now()
-    let rc = WgpuHost.render_frame(uniforms.view_of(), if use_shadows { 1u32 } else { 0u32 }, mut bgra_buf.items.slice_mut(0u64, total_readback), aligned_bpr.to_u32())
+    let rc = WgpuHost.render_frame(uniforms.view_of(), 0u32, mut bgra_buf.items.slice_mut(0u64, total_readback), aligned_bpr.to_u32())
     let t_render1 = std.sys.Clock.now()
     if rc != 0 {
         write_line("error: wgpu_host_render_frame failed with code $rc")
@@ -1046,7 +1022,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     }
     write_line("MC Hyper Pure-Blood 1.21.1 Client (Phase 13 Trial Chambers, 3D Chests, Lit Copper Bulbs, Vaults & Live Furnace Smelting)")
     write_line("  server:        ${host}:${port} user=${username} eid=${eid} dim=${dim_resource_name(active_dim)} respawns=${respawn_cnt} gm=${live_game_mode} compress=${comp_th} regs=${regs} pkt_in=${pkt_in} pkt_out=${pkt_out} acks=${ack_count}")
-    write_line("  adapter:       $adapter (${width}x${height}) shadows=${use_shadows}")
+    write_line("  adapter:       $adapter (${width}x${height})")
     write_line("  mojang_assets: blockstates=${assets.registry.blockstates_parsed}/1060 models=${assets.registry.models_parsed} elements=${assets.registry.elements_baked} variant_states=${assets.registry.variant_states_baked} animated_tiles=${assets.animated_tiles.len()} (gpu_updates=${anim_uploads_total}) entity_sheets=${assets.entity_sheets_loaded} enderman_tex=${assets.has_real_enderman} chest_3d=${assets.has_real_chest} moon_tex=${assets.has_real_moon} station_guis=${assets.has_real_station_guis} dragon_assets=${assets.has_real_dragon_assets} weather_tex=${assets.has_real_weather_textures} boss_bar_tex=${assets.has_real_boss_bar} survival_hud=${assets.has_real_survival_hud} container_guis=${assets.has_real_container_guis} end_sky=${assets.has_real_end_sky} destroy_stages=${assets.has_real_destroy_stages} jar_tiles=${assets.jar_tiles_loaded}")
     write_line("  sky_particles: time_of_day=${effective_tod} (wire_time=${got_wire_time}) sky_light=${frame.light.sky_darken} glow=${frame.atmo.glow_a} stars=${frame.star_brightness} moon_phase=${frame.moon_phase} particles=${part_total} nameplates=${nameplate_count} chat_loopback=${chat_loopback_ok}")
     write_line("  boss_weather:  boss_bar=${boss_active_log} ('${boss_title_log}' hp=${boss_hp_log}) crystal_beam_tris=${world.beams_tris} rain=${live_rain_level} thunder=${live_thunder_level} weather_events=${live_weather_events} weather_cols=${weather_cols} (snow=${weather_snow_cols})")
@@ -1217,8 +1193,6 @@ priv fn run_interactive_window_client(
     let op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let tr_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
-    let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let particles = ParticleGame.new(std.sys.Clock.now()); let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
     let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now()); let portal = PortalEffect {}; let followers = EntitySounds {};
     if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
@@ -1229,6 +1203,7 @@ priv fn run_interactive_window_client(
     let eye_clock = EyeClock {}
     let trims_told: u64 = 0u64
     let view_clock = ViewClock {}
+    let screen_effects = ScreenEffects {}
     let own_look: Option<(f32, f32)> = .None
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
@@ -1642,7 +1617,7 @@ priv fn run_interactive_window_client(
                 }
                 let used = conn.start_use(mut world, selected_slot, aim)
                 if used.swing { mining.trigger_swing() }
-                if used.held != 0u8 { use_key.held = used.held; use_key.ticks = 0.0f32 }
+                if used.held != 0u8 { use_key.held = used.held; use_key.ticks = 0.0f32; use_key.taken = item_name_of(if used.held == 2u8 { conn.container.off_hand_item() } else { conn.container.hotbar_item(selected_slot) }) }
                 if used.placed is .Some(put) { blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z)) }
             }
         }
@@ -1691,7 +1666,6 @@ priv fn run_interactive_window_client(
         let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let rd_chunks = if conn.view_distance >= 2u8 && conn.view_distance <= 32u8 { conn.view_distance.to_u32() } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
         world.draw_radius_chunks = rd_chunks.to_i32()
-        let use_shadows = false
         let cloud_drift = world.cloud_drift()
         let cloud_shift = world.keep_clouds(assets.clouds_bitmap.view_of(), cam.position, cloud_drift)
 
@@ -1715,7 +1689,7 @@ priv fn run_interactive_window_client(
         let part_count = particles.frame(mut world, assets.registry, who, dt, (pr.x, pr.y, pr.z), (pu.x, pu.y, pu.z), mut part_bytes)
         let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_count)
 
-        let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, use_shadows, mut op_slots, mut cut_slots, mut tr_slots, mut sh_op_slots, mut sh_cut_slots)
+        let (vis_chunks, _oc, _cc, _tc) = push_draw_lists_3pass(world, cam, mut op_slots, mut cut_slots, mut tr_slots)
         if chat_input.open && st.scroll_delta != 0 { chat_scroll = if st.scroll_delta > 0 { chat_scroll + 1u64 } else if chat_scroll > 0u64 { chat_scroll - 1u64 } else { 0u64 } } else if !chat_input.open { chat_scroll = 0u64 }
         let chat_copy = slice_chat_history_window(conn.chat_messages.view_of(), chat_scroll, 12u64)
         let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
@@ -1754,10 +1728,12 @@ priv fn run_interactive_window_client(
         // A screen newly shown has nothing focused.
         if !paused || menu_name != focused_screen { menu_focus = UiFocus {}; focused_screen = menu_name.clone() }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
+        let blur = 0.0f32
         if paused {
             let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
             if shown is .Some(widgets) {
                 focus_show(mut widgets, menu_focus)
+                if blurs_behind(menu_name, widgets.view_of()) { blur = setting_number(settings.view_of(), "menuBackgroundBlurriness", 5.0f32) }
                 draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry, now / 1_000_000u64)
             }
         }
@@ -1770,7 +1746,7 @@ priv fn run_interactive_window_client(
         hud.sleep_ticks = eye_clock.sleep_ticks
         hud.portal_intensity = if queasy { 0.0f32 } else { swirl }
         hud.nausea = if queasy { swirl * (1.0f32 - distortion) } else { 0.0f32 }
-        upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, scoping, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
+        let under = upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, scoping, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
 
         eye_clock.advance(now, is_water_state(eye_blk))
         let bolts: Vec<i32> = []
@@ -1796,10 +1772,11 @@ priv fn run_interactive_window_client(
         frame.cloud_shift = cloud_shift
         frame.atmo.shadow_strength = 0.0f32
         let uni = frame_uniforms(cam, moment, frame, anim_time_sec)
-        let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), (if use_shadows { 1u32 } else { 0u32 }) | (through << 1u32)) }
+        screen_effects.show(assets.effects, through, blur, cur_w, cur_h)
+        let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), under) }
         if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
         if puppet.on {
-            let screen = if paused { menu_name.clone() } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { vanilla_screen_of(conn.container) } else if world.self_sleeping { "InBedChatScreen" } else { "" }
+            let screen = if paused { menu_name.clone() } else if conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32) { "DeathScreen" } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { vanilla_screen_of(conn.container) } else if world.self_sleeping { "InBedChatScreen" } else { "" }
             let feet = own.mover.at
             write_line("@{\"pos\":[${feet[0u64]},${feet[1u64]},${feet[2u64]}],\"look\":[${cam.to_mc_yaw_deg()},${cam.to_mc_pitch_deg()}],\"ground\":${own.mover.on_ground},\"health\":${conn.health},\"food\":${conn.food},\"slot\":${selected_slot},\"screen\":\"${screen}\"}")
         }
@@ -1869,7 +1846,6 @@ pub fn main() -> u8 {
         let input_trace_path: str = ""
         let verify_audio_only = false
         let show_f3 = false
-        let enable_shadows = false
         let demo_edit = false
         let window_mode = false
         let puppeted = false
@@ -1891,8 +1867,6 @@ pub fn main() -> u8 {
             } else if a == "--f3" {
                 show_f3 = true
                 i += 1u64
-            } else if a == "--shadows" {
-                enable_shadows = true
                 i += 1u64
             } else if a == "--demo-edit" {
                 demo_edit = true
@@ -2094,7 +2068,6 @@ pub fn main() -> u8 {
                 verify_container_sync,
                 input_trace_path,
                 show_f3,
-                enable_shadows,
                 demo_edit,
                 out_path,
                 width,

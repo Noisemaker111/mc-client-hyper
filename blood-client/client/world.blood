@@ -1726,50 +1726,6 @@ pub fn VoxelWorld.cull_visible_slots_3pass(
     (visible_chunks, op_cnt, cut_cnt, tr_cnt)
 }
 
-/// Zero-allocation directional sun shadow caster culling over all loaded chunk columns
-/// whose XZ bounds overlap the shadow frustum centered at `(center_x, center_z)` with half-extent `radius`.
-/// Includes `AVATAR_GPU_SLOT` (villagers, iron golems, mobs cast crisp shadows!) and omits clouds/selection boxes.
-pub fn VoxelWorld.cull_shadow_slots(
-    world: VoxelWorld,
-    center_x: f32,
-    center_z: f32,
-    radius: f32,
-    mut out_shadow_op: std.bytes.Bytes,
-    mut out_shadow_cut: std.bytes.Bytes,
-) -> (u32, u32) {
-    out_shadow_op.clear()
-    out_shadow_cut.clear()
-    let pad = radius + 24.0f32
-    let min_cx = center_x - pad
-    let max_cx = center_x + pad
-    let min_cz = center_z - pad
-    let max_cz = center_z + pad
-    let op_cnt: u32 = 0u32
-    let cut_cnt: u32 = 0u32
-
-    let n = world.slot_bounds.len()
-    for i in 0u64..n {
-        let sb = world.slot_bounds[i]
-        if !sb.has_opaque && !sb.has_cutout { continue }
-        if sb.max_x < min_cx || sb.min_x > max_cx || sb.max_z < min_cz || sb.min_z > max_cz {
-            continue
-        }
-        if sb.has_opaque {
-            out_shadow_op.push_u32_le(sb.opaque_slot)
-            op_cnt += 1u32
-        }
-        if sb.has_cutout {
-            out_shadow_cut.push_u32_le(sb.cutout_slot)
-            cut_cnt += 1u32
-        }
-    }
-    if world.avatar_quads > 0u64 {
-        out_shadow_cut.push_u32_le(AVATAR_GPU_SLOT)
-        cut_cnt += 1u32
-    }
-    (op_cnt, cut_cnt)
-}
-
 priv fn upload_or_clear_slot(slot: u32, mesh: ChunkMesh) needs { WgpuHost } {
     if mesh.indices.len() == 0u64 {
         let _ = WgpuHost.clear_mesh_slot(slot)

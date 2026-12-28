@@ -22,7 +22,7 @@ public class Drive {
         @Override public void setLevel(ClientLevel to, net.minecraft.client.gui.screens.ReceivingLevelScreen.Reason why) {
             level = to;
             Vanilla.set(levelRenderer, net.minecraft.client.renderer.LevelRenderer.class, "level", to);
-            if (particleEngine == null) Vanilla.set(this, Minecraft.class, "particleEngine", new net.minecraft.client.particle.ParticleEngine(to, getTextureManager()));
+            if (particleEngine == null) Vanilla.set(this, Minecraft.class, "particleEngine", new Unlit(to, getTextureManager()));
             else particleEngine.setLevel(to);
         }
     }
@@ -153,6 +153,11 @@ public class Drive {
     static final class NoLight extends net.minecraft.client.renderer.LightTexture { NoLight() { super(null, null); } @Override public void tick() {} }
 
     /** The world's renderer with nothing to draw into: its events, cracks and particles are still its own. */
+    /** No pictures of particles are loaded, so none that needs one is made. */
+    static final class Unlit extends net.minecraft.client.particle.ParticleEngine {
+        Unlit(ClientLevel level, net.minecraft.client.renderer.texture.TextureManager textures) { super(level, textures); }
+        @Override public net.minecraft.client.particle.Particle createParticle(net.minecraft.core.particles.ParticleOptions what, double x, double y, double z, double vx, double vy, double vz) { return null; }
+    }
     static final class Unseen extends net.minecraft.client.renderer.LevelRenderer {
         Unseen() { super(null, null, null, null); }
         @Override public void blockChanged(net.minecraft.world.level.BlockGetter l, net.minecraft.core.BlockPos p, net.minecraft.world.level.block.state.BlockState a, net.minecraft.world.level.block.state.BlockState b, int flags) {}
