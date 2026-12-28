@@ -126,7 +126,11 @@ pub fn resolve_held_item_synced(
     held_item_kind(container.hotbar_item(selected_slot), reg)
 }
 
-priv fn upload_hand(cam: Camera, world: VoxelWorld, reg: BakedRegistry, hand: HandMoment) -> u64 needs { WgpuHost } {
+priv fn upload_hand(cam: Camera, mut world: VoxelWorld, reg: BakedRegistry, mut hand: HandMoment) -> u64 needs { WgpuHost } {
+    if hand.main.item_id == ITEM_ID_FILLED_MAP { hand.main_map = world.maps.show(hand.main.map) }
+    if hand.off.item_id == ITEM_ID_FILLED_MAP { hand.off_map = world.maps.show(hand.off.map) }
+    let tiles = world.maps.changed_tiles()
+    for i in 0u64..tiles.len() { let _ = WgpuHost.update_atlas_tile(tiles[i].0, tiles[i].1.view_of()) }
     let (sl, bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let vm = build_hand_mesh(cam, hand, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()), reg)
     if vm.indices.len() == 0u64 {
@@ -920,7 +924,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         main: live_container.hotbar_item(selected_slot), off: live_container.off_hand_item(), using: if live_using_item { 1u8 } else { 0u8 }, use_ticks: 20.0f32,
         main_raised: 1.0f32, off_raised: 1.0f32, swing: vm_swing, walk_bob_phase: 0.0f32, walk_bob_amp: 0.0f32, slim_arms: player_is_slim,
     }
-    let vm_tris = upload_hand(cam, world, assets.registry, hand)
+    let vm_tris = upload_hand(cam, mut world, assets.registry, mut hand)
     if !live_player_dead && !is_scoping && (eye_in_water || eye_in_lava) {
         // Mojang GameRenderer.getFov: submerged FOV scales from 70 deg to 60 deg (60/70) for both world and hand
         cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
@@ -1496,7 +1500,7 @@ priv fn run_interactive_window_client(
             main: conn.container.hotbar_item(selected_slot), off: conn.container.off_hand_item(), using: if active_using_item { 1u8 } else { 0u8 }, use_ticks,
             main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, walk_bob_phase: mining.walk_bob_phase, walk_bob_amp: mining.walk_bob_amp, slim_arms: conn.container.player_slim,
         }
-        let _ = upload_hand(cam, world, assets.registry, hand)
+        let _ = upload_hand(cam, mut world, assets.registry, mut hand)
 
         if connected && conn.phase == ClientPhase.Play && (now - last_pos_send_ns) >= 50_000_000u64 {
             last_pos_send_ns = now
