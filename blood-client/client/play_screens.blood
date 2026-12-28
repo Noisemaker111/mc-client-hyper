@@ -723,6 +723,27 @@ pub fn upload_hud_with_overlays(move state: HudState, player_dead: bool, paused:
     let _ = WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32())
 }
 
+/// Which pixels of each packed 16x16 tile show, a bit per pixel of a row: where `ItemModelGenerator` puts an item's sides.
+priv fn tile_opacity_rows(packer: DynamicAtlasPacker) -> Vec<u32> {
+    let tile_count = packer.next_tile.to_u64()
+    let row_masks: Vec<u32> = Vec.filled<u32>(tile_count * 16u64, 0u32)
+    for tid in 0u64..tile_count {
+        let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let ty = (tid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        for py in 0u64..16u64 {
+            let mask: u32 = 0u32
+            for px in 0u64..16u64 {
+                let off = ((ty + py) * ATLAS_WIDTH.to_u64() + (tx + px)) * 4u64 + 3u64
+                if off < packer.pixels.len() && packer.pixels[off] >= 128u8 {
+                    mask = mask | (1u32 << px.to_u32())
+                }
+            }
+            row_masks[tid * 16u64 + py] = mask
+        }
+    }
+    row_masks
+}
+
 /// Parses all remaining `assets/minecraft/models/block/*.json` and loads all remaining
 /// `assets/minecraft/textures/block/*.png.mcmeta` flipbook animations from `1.21.1/client.jar`
 /// so ModelManager & TextureAtlas cover every Vanilla block model and animated texture strip.
@@ -800,6 +821,7 @@ pub fn load_remaining_jar_models_and_anims(
     }
     if total_block_models > reg.models_parsed { reg.models_parsed = total_block_models }
     bake_item_visuals(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
+    reg.tile_row_masks = tile_opacity_rows(packer)
 }
 
 /// One saved multiplayer server entry from Vanilla `.minecraft/servers.dat` NBT (`ServerData`).
