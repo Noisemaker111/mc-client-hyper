@@ -89,12 +89,34 @@ public class AskList {
         "sends play/swing",
         "sends play/use_item",
         "sends play/use_item_on");
+    /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
+    static final Set<String> HANDLED = Set.of("handles play/change_difficulty",
+        "handles play/container_set_content",
+        "handles play/container_set_slot",
+        "handles play/game_event",
+        "handles play/initialize_border",
+        "handles play/player_abilities",
+        "handles play/set_action_bar_text",
+        "handles play/set_border_center",
+        "handles play/set_border_size",
+        "handles play/set_carried_item",
+        "handles play/set_chunk_cache_center",
+        "handles play/set_default_spawn_position",
+        "handles play/set_experience",
+        "handles play/set_health",
+        "handles play/set_simulation_distance",
+        "handles play/set_subtitle_text",
+        "handles play/set_time",
+        "handles play/set_title_text",
+        "handles play/set_titles_animation",
+        "handles play/tab_list");
     static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
         p.listPackets((type, n) -> {
             boolean in = type.flow() == PacketFlow.CLIENTBOUND;
             String proof = !in && phase.equals("play") ? "^multiplayer_wire_actions\\..*_" + Integer.toHexString(n) + "$" : "";
             String told = (in ? "handles " : "sends ") + phase + "/" + type.id().getPath();
             if (SAID.contains(told)) proof = "^sends\\." + told + ", ";
+            if (HANDLED.contains(told)) proof = "^handles\\." + told + ", ";
             if (SIGNING_IN.contains(told)) proof = "^sign_in\\." + told + ", ";
             add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
         });
@@ -154,7 +176,7 @@ public class AskList {
         }
         ModelLayers.getKnownLocations().forEach(l -> {
             String name = l.getModel().getPath() + (l.getLayer().equals("main") ? "" : "#" + l.getLayer());
-            add("model layer", name, "net/minecraft/client/model/geom/ModelLayers", layerProof.getOrDefault(name, ""));
+            add("model layer", name, "net/minecraft/client/model/geom/ModelLayers", String.join("|", new TreeSet<>(List.of(layerProof.getOrDefault(name, "").split("\\|(?=\\^)")))));
         });
     }
 
@@ -275,7 +297,8 @@ public class AskList {
         // `PistonHeadRenderer` is asked among the pistons, not the block entities.
         add("block entity renderer", "piston", "net/minecraft/client/renderer/blockentity/PistonHeadRenderer", "^pistons\\..*how it is drawn$");
         methods("camera effect", net.minecraft.client.renderer.GameRenderer.class, "");
-        String[][] view = { { "bobView", "stride" }, { "bobHurt", "blow" }, { "tickFov", "width of the view" }, { "getFov", "width of the view" }, { "getNightVisionScale", "night vision" }, { "getDarkenWorldAmount", "a boss's darkness" } };
+        String[][] view = { { "bobView", "stride" }, { "bobHurt", "blow" }, { "tickFov", "width of the view" }, { "getFov", "width of the view" }, { "getNightVisionScale", "night vision" }, { "getDarkenWorldAmount", "a boss's darkness" },
+            { "displayItemActivation", "a used totem" }, { "renderItemActivationAnimation", "a used totem" }, { "renderConfusionOverlay", "nausea" }, { "checkEntityPostEffect", "through another's eyes" } };
         for (String[] v : view) add("camera effect", "GameRenderer." + v[0], path(net.minecraft.client.renderer.GameRenderer.class) + "." + v[0], "^camera\\." + v[1] + ": ");
         lines.keySet().removeIf(k -> k.startsWith("camera effect\t") && !k.matches("(?i)camera effect\tGameRenderer\\.(getFov|tickFov|bobHurt|bobView|getNightVisionScale|getDarkenWorldAmount|displayItemActivation|renderItemActivationAnimation|renderConfusionOverlay|renderItemInHand|pick|checkEntityPostEffect)\t.*"));
     }

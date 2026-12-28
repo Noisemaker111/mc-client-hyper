@@ -171,12 +171,71 @@ final class Shaken {
             ask(4, "a boss's darkness", span[0] + " ticks near it and " + span[1] + " after", new float[] { span[0], span[1] }, out);
         }
 
+        overScreen(game, mc);
+
         var first = new ByteArrayOutputStream(); new DataOutputStream(first).writeInt(cases); asked.writeTo(first);
         var second = new ByteArrayOutputStream(); new DataOutputStream(second).writeInt(cases); said.writeTo(second);
         AskEntities.write(Path.of(args[0]).resolve("camera.asked.gz"), first); AskEntities.write(Path.of(args[0]).resolve("camera.said.gz"), second);
         System.out.println("views " + cases + ", raw " + second.size());
         System.exit(0);
     }
+    /** What lies over the whole view: a used totem's flight, the swimming of nausea, and what is seen through the eyes of some monsters. */
+    static void overScreen(GameRenderer game, net.minecraft.client.Minecraft mc) throws Exception {
+        Class<?> W = com.mojang.blaze3d.platform.Window.class;
+        Vanilla.set(mc.getWindow(), W, "guiScaledWidth", 640); Vanilla.set(mc.getWindow(), W, "guiScaledHeight", 360);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "itemRenderer", Drawing.items);
+        Vanilla.set(game, G, "random", net.minecraft.util.RandomSource.create(7));
+        float[][] ways = { { 0, 0 }, { 0.7f, -0.4f }, { -1, 1 } };
+        for (float[] way : ways) for (int left : new int[] { 40, 38, 33, 27, 20, 14, 8, 3, 1 }) for (float part : new float[] { 0, 0.5f }) {
+            game.displayItemActivation(new ItemStack(Items.TOTEM_OF_UNDYING));
+            number(game, G, "itemActivationOffX", way[0]); number(game, G, "itemActivationOffY", way[1]);
+            Vanilla.set(game, G, "itemActivationTicks", left);
+            var drawn = new Drawing();
+            Vanilla.call(G, game, "renderItemActivationAnimation", new net.minecraft.client.gui.GuiGraphics(mc, new AskItems.Passing(drawn)), part);
+            float x0 = Float.MAX_VALUE, y0 = x0, x1 = -x0, y1 = -x0;
+            for (var b : drawn.buffers) for (float[] p : b.at) { x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); }
+            if (x1 < x0) throw new IllegalStateException("no totem was drawn");
+            ask(5, "a used totem", left + " ticks left, " + part + " on, off by " + way[0] + " " + way[1], new float[] { left, way[0], way[1], part }, x0, y0, x1, y1);
+        }
+        for (float strong : new float[] { 0.05f, 0.3f, 0.5f, 0.8f, 1 }) {
+            var seen = new ArrayList<Float>();
+            var over = new net.minecraft.client.gui.GuiGraphics(mc, new AskItems.Passing(new Drawing())) {
+                @Override public void setColor(float r, float g, float b, float a) { if (seen.isEmpty()) seen.addAll(List.of(r, g, b, a)); }
+                @Override public void blit(ResourceLocation file, int x, int y, int z, float u, float v, int w, int h, int across, int down) {
+                    for (float[] c : new float[][] { { x, y }, { x + w, y + h } }) { var at = pose().last().pose().transformPosition(c[0], c[1], z, new org.joml.Vector3f()); seen.add(at.x); seen.add(at.y); }
+                }
+            };
+            Vanilla.call(G, game, "renderConfusionOverlay", over, strong);
+            float[] out = new float[seen.size()]; for (int i = 0; i < out.length; i++) out[i] = seen.get(i);
+            if (out.length != 8) throw new IllegalStateException("nausea drew " + seen);
+            ask(6, "nausea", "as strong as " + strong, new float[] { strong }, out);
+        }
+        // Which picture filter each kind of eye has: its file is only asked for, never read.
+        String[] asks = { null };
+        var target = Vanilla.blank(com.mojang.blaze3d.pipeline.MainTarget.class); // only asked how large it is
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "mainRenderTarget", target);
+        Vanilla.set(game, G, "resourceManager", java.lang.reflect.Proxy.newProxyInstance(Shaken.class.getClassLoader(), new Class<?>[] { net.minecraft.server.packs.resources.ResourceManager.class }, (self, m, in) -> {
+            for (Object x : in) if (x instanceof ResourceLocation at) asks[0] = at.getPath();
+            throw new FileNotFoundException("only its name is wanted");
+        }));
+        var logs = org.apache.logging.log4j.LogManager.getRootLogger().getLevel(); org.apache.logging.log4j.core.config.Configurator.setRootLevel(org.apache.logging.log4j.Level.OFF);
+        var eyes = new TreeMap<String, List<Float>>(); var filters = List.of("", "shaders/post/creeper.json", "shaders/post/spider.json", "shaders/post/invert.json");
+        for (var type : BuiltInRegistries.ENTITY_TYPE) {
+            Entity e = type.create(AskItems.stage);
+            if (e == null) continue;
+            asks[0] = "";
+            game.checkEntityPostEffect(e);
+            if (!filters.contains(asks[0])) throw new IllegalStateException("another filter: " + asks[0]);
+            eyes.computeIfAbsent(asks[0], k -> new ArrayList<>()).add((float) BuiltInRegistries.ENTITY_TYPE.getId(type));
+        }
+        org.apache.logging.log4j.core.config.Configurator.setRootLevel(logs);
+        for (var e : eyes.entrySet()) {
+            float[] in = new float[e.getValue().size()], out = new float[in.length]; Arrays.fill(out, filters.indexOf(e.getKey()));
+            for (int i = 0; i < in.length; i++) in[i] = e.getValue().get(i);
+            ask(7, "through another's eyes", e.getKey().isEmpty() ? "nothing special" : e.getKey().replaceAll(".*/|\\.json", ""), in, out);
+        }
+    }
+
     /** As large as `Camera.from_angles` is told: how near the eye the picture lies depends on its shape. */
     static void window() {
         var window = Vanilla.blank(com.mojang.blaze3d.platform.Window.class);
