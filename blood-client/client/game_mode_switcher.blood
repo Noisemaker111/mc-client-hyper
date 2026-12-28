@@ -1,0 +1,119 @@
+/// The F3+F4 game mode switcher.
+namespace voxel_client
+
+/// The modes in the order their slots stand: creative, survival, adventure, spectator. Each is its `GameType` id.
+priv const SWITCHER_MODES: [u8; 4] = [1u8, 0u8, 2u8, 3u8]
+
+/// `LocalPlayer.hasPermissions(2)`: what the server asks of one who changes game mode.
+pub const PERMISSION_GAME_MASTER: u8 = 2u8
+
+@derive(Copy)
+pub struct GameModeSwitcher {
+    pub open: bool = false
+    /// The slot picked, in `SWITCHER_MODES`.
+    pub picked: u64 = 0u64
+    /// Where the mouse was when it opened or F4 was last pressed; it picks nothing until it moves.
+    pub still: Option<(i32, i32)> = .None
+}
+
+/// The mode a login says you were in before: after the dimension, its name, the seed and the mode you are in.
+/// @derived net/minecraft/network/protocol/game/CommonPlayerSpawnInfo
+pub fn login_previous_mode(raw: [u8], at: u64) -> Option<u8> fails { NetError } {
+    let (_kind, p1) = mc_read_varint(raw, at)?
+    let (_name, p2) = mc_read_string(raw, p1)?
+    let (_seed, p3) = mc_read_i64_be(raw, p2)?
+    let (_mode, p4) = mc_read_u8(raw, p3)?
+    let (before, _end) = mc_read_u8(raw, p4)?
+    if before <= 3u8 { .Some(before) } else { .None }
+}
+
+priv fn slot_of_mode(mode: u8) -> u64 {
+    for i in 0u64..4u64 { if SWITCHER_MODES[i] == mode { return i } }
+    1u64
+}
+
+/// Opens on the mode you were last in, or else the other of creative and survival.
+/// @derived net/minecraft/client/gui/screens/debug/GameModeSwitcherScreen.getDefaultSelected
+pub fn GameModeSwitcher.show(mut switcher: GameModeSwitcher, current: u8, previous: Option<u8>) {
+    let mode = match previous { .Some(before) => before, .None => if current == 1u8 { 0u8 } else { 1u8 } }
+    switcher.open = true
+    switcher.picked = slot_of_mode(mode)
+    switcher.still = .None
+}
+
+/// F4 again picks the next one along.
+/// @derived net/minecraft/client/gui/screens/debug/GameModeSwitcherScreen.keyPressed
+pub fn GameModeSwitcher.next(mut switcher: GameModeSwitcher) {
+    switcher.still = .None
+    switcher.picked = (switcher.picked + 1u64) % 4u64
+}
+
+priv fn switcher_slot_at(slot: u64, gui_w: i32, gui_h: i32) -> (i32, i32) {
+    (gui_w / 2 - 59 + slot.to_u32().to_i32() * 31, gui_h / 2 - 31)
+}
+
+/// The mouse, in GUI pixels, picks the slot under it once it has moved.
+/// @derived net/minecraft/client/gui/screens/debug/GameModeSwitcherScreen.render
+pub fn GameModeSwitcher.point(mut switcher: GameModeSwitcher, mouse_x: i32, mouse_y: i32, gui_w: i32, gui_h: i32) {
+    let .Some((x0, y0)) = switcher.still else { switcher.still = .Some((mouse_x, mouse_y)); return }
+    if x0 == mouse_x && y0 == mouse_y { return }
+    for slot in 0u64..4u64 {
+        let (x, y) = switcher_slot_at(slot, gui_w, gui_h)
+        if mouse_x >= x && mouse_x < x + 26 && mouse_y >= y && mouse_y < y + 26 { switcher.picked = slot }
+    }
+}
+
+/// Closes, and says the command that changes to the picked mode, unless you are in it or may not.
+/// @derived net/minecraft/client/gui/screens/debug/GameModeSwitcherScreen.switchToHoveredGameMode
+pub fn GameModeSwitcher.choose(mut switcher: GameModeSwitcher, current: u8, permission: u8) -> Option<str> {
+    switcher.open = false
+    let mode = SWITCHER_MODES[switcher.picked]
+    if mode == current || permission < PERMISSION_GAME_MASTER { return .None }
+    let names: [str; 4] = ["survival", "creative", "adventure", "spectator"]
+    .Some("gamemode ${names[mode.to_u64()]}")
+}
+
+priv fn switcher_item(name: str) -> i32 {
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    for i in 0u64..names.len() { if names[i] == name { return i.to_i32() } }
+    0
+}
+
+priv fn push_switcher_art(mut mesh: HudMesh, scale: f32, sw: f32, sh: f32, which: u32, x: i32, y: i32) {
+    let (_, u, v, wide, high) = realms_art(which)
+    push_sprite_rect(mut mesh.vertices, mut mesh.indices, sw, sh, x.to_f32() * scale, y.to_f32() * scale, wide.to_f32() * scale, high.to_f32() * scale, u, v, wide, high, 1.0f32)
+}
+
+priv fn push_switcher_text(mut mesh: HudMesh, scale: f32, sw: f32, sh: f32, reg: BakedRegistry, line: str, x: f32, y: i32, grey: f32, red: f32) {
+    push_mc_text(mut mesh.vertices, mut mesh.indices, sw, sh, x * scale, y.to_f32() * scale, scale, line, red, grey, grey, 1.0f32, true, reg)
+}
+
+/// @derived net/minecraft/client/gui/screens/debug/GameModeSwitcherScreen.render
+pub fn push_game_mode_switcher(mut mesh: HudMesh, switcher: GameModeSwitcher, width: u32, height: u32, gui_scale: f32, reg: BakedRegistry) {
+    if !switcher.open { return }
+    let (sw, sh) = (width.to_f32(), height.to_f32())
+    let (gui_w, gui_h) = ((sw / gui_scale).to_i32(), (sh / gui_scale).to_i32())
+    push_switcher_art(mut mesh, gui_scale, sw, sh, ART_SWITCHER_PANEL, gui_w / 2 - 62, gui_h / 2 - 58)
+    let names: [str; 4] = ["gameMode.creative", "gameMode.survival", "gameMode.adventure", "gameMode.spectator"]
+    let items: [str; 4] = ["grass_block", "iron_sword", "map", "ender_eye"]
+    let title = ui_lang(reg, names[switcher.picked])
+    let title_w = (mc_text_width(title, gui_scale, reg) / gui_scale).to_i32()
+    push_switcher_text(mut mesh, gui_scale, sw, sh, reg, title, (gui_w / 2 - title_w / 2).to_f32(), gui_h / 2 - 51, 1.0f32, 1.0f32)
+    // "[F4] Next", the key in aqua and the rest white.
+    let key = ui_lang(reg, "debug.gamemodes.press_f4")
+    let whole = ui_lang(reg, "debug.gamemodes.select_next").replace("%s", key)
+    let rest = whole.replace(key, "")
+    let whole_w = (mc_text_width(whole, gui_scale, reg) / gui_scale).to_i32()
+    let left = (gui_w / 2 - whole_w / 2).to_f32()
+    push_switcher_text(mut mesh, gui_scale, sw, sh, reg, key, left, gui_h / 2 + 5, 1.0f32, 0.333f32)
+    push_switcher_text(mut mesh, gui_scale, sw, sh, reg, rest, left + mc_text_width(key, gui_scale, reg) / gui_scale, gui_h / 2 + 5, 1.0f32, 1.0f32)
+    for slot in 0u64..4u64 {
+        let (x, y) = switcher_slot_at(slot, gui_w, gui_h)
+        push_switcher_art(mut mesh, gui_scale, sw, sh, ART_SWITCHER_SLOT, x, y)
+        let icon = ContainerSlotItem.empty()
+        icon.item_id = switcher_item(items[slot])
+        icon.count = 1
+        push_slot_item_with_count(mut mesh.vertices, mut mesh.indices, sw, sh, gui_scale, (x + 13).to_f32() * gui_scale, (y + 13).to_f32() * gui_scale, icon, reg)
+        if slot == switcher.picked { push_switcher_art(mut mesh, gui_scale, sw, sh, ART_SWITCHER_SELECTION, x, y) }
+    }
+}
