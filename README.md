@@ -22,4 +22,4 @@ Trunk is missing, and still expected to have:
 
 - entities.breeze event 3/light, since #325
 - particles.lava level=3/amount, particles.nether_portal axis=z/place, since #402
-- particles.pink_candle candles=2 lit=true/place, particles.purple_candle candles=2 lit=true/place, since a merge that is being looked for
+- particles.pink_candle candles=2 lit=true/place, particles.purple_candle candles=2 lit=true/place, since #413
