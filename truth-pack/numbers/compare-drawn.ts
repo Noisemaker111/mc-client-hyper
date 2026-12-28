@@ -104,7 +104,7 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
     const path = texture.startsWith("sprite:") ? `textures/${texture.slice(7)}.png` : texture;
     const picture = (path && (jar.picture(path) ?? jar.picture(path.replace("textures/", "textures/painting/")))) || null;
     const l = looks[0]!, unlit = UNLIT.test(type);
-    const quad: Quad = { pos, look: new Float32Array(64), sky: unlit ? 240 : l.sky, blk: unlit ? 240 : l.blk, seen: false, blended: BLENDED.test(type), from: /glint/.test(type) ? `enchantment glint, ${from}` : from, texture: `${path || "no texture"} (${type})`, known: picture !== null || /^(leash|lightning|dragon_rays)/.test(type) };
+    const quad: Quad = { pos, look: new Float32Array(64), sky: unlit ? 240 : l.sky, blk: unlit ? 240 : l.blk, seen: false, blended: BLENDED.test(type), from: /glint/.test(type) ? `enchantment glint, ${from}` : from, texture: `${path || "no texture"} (${type})`, known: !/glint/.test(type) && (picture !== null || /^(leash|lightning|dragon_rays)/.test(type)) /* a glint moves with the clock, from wherever its sprite sits in vanilla's atlas */ };
     const shade = SHADED.test(type) ? Math.min(1, (Math.max(0, dot(L0, normal)) + Math.max(0, dot(L1, normal))) * 0.6 + 0.4) : 1;
     // OverlayTexture: rows under 8 are the red of being hurt, the others whiten by their column.
     const red = l.ov < 8, keep = red ? 0.698 : 1 - (l.ou / 15) * 0.75, over = red ? [255, 0, 0] : [255, 255, 255];
@@ -137,7 +137,7 @@ function* clientQuads(o: Reader): Generator<Quad> {
   for (let n = o.u32(); n > 0; n--) {
     const pos: number[] = [], colour: number[] = [];
     let meta = 0;
-    for (let k = 0; k < 4; k++) { for (let c = 0; c < 3; c++) pos.push(o.f32() - MIDDLE[c]!); colour.push(o.u32()); const m = o.u32(); if (k === 0) meta = m; }
+    for (let k = 0; k < 4; k++) { for (let c = 0; c < 3; c++) pos.push(Math.round((o.f32() - MIDDLE[c]!) * 1024) / 1024); /* as vanilla's are written, or two layers a hair apart are one pile there and two here */ colour.push(o.u32()); const m = o.u32(); if (k === 0) meta = m; }
     const pass = (meta >> 3) & 3;
     const quad: Quad = { pos, look: new Float32Array(64), sky: levelOf((meta >> 8) & 255), blk: levelOf((meta >> 16) & 255), seen: false, blended: pass === 3, from: "", texture: "", known: true };
     for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
