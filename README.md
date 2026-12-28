@@ -1,6 +1,6 @@
 # Hyper MC client: 29198 of 30237 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`46cee6799`](https://github.com/Noisemaker111/mc-client-hyper/commit/46cee6799d3c44bc0c5749efb4da63a457e0a951), 2026-12-28 10:01 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`46cee6799`](https://github.com/Noisemaker111/mc-client-hyper/commit/46cee6799d3c44bc0c5749efb4da63a457e0a951), 2026-12-28 10:04 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -17,4 +17,4 @@ Written by the merge queue from the locked scorer's own output at [`46cee6799`](
 
 Trunk is missing, and still expected to have:
 
-- entities.breeze event 3/light, since a merge that is being looked for
+- entities.breeze event 3/light, since #325
