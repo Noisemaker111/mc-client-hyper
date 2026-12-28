@@ -82,6 +82,7 @@ public final class DumpMovement {
             return target == null ? UNSAFE.getObject(UNSAFE.staticFieldBase(f), UNSAFE.staticFieldOffset(f)) : UNSAFE.getObject(target, UNSAFE.objectFieldOffset(f));
         }
 
+        static float number(Object target, Class<?> owner, String name) { return UNSAFE.getFloat(target, UNSAFE.objectFieldOffset(field(owner, name))); }
         @SuppressWarnings("unchecked")
         static <T> T blank(Class<T> c) {
             try { return (T) UNSAFE.allocateInstance(c); } catch (InstantiationException e) { throw new IllegalStateException(e); }
@@ -128,23 +129,50 @@ public final class DumpMovement {
         @Override public BlockEntity getBlockEntity(BlockPos p) { return null; }
         @Override public boolean hasChunk(int x, int z) { return !(lacks && x == lackX && z == lackZ); }
         @Override public BlockGetter getChunkForCollisions(int x, int z) { return hasChunk(x, z) ? this : null; }
-        @Override public void addParticle(net.minecraft.core.particles.ParticleOptions o, double a, double b, double c, double d, double e, double f) {}
-        @Override public void playSeededSound(Player p, double x, double y, double z, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
-        @Override public void playSeededSound(Player p, Entity e, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
-        @Override public void playLocalSound(Entity e, SoundEvent s, SoundSource o, float v, float w) {}
-        @Override public void playLocalSound(double x, double y, double z, SoundEvent s, SoundSource o, float v, float w, boolean d) {}
+        boolean rains;
+        @Override public boolean isRainingAt(BlockPos p) { return rains; }
+        @Override public boolean setBlock(BlockPos p, BlockState s, int how, int deep) {
+            blocks[((p.getY() - y0) * nz + p.getZ() - z0) * nx + p.getX() - x0] = s;
+            told("block", p.getX(), p.getY(), p.getZ(), Block.getId(s));
+            return true;
+        }
+        @Override public void addParticle(net.minecraft.core.particles.ParticleOptions o, double a, double b, double c, double d, double e, double f) {
+            told("particle", BuiltInRegistries.PARTICLE_TYPE.getKey(o.getType()).getPath(), o instanceof net.minecraft.core.particles.BlockParticleOption s ? Block.getId(s.getState()) : 0, a, b, c, d, e, f);
+        }
+        @Override public void playSeededSound(Player p, double x, double y, double z, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) { heard(s.value(), o, x, y, z, v, w); }
+        @Override public void playSeededSound(Player p, Entity e, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) { heard(s.value(), o, e.getX(), e.getY(), e.getZ(), v, w); }
+        @Override public void playLocalSound(Entity e, SoundEvent s, SoundSource o, float v, float w) { heard(s, o, e.getX(), e.getY(), e.getZ(), v, w); }
+        @Override public void playLocalSound(double x, double y, double z, SoundEvent s, SoundSource o, float v, float w, boolean d) { heard(s, o, x, y, z, v, w); }
+    }
+    static void heard(SoundEvent s, SoundSource o, double x, double y, double z, float v, float w) { told("sound", s.getLocation().getPath(), o.ordinal(), x, y, z, v, w); }
+    /** What a tick gave off, a line each: numbers by their bits. */
+    static final StringBuilder told = new StringBuilder();
+    static void told(Object... what) {
+        for (Object o : what) told.append(o instanceof Double d ? Long.toUnsignedString(bits(d)) : o instanceof Float f ? Integer.toUnsignedString(Float.floatToIntBits(f + 0F)) : o.toString()).append(' ');
+        told.setCharAt(told.length() - 1, '\n');
     }
     static final class Quiet extends ClientPacketListener {
         Quiet() { super(null, null, null); }
-        @Override public void send(Packet<?> p) {}
+        @Override public void send(Packet<?> p) {
+            var b = new net.minecraft.network.RegistryFriendlyByteBuf(io.netty.buffer.Unpooled.buffer(), access);
+            coder.codec().encode(b, (Packet) p);
+            Object[] line = new Object[1 + b.readableBytes()];
+            line[0] = "packet"; for (int i = 1; i < line.length; i++) line[i] = b.readUnsignedByte();
+            told(line);
+        }
     }
     static final class Silent extends net.minecraft.client.sounds.SoundManager {
         Silent() { super(null); }
-        @Override public void play(net.minecraft.client.resources.sounds.SoundInstance s) {}
+        @Override public void play(net.minecraft.client.resources.sounds.SoundInstance s) {
+            Class<?> own = net.minecraft.client.resources.sounds.AbstractSoundInstance.class;
+            told("start", s.getLocation().getPath(), Vanilla.number(s, own, "volume"), Vanilla.number(s, own, "pitch"));
+        }
     }
 
     static Yard yard;
     static Quiet connection;
+    static net.minecraft.core.RegistryAccess access;
+    static net.minecraft.network.ProtocolInfo<net.minecraft.network.protocol.game.ServerGamePacketListener> coder;
     static MultiPlayerGameMode mode;
     static Holder<DimensionType> overworld, nether;
 
@@ -153,7 +181,8 @@ public final class DumpMovement {
         var data = new MultiPackResourceManager(PackType.SERVER_DATA, List.of(ServerPacksSource.createVanillaPackSource()));
         var layers = RegistryLayer.createRegistryAccess();
         var worldgen = RegistryDataLoader.load(data, layers.getAccessForLoading(RegistryLayer.WORLDGEN), RegistryDataLoader.WORLDGEN_REGISTRIES);
-        var access = layers.replaceFrom(RegistryLayer.WORLDGEN, worldgen).compositeAccess();
+        access = layers.replaceFrom(RegistryLayer.WORLDGEN, worldgen).compositeAccess();
+        coder = net.minecraft.network.protocol.game.GameProtocols.SERVERBOUND_TEMPLATE.bind(net.minecraft.network.RegistryFriendlyByteBuf.decorator(access));
         Class<?> mcc = Minecraft.class;
         var mc = Vanilla.blank(Minecraft.class);
         Vanilla.set(null, mcc, "instance", mc);
@@ -186,6 +215,58 @@ public final class DumpMovement {
         Vanilla.set(mc, mcc, "level", yard);
     }
 
+    // ---- which of the listed rules ran ----
+
+    /** The movement rules of `tools/client-list/list.tsv.gz`, and those vanilla came by since last asked. */
+    public static final class Ran {
+        static final List<String> rules = new ArrayList<>();
+        static final Map<String, Integer> number = new HashMap<>();
+        static final BitSet now = new BitSet();
+        static final Map<Object, Map<String, Integer>> ofBlock = new IdentityHashMap<>();
+        /** Called first thing by every listed function: `what` is the rule's name, or `block <word>` for one of each block's own. */
+        public static void at(String what, Object self) {
+            if (!what.startsWith("block ")) { Integer n = number.get(what); if (n != null) now.set(n); return; }
+            Integer n = ofBlock.computeIfAbsent(self, k -> new HashMap<>()).computeIfAbsent(what.substring(6), k -> number.getOrDefault("block " + BuiltInRegistries.BLOCK.getKey((Block) self).getPath() + " " + k, -1));
+            if (n >= 0) now.set(n);
+        }
+        /** Has every function the list names say that it ran. In a class of its own: the outer one starts Minecraft as it loads, too early to be told of its classes. */
+        public static void premain(String list, java.lang.instrument.Instrumentation on) throws Exception {
+            Map<String, Map<String, String>> watched = new HashMap<>();
+            try (var in = new BufferedReader(new InputStreamReader(new java.util.zip.GZIPInputStream(new FileInputStream(list))))) {
+                for (String l; (l = in.readLine()) != null; ) {
+                    String[] p = l.split("\t");
+                    if (!p[0].equals("movement rule")) continue;
+                    String name = p[1], owner = p[2].substring(0, p[2].lastIndexOf('.')), method = p[2].substring(p[2].lastIndexOf('.') + 1);
+                    if (name.startsWith("block ")) { String[] w = name.split(" "); name = w[0] + " " + w[1] + " " + w[2]; watched.computeIfAbsent(owner, k -> new HashMap<>()).put(method, "block " + w[2]); }
+                    else watched.computeIfAbsent(owner, k -> new HashMap<>()).put(method, name);
+                    Ran.number.put(name, Ran.rules.size()); Ran.rules.add(p[1]);
+                }
+            }
+            on.addTransformer(new java.lang.instrument.ClassFileTransformer() {
+                @Override public byte[] transform(ClassLoader l, String name, Class<?> c, java.security.ProtectionDomain d, byte[] was) {
+                    var methods = watched.get(name);
+                    if (methods == null) return null;
+                    try {
+                        var file = java.lang.classfile.ClassFile.of();
+                        var ran = java.lang.constant.ClassDesc.of("DumpMovement$Ran");
+                        var takes = java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/String;Ljava/lang/Object;)V");
+                        return file.transformClass(file.parse(was), (out, part) -> {
+                            if (!(part instanceof java.lang.classfile.MethodModel m) || m.code().isEmpty() || !methods.containsKey(m.methodName().stringValue()) || m.flags().has(java.lang.reflect.AccessFlag.SYNTHETIC)) { out.with(part); return; }
+                            String what = methods.get(m.methodName().stringValue());
+                            out.transformMethod(m, java.lang.classfile.MethodTransform.transformingCode(new java.lang.classfile.CodeTransform() {
+                                @Override public void atStart(java.lang.classfile.CodeBuilder b) {
+                                    b.ldc(what);
+                                    if (m.flags().has(java.lang.reflect.AccessFlag.STATIC)) b.aconst_null(); else b.aload(0);
+                                    b.invokestatic(ran, "at", takes);
+                                }
+                                @Override public void accept(java.lang.classfile.CodeBuilder b, java.lang.classfile.CodeElement e) { b.with(e); }
+                            }));
+                        });
+                    } catch (Throwable e) { e.printStackTrace(); return null; }
+                }
+            });
+        }
+    }
     // ---- the table ----
 
     static final Map<String, Integer> shapes = new LinkedHashMap<>();
@@ -247,10 +328,18 @@ public final class DumpMovement {
             if (s.isAir()) f |= 4096;
             for (Direction e : Direction.Plane.HORIZONTAL) if (s.isFaceSturdy(none, here, e)) f |= 8192 << e.get2DDataValue();
             if (s.is(BlockTags.FALL_DAMAGE_RESETTING)) f |= 1 << 17;
+            if (s.getRenderShape() == RenderShape.INVISIBLE) f |= 1 << 18;
+            if (s.isSolidRender(none, here)) f |= 1 << 19;
+            if (s.is(BlockTags.INSIDE_STEP_SOUND_BLOCKS)) f |= 1 << 20;
+            if (s.is(BlockTags.COMBINATION_STEP_SOUND_BLOCKS)) f |= 1 << 21;
+            if (s.is(BlockTags.CRYSTAL_SOUND_BLOCKS)) f |= 1 << 22;
+            if (s.is(BlockTags.FIRE) || s.is(Blocks.LAVA)) f |= 1 << 23;
             int does = b instanceof WebBlock ? 1 : b instanceof SweetBerryBushBlock ? 2 : b instanceof PowderSnowBlock ? 3 : b instanceof HoneyBlock ? 4
                 : b instanceof BubbleColumnBlock ? s.getValue(BubbleColumnBlock.DRAG_DOWN) ? 6 : 5 : b instanceof SlimeBlock ? 7 : b instanceof BedBlock ? 8
                 : b instanceof ScaffoldingBlock ? s.getValue(ScaffoldingBlock.DISTANCE) != 0 && s.getValue(ScaffoldingBlock.BOTTOM) ? 10 : 9
-                : s.is(Blocks.MOVING_PISTON) ? 11 : s.is(Blocks.WATER) ? 12 : 0;
+                : s.is(Blocks.MOVING_PISTON) ? 11 : s.is(Blocks.WATER) ? 12
+                : b instanceof HayBlock ? 13 : b instanceof PointedDripstoneBlock && s.getValue(PointedDripstoneBlock.TIP_DIRECTION) == Direction.UP && s.getValue(PointedDripstoneBlock.THICKNESS) == DripstoneThickness.TIP ? 14
+                : b instanceof RedStoneOreBlock ? s.getValue(RedStoneOreBlock.LIT) ? 16 : 15 : b instanceof NetherPortalBlock ? 17 : b instanceof LavaCauldronBlock ? 18 : 0;
             FluidState w = s.getFluidState();
             int fluid = w.isEmpty() ? 0 : (w.is(net.minecraft.tags.FluidTags.WATER) ? 1 : 2) | (w.hasProperty(net.minecraft.world.level.material.FlowingFluid.FALLING) && w.getValue(net.minecraft.world.level.material.FlowingFluid.FALLING) ? 4 : 0) | w.getAmount() << 3;
             int now = alike.computeIfAbsent(shape(c, dx, dz) + "," + f + "," + does + "," + fluid + "," + sway + "," + Float.floatToIntBits(b.getFriction()) + "," + Float.floatToIntBits(b.getSpeedFactor()) + "," + Float.floatToIntBits(b.getJumpFactor()), k -> alike.size());
@@ -273,7 +362,7 @@ public final class DumpMovement {
 
     // ---- the questions ----
 
-    static final int MAYFLY = 1, FLYING = 2, ELYTRA = 4, GLIDING = 8, BOOTS = 16, BLIND = 32, SLOW_FALL = 64, DOLPHIN = 128, WEAVING = 256, HOT = 512, USING = 1024, HUNGRY = 2048, SPRINTING = 4096, ALWAYS_FLIES = 8192, AUTO_JUMP = 16384, BORDER = 32768, LACKS = 65536;
+    static final int MAYFLY = 1, FLYING = 2, ELYTRA = 4, GLIDING = 8, BOOTS = 16, BLIND = 32, SLOW_FALL = 64, DOLPHIN = 128, WEAVING = 256, HOT = 512, USING = 1024, HUNGRY = 2048, SPRINTING = 4096, ALWAYS_FLIES = 8192, AUTO_JUMP = 16384, BORDER = 32768, LACKS = 65536, BURNS = 1 << 17, RAINS = 1 << 18, QUEASY = 1 << 19, BREATHES = 1 << 20, SAFE = 1 << 21;
     static final int UP = 1, DOWN = 2, LEFT = 4, RIGHT = 8, JUMP = 16, SNEAK = 32, SPRINT = 64, LOOKS = 128;
 
     static long seed;
@@ -284,7 +373,9 @@ public final class DumpMovement {
     static final List<Block> odd = List.of(Blocks.WATER, Blocks.WATER, Blocks.LAVA, Blocks.ICE, Blocks.BLUE_ICE, Blocks.SLIME_BLOCK, Blocks.HONEY_BLOCK, Blocks.SOUL_SAND, Blocks.COBWEB, Blocks.LADDER, Blocks.VINE, Blocks.SCAFFOLDING,
         Blocks.POWDER_SNOW, Blocks.BUBBLE_COLUMN, Blocks.OAK_STAIRS, Blocks.STONE_SLAB, Blocks.OAK_FENCE, Blocks.COBBLESTONE_WALL, Blocks.SNOW, Blocks.WHITE_CARPET, Blocks.OAK_TRAPDOOR, Blocks.RED_BED, Blocks.BAMBOO, Blocks.POINTED_DRIPSTONE,
         Blocks.SWEET_BERRY_BUSH, Blocks.STONE, Blocks.OAK_FENCE_GATE, Blocks.CHEST, Blocks.LILY_PAD, Blocks.HOPPER);
-    static BlockState any(Random r) {
+    /** Every state of the blocks the list has a rule for. */
+    static final List<BlockState> ruled = new ArrayList<>();
+    static BlockState any(Random r) { if (r.nextInt(3) == 0) return ruled.get(r.nextInt(ruled.size()));
         if (r.nextInt(3) == 0) return Blocks.STONE.defaultBlockState();
         var states = (r.nextBoolean() ? odd.get(r.nextInt(odd.size())) : kinds.get(r.nextInt(kinds.size()))).getStateDefinition().getPossibleStates();
         return states.get(r.nextInt(states.size()));
@@ -339,20 +430,24 @@ public final class DumpMovement {
             for (int b : new int[] { BOOTS, SPRINTING, HOT, AUTO_JUMP }) if (r.nextInt(5) == 0) f |= b;
             for (int b : new int[] { BLIND, SLOW_FALL, DOLPHIN, WEAVING, USING, HUNGRY }) if (r.nextInt(14) == 0) f |= b;
         }
+        for (int b : new int[] { BURNS, RAINS, QUEASY, BREATHES, SAFE }) if (!plain && r.nextInt(12) == 0) f |= b;
         if (!plain && r.nextInt(12) == 0) f |= BORDER;
         if (!plain && r.nextInt(12) == 0) f |= LACKS;
         int jump = plain || r.nextInt(8) > 0 ? -1 : r.nextInt(5), lift = plain || r.nextInt(14) > 0 ? -1 : r.nextInt(5);
         boolean strange = !plain && r.nextInt(4) == 0;
-        double[] a = { 0.1F, 0.3, 0.6, 0.08, 0.42F, 0, 0, 1 };
-        if (strange) a = new double[] { r.nextDouble() * 0.4, r.nextDouble(), r.nextDouble() * 1.6, r.nextDouble() * 0.12, r.nextDouble(), r.nextDouble(), r.nextDouble(), r.nextInt(3) > 0 ? 1 : 0.2 + r.nextDouble() * 2 };
+        double[] a = { 0.1F, 0.3, 0.6, 0.08, 0.42F, 0, 0, 1, 3, 1, 0, 1 };
+        if (strange) a = new double[] { r.nextDouble() * 0.4, r.nextDouble(), r.nextDouble() * 1.6, r.nextDouble() * 0.12, r.nextDouble(), r.nextDouble(), r.nextDouble(), r.nextInt(3) > 0 ? 1 : 0.2 + r.nextDouble() * 2, r.nextDouble() * 12 - 2, r.nextDouble() * 3, r.nextInt(4), r.nextDouble() * 2 };
         else if (!plain && r.nextInt(4) == 0) a[6] = (1 + r.nextInt(3)) / 3.0;
         float wing = strange ? r.nextFloat() * 0.2F : 0.05F;
         double px = x0 + 1 + r.nextDouble() * (nx - 2), py = y0 + (r.nextInt(3) == 0 ? 1 + r.nextInt(5) : 1 + r.nextDouble() * 8), pz = z0 + 1 + r.nextDouble() * (nz - 2);
         double v = r.nextInt(3) == 0 ? 1.2 : 0.2, vx = plain ? 0 : (r.nextDouble() - 0.5) * v, vy = plain ? 0 : (r.nextDouble() - 0.6) * v, vz = plain ? 0 : (r.nextDouble() - 0.5) * v;
-        o.writeInt(f); o.writeByte(jump); o.writeByte(lift);
+        int air = r.nextInt(4) == 0 ? r.nextInt(30) - 19 : 300;
+        float fell = r.nextInt(3) == 0 ? r.nextFloat() * 60 : r.nextInt(3) == 0 ? r.nextFloat() * 8 : 0;
+        o.writeInt(f); o.writeShort(air); o.writeByte(jump); o.writeByte(lift);
         for (double d : a) o.writeDouble(d);
         o.writeFloat(wing);
         for (double d : new double[] { px, py, pz, vx, vy, vz }) o.writeDouble(d);
+        o.writeFloat(fell);
 
         mc.options.autoJump().set((f & AUTO_JUMP) != 0);
         var border = yard.getWorldBorder();
@@ -368,9 +463,15 @@ public final class DumpMovement {
         var me = new LocalPlayer(mc, yard, connection, new StatsCounter(), new ClientRecipeBook(), false, false) {
             @Override public boolean isSpectator() { return false; }
         };
+        me.setId(7);
+        me.getRandom().setSeed(from); yard.random.setSeed(from + 1);
+        ((List<?>) Vanilla.get(me, LocalPlayer.class, "ambientSoundHandlers")).clear();
+        me.setAirSupply(air); me.fallDistance = fell;
+        if ((f & BURNS) != 0) me.setSharedFlagOnFire(true);
+        yard.rains = (f & RAINS) != 0;
         me.input = new KeyboardInput(mc.options);
         Vanilla.set(mc, Minecraft.class, "player", me); Vanilla.set(mc, Minecraft.class, "cameraEntity", me);
-        var had = List.of(Attributes.MOVEMENT_SPEED, Attributes.SNEAKING_SPEED, Attributes.STEP_HEIGHT, Attributes.GRAVITY, Attributes.JUMP_STRENGTH, Attributes.MOVEMENT_EFFICIENCY, Attributes.WATER_MOVEMENT_EFFICIENCY, Attributes.SCALE);
+        var had = List.of(Attributes.MOVEMENT_SPEED, Attributes.SNEAKING_SPEED, Attributes.STEP_HEIGHT, Attributes.GRAVITY, Attributes.JUMP_STRENGTH, Attributes.MOVEMENT_EFFICIENCY, Attributes.WATER_MOVEMENT_EFFICIENCY, Attributes.SCALE, Attributes.SAFE_FALL_DISTANCE, Attributes.FALL_DAMAGE_MULTIPLIER, Attributes.OXYGEN_BONUS, Attributes.BURNING_TIME);
         for (int i = 0; i < a.length; i++) me.getAttribute(had.get(i)).setBaseValue(a[i]);
         me.getAbilities().mayfly = (f & MAYFLY) != 0; me.getAbilities().flying = (f & FLYING) != 0; me.getAbilities().setFlyingSpeed(wing);
         if ((f & ELYTRA) != 0) me.getInventory().armor.set(2, new ItemStack(Items.ELYTRA));
@@ -384,7 +485,10 @@ public final class DumpMovement {
         if ((f & SLOW_FALL) != 0) has.put(MobEffects.SLOW_FALLING, new MobEffectInstance(MobEffects.SLOW_FALLING, -1));
         if ((f & DOLPHIN) != 0) has.put(MobEffects.DOLPHINS_GRACE, new MobEffectInstance(MobEffects.DOLPHINS_GRACE, -1));
         if ((f & WEAVING) != 0) has.put(MobEffects.WEAVING, new MobEffectInstance(MobEffects.WEAVING, -1));
+        if ((f & QUEASY) != 0) has.put(MobEffects.CONFUSION, new MobEffectInstance(MobEffects.CONFUSION, -1));
+        if ((f & BREATHES) != 0) has.put(MobEffects.WATER_BREATHING, new MobEffectInstance(MobEffects.WATER_BREATHING, -1));
         me.setPos(px, py, pz); me.setDeltaMovement(vx, vy, vz);
+        me.getAbilities().invulnerable = (f & SAFE) != 0;
         if ((f & SPRINTING) != 0) me.setSprinting(true);
         if ((f & GLIDING) != 0) me.startFallFlying();
 
@@ -392,6 +496,7 @@ public final class DumpMovement {
         int keys = 0;
         long hash = 0xcbf29ce484222325L;
         var said = new ByteArrayOutputStream(); var s = new DataOutputStream(said);
+        told.setLength(0); Ran.now.clear();
         o.writeShort(ticks);
         for (int t = 0; t < ticks; t++) {
             boolean looks = t == 0 || r.nextInt(6) == 0;
@@ -408,12 +513,18 @@ public final class DumpMovement {
             Vec3 at = me.position(), d = me.getDeltaMovement();
             int is = (me.onGround() ? 1 : 0) | (me.horizontalCollision ? 2 : 0) | (me.isSprinting() ? 4 : 0) | (me.isSwimming() ? 8 : 0) | (me.isCrouching() ? 16 : 0) | (me.getAbilities().flying ? 32 : 0) | (me.isFallFlying() ? 64 : 0) | (me.isInWater() ? 128 : 0)
                 | (me.isUnderWater() ? 256 : 0) | (me.onClimbable() ? 512 : 0) | me.getPose().ordinal() << 10;
-            long[] words = { bits(at.x), bits(at.y), bits(at.z), bits(d.x), bits(d.y), bits(d.z), is, Float.floatToIntBits(me.fallDistance) & 0xffffffffL };
+            long[] words = { bits(at.x), bits(at.y), bits(at.z), bits(d.x), bits(d.y), bits(d.z), is, Float.floatToIntBits(me.fallDistance) & 0xffffffffL, two(me.bob, me.walkDist), two(me.xBob, me.yBob), two(me.spinningEffectIntensity, me.getSwimAmount(1)), two(me.getWaterVision(), me.getAirSupply()), me.getRemainingFireTicks() + 1000 };
+            byte[] gave = told.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            told.setLength(0);
+            for (byte c : gave) hash = (hash ^ (c & 255)) * 0x100000001b3L;
+            if (whole) { s.writeInt(gave.length); s.write(gave); }
             for (long w : words) { hash = (hash ^ w) * 0x100000001b3L; if (whole) s.writeLong(w); }
         }
         o.writeLong(hash);
+        o.writeShort(Ran.now.cardinality()); for (int i = Ran.now.nextSetBit(0); i >= 0; i = Ran.now.nextSetBit(i + 1)) o.writeShort(i);
         o.write(said.toByteArray());
     }
+    static long two(float a, float b) { return (long) Float.floatToIntBits(a + 0F) << 32 | Float.floatToIntBits(b + 0F) & 0xffffffffL; }
     /** Nothing tells the two zeroes apart. */
     static long bits(double v) { return Double.doubleToLongBits(v + 0.0); }
 
@@ -424,12 +535,14 @@ public final class DumpMovement {
         var body = new ByteArrayOutputStream(); var b = new DataOutputStream(body);
         int n = 0;
         var stone = Blocks.STONE.defaultBlockState();
+        for (Block one : kinds) if (Ran.number.keySet().stream().anyMatch(k -> k.startsWith("block " + BuiltInRegistries.BLOCK.getKey(one).getPath() + " "))) { ruled.addAll(one.getStateDefinition().getPossibleStates()); for (int go = 0, goes = !whole ? 1 : !(one instanceof BedBlock) && Ran.number.containsKey("block " + BuiltInRegistries.BLOCK.getKey(one).getPath() + " fallOn") ? 1500 : 60; go < goes; go++, n++) ask(b, r, List.of(stone, one.defaultBlockState()), go < 20 ? ticks : 12, false, whole); }
         for (int i = 0; every > 0 && i < all.size(); i += every) { ask(b, r, List.of(stone, all.get(i)), ticks, (i & 1) == 0, whole); n++; }
         for (int i = 0; i < mixed; i++) {
             var palette = new ArrayList<BlockState>(); for (int k = 2 + r.nextInt(6); k > 0; k--) palette.add(any(r));
             ask(b, r, palette, ticks, false, whole); n++;
         }
-        o.writeInt(n); o.writeByte(whole ? 1 : 0); o.write(body.toByteArray());
+        o.writeInt(n); o.writeByte(whole ? 1 : 0);
+        o.writeShort(Ran.rules.size()); for (String rule : Ran.rules) o.writeUTF(rule); o.write(body.toByteArray());
         return bytes.toByteArray();
     }
 
