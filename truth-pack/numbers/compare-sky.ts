@@ -162,7 +162,8 @@ export function compareSky(said: Buffer, answered: Buffer, report: Report, jar: 
     const at = [8.5, m.y, 8.5];
     const world = (corner: number, away: V, how = "fs_opaque"): V => land.run[how]!(land.run.vs_main!({ ...corners[corner]!, pos: add(at, away) }), true) ?? [0, 0, 0, 0];
     for (const sk of [0, 2, 5, 8, 12, 15]) for (const bl of [0, 2, 5, 8, 12, 15]) {
-      const theirs = [0, 1, 2].map((i) => m.light[(sk * 16 + bl) * 3 + i]! / 255), ours = world(sk * 16 + bl, [0, 0, 0]);
+      // `minecraft_sample_lightmap` blends between texels, and level n is where texel n-1 meets texel n; entities and particles fetch whole ones.
+      const theirs = [0, 1, 2].map((i) => [sk, Math.max(0, sk - 1)].reduce((sum, y) => sum + m.light[(y * 16 + bl) * 3 + i]! + m.light[(y * 16 + Math.max(0, bl - 1)) * 3 + i]!, 0) / 1020), ours = world(sk * 16 + bl, [0, 0, 0]);
       if (m.landFog[0]! >= 0) check("light", "light (LightTexture.updateLightTexture)", off(ours.slice(0, 3), theirs) <= LIGHT, () => `sky ${sk} block ${bl}: true ${rgb(theirs)} ours ${rgb(ours)}`);
     }
     if (m.about === "clear" && m.time === 6000) {
