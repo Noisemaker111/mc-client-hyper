@@ -100,6 +100,8 @@ final class Stage extends ClientLevel {
     boolean particles;
     @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (fallen != null) fallen.add(new Object[] { o, a, b, c, d, e, f }); if (particles) super.addParticle(o, a, b, c, d, e, f); }
     @Override public void addParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addParticle(o, z, a, b, c, d, e, f); }
+    /** What flies about bumps into the blocks that stand there. */
+    @Override public net.minecraft.world.level.BlockGetter getChunkForCollisions(int x, int z) { return particles && !real ? this : super.getChunkForCollisions(x, z); }
     @Override public void addAlwaysVisibleParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, a, b, c, d, e, f); }
     @Override public void addAlwaysVisibleParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, z, a, b, c, d, e, f); }
     @Override public void playSeededSound(Player p, double x, double y, double z, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
