@@ -40,7 +40,8 @@ pub const ENTITY_TYPE_PHANTOM: i32 = 76
 pub const ENTITY_TYPE_PIGLIN: i32 = 78
 pub const ENTITY_TYPE_PIGLIN_BRUTE: i32 = 79
 pub const ENTITY_TYPE_PILLAGER: i32 = 80
-priv const ITEM_CROSSBOW: u16 = 1_192u16
+/// A held crossbow as the entity carries it: `40_000 + item id` (`items.json`).
+pub const CROSSBOW_STATE: u16 = 41_192u16
 pub const ENTITY_TYPE_POLAR_BEAR: i32 = 81
 pub const ENTITY_TYPE_RABBIT: i32 = 84
 pub const ENTITY_TYPE_RAVAGER: i32 = 85
@@ -674,7 +675,7 @@ priv fn emit_slime_or_phantom(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: R
 
 /// Emits Illagers (`Pillager`, `Vindicator`, `Evoker`, `Witch`) or `Piglin`/`PiglinBrute` or `ArmorStand`.
 /// @derived net/minecraft/client/model/IllagerModel & PiglinModel & ArmorStandModel
-priv fn emit_humanoid_extra(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+priv fn emit_humanoid_extra(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8, reg: BakedRegistry) -> u64 {
     let et = ent.entity_type
     let is_illager_or_witch = et == ENTITY_TYPE_PILLAGER || et == ENTITY_TYPE_VINDICATOR || et == ENTITY_TYPE_EVOKER || et == ENTITY_TYPE_WITCH
     let p = extra_root_pose(ent, if is_illager_or_witch { 0.9375f32 } else { 1.0f32 })
@@ -719,12 +720,22 @@ priv fn emit_humanoid_extra(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Rem
     let q = emit_box_list(mut verts, mut inds, p, body_boxes, sx, sy, sky8, blk8)
     if et == ENTITY_TYPE_PILLAGER {
         // `IllagerModel.createBodyLayer`: `right_arm`/`left_arm` at `texOffs(40, 46)` (Pillager holds crossbow).
-        if ent.main_item == ITEM_CROSSBOW {
+        if ent.item_state == CROSSBOW_STATE {
             // `AnimationUtils.animateCrossbowHold`: both arms level, the off hand reaching across.
             // @derived net/minecraft/client/model/AnimationUtils.animateCrossbowHold
             let head_y = (ent.head_yaw_deg - ent.yaw_deg) * 0.0174532925f32
             let right = p.mul(Pose4.translation(-5.0f32 / 16.0f32, 2.0f32 / 16.0f32, 0.0f32)).mul(Pose4.rot_y(-0.3f32 + head_y)).mul(Pose4.rot_x(-1.4707963f32))
             let left = p.mul(Pose4.translation(5.0f32 / 16.0f32, 2.0f32 / 16.0f32, 0.0f32)).mul(Pose4.rot_y(0.6f32 + head_y)).mul(Pose4.rot_x(-1.5f32))
+            let shown = reg.resolve_item_state(ent.item_state)
+            if shown >= 30_000u16 {
+                // `ItemInHandLayer.renderArmWithItem` with the crossbow's own `thirdperson_righthand`.
+                // @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer.renderArmWithItem
+                let held = right.mul(Pose4.rot_x(-1.5707964f32)).mul(Pose4.rot_y(3.1415927f32))
+                    .mul(Pose4.translation(1.0f32 / 16.0f32, 0.125f32, -0.625f32))
+                    .apply_item_transform(reg.tp_crossbow_transform)
+                    .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+                q += emit_item_model_generator_mesh(held, (shown - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
+            }
             q += emit_extra_uv_box(mut verts, mut inds, right, [40, 46, -3, -2, -2, 4, 12, 4], sx, sy, sky8, blk8, false)
             q += emit_extra_uv_box(mut verts, mut inds, left, [40, 46, -1, -2, -2, 4, 12, 4], sx, sy, sky8, blk8, true)
         } else {
@@ -1304,7 +1315,7 @@ pub fn append_first_person_mainhand_shield(
 /// Appends GPU geometry for tracked Vanilla 1.21.1 extra mobs (Sniffer, Camel, Armadillo, Slime,
 /// Phantom, Ravager, Illagers, ArmorStand, Piglin/Brute, Hoglin, Guardian/Elder, Shulker, etc.).
 /// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.render
-pub fn append_extra_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
+pub fn append_extra_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(found) = world.entities.lookup(keys[i]) else { continue }
@@ -1327,7 +1338,7 @@ pub fn append_extra_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
         } else if et == ENTITY_TYPE_ARMOR_STAND || et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE
             || et == ENTITY_TYPE_PILLAGER || et == ENTITY_TYPE_VINDICATOR || et == ENTITY_TYPE_EVOKER || et == ENTITY_TYPE_WITCH
         {
-            emit_humanoid_extra(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
+            emit_humanoid_extra(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8, reg)
         } else {
             emit_other_extra_mob(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
         }
