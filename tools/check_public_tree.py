@@ -35,6 +35,7 @@ ORIGINAL_JDK_TOOLS = {
     "tools/dump-entity-models/DumpEntityModels.java",
     "tools/dump-fluid-states/DumpFluidStates.java",
     "tools/dump-light/DumpLight.java",
+    "tools/dump-layers/DumpLayers.java",
     "tools/dump-sounds/DumpSounds.java",
     "tools/JavaBlockStateFacts.java",
     "tools/GenBlockFacts.java",

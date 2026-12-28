@@ -1,0 +1,35 @@
+namespace voxel_client
+
+test "a moving texture blends as vanilla's does and keeps the first frame's alpha" {
+    // `mix`: 1/3 of the way from 10 to 25 is 15, from 255 to 0 is 170, both cut down to whole numbers.
+    let from: Vec<u8> = [10u8, 255u8, 0u8, 200u8]
+    let to: Vec<u8> = [25u8, 0u8, 1u8, 90u8]
+    let out: Vec<u8> = []
+    mix_frames(from.view_of(), to.view_of(), 1u32, 3u32, mut out)
+    assert out[1u64] == 170u8 || out[1u64] == 169u8
+    assert out[2u64] == 0u8
+    assert out[3u64] == 200u8
+}
+
+test "a tile shared by a sharp block and a mipped one is copied for the sharp one" {
+    let layers = expand_runs(STATE_LAYER_RUNS)
+    assert layers.len() == VANILLA_BLOCK_STATE_COUNT
+    assert layers[STATE_STONE.to_u64()] == BLOCK_LAYER_SOLID && layers[STATE_OAK_LEAVES.to_u64()] == BLOCK_LAYER_CUTOUT_MIPPED
+    assert layers[STATE_GLASS.to_u64()] == BLOCK_LAYER_CUTOUT && layers[STATE_ICE.to_u64()] == BLOCK_LAYER_TRANSLUCENT
+
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let grass = reg.model_for_state(STATE_SHORT_GRASS).tile_up
+    let stone = reg.model_for_state(STATE_STONE).tile_up
+    let jar = make_test_jar_bytes()
+    let opts = jar_zip_options()
+    let .Ok(archive) = try zip.Archive.from_bytes_with(jar.view_of(), opts) else { assert false; return }
+    let scratch = zip.DecodeScratch.new()
+    let png: Vec<u8> = []
+    let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png)
+    packer.next_tile = 1_500u32
+    reg.models[reg.state_to_model[STATE_SHORT_GRASS.to_u64()].to_u64()].tile_up = stone
+    let sharp = reg.sharp_tiles(mut packer)
+    let own = reg.model_for_state(STATE_SHORT_GRASS).tile_up
+    assert own != stone && sharp[own.to_u64()] && !sharp[stone.to_u64()] && sharp[grass.to_u64()]
+}

@@ -16,20 +16,26 @@ priv fn mip_channel(src: [u8], at: [u64; 4], ch: u64, see_through: bool) -> u8 {
     (std.f64.pow((sum / 4.0f32).to_f64(), 0.45454545454545453f64) * 255.0f64).to_u32().to_u8()
 }
 
-/// The 16x16 slot for one 16x16 RGBA tile. `unmipped` textures (vanilla's plain `cutout` cubes) get alpha 1 in level 1,
+/// The 16x16 slot for one 16x16 RGBA tile. `unmipped` textures (`sharp_tiles`) get alpha 1 in level 1,
 /// which tells the shader to keep sampling level 0.
 /// @derived net/minecraft/client/renderer/texture/MipmapGenerator.generateMipLevels
-pub fn mip_slot(tile: [u8], unmipped: bool) -> Vec<u8> {
+pub fn mip_slot(tile: [u8], unmipped: bool) -> Vec<u8> { mip_slot_of(tile, unmipped, has_clear_texel(tile)) }
+
+/// @derived net/minecraft/client/renderer/texture/MipmapGenerator.hasTransparentPixel
+pub fn has_clear_texel(tile: [u8]) -> bool {
+    for i in 0u64..256u64 { if tile[i * 4u64 + 3u64] == 0u8 { return true } }
+    false
+}
+
+/// `mip_slot` for one frame of a strip: whether it is see-through is asked of the whole strip.
+/// @derived net/minecraft/client/renderer/texture/MipmapGenerator.generateMipLevels
+pub fn mip_slot_of(tile: [u8], unmipped: bool, see_through: bool) -> Vec<u8> {
     let slot: Vec<u8> = Vec.filled<u8>(1_024u64, 0u8)
     if unmipped {
         for y in 0u64..8u64 {
             for x in 0u64..8u64 { slot[(y * 16u64 + x) * 4u64 + 3u64] = 1u8 }
         }
         return slot
-    }
-    let see_through = false
-    for i in 0u64..256u64 {
-        if tile[i * 4u64 + 3u64] == 0u8 { see_through = true }
     }
     let level: Vec<u8> = Vec.with_capacity(1_024u64)
     for i in 0u64..1_024u64 { level.push(tile[i]) }
@@ -54,4 +60,72 @@ pub fn mip_slot(tile: [u8], unmipped: bool) -> Vec<u8> {
         size = size / 2u64
     }
     slot
+}
+
+priv const USED_SHARP: u8 = 1u8
+priv const USED_MIPPED: u8 = 2u8
+
+/// The tiles that keep their full detail however far away they are: whatever vanilla draws in its `cutout` layer. A tile that such a block shares with one of another layer is given to it as a second copy.
+/// @derived net/minecraft/client/renderer/ItemBlockRenderTypes.getChunkRenderType & net/minecraft/client/renderer/RenderType.cutout
+pub fn BakedRegistry.sharp_tiles(mut reg: BakedRegistry, mut packer: DynamicAtlasPacker) -> Vec<bool> {
+    let layers = expand_runs(STATE_LAYER_RUNS)
+    let models: Vec<u8> = Vec.filled<u8>(reg.models.len(), 0u8)
+    for s in 0u64..layers.len() {
+        if s >= reg.state_to_model.len() { break }
+        let m = reg.state_to_model[s].to_u64()
+        models[m] = models[m] | (if layers[s] == BLOCK_LAYER_CUTOUT { USED_SHARP } else { USED_MIPPED })
+    }
+    let used: Vec<u8> = Vec.filled<u8>(ATLAS_MAX_TILES.to_u64(), 0u8)
+    for m in 0u64..models.len() {
+        if models[m] == 0u8 { continue }
+        let tiles = reg.model_tiles(m)
+        for i in 0u64..tiles.len() { if tiles[i].to_u64() < used.len() { used[tiles[i].to_u64()] = used[tiles[i].to_u64()] | models[m] } }
+    }
+    let copies: Vec<u32> = Vec.filled<u32>(used.len(), 0u32)
+    for t in 1u64..used.len() {
+        if used[t] == (USED_SHARP | USED_MIPPED) { copies[t] = packer.copy_tile(t.to_u32()) }
+    }
+    for m in 0u64..models.len() { if models[m] == USED_SHARP { reg.retile_model(m, copies.view_of()) } }
+
+    let sharp: Vec<bool> = Vec.filled<bool>(ATLAS_MAX_TILES.to_u64(), false)
+    for t in 0u64..used.len() {
+        if used[t] == USED_SHARP { sharp[t] = true }
+        if copies[t] != 0u32 { sharp[copies[t].to_u64()] = true }
+    }
+    sharp
+}
+
+priv fn BakedRegistry.model_tiles(reg: BakedRegistry, m: u64) -> Vec<u32> {
+    let model = reg.models[m]
+    let out: Vec<u32> = [model.tile_up, model.tile_down, model.tile_east, model.tile_west, model.tile_south, model.tile_north, model.overlay_side_tile]
+    for e in model.elem_start.to_u64()..(model.elem_start + model.elem_count).to_u64() {
+        let el = reg.elements[e]
+        for f in [el.f_up, el.f_down, el.f_east, el.f_west, el.f_south, el.f_north] { if f.present { out.push(f.tile_id) } }
+    }
+    out
+}
+
+priv fn copied(copies: [u32], tile: u32) -> u32 {
+    if tile.to_u64() < copies.len() && copies[tile.to_u64()] != 0u32 { copies[tile.to_u64()] } else { tile }
+}
+
+priv fn BakedRegistry.retile_model(mut reg: BakedRegistry, m: u64, copies: [u32]) {
+    let model = reg.models[m]
+    model.tile_up = copied(copies, model.tile_up)
+    model.tile_down = copied(copies, model.tile_down)
+    model.tile_east = copied(copies, model.tile_east)
+    model.tile_west = copied(copies, model.tile_west)
+    model.tile_south = copied(copies, model.tile_south)
+    model.tile_north = copied(copies, model.tile_north)
+    for e in model.elem_start.to_u64()..(model.elem_start + model.elem_count).to_u64() {
+        let el = reg.elements[e]
+        el.f_up.tile_id = copied(copies, el.f_up.tile_id)
+        el.f_down.tile_id = copied(copies, el.f_down.tile_id)
+        el.f_east.tile_id = copied(copies, el.f_east.tile_id)
+        el.f_west.tile_id = copied(copies, el.f_west.tile_id)
+        el.f_south.tile_id = copied(copies, el.f_south.tile_id)
+        el.f_north.tile_id = copied(copies, el.f_north.tile_id)
+        reg.elements[e] = el
+    }
+    reg.models[m] = model
 }
