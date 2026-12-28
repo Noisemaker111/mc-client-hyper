@@ -68,8 +68,9 @@ export function compareSky(said: Buffer, answered: Buffer, report: Report, jar: 
 
   const count = s.i32();
   for (let n = 0; n < count; n++) {
+    const [about, exactly] = s.utf().split(" | ");
     const m: Moment = {
-      about: s.utf(), dimension: s.utf(), biome: s.utf(), time: s.i32(), rain: s.f32(), thunder: s.f32(), y: s.f32(), yaw: s.f32(), pitch: s.f32(), chunks: s.u8(),
+      about: about!, dimension: s.utf(), biome: s.utf(), time: s.i32(), rain: s.f32(), thunder: s.f32(), y: s.f32(), yaw: s.f32(), pitch: s.f32(), chunks: s.u8(),
       sky: v3(), clouds: v3(), fog: v3(), foggy: s.u8() === 1, skyFog: [s.f32(), s.f32(), s.u8()], landFog: [s.f32(), s.f32(), s.u8()],
       sunrise: [...v3(), s.f32()], angle: s.f32() / TURN, stars: s.f32(), phase: s.u8(), light: said.subarray(s.at, (s.at += 768)),
     };
@@ -78,7 +79,7 @@ export function compareSky(said: Buffer, answered: Buffer, report: Report, jar: 
 
     const daily = /^(clear|rain|rain starting|thunder)$/.test(m.about);
     const thing = m.about.startsWith("biome") ? `${m.biome}${m.about.slice(5)}` : `${m.about}, ${m.dimension}${daily ? `, ${m.time}` : ""}`;
-    const when = `${m.time} ticks, ${m.biome}, ${m.about}, eye at ${m.y} looking ${m.yaw}/${m.pitch}, ${m.chunks} chunks`;
+    const when = `${m.time} ticks, ${m.biome}, ${m.about}${exactly ? `, ${exactly}` : ""}, eye at ${m.y} looking ${m.yaw}/${m.pitch}, ${m.chunks} chunks`;
     // What the eye is in decides first, then what the viewer is under.
     const eye = m.about.match(/water|lava|powder snow/)?.[0] ?? m.about.match(/^eye in air, (.*)|^(boss .*)/)?.slice(1).find(Boolean) ?? "";
     const where = `${m.dimension}${eye ? `, ${eye}` : ""}`;
