@@ -977,60 +977,6 @@ priv fn multipart_connects_to_neighbor(self_kind: u8, nb_m: BakedBlockModel) -> 
     false
 }
 
-/// Resolves active `MultipartProps` for `(bx, by, bz)`: preserves explicit state-ID connection
-/// bits when present, and falls back to live neighbor attachment (`IronBarsBlock` / `FenceBlock` / `WallBlock`)
-/// when all directional state properties are unconnected default (`false`/`none`).
-/// @derived net/minecraft/world/level/block/IronBarsBlock.getStateForPlacement & assets/minecraft/blockstates/iron_bars.json
-priv fn resolve_multipart_props_with_neighbors(
-    job: SectionMeshJob,
-    reg: BakedRegistry,
-    m: BakedBlockModel,
-    raw_st: u16,
-    bx: i64, by: i64, bz: i64,
-) -> MultipartProps {
-    let props = decode_multipart_props(m, raw_st)
-    if m.multipart_kind == MP_FENCE || m.multipart_kind == MP_PANE_OR_BARS {
-        if props.north == "true" || props.south == "true" || props.east == "true" || props.west == "true" {
-            return props
-        }
-        let cn = multipart_connects_to_neighbor(m.multipart_kind, reg.model_for_state(section_job_get_state(job, bx, by, bz - 1)))
-        let cs = multipart_connects_to_neighbor(m.multipart_kind, reg.model_for_state(section_job_get_state(job, bx, by, bz + 1)))
-        let ce = multipart_connects_to_neighbor(m.multipart_kind, reg.model_for_state(section_job_get_state(job, bx + 1, by, bz)))
-        let cw = multipart_connects_to_neighbor(m.multipart_kind, reg.model_for_state(section_job_get_state(job, bx - 1, by, bz)))
-        return MultipartProps {
-            north: if cn { "true" } else { "false" },
-            south: if cs { "true" } else { "false" },
-            east: if ce { "true" } else { "false" },
-            west: if cw { "true" } else { "false" },
-            up: "true",
-            down: "false",
-        }
-    }
-    if m.multipart_kind == MP_WALL {
-        if props.north != "none" || props.south != "none" || props.east != "none" || props.west != "none" {
-            return props
-        }
-        let cn = multipart_connects_to_neighbor(MP_WALL, reg.model_for_state(section_job_get_state(job, bx, by, bz - 1)))
-        let cs = multipart_connects_to_neighbor(MP_WALL, reg.model_for_state(section_job_get_state(job, bx, by, bz + 1)))
-        let ce = multipart_connects_to_neighbor(MP_WALL, reg.model_for_state(section_job_get_state(job, bx + 1, by, bz)))
-        let cw = multipart_connects_to_neighbor(MP_WALL, reg.model_for_state(section_job_get_state(job, bx - 1, by, bz)))
-        let above_m = reg.model_for_state(section_job_get_state(job, bx, by + 1, bz))
-        let tall = above_m.is_opaque_occluder || above_m.multipart_kind == MP_WALL
-        let straight_ns = cn && cs && !ce && !cw
-        let straight_ew = ce && cw && !cn && !cs
-        let raise_up = !(straight_ns || straight_ew) || above_m.multipart_kind == MP_WALL
-        return MultipartProps {
-            north: if !cn { "none" } else if tall { "tall" } else { "low" },
-            south: if !cs { "none" } else if tall { "tall" } else { "low" },
-            east: if !ce { "none" } else if tall { "tall" } else { "low" },
-            west: if !cw { "none" } else if tall { "tall" } else { "low" },
-            up: if raise_up { "true" } else { "false" },
-            down: "false",
-        }
-    }
-    props
-}
-
 /// Emits one Mojang JSON `BakedElement` cuboid with full element-level & blockstate `(x, y)`
 /// 3D rotations, rotated culling/lighting normals, and smooth 3x3 biome tinting!
 /// @derived net/minecraft/client/renderer/block/model/FaceBakery.bakeQuad & net/minecraft/world/level/block/IronBarsBlock.skipRendering
@@ -2017,7 +1963,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 } else if m.shape_kind == SHAPE_MULTIPART && m.multipart_idx > 0u16 {
                     let mp_i = (m.multipart_idx - 1u16).to_u64()
                     if mp_i < reg.multiparts.len() {
-                        let props = resolve_multipart_props_with_neighbors(job, reg, m, raw_st, bx, by, bz)
+                        // Which parts draw is the state alone: vanilla never looks at neighbours here.
+                        let props = decode_multipart_props(m, raw_st)
                         let mp = reg.multiparts[mp_i]
                         for pi in 0u64..mp.parts.len() {
                             let part = mp.parts[pi]
