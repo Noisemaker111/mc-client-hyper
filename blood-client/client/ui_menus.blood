@@ -37,6 +37,8 @@ pub const WIDGET_ICON: u8 = 23u8
 pub const WIDGET_SCROLL_BOX: u8 = 19u8
 pub const WIDGET_THUMB: u8 = 20u8
 pub const WIDGET_UNDERLINE: u8 = 21u8
+/// A picture; `colour` says which of `realms_art`'s.
+pub const WIDGET_ART: u8 = 24u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -101,7 +103,7 @@ priv fn title_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidge
     let out: Vec<UiWidget> = []
     out.push(opener(cx - 100, top, 200, ui_lang(reg, "menu.singleplayer"), "SelectWorldScreen"))
     out.push(opener(cx - 100, top + 24, 200, ui_lang(reg, "menu.multiplayer"), "JoinMultiplayerScreen"))
-    out.push(button(cx - 100, top + 48, 200, ui_lang(reg, "menu.online"), ACTION_NONE))
+    out.push(opener(cx - 100, top + 48, 200, ui_lang(reg, "menu.online"), "RealmsGenericErrorScreen"))
     out.push(UiWidget { kind: WIDGET_ICON_LANGUAGE, x: cx - 124, y: top + 84, w: 20, h: 20, text: "", action: ACTION_OPEN, opens: "LanguageSelectScreen" })
     out.push(opener(cx - 100, top + 84, 98, ui_lang(reg, "menu.options"), "OptionsScreen"))
     out.push(button(cx + 2, top + 84, 98, ui_lang(reg, "menu.quit"), ACTION_NONE))
@@ -169,6 +171,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if prompt_widgets(name, words, gui_w, gui_h, reg) is .Some(prompt) { return .Some(prompt) }
     if notice_widgets(name, words, gui_w, gui_h, reg) is .Some(notice) { return .Some(notice) }
     if telemetry_widgets(name, gui_w, gui_h, scroll, reg) is .Some(telemetry) { return .Some(telemetry) }
+    if realms_widgets(name, words, gui_w, gui_h, reg) is .Some(realms) { return .Some(realms) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
 
@@ -179,6 +182,7 @@ pub fn menu_parent(name: str, in_world: bool) -> str {
     if name == "OptionsScreen" { return if in_world { "PauseScreen" } else { "TitleScreen" } }
     if name == "JoinMultiplayerScreen" || name == "SelectWorldScreen" { return "TitleScreen" }
     if name == "TelemetryInfoScreen" { return "OptionsScreen" }
+    if is_realms_screen(name) { return "TitleScreen" }
     if name == "DirectJoinServerScreen" || name == "EditServerScreen" { return "JoinMultiplayerScreen" }
     if create_world_tab(name) >= 0 || name == "EditWorldScreen" { return "SelectWorldScreen" }
     if name == "PresetFlatWorldScreen" { return "CreateFlatWorldScreen" }
@@ -197,7 +201,7 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 pub fn is_world_menu(name: str) -> bool {
     name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
         || is_world_setup_screen(name) || is_sign_screen(name) || is_block_editor(name) || is_notice_screen(name) || is_prompt_screen(name) || name == "BookViewScreen" || name == "BookEditScreen" || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
-        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen" || name == "TelemetryInfoScreen"
+        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen" || name == "TelemetryInfoScreen" || is_realms_screen(name)
 }
 
 /// A list's scroll after `notches` of the wheel (up is positive): half a row a notch, within the list.
@@ -345,7 +349,7 @@ priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
     if name == "PresetFlatWorldScreen" { return .Some((80, gui_h - 37)) }
     if name == "JoinMultiplayerScreen" { return .Some((32, gui_h - 64)) }
     if name == "SelectWorldScreen" { return .Some((48, gui_h - 64)) }
-    .None
+    realms_list_bounds(name, gui_h)
 }
 
 /// Draws screen `name` over whatever `mesh` already holds, on a window of `width` x `height` at GUI
@@ -528,6 +532,22 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             let (_, gui_h) = c.gui()
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, 33, 6, gui_h - 66, (SPRITE_SCROLLER_BG_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, 6, w.h, (SPRITE_SCROLLER_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
+        } else if w.kind == WIDGET_ART {
+            let (_, ax, ay, aw, ah) = realms_art(w.colour)
+            c.blit(mut mesh, w.x, w.y, w.w, w.h, ax, ay, aw, ah)
+        } else if (w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT || w.kind == WIDGET_UNDERLINE) && w.colour != 0u32 {
+            // A colour of its own, its shadow a quarter as bright.
+            let (r, g, b) = (((w.colour >> 16u32) & 255u32).to_f32() / 255.0f32, ((w.colour >> 8u32) & 255u32).to_f32() / 255.0f32, (w.colour & 255u32).to_f32() / 255.0f32)
+            if w.kind == WIDGET_UNDERLINE {
+                let passes: [(i32, f32); 2] = [(1, 0.25f32), (0, 1.0f32)]
+                for p in 0u64..2u64 {
+                    let (off, by) = passes[p]
+                    push_solid_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (w.x + off).to_f32() * c.scale, (w.y + off).to_f32() * c.scale, w.w.to_f32() * c.scale, c.scale, r * by, g * by, b * by, 1.0f32)
+                }
+            } else {
+                let x = if w.kind == WIDGET_TEXT { w.x + w.w / 2 - label_w / 2 } else { w.x }
+                push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, x.to_f32() * c.scale, w.y.to_f32() * c.scale, c.scale, w.text.clone(), r, g, b, 1.0f32, true, reg)
+            }
         } else if w.kind == WIDGET_SCROLL_BOX {
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_TEXT_FIELD_X, SPRITE_TEXT_FIELD_HOVER_Y), (200, 20), (1, 1, 1, 1))
         } else if w.kind == WIDGET_THUMB {

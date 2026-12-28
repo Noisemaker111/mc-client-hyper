@@ -1,0 +1,295 @@
+/// Realms' screens, as each stands before the Realms service has answered it. This client does not sign in
+/// to Realms, so only the error screen is reached from the title screen, and the lists here are empty.
+/// @derived com/mojang/realmsclient/RealmsMainScreen & com/mojang/realmsclient/gui/screens/RealmsConfirmScreen & RealmsGenericErrorScreen & RealmsClientOutdatedScreen & RealmsParentalConsentScreen & RealmsTermsScreen & RealmsLongRunningMcoTaskScreen & RealmsDownloadLatestWorldScreen & RealmsCreateRealmScreen & RealmsInviteScreen & RealmsResetNormalWorldScreen & RealmsResetWorldScreen & RealmsPendingInvitesScreen & RealmsSelectWorldTemplateScreen & RealmsPlayerScreen & RealmsBackupScreen & RealmsBackupInfoScreen & RealmsBrokenWorldScreen & RealmsConfigureWorldScreen & RealmsSettingsScreen & RealmsSlotOptionsScreen & RealmsSelectFileToUploadScreen & net/minecraft/realms/DisconnectedRealmsScreen
+namespace voxel_client
+
+/// Art that only these screens draw, by the number a `WIDGET_ART` carries in `colour`.
+pub const REALMS_ART_LOGO: u32 = 0u32
+pub const REALMS_ART_INVITE: u32 = 1u32
+pub const REALMS_ART_NEWS: u32 = 2u32
+pub const REALMS_ART_FRAME: u32 = 3u32
+/// The six pictures of the reset screen follow, in its own order.
+pub const REALMS_ART_WORLDS: u32 = 4u32
+
+pub const SPRITE_REALMS_Y: u32 = 5_856u32
+
+/// The jar's file for each piece of art, with where it lies in the atlas and how big it is there.
+pub fn realms_art(art: u32) -> (str, u32, u32, u32, u32) {
+    if art == REALMS_ART_LOGO { return ("title/realms", 0u32, SPRITE_REALMS_Y, 512u32, 136u32) }
+    if art == REALMS_ART_INVITE { return ("sprites/icon/invite", 512u32, SPRITE_REALMS_Y, 14u32, 14u32) }
+    if art == REALMS_ART_NEWS { return ("sprites/icon/news", 528u32, SPRITE_REALMS_Y, 14u32, 14u32) }
+    if art == REALMS_ART_FRAME { return ("sprites/widget/slot_frame", 544u32, SPRITE_REALMS_Y, 80u32, 80u32) }
+    let n = art - REALMS_ART_WORLDS
+    let names: [str; 6] = ["realms/new_world", "realms/upload", "realms/survival_spawn", "realms/adventure", "realms/experience", "realms/inspiration"]
+    (names[n.to_u64()].clone(), (n % 4u32) * 256u32, SPRITE_REALMS_Y + 136u32 + (n / 4u32) * 256u32, 256u32, 256u32)
+}
+
+pub const REALMS_ART_COUNT: u32 = 10u32
+
+pub fn is_realms_screen(name: str) -> bool {
+    name.contains("Realms")
+}
+
+/// A list's band between the header and footer, for the screens that have one.
+pub fn realms_list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
+    if name == "RealmsBackupScreen" || name == "RealmsBackupInfoScreen" || name == "RealmsPlayerScreen" || name == "RealmsSelectWorldTemplateScreen" { return .Some((33, gui_h - 33)) }
+    if name == "RealmsPendingInvitesScreen" { return .Some((32, gui_h - 40)) }
+    if name == "RealmsSelectFileToUploadScreen" { return .Some((40, gui_h - 40)) }
+    .None
+}
+
+const REALMS_GREY: u32 = 0xFFA0A0A0u32
+const REALMS_WHITE: u32 = 0xFFFFFFFFu32
+
+priv fn realms_word(words: [str], i: u64) -> str {
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+priv fn realms_press(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, text: str, active: bool) {
+    out.push(UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), active })
+}
+
+priv fn realms_leave(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, text: str) {
+    out.push(UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), action: ACTION_DONE })
+}
+
+/// `drawCenteredString` about `cx`, in `colour` (white when none).
+priv fn realms_centred(mut out: Vec<UiWidget>, cx: i32, y: i32, text: str, colour: u32 = 0u32) {
+    out.push(UiWidget { kind: WIDGET_TEXT, x: cx - 2_000, y, w: 4_000, h: 9, text: text.clone(), colour })
+}
+
+priv fn realms_left(mut out: Vec<UiWidget>, x: i32, y: i32, text: str, colour: u32 = 0u32) {
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x, y, w: 0, h: 9, text: text.clone(), colour })
+}
+
+priv fn realms_field(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, value: str, focused: bool) {
+    out.push(UiWidget { kind: WIDGET_EDIT_BOX, x, y, w, h: 20, text: value.clone(), value: if focused { 1.0f32 } else { 0.0f32 } })
+}
+
+priv fn realms_picture(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, h: i32, which: u32) {
+    out.push(UiWidget { kind: WIDGET_ART, x, y, w, h, text: "", colour: which })
+}
+
+/// A footer's buttons side by side, `gap` apart, centred; the last one leaves.
+priv fn realms_footer(mut out: Vec<UiWidget>, gui_w: i32, y: i32, w: i32, gap: i32, first: str, first_active: bool, back: str) {
+    let x = (gui_w - (w * 2 + gap)) / 2
+    realms_press(mut out, x, y, w, first, first_active)
+    realms_leave(mut out, x + w + gap, y, w, back)
+}
+
+priv fn realms_on_off(reg: BakedRegistry, key: str, on: bool) -> str {
+    "${ui_lang(reg, key)}: ${ui_lang(reg, if on { "options.on" } else { "options.off" })}"
+}
+
+priv fn realms_value_of(reg: BakedRegistry, key: str, value: str) -> str {
+    "${ui_lang(reg, key)}: ${value}"
+}
+
+/// `RealmsResetWorldScreen$FrameButton`: a picture in a slot frame with its name over it.
+priv fn realms_frame_button(mut out: Vec<UiWidget>, x: i32, y: i32, which: u32, name: str) {
+    realms_picture(mut out, x + 2, y + 2, 56, 56, REALMS_ART_WORLDS + which)
+    realms_picture(mut out, x, y, 60, 60, REALMS_ART_FRAME)
+    realms_centred(mut out, x + 28, y - 14, name)
+}
+
+priv fn reset_world_widgets(mut out: Vec<UiWidget>, words: [str], cx: i32, gui_h: i32, reg: BakedRegistry) {
+    realms_centred(mut out, cx, 5, realms_word(words, 0u64))
+    // The subtitle's colour is one the caller gives; given none it is black.
+    realms_centred(mut out, cx, 20, realms_word(words, 1u64), 0xFF000000u32)
+    let keys: [str; 6] = ["mco.reset.world.generate", "mco.upload.select.world.title", "mco.reset.world.template", "mco.reset.world.adventure", "mco.reset.world.experience", "mco.reset.world.inspiration"]
+    for i in 0u64..6u64 {
+        let n = i.to_u32().to_i32()
+        realms_frame_button(mut out, cx - 122 + (n % 3) * 92, 63 + (n / 3) * 85, i.to_u32(), ui_lang(reg, keys[i]))
+    }
+    realms_leave(mut out, cx - 75, gui_h - 26, 150, ui_lang(reg, "gui.back"))
+}
+
+priv fn slot_options_widgets(mut out: Vec<UiWidget>, words: [str], cx: i32, reg: BakedRegistry) {
+    let (a, b): (i32, i32) = (cx - 170, cx + 10)
+    realms_centred(mut out, cx, 17, ui_lang(reg, "mco.configure.world.buttons.options"))
+    let label = ui_lang(reg, "mco.configure.world.edit.slot.name")
+    realms_left(mut out, a + 85 - ui_text_width(label.clone(), reg) / 2, 35, label)
+    // A slot's name is at most ten long.
+    let given = realms_word(words, 0u64)
+    realms_field(mut out, a, 53, 170, if given.len() > 10u64 { given[0u64..10u64].clone() } else { given }, false)
+    realms_press(mut out, b, 53, 170, realms_on_off(reg, "mco.configure.world.pvp", true), true)
+    realms_press(mut out, a, 79, 170, realms_value_of(reg, "selectWorld.gameMode", ui_lang(reg, "selectWorld.gameMode.survival")), true)
+    realms_press(mut out, b, 79, 170, realms_on_off(reg, "mco.configure.world.spawnAnimals", true), true)
+    realms_press(mut out, a, 105, 170, realms_value_of(reg, "options.difficulty", ui_lang(reg, "options.difficulty.peaceful")), true)
+    // Nothing hostile spawns on peaceful, so this cannot be turned.
+    realms_press(mut out, b, 105, 170, realms_on_off(reg, "mco.configure.world.spawnMonsters", false), false)
+    out.push(UiWidget { kind: WIDGET_SLIDER, x: a, y: 131, w: 170, h: 20, text: realms_value_of(reg, "mco.configure.world.spawnProtection", ui_lang(reg, "options.off")) })
+    realms_press(mut out, b, 131, 170, realms_on_off(reg, "mco.configure.world.spawnNPCs", true), true)
+    realms_press(mut out, a, 157, 170, realms_on_off(reg, "mco.configure.world.forceGameMode", true), true)
+    realms_press(mut out, b, 157, 170, realms_on_off(reg, "mco.configure.world.commandBlocks", true), true)
+    realms_leave(mut out, a, 209, 170, ui_lang(reg, "gui.done"))
+    realms_leave(mut out, b, 209, 170, ui_lang(reg, "gui.cancel"))
+}
+
+priv fn terms_widgets(mut out: Vec<UiWidget>, cx: i32, gui_w: i32, reg: BakedRegistry) {
+    let agree_w = gui_w / 4 - 2
+    realms_press(mut out, gui_w / 4, 196, agree_w, ui_lang(reg, "mco.terms.buttons.agree"), true)
+    realms_leave(mut out, cx + 4, 196, agree_w, ui_lang(reg, "mco.terms.buttons.disagree"))
+    realms_centred(mut out, cx, 17, ui_lang(reg, "mco.terms.title"))
+    let said = "${ui_lang(reg, "mco.terms.sentence.1")} "
+    let link = ui_lang(reg, "mco.terms.sentence.2")
+    let at = cx - 120 + ui_text_width(said.clone(), reg)
+    realms_left(mut out, cx - 120, 105, said)
+    let colour = 0xFF3366BBu32
+    let wide = ui_text_width(link.clone(), reg)
+    realms_left(mut out, at, 105, link, colour)
+    out.push(UiWidget { kind: WIDGET_UNDERLINE, x: at - 1, y: 113, w: wide + 1, h: 1, text: "", colour })
+}
+
+priv fn main_widgets(mut out: Vec<UiWidget>, cx: i32, gui_h: i32, reg: BakedRegistry) {
+    realms_picture(mut out, cx - 64, 5, 128, 34, REALMS_ART_LOGO)
+    realms_press(mut out, cx + 110, 12, 20, "", true)
+    realms_picture(mut out, cx + 113, 15, 14, 14, REALMS_ART_INVITE)
+    realms_press(mut out, cx + 134, 12, 20, "", true)
+    realms_picture(mut out, cx + 137, 15, 14, 14, REALMS_ART_NEWS)
+    realms_centred(mut out, cx, 78, ui_lang(reg, "mco.selectServer.loading"))
+    realms_centred(mut out, cx, 96, "O o o", 0xFF808080u32)
+    realms_footer(mut out, cx * 2, gui_h - 31, 100, 4, ui_lang(reg, "mco.selectServer.purchase"), false, ui_lang(reg, "gui.back"))
+}
+
+/// The widgets of a Realms screen, from the texts its constructor is handed; `.None` for any other screen.
+pub fn realms_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    if !is_realms_screen(name) { return .None }
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    // `RealmsScreen.row`.
+    let row: i32 = 40
+    let back = ui_lang(reg, "gui.back")
+    if name == "RealmsMainScreen" {
+        main_widgets(mut out, cx, gui_h, reg)
+    } else if name == "RealmsConfirmScreen" {
+        realms_press(mut out, cx - 105, row + 117, 100, ui_lang(reg, "gui.yes"), true)
+        realms_leave(mut out, cx + 5, row + 117, 100, ui_lang(reg, "gui.no"))
+        realms_centred(mut out, cx, row + 39, realms_word(words, 0u64))
+        realms_centred(mut out, cx, row + 65, realms_word(words, 1u64))
+    } else if name == "RealmsGenericErrorScreen" {
+        // Opened from the title screen it is handed nothing, and says why Realms cannot be reached.
+        let title = if words.len() > 0u64 { realms_word(words, 0u64) } else { ui_lang(reg, "mco.errorMessage.generic") }
+        let detail = if words.len() > 1u64 { realms_word(words, 1u64) } else { "This client does not sign in to Realms." }
+        realms_leave(mut out, cx - 100, gui_h - 52, 200, ui_lang(reg, "gui.ok"))
+        realms_centred(mut out, cx, 80, title)
+        let lines = wrap_lines(detail, gui_w * 3 / 4, reg)
+        for i in 0u64..lines.len() { realms_centred(mut out, cx, 100 + i.to_u32().to_i32() * 9, lines[i].clone(), 0xFFDF5050u32) }
+    } else if name == "DisconnectedRealmsScreen" {
+        let lines = wrap_lines(realms_word(words, 1u64), gui_w - 50, reg)
+        let tall = lines.len().to_u32().to_i32() * 9
+        let mid = gui_h / 2
+        realms_centred(mut out, cx, mid - tall / 2 - 18, realms_word(words, 0u64))
+        for i in 0u64..lines.len() { realms_centred(mut out, cx, mid - tall / 2 + i.to_u32().to_i32() * 9, lines[i].clone()) }
+        realms_leave(mut out, cx - 100, mid + tall / 2 + 9, 200, back)
+    } else if name == "RealmsClientOutdatedScreen" {
+        let red = 0xFFFF0000u32
+        realms_centred(mut out, cx, 12, ui_lang(reg, "mco.client.incompatible.title"), red)
+        let parts = ui_lang(reg, "mco.client.outdated.stable.version").split("%s")
+        if parts.len() == 2u64 {
+            let version = "1.21.1"
+            let tail = parts[1u64].split("\n")
+            let first = "${parts[0u64]}${version}${tail[0u64]}"
+            let x = cx - ui_text_width(first, reg) / 2
+            realms_left(mut out, x, 63, parts[0u64].clone())
+            realms_left(mut out, x + ui_text_width(parts[0u64].clone(), reg), 63, version, red)
+            realms_left(mut out, x + ui_text_width(parts[0u64].clone(), reg) + ui_text_width(version, reg), 63, tail[0u64].clone())
+            for i in 1u64..tail.len() { realms_centred(mut out, cx, 63 + i.to_u32().to_i32() * 9, tail[i].clone()) }
+        }
+        realms_leave(mut out, cx - 100, gui_h - 26, 200, back)
+    } else if name == "RealmsParentalConsentScreen" {
+        let lines = wrap_lines(ui_lang(reg, "mco.account.privacy.information"), gui_w - 15, reg)
+        let tall = lines.len().to_u32().to_i32() * 9
+        let top = (gui_h - tall - 35) / 2
+        for i in 0u64..lines.len() { realms_centred(mut out, cx, top + i.to_u32().to_i32() * 9, lines[i].clone()) }
+        realms_footer(mut out, gui_w, top + tall + 15, 150, 8, ui_lang(reg, "mco.account.privacy.info.button"), true, back)
+    } else if name == "RealmsTermsScreen" {
+        terms_widgets(mut out, cx, gui_w, reg)
+    } else if name == "RealmsLongRunningMcoTaskScreen" || name == "RealmsLongRunningMcoTickTaskScreen" {
+        // The dots over the button, 30 apart, the whole centred.
+        let top = (gui_h - 77) / 2
+        realms_centred(mut out, cx, top + 4, realms_word(words, 0u64))
+        realms_centred(mut out, cx, top + 22, "O o o", 0xFF808080u32)
+        realms_leave(mut out, cx - 75, top + 57, 150, ui_lang(reg, "gui.cancel"))
+    } else if name == "RealmsDownloadLatestWorldScreen" {
+        realms_leave(mut out, cx - 100, gui_h - 42, 200, ui_lang(reg, "gui.cancel"))
+        realms_centred(mut out, cx, 20, ui_lang(reg, "mco.download.title"))
+        let status = ui_lang(reg, "mco.download.preparing")
+        let wide = ui_text_width(status.clone(), reg)
+        realms_centred(mut out, cx, 50, status)
+        realms_left(mut out, cx + wide / 2 + 5, 50, ".")
+    } else if name == "RealmsCreateRealmScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "mco.selectServer.create"), reg))
+        realms_left(mut out, cx - 105, 63, ui_lang(reg, "mco.configure.world.name"))
+        realms_field(mut out, cx - 105, 76, 210, "", true)
+        realms_left(mut out, cx - 105, 106, ui_lang(reg, "mco.configure.world.description"))
+        realms_field(mut out, cx - 105, 119, 210, "", false)
+        realms_footer(mut out, gui_w, gui_h - 26, 150, 10, ui_lang(reg, "gui.continue"), false, back)
+    } else if name == "RealmsInviteScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "mco.configure.world.buttons.invite"), reg))
+        realms_left(mut out, cx - 100, 63, ui_lang(reg, "mco.configure.world.invite.profile.name"))
+        realms_field(mut out, cx - 100, 76, 200, "", true)
+        realms_press(mut out, cx - 100, 104, 200, ui_lang(reg, "mco.configure.world.buttons.invite"), true)
+        realms_leave(mut out, cx - 100, gui_h - 26, 200, back)
+    } else if name == "RealmsResetNormalWorldScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "mco.reset.world.generate"), reg))
+        realms_left(mut out, cx - 105, 63, ui_lang(reg, "mco.reset.world.seed"))
+        realms_field(mut out, cx - 105, 76, 210, "", true)
+        realms_press(mut out, cx - 105, 106, 210, realms_value_of(reg, "selectWorld.mapType", ui_lang(reg, "generator.minecraft.normal")), true)
+        realms_press(mut out, cx - 105, 136, 210, realms_on_off(reg, "selectWorld.mapFeatures", true), true)
+        out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 105, y: 166, w: 210, h: 20, text: ui_lang(reg, "selectWorld.experiments"), value: 1.0f32 })
+        realms_footer(mut out, gui_w, gui_h - 26, 150, 10, realms_word(words, 0u64), true, back)
+    } else if name == "RealmsResetWorldScreen" {
+        reset_world_widgets(mut out, words, cx, gui_h, reg)
+    } else if name == "RealmsPendingInvitesScreen" {
+        realms_centred(mut out, cx, 12, realms_word(words, 0u64))
+        realms_leave(mut out, cx - 50, gui_h - 32, 100, ui_lang(reg, "gui.done"))
+    } else if name == "RealmsSelectWorldTemplateScreen" {
+        out.push(layout_title(12, gui_w, realms_word(words, 0u64), reg))
+        realms_footer(mut out, gui_w, gui_h - 26, 100, 10, ui_lang(reg, "mco.template.button.select"), false, ui_lang(reg, "gui.cancel"))
+    } else if name == "RealmsPlayerScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "mco.configure.world.players.title"), reg))
+        let invited = ui_lang(reg, "mco.configure.world.invited.number").replace("%s", "0")
+        let wide = ui_text_width(invited.clone(), reg)
+        let x = cx - wide / 2
+        realms_left(mut out, x, 37, invited)
+        out.push(UiWidget { kind: WIDGET_UNDERLINE, x: x - 1, y: 45, w: wide + 1, h: 1, text: "" })
+        realms_footer(mut out, gui_w, gui_h - 26, 150, 8, ui_lang(reg, "mco.configure.world.buttons.invite"), true, back)
+    } else if name == "RealmsBackupScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "mco.configure.world.backup"), reg))
+        realms_footer(mut out, gui_w, gui_h - 26, 150, 8, ui_lang(reg, "mco.backup.button.download"), false, back)
+    } else if name == "RealmsBackupInfoScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "mco.backup.info.title"), reg))
+        realms_leave(mut out, cx - 75, gui_h - 26, 150, back)
+    } else if name == "RealmsBrokenWorldScreen" {
+        realms_leave(mut out, (gui_w - 150) / 2, row + 164, 150, back)
+        realms_centred(mut out, cx, 17, ui_lang(reg, "mco.brokenworld.minigame.title"))
+        realms_centred(mut out, cx, 30, ui_lang(reg, "mco.brokenworld.message.line1"), REALMS_GREY)
+        realms_centred(mut out, cx, 42, ui_lang(reg, "mco.brokenworld.message.line2"), REALMS_GREY)
+    } else if name == "RealmsConfigureWorldScreen" {
+        let tabs: [str; 3] = ["mco.configure.world.buttons.players", "mco.configure.world.buttons.settings", "mco.configure.world.buttons.subscription"]
+        for i in 0u64..3u64 { realms_press(mut out, cx - 155 + i.to_u32().to_i32() * 105, row, 100, ui_lang(reg, tabs[i]), false) }
+        realms_leave(mut out, cx + 118, row + 164, 70, back)
+        realms_centred(mut out, cx, row + 52, ui_lang(reg, "mco.configure.worlds.title"))
+        realms_centred(mut out, cx, 17, ui_lang(reg, "mco.configure.world.title"))
+    } else if name == "RealmsSettingsScreen" {
+        realms_centred(mut out, cx, 17, ui_lang(reg, "mco.configure.world.settings.title"))
+        realms_press(mut out, cx - 53, row, 106, ui_lang(reg, "mco.configure.world.buttons.close"), true)
+        realms_left(mut out, cx - 106, row + 39, ui_lang(reg, "mco.configure.world.name"))
+        realms_field(mut out, cx - 106, row + 52, 212, realms_word(words, 0u64), true)
+        realms_left(mut out, cx - 106, row + 91, ui_lang(reg, "mco.configure.world.description"))
+        realms_field(mut out, cx - 106, row + 104, 212, realms_word(words, 1u64), false)
+        realms_leave(mut out, cx - 108, row + 156, 106, ui_lang(reg, "mco.configure.world.buttons.done"))
+        realms_leave(mut out, cx + 2, row + 156, 106, ui_lang(reg, "gui.cancel"))
+    } else if name == "RealmsSlotOptionsScreen" {
+        slot_options_widgets(mut out, words, cx, reg)
+    } else if name == "RealmsSelectFileToUploadScreen" {
+        realms_centred(mut out, cx, 13, ui_lang(reg, "mco.upload.select.world.title"))
+        realms_centred(mut out, cx, row - 13, ui_lang(reg, "mco.upload.select.world.subtitle"), REALMS_GREY)
+        realms_press(mut out, cx - 154, gui_h - 32, 153, ui_lang(reg, "mco.upload.button.name"), false)
+        realms_leave(mut out, cx + 6, gui_h - 32, 153, back)
+    } else {
+        return .None
+    }
+    .Some(out)
+}
