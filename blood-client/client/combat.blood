@@ -8,7 +8,7 @@ pub const S2C_BLOCK_ENTITY_DATA: i32 = 0x07
 pub const S2C_CHANGE_DIFFICULTY: i32 = 0x0b
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_INTERACT: i32 = 0x16
-pub const C2S_PLAYER_ABILITIES: i32 = 0x22
+pub const C2S_PLAYER_ABILITIES: i32 = 0x23
 pub const C2S_PLAYER_COMMAND: i32 = 0x25
 pub const C2S_PLAYER_INPUT: i32 = 0x26
 pub const C2S_USE_ITEM: i32 = 0x39
@@ -18,7 +18,7 @@ pub const PLAYER_CMD_START_SPRINTING: i32 = 3
 pub const PLAYER_CMD_STOP_SPRINTING: i32 = 4
 pub const S2C_COOLDOWN: i32 = 0x17
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
-pub const S2C_EXPLODE: i32 = 0x1e
+pub const S2C_EXPLODE: i32 = 0x20
 pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const ENTITY_EVENT_ATTACK: u8 = 4u8
 pub const ENTITY_EVENT_STUNNED: u8 = 39u8
@@ -47,7 +47,7 @@ pub const S2C_SET_TITLES_ANIMATION: i32 = 0x66
 pub const S2C_CLEAR_TITLES: i32 = 0x0f
 pub const S2C_SOUND_ENTITY: i32 = 0x67
 pub const S2C_SOUND: i32 = 0x68
-pub const S2C_STOP_SOUND: i32 = 0x6c
+pub const S2C_STOP_SOUND: i32 = 0x6a
 pub const S2C_TAKE_ITEM_ENTITY: i32 = 0x6f
 pub const S2C_UPDATE_MOB_EFFECT: i32 = 0x76
 pub const MOB_EFFECT_SPEED: i32 = 0
@@ -1424,6 +1424,11 @@ pub fn apply_combat_play_packet(
             combat.equipment_updates += 1u64
             for i in 0u64..entries.len() {
                 let (slot_id, item) = entries[i]
+                if slot_id <= 5u8 && world.entities.lookup(eid) is .Some(ent) {
+                    let slot = slot_id
+                    let next = (ent.foils & (0xffu8 ^ (1u8 << slot))) | stack_foil_bit(item, slot)
+                    if ent.foils != next { ent.foils = next; world.entities.insert(eid, ent); world.entities_dirty = true }
+                }
                 if slot_id <= 1u8 && world.entities.lookup(eid) is .Some(ent) {
                     let held: u16 = if item.count > 0 && item.item_id > 0 && item.item_id < 65_535 { item.item_id.to_u64().to_u16() } else { 0u16 }
                     let changed = if slot_id == 0u8 { ent.main_item != held } else { ent.off_item != held }
@@ -1795,7 +1800,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert apply_combat_play_packet(S2C_TAKE_ITEM_ENTITY, tk_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.pickup_events == 1u64 && cs.last_pickup_amount == 3 && w.entities.lookup(99).is_none()
 
-    // Wave 16: S2C_EXPLODE (0x1E), S2C_LEVEL_PARTICLES (0x29), and ladder/lava physics
+    // Wave 16: S2C_EXPLODE (0x20), S2C_LEVEL_PARTICLES (0x29), and ladder/lava physics
     let _ = w.set_block(2, 63, 2, STATE_GRASS_BLOCK)
     let exp_b = std.bytes.Bytes.with_capacity(48u64)
     mc_write_f64_be(mut exp_b, 2.5); mc_write_f64_be(mut exp_b, 63.5); mc_write_f64_be(mut exp_b, 2.5)
@@ -1853,7 +1858,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     tcam.step_sprint_fov(true, 0.1f32)
     assert tcam.fov_y_rad > 1.25f32
 
-    // Wave 19: StopSound (0x6C)
+    // Wave 19: StopSound (0x6A)
     let ss_b = std.bytes.Bytes.with_capacity(2u64); ss_b.push_byte(0u8)
     assert apply_combat_play_packet(S2C_STOP_SOUND, ss_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && w.sounds[w.sounds.len() - 1u64].stop
 }

@@ -1,0 +1,271 @@
+import java.io.*;
+import java.lang.reflect.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.GZIPOutputStream;
+import java.util.zip.ZipFile;
+import net.minecraft.client.Options;
+import net.minecraft.client.model.geom.ModelLayers;
+import net.minecraft.client.model.geom.ModelPart;
+import net.minecraft.client.renderer.FogRenderer;
+import net.minecraft.client.renderer.LightTexture;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.ProtocolInfo;
+import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.resources.RegistryDataLoader;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+
+/**
+ * Everything the 1.21.1 client does, one line each: `kind TAB thing TAB the vanilla code or data that decides it TAB proof`.
+ * Proof is a pattern over the names of the scorer's checks that ask vanilla about this thing; empty when nothing asks yet.
+ * Read from the jar's own registries, classes and files: nothing is on the list, or off it, by hand.
+ */
+public class AskList {
+    static final TreeMap<String, String> lines = new TreeMap<>();
+    static void add(String kind, String thing, String where, String proof) { lines.merge(kind + "\t" + thing + "\t" + where, proof, (a, b) -> a.isEmpty() ? b : b.isEmpty() || a.equals(b) ? a : a + "|" + b); }
+    static void add(String kind, String thing, String where) { add(kind, thing, where, ""); }
+    static String path(Class<?> c) { return c.getName().replace('.', '/'); }
+    static String simple(Class<?> c) { return c.getName().replaceAll(".*\\.", ""); }
+    static String id(net.minecraft.resources.ResourceLocation r) { return r.getNamespace().equals("minecraft") ? r.getPath() : r.toString(); }
+    static String quote(String s) { return s.replaceAll("([.\\\\+*?\\[^\\]$(){}=!<>|:-])", "\\\\$1"); }
+
+    /** The nearest class from `of` up to (not including) `base` that declares a method of this name. */
+    static Class<?> owner(Class<?> of, Class<?> base, String name) {
+        for (Class<?> c = of; c != null && c != base; c = c.getSuperclass())
+            for (Method m : c.getDeclaredMethods()) if (m.getName().equals(name) && !m.isSynthetic()) return c;
+        return null;
+    }
+    static void methods(String kind, Class<?> c, String proof) {
+        for (Method m : c.getDeclaredMethods()) if (!m.isSynthetic() && !m.getName().startsWith("lambda$")) add(kind, simple(c) + "." + m.getName(), path(c) + "." + m.getName(), proof);
+    }
+
+    // ---- packets ----
+    static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
+        p.listPackets((type, n) -> {
+            boolean in = type.flow() == PacketFlow.CLIENTBOUND;
+            String proof = !in && phase.equals("play") ? "^multiplayer_wire_actions\\..*_" + Integer.toHexString(n) + "$" : "";
+            add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
+        });
+    }
+
+    // ---- renderers and the models they are built from ----
+    /** The model layers a renderer holds: every ModelPart reachable from it names the layer it was baked from. */
+    static void layersOf(Object o, int depth, Set<Object> seen, Set<String> layers) {
+        if (o == null || depth > 6 || !seen.add(o)) return;
+        if (o instanceof ModelPart p) {
+            String at = Steps.PARTS.get(p);
+            if (at != null) layers.add(at.substring(at.indexOf(" of ") + 4));
+            return;
+        }
+        if (o instanceof Map<?, ?> m) { for (Object v : m.values()) layersOf(v, depth + 1, seen, layers); return; }
+        if (o instanceof Iterable<?> i) { for (Object v : i) layersOf(v, depth + 1, seen, layers); return; }
+        if (o instanceof Object[] a) { for (Object v : a) layersOf(v, depth + 1, seen, layers); return; }
+        if (!o.getClass().getName().startsWith("net.minecraft.client.model") && !o.getClass().getName().startsWith("net.minecraft.client.renderer.entity") && !o.getClass().getName().startsWith("net.minecraft.client.renderer.blockentity") && !o.getClass().getName().startsWith("net.minecraft.client.renderer.BlockEntityWithoutLevel")) return;
+        if (o.getClass().getName().endsWith("Dispatcher") || o.getClass().getSimpleName().equals("ItemRenderer")) return;
+        for (Class<?> c = o.getClass(); c != null && c != Object.class; c = c.getSuperclass())
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                try { layersOf(Vanilla.get(o, c, f.getName()), depth + 1, seen, layers); } catch (Throwable ignored) { /* not an object field */ }
+            }
+    }
+
+    static final Map<String, String> layerProof = new TreeMap<>();
+    static void rendered(String thing, String kind, Object renderer, String proof) {
+        if (renderer instanceof net.minecraft.client.renderer.entity.NoopRenderer) return; // vanilla draws nothing
+        add(kind, thing, path(renderer.getClass()), proof);
+        Set<String> layers = new TreeSet<>();
+        layersOf(renderer, 0, Collections.newSetFromMap(new IdentityHashMap<>()), layers);
+        for (String l : layers) layerProof.merge(l, proof, (a, b) -> a + "|" + b);
+    }
+
+    static void renderers() {
+        var entities = (Map<?, ?>) Vanilla.get(Drawing.entities, net.minecraft.client.renderer.entity.EntityRenderDispatcher.class, "renderers");
+        for (var e : entities.entrySet()) {
+            var type = (net.minecraft.world.entity.EntityType<?>) e.getKey();
+            String name = id(BuiltInRegistries.ENTITY_TYPE.getKey(type)), proof = "^entities\\." + quote(name) + " ";
+            rendered(name, "entity renderer", e.getValue(), proof);
+            if (e.getValue() instanceof net.minecraft.client.renderer.entity.LivingEntityRenderer<?, ?> living)
+                for (Object layer : (List<?>) Vanilla.get(living, net.minecraft.client.renderer.entity.LivingEntityRenderer.class, "layers")) add("render layer", name + " " + simple(layer.getClass()), path(layer.getClass()), proof);
+        }
+        var players = (Map<?, ?>) Vanilla.get(Drawing.entities, net.minecraft.client.renderer.entity.EntityRenderDispatcher.class, "playerRenderers");
+        for (var e : players.entrySet()) {
+            String name = "player " + e.getKey().toString().toLowerCase(Locale.ROOT), proof = "^entities\\.player ";
+            rendered(name, "entity renderer", e.getValue(), proof);
+            for (Object layer : (List<?>) Vanilla.get(e.getValue(), net.minecraft.client.renderer.entity.LivingEntityRenderer.class, "layers")) add("render layer", name + " " + simple(layer.getClass()), path(layer.getClass()), proof);
+        }
+        var blocks = (Map<?, ?>) Vanilla.get(Drawing.blockEntities, net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher.class, "renderers");
+        for (var e : blocks.entrySet()) {
+            var type = (net.minecraft.world.level.block.entity.BlockEntityType<?>) e.getKey();
+            var names = new TreeSet<String>();
+            for (Object b : (Set<?>) Vanilla.get(type, net.minecraft.world.level.block.entity.BlockEntityType.class, "validBlocks")) names.add(quote(id(BuiltInRegistries.BLOCK.getKey((Block) b))));
+            rendered(id(BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type)), "block entity renderer", e.getValue(), "^block-entities\\.(" + String.join("|", names) + ") ");
+        }
+        ModelLayers.getKnownLocations().forEach(l -> {
+            String name = l.getModel().getPath() + (l.getLayer().equals("main") ? "" : "#" + l.getLayer());
+            add("model layer", name, "net/minecraft/client/model/geom/ModelLayers", layerProof.getOrDefault(name, ""));
+        });
+    }
+
+    // ---- what blocks and items are drawn from ----
+    static void blocksAndItems() {
+        for (Block b : BuiltInRegistries.BLOCK) {
+            String name = id(BuiltInRegistries.BLOCK.getKey(b));
+            if (b.defaultBlockState().getRenderShape() == net.minecraft.world.level.block.RenderShape.MODEL) add("block model", name, "assets/minecraft/blockstates/" + name + ".json", "^blocks\\." + quote(name) + "/");
+        }
+        for (var item : BuiltInRegistries.ITEM) {
+            String name = id(BuiltInRegistries.ITEM.getKey(item));
+            add("item model", name, "assets/minecraft/models/item/" + name + ".json", "^(slots|hands)\\." + quote(name) + "[ /]");
+        }
+    }
+
+    // ---- what is heard ----
+    static void sounds() {
+        for (var s : BuiltInRegistries.SOUND_EVENT) add("sound event", id(s.getLocation()), "net/minecraft/sounds/SoundEvents");
+        var biomes = Stage.access.registryOrThrow(Registries.BIOME);
+        biomes.holders().forEach(h -> {
+            String name = h.key().location().getPath();
+            var b = h.value();
+            b.getAmbientLoop().ifPresent(s -> add("ambience", name + " loop " + id(s.value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler"));
+            b.getAmbientMood().ifPresent(s -> add("ambience", name + " mood " + id(s.getSoundEvent().value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler"));
+            b.getAmbientAdditions().ifPresent(s -> add("ambience", name + " additions " + id(s.getSoundEvent().value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler"));
+            b.getAmbientParticle().ifPresent(s -> add("ambience", name + " particle", "net/minecraft/world/level/biome/AmbientParticleSettings", "^particles\\.the air of " + quote(name) + "/"));
+            b.getBackgroundMusic().ifPresent(m -> add("music rule", "in " + name + " " + id(m.getEvent().value().getLocation()), "net/minecraft/client/Minecraft.getSituationalMusic"));
+        });
+        for (Field f : net.minecraft.sounds.Musics.class.getDeclaredFields())
+            if (Modifier.isStatic(f.getModifiers()) && f.getType() == net.minecraft.sounds.Music.class)
+                add("music rule", "situation " + f.getName().toLowerCase(Locale.ROOT), "net/minecraft/sounds/Musics." + f.getName());
+        methods("music rule", net.minecraft.client.sounds.MusicManager.class, "");
+        for (String c : new String[] { "BiomeAmbientSoundsHandler", "UnderwaterAmbientSoundHandler", "UnderwaterAmbientSoundInstances", "BubbleColumnAmbientSoundHandler", "ElytraOnPlayerSoundInstance", "MinecartSoundInstance", "RidingMinecartSoundInstance", "BeeSoundInstance", "GuardianAttackSoundInstance", "SnifferSoundInstance" }) {
+            try { methods("ambience", Class.forName("net.minecraft.client.resources.sounds." + c), ""); } catch (ClassNotFoundException e) { throw new IllegalStateException(e); }
+        }
+    }
+
+    // ---- what is in the air, the sky, the fog and the light ----
+    static void air() {
+        for (var p : BuiltInRegistries.PARTICLE_TYPE) {
+            String name = id(BuiltInRegistries.PARTICLE_TYPE.getKey(p));
+            add("particle", name, "net/minecraft/client/particle/ParticleEngine.register", "^particles\\.sent " + quote(name) + "/");
+        }
+        var effects = (Map<?, ?>) Vanilla.get(null, net.minecraft.client.renderer.DimensionSpecialEffects.class, "EFFECTS");
+        for (var e : effects.entrySet()) {
+            String dimension = id((net.minecraft.resources.ResourceLocation) e.getKey());
+            for (Method m : e.getValue().getClass().getDeclaredMethods())
+                if (!m.isSynthetic()) add("dimension effect", dimension + " " + m.getName(), path(e.getValue().getClass()) + "." + m.getName(), "^sky\\..*, " + dimension + "(, [0-9]+)?/");
+            add("dimension effect", dimension + " sky, clouds, ground and light flags", path(e.getValue().getClass()) + ".<init>", "^sky\\..*, " + dimension + "(, [0-9]+)?/");
+        }
+        methods("fog rule", FogRenderer.class, "^sky\\..*/fog");
+        for (Class<?> c : FogRenderer.class.getDeclaredClasses()) methods("fog rule", c, "^sky\\..*(blindness|darkness).*/fog");
+        methods("light rule", LightTexture.class, "^sky\\..*/light$");
+        Stage.access.registryOrThrow(Registries.BIOME).holders().forEach(h -> {
+            String name = h.key().location().getPath();
+            var at = "data/minecraft/worldgen/biome/" + name + ".json";
+            add("fog rule", "biome " + name + " fog colour", at, "^sky\\." + quote(name) + "/fog");
+            add("fog rule", "biome " + name + " water fog colour", at, "^sky\\." + quote(name) + " under water/fog");
+            add("light rule", "biome " + name + " sky colour", at, "^sky\\." + quote(name) + "/sky$");
+        });
+        methods("sky renderer", net.minecraft.client.renderer.LevelRenderer.class, "");
+        lines.keySet().removeIf(k -> k.startsWith("sky renderer\t") && !k.matches("(?i).*(sky|star|cloud|rain|snow|weather|border|outline|breaking|global|levelevent).*"));
+        methods("camera effect", net.minecraft.client.renderer.GameRenderer.class, "");
+        lines.keySet().removeIf(k -> k.startsWith("camera effect\t") && !k.matches("(?i)camera effect\tGameRenderer\\.(getFov|tickFov|bobHurt|bobView|getNightVisionScale|getDarkenWorldAmount|displayItemActivation|renderItemActivationAnimation|renderConfusionOverlay|renderItemInHand|pick|checkEntityPostEffect)\t.*"));
+    }
+
+    // ---- keys and options, as the game writes them to options.txt ----
+    static void options() throws Exception {
+        Class<?> access = Class.forName("net.minecraft.client.Options$FieldAccess");
+        Object visitor = Proxy.newProxyInstance(access.getClassLoader(), new Class<?>[] { access }, (proxy, method, args) -> {
+            String name = (String) args[0];
+            if (name.startsWith("key_")) add("key", name.substring(4), "net/minecraft/client/Options.keyMappings");
+            else add("option", name, "net/minecraft/client/Options." + name);
+            return method.getReturnType() == void.class ? null : args[1];
+        });
+        Method process = Options.class.getDeclaredMethod("processOptions", access);
+        process.setAccessible(true);
+        process.invoke(Vanilla.minecraft.options, visitor);
+        methods("control", net.minecraft.client.MouseHandler.class, "");
+        methods("control", net.minecraft.client.KeyboardHandler.class, "");
+    }
+
+    // ---- what the client does before the server says so ----
+    static final String[] BLOCK_USE = { "useWithoutItem", "useItemOn", "attack", "playerWillDestroy", "getStateForPlacement" };
+    static final String[] ITEM_USE = { "use", "useOn", "interactLivingEntity", "releaseUsing", "onUseTick", "finishUsingItem", "getUseDuration", "getDestroySpeed", "canAttackBlock", "overrideStackedOnOther", "overrideOtherStackedOnMe" };
+    static final String[] TOUCH = { "entityInside", "stepOn", "fallOn", "updateEntityAfterFallOn" };
+    static final String[] MOVE = { "travel", "aiStep", "tick", "move", "jumpFromGround", "getJumpPower", "getJumpBoostPower", "getBlockSpeedFactor", "getBlockJumpFactor", "maybeBackOffFromEdge", "handleOnClimbable", "onClimbable", "jumpInLiquid", "goDownInWater", "travelRidden", "getFlyingSpeed", "updateSwimming", "updateInWaterStateAndDoFluidPushing", "updateFluidOnEyes", "checkInsideBlocks", "collide", "isHorizontalCollisionMinor", "push", "knockback", "serverAiStep", "updateFallFlying", "maxUpStep", "getGravity", "handleRelativeFrictionAndCalculateMovement", "getFrictionInfluencedSpeed", "updatePlayerPose", "moveRelative", "getInputVector", "spawnSprintParticle", "makeStuckInBlock", "bubbleColumn", "onInsideBubbleColumn", "onAboveBubbleCol", "lavaHurt", "playStepSound" };
+    static void predicted() {
+        methods("predicted action", net.minecraft.client.multiplayer.MultiPlayerGameMode.class, "");
+        for (Block b : BuiltInRegistries.BLOCK) {
+            String name = id(BuiltInRegistries.BLOCK.getKey(b));
+            for (String m : BLOCK_USE) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("predicted action", "block " + name + " " + m, path(own) + "." + m); }
+            for (String m : TOUCH) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("movement rule", "block " + name + " " + m, path(own) + "." + m); }
+            if (b.getFriction() != 0.6f) add("movement rule", "block " + name + " friction " + b.getFriction(), "net/minecraft/world/level/block/Block.getFriction");
+            if (b.getSpeedFactor() != 1f) add("movement rule", "block " + name + " speed " + b.getSpeedFactor(), "net/minecraft/world/level/block/Block.getSpeedFactor");
+            if (b.getJumpFactor() != 1f) add("movement rule", "block " + name + " jump " + b.getJumpFactor(), "net/minecraft/world/level/block/Block.getJumpFactor");
+        }
+        for (var item : BuiltInRegistries.ITEM) {
+            String name = id(BuiltInRegistries.ITEM.getKey(item));
+            for (String m : ITEM_USE) { Class<?> own = owner(item.getClass(), net.minecraft.world.item.Item.class, m); if (own != null) add("predicted action", "item " + name + " " + m, path(own) + "." + m); }
+        }
+        Set<String> move = Set.of(MOVE);
+        for (Class<?> c : new Class<?>[] { net.minecraft.world.entity.Entity.class, net.minecraft.world.entity.LivingEntity.class, net.minecraft.world.entity.player.Player.class, net.minecraft.client.player.LocalPlayer.class, net.minecraft.world.entity.vehicle.Boat.class, net.minecraft.world.entity.vehicle.AbstractMinecart.class, net.minecraft.world.entity.animal.horse.AbstractHorse.class, net.minecraft.world.entity.animal.camel.Camel.class, net.minecraft.world.entity.animal.Pig.class, net.minecraft.world.entity.monster.Strider.class })
+            for (Method m : c.getDeclaredMethods()) if (!m.isSynthetic() && move.contains(m.getName())) add("movement rule", simple(c) + "." + m.getName(), path(c) + "." + m.getName());
+        methods("movement rule", net.minecraft.client.player.KeyboardInput.class, "");
+    }
+
+    // ---- screens, HUD, and the kinds of file a pack may hold ----
+    static void screensAndPacks(Path jar) throws Exception {
+        methods("hud element", net.minecraft.client.gui.Gui.class, "");
+        lines.keySet().removeIf(k -> k.startsWith("hud element\t") && !k.startsWith("hud element\tGui.render"));
+        try (var zip = new ZipFile(jar.toFile())) {
+            for (var e : zip.stream().toList()) {
+                String n = e.getName();
+                if (n.startsWith("net/minecraft/client/gui/screens/") && n.endsWith(".class") && !n.contains("$")) {
+                    Class<?> c = Class.forName(n.substring(0, n.length() - 6).replace('/', '.'), false, AskList.class.getClassLoader());
+                    if (net.minecraft.client.gui.screens.Screen.class.isAssignableFrom(c) && !Modifier.isAbstract(c.getModifiers())) add("screen", simple(c), path(c));
+                }
+                if (e.isDirectory()) continue;
+                if (n.startsWith("assets/minecraft/")) {
+                    String[] p = n.substring(17).split("/");
+                    add("resource pack kind", p.length == 1 ? p[0] : p.length == 2 ? p[0] : p[0] + "/" + p[1], "assets/minecraft");
+                }
+            }
+        }
+        add("resource pack kind", "sounds.json", "assets/minecraft");
+        add("resource pack kind", "sounds", "assets/minecraft");
+        for (var r : RegistryDataLoader.WORLDGEN_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
+        for (var r : RegistryDataLoader.DIMENSION_REGISTRIES) add("data pack kind", r.key().location().getPath(), "net/minecraft/resources/RegistryDataLoader");
+        add("data pack kind", "tags", "net/minecraft/tags/TagLoader");
+        add("data pack kind", "recipe", "net/minecraft/world/item/crafting/RecipeManager");
+        add("data pack kind", "loot_table", "net/minecraft/server/ReloadableServerRegistries");
+        add("data pack kind", "advancement", "net/minecraft/server/ServerAdvancementManager");
+        add("data pack kind", "function", "net/minecraft/server/ServerFunctionLibrary");
+        add("data pack kind", "structure", "net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager");
+    }
+
+    public static void main(String[] args) throws Exception {
+        Vanilla.start();
+        AskEntities.stage = Stage.start();
+        var mc = Vanilla.minecraft;
+        packets("handshake", net.minecraft.network.protocol.handshake.HandshakeProtocols.SERVERBOUND_TEMPLATE);
+        packets("status", net.minecraft.network.protocol.status.StatusProtocols.SERVERBOUND_TEMPLATE);
+        packets("status", net.minecraft.network.protocol.status.StatusProtocols.CLIENTBOUND_TEMPLATE);
+        packets("login", net.minecraft.network.protocol.login.LoginProtocols.SERVERBOUND_TEMPLATE);
+        packets("login", net.minecraft.network.protocol.login.LoginProtocols.CLIENTBOUND_TEMPLATE);
+        packets("configuration", net.minecraft.network.protocol.configuration.ConfigurationProtocols.SERVERBOUND_TEMPLATE);
+        packets("configuration", net.minecraft.network.protocol.configuration.ConfigurationProtocols.CLIENTBOUND_TEMPLATE);
+        packets("play", net.minecraft.network.protocol.game.GameProtocols.SERVERBOUND_TEMPLATE);
+        packets("play", net.minecraft.network.protocol.game.GameProtocols.CLIENTBOUND_TEMPLATE);
+        renderers();
+        blocksAndItems();
+        sounds();
+        air();
+        options();
+        predicted();
+        screensAndPacks(Path.of(args[1]));
+        try (var out = new PrintWriter(new OutputStreamWriter(new GZIPOutputStream(Files.newOutputStream(Path.of(args[0]))), "UTF-8"))) {
+            lines.forEach((k, v) -> out.print(k + "\t" + v + "\n"));
+        }
+        System.out.println(lines.size() + " things");
+        System.exit(0);
+    }
+}
