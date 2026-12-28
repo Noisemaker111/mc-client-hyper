@@ -225,6 +225,7 @@ pub linear struct McClientConn {
     pub dimension: u8
     pub respawn_count: u64
     pub container: ContainerScreenState
+    pub slot_components: SlotComponents = SlotComponents {}
     pub boss_bar: BossBarState
     pub scoreboard: Scoreboard
     pub mob_effects: MobEffectsState
@@ -2340,18 +2341,25 @@ pub fn decode_open_screen_packet(payload: [u8]) -> (u8, i32, str) fails { NetErr
 pub fn decode_container_set_content_packet(
     payload: [u8],
 ) -> (u8, i32, Vec<ContainerSlotItem>, ContainerSlotItem) fails { NetError } {
+    let pool = SlotComponents { remember: false }
+    inventory_content(mut pool, payload)?
+}
+
+fn inventory_content(mut pool: SlotComponents,
+    payload: [u8],
+) -> (u8, i32, Vec<ContainerSlotItem>, ContainerSlotItem) fails { NetError } {
     let (wid, p1) = mc_read_u8(payload, 0u64)?
     let (state_id, p2) = mc_read_varint(payload, p1)?
     let (cnt, cur) = mc_read_varint(payload, p2)?
     if cnt < 0 || cnt > 256 { fail .InvalidLength }
     let slots: Vec<ContainerSlotItem> = Vec.with_capacity(cnt.to_u64())
     for _ in 0u64..cnt.to_u64() {
-        let (st, np) = mc_read_wire_slot_1211(payload, cur)?
+        let (st, np) = pool.read(payload, cur)?
         slots.push(st)
         cur = np
     }
     let carried = if cur < payload.len() {
-        let (c_st, _end) = mc_read_wire_slot_1211(payload, cur)?
+        let (c_st, _end) = pool.read(payload, cur)?
         c_st
     } else {
         ContainerSlotItem.empty()
@@ -2363,10 +2371,17 @@ pub fn decode_container_set_content_packet(
 pub fn decode_container_set_slot_packet(
     payload: [u8],
 ) -> (u8, i32, i16, ContainerSlotItem) fails { NetError } {
+    let pool = SlotComponents { remember: false }
+    inventory_slot(mut pool, payload)?
+}
+
+fn inventory_slot(mut pool: SlotComponents,
+    payload: [u8],
+) -> (u8, i32, i16, ContainerSlotItem) fails { NetError } {
     let (wid, p1) = mc_read_u8(payload, 0u64)?
     let (state_id, p2) = mc_read_varint(payload, p1)?
     let (slot_idx, p3) = mc_read_i16_be(payload, p2)?
-    let (item, _p4) = mc_read_wire_slot_1211(payload, p3)?
+    let (item, _p4) = pool.read(payload, p3)?
     (wid, state_id, slot_idx, item)
 }
 
@@ -3816,15 +3831,7 @@ pub fn build_container_click_payload(
     mode: i32,
     carried: ContainerSlotItem,
 ) -> Vec<u8> {
-    let p = std.bytes.Bytes.with_capacity(24u64)
-    p.push_byte(window_id)
-    mc_write_varint(mut p, state_id)
-    p.push_u16_be(slot_idx.to_u16())
-    p.push_byte(button)
-    mc_write_varint(mut p, mode)
-    mc_write_varint(mut p, 0) // 0 client-predicted changed slots (authoritative server resyncs)
-    mc_write_wire_slot_1211(mut p, carried)
-    std.bytes.Bytes.into_vec(move p)
+    click_payload(window_id, state_id, slot_idx, button, mode, carried, SlotComponents {}, [], [])
 }
 
 /// Builds a Play C2S `ChatMessage` (`0x06`, protocol 767 unsigned chat message) payload.
@@ -3928,7 +3935,8 @@ pub fn McClientConn.send_container_click(
     mode: i32,
 ) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
-    let p = build_container_click_payload(window_id, state_id, slot_idx, button, mode, conn.container.carried)
+    if window_id != conn.container.window_id { return false }
+    let p = predicted_click_packet(mut conn.container, conn.slot_components, window_id, state_id, slot_idx, button, mode, conn.game_mode == 1u8)
     queue_packet(mut conn.tx, C2S_CONTAINER_CLICK, p.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
 }
@@ -4145,7 +4153,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             }
         }
     } else if packet_id == S2C_CONTAINER_SET_CONTENT {
-        if (try decode_container_set_content_packet(raw)) is .Ok((wid, st_id, slots, carried)) {
+        conn.slot_components.reclaim(conn.container)
+        if (try inventory_content(mut conn.slot_components, raw)) is .Ok((wid, st_id, slots, carried)) {
             conn.container.apply_set_content(wid, st_id, slots.view_of(), carried)
             if wid == 0u8 { conn.container.has_server_inventory = true }
             conn.container.apply_content_books(wid, raw)
@@ -4153,7 +4162,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     } else if packet_id == S2C_CONTAINER_SET_DATA {
         if (try decode_container_set_data_packet(raw)) is .Ok((wid, prop, val)) { conn.container.apply_set_data(wid, prop, val) }
     } else if packet_id == S2C_CONTAINER_SET_SLOT {
-        if (try decode_container_set_slot_packet(raw)) is .Ok((wid, st_id, sidx, item)) { conn.container.apply_set_slot(wid, st_id, sidx, item); conn.container.apply_slot_book(wid, sidx, raw) }
+        conn.slot_components.reclaim(conn.container)
+        if (try inventory_slot(mut conn.slot_components, raw)) is .Ok((wid, st_id, sidx, item)) { conn.container.apply_set_slot(wid, st_id, sidx, item); conn.container.apply_slot_book(wid, sidx, raw) }
     } else if packet_id == S2C_SET_TIME {
         if (try decode_set_time_packet(raw)) is .Ok((wage, tod)) {
             conn.world_age = wage
