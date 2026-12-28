@@ -18,10 +18,15 @@ pub struct ParticleGame {
     pub engine: ParticleEngine
     pub accum_sec: f32
     pub was_in_water: bool
+    pub ticks: i32
+    /// Ticks since rain was last heard.
+    pub rain_quiet: i32
+    /// The patter this frame's ticks asked for.
+    pub rain_sounds: Vec<RainSound>
 }
 
 pub fn ParticleGame.new(seed: u64) -> ParticleGame {
-    ParticleGame { engine: ParticleEngine.new(seed), accum_sec: 0.0f32, was_in_water: false }
+    ParticleGame { engine: ParticleEngine.new(seed), accum_sec: 0.0f32, was_in_water: false, ticks: 0i32, rain_quiet: 0i32, rain_sounds: [] }
 }
 
 /// One client tick.
@@ -30,6 +35,16 @@ pub fn ParticleGame.tick(mut game: ParticleGame, world: VoxelWorld, reg: BakedRe
     game.engine.set_eye(who.eye.0, who.eye.1, who.eye.2)
     game.engine.raining = who.rain_level > 0.2f32
     game.engine.thundering = who.thunder_level > 0.9f32
+    let eye = math.Vec3.new(who.eye.0.to_f32(), who.eye.1.to_f32(), who.eye.2.to_f32())
+    let thrown: Vec<RainDrop> = []
+    if rain_tick(world, reg, eye, game.ticks, who.rain_level, true, PARTICLES_ALL, mut game.rain_quiet, mut thrown) is .Some(patter) {
+        game.rain_sounds.push(patter)
+    }
+    for i in 0u64..thrown.len() {
+        let drop = thrown[i]
+        game.engine.emit(world, reg, if drop.smoke { "smoke" } else { "rain" }, drop.x, drop.y, drop.z, 0.0, 0.0, 0.0)
+    }
+    game.ticks += 1i32
     let (fx, fy, fz) = who.feet
     game.engine.animate_tick(world, reg, block_of(fx), block_of(fy), block_of(fz))
     game.engine.tick_block_entities(world, reg)
@@ -68,6 +83,7 @@ pub fn ParticleGame.frame(
         game.engine.add_packet(world.particle_packets[i].view_of(), world, reg)
     }
     world.particle_packets.clear()
+    game.rain_sounds.clear()
     game.accum_sec += dt
     // A stall catches up at most ten ticks, as `Minecraft.runTick` does.
     let ticks: u32 = 0u32

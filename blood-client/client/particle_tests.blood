@@ -90,3 +90,34 @@ test "every particle's sprites have a place in the atlas" {
         }
     }
 }
+
+test "rain throws drops up from what it lands on, smokes on magma, and is heard through a roof" {
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let facts = assets.registry.particle_art.facts
+            let (stone, magma, leaves) = (first_state(facts, "stone"), first_state(facts, "magma_block"), first_state(facts, "oak_leaves"))
+            let world = VoxelWorld.new()
+            for x in -12i32..=12i32 { for z in -12i32..=12i32 { let _ = world.set_block(x, 64, z, if x < 0i32 { stone } else { magma }) } }
+            let eye = math.Vec3.new(0.5f32, 66.6f32, 0.5f32)
+            let drops: Vec<RainDrop> = []
+            let quiet = 0i32
+            let heard = rain_tick(world, assets.registry, eye, 5i32, 1.0f32, true, PARTICLES_ALL, mut quiet, mut drops)
+            // Never heard on the very first tick, and surer each tick after.
+            assert heard is .None && quiet == 1i32 && drops.len() == 100u64
+            for i in 0u64..drops.len() { assert drops[i].y == 65.0 && drops[i].smoke == (drops[i].x >= 0.0) }
+            let half: Vec<RainDrop> = []
+            let _ = rain_tick(world, assets.registry, eye, 5i32, 1.0f32, false, PARTICLES_DECREASED, mut quiet, mut half)
+            assert half.len() == 12u64
+            let none: Vec<RainDrop> = []
+            quiet = 3i32
+            let .Some(near) = rain_tick(world, assets.registry, eye, 6i32, 1.0f32, true, PARTICLES_MINIMAL, mut quiet, mut none) else { assert false; return }
+            assert none.is_empty() && !near.above && near.volume == 0.2f32 && near.y == 64.5 && quiet == 0i32
+            for x in -12i32..=12i32 { for z in -12i32..=12i32 { let _ = world.set_block(x, 70, z, leaves) } }
+            quiet = 3i32
+            let .Some(roof) = rain_tick(world, assets.registry, eye, 6i32, 1.0f32, true, PARTICLES_ALL, mut quiet, mut none) else { assert false; return }
+            assert roof.above && roof.pitch == 0.5f32 && roof.y == 70.5
+            assert rain_tick(world, assets.registry, eye, 7i32, 0.0f32, true, PARTICLES_ALL, mut quiet, mut none) is .None && quiet == 0i32
+        }
+    }
+}
