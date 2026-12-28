@@ -880,6 +880,12 @@ priv fn emit_banner(
     let off = block_state_offset(state, bname)
     let wall_yaws: [f32; 4] = [180.0f32, 0.0f32, 90.0f32, 270.0f32]
     let yaw = if on_wall { wall_yaws[(off % 4u16).to_u64()] } else { off.to_f32() * 22.5f32 }
+    emit_banner_model(mut verts, mut inds, bname, on_wall, yaw, root, phase, sky8, blk8)
+}
+
+priv fn emit_banner_model(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, on_wall: bool, yaw: f32, root: Pose4, phase: f32, sky8: u8, blk8: u8,
+) -> u64 {
     let centre = Pose4.translation(0.5f32, if on_wall { -0.16666667f32 } else { 0.5f32 }, 0.5f32)
     let turned = root.mul(centre).mul(Pose4.rot_y(-yaw * 0.0174532925f32))
     let hung = if on_wall { turned.mul(Pose4.translation(0.0f32, -0.3125f32, -0.4375f32)) } else { turned }
@@ -1686,14 +1692,6 @@ priv fn biped_root_pose(ent: RemoteEntity) -> Pose4 {
     living_root(ent, if small { 0.9375f32 } else if t == ENTITY_TYPE_HUSK { 1.0625f32 } else if t == ENTITY_TYPE_WITHER_SKELETON { 1.2f32 } else if t == ENTITY_TYPE_GIANT { 6.0f32 } else { 1.0f32 })
 }
 
-/// A shield without a banner, under its item's pose.
-/// @derived net/minecraft/client/model/ShieldModel.createLayer & net/minecraft/client/renderer/BlockEntityWithoutLevelRenderer.renderByItem
-pub fn emit_shield(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, sky8: u8, blk8: u8) -> u64 {
-    let model = pose.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
-    emit_extra_uv_box(mut verts, mut inds, model, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
-        + emit_extra_uv_box(mut verts, mut inds, model, [26, 0, -1, -3, -1, 2, 6, 6], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
-}
-
 /// `ItemInHandLayer.renderArmWithItem` for one hand: the item hangs from the posed arm and takes its
 /// model's `thirdperson_*hand` display transform; the left hand mirrors it.
 /// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer & net/minecraft/client/renderer/block/model/ItemTransform.apply
@@ -2275,8 +2273,10 @@ pub fn emit_worn_skull(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     // `Items.SKELETON_SKULL` .. `Items.PIGLIN_HEAD`, in registry order.
     let names: [str; 7] = ["skeleton_skull", "wither_skeleton_skull", "player_head", "zombie_head", "creeper_head", "dragon_head", "piglin_head"]
     let id = ent.head_item.to_u32()
-    if id < 1_103u32 || id > 1_109u32 { return 0u64 }
-    let name = names[(id - 1_103u32).to_u64()]
+    // `Items.WHITE_BANNER` .. `Items.BLACK_BANNER`.
+    let banner = id >= 1_133u32 && id <= 1_148u32
+    if !banner && (id < 1_103u32 || id > 1_109u32) { return 0u64 }
+    let name = if banner { "" } else { names[(id - 1_103u32).to_u64()] }
     let et = ent.entity_type
     let trading = et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_ZOMBIE_VILLAGER
     let piglin = et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN
@@ -2294,7 +2294,21 @@ pub fn emit_worn_skull(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     if ent.baby && et != ENTITY_TYPE_VILLAGER && et != ENTITY_TYPE_ZOMBIE_VILLAGER {
         pose = pose.mul(Pose4.translation(0.0f32, 0.03125f32, 0.0f32)).mul(Pose4.scaling(0.7f32, 0.7f32, 0.7f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32))
     }
-    pose = pose.apply_model_part(neck.x, 0.0f32, neck.z, nod, turn, 0.0f32).mul(Pose4.scaling(1.1875f32, 1.1875f32, 1.1875f32))
+    pose = pose.apply_model_part(neck.x, 0.0f32, neck.z, nod, turn, 0.0f32)
+    if banner {
+        // `CustomHeadLayer.translateToHead`, the item model's `display.head` and `ItemRenderer`'s half block back.
+        let hung = pose.mul(Pose4.translation(0.0f32, -0.25f32, 0.0f32)).mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32))
+        if trading { hung = hung.mul(Pose4.translation(0.0f32, 0.1875f32, 0.0f32)) }
+        let block = hung.mul(Pose4.translation(0.0f32, 1.0f32, 0.4375f32)).mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.scaling(1.5f32, 1.5f32, 1.5f32))
+            .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        let dyes: [str; 16] = ["white_banner", "orange_banner", "magenta_banner", "light_blue_banner", "yellow_banner", "lime_banner", "pink_banner", "gray_banner",
+            "light_gray_banner", "cyan_banner", "purple_banner", "blue_banner", "brown_banner", "green_banner", "red_banner", "black_banner"]
+        let first = verts.len()
+        let q = emit_banner_model(mut verts, mut inds, dyes[(id - 1_133u32).to_u64()], false, 0.0f32, block, 0.0f32, sky8, blk8)
+        never_redden(mut verts, first)
+        return q
+    }
+    pose = pose.mul(Pose4.scaling(1.1875f32, 1.1875f32, 1.1875f32))
     if trading { pose = pose.mul(Pose4.translation(0.0f32, -0.0625f32, 0.0f32)) }
     if name == "dragon_head" { pose = pose.mul(Pose4.translation(0.0f32, -0.374375f32, 0.0f32)).mul(Pose4.scaling(0.75f32, 0.75f32, 0.75f32)) }
     let (sx, sy) = skull_sheet(name)
@@ -2497,7 +2511,6 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
             quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world.view_yaw_deg)
         }
         if ent.entity_type == ENTITY_TYPE_VEX || ent.entity_type == ENTITY_TYPE_ALLAY || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) && thrown_item(ent.entity_type) is .None { continue }
-        if ent.entity_type == ENTITY_TYPE_VEX || ent.entity_type == ENTITY_TYPE_ALLAY || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) { continue }
         quads += emit_entity_body(mut vertices, mut indices, world, ent, reg, anim_time_sec)
     }
 
@@ -2507,4 +2520,12 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
         raw_exposed_faces: quads,
         greedy_quads: quads,
     }
+}
+
+/// A shield without a banner, under its item's pose.
+/// @derived net/minecraft/client/model/ShieldModel.createLayer & net/minecraft/client/renderer/BlockEntityWithoutLevelRenderer.renderByItem
+pub fn emit_shield(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let model = pose.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
+    emit_extra_uv_box(mut verts, mut inds, model, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
+        + emit_extra_uv_box(mut verts, mut inds, model, [26, 0, -1, -3, -1, 2, 6, 6], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
 }

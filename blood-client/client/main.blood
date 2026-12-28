@@ -941,7 +941,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let rd_chunks = if live_server_vd >= 2u32 && live_server_vd <= 32u32 { live_server_vd } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
     world.draw_radius_chunks = rd_chunks.to_i32()
     // The pictures under water were taken 12 to 15 ticks after the player was put there (`truth-pack/capture.ts`).
-    let moment = SkyMoment { dim: active_dim, biome_kind: eye_bi, time_of_day: effective_tod, rain_level: live_rain_level, thunder_level: live_thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: live_mob_effects, boss_fog: active_dim == DIM_END && live_boss_bar.active, boss_darkens: live_boss_bar.active && (live_boss_bar.flags & 1u8) != 0u8, water_ticks: 16i32 }
+    let moment = SkyMoment { dim: active_dim, biome_kind: eye_bi, time_of_day: effective_tod, rain_level: live_rain_level, thunder_level: live_thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: live_mob_effects, boss_fog: active_dim == DIM_END && live_boss_bar.active, boss_darkens: live_boss_bar.active && (live_boss_bar.flags & 1u8) != 0u8, water_ticks: 16i32, air: .Some(world.air_around(cam.position)) }
     let frame = frame_sky(cam, moment)
     if parse_vec3_csv(sun_csv) is .Some(sv) { frame.sun_dir = sv.normalize_or_zero() }
     if !enable_shadows { frame.atmo.shadow_strength = 0.0f32 }
@@ -1626,7 +1626,12 @@ priv fn run_interactive_window_client(
             cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
         }
         eye_clock.advance(now, is_water_state(eye_blk))
-        let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, water_ticks: eye_clock.water_ticks, player_age: (eye_clock.age).to_f32(), flicker: eye_clock.flicker }
+        let bolts: Vec<i32> = []
+        for id in world.entities.keys_view() {
+            if world.entities.get_view(id) is .Some(e) && e.entity_type == ENTITY_TYPE_LIGHTNING_BOLT { bolts.push(id) }
+        }
+        eye_clock.see_lightning(now, bolts.view_of())
+        let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, water_ticks: eye_clock.water_ticks, player_age: (eye_clock.age).to_f32(), flicker: eye_clock.flicker, air: .Some(world.air_around(cam.position)), water_fog: eye_clock.water_colour(now, eye_bi, is_water_state(eye_blk)), flash: eye_clock.flash }
         let frame = frame_sky(cam, moment)
         frame.atmo.shadow_strength = 0.0f32
         let uni = frame_uniforms(cam, moment, frame, anim_time_sec)

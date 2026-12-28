@@ -1379,6 +1379,57 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     clock.advance(1_550_000_000u64, false)
     assert clock.water_ticks == 1i32
 
+    // Snowy peaks to the north, and south of them desert to the east and plains to the west: what vanilla's own
+    // `CubicSampler` makes of their skies.
+    let lands = VoxelWorld.new()
+    for cz in -2i32..3i32 {
+        for cx in -2i32..4i32 {
+            let c = Chunk.new_empty()
+            for y in 0u64..4u64 {
+                for z in 0u64..4u64 {
+                    for x in 0u64..4u64 {
+                        c.set_biome_quart(x, y, z, if cz < 0i32 { BIOME_JAGGED_PEAKS } else if cx >= 1i32 { BIOME_DESERT } else { BIOME_PLAINS })
+                    }
+                }
+            }
+            lands.sections.insert(SectionKey { cx, sy: 4i32, cz }, c)
+        }
+    }
+    let seen: [(f32, f32, f32, f32, f32); 4] = [
+        (15.5f32, 70.62f32, 3.25f32, 0.468932f32, 0.659316f32), (12.1f32, 66.0f32, -1.9f32, 0.502714f32, 0.630754f32),
+        (21.7f32, 79.3f32, 8.0f32, 0.437278f32, 0.688580f32), (4.0f32, 70.0f32, 3.0f32, 0.483333f32, 0.645098f32),
+    ]
+    for i in 0u64..4u64 {
+        let q = seen[i]
+        let air = lands.air_around(math.Vec3.new(q.0, q.1, q.2)).sky
+        assert (air.x - q.3).abs() < 0.0002f32 && (air.y - q.4).abs() < 0.0002f32 && air.z > 0.9999f32
+    }
+
+    // A bolt lights the whole sky and the ground, and is over within its flickers.
+    let storm = EyeClock {}
+    storm.advance(1_000_000_000u64, false)
+    storm.see_lightning(1_000_000_000u64, [7i32])
+    assert storm.flash == 1.0f32
+    let dark = SkyMoment.clear_noon()
+    dark.time_of_day = 18_000i64
+    let before = frame_sky(eye, dark)
+    dark.flash = storm.flash
+    let lit = frame_sky(eye, dark)
+    assert lit.light.sky_darken == 1.0f32 && (lit.atmo.sky_r - 0.36f32).abs() < 0.001f32 && before.atmo.sky_r < 0.01f32
+    for i in 1u64..100u64 {
+        storm.advance(1_000_000_000u64 + i * 50_000_000u64, false)
+        storm.see_lightning(1_000_000_000u64 + i * 50_000_000u64, [7i32])
+    }
+    assert storm.flash == 0.0f32
+
+    // Water turns from one biome's colour to the next over five seconds.
+    let sea = rgb24(vanilla_biome_water_fog_hex(BIOME_WARM_OCEAN))
+    let bog = rgb24(vanilla_biome_water_fog_hex(BIOME_SWAMP))
+    let _ = clock.water_colour(1_000_000_000u64, BIOME_WARM_OCEAN, true)
+    let _ = clock.water_colour(2_000_000_000u64, BIOME_SWAMP, true)
+    let .Some(half) = clock.water_colour(4_500_000_000u64, BIOME_SWAMP, true) else { assert false; return }
+    assert (half.x - (sea.x + bog.x) * 0.5f32).abs() < 0.005f32 && (half.z - (sea.z + bog.z) * 0.5f32).abs() < 0.005f32
+
     // Wave 6: SetChunkCacheRadius (0x55), SetEntityMotion (0x5A), HurtAnimation (0x24), DamageEvent (0x1A), SetEquipment (0x5B)
     let cs = CombatSyncState.new()
     let chat_log: Vec<str> = []
