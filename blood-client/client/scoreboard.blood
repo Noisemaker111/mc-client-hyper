@@ -1,0 +1,263 @@
+/// The server's scoreboard as far as the sidebar shows it: objectives, scores and teams.
+/// @derived net/minecraft/world/scores/Scoreboard & net/minecraft/client/multiplayer/ClientPacketListener & net/minecraft/client/gui/Gui.displayScoreboardSidebar
+namespace voxel_client
+
+pub const S2C_RESET_SCORE: i32 = 0x44
+pub const S2C_SET_PLAYER_TEAM: i32 = 0x60
+
+/// `NumberFormat`: what is written for a score.
+priv struct ScoreFormat {
+    /// Whether the server chose one; without it the objective's does, and without that the number is red.
+    set: bool = false
+    /// A fixed text in place of the number; empty with `fixed` is the blank format.
+    fixed: bool = false
+    text: str = ""
+}
+
+priv struct ScoreObjective {
+    name: str
+    title: str
+    format: ScoreFormat
+}
+
+priv struct ScoreLine {
+    owner: str
+    objective: str
+    value: i32
+    /// The name shown in place of the owner's, if not empty.
+    display: str
+    format: ScoreFormat
+}
+
+priv struct ScoreTeam {
+    name: str
+    prefix: str
+    suffix: str
+    /// The § code of the team's colour, or empty.
+    colour: str
+    members: Vec<str>
+}
+
+pub struct Scoreboard {
+    objectives: Vec<ScoreObjective> = []
+    scores: Vec<ScoreLine> = []
+    teams: Vec<ScoreTeam> = []
+    /// The objective in the sidebar slot.
+    shown: str = ""
+}
+
+/// One row of the sidebar: both texts may hold § codes.
+pub struct SidebarRow {
+    pub name: str
+    pub score: str
+}
+
+pub struct Sidebar {
+    pub title: str = ""
+    pub rows: Vec<SidebarRow> = []
+}
+
+priv fn read_component(raw: [u8], at: u64) -> (str, u64) fails { NetError } {
+    let (text, next) = extract_network_nbt_text(raw, at)?
+    (text, next)
+}
+
+/// An optional `NumberFormat`: absent, blank (0), a style (1) or a fixed component (2).
+priv fn read_format(raw: [u8], at: u64) -> (ScoreFormat, u64) fails { NetError } {
+    let (has, p1) = mc_read_u8(raw, at)?
+    if has == 0u8 { return (ScoreFormat {}, p1) }
+    let (kind, p2) = mc_read_varint(raw, p1)?
+    if kind == 0 { return (ScoreFormat { set: true, fixed: true }, p2) }
+    let (text, p3) = read_component(raw, p2)?
+    // A style leaves the number standing; its colour is what an empty component of that style writes.
+    (ScoreFormat { set: true, fixed: kind == 2, text }, p3)
+}
+
+/// `ChatFormatting` by its place: the sixteen colours, then the styles and reset.
+priv fn team_colour(id: i32) -> str {
+    let codes = ["§0", "§1", "§2", "§3", "§4", "§5", "§6", "§7", "§8", "§9", "§a", "§b", "§c", "§d", "§e", "§f"]
+    if id >= 0 && id < 16 { codes[id.to_u64()].clone() } else { "" }
+}
+
+priv fn Scoreboard.objective_at(s: Scoreboard, name: str) -> Option<u64> {
+    for i in 0u64..s.objectives.len() { if s.objectives[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Scoreboard.team_at(s: Scoreboard, name: str) -> Option<u64> {
+    for i in 0u64..s.teams.len() { if s.teams[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Drops the scores of `owner` in `objective`, or in every one when it is empty.
+priv fn Scoreboard.forget(mut s: Scoreboard, owner: str, objective: str) {
+    let i = s.scores.len()
+    while i > 0u64 {
+        i -= 1u64
+        if (owner.is_empty() || s.scores[i].owner == owner) && (objective.is_empty() || s.scores[i].objective == objective) {
+            let _ = try s.scores.remove(i)
+        }
+    }
+}
+
+priv fn Scoreboard.read_objective(mut s: Scoreboard, raw: [u8]) fails { NetError } {
+    let (name, p1) = mc_read_string(raw, 0u64)?
+    let (mode, p2) = mc_read_u8(raw, p1)?
+    if mode == 1u8 {
+        if s.objective_at(name) is .Some(i) { let _ = try s.objectives.remove(i) }
+        s.forget("", name)
+        if s.shown == name { s.shown = "" }
+        return
+    }
+    let (title, p3) = read_component(raw, p2)?
+    let (_render, p4) = mc_read_varint(raw, p3)?
+    let (format, _p5) = read_format(raw, p4)?
+    let objective = ScoreObjective { name: name.clone(), title, format }
+    if s.objective_at(name) is .Some(i) { s.objectives[i] = objective } else { s.objectives.push(objective) }
+}
+
+priv fn Scoreboard.read_score(mut s: Scoreboard, raw: [u8]) fails { NetError } {
+    let (owner, p1) = mc_read_string(raw, 0u64)?
+    let (objective, p2) = mc_read_string(raw, p1)?
+    let (value, p3) = mc_read_varint(raw, p2)?
+    let (named, p4) = mc_read_u8(raw, p3)?
+    let display = ""
+    let at = p4
+    if named != 0u8 {
+        let (text, next) = read_component(raw, p4)?
+        display = text
+        at = next
+    }
+    let (format, _p5) = read_format(raw, at)?
+    let line = ScoreLine { owner: owner.clone(), objective: objective.clone(), value, display, format }
+    for i in 0u64..s.scores.len() {
+        if s.scores[i].owner == owner && s.scores[i].objective == objective {
+            s.scores[i] = line
+            return
+        }
+    }
+    s.scores.push(line)
+}
+
+/// Methods: 0 makes a team, 1 removes it, 2 changes it, 3 adds members, 4 removes them.
+priv fn Scoreboard.read_team(mut s: Scoreboard, raw: [u8]) fails { NetError } {
+    let (name, p1) = mc_read_string(raw, 0u64)?
+    let (method, at) = mc_read_u8(raw, p1)?
+    if method == 1u8 {
+        if s.team_at(name) is .Some(i) { let _ = try s.teams.remove(i) }
+        return
+    }
+    if s.team_at(name) is .None { s.teams.push(ScoreTeam { name: name.clone(), prefix: "", suffix: "", colour: "", members: [] }) }
+    let .Some(i) = s.team_at(name) else { return }
+    if method == 0u8 || method == 2u8 {
+        let (_display, p2) = read_component(raw, at)?
+        let (_flags, p3) = mc_read_u8(raw, p2)?
+        let (_tags, p4) = mc_read_string(raw, p3)?
+        let (_collision, p5) = mc_read_string(raw, p4)?
+        let (colour, p6) = mc_read_varint(raw, p5)?
+        let (prefix, p7) = read_component(raw, p6)?
+        let (suffix, p8) = read_component(raw, p7)?
+        s.teams[i].colour = team_colour(colour)
+        s.teams[i].prefix = prefix
+        s.teams[i].suffix = suffix
+        at = p8
+    }
+    if method == 0u8 || method == 3u8 || method == 4u8 {
+        let (count, p2) = mc_read_varint(raw, at)?
+        let cur = p2
+        for _ in 0..count {
+            let (member, next) = mc_read_string(raw, cur)?
+            cur = next
+            // A name is in one team at a time.
+            for t in 0u64..s.teams.len() {
+                let m = s.teams[t].members.len()
+                while m > 0u64 {
+                    m -= 1u64
+                    if s.teams[t].members[m] == member { let _ = try s.teams[t].members.remove(m) }
+                }
+            }
+            if method != 4u8 { s.teams[i].members.push(member) }
+        }
+    }
+}
+
+priv fn Scoreboard.read(mut s: Scoreboard, packet_id: i32, raw: [u8]) fails { NetError } {
+    if packet_id == S2C_SET_OBJECTIVE { s.read_objective(raw)? }
+    else if packet_id == S2C_SET_SCORE { s.read_score(raw)? }
+    else if packet_id == S2C_SET_PLAYER_TEAM { s.read_team(raw)? }
+    else if packet_id == S2C_SET_DISPLAY_OBJECTIVE {
+        let (slot, p1) = mc_read_varint(raw, 0u64)?
+        let (name, _p2) = mc_read_string(raw, p1)?
+        if slot == 1 { s.shown = name }
+    } else if packet_id == S2C_RESET_SCORE {
+        let (owner, p1) = mc_read_string(raw, 0u64)?
+        let (only, p2) = mc_read_u8(raw, p1)?
+        let objective = ""
+        if only != 0u8 {
+            let (name, _p3) = mc_read_string(raw, p2)?
+            objective = name
+        }
+        s.forget(owner, objective)
+    }
+}
+
+/// Takes in a play packet if it is one of the scoreboard's; a cut-off one changes nothing.
+pub fn Scoreboard.apply(mut s: Scoreboard, packet_id: i32, raw: [u8]) {
+    let _ = try s.read(packet_id, raw)
+}
+
+/// Higher score first, then by name with no regard to case.
+priv fn ranks_above(a: ScoreLine, b: ScoreLine) -> bool {
+    if a.value != b.value { return a.value > b.value }
+    let an = std.bytes.of_str(a.owner)
+    let bn = std.bytes.of_str(b.owner)
+    let av = an.view_of()
+    let bv = bn.view_of()
+    for i in 0u64..av.len() {
+        if i >= bv.len() { return false }
+        let c = if av[i] >= 65u8 && av[i] <= 90u8 { av[i] + 32u8 } else { av[i] }
+        let d = if bv[i] >= 65u8 && bv[i] <= 90u8 { bv[i] + 32u8 } else { bv[i] }
+        if c != d { return c < d }
+    }
+    av.len() < bv.len()
+}
+
+/// The owner's name between their team's prefix and suffix, in its colour.
+priv fn Scoreboard.named(s: Scoreboard, line: ScoreLine) -> str {
+    let name = if line.display.is_empty() { line.owner.clone() } else { line.display.clone() }
+    for t in 0u64..s.teams.len() {
+        for m in 0u64..s.teams[t].members.len() {
+            if s.teams[t].members[m] == line.owner { return "${s.teams[t].prefix}${s.teams[t].colour}${name}§r${s.teams[t].suffix}" }
+        }
+    }
+    name
+}
+
+/// What the sidebar slot shows: at most fifteen rows, names starting with `#` left out.
+pub fn Scoreboard.sidebar(s: Scoreboard) -> Sidebar {
+    let .Some(o) = s.objective_at(s.shown) else { return Sidebar {} }
+    let order: Vec<u64> = []
+    for i in 0u64..s.scores.len() {
+        if s.scores[i].objective != s.shown || s.scores[i].owner.starts_with("#") { continue }
+        order.push(i)
+        let k = order.len() - 1u64
+        while k > 0u64 && ranks_above(s.scores[i], s.scores[order[k - 1u64]]) {
+            order[k] = order[k - 1u64]
+            k -= 1u64
+        }
+        order[k] = i
+    }
+    let rows: Vec<SidebarRow> = []
+    for n in 0u64..order.len() {
+        if n == 15u64 { break }
+        let i = order[n]
+        let value = s.scores[i].value
+        let own = s.scores[i].format.set
+        let fixed = if own { s.scores[i].format.fixed } else { s.objectives[o].format.fixed }
+        let text = if own { s.scores[i].format.text.clone() } else { s.objectives[o].format.text.clone() }
+        let chosen = own || s.objectives[o].format.set
+        let score = if fixed { text } else if chosen { "${text}${value}" } else { "§c${value}" }
+        rows.push(SidebarRow { name: s.named(s.scores[i]), score })
+    }
+    Sidebar { title: s.objectives[o].title.clone(), rows }
+}
