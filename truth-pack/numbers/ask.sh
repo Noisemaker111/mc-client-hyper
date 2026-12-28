@@ -127,6 +127,7 @@ declare -A by=(
   [Figures]=Figures
   [FollowedSounds]=Followed
   [Camera]=Shaken
+  [Packs]=Packed
 )
 for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') ${!by[*]}}; do
   main=${by[$ask]:-Ask$ask}
