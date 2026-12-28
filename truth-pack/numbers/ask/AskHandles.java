@@ -514,6 +514,44 @@ public class AskHandles {
             });
         }
 
+        // What is written on a sign, both sides, as the server sends it after the block.
+        var signs = new BlockPos[] { new BlockPos(3, 70, 5), new BlockPos(12, -20, 9) };
+        String[][] written = { { "hello", "", "a \u00a7cred word", "日本語 ✓" }, { "one", "two", "three", "four" }, { "", "", "", "" } };
+        for (int i = 0; i < 6; i++) {
+            var at = signs[i % 2];
+            if (i < 2) {
+                Collections.addAll(ABOUT, at.getX(), at.getY(), at.getZ());
+                say("block_update", new ClientboundBlockUpdatePacket(at, Blocks.OAK_SIGN.defaultBlockState()),
+                    () -> List.of("cells " + at.getX() + "," + at.getY() + "," + at.getZ() + ":" + Block.getId(stage.getBlockState(at))));
+            }
+            var tag = new net.minecraft.nbt.CompoundTag();
+            for (int side = 0; side < 2; side++) {
+                var text = new net.minecraft.nbt.CompoundTag();
+                var messages = new net.minecraft.nbt.ListTag();
+                for (String line : written[(i + side) % 3]) messages.add(net.minecraft.nbt.StringTag.valueOf(Component.Serializer.toJson(Component.literal(line), access)));
+                text.put("messages", messages);
+                text.putString("color", new String[] { "black", "red", "light_blue" }[(i + side) % 3]);
+                text.putBoolean("has_glowing_text", (i + side) % 2 == 0);
+                tag.put(side == 0 ? "front_text" : "back_text", text);
+            }
+            var buf = new net.minecraft.network.RegistryFriendlyByteBuf(Unpooled.buffer(), (net.minecraft.core.RegistryAccess) access);
+            buf.writeBlockPos(at);
+            net.minecraft.network.codec.ByteBufCodecs.registry(net.minecraft.core.registries.Registries.BLOCK_ENTITY_TYPE).encode(buf, net.minecraft.world.level.block.entity.BlockEntityType.SIGN);
+            buf.writeNbt(tag);
+            Collections.addAll(ABOUT, at.getX(), at.getY(), at.getZ());
+            say("block_entity_data", ClientboundBlockEntityDataPacket.STREAM_CODEC.decode(buf), () -> {
+                var sign = (net.minecraft.world.level.block.entity.SignBlockEntity) stage.getBlockEntity(at);
+                var lines = new ArrayList<String>();
+                for (boolean front : new boolean[] { true, false }) {
+                    var text = sign.getText(front);
+                    for (int k = 0; k < 4; k++) lines.add("line " + text.getMessage(k, false).getString());
+                    lines.add("dye " + text.getColor().getName());
+                    lines.add("glows " + flag(text.hasGlowingText()));
+                }
+                return lines;
+            });
+        }
+
         // Who sits on what, whose eyes are looked through, and being sent away.
         me.setId(99);
         stage.addEntity(me);
