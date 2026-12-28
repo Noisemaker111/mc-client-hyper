@@ -1227,6 +1227,7 @@ priv fn run_interactive_window_client(
     let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}; let switcher = GameModeSwitcher {}; let f4_was = false; let credits = WinScreen {}; let credits_ns: u64 = 0u64
     let eye_clock = EyeClock {}
     let view_clock = ViewClock {}
+    let own_look: Option<(f32, f32)> = .None
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
     if assets_path != bare_jar && std.mem.take(mut sounds.book) is .Some(book) { book.lay_over(jar_bytes.view_of()); sounds.book = .Some(move book) }
@@ -1234,6 +1235,7 @@ priv fn run_interactive_window_client(
 
     loop {
         let st = if puppet.on { puppet.next() } else { poll_win32_window() }
+        if own_look is .Some((yaw, pitch)) { cam.yaw_deg = yaw; cam.pitch_deg = pitch; own_look = .None }
         if !st.open { break }; if leave || (!connected && placed_from_server) { conn.close(); leave = false; paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.join(nh, np, username, Account.from_outside())) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry) } else { return 0u8 } }
         if st.resized && st.width > 0u32 && st.height > 0u32 {
             let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
@@ -1413,7 +1415,7 @@ priv fn run_interactive_window_client(
                     placed_from_server = true
                 }
             }
-            if conn.respawn_count != lives { lives = conn.respawn_count; let at = own.mover.at; own.start_over(at) }
+            if conn.respawn_count != lives { lives = conn.respawn_count; conn.combat.watches = 0; let at = own.mover.at; own.start_over(at) }
             own.obey(mut conn)
             if conn.combat.has_forced_hotbar { selected_slot = conn.combat.forced_hotbar_slot; conn.combat.has_forced_hotbar = false }
         }
@@ -1446,7 +1448,7 @@ priv fn run_interactive_window_client(
         while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32
             let speed = conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()] * (if own.mover.sped { 1.3 } else { 1.0 })
             let pace = ViewPace { speed: speed.to_f32(), walking: conn.combat.walk_speed, flying: own.mover.flying, drawn: if in_use && used_item == ITEM_ID_BOW { .Some(use_ticks.to_i32()) } else { .None }, scoping }
-            view_clock.tick(pace.width(fov_effects))
+            view_clock.tick(if world.watched != 0 { 1.0f32 } else { pace.width(fov_effects) })
             conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; world.tick_cracks(); needle_ticks += 1u32
             if connected { connected = tick_own(mut own, mut world, assets.registry, mut particles.engine, mut conn, mut followers, mut given, st, mut cam, selected_slot, ui_open, auto_jump) }
             tick_own_rockets(mut own, mut world, assets.registry, mut particles.engine)
@@ -1545,13 +1547,19 @@ priv fn run_interactive_window_client(
         let (stride, swing) = own.stride(part)
         cam.stride = stride
         cam.swing = if (setting_value(settings.view_of(), "bobView") ?? "true") == "true" { swing } else { 0.0f32 }
+        // Spectating somebody: this player's own look is kept for the next frame.
+        let watching: Option<RemoteEntity> = if conn.combat.watches == conn.entity_id { .None } else { world.entities.lookup(conn.combat.watches) }
+        let watched = if watching is .Some(e) { e.entity_id } else { 0 }
+        if watched != world.watched { world.watched = watched; world.entities_dirty = true }
+        let through: u32 = if watching is .Some(e) { eyes_of(e.entity_type) } else { 0u32 }
+        if watching is .Some(e) { own_look = .Some((cam.yaw_deg, cam.pitch_deg)); cam.look_out_of(e) }
         let seen_from = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let in_fluid = is_water_state(seen_from) || is_lava_state(seen_from)
         let lying: f32 = if conn.combat.player_dead { conn.combat.dead_ticks.to_f32() + part } else { -1.0f32 }
         cam.fov_y_rad = view_clock.degrees(fov_option, fov_effects, in_fluid, lying, part) * 0.017453292f32
         cam.hand_fov_rad = view_height(70.0f32, fov_effects, in_fluid, lying) * 0.017453292f32
         let blow_left = conn.combat.hurt_left.to_f32() - part
-        cam.blow = if lying >= 0.0f32 || blow_left >= 0.0f32 { .Some(blow_matrix(blow_left, HURT_LASTS.to_f32(), conn.combat.hurt_yaw_deg, setting_number(settings.view_of(), "damageTiltStrength", 1.0f32), lying)) } else { .None }
+        cam.blow = if watched != 0 { .None } else if lying >= 0.0f32 || blow_left >= 0.0f32 { .Some(blow_matrix(blow_left, HURT_LASTS.to_f32(), conn.combat.hurt_yaw_deg, setting_number(settings.view_of(), "damageTiltStrength", 1.0f32), lying)) } else { .None }
         // Nausea and portals swim the view as far as the options let them, and what nausea may not swim it tints.
         let queasy = conn.mob_effects.has(EFFECT_NAUSEA)
         let swirl = portal.at(part)
@@ -1662,7 +1670,8 @@ priv fn run_interactive_window_client(
             main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: if use_key.held != 0u8 { use_key.held } else if active_using_item { 1u8 } else { 0u8 }, use_ticks,
             main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, slim_arms: conn.container.player_slim,
         }
-        let _ = upload_hand(cam, mut world, assets.registry, mut hand, cur_h.to_f32())
+        // `GameRenderer.renderItemInHand`: a spectator has no hand.
+        if conn.game_mode == 3u8 { let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT) } else { let _ = upload_hand(cam, mut world, assets.registry, mut hand, cur_h.to_f32()) }
 
         let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let rd_chunks = if conn.view_distance >= 2u8 && conn.view_distance <= 32u8 { conn.view_distance.to_u32() } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
@@ -1770,7 +1779,7 @@ priv fn run_interactive_window_client(
         frame.cloud_shift = cloud_shift
         frame.atmo.shadow_strength = 0.0f32
         let uni = frame_uniforms(cam, moment, frame, anim_time_sec)
-        let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 }) }
+        let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), (if use_shadows { 1u32 } else { 0u32 }) | (through << 1u32)) }
         if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
         if puppet.on {
             let screen = if paused { menu_name.clone() } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { conn.container.title.clone() } else if world.self_sleeping { "InBedChatScreen" } else { "" }
