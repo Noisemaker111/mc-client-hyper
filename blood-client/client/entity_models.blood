@@ -4,22 +4,29 @@ namespace voxel_client
 
 /// One part's pose this frame, in model pixels and radians.
 @derive(Copy, Eq)
-priv struct ModelPose {
+struct ModelPose {
     x: f32
     y: f32
     z: f32
     xr: f32
     yr: f32
     zr: f32
+    /// `ModelPart.visible` off: neither it nor its children are drawn.
     hidden: bool
+    /// `ModelPart.skipDraw`: its own cubes are left out, its children still drawn.
+    skipped: bool
+    /// `ModelPart.xScale`, `yScale` and `zScale`.
+    sx: f32
+    sy: f32
+    sz: f32
 }
 
-priv fn model_poses(layer: u64) -> Vec<ModelPose> {
+fn model_poses(layer: u64) -> Vec<ModelPose> {
     let (first, count) = MODEL_LAYER_PARTS[layer]
     let out: Vec<ModelPose> = Vec.with_capacity(count.to_u64())
     for i in first.to_u64()..(first + count).to_u64() {
         let (_, x, y, z, xr, yr, zr, _, _) = MODEL_PARTS[i]
-        out.push(ModelPose { x, y, z, xr, yr, zr, hidden: false })
+        out.push(ModelPose { x, y, z, xr, yr, zr, hidden: false, skipped: false, sx: 1.0f32, sy: 1.0f32, sz: 1.0f32 })
     }
     out
 }
@@ -35,40 +42,97 @@ priv fn model_part(layer: u64, name: str) -> u64 {
 
 /// The texture a layer is drawn with: its place and size in the atlas.
 @derive(Copy, Eq)
-priv struct ModelSheet {
+struct ModelSheet {
     x: u32
     y: u32
     w: u32
     h: u32
+    /// The colour the model is multiplied by.
+    tint: (u8, u8, u8)
 }
 
-priv fn model_sheet(x: u32, y: u32, w: u32, h: u32) -> ModelSheet { ModelSheet { x, y, w, h } }
+fn model_sheet(x: u32, y: u32, w: u32, h: u32) -> ModelSheet { ModelSheet { x, y, w, h, tint: (255u8, 255u8, 255u8) } }
+
+/// `KeyframeAnimations.animate`: adds to each bone of `layer` what clip `anim` says `seconds` in, `scale` of it.
+/// @derived net/minecraft/client/animation/KeyframeAnimations.animate & AnimationChannel.Interpolations
+fn animate_model(layer: u64, mut poses: Vec<ModelPose>, anim: u64, seconds: f32, scale: f32) {
+    let (length, looping, first, count) = MODEL_ANIMS[anim]
+    let t = if looping { seconds - std.f32.floor(seconds / length) * length } else { seconds }
+    for c in first.to_u64()..(first + count).to_u64() {
+        let (bone, target, start, n) = ANIM_CHANNELS[c]
+        let from = start.to_u64()
+        let last = from + n.to_u64() - 1u64
+        // The key before the first at or after `t`, and the one after it.
+        let i = from
+        while i < last {
+            let (next, _, _, _, _) = ANIM_KEYS[i + 1u64]
+            if next >= t { break }
+            i += 1u64
+        }
+        let j = if i < last { i + 1u64 } else { last }
+        let (ti, xi, yi, zi, _) = ANIM_KEYS[i]
+        let (tj, xj, yj, zj, spline) = ANIM_KEYS[j]
+        let a = if j != i { std.f32.min(std.f32.max((t - ti) / (tj - ti), 0.0f32), 1.0f32) } else { 0.0f32 }
+        let x: f32 = xi + a * (xj - xi)
+        let y: f32 = yi + a * (yj - yi)
+        let z: f32 = zi + a * (zj - zi)
+        if spline {
+            let (_, xh, yh, zh, _) = ANIM_KEYS[if i > from { i - 1u64 } else { from }]
+            let (_, xk, yk, zk, _) = ANIM_KEYS[if j < last { j + 1u64 } else { last }]
+            x = catmull_rom(a, xh, xi, xj, xk)
+            y = catmull_rom(a, yh, yi, yj, yk)
+            z = catmull_rom(a, zh, zi, zj, zk)
+        }
+        let at = model_part(layer, bone)
+        let p = poses[at]
+        if target == 0u8 { p.x = p.x + x * scale; p.y = p.y + y * scale; p.z = p.z + z * scale }
+        else if target == 1u8 { p.xr = p.xr + x * scale; p.yr = p.yr + y * scale; p.zr = p.zr + z * scale }
+        else { p.sx = p.sx + x * scale; p.sy = p.sy + y * scale; p.sz = p.sz + z * scale }
+        poses[at] = p
+    }
+}
 
 /// `ModelPart.render`: every part under its parent's pose, each polygon as vanilla baked it.
 /// @derived net/minecraft/client/model/geom/ModelPart.render
-priv fn render_model(
+fn render_model(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: u64, root: Pose4, poses: Vec<ModelPose>,
     sheet: ModelSheet, sky8: u8, blk8: u8,
 ) -> u64 {
+    let apart: Vec<(str, Pose4)> = Vec.new()
+    render_model_apart(mut verts, mut inds, layer, root, apart, poses, sheet, sky8, blk8)
+}
+
+/// `render_model` for a young animal, whose parts named in `apart` (with their children) are drawn under their own
+/// root and the rest under `root`.
+priv fn render_model_apart(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: u64, root: Pose4, apart: Vec<(str, Pose4)>,
+    poses: Vec<ModelPose>, sheet: ModelSheet, sky8: u8, blk8: u8,
+) -> u64 {
     let (first, count) = MODEL_LAYER_PARTS[layer]
     let world: Vec<Pose4> = Vec.with_capacity(count.to_u64())
+    let unseen: Vec<bool> = Vec.with_capacity(count.to_u64())
     let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
     let quads: u64 = 0u64
     let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
     for i in 0u64..count.to_u64() {
         let (parent, _, _, _, _, _, _, quad, n) = MODEL_PARTS[first.to_u64() + i]
         let above = if parent >= 0 { world[parent.to_u64()] } else { root }
+        if parent == 0 {
+            for (name, own) in apart { if name == MODEL_PART_NAMES[first.to_u64() + i] { above = own } }
+        }
         let p = poses[i]
-        let pose = above.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
+        let turned = above.apply_model_part(p.x, p.y, p.z, p.xr, p.yr, p.zr)
+        let pose = if p.sx == 1.0f32 && p.sy == 1.0f32 && p.sz == 1.0f32 { turned } else { turned.mul(Pose4.scaling(p.sx, p.sy, p.sz)) }
         world.push(pose)
-        if p.hidden { continue }
+        unseen.push(p.hidden || (parent >= 0 && unseen[parent.to_u64()]))
+        if unseen[i] || p.skipped { continue }
         for q in quad.to_u64()..(quad + n).to_u64() {
             let at = q * 20u64
             let c: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
             for k in 0u64..4u64 {
                 c[k] = pose.transform_pt(MODEL_QUADS[at + k * 5u64], MODEL_QUADS[at + k * 5u64 + 1u64], MODEL_QUADS[at + k * 5u64 + 2u64])
             }
-            let col = pack_vertex_color(255u8, 255u8, 255u8, vanilla_entity_mix_light_f32(c[0u64], c[1u64], c[2u64]))
+            let col = pack_vertex_color(sheet.tint.0, sheet.tint.1, sheet.tint.2, vanilla_entity_mix_light_f32(c[0u64], c[1u64], c[2u64]))
             let base = verts.len().to_u32()
             for k in 0u64..4u64 {
                 let u = (sheet.x.to_f32() + MODEL_QUADS[at + k * 5u64 + 3u64] * sheet.w.to_f32()) / aw
@@ -86,10 +150,9 @@ priv fn render_model(
 /// `LivingEntityRenderer.render`: stand at the entity, turn to the body, flip into model space, apply the
 /// renderer's own `scale`, then drop by the model's feet height.
 /// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render
-priv fn model_root(ent: RemoteEntity, yaw_deg: f32, pitch_deg: f32, scale: (f32, f32, f32), shift: (f32, f32, f32)) -> Pose4 {
+fn model_root(ent: RemoteEntity, yaw_deg: f32, pitch_deg: f32, scale: (f32, f32, f32), shift: (f32, f32, f32)) -> Pose4 {
     let d2r: f32 = 0.0174532925f32
-    Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
-        .mul(Pose4.rot_y((180.0f32 - yaw_deg) * d2r))
+    living_turn(ent, yaw_deg)
         .mul(Pose4.rot_x(pitch_deg * d2r))
         .mul(Pose4.scaling(-scale.0, -scale.1, scale.2))
         .mul(Pose4.translation(shift.0, shift.1, shift.2))
@@ -123,14 +186,14 @@ priv fn ride(layer: u64, mut poses: Vec<ModelPose>, rider: str, under: str, slid
     poses[at] = p
 }
 
-priv fn turn_part(layer: u64, mut poses: Vec<ModelPose>, name: str, xr: f32, yr: f32, zr: f32) {
+fn turn_part(layer: u64, mut poses: Vec<ModelPose>, name: str, xr: f32, yr: f32, zr: f32) {
     let at = model_part(layer, name)
     let p = poses[at]
     p.xr = xr; p.yr = yr; p.zr = zr
     poses[at] = p
 }
 
-priv fn place_part(layer: u64, mut poses: Vec<ModelPose>, name: str, x: f32, y: f32, z: f32) {
+fn place_part(layer: u64, mut poses: Vec<ModelPose>, name: str, x: f32, y: f32, z: f32) {
     let at = model_part(layer, name)
     let p = poses[at]
     p.x = x; p.y = y; p.z = z
@@ -143,6 +206,7 @@ pub fn is_model_mob(et: i32) -> bool {
         || et == ENTITY_TYPE_HOGLIN || et == ENTITY_TYPE_ZOGLIN || et == ENTITY_TYPE_GHAST || et == ENTITY_TYPE_MAGMA_CUBE
         || et == ENTITY_TYPE_WITHER || et == ENTITY_TYPE_SHULKER || et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE
         || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN || et == ENTITY_TYPE_SQUID || et == ENTITY_TYPE_GLOW_SQUID
+        || is_animal_model(et) || is_villager_model(et) || is_small_model(et) || is_farm_model(et)
         || et == ENTITY_TYPE_ALLAY || et == ENTITY_TYPE_ENDERMAN || et == ENTITY_TYPE_WARDEN
 }
 
@@ -239,21 +303,35 @@ priv fn only_parts(layer: u64, poses: Vec<ModelPose>, names: [str; 5]) -> Vec<Mo
     let out: Vec<ModelPose> = Vec.with_capacity(poses.len())
     for i in 0u64..poses.len() {
         let p = poses[i]
-        p.hidden = true
+        p.skipped = true
         out.push(p)
     }
     for name in names {
         let at = model_part(layer, name)
         let p = out[at]
-        p.hidden = false
+        p.skipped = false
         out[at] = p
     }
     out
 }
 
+/// `Squid.xBodyRot` of one out of water: it leans towards a right angle by a fiftieth each tick.
+priv fn squid_pitch(age: f32) -> f32 {
+    let lean: f32 = 0.0f32
+    let tick: f32 = 1.0f32
+    while tick < age {
+        lean = lean + (-90.0f32 - lean) * 0.02f32
+        tick = tick + 1.0f32
+    }
+    lean
+}
+
+pub const WITHER_SHIELDED_X: u32 = 896u32
+pub const WITHER_SHIELDED_Y: u32 = 2_688u32
+
 /// The mobs this file draws; `.None` leaves the entity to the other emitters.
 pub fn emit_vanilla_model_mob(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, dimension: u8, sky8: u8, blk8: u8,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, dimension: u8, wet: bool, sky8: u8, blk8: u8,
 ) -> Option<u64> {
     let et = ent.entity_type
     let d2r: f32 = 0.0174532925f32
@@ -326,12 +404,22 @@ pub fn emit_vanilla_model_mob(
         let l = MODEL_GUARDIAN
         let poses = model_poses(l)
         turn_part(l, mut poses, "head", head_x, head_y, 0.0f32)
-        // A still guardian's spikes stand out, breathing a hundredth of their length.
+        // `Guardian.aiStep`'s `clientSideSpikesAnimation`: from nothing it stands out six hundredths of what is left
+        // each tick while still, is drawn in while moving, and flickers at random out of water. `getSpikeOffset`
+        // pulls each spike in by 0.55 of what is missing.
+        let ticks: f32 = age - 1.0f32
+        let out: f32 = if ticks < 1.0f32 || (wet && ent.walk_speed > 0.00001f32) { 0.0f32 }
+            else if wet { 1.0f32 - std.f32.pow(0.94f32, ticks) }
+            else {
+                let drawn = std.f32.sin((ticks + ent.entity_id.to_u32().to_f32()) * 12.9898f32) * 43758.547f32
+                drawn - std.f32.floor(drawn)
+            }
+        let withdrawn = (1.0f32 - out) * 0.55f32
         for i in 0i64..12i64 {
             let at = model_part(l, "spike$i")
             let p = poses[at]
             let rest = 1.0f32 + model_cos(i.to_f32()) * 0.01f32
-            let now = 1.0f32 + model_cos(age * 1.5f32 + i.to_f32()) * 0.01f32
+            let now = 1.0f32 + model_cos(age * 1.5f32 + i.to_f32()) * 0.01f32 - withdrawn
             p.x = p.x / rest * now; p.y = 16.0f32 + (p.y - 16.0f32) / rest * now; p.z = p.z / rest * now
             poses[at] = p
         }
@@ -418,7 +506,19 @@ pub fn emit_vanilla_model_mob(
         place_part(l, mut poses, "tail", -2.0f32, 6.9f32 + model_cos(ribs) * 10.0f32, -0.5f32 + model_sin(ribs) * 10.0f32)
         turn_part(l, mut poses, "tail", (0.265f32 + 0.1f32 * breath) * pi, 0.0f32, 0.0f32)
         turn_part(l, mut poses, "center_head", head_x, head_y, 0.0f32)
-        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, (2.0f32, 2.0f32, 2.0f32), none), poses, model_sheet(ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32), sky8, 255u8))
+        // `WitherBoss.aiStep` turns an idle side head from zero to the body's yaw, ten degrees a tick.
+        let away = wrap_degrees(ent.yaw_deg)
+        let turned = std.f32.min(std.f32.max(away, -10.0f32 * (age - 1.0f32)), 10.0f32 * (age - 1.0f32))
+        let side = (turned - away) * d2r
+        turn_part(l, mut poses, "right_head", 0.0f32, side, 0.0f32)
+        turn_part(l, mut poses, "left_head", 0.0f32, side, 0.0f32)
+        // `WitherBossRenderer`: newly summoned it is smaller and wears its blue skin, blinking as it ends.
+        let shielded = if ent.variant > 0 { ent.variant } else { 0 }
+        let size: f32 = if shielded > 0 { 2.0f32 - shielded.to_f32() / 440.0f32 } else { 2.0f32 }
+        let blue = shielded > 80 || (shielded > 0 && (shielded / 5) % 2 != 1)
+        let sheet = if blue { model_sheet(WITHER_SHIELDED_X, WITHER_SHIELDED_Y, 64u32, 64u32) }
+            else { model_sheet(ENTITY_SHEET_WITHER_X, ENTITY_SHEET_WITHER_Y, 64u32, 64u32) }
+        return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, (size, size, size), none), poses, sheet, sky8, 255u8))
     }
     if et == ENTITY_TYPE_SHULKER {
         let l = MODEL_SHULKER
@@ -482,13 +582,24 @@ pub fn emit_vanilla_model_mob(
         // `SquidRenderer.setupRotations`: turned about a point half a block up, then lowered 1.2.
         let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.5f32, ent.z.to_f32())
             .mul(Pose4.rot_y((180.0f32 - yaw) * d2r))
+            .mul(Pose4.rot_x(squid_pitch(age) * d2r))
             .mul(Pose4.translation(0.0f32, -1.2f32, 0.0f32))
             .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
             .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
         // A glow squid lights itself.
-        return .Some(render_model(mut verts, mut inds, l, root, model_poses(l), model_sheet(sx, sy, 64u32, 32u32), sky8, if glow { 255u8 } else { blk8 }))
+        // `Squid.aiStep` out of water: the arms open with `tentacleMovement`, which a client stops at a full turn.
+        let ticks = age - 1.0f32
+        let moved = std.f32.min(0.13333334f32 * ticks, 6.2831855f32)
+        let opened = model_sin(moved)
+        let angle = (if opened < 0.0f32 { -opened } else { opened }) * pi * 0.25f32
+        let poses = model_poses(l)
+        for i in 0i64..8i64 { turn_part(l, mut poses, "tentacle$i", angle, poses[model_part(l, "tentacle$i")].yr, 0.0f32) }
+        return .Some(render_model(mut verts, mut inds, l, root, poses, model_sheet(sx, sy, 64u32, 32u32), sky8, if glow { 255u8 } else { blk8 }))
     }
-    .None
+    if is_villager_model(et) { return .Some(emit_villager_model(mut verts, mut inds, ent, age, sky8, blk8)) }
+    if is_small_model(et) { return .Some(emit_small_model(mut verts, mut inds, ent, age, wet, sky8, blk8)) }
+    if is_farm_model(et) { return .Some(emit_farm_model(mut verts, mut inds, ent, age, sky8, blk8)) }
+    emit_animal_model(mut verts, mut inds, ent, age, wet, sky8, blk8)
 }
 
 /// The bioluminescent `WardenEmissiveLayer`: the head, arms and legs again, blended and lit full.

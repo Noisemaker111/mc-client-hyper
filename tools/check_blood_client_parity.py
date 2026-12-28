@@ -117,7 +117,7 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
     (
         "blood-client/client/entities.blood",
         r"\bDEFAULT_SKINS_Y\b",
-        "must render slim-arm player entities (Alex) with official slim/alex.png layout",
+        "must give a player with no skin one of vanilla's default skins, slim-armed ones included",
     ),
 ]
 

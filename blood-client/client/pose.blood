@@ -129,15 +129,33 @@ pub fn humanoid_anim(ent: RemoteEntity) -> MobAnimPose {
     anim
 }
 
+/// `LivingEntityRenderer.setupRotations`: the body faces its yaw, and topples onto its side as it dies.
+/// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.setupRotations
+pub fn living_turn(ent: RemoteEntity, yaw_deg: f32) -> Pose4 {
+    let age = ent.age.to_f32() + 1.0f32
+    // `isShaking`: frozen through.
+    let yaw = if (ent.stance & 0x04u8) != 0u8 { yaw_deg + std.f32.cos((ent.age.to_f32()) * 3.25f32) * PI * 0.4f32 } else { yaw_deg }
+    let asleep = (ent.stance & 0x01u8) != 0u8
+    let turned = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+    if !asleep { turned = turned.mul(Pose4.rot_y((180.0f32 - yaw) * RADIANS)) }
+    // `getFlipDegrees`: spiders fall right over.
+    let flip: f32 = if ent.entity_type == ENTITY_TYPE_SPIDER || ent.entity_type == ENTITY_TYPE_CAVE_SPIDER { PI } else { PI / 2.0f32 }
+    if ent.death_ticks > 0u8 {
+        let fall = std.f32.sqrt(ent.death_ticks.to_u32().to_f32() / 20.0f32 * 1.6f32)
+        turned = turned.mul(Pose4.rot_z((if fall > 1.0f32 { 1.0f32 } else { fall }) * flip))
+    } else if (ent.stance & 0x02u8) != 0u8 {
+        turned = turned.mul(Pose4.rot_x((-90.0f32 - ent.pitch_deg) * RADIANS)).mul(Pose4.rot_y(age * -75.0f32 * RADIANS))
+    } else if asleep {
+        // With no bed to face, the body's own yaw.
+        turned = turned.mul(Pose4.rot_y(yaw * RADIANS)).mul(Pose4.rot_z(flip)).mul(Pose4.rot_y(270.0f32 * RADIANS))
+    }
+    turned
+}
+
 /// `LivingEntityRenderer.render`: turned to the body's yaw, toppled by `setupRotations` while dying,
 /// flipped, scaled and dropped to the model's feet.
 /// @derived net/minecraft/client/renderer/entity/LivingEntityRenderer.render & setupRotations
 pub fn living_root(ent: RemoteEntity, scale: f32) -> Pose4 {
-    let turned = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
-        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * RADIANS))
-    if ent.death_ticks > 0u8 {
-        let fall = std.f32.sqrt(ent.death_ticks.to_u32().to_f32() / 20.0f32 * 1.6f32)
-        turned = turned.mul(Pose4.rot_z((if fall > 1.0f32 { 1.0f32 } else { fall }) * PI / 2.0f32))
-    }
+    let turned = living_turn(ent, ent.yaw_deg)
     turned.mul(Pose4.scaling(-scale, -scale, scale)).mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
 }

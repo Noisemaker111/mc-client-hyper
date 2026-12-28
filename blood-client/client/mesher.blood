@@ -445,6 +445,9 @@ priv fn pack_uv_scaled(val: f32, scale: f32) -> u32 {
     scaled.to_u32()
 }
 
+/// The vertex meta bit of a mob that is hurt or dying: drawn under the red overlay.
+pub const ENTITY_HURT_META: u32 = 0x0200_0000u32
+
 pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(verts.len() * 24u64)
     for i in 0u64..verts.len() {
@@ -456,7 +459,9 @@ pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
         let direct_bit: u32 = if culled { 0u32 } else { (v.packed_meta >> 5u32) & 1u32 }
         let raw_bit: u32 = if culled { 1u32 } else { (v.packed_meta >> 6u32) & 1u32 }
         let uv_scale: f32 = if raw_bit != 0u32 { 4096.0f32 } else { 2048.0f32 }
-        let uv_p = pack_uv_scaled(v.u, uv_scale) | (pack_uv_scaled(v.v, uv_scale) << 16u32)
+        // Bit 15 of a raw coordinate carries `ENTITY_HURT_META` to the shader.
+        let hurt_bit: u32 = if raw_bit != 0u32 && (v.packed_meta & ENTITY_HURT_META) != 0u32 { 0x8000u32 } else { 0u32 }
+        let uv_p = pack_uv_scaled(v.u, uv_scale) | hurt_bit | (pack_uv_scaled(v.v, uv_scale) << 16u32)
         let nosh_bit: u32 = (v.packed_meta >> 7u32) & 1u32
         let sky7 = light_eighths((v.packed_meta >> 8u32) & 255u32)
         let blk7 = light_eighths((v.packed_meta >> 16u32) & 255u32)
@@ -985,11 +990,27 @@ priv fn scale_channel(c: u32, was: f32, lit: f32) -> u32 {
 pub fn append_posed_block_model(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, sky8: u8, blk8: u8,
 ) -> u64 {
+    // `BlockRenderDispatcher.renderSingleBlock` picks weighted variants with seed 42; the block at (7, 1, 3)
+    // of section zero picks the same ones (1 of 2, 3 of 4, 7 of 16).
+    append_single_block(mut verts, mut inds, reg, state_id, pose, (7, 1, 3), sky8, blk8)
+}
+
+/// A block held or dropped is its item model, which has no variants: the block at (1, 1, 1) picks the first.
+/// @derived net/minecraft/client/renderer/entity/ItemRenderer.render
+pub fn append_posed_item_block(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, sky8: u8, blk8: u8,
+) -> u64 {
+    append_single_block(mut verts, mut inds, reg, state_id, pose, (1, 1, 1), sky8, blk8)
+}
+
+priv fn append_single_block(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, at: (i64, i64, i64), sky8: u8, blk8: u8,
+) -> u64 {
     if reg.model_for_state(state_id).shape_kind == SHAPE_BLOCK_ENTITY {
         return emit_block_entity(mut verts, mut inds, state_id, pose, 0.0f32, sky8, blk8)
     }
     let chunk = Chunk.new_empty()
-    chunk.set(8, 8, 8, state_id)
+    chunk.set(at.0, at.1, at.2, state_id)
     let meshes = mesh_section_job(SectionMeshJob.alone(chunk), reg)
     let parts: [ChunkMesh; 2] = [meshes.opaque, meshes.cutout]
     let quads: u64 = 0u64
@@ -997,7 +1018,7 @@ pub fn append_posed_block_model(
         let base = verts.len().to_u32()
         for vi in 0u64..parts[pi].vertices.len() {
             let v = parts[pi].vertices[vi]
-            let (x, y, z) = pose.transform_pt(v.x - 8.0f32, v.y - 8.0f32, v.z - 8.0f32)
+            let (x, y, z) = pose.transform_pt(v.x - at.0.to_f32(), v.y - at.1.to_f32(), v.z - at.2.to_f32())
             v.x = x
             v.y = y
             v.z = z
@@ -1006,6 +1027,14 @@ pub fn append_posed_block_model(
         }
         light_quads_as_entity(mut verts, base.to_u64())
         for ii in 0u64..parts[pi].indices.len() { inds.push(parts[pi].indices[ii] + base) }
+        // A block drawn as part of an entity takes the two diffuse lights by its normal, not a block's face shades.
+        let q0 = base.to_u64()
+        while q0 + 3u64 < verts.len() {
+            let a = verts[q0]; let b = verts[q0 + 1u64]; let c = verts[q0 + 2u64]
+            let lit = (vanilla_entity_mix_light_f32((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z)) * 255.0f32 + 0.5f32).to_u32()
+            for k in q0..q0 + 4u64 { verts[k].packed_color = (verts[k].packed_color & 0x00ff_ffffu32) | (lit << 24u32) }
+            q0 += 4u64
+        }
         quads += parts[pi].greedy_quads
     }
     quads

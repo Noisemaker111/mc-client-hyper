@@ -1,0 +1,782 @@
+/// What gives particles off: blocks on their display ticks, block entities, broken and mined blocks,
+/// and the server's particle and level event packets.
+namespace voxel_client
+
+/// `nextFloat() + nextFloat()` and friends are all the sources need of a direction.
+priv fn step_x(d: u32) -> f64 { if d == DIR_EAST { 1.0 } else if d == DIR_WEST { -1.0 } else { 0.0 } }
+priv fn step_y(d: u32) -> f64 { if d == DIR_UP { 1.0 } else if d == DIR_DOWN { -1.0 } else { 0.0 } }
+priv fn step_z(d: u32) -> f64 { if d == DIR_SOUTH { 1.0 } else if d == DIR_NORTH { -1.0 } else { 0.0 } }
+
+priv fn dir_named(name: str) -> u32 {
+    if name == "up" { DIR_UP } else if name == "down" { DIR_DOWN } else if name == "south" { DIR_SOUTH }
+    else if name == "west" { DIR_WEST } else if name == "east" { DIR_EAST } else { DIR_NORTH }
+}
+
+priv fn block_at(x: i32, y: i32, z: i32, d: u32) -> (i32, i32, i32) {
+    (x + step_x(d).to_i32(), y + step_y(d).to_i32(), z + step_z(d).to_i32())
+}
+
+priv fn sturdy(s: BlockState, d: u32) -> bool {
+    (s.flags & (FACT_STURDY << d)) != 0u32
+}
+
+priv fn number_of(s: str) -> i32 {
+    try { std.num.parse_i64(s)?.to_i32() } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+/// The bounds of a shape, or nothing when it has no boxes.
+priv fn shape_bounds(art: ParticleArt, shape: u32) -> Option<ShapeBox> {
+    let from = art.facts.shape_start[shape.to_u64()]
+    let to = art.facts.shape_start[shape.to_u64() + 1u64]
+    if from == to { return .None }
+    let out = art.facts.boxes[from.to_u64()]
+    for i in from..to {
+        let b = art.facts.boxes[i.to_u64()]
+        out.x0 = std.f64.min(out.x0, b.x0)
+        out.y0 = std.f64.min(out.y0, b.y0)
+        out.z0 = std.f64.min(out.z0, b.z0)
+        out.x1 = std.f64.max(out.x1, b.x1)
+        out.y1 = std.f64.max(out.y1, b.y1)
+        out.z1 = std.f64.max(out.z1, b.z1)
+    }
+    .Some(out)
+}
+
+priv fn full_collision(art: ParticleArt, s: BlockState) -> bool {
+    if shape_bounds(art, s.coll) is .Some(b) {
+        return b.x0 == 0.0 && b.y0 == 0.0 && b.z0 == 0.0 && b.x1 == 1.0 && b.y1 == 1.0 && b.z1 == 1.0
+    }
+    false
+}
+
+priv fn impermeable(name: str) -> bool {
+    name == "glass" || name == "tinted_glass" || name.ends_with("_stained_glass") || name == "barrier"
+}
+
+priv fn ParticleEngine.between(mut e: ParticleEngine, lo: f64, hi: f64) -> f64 {
+    lo + e.random.double() * (hi - lo)
+}
+
+priv fn ParticleEngine.at_rest(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, name: str, x: f64, y: f64, z: f64) {
+    e.emit(world, reg, name, x, y, z, 0.0, 0.0, 0.0)
+}
+
+priv fn ParticleEngine.dust(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, o: ParticleOptions, x: f64, y: f64, z: f64,
+) {
+    e.spawn(world, reg, reg.particle_art.facts.type_id("dust"), o, x, y, z, 0.0, 0.0, 0.0, false)
+}
+
+/// A point somewhere across the bottom of a shape, at a given height.
+priv fn ParticleEngine.across(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, name: str, x: i32, z: i32, b: ShapeBox, y: f64,
+) {
+    e.at_rest(world, reg, name, x.to_f64() + e.between(b.x0, b.x1), y, z.to_f64() + e.between(b.z0, b.z1))
+}
+
+/// `Block.animateTick` of the block with a fluid's drops in it: `trySpawnDripParticles` below it.
+/// @derived net/minecraft/world/level/material/Fluid & net/minecraft/client/multiplayer/ClientLevel.trySpawnDripParticles
+priv fn ParticleEngine.drips_below(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, name: str, x: i32, y: i32, z: i32, held: bool,
+) {
+    let art = reg.particle_art
+    let st = world.get_block(x, y, z)
+    let s = art.facts.state(st)
+    if s.fluid != 0u32 { return }
+    let shape = shape_bounds(art, s.coll)
+    let top = if shape is .Some(b) { b.y1 } else { 0.0 }
+    let whole = ShapeBox { x0: 0.0, y0: 0.0, z0: 0.0, x1: 1.0, y1: 1.0, z1: 1.0 }
+    if top < 1.0 {
+        if held { e.across(world, reg, name, x, z, whole, y.to_f64() + 1.0 - 0.05) }
+        return
+    }
+    if impermeable(art.facts.name(st)) { return }
+    let .Some(b) = shape else { return }
+    if b.y0 > 0.0 {
+        e.across(world, reg, name, x, z, b, y.to_f64() + b.y0 - 0.05)
+        return
+    }
+    let under = art.facts.state(world.get_block(x, y - 1, z))
+    let under_top = if shape_bounds(art, under.coll) is .Some(u) { u.y1 } else { 0.0 }
+    if under_top < 1.0 && under.fluid == 0u32 { e.across(world, reg, name, x, z, b, y.to_f64() - 0.05) }
+}
+
+/// One block's display tick: its own, its fluid's, and its biome's particle in the open.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.doAnimateTick
+pub fn ParticleEngine.animate_block(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    let st = world.get_block(x, y, z)
+    let s = art.facts.state(st)
+    let (fx, fy, fz) = (x.to_f64(), y.to_f64(), z.to_f64())
+    if (s.flags & FACT_AIR) == 0u32 { e.block_tick(world, reg, st, x, y, z) }
+    let fluid = s.fluid & 3u32
+    if fluid == FLUID_WATER {
+        // Still or falling water; flowing water only makes a sound.
+        if (s.fluid & 12u32) != 0u32 && e.random.below(10u32) == 0 {
+            e.at_rest(world, reg, "underwater", fx + e.random.double(), fy + e.random.double(), fz + e.random.double())
+        }
+    } else if fluid == FLUID_LAVA {
+        let above = art.facts.state(world.get_block(x, y + 1, z))
+        if (above.flags & FACT_AIR) != 0u32 && (above.flags & FACT_SOLID_RENDER) == 0u32 && e.random.below(100u32) == 0 {
+            e.at_rest(world, reg, "lava", fx + e.random.double(), fy + 1.0, fz + e.random.double())
+        }
+    }
+    if fluid != FLUID_NONE && e.random.below(10u32) == 0 {
+        e.drips_below(world, reg, if fluid == FLUID_WATER { "dripping_water" } else { "dripping_lava" }, x, y - 1, z, sturdy(s, DIR_DOWN))
+    }
+    if (s.flags & FACT_FULL_BLOCK) == 0u32 && art.ambient.len() > 0u64 {
+        let biome = world.get_biome_at(x, y, z)
+        for i in 0u64..art.ambient.len() {
+            let a = art.ambient[i]
+            if a.biome_kind == biome && e.random.float() <= a.probability {
+                e.spawn(world, reg, a.particle, ParticleOptions.none(), fx + e.random.double(), fy + e.random.double(), fz + e.random.double(), 0.0, 0.0, 0.0, false)
+            }
+        }
+    }
+}
+
+/// `animateTick`: 667 random blocks within 16 and 667 within 32 of the player.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.animateTick
+pub fn ParticleEngine.animate_tick(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, px: i32, py: i32, pz: i32) {
+    for _ in 0u32..667u32 {
+        for range in [16u32, 32u32] {
+            let x = px + e.random.below(range) - e.random.below(range)
+            let y = py + e.random.below(range) - e.random.below(range)
+            let z = pz + e.random.below(range) - e.random.below(range)
+            e.animate_block(world, reg, x, y, z)
+        }
+    }
+}
+
+priv fn ParticleEngine.torch(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, flame: str, x: f64, y: f64, z: f64,
+) {
+    e.at_rest(world, reg, "smoke", x, y, z)
+    e.at_rest(world, reg, flame, x, y, z)
+}
+
+priv fn ParticleEngine.candle(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: f64) {
+    if e.random.float() < 0.3f32 { e.at_rest(world, reg, "smoke", x, y, z) }
+    e.at_rest(world, reg, "small_flame", x, y, z)
+}
+
+/// `CandleBlock.PARTICLE_OFFSETS`.
+priv fn ParticleEngine.candles(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, count: i32, x: f64, y: f64, z: f64,
+) {
+    if count == 1 {
+        e.candle(world, reg, x + 0.5, y + 0.5, z + 0.5)
+    } else if count == 2 {
+        e.candle(world, reg, x + 0.375, y + 0.44, z + 0.5)
+        e.candle(world, reg, x + 0.625, y + 0.5, z + 0.44)
+    } else if count == 3 {
+        e.candle(world, reg, x + 0.5, y + 0.313, z + 0.625)
+        e.candle(world, reg, x + 0.375, y + 0.44, z + 0.5)
+        e.candle(world, reg, x + 0.56, y + 0.5, z + 0.44)
+    } else {
+        e.candle(world, reg, x + 0.44, y + 0.313, z + 0.56)
+        e.candle(world, reg, x + 0.625, y + 0.44, z + 0.56)
+        e.candle(world, reg, x + 0.375, y + 0.44, z + 0.375)
+        e.candle(world, reg, x + 0.56, y + 0.5, z + 0.375)
+    }
+}
+
+priv fn burns(world: VoxelWorld, art: ParticleArt, x: i32, y: i32, z: i32) -> bool {
+    let st = world.get_block(x, y, z)
+    art.facts.blocks[art.facts.state(st).block.to_u64()].burns && art.facts.prop(st, "waterlogged") != "true"
+}
+
+/// `BaseFireBlock.animateTick`: smoke off whichever side is burning.
+priv fn ParticleEngine.fire_smoke(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    let (fx, fy, fz) = (x.to_f64(), y.to_f64(), z.to_f64())
+    if burns(world, art, x, y - 1, z) || sturdy(art.facts.state(world.get_block(x, y - 1, z)), DIR_UP) {
+        for _ in 0u32..3u32 {
+            e.at_rest(world, reg, "large_smoke", fx + e.random.double(), fy + e.random.double() * 0.5 + 0.5, fz + e.random.double())
+        }
+        return
+    }
+    if burns(world, art, x - 1, y, z) {
+        for _ in 0u32..2u32 { e.at_rest(world, reg, "large_smoke", fx + e.random.double() * 0.1, fy + e.random.double(), fz + e.random.double()) }
+    }
+    if burns(world, art, x + 1, y, z) {
+        for _ in 0u32..2u32 { e.at_rest(world, reg, "large_smoke", fx + 1.0 - e.random.double() * 0.1, fy + e.random.double(), fz + e.random.double()) }
+    }
+    if burns(world, art, x, y, z - 1) {
+        for _ in 0u32..2u32 { e.at_rest(world, reg, "large_smoke", fx + e.random.double(), fy + e.random.double(), fz + e.random.double() * 0.1) }
+    }
+    if burns(world, art, x, y, z + 1) {
+        for _ in 0u32..2u32 { e.at_rest(world, reg, "large_smoke", fx + e.random.double(), fy + e.random.double(), fz + 1.0 - e.random.double() * 0.1) }
+    }
+    if burns(world, art, x, y + 1, z) {
+        for _ in 0u32..2u32 { e.at_rest(world, reg, "large_smoke", fx + e.random.double(), fy + 1.0 - e.random.double() * 0.1, fz + e.random.double()) }
+    }
+}
+
+priv fn ParticleEngine.wire_line(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, o: ParticleOptions, x: i32, y: i32, z: i32,
+    a: u32, b: u32, from: f32, to: f32,
+) {
+    let len = to - from
+    if e.random.float() >= 0.2f32 * len { return }
+    let t = (from + len * e.random.float()).to_f64()
+    e.dust(world, reg, o,
+        x.to_f64() + 0.5 + 0.4375 * step_x(a) + t * step_x(b),
+        y.to_f64() + 0.5 + 0.4375 * step_y(a) + t * step_y(b),
+        z.to_f64() + 0.5 + 0.4375 * step_z(a) + t * step_z(b))
+}
+
+priv fn ParticleEngine.falling_block(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, st: u16, x: f64, y: f64, z: f64,
+) {
+    let kind = reg.particle_art.facts.type_id("falling_dust")
+    e.spawn(world, reg, kind, ParticleOptions.of_state(st), x, y, z, 0.0, 0.0, 0.0, false)
+}
+
+priv fn is_free(art: ParticleArt, st: u16) -> bool {
+    let s = art.facts.state(st)
+    if (s.flags & (FACT_AIR | FACT_REPLACEABLE)) != 0u32 { return true }
+    let name = art.facts.name(st)
+    name == "fire" || name == "soul_fire"
+}
+
+/// Each block's `animateTick`.
+priv fn ParticleEngine.block_tick(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, st: u16, x: i32, y: i32, z: i32,
+) {
+    let art = reg.particle_art
+    let name = art.facts.name(st)
+    let (fx, fy, fz) = (x.to_f64(), y.to_f64(), z.to_f64())
+    let lit = art.facts.prop(st, "lit") == "true"
+    let facing = dir_named(art.facts.prop(st, "facing"))
+
+    if name == "torch" {
+        e.torch(world, reg, "flame", fx + 0.5, fy + 0.7, fz + 0.5)
+    } else if name == "soul_torch" {
+        e.torch(world, reg, "soul_fire_flame", fx + 0.5, fy + 0.7, fz + 0.5)
+    } else if name == "wall_torch" || name == "soul_wall_torch" {
+        let d = facing ^ 1u32
+        let flame = if name == "wall_torch" { "flame" } else { "soul_fire_flame" }
+        e.torch(world, reg, flame, fx + 0.5 + 0.27 * step_x(d), fy + 0.92, fz + 0.5 + 0.27 * step_z(d))
+    } else if name == "redstone_torch" || name == "redstone_wall_torch" {
+        if lit {
+            let wall = name == "redstone_wall_torch"
+            let d = if wall { facing ^ 1u32 } else { DIR_UP }
+            let out = if wall { 0.27 } else { 0.0 }
+            let up = if wall { 0.22 } else { 0.0 }
+            e.dust(world, reg, ParticleOptions.colored(1.0f32, 0.0f32, 0.0f32),
+                fx + 0.5 + (e.random.double() - 0.5) * 0.2 + out * step_x(d),
+                fy + 0.7 + (e.random.double() - 0.5) * 0.2 + up,
+                fz + 0.5 + (e.random.double() - 0.5) * 0.2 + out * step_z(d))
+        }
+    } else if name == "candle" || name.ends_with("_candle") {
+        if lit { e.candles(world, reg, number_of(art.facts.prop(st, "candles")), fx, fy, fz) }
+    } else if name == "candle_cake" || name.ends_with("candle_cake") {
+        if lit { e.candle(world, reg, fx + 0.5, fy + 1.0, fz + 0.5) }
+    } else if name == "fire" || name == "soul_fire" {
+        e.fire_smoke(world, reg, x, y, z)
+    } else if name == "furnace" || name == "blast_furnace" {
+        if lit {
+            let d = facing
+            let side = e.random.double() * 0.6 - 0.3
+            let along_x = d == DIR_WEST || d == DIR_EAST
+            let px = fx + 0.5 + (if along_x { step_x(d) * 0.52 } else { side })
+            let py = fy + e.random.double() * (if name == "furnace" { 6.0 } else { 9.0 }) / 16.0
+            let pz = fz + 0.5 + (if along_x { side } else { step_z(d) * 0.52 })
+            e.at_rest(world, reg, "smoke", px, py, pz)
+            if name == "furnace" { e.at_rest(world, reg, "flame", px, py, pz) }
+        }
+    } else if name == "smoker" {
+        if lit { e.at_rest(world, reg, "smoke", fx + 0.5, fy + 1.1, fz + 0.5) }
+    } else if name == "brewing_stand" {
+        e.at_rest(world, reg, "smoke", fx + 0.4 + e.random.double() * 0.2, fy + 0.7 + e.random.double() * 0.3, fz + 0.4 + e.random.double() * 0.2)
+    } else if name == "beehive" || name == "bee_nest" {
+        if number_of(art.facts.prop(st, "honey_level")) >= 5 { e.honey_drip(world, reg, st, x, y, z) }
+    } else if name == "campfire" {
+        if lit && e.random.below(5u32) == 0 {
+            e.emit(world, reg, "lava", fx + 0.5, fy + 0.5, fz + 0.5, (e.random.float() / 2.0f32).to_f64(), 5.0e-5, (e.random.float() / 2.0f32).to_f64())
+        }
+    } else if name.ends_with("_leaves") {
+        e.leaves(world, reg, name, x, y, z)
+    } else if name == "crying_obsidian" {
+        e.crying(world, reg, st, x, y, z)
+    } else if name == "enchanting_table" {
+        e.enchanting(world, reg, x, y, z)
+    } else if name == "end_portal" {
+        e.at_rest(world, reg, "smoke", fx + e.random.double(), fy + 0.8, fz + e.random.double())
+    } else if name == "end_gateway" {
+        let faces: u32 = 0u32
+        for d in 0u32..6u32 {
+            let (ax, ay, az) = block_at(x, y, z, d)
+            let near = art.facts.state(world.get_block(ax, ay, az))
+            if (near.flags & FACT_SOLID_RENDER) == 0u32 { faces += 1u32 }
+        }
+        for _ in 0u32..faces {
+            let px = fx + e.random.double()
+            let py = fy + e.random.double()
+            let pz = fz + e.random.double()
+            let vx = (e.random.float().to_f64() - 0.5) * 0.5
+            let vy = (e.random.float().to_f64() - 0.5) * 0.5
+            let vz = (e.random.float().to_f64() - 0.5) * 0.5
+            let way = if e.random.flip() { 1.0 } else { -1.0 }
+            if e.random.flip() {
+                pz = fz + 0.5 + 0.25 * way
+                vz = (e.random.float() * 2.0f32).to_f64() * way
+            } else {
+                px = fx + 0.5 + 0.25 * way
+                vx = (e.random.float() * 2.0f32).to_f64() * way
+            }
+            e.emit(world, reg, "portal", px, py, pz, vx, vy, vz)
+        }
+    } else if name == "ender_chest" {
+        for _ in 0u32..3u32 {
+            let s = if e.random.flip() { 1.0 } else { -1.0 }
+            let t = if e.random.flip() { 1.0 } else { -1.0 }
+            let py = fy + e.random.float().to_f64()
+            let vx = e.random.float().to_f64() * s
+            let vy = (e.random.float().to_f64() - 0.5) * 0.125
+            let vz = e.random.float().to_f64() * t
+            e.emit(world, reg, "portal", fx + 0.5 + 0.25 * s, py, fz + 0.5 + 0.25 * t, vx, vy, vz)
+        }
+    } else if name == "end_rod" {
+        let d = facing
+        let px = fx + 0.55 - (e.random.float() * 0.1f32).to_f64()
+        let py = fy + 0.55 - (e.random.float() * 0.1f32).to_f64()
+        let pz = fz + 0.55 - (e.random.float() * 0.1f32).to_f64()
+        let off = (0.4f32 - (e.random.float() + e.random.float()) * 0.4f32).to_f64()
+        if e.random.below(5u32) == 0 {
+            e.emit(world, reg, "end_rod", px + step_x(d) * off, py + step_y(d) * off, pz + step_z(d) * off,
+                e.random.gaussian() * 0.005, e.random.gaussian() * 0.005, e.random.gaussian() * 0.005)
+        }
+    } else if name == "sand" || name == "red_sand" || name == "gravel" || name.ends_with("_concrete_powder") || name.ends_with("anvil") || name == "dragon_egg" {
+        if e.random.below(16u32) == 0 && is_free(art, world.get_block(x, y - 1, z)) {
+            e.falling_block(world, reg, st, fx + e.random.double(), fy - 0.05, fz + e.random.double())
+        }
+    } else if name == "suspicious_sand" || name == "suspicious_gravel" {
+        if e.random.below(16u32) == 0 && is_free(art, world.get_block(x, y - 1, z)) {
+            e.falling_block(world, reg, st, fx + e.random.double(), fy - 0.05, fz + e.random.double())
+        }
+    } else if name == "lever" {
+        if art.facts.prop(st, "powered") == "true" && e.random.float() < 0.25f32 {
+            let out = facing ^ 1u32
+            let face = art.facts.prop(st, "face")
+            let joined = if face == "floor" { DIR_UP } else if face == "ceiling" { DIR_DOWN } else { facing }
+            let back = joined ^ 1u32
+            let o = ParticleOptions.colored(1.0f32, 0.0f32, 0.0f32)
+            o.scale = 0.5f32
+            e.dust(world, reg, o,
+                fx + 0.5 + 0.1 * step_x(out) + 0.2 * step_x(back),
+                fy + 0.5 + 0.1 * step_y(out) + 0.2 * step_y(back),
+                fz + 0.5 + 0.1 * step_z(out) + 0.2 * step_z(back))
+        }
+    } else if name == "lightning_rod" {
+        if e.thundering && e.random.below(200u32).to_i64() <= world.game_time % 200i64 {
+            let d = facing
+            let count = 1 + e.random.below(2u32)
+            for _ in 0..count {
+                let (ax, ay, az) = (d == DIR_EAST || d == DIR_WEST, d == DIR_UP || d == DIR_DOWN, d == DIR_NORTH || d == DIR_SOUTH)
+                let px = fx + 0.5 + e.between(-1.0, 1.0) * (if ax { 0.5 } else { 0.125 })
+                let py = fy + 0.5 + e.between(-1.0, 1.0) * (if ay { 0.5 } else { 0.125 })
+                let pz = fz + 0.5 + e.between(-1.0, 1.0) * (if az { 0.5 } else { 0.125 })
+                let vx = if ax { e.between(-1.0, 1.0) } else { 0.0 }
+                let vy = if ay { e.between(-1.0, 1.0) } else { 0.0 }
+                let vz = if az { e.between(-1.0, 1.0) } else { 0.0 }
+                e.emit(world, reg, "electric_spark", px, py, pz, vx, vy, vz)
+            }
+        }
+    } else if name == "mycelium" {
+        if e.random.below(10u32) == 0 {
+            e.at_rest(world, reg, "mycelium", fx + e.random.double(), fy + 1.1, fz + e.random.double())
+        }
+    } else if name == "nether_portal" {
+        e.portal_block(world, reg, x, y, z)
+    } else if name == "pointed_dripstone" {
+        e.dripstone(world, reg, st, x, y, z)
+    } else if name == "wither_rose" {
+        // Flowers stand up to a quarter off centre.
+        let (ox, oz) = position_offset(x, z, 0.25)
+        for _ in 0u32..3u32 {
+            if e.random.flip() {
+                e.at_rest(world, reg, "smoke", fx + 0.5 + ox + e.random.double() / 5.0, fy + 0.5 - e.random.double(), fz + 0.5 + oz + e.random.double() / 5.0)
+            }
+        }
+    } else if name == "redstone_ore" || name == "deepslate_redstone_ore" {
+        if lit {
+            for d in 0u32..6u32 {
+                let (ax, ay, az) = block_at(x, y, z, d)
+                if (art.facts.state(world.get_block(ax, ay, az)).flags & FACT_SOLID_RENDER) == 0u32 {
+                    let px = if step_x(d) != 0.0 { 0.5 + 0.5625 * step_x(d) } else { e.random.float().to_f64() }
+                    let py = if step_y(d) != 0.0 { 0.5 + 0.5625 * step_y(d) } else { e.random.float().to_f64() }
+                    let pz = if step_z(d) != 0.0 { 0.5 + 0.5625 * step_z(d) } else { e.random.float().to_f64() }
+                    e.dust(world, reg, ParticleOptions.colored(1.0f32, 0.0f32, 0.0f32), fx + px, fy + py, fz + pz)
+                }
+            }
+        }
+    } else if name == "redstone_wire" {
+        let power = number_of(art.facts.prop(st, "power"))
+        if power != 0 {
+            let c = particle_block_color(world, reg, art, st, x, y, z)
+            let o = ParticleOptions.colored(((c >> 16u32) & 255u32).to_f32() / 255.0f32, ((c >> 8u32) & 255u32).to_f32() / 255.0f32, (c & 255u32).to_f32() / 255.0f32)
+            for d in DIR_NORTH..=DIR_EAST {
+                let side = art.facts.prop(st, if d == DIR_NORTH { "north" } else if d == DIR_SOUTH { "south" } else if d == DIR_WEST { "west" } else { "east" })
+                if side == "up" { e.wire_line(world, reg, o, x, y, z, d, DIR_UP, -0.5f32, 0.5f32) }
+                e.wire_line(world, reg, o, x, y, z, DIR_DOWN, d, 0.0f32, if side == "none" { 0.3f32 } else { 0.5f32 })
+            }
+        }
+    } else if name == "repeater" {
+        if art.facts.prop(st, "powered") == "true" {
+            let d = facing
+            let px = fx + 0.5 + (e.random.double() - 0.5) * 0.2
+            let py = fy + 0.4 + (e.random.double() - 0.5) * 0.2
+            let pz = fz + 0.5 + (e.random.double() - 0.5) * 0.2
+            let shift: f32 = if e.random.flip() { (number_of(art.facts.prop(st, "delay")) * 2 - 1).to_f32() } else { -5.0f32 }
+            let k = (shift / 16.0f32).to_f64()
+            e.dust(world, reg, ParticleOptions.colored(1.0f32, 0.0f32, 0.0f32), px + k * step_x(d), py, pz + k * step_z(d))
+        }
+    } else if name == "respawn_anchor" {
+        if number_of(art.facts.prop(st, "charges")) != 0 {
+            let px = fx + 0.5 + (0.5 - e.random.double())
+            let pz = fz + 0.5 + (0.5 - e.random.double())
+            e.emit(world, reg, "reverse_portal", px, fy + 1.0, pz, 0.0, (e.random.float() * 0.04f32).to_f64(), 0.0)
+        }
+    } else if name == "sculk_sensor" || name == "calibrated_sculk_sensor" {
+        if art.facts.prop(st, "sculk_sensor_phase") == "active" {
+            let d = e.random.below(6u32).to_u32()
+            if d != DIR_UP && d != DIR_DOWN {
+                let px = fx + 0.5 + (if step_x(d) == 0.0 { 0.5 - e.random.double() } else { step_x(d) * 0.6 })
+                let pz = fz + 0.5 + (if step_z(d) == 0.0 { 0.5 - e.random.double() } else { step_z(d) * 0.6 })
+                let o = ParticleOptions.colored(0.22352941f32, 0.8392157f32, 0.8784314f32)
+                o.r2 = 1.0f32
+                o.g2 = 0.0f32
+                o.b2 = 0.0f32
+                e.spawn(world, reg, art.facts.type_id("dust_color_transition"), o, px, fy + 0.25, pz, 0.0, (e.random.float() * 0.04f32).to_f64(), 0.0, false)
+            }
+        }
+    } else if name == "spore_blossom" {
+        e.at_rest(world, reg, "falling_spore_blossom", fx + e.random.double(), fy + 0.7, fz + e.random.double())
+        for _ in 0u32..14u32 {
+            let ax = x + e.random.below(21u32) - 10
+            let ay = y - e.random.below(10u32)
+            let az = z + e.random.below(21u32) - 10
+            if !full_collision(art, art.facts.state(world.get_block(ax, ay, az))) {
+                e.at_rest(world, reg, "spore_blossom_air", ax.to_f64() + e.random.double(), ay.to_f64() + e.random.double(), az.to_f64() + e.random.double())
+            }
+        }
+    } else if name == "wet_sponge" {
+        let d = e.random.below(6u32).to_u32()
+        if d != DIR_UP {
+            let (ax, ay, az) = block_at(x, y, z, d)
+            let near = art.facts.state(world.get_block(ax, ay, az))
+            if (art.facts.state(st).flags & FACT_OCCLUDES) == 0u32 || !sturdy(near, d ^ 1u32) {
+                let (px, py, pz) = (fx, fy, fz)
+                if d == DIR_DOWN {
+                    py -= 0.05
+                    px += e.random.double()
+                    pz += e.random.double()
+                } else {
+                    py += e.random.double() * 0.8
+                    if d == DIR_WEST || d == DIR_EAST {
+                        pz += e.random.double()
+                        px += if d == DIR_EAST { 1.0 } else { 0.05 }
+                    } else {
+                        px += e.random.double()
+                        pz += if d == DIR_SOUTH { 1.0 } else { 0.05 }
+                    }
+                }
+                e.at_rest(world, reg, "dripping_water", px, py, pz)
+            }
+        }
+    } else if name == "bubble_column" {
+        if art.facts.prop(st, "drag") == "true" {
+            e.at_rest(world, reg, "current_down", fx + 0.5, fy + 0.8, fz)
+        } else {
+            e.emit(world, reg, "bubble_column_up", fx + 0.5, fy, fz + 0.5, 0.0, 0.04, 0.0)
+            e.emit(world, reg, "bubble_column_up", fx + e.random.float().to_f64(), fy + e.random.float().to_f64(), fz + e.random.float().to_f64(), 0.0, 0.04, 0.0)
+        }
+    }
+}
+
+priv fn ParticleEngine.honey_drip(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, st: u16, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    let s = art.facts.state(st)
+    if s.fluid != 0u32 || e.random.float() < 0.3f32 { return }
+    let .Some(b) = shape_bounds(art, s.coll) else { return }
+    if b.y1 < 1.0 { return }
+    if b.y0 > 0.0 {
+        e.across(world, reg, "dripping_honey", x, z, b, y.to_f64() + b.y0 - 0.05)
+        return
+    }
+    let under = art.facts.state(world.get_block(x, y - 1, z))
+    let under_top = if shape_bounds(art, under.coll) is .Some(u) { u.y1 } else { 0.0 }
+    if (under_top < 1.0 || !full_collision(art, under)) && under.fluid == 0u32 {
+        e.across(world, reg, "dripping_honey", x, z, b, y.to_f64() - 0.05)
+    }
+}
+
+/// `LeavesBlock.animateTick`, and cherry leaves' petals.
+priv fn ParticleEngine.leaves(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, name: str, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    let under = art.facts.state(world.get_block(x, y - 1, z))
+    if e.raining && e.random.below(15u32) == 1 && ((under.flags & FACT_OCCLUDES) == 0u32 || !sturdy(under, DIR_UP)) {
+        e.at_rest(world, reg, "dripping_water", x.to_f64() + e.random.double(), y.to_f64() - 0.05, z.to_f64() + e.random.double())
+    }
+    if name == "cherry_leaves" && e.random.below(10u32) == 0 && !sturdy(under, DIR_UP) {
+        e.at_rest(world, reg, "cherry_leaves", x.to_f64() + e.random.double(), y.to_f64() - 0.05, z.to_f64() + e.random.double())
+    }
+}
+
+priv fn ParticleEngine.crying(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, st: u16, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    if e.random.below(5u32) != 0 { return }
+    let d = e.random.below(6u32).to_u32()
+    if d == DIR_UP { return }
+    let (ax, ay, az) = block_at(x, y, z, d)
+    let near = art.facts.state(world.get_block(ax, ay, az))
+    if (art.facts.state(st).flags & FACT_OCCLUDES) != 0u32 && sturdy(near, d ^ 1u32) { return }
+    let px = if step_x(d) == 0.0 { e.random.double() } else { 0.5 + step_x(d) * 0.6 }
+    let py = if step_y(d) == 0.0 { e.random.double() } else { 0.5 + step_y(d) * 0.6 }
+    let pz = if step_z(d) == 0.0 { e.random.double() } else { 0.5 + step_z(d) * 0.6 }
+    e.at_rest(world, reg, "dripping_obsidian_tear", x.to_f64() + px, y.to_f64() + py, z.to_f64() + pz)
+}
+
+/// `EnchantingTableBlock.animateTick`: a glyph from each bookshelf with room between.
+priv fn ParticleEngine.enchanting(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    let reach: i32 = 2
+    for ox in -reach..=reach {
+        for oz in -reach..=reach {
+            if ox != 2 && ox != -2 && oz != 2 && oz != -2 { continue }
+            let floor: i32 = 0
+            for oy in floor..=floor + 1 {
+                if e.random.below(16u32) != 0 { continue }
+                if art.facts.name(world.get_block(x + ox, y + oy, z + oz)) != "bookshelf" { continue }
+                let between = art.facts.state(world.get_block(x + ox / 2, y + oy, z + oz / 2))
+                if (between.flags & (FACT_AIR | FACT_REPLACEABLE)) == 0u32 { continue }
+                let vx = (ox.to_f32() + e.random.float()).to_f64() - 0.5
+                let vy = (oy.to_f32() - e.random.float() - 1.0f32).to_f64()
+                let vz = (oz.to_f32() + e.random.float()).to_f64() - 0.5
+                e.emit(world, reg, "enchant", x.to_f64() + 0.5, y.to_f64() + 2.0, z.to_f64() + 0.5, vx, vy, vz)
+            }
+        }
+    }
+}
+
+/// `NetherPortalBlock.animateTick`.
+priv fn ParticleEngine.portal_block(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    let joined_x = art.facts.name(world.get_block(x - 1, y, z)) == "nether_portal" || art.facts.name(world.get_block(x + 1, y, z)) == "nether_portal"
+    for _ in 0u32..4u32 {
+        let px = x.to_f64() + e.random.double()
+        let py = y.to_f64() + e.random.double()
+        let pz = z.to_f64() + e.random.double()
+        let vx = (e.random.float().to_f64() - 0.5) * 0.5
+        let vy = (e.random.float().to_f64() - 0.5) * 0.5
+        let vz = (e.random.float().to_f64() - 0.5) * 0.5
+        let way = if e.random.flip() { 1.0 } else { -1.0 }
+        if !joined_x {
+            px = x.to_f64() + 0.5 + 0.25 * way
+            vx = (e.random.float() * 2.0f32).to_f64() * way
+        } else {
+            pz = z.to_f64() + 0.5 + 0.25 * way
+            vz = (e.random.float() * 2.0f32).to_f64() * way
+        }
+        e.emit(world, reg, "portal", px, py, pz, vx, vy, vz)
+    }
+}
+
+priv fn offset_part(bits: i64, most: f64) -> f64 {
+    std.f64.min(std.f64.max(((bits & 15i64).to_f64() / 15.0 - 0.5) * 0.5, -most), most)
+}
+
+/// `Mth.getSeed` at height 0 and `BlockBehaviour.getOffset` across.
+@overflow(wrap)
+priv fn position_offset(x: i32, z: i32, most: f64) -> (f64, f64) {
+    let l = (x * 3_129_871).to_i64() ^ (z.to_i64() * 116_129_781i64)
+    l = l * l * 42_317_861i64 + l * 11i64
+    let seed = l >> 16i64
+    (offset_part(seed, most), offset_part(seed >> 8i64, most))
+}
+
+/// `PointedDripstoneBlock.animateTick`: a tip drips what lies above its root.
+priv fn ParticleEngine.dripstone(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, st: u16, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    if art.facts.prop(st, "vertical_direction") != "down" || art.facts.prop(st, "thickness") != "tip" || art.facts.prop(st, "waterlogged") == "true" { return }
+    let roll = e.random.float()
+    if roll > 0.12f32 { return }
+    let first: i32 = 1
+    for up in first..=11 {
+        let above = world.get_block(x, y + up, z)
+        if art.facts.name(above) == "pointed_dripstone" {
+            if art.facts.prop(above, "vertical_direction") != "down" { return }
+            continue
+        }
+        // `above` is the root; what drips is in the block over it.
+        let over = world.get_block(x, y + up + 1, z)
+        let fluid = if art.facts.name(over) == "mud" { FLUID_WATER } else { art.facts.state(over).fluid & 3u32 }
+        if roll >= 0.02f32 && fluid == FLUID_NONE { return }
+        let (ox, oz) = position_offset(x, z, 0.125)
+        let name = if fluid == FLUID_LAVA { "dripping_dripstone_lava" } else { "dripping_dripstone_water" }
+        e.at_rest(world, reg, name, x.to_f64() + 0.5 + ox, y.to_f64() + 1.0 - 0.6875 - 0.0625, z.to_f64() + 0.5 + oz)
+        return
+    }
+}
+
+/// Is this a block entity whose client tick makes particles?
+priv fn ticks_particles(name: str) -> bool {
+    name == "campfire" || name == "soul_campfire" || name == "spawner" || name == "trial_spawner" || name == "vault"
+}
+
+/// A random point about a block's centre.
+priv fn ParticleEngine.around(mut e: ParticleEngine, x: f64, y: f64, z: f64, spread: f64) -> (f64, f64, f64) {
+    let ax = x + 0.5 + (e.random.double() - 0.5) * spread
+    let ay = y + 0.5 + (e.random.double() - 0.5) * spread
+    let az = z + 0.5 + (e.random.double() - 0.5) * spread
+    (ax, ay, az)
+}
+
+/// The client tick of the block entity at a position, where it makes particles.
+/// @derived net/minecraft/world/level/block/entity/CampfireBlockEntity.particleTick & net/minecraft/world/level/block/entity/trialspawner/TrialSpawnerState.emitParticles
+pub fn ParticleEngine.tick_block_entity(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    let st = world.get_block(x, y, z)
+    let name = art.facts.name(st)
+    let (fx, fy, fz) = (x.to_f64(), y.to_f64(), z.to_f64())
+    if name == "campfire" || name == "soul_campfire" {
+        if art.facts.prop(st, "lit") != "true" || e.random.float() >= 0.11f32 { return }
+        let smoke = art.facts.type_id(if art.facts.prop(st, "signal_fire") == "true" { "campfire_signal_smoke" } else { "campfire_cosy_smoke" })
+        let count = 2 + e.random.below(2u32)
+        for _ in 0..count {
+            let px = fx + 0.5 + e.random.double() / 3.0 * (if e.random.flip() { 1.0 } else { -1.0 })
+            let py = fy + e.random.double() + e.random.double()
+            let pz = fz + 0.5 + e.random.double() / 3.0 * (if e.random.flip() { 1.0 } else { -1.0 })
+            e.spawn(world, reg, smoke, ParticleOptions.none(), px, py, pz, 0.0, 0.07, 0.0, true)
+        }
+        return
+    }
+    let (dx, dy, dz) = (fx + 0.5 - e.eye_x, fy + 0.5 - e.eye_y, fz + 0.5 - e.eye_z)
+    if name == "spawner" {
+        if dx * dx + dy * dy + dz * dz >= 256.0 { return }
+        e.torch(world, reg, "flame", fx + e.random.double(), fy + e.random.double(), fz + e.random.double())
+    } else if name == "trial_spawner" {
+        let state = art.facts.prop(st, "trial_spawner_state")
+        let flame = if art.facts.prop(st, "ominous") == "true" { "soul_fire_flame" } else { "flame" }
+        let small = if art.facts.prop(st, "ominous") == "true" { "soul_fire_flame" } else { "small_flame" }
+        if state == "waiting_for_players" || state == "waiting_for_reward_ejection" || state == "ejecting_reward" {
+            if e.random.below(2u32) == 0 {
+                let (px, py, pz) = e.around(fx, fy, fz, 0.9)
+                e.at_rest(world, reg, small, px, py, pz)
+            }
+        } else if state == "active" {
+            let (px, py, pz) = e.around(fx, fy, fz, 1.0)
+            e.torch(world, reg, flame, px, py, pz)
+        } else if state == "cooldown" {
+            let (px, py, pz) = e.around(fx, fy, fz, 0.9)
+            if e.random.below(3u32) == 0 { e.at_rest(world, reg, "smoke", px, py, pz) }
+            if world.game_time % 20i64 == 0i64 {
+                let count = e.random.below(4u32) + 20
+                for _ in 0..count { e.at_rest(world, reg, "smoke", fx + 0.5, fy + 1.0, fz + 0.5) }
+            }
+        }
+    } else if name == "vault" {
+        if art.facts.prop(st, "vault_state") == "inactive" || !e.random.flip() { return }
+        let px = fx + e.between(0.1, 0.9)
+        let py = fy + e.between(0.25, 0.75)
+        let pz = fz + e.between(0.1, 0.9)
+        e.at_rest(world, reg, "smoke", px, py, pz)
+        e.at_rest(world, reg, if art.facts.prop(st, "ominous") == "true" { "soul_fire_flame" } else { "small_flame" }, px, py, pz)
+    }
+}
+
+/// Ticks the block entities around a chunk position that make particles.
+pub fn ParticleEngine.tick_block_entities(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry) {
+    let art = reg.particle_art
+    let (cx, cz) = (floor_div_16(block_of(e.eye_x)), floor_div_16(block_of(e.eye_z)))
+    let keys = world.sections.keys_view()
+    for i in 0u64..keys.len() {
+        let sk = keys[i]
+        if sk.cx < cx - 4 || sk.cx > cx + 4 || sk.cz < cz - 4 || sk.cz > cz + 4 { continue }
+        let .Some(sec) = world.sections.get_view(sk) else { continue }
+        let has_any = false
+        if sec.pal_bits == 0u8 {
+            has_any = ticks_particles(art.facts.name(sec.fill_block))
+        } else if sec.pal_bits == 16u8 {
+            has_any = true
+        } else {
+            for p in 0u64..sec.palette.len() {
+                if ticks_particles(art.facts.name(sec.palette[p])) { has_any = true; break }
+            }
+        }
+        if !has_any { continue }
+        for ly in 0i64..16i64 {
+            for lz in 0i64..16i64 {
+                for lx in 0i64..16i64 {
+                    if !ticks_particles(art.facts.name(sec.get(lx, ly, lz))) { continue }
+                    e.tick_block_entity(world, reg, sk.cx * 16 + lx.to_i32(), sk.sy * 16 + ly.to_i32(), sk.cz * 16 + lz.to_i32())
+                }
+            }
+        }
+    }
+}
+
+priv fn pieces(d: f64) -> i32 {
+    let n = std.f64.ceil(d / 0.25).to_i32()
+    if n > 2 { n } else { 2 }
+}
+
+/// `ClientLevel.addDestroyBlockEffect`: the outline shape cut into pieces that fly apart.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.addDestroyBlockEffect
+pub fn ParticleEngine.destroy_block(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32, st: u16) {
+    let art = reg.particle_art
+    if !e.terrain_allowed(art, st) { return }
+    let shape = art.facts.state(st).outline.to_u64()
+    for at in art.facts.shape_start[shape]..art.facts.shape_start[shape + 1u64] {
+        let b = art.facts.boxes[at.to_u64()]
+        let (dx, dy, dz) = (std.f64.min(1.0, b.x1 - b.x0), std.f64.min(1.0, b.y1 - b.y0), std.f64.min(1.0, b.z1 - b.z0))
+        let (nx, ny, nz) = (pieces(dx), pieces(dy), pieces(dz))
+        for i in 0..nx {
+            for j in 0..ny {
+                for k in 0..nz {
+                    let u = (i.to_f64() + 0.5) / nx.to_f64()
+                    let v = (j.to_f64() + 0.5) / ny.to_f64()
+                    let w = (k.to_f64() + 0.5) / nz.to_f64()
+                    let p = e.terrain(world, reg,
+                        x.to_f64() + u * dx + b.x0, y.to_f64() + v * dy + b.y0, z.to_f64() + w * dz + b.z0,
+                        u - 0.5, v - 0.5, w - 0.5, st, (x, y, z))
+                    p.set = art.facts.type_id("block")
+                    e.add(p)
+                }
+            }
+        }
+    }
+}
+
+priv fn ParticleEngine.inside(mut e: ParticleEngine, lo: f64, hi: f64) -> f64 {
+    e.random.double() * (hi - lo - 0.2) + 0.1 + lo
+}
+
+/// `ParticleEngine.crack`: the one chip a tick of mining knocks off the face being hit.
+/// @derived net/minecraft/client/particle/ParticleEngine.crack
+pub fn ParticleEngine.crack_block(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32, face: u32) {
+    let art = reg.particle_art
+    let st = world.get_block(x, y, z)
+    if !e.terrain_allowed(art, st) || (art.facts.state(st).flags & FACT_INVISIBLE) != 0u32 { return }
+    let .Some(b) = shape_bounds(art, art.facts.state(st).outline) else { return }
+    let px = x.to_f64() + e.inside(b.x0, b.x1)
+    let py = y.to_f64() + e.inside(b.y0, b.y1)
+    let pz = z.to_f64() + e.inside(b.z0, b.z1)
+    if face == DIR_DOWN { py = y.to_f64() + b.y0 - 0.1 }
+    if face == DIR_UP { py = y.to_f64() + b.y1 + 0.1 }
+    if face == DIR_NORTH { pz = z.to_f64() + b.z0 - 0.1 }
+    if face == DIR_SOUTH { pz = z.to_f64() + b.z1 + 0.1 }
+    if face == DIR_WEST { px = x.to_f64() + b.x0 - 0.1 }
+    if face == DIR_EAST { px = x.to_f64() + b.x1 + 0.1 }
+    let p = e.terrain(world, reg, px, py, pz, 0.0, 0.0, 0.0, st, (x, y, z))
+    p.set = art.facts.type_id("block")
+    p.xd *= 0.2
+    p.yd = (p.yd - 0.1) * 0.2 + 0.1
+    p.zd *= 0.2
+    p.size = p.size * 0.6f32
+    p.width = 0.12
+    p.height = 0.12
+    e.add(p)
+}
