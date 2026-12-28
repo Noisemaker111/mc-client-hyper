@@ -1047,6 +1047,17 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `Player.DATA_PLAYER_MODE_CUSTOMISATION`: which outer layers of the skin show.
+        if !is_self && etype == ENTITY_TYPE_PLAYER && idx == 17u8 && ser == 0 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.skin_parts = payload[p1]
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
         // `Zombie.DATA_BABY_ID`.
         if !is_self && (etype == ENTITY_TYPE_ZOMBIE || etype == ENTITY_TYPE_HUSK || etype == ENTITY_TYPE_DROWNED || etype == ENTITY_TYPE_ZOMBIE_VILLAGER) && idx == 16u8 && ser == 8 && p1 < payload.len() {
             if world.entities.lookup(eid) is .Some(e0) {
@@ -2496,7 +2507,13 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (qyaw, p8) = mc_read_u8(payload, p7)?
         let (qhead, _p9) = mc_read_u8(payload, p8)?
         if eid != self_entity_id {
+            // `DefaultPlayerSkin.get`: `floorMod(UUID.hashCode(), 18)`.
+            let (hi, _) = mc_read_u64_be(payload, p1)?
+            let (lo, _) = mc_read_u64_be(payload, p1 + 8u64)?
+            let mixed = hi ^ lo
+            let hash = ((mixed >> 32u64) ^ (mixed & 0xffff_ffffu64)).to_u32().to_i32()
             world.upsert_entity(RemoteEntity {
+                skin: (((hash % 18) + 18) % 18).to_u8(),
                 entity_id: eid,
                 entity_type: etype,
                 x: ex,
