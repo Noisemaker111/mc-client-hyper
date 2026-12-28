@@ -63,6 +63,14 @@ pub const MOB_EFFECT_JUMP_BOOST: i32 = 7
 pub const MOB_EFFECT_NIGHT_VISION: i32 = 15
 pub const ENTITY_REACH_BLOCKS: f32 = 3.0f32
 
+/// `ItemCooldowns$CooldownInstance`, counted down in ticks.
+@derive(Copy, Eq)
+pub struct ItemCooldown {
+    pub item_id: i32
+    pub total: i32
+    pub left: i32
+}
+
 /// Live server-synced combat, knockback velocity, hurt-flash, spawn/center, break-burst, and sound counters.
 @derive(Eq)
 pub struct CombatSyncState {
@@ -109,8 +117,8 @@ pub struct CombatSyncState {
     pub fly_speed: f32
     pub walk_speed: f32
     pub cooldown_events: u64
-    pub last_cooldown_item: i32
-    pub last_cooldown_sec: f32
+    /// The items that may not be used again yet.
+    pub cooldowns: Vec<ItemCooldown>
     pub has_forced_hotbar: bool
     pub forced_hotbar_slot: u32
     pub pickup_events: u64
@@ -173,10 +181,16 @@ pub fn chat_line_alpha(age: i32) -> f32 {
     f * f
 }
 
-/// `Gui.tick` for the title and action bar timers.
+/// `Gui.tick` for the title and action bar timers, and `ItemCooldowns.tick`.
 pub fn CombatSyncState.tick_titles(mut combat: CombatSyncState) {
     if combat.player_dead { combat.dead_ticks += 1u32 } else { combat.dead_ticks = 0u32 }
     if combat.action_bar_left > 0 { combat.action_bar_left -= 1 }
+    let i = combat.cooldowns.len()
+    while i > 0u64 {
+        i -= 1u64
+        combat.cooldowns[i].left -= 1
+        if combat.cooldowns[i].left <= 0 { let _ = try combat.cooldowns.remove(i) }
+    }
     if combat.title_left > 0 {
         combat.title_left -= 1
         if combat.title_left == 0 { combat.title = ""; combat.subtitle = "" }
@@ -233,7 +247,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         border_cx: 0.0, border_cz: 0.0, border_half_size: 29_999_984.0,
         abilities_flags: 0u8, abilities_synced: false, abilities_updates: 0u64,
         fly_speed: 0.05f32, walk_speed: 0.1f32,
-        cooldown_events: 0u64, last_cooldown_item: 0, last_cooldown_sec: 0.0f32,
+        cooldown_events: 0u64, cooldowns: [],
         has_forced_hotbar: false, forced_hotbar_slot: 0u32,
         pickup_events: 0u64, last_pickup_amount: 0,
         explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
@@ -645,10 +659,6 @@ priv fn tick_entities(mut world: VoxelWorld) {
 /// camera roll angle in radians (up to `14 deg * sin(t^2 * pi)`).
 /// @derived net/minecraft/client/renderer/GameRenderer.bobHurt
 pub fn CombatSyncState.step_hurt_tilt(mut combat: CombatSyncState, dt_sec: f32) -> f32 {
-    if combat.last_cooldown_sec > 0.0f32 {
-        combat.last_cooldown_sec -= dt_sec
-        if combat.last_cooldown_sec < 0.0f32 { combat.last_cooldown_sec = 0.0f32 }
-    }
     if combat.hurt_flash_sec <= 0.0f32 { return 0.0f32 }
     combat.hurt_flash_sec -= dt_sec
     if combat.hurt_flash_sec < 0.0f32 { combat.hurt_flash_sec = 0.0f32 }
@@ -1376,8 +1386,13 @@ pub fn apply_combat_play_packet(
         if (try mc_read_varint(raw, 0u64)) is .Ok((item_id, p1)) {
             if (try mc_read_varint(raw, p1)) is .Ok((dur_ticks, _p2)) {
                 combat.cooldown_events += 1u64
-                combat.last_cooldown_item = item_id
-                combat.last_cooldown_sec = if dur_ticks > 0 { dur_ticks.to_f32() / 20.0f32 } else { 0.0f32 }
+                // No ticks ends the item's cooldown.
+                let i = combat.cooldowns.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if combat.cooldowns[i].item_id == item_id { let _ = try combat.cooldowns.remove(i) }
+                }
+                if dur_ticks > 0 { combat.cooldowns.push(ItemCooldown { item_id, total: dur_ticks, left: dur_ticks }) }
             }
         }
         return true
@@ -1842,7 +1857,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     let cd_b = std.bytes.Bytes.with_capacity(8u64)
     mc_write_varint(mut cd_b, 921); mc_write_varint(mut cd_b, 20) // ender_pearl 1.0s cooldown
     assert apply_combat_play_packet(S2C_COOLDOWN, cd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.cooldown_events == 1u64 && cs.last_cooldown_item == 921 && cs.last_cooldown_sec > 0.95f32
+    assert cs.cooldown_events == 1u64 && cs.cooldowns.len() == 1u64 && cs.cooldowns[0u64].item_id == 921 && cs.cooldowns[0u64].left == 20
     let hi_b = std.bytes.Bytes.with_capacity(4u64)
     hi_b.push_byte(5u8)
     assert apply_combat_play_packet(S2C_SET_HELD_ITEM, hi_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
