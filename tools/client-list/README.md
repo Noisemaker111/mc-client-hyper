@@ -1,6 +1,6 @@
 # Everything the client does
 
-`list.tsv.gz` is every packet, renderer, model, layer, particle, sound, music and ambience rule, dimension effect, fog and light rule, key, option, predicted action, movement rule, screen and pack kind of the 1.21.1 client. `AskList.java` reads it from vanilla's own classes and files, so nothing is on it, or off it, by hand.
+`list.tsv.gz` is every packet, renderer, model, layer, particle, block (as it is drawn, lit, pushed and heard), block picture, level event, sound, music and ambience rule, dimension effect, fog and light rule, key, option, predicted action, movement rule, screen and pack kind of the 1.21.1 client. `AskList.java` reads it from vanilla's own classes and files, so nothing is on it, or off it, by hand.
 
 ```
 bun tools/client-list/list.ts                      # totals by kind (runs the scorer's number families first, about 2 min)
