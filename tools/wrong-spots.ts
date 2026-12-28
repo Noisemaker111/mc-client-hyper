@@ -124,7 +124,7 @@ import fs from "node:fs";
 Bun.plugin({ name: "keep-frames", setup(build) {
   build.onLoad({ filter: /truth-pack.score\\.ts$/ }, ({ path }) => {
     let kept = 0;
-    const contents = fs.readFileSync(path, "utf8").replace(/const res = await runHeadless(?:Scene|Screen|Menu)?\\([^\\n]*wDir\\);/g, (call) => {
+    const contents = fs.readFileSync(path, "utf8").replace(/const res = await runHeadless(?:Scene|Screen|Menu)?\\([^\\n]*wDir[^\\n]*\\);/g, (call) => {
       kept++;
       return call + 'for (const f of ["frame.png", "menu.png"]) { const at = path.join(wDir, f); if (fs.existsSync(at)) fs.renameSync(at, path.join(process.env.KEEP_FRAMES, job.name + ".png")); }';
     });
