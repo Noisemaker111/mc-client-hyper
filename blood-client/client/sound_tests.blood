@@ -158,3 +158,52 @@ test "walking is heard every five thirds of a block, and a long fall thuds" {
     steps.tick(world, Footing { feet: math.Vec3.new(11.0f32, 4.0f32, 1.0f32), on_ground: true, climbing: false, flying: false, sneaking: false, fell: 9.0f32 }, mut cues)
     assert cues.len() == 7u64 && cues[5u64].name == "entity.player.big_fall" && cues[6u64].name == "block.stone.fall"
 }
+
+test "a cart is heard as it rolls, a bee turns angry, a guardian's beam rises and a jukebox plays its record" {
+    let world = VoxelWorld.new()
+    world.upsert_entity(RemoteEntity { entity_id: 7, entity_type: ENTITY_TYPE_MINECART, x: 0.0, y: 4.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.entity_motion.insert(7, (0.4f32, 0.0f32, 0.3f32))
+    let sounds = EntitySounds {}
+    let cues: Vec<SoundCue> = []
+    sounds.tick(mut world, Rider { vehicle: 7, underwater: false }, mut cues)
+    assert cues.len() == 3u64 && cues[0u64].name == "entity.minecart.riding" && cues[0u64].looping && cues[2u64].name == "entity.minecart.inside" && cues[2u64].relative
+    cues.clear()
+    sounds.tick(mut world, Rider { vehicle: 7, underwater: false }, mut cues)
+    assert cues.len() == 3u64
+    for i in 0u64..cues.len() {
+        assert cues[i].steer
+        if cues[i].name == "entity.minecart.riding" { assert std.f32.abs(cues[i].volume - 0.35f32) < 0.0001f32 && std.f32.abs(cues[i].pitch - 0.0025f32) < 0.0001f32 }
+        if cues[i].name == "entity.minecart.inside" { assert std.f32.abs(cues[i].volume - 0.375f32) < 0.0001f32 }
+        if cues[i].name == "entity.minecart.inside.underwater" { assert cues[i].volume == 0.0f32 }
+    }
+    world.remove_entity(7)
+    cues.clear()
+    sounds.tick(mut world, Rider { vehicle: 0, underwater: false }, mut cues)
+    assert cues.len() == 3u64 && cues[0u64].stop && cues[1u64].stop && cues[2u64].stop
+
+    world.upsert_entity(RemoteEntity { entity_id: 8, entity_type: ENTITY_TYPE_BEE, x: 0.0, y: 4.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    cues.clear()
+    sounds.tick(mut world, Rider { vehicle: 0, underwater: false }, mut cues)
+    assert cues.len() == 1u64 && cues[0u64].name == "entity.bee.loop"
+    let bee = world.entities.lookup(8) ?? RemoteEntity { entity_id: 8, entity_type: ENTITY_TYPE_BEE, x: 0.0, y: 0.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE }
+    bee.mob_flags = 0x80u8
+    world.upsert_entity(bee)
+    cues.clear()
+    sounds.tick(mut world, Rider { vehicle: 0, underwater: false }, mut cues)
+    assert cues.len() == 2u64 && cues[0u64].stop && cues[1u64].name == "entity.bee.loop_aggressive"
+
+    world.remove_entity(8)
+    world.upsert_entity(RemoteEntity { entity_id: 9, entity_type: ENTITY_TYPE_GUARDIAN, x: 0.0, y: 4.0, z: 0.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+    world.aiming.insert(9)
+    world.sound_events.push((9, EVENT_GUARDIAN_ATTACK))
+    cues.clear()
+    sounds.tick(mut world, Rider { vehicle: 0, underwater: false }, mut cues)
+    for _ in 0u32..40u32 { cues.clear(); sounds.tick(mut world, Rider { vehicle: 0, underwater: false }, mut cues) }
+    assert cues.len() == 1u64 && std.f32.abs(cues[0u64].volume - 0.25f32) < 0.0001f32 && std.f32.abs(cues[0u64].pitch - 0.95f32) < 0.0001f32
+
+    world.jukebox_songs.push("minecraft:13")
+    let dice = JavaRandom.seeded(1u64)
+    cues.clear()
+    level_event_cues(LevelEvent { kind: 1010, x: 1, y: 4, z: 1, data: 0 }, world, BlockFacts.load(), (0.0, 0.0, 0.0), mut dice, mut cues)
+    assert cues.len() == 2u64 && cues[0u64].stop && cues[1u64].name == "music_disc.13" && cues[1u64].volume == 4.0f32 && cues[1u64].source == SOUND_RECORDS
+}

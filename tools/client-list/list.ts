@@ -28,6 +28,30 @@ export type Marked = Thing & { state: "proven" | "differs" | "there" | "missing"
 export const things = (): Thing[] => gunzipSync(readFileSync(join(import.meta.dir, "list.tsv.gz"))).toString().trimEnd().split("\n")
   .map((l) => { const [kind, name, where, proof] = l.split("\t"); return { kind: kind!, name: name!, where: where!, proof: proof ?? "" }; });
 
+/**
+ * Every vanilla name one `@derived` note gives, as they are written: `a/B.c, d & net/minecraft/e/F.g`. After a comma or
+ * `&` a lower-case word is another method of the class just named, and `G`, `G.h` or `i/G.h` a neighbour of it. Reading
+ * stops at the first thing that is none of these, so prose after a note names nothing.
+ */
+export function derivedNames(note: string): string[] {
+  const names: string[] = [];
+  let owner = "";
+  for (const part of note.split(/\s*(?:,|&)\s*/)) {
+    const word = /^[\w/$]+(?:\.(?:<\w+>|[\w$]+))?|^<\w+>/.exec(part)?.[0];
+    if (!word) break;
+    let name: string;
+    if (word.startsWith("net/minecraft/")) name = word;
+    else if (!owner) break;
+    else if (/^([a-z]\w*|<\w+>)$/.test(word)) name = `${owner}.${word}`;
+    else if (/(^|\/)[A-Z]/.test(word)) name = owner.slice(0, owner.lastIndexOf("/") + 1) + word;
+    else break;
+    names.push(name);
+    owner = name.split(".")[0]!;
+    if (word !== part.replace(/\.$/, "")) break;
+  }
+  return names;
+}
+
 /** What the client's sources say: the vanilla code they are derived from, the names they use and the packets they touch. */
 export function sources(files: Map<string, string>) {
   const derived = new Set<string>(), classes = new Set<string>(), literals = new Set<string>(), tables = new Set<string>();
@@ -37,16 +61,11 @@ export function sources(files: Map<string, string>) {
     const table = TABLES.some((t) => file.endsWith(t));
     for (const m of text.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) (table ? tables : literals).add(m[1]!);
     // One note may name several with "&" between them; a name without a class is another function of the class before it.
-    for (const note of text.matchAll(/@derived (net\/minecraft\/.*)/g)) {
-      let owner = "";
-      for (const part of note[1]!.split("&")) {
-        const said = part.trim().match(/^(net\/minecraft\/[\w/$]+)?\.?([\w$<>]+)?/);
-        if (!said || (!said[1] && !(owner && said[2]))) continue;
-        owner = said[1] ?? owner;
-        derived.add(said[2] ? `${owner}.${said[2]}` : owner);
-        classes.add(owner.split("$")[0]!);
+    for (const m of text.matchAll(/@derived (net\/minecraft\/.*)/g))
+      for (const name of derivedNames(m[1]!)) {
+        derived.add(name);
+        classes.add(name.split(".")[0]!.split("$")[0]!);
       }
-    }
     for (const m of text.matchAll(/const (([CS])2[SC]_\w+): i32 = 0x([0-9a-fA-F]+)/g)) constants.push({ name: m[1]!, way: m[2]!, id: parseInt(m[3]!, 16) });
     code += text.replace(/^.*const [CS]2[SC]_\w+: i32 =.*$/gm, "");
   }
