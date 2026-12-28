@@ -165,11 +165,15 @@ if (import.meta.main) {
   const all = totals(marked, "Hyper MC client, whole list");
   if (json) writeFileSync(json, `${JSON.stringify(all, null, 2)}\n`);
   if (marks) writeFileSync(marks, marked.map((t) => `${t.state}\t${t.kind}\t${t.name}\t${t.where}`).join("\n") + "\n");
+  // Why a thing that cannot be, or is not yet, proven stands so; it changes no count.
+  const why = new Map(readFileSync(join(import.meta.dir, "reasons.tsv"), "utf8").trimEnd().split("\n")
+    .map((l) => { const [k, name, said] = l.split("\t"); return [`${k}\t${name}`, said!] as const; }));
+  for (const key of why.keys()) if (!marked.some((t) => `${t.kind}\t${t.name}` === key) && !narrow) throw new Error(`reasons.tsv names nothing on the list: ${key}`);
   if (kind) {
     const of = marked.filter((t) => t.kind === kind);
     for (const state of ["missing", "differs", "there"] as const) {
       const these = of.filter((t) => t.state === state);
-      if (these.length) console.log(`\n${state === "there" ? "there, but vanilla is not asked yet" : state}: ${these.length}\n${these.map((t) => `  ${t.name}  (${t.where})`).join("\n")}`);
+      if (these.length) console.log(`\n${state === "there" ? "there, but vanilla is not asked yet" : state}: ${these.length}\n${these.map((t) => `  ${t.name}  (${why.get(`${t.kind}\t${t.name}`) ?? t.where})`).join("\n")}`);
     }
     console.log(`\n${kind}: ${of.filter((t) => t.state === "proven").length} proven, ${of.filter((t) => t.state !== "missing").length} there, of ${of.length}`);
   } else {
