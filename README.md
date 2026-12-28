@@ -1,6 +1,6 @@
-# Hyper MC client: 114444 of 115076 recorded features match
+# Hyper MC client: 114477 of 115076 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`aa31ec653`](https://github.com/Noisemaker111/mc-client-hyper/commit/aa31ec653bd211bda1edc1e4c9f1f87e667f4b5e), 2026-12-28 21:28 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`49082f832`](https://github.com/Noisemaker111/mc-client-hyper/commit/49082f832db34598ee4355f6ba3fff22efa551f7), 2026-12-28 23:44 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -19,7 +19,7 @@ Written by the merge queue from the locked scorer's own output at [`aa31ec653`](
 | light | 8490 of 8490 |
 | maps | 141 of 141 |
 | movement | 166 of 166 |
-| moving-sounds | 35 of 66 |
+| moving-sounds | 66 of 66 |
 | options | 8260 of 8260 |
 | overlays | 2003 of 2003 |
 | packs | 280 of 302 |
@@ -27,7 +27,7 @@ Written by the merge queue from the locked scorer's own output at [`aa31ec653`](
 | pistons | 8406 of 8406 |
 | portals | 198 of 198 |
 | rainfall | 144 of 144 |
-| registries | 657 of 659 |
+| registries | 659 of 659 |
 | riding | 188 of 188 |
 | sends | 52 of 52 |
 | sign_in | 180 of 180 |
