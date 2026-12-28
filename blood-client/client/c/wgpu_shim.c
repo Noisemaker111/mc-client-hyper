@@ -23,7 +23,7 @@ typedef WGPUBool (*ProcDevicePoll)(WGPUDevice, WGPUBool, WGPUSubmissionIndex con
 enum { MAX_MESH_SLOTS = 4096u, CHUNK_ARENA_SLOT_LIMIT = 4080u, VIEWMODEL_GPU_SLOT = 4088u, GLOWING_GPU_SLOT = 4082u, UNIFORM_BYTES = 320u, MAX_ARENA_PAGES = 32u };
 #define VBO_PAGE_BYTES (((8u * 1024u * 1024u) / 24u) * 24u)
 #define IBO_PAGE_BYTES (2u * 1024u * 1024u)
-enum { NUM_SHADERS = 5u, NUM_DRAW_PASSES = 3u, CHAIN_TARGETS = 32u, CHAIN_PASSES = 64u, CHAIN_INPUTS = 8u };
+enum { NUM_SHADERS = 13u, OWN_SHADERS = 5u, NUM_DRAW_PASSES = 3u, CHAIN_TARGETS = 32u, CHAIN_PASSES = 64u, CHAIN_INPUTS = 8u };
 #define WGPU_PROCS(X) \
     X(CreateInstance) X(InstanceRequestAdapter) X(InstanceCreateSurface) X(InstanceRelease) X(AdapterGetInfo) X(AdapterInfoFreeMembers) X(AdapterRequestDevice) X(AdapterRelease) X(DeviceGetQueue) X(DeviceCreateShaderModule) X(DeviceCreateBindGroupLayout) \
     X(DeviceCreatePipelineLayout) X(DeviceCreateRenderPipeline) X(DeviceCreateBuffer) X(DeviceCreateTexture) X(DeviceCreateSampler) X(DeviceCreateBindGroup) X(DeviceCreateCommandEncoder) X(DeviceRelease) X(QueueWriteBuffer) X(QueueWriteTexture) \
@@ -41,7 +41,7 @@ typedef struct { WGPUBuffer vbo, ibo; uint64_t vbo_offset, vbo_size, vbo_cap, ib
 typedef struct {
     WGPUInstance instance; WGPUAdapter adapter; WGPUDevice device; WGPUQueue queue; WGPUShaderModule shaders[NUM_SHADERS];
     WGPUBindGroupLayout bgl, chain_bgl; WGPUPipelineLayout pipe_layout, chain_pipe_layout;
-    WGPURenderPipeline sky_pipeline, pipeline, cutout_pipeline, translucent_pipeline, additive_pipeline, outline_pipeline, weather_pipeline, particle_pipeline, hud_pipeline, hud_invert_pipeline;
+    WGPURenderPipeline sky_pipeline, pipeline, cutout_pipeline, translucent_pipeline, additive_pipeline, outline_pipeline, weather_pipeline, particle_pipeline, hud_pipeline, hud_invert_pipeline, terrain[4];
     WGPUBuffer uniform_buf, readback_buf, unit_vbo[2], unit_ibo[2], inst_buf[2], hud_vbo, hud_ibo;
     uint32_t inst_count[2], hud_index_count, vbo_page_count, ibo_page_count, max_slot_used, width, height; uint64_t inst_cap[2], hud_vbo_cap, hud_ibo_cap, readback_size;
     WGPUTexture atlas_tex, color_tex, chain_tex[CHAIN_TARGETS], depth_tex; WGPUTextureView atlas_view, color_view, chain_view[CHAIN_TARGETS], depth_view;
@@ -152,7 +152,7 @@ int32_t wgpu_host_shutdown(void) {
     if (g_host.bind_group) g_api.wgpuBindGroupRelease(g_host.bind_group);
     if (g_host.sampler) g_api.wgpuSamplerRelease(g_host.sampler); if (g_host.smooth_sampler) g_api.wgpuSamplerRelease(g_host.smooth_sampler);
     if (g_host.atlas_view) g_api.wgpuTextureViewRelease(g_host.atlas_view); if (g_host.atlas_tex) g_api.wgpuTextureRelease(g_host.atlas_tex);
-    WGPURenderPipeline pipes[] = { g_host.hud_invert_pipeline, g_host.hud_pipeline, g_host.particle_pipeline, g_host.weather_pipeline, g_host.outline_pipeline, g_host.additive_pipeline, g_host.translucent_pipeline, g_host.cutout_pipeline, g_host.pipeline, g_host.sky_pipeline };
+    WGPURenderPipeline pipes[] = { g_host.terrain[0], g_host.terrain[1], g_host.terrain[2], g_host.terrain[3], g_host.hud_invert_pipeline, g_host.hud_pipeline, g_host.particle_pipeline, g_host.weather_pipeline, g_host.outline_pipeline, g_host.additive_pipeline, g_host.translucent_pipeline, g_host.cutout_pipeline, g_host.pipeline, g_host.sky_pipeline };
     for (size_t i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) if (pipes[i]) g_api.wgpuRenderPipelineRelease(pipes[i]);
     if (g_host.chain_pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.chain_pipe_layout); if (g_host.chain_bgl) g_api.wgpuBindGroupLayoutRelease(g_host.chain_bgl); if (g_host.pipe_layout) g_api.wgpuPipelineLayoutRelease(g_host.pipe_layout); if (g_host.bgl) g_api.wgpuBindGroupLayoutRelease(g_host.bgl);
     for (uint32_t i = 0; i < NUM_SHADERS; i++) if (g_host.shaders[i]) g_api.wgpuShaderModuleRelease(g_host.shaders[i]);
@@ -162,8 +162,8 @@ int32_t wgpu_host_shutdown(void) {
 static void init_layouts_and_resources(void) {
     WGPUBindGroupLayoutEntry e[3] = { WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT };
     e[0].binding = 0; e[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment; e[0].buffer.type = WGPUBufferBindingType_Uniform;
-    e[1].binding = 1; e[1].visibility = WGPUShaderStage_Fragment; e[1].texture.sampleType = WGPUTextureSampleType_Float; e[1].texture.viewDimension = WGPUTextureViewDimension_2D;
-    e[2].binding = 2; e[2].visibility = WGPUShaderStage_Fragment; e[2].sampler.type = WGPUSamplerBindingType_Filtering;
+    e[1].binding = 1; e[1].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment; e[1].texture.sampleType = WGPUTextureSampleType_Float; e[1].texture.viewDimension = WGPUTextureViewDimension_2D;
+    e[2].binding = 2; e[2].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment; e[2].sampler.type = WGPUSamplerBindingType_Filtering;
     WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT; bgld.entryCount = 3; bgld.entries = e; g_host.bgl = g_api.wgpuDeviceCreateBindGroupLayout(g_host.device, &bgld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_host.bgl; g_host.pipe_layout = g_api.wgpuDeviceCreatePipelineLayout(g_host.device, &pld);
     WGPUBindGroupLayoutEntry c[3u + CHAIN_INPUTS]; c[0] = e[0]; c[1] = e[2]; c[1].binding = 1; for (uint32_t i = 2; i < 3u + CHAIN_INPUTS; i++) { c[i] = e[1]; c[i].binding = i; } for (uint32_t i = 1; i < 3u + CHAIN_INPUTS; i++) c[i].visibility |= WGPUShaderStage_Vertex;
@@ -194,9 +194,8 @@ int32_t wgpu_host_init(uint32_t width, uint32_t height) {
 int32_t wgpu_host_create_shader(uint32_t shader_id, const uint8_t *wgsl, size_t len) {
     if (!g_host.device || shader_id >= NUM_SHADERS || !wgsl || !len) return -1;
     if (g_host.shaders[shader_id]) { g_api.wgpuShaderModuleRelease(g_host.shaders[shader_id]); g_host.shaders[shader_id] = NULL; }
-    WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT; src.code = (WGPUStringView){ (const char *)wgsl, len };
-    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT; smd.nextInChain = &src.chain;
-    return (g_host.shaders[shader_id] = g_api.wgpuDeviceCreateShaderModule(g_host.device, &smd)) ? 0 : -5;
+    WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT; src.code = (WGPUStringView){ (const char *)wgsl, len }; WGPUShaderSourceGLSL text = { { NULL, (WGPUSType)WGPUSType_ShaderSourceGLSL }, ((shader_id - OWN_SHADERS) & 1u) ? WGPUShaderStage_Fragment : WGPUShaderStage_Vertex, { (const char *)wgsl, len }, 0, NULL }; WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT; smd.nextInChain = shader_id < OWN_SHADERS ? &src.chain : &text.chain;
+    g_wrong = shader_id < OWN_SHADERS ? -1 : 0; g_host.shaders[shader_id] = g_api.wgpuDeviceCreateShaderModule(g_host.device, &smd); int bad = g_wrong > 0; g_wrong = -1; return (g_host.shaders[shader_id] && !bad) ? 0 : -5;
 }
 int32_t wgpu_host_upload_unit_mesh(uint32_t kind, const uint8_t *verts, size_t vlen, const uint8_t *inds, size_t ilen) {
     if (!g_host.device || kind >= 2u || !verts || !inds || !vlen || !ilen) return -1;
@@ -213,7 +212,7 @@ static WGPURenderPipeline make_color_pipe(WGPUPipelineLayout layout, WGPUShaderM
 }
 int32_t wgpu_host_build_pipelines(void) {
     if (!g_host.device) return -1;
-    for (uint32_t i = 0; i < NUM_SHADERS; i++) if (!g_host.shaders[i]) return -15;
+    for (uint32_t i = 0; i < OWN_SHADERS; i++) if (!g_host.shaders[i]) return -15;
     WGPUVertexAttribute vox_attrs[4] = { { NULL, WGPUVertexFormat_Float32x3, 0, 0 }, { NULL, WGPUVertexFormat_Uint32, 12, 1 }, { NULL, WGPUVertexFormat_Uint32, 16, 2 }, { NULL, WGPUVertexFormat_Uint32, 20, 3 } };
     WGPUVertexBufferLayout vox_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT; vox_vbl.stepMode = WGPUVertexStepMode_Vertex; vox_vbl.arrayStride = 24; vox_vbl.attributeCount = 4; vox_vbl.attributes = vox_attrs;
     WGPUBlendState blend = WGPU_BLEND_STATE_INIT, add_blend = WGPU_BLEND_STATE_INIT;
@@ -225,6 +224,7 @@ int32_t wgpu_host_build_pipelines(void) {
     g_host.translucent_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[1], g_host.shaders[1], "vs_main", "fs_translucent", &vox_vbl, 1, WGPUCullMode_Back, 1, WGPUCompareFunction_LessEqual, &blend); g_host.additive_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[1], g_host.shaders[1], "vs_main", "fs_translucent", &vox_vbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_LessEqual, &add_blend);
     g_host.outline_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[1], g_host.shaders[1], "vs_main", "fs_outline", &vox_vbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_Undefined, NULL);
     if (!g_host.sky_pipeline || !g_host.pipeline || !g_host.cutout_pipeline || !g_host.translucent_pipeline || !g_host.additive_pipeline || !g_host.outline_pipeline) return -16;
+    g_wrong = 0; for (uint32_t i = 0; i < 4u && g_host.shaders[OWN_SHADERS + 2u * i]; i++) g_host.terrain[i] = make_color_pipe(g_host.pipe_layout, g_host.shaders[OWN_SHADERS + 2u * i], g_host.shaders[OWN_SHADERS + 1u + 2u * i], "main", "main", &vox_vbl, 1, i == 1u || i == 2u ? WGPUCullMode_None : WGPUCullMode_Back, 1, WGPUCompareFunction_LessEqual, i == 3u ? &blend : NULL); if (g_wrong > 0) memset(g_host.terrain, 0, sizeof(g_host.terrain)); g_wrong = -1;
     WGPUVertexAttribute iattrs[2] = { { NULL, WGPUVertexFormat_Float32x4, 0, 2 }, { NULL, WGPUVertexFormat_Float32x4, 16, 3 } };
     WGPUVertexAttribute w_vattrs[2] = { { NULL, WGPUVertexFormat_Float32x3, 0, 0 }, { NULL, WGPUVertexFormat_Float32x2, 12, 1 } };
     WGPUVertexBufferLayout w_vbls[2] = { WGPU_VERTEX_BUFFER_LAYOUT_INIT, WGPU_VERTEX_BUFFER_LAYOUT_INIT };
@@ -311,16 +311,17 @@ int32_t wgpu_host_upload_instances(uint32_t kind, const uint8_t *instances, size
     if (!upload_dynamic_buf(&g_host.inst_buf[kind], &g_host.inst_cap[kind], 32768u, WGPUBufferUsage_Vertex, instances, (size_t)count * stride)) { g_host.inst_count[kind] = 0; return -2; }
     g_host.inst_count[kind] = count; return 0;
 }
-static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uint32_t count) {
-    WGPUBuffer cur_vbo = NULL, cur_ibo = NULL; WGPUIndexFormat cur_ifmt = WGPUIndexFormat_Undefined;
+static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uint32_t count, uint32_t from, uint32_t to) { WGPUBuffer cur_vbo = NULL, cur_ibo = NULL; WGPUIndexFormat cur_ifmt = WGPUIndexFormat_Undefined;
     for (uint32_t j = 0; j < count; j++) {
-        uint32_t slot = list[j]; if (slot >= MAX_MESH_SLOTS) continue;
+        uint32_t slot = list[j]; if (slot < from || slot >= to) continue;
         MeshSlot *ms = &g_host.meshes[slot]; if (!ms->active || !ms->vbo || !ms->ibo || !ms->index_count) continue;
         if (ms->vbo != cur_vbo) { g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, ms->vbo, 0, WGPU_WHOLE_SIZE); cur_vbo = ms->vbo; }
         if (ms->ibo != cur_ibo || ms->index_fmt != cur_ifmt) { g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, ms->ibo, ms->index_fmt, 0, WGPU_WHOLE_SIZE); cur_ibo = ms->ibo; cur_ifmt = ms->index_fmt; }
         g_api.wgpuRenderPassEncoderDrawIndexed(pass, ms->index_count, 1, (uint32_t)(ms->ibo_offset / (ms->index_fmt == WGPUIndexFormat_Uint16 ? 2u : 4u)), (int32_t)(ms->vbo_offset / 24u), 0);
     }
 }
+static void draw_world(WGPURenderPassEncoder pass, uint32_t kind, WGPURenderPipeline own, WGPURenderPipeline first, WGPURenderPipeline second) { if (first) { g_api.wgpuRenderPassEncoderSetPipeline(pass, first); draw_slot_list(pass, g_host.pass_lists[kind], g_host.pass_counts[kind], 0, CHUNK_ARENA_SLOT_LIMIT); if (second) { g_api.wgpuRenderPassEncoderSetPipeline(pass, second); draw_slot_list(pass, g_host.pass_lists[kind], g_host.pass_counts[kind], 0, CHUNK_ARENA_SLOT_LIMIT); } }
+    g_api.wgpuRenderPassEncoderSetPipeline(pass, own); draw_slot_list(pass, g_host.pass_lists[kind], g_host.pass_counts[kind], first ? CHUNK_ARENA_SLOT_LIMIT : 0, MAX_MESH_SLOTS); }
 static void draw_instanced_unit(WGPURenderPassEncoder pass, WGPURenderPipeline pipe, WGPUBuffer uvbo, WGPUBuffer uibo, WGPUBuffer ibuf, uint32_t icnt, uint32_t ninst) {
     if (!pipe || !ninst || !ibuf || !uvbo || !uibo) return;
     g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, pipe);
@@ -354,21 +355,20 @@ static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_
     WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT; rp.colorAttachmentCount = 1; rp.colorAttachments = &ca; rp.depthStencilAttachment = &da;
     WGPURenderPassEncoder pass = g_api.wgpuCommandEncoderBeginRenderPass(enc, &rp);
     if (g_host.sky_pipeline) { g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.sky_pipeline); g_api.wgpuRenderPassEncoderDraw(pass, 3 + 6 * 780, 1, 0, 0); /* the sky, then STAR_COUNT quads */ }
-    g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.pipeline);
-    if (g_host.pass_active[0]) draw_slot_list(pass, g_host.pass_lists[0], g_host.pass_counts[0]);
-    if (g_host.cutout_pipeline && g_host.pass_counts[1] > 0) { g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.cutout_pipeline); draw_slot_list(pass, g_host.pass_lists[1], g_host.pass_counts[1]); }
-    if (g_host.translucent_pipeline && g_host.pass_counts[2] > 0) { g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.translucent_pipeline); draw_slot_list(pass, g_host.pass_lists[2], g_host.pass_counts[2]); }
+    g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); if (g_host.pass_active[0]) draw_world(pass, 0, g_host.pipeline, g_host.terrain[0], NULL);
+    if (g_host.cutout_pipeline && g_host.pass_counts[1] > 0) draw_world(pass, 1, g_host.cutout_pipeline, g_host.terrain[1], g_host.terrain[2]);
+    if (g_host.translucent_pipeline && g_host.pass_counts[2] > 0) draw_world(pass, 2, g_host.translucent_pipeline, g_host.terrain[3], NULL);
     draw_instanced_unit(pass, g_host.weather_pipeline, g_host.unit_vbo[0], g_host.unit_ibo[0], g_host.inst_buf[0], 6, g_host.inst_count[0]);
-    if (g_host.additive_pipeline && g_host.meshes[4090u].active) { uint32_t wb_s = 4090u; g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.additive_pipeline); draw_slot_list(pass, &wb_s, 1u); } draw_instanced_unit(pass, g_host.particle_pipeline, g_host.unit_vbo[1], g_host.unit_ibo[1], g_host.inst_buf[1], 6, g_host.inst_count[1]);
+    if (g_host.additive_pipeline && g_host.meshes[4090u].active) { uint32_t wb_s = 4090u; g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.additive_pipeline); draw_slot_list(pass, &wb_s, 1u, 0, MAX_MESH_SLOTS); } draw_instanced_unit(pass, g_host.particle_pipeline, g_host.unit_vbo[1], g_host.unit_ibo[1], g_host.inst_buf[1], 6, g_host.inst_count[1]);
     if (g_host.meshes[VIEWMODEL_GPU_SLOT].active) { /* the hand, over everything */
         uint32_t hand = VIEWMODEL_GPU_SLOT; g_api.wgpuRenderPassEncoderEnd(pass); g_api.wgpuRenderPassEncoderRelease(pass); ca.loadOp = WGPULoadOp_Load; pass = g_api.wgpuCommandEncoderBeginRenderPass(enc, &rp);
-        g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.cutout_pipeline); draw_slot_list(pass, &hand, 1u);
+        g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.cutout_pipeline); draw_slot_list(pass, &hand, 1u, 0, MAX_MESH_SLOTS);
     }
     if (seen) { /* the frame so far goes through the chain's passes, the last of them onto the window */
         uint32_t before = g_host.chain_plan[2] < seen ? g_host.chain_plan[2] : seen; g_api.wgpuRenderPassEncoderEnd(pass); g_api.wgpuRenderPassEncoderRelease(pass); 
         if (g_host.chain_plan[3] && g_host.chain_plan[3] < g_host.chain_plan[0]) {
             uint32_t glowing = GLOWING_GPU_SLOT; ca.view = g_host.chain_view[g_host.chain_plan[3]]; ca.loadOp = WGPULoadOp_Clear; ca.clearValue.a = 0.0; rp.depthStencilAttachment = NULL; pass = g_api.wgpuCommandEncoderBeginRenderPass(enc, &rp); g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL);
-            g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.outline_pipeline); draw_slot_list(pass, &glowing, 1u); g_api.wgpuRenderPassEncoderEnd(pass); g_api.wgpuRenderPassEncoderRelease(pass); rp.depthStencilAttachment = &da; ca.view = g_host.chain_view[0];
+            g_api.wgpuRenderPassEncoderSetPipeline(pass, g_host.outline_pipeline); draw_slot_list(pass, &glowing, 1u, 0, MAX_MESH_SLOTS); g_api.wgpuRenderPassEncoderEnd(pass); g_api.wgpuRenderPassEncoderRelease(pass); rp.depthStencilAttachment = &da; ca.view = g_host.chain_view[0];
         }
         ca.loadOp = WGPULoadOp_Load; run_chain(enc, view, 0, before);
         if (under) { pass = g_api.wgpuCommandEncoderBeginRenderPass(enc, &rp); draw_hud(pass, 0, under); g_api.wgpuRenderPassEncoderEnd(pass); g_api.wgpuRenderPassEncoderRelease(pass); }

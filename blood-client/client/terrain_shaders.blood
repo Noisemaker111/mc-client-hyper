@@ -1,0 +1,273 @@
+/// The ground and its blocks drawn by the game's own core shaders, as the jar and resource packs say them: each
+/// `rendertype_*` program, with what it asks of a vertex and of the frame made from what the chunk meshes hold.
+namespace voxel_client
+
+/// The programs, in the order their shader slots lie: what stands whole, `cutoutMipped`, `cutout`, `translucent`.
+priv const TERRAIN_PROGRAMS: [str; 4] = ["rendertype_solid", "rendertype_cutout_mipped", "rendertype_cutout", "rendertype_translucent"]
+
+/// The vertex and fragment slots of a program lie side by side from here.
+pub const SHADER_TERRAIN: u32 = 5u32
+
+/// A file of `shaders/`, its `#moj_import`s laid into it.
+/// @derived com/mojang/blaze3d/preprocessor/GlslPreprocessor.processImports
+priv fn core_source(archive: zip.Archive, opts: zip.Options, path: str, depth: u32) -> Option<str> {
+    if depth > 8u32 { return .None }
+    let .Ok(raw) = try archive.bytes("assets/minecraft/shaders/${path}", opts) else { return .None }
+    let .Ok(text) = try std.text.from_utf8(raw) else { return .None }
+    let out = ""
+    let lines = text.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i].clone()
+        if !line.starts_with("#moj_import") { out.push(line); out.push("\n"); continue }
+        let named = line.split("<")
+        if named.len() != 2u64 { return .None }
+        let name = named[1u64].split(">")[0u64].clone()
+        let .Some(said) = core_source(archive, opts, "include/${name}", depth + 1u32) else { return .None }
+        out.push(said)
+    }
+    .Some(out)
+}
+
+/// What every terrain program starts with: the frame's numbers, the atlas, and the two pictures vanilla's terrain
+/// shaders look at, `Sampler0` (marked -1) and the light map `Sampler2` (marked -2).
+/// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture & net/minecraft/client/renderer/texture/MipmapGenerator
+priv fn terrain_start(fragment: bool) -> str {
+    let s = """
+#version 450
+layout(set = 0, binding = 0) uniform PackFrame {
+  mat4 pack_vp; vec4 pack_cam_pos, pack_sun_dir, pack_cam_fwd, pack_cam_right, pack_cam_up, pack_atlas_info; mat4 pack_light_vp;
+  vec4 pack_drift, pack_fog_color, pack_sky_zenith, pack_sky_cycle, pack_sunrise, pack_weather;
+};
+layout(set = 0, binding = 1) uniform texture2D pack_atlas;
+layout(set = 0, binding = 2) uniform sampler pack_sampler;
+"""
+    s.push(if fragment { "layout(location = 8) flat in uint pack_tile;\nlayout(location = 9) flat in uint pack_flags;\n" } else { "layout(location = 8) flat out uint pack_tile;\nlayout(location = 9) flat out uint pack_flags;\n" })
+    s.push("""
+float pack_not_gamma(float x) { float i = 1.0 - clamp(x, 0.0, 1.0); return 1.0 - i * i * i * i; }
+float pack_brightness(float level) {
+  float l = level / 15.0;
+  float b = l / (4.0 - 3.0 * l);
+  return pack_fog_color.w > 0.5 && pack_fog_color.w < 1.5 ? mix(b, 1.0, 0.1) : b;
+}
+vec3 pack_light_texel(float sky, float block) {
+  float red = pack_brightness(block) * (1.5 + pack_drift.y);
+  vec3 col = vec3(red, red * ((red * 0.6 + 0.4) * 0.6 + 0.4), red * (red * red * 0.6 + 0.4));
+  bool bright = pack_fog_color.w > 1.5;
+  if (bright) {
+    col = clamp(mix(col, vec3(0.99, 1.12, 1.0), 0.25), vec3(0.0), vec3(1.0));
+  } else {
+    float darken = (pack_sky_cycle.x - 0.05) / 0.95;
+    col = col + mix(vec3(darken, darken, 1.0), vec3(1.0), 0.35) * (pack_brightness(sky) * (pack_sky_cycle.y > 1.5 ? 1.0 : pack_sky_cycle.x));
+    col = mix(col, vec3(0.75), 0.04);
+    if (pack_weather.w > 1.5) { col = col * vec3(0.7, 0.6, 0.6); }
+  }
+  float night = pack_weather.w - 2.0 * floor(pack_weather.w * 0.5);
+  if (night > 0.0) {
+    float most = max(col.x, max(col.y, col.z));
+    if (most < 1.0) { col = mix(col, col / most, night); }
+  }
+  if (!bright) { col = clamp(col - vec3(pack_sky_zenith.w), vec3(0.0), vec3(1.0)); }
+  col = mix(col, vec3(pack_not_gamma(col.x), pack_not_gamma(col.y), pack_not_gamma(col.z)), pack_drift.w);
+  return clamp(mix(col, vec3(0.75), 0.04), vec3(0.0), vec3(1.0));
+}
+// The light map is 16 by 16, block across and sky down, looked at between its texels.
+vec4 pack_light(vec2 p) {
+  vec2 at = clamp(p * 16.0 - vec2(0.5), vec2(0.0), vec2(15.0));
+  vec2 low = floor(at), part = at - low;
+  vec3 a = mix(pack_light_texel(low.y, low.x), pack_light_texel(low.y, low.x + 1.0), part.x);
+  vec3 b = mix(pack_light_texel(low.y + 1.0, low.x), pack_light_texel(low.y + 1.0, low.x + 1.0), part.x);
+  return vec4(mix(a, b, part.y), 1.0);
+}
+""")
+    // Greedy quads repeat their tile, so the atlas is looked at from the tile and the place within it.
+    s.push("""
+vec4 pack_mip(float tx, float ty, vec2 local, int level) {
+  if (level == 0) { return textureLod(sampler2D(pack_atlas, pack_sampler), (vec2(tx, ty) + local) * pack_atlas_info.zw, 0.0); }
+  float xs[5] = float[5](0.0, 0.0, 8.0, 12.0, 14.0);
+  vec2 px = vec2(tx * 16.0 + xs[level], (ty + 224.0) * 16.0) + local * float(16 >> level);
+  return textureLod(sampler2D(pack_atlas, pack_sampler), px * pack_atlas_info.zw / 16.0, 0.0);
+}
+vec4 pack_block(vec2 uv, vec2 across, vec2 down) {
+  bool raw = (pack_flags & 64u) != 0u;
+  bool direct = (pack_flags & 32u) != 0u;
+  float tx = float(pack_tile & 63u), ty = float((pack_tile >> 6u) & 31u);
+  vec2 within = direct ? uv : mix(fract(uv), vec2(0.5), 1.0 / 256.0);
+  float texels = 16.0;
+  if ((pack_tile & 2048u) != 0u && pack_tile < 4000u) {
+    vec2 quarter = min(floor(within * 2.0), vec2(1.0));
+    within = within * 2.0 - quarter;
+    tx += quarter.y * 2.0 + quarter.x;
+    texels = 32.0;
+  }
+  vec2 local = clamp(within, vec2(0.002), vec2(0.998));
+  vec2 whole_uv = raw ? clamp(uv, vec2(0.0), vec2(1.0)) : (vec2(tx, ty) + local) * pack_atlas_info.zw;
+  vec4 base = textureGrad(sampler2D(pack_atlas, pack_sampler), whole_uv, across, down);
+  vec2 dx = across * texels, dy = down * texels;
+  float lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0)), 0.0, 4.0);
+  if (raw || (pack_flags & 7u) >= 6u || lod <= 0.0) { return base; }
+  float marked = pack_mip(tx, ty, local, 1).a * 255.0;
+  if (marked > 0.5 && marked < 1.5) { return base; }
+  float whole = floor(lod);
+  lod = whole + clamp((lod - whole) * 1.25 - 0.125, 0.0, 1.0);
+  int lo = int(floor(lod));
+  return mix(pack_mip(tx, ty, local, lo), pack_mip(tx, ty, local, min(lo + 1, 4)), fract(lod));
+}
+""")
+    s.push(if fragment { """
+vec4 pack_texture(texture2D t, sampler s, vec4 r, vec2 p) { return r.x == -2.0 ? pack_light(p) : pack_block(p, dFdx(p), dFdy(p)); }
+""" } else { """
+vec4 pack_texture(texture2D t, sampler s, vec4 r, vec2 p) { return r.x == -2.0 ? pack_light(p) : pack_block(p, vec2(0.0), vec2(0.0)); }
+""" })
+    s.push("""
+vec4 pack_texture(texture2D t, sampler s, vec4 r, vec2 p, float bias) { return pack_texture(t, s, r, p); }
+vec4 pack_textureLod(texture2D t, sampler s, vec4 r, vec2 p, float level) { return r.x == -2.0 ? pack_light(p) : pack_block(p, vec2(0.0), vec2(0.0)); }
+vec4 pack_textureProj(texture2D t, sampler s, vec4 r, vec3 p) { return pack_texture(t, s, r, p.xy / p.z); }
+vec4 pack_textureProj(texture2D t, sampler s, vec4 r, vec4 p) { return pack_texture(t, s, r, p.xy / p.w); }
+ivec2 pack_textureSize(texture2D t, sampler s, vec4 r, int level) { return r.x == -2.0 ? ivec2(16) : ivec2(textureSize(sampler2D(pack_atlas, pack_sampler), level)); }
+vec4 pack_texelFetch(texture2D t, sampler s, vec4 r, ivec2 p, int level) {
+  return r.x == -2.0 ? vec4(pack_light_texel(float(p.y), float(p.x)), 1.0) : texelFetch(sampler2D(pack_atlas, pack_sampler), p, level);
+}
+""")
+    s
+}
+
+/// What a program's uniform holds this frame; what the game has no say in here is what its list sets it to, or 0.
+/// @derived com/mojang/blaze3d/systems/RenderSystem.setShaderFog & net/minecraft/client/renderer/ShaderInstance.setDefaultUniforms
+priv fn terrain_uniform(one: GlslName) -> Option<str> {
+    match one.name {
+        "ModelViewMat" => .Some("mat4(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(pack_cam_pos.xyz, 1.0))"),
+        "ProjMat" => .Some("pack_vp"),
+        "ChunkOffset" => .Some("-pack_cam_pos.xyz"),
+        "FogShape" => .Some("int(pack_cam_up.w)"),
+        "FogStart" => .Some("pack_sun_dir.w"),
+        "FogEnd" => .Some("pack_cam_pos.w"),
+        "FogColor" => .Some("vec4(pack_fog_color.rgb, 1.0)"),
+        "ColorModulator" => .Some("vec4(1.0)"),
+        "GameTime" => .Some("fract(pack_weather.y / 1200.0)"),
+        _ => .None,
+    }
+}
+
+/// The uniforms of a stage as globals, and the lines of `main` that fill them.
+priv fn terrain_uniforms(stage: GlslStage) -> Option<(str, str)> {
+    let globals = ""
+    let fill = ""
+    let none: Vec<f32> = []
+    for i in 0u64..stage.uniforms.len() {
+        let one = stage.uniforms[i].clone()
+        if terrain_uniform(one) is .Some(value) {
+            globals.push("${one.kind} ${one.name};\n")
+            fill.push("  ${one.name} = ${value};\n")
+        } else {
+            let .Some(said) = glsl_constant(one, none.clone()) else { return .None }
+            globals.push(said)
+        }
+    }
+    for i in 0u64..stage.pictures.len() {
+        let name = stage.pictures[i].clone()
+        let mark = if name == "Sampler2" { "-2.0" } else { "-1.0" }
+        globals.push("#define ${name}_t pack_atlas\n#define ${name}_s pack_sampler\nconst vec4 ${name}_r = vec4(${mark});\n")
+    }
+    .Some((globals, fill))
+}
+
+/// One program's vertex and fragment shader as the graphics library reads them; nothing when a shader asks for
+/// something this has no answer for. `program` is its place in `TERRAIN_PROGRAMS`.
+/// @derived net/minecraft/client/renderer/chunk/SectionCompiler & com/mojang/blaze3d/vertex/DefaultVertexFormat.BLOCK
+pub fn terrain_program(vertex: str, fragment: str, program: u64) -> Option<(str, str)> {
+    let .Some(first) = read_glsl(vertex) else { return .None }
+    let .Some(second) = read_glsl(fragment) else { return .None }
+    let .Some((top, top_fill)) = terrain_uniforms(first) else { return .None }
+    let .Some((bottom, bottom_fill)) = terrain_uniforms(second) else { return .None }
+    if first.gives.len() > 8u64 || second.gives.len() != 1u64 || second.gives[0u64].kind != "vec4" { return .None }
+
+    let v = terrain_start(false)
+    v.push("layout(location = 0) in vec3 pack_at;\nlayout(location = 1) in uint pack_uv;\nlayout(location = 2) in uint pack_colour;\nlayout(location = 3) in uint pack_meta;\n")
+    v.push(top)
+    for i in 0u64..first.takes.len() { v.push("${first.takes[i].kind} ${first.takes[i].name};\n") }
+    let passed: Map<str, u64> = Map.new()
+    for i in 0u64..first.gives.len() {
+        let it = first.gives[i]
+        passed.insert(it.name.clone(), i)
+        v.push("layout(location = ${i}) ${if it.flat { "flat " } else { "" }}out ${it.kind} ${it.name};\n")
+    }
+    v.push(first.code())
+    v.push("\nvoid main() {\n")
+    v.push(top_fill)
+    v.push("""
+  uint ndir = (pack_meta >> 12u) & 7u;
+  uint r16 = (pack_meta >> 16u) & 1u, d15 = (pack_meta >> 15u) & 1u;
+  uint culled = r16 & (1u - d15), direct = d15 | culled, raw = r16 & d15;
+  pack_tile = pack_meta & 4095u;
+  pack_flags = ndir | (direct << 5u) | (raw << 6u) | (culled << 8u);
+  vec2 uv_step = r16 != 0u ? vec2(1.0 / 4096.0, 1.0 / (pack_atlas_info.y * 16.0)) : vec2(1.0 / 2048.0);
+  vec2 uv = vec2(float(pack_uv & (r16 != 0u ? 32767u : 65535u)), float((pack_uv >> 16u) & (r16 != 0u ? 8191u : 65535u))) * uv_step;
+  float shade = float((pack_colour >> 24u) & 255u) / 255.0;
+  // `ClientLevel.getShade`: the Nether lights undersides as much as tops.
+  if (pack_fog_color.w > 0.5 && pack_fog_color.w < 1.5) { shade *= ndir == 1u ? 1.8 : (ndir == 0u ? 0.9 : 1.0); }
+  vec4 colour = vec4(vec3(float(pack_colour & 255u), float((pack_colour >> 8u) & 255u), float((pack_colour >> 16u) & 255u)) / 255.0 * shade, 1.0);
+  // Levels are held in eighths; vanilla's `UV2` counts sixteen to the level.
+  ivec2 light = ivec2(int((pack_meta >> 25u) & 127u) * 2, int((pack_meta >> 18u) & 127u) * 2);
+""")
+    for i in 0u64..first.takes.len() {
+        let value = match first.takes[i].name {
+            "Position" => "pack_at",
+            "Color" => "colour",
+            "UV0" => "uv",
+            "UV2" => "light",
+            "Normal" => "ndir == 1u ? vec3(0.0, -1.0, 0.0) : vec3(0.0, 1.0, 0.0)",
+            _ => return .None,
+        }
+        v.push("  ${first.takes[i].name} = ${value};\n")
+    }
+    v.push("  pack_main();\n}\n")
+
+    let f = terrain_start(true)
+    f.push(bottom)
+    for i in 0u64..second.takes.len() {
+        let it = second.takes[i]
+        let .Some(at) = passed.lookup(it.name) else { return .None }
+        f.push("layout(location = ${at}) ${if it.flat { "flat " } else { "" }}in ${it.kind} ${it.name};\n")
+    }
+    f.push("layout(location = 0) out vec4 ${second.gives[0u64].name};\n")
+    f.push(second.code())
+    f.push("\nvoid main() {\n")
+    f.push(bottom_fill)
+    // `RenderType.solid` and `translucent` cull what faces away; one cutout pipeline serves both kinds of its quads.
+    if program == 1u64 || program == 2u64 {
+        f.push("  if (!gl_FrontFacing && ((pack_flags & 7u) == 7u || ((pack_flags & 7u) < 6u && (pack_flags & 96u) == 0u) || (pack_flags & 256u) != 0u)) { discard; }\n")
+        // Crosses and other loose shapes are `cutout`, whole leaves and glass `cutoutMipped`.
+        f.push("  if (${if program == 1u64 { "" } else { "!" }}((pack_flags & 7u) >= 6u || (pack_flags & 64u) != 0u)) { discard; }\n")
+    }
+    f.push("  pack_main();\n}\n")
+    .Some((v, f))
+}
+
+/// The terrain programs of the jar and the packs over it, each vertex shader followed by its fragment shader; none
+/// when one of them cannot be read.
+pub fn read_terrain_shaders(archive: zip.Archive, opts: zip.Options) -> Vec<str> {
+    let built: Vec<str> = []
+    let none: Vec<str> = []
+    for i in 0u64..4u64 {
+        let name = TERRAIN_PROGRAMS[i]
+        let .Some(vertex) = core_source(archive, opts, "core/${name}.vsh", 0u32) else { return none }
+        let .Some(fragment) = core_source(archive, opts, "core/${name}.fsh", 0u32) else { return none }
+        let .Some((v, f)) = terrain_program(vertex, fragment, i) else { return none }
+        built.push(move v)
+        built.push(move f)
+    }
+    built
+}
+
+/// Hands the graphics library what `read_terrain_shaders` made.
+pub fn create_terrain_shaders(programs: [str]) -> bool needs { WgpuHost } {
+    if programs.len() != 8u64 { return false }
+    for i in 0u64..programs.len() {
+        let text = std.bytes.of_str(programs[i].clone())
+        if WgpuHost.create_shader(SHADER_TERRAIN + i.to_u32(), text.view_of()) != 0 { return false }
+    }
+    true
+}
+
+/// Puts other terrain programs in place while the renderer runs.
+pub fn use_terrain_shaders(programs: [str]) -> bool needs { WgpuHost } { create_terrain_shaders(programs) && WgpuHost.build_pipelines() == 0 }
