@@ -169,7 +169,7 @@ const flag = (name: string) => {
 };
 const frames = flag("--frames") ?? path.join(ROOT, ".scratch/frames");
 if (process.argv.includes("--score")) keepFrames();
-const only = flag("--scene");
+const only = process.argv.flatMap((a, i) => (process.argv[i - 1] === "--scene" ? [a] : []));
 const rgb = (v: Rgb) => v.map(Math.round).join("/");
 const show = (s: Spot) => `${s.x},${s.y} true ${rgb(s.truth)} ours ${rgb(s.ours)}`;
 
@@ -177,7 +177,7 @@ const found: { name: string; total: number; bad: Spot[] }[] = [];
 let seen = 0;
 for (const [name, cells] of recorded()) {
   const file = path.join(frames, `${name}.png`);
-  if ((only && !name.includes(only)) || !fs.existsSync(file)) continue;
+  if ((only.length > 0 && !only.some((o) => name.includes(o))) || !fs.existsSync(file)) continue;
   seen++;
   const bad = wrong(file, cells);
   if (bad.length > 0) found.push({ name, total: cells.length, bad });
@@ -188,7 +188,7 @@ if (seen === 0) {
 }
 console.log(`${found.length} of ${seen} scenes have a wrong spot`);
 found.sort((a, b) => a.bad.length - b.bad.length);
-if (only) {
+if (only.length > 0) {
   for (const { name, total, bad } of found) console.log(`\n${name}: ${bad.length} of ${total}\n  ${bad.map(show).join("\n  ")}`);
 } else {
   const shared = new Map<string, { spot: Spot; scenes: Set<string> }>();
