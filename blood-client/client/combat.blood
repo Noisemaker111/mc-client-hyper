@@ -571,7 +571,7 @@ priv fn tick_entities(mut world: VoxelWorld) {
         if ent.rock_time > 0u8 { ent.rock_time -= 1u8 }
         if ent.rock_damage > 0.0f32 { ent.rock_damage -= 1.0f32 }
         if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON { tick_dragon(mut world, mut ent) }
-        let ox = ent.x; let oz = ent.z
+        let ox = ent.x; let oy = ent.y; let oz = ent.z
         if world.entity_lerps.lookup(eid) is .Some(lt) {
             let frac = 1.0 / lt.steps_left.to_f64()
             ent.x += (lt.tx - ent.x) * frac
@@ -583,7 +583,22 @@ priv fn tick_entities(mut world: VoxelWorld) {
             lt.steps_left -= 1u8
             if lt.steps_left == 0u8 { let _ = world.entity_lerps.remove(eid) }
             else { world.entity_lerps.insert(eid, lt) }
+            // `Shulker.lerpTo` & `setPos`: it never glides, and stands in the middle of its block.
+            if ent.entity_type == ENTITY_TYPE_SHULKER {
+                let (x, y, z) = (std.f64.floor(lt.tx) + 0.5, std.f64.floor(lt.ty + 0.5), std.f64.floor(lt.tz) + 0.5)
+                if x != ox || y != oy || z != oz {
+                    ent.slid_x = (x - ox).to_f32(); ent.slid_y = (y - oy).to_f32(); ent.slid_z = (z - oz).to_f32()
+                    ent.slide = 6u8
+                }
+                ent.x = x
+                ent.y = y
+                ent.z = z
+                // The next move is measured from where the server has it, not from the middle of the block.
+                lt.steps_left = 1u8
+                world.entity_lerps.insert(eid, lt)
+            }
         }
+        if ent.slide > 0u8 { ent.slide -= 1u8 }
         // `updateWalkAnimation`: a frog's legs answer six times as fast as most, a camel's faster and more slowly.
         let (quick, ease) = if ent.entity_type == ENTITY_TYPE_FROG { (25.0f32, 0.4f32) }
             else if ent.entity_type == ENTITY_TYPE_CAMEL { (6.0f32, 0.2f32) }
@@ -1243,6 +1258,13 @@ pub fn apply_combat_play_packet(
                         warden.event_at = warden.age
                     }
                     world.entities.insert(eid, warden)
+                    world.entities_dirty = true
+                }
+                // `Sheep.handleEntityEvent`: it puts its head down to eat.
+                if status == 10u8 && world.entities.lookup(eid) is .Some(sheep) && sheep.entity_type == ENTITY_TYPE_SHEEP {
+                    sheep.event_kind = status
+                    sheep.event_at = sheep.age
+                    world.entities.insert(eid, sheep)
                     world.entities_dirty = true
                 }
                 // `ArmorStand.handleEntityEvent`: struck.
