@@ -1,0 +1,158 @@
+/// What a changed block makes of the blocks about it in the client's own world: fences let go, chests part, snow leaves the grass.
+/// The rules of each block are `mc_rules`'; here is the order they are asked in and what a client does with the answers.
+namespace voxel_client
+
+/// `BlockBehaviour.UPDATE_SHAPE_ORDER`: west, east, north, south, down and up.
+priv const SHAPE_ORDER: [u64; 6] = [4u64, 5u64, 2u64, 3u64, 0u64, 1u64]
+/// @derived net/minecraft/world/level/Level.setBlock
+priv const FURTHEST_TOLD: u32 = 512u32
+
+impl mc_rules.BlockAccess for VoxelWorld {
+    fn cell(world: VoxelWorld, dim: u8, pos: mc_rules.BlockPos) -> Option<u32> { .Some(world.standing(pos)) }
+    fn current_cell(world: VoxelWorld, pos: mc_rules.BlockPos) -> u32 { world.standing(pos) }
+    fn dimension_id(world: VoxelWorld) -> u8 { world.dimension }
+    fn world_version(world: VoxelWorld) -> i32 { 3955 }
+    fn connection_bits(world: VoxelWorld, state: u32) -> u64 { mc_rules.vanilla_shape_facts(state) }
+    fn action_bits(world: VoxelWorld, state: u32) -> u16 { mc_rules.update_facts(state) }
+    fn collision_at_origin(world: VoxelWorld, mut boxes: Vec<mc_rules.Box>, state: u32) { mc_rules.push_boxes(mut boxes, state, mc_rules.BlockPos { x: 0, y: 0, z: 0 }, false) }
+    /// A client is never told what a comparator reads, nor how many look into a chest for its signal.
+    /// @derived net/minecraft/world/level/block/entity/ComparatorBlockEntity.getOutputSignal
+    fn comparator(world: VoxelWorld, pos: mc_rules.BlockPos) -> i32 { 0 }
+    /// @derived net/minecraft/world/level/block/entity/ChestBlockEntity.getOpenCount
+    fn viewers(world: VoxelWorld, pos: mc_rules.BlockPos) -> i32 { 0 }
+    fn surface(world: VoxelWorld, x: i32, z: i32) -> i32 {
+        let low = dim_min_section_y(world.dimension) * 16
+        let y = low + dim_height(world.dimension) - 1
+        while y > low && is_air_state(world.get_block(x, y, z)) { y -= 1 }
+        y
+    }
+    fn emission(world: VoxelWorld, state: u32) -> i32 { mc_rules.WorldHost.new(world.dimension).emission(state) }
+    fn light_loss(world: VoxelWorld, from: u32, into: u32, dir: u32) -> Option<i32> { mc_rules.WorldHost.new(world.dimension).light_loss(from, into, dir) }
+    fn roll(mut world: VoxelWorld, bound: i32) -> i32 { mc_rules.java_next_int(mut world.dice, bound) }
+    /// @derived net/minecraft/world/ticks/BlackholeTickAccess
+    fn schedule(mut world: VoxelWorld, pos: mc_rules.BlockPos, state: u32, delay: i64, priority: i8) {}
+}
+
+/// What is at `pos`; while `arrived_hold`, a block a piston has brought there is itself already.
+priv fn VoxelWorld.standing(world: VoxelWorld, pos: mc_rules.BlockPos) -> u32 {
+    let state = world.get_block(pos.x, pos.y, pos.z)
+    if world.arrived_hold && is_moving_piston(state) && world.moving_blocks.lookup(mc_pack_block_pos_1211(pos.x, pos.y, pos.z)) is .Some(b) && b.progress >= 1.0f32 { return b.state.to_u32() }
+    state.to_u32()
+}
+
+/// A plant that grows on from its tip, which way, and the block it is there. `.None` for anything else.
+/// @derived net/minecraft/world/level/block/GrowingPlantBlock
+priv fn growing_plant(name: str) -> Option<(u64, str)> {
+    if name == "minecraft:kelp_plant" { return .Some((1u64, "minecraft:kelp")) }
+    if name == "minecraft:twisting_vines_plant" { return .Some((1u64, "minecraft:twisting_vines")) }
+    if name == "minecraft:weeping_vines_plant" { return .Some((0u64, "minecraft:weeping_vines")) }
+    if name == "minecraft:cave_vines_plant" { return .Some((0u64, "minecraft:cave_vines")) }
+    .None
+}
+
+/// Those whose hold a client looks to in its own way: it asks for a tick the server alone has, and changes nothing.
+/// @derived net/minecraft/world/level/block/ScaffoldingBlock.updateShape & net/minecraft/world/level/block/ChorusPlantBlock.updateShape
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.updateShape & net/minecraft/world/level/block/GrowingPlantBodyBlock.updateShape
+priv fn VoxelWorld.waits_for_server(world: VoxelWorld, pos: mc_rules.BlockPos, state: u32, side: u64) -> bool {
+    let name = mc_rules.state_name(state)
+    if name == "minecraft:scaffolding" { return true }
+    if name == "minecraft:pointed_dripstone" {
+        if side > 1u64 { return true }
+        let root = if mc_rules.reach_prop(state, "vertical_direction") == "up" { 0u64 } else { 1u64 }
+        return side == root && !(mc_rules.reach_survives(world, world.dimension, pos, state) ?? true)
+    }
+    name == "minecraft:chorus_plant" && !(mc_rules.reach_survives(world, world.dimension, pos, state) ?? true)
+}
+
+/// What `state` at `at` becomes once the block on its `side` is `other`; air where nothing holds it any more.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateShape
+priv fn VoxelWorld.shaped(mut world: VoxelWorld, at: (i32, i32, i32), state: u16, side: u64, other: u16) -> u16 {
+    let pos = mc_rules.BlockPos { x: at.0, y: at.1, z: at.2 }
+    let name = mc_rules.state_name(state.to_u32())
+    if growing_plant(name) is .Some((grows, tip)) {
+        let beside = mc_rules.state_name(other.to_u32())
+        if side != grows || beside == name || beside == tip { return state }
+        let head = mc_rules.block_default_state(tip) ?? state.to_u32()
+        let berries = mc_rules.reach_prop(state.to_u32(), "berries")
+        if berries != "" { head = mc_rules.state_with_prop(head, "berries", berries) }
+        let age = mc_rules.java_next_int(mut world.dice, 25)
+        return mc_rules.state_with_prop(head, "age", "$age").to_u16()
+    }
+    if world.waits_for_server(pos, state.to_u32(), side) { return state }
+    let kind = mc_rules.update_kind(state.to_u32())
+    if mc_rules.shaped_by_kind(mut world, pos, kind, state.to_u32(), side, other.to_u32()) is .Some(own) { return own.to_u16() }
+    // @derived net/minecraft/world/level/block/NoteBlock.updateShape
+    if side < 2u64 && is_note_block(state) { return mc_rules.state_with_prop(state.to_u32(), "instrument", mc_rules.note_tune(world, pos)).to_u16() }
+    let next = mc_rules.updated_shape(world, world.dimension, pos, state.to_u32(), side)
+    // What falls in water is told as the water it leaves.
+    if mc_rules.is_fluid_state(next) && !mc_rules.is_fluid_state(state.to_u32()) { STATE_AIR } else { next.to_u16() }
+}
+
+/// @derived net/minecraft/world/level/block/Blocks.NOTE_BLOCK
+priv fn is_note_block(state: u16) -> bool { state >= 538u16 && state < 1_688u16 }
+
+/// `state` as everything about `at` would have it.
+/// @derived net/minecraft/world/level/block/Block.updateFromNeighbourShapes
+pub fn VoxelWorld.suited(mut world: VoxelWorld, at: (i32, i32, i32), state: u16) -> u16 {
+    let now = state
+    for side in SHAPE_ORDER {
+        let next = step_to(at, side, 1)
+        let other = world.get_block(next.0, next.1, next.2)
+        let next_to_that = world.shaped(at, now, side, other)
+        if is_air_state(next_to_that) && is_moving_piston(other) {
+            // A block that has come to rest holds others up before it is put down.
+            // @derived net/minecraft/world/level/block/piston/MovingPistonBlock.getCollisionShape
+            world.arrived_hold = true
+            next_to_that = world.shaped(at, now, side, other)
+            world.arrived_hold = false
+        }
+        now = next_to_that
+        if is_air_state(now) { return now }
+    }
+    now
+}
+
+/// Puts a block down and tells the blocks about it, which may change and tell others in turn.
+/// @derived net/minecraft/world/level/Level.setBlock
+pub fn VoxelWorld.put_and_tell(mut world: VoxelWorld, at: (i32, i32, i32), state: u16, depth: u32 = FURTHEST_TOLD) {
+    let was = world.get_block(at.0, at.1, at.2)
+    if was == state { return }
+    let _ = world.set_block(at.0, at.1, at.2, state)
+    if depth == 0u32 { return }
+    world.tell_wires(at, was, depth - 1u32)
+    world.tell_around(at, state, depth - 1u32)
+    world.tell_wires(at, state, depth - 1u32)
+}
+
+/// Tells the six blocks about `at` that `state` is there now.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.updateNeighbourShapes
+pub fn VoxelWorld.tell_around(mut world: VoxelWorld, at: (i32, i32, i32), state: u16, depth: u32 = FURTHEST_TOLD) {
+    for side in SHAPE_ORDER { world.tell(step_to(at, side, 1), side ^ 1u64, state, depth) }
+}
+
+/// Tells the wires a step up or down from where a wire was, or is, that it changed.
+/// @derived net/minecraft/world/level/block/RedStoneWireBlock.updateIndirectNeighbourShapes
+pub fn VoxelWorld.tell_wires(mut world: VoxelWorld, at: (i32, i32, i32), wire: u16, depth: u32 = FURTHEST_TOLD) {
+    if !mc_rules.is_redstone_wire_state(wire.to_u32()) { return }
+    // North, east, south and west.
+    for way in [2u64, 5u64, 3u64, 4u64] {
+        let name = match way { 2u64 => "north", 3u64 => "south", 4u64 => "west", _ => "east" }
+        let beside = step_to(at, way, 1)
+        if (mc_rules.state_prop(wire.to_u32(), name) ?? "none") == "none" || mc_rules.is_redstone_wire_state(world.get_block(beside.0, beside.1, beside.2).to_u32()) { continue }
+        for dy in [-1i32, 1i32] {
+            let to = (beside.0, beside.1 + dy, beside.2)
+            if !mc_rules.is_redstone_wire_state(world.get_block(to.0, to.1, to.2).to_u32()) { continue }
+            let other = world.get_block(at.0, at.1 + dy, at.2)
+            world.tell(to, way ^ 1u64, other, depth)
+        }
+    }
+}
+
+/// Tells one block that its neighbour on `side` is `other` now. A client leaves standing what would fall: the server breaks it.
+/// @derived net/minecraft/world/level/redstone/NeighborUpdater.executeShapeUpdate & net/minecraft/world/level/block/Block.updateOrDestroy
+priv fn VoxelWorld.tell(mut world: VoxelWorld, at: (i32, i32, i32), side: u64, other: u16, depth: u32) {
+    let old = world.get_block(at.0, at.1, at.2)
+    if is_air_state(old) { return }
+    let next = world.shaped(at, old, side, other)
+    if next != old && !is_air_state(next) { world.put_and_tell(at, next, depth) }
+}
