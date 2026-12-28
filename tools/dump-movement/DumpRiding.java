@@ -170,7 +170,8 @@ public class DumpRiding {
             int acts = on != null && r.nextInt(12) == 0 ? on instanceof LivingEntity && r.nextBoolean() ? KNOCKED : MOVED : 0;
             o.writeByte(acts);
             if (acts == KNOCKED) {
-                double power = r.nextDouble() * 1.5, kx = r.nextDouble() - 0.5, kz = r.nextDouble() - 0.5;
+                double power = r.nextDouble() * 1.5, kx, kz;
+                do { kx = r.nextDouble() - 0.5; kz = r.nextDouble() - 0.5; } while (kx * kx + kz * kz < 1e-4); // from right where it stands, vanilla picks a side by chance
                 for (double d : new double[] { power, kx, kz }) o.writeDouble(d);
                 ((LivingEntity) on).knockback(power, kx, kz);
             }
@@ -186,8 +187,10 @@ public class DumpRiding {
             k.keyJump.setDown((keys & 16) != 0); k.keyShift.setDown((keys & 32) != 0); k.keySprint.setDown((keys & 64) != 0);
             yard.setGameTime(1000 + t);
             // `ClientLevel.tickNonPassenger`, then `tickPassenger`.
-            if (on != null) {
-                on.setOldPosAndRot(); on.tickCount++; on.tick();
+            boolean gone = on == null || on.isRemoved(); // a boat is taken away where it falls out of the world
+            if (!gone) { on.setOldPosAndRot(); on.tickCount++; on.tick(); }
+            if (on != null && on.isRemoved()) about.remove(on);
+            if (!gone && !on.isRemoved()) {
                 me.setOldPosAndRot(); me.tickCount++; me.rideTick();
             } else { me.setOldPosAndRot(); me.tickCount++; me.tick(); }
             for (Entity e : about) if (e != me && e != on) {

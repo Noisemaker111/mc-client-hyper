@@ -47,6 +47,8 @@ pub struct BoatFloats {
 /// @derived net/minecraft/world/entity/animal/horse/AbstractHorse & net/minecraft/world/entity/animal/camel/Camel & net/minecraft/world/entity/ItemBasedSteering & net/minecraft/world/entity/vehicle/Boat & net/minecraft/world/entity/vehicle/AbstractMinecart
 pub struct Steed {
     pub mover: Mover
+    /// Fallen out of the world, which takes away what is not alive.
+    pub gone: bool
     /// As the server says it is, before riding changes any of it.
     pub traits: MoveTraits
     pub saddled: bool
@@ -94,7 +96,7 @@ pub fn Steed.new(kind: u8, at: [f64; 3]) -> Steed {
     mover.burned = -1
     mover.hops = false
     Steed {
-        mover: move mover, traits: MoveTraits {}, saddled: false, lured: false, seat: 0u64, taken: 1u64, time: 0i64, bound: at, bound_yaw: 0.0, bound_pitch: 0.0, bound_in: 0,
+        mover: move mover, gone: false, traits: MoveTraits {}, saddled: false, lured: false, seat: 0u64, taken: 1u64, time: 0i64, bound: at, bound_yaw: 0.0, bound_pitch: 0.0, bound_in: 0,
         pending: 0.0f32, leaping: false, slides: false, rears: false, rise: 0.0f32, rise_was: 0.0f32, quiet: 0, boosting: false, boosted: 0, boosts_for: 0, shivers: false,
         posed: 0i64, dash_wait: 0, dashing: false, idles: 0, stride: 0.0f32, strode: 0.0f32,
         rider_yaw: 0.0f32, rider_pitch: 0.0f32, rider_left: 0.0f32, rider_ahead: 0.0f32, rider_sprints: false,
@@ -125,13 +127,15 @@ pub fn box_of_body(kind: u8, pose: u8, at: [f64; 3]) -> MoveBox {
 
 priv fn is_boat(kind: u8) -> bool { kind >= STEED_BOAT && kind <= STEED_CHEST_BOAT }
 
+/// Nothing on hooves climbs, `on_climbable` asks.
+/// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.onClimbable
 pub fn Mover.is_horse(m: Mover) -> bool { m.body == STEED_HORSE || m.body == STEED_DONKEY || m.body == STEED_MULE || m.body == STEED_CAMEL }
 
 /// Whether the player steers it: from the first seat, with a saddle on it or the right stick in hand.
 /// @derived net/minecraft/world/entity/animal/horse/AbstractHorse.getControllingPassenger & net/minecraft/world/entity/animal/Pig.getControllingPassenger & net/minecraft/world/entity/monster/Strider.getControllingPassenger & net/minecraft/world/entity/vehicle/Boat.getControllingPassenger
 pub fn Steed.led(s: Steed) -> bool {
     let kind = s.mover.body
-    if s.seat != 0u64 || kind == STEED_CART { return false }
+    if s.gone || s.seat != 0u64 || kind == STEED_CART { return false }
     if is_boat(kind) { return true }
     s.saddled && (s.mover.is_horse() || s.lured)
 }
@@ -234,6 +238,9 @@ priv fn Steed.near_bound(mut s: Steed) {
 
 // ---- a tick of each ----
 
+/// @derived net/minecraft/world/entity/Entity.checkBelowWorld
+priv fn Steed.falls_out(s: Steed, room: MoveRoom) -> bool { s.mover.at[1u64] < (room.floor - 64).to_f64() }
+
 /// One tick of what is ridden, before its rider's own.
 /// @derived net/minecraft/client/multiplayer/ClientLevel.tickNonPassenger
 pub fn tick_steed<P: MovePlace>(mut s: Steed, rider: Mover, place: P, room: MoveRoom, time: i64) {
@@ -253,7 +260,7 @@ pub fn tick_steed<P: MovePlace>(mut s: Steed, rider: Mover, place: P, room: Move
         s.mover.traits.step_height = 0.0
         tick_boat(mut s, place, room)
     } else if kind == STEED_CART {
-        tick_cart(mut s)
+        tick_cart(mut s, room)
     } else {
         if s.led() { s.mover.traits.step_height = std.f32.max(s.traits.step_height.to_f32(), 1.0f32).to_f64() }
         tick_animal(mut s, place, room)
@@ -262,7 +269,8 @@ pub fn tick_steed<P: MovePlace>(mut s: Steed, rider: Mover, place: P, room: Move
 
 /// On a client a cart only goes where the server says it is.
 /// @derived net/minecraft/world/entity/vehicle/AbstractMinecart.tick
-priv fn tick_cart(mut s: Steed) {
+priv fn tick_cart(mut s: Steed, room: MoveRoom) {
+    s.gone = s.falls_out(room)
     if s.bound_in > 0 { s.near_bound() } else { s.turn_to(s.mover.yaw, s.mover.pitch) }
 }
 
@@ -554,7 +562,8 @@ priv fn boat_lies<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) -> u8 {
         let .Some(high) = water_at(place, room, x, y, z) else { continue }
         if !(top < (y.to_f32() + high).to_f64()) { continue }
         let k = room.kind(place.state_at(x, y, z))
-        if k.falling || k.amount != 8u8 { m.boat.level = b.hi[1u64]; return BOAT_UNDER_FLOWING_WATER }
+        // What stands in a block is lying still, however it is told.
+        if k.amount != 8u8 || (k.falling && k.does == DOES_WATER) { m.boat.level = b.hi[1u64]; return BOAT_UNDER_FLOWING_WATER }
         under = true
     } } }
     if under { m.boat.level = b.hi[1u64]; return BOAT_UNDER_WATER }
@@ -593,6 +602,7 @@ priv fn tick_boat<P: MovePlace>(mut s: Steed, place: P, room: MoveRoom) {
     let is = boat_lies(mut s.mover, place, room)
     s.mover.boat.is = is
     base_tick(mut s.mover, place, room)
+    s.gone = s.falls_out(room)
     let led = s.led()
     if led {
         s.bound_in = 0
@@ -681,12 +691,27 @@ pub fn BoatFloats.rowing(b: BoatFloats, side: u64, part: f32) -> f32 {
 
 // ---- the rider ----
 
-/// The rider's own tick, after its mount's.
+/// The rider's own tick, after its mount's; on foot again where that is gone.
 /// @derived net/minecraft/world/entity/Entity.rideTick
 /// @derived net/minecraft/world/entity/LivingEntity.rideTick
 /// @derived net/minecraft/world/entity/player/Player.rideTick
 /// @derived net/minecraft/client/player/LocalPlayer.rideTick
 pub fn tick_rider<P: MovePlace>(mut m: Mover, mut s: Steed, place: P, room: MoveRoom, keys: MoveKeys) {
+    if s.gone {
+        if m.mount is .Some(_) && is_boat(s.mover.body) {
+            // Its last tick finds the player no longer aboard, and in its way.
+            let v = m.v
+            m.v = [0.0; 3]
+            jostle(mut m, place, room, [Bystander { at: s.mover.at, body: s.mover.box_now(), solid: true, boat: true }])
+            for a in 0u64..3u64 {
+                s.mover.v[a] -= m.v[a]
+                m.v[a] = v[a] + m.v[a]
+            }
+        }
+        m.mount = .None
+        tick_mover(mut m, place, room, keys)
+        return
+    }
     let b = s.mover.box_now()
     let kind = s.mover.body
     m.mount = .Some(Mounted {
@@ -715,7 +740,7 @@ pub fn tick_rider<P: MovePlace>(mut m: Mover, mut s: Steed, place: P, room: Move
 /// Nobody in a boat looks further back than this.
 /// @derived net/minecraft/world/entity/vehicle/Boat.clampRotation
 pub fn Steed.face_ahead(s: Steed, mut m: Mover) {
-    if !is_boat(s.mover.body) { return }
+    if s.gone || !is_boat(s.mover.body) { return }
     let off = wrap_degrees(m.yaw - s.mover.yaw)
     let kept = std.f32.max(-105.0f32, std.f32.min(105.0f32, off))
     m.yaw = m.yaw + kept - off

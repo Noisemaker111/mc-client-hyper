@@ -7,6 +7,8 @@ priv fn state_words(m: Mover) -> [u64; 9] {
     [(m.at[0u64] + 0.0).to_bits(), (m.at[1u64] + 0.0).to_bits(), (m.at[2u64] + 0.0).to_bits(), (m.v[0u64] + 0.0).to_bits(), (m.v[1u64] + 0.0).to_bits(), (m.v[2u64] + 0.0).to_bits(), two(m.yaw, m.pitch), is, two(m.fall, m.walked)]
 }
 
+priv fn place_of(v: [f64; 3]) -> str { "(${v[0u64]} ${v[1u64]} ${v[2u64]})" }
+
 /// Goes through every place `tools/dump-movement/DumpRiding.java` put vanilla's own player in, on a mount or among others, and tells what is not as it was there.
 priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) -> (u64, u64, u64) {
     let room = MoveRoom.load()
@@ -108,6 +110,7 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
             }
             let keys = MoveKeys { up: k & 1u64 != 0u64, down: k & 2u64 != 0u64, left: k & 4u64 != 0u64, right: k & 8u64 != 0u64, jump: k & 16u64 != 0u64, sneak: k & 32u64 != 0u64, sprint: k & 64u64 != 0u64 }
             let ours = ""
+            let was = if kind == 0u8 { (m.box_now(), m.v, m.on_ground) } else { (steed.mover.box_now(), steed.mover.v, steed.mover.on_ground) }
             if kind == 0u8 {
                 set_walls(mut room, yard, others, false)
                 m.world_dice = world_dice.clone()
@@ -117,7 +120,7 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
             } else {
                 set_walls(mut room, yard, others, kind <= STEED_CART)
                 steed.mover.world_dice = world_dice.clone()
-                tick_steed(mut steed, m, yard, room, 1000i64 + t.to_i64())
+                if !steed.gone { tick_steed(mut steed, m, yard, room, 1000i64 + t.to_i64()) }
                 ours.push(told_of(steed.mover, mut yard))
                 steed.mover.gave.clear()
                 set_walls(mut room, yard, others, false)
@@ -158,7 +161,14 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
                 if wrong < most {
                     told.push("place $n rides $kind flags $f tick $t keys $k acts $acts stands")
                     for i in 0u64..palette.len() { told.push(" ${palette[i]}") }
-                    told.push("\n$why")
+                    told.push("\n$why  from ${place_of(was.0.lo)} to ${place_of(was.0.hi)} at ${place_of(was.1)} on ground ${was.2}, among")
+                    let b = was.0.grown(1.0)
+                    for x in floor_int(b.lo[0u64])..ceil_int(b.hi[0u64]) { for y in floor_int(b.lo[1u64])..ceil_int(b.hi[1u64]) { for z in floor_int(b.lo[2u64])..ceil_int(b.hi[2u64]) {
+                        let there = yard.state_at(x, y, z)
+                        if there != STATE_AIR { told.push(" $x,$y,$z:$there") }
+                    } } }
+                    for i in 0u64..others.len() { told.push(" someone ${place_of(others[i].body.lo)} to ${place_of(others[i].body.hi)}") }
+                    told.push("\n")
                 }
             }
         }
@@ -171,4 +181,25 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
         s.at = said_at
     }
     (places, ticks_run, wrong)
+}
+
+test "a player rides, and is pushed about, as vanilla's own player is" {
+    let s = Said { bytes: bytes_of(RIDING_ANSWERS), at: 0u64 }
+    let told = ""
+    let rules: Vec<Rule> = []
+    let (places, ticks, wrong) = ride_again(mut s, 0u64, mut told, mut rules)
+    assert places == 330u64 && ticks == 13_200u64
+    assert wrong == 0u64
+}
+
+test "a camel asked to leap runs at once, and rests before the next" {
+    let s = Steed.new(STEED_CAMEL, [0.0, 64.0, 0.0])
+    s.saddled = true
+    s.mover.on_ground = true
+    s.leap(90)
+    assert s.pending == 1.0f32
+    s.pending = 0.0f32
+    s.dash_wait = 3
+    s.leap(90)
+    assert s.pending == 0.0f32
 }
