@@ -1,0 +1,144 @@
+/// Which way compasses point, what hour clocks show and whether the rod is cast: what turns an item's picture by where
+/// its holder stands rather than by what is on the stack.
+namespace voxel_client
+
+pub const ITEM_ID_COMPASS: i32 = 928
+pub const ITEM_ID_RECOVERY_COMPASS: i32 = 929
+pub const ITEM_ID_CLOCK: i32 = 932
+
+/// What a hand adds to its holder's number to seed a needle with nowhere to point: `ItemDisplayContext`'s places.
+pub const SEED_LEFT_HAND: i32 = 3
+pub const SEED_RIGHT_HAND: i32 = 4
+
+/// A needle on its way to where it should point, in whole turns: it is drawn there, overshoots and settles.
+/// @derived net/minecraft/client/renderer/item/CompassItemPropertyFunction$CompassWobble
+@derive(Copy)
+pub struct NeedleSwing {
+    pub turn: f64 = 0.0
+    pub speed: f64 = 0.0
+}
+
+pub fn NeedleSwing.step(mut n: NeedleSwing, target: f64, keeps: f64) {
+    let away = turn_of(target - n.turn + 0.5) - 0.5
+    n.speed = (n.speed + away * 0.1) * keeps
+    n.turn = turn_of(n.turn + n.speed)
+}
+
+/// `Mth.positiveModulo(v, 1.0)`
+priv fn turn_of(v: f64) -> f64 { v - std.f64.floor(v) }
+
+/// Who holds the item, and where.
+@derive(Copy)
+pub struct Holder {
+    pub id: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw_deg: f32
+    pub dimension: u8
+    pub fishing: bool = false
+}
+
+@derive(Copy)
+pub struct Needles {
+    /// How a compass with somewhere to point lags behind its holder's turning.
+    pub aim: NeedleSwing = NeedleSwing {}
+    /// Where one with nowhere to point has spun to.
+    pub idle: NeedleSwing = NeedleSwing {}
+    pub idle_recovery: NeedleSwing = NeedleSwing {}
+    pub hour: NeedleSwing = NeedleSwing {}
+    pub spawn: (i32, i32, i32) = no_spawn_yet()
+    /// Where the player last died: the dimension and the block.
+    pub death: Option<(u8, i32, i32, i32)> = .None
+}
+
+/// `ClientLevel`'s own, until the server sends the world's.
+priv fn no_spawn_yet() -> (i32, i32, i32) { (8i32, 64i32, 8i32) }
+
+/// One game tick. `luck` is three numbers from 0 to 1: `Math.random()` for each needle that spins freely.
+/// @derived net/minecraft/client/renderer/item/ItemProperties & net/minecraft/client/renderer/item/CompassItemPropertyFunction.getRotationTowardsCompassTarget
+pub fn Needles.tick(mut n: Needles, who: Holder, time_of_day: i64, luck: (f64, f64, f64)) {
+    n.aim.step(0.5 - (turn_of((who.yaw_deg / 360.0f32).to_f64()) - 0.25), 0.8)
+    n.idle.step(luck.0, 0.8)
+    n.idle_recovery.step(luck.1, 0.8)
+    n.hour.step(if who.dimension == DIM_OVERWORLD { (vanilla_celestial_angle_rad(time_of_day) / 6.2831853f32).to_f64() } else { luck.2 }, 0.9)
+}
+
+/// The part of a turn a compass or clock shows, 0 to 1, or 1 for a rod that is cast; 0 for any other item.
+/// @derived net/minecraft/client/renderer/item/CompassItemPropertyFunction.getCompassRotation
+pub fn Needles.turn(n: Needles, item: ContainerSlotItem, who: Holder, seed: i32) -> f32 {
+    if item.item_id == ITEM_ID_CLOCK { return n.hour.turn.to_f32() }
+    if item.item_id == ITEM_ID_FISHING_ROD { return if who.fishing { 1.0f32 } else { 0.0f32 } }
+    let recovery = item.item_id == ITEM_ID_RECOVERY_COMPASS
+    if !recovery && item.item_id != ITEM_ID_COMPASS { return 0.0f32 }
+    let target: Option<(i32, i32, i32)> = .None
+    if recovery {
+        if n.death is .Some(d) && d.0 == who.dimension { target = .Some((d.1, d.2, d.3)) }
+    } else if item.lode == LODE_NONE {
+        if who.dimension == DIM_OVERWORLD { target = .Some(n.spawn) }
+    } else if item.lode == LODE_IN + who.dimension {
+        target = .Some((item.lode_x, item.lode_y, item.lode_z))
+    }
+    if target is .Some(at) {
+        let (dx, dy, dz) = (at.0.to_f64() + 0.5 - who.x, at.1.to_f64() + 0.5 - who.y, at.2.to_f64() + 0.5 - who.z)
+        if dx * dx + dy * dy + dz * dz >= 0.00001 {
+            return turn_of((std.f64.atan2(dz, dx) / 6.2831854820251465 + n.aim.turn).to_f32().to_f64()).to_f32()
+        }
+    }
+    let idle = if recovery { n.idle_recovery.turn } else { n.idle.turn }
+    turn_of((idle + (seed_hash(seed).to_f32() / 2_147_483_648.0f32).to_f64()).to_f32().to_f64()).to_f32()
+}
+
+@overflow(wrap)
+priv fn seed_hash(seed: i32) -> i32 { seed * 1_327_217_883i32 }
+
+/// A stack as its holder's hand or slot shows it now.
+pub fn Needles.shown(n: Needles, item: ContainerSlotItem, who: Holder, seed: i32) -> ContainerSlotItem {
+    let out = item
+    out.turn = n.turn(item, who, seed)
+    out
+}
+
+/// Every stack of a screen about to be drawn. A needle with nowhere to point is seeded by its slot, so no two agree.
+pub fn Needles.show_all(n: Needles, mut screen: ContainerScreenState, who: Holder, selected: u64) {
+    for i in 0u64..screen.player_slots.len() {
+        let seed = i.to_i32()
+        let here = who
+        // The hotbar draws the very stack in the hand.
+        here.fishing = who.fishing && i == 36u64 + selected
+        screen.player_slots[i] = n.shown(screen.player_slots[i], here, seed)
+    }
+    let idle = who
+    idle.fishing = false
+    for i in 0u64..screen.open_slots.len() { screen.open_slots[i] = n.shown(screen.open_slots[i], idle, 64 + i.to_i32()) }
+    screen.carried = n.shown(screen.carried, idle, 0)
+}
+
+/// Where the player last died, off a `CommonPlayerSpawnInfo` that begins at `at`.
+/// @derived net/minecraft/network/protocol/game/CommonPlayerSpawnInfo
+pub fn read_last_death(raw: [u8], at: u64) -> Option<(u8, i32, i32, i32)> fails { NetError } {
+    let (_type, p1) = mc_read_varint(raw, at)?
+    let (_name, p2) = mc_read_string(raw, p1)?
+    let (died, p3) = mc_read_u8(raw, p2 + 12u64)?
+    if died == 0u8 { return .None }
+    let (dim, p4) = mc_read_string(raw, p3)?
+    let (packed, _p5) = mc_read_u64_be(raw, p4)?
+    let (x, y, z) = mc_unpack_block_pos_1211(packed)
+    .Some((parse_dimension_id(dim), x, y, z))
+}
+
+/// Where that begins in the `Login (0x2B)` packet.
+/// @derived net/minecraft/network/protocol/game/ClientboundLoginPacket
+pub fn login_spawn_info(raw: [u8]) -> u64 fails { NetError } {
+    let (dims, at) = mc_read_varint(raw, 5u64)?
+    if dims < 0 || dims > 64 { fail NetError.InvalidLength }
+    for _ in 0i32..dims {
+        let (_name, next) = mc_read_string(raw, at)?
+        at = next
+    }
+    for _ in 0u32..3u32 {
+        let (_n, next) = mc_read_varint(raw, at)?
+        at = next
+    }
+    at + 3u64
+}

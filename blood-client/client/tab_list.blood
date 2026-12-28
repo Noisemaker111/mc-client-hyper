@@ -1,0 +1,132 @@
+/// The player list shown while Tab is held.
+namespace voxel_client
+
+/// What the server says about one listed player beyond the name.
+@derive(Copy, Eq)
+pub struct PlayerStatus {
+    pub game_mode: i32
+    pub ping: i32
+    pub listed: bool
+}
+
+pub struct TabEntry {
+    pub name: str
+    pub status: PlayerStatus
+}
+
+priv fn folded_before(a: str, b: str) -> bool {
+    let (x, y) = (std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+    let shorter = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0u64..shorter {
+        let p = if x[i] >= 65u8 && x[i] <= 90u8 { x[i] + 32u8 } else { x[i] }
+        let q = if y[i] >= 65u8 && y[i] <= 90u8 { y[i] + 32u8 } else { y[i] }
+        if p != q { return p < q }
+    }
+    x.len() < y.len()
+}
+
+/// The listed players as `PlayerTabOverlay.getPlayerInfos` orders them: spectators last, then by name.
+pub fn tab_entries(names: Map<str, str>, statuses: Map<str, PlayerStatus>) -> Vec<TabEntry> {
+    let out: Vec<TabEntry> = []
+    let ids = names.keys_view()
+    for i in 0u64..ids.len() {
+        let status = match statuses.lookup(ids[i]) { .Some(s) => s, .None => PlayerStatus { game_mode: 0, ping: 0, listed: true } }
+        if !status.listed || names.lookup(ids[i]).is_none() { continue }
+        if names.lookup(ids[i]) is .Some(name) {
+            let entry = TabEntry { name, status }
+            let at = 0u64
+            while at < out.len() {
+                let (mine, theirs) = (entry.status.game_mode == 3, out[at].status.game_mode == 3)
+                if (theirs && !mine) || (mine == theirs && folded_before(entry.name, out[at].name)) { break }
+                at += 1u64
+            }
+            let sorted: Vec<TabEntry> = []
+            for k in 0u64..out.len() + 1u64 {
+                if k == at { sorted.push(TabEntry { name: entry.name.clone(), status: entry.status }) }
+                if k < out.len() { sorted.push(TabEntry { name: out[k].name.clone(), status: out[k].status }) }
+            }
+            out = sorted
+        }
+    }
+    out
+}
+
+priv fn ping_column(ping: i32) -> u32 {
+    if ping < 0 { 0u32 } else if ping < 150 { 5u32 } else if ping < 300 { 4u32 } else if ping < 600 { 3u32 } else if ping < 1_000 { 2u32 } else { 1u32 }
+}
+
+priv struct Sheet {
+    sw: f32
+    sh: f32
+}
+
+priv fn Sheet.fill(s: Sheet, mut hud: HudMesh, left: i32, top: i32, right: i32, bottom: i32, shade: f32, alpha: f32) {
+    push_solid_rect(mut hud.vertices, mut hud.indices, s.sw, s.sh, (left * 2).to_f32(), (top * 2).to_f32(), ((right - left) * 2).to_f32(), ((bottom - top) * 2).to_f32(), shade, shade, shade, alpha)
+}
+
+priv fn Sheet.text(s: Sheet, mut hud: HudMesh, x: i32, y: i32, text: str, alpha: f32, reg: BakedRegistry) {
+    push_mc_text(mut hud.vertices, mut hud.indices, s.sw, s.sh, (x * 2).to_f32(), (y * 2).to_f32(), 2.0f32, text, 1.0f32, 1.0f32, 1.0f32, alpha, true, reg)
+}
+
+priv fn line_width(text: str, reg: BakedRegistry) -> i32 {
+    (mc_text_width(text, 1.0f32, reg) + 0.5f32).to_i32()
+}
+
+/// Draws the list at GUI scale 2, with the server's header over it and footer under it. Faces are
+/// left out, as vanilla leaves them out on a connection that is not encrypted.
+/// @derived net/minecraft/client/gui/components/PlayerTabOverlay.render & renderPingIcon
+pub fn append_tab_list(mut hud: HudMesh, players: [TabEntry], header: str, footer: str, width: u32, height: u32, reg: BakedRegistry) {
+    let sheet = Sheet { sw: width.to_f32(), sh: height.to_f32() }
+    let gui_w = (width / 2u32).to_i32()
+    let shown = if players.len() > 80u64 { 80 } else { players.len().to_u32().to_i32() }
+    let rows = shown
+    let columns: i32 = 1
+    while rows > 20 {
+        columns += 1
+        rows = (shown + columns - 1) / columns
+    }
+    let longest = 0
+    for i in 0u64..shown.to_u32().to_u64() {
+        let w = line_width(players[i].name, reg)
+        if w > longest { longest = w }
+    }
+    let asked = columns * (longest + 13)
+    let column = (if asked < gui_w - 50 { asked } else { gui_w - 50 }) / columns
+    let list_w = column * columns + (columns - 1) * 5
+    let widest = list_w
+    let head: Vec<str> = if header.is_empty() { [] } else { header.split("\n") }
+    let foot: Vec<str> = if footer.is_empty() { [] } else { footer.split("\n") }
+    for i in 0u64..head.len() { let w = line_width(head[i], reg); if w > widest { widest = w } }
+    for i in 0u64..foot.len() { let w = line_width(foot[i], reg); if w > widest { widest = w } }
+    let mid = gui_w / 2
+    let (back, row_shade) = (128.0f32 / 255.0f32, 32.0f32 / 255.0f32)
+    let y = 10
+    if head.len() > 0u64 {
+        let tall = head.len().to_u32().to_i32() * 9
+        sheet.fill(mut hud, mid - widest / 2 - 1, y - 1, mid + widest / 2 + 1, y + tall, 0.0f32, back)
+        for i in 0u64..head.len() {
+            sheet.text(mut hud, mid - line_width(head[i], reg) / 2, y, head[i], 1.0f32, reg)
+            y += 9
+        }
+        y += 1
+    }
+    sheet.fill(mut hud, mid - widest / 2 - 1, y - 1, mid + widest / 2 + 1, y + rows * 9, 0.0f32, back)
+    let left = mid - list_w / 2
+    for i in 0i32..shown {
+        let player = players[i.to_u32().to_u64()]
+        let x = left + (i / rows) * (column + 5)
+        let top = y + (i % rows) * 9
+        sheet.fill(mut hud, x, top, x + column, top + 8, 1.0f32, row_shade)
+        sheet.text(mut hud, x, top, player.name, if player.status.game_mode == 3 { 144.0f32 / 255.0f32 } else { 1.0f32 }, reg)
+        push_sprite_rect(mut hud.vertices, mut hud.indices, sheet.sw, sheet.sh, ((x + column - 11) * 2).to_f32(), (top * 2).to_f32(), 20.0f32, 16.0f32, SPRITE_PING_X + ping_column(player.status.ping) * 12u32, SPRITE_PING_Y, 10u32, 8u32, 1.0f32)
+    }
+    if foot.len() > 0u64 {
+        y += rows * 9 + 1
+        let tall = foot.len().to_u32().to_i32() * 9
+        sheet.fill(mut hud, mid - widest / 2 - 1, y - 1, mid + widest / 2 + 1, y + tall, 0.0f32, back)
+        for i in 0u64..foot.len() {
+            sheet.text(mut hud, mid - line_width(foot[i], reg) / 2, y, foot[i], 1.0f32, reg)
+            y += 9
+        }
+    }
+}
