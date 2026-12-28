@@ -1107,144 +1107,169 @@ priv fn push_f32_pcm16_le(mut out: Vec<u8>, s: f32) {
     out.push(((u >> 8u16) & 0xffu16).to_u8())
 }
 
+/// A file being decoded, a packet at a time: music and loops are decoded as they are heard.
+/// @derived net/minecraft/client/sounds/JOrbisAudioStream
+pub struct VorbisStream {
+    dec: VorbisDecoder
+    packets: Vec<Vec<u8>>
+    next: u64
+    /// The right half of the block before, to lap over the next.
+    prev_right: Vec<Vec<f32>>
+    has_prev: bool
+    prev_n: u64
+    pub channels: u32
+    pub rate: u32
+}
+
+pub fn VorbisStream.open(ogg: [u8]) -> Option<VorbisStream> {
+    let .Some(packets) = extract_ogg_packets(ogg) else { return .None }
+    if packets.len() < 3u64 { return .None }
+    let .Some(dec) = parse_vorbis_headers(packets[0u64].view_of(), move packets[2u64].clone()) else { return .None }
+    let (channels, rate) = (dec.channels, dec.sample_rate)
+    let prev_right: Vec<Vec<f32>> = Vec.with_capacity(channels.to_u64())
+    for _ in 0u64..channels.to_u64() { prev_right.push([]) }
+    .Some(VorbisStream { dec: move dec, packets: move packets, next: 3u64, prev_right, has_prev: false, prev_n: 0u64, channels, rate })
+}
+
+/// Decodes the next packet, appending at most `room` frames of interleaved 16-bit LE PCM. Returns how many frames the
+/// packet holds, or `.None` past the last.
+pub fn VorbisStream.next_block(mut v: VorbisStream, mut out: Vec<u8>, room: u64) -> Option<u64> {
+    if v.next >= v.packets.len() { return .None }
+    let ch_u = v.dec.channels.to_u64()
+    let mode_bits = vorbis_ilog(v.dec.modes.len().to_u32() - 1u32)
+    let pkt = v.packets[v.next].clone()
+    v.next += 1u64
+    if pkt.len() == 0u64 { return .Some(0u64) }
+    let br = VorbisBitReader.new(move pkt)
+    if br.read_bit() != 0u32 { return .Some(0u64) } // non-audio packet
+    let mode_idx = br.read_bits(mode_bits).to_u64()
+    if mode_idx >= v.dec.modes.len() { return .Some(0u64) }
+    let mode = v.dec.modes[mode_idx]
+    let n = (if mode.blockflag { v.dec.bs1 } else { v.dec.bs0 }).to_u64()
+    let n2 = n >> 1u64
+    let prev_long = if mode.blockflag { br.read_flag() } else { false }
+    let next_long = if mode.blockflag { br.read_flag() } else { false }
+
+    let mp = v.dec.mappings[mode.mapping.to_u64()]
+    let nonzero: Vec<bool> = Vec.filled<bool>(ch_u, false)
+    let floor_ys: Vec<Vec<i32>> = Vec.with_capacity(ch_u)
+    for c in 0u64..ch_u {
+        let sub = mp.mux[c].to_u64()
+        let fl = v.dec.floors[mp.submap_floor[sub].to_u64()]
+        let (nz, fy) = decode_floor1_packet(mut br, fl, v.dec.codebooks.view_of())
+        nonzero[c] = nz
+        floor_ys.push(fy)
+    }
+    // Nonzero propagation across coupling pairs
+    for ci in 0u64..mp.coupling_mag.len() {
+        let m = mp.coupling_mag[ci].to_u64()
+        let a = mp.coupling_ang[ci].to_u64()
+        if nonzero[m] || nonzero[a] { nonzero[m] = true; nonzero[a] = true }
+    }
+
+    // Residue decode per submap
+    let ch_bufs: Vec<Vec<f32>> = Vec.with_capacity(ch_u)
+    for _ in 0u64..ch_u { ch_bufs.push(Vec.filled<f32>(n2, 0.0f32)) }
+    for s in 0u32..mp.submaps {
+        let ch_idx: Vec<u64> = []
+        let dnd: Vec<bool> = []
+        for c in 0u64..ch_u {
+            if mp.mux[c] == s {
+                ch_idx.push(c)
+                dnd.push(!nonzero[c])
+            }
+        }
+        let r = v.dec.residues[mp.submap_residue[s.to_u64()].to_u64()]
+        decode_residue(mut br, r, v.dec.codebooks.view_of(), ch_idx.view_of(), dnd.view_of(), n2, mut ch_bufs)
+    }
+
+    // Inverse channel coupling (reverse order)
+    let ci = mp.coupling_mag.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let m_ch = mp.coupling_mag[ci].to_u64()
+        let a_ch = mp.coupling_ang[ci].to_u64()
+        for k in 0u64..n2 {
+            let m = ch_bufs[m_ch][k]
+            let a = ch_bufs[a_ch][k]
+            if m > 0.0f32 {
+                if a > 0.0f32 {
+                    ch_bufs[a_ch][k] = m - a
+                } else {
+                    ch_bufs[m_ch][k] = m + a
+                    ch_bufs[a_ch][k] = m
+                }
+            } else {
+                if a > 0.0f32 {
+                    ch_bufs[a_ch][k] = m + a
+                } else {
+                    ch_bufs[m_ch][k] = m - a
+                    ch_bufs[a_ch][k] = m
+                }
+            }
+        }
+    }
+
+    // Floor dot product + IMDCT + windowing
+    let time_ch: Vec<Vec<f32>> = Vec.with_capacity(ch_u)
+    for c in 0u64..ch_u {
+        if nonzero[c] {
+            let sub = mp.mux[c].to_u64()
+            let fl = v.dec.floors[mp.submap_floor[sub].to_u64()]
+            apply_floor1_curve(fl, floor_ys[c].view_of(), mut ch_bufs[c], n2.to_i32())
+            let td = vorbis_imdct(ch_bufs[c].view_of(), n)
+            apply_vorbis_window(v.dec, mut td, mode.blockflag, prev_long, next_long)
+            time_ch.push(td)
+        } else {
+            time_ch.push(Vec.filled<f32>(n, 0.0f32))
+        }
+    }
+
+    let made = 0u64
+    // Overlap-add with previous block's right half
+    if v.has_prev {
+        let out_len = (v.prev_n + n) >> 2u64
+        let left_off = if n > v.prev_n { (n - v.prev_n) >> 2u64 } else { 0u64 }
+        let prev_off = if v.prev_n > n { (v.prev_n - n) >> 2u64 } else { 0u64 }
+        let prev_half = v.prev_n >> 1u64
+        for i in 0u64..out_len {
+            made += 1u64
+            if made <= room {
+                for c in 0u64..ch_u {
+                    let p_idx = prev_off + i
+                    let p_val = if p_idx < prev_half { v.prev_right[c][p_idx] } else { 0.0f32 }
+                    let c_idx = left_off + i
+                    let c_val = if c_idx < n2 { time_ch[c][c_idx] } else { 0.0f32 }
+                    push_f32_pcm16_le(mut out, p_val + c_val)
+                }
+            }
+        }
+    }
+
+    // Save right half for next block's overlap-add
+    for c in 0u64..ch_u {
+        let rh: Vec<f32> = Vec.with_capacity(n2)
+        for i in 0u64..n2 { rh.push(time_ch[c][n2 + i]) }
+        v.prev_right[c] = rh
+    }
+    v.prev_n = n
+    v.has_prev = true
+    .Some(made)
+}
+
 /// Decodes a complete Ogg Vorbis I byte stream in pure Blood into interleaved 16-bit LE PCM.
 /// Returns `(pcm_bytes, sample_rate, channels, frames_written, total_frames)`.
 /// @derived net/minecraft/client/sounds/JOrbisAudioStream
 pub fn vorbis_decode_ogg_pcm16_pure(ogg: [u8], max_frames: u64) -> Option<(Vec<u8>, u32, u32, u32, u32)> {
-    let .Some(packets) = extract_ogg_packets(ogg) else { return .None }
-    if packets.len() < 3u64 { return .None }
-    let .Some(dec) = parse_vorbis_headers(packets[0u64].view_of(), move packets[2u64].clone()) else { return .None }
-
-    let ch_u = dec.channels.to_u64()
-    let mode_bits = vorbis_ilog(dec.modes.len().to_u32() - 1u32)
-    let pcm_out: Vec<u8> = Vec.with_capacity(if max_frames > 0u64 { max_frames * ch_u * 2u64 } else { 0u64 })
-    let frames_written: u64 = 0u64
+    let .Some(v) = VorbisStream.open(ogg) else { return .None }
+    let pcm_out: Vec<u8> = Vec.with_capacity(if max_frames > 0u64 { max_frames * v.channels.to_u64() * 2u64 } else { 0u64 })
     let total_frames: u64 = 0u64
-
-    let prev_right: Vec<Vec<f32>> = Vec.with_capacity(ch_u)
-    for _ in 0u64..ch_u { prev_right.push([]) }
-    let has_prev = false
-    let prev_n: u64 = 0u64
-
-    for pi in 3u64..packets.len() {
-        let pkt = packets[pi].clone()
-        if pkt.len() == 0u64 { continue }
-        let br = VorbisBitReader.new(move pkt)
-        if br.read_bit() != 0u32 { continue } // non-audio packet
-        let mode_idx = br.read_bits(mode_bits).to_u64()
-        if mode_idx >= dec.modes.len() { continue }
-        let mode = dec.modes[mode_idx]
-        let n = (if mode.blockflag { dec.bs1 } else { dec.bs0 }).to_u64()
-        let n2 = n >> 1u64
-        let prev_long = if mode.blockflag { br.read_flag() } else { false }
-        let next_long = if mode.blockflag { br.read_flag() } else { false }
-
-        let mp = dec.mappings[mode.mapping.to_u64()]
-        let nonzero: Vec<bool> = Vec.filled<bool>(ch_u, false)
-        let floor_ys: Vec<Vec<i32>> = Vec.with_capacity(ch_u)
-        for c in 0u64..ch_u {
-            let sub = mp.mux[c].to_u64()
-            let fl = dec.floors[mp.submap_floor[sub].to_u64()]
-            let (nz, fy) = decode_floor1_packet(mut br, fl, dec.codebooks.view_of())
-            nonzero[c] = nz
-            floor_ys.push(fy)
-        }
-        // Nonzero propagation across coupling pairs
-        for ci in 0u64..mp.coupling_mag.len() {
-            let m = mp.coupling_mag[ci].to_u64()
-            let a = mp.coupling_ang[ci].to_u64()
-            if nonzero[m] || nonzero[a] { nonzero[m] = true; nonzero[a] = true }
-        }
-
-        // Residue decode per submap
-        let ch_bufs: Vec<Vec<f32>> = Vec.with_capacity(ch_u)
-        for _ in 0u64..ch_u { ch_bufs.push(Vec.filled<f32>(n2, 0.0f32)) }
-        for s in 0u32..mp.submaps {
-            let ch_idx: Vec<u64> = []
-            let dnd: Vec<bool> = []
-            for c in 0u64..ch_u {
-                if mp.mux[c] == s {
-                    ch_idx.push(c)
-                    dnd.push(!nonzero[c])
-                }
-            }
-            let r = dec.residues[mp.submap_residue[s.to_u64()].to_u64()]
-            decode_residue(mut br, r, dec.codebooks.view_of(), ch_idx.view_of(), dnd.view_of(), n2, mut ch_bufs)
-        }
-
-        // Inverse channel coupling (reverse order)
-        let ci = mp.coupling_mag.len()
-        while ci > 0u64 {
-            ci -= 1u64
-            let m_ch = mp.coupling_mag[ci].to_u64()
-            let a_ch = mp.coupling_ang[ci].to_u64()
-            for k in 0u64..n2 {
-                let m = ch_bufs[m_ch][k]
-                let a = ch_bufs[a_ch][k]
-                if m > 0.0f32 {
-                    if a > 0.0f32 {
-                        ch_bufs[a_ch][k] = m - a
-                    } else {
-                        ch_bufs[m_ch][k] = m + a
-                        ch_bufs[a_ch][k] = m
-                    }
-                } else {
-                    if a > 0.0f32 {
-                        ch_bufs[a_ch][k] = m + a
-                    } else {
-                        ch_bufs[m_ch][k] = m - a
-                        ch_bufs[a_ch][k] = m
-                    }
-                }
-            }
-        }
-
-        // Floor dot product + IMDCT + windowing
-        let time_ch: Vec<Vec<f32>> = Vec.with_capacity(ch_u)
-        for c in 0u64..ch_u {
-            if nonzero[c] {
-                let sub = mp.mux[c].to_u64()
-                let fl = dec.floors[mp.submap_floor[sub].to_u64()]
-                apply_floor1_curve(fl, floor_ys[c].view_of(), mut ch_bufs[c], n2.to_i32())
-                let td = vorbis_imdct(ch_bufs[c].view_of(), n)
-                apply_vorbis_window(dec, mut td, mode.blockflag, prev_long, next_long)
-                time_ch.push(td)
-            } else {
-                time_ch.push(Vec.filled<f32>(n, 0.0f32))
-            }
-        }
-
-        // Overlap-add with previous block's right half
-        if has_prev {
-            let out_len = (prev_n + n) >> 2u64
-            let left_off = if n > prev_n { (n - prev_n) >> 2u64 } else { 0u64 }
-            let prev_off = if prev_n > n { (prev_n - n) >> 2u64 } else { 0u64 }
-            let prev_half = prev_n >> 1u64
-            for i in 0u64..out_len {
-                total_frames += 1u64
-                if frames_written < max_frames {
-                    for c in 0u64..ch_u {
-                        let p_idx = prev_off + i
-                        let p_val = if p_idx < prev_half { prev_right[c][p_idx] } else { 0.0f32 }
-                        let c_idx = left_off + i
-                        let c_val = if c_idx < n2 { time_ch[c][c_idx] } else { 0.0f32 }
-                        push_f32_pcm16_le(mut pcm_out, p_val + c_val)
-                    }
-                    frames_written += 1u64
-                }
-            }
-        }
-
-        // Save right half for next block's overlap-add
-        for c in 0u64..ch_u {
-            let rh: Vec<f32> = Vec.with_capacity(n2)
-            for i in 0u64..n2 { rh.push(time_ch[c][n2 + i]) }
-            prev_right[c] = rh
-        }
-        prev_n = n
-        has_prev = true
+    loop {
+        let room = if total_frames < max_frames { max_frames - total_frames } else { 0u64 }
+        let .Some(made) = v.next_block(mut pcm_out, room) else { break }
+        total_frames += made
     }
-
     if total_frames == 0u64 { return .None }
-    .Some((pcm_out, dec.sample_rate, dec.channels, frames_written.to_u32(), total_frames.to_u32()))
+    let written = if total_frames < max_frames { total_frames } else { max_frames }
+    .Some((pcm_out, v.rate, v.channels, written.to_u32(), total_frames.to_u32()))
 }
