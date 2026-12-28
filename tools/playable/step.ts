@@ -199,7 +199,7 @@ function sent(run: Run, table: Record<string, string>, name: string): string[] {
   let stood = "", reminded = false;
   for (const p of run.packets) {
     if (p.to !== "server") continue;
-    if (STEPS[name]!.from !== "join" && p.tick < run.from) continue;
+    const early = STEPS[name]!.from !== "join" && p.tick < run.from;
     const called = table[`${p.state}:${p.id}`] ?? `0x${p.id.toString(16)}`;
     if (CLOCKED.has(called)) continue;
     let body = p.body.toString("hex");
@@ -208,9 +208,12 @@ function sent(run: Run, table: Record<string, string>, name: string): string[] {
     // Standing still, the place is said again every second, counted from whenever it was last said: held to being said at all.
     if (called.startsWith("move_player_pos")) {
       const place = p.body.subarray(0, 24).toString("hex");
-      if (called === "move_player_pos" && place === stood) { reminded = true; continue; }
+      const again = called === "move_player_pos" && place === stood;
       stood = place;
+      // Said again: where the player was put counts as said, though it was said before the step began.
+      if (again) { reminded ||= !early; continue; }
     }
+    if (early) continue;
     out.push(`sent ${p.state} ${called} ${body}`);
     if (STEPS[name]!.from === "join" && called.startsWith("move_player")) break;
   }
