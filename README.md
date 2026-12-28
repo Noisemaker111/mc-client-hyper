@@ -24,4 +24,4 @@ Written by the merge queue from the locked scorer's own output at [`6a16bfc49`](
 
 Trunk is missing, and still expected to have:
 
-- entities.creeper Creeper.DATA_IS_POWERED/colour, since a merge that is being looked for
+- entities.creeper Creeper.DATA_IS_POWERED/colour, since #456
