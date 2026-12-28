@@ -23,7 +23,7 @@ if [ "$1" = rides ]; then
 fi
 if [ "$1" = rides-answers ]; then
   asks=DumpRiding tests=riding_tests reads=ride_again; shift
-  [ $# = 0 ] && set -- "$root/blood-client/client/riding_answers.blood" 330 40 3 hashes
+  [ $# = 0 ] && set -- "$root/blood-client/client/riding_answers.blood" 336 40 3 hashes
 fi
 [ "$1" = facts ] && set -- facts "$root/blood-client/client/movement_facts.blood"
 [ "$1" = answers ] && [ $# = 1 ] && set -- answers "$root/blood-client/client/movement_answers.blood" 400 300 40 3 hashes

@@ -21,7 +21,8 @@ pub const C2S_MOVE_VEHICLE: i32 = 0x1e
 
 /// What moving gives off, for the rest of the game to play, draw, change and send.
 pub enum MoverGave {
-    Sound { name: str, source: u8, at: [f64; 3], volume: f32, pitch: f32 }
+    /// `local` is a mount's own that nobody but this client makes; the server tells of its other sounds.
+    Sound { name: str, source: u8, at: [f64; 3], volume: f32, pitch: f32, local: bool }
     /// One that goes on by itself, heard wherever the player is.
     Starts { name: str, volume: f32, pitch: f32 }
     Particle { name: str, state: u16, at: [f64; 3], v: [f64; 3] }
@@ -347,7 +348,7 @@ priv fn Mover.set_swimming(mut m: Mover, on: bool) {
 /// @derived net/minecraft/client/player/LocalPlayer.playSound
 pub fn Mover.sound(mut m: Mover, name: str, volume: f32, pitch: f32) {
     let at = m.at
-    m.gave.push(.Sound { name: name.clone(), source: if m.body == 0u8 { HEARD_PLAYERS } else { HEARD_NEUTRAL }, at, volume, pitch })
+    m.gave.push(.Sound { name: name.clone(), source: if m.body == 0u8 { HEARD_PLAYERS } else { HEARD_NEUTRAL }, at, volume, pitch, local: false })
 }
 
 /// @derived net/minecraft/client/multiplayer/ClientLevel.addParticle
@@ -731,7 +732,7 @@ pub fn tick_mover<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: Mo
     m.under_water = m.eyes_in_water
     if was_under != m.under_water && !m.traits.ghost {
         let at = m.at
-        m.gave.push(.Sound { name: if was_under { "ambient.underwater.exit" } else { "ambient.underwater.enter" }, source: HEARD_AMBIENT, at, volume: 1.0f32, pitch: 1.0f32 })
+        m.gave.push(.Sound { name: if was_under { "ambient.underwater.exit" } else { "ambient.underwater.enter" }, source: HEARD_AMBIENT, at, volume: 1.0f32, pitch: 1.0f32, local: false })
         if !was_under { m.gave.push(.Starts { name: "ambient.underwater.loop", volume: 1.0f32, pitch: 1.0f32 }) }
     }
     base_tick(mut m, place, room)
@@ -784,6 +785,16 @@ priv fn Mover.tell_sprint(mut m: Mover) {
     m.sent.sprints = m.sprinting
 }
 
+/// @derived net/minecraft/network/protocol/game/ServerboundMoveVehiclePacket
+pub fn vehicle_packet(at: [f64; 3], yaw: f32, pitch: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(34u64)
+    b.push_byte(C2S_MOVE_VEHICLE.to_u8())
+    for a in 0u64..3u64 { mc_write_f64_be(mut b, at[a]) }
+    mc_write_f32_be(mut b, yaw)
+    mc_write_f32_be(mut b, pitch)
+    std.bytes.Bytes.into_vec(move b)
+}
+
 /// A rider says how it looks and what it asks for, and where what it steers is.
 /// @derived net/minecraft/client/player/LocalPlayer.tick
 /// @derived net/minecraft/network/protocol/game/ServerboundPlayerInputPacket & net/minecraft/network/protocol/game/ServerboundMoveVehiclePacket
@@ -797,12 +808,8 @@ priv fn tell_of_mount(mut m: Mover, on: Mounted) {
     b.push_byte((if m.keys.jump { 1u8 } else { 0u8 }) | (if m.keys.sneak { 2u8 } else { 0u8 }))
     m.gave.push(.Packet { bytes: std.bytes.Bytes.into_vec(move b) })
     if !on.leads { return }
-    let v = std.bytes.Bytes.with_capacity(34u64)
-    v.push_byte(C2S_MOVE_VEHICLE.to_u8())
-    for a in 0u64..3u64 { mc_write_f64_be(mut v, on.at[a]) }
-    mc_write_f32_be(mut v, on.yaw)
-    mc_write_f32_be(mut v, on.pitch)
-    m.gave.push(.Packet { bytes: std.bytes.Bytes.into_vec(move v) })
+    let there = vehicle_packet(on.at, on.yaw, on.pitch)
+    m.gave.push(.Packet { bytes: move there })
     m.tell_sprint()
 }
 
@@ -1024,14 +1031,15 @@ priv fn live<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     travel(mut m, place, room)
 }
 
+/// @derived net/minecraft/world/entity/LivingEntity.getJumpBoostPower
+pub fn MoveTraits.jump_boosts(t: MoveTraits) -> f32 { if t.jump_boost >= 0 { 0.1f32 * (t.jump_boost.to_f32() + 1.0f32) } else { 0.0f32 } }
+
 /// @derived net/minecraft/world/entity/LivingEntity.jumpFromGround
 /// @derived net/minecraft/world/entity/player/Player.jumpFromGround
 /// @derived net/minecraft/world/entity/LivingEntity.getJumpPower
-/// @derived net/minecraft/world/entity/LivingEntity.getJumpBoostPower
 priv fn leap<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     let factor = jump_factor(m, place, room)
-    let boost = if m.traits.jump_boost >= 0 { 0.1f32 * (m.traits.jump_boost.to_f32() + 1.0f32) } else { 0.0f32 }
-    let up = m.traits.jump_strength.to_f32() * 1.0f32 * factor + boost
+    let up = m.traits.jump_strength.to_f32() * 1.0f32 * factor + m.traits.jump_boosts()
     if up <= 0.00001f32 { return }
     m.v[1u64] = up.to_f64()
     if m.sprinting {
@@ -1112,7 +1120,7 @@ priv fn travel_through<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     let from_y = m.at[1u64]
     let fluids = !m.flying && !(m.body == STEED_STRIDER && kind_at(place, room, m.block_at()).fluid == 2u8)
     if m.in_water && fluids {
-        let keeps = if m.sprinting { 0.9f32 } else { 0.8f32 }
+        let keeps = if m.sprinting { 0.9f32 } else if m.body == STEED_SKELETON_HORSE { 0.96f32 } else { 0.8f32 }
         let push = 0.02f32
         let agile = m.traits.water_efficiency.to_f32()
         if !m.on_ground { agile = agile * 0.5f32 }
@@ -1570,9 +1578,9 @@ priv fn seated_falls<P: MovePlace>(mut m: Mover, place: P, fell: f32, share: f32
     let .Some(s) = m.seated else { return }
     let hurts = fall_hurts(s.safe_fall, s.fall_damage, fell, share)
     if s.may_fly || hurts <= 0 { return }
-    m.gave.push(.Sound { name: if hurts > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }, source: HEARD_PLAYERS, at: s.at, volume: 1.0f32, pitch: 1.0f32 })
+    m.gave.push(.Sound { name: if hurts > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }, source: HEARD_PLAYERS, at: s.at, volume: 1.0f32, pitch: 1.0f32, local: false })
     let state = place.state_at(floor_int(s.at[0u64]), floor_int(s.at[1u64] - (0.2f32).to_f64()), floor_int(s.at[2u64]))
-    if fall_sound(state) is .Some(h) { m.gave.push(.Sound { name: h.0.clone(), source: HEARD_PLAYERS, at: s.at, volume: h.1, pitch: h.2 }) }
+    if fall_sound(state) is .Some(h) { m.gave.push(.Sound { name: h.0.clone(), source: HEARD_PLAYERS, at: s.at, volume: h.1, pitch: h.2, local: false }) }
 }
 
 /// @derived net/minecraft/world/entity/vehicle/Boat.checkFallDamage
@@ -1630,8 +1638,20 @@ priv fn light_ore<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, k: MoveK
 }
 
 /// @derived net/minecraft/world/entity/Entity.waterSwimSound
+/// @derived net/minecraft/world/entity/animal/horse/SkeletonHorse.getSwimSound
+/// @derived net/minecraft/world/entity/animal/horse/SkeletonHorse.playSwimSound
 priv fn swim_sound(mut m: Mover) {
     let loud = m.stir(0.35f32, 0.4f32)
+    if m.body == STEED_SKELETON_HORSE {
+        let what = "entity.skeleton_horse.swim"
+        if m.on_ground {
+            m.gallops += 1
+            if m.gallops <= 5 { what = "entity.skeleton_horse.step_water" } else if m.gallops % 3 == 0 { what = "entity.skeleton_horse.gallop_water" }
+        }
+        let pitch = m.wobble()
+        m.sound(what, if m.on_ground { 0.3f32 } else { std.f32.min(0.1f32, loud * 25.0f32) }, pitch)
+        return
+    }
     let pitch = m.wobble()
     m.sound(if m.body == 0u8 { "entity.player.swim" } else { "entity.generic.swim" }, loud, pitch)
 }

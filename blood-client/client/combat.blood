@@ -41,6 +41,7 @@ pub const S2C_ENTITY_EVENT: i32 = 0x1f
 pub const ENTITY_EVENT_ATTACK: u8 = 4u8
 pub const ENTITY_EVENT_STUNNED: u8 = 39u8
 pub const S2C_HURT_ANIMATION: i32 = 0x24
+pub const S2C_MOVE_VEHICLE: i32 = 0x31
 pub const S2C_INITIALIZE_BORDER: i32 = 0x25
 pub const S2C_LEVEL_EVENT: i32 = 0x28
 pub const S2C_LEVEL_PARTICLES: i32 = 0x29
@@ -327,21 +328,6 @@ pub fn vehicle_hud(world: VoxelWorld, vehicle: i32) -> (i32, i32, bool) {
     (if hearts > 30 { 30 } else { hearts }, std.f32.ceil(health).to_i32(), is_horse_like(et) && world.saddled.contains(vehicle))
 }
 
-/// `LocalPlayer.getJumpRidingScale` after holding jump for `ticks`: a full bar at 10, then sinking to 0.8.
-/// @derived net/minecraft/client/player/LocalPlayer.aiStep
-pub fn riding_jump_scale(ticks: i32) -> f32 {
-    if ticks <= 0 { return 0.0f32 }
-    if ticks < 10 { ticks.to_f32() * 0.1f32 } else { 0.8f32 + 2.0f32 / (ticks - 9).to_f32() * 0.1f32 }
-}
-
-/// Play C2S `PlayerCommand(START_RIDING_JUMP)` with the bar's charge in percent.
-pub fn McClientConn.send_riding_jump(mut conn: McClientConn, scale: f32) -> bool needs { std.sys.Net } {
-    if conn.phase != ClientPhase.Play { return false }
-    let p = build_player_command_payload(conn.entity_id, 5, (scale * 100.0f32).to_i64().to_i32())
-    queue_packet(mut conn.tx, C2S_PLAYER_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
-}
-
 /// Builds Play C2S `UseItem` (`0x39`, protocol 767) payload (hand, sequence, yaw, pitch) for right-clicking air.
 /// @derived net/minecraft/network/protocol/game/ServerboundUseItemPacket
 pub fn build_use_item_payload(hand: i32, seq: i32, yaw_deg: f32, pitch_deg: f32) -> Vec<u8> {
@@ -366,28 +352,6 @@ pub fn McClientConn.send_use_item(mut conn: McClientConn, hand: i32, yaw_deg: f3
 pub fn CombatSyncState.border_sides(combat: CombatSyncState) -> [f64; 4] {
     let far = combat.border_half_size
     [combat.border_cx - far, combat.border_cz - far, combat.border_cx + far, combat.border_cz + far]
-}
-
-/// Builds Play C2S `PlayerInput` (`0x26`, protocol 767) payload for vehicle steering and Sneak dismount.
-/// @derived net/minecraft/network/protocol/game/ServerboundPlayerInputPacket
-pub fn build_player_input_payload(sideways: f32, forward: f32, jump: bool, unmount: bool) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(10u64)
-    mc_write_f32_be(mut b, sideways)
-    mc_write_f32_be(mut b, forward)
-    let flags: u8 = (if jump { 1u8 } else { 0u8 }) | (if unmount { 2u8 } else { 0u8 })
-    b.push_byte(flags)
-    std.bytes.Bytes.into_vec(move b)
-}
-
-/// Sends Play C2S `PlayerInput (0x26)` for mount/boat/minecart steering and Sneak dismount.
-/// @derived net/minecraft/client/player/LocalPlayer.sendPosition
-pub fn McClientConn.send_player_input(mut conn: McClientConn, sideways: f32, forward: f32, jump: bool, unmount: bool) -> bool
-    needs { std.sys.Net }
-{
-    if conn.phase != ClientPhase.Play { return false }
-    let p = build_player_input_payload(sideways, forward, jump, unmount)
-    queue_packet(mut conn.tx, C2S_PLAYER_INPUT, p.view_of(), conn.threshold, mut conn.packets_out)
-    flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
 /// Computes Vanilla 1.21.1 survival block-mining speed multiplier from Haste (`2`) and Mining Fatigue (`3`).
@@ -611,6 +575,8 @@ priv fn tick_entities(mut world: VoxelWorld) {
         if ent.rock_time > 0u8 { ent.rock_time -= 1u8 }
         if ent.rock_damage > 0.0f32 { ent.rock_damage -= 1.0f32 }
         if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON { tick_dragon(mut world, mut ent) }
+        // What this player steers moves in this player's own ticks.
+        if world.steers && eid == world.mounted { world.entities.insert(eid, ent); continue }
         let ox = ent.x; let oy = ent.y; let oz = ent.z
         if world.entity_lerps.lookup(eid) is .Some(lt) {
             let frac = 1.0 / lt.steps_left.to_f64()
@@ -764,7 +730,8 @@ pub fn raycast_entities(
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let eid = keys[i]
-        if eid == self_entity_id { continue }
+        // `ProjectileUtil.getEntityHitResult`: nobody hits what they sit on, or who sits there with them.
+        if eid == self_entity_id || world.mounted != 0 && (eid == world.mounted || world.rides_along(eid)) { continue }
         let .Some(ent) = world.entities.get_view(eid) else { continue }
         if ent.entity_type == ENTITY_TYPE_ITEM { continue }
         let (hw, h) = entity_hitbox_size(ent.entity_type)
@@ -1100,11 +1067,18 @@ priv fn apply_world_sync_play_packet(
                         let .Ok((amt, r2)) = try mc_read_f64_be(raw, r1) else { break }
                         let .Ok((op, r3)) = try mc_read_u8(raw, r2) else { break }
                         if mid == "minecraft:sprinting" { sprints = true }
+                        // A strider's own chill: the client works it out for itself, as the server does.
+                        else if mid == "minecraft:suffocating" { }
                         else if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
                         cur = r3
                     }
                     if aid == ATTRIBUTE_MAX_HEALTH && eid != local_eid {
                         world.entity_max_health.insert(eid, ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32())
+                    }
+                    if eid != local_eid && aid >= 0 && aid < 32 && world.entities.lookup(eid) is .Some(ent) && steed_kind(ent) != STEED_OTHER {
+                        let told = match world.mount_attributes.lookup(eid) { .Some(had) => had, .None => { let none: [f64; 32] = [std.f64.NAN; 32]; none } }
+                        told[aid.to_u64()] = (base_v + add_sum) * (1.0 + mul_base) * mul_tot
+                        world.mount_attributes.insert(eid, told)
                     }
                     if eid == local_eid {
                         let whole = (base_v + add_sum) * (1.0 + mul_base) * mul_tot
@@ -1453,11 +1427,13 @@ pub fn apply_combat_play_packet(
             if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
                 combat.passenger_updates += 1u64
                 let found_local = false
+                let party: Vec<i32> = []
                 if cnt > 0 { world.ridden.insert(veh_eid) } else { let _ = world.ridden.remove(veh_eid) }
                 let lim = if cnt < 0 { 0u64 } else if cnt > 64 { 64u64 } else { cnt.to_u64() }
                 for _ in 0u64..lim {
                     let .Ok((peid, np)) = try mc_read_varint(raw, cur) else { break }
                     if peid == local_eid { found_local = true }
+                    party.push(peid)
                     cur = np
                 }
                 if found_local {
@@ -1466,6 +1442,7 @@ pub fn apply_combat_play_packet(
                         combat.show_action_bar("Press Left Shift to Dismount")
                     }
                     combat.riding_vehicle_eid = veh_eid
+                    world.party = move party
                 } else if combat.riding_vehicle_eid == veh_eid {
                     combat.riding_vehicle_eid = 0
                 }
@@ -1486,6 +1463,12 @@ pub fn apply_combat_play_packet(
     }
     if pid == S2C_SET_ENTITY_MOTION {
         if (try decode_set_entity_motion_packet(raw)) is .Ok((eid, vel)) {
+            if eid == world.mounted && eid != 0 {
+                let v: [f32; 3] = [vel.x, vel.y, vel.z]
+                let thrown: [f64; 3] = [0.0; 3]
+                for a in 0u64..3u64 { thrown[a] = std.f64.round(v[a].to_f64() * 400.0) / 8000.0 }
+                world.mount_thrown = .Some(thrown)
+            }
             if eid == local_eid {
                 combat.pending_vel = vel
                 combat.has_pending_vel = true
@@ -1494,6 +1477,12 @@ pub fn apply_combat_play_packet(
             } else if world.entities.lookup(eid) is .Some(mover) && (mover.entity_type == ENTITY_TYPE_BEE || is_minecart(mover.entity_type)) {
                 world.entity_motion.insert(eid, (vel.x / 20.0f32, vel.y / 20.0f32, vel.z / 20.0f32))
             }
+        }
+        return true
+    }
+    if pid == S2C_MOVE_VEHICLE {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((x, p1)) && (try mc_read_f64_be(raw, p1)) is .Ok((y, p2)) && (try mc_read_f64_be(raw, p2)) is .Ok((z, p3)) && (try mc_read_f32_be(raw, p3)) is .Ok((yaw, p4)) && (try mc_read_f32_be(raw, p4)) is .Ok((pitch, _p5)) {
+            world.mount_put = .Some([x, y, z, yaw.to_f64(), pitch.to_f64()])
         }
         return true
     }
@@ -1839,9 +1828,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_varint(mut dism_b, 77); mc_write_varint(mut dism_b, 0)
     assert apply_combat_play_packet(S2C_SET_PASSENGERS, dism_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.riding_vehicle_eid == 0
 
-    // Wave 13: PlayerInput (0x26), ActionBar/Title/TitlesAnimation, and WorldBorder clamping
-    let pi_p = build_player_input_payload(1.0f32, -1.0f32, true, true)
-    assert pi_p.len() == 9u64 && pi_p[8u64] == 3u8
+    // Wave 13: ActionBar/Title/TitlesAnimation, and WorldBorder clamping
     let ab_b = std.bytes.Bytes.with_capacity(16u64)
     ab_b.push_byte(8u8); ab_b.push_u16_be(2u16); ab_b.push_bytes(std.bytes.of_str("Go").view_of())
     assert apply_combat_play_packet(S2C_SET_ACTION_BAR_TEXT, ab_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)

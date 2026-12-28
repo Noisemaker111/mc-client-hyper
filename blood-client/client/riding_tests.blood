@@ -1,7 +1,7 @@
 namespace voxel_client
 
 priv fn state_words(m: Mover) -> [u64; 9] {
-    let on: [bool; 6] = [m.on_ground, m.hit_side, m.in_water, m.sprinting, m.swims(), if m.body != 0u8 && m.body < STEED_CART { m.boat_sunk() } else { m.under_water && (m.body == 0u8 || m.in_water) }]
+    let on: [bool; 6] = [m.on_ground, m.hit_side, m.in_water, m.sprinting, m.swims(), if is_boat(m.body) { m.boat_sunk() } else { m.under_water && (m.body == 0u8 || m.in_water) }]
     let is = m.pose.to_u64() << 10u64
     for i in 0u64..6u64 { if on[i] { is = is | (1u64 << i) } }
     [(m.at[0u64] + 0.0).to_bits(), (m.at[1u64] + 0.0).to_bits(), (m.at[2u64] + 0.0).to_bits(), (m.v[0u64] + 0.0).to_bits(), (m.v[1u64] + 0.0).to_bits(), (m.v[2u64] + 0.0).to_bits(), two(m.yaw, m.pitch), is, two(m.fall, m.walked)]
@@ -41,6 +41,8 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
         let turned = s.float()
         let fell = s.float()
         let boost = s.next(2u64).to_i32()
+        let under: [i32; 4] = [0; 4]
+        for i in 0u64..4u64 { under[i] = s.byte() - 1 }
         let hot = f & 1u64 != 0u64
         room.floor = if hot { 0 } else { -64 }
         room.ceiling = if hot { 256 } else { 320 }
@@ -58,7 +60,7 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
             steed.mover.fall = fell
             steed.mover.yaw = turned
             steed.mover.dice = JavaRandom.seeded(from.wrapping_add(2u64))
-            steed.traits = MoveTraits { ultrawarm: hot, rained_on: f & 2u64 != 0u64 }
+            steed.traits = MoveTraits { ultrawarm: hot, rained_on: f & 2u64 != 0u64, jump_boost: under[0u64], levitation: under[1u64], slow_falling: under[2u64] >= 0, dolphins_grace: under[3u64] >= 0 }
             if kind > STEED_CART { steed.traits.speed = a[0u64]; steed.traits.jump_strength = a[1u64]; steed.traits.step_height = a[2u64]; steed.traits.gravity = a[3u64]; steed.traits.safe_fall = a[4u64]; steed.traits.fall_damage = a[5u64] }
             steed.saddled = f & 8u64 != 0u64
             steed.lured = steed.saddled
@@ -79,8 +81,8 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
             let what = s.next(1u64)
             let there: [f64; 3] = [s.double(), s.double(), s.double()]
             let half = ((if what == 0u64 { 0.9f32 } else if what == 1u64 { 1.375f32 } else { 0.6f32 }) / 2.0f32).to_f64()
-            let tall = (if what == 0u64 { 1.4f32 } else if what == 1u64 { 0.5625f32 } else { 1.95f32 }).to_f64()
-            others.push(Bystander { at: there, body: MoveBox { lo: [there[0u64] - half, there[1u64], there[2u64] - half], hi: [there[0u64] + half, there[1u64] + tall, there[2u64] + half] }, solid: what == 1u64, boat: what == 1u64 })
+            let tall = (if what == 0u64 { 1.4f32 } else if what == 1u64 { 0.5625f32 } else if what == 2u64 { 1.95f32 } else { 1.8f32 }).to_f64()
+            others.push(Bystander { at: there, body: MoveBox { lo: [there[0u64] - half, there[1u64], there[2u64] - half], hi: [there[0u64] + half, there[1u64] + tall, there[2u64] + half] }, solid: what == 1u64, boat: what == 1u64, shoves: what != 3u64 })
         }
         let ticks = s.next(2u64)
         let keys_at = s.at
@@ -136,7 +138,7 @@ priv fn ride_again(mut s: Said, most: u64, mut told: str, mut rules: Vec<Rule>) 
             if kind != 0u8 { for w in state_words(steed.mover) { words.push(w) } }
             for w in state_words(m) { words.push(w) }
             words.push(two(m.charged, m.bob))
-            words.push(if steed.led() && kind <= STEED_CHEST_BOAT && kind != 0u8 { two(steed.mover.boat.rowing(0u64, 1.0f32), steed.mover.boat.rowing(1u64, 1.0f32)) } else { 0u64 })
+            words.push(if steed.led() && is_boat(kind) { two(steed.mover.boat.rowing(0u64, 1.0f32), steed.mover.boat.rowing(1u64, 1.0f32)) } else { 0u64 })
             for i in 0u64..ours.len() { hash = (hash ^ ours.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
             for w in 0u64..words.len() { hash = (hash ^ words[w]).wrapping_mul(0x100000001b3u64) }
             if !whole { continue }
@@ -188,7 +190,7 @@ test "a player rides, and is pushed about, as vanilla's own player is" {
     let told = ""
     let rules: Vec<Rule> = []
     let (places, ticks, wrong) = ride_again(mut s, 0u64, mut told, mut rules)
-    assert places == 330u64 && ticks == 13_200u64
+    assert places == 336u64 && ticks == 13_440u64
     assert wrong == 0u64
 }
 

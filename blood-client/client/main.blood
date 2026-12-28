@@ -1258,7 +1258,6 @@ priv fn run_interactive_window_client(
     let needle_ticks: u32 = 0u32
     // `Gui.vignetteBrightness`: starts full, then follows the light a hundredth a tick.
     let vignette = 1.0f32
-    let jump_held_sec: f32 = 0.0f32
     let use_ticks: f32 = 0.0f32
     let cur_w = width
     let cur_h = height
@@ -1452,8 +1451,7 @@ priv fn run_interactive_window_client(
         let auto_jump = (setting_value(settings.view_of(), "autoJump") ?? "false") == "true"
         let given: Vec<SoundCue> = []
         while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; world.tick_cracks(); needle_ticks += 1u32
-            let riding: Option<[f64; 3]> = if conn.combat.riding_vehicle_eid > 0 && world.entities.lookup(conn.combat.riding_vehicle_eid) is .Some(veh) { .Some([veh.x, veh.y + 0.5, veh.z]) } else { .None }
-            if connected { connected = tick_own(mut own, mut world, assets.registry, mut particles.engine, mut conn, mut followers, mut given, st, cam, riding, ui_open, auto_jump) }
+            if connected { connected = tick_own(mut own, mut world, assets.registry, mut particles.engine, mut conn, mut followers, mut given, st, mut cam, selected_slot, ui_open, auto_jump) }
             tick_own_rockets(mut own, mut world, assets.registry, mut particles.engine)
             vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
             let ears = Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() }
@@ -1530,16 +1528,10 @@ priv fn run_interactive_window_client(
         } else if !chat_input.open && !paused {
             conn.container.recipes.typing = false; conn.container.recipes.button_focused = false
             cam.step(CameraInput { forward: false, backward: false, left: false, right: false, up: false, down: false, mouse_dx: st.mouse_dx.to_f32(), mouse_dy: st.mouse_dy.to_f32(), dt_sec: 0.0f32 })
-
-            // Holding jump charges a saddled mount's bar; letting go sends the jump.
-            if conn.combat.riding_vehicle_eid > 0 {
-                if st.up { jump_held_sec += dt } else if jump_held_sec > 0.0f32 {
-                    if connected { connected = conn.send_riding_jump(riding_jump_scale((jump_held_sec * 20.0f32).to_i64().to_i32())) }
-                    jump_held_sec = 0.0f32
-                }
-            }
+            own.hold_view(mut cam)
         }
         let part = tick_accum_sec * 20.0f32
+        own.follow_turn(mut cam, part)
         cam.position = own.eye_at(part)
         let (stride, swing) = own.stride(part)
         cam.stride = stride
@@ -1610,6 +1602,7 @@ priv fn run_interactive_window_client(
         }
 
         if world.has_item_entities() || world.entity_texts.len() > 0u64 { world.entities_dirty = true }
+        let rode = own.ease_mount(mut world, part)
         if world.dirty_chunks.len() > 0u64 || world.entities_dirty {
             world.set_surface_focus(cam.position.x, cam.position.y, cam.position.z)
             world.view_yaw_deg = cam.yaw_rad * 57.29578f32
@@ -1617,6 +1610,7 @@ priv fn run_interactive_window_client(
             world.sky_darken_levels = sky_darken_levels(world.dimension, conn.time_of_day, conn.rain_level, conn.thunder_level)
             let (_up, _secs) = world.flush_dirty_to_gpu(assets.registry, anim_time_sec)
         }
+        if rode is .Some(e) { world.entities.insert(e.entity_id, e) }
 
         let target_after = raycast_world(world, assets.registry, cam.position, cam.forward(), RAYCAST_REACH_BLOCKS)
         sync_selection_outline(mut world, assets.registry, target_after, OutlineView.of(cam, cur_w, cur_h), mut sel_has)
@@ -1683,7 +1677,7 @@ priv fn run_interactive_window_client(
         hud.flying = own.mover.flying; hud.sneaking = own.mover.crouching; hud.on_ground = own.mover.on_ground
         hud.show_f3 = show_f3
         hud.underwater = is_uw
-        hud.jump_scale = riding_jump_scale((jump_held_sec * 20.0f32).to_i64().to_i32())
+        hud.jump_scale = own.mover.charged
         hud.chat_lines = chat_copy
         if chat_scroll > 0u64 { hud.chat_ages = [] }
         hud.chat_input_open = chat_input.open
