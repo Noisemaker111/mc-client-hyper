@@ -397,6 +397,21 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
     }
 }
 
+/// Gives the sprite quad just added the whole of its texels.
+priv fn exact_uvs(mut mesh: HudMesh, ax: u32, ay: u32, aw: u32, ah: u32) {
+    let first = mesh.vertices.len() - 4u64
+    let (wide, tall) = (ATLAS_WIDTH.to_f32(), ATLAS_HEIGHT.to_f32())
+    // Upper left, lower left, lower right, upper right.
+    let across: [u32; 4] = [0u32, 0u32, aw, aw]
+    let down: [u32; 4] = [0u32, ah, ah, 0u32]
+    for k in 0u64..4u64 {
+        let v = mesh.vertices[first + k]
+        v.u = (ax + across[k]).to_f32() / wide
+        v.v = (ay + down[k]).to_f32() / tall
+        mesh.vertices[first + k] = v
+    }
+}
+
 /// Cuts the upright quads added since vertex `from` to the window rows `top..bottom`, moving their
 /// texture coordinates with their edges.
 priv fn clip_quads(mut mesh: HudMesh, from: u64, sh: f32, top: f32, bottom: f32) {
@@ -436,6 +451,8 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             push_sprite_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (x - 3.90625f32) * c.scale, 113.125f32 * c.scale, 7.8125f32 * c.scale, 54.6875f32 * c.scale, at + 2u32, top + 16u32, 2u32, 14u32, 1.0f32)
         } else if w.kind == WIDGET_HANGING_BOARD {
             c.blit(mut mesh, w.x - 36, 76, 72, 72, SPRITE_HANGING_X + w.colour * 16u32, SPRITE_HANGING_Y, 16u32, 16u32)
+            // Blown up this much, the inset that keeps sprites apart would move where a texel ends.
+            exact_uvs(mut mesh, SPRITE_HANGING_X + w.colour * 16u32, SPRITE_HANGING_Y, 16u32, 16u32)
         } else if w.kind == WIDGET_SIGN_LINE {
             // A sign's text is 0.9765625 of the screen's and 10 to a line; a hanging sign's is the screen's own.
             let size = if w.h == 1 { 1.0f32 } else { 0.9765625f32 }
@@ -444,10 +461,20 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             let wide = ui_text_width(w.text.clone(), reg)
             let x = w.x.to_f32() - (wide / 2).to_f32() * size
             let (r, g, b) = (((w.colour >> 16u32) & 255u32).to_f32() / 255.0f32, ((w.colour >> 8u32) & 255u32).to_f32() / 255.0f32, (w.colour & 255u32).to_f32() / 255.0f32)
-            push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, x * c.scale, y * c.scale, c.scale * size, w.text.clone(), r, g, b, 1.0f32, false, reg)
+            let from = mesh.vertices.len()
+            push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, 0.0f32, 0.0f32, c.scale, w.text.clone(), r, g, b, 1.0f32, false, reg)
             // The cursor after the line being written.
             if w.value > 0.0f32 {
-                push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (x + wide.to_f32() * size) * c.scale, y * c.scale, c.scale * size, "_", r, g, b, 1.0f32, false, reg)
+                push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, wide.to_f32() * c.scale, 0.0f32, c.scale, "_", r, g, b, 1.0f32, false, reg)
+            }
+            // Text starts on a whole pixel, so it is laid out at the corner and then shrunk to its place.
+            let tx = x * c.scale / c.sw * 2.0f32 - 1.0f32
+            let ty = 1.0f32 - y * c.scale / c.sh * 2.0f32
+            for i in from..mesh.vertices.len() {
+                let v = mesh.vertices[i]
+                v.x = tx + (v.x + 1.0f32) * size
+                v.y = ty + (v.y - 1.0f32) * size
+                mesh.vertices[i] = v
             }
         } else if w.kind == WIDGET_INK {
             push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, w.x.to_f32() * c.scale, w.y.to_f32() * c.scale, c.scale, w.text.clone(), 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
