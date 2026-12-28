@@ -250,6 +250,8 @@ pub struct BakedRegistry {
     pub item_tints: Vec<u32> = []
     pub item_front_lit: Vec<bool> = []
     pub item_foils: Vec<bool> = []
+    /// Each item's `max_damage`, 0 for one that does not wear.
+    pub item_durability: Vec<i32> = []
     pub item_icons: Vec<Vec<HudVertex>> = []
     /// By item: its model's `ground` display transform.
     pub item_grounds: Vec<ItemDisplayTransform> = []
@@ -4685,6 +4687,39 @@ priv fn inherited_display(
     found
 }
 
+/// The `max_damage` an item is made with.
+/// @derived net/minecraft/world/item/Items & net/minecraft/world/item/Tiers & net/minecraft/world/item/ArmorItem$Type.getDurability
+priv fn item_max_damage(name: str) -> i32 {
+    let armor: i32 = if name.ends_with("_helmet") { 11 } else if name.ends_with("_chestplate") { 16 }
+        else if name.ends_with("_leggings") { 15 } else if name.ends_with("_boots") { 13 } else { 0 }
+    if armor > 0 {
+        if name == "turtle_helmet" { return 275 }
+        let factor: i32 = if name.starts_with("leather") { 5 } else if name.starts_with("golden") { 7 }
+            else if name.starts_with("diamond") { 33 } else if name.starts_with("netherite") { 37 } else { 15 }
+        return armor * factor
+    }
+    if name.ends_with("_sword") || name.ends_with("_pickaxe") || name.ends_with("_axe") || name.ends_with("_shovel") || name.ends_with("_hoe") {
+        return if name.starts_with("wooden") { 59 } else if name.starts_with("stone") { 131 } else if name.starts_with("iron") { 250 }
+            else if name.starts_with("golden") { 32 } else if name.starts_with("diamond") { 1561 } else if name.starts_with("netherite") { 2031 } else { 0 }
+    }
+    match name {
+        "bow" => 384, "crossbow" => 465, "trident" => 250, "shield" => 336, "elytra" => 432, "mace" => 500,
+        "fishing_rod" => 64, "flint_and_steel" => 64, "brush" => 64, "wolf_armor" => 64, "shears" => 238,
+        "carrot_on_a_stick" => 25, "warped_fungus_on_a_stick" => 100,
+        _ => 0,
+    }
+}
+
+/// How worn a stack is out of what it bears: `.None` for one that shows no bar.
+/// @derived net/minecraft/world/item/Item.isBarVisible & getBarWidth & getBarColor
+pub fn BakedRegistry.wear(reg: BakedRegistry, item: ContainerSlotItem) -> Option<(i32, i32)> {
+    if item.damage <= 0 || item.item_id <= 0 { return .None }
+    let most = if item.max_damage > 0 { item.max_damage }
+        else if item.item_id.to_u64() < reg.item_durability.len() { reg.item_durability[item.item_id.to_u64()] } else { 0 }
+    if most <= 0 { return .None }
+    .Some((if item.damage > most { most } else { item.damage }, most))
+}
+
 /// The items that shimmer with no enchantment on them (their `enchantment_glint_override`, or an enchanted book's).
 /// @derived net/minecraft/world/item/Items & net/minecraft/world/item/EnchantedBookItem.isFoil
 priv fn item_always_glints(name: str) -> bool {
@@ -4838,6 +4873,7 @@ pub fn bake_item_visuals(
         reg.item_grounds.push(ground)
         reg.item_front_lit.push(item_front_lit(archive, opts, mut scratch, mut raw_buf, mut cache, "item/${names[id]}"))
         reg.item_foils.push(item_always_glints(names[id]))
+        reg.item_durability.push(item_max_damage(names[id]))
         reg.item_uses.push(item_use_of(names[id]))
         reg.item_tints.push(item_tint_of(names[id]))
         reg.item_colours.push(ItemColours.of(names[id]))
