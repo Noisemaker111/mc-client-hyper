@@ -228,24 +228,40 @@ priv fn draw_item_in_hand(
     }
     if left { disp.tx = -disp.tx; disp.rot_y = -disp.rot_y; disp.rot_z = -disp.rot_z }
     let placed = pose.apply_item_transform(disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    if item.item_id == ITEM_ID_SHIELD {
-        vm.greedy_quads += emit_shield(mut vm.vertices, mut vm.indices, placed, sky8, blk8)
-        return
-    }
-    let (tile, block) = reg.stack_visual(item)
     let shown = override_tile(reg, item, anim, using, ticks)
+    vm.greedy_quads += emit_item_shape(mut vm.vertices, mut vm.indices, placed, item, shown, sky8, blk8, reg)
+}
+
+/// The item's own shape at `placed`: its flat picture given thickness (`shown` in place of its own), its block model,
+/// or what its block entity renderer draws.
+/// @derived net/minecraft/client/renderer/entity/ItemRenderer.render
+pub fn emit_item_shape(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, placed: Pose4, item: ContainerSlotItem, shown: u32, sky8: u8, blk8: u8, reg: BakedRegistry,
+) -> u64 {
+    if item.item_id == ITEM_ID_SHIELD { return emit_shield(mut verts, mut inds, placed, sky8, blk8) }
+    let (tile, _) = reg.stack_visual(item)
     let flat = if shown != 0u32 { shown } else { tile }
+    let tint = reg.item_tint(item.item_id)
+    let first = verts.len()
     if flat != 0u32 {
-        vm.greedy_quads += emit_item_model_generator_mesh(placed, flat, sky8, blk8, reg, mut vm.vertices, mut vm.indices)
-        return
+        let q = emit_item_model_generator_mesh(placed, flat, sky8, blk8, reg, mut verts, mut inds)
+        if tint != 0u32 {
+            for i in first..verts.len() {
+                let v = verts[i]
+                v.packed_color = (v.packed_color & 0xff00_0000u32) | ((tint >> 16u32) & 255u32) | (tint & 0xff00u32) | ((tint & 255u32) << 16u32)
+                verts[i] = v
+            }
+        }
+        return q
     }
     let state = reg.resolve_item_state((40_000 + item.item_id).to_u16())
-    if state == STATE_AIR || (block == 0u16 && state == 0u16) { return }
+    if state == STATE_AIR { return 0u64 }
     if reg.model_for_state(state).shape_kind == SHAPE_BLOCK_ENTITY {
-        vm.greedy_quads += emit_item_block_entity(mut vm.vertices, mut vm.indices, state, placed, sky8, blk8)
-        return
+        return emit_item_block_entity(mut verts, mut inds, state, placed, sky8, blk8)
     }
-    vm.greedy_quads += append_posed_block_model(mut vm.vertices, mut vm.indices, reg, state, placed, sky8, blk8)
+    let q = append_posed_block_model(mut verts, mut inds, reg, state, placed, sky8, blk8)
+    tint_item_quads(mut verts, first, tint)
+    q
 }
 
 priv fn append_mesh(mut vm: ChunkMesh, part: ChunkMesh) {

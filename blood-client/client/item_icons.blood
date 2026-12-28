@@ -1,0 +1,165 @@
+/// Items with a shape, as a slot shows them: their model under its `gui` display transform, lit by the two lights of
+/// `Lighting.setupFor3DItems`. Each is built once, when the assets load.
+namespace voxel_client
+
+/// `ItemColors`: the colour a tinted face of the item takes, 0 for none.
+/// @derived net/minecraft/client/color/item/ItemColors.createDefault
+pub fn item_tint_of(name: str) -> u32 {
+    if name == "grass_block" || name == "short_grass" || name == "tall_grass" || name == "fern" || name == "large_fern" { return 0x7cbd6bu32 }
+    if name == "oak_leaves" || name == "jungle_leaves" || name == "acacia_leaves" || name == "dark_oak_leaves" || name == "vine" { return 0x48b518u32 }
+    if name == "birch_leaves" { return 0x80a755u32 }
+    if name == "spruce_leaves" { return 0x619961u32 }
+    if name == "mangrove_leaves" { return 0x92c648u32 }
+    if name == "lily_pad" { return 0x71c35cu32 }
+    0u32
+}
+
+pub fn BakedRegistry.item_tint(reg: BakedRegistry, item_id: i32) -> u32 {
+    if item_id <= 0 || item_id.to_u64() >= reg.item_tints.len() { return 0u32 }
+    reg.item_tints[item_id.to_u64()]
+}
+
+priv fn channel(v: f32) -> u32 {
+    if v <= 0.0f32 { 0u32 } else if v >= 255.0f32 { 255u32 } else { (v + 0.5f32).to_u32() }
+}
+
+/// A quad's colour with no light on it: its tint, or white.
+priv fn unlit_colour(verts: Vec<Vertex>, first: u64) -> (f32, f32, f32) {
+    let col = verts[first].packed_color
+    // A shade kept apart leaves the colour whole; else the light the quad was given is in it.
+    let lit = if (col >> 24u32) != 255u32 { 1.0f32 } else {
+        let (a, b, c) = (verts[first], verts[first + 1u64], verts[first + 2u64])
+        vanilla_entity_mix_light_f32((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z))
+    }
+    ((col & 255u32).to_f32() / lit, ((col >> 8u32) & 255u32).to_f32() / lit, ((col >> 16u32) & 255u32).to_f32() / lit)
+}
+
+priv fn is_tinted(c: (f32, f32, f32)) -> bool {
+    let most = if c.0 > c.1 { if c.0 > c.2 { c.0 } else { c.2 } } else { if c.1 > c.2 { c.1 } else { c.2 } }
+    let least = if c.0 < c.1 { if c.0 < c.2 { c.0 } else { c.2 } } else { if c.1 < c.2 { c.1 } else { c.2 } }
+    most - least > 8.0f32
+}
+
+/// Gives the tinted faces of an item's block model the item's colour, which is not the biome's the mesher used.
+pub fn tint_item_quads(mut verts: Vec<Vertex>, from: u64, tint: u32) {
+    if tint == 0u32 { return }
+    let first = from
+    while first + 3u64 < verts.len() {
+        let was = unlit_colour(verts, first)
+        if is_tinted(was) {
+            for k in first..first + 4u64 {
+                let v = verts[k]
+                let col = v.packed_color
+                let lit_r = (col & 255u32).to_f32() / was.0
+                v.packed_color = (col & 0xff00_0000u32)
+                    | channel(((tint >> 16u32) & 255u32).to_f32() * lit_r)
+                    | (channel(((tint >> 8u32) & 255u32).to_f32() * lit_r) << 8u32)
+                    | (channel((tint & 255u32).to_f32() * lit_r) << 16u32)
+                verts[k] = v
+            }
+        }
+        first += 4u64
+    }
+}
+
+/// The atlas coordinates a block vertex samples.
+priv fn atlas_uv(v: Vertex) -> (f32, f32) {
+    if (v.packed_meta & 96u32) == UV_MODE_RAW_ATLAS { return (v.u, v.v) }
+    let u = v.u - std.f32.floor(v.u)
+    let w = v.v - std.f32.floor(v.v)
+    let lu = if u == 0.0f32 && v.u > 0.0f32 { 1.0f32 } else { u }
+    let lv = if w == 0.0f32 && v.v > 0.0f32 { 1.0f32 } else { w }
+    (((v.tile_id % 64u32).to_f32() + lu) / 64.0f32, ((v.tile_id / 64u32).to_f32() + lv) / 256.0f32)
+}
+
+priv fn lambert(n: math.Vec3, x: f32, y: f32, z: f32) -> f32 {
+    let d = n.x * x + n.y * y + n.z * z
+    if d > 0.0f32 { d } else { 0.0f32 }
+}
+
+/// Flattens a model posed in GUI pixels (y down, z towards the eye) onto the slot, farthest face first.
+priv fn flatten(model: Vec<Vertex>, front_lit: bool) -> Vec<HudVertex> {
+    let order: Vec<u64> = []
+    let depth: Vec<f32> = []
+    let shade: Vec<f32> = []
+    for q in 0u64..(model.len() / 4u64) {
+        let b = q * 4u64
+        let a = model[b]; let c1 = model[b + 1u64]; let c2 = model[b + 2u64]
+        let e1x = c1.x - a.x; let e1y = c1.y - a.y; let e1z = c1.z - a.z
+        let e2x = c2.x - a.x; let e2y = c2.y - a.y; let e2z = c2.z - a.z
+        // The flip of y turns the winding's normal inwards.
+        let n = math.Vec3.new(e1z * e2y - e1y * e2z, e1x * e2z - e1z * e2x, e1y * e2x - e1x * e2y).normalize_or_zero()
+        if n.z <= 0.0001f32 { continue }
+        let sum = if front_lit {
+            lambert(n, -0.22251899f32, -0.17149868f32, 0.95972568f32) + lambert(n, -0.21501213f32, -0.97182524f32, 0.096567802f32)
+        } else {
+            lambert(n, -0.93343920f32, -0.26269472f32, -0.24430016f32) + lambert(n, -0.10357137f32, -0.97660679f32, 0.18844641f32)
+        }
+        let z = (a.z + c2.z) * 0.5f32
+        order.push(b)
+        depth.push(z)
+        shade.push(0.4f32 + 0.6f32 * (if sum < 1.0f32 { sum } else { 1.0f32 }))
+        let at = order.len() - 1u64
+        while at > 0u64 && depth[at - 1u64] > z {
+            depth[at] = depth[at - 1u64]
+            order[at] = order[at - 1u64]
+            let s = shade[at - 1u64]
+            shade[at - 1u64] = shade[at]
+            shade[at] = s
+            at -= 1u64
+        }
+        depth[at] = z
+        order[at] = b
+    }
+    let out: Vec<HudVertex> = Vec.with_capacity(order.len() * 4u64)
+    for i in 0u64..order.len() {
+        let b = order[i]
+        let c = unlit_colour(model, b)
+        let k = shade[i] / 255.0f32
+        for j in b..b + 4u64 {
+            let v = model[j]
+            let (u, w) = atlas_uv(v)
+            out.push(HudVertex { x: v.x, y: v.y, u, v: w, r: c.0 * k, g: c.1 * k, b: c.2 * k, a: 1.0f32 })
+        }
+    }
+    out
+}
+
+/// A model under a `gui` transform, about the middle of its slot.
+pub fn item_icon_pose(disp: ItemDisplayTransform) -> Pose4 {
+    Pose4.scaling(16.0f32, -16.0f32, 16.0f32).apply_item_transform(disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+}
+
+/// Builds the icon of every item that has no flat picture.
+pub fn BakedRegistry.bake_item_icons(mut reg: BakedRegistry) {
+    for id in 0u64..reg.item_tiles.len() {
+        let icon: Vec<HudVertex> = Vec.new()
+        let item = ContainerSlotItem { item_id: id.to_i32(), count: 1 }
+        if id > 0u64 && id < reg.item_gui.len() && (reg.item_tiles[id] == 0u32 || item.item_id == ITEM_ID_SHIELD) {
+            let verts: Vec<Vertex> = Vec.new()
+            let inds: Vec<u32> = Vec.new()
+            let _ = emit_item_shape(mut verts, mut inds, item_icon_pose(reg.item_gui[id]), item, 0u32, 255u8, 0u8, reg)
+            icon = flatten(verts, item.item_id == ITEM_ID_SHIELD)
+        }
+        reg.item_icons.push(move icon)
+    }
+}
+
+/// Draws a built icon with the middle of its slot at `(cx, cy)`, or says there is none.
+pub fn push_item_icon(mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, cx: f32, cy: f32, gui_scale: f32, item_id: i32, reg: BakedRegistry) -> bool {
+    if item_id <= 0 || item_id.to_u64() >= reg.item_icons.len() { return false }
+    let n = reg.item_icons[item_id.to_u64()].len()
+    if n == 0u64 { return false }
+    for q in 0u64..(n / 4u64) {
+        let base = verts.len().to_u32()
+        for k in q * 4u64..q * 4u64 + 4u64 {
+            let v = reg.item_icons[item_id.to_u64()][k]
+            v.x = px_to_ndc_x(cx + v.x * gui_scale, sw)
+            v.y = px_to_ndc_y(cy + v.y * gui_scale, sh)
+            verts.push(v)
+        }
+        inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+        inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+    }
+    true
+}
