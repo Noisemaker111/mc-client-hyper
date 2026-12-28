@@ -4003,6 +4003,41 @@ pub fn McClientConn.send_container_button_click(
     conn.flush()
 }
 
+/// Play C2S `ContainerSlotStateChanged`: whether a crafter's slot takes things.
+pub const C2S_CONTAINER_SLOT_STATE_CHANGED: i32 = 0x10
+
+/// Tells the server a crafter's slot was switched on or off.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.handleSlotStateChanged & net/minecraft/network/protocol/game/ServerboundContainerSlotStateChangedPacket
+pub fn McClientConn.send_slot_state(mut conn: McClientConn, slot: i32, window_id: i32, takes: bool) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut b, slot)
+    mc_write_varint(mut b, window_id)
+    mc_write_bool(mut b, takes)
+    queue_packet(mut conn.tx, C2S_CONTAINER_SLOT_STATE_CHANGED, b.view_of(), conn.threshold, mut conn.packets_out)
+    conn.flush()
+}
+
+/// What a click on a crafter's grid does before it is a click: an empty slot under an empty cursor is switched off,
+/// and one that is off is switched back on by a click, or by a number key with something to put there.
+/// @derived net/minecraft/client/gui/screens/inventory/CrafterScreen.slotClicked
+priv fn McClientConn.turn_crafter_slot(mut conn: McClientConn, slot: i16, button: u8, mode: i32) needs { std.sys.Net } {
+    if conn.container.kind != CONTAINER_DYNAMIC || conn.container.dynamic_wtype != WINDOW_TYPE_CRAFTER_3X3 || conn.game_mode == 3u8 { return }
+    if slot < 0i16 || slot > 8i16 { return }
+    let at = slot.to_i64().to_u64()
+    if at >= conn.container.open_slots.len() || !conn.container.open_slots[at].is_empty() { return }
+    let bit = 1u32 << at.to_u32()
+    let was = conn.container.crafter_disabled
+    let off = was & bit != 0u32
+    let turns = if mode == 0 { off || conn.container.carried.is_empty() }
+        else if mode == 2 { off && !conn.container.hotbar_item(button.to_u32()).is_empty() }
+        else { false }
+    if !turns { return }
+    conn.container.crafter_disabled = if off { was & (511u32 - bit) } else { was | bit }
+    let window = conn.container.window_id.to_i32()
+    let _ = conn.send_slot_state(slot.to_i64().to_i32(), window, off)
+}
+
 /// Queues and flushes Play C2S `ContainerClick` (`0x0E`) on `slot_idx` with current `conn.container.carried`.
 pub fn McClientConn.send_container_click(
     mut conn: McClientConn,
@@ -4014,6 +4049,7 @@ pub fn McClientConn.send_container_click(
 ) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
     if window_id != conn.container.window_id { return false }
+    conn.turn_crafter_slot(slot_idx, button, mode)
     let p = predicted_click_packet(mut conn.container, conn.slot_components, window_id, state_id, slot_idx, button, mode, conn.game_mode == 1u8)
     queue_packet(mut conn.tx, C2S_CONTAINER_CLICK, p.view_of(), conn.threshold, mut conn.packets_out)
     conn.flush()
@@ -4700,4 +4736,19 @@ priv fn VoxelWorld.set_entity_foil(mut world: VoxelWorld, entity_id: i32, foils:
 /// What the client keeps as an open window's title: some screens are told apart by it.
 pub fn window_tag(wtype: i32, title: str) -> str {
     if wtype == 19 { "__merchant__:${title}" } else if wtype == 9 { "__beacon__" } else if wtype == 17 { "__lectern__" } else { title.clone() }
+}
+
+test "a click on a crafter's empty slot switches it off, and another switches it on" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        conn.phase = ClientPhase.Play
+        conn.container.kind = CONTAINER_DYNAMIC
+        conn.container.dynamic_wtype = WINDOW_TYPE_CRAFTER_3X3
+        for _ in 0u32..9u32 { conn.container.open_slots.push(ContainerSlotItem.empty()) }
+        let _ = conn.send_container_click(conn.container.window_id, 0, 4i16, 0u8, 0)
+        assert conn.container.crafter_disabled == 16u32
+        let _ = conn.send_container_click(conn.container.window_id, 0, 4i16, 0u8, 0)
+        assert conn.container.crafter_disabled == 0u32
+        conn.close()
+    }
 }
