@@ -102,7 +102,11 @@ public class AskSends {
             var at = new BlockPos(c[0], c[1], c[2]);
             var actions = ServerboundPlayerActionPacket.Action.values();
             for (var action : new ServerboundPlayerActionPacket.Action[] { actions[0], actions[1], actions[2] })
-                say("play/player_action", new ServerboundPlayerActionPacket(action, at, face, 5), action.ordinal(), c[0], c[1], c[2], face.get3DDataValue(), 5);
+                {
+                    // Vanilla numbers what it predicts: letting go of a block half dug goes without one.
+                    int seq = action == actions[1] ? 0 : 5;
+                    say("play/player_action", new ServerboundPlayerActionPacket(action, at, face, seq), action.ordinal(), c[0], c[1], c[2], face.get3DDataValue(), seq);
+                }
         }
         // Dropping, swapping hands and letting go of a use name no block.
         for (var action : ServerboundPlayerActionPacket.Action.values()) if (action.ordinal() > 2)
@@ -129,6 +133,12 @@ public class AskSends {
             say("play/client_information", new net.minecraft.network.protocol.common.ServerboundClientInformationPacket(new net.minecraft.server.level.ClientInformation(s[0], Integer.parseInt(s[1]),
                 net.minecraft.world.entity.player.ChatVisiblity.byId(Integer.parseInt(s[2])), s[3].equals("1"), Integer.parseInt(s[4]), net.minecraft.world.entity.HumanoidArm.values()[Integer.parseInt(s[5])], false, s[6].equals("1"))), (Object[]) s);
         gameMode();
+
+        // Looking at a server from the list, over the status protocol's own codec.
+        var status = net.minecraft.network.protocol.status.StatusProtocols.SERVERBOUND;
+        said("status/status_request", encode(status, net.minecraft.network.protocol.status.ServerboundStatusRequestPacket.INSTANCE));
+        for (long stamp : new long[] { 0, 1, 987654321L, -1 })
+            said("status/ping_request", encode(status, new net.minecraft.network.protocol.ping.ServerboundPingRequestPacket(stamp)), Long.toString(stamp));
 
         String out = args[0];
         write(out + "/sends.asked.gz", askedBytes);
@@ -160,6 +170,11 @@ public class AskSends {
 
         for (int w : new int[] { 1, 7, 100 }) for (int b : new int[] { 0, 2, 19 })
             did("handleInventoryButtonClick", ServerboundContainerButtonClickPacket.class, () -> mode.handleInventoryButtonClick(w, b), w, b);
+        // A crafter's slot switched off or on, said by the game mode and as the packet alone.
+        for (int slot : new int[] { 0, 4, 8 }) for (int w : new int[] { 1, 100 }) for (boolean takes : new boolean[] { false, true }) {
+            did("handleSlotStateChanged", ServerboundContainerSlotStateChangedPacket.class, () -> mode.handleSlotStateChanged(slot, w, takes), slot, w, takes);
+            say("play/container_slot_state_changed", new ServerboundContainerSlotStateChangedPacket(slot, w, takes), slot, w, takes);
+        }
         for (int slot : new int[] { 0, 9, 35 }) did("handlePickItem", ServerboundPickItemPacket.class, () -> mode.handlePickItem(slot), slot);
         for (String id : new String[] { "stone", "oak_planks", "diamond_pickaxe" }) for (boolean all : new boolean[] { false, true }) for (int w : new int[] { 1, 7 })
             did("handlePlaceRecipe", ServerboundPlaceRecipePacket.class, () -> mode.handlePlaceRecipe(w, new net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.Recipe<?>>(ResourceLocation.withDefaultNamespace(id), null), all), w, "minecraft:" + id, all);
@@ -180,6 +195,21 @@ public class AskSends {
             for (float[] at : new float[][] { { 0f, 0f, 0f }, { 0.25f, 1.5f, -0.5f }, { -0.75f, 0.25f, 1.75f } })
                 did("interactAt", ServerboundInteractPacket.class, () -> mode.interactAt(me, entity, new net.minecraft.world.phys.EntityHitResult(entity, new Vec3(8.5 + at[0], 65 + at[1], 8.5 + at[2])), InteractionHand.MAIN_HAND), id, at[0], at[1], at[2], sneaks);
         }
+        // Letting go of a half dug block, and turning from it to another, asked of the game mode's own two functions.
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "level", level);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "tutorial", Vanilla.blank(net.minecraft.client.tutorial.Tutorial.class));
+        for (int[] c : CELLS) {
+            var held = new BlockPos(c[0], c[1], c[2]);
+            Vanilla.set(mode, type, "isDestroying", true);
+            Vanilla.set(mode, type, "destroyBlockPos", held);
+            did("stopDestroyBlock", ServerboundPlayerActionPacket.class, () -> mode.stopDestroyBlock(), c[0], c[1], c[2], 0);
+            for (Direction face : Direction.values()) {
+                Vanilla.set(mode, type, "isDestroying", true);
+                Vanilla.set(mode, type, "destroyBlockPos", held);
+                did("startDestroyBlock", ServerboundPlayerActionPacket.class, () -> mode.startDestroyBlock(held.above(), face), c[0], c[1], c[2], face.get3DDataValue());
+            }
+        }
+        Vanilla.set(mode, type, "isDestroying", false);
         Vanilla.set(mode, type, "localPlayerMode", net.minecraft.world.level.GameType.CREATIVE);
         for (String[] stack : new String[][] { { "stone", "1" }, { "diamond_sword", "1" }, { "egg", "16" } }) {
             var item = BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(stack[0]));
@@ -210,10 +240,19 @@ public class AskSends {
     }
 
     static void say(String name, Packet<? super ServerGamePacketListener> packet, Object... values) throws IOException {
+        said(name, encode(play, packet), values);
+    }
+
+    @SuppressWarnings("unchecked")
+    static <L extends net.minecraft.network.PacketListener, B extends io.netty.buffer.ByteBuf> byte[] encode(ProtocolInfo<L> protocol, Packet<? super L> packet) {
         var buf = Unpooled.buffer();
-        play.codec().encode(buf, packet);
+        ((net.minecraft.network.codec.StreamCodec<io.netty.buffer.ByteBuf, Packet<? super L>>) (net.minecraft.network.codec.StreamCodec<?, ?>) protocol.codec()).encode(buf, packet);
         var bytes = new byte[buf.readableBytes()];
         buf.readBytes(bytes);
+        return bytes;
+    }
+
+    static void said(String name, byte[] bytes, Object... values) throws IOException {
         asked.writeUTF(name);
         asked.writeByte(values.length);
         var told = new StringBuilder();

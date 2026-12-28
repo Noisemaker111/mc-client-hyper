@@ -548,6 +548,16 @@ public class AskHandles {
         }
         keeps = List::of;
 
+        // What a server says of itself to the list, and its ping coming back.
+        for (var one : new Object[][] { { "A Server", 3, 20 }, { "", 0, 0 }, { "日本語 ✓ two\nlines", 127, 100000 } }) {
+            var says = new net.minecraft.network.protocol.status.ServerStatus(Component.literal((String) one[0]).append(one[0].equals("") ? "" : " and more"),
+                Optional.of(new net.minecraft.network.protocol.status.ServerStatus.Players((int) one[2], (int) one[1], List.of())),
+                Optional.of(new net.minecraft.network.protocol.status.ServerStatus.Version("1.21.1", 767)), Optional.empty(), false);
+            looked("status_response", new net.minecraft.network.protocol.status.ClientboundStatusResponsePacket(says),
+                List.of("motd " + says.description().getString(), "online " + says.players().orElseThrow().online(), "max " + says.players().orElseThrow().max(), "version " + says.version().orElseThrow().name(), "protocol " + says.version().orElseThrow().protocol()));
+        }
+        for (long stamp : new long[] { 0, 123456789L }) looked("pong_response", new net.minecraft.network.protocol.ping.ClientboundPongResponsePacket(stamp), List.of("pinged 1"));
+
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
         write(out + "/handles.said.gz", saidBytes);
@@ -667,6 +677,23 @@ public class AskHandles {
         asked.write(bytes);
         asked.writeByte(0);
         said.writeUTF("handles configuration/" + name);
+        said.writeByte(lines.size());
+        for (String line : lines) said.writeUTF(line);
+        cases++;
+    }
+
+    /** One packet of the status protocol: its bytes, and what vanilla's own class holds of it. */
+    @SuppressWarnings("unchecked")
+    static void looked(String name, Packet<?> packet, List<String> lines) throws IOException {
+        var buf = Unpooled.buffer();
+        ((net.minecraft.network.codec.StreamCodec<io.netty.buffer.ByteBuf, Packet<?>>) (net.minecraft.network.codec.StreamCodec<?, ?>) net.minecraft.network.protocol.status.StatusProtocols.CLIENTBOUND.codec()).encode(buf, packet);
+        var bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        asked.writeUTF("status/" + name);
+        asked.writeShort(bytes.length);
+        asked.write(bytes);
+        asked.writeByte(0);
+        said.writeUTF("handles status/" + name);
         said.writeByte(lines.size());
         for (String line : lines) said.writeUTF(line);
         cases++;
