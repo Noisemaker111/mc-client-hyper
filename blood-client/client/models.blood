@@ -232,6 +232,22 @@ pub struct BakedRegistry {
     pub tile_entity_shadow: u32 = 0u32
     pub tile_fire_1: u32 = 0u32
     pub lang_en_us: Map<str, str> = Map.new()
+    /// Per item protocol id: the flat icon tile (0 = drawn as its block) and the same-named block's default state.
+    pub item_tiles: Vec<u32> = []
+    pub item_blocks: Vec<u16> = []
+}
+
+/// `(item_tile_id, block_state_id)` for one item id, as its `models/item/<name>.json` says to draw it.
+pub fn BakedRegistry.item_visual(reg: BakedRegistry, item_id: i32) -> (u32, u16) {
+    if item_id <= 0 || item_id.to_u64() >= reg.item_tiles.len() { return (0u32, 0u16) }
+    (reg.item_tiles[item_id.to_u64()], reg.item_blocks[item_id.to_u64()])
+}
+
+/// Turns an entity's `40_000 + item id` into what the meshers draw (`30_000 + tile`, or a block state).
+pub fn BakedRegistry.resolve_item_state(reg: BakedRegistry, item_state: u16) -> u16 {
+    if item_state < 40_000u16 { return item_state }
+    let (tile, block) = reg.item_visual((item_state - 40_000u16).to_i32())
+    if tile > 0u32 { (30_000u32 + tile).to_u16() } else { block }
 }
 pub fn BakedRegistry.has_tile_mask(reg: BakedRegistry, tile_id: u32) -> bool {
     ((tile_id + 1u32).to_u64() * 16u64) <= reg.tile_row_masks.len()
@@ -2170,6 +2186,49 @@ pub fn build_vanilla_registry_with_packer(
                             if s1 < VANILLA_BLOCK_STATE_COUNT { state_to_model[s1] = mid }
                             if s1 == sid.to_u64() { def_mid = mid }
                             variant_states_baked += 2u64
+                        }
+                    }
+                    if any_ok {
+                        blockstates_parsed += 1u64
+                        if def_mid != 0u16 { block_name_to_mid.insert(bname.clone(), def_mid) }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Trapdoors (64 states: facing[4] x half[2] x open[2] x powered[2] x waterlogged[2]); the default is 15 in.
+        if bname.ends_with("_trapdoor") && sid >= 15u16 {
+            let bs_path = "assets/minecraft/blockstates/${bname}.json"
+            raw_buf.clear()
+            if (try archive.bytes_into(bs_path, opts, mut scratch, mut raw_buf)) is .Ok(_n) {
+                let vmap = parse_blockstate_all_variants(raw_buf.view_of())
+                if vmap.len() > 0u64 {
+                    let base = sid - 15u16
+                    let any_ok = false
+                    let def_mid: u16 = 0u16
+                    for fi in 0u64..4u64 {
+                        for hi in 0u64..2u64 {
+                            for oi in 0u64..2u64 {
+                                let vkey = "facing=${stair_facings[fi]},half=${stair_halves[hi]},open=${door_opens[oi]}"
+                                let .Some(pk) = vmap.lookup(vkey) else { continue }
+                                let (bm, ok) = bake_from_pick(
+                                    archive, opts, mut scratch, mut raw_buf, mut png_buf,
+                                    mut model_cache, mut packer, mut elements, bname, pk,
+                                )
+                                if ok {
+                                    any_ok = true
+                                    let mid = models.len().to_u16()
+                                    models.push(bm)
+                                    let off = (fi * 16u64 + hi * 8u64 + oi * 4u64).to_u16()
+                                    for w in 0u16..4u16 {
+                                        let st = (base + off + w).to_u64()
+                                        if st < VANILLA_BLOCK_STATE_COUNT { state_to_model[st] = mid }
+                                    }
+                                    if base + off + 3u16 == sid { def_mid = mid }
+                                    variant_states_baked += 4u64
+                                }
+                            }
                         }
                     }
                     if any_ok {
@@ -4859,4 +4918,114 @@ priv fn parse_jar_display_transform(
         }
     }
     out
+}
+
+/// Default vertex colour of a tinted `layer0`: undyed leather, and a potion with no contents.
+/// @derived net/minecraft/client/color/item/ItemColors.createDefault
+priv fn item_layer0_tint(name: str) -> (u32, u32, u32) {
+    if name.starts_with("leather_") { return (160u32, 101u32, 64u32) }
+    if name == "splash_potion" || name == "lingering_potion" || name == "tipped_arrow" { return (56u32, 93u32, 198u32) }
+    (255u32, 255u32, 255u32)
+}
+
+/// Stacks a generated item's `layer0`, `layer1`, ... textures into one new atlas tile.
+/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.generateBlockModel
+priv fn stack_item_layers(mut packer: DynamicAtlasPacker, layers: [u32], tint: (u32, u32, u32)) -> u32 {
+    if packer.next_tile >= ATLAS_MAX_TILES { return TILE_MISSING }
+    let tile = packer.next_tile
+    packer.next_tile += 1u32
+    let (tr, tg, tb) = tint
+    let row = ATLAS_WIDTH.to_u64() * 4u64
+    for py in 0u32..ATLAS_TILE_PX {
+        for px in 0u32..ATLAS_TILE_PX {
+            let dst = ((tile / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + py).to_u64() * row + (((tile % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + px) * 4u32).to_u64()
+            for li in 0u64..layers.len() {
+                let src = ((layers[li] / ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + py).to_u64() * row + (((layers[li] % ATLAS_TILES_PER_ROW) * ATLAS_TILE_PX + px) * 4u32).to_u64()
+                if packer.pixels[src + 3u64] < 128u8 { continue }
+                let (mr, mg, mb) = if li == 0u64 { (tr, tg, tb) } else { (255u32, 255u32, 255u32) }
+                packer.pixels[dst] = ((packer.pixels[src].to_u32() * mr) / 255u32).to_u8()
+                packer.pixels[dst + 1u64] = ((packer.pixels[src + 1u64].to_u32() * mg) / 255u32).to_u8()
+                packer.pixels[dst + 2u64] = ((packer.pixels[src + 2u64].to_u32() * mb) / 255u32).to_u8()
+                packer.pixels[dst + 3u64] = packer.pixels[src + 3u64]
+            }
+        }
+    }
+    tile
+}
+
+/// Fills `reg.item_tiles` / `reg.item_blocks` for every item from its `client.jar` model: a chain ending in
+/// `builtin/generated` is its `layerN` textures, anything else is drawn as the same-named block.
+/// @derived net/minecraft/client/resources/model/ModelBakery.loadItemModelAndDependencies
+pub fn bake_item_visuals(
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>,
+    mut png_buf: Vec<u8>,
+    mut packer: DynamicAtlasPacker,
+    mut reg: BakedRegistry,
+) {
+    let blocks: Map<str, u16> = Map.new()
+    let all_blocks = all_vanilla_1211_blocks()
+    for i in 0u64..all_blocks.len() {
+        let (state, bname) = all_blocks[i]
+        blocks.insert(bname.clone(), state)
+    }
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    let cache: Map<str, RawModel> = Map.new()
+    let layer_keys: [str; 5] = ["layer0", "layer1", "layer2", "layer3", "layer4"]
+    // Items with a named `TILE_ITEM_*` tile keep it, and share it with any other item using that texture.
+    for pass in 0u32..2u32 {
+        for id in 0u64..names.len() {
+            let name = names[id].clone()
+            let named = item_named_tile(id.to_i32())
+            if pass == 1u32 {
+                reg.item_blocks.push(if id == 0u64 { 0u16 } else if blocks.lookup(name) is .Some(state) { state } else { 0u16 })
+                if named > 0u32 || id == 0u64 {
+                    reg.item_tiles.push(named)
+                    continue
+                }
+            } else if named == 0u32 {
+                continue
+            }
+            let textures: Map<str, str> = Map.new()
+            let generated = false
+            let cur = "item/${name}"
+            for _ in 0u64..12u64 {
+                let .Some(rm) = raw_model_load_cached(archive, opts, mut scratch, mut raw_buf, mut cache, cur) else { break }
+                for li in 0u64..5u64 {
+                    if textures.lookup(layer_keys[li]).is_none() && rm.textures.lookup(layer_keys[li]) is .Some(tex) {
+                        textures.insert(layer_keys[li].clone(), strip_mc_namespace(tex))
+                    }
+                }
+                if rm.parent == "builtin/generated" { generated = true; break }
+                if rm.parent.is_empty() || rm.parent.starts_with("builtin/") { break }
+                cur = rm.parent.clone()
+            }
+            if pass == 0u32 {
+                if textures.lookup("layer0") is .Some(tex) {
+                    let key = "${tex}@a0"
+                    if packer.tile_cache.lookup(key).is_none() { packer.tile_cache.insert(move key, (named, true, false)) }
+                }
+                continue
+            }
+            let layers: Vec<u32> = []
+            for li in 0u64..5u64 {
+                if !generated { break }
+                let .Some(tex) = textures.lookup(layer_keys[li]) else { break }
+                let (tile, _cut, _trans) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, tex, TINT_NONE)
+                if tile != TILE_MISSING { layers.push(tile) }
+            }
+            let tint = item_layer0_tint(name)
+            let (tr, tg, tb) = tint
+            let flat = if layers.len() == 0u64 {
+                0u32
+            } else if layers.len() == 1u64 && tr + tg + tb == 765u32 {
+                layers[0u64]
+            } else {
+                stack_item_layers(mut packer, layers.view_of(), tint)
+            }
+            reg.item_tiles.push(flat)
+        }
+    }
 }
