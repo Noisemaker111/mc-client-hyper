@@ -1301,7 +1301,7 @@ priv fn run_interactive_window_client(
     let sh_op_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let particles = ParticleGame.new(std.sys.Clock.now()); let part_bytes = std.bytes.Bytes.with_capacity(65_536u64)
-    let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now());
+    let sounds = SoundPlayer.new(move SoundBook.open(""), std.sys.Clock.now()); let dig_ticks: u32 = 0u32; let soundscape = Soundscape.new(assets_path.clone(), std.sys.Clock.now()); let portal = PortalEffect {};
     if sounds.book.is_none() { write_line("no sound: Minecraft's own assets folder was not found") }
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
@@ -1446,6 +1446,16 @@ priv fn run_interactive_window_client(
         while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); conn.mob_effects.tick(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; needle_ticks += 1u32; vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
             let ears = Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() }
             soundscape.tick(mut sounds, world, assets.registry.particle_art.facts, ears, Hearer { feet: phys.feet_pos, eye: phys.eye_pos(), game_mode: conn.game_mode, boss_music: conn.boss_bar.active && (conn.boss_bar.flags & 2u8) != 0u8 })
+            let in_portal = player_in_portal(world, phys.feet_pos)
+            // A portal shuts whatever screen is open over it.
+            if in_portal && !paused {
+                chat_input.open = false
+                if conn.container.is_open() { let wid = conn.container.window_id; conn.container.close(); if connected && conn.phase == ClientPhase.Play { connected = conn.send_container_close(wid) } }
+            }
+            let queasy = conn.mob_effects.has(EFFECT_NAUSEA) && (conn.mob_effects.duration[8u64] < 0 || conn.mob_effects.duration[8u64] >= 60)
+            let swirl: Vec<SoundCue> = []
+            portal.tick(in_portal, queasy, mut sounds.dice, mut swirl)
+            while (try swirl.pop()) is .Ok(cue) { world.sounds.push(move cue) }
         }
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
 
@@ -1690,6 +1700,8 @@ priv fn run_interactive_window_client(
                 draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry)
             }
         }
+        // Nausea warps the view instead of showing the portal.
+        hud.portal_intensity = if conn.mob_effects.has(EFFECT_NAUSEA) { 0.0f32 } else { portal.intensity }
         upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
 
         let live_held_id = conn.container.hotbar_item(selected_slot).item_id
