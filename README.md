@@ -1,13 +1,13 @@
-# Hyper MC client: 35097 of 37432 recorded features match
+# Hyper MC client: 35296 of 37432 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`00a94d060`](https://github.com/Noisemaker111/mc-client-hyper/commit/00a94d06066b6653c84579139a96eed498ef6469), 2026-12-28 12:19 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`786855f08`](https://github.com/Noisemaker111/mc-client-hyper/commit/786855f08aba2563d07b6fdd8c141f8b8e912da3), 2026-12-28 12:23 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
 | framebuffer_color | 180 of 181 |
 | multiplayer_wire_actions | 15 of 15 |
 | blocks | 5844 of 5844 |
-| entities | 6823 of 6960 |
+| entities | 6843 of 6960 |
 | block-entities | 4749 of 4749 |
 | sky | 3542 of 3542 |
 | hands | 4404 of 4404 |
@@ -16,7 +16,7 @@ Written by the merge queue from the locked scorer's own output at [`00a94d060`](
 | weather | 438 of 438 |
 | clouds | 180 of 180 |
 | rainfall | 144 of 144 |
-| ui | 4768 of 6871 |
+| ui | 4947 of 6871 |
 
 Trunk is missing, and still expected to have:
 
