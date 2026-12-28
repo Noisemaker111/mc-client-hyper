@@ -73,6 +73,33 @@ pub fn protocol_villager_prof_to_overlay(proto_id: i32) -> u8 {
     VILLAGER_PROF_NONE
 }
 
+/// Packs `VillagerData`'s type and level. The type is stored so plains (registry id 2) is zero.
+/// @derived net/minecraft/world/entity/npc/VillagerType & VillagerData
+pub fn villager_look_code(type_id: i32, level: i32) -> u8 {
+    let kind: u8 = if type_id == 0 { 1u8 } else if type_id == 1 { 2u8 } else if type_id == 3 { 3u8 }
+        else if type_id == 4 { 4u8 } else if type_id == 5 { 5u8 } else if type_id == 6 { 6u8 } else { 0u8 }
+    let lv: u8 = if level >= 5 { 5u8 } else if level == 4 { 4u8 } else if level == 3 { 3u8 } else if level == 2 { 2u8 } else { 1u8 }
+    kind | (lv << 4u8)
+}
+
+priv fn villager_type_sheet_origin(kind: u8) -> (u32, u32) {
+    if kind == 1u8 { (ENTITY_SHEET_VILLAGER_DESERT_X, ENTITY_SHEET_VILLAGER_DESERT_Y) }
+    else if kind == 2u8 { (ENTITY_SHEET_VILLAGER_JUNGLE_X, ENTITY_SHEET_VILLAGER_JUNGLE_Y) }
+    else if kind == 3u8 { (ENTITY_SHEET_VILLAGER_SAVANNA_X, ENTITY_SHEET_VILLAGER_SAVANNA_Y) }
+    else if kind == 4u8 { (ENTITY_SHEET_VILLAGER_SNOW_X, ENTITY_SHEET_VILLAGER_SNOW_Y) }
+    else if kind == 5u8 { (ENTITY_SHEET_VILLAGER_SWAMP_X, ENTITY_SHEET_VILLAGER_SWAMP_Y) }
+    else if kind == 6u8 { (ENTITY_SHEET_VILLAGER_TAIGA_X, ENTITY_SHEET_VILLAGER_TAIGA_Y) }
+    else { (ENTITY_SHEET_VILLAGER_PLAINS_X, ENTITY_SHEET_VILLAGER_PLAINS_Y) }
+}
+
+priv fn villager_badge_sheet_origin(level: u8) -> (u32, u32) {
+    if level <= 1u8 { (ENTITY_SHEET_VILLAGER_STONE_BADGE_X, ENTITY_SHEET_VILLAGER_STONE_BADGE_Y) }
+    else if level == 2u8 { (ENTITY_SHEET_VILLAGER_IRON_BADGE_X, ENTITY_SHEET_VILLAGER_IRON_BADGE_Y) }
+    else if level == 3u8 { (ENTITY_SHEET_VILLAGER_GOLD_BADGE_X, ENTITY_SHEET_VILLAGER_GOLD_BADGE_Y) }
+    else if level == 4u8 { (ENTITY_SHEET_VILLAGER_EMERALD_BADGE_X, ENTITY_SHEET_VILLAGER_EMERALD_BADGE_Y) }
+    else { (ENTITY_SHEET_VILLAGER_DIAMOND_BADGE_X, ENTITY_SHEET_VILLAGER_DIAMOND_BADGE_Y) }
+}
+
 /// Maps a Vanilla NBT villager profession string (`"minecraft:farmer"`, etc.) to our profession overlay enum.
 pub fn villager_prof_str_to_overlay(raw: str) -> u8 {
     let p = if raw.starts_with("minecraft:") { raw[10u64..raw.len()].clone() } else { raw.clone() }
@@ -736,7 +763,7 @@ priv fn villager_layer_definition(inflate_base: f32, include_nose: bool, include
         CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -10.0f32, oz: -4.0f32, dx: 8.0f32, dy: 10.0f32, dz: 8.0f32, inflate: inflate_base, mirror: false },
     ]
     if include_hat {
-        head_cubes.push(CubeDef { tex_u: 32.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -10.0f32, oz: -4.0f32, dx: 8.0f32, dy: 10.0f32, dz: 8.0f32, inflate: 0.51f32, mirror: false })
+        head_cubes.push(CubeDef { tex_u: 32.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -10.0f32, oz: -4.0f32, dx: 8.0f32, dy: 10.0f32, dz: 8.0f32, inflate: 0.51f32 + inflate_base, mirror: false })
     }
     let parts: Vec<PartDefinition> = [
         PartDefinition { role: PART_ROLE_HEAD, parent: -1, pose: PartPose.zero(), cubes: head_cubes },
@@ -1138,10 +1165,24 @@ priv fn emit_vanilla_entity(
             .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
         let anim = default_mob_anim(head_rel_y, swing * 0.5f32)
         let q = render_layer_definition(mut verts, mut inds, villager_layer_definition(0.0f32, true, false, false), vp, anim, ENTITY_SHEET_VILLAGER_X, ENTITY_SHEET_VILLAGER_Y, sky8, blk8, false)
-        q += render_layer_definition(mut verts, mut inds, villager_layer_definition(0.08f32, false, false, false), vp, anim, ENTITY_SHEET_VILLAGER_PLAINS_X, ENTITY_SHEET_VILLAGER_PLAINS_Y, sky8, blk8, false)
-        if villager_prof_sheet_origin(ent.villager_prof) is .Some((ox, oy)) {
-            let has_brim = ent.villager_prof == VILLAGER_PROF_FARMER
-            q += render_layer_definition(mut verts, mut inds, villager_layer_definition(0.16f32, false, true, has_brim), vp, anim, ox, oy, sky8, blk8, false)
+        // `VillagerProfessionLayer`: the biome type, then the profession, then the level badge. A
+        // profession hat covers the type's: always when "full", over a full type hat when "partial"
+        // (the textures' `.mcmeta` `villager.hat`).
+        // @derived net/minecraft/client/renderer/entity/layers/VillagerProfessionLayer.render
+        let kind = ent.villager_look & 15u8
+        let prof = ent.villager_prof & 15u8
+        let type_hat_full = kind == 1u8 || kind == 4u8
+        let prof_hat_full = prof == VILLAGER_PROF_FARMER || prof == VILLAGER_PROF_FISHERMAN || prof == VILLAGER_PROF_FLETCHER
+            || prof == VILLAGER_PROF_LIBRARIAN || prof == VILLAGER_PROF_SHEPHERD
+        let type_hat = !(prof_hat_full || (prof == VILLAGER_PROF_BUTCHER && type_hat_full))
+        let (tx, ty) = villager_type_sheet_origin(kind)
+        q += render_layer_definition(mut verts, mut inds, villager_layer_definition(0.08f32, false, type_hat, type_hat), vp, anim, tx, ty, sky8, blk8, false)
+        if villager_prof_sheet_origin(prof) is .Some((ox, oy)) {
+            q += render_layer_definition(mut verts, mut inds, villager_layer_definition(0.16f32, false, true, true), vp, anim, ox, oy, sky8, blk8, false)
+            if prof != VILLAGER_PROF_NITWIT {
+                let (bx, by) = villager_badge_sheet_origin(ent.villager_look >> 4u8)
+                q += render_layer_definition(mut verts, mut inds, villager_layer_definition(0.24f32, false, false, false), vp, anim, bx, by, sky8, blk8, false)
+            }
         }
         return q
     }
