@@ -1,0 +1,68 @@
+/// Which way a living thing's body faces. The client works this out for itself: the server's yaw is only where the
+/// entity is heading (`y_rot`), and `yaw_deg`, which the models stand by, follows it as vanilla's body does.
+namespace voxel_client
+
+/// Whether this type's body turns by itself: every `Mob` with the usual `BodyRotationControl`, and players.
+/// An armour stand faces its yaw, a phantom's body is its yaw and a shulker's never turns.
+pub fn turns_body(et: i32) -> bool {
+    is_living_type(et) && et != ENTITY_TYPE_ITEM_FRAME && et != ENTITY_TYPE_GLOW_ITEM_FRAME && et != ENTITY_TYPE_END_CRYSTAL
+        && et != ENTITY_TYPE_TNT && et != ENTITY_TYPE_ENDER_DRAGON && et != ENTITY_TYPE_ARMOR_STAND
+        && et != ENTITY_TYPE_SHULKER && et != ENTITY_TYPE_PHANTOM
+}
+
+/// `Mob.getMaxHeadYRot`: how far the head may be from the body.
+priv fn max_head_turn(et: i32) -> f32 {
+    if et == ENTITY_TYPE_DOLPHIN || et == ENTITY_TYPE_AXOLOTL { 1.0f32 }
+    else if et == ENTITY_TYPE_FROG { 5.0f32 }
+    else if et == ENTITY_TYPE_GOAT { 15.0f32 }
+    else if et == ENTITY_TYPE_CAMEL || et == ENTITY_TYPE_BREEZE { 30.0f32 }
+    else if et == ENTITY_TYPE_ARMADILLO { 32.0f32 }
+    else if et == ENTITY_TYPE_RAVAGER { 45.0f32 }
+    else if et == ENTITY_TYPE_SNIFFER { 50.0f32 }
+    else { 75.0f32 }
+}
+
+/// `Mth.rotateIfNecessary`: `from` brought to within `most` degrees of `to`.
+priv fn turn_within(from: f32, to: f32, most: f32) -> f32 {
+    let apart = wrap_degrees(to - from)
+    to - std.f32.min(std.f32.max(apart, -most), most)
+}
+
+/// One tick of a body that has just moved (`dx`, `dz`).
+/// @derived net/minecraft/world/entity/ai/control/BodyRotationControl.clientTick & net/minecraft/world/entity/LivingEntity.tick, tickHeadTurn
+pub fn turn_body(mut ent: RemoteEntity, dx: f32, dz: f32) {
+    if !turns_body(ent.entity_type) { return }
+    let far = dx * dx + dz * dz
+    if ent.entity_type == ENTITY_TYPE_PLAYER {
+        let toward = ent.yaw_deg
+        if far > 0.0025000002f32 {
+            let angle = std.f32.atan2(dz, dx) * 57.29578f32 - 90.0f32
+            let apart = std.f32.abs(wrap_degrees(ent.y_rot) - angle)
+            toward = if apart > 95.0f32 && apart < 265.0f32 { angle - 180.0f32 } else { angle }
+        }
+        if ent.swinging { toward = ent.y_rot }
+        ent.yaw_deg += wrap_degrees(toward - ent.yaw_deg) * 0.3f32
+        let apart = wrap_degrees(ent.y_rot - ent.yaw_deg)
+        if std.f32.abs(apart) > 50.0f32 { ent.yaw_deg += apart - (if apart < 0.0f32 { -50.0f32 } else { 50.0f32 }) }
+        return
+    }
+    // A sitting camel's body stays put.
+    if ent.entity_type == ENTITY_TYPE_CAMEL && ent.pose == 10u8 { return }
+    let most = max_head_turn(ent.entity_type)
+    if far > 0.00000025000003f32 {
+        ent.yaw_deg = ent.y_rot
+        ent.head_yaw_deg = turn_within(ent.head_yaw_deg, ent.yaw_deg, most)
+        ent.stable_head = ent.head_yaw_deg
+        ent.stable_ticks = 0u8
+    } else if std.f32.abs(ent.head_yaw_deg - ent.stable_head) > 15.0f32 {
+        ent.stable_ticks = 0u8
+        ent.stable_head = ent.head_yaw_deg
+        ent.yaw_deg = turn_within(ent.yaw_deg, ent.head_yaw_deg, most)
+    } else {
+        if ent.stable_ticks < 30u8 { ent.stable_ticks += 1u8 }
+        if ent.stable_ticks > 10u8 {
+            let done = std.f32.min((ent.stable_ticks - 10u8).to_u32().to_f32() / 10.0f32, 1.0f32)
+            ent.yaw_deg = turn_within(ent.yaw_deg, ent.head_yaw_deg, most * (1.0f32 - done))
+        }
+    }
+}

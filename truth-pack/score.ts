@@ -996,8 +996,9 @@ interface FineSlice {
 function loadFinePackToTemp(packPath: string): { filePath: string; slices: Map<string, FineSlice>; cleanup: () => void } {
   const raw = zlib.gunzipSync(Buffer.from(fs.readFileSync(packPath, "utf8").trim(), "base64"));
   const tmpFile = path.join(os.tmpdir(), `mc-fine-pack-${process.pid}-${Math.random().toString(36).slice(2, 7)}.bin`);
-  fs.writeFileSync(tmpFile, raw);
   const slices = new Map<string, FineSlice>();
+  const judged: Buffer[] = [];
+  let written = 0;
   let p = 0;
   const count = raw.readUInt32LE(p);
   p += 4;
@@ -1007,9 +1008,13 @@ function loadFinePackToTemp(packPath: string): { filePath: string; slices: Map<s
     p += 6;
     const name = raw.subarray(p, p + nlen).toString("utf8");
     p += nlen;
-    slices.set(name, { filePath: tmpFile, off: p, len: plen });
+    const points = isScreen(name) ? ownPoints(name, raw.subarray(p, p + plen)) : raw.subarray(p, p + plen);
+    slices.set(name, { filePath: tmpFile, off: written, len: points.length });
+    judged.push(points);
+    written += points.length;
     p += plen;
   }
+  fs.writeFileSync(tmpFile, Buffer.concat(judged));
   return {
     filePath: tmpFile,
     slices,
@@ -1501,18 +1506,73 @@ function loadGridPack(packPath: string): Map<string, StockGrid80x45> {
   return out;
 }
 
-function compareColor80x45(aRgb: Uint8Array, bRgb: Uint8Array) {
-  const N = 3600;
+/**
+ * What a recorded picture may judge: the pixels vanilla's own HUD and screens cover, which vanilla's code said (`numbers/ask/AskItems.java`, Screens).
+ * A scene that is not in it is a screen from edge to edge.
+ */
+let ownPixels: Map<string, Uint8Array> | undefined;
+function own(scene: string): Uint8Array | undefined {
+  if (!ownPixels) {
+    ownPixels = new Map();
+    const raw = zlib.gunzipSync(fs.readFileSync(path.join(ROOT, "truth-pack/recordings/numbers/screens.own.gz")));
+    for (let p = 0; p < raw.length; ) {
+      const end = p + 2 + raw.readUInt16BE(p);
+      ownPixels.set(raw.subarray(p + 2, end).toString("utf8"), new Uint8Array(raw.subarray(end, end + 28800)));
+      p = end + 28800;
+    }
+  }
+  return ownPixels.get(scene);
+}
+const isOwn = (mask: Uint8Array, x: number, y: number) => ((mask[(y * 640 + x) >> 3] >> (x & 7)) & 1) === 1;
+
+/** The 8x8 cells of the picture that are vanilla's own through and through. */
+function ownCells(scene: string): number[] {
+  const mask = own(scene);
+  const cells: number[] = [];
+  for (let c = 0; c < 3600; c++) {
+    let whole = true;
+    if (mask) for (let k = 0; k < 64 && whole; k++) whole = isOwn(mask, (c % 80) * 8 + (k & 7), Math.floor(c / 80) * 8 + (k >> 3));
+    if (whole) cells.push(c);
+  }
+  return cells;
+}
+
+/** Average colours are for flat faces, which a screen has and the HUD has not: its hearts, letters and icons are judged by their sharp points. */
+const hasFaces = (scene: string) => ownCells(scene).length >= 100;
+
+/** The sharp points of a scene's picture that lie on vanilla's own pixels; a cell left with fewer than four says nothing. */
+function ownPoints(scene: string, cells: Buffer): Buffer {
+  const mask = own(scene);
+  if (!mask) return cells;
+  const kept: Buffer[] = [];
+  let count = 0;
+  for (let p = 2; p + 3 <= cells.length; ) {
+    const [cx, cy, n] = [cells[p], cells[p + 1], cells[p + 2]];
+    const points: Buffer[] = [];
+    for (let k = 0; k < n; k++) {
+      const point = cells.subarray(p + 3 + k * 4, p + 7 + k * 4);
+      if (isOwn(mask, cx * 8 + (point[0] & 7), cy * 8 + (point[0] >> 4))) points.push(point);
+    }
+    if (points.length >= 4) { kept.push(Buffer.from([cx, cy, points.length]), ...points); count++; }
+    p += 3 + n * 4;
+  }
+  if (!count) throw new Error(`${scene}: nothing in its picture is vanilla's own, so it cannot be judged`);
+  return Buffer.concat([Buffer.from([count & 255, count >> 8]), ...kept]);
+}
+
+function compareColor80x45(aRgb: Uint8Array, bRgb: Uint8Array, cells: number[]) {
+  const N = cells.length;
   let sumRgb = 0;
   let sa = 0, sb = 0;
   const la = new Float32Array(N);
   const lb = new Float32Array(N);
   const cRgb = new Float32Array(N);
   let nonBlack = false;
+  for (let at = 0; at < aRgb.length && !nonBlack; at += 3) nonBlack = aRgb[at] + aRgb[at + 1] + aRgb[at + 2] > 15;
   for (let i = 0; i < N; i++) {
-    const r1 = aRgb[i * 3], g1 = aRgb[i * 3 + 1], b1 = aRgb[i * 3 + 2];
-    const r2 = bRgb[i * 3], g2 = bRgb[i * 3 + 1], b2 = bRgb[i * 3 + 2];
-    if (r1 + g1 + b1 > 15) nonBlack = true;
+    const at = cells[i] * 3;
+    const r1 = aRgb[at], g1 = aRgb[at + 1], b1 = aRgb[at + 2];
+    const r2 = bRgb[at], g2 = bRgb[at + 1], b2 = bRgb[at + 2];
     const dr = (Math.abs(r1 - r2) + Math.abs(g1 - g2) + Math.abs(b1 - b2)) / (3 * 255);
     cRgb[i] = dr;
     sumRgb += dr;
@@ -1747,21 +1807,23 @@ async function scoreAgainstTruth(
     const bRgb = bfb?.rgb_80x45 ?? null;
 
     if (sGrid && isScreen(scName)) {
-      const cmp = bRgb ? compareColor80x45(bRgb, sGrid.rgb) : null;
+      const cmp = bRgb ? compareColor80x45(bRgb, sGrid.rgb, ownCells(scName)) : null;
       const okColor = Boolean(gpuReady && cmp && cmp.nonBlack);
       const fineRec = typeof bfb?.fine_rec === "number" ? bfb.fine_rec : null;
       const fineMin = typeof bfb?.fine_min_cell === "number" ? bfb.fine_min_cell : null;
       const fineOk = Boolean(okColor && fineRec !== null && (1 - fineRec) <= LENIENCIES.fine_1x1_recall.tol);
       const whyFine = fineOk ? why : `${why} [fine_rec=${fineRec?.toFixed(4) ?? "none"}<0.72]`;
-      add("framebuffer_color", `${scName}.rgb_80x45_mae`,
-        fineOk && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
-        `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${whyFine}`);
-      add("framebuffer_color", `${scName}.rgb_80x45_p99`,
-        okColor && cmp!.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol,
-        `p99=${cmp?.rgbP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_p99.tol})${why}`);
-      add("framebuffer_color", `${scName}.rgb_80x45_corr`,
-        fineOk && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
-        `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${whyFine}`);
+      if (hasFaces(scName)) {
+        add("framebuffer_color", `${scName}.rgb_80x45_mae`,
+          fineOk && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
+          `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${whyFine}`);
+        add("framebuffer_color", `${scName}.rgb_80x45_p99`,
+          okColor && cmp!.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol,
+          `p99=${cmp?.rgbP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_p99.tol})${why}`);
+        add("framebuffer_color", `${scName}.rgb_80x45_corr`,
+          fineOk && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
+          `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${whyFine}`);
+      }
       add("framebuffer_color", `${scName}.fine_1x1_recall`,
         fineOk,
         `fine_rec=${fineRec?.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fine_1x1_recall.tol).toFixed(2)})${why}`);
@@ -1784,21 +1846,23 @@ async function scoreAgainstTruth(
     const bfb = spy?.fb ?? null;
     const bRgb = bfb?.rgb_80x45 ?? null;
     if (sGrid && isScreen(scName)) {
-      const cmp = bRgb ? compareColor80x45(bRgb, sGrid.rgb) : null;
+      const cmp = bRgb ? compareColor80x45(bRgb, sGrid.rgb, ownCells(scName)) : null;
       const okColor = Boolean(gpuReady && cmp && cmp.nonBlack);
       const fineRec = typeof bfb?.fine_rec === "number" ? bfb.fine_rec : null;
       const fineMin = typeof bfb?.fine_min_cell === "number" ? bfb.fine_min_cell : null;
       const fineOk = Boolean(okColor && fineRec !== null && (1 - fineRec) <= LENIENCIES.fine_1x1_recall.tol);
       const whyFine = fineOk ? why : `${why} [fine_rec=${fineRec?.toFixed(4) ?? "none"}<0.72]`;
-      add("framebuffer_color", `${scName}.rgb_80x45_mae`,
-        fineOk && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
-        `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${whyFine}`);
-      add("framebuffer_color", `${scName}.rgb_80x45_p99`,
-        okColor && cmp!.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol,
-        `p99=${cmp?.rgbP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_p99.tol})${why}`);
-      add("framebuffer_color", `${scName}.rgb_80x45_corr`,
-        fineOk && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
-        `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${whyFine}`);
+      if (hasFaces(scName)) {
+        add("framebuffer_color", `${scName}.rgb_80x45_mae`,
+          fineOk && cmp!.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol,
+          `mae=${cmp?.rgbMae.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_mae.tol})${whyFine}`);
+        add("framebuffer_color", `${scName}.rgb_80x45_p99`,
+          okColor && cmp!.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol,
+          `p99=${cmp?.rgbP99.toFixed(4) ?? "none"} (limit=${LENIENCIES.fb_rgb_80x45_p99.tol})${why}`);
+        add("framebuffer_color", `${scName}.rgb_80x45_corr`,
+          fineOk && (1 - cmp!.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol,
+          `r=${cmp?.corr.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fb_rgb_80x45_corr.tol).toFixed(2)})${whyFine}`);
+      }
       add("framebuffer_color", `${scName}.fine_1x1_recall`,
         fineOk,
         `fine_rec=${fineRec?.toFixed(4) ?? "none"} (min=${(1 - LENIENCIES.fine_1x1_recall.tol).toFixed(2)})${why}`);
@@ -2070,6 +2134,7 @@ async function main() {
   if (verifyAcceptance) {
     const gp = loadGridPack(path.join(REC_DIR, truth.grid_pack.file));
     const fpRaw = zlib.gunzipSync(Buffer.from(fs.readFileSync(path.join(REC_DIR, truth.fine_pack.file), "utf8").trim(), "base64"));
+    const rawPoints = new Map<string, Buffer>();
     const fineCellsByScene = new Map<string, Map<number, { dxy: number; r: number; g: number; b: number }[]>>();
     {
       let p = 0;
@@ -2079,6 +2144,7 @@ async function main() {
         const plen = fpRaw.readUInt32LE(p + 2); p += 6;
         const nm = fpRaw.subarray(p, p + nlen).toString("utf8"); p += nlen;
         const end = p + plen;
+        rawPoints.set(nm, fpRaw.subarray(p, end));
         const ncells = fpRaw.readUInt16LE(p); p += 2;
         const cmap = new Map<number, { dxy: number; r: number; g: number; b: number }[]>();
         for (let ci = 0; ci < ncells && p + 3 <= end; ci++) {
@@ -2093,6 +2159,18 @@ async function main() {
         fineCellsByScene.set(nm, cmap);
       }
     }
+    /** Those of a scene's points that are vanilla's own. */
+    const judgedCells = (n: string) => {
+      const points = ownPoints(n, rawPoints.get(n)!);
+      const cells = new Map<number, { dxy: number; r: number; g: number; b: number }[]>();
+      for (let p = 2; p < points.length; ) {
+        const [cx, cy, pn] = [points[p++], points[p++], points[p++]];
+        const pts = [];
+        for (let k = 0; k < pn; k++, p += 4) pts.push({ dxy: points[p], r: points[p + 1], g: points[p + 2], b: points[p + 3] });
+        cells.set((cy << 8) | cx, pts);
+      }
+      return cells;
+    };
     const compareFinePacks = (aMap: Map<number, { dxy: number; r: number; g: number; b: number }[]>, bMap: Map<number, { dxy: number; r: number; g: number; b: number }[]>) => {
       let minRec = 1.0, totHit = 0, totN = 0;
       for (const [ckey, apts] of aMap) {
@@ -2118,13 +2196,13 @@ async function main() {
     let selfPass = 0, selfTotal = 0;
     for (const n of names) {
       const g = gp.get(n)!;
-      const c = compareColor80x45(g.rgb, g.rgb);
-      const fm = fineCellsByScene.get(n)!;
+      const c = compareColor80x45(g.rgb, g.rgb, ownCells(n));
+      const fm = judgedCells(n);
       const fself = compareFinePacks(fm, fm);
-      selfTotal += 5;
-      if (c.nonBlack && c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol) selfPass++;
-      if (c.nonBlack && c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol) selfPass++;
-      if (c.nonBlack && (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol) selfPass++;
+      selfTotal += hasFaces(n) ? 5 : 2;
+      if (hasFaces(n) && c.nonBlack && c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol) selfPass++;
+      if (hasFaces(n) && c.nonBlack && c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol) selfPass++;
+      if (hasFaces(n) && c.nonBlack && (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol) selfPass++;
       if (c.nonBlack && (1 - fself.rec) <= LENIENCIES.fine_1x1_recall.tol) selfPass++;
       if (c.nonBlack && (1 - fself.minCell) <= LENIENCIES.fine_1x1_cell_min.tol) selfPass++;
     }
@@ -2132,23 +2210,25 @@ async function main() {
     const crossFails: string[] = [];
     let totalPairs = 0;
     for (let i = 0; i < names.length; i++) {
-      for (let j = i + 1; j < names.length; j++) {
+      const cells = ownCells(names[i]), fa = judgedCells(names[i]);
+      for (let j = 0; j < names.length; j++) {
+        if (i === j) continue;
         totalPairs++;
         const a = gp.get(names[i])!;
         const b = gp.get(names[j])!;
-        const c = compareColor80x45(a.rgb, b.rgb);
+        const c = compareColor80x45(a.rgb, b.rgb, cells);
         let allPass =
           c.nonBlack &&
-          c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol &&
-          c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol &&
-          (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol;
+          (!hasFaces(names[i]) ||
+            (c.rgbMae <= LENIENCIES.fb_rgb_80x45_mae.tol &&
+              c.rgbP99 <= LENIENCIES.fb_rgb_80x45_p99.tol &&
+              (1 - c.corr) <= LENIENCIES.fb_rgb_80x45_corr.tol));
         if (allPass) {
-          const fa = fineCellsByScene.get(names[i])!;
           const fb = fineCellsByScene.get(names[j])!;
           const fcmp = compareFinePacks(fa, fb);
           allPass = (1 - fcmp.rec) <= LENIENCIES.fine_1x1_recall.tol && (1 - fcmp.minCell) <= LENIENCIES.fine_1x1_cell_min.tol;
         }
-        if (allPass) crossFails.push(`${names[i]} <-> ${names[j]}`);
+        if (allPass) crossFails.push(`${names[j]} passes as ${names[i]}`);
       }
     }
     const el = ((Date.now() - t0) / 1000).toFixed(2);
