@@ -1,0 +1,115 @@
+/// Screens that tell or ask something: following a link, the multiplayer warning, a server's links and
+/// required resource pack, backups, running out of memory, credits and the like.
+/// @derived net/minecraft/client/gui/screens/ConfirmLinkScreen & NoticeWithLinkScreen & BackupConfirmScreen & OutOfMemoryScreen & net/minecraft/client/gui/screens/multiplayer/SafetyScreen & net/minecraft/client/gui/screens/ServerLinksScreen & CreditsAndAttributionScreen
+namespace voxel_client
+
+pub fn is_notice_screen(name: str) -> bool {
+    name == "ConfirmLinkScreen" || name == "NoticeWithLinkScreen" || name == "BackupConfirmScreen"
+        || name == "OutOfMemoryScreen" || name == "SafetyScreen" || name == "ServerLinksScreen"
+        || name == "ClientCommonPacketListenerImpl$$PackConfirmScreen" || name == "CreditsAndAttributionScreen"
+        || name == "AbstractReportScreen$$DiscardReportWarningScreen" || name == "ConfirmExperimentalFeaturesScreen"
+}
+
+priv fn given(words: [str], i: u64) -> str {
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+priv fn press(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, text: str, action: u8) {
+    out.push(UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), action })
+}
+
+priv fn middle(mut out: Vec<UiWidget>, y: i32, gui_w: i32, text: str) {
+    out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y, w: gui_w, h: 9, text: text.clone() })
+}
+
+/// `text` wrapped to `width` and centred, a line every 9 pixels from `y`.
+priv fn paragraph(mut out: Vec<UiWidget>, y: i32, gui_w: i32, width: i32, text: str, reg: BakedRegistry) {
+    let lines = wrap_lines(text, width, reg)
+    for i in 0u64..lines.len() { middle(mut out, y + i.to_u32().to_i32() * 9, gui_w, lines[i]) }
+}
+
+priv fn box_fill(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, h: i32) {
+    out.push(UiWidget { kind: WIDGET_FILL, x, y, w, h, text: "" })
+}
+
+/// A tick box with its label to the right.
+priv fn tick_box(mut out: Vec<UiWidget>, x: i32, y: i32, text: str) {
+    out.push(UiWidget { kind: WIDGET_CHECKBOX, x, y, w: 17, h: 17, text: "" })
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: x + 21, y: y + 4, w: 0, h: 9, text: text.clone(), value: 224.0f32 / 255.0f32 })
+}
+
+/// The widgets of a notice, from the texts its constructor is handed; `.None` for any other screen.
+pub fn notice_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    if !is_notice_screen(name) { return .None }
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    if name == "ConfirmLinkScreen" {
+        middle(mut out, 80, gui_w, given(words, 0u64))
+        paragraph(mut out, 100, gui_w, gui_w - 50, given(words, 1u64), reg)
+        press(mut out, cx - 155, 156, 100, ui_lang(reg, "chat.link.open"), ACTION_NONE)
+        press(mut out, cx - 50, 156, 100, ui_lang(reg, "chat.copy"), ACTION_NONE)
+        let no = if words.len() > 3u64 { given(words, 3u64) } else { ui_lang(reg, "gui.cancel") }
+        press(mut out, cx + 55, 156, 100, no, ACTION_DONE)
+    } else if name == "NoticeWithLinkScreen" {
+        out.push(layout_title(146, gui_w, given(words, 0u64), reg))
+        paragraph(mut out, 165, gui_w, gui_w - 50, given(words, 1u64), reg)
+        press(mut out, cx - 186, 193, 120, ui_lang(reg, "chat.link.open"), ACTION_NONE)
+        press(mut out, cx - 61, 193, 120, ui_lang(reg, "gui.copy_link_to_clipboard"), ACTION_NONE)
+        press(mut out, cx + 64, 193, 120, ui_lang(reg, "gui.back"), ACTION_DONE)
+    } else if name == "BackupConfirmScreen" {
+        press(mut out, cx - 155, 127, 150, ui_lang(reg, "selectWorld.backupJoinConfirmButton"), ACTION_NONE)
+        press(mut out, cx + 5, 127, 150, ui_lang(reg, "selectWorld.backupJoinSkipButton"), ACTION_NONE)
+        press(mut out, cx - 75, 151, 150, ui_lang(reg, "gui.cancel"), ACTION_DONE)
+        tick_box(mut out, cx - 75, 103, ui_lang(reg, "selectWorld.backupEraseCache"))
+        middle(mut out, 50, gui_w, given(words, 0u64))
+        paragraph(mut out, 70, gui_w, gui_w - 50, given(words, 1u64), reg)
+    } else if name == "OutOfMemoryScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "outOfMemory.title"), reg))
+        box_fill(mut out, cx - 153, 59, 306, 107)
+        paragraph(mut out, 63, gui_w, 300, ui_lang(reg, "outOfMemory.message"), reg)
+        press(mut out, cx - 154, gui_h - 26, 150, ui_lang(reg, "gui.toTitle"), ACTION_OPEN)
+        press(mut out, cx + 4, gui_h - 26, 150, ui_lang(reg, "menu.quit"), ACTION_NONE)
+    } else if name == "SafetyScreen" {
+        out.push(layout_title(119, gui_w, "§l${ui_lang(reg, "multiplayerWarning.header")}", reg))
+        box_fill(mut out, 46, 136, 547, 51)
+        let lines = wrap_lines(ui_lang(reg, "multiplayerWarning.message"), 529, reg)
+        for i in 0u64..lines.len() { out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: 58, y: 148 + i.to_u32().to_i32() * 9, w: 0, h: 9, text: lines[i].clone() }) }
+        tick_box(mut out, cx - 88, 195, ui_lang(reg, "multiplayerWarning.check"))
+        press(mut out, cx - 155, 220, 150, ui_lang(reg, "gui.proceed"), ACTION_OPEN)
+        press(mut out, cx + 3, 220, 150, ui_lang(reg, "gui.back"), ACTION_DONE)
+    } else if name == "ServerLinksScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "menu.server_links.title"), reg))
+        // A server names its links; the two here are the kinds every client can name.
+        let kinds = ["known_server_link.report_bug", "known_server_link.website"]
+        for i in 0u64..kinds.len() { out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 155, y: 37 + i.to_u32().to_i32() * 25, w: 310, h: 20, text: ui_lang(reg, kinds[i]), listed: true }) }
+        press(mut out, cx - 100, gui_h - 26, 200, ui_lang(reg, "gui.back"), ACTION_DONE)
+    } else if name == "ClientCommonPacketListenerImpl$$PackConfirmScreen" {
+        press(mut out, cx - 155, 156, 150, ui_lang(reg, "gui.proceed"), ACTION_NONE)
+        press(mut out, cx + 5, 156, 150, ui_lang(reg, "menu.disconnect"), ACTION_DISCONNECT)
+        middle(mut out, 80, gui_w, ui_lang(reg, "multiplayer.requiredTexturePrompt.line1"))
+        middle(mut out, 100, gui_w, "§e§l${ui_lang(reg, "multiplayer.requiredTexturePrompt.line2")}")
+        middle(mut out, 118, gui_w, "Message from server:")
+        middle(mut out, 127, gui_w, given(words, 0u64))
+    } else if name == "CreditsAndAttributionScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "credits_and_attribution.screen.title"), reg))
+        let buttons = ["credits", "attribution", "licenses"]
+        for i in 0u64..buttons.len() { press(mut out, cx - 105, 63 + i.to_u32().to_i32() * 28, 210, ui_lang(reg, "credits_and_attribution.button.${buttons[i]}"), ACTION_NONE) }
+        press(mut out, cx - 100, gui_h - 26, 200, ui_lang(reg, "gui.done"), ACTION_DONE)
+    } else if name == "AbstractReportScreen$$DiscardReportWarningScreen" {
+        out.push(layout_title(122, gui_w, "§l${ui_lang(reg, "gui.abuseReport.discard.title")}", reg))
+        box_fill(mut out, cx - 153, 139, 305, 42)
+        // This one's text starts every line at the box's left.
+        let lines = wrap_lines(ui_lang(reg, "gui.abuseReport.discard.content"), 300, reg)
+        for i in 0u64..lines.len() { out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx - 141, y: 151 + i.to_u32().to_i32() * 9, w: 0, h: 9, text: lines[i].clone() }) }
+        press(mut out, cx - 154, 189, 150, ui_lang(reg, "gui.abuseReport.discard.return"), ACTION_DONE)
+        press(mut out, cx + 4, 189, 150, ui_lang(reg, "gui.abuseReport.discard.draft"), ACTION_NONE)
+        press(mut out, cx - 75, 217, 150, ui_lang(reg, "gui.abuseReport.discard.discard"), ACTION_DONE)
+    } else {
+        out.push(layout_title(107, gui_w, ui_lang(reg, "selectWorld.experimental.title"), reg))
+        paragraph(mut out, 136, gui_w, 308, ui_lang(reg, "selectWorld.experimental.message"), reg)
+        press(mut out, cx - 50, 192, 100, ui_lang(reg, "selectWorld.experimental.details"), ACTION_NONE)
+        press(mut out, cx - 155, 232, 150, ui_lang(reg, "gui.proceed"), ACTION_NONE)
+        press(mut out, cx + 5, 232, 150, ui_lang(reg, "gui.back"), ACTION_DONE)
+    }
+    .Some(out)
+}
