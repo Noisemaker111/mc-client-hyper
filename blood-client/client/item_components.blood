@@ -1,0 +1,391 @@
+/// An item stack as a server sends it: its item, its count, and every data component on it. Components differ in length and
+/// carry none, so one this client could not read would lose the whole window; each is read, and what shows is kept.
+namespace voxel_client
+
+/// `MobEffect.getColor` of every effect in registry order.
+/// @derived net/minecraft/world/effect/MobEffects
+priv const EFFECT_COLOURS: [u32; 39] = [
+    0x33ebffu32, 0x8bafe0u32, 0xd9c043u32, 0x4a4217u32, 0xffc700u32, 0xf82423u32, 0xa9656au32, 0xfdff84u32, 0x551d4au32, 0xcd5cabu32,
+    0x9146f0u32, 0xff9900u32, 0x98dac0u32, 0xf6f6f6u32, 0x1f1f23u32, 0xc2ff66u32, 0x587653u32, 0x484d48u32, 0x87a363u32, 0x736156u32,
+    0xf87d23u32, 0x2552a5u32, 0xf82423u32, 0x94a061u32, 0xceffffu32, 0x59c106u32, 0xc0a44du32, 0xf3cfb9u32, 0x1dc2d1u32, 0x88a3beu32,
+    0x0b6138u32, 0x44ff44u32, 0x292721u32, 0x16a6a6u32, 0xde4058u32, 0xbdc9ffu32, 0x78695au32, 0x99ffa3u32, 0x8c9b8cu32,
+]
+
+/// The effects of every potion in registry order: up to two of an effect's id and amplifier, -1 for none.
+/// @derived net/minecraft/world/item/alchemy/Potions
+priv const POTION_EFFECTS: [(i32, i32, i32, i32); 46] = [
+    (-1, 0, -1, 0), (-1, 0, -1, 0), (-1, 0, -1, 0), (-1, 0, -1, 0), (15, 0, -1, 0), (15, 0, -1, 0), (13, 0, -1, 0), (13, 0, -1, 0),
+    (7, 0, -1, 0), (7, 0, -1, 0), (7, 1, -1, 0), (11, 0, -1, 0), (11, 0, -1, 0), (0, 0, -1, 0), (0, 0, -1, 0), (0, 1, -1, 0),
+    (1, 0, -1, 0), (1, 0, -1, 0), (1, 3, -1, 0), (1, 3, 10, 2), (1, 3, 10, 2), (1, 5, 10, 3), (12, 0, -1, 0), (12, 0, -1, 0),
+    (5, 0, -1, 0), (5, 1, -1, 0), (6, 0, -1, 0), (6, 1, -1, 0), (18, 0, -1, 0), (18, 0, -1, 0), (18, 1, -1, 0), (9, 0, -1, 0),
+    (9, 0, -1, 0), (9, 1, -1, 0), (4, 0, -1, 0), (4, 0, -1, 0), (4, 1, -1, 0), (17, 0, -1, 0), (17, 0, -1, 0), (25, 0, -1, 0),
+    (27, 0, -1, 0), (27, 0, -1, 0), (35, 0, -1, 0), (36, 0, -1, 0), (37, 0, -1, 0), (38, 0, -1, 0),
+]
+
+/// Colours mixed by weight.
+priv struct Mixed {
+    r: u32
+    g: u32
+    b: u32
+    parts: u32
+}
+
+priv fn Mixed.add(mut m: Mixed, rgb: u32, parts: u32) {
+    m.r += ((rgb >> 16u32) & 255u32) * parts
+    m.g += ((rgb >> 8u32) & 255u32) * parts
+    m.b += (rgb & 255u32) * parts
+    m.parts += parts
+}
+
+/// The mean of what was mixed, or -1 of nothing.
+priv fn Mixed.colour(m: Mixed) -> i32 {
+    if m.parts == 0u32 { return -1 }
+    (((m.r / m.parts) << 16u32) | ((m.g / m.parts) << 8u32) | (m.b / m.parts)).to_i32()
+}
+
+priv fn Mixed.add_effect(mut m: Mixed, effect: i32, amplifier: i32) {
+    if effect < 0 || effect.to_u64() >= EFFECT_COLOURS.len() || amplifier < 0 { return }
+    m.add(EFFECT_COLOURS[effect.to_u64()], amplifier.to_u32() + 1u32)
+}
+
+/// Reads on through a packet; once something in it makes no sense, `bad` stays set and nothing more is read.
+priv struct Wire {
+    buf: [u8]
+    at: u64
+    bad: bool
+}
+
+priv fn Wire.varint(mut w: Wire) -> i32 {
+    if w.bad { return 0 }
+    let .Ok((v, next)) = try mc_read_varint(w.buf, w.at) else { w.bad = true; return 0 }
+    w.at = next
+    v
+}
+
+/// How many of something follow.
+priv fn Wire.count(mut w: Wire) -> u64 {
+    let n = w.varint()
+    if n < 0 || n > 65_536 { w.bad = true; return 0u64 }
+    n.to_u64()
+}
+
+priv fn Wire.pass(mut w: Wire, bytes: u64) {
+    if w.bad || w.at + bytes > w.buf.len() { w.bad = true; return }
+    w.at += bytes
+}
+
+priv fn Wire.flag(mut w: Wire) -> bool {
+    w.pass(1u64)
+    !w.bad && w.buf[w.at - 1u64] != 0u8
+}
+
+priv fn Wire.int(mut w: Wire) -> u32 {
+    w.pass(4u64)
+    if w.bad { return 0u32 }
+    let p = w.at - 4u64
+    (w.buf[p].to_u32() << 24u32) | (w.buf[p + 1u64].to_u32() << 16u32) | (w.buf[p + 2u64].to_u32() << 8u32) | w.buf[p + 3u64].to_u32()
+}
+
+priv fn Wire.text(mut w: Wire) {
+    let n = w.count()
+    w.pass(n)
+}
+
+priv fn Wire.nbt(mut w: Wire) {
+    if w.bad { return }
+    let .Ok(next) = try skip_network_nbt(w.buf, w.at) else { w.bad = true; return }
+    w.at = next
+}
+
+/// @derived net/minecraft/sounds/SoundEvent
+priv fn Wire.sound(mut w: Wire) {
+    if w.varint() != 0 { return }
+    w.text()
+    if w.flag() { w.pass(4u64) }
+}
+
+/// Some blocks: a tag's name, or each one's id.
+/// @derived net/minecraft/network/codec/ByteBufCodecs.holderSet
+priv fn Wire.blocks(mut w: Wire) {
+    let n = w.count()
+    if n == 0u64 { w.text(); return }
+    for _ in 1u64..n {
+        let _ = w.varint()
+        if w.bad { return }
+    }
+}
+
+/// An effect's strength, length and flags, and those of the one it hides; the first one's strength, or -1 when it does not show.
+/// @derived net/minecraft/world/effect/MobEffectInstance$Details
+priv fn Wire.effect_details(mut w: Wire) -> i32 {
+    let first = w.varint()
+    let _ = w.varint()
+    let _ = w.flag()
+    let shows = w.flag()
+    let _ = w.flag()
+    while w.flag() {
+        let _ = w.varint()
+        let _ = w.varint()
+        w.pass(3u64)
+    }
+    if shows { first } else { -1 }
+}
+
+/// A firework's burst; its first colours are mixed evenly into `colours`.
+/// @derived net/minecraft/world/item/component/FireworkExplosion
+priv fn Wire.explosion(mut w: Wire, mut colours: Mixed) {
+    let _ = w.varint()
+    let n = w.count()
+    for _ in 0u64..n {
+        let c = w.int()
+        if w.bad { return }
+        colours.add(c, 1u32)
+    }
+    let fades = w.count()
+    w.pass(fades * 4u64)
+    w.pass(2u64)
+}
+
+/// @derived net/minecraft/world/item/component/BlockItemStateProperties
+priv fn Wire.block_state(mut w: Wire, mut stack: ContainerSlotItem) {
+    let n = w.count()
+    for _ in 0u64..n {
+        let key_len = w.count()
+        let key = w.at
+        w.pass(key_len)
+        let len = w.count()
+        let from = w.at
+        w.pass(len)
+        if w.bad { return }
+        if key_len != 5u64 || w.buf[key] != 108u8 || w.buf[key + 1u64] != 101u8 || w.buf[key + 2u64] != 118u8 { continue }
+        let level: i32 = 0
+        for i in from..from + len { level = level * 10 + (w.buf[i].to_i32() - 48) }
+        stack.level = level
+    }
+}
+
+/// @derived net/minecraft/world/item/alchemy/PotionContents.getColor
+priv fn Wire.potion_contents(mut w: Wire, mut stack: ContainerSlotItem) {
+    let mixed = Mixed { r: 0u32, g: 0u32, b: 0u32, parts: 0u32 }
+    if w.flag() {
+        let id = w.varint()
+        stack.potion = id + 1
+        if id >= 0 && id.to_u64() < POTION_EFFECTS.len() {
+            let e = POTION_EFFECTS[id.to_u64()]
+            mixed.add_effect(e.0, e.1)
+            mixed.add_effect(e.2, e.3)
+        }
+    }
+    let own = -1
+    if w.flag() { own = (w.int() & 0xff_ffffu32).to_i32() }
+    let n = w.count()
+    for _ in 0u64..n {
+        let effect = w.varint()
+        let amplifier = w.effect_details()
+        if w.bad { return }
+        mixed.add_effect(effect, amplifier)
+    }
+    stack.tint = if own >= 0 { own } else { mixed.colour() }
+}
+
+/// Reads the component `id`, keeping what shows.
+/// @derived net/minecraft/core/component/DataComponents
+priv fn Wire.component(mut w: Wire, id: i32, mut stack: ContainerSlotItem, depth: u32) {
+    match id {
+        // max_stack_size, max_damage, damage, rarity, custom_model_data, repair_cost, map_id, map_post_processing, ominous_bottle_amplifier, base_color
+        1 => { let _ = w.varint() }
+        2 => { stack.max_damage = w.varint() }
+        3 => { stack.damage = w.varint() }
+        8 => { let _ = w.varint() }
+        13 => { let _ = w.varint() }
+        16 => { let _ = w.varint() }
+        26 => { let _ = w.varint() }
+        28 => { let _ = w.varint() }
+        41 => { let _ = w.varint() }
+        50 => { let _ = w.varint() }
+        4 => w.pass(1u64), // unbreakable
+        7 => { let n = w.count(); for _ in 0u64..n { w.nbt(); if w.bad { return } } } // lore
+        9 => { // enchantments
+            let n = w.count()
+            if n > 0u64 { stack.enchanted = true }
+            for _ in 0u64..n { let _ = w.varint(); let _ = w.varint(); if w.bad { return } }
+            w.pass(1u64)
+        }
+        23 => { // stored_enchantments
+            let n = w.count()
+            for _ in 0u64..n { let _ = w.varint(); let _ = w.varint(); if w.bad { return } }
+            w.pass(1u64)
+        }
+        10 => w.block_predicates(), // can_place_on
+        11 => w.block_predicates(), // can_break
+        12 => { // attribute_modifiers
+            let n = w.count()
+            for _ in 0u64..n {
+                let _ = w.varint()
+                w.text()
+                w.pass(8u64)
+                let _ = w.varint()
+                let _ = w.varint()
+                if w.bad { return }
+            }
+            w.pass(1u64)
+        }
+        14 => {} // hide_additional_tooltip
+        15 => {} // hide_tooltip
+        17 => {} // creative_slot_lock
+        21 => {} // fire_resistant
+        18 => { stack.glint = if w.flag() { 1i8 } else { 0i8 } } // enchantment_glint_override
+        20 => { // food
+            let _ = w.varint()
+            w.pass(9u64)
+            if w.flag() { let _ = w.stack(depth + 1u32) }
+            let n = w.count()
+            for _ in 0u64..n { let _ = w.varint(); let _ = w.effect_details(); w.pass(4u64); if w.bad { return } }
+        }
+        22 => { // tool
+            let n = w.count()
+            for _ in 0u64..n {
+                w.blocks()
+                if w.flag() { w.pass(4u64) }
+                if w.flag() { w.pass(1u64) }
+                if w.bad { return }
+            }
+            w.pass(4u64)
+            let _ = w.varint()
+        }
+        24 => { stack.dye = (w.int() & 0xff_ffffu32).to_i32(); w.pass(1u64) } // dyed_color
+        25 => { stack.tint = (w.int() & 0xff_ffffu32).to_i32() } // map_color
+        29 => { // charged_projectiles
+            let n = w.count()
+            for i in 0u64..n {
+                let shot = w.stack(depth + 1u32)
+                if w.bad { return }
+                if shot.item_id == ITEM_ID_FIREWORK_ROCKET { stack.charged = 2u8 } else if i == 0u64 { stack.charged = 1u8 }
+            }
+        }
+        30 => { // bundle_contents
+            let n = w.count()
+            stack.filled = n > 0u64
+            for _ in 0u64..n { let _ = w.stack(depth + 1u32); if w.bad { return } }
+        }
+        31 => w.potion_contents(mut stack),
+        32 => { let n = w.count(); for _ in 0u64..n { let _ = w.varint(); let _ = w.varint(); if w.bad { return } } } // suspicious_stew_effects
+        33 => { let n = w.count(); for _ in 0u64..n { w.text(); if w.flag() { w.text() }; if w.bad { return } } } // writable_book_content
+        34 => { // written_book_content
+            w.text()
+            if w.flag() { w.text() }
+            w.text()
+            let _ = w.varint()
+            let n = w.count()
+            for _ in 0u64..n { w.nbt(); if w.flag() { w.nbt() }; if w.bad { return } }
+            w.pass(1u64)
+        }
+        35 => { // trim: its material, its pattern
+            if w.varint() == 0 {
+                w.text()
+                let _ = w.varint()
+                w.pass(4u64)
+                let n = w.count()
+                for _ in 0u64..n { let _ = w.varint(); w.text(); if w.bad { return } }
+                w.nbt()
+            }
+            if w.varint() == 0 { w.text(); let _ = w.varint(); w.nbt(); w.pass(1u64) }
+            w.pass(1u64)
+        }
+        40 => { if w.varint() == 0 { w.sound(); let _ = w.varint(); w.pass(4u64) } } // instrument
+        42 => { // jukebox_playable: a song, or its name
+            if w.flag() {
+                if w.varint() == 0 { w.sound(); w.nbt(); w.pass(4u64); let _ = w.varint() }
+            } else {
+                w.text()
+            }
+            w.pass(1u64)
+        }
+        44 => { if w.flag() { w.text(); w.pass(8u64) }; w.pass(1u64) } // lodestone_tracker
+        45 => { // firework_explosion
+            let mixed = Mixed { r: 0u32, g: 0u32, b: 0u32, parts: 0u32 }
+            w.explosion(mut mixed)
+            stack.tint = mixed.colour()
+        }
+        46 => { // fireworks
+            let mixed = Mixed { r: 0u32, g: 0u32, b: 0u32, parts: 0u32 }
+            let _ = w.varint()
+            let n = w.count()
+            for _ in 0u64..n { w.explosion(mut mixed); if w.bad { return } }
+        }
+        47 => { // profile
+            if w.flag() { w.text() }
+            if w.flag() { w.pass(16u64) }
+            let n = w.count()
+            for _ in 0u64..n { w.text(); w.text(); if w.flag() { w.text() }; if w.bad { return } }
+        }
+        48 => w.text(), // note_block_sound
+        49 => { // banner_patterns
+            let n = w.count()
+            for _ in 0u64..n {
+                if w.varint() == 0 { w.text(); w.text() }
+                let _ = w.varint()
+                if w.bad { return }
+            }
+        }
+        51 => { let n = w.count(); for _ in 0u64..n { let _ = w.varint(); if w.bad { return } } } // pot_decorations
+        52 => { let n = w.count(); for _ in 0u64..n { let _ = w.stack(depth + 1u32); if w.bad { return } } } // container
+        53 => w.block_state(mut stack),
+        54 => { let n = w.count(); for _ in 0u64..n { w.nbt(); let _ = w.varint(); let _ = w.varint(); if w.bad { return } } } // bees
+        // custom_data, custom_name, item_name, map_decorations, debug_stick_state, entity_data, bucket_entity_data and
+        // block_entity_data are NBT, and so is whatever has no format of its own: intangible_projectile, recipes, lock, container_loot.
+        _ => { if id >= 0 && id <= 56 { w.nbt() } else { w.bad = true } }
+    }
+}
+
+/// @derived net/minecraft/world/item/AdventureModePredicate & net/minecraft/advancements/critereon/BlockPredicate
+priv fn Wire.block_predicates(mut w: Wire) {
+    let n = w.count()
+    for _ in 0u64..n {
+        if w.flag() { w.blocks() }
+        if w.flag() {
+            let props = w.count()
+            for _ in 0u64..props {
+                w.text()
+                if w.flag() { w.text() } else {
+                    if w.flag() { w.text() }
+                    if w.flag() { w.text() }
+                }
+                if w.bad { return }
+            }
+        }
+        if w.flag() { w.nbt() }
+        if w.bad { return }
+    }
+    w.pass(1u64)
+}
+
+/// @derived net/minecraft/world/item/ItemStack & net/minecraft/core/component/DataComponentPatch
+priv fn Wire.stack(mut w: Wire, depth: u32) -> ContainerSlotItem {
+    let count = w.varint()
+    if w.bad || count <= 0 || depth > 16u32 {
+        if depth > 16u32 { w.bad = true }
+        return ContainerSlotItem.empty()
+    }
+    let stack = ContainerSlotItem { item_id: w.varint(), count }
+    let added = w.count()
+    let removed = w.count()
+    for _ in 0u64..added {
+        let id = w.varint()
+        w.component(id, mut stack, depth)
+        if w.bad { return ContainerSlotItem.empty() }
+    }
+    for _ in 0u64..removed {
+        let _ = w.varint()
+        if w.bad { return ContainerSlotItem.empty() }
+    }
+    stack
+}
+
+/// One item stack at `pos` of a packet, and where the next thing starts.
+pub fn mc_read_wire_slot_1211(buf: [u8], pos: u64) -> (ContainerSlotItem, u64) fails { NetError } {
+    let w = Wire { buf, at: pos, bad: false }
+    let stack = w.stack(0u32)
+    if w.bad { fail .InvalidData }
+    (stack, w.at)
+}

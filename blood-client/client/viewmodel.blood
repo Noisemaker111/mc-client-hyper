@@ -513,13 +513,13 @@ priv fn push_item_quad(
     mut indices: Vec<u32>,
     p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32), p3: (f32, f32, f32),
     u0: f32, v0: f32, u1: f32, v1: f32,
-    tile_id: u32, face_dir: u32, tint: u32, sky8: u8, blk8: u8,
+    tile_id: u32, face_dir: u32, tint: u32, pass: u8, sky8: u8, blk8: u8,
 ) {
     let s = vanilla_entity_mix_light(p0, p1, p2).to_u32()
     let r = (s * (tint & 255u32) / 255u32).to_u8()
     let g = (s * ((tint >> 8u32) & 255u32) / 255u32).to_u8()
     let b = (s * ((tint >> 16u32) & 255u32) / 255u32).to_u8()
-    push_lit_quad(mut vertices, mut indices, p0, p1, p2, p3, u0, v0, u1, v1, tile_id, face_dir, PASS_CUTOUT, true, false, r, g, b, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+    push_lit_quad(mut vertices, mut indices, p0, p1, p2, p3, u0, v0, u1, v1, tile_id, face_dir, pass, true, false, r, g, b, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
 }
 
 /// A flat item's model, one shape for each of its textures.
@@ -534,20 +534,21 @@ pub fn emit_item_model_generator_mesh(
     mut indices: Vec<u32>,
 ) -> u64 {
     let .Some(layers) = reg.tile_layers.get_view(tile_id) else {
-        return emit_item_layer(pose, tile_id, 0x00ff_ffffu32, sky8, blk8, reg, mut vertices, mut indices)
+        return emit_item_layer(pose, tile_id, 0x00ff_ffffu32, true, sky8, blk8, reg, mut vertices, mut indices)
     }
     let quads: u64 = 0u64
-    for i in 0u64..layers.len() { quads += emit_item_layer(pose, layers[i].0, layers[i].1, sky8, blk8, reg, mut vertices, mut indices) }
+    for i in 0u64..layers.len() { quads += emit_item_layer(pose, layers[i].0, layers[i].1, true, sky8, blk8, reg, mut vertices, mut indices) }
     quads
 }
 
 /// One texture of a flat item: its picture front and back, and a one-pixel-deep wall for every row and column with an
-/// edge in it, reaching from the first such pixel to the last.
+/// edge in it, reaching from the first such pixel to the last. `blended` lets half-clear pixels show what is behind them.
 /// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.processFrames & createSideElements & getSpans
-priv fn emit_item_layer(
+pub fn emit_item_layer(
     pose: Pose4,
     tile_id: u32,
     tint: u32,
+    blended: bool,
     sky8: u8,
     blk8: u8,
     reg: BakedRegistry,
@@ -557,17 +558,18 @@ priv fn emit_item_layer(
     let near: f32 = 7.5f32 / 16.0f32
     let far: f32 = 8.5f32 / 16.0f32
     let quads: u64 = 2u64
+    let pass = if blended && reg.is_see_through_tile(tile_id) { PASS_TRANSLUCENT } else { PASS_CUTOUT }
     push_item_quad(
         mut vertices, mut indices,
         pose.transform_pt(0.0f32, 1.0f32, far), pose.transform_pt(0.0f32, 0.0f32, far),
         pose.transform_pt(1.0f32, 0.0f32, far), pose.transform_pt(1.0f32, 1.0f32, far),
-        0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, tint, sky8, blk8,
+        0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, tint, pass, sky8, blk8,
     )
     push_item_quad(
         mut vertices, mut indices,
         pose.transform_pt(1.0f32, 1.0f32, near), pose.transform_pt(1.0f32, 0.0f32, near),
         pose.transform_pt(0.0f32, 0.0f32, near), pose.transform_pt(0.0f32, 1.0f32, near),
-        1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, tint, sky8, blk8,
+        1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, tint, pass, sky8, blk8,
     )
     if !reg.has_tile_mask(tile_id) { return quads }
     let step: f32 = 1.0f32 / 16.0f32
@@ -611,27 +613,12 @@ priv fn emit_item_layer(
                 mut vertices, mut indices,
                 pose.transform_pt(a.0, a.1, a.2), pose.transform_pt(b.0, b.1, b.2),
                 pose.transform_pt(c.0, c.1, c.2), pose.transform_pt(d.0, d.1, d.2),
-                (if flat { lo.0 } else { hi.0 }), lo.1, (if flat { hi.0 } else { lo.0 }), hi.1, tile_id, side.to_u32(), tint, sky8, blk8,
+                (if flat { lo.0 } else { hi.0 }), lo.1, (if flat { hi.0 } else { lo.0 }), hi.1, tile_id, side.to_u32(), tint, pass, sky8, blk8,
             )
             quads += 1u64
         }
     }
     quads
-}
-
-/// Right-hand swing attack rotation (`ItemInHandRenderer.applyItemArmAttackTransform(RIGHT, p)`).
-/// @derived net/minecraft/client/renderer/ItemInHandRenderer.applyItemArmAttackTransform
-priv fn apply_item_arm_attack_transform_right(pose: Pose4, sp: f32) -> Pose4 {
-    if sp <= 0.0001f32 { return pose }
-    let pi: f32 = 3.14159265f32
-    let d2r: f32 = 0.0174532925f32
-    let f = std.f32.sin(sp * sp * pi)
-    let f1 = std.f32.sin(std.f32.sqrt(sp) * pi)
-    pose
-        .mul(Pose4.rot_y((45.0f32 + f * -20.0f32) * d2r))
-        .mul(Pose4.rot_z((f1 * -20.0f32) * d2r))
-        .mul(Pose4.rot_x((f1 * -80.0f32) * d2r))
-        .mul(Pose4.rot_y(-45.0f32 * d2r))
 }
 
 /// Camera walk-bob translation (`GameRenderer.bobView`).
@@ -642,39 +629,26 @@ pub fn apply_walk_bob_offset(pose: Pose4, walk_bob_phase: f32, walk_bob_amp: f32
     pose.mul(Pose4.translation(bob_x, bob_y, 0.0f32))
 }
 
-/// Computes the exact Vanilla 1.21.1 first-person empty right arm `Pose4` from
-/// `ItemInHandRenderer.renderPlayerArm` + `PlayerModel.rightArm` pivot `(-5/16, 2/16, 0)`
-/// + `PlayerRenderer.renderHand` -> `HumanoidModel.setupAnim(..., 0)` -> `AnimationUtils.bobModelPart` (`zRot = +0.10 rad`).
-/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderPlayerArm & net/minecraft/client/model/AnimationUtils.bobModelPart
-priv fn apply_empty_arm_orientation(pose: Pose4, swing_progress: f32) -> Pose4 {
+/// Where a bare arm hangs in the view, `raised` of the way up and `swing` through its swing.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderPlayerArm
+pub fn Pose4.player_arm(pose: Pose4, left: bool, raised: f32, swing: f32) -> Pose4 {
     let d2r: f32 = 0.0174532925f32
-    let p = pose
-        .mul(Pose4.translation(0.64000005f32, -0.6f32, -0.71999997f32))
-        .mul(Pose4.rot_y(45.0f32 * d2r))
-        .mul(Pose4.translation(-1.0f32, 3.6f32, 3.5f32))
-        .mul(Pose4.rot_z(120.0f32 * d2r))
+    let pi: f32 = 3.14159265f32
+    let i: f32 = if left { -1.0f32 } else { 1.0f32 }
+    let root = std.f32.sqrt(swing)
+    pose.mul(Pose4.translation(
+            i * (-0.3f32 * std.f32.sin(root * pi) + 0.64000005f32),
+            0.4f32 * std.f32.sin(root * pi * 2.0f32) - 0.6f32 - 0.6f32 * (1.0f32 - raised),
+            -0.4f32 * std.f32.sin(swing * pi) - 0.71999997f32,
+        ))
+        .mul(Pose4.rot_y(i * 45.0f32 * d2r))
+        .mul(Pose4.rot_y(i * std.f32.sin(root * pi) * 70.0f32 * d2r))
+        .mul(Pose4.rot_z(i * std.f32.sin(swing * swing * pi) * -20.0f32 * d2r))
+        .mul(Pose4.translation(i * -1.0f32, 3.6f32, 3.5f32))
+        .mul(Pose4.rot_z(i * 120.0f32 * d2r))
         .mul(Pose4.rot_x(200.0f32 * d2r))
-        .mul(Pose4.rot_y(-135.0f32 * d2r))
-        .mul(Pose4.translation(5.6f32, 0.0f32, 0.0f32))
-        .mul(Pose4.translation(-5.0f32 / 16.0f32, 2.0f32 / 16.0f32, 0.0f32))
-        .mul(Pose4.rot_z(0.10f32))
-    if swing_progress > 0.001f32 {
-        return apply_item_arm_attack_transform_right(p, swing_progress)
-    }
-    p
-}
-
-/// Converts a pixel sub-rect `(px0, py0, px1, py1)` inside `steve.png` to normalized full-atlas UVs.
-/// @derived assets/minecraft/textures/entity/player/wide/steve.png
-priv fn steve_atlas_uv(px0: u32, py0: u32, px1: u32, py1: u32) -> (f32, f32, f32, f32) {
-    let aw = ATLAS_WIDTH.to_f32()
-    let ah = ATLAS_HEIGHT.to_f32()
-    (
-        (ENTITY_SHEET_STEVE_X + px0).to_f32() / aw,
-        (ENTITY_SHEET_STEVE_Y + py0).to_f32() / ah,
-        (ENTITY_SHEET_STEVE_X + px1).to_f32() / aw,
-        (ENTITY_SHEET_STEVE_Y + py1).to_f32() / ah,
-    )
+        .mul(Pose4.rot_y(i * -135.0f32 * d2r))
+        .mul(Pose4.translation(i * 5.6f32, 0.0f32, 0.0f32))
 }
 
 /// Exact Vanilla 1.21.1 `DefaultPlayerSkin.get(UUID)` index (`Math.floorMod(uuid.hashCode(), 18)`).
@@ -763,6 +737,12 @@ pub fn vanilla_entity_mix_light_f32(v0: (f32, f32, f32), v1: (f32, f32, f32), v2
         e1z * e2x - e1x * e2z,
         e1x * e2y - e1y * e2x,
     ).normalize_or_zero()
+    entity_light_of_normal(n)
+}
+
+/// The same for a normal that is not its quad's own: a baked block face carries the direction it counts as facing.
+/// @derived com/mojang/blaze3d/vertex/VertexConsumer.putBulkData & assets/minecraft/shaders/include/light.glsl
+pub fn entity_light_of_normal(n: math.Vec3) -> f32 {
     // `Lighting.DIFFUSE_LIGHT_0 = normalize(0.2, 1.0, -0.7)`, `DIFFUSE_LIGHT_1 = normalize(-0.2, 1.0, 0.7)`
     let l0x: f32 = 0.16169041f32
     let l0y: f32 = 0.80845208f32
@@ -809,92 +789,18 @@ priv fn vanilla_entity_mix_light(v0: (f32, f32, f32), v1: (f32, f32, f32), v2: (
     if s > 255u32 { 255u8 } else { s.to_u8() }
 }
 
-priv fn emit_player_arm_cuboid(
-    mut vertices: Vec<Vertex>,
-    mut indices: Vec<u32>,
-    pose: Pose4,
-    x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32,
-    uw: u32,
-    vbase: u32,
-    pass_id: u8,
-    sky8: u8,
-    blk8: u8,
-) {
-    let p000 = pose.transform_pt(x0, y0, z0)
-    let p001 = pose.transform_pt(x0, y0, z1)
-    let p010 = pose.transform_pt(x0, y1, z0)
-    let p011 = pose.transform_pt(x0, y1, z1)
-    let p100 = pose.transform_pt(x1, y0, z0)
-    let p101 = pose.transform_pt(x1, y0, z1)
-    let p110 = pose.transform_pt(x1, y1, z0)
-    let p111 = pose.transform_pt(x1, y1, z1)
-    let (u0, v0, u1, v1) = steve_atlas_uv(44u32 + uw, vbase, 44u32 + 2u32 * uw, vbase + 4u32)
-    let (bu0, bv0, bu1, bv1) = steve_atlas_uv(44u32, vbase, 44u32 + uw, vbase + 4u32)
-    // `ModelPart$Cube.<init>`: -X (west / outer arm face) uses `u0..u0+d` (40..44);
-    // +X (east / inner arm face) uses `u0+d+w..u0+d+w+d` (44+uw..48+uw).
-    let (wu0, wv0, wu1, wv1) = steve_atlas_uv(40u32, vbase + 4u32, 44u32, vbase + 16u32)
-    let (eu0, ev0, eu1, ev1) = steve_atlas_uv(44u32 + uw, vbase + 4u32, 48u32 + uw, vbase + 16u32)
-    let (su0, sv0, su1, sv1) = steve_atlas_uv(44u32, vbase + 4u32, 44u32 + uw, vbase + 16u32)
-    let (nu0, nv0, nu1, nv1) = steve_atlas_uv(48u32 + uw, vbase + 4u32, 48u32 + 2u32 * uw, vbase + 16u32)
-    let s_py = vanilla_entity_mix_light(p010, p011, p111)
-    let s_ny = vanilla_entity_mix_light(p001, p000, p100)
-    let s_px = vanilla_entity_mix_light(p111, p101, p100)
-    let s_nx = vanilla_entity_mix_light(p010, p000, p001)
-    let s_pz = vanilla_entity_mix_light(p011, p001, p101)
-    let s_nz = vanilla_entity_mix_light(p110, p100, p000)
-    push_lit_quad(mut vertices, mut indices, p010, p011, p111, p110, u0, v0, u1, v1, 0u32, 0u32, pass_id, true, false, s_py, s_py, s_py, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p001, p000, p100, p101, bu0, bv0, bu1, bv1, 0u32, 0u32, pass_id, true, false, s_ny, s_ny, s_ny, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p111, p101, p100, p110, eu0, ev1, eu1, ev0, 0u32, 0u32, pass_id, true, false, s_px, s_px, s_px, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p010, p000, p001, p011, wu1, wv1, wu0, wv0, 0u32, 0u32, pass_id, true, false, s_nx, s_nx, s_nx, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p011, p001, p101, p111, nu0, nv1, nu1, nv0, 0u32, 0u32, pass_id, true, false, s_pz, s_pz, s_pz, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-    push_lit_quad(mut vertices, mut indices, p110, p100, p000, p010, su1, sv1, su0, sv0, 0u32, 0u32, pass_id, true, false, s_nz, s_nz, s_nz, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
-}
-
-/// Builds the authentic Vanilla 1.21.1 first-person empty right arm + `right_sleeve` outer layer
-/// (`ItemInHandRenderer.renderPlayerArm` + `PlayerRenderer.renderRightHand` + `PlayerModel.createMesh`).
-/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderPlayerArm & net/minecraft/client/model/PlayerModel.createMesh
-pub fn build_first_person_right_arm_mesh_ex(
-    cam: Camera,
-    walk_bob_phase: f32,
-    walk_bob_amp: f32,
-    swing_progress: f32,
-    sky8: u8,
-    blk8: u8,
-    is_slim: bool,
-) -> ChunkMesh {
-    let vertices: Vec<Vertex> = Vec.with_capacity(48u64)
-    let indices: Vec<u32> = Vec.with_capacity(72u64)
-    let base_pose = apply_walk_bob_offset(Pose4.from_camera(cam), walk_bob_phase, walk_bob_amp)
-    let pose = apply_empty_arm_orientation(base_pose, swing_progress)
-    let px_unit = 1.0f32 / (16u32).to_f32()
-    let x0 = (if is_slim { -2.0f32 } else { -3.0f32 }) * px_unit
-    let x1 = 1.0f32 * px_unit
-    // `HumanoidModel.setupAnim` (bc 803..808) unconditionally sets `rightArm.y = 2.0f` even for slim skins,
-    // and `PlayerModel.setupAnim` copies it to `rightSleeve`, so both slim and wide use `y = -2..10`.
-    let y0 = -2.0f32 * px_unit
-    let y1 = 10.0f32 * px_unit
-    let z0 = -2.0f32 * px_unit
-    let z1 = 2.0f32 * px_unit
-    let uw = if is_slim { 3u32 } else { 4u32 }
-    emit_player_arm_cuboid(mut vertices, mut indices, pose, x0, x1, y0, y1, z0, z1, uw, 16u32, PASS_OPAQUE, sky8, blk8)
-    let inf = 0.25f32 * px_unit
-    emit_player_arm_cuboid(mut vertices, mut indices, pose, x0 - inf, x1 + inf, y0 - inf, y1 + inf, z0 - inf, z1 + inf, uw, 32u32, PASS_CUTOUT, sky8, blk8)
-    for vi in 0u64..vertices.len() {
-        vertices[vi].packed_meta = vertices[vi].packed_meta | UV_MODE_RAW_ATLAS | 128u32
-    }
-    ChunkMesh { vertices, indices, raw_exposed_faces: 12u64, greedy_quads: 12u64 }
-}
-
-/// Builds the authentic Vanilla 1.21.1 first-person empty right arm (`ItemInHandRenderer.renderPlayerArm`
-/// + `PlayerRenderer.renderRightHand`) textured directly from the player's default skin.
-/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderPlayerArm & net/minecraft/client/renderer/entity/player/PlayerRenderer.renderRightHand
-pub fn build_first_person_right_arm_mesh(
-    cam: Camera,
-    walk_bob_phase: f32,
-    walk_bob_amp: f32,
-    swing_progress: f32,
-    sky8: u8,
-    blk8: u8,
-) -> ChunkMesh {
-    build_first_person_right_arm_mesh_ex(cam, walk_bob_phase, walk_bob_amp, swing_progress, sky8, blk8, false)
+/// An arm of the player's own and its sleeve, hung from its shoulder as the player's model hangs it.
+/// @derived net/minecraft/client/renderer/entity/player/PlayerRenderer.renderHand & net/minecraft/client/model/PlayerModel.createMesh & net/minecraft/client/model/AnimationUtils.bobModelPart
+pub fn emit_player_arm(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, left: bool, slim: bool, sky8: u8, blk8: u8) -> u64 {
+    let wide: f32 = if slim { 3.0f32 } else { 4.0f32 }
+    let from: f32 = if left { -1.0f32 } else { 1.0f32 - wide }
+    let hung = PartPose.offset_rot(if left { 5.0f32 } else { -5.0f32 }, 2.0f32, 0.0f32, 0.0f32, 0.0f32, if left { -0.1f32 } else { 0.1f32 })
+    let (arm, sleeve) = if left { ((32.0f32, 48.0f32), (48.0f32, 48.0f32)) } else { ((40.0f32, 16.0f32), (40.0f32, 32.0f32)) }
+    let layer = LayerDefinition { uv_scale: 1.0f32, parts: [
+        PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: hung, cubes: [
+            CubeDef { tex_u: arm.0, tex_v: arm.1, ox: from, oy: -2.0f32, oz: -2.0f32, dx: wide, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false },
+            CubeDef { tex_u: sleeve.0, tex_v: sleeve.1, ox: from, oy: -2.0f32, oz: -2.0f32, dx: wide, dy: 12.0f32, dz: 4.0f32, inflate: 0.25f32, mirror: false },
+        ] },
+    ] }
+    emit_still_model(mut verts, mut inds, layer, pose, ENTITY_SHEET_STEVE_X, ENTITY_SHEET_STEVE_Y, sky8, blk8)
 }

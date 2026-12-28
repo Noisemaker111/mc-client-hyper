@@ -229,6 +229,8 @@ pub struct HudState {
     /// Hunger swaps the drumstick sprites.
     pub hungry: bool = false
     pub absorption_hearts: i32 = 0
+    /// Client ticks so far, which `Gui` seeds its HUD shaking with.
+    pub ticks: u64 = 0u64
     pub cursor_x: f32 = -1.0f32
     pub cursor_y: f32 = -1.0f32
     /// Opacity of the selected-item name (`Gui.toolHighlightTimer`); 0 once it has faded.
@@ -801,8 +803,18 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             (SPRITE_HEART_FULL_X, SPRITE_HEART_FULL_Y, SPRITE_HEART_HALF_X, SPRITE_HEART_HALF_Y)
         }
         let status_y = sh - 39.0f32 * gui_scale
+        // At four half hearts or fewer every heart hops a pixel or not, drawn anew each tick, last heart first.
+        // @derived net/minecraft/client/gui/Gui.renderPlayerHealth & Gui.renderHearts
+        let abs_hearts = if state.absorption_hearts > 20 { 10 } else { (state.absorption_hearts + 1) / 2 }
+        let hops: Vec<f32> = []
+        for _ in 0i32..10i32 + abs_hearts { hops.push(0.0f32) }
+        if hp + state.absorption_hearts <= 4 {
+            let rand = JavaRandom.seeded(state.ticks.wrapping_mul(312_871u64))
+            for back in 0u64..hops.len() { hops[hops.len() - 1u64 - back] = rand.below(2u64).to_f32() * gui_scale }
+        }
         for hi in 0i32..10i32 {
             let hx = bar_x + (hi * 8).to_f32() * gui_scale
+            let status_y = status_y + hops[hi.to_u64()]
             push_sprite_rect(
                 mut vertices, mut indices, sw, sh,
                 hx, status_y,
@@ -839,6 +851,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             let abs_y = status_y - 10.0f32 * gui_scale
             for ai in 0i32..abs_cnt {
                 let ax = bar_x + (ai * 8).to_f32() * gui_scale
+                let abs_y = abs_y + hops[10u64 + ai.to_u64()]
                 push_sprite_rect(mut vertices, mut indices, sw, sh, ax, abs_y, SPRITE_HEART_W.to_f32() * gui_scale, SPRITE_HEART_H.to_f32() * gui_scale, SPRITE_HEART_BG_X, SPRITE_HEART_BG_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
                 if abs_n >= (ai + 1) * 2 {
                     push_sprite_rect(mut vertices, mut indices, sw, sh, ax, abs_y, SPRITE_HEART_W.to_f32() * gui_scale, SPRITE_HEART_H.to_f32() * gui_scale, SPRITE_HEART_ABSORB_FULL_X, SPRITE_HEART_ABSORB_FULL_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
