@@ -2547,7 +2547,7 @@ pub fn append_minecart_contents_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
         let q = append_minecart_contents(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
-            + append_display_entity(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
+            + append_display_entity(mut mesh.vertices, mut mesh.indices, world, ent, reg, sky8, blk8)
             + append_carried_block(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
@@ -2571,25 +2571,29 @@ priv fn append_carried_block(
     append_posed_block_model(mut verts, mut inds, reg, ent.item_state, pose, sky8, blk8)
 }
 
-/// `block_display` and `item_display` with an identity transformation: the block fills the unit
-/// cube from the entity's position; the item is centred on it, turned half round.
+/// `block_display` and `item_display`: the block fills the unit cube of the display's own space; the item is
+/// centred on its origin, turned half round.
 /// @derived net/minecraft/client/renderer/entity/DisplayRenderer
 priv fn append_display_entity(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, around_sky: u8, around_blk: u8,
 ) -> u64 {
     if ent.item_state == STATE_AIR { return 0u64 }
-    let at = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+    let look = if world.displays.lookup(ent.entity_id) is .Some(kept) { kept } else { DisplayLook {} }
+    let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+    let shown = look.at(ent.age.to_i32(), 1.0f32 + part)
+    let at = display_root(world, ent, look, shown)
+    let (sky8, blk8) = display_light(look, around_sky, around_blk)
     if ent.entity_type == ENTITY_TYPE_BLOCK_DISPLAY {
         return append_posed_block_model(mut verts, mut inds, reg, ent.item_state, at, sky8, blk8)
     }
     if ent.entity_type != ENTITY_TYPE_ITEM_DISPLAY { return 0u64 }
     let pose = at.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    let shown = reg.resolve_item_state(ent.item_state)
-    if shown >= 30_000u16 {
-        return emit_item_model_generator_mesh(pose, (shown - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
+    let held = reg.resolve_item_state(ent.item_state)
+    if held >= 30_000u16 {
+        return emit_item_model_generator_mesh(pose, (held - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
     }
-    if shown == STATE_AIR { return 0u64 }
-    append_posed_block_model(mut verts, mut inds, reg, shown, pose, sky8, blk8)
+    if held == STATE_AIR { return 0u64 }
+    append_posed_block_model(mut verts, mut inds, reg, held, pose, sky8, blk8)
 }
 
 /// The block a chest, TNT, hopper, furnace, spawner or command-block cart carries, at three quarters size.

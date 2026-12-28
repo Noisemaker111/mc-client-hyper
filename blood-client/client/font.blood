@@ -217,7 +217,9 @@ pub fn wrap_text(text: str, width: i32, set_in: bool, reg: BakedRegistry) -> Vec
             if raw[at] == 10u8 { break }
             let (code, next) = letter_at(raw, at)
             if code == 0xa7u32 && next < raw.len() {
-                if raw[next] == 108u8 { bold = true } else if raw[next] == 114u8 || chat_formatting_rgb(raw[next]) is .Some(_) { bold = false }
+                let (colour, past_colour) = format_code(raw, next)
+                if colour is .Some(_) { bold = false; at = past_colour; continue }
+                if raw[next] == 108u8 { bold = true } else if raw[next] == 114u8 { bold = false }
                 let (_, past) = letter_at(raw, next)
                 at = past
                 continue
@@ -238,15 +240,22 @@ pub fn wrap_text(text: str, width: i32, set_in: bool, reg: BakedRegistry) -> Vec
         }
         let out: Vec<u8> = []
         if set_in && lines.len() > 0u64 { out.push(32u8) }
-        for i in 0u64..styles.len() { out.push(0xc2u8); out.push(0xa7u8); out.push(styles[i]) }
+        let digits = 0u64
+        for i in 0u64..styles.len() {
+            if digits > 0u64 { digits -= 1u64; out.push(styles[i]); continue }
+            out.push(0xc2u8); out.push(0xa7u8); out.push(styles[i])
+            if styles[i] == 35u8 { digits = 6u64 }
+        }
         for i in from..mut_end { out.push(raw[i]) }
         lines.push(std.text.from_utf8_lossy(out.view_of()))
         // What was still in force where the line was cut.
         for i in from..mut_end {
             if raw[i] == 0xa7u8 && i > 0u64 && raw[i - 1u64] == 0xc2u8 && i + 1u64 < mut_end {
                 let code = raw[i + 1u64]
-                if code == 114u8 || chat_formatting_rgb(code) is .Some(_) { carried.clear() }
+                if code == 114u8 || code == 35u8 || chat_formatting_rgb(code) is .Some(_) { carried.clear() }
                 if code != 114u8 { carried.push(code) }
+                // A colour with no letter is carried with its six digits.
+                if code == 35u8 && i + 8u64 <= mut_end { for k in i + 2u64..i + 8u64 { carried.push(raw[k]) } }
             }
         }
         if resume >= raw.len() { break }

@@ -1,113 +1,128 @@
-/// `text_display` entities: font glyphs and their backdrop as quads in the world.
+/// `text_display` entities: font glyphs, their shadows, lines and backdrop as quads in the world.
 namespace voxel_client
 
-/// `Display.TextDisplay.DATA_LINE_WIDTH_ID` default, in font pixels.
-priv const TEXT_DISPLAY_LINE_WIDTH: i32 = 200
-/// Blocks per font pixel (`TextDisplayRenderer.renderInner` scales by 0.025).
-priv const TEXT_DISPLAY_PIXEL: f32 = 0.025f32
-
-/// The text's frame in the world: `origin` at font pixel (0, 0), unit vectors to the right, down and
-/// toward the viewer.
-@derive(Copy)
-priv struct TextPlane {
-    origin: math.Vec3
-    right: math.Vec3
-    down: math.Vec3
-    front: math.Vec3
-    sky8: u8
-    blk8: u8
-}
-
-/// One quad from font pixel `(x0, y0)` to `(x1, y1)`, `lift` blocks toward the viewer, sampling the
-/// atlas rectangle at `(u, v)` sized `(uw, vh)`.
+/// One quad in the display's font pixels: `(x0, y0)` to `(x1, y1)`, the top edge leaning `lean_top` and the foot
+/// `lean_foot`, `z` toward the viewer, sampling the atlas rectangle at `(u, v)` sized `(uw, vh)`, `rgb` at `alpha` of 255.
 priv fn push_text_quad(
-    mut mesh: ChunkMesh, plane: TextPlane, x0: f32, y0: f32, x1: f32, y1: f32, lift: f32,
-    u: f32, v: f32, uw: f32, vh: f32, color: u32, pass: u8,
+    mut mesh: ChunkMesh, plane: Pose4, x0: f32, y0: f32, x1: f32, y1: f32, lean_top: f32, lean_foot: f32, z: f32,
+    u: f32, v: f32, uw: f32, vh: f32, rgb: u32, alpha: u32, sky8: u8, blk8: u8,
 ) {
-    let meta = pack_vertex_meta_uv(6u32, pass, UV_MODE_RAW_ATLAS, plane.sky8, plane.blk8)
+    let meta = pack_vertex_meta_uv(6u32, PASS_TRANSLUCENT, UV_MODE_RAW_ATLAS, sky8, blk8)
+    let color = pack_vertex_color(((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8(), 1.0f32)
     let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
     let base = mesh.vertices.len().to_u32()
     let corners: [(f32, f32, f32, f32); 4] = [
-        (x0, y0, u, v), (x0, y1, u, v + vh), (x1, y1, u + uw, v + vh), (x1, y0, u + uw, v),
+        (x0 + lean_top, y0, u, v), (x0 + lean_foot, y1, u, v + vh), (x1 + lean_foot, y1, u + uw, v + vh), (x1 + lean_top, y0, u + uw, v),
     ]
     for c in 0u64..4u64 {
         let (px, py, tu, tv) = corners[c]
-        let at = plane.origin
-            .add(plane.right.scale(px * TEXT_DISPLAY_PIXEL))
-            .add(plane.down.scale(py * TEXT_DISPLAY_PIXEL))
-            .add(plane.front.scale(lift))
-        mesh.vertices.push(Vertex { x: at.x, y: at.y, z: at.z, u: tu / aw, v: tv / ah, tile_id: 0u32, packed_color: color, packed_meta: meta })
+        let (x, y, depth) = plane.transform_pt(px, py, z)
+        mesh.vertices.push(Vertex { x, y, z: depth, u: tu / aw, v: tv / ah, tile_id: OPACITY_TILE + alpha, packed_color: color, packed_meta: meta })
     }
     mesh.indices.push(base); mesh.indices.push(base + 1u32); mesh.indices.push(base + 2u32)
     mesh.indices.push(base); mesh.indices.push(base + 2u32); mesh.indices.push(base + 3u32)
     mesh.greedy_quads += 1u64
 }
 
-/// Glyphs go into the cutout entity mesh, backdrops into the translucent one.
+/// The line under or through a letter.
+priv fn push_text_rule(mut mesh: ChunkMesh, plane: Pose4, x0: f32, y0: f32, x1: f32, z: f32, rgb: u32, alpha: u32, sky8: u8, blk8: u8) {
+    push_text_quad(mut mesh, plane, x0, y0, x1, y0 + 1.0f32, 0.0f32, 0.0f32, z,
+        SPRITE_TEXT_BACKDROP_X.to_f32() + 1.0f32, SPRITE_TEXT_BACKDROP_Y.to_f32() + 1.0f32, 2.0f32, 2.0f32, rgb, alpha, sky8, blk8)
+}
+
+/// One line of letters from `(left, top)`, its styles as the `§` codes in it say.
+/// @derived net/minecraft/client/gui/Font$StringRenderOutput.accept
+priv fn push_text_line(mut mesh: ChunkMesh, plane: Pose4, text: str, left: f32, top: f32, z: f32, dim: bool, alpha: u32, sky8: u8, blk8: u8, reg: BakedRegistry) {
+    let line: [u8] = text
+    let x = left
+    let ink = 0xffffffu32
+    let bold = false; let italic = false; let under = false; let struck = false
+    let k: u64 = 0u64
+    while k < line.len() {
+        let (letter, next) = letter_at(line, k)
+        k = next
+        if letter == 0xa7u32 && next < line.len() {
+            let (colour, past_colour) = format_code(line, next)
+            if colour is .Some(rgb) {
+                ink = rgb; bold = false; italic = false; under = false; struck = false
+                k = past_colour
+                continue
+            }
+            let code = line[next]
+            if code == 108u8 { bold = true } else if code == 109u8 { struck = true } else if code == 110u8 { under = true }
+            else if code == 111u8 { italic = true } else if code == 114u8 { ink = 0xffffffu32; bold = false; italic = false; under = false; struck = false }
+            let (_, past) = letter_at(line, next)
+            k = past
+            continue
+        }
+        let shade = if dim { (ink & 0xfcfcfcu32) >> 2u32 } else { ink }
+        let adv = reg.letter_advance(letter)
+        let (u, v, w, h, up) = if letter > 32u32 && letter < 128u32 {
+            let wide = if adv > 1u32 { adv - 1u32 } else { 1u32 }
+            (SPRITE_FONT_ASCII_X + (letter & 15u32) * 8u32, SPRITE_FONT_ASCII_Y + (letter >> 4u32) * 8u32, if wide > 8u32 { 8u32 } else { wide }, 8u32, 7i32)
+        } else if letter >= 128u32 && find_glyph(reg.font_glyphs.view_of(), letter) is .Some(glyph) {
+            (glyph.x, glyph.y, glyph.w, glyph.h, glyph.ascent)
+        } else {
+            (0u32, 0u32, 0u32, 0u32, 7i32)
+        }
+        if w > 0u32 {
+            let rise = (7 - up).to_f32()
+            let lean_top = if italic { 1.0f32 - 0.25f32 * rise } else { 0.0f32 }
+            let lean_foot = if italic { lean_top - 0.25f32 * h.to_f32() } else { 0.0f32 }
+            // Bold is each letter drawn again a pixel along.
+            for p in 0u64..(if bold { 2u64 } else { 1u64 }) {
+                let from = x + p.to_u32().to_f32()
+                push_text_quad(mut mesh, plane, from, top + rise, from + w.to_f32(), top + rise + h.to_f32(), lean_top, lean_foot, z,
+                    u.to_f32(), v.to_f32(), w.to_f32(), h.to_f32(), shade, alpha, sky8, blk8)
+            }
+        }
+        let wide = (if bold { adv + 1u32 } else { adv }).to_f32()
+        if struck { push_text_rule(mut mesh, plane, x - 1.0f32, top + 3.5f32, x + wide, z + 0.01f32, shade, alpha, sky8, blk8) }
+        if under { push_text_rule(mut mesh, plane, x - 1.0f32, top + 8.0f32, x + wide, z + 0.01f32, shade, alpha, sky8, blk8) }
+        x += wide
+    }
+}
+
+/// Backdrops, shadows and letters of every text display, all into the mesh that lets light through.
 /// @derived net/minecraft/client/renderer/entity/DisplayRenderer$TextDisplayRenderer.renderInner
-pub fn append_text_displays(mut glyphs: ChunkMesh, mut backdrops: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
-    let ids = world.entity_texts.keys_view()
+pub fn append_text_displays(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let ids = world.displays.keys_view()
     for i in 0u64..ids.len() {
         let .Some(ent) = world.entities.lookup(ids[i]) else { continue }
-        let .Some(text) = world.entity_texts.lookup(ids[i]) else { continue }
-        // `BillboardConstraints`: the camera supplies yaw (vertical, center) and pitch (horizontal, center).
-        let billboard = ent.villager_prof & 3u8
-        let d2r = 0.0174532925f32
-        let yaw = if billboard == 1u8 || billboard == 3u8 { world.view_yaw_deg * d2r } else { (ent.yaw_deg + 180.0f32) * d2r }
-        let pitch = if billboard >= 2u8 { world.view_pitch_deg * d2r } else { -ent.pitch_deg * d2r }
-        let sy = std.f32.sin(yaw); let cy = std.f32.cos(yaw)
-        let sp = std.f32.sin(pitch); let cp = std.f32.cos(pitch)
-        let forward = math.Vec3.new(-sy * cp, -sp, cy * cp)
-        let right = math.Vec3.new(-cy, 0.0f32, -sy)
-        let down = math.Vec3.new(sy * sp, -cp, -cy * sp)
-        let lines = wrap_text(text.clone(), TEXT_DISPLAY_LINE_WIDTH, false, reg)
+        if ent.entity_type != ENTITY_TYPE_TEXT_DISPLAY { continue }
+        let .Some(look) = world.displays.lookup(ids[i]) else { continue }
+        let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        let shown = look.at(ent.age.to_i32(), 1.0f32 + part)
+        let text = if world.entity_texts.lookup(ids[i]) is .Some(t) { translate_chat_line(t.clone(), reg.lang_en_us) } else { "" }
+        let lines: Vec<str> = if text.is_empty() { [] } else { wrap_text(text, look.line_width, false, reg) }
         let width = 0.0f32
-        for li in 0u64..lines.len() {
-            let w = mc_text_width(lines[li].clone(), 1.0f32, reg)
-            if w > width { width = w }
-        }
+        for li in 0u64..lines.len() { width = std.f32.max(width, mc_text_width(lines[li].clone(), 1.0f32, reg)) }
         let height = lines.len().to_f32() * 10.0f32
-        let (sky8, blk8) = sample_entity_eye_light(world, ent)
-        let feet = math.Vec3.new(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
-        let origin = feet
-            .add(right.scale((1.0f32 - width * 0.5f32) * TEXT_DISPLAY_PIXEL))
-            .add(down.scale(-height * TEXT_DISPLAY_PIXEL))
-        let plane = TextPlane { origin, right, down, front: forward.scale(-1.0f32), sky8, blk8 }
-        let white = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
-        push_text_quad(mut backdrops, plane, -1.0f32, -1.0f32, width, height, 0.0f32,
-            SPRITE_TEXT_BACKDROP_X.to_f32() + 1.0f32, SPRITE_TEXT_BACKDROP_Y.to_f32() + 1.0f32, 2.0f32, 2.0f32, white, PASS_TRANSLUCENT)
+        let plane = display_root(world, ent, look, shown)
+            .mul(Pose4.scaling(0.025f32, -0.025f32, 0.025f32))
+            .mul(Pose4.translation(1.0f32 - width * 0.5f32, -height, 0.0f32))
+        let (around_sky, around_blk) = sample_entity_eye_light(world, ent)
+        let (sky8, blk8) = display_light(look, around_sky, around_blk)
+        let through = (look.flags & 2u8) != 0u8
+        // What is seen through walls is drawn unlit.
+        let (lit_sky, lit_blk) = if through { (255u8, 255u8) } else { (sky8, blk8) }
+        // `Options.getBackgroundOpacity(0.25)`: the default backdrop is a quarter black.
+        let backdrop = if (look.flags & 4u8) != 0u8 { 63u32 << 24u32 } else { shown.background }
+        if backdrop != 0u32 {
+            push_text_quad(mut mesh, plane, -1.0f32, -1.0f32, width, height, 0.0f32, 0.0f32, 0.0f32,
+                SPRITE_TEXT_BACKDROP_X.to_f32() + 1.0f32, SPRITE_TEXT_BACKDROP_Y.to_f32() + 1.0f32, 2.0f32, 2.0f32,
+                backdrop & 0xffffffu32, backdrop >> 24u32, lit_sky, lit_blk)
+        }
+        let stored = shown.opacity.to_u32() & 255u32
+        // `Font.adjustColor`: next to no opacity is read as all of it.
+        let alpha = if (stored & 0xfcu32) == 0u32 { 255u32 } else { stored }
+        let shadow = (look.flags & 1u8) != 0u8
         for li in 0u64..lines.len() {
-            let line: [u8] = lines[li].clone()
-            let x = (width - mc_text_width(lines[li].clone(), 1.0f32, reg)) * 0.5f32
+            let own = mc_text_width(lines[li].clone(), 1.0f32, reg)
+            let x = if (look.flags & 8u8) != 0u8 { 0.0f32 } else if (look.flags & 16u8) != 0u8 { width - own } else { width * 0.5f32 - own * 0.5f32 }
             let y = li.to_f32() * 10.0f32
-            let ink = white
-            let k: u64 = 0u64
-            while k < line.len() {
-                let (letter, next) = letter_at(line, k)
-                k = next
-                if letter == 0xa7u32 && next < line.len() {
-                    if line[next] == 114u8 { ink = white } else if chat_formatting_rgb(line[next]) is .Some((r, g, b)) {
-                        ink = pack_vertex_color((r * 255.0f32 + 0.5f32).to_u8(), (g * 255.0f32 + 0.5f32).to_u8(), (b * 255.0f32 + 0.5f32).to_u8(), 1.0f32)
-                    }
-                    let (_, past) = letter_at(line, next)
-                    k = past
-                    continue
-                }
-                let adv = reg.letter_advance(letter)
-                let (u, v, w, h, up) = if letter > 32u32 && letter < 128u32 {
-                    let wide = if adv > 1u32 { adv - 1u32 } else { 1u32 }
-                    (SPRITE_FONT_ASCII_X + (letter & 15u32) * 8u32, SPRITE_FONT_ASCII_Y + (letter >> 4u32) * 8u32, if wide > 8u32 { 8u32 } else { wide }, 8u32, 7i32)
-                } else if letter >= 128u32 && find_glyph(reg.font_glyphs.view_of(), letter) is .Some(glyph) {
-                    (glyph.x, glyph.y, glyph.w, glyph.h, glyph.ascent)
-                } else {
-                    (0u32, 0u32, 0u32, 0u32, 7i32)
-                }
-                if w > 0u32 {
-                    let top = y + (7 - up).to_f32()
-                    push_text_quad(mut glyphs, plane, x, top, x + w.to_f32(), top + h.to_f32(), 0.002f32, u.to_f32(), v.to_f32(), w.to_f32(), h.to_f32(), ink, PASS_CUTOUT)
-                }
-                x += adv.to_f32()
-            }
+            if shadow { push_text_line(mut mesh, plane, lines[li].clone(), x + 1.0f32, y + 1.0f32, 0.0f32, true, alpha, lit_sky, lit_blk, reg) }
+            push_text_line(mut mesh, plane, lines[li].clone(), x, y, if shadow { 0.03f32 } else { 0.0f32 }, false, alpha, lit_sky, lit_blk, reg)
         }
     }
 }
