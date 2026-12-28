@@ -1913,7 +1913,8 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     let ent_loaded = packer.entity_sheets_loaded
     let clouds_bitmap = std.mem.take(mut packer.clouds_bitmap)
     let anims = std.mem.take(mut packer.animated_tiles)
-    // Each tile's mip chain goes into the slot the sampler reads it from.
+    // Extract 16-row opacity bitmasks for every packed 16x16 tile so Mojang `ItemModelGenerator`
+    // 3D held-item extrusion builds watertight solid side walls with zero slice gaps!
     let tile_count = packer.next_tile.to_u64()
     let unmipped: Vec<bool> = Vec.filled<bool>(tile_count, false)
     for key in packer.tile_cache.keys_view() {
@@ -1938,6 +1939,22 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
             for b in 0u64..64u64 { packer.pixels[off + b] = slot[py * 64u64 + b] }
         }
     }
+    let row_masks: Vec<u32> = Vec.filled<u32>(tile_count * 16u64, 0u32)
+    for tid in 0u64..tile_count {
+        let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        let ty = (tid / ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
+        for py in 0u64..16u64 {
+            let mask: u32 = 0u32
+            for px in 0u64..16u64 {
+                let off = ((ty + py) * ATLAS_WIDTH.to_u64() + (tx + px)) * 4u64 + 3u64
+                if off < packer.pixels.len() && packer.pixels[off] >= 128u8 {
+                    mask = mask | (1u32 << px.to_u32())
+                }
+            }
+            row_masks[tid * 16u64 + py] = mask
+        }
+    }
+    reg.tile_row_masks = move row_masks
     let atlas_img = packer.into_image()
     let alpha_len = atlas_img.pixels.len() / 4u64
     let alpha: Vec<u8> = Vec.with_capacity(alpha_len)

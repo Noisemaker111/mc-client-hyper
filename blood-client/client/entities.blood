@@ -166,7 +166,6 @@ pub fn entity_id_str_to_type(raw_id: str) -> Option<i32> {
 /// Returns `true` if `entity_type` has an authentic Mojang `LayerDefinition` mob, boss, crystal, player, or 3D dropped item model.
 pub fn is_supported_mob_type(entity_type: i32) -> bool {
     entity_type == ENTITY_TYPE_CHICKEN
-        || thrown_item_default(entity_type) > 0
         || entity_type == ENTITY_TYPE_ITEM_FRAME
         || entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME
         || entity_type == ENTITY_TYPE_COW
@@ -2704,48 +2703,6 @@ priv fn emit_item_frame(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteE
     q + append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
 }
 
-/// The item a thrown or shot item entity shows until its metadata names another; 0 for every other type.
-/// @derived net/minecraft/world/entity/projectile/ItemSupplier.getItem
-pub fn thrown_item_default(entity_type: i32) -> i32 {
-    if entity_type == ENTITY_TYPE_EGG { return 927 }
-    if entity_type == ENTITY_TYPE_SNOWBALL { return 912 }
-    if entity_type == ENTITY_TYPE_ENDER_PEARL { return 993 }
-    if entity_type == ENTITY_TYPE_EYE_OF_ENDER { return 1_006 }
-    if entity_type == ENTITY_TYPE_POTION { return 1_158 }
-    if entity_type == ENTITY_TYPE_EXPERIENCE_BOTTLE { return 1_088 }
-    if entity_type == ENTITY_TYPE_FIREBALL || entity_type == ENTITY_TYPE_SMALL_FIREBALL { return 1_089 }
-    if entity_type == ENTITY_TYPE_FIREWORK_ROCKET { return 1_112 }
-    0
-}
-
-/// A thrown or shot item: its model under the `ground` transform, turned to face the camera. Fireballs and eyes of
-/// ender are lit in full.
-/// @derived net/minecraft/client/renderer/entity/ThrownItemRenderer.render & EntityRenderers
-priv fn emit_thrown_item_entity(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8,
-) -> u64 {
-    let carried = if ent.item_state >= 40_000u16 { ent.item_state } else { (40_000 + thrown_item_default(ent.entity_type)).to_u16() }
-    let shown = reg.resolve_item_state(carried)
-    if shown == STATE_AIR { return 0u64 }
-    let et = ent.entity_type
-    let size: f32 = if et == ENTITY_TYPE_FIREBALL { 3.0f32 } else if et == ENTITY_TYPE_SMALL_FIREBALL { 0.75f32 } else { 1.0f32 }
-    let full = et == ENTITY_TYPE_FIREBALL || et == ENTITY_TYPE_SMALL_FIREBALL || et == ENTITY_TYPE_EYE_OF_ENDER
-    let d2r: f32 = 0.0174532925f32
-    // `ground` of `item/generated` (up 2px at half size) or of `block/block` (up 3px at quarter size).
-    let flat = shown >= 30_000u16
-    let scale: f32 = if flat { 0.5f32 } else { 0.25f32 }
-    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
-        .mul(Pose4.scaling(size, size, size))
-        .mul(Pose4.rot_y(3.1415927f32 - world.view_yaw_deg * d2r))
-        .mul(Pose4.rot_x(-world.view_pitch_deg * d2r))
-        .mul(Pose4.translation(0.0f32, (if flat { 2.0f32 } else { 3.0f32 }) / 16.0f32, 0.0f32))
-        .mul(Pose4.scaling(scale, scale, scale))
-        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    let lit = if full { 255u8 } else { blk8 }
-    if !flat { return append_posed_block_model(mut verts, mut inds, reg, shown, pose, sky8, lit) }
-    emit_item_model_generator_mesh(pose, (shown - 30_000u16).to_u32(), sky8, lit, reg, mut verts, mut inds)
-}
-
 /// A dropped `minecraft:item`: bobbing and spinning, its model under the `ground` display transform
 /// (`item/generated`: up 2px at half size; `block/block`: up 3px at quarter size).
 /// @derived net/minecraft/client/renderer/entity/ItemEntityRenderer.render
@@ -3207,8 +3164,6 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
         quads += emit_dropped_item_entity(mut vertices, mut indices, ent, reg, anim_time_sec, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_ITEM_FRAME || ent.entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME {
         quads += emit_item_frame(mut vertices, mut indices, ent, reg, sky8, blk8)
-    } else if thrown_item_default(ent.entity_type) > 0 {
-        quads += emit_thrown_item_entity(mut vertices, mut indices, world, ent, reg, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON {
         quads += emit_ender_dragon_entity(mut vertices, mut indices, ent, anim_time_sec, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_END_CRYSTAL {

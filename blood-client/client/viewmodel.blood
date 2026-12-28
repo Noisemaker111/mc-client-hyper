@@ -550,57 +550,57 @@ pub fn emit_item_model_generator_mesh(
     push_item_quad(mut vertices, mut indices, n0, n1, n2, n3, 1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, sky8, blk8)
     quads += 2u64
 
-    // `createSideElements`: for each side, every exposed pixel edge on one row (up, down) or column (left, right) joins
-    // one strip from the first to the last of them, one pixel deep.
+    // Watertight 4-direction silhouette pixel-edge extrusion walls (`ItemModelGenerator.createSideElements`)
     if reg.has_tile_mask(tile_id) {
         let step: f32 = 1.0f32 / 16.0f32
-        let inset: f32 = 0.01f32 * step
-        for side in 0u32..4u32 {
-            // Sides: up, down, left, right.
-            let lies_flat = side < 2u32
-            for anchor in 0u32..16u32 {
-                let first: u32 = 16u32
-                let last: u32 = 0u32
-                for along in 0u32..16u32 {
-                    let px = if lies_flat { along } else { anchor }
-                    let py = if lies_flat { anchor } else { along }
-                    if !reg.tile_pixel_opaque(tile_id, px, py) { continue }
-                    let edge = if side == 0u32 {
-                        py == 0u32 || !reg.tile_pixel_opaque(tile_id, px, py - 1u32)
-                    } else if side == 1u32 {
-                        py == 15u32 || !reg.tile_pixel_opaque(tile_id, px, py + 1u32)
-                    } else if side == 2u32 {
-                        px == 0u32 || !reg.tile_pixel_opaque(tile_id, px - 1u32, py)
-                    } else {
-                        px == 15u32 || !reg.tile_pixel_opaque(tile_id, px + 1u32, py)
-                    }
-                    if !edge { continue }
-                    if along < first { first = along }
-                    last = along
+        for py in 0u32..16u32 {
+            for px in 0u32..16u32 {
+                if !reg.tile_pixel_opaque(tile_id, px, py) { continue }
+                let lx0 = px.to_f32() * step
+                let lx1 = lx0 + step
+                let ly1 = 1.0f32 - py.to_f32() * step
+                let ly0 = ly1 - step
+                let u0 = (px.to_f32() + 0.25f32) * step
+                let u1 = (px.to_f32() + 0.75f32) * step
+                let v0 = (py.to_f32() + 0.25f32) * step
+                let v1 = (py.to_f32() + 0.75f32) * step
+
+                // Left (-X) exposed edge
+                if px == 0u32 || !reg.tile_pixel_opaque(tile_id, px - 1u32, py) {
+                    let e0 = pose.transform_pt(lx0, ly1, z_min)
+                    let e1 = pose.transform_pt(lx0, ly0, z_min)
+                    let e2 = pose.transform_pt(lx0, ly0, z_max)
+                    let e3 = pose.transform_pt(lx0, ly1, z_max)
+                    push_item_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 3u32, sky8, blk8)
+                    quads += 1u64
                 }
-                if first > 15u32 { continue }
-                let from = first.to_f32() * step
-                let to = (last + 1u32).to_f32() * step
-                let near = (anchor.to_f32() + 0.25f32) * step
-                let far = (anchor.to_f32() + 0.75f32) * step
-                if lies_flat {
-                    let y = if side == 0u32 { 1.0f32 - anchor.to_f32() * step } else { 1.0f32 - (anchor + 1u32).to_f32() * step }
-                    let z0 = if side == 0u32 { z_min } else { z_max }
-                    let z1 = if side == 0u32 { z_max } else { z_min }
-                    push_item_quad(mut vertices, mut indices,
-                        pose.transform_pt(from, y, z0), pose.transform_pt(from, y, z1), pose.transform_pt(to, y, z1), pose.transform_pt(to, y, z0),
-                        from + inset, near, to - inset, far, tile_id, side, sky8, blk8)
-                } else {
-                    let x = if side == 2u32 { anchor.to_f32() * step } else { (anchor + 1u32).to_f32() * step }
-                    let z0 = if side == 2u32 { z_min } else { z_max }
-                    let z1 = if side == 2u32 { z_max } else { z_min }
-                    let top = 1.0f32 - from
-                    let bottom = 1.0f32 - to
-                    push_item_quad(mut vertices, mut indices,
-                        pose.transform_pt(x, top, z0), pose.transform_pt(x, bottom, z0), pose.transform_pt(x, bottom, z1), pose.transform_pt(x, top, z1),
-                        near, from + inset, far, to - inset, tile_id, if side == 2u32 { 3u32 } else { 2u32 }, sky8, blk8)
+                // Right (+X) exposed edge
+                if px == 15u32 || !reg.tile_pixel_opaque(tile_id, px + 1u32, py) {
+                    let e0 = pose.transform_pt(lx1, ly1, z_max)
+                    let e1 = pose.transform_pt(lx1, ly0, z_max)
+                    let e2 = pose.transform_pt(lx1, ly0, z_min)
+                    let e3 = pose.transform_pt(lx1, ly1, z_min)
+                    push_item_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 2u32, sky8, blk8)
+                    quads += 1u64
                 }
-                quads += 1u64
+                // Top (+Y) exposed edge
+                if py == 0u32 || !reg.tile_pixel_opaque(tile_id, px, py - 1u32) {
+                    let e0 = pose.transform_pt(lx0, ly1, z_min)
+                    let e1 = pose.transform_pt(lx0, ly1, z_max)
+                    let e2 = pose.transform_pt(lx1, ly1, z_max)
+                    let e3 = pose.transform_pt(lx1, ly1, z_min)
+                    push_item_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 0u32, sky8, blk8)
+                    quads += 1u64
+                }
+                // Bottom (-Y) exposed edge
+                if py == 15u32 || !reg.tile_pixel_opaque(tile_id, px, py + 1u32) {
+                    let e0 = pose.transform_pt(lx0, ly0, z_max)
+                    let e1 = pose.transform_pt(lx0, ly0, z_min)
+                    let e2 = pose.transform_pt(lx1, ly0, z_min)
+                    let e3 = pose.transform_pt(lx1, ly0, z_max)
+                    push_item_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 1u32, sky8, blk8)
+                    quads += 1u64
+                }
             }
         }
     }
