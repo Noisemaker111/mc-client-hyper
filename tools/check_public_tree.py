@@ -20,8 +20,19 @@ ORIGINAL_JDK_TOOLS = {
     # Original observer of public Paper API events, with no server implementation code.
     "tools/fixtures/paper-trace-plugin/PaperTrace.java",
     "tools/JfrSummary.java",
+    # Original programs that call the player's own copy of vanilla and record the numbers it returns; no game code in them.
+    "truth-pack/numbers/ask/AskBlocks.java",
+    "truth-pack/numbers/ask/AskEntities.java",
+    "truth-pack/numbers/ask/AskItems.java",
+    "truth-pack/numbers/ask/AskParticles.java",
+    "truth-pack/numbers/ask/AskSky.java",
+    "truth-pack/numbers/ask/Vanilla.java",
+    "truth-pack/numbers/ask/World.java",
     # Original generator of the Java character tables: calls only the public Character API and prints ranges; no JDK implementation source.
     "tools/JavaCharacterTables.java",
+    # Original dumpers that call the player's own copy of vanilla and write what it returns; no game code in them.
+    "tools/dump-entity-models/DumpEntityModels.java",
+    "tools/dump-fluid-states/DumpFluidStates.java",
     "tests/java/JfrFixture.java",
     # HISTORY-ONLY: original JDK-only arithmetic and exception oracle for two synthetic jars, no longer in the current tree.
     "crates/horizon-mmt-runtime/tests/Dispatch.java",

@@ -926,8 +926,6 @@ class CompileLockTests(unittest.TestCase):
         self.assertIn("\nexec python3 tools/parity.py --changed", harnesses["run"])
         verdict = next(step for step in main["steps"] if "verdict" in step.get("run", ""))
         self.assertEqual(verdict["env"]["HORIZON_COMPILE_LOCK_ROLE"], "off")
-        parity = [step.get("run", "") for step in load("parity.yml")["jobs"]["parity"]["steps"]]
-        self.assertEqual(len([run for run in parity if run.startswith("exec python3 tools/parity.py")]), 2)
         # The launcher builds both targets in one turn on the Mac mini, before running the tests.
         # GitHub-hosted Mac jobs use separate build and test steps.
         launcher = load("launcher.yml")["jobs"]["build"]

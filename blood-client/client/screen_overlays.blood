@@ -681,7 +681,7 @@ priv fn push_widget_btn_3slice(
         hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
     }
     let tw = mc_text_width(label.clone(), sc, reg)
-    push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, bx + (bw - tw) * 0.5f32, by + 6.0f32 * sc, sc, label, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+    push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, bx + ((bw / sc + 0.5f32).to_i32() / 2 - (tw / sc + 0.5f32).to_i32() / 2).to_f32() * sc, by + 6.0f32 * sc, sc, label, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
 }
 
 /// Appends Mojang's `192x192` `LecternScreen` / `BookViewScreen` (`gui/book.png`) + `"Done"` & `"Take Book"` buttons
@@ -900,10 +900,16 @@ pub fn upload_hud_with_world_overlays(
     attack_strength: f32,
     vignette_strength: f32,
     reg: BakedRegistry,
+    glow: HudMesh,
 ) needs { WgpuHost } {
     let st = state
     for ci in 0u64..st.chat_lines.len() {
         st.chat_lines[ci] = translate_chat_line(st.chat_lines[ci].clone(), reg.lang_en_us)
+    }
+    // A boss bar's name arrives as a language key (`entity.minecraft.wither`).
+    st.boss_bar.title = translate_chat_line(st.boss_bar.title.clone(), reg.lang_en_us)
+    for bi in 0u64..st.boss_bar.extra_bars.len() {
+        st.boss_bar.extra_bars[bi].title = translate_chat_line(st.boss_bar.extra_bars[bi].title.clone(), reg.lang_en_us)
     }
     let ov = extract_live_overlay_state(st.chat_lines.view_of(), player_dead, paused, tab_held, attack_strength)
     apply_live_overlay_to_hud_state(mut st, ov)
@@ -917,6 +923,9 @@ pub fn upload_hud_with_world_overlays(
     let has_fire_res = (mob_effects_mask & (1u64 << MOB_EFFECT_FIRE_RESISTANCE.to_u64())) != 0u64
     let eye_in_lava = eye_blk >= 96u16 && eye_blk <= 111u16
     append_lava_fire_overlay(mut hud, on_fire || (!has_fire_res && eye_in_lava), eye_in_lava, st.width, st.height)
+    let glow_base = hud.vertices.len().to_u32()
+    for vi in 0u64..glow.vertices.len() { hud.vertices.push(glow.vertices[vi]) }
+    for ii in 0u64..glow.indices.len() { hud.indices.push(glow.indices[ii] + glow_base) }
     let vig = if eye_blk >= 96u16 && eye_blk <= 111u16 { 0.55f32 } else { vignette_strength }
     if vig > 0.001f32 {
         append_fullscreen_atlas_overlay(mut hud, OVERLAY_VIGNETTE_X, OVERLAY_VIGNETTE_Y, vig)

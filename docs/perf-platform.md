@@ -937,7 +937,7 @@ the load settle before stopping it.
   A ~60-line `horizon_perf.js` shipped beside the wasm wraps these, so the UI does not manage wasm memory itself.
   The wasm returns data, ids and warning codes, never English sentences except `summary`. UI strings live in the
   UI's own translation files (`messages/perf/` in the site repository, translation-ready from the start).
-- **The build.** `cargo xtask perf-wasm` writes `target/perf-wasm/{horizon_perf.wasm,horizon_perf.js}`. The `perf-wasm` workflow tests the ABI and uploads that bundle. The site imports the matching reader and wrapper with `npm run perf:import -- HORIZON_SOURCE_DIR PERF_WASM_DIR`, records their source revision and checksums, and checks them before every build. Normal site builds need Node only.
+- **The build.** `cargo xtask perf-wasm` writes `target/perf-wasm/{horizon_perf.wasm,horizon_perf.js}`. `cargo test -p horizon-perf --features wasm --test wasm` tests the ABI. The site imports the matching reader and wrapper with `npm run perf:import -- HORIZON_SOURCE_DIR PERF_WASM_DIR`, records their source revision and checksums, and checks them before every build. Normal site builds need Node only.
 - **Local first, upload by choice.** The page opens a `.hzperf` from a file picker or drag and drop and reads it in
   the browser; nothing leaves the machine unless the user presses **Share**, which uploads and pins it through §7.3
   after a one-line notice of what the file holds (§4.3) and returns a link `…/perf/c/<id>`. Opening a link fetches the capture

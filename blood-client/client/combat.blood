@@ -205,6 +205,47 @@ pub fn McClientConn.send_player_command(mut conn: McClientConn, action_id: i32) 
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
+/// Horses, donkeys, mules, their undead and camels: the mounts with a jump bar.
+pub fn is_horse_like(et: i32) -> bool {
+    et == ENTITY_TYPE_HORSE || et == ENTITY_TYPE_DONKEY || et == ENTITY_TYPE_MULE || et == ENTITY_TYPE_CAMEL
+        || et == ENTITY_TYPE_SKELETON_HORSE || et == ENTITY_TYPE_ZOMBIE_HORSE
+}
+
+/// What `Gui` shows while riding `vehicle`: its hearts (0 for a boat or cart), how many half hearts are
+/// full, and whether the jump bar replaces the experience bar. Without an attribute update the maximum
+/// is the mob's own default.
+/// @derived net/minecraft/client/gui/Gui.renderVehicleHealth, getVehicleMaxHearts & renderJumpMeter
+pub fn vehicle_hud(world: VoxelWorld, vehicle: i32) -> (i32, i32, bool) {
+    if vehicle <= 0 { return (0, 0, false) }
+    let .Some(ent) = world.entities.lookup(vehicle) else { return (0, 0, false) }
+    let et = ent.entity_type
+    let base = if et == ENTITY_TYPE_HORSE || et == ENTITY_TYPE_DONKEY || et == ENTITY_TYPE_MULE || et == ENTITY_TYPE_LLAMA || et == ENTITY_TYPE_TRADER_LLAMA { 53.0f32 }
+        else if et == ENTITY_TYPE_SKELETON_HORSE || et == ENTITY_TYPE_ZOMBIE_HORSE { 15.0f32 }
+        else if et == ENTITY_TYPE_CAMEL { 32.0f32 }
+        else if et == ENTITY_TYPE_STRIDER { 20.0f32 }
+        else if et == ENTITY_TYPE_PIG { 10.0f32 }
+        else { return (0, 0, false) }
+    let max = match world.entity_max_health.lookup(vehicle) { .Some(m) => m, .None => base }
+    let health = match world.entity_health.lookup(vehicle) { .Some(h) => h, .None => max }
+    let hearts = (max + 0.5f32).to_i64().to_i32() / 2
+    (if hearts > 30 { 30 } else { hearts }, std.f32.ceil(health).to_i32(), is_horse_like(et) && world.saddled.contains(vehicle))
+}
+
+/// `LocalPlayer.getJumpRidingScale` after holding jump for `ticks`: a full bar at 10, then sinking to 0.8.
+/// @derived net/minecraft/client/player/LocalPlayer.aiStep
+pub fn riding_jump_scale(ticks: i32) -> f32 {
+    if ticks <= 0 { return 0.0f32 }
+    if ticks < 10 { ticks.to_f32() * 0.1f32 } else { 0.8f32 + 2.0f32 / (ticks - 9).to_f32() * 0.1f32 }
+}
+
+/// Play C2S `PlayerCommand(START_RIDING_JUMP)` with the bar's charge in percent.
+pub fn McClientConn.send_riding_jump(mut conn: McClientConn, scale: f32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_player_command_payload(conn.entity_id, 5, (scale * 100.0f32).to_i64().to_i32())
+    queue_packet(mut conn.tx, C2S_PLAYER_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
 /// Builds Play C2S `UseItem` (`0x39`, protocol 767) payload (hand, sequence, yaw, pitch) for right-clicking air.
 /// @derived net/minecraft/network/protocol/game/ServerboundUseItemPacket
 pub fn build_use_item_payload(hand: i32, seq: i32, yaw_deg: f32, pitch_deg: f32) -> Vec<u8> {
@@ -870,6 +911,9 @@ priv fn apply_world_sync_play_packet(
                         if op == 0u8 { add_sum += amt } else if op == 1u8 { mul_base += amt } else if op == 2u8 { mul_tot *= (1.0 + amt) }
                         cur = r3
                     }
+                    if aid == 16 && eid != local_eid {
+                        world.entity_max_health.insert(eid, ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32())
+                    }
                     if eid == local_eid {
                         let val = ((base_v + add_sum) * (1.0 + mul_base) * mul_tot).to_f32()
                         if aid == 17 {
@@ -1101,6 +1145,7 @@ pub fn apply_combat_play_packet(
             if (try mc_read_varint(raw, p1)) is .Ok((cnt, cur)) {
                 combat.passenger_updates += 1u64
                 let found_local = false
+                if cnt > 0 { world.ridden.insert(veh_eid) } else { let _ = world.ridden.remove(veh_eid) }
                 let lim = if cnt < 0 { 0u64 } else if cnt > 64 { 64u64 } else { cnt.to_u64() }
                 for _ in 0u64..lim {
                     let .Ok((peid, np)) = try mc_read_varint(raw, cur) else { break }

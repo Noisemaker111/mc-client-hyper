@@ -213,6 +213,11 @@ pub struct HudState {
     pub underwater: bool
     pub xp_progress: f32
     pub xp_level: i32
+    /// The ridden mob's hearts (0 on foot or in a boat), its health in half hearts, and the jump bar.
+    pub vehicle_hearts: i32 = 0
+    pub vehicle_health: i32 = 0
+    pub jump_bar: bool = false
+    pub jump_scale: f32 = 0.0f32
     pub chat_lines: Vec<str>
     pub chat_input_open: bool = false
     pub chat_input_text: str = ""
@@ -738,7 +743,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     // @derived net/minecraft/client/gui/Gui.renderSelectedItemName
     let held_stack = state.container.hotbar_item(state.selected_slot)
     if state.held_name_alpha > 0.0f32 && !held_stack.is_empty() {
-        let label = item_hover_name(held_stack.item_id, reg.lang_en_us)
+        let label = stack_hover_name(held_stack, reg.lang_en_us)
         if !label.is_empty() {
             let (lr, lg, lb) = item_rarity_rgb(held_stack.item_id, held_stack.enchanted)
             let text_w = (mc_text_width(label, 1.0f32, reg) + 0.5f32).to_i32()
@@ -753,15 +758,21 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     if state.show_survival_hud {
         // 5a. Official Mojang `experience_bar_background.png` + `experience_bar_progress.png` (182x5)
         let xp_y = sh - 29.0f32 * gui_scale
+        // `renderJumpMeter` takes the experience bar's place on a saddled mount.
+        let (bg_x, bg_y, fill_x, fill_y, progress) = if state.jump_bar {
+            (SPRITE_JUMP_BG_X, SPRITE_JUMP_BG_Y, SPRITE_JUMP_FILL_X, SPRITE_JUMP_FILL_Y, state.jump_scale)
+        } else {
+            (SPRITE_XP_BG_X, SPRITE_XP_BG_Y, SPRITE_XP_FILL_X, SPRITE_XP_FILL_Y, state.xp_progress)
+        }
         push_sprite_rect(
             mut vertices, mut indices, sw, sh,
             bar_x, xp_y,
             SPRITE_XP_BG_W.to_f32() * gui_scale,
             SPRITE_XP_BG_H.to_f32() * gui_scale,
-            SPRITE_XP_BG_X, SPRITE_XP_BG_Y, SPRITE_XP_BG_W, SPRITE_XP_BG_H,
+            bg_x, bg_y, SPRITE_XP_BG_W, SPRITE_XP_BG_H,
             1.0f32,
         )
-        let xp_clamped = if state.xp_progress < 0.0f32 { 0.0f32 } else if state.xp_progress > 1.0f32 { 1.0f32 } else { state.xp_progress }
+        let xp_clamped = if progress < 0.0f32 { 0.0f32 } else if progress > 1.0f32 { 1.0f32 } else { progress }
         let fill_px = (xp_clamped * SPRITE_XP_FILL_W.to_f32() + 0.5f32).to_u32()
         let fill_w = if fill_px > SPRITE_XP_FILL_W { SPRITE_XP_FILL_W } else { fill_px }
         if fill_w > 0u32 {
@@ -770,7 +781,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 bar_x, xp_y,
                 fill_w.to_f32() * gui_scale,
                 SPRITE_XP_FILL_H.to_f32() * gui_scale,
-                SPRITE_XP_FILL_X, SPRITE_XP_FILL_Y, fill_w, SPRITE_XP_FILL_H,
+                fill_x, fill_y, fill_w, SPRITE_XP_FILL_H,
                 1.0f32,
             )
         }
@@ -842,7 +853,21 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         } else {
             (SPRITE_FOOD_BG_X, SPRITE_FOOD_BG_Y, SPRITE_FOOD_FULL_X, SPRITE_FOOD_FULL_Y, SPRITE_FOOD_HALF_X, SPRITE_FOOD_HALF_Y)
         }
-        for fi in 0i32..10i32 {
+        // `renderVehicleHealth`: the mount's hearts stand where the drumsticks were, ten to a row.
+        let vehicle_rows = (state.vehicle_hearts + 9) / 10
+        for vi in 0i32..state.vehicle_hearts {
+            let vx = bar_x + (182 - 9 - (vi % 10) * 8).to_f32() * gui_scale
+            let vy = sh - (39 + (vi / 10) * 10).to_f32() * gui_scale
+            let size = SPRITE_HEART_W.to_f32() * gui_scale
+            push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_BG_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            if vi * 2 + 1 < state.vehicle_health {
+                push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_FULL_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            } else if vi * 2 + 1 == state.vehicle_health {
+                push_sprite_rect(mut vertices, mut indices, sw, sh, vx, vy, size, size, SPRITE_HEART_VEHICLE_HALF_X, SPRITE_HEART_VEHICLE_Y, SPRITE_HEART_W, SPRITE_HEART_H, 1.0f32)
+            }
+        }
+        let drumsticks = if state.vehicle_hearts > 0 { 0 } else { 10 }
+        for fi in 0i32..drumsticks {
             let fx = bar_x + (182 - 9 - fi * 8).to_f32() * gui_scale
             push_sprite_rect(
                 mut vertices, mut indices, sw, sh,
@@ -921,7 +946,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
                 }
                 push_sprite_rect(
                     mut vertices, mut indices, sw, sh,
-                    bx, arm_row_y,
+                    bx, arm_row_y - (if vehicle_rows > 1 { (vehicle_rows - 1) * 10 } else { 0 }).to_f32() * gui_scale,
                     SPRITE_AIR_W.to_f32() * gui_scale,
                     SPRITE_AIR_H.to_f32() * gui_scale,
                     bsx, bsy, SPRITE_AIR_W, SPRITE_AIR_H,
@@ -931,10 +956,11 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         }
 
         // 5f. Authentic Vanilla lime-green XP level badge with 1px black 4-way outline centered above XP bar
-        if state.xp_level > 0 {
+        if state.xp_level > 0 && !state.jump_bar {
             let lvl_txt = "${state.xp_level}"
             let tw = mc_text_width(lvl_txt, gui_scale, reg)
-            let lx = (sw - tw) * 0.5f32
+            // `Gui.renderExperienceLevel`: `(guiWidth - fontWidth) / 2` in whole GUI pixels.
+            let lx = (((sw / gui_scale).to_i32() - (tw / gui_scale + 0.5f32).to_i32()) / 2).to_f32() * gui_scale
             let ly = sh - 35.0f32 * gui_scale
             push_mc_text(mut vertices, mut indices, sw, sh, lx + gui_scale, ly, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
             push_mc_text(mut vertices, mut indices, sw, sh, lx - gui_scale, ly, gui_scale, lvl_txt, 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
@@ -970,24 +996,19 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         visible_chat.push(raw_txt.clone())
     }
     if visible_chat.len() > 0u64 {
-        let max_show: u64 = 6u64
+        // Ten unfocused lines; each backdrop spans the whole 320px chat width plus its margins, not its text.
+        // @derived net/minecraft/client/gui/components/ChatComponent.render
+        let max_show: u64 = 10u64
         let total_lines = visible_chat.len()
         let start_idx: u64 = if total_lines > max_show { total_lines - max_show } else { 0u64 }
         let shown = total_lines - start_idx
         let line_h = 9.0f32 * gui_scale
-        let chat_x = 2.0f32 * gui_scale
-        let chat_bottom = sh - 48.0f32 * gui_scale
-        let box_w = 320.0f32 * gui_scale
-        let max_box_w = if box_w > sw * 0.52f32 { sw * 0.52f32 } else { box_w }
         for ci in 0u64..shown {
             let raw_txt = visible_chat[start_idx + ci]
             let row_from_bottom = (shown - 1u64 - ci).to_f32()
-            let ly = chat_bottom - (row_from_bottom + 1.0f32) * line_h
-            let tw = mc_text_width(raw_txt, gui_scale, reg)
-            let w_needed = tw + 8.0f32 * gui_scale
-            let clamped_w = if w_needed > max_box_w { max_box_w } else { w_needed }
-            push_solid_rect(mut vertices, mut indices, sw, sh, chat_x, ly, clamped_w, line_h, 0.0f32, 0.0f32, 0.0f32, 0.50f32)
-            push_mc_text(mut vertices, mut indices, sw, sh, chat_x + 4.0f32 * gui_scale, ly + 0.5f32 * gui_scale, gui_scale, raw_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+            let ly = sh - 40.0f32 * gui_scale - (row_from_bottom + 1.0f32) * line_h
+            push_solid_rect(mut vertices, mut indices, sw, sh, 0.0f32, ly, 332.0f32 * gui_scale, line_h, 0.0f32, 0.0f32, 0.0f32, 0.50f32)
+            push_mc_text(mut vertices, mut indices, sw, sh, 4.0f32 * gui_scale, ly + gui_scale, gui_scale, raw_txt, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
         }
     }
 
@@ -1016,7 +1037,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         let bg_w = bg_r - bg_x
         push_solid_rect(mut vertices, mut indices, sw, sh, bg_x, header_y - gui_scale, bg_w, line_h, 0.0f32, 0.0f32, 0.0f32, 0.40f32)
         let title_w = mc_text_width(title_str, gui_scale, reg)
-        push_mc_text(mut vertices, mut indices, sw, sh, left_x + (max_w - title_w) * 0.5f32, header_y, gui_scale, title_str, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
+        push_mc_text(mut vertices, mut indices, sw, sh, left_x + ((max_w / gui_scale + 0.5f32).to_i32() / 2 - (title_w / gui_scale + 0.5f32).to_i32() / 2).to_f32() * gui_scale, header_y, gui_scale, title_str, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
         for ei in 0u64..sb_ov.scoreboard_entries.len() {
             let e = sb_ov.scoreboard_entries[ei]
             let ry = header_y + (ei + 1u64).to_f32() * line_h
@@ -1109,7 +1130,7 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
             }
             let btitle = if b_title.is_empty() { "Ender Dragon" } else { b_title }
             let tw = mc_text_width(btitle, gui_scale, reg)
-            let tx = (sw - tw) * 0.5f32
+            let tx = centered_text_x(sw, gui_scale, gui_scale, tw)
             let ty = by - 9.0f32 * gui_scale
             push_mc_text(mut vertices, mut indices, sw, sh, tx, ty, gui_scale, btitle, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
         }

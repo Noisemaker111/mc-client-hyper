@@ -132,17 +132,20 @@ fn star_vertex(vid: u32) -> SOut {
   let moon_uv = vec2<f32>((mcol * 32.0 + clamp(mu * 0.5 + 0.5, 0.0, 0.999) * 32.0) / 1024.0,
                           (1024.0 + mrow * 32.0 + clamp(0.5 - mv * 0.5, 0.0, 0.999) * 32.0) / ah);
   let moon_tex = textureSample(atlas_tex, atlas_samp, moon_uv);
+  // `renderEndSky`: the down face and its five turns (`XP` 90, -90, 180, `ZP` 90, -90), each carrying its picture
+  // round with it. `p` is the ray turned back onto the down face.
   let ear = abs(ray);
-  var ecuv: vec2<f32>;
-  if (ear.x >= ear.y && ear.x >= ear.z) {
-    ecuv = vec2<f32>(ray.z, ray.y) / max(ear.x, 0.0001);
-  } else if (ear.y >= ear.x && ear.y >= ear.z) {
-    ecuv = vec2<f32>(ray.x, ray.z) / max(ear.y, 0.0001);
+  var p: vec3<f32>;
+  if (ear.y >= ear.x && ear.y >= ear.z) {
+    p = select(vec3<f32>(ray.x, -ray.y, -ray.z), ray, ray.y < 0.0);
+  } else if (ear.z >= ear.x) {
+    p = select(vec3<f32>(ray.x, -ray.z, ray.y), vec3<f32>(ray.x, ray.z, -ray.y), ray.z < 0.0);
   } else {
-    ecuv = vec2<f32>(ray.x, ray.y) / max(ear.z, 0.0001);
+    p = select(vec3<f32>(-ray.y, ray.x, ray.z), vec3<f32>(ray.y, -ray.x, ray.z), ray.x > 0.0);
   }
-  let es_tile = fract((ecuv * 0.5 + vec2<f32>(0.5, 0.5)) * 16.0);
-  let end_uv = vec2<f32>((768.0 + es_tile.x * 127.0) / 1024.0, (512.0 + es_tile.y * 127.0) / ah);
+  let es_tile = fract((p.xz / max(-p.y, 0.0001) * 0.5 + vec2<f32>(0.5, 0.5)) * 16.0);
+  let end_texel = min(es_tile * 128.0, vec2<f32>(127.5, 127.5));
+  let end_uv = vec2<f32>((768.0 + end_texel.x) / 1024.0, (512.0 + end_texel.y) / ah);
   let end_tex = textureSample(atlas_tex, atlas_samp, end_uv);
   if (dim_mode >= 1.5) {
     return vec4<f32>(end_tex.rgb * (40.0 / 255.0), 1.0);
@@ -150,11 +153,9 @@ fn star_vertex(vid: u32) -> SOut {
   if (u.sun_dir.w < 0.0) {
     return vec4<f32>(u.fog_color.rgb, 1.0);
   }
+  // `renderSky` draws nothing for the Nether: behind the world is the colour the frame was cleared to, the fog's.
   if (dim_mode >= 0.5) {
-    let h = pow(1.0 - clamp(abs(ray.y), 0.0, 1.0), 2.0);
-    let glow_bot = clamp(-ray.y * 1.8, 0.0, 1.0) * 0.16;
-    let ncol = mix(u.sky_zenith.rgb, u.fog_color.rgb, h) + u.fog_color.rgb * glow_bot;
-    return vec4<f32>(ncol, 1.0);
+    return vec4<f32>(u.fog_color.rgb, 1.0);
   }
   let twilight = u.sky_cycle.y;
   let star_vis = u.sky_cycle.z;
@@ -310,17 +311,25 @@ fn sample_mip(tx: f32, ty: f32, local: vec2<f32>, level: i32) -> vec4<f32> {
 }
 fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   let is_raw = (f.flags & 64u) != 0u;
-  let tx = f32(f.tile_id & 63u);
+  var tx = f32(f.tile_id & 63u);
   let ty = f32((f.tile_id >> 6u) & 31u);
   let is_direct = (f.flags & 32u) != 0u;
-  let raw_uv = select(fract(f.uv), f.uv, is_direct);
+  var raw_uv = select(fract(f.uv), f.uv, is_direct);
+  // A 32-pixel sprite (the flowing fluids) lies in four tiles, one per quarter.
+  var texels = 16.0;
+  if ((f.tile_id & 2048u) != 0u && f.tile_id < 4000u) {
+    let quarter = min(floor(raw_uv * 2.0), vec2<f32>(1.0, 1.0));
+    raw_uv = raw_uv * 2.0 - quarter;
+    tx += quarter.y * 2.0 + quarter.x;
+    texels = 32.0;
+  }
   let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
   let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
   let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
   let base = textureSample(atlas_tex, atlas_samp, final_uv);
   // `NEAREST_MIPMAP_LINEAR` over 4 levels. Crosses, torches and other loose shapes are vanilla's unmipped `cutout`.
-  let dx = dpdx(f.uv) * 16.0;
-  let dy = dpdy(f.uv) * 16.0;
+  let dx = dpdx(f.uv) * texels;
+  let dy = dpdy(f.uv) * texels;
   let lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0)), 0.0, 4.0);
   if (is_raw || (f.flags & 7u) >= 6u || lod <= 0.0 || sample_mip(tx, ty, local, 1).a * 255.0 > 0.5 && sample_mip(tx, ty, local, 1).a * 255.0 < 1.5) {
     return base;
@@ -332,7 +341,7 @@ fn sample_sun_shadow(f: VOut) -> f32 {
   let ndir = f.flags & 7u;
   let sdir = normalize(u.sun_dir.xyz);
   let n = decode_face_normal(ndir);
-  let is_cross = (ndir == 6u) || ((f.flags & 64u) != 0u);
+  let is_cross = (ndir >= 6u) || ((f.flags & 64u) != 0u);
   let ndotl = select(dot(n, sdir), 0.72, is_cross);
   let n_off = select(0.052, 0.018, is_cross);
   let biased_pos = f.world_pos + n * n_off + sdir * 0.032;
@@ -430,7 +439,7 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   // Vanilla `assets/minecraft/shaders/include/fog.glsl` (`linear_fog` + `fog_distance`):
   // spherical distance for Nether/End/underwater (`FogShape.SPHERE`), cylindrical for Overworld terrain,
   // and `smoothstep(fogStart, fogEnd, dist)` for all fog modes.
-  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5 || fog_start < 0.0 || fog_end <= 16.0);
+  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), (dim_mode >= 0.5 && dim_mode < 1.5) || fog_start < fog_end * 0.5 || fog_end <= 16.0);
   let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
   let fog = t * t * (3.0 - 2.0 * t);
   return mix(lit, u.fog_color.rgb, fog);
@@ -454,7 +463,7 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
     let cfog = clamp((hdist - 150.0) / 180.0, 0.0, 1.0);
     // ClientLevel.getCloudColor: day=[1,1,1], midnight darkened below horizon fog, plus rain/thunder darkening
     let cf = clamp((u.sky_cycle.x - 0.24) / 0.76, 0.0, 1.0);
-    let cloud_raw = vec3<f32>(cf * 0.975 + 0.025, cf * 0.975 + 0.025, cf * 0.96 + 0.04);
+    let cloud_raw = vec3<f32>(cf * 0.9 + 0.1, cf * 0.9 + 0.1, cf * 0.85 + 0.15);
     let rain_w = clamp(u.weather_params.x, 0.0, 1.0);
     let thund_w = clamp(u.weather_params.z, 0.0, 1.0);
     let cloud_base = darken_cloud_weather(cloud_raw, rain_w, thund_w);
@@ -474,7 +483,7 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
   // Vanilla `RenderType.cutoutMipped()` enables backface culling on full-cube cutout blocks
   // (all Fancy leaves & glass, encoded with `ndir < 6 && uv_mode == TILED (0)`), preventing
   // reversed back-facing neighbor leaf faces from sealing canopy transparency holes.
-  if (!is_front && (f.flags & 7u) < 6u && (f.flags & 96u) == 0u) {
+  if (!is_front && ((f.flags & 7u) == 7u || (f.flags & 7u) < 6u && (f.flags & 96u) == 0u)) {
     discard;
   }
   let tex = sample_voxel_tile(f);
@@ -484,7 +493,13 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
   }
   return vec4<f32>(shade_and_fog(tex.rgb, f, sun_vis), 1.0);
 }
-@fragment fn fs_translucent(f: VOut) -> @location(0) vec4<f32> {
+@fragment fn fs_translucent(f: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+  if (f.tile_id == 4093u) {
+    // `BeaconRenderer`'s glow: the beam texture at alpha 32/255, front faces only (`RenderType.beaconBeam` culls).
+    if (!is_front) { discard; }
+    let glow = textureSampleLevel(atlas_tex, atlas_samp, f.uv, 0.0);
+    return vec4<f32>(shade_and_fog(glow.rgb, f, 1.0), glow.a * 32.0 / 255.0);
+  }
   if (f.tile_id == 4094u) {
     // Vanilla `LevelRenderer.renderWorldBorder`: tiled `misc/forcefield.png` (`SPRITE_WORLD_BORDER` at `(840, 1392)`),
     // exact per-wall UV sign (`maxX/minZ`: `-0.5`, `minX/maxZ`: `+0.5`) and `BorderStatus.getColor()` (`0x20A0FF`).
@@ -511,7 +526,7 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
     let hdist = length(delta.xz);
     let cfog = clamp((hdist - 150.0) / 180.0, 0.0, 1.0);
     let cf = clamp((u.sky_cycle.x - 0.24) / 0.76, 0.0, 1.0);
-    let cloud_raw = vec3<f32>(cf * 0.975 + 0.025, cf * 0.975 + 0.025, cf * 0.96 + 0.04);
+    let cloud_raw = vec3<f32>(cf * 0.9 + 0.1, cf * 0.9 + 0.1, cf * 0.85 + 0.15);
     let rain_w = clamp(u.weather_params.x, 0.0, 1.0);
     let thund_w = clamp(u.weather_params.z, 0.0, 1.0);
     let cloud_base = darken_cloud_weather(cloud_raw, rain_w, thund_w);

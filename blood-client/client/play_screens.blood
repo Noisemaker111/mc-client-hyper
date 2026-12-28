@@ -752,14 +752,14 @@ pub fn load_remaining_jar_models_and_anims(
             if packer.tile_cache.lookup(k0).is_some() || packer.tile_cache.lookup(k1).is_some() {
                 total_block_textures += 1u64
             } else {
-                let (tid, _hc, _ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, rel, 0u8)
+                let (tid, _hc, _ht) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, rel)
                 if tid != TILE_MISSING { total_block_textures += 1u64 }
             }
         }
     }
-    let (fire_1, _f_cut, _f_tr) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/fire_1", 0u8)
+    let (fire_1, _f_cut, _f_tr) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "block/fire_1")
     if fire_1 != TILE_MISSING { reg.tile_fire_1 = fire_1 }
-    let (sh_tid, _sh_cut, _sh_tr) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "misc/shadow", 0u8)
+    let (sh_tid, _sh_cut, _sh_tr) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "misc/shadow")
     if sh_tid != TILE_MISSING {
         reg.tile_entity_shadow = sh_tid
         // Scale Vanilla `misc/shadow.png` peak alpha to ~0.38 for soft sunlit ground contact shadows
@@ -1045,27 +1045,7 @@ pub fn sample_entity_eye_light(world: VoxelWorld, ent: RemoteEntity) -> (u8, u8)
 /// then emits main-hand items (`ItemInHandLayer`) & worn armour (`HumanoidArmorLayer`) from `S2C_SET_EQUIPMENT`.
 /// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer
 pub fn apply_entity_eye_light_and_equipment(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
-    let keys = world.entities.keys_view()
-    // 1. Upgrade any mob vertices whose feet-sampled sky_light was 0 while eye-level sky_light > 0
-    for i in 0u64..keys.len() {
-        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        let (eye_sky, eye_blk) = sample_entity_eye_light(world, ent)
-        if eye_sky == 0u8 && eye_blk == 0u8 { continue }
-        let ex = ent.x.to_f32(); let ey = ent.y.to_f32(); let ez = ent.z.to_f32()
-        for vi in 0u64..mesh.vertices.len() {
-            let v = mesh.vertices[vi]
-            if (v.x - ex).abs() < 1.2f32 && (v.z - ez).abs() < 1.2f32 && v.y >= ey - 0.5f32 && v.y <= ey + 2.6f32 {
-                let cur_sky = ((v.packed_meta >> 8u32) & 255u32).to_u8()
-                let cur_blk = ((v.packed_meta >> 16u32) & 255u32).to_u8()
-                if eye_sky > cur_sky || eye_blk > cur_blk {
-                    let ns = if eye_sky > cur_sky { eye_sky } else { cur_sky }
-                    let nb = if eye_blk > cur_blk { eye_blk } else { cur_blk }
-                    mesh.vertices[vi].packed_meta = (v.packed_meta & 0xff00_00ffu32) | (ns.to_u32() << 8u32) | (nb.to_u32() << 16u32)
-                }
-            }
-        }
-    }
-    // 2. Emit main-hand held items & armor plates (`S2C_SET_EQUIPMENT` slots 0, 2..5)
+    // Emit main-hand held items & armor plates (`S2C_SET_EQUIPMENT` slots 0, 2..5)
     append_entity_equipped_items(mut mesh, world, reg)
 }
 
@@ -1079,11 +1059,11 @@ pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg:
         ent.item_state = reg.resolve_item_state(ent.item_state)
         if ent.entity_type == ENTITY_TYPE_SNOW_GOLEM {
             // Exact Vanilla 1.21.1 `SnowGolemHeadLayer.render`: carved pumpkin (`5866`) at 0.625 scale (`r=5/16`)
-            // centered on the head (`y = 1.25..1.875`).
+            // centered `0.34375` above the head pivot at `1.501 - 0.25` (`y = 1.28..1.91`).
             // @derived net/minecraft/client/renderer/entity/layers/SnowGolemHeadLayer
             let (sg_sky, sg_blk) = sample_entity_eye_light(world, ent)
             // The head block turns with the head; its north face is the carved one.
-            let head = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 1.5625f32, ent.z.to_f32())
+            let head = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 1.59475f32, ent.z.to_f32())
                 .mul(Pose4.rot_y((180.0f32 - ent.head_yaw_deg) * 0.0174532925f32))
                 .mul(Pose4.scaling(0.625f32, 0.625f32, 0.625f32))
                 .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))

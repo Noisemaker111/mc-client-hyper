@@ -1058,11 +1058,42 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // What `isShaking` and the strider's layers ask: no AI (bit 2), immune to zombification or
+        // saddled (bit 1), suffocating (bit 4).
+        let zombifies = etype == ENTITY_TYPE_HOGLIN || etype == ENTITY_TYPE_PIGLIN || etype == ENTITY_TYPE_PIGLIN_BRUTE
+        if !is_self && (zombifies || etype == ENTITY_TYPE_STRIDER) && p1 < payload.len() {
+            // `Mob` flags 15, `AbstractPiglin` 16, `Hoglin` 17, `Strider` suffocating 18 and saddle 19.
+            let (mask, on) = if idx == 15u8 && ser == 0 { (0x02u8, (payload[p1] & 0x01u8) != 0u8) }
+                else if ser == 8 && ((idx == 16u8 && zombifies && etype != ENTITY_TYPE_HOGLIN) || (idx == 17u8 && etype == ENTITY_TYPE_HOGLIN) || (idx == 19u8 && etype == ENTITY_TYPE_STRIDER)) { (0x01u8, payload[p1] != 0u8) }
+                else if ser == 8 && idx == 18u8 && etype == ENTITY_TYPE_STRIDER { (0x04u8, payload[p1] != 0u8) }
+                else { (0u8, false) }
+            if mask != 0u8 {
+                if world.entities.lookup(eid) is .Some(e0) {
+                    let e1 = e0
+                    e1.villager_prof = (e1.villager_prof & (0xffu8 ^ mask)) | (if on { mask } else { 0u8 })
+                    world.upsert_entity(e1)
+                    applied = true
+                }
+                cur = p1 + 1u64
+                continue
+            }
+        }
         // `ArmorStand.DATA_CLIENT_FLAGS`: small, show arms, no base plate, marker.
         if !is_self && etype == ENTITY_TYPE_ARMOR_STAND && idx == 15u8 && ser == 0 && p1 < payload.len() {
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
                 e1.villager_prof = (e1.villager_prof & 0xc0u8) | (payload[p1] & 0x0fu8)
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
+        // `Creeper.DATA_IS_POWERED`.
+        if !is_self && etype == ENTITY_TYPE_CREEPER && idx == 17u8 && ser == 8 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.villager_prof = (e1.villager_prof & 0xfeu8) | (payload[p1] & 0x01u8)
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -1116,6 +1147,19 @@ pub fn apply_set_entity_data_packet(
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
                 e1.villager_prof = (e1.villager_prof & 0xc0u8) | av_u8
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
+        if !is_self && etype == ENTITY_TYPE_PUFFERFISH && idx == 17u8 && ser == 1 {
+            // `Pufferfish.PUFF_STATE`: deflated, half or fully puffed.
+            // @derived net/minecraft/world/entity/animal/Pufferfish
+            let .Ok((puff, p2)) = try mc_read_varint(payload, p1) else { break }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.villager_prof = if puff >= 0 && puff <= 2 { puff.to_u8() } else { 0u8 }
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -1214,7 +1258,14 @@ pub fn apply_set_entity_data_packet(
                 world.remove_entity(eid)
                 return true
             }
+            world.entity_health.insert(eid, hp)
             cur = p2
+            continue
+        }
+        // `AbstractHorse.DATA_ID_FLAGS` bit 4: saddled, so it can be made to jump.
+        if is_horse_like(etype) && idx == 17u8 && ser == 0 && p1 < payload.len() {
+            if (payload[p1] & 4u8) != 0u8 { world.saddled.insert(eid) } else { let _ = world.saddled.remove(eid) }
+            cur = p1 + 1u64
             continue
         }
         if etype == ENTITY_TYPE_HORSE && idx == 18u8 && ser == 1 {
@@ -1674,9 +1725,14 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
         fail .InvalidData
     }
     let has_ench = false
+    let potion: i32 = 0
     for _ in 0u64..add_c.to_u64() {
         let (comp_id, c1) = mc_read_varint(buf, cur)?
         if comp_id == 9 { has_ench = true }
+        if comp_id == 31 && c1 < buf.len() && buf[c1] != 0u8 {
+            let (pid, _end) = mc_read_varint(buf, c1 + 1u64)?
+            potion = pid + 1
+        }
         let .Some(c2) = skip_slot_data_component_1211(buf, c1, comp_id, depth) else {
             fail .InvalidData
         }
@@ -1686,7 +1742,7 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
         let (_rem_id, c1) = mc_read_varint(buf, cur)?
         cur = c1
     }
-    (ContainerSlotItem { item_id, count, enchanted: has_ench }, cur)
+    (ContainerSlotItem { item_id, count, enchanted: has_ench, potion }, cur)
 }
 
 /// Decodes one Vanilla 1.21.1 `Slot` wire entry (`count: VarInt`; if `> 0`: `item_id`, `add_c`, `rem_c`, patches).
@@ -3240,6 +3296,8 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
                 } else if frame.packet_id == S2C_SET_TIME {
                     if (try decode_set_time_packet(raw)) is .Ok((wage, tod)) {
                         conn.world_age = wage
+                        world.game_time = wage
+                        world.entities_dirty = true
                         conn.time_of_day = tod
                         conn.got_time_of_day = true
                     }

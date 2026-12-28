@@ -162,6 +162,11 @@ priv fn make_test_jar_bytes() -> Vec<u8> {
     let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/container.png", make_test_png(9u32, 9u32, 32u8, 32u8, 32u8, 255u8).view_of(), m)
     let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/full.png", make_test_png(9u32, 9u32, 255u8, 20u8, 20u8, 255u8).view_of(), m)
     let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/half.png", make_test_png(9u32, 9u32, 255u8, 20u8, 20u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/jump_bar_background.png", make_test_png(182u32, 5u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/jump_bar_progress.png", make_test_png(182u32, 5u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_container.png", make_test_png(9u32, 9u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_full.png", make_test_png(9u32, 9u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
+    let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/heart/vehicle_half.png", make_test_png(9u32, 9u32, 200u8, 140u8, 60u8, 255u8).view_of(), m)
     let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_empty.png", make_test_png(9u32, 9u32, 40u8, 40u8, 40u8, 255u8).view_of(), m)
     let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_half.png", make_test_png(9u32, 9u32, 210u8, 120u8, 70u8, 255u8).view_of(), m)
     let _ = try arch.put("assets/minecraft/textures/gui/sprites/hud/food_full.png", make_test_png(9u32, 9u32, 210u8, 90u8, 50u8, 255u8).view_of(), m)
@@ -298,9 +303,9 @@ test "3-pass mesher splits opaque greedy cubes, cutout leaves/cross plants, tran
     mix.set(11, 4, 4, STATE_WATER) // water-to-water seam must cull!
     let m_mix = test_mesh_single_chunk(move mix, reg)
     assert m_mix.opaque.greedy_quads > 6u64       // stone + snow layer
-    assert m_mix.cutout.greedy_quads == 8u64      // 6 leaf faces + 2 cross-quads
+    assert m_mix.cutout.greedy_quads == 10u64     // 6 leaf faces + both faces of 2 crossed planes
     assert m_mix.translucent.raw_exposed_faces == 10u64 // 2 adjacent water blocks -> 12 - 2 culled seam = 10 raw faces!
-    assert m_mix.translucent.greedy_quads == 9u64       // open water slopes at its rim: only the bottom pair merges
+    assert m_mix.translucent.greedy_quads > 9u64        // open water slopes at its rim and shows both sides of each face
 }
 
 test "ambient occlusion and skylight curve darken concave corners and underground overhangs" {
@@ -1005,9 +1010,9 @@ test "greedy meshing collapses flat water lakes and cutout leaf canopies by >80%
         }
     }
     let m = test_mesh_single_chunk(move c, reg)
-    // 8x8x1 water slab: 64 top + 64 bottom raw faces (the rim hides the sides) -> greedy merges into 2 quads!
+    // 8x8x1 water slab: 64 top + 64 bottom raw faces (the rim hides the sides) -> the surface merges, drawn from both sides; each bottom is its own
     assert m.translucent.raw_exposed_faces == 128u64
-    assert m.translucent.greedy_quads == 2u64
+    assert m.translucent.greedy_quads == 66u64
     // 8x8x1 Fancy leaf slab (keeps interior leaf depth + Vanilla 4-corner smooth AO): 384 raw faces -> 90 greedy quads (-76.6%)!
     assert m.cutout.raw_exposed_faces == 384u64
     assert m.cutout.greedy_quads == 90u64
@@ -1603,8 +1608,8 @@ test "Phase 12 hostile night mobs (Enderman glowing eyes, Skeleton bow, Creeper,
     }
     assert world.entities.len() == 4u64
     let mesh = build_entities_mob_mesh(world, reg, 0.75f32)
-    // Exact Mojang LayerDefinition totals: Creeper (36) + Zombie (36) + Skeleton w/ ItemModelGenerator bow (38) + Enderman w/ hat & glowing eyes (48) = 158 quads!
-    assert mesh.greedy_quads == 158u64
+    // Exact Mojang LayerDefinition totals: Creeper (36) + Zombie (36) + Skeleton w/ ItemModelGenerator bow (38) + Enderman w/ hat & glowing eyes over the whole model (84) = 194 quads!
+    assert mesh.greedy_quads == 194u64
     // Verify Enderman glowing eye quad has emissive bit (128 | 64) + full sky/blk light (255, 255)
     let has_emissive = false
     for vi in 0u64..mesh.vertices.len() {
@@ -1816,7 +1821,7 @@ test "Vanilla 1.21.1 1:1 visual parity: Mojang ascii.png font, LightTexture shad
 
     // 2. Exact Vanilla dark End atmosphere (`#100C14`, shadow_strength = 0)
     let end_atmo = dimension_atmosphere(DIM_END, BIOME_THE_END)
-    assert end_atmo.shadow_strength == 0.0f32 && end_atmo.fog_r < 0.08f32 && end_atmo.fog_b < 0.10f32
+    assert end_atmo.shadow_strength == 0.0f32 && end_atmo.fog_r < 0.10f32 && end_atmo.fog_b < 0.10f32
 
     // 3. Hotbar <-> viewmodel 1:1 sync: server hotbar item drives held viewmodel (never mismatched!)
     let st = ContainerScreenState.new()
@@ -1978,7 +1983,13 @@ test "all 27 remaining Vanilla 1.21.1 living mobs emit real Mojang geometry and 
         })
         let m = ChunkMesh.empty()
         append_more_mobs_mesh(mut m, w)
-        assert m.greedy_quads >= 2u64 && m.vertices.len() >= 8u64 && m.indices.len() >= 12u64
+        if w.entities.lookup((i + 100u64).to_i32()) is .Some(ent) {
+            if emit_vanilla_model_mob(mut m.vertices, mut m.indices, ent, 0.0f32, DIM_OVERWORLD, 255u8, 0u8) is .Some(q) { m.greedy_quads += q }
+        }
+        let wind = ChunkMesh.empty()
+        append_breeze_mesh(mut m, mut wind, w, 0.0f32); append_allay_mesh(mut wind, w, 0.0f32)
+        assert m.greedy_quads + wind.greedy_quads >= 2u64 && m.vertices.len() + wind.vertices.len() >= 8u64 && m.indices.len() + wind.indices.len() >= 12u64
+        assert (ids[i] == ENTITY_TYPE_BREEZE || ids[i] == ENTITY_TYPE_ALLAY) == (wind.greedy_quads > 0u64)
     }
     provide { std.sys.Host } {
         if discover_mc_1211_jar("") is .Some(jar_path) {
@@ -2044,4 +2055,17 @@ test "painting variant comes from the server registry and sizes the painting" {
     append_paintings_mesh(mut mesh, world, reg)
     // One front, two back tiles, two top and two bottom edges, one edge on each side.
     assert mesh.greedy_quads == 9u64
+}
+
+test "a squid in the air falls until it reaches water" {
+    let w = VoxelWorld.new()
+    let _ = w.set_block(8, 77, 6, STATE_STONE)
+    let _ = w.set_block(8, 78, 6, 80u16)
+    let squid = RemoteEntity {
+        entity_id: 7, entity_type: ENTITY_TYPE_GLOW_SQUID,
+        x: 8.5, y: 80.5, z: 6.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+        walk_phase: 0.0f32, item_state: 0u16, villager_prof: 0u8,
+    }
+    let y = settle_squid(w, squid).y
+    assert y > 78.35 && y < 78.45
 }

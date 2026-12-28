@@ -10,7 +10,7 @@ How decisions are made is in [GOVERNANCE.md](../GOVERNANCE.md); how a change rea
 | Who | Can |
 | --- | --- |
 | **Horizon Team** (GitHub team `horizon-team`, write access) | Review, label and merge pull requests; approve a fork's workflow runs; re-run failed jobs; start workflows by hand (`gh workflow run`); add `release-blocker` to an issue; merge in horizon-mods (form pull requests too) and upload its `staging` files |
-| **Trusted reviewers** (`.github/trusted-reviewers.txt`) | `/nightly`, `/close`, `/reopen`, `/label`, `/unlabel`, `/unclaim` by comment ([release-flow.md](release-flow.md#trusted-reviewers)) |
+| **Trusted reviewers** (`.github/trusted-reviewers.txt`) | `/nightly` by comment ([release-flow.md](release-flow.md#trusted-reviewers)) |
 | **Merge reviewers** (`.github/merge-reviewers.txt`) | `/merge` by comment on someone else's pull request, inside the folders and until the day their line names ([release-flow.md](release-flow.md#merge-reviewers)) |
 | **Council** (🏛️ Council on Discord) | Decide by poll (`/vote`, `/poll start`); emergency actions (GOVERNANCE.md 4.6) |
 | **Organisation owners** (Ludovic and rdbtCVS since 2026-11-11, council poll P28) | Repository variables and secrets (`SELF_HOSTED_CI`, `RELEASES_PAUSED`), branch protection, adding people to GitHub teams, merging past a missing review, the security advisories |
@@ -23,7 +23,7 @@ The organisation has two owners since the council's poll P28, so the last two ro
 Nobody merges automatically. A Team member:
 
 1. Reads the whole diff. For a fork, do it before approving its workflow runs (they wait under **Actions**:
-   "Approve and run") and before adding `run-parity`.
+   "Approve and run").
 2. Waits for `verify`, the one required check. A pull request that changes no Rust finishes it in about a minute.
 3. Merges with a merge commit once `verify` passed, no change request is open and every comment has been read. A
    "don't merge" from anyone holds it. Never merge your own pull request, never use `gh pr merge --auto`, never
@@ -66,18 +66,16 @@ commit, while players keep the last published build.
 
 Some jobs run only on the maintainer's machines, because they need his own copy of Minecraft or a Mac
 ([ci-runners.md](ci-runners.md)). When those machines are off, those jobs wait up to a day and then fail. The
-**runner watch** opens one issue, "CI: self-hosted runners are not taking jobs", within about 2 hours, listing what
-is waiting, and closes it once the runners are back.
 
 | Runner label | What waits | What to do |
 | --- | --- | --- |
-| `horizon-light` (bots) | Triage and claim commands, labels, overlap notes, the Mojang check | An organisation owner sets `SELF_HOSTED_CI` to `off` (Settings → Secrets and variables → Actions → Variables). Then everything runs on GitHub |
+| `horizon-light` (bots) | Merge and Nightly command answers | An organisation owner sets `SELF_HOSTED_CI` to `off` (Settings → Secrets and variables → Actions → Variables). Then everything runs on GitHub |
 | `horizon-checks` | `verify` of pull requests ending in 0, approved forks' included | Same switch (`off` or `light`), then re-run the waiting checks. Forks' pull requests see no repository variable, so they wait for these runners |
-| `horizon-game` | A deliberately requested parity job (a `run-parity` label) or a hand-started nightly/JFR run | No current repository runner advertises this label, and automatic pull-request parity no longer queues for one (`SELF_HOSTED_PARITY` unset, #21695). It isn't required: merge on `verify`, label pull requests that touch gameplay `needs-proof`, and cancel a labelled run still waiting. Once a `horizon-game` runner is registered, set `SELF_HOSTED_PARITY=true` to restore automatic pull-request parity |
+| `horizon-game` | Nothing is routed to it | No current repository runner advertises this label |
 | `horizon-parity-main` | parity-main on main | Check the `z2-parity-main` service on z2-mini. Do not route pull requests or fork jobs to this label |
 | `horizon-release` | The launcher's macOS release builds | Nothing can be done on GitHub. No launcher release until a Mac is back (the game's macOS builds run on GitHub's `macos-15`) |
 
-What keeps working without them: `verify` and merging, triage and labels (once `SELF_HOSTED_CI=off`), Kira, the
+What keeps working without them: `verify` and merging, Kira, the
 website, the mods registry and its checks, the official server.
 
 ### z2 parity-main service
@@ -91,7 +89,7 @@ requests never reach the workspace holding Mojang files even when their workflow
 
 When issue #21695 reports a wait, an owner checks the service and runner before re-running the latest `parity-main`
 workflow. If the service is down, preserve its data directory and inspect the unit journal. Do not copy the data into a
-PR workspace, add the label to `parity.yml`, or enable the runner for another repository.
+PR workspace, add the label to a workflow, or enable the runner for another repository.
 
 What the council decides about it (which pull requests may still merge without the vanilla harnesses, and who could
 host a runner with their own Minecraft) is a poll, not a rule on this page.
