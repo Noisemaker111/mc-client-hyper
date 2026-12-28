@@ -89,4 +89,9 @@ export const STEPS: Record<string, Step> = {
     setup: ["tp {u} 0.5 -60 0.5 0 0", "setblock 0 -59 2 minecraft:anvil"],
     press: [[2, "click:key.use"], [20, "click:key.escape"]], ticks: 35,
   },
+  respawn: {
+    during: [[5, "kill {u}"]],
+    // A jump and a click beside the button do nothing; then the click on Respawn.
+    press: [...hold(40, 42, "key.jump"), [44, "cursor:20,20"], [45, "click:key.attack"], [50, "cursor:426,284"], [52, "click:key.attack"]], ticks: 80,
+  },
 };
