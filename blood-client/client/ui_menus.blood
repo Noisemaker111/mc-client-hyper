@@ -162,15 +162,9 @@ priv fn MenuCanvas.blit(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, w: i32
     push_sprite_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, x.to_f32() * c.scale, y.to_f32() * c.scale, w.to_f32() * c.scale, h.to_f32() * c.scale, ax, ay, aw, ah, 1.0f32)
 }
 
-/// A 200x20 widget sprite at any width: three pixels at each end, the middle cut to fit.
-priv fn MenuCanvas.plate(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, w: i32, ax: u32, ay: u32) {
-    if w >= 200 {
-        c.blit(mut mesh, x, y, w, 20, ax, ay, 200u32, 20u32)
-        return
-    }
-    c.blit(mut mesh, x, y, 3, 20, ax, ay, 3u32, 20u32)
-    c.blit(mut mesh, x + 3, y, w - 6, 20, ax + 3u32, ay, (w - 6).to_u32(), 20u32)
-    c.blit(mut mesh, x + w - 3, y, 3, 20, ax + 197u32, ay, 3u32, 20u32)
+/// A 200x20 widget sprite at any width, `border` pixels of it kept at each side.
+priv fn MenuCanvas.plate(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, w: i32, ax: u32, ay: u32, border: i32) {
+    push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, x, y, w, 20, (ax, ay), (200, 20), (border, border, border, border))
 }
 
 priv fn MenuCanvas.text(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, text: str, shade: f32, reg: BakedRegistry) {
@@ -289,7 +283,7 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             c.blit(mut mesh, w.x, w.y, 6, w.h, SPRITE_SCROLLER_X, SPRITE_SCROLLER_Y, 6u32, 32u32)
         } else if w.kind == WIDGET_EDIT_BOX {
             let focused = w.value > 0.5f32
-            c.blit(mut mesh, w.x, w.y, w.w, w.h, SPRITE_TEXT_FIELD_X, if focused { SPRITE_TEXT_FIELD_HOVER_Y } else { SPRITE_TEXT_FIELD_Y }, 200u32, 20u32)
+            push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_TEXT_FIELD_X, if focused { SPRITE_TEXT_FIELD_HOVER_Y } else { SPRITE_TEXT_FIELD_Y }), (200, 20), (1, 1, 1, 1))
             c.text(mut mesh, w.x + 4, w.y + 6, w.text, 224.0f32 / 255.0f32, reg)
             // The cursor after the text, shown before its first blink.
             if focused { c.text(mut mesh, w.x + 4 + label_w, w.y + 6, "_", 224.0f32 / 255.0f32, reg) }
@@ -298,11 +292,11 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         } else if w.kind == WIDGET_PLAIN_TEXT {
             c.text(mut mesh, w.x, w.y, w.text, shade, reg)
         } else if w.kind == WIDGET_SLIDER {
-            c.plate(mut mesh, w.x, w.y, w.w, SPRITE_WIDGET_SLIDER_X, SPRITE_WIDGET_SLIDER_Y)
+            c.plate(mut mesh, w.x, w.y, w.w, SPRITE_WIDGET_SLIDER_X, SPRITE_WIDGET_SLIDER_Y, 1)
             let knob = w.x + (w.value * (w.w - 8).to_f32()).to_i32()
             let knob_y = if hovered { SPRITE_WIDGET_HANDLE_HOVER_Y } else { SPRITE_WIDGET_SLIDER_HANDLE_Y }
             let knob_x = if hovered { SPRITE_WIDGET_HANDLE_HOVER_X } else { SPRITE_WIDGET_SLIDER_HANDLE_X }
-            c.blit(mut mesh, knob, w.y, 8, 20, knob_x, knob_y, 8u32, 20u32)
+            push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, knob, w.y, 8, 20, (knob_x, knob_y), (8, 20), (2, 2, 2, 3))
             c.text(mut mesh, w.x + w.w / 2 - label_w / 2, w.y + 6, w.text, shade, reg)
         } else {
             let (ax, ay) = if !w.active {
@@ -312,7 +306,7 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             } else {
                 (SPRITE_WIDGET_BTN_X, SPRITE_WIDGET_BTN_Y)
             }
-            c.plate(mut mesh, w.x, w.y, w.w, ax, ay)
+            c.plate(mut mesh, w.x, w.y, w.w, ax, ay, if w.active { 3 } else { 1 })
             if w.kind == WIDGET_ICON_LANGUAGE || w.kind == WIDGET_ICON_ACCESSIBILITY {
                 // `SpriteIconButton$CenteredIcon`: a 15x15 icon.
                 let (ix, iy) = if w.kind == WIDGET_ICON_LANGUAGE { (OVERLAY_ICON_LANG_X, OVERLAY_ICON_LANG_Y) } else { (OVERLAY_ICON_ACCESS_X, OVERLAY_ICON_ACCESS_Y) }
