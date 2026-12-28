@@ -1612,17 +1612,16 @@ priv fn biped_part_role(part: u8) -> u8 {
 }
 
 /// @derived net/minecraft/client/model/ElytraModel.createLayer & setupAnim
-priv fn elytra_layer_definition() -> LayerDefinition {
-    let tilt: f32 = 0.2617994f32
+priv fn elytra_layer_definition(x: f32, y: f32, z: f32, drop: f32) -> LayerDefinition {
     LayerDefinition {
         uv_scale: 1.0f32,
         parts: [
             PartDefinition {
-                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(5.0f32, 0.0f32, 2.0f32, tilt, 0.0f32, -tilt),
+                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(5.0f32, drop, 2.0f32, x, y, z),
                 cubes: [CubeDef { tex_u: 22.0f32, tex_v: 0.0f32, ox: -10.0f32, oy: 0.0f32, oz: 0.0f32, dx: 10.0f32, dy: 20.0f32, dz: 2.0f32, inflate: 1.0f32, mirror: false }],
             },
             PartDefinition {
-                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(-5.0f32, 0.0f32, 2.0f32, tilt, 0.0f32, tilt),
+                role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(-5.0f32, drop, 2.0f32, x, -y, -z),
                 cubes: [CubeDef { tex_u: 22.0f32, tex_v: 0.0f32, ox: 0.0f32, oy: 0.0f32, oz: 0.0f32, dx: 10.0f32, dy: 20.0f32, dz: 2.0f32, inflate: 1.0f32, mirror: true }],
             },
         ],
@@ -1633,6 +1632,36 @@ priv fn tint_vertices(mut verts: Vec<Vertex>, from: u64, r: u32, g: u32, b: u32)
     let rgb = r | (g << 8u32) | (b << 16u32)
     for i in from..verts.len() {
         verts[i].packed_color = (verts[i].packed_color & 0xff00_0000u32) | rgb
+    }
+}
+
+/// Where `ElytraModel.setupAnim` sends the left wing, and how far down it hangs: gliding, crouched or standing.
+/// @derived net/minecraft/client/model/ElytraModel.setupAnim
+priv fn elytra_target(ent: RemoteEntity) -> (f32, f32, f32, f32) {
+    if ent.flying {
+        let f = ent.elytra_spread
+        return (f * 0.34906584f32 + (1.0f32 - f) * 0.2617994f32, 0.0f32, f * -1.5707964f32 + (1.0f32 - f) * -0.2617994f32, 0.0f32)
+    }
+    if (ent.stance & 0x40u8) != 0u8 { return (0.6981317f32, 0.08726646f32, -0.7853982f32, 3.0f32) }
+    (0.2617994f32, 0.0f32, -0.2617994f32, 0.0f32)
+}
+
+/// Each player's wings a frame nearer to where they are going, once that frame is drawn.
+/// @derived net/minecraft/client/model/ElytraModel.setupAnim
+pub fn VoxelWorld.ease_elytra(mut world: VoxelWorld) {
+    let eids: Vec<i32> = Vec.new()
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() { eids.push(keys[i]) }
+    for i in 0u64..eids.len() {
+        let .Some(found) = world.entities.lookup(eids[i]) else { continue }
+        // Gear's third nibble is the chest.
+        if found.entity_type != ENTITY_TYPE_PLAYER || ((found.gear >> 8u16) & 0x000fu16).to_u32() != ARMOR_ELYTRA { continue }
+        let ent = found
+        let (x, y, z, _) = elytra_target(ent)
+        ent.elytra_x += (x - ent.elytra_x) * 0.1f32
+        ent.elytra_y += (y - ent.elytra_y) * 0.1f32
+        ent.elytra_z += (z - ent.elytra_z) * 0.1f32
+        world.upsert_entity(ent)
     }
 }
 
@@ -1663,7 +1692,14 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
             if shimmers { glint_over(mut verts, first, TILE_GLINT) }
             continue
         } else if material == ARMOR_ELYTRA {
-            q += render_layer_definition(mut verts, mut inds, elytra_layer_definition(), root, anim, ELYTRA_SHEET_X, ARMOR_SHEETS_Y, sky8, blk8, false)
+            let (x, y, z, drop) = elytra_target(ent)
+            // A player's wings ease a tenth of the way there each frame; anything else wears them there at once.
+            if et == ENTITY_TYPE_PLAYER {
+                x = ent.elytra_x + (x - ent.elytra_x) * 0.1f32
+                y = ent.elytra_y + (y - ent.elytra_y) * 0.1f32
+                z = ent.elytra_z + (z - ent.elytra_z) * 0.1f32
+            }
+            q += render_layer_definition(mut verts, mut inds, elytra_layer_definition(x, y, z, drop), root, anim, ELYTRA_SHEET_X, ARMOR_SHEETS_Y, sky8, blk8, false)
         } else {
             let sheet_x = ARMOR_SHEETS_X + (material - 1u32) * 64u32
             let sheet_y = ARMOR_SHEETS_Y + if slot == 1u32 { 32u32 } else { 0u32 }
