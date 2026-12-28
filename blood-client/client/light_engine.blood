@@ -1,0 +1,298 @@
+/// Vanilla's light engine: when a block changes, the light it held back or gave off is taken away and let in again,
+/// from as far as it reaches and no further.
+namespace voxel_client
+
+/// Down, up, north, south, west and east; the opposite of `d` is `d ^ 1`.
+priv const LIGHT_WAYS: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+priv const ALL_WAYS: u32 = 63u32
+priv const NO_SECTION: u32 = 4_294_967_295u32
+/// Below everything: a column the sky shines down through to the void.
+priv const NO_FLOOR: i32 = -2_147_483_648
+
+/// A block that changed, and what from and to.
+@derive(Copy)
+pub struct LightCheck {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub was: u16
+    pub now: u16
+}
+
+/// One step of the spreading: from where, at which level, which ways (a bit each), and whether it starts at a lamp.
+@derive(Copy)
+priv struct LightStep {
+    x: i32
+    y: i32
+    z: i32
+    level: u8
+    ways: u32
+    lamp: bool = false
+}
+
+/// The sections being worked on, out of the world while they are, and what of each has changed.
+priv struct LightField {
+    keys: Vec<SectionKey>
+    held: Vec<Chunk>
+    /// The least and greatest x and z changed in each, least above greatest where none is.
+    changed: Vec<(i64, i64, i64, i64)>
+    at: Map<SectionKey, u32>
+    last_key: SectionKey
+    last: u32
+    sky: bool
+    more: Vec<LightStep>
+    less: Vec<LightStep>
+}
+
+/// The light a state takes from what passes through it.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getLightBlock
+pub fn BakedRegistry.light_taken(reg: BakedRegistry, state: u16) -> u8 {
+    if state.to_u64() < reg.state_lighting.len() { (reg.state_lighting[state.to_u64()] & 15u16).to_u8() } else { 15u8 }
+}
+
+/// Whether two states, `to` lying the way `way` from `from`, close the gap between them to light.
+/// @derived net/minecraft/world/level/lighting/LightEngine.shapeOccludes & net/minecraft/world/phys/shapes/Shapes.faceShapeOccludes
+priv fn BakedRegistry.light_shut(reg: BakedRegistry, from: u16, to: u16, way: u64) -> bool {
+    if from.to_u64() >= reg.state_lighting.len() || to.to_u64() >= reg.state_lighting.len() { return true }
+    let a = reg.state_lighting[from.to_u64()] >> 4u16
+    let b = reg.state_lighting[to.to_u64()] >> 4u16
+    if a == 0u16 && b == 0u16 { return false }
+    let near = LIGHT_SIDES[LIGHT_SIDE_SETS[a.to_u64()][way].to_u64()]
+    let far = LIGHT_SIDES[LIGHT_SIDE_SETS[b.to_u64()][way ^ 1u64].to_u64()]
+    for i in 0u64..4u64 { if (near[i] | far[i]) != 0xffff_ffff_ffff_ffffu64 { return false } }
+    true
+}
+
+/// @derived net/minecraft/world/level/lighting/LightEngine.hasDifferentLightProperties
+pub fn BakedRegistry.lights_differ(reg: BakedRegistry, a: u16, b: u16) -> bool {
+    a != b && (reg.light_taken(a) != reg.light_taken(b) || reg.state_light(a) != reg.state_light(b)
+        || (reg.state_lighting[a.to_u64()] >> 4u16) != 0u16 || (reg.state_lighting[b.to_u64()] >> 4u16) != 0u16)
+}
+
+/// The held section that `(x, y, z)` is in, taken out of the world the first time.
+priv fn LightField.section(mut f: LightField, mut world: VoxelWorld, x: i32, y: i32, z: i32) -> u32 {
+    let key = SectionKey { cx: floor_div_16(x), sy: floor_div_16(y), cz: floor_div_16(z) }
+    if key == f.last_key { return f.last }
+    let i = if f.at.lookup(key) is .Some(known) { known } else {
+        let taken = NO_SECTION
+        if world.sections.remove(key) is .Some(c) {
+            taken = f.held.len().to_u32()
+            f.held.push(move c)
+            f.keys.push(key)
+            f.changed.push((16i64, -1i64, 16i64, -1i64))
+        }
+        f.at.insert(key, taken)
+        taken
+    }
+    f.last_key = key
+    f.last = i
+    i
+}
+
+priv fn LightField.state(mut f: LightField, mut world: VoxelWorld, x: i32, y: i32, z: i32) -> u16 {
+    let i = f.section(mut world, x, y, z)
+    if i == NO_SECTION { return STATE_AIR }
+    f.held[i.to_u64()].get(floor_mod_16(x), floor_mod_16(y), floor_mod_16(z))
+}
+
+priv fn LightField.level(mut f: LightField, mut world: VoxelWorld, x: i32, y: i32, z: i32) -> u8 {
+    let i = f.section(mut world, x, y, z)
+    if i == NO_SECTION { return 0u8 }
+    let (lx, ly, lz) = (floor_mod_16(x), floor_mod_16(y), floor_mod_16(z))
+    if f.sky { f.held[i.to_u64()].get_sky_light(lx, ly, lz) } else { f.held[i.to_u64()].get_block_light(lx, ly, lz) }
+}
+
+priv fn LightField.set(mut f: LightField, mut world: VoxelWorld, x: i32, y: i32, z: i32, level: u8) {
+    let i = f.section(mut world, x, y, z)
+    if i == NO_SECTION { return }
+    let (lx, ly, lz) = (floor_mod_16(x), floor_mod_16(y), floor_mod_16(z))
+    if f.sky { f.held[i.to_u64()].set_sky_light(lx, ly, lz, level) } else { f.held[i.to_u64()].set_block_light(lx, ly, lz, level) }
+    let (x0, x1, z0, z1) = f.changed[i.to_u64()]
+    f.changed[i.to_u64()] = (if lx < x0 { lx } else { x0 }, if lx > x1 { lx } else { x1 }, if lz < z0 { lz } else { z0 }, if lz > z1 { lz } else { z1 })
+}
+
+/// The lowest block of a column the sky shines straight into, `NO_FLOOR` where nothing stops it.
+/// @derived net/minecraft/world/level/lighting/ChunkSkyLightSources.findLowestSourceY
+priv fn LightField.sky_floor(mut f: LightField, mut world: VoxelWorld, reg: BakedRegistry, x: i32, z: i32) -> Option<i32> {
+    let .Some((low, high)) = world.column_span(floor_div_16(x), floor_div_16(z)) else { return .None }
+    let over = STATE_AIR
+    let sy = high
+    while sy >= low {
+        let i = f.section(mut world, x, sy * 16, z)
+        if i == NO_SECTION || f.held[i.to_u64()].solid_count() == 0u64 {
+            over = STATE_AIR
+            sy -= 1
+            continue
+        }
+        let ly = 15i64
+        while ly >= 0i64 {
+            let state = f.held[i.to_u64()].get(floor_mod_16(x), ly, floor_mod_16(z))
+            if reg.light_taken(state) != 0u8 || reg.light_shut(over, state, 0u64) { return .Some(sy * 16 + ly.to_i32() + 1) }
+            over = state
+            ly -= 1i64
+        }
+        sy -= 1
+    }
+    .Some(NO_FLOOR)
+}
+
+/// @derived net/minecraft/world/level/lighting/BlockLightEngine.checkNode
+priv fn LightField.check_lamp(mut f: LightField, mut world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    if f.section(mut world, x, y, z) == NO_SECTION { return }
+    let glow = reg.state_light(f.state(mut world, x, y, z))
+    let was = f.level(mut world, x, y, z)
+    if glow < was {
+        f.set(mut world, x, y, z, 0u8)
+        f.less.push(LightStep { x, y, z, level: was, ways: ALL_WAYS })
+    } else {
+        f.less.push(LightStep { x, y, z, level: 1u8, ways: ALL_WAYS })
+    }
+    if glow > 0u8 { f.more.push(LightStep { x, y, z, level: glow, ways: ALL_WAYS, lamp: true }) }
+}
+
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine.checkNode
+priv fn LightField.check_sky(mut f: LightField, mut world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    let .Some(floor) = f.sky_floor(mut world, reg, x, z) else { return }
+    let .Some((low, high)) = world.column_span(floor_div_16(x), floor_div_16(z)) else { return }
+    f.darken_below(mut world, x, z, floor, low * 16)
+    f.shine_above(mut world, reg, x, z, floor, low * 16, high * 16 + 15)
+    if f.section(mut world, x, y, z) == NO_SECTION { return }
+    // Every way but up.
+    let down = ALL_WAYS ^ 2u32
+    if y >= floor {
+        f.less.push(LightStep { x, y, z, level: 15u8, ways: down })
+        f.more.push(LightStep { x, y, z, level: 15u8, ways: down })
+        return
+    }
+    let was = f.level(mut world, x, y, z)
+    if was > 0u8 {
+        f.set(mut world, x, y, z, 0u8)
+        f.less.push(LightStep { x, y, z, level: was, ways: ALL_WAYS })
+    } else {
+        f.less.push(LightStep { x, y, z, level: 1u8, ways: ALL_WAYS })
+    }
+}
+
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine.removeSourcesBelow
+priv fn LightField.darken_below(mut f: LightField, mut world: VoxelWorld, x: i32, z: i32, floor: i32, bottom: i32) {
+    if floor <= bottom { return }
+    let y = floor - 1
+    while y >= bottom {
+        if f.section(mut world, x, y, z) == NO_SECTION { y = floor_div_16(y) * 16 - 1; continue }
+        if f.level(mut world, x, y, z) != 15u8 { return }
+        f.set(mut world, x, y, z, 0u8)
+        f.less.push(LightStep { x, y, z, level: 15u8, ways: if y == floor - 1 { ALL_WAYS } else { ALL_WAYS ^ 2u32 } })
+        y -= 1
+    }
+}
+
+/// @derived net/minecraft/world/level/lighting/SkyLightEngine.addSourcesAbove
+priv fn LightField.shine_above(mut f: LightField, mut world: VoxelWorld, reg: BakedRegistry, x: i32, z: i32, floor: i32, bottom: i32, top: i32) {
+    // Beside a column that is shut higher up, light goes sideways too.
+    let shut = NO_FLOOR
+    for (dx, dz) in [(-1i32, 0i32), (1i32, 0i32), (0i32, -1i32), (0i32, 1i32)] {
+        if f.sky_floor(mut world, reg, x + dx, z + dz) is .Some(beside) && beside > shut { shut = beside }
+    }
+    let y = if floor > bottom { floor } else { bottom }
+    while y <= top {
+        if f.section(mut world, x, y, z) == NO_SECTION { y = floor_div_16(y) * 16 + 16; continue }
+        if f.level(mut world, x, y, z) == 15u8 { return }
+        f.set(mut world, x, y, z, 15u8)
+        if y < shut || y == floor { f.more.push(LightStep { x, y, z, level: 15u8, ways: ALL_WAYS ^ 2u32 }) }
+        y += 1
+    }
+}
+
+/// @derived net/minecraft/world/level/lighting/BlockLightEngine.propagateDecrease & net/minecraft/world/level/lighting/SkyLightEngine.propagateDecrease
+priv fn LightField.take_away(mut f: LightField, mut world: VoxelWorld, reg: BakedRegistry) {
+    let head = 0u64
+    while head < f.less.len() {
+        let s = f.less[head]
+        head += 1u64
+        for way in 0u64..6u64 {
+            if (s.ways >> way.to_u32()) & 1u32 == 0u32 { continue }
+            let (dx, dy, dz) = LIGHT_WAYS[way]
+            let (x, y, z) = (s.x + dx, s.y + dy, s.z + dz)
+            let was = f.level(mut world, x, y, z)
+            if was == 0u8 { continue }
+            let back = 1u32 << (way.to_u32() ^ 1u32)
+            if was + 1u8 <= s.level {
+                f.set(mut world, x, y, z, 0u8)
+                let glow = if f.sky { 0u8 } else { reg.state_light(f.state(mut world, x, y, z)) }
+                if glow < was { f.less.push(LightStep { x, y, z, level: was, ways: ALL_WAYS ^ back }) }
+                if glow > 0u8 { f.more.push(LightStep { x, y, z, level: glow, ways: ALL_WAYS, lamp: true }) }
+            } else {
+                f.more.push(LightStep { x, y, z, level: was, ways: back })
+            }
+        }
+    }
+    f.less.clear()
+}
+
+/// @derived net/minecraft/world/level/lighting/LightEngine.propagateIncreases & net/minecraft/world/level/lighting/BlockLightEngine.propagateIncrease
+priv fn LightField.let_in(mut f: LightField, mut world: VoxelWorld, reg: BakedRegistry) {
+    let head = 0u64
+    while head < f.more.len() {
+        let s = f.more[head]
+        head += 1u64
+        let level = f.level(mut world, s.x, s.y, s.z)
+        if s.lamp && level < s.level {
+            f.set(mut world, s.x, s.y, s.z, s.level)
+            level = s.level
+        }
+        if level != s.level { continue }
+        let from = f.state(mut world, s.x, s.y, s.z)
+        for way in 0u64..6u64 {
+            if (s.ways >> way.to_u32()) & 1u32 == 0u32 { continue }
+            let (dx, dy, dz) = LIGHT_WAYS[way]
+            let (x, y, z) = (s.x + dx, s.y + dy, s.z + dz)
+            if f.section(mut world, x, y, z) == NO_SECTION { continue }
+            let has = f.level(mut world, x, y, z)
+            if level <= has + 1u8 { continue }
+            let to = f.state(mut world, x, y, z)
+            let taken = reg.light_taken(to)
+            if taken == 0u8 { taken = 1u8 }
+            if level <= taken + has || reg.light_shut(from, to, way) { continue }
+            let next = level - taken
+            f.set(mut world, x, y, z, next)
+            if next > 1u8 { f.more.push(LightStep { x, y, z, level: next, ways: ALL_WAYS ^ (1u32 << (way.to_u32() ^ 1u32)) }) }
+        }
+    }
+    f.more.clear()
+}
+
+/// Works out the light around every block that changed since the last time.
+/// @derived net/minecraft/world/level/lighting/LightEngine.runLightUpdates & net/minecraft/world/level/lighting/LevelLightEngine.runLightUpdates
+pub fn VoxelWorld.run_light_checks(mut world: VoxelWorld, reg: BakedRegistry) {
+    if world.light_checks.is_empty() { return }
+    let checks: Vec<(i32, i32, i32)> = []
+    for i in 0u64..world.light_checks.len() {
+        let c = world.light_checks[i]
+        if reg.lights_differ(c.was, c.now) { checks.push((c.x, c.y, c.z)) }
+    }
+    world.light_checks.clear()
+    if checks.is_empty() { return }
+    let f = LightField {
+        keys: [], held: [], changed: [], at: Map.new(), last_key: SectionKey { cx: 0, sy: -1_000, cz: 0 }, last: NO_SECTION,
+        sky: false, more: [], less: [],
+    }
+    for i in 0u64..checks.len() { f.check_lamp(mut world, reg, checks[i].0, checks[i].1, checks[i].2) }
+    f.take_away(mut world, reg)
+    f.let_in(mut world, reg)
+    if dim_has_skylight(world.dimension) {
+        f.sky = true
+        for i in 0u64..checks.len() { f.check_sky(mut world, reg, checks[i].0, checks[i].1, checks[i].2) }
+        f.take_away(mut world, reg)
+        f.let_in(mut world, reg)
+    }
+    while f.held.len() > 0u64 {
+        let .Ok(c) = try f.held.pop() else { break }
+        let i = f.held.len()
+        let key = f.keys[i]
+        world.sections.insert(key, move c)
+        let (x0, x1, z0, z1) = f.changed[i]
+        if x1 < x0 { continue }
+        let _ = world.dirty_chunks.insert(ChunkColKey { cx: key.cx, cz: key.cz })
+        for lx in [x0, x1] { for lz in [z0, z1] { mark_columns_touching_dirty(mut world, key.cx, key.cz, lx, lz) } }
+    }
+}
