@@ -1,0 +1,119 @@
+/// The settings the option screens change, kept as `options.txt` keeps them: one `name:value` line each.
+/// A setting with no line is as a new player has it.
+/// @derived net/minecraft/client/Options.load & net/minecraft/client/Options.save & net/minecraft/client/OptionInstance
+namespace voxel_client
+
+/// Where a setting stands: its button's label, the line that says so, and for a slider how far along it is.
+pub struct SettingStep {
+    pub label: str
+    pub line: str
+    pub at: f32
+    pub slider: bool
+}
+
+/// The value `lines` keep for `name`, the last one winning.
+pub fn setting_value(lines: [str], name: str) -> Option<str> {
+    let start = "${name}:"
+    let found: Option<str> = .None
+    for i in 0u64..lines.len() {
+        if (try lines[i].strip_prefix(start)) is .Ok(value) { found = Option.Some(value.clone()) }
+    }
+    found
+}
+
+priv fn step_of(name: str, row: str, slider: bool) -> SettingStep {
+    let parts = row.split("\t")
+    SettingStep { label: parts[0u64].clone(), line: "${name}:${parts[1u64]}", at: parsed_share(parts[2u64]), slider }
+}
+
+/// A plain decimal from 0 to 1, as the tables write a slider's place.
+priv fn parsed_share(text: str) -> f32 {
+    let raw = std.bytes.of_str(text)
+    let whole = 0.0f32
+    let scale = 1.0f32
+    let after = false
+    for i in 0u64..raw.len() {
+        if raw[i] == 46u8 { after = true; continue }
+        if raw[i] < 48u8 || raw[i] > 57u8 { break }
+        let digit = (raw[i] - 48u8).to_f32()
+        if after { scale = scale / 10.0f32; whole += digit * scale } else { whole = whole * 10.0f32 + digit }
+    }
+    // `2.5E-4` and the like are as good as nothing.
+    if text.contains("E-") { 0.0f32 } else { whole }
+}
+
+/// How setting `name` stands among `lines`; `.None` for a name with no table.
+pub fn setting_step(lines: [str], name: str) -> Option<SettingStep> {
+    let .Some((table, slider, usual)) = option_table(name) else { return .None }
+    let rows = table.split("\n")
+    let at = usual
+    if setting_value(lines, name) is .Some(value) {
+        for i in 0u64..rows.len() {
+            let parts = rows[i].split("\t")
+            if parts[1u64] == value { at = i; break }
+        }
+    }
+    .Some(step_of(name, rows[at], slider))
+}
+
+/// The line a press of `name`'s button writes: the next of its values.
+pub fn setting_next(lines: [str], name: str) -> str {
+    let .Some(now) = setting_step(lines, name) else { return "" }
+    let .Some((table, _, _)) = option_table(name) else { return "" }
+    let rows = table.split("\n")
+    for i in 0u64..rows.len() {
+        if step_of(name, rows[i], false).line == now.line { return step_of(name, rows[(i + 1u64) % rows.len()], false).line.clone() }
+    }
+    ""
+}
+
+/// The line a slider of `name` writes when the mouse takes it to `share` of the way.
+pub fn setting_slid(name: str, share: f32) -> str {
+    let .Some((table, _, _)) = option_table(name) else { return "" }
+    let rows = table.split("\n")
+    let chosen = 0u64
+    for i in 0u64..rows.len() {
+        // A step starts where the mouse first gives its label.
+        let parts = rows[i].split("\t")
+        if parsed_share(parts[3u64]) <= share { chosen = i }
+    }
+    step_of(name, rows[chosen], true).line.clone()
+}
+
+/// `lines` with `line` in place of any other for the same setting.
+pub fn setting_put(mut lines: Vec<str>, line: str) {
+    let parts = line.split(":")
+    if parts.len() < 2u64 { return }
+    let start = "${parts[0u64]}:"
+    let kept: Vec<str> = []
+    for i in 0u64..lines.len() {
+        if !lines[i].starts_with(start) { kept.push(lines[i].clone()) }
+    }
+    kept.push(line.clone())
+    lines = move kept
+}
+
+pub fn settings_kept_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(raw) = try std.sys.Fs.read("${folder}/options.txt") else { return out }
+    let .Ok(text) = try std.text.from_utf8(raw) else { return out }
+    let lines = text.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.contains(":") { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Writes `changed` into `options.txt`, leaving every other line as it was.
+pub fn settings_keep_in(folder: str, changed: [str]) -> bool needs { std.sys.Fs } {
+    let lines = settings_kept_in(folder)
+    for i in 0u64..changed.len() { setting_put(mut lines, changed[i]) }
+    let text = ""
+    for i in 0u64..lines.len() { text = "${text}${lines[i]}\n" }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("${folder}/options.txt", std.bytes.of_str(text))?
+        true
+    } catch { _ => false }
+}
