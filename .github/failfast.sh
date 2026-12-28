@@ -8,6 +8,6 @@ git show origin/main:truth-pack/score.ts > truth-pack/score_old.ts
 say() { echo "@@@ $1"; shift; local s=$(date +%s); "$@" 2>&1 | head -60; echo "@@@ exit ${PIPESTATUS[0]} after $(($(date +%s)-s)) s"; }
 # The real broken merge of the open changes.
 git checkout -q truth-pack/score.ts
-git checkout -q aa156fe9c726730bf8176ff490e1687e3bfbd51f -- blood-client blood-client-runtime 
+git checkout -q 7dc83b00b8b90a3419b7ed8408eafb93504a2a1e -- blood-client blood-client-runtime 
 (cd blood-client/client && blood pkg fetch >/dev/null 2>&1)
 say "real-broken-merge" bun truth-pack/score.ts --base HEAD
