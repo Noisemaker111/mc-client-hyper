@@ -1,0 +1,105 @@
+/// What a server says of itself to someone looking at it from the server list: it is asked, then pinged, without
+/// joining.
+/// @derived net/minecraft/client/multiplayer/ServerStatusPinger & net/minecraft/network/protocol/status/ServerStatus
+namespace voxel_client
+
+pub const C2S_STATUS_REQUEST: i32 = 0x00
+pub const C2S_STATUS_PING: i32 = 0x01
+
+/// A server's own account of itself.
+pub struct ServerSays {
+    pub motd: str
+    pub version: str
+    pub protocol: i32
+    pub online: i32
+    pub max: i32
+}
+
+/// A text component's words, its parts after it, as `Component.getString` gives them.
+/// @derived net/minecraft/network/chat/Component.getString
+priv fn said_text(at: std.json.Cursor) -> str {
+    if (try at.as_str()) is .Ok(word) { return word }
+    let said = ""
+    let fields = at
+    loop {
+        let .Ok(.Some(field)) = try fields.next_field() else { break }
+        if field.key_eq("text") || field.key_eq("translate") {
+            if (try field.value.as_str()) is .Ok(word) { said = "${word}${said}" }
+        } else if field.key_eq("extra") {
+            let parts = field.value
+            loop {
+                let .Ok(.Some(part)) = try parts.next_elem() else { break }
+                said = "${said}${said_text(part)}"
+            }
+        }
+    }
+    let parts = at
+    loop {
+        let .Ok(.Some(part)) = try parts.next_elem() else { break }
+        said = "${said}${said_text(part)}"
+    }
+    said
+}
+
+priv fn said_count(at: std.json.Cursor) -> i32 {
+    try { at.as_f64()?.to_i32() } catch { std.json.Bad { .. } => 0 }
+}
+
+/// The status response's JSON, each thing it leaves out as nothing.
+pub fn read_server_status(json: str) -> ServerSays {
+    let said = ServerSays { motd: "", version: "", protocol: 0, online: 0, max: 0 }
+    let bytes: [u8] = json
+    let top = std.json.Cursor.new(bytes)
+    loop {
+        let .Ok(.Some(part)) = try top.next_field() else { break }
+        if part.key_eq("description") { said.motd = said_text(part.value) }
+        else {
+            let version = part.key_eq("version")
+            if !version && !part.key_eq("players") { continue }
+            let fields = part.value
+            loop {
+                let .Ok(.Some(f)) = try fields.next_field() else { break }
+                if version && f.key_eq("name") { if (try f.value.as_str()) is .Ok(word) { said.version = word } }
+                else if version && f.key_eq("protocol") { said.protocol = said_count(f.value) }
+                else if !version && f.key_eq("online") { said.online = said_count(f.value) }
+                else if !version && f.key_eq("max") { said.max = said_count(f.value) }
+            }
+        }
+    }
+    said
+}
+
+/// One clientbound packet of the status protocol: what the server says, or the ping coming back.
+pub fn McClientConn.apply_status_packet(mut conn: McClientConn, packet_id: i32, raw: [u8]) {
+    if packet_id == 0x00 {
+        if (try mc_read_string(raw, 0u64)) is .Ok((json, _end)) { conn.server_says = .Some(read_server_status(json)) }
+    } else if packet_id == 0x01 {
+        conn.ping_answered = true
+    }
+}
+
+/// @derived net/minecraft/network/protocol/status/ServerboundStatusRequestPacket
+pub fn McClientConn.send_status_request(mut conn: McClientConn) {
+    let none: [u8] = []
+    queue_packet(mut conn.tx, C2S_STATUS_REQUEST, none, conn.threshold, mut conn.packets_out)
+}
+
+/// @derived net/minecraft/network/protocol/ping/ServerboundPingRequestPacket
+pub fn McClientConn.send_status_ping(mut conn: McClientConn, stamp: i64) {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    mc_write_i64_be(mut b, stamp)
+    queue_packet(mut conn.tx, C2S_STATUS_PING, b.view_of(), conn.threshold, mut conn.packets_out)
+}
+
+/// A server list line's second half, as far as the server has answered.
+pub fn status_line(says: Option<ServerSays>, ping_ms: i64, failed: bool) -> str {
+    let .Some(s) = says else { return if failed { "Can't connect to server" } else { "Pinging..." } }
+    let took = if ping_ms < 0i64 { "" } else { "  ${ping_ms} ms" }
+    "${s.motd.replace("\n", " ")}  ${s.online}/${s.max}${took}"
+}
+
+test "a server's status is read from its json" {
+    let s = read_server_status("{\"version\":{\"name\":\"1.21.1\",\"protocol\":767},\"players\":{\"max\":20,\"online\":3},\"description\":{\"text\":\"A \",\"extra\":[{\"text\":\"Server\"}]}}")
+    assert s.motd == "A Server" && s.online == 3 && s.max == 20 && s.protocol == 767 && s.version == "1.21.1"
+    assert read_server_status("{\"description\":\"Plain\"}").motd == "Plain"
+}
