@@ -133,12 +133,12 @@ pub fn OwnPlayer.settle(mut p: OwnPlayer) {
     p.eyes = p.eyes + (p.mover.eye_height() - p.eyes) * 0.5f32
 }
 
-/// Put somewhere by the server, keeping the speed along each axis it only shifted.
+/// Put somewhere by the server; along an axis it was only shifted by, the frames between two ticks shift with it. `obey` stops it along the others.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleMovePlayer
 pub fn OwnPlayer.put(mut p: OwnPlayer, x: f64, y: f64, z: f64, kept: u8) {
-    p.mover.at = [x, y, z]
-    p.was = p.mover.at
-    for a in 0u64..3u64 { if kept & (1u8 << a.to_u8()) == 0u8 { p.mover.v[a] = 0.0 } }
+    let to: [f64; 3] = [x, y, z]
+    for a in 0u64..3u64 { p.was[a] = if kept & (1u8 << a.to_u8()) == 0u8 { to[a] } else { p.was[a] + (to[a] - p.mover.at[a]) } }
+    p.mover.at = to
 }
 
 /// What the server said since the last tick that changes how this player moves.
@@ -147,15 +147,14 @@ pub fn OwnPlayer.put(mut p: OwnPlayer, x: f64, y: f64, z: f64, kept: u8) {
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener.handlePlayerAbilities
 pub fn OwnPlayer.obey(mut p: OwnPlayer, mut conn: McClientConn) {
     p.mover.id = conn.entity_id
-    if conn.combat.has_pending_vel {
-        let v = conn.combat.pending_vel
-        // Sent in eight thousandths of a block a tick.
-        p.mover.v = [std.f64.round(v.x.to_f64() * 400.0) / 8000.0, std.f64.round(v.y.to_f64() * 400.0) / 8000.0, std.f64.round(v.z.to_f64() * 400.0) / 8000.0]
-        conn.combat.has_pending_vel = false
+    let pushes = std.mem.take(mut conn.combat.pushes)
+    for i in 0u64..pushes.len() {
+        match pushes[i] {
+            .Sets(v) => { p.mover.v = v }
+            .Adds(by) => { for a in 0u64..3u64 { p.mover.v[a] += by[a] } }
+            .Stops { kept } => { for a in 0u64..3u64 { if kept & (1u8 << a.to_u8()) == 0u8 { p.mover.v[a] = 0.0 } } }
+        }
     }
-    let push = conn.combat.blast
-    for a in 0u64..3u64 { p.mover.v[a] += push[a] }
-    conn.combat.blast = [0.0; 3]
     if conn.combat.abilities_synced {
         p.mover.flying = (conn.combat.abilities_flags & 2u8) != 0u8
         conn.combat.abilities_synced = false
@@ -342,9 +341,14 @@ test "what the server says of this player is what it moves by" {
         let hit = std.bytes.Bytes.with_capacity(8u64)
         mc_write_varint(mut hit, 1); hit.push_byte(15u8); hit.push_byte(160u8); for _ in 0..4 { hit.push_byte(0u8) } // 4,000 eight thousandths
         conn.apply_play_packet(mut world, S2C_SET_ENTITY_MOTION, hit.view_of())
-        conn.combat.blast = [0.0, 0.25, 0.0]
+        conn.combat.pushes.push(.Adds([0.0, 0.25, 0.0]))
         own.obey(mut conn)
         assert own.mover.v[0u64] == 0.5 && own.mover.v[1u64] == 0.25
+        // The other way round, as after an explosion, the speed sent is the whole of it.
+        conn.combat.pushes.push(.Adds([3.0, 3.0, 0.0]))
+        conn.apply_play_packet(mut world, S2C_SET_ENTITY_MOTION, hit.view_of())
+        own.obey(mut conn)
+        assert own.mover.v[0u64] == 0.5 && own.mover.v[1u64] == 0.0
 
         // Shifted by two blocks: what it was doing goes on.
         conn.apply_play_packet(mut world, S2C_SYNC_PLAYER_POS, sent_to(2.0, 31u8).view_of())

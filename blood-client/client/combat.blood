@@ -87,11 +87,17 @@ pub struct ItemCooldown {
     pub left: i32
 }
 
+/// What the server does to this player's speed, in blocks a tick: sets it, adds to it, or stops it along each axis whose bit is not in `kept`.
+@derive(Copy, Eq)
+pub enum ServerPush {
+    Sets([f64; 3])
+    Adds([f64; 3])
+    Stops { kept: u8 }
+}
+
 /// Live server-synced combat, knockback velocity, hurt-flash, spawn/center, break-burst, and sound counters.
 @derive(Eq)
 pub struct CombatSyncState {
-    pub pending_vel: math.Vec3
-    pub has_pending_vel: bool
     pub hurt_yaw_deg: f32
     pub hurt_flash_sec: f32
     pub center_cx: i32
@@ -150,8 +156,8 @@ pub struct CombatSyncState {
     pub own_attributes: [f64; 32]
     /// Whether the server's last word on speed had sprinting's share in it.
     pub sprint_share: Option<bool>
-    /// What explosions have thrown this player by since it was last looked at, in blocks a tick.
-    pub blast: [f64; 3]
+    /// Since they were last looked at, in the order they came: a speed sent after a blast has that blast in it.
+    pub pushes: Vec<ServerPush>
     pub max_health: f32
     pub simulation_distance: u8
     pub difficulty: u8
@@ -252,8 +258,6 @@ pub fn CombatSyncState.action_bar_alpha(combat: CombatSyncState, partial: f32 = 
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
 pub fn CombatSyncState.new() -> CombatSyncState {
     CombatSyncState {
-        pending_vel: math.Vec3.ZERO,
-        has_pending_vel: false,
         hurt_yaw_deg: 0.0f32,
         hurt_flash_sec: 0.0f32,
         center_cx: 0, center_cz: 0,
@@ -279,7 +283,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         has_forced_hotbar: false, forced_hotbar_slot: 0u32,
         pickup_events: 0u64, last_pickup_amount: 0,
         explosion_events: 0u64, particle_events: 0u64, light_updates: 0u64,
-        attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32, own_attributes: player_attributes(), sprint_share: .None, blast: [0.0; 3],
+        attr_updates: 0u64, attr_speed_scale: 1.0f32, max_health: 20.0f32, own_attributes: player_attributes(), sprint_share: .None, pushes: [],
         simulation_distance: 10u8, difficulty: 2u8, difficulty_locked: false, block_events: 0u64,
         riding_vehicle_eid: 0,
         speed_amp: -1i8, slowness_amp: -1i8, haste_amp: -1i8, fatigue_amp: -1i8, jump_amp: -1i8,
@@ -1009,7 +1013,7 @@ priv fn apply_world_sync_play_packet(
                                 if (try mc_read_f32_be(raw, k1)) is .Ok((ky, k2)) {
                                     if (try mc_read_f32_be(raw, k2)) is .Ok((kz, _k3)) {
                                         if kx != 0.0f32 || ky != 0.0f32 || kz != 0.0f32 {
-                                            combat.blast = [combat.blast[0u64] + kx.to_f64(), combat.blast[1u64] + ky.to_f64(), combat.blast[2u64] + kz.to_f64()]
+                                            combat.pushes.push(.Adds([kx.to_f64(), ky.to_f64(), kz.to_f64()]))
                                         }
                                     }
                                 }
@@ -1477,15 +1481,13 @@ pub fn apply_combat_play_packet(
     }
     if pid == S2C_SET_ENTITY_MOTION {
         if (try decode_set_entity_motion_packet(raw)) is .Ok((eid, vel)) {
-            if eid == world.mounted && eid != 0 {
-                let v: [f32; 3] = [vel.x, vel.y, vel.z]
-                let thrown: [f64; 3] = [0.0; 3]
-                for a in 0u64..3u64 { thrown[a] = std.f64.round(v[a].to_f64() * 400.0) / 8000.0 }
-                world.mount_thrown = .Some(thrown)
-            }
+            // Sent in eight thousandths of a block a tick.
+            let v: [f32; 3] = [vel.x, vel.y, vel.z]
+            let thrown: [f64; 3] = [0.0; 3]
+            for a in 0u64..3u64 { thrown[a] = std.f64.round(v[a].to_f64() * 400.0) / 8000.0 }
+            if eid == world.mounted && eid != 0 { world.mount_thrown = .Some(thrown) }
             if eid == local_eid {
-                combat.pending_vel = vel
-                combat.has_pending_vel = true
+                combat.pushes.push(.Sets(thrown))
             } else if world.entities.lookup(eid) is .Some(mover) && mover.entity_type == ENTITY_TYPE_ENDER_DRAGON {
                 dragon_velocity(mut world, eid, (vel.x / 20.0f32, vel.y / 20.0f32, vel.z / 20.0f32))
             } else if world.entities.lookup(eid) is .Some(mover) && (mover.entity_type == ENTITY_TYPE_BEE || is_minecart(mover.entity_type)) {
@@ -1723,7 +1725,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mot_b.push_u16_be(3200u16)
     mot_b.push_u16_be(0u16)
     assert apply_combat_play_packet(S2C_SET_ENTITY_MOTION, mot_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.has_pending_vel && cs.pending_vel.x > 4.9f32 && cs.pending_vel.y > 7.9f32
+    assert cs.pushes.len() == 1u64 && cs.pushes[0u64] == ServerPush.Sets([0.25, 0.4, 0.0])
 
     let hurt_b = std.bytes.Bytes.with_capacity(8u64)
     mc_write_varint(mut hurt_b, 1)
@@ -1901,7 +1903,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     exp_b.push_byte(0u8); exp_b.push_byte(0u8); exp_b.push_byte(0u8)
     mc_write_f32_be(mut exp_b, 0.5f32); mc_write_f32_be(mut exp_b, 0.4f32); mc_write_f32_be(mut exp_b, 0.0f32)
     assert apply_combat_play_packet(S2C_EXPLODE, exp_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.explosion_events == 1u64 && w.get_block(2, 63, 2) == STATE_AIR && cs.blast[0u64] == 0.5
+    assert cs.explosion_events == 1u64 && w.get_block(2, 63, 2) == STATE_AIR && cs.pushes.len() == 2u64 && cs.pushes[1u64] == ServerPush.Adds([0.5, (0.4f32).to_f64(), 0.0])
     let lp_b = std.bytes.Bytes.with_capacity(48u64)
     lp_b.push_byte(0u8); mc_write_f64_be(mut lp_b, 5.5); mc_write_f64_be(mut lp_b, 65.0); mc_write_f64_be(mut lp_b, -3.5)
     for _ in 0u64..20u64 { lp_b.push_byte(0u8) }
