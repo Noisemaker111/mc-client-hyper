@@ -1,6 +1,6 @@
 # Hyper MC client: 30092 of 30561 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`6e346f0cf`](https://github.com/Noisemaker111/mc-client-hyper/commit/6e346f0cf22aeb9bee136df766bb0be170256c0e), 2026-12-28 10:35 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`6e346f0cf`](https://github.com/Noisemaker111/mc-client-hyper/commit/6e346f0cf22aeb9bee136df766bb0be170256c0e), 2026-12-28 10:43 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -20,4 +20,4 @@ Written by the merge queue from the locked scorer's own output at [`6e346f0cf`](
 Trunk is missing, and still expected to have:
 
 - entities.breeze event 3/light, since #325
-- entities.ender_dragon standing/colour, entities.ender_dragon LivingEntity.SLEEPING_POS_ID/colour, entities.ender_dragon EnderDragon.DATA_PHASE/colour, entities.ender_dragon after 9 ticks/colour, entities.ender_dragon after 30 ticks/colour, entities.ender_dragon after 60 ticks/colour, entities.ender_dragon walking/colour, entities.ender_dragon walking (2)/colour, entities.ender_dragon looking aside/colour, entities.ender_dragon swinging its arm/colour and 14 more, since a merge that is being looked for
+- entities.ender_dragon standing/colour, entities.ender_dragon LivingEntity.SLEEPING_POS_ID/colour, entities.ender_dragon EnderDragon.DATA_PHASE/colour, entities.ender_dragon after 9 ticks/colour, entities.ender_dragon after 30 ticks/colour, entities.ender_dragon after 60 ticks/colour, entities.ender_dragon walking/colour, entities.ender_dragon walking (2)/colour, entities.ender_dragon looking aside/colour, entities.ender_dragon swinging its arm/colour and 14 more, since #340
