@@ -54,8 +54,8 @@ RUNTIME_MEMO = CACHE.parent / "runtime-memo"
 MACHINE_ID = "/etc/machine-id"  # systemd's, on Linux; none on macOS
 PATH_OPTIONS = {"-cp", "-classpath", "--class-path", "-sourcepath", "--source-path", "-p", "--module-path"}
 # Variables left out of the key: they change between runs of the same call, and no oracle reads them (tools/parity.py's
-# bookkeeping, a CI job's ids and the commits and token its parity workflows pass (parity.yml, parity-main.yml,
-# parity-hosted.yml), an ssh or terminal session's state, the per-harness game folder, and what a Blacksmith runner
+# bookkeeping, a CI job's ids and the commits and token its parity workflows pass (parity-main.yml),
+# an ssh or terminal session's state, the per-harness game folder, and what a Blacksmith runner
 # sets per VM: its PETNAME and VM_ID, TURBO_API and TURBO_TOKEN for its Turborepo cache, and GIT_MIRROR_PROXY_URL and
 # METADATA_PORT, set by the runner, their meaning inferred from the names only: a git mirror proxy and a metadata
 # service). Every other variable, one never seen before included, is part of the key.

@@ -150,7 +150,7 @@ if [ ! -f "$prepared/.entries" ]; then
   # In the job's turn at compiling on the self-hosted Mac (tools/compile_lock.py; a no-op elsewhere).
   # Its own name: `lock` is the preparation lock's folder, which the EXIT trap above removes.
   in_turn=""; [ ! -f tools/ci/compile-lock.sh ] || in_turn="bash tools/ci/compile-lock.sh ${HORIZON_COMPILE_LOCK_ROLE:-pr} --"
-  # HORIZON_PREPARE_BINARY: this checkout's preparer, built where the data is not (parity-fuzz.yml's build job), so
+  # HORIZON_PREPARE_BINARY: this checkout's preparer, built where the data is not (game-build.yml's `preparer`), so
   # no Cargo build and none of its build scripts run beside the data.
   preparer="${HORIZON_PREPARE_BINARY:-}"
   if [ -n "$preparer" ]; then
