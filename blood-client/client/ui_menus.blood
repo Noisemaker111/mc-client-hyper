@@ -189,7 +189,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if telemetry_widgets(name, gui_w, gui_h, scroll, reg) is .Some(telemetry) { return .Some(telemetry) }
     if realms_widgets(name, words, gui_w, gui_h, reg) is .Some(realms) { return .Some(realms) }
     if report_widgets(name, words, turned.view_of(), gui_w, gui_h, reg) is .Some(report) { return .Some(report) }
-    dialog_widgets(name, words, gui_w, gui_h, reg)
+    dialog_widgets(name, words, gui_w, gui_h, reg, turned.view_of())
 }
 
 /// The screen that Done or Escape goes back to; `""` closes the menu.
@@ -205,6 +205,29 @@ pub fn menu_parent(name: str, in_world: bool) -> str {
     if name == "PresetFlatWorldScreen" { return "CreateFlatWorldScreen" }
     if name == "CreateFlatWorldScreen" || name == "CreateBuffetWorldScreen" { return "CreateWorldScreen:world" }
     ""
+}
+
+/// How much of the start of `text`, in bytes of whole characters, is no wider than `wide`.
+/// @derived net/minecraft/client/gui/Font.plainSubstrByWidth
+priv fn chars_within(text: str, wide: i32, reg: BakedRegistry) -> u64 {
+    let fits = 0u64
+    while fits < text.len() {
+        let next = fits + 1u64
+        while !text.is_char_boundary(next) { next += 1u64 }
+        if ui_text_width(text[0u64..next].clone(), reg) > wide { break }
+        fits = next
+    }
+    fits
+}
+
+/// A field scrolled to the cursor at the end of `text`: as many characters, counted back from the end, as fit of the
+/// start of it.
+/// @derived net/minecraft/client/gui/components/EditBox.scrollTo
+priv fn tail_within(text: str, wide: i32, reg: BakedRegistry) -> str {
+    if ui_text_width(text.clone(), reg) <= wide { return text.clone() }
+    let from = text.len() - chars_within(text.clone(), wide, reg)
+    while !text.is_char_boundary(from) { from += 1u64 }
+    text[from..text.len()].clone()
 }
 
 priv fn widget_under(w: UiWidget, mouse_x: i32, mouse_y: i32) -> bool {
@@ -595,9 +618,20 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_TEXT_FIELD_X, if focused { SPRITE_TEXT_FIELD_HOVER_Y } else { SPRITE_TEXT_FIELD_Y }), (200, 20), (1, 1, 1, 1))
             // A field that cannot be written in has its text greyer.
             let ink = if w.active { 224.0f32 } else { 112.0f32 }
-            c.text(mut mesh, w.x + 4, w.y + 6, w.text, ink / 255.0f32, reg)
+            // A value too long for the field shows its end, where the cursor is.
+            let shown = tail_within(w.text.clone(), w.w - 8, reg)
+            c.text(mut mesh, w.x + 4, w.y + 6, shown, ink / 255.0f32, reg)
             // The cursor after the text, shown before its first blink.
-            if focused { c.text(mut mesh, w.x + 4 + label_w, w.y + 6, "_", 224.0f32 / 255.0f32, reg) }
+            if focused {
+                let before = if w.colour == 0u32 { shown.len() } else { chars_within(shown.clone(), w.colour.to_i32() - 1 - w.x - 4, reg) }
+                if before == shown.len() {
+                    c.text(mut mesh, w.x + 4 + ui_text_width(shown.clone(), reg), w.y + 6, "_", 224.0f32 / 255.0f32, reg)
+                } else {
+                    // Within the text the cursor is a bar.
+                    let at = w.x + 4 + ui_text_width(shown[0u64..before].clone(), reg)
+                    push_solid_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, at.to_f32() * c.scale, (w.y + 5).to_f32() * c.scale, c.scale, 11.0f32 * c.scale, 208.0f32 / 255.0f32, 208.0f32 / 255.0f32, 208.0f32 / 255.0f32, 1.0f32)
+                }
+            }
         } else if w.kind == WIDGET_TEXT {
             c.text(mut mesh, w.x + w.w / 2 - label_w / 2, w.y, w.text, shade, reg)
         } else if w.kind == WIDGET_PLAIN_TEXT {
