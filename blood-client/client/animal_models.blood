@@ -262,11 +262,16 @@ priv fn pose_fox(ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait, age: f32
     pitch_part(l, mut poses, "tail", -0.05235988f32)
     trot(l, mut poses, g, 1.4f32)
     place_part(l, mut poses, "head", -1.0f32, 16.5f32, -3.0f32)
-    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
     place_part(l, mut poses, "body", 0.0f32, 16.0f32, -6.0f32)
     place_part(l, mut poses, "right_hind_leg", -5.0f32, 17.5f32, 7.0f32)
     place_part(l, mut poses, "left_hind_leg", -1.0f32, 17.5f32, 7.0f32)
-    if (ent.mob_flags & 0x20u8) != 0u8 {
+    let crouching = (ent.mob_flags & 0x04u8) != 0u8
+    let asleep = (ent.mob_flags & 0x20u8) != 0u8
+    if crouching {
+        pitch_part(l, mut poses, "body", 1.6755161f32)
+        place_part(l, mut poses, "body", 0.0f32, 16.0f32 + ent.fox_crouch, -6.0f32)
+        place_part(l, mut poses, "head", -1.0f32, 16.5f32 + ent.fox_crouch, -3.0f32)
+    } else if asleep {
         roll_part(l, mut poses, "body", -3.1415927f32 / 2.0f32)
         place_part(l, mut poses, "body", 0.0f32, 21.0f32, if ent.baby { -2.0f32 } else { -6.0f32 })
         pitch_part(l, mut poses, "tail", if ent.baby { -2.1816616f32 } else { -3.1415927f32 * 5.0f32 / 6.0f32 })
@@ -279,13 +284,28 @@ priv fn pose_fox(ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait, age: f32
         pitch_part(l, mut poses, "tail", 3.1415927f32 / 4.0f32)
         place_part(l, mut poses, "tail", -4.0f32, 15.0f32, -2.0f32)
         if ent.baby { place_part(l, mut poses, "head", -1.0f32, 13.0f32, -3.75f32) } else { place_part(l, mut poses, "head", -1.0f32, 10.0f32, -0.25f32) }
-        turn_part(l, mut poses, "head", 0.0f32, 0.0f32, 0.0f32)
         pitch_part(l, mut poses, "right_hind_leg", -3.1415927f32 * 5.0f32 / 12.0f32)
         place_part(l, mut poses, "right_hind_leg", -5.0f32, 21.5f32, 6.75f32)
         pitch_part(l, mut poses, "left_hind_leg", -3.1415927f32 * 5.0f32 / 12.0f32)
         place_part(l, mut poses, "left_hind_leg", -1.0f32, 21.5f32, 6.75f32)
         pitch_part(l, mut poses, "right_front_leg", -3.1415927f32 / 12.0f32)
         pitch_part(l, mut poses, "left_front_leg", -3.1415927f32 / 12.0f32)
+    }
+    // `FoxModel.setupAnim`: the head follows the look unless the fox sleeps, crouches or has its face in the snow.
+    let planted = (ent.mob_flags & 0x40u8) != 0u8
+    if !asleep {
+        let free = !crouching && !planted
+        turn_part(l, mut poses, "head", if free { g.head_x } else { 0.0f32 }, if free { g.head_y } else { 0.0f32 }, ent.fox_tilt * 0.11f32 * 3.1415927f32)
+    }
+    if crouching {
+        let shiver = std.f32.cos(age) * 0.01f32
+        let body = poses[model_part(l, "body")]
+        turn_part(l, mut poses, "body", body.xr, shiver, body.zr)
+        for (name, much) in [("right_hind_leg", 1.0f32), ("left_hind_leg", 1.0f32), ("right_front_leg", 0.5f32), ("left_front_leg", 0.5f32)] { roll_part(l, mut poses, name, shiver * much) }
+    }
+    if planted {
+        let kick = model_cos(age * 0.67f32 * 0.4662f32) * 0.1f32
+        for (name, way) in [("right_hind_leg", 1.0f32), ("left_hind_leg", -1.0f32), ("right_front_leg", -1.0f32), ("left_front_leg", 1.0f32)] { pitch_part(l, mut poses, name, way * kick) }
     }
 }
 
