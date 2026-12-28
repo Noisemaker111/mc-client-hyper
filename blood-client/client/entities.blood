@@ -699,7 +699,7 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         if ent.entity_type != ENTITY_TYPE_BREEZE { continue }
-        let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
         let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
@@ -1116,7 +1116,7 @@ pub fn append_horse_saddles_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
             else if et == ENTITY_TYPE_SKELETON_HORSE { (ENTITY_SHEET_SKELETON_HORSE_X, ENTITY_SHEET_SKELETON_HORSE_Y, 1.0f32) }
             else if et == ENTITY_TYPE_ZOMBIE_HORSE { (ENTITY_SHEET_ZOMBIE_HORSE_X, ENTITY_SHEET_ZOMBIE_HORSE_Y, 1.0f32) }
             else { continue }
-        let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
         let pose = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
             .mul(Pose4.translation(0.0f32, 1.501f32, 0.0f32)).mul(Pose4.scaling(scale, scale, scale)).mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
         let anim = if et == ENTITY_TYPE_HORSE {
@@ -2450,6 +2450,7 @@ pub const HELD_SHIELD: u64 = 3u64
 pub const HELD_BLOCK: u64 = 4u64
 pub const HELD_CROSSBOW: u64 = 5u64
 pub const ITEM_ID_CROSSBOW: i32 = 1_192
+pub const ITEM_ID_BOW: u16 = 801u16
 pub const ITEM_ID_SPYGLASS: i32 = 933
 /// `entity/trident.png`
 pub const TRIDENT_SHEET_X: u32 = 256u32
@@ -2911,7 +2912,7 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
     let bx = floor_f32_to_i32(ent.x.to_f32())
     let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
     let bz = floor_f32_to_i32(ent.z.to_f32())
-    let (sl, bl) = world.get_light(bx, by, bz)
+    let (sl, bl) = world.entity_light(ent, bx, by, bz)
     let sky8 = vanilla_light_to_u8(sl.to_f32())
     let blk8 = vanilla_light_to_u8(bl.to_f32())
     if ent.entity_type == ENTITY_TYPE_ITEM {
@@ -3000,7 +3001,7 @@ pub fn append_minecart_contents_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg
     for i in 0u64..keys.len() {
         let .Some(found) = world.entities.lookup(keys[i]) else { continue }
         let ent = align_minecart_to_rail(world, found)
-        let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
         let q = append_minecart_contents(mut mesh.vertices, mut mesh.indices, ent, reg, sky8, blk8)
@@ -3091,19 +3092,11 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
 
     for i in 0u64..count {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        let burning = (ent.villager_prof & 0x40u8) != 0u8
-        if burning {
+        if (ent.villager_prof & 0x40u8) != 0u8 {
             quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world.view_yaw_deg)
         }
         if ent.entity_type == ENTITY_TYPE_VEX || ent.entity_type == ENTITY_TYPE_ALLAY || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) && thrown_item(ent.entity_type) is .None { continue }
-        let first = vertices.len()
         quads += emit_entity_body(mut vertices, mut indices, world, ent, reg, anim_time_sec)
-        // `EntityRenderer.getBlockLightLevel`: a burning entity is lit as block light 15.
-        if burning {
-            for i in first..vertices.len() {
-                vertices[i].packed_meta = vertices[i].packed_meta | (255u32 << 16u32)
-            }
-        }
     }
 
     ChunkMesh {
