@@ -35,7 +35,8 @@ public final class DumpEntityModels {
         int me = out.size();
         out.add(new Part(name, parent, part));
         @SuppressWarnings("unchecked") var children = (Map<String, ModelPart>) get(part, "children");
-        for (var child : new java.util.TreeMap<>(children).entrySet()) walk(child.getKey(), me, child.getValue(), out);
+        // In the map's own order, as `ModelPart.render` draws them: coincident faces show the later one.
+        for (var child : children.entrySet()) walk(child.getKey(), me, child.getValue(), out);
     }
 
     public static void main(String[] args) throws Exception {
