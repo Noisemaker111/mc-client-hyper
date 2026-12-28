@@ -1,6 +1,6 @@
-# Hyper MC client: 114339 of 114995 recorded features match
+# Hyper MC client: 114350 of 115001 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`cb8eea2f0`](https://github.com/Noisemaker111/mc-client-hyper/commit/cb8eea2f00e9c4bf3c936f5de513eb6ed96824a0), 2026-12-28 18:31 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`fbc6bb436`](https://github.com/Noisemaker111/mc-client-hyper/commit/fbc6bb4360856acb7a4b160c622c0577d6ce6eb6), 2026-12-28 18:51 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -13,7 +13,7 @@ Written by the merge queue from the locked scorer's own output at [`cb8eea2f0`](
 | clouds | 180 of 180 |
 | entities | 6963 of 6963 |
 | figures | 428 of 428 |
-| handles | 102 of 102 |
+| handles | 108 of 108 |
 | hands | 4404 of 4404 |
 | level-events | 452 of 452 |
 | light | 8490 of 8490 |
@@ -22,7 +22,7 @@ Written by the merge queue from the locked scorer's own output at [`cb8eea2f0`](
 | moving-sounds | 35 of 66 |
 | options | 8260 of 8260 |
 | overlays | 2003 of 2003 |
-| packs | 256 of 302 |
+| packs | 261 of 302 |
 | particles | 1384 of 1384 |
 | pistons | 8406 of 8406 |
 | portals | 198 of 198 |
