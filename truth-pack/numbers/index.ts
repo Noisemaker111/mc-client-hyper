@@ -47,6 +47,11 @@ const NOT_YET: Record<string, string> = {
   // `AbstractClientPlayer.getFieldOfViewModifier` looks at in it: the speed attribute, the abilities' own, flying, ticks a bow has been drawn or -1,
   // and a spyglass. Then the option, how much of it effects may change, 1 with the eye in water and 2 in lava, and ticks dead or -1.
   view_widths: "(speed: Vec<f32>, walking: Vec<f32>, flying: Vec<bool>, drawn: Vec<i32>, scoping: Vec<bool>, option: f32, effects: f32, fluid: u8, dead: f32, part: f32, mut degrees: Vec<f32>)",
+  // The green swimming of nausea over a view so many GUI pixels wide and high (`GameRenderer.renderConfusionOverlay`): red, green, blue and alpha
+  // of `textures/misc/nausea.png`, added to what is there, then its left, top, right and bottom.
+  nausea_overlay: "(strength: f32, width: f32, height: f32, mut said: Vec<f32>)",
+  // What spectating through a kind of entity's eyes does (`GameRenderer.checkEntityPostEffect`): 0 nothing, 1 as a creeper, 2 as a spider, 3 inverted.
+  seen_through: "(entity_type: i32, mut effect: Vec<f32>)",
   // The lines about the block that is looked at (`LevelRenderer.renderHitOutline`), from its corner: six numbers a line, one end after the other.
   outline_edges: "(world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32, mut edges: Vec<f32>)",
   // The cracks in a block being broken (`BlockRenderDispatcher.renderBreakingTexture`), from its corner: x y z u v for each corner, four a piece,

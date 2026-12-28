@@ -9,7 +9,7 @@ priv fn say_floats(mut out: std.bytes.Bytes, said: [f32]) {
 }
 
 /// Each view asked about: the matrix put before it, how wide it is, or how bright or dark a sense has it.
-pub fn answer_camera(mut q: Question, mut out: std.bytes.Bytes) {
+pub fn answer_camera(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry) {
     let cases = q.int()
     for _ in 0..cases {
         let what = q.byte()
@@ -42,6 +42,27 @@ pub fn answer_camera(mut q: Question, mut out: std.bytes.Bytes) {
             effects.mask = 1u64 << MOB_EFFECT_NIGHT_VISION.to_u32()
             effects.duration[MOB_EFFECT_NIGHT_VISION.to_u64()] = a[0u64].to_i32()
             said.push(night_vision_scale(effects))
+        } else if what == 5u8 {
+            // Where on the screen its edges are, in GUI pixels, seen as the hand is: 70 degrees high.
+            let cam = Camera.from_angles(math.Vec3.ZERO, 3.1415927f32, 0.0f32, 1280u32, 720u32)
+            let vm = ChunkMesh.empty()
+            emit_item_activation(mut vm, cam, ItemActivation { ticks: a[0u64].to_i32(), off_x: a[1u64], off_y: a[2u64], partial: a[3u64] }, 720.0f32, reg)
+            let far = 180.0f32 / std.f32.tan(35.0f32 * 0.0174532925f32)
+            let (x0, y0, x1, y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+            for i in 0u64..vm.vertices.len() {
+                let p = vm.vertices[i]
+                let x = 320.0f32 - p.x / p.z * far
+                let y = 180.0f32 + p.y / p.z * far
+                if x < x0 { x0 = x }
+                if x > x1 { x1 = x }
+                if y < y0 { y0 = y }
+                if y > y1 { y1 = y }
+            }
+            if vm.vertices.len() > 0u64 { said.push(x0); said.push(y0); said.push(x1); said.push(y1) }
+        } else if what == 6u8 {
+            nausea_overlay(a[0u64], 640.0f32, 360.0f32, mut said)
+        } else if what == 7u8 {
+            for i in 0u64..n { seen_through(a[i].to_i32(), mut said) }
         } else {
             let clock = EyeClock {}
             let near = a[0u64].to_i32(); let all = near + a[1u64].to_i32()
@@ -116,6 +137,6 @@ pub fn answer_moving_sounds(mut q: Question, mut out: std.bytes.Bytes) {
 }
 
 fn route_camera(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
-    answer_camera(mut q, mut out)
+    answer_camera(mut q, mut out, reg)
     0u8
 }
