@@ -112,7 +112,7 @@ priv fn VoxelWorld.change(mut world: VoxelWorld, x: i32, y: i32, z: i32, state: 
         if was == STATE_AIR { continue }
         let now = mc_rules.updated_shape(host, 0u8, beside, was.to_u32(), side ^ 1u64).to_u16()
         // Only the server breaks what has lost its hold (`Block.updateOrDestroy`).
-        if now != was && now != STATE_AIR { let _ = world.set_block(beside.x, beside.y, beside.z, now) }
+        if now != was && now != STATE_AIR && short_of(now) != "water" { let _ = world.set_block(beside.x, beside.y, beside.z, now) }
     }
 }
 
@@ -128,6 +128,16 @@ priv fn VoxelWorld.about(world: VoxelWorld, x: i32, y: i32, z: i32, reach: i32) 
         }
     }
     host
+}
+
+/// Takes a broken block out of the client's own world: what stood in water leaves the water, and the six beside it take
+/// the shape that leaves them.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.destroyBlock
+pub fn predict_break(mut world: VoxelWorld, x: i32, y: i32, z: i32) {
+    let state = world.get_block(x, y, z)
+    let wet = has(state, "waterlogged", "true") || among(" kelp kelp_plant seagrass tall_seagrass bubble_column ", short_of(state))
+    let left = if wet { default_of("water") ?? STATE_AIR } else { STATE_AIR }
+    world.change(x, y, z, left)
 }
 
 /// Whether the block itself takes a click with `name` in `slot`, doing on the client what vanilla's does there.
