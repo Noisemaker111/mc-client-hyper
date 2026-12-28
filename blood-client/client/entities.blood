@@ -693,43 +693,6 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
     }
 }
 
-/// `AllayModel`: head, two-layer body, arms and, apart so they can be blended, the wings, posed by
-/// `setupAnim` for a hovering allay at `age` ticks.
-/// @derived net/minecraft/client/model/AllayModel.createBodyLayer & setupAnim
-priv fn allay_layer_definition(age: f32, head_yaw: f32, wings: bool) -> LayerDefinition {
-    let beat = age * 0.15707964f32
-    let flap = std.f32.cos(age * 0.34906585f32) * 0.47123890f32
-    let arm_out = 0.43633232f32 - std.f32.cos(beat + 4.7123890f32) * 0.23561945f32
-    let parts: Vec<PartDefinition> = Vec.new()
-    let hover = 23.5f32 + std.f32.cos(beat) * 0.25f32
-    parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(0.0f32, hover, 0.0f32), cubes: [] })
-    parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset(0.0f32, -4.0f32, 0.0f32), cubes: if wings { [] } else { [
-        vbox(0.0f32, 10.0f32, -1.5f32, 0.0f32, -1.0f32, 3.0f32, 4.0f32, 2.0f32, 0.0f32),
-        vbox(0.0f32, 16.0f32, -1.5f32, 0.0f32, -1.0f32, 3.0f32, 5.0f32, 2.0f32, -0.2f32),
-    ] } })
-    if wings {
-        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 1, pose: PartPose.offset_rot(-0.5f32, 0.0f32, 0.6f32, 0.43633232f32, -0.78539816f32 + flap, 0.0f32), cubes: [
-            vbox(16.0f32, 14.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 5.0f32, 8.0f32, 0.0f32),
-        ] })
-        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 1, pose: PartPose.offset_rot(0.5f32, 0.0f32, 0.6f32, 0.43633232f32, 0.78539816f32 - flap, 0.0f32), cubes: [
-            vbox(16.0f32, 14.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 5.0f32, 8.0f32, 0.0f32),
-        ] })
-    } else {
-        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset_rot(0.0f32, -3.99f32, 0.0f32, 0.0f32, head_yaw, 0.0f32), cubes: [
-            vbox(0.0f32, 0.0f32, -2.5f32, -5.0f32, -2.5f32, 5.0f32, 5.0f32, 5.0f32, 0.0f32),
-        ] })
-        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 1, pose: PartPose.offset_rot(-1.75f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, arm_out), cubes: [
-            vbox(23.0f32, 0.0f32, -0.75f32, -0.5f32, -1.0f32, 1.0f32, 4.0f32, 2.0f32, -0.01f32),
-        ] })
-        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 1, pose: PartPose.offset_rot(1.75f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, -arm_out), cubes: [
-            vbox(23.0f32, 6.0f32, -0.25f32, -0.5f32, -1.0f32, 1.0f32, 4.0f32, 2.0f32, -0.01f32),
-        ] })
-    }
-    LayerDefinition { uv_scale: 1.0f32, parts }
-}
-
-/// Allays glow (`AllayRenderer.getBlockLightLevel` is 15) and their wings blend (`entityTranslucent`).
-/// @derived net/minecraft/client/renderer/entity/AllayRenderer
 /// Says the vertices from `first` on blend (`entity_translucent`), keeping their texture's own alpha.
 priv fn mark_see_through(mut verts: Vec<Vertex>, first: u64) {
     for i in first..verts.len() {
@@ -754,24 +717,32 @@ pub fn append_vex_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_
     }
 }
 
-pub fn append_allay_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
-    let age = anim_time_sec * 20.0f32
+pub fn append_warden_glow_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_WARDEN { continue }
+        let first = translucent.vertices.len()
+        let q = emit_warden_glow(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32)
+        translucent.raw_exposed_faces += q
+        translucent.greedy_quads += q
+        mark_see_through(mut translucent.vertices, first)
+    }
+}
+
+/// `AllayRenderer`: the model blends (`entityTranslucent`).
+/// @derived net/minecraft/client/renderer/entity/AllayRenderer
+pub fn append_allay_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         if ent.entity_type != ENTITY_TYPE_ALLAY { continue }
         let (sl, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.3f32), floor_f32_to_i32(ent.z.to_f32()))
-        let sky8 = vanilla_light_to_u8(sl.to_f32())
-        let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
-        let anim = MobAnimPose {}
-        let head_yaw = (ent.head_yaw_deg - ent.yaw_deg) * 0.0174532925f32
         let first = translucent.vertices.len()
-        let q = render_layer_definition(mut translucent.vertices, mut translucent.indices, allay_layer_definition(age, head_yaw, false), root, anim, ENTITY_SHEET_ALLAY_X, ENTITY_SHEET_ALLAY_Y, sky8, 255u8, false)
-        translucent.raw_exposed_faces += q
-        translucent.greedy_quads += q
-        let w = render_layer_definition(mut translucent.vertices, mut translucent.indices, allay_layer_definition(age, head_yaw, true), root, anim, ENTITY_SHEET_ALLAY_X, ENTITY_SHEET_ALLAY_Y, sky8, 255u8, false)
-        translucent.raw_exposed_faces += w
-        translucent.greedy_quads += w
+        if emit_vanilla_model_mob(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32, world.dimension, false, vanilla_light_to_u8(sl.to_f32()), 255u8) is .Some(q) {
+            translucent.raw_exposed_faces += q
+            translucent.greedy_quads += q
+        }
         mark_see_through(mut translucent.vertices, first)
     }
 }
@@ -1478,55 +1449,6 @@ pub fn skeleton_layer_definition() -> LayerDefinition {
     }
 }
 
-/// @derived net/minecraft/client/model/EndermanModel.createBodyLayer
-priv fn enderman_layer_definition() -> LayerDefinition {
-    LayerDefinition {
-        uv_scale: 1.0f32,
-        parts: [
-            PartDefinition {
-                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, -13.0f32, 0.0f32),
-                cubes: [
-                    CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.0f32, mirror: false },
-                    CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: -0.5f32, mirror: false },
-                ],
-            },
-            PartDefinition {
-                role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset(0.0f32, -14.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 32.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: 0.0f32, mirror: false }],
-            },
-            PartDefinition {
-                role: PART_ROLE_RIGHT_ARM, parent: -1, pose: PartPose.offset(-5.0f32, -12.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 56.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: -2.0f32, oz: -1.0f32, dx: 2.0f32, dy: 30.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false }],
-            },
-            PartDefinition {
-                role: PART_ROLE_LEFT_ARM, parent: -1, pose: PartPose.offset(5.0f32, -12.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 56.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: -2.0f32, oz: -1.0f32, dx: 2.0f32, dy: 30.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: true }],
-            },
-            PartDefinition {
-                role: PART_ROLE_RIGHT_LEG, parent: -1, pose: PartPose.offset(-2.0f32, -5.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 56.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: 0.0f32, oz: -1.0f32, dx: 2.0f32, dy: 30.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: false }],
-            },
-            PartDefinition {
-                role: PART_ROLE_LEFT_LEG, parent: -1, pose: PartPose.offset(2.0f32, -5.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 56.0f32, tex_v: 0.0f32, ox: -1.0f32, oy: 0.0f32, oz: -1.0f32, dx: 2.0f32, dy: 30.0f32, dz: 2.0f32, inflate: 0.0f32, mirror: true }],
-            },
-        ],
-    }
-}
-
-/// @derived net/minecraft/client/renderer/entity/layers/EnderEyesLayer & EndermanModel.createBodyLayer
-priv fn enderman_eyes_layer_definition() -> LayerDefinition {
-    LayerDefinition {
-        uv_scale: 1.0f32,
-        parts: [
-            PartDefinition {
-                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, -13.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: 0.12f32, mirror: false }],
-            },
-        ],
-    }
-}
-
 /// @derived net/minecraft/client/model/ZombieModel & HumanoidModel.createMesh
 /// `DrownedModel.createBodyLayer`: the zombie's mesh, except the left arm and leg have their own skin.
 /// @derived net/minecraft/client/model/DrownedModel.createBodyLayer
@@ -1951,14 +1873,6 @@ priv fn emit_vanilla_entity(
             let bow_pose = compute_skeleton_hand_item_pose(living_root(ent, 1.0f32), r_arm_pose, anim.r_arm_x, anim.r_arm_y, anim.r_arm_z, reg.tp_bow_transform)
             q += emit_item_model_generator_mesh(bow_pose, TILE_ITEM_BOW, sky8, blk8, reg, mut verts, mut inds)
         }
-        return q
-    }
-    if et == ENTITY_TYPE_ENDERMAN {
-        let anim = humanoid_anim(ent)
-        anim.r_arm_x *= 0.5f32; anim.l_arm_x *= 0.5f32
-        anim.r_leg_x *= 0.5f32; anim.l_leg_x *= 0.5f32
-        let q = render_layer_definition(mut verts, mut inds, enderman_layer_definition(), root_pose, anim, ENTITY_SHEET_ENDERMAN_X, ENTITY_SHEET_ENDERMAN_Y, sky8, blk8, false)
-        q += render_layer_definition(mut verts, mut inds, enderman_eyes_layer_definition(), root_pose, anim, ENTITY_SHEET_ENDERMAN_EYES_X, ENTITY_SHEET_ENDERMAN_EYES_Y, 255u8, 255u8, true)
         return q
     }
     if et == ENTITY_TYPE_ZOMBIE {
@@ -2774,7 +2688,15 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
         quads += emit_primed_tnt_entity(mut vertices, mut indices, ent, reg, sky8, blk8)
     } else {
         let ent = settle_squid(world, ent)
-        if emit_vanilla_model_mob(mut vertices, mut indices, ent, anim_time_sec * 20.0f32, world.dimension, stands_in_water(world, ent), sky8, blk8) is .Some(drawn) {
+        let posed = ent
+        // `Strider.tick`: from its first tick a strider out of lava is cold, unless it has no AI.
+        if ent.entity_type == ENTITY_TYPE_STRIDER && anim_time_sec * 20.0f32 > 1.5f32 && (ent.villager_prof & 0x02u8) == 0u8 {
+            let bx = floor_f32_to_i32(ent.x.to_f32()); let bz = floor_f32_to_i32(ent.z.to_f32())
+            let in_lava = is_lava_state(world.get_block(bx, floor_f32_to_i32(ent.y.to_f32()), bz))
+                || is_lava_state(world.get_block(bx, floor_f32_to_i32(ent.y.to_f32() - 0.2f32), bz))
+            if !in_lava { posed.villager_prof = posed.villager_prof | 0x04u8 }
+        }
+        if emit_vanilla_model_mob(mut vertices, mut indices, posed, anim_time_sec * 20.0f32, world.dimension, stands_in_water(world, posed), sky8, blk8) is .Some(drawn) {
             quads += drawn
         } else {
             quads += emit_vanilla_entity(mut vertices, mut indices, ent, reg, sky8, blk8)
@@ -2925,11 +2847,19 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
 
     for i in 0u64..count {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        if (ent.villager_prof & 0x40u8) != 0u8 {
+        let burning = (ent.villager_prof & 0x40u8) != 0u8
+        if burning {
             quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world.view_yaw_deg)
         }
-        if ent.entity_type == ENTITY_TYPE_VEX || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) { continue }
+        if ent.entity_type == ENTITY_TYPE_VEX || ent.entity_type == ENTITY_TYPE_ALLAY || !is_supported_mob_type(ent.entity_type) && !is_model_mob(ent.entity_type) { continue }
+        let first = vertices.len()
         quads += emit_entity_body(mut vertices, mut indices, world, ent, reg, anim_time_sec)
+        // `EntityRenderer.getBlockLightLevel`: a burning entity is lit as block light 15.
+        if burning {
+            for i in first..vertices.len() {
+                vertices[i].packed_meta = vertices[i].packed_meta | (255u32 << 16u32)
+            }
+        }
     }
 
     ChunkMesh {

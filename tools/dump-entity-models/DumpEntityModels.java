@@ -17,6 +17,7 @@ public final class DumpEntityModels {
         "villager", "wandering_trader", "witch", "pillager", "vindicator", "evoker", "illusioner",
         "dolphin", "cod", "salmon", "tadpole", "turtle", "tropical_fish_small", "tropical_fish_large",
         "tropical_fish_small#pattern", "tropical_fish_large#pattern",
+        "allay", "enderman", "warden",
     };
 
     static Object get(Object of, String name) throws Exception {
