@@ -207,12 +207,42 @@ pub fn is_model_mob(et: i32) -> bool {
         || et == ENTITY_TYPE_WITHER || et == ENTITY_TYPE_SHULKER || et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE
         || et == ENTITY_TYPE_ZOMBIFIED_PIGLIN || et == ENTITY_TYPE_SQUID || et == ENTITY_TYPE_GLOW_SQUID
         || is_animal_model(et) || is_villager_model(et) || is_small_model(et) || is_farm_model(et)
-        || et == ENTITY_TYPE_ALLAY || et == ENTITY_TYPE_ENDERMAN || et == ENTITY_TYPE_WARDEN || et == ENTITY_TYPE_BREEZE
+        || et == ENTITY_TYPE_ALLAY || et == ENTITY_TYPE_ENDERMAN || et == ENTITY_TYPE_WARDEN || et == ENTITY_TYPE_CREEPER || et == ENTITY_TYPE_BREEZE
 }
 
 /// Gives `over` the pose of `under`, as `ModelPart.copyFrom` does for clothes over a limb.
 priv fn dress(layer: u64, mut poses: Vec<ModelPose>, over: str, under: str) {
     poses[model_part(layer, over)] = poses[model_part(layer, under)]
+}
+
+/// `CreeperPowerLayer`'s grown model; the caller tints it.
+pub fn emit_creeper_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity) -> u64 {
+    render_model(mut verts, mut inds, MODEL_CREEPER_ARMOR, creeper_root(ent), creeper_poses(MODEL_CREEPER_ARMOR, ent), model_sheet(SPRITE_CREEPER_ARMOR_X, SPRITE_CREEPER_ARMOR_Y, 64u32, 32u32), 255u8, 255u8)
+}
+
+/// `CreeperRenderer.scale`: a fusing creeper swells and trembles.
+/// @derived net/minecraft/client/renderer/entity/CreeperRenderer.scale
+priv fn creeper_root(ent: RemoteEntity) -> Pose4 {
+    let swelling = ent.swell.to_u32().to_f32() / 28.0f32
+    let tremble = 1.0f32 + std.f32.sin(swelling * 100.0f32) * swelling * 0.01f32
+    let f = std.f32.min(swelling, 1.0f32)
+    let grown = f * f * f * f
+    let wide = (1.0f32 + grown * 0.4f32) * tremble
+    let tall = (1.0f32 + grown * 0.1f32) / tremble
+    model_root(ent, ent.yaw_deg, 0.0f32, (wide, tall, wide), (0.0f32, 0.0f32, 0.0f32))
+}
+
+/// Its constructor takes each leg by the other side's name, so the part named right swings as the left.
+/// @derived net/minecraft/client/model/CreeperModel.setupAnim
+priv fn creeper_poses(l: u64, ent: RemoteEntity) -> Vec<ModelPose> {
+    let poses = model_poses(l)
+    let g = gait(ent)
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    let stride = std.f32.cos(g.swing * 0.6662f32) * 1.4f32 * g.amount
+    for (name, way) in [("right_hind_leg", -1.0f32), ("left_hind_leg", 1.0f32), ("right_front_leg", 1.0f32), ("left_front_leg", -1.0f32)] {
+        pitch_part(l, mut poses, name, stride * way)
+    }
+    poses
 }
 
 /// `PiglinModel.setupAnim` for a piglin walking or standing, over `HumanoidModel`'s head, limbs and arm bob.
@@ -345,6 +375,9 @@ pub fn emit_vanilla_model_mob(
     let one = (1.0f32, 1.0f32, 1.0f32)
     let none = (0.0f32, 0.0f32, 0.0f32)
 
+    if et == ENTITY_TYPE_CREEPER {
+        return .Some(render_model(mut verts, mut inds, MODEL_CREEPER, creeper_root(ent), creeper_poses(MODEL_CREEPER, ent), model_sheet(ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, 64u32, 32u32), sky8, blk8))
+    }
     if et == ENTITY_TYPE_SILVERFISH {
         let l = MODEL_SILVERFISH
         let poses = model_poses(l)

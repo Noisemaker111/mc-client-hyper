@@ -673,6 +673,10 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         let first_mesh = mesh.vertices.len()
         let first_translucent = translucent.vertices.len()
+        if ent.entity_type == ENTITY_TYPE_WIND_CHARGE || ent.entity_type == ENTITY_TYPE_BREEZE_WIND_CHARGE {
+            append_wind_charge(mut translucent, world, ent, age)
+            continue
+        }
         if ent.entity_type != ENTITY_TYPE_BREEZE { continue }
         let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
         let sky8 = vanilla_light_to_u8(sl.to_f32())
@@ -701,6 +705,27 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
         redden_hurt(mut mesh.vertices, first_mesh, ent)
         redden_hurt(mut translucent.vertices, first_translucent, ent)
     }
+}
+
+/// `WindChargeRenderer`: two shells spinning against each other, blended, scrolling 0.03 of the texture a tick.
+/// @derived net/minecraft/client/renderer/entity/WindChargeRenderer.render & model/WindChargeModel.setupAnim
+priv fn append_wind_charge(mut translucent: ChunkMesh, world: VoxelWorld, ent: RemoteEntity, age: f32) {
+    let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32()), floor_f32_to_i32(ent.z.to_f32()))
+    let own = ent.age.to_f32() + 1.0f32
+    let l = MODEL_WIND_CHARGE
+    let poses = model_poses(l)
+    for (name, way) in [("wind_charge", -1.0f32), ("wind", 1.0f32)] {
+        let p = poses[model_part(l, name)]
+        turn_part(l, mut poses, name, p.xr, way * own * 16.0f32 * 0.0174532925f32, p.zr)
+    }
+    let first = translucent.vertices.len()
+    let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+    let q = render_model(mut translucent.vertices, mut translucent.indices, l, root, poses, model_sheet(ENTITY_SHEET_WIND_CHARGE_X, ENTITY_SHEET_WIND_CHARGE_Y, 64u32, 32u32), vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+    mark_see_through(mut translucent.vertices, first)
+    let turns = age * 0.03f32
+    let added = scroll_wrapped_quads(mut translucent.vertices, mut translucent.indices, first, ENTITY_SHEET_WIND_CHARGE_X, 64u32, (turns - turns.to_u32().to_f32()) * 64.0f32)
+    translucent.raw_exposed_faces += q + added
+    translucent.greedy_quads += q + added
 }
 
 /// Says the vertices from `first` on blend (`entity_translucent`), keeping their texture's own alpha.
@@ -1272,28 +1297,6 @@ pub fn emit_zombie_villager_clothes(mut verts: Vec<Vertex>, mut inds: Vec<u32>, 
     q
 }
 
-/// @derived net/minecraft/client/model/CreeperModel.createBodyLayer
-priv fn creeper_layer_definition(grow: f32) -> LayerDefinition {
-    let leg = CubeDef { tex_u: 0.0f32, tex_v: 16.0f32, ox: -2.0f32, oy: 0.0f32, oz: -2.0f32, dx: 4.0f32, dy: 6.0f32, dz: 4.0f32, inflate: grow, mirror: false }
-    LayerDefinition {
-        uv_scale: 1.0f32,
-        parts: [
-            PartDefinition {
-                role: PART_ROLE_HEAD, parent: -1, pose: PartPose.offset(0.0f32, 6.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 0.0f32, tex_v: 0.0f32, ox: -4.0f32, oy: -8.0f32, oz: -4.0f32, dx: 8.0f32, dy: 8.0f32, dz: 8.0f32, inflate: grow, mirror: false }],
-            },
-            PartDefinition {
-                role: PART_ROLE_BODY, parent: -1, pose: PartPose.offset(0.0f32, 6.0f32, 0.0f32),
-                cubes: [CubeDef { tex_u: 16.0f32, tex_v: 16.0f32, ox: -4.0f32, oy: 0.0f32, oz: -2.0f32, dx: 8.0f32, dy: 12.0f32, dz: 4.0f32, inflate: grow, mirror: false }],
-            },
-            PartDefinition { role: PART_ROLE_RIGHT_HIND_LEG, parent: -1, pose: PartPose.offset(-2.0f32, 18.0f32, 4.0f32), cubes: [leg] },
-            PartDefinition { role: PART_ROLE_LEFT_HIND_LEG, parent: -1, pose: PartPose.offset(2.0f32, 18.0f32, 4.0f32), cubes: [leg] },
-            PartDefinition { role: PART_ROLE_RIGHT_FRONT_LEG, parent: -1, pose: PartPose.offset(-2.0f32, 18.0f32, -4.0f32), cubes: [leg] },
-            PartDefinition { role: PART_ROLE_LEFT_FRONT_LEG, parent: -1, pose: PartPose.offset(2.0f32, 18.0f32, -4.0f32), cubes: [leg] },
-        ],
-    }
-}
-
 /// @derived net/minecraft/client/model/SkeletonModel.createBodyLayer & HumanoidModel.createMesh
 pub fn skeleton_layer_definition() -> LayerDefinition {
     LayerDefinition {
@@ -1601,10 +1604,6 @@ priv fn emit_vanilla_entity(
     let swing = gait.r_leg_x
     let et = ent.entity_type
 
-    if et == ENTITY_TYPE_CREEPER {
-        let anim = gait
-        return render_layer_definition(mut verts, mut inds, creeper_layer_definition(0.0f32), root_pose, anim, ENTITY_SHEET_CREEPER_X, ENTITY_SHEET_CREEPER_Y, sky8, blk8, false)
-    }
     if et == ENTITY_TYPE_SKELETON {
         let anim = humanoid_anim(ent)
         let skel_layer = skeleton_layer_definition()
@@ -2542,10 +2541,8 @@ pub fn append_creeper_power_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         if ent.entity_type != ENTITY_TYPE_CREEPER || (ent.villager_prof & 1u8) == 0u8 { continue }
-        let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
-        let anim = mob_anim(ent)
         let first = mesh.vertices.len()
-        let q = render_layer_definition(mut mesh.vertices, mut mesh.indices, creeper_layer_definition(2.0f32), root, anim, SPRITE_CREEPER_ARMOR_X, SPRITE_CREEPER_ARMOR_Y, 255u8, 255u8, false)
+        let q = emit_creeper_armor(mut mesh.vertices, mut mesh.indices, ent)
         for vi in first..mesh.vertices.len() {
             let pc = mesh.vertices[vi].packed_color
             let r0 = (pc & 255u32) / 2u32
