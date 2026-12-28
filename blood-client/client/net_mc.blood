@@ -17,6 +17,7 @@ pub const S2C_BLOCK_DESTRUCTION: i32 = 0x06
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
 pub const S2C_BOSS_EVENT: i32 = 0x0a
 pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
+pub const S2C_CHUNK_BATCH_START: i32 = 0x0d
 pub const S2C_CONTAINER_CLOSE: i32 = 0x12
 pub const S2C_CONTAINER_SET_CONTENT: i32 = 0x13
 pub const S2C_CONTAINER_SET_DATA: i32 = 0x14
@@ -173,6 +174,11 @@ pub linear struct McClientConn {
     pub non_empty_sections: u64
     pub solid_blocks: u64
     pub batch_finished_count: u64
+    /// When the batch of chunks coming in began and how long it took, what a chunk has lately taken to arrive, and over how many batches.
+    pub batch_began: u64 = 0u64
+    pub batch_took: u64 = 0u64
+    pub chunk_nanos: f64 = 2000000.0f64
+    pub chunk_samples: i32 = 1
     pub player_x: f64
     pub player_y: f64
     pub player_z: f64
@@ -4320,8 +4326,9 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if decode_and_apply_chunks_biomes_1211(raw, dim_min_section_y(conn.dimension), if conn.dimension == DIM_OVERWORLD { 24 } else { 16 }, conn.biome_registry.view_of(), mut world) > 0u64 { conn.has_varied_wire_biomes = true }
     } else if packet_id == S2C_CHUNK_BATCH_FINISHED {
         conn.batch_finished_count += 1u64
+        if (try mc_read_varint(raw, 0u64)) is .Ok((size, _end)) && size > 0 { conn.time_chunks(size) }
         let cbr = std.bytes.Bytes.with_capacity(4u64)
-        mc_write_f32_be(mut cbr, 64.0f32)
+        mc_write_f32_be(mut cbr, (7000000.0f64 / conn.chunk_nanos).to_f32())
         queue_packet(mut conn.tx, C2S_CHUNK_BATCH_RECEIVED, cbr.view_of(), conn.threshold, mut conn.packets_out)
     } else if packet_id == S2C_SYNC_PLAYER_POS {
         let pose_res = try {
@@ -4418,6 +4425,18 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     }
 }
 
+/// What a chunk of the batch just finished took, held within three times either way of what they had been taking,
+/// into a running average: the server is told to send what about 7 ms of a tick can take in.
+/// @derived net/minecraft/client/multiplayer/ChunkBatchSizeCalculator
+priv fn McClientConn.time_chunks(mut conn: McClientConn, size: i32) {
+    let one = conn.batch_took.to_f64() / size.to_f64()
+    let low = conn.chunk_nanos / 3.0f64
+    let high = conn.chunk_nanos * 3.0f64
+    let held = if one < low { low } else if one > high { high } else { one }
+    conn.chunk_nanos = (conn.chunk_nanos * conn.chunk_samples.to_f64() + held) / (conn.chunk_samples + 1).to_f64()
+    if conn.chunk_samples < 49 { conn.chunk_samples += 1 }
+}
+
 /// `/teleport ... facing` and its like: the head turns to a point, or to an entity's feet or eyes.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleLookAt & net/minecraft/world/entity/Entity.lookAt
 priv fn McClientConn.look_at(mut conn: McClientConn, world: VoxelWorld, raw: [u8]) fails { NetError } {
@@ -4475,7 +4494,7 @@ pub fn McClientConn.apply_config_packet(mut conn: McClientConn, mut world: Voxel
 /// Pumps one non-blocking network poll cycle (waiting up to `wait_ns`), decoding all incoming
 /// packets directly into `world`. Returns `false` if the connection closed or errored.
 pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wait_ns: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     if conn.phase == ClientPhase.Disconnected || conn.last_error.is_some() {
         return false
@@ -4515,6 +4534,8 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
             } else if conn.phase == ClientPhase.Play {
                 if frame.packet_id == 0x1d { conn.disconnect_reason = component_said(raw) }
                 conn.cookie_packet(true, frame.packet_id, raw)
+                if frame.packet_id == S2C_CHUNK_BATCH_START { conn.batch_began = std.sys.Clock.now() }
+                if frame.packet_id == S2C_CHUNK_BATCH_FINISHED { conn.batch_took = std.sys.Clock.now() - conn.batch_began }
                 conn.apply_play_packet(mut world, frame.packet_id, raw)
             }
         }
