@@ -722,7 +722,7 @@ pub fn emit_posed_elements(
             let p2 = pose.transform_pt(c.0, c.1, c.2); let p3 = pose.transform_pt(d.0, d.1, d.2)
             let turn = (bf.tint_mode >> 6u8) & 3u8
             let (q0, q1, q2, q3) = if turn == 1u8 { (p3, p0, p1, p2) } else if turn == 2u8 { (p2, p3, p0, p1) } else if turn == 3u8 { (p1, p2, p3, p0) } else { (p0, p1, p2, p3) }
-            let light = vanilla_entity_mix_light_f32(p0, p1, p2)
+            let light = pose.face_light(quad_facing(a, b, c))
             push_lit_quad(mut verts, mut inds, q0, q1, q2, q3, bf.u0, bf.v0, bf.u1, bf.v1, bf.tile_id, 6u32, PASS_CUTOUT, true, false,
                 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
             for k in verts.len() - 4u64..verts.len() {
@@ -794,6 +794,18 @@ priv fn quad_facing(p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32
     }
     facing
 }
+
+/// Which way the side `facing` of a unit block looks once carried through `pose`.
+pub fn Pose4.face_normal(pose: Pose4, facing: u32) -> math.Vec3 {
+    let (dx, dy, dz) = neighbor_offset_for_dir(facing)
+    let o = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let p = pose.transform_pt(dx.to_f32(), dy.to_f32(), dz.to_f32())
+    math.Vec3.new(p.0 - o.0, p.1 - o.1, p.2 - o.2).normalize_or_zero()
+}
+
+/// The light an entity's shader gives a block's face: by the direction it counts as facing, not by its slant.
+/// @derived net/minecraft/client/renderer/entity/ItemRenderer.renderQuadList
+priv fn Pose4.face_light(pose: Pose4, facing: u32) -> f32 { entity_light_of_normal(pose.face_normal(facing)) }
 
 /// The four corners of a box's side `dir`, in vanilla's order.
 /// @derived net/minecraft/client/renderer/FaceInfo
@@ -1062,25 +1074,25 @@ priv fn append_single_block(
     let quads: u64 = 0u64
     for pi in 0u64..parts.len() {
         let base = verts.len().to_u32()
-        for vi in 0u64..parts[pi].vertices.len() {
-            let v = parts[pi].vertices[vi]
-            let (x, y, z) = pose.transform_pt(v.x - at.0.to_f32(), v.y - at.1.to_f32(), v.z - at.2.to_f32())
-            v.x = x
-            v.y = y
-            v.z = z
-            v.packed_meta = (v.packed_meta & 255u32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
-            verts.push(v)
+        // The one place a held, worn or dropped block is lit: an entity's two diffuse lights by the side each face counts
+        // as, in place of the block's own face shades.
+        for q in 0u64..parts[pi].vertices.len() / 4u64 {
+            let a = parts[pi].vertices[q * 4u64]; let b = parts[pi].vertices[q * 4u64 + 1u64]; let c = parts[pi].vertices[q * 4u64 + 2u64]
+            let facing = quad_facing((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z))
+            let lit = (pose.face_light(facing) * 255.0f32 + 0.5f32).to_u32()
+            for k in q * 4u64..q * 4u64 + 4u64 {
+                let v = parts[pi].vertices[k]
+                let (x, y, z) = pose.transform_pt(v.x - at.0.to_f32(), v.y - at.1.to_f32(), v.z - at.2.to_f32())
+                v.x = x
+                v.y = y
+                v.z = z
+                let side = if (v.packed_meta & 7u32) == FACE_ONE_SIDED { FACE_ONE_SIDED } else { facing }
+                v.packed_meta = (v.packed_meta & 248u32) | side | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
+                v.packed_color = (v.packed_color & 0x00ff_ffffu32) | (lit << 24u32)
+                verts.push(v)
+            }
         }
         for ii in 0u64..parts[pi].indices.len() { inds.push(parts[pi].indices[ii] + base) }
-        // The one place a held, worn or dropped block is lit: an entity's two diffuse lights by its normal, in place of
-        // the block's own face shades.
-        let q0 = base.to_u64()
-        while q0 + 3u64 < verts.len() {
-            let a = verts[q0]; let b = verts[q0 + 1u64]; let c = verts[q0 + 2u64]
-            let lit = (vanilla_entity_mix_light_f32((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z)) * 255.0f32 + 0.5f32).to_u32()
-            for k in q0..q0 + 4u64 { verts[k].packed_color = (verts[k].packed_color & 0x00ff_ffffu32) | (lit << 24u32) }
-            q0 += 4u64
-        }
         quads += parts[pi].greedy_quads
     }
     quads
