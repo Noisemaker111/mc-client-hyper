@@ -1,0 +1,196 @@
+/// The End Poem and the credits, shown when you leave the End after the dragon.
+namespace voxel_client
+
+pub struct CreditsLine {
+    pub text: str = ""
+    pub centred: bool = false
+}
+
+pub struct WinScreen {
+    pub open: bool = false
+    pub lines: Vec<CreditsLine> = []
+    /// GUI pixels rolled by.
+    pub scroll: f32 = 0.0f32
+}
+
+priv const CREDITS_WIDTH: i32 = 256
+/// Where `end.txt` hides a word: white, obfuscated, green, aqua.
+priv const OBFUSCATE_TOKEN: str = "§f§k§a§b"
+
+priv fn add_line(mut lines: Vec<CreditsLine>, text: str, centred: bool) {
+    lines.push(CreditsLine { text: text.clone(), centred: centred })
+}
+
+/// The poem or what follows it: each line wrapped to 256 pixels and followed by an empty one.
+/// @derived net/minecraft/client/gui/screens/WinScreen.addPoemFile
+pub fn add_poem_lines(mut lines: Vec<CreditsLine>, file: str, player: str, reg: BakedRegistry) {
+    let luck = ParticleRandom { seed: 8_124_371u64 }
+    for raw in file.split("\n") {
+        let line = raw.replace("\r", "").replace("PLAYERNAME", player)
+        while line.contains(OBFUSCATE_TOKEN) {
+            let hidden = "XXXXXXXX"[0u64..(luck.below(4u32).to_u64() + 3u64)].clone()
+            line = line.replace(OBFUSCATE_TOKEN, "§f§k${hidden}§r")
+        }
+        // Wrapped lines keep the colour their paragraph began with.
+        let colour = if line.starts_with("§") && line.len() >= 3u64 { line[0u64..3u64].clone() } else { "" }
+        let row = ""
+        for word in line.split(" ") {
+            let longer = if row.is_empty() { word.clone() } else { "$row $word" }
+            if !row.is_empty() && (mc_text_width(longer, 1.0f32, reg)).to_i32() > CREDITS_WIDTH {
+                add_line(mut lines, row, false)
+                row = "$colour$word"
+            } else {
+                row = longer
+            }
+        }
+        if !row.is_empty() { add_line(mut lines, row, false) }
+        add_line(mut lines, "", false)
+    }
+    for _ in 0i32..8i32 { add_line(mut lines, "", false) }
+}
+
+priv fn json_text(c: std.json.Cursor) -> str {
+    try { c.as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn add_heading(mut lines: Vec<CreditsLine>, name: str) {
+    add_line(mut lines, "§f============", true)
+    add_line(mut lines, "§e$name", true)
+    add_line(mut lines, "§f============", true)
+    add_line(mut lines, "", false)
+    add_line(mut lines, "", false)
+}
+
+priv fn add_title(mut lines: Vec<CreditsLine>, mut title: std.json.Cursor) {
+    loop {
+        let .Ok(.Some(field)) = try title.next_field() else { break }
+        if field.key_eq("title") {
+            add_line(mut lines, "§7${json_text(field.value)}", false)
+        } else if field.key_eq("names") {
+            let names = field.value
+            loop {
+                let .Ok(.Some(name)) = try names.next_elem() else { break }
+                add_line(mut lines, "§f           ${json_text(name)}", false)
+            }
+        }
+    }
+    add_line(mut lines, "", false)
+    add_line(mut lines, "", false)
+}
+
+/// `credits.json`: sections of disciplines of titles of names, its fields in the order the file keeps.
+/// @derived net/minecraft/client/gui/screens/WinScreen.addCreditsFile
+pub fn add_credits_lines(mut lines: Vec<CreditsLine>, file: str) {
+    let sections = std.json.Cursor.new(file)
+    loop {
+        let .Ok(.Some(section)) = try sections.next_elem() else { break }
+        loop {
+            let .Ok(.Some(part)) = try section.next_field() else { break }
+            if part.key_eq("section") {
+                add_heading(mut lines, json_text(part.value))
+            } else if part.key_eq("disciplines") {
+                let disciplines = part.value
+                loop {
+                    let .Ok(.Some(discipline)) = try disciplines.next_elem() else { break }
+                    loop {
+                        let .Ok(.Some(field)) = try discipline.next_field() else { break }
+                        if field.key_eq("discipline") {
+                            let name = json_text(field.value)
+                            if !name.is_empty() {
+                                add_line(mut lines, "§e$name", true)
+                                add_line(mut lines, "", false)
+                                add_line(mut lines, "", false)
+                            }
+                        } else if field.key_eq("titles") {
+                            let titles = field.value
+                            loop {
+                                let .Ok(.Some(title)) = try titles.next_elem() else { break }
+                                add_title(mut lines, mut title)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn jar_text(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, path: str) -> str {
+    let raw: Vec<u8> = []
+    let .Ok(_) = try archive.bytes_into(path, opts, mut scratch, mut raw) else { return "" }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Opens at the top, with the poem, the credits and the words after them from the game's own files.
+/// @derived net/minecraft/client/gui/screens/WinScreen.init
+pub fn WinScreen.show(mut screen: WinScreen, jar_bytes: [u8], player: str, reg: BakedRegistry) {
+    screen.open = true
+    screen.scroll = 0.0f32
+    screen.lines = []
+    let opts = jar_zip_options()
+    let .Ok(archive) = try zip.Archive.from_bytes_with(jar_bytes, opts) else { return }
+    let scratch = zip.DecodeScratch.new()
+    add_poem_lines(mut screen.lines, jar_text(archive, opts, mut scratch, "assets/minecraft/texts/end.txt"), player, reg)
+    add_credits_lines(mut screen.lines, jar_text(archive, opts, mut scratch, "assets/minecraft/texts/credits.json"))
+    add_poem_lines(mut screen.lines, jar_text(archive, opts, mut scratch, "assets/minecraft/texts/postcredits.txt"), player, reg)
+}
+
+/// Rolls on by `ticks`; space is five times as fast, and control with it twenty times. True once all has gone by.
+/// @derived net/minecraft/client/gui/screens/WinScreen.tick & calculateScrollSpeed
+pub fn WinScreen.roll(mut screen: WinScreen, ticks: f32, space: bool, control: bool, gui_h: i32) -> bool {
+    let speed = if space { 0.5f32 * (5.0f32 + (if control { 15.0f32 } else { 0.0f32 })) } else { 0.5f32 }
+    screen.scroll += ticks * speed
+    screen.scroll > (screen.lines.len().to_u32().to_i32() * 12 + gui_h * 2 + 24).to_f32()
+}
+
+/// The hidden words change their letters every frame.
+priv fn scramble(text: str, mut luck: ParticleRandom) -> str {
+    if !text.contains("§k") { return text.clone() }
+    let letters = "abcdeghjmnopqrsuvwxyz023456789"
+    let out = ""
+    let first = true
+    for part in text.split("X") {
+        if !first {
+            let at = luck.below(30u32).to_u64()
+            out.push(letters[at..at + 1u64])
+        }
+        first = false
+        out.push(part)
+    }
+    out
+}
+
+/// Black behind the words, where vanilla has its End portal shimmer.
+/// @derived net/minecraft/client/gui/screens/WinScreen.renderBackground
+pub fn push_win_ground(mut mesh: HudMesh, screen: WinScreen, width: u32, height: u32) {
+    if !screen.open { return }
+    let (sw, sh) = (width.to_f32(), height.to_f32())
+    push_solid_rect(mut mesh.vertices, mut mesh.indices, sw, sh, 0.0f32, 0.0f32, sw, sh, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+/// @derived net/minecraft/client/gui/screens/WinScreen.render & renderVignette
+pub fn push_win_screen(mut mesh: HudMesh, screen: WinScreen, width: u32, height: u32, gui_scale: f32, clock_ms: u64, reg: BakedRegistry) {
+    if !screen.open { return }
+    let (sw, sh) = (width.to_f32(), height.to_f32())
+    let (gui_w, gui_h) = ((sw / gui_scale).to_i32(), (sh / gui_scale).to_i32())
+    let (_, u, v, wide, high) = realms_art(ART_CREDITS_VIGNETTE)
+    push_sprite_rect(mut mesh.vertices, mut mesh.indices, sw, sh, 0.0f32, 0.0f32, sw, sh, u, v, wide, high, 1.0f32)
+    let left = gui_w / 2 - 128
+    let start = (gui_h + 50).to_f32() - screen.scroll
+    // `LogoRenderer.renderLogo`.
+    if start + 58.0f32 > 0.0f32 {
+        push_sprite_rect(mut mesh.vertices, mut mesh.indices, sw, sh, left.to_f32() * gui_scale, start * gui_scale, 256.0f32 * gui_scale, 44.0f32 * gui_scale, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32, 1.0f32)
+        push_sprite_rect(mut mesh.vertices, mut mesh.indices, sw, sh, (left + 64).to_f32() * gui_scale, (start + 37.0f32) * gui_scale, 128.0f32 * gui_scale, 14.0f32 * gui_scale, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32, 1.0f32)
+    }
+    let luck = ParticleRandom { seed: clock_ms }
+    let count = screen.lines.len()
+    for i in 0u64..count {
+        let y = start + (100 + i.to_u32().to_i32() * 12).to_f32()
+        // The last line comes to rest in the middle.
+        if i + 1u64 == count && y < (gui_h / 2 - 6).to_f32() { y = (gui_h / 2 - 6).to_f32() }
+        if y + 20.0f32 <= 0.0f32 || y >= gui_h.to_f32() || screen.lines[i].text.is_empty() { continue }
+        let text = scramble(screen.lines[i].text, mut luck)
+        let x = if screen.lines[i].centred { left + 128 - (mc_text_width(text, 1.0f32, reg)).to_i32() / 2 } else { left }
+        push_mc_text(mut mesh.vertices, mut mesh.indices, sw, sh, x.to_f32() * gui_scale, y * gui_scale, gui_scale, text, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+    }
+}
