@@ -122,6 +122,8 @@ public class AskSends {
         for (String id : new String[] { "stone", "oak_planks", "diamond_pickaxe" }) for (boolean all : new boolean[] { false, true }) for (int w : new int[] { 1, 7 })
             say("play/place_recipe", new ServerboundPlaceRecipePacket(w, new net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.Recipe<?>>(ResourceLocation.withDefaultNamespace(id), null), all), w, "minecraft:" + id, all);
 
+        // What the client says when the server takes it back to be configured.
+        say("play/configuration_acknowledged", ServerboundConfigurationAcknowledgedPacket.INSTANCE);
         gameMode();
 
         String out = args[0];
