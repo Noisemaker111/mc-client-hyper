@@ -1,0 +1,134 @@
+//! A totem of undying being used up: its sound, the green and yellow burst about whoever it saved and, when that is
+//! you, the totem flying up the screen.
+namespace voxel_client
+
+/// The totem on your screen: ticks left of 40, how far off the middle it flies, and how far into the tick the frame is.
+@derive(Copy)
+pub struct ItemActivation {
+    pub ticks: i32
+    pub off_x: f32
+    pub off_y: f32
+    pub partial: f32
+}
+
+/// A burst that follows an entity for 30 ticks.
+@derive(Copy)
+pub struct TotemBurst {
+    pub eid: i32
+    pub own: bool
+    pub age: i32
+}
+
+/// What `ClientPacketListener.handleEntityEvent` does for event 35.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleEntityEvent
+/// @derived net/minecraft/client/renderer/GameRenderer.displayItemActivation
+pub fn ParticleGame.start_totems(mut game: ParticleGame, mut world: VoxelWorld, reg: BakedRegistry, feet: (f64, f64, f64)) {
+    for i in 0u64..world.totem_uses.len() {
+        let (eid, own) = world.totem_uses[i]
+        let burst = TotemBurst { eid, own, age: 0 }
+        let .Some(at) = burst_box(world, burst, feet) else { continue }
+        world.sounds.push(SoundCue { name: "item.totem.use", source: if at.3 { SOUND_PLAYERS } else { SOUND_NEUTRAL }, x: at.0.0, y: at.0.1, z: at.0.2, volume: 1.0f32, pitch: 1.0f32, wobble: 0.0f32 })
+        if own {
+            let (a, b) = (game.engine.random.float(), game.engine.random.float())
+            world.activation = .Some(ItemActivation { ticks: 40, off_x: a * 2.0f32 - 1.0f32, off_y: b * 2.0f32 - 1.0f32, partial: 0.0f32 })
+        }
+        // The emitter's constructor gives its first tick off at once.
+        game.engine.burst_tick(world, reg, at.0, at.1, at.2)
+        game.totem_bursts.push(TotemBurst { eid, own, age: 1 })
+    }
+    world.totem_uses.clear()
+}
+
+/// Where the saved one stands, its width and height, and whether it is a player.
+priv fn burst_box(world: VoxelWorld, burst: TotemBurst, feet: (f64, f64, f64)) -> Option<((f64, f64, f64), f64, f64, bool)> {
+    if burst.own { return .Some((feet, 0.6, 1.8, true)) }
+    let .Some(ent) = world.entities.lookup(burst.eid) else { return .None }
+    let (width, height) = entity_hitbox_size(ent.entity_type)
+    .Some(((ent.x, ent.y, ent.z), width.to_f64(), height.to_f64(), ent.entity_type == ENTITY_TYPE_PLAYER))
+}
+
+/// Sixteen tries at a point in a ball, each that lands in it throwing one particle outwards from the body.
+/// @derived net/minecraft/client/particle/TrackingEmitter.tick
+priv fn ParticleEngine.burst_tick(mut engine: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, at: (f64, f64, f64), width: f64, height: f64) {
+    for _ in 0..16 {
+        let x = engine.random.float() * 2.0f32 - 1.0f32
+        let y = engine.random.float() * 2.0f32 - 1.0f32
+        let z = engine.random.float() * 2.0f32 - 1.0f32
+        if x * x + y * y + z * z > 1.0f32 { continue }
+        let (dx, dy, dz) = (x.to_f64(), y.to_f64(), z.to_f64())
+        engine.emit(world, reg, "totem_of_undying", at.0 + width * dx / 4.0, at.1 + height * (0.5 + dy / 4.0), at.2 + width * dz / 4.0, dx, dy + 0.2, dz)
+    }
+}
+
+/// One client tick of the bursts and of the totem on screen.
+/// @derived net/minecraft/client/renderer/GameRenderer.tick
+pub fn ParticleGame.tick_totems(mut game: ParticleGame, mut world: VoxelWorld, reg: BakedRegistry, feet: (f64, f64, f64)) {
+    let kept: Vec<TotemBurst> = []
+    for i in 0u64..game.totem_bursts.len() {
+        let burst = game.totem_bursts[i]
+        let .Some(at) = burst_box(world, burst, feet) else { continue }
+        game.engine.burst_tick(world, reg, at.0, at.1, at.2)
+        if burst.age + 1 < 30 { kept.push(TotemBurst { eid: burst.eid, own: burst.own, age: burst.age + 1 }) }
+    }
+    game.totem_bursts = move kept
+    if world.activation is .Some(shown) {
+        world.activation = if shown.ticks > 1 { .Some(ItemActivation { ticks: shown.ticks - 1, off_x: shown.off_x, off_y: shown.off_y, partial: shown.partial }) } else { .None }
+    }
+}
+
+/// The totem turning and swelling in the middle of the screen. Vanilla draws it flat onto the GUI (no perspective), so it
+/// stands here just before the eye with its depth squashed, sized in GUI pixels.
+/// @derived net/minecraft/client/renderer/GameRenderer.renderItemActivationAnimation
+pub fn emit_item_activation(mut vm: ChunkMesh, cam: Camera, shown: ItemActivation, screen_h: f32, reg: BakedRegistry) {
+    let gui_scale: f32 = if screen_h >= 960.0f32 { 3.0f32 } else { 2.0f32 }
+    let height = (screen_h / gui_scale).to_i32()
+    let width = (screen_h * cam.aspect / gui_scale).to_i32()
+    let f = ((40 - shown.ticks).to_f32() + shown.partial) / 40.0f32
+    let f1 = f * f
+    let f2 = f * f1
+    let angle = (10.25f32 * f2 * f1 - 24.95f32 * f1 * f1 + 25.5f32 * f2 - 13.8f32 * f1 + 4.0f32 * f) * 3.1415927f32
+    let swell = std.f32.abs(table_sin(angle * 2.0f32))
+    let across = shown.off_x * (width / 4).to_f32() * swell
+    let down = shown.off_y * (height / 4).to_f32() * swell
+    let size = 50.0f32 + 175.0f32 * table_sin(angle)
+    let turn = 900.0f32 * std.f32.abs(table_sin(angle))
+    let tip = 6.0f32 * table_cos(f * 8.0f32)
+    // One GUI pixel, in the hand's view (70 degrees high) at this distance.
+    let near: f32 = 0.25f32
+    let pixel = 2.0f32 * near * std.f32.tan(35.0f32 * 0.0174532925f32) / height.to_f32()
+    let grow = size * pixel
+    let pose = Pose4.from_camera(cam)
+        .mul(Pose4.translation(across * pixel, -down * pixel, -near))
+        .mul(Pose4.scaling(grow, grow, grow * 0.02f32))
+        .mul(Pose4.rot_y(turn * 0.0174532925f32))
+        .mul(Pose4.rot_x(tip * 0.0174532925f32))
+        .mul(Pose4.rot_z(tip * 0.0174532925f32))
+        // The `item/generated` model's `fixed` transform.
+        .mul(Pose4.rot_y(3.1415927f32))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let first = vm.vertices.len()
+    vm.greedy_quads += emit_item_model_generator_mesh(pose, TILE_ITEM_TOTEM_OF_UNDYING, 255u8, 255u8, reg, mut vm.vertices, mut vm.indices)
+    for v in first..vm.vertices.len() { vm.vertices[v].packed_meta = vm.vertices[v].packed_meta | 128u32 }
+}
+
+test "a used totem sounds, bursts for thirty ticks and flies over your screen for forty" {
+    let world = VoxelWorld.new()
+    let reg = make_minimal_physics_registry()
+    let game = ParticleGame.new(1u64)
+    let feet: (f64, f64, f64) = (0.0, 64.0, 0.0)
+    world.totem_uses.push((7, true))
+    game.start_totems(mut world, reg, feet)
+    assert world.sounds.len() == 1u64 && game.totem_bursts.len() == 1u64 && world.activation is .Some(_) && world.totem_uses.is_empty()
+    for _ in 0..28 { game.tick_totems(mut world, reg, feet) }
+    assert game.totem_bursts.len() == 1u64
+    game.tick_totems(mut world, reg, feet)
+    assert game.totem_bursts.is_empty()
+    for _ in 0..10 { game.tick_totems(mut world, reg, feet) }
+    let shown = world.activation ?? ItemActivation { ticks: 0, off_x: 0.0f32, off_y: 0.0f32, partial: 0.0f32 }
+    assert shown.ticks == 1
+    let vm = ChunkMesh.empty()
+    emit_item_activation(mut vm, Camera.from_angles(math.Vec3.new(0.0f32, 65.0f32, 0.0f32), 0.0f32, 0.0f32, 16u32, 9u32), shown, 1080.0f32, reg)
+    assert vm.indices.len() > 0u64
+    game.tick_totems(mut world, reg, feet)
+    assert world.activation is .None
+}

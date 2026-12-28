@@ -106,13 +106,14 @@ pub fn resolve_held_item_synced(
     held_item_kind(container.hotbar_item(selected_slot), reg)
 }
 
-priv fn upload_hand(cam: Camera, mut world: VoxelWorld, reg: BakedRegistry, mut hand: HandMoment) -> u64 needs { WgpuHost } {
+priv fn upload_hand(cam: Camera, mut world: VoxelWorld, reg: BakedRegistry, mut hand: HandMoment, screen_h: f32) -> u64 needs { WgpuHost } {
     if hand.main.item_id == ITEM_ID_FILLED_MAP { hand.main_map = world.maps.show(hand.main.map) }
     if hand.off.item_id == ITEM_ID_FILLED_MAP { hand.off_map = world.maps.show(hand.off.map) }
     let tiles = world.maps.changed_tiles()
     for i in 0u64..tiles.len() { let _ = WgpuHost.update_atlas_tile(tiles[i].0, tiles[i].1.view_of()) }
     let (sl, bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let vm = build_hand_mesh(cam, hand, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()), reg)
+    if world.activation is .Some(shown) { emit_item_activation(mut vm, cam, shown, screen_h, reg) }
     if vm.indices.len() == 0u64 {
         let _ = WgpuHost.clear_mesh_slot(VIEWMODEL_GPU_SLOT)
         return 0u64
@@ -904,7 +905,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         main: live_container.hotbar_item(selected_slot), off: live_container.off_hand_item(), using: if live_using_item { 1u8 } else { 0u8 }, use_ticks: 20.0f32,
         main_raised: 1.0f32, off_raised: 1.0f32, swing: vm_swing, slim_arms: player_is_slim,
     }
-    let vm_tris = upload_hand(cam, mut world, assets.registry, mut hand)
+    let vm_tris = upload_hand(cam, mut world, assets.registry, mut hand, height.to_f32())
     if !live_player_dead && !is_scoping && (eye_in_water || eye_in_lava) {
         // Mojang GameRenderer.getFov: submerged FOV scales from 70 deg to 60 deg (60/70) for both world and hand
         cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
@@ -1643,7 +1644,7 @@ priv fn run_interactive_window_client(
             main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: if active_using_item { 1u8 } else { 0u8 }, use_ticks,
             main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, slim_arms: conn.container.player_slim,
         }
-        let _ = upload_hand(cam, mut world, assets.registry, mut hand)
+        let _ = upload_hand(cam, mut world, assets.registry, mut hand, cur_h.to_f32())
 
         let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let rd_chunks = if conn.view_distance >= 2u8 && conn.view_distance <= 32u8 { conn.view_distance.to_u32() } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }

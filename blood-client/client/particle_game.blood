@@ -19,10 +19,12 @@ pub struct ParticleGame {
     pub rain_quiet: i32
     /// The patter this frame's ticks asked for.
     pub rain_sounds: Vec<RainSound>
+    /// The bursts still following whoever a totem saved.
+    pub totem_bursts: Vec<TotemBurst>
 }
 
 pub fn ParticleGame.new(seed: u64) -> ParticleGame {
-    ParticleGame { engine: ParticleEngine.new(seed), accum_sec: 0.0f32, ticks: 0i32, rain_quiet: 0i32, rain_sounds: [] }
+    ParticleGame { engine: ParticleEngine.new(seed), accum_sec: 0.0f32, ticks: 0i32, rain_quiet: 0i32, rain_sounds: [], totem_bursts: [] }
 }
 
 /// One client tick.
@@ -75,6 +77,7 @@ pub fn ParticleGame.frame(
         game.engine.add_packet(world.particle_packets[i].view_of(), world, reg)
     }
     world.particle_packets.clear()
+    game.start_totems(mut world, reg, who.feet)
     game.rain_sounds.clear()
     game.accum_sec += dt
     // A stall catches up at most ten ticks, as `Minecraft.runTick` does.
@@ -82,9 +85,13 @@ pub fn ParticleGame.frame(
     while game.accum_sec >= 0.05f32 && ticks < 10u32 {
         game.accum_sec -= 0.05f32
         game.tick(world, reg, who)
+        game.tick_totems(mut world, reg, who.feet)
         ticks += 1u32
     }
     if game.accum_sec >= 0.05f32 { game.accum_sec = 0.0f32 }
+    if world.activation is .Some(shown) {
+        world.activation = .Some(ItemActivation { ticks: shown.ticks, off_x: shown.off_x, off_y: shown.off_y, partial: game.accum_sec / 0.05f32 })
+    }
     out.clear()
     game.engine.render(world, reg.particle_art, right, up, game.accum_sec / 0.05f32, mut out)
 }
