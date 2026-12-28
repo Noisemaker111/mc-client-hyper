@@ -13,6 +13,7 @@ public final class DumpEntityModels {
     static final String[] LAYERS = {
         "silverfish", "endermite", "blaze", "phantom", "vex", "guardian", "strider", "hoglin", "ghast",
         "magma_cube", "wither", "shulker", "piglin", "piglin_brute", "zombified_piglin", "squid", "glow_squid",
+        "allay", "enderman", "warden",
     };
 
     static Object get(Object of, String name) throws Exception {
