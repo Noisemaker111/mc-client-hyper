@@ -150,6 +150,29 @@ public class AskSends {
             make.setAccessible(true);
             say("play/set_command_minecart", make.newInstance(buf), id, tracks, command);
         }
+        // What the structure and jigsaw screens send.
+        var sb = net.minecraft.world.level.block.entity.StructureBlockEntity.UpdateType.values();
+        var modes = net.minecraft.world.level.block.state.properties.StructureMode.values();
+        for (int i = 0; i < 48; i++) {
+            int[] c = CELLS[i % CELLS.length];
+            int update = i % sb.length, mode = i / 4 % modes.length, mirror = i % 3, turn = i / 3 % 4, flags = i % 8;
+            String name = WORDS[i % WORDS.length], data = WORDS[(i + 2) % WORDS.length];
+            int[] at = { i % 97 - 48, 48 - i % 49, -(i % 7), i % 49, (i * 5) % 49, 48 - i % 49 };
+            float integrity = (i % 5) / 4f;
+            long seed = new long[] { 0, 1, -1, 987654321012345678L, Long.MIN_VALUE }[i % 5];
+            say("play/set_structure_block", new ServerboundSetStructureBlockPacket(new BlockPos(c[0], c[1], c[2]), sb[update], modes[mode], name, new BlockPos(at[0], at[1], at[2]), new net.minecraft.core.Vec3i(at[3], at[4], at[5]),
+                net.minecraft.world.level.block.Mirror.values()[mirror], net.minecraft.world.level.block.Rotation.values()[turn], data, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, integrity, seed),
+                c[0], c[1], c[2], update, mode, name, at[0], at[1], at[2], at[3], at[4], at[5], mirror, turn, data, Float.toString(integrity), Long.toString(seed), flags);
+        }
+        for (int[] c : CELLS) for (int i = 0; i < 6; i++) {
+            var joint = net.minecraft.world.level.block.entity.JigsawBlockEntity.JointType.values()[i % 2];
+            String name = new String[] { "minecraft:empty", "hut:door", "minecraft:village/plains/streets" }[i % 3], last = WORDS[i % WORDS.length];
+            int first = NUMBERS[i], then = NUMBERS[5 - i];
+            say("play/set_jigsaw_block", new ServerboundSetJigsawBlockPacket(new BlockPos(c[0], c[1], c[2]), ResourceLocation.parse(name), ResourceLocation.parse("minecraft:bottom"), ResourceLocation.parse("minecraft:empty"), last, joint, first, then),
+                c[0], c[1], c[2], name, "minecraft:bottom", "minecraft:empty", last, i % 2, first, then);
+        }
+        for (int[] c : CELLS) for (int levels : new int[] { 0, 7, 20 }) for (boolean keep : new boolean[] { false, true })
+            say("play/jigsaw_generate", new ServerboundJigsawGeneratePacket(new BlockPos(c[0], c[1], c[2]), levels, keep), c[0], c[1], c[2], levels, keep);
         for (long stamp : new long[] { 0, 1, 987654321L, -1 })
             said("status/ping_request", encode(status, new net.minecraft.network.protocol.ping.ServerboundPingRequestPacket(stamp)), Long.toString(stamp));
 
