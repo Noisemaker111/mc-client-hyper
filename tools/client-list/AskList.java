@@ -139,6 +139,7 @@ public class AskList {
         "handles play/set_camera",
         "handles play/disconnect",
         "handles configuration/disconnect",
+        "handles play/level_chunk_with_light",
         "handles play/chunk_batch_start",
         "handles play/chunk_batch_finished",
         "handles play/player_combat_enter",
