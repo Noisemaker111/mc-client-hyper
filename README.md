@@ -1,6 +1,6 @@
-# Hyper MC client: 108459 of 109653 recorded features match
+# Hyper MC client: 108748 of 109955 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`9ebcd04b0`](https://github.com/Noisemaker111/mc-client-hyper/commit/9ebcd04b01192645ba83d18dc7aba06c32598fb6), 2026-12-28 16:17 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`48bea2d24`](https://github.com/Noisemaker111/mc-client-hyper/commit/48bea2d24262b43a942fb3bdad4485fb3fdb84dc), 2026-12-28 16:25 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
@@ -21,16 +21,17 @@ Written by the merge queue from the locked scorer's own output at [`9ebcd04b0`](
 | movement | 166 of 166 |
 | camera | 78 of 212 |
 | moving-sounds | 35 of 66 |
+| packs | 132 of 302 |
 | portals | 198 of 198 |
 | maps | 141 of 141 |
 | figures | 158 of 428 |
 | soundevents | 8011 of 8011 |
 | block-sounds | 17161 of 17161 |
-| pistons | 8377 of 8406 |
+| pistons | 8406 of 8406 |
 | textures | 1950 of 1950 |
 | ui | 6553 of 6871 |
 | options | 8260 of 8260 |
-| uses | 10588 of 10735 |
+| uses | 10716 of 10735 |
 
 Trunk is missing, and still expected to have:
 
