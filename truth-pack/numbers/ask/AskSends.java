@@ -102,7 +102,11 @@ public class AskSends {
             var at = new BlockPos(c[0], c[1], c[2]);
             var actions = ServerboundPlayerActionPacket.Action.values();
             for (var action : new ServerboundPlayerActionPacket.Action[] { actions[0], actions[1], actions[2] })
-                say("play/player_action", new ServerboundPlayerActionPacket(action, at, face, 5), action.ordinal(), c[0], c[1], c[2], face.get3DDataValue(), 5);
+                {
+                    // Vanilla numbers what it predicts: letting go of a block half dug goes without one.
+                    int seq = action == actions[1] ? 0 : 5;
+                    say("play/player_action", new ServerboundPlayerActionPacket(action, at, face, seq), action.ordinal(), c[0], c[1], c[2], face.get3DDataValue(), seq);
+                }
         }
         // Dropping, swapping hands and letting go of a use name no block.
         for (var action : ServerboundPlayerActionPacket.Action.values()) if (action.ordinal() > 2)
