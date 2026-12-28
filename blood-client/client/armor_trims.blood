@@ -1,0 +1,190 @@
+/// Armour trims: the patterns smithed onto armour, each drawn in its material's colours. The game keeps one grey picture of
+/// a pattern and a row of colours for each material; the pictures worn are made from the two.
+namespace voxel_client
+
+/// One `paletted_permutations` source of an atlas file: pictures whose colours are looked up in one row and drawn from another.
+pub struct Recoloured {
+    /// By the names an atlas gives them, with no colours yet.
+    pub pictures: Map<str, image.Image> = Map.new()
+    pub key: Vec<u8> = []
+    /// By the ending a recoloured picture's name has: the row its colours come from.
+    pub rows: Map<str, Vec<u8>> = Map.new()
+}
+
+/// The recoloured pictures of `atlases/<atlas>.json`, and of every pack's own under it.
+/// @derived net/minecraft/client/renderer/texture/atlas/SpriteSourceList.load & net/minecraft/client/renderer/texture/atlas/sources/PalettedPermutations
+pub fn load_recoloured(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, atlas: str) -> Vec<Recoloured> {
+    let out: Vec<Recoloured> = []
+    let path = "assets/minecraft/atlases/${atlas}.json"
+    let raw: Vec<u8> = []
+    if (try archive.bytes(joined_file(path), opts)) is .Ok(all) { raw = all }
+    else if (try archive.bytes(path, opts)) is .Ok(own) { raw = own }
+    let _ = try read_atlas(archive, opts, mut scratch, mut png_buf, std.json.Cursor.new(raw.view_of()), mut out)
+    out
+}
+
+priv fn read_atlas(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, file: std.json.Cursor, mut out: Vec<Recoloured>) fails { std.json.Bad } {
+    let top = file
+    while top.next_field()? is .Some(part) {
+        if part.key_eq("joined") { read_atlas(archive, opts, mut scratch, mut png_buf, part.value, mut out)?; continue }
+        if !part.key_eq("sources") { continue }
+        let sources = part.value
+        while sources.next_elem()? is .Some(source) {
+            let kind = ""
+            let made = Recoloured {}
+            let fields = source
+            while fields.next_field()? is .Some(f) {
+                if f.key_eq("type") { kind = strip_mc_namespace(f.value.as_str()?) }
+                else if f.key_eq("palette_key") { made.key = colour_row(archive, opts, mut scratch, mut png_buf, f.value.as_str()?) }
+                else if f.key_eq("textures") {
+                    let names = f.value
+                    while names.next_elem()? is .Some(n) {
+                        let name = strip_mc_namespace(n.as_str()?)
+                        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, asset_file("textures", name, ".png")) is .Some(img) { made.pictures.insert(name, move img) }
+                    }
+                } else if f.key_eq("permutations") {
+                    let rows = f.value
+                    while rows.next_field()? is .Some(row) {
+                        let colours = colour_row(archive, opts, mut scratch, mut png_buf, row.value.as_str()?)
+                        made.rows.insert(row.key_str()?, move colours)
+                    }
+                }
+            }
+            if kind == "paletted_permutations" { out.push(move made) }
+        }
+    }
+}
+
+priv fn colour_row(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, name: str) -> Vec<u8> {
+    let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, asset_file("textures", strip_mc_namespace(name), ".png")) else { return [] }
+    img.pixels.clone()
+}
+
+/// The picture an atlas names `<picture>_<ending>`, made from both.
+/// @derived net/minecraft/client/renderer/texture/atlas/sources/PalettedPermutations.createPaletteMapping
+pub fn recoloured_picture(all: [Recoloured], name: str) -> Option<image.Image> {
+    for s in 0u64..all.len() {
+        for ending in all[s].rows.keys_view() {
+            let .Ok(plain) = try name.strip_suffix("_${ending}") else { continue }
+            let .Some(from) = all[s].pictures.get_view(plain) else { continue }
+            let .Some(to) = all[s].rows.get_view(ending) else { continue }
+            if to.len() != all[s].key.len() { continue }
+            let pixels: Vec<u8> = Vec.with_capacity(from.pixels.len())
+            for p in 0u64..from.pixels.len() / 4u64 {
+                let (r, g, b, a) = (from.pixels[p * 4u64], from.pixels[p * 4u64 + 1u64], from.pixels[p * 4u64 + 2u64], from.pixels[p * 4u64 + 3u64])
+                if a == 0u8 { for _ in 0u32..4u32 { pixels.push(0u8) }; continue }
+                let solid: u32 = 255u32
+                for k in 0u64..all[s].key.len() / 4u64 {
+                    let at = k * 4u64
+                    if all[s].key[at + 3u64] == 0u8 || from.pixels[p * 4u64] != all[s].key[at] || from.pixels[p * 4u64 + 1u64] != all[s].key[at + 1u64] || from.pixels[p * 4u64 + 2u64] != all[s].key[at + 2u64] { continue }
+                    r = to[at]; g = to[at + 1u64]; b = to[at + 2u64]
+                    solid = to[at + 3u64].to_u32()
+                }
+                pixels.push(r); pixels.push(g); pixels.push(b)
+                pixels.push((a.to_u32() * solid / 255u32).to_u8())
+            }
+            return .Some(image.Image { w: from.w, h: from.h, pixels })
+        }
+    }
+    .None
+}
+
+/// A trim material as the server's registry has it.
+pub struct TrimMaterial {
+    pub ending: str
+    /// What an item's model asks for as `trim_type`.
+    pub index: f32
+    /// Armour of the material's own kind takes other colours: the armour's, and the ending then.
+    pub instead: Vec<(str, str)>
+}
+
+/// The two trim registries, in the order the wire numbers them.
+/// @derived net/minecraft/world/item/armortrim/TrimMaterial & net/minecraft/world/item/armortrim/TrimPattern
+pub fn BakedRegistry.learn_trims(mut reg: BakedRegistry, held: Map<str, Vec<RegistryEntry>>) {
+    reg.trim_materials.clear()
+    reg.trim_patterns.clear()
+    if held.get_view("minecraft:trim_material") is .Some(entries) {
+        for i in 0u64..entries.len() {
+            let data = entries[i].data.clone()
+            let made = TrimMaterial { ending: data.child_text("asset_name"), index: if data.child("item_model_index") is .Some(n) { n.number.to_f32() } else { 0.0f32 }, instead: [] }
+            if data.child("override_armor_materials") is .Some(others) {
+                for o in 0u64..others.names.len() { made.instead.push((strip_mc_namespace(others.names[o]), others.items[o].text.clone())) }
+            }
+            reg.trim_materials.push(move made)
+        }
+    }
+    if held.get_view("minecraft:trim_pattern") is .Some(entries) {
+        for i in 0u64..entries.len() { reg.trim_patterns.push(entries[i].data.child_text("asset_id")) }
+    }
+}
+
+/// `ArmorMaterials` by the number `gear` keeps.
+priv const ARMOR_NAMES: [str; 8] = ["", "leather", "chainmail", "iron", "diamond", "gold", "netherite", "turtle"]
+
+/// What the armour atlas calls the picture of `trim` (its pattern's wire number and one, over its material's) on armour `material`.
+/// @derived net/minecraft/world/item/armortrim/ArmorTrim.outerTexture, innerTexture & getColorPaletteSuffix
+pub fn BakedRegistry.trim_picture(reg: BakedRegistry, trim: u16, material: u32, legs: bool) -> str {
+    let (made_of, pattern) = ((trim & 255u16).to_u64(), (trim >> 8u16).to_u64())
+    if made_of == 0u64 || pattern == 0u64 || made_of > reg.trim_materials.len() || pattern > reg.trim_patterns.len() || material == 0u32 || material > 7u32 { return "" }
+    let ending = reg.trim_materials[made_of - 1u64].ending.clone()
+    for i in 0u64..reg.trim_materials[made_of - 1u64].instead.len() {
+        let (armour, other) = reg.trim_materials[made_of - 1u64].instead[i].clone()
+        if armour == ARMOR_NAMES[material.to_u64()] { ending = other }
+    }
+    let id = reg.trim_patterns[pattern - 1u64].split(":")
+    let space = if id.len() == 2u64 { "${id[0u64]}:" } else { "" }
+    "${space}trims/models/armor/${id[id.len() - 1u64]}${if legs { "_leggings" } else { "" }}_${ending}"
+}
+
+/// Where the worn trims lie in the atlas, 64 by 32 each, made as they are first seen.
+pub const TRIM_SHEETS_Y: u32 = 7_040u32
+pub const TRIM_SHEETS: u64 = 128u64
+
+pub fn trim_sheet_at(slot: u64) -> (u32, u32) { ((slot % 16u64).to_u32() * 64u32, TRIM_SHEETS_Y + (slot / 16u64).to_u32() * 32u32) }
+
+/// Finds everyone's trims a place in the atlas and makes the pictures not yet there. Once all places are taken they are given
+/// out afresh to those still about.
+/// @derived net/minecraft/client/renderer/entity/layers/HumanoidArmorLayer.renderTrim
+pub fn VoxelWorld.lay_trims(mut world: VoxelWorld, reg: BakedRegistry) needs { WgpuHost } {
+    if !world.trims_new { return }
+    world.trims_new = false
+    let afresh = false
+    let ids: Vec<i32> = []
+    for id in world.entities.keys_view() { ids.push(id) }
+    for round in 0u32..2u32 {
+        if round == 1u32 { if !afresh { return }; world.trim_sheets.clear() }
+        for id in ids {
+            let .Some(ent) = world.entities.lookup(id) else { continue }
+            let changed = false
+            for slot in 0u64..4u64 {
+                if ent.trims[slot] == 0u16 { continue }
+                let name = reg.trim_picture(ent.trims[slot], ((ent.gear >> (slot.to_u16() * 4u16)) & 15u16).to_u32(), slot == 1u64)
+                let at = 0u8
+                if !name.is_empty() {
+                    for i in 0u64..world.trim_sheets.len() { if world.trim_sheets[i] == name { at = (i + 1u64).to_u8() } }
+                    if at == 0u8 && recoloured_picture(reg.worn_trims.view_of(), name) is .Some(img) {
+                        if world.trim_sheets.len() == TRIM_SHEETS { afresh = round == 0u32; continue }
+                        send_trim_sheet(world.trim_sheets.len(), img)
+                        world.trim_sheets.push(name)
+                        at = world.trim_sheets.len().to_u8()
+                    }
+                }
+                if ent.trim_at[slot] != at { ent.trim_at[slot] = at; changed = true }
+            }
+            if changed { world.entities.insert(id, ent); world.entities_dirty = true }
+        }
+    }
+}
+
+priv fn send_trim_sheet(slot: u64, img: image.Image) needs { WgpuHost } {
+    let (x, y) = trim_sheet_at(slot)
+    for tile in 0u32..8u32 {
+        let (tx, ty) = (tile % 4u32 * 16u32, tile / 4u32 * 16u32)
+        let pixels: Vec<u8> = Vec.with_capacity(1_024u64)
+        for py in 0u32..16u32 { for px in 0u32..16u32 { for c in 0u64..4u64 {
+            let (sx, sy) = ((tx + px) * img.w / 64u32, (ty + py) * img.h / 32u32)
+            pixels.push(img.pixels[(sy * img.w + sx).to_u64() * 4u64 + c])
+        } } }
+        let _ = WgpuHost.update_atlas_tile((y + ty) / 16u32 * 64u32 + (x + tx) / 16u32, pixels.view_of())
+    }
+}
