@@ -132,17 +132,20 @@ fn star_vertex(vid: u32) -> SOut {
   let moon_uv = vec2<f32>((mcol * 32.0 + clamp(mu * 0.5 + 0.5, 0.0, 0.999) * 32.0) / 1024.0,
                           (1024.0 + mrow * 32.0 + clamp(0.5 - mv * 0.5, 0.0, 0.999) * 32.0) / ah);
   let moon_tex = textureSample(atlas_tex, atlas_samp, moon_uv);
+  // `renderEndSky`: the down face and its five turns (`XP` 90, -90, 180, `ZP` 90, -90), each carrying its picture
+  // round with it. `p` is the ray turned back onto the down face.
   let ear = abs(ray);
-  var ecuv: vec2<f32>;
-  if (ear.x >= ear.y && ear.x >= ear.z) {
-    ecuv = vec2<f32>(ray.z, ray.y) / max(ear.x, 0.0001);
-  } else if (ear.y >= ear.x && ear.y >= ear.z) {
-    ecuv = vec2<f32>(ray.x, ray.z) / max(ear.y, 0.0001);
+  var p: vec3<f32>;
+  if (ear.y >= ear.x && ear.y >= ear.z) {
+    p = select(vec3<f32>(ray.x, -ray.y, -ray.z), ray, ray.y < 0.0);
+  } else if (ear.z >= ear.x) {
+    p = select(vec3<f32>(ray.x, -ray.z, ray.y), vec3<f32>(ray.x, ray.z, -ray.y), ray.z < 0.0);
   } else {
-    ecuv = vec2<f32>(ray.x, ray.y) / max(ear.z, 0.0001);
+    p = select(vec3<f32>(-ray.y, ray.x, ray.z), vec3<f32>(ray.y, -ray.x, ray.z), ray.x > 0.0);
   }
-  let es_tile = fract((ecuv * 0.5 + vec2<f32>(0.5, 0.5)) * 16.0);
-  let end_uv = vec2<f32>((768.0 + es_tile.x * 127.0) / 1024.0, (512.0 + es_tile.y * 127.0) / ah);
+  let es_tile = fract((p.xz / max(-p.y, 0.0001) * 0.5 + vec2<f32>(0.5, 0.5)) * 16.0);
+  let end_texel = min(es_tile * 128.0, vec2<f32>(127.5, 127.5));
+  let end_uv = vec2<f32>((768.0 + end_texel.x) / 1024.0, (512.0 + end_texel.y) / ah);
   let end_tex = textureSample(atlas_tex, atlas_samp, end_uv);
   if (dim_mode >= 1.5) {
     return vec4<f32>(end_tex.rgb * (40.0 / 255.0), 1.0);
@@ -150,11 +153,9 @@ fn star_vertex(vid: u32) -> SOut {
   if (u.sun_dir.w < 0.0) {
     return vec4<f32>(u.fog_color.rgb, 1.0);
   }
+  // `renderSky` draws nothing for the Nether: behind the world is the colour the frame was cleared to, the fog's.
   if (dim_mode >= 0.5) {
-    let h = pow(1.0 - clamp(abs(ray.y), 0.0, 1.0), 2.0);
-    let glow_bot = clamp(-ray.y * 1.8, 0.0, 1.0) * 0.16;
-    let ncol = mix(u.sky_zenith.rgb, u.fog_color.rgb, h) + u.fog_color.rgb * glow_bot;
-    return vec4<f32>(ncol, 1.0);
+    return vec4<f32>(u.fog_color.rgb, 1.0);
   }
   let twilight = u.sky_cycle.y;
   let star_vis = u.sky_cycle.z;
@@ -447,7 +448,7 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   // Vanilla `assets/minecraft/shaders/include/fog.glsl` (`linear_fog` + `fog_distance`):
   // spherical distance for Nether/End/underwater (`FogShape.SPHERE`), cylindrical for Overworld terrain,
   // and `smoothstep(fogStart, fogEnd, dist)` for all fog modes.
-  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5 || fog_start < 0.0 || fog_end <= 16.0);
+  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), (dim_mode >= 0.5 && dim_mode < 1.5) || fog_start < fog_end * 0.5 || fog_end <= 16.0);
   let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
   let fog = t * t * (3.0 - 2.0 * t);
   return mix(lit, u.fog_color.rgb, fog);
