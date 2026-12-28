@@ -121,24 +121,39 @@ public class AskList {
     }
 
     // ---- what is heard ----
+    /** The scorer's check of a day spent in one biome. */
+    static String day(String biome, String what) { return "^sounds\\.a day in " + quote(biome) + "/" + what + "$"; }
     static void sounds() {
         for (var s : BuiltInRegistries.SOUND_EVENT) add("sound event", id(s.getLocation()), "net/minecraft/sounds/SoundEvents");
         var biomes = Stage.access.registryOrThrow(Registries.BIOME);
         biomes.holders().forEach(h -> {
             String name = h.key().location().getPath();
             var b = h.value();
-            b.getAmbientLoop().ifPresent(s -> add("ambience", name + " loop " + id(s.value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler"));
-            b.getAmbientMood().ifPresent(s -> add("ambience", name + " mood " + id(s.getSoundEvent().value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler"));
-            b.getAmbientAdditions().ifPresent(s -> add("ambience", name + " additions " + id(s.getSoundEvent().value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler"));
+            b.getAmbientLoop().ifPresent(s -> add("ambience", name + " loop " + id(s.value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler", day(name, "loops")));
+            b.getAmbientMood().ifPresent(s -> add("ambience", name + " mood " + id(s.getSoundEvent().value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler", day(name, "mood")));
+            b.getAmbientAdditions().ifPresent(s -> add("ambience", name + " additions " + id(s.getSoundEvent().value().getLocation()), "net/minecraft/client/resources/sounds/BiomeAmbientSoundsHandler", day(name, "additions")));
             b.getAmbientParticle().ifPresent(s -> add("ambience", name + " particle", "net/minecraft/world/level/biome/AmbientParticleSettings", "^particles\\.the air of " + quote(name) + "/"));
-            b.getBackgroundMusic().ifPresent(m -> add("music rule", "in " + name + " " + id(m.getEvent().value().getLocation()), "net/minecraft/client/Minecraft.getSituationalMusic"));
+            b.getBackgroundMusic().ifPresent(m -> add("music rule", "in " + name + " " + id(m.getEvent().value().getLocation()), "net/minecraft/client/Minecraft.getSituationalMusic", day(name, "music")));
         });
         for (Field f : net.minecraft.sounds.Musics.class.getDeclaredFields())
             if (Modifier.isStatic(f.getModifiers()) && f.getType() == net.minecraft.sounds.Music.class)
-                add("music rule", "situation " + f.getName().toLowerCase(Locale.ROOT), "net/minecraft/sounds/Musics." + f.getName());
-        methods("music rule", net.minecraft.client.sounds.MusicManager.class, "");
+                add("music rule", "situation " + f.getName().toLowerCase(Locale.ROOT), "net/minecraft/sounds/Musics." + f.getName(), switch (f.getName()) {
+                    case "MENU" -> "^sounds\\.on the title screen/music$";
+                    case "CREATIVE" -> "^sounds\\.building in peace[^/]*/music$";
+                    case "END", "END_BOSS" -> "^sounds\\.to the End and back[^/]*/music$";
+                    case "UNDER_WATER" -> "^sounds\\.(a dive|music that goes on under water)[^/]*/music$";
+                    case "GAME" -> day("plains", "music");
+                    default -> ""; // the credits are not asked
+                });
+        methods("music rule", net.minecraft.client.sounds.MusicManager.class, "^sounds\\..*/music$");
         for (String c : new String[] { "BiomeAmbientSoundsHandler", "UnderwaterAmbientSoundHandler", "UnderwaterAmbientSoundInstances", "BubbleColumnAmbientSoundHandler", "ElytraOnPlayerSoundInstance", "MinecartSoundInstance", "RidingMinecartSoundInstance", "BeeSoundInstance", "GuardianAttackSoundInstance", "SnifferSoundInstance" }) {
-            try { methods("ambience", Class.forName("net.minecraft.client.resources.sounds." + c), ""); } catch (ClassNotFoundException e) { throw new IllegalStateException(e); }
+            String asked = switch (c) {
+                case "BiomeAmbientSoundsHandler" -> "^sounds\\..*/(loops|mood|additions)$";
+                case "UnderwaterAmbientSoundHandler", "UnderwaterAmbientSoundInstances" -> "^sounds\\..*/water$";
+                case "BubbleColumnAmbientSoundHandler" -> "^sounds\\..*/bubbles$";
+                default -> "";
+            };
+            try { methods("ambience", Class.forName("net.minecraft.client.resources.sounds." + c), asked); } catch (ClassNotFoundException e) { throw new IllegalStateException(e); }
         }
     }
 

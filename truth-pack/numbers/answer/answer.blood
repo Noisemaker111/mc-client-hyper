@@ -241,8 +241,19 @@ priv fn answer_block_entities(mut q: Question, mut out: std.bytes.Bytes, reg: Ba
         let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []
         let ticks = 0
         let steps = q.short()
+        let built = false
         for _ in 0u32..steps {
-            if q.byte() == 1u8 {
+            let step = q.byte()
+            if step == 2u8 {
+                built = true
+                let puts = q.short()
+                for _ in 0u32..puts {
+                    let x = 6 + q.byte().to_i32(); let y = 63 + q.byte().to_i32(); let z = 6 + q.byte().to_i32()
+                    let _ = world.set_block(x, y, z, q.short().to_u16())
+                }
+                continue
+            }
+            if step == 1u8 {
                 let k = q.int()
                 for _ in 0..k { step_entity_lerps(mut world, 0.05f32); world.game_time += 1i64 }
                 ticks += k
@@ -257,7 +268,10 @@ priv fn answer_block_entities(mut q: Question, mut out: std.bytes.Bytes, reg: Ba
         let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
         write_drawn(mut out, m.solid, packer.pixels)
         write_drawn(mut out, m.see_through, packer.pixels)
-        if build_section_mesh_job(world.sections, key, false) is .Some(job) {
+        // What stands around it is asked with the blocks.
+        if built {
+            for _ in 0..3 { out.push_u32_le(0u32) }
+        } else if build_section_mesh_job(world.sections, key, false) is .Some(job) {
             let own = mesh_section_job(job, reg)
             write_drawn(mut out, own.opaque, packer.pixels)
             write_drawn(mut out, own.cutout, packer.pixels)
@@ -1028,6 +1042,7 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
     let reg = build_vanilla_registry_with_packer(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
     load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
+    packer.load_conduit(archive, opts, mut scratch, mut png_buf)
     let q = Question { raw: questions, at: 0u64 }
     let out = std.bytes.Bytes.with_capacity(67_108_864u64)
     if args[2u64] == "sky" {
