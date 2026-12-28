@@ -490,10 +490,7 @@ priv fn emit_boat(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity,
     let sx = if raft { 0u32 } else { 128u32 * kind }
     let sy = if chest { if raft { 3_456u32 } else { 3_328u32 } } else { if raft { 3_264u32 } else { 3_200u32 } }
     let l = if chest { if raft { MODEL_CHEST_BOAT_BAMBOO } else { MODEL_CHEST_BOAT_OAK } } else { if raft { MODEL_BOAT_BAMBOO } else { MODEL_BOAT_OAK } }
-    let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.375f32, ent.z.to_f32())
-        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
-        .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
-        .mul(Pose4.rot_y(1.5707964f32))
+    let root = boat_root(ent)
     let poses = model_poses(l)
     // The patch that keeps water out of the hull is not part of the model that is drawn.
     if !raft { hide_part(l, mut poses, "water_patch") }
@@ -506,6 +503,54 @@ priv fn emit_boat(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity,
         turn_part(l, mut poses, name, -1.0471976f32 + 0.7853982f32 * dip_at, if right { 3.1415927f32 - sweep } else { sweep }, 0.19634955f32)
     }
     render_model(mut verts, mut inds, l, root, poses, model_sheet(sx, sy, 128u32, if chest { 128u32 } else { 64u32 }), sky8, blk8)
+}
+
+/// `BoatRenderer.render`'s pose stack.
+priv fn boat_root(ent: RemoteEntity) -> Pose4 {
+    Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.375f32, ent.z.to_f32())
+        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
+        .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
+        .mul(Pose4.rot_y(1.5707964f32))
+}
+
+/// Marks the quads that only hide what is behind them: they are uploaded apart and drawn before any water.
+pub const WATER_MASK_TILE: u32 = 4_091u32
+
+/// `RenderType.waterMask`: each boat's `water_patch` writes depth and no colour, so no water is seen inside the hull.
+/// A raft has none, and a boat under water keeps its water.
+/// @derived net/minecraft/client/renderer/entity/BoatRenderer.render
+pub fn append_boat_masks_mesh(mut see_through: ChunkMesh, world: VoxelWorld) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let chest = ent.entity_type == ENTITY_TYPE_CHEST_BOAT
+        if !chest && ent.entity_type != ENTITY_TYPE_BOAT { continue }
+        if (ent.villager_prof & 15u8) == 8u8 { continue }
+        if is_water_state(world.get_block(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.5625f32), floor_f32_to_i32(ent.z.to_f32()))) { continue }
+        let l = if chest { MODEL_CHEST_BOAT_OAK } else { MODEL_BOAT_OAK }
+        let poses = model_poses(l)
+        only_water_patch(l, mut poses)
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let first = see_through.vertices.len()
+        let q = render_model(mut see_through.vertices, mut see_through.indices, l, boat_root(ent), poses, model_sheet(0u32, if chest { 3_328u32 } else { 3_200u32 }, 128u32, if chest { 128u32 } else { 64u32 }), vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+        for k in first..see_through.vertices.len() {
+            let p = see_through.vertices[k]
+            see_through.vertices[k] = Vertex { x: p.x, y: p.y, z: p.z, u: p.u, v: p.v, tile_id: WATER_MASK_TILE, packed_color: p.packed_color,
+                packed_meta: (p.packed_meta & 0xffffffe7u32) | (PASS_TRANSLUCENT.to_u32() << 3u32) }
+        }
+        see_through.raw_exposed_faces += q
+        see_through.greedy_quads += q
+    }
+}
+
+/// The poses with nothing but the boat's `water_patch` left to draw.
+priv fn only_water_patch(layer: u64, mut poses: Vec<ModelPose>) {
+    let (first, count) = MODEL_LAYER_PARTS[layer]
+    for i in 0u64..count.to_u64() {
+        let p = poses[i]
+        p.skipped = MODEL_PART_NAMES[first.to_u64() + i] != "water_patch"
+        poses[i] = p
+    }
 }
 
 /// `TridentModel.createLayer` (pole, base and three spikes on `trident.png`), thrown or held.
