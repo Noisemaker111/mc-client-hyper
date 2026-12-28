@@ -1,0 +1,197 @@
+//! The use key as `Minecraft.startUseItem` works it: the thing looked at first, then the item itself, main hand before
+//! off hand, and again every four ticks while the key stays down.
+namespace voxel_client
+
+/// What one press did: whether the arm swings, which hand began holding something in use (1 main, 2 off, 0 neither),
+/// and the block the client put down ahead of the server.
+pub struct UseStarted {
+    pub swing: bool = false
+    pub held: u8 = 0u8
+    pub placed: Option<mc_placing.Put> = .None
+}
+
+/// Where the player is and what the crosshair is on.
+pub struct UseAim {
+    pub block: Option<RaycastHit> = .None
+    /// The entity looked at: its id and type.
+    pub entity: Option<(i32, i32)> = .None
+    pub sneaking: bool = false
+    pub gliding: bool = false
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    pub feet: math.Vec3 = math.Vec3.ZERO
+}
+
+pub fn item_name_of(item: ContainerSlotItem) -> str {
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    if item.is_empty() || item.item_id.to_u64() >= names.len() { return "" }
+    names[item.item_id.to_u64()].clone()
+}
+
+priv fn listed(list: str, name: str) -> bool { !name.is_empty() && list.contains(" ${name} ") }
+
+/// Whether using the item by itself takes the press, so the other hand never gets it.
+/// @derived net/minecraft/world/item/Item.use
+pub fn item_use_takes(name: str, food: i32, creative: bool, has_arrow: bool, gliding: bool) -> bool {
+    let anim = item_use_of(name).0
+    if anim == USE_EAT {
+        return creative || food < 20 || listed(" golden_apple enchanted_golden_apple chorus_fruit suspicious_stew ", name)
+    }
+    if name == "bow" { return creative || has_arrow }
+    if name == "brush" { return false }
+    if anim != USE_NONE { return true }
+    if name == "firework_rocket" { return gliding }
+    listed(" snowball egg ender_pearl experience_bottle splash_potion lingering_potion wind_charge ender_eye fishing_rod elytra bucket water_bucket lava_bucket powder_snow_bucket map writable_book written_book lily_pad frogspawn ", name)
+        || name.ends_with("_helmet") || name.ends_with("_chestplate") || name.ends_with("_leggings") || name.ends_with("_boots")
+        || name.ends_with("_boat") || name.ends_with("_raft") || name.ends_with("_bucket")
+}
+
+/// Whether using the item on a block may do something of its own, after which vanilla asks nothing more of the press.
+/// @derived net/minecraft/world/item/Item.useOn
+priv fn acts_on_blocks(name: str, block: u16) -> bool {
+    // An end portal frame with no eye in it yet.
+    if name == "ender_eye" { return block >= 7411u16 && block <= 7414u16 }
+    listed(" flint_and_steel fire_charge bone_meal shears honeycomb ink_sac glow_ink_sac firework_rocket armor_stand item_frame glow_item_frame painting end_crystal lead minecart ", name)
+        || name.ends_with("_hoe") || name.ends_with("_shovel") || name.ends_with("_axe") || name.ends_with("_spawn_egg") || name.ends_with("_dye") || name.ends_with("_minecart")
+}
+
+/// Whether an item held in use is one you keep the key down for.
+priv fn is_held_use(name: str) -> bool { item_use_of(name).0 != USE_NONE }
+
+/// One press of the use key.
+/// @derived net/minecraft/client/Minecraft.startUseItem
+pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hotbar: u32, aim: UseAim) -> UseStarted needs { std.sys.Net } {
+    let out = UseStarted {}
+    if conn.phase != ClientPhase.Play { return out }
+    let held: [ContainerSlotItem; 2] = [conn.container.hotbar_item(hotbar), conn.container.off_hand_item()]
+    let creative = conn.game_mode == 1u8
+    let has_arrow = false
+    for i in 0u64..conn.container.player_slots.len() {
+        if item_name_of(conn.container.player_slots[i]).ends_with("arrow") { has_arrow = true }
+    }
+    if aim.entity is .Some((eid, kind)) {
+        let _ = conn.send_interact_entity(eid, aim.sneaking)
+        out.swing = true
+        // An animal or a trader may take what is offered; anything else leaves the press to the items.
+        if is_ageable_type(kind) || rocks(kind) {
+            return out
+        }
+    } else if aim.block is .Some(hit) && is_interactive_container_block(hit.state_id) && !(aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())) {
+        let _ = conn.send_use_on(0u8, hit)
+        out.swing = true
+        return out
+    }
+    for h in 0u64..2u64 {
+        let item = held[h]
+        let name = item_name_of(item)
+        if aim.entity is .None && aim.block is .Some(hit) {
+            let _ = conn.send_use_on(h.to_u8(), hit)
+            out.swing = true
+            if !item.is_empty() {
+                if predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, aim.sneaking, aim.feet) is .Some(put) {
+                    out.placed = .Some(put)
+                    return out
+                }
+                // A block that will not go there ends the press, unless it can be eaten instead.
+                if mc_placing.places_block(item.item_id) && item_use_of(name).0 != USE_EAT { return out }
+                if acts_on_blocks(name, hit.state_id) { return out }
+            }
+        }
+        if item.is_empty() { continue }
+        let _ = conn.send_use_item(h.to_i32(), aim.yaw, aim.pitch)
+        if item_use_takes(name, conn.food, creative, has_arrow, aim.gliding) {
+            // A loaded crossbow goes off at once.
+            let holds = is_held_use(name) && !(name == "crossbow" && item.charged != 0u8)
+            out.swing = !holds
+            if holds { out.held = h.to_u8() + 1u8 }
+            return out
+        }
+    }
+    out
+}
+
+/// The use key's own clock.
+pub struct UseKey {
+    /// Ticks until a held key uses again (`rightClickDelay`).
+    pub wait: f32 = 0.0f32
+    /// The hand holding something in use: 1 main, 2 off, 0 neither, and for how many ticks.
+    pub held: u8 = 0u8
+    pub ticks: f32 = 0.0f32
+}
+
+/// Whether this frame presses the key: on the click, and every four ticks while it stays down with nothing in use.
+/// @derived net/minecraft/client/Minecraft.handleKeybinds
+pub fn UseKey.presses(mut key: UseKey, clicked: bool, down: bool, ticks: f32, item: str) -> bool {
+    if key.wait > 0.0f32 { key.wait -= ticks }
+    if key.held != 0u8 {
+        key.ticks += ticks
+        // Food and drink finish by themselves; the key still down then starts the next one.
+        let (anim, lasts) = item_use_of(item)
+        if (anim == USE_EAT || anim == USE_DRINK) && key.ticks >= lasts.to_f32() { key.held = 0u8 }
+    }
+    let press = clicked || (down && key.wait <= 0.0f32 && key.held == 0u8)
+    if press { key.wait = 4.0f32 }
+    press
+}
+
+test "food is eaten only when hungry, a shield always takes the press and a sword never does" {
+    assert item_use_takes("bread", 10, false, false, false) && !item_use_takes("bread", 20, false, false, false)
+    assert item_use_takes("golden_apple", 20, false, false, false) && item_use_takes("shield", 20, false, false, false)
+    assert !item_use_takes("iron_sword", 10, false, false, false) && !item_use_takes("torch", 10, false, false, false)
+    assert item_use_takes("bow", 20, false, true, false) && !item_use_takes("bow", 20, false, false, false)
+    assert item_use_takes("firework_rocket", 20, false, false, true) && !item_use_takes("firework_rocket", 20, false, false, false)
+}
+
+test "a held use key presses every four ticks, waits out a shield and takes the next bread when one is eaten" {
+    let key = UseKey {}
+    assert key.presses(true, true, 1.0f32, "torch")
+    assert !key.presses(false, true, 1.0f32, "torch") && !key.presses(false, true, 2.0f32, "torch")
+    assert key.presses(false, true, 1.0f32, "torch")
+    key.held = 1u8; key.ticks = 0.0f32
+    assert !key.presses(false, true, 30.0f32, "bread")
+    assert key.presses(false, true, 2.0f32, "bread") && key.held == 0u8
+    key.held = 2u8
+    assert !key.presses(false, true, 200.0f32, "shield")
+}
+
+priv fn pressed_stack(name: str) -> ContainerSlotItem {
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    let item = ContainerSlotItem.empty()
+    for i in 0u64..names.len() { if names[i] == name { item.item_id = i.to_i32(); item.count = 1 } }
+    item
+}
+
+test "bread is eaten while looking at a block, and a shield in the other hand rises past a sword" {
+    provide { std.sys.Host } {
+        let conn = McClientConn.offline()
+        let world = VoxelWorld.new()
+        conn.phase = ClientPhase.Play
+        conn.food = 10
+        while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
+        let hit = RaycastHit { bx: 0, by: 63, bz: 0, nx: 0, ny: 1, nz: 0, face_id: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, dist: 2.0f32, state_id: STATE_STONE }
+        let aim = UseAim { block: .Some(hit) }
+
+        conn.container.player_slots[36u64] = pressed_stack("bread")
+        let before = conn.packets_out
+        let used = conn.start_use(mut world, 0u32, aim)
+        // At the block, then the bread itself.
+        assert used.held == 1u8 && used.placed is .None && conn.packets_out - before == 3u64
+
+        conn.container.player_slots[36u64] = pressed_stack("iron_sword")
+        conn.container.player_slots[45u64] = pressed_stack("shield")
+        let before = conn.packets_out
+        assert conn.start_use(mut world, 0u32, aim).held == 2u8 && conn.packets_out - before == 6u64
+
+        let loaded = pressed_stack("crossbow")
+        loaded.charged = 1u8
+        conn.container.player_slots[36u64] = loaded
+        conn.container.player_slots[45u64] = ContainerSlotItem.empty()
+        assert conn.start_use(mut world, 0u32, UseAim {}).held == 0u8
+
+        conn.food = 20
+        conn.container.player_slots[36u64] = pressed_stack("bread")
+        conn.container.player_slots[45u64] = ContainerSlotItem.empty()
+        assert conn.start_use(mut world, 0u32, UseAim {}).held == 0u8
+        conn.close()
+    }
+}

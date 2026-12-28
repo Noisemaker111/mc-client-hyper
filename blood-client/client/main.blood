@@ -1278,7 +1278,7 @@ priv fn run_interactive_window_client(
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
     let author: str = username.clone()
-    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
+    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_focus = UiFocus {}; let focused_screen = ""; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let use_key = UseKey {}
     let eye_clock = EyeClock {}
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
@@ -1591,30 +1591,21 @@ priv fn run_interactive_window_client(
                     paused = true; menu_name = "BookEditScreen"; menu_turned.clear(); menu_scroll = 0
                 }
             }
-            if st.rmb_clicked {
-                if hit_opt is .Some(hit) {
-                    if is_interactive_container_block(hit.state_id) {
-                        mining.trigger_swing()
-                        if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
-                    } else {
-                        mining.trigger_swing()
-                        let held_it = conn.container.hotbar_item(selected_slot)
-                        if !held_it.is_empty() && predict_place(mut world, held_it.item_id, hit, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg(), own.mover.keys.sneak, own.feet()) is .Some(put) {
-                            blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z))
-                        }
-                        if connected && conn.phase == ClientPhase.Play { connected = conn.send_place_block(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z) }
-                        // A written book is read by using it, at a block or not.
-                        if held_it.item_id == ITEM_ID_WRITTEN_BOOK && connected && conn.phase == ClientPhase.Play { connected = conn.send_use_item(0, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()) }
-                    }
-                } else if ent_hit.is_none() {
-                    mining.trigger_swing()
-                    local_using_item = true
-                    if connected && conn.phase == ClientPhase.Play { connected = conn.send_use_item(0, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()) }
+            let in_hand = conn.container.hotbar_item(selected_slot)
+            let in_hand_name = if use_key.held == 2u8 { item_name_of(conn.container.off_hand_item()) } else { item_name_of(in_hand) }
+            if use_key.presses(st.rmb_clicked, st.rmb_held && st.captured, dt * 20.0f32, in_hand_name) && !mining.active {
+                let aim = UseAim {
+                    block: hit_opt, entity: match ent_hit { .Some(e) => .Some((e.entity_id, e.entity_type)), .None => .None },
+                    sneaking: own.mover.keys.sneak, gliding: own.mover.gliding, yaw: cam.to_mc_yaw_deg(), pitch: cam.to_mc_pitch_deg(), feet: own.feet(),
                 }
+                let used = conn.start_use(mut world, selected_slot, aim)
+                if used.swing { mining.trigger_swing() }
+                if used.held != 0u8 { use_key.held = used.held; use_key.ticks = 0.0f32 }
+                if used.placed is .Some(put) { blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z)) }
             }
         }
-        if local_using_item && (!st.rmb_held || ui_open) {
-            local_using_item = false
+        if use_key.held != 0u8 && (!st.rmb_held || ui_open) {
+            use_key.held = 0u8
             if connected && conn.phase == ClientPhase.Play { connected = conn.send_release_use_item() }
         }
 
@@ -1632,7 +1623,7 @@ priv fn run_interactive_window_client(
         world.set_crack(conn.entity_id, mining.bx, mining.by, mining.bz, if mining.active { mining.stage } else { -1 })
         sync_crack_overlay(mut world, [cam.position.x.to_f64(), cam.position.y.to_f64(), cam.position.z.to_f64()], mut cracks_up)
 
-        let active_using_item = conn.self_using_item || local_using_item
+        let active_using_item = conn.self_using_item || use_key.held != 0u8
         use_ticks = if active_using_item { use_ticks + dt * 20.0f32 } else { 0.0f32 }
         let holder = Holder { id: conn.entity_id, x: own.mover.at[0u64], y: own.mover.at[1u64], z: own.mover.at[2u64], yaw_deg: cam.to_mc_yaw_deg(), dimension: world.dimension, fishing: world.entities.get_view(world.own_bobber) is .Some(_) }
         for _ in 0u32..needle_ticks {
@@ -1641,7 +1632,7 @@ priv fn run_interactive_window_client(
         }
         needle_ticks = 0u32
         let hand = HandMoment {
-            main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: if active_using_item { 1u8 } else { 0u8 }, use_ticks,
+            main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: if use_key.held != 0u8 { use_key.held } else if active_using_item { 1u8 } else { 0u8 }, use_ticks,
             main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, slim_arms: conn.container.player_slim,
         }
         let _ = upload_hand(cam, mut world, assets.registry, mut hand, cur_h.to_f32())

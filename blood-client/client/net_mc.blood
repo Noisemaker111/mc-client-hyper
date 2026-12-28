@@ -1081,7 +1081,7 @@ priv fn extract_self_ticks_frozen(payload: [u8], self_entity_id: i32, was: i32) 
 }
 
 /// The types that extend `AgeableMob`.
-priv fn is_ageable_type(et: i32) -> bool {
+pub fn is_ageable_type(et: i32) -> bool {
     et == ENTITY_TYPE_COW || et == ENTITY_TYPE_MOOSHROOM || et == ENTITY_TYPE_PIG || et == ENTITY_TYPE_SHEEP
         || et == ENTITY_TYPE_CHICKEN || et == ENTITY_TYPE_WOLF || et == ENTITY_TYPE_CAT || et == ENTITY_TYPE_OCELOT
         || et == ENTITY_TYPE_PARROT || et == ENTITY_TYPE_FOX || et == ENTITY_TYPE_GOAT || et == ENTITY_TYPE_RABBIT
@@ -1093,7 +1093,7 @@ priv fn is_ageable_type(et: i32) -> bool {
 }
 
 /// The `VehicleEntity` types, which a blow rocks.
-priv fn rocks(et: i32) -> bool {
+pub fn rocks(et: i32) -> bool {
     et == ENTITY_TYPE_BOAT || et == ENTITY_TYPE_CHEST_BOAT || et == ENTITY_TYPE_MINECART || et == ENTITY_TYPE_CHEST_MINECART
         || et == ENTITY_TYPE_HOPPER_MINECART || et == ENTITY_TYPE_TNT_MINECART || et == ENTITY_TYPE_COMMAND_BLOCK_MINECART
         || et == ENTITY_TYPE_FURNACE_MINECART || et == ENTITY_TYPE_SPAWNER_MINECART
@@ -3764,6 +3764,20 @@ pub fn McClientConn.send_break_block(
     face: i32,
 ) -> bool needs { std.sys.Net } {
     conn.send_start_dig(bx, by, bz, face)
+}
+
+/// `send_place_block` from either hand: 0 main, 1 off.
+pub fn McClientConn.send_use_on(mut conn: McClientConn, hand: u8, hit: RaycastHit) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let seq = conn.action_sequence
+    conn.action_sequence += 1
+    let p = build_use_item_on_payload(hit.bx, hit.by, hit.bz, hit.face_id, hit.cursor_x, hit.cursor_y, hit.cursor_z, seq)
+    p[0u64] = hand
+    queue_packet(mut conn.tx, C2S_USE_ITEM_ON, p.view_of(), conn.threshold, mut conn.packets_out)
+    let sw = std.bytes.Bytes.with_capacity(1u64)
+    mc_write_varint(mut sw, hand.to_i32())
+    queue_packet(mut conn.tx, C2S_SWING_ARM, sw.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
 /// Queues and flushes `UseItemOn` (`0x38`) + `SwingArm` (`0x36`) to place the selected hotbar block.
