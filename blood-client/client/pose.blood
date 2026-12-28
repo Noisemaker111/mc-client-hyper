@@ -29,7 +29,14 @@ pub struct MobAnimPose {
     /// The right leg's yaw and roll; the left's are its opposite.
     pub leg_twist: f32 = 0.0f32
     pub tail_x: f32 = 0.0f32
+    /// `HumanoidModel.crouching`: bent at the waist, head and arms down, legs back.
+    pub crouch: bool = false
     pub baby: bool = false
+}
+
+/// `Entity.isCrouching`: the pose, which only a player takes.
+pub fn crouches(ent: RemoteEntity) -> bool {
+    ent.entity_type == ENTITY_TYPE_PLAYER && ent.pose == 5u8
 }
 
 /// `Mth.wrapDegrees`.
@@ -76,6 +83,7 @@ pub fn humanoid_anim(ent: RemoteEntity) -> MobAnimPose {
     let aggressive = if skeleton { skeletal_fight } else { ent.aggressive }
     // `ArmPose.ITEM`.
     if et == ENTITY_TYPE_PLAYER {
+        if crouches(ent) { anim.crouch = true; anim.r_arm_x += 0.4f32; anim.l_arm_x += 0.4f32 }
         if ent.main_item != 0u16 { anim.r_arm_x = anim.r_arm_x * 0.5f32 - PI / 10.0f32 }
         if ent.off_item != 0u16 { anim.l_arm_x = anim.l_arm_x * 0.5f32 - PI / 10.0f32 }
     }
@@ -140,7 +148,9 @@ pub fn living_turn(ent: RemoteEntity, yaw_deg: f32) -> Pose4 {
     let frozen = if (ent.stance & 0x04u8) != 0u8 { yaw_deg + std.f32.cos((ent.age.to_f32()) * 3.25f32) * PI * 0.4f32 } else { yaw_deg }
     let yaw = frozen - ent.wiggle
     let asleep = (ent.stance & 0x01u8) != 0u8
-    let turned = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+    // `PlayerRenderer.getRenderOffset`: a crouching player sinks an eighth of a block.
+    let sunk: f32 = if crouches(ent) { 0.125f32 } else { 0.0f32 }
+    let turned = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() - sunk, ent.z.to_f32())
     if !asleep { turned = turned.mul(Pose4.rot_y((180.0f32 - yaw) * RADIANS)) }
     // `getFlipDegrees`: spiders fall right over.
     let flip: f32 = if ent.entity_type == ENTITY_TYPE_SPIDER || ent.entity_type == ENTITY_TYPE_CAVE_SPIDER || ent.entity_type == ENTITY_TYPE_SILVERFISH || ent.entity_type == ENTITY_TYPE_ENDERMITE { PI } else { PI / 2.0f32 }
