@@ -28,6 +28,7 @@ ORIGINAL_JDK_TOOLS = {
     "truth-pack/numbers/ask/AskSky.java",
     "truth-pack/numbers/ask/Vanilla.java",
     "truth-pack/numbers/ask/World.java",
+    "tools/client-list/AskList.java",
     # Original generator of the Java character tables: calls only the public Character API and prints ranges; no JDK implementation source.
     "tools/JavaCharacterTables.java",
     # Original dumpers that call the player's own copy of vanilla and write what it returns; no game code in them.

@@ -179,6 +179,8 @@ pub linear struct McClientConn {
     pub saturation: f32
     pub armor: i32
     pub air: i32
+    /// Golden half hearts the server last said this player has.
+    pub absorption: f32
     pub self_using_item: bool
     pub view_distance: u8
     pub xp_progress: f32
@@ -995,6 +997,30 @@ pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_usin
     out
 }
 
+/// `Player.DATA_PLAYER_ABSORPTION_ID` (index 15, a float) from `SetEntityData` about this player: its golden
+/// half hearts.
+/// @derived net/minecraft/world/entity/player/Player.DATA_PLAYER_ABSORPTION_ID
+pub fn extract_self_absorption_1211(payload: [u8], self_entity_id: i32, was: f32) -> f32 {
+    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return was }
+    if eid != self_entity_id { return was }
+    let out = was
+    while cur < payload.len() {
+        let idx = payload[cur]
+        cur += 1u64
+        if idx == 0xffu8 { break }
+        let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
+        if idx == 15u8 && ser == 3 {
+            let .Ok((v, p2)) = try mc_read_f32_be(payload, p1) else { break }
+            out = v
+            cur = p2
+            continue
+        }
+        let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
+        cur = next_c
+    }
+    out
+}
+
 /// The types that extend `AgeableMob`.
 priv fn is_ageable_type(et: i32) -> bool {
     et == ENTITY_TYPE_COW || et == ENTITY_TYPE_MOOSHROOM || et == ENTITY_TYPE_PIG || et == ENTITY_TYPE_SHEEP
@@ -1334,6 +1360,18 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `Skeleton` (16), `Zombie` (18) and `ZombieVillager` (19) turning into something else.
+        let zombie = etype == ENTITY_TYPE_ZOMBIE || etype == ENTITY_TYPE_HUSK || etype == ENTITY_TYPE_ZOMBIE_VILLAGER
+        if !is_self && ser == 8 && p1 < payload.len() && ((etype == ENTITY_TYPE_SKELETON && idx == 16u8) || (zombie && idx == 18u8) || (etype == ENTITY_TYPE_ZOMBIE_VILLAGER && idx == 19u8)) {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.converting = payload[p1] != 0u8
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
         // What `isShaking` and the strider's layers ask: no AI (bit 2), immune to zombification or
         // saddled (bit 1), suffocating (bit 4).
         let zombifies = etype == ENTITY_TYPE_HOGLIN || etype == ENTITY_TYPE_PIGLIN || etype == ENTITY_TYPE_PIGLIN_BRUTE
@@ -1460,7 +1498,8 @@ pub fn apply_set_entity_data_packet(
             let .Ok((puff, p2)) = try mc_read_varint(payload, p1) else { break }
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
-                e1.villager_prof = if puff >= 0 && puff <= 2 { puff.to_u8() } else { 0u8 }
+                // `PufferfishRenderer.render` draws any other value fully puffed.
+                e1.villager_prof = if puff == 0 { 0u8 } else if puff == 1 { 1u8 } else { 2u8 }
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -1769,6 +1808,13 @@ pub fn apply_set_entity_data_packet(
             }
             break
         }
+        // `ThrownTrident.ID_FOIL`.
+        if etype == ENTITY_TYPE_TRIDENT && idx == 11u8 && ser == 8 && p1 < payload.len() {
+            let .Ok((on, p2)) = try mc_read_varint(payload, p1) else { break }
+            world.set_entity_foil(eid, if on != 0 { 1u8 << FOIL_OWN } else { 0u8 })
+            cur = p2
+            continue
+        }
         // `FireworkRocketEntity`: what it is attached to (9, an optional id) and whether it was shot at an angle (10).
         if etype == ENTITY_TYPE_FIREWORK_ROCKET && ((idx == 9u8 && ser == 20) || (idx == 10u8 && ser == 8)) && p1 < payload.len() {
             let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
@@ -1785,6 +1831,7 @@ pub fn apply_set_entity_data_packet(
             let .Ok((cnt, p2)) = try mc_read_varint(payload, p1) else { break }
             if cnt > 0 {
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
+                world.set_entity_foil(eid, stack_foils(payload, p1))
                 let st: u16 = if item_id > 0 && item_id < 25_536 { (40_000 + item_id).to_u16() } else { STATE_AIR }
                 world.set_entity_variant(eid, shown_item_count(cnt))
                 world.set_entity_item_state(eid, st)
@@ -1799,6 +1846,7 @@ pub fn apply_set_entity_data_packet(
             if cnt > 0 {
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
                 if item_id > 0 && item_id <= 65_535 {
+                    world.set_entity_foil(eid, stack_foils(payload, p1))
                     world.set_entity_item_state(eid, item_id.to_u16())
                     return true
                 }
@@ -3113,7 +3161,7 @@ pub fn McClientConn.offline() -> McClientConn {
         food: 20,
         saturation: 5.0f32,
         armor: 0,
-        air: 300,
+        air: 300, absorption: 0.0f32,
         self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
@@ -3267,7 +3315,7 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         food: 20,
         saturation: 5.0f32,
         armor: 0,
-        air: 300,
+        air: 300, absorption: 0.0f32,
         self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
@@ -3651,6 +3699,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if (try decode_set_time_packet(raw)) is .Ok((wage, tod)) {
             conn.world_age = wage
             world.game_time = wage
+            world.clock_lead = (((wage - world.anim_ticks.to_i64()) % 24_000i64 + 24_000i64) % 24_000i64).to_u32()
             world.entities_dirty = true
             conn.time_of_day = tod
             conn.got_time_of_day = true
@@ -3714,6 +3763,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     } else if packet_id == S2C_SET_ENTITY_DATA {
         let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world); conn.air = air_cur
         conn.self_using_item = extract_self_using_item_1211(raw, conn.entity_id, conn.self_using_item)
+        conn.absorption = extract_self_absorption_1211(raw, conn.entity_id, conn.absorption)
         let _ = apply_entity_custom_name_metadata(raw, mut world)
     } else if packet_id == S2C_UPDATE_ATTRIBUTES {
         if decode_update_attributes_armor(raw, conn.entity_id) is .Some(arm) {
@@ -4084,4 +4134,18 @@ pub fn join_mc_world_live(
         fail e
     }
     (world, summary)
+}
+
+/// The shimmer of the stack starting at `at`, as `RemoteEntity.foils` keeps it.
+priv fn stack_foils(payload: [u8], at: u64) -> u8 {
+    if (try mc_read_wire_slot_1211(payload, at)) is .Ok((item, _)) { stack_foil_bit(item, FOIL_OWN) } else { 0u8 }
+}
+
+priv fn VoxelWorld.set_entity_foil(mut world: VoxelWorld, entity_id: i32, foils: u8) {
+    if world.entities.lookup(entity_id) is .Some(ent) {
+        if ent.foils == foils { return }
+        let next = ent
+        next.foils = foils
+        world.upsert_entity(next)
+    }
 }

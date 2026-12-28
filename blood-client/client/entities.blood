@@ -1055,6 +1055,7 @@ pub fn append_block_entities_mesh(mut mesh: ChunkMesh, mut layers: ChunkMesh, wo
                     let bx = sk.cx * 16 + lx.to_i32()
                     let by = sk.sy * 16 + ly.to_i32()
                     let bz = sk.cz * 16 + lz.to_i32()
+                    if st == STATE_END_PORTAL || st == STATE_END_GATEWAY { append_end_portal(mut mesh, world, reg, st, bx, by, bz); continue }
                     let ticks = (bx.to_i64() * 7i64 + by.to_i64() * 9i64 + bz.to_i64() * 13i64 + world.game_time) % 100i64
                     let phase = (if ticks < 0i64 { ticks + 100i64 } else { ticks }).to_i32().to_f32() / 100.0f32
                     let (sl, bl) = world.get_light(bx, by, bz)
@@ -1646,6 +1647,8 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     for slot in 0u32..4u32 {
         let material = ((ent.gear >> (slot.to_u16() * 4u16)) & 0x000fu16).to_u32()
         if material == ARMOR_NONE || trader && material != ARMOR_PUMPKIN { continue }
+        let shimmers = ent.foils & (1u8 << (FOIL_BOOTS + slot.to_u8())) != 0u8
+        let first = verts.len()
         if material == ARMOR_PUMPKIN {
             // `CustomHeadLayer.translateToHead`, a villager's a little lower.
             let pose = root.apply_model_part(0.0f32, if stand { 1.0f32 } else { 0.0f32 }, 0.0f32, anim.head_x, anim.head_y, 0.0f32)
@@ -1655,6 +1658,8 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
                 .mul(Pose4.translation(0.0f32, if et == ENTITY_TYPE_VILLAGER { 0.1875f32 } else { 0.0f32 }, 0.0f32))
                 .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
             q += append_posed_block_model(mut verts, mut inds, reg, 5_866u16, pose, sky8, blk8)
+            if shimmers { glint_over(mut verts, first, TILE_GLINT) }
+            continue
         } else if material == ARMOR_ELYTRA {
             q += render_layer_definition(mut verts, mut inds, elytra_layer_definition(), root, anim, ELYTRA_SHEET_X, ARMOR_SHEETS_Y, sky8, blk8, false)
         } else {
@@ -1669,6 +1674,7 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
                 q += emit_armor_piece(mut verts, mut inds, ent, slot, root, anim, LEATHER_OVERLAY_SHEET_X, sheet_y, sky8, blk8)
             }
         }
+        if shimmers { glint_over(mut verts, first, TILE_GLINT_ARMOR) }
     }
     q
 }
@@ -1823,8 +1829,13 @@ priv fn emit_item_shown(
 /// Both hands of one biped. A skeleton's bow is emitted with its body.
 pub fn emit_held_items(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
     let main: u16 = if ent.entity_type == ENTITY_TYPE_SKELETON && ent.main_item == 801u16 { 0u16 } else { ent.main_item }
-    emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
-        + emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+    let first = verts.len()
+    let q = emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
+    if reg.entity_foil(ent.foils, FOIL_MAIN, main.to_i32()) { glint_over(mut verts, first, item_glint_tile(main.to_i32())) }
+    let other = verts.len()
+    q += emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+    if reg.entity_foil(ent.foils, FOIL_OFF, ent.off_item.to_i32()) { glint_over(mut verts, other, item_glint_tile(ent.off_item.to_i32())) }
+    q
 }
 
 pub const ITEM_ID_SHIELD: i32 = 1_162
@@ -1873,12 +1884,17 @@ priv fn emit_item_frame(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteE
         .mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32))
     let sky = if glow { 255u8 } else { sky8 }
     let lit = if glow { 255u8 } else { blk8 }
+    let first = verts.len()
+    let shimmers = reg.entity_foil(ent.foils, FOIL_OWN, ent.item_state.to_i32())
     if tile > 0u32 {
         let pose = held.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-        return q + emit_item_model_generator_mesh(pose, tile, sky, lit, reg, mut verts, mut inds)
+        q += emit_item_model_generator_mesh(pose, tile, sky, lit, reg, mut verts, mut inds)
+    } else {
+        let pose = held.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        q += append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
     }
-    let pose = held.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    q + append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
+    if shimmers { glint_over(mut verts, first, TILE_GLINT) }
+    q
 }
 
 // -----------------------------------------------------------------------------
@@ -1892,13 +1908,12 @@ priv fn emit_end_crystal_entity(
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
     ent: RemoteEntity,
-    anim_time_sec: f32,
+    t: f32,
     sky8: u8,
     blk8: u8,
 ) -> u64 {
     let sx = ENTITY_SHEET_END_CRYSTAL_X
     let sy = ENTITY_SHEET_END_CRYSTAL_Y
-    let t = anim_time_sec * 20.0f32 + ent.entity_id.to_f32() * 9.1f32
     let s_bob = std.f32.sin(t * 0.2f32) * 0.5f32 + 0.5f32
     let bob_y = (s_bob * s_bob + s_bob) * 0.4f32 - 1.4f32
     let spin_rad = (t * 3.0f32) * 0.0174532925f32
@@ -2246,8 +2261,10 @@ pub fn shaken(world: VoxelWorld, found: RemoteEntity) -> RemoteEntity {
         let f = (world.game_time - ent.last_hit).to_f32() + 1.0f32
         if f < 5.0f32 { ent.wiggle = std.f32.sin(f / 1.5f32 * 3.1415927f32) * 3.0f32 }
     }
-    // Out of the Nether a piglin or a hoglin is turning into its zombified kind.
-    if world.dimension != DIM_NETHER && (et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_HOGLIN && (ent.villager_prof & 0x03u8) == 0u8) {
+    // Out of the Nether a piglin or a hoglin is turning into its zombified kind, unless it is immune or has no AI
+    // (bits 1 and 2 of its flags).
+    let zombifies = et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_HOGLIN
+    if ent.converting || (zombifies && world.dimension != DIM_NETHER && (ent.villager_prof & 0x03u8) == 0u8) {
         ent.wiggle = -std.f32.cos(ent.age.to_f32() * 3.25f32) * 3.1415927f32 * 0.4f32
     }
     ent
@@ -2276,7 +2293,10 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
     } else if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON {
         quads += emit_ender_dragon(mut vertices, mut indices, world, ent, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_END_CRYSTAL {
-        quads += emit_end_crystal_entity(mut vertices, mut indices, ent, anim_time_sec, sky8, blk8)
+        // `EndCrystal.time` counts from a number each client draws for itself, so crystals do not turn in step.
+        let start = if world.items_bob_apart { item_bob_start(ent.entity_id) * 20.0f32 } else { 0.0f32 }
+        let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        quads += emit_end_crystal_entity(mut vertices, mut indices, ent, age + start, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_TNT {
         quads += emit_primed_tnt_entity(mut vertices, mut indices, ent, reg, sky8, blk8)
     } else {
