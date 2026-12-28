@@ -1,6 +1,6 @@
 /**
  * Which families a change to the client can move, read from its source: a family's answers come from one function of
- * `numbers/answer/answer.blood`, and everything that function names, and what those name in turn, is what it depends on.
+ * the files in `numbers/answer/`, and everything that function names, and what those name in turn, is what it depends on.
  * A method called on a value is taken for every method of that name, so it says too many families rather than too few. What the screens and the HUD
  * depend on needs the pictures; what neither reaches (the window, the sound) no family can see.
  */
@@ -58,7 +58,7 @@ const answerOf = (family: string) => `answer_${family.replaceAll("-", "_")}`;
 export function loading(items: Item[], answers: Item[], families: string[]): Set<Item> {
   const each = new Set(families.map(answerOf));
   const lost = [...each].filter((name) => !answers.some((a) => a.name === name));
-  if (lost.length || !answers.some((a) => a.name === "answer_main")) throw new Error(`answer.blood has no ${lost.join(", ") || "answer_main"}, so what it depends on cannot be read`);
+  if (lost.length || !answers.some((a) => a.name === "answer_main")) throw new Error(`numbers/answer/ has no ${lost.join(", ") || "answer_main"}, so what it depends on cannot be read`);
   return reached([...items, ...answers.filter((a) => !each.has(a.name))], ["answer_main"]);
 }
 
@@ -71,7 +71,8 @@ export function familiesTouched(root: string, base: string, numberFamilies: stri
   if (counts.some((f) => !f.endsWith(".blood") || /\/(package|workspace)\.blood$/.test(f) || f.startsWith("truth-pack/") || !fs.existsSync(path.join(root, f)))) return { families: all, changed: counts };
   const client = path.join(root, "blood-client", "client");
   const items = fs.readdirSync(client).filter((f) => f.endsWith(".blood") && !f.endsWith("_tests.blood")).flatMap((f) => itemsOf(`blood-client/client/${f}`, fs.readFileSync(path.join(client, f), "utf8")));
-  const answers = itemsOf("answer", fs.readFileSync(path.join(import.meta.dir, "numbers", "answer", "answer.blood"), "utf8"));
+  const asking = path.join(import.meta.dir, "numbers", "answer");
+  const answers = fs.readdirSync(asking).filter((f) => f.endsWith(".blood")).flatMap((f) => itemsOf(f, fs.readFileSync(path.join(asking, f), "utf8")));
   const changed = new Set<Item>();
   for (const file of counts) {
     const here = items.filter((i) => i.file === file);
