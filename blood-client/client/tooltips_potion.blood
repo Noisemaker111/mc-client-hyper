@@ -1,0 +1,101 @@
+/// What a potion's tooltip says it does.
+/// @derived net/minecraft/world/item/alchemy/PotionContents.addPotionTooltip
+namespace voxel_client
+
+/// How long each potion's effects last, in ticks, in registry order; a second effect lasts as long as the first.
+/// @derived net/minecraft/world/item/alchemy/Potions
+priv const POTION_TICKS: [i32; 46] = [
+    0, 0, 0, 0, 3600, 9600, 3600, 9600, 3600, 9600, 1800, 3600, 9600, 3600, 9600, 1800, 1800, 4800, 400, 400, 800, 400, 3600, 9600,
+    1, 1, 1, 1, 900, 1800, 432, 900, 1800, 450, 3600, 9600, 1800, 1800, 4800, 6000, 1800, 4800, 3600, 3600, 3600, 3600,
+]
+
+/// `minecraft:mob_effect` in registry order, up to the last a potion gives.
+/// @derived net/minecraft/world/effect/MobEffects
+priv const EFFECT_KEYS: str = "speed slowness haste mining_fatigue strength instant_health instant_damage jump_boost nausea regeneration resistance fire_resistance water_breathing invisibility blindness night_vision hunger weakness poison wither health_boost absorption saturation glowing levitation luck unluck slow_falling conduit_power dolphins_grace bad_omen hero_of_the_village darkness trial_omen raid_omen wind_charged weaving oozing infested"
+
+priv fn is_harmful(effect: i32) -> bool { effect == 1 || effect == 6 || effect == 17 || effect == 18 || effect >= 35 }
+
+/// The attribute an effect changes while it lasts, by how much a level, and whether that is a share of the whole.
+/// @derived net/minecraft/world/effect/MobEffects
+priv fn changed_by(effect: i32) -> Option<(str, f64, bool)> {
+    match effect {
+        0 => .Some(("movement_speed", 0.2, true)),
+        1 => .Some(("movement_speed", -0.15, true)),
+        4 => .Some(("attack_damage", 3.0, false)),
+        7 => .Some(("safe_fall_distance", 1.0, false)),
+        17 => .Some(("attack_damage", -4.0, false)),
+        25 => .Some(("luck", 1.0, false)),
+        _ => .None,
+    }
+}
+
+priv fn line_of(text: str, rgb: u32) -> TooltipLine {
+    TooltipLine { text: text.clone(), r: ((rgb >> 16u32) & 255u32).to_f32() / 255.0f32, g: ((rgb >> 8u32) & 255u32).to_f32() / 255.0f32, b: (rgb & 255u32).to_f32() / 255.0f32 }
+}
+
+priv fn two_of(pattern: str, first: str, second: str) -> str {
+    let parts = pattern.split("%s")
+    let out = ""
+    for i in 0u64..parts.len() {
+        if i == 1u64 { out.push(first) }
+        if i == 2u64 { out.push(second) }
+        out.push(parts[i])
+    }
+    out.replace("%%", "%")
+}
+
+priv fn clock(ticks: i32) -> str {
+    let secs = ticks / 20
+    let (m, s) = (secs / 60, secs % 60)
+    let pm = if m < 10 { "0" } else { "" }
+    let ps = if s < 10 { "0" } else { "" }
+    "$pm$m:$ps$s"
+}
+
+/// The lines under a potion's name. `share` is how much of a brew's time the item gives: all of it drunk or thrown, a
+/// quarter lingering, an eighth on an arrow.
+/// @derived net/minecraft/world/item/PotionItem.appendHoverText & LingeringPotionItem & TippedArrowItem
+pub fn append_potion_lines(mut lines: Vec<TooltipLine>, stack: ContainerSlotItem, reg: BakedRegistry) {
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    if stack.item_id <= 0 || stack.item_id.to_u64() >= names.len() { return }
+    let item = names[stack.item_id.to_u64()].clone()
+    let share = if item == "potion" || item == "splash_potion" { 1 } else if item == "lingering_potion" { 4 } else if item == "tipped_arrow" { 8 } else { return }
+    let at = stack.potion - 1
+    let gives: Vec<(i32, i32)> = []
+    if at >= 0 && at.to_u64() < POTION_EFFECTS.len() {
+        let e = POTION_EFFECTS[at.to_u64()]
+        if e.0 >= 0 { gives.push((e.0, e.1)) }
+        if e.2 >= 0 { gives.push((e.2, e.3)) }
+    }
+    if gives.len() == 0u64 {
+        lines.push(line_of(ui_lang(reg, "effect.none"), 0xaaaaaau32))
+        return
+    }
+    let keys = EFFECT_KEYS.split(" ")
+    for i in 0u64..gives.len() {
+        let (effect, level) = gives[i]
+        let said = ui_lang(reg, "effect.minecraft.${keys[effect.to_u64()]}")
+        if level > 0 { said = two_of(ui_lang(reg, "potion.withAmplifier"), said, ui_lang(reg, "potion.potency.$level")) }
+        let ticks = POTION_TICKS[at.to_u64()]
+        if ticks > 20 { said = two_of(ui_lang(reg, "potion.withDuration"), said, clock(ticks / share)) }
+        lines.push(line_of(said, if is_harmful(effect) { 0xff5555u32 } else { 0x5555ffu32 }))
+    }
+    let headed = false
+    for i in 0u64..gives.len() {
+        let (effect, level) = gives[i]
+        let .Some((attribute, amount, part)) = changed_by(effect) else { continue }
+        if !headed {
+            headed = true
+            lines.push(line_of("", 0xffffffu32))
+            lines.push(line_of(ui_lang(reg, "potion.whenDrank"), 0xaa00aau32))
+        }
+        let total = amount * (level + 1).to_f64() * (if part { 100.0 } else { 1.0 })
+        let size = if total < 0.0 { 0.0 - total } else { total }
+        // Every amount here is a whole number.
+        let whole = (size + 0.5).to_i32()
+        let kind = if total < 0.0 { "take" } else { "plus" }
+        let way: i32 = if part { 2 } else { 0 }
+        let form = ui_lang(reg, "attribute.modifier.$kind.$way")
+        lines.push(line_of(two_of(form, "$whole", ui_lang(reg, "attribute.name.generic.$attribute")), if total < 0.0 { 0xff5555u32 } else { 0x5555ffu32 }))
+    }
+}
