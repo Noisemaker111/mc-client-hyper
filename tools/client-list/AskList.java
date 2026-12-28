@@ -90,7 +90,15 @@ public class AskList {
         "sends play/use_item",
         "sends play/use_item_on");
     /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
-    static final Set<String> HANDLED = Set.of("handles play/set_entity_motion",
+    static final Set<String> HANDLED = Set.of("handles play/sound",
+        "handles play/sound_entity",
+        "handles play/stop_sound",
+        "handles play/player_look_at",
+        "handles play/set_border_lerp_size",
+        "handles configuration/keep_alive",
+        "handles configuration/ping",
+        "handles configuration/select_known_packs",
+        "handles play/set_entity_motion",
         "handles play/explode",
         "handles play/add_experience_orb",
         "handles play/take_item_entity",
@@ -141,8 +149,9 @@ public class AskList {
         "handles play/set_titles_animation",
         "handles play/tab_list");
     /** What the client sends back on its own, seen on what the handles family had it take in. */
-    static final Map<String, String> REPLIED = Map.of("sends play/keep_alive", "keep_alive", "sends play/pong", "ping",
-        "sends play/accept_teleportation", "player_position", "sends play/move_player_pos_rot", "player_position");
+    static final Map<String, String> REPLIED = Map.of("sends configuration/keep_alive", "configuration/keep_alive", "sends configuration/pong", "configuration/ping",
+        "sends configuration/select_known_packs", "configuration/select_known_packs", "sends play/keep_alive", "play/keep_alive", "sends play/pong", "play/ping",
+        "sends play/accept_teleportation", "play/player_position", "sends play/move_player_pos_rot", "play/player_position");
     /** Messages another family hands the client as the server sends them, and compares what comes of it. */
     static final Map<String, String> SEEN = Map.ofEntries(Map.entry("handles play/open_screen", "^ui\\.ContainerScreen: generic_9x3/"),
         Map.entry("handles play/merchant_offers", "^ui\\.MerchantScreen: merchant at"),
@@ -170,7 +179,7 @@ public class AskList {
             if (SAID.contains(told)) proof = "^sends\\." + told + ", ";
             if (HANDLED.contains(told)) proof = "^handles\\." + told + ", ";
             if (SIGNING_IN.contains(told)) proof = "^sign_in\\." + told + ", ";
-            if (REPLIED.containsKey(told)) proof = "^handles\\.handles play/" + REPLIED.get(told) + ", reply$";
+            if (REPLIED.containsKey(told)) proof = "^handles\\.handles " + REPLIED.get(told) + ", reply$";
             if (SEEN.containsKey(told)) proof = SEEN.get(told);
             add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
         });
