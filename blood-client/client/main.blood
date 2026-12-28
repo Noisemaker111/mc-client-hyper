@@ -898,7 +898,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let vig_amb = if active_dim == DIM_NETHER { 0.1f32 } else { 0.0f32 }
     let vig_bright = vig_lg * (1.0f32 - vig_amb) + vig_amb
     let vig_strength = if vig_bright >= 1.0f32 { 0.0f32 } else if vig_bright <= 0.0f32 { 1.0f32 } else { 1.0f32 - vig_bright }
-    upload_hud_with_world_overlays(move HudState {
+    let _ = upload_hud_with_world_overlays(move HudState {
         width,
         height,
         selected_slot,
@@ -1728,10 +1728,12 @@ priv fn run_interactive_window_client(
         // A screen newly shown has nothing focused.
         if !paused || menu_name != focused_screen { menu_focus = UiFocus {}; focused_screen = menu_name.clone() }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
+        let blur = 0.0f32
         if paused {
             let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of(), conn.combat.difficulty))
             if shown is .Some(widgets) {
                 focus_show(mut widgets, menu_focus)
+                if blurs_behind(menu_name, widgets.view_of()) { blur = setting_number(settings.view_of(), "menuBackgroundBlurriness", 5.0f32) }
                 draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry, now / 1_000_000u64)
             }
         }
@@ -1744,7 +1746,7 @@ priv fn run_interactive_window_client(
         hud.sleep_ticks = eye_clock.sleep_ticks
         hud.portal_intensity = if queasy { 0.0f32 } else { swirl }
         hud.nausea = if queasy { swirl * (1.0f32 - distortion) } else { 0.0f32 }
-        upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, scoping, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
+        let under = upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, scoping, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
 
         eye_clock.advance(now, is_water_state(eye_blk))
         let bolts: Vec<i32> = []
@@ -1770,8 +1772,8 @@ priv fn run_interactive_window_client(
         frame.cloud_shift = cloud_shift
         frame.atmo.shadow_strength = 0.0f32
         let uni = frame_uniforms(cam, moment, frame, anim_time_sec)
-        screen_effects.show(assets.effects, through, cur_w, cur_h)
-        let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), 0u32) }
+        screen_effects.show(assets.effects, through, blur, cur_w, cur_h)
+        let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), under) }
         if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
         if puppet.on {
             let screen = if paused { menu_name.clone() } else if conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32) { "DeathScreen" } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { vanilla_screen_of(conn.container) } else if world.self_sleeping { "InBedChatScreen" } else { "" }

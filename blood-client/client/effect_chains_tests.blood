@@ -7,7 +7,7 @@ priv fn seen_at(book: EffectBook, eyes: u32, mut effects: ScreenEffects, x: u64,
     let noon = SkyMoment.clear_noon()
     let sky = Camera.from_angles(math.Vec3.new(0.0f32, 90.0f32, 0.0f32), 0.0f32, -1.2f32, 64u32, 36u32)
     let uni = frame_uniforms(sky, noon, frame_sky(sky, noon), 0.0f32)
-    effects.show(book, eyes, 64u32, 36u32)
+    effects.show(book, eyes, 0.0f32, 64u32, 36u32)
     let bgra: Vec<u8> = Vec.filled<u8>(256u64 * 36u64, 0u8)
     if WgpuHost.render_frame(uni.view_of(), 0u32, mut bgra.items.slice_mut(0u64, bgra.len()), 256u32) != 0 { return (1u8, 2u8, 3u8) }
     let at = 256u64 * y + x * 4u64
@@ -85,6 +85,44 @@ test "the game's own creeper, spider and enderman eyes run from its files" {
         assert seen_at(book, 2u32, mut effects, 32u64, 18u64).0 < plain.0
         let turned = 204.0f32 - plain.0.to_f32() * 0.6f32
         assert (seen_at(book, 3u32, mut effects, 32u64, 18u64).0.to_f32() - turned).abs() < 1.5f32
+        assert WgpuHost.shutdown() == 0
+    }
+}
+
+test "what lies behind a menu is blurred with the HUD under it, and the menu is not" {
+    assert blurs_behind("OptionsScreen", [])
+    assert !blurs_behind("SignEditScreen", []) && !blurs_behind("PauseScreen", [])
+    provide { std.sys.Host, WgpuHost } {
+        let .Some(jar_path) = discover_mc_1211_jar("") else { return }
+        let .Ok(raw) = try std.sys.Fs.read(jar_path) else { assert false; return }
+        let .Ok(jar) = try zip.Archive.from_bytes_with(raw.view_of(), jar_zip_options()) else { assert false; return }
+        let sheet: Vec<u8> = Vec.filled<u8>(1_024u64 * 8_192u64 * 4u64, 0u8)
+        let book = load_effects(jar, jar_zip_options(), mut zip.DecodeScratch.new(), mut Vec.new<u8>(), mut sheet.items.slice_mut(0u64, sheet.len()), mut LetterRoom {})
+        assert init_wgpu_renderer(64u32, 36u32) == 0
+        let white: Vec<u8> = Vec.filled<u8>(1_024u64, 255u8)
+        assert WgpuHost.upload_atlas(white.view_of(), 16u32, 16u32) == 0
+        // A white bar of the HUD's over the left half, and a menu's black one along the bottom.
+        let hud = HudMesh { vertices: [], indices: [] }
+        push_menu_quad(mut hud, 64.0f32, 36.0f32, 0.0f32, 0.0f32, 64.0f32, 36.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        push_menu_quad(mut hud, 64.0f32, 36.0f32, 0.0f32, 0.0f32, 32.0f32, 36.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+        let under = hud.indices.len().to_u32()
+        push_menu_quad(mut hud, 64.0f32, 36.0f32, 0.0f32, 30.0f32, 64.0f32, 36.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+        let vb = pack_hud_vertices_bytes(hud.vertices.view_of())
+        let ib = pack_indices_bytes(hud.indices.view_of())
+        assert WgpuHost.upload_hud(vb.view_of(), ib.view_of(), hud.indices.len().to_u32()) == 0
+        let noon = SkyMoment.clear_noon()
+        let sky = Camera.from_angles(math.Vec3.new(0.0f32, 90.0f32, 0.0f32), 0.0f32, -1.2f32, 64u32, 36u32)
+        let uni = frame_uniforms(sky, noon, frame_sky(sky, noon), 0.0f32)
+        let effects = ScreenEffects {}
+        for blur in [0.0f32, 5.0f32] {
+            effects.show(book, 0u32, blur, 64u32, 36u32)
+            let bgra: Vec<u8> = Vec.filled<u8>(256u64 * 36u64, 0u8)
+            assert WgpuHost.render_frame(uni.view_of(), under, mut bgra.items.slice_mut(0u64, bgra.len()), 256u32) == 0
+            let edge = bgra[256u64 * 10u64 + 33u64 * 4u64]
+            assert if blur == 0.0f32 { edge == 0u8 } else { edge > 60u8 && edge < 128u8 }
+            assert bgra[256u64 * 10u64 + 4u64] == 255u8 && bgra[256u64 * 10u64 + 62u64 * 4u64] == 0u8
+            assert bgra[256u64 * 33u64 + 33u64 * 4u64] == 255u8 && bgra[256u64 * 33u64 + 33u64 * 4u64 + 2u64] == 0u8
+        }
         assert WgpuHost.shutdown() == 0
     }
 }
