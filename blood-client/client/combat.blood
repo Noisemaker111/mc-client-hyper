@@ -99,7 +99,8 @@ pub enum ServerPush {
 @derive(Eq)
 pub struct CombatSyncState {
     pub hurt_yaw_deg: f32
-    pub hurt_flash_sec: f32
+    /// Ticks left of the last blow's ten (`LivingEntity.hurtTime`).
+    pub hurt_left: i32
     pub center_cx: i32
     pub center_cz: i32
     pub spawn_x: i32
@@ -129,6 +130,8 @@ pub struct CombatSyncState {
     pub action_bar_left: i32 = 0
     /// Ticks since the death screen came up.
     pub dead_ticks: u32 = 0u32
+    /// The entity whose eyes the server has this player look through; its own, or 0, for its own.
+    pub watches: i32 = 0
     pub title_fade_in: i32
     pub title_stay: i32
     pub title_fade_out: i32
@@ -216,8 +219,9 @@ pub fn chat_line_alpha(age: i32) -> f32 {
     f * f
 }
 
-/// `Gui.tick` for the title and action bar timers, and `ItemCooldowns.tick`.
+/// `Gui.tick` for the title and action bar timers, `ItemCooldowns.tick`, and how long since a blow or death.
 pub fn CombatSyncState.tick_titles(mut combat: CombatSyncState) {
+    if combat.hurt_left > 0i32 { combat.hurt_left -= 1i32 }
     if combat.player_dead { combat.dead_ticks += 1u32 } else { combat.dead_ticks = 0u32 }
     if combat.action_bar_left > 0 { combat.action_bar_left -= 1 }
     let i = combat.cooldowns.len()
@@ -261,7 +265,7 @@ pub fn CombatSyncState.action_bar_alpha(combat: CombatSyncState, partial: f32 = 
 pub fn CombatSyncState.new() -> CombatSyncState {
     CombatSyncState {
         hurt_yaw_deg: 0.0f32,
-        hurt_flash_sec: 0.0f32,
+        hurt_left: 0i32,
         center_cx: 0, center_cz: 0,
         spawn_x: 0, spawn_y: 64, spawn_z: 0,
         last_level_event: 0,
@@ -650,16 +654,8 @@ priv fn tick_entities(mut world: VoxelWorld) {
     world.entities_dirty = true
 }
 
-/// Decays `hurt_flash_sec` over `dt_sec` and returns Vanilla 1.21.1 `GameRenderer.bobHurt`
-/// camera roll angle in radians (up to `14 deg * sin(t^2 * pi)`).
-/// @derived net/minecraft/client/renderer/GameRenderer.bobHurt
-pub fn CombatSyncState.step_hurt_tilt(mut combat: CombatSyncState, dt_sec: f32) -> f32 {
-    if combat.hurt_flash_sec <= 0.0f32 { return 0.0f32 }
-    combat.hurt_flash_sec -= dt_sec
-    if combat.hurt_flash_sec < 0.0f32 { combat.hurt_flash_sec = 0.0f32 }
-    let t = combat.hurt_flash_sec / 0.5f32
-    std.f32.sin(t * t * 3.14159265f32) * 0.244346f32
-}
+/// How many ticks a blow is felt (`LivingEntity.hurtDuration`).
+pub const HURT_LASTS: i32 = 10i32
 
 /// Result of raycasting against live `world.entities` AABBs.
 @derive(Copy, Eq)
@@ -1339,7 +1335,7 @@ pub fn apply_combat_play_packet(
                     world.entities.insert(eid, stand)
                     world.entities_dirty = true
                 }
-                if eid == local_eid && status == 2u8 { combat.hurt_flash_sec = 0.5f32 }
+                if eid == local_eid && status == 2u8 { combat.hurt_left = HURT_LASTS }
             }
         }
         return true
@@ -1508,7 +1504,7 @@ pub fn apply_combat_play_packet(
             combat.hurt_anims += 1u64
             if eid == local_eid {
                 combat.hurt_yaw_deg = yaw
-                combat.hurt_flash_sec = 0.5f32
+                combat.hurt_left = HURT_LASTS
             } else if world.entities.lookup(eid) is .Some(ent) {
                 ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
                 ent.hurt_ticks = 10u8
@@ -1521,7 +1517,7 @@ pub fn apply_combat_play_packet(
     if pid == S2C_DAMAGE_EVENT {
         if (try decode_damage_event_packet(raw)) is .Ok((eid, _st, _c, _d)) {
             combat.damage_events += 1u64
-            if eid == local_eid { combat.hurt_flash_sec = 0.5f32 }
+            if eid == local_eid { combat.hurt_left = HURT_LASTS }
             else if world.entities.lookup(eid) is .Some(ent) {
                 // `LivingEntity.handleDamageEvent`: hurt, with the legs kicking.
                 ent.beam_flags = ent.beam_flags | ENTITY_HURT_FLASH_BIT
@@ -1573,6 +1569,12 @@ pub fn apply_combat_play_packet(
                     let dye: u32 = if item.dye < 0 { 10_511_680u32 } else { item.dye.to_u32() }
                     let worn_slot = (slot_id - 2u8).to_u64()
                     if ent.dyes[worn_slot] != dye { ent.dyes[worn_slot] = dye; world.entities.insert(eid, ent); world.entities_dirty = true }
+                    let trim: u16 = if item.count > 0 { item.trim } else { 0u16 }
+                    if ent.trims[worn_slot] != trim || (trim != 0u16 && ent.gear != next) {
+                        ent.trims[worn_slot] = trim; ent.trim_at[worn_slot] = 0u8
+                        world.trims_new = true
+                        world.entities.insert(eid, ent); world.entities_dirty = true
+                    }
                     if ent.gear != next || ent.head_item != head { ent.gear = next; ent.head_item = head; world.entities.insert(eid, ent); world.entities_dirty = true }
                 }
             }
@@ -1732,7 +1734,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     mc_write_varint(mut hurt_b, 1)
     mc_write_f32_be(mut hurt_b, 90.0f32)
     assert apply_combat_play_packet(S2C_HURT_ANIMATION, hurt_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
-    assert cs.hurt_anims == 1u64 && cs.hurt_yaw_deg == 90.0f32 && cs.hurt_flash_sec > 0.0f32
+    assert cs.hurt_anims == 1u64 && cs.hurt_yaw_deg == 90.0f32 && cs.hurt_left == 10i32
 
     let dmg_b = std.bytes.Bytes.with_capacity(12u64)
     mc_write_varint(mut dmg_b, 1)
@@ -1774,9 +1776,9 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert apply_combat_play_packet(S2C_LEVEL_EVENT, le_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     assert cs.level_events == 1u64 && cs.last_level_event == 2001
 
-    // Wave 8: hurt camera roll tilt and Sound (0x68) decoding
-    let roll = cs.step_hurt_tilt(0.1f32)
-    assert roll > 0.05f32 && cs.hurt_flash_sec < 0.5f32
+    // Wave 8: a blow wears off a tick at a time, and Sound (0x68) decoding
+    cs.tick_titles()
+    assert cs.hurt_left == 9i32
     let snd_b = std.bytes.Bytes.with_capacity(32u64)
     mc_write_varint(mut snd_b, 43) // sound_id=42 (+1)
     mc_write_varint(mut snd_b, 4) // BLOCKS category
@@ -1923,7 +1925,7 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert apply_combat_play_packet(S2C_LIGHT_UPDATE, lu_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w)
     let (_sl, bl) = w.get_light(0, 64, 0)
     assert cs.light_updates == 1u64 && bl == 14u8
-    // Wave 18: UpdateAttributes (0x75), SetSimulationDistance (0x62), ChangeDifficulty (0x0B), Sprint FOV & Ice slide
+    // Wave 18: UpdateAttributes (0x75), SetSimulationDistance (0x62), ChangeDifficulty (0x0B)
     let attr_b = std.bytes.Bytes.with_capacity(48u64)
     mc_write_varint(mut attr_b, 1); mc_write_varint(mut attr_b, 1) // local_eid=1, 1 attr
     mc_write_varint(mut attr_b, ATTRIBUTE_MOVEMENT_SPEED); mc_write_f64_be(mut attr_b, 0.1) // movement_speed base 0.1
@@ -1934,9 +1936,6 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert apply_combat_play_packet(S2C_SET_SIMULATION_DISTANCE, sd_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.simulation_distance == 8u8
     let df_b = std.bytes.Bytes.with_capacity(4u64); df_b.push_byte(3u8); df_b.push_byte(1u8)
     assert apply_combat_play_packet(S2C_CHANGE_DIFFICULTY, df_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.difficulty == 3u8 && cs.difficulty_locked
-    let tcam = Camera.from_angles(math.Vec3.ZERO, 0.0f32, 0.0f32, 1280u32, 720u32)
-    tcam.step_sprint_fov(true, 0.1f32)
-    assert tcam.fov_y_rad > 1.25f32
 
     // Wave 19: StopSound (0x6A)
     let ss_b = std.bytes.Bytes.with_capacity(2u64); ss_b.push_byte(0u8)

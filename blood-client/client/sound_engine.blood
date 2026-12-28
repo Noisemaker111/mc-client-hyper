@@ -150,11 +150,13 @@ pub struct SoundChoice {
     pub range: f32 = 16.0f32
 }
 
-/// `sounds.json`, and where each file it names lies among the player's own Minecraft assets.
+/// `sounds.json`, and where each file it names lies: in a picked resource pack, or among the player's own Minecraft assets.
 pub struct SoundBook {
     pub root: str
     pub events: Map<str, Vec<SoundChoice>>
     pub hashes: Map<str, str>
+    /// The sound files of the picked packs, by the path they have there.
+    pub packed: Option<Map<str, Vec<u8>>> = .None
 }
 
 priv fn json_f32(c: std.json.Cursor, otherwise: f32) -> f32 {
@@ -164,14 +166,25 @@ priv fn json_f32(c: std.json.Cursor, otherwise: f32) -> f32 {
 /// @derived net/minecraft/client/resources/sounds/SoundEventRegistrationSerializer.getSounds
 pub fn read_sounds_json(raw: [u8]) -> Map<str, Vec<SoundChoice>> {
     let events: Map<str, Vec<SoundChoice>> = Map.new()
+    join_sounds_json(mut events, raw, "minecraft")
+    events
+}
+
+/// Adds to `events` what a `sounds.json` of name space `space` says: more to pick from for an event already there, unless
+/// it says it replaces that one.
+/// @derived net/minecraft/client/sounds/SoundManager.prepare & net/minecraft/client/sounds/SoundManager$Preparations.handleRegistration
+pub fn join_sounds_json(mut events: Map<str, Vec<SoundChoice>>, raw: [u8], space: str) {
     let cur = std.json.Cursor.new(raw)
     loop {
         let .Ok(.Some(event)) = try cur.next_field() else { break }
-        let .Ok(name) = try event.key_str() else { continue }
+        let .Ok(plain) = try event.key_str() else { continue }
+        let name = if space == "minecraft" { plain } else { "${space}:${plain}" }
         let choices: Vec<SoundChoice> = []
+        let replaces = false
         let body = event.value
         loop {
             let .Ok(.Some(part)) = try body.next_field() else { break }
+            if part.key_eq("replace") { replaces = try { part.value.as_bool()? } catch { std.json.Bad { .. } => false } }
             if !part.key_eq("sounds") { continue }
             let list = part.value
             loop {
@@ -196,9 +209,14 @@ pub fn read_sounds_json(raw: [u8]) -> Map<str, Vec<SoundChoice>> {
                 choices.push(move choice)
             }
         }
+        if !replaces && events.remove(name) is .Some(under) {
+            let turned: Vec<SoundChoice> = []
+            while (try choices.pop()) is .Ok(c) { turned.push(move c) }
+            while (try turned.pop()) is .Ok(c) { under.push(move c) }
+            choices = move under
+        }
         events.insert(move name, move choices)
     }
-    events
 }
 
 /// Every sound file of the asset index, by key.
@@ -228,6 +246,29 @@ priv fn read_asset(root: str, hashes: Map<str, str>, key: str) -> Option<Vec<u8>
     if h.len() < 4u64 { return .None }
     let .Ok(raw) = try std.sys.Fs.read("${root}/objects/${h[0u64..2u64]}/${h}") else { return .None }
     .Some(raw)
+}
+
+/// A sound file by its name, from a pack where one has it.
+pub fn SoundBook.file(b: SoundBook, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if b.packed is .Some(packed) && packed.get_view(asset_file("sounds", name, ".ogg")) is .Some(ogg) { return .Some(ogg.to_owned()) }
+    read_asset(b.root.clone(), b.hashes, "minecraft/sounds/${name}.ogg")
+}
+
+/// Lays over the game's own sounds those of `jar`, which the picked packs were laid into.
+pub fn SoundBook.lay_over(mut b: SoundBook, jar: [u8]) {
+    let opts = jar_zip_options()
+    let .Ok(archive) = try zip.Archive.from_bytes_with(jar, opts) else { return }
+    let packed: Map<str, Vec<u8>> = Map.new()
+    for i in 0u64..archive.entries().len() {
+        let path = archive.entries()[i].path.clone()
+        let parts = path.split("/")
+        if parts.len() < 3u64 || parts[0u64] != "assets" { continue }
+        let list = parts.len() == 3u64 && parts[2u64] == "sounds.json"
+        if !list && !(parts[2u64] == "sounds" && path.ends_with(".ogg")) { continue }
+        let .Ok(plain) = try archive.bytes_at(i, opts) else { continue }
+        if list { join_sounds_json(mut b.events, plain.view_of(), parts[1u64]) } else { packed.insert(path, plain) }
+    }
+    if packed.len() > 0u64 { b.packed = .Some(move packed) }
 }
 
 /// `.None` where the player has no Minecraft assets: the game is then silent, and says so.
@@ -391,7 +432,7 @@ pub fn SoundPlayer.ready(mut p: SoundPlayer, name: str) needs { std.sys.Fs } {
 priv fn SoundPlayer.load(mut p: SoundPlayer, file: str) -> bool needs { std.sys.Fs } {
     if p.waves.get_view(file) is .Some(_) { return true }
     let .Some(book) = p.book else { return false }
-    let .Some(ogg) = read_asset(book.root.clone(), book.hashes, "minecraft/sounds/${file}.ogg") else { return false }
+    let .Some(ogg) = book.file(file) else { return false }
     let .Some(wave) = read_wave(ogg.view_of()) else { return false }
     p.waves.insert(file.clone(), move wave)
     true
@@ -399,7 +440,7 @@ priv fn SoundPlayer.load(mut p: SoundPlayer, file: str) -> bool needs { std.sys.
 
 priv fn SoundPlayer.open_stream(p: SoundPlayer, file: str) -> Option<SoundStream> needs { std.sys.Fs } {
     let .Some(book) = p.book else { return .None }
-    let .Some(ogg) = read_asset(book.root.clone(), book.hashes, "minecraft/sounds/${file}.ogg") else { return .None }
+    let .Some(ogg) = book.file(file) else { return .None }
     let .Some(decoder) = VorbisStream.open(ogg.view_of()) else { return .None }
     let channels = decoder.channels.to_u64()
     .Some(SoundStream { ogg, decoder: move decoder, channels, pcm: [], from: 0u64 })
