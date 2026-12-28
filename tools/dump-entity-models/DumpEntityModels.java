@@ -30,7 +30,7 @@ public final class DumpEntityModels {
     static final String[] ANIMATIONS = { "Frog.FROG_WALK", "Frog.FROG_SWIM", "Frog.FROG_IDLE_WATER",
         "Frog.FROG_JUMP", "Frog.FROG_CROAK", "Frog.FROG_TONGUE",
         "Sniffer.SNIFFER_SNIFF_SEARCH", "Sniffer.SNIFFER_DIG", "Sniffer.SNIFFER_LONGSNIFF", "Sniffer.SNIFFER_STAND_UP", "Sniffer.SNIFFER_HAPPY", "Sniffer.SNIFFER_SNIFFSNIFF",
-        "Breeze.SHOOT", "Breeze.SLIDE", "Breeze.SLIDE_BACK", "Breeze.JUMP", "Camel.CAMEL_WALK", "Camel.CAMEL_SIT", "Camel.CAMEL_SIT_POSE", "Camel.CAMEL_STANDUP", "Camel.CAMEL_DASH", "Camel.CAMEL_IDLE", "Armadillo.ARMADILLO_WALK", "Armadillo.ARMADILLO_ROLL_OUT", "Armadillo.ARMADILLO_ROLL_UP", "Bat.BAT_FLYING", "Bat.BAT_RESTING", "Sniffer.SNIFFER_WALK", "Sniffer.BABY_TRANSFORM" };
+        "Breeze.SHOOT", "Breeze.SLIDE", "Breeze.SLIDE_BACK", "Breeze.JUMP", "Camel.CAMEL_WALK", "Camel.CAMEL_SIT", "Camel.CAMEL_SIT_POSE", "Camel.CAMEL_STANDUP", "Camel.CAMEL_DASH", "Camel.CAMEL_IDLE", "Armadillo.ARMADILLO_WALK", "Armadillo.ARMADILLO_ROLL_OUT", "Armadillo.ARMADILLO_ROLL_UP", "Bat.BAT_FLYING", "Bat.BAT_RESTING", "Sniffer.SNIFFER_WALK", "Sniffer.BABY_TRANSFORM", "Warden.WARDEN_ATTACK", "Warden.WARDEN_SONIC_BOOM", "Warden.WARDEN_DIG", "Warden.WARDEN_EMERGE", "Warden.WARDEN_ROAR", "Warden.WARDEN_SNIFF" };
 
     static Object get(Object of, String name) throws Exception {
         Field f = of.getClass().getDeclaredField(name);
