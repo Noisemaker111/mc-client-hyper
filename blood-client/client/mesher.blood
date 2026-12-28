@@ -461,6 +461,10 @@ pub const ENTITY_HURT_META: u32 = 0x0200_0000u32
 /// Three vertex meta bits: how far a fusing creeper is washed toward white (`OverlayTexture`'s white row), 0 not at all.
 pub const ENTITY_WHITE_SHIFT: u32 = 27u32
 
+/// A raw see-through quad wearing this tile plus `n` is `n / 255` as solid as its texture, as a vertex alpha makes it:
+/// a vertex colour's own alpha here is its shade.
+pub const OPACITY_TILE: u32 = 2_816u32
+
 pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(verts.len() * 24u64)
     for i in 0u64..verts.len() {
@@ -1103,6 +1107,9 @@ priv fn append_single_block(
     chunk.set(at.0, at.1, at.2, state_id)
     let meshes = mesh_section_job(SectionMeshJob.alone(chunk), reg)
     let parts: [ChunkMesh; 3] = [meshes.opaque, meshes.cutout, meshes.translucent]
+    // `BlockColors` with no level to ask: grass and leaves take their default colour, not a biome's. A falling block
+    // has its level's. A lily pad's block and item colours differ, and it is left as meshed.
+    let nowhere: u32 = if own_shade || bname == "lily_pad" { 0u32 } else { item_tint_of(bname) }
     let quads: u64 = 0u64
     for pi in 0u64..parts.len() {
         let base = verts.len().to_u32()
@@ -1124,6 +1131,9 @@ priv fn append_single_block(
                 let side = if own_shade || (v.packed_meta & 7u32) == FACE_ONE_SIDED { v.packed_meta & 7u32 } else { facing }
                 v.packed_meta = (v.packed_meta & 248u32) | side | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
                 if !own_shade { v.packed_color = (v.packed_color & 0x00ff_ffffu32) | (lit << 24u32) }
+                if nowhere != 0u32 && (v.packed_color & 0x00ff_ffffu32) != 0x00ff_ffffu32 {
+                    v.packed_color = (v.packed_color & 0xff00_0000u32) | ((nowhere & 255u32) << 16u32) | (nowhere & 0xff00u32) | (nowhere >> 16u32)
+                }
                 verts.push(v)
             }
         }

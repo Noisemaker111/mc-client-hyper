@@ -48,7 +48,7 @@ pub const ATLAS_TILE_ROWS: u32 = 32u32
 pub const ATLAS_MAX_TILES: u32 = 2_048u32
 pub const ATLAS_TILE_PX: u32 = 16u32
 pub const ATLAS_WIDTH: u32 = 1_024u32
-pub const ATLAS_HEIGHT: u32 = 4_416u32
+pub const ATLAS_HEIGHT: u32 = 4_448u32
 
 // Reserved fixed tile IDs inside the top 64x32 block-tile region.
 pub const TILE_MISSING: u32 = 0u32
@@ -134,6 +134,8 @@ pub const SPRITE_LOOM_PATTERN_SLOT_X: u32 = 64u32
 pub const SPRITE_LOOM_PATTERN_SLOT_Y: u32 = 2_624u32
 pub const SPRITE_CRAFTER_UNPOWERED_X: u32 = 80u32
 pub const SPRITE_CRAFTER_UNPOWERED_Y: u32 = 2_624u32
+pub const SPRITE_CRAFTER_DISABLED_X: u32 = 160u32
+pub const SPRITE_CRAFTER_DISABLED_Y: u32 = 2_642u32
 pub const SPRITE_CRAFTER_POWERED_X: u32 = 96u32
 pub const SPRITE_CRAFTER_POWERED_Y: u32 = 2_624u32
 pub const SPRITE_BREWING_FUEL_X: u32 = 112u32
@@ -203,6 +205,13 @@ pub const SPRITE_INWORLD_LIST_BG_X: u32 = 384u32
 pub const SPRITE_SCROLLER_X: u32 = 400u32
 pub const SPRITE_SCROLLER_BG_X: u32 = 408u32
 pub const SPRITE_SCROLLER_Y: u32 = 3_520u32
+/// The tabs (plain, hovered, shown, both), the tab bar's background and the in-world separators.
+pub const SPRITE_TAB_X: u32 = 0u32
+pub const SPRITE_TAB_Y: u32 = 4_416u32
+pub const SPRITE_TAB_HEADER_X: u32 = 528u32
+pub const SPRITE_INWORLD_HDR_SEP_X: u32 = 560u32
+pub const SPRITE_INWORLD_FTR_SEP_X: u32 = 596u32
+pub const SPRITE_INWORLD_SEP_Y: u32 = 4_416u32
 pub const SPRITE_TEXT_FIELD_X: u32 = 128u32
 pub const SPRITE_TEXT_FIELD_Y: u32 = 3_520u32
 pub const SPRITE_TEXT_FIELD_HOVER_Y: u32 = 3_540u32
@@ -549,7 +558,7 @@ pub struct AnimatedTile {
     pub seq_times: Vec<u32>
     pub total_ticks: u32
     pub interpolate: bool
-    /// Each frame's mip slot, made when the textures load.
+    /// Each frame's mip slot, made when the textures load; none for a tile past the blocks', which is never drawn smaller.
     pub smaller: Vec<Vec<u8>> = []
     pub shown: Option<TileMoment> = .None
 }
@@ -1576,6 +1585,7 @@ pub fn DynamicAtlasPacker.new_from_jar(
         ("assets/minecraft/textures/gui/sprites/container/loom/pattern_slot.png", SPRITE_LOOM_PATTERN_SLOT_X, SPRITE_LOOM_PATTERN_SLOT_Y, 16u32, 16u32),
         ("assets/minecraft/textures/gui/sprites/container/crafter/unpowered_redstone.png", SPRITE_CRAFTER_UNPOWERED_X, SPRITE_CRAFTER_UNPOWERED_Y, 16u32, 16u32),
         ("assets/minecraft/textures/gui/sprites/container/crafter/powered_redstone.png", SPRITE_CRAFTER_POWERED_X, SPRITE_CRAFTER_POWERED_Y, 16u32, 16u32),
+        ("assets/minecraft/textures/gui/sprites/container/crafter/disabled_slot.png", SPRITE_CRAFTER_DISABLED_X, SPRITE_CRAFTER_DISABLED_Y, 18u32, 18u32),
         ("assets/minecraft/textures/gui/sprites/container/brewing_stand/fuel_length.png", SPRITE_BREWING_FUEL_X, SPRITE_BREWING_FUEL_Y, 18u32, 4u32),
         ("assets/minecraft/textures/gui/sprites/container/brewing_stand/brew_progress.png", SPRITE_BREWING_PROGRESS_X, SPRITE_BREWING_PROGRESS_Y, 9u32, 28u32),
         ("assets/minecraft/textures/gui/sprites/container/brewing_stand/bubbles.png", SPRITE_BREWING_BUBBLES_X, SPRITE_BREWING_BUBBLES_Y, 12u32, 29u32),
@@ -1967,10 +1977,11 @@ pub fn LoadedVanillaAssets.tick_animations_gpu(mut assets: LoadedVanillaAssets, 
         let to = now.next.to_u64()
         if now.passed == 0u32 {
             let _ = WgpuHost.update_atlas_tile(tile, assets.animated_tiles[i].frames_rgba[from].view_of())
-            let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, assets.animated_tiles[i].smaller[from].view_of())
+            if assets.animated_tiles[i].smaller.len() > from { let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, assets.animated_tiles[i].smaller[from].view_of()) }
         } else {
             mix_frames(assets.animated_tiles[i].frames_rgba[from].view_of(), assets.animated_tiles[i].frames_rgba[to].view_of(), now.passed, now.time, mut mixed)
             let _ = WgpuHost.update_atlas_tile(tile, mixed.view_of())
+            if assets.animated_tiles[i].smaller.is_empty() { uploaded += 1u64; continue }
             mix_frames(assets.animated_tiles[i].smaller[from].view_of(), assets.animated_tiles[i].smaller[to].view_of(), now.passed, now.time, mut mixed)
             let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, mixed.view_of())
         }
@@ -2057,6 +2068,7 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
     let reg = build_vanilla_registry_with_packer(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
     let unmipped = reg.sharp_tiles(mut packer)
+    packer.load_conduit(archive, opts, mut scratch, mut png_buf)
     load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
     let has_hud = packer.has_real_hud_sprites
     let has_surv = packer.has_real_survival_hud
@@ -2102,6 +2114,7 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
         }
     }
     for i in 0u64..anims.len() {
+        if anims[i].tile_id >= ATLAS_MAX_TILES { continue }
         let clear = false
         for f in 0u64..anims[i].frames_rgba.len() { if has_clear_texel(anims[i].frames_rgba[f].view_of()) { clear = true } }
         let smaller: Vec<Vec<u8>> = Vec.with_capacity(anims[i].frames_rgba.len())

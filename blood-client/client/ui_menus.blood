@@ -14,6 +14,8 @@ pub const WIDGET_SCROLLBAR: u8 = 6u8
 pub const WIDGET_EDIT_BOX: u8 = 7u8
 /// Draws nothing: its box shows `text` as a tooltip, one line each, under the mouse.
 pub const WIDGET_TOOLTIP: u8 = 8u8
+/// A tab of a tab bar; `value` 1 is the one shown.
+pub const WIDGET_TAB: u8 = 9u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -47,6 +49,12 @@ pub fn ui_lang(reg: BakedRegistry, key: str) -> str {
 
 pub fn ui_text_width(text: str, reg: BakedRegistry) -> i32 {
     (mc_text_width(text, 1.0f32, reg) + 0.5f32).to_i32()
+}
+
+/// A `StringWidget` title laid out in the middle of the screen: its left edge is half the space left.
+pub fn layout_title(y: i32, gui_w: i32, text: str, reg: BakedRegistry) -> UiWidget {
+    let w = ui_text_width(text.clone(), reg)
+    UiWidget { kind: WIDGET_PLAIN_TEXT, x: (gui_w - w) / 2, y, w, h: 9, text: text.clone() }
 }
 
 priv fn button(x: i32, y: i32, w: i32, text: str, action: u8) -> UiWidget {
@@ -120,13 +128,15 @@ priv fn pause_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidge
 }
 
 /// The widgets of screen `name` (vanilla's class name), or `.None` for one not built yet.
-pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}) -> Option<Vec<UiWidget>> {
+pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}, turned: Vec<str> = []) -> Option<Vec<UiWidget>> {
     if name == "TitleScreen" { return .Some(title_widgets(gui_w, gui_h, reg)) }
     if name == "OptionsScreen" { return .Some(options_widgets(gui_w, gui_h, reg)) }
     if name == "PauseScreen" { return .Some(pause_widgets(gui_w, gui_h, reg)) }
     if name == "KeyBindsScreen" { return .Some(key_binds_widgets(gui_w, gui_h, scroll, reg)) }
     if name == "EditGameRulesScreen" { return .Some(game_rules_widgets(gui_w, gui_h, scroll, reg)) }
     if options_list_widgets(name, gui_w, gui_h, scroll, reg, video) is .Some(list) { return .Some(list) }
+    if world_setup_widgets(name, words, turned.view_of(), gui_w, gui_h, scroll, reg) is .Some(setup) { return .Some(setup) }
+    if block_editor_widgets(name, turned.view_of(), gui_w, gui_h, reg) is .Some(editor) { return .Some(editor) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
 
@@ -137,6 +147,9 @@ pub fn menu_parent(name: str, in_world: bool) -> str {
     if name == "OptionsScreen" { return if in_world { "PauseScreen" } else { "TitleScreen" } }
     if name == "JoinMultiplayerScreen" || name == "SelectWorldScreen" { return "TitleScreen" }
     if name == "DirectJoinServerScreen" || name == "EditServerScreen" { return "JoinMultiplayerScreen" }
+    if create_world_tab(name) >= 0 || name == "EditWorldScreen" { return "SelectWorldScreen" }
+    if name == "PresetFlatWorldScreen" { return "CreateFlatWorldScreen" }
+    if name == "CreateFlatWorldScreen" || name == "CreateBuffetWorldScreen" { return "CreateWorldScreen:world" }
     ""
 }
 
@@ -150,12 +163,14 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 /// Whether `name` is a menu drawn over a world.
 pub fn is_world_menu(name: str) -> bool {
     name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
+        || is_world_setup_screen(name) || is_block_editor(name) || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
+        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen"
 }
 
 /// A list's scroll after `notches` of the wheel (up is positive): half a row a notch, within the list.
 /// @derived net/minecraft/client/gui/components/AbstractSelectionList.mouseScrolled & setScrollAmount
 pub fn menu_scrolled(name: str, scroll: i32, notches: i32, gui_h: i32) -> i32 {
-    let row = if name == "KeyBindsScreen" { 20 } else if name == "EditGameRulesScreen" { 24 } else { 25 }
+    let row = if name == "CreateBuffetWorldScreen" { 16 } else if name == "KeyBindsScreen" { 20 } else if name == "EditGameRulesScreen" { 24 } else { 25 }
     let next = scroll - notches * row / 2
     if name == "KeyBindsScreen" && next > key_binds_scroll_max(gui_h) { return key_binds_scroll_max(gui_h) }
     if name == "EditGameRulesScreen" && next > game_rules_scroll_max(gui_h) { return game_rules_scroll_max(gui_h) }
@@ -216,9 +231,71 @@ priv fn MenuCanvas.rule(c: MenuCanvas, mut mesh: HudMesh, y: i32, gui_w: i32, ax
     }
 }
 
+/// A tab bar's header, the menu background under it, the header rule either side of the tabs and the
+/// rule above the footer.
+/// @derived net/minecraft/client/gui/components/tabs/TabNavigationBar.render & net/minecraft/client/gui/screens/worldselection/CreateWorldScreen.render
+priv fn MenuCanvas.tabbed_backdrop(c: MenuCanvas, mut mesh: HudMesh, gui_w: i32, gui_h: i32, widgets: [UiWidget], in_world: bool) {
+    let ax = if in_world { SPRITE_INWORLD_MENU_BG_X } else { SPRITE_MENU_BG_X }
+    let x = 0
+    while x < gui_w {
+        c.blit(mut mesh, x, 0, 16, 24, SPRITE_TAB_HEADER_X, SPRITE_TAB_Y, 16u32, 24u32)
+        x += 16
+    }
+    let y = 24
+    while y < gui_h {
+        let at = 0
+        while at < gui_w {
+            c.blit(mut mesh, at, y, 32, 32, ax, SPRITE_MENU_BG_Y, 16u32, 16u32)
+            at += 32
+        }
+        y += 32
+    }
+    let (left, right): (i32, i32) = (gui_w, 0)
+    for i in 0u64..widgets.len() {
+        if widgets[i].kind != WIDGET_TAB { continue }
+        if widgets[i].x < left { left = widgets[i].x }
+        if widgets[i].x + widgets[i].w > right { right = widgets[i].x + widgets[i].w }
+    }
+    c.span(mut mesh, 0, 22, left, OVERLAY_HDR_SEP_X, OVERLAY_HDR_SEP_Y)
+    c.span(mut mesh, right, 22, gui_w - right, OVERLAY_HDR_SEP_X, OVERLAY_HDR_SEP_Y)
+    c.span(mut mesh, 0, gui_h - 35, gui_w, OVERLAY_FTR_SEP_X, OVERLAY_FTR_SEP_Y)
+}
+
+/// A separator from `x` for `w` pixels.
+priv fn MenuCanvas.span(c: MenuCanvas, mut mesh: HudMesh, x: i32, y: i32, w: i32, ax: u32, ay: u32) {
+    let at = 0
+    while at < w {
+        let wide = if w - at < 32 { w - at } else { 32 }
+        c.blit(mut mesh, x + at, y, wide, 2, ax, ay, wide.to_u32(), OVERLAY_SEP_H)
+        at += 32
+    }
+}
+
+/// `TabButton.renderWidget`: the tab's sprite, then for the one shown the menu background inside it and
+/// a line under its name.
+/// @derived net/minecraft/client/gui/components/TabButton.renderWidget
+priv fn MenuCanvas.tab(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, hovered: bool, reg: BakedRegistry) {
+    let shown = w.value > 0.5f32
+    let index: u32 = (if shown { 2u32 } else { 0u32 }) + (if hovered { 1u32 } else { 0u32 })
+    push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_TAB_X + index * 132u32, SPRITE_TAB_Y), (130, 24), (2, 2, 2, 0))
+    let label_w = ui_text_width(w.text.clone(), reg)
+    c.text(mut mesh, w.x + w.w / 2 - label_w / 2, if shown { 8 } else { 10 }, w.text, 1.0f32, reg)
+    if !shown { return }
+    let x = w.x + 2
+    while x < w.x + w.w - 2 {
+        let wide = if w.x + w.w - 2 - x < 32 { w.x + w.w - 2 - x } else { 32 }
+        c.blit(mut mesh, x, 2, wide, 22, SPRITE_MENU_BG_X, SPRITE_MENU_BG_Y, (wide / 2).to_u32(), 11u32)
+        x += 32
+    }
+    let line = if label_w > w.w - 4 { w.w - 4 } else { label_w }
+    push_solid_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (w.x + w.w / 2 - line / 2).to_f32() * c.scale, 22.0f32 * c.scale, line.to_f32() * c.scale, c.scale, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+}
+
 /// Where a screen's list runs from and to, in GUI pixels.
 priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
-    if !options_title_key(name).is_empty() || is_row_list(name) { return .Some((33, gui_h - 33)) }
+    if !options_title_key(name).is_empty() || is_row_list(name) || name == "CreateBuffetWorldScreen" { return .Some((33, gui_h - 33)) }
+    if name == "CreateFlatWorldScreen" { return .Some((43, gui_h - 60)) }
+    if name == "PresetFlatWorldScreen" { return .Some((80, gui_h - 37)) }
     if name == "JoinMultiplayerScreen" { return .Some((32, gui_h - 64)) }
     if name == "SelectWorldScreen" { return .Some((48, gui_h - 64)) }
     .None
@@ -234,6 +311,10 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         // `LogoRenderer.renderLogo`: `minecraft.png` then `edition.png`.
         c.blit(mut mesh, gui_w / 2 - 128, 30, 256, 44, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32)
         c.blit(mut mesh, gui_w / 2 - 64, 67, 128, 14, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32)
+    } else if is_block_editor(name) {
+        push_transparent_background(mut mesh.vertices, mut mesh.indices)
+    } else if create_world_tab(name) >= 0 {
+        c.tabbed_backdrop(mut mesh, gui_w, gui_h, widgets, in_world)
     } else {
         c.backdrop(mut mesh, gui_w, gui_h, in_world)
     }
@@ -255,8 +336,10 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
             }
             y += 32
         }
-        c.rule(mut mesh, top - 2, gui_w, OVERLAY_HDR_SEP_X, OVERLAY_HDR_SEP_Y)
-        c.rule(mut mesh, bottom, gui_w, OVERLAY_FTR_SEP_X, OVERLAY_FTR_SEP_Y)
+        let (hx, hy) = if in_world { (SPRITE_INWORLD_HDR_SEP_X, SPRITE_INWORLD_SEP_Y) } else { (OVERLAY_HDR_SEP_X, OVERLAY_HDR_SEP_Y) }
+        let (fx, fy) = if in_world { (SPRITE_INWORLD_FTR_SEP_X, SPRITE_INWORLD_SEP_Y) } else { (OVERLAY_FTR_SEP_X, OVERLAY_FTR_SEP_Y) }
+        c.rule(mut mesh, top - 2, gui_w, hx, hy)
+        c.rule(mut mesh, bottom, gui_w, fx, fy)
     }
     for i in 0u64..widgets.len() {
         if !widgets[i].listed || widgets[i].kind == WIDGET_TOOLTIP { continue }
@@ -311,8 +394,12 @@ priv fn clip_quads(mut mesh: HudMesh, from: u64, sh: f32, top: f32, bottom: f32)
 priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x: i32, mouse_y: i32, reg: BakedRegistry) {
         let hovered = widget_under(w, mouse_x, mouse_y)
         let label_w = ui_text_width(w.text.clone(), reg)
-        let shade = if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
-        if w.kind == WIDGET_SCROLLBAR {
+        // A label may carry its own grey.
+        let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT
+        let shade = if label && w.value > 0.0f32 { w.value } else if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
+        if w.kind == WIDGET_TAB {
+            c.tab(mut mesh, w, hovered, reg)
+        } else if w.kind == WIDGET_SCROLLBAR {
             // The track runs the height of the list; the thumb is the widget's box.
             let (_, gui_h) = c.gui()
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, 33, 6, gui_h - 66, (SPRITE_SCROLLER_BG_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
@@ -320,7 +407,9 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         } else if w.kind == WIDGET_EDIT_BOX {
             let focused = w.value > 0.5f32
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, w.w, w.h, (SPRITE_TEXT_FIELD_X, if focused { SPRITE_TEXT_FIELD_HOVER_Y } else { SPRITE_TEXT_FIELD_Y }), (200, 20), (1, 1, 1, 1))
-            c.text(mut mesh, w.x + 4, w.y + 6, w.text, 224.0f32 / 255.0f32, reg)
+            // A field that cannot be written in has its text greyer.
+            let ink = if w.active { 224.0f32 } else { 112.0f32 }
+            c.text(mut mesh, w.x + 4, w.y + 6, w.text, ink / 255.0f32, reg)
             // The cursor after the text, shown before its first blink.
             if focused { c.text(mut mesh, w.x + 4 + label_w, w.y + 6, "_", 224.0f32 / 255.0f32, reg) }
         } else if w.kind == WIDGET_TEXT {

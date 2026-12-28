@@ -775,7 +775,8 @@ pub fn append_warden_glow_mesh(mut translucent: ChunkMesh, world: VoxelWorld, an
         let first_translucent = translucent.vertices.len()
         if ent.entity_type != ENTITY_TYPE_WARDEN { continue }
         let first = translucent.vertices.len()
-        let q = emit_warden_glow(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32)
+        let part = std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        let q = emit_warden_glow(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32, part)
         translucent.raw_exposed_faces += q
         translucent.greedy_quads += q
         mark_see_through(mut translucent.vertices, first)
@@ -1069,7 +1070,11 @@ pub fn append_block_entities_mesh(mut mesh: ChunkMesh, mut layers: ChunkMesh, wo
                     let sky8 = vanilla_light_to_u8(sl.to_f32())
                     let glows = reg.model_for_state(st).light_emission
                     let blk8 = vanilla_light_to_u8((if glows > bl { glows } else { bl }).to_f32())
-                    let q = emit_block_entity(mut mesh.vertices, mut mesh.indices, st, root, phase, motion, held, sky8, blk8)
+                    let q = if is_conduit(st) && world.conduits.lookup(at) is .Some(c) && c.awake {
+                        emit_awake_conduit(mut mesh.vertices, mut mesh.indices, c, world.tick_part(), world.view_yaw_deg, world.view_pitch_deg, root, sky8, blk8)
+                    } else {
+                        emit_block_entity(mut mesh.vertices, mut mesh.indices, st, root, phase, motion, held, sky8, blk8)
+                    }
                     mesh.raw_exposed_faces += q
                     mesh.greedy_quads += q
                     let l = emit_banner_patterns(mut layers.vertices, mut layers.indices, st, root, phase, held.patterns.view_of(), sky8, blk8)
@@ -1988,115 +1993,105 @@ priv fn emit_end_crystal_entity(
     quads
 }
 
-priv fn push_crystal_beam_quad(
-    mut verts: Vec<Vertex>,
-    mut inds: Vec<u32>,
-    p0: (f32, f32, f32),
-    p1: (f32, f32, f32),
-    p2: (f32, f32, f32),
-    p3: (f32, f32, f32),
-    u0_px: f32, v0_px: f32, u1_px: f32, v1_px: f32,
-) {
-    let aw = ATLAS_WIDTH.to_f32()
-    let ah = ATLAS_HEIGHT.to_f32()
-    let u0 = (SPRITE_CRYSTAL_BEAM_X.to_f32() + u0_px) / aw
-    let v0 = (SPRITE_CRYSTAL_BEAM_Y.to_f32() + v0_px) / ah
-    let u1 = (SPRITE_CRYSTAL_BEAM_X.to_f32() + u1_px) / aw
-    let v1 = (SPRITE_CRYSTAL_BEAM_Y.to_f32() + v1_px) / ah
-    let col = pack_vertex_color(255u8, 225u8, 255u8, 1.0f32)
-    let meta = pack_vertex_meta_uv(6u32, PASS_TRANSLUCENT, UV_MODE_RAW_ATLAS, 255u8, 255u8) | 128u32
-    let base: u32 = verts.len().to_u32()
-    verts.push(Vertex { x: p0.0, y: p0.1, z: p0.2, u: u0, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p1.0, y: p1.1, z: p1.2, u: u0, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p2.0, y: p2.1, z: p2.2, u: u1, v: v1, tile_id: 0u32, packed_color: col, packed_meta: meta })
-    verts.push(Vertex { x: p3.0, y: p3.1, z: p3.2, u: u1, v: v0, tile_id: 0u32, packed_color: col, packed_meta: meta })
-    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
-    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
-    inds.push(base); inds.push(base + 2u32); inds.push(base + 1u32)
-    inds.push(base); inds.push(base + 3u32); inds.push(base + 2u32)
+/// `EndCrystal.getY`: how far its bob has it above or below two blocks over itself.
+/// @derived net/minecraft/client/renderer/entity/EndCrystalRenderer.getY
+priv fn crystal_bob(t: f32) -> f32 {
+    let s = std.f32.sin(t * 0.2f32) * 0.5f32 + 0.5f32
+    (s * s + s) * 0.4f32 - 1.4f32
 }
 
-/// Builds the translucent animated End Crystal healing beam mesh (`entity/end_crystal/end_crystal_beam.png`,
-/// `16x256`) connecting every healing End Crystal to the Ender Dragon (or its `SetEntityData` beam target).
+/// An entity's age with the part of a tick being drawn, and for a crystal the number its `time` counted from.
+priv fn beam_clock(world: VoxelWorld, ent: RemoteEntity) -> f32 {
+    let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+    if ent.entity_type == ENTITY_TYPE_END_CRYSTAL && world.items_bob_apart { age + item_bob_start(ent.entity_id) * 20.0f32 } else { age }
+}
+
+/// `renderCrystalBeams`: eight strips from a narrow black end, two blocks above `from`, widening and whitening over
+/// `(dx, dy, dz)`, the picture running along them a hundredth of its height a tick. It is cut wherever that picture
+/// starts over, since an atlas cannot repeat it.
 /// @derived net/minecraft/client/renderer/entity/EnderDragonRenderer.renderCrystalBeams
-pub fn build_crystal_beams_mesh(world: VoxelWorld, anim_time_sec: f32) -> ChunkMesh {
-    let keys = world.entities.keys_view()
-    let vertices: Vec<Vertex> = Vec.with_capacity(256u64)
-    let indices: Vec<u32> = Vec.with_capacity(768u64)
-    let quads: u64 = 0u64
-
-    let has_dragon = false
-    let drag_x: f32 = 0.0f32
-    let drag_y: f32 = 0.0f32
-    let drag_z: f32 = 0.0f32
-    for i in 0u64..keys.len() {
-        if world.entities.lookup(keys[i]) is .Some(e) {
-            if e.entity_type == ENTITY_TYPE_ENDER_DRAGON {
-                has_dragon = true
-                drag_x = e.x.to_f32()
-                drag_y = e.y.to_f32() + 1.2f32
-                drag_z = e.z.to_f32()
-                break
+priv fn emit_crystal_beam(mut mesh: ChunkMesh, from: (f32, f32, f32), dx: f32, dy: f32, dz: f32, t: f32, sky8: u8, blk8: u8) {
+    let flat = std.f32.sqrt(dx * dx + dz * dz)
+    let long = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let half_pi: f32 = 1.5707964f32
+    let p = Pose4.translation(from.0, from.1 + 2.0f32, from.2)
+        .mul(Pose4.rot_y(-std.f32.atan2(dz, dx) - half_pi))
+        .mul(Pose4.rot_x(-std.f32.atan2(flat, dy) - half_pi))
+    // Every vertex's normal is straight down, turned with the beam.
+    let at = p.transform_pt(0.0f32, 0.0f32, 0.0f32); let under = p.transform_pt(0.0f32, -1.0f32, 0.0f32)
+    let shade = entity_light_of_normal(math.Vec3.new(under.0 - at.0, under.1 - at.1, under.2 - at.2))
+    let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
+    let v0 = -t * 0.01f32
+    let v1 = long / 32.0f32 - t * 0.01f32
+    let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
+    let (last_x, last_y, last_u) = (0.0f32, 0.75f32, 0.0f32)
+    for k in 1u32..9u32 {
+        let turn = k.to_f32() * 6.2831855f32 / 8.0f32
+        let x = std.f32.sin(turn) * 0.75f32; let y = std.f32.cos(turn) * 0.75f32
+        let u = k.to_f32() / 8.0f32
+        let near = v0
+        while near < v1 {
+            let start = std.f32.floor(near)
+            let far = std.f32.min(v1, start + 1.0f32)
+            let base = mesh.vertices.len().to_u32()
+            for (side, v) in [(0u32, near), (0u32, far), (1u32, far), (1u32, near)] {
+                let along = (v - v0) / (v1 - v0)
+                let wide = 0.2f32 + 0.8f32 * along
+                let (sx, sy, su) = if side == 0u32 { (last_x, last_y, last_u) } else { (x, y, u) }
+                let q = p.transform_pt(sx * wide, sy * wide, long * along)
+                let lit = (along * 255.0f32).to_u32().to_u8()
+                mesh.vertices.push(Vertex {
+                    x: q.0, y: q.1, z: q.2,
+                    u: (SPRITE_CRYSTAL_BEAM_X.to_f32() + su * 16.0f32) / aw,
+                    v: (SPRITE_CRYSTAL_BEAM_Y.to_f32() + (v - start) * 256.0f32) / ah,
+                    tile_id: 0u32, packed_color: pack_vertex_color(lit, lit, lit, shade), packed_meta: meta,
+                })
             }
+            for n in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { mesh.indices.push(base + n) }
+            mesh.raw_exposed_faces += 2u64
+            mesh.greedy_quads += 2u64
+            near = far
         }
+        last_x = x; last_y = y; last_u = u
     }
+}
 
+/// The healing beams: each crystal's to the block it is told to point at, and each dragon's from the nearest crystal
+/// about it, which every client picks for itself.
+/// @derived net/minecraft/client/renderer/entity/EndCrystalRenderer.render & EnderDragonRenderer.render & EnderDragon.checkCrystals
+pub fn build_crystal_beams_mesh(world: VoxelWorld, anim_time_sec: f32) -> ChunkMesh {
+    let mesh = ChunkMesh.empty()
+    let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        if ent.entity_type != ENTITY_TYPE_END_CRYSTAL || !ent.beam_active() { continue }
-
-        let ax = ent.x.to_f32()
-        let ay = ent.y.to_f32() + 1.65f32
-        let az = ent.z.to_f32()
-        let bx = ent.beam_tx.to_i32().to_f32() + 0.5f32
-        let by = ent.beam_ty.to_i32().to_f32() + 0.5f32
-        let bz = ent.beam_tz.to_i32().to_f32() + 0.5f32
-        if has_dragon {
-            let ddx = bx - drag_x; let ddy = by - drag_y; let ddz = bz - drag_z
-            if ddx * ddx + ddy * ddy + ddz * ddz < 100.0f32 {
-                bx = drag_x; by = drag_y; bz = drag_z
-            }
+        let crystal = ent.entity_type == ENTITY_TYPE_END_CRYSTAL && ent.beam_active()
+        if !crystal && ent.entity_type != ENTITY_TYPE_ENDER_DRAGON { continue }
+        let (ex, ey, ez) = (ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ex), floor_f32_to_i32(ey), floor_f32_to_i32(ez))
+        let sky8 = vanilla_light_to_u8(sl.to_f32()); let blk8 = vanilla_light_to_u8(bl.to_f32())
+        let t = beam_clock(world, ent)
+        if crystal {
+            let tx = ent.beam_tx.to_i32().to_f32() + 0.5f32
+            let ty = ent.beam_ty.to_i32().to_f32() + 0.5f32
+            let tz = ent.beam_tz.to_i32().to_f32() + 0.5f32
+            emit_crystal_beam(mut mesh, (tx, ty, tz), ex - tx, ey - ty + crystal_bob(t), ez - tz, t, sky8, blk8)
+            continue
         }
-
-        let dir = math.Vec3.new(bx - ax, by - ay, bz - az)
-        let len = dir.length()
-        if len < 0.25f32 { continue }
-        let dn = dir.scale(1.0f32 / len)
-        let up_ref = if dn.y.abs() < 0.92f32 { math.Vec3.Y } else { math.Vec3.X }
-        let right = dn.cross(up_ref).normalize_or_zero()
-        let up = right.cross(dn).normalize_or_zero()
-
-        let segs_i = (len / 5.0f32).to_i64() + 1i64
-        let segs: u64 = if segs_i < 1i64 { 1u64 } else if segs_i > 24i64 { 24u64 } else { segs_i.to_u64() }
-        let rad: f32 = 0.42f32
-        let spin_off = anim_time_sec * 1.2f32
-
-        for si in 0u64..segs {
-            let t0 = si.to_f32() / segs.to_f32()
-            let t1 = (si + 1u64).to_f32() / segs.to_f32()
-            let c0 = math.Vec3.new(ax + dir.x * t0, ay + dir.y * t0, az + dir.z * t0)
-            let c1 = math.Vec3.new(ax + dir.x * t1, ay + dir.y * t1, az + dir.z * t1)
-            for k in 0u64..6u64 {
-                let a0 = spin_off + k.to_f32() * 1.0471975f32
-                let a1 = spin_off + (k + 1u64).to_f32() * 1.0471975f32
-                let r0 = right.scale(std.f32.cos(a0) * rad).add(up.scale(std.f32.sin(a0) * rad))
-                let r1 = right.scale(std.f32.cos(a1) * rad).add(up.scale(std.f32.sin(a1) * rad))
-                let p0 = (c0.x + r0.x, c0.y + r0.y, c0.z + r0.z)
-                let p1 = (c1.x + r0.x, c1.y + r0.y, c1.z + r0.z)
-                let p2 = (c1.x + r1.x, c1.y + r1.y, c1.z + r1.z)
-                let p3 = (c0.x + r1.x, c0.y + r1.y, c0.z + r1.z)
-                push_crystal_beam_quad(mut vertices, mut indices, p0, p1, p2, p3, 0.5f32, 0.5f32, 15.5f32, 255.5f32)
-                quads += 2u64
-            }
+        // Within 32 blocks of its 16 by 8 box.
+        let nearest = 1.0e9f32
+        let (hx, hy, hz, ht) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        for j in 0u64..keys.len() {
+            let .Some(other) = world.entities.lookup(keys[j]) else { continue }
+            if other.entity_type != ENTITY_TYPE_END_CRYSTAL { continue }
+            let ox = other.x.to_f32() - ex; let oy = other.y.to_f32() - ey; let oz = other.z.to_f32() - ez
+            let far = ox * ox + oy * oy + oz * oz
+            if std.f32.abs(ox) > 41.0f32 || std.f32.abs(oz) > 41.0f32 || oy < -34.0f32 || oy > 40.0f32 || far >= nearest { continue }
+            nearest = far
+            hx = ox; hy = oy; hz = oz; ht = beam_clock(world, other)
         }
+        if nearest < 1.0e9f32 { emit_crystal_beam(mut mesh, (ex, ey, ez), hx, hy + crystal_bob(ht), hz, t, sky8, blk8) }
     }
-
-    ChunkMesh {
-        vertices,
-        indices,
-        raw_exposed_faces: quads,
-        greedy_quads: quads,
-    }
+    mesh
 }
 
 /// `TntRenderer.render`: the block itself about the entity's middle, swelling in its last ten ticks and washed white

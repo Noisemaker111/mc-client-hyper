@@ -1,0 +1,155 @@
+/// Conduits: each client finds out for itself whether one stands awake in its frame, and turns it.
+namespace voxel_client
+
+pub const CONDUIT_STATES: u16 = 12_942u16
+/// The row the awake conduit's pictures share: its two winds, its cage and its open and closed eye.
+pub const CONDUIT_ROW: u32 = 4_416u32
+pub const CONDUIT_WIND_X: u32 = 0u32
+pub const CONDUIT_TALL_WIND_X: u32 = 64u32
+pub const CONDUIT_CAGE_X: u32 = 128u32
+pub const CONDUIT_OPEN_EYE_X: u32 = 160u32
+pub const CONDUIT_CLOSED_EYE_X: u32 = 176u32
+
+/// @derived net/minecraft/world/level/block/entity/ConduitBlockEntity
+pub struct Conduit {
+    pub ticks: i64 = 0i64
+    /// Ticks spent awake, which it turns by.
+    pub turned: i64 = 0i64
+    pub awake: bool = false
+    pub hunting: bool = false
+    /// The frame's blocks, as steps from the conduit.
+    pub frame: Vec<(i32, i32, i32)> = []
+}
+
+pub fn is_conduit(state: u16) -> bool { state == CONDUIT_STATES || state == CONDUIT_STATES + 1u16 }
+
+/// Prismarine, its bricks, dark prismarine and sea lanterns.
+priv fn frames_conduit(state: u16) -> bool { (state >= 10_463u16 && state <= 10_465u16) || state == 10_724u16 }
+
+priv fn far(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+/// Whether the conduit at `(x, y, z)` wakes: water all around it and 16 frame blocks. Its frame is left empty without water.
+/// @derived net/minecraft/world/level/block/entity/ConduitBlockEntity.updateShape
+pub fn Conduit.look_around(mut c: Conduit, world: VoxelWorld, x: i32, y: i32, z: i32) {
+    c.frame.clear()
+    c.awake = false
+    c.hunting = false
+    for dx in -1i32..2i32 { for dy in -1i32..2i32 { for dz in -1i32..2i32 {
+        if !holds_water(world.get_block(x + dx, y + dy, z + dz)) { return }
+    } } }
+    for dx in -2i32..3i32 { for dy in -2i32..3i32 { for dz in -2i32..3i32 {
+        let (ax, ay, az) = (far(dx), far(dy), far(dz))
+        if ax <= 1 && ay <= 1 && az <= 1 { continue }
+        let on_ring = (dx == 0 && (ay == 2 || az == 2)) || (dy == 0 && (ax == 2 || az == 2)) || (dz == 0 && (ax == 2 || ay == 2))
+        if on_ring && frames_conduit(world.get_block(x + dx, y + dy, z + dz)) { c.frame.push((dx, dy, dz)) }
+    } } }
+    c.awake = c.frame.len() >= 16u64
+    c.hunting = c.frame.len() >= 42u64
+}
+
+/// Every conduit in the loaded sections, keeping what is known of those seen before.
+priv fn VoxelWorld.find_conduits(mut world: VoxelWorld) {
+    let found: Map<u64, Conduit> = Map.new()
+    let keys = world.sections.keys_view()
+    for i in 0u64..keys.len() {
+        let sk = keys[i]
+        let .Some(sec) = world.sections.get_view(sk) else { continue }
+        let any = if sec.pal_bits == 0u8 { is_conduit(sec.fill_block) } else { sec.pal_bits == 16u8 }
+        for p in 0u64..sec.palette.len() { if is_conduit(sec.palette[p]) { any = true } }
+        if !any { continue }
+        for c in 0u64..CHUNK_VOLUME {
+            if !is_conduit(sec.get_idx(c)) { continue }
+            let at = mc_pack_block_pos_1211(sk.cx * 16 + (c & 15u64).to_i32(), sk.sy * 16 + (c >> 8u64).to_i32(), sk.cz * 16 + ((c >> 4u64) & 15u64).to_i32())
+            found.insert(at, if world.conduits.lookup(at) is .Some(known) { known.clone() } else { Conduit {} })
+        }
+    }
+    world.conduits = move found
+}
+
+/// @derived net/minecraft/world/level/block/entity/ConduitBlockEntity.clientTick
+pub fn VoxelWorld.tick_conduits(mut world: VoxelWorld) {
+    let looks = world.conduit_clock % 40i64 == 0i64
+    world.conduit_clock += 1i64
+    if looks { world.find_conduits() }
+    if world.conduits.len() == 0u64 { return }
+    let cells: Vec<u64> = []
+    let keys = world.conduits.keys_view()
+    for i in 0u64..keys.len() { cells.push(keys[i]) }
+    for i in 0u64..cells.len() {
+        let .Some(known) = world.conduits.lookup(cells[i]) else { continue }
+        let c = known.clone()
+        c.ticks += 1i64
+        if looks {
+            let (x, y, z) = mc_unpack_block_pos_1211(cells[i])
+            c.look_around(world, x, y, z)
+        }
+        if c.awake { c.turned += 1i64; world.entities_dirty = true }
+        world.conduits.insert(cells[i], move c)
+    }
+}
+
+/// An awake conduit: the cage bobbing and turning, one wind about it and one within, and an eye that faces the camera.
+/// @derived net/minecraft/client/renderer/blockentity/ConduitRenderer.render & createEyeLayer & createWindLayer & createCageLayer
+pub fn emit_awake_conduit(mut verts: Vec<Vertex>, mut inds: Vec<u32>, c: Conduit, part: f32, yaw_deg: f32, pitch_deg: f32, root: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let half = 3.1415927f32
+    let bob = table_sin((c.ticks.to_f32() + part) * 0.1f32) / 2.0f32 + 0.5f32
+    bob = bob * bob + bob
+    let middle = root.mul(Pose4.translation(0.5f32, 0.3f32 + bob * 0.2f32, 0.5f32))
+    let still = root.mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32))
+    let cage = middle.mul(Pose4.rot_axis((c.turned.to_f32() + part) * -0.0375f32, 0.40824828f32, 0.81649655f32, 0.40824828f32))
+    let quads = emit_conduit_box(mut verts, mut inds, cage, -4.0f32, 8.0f32, 8.0f32, 0.0f32, CONDUIT_CAGE_X, sky8, blk8)
+
+    let turn = (c.ticks / 66i64) % 3i64
+    let wind_x = if turn == 1i64 { CONDUIT_TALL_WIND_X } else { CONDUIT_WIND_X }
+    let outer = if turn == 1i64 { still.mul(Pose4.rot_x(half / 2.0f32)) } else if turn == 2i64 { still.mul(Pose4.rot_z(half / 2.0f32)) } else { still }
+    quads += emit_conduit_box(mut verts, mut inds, outer, -8.0f32, 16.0f32, 16.0f32, 0.0f32, wind_x, sky8, blk8)
+    let inner = still.mul(Pose4.scaling(0.875f32, 0.875f32, 0.875f32)).mul(Pose4.rot_x(half)).mul(Pose4.rot_z(half))
+    quads += emit_conduit_box(mut verts, mut inds, inner, -8.0f32, 16.0f32, 16.0f32, 0.0f32, wind_x, sky8, blk8)
+
+    let eye = middle.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.rot_y(-yaw_deg * DEG)).mul(Pose4.rot_x(pitch_deg * DEG)).mul(Pose4.rot_z(half))
+        .mul(Pose4.scaling(1.3333334f32, 1.3333334f32, 1.3333334f32))
+    quads + emit_conduit_box(mut verts, mut inds, eye, -4.0f32, 8.0f32, 0.0f32, 0.01f32, if c.hunting { CONDUIT_OPEN_EYE_X } else { CONDUIT_CLOSED_EYE_X }, sky8, blk8)
+}
+
+/// Loads the pictures of an awake conduit. The winds are strips of 64 by 32 frames, moved on a tile at a time.
+/// @derived assets/minecraft/textures/entity/conduit
+pub fn DynamicAtlasPacker.load_conduit(mut packer: DynamicAtlasPacker, archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>) {
+    let total = packer.pixels.len()
+    let stills: [(str, u32, u32); 3] = [("cage", CONDUIT_CAGE_X, 32u32), ("open_eye", CONDUIT_OPEN_EYE_X, 16u32), ("closed_eye", CONDUIT_CLOSED_EYE_X, 16u32)]
+    for i in 0u64..3u64 {
+        let (name, x, w) = stills[i]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/conduit/${name}.png") is .Some(img) {
+            blit_sprite_exact(mut packer.pixels.items.slice_mut(0u64, total), x, CONDUIT_ROW, w, 16u32, img)
+        }
+    }
+    let winds: [(str, u32); 2] = [("wind", CONDUIT_WIND_X), ("wind_vertical", CONDUIT_TALL_WIND_X)]
+    for i in 0u64..2u64 {
+        let (name, x) = winds[i]
+        let path = "assets/minecraft/textures/entity/conduit/${name}.png"
+        let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, path) else { continue }
+        if img.w != 64u32 || img.h < 32u32 { continue }
+        let count = img.h / 32u32
+        png_buf.clear()
+        let .Ok(_n) = (try archive.bytes_into("${path}.mcmeta", opts, mut scratch, mut png_buf)) else { continue }
+        let .Some(anim) = parse_mcmeta_animation(png_buf.view_of(), count) else { continue }
+        let ticks: u32 = 0u32
+        for k in 0u64..anim.seq_times.len() { ticks += anim.seq_times[k] }
+        for t in 0u32..8u32 {
+            let frames: Vec<Vec<u8>> = Vec.with_capacity(count.to_u64())
+            for f in 0u32..count {
+                let out: Vec<u8> = Vec.with_capacity(1_024u64)
+                for y in 0u32..16u32 {
+                    let from = ((f * 32u32 + t / 4u32 * 16u32 + y) * 64u32 + t % 4u32 * 16u32).to_u64() * 4u64
+                    for b in 0u64..64u64 { out.push(img.pixels[from + b]) }
+                }
+                frames.push(move out)
+            }
+            let tile = (CONDUIT_ROW / 16u32 + t / 4u32) * ATLAS_TILES_PER_ROW + x / 16u32 + t % 4u32
+            blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), tile, frames[0u64].view_of())
+            packer.animated_tiles.push(AnimatedTile {
+                tile_id: tile, name: "entity/conduit/${name}", frames_rgba: frames, seq_frames: anim.seq_frames.clone(), seq_times: anim.seq_times.clone(),
+                total_ticks: ticks, interpolate: anim.interpolate,
+            })
+        }
+    }
+}
