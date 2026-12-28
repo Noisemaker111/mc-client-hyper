@@ -1,0 +1,230 @@
+/// Signs, hanging signs, shulker boxes, beds and chests: vanilla's own models, drawn from their own sheets.
+namespace voxel_client
+
+priv const SIGN_WOODS: [str; 11] = ["oak", "spruce", "birch", "acacia", "cherry", "jungle", "dark_oak", "crimson", "warped", "mangrove", "bamboo"]
+priv const DYE_NAMES: [str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+priv const CHEST_SHEETS: [str; 7] = ["normal", "normal_left", "normal_right", "trapped", "trapped_left", "trapped_right", "ender"]
+
+// 64x64 sheets: the sixteen beds, the seventeen shulkers (undyed first), then the seven chests.
+priv const BED_SHEET: u32 = 0u32
+priv const SHULKER_SHEET: u32 = 16u32
+priv const CHEST_SHEET: u32 = 33u32
+priv const HANGING_SIGN_SHEET: u32 = 11u32
+
+/// Where 64x64 sheet `i` sits in the atlas.
+priv fn tall_sheet(i: u32) -> (u32, u32) {
+    if i < 36u32 { return (448u32 + (i % 9u32) * 64u32, 2_624u32 + (i / 9u32) * 64u32) }
+    (128u32 + (i - 36u32) * 64u32, 3_264u32)
+}
+
+/// Where 64x32 sheet `j` sits: the eleven signs, then the eleven hanging signs.
+priv fn wide_sheet(j: u32) -> (u32, u32) {
+    if j < 20u32 { return (384u32 + (j % 10u32) * 64u32, 3_264u32 + (j / 10u32) * 32u32) }
+    (896u32 + (j - 20u32) * 64u32, 2_912u32)
+}
+
+priv fn name_index(names: [str], name: str) -> u32 {
+    for i in 0u64..names.len() { if names[i] == name { return i.to_u32() } }
+    0u32
+}
+
+priv fn blit_block_entity_sheet(
+    archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>,
+    mut pixels: [u8], path: str, at: (u32, u32), h: u32,
+) -> u64 {
+    if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/${path}.png") is .Some(img) {
+        blit_sprite_exact(mut pixels, at.0, at.1, 64u32, h, img)
+        return 1u64
+    }
+    0u64
+}
+
+pub fn blit_block_entity_sheets(
+    archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>,
+    mut pixels: [u8], mut loaded: u64,
+) {
+    for i in 0u64..11u64 {
+        let j = i.to_u32()
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "signs/${SIGN_WOODS[i]}", wide_sheet(j), 32u32)
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "signs/hanging/${SIGN_WOODS[i]}", wide_sheet(HANGING_SIGN_SHEET + j), 32u32)
+    }
+    loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "shulker/shulker", tall_sheet(SHULKER_SHEET), 64u32)
+    for i in 0u64..16u64 {
+        let d = i.to_u32()
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "bed/${DYE_NAMES[i]}", tall_sheet(BED_SHEET + d), 64u32)
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "shulker/shulker_${DYE_NAMES[i]}", tall_sheet(SHULKER_SHEET + 1u32 + d), 64u32)
+    }
+    for i in 0u64..7u64 {
+        loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "chest/${CHEST_SHEETS[i]}", tall_sheet(CHEST_SHEET + i.to_u32()), 64u32)
+    }
+}
+
+/// Whether the block's look comes from one of these renderers, not its block model.
+priv fn drawn_by_renderer(bname: str) -> bool {
+    bname.ends_with("_sign") || bname.ends_with("_bed") || bname == "shulker_box" || bname.ends_with("_shulker_box")
+        || bname == "chest" || bname == "trapped_chest" || bname == "ender_chest"
+}
+
+/// Turns the models of those blocks' states into block entity ones, keeping their elements for outlines and icons.
+pub fn BakedRegistry.mark_renderer_blocks(mut reg: BakedRegistry) {
+    let moved: Map<u16, u16> = Map.new()
+    for s in 0u64..reg.state_to_model.len() {
+        let (bname, _) = vanilla_state_to_name_and_variant(s.to_u16())
+        if !drawn_by_renderer(bname) { continue }
+        let old = reg.state_to_model[s]
+        if moved.lookup(old) is .Some(new) { reg.state_to_model[s] = new; continue }
+        let m = reg.models[old.to_u64()]
+        if m.shape_kind == SHAPE_BLOCK_ENTITY { continue }
+        m.shape_kind = SHAPE_BLOCK_ENTITY
+        let new = reg.models.len().to_u16()
+        reg.models.push(m)
+        moved.insert(old, new)
+        reg.state_to_model[s] = new
+    }
+}
+
+/// `Direction.toYRot` of the horizontal facings in their state order: north, south, west, east.
+priv fn facing_yaw(facing: u16) -> f32 {
+    if facing == 0u16 { 180.0f32 } else if facing == 1u16 { 0.0f32 } else if facing == 2u16 { 90.0f32 } else { 270.0f32 }
+}
+
+priv const DEG: f32 = 0.0174532925f32
+
+priv fn cube(tex_u: f32, tex_v: f32, ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32, inflate: f32) -> CubeDef {
+    CubeDef { tex_u, tex_v, ox, oy, oz, dx, dy, dz, inflate, mirror: false }
+}
+
+priv fn box_part(x: f32, y: f32, z: f32, xr: f32, yr: f32, zr: f32, cube: CubeDef) -> PartDefinition {
+    PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(x, y, z, xr, yr, zr), cubes: [cube] }
+}
+
+priv fn still(move parts: Vec<PartDefinition>) -> LayerDefinition {
+    LayerDefinition { uv_scale: 1.0f32, parts }
+}
+
+/// `SignRenderer`: a board, and a stick under a standing one.
+/// @derived net/minecraft/client/renderer/blockentity/SignRenderer.render & createSignLayer
+priv fn emit_sign(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let on_wall = bname.ends_with("_wall_sign")
+    let wood = bname.replace("_wall_", "_").replace("_sign", "")
+    let yaw = if on_wall { facing_yaw((off / 2u16) % 4u16) } else { ((off / 2u16) % 16u16).to_f32() * 22.5f32 }
+    let pose = root.mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.rot_y(-yaw * DEG))
+    if on_wall { pose = pose.mul(Pose4.translation(0.0f32, -0.3125f32, -0.4375f32)) }
+    pose = pose.mul(Pose4.scaling(0.6666667f32, -0.6666667f32, -0.6666667f32))
+    let parts: Vec<PartDefinition> = [box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(0.0f32, 0.0f32, -12.0f32, -14.0f32, -1.0f32, 24.0f32, 12.0f32, 2.0f32, 0.0f32))]
+    if !on_wall { parts.push(box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(0.0f32, 14.0f32, -1.0f32, -2.0f32, -1.0f32, 2.0f32, 14.0f32, 2.0f32, 0.0f32))) }
+    let (sx, sy) = wide_sheet(name_index(SIGN_WOODS, wood))
+    emit_still_model(mut verts, mut inds, still(move parts), pose, sx, sy, sky8, blk8)
+}
+
+/// `HangingSignRenderer`: the board, the plank of a wall one, and its chains.
+/// @derived net/minecraft/client/renderer/blockentity/HangingSignRenderer.render & createHangingSignLayer
+priv fn emit_hanging_sign(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let on_wall = bname.ends_with("_wall_hanging_sign")
+    let wood = bname.replace("_wall_", "_").replace("_hanging_sign", "")
+    let attached = !on_wall && off < 32u16
+    let yaw = if on_wall { facing_yaw((off / 2u16) % 4u16) } else { ((off / 2u16) % 16u16).to_f32() * 22.5f32 }
+    let pose = root.mul(Pose4.translation(0.5f32, 0.9375f32, 0.5f32)).mul(Pose4.rot_y(-yaw * DEG))
+        .mul(Pose4.translation(0.0f32, -0.3125f32, 0.0f32)).mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
+    let parts: Vec<PartDefinition> = [box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(0.0f32, 12.0f32, -7.0f32, 0.0f32, -1.0f32, 14.0f32, 10.0f32, 2.0f32, 0.0f32))]
+    if on_wall { parts.push(box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(0.0f32, 0.0f32, -8.0f32, -6.0f32, -2.0f32, 16.0f32, 2.0f32, 4.0f32, 0.0f32))) }
+    if attached {
+        parts.push(box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(14.0f32, 6.0f32, -6.0f32, -6.0f32, 0.0f32, 12.0f32, 6.0f32, 0.0f32, 0.0f32)))
+    } else {
+        for side in 0u32..2u32 {
+            let x = if side == 0u32 { -5.0f32 } else { 5.0f32 }
+            parts.push(box_part(x, -6.0f32, 0.0f32, 0.0f32, -0.7853982f32, 0.0f32, cube(0.0f32, 6.0f32, -1.5f32, 0.0f32, 0.0f32, 3.0f32, 6.0f32, 0.0f32, 0.0f32)))
+            parts.push(box_part(x, -6.0f32, 0.0f32, 0.0f32, 0.7853982f32, 0.0f32, cube(6.0f32, 6.0f32, -1.5f32, 0.0f32, 0.0f32, 3.0f32, 6.0f32, 0.0f32, 0.0f32)))
+        }
+    }
+    let (sx, sy) = wide_sheet(HANGING_SIGN_SHEET + name_index(SIGN_WOODS, wood))
+    emit_still_model(mut verts, mut inds, still(move parts), pose, sx, sy, sky8, blk8)
+}
+
+/// `ShulkerBoxRenderer`: base and lid turned to face out of the side the box opens to.
+/// @derived net/minecraft/client/renderer/blockentity/ShulkerBoxRenderer.render & ShulkerModel.createBodyLayer
+priv fn emit_shulker_box(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, open: f32, sky8: u8, blk8: u8) -> u64 {
+    let quarter = 1.5707964f32
+    // `Direction.getRotation` for north, east, south, west, up and down.
+    let turn = if off == 0u16 {
+        Pose4.rot_x(quarter).mul(Pose4.rot_z(2.0f32 * quarter))
+    } else if off == 1u16 {
+        Pose4.rot_x(quarter).mul(Pose4.rot_z(-quarter))
+    } else if off == 2u16 {
+        Pose4.rot_x(quarter)
+    } else if off == 3u16 {
+        Pose4.rot_x(quarter).mul(Pose4.rot_z(quarter))
+    } else if off == 5u16 {
+        Pose4.rot_x(2.0f32 * quarter)
+    } else {
+        Pose4.identity()
+    }
+    let pose = root.mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.scaling(0.9995f32, 0.9995f32, 0.9995f32))
+        .mul(turn).mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32)).mul(Pose4.translation(0.0f32, -1.0f32, 0.0f32))
+    let layer = still([
+        box_part(0.0f32, 24.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(0.0f32, 28.0f32, -8.0f32, -8.0f32, -8.0f32, 16.0f32, 8.0f32, 16.0f32, 0.0f32)),
+        box_part(0.0f32, 24.0f32 - open * 8.0f32, 0.0f32, 0.0f32, 270.0f32 * open * DEG, 0.0f32, cube(0.0f32, 0.0f32, -8.0f32, -16.0f32, -8.0f32, 16.0f32, 12.0f32, 16.0f32, 0.0f32)),
+    ])
+    let colour = bname.replace("_shulker_box", "")
+    let sheet = if colour == "shulker_box" { SHULKER_SHEET } else { SHULKER_SHEET + 1u32 + name_index(DYE_NAMES, colour) }
+    let (sx, sy) = tall_sheet(sheet)
+    emit_still_model(mut verts, mut inds, layer, pose, sx, sy, sky8, blk8)
+}
+
+/// `BedRenderer.renderPiece`: the half this block is, laid flat with its legs.
+/// @derived net/minecraft/client/renderer/blockentity/BedRenderer.renderPiece & createHeadLayer, createFootLayer
+priv fn emit_bed(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let head = off % 2u16 == 0u16
+    let yaw = facing_yaw((off / 4u16) % 4u16)
+    let quarter = 1.5707964f32
+    let pose = root.mul(Pose4.translation(0.0f32, 0.5625f32, 0.0f32)).mul(Pose4.rot_x(quarter))
+        .mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.rot_z((180.0f32 + yaw) * DEG))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let parts: Vec<PartDefinition> = []
+    let main_v = if head { 0.0f32 } else { 22.0f32 }
+    parts.push(box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(0.0f32, main_v, 0.0f32, 0.0f32, 0.0f32, 16.0f32, 16.0f32, 6.0f32, 0.0f32)))
+    if head {
+        parts.push(box_part(0.0f32, 0.0f32, 0.0f32, quarter, 0.0f32, quarter, cube(50.0f32, 6.0f32, 0.0f32, 6.0f32, 0.0f32, 3.0f32, 3.0f32, 3.0f32, 0.0f32)))
+        parts.push(box_part(0.0f32, 0.0f32, 0.0f32, quarter, 0.0f32, 2.0f32 * quarter, cube(50.0f32, 18.0f32, -16.0f32, 6.0f32, 0.0f32, 3.0f32, 3.0f32, 3.0f32, 0.0f32)))
+    } else {
+        parts.push(box_part(0.0f32, 0.0f32, 0.0f32, quarter, 0.0f32, 0.0f32, cube(50.0f32, 0.0f32, 0.0f32, 6.0f32, -16.0f32, 3.0f32, 3.0f32, 3.0f32, 0.0f32)))
+        parts.push(box_part(0.0f32, 0.0f32, 0.0f32, quarter, 0.0f32, 3.0f32 * quarter, cube(50.0f32, 12.0f32, -16.0f32, 6.0f32, -16.0f32, 3.0f32, 3.0f32, 3.0f32, 0.0f32)))
+    }
+    let (sx, sy) = tall_sheet(BED_SHEET + name_index(DYE_NAMES, bname.replace("_bed", "")))
+    emit_still_model(mut verts, mut inds, still(move parts), pose, sx, sy, sky8, blk8)
+}
+
+/// `ChestRenderer`: bottom, lid and lock of a single chest or of this block's half of a double one.
+/// @derived net/minecraft/client/renderer/blockentity/ChestRenderer.render & createSingleBodyLayer, createDoubleBody*Layer
+priv fn emit_chest(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, open: f32, sky8: u8, blk8: u8) -> u64 {
+    let ender = bname == "ender_chest"
+    let per_facing: u16 = if ender { 2u16 } else { 6u16 }
+    let yaw = facing_yaw((off / per_facing) % 4u16)
+    // Single, left, right.
+    let kind: u16 = if ender { 0u16 } else { (off % 6u16) / 2u16 }
+    let x0 = if kind == 1u16 { 0.0f32 } else { 1.0f32 }
+    let width = if kind == 0u16 { 14.0f32 } else { 15.0f32 }
+    let lock_x = if kind == 0u16 { 7.0f32 } else if kind == 1u16 { 0.0f32 } else { 15.0f32 }
+    let lock_w = if kind == 0u16 { 2.0f32 } else { 1.0f32 }
+    let eased = 1.0f32 - (1.0f32 - open) * (1.0f32 - open) * (1.0f32 - open)
+    let lid_rot = -eased * 1.5707964f32
+    let layer = still([
+        box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(0.0f32, 19.0f32, x0, 0.0f32, 1.0f32, width, 10.0f32, 14.0f32, 0.0f32)),
+        box_part(0.0f32, 9.0f32, 1.0f32, lid_rot, 0.0f32, 0.0f32, cube(0.0f32, 0.0f32, x0, 0.0f32, 0.0f32, width, 5.0f32, 14.0f32, 0.0f32)),
+        box_part(0.0f32, 9.0f32, 1.0f32, lid_rot, 0.0f32, 0.0f32, cube(0.0f32, 0.0f32, lock_x, -2.0f32, 14.0f32, lock_w, 4.0f32, 1.0f32, 0.0f32)),
+    ])
+    let pose = root.mul(Pose4.translation(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.rot_y(-yaw * DEG)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let sheet: u32 = if ender { 6u32 } else { (if bname == "trapped_chest" { 3u32 } else { 0u32 }) + kind.to_u32() }
+    let (sx, sy) = tall_sheet(CHEST_SHEET + sheet)
+    emit_still_model(mut verts, mut inds, layer, pose, sx, sy, sky8, blk8)
+}
+
+/// Draws the block if one of these renderers owns it; `off` is its state counted from the block's first.
+pub fn emit_renderer_block(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, open: f32, sky8: u8, blk8: u8) -> Option<u64> {
+    if bname.ends_with("_hanging_sign") { return .Some(emit_hanging_sign(mut verts, mut inds, bname, off, root, sky8, blk8)) }
+    if bname.ends_with("_sign") { return .Some(emit_sign(mut verts, mut inds, bname, off, root, sky8, blk8)) }
+    if bname.ends_with("_bed") { return .Some(emit_bed(mut verts, mut inds, bname, off, root, sky8, blk8)) }
+    if bname == "shulker_box" || bname.ends_with("_shulker_box") { return .Some(emit_shulker_box(mut verts, mut inds, bname, off, root, open, sky8, blk8)) }
+    if bname == "chest" || bname == "trapped_chest" || bname == "ender_chest" { return .Some(emit_chest(mut verts, mut inds, bname, off, root, open, sky8, blk8)) }
+    .None
+}
