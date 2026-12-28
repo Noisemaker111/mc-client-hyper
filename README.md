@@ -34,4 +34,4 @@ Written by the merge queue from the locked scorer's own output at [`cd760f82b`](
 
 Trunk is missing, and still expected to have:
 
-- ui.MerchantScreen: merchant at level 1/container/villager/trade_arrow_out_of_stock 1, since a merge that is being looked for
+- ui.MerchantScreen: merchant at level 1/container/villager/trade_arrow_out_of_stock 1, since #518
