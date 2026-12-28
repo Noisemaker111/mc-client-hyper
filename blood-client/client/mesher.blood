@@ -1,6 +1,6 @@
 /// 3-pass (Opaque + Cutout + Translucent) Minecraft 1.21.1 voxel mesher driven directly
 /// by `BakedRegistry` (parsed from real Mojang `blockstates/*.json` + `models/block/*.json`):
-///   - Greedy-merged opaque full cubes with smooth 5x5 cross-chunk biome tinting,
+///   - Greedy-merged opaque full cubes with cross-chunk biome tints mixed over the chosen blend,
 ///     4-neighbor SkyLight/BlockLight + AO, and smooth-tinted `grass_block` side overlays
 ///   - Cutout pass for Fancy leaves, glass, cross-quad vegetation, angled wall torches, doors,
 ///     fences, glass panes, iron bars, and fire
@@ -14,7 +14,7 @@ pub const TILE_CLOUD_SENTINEL: u32 = 0xffff_fffeu32
 
 /// 32-byte GPU vertex layout matching the WGSL shader vertex buffer layout.
 /// `packed_color` bit layout:
-///   - bits 0..7:   tint R (0..255, smooth 5x5 biome tint or 255 for untinted)
+///   - bits 0..7:   tint R (0..255, smooth biome tint or 255 for untinted)
 ///   - bits 8..15:  tint G (0..255)
 ///   - bits 16..23: tint B (0..255)
 ///   - bits 24..31: shade_ao (0..255 = directional shade * AO)
@@ -847,7 +847,7 @@ priv fn side_corners(dir: u32, lo: (f32, f32, f32), hi: (f32, f32, f32)) -> [(f3
 priv fn near_equal(a: f32, b: f32) -> bool { (a - b).abs() < 0.00001f32 }
 
 /// Emits one Mojang JSON `BakedElement` cuboid with full element-level & blockstate `(x, y)`
-/// 3D rotations, rotated culling/lighting normals, and smooth 5x5 biome tinting!
+/// 3D rotations, rotated culling/lighting normals, and smooth biome tinting!
 /// @derived net/minecraft/client/renderer/block/model/FaceBakery.bakeQuad & net/minecraft/world/level/block/IronBarsBlock.skipRendering
 priv fn emit_baked_element(
     job: SectionMeshJob,
@@ -1159,7 +1159,8 @@ pub fn append_world_block_model(
     chunk.set(cell.0, cell.1, cell.2, state)
     let job = SectionMeshJob.alone(chunk)
     job.key = key
-    job.biomes = [world.get_biome_at(at.0, at.1, at.2)]
+    job.blend = world.video.blend.to_i64()
+    if reg.model_for_state(state).tint_mode != TINT_NONE { job.biomes = build_job_biomes(world.sections, key, world.biome_zoom_seed, job.blend) }
     let meshes = mesh_section_job(job, reg)
     // The block itself keeps its place among its neighbours, which only its shade is asked of.
     job.loaded = 511u32
@@ -1197,7 +1198,7 @@ pub fn append_world_block_model(
                 let c = k
                 for e in 0u64..4u64 { if near_equal(ends[e].0, quad[k].0) && near_equal(ends[e].1, quad[k].1) && near_equal(ends[e].2, quad[k].2) { c = e } }
                 let s = shades[c]
-                let (sky8, blk8) = if glow == 0u8 {
+                let (sky8, blk8) = if glow == 0u8 && world.video.smooth {
                     v.packed_color = (v.packed_color & 0x00ff_ffffu32) | (((v.packed_color >> 24u32).to_f32() * s.brightness + 0.5f32).to_u32() << 24u32)
                     (light_units_to_u8(s.sky), light_units_to_u8(s.blk))
                 } else {
@@ -1216,7 +1217,7 @@ pub fn append_world_block_model(
 }
 
 /// Meshes one `SectionMeshJob` into 3 separate GPU passes (`opaque`, `cutout`, `translucent`)
-/// in world-space coordinates `(cx*16, sy*16, cz*16)` with smooth 5x5 biome blending,
+/// in world-space coordinates `(cx*16, sy*16, cz*16)` with smooth biome blending,
 /// smooth SkyLight/BlockLight + AO, rotated variants, and multipart models!
 pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshes {
     let ox: f32 = (job.key.cx * 16).to_f32()
@@ -1324,8 +1325,8 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     if m.render_pass == PASS_CUTOUT { cut_raw += 1u64 } else if m.render_pass == PASS_TRANSLUCENT { tr_raw += 1u64 } else { op_raw += 1u64 }
                     let tile = m.face_tile(face_dir)
 
-                    // For 2-layer grass_block: top face uses smooth 5x5 biome tint; base side is untinted dirt
-                    // while `overlay_side_tile` emits a smooth 5x5 biome-tinted grass lip in the Cutout pass!
+                    // For 2-layer grass_block: top face uses smooth biome tint; base side is untinted dirt
+                    // while `overlay_side_tile` emits a smooth biome-tinted grass lip in the Cutout pass!
                     let face_tint_mode = if m.overlay_side_tile != 0u32 {
                         if face_dir == 0u32 { m.tint_mode } else { TINT_NONE }
                     } else {
