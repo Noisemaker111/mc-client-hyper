@@ -18,6 +18,8 @@ pub const S2C_BLOCK_UPDATE: i32 = 0x09
 pub const S2C_BOSS_EVENT: i32 = 0x0a
 pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
 pub const S2C_CHUNK_BATCH_START: i32 = 0x0d
+pub const S2C_START_CONFIGURATION: i32 = 0x69
+pub const C2S_CONFIGURATION_ACKNOWLEDGED: i32 = 0x0c
 pub const S2C_CONTAINER_CLOSE: i32 = 0x12
 pub const S2C_CONTAINER_SET_CONTENT: i32 = 0x13
 pub const S2C_CONTAINER_SET_DATA: i32 = 0x14
@@ -4162,6 +4164,21 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             }
             if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
         }
+    } else if packet_id == S2C_START_CONFIGURATION {
+        // The server takes the client out of the world to configure it again, as a proxy does between servers: the
+        // answer is the last thing said in play, and the world goes with it.
+        // @derived net/minecraft/client/multiplayer/ClientPacketListener.handleConfigurationStart
+        let empty: [u8] = []
+        queue_packet(mut conn.tx, C2S_CONFIGURATION_ACKNOWLEDGED, empty, conn.threshold, mut conn.packets_out)
+        conn.phase = ClientPhase.Config
+        conn.respawn_count += 1u64
+        conn.chunks_received = 0u64
+        conn.got_pos = false
+        conn.pos_synced_from_server = false
+        conn.container.close()
+        conn.boss_bar.active = false
+        conn.boss_bar.extra_bars.clear()
+        world.reset_for_dimension(conn.dimension)
     } else if packet_id == S2C_RESPAWN {
         if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk, seed)) {
             conn.dimension = new_dim
