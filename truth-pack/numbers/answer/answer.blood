@@ -745,6 +745,93 @@ priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRe
     }
 }
 
+priv fn Question.double(mut q: Question) -> f64 {
+    let hi = q.int().to_u32().to_u64()
+    let lo = q.int().to_u32().to_u64()
+    f64.from_bits((hi << 32u32) | lo)
+}
+
+priv fn write_text(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    out.push_byte((b.len() & 255u64).to_u8())
+    out.push_byte((b.len() >> 8u32).to_u8())
+    out.push_bytes(b)
+}
+
+/// What is heard, tick by tick, of the air, the water and the music of each asked place: `Ambience.tick`, `Ambience.heard`,
+/// `situational_music` and `MusicManager.tick`, as `Soundscape.tick` calls them. A piece of music lasts as long as asked.
+priv fn answer_sounds(mut q: Question, mut out: std.bytes.Bytes, jar: str) needs { std.sys.Fs } {
+    let biomes = load_biome_sounds(jar)
+    let cases = q.int()
+    for _ in 0..cases {
+        let seed = q.int().to_u64()
+        let spectator = q.byte() == 1u8
+        let lasts = q.int()
+        let parts = q.byte()
+        let ambience = Ambience { dice: JavaRandom.seeded(seed) }
+        let music = MusicManager { dice: JavaRandom.seeded(seed + 1u64) }
+        let said = std.bytes.Bytes.new()
+        let events: u32 = 0u32
+        let tick = 0
+        let since = 0
+        let before: Vec<(str, f32)> = []
+        for _ in 0u8..parts {
+            let ticks = q.int()
+            let wire = q.byte()
+            let place = q.byte()
+            let light = q.byte()
+            let how = q.byte()
+            let x = q.double(); let y = q.double(); let z = q.double(); let eye_y = q.double()
+            let kind = if wire == 255u8 { BIOME_PLAINS } else { vanilla_biome_kind_for_wire_id(wire.to_i32()) }
+            let world = VoxelWorld.new()
+            let air = Chunk.new_empty()
+            for ay in 0i64..16i64 { for az in 0i64..16i64 { for ax in 0i64..16i64 { air.set_sky_light(ax, ay, az, light >> 4u8); air.set_block_light(ax, ay, az, light & 15u8) } } }
+            let (cx, cy, cz) = (std.f64.floor(x / 16.0).to_i32(), std.f64.floor(eye_y / 16.0).to_i32(), std.f64.floor(z / 16.0).to_i32())
+            for dx in -1i32..2i32 { for dy in -1i32..2i32 { for dz in -1i32..2i32 { world.sections.insert(SectionKey { cx: cx + dx, sy: cy + dy, cz: cz + dz }, air.clone()) } } }
+            let moment = AmbientMoment { x, y, z, eye_y, under_water: (how & 1u8) != 0u8, column: how >> 4u8, spectator }
+            for _ in 0..ticks {
+                if wire != 255u8 {
+                    let cues: Vec<SoundCue> = []
+                    ambience.tick(moment, kind.to_i32(), biomes[kind.to_u64()], world, mut cues)
+                    for i in 0u64..cues.len() {
+                        let c = cues[i]
+                        said.push_u32_le(tick.to_u32()); said.push_byte(0u8)
+                        write_text(mut said, c.name)
+                        said.push_byte(c.source); said.push_byte(if c.relative { 1u8 } else { 0u8 })
+                        for v in [c.x, c.y, c.z] { said.push_u32_le((v.to_bits() & 4_294_967_295u64).to_u32()); said.push_u32_le((v.to_bits() >> 32u32).to_u32()) }
+                        said.push_u32_le(c.volume.to_bits()); said.push_u32_le(c.pitch.to_bits())
+                        events += 1u32
+                    }
+                }
+                let situation = MusicSituation {
+                    menu: wire == 255u8, dimension: if place == 1u8 { DIM_NETHER } else if place == 2u8 { DIM_END } else { DIM_OVERWORLD },
+                    boss_music: (how & 4u8) != 0u8, under_water: moment.under_water, creative: (how & 2u8) != 0u8,
+                    playing_under_water: music.current == "music.under_water",
+                }
+                let step = music.tick(situational_music(situation, biomes[kind.to_u64()]), !music.current.is_empty() && tick - since < lasts)
+                if !step.stop.is_empty() { said.push_u32_le(tick.to_u32()); said.push_byte(1u8); write_text(mut said, step.stop); events += 1u32 }
+                if !step.play.is_empty() { said.push_u32_le(tick.to_u32()); said.push_byte(2u8); write_text(mut said, step.play); events += 1u32; since = tick }
+                let now: Vec<(str, f32)> = []
+                if wire != 255u8 {
+                    let heard = ambience.heard()
+                    for i in 0u64..heard.len() { if heard[i].1 > 0.0f32 { now.push((heard[i].0.clone(), heard[i].1)) } }
+                }
+                let same = now.len() == before.len()
+                if same { for i in 0u64..now.len() { if now[i].0 != before[i].0 || now[i].1 != before[i].1 { same = false } } }
+                if !same {
+                    said.push_u32_le(tick.to_u32()); said.push_byte(3u8); said.push_byte(now.len().to_u8())
+                    for i in 0u64..now.len() { write_text(mut said, now[i].0); said.push_u32_le(now[i].1.to_bits()) }
+                    events += 1u32
+                    before = move now
+                }
+                tick += 1
+            }
+        }
+        out.push_u32_le(events)
+        out.push_bytes(std.bytes.Bytes.into_vec(move said).view_of())
+    }
+}
+
 /// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
 pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
@@ -771,6 +858,8 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
         answer_weather(mut q, mut out, reg, packer)
     } else if args[2u64] == "rainfall" {
         answer_rainfall(mut q, mut out, reg)
+    } else if args[2u64] == "sounds" {
+        answer_sounds(mut q, mut out, args[1u64])
     } else if args[2u64] == "clouds" {
         answer_clouds(mut q, mut out, packer)
     } else {
