@@ -84,20 +84,20 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
       }
       if (!again && (Math.abs(t.sky - q.sky) > LIGHT || Math.abs(t.blk - q.blk) > LIGHT)) wrong("light", `light differs (${t.from})`, `sky ${t.sky} block ${t.blk}, ours sky ${Math.round(q.sky)} block ${Math.round(q.blk)}`);
     }
-    // With nothing in the right place there is no colour and no light to praise.
-    const matched = visible.length - left.length;
-    if (visible.length > 0 && matched === 0) for (const check of ["colour", "light"]) wrong(check, `quad in the wrong place (${left[0]!.from})`, "no quad is where vanilla's is");
     const at = steps && left.length > 0 ? firstWrong(steps[nthCase]!, theirs, own,
       (i) => own.some((q) => q.seen && corners(theirs[i]!.pos, q.pos)), (i) => own[i]!.used === true,
       (i, pos, k) => { const map = corners(pos, own[k]!.pos, 0.012); return map && difference(theirs[i]!, own[k]!, map); }) : null;
     const spare = drawn.filter((q) => !q.used);
+    // A quad that is not where vanilla's is has no colour and no light to praise: those wait for the same cause.
+    const untold = new Set(["colour", "light"]);
+    const lost = (t: Quad, what: string, detail: string) => { wrong("shape", what, detail); for (const check of untold) if (check === "light" || t.known) { untold.delete(check); wrong(check, what, `cannot be told: ${detail}`); } };
     for (const t of left) {
       const first = at?.get(theirs.indexOf(t));
-      if (first) { for (const k of first.ours) own[k]!.used = true; wrong("shape", first.cause, first.detail); continue; }
+      if (first) { for (const k of first.ours) own[k]!.used = true; lost(t, first.cause, first.detail); continue; }
       let near: Quad | null = null, by = 1.2;
       for (const q of spare) { if (q.used) continue; const d = apart(t, q); if (d < by) { by = d; near = q; } }
-      if (near) { near.used = true; wrong("shape", `quad in the wrong place (${t.from})`, `${t.texture} ${show(t.pos)}, ours ${show(near.pos)}`); }
-      else wrong("shape", `quad missing (${t.from})`, `${t.texture} ${show(t.pos)}`);
+      if (near) { near.used = true; lost(t, `quad in the wrong place (${t.from})`, `${t.texture} ${show(t.pos)}, ours ${show(near.pos)}`); }
+      else lost(t, `quad missing (${t.from})`, `${t.texture} ${show(t.pos)}`);
     }
     // What a block's own model draws is asked with the blocks.
     if (!renderer.endsWith("beside its model")) for (const q of spare) if (!q.used) wrong("shape", `quad vanilla does not draw (${renderer})`, `${show(q.pos)} ${shown(q)}`);
@@ -175,7 +175,9 @@ function* clientQuads(o: Reader): Generator<Quad> {
 /** A cutout pixel is there or it is not; only a blended one keeps its alpha. */
 function finish(q: Quad, least: number) {
   const p = q.pos;
-  const flat = Math.hypot(...cross(sub(p, 1, 0), sub(p, 2, 0))) + Math.hypot(...cross(sub(p, 2, 0), sub(p, 3, 0))) < 1e-6;
+  // The sides of a wing or a fin with no thickness: corners are written to 1/1024 of a block, so they can come out one step wide.
+  const longest = Math.max(...[[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3]].map(([a, b]) => Math.hypot(...sub(p, a!, b!))));
+  const flat = Math.hypot(...cross(sub(p, 1, 0), sub(p, 2, 0))) + Math.hypot(...cross(sub(p, 2, 0), sub(p, 3, 0))) < Math.max(1e-6, (2 * 1.8 * longest) / 1024);
   for (let i = 3; i < 64; i += 4) {
     if (!q.blended) q.look[i] = q.look[i]! / 255 < least ? 0 : 255;
     if (q.look[i]! > 3 && !flat) q.seen = true;

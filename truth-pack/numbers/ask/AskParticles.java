@@ -35,7 +35,7 @@ final class AskParticles {
     static final class Corners implements VertexConsumer {
         final List<float[]> at = new ArrayList<>(); int colour = -1;
         @Override public VertexConsumer addVertex(float x, float y, float z) { at.add(new float[] { x, y, z, 0, 0 }); return this; }
-        @Override public VertexConsumer setColor(int r, int g, int b, int a) { colour = a << 24 | r << 16 | g << 8 | b; return this; }
+        @Override public VertexConsumer setColor(int r, int g, int b, int a) { colour = (a & 255) << 24 | (r & 255) << 16 | (g & 255) << 8 | b & 255; return this; } // a byte each, as in the game's own buffer
         @Override public VertexConsumer setUv(float u, float v) { float[] p = at.getLast(); p[3] = u; p[4] = v; return this; }
         @Override public VertexConsumer setUv1(int u, int v) { return this; }
         @Override public VertexConsumer setUv2(int u, int v) { return this; }

@@ -100,6 +100,6 @@ export function compareSlots(said: Buffer, answered: Buffer, report: Report, ope
     if (empty) { for (const check of ["outline", "colour"]) report.wrong(`${item}/${check}`, `not drawn at all, ${kind}`, item, "the slot is empty"); continue; }
     if ((gone + extra) / points > WRONG) report.wrong(`${item}/outline`, `the wrong outline, ${kind}`, item, `${share(gone)} missing, ${share(extra)} too much`);
     if (off / points > WRONG) report.wrong(`${item}/colour`, `the wrong colours, ${kind}`, item, `${share(off)} of it, ${first}`);
-    else if (gone / points > 0.5) report.wrong(`${item}/colour`, `the wrong outline, ${kind}`, item, "most of it is not there to have a colour");
+    else if (gone / points > WRONG) report.wrong(`${item}/colour`, `the wrong outline, ${kind}`, item, `${share(gone)} of it is not there to have a colour`);
   }
 }
