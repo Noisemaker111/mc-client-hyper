@@ -129,3 +129,155 @@ pub fn emit_bogged_mushrooms(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root: P
     }
     render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_BOGGED_X, ENTITY_SHEET_BOGGED_Y, 64u32, 32u32), sky8, blk8)
 }
+
+/// `LegacyRandomSource.next`: the next state and its top `bits` bits.
+priv fn java_next(seed: u64, bits: u64) -> (u64, u64) {
+    let next = (seed.wrapping_mul(25214903917u64).wrapping_add(11u64)) & 281474976710655u64
+    (next, next >> (48u64 - bits))
+}
+
+/// `LegacyRandomSource.nextInt(bound)`.
+priv fn java_next_int(seed: u64, bound: u64) -> (u64, u64) {
+    let (s, r) = java_next(seed, 31u64)
+    if (bound & (bound - 1u64)) == 0u64 { return (s, (bound * r) >> 31u64) }
+    let state = s
+    let drawn = r
+    while drawn - drawn % bound + (bound - 1u64) >= 2147483648u64 {
+        let (again, more) = java_next(state, 31u64)
+        state = again
+        drawn = more
+    }
+    (state, drawn % bound)
+}
+
+priv fn java_next_float(seed: u64) -> (u64, f32) {
+    let (s, r) = java_next(seed, 24u64)
+    (s, r.to_u32().to_f32() * 0.000000059604645f32)
+}
+
+/// One flat quad of a stuck thing: `corners` in the arrow's own space, shaded by the normal vanilla gives it, which
+/// `across` (two edges whose cross product is that normal) stands for.
+priv fn stuck_quad(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, corners: [(f32, f32, f32); 4], uvs: [(f32, f32); 4], across: [(f32, f32, f32); 2], sx: u32, sy: u32, size: f32, sky8: u8, blk8: u8) {
+    let o = pose.transform_pt(0.0f32, 0.0f32, 0.0f32)
+    let a = pose.transform_pt(across[0u64].0, across[0u64].1, across[0u64].2)
+    let b = pose.transform_pt(across[1u64].0, across[1u64].1, across[1u64].2)
+    let col = pack_vertex_color(255u8, 255u8, 255u8, vanilla_entity_mix_light_f32(o, a, b))
+    let meta = pack_vertex_meta_uv(0u32, PASS_CUTOUT, UV_MODE_RAW_ATLAS, sky8, blk8)
+    let base = verts.len().to_u32()
+    for k in 0u64..4u64 {
+        let c = pose.transform_pt(corners[k].0, corners[k].1, corners[k].2)
+        let u = (sx.to_f32() + uvs[k].0 * size) / ATLAS_WIDTH.to_f32()
+        let v = (sy.to_f32() + uvs[k].1 * size) / ATLAS_HEIGHT.to_f32()
+        verts.push(Vertex { x: c.0, y: c.1, z: c.2, u, v, tile_id: 0u32, packed_color: col, packed_meta: meta })
+    }
+    inds.push(base); inds.push(base + 1u32); inds.push(base + 2u32)
+    inds.push(base); inds.push(base + 2u32); inds.push(base + 3u32)
+}
+
+/// `ArrowRenderer.render` from where the arrow sits: two crossed end quads and four flights.
+/// @derived net/minecraft/client/renderer/entity/ArrowRenderer.render
+priv fn stuck_arrow(mut verts: Vec<Vertex>, mut inds: Vec<u32>, at: Pose4, yaw: f32, pitch: f32, sky8: u8, blk8: u8) -> u64 {
+    let d2r: f32 = 0.0174532925f32
+    let pose = at.mul(Pose4.rot_y((yaw - 90.0f32) * d2r)).mul(Pose4.rot_z(pitch * d2r)).mul(Pose4.rot_x(45.0f32 * d2r))
+        .mul(Pose4.scaling(0.05625f32, 0.05625f32, 0.05625f32)).mul(Pose4.translation(-4.0f32, 0.0f32, 0.0f32))
+    let near: [(f32, f32, f32); 2] = [(0.0f32, 0.0f32, 1.0f32), (0.0f32, 1.0f32, 0.0f32)]
+    stuck_quad(mut verts, mut inds, pose,
+        [(-7.0f32, -2.0f32, -2.0f32), (-7.0f32, -2.0f32, 2.0f32), (-7.0f32, 2.0f32, 2.0f32), (-7.0f32, 2.0f32, -2.0f32)],
+        [(0.0f32, 0.15625f32), (0.15625f32, 0.15625f32), (0.15625f32, 0.3125f32), (0.0f32, 0.3125f32)],
+        near, ENTITY_SHEET_ARROW_X, ENTITY_SHEET_ARROW_Y, 32.0f32, sky8, blk8)
+    stuck_quad(mut verts, mut inds, pose,
+        [(-7.0f32, 2.0f32, -2.0f32), (-7.0f32, 2.0f32, 2.0f32), (-7.0f32, -2.0f32, 2.0f32), (-7.0f32, -2.0f32, -2.0f32)],
+        [(0.0f32, 0.15625f32), (0.15625f32, 0.15625f32), (0.15625f32, 0.3125f32), (0.0f32, 0.3125f32)],
+        near, ENTITY_SHEET_ARROW_X, ENTITY_SHEET_ARROW_Y, 32.0f32, sky8, blk8)
+    let turned = pose
+    for _ in 0u64..4u64 {
+        turned = turned.mul(Pose4.rot_x(90.0f32 * d2r))
+        stuck_quad(mut verts, mut inds, turned,
+            [(-8.0f32, -2.0f32, 0.0f32), (8.0f32, -2.0f32, 0.0f32), (8.0f32, 2.0f32, 0.0f32), (-8.0f32, 2.0f32, 0.0f32)],
+            [(0.0f32, 0.0f32), (0.5f32, 0.0f32), (0.5f32, 0.15625f32), (0.0f32, 0.15625f32)],
+            [(1.0f32, 0.0f32, 0.0f32), (0.0f32, 1.0f32, 0.0f32)], ENTITY_SHEET_ARROW_X, ENTITY_SHEET_ARROW_Y, 32.0f32, sky8, blk8)
+    }
+    6u64
+}
+
+/// `BeeStingerLayer.renderStuckItem`: four faces of the sting, all shaded as facing up its own y.
+/// @derived net/minecraft/client/renderer/entity/layers/BeeStingerLayer.renderStuckItem
+priv fn stuck_stinger(mut verts: Vec<Vertex>, mut inds: Vec<u32>, at: Pose4, yaw: f32, pitch: f32, sky8: u8, blk8: u8) -> u64 {
+    let d2r: f32 = 0.0174532925f32
+    let turned = at.mul(Pose4.rot_y((yaw - 90.0f32) * d2r)).mul(Pose4.rot_z(pitch * d2r)).mul(Pose4.rot_x(45.0f32 * d2r))
+        .mul(Pose4.scaling(0.03125f32, 0.03125f32, 0.03125f32)).mul(Pose4.translation(2.5f32, 0.0f32, 0.0f32))
+    for _ in 0u64..4u64 {
+        turned = turned.mul(Pose4.rot_x(90.0f32 * d2r))
+        stuck_quad(mut verts, mut inds, turned,
+            [(-4.5f32, -1.0f32, 0.0f32), (4.5f32, -1.0f32, 0.0f32), (4.5f32, 1.0f32, 0.0f32), (-4.5f32, 1.0f32, 0.0f32)],
+            [(0.0f32, 0.0f32), (0.125f32, 0.0f32), (0.125f32, 0.0625f32), (0.0f32, 0.0625f32)],
+            [(0.0f32, 0.0f32, 1.0f32), (1.0f32, 0.0f32, 1.0f32)], ENTITY_SHEET_BEE_STINGER_X, ENTITY_SHEET_BEE_STINGER_Y, 16.0f32, sky8, blk8)
+    }
+    4u64
+}
+
+/// `StuckInBodyLayer` on a player: each arrow or sting at a point of a part's box, both drawn by a random seeded with
+/// the entity's id, so it stays where it is as the limb moves.
+/// @derived net/minecraft/client/renderer/entity/layers/StuckInBodyLayer.render & PlayerModel.getRandomModelPart
+pub fn emit_stuck_in_body(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, root: Pose4, anim: MobAnimPose, sky8: u8, blk8: u8) -> u64 {
+    if ent.arrows == 0u8 && ent.stingers == 0u8 { return 0u64 }
+    // Skins 0..8 have the slim arms.
+    let (first, count) = MODEL_LAYER_PARTS[if ent.skin.to_u32() < 9u32 { MODEL_PLAYER_SLIM } else { MODEL_PLAYER }]
+    // `PlayerModel.parts`: every part with a box, in the model's own order.
+    let parts: Vec<u64> = Vec.new()
+    for i in first.to_u64()..(first + count).to_u64() {
+        let (_, _, _, _, _, _, _, _, n) = MODEL_PARTS[i]
+        if n > 0u32 { parts.push(i) }
+    }
+    let q: u64 = 0u64
+    for layer in 0u32..2u32 {
+        let number: u8 = if layer == 0u32 { ent.arrows } else { ent.stingers }
+        let seed: u64 = (ent.entity_id.to_u32().to_u64() ^ 25214903917u64) & 281474976710655u64
+        for _ in 0u8..number {
+            let (s1, picked) = java_next_int(seed, parts.len())
+            let i = parts[picked]
+            // Each of the player's parts is a single box.
+            let (s2, _) = java_next_int(s1, 1u64)
+            let (s3, f) = java_next_float(s2)
+            let (s4, g) = java_next_float(s3)
+            let (s5, h) = java_next_float(s4)
+            seed = s5
+            let (parent, x, y, z, xr, yr, zr, quad, n) = MODEL_PARTS[i]
+            let name = MODEL_PART_NAMES[i]
+            let limb = if name == "hat" { "head" } else if name == "jacket" { "body" } else if name == "right_sleeve" { "right_arm" }
+                else if name == "left_sleeve" { "left_arm" } else if name == "right_pants" { "right_leg" } else if name == "left_pants" { "left_leg" } else { name }
+            if limb == "head" { xr = xr + anim.head_x; yr = yr + anim.head_y }
+            else if limb == "body" { yr = yr + anim.body_y }
+            else if limb == "right_arm" { xr = xr + anim.r_arm_x; yr = yr + anim.r_arm_y; zr = zr + anim.r_arm_z; x = x + anim.arm_in; z = z + anim.arm_back }
+            else if limb == "left_arm" { xr = xr + anim.l_arm_x; yr = yr + anim.l_arm_y; zr = zr + anim.l_arm_z; x = x - anim.arm_in; z = z - anim.arm_back }
+            else if limb == "right_leg" { xr = xr + anim.r_leg_x; yr = yr + anim.leg_twist; zr = zr + anim.leg_twist }
+            else if limb == "left_leg" { xr = xr + anim.l_leg_x; yr = yr - anim.leg_twist; zr = zr - anim.leg_twist }
+            // `HumanoidModel.setupAnim` sets both arms' height, over the slim model's own.
+            if limb == "right_arm" || limb == "left_arm" { y = 2.0f32 }
+            // The box itself, without the deformation its quads were grown by.
+            let grown: f32 = if name == "hat" { 0.5f32 } else if name != limb { 0.25f32 } else { 0.0f32 }
+            let lo: [f32; 3] = [1000.0f32; 3]
+            let hi: [f32; 3] = [-1000.0f32; 3]
+            for v in quad.to_u64() * 4u64..(quad + n).to_u64() * 4u64 {
+                for axis in 0u64..3u64 {
+                    let at = MODEL_QUADS[v * 5u64 + axis]
+                    if at < lo[axis] { lo[axis] = at }
+                    if at > hi[axis] { hi[axis] = at }
+                }
+            }
+            let inset = grown / 16.0f32
+            let px = (lo[0u64] + inset) + f * ((hi[0u64] - inset) - (lo[0u64] + inset))
+            let py = (lo[1u64] + inset) + g * ((hi[1u64] - inset) - (lo[1u64] + inset))
+            let pz = (lo[2u64] + inset) + h * ((hi[2u64] - inset) - (lo[2u64] + inset))
+            let at = root.apply_model_part(x, y, z, xr, yr, zr).mul(Pose4.translation(px, py, pz))
+            let a = 1.0f32 - f * 2.0f32
+            let b = 1.0f32 - g * 2.0f32
+            let c = 1.0f32 - h * 2.0f32
+            let yaw = std.f32.atan2(a, c) * 57.295776f32
+            let pitch = std.f32.atan2(b, std.f32.sqrt(a * a + c * c)) * 57.295776f32
+            q += if layer == 0u32 { stuck_arrow(mut verts, mut inds, at, yaw, pitch, sky8, blk8) }
+                else { stuck_stinger(mut verts, mut inds, at, yaw, pitch, sky8, blk8) }
+        }
+    }
+    q
+}
