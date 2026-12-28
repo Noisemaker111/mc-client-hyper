@@ -1,0 +1,85 @@
+/// The registries a server sends while joining, as data packs made them: biomes, dimension types,
+/// enchantments, trims, paintings and the rest. Entries keep the order of their wire numbers.
+namespace voxel_client
+
+pub struct RegistryEntry {
+    pub name: str
+    pub data: NbtTag
+}
+
+/// One `RegistryData` packet, whatever its registry; an entry cut short ends the list.
+/// @derived net/minecraft/network/protocol/configuration/ClientboundRegistryDataPacket
+pub fn take_registry(payload: [u8], mut held: Map<str, Vec<RegistryEntry>>) {
+    let .Ok((registry, at)) = try mc_read_string(payload, 0u64) else { return }
+    let .Ok((count, first)) = try mc_read_varint(payload, at) else { return }
+    if count < 0 { return }
+    let entries: Vec<RegistryEntry> = []
+    let cur = first
+    for _ in 0u64..count.to_u64() {
+        let .Ok((name, flag_at)) = try mc_read_string(payload, cur) else { break }
+        let .Ok((has_data, data_at)) = try mc_read_u8(payload, flag_at) else { break }
+        if has_data == 0u8 {
+            entries.push(RegistryEntry { name: name, data: NbtTag {} })
+            cur = data_at
+        } else {
+            let .Ok((data, next)) = try read_network_nbt(payload, data_at) else { break }
+            entries.push(RegistryEntry { name: name, data: data })
+            cur = next
+        }
+    }
+    held.insert(registry, entries)
+}
+
+/// The value written out: `{name:value,...}`, `[value,...]`, a text in quotes, or a number.
+pub fn NbtTag.written(tag: NbtTag) -> str {
+    let out = ""
+    if tag.names.len() > 0u64 {
+        out.push("{")
+        for i in 0u64..tag.names.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(tag.names[i])
+            out.push(":")
+            out.push(tag.items[i].written())
+        }
+        out.push("}")
+    } else if tag.items.len() > 0u64 {
+        out.push("[")
+        for i in 0u64..tag.items.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(tag.items[i].written())
+        }
+        out.push("]")
+    } else if tag.text.len() > 0u64 {
+        out.push("\"")
+        out.push(tag.text)
+        out.push("\"")
+    } else {
+        out.push("${tag.number}")
+    }
+    out
+}
+
+/// Everything of one synced data pack kind (`enchantment`, `worldgen/biome`) the client holds, in
+/// wire order, as name and value.
+pub fn registry_holds(world: VoxelWorld, kind: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if world.registries.get_view("minecraft:$kind") is .Some(entries) {
+        for i in 0u64..entries.len() { out.push((entries[i].name.clone(), entries[i].data.written())) }
+    }
+    out
+}
+
+/// The language key an enchantment's registry entry names it by, for each wire number.
+pub fn enchantment_keys(held: Map<str, Vec<RegistryEntry>>) -> Vec<str> {
+    let out: Vec<str> = []
+    if held.get_view("minecraft:enchantment") is .Some(entries) {
+        for i in 0u64..entries.len() {
+            let key = ""
+            if entries[i].data.child("description") is .Some(said) {
+                key = if said.child("translate") is .Some(t) { t.text } else { said.text }
+            }
+            out.push(key)
+        }
+    }
+    out
+}
