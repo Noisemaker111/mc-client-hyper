@@ -357,6 +357,50 @@ public class AskHandles {
             else say("damage_event", new ClientboundDamageEventPacket(e, stage.damageSources().generic()), () -> List.of("hurt " + e.hurtTime, "kick " + part(e.walkAnimation.speed(1))));
         }
 
+        // How fast a blast and the server's own word leave the player going.
+        Supplier<List<String>> going = () -> { var v = me.getDeltaMovement(); return List.of("speed " + part(v.x) + " " + part(v.y) + " " + part(v.z)); };
+        me.setDeltaMovement(net.minecraft.world.phys.Vec3.ZERO);
+        double[][] throwsAt = { { 0.5, 1.25, -0.25 }, { -3, 0, 2 }, { 0.125, -0.5, 0.0625 } };
+        for (double[] t : throwsAt) {
+            ABOUT.add(99);
+            say("set_entity_motion", new ClientboundSetEntityMotionPacket(99, new net.minecraft.world.phys.Vec3(t[0], t[1], t[2])), going);
+        }
+        for (float[] k : new float[][] { { 0.25f, 0.5f, -1 }, { 0, 0, 0 }, { -0.75f, 0.125f, 0.5f } }) {
+            ABOUT.add(99);
+            say("explode", new ClientboundExplodePacket(200, 90, 200, 1.5f, List.of(), new net.minecraft.world.phys.Vec3(k[0], k[1], k[2]), net.minecraft.world.level.Explosion.BlockInteraction.KEEP,
+                net.minecraft.core.particles.ParticleTypes.EXPLOSION, net.minecraft.core.particles.ParticleTypes.EXPLOSION_EMITTER, net.minecraft.sounds.SoundEvents.GENERIC_EXPLODE), going);
+        }
+
+        // What is left of what is picked up: a stack, an orb and a thing that is neither.
+        var effects2 = Vanilla.blank(net.minecraft.client.particle.ParticleEngine.class);
+        Vanilla.set(effects2, effects2.getClass(), "particlesToAdd", new ArrayDeque<net.minecraft.client.particle.Particle>());
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "particleEngine", effects2);
+        for (int i = 0; i < 3; i++) {
+            int id = 700 + i;
+            Supplier<List<String>> left = () -> List.of("left " + (stage.getEntity(id) == null ? 0 : 1));
+            if (i == 1) {
+                ABOUT.add(id);
+                var orb = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer());
+                orb.writeVarInt(id); orb.writeDouble(2.5); orb.writeDouble(70.5); orb.writeDouble(-3.25); orb.writeShort(7);
+                say("add_experience_orb", ClientboundAddExperienceOrbPacket.STREAM_CODEC.decode(orb), () -> {
+                    var e = stage.getEntity(id);
+                    return List.of("present " + (e == null ? 0 : 1), "at " + part(e.getX()) + " " + part(e.getY()) + " " + part(e.getZ()));
+                });
+            } else {
+                ABOUT.add(id);
+                say("add_entity", new ClientboundAddEntityPacket(id, new UUID(5, id), 1.5, 70, 1.5, 0, 0, i == 0 ? net.minecraft.world.entity.EntityType.ITEM : net.minecraft.world.entity.EntityType.PIG, 0, net.minecraft.world.phys.Vec3.ZERO, 0), () -> List.of());
+            }
+            if (i == 0) {
+                var drop = new net.minecraft.world.entity.item.ItemEntity(stage, 1.5, 70, 1.5, new ItemStack(Items.STONE, 20));
+                ABOUT.add(id);
+                say("set_entity_data", new ClientboundSetEntityDataPacket(id, drop.getEntityData().getNonDefaultValues()), () -> List.of());
+                for (int taken : new int[] { 5, 14, 1 }) { ABOUT.add(id); say("take_item_entity", new ClientboundTakeItemEntityPacket(id, 99, taken), left); }
+            } else {
+                ABOUT.add(id);
+                say("take_item_entity", new ClientboundTakeItemEntityPacket(id, 99, 1), left);
+            }
+        }
+
         for (long n : new long[] { 0, 7, -1, 123456789012L })
             say("keep_alive", new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(n), () -> List.of());
         for (int n : new int[] { 0, 7, -1, 2000000000 })
