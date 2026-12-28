@@ -1691,6 +1691,23 @@ pub fn build_entity_meshes(world: VoxelWorld, reg: BakedRegistry, anim_time_sec:
     EntityMeshes { solid: move avatar_mesh, see_through: move beam_mesh }
 }
 
+/// Leaves out of the next `flush_dirty_to_gpu` every column that `cull_visible_slots_3pass` would not draw for this view,
+/// and says how many. For a client that draws one still picture: most of the world it is sent is behind the camera.
+/// A column is judged by its whole height, so none that would be drawn is left out. Light is worked out for all of them first.
+/// @derived none
+pub fn VoxelWorld.leave_out_unseen_columns(mut world: VoxelWorld, seen: Frustum, reg: BakedRegistry) -> u64 {
+    flush_light_dirty_columns(mut world, reg)
+    let dirty = world.dirty_chunks.items_view()
+    let unseen: Vec<ChunkColKey> = Vec.with_capacity(dirty.len())
+    for i in 0u64..dirty.len() {
+        let min_x = (dirty[i].cx * 16).to_f32()
+        let min_z = (dirty[i].cz * 16).to_f32()
+        if !seen.intersects_aabb(min_x, -64.0f32, min_z, min_x + 16.0f32, 320.0f32, min_z + 16.0f32) { unseen.push(dirty[i]) }
+    }
+    for i in 0u64..unseen.len() { let _ = world.dirty_chunks.remove(unseen[i]) }
+    unseen.len()
+}
+
 /// Meshes all dirty chunk columns in parallel via `PoolTasks` in compact 64-chunk waves,
 /// packs GPU vertex/index buffers in parallel, uploads each dirty column's Opaque, Cutout,
 /// and Translucent GPU VBO/IBO slots, records its exact AABB for frustum culling, and

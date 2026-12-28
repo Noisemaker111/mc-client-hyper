@@ -834,11 +834,15 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     world.view_yaw_deg = cam.yaw_rad * 57.29578f32
     world.view_pitch_deg = cam.pitch_rad * 57.29578f32
     world.sky_darken_levels = sky_darken_levels(active_dim, if time_of_day_override >= 0i64 { time_of_day_override } else { live_time_of_day }, live_rain_level, live_thunder_level)
+    // One still picture: columns this camera does not see are not built. A shadow can come from one of those, and speed and
+    // death change the view further down, so then all of them are.
+    let view_changes = (got_hp && live_health <= 0.0f32) || live_mob_effects.has(MOB_EFFECT_SPEED)
+    let unseen = if enable_shadows || view_changes { 0u64 } else { world.leave_out_unseen_columns(cam.frustum(), assets.registry) }
     let (chunks_uploaded, sections_meshed) = world.flush_dirty_to_gpu(assets.registry, 0.75f32)
     let t_mesh1 = std.sys.Clock.now()
 
     let stats_pre = world.aggregate_stats()
-    if stats_pre.indices == 0u64 {
+    if stats_pre.indices == 0u64 && unseen == 0u64 {
         write_line("error: joined server $host:$port (${c_recv} chunks) but world mesh has 0 triangles")
         return 12u8
     }
