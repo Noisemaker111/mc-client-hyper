@@ -11,6 +11,7 @@ pub const OVERWORLD_MIN_SECTION_Y: i32 = -4
 
 // Play S2C packet IDs (1.21.1 / protocol 767)
 pub const S2C_ADD_ENTITY: i32 = 0x01
+pub const S2C_ADD_EXPERIENCE_ORB: i32 = 0x02
 pub const S2C_ACK_BLOCK_CHANGE: i32 = 0x05
 pub const S2C_BLOCK_DESTRUCTION: i32 = 0x06
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
@@ -181,6 +182,10 @@ pub linear struct McClientConn {
     pub air: i32
     /// Golden half hearts the server last said this player has.
     pub absorption: f32
+    /// `Entity.DATA_TICKS_FROZEN` of this player.
+    pub ticks_frozen: i32
+    /// Whether the world joined is a hardcore one.
+    pub hardcore: bool
     pub self_using_item: bool
     pub view_distance: u8
     pub xp_progress: f32
@@ -1012,6 +1017,29 @@ pub fn extract_self_absorption_1211(payload: [u8], self_entity_id: i32, was: f32
         if idx == 15u8 && ser == 3 {
             let .Ok((v, p2)) = try mc_read_f32_be(payload, p1) else { break }
             out = v
+            cur = p2
+            continue
+        }
+        let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
+        cur = next_c
+    }
+    out
+}
+
+/// This player's `Entity.DATA_TICKS_FROZEN` after an entity data packet.
+/// @derived net/minecraft/world/entity/Entity.DATA_TICKS_FROZEN
+priv fn extract_self_ticks_frozen(payload: [u8], self_entity_id: i32, was: i32) -> i32 {
+    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return was }
+    if eid != self_entity_id { return was }
+    let out = was
+    while cur < payload.len() {
+        let idx = payload[cur]
+        cur += 1u64
+        if idx == 0xffu8 { break }
+        let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
+        if idx == 7u8 && ser == 1 {
+            let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
+            out = value
             cur = p2
             continue
         }
@@ -2914,6 +2942,29 @@ pub fn apply_entity_packet_with_names(
 
 /// Applies entity spawn/move/teleport/rotate/remove Play S2C packets to `world`.
 pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, mut world: VoxelWorld) -> bool fails { NetError } {
+    // `ClientboundAddExperienceOrbPacket`: an orb is not spawned as other entities are.
+    if packet_id == S2C_ADD_EXPERIENCE_ORB {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let (ex, p2) = mc_read_f64_be(payload, p1)?
+        let (ey, p3) = mc_read_f64_be(payload, p2)?
+        let (ez, p4) = mc_read_f64_be(payload, p3)?
+        let (value, _) = mc_read_i16_be(payload, p4)?
+        world.upsert_entity(RemoteEntity {
+            entity_id: eid,
+            entity_type: ENTITY_TYPE_EXPERIENCE_ORB,
+            x: ex,
+            y: ey,
+            z: ez,
+            yaw_deg: 0.0f32,
+            pitch_deg: 0.0f32,
+            head_yaw_deg: 0.0f32,
+            walk_phase: 0.0f32,
+            item_state: STATE_AIR,
+            villager_prof: VILLAGER_PROF_NONE,
+            mob_flags: experience_orb_icon(value.to_i32()),
+        })
+        return true
+    }
     if packet_id == S2C_ADD_ENTITY {
         let (eid, p1) = mc_read_varint(payload, 0u64)?
         let p2 = p1 + 16u64
@@ -3172,7 +3223,7 @@ pub fn McClientConn.offline() -> McClientConn {
         food: 20,
         saturation: 5.0f32,
         armor: 0,
-        air: 300, absorption: 0.0f32,
+        air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
         self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
@@ -3326,7 +3377,7 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         food: 20,
         saturation: 5.0f32,
         armor: 0,
-        air: 300, absorption: 0.0f32,
+        air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
         self_using_item: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
@@ -3654,6 +3705,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     if packet_id == S2C_PLAY_LOGIN {
         if raw.len() >= 4u64 {
             let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
+            // The byte after the entity's id.
+            conn.hardcore = raw.len() > 4u64 && raw[4u64] != 0u8
             conn.entity_id = eid; conn.game_mode = gm; conn.dimension = dim; world.dimension = dim; world.biome_zoom_seed = seed
             if (try login_spawn_info(raw)) is .Ok(at) && (try read_last_death(raw, at)) is .Ok(death) { world.needles.death = death }
             if vd >= 2u8 && vd <= 32u8 { conn.view_distance = vd }
@@ -3775,8 +3828,10 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world); conn.air = air_cur
         conn.self_using_item = extract_self_using_item_1211(raw, conn.entity_id, conn.self_using_item)
         conn.absorption = extract_self_absorption_1211(raw, conn.entity_id, conn.absorption)
+        conn.ticks_frozen = extract_self_ticks_frozen(raw, conn.entity_id, conn.ticks_frozen)
         let _ = apply_entity_custom_name_metadata(raw, mut world)
     } else if packet_id == S2C_UPDATE_ATTRIBUTES {
+        let _ = apply_combat_play_packet(packet_id, raw, conn.entity_id, mut conn.view_distance, mut conn.combat, mut conn.chat_messages, mut world)
         if decode_update_attributes_armor(raw, conn.entity_id) is .Some(arm) {
             conn.armor = arm
             conn.got_armor = true
@@ -3863,7 +3918,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let _ = try apply_player_listing_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world, mut conn.player_status_by_uuid)
     } else if packet_id == S2C_PLAYER_INFO_REMOVE {
         let _ = try apply_player_info_remove_packet(raw, mut conn.player_names_by_uuid, mut conn.player_entity_by_uuid)
-    } else if packet_id == S2C_ADD_ENTITY || packet_id == S2C_MOVE_ENTITY_POS || packet_id == S2C_MOVE_ENTITY_POS_ROT || packet_id == S2C_MOVE_ENTITY_ROT || packet_id == S2C_TELEPORT_ENTITY || packet_id == S2C_ROTATE_HEAD || packet_id == S2C_REMOVE_ENTITIES {
+    } else if packet_id == S2C_ADD_ENTITY || packet_id == S2C_ADD_EXPERIENCE_ORB || packet_id == S2C_MOVE_ENTITY_POS || packet_id == S2C_MOVE_ENTITY_POS_ROT || packet_id == S2C_MOVE_ENTITY_ROT || packet_id == S2C_TELEPORT_ENTITY || packet_id == S2C_ROTATE_HEAD || packet_id == S2C_REMOVE_ENTITIES {
         if (try apply_entity_packet_with_names(packet_id, raw, conn.entity_id, conn.player_names_by_uuid, mut conn.player_entity_by_uuid, mut world)) is .Err(e) {
             conn.last_error = .Some(e)
             return

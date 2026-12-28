@@ -417,10 +417,12 @@ priv fn emit_more_variants(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Remo
         let body = if et == ENTITY_TYPE_DROWNED { drowned_layer_definition() } else { zombie_layer_definition() }
         let q = render_layer_definition(mut verts, mut inds, body, p, anim, sx, sy, sky8, blk8, false)
         if et == ENTITY_TYPE_DROWNED {
-            // `DrownedOuterLayer`: the same model again from its own sheet, inflated 0.25px.
-            let start = verts.len()
-            q += render_layer_definition(mut verts, mut inds, drowned_layer_definition(), p, anim, 0u32, DROWNED_OUTER_Y, sky8, blk8, false)
-            inflate_quads(mut verts, start, 0.25f32 / 16.0f32)
+            // `DrownedOuterLayer`: the same model again from its own sheet, each box grown 0.25px (`CubeDeformation`).
+            let outer = drowned_layer_definition()
+            for part in 0u64..outer.parts.len() {
+                for cube in 0u64..outer.parts[part].cubes.len() { outer.parts[part].cubes[cube].inflate += 0.25f32 }
+            }
+            q += render_layer_definition(mut verts, mut inds, outer, p, anim, 0u32, DROWNED_OUTER_Y, sky8, blk8, false)
         }
         return q
     }
@@ -471,6 +473,43 @@ priv fn emit_dragon_fireball(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
     push_more_quad(mut verts, mut inds, p.transform_pt(-0.5f32, 0.75f32, 0.0f32), p.transform_pt(0.5f32, 0.75f32, 0.0f32), p.transform_pt(0.5f32, -0.25f32, 0.0f32), p.transform_pt(-0.5f32, -0.25f32, 0.0f32), SPRITE_DRAGON_FIREBALL_X, SPRITE_DRAGON_FIREBALL_Y, 0, 0, 16, 16, 1.0f32, sky8, 255u8)
 }
 
+/// `ExperienceOrb.getIcon`: which of the sheet's pictures an orb worth this much wears.
+pub fn experience_orb_icon(value: i32) -> u8 {
+    let least: [i32; 10] = [3, 7, 17, 37, 73, 149, 307, 617, 1237, 2477]
+    let icon = 0u8
+    for i in 0u64..10u64 { if value >= least[i] { icon += 1u8 } }
+    icon
+}
+
+/// `ExperienceOrbRenderer`: one half-clear picture facing the camera, turning between yellow and green, and lit seven
+/// levels of block light above where it is.
+/// @derived net/minecraft/client/renderer/entity/ExperienceOrbRenderer.render & getBlockLightLevel
+pub fn append_experience_orbs_mesh(mut translucent: ChunkMesh, world: VoxelWorld) {
+    let d2r: f32 = 0.0174532925f32
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_EXPERIENCE_ORB { continue }
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.25f32), floor_f32_to_i32(ent.z.to_f32()))
+        let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        let turn = age / 2.0f32
+        let red = ((std.f32.sin(turn) + 1.0f32) * 0.5f32 * 255.0f32).to_i32().to_u32()
+        let blue = ((std.f32.sin(turn + 4.1887903f32) + 1.0f32) * 0.1f32 * 255.0f32).to_i32().to_u32()
+        let p = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.1f32, ent.z.to_f32())
+            .mul(Pose4.rot_y((180.0f32 - world.view_yaw_deg) * d2r))
+            .mul(Pose4.rot_x(-world.view_pitch_deg * d2r))
+            .mul(Pose4.scaling(0.3f32, 0.3f32, 0.3f32))
+        let icon = ent.mob_flags.to_i32()
+        let (u, v) = ((icon % 4) * 16, (icon / 4) * 16)
+        let first = translucent.vertices.len()
+        let q = push_more_quad(mut translucent.vertices, mut translucent.indices, p.transform_pt(-0.5f32, 0.75f32, 0.0f32), p.transform_pt(0.5f32, 0.75f32, 0.0f32), p.transform_pt(0.5f32, -0.25f32, 0.0f32), p.transform_pt(-0.5f32, -0.25f32, 0.0f32), ENTITY_SHEET_XP_ORB_X, ENTITY_SHEET_XP_ORB_Y, u, v, u + 16, v + 16, 1.0f32, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(std.f32.min(bl.to_f32() + 7.0f32, 15.0f32)))
+        for vi in first..translucent.vertices.len() { translucent.vertices[vi].packed_color = 0x8000_0000u32 | (blue << 16u32) | (255u32 << 8u32) | red }
+        redden_hurt(mut translucent.vertices, first, ent)
+        translucent.raw_exposed_faces += q
+        translucent.greedy_quads += q
+    }
+}
+
 /// Emits Blaze, Turtle, TraderLlama, minecart variants, and all Vanilla 1.21.1 projectiles / orbs / lightning.
 /// @derived net/minecraft/client/model/BlazeModel & TurtleModel & WindChargeModel & LightningBoltRenderer
 priv fn emit_more_projectiles_and_extras(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
@@ -489,7 +528,6 @@ priv fn emit_more_projectiles_and_extras(mut verts: Vec<Vertex>, mut inds: Vec<u
         return emit_more_uv_box(mut verts, mut inds, p, [0, 35, -4, -8, -4, 8, 8, 8], sx, sy, sky8, 255u8)
     }
     if et == ENTITY_TYPE_FISHING_BOBBER { return emit_crossed_sprite_entity(mut verts, mut inds, ex, ey, ez, 0.25f32, 0.50f32, SPRITE_FISHING_HOOK_X, SPRITE_FISHING_HOOK_Y, 8, 8, sky8, blk8) }
-    if et == ENTITY_TYPE_EXPERIENCE_ORB { return emit_crossed_sprite_entity(mut verts, mut inds, ex, ey, ez, 0.18f32, 0.36f32, ENTITY_SHEET_XP_ORB_X, ENTITY_SHEET_XP_ORB_Y, 16, 16, 255u8, 255u8) }
     // `LeashKnotRenderer`: the knot itself, neither turned nor lifted as a mob's model is.
     if et == ENTITY_TYPE_LEASH_KNOT {
         // `HangingEntity.setPos` puts it on its block's fence post whatever it is told.
