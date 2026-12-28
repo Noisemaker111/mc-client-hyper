@@ -802,8 +802,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     // Items were dropped as the place was built, long enough ago to have come to rest.
     for _ in 0u32..100u32 { step_dropped_items(mut world, assets.registry) }
     let t_mesh0 = std.sys.Clock.now()
-    world.view_yaw_deg = cam.yaw_rad * 57.29578f32
-    world.view_pitch_deg = cam.pitch_rad * 57.29578f32
+    world.view_yaw_deg = cam.yaw_deg
+    world.view_pitch_deg = cam.pitch_deg
     world.sky_darken_levels = sky_darken_levels(active_dim, if time_of_day_override >= 0i64 { time_of_day_override } else { live_time_of_day }, live_rain_level, live_thunder_level)
     let eye_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let held_item_id = live_container.hotbar_item(selected_slot).item_id
@@ -1081,7 +1081,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     write_line("  biomes_mobs:   wire_biomes=${wire_biomes_varied} mca_biome_sections=${mca_biome_secs} wire_entities=${wire_entities_count} mca_entities=${mca_ents} total_entities=${world.entities.len()} mob_quads=${world.avatar_quads}")
     write_line("  lighting:      wire_sky_sections=${world.total_wire_sky_sections} wire_blk_sections=${world.total_wire_block_sections} cross_chunk_bfs_updates=${world.cross_chunk_light_updates} fog=(${frame.fog_start}..${frame.fog_end})")
     write_line("  geometry:      total_tris=${total_tris} (opaque=${stats.opaque_tris}, cutout=${stats.cutout_tris}, translucent=${stats.translucent_tris}, clouds=${world.clouds_tris}) greedy_reduction=${raw_world_tris}->${greedy_world_tris} (-${greedy_pct}%)")
-    write_line("  camera:        eye=(${cam.position.x}, ${cam.position.y}, ${cam.position.z}) yaw=${cam.yaw_rad} pitch=${cam.pitch_rad}")
+    write_line("  camera:        eye=(${cam.position.x}, ${cam.position.y}, ${cam.position.z}) yaw=${cam.yaw_rad()} pitch=${cam.pitch_rad()}")
     write_line("  timings_ms:    assets=${ns_to_ms(t_atlas1 - t_atlas0)} connect=${ns_to_ms(conn_ns)} join=${ns_to_ms(t_joined - t_join0)} gpu_init=${ns_to_ms(t_gpu1 - t_gpu0)} light_mesh_upload=${ns_to_ms(t_mesh1 - t_mesh0)} render_readback=${ns_to_ms(t_render1 - t_render0)} png_encode=${ns_to_ms(t_enc1 - t_enc0)} total=${ns_to_ms(t_end - t_start)}")
     if bench_frames > 0u64 {
         let fps_est = if bench_avg_ms > 0.001 { 1000.0 / bench_avg_ms } else { 0.0 }
@@ -1405,8 +1405,8 @@ priv fn run_interactive_window_client(
             if conn.pos_synced_from_server {
                 conn.pos_synced_from_server = false
                 own.put(conn.player_x, conn.player_y, conn.player_z, conn.move_kept)
-                cam.yaw_rad = conn.player_yaw * 0.017453292f32
-                cam.pitch_rad = conn.player_pitch * 0.017453292f32
+                cam.yaw_deg = conn.player_yaw
+                cam.pitch_deg = conn.player_pitch
                 cam.position = own.eye_at(1.0f32)
                 if !placed_from_server {
                     let _ = conn.send_set_held_item(selected_slot)
@@ -1440,6 +1440,8 @@ priv fn run_interactive_window_client(
         let in_use = conn.self_using_item || use_key.held != 0u8
         let scoping = in_use && used_item == ITEM_ID_SPYGLASS
         let auto_jump = (setting_value(settings.view_of(), "autoJump") ?? "false") == "true"
+        let sense: Option<f64> = try std.num.parse_f64(setting_value(settings.view_of(), "mouseSensitivity") ?? "0.5")
+        cam.mouse_sensitivity = (sense ?? 0.5).to_f32()
         let given: Vec<SoundCue> = []
         while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32
             let speed = conn.combat.own_attributes[ATTRIBUTE_MOVEMENT_SPEED.to_u64()] * (if own.mover.sped { 1.3 } else { 1.0 })
@@ -1630,14 +1632,14 @@ priv fn run_interactive_window_client(
         let rode = own.ease_mount(mut world, part)
         if world.dirty_chunks.len() > 0u64 || world.entities_dirty {
             world.set_surface_focus(cam.position.x, cam.position.y, cam.position.z)
-            world.view_yaw_deg = cam.yaw_rad * 57.29578f32
+            world.view_yaw_deg = cam.yaw_deg
             // The fishing lines hang from where the rod is this frame.
             let held = world.line_points.len()
             world.line_points.clear()
             world.line_eye = cam.position
             fishing_line_points(world, conn.entity_id, cam, fov_option, mining.swing_progress, conn.container.hotbar_item(selected_slot).item_id == ITEM_ID_ROD_HELD.to_u32().to_u64().to_i32(), mut world.line_points)
             if held > 0u64 || world.line_points.len() > 0u64 { world.entities_dirty = true }
-            world.view_pitch_deg = cam.pitch_rad * 57.29578f32
+            world.view_pitch_deg = cam.pitch_deg
             world.sky_darken_levels = sky_darken_levels(world.dimension, conn.time_of_day, conn.rain_level, conn.thunder_level)
             let (_up, _secs) = world.flush_dirty_to_gpu(assets.registry, anim_time_sec)
         }

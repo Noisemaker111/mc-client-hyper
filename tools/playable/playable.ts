@@ -9,7 +9,7 @@
  * `steps.tsv`: step, what the whole step covers, and its comparer: a script beside this one that is run with the server's
  * name and the step's, and exits 0 only when nothing differs.
  */
-import { spawnSync } from "node:child_process";
+
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -19,18 +19,36 @@ export type Mark = { step: string; server: string; passed: boolean; why: string 
 export const steps = () => readFileSync(join(import.meta.dir, "steps.tsv"), "utf8").trimEnd().split("\n")
   .map((l) => { const [step, covers, comparer] = l.split("\t"); return { step: step!, covers: covers!, comparer: comparer ?? "" }; });
 
-export function run(list = steps()): Mark[] {
-  return list.flatMap((s) => SERVERS.map((server) => {
-    if (!s.comparer) return { step: s.step, server, passed: false, why: "nothing compares the whole step yet" };
-    const r = spawnSync("bun", [join(import.meta.dir, s.comparer), server, s.step], { encoding: "utf8", maxBuffer: 1 << 26 });
-    return { step: s.step, server, passed: r.status === 0, why: r.status === 0 ? "" : (r.stderr || r.stdout).trim().split("\n").at(-1)! };
+/** How many steps play at once: each is a server and one client at a time. */
+const BESIDE = 4;
+
+async function compare(comparer: string, args: string[]) {
+  const p = Bun.spawn(["bun", join(import.meta.dir, comparer), ...args], { stdout: "pipe", stderr: "pipe" });
+  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  return { passed: (await p.exited) === 0, said: (err || out).trim().split("\n").at(-1)! };
+}
+
+export async function run(list = steps()): Promise<Mark[]> {
+  for (const comparer of new Set(list.map((s) => s.comparer).filter(Boolean))) {
+    const built = await compare(comparer, ["build"]);
+    if (!built.passed) throw new Error(`${comparer} could not build: ${built.said}`);
+  }
+  const marks: Mark[] = list.flatMap((s) => SERVERS.map((server) => ({ step: s.step, server, passed: false, why: "nothing compares the whole step yet" })));
+  const due = marks.map((m) => ({ m, comparer: list.find((s) => s.step === m.step)!.comparer })).filter((d) => d.comparer);
+  await Promise.all(Array.from({ length: BESIDE }, async () => {
+    for (let d; (d = due.shift()); ) {
+      const began = Date.now(), r = await compare(d.comparer, [d.m.server, d.m.step]);
+      d.m.passed = r.passed; d.m.why = r.passed ? "" : r.said;
+      console.error(`${d.m.step} [${d.m.server}] ${r.passed ? "passed" : r.said} (${Math.round((Date.now() - began) / 1000)} s)`);
+    }
   }));
+  return marks;
 }
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const flag = (n: string) => { const i = args.indexOf(n); return i < 0 ? undefined : args[i + 1]; };
-  const marks = run(), passed = marks.filter((m) => m.passed).length;
+  const marks = await run(), passed = marks.filter((m) => m.passed).length;
   console.log(`${passed} / ${marks.length} steps pass (${steps().length} steps on ${SERVERS.join(" and ")})`);
   for (const m of marks) if (!m.passed) console.log(`  ${m.step} [${m.server}]: ${m.why}`);
   const json = flag("--json"), out = flag("--marks");

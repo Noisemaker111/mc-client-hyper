@@ -176,9 +176,11 @@ async function play(who: "vanilla" | "ours", server: string, name: string): Prom
   return run;
 }
 
-/** Vanilla's own names for what a client sends, by stage and number. */
+/** Vanilla's own names for what a client sends, by stage and number: asked once of each build. */
 function names(): Record<string, string> {
-  return JSON.parse(must("java", [...javaOpts, "-cp", classpath(vanillaClient()), "Drive", "names"]).trim().split("\n").at(-1)!);
+  const classes = vanillaClient(), kept = join(classes, "names.json");
+  if (!existsSync(kept)) writeFileSync(kept, must("java", [...javaOpts, "-cp", classpath(classes), "Drive", "names"]).trim().split("\n").at(-1)!);
+  return JSON.parse(readFileSync(kept, "utf8"));
 }
 
 /** Sent on a clock of its own or answering one, so never the same twice. */
@@ -190,6 +192,7 @@ function sent(run: Run, table: Record<string, string>, name: string): string[] {
   const out: string[] = [];
   // Over the whole run: a batch may end on either side of where the step begins.
   const batched = run.packets.some((p) => p.to === "server" && table[`${p.state}:${p.id}`] === BATCHED);
+  let stood = "", reminded = false;
   for (const p of run.packets) {
     if (p.to !== "server") continue;
     if (STEPS[name]!.from !== "join" && p.tick < run.from) continue;
@@ -198,10 +201,17 @@ function sent(run: Run, table: Record<string, string>, name: string): string[] {
     let body = p.body.toString("hex");
     if (p.state === "handshake") { const [, a] = varint(p.body, 0)!, [n, b] = varint(p.body, a)!; body = `${p.body.subarray(0, a).toString("hex")} to ${p.body.subarray(b, b + n)} then ${p.body.subarray(b + n + 2).toString("hex")}`; }
     if (called === BATCHED) continue;
+    // Standing still, the place is said again every second, counted from whenever it was last said: held to being said at all.
+    if (called.startsWith("move_player_pos")) {
+      const place = p.body.subarray(0, 24).toString("hex");
+      if (called === "move_player_pos" && place === stood) { reminded = true; continue; }
+      stood = place;
+    }
     out.push(`sent ${p.state} ${called} ${body}`);
     if (STEPS[name]!.from === "join" && called.startsWith("move_player")) break;
   }
   if (batched) out.push(`sent play ${BATCHED}`);
+  if (reminded) out.push("sent play move_player_pos (said again while still)");
   return out;
 }
 
@@ -233,6 +243,8 @@ function differ(a: string[], b: string[]) {
 
 if (import.meta.main) {
   const [server, name] = process.argv.slice(2);
+  // Everything every step shares, built once before steps run side by side.
+  if (server === "build") { mkdirSync(cache, { recursive: true }); vanillaClient(); ourClient(); ourServer(); unpacked(); process.exit(0); }
   if (!(server === "ours" || server === "stock") || !name || !STEPS[name]) { console.error("usage: step.ts <ours|stock> <step>"); process.exit(2); }
   mkdirSync(cache, { recursive: true });
   const table = names();

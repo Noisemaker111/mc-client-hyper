@@ -164,14 +164,28 @@ public class Drive {
         @Override public void tick() {}
     }
 
+    /** A word of input goes where the window would have put it: the game's own keyboard and mouse handlers, which
+     *  hand it to the open screen or to the key mappings. */
     static void input(String what) throws Exception {
         if (what.isEmpty()) return;
         String[] p = what.split(":", 2);
         switch (p[0]) {
-            case "down", "up" -> key(p[1]).setDown(p[0].equals("down"));
-            case "click" -> Vanilla.set(key(p[1]), KeyMapping.class, "clickCount", 1);
-            case "turn" -> { var by = p[1].split(","); if (mc.player != null) mc.player.turn(Double.parseDouble(by[0]), Double.parseDouble(by[1])); }
+            case "down" -> press(p[1], 1);
+            case "up" -> press(p[1], 0);
+            case "click" -> { press(p[1], 1); press(p[1], 0); }
+            case "turn" -> { var by = p[1].split(","); if (mc.player != null && mc.screen == null) mc.player.turn(Double.parseDouble(by[0]), Double.parseDouble(by[1])); }
             default -> throw new IllegalArgumentException(what);
+        }
+    }
+
+    static void press(String name, int action) throws Exception {
+        if (name.equals("key.escape")) { Vanilla.call(KeyboardHandler.class, mc.keyboardHandler, "keyPress", 0L, 256, 0, action, 0); return; }
+        var on = (com.mojang.blaze3d.platform.InputConstants.Key) Vanilla.get(key(name), KeyMapping.class, "key");
+        if (on.getType() == com.mojang.blaze3d.platform.InputConstants.Type.MOUSE) {
+            Vanilla.call(MouseHandler.class, mc.mouseHandler, "onPress", 0L, on.getValue(), action, 0);
+        } else {
+            if (action == 1) org.lwjgl.glfw.GLFW.DOWN.add(on.getValue()); else org.lwjgl.glfw.GLFW.DOWN.remove(on.getValue());
+            Vanilla.call(KeyboardHandler.class, mc.keyboardHandler, "keyPress", 0L, on.getValue(), 0, action, 0);
         }
     }
 
