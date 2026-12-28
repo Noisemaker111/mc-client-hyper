@@ -153,7 +153,7 @@ priv fn pause_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidge
     out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 40, w: gui_w, h: 9, text: ui_lang(reg, "menu.game") })
     out.push(button(left, top + 50, 204, ui_lang(reg, "menu.returnToGame"), ACTION_BACK_TO_GAME))
     out.push(button(left, top + 74, 98, ui_lang(reg, "gui.advancements"), ACTION_NONE))
-    out.push(button(right, top + 74, 98, ui_lang(reg, "gui.stats"), ACTION_NONE))
+    out.push(opener(right, top + 74, 98, ui_lang(reg, "gui.stats"), "StatsScreen"))
     out.push(button(left, top + 98, 98, ui_lang(reg, "menu.sendFeedback"), ACTION_NONE))
     out.push(button(right, top + 98, 98, ui_lang(reg, "menu.reportBugs"), ACTION_NONE))
     out.push(opener(left, top + 122, 98, ui_lang(reg, "menu.options"), "OptionsScreen"))
@@ -178,6 +178,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if name == "PauseScreen" && answered_no(turned.view_of()) { return .Some([layout_title(10, gui_w, ui_lang(reg, "menu.paused"), reg)]) }
     if name == "PauseScreen" { return .Some(pause_widgets(gui_w, gui_h, reg)) }
     if name == "KeyBindsScreen" { return .Some(key_binds_widgets(gui_w, gui_h, scroll, reg)) }
+    if stats_widgets(name, words, gui_w, gui_h, scroll, reg) is .Some(figures) { return .Some(figures) }
     if name == "EditGameRulesScreen" { return .Some(game_rules_widgets(gui_w, gui_h, scroll, reg)) }
     if options_list_widgets(name, gui_w, gui_h, scroll, reg, video, turned.view_of()) is .Some(list) { return .Some(list) }
     if world_setup_widgets(name, words, turned.view_of(), gui_w, gui_h, scroll, reg) is .Some(setup) { return .Some(setup) }
@@ -188,6 +189,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if notice_widgets(name, words, gui_w, gui_h, reg, answered_no(turned.view_of())) is .Some(notice) { return .Some(notice) }
     if telemetry_widgets(name, gui_w, gui_h, scroll, reg) is .Some(telemetry) { return .Some(telemetry) }
     if realms_widgets(name, words, gui_w, gui_h, reg) is .Some(realms) { return .Some(realms) }
+    if report_widgets(name, words, turned.view_of(), gui_w, gui_h, reg) is .Some(report) { return .Some(report) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
 
@@ -198,6 +200,7 @@ pub fn menu_parent(name: str, in_world: bool) -> str {
     if name == "OptionsScreen" { return if in_world { "PauseScreen" } else { "TitleScreen" } }
     if name == "JoinMultiplayerScreen" || name == "SelectWorldScreen" { return "TitleScreen" }
     if name == "TelemetryInfoScreen" { return "OptionsScreen" }
+    if name == "StatsScreen" || is_stats_list(name) { return if in_world { "PauseScreen" } else { "" } }
     if is_realms_screen(name) { return "TitleScreen" }
     if name == "DirectJoinServerScreen" || name == "EditServerScreen" { return "JoinMultiplayerScreen" }
     if create_world_tab(name) >= 0 || name == "EditWorldScreen" { return "SelectWorldScreen" }
@@ -215,15 +218,15 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 
 /// Whether `name` is a menu drawn over a world.
 pub fn is_world_menu(name: str) -> bool {
-    name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
+    name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty() || is_stats_list(name)
         || is_world_setup_screen(name) || is_sign_screen(name) || is_block_editor(name) || is_notice_screen(name) || is_prompt_screen(name) || name == "BookViewScreen" || name == "BookEditScreen" || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
-        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen" || name == "TelemetryInfoScreen" || is_realms_screen(name)
+        || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen" || name == "TelemetryInfoScreen" || is_realms_screen(name) || is_report_screen(name)
 }
 
 /// A list's scroll after `notches` of the wheel (up is positive): half a row a notch, within the list.
 /// @derived net/minecraft/client/gui/components/AbstractSelectionList.mouseScrolled & setScrollAmount
 pub fn menu_scrolled(name: str, scroll: i32, notches: i32, gui_h: i32) -> i32 {
-    let row = if name == "TelemetryInfoScreen" { 18 } else if name == "CreateBuffetWorldScreen" { 16 } else if name == "KeyBindsScreen" { 20 } else if name == "EditGameRulesScreen" { 24 } else { 25 }
+    let row = if name == "TelemetryInfoScreen" { 18 } else if name == "CreateBuffetWorldScreen" { 16 } else if name == "KeyBindsScreen" { 20 } else if name == "EditGameRulesScreen" { 24 } else if name == "StatsGeneral" { 14 } else if name == "StatsMobs" { 36 } else { 25 }
     let next = scroll - notches * row / 2
     if name == "KeyBindsScreen" && next > key_binds_scroll_max(gui_h) { return key_binds_scroll_max(gui_h) }
     if name == "EditGameRulesScreen" && next > game_rules_scroll_max(gui_h) { return game_rules_scroll_max(gui_h) }
@@ -359,8 +362,11 @@ priv fn MenuCanvas.tab(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, hovered: b
 /// Where a screen's list runs from and to, in GUI pixels.
 priv fn list_bounds(name: str, gui_h: i32) -> Option<(i32, i32)> {
     if !options_title_key(name).is_empty() || is_row_list(name) || name == "CreateBuffetWorldScreen" || name == "ServerLinksScreen" { return .Some((33, gui_h - 33)) }
+    if is_stats_list(name) { return .Some((33, gui_h - 58)) }
     if name == "CreateFlatWorldScreen" { return .Some((43, gui_h - 60)) }
     if name == "LanguageSelectScreen" { return .Some((33, gui_h - 53)) }
+    if name == "ReportReasonSelectionScreen" { return .Some((33, gui_h - 103)) }
+    if name == "ChatSelectionScreen" { return .Some((40, gui_h - 58)) }
     if name == "ConfirmExperimentalFeaturesScreen$$DetailsScreen" { return .Some((33, gui_h - 33)) }
     if name == "PresetFlatWorldScreen" { return .Some((80, gui_h - 37)) }
     if name == "JoinMultiplayerScreen" { return .Some((32, gui_h - 64)) }
@@ -558,7 +564,7 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         } else if w.kind == WIDGET_SCROLLBAR {
             // The track runs the height of the list; the thumb is the widget's box.
             let (_, gui_h) = c.gui()
-            push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, 33, 6, gui_h - 66, (SPRITE_SCROLLER_BG_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
+            push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, 33, 6, if w.clip_bottom > 0 { w.clip_bottom - 33 } else { gui_h - 66 }, (SPRITE_SCROLLER_BG_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
             push_nine_slice(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, c.scale, w.x, w.y, 6, w.h, (SPRITE_SCROLLER_X, SPRITE_SCROLLER_Y), (6, 32), (1, 1, 1, 1))
         } else if w.kind == WIDGET_ART {
             let (_, ax, ay, aw, ah) = realms_art(w.colour)

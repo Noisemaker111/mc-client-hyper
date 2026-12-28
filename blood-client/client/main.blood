@@ -1214,6 +1214,8 @@ priv fn run_interactive_window_client(
         return 14u8
     }
 
+    // The player's picked resource packs are laid over the jar, and everything below reads the result.
+    let assets_path = assets_with_packs(assets_path, own_folder())
     let assets_res = try load_vanilla_assets_from_jar(assets_path)
     let assets = match assets_res {
         .Ok(a) => a,
@@ -1380,7 +1382,7 @@ priv fn run_interactive_window_client(
                 focus_press(widgets.view_of(), mut menu_focus, st.cursor_x / 2, st.cursor_y / 2)
                 if action == ACTION_BACK_TO_GAME { paused = false }
                 if action == ACTION_TURN {
-                    if is_world_setup_screen(menu_name) || is_block_editor(menu_name) || is_book_screen(menu_name) { menu_turned.push(opens.clone()) }
+                    if is_world_setup_screen(menu_name) || is_block_editor(menu_name) || is_book_screen(menu_name) || is_report_screen(menu_name) { menu_turned.push(opens.clone()) }
                     let video = world.video
                     video.press(opens)
                     if video != world.video && !video.keep() { write_line("the video settings could not be kept for next time") }
@@ -1398,6 +1400,8 @@ priv fn run_interactive_window_client(
                         draft.open = false; paused = false
                     }
                 }
+                // The statistics screen asks for its figures as it opens.
+                if action == ACTION_OPEN && opens == "StatsScreen" && connected { connected = conn.send_stats_request() }
                 if action == ACTION_OPEN { menu_name = opens; menu_scroll = 0 }
                 if action == ACTION_DONE && is_sign_screen(menu_name) {
                     if connected { connected = conn.send_sign_edit() }
@@ -1431,6 +1435,12 @@ priv fn run_interactive_window_client(
                 paused = true; menu_name = conn.sign_screen(); menu_turned.clear(); menu_scroll = 0
             }
             if is_sign_screen(menu_name) { menu_words = conn.sign_words() }
+            if paused && menu_name == "StatsScreen" && conn.combat.stats_arrived { menu_name = "StatsGeneral"; menu_scroll = 0 }
+            if paused && is_stats_list(menu_name) {
+                menu_words = stats_words(conn.combat.stats)
+                let most = stats_scroll_max(menu_name, menu_words.view_of(), (cur_h / 2u32).to_i32(), assets.registry)
+                if menu_scroll > most { menu_scroll = most }
+            }
             if conn.open_book_hand >= 0 {
                 menu_words = conn.container.book_at(if conn.open_book_hand == 1 { 45 } else { 36 + selected_slot.to_i32() })
                 conn.open_book_hand = -1
@@ -1810,7 +1820,7 @@ priv fn run_interactive_window_client(
 /// The lines a screen is drawn with: what was turned on it for the screens that hold that, the kept settings for the rest.
 priv fn shown_turned(name: str, turned: [str], settings: [str], difficulty: u8) -> Vec<str> {
     let out: Vec<str> = []
-    let held = if is_world_setup_screen(name) || is_block_editor(name) || is_book_screen(name) { turned } else { settings }
+    let held = if is_world_setup_screen(name) || is_block_editor(name) || is_book_screen(name) || is_report_screen(name) { turned } else { settings }
     for i in 0u64..held.len() { out.push(held[i].clone()) }
     if name == "OnlineOptionsScreen" { out.push("${SERVER_DIFFICULTY}${difficulty}") }
     out

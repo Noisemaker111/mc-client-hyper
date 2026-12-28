@@ -1,0 +1,196 @@
+/// The statistics screen once the server's figures have arrived: the general and mob lists.
+/// @derived net/minecraft/client/gui/screens/achievement/StatsScreen
+namespace voxel_client
+
+/// `minecraft:custom_stat` in registry order, each with how its number is written (`StatFormatter`):
+/// `n` a count, `t` tenths, `d` centimetres, `s` ticks.
+/// @derived net/minecraft/stats/Stats
+priv const CUSTOM_STATS: str = "leave_game:n play_time:s total_world_time:s time_since_death:s time_since_rest:s sneak_time:s walk_one_cm:d crouch_one_cm:d sprint_one_cm:d walk_on_water_one_cm:d fall_one_cm:d climb_one_cm:d fly_one_cm:d walk_under_water_one_cm:d minecart_one_cm:d boat_one_cm:d pig_one_cm:d horse_one_cm:d aviate_one_cm:d swim_one_cm:d strider_one_cm:d jump:n drop:n damage_dealt:t damage_dealt_absorbed:t damage_dealt_resisted:t damage_taken:t damage_blocked_by_shield:t damage_absorbed:t damage_resisted:t deaths:n mob_kills:n animals_bred:n player_kills:n fish_caught:n talked_to_villager:n traded_with_villager:n eat_cake_slice:n fill_cauldron:n use_cauldron:n clean_armor:n clean_banner:n clean_shulker_box:n interact_with_brewingstand:n interact_with_beacon:n inspect_dropper:n inspect_hopper:n inspect_dispenser:n play_noteblock:n tune_noteblock:n pot_flower:n trigger_trapped_chest:n open_enderchest:n enchant_item:n play_record:n interact_with_furnace:n interact_with_crafting_table:n open_chest:n sleep_in_bed:n open_shulker_box:n open_barrel:n interact_with_blast_furnace:n interact_with_smoker:n interact_with_lectern:n interact_with_campfire:n interact_with_cartography_table:n interact_with_loom:n interact_with_stonecutter:n bell_ring:n raid_trigger:n raid_win:n interact_with_anvil:n interact_with_grindstone:n target_hit:n interact_with_smithing_table:n"
+
+/// Stat types by their `minecraft:stat_type` ids.
+priv const STAT_KILLED: i32 = 6
+priv const STAT_KILLED_BY: i32 = 7
+priv const STAT_CUSTOM: i32 = 8
+
+pub fn is_stats_list(name: str) -> bool { name == "StatsGeneral" || name == "StatsMobs" }
+
+/// Keeps what `ClientboundAwardStatsPacket` says: a count, then type, stat and value for each.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleAwardStats
+pub fn stats_taken(raw: [u8], mut stats: Map<str, i32>) -> bool {
+    let .Ok((count, start)) = try mc_read_varint(raw, 0u64) else { return false }
+    let at = start
+    let left = count
+    while left > 0 {
+        let .Ok((kind, a)) = try mc_read_varint(raw, at) else { return false }
+        let .Ok((id, b)) = try mc_read_varint(raw, a) else { return false }
+        let .Ok((value, c)) = try mc_read_varint(raw, b) else { return false }
+        stats.insert("$kind $id", value)
+        at = c
+        left -= 1
+    }
+    true
+}
+
+/// The figures as a screen's words: a first word, so that none at all still counts as arrived, then `type id value`.
+pub fn stats_words(stats: Map<str, i32>) -> Vec<str> {
+    let out: Vec<str> = ["figures"]
+    let keys = stats.keys_view()
+    for i in 0u64..keys.len() {
+        if stats.lookup(keys[i].clone()) is .Some(v) { out.push("${keys[i]} $v") }
+    }
+    out
+}
+
+priv fn figure(words: [str], kind: i32, id: u64) -> i32 {
+    let start = "$kind $id "
+    for i in 0u64..words.len() {
+        if words[i].starts_with(start) {
+            return try { std.num.parse_i64(words[i][start.len()..words[i].len()])?.to_i32() } catch { _ => 0 }
+        }
+    }
+    0
+}
+
+/// `num / den` with two places, halves to the even one.
+priv fn hundredths(num: i64, den: i64) -> str {
+    let scaled = num * 100i64
+    let q = scaled / den
+    let twice = (scaled % den) * 2i64
+    if twice > den || (twice == den && q % 2i64 == 1i64) { q += 1i64 }
+    let f = q % 100i64
+    let pad = if f < 10i64 { "0" } else { "" }
+    "${q / 100i64}.$pad$f"
+}
+
+priv fn grouped(n: i32) -> str {
+    let digits = "$n"
+    let out = ""
+    let len = digits.len()
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64])
+    }
+    out
+}
+
+/// @derived net/minecraft/stats/StatFormatter
+pub fn stat_written(value: i32, how: str) -> str {
+    let n = value.to_i64()
+    if how == "t" { return hundredths(n, 10i64) }
+    if how == "d" {
+        if n > 50000i64 { return "${hundredths(n, 100000i64)} km" }
+        if n > 50i64 { return "${hundredths(n, 100i64)} m" }
+        return "$value cm"
+    }
+    if how == "s" {
+        if n * 2i64 > 630720000i64 { return "${hundredths(n, 630720000i64)} y" }
+        if n * 2i64 > 1728000i64 { return "${hundredths(n, 1728000i64)} d" }
+        if n * 2i64 > 72000i64 { return "${hundredths(n, 72000i64)} h" }
+        if n * 2i64 > 1200i64 { return "${hundredths(n, 1200i64)} min" }
+        // Under half a minute vanilla writes the seconds as Java writes any double.
+        let two = hundredths(n, 20i64)
+        let shown = if two.ends_with("0") { two[0u64..two.len() - 1u64].clone() } else { two }
+        return "$shown s"
+    }
+    grouped(value)
+}
+
+/// `text` with its `%s` filled by `first`, then by `second`.
+priv fn filled(text: str, first: str, second: str) -> str {
+    let parts = text.split("%s")
+    let out = ""
+    for i in 0u64..parts.len() {
+        if i == 1u64 { out.push(first) }
+        if i == 2u64 { out.push(second) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// The mobs that have been killed or have killed, in registry order: name, kills, deaths.
+priv fn mob_rows(words: [str], reg: BakedRegistry) -> Vec<(str, i32, i32)> {
+    let out: Vec<(str, i32, i32)> = []
+    let names = ENTITY_TYPE_NAMES.split(" ")
+    for i in 0u64..names.len() {
+        let killed = figure(words, STAT_KILLED, i)
+        let by = figure(words, STAT_KILLED_BY, i)
+        if killed > 0 || by > 0 { out.push((ui_lang(reg, "entity.minecraft.${names[i]}"), killed, by)) }
+    }
+    out
+}
+
+/// Every custom stat by the name shown for it, in that name's order.
+priv fn general_rows(words: [str], reg: BakedRegistry) -> Vec<(str, str)> {
+    let kinds = CUSTOM_STATS.split(" ")
+    let names: Vec<str> = []
+    for i in 0u64..kinds.len() {
+        let id = kinds[i][0u64..kinds[i].len() - 2u64].clone()
+        names.push("${ui_lang(reg, "stat.minecraft.$id")}\t$i")
+    }
+    names.sort()
+    let out: Vec<(str, str)> = []
+    for i in 0u64..names.len() {
+        let parts = names[i].split("\t")
+        let at = try { std.num.parse_u64(parts[1u64])? } catch { _ => 0u64 }
+        let how = kinds[at][kinds[at].len() - 1u64..kinds[at].len()].clone()
+        out.push((parts[0u64].clone(), stat_written(figure(words, STAT_CUSTOM, at), how)))
+    }
+    out
+}
+
+/// The farthest a list of statistics scrolls.
+pub fn stats_scroll_max(name: str, words: [str], gui_h: i32, reg: BakedRegistry) -> i32 {
+    let rows = if name == "StatsMobs" { mob_rows(words, reg).len().to_u32().to_i32() * 36 } else { CUSTOM_STATS.split(" ").len().to_u32().to_i32() * 14 }
+    let most = rows + 4 - (gui_h - 91)
+    if most > 0 { most } else { 0 }
+}
+
+priv fn listed_text(x: i32, y: i32, text: str, colour: u32, gui_h: i32) -> UiWidget {
+    UiWidget { kind: WIDGET_PLAIN_TEXT, x, y, w: 0, h: 9, text: text.clone(), colour, listed: true, clip_top: 33, clip_bottom: gui_h - 58 }
+}
+
+pub fn stats_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    if !is_stats_list(name) { return .None }
+    let out: Vec<UiWidget> = []
+    out.push(layout_title(12, gui_w, ui_lang(reg, "gui.stats"), reg))
+    let cx = gui_w / 2
+    let left = cx - 138
+    let most = stats_scroll_max(name, words, gui_h, reg)
+    let at = if scroll <= 0 { 0 } else if scroll > most { most } else { scroll }
+    if name == "StatsMobs" {
+        let rows = mob_rows(words, reg)
+        for i in 0u64..rows.len() {
+            let y = 38 + i.to_u32().to_i32() * 36 - at
+            if y + 36 < 33 || y > gui_h - 58 { continue }
+            let (mob, killed, by) = rows[i]
+            out.push(listed_text(left + 2, y, mob.clone(), 0xffffffu32, gui_h))
+            let kills = if killed == 0 { filled(ui_lang(reg, "stat_type.minecraft.killed.none"), mob, "") } else { filled(ui_lang(reg, "stat_type.minecraft.killed"), "$killed", mob) }
+            out.push(listed_text(left + 12, y + 9, kills, if killed == 0 { 0x808080u32 } else { 0xbababau32 }, gui_h))
+            let deaths = if by == 0 { filled(ui_lang(reg, "stat_type.minecraft.killed_by.none"), mob, "") } else { filled(ui_lang(reg, "stat_type.minecraft.killed_by"), mob, "$by") }
+            out.push(listed_text(left + 12, y + 18, deaths, if by == 0 { 0x808080u32 } else { 0xbababau32 }, gui_h))
+        }
+    } else {
+        let rows = general_rows(words, reg)
+        for i in 0u64..rows.len() {
+            let y = 38 + i.to_u32().to_i32() * 14 - at
+            if y + 14 < 33 || y > gui_h - 58 { continue }
+            let (label, value) = rows[i]
+            let colour = if i % 2u64 == 0u64 { 0xffffffu32 } else { 0xbababau32 }
+            out.push(listed_text(left + 2, y, label.clone(), colour, gui_h))
+            out.push(listed_text(left + 280 - ui_text_width(value.clone(), reg) - 4, y, value.clone(), colour, gui_h))
+        }
+    }
+    if most > 0 {
+        let view = gui_h - 91
+        let thumb = view * view / (view + most)
+        let thumb = if thumb < 32 { 32 } else if thumb > view - 8 { view - 8 } else { thumb }
+        out.push(UiWidget { kind: WIDGET_SCROLLBAR, x: cx + 148, y: 33 + at * (view - thumb) / most, w: 6, h: thumb, text: "", clip_top: 33, clip_bottom: gui_h - 58 })
+    }
+    let row = gui_h - 52
+    let start = (gui_w - 370) / 2
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: start, y: row, w: 120, h: 20, text: ui_lang(reg, "stat.generalButton"), action: ACTION_OPEN, opens: "StatsGeneral" })
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: start + 125, y: row, w: 120, h: 20, text: ui_lang(reg, "stat.itemsButton"), active: false })
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: start + 250, y: row, w: 120, h: 20, text: ui_lang(reg, "stat.mobsButton"), action: ACTION_OPEN, opens: "StatsMobs", active: !mob_rows(words, reg).is_empty() })
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: (gui_w - 200) / 2, y: row + 25, w: 200, h: 20, text: ui_lang(reg, "gui.done"), action: ACTION_DONE })
+    .Some(out)
+}

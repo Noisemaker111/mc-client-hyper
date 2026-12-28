@@ -1,0 +1,31 @@
+namespace voxel_client
+
+priv fn pack_of(files: [(str, str)]) -> Vec<u8> {
+    let archive = zip.Archive.new()
+    for i in 0u64..files.len() { let _ = try archive.put(files[i].0.clone(), std.bytes.of_str(files[i].1), .Stored) }
+    archive.to_bytes()
+}
+
+test "a picked pack's file wins, its words join the ones under them, and nothing outside assets gets in" {
+    let base = pack_of([("assets/minecraft/texts/splashes.txt", "old"), ("assets/minecraft/lang/en_us.json", "{\"a\": \"one\", \"b\": \"two\"}")])
+    let over = pack_of([("assets/minecraft/texts/splashes.txt", "new"), ("assets/minecraft/lang/en_us.json", "{\"b\": \"three\"}"), ("pack.mcmeta", "{}")])
+    let whole = stacked_packs(base.view_of(), [over.clone()]) ?? []
+    let read = try zip.Archive.from_bytes(whole.view_of())
+    assert read is .Ok(_)
+    if read is .Ok(archive) {
+        assert archive.entries().len() == 2u64
+        let said = try archive.bytes("assets/minecraft/texts/splashes.txt", jar_zip_options())
+        assert said is .Ok(_)
+        if said is .Ok(raw) { assert std.text.from_utf8_lossy(raw.view_of()) == "new" }
+        let words = try archive.bytes("assets/minecraft/lang/en_us.json", jar_zip_options())
+        if words is .Ok(raw) { assert std.text.from_utf8_lossy(raw.view_of()) == "{\"a\": \"one\", \"b\": \"two\",\n\"b\": \"three\"}" }
+    }
+    let kept = pack_loads([base.clone(), over.clone()], "lang")
+    assert kept.len() == 3u64
+    assert kept[2u64].0 == "b" && kept[2u64].1 == "three"
+    let splash = pack_loads([base, pack_of([("assets/minecraft/textures/gui/a.png", "abc"), ("pack.mcmeta", "{}")])], "textures/gui")
+    assert splash.len() == 1u64
+    assert splash[0u64].1 == "3 a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert words_of(std.bytes.of_str("{\"a\": \"%1$$.2f of %d%% \\n\"}").view_of())[0u64].1 == "%1$$s of %s%% \n"
+    assert picked_packs(["resourcePacks:[\"vanilla\",\"file/a.zip\",\"file/../x\"]"]).len() == 1u64
+}

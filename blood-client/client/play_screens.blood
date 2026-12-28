@@ -26,6 +26,7 @@ pub const S2C_SET_DISPLAY_OBJECTIVE: i32 = 0x57
 pub const S2C_SET_ENTITY_LINK: i32 = 0x59
 pub const S2C_SET_OBJECTIVE: i32 = 0x5e
 pub const S2C_SET_SCORE: i32 = 0x61
+pub const S2C_AWARD_STATS: i32 = 0x04
 pub const S2C_UPDATE_ADVANCEMENTS: i32 = 0x74
 pub const S2C_UPDATE_RECIPES: i32 = 0x77
 
@@ -401,6 +402,10 @@ pub fn decode_player_look_at_packet(raw: [u8]) -> (f64, f64, f64) fails { NetErr
 /// `S2C_MERCHANT_OFFERS (0x2D)` into live `CombatSyncState` & chat feedback.
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener
 pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState, mut chat_messages: Vec<str>) -> bool {
+    if pid == S2C_AWARD_STATS {
+        if stats_taken(raw, mut combat.stats) { combat.stats_arrived = true }
+        return true
+    }
     if pid == S2C_HORSE_SCREEN_OPEN {
         if (try mc_read_u8(raw, 0u64)) is .Ok((_wid, p1)) {
             if (try mc_read_varint(raw, p1)) is .Ok((slots, p2)) {
@@ -614,29 +619,8 @@ pub fn load_remaining_jar_models_and_anims(
     if total_block_textures > 0u64 { packer.jar_tiles_loaded = total_block_textures }
     raw_buf.clear()
     if (try archive.bytes_into("assets/minecraft/lang/en_us.json", opts, mut scratch, mut raw_buf)) is .Ok(_ln) {
-        if (try std.text.from_utf8_slice(raw_buf.view_of())) is .Ok(ltxt) {
-            let llines = ltxt.split("\n")
-            for li in 0u64..llines.len() {
-                let parts = llines[li].split("\": \"")
-                if parts.len() == 2u64 {
-                    let kpart = parts[0u64]; let vpart = parts[1u64]
-                    let ksub = kpart.split("\"")
-                    if ksub.len() >= 2u64 {
-                        let k = ksub[1u64].clone()
-                        let vt = vpart.trim()
-                        let val = if vt.ends_with("\",") && vt.len() >= 2u64 {
-                            vt[0u64..(vt.len() - 2u64)].clone()
-                        } else if vt.ends_with("\"") && vt.len() >= 1u64 {
-                            vt[0u64..(vt.len() - 1u64)].clone()
-                        } else {
-                            vt.clone()
-                        }
-                        // The value as the JSON means it, not as it is written there.
-                        reg.lang_en_us.insert(k, val.replace("\\n", "\n").replace("\\\"", "\""))
-                    }
-                }
-            }
-        }
+        let words = words_of(raw_buf.view_of())
+        for i in 0u64..words.len() { reg.lang_en_us.insert(words[i].0.clone(), words[i].1.clone()) }
     }
     if total_block_models > reg.models_parsed { reg.models_parsed = total_block_models }
     bake_item_visuals(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
