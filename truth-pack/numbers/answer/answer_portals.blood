@@ -1,0 +1,42 @@
+namespace voxel_client
+
+/// An End portal or a gateway with the same block on every side of it: its surfaces, and the frame they are looked at in.
+priv fn answer_portals(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let shader = std.bytes.of_str(wgsl_voxel_shader())
+    out.push_u32_le(shader.len().to_u32())
+    out.push_bytes(shader)
+    out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
+    out.push_bytes(packer.pixels.view_of())
+    let turn = 0.017453292f32
+    let cases = q.int()
+    for _ in 0..cases {
+        let state = if q.byte() == 1u8 { STATE_END_GATEWAY } else { STATE_END_PORTAL }
+        let high = q.int().to_i64() * 4_294_967_296i64
+        let time = high + q.int().to_u32().to_i64()
+        let partial = f32.from_bits(q.int().to_u32())
+        let x = f32.from_bits(q.int().to_u32())
+        let y = f32.from_bits(q.int().to_u32())
+        let z = f32.from_bits(q.int().to_u32())
+        let yaw = f32.from_bits(q.int().to_u32()) * turn
+        let pitch = f32.from_bits(q.int().to_u32()) * turn
+        let beside = q.short().to_u16()
+        let world = VoxelWorld.new()
+        let _ = world.set_block(8, 65, 8, state)
+        let around: [(i32, i32, i32); 6] = [(8, 64, 8), (8, 66, 8), (8, 65, 7), (8, 65, 9), (7, 65, 8), (9, 65, 8)]
+        for at in around { let _ = world.set_block(at.0, at.1, at.2, beside) }
+        // The client has been running for 37 ticks and this much of the next.
+        world.clock_lead = ((time - 37i64 + 24_000i64) % 24_000i64).to_u32()
+        let cam = Camera.from_angles(math.Vec3.new(x, y, z), yaw, pitch, 1280u32, 720u32)
+        let m = SkyMoment { dim: DIM_OVERWORLD, biome_kind: vanilla_biome_kind_for_wire_id(0i32), time_of_day: 6000i64, rain_level: 0.0f32, thunder_level: 0.0f32, chunks: 12u32, eye_block: 0u16, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false }
+        out.push_bytes(frame_uniforms(cam, m, frame_sky(cam, m), (37.0f32 + partial) / 20.0f32).view_of())
+        let mesh = ChunkMesh.empty()
+        append_end_portal(mut mesh, world, reg, state, 8, 65, 8)
+        out.push_u32_le((mesh.vertices.len() / 4u64).to_u32())
+        out.push_bytes(pack_vertices_bytes(mesh.vertices.view_of()).view_of())
+    }
+}
+
+fn route_portals(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_portals(mut q, mut out, reg, packer)
+    0u8
+}

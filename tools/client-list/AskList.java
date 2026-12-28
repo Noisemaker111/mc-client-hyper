@@ -45,10 +45,33 @@ public class AskList {
     }
 
     // ---- packets ----
+    /** What the sign_in family asks vanilla's login and cookie handlers. */
+    static final Set<String> SIGNING_IN = Set.of("handles login/hello",
+        "handles login/custom_query",
+        "handles login/cookie_request",
+        "handles login/login_compression",
+        "handles login/game_profile",
+        "handles login/login_disconnect",
+        "handles configuration/cookie_request",
+        "handles configuration/store_cookie",
+        "handles play/cookie_request",
+        "handles play/store_cookie",
+        "sends login/hello",
+        "sends login/key",
+        "sends login/cookie_response",
+        "sends login/custom_query_answer",
+        "sends login/login_acknowledged",
+        "sends configuration/client_information",
+        "sends configuration/custom_payload",
+        "sends configuration/cookie_response",
+        "sends play/cookie_response",
+        "sends handshake/intention");
     static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
         p.listPackets((type, n) -> {
             boolean in = type.flow() == PacketFlow.CLIENTBOUND;
             String proof = !in && phase.equals("play") ? "^multiplayer_wire_actions\\..*_" + Integer.toHexString(n) + "$" : "";
+            String told = (in ? "handles " : "sends ") + phase + "/" + type.id().getPath();
+            if (SIGNING_IN.contains(told)) proof = "^sign_in\\." + told + ", ";
             add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
         });
     }

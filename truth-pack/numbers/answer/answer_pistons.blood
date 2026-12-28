@@ -1,0 +1,62 @@
+namespace voxel_client
+
+/// Pistons that fire: `VoxelWorld.piston_fires` and `tick_moving_blocks`, every cell of the box that is not as it was, what broke,
+/// and what `MovingBlock.drawn` and `offset` make of each block on its way, as `append_moving_blocks` puts them.
+priv fn answer_pistons(mut q: Question, mut out: std.bytes.Bytes) {
+    let yards = q.int()
+    for _ in 0..yards {
+        let world = VoxelWorld.new()
+        let height = q.short().to_u16().to_i16().to_i32(); let floor = q.short().to_u16().to_i16().to_i32(); let roof = q.short().to_u16().to_i16().to_i32()
+        let puts = q.short()
+        for _ in 0u32..puts {
+            let x = q.byte().to_i32() - 2; let y = q.short().to_u16().to_i16().to_i32(); let z = q.byte().to_i32() - 2
+            let _ = world.set_block(x, y, z, q.short().to_u16())
+        }
+        let before: Vec<u16> = Vec.with_capacity(12_000u64)
+        for y in floor..roof { for z in -2i32..18i32 { for x in -2i32..18i32 { before.push(world.get_block(x, y, z)) } } }
+        let acts = q.byte()
+        for _ in 0u8..acts {
+            let act = q.byte(); let param = q.byte()
+            world.level_events.clear()
+            if act == 3u8 { world.tick_moving_blocks() } else { let _ = world.piston_fires((8, height, 8), act, param) }
+            let changed: Vec<(i32, i32, i32, u16)> = []
+            let i = 0u64
+            for y in floor..roof { for z in -2i32..18i32 { for x in -2i32..18i32 {
+                let now = world.get_block(x, y, z)
+                if now != before[i] { changed.push((x, y, z, now)) }
+                i += 1u64
+            } } }
+            out.push_u32_le(changed.len().to_u32())
+            for c in changed { out.push_byte((c.0 + 2).to_u8()); out.push_u32_le(c.1.to_u32()); out.push_byte((c.2 + 2).to_u8()); out.push_u32_le(c.3.to_u32()) }
+            let broken: u32 = 0u32
+            for e in world.level_events { if e.kind == PISTON_BREAK_EVENT { broken += 1u32 } }
+            out.push_u32_le(broken)
+            for e in world.level_events { if e.kind == PISTON_BREAK_EVENT { out.push_byte((e.x + 2).to_u8()); out.push_u32_le(e.y.to_u32()); out.push_byte((e.z + 2).to_u8()); out.push_u32_le(e.data.to_u32()) } }
+            let movers: Vec<((i32, i32, i32), MovingBlock)> = []
+            for y in floor..roof { for z in -2i32..18i32 { for x in -2i32..18i32 { if world.moving_blocks.lookup(mc_pack_block_pos_1211(x, y, z)) is .Some(b) { movers.push(((x, y, z), b)) } } } }
+            out.push_u32_le(movers.len().to_u32())
+            for m in movers {
+                let (at, b) = m
+                out.push_byte((at.0 + 2).to_u8()); out.push_u32_le(at.1.to_u32()); out.push_byte((at.2 + 2).to_u8())
+                let (bx, by, bz) = PISTON_WAYS[b.heading() ^ 1u64]
+                for part in [0.0f32, 0.5f32, 1.0f32] {
+                    let off = b.offset(b.progress_at(part))
+                    let drawn = b.drawn(part)
+                    out.push_byte(drawn.len().to_u8())
+                    for d in drawn {
+                        out.push_u32_le(d.0.to_u32())
+                        let by_what = if d.1 { off } else { (0.0f32, 0.0f32, 0.0f32) }
+                        let lit: (i32, i32, i32) = if d.1 { (bx, by, bz) } else { (0i32, 0i32, 0i32) }
+                        for v in [by_what.0, by_what.1, by_what.2] { out.push_u32_le(v.to_bits()) }
+                        for v in [lit.0, lit.1, lit.2] { out.push_u32_le(v.to_u32()) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn route_pistons(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_pistons(mut q, mut out)
+    0u8
+}

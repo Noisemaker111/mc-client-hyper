@@ -1,0 +1,77 @@
+namespace voxel_client
+
+/// The shaders the client draws sky and world with, its atlas, a corner for each light level, side and cloud, and what
+/// every shader is told about each moment. The scorer runs the shaders themselves, so what is compared is what is drawn.
+priv fn answer_sky(mut q: Question, mut out: std.bytes.Bytes, packer: DynamicAtlasPacker) {
+    for text in [wgsl_sky_shader(), wgsl_voxel_shader()] {
+        let bytes = std.bytes.of_str(text)
+        out.push_u32_le(bytes.len().to_u32())
+        out.push_bytes(bytes)
+    }
+    out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
+    out.push_bytes(packer.pixels.view_of())
+    let corners: Vec<Vertex> = Vec.new()
+    let corner = Vertex { x: 0.0f32, y: 0.0f32, z: 0.0f32, u: 0.5f32, v: 0.5f32, tile_id: 0u32, packed_color: 0xffff_ffffu32, packed_meta: 0u32 }
+    let east: u32 = 2u32
+    for sky in 0u32..16u32 {
+        for blk in 0u32..16u32 {
+            corner.packed_meta = east | (vanilla_light_to_u8(sky.to_f32()).to_u32() << 8u32) | (vanilla_light_to_u8(blk.to_f32()).to_u32() << 16u32)
+            corners.push(corner)
+        }
+    }
+    for side in 0u32..6u32 {
+        corner.packed_meta = side | (255u32 << 8u32) | (255u32 << 16u32)
+        corners.push(corner)
+    }
+    corner.tile_id = TILE_CLOUD_SENTINEL
+    corners.push(corner)
+    out.push_bytes(pack_vertices_bytes(corners.view_of()).view_of())
+    let moments = q.int()
+    for _ in 0..moments {
+        let dim = q.byte()
+        let biome = q.byte()
+        let time = q.int()
+        let rain = f32.from_bits(q.int().to_u32())
+        let thunder = f32.from_bits(q.int().to_u32())
+        let y = f32.from_bits(q.int().to_u32())
+        let yaw = f32.from_bits(q.int().to_u32())
+        let pitch = f32.from_bits(q.int().to_u32())
+        let chunks = q.byte()
+        let eye_block = q.short()
+        let effect = q.byte()
+        let boss = q.byte()
+        let effects = MobEffectsState.empty()
+        // Night vision, blindness, darkness, fire resistance.
+        let ids: [u64; 5] = [64u64, 15u64, 14u64, 32u64, 11u64]
+        if effect > 0u8 { effects.mask = 1u64 << ids[effect.to_u64()] }
+        let turn = 0.017453292f32
+        let cam = Camera.from_angles(math.Vec3.new(8.5f32, y, 8.5f32), yaw * turn, pitch * turn, 1280u32, 720u32)
+        let m = SkyMoment {
+            dim, biome_kind: vanilla_biome_kind_for_wire_id(biome.to_i32()), time_of_day: time.to_i64(), rain_level: rain, thunder_level: thunder,
+            chunks: chunks.to_u32(), eye_block: eye_block.to_u16(), effects, boss_fog: (boss & 1u8) != 0u8, boss_darkens: (boss & 2u8) != 0u8,
+        }
+        let how = q.byte()
+        let other = vanilla_biome_kind_for_wire_id(q.byte().to_i32())
+        let amount = q.int()
+        m.flash = f32.from_bits(q.int().to_u32())
+        if how >= 1u8 && how <= 3u8 { m.air = .Some(border_world(dim, m.biome_kind, other, how, amount).air_around(cam.position)) }
+        if how > 3u8 {
+            // Into the water, a second later over the border, and for one that turns back two seconds later over it again.
+            let clock = EyeClock {}
+            let (first, second) = if how == 4u8 { (other, m.biome_kind) } else { (m.biome_kind, other) }
+            let _ = clock.water_colour(1_000_000_000u64, first, true)
+            let _ = clock.water_colour(2_000_000_000u64, second, true)
+            let last: u64 = 2_000_000_000u64
+            if how == 5u8 { last = 4_000_000_000u64; let _ = clock.water_colour(last, m.biome_kind, true) }
+            m.water_fog = clock.water_colour(last + amount.to_u64() * 1_000_000u64, m.biome_kind, true)
+        }
+        let frame = frame_sky(cam, m)
+        frame.atmo.shadow_strength = 0.0f32
+        out.push_bytes(frame_uniforms(cam, m, frame, 0.0f32).view_of())
+    }
+}
+
+fn route_sky(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_sky(mut q, mut out, packer)
+    0u8
+}

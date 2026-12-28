@@ -216,3 +216,5 @@ function apart(a: Quad, b: Quad) {
   }
   return sum;
 }
+
+export const families = { "blocks": compareBlocks };

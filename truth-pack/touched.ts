@@ -53,6 +53,8 @@ export function reached(items: Item[], roots: string[]): Set<Item> {
 }
 
 const answerOf = (family: string) => `answer_${family.replaceAll("-", "_")}`;
+/** What the scorer calls: it hands the family its question, and writes what goes before the answer. */
+const routeOf = (family: string) => answerOf(family).replace("answer_", "route_");
 
 /** What `answer_main` does before it asks any family: it loads the jar's models, items and atlas, so every answer depends on it. */
 export function loading(items: Item[], answers: Item[], families: string[]): Set<Item> {
@@ -84,7 +86,7 @@ export function familiesTouched(root: string, base: string, numberFamilies: stri
     }
   }
   const depends = (roots: string[]) => reached([...items, ...answers], roots);
-  const by = new Map(numberFamilies.map((f) => [f, depends([answerOf(f)])]));
+  const by = new Map(numberFamilies.map((f) => [f, depends([answerOf(f), routeOf(f)])]));
   const loaded = loading(items, answers, numberFamilies);
   const families = numberFamilies.filter((f) => [...changed].some((c) => by.get(f)!.has(c) || loaded.has(c)));
   // The pictures judge the screens and the HUD: they are drawn for what those depend on and no number already judges.

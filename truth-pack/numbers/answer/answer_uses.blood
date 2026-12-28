@@ -1,0 +1,46 @@
+namespace voxel_client
+
+/// What the client changes by itself when each asked use is made: the cells that end up holding something else.
+priv fn answer_uses(mut q: Question, mut out: std.bytes.Bytes) {
+    let host = mc_rules.WorldHost.new(0u8)
+    for _ in 0..q.int() {
+        let item = q.short().to_i32()
+        let stood: Map<mc_rules.BlockPos, u32> = Map.new()
+        host.cells = Map.new()
+        for _ in 0u8..q.byte() {
+            let at = q.cell()
+            let state = q.short()
+            let _ = stood.insert(at, state)
+            let _ = host.cells.insert(at, state)
+        }
+        let pos = q.cell()
+        let face = q.byte().to_u64()
+        let hit = (q.int().to_f64() / 100.0f64, q.int().to_f64() / 100.0f64, q.int().to_f64() / 100.0f64)
+        let yaw = q.int().to_f64() / 100.0f64
+        let pitch = q.int().to_f64() / 100.0f64
+        let sneaking = q.byte() != 0u8
+        let puts = mc_rules.predict_placing(mut host, mc_rules.Use { item, pos, face, hit, yaw: yaw.to_f32(), pitch: pitch.to_f32(), sneaking })
+        let changed: Vec<mc_rules.Put> = []
+        for i in 0u64..puts.len() {
+            let at = puts[i].pos
+            let was = if stood.lookup(at) is .Some(s) { s } else { 0u32 }
+            let now = mc_rules.get_block_or_air(host, at)
+            let told = false
+            for k in 0u64..changed.len() { if changed[k].pos == at { told = true } }
+            if now != was && !told { changed.push(mc_rules.Put { pos: at, state: now }) }
+        }
+        out.push_byte(changed.len().to_u8())
+        for i in 0u64..changed.len() {
+            let at = changed[i].pos
+            out.push_byte(((at.x - 8 + 256) % 256).to_u32().to_u8())
+            out.push_byte(((at.y - 64 + 256) % 256).to_u32().to_u8())
+            out.push_byte(((at.z - 8 + 256) % 256).to_u32().to_u8())
+            out.push_u32_le(changed[i].state)
+        }
+    }
+}
+
+fn route_uses(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_uses(mut q, mut out)
+    0u8
+}

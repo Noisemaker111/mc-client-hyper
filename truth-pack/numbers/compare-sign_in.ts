@@ -78,3 +78,5 @@ export function compareSignIn(said: Buffer, answered: Buffer, report: Report) {
   }
   if (o.at !== answered.length) throw new Error(`the client answered ${answered.length - o.at} bytes more than was asked`);
 }
+
+export const families = { sign_in: compareSignIn };

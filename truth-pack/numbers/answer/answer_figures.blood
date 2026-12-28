@@ -1,0 +1,66 @@
+namespace voxel_client
+
+/// Writing in the air, lightning and fishing lines: the points of each line, then the quads as with every other entity, a bolt's in a mesh of their own.
+priv fn answer_figures(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let turn = 0.017453292f32
+    let sky = q.byte(); let blk = q.byte()
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let drawn = std.bytes.Bytes.with_capacity(4_194_304u64)
+    let cases = q.int()
+    for _ in 0..cases {
+        let yaw = f32.from_bits(q.int().to_u32()); let pitch = f32.from_bits(q.int().to_u32())
+        let fov = f32.from_bits(q.int().to_u32()); let swing = f32.from_bits(q.int().to_u32())
+        let own = q.byte()
+        let seed = (q.int().to_u32().to_u64() << 32u64) | q.int().to_u32().to_u64()
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = yaw; world.view_pitch_deg = pitch
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in -4i32..13i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        let names: Map<str, str> = Map.new(); let by_uuid: Map<str, i32> = Map.new()
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []; let air_ticks = 300
+        let ticks = 0
+        let steps = q.short()
+        for _ in 0u32..steps {
+            if q.byte() == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32) }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let payload = q.raw.slice(q.at - len + body, q.at)
+            if pid == S2C_SET_ENTITY_DATA {
+                let _ = apply_set_entity_data_packet(payload, 1, mut air_ticks, mut world)
+            } else if apply_combat_play_packet(pid, payload, 1, mut view, mut combat, mut chat, mut world) {
+            } else if pid == S2C_PLAYER_INFO_UPDATE {
+                let _ = try apply_player_info_update_packet(payload, mut names, by_uuid, mut world)
+            } else {
+                let _ = try apply_entity_packet_with_names(pid, payload, 1, names, mut by_uuid, mut world)
+            }
+        }
+        world.bolts.clear()
+        if world.entities.lookup(77) is .Some(e) && e.entity_type == ENTITY_TYPE_LIGHTNING_BOLT { world.bolts.push((77, seed)) }
+        let eye = Camera.from_angles(math.Vec3.new(8.5f32, 65.0f32 + 1.62f32, 8.5f32), yaw * turn, pitch * turn, 1280u32, 720u32)
+        let points: Vec<math.Vec3> = Vec.new()
+        fishing_line_points(world, 1, eye, fov, swing, own != 2u8, mut points)
+        out.push_u32_le(points.len().to_u32())
+        for i in 0u64..points.len() { out.push_u32_le(points[i].x.to_bits()); out.push_u32_le(points[i].y.to_bits()); out.push_u32_le(points[i].z.to_bits()) }
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        let bolt = ChunkMesh.empty()
+        append_lightning_mesh(mut bolt, world)
+        write_drawn(mut drawn, m.solid, packer.pixels)
+        write_drawn(mut drawn, m.see_through, packer.pixels)
+        write_drawn(mut drawn, bolt, packer.pixels)
+    }
+    write_tiles(mut out, packer)
+    write_models(mut out, reg)
+    out.push_bytes(drawn.view_of())
+}
+
+fn route_figures(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_figures(mut q, mut out, reg, packer)
+    0u8
+}

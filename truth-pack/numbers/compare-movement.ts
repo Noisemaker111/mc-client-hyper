@@ -24,3 +24,5 @@ export function compareMovement(said: Buffer, answered: Buffer, report: Report) 
     if (wrong[i]) report.wrong(check, "the player moves otherwise (tools/dump-movement/run.sh compare 3 shows it tick by tick)", names[i]!, `${wrong[i]} of its ${asked[i]} places differ (${((100 * wrong[i]!) / asked[i]!).toFixed(1)}%), first place ${first[i]}`);
   }
 }
+
+export const families = { "movement": compareMovement };

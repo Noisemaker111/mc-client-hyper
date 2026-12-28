@@ -1,0 +1,83 @@
+namespace voxel_client
+
+/// The background the window opened by these packets puts in the atlas' shared place, and its height; "" for one with its own.
+priv fn background_told(packets: Vec<Vec<u8>>) -> (str, u32) {
+    let conn = McClientConn.offline()
+    let world = VoxelWorld.new()
+    for p in packets {
+        let packet = p.view_of()
+        if (try mc_read_varint(packet, 0u64)) is .Ok((id, at)) { conn.apply_play_packet(mut world, id, packet[at..packet.len()]) }
+    }
+    let shared = conn.container.is_open() && conn.container.kind == CONTAINER_DYNAMIC
+    let found = (if shared { conn.container.dynamic_tex_path.clone() } else { "" }, conn.container.dynamic_panel_h)
+    conn.discard()
+    found
+}
+
+/// Every screen and HUD state, as the triangles the window would show, with the atlas they are drawn from.
+priv fn answer_ui(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker, jar: [u8]) {
+    let backgrounds: Vec<str> = Vec.new()
+    out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
+    out.push_bytes(packer.pixels.view_of())
+    let cases = q.int()
+    for _ in 0..cases {
+        let screen = q.text()
+        let _kind = q.text()
+        let packets: Vec<Vec<u8>> = Vec.new()
+        for _ in 0u32..q.short() {
+            let n = q.int().to_u64()
+            let from = q.at
+            q.at += n
+            let packet: Vec<u8> = Vec.with_capacity(n)
+            for i in from..from + n { packet.push(q.raw[i]) }
+            packets.push(packet)
+        }
+        let words: Vec<str> = Vec.new()
+        for _ in 0u8..q.byte() { words.push(q.text()) }
+        let yes: Vec<bool> = Vec.new()
+        for _ in 0u8..q.byte() { yes.push(q.byte() == 1u8) }
+        let acts: Vec<UiAct> = Vec.new()
+        for _ in 0u8..q.byte() {
+            let kind = q.byte()
+            let x = q.short().to_i32()
+            let y = q.short().to_i32()
+            let by = q.short().to_i32()
+            acts.push(UiAct { kind, x, y, by: if by >= 32_768i32 { by - 65_536i32 } else { by } })
+        }
+        let ticks = q.int()
+        let mouse_x = q.short().to_i32()
+        let mouse_y = q.short().to_i32()
+        let held_key = q.short().to_i32()
+        let (background, background_h) = background_told(packets)
+        match ui_mesh(UiQuestion { screen, words, yes, packets, ticks, acts, mouse_x, mouse_y, held_key }, reg) {
+            .Some(mesh) => {
+                out.push_byte(1u8)
+                out.push_u32_le(mesh.vertices.len().to_u32())
+                out.push_bytes(pack_hud_vertices_bytes(mesh.vertices.view_of()).view_of())
+                out.push_u32_le(mesh.indices.len().to_u32())
+                for i in mesh.indices { out.push_u32_le(i) }
+                // Many windows share one place in the atlas for their background: which one lies there, with its tiles the first time.
+                let which = 0u32
+                for i in 0u64..backgrounds.len() { if backgrounds[i] == background { which = i.to_u32() + 1u32 } }
+                let new = which == 0u32 && !background.is_empty()
+                if new { which = backgrounds.len().to_u32() + 1u32 }
+                out.push_u32_le(which)
+                if new {
+                    let tiles = gui_background_tiles(jar, background, background_h)
+                    out.push_u32_le(tiles.len().to_u32())
+                    for t in tiles {
+                        out.push_u32_le(t.0)
+                        out.push_bytes(t.1.view_of())
+                    }
+                    backgrounds.push(background)
+                }
+            }
+            .None => out.push_byte(0u8)
+        }
+    }
+}
+
+fn route_ui(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_ui(mut q, mut out, reg, packer, raw)
+    0u8
+}

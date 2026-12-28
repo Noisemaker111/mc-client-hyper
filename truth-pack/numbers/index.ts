@@ -11,72 +11,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { compareBlocks } from "./compare-blocks";
-import { compareClouds } from "./compare-clouds";
-import { compareRainfall } from "./compare-rainfall";
-import { compareBlockEntities, compareDrawn, compareHands, compareMaps, compareFigures } from "./compare-drawn";
-import { compareCamera } from "./compare-camera";
-import { compareMovingSounds } from "./compare-moving-sounds";
-import { compareMovement } from "./compare-movement";
-import { compareLight } from "./compare-light";
-import { compareSoundEvents } from "./compare-soundevents";
-import { compareBlockSounds } from "./compare-block-sounds";
-import { compareOptions } from "./compare-options";
-import { compareSignIn } from "./compare-sign_in";
-import { comparePacks } from "./compare-packs";
-import { comparePistons } from "./compare-pistons";
-import { comparePortals } from "./compare-portals";
-import { compareTextures } from "./compare-textures";
-import { compareParticles } from "./compare-particles";
-import { compareSky } from "./compare-sky";
-import { compareSlots } from "./compare-slots";
-import { compareSounds } from "./compare-sounds";
-import { compareUi } from "./compare-ui";
-import { compareUses } from "./compare-uses";
-import { compareWeather } from "./compare-weather";
 import { Jar } from "./jar";
 import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-// A line each: two families added at once are not one change.
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = {
-  blocks: compareBlocks,
-  entities: compareDrawn,
-  "block-entities": compareBlockEntities,
-  sky: compareSky,
-  hands: compareHands,
-  slots: compareSlots,
-  particles: compareParticles,
-  weather: compareWeather,
-  clouds: compareClouds,
-  rainfall: compareRainfall,
-  sounds: compareSounds,
-  light: compareLight,
-  movement: compareMovement,
-  camera: compareCamera,
-  "moving-sounds": compareMovingSounds,
-  packs: comparePacks,
-  portals: comparePortals,
-  maps: compareMaps,
-  figures: compareFigures,
-  soundevents: compareSoundEvents,
-  "block-sounds": compareBlockSounds,
-  pistons: comparePistons,
-  textures: compareTextures,
-  ui: compareUi,
-  options: compareOptions,
-  uses: compareUses,
-  sign_in: compareSignIn,
-};
-export const NUMBER_FAMILIES = Object.keys(COMPARE);
+type Compare = (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void;
+const COMPARE: Record<string, Compare> = Object.create(null);
+for (const file of fs.readdirSync(import.meta.dir).filter((f) => /^compare-.*\.ts$/.test(f)).sort()) {
+  const { families } = require(path.join(import.meta.dir, file)) as { families: Record<string, Compare> };
+  for (const [name, compare] of Object.entries(families)) {
+    if (!/^[a-z][a-z0-9_-]*$/.test(name) || COMPARE[name] || typeof compare !== "function") throw new Error(`Bad or duplicate family ${name} in ${file}`);
+    COMPARE[name] = compare;
+  }
+}
+export const NUMBER_FAMILIES = Object.keys(COMPARE).sort();
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
   .flatMap((e) => (e.isDirectory() ? filesUnder(path.join(dir, e.name)) : [path.join(dir, e.name)]));
 const hashOf = (files: string[]) => { const h = crypto.createHash("sha256"); for (const f of files) h.update(path.basename(f)).update("\0").update(fs.readFileSync(f)).update("\0"); return h.digest("hex"); };
 /** Changes when a question, an answer or a comparison does. */
 export const numbersHash = () => hashOf([...filesUnder(import.meta.dir), ...filesUnder(RECORDED)]);
-export const answererHash = () => hashOf(filesUnder(ANSWER_DIR));
+export const answererHash = () => hashOf([...filesUnder(ANSWER_DIR), import.meta.path]) + JSON.stringify(NUMBER_FAMILIES);
 
 /** What vanilla does and the client may not have written yet. Without it the client does nothing there, and that is its answer; once it has a function of this name and shape, that one answers. */
 const NOT_YET: Record<string, string> = {
@@ -99,6 +55,15 @@ const NOT_YET: Record<string, string> = {
 /** Puts the answering program into a copy of the client: its files, and one line at the top of `main` that calls it. */
 export function addAnswerer(clientCopy: string) {
   for (const f of filesUnder(ANSWER_DIR)) fs.copyFileSync(f, path.join(clientCopy, "client", path.basename(f)));
+  // Only the build copy needs a dispatcher. An absent answer fails compilation.
+  const routes = NUMBER_FAMILIES.map((name) => `    if args[2u64] == "${name}" { return route_${name.replaceAll("-", "_")}(args, raw, mut q, mut out, reg, packer) }`);
+  fs.writeFileSync(path.join(clientCopy, "client", "answer_dispatch.blood"), `namespace voxel_client
+
+fn answer_family(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+${routes.join("\n")}
+    7u8
+}
+`);
   const sources = filesUnder(path.join(clientCopy, "client")).filter((f) => f.endsWith(".blood") && path.basename(f) !== "answer_not_yet.blood").map((f) => fs.readFileSync(f, "utf8")).join("\n");
   fs.writeFileSync(path.join(clientCopy, "client", "answer_not_yet.blood"), `namespace voxel_client\n${Object.entries(NOT_YET).filter(([name]) => !sources.includes(`fn ${name}(`)).map(([name, takes]) => `\npub fn ${name}${takes} {}\n`).join("")}`);
   const file = path.join(clientCopy, "client", "main.blood");
