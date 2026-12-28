@@ -99,7 +99,7 @@ final class AskSky {
         for (String side : new String[] { "width", "framebufferWidth" }) Vanilla.set(window, com.mojang.blaze3d.platform.Window.class, side, 1280);
         for (String side : new String[] { "height", "framebufferHeight" }) Vanilla.set(window, com.mojang.blaze3d.platform.Window.class, side, 720);
         Vanilla.set(mc, game, "window", window);
-        Thread other = new Thread(() -> {});
+        Vanilla.set(null, RenderSystem.class, "renderThread", Thread.currentThread());
 
         GameRenderer renderer = Vanilla.blank(GameRenderer.class);
         LightTexture light = Vanilla.blank(LightTexture.class);
@@ -114,6 +114,7 @@ final class AskSky {
         var keys = List.of(BuiltinDimensionTypes.OVERWORLD, BuiltinDimensionTypes.NETHER, BuiltinDimensionTypes.END);
         for (int d = 0; d < 3; d++) stages[d] = new Stage(Stage.connection, new ClientLevel.ClientLevelData(net.minecraft.world.Difficulty.NORMAL, false, false), types.getHolderOrThrow(keys.get(d)));
         var biomes = Stage.access.registryOrThrow(Registries.BIOME);
+        Vanilla.bindTags(biomes); // some water is foggier by its biome's tag
 
         var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
         var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
@@ -158,12 +159,8 @@ final class AskSky {
             o.writeInt(m.time); o.writeFloat(m.rain); o.writeFloat(m.thunder); o.writeFloat(m.y); o.writeFloat(m.yaw); o.writeFloat(m.pitch); o.writeByte(m.chunks);
             Vec3 sky = level.getSkyColor(eye, 1f), clouds = level.getCloudColor(1f);
             colour(o, sky.x, sky.y, sky.z); colour(o, clouds.x, clouds.y, clouds.z);
-            // Its last line clears the screen, which another thread than the drawing one may not: the colour is settled by then.
             Vanilla.set(null, FogRenderer.class, "biomeChangedTime", -1L);
-            Vanilla.set(null, RenderSystem.class, "renderThread", other);
-            try { FogRenderer.setupColor(camera, 1f, level, m.chunks, dark); throw new IllegalStateException("cleared a screen that is not there"); }
-            catch (IllegalStateException e) { if (e.getStackTrace()[0].getClassName().equals("AskSky")) throw e; }
-            Vanilla.set(null, RenderSystem.class, "renderThread", Thread.currentThread());
+            FogRenderer.setupColor(camera, 1f, level, m.chunks, dark);
             colour(o, fog("fogRed"), fog("fogGreen"), fog("fogBlue"));
             o.writeBoolean(level.effects().isFoggyAt(8, 8) || m.bossFog);
             float far = m.chunks * 16;
