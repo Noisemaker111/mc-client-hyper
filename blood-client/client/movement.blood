@@ -35,6 +35,8 @@ pub struct MoveTraits {
     pub jump_strength: f64 = 0.41999998688697815
     pub movement_efficiency: f64 = 0.0
     pub water_efficiency: f64 = 0.0
+    /// How big this player is beside a usual one.
+    pub scale: f64 = 1.0
     pub wing_speed: f32 = 0.05f32
     pub may_fly: bool = false
     /// In spectator mode, which never lands and passes through everything.
@@ -83,6 +85,10 @@ pub struct Mover {
     pub started: bool
     pub swimming: bool
     pub sprinting: bool
+    /// Whether speed has sprinting's share in it: the server can say so apart from the flag.
+    pub sped: bool
+    /// The size taken on at the last tick's end.
+    pub scale: f32
     pub crouching: bool
     pub gliding: bool
     pub flying: bool
@@ -127,6 +133,8 @@ pub fn Mover.new(at: [f64; 3]) -> Mover {
         started: false,
         swimming: false,
         sprinting: false,
+        sped: false,
+        scale: 1.0f32,
         crouching: false,
         gliding: false,
         flying: false,
@@ -162,13 +170,29 @@ pub fn pose_eyes(pose: u8) -> f32 {
     1.62f32
 }
 
+/// @derived net/minecraft/world/entity/EntityDimensions.scale
+priv fn Mover.width(m: Mover) -> f32 { 0.6f32 * m.scale }
+
+/// @derived net/minecraft/world/entity/LivingEntity.getEyeHeight
+pub fn Mover.eye_height(m: Mover) -> f32 { pose_eyes(m.pose) * m.scale }
+
+/// @derived net/minecraft/world/entity/LivingEntity.getScale
+priv fn MoveTraits.size(t: MoveTraits) -> f32 { t.scale.to_f32() }
+
 /// @derived net/minecraft/world/entity/EntityDimensions.makeBoundingBox
-priv fn box_in_pose(at: [f64; 3], pose: u8) -> MoveBox {
-    let half = (0.6f32 / 2.0f32).to_f64()
-    MoveBox { lo: [at[0u64] - half, at[1u64], at[2u64] - half], hi: [at[0u64] + half, at[1u64] + pose_height(pose).to_f64(), at[2u64] + half] }
+priv fn box_in_pose(at: [f64; 3], pose: u8, scale: f32) -> MoveBox {
+    let half = (0.6f32 * scale / 2.0f32).to_f64()
+    MoveBox { lo: [at[0u64] - half, at[1u64], at[2u64] - half], hi: [at[0u64] + half, at[1u64] + (pose_height(pose) * scale).to_f64(), at[2u64] + half] }
 }
 
-pub fn Mover.box_now(m: Mover) -> MoveBox { box_in_pose(m.at, m.pose) }
+/// Starts or ends a sprint.
+/// @derived net/minecraft/world/entity/LivingEntity.setSprinting
+pub fn Mover.sprint(mut m: Mover, on: bool) {
+    m.sprinting = on
+    m.sped = on
+}
+
+pub fn Mover.box_now(m: Mover) -> MoveBox { box_in_pose(m.at, m.pose, m.scale) }
 
 priv fn Mover.block_at(m: Mover) -> [i32; 3] { [floor_int(m.at[0u64]), floor_int(m.at[1u64]), floor_int(m.at[2u64])] }
 
@@ -179,8 +203,8 @@ priv fn Mover.who(m: Mover) -> WhoCollides {
 priv fn kind_at<P: MovePlace>(place: P, room: MoveRoom, at: [i32; 3]) -> MoveKind { room.kind(place.state_at(at[0u64], at[1u64], at[2u64])) }
 
 /// @derived net/minecraft/world/entity/player/Player.canPlayerFitWithinBlocksAndEntitiesWhen
-priv fn fits<P: MovePlace>(m: Mover, place: P, room: MoveRoom, pose: u8) -> bool {
-    let b = box_in_pose(m.at, pose).grown(-0.0000001)
+priv fn fits_in_pose<P: MovePlace>(m: Mover, place: P, room: MoveRoom, pose: u8) -> bool {
+    let b = box_in_pose(m.at, pose, m.traits.size()).grown(-0.0000001)
     box_is_clear(place, room, m.who(), b) && !room.border_stops(m.at, b)
 }
 
@@ -220,7 +244,7 @@ pub fn block_under<P: MovePlace>(m: Mover, place: P, room: MoveRoom, down: f32) 
 
 /// @derived net/minecraft/world/entity/LivingEntity.getAttributeValue
 priv fn Mover.speed(m: Mover) -> f32 {
-    let v = if m.sprinting { m.traits.speed * (1.0 + (0.3f32).to_f64()) } else { m.traits.speed }
+    let v = if m.sped { m.traits.speed * (1.0 + (0.3f32).to_f64()) } else { m.traits.speed }
     std.f64.max(0.0, std.f64.min(1_024.0, v)).to_f32()
 }
 
@@ -299,7 +323,7 @@ priv fn base_tick<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     m.lava_depth = 0.0
     feel_water(mut m, place, room)
     let _ = feel_fluid(mut m, place, room, 2u8, if m.traits.ultrawarm { 0.007 } else { 0.0023333333333333335 })
-    let eyes = m.at[1u64] + pose_eyes(m.pose).to_f64()
+    let eyes = m.at[1u64] + m.eye_height().to_f64()
     let at: [i32; 3] = [floor_int(m.at[0u64]), floor_int(eyes), floor_int(m.at[2u64])]
     let k = kind_at(place, room, at)
     m.eyes_in_water = k.fluid == 1u8 && (at[1u64].to_f32() + fluid_top(place, room, k, at[0u64], at[1u64], at[2u64])).to_f64() > eyes
@@ -356,6 +380,7 @@ pub fn tick_mover<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: Mo
     m.under_water = m.eyes_in_water
     base_tick(mut m, place, room)
     think(mut m, place, room, keys)
+    m.scale = m.traits.size()
     m.at[0u64] = std.f64.max(-29_999_999.0, std.f64.min(29_999_999.0, m.at[0u64]))
     m.at[2u64] = std.f64.max(-29_999_999.0, std.f64.min(29_999_999.0, m.at[2u64]))
     take_pose(mut m, place, room)
@@ -364,9 +389,9 @@ pub fn tick_mover<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: Mo
 
 /// @derived net/minecraft/world/entity/player/Player.updatePlayerPose
 priv fn take_pose<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
-    if !fits(m, place, room, POSE_SWIMMING) { return }
+    if !fits_in_pose(m, place, room, POSE_SWIMMING) { return }
     let want = if m.gliding { POSE_GLIDING } else if m.swims() { POSE_SWIMMING } else if m.keys.sneak && !m.flying { POSE_CROUCHING } else { POSE_STANDING }
-    m.pose = if m.traits.ghost || fits(m, place, room, want) { want } else if fits(m, place, room, POSE_CROUCHING) { POSE_CROUCHING } else { POSE_SWIMMING }
+    m.pose = if m.traits.ghost || fits_in_pose(m, place, room, want) { want } else if fits_in_pose(m, place, room, POSE_CROUCHING) { POSE_CROUCHING } else { POSE_SWIMMING }
 }
 
 /// What the keys ask for this tick.
@@ -376,7 +401,7 @@ priv fn think<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: MoveKe
     let jumped = m.keys.jump
     let sneaked = m.keys.sneak
     let went = m.impulse_starts_sprint()
-    m.crouching = !m.flying && !m.swims() && fits(m, place, room, POSE_CROUCHING) && (sneaked || !fits(m, place, room, POSE_STANDING))
+    m.crouching = !m.flying && !m.swims() && fits_in_pose(m, place, room, POSE_CROUCHING) && (sneaked || !fits_in_pose(m, place, room, POSE_STANDING))
     let slow = m.goes_slowly()
     m.keys = keys
     m.key_ahead = if keys.up == keys.down { 0.0f32 } else if keys.up { 1.0f32 } else { -1.0f32 }
@@ -397,7 +422,7 @@ priv fn think<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: MoveKe
         m.keys.jump = true
     }
     if !m.traits.ghost {
-        let out = (0.6f32).to_f64() * 0.35
+        let out = m.width().to_f64() * 0.35
         ease_out(mut m, place, room, m.at[0u64] - out, m.at[2u64] + out)
         ease_out(mut m, place, room, m.at[0u64] - out, m.at[2u64] - out)
         ease_out(mut m, place, room, m.at[0u64] + out, m.at[2u64] - out)
@@ -407,15 +432,15 @@ priv fn think<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: MoveKe
     let fed = m.traits.fed || m.traits.may_fly
     let may_sprint = !m.sprinting && m.impulse_starts_sprint() && fed && !m.traits.using_item && !m.traits.blind && !m.gliding
     if (m.on_ground || m.under_water) && !sneaked && !went && may_sprint {
-        if m.sprint_window <= 0 && !keys.sprint { m.sprint_window = 7 } else { m.sprinting = true }
+        if m.sprint_window <= 0 && !keys.sprint { m.sprint_window = 7 } else { m.sprint(true) }
     }
-    if (!m.in_water || m.under_water) && may_sprint && keys.sprint { m.sprinting = true }
+    if (!m.in_water || m.under_water) && may_sprint && keys.sprint { m.sprint(true) }
     if m.sprinting {
         let idle = !(m.key_ahead > 0.00001f32) || !fed
         if m.swims() {
-            if (!m.on_ground && !keys.sneak && idle) || !m.in_water { m.sprinting = false }
+            if (!m.on_ground && !keys.sneak && idle) || !m.in_water { m.sprint(false) }
         } else if idle || (m.hit_side && !m.hit_side_lightly) || (m.in_water && !m.under_water) {
-            m.sprinting = false
+            m.sprint(false)
         }
     }
     let toggled = false
@@ -463,7 +488,7 @@ priv fn live<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
         let lava = m.in_lava()
         let deep = if lava { m.lava_depth } else { m.water_depth }
         let wet = m.in_water && deep > 0.0
-        let shallow = if pose_eyes(m.pose).to_f64() < 0.4 { 0.0 } else { 0.4 }
+        let shallow = if m.eye_height().to_f64() < 0.4 { 0.0 } else { 0.4 }
         let stands = m.on_ground && !(deep > shallow)
         if (wet || lava) && !stands {
             m.v[1u64] += (0.04f32).to_f64()
@@ -575,7 +600,7 @@ priv fn travel_through<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
         m.push_ahead(0.02f32)
         let by = m.v
         go(mut m, place, room, by, true)
-        let shallow = if pose_eyes(m.pose).to_f64() < 0.4 { 0.0 } else { 0.4 }
+        let shallow = if m.eye_height().to_f64() < 0.4 { 0.0 } else { 0.4 }
         if m.lava_depth <= shallow {
             m.v = [m.v[0u64] * 0.5, m.v[1u64] * (0.8f32).to_f64(), m.v[2u64] * 0.5]
             m.sink(gravity, falling)
@@ -792,8 +817,8 @@ priv fn look_for_hop<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, dx: f
     if m.traits.jump_boost >= 0 { most += (m.traits.jump_boost + 1).to_f32() * 0.75f32 }
     let far = std.f32.max(speed * 7.0f32, 1.0f32 / per).to_f64()
     let to: [f64; 3] = [from[0u64] + dx.to_f64() + unit[0u64] * far, from[1u64], from[2u64] + dz.to_f64() + unit[2u64] * far]
-    let wide = (0.6f32).to_f64()
-    let ends: [[f64; 3]; 2] = [from, [to[0u64], to[1u64] + pose_height(m.pose).to_f64(), to[2u64]]]
+    let wide = m.width().to_f64()
+    let ends: [[f64; 3]; 2] = [from, [to[0u64], to[1u64] + (pose_height(m.pose) * m.scale).to_f64(), to[2u64]]]
     let near = box_between(ends[0u64], ends[1u64])
     near.lo[0u64] -= wide
     near.lo[2u64] -= wide
@@ -801,7 +826,7 @@ priv fn look_for_hop<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, dx: f
     near.hi[2u64] += wide
     let knee = (0.51f32).to_f64()
     // Straight up from the way ahead, half a body to either side.
-    let side = (0.6f32 * 0.5f32).to_f64()
+    let side = (m.width() * 0.5f32).to_f64()
     let ox = (0.0 * 0.0 - unit[2u64] * 1.0) * side
     let oz = (unit[0u64] * 1.0 - 0.0 * 0.0) * side
     let a = box_between([from[0u64] - ox, from[1u64] + knee, from[2u64] - oz], [to[0u64] - ox, to[1u64] + knee, to[2u64] - oz])
@@ -958,7 +983,7 @@ priv fn touch_blocks<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
 /// @derived net/minecraft/world/level/block/HoneyBlock.isSlidingDown & net/minecraft/world/level/block/HoneyBlock.doSlideMovement
 priv fn slide_down_honey(mut m: Mover, x: i32, y: i32, z: i32) {
     if m.on_ground || m.at[1u64] > y.to_f64() + 0.9375 - 0.0000001 || m.v[1u64] >= -0.08 { return }
-    let side = 0.4375 + (0.6f32 / 2.0f32).to_f64()
+    let side = 0.4375 + (m.width() / 2.0f32).to_f64()
     if !(std.f64.abs(x.to_f64() + 0.5 - m.at[0u64]) + 0.0000001 > side || std.f64.abs(z.to_f64() + 0.5 - m.at[2u64]) + 0.0000001 > side) { return }
     let slow = if m.v[1u64] < -0.13 { -0.05 / m.v[1u64] } else { 1.0 }
     m.v = [m.v[0u64] * slow, -0.05, m.v[2u64] * slow]

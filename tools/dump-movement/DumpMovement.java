@@ -343,8 +343,8 @@ public final class DumpMovement {
         if (!plain && r.nextInt(12) == 0) f |= LACKS;
         int jump = plain || r.nextInt(8) > 0 ? -1 : r.nextInt(5), lift = plain || r.nextInt(14) > 0 ? -1 : r.nextInt(5);
         boolean strange = !plain && r.nextInt(4) == 0;
-        double[] a = { 0.1F, 0.3, 0.6, 0.08, 0.42F, 0, 0 };
-        if (strange) a = new double[] { r.nextDouble() * 0.4, r.nextDouble(), r.nextDouble() * 1.6, r.nextDouble() * 0.12, r.nextDouble(), r.nextDouble(), r.nextDouble() };
+        double[] a = { 0.1F, 0.3, 0.6, 0.08, 0.42F, 0, 0, 1 };
+        if (strange) a = new double[] { r.nextDouble() * 0.4, r.nextDouble(), r.nextDouble() * 1.6, r.nextDouble() * 0.12, r.nextDouble(), r.nextDouble(), r.nextDouble(), r.nextInt(3) > 0 ? 1 : 0.2 + r.nextDouble() * 2 };
         else if (!plain && r.nextInt(4) == 0) a[6] = (1 + r.nextInt(3)) / 3.0;
         float wing = strange ? r.nextFloat() * 0.2F : 0.05F;
         double px = x0 + 1 + r.nextDouble() * (nx - 2), py = y0 + (r.nextInt(3) == 0 ? 1 + r.nextInt(5) : 1 + r.nextDouble() * 8), pz = z0 + 1 + r.nextDouble() * (nz - 2);
@@ -370,7 +370,7 @@ public final class DumpMovement {
         };
         me.input = new KeyboardInput(mc.options);
         Vanilla.set(mc, Minecraft.class, "player", me); Vanilla.set(mc, Minecraft.class, "cameraEntity", me);
-        var had = List.of(Attributes.MOVEMENT_SPEED, Attributes.SNEAKING_SPEED, Attributes.STEP_HEIGHT, Attributes.GRAVITY, Attributes.JUMP_STRENGTH, Attributes.MOVEMENT_EFFICIENCY, Attributes.WATER_MOVEMENT_EFFICIENCY);
+        var had = List.of(Attributes.MOVEMENT_SPEED, Attributes.SNEAKING_SPEED, Attributes.STEP_HEIGHT, Attributes.GRAVITY, Attributes.JUMP_STRENGTH, Attributes.MOVEMENT_EFFICIENCY, Attributes.WATER_MOVEMENT_EFFICIENCY, Attributes.SCALE);
         for (int i = 0; i < a.length; i++) me.getAttribute(had.get(i)).setBaseValue(a[i]);
         me.getAbilities().mayfly = (f & MAYFLY) != 0; me.getAbilities().flying = (f & FLYING) != 0; me.getAbilities().setFlyingSpeed(wing);
         if ((f & ELYTRA) != 0) me.getInventory().armor.set(2, new ItemStack(Items.ELYTRA));
