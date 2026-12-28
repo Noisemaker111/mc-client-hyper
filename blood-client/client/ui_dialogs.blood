@@ -54,6 +54,18 @@ priv fn edit_box(x: i32, y: i32, value: str, focused: bool) -> UiWidget {
     UiWidget { kind: WIDGET_EDIT_BOX, x, y, w: 200, h: 20, text: value.clone(), value: if focused { 1.0f32 } else { 0.0f32 } }
 }
 
+/// A field holds no more than its longest value.
+priv fn first_chars(text: str, most: u64) -> str {
+    let n = 0u64
+    let at = 0u64
+    while at < text.len() && n < most {
+        at += 1u64
+        while !text.is_char_boundary(at) { at += 1u64 }
+        n += 1u64
+    }
+    text[0u64..at].clone()
+}
+
 priv fn plain_button(x: i32, y: i32, w: i32, text: str, active: bool) -> UiWidget {
     UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), active }
 }
@@ -68,7 +80,7 @@ priv fn word(words: [str], i: u64) -> str {
 
 /// The widgets of a dialog, from the texts its constructor is handed; `.None` for any other screen.
 /// @derived net/minecraft/client/gui/screens/ConfirmScreen.init & AlertScreen.init & DisconnectedScreen.init & DirectJoinServerScreen.init & EditServerScreen.init
-pub fn dialog_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+pub fn dialog_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry, turned: [str]) -> Option<Vec<UiWidget>> {
     let out: Vec<UiWidget> = []
     let cx = gui_w / 2
     if name == "ConfirmScreen" {
@@ -103,10 +115,15 @@ pub fn dialog_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: Bake
     } else if name == "EditServerScreen" {
         out.push(centred(17, gui_w, ui_lang(reg, "addServer.title")))
         out.push(grey_label(cx - 99, 53, ui_lang(reg, "addServer.enterName")))
-        out.push(edit_box(cx - 100, 66, ui_lang(reg, "selectServer.defaultName"), true))
+        // The fields hold the server being edited: its name, then its address.
+        out.push(edit_box(cx - 100, 66, if words.len() > 0u64 { words[0u64].clone() } else { ui_lang(reg, "selectServer.defaultName") }, true))
         out.push(grey_label(cx - 99, 94, ui_lang(reg, "addServer.enterIp")))
-        out.push(edit_box(cx - 100, 106, "", false))
-        out.push(plain_button(cx - 100, gui_h / 4 + 72, 200, "${ui_lang(reg, "addServer.resourcePack")}: ${ui_lang(reg, "addServer.resourcePack.prompt")}", true))
+        out.push(edit_box(cx - 100, 106, if words.len() > 1u64 { first_chars(words[1u64].clone(), 128u64) } else { "" }, false))
+        // The button goes round: ask, always take the server's packs, never.
+        let presses = 0u64
+        for i in 0u64..turned.len() { if turned[i] == "serverPacks" { presses += 1u64 } }
+        let choices = ["prompt", "enabled", "disabled"]
+        out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 100, y: gui_h / 4 + 72, w: 200, h: 20, text: "${ui_lang(reg, "addServer.resourcePack")}: ${ui_lang(reg, "addServer.resourcePack.${choices[presses % 3u64]}")}", action: ACTION_TURN, opens: "serverPacks" })
         out.push(plain_button(cx - 100, gui_h / 4 + 114, 200, ui_lang(reg, "addServer.add"), false))
         out.push(plain_button(cx - 100, gui_h / 4 + 138, 200, ui_lang(reg, "gui.cancel"), true))
     } else if name == "JoinMultiplayerScreen" {

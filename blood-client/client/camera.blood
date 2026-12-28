@@ -45,6 +45,9 @@ pub struct Camera {
     pub move_speed: f32
     pub mouse_sensitivity: f32
     pub roll_rad: f32 = 0.0f32
+    /// How far through its stride the view is, and how strongly it swings.
+    pub stride: f32 = 0.0f32
+    pub swing: f32 = 0.0f32
 }
 
 pub fn Camera.from_angles(
@@ -159,15 +162,6 @@ pub fn Camera.step_sprint_fov(mut cam: Camera, sprinting: bool, dt_sec: f32) {
     cam.fov_y_rad = cam.fov_y_rad + (target - cam.fov_y_rad) * alpha
 }
 
-/// Computes Vanilla 1.21.1 `GameRenderer.bobView` first-person walk-bobbing eye offset `(dx_right, dy_up)`.
-/// @derived net/minecraft/client/renderer/GameRenderer.bobView
-pub fn compute_view_bob_offset(walk_phase: f32, walk_amp: f32) -> (f32, f32) {
-    if walk_amp <= 0.001f32 { return (0.0f32, 0.0f32) }
-    let s = std.f32.sin(walk_phase * 3.14159265f32)
-    let c = std.f32.cos(walk_phase * 3.14159265f32)
-    (s * walk_amp * 0.04f32, -(c * walk_amp).abs() * 0.04f32)
-}
-
 /// Converts Mojang-native camera yaw (`0 = +Z`, `+ = clockwise`) to Minecraft protocol yaw degrees.
 pub fn Camera.to_mc_yaw_deg(cam: Camera) -> f32 {
     cam.yaw_rad * 57.2957795f32
@@ -178,7 +172,20 @@ pub fn Camera.to_mc_pitch_deg(cam: Camera) -> f32 {
     cam.pitch_rad * 57.2957795f32
 }
 
+/// The world as seen by eyes that sway with each step; the hand sways along with it.
+/// @derived net/minecraft/client/renderer/GameRenderer.bobView
 pub fn Camera.view_matrix(cam: Camera) -> math.Mat4 {
+    if cam.swing == 0.0f32 { return cam.steady_view() }
+    let pi: f32 = 3.1415927f32
+    let degrees: f32 = 0.017453292f32
+    let side = std.f32.sin(cam.stride * pi) * cam.swing
+    math.Mat4.from_translation(math.Vec3.new(side * 0.5f32, -(std.f32.cos(cam.stride * pi) * cam.swing).abs(), 0.0f32))
+        .mul(math.Mat4.from_rotation_z(side * 3.0f32 * degrees))
+        .mul(math.Mat4.from_rotation_x((std.f32.cos(cam.stride * pi - 0.2f32) * cam.swing).abs() * 5.0f32 * degrees))
+        .mul(cam.steady_view())
+}
+
+priv fn Camera.steady_view(cam: Camera) -> math.Mat4 {
     let fwd = cam.forward()
     if cam.roll_rad.abs() > 0.0001f32 {
         let right = cam.right()

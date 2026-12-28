@@ -187,6 +187,12 @@ pub linear struct McClientConn {
     /// Whether the world joined is a hardcore one.
     pub hardcore: bool
     pub self_using_item: bool
+    /// Which axes the last teleport moved by an amount, keeping the speed along them.
+    pub move_kept: u8
+    /// This player's shared flags, until the player heeds them, and whether they say it burns.
+    pub self_flags: Option<u8>
+    pub self_burns: bool
+    pub air_told: bool
     pub view_distance: u8
     pub xp_progress: f32
     pub xp_level: i32
@@ -1013,6 +1019,23 @@ pub fn extract_self_using_item_1211(payload: [u8], self_entity_id: i32, cur_usin
         cur = next_c
     }
     out
+}
+
+/// This player's shared flags from an entity data packet, where it has them.
+/// @derived net/minecraft/world/entity/Entity.DATA_SHARED_FLAGS_ID
+priv fn extract_self_flags(payload: [u8], self_entity_id: i32) -> Option<u8> {
+    let .Ok((eid, cur)) = try mc_read_varint(payload, 0u64) else { return .None }
+    if eid != self_entity_id { return .None }
+    while cur < payload.len() {
+        let idx = payload[cur]
+        cur += 1u64
+        if idx == 0xffu8 { break }
+        let .Ok((ser, p1)) = try mc_read_varint(payload, cur) else { break }
+        if idx == 0u8 && ser == 0 { return if p1 < payload.len() { .Some(payload[p1]) } else { .None } }
+        let .Some(next_c) = skip_entity_metadata_value(payload, p1, ser) else { break }
+        cur = next_c
+    }
+    .None
 }
 
 /// `Player.DATA_PLAYER_ABSORPTION_ID` (index 15, a float) from `SetEntityData` about this player: its golden
@@ -3309,7 +3332,7 @@ pub fn McClientConn.offline() -> McClientConn {
         saturation: 5.0f32,
         armor: 0,
         air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
-        self_using_item: false,
+        self_using_item: false, move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
         xp_level: 0,
@@ -3463,7 +3486,7 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         saturation: 5.0f32,
         armor: 0,
         air: 300, absorption: 0.0f32, ticks_frozen: 0, hardcore: false,
-        self_using_item: false,
+        self_using_item: false, move_kept: 0u8, self_flags: .None, self_burns: false, air_told: false,
         view_distance: 16u8,
         xp_progress: 0.0f32,
         xp_level: 0,
@@ -3780,27 +3803,10 @@ pub fn McClientConn.send_place_block(
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
-/// Queues and flushes a Play C2S `MovePlayerPosRot` (`0x1B`) packet when in Play phase.
-pub fn McClientConn.send_player_pos_rot(
-    mut conn: McClientConn,
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw_deg: f32,
-    pitch_deg: f32,
-    on_ground: bool,
-) -> bool needs { std.sys.Net } {
-    if conn.phase != ClientPhase.Play {
-        return false
-    }
-    let mv = std.bytes.Bytes.with_capacity(33u64)
-    mc_write_f64_be(mut mv, x)
-    mc_write_f64_be(mut mv, y)
-    mc_write_f64_be(mut mv, z)
-    mc_write_f32_be(mut mv, yaw_deg)
-    mc_write_f32_be(mut mv, pitch_deg)
-    mc_write_bool(mut mv, on_ground)
-    queue_packet(mut conn.tx, C2S_MOVE_PLAYER_POS_ROT, mv.view_of(), conn.threshold, mut conn.packets_out)
+/// Sends a play packet written elsewhere: its number, then its body.
+pub fn McClientConn.send_own(mut conn: McClientConn, packet: [u8]) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    queue_packet(mut conn.tx, packet[0u64].to_i32(), packet[1u64..packet.len()], conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
 
@@ -3941,7 +3947,9 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             }
         }
     } else if packet_id == S2C_SET_ENTITY_DATA {
-        let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world); conn.air = air_cur
+        let air_cur = conn.air; let _ = apply_set_entity_data_packet(raw, conn.entity_id, mut air_cur, mut world)
+        if air_cur != conn.air { conn.air = air_cur; conn.air_told = true }
+        if extract_self_flags(raw, conn.entity_id) is .Some(flags) { conn.self_flags = .Some(flags); conn.self_burns = flags & 1u8 != 0u8 }
         conn.self_using_item = extract_self_using_item_1211(raw, conn.entity_id, conn.self_using_item)
         conn.absorption = extract_self_absorption_1211(raw, conn.entity_id, conn.absorption)
         conn.ticks_frozen = extract_self_ticks_frozen(raw, conn.entity_id, conn.ticks_frozen)
@@ -3978,14 +3986,21 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
             let (pz, p3) = mc_read_f64_be(raw, p2)?
             let (pyaw, p4) = mc_read_f32_be(raw, p3)?
             let (ppitch, p5) = mc_read_f32_be(raw, p4)?
-            let (_flags, p6) = mc_read_u8(raw, p5)?
+            let (flags, p6) = mc_read_u8(raw, p5)?
             let (tid, _p7) = mc_read_varint(raw, p6)?
-            (px, py, pz, pyaw, ppitch, tid)
+            (px, py, pz, pyaw, ppitch, flags, tid)
         }
-        let .Ok((px, py, pz, pyaw, ppitch, tid)) = pose_res else {
+        let .Ok((px, py, pz, pyaw, ppitch, flags, tid)) = pose_res else {
             conn.last_error = .Some(.ProtocolError)
             return
         }
+        // A flagged number is added to where this player already is.
+        conn.move_kept = flags
+        if flags & 1u8 != 0u8 { px += conn.player_x }
+        if flags & 2u8 != 0u8 { py += conn.player_y }
+        if flags & 4u8 != 0u8 { pz += conn.player_z }
+        if flags & 8u8 != 0u8 { pyaw += conn.player_yaw }
+        if flags & 16u8 != 0u8 { ppitch += conn.player_pitch }
         conn.player_x = px; conn.player_y = py; conn.player_z = pz
         conn.player_yaw = pyaw; conn.player_pitch = ppitch; conn.teleport_id = tid
         conn.got_pos = true; conn.pos_synced_from_server = true
@@ -3993,7 +4008,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         queue_packet(mut conn.tx, C2S_CONFIRM_TELEPORT, ct.view_of(), conn.threshold, mut conn.packets_out)
         let mv = std.bytes.Bytes.with_capacity(33u64)
         mc_write_f64_be(mut mv, px); mc_write_f64_be(mut mv, py); mc_write_f64_be(mut mv, pz)
-        mc_write_f32_be(mut mv, pyaw); mc_write_f32_be(mut mv, ppitch); mc_write_bool(mut mv, true)
+        mc_write_f32_be(mut mv, pyaw); mc_write_f32_be(mut mv, ppitch); mc_write_bool(mut mv, false)
         queue_packet(mut conn.tx, C2S_MOVE_PLAYER_POS_ROT, mv.view_of(), conn.threshold, mut conn.packets_out)
     } else if packet_id == S2C_MAP_ITEM_DATA {
         let _ = try world.maps.read(raw)
