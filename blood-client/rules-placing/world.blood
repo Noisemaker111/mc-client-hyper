@@ -1,0 +1,57 @@
+/// The world the shared rules read: the cells about a click, handed over by the client, in the dimension it is in.
+/// The client runs no scheduled ticks (`ClientLevel` drops them), so what a rule asks to be run later is not kept.
+namespace mc_placing
+
+pub enum WorldError { Unloaded }
+
+pub struct ModPack { pub facts: ModFacts = ModFacts {} }
+
+pub struct Books { pub pack: ModPack = ModPack {} }
+
+/// @derived net/minecraft/world/ticks/BlackholeTickAccess
+pub struct Ticks { pub dim: u8 = 0u8 }
+
+fn Ticks.schedule_for(mut ticks: Ticks, when: i64, priority: i8, pos: BlockPos, kind: u8, what: u32) -> bool { false }
+
+pub struct Signal { pub signal: i32 = 0 }
+
+/// What the block entities about the click give a comparator.
+pub struct Signals {
+    pub at: Map<BlockPos, u64>
+    pub entries: Vec<Signal> = []
+}
+
+fn Signals.get_index(signals: Signals, pos: BlockPos) -> Option<u64> { signals.at.lookup(pos) }
+
+pub struct WorldHost {
+    pub cells: Map<BlockPos, u32>
+    pub light_props: LightProps
+    pub dice: JavaRandom = JavaRandom.new(0)
+    pub tick_sched: Ticks = Ticks {}
+    pub books: Books = Books {}
+    pub block_entities: Signals
+    pub lids: Vec<Lid> = []
+    pub world_age: i64 = 0i64
+    /// The data version the world began in: this client only joins worlds of its own.
+    pub begun_in: i32 = 3955
+}
+
+pub fn WorldHost.new(dim: u8) -> WorldHost {
+    WorldHost { cells: Map.new(), light_props: LightProps.new(), block_entities: Signals { at: Map.new() }, tick_sched: Ticks { dim } }
+}
+
+pub fn get_block_or_air(host: WorldHost, pos: BlockPos) -> u32 {
+    if host.cells.lookup(pos) is .Some(state) { state } else { AIR_STATE }
+}
+
+fn WorldHost.get_block_in_dim(host: WorldHost, dim: u8, pos: BlockPos) -> u32 fails { WorldError } {
+    if dim != host.tick_sched.dim { fail WorldError.Unloaded }
+    get_block_or_air(host, pos)
+}
+
+/// The highest cell of a column that holds anything, of those handed over.
+fn WorldHost.surface_y_at(host: WorldHost, x: i32, z: i32) -> i32 {
+    let y: i32 = 319
+    while y > -64 && get_block_or_air(host, BlockPos { x, y, z }) == AIR_STATE { y -= 1 }
+    y
+}

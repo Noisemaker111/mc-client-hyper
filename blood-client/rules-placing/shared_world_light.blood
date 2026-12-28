@@ -1,0 +1,45 @@
+/// Copied by tools/share-server-rules.py from mc-hyper's blood-server/mc-world/light.blood: change it there.
+namespace mc_placing
+
+/// The light facts of every block state, spread out of `light_1211.blood`'s runs.
+pub struct LightProps {
+    table: Vec<u64>
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour.getLightBlock
+pub fn LightProps.new() -> LightProps {
+    let table: Vec<u64> = Vec.filled<u64>(65536u64, 0u64)
+    let runs: u64 = LIGHT_RUN_START.len()
+    for r in 0u64..runs {
+        let from: u64 = LIGHT_RUN_START[r].to_u64()
+        let to: u64 = if r + 1u64 < runs { LIGHT_RUN_START[r + 1u64].to_u64() } else { 26684u64 }
+        for id in from..to {
+            table[id] = LIGHT_RUN_PROPS[r]
+        }
+    }
+    LightProps { table }
+}
+
+/// What light loses going from one state into the next on side `dir` of it; `.None` when none gets through.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.getOpacity
+pub fn LightProps.lost(p: LightProps, from: u32, into: u32, dir: u32) -> Option<i32> {
+    let to: u64 = p.table[into.to_u64()]
+    if closes(p.table[from.to_u64()], to, dir) { return .None }
+    .Some(((to >> 4u32) & 15u64).to_u32().to_i32())
+}
+
+/// How bright the block itself shines.
+///
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getLightEmission
+pub fn LightProps.shines(p: LightProps, state: u32) -> i32 { (p.table[state.to_u64()] & 15u64).to_u32().to_i32() }
+
+/// Whether the faces two states turn to each other close the edge between them. `dir` points from
+/// the first to the second: down, up, north, south, west, east.
+///
+/// @derived net/minecraft/world/level/lighting/LightEngine.shapeOccludes
+priv fn closes(from: u64, to: u64, dir: u32) -> bool {
+    let a: u64 = (from >> (8u32 + 6u32 * dir)) & 63u64
+    let b: u64 = (to >> (8u32 + 6u32 * (dir ^ 1u32))) & 63u64
+    (a != 0u64 || b != 0u64) && (LIGHT_OCCLUDES[a] >> b.to_u32()) & 1u64 != 0u64
+}
