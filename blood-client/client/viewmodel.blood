@@ -519,9 +519,10 @@ priv fn push_item_quad(
     push_lit_quad(mut vertices, mut indices, p0, p1, p2, p3, u0, v0, u1, v1, tile_id, face_dir, PASS_CUTOUT, true, false, s, s, s, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
 }
 
-/// Emits a watertight 3D Mojang `ItemModelGenerator` extruded sprite in model space `[0..1] x [0..1] x [7.5/16..8.5/16]`
-/// transformed by `pose` (used by both first-person `ItemInHandRenderer` and third-person `ItemInHandLayer`!).
-/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.processFrames & createSideElements
+/// A flat item's model: its picture front and back, and a one-pixel-deep wall for every row and column with an
+/// edge in it, reaching from the first such pixel to the last. Vanilla turns the left walls to face right and the
+/// right ones left, so each is seen across the item from the other side.
+/// @derived net/minecraft/client/renderer/block/model/ItemModelGenerator.processFrames & createSideElements & getSpans
 pub fn emit_item_model_generator_mesh(
     pose: Pose4,
     tile_id: u32,
@@ -531,77 +532,66 @@ pub fn emit_item_model_generator_mesh(
     mut vertices: Vec<Vertex>,
     mut indices: Vec<u32>,
 ) -> u64 {
-    let quads: u64 = 0u64
-    let z_min: f32 = 7.5f32 / 16.0f32
-    let z_max: f32 = 8.5f32 / 16.0f32
-
-    // SOUTH (+Z = 8.5/16): UV [0, 0, 16, 16] (`x=0 -> u=0`, `x=1 -> u=1`, `y=1 -> v=0`, `y=0 -> v=1`)
-    let s0 = pose.transform_pt(0.0f32, 1.0f32, z_max)
-    let s1 = pose.transform_pt(0.0f32, 0.0f32, z_max)
-    let s2 = pose.transform_pt(1.0f32, 0.0f32, z_max)
-    let s3 = pose.transform_pt(1.0f32, 1.0f32, z_max)
-    push_item_quad(mut vertices, mut indices, s0, s1, s2, s3, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, sky8, blk8)
-
-    // NORTH (-Z = 7.5/16): UV [16, 0, 0, 16] (outward CCW normal `-Z`, pixel-aligned with SOUTH)
-    let n0 = pose.transform_pt(1.0f32, 1.0f32, z_min)
-    let n1 = pose.transform_pt(1.0f32, 0.0f32, z_min)
-    let n2 = pose.transform_pt(0.0f32, 0.0f32, z_min)
-    let n3 = pose.transform_pt(0.0f32, 1.0f32, z_min)
-    push_item_quad(mut vertices, mut indices, n0, n1, n2, n3, 1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, sky8, blk8)
-    quads += 2u64
-
-    // Watertight 4-direction silhouette pixel-edge extrusion walls (`ItemModelGenerator.createSideElements`)
-    if reg.has_tile_mask(tile_id) {
-        let step: f32 = 1.0f32 / 16.0f32
-        for py in 0u32..16u32 {
-            for px in 0u32..16u32 {
-                if !reg.tile_pixel_opaque(tile_id, px, py) { continue }
-                let lx0 = px.to_f32() * step
-                let lx1 = lx0 + step
-                let ly1 = 1.0f32 - py.to_f32() * step
-                let ly0 = ly1 - step
-                let u0 = (px.to_f32() + 0.25f32) * step
-                let u1 = (px.to_f32() + 0.75f32) * step
-                let v0 = (py.to_f32() + 0.25f32) * step
-                let v1 = (py.to_f32() + 0.75f32) * step
-
-                // Left (-X) exposed edge
-                if px == 0u32 || !reg.tile_pixel_opaque(tile_id, px - 1u32, py) {
-                    let e0 = pose.transform_pt(lx0, ly1, z_min)
-                    let e1 = pose.transform_pt(lx0, ly0, z_min)
-                    let e2 = pose.transform_pt(lx0, ly0, z_max)
-                    let e3 = pose.transform_pt(lx0, ly1, z_max)
-                    push_item_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 3u32, sky8, blk8)
-                    quads += 1u64
-                }
-                // Right (+X) exposed edge
-                if px == 15u32 || !reg.tile_pixel_opaque(tile_id, px + 1u32, py) {
-                    let e0 = pose.transform_pt(lx1, ly1, z_max)
-                    let e1 = pose.transform_pt(lx1, ly0, z_max)
-                    let e2 = pose.transform_pt(lx1, ly0, z_min)
-                    let e3 = pose.transform_pt(lx1, ly1, z_min)
-                    push_item_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 2u32, sky8, blk8)
-                    quads += 1u64
-                }
-                // Top (+Y) exposed edge
-                if py == 0u32 || !reg.tile_pixel_opaque(tile_id, px, py - 1u32) {
-                    let e0 = pose.transform_pt(lx0, ly1, z_min)
-                    let e1 = pose.transform_pt(lx0, ly1, z_max)
-                    let e2 = pose.transform_pt(lx1, ly1, z_max)
-                    let e3 = pose.transform_pt(lx1, ly1, z_min)
-                    push_item_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 0u32, sky8, blk8)
-                    quads += 1u64
-                }
-                // Bottom (-Y) exposed edge
-                if py == 15u32 || !reg.tile_pixel_opaque(tile_id, px, py + 1u32) {
-                    let e0 = pose.transform_pt(lx0, ly0, z_max)
-                    let e1 = pose.transform_pt(lx0, ly0, z_min)
-                    let e2 = pose.transform_pt(lx1, ly0, z_min)
-                    let e3 = pose.transform_pt(lx1, ly0, z_max)
-                    push_item_quad(mut vertices, mut indices, e0, e1, e2, e3, u0, v0, u1, v1, tile_id, 1u32, sky8, blk8)
-                    quads += 1u64
+    let near: f32 = 7.5f32 / 16.0f32
+    let far: f32 = 8.5f32 / 16.0f32
+    let quads: u64 = 2u64
+    push_item_quad(
+        mut vertices, mut indices,
+        pose.transform_pt(0.0f32, 1.0f32, far), pose.transform_pt(0.0f32, 0.0f32, far),
+        pose.transform_pt(1.0f32, 0.0f32, far), pose.transform_pt(1.0f32, 1.0f32, far),
+        0.0f32, 0.0f32, 1.0f32, 1.0f32, tile_id, 0u32, sky8, blk8,
+    )
+    push_item_quad(
+        mut vertices, mut indices,
+        pose.transform_pt(1.0f32, 1.0f32, near), pose.transform_pt(1.0f32, 0.0f32, near),
+        pose.transform_pt(0.0f32, 0.0f32, near), pose.transform_pt(0.0f32, 1.0f32, near),
+        1.0f32, 0.0f32, 0.0f32, 1.0f32, tile_id, 4u32, sky8, blk8,
+    )
+    if !reg.has_tile_mask(tile_id) { return quads }
+    let step: f32 = 1.0f32 / 16.0f32
+    // Up, down, left, right: which neighbour must be clear for a pixel to have an edge there.
+    let toward: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)]
+    for side in 0u64..4u64 {
+        let flat = side < 2u64
+        for line in 0i32..16i32 {
+            let first: i32 = 16i32
+            let last: i32 = -1i32
+            for along in 0i32..16i32 {
+                let (px, py) = if flat { (along, line) } else { (line, along) }
+                if !reg.tile_pixel_opaque(tile_id, px.to_u32(), py.to_u32()) { continue }
+                let (nx, ny) = (px + toward[side].0, py + toward[side].1)
+                let clear = nx < 0i32 || ny < 0i32 || nx > 15i32 || ny > 15i32 || !reg.tile_pixel_opaque(tile_id, nx.to_u32(), ny.to_u32())
+                if clear {
+                    if along < first { first = along }
+                    last = along
                 }
             }
+            if last < 0i32 { continue }
+            let from = first.to_f32() * step
+            let to = (last + 1i32).to_f32() * step
+            let at = line.to_f32() * step
+            let edge = if side == 1u64 || side == 3u64 { at + step } else { at }
+            let (a, b, c, d) = if side == 0u64 {
+                ((from, 1.0f32 - edge, near), (from, 1.0f32 - edge, far), (to, 1.0f32 - edge, far), (to, 1.0f32 - edge, near))
+            } else if side == 1u64 {
+                ((from, 1.0f32 - edge, far), (from, 1.0f32 - edge, near), (to, 1.0f32 - edge, near), (to, 1.0f32 - edge, far))
+            } else if side == 2u64 {
+                ((edge, 1.0f32 - from, far), (edge, 1.0f32 - to, far), (edge, 1.0f32 - to, near), (edge, 1.0f32 - from, near))
+            } else {
+                ((edge, 1.0f32 - from, near), (edge, 1.0f32 - to, near), (edge, 1.0f32 - to, far), (edge, 1.0f32 - from, far))
+            }
+            let (u0, v0, u1, v1) = if flat { (from, at, to, at + step) } else { (at, from, at + step, to) }
+            // `FaceBakery` draws each face's texture a 256th smaller, about its middle.
+            let mid = ((u0 + u1) * 0.5f32, (v0 + v1) * 0.5f32)
+            let lo = shrink_uv((u0, v0), mid)
+            let hi = shrink_uv((u1, v1), mid)
+            push_item_quad(
+                mut vertices, mut indices,
+                pose.transform_pt(a.0, a.1, a.2), pose.transform_pt(b.0, b.1, b.2),
+                pose.transform_pt(c.0, c.1, c.2), pose.transform_pt(d.0, d.1, d.2),
+                lo.0, lo.1, hi.0, hi.1, tile_id, side.to_u32(), sky8, blk8,
+            )
+            quads += 1u64
         }
     }
     quads

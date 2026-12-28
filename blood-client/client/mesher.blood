@@ -1268,6 +1268,35 @@ priv fn emit_element_slice_to_pass(
     }
 }
 
+/// Quads from `first` on, shaded as blocks, take an entity's two diffuse lights by their normal instead.
+/// @derived assets/minecraft/shaders/core/rendertype_entity_cutout.vsh
+priv fn light_quads_as_entity(mut verts: Vec<Vertex>, first: u64) {
+    let i = first
+    while i + 3u64 < verts.len() {
+        let (a, b, c) = (verts[i], verts[i + 1u64], verts[i + 2u64])
+        // A whole cube carries its shade in the fourth byte, any other box in its colour.
+        let apart = (a.packed_color >> 24u32) != 255u32
+        let was = if apart { 1.0f32 } else { face_directional_shade(a.packed_meta & 7u32) }
+        let lit = vanilla_entity_mix_light_f32((a.x, a.y, a.z), (b.x, b.y, b.z), (c.x, c.y, c.z))
+        for k in i..i + 4u64 {
+            let v = verts[k]
+            let r = scale_channel(v.packed_color & 255u32, was, lit)
+            let g = scale_channel((v.packed_color >> 8u32) & 255u32, was, lit)
+            let bl = scale_channel((v.packed_color >> 16u32) & 255u32, was, lit)
+            v.packed_color = 0xff00_0000u32 | r | (g << 8u32) | (bl << 16u32)
+            verts[k] = v
+        }
+        i += 4u64
+    }
+}
+
+/// A colour channel with its block shade taken off (a face drawn without shade is already whole) and `lit` put on.
+priv fn scale_channel(c: u32, was: f32, lit: f32) -> u32 {
+    let whole = c.to_f32() / was
+    let v = (if whole > 255.0f32 { 255.0f32 } else { whole }) * lit + 0.5f32
+    if v > 255.0f32 { 255u32 } else { v.to_u32() }
+}
+
 /// Appends the baked model of `state_id` as part of an entity: meshed alone, then carried from the unit
 /// block at the origin through `pose` and lit with the entity's own light (`BlockRenderDispatcher.renderSingleBlock`).
 /// @derived net/minecraft/client/renderer/block/BlockRenderDispatcher.renderSingleBlock
@@ -1293,6 +1322,7 @@ pub fn append_posed_block_model(
             v.packed_meta = (v.packed_meta & 255u32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
             verts.push(v)
         }
+        light_quads_as_entity(mut verts, base.to_u64())
         for ii in 0u64..parts[pi].indices.len() { inds.push(parts[pi].indices[ii] + base) }
         quads += parts[pi].greedy_quads
     }

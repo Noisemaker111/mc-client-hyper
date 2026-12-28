@@ -247,6 +247,8 @@ pub struct BakedRegistry {
     /// Per item protocol id: the flat icon tile (0 = drawn as its block) and the same-named block's default state.
     pub item_tiles: Vec<u32> = []
     pub item_blocks: Vec<u16> = []
+    /// By item: its model's `ground` display transform.
+    pub item_grounds: Vec<ItemDisplayTransform> = []
     /// Filled bottles by brew: `BREW_COUNT` tiles for the potion, then the splash, then the lingering one.
     pub brew_tiles: Vec<u32> = []
 }
@@ -279,17 +281,23 @@ pub fn BakedRegistry.item_visual(reg: BakedRegistry, item_id: i32) -> (u32, u16)
     (reg.item_tiles[item_id.to_u64()], reg.item_blocks[item_id.to_u64()])
 }
 
-/// Turns an entity's `40_000 + item id` into what the meshers draw (`30_000 + tile`, or a block state).
+/// Items whose model is a shape of its own (a fence's two posts, a button) stand here, past the blocks' states.
+pub const ITEM_MODEL_STATE_BASE: u16 = 27_000u16
+
+/// Turns an entity's `40_000 + item id` into what the meshers draw: `30_000 + tile`, the item's own model, or a block state.
 pub fn BakedRegistry.resolve_item_state(reg: BakedRegistry, item_state: u16) -> u16 {
     if item_state < 40_000u16 { return item_state }
     let (tile, block) = reg.item_visual((item_state - 40_000u16).to_i32())
-    if tile > 0u32 { (30_000u32 + tile).to_u16() } else { block }
+    if tile > 0u32 { return (30_000u32 + tile).to_u16() }
+    let own = (ITEM_MODEL_STATE_BASE + (item_state - 40_000u16)).to_u64()
+    if own < reg.state_to_model.len() && reg.state_to_model[own] != 0u16 { own.to_u16() } else { block }
 }
+
 pub fn BakedRegistry.has_tile_mask(reg: BakedRegistry, tile_id: u32) -> bool {
     ((tile_id + 1u32).to_u64() * 16u64) <= reg.tile_row_masks.len()
 }
 
-/// Returns true if pixel `(px, py)` inside 16x16 atlas tile `tile_id` has alpha >= 128.
+/// Whether pixel `(px, py)` of 16x16 atlas tile `tile_id` shows at all.
 pub fn BakedRegistry.tile_pixel_opaque(reg: BakedRegistry, tile_id: u32, px: u32, py: u32) -> bool {
     if px >= 16u32 || py >= 16u32 { return false }
     let idx = tile_id.to_u64() * 16u64 + py.to_u64()
@@ -5052,6 +5060,7 @@ pub fn bake_item_visuals(
     let names = ITEM_REGISTRY_NAMES_1211.split(" ")
     let cache: Map<str, RawModel> = Map.new()
     let layer_keys: [str; 5] = ["layer0", "layer1", "layer2", "layer3", "layer4"]
+    while reg.state_to_model.len() < ITEM_MODEL_STATE_BASE.to_u64() + names.len() { reg.state_to_model.push(0u16) }
     // Items with a named `TILE_ITEM_*` tile keep it, and share it with any other item using that texture.
     for pass in 0u32..2u32 {
         for id in 0u64..names.len() {
@@ -5068,6 +5077,7 @@ pub fn bake_item_visuals(
             }
             let textures: Map<str, str> = Map.new()
             let generated = false
+            let shaped = false
             let cur = "item/${name}"
             for _ in 0u64..12u64 {
                 let .Some(rm) = raw_model_load_cached(archive, opts, mut scratch, mut raw_buf, mut cache, cur) else { break }
@@ -5076,6 +5086,7 @@ pub fn bake_item_visuals(
                         textures.insert(layer_keys[li].clone(), strip_mc_namespace(tex))
                     }
                 }
+                if rm.has_elements { shaped = true }
                 if rm.parent == "builtin/generated" { generated = true; break }
                 if rm.parent.is_empty() || rm.parent.starts_with("builtin/") { break }
                 cur = rm.parent.clone()
@@ -5105,7 +5116,27 @@ pub fn bake_item_visuals(
                 stack_item_layers(mut packer, layers.view_of(), tint)
             }
             reg.item_tiles.push(flat)
+            if shaped {
+                let pick = BlockstatePick { model_ref: "item/${name}", rot_x: 0, rot_y: 0, uvlock: false }
+                let (model, ok) = bake_from_pick(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut cache, mut packer, mut reg.elements, name, pick)
+                if ok {
+                    reg.state_to_model[ITEM_MODEL_STATE_BASE.to_u64() + id] = reg.models.len().to_u16()
+                    reg.models.push(model)
+                }
+            }
         }
+    }
+    for id in 0u64..names.len() {
+        let ground = ItemDisplayTransform.identity()
+        let cur = "item/${names[id]}"
+        for _ in 0u64..12u64 {
+            ground = parse_jar_display_transform(archive, opts, mut scratch, mut raw_buf, "assets/minecraft/models/${cur}.json", "ground")
+            if ground.loaded { break }
+            let .Some(rm) = raw_model_load_cached(archive, opts, mut scratch, mut raw_buf, mut cache, cur) else { break }
+            if rm.parent.is_empty() || rm.parent.starts_with("builtin/") { break }
+            cur = rm.parent.clone()
+        }
+        reg.item_grounds.push(ground)
     }
     let (overlay, _oc, _ot) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "item/potion_overlay")
     let bottles: [str; 3] = ["item/potion", "item/splash_potion", "item/lingering_potion"]

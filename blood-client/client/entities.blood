@@ -2575,6 +2575,14 @@ priv fn biped_root_pose(ent: RemoteEntity) -> Pose4 {
         .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
 }
 
+/// A shield without a banner, under its item's pose.
+/// @derived net/minecraft/client/model/ShieldModel.createLayer & net/minecraft/client/renderer/BlockEntityWithoutLevelRenderer.renderByItem
+pub fn emit_shield(mut verts: Vec<Vertex>, mut inds: Vec<u32>, pose: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let model = pose.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
+    emit_extra_uv_box(mut verts, mut inds, model, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
+        + emit_extra_uv_box(mut verts, mut inds, model, [26, 0, -1, -3, -1, 2, 6, 6], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
+}
+
 /// `ItemInHandLayer.renderArmWithItem` for one hand: the item hangs from the posed arm and takes its
 /// model's `thirdperson_*hand` display transform; the left hand mirrors it.
 /// @derived net/minecraft/client/renderer/entity/layers/ItemInHandLayer & net/minecraft/client/renderer/block/model/ItemTransform.apply
@@ -2622,8 +2630,7 @@ priv fn emit_hand_item(
         // `BlockEntityWithoutLevelRenderer`: `scale(1, -1, -1)` over the entity model.
         let model = pose.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32))
         if shield {
-            return emit_extra_uv_box(mut verts, mut inds, model, [0, 0, -6, -11, -2, 12, 22, 1], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
-                + emit_extra_uv_box(mut verts, mut inds, model, [26, 0, -1, -3, -1, 2, 6, 6], ENTITY_SHEET_SHIELD_X, ENTITY_SHEET_SHIELD_Y, sky8, blk8, false)
+            return emit_shield(mut verts, mut inds, pose, sky8, blk8)
         }
         // `TridentModel.createLayer`: pole, crossbar and three tines (boxes on half pixels in x and z).
         let half = model.mul(Pose4.translation(-0.5f32 / 16.0f32, 0.0f32, -0.5f32 / 16.0f32))
@@ -2666,38 +2673,6 @@ pub const ITEM_ID_CROSSBOW: i32 = 1_192
 /// `entity/trident.png`
 pub const TRIDENT_SHEET_X: u32 = 256u32
 pub const TRIDENT_SHEET_Y: u32 = 3_136u32
-
-/// A dropped `minecraft:item`: bobbing and spinning, its model under the `ground` display transform
-/// (`item/generated`: up 2px at half size; `block/block`: up 3px at quarter size).
-/// @derived net/minecraft/client/renderer/entity/ItemEntityRenderer.render
-priv fn emit_dropped_item_entity(
-    mut verts: Vec<Vertex>,
-    mut inds: Vec<u32>,
-    ent: RemoteEntity,
-    reg: BakedRegistry,
-    anim_time_sec: f32,
-    sky8: u8,
-    blk8: u8,
-) -> u64 {
-    // An item this client has no model for draws nothing rather than someone else's cube.
-    let shown = reg.resolve_item_state(ent.item_state)
-    if shown == STATE_AIR { return 0u64 }
-    let flat = shown >= 30_000u16
-    let scale: f32 = if flat { 0.5f32 } else { 0.25f32 }
-    let lift: f32 = if flat { 2.0f32 } else { 3.0f32 }
-    // `ItemEntity.bobOffs` is a client-side random phase; the entity id stands in for it.
-    let phase = ent.entity_id.to_f32() * 0.7f32
-    let bob = std.f32.sin(anim_time_sec * 2.0f32 + phase) * 0.1f32 + 0.1f32
-    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + bob + 0.25f32 * scale, ent.z.to_f32())
-        .mul(Pose4.rot_y(anim_time_sec + phase))
-        .mul(Pose4.translation(0.0f32, lift / 16.0f32, 0.0f32))
-        .mul(Pose4.scaling(scale, scale, scale))
-        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    if flat {
-        return emit_item_model_generator_mesh(pose, (shown - 30_000u16).to_u32(), sky8, blk8, reg, mut verts, mut inds)
-    }
-    append_posed_block_model(mut verts, mut inds, reg, shown, pose, sky8, blk8)
-}
 
 // -----------------------------------------------------------------------------
 // Exact Vanilla 1.21.1 `EnderDragonRenderer` & `EndCrystalRenderer` `LayerDefinition` models
@@ -3074,7 +3049,7 @@ priv fn emit_entity_fire_overlay(
         let mirrored = (tier / 2u32) % 2u32 != 0u32
         let u0 = if mirrored { 1.0f32 } else { 0.0f32 }
         let u1 = 1.0f32 - u0
-        push_lit_quad(mut verts, mut inds, (cx - ax, y1, cz - az), (cx - ax, y0, cz - az), (cx + ax, y0, cz + az), (cx + ax, y1, cz + az), u0, 0.0f32, u1, 1.0f32, tile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8)
+        push_lit_quad(mut verts, mut inds, (cx - ax, y1, cz - az), (cx - ax, y0, cz - az), (cx + ax, y0, cz + az), (cx + ax, y1, cz + az), u0, 0.0f32, u1, 1.0f32, tile, 6u32, PASS_CUTOUT, true, false, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8)
         q += 1u64
         left -= 0.45f32
         lift -= 0.45f32
@@ -3125,7 +3100,9 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
     let sky8 = vanilla_light_to_u8(sl.to_f32())
     let blk8 = vanilla_light_to_u8(bl.to_f32())
     if ent.entity_type == ENTITY_TYPE_ITEM {
-        quads += emit_dropped_item_entity(mut vertices, mut indices, ent, reg, anim_time_sec, sky8, blk8)
+        quads += emit_dropped_item(mut vertices, mut indices, world, ent, reg, anim_time_sec)
+    } else if thrown_item(ent.entity_type) is .Some(_) {
+        quads += emit_thrown_item(mut vertices, mut indices, world, ent, reg)
     } else if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON {
         quads += emit_ender_dragon_entity(mut vertices, mut indices, ent, anim_time_sec, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_END_CRYSTAL {
@@ -3287,8 +3264,13 @@ pub fn build_entities_mob_mesh(world: VoxelWorld, reg: BakedRegistry, anim_time_
         if (ent.villager_prof & 0x40u8) != 0u8 {
             quads += emit_entity_fire_overlay(mut vertices, mut indices, ent, reg, world.view_yaw_deg)
         }
-        if !is_supported_mob_type(ent.entity_type) { continue }
+        if !is_supported_mob_type(ent.entity_type) && thrown_item(ent.entity_type) is .None { continue }
+        let first = vertices.len()
         quads += emit_entity_body(mut vertices, mut indices, world, ent, reg, anim_time_sec)
+        // `EntityRenderer.getBlockLightLevel`: whatever burns is lit by its own fire.
+        if (ent.villager_prof & 0x40u8) != 0u8 {
+            for vi in first..vertices.len() { vertices[vi].packed_meta = vertices[vi].packed_meta | 0x00ff_0000u32 }
+        }
     }
 
     ChunkMesh {
