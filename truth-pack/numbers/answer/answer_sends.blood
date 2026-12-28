@@ -1,0 +1,95 @@
+namespace voxel_client
+
+priv fn said_word(mut q: Question) -> str {
+    let bytes: Vec<u8> = []
+    for _ in 0u32..q.short() { bytes.push(q.byte()) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn said_number(words: [str], at: u64) -> i32 {
+    try { std.num.parse_i64(words[at])?.to_i32() } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+/// A look or a place on a face, sent along in hundredths.
+priv fn said_part(words: [str], at: u64) -> f32 { said_number(words, at).to_f32() / 100.0f32 }
+
+priv fn say_one(mut conn: McClientConn, name: str, words: [str]) needs { std.sys.Net } {
+    if name == "play/chat_command" { let _ = conn.send_chat_command(words[0u64].clone()) }
+    else if name == "play/client_command" {
+        if words[0u64] == "respawn" { let _ = conn.send_respawn_request() } else { let _ = conn.send_stats_request() }
+    }
+    else if name == "play/command_suggestion" { let _ = conn.send_command_suggestion(said_number(words, 0u64), words[1u64].clone()) }
+    else if name == "play/container_button_click" { let _ = conn.send_container_button_click(said_number(words, 0u64).to_u8(), said_number(words, 1u64).to_u8()) }
+    else if name == "play/container_close" { let _ = conn.send_container_close(said_number(words, 0u64).to_u8()) }
+    else if name == "play/edit_book" {
+        let pages: Vec<str> = []
+        for i in 3u64..words.len() { pages.push(words[i].clone()) }
+        let _ = conn.send_edit_book(BookDraft { open: true, slot: said_number(words, 0u64), pages, page: 0u64, signing: said_number(words, 1u64) != 0, title: words[2u64].clone() })
+    }
+    else if name == "play/paddle_boat" { let _ = conn.send_paddle_boat(said_number(words, 0u64) != 0, said_number(words, 1u64) != 0) }
+    else if name == "play/pick_item" { let _ = conn.send_pick_item(said_number(words, 0u64)) }
+    else if name == "play/recipe_book_change_settings" { let _ = conn.send_recipe_book_settings(said_number(words, 0u64).to_u8(), said_number(words, 1u64) != 0, said_number(words, 2u64) != 0) }
+    else if name == "play/place_recipe" { let _ = conn.send_place_recipe(said_number(words, 0u64).to_u8(), words[1u64].clone(), said_number(words, 2u64) != 0) }
+    else if name == "play/rename_item" { let _ = conn.send_rename_item(words[0u64].clone()) }
+    else if name == "play/select_trade" { let _ = conn.send_select_trade(said_number(words, 0u64)) }
+    else if name == "play/set_beacon" { let _ = conn.send_set_beacon(said_number(words, 0u64), said_number(words, 1u64)) }
+    else if name == "play/set_carried_item" { let _ = conn.send_set_held_item(said_number(words, 0u64).to_u32()) }
+    else if name == "play/set_creative_mode_slot" { let _ = conn.send_set_creative_slot(said_number(words, 0u64).to_i16(), said_number(words, 1u64), said_number(words, 2u64)) }
+    else if name == "play/sign_update" {
+        let _ = conn.send_sign_update(said_number(words, 0u64), said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64) != 0, words[4u64].clone(), words[5u64].clone(), words[6u64].clone(), words[7u64].clone())
+    }
+    else if name == "play/use_item" {
+        conn.action_sequence = said_number(words, 1u64) - 1
+        let _ = conn.send_use_item(said_number(words, 0u64), said_part(words, 2u64), said_part(words, 3u64))
+    }
+    else if name == "play/use_item_on" {
+        conn.action_sequence = said_number(words, 8u64)
+        let hit = RaycastHit { bx: said_number(words, 1u64), by: said_number(words, 2u64), bz: said_number(words, 3u64), nx: 0, ny: 1, nz: 0, face_id: said_number(words, 4u64),
+            cursor_x: said_part(words, 5u64), cursor_y: said_part(words, 6u64), cursor_z: said_part(words, 7u64), dist: 2.0f32, state_id: STATE_STONE }
+        let _ = conn.send_use_on(said_number(words, 0u64).to_u8(), hit)
+    }
+    else if name == "play/swing" {
+        let hit = RaycastHit { bx: 0, by: 0, bz: 0, nx: 0, ny: 1, nz: 0, face_id: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, dist: 2.0f32, state_id: STATE_STONE }
+        let _ = conn.send_use_on(said_number(words, 0u64).to_u8(), hit)
+    }
+    else if name == "play/player_action" {
+        let action = said_number(words, 0u64)
+        conn.action_sequence = said_number(words, 5u64)
+        if action == 0 { let _ = conn.send_start_dig(said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64), said_number(words, 4u64)) }
+        else if action == 1 { let _ = conn.send_abort_dig(said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64), said_number(words, 4u64)) }
+        else if action == 2 { let _ = conn.send_finish_dig(said_number(words, 1u64), said_number(words, 2u64), said_number(words, 3u64), said_number(words, 4u64)) }
+        else if action == 5 { let _ = conn.send_release_use_item() }
+        else { let _ = conn.send_inventory_action(action) }
+    }
+    else if name == "play/player_command" {
+        conn.entity_id = said_number(words, 0u64)
+        let _ = conn.send_player_command(said_number(words, 1u64))
+    }
+    else if name == "play/interact" {
+        if words[1u64] == "attack" { let _ = conn.send_attack_entity(said_number(words, 0u64), said_number(words, 2u64) != 0) }
+        else { let _ = conn.send_interact_entity(said_number(words, 0u64), said_number(words, 2u64) != 0) }
+    }
+}
+
+/// Each asked thing said with the client's own sender: every byte it then has for the server.
+priv fn answer_sends(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    let conn = McClientConn.offline()
+    for _ in 0..q.int() {
+        let name = said_word(mut q)
+        let words: Vec<str> = []
+        for _ in 0u8..q.byte() { words.push(said_word(mut q)) }
+        conn.tx.clear()
+        conn.wire.clear()
+        conn.phase = ClientPhase.Play
+        say_one(mut conn, name.clone(), words.view_of())
+        out.push_u32_le(conn.wire.len().to_u32())
+        let view = conn.wire.view_of()
+        for i in 0u64..view.len() { out.push_byte(view[i]) }
+    }
+    conn.close()
+}
+
+fn route_sends(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    answer_sends(mut q, mut out)
+    0u8
+}
