@@ -1,0 +1,114 @@
+/// The player-reporting screens as they open before anything is filled in, and the empty advancements window.
+/// @derived net/minecraft/client/gui/screens/reporting/ReportPlayerScreen & ChatReportScreen & NameReportScreen & ReportReasonSelectionScreen & ChatSelectionScreen & net/minecraft/client/gui/screens/advancements/AdvancementsScreen
+namespace voxel_client
+
+pub fn is_report_screen(name: str) -> bool {
+    name == "ReportPlayerScreen" || name == "ChatReportScreen" || name == "NameReportScreen"
+        || name == "ReportReasonSelectionScreen" || name == "ChatSelectionScreen" || name == "AdvancementsScreen"
+}
+
+priv fn said(mut out: Vec<UiWidget>, x: i32, y: i32, text: str) {
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x, y, w: 0, h: 9, text: text.clone() })
+}
+
+/// `drawCenteredString` and `MultiLineLabel.renderCentered`: half the width left of the middle, which for an odd
+/// width is a pixel off where a layout would put it.
+priv fn centred_at(mut out: Vec<UiWidget>, y: i32, gui_w: i32, text: str, reg: BakedRegistry) {
+    let x = gui_w / 2 - ui_text_width(text.clone(), reg) / 2
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x, y, w: 0, h: 9, text: text.clone() })
+}
+
+priv fn press_at(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, text: str, action: u8, active: bool) {
+    out.push(UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), action, active })
+}
+
+priv fn wrapped(mut out: Vec<UiWidget>, x: i32, y: i32, width: i32, text: str, shade: f32, reg: BakedRegistry) {
+    let lines = wrap_lines(text, width, reg)
+    for i in 0u64..lines.len() { { let line = UiWidget { kind: WIDGET_PLAIN_TEXT, x, y: y + i.to_u32().to_i32() * 9, w: 0, h: 9, text: lines[i].clone(), value: shade }; out.push(line) } }
+}
+
+/// The comment box with its hint and count, the tick box beside what it attests to, and the two buttons.
+/// `top` is the comment box's.
+priv fn report_form(mut out: Vec<UiWidget>, top: i32, cx: i32, ticked: bool, named: bool, reg: BakedRegistry) {
+    said(mut out, cx - 140, top - 13, ui_lang(reg, "gui.abuseReport.more_comments"))
+    out.push(UiWidget { kind: WIDGET_EDIT_BOX, x: cx - 140, y: top, w: 280, h: 72, text: "" })
+    let hint = wrap_lines(ui_lang(reg, "gui.abuseReport.describe"), 272, reg)
+    // `MultiLineEditBox`'s hint: its grey at four fifths over the black field.
+    for i in 0u64..hint.len() { out.push(UiWidget { kind: WIDGET_INK, x: cx - 136, y: top + 4 + i.to_u32().to_i32() * 9, w: 0, h: 9, text: hint[i].clone(), colour: 0xB3B3B3u32 }) }
+    let count = "0/1000"
+    out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: cx + 104, y: top + 76, w: 0, h: 9, text: count, value: 160.0f32 / 255.0f32 })
+    // Its words are part of the box: a press on them ticks it.
+    out.push(UiWidget { kind: WIDGET_CHECKBOX, x: cx - 140, y: top + 92, w: 281, h: 17, text: "", value: if ticked { 1.0f32 } else { 0.0f32 }, action: ACTION_TURN, opens: ATTEST })
+    wrapped(mut out, cx - 119, top + 87, 260, ui_lang(reg, "gui.abuseReport.attestation"), 224.0f32 / 255.0f32, reg)
+    press_at(mut out, cx - 124, top + 127, 120, ui_lang(reg, "gui.back"), ACTION_DONE, true)
+    press_at(mut out, cx + 4, top + 127, 120, ui_lang(reg, "gui.abuseReport.send"), ACTION_NONE, ticked && named)
+}
+
+const ATTEST: str = "attest"
+
+const REPORT_REASONS: [str; 10] = [
+    "generic", "hate_speech", "harassment_or_bullying", "self_harm_or_suicide", "imminent_harm",
+    "defamation_impersonation_false_information", "alcohol_tobacco_drugs", "child_sexual_exploitation_or_abuse",
+    "terrorism_or_violent_extremism", "non_consensual_intimate_imagery",
+]
+
+/// The widgets of a reporting or advancements screen; `.None` for any other.
+pub fn report_widgets(name: str, words: [str], turned: [str], gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    if !is_report_screen(name) { return .None }
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    let ticked = false
+    for i in 0u64..turned.len() { if turned[i] == ATTEST { ticked = !ticked } }
+    let whose = if words.len() > 0u64 { words[0u64].clone() } else { "" }
+    if name == "ReportPlayerScreen" {
+        out.push(layout_title(92, gui_w, ui_lang(reg, "gui.abuseReport.title"), reg))
+        let lines = wrap_lines(ui_lang(reg, "gui.abuseReport.message"), 280, reg)
+        // A block as wide as its widest line, centred whole, each line centred in it.
+        let wide = 0
+        for i in 0u64..lines.len() { let w = ui_text_width(lines[i].clone(), reg); if w > wide { wide = w } }
+        let middle = (gui_w - wide) / 2 + wide / 2
+        for i in 0u64..lines.len() { said(mut out, middle - ui_text_width(lines[i].clone(), reg) / 2, 113 + i.to_u32().to_i32() * 9, lines[i].clone()) }
+        // With nothing said yet there is no chat to report.
+        press_at(mut out, cx - 76, 143, 150, ui_lang(reg, "gui.abuseReport.type.chat"), ACTION_NONE, false)
+        press_at(mut out, cx - 76, 169, 150, ui_lang(reg, "gui.abuseReport.type.skin"), ACTION_NONE, true)
+        press_at(mut out, cx - 76, 195, 150, ui_lang(reg, "gui.abuseReport.type.name"), ACTION_NONE, true)
+        press_at(mut out, cx - 76, 247, 150, ui_lang(reg, "gui.cancel"), ACTION_DONE, true)
+    } else if name == "NameReportScreen" {
+        out.push(layout_title(75, gui_w, ui_lang(reg, "gui.abuseReport.name.title"), reg))
+        said(mut out, cx - 140, 100, ui_lang(reg, "gui.abuseReport.name.reporting").replace("%s", "§e${whose}§r"))
+        // A name needs no category, so ticking the box is all it waits for.
+        report_form(mut out, 138, cx, ticked, true, reg)
+    } else if name == "ChatReportScreen" {
+        out.push(layout_title(57, gui_w, ui_lang(reg, "gui.chatReport.title"), reg))
+        press_at(mut out, cx - 140, 74, 280, ui_lang(reg, "gui.chatReport.select_chat"), ACTION_NONE, true)
+        said(mut out, cx - 140, 102, ui_lang(reg, "gui.chatReport.observed_what"))
+        press_at(mut out, cx - 140, 115, 280, ui_lang(reg, "gui.chatReport.select_reason"), ACTION_NONE, true)
+        report_form(mut out, 156, cx, ticked, false, reg)
+    } else if name == "ReportReasonSelectionScreen" {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "gui.abuseReport.reason.title"), reg))
+        out.push(UiWidget { kind: WIDGET_FILL, x: cx - 160, y: 35, w: 320, h: 18, text: "", colour: 128u32 })
+        for i in 0u64..10u64 { said(mut out, cx - 157, 40 + i.to_u32().to_i32() * 18, ui_lang(reg, "gui.abuseReport.reason.${REPORT_REASONS[i]}")) }
+        out.push(UiWidget { kind: WIDGET_FILL, x: cx - 160, y: 261, w: 320, h: 62, text: "", colour: 255u32 })
+        said(mut out, cx - 156, 265, ui_lang(reg, "gui.abuseReport.reason.description"))
+        // The description is written with no shadow.
+        let told = wrap_lines(ui_lang(reg, "gui.abuseReport.reason.generic.description"), 300, reg)
+        for i in 0u64..told.len() { out.push(UiWidget { kind: WIDGET_INK, x: cx - 140, y: 288 + i.to_u32().to_i32() * 9, w: 0, h: 9, text: told[i].clone(), colour: 0xFFFFFFu32 }) }
+        press_at(mut out, cx - 154, 334, 150, ui_lang(reg, "gui.abuseReport.read_info"), ACTION_NONE, true)
+        press_at(mut out, cx + 4, 334, 150, ui_lang(reg, "gui.done"), ACTION_DONE, true)
+    } else if name == "ChatSelectionScreen" {
+        centred_at(mut out, 10, gui_w, ui_lang(reg, "gui.chatSelection.title"), reg)
+        centred_at(mut out, 29, gui_w, ui_lang(reg, "gui.chatSelection.selected").replace("%s/%s", "0/4"), reg)
+        centred_at(mut out, 311, gui_w, ui_lang(reg, "gui.chatSelection.context"), reg)
+        press_at(mut out, cx - 155, 328, 150, ui_lang(reg, "gui.back"), ACTION_DONE, true)
+        press_at(mut out, cx + 5, 328, 150, ui_lang(reg, "gui.done"), ACTION_NONE, false)
+    } else {
+        out.push(layout_title(12, gui_w, ui_lang(reg, "gui.advancements"), reg))
+        press_at(mut out, cx - 100, gui_h - 26, 200, ui_lang(reg, "gui.done"), ACTION_DONE, true)
+        out.push(UiWidget { kind: WIDGET_FILL, x: cx - 117, y: 128, w: 234, h: 113, text: "", colour: 1u32 })
+        centred_at(mut out, 180, gui_w, ui_lang(reg, "advancements.empty"), reg)
+        centred_at(mut out, 232, gui_w, ui_lang(reg, "advancements.sad_label"), reg)
+        out.push(UiWidget { kind: WIDGET_ART, x: cx - 126, y: (gui_h - 140) / 2, w: 252, h: 140, text: "", colour: ART_ADVANCEMENTS })
+        out.push(UiWidget { kind: WIDGET_INK, x: cx - 118, y: (gui_h - 140) / 2 + 6, w: 0, h: 9, text: ui_lang(reg, "gui.advancements"), colour: 0x404040u32 })
+    }
+    .Some(out)
+}
