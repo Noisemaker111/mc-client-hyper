@@ -183,6 +183,10 @@ pub linear struct McClientConn {
     pub got_pos: bool
     pub got_keepalive: bool
     pub pos_synced_from_server: bool
+    /// How high the eyes are above the feet as the player stands now, and whether the server has turned the head since
+    /// the camera last looked.
+    pub eye_height: f32 = 1.62f32
+    pub turned_by_server: bool = false
     pub packets_in: u64
     pub packets_out: u64
     pub action_sequence: i32
@@ -4375,6 +4379,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
     } else if packet_id == S2C_PLAY_PING && raw.len() >= 4u64 {
         // The server times the round trip by the number coming back.
         queue_packet(mut conn.tx, C2S_PLAY_PONG, raw[0u64..4u64], conn.threshold, mut conn.packets_out)
+    } else if packet_id == S2C_PLAYER_LOOK_AT {
+        let _ = try conn.look_at(world, raw)
     } else if packet_id == S2C_ACK_BLOCK_CHANGE {
         conn.ack_block_changes += 1u64
     } else if packet_id == S2C_BLOCK_UPDATE {
@@ -4410,6 +4416,33 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.last_error = .Some(.UnexpectedDisconnect)
         return
     }
+}
+
+/// `/teleport ... facing` and its like: the head turns to a point, or to an entity's feet or eyes.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleLookAt & net/minecraft/world/entity/Entity.lookAt
+priv fn McClientConn.look_at(mut conn: McClientConn, world: VoxelWorld, raw: [u8]) fails { NetError } {
+    let (from, p1) = mc_read_varint(raw, 0u64)?
+    let (tx, p2) = mc_read_f64_be(raw, p1)?
+    let (ty, p3) = mc_read_f64_be(raw, p2)?
+    let (tz, p4) = mc_read_f64_be(raw, p3)?
+    let (at_entity, p5) = mc_read_u8(raw, p4)?
+    if at_entity != 0u8 {
+        let (eid, p6) = mc_read_varint(raw, p5)?
+        let (to, _p7) = mc_read_varint(raw, p6)?
+        if world.entities.lookup(eid) is .Some(e) {
+            tx = e.x; tz = e.z
+            ty = if to == 1 { e.y + vanilla_entity_eye_height(e.entity_type).to_f64() } else { e.y }
+        }
+    }
+    let dx = tx - conn.player_x
+    let dy = ty - (conn.player_y + if from == 1 { conn.eye_height.to_f64() } else { 0.0f64 })
+    let dz = tz - conn.player_z
+    let flat = std.f64.sqrt(dx * dx + dz * dz)
+    let degrees = 57.29577951308232f64
+    let turn = std.f64.atan2(dz, dx) * degrees - 90.0f64
+    conn.player_yaw = (if turn < -180.0f64 { turn + 360.0f64 } else { turn }).to_f32()
+    conn.player_pitch = (-std.f64.atan2(dy, flat) * degrees).to_f32()
+    conn.turned_by_server = true
 }
 
 /// One packet of the configuration before play, as the server sends it: what it says is kept, and its answer queued.
