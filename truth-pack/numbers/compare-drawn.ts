@@ -175,7 +175,9 @@ function* clientQuads(o: Reader): Generator<Quad> {
 /** A cutout pixel is there or it is not; only a blended one keeps its alpha. */
 function finish(q: Quad, least: number) {
   const p = q.pos;
-  const flat = Math.hypot(...cross(sub(p, 1, 0), sub(p, 2, 0))) + Math.hypot(...cross(sub(p, 2, 0), sub(p, 3, 0))) < 1e-6;
+  // The sides of a wing or a fin with no thickness: corners are written to 1/1024 of a block, so they can come out one step wide.
+  const longest = Math.max(...[[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3]].map(([a, b]) => Math.hypot(...sub(p, a!, b!))));
+  const flat = Math.hypot(...cross(sub(p, 1, 0), sub(p, 2, 0))) + Math.hypot(...cross(sub(p, 2, 0), sub(p, 3, 0))) < Math.max(1e-6, (2 * 1.8 * longest) / 1024);
   for (let i = 3; i < 64; i += 4) {
     if (!q.blended) q.look[i] = q.look[i]! / 255 < least ? 0 : 255;
     if (q.look[i]! > 3 && !flat) q.seen = true;
