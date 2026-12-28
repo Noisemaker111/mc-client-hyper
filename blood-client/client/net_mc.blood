@@ -1080,7 +1080,8 @@ pub fn apply_set_entity_data_packet(
                 let e1 = e0
                 e1.stance = (e1.stance & (0xffu8 ^ bit)) | (if on { bit } else { 0u8 })
                 if idx == 6u8 && e1.pose.to_u32().to_i32() != value {
-                    if e1.pose == 15u8 { e1.slid_at = e1.age }
+                    e1.left_pose = e1.pose
+                    e1.left_at = e1.age
                     e1.pose = value.to_u8()
                     e1.pose_since = e1.age
                 }
@@ -1166,16 +1167,29 @@ pub fn apply_set_entity_data_packet(
             continue
         }
         // `Frog.DATA_VARIANT_ID` (17, temperate, warm, cold) and `Sniffer.DATA_STATE` (17), whose animation starts now.
-        if !is_self && idx == 17u8 && ((etype == ENTITY_TYPE_FROG && ser == 24) || (etype == ENTITY_TYPE_SNIFFER && ser == 27)) {
+        if !is_self && idx == 17u8 && ((etype == ENTITY_TYPE_FROG && ser == 24) || (etype == ENTITY_TYPE_SNIFFER && ser == 27) || (etype == ENTITY_TYPE_ARMADILLO && ser == 28)) {
             let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
-                if etype == ENTITY_TYPE_SNIFFER && e1.variant != value { e1.pose_since = e1.age }
+                if etype != ENTITY_TYPE_FROG && e1.variant != value { e1.pose_since = e1.age }
                 e1.variant = value
                 world.upsert_entity(e1)
                 applied = true
             }
             cur = p2
+            continue
+        }
+        // `Camel.DASH` (18).
+        if !is_self && etype == ENTITY_TYPE_CAMEL && idx == 18u8 && ser == 8 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                let on = payload[p1] != 0u8
+                if on && !e1.dashing { e1.dashed_at = e1.age }
+                e1.dashing = on
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
             continue
         }
         // `WitherBoss.DATA_ID_INV` (19).
