@@ -47,6 +47,14 @@ const NOT_YET: Record<string, string> = {
   // `AbstractClientPlayer.getFieldOfViewModifier` looks at in it: the speed attribute, the abilities' own, flying, ticks a bow has been drawn or -1,
   // and a spyglass. Then the option, how much of it effects may change, 1 with the eye in water and 2 in lava, and ticks dead or -1.
   view_widths: "(speed: Vec<f32>, walking: Vec<f32>, flying: Vec<bool>, drawn: Vec<i32>, scoping: Vec<bool>, option: f32, effects: f32, fluid: u8, dead: f32, part: f32, mut degrees: Vec<f32>)",
+  // The lines about the block that is looked at (`LevelRenderer.renderHitOutline`), from its corner: six numbers a line, one end after the other.
+  outline_edges: "(world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32, mut edges: Vec<f32>)",
+  // The cracks in a block being broken (`BlockRenderDispatcher.renderBreakingTexture`), from its corner: x y z u v for each corner, four a piece,
+  // `u v` in the picture of the cracks (`SheetedDecalTextureGenerator` lays it by where the corner is, not by the model's own picture).
+  crack_corners: "(world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32, mut corners: Vec<f32>)",
+  // The walls of the world's border (`LevelRenderer.renderWorldBorder`): west, north, east and south side, the eye, how many chunks it sees, whether the
+  // border grows (1), shrinks (-1) or stands, and the clock in milliseconds. First red, green, blue and alpha, then as with cracks, from the eye. Nothing where none is drawn.
+  border_walls: "(sides: [f64; 4], eye: [f64; 3], chunks: i32, goes: i32, clock: i32, mut walls: Vec<f32>)",
   // The line of every hook in the water, from the hook to the hand (`FishingHookRenderer.render`), point by point. `me` holds one's own
   // rod, seen by `eye` through the `fov` of the options, `swing` through its swing, in the main hand or the other.
   fishing_line_points: "(world: VoxelWorld, me: i32, eye: Camera, fov: f32, swing: f32, main_hand: bool, mut points: Vec<math.Vec3>)",
