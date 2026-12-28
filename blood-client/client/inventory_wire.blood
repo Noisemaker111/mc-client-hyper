@@ -1,0 +1,86 @@
+/// Component patches can contain arbitrary nested stacks and book data. Keep the wire
+/// bytes with the connection and move a small handle when a stack splits or changes slots.
+namespace voxel_client
+
+pub struct SlotComponents {
+    remember: bool = true
+    patches: Vec<Vec<u8>> = []
+}
+
+/// Drop patches no longer referenced by either window or the carried stack before a new
+/// snapshot. Do not reuse handles during a packet, even when it introduces several stacks.
+fn SlotComponents.reclaim(mut pool: SlotComponents, c: ContainerScreenState) {
+    if pool.patches.is_empty() { return }
+    let used = Vec.filled<bool>(pool.patches.len() + 1u64, false)
+    if c.carried.patch < used.len() { used[c.carried.patch] = true }
+    for st in c.player_slots.view_of() { if st.patch < used.len() { used[st.patch] = true } }
+    for st in c.open_slots.view_of() { if st.patch < used.len() { used[st.patch] = true } }
+    for i in 0u64..pool.patches.len() {
+        if !used[i + 1u64] { pool.patches[i] = [] }
+    }
+}
+
+priv fn SlotComponents.keep(mut pool: SlotComponents, raw: [u8]) -> u64 {
+    if raw.len() == 2u64 && raw[0] == 0u8 && raw[1] == 0u8 { return 0u64 }
+    let free = pool.patches.len()
+    for i in 0u64..pool.patches.len() {
+        if pool.patches[i].is_empty() { free = i; continue }
+        if pool.patches[i].len() != raw.len() { continue }
+        let equal = true
+        for j in 0u64..raw.len() {
+            if pool.patches[i][j] != raw[j] { equal = false; break }
+        }
+        if equal { return i + 1u64 }
+    }
+    if free == pool.patches.len() { pool.patches.push(raw.to_vec()) } else { pool.patches[free] = raw.to_vec() }
+    free + 1u64
+}
+
+/// @derived net/minecraft/world/item/ItemStack.OPTIONAL_STREAM_CODEC
+fn SlotComponents.read(mut pool: SlotComponents, raw: [u8], at: u64) -> (ContainerSlotItem, u64) fails { NetError } {
+    let (item, end) = mc_read_wire_slot_1211(raw, at)?
+    if pool.remember && !item.is_empty() {
+        let (_, next) = mc_read_varint(raw, at)?
+        let (_, from) = mc_read_varint(raw, next)?
+        item.patch = pool.keep(raw[from..end])
+    }
+    (item, end)
+}
+
+priv fn SlotComponents.write(pool: SlotComponents, mut out: std.bytes.Bytes, st: ContainerSlotItem) {
+    if st.is_empty() || st.patch == 0u64 {
+        mc_write_wire_slot_1211(mut out, st)
+        return
+    }
+    mc_write_varint(mut out, st.count)
+    mc_write_varint(mut out, st.item_id)
+    out.push_bytes(pool.patches[st.patch - 1u64].view_of())
+}
+
+/// A claim contains final values, including empty slots. A drag can change many slots on release.
+/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.handleInventoryMouseClick
+fn predicted_click_packet(mut c: ContainerScreenState, pool: SlotComponents, window: u8, state: i32, slot: i16, button: u8, mode: i32, creative: bool) -> Vec<u8> {
+    let before = if window == 0u8 { c.player_slots.clone() } else { c.open_slots.clone() }
+    predict_container_slot_click(mut c, slot.to_i32(), button, mode, creative)
+    let after = if window == 0u8 { c.player_slots.view_of() } else { c.open_slots.view_of() }
+    let changed: Vec<u64> = []
+    for i in 0u64..before.len() { if before[i] != after[i] { changed.push(i) } }
+    click_payload(window, state, slot, button, mode, c.carried, pool, changed.view_of(), after)
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundContainerClickPacket.write
+fn click_payload(window: u8, state: i32, slot: i16, button: u8, mode: i32, carried: ContainerSlotItem, pool: SlotComponents, changed: [u64], cells: [ContainerSlotItem]) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(24u64)
+    p.push_byte(window)
+    mc_write_varint(mut p, state)
+    p.push_u16_be(slot.to_u16())
+    p.push_byte(button)
+    mc_write_varint(mut p, mode)
+    mc_write_varint(mut p, changed.len().to_i32())
+    for i in changed {
+        p.push_u16_be(i.to_u16())
+        pool.write(mut p, cells[i])
+    }
+    pool.write(mut p, carried)
+    std.bytes.Bytes.into_vec(move p)
+}

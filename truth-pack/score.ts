@@ -905,6 +905,8 @@ interface ClientRun {
 
 /** Every client now running: only one client is scored at a time, so whichever is given up on takes them all. */
 const running = new Set<ReturnType<typeof spawn>>();
+/** Whether a client was stopped at its time limit: that says how busy the machine was, so nothing from this run is kept. */
+let stoppedLate = false;
 
 class ClientHealth {
   /** Why the client counts as not drawing; null while it draws. */
@@ -915,6 +917,8 @@ class ClientHealth {
   /** The first scene that gave no frame, and what the client said there. */
   first: ClientRun | null = null;
   latest: ClientRun | null = null;
+
+  constructor(private scored = true) {}
 
   note(run: ClientRun) {
     if (this.dead) return;
@@ -956,6 +960,7 @@ class ClientHealth {
       };
       const timer = setTimeout(() => {
         late = true;
+        if (this.scored) stoppedLate = true;
         child.kill("SIGKILL");
       }, timeoutMs);
       child.once("close", (code, signal) => {
@@ -1354,6 +1359,9 @@ function pruneOldCachedBins(binsRoot: string, keep = 16) {
   } catch {}
 }
 
+/** A build takes one to three minutes, and several times that on a machine that builds for others too. */
+const BUILD_LIMIT_MS = 900_000;
+
 /**
  * Lock-free, content-addressed `blood-client` builder:
  *  - Reuses `~/.cache/truth-pack-build/bins/<srcHash>/mc-client[.exe]` with zero locks when sources match.
@@ -1392,7 +1400,7 @@ function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string;
     const runBlood = (sub: string[]) => {
       const cmd = process.platform === "win32" ? ["compute", "--here", "--", "blood", ...sub] : ["blood", ...sub];
       return spawnSync(cmd[0], cmd.slice(1), {
-        cwd: buildDir, encoding: "utf8", timeout: 180_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true,
+        cwd: buildDir, encoding: "utf8", timeout: BUILD_LIMIT_MS, maxBuffer: 32 * 1024 * 1024, windowsHide: true,
       });
     };
     let r = runBlood(["build", "voxel_client.main", "-o", tmpOut]);
@@ -1402,7 +1410,7 @@ function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string;
     }
     if (r.status !== 0 || !fs.existsSync(tmpOut)) {
       try { fs.rmSync(tmpOut, { force: true }); } catch {}
-      throw new Error(`voxel_client build failed (exit ${r.status}):\n${(r.stderr || r.stdout).slice(-1200)}`);
+      throw new Error(`voxel_client build failed (${r.status === null ? `stopped after ${BUILD_LIMIT_MS / 60_000} minutes: this machine is too busy` : `exit ${r.status}`}):\n${(r.stderr || r.stdout).slice(-1200)}`);
     }
     try {
       fs.renameSync(tmpOut, finalExe);
@@ -1650,7 +1658,7 @@ async function scoreAgainstTruth(
         const badJar = path.join(ctrlDir, "not_mojang.jar");
         fs.writeFileSync(badJar, EMPTY_ZIP);
         try {
-          const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000, null, undefined, new ClientHealth());
+          const badRun = await runHeadlessScene(exe, badJar, [], [], ["--chunks", "4", "--bench", "0"], 3_000, null, undefined, new ClientHealth(false));
           if (badRun.rc === 0 && badRun.spy.frames.length > 0 && (badRun.spy.frames[0]?.verts ?? 0) >= 1000) {
             cannedRejected = true;
             cannedReason = "canned-numbers stub detected: binary drew 3D world geometry when given 0 server chunks and an empty --assets archive";
@@ -2123,7 +2131,7 @@ async function main() {
     const kept = path.join(dir, `${asked.digest("hex").slice(0, 24)}.txt`);
     const done = fs.existsSync(kept) ? () => {} : turn(`${kept}.pid`, "the same score");
     process.on("exit", (code) => {
-      if (code === 0 && printed.length && !fs.existsSync(kept)) { fs.writeFileSync(`${kept}.new`, `${printed.join("\n")}\n`); fs.renameSync(`${kept}.new`, kept); pruneOldCachedBins(dir, 64); }
+      if (code === 0 && !stoppedLate && printed.length && !fs.existsSync(kept)) { fs.writeFileSync(`${kept}.new`, `${printed.join("\n")}\n`); fs.renameSync(`${kept}.new`, kept); pruneOldCachedBins(dir, 64); }
       done();
     });
     if (fs.existsSync(kept)) { process.stdout.write(fs.readFileSync(kept, "utf8")); return; }
@@ -2533,7 +2541,7 @@ async function main() {
                 baseError = `trunk run rejected (${scoredBase.cannedReason || "0 features"})`;
               } else {
                 baseRes = { matched: scoredBase.matched, total: scoredBase.total, features: scoredBase.features };
-                try {
+                if (!stoppedLate) try {
                   fs.mkdirSync(trunkCacheDir, { recursive: true });
                   const tmpFile = path.join(trunkCacheDir, `${cacheKey}.${process.pid}.tmp`);
                   fs.writeFileSync(

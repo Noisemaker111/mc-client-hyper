@@ -685,7 +685,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let live_air = if air_override >= 0 { air_override } else { conn.air }
     let live_using_item = conn.self_using_item
     if conn.combat.border_updates > 0u64 {
-        world.border = conn.combat.border
+        world.border = conn.combat.border_now()
         world.entities_dirty = true
     }
     let live_xp_bar = conn.xp_progress
@@ -1400,7 +1400,7 @@ priv fn run_interactive_window_client(
                 if setting_taken(mut settings, video.lines(), line) && !settings_keep_in(own_folder(), [line.clone()]) { write_line("the settings could not be kept for next time") }
             }
         }
-        let (next_slot, slot_changed) = step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta)
+        let (next_slot, slot_changed) = if conn.container.is_open() { (selected_slot, false) } else { step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta) }
         selected_slot = next_slot
         if slot_changed && connected && conn.phase == ClientPhase.Play { connected = conn.send_set_held_item(selected_slot) }
 
@@ -1445,8 +1445,8 @@ priv fn run_interactive_window_client(
         let _ = assets.tick_animations_gpu(mc_tick)
         let raw_dt = ns_to_ms(now - last_frame_ns) / 1000.0
         last_frame_ns = now
-        conn.combat.border.gone += raw_dt * 1000.0
-        world.border = conn.combat.border
+        conn.combat.step_border(raw_dt * 1000.0)
+        world.border = conn.combat.border_now()
         world.clock_ms = ((now / 1_000_000u64) % 3_000u64).to_i64().to_i32()
         let dt = if raw_dt > 0.05 { 0.05f32 } else if raw_dt < 0.0001 { 0.0001f32 } else { raw_dt.to_f32() }
         // `Gui.tick`: a newly held item shows its name for 40 ticks, fading over the last 10.
@@ -1535,10 +1535,14 @@ priv fn run_interactive_window_client(
                     if action == ACTION_DONE { conn.container.close(); connected = conn.send_container_close(wid) }
                     else if action == ACTION_TURN { connected = conn.send_container_button_click(wid, if opens == "prev" { 1u8 } else if opens == "next" { 2u8 } else { 3u8 }) }
                 }
+            } else if hov >= 0 && connected && conn.phase == ClientPhase.Play && st.hotbar_key > 0u32 && st.hotbar_key <= 9u32 {
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), (st.hotbar_key - 1u32).to_u8(), 2)
+            } else if hov >= 0 && connected && conn.phase == ClientPhase.Play && st.drop_pressed && conn.container.carried.is_empty() {
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), if st.sprint { 1u8 } else { 0u8 }, 4)
             } else if st.lmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
-                predict_container_slot_click(mut conn.container, hov, 0u8, click_mode); connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 0u8, click_mode)
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 0u8, click_mode)
             } else if st.rmb_clicked && hov >= 0 && connected && conn.phase == ClientPhase.Play {
-                predict_container_slot_click(mut conn.container, hov, 1u8, 0); connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, 0)
+                connected = conn.send_container_click(conn.container.window_id, conn.container.state_id, hov.to_i16(), 1u8, click_mode)
             }
         } else if !chat_input.open && !paused {
             conn.container.recipes.typing = false; conn.container.recipes.button_focused = false
@@ -1582,7 +1586,10 @@ priv fn run_interactive_window_client(
             } else {
                 let dig_act = mining.step_dig(st.lmb_held && st.captured, hit_opt, dt * conn.combat.mining_speed_mult())
                 match dig_act {
-                    MiningAction.StartDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_start_dig(bx, by, bz, face_id) } },
+                    MiningAction.StartDig { bx, by, bz, face_id } => {
+                        predict_attack(mut world, bx, by, bz)
+                        if connected && conn.phase == ClientPhase.Play { connected = conn.send_start_dig(bx, by, bz, face_id) }
+                    },
                     MiningAction.AbortDig { bx, by, bz, face_id } => { if connected && conn.phase == ClientPhase.Play { connected = conn.send_abort_dig(bx, by, bz, face_id) } },
                     MiningAction.FinishDig { bx, by, bz, face_id } => {
                         particles.engine.destroy_block(world, assets.registry, bx, by, bz, world.get_block(bx, by, bz))

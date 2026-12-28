@@ -105,12 +105,14 @@ priv fn crack_picture(facing: u32, p: (f32, f32, f32)) -> (f32, f32) {
     }
 }
 
-/// Lays the cracks on each side of `on`, whose corners count from `from`.
-priv fn crack_sides(on: ChunkMesh, from: (f32, f32, f32), mut corners: Vec<f32>) {
+/// Lays the cracks on each side of `on`, whose corners count from `from`. The mesher says of a model's side which way it counts
+/// as looking, by the last digit of its corners where it is slanted; a side that says nothing is asked for its own.
+priv fn crack_sides(on: ChunkMesh, by_model: bool, from: (f32, f32, f32), mut corners: Vec<f32>) {
     for q in 0u64..on.vertices.len() / 4u64 {
         let p: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
         for k in 0u64..4u64 { let v = on.vertices[q * 4u64 + k]; p[k] = (v.x - from.0, v.y - from.1, v.z - from.2) }
-        let facing = quad_facing(p[0u64], p[1u64], p[2u64])
+        let told = on.vertices[q * 4u64].packed_meta & 7u32
+        let facing = if by_model && told < 6u32 { told } else { quad_facing(p[0u64], p[1u64], p[2u64]) }
         for k in 0u64..4u64 {
             let (u, v) = crack_picture(facing, p[k])
             for n in [p[k].0, p[k].1, p[k].2, u, v] { corners.push(n) }
@@ -126,7 +128,7 @@ pub fn crack_corners(world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i
     let mesh = ChunkMesh.empty()
     let layers = ChunkMesh.empty()
     // Its corners as near to nothing as they go: what is far from there has lost its last digits.
-    append_world_block_model(mut mesh, mut layers, world, reg, state, (x, y, z), (0, 0, 0), (0.0f32, 0.0f32, 0.0f32), (x, y, z))
+    append_world_block_model(mut mesh, mut layers, world, reg, state, (x, y, z), (0, 0, 0), (0.0f32, 0.0f32, 0.0f32), (x, y, z), true)
     let hidden: [bool; 6] = [false; 6]
     for dir in 0u32..6u32 {
         let (nx, ny, nz) = neighbor_offset_for_dir(dir)
@@ -134,7 +136,7 @@ pub fn crack_corners(world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i
     }
     for part in [mesh, layers] {
         let all: Vec<f32> = []
-        crack_sides(part, (0.0f32, 0.0f32, 0.0f32), mut all)
+        crack_sides(part, true, (0.0f32, 0.0f32, 0.0f32), mut all)
         for q in 0u64..all.len() / 20u64 {
             let at = q * 20u64
             let shut = false
@@ -161,8 +163,8 @@ priv fn crack_furniture(world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z
     let mesh = ChunkMesh.empty()
     let layers = ChunkMesh.empty()
     append_block_entities_mesh(mut mesh, mut layers, alone, reg)
-    crack_sides(mesh, (8.0f32, 72.0f32, 8.0f32), mut corners)
-    crack_sides(layers, (8.0f32, 72.0f32, 8.0f32), mut corners)
+    crack_sides(mesh, false, (8.0f32, 72.0f32, 8.0f32), mut corners)
+    crack_sides(layers, false, (8.0f32, 72.0f32, 8.0f32), mut corners)
 }
 
 /// The cracks in a block as they are drawn, `stage` (0 to 9) far: a hair off each side, as `RenderType.crumbling` lifts them.
@@ -210,46 +212,50 @@ priv const CRACK_LIFT: f32 = 0.004f32
 
 // ---- the world's border ----
 
-/// The world's border, which may be on its way from one width to another.
-/// @derived net/minecraft/world/level/border/WorldBorder
+/// A border on its way from one width to another: how long that takes and how much of it is over, in milliseconds.
+/// @derived net/minecraft/world/level/border/WorldBorder$MovingBorderExtent
 @derive(Copy, Eq)
-pub struct WorldBorder {
-    pub x: f64 = 0.0
-    pub z: f64 = 0.0
-    pub from: f64 = BORDER_WIDEST
-    pub to: f64 = BORDER_WIDEST
-    /// How long the change takes and how much of that is over, in milliseconds.
+pub struct BorderChange {
+    pub from: f64 = 0.0
+    pub to: f64 = 0.0
     pub lasts: f64 = 0.0
     pub gone: f64 = 0.0
 }
 
-/// @derived net/minecraft/world/level/border/WorldBorder.MAX_SIZE
-priv const BORDER_WIDEST: f64 = 59_999_968.0
+/// What is drawn of it: least x and z, then most, and 1 while it grows, -1 while it shrinks, else 0.
+@derive(Copy, Eq)
+pub struct WorldBorder {
+    pub sides: [f64; 4] = [-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0]
+    pub goes: i32 = 0
+}
+
 /// @derived net/minecraft/world/level/border/WorldBorder.absoluteMaxSize
 priv const BORDER_FURTHEST: f64 = 29_999_984.0
 
+/// The border goes to another width, at once or over `lasts` milliseconds. A width that is no number changes nothing.
 /// @derived net/minecraft/world/level/border/WorldBorder.setSize & net/minecraft/world/level/border/WorldBorder.lerpSizeBetween
-pub fn WorldBorder.goes_to(mut b: WorldBorder, from: f64, to: f64, lasts: f64) {
-    b.from = if lasts > 0.0 { from } else { to }
-    b.to = to
-    b.lasts = lasts
-    b.gone = 0.0
+pub fn CombatSyncState.border_goes_to(mut c: CombatSyncState, from: f64, to: f64, lasts: f64) {
+    if !(to >= 0.0) || lasts > 0.0 && !(from >= 0.0) { return }
+    c.border_change = if lasts > 0.0 { BorderChange { from, to, lasts } } else { BorderChange {} }
+    c.border_half_size = (if lasts > 0.0 { from } else { to }) * 0.5
 }
 
 /// @derived net/minecraft/world/level/border/WorldBorder$MovingBorderExtent.getSize
-pub fn WorldBorder.width(b: WorldBorder) -> f64 { if b.gone < b.lasts { b.from + (b.to - b.from) * (b.gone / b.lasts) } else { b.to } }
+pub fn CombatSyncState.step_border(mut c: CombatSyncState, ms: f64) {
+    let b = c.border_change
+    if b.gone >= b.lasts { return }
+    b.gone += ms
+    c.border_half_size = (if b.gone < b.lasts { b.from + (b.to - b.from) * (b.gone / b.lasts) } else { b.to }) * 0.5
+    c.border_change = b
+}
 
-/// 1 while it grows, -1 while it shrinks, else 0.
-/// @derived net/minecraft/world/level/border/WorldBorder$MovingBorderExtent.getStatus
-pub fn WorldBorder.goes(b: WorldBorder) -> i32 { if b.gone >= b.lasts { 0 } else if b.to < b.from { -1 } else { 1 } }
-
-/// Least x and z, then most.
-/// @derived net/minecraft/world/level/border/WorldBorder.getMinX
-pub fn WorldBorder.sides(b: WorldBorder) -> [f64; 4] {
-    let far = b.width() * 0.5
-    let out: [f64; 4] = [b.x - far, b.z - far, b.x + far, b.z + far]
-    for i in 0u64..4u64 { out[i] = std.f64.max(-BORDER_FURTHEST, std.f64.min(BORDER_FURTHEST, out[i])) }
-    out
+/// @derived net/minecraft/world/level/border/WorldBorder.getMinX & net/minecraft/world/level/border/WorldBorder$MovingBorderExtent.getStatus
+pub fn CombatSyncState.border_now(c: CombatSyncState) -> WorldBorder {
+    let far = c.border_half_size
+    let sides: [f64; 4] = [c.border_cx - far, c.border_cz - far, c.border_cx + far, c.border_cz + far]
+    for i in 0u64..4u64 { sides[i] = std.f64.max(-BORDER_FURTHEST, std.f64.min(BORDER_FURTHEST, sides[i])) }
+    let b = c.border_change
+    WorldBorder { sides, goes: if b.gone >= b.lasts { 0 } else if b.to < b.from { -1 } else { 1 } }
 }
 
 /// The walls of a border: red, green, blue and alpha, then x y z u v a corner from the eye, four corners a wall. Nothing where
@@ -291,7 +297,7 @@ pub fn border_walls(sides: [f64; 4], eye: [f64; 3], chunks: i32, goes: i32, cloc
     }
 }
 
-priv fn part_of(v: f64) -> f32 { (v - std.f64.floor(v)).to_f32() }
+priv fn past_whole(v: f64) -> f32 { (v - std.f64.floor(v)).to_f32() }
 
 /// Those walls as they are drawn. The shader lays their picture by where in the world each point is (half a picture a block),
 /// so a corner says only where that starts.
@@ -300,7 +306,7 @@ pub fn build_world_border_mesh(world: VoxelWorld) -> ChunkMesh {
     let mesh = ChunkMesh.empty()
     let eye: [f64; 3] = [world.cam_x.to_f64(), world.cam_y.to_f64(), world.cam_z.to_f64()]
     let walls: Vec<f32> = []
-    border_walls(world.border.sides(), eye, world.draw_radius_chunks, world.border.goes(), world.clock_ms, mut walls)
+    border_walls(world.border.sides, eye, world.draw_radius_chunks, world.border.goes, world.clock_ms, mut walls)
     if walls.is_empty() { return mesh }
     let packed = pack_vertex_color((walls[0u64] * 255.0f32 + 0.5f32).to_u8(), (walls[1u64] * 255.0f32 + 0.5f32).to_u8(), (walls[2u64] * 255.0f32 + 0.5f32).to_u8(), walls[3u64])
     for w in 0u64..(walls.len() - 4u64) / 20u64 {
@@ -310,8 +316,8 @@ pub fn build_world_border_mesh(world: VoxelWorld) -> ChunkMesh {
         // Whether its picture runs with the axis or against it.
         let with = (walls[at + 8u64] > walls[at + 3u64]) == (walls[at + 5u64 + c] > walls[at + c])
         let start = walls[at + c].to_f64() + eye[c]
-        let u = part_of(walls[at + 3u64].to_f64() - (if with { start } else { -start }) * 0.5)
-        let v = part_of(walls[at + 4u64].to_f64() + (walls[at + 1u64].to_f64() + eye[1u64]) * 0.5)
+        let u = past_whole(walls[at + 3u64].to_f64() - (if with { start } else { -start }) * 0.5)
+        let v = past_whole(walls[at + 4u64].to_f64() + (walls[at + 1u64].to_f64() + eye[1u64]) * 0.5)
         let dir = if along_x { if with { 4u32 } else { 5u32 } } else if with { 3u32 } else { 2u32 }
         let meta = pack_vertex_meta_uv(dir, PASS_TRANSLUCENT, UV_MODE_RAW_ATLAS, 255u8, 255u8) | 128u32
         let first = mesh.vertices.len().to_u32()

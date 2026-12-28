@@ -5,6 +5,9 @@ import type { Report } from "./report";
 const BY: Record<string, [by: string, off: number]> = {
   stride: ["GameRenderer.bobView", 1e-4], blow: ["GameRenderer.bobHurt", 1e-4], "width of the view": ["GameRenderer.tickFov & getFov", 1e-3],
   "night vision": ["GameRenderer.getNightVisionScale", 1e-4], "a boss's darkness": ["GameRenderer.getDarkenWorldAmount", 1e-4],
+  // Ours stands just before the eye, nearly flat, where vanilla's lies flat on the screen: a pixel and a half apart at the most.
+  "a used totem": ["GameRenderer.renderItemActivationAnimation", 1.5], nausea: ["GameRenderer.renderConfusionOverlay", 1e-3],
+  "through another's eyes": ["GameRenderer.checkEntityPostEffect", 1e-4],
 };
 
 export function compareCamera(said: Buffer, answered: Buffer, report: Report) {
