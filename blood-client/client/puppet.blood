@@ -1,0 +1,113 @@
+/// The window a step runner holds: with `--puppet` the game's own loop takes each tick's keys from a line on stdin
+/// instead of from a window, runs exactly one tick on it, and answers with what the client then holds. The words are
+/// vanilla's own key names (`down:key.forward up:key.forward click:key.attack turn:10,0 cursor:4,5 chat:hello`).
+namespace voxel_client
+
+pub struct Puppet {
+    pub on: bool
+    pub ticks: u64 = 0u64
+    /// Keys held, and what was pressed since the last tick only.
+    pub held: WindowPollState
+    pub chat: Vec<u8>
+    pub read: std.bytes.Bytes
+    pub taken: u64 = 0u64
+}
+
+pub fn Puppet.off() -> Puppet { Puppet { on: false, held: Puppet.idle(), chat: [], read: std.bytes.Bytes.new() } }
+
+pub fn Puppet.on_stdin() -> Puppet { Puppet { on: true, held: Puppet.idle(), chat: [], read: std.bytes.Bytes.new() } }
+
+priv fn Puppet.idle() -> WindowPollState { WindowPollState { open: true, captured: true } }
+
+/// The next line of input, `.None` when there is no more.
+priv fn Puppet.line(mut p: Puppet) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let all = p.read.view_of()
+        let at = p.taken
+        while at < all.len() {
+            if all[at] == 10u8 {
+                let line: Vec<u8> = []
+                for i in p.taken..at { line.push(all[i]) }
+                p.taken = at + 1u64
+                let text = try std.text.from_utf8(line)
+                return .Some(if text is .Ok(s) { s.clone() } else { "" })
+            }
+            at += 1u64
+        }
+        let got = try std.sys.Stdio.read_in(mut p.read)
+        let more = if got is .Ok(n) { n > 0u64 } else { false }
+        if !more { return .None }
+    }
+}
+
+/// What the keyboard and mouse say on the next tick.
+pub fn Puppet.next(mut p: Puppet) -> WindowPollState needs { std.sys.Stdio } {
+    p.ticks += 1u64
+    // What was pressed last tick is not pressed again.
+    p.held.lmb_clicked = false
+    p.held.rmb_clicked = false
+    p.held.toggle_inv = false
+    p.held.escape_pressed = false
+    p.held.drop_pressed = false
+    p.held.swap_offhand = false
+    p.held.mouse_dx = 0
+    p.held.mouse_dy = 0
+    p.held.hotbar_key = 0u32
+    let .Some(line) = p.line() else {
+        p.held.open = false
+        return p.held
+    }
+    let words = line.split(" ")
+    for i in 0u64..words.len() { p.word(words[i].trim()) }
+    p.held
+}
+
+priv fn Puppet.word(mut p: Puppet, word: str) {
+    let parts = word.split(":")
+    if parts.len() < 2u64 { return }
+    let what = parts[0u64]
+    let arg = parts[1u64]
+    if what == "down" { p.key(arg, true, true) } else if what == "up" { p.key(arg, false, false) }
+    else if what == "click" { p.key(arg, false, true) }
+    else if what == "chat" {
+        p.chat.push(2u8)
+        let text = std.bytes.of_str(arg)
+        for i in 0u64..text.len() { p.chat.push(if text[i] == 95u8 { 32u8 } else { text[i] }) }
+        p.chat.push(13u8)
+    } else if what == "turn" || what == "cursor" {
+        let by = arg.split(",")
+        if by.len() < 2u64 { return }
+        let x = puppet_number(by[0u64])
+        let y = puppet_number(by[1u64])
+        if what == "turn" { p.held.mouse_dx = x; p.held.mouse_dy = y } else { p.held.cursor_x = x; p.held.cursor_y = y }
+    }
+}
+
+priv fn puppet_number(text: str) -> i32 {
+    let got: Option<i64> = try std.num.parse_i64(text)
+    if got is .Some(v) { v.to_i32() } else { 0 }
+}
+
+/// A key goes down (`held`), is pressed this tick (`pressed`), or comes up (neither).
+priv fn Puppet.key(mut p: Puppet, name: str, held: bool, pressed: bool) {
+    let stays = held || !pressed
+    if name == "key.forward" { p.held.forward = held || pressed }
+    else if name == "key.back" { p.held.backward = held || pressed }
+    else if name == "key.left" { p.held.left = held || pressed }
+    else if name == "key.right" { p.held.right = held || pressed }
+    else if name == "key.jump" { p.held.up = held || pressed }
+    else if name == "key.sneak" { p.held.down = held || pressed }
+    else if name == "key.sprint" { p.held.sprint = held || pressed }
+    else if name == "key.attack" { if stays { p.held.lmb_held = held }; if pressed { p.held.lmb_clicked = true } }
+    else if name == "key.use" { if stays { p.held.rmb_held = held }; if pressed { p.held.rmb_clicked = true } }
+    else if name == "key.inventory" { if pressed { p.held.toggle_inv = true } }
+    else if name == "key.drop" { if pressed { p.held.drop_pressed = true } }
+    else if name == "key.swapOffhand" { if pressed { p.held.swap_offhand = true } }
+    else if name == "key.escape" { if pressed { p.held.escape_pressed = true } }
+    else if pressed && name.starts_with("key.hotbar.") {
+        p.held.hotbar_key = (name.byte(11u64) - 48u8).to_u32()
+    }
+}
+
+/// The chat keys typed since the last tick.
+pub fn Puppet.typed(mut p: Puppet) -> Vec<u8> { std.mem.take(mut p.chat) }

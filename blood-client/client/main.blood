@@ -1151,6 +1151,7 @@ priv fn run_interactive_window_client(
     show_f3_initial: bool,
     width: u32,
     height: u32,
+    mut puppet: Puppet,
 ) -> u8 needs { std.sys.Random, std.sys.Dns, http.Client, http.ClientFetchCtrl, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks, WgpuHost, Win32Host } {
     if host.is_empty() {
         write_line("error: --connect <host:port> is required (no synthetic toy worlds)")
@@ -1170,7 +1171,7 @@ priv fn run_interactive_window_client(
 
     let title_str = "Minecraft 1.21.1 — ${host}:${port}"
     let title_bytes = std.bytes.of_str(title_str)
-    let win_rc = Win32Host.open(title_bytes.view_of(), width, height)
+    let win_rc = if puppet.on { 0 } else { Win32Host.open(title_bytes.view_of(), width, height) }
     if win_rc != 0 {
         write_line("error: native Win32 desktop window unavailable on this host (code $win_rc); use --headless --out <png>")
         return 20u8
@@ -1195,7 +1196,7 @@ priv fn run_interactive_window_client(
     }
     let _ = assets.tick_animations_gpu(0u64)
 
-    let att_rc = WgpuHost.attach_window_win32(Win32Host.hinstance(), Win32Host.hwnd())
+    let att_rc = if puppet.on { 0 } else { WgpuHost.attach_window_win32(Win32Host.hinstance(), Win32Host.hwnd()) }
     if att_rc != 0 {
         write_line("error: wgpu_host_attach_window_win32 failed with code $att_rc")
         return 21u8
@@ -1236,6 +1237,7 @@ priv fn run_interactive_window_client(
     let cur_h = height
     let display_fps: i64 = 0i64
     let last_frame_ns = std.sys.Clock.now()
+    let first_frame_ns = last_frame_ns
     let last_hud_ns = last_frame_ns
     let frames_in_window: u64 = 0u64
     let connected = true
@@ -1257,7 +1259,7 @@ priv fn run_interactive_window_client(
     let shown_background = ""
 
     loop {
-        let st = poll_win32_window()
+        let st = if puppet.on { puppet.next() } else { poll_win32_window() }
         if !st.open { break }; if leave || (!connected && placed_from_server) { conn.close(); leave = false; paused = false; placed_from_server = false; if run_multiplayer_picker_screen(assets, cur_w, cur_h) is .Some((nh, np)) && (try McClientConn.join(nh, np, username, Account.from_outside())) is .Ok(nc) { conn = nc; connected = true; world = VoxelWorld.new(); world.video = VideoOptions.kept(); world.learn_colliders(assets.registry) } else { return 0u8 } }
         if st.resized && st.width > 0u32 && st.height > 0u32 {
             let _ = WgpuHost.resize(st.width, st.height); cam.set_viewport(st.width, st.height); cur_w = st.width; cur_h = st.height
@@ -1290,7 +1292,7 @@ priv fn run_interactive_window_client(
             switcher.point((st.cursor_x.to_f32() / g_scale).to_i32(), (st.cursor_y.to_f32() / g_scale).to_i32(), (cur_w.to_f32() / g_scale).to_i32(), (cur_h.to_f32() / g_scale).to_i32())
             if !st.f3_held && switcher.choose(conn.game_mode, conn.combat.permission) is .Some(command) && connected && conn.phase == ClientPhase.Play { connected = conn.send_chat_command(command) }
         }
-        let chat_bytes = poll_win32_chat_bytes()
+        let chat_bytes = if puppet.on { puppet.typed() } else { poll_win32_chat_bytes() }
         // A sign being written on takes the keys; Escape closes it and sends what it says.
         let writing = conn.sign_edit.is_some() || draft.open
         if draft.open {
@@ -1441,9 +1443,9 @@ priv fn run_interactive_window_client(
             own.obey(mut conn)
             if conn.combat.has_forced_hotbar { selected_slot = conn.combat.forced_hotbar_slot; conn.combat.has_forced_hotbar = false }
         }
-        let now = std.sys.Clock.now(); let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
+        let now = if puppet.on { first_frame_ns + puppet.ticks * 50_000_000u64 } else { std.sys.Clock.now() }; let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
         let _ = assets.tick_animations_gpu(mc_tick)
-        let raw_dt = ns_to_ms(now - last_frame_ns) / 1000.0
+        let raw_dt = if puppet.on { 0.05 } else { ns_to_ms(now - last_frame_ns) / 1000.0 }
         last_frame_ns = now
         conn.combat.step_border(raw_dt * 1000.0)
         world.border = conn.combat.border_now()
@@ -1775,8 +1777,13 @@ priv fn run_interactive_window_client(
         frame.cloud_shift = cloud_shift
         frame.atmo.shadow_strength = 0.0f32
         let uni = frame_uniforms(cam, moment, frame, anim_time_sec)
-        let prc = WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 })
+        let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), if use_shadows { 1u32 } else { 0u32 }) }
         if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
+        if puppet.on {
+            let screen = if paused { menu_name.clone() } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { conn.container.title.clone() } else if world.self_sleeping { "InBedChatScreen" } else { "" }
+            let feet = own.mover.at
+            write_line("@{\"pos\":[${feet[0u64]},${feet[1u64]},${feet[2u64]}],\"look\":[${cam.to_mc_yaw_deg()},${cam.to_mc_pitch_deg()}],\"ground\":${own.mover.on_ground},\"health\":${conn.health},\"food\":${conn.food},\"slot\":${selected_slot},\"screen\":\"${screen}\"}")
+        }
         frames_in_window += 1u64
         if now - last_hud_ns >= 500_000_000u64 {
             let elapsed_sec = ns_to_ms(now - last_hud_ns) / 1000.0
@@ -1846,12 +1853,17 @@ pub fn main() -> u8 {
         let enable_shadows = false
         let demo_edit = false
         let window_mode = false
+        let puppeted = false
         let force_headless = false
 
         let i: u64 = 0u64
         while i < args.len() {
             let a = args[i]
             if a == "--window" {
+                window_mode = true
+                i += 1u64
+            } else if a == "--puppet" {
+                puppeted = true
                 window_mode = true
                 i += 1u64
             } else if a == "--headless" {
@@ -2026,7 +2038,8 @@ pub fn main() -> u8 {
         if window_mode && !force_headless {
             let win_w = if width_set { width } else { 1280u32 }
             let win_h = if height_set { height } else { 720u32 }
-            run_interactive_window_client(connect_host, connect_port, username, assets_path, show_f3, win_w, win_h)
+            let puppet = if puppeted { Puppet.on_stdin() } else { Puppet.off() }
+            run_interactive_window_client(connect_host, connect_port, username, assets_path, show_f3, win_w, win_h, mut puppet)
         } else {
             run_live_headless_client(HeadlessConfig {
                 host: connect_host,
