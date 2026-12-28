@@ -772,13 +772,36 @@ priv fn emit_more_projectiles_and_extras(mut verts: Vec<Vertex>, mut inds: Vec<u
     0u64
 }
 
+/// A squid summoned in the air falls on the client itself (`Squid.aiStep` out of water), so the server
+/// sends no movement: gravity pulls it down each tick until it reaches water or a block.
+/// @derived net/minecraft/world/entity/animal/Squid.aiStep
+pub fn settle_squid(world: VoxelWorld, ent: RemoteEntity) -> RemoteEntity {
+    let out = ent
+    if ent.entity_type != ENTITY_TYPE_SQUID && ent.entity_type != ENTITY_TYPE_GLOW_SQUID { return out }
+    let bx = floor_f32_to_i32(ent.x.to_f32())
+    let bz = floor_f32_to_i32(ent.z.to_f32())
+    let fall: f64 = 0.0
+    for _tick in 0u32..40u32 {
+        let by = floor_f32_to_i32(out.y.to_f32())
+        let state = world.get_block(bx, by, bz)
+        if state >= 80u16 && state <= 95u16 && out.y - by.to_f64() < 8.0 / 9.0 { return out }
+        if state != 0u16 && (state < 80u16 || state > 95u16) {
+            out.y = (by + 1).to_f64()
+            return out
+        }
+        fall = (fall + 0.08) * 0.98
+        out.y = out.y - fall
+    }
+    ent
+}
+
 /// Appends GPU geometry for the remaining Vanilla 1.21.1 living mobs and projectiles onto the live entity mesh.
 /// @derived net/minecraft/client/renderer/entity/EntityRenderDispatcher.render
 pub fn append_more_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(found) = world.entities.lookup(keys[i]) else { continue }
-        let ent = align_minecart_to_rail(world, found)
+        let ent = settle_squid(world, align_minecart_to_rail(world, found))
         let bx = floor_f32_to_i32(ent.x.to_f32())
         let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
         let bz = floor_f32_to_i32(ent.z.to_f32())
