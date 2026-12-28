@@ -299,7 +299,7 @@ struct VOut {
   @location(1) @interpolate(flat) tile_id: u32,
   @location(2) shade_ao: f32,
   @location(3) world_pos: vec3<f32>,
-  @location(4) sky_blk: vec2<f32>,
+  @location(4) sky_level: f32,
   @location(5) @interpolate(flat) flags: u32,
   @location(6) tint_rgb: vec3<f32>,
   @location(7) light: vec3<f32>,
@@ -345,9 +345,7 @@ fn light_texel(sky_level: f32, block_level: f32) -> vec3<f32> {
 }
 // Vanilla's terrain shaders sample the light map between its texels (`minecraft_sample_lightmap` divides by 256, so level 15
 // lands half way from 14 to it); its entity shaders fetch one.
-fn world_light(sky_b: f32, blk_b: f32, whole: bool) -> vec3<f32> {
-  let sky = sky_b * 60.0 / (1.0 + 3.0 * sky_b);
-  let blk = blk_b * 60.0 / (1.0 + 3.0 * blk_b);
+fn world_light(sky: f32, blk: f32, whole: bool) -> vec3<f32> {
   if (whole) {
     return light_texel(sky, blk);
   }
@@ -376,9 +374,9 @@ fn world_light(sky_b: f32, blk_b: f32, whole: bool) -> vec3<f32> {
   let direct = d15 | culled;
   let is_raw = r16 & d15;
   let no_sh = (v.packed_tm >> 17u) & 1u;
-  let sky_l = f32((v.packed_tm >> 18u) & 127u) / 127.0;
-  let blk_l = f32((v.packed_tm >> 25u) & 127u) / 127.0;
-  o.sky_blk = vec2<f32>(sky_l, blk_l);
+  let sky_l = f32((v.packed_tm >> 18u) & 127u) / 8.0;
+  let blk_l = f32((v.packed_tm >> 25u) & 127u) / 8.0;
+  o.sky_level = sky_l / 15.0;
   o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u) | (culled << 8u);
   // `ClientLevel.getShade`: the Nether lights the undersides of things as much as their tops.
   var shade = o.shade_ao;
@@ -386,7 +384,7 @@ fn world_light(sky_b: f32, blk_b: f32, whole: bool) -> vec3<f32> {
     if (ndir == 1u) { shade = shade * 1.8; }
     if (ndir == 0u) { shade = shade * 0.9; }
   }
-  if (is_raw == 1u && no_sh == 1u && sky_l > 0.98 && blk_l > 0.98) {
+  if (is_raw == 1u && no_sh == 1u && sky_l >= 15.0 && blk_l >= 15.0) {
     o.light = o.tint_rgb;
   } else {
     o.light = o.tint_rgb * world_light(sky_l, blk_l, is_raw == 1u || no_sh == 1u) * shade;
@@ -483,7 +481,7 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   var light = f.light;
   let shadows = clamp(u.shadow_params.z, 0.0, 1.0);
   if (shadows > 0.001 && u.fog_color.w < 0.5) {
-    light = light * mix(1.0, 0.62 + 0.38 * sun_vis, shadows * f.sky_blk.x);
+    light = light * mix(1.0, 0.62 + 0.38 * sun_vis, shadows * f.sky_level);
   }
   let lit = clamp(rgb * light, vec3<f32>(0.0), vec3<f32>(1.0));
   let delta = f.world_pos - u.cam_pos.xyz;

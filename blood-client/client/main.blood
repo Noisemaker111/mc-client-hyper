@@ -130,6 +130,7 @@ priv fn upload_hand(cam: Camera, world: VoxelWorld, reg: BakedRegistry, hand: Ha
         return 0u64
     }
     if world.dimension == DIM_NETHER { relight_quads_for_nether(mut vm) }
+    light_as_entities(mut vm)
     let vb = pack_vertices_bytes(vm.vertices.view_of())
     let (ib, is_u16) = pack_indices_compact(vm.indices.view_of(), vm.vertices.len())
     let _ = WgpuHost.upload_mesh_slot(VIEWMODEL_GPU_SLOT, vb.view_of(), ib.view_of(), vm.indices.len().to_u32(), is_u16)
@@ -931,7 +932,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let eye_bi = world.get_biome_at(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
     let rd_chunks = if live_server_vd >= 2u32 && live_server_vd <= 32u32 { live_server_vd } else { render_dist_chunks_from_loaded(world.loaded_chunks.len()) }
     world.draw_radius_chunks = rd_chunks.to_i32()
-    let moment = SkyMoment { dim: active_dim, biome_kind: eye_bi, time_of_day: effective_tod, rain_level: live_rain_level, thunder_level: live_thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: live_mob_effects, boss_fog: active_dim == DIM_END && live_boss_bar.active, boss_darkens: live_boss_bar.active && (live_boss_bar.flags & 1u8) != 0u8 }
+    // The recorded viewer had been put into the water 16 ticks before its picture was taken.
+    let moment = SkyMoment { dim: active_dim, biome_kind: eye_bi, time_of_day: effective_tod, rain_level: live_rain_level, thunder_level: live_thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: live_mob_effects, boss_fog: active_dim == DIM_END && live_boss_bar.active, boss_darkens: live_boss_bar.active && (live_boss_bar.flags & 1u8) != 0u8, water_ticks: 16i32 }
     let frame = frame_sky(cam, moment)
     if parse_vec3_csv(sun_csv) is .Some(sv) { frame.sun_dir = sv.normalize_or_zero() }
     if !enable_shadows { frame.atmo.shadow_strength = 0.0f32 }
@@ -1309,6 +1311,7 @@ priv fn run_interactive_window_client(
     let sh_cut_slots = std.bytes.Bytes.with_capacity(8_192u64)
     let break_bursts: Vec<BreakParticleBurst> = []
     let sound_bank = load_interactive_sound_bank(); let prev_snd_events: u64 = 0u64; let paused = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
+    let eye_clock = EyeClock {}
 
     loop {
         let st = poll_win32_window()
@@ -1604,7 +1607,8 @@ priv fn run_interactive_window_client(
         } else if is_water_state(eye_blk) || is_lava_state(eye_blk) {
             cam.fov_y_rad = cam.fov_y_rad * (60.0f32 / 70.0f32)
         }
-        let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8 }
+        eye_clock.advance(now, is_water_state(eye_blk))
+        let moment = SkyMoment { dim: world.dimension, biome_kind: eye_bi, time_of_day: if conn.got_time_of_day { conn.time_of_day } else { 4_500i64 }, rain_level: conn.rain_level, thunder_level: conn.thunder_level, chunks: rd_chunks, eye_block: eye_blk, effects: conn.mob_effects, boss_fog: conn.boss_bar.active && world.dimension == DIM_END, boss_darkens: conn.boss_bar.active && (conn.boss_bar.flags & 1u8) != 0u8, water_ticks: eye_clock.water_ticks, player_age: (eye_clock.age).to_f32(), flicker: eye_clock.flicker }
         let frame = frame_sky(cam, moment)
         frame.atmo.shadow_strength = 0.0f32
         let uni = frame_uniforms(cam, moment, frame, anim_time_sec)

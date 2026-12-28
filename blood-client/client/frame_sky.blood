@@ -27,6 +27,41 @@ pub struct SkyMoment {
     pub flicker: f32 = 0.0f32
 }
 
+/// What the eye and the light do from tick to tick in the running game.
+pub struct EyeClock {
+    ticked_ns: u64 = 0u64
+    pub age: u64 = 0u64
+    pub water_ticks: i32 = 0i32
+    pub flicker: f32 = 0.0f32
+    dice: u64 = 0x9e37_79b9_7f4a_7c15u64
+}
+
+priv fn EyeClock.roll(mut c: EyeClock) -> f32 {
+    c.dice = c.dice ^ (c.dice << 13u64)
+    c.dice = c.dice ^ (c.dice >> 7u64)
+    c.dice = c.dice ^ (c.dice << 17u64)
+    (c.dice >> 40u64).to_f32() / 16_777_216.0f32
+}
+
+/// Runs the ticks passed since the last frame: eyes get used to water a tick at a time and lose it ten times as fast, and
+/// block light wavers.
+/// @derived net/minecraft/client/player/LocalPlayer.updateIsUnderwater & net/minecraft/client/renderer/LightTexture.tick
+pub fn EyeClock.advance(mut c: EyeClock, now_ns: u64, under_water: bool) {
+    let passed = (now_ns - c.ticked_ns) / 50_000_000u64
+    if c.ticked_ns == 0u64 || passed > 20u64 {
+        c.ticked_ns = now_ns
+        passed = 1u64
+    } else {
+        c.ticked_ns += passed * 50_000_000u64
+    }
+    c.age += passed
+    for _ in 0u64..passed {
+        c.water_ticks += if under_water { 1i32 } else { -10i32 }
+        if c.water_ticks < 0i32 { c.water_ticks = 0i32 } else if c.water_ticks > 600i32 { c.water_ticks = 600i32 }
+        c.flicker = (c.flicker + (c.roll() - c.roll()) * c.roll() * c.roll() * 0.1f32) * 0.9f32
+    }
+}
+
 /// A clear noon over the plains, behind the screens that have no world.
 pub fn SkyMoment.clear_noon() -> SkyMoment {
     SkyMoment {

@@ -26,6 +26,13 @@ pub const TILE_CLOUD_SENTINEL: u32 = 0xffff_fffeu32
 ///   - bits 8..15:  sky_light (0..255 smooth Vanilla light curve)
 ///   - bits 16..23: block_light (0..255 smooth Vanilla light curve)
 ///   - bit  24:     cull_back (1 = a cutout tile quad seen from the front only)
+/// Back from `vanilla_light_to_u8` to eighths of a level, as the graphics card gets it.
+@inline
+priv fn light_eighths(curve: u32) -> u32 {
+    let whole = 255u32 + 3u32 * curve
+    (480u32 * curve + whole / 2u32) / whole
+}
+
 /// `vanilla_light_to_u8` for light in sixteenths of a level.
 pub fn light_units_to_u8(units: u32) -> u8 { vanilla_light_to_u8(units.to_f32() / 16.0f32) }
 
@@ -487,8 +494,8 @@ pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
         let uv_scale: f32 = if raw_bit != 0u32 { 4096.0f32 } else { 2048.0f32 }
         let uv_p = pack_uv_scaled(v.u, uv_scale) | (pack_uv_scaled(v.v, uv_scale) << 16u32)
         let nosh_bit: u32 = (v.packed_meta >> 7u32) & 1u32
-        let sky7: u32 = ((v.packed_meta >> 8u32) & 255u32) >> 1u32
-        let blk7: u32 = ((v.packed_meta >> 16u32) & 255u32) >> 1u32
+        let sky7 = light_eighths((v.packed_meta >> 8u32) & 255u32)
+        let blk7 = light_eighths((v.packed_meta >> 16u32) & 255u32)
         let tm: u32 = tile12
             | (ndir << 12u32)
             | (direct_bit << 15u32)
@@ -964,6 +971,18 @@ priv fn emit_element_slice_to_pass(
         } else {
             emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, emissive, culled, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
         }
+    }
+}
+
+/// Marks what is drawn of block tiles in an entity's hands or as one, so the shader fetches its light whole as vanilla's
+/// entity shaders do. Quads from an entity's own sheet say so already.
+/// @derived assets/minecraft/shaders/core/rendertype_entity_cutout.vsh
+pub fn light_as_entities(mut mesh: ChunkMesh) {
+    for i in 0u64..mesh.vertices.len() {
+        let v = mesh.vertices[i]
+        if (v.packed_meta & UV_MODE_RAW_ATLAS) == UV_MODE_RAW_ATLAS { continue }
+        v.packed_meta = v.packed_meta | 128u32
+        mesh.vertices[i] = v
     }
 }
 
