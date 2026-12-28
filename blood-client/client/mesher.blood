@@ -1078,16 +1078,7 @@ pub fn append_posed_block_model(
 ) -> u64 {
     // `BlockRenderDispatcher.renderSingleBlock` picks weighted variants with seed 42; the block at (7, 1, 3)
     // of section zero picks the same ones (1 of 2, 3 of 4, 7 of 16).
-    append_single_block(mut verts, mut inds, reg, state_id, pose, (7, 1, 3), false, sky8, blk8)
-}
-
-/// A falling block is drawn as one standing in the world is, with its faces' own shades
-/// (`ModelBlockRenderer.tesselateBlock`), not an entity's two lights.
-/// @derived net/minecraft/client/renderer/entity/FallingBlockRenderer.render
-pub fn append_falling_block_model(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, sky8: u8, blk8: u8,
-) -> u64 {
-    append_single_block(mut verts, mut inds, reg, state_id, pose, (7, 1, 3), true, sky8, blk8)
+    append_single_block(mut verts, mut inds, reg, state_id, pose, (7, 1, 3), sky8, blk8)
 }
 
 /// A block held or dropped is its item model, which has no variants: the block at (1, 1, 1) picks the first.
@@ -1095,11 +1086,11 @@ pub fn append_falling_block_model(
 pub fn append_posed_item_block(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, sky8: u8, blk8: u8,
 ) -> u64 {
-    append_single_block(mut verts, mut inds, reg, state_id, pose, (1, 1, 1), false, sky8, blk8)
+    append_single_block(mut verts, mut inds, reg, state_id, pose, (1, 1, 1), sky8, blk8)
 }
 
 priv fn append_single_block(
-    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, at: (i64, i64, i64), own_shade: bool, sky8: u8, blk8: u8,
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, state_id: u16, pose: Pose4, at: (i64, i64, i64), sky8: u8, blk8: u8,
 ) -> u64 {
     // `renderSingleBlock` and `ItemRenderer` both show these as the item does, with no level to say how they stand:
     // a chest faces south, whatever its state says.
@@ -1111,9 +1102,8 @@ priv fn append_single_block(
     chunk.set(at.0, at.1, at.2, state_id)
     let meshes = mesh_section_job(SectionMeshJob.alone(chunk), reg)
     let parts: [ChunkMesh; 3] = [meshes.opaque, meshes.cutout, meshes.translucent]
-    // `BlockColors` with no level to ask: grass and leaves take their default colour, not a biome's. A falling block
-    // has its level's. A lily pad's block and item colours differ, and it is left as meshed.
-    let nowhere: u32 = if own_shade || bname == "lily_pad" { 0u32 } else { item_tint_of(bname) }
+    // `BlockColors` with no level to ask: grass and leaves take their default colour, not a biome's. A lily pad's block and item colours differ, and it is left as meshed.
+    let nowhere: u32 = if bname == "lily_pad" { 0u32 } else { item_tint_of(bname) }
     let quads: u64 = 0u64
     for pi in 0u64..parts.len() {
         let base = verts.len().to_u32()
@@ -1132,9 +1122,9 @@ priv fn append_single_block(
                 v.x = x
                 v.y = y
                 v.z = z
-                let side = if own_shade || (v.packed_meta & 7u32) == FACE_ONE_SIDED { v.packed_meta & 7u32 } else { facing }
+                let side = if (v.packed_meta & 7u32) == FACE_ONE_SIDED { v.packed_meta & 7u32 } else { facing }
                 v.packed_meta = (v.packed_meta & 248u32) | side | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
-                if !own_shade { v.packed_color = (v.packed_color & 0x00ff_ffffu32) | (lit << 24u32) }
+                v.packed_color = (v.packed_color & 0x00ff_ffffu32) | (lit << 24u32)
                 if nowhere != 0u32 && (v.packed_color & 0x00ff_ffffu32) != 0x00ff_ffffu32 {
                     v.packed_color = (v.packed_color & 0xff00_0000u32) | ((nowhere & 255u32) << 16u32) | (nowhere & 0xff00u32) | (nowhere >> 16u32)
                 }
@@ -1148,21 +1138,27 @@ priv fn append_single_block(
 }
 
 /// The model of `state` as the world draws it standing at `at`, every face of it, put down at `to` moved by `off`: the light
-/// and the darkening of corners are those of the blocks around `at`. What is see-through goes on `layers`.
+/// and the darkening of corners are those of the blocks around `at`, and which of its models it has is picked at `start`. What is see-through goes on `layers`.
 /// @derived net/minecraft/client/renderer/block/ModelBlockRenderer.tesselateBlock
 pub fn append_world_block_model(
-    mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry, state: u16, at: (i32, i32, i32), to: (i32, i32, i32), off: (f32, f32, f32),
+    mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry, state: u16, at: (i32, i32, i32), to: (i32, i32, i32), off: (f32, f32, f32), start: (i32, i32, i32),
 ) {
     let cell = (floor_mod_16(at.0), floor_mod_16(at.1), floor_mod_16(at.2))
     let key = SectionKey { cx: floor_div_16(at.0), sy: floor_div_16(at.1), cz: floor_div_16(at.2) }
+    let first = (floor_mod_16(start.0), floor_mod_16(start.1), floor_mod_16(start.2))
     let chunk = Chunk.new_empty()
-    chunk.set(cell.0, cell.1, cell.2, state)
+    chunk.set(first.0, first.1, first.2, state)
     let job = SectionMeshJob.alone(chunk)
-    job.key = key
+    job.key = SectionKey { cx: floor_div_16(start.0), sy: floor_div_16(start.1), cz: floor_div_16(start.2) }
     job.blend = world.video.blend.to_i64()
-    if reg.model_for_state(state).tint_mode != TINT_NONE { job.biomes = build_job_biomes(world.sections, key, world.biome_zoom_seed, job.blend) }
+    // A block falls down one column, so its tint is the same where it let go.
+    if reg.model_for_state(state).tint_mode != TINT_NONE { job.biomes = build_job_biomes(world.sections, job.key, world.biome_zoom_seed, job.blend) }
     let meshes = mesh_section_job(job, reg)
+    let corner = (start.0.to_f32(), start.1.to_f32(), start.2.to_f32())
     // The block itself keeps its place among its neighbours, which only its shade is asked of.
+    job.key = key
+    job.states[job_index(first.0, first.1, first.2)] = STATE_AIR
+    job.states[job_index(cell.0, cell.1, cell.2)] = state
     job.loaded = 511u32
     for y in -2i32..3i32 {
         for z in -2i32..3i32 {
@@ -1175,7 +1171,6 @@ pub fn append_world_block_model(
         }
     }
     let glow = reg.state_light(state)
-    let corner = (key.cx.to_f32() * 16.0f32 + cell.0.to_f32(), key.sy.to_f32() * 16.0f32 + cell.1.to_f32(), key.cz.to_f32() * 16.0f32 + cell.2.to_f32())
     let place = (to.0.to_f32() + off.0, to.1.to_f32() + off.1, to.2.to_f32() + off.2)
     for part in [meshes.opaque, meshes.cutout, meshes.translucent] {
         for q in 0u64..part.vertices.len() / 4u64 {

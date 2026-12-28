@@ -81,7 +81,7 @@ test "a block a piston carries is shaded and tinted as the world has it where it
         let part = if turn < 3u64 { there.opaque } else { there.cutout }
         let carried = ChunkMesh.empty()
         let layers = ChunkMesh.empty()
-        append_world_block_model(mut carried, mut layers, world, assets.registry, state, (5, 61, 5), (5, 61, 5), (0.0f32, 0.0f32, 0.0f32))
+        append_world_block_model(mut carried, mut layers, world, assets.registry, state, (5, 61, 5), (5, 61, 5), (0.0f32, 0.0f32, 0.0f32), (5, 61, 5))
         assert carried.vertices.len() == 24u64
         let tile = carried.vertices[0u64].tile_id
         let same = 0u64
@@ -100,4 +100,45 @@ test "a block a piston carries is shaded and tinted as the world has it where it
         }
         assert asked >= 16u64 && same == asked
     }
+}
+
+test "a falling block is shaded by what it falls past, keeps the model it let go with, and hides behind itself" {
+    let assets = make_test_assets()
+    let world = piston_yard()
+    let _ = world.set_block(6, 61, 6, STATE_STONE)
+    let _ = world.set_block(6, 62, 5, STATE_GLOWSTONE)
+    let sand = RemoteEntity {
+        entity_id: 7, entity_type: ENTITY_TYPE_FALLING_BLOCK, x: 5.5, y: 61.0, z: 5.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+        walk_phase: 0.0f32, item_state: STATE_COBBLESTONE, villager_prof: VILLAGER_PROF_NONE,
+    }
+    world.fall_starts.insert(7, (5, 74, 5))
+    world.run_light_checks(assets.registry)
+    world.upsert_entity(sand)
+    let falling = build_entity_meshes(world, assets.registry, 0.0f32).solid.vertices
+    assert falling.len() == 24u64
+    // Level with the light beside it, not all of it is as bright.
+    let (least, most) = (255u32, 0u32)
+    for i in 0u64..falling.len() {
+        let lit = (falling[i].packed_meta >> 16u32) & 255u32
+        if lit < least { least = lit }
+        if lit > most { most = lit }
+    }
+    assert most > least + 20u32
+
+    let _ = world.set_block(5, 61, 5, STATE_COBBLESTONE)
+    assert build_entity_meshes(world, assets.registry, 0.0f32).solid.vertices.is_empty()
+    let .Some(job) = build_section_mesh_job(world.sections, SectionKey { cx: 0, sy: 3, cz: 0 }, false) else { assert false; return }
+    let there = mesh_section_job(job, assets.registry)
+    let same = 0u64
+    for i in 0u64..there.opaque.vertices.len() {
+        let v = there.opaque.vertices[i]
+        for k in 0u64..falling.len() {
+            let f = falling[k]
+            if v.tile_id == f.tile_id && v.x == f.x && v.y == f.y && v.z == f.z && (v.packed_meta & 7u32) == (f.packed_meta & 7u32) {
+                assert (f.packed_color, f.packed_meta) == (v.packed_color, v.packed_meta)
+                same += 1u64
+            }
+        }
+    }
+    assert same >= 16u64
 }
