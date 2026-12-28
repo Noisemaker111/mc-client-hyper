@@ -23,6 +23,12 @@ final class AskSky {
         Kept() { super(1, 1, false); }
         @Override public void upload() {}
     }
+    /** Hands its map to no shader. */
+    static final class Lamp extends LightTexture {
+        Lamp() { super(null, null); }
+        @Override public void turnOnLightLayer() {}
+        @Override public void turnOffLightLayer() {}
+    }
 
     static final String[] DIMENSIONS = { "overworld", "the_nether", "the_end" };
     static List<Holder<MobEffect>> EFFECTS;
@@ -102,7 +108,7 @@ final class AskSky {
         Vanilla.set(null, RenderSystem.class, "renderThread", Thread.currentThread());
 
         GameRenderer renderer = Vanilla.blank(GameRenderer.class);
-        LightTexture light = Vanilla.blank(LightTexture.class);
+        LightTexture light = Vanilla.blank(Lamp.class);
         var pixels = new com.mojang.blaze3d.platform.NativeImage(16, 16, false);
         Vanilla.set(light, LightTexture.class, "lightPixels", pixels);
         Vanilla.set(light, LightTexture.class, "lightTexture", Vanilla.blank(Kept.class));
@@ -177,7 +183,87 @@ final class AskSky {
             for (int s = 0; s < 16; s++) for (int b = 0; b < 16; b++) { int c = pixels.getPixelRGBA(b, s); o.writeByte(c); o.writeByte(c >> 8); o.writeByte(c >> 16); }
         }
         Path to = Path.of(args[0]);
+        // The last moment's boss and effects are over.
+        for (String f : new String[] { "darkenWorldAmount", "darkenWorldAmountO" }) Vanilla.set(renderer, GameRenderer.class, f, 0f);
+        me.getActiveEffectsMap().clear();
+        Vanilla.set(me, Entity.class, "fluidOnEyes", Set.of());
+        Weather.ask(to, stages[0], biomes, light, pixels);
         AskEntities.write(to.resolve("sky.asked.gz"), asked); AskEntities.write(to.resolve("sky.said.gz"), said);
         System.out.println("sky moments " + moments.size() + ", raw " + said.size());
+    }
+}
+
+/** The curtains of rain and snow around the eye, for each biome, time, strength, height and tick: `LevelRenderer.renderSnowAndRain`. */
+final class Weather {
+    record Case(String about, int biome, int time, float rain, int ticks, float y, int ground) {}
+
+    static void ask(Path to, Stage level, net.minecraft.core.Registry<Biome> biomes, LightTexture light, com.mojang.blaze3d.platform.NativeImage pixels) throws Exception {
+        List<Case> cases = new ArrayList<>();
+        var overworld = net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterList.Preset.OVERWORLD.usedBiomes().map(biomes::getHolderOrThrow).collect(java.util.stream.Collectors.toSet()); // elsewhere nothing falls
+        int plains = World.biomeId("plains"), snowy = World.biomeId("snowy_plains");
+        for (int b = 0; b < World.biomes.size(); b++) if (overworld.contains(biomes.getHolderOrThrow(World.biomes.get(b).key()))) for (float y : new float[] { 66.6f, 140.6f }) cases.add(new Case("in each biome", b, 6000, 1, 100, y, (int) y - 1));
+        for (int b : new int[] { plains, snowy }) {
+            for (int t : new int[] { 0, 12500, 13500, 18000, 23000 }) cases.add(new Case("through the day", b, t, 1, 100, 66.6f, 65));
+            for (float r : new float[] { 0.05f, 0.3f, 0.7f }) cases.add(new Case("starting and ending", b, 6000, r, 100, 66.6f, 65));
+            for (int n : new int[] { 101, 103, 117, 400, 5000 }) cases.add(new Case("as it falls", b, 6000, 1, n, 66.6f, 65));
+            for (int g : new int[] { 40, 58, 63, 67, 70, 74, 80 }) cases.add(new Case("over ground at another height", b, 6000, 1, 100, 66.6f, g));
+        }
+        Class<?> c = LevelRenderer.class;
+        LevelRenderer renderer = Vanilla.blank(LevelRenderer.class);
+        var mc = Vanilla.minecraft;
+        Vanilla.set(renderer, c, "minecraft", mc);
+        // As its constructor fills them: each curtain stands across the line to the eye.
+        float[] x = new float[1024], z = new float[1024];
+        for (int i = 0; i < 32; i++) for (int j = 0; j < 32; j++) { float a = j - 16, b = i - 16, d = net.minecraft.util.Mth.sqrt(a * a + b * b); x[i << 5 | j] = -b / d; z[i << 5 | j] = a / d; }
+        Vanilla.set(renderer, c, "rainSizeX", x); Vanilla.set(renderer, c, "rainSizeZ", z);
+        var textures = (Map<net.minecraft.resources.ResourceLocation, Object>) Vanilla.get(mc.getTextureManager(), net.minecraft.client.renderer.texture.TextureManager.class, "byPath");
+        String[] names = { "RAIN_LOCATION", "SNOW_LOCATION" };
+        for (int i = 0; i < 2; i++) {
+            var t = Vanilla.blank(net.minecraft.client.renderer.texture.SimpleTexture.class);
+            Vanilla.set(t, net.minecraft.client.renderer.texture.AbstractTexture.class, "id", i + 1);
+            textures.put((net.minecraft.resources.ResourceLocation) Vanilla.get(null, c, names[i]), t);
+        }
+        com.mojang.blaze3d.vertex.Tesselator.init();
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameRenderer", Vanilla.blank(GameRenderer.class)); // only asked whether it takes a panorama
+        var kept = (List<Object[]>) Vanilla.get(null, com.mojang.blaze3d.vertex.BufferUploader.class, "KEPT");
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "level", level);
+
+        var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
+        var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
+        q.writeInt(cases.size()); o.writeInt(cases.size());
+        int curtains = 0;
+        for (Case m : cases) {
+            Holder<Biome> biome = biomes.getHolderOrThrow(World.biomes.get(m.biome).key());
+            Vanilla.set(level, net.minecraft.world.level.Level.class, "biomeManager", new BiomeManager((a, b, d) -> biome, 0));
+            level.setDayTime(m.time); level.getLevelData().setGameTime(m.time);
+            level.setRainLevel(m.rain); level.setThunderLevel(0); level.everywhere = AskSky.AIR; level.ground = m.ground;
+            Vanilla.set(light, LightTexture.class, "updateLightTexture", true);
+            light.updateLightTexture(1f);
+            Vanilla.set(renderer, c, "ticks", m.ticks);
+            kept.clear();
+            Vanilla.call(c, renderer, "renderSnowAndRain", light, 0f, 8.3, (double) m.y, 8.6);
+
+            q.writeByte(m.biome); q.writeInt(m.time); q.writeInt(Float.floatToIntBits(m.rain)); q.writeInt(m.ticks); q.writeInt(Float.floatToIntBits(m.y)); q.writeInt(m.ground);
+            o.writeUTF(m.about); o.writeUTF(World.biomes.get(m.biome).key().location().getPath()); o.writeInt(m.time); o.writeFloat(m.rain); o.writeInt(m.ticks); o.writeFloat(m.y); o.writeInt(m.ground);
+            for (int s = 0; s < 16; s++) for (int b = 0; b < 16; b++) { int p = pixels.getPixelRGBA(b, s); o.writeByte(p); o.writeByte(p >> 8); o.writeByte(p >> 16); }
+            var body = new ByteArrayOutputStream(); var w = new DataOutputStream(body);
+            int n = 0;
+            for (Object[] k : kept) {
+                var mesh = (com.mojang.blaze3d.vertex.MeshData) k[0];
+                var at = mesh.vertexBuffer().order(java.nio.ByteOrder.nativeOrder());
+                int quads = mesh.drawState().vertexCount() / 4;
+                if (at.remaining() != quads * 4 * 28) throw new IllegalStateException("a corner of rain is not a particle's");
+                for (int i = 0; i < quads; i++, n++) {
+                    w.writeByte((Integer) k[1]);
+                    for (int v = 0; v < 4; v++) { for (int f = 0; f < 5; f++) w.writeFloat(at.getFloat()); at.getShort(); at.get(); w.writeByte(at.get()); w.writeByte(at.getShort()); w.writeByte(at.getShort()); }
+                }
+                mesh.close();
+            }
+            o.writeInt(n); o.write(body.toByteArray());
+            curtains += n;
+        }
+        level.ground = null;
+        AskEntities.write(to.resolve("weather.asked.gz"), asked); AskEntities.write(to.resolve("weather.said.gz"), said);
+        System.out.println("weather cases " + cases.size() + ", curtains " + curtains + ", raw " + said.size());
     }
 }

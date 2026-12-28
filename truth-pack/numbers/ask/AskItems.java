@@ -139,6 +139,8 @@ final class AskItems {
         me = new LocalPlayer(mc, stage, Stage.connection, new StatsCounter(), new ClientRecipeBook(), false, false);
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "player", me);
         me.setPos(Stage.X, Stage.Y, Stage.Z);
+        // Skin settings start with every part on; the server tells the player so itself. Without them the arm has no sleeve.
+        me.getEntityData().set((net.minecraft.network.syncher.EntityDataAccessor<Byte>) Vanilla.get(null, net.minecraft.world.entity.player.Player.class, "DATA_PLAYER_MODE_CUSTOMISATION"), (byte) 127);
         me.setYRot(Drawing.VIEW_YAW); me.setXRot(Drawing.VIEW_PITCH); me.yRotO = me.getYRot(); me.xRotO = me.getXRot();
         me.xBob = me.xBobO = me.getXRot(); me.yBob = me.yBobO = me.getYRot();
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameRenderer", Vanilla.blank(GameRenderer.class)); // only asked whether it takes a panorama

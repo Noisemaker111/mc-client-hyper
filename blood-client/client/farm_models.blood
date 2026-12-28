@@ -62,7 +62,7 @@ priv fn wool_colour(dye: u8) -> (u8, u8, u8) {
 
 /// `MushroomCowMushroomLayer`: two mushrooms on the back and one on the head.
 /// @derived net/minecraft/client/renderer/entity/layers/MushroomCowMushroomLayer.render
-priv fn mooshroom_caps(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root_pose: Pose4, head_rel_y: f32, is_brown: bool, sky8: u8, blk8: u8) -> u64 {
+priv fn mooshroom_caps(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root_pose: Pose4, head_x: f32, head_y: f32, is_brown: bool, sky8: u8, blk8: u8) -> u64 {
     let q = 0u64
             // Exact Vanilla `MushroomCowMushroomLayer.render` (`javap -c` bc 82..312): 2 back mushrooms + 1 head mushroom.
         // @derived net/minecraft/client/renderer/entity/layers/MushroomCowMushroomLayer.render
@@ -80,7 +80,7 @@ priv fn mooshroom_caps(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root_pose: Po
             .mul(Pose4.rot_y(-48.0f32 * d2r))
             .mul(flip_unit)
         let mp3 = root_pose
-            .apply_model_part(0.0f32, 4.0f32, -8.0f32, 0.0f32, head_rel_y, 0.0f32)
+            .apply_model_part(0.0f32, 4.0f32, -8.0f32, head_x, head_y, 0.0f32)
             .mul(Pose4.translation(0.0f32, -0.7f32, -0.2f32))
             .mul(Pose4.rot_y(-78.0f32 * d2r))
             .mul(flip_unit)
@@ -93,11 +93,18 @@ priv fn mooshroom_caps(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root_pose: Po
                 mp.transform_pt(lo, 1.0f32, lo), mp.transform_pt(hi, 1.0f32, hi), mp.transform_pt(hi, 0.0f32, hi), mp.transform_pt(lo, 0.0f32, lo),
                 mp.transform_pt(lo, 1.0f32, hi), mp.transform_pt(hi, 1.0f32, lo), mp.transform_pt(hi, 0.0f32, lo), mp.transform_pt(lo, 0.0f32, hi),
             ]
-            // Each plane has a face on both sides, lit by its own normal.
+            // Each plane has a face on both sides, lit by the direction `FaceBakery.calculateFacing` gives it: the
+            // diagonal from the near corner faces north and south, the other west and east.
+            let o = mp.transform_pt(0.0f32, 1.0f32, 0.0f32); let x = mp.transform_pt(1.0f32, 1.0f32, 0.0f32); let z = mp.transform_pt(0.0f32, 1.0f32, 1.0f32)
+            let down_x = mp.transform_pt(1.0f32, 0.0f32, 0.0f32); let down_z = mp.transform_pt(0.0f32, 0.0f32, 1.0f32); let down = mp.transform_pt(0.0f32, 0.0f32, 0.0f32)
+            let facing: [f32; 4] = [
+                vanilla_entity_mix_light_f32(o, x, down_x), vanilla_entity_mix_light_f32(x, o, down),
+                vanilla_entity_mix_light_f32(z, o, down), vanilla_entity_mix_light_f32(o, z, down_z),
+            ]
             for plane in 0u64..2u64 {
                 let a = corners[plane * 4u64]; let b = corners[plane * 4u64 + 1u64]; let c = corners[plane * 4u64 + 2u64]; let d = corners[plane * 4u64 + 3u64]
-                q += push_model_part_polygon(mut verts, mut inds, a, b, c, d, msx, msy, 0.0f32, 0.0f32, 16.0f32, 16.0f32, false, false, vanilla_entity_mix_light_f32(a, b, c), sky8, blk8, false)
-                q += push_model_part_polygon(mut verts, mut inds, b, a, d, c, msx, msy, 0.0f32, 0.0f32, 16.0f32, 16.0f32, false, false, vanilla_entity_mix_light_f32(b, a, d), sky8, blk8, false)
+                q += push_model_part_polygon(mut verts, mut inds, a, b, c, d, msx, msy, 0.0f32, 0.0f32, 16.0f32, 16.0f32, false, false, facing[plane * 2u64], sky8, blk8, false)
+                q += push_model_part_polygon(mut verts, mut inds, b, a, d, c, msx, msy, 0.0f32, 0.0f32, 16.0f32, 16.0f32, false, false, facing[plane * 2u64 + 1u64], sky8, blk8, false)
             }
         }
     q
@@ -158,7 +165,7 @@ pub fn emit_farm_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
         let poses = model_poses(l)
         pose_quadruped(l, mut poses, g)
         let q = grown(mut verts, mut inds, ent.baby, l, root, 0.0f32, 10.0f32, 4.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8)
-        if et == ENTITY_TYPE_MOOSHROOM && !ent.baby { q += mooshroom_caps(mut verts, mut inds, root, g.head_y, brown, sky8, blk8) }
+        if et == ENTITY_TYPE_MOOSHROOM && !ent.baby { q += mooshroom_caps(mut verts, mut inds, root, g.head_x, g.head_y, brown, sky8, blk8) }
         return q
     }
     if et == ENTITY_TYPE_PIG {
