@@ -22,6 +22,7 @@ import { compareLight } from "./compare-light";
 import { compareSoundEvents } from "./compare-soundevents";
 import { compareBlockSounds } from "./compare-block-sounds";
 import { compareOptions } from "./compare-options";
+import { compareSignIn } from "./compare-sign_in";
 import { comparePacks } from "./compare-packs";
 import { comparePistons } from "./compare-pistons";
 import { comparePortals } from "./compare-portals";
@@ -66,6 +67,7 @@ const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: 
   ui: compareUi,
   options: compareOptions,
   uses: compareUses,
+  sign_in: compareSignIn,
 };
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
