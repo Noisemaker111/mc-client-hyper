@@ -1,0 +1,50 @@
+namespace voxel_client
+
+test "a press of graphics, clouds or particles goes to the next value and shows it" {
+    let assets = make_test_assets()
+    let video = VideoOptions {}
+    let at: [(str, u8); 3] = [("options.graphics", 1u8), ("options.renderClouds", 2u8), ("options.particles", 0u8)]
+    let .Some(widgets) = menu_widgets("VideoSettingsScreen", [], 640, 2_000, 0, assets.registry, video) else { assert false; return }
+    for i in 0u64..3u64 {
+        let found = false
+        for w in 0u64..widgets.len() {
+            if widgets[w].action != ACTION_TURN || widgets[w].opens != at[i].0 { continue }
+            let (action, setting) = menu_click(widgets.view_of(), widgets[w].x + 1, widgets[w].y + 1)
+            assert action == ACTION_TURN && setting == at[i].0
+            found = true
+        }
+        assert found
+    }
+    assert video.shown("options.graphics") == "options.graphics.fancy"
+    video.press("options.graphics")
+    assert !video.fancy() && video.shown("options.graphics") == "options.graphics.fast"
+    video.press("options.renderClouds")
+    assert video.clouds == CLOUDS_OFF && video.shown("options.renderClouds") == "options.off"
+    video.press("options.renderClouds")
+    assert video.clouds == CLOUDS_FAST
+    video.press("options.particles"); video.press("options.particles")
+    assert video.particles == PARTICLES_MINIMAL
+    video.press("options.particles")
+    assert video.particles == PARTICLES_ALL
+}
+
+test "fast graphics draw leaves solid, face for face, and rain half as far" {
+    let assets = make_test_assets()
+    let reg = assets.registry
+    let c = Chunk.new_empty()
+    c.set(4, 4, 4, STATE_SPRUCE_LEAVES)
+    c.set(5, 4, 4, STATE_SPRUCE_LEAVES)
+    let key = SectionKey { cx: 0, sy: 4, cz: 0 }
+    let world = VoxelWorld.new()
+    world.sections.insert(key, c)
+    let .Some(fancy) = build_section_mesh_job(world.sections, key, false) else { assert false; return }
+    let .Some(fast) = build_section_mesh_job(world.sections, key, false, 0i64, true) else { assert false; return }
+    let a = mesh_section_job(fancy, reg)
+    let b = mesh_section_job(fast, reg)
+    assert a.opaque.indices.is_empty() && !a.cutout.indices.is_empty()
+    assert b.cutout.indices.is_empty() && b.opaque.raw_exposed_faces == a.cutout.raw_exposed_faces
+
+    let (_far, all, _s) = build_weather_instances(world, reg, 0.5f32, 65.0f32, 0.5f32, 1.0f32, true)
+    let (_near, some, _t) = build_weather_instances(world, reg, 0.5f32, 65.0f32, 0.5f32, 1.0f32, true, false)
+    assert all == 440u32 && some == 120u32
+}
