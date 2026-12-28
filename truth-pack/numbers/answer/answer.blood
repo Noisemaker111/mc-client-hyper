@@ -359,11 +359,34 @@ priv fn answer_slots(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegist
     }
 }
 
+/// Every live quad of the engine, as the game uploads it.
+priv fn look_at_particles(engine: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, cam: Camera, mut all: std.bytes.Bytes) {
+    let (r, u) = (cam.right(), cam.up())
+    let quads = std.bytes.Bytes.with_capacity(65_536u64)
+    let _ = engine.render(world, reg.particle_art, (r.x, r.y, r.z), (u.x, u.y, u.z), 1.0f32, mut quads)
+    all.push_bytes(quads.view_of())
+}
+
+/// One tick of a block case: the block beside the viewer is hit as often as `ClientLevel.animateTick` would hit it
+/// (one in 4,096 of its 667 near tries, one in 32,768 of its 667 far ones), with its block entity's tick.
+priv fn step_particles(mut engine: ParticleEngine, mut luck: ParticleRandom, world: VoxelWorld, reg: BakedRegistry, kind: u8) {
+    if kind == 3u8 {
+        engine.animate_tick(world, reg, 8, 65, 8)
+    } else {
+        for _ in 0u32..667u32 {
+            if luck.below(4_096u32) == 0 { engine.animate_block(world, reg, 8, 65, 8) }
+            if luck.below(32_768u32) == 0 { engine.animate_block(world, reg, 8, 65, 8) }
+        }
+        engine.tick_block_entity(world, reg, 8, 65, 8)
+    }
+    engine.tick(world, reg)
+}
+
 /// What is in the air for each asked block, packet, broken block and biome, at each asked tick; a case without ticks is
-/// looked at four hundred times over a hundred seconds,
-/// and one with ticks is done in forty places, since where it is done is all that chances it. The scorer runs the particle shader on it.
-priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, packer: DynamicAtlasPacker) {
-    let shader = std.bytes.of_str(wgsl_particle_shader())
+/// run for 400 ticks and then looked at every few ticks, and one with ticks is done sixty times over. The scorer runs the
+/// particle shader on it.
+priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let shader = std.bytes.of_str(wgsl_engine_particle_shader())
     out.push_u32_le(shader.len().to_u32())
     out.push_bytes(shader)
     out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
@@ -373,7 +396,7 @@ priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, packer: Dyna
     let noon = SkyMoment { dim: DIM_OVERWORLD, biome_kind: BIOME_PLAINS, time_of_day: 6_000i64, rain_level: 0.0f32, thunder_level: 0.0f32, chunks: 12u32, eye_block: 0u16, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false }
     out.push_bytes(frame_uniforms(cam, noon, frame_sky(cam, noon), 0.0f32).view_of())
     let cases = q.int()
-    for _ in 0..cases {
+    for n in 0..cases {
         let kind = q.byte()
         let biome = q.byte()
         let block = q.short().to_u16()
@@ -384,16 +407,14 @@ priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, packer: Dyna
         let packet = q.raw.slice(q.at - len, q.at)
         let ticks: Vec<u32> = Vec.new()
         for _ in 0u8..q.byte() { ticks.push(q.short()) }
-        let steady = ticks.len() == 0u64
-        if steady { for i in 0u32..400u32 { ticks.push(400u32 + i * 5u32) } }
 
         let world = VoxelWorld.new()
         if kind == 3u8 {
             let bk = vanilla_biome_kind_for_wire_id(biome.to_i32())
-            for i in 0i32..9i32 {
-                let (cx, cz) = (i % 3i32 - 1i32, i / 3i32 - 1i32)
-                for level in 0i32..3i32 {
-                    let sy = level + 3i32
+            for i in 0i32..81i32 {
+                let (cx, cz) = (i % 9i32 - 4i32, i / 9i32 - 4i32)
+                for level in 0i32..6i32 {
+                    let sy = level + 1i32
                     let c = Chunk.new_empty()
                     if everywhere != 0u16 {
                         for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { c.set(x, y, z, everywhere) } } }
@@ -401,42 +422,57 @@ priv fn answer_particles(mut q: Question, mut out: std.bytes.Bytes, packer: Dyna
                     for y in 0u64..4u64 { for z in 0u64..4u64 { for x in 0u64..4u64 { c.set_biome_quart(x, y, z, bk) } } }
                     world.sections.insert(SectionKey { cx, sy, cz }, c)
                 }
-                world.column_ys.insert(ChunkColKey { cx, cz }, [3i32, 4i32, 5i32])
+                world.column_ys.insert(ChunkColKey { cx, cz }, [1i32, 2i32, 3i32, 4i32, 5i32, 6i32])
             }
             if everywhere == 0u16 { world.dimension = DIM_NETHER }
         } else if kind == 0u8 {
             let _ = world.set_block(8, 65, 8, block)
             if under != 0u16 { let _ = world.set_block(8, 64, 8, under) }
         }
-        let bursts: Vec<ServerParticleBurst> = Vec.new()
-        if kind == 1u8 {
-            let body = packet.slice(1u64, packet.len()) // after the packet's number
-            if decode_level_particles_packet(body) is .Some(burst) { bursts.push(burst) }
-        }
-        if steady { out.push_u32_le(1u32) } else { out.push_u32_le(ticks.len().to_u32()) }
+
+        let engine = ParticleEngine.new(n.to_u64() + 1u64)
+        engine.set_eye(8.5, 66.5, 12.5)
+        let luck = ParticleRandom { seed: n.to_u64() + 1_000u64 }
         let all = std.bytes.Bytes.new()
-        for i in 0u64..ticks.len() {
-            let time = ticks[i].to_f32() / 20.0f32
-            let places = if steady { 1 } else { 40 }
-            for place in 0i32..places {
-                let east = place.to_f32()
-                world.server_particles = Vec.new()
-                if bursts.len() > 0u64 { let b = bursts[0u64]; b.x += east; world.server_particles.push(b) }
-                let (bytes, count, _, _, _) = build_world_particles(world, ex + east, ey, ez, time)
-                if kind == 2u8 { count = append_break_burst_particles(mut bytes, count, [BreakParticleBurst { x: 8.0f32 + east, y: 65.0f32, z: 8.0f32, age_sec: time }]) }
-                if kind == 3u8 { count = append_underwater_bubble_particles(mut bytes, count, ex, ey, ez, is_water_state(everywhere), time) }
-                for k in 0u64..count.to_u64() {
-                    let at = k * 32u64
-                    let x = f32.from_bits(bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32) | (bytes[at + 2u64].to_u32() << 16u32) | (bytes[at + 3u64].to_u32() << 24u32))
-                    all.push_u32_le((x - east).to_bits())
-                    all.push_bytes(bytes.slice(at + 4u64, at + 32u64))
+        if ticks.len() == 0u64 {
+            for _ in 0u32..400u32 { step_particles(mut engine, mut luck, world, reg, kind) }
+            let runs: u32 = if kind == 3u8 { 400u32 } else { 4_000u32 }
+            let every: u32 = if kind == 3u8 { 40u32 } else { 5u32 }
+            let moments: u32 = 0u32
+            for t in 0u32..runs {
+                step_particles(mut engine, mut luck, world, reg, kind)
+                if t % every == 0u32 { look_at_particles(engine, world, reg, cam, mut all); moments += 1u32 }
+            }
+            out.push_u32_le(1u32)
+            out.push_u32_le(moments)
+            out.push_u32_le(all.len().to_u32() / 80u32)
+            out.push_bytes(std.bytes.Bytes.into_vec(move all).view_of())
+        } else {
+            let seen: Vec<Vec<u8>> = Vec.new()
+            for _ in 0u64..ticks.len() { seen.push(Vec.new()) }
+            for _ in 0u32..60u32 {
+                engine.clear()
+                if kind == 1u8 { engine.add_packet(packet.slice(1u64, packet.len()), world, reg) } // after the packet's number
+                if kind == 2u8 { engine.destroy_block(world, reg, 8, 65, 8, block) }
+                let i: u64 = 0u64
+                let t: u32 = 1u32
+                while i < ticks.len() {
+                    engine.tick(world, reg)
+                    if t == ticks[i] {
+                        let now = std.bytes.Bytes.new()
+                        look_at_particles(engine, world, reg, cam, mut now)
+                        let bytes = now.view_of()
+                        for k in 0u64..bytes.len() { seen[i].push(bytes[k]) }
+                        i += 1u64
+                    }
+                    t += 1u32
                 }
             }
-            if !steady || i + 1u64 == ticks.len() {
-                out.push_u32_le(if steady { ticks.len().to_u32() } else { 40u32 })
-                out.push_u32_le(all.len().to_u32() / 32u32)
-                out.push_bytes(std.bytes.Bytes.into_vec(move all).view_of())
-                all = std.bytes.Bytes.new()
+            out.push_u32_le(ticks.len().to_u32())
+            for i in 0u64..ticks.len() {
+                out.push_u32_le(60u32)
+                out.push_u32_le(seen[i].len().to_u32() / 80u32)
+                out.push_bytes(seen[i].view_of())
             }
         }
     }
@@ -461,7 +497,7 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     } else if args[2u64] == "slots" {
         answer_slots(mut q, mut out, reg, packer)
     } else if args[2u64] == "particles" {
-        answer_particles(mut q, mut out, packer)
+        answer_particles(mut q, mut out, reg, packer)
     } else {
         write_tiles(mut out, packer)
         write_models(mut out, reg)

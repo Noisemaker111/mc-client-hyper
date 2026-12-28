@@ -22,22 +22,25 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
 
   /** One of the client's, as its own shader puts it: where its corners land, and what is left of it from far off. */
   const drawn = (raw: number[]) => {
-    const pos_size = raw.slice(0, 4), pmeta = raw.slice(4);
-    const corner = (x: number, y: number) => { const c = shader.run.vs_particle!({ corner: [x, y], uv: [x + 0.5, 0.5 - y], pos_size, pmeta }).clip as number[]; const tan = u.cam_fwd[3]; return [c[0]! * u.cam_right[3] * tan, c[1]! * tan, c[3]!]; };
-    const a = corner(-0.5, -0.5), b = corner(0.5, 0.5);
+    const pos_uw = raw.slice(0, 4), right_u0 = raw.slice(4, 8), up_v0 = raw.slice(8, 12), tint = raw.slice(12, 16);
+    const vh_light = [raw[16]!, 1, 1, raw[19]!]; // the asker applies no light
+    const vertex = (s: number, t: number) => shader.run.vs_particle!({ corner: [s - 0.5, 0.5 - t], uv: [s, t], pos_uw, right_u0, up_v0, tint, vh_light });
+    const corner = (s: number, t: number) => { const c = vertex(s, t).clip as number[]; const tan = u.cam_fwd[3]; return [c[0]! * u.cam_right[3] * tan, c[1]! * tan, c[3]!]; };
+    const a = corner(0, 1), b = corner(1, 0), c = corner(1, 1);
     const mid = [0, 1, 2].map((i) => (a[i]! + b[i]!) / 2);
     const at = [0, 1, 2].map((i) => u.cam_pos[i] + mid[0]! * u.cam_right[i] + mid[1]! * u.cam_up[i] + mid[2]! * u.cam_fwd[i] - [8.5, 65, 8.5][i]!);
-    const key = [pmeta[0], pmeta[1], pmeta[3]!.toFixed(2)].join();
+    const key = [pos_uw[3], right_u0[3], up_v0[3], vh_light[0], vh_light[3], ...tint.map((x) => x.toFixed(2))].join();
     let look = looks.get(key);
     if (!look) {
       look = [0, 0, 0, 0];
       for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) {
-        const c = shader.run.fs_particle!({ clip: [0, 0, 0, 1], uv: [(i + 0.5) / 8, (j + 0.5) / 8], pmeta }) as number[] | null;
+        const v = vertex((i + 0.5) / 8, (j + 0.5) / 8);
+        const c = shader.run.fs_particle!({ clip: [0, 0, 0, 1], uv: v.uv, tint: v.tint, light: v.light, world_pos: u.cam_pos.slice(0, 3) }) as number[] | null;
         if (c) { for (let k = 0; k < 3; k++) look[k]! += (c[k]! * c[3]!) / 64; look[3]! += c[3]! / 64; }
       }
       looks.set(key, look);
     }
-    return { at, size: Math.abs(b[0]! - a[0]!) / 2, look };
+    return { at, size: Math.hypot(a[0]! - c[0]!, a[1]! - c[1]!, a[2]! - c[2]!) / 2, look };
   };
   const spots = (v: number[]) => { v.sort((a, b) => a - b); return SPOTS.map((p) => v[Math.floor(p * (v.length - 1))] ?? 0); };
   const floats = (n: number) => Array.from({ length: n }, () => s.f32());
@@ -48,7 +51,7 @@ export function compareParticles(said: Buffer, answered: Buffer, report: Report,
     if (times !== Math.max(1, ticks.length)) throw new Error(`${thing} was asked ${ticks.length} times and answered ${times}`);
     for (let t = 0; t < times; t++) {
       const theirs: Air = { count: s.f32(), at: [floats(3), floats(3), floats(3)], size: floats(3), look: floats(4) };
-      const moments = o.u32(), n = o.u32(), all = Array.from({ length: n }, () => drawn(Array.from({ length: 8 }, () => o.f32())));
+      const moments = o.u32(), n = o.u32(), all = Array.from({ length: n }, () => drawn(Array.from({ length: 20 }, () => o.f32())));
       const ours: Air = { count: n / moments, at: [0, 1, 2].map((i) => spots(all.map((p) => p.at[i]!))), size: spots(all.map((p) => p.size)), look: [0, 1, 2, 3].map((k) => all.reduce((sum, p) => sum + p.look[k]!, 0) / Math.max(1, n)) };
       const when = ticks.length ? `after ${ticks[t]} ticks: ` : "", group = thing.startsWith("sent") ? "sent by the server" : thing.startsWith("broken") ? "of a broken block" : /^(the air|under)/.test(thing) ? "of the air itself" : "around a block";
       const wrong = (check: string, what: string, detail: string) => report.wrong(`${thing}/${check}`, `${what}, ${group}${check === "amount" && ours.count === 0 ? ` (${kinds})` : ""}`, thing, `${when}${detail} (${kinds || "none"})`);
