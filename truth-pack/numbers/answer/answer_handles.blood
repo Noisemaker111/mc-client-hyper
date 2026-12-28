@@ -6,7 +6,8 @@ priv fn packet_name(mut q: Question) -> str {
     std.text.from_utf8_lossy(bytes.view_of())
 }
 
-priv fn part_of(v: f64) -> i64 { if v >= 0.0f64 { (v * 100.0f64 + 0.5f64).to_i64() } else { -((-v * 100.0f64 + 0.5f64).to_i64()) } }
+/// Hundredths as `Math.round` gives them, halves going up.
+priv fn part_of(v: f64) -> i64 { std.f64.floor(v * 100.0f64 + 0.5f64).to_i64() }
 
 priv fn flag_of(v: bool) -> str { if v { "1" } else { "0" } }
 
@@ -193,6 +194,25 @@ priv fn held_struck(name: str, world: VoxelWorld, id: i32) -> Vec<str> {
     ["hurt ${e.hurt_ticks}", "kick ${part_of(e.walk_speed.to_f64())}"]
 }
 
+/// The speed the pushes queued for the player leave it at, taken in the order the game takes them.
+priv fn pushed(mut speed: [f64; 3], pushes: [ServerPush]) {
+    for i in 0u64..pushes.len() {
+        match pushes[i] {
+            .Sets(v) => { speed[0u64] = v[0u64]; speed[1u64] = v[1u64]; speed[2u64] = v[2u64] },
+            .Adds(v) => { for a in 0u64..3u64 { speed[a] += v[a] } },
+            .Stops { kept } => {
+                if kept & 1u8 == 0u8 { speed[0u64] = 0.0 }
+                if kept & 2u8 == 0u8 { speed[1u64] = 0.0 }
+                if kept & 4u8 == 0u8 { speed[2u64] = 0.0 }
+            },
+        }
+    }
+}
+
+priv fn held_left(world: VoxelWorld, id: i32) -> Vec<str> {
+    ["left ${flag_of(world.entities.lookup(id) is .Some(_))}"]
+}
+
 priv fn held_cooldown(conn: McClientConn, item: i32) -> Vec<str> {
     for i in 0u64..conn.combat.cooldowns.len() {
         let c = conn.combat.cooldowns[i]
@@ -206,6 +226,7 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
     let conn = McClientConn.offline()
     let world = VoxelWorld.new()
     while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
+    let speed: [f64; 3] = [0.0; 3]
     for _ in 0..q.int() {
         let name = packet_name(mut q)
         let raw: Vec<u8> = []
@@ -216,11 +237,29 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         // What the packet is about, which the values read back are asked of.
         let about: Vec<i32> = []
         for _ in 0u8..q.byte() { about.push(q.int()) }
+        // The player's own number, which the server would have said on joining.
+        let mine = about.len() == 1u64 && about[0u64] == 99i32
+        if mine { conn.entity_id = 99 }
+        conn.combat.pushes.clear()
         conn.apply_play_packet(mut world, raw[0u64].to_i32(), body.view_of())
         let lines: Vec<str> = if name == "game_event" { held_after_event(raw.view_of(), conn) }
             else if name == "block_update" || name == "section_blocks_update" || name == "forget_level_chunk" {
                 let one: Vec<str> = [held_cells(world, about.view_of())]
                 one
+            }
+            else if mine && (name == "set_entity_motion" || name == "explode") {
+                pushed(mut speed, conn.combat.pushes.view_of())
+                let one: Vec<str> = ["speed ${part_of(speed[0u64])} ${part_of(speed[1u64])} ${part_of(speed[2u64])}"]
+                one
+            }
+            else if name == "take_item_entity" { held_left(world, about[0u64]) }
+            else if about.len() == 1u64 && about[0u64] >= 700i32 && about[0u64] < 703i32 {
+                let found: Vec<str> = []
+                if name == "add_experience_orb" && world.entities.lookup(about[0u64]) is .Some(e) {
+                    found.push("present 1")
+                    found.push("at ${part_of(e.x)} ${part_of(e.y)} ${part_of(e.z)}")
+                }
+                found
             }
             else if name == "player_info_update" || name == "player_info_remove" { held_listed(conn) }
             else if name == "award_stats" { held_figures(conn) }

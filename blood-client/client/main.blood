@@ -1166,7 +1166,7 @@ priv fn run_interactive_window_client(
     let lives: u64 = 0u64
     let cam = Camera.look_at(own.eye_at(1.0f32), math.Vec3.new(8.5f32, 72.0f32, 8.5f32), width, height)
     let placed_from_server = false
-    let selected_slot: u32 = 2u32
+    let selected_slot: u32 = 0u32
     let held_name_item: i32 = 0
     let held_name_left: f32 = 0.0f32
     let show_f3 = show_f3_initial
@@ -1398,6 +1398,12 @@ priv fn run_interactive_window_client(
             }
             if conn.respawn_count != lives { lives = conn.respawn_count; conn.combat.watches = 0; let at = own.mover.at; own.start_over(at) }
             own.obey(mut conn)
+            conn.eye_height = own.mover.eye_height()
+            if conn.turned_by_server {
+                conn.turned_by_server = false
+                cam.yaw_deg = conn.player_yaw
+                cam.pitch_deg = conn.player_pitch
+            }
             if conn.combat.has_forced_hotbar { selected_slot = conn.combat.forced_hotbar_slot; conn.combat.has_forced_hotbar = false }
         }
         let now = if puppet.on { first_frame_ns + puppet.ticks * 50_000_000u64 } else { std.sys.Clock.now() }; let mc_tick = (now - last_hud_ns) / 50_000_000u64 + frames_in_window
@@ -1611,7 +1617,7 @@ priv fn run_interactive_window_client(
                 }
                 let used = conn.start_use(mut world, selected_slot, aim)
                 if used.swing { mining.trigger_swing() }
-                if used.held != 0u8 { use_key.held = used.held; use_key.ticks = 0.0f32 }
+                if used.held != 0u8 { use_key.held = used.held; use_key.ticks = 0.0f32; use_key.taken = item_name_of(if used.held == 2u8 { conn.container.off_hand_item() } else { conn.container.hotbar_item(selected_slot) }) }
                 if used.placed is .Some(put) { blocks_placed += 1u64; world.sounds.push(block_place_cue(put.state.to_u16(), put.pos.x, put.pos.y, put.pos.z)) }
             }
         }
@@ -1768,7 +1774,7 @@ priv fn run_interactive_window_client(
         let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), 0u32) }
         if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
         if puppet.on {
-            let screen = if paused { menu_name.clone() } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { vanilla_screen_of(conn.container) } else if world.self_sleeping { "InBedChatScreen" } else { "" }
+            let screen = if paused { menu_name.clone() } else if conn.combat.player_dead || (conn.got_health && conn.health <= 0.0f32) { "DeathScreen" } else if chat_input.open { "ChatScreen" } else if conn.container.is_open() { vanilla_screen_of(conn.container) } else if world.self_sleeping { "InBedChatScreen" } else { "" }
             let feet = own.mover.at
             write_line("@{\"pos\":[${feet[0u64]},${feet[1u64]},${feet[2u64]}],\"look\":[${cam.to_mc_yaw_deg()},${cam.to_mc_pitch_deg()}],\"ground\":${own.mover.on_ground},\"health\":${conn.health},\"food\":${conn.food},\"slot\":${selected_slot},\"screen\":\"${screen}\"}")
         }

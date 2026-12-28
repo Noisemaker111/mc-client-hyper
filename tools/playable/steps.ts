@@ -7,6 +7,8 @@ export type Step = {
   setup?: string[];
   /** Ticks and what is pressed on them, in vanilla's key names. */
   press?: [number, string][];
+  /** Console commands on a tick of the step, for what happens to the player meanwhile. */
+  during?: [number, string][];
   /** How many ticks are watched from the first press. */
   ticks: number;
   /** `join`: everything sent until the player first reports where they stand. Otherwise what is sent and held while the step runs. */
@@ -48,5 +50,23 @@ export const STEPS: Record<string, Step> = {
   sleep: {
     setup: ["time set midnight", "tp {u} 0.5 -60 0.5 0 45", "setblock 0 -60 1 minecraft:red_bed[facing=south,part=foot]", "setblock 0 -60 2 minecraft:red_bed[facing=south,part=head]"],
     press: [[2, "click:key.use"]], ticks: 140,
+  },
+  death: { during: [[5, "kill {u}"]], ticks: 40 },
+  shield: {
+    setup: ["item replace entity {u} weapon.offhand with minecraft:shield"],
+    press: hold(5, 30, "key.use"), ticks: 45,
+  },
+  shoot: {
+    setup: ["tp {u} 0.5 -60 0.5 0 -20", "item replace entity {u} hotbar.0 with minecraft:bow", "item replace entity {u} hotbar.1 with minecraft:arrow 8"],
+    press: [[1, "click:key.hotbar.1"], ...hold(5, 30, "key.use")], ticks: 60,
+  },
+  potions: {
+    setup: ["item replace entity {u} hotbar.0 with minecraft:potion[potion_contents={potion:\"minecraft:swiftness\"}]"],
+    press: [[1, "click:key.hotbar.1"], ...hold(5, 45, "key.use")], ticks: 60,
+  },
+  totem: {
+    setup: ["item replace entity {u} weapon.offhand with minecraft:totem_of_undying"],
+    ticks: 40,
+    during: [[5, "damage {u} 1000"]],
   },
 };
