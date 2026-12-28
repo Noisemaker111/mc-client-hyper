@@ -71,26 +71,29 @@ final class Stage extends ClientLevel {
     BlockState under = Blocks.AIR.defaultBlockState();
     net.minecraft.world.level.block.entity.BlockEntity held;
 
-    @Override public BlockState getBlockState(BlockPos p) { return p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
+    /** What the ground is made of, when what falls on it is asked about, and everything that is then thrown up or heard. */
+    BlockState floor;
+    List<Object[]> fallen;
+    @Override public BlockState getBlockState(BlockPos p) { return floor != null ? p.getY() < ground - 1 ? Blocks.STONE.defaultBlockState() : p.getY() < ground ? floor : everywhere : p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
     @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { return p.equals(AT) ? held : null; }
     /** What fills all of it, when an eye is asked to look through something. */
     BlockState everywhere = Blocks.AIR.defaultBlockState();
-    @Override public FluidState getFluidState(BlockPos p) { return (particles ? getBlockState(p) : everywhere).getFluidState(); }
+    @Override public FluidState getFluidState(BlockPos p) { return (particles || floor != null ? getBlockState(p) : everywhere).getFluidState(); }
     /** The first free height of every column, when rain is asked about; under it all is ground, over it open sky. */
     Integer ground;
-    @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types t, int x, int z) { return ground == null ? super.getHeight(t, x, z) : ground; }
+    @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types t, int x, int z) { return ground == null ? super.getHeight(t, x, z) : floor == null || t.isOpaque().test(floor) ? ground : ground - 1; }
     @Override public int getBrightness(LightLayer l, BlockPos p) { return ground != null ? l == LightLayer.SKY ? 15 : 0 : l == LightLayer.SKY ? SKY : BLOCK; }
     @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(BLOCK, SKY - darken); }
     /** Only when particles are what is asked about. */
     boolean particles;
-    @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (particles) super.addParticle(o, a, b, c, d, e, f); }
+    @Override public void addParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (fallen != null) fallen.add(new Object[] { o, a, b, c, d, e, f }); if (particles) super.addParticle(o, a, b, c, d, e, f); }
     @Override public void addParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addParticle(o, z, a, b, c, d, e, f); }
     @Override public void addAlwaysVisibleParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, a, b, c, d, e, f); }
     @Override public void addAlwaysVisibleParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, z, a, b, c, d, e, f); }
     @Override public void playSeededSound(Player p, double x, double y, double z, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
     @Override public void playSeededSound(Player p, Entity e, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
     @Override public void playLocalSound(Entity e, SoundEvent s, SoundSource o, float v, float w) {}
-    @Override public void playLocalSound(double x, double y, double z, SoundEvent s, SoundSource o, float v, float w, boolean d) {}
+    @Override public void playLocalSound(double x, double y, double z, SoundEvent s, SoundSource o, float v, float w, boolean d) { if (fallen != null) fallen.add(new Object[] { s, x, y, z, v, w }); }
 
     @Override public void sendBlockUpdated(BlockPos p, BlockState a, BlockState b, int flags) {}
     @Override public void setBlocksDirty(BlockPos p, BlockState a, BlockState b) {}

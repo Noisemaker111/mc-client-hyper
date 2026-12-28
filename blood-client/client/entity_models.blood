@@ -263,7 +263,7 @@ priv fn creeper_poses(l: u64, ent: RemoteEntity) -> Vec<ModelPose> {
 
 /// `PiglinModel.setupAnim` for a piglin walking or standing, over `HumanoidModel`'s head, limbs and arm bob.
 /// @derived net/minecraft/client/model/PiglinModel.setupAnim & AnimationUtils.bobModelPart
-priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, head_x: f32, head_y: f32, zombified: bool, aggressive: bool, attack: f32) {
+priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, ent: RemoteEntity, age: f32, g: Gait, head_x: f32, head_y: f32, zombified: bool, aggressive: bool, attack: f32) {
     turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
     // The ears flap with time and with the walk, wider the faster it goes.
     let flap = age * 0.1f32 + g.swing * 0.5f32
@@ -300,6 +300,28 @@ priv fn pose_piglin(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, he
             turn_part(layer, mut poses, "right_arm", right.xr - chop, right.yr + turn * 3.0f32, right.zr + tip)
             turn_part(layer, mut poses, "left_arm", left.xr + turn, left.yr + turn, left.zr)
         }
+    }
+    // `PiglinModel.setupAnim`: a dancing one bobs head, arms and body; one loading a crossbow draws the string.
+    if ent.dancing {
+        let beat = age / 60.0f32
+        let d2r: f32 = 0.0174532925f32
+        turn_part(layer, mut poses, "right_ear", 0.0f32, 0.0f32, 0.5235988f32 + d2r * model_sin(beat * 30.0f32) * 10.0f32)
+        turn_part(layer, mut poses, "left_ear", 0.0f32, 0.0f32, -0.5235988f32 - d2r * model_cos(beat * 30.0f32) * 10.0f32)
+        let head = poses[model_part(layer, "head")]
+        place_part(layer, mut poses, "head", model_sin(beat * 10.0f32), model_sin(beat * 40.0f32) + 0.4f32, head.z)
+        let out = d2r * (70.0f32 + model_cos(beat * 40.0f32) * 10.0f32)
+        for (name, side) in [("right_arm", 1.0f32), ("left_arm", -1.0f32)] {
+            let p = poses[model_part(layer, name)]
+            turn_part(layer, mut poses, name, p.xr, p.yr, side * out)
+            place_part(layer, mut poses, name, p.x, model_sin(beat * 40.0f32) * 0.5f32 + 1.5f32, p.z)
+        }
+        let body = poses[model_part(layer, "body")]
+        place_part(layer, mut poses, "body", body.x, model_sin(beat * 40.0f32) * 0.35f32, body.z)
+    } else if ent.loading {
+        // `AnimationUtils.animateCrossbowCharge`, right-handed.
+        let drawn = ent.load_ticks.to_u32().to_f32() / 25.0f32
+        turn_part(layer, mut poses, "right_arm", -0.97079635f32, -0.8f32, poses[model_part(layer, "right_arm")].zr)
+        turn_part(layer, mut poses, "left_arm", -0.97079635f32 + drawn * (-1.5707964f32 + 0.97079635f32), 0.4f32 + drawn * 0.45f32, poses[model_part(layer, "left_arm")].zr)
     }
     dress(layer, mut poses, "hat", "head")
     for (over, under) in [("right_sleeve", "right_arm"), ("left_sleeve", "left_arm"), ("right_pants", "right_leg"), ("left_pants", "left_leg"), ("jacket", "body")] {
@@ -739,7 +761,7 @@ pub fn emit_vanilla_model_mob(
             else if et == ENTITY_TYPE_PIGLIN_BRUTE { (MODEL_PIGLIN_BRUTE, ENTITY_SHEET_PIGLIN_BRUTE_X, ENTITY_SHEET_PIGLIN_BRUTE_Y) }
             else { (MODEL_ZOMBIFIED_PIGLIN, ENTITY_SHEET_ZOMBIFIED_PIGLIN_X, ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y) }
         let poses = model_poses(l)
-        pose_piglin(l, mut poses, age, gait(ent), head_x, head_y, et == ENTITY_TYPE_ZOMBIFIED_PIGLIN, ent.aggressive, attack_time(ent))
+        pose_piglin(l, mut poses, ent, age, gait(ent), head_x, head_y, et == ENTITY_TYPE_ZOMBIFIED_PIGLIN, ent.aggressive, attack_time(ent))
         let root = model_root(ent, yaw, 0.0f32, one, none)
         let sheet = model_sheet(sx, sy, 64u32, 64u32)
         if !ent.baby { return .Some(render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)) }
