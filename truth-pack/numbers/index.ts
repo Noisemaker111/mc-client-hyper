@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { compareBlocks } from "./compare-blocks";
 import { compareClouds } from "./compare-clouds";
 import { compareRainfall } from "./compare-rainfall";
-import { compareBlockEntities, compareDrawn, compareHands, compareMaps } from "./compare-drawn";
+import { compareBlockEntities, compareDrawn, compareHands, compareMaps, compareFigures } from "./compare-drawn";
 import { compareCamera } from "./compare-camera";
 import { compareMovingSounds } from "./compare-moving-sounds";
 import { compareMovement } from "./compare-movement";
@@ -56,6 +56,7 @@ const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: 
   "moving-sounds": compareMovingSounds,
   portals: comparePortals,
   maps: compareMaps,
+  figures: compareFigures,
   soundevents: compareSoundEvents,
   "block-sounds": compareBlockSounds,
   pistons: comparePistons,
@@ -86,6 +87,9 @@ const NOT_YET: Record<string, string> = {
   // `AbstractClientPlayer.getFieldOfViewModifier` looks at in it: the speed attribute, the abilities' own, flying, ticks a bow has been drawn or -1,
   // and a spyglass. Then the option, how much of it effects may change, 1 with the eye in water and 2 in lava, and ticks dead or -1.
   view_widths: "(speed: Vec<f32>, walking: Vec<f32>, flying: Vec<bool>, drawn: Vec<i32>, scoping: Vec<bool>, option: f32, effects: f32, fluid: u8, dead: f32, part: f32, mut degrees: Vec<f32>)",
+  // The line of every hook in the water, from the hook to the hand (`FishingHookRenderer.render`), point by point. `me` holds one's own
+  // rod, seen by `eye` through the `fov` of the options, `swing` through its swing, in the main hand or the other.
+  fishing_line_points: "(world: VoxelWorld, me: i32, eye: Camera, fov: f32, swing: f32, main_hand: bool, mut points: Vec<math.Vec3>)",
 };
 
 /** Puts the answering program into a copy of the client: its files, and one line at the top of `main` that calls it. */
