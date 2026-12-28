@@ -889,7 +889,7 @@ function resolveSceneWireFrames(wireInfo: any, wireDir: string, chunkPack: Map<s
  */
 const NO_FRAME_IN_A_ROW = 8;
 const NO_FRAME_IN_ALL = 24;
-/** The landing tool kills a scorer at 300 s, saying nothing about why; this one says why first. */
+/** The landing tool kills a scorer at 300 s, saying nothing about why; under it, this one says why first. */
 const SCORER_LIMIT_MS = 270_000;
 
 interface ClientRun {
@@ -898,6 +898,9 @@ interface ClientRun {
   how: string;
   said: string[];
 }
+
+/** Every client now running: only one client is scored at a time, so whichever is given up on takes them all. */
+const running = new Set<ReturnType<typeof spawn>>();
 
 class ClientHealth {
   /** Why the client counts as not drawing; null while it draws. */
@@ -908,7 +911,6 @@ class ClientHealth {
   /** The first scene that gave no frame, and what the client said there. */
   first: ClientRun | null = null;
   latest: ClientRun | null = null;
-  private readonly children = new Set<ReturnType<typeof spawn>>();
 
   note(run: ClientRun) {
     if (this.dead) return;
@@ -927,14 +929,14 @@ class ClientHealth {
 
   stop(why: string) {
     this.dead ??= why;
-    for (const c of this.children) c.kill("SIGKILL");
+    for (const c of running) c.kill("SIGKILL");
   }
 
   /** Runs the client once, keeping the end of what it prints; code 124 is one still running at its time limit. */
   run(exe: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number; how: string; said: string[] }> {
     return new Promise((resolve) => {
       const child = spawn(exe, args, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-      this.children.add(child);
+      running.add(child);
       let text = "";
       for (const s of [child.stdout, child.stderr]) s?.on("data", (d) => (text = (text + d).slice(-4_000)));
       let late = false;
@@ -943,7 +945,7 @@ class ClientHealth {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        this.children.delete(child);
+        running.delete(child);
         child.stdout?.destroy();
         child.stderr?.destroy();
         resolve({ code, how, said: text.split(/\r?\n/).filter((l) => l.trim()).slice(-6).map((l) => l.slice(0, 200)) });
@@ -963,7 +965,7 @@ class ClientHealth {
   /** What to tell whoever's change this is: how it stopped, and the client's own last lines. */
   report(): string[] {
     const run = this.first ?? this.latest;
-    if (!run) return [];
+    if (!run || (!this.dead && run.drew)) return [];
     return [
       `  [CLIENT] ${this.dead ?? "a scene gave no frame"}. Scene ${run.scene}: the client ${run.how}; ${run.said.length ? "its last lines:" : "it printed nothing."}`,
       ...run.said.map((l) => `  [CLIENT]   ${l}`),
@@ -2316,13 +2318,14 @@ async function main() {
   let buildCached = false;
   const health = new ClientHealth();
   let phase = "building the client under test";
-  const limit = setTimeout(() => {
+  // DOOR_TRUTH_CANDIDATE is the landing tool's mark; a run of one's own, such as a runner's setup, has no time limit.
+  const limit = !process.env.DOOR_TRUTH_CANDIDATE ? undefined : setTimeout(() => {
     health.stop(`the scorer reached its ${SCORER_LIMIT_MS / 1000} s limit`);
     console.log(`Hyper MC client: no score (still ${phase} after ${SCORER_LIMIT_MS / 1000} s; ${health.ran} of its scenes ran)`);
     for (const l of health.report()) console.log(l);
     process.exit(1);
   }, SCORER_LIMIT_MS);
-  limit.unref();
+  limit?.unref();
 
   const evalExe = async (exe: string) => {
     phase = "running the client under test";
