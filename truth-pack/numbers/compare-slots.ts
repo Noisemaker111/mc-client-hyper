@@ -37,7 +37,7 @@ class Canvas {
 export function compareSlots(said: Buffer, answered: Buffer, report: Report, openJar: () => Jar) {
   const jar = openJar(), s = new Reader(said), o = new Reader(answered, true), scale = SIDE / 32;
   const skip = new Reader(said), words: string[] = [];
-  for (let n = skip.i32(); n > 0; n--) { skip.utf(); skip.at += 24; for (let k = skip.i32(); k > 0; k--) { skip.at += 9; const looks = skip.u8(); skip.at += looks * 8 + 40; } }
+  for (let n = skip.i32(); n > 0; n--) { skip.utf(); skip.at += 24; for (let k = skip.i32(); k > 0; k--) { skip.at += 9; const looks = skip.u8(); skip.at += looks * 8 + 80; } }
   for (let n = skip.u16(); n > 0; n--) words.push(skip.utf());
   const rows = o.u32(), atlas = answered.subarray(o.at, (o.at += rows * 4096));
 
@@ -49,7 +49,7 @@ export function compareSlots(said: Buffer, answered: Buffer, report: Report, ope
       const looks: number[] = [];
       for (let k = s.u8(); k > 0; k--) { looks.push(s.u32()); s.at += 4; }
       const at: number[][] = [], uv: number[][] = [];
-      for (let k = 0; k < 4; k++) { at.push([(s.i16() / 1024 + 16) * scale, (s.i16() / 1024 + 16) * scale, s.i16() / 1024]); uv.push([s.i16() / 8192, s.i16() / 8192]); }
+      for (let k = 0; k < 4; k++) { at.push([(s.i32() / 1024 + 16) * scale, (s.i32() / 1024 + 16) * scale, s.i32() / 1024]); uv.push([s.i32() / 8192, s.i32() / 8192]); }
       if (/glint/.test(type)) continue; // it moves with the clock
       if (source !== "?") special = source;
       const path = texture.startsWith("sprite:") ? `textures/${texture.slice(7)}.png` : texture, picture = path ? jar.picture(path) : null;
