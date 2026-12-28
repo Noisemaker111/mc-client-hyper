@@ -1002,6 +1002,13 @@ priv fn is_ageable_type(et: i32) -> bool {
         || et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_WANDERING_TRADER || et == ENTITY_TYPE_SNIFFER || et == ENTITY_TYPE_ARMADILLO
 }
 
+/// The `VehicleEntity` types, which a blow rocks.
+priv fn rocks(et: i32) -> bool {
+    et == ENTITY_TYPE_BOAT || et == ENTITY_TYPE_CHEST_BOAT || et == ENTITY_TYPE_MINECART || et == ENTITY_TYPE_CHEST_MINECART
+        || et == ENTITY_TYPE_HOPPER_MINECART || et == ENTITY_TYPE_TNT_MINECART || et == ENTITY_TYPE_COMMAND_BLOCK_MINECART
+        || et == ENTITY_TYPE_FURNACE_MINECART || et == ENTITY_TYPE_SPAWNER_MINECART
+}
+
 /// The types that extend `LivingEntity`, whose index 8 is its flags.
 fn is_living_type(et: i32) -> bool {
     et == ENTITY_TYPE_PLAYER || is_supported_mob_type(et) && et != ENTITY_TYPE_ITEM || is_model_mob(et)
@@ -1602,6 +1609,23 @@ pub fn apply_set_entity_data_packet(
             let .Ok((variant, p2)) = try mc_read_varint(payload, p1) else { break }
             world.set_entity_variant(eid, ((variant & 7) | (((variant >> 8) & 7) << 3)).to_u8())
             cur = p2
+            continue
+        }
+        // `VehicleEntity.DATA_ID_HURT`, `HURTDIR` and `DAMAGE`.
+        if rocks(etype) && ((idx == 8u8 || idx == 9u8) && ser == 1 || idx == 10u8 && ser == 3) {
+            let .Some(cart) = world.entities.lookup(eid) else { break }
+            if ser == 3 {
+                let .Ok((damage, p2)) = try mc_read_f32_be(payload, p1) else { break }
+                cart.rock_damage = damage
+                cur = p2
+            } else {
+                let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
+                if idx == 8u8 { cart.rock_time = if value < 0 { 0u8 } else if value > 100 { 100u8 } else { value.to_u8() } }
+                else { cart.rock_dir = if value < 0 { -1i8 } else { 1i8 } }
+                cur = p2
+            }
+            world.upsert_entity(cart)
+            applied = true
             continue
         }
         if (etype == ENTITY_TYPE_BOAT || etype == ENTITY_TYPE_CHEST_BOAT) && idx == 11u8 && ser == 1 {

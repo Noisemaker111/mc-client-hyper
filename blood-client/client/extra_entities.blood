@@ -454,28 +454,37 @@ priv fn extra_root_pose(ent: RemoteEntity, s: f32) -> Pose4 {
         .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
 }
 
-/// Emits `MinecartModel`: a floor turned flat and four 16x8x2 walls turned outward, all from the same
-/// `minecart.png` net, placed by `MinecartRenderer` (`translate(0, 0.375, 0)`, `scale(-1, -1, 1)`).
-/// @derived net/minecraft/client/model/MinecartModel.createBodyLayer & net/minecraft/client/renderer/entity/MinecartRenderer
-pub fn emit_minecart(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
-    let px = 1.0f32 / 16.0f32
-    let quarter = 1.5707964f32
-    let root = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.375f32, ent.z.to_f32())
+/// How a struck cart or boat rocks, in radians about its own length.
+/// @derived net/minecraft/client/renderer/entity/MinecartRenderer.render & BoatRenderer.render
+priv fn vehicle_rock(ent: RemoteEntity, part: f32) -> f32 {
+    let time = ent.rock_time.to_u32().to_f32() - part
+    if time <= 0.0f32 { return 0.0f32 }
+    let damage = std.f32.max(ent.rock_damage - part, 0.0f32)
+    std.f32.sin(time) * time * damage / 10.0f32 * ent.rock_dir.to_i32().to_f32() * 0.0174532925f32
+}
+
+/// Three bits of a cart's scrambled id as a shift of up to two thousandths of a block.
+priv fn cart_jitter(bits: u64, shift: u64) -> f32 {
+    ((((bits >> shift) & 7u64).to_u32().to_f32() + 0.5f32) / 8.0f32 - 0.5f32) * 0.004f32
+}
+
+/// `MinecartRenderer.render`'s pose stack down to where it draws what the cart carries: a hair off its place by its
+/// id, so that two carts in one spot do not flicker, turned along the track and rocked.
+pub fn minecart_root(ent: RemoteEntity, part: f32) -> Pose4 {
+    let seed = ent.entity_id.to_i64().wrapping_mul(493_286_711i64)
+    let mixed = seed.wrapping_mul(seed).wrapping_mul(4_392_167_121i64).wrapping_add(seed.wrapping_mul(98_761i64))
+    let bits = mixed.to_u64()
+    Pose4.translation(ent.x.to_f32() + cart_jitter(bits, 16u64), ent.y.to_f32() + cart_jitter(bits, 20u64) + 0.375f32, ent.z.to_f32() + cart_jitter(bits, 24u64))
         .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
         .mul(Pose4.rot_z(-ent.pitch_deg * 0.0174532925f32))
-        .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
-    let floor = root.mul(Pose4.translation(0.0f32, 4.0f32 * px, 0.0f32)).mul(Pose4.rot_x(quarter))
-    let q = emit_extra_uv_box(mut verts, mut inds, floor, [0, 10, -10, -8, -1, 20, 16, 2], ENTITY_SHEET_MINECART_X, ENTITY_SHEET_MINECART_Y, sky8, blk8, false)
-    let walls: [(f32, f32, f32); 4] = [
-        (-9.0f32, 0.0f32, 3.0f32 * quarter), (9.0f32, 0.0f32, quarter),
-        (0.0f32, -7.0f32, 2.0f32 * quarter), (0.0f32, 7.0f32, 0.0f32),
-    ]
-    for wi in 0u64..walls.len() {
-        let (ox, oz, turn) = walls[wi]
-        let wall = root.mul(Pose4.translation(ox * px, 4.0f32 * px, oz * px)).mul(Pose4.rot_y(turn))
-        q += emit_extra_uv_box(mut verts, mut inds, wall, [0, 0, -8, -9, -1, 16, 8, 2], ENTITY_SHEET_MINECART_X, ENTITY_SHEET_MINECART_Y, sky8, blk8, false)
-    }
-    q
+        .mul(Pose4.rot_x(vehicle_rock(ent, part)))
+}
+
+/// The cart's own model (`MinecartModel.createBodyLayer`).
+/// @derived net/minecraft/client/model/MinecartModel & net/minecraft/client/renderer/entity/MinecartRenderer.render
+pub fn emit_minecart(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let root = minecart_root(ent, 0.0f32).mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
+    render_model(mut verts, mut inds, MODEL_MINECART, root, model_poses(MODEL_MINECART), model_sheet(ENTITY_SHEET_MINECART_X, ENTITY_SHEET_MINECART_Y, 64u32, 32u32), sky8, blk8)
 }
 
 /// A `PartPose`: pivot in model pixels, then `rotationZYX`.
@@ -509,6 +518,7 @@ priv fn emit_boat(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity,
 priv fn boat_root(ent: RemoteEntity) -> Pose4 {
     Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.375f32, ent.z.to_f32())
         .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
+        .mul(Pose4.rot_x(vehicle_rock(ent, 0.0f32)))
         .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32))
         .mul(Pose4.rot_y(1.5707964f32))
 }
