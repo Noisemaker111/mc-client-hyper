@@ -3,8 +3,8 @@
 namespace voxel_client
 
 /// The chains this client plays, and those of the game's it does not.
-priv const PLAYED: [str; 4] = ["creeper", "spider", "invert", "blur"]
-priv const NOT_PLAYED: [str; 2] = ["entity_outline", "transparency"]
+priv const PLAYED: [str; 5] = ["creeper", "spider", "invert", "blur", "entity_outline"]
+priv const NOT_PLAYED: [str; 1] = ["transparency"]
 
 /// The files the played chains read, under `assets/minecraft`, and where their pictures lie in the atlas.
 @derive(std.Default)
@@ -51,6 +51,8 @@ priv struct EffectProgram {
     way: str = "add"
     colour: str = "one"
     clear: str = "one"
+    /// All of it as one word; empty for a plain write.
+    blend: str = ""
 }
 
 priv fn read_numbers(at: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
@@ -136,6 +138,8 @@ priv fn read_values(at: std.json.Cursor) -> Vec<(str, Vec<f32>)> fails { std.jso
 priv fn read_program(raw: [u8]) -> EffectProgram fails { std.json.Bad } {
     let program = EffectProgram {}
     let clear = ""
+    let under = "zero"
+    let under_clear = ""
     let top = std.json.Cursor.new(raw)
     while top.next_field()? is .Some(part) {
         if part.key_eq("vertex") { program.vertex = part.value.as_str()? }
@@ -152,18 +156,23 @@ priv fn read_program(raw: [u8]) -> EffectProgram fails { std.json.Bad } {
             while fields.next_field()? is .Some(f) {
                 if f.key_eq("func") { program.way = f.value.as_str()? }
                 else if f.key_eq("srcrgb") { program.colour = f.value.as_str()? }
+                else if f.key_eq("dstrgb") { under = f.value.as_str()? }
                 else if f.key_eq("srcalpha") { clear = f.value.as_str()? }
+                else if f.key_eq("dstalpha") { under_clear = f.value.as_str()? }
             }
         }
     }
+    let whole = "${blend_word(program.colour)} ${blend_word(under)} ${blend_word(clear)} ${blend_word(under_clear)} ${program.way.trim()}"
+    if whole != "1 0   add" && whole != "1 0 1 0 add" { program.blend = whole }
     program.clear = if clear.is_empty() { program.colour.clone() } else { clear }
     program
 }
 
+priv fn blend_word(named: str) -> str { named.replace("_", "").replace("one", "1").replace("zero", "0").replace("minus", "-") }
+
 /// What a colour laid on a cleared target is multiplied by.
 priv fn blend_share(named: str) -> str {
-    let how = named.replace("_", "").replace("one", "1").replace("zero", "0").replace("minus", "-")
-    match how {
+    match blend_word(named) {
         "0" | "dstcolor" | "dstalpha" => "vec4(0.0)",
         "srccolor" => "c",
         "1-srccolor" => "1.0 - c",
@@ -232,6 +241,12 @@ pub struct ChainPlan {
     high: u32
     /// Passes that come before the part of the HUD that lies under a screen.
     before: u32 = 0u32
+    /// The target the glowing entities are drawn to before the first pass; 0 for none.
+    glowing: u32 = 0u32
+    /// The blending last switched to, and whether it is on. Vanilla leaves both alone when a pass asks for what the one before it
+    /// did, though blending has been switched off since the last chain.
+    last_blend: str = ""
+    blending: bool = false
     sizes: Vec<(u32, u32)> = []
     passes: Vec<[u32; 12]> = []
     text: str = ""
@@ -244,6 +259,7 @@ pub fn ChainPlan.new(wide: u32, high: u32) -> ChainPlan { ChainPlan { wide, high
 pub fn ChainPlan.add(mut plan: ChainPlan, book: EffectBook, name: str, radius: Option<f32> = .None) -> bool {
     let .Some(said) = book.files.get_view("shaders/post/${name}.json") else { return false }
     let .Ok(chain) = try read_chain(said) else { return false }
+    plan.blending = false
     let kept = (plan.sizes.len(), plan.passes.len(), plan.text.clone())
     let places: Map<str, u32> = Map.new()
     places.insert("minecraft:main", 0u32)
@@ -364,10 +380,15 @@ priv fn ChainPlan.add_pass(mut plan: ChainPlan, book: EffectBook, pass: EffectPa
     f.push(second.code())
     f.push("\nvoid main() {\n  pack_FragCoord = vec4(gl_FragCoord.x, ${into_h}.0 - gl_FragCoord.y, gl_FragCoord.z, gl_FragCoord.w);\n")
     f.push(timed(second))
+    // @derived com/mojang/blaze3d/shaders/BlendMode.apply
+    if program.blend != plan.last_blend {
+        plan.blending = !program.blend.is_empty()
+        if plan.blending == plan.last_blend.is_empty() { plan.last_blend = program.blend.clone() }
+    }
     // Its target is cleared to nothing, so what it blends with is 0.
-    let sign = match program.way.trim() { "reversesubtract" | "reverse_subtract" | "min" => "0.0 * ", _ => "" }
+    let sign = match if plan.blending { program.way.trim() } else { "add" } { "reversesubtract" | "reverse_subtract" | "min" => "0.0 * ", _ => "" }
     let plain = program.way.trim() == "max"
-    let (rgb, a) = if plain { ("vec4(1.0)", "vec4(1.0)") } else { (blend_share(program.colour), blend_share(program.clear)) }
+    let (rgb, a) = if plain || !plan.blending { ("vec4(1.0)", "vec4(1.0)") } else { (blend_share(program.colour), blend_share(program.clear)) }
     f.push("  pack_main();\n  vec4 c = clamp(${colour}, vec4(0.0), vec4(1.0));\n  vec4 rgb = ${rgb};\n  vec4 a = ${a};\n  ${colour} = ${sign}vec4(c.rgb * rgb.rgb, c.a * a.a);\n}\n")
     inputs[2u64] = v.len().to_u32()
     inputs[3u64] = f.len().to_u32()
@@ -397,6 +418,32 @@ priv fn timed(stage: GlslStage) -> str {
     ""
 }
 
+/// Draws the edges of what glows and lays them over the world.
+/// @derived net/minecraft/client/renderer/LevelRenderer.initOutline & net/minecraft/client/renderer/LevelRenderer.doEntityOutline
+pub fn ChainPlan.add_outline(mut plan: ChainPlan, book: EffectBook) {
+    let from = plan.sizes.len()
+    if !plan.add(book, "entity_outline") { return }
+    let .Some(said) = book.files.get_view("shaders/post/entity_outline.json") else { return }
+    let .Ok(chain) = try read_chain(said) else { return }
+    for i in 0u64..chain.targets.len() {
+        if chain.targets[i].0 != "final" { continue }
+        plan.glowing = (from + i).to_u32()
+        let laid = plan.sizes.len().to_u32()
+        plan.sizes.push((plan.wide, plan.high))
+        plan.own_pass(laid, 0u32, plan.glowing, "vec4 over = textureLod(sampler2D(second, near), at, 0.0); c = mix(c, over, over.a);")
+        plan.own_pass(0u32, laid, laid, "")
+    }
+}
+
+/// A pass of the client's own: `first` copied, with `more` done to its colour `c`.
+priv fn ChainPlan.own_pass(mut plan: ChainPlan, into: u32, first: u32, second: u32, more: str) {
+    let v = "#version 450\nlayout(location = 0) out vec2 at;\nvoid main() {\n  at = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));\n  gl_Position = vec4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);\n}\n"
+    let f = "#version 450\nlayout(location = 0) in vec2 at;\nlayout(location = 0) out vec4 colour;\nlayout(set = 0, binding = 1) uniform sampler near;\nlayout(set = 0, binding = 3) uniform texture2D first;\nlayout(set = 0, binding = 4) uniform texture2D second;\nvoid main() { vec4 c = textureLod(sampler2D(first, near), at, 0.0); ${more} colour = vec4(c.rgb, 1.0); }\n"
+    plan.text.push(v)
+    plan.text.push(f)
+    plan.passes.push([into, 0u32, v.len().to_u32(), f.len().to_u32(), first, second, 255u32, 255u32, 255u32, 255u32, 255u32, 255u32])
+}
+
 /// Everything after this lies over the HUD's lower part.
 pub fn ChainPlan.under_a_screen(mut plan: ChainPlan) { plan.before = plan.passes.len().to_u32() }
 
@@ -404,36 +451,42 @@ pub fn ChainPlan.under_a_screen(mut plan: ChainPlan) { plan.before = plan.passes
 pub fn ChainPlan.play(mut plan: ChainPlan) -> bool needs { WgpuHost } {
     let b = std.bytes.Bytes.new()
     if plan.passes.is_empty() { return WgpuHost.set_chain(b.view_of(), b.view_of()) == 0 }
-    let v = "#version 450\nlayout(location = 0) out vec2 at;\nvoid main() {\n  at = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));\n  gl_Position = vec4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);\n}\n"
-    let f = "#version 450\nlayout(location = 0) in vec2 at;\nlayout(location = 0) out vec4 colour;\nlayout(set = 0, binding = 1) uniform sampler near;\nlayout(set = 0, binding = 3) uniform texture2D whole;\nvoid main() { colour = vec4(textureLod(sampler2D(whole, near), at, 0.0).rgb, 1.0); }\n"
+    plan.own_pass(plan.sizes.len().to_u32(), 0u32, 0u32, "")
     b.push_u32_le(plan.sizes.len().to_u32())
-    b.push_u32_le(plan.passes.len().to_u32() + 1u32)
+    b.push_u32_le(plan.passes.len().to_u32())
     b.push_u32_le(plan.before)
-    b.push_u32_le(0u32)
+    b.push_u32_le(plan.glowing)
     for i in 0u64..plan.sizes.len() { b.push_u32_le(plan.sizes[i].0); b.push_u32_le(plan.sizes[i].1) }
     for i in 0u64..plan.passes.len() { for k in 0u64..12u64 { b.push_u32_le(plan.passes[i][k]) } }
-    let last: [u32; 12] = [plan.sizes.len().to_u32(), 0u32, v.len().to_u32(), f.len().to_u32(), 0u32, 255u32, 255u32, 255u32, 255u32, 255u32, 255u32, 255u32]
-    for k in 0u64..12u64 { b.push_u32_le(last[k]) }
-    let text = std.bytes.of_str("${plan.text}${v}${f}")
+    let text = std.bytes.of_str(plan.text)
     WgpuHost.set_chain(b.view_of(), text.view_of()) == 0
 }
 
 /// The chain for each kind of eyes `eyes_of` tells apart.
 priv const EYES: [str; 4] = ["", "creeper", "spider", "invert"]
 
-/// What the finished picture goes through right now.
-pub struct ScreenEffects { shown: str = "" }
-
-/// Sees that a frame of this size goes through the chain of the eyes it is seen with and then, under a menu, is blurred `blur`
-/// pixels wide. A chain that cannot be run leaves it as it is.
-/// @derived net/minecraft/client/renderer/GameRenderer.loadEffect & net/minecraft/client/renderer/GameRenderer.processBlurEffect
-pub fn ScreenEffects.show(mut e: ScreenEffects, book: EffectBook, eyes: u32, blur: f32, wide: u32, high: u32) needs { WgpuHost } {
-    let wanted = if eyes == 0u32 && blur < 1.0f32 { "" } else { "${eyes} ${blur} ${wide} ${high}" }
-    if e.shown == wanted { return }
-    e.shown = wanted
+priv fn screen_plan(book: EffectBook, eyes: u32, blur: f32, glowing: bool, wide: u32, high: u32, last_blend: str) -> ChainPlan {
     let plan = ChainPlan.new(wide, high)
+    plan.last_blend = last_blend.clone()
+    if glowing { plan.add_outline(book) }
     if eyes != 0u32 { let _ = plan.add(book, EYES[eyes.to_u64()]) }
     plan.under_a_screen()
     if blur >= 1.0f32 { let _ = plan.add(book, "blur", .Some(blur)) }
+    plan
+}
+
+/// What the finished picture goes through right now.
+pub struct ScreenEffects { shown: str = "" }
+
+/// Sees that a frame of this size gets the outlines of what glows, goes through the chain of the eyes it is seen with and then, under a menu, is blurred `blur`
+/// pixels wide. A chain that cannot be run leaves it as it is.
+/// @derived net/minecraft/client/renderer/GameRenderer.loadEffect & net/minecraft/client/renderer/GameRenderer.processBlurEffect
+pub fn ScreenEffects.show(mut e: ScreenEffects, book: EffectBook, eyes: u32, blur: f32, glowing: bool, wide: u32, high: u32) needs { WgpuHost } {
+    let wanted = if eyes == 0u32 && blur < 1.0f32 && !glowing { "" } else { "${eyes} ${blur} ${glowing} ${wide} ${high}" }
+    if e.shown == wanted { return }
+    e.shown = wanted
+    // Twice, for the first pass of a frame follows the last of the one before.
+    let before = screen_plan(book, eyes, blur, glowing, wide, high, "")
+    let plan = screen_plan(book, eyes, blur, glowing, wide, high, before.last_blend)
     let _ = plan.play()
 }
