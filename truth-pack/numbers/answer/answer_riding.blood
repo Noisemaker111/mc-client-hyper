@@ -1,0 +1,179 @@
+/// The player on every mount, among others and beside pistons, as vanilla's own was: the numbers of both and all they give off go into one number for each place.
+namespace voxel_client
+
+priv fn asked_state(m: Mover) -> [u64; 9] {
+    let on: [bool; 6] = [m.on_ground, m.hit_side, m.in_water, m.sprinting, m.swims(), if is_boat(m.body) { m.boat_sunk() } else { m.under_water && (m.body == 0u8 || m.in_water) }]
+    let is = m.pose.to_u64() << 10u64
+    for i in 0u64..6u64 { if on[i] { is = is | (1u64 << i) } }
+    [(m.at[0u64] + 0.0).to_bits(), (m.at[1u64] + 0.0).to_bits(), (m.at[2u64] + 0.0).to_bits(), (m.v[0u64] + 0.0).to_bits(), (m.v[1u64] + 0.0).to_bits(), (m.v[2u64] + 0.0).to_bits(), asked_two(m.yaw, m.pitch), is, asked_two(m.fall, m.walked)]
+}
+
+pub fn answer_riding(mut q: Question, mut out: std.bytes.Bytes) {
+    let room = MoveRoom.load()
+    let places = q.int().to_u64()
+    room.set_border([-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0])
+    for _ in 0u64..places {
+        let seed = q.wide()
+        let from = seed
+        let size: [i32; 3] = [q.small(), q.small(), q.small()]
+        let full: Vec<u64> = []
+        for _ in 0..size[1u64] { full.push(q.byte().to_u64()) }
+        let palette: Vec<u16> = []
+        for _ in 0u64..q.byte().to_u64() { palette.push(q.short().to_u64().to_u16()) }
+        let at: [i32; 3] = [q.int(), q.int(), q.int()]
+        let blocks: Vec<u16> = []
+        for y in 0u64..full.len() {
+            for _ in 0..size[0u64] * size[2u64] { blocks.push(if asked_below(mut seed, 100u64) < full[y] { palette[asked_below(mut seed, palette.len())] } else { STATE_AIR }) }
+        }
+        let yard = AskedYard { at, size, blocks, lacks: .None }
+        let kind = q.byte().to_u64().to_u8()
+        let f = q.short().to_u64()
+        let a: [f64; 6] = [0.0; 6]
+        for i in 0u64..6u64 { a[i] = q.double() }
+        let stands: [f64; 3] = [q.double(), q.double(), q.double()]
+        let goes: [f64; 3] = [q.double(), q.double(), q.double()]
+        let turned = f32.from_bits(q.int().to_u32())
+        let fell = f32.from_bits(q.int().to_u32())
+        let boost = q.short().to_u64().to_i32()
+        let under: [i32; 4] = [0; 4]
+        for i in 0u64..4u64 { under[i] = q.small() - 1 }
+        let hot = f & 1u64 != 0u64
+        room.floor = if hot { 0 } else { -64 }
+        room.ceiling = if hot { 256 } else { 320 }
+        let m = Mover.new(stands)
+        m.id = 7
+        m.dice = JavaRandom.seeded(from)
+        m.traits = MoveTraits { ultrawarm: hot, rained_on: f & 2u64 != 0u64 }
+        let steed = Steed.new(kind, stands)
+        room.set_moving([])
+        steed.time = 1000i64
+        if kind == 0u8 {
+            m.v = goes
+            m.fall = fell
+        } else {
+            steed.mover.v = goes
+            steed.mover.fall = fell
+            steed.mover.yaw = turned
+            steed.mover.dice = JavaRandom.seeded(from.wrapping_add(2u64))
+            steed.traits = MoveTraits { ultrawarm: hot, rained_on: f & 2u64 != 0u64, jump_boost: under[0u64], levitation: under[1u64], slow_falling: under[2u64] >= 0, dolphins_grace: under[3u64] >= 0 }
+            if kind > STEED_CART { steed.traits.speed = a[0u64]; steed.traits.jump_strength = a[1u64]; steed.traits.step_height = a[2u64]; steed.traits.gravity = a[3u64]; steed.traits.safe_fall = a[4u64]; steed.traits.fall_damage = a[5u64] }
+            steed.saddled = f & 8u64 != 0u64
+            steed.lured = steed.saddled
+            steed.boosting = f & 4u64 != 0u64
+            steed.boosts_for = boost
+            steed.rears = f & 32u64 != 0u64 && steed.saddled
+            steed.taken = if f & 192u64 != 0u64 { 2u64 } else { 1u64 }
+            steed.seat = if f & 128u64 != 0u64 { 1u64 } else { 0u64 }
+            if kind == STEED_CAMEL && f & 16u64 != 0u64 {
+                steed.posed = -900i64
+                steed.mover.pose = POSE_SAT
+            }
+            sit(mut m, steed)
+        }
+        let world_dice = JavaRandom.seeded(from.wrapping_add(1u64))
+        let others: Vec<Bystander> = []
+        for _ in 0u64..q.byte().to_u64() {
+            let what = q.byte().to_u64()
+            let there: [f64; 3] = [q.double(), q.double(), q.double()]
+            let half = ((if what == 0u64 { 0.9f32 } else if what == 1u64 { 1.375f32 } else { 0.6f32 }) / 2.0f32).to_f64()
+            let tall = (if what == 0u64 { 1.4f32 } else if what == 1u64 { 0.5625f32 } else if what == 2u64 { 1.95f32 } else { 1.8f32 }).to_f64()
+            others.push(Bystander { at: there, body: MoveBox { lo: [there[0u64] - half, there[1u64], there[2u64] - half], hi: [there[0u64] + half, there[1u64] + tall, there[2u64] + half] }, solid: what == 1u64, boat: what == 1u64, shoves: what != 3u64 })
+        }
+        let ticks = q.short().to_u64()
+        let hash = 0xcbf29ce484222325u64
+        for t in 0u64..ticks {
+            let k = q.byte().to_u64()
+            if k & 128u64 != 0u64 {
+                let (yaw, pitch) = (f32.from_bits(q.int().to_u32()), f32.from_bits(q.int().to_u32()))
+                if t == 0u64 { m.yaw = yaw; m.pitch = pitch } else { m.turn_by(yaw, pitch); if kind != 0u8 { steed.face_ahead(mut m) } }
+            }
+            let acts = q.byte().to_u64()
+            if acts == 1u64 { steed.mover.knock(q.double(), q.double(), q.double()) }
+            if acts == 2u64 {
+                let to: [f64; 3] = [q.double(), q.double(), q.double()]
+                steed.bind_for(to, f32.from_bits(q.int().to_u32()), f32.from_bits(q.int().to_u32()), 3)
+            }
+            let keys = MoveKeys { up: k & 1u64 != 0u64, down: k & 2u64 != 0u64, left: k & 4u64 != 0u64, right: k & 8u64 != 0u64, jump: k & 16u64 != 0u64, sneak: k & 32u64 != 0u64, sprint: k & 64u64 != 0u64 }
+            if f & 256u64 != 0u64 && t % 6u64 == 0u64 {
+                for i in 0u64..room.moving.len() { yard.put(room.moving[i].cell, STATE_AIR) }
+                let sets_off: Vec<MovingAt> = []
+                while true {
+                    let is = q.byte().to_u64()
+                    if is == 0u64 { break }
+                    if is != 1u64 { continue }
+                    let cell: [i32; 3] = [q.int(), q.int(), q.int()]
+                    let state = q.short().to_u64().to_u16()
+                    let way = q.byte().to_u64()
+                    let how = q.byte().to_u64()
+                    sets_off.push(MovingAt { cell, block: MovingBlock { state, way, extending: how & 1u64 != 0u64, source: how & 2u64 != 0u64 } })
+                    yard.put(cell, MOVING_PISTON_STATES)
+                }
+                room.set_moving(sets_off)
+            }
+            let ours = ""
+            if kind == 0u8 {
+                set_walls(mut room, yard, others, false)
+                m.world_dice = world_dice.clone()
+                tick_mover(mut m, yard, room, keys)
+                world_dice = m.world_dice.clone()
+                ours.push(asked_told(m, mut yard))
+            } else {
+                set_walls(mut room, yard, others, kind <= STEED_CART)
+                steed.mover.world_dice = world_dice.clone()
+                if !steed.gone { tick_steed(mut steed, m, yard, room, 1000i64 + t.to_i64()) }
+                ours.push(asked_told(steed.mover, mut yard))
+                steed.mover.gave.clear()
+                set_walls(mut room, yard, others, false)
+                m.world_dice = steed.mover.world_dice.clone()
+                tick_rider(mut m, mut steed, yard, room, keys)
+                world_dice = m.world_dice.clone()
+                ours.push(asked_told(m, mut yard))
+            }
+            m.gave.clear()
+            jostle(mut m, yard, room, others)
+            m.pushed = [0.0; 3]
+            steed.mover.pushed = [0.0; 3]
+            let taken = steed.led() && !steed.gone && kind != 0u8
+            for i in 0u64..room.moving.len() {
+                let at = room.moving[i]
+                if at.block.progress >= 1.0f32 { continue }
+                for turn in 0u64..4u64 {
+                    if turn % 2u64 == 1u64 {
+                        if !taken { continue }
+                        set_walls(mut room, yard, others, kind <= STEED_CART)
+                        steed.mover.world_dice = world_dice.clone()
+                        steed.seat_now(m)
+                        if turn == 1u64 { block_shoves(at, mut steed.mover, yard, mut room) } else { block_carries(at, mut steed.mover, yard, mut room) }
+                        world_dice = steed.mover.world_dice.clone()
+                        ours.push(asked_told(steed.mover, mut yard))
+                        steed.mover.gave.clear()
+                    } else {
+                        set_walls(mut room, yard, others, false)
+                        m.world_dice = world_dice.clone()
+                        if turn == 0u64 { block_shoves(at, mut m, yard, mut room) } else { block_carries(at, mut m, yard, mut room) }
+                        world_dice = m.world_dice.clone()
+                        ours.push(asked_told(m, mut yard))
+                        m.gave.clear()
+                    }
+                }
+                let further = room.moving.clone()
+                further[i].block.progress = at.block.progress + 0.5f32
+                room.set_moving(further)
+            }
+            let words: Vec<u64> = []
+            if kind != 0u8 { for w in asked_state(steed.mover) { words.push(w) } }
+            for w in asked_state(m) { words.push(w) }
+            words.push(asked_two(m.charged, m.bob))
+            words.push(if steed.led() && is_boat(kind) { asked_two(steed.mover.boat.rowing(0u64, 1.0f32), steed.mover.boat.rowing(1u64, 1.0f32)) } else { 0u64 })
+            for i in 0u64..ours.len() { hash = (hash ^ ours.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
+            for w in 0u64..words.len() { hash = (hash ^ words[w]).wrapping_mul(0x100000001b3u64) }
+        }
+        out.push_u32_le((hash & 4_294_967_295u64).to_u32())
+        out.push_u32_le((hash >> 32u64).to_u32())
+    }
+}
+
+fn route_riding(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs } {
+    answer_riding(mut q, mut out)
+    0u8
+}

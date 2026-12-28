@@ -5,7 +5,11 @@
 import { Reader } from "./reader";
 import type { Report } from "./report";
 
-export function compareMovement(said: Buffer, answered: Buffer, report: Report) {
+export const compareMovement = (said: Buffer, answered: Buffer, report: Report) => comparePlaces(said, answered, report, "the player moves otherwise (tools/dump-movement/run.sh compare 3 shows it tick by tick)");
+/** The same on every mount, with others about and beside pistons: the mount's own numbers are in it too. */
+export const compareRiding = (said: Buffer, answered: Buffer, report: Report) => comparePlaces(said, answered, report, "the player or what they ride moves otherwise (tools/dump-movement/run.sh rides 3 shows it tick by tick)");
+
+function comparePlaces(said: Buffer, answered: Buffer, report: Report, otherwise: string) {
   const s = new Reader(said), names: string[] = [];
   for (let n = s.u16(); n > 0; n--) names.push(s.utf());
   const asked = names.map(() => 0), wrong = names.map(() => 0), first = names.map(() => -1), row = Math.ceil(names.length / 8), places = s.i32();
@@ -21,8 +25,8 @@ export function compareMovement(said: Buffer, answered: Buffer, report: Report) 
   for (const i of names.map((_, i) => i).filter((i) => asked[i]! > 0).sort((a, b) => share(b) - share(a))) {
     const check = `${names[i]}/as vanilla's player`;
     report.asked(check);
-    if (wrong[i]) report.wrong(check, "the player moves otherwise (tools/dump-movement/run.sh compare 3 shows it tick by tick)", names[i]!, `${wrong[i]} of its ${asked[i]} places differ (${((100 * wrong[i]!) / asked[i]!).toFixed(1)}%), first place ${first[i]}`);
+    if (wrong[i]) report.wrong(check, otherwise, names[i]!, `${wrong[i]} of its ${asked[i]} places differ (${((100 * wrong[i]!) / asked[i]!).toFixed(1)}%), first place ${first[i]}`);
   }
 }
 
-export const families = { "movement": compareMovement };
+export const families = { "movement": compareMovement, "riding": compareRiding };
