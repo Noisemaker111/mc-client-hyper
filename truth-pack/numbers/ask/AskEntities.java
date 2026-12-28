@@ -76,7 +76,10 @@ final class Stage extends ClientLevel {
     /** What fills all of it, when an eye is asked to look through something. */
     BlockState everywhere = Blocks.AIR.defaultBlockState();
     @Override public FluidState getFluidState(BlockPos p) { return (particles ? getBlockState(p) : everywhere).getFluidState(); }
-    @Override public int getBrightness(LightLayer l, BlockPos p) { return l == LightLayer.SKY ? SKY : BLOCK; }
+    /** The first free height of every column, when rain is asked about; under it all is ground, over it open sky. */
+    Integer ground;
+    @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types t, int x, int z) { return ground == null ? super.getHeight(t, x, z) : ground; }
+    @Override public int getBrightness(LightLayer l, BlockPos p) { return ground != null ? l == LightLayer.SKY ? 15 : 0 : l == LightLayer.SKY ? SKY : BLOCK; }
     @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(BLOCK, SKY - darken); }
     /** Only when particles are what is asked about. */
     boolean particles;
