@@ -1,0 +1,178 @@
+/** Vanilla's quads against the client's, vertex by vertex, for every asked block. */
+import type { Report } from "./report";
+
+const POSITION = 0.003, UV = 0.006, SHADE = 2.6, TINT = 2, LIGHT = 5; // blocks, sprite, 0..255, 0..255, 0..240 (16 a level)
+const LAYERS = ["solid", "cutout mipped", "cutout", "translucent", "tripwire"];
+const FLUID = /^block\/(water|lava)_(still|flow|overlay)$/;
+
+interface Quad { sprite: string; holes: boolean; layer: number; fluid: boolean; tint: number[]; pos: number[]; uv: number[]; shade: number[]; sky: number[]; blk: number[]; split: number; used?: boolean }
+
+class Reader {
+  at = 0;
+  view: DataView;
+  constructor(public b: Buffer, public little = false) { this.view = new DataView(b.buffer, b.byteOffset, b.byteLength); }
+  u8() { return this.b[this.at++]!; }
+  u16() { this.at += 2; return this.view.getUint16(this.at - 2, this.little); }
+  i16() { this.at += 2; return this.view.getInt16(this.at - 2, this.little); }
+  i32() { this.at += 4; return this.view.getInt32(this.at - 4, this.little); }
+  u32() { this.at += 4; return this.view.getUint32(this.at - 4, this.little); }
+  f32() { this.at += 4; return this.view.getFloat32(this.at - 4, this.little); }
+  utf() { const n = this.u16(); this.at += n; return this.b.toString("latin1", this.at - n, this.at); }
+}
+
+/** The names at the end of vanilla's file; found by walking it once. */
+function names(said: Buffer) {
+  const r = new Reader(said);
+  for (let w = r.i32(); w > 0; w--) {
+    r.utf(); r.at += 15;
+    for (let n = r.i32(); n > 0; n--) { r.at += 9; const quads = r.u16(); r.at += quads * 59; }
+  }
+  const blockOf: number[] = [];
+  for (let n = r.u16(); n > 0; n--) blockOf.push(r.u16());
+  const blocks: string[] = [], sprites: { name: string; holes: boolean }[] = [];
+  for (let n = r.u16(); n > 0; n--) blocks.push(r.utf());
+  for (let n = r.u16(); n > 0; n--) sprites.push({ name: r.utf(), holes: r.u8() === 1 });
+  return { blockOf, blocks, sprites };
+}
+
+const levelOf = (v: number) => { const b = v / 255; return (240 * 4 * b) / (1 + 3 * b); }; // the client's stored curve, undone
+const near = (a: number, b: number, by: number) => Math.abs(a - b) <= by;
+
+export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
+  const { blockOf, blocks, sprites } = names(said);
+  const o = new Reader(ours, true);
+  const tiles = new Map<number, string>();
+  for (let n = o.u32(); n > 0; n--) { const t = o.u32(), len = o.u32(); tiles.set(t, o.b.toString("latin1", o.at, (o.at += len))); }
+  const models: { shape: number; pass: number; flags: number; glow: number }[] = [];
+  for (let n = o.u32(); n > 0; n--) models.push({ shape: o.u8(), pass: o.u8(), flags: o.u8(), glow: o.u8() });
+
+  const s = new Reader(said);
+  for (let w = s.i32(); w > 0; w--) {
+    const world = s.utf();
+    const cx = s.i32() * 16, sy = s.i32() * 16, cz = s.i32() * 16;
+    s.at += 3;
+    // The client's quads by the block they belong to: greedy runs cut back into single faces.
+    const mine = new Map<number, Quad[]>();
+    const cell = (x: number, y: number, z: number) => (y * 64 + z) * 64 + x;
+    for (let n = o.u32() * 3, i = 0; i < n; i++) {
+      const pass = (i % 3) + 1;
+      for (let q = o.u32(); q > 0; q--) {
+        const at = o.at;
+        const f = (k: number, j: number) => o.view.getFloat32(at + k * 32 + j * 4, true);
+        const u = (k: number, j: number) => o.view.getUint32(at + k * 32 + j * 4, true);
+        o.at += 128;
+        const split = o.u32() & 1;
+        const meta = u(0, 7), dir = meta & 7;
+        const tiled = (meta & 32) === 0;
+        const nu = tiled ? Math.max(1, Math.round(Math.abs(f(3, 3) - f(0, 3)))) : 1, nv = tiled ? Math.max(1, Math.round(Math.abs(f(1, 4) - f(0, 4)))) : 1;
+        const tile = u(0, 5);
+        for (let iv = 0; iv < nv; iv++) for (let iu = 0; iu < nu; iu++) {
+          const quad: Quad = { sprite: tiles.get(tile) ?? `tile ${tile}`, holes: false, layer: pass, fluid: false, tint: [u(0, 6) & 255, (u(0, 6) >> 8) & 255, (u(0, 6) >> 16) & 255], pos: [], uv: [], shade: [], sky: [], blk: [], split };
+          const mid = [0, 0, 0];
+          for (let k = 0; k < 4; k++) {
+            const a = (iu + (k > 1 ? 1 : 0)) / nu, b = (iv + (k === 1 || k === 2 ? 1 : 0)) / nv;
+            for (let c = 0; c < 3; c++) {
+              const p = nu * nv === 1 ? f(k, c) : f(0, c) + (f(3, c) - f(0, c)) * a + (f(1, c) - f(0, c)) * b;
+              quad.pos.push(p); mid[c]! += p / 4;
+            }
+            quad.uv.push(tiled && nu * nv > 1 ? (k > 1 ? 1 : 0) : f(k, 3), tiled && nu * nv > 1 ? (k === 1 || k === 2 ? 1 : 0) : f(k, 4));
+            quad.shade.push(u(k, 6) >>> 24); quad.sky.push(levelOf((u(k, 7) >> 8) & 255)); quad.blk.push(levelOf((u(k, 7) >> 16) & 255));
+          }
+          const inward = [[0, -1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1], [0, 0, 0], [0, 0, 0]][dir]!;
+          const b = [0, 1, 2].map((c) => {
+            const v = mid[c]! + inward[c]! * 0.01 - [cx, sy, cz][c]!;
+            return world === "alone" ? Math.round((v - 1.5) / 3) * 3 + 1 : Math.floor(v);
+          });
+          quad.fluid = FLUID.test(quad.sprite);
+          for (let k = 0; k < 12; k++) quad.pos[k]! -= b[k % 3]! + [cx, sy, cz][k % 3]!;
+          const id = cell(b[0]!, b[1]!, b[2]!);
+          const list = mine.get(id);
+          if (list) list.push(quad); else mine.set(id, [quad]);
+        }
+      }
+    }
+
+    for (let n = s.i32(); n > 0; n--) {
+      const x = s.u16(), y = s.u16(), z = s.u16(), state = s.u16(), byRenderer = s.u8() === 1, count = s.u16();
+      const theirs: Quad[] = [];
+      for (let q = 0; q < count; q++) {
+        const image = sprites[s.u16()]!;
+        const quad: Quad = { sprite: image.name, holes: image.holes, layer: s.u8(), fluid: s.u8() === 1, tint: [s.u8(), s.u8(), s.u8()], pos: [], uv: [], shade: [], sky: [], blk: [], split: 0 };
+        for (let k = 0; k < 12; k++) quad.pos.push(s.i16() / 2048);
+        for (let k = 0; k < 8; k++) quad.uv.push(s.i16() / 4096);
+        for (let k = 0; k < 4; k++) quad.shade.push(s.u8());
+        for (let k = 0; k < 4; k++) { quad.sky.push(s.u8()); quad.blk.push(s.u8()); }
+        theirs.push(quad);
+      }
+      const block = blocks[blockOf[state]!]!;
+      const m = models[state]!;
+      const own = mine.get(cell(x, y, z)) ?? [];
+      const by = m.shape === 1 ? "cube faces" : m.shape === 2 ? "fluid faces" : m.shape === 3 ? "crossed plants" : m.shape === 4 ? "model elements" : m.shape === 5 ? "multipart elements" : "nothing drawn";
+      const where = `${world} state ${state} at ${cx + x},${sy + y},${cz + z}`;
+      const wrong = (check: string, cause: string, detail: string, fluid = false) => report.wrong(`${block}/${check}`, `${cause} (${fluid ? (m.shape === 2 ? by : "water around a waterlogged block") : by})`, block, `${where}: ${detail}`);
+      for (const check of ["shape", "texture", "tint", "shade", "light", "layer"]) report.asked(`${block}/${check}`);
+
+      const corner = (a: Quad, i: number, b: Quad) => { for (let k = 0; k < 4; k++) if (near(a.pos[i * 3]!, b.pos[k * 3]!, POSITION) && near(a.pos[i * 3 + 1]!, b.pos[k * 3 + 1]!, POSITION) && near(a.pos[i * 3 + 2]!, b.pos[k * 3 + 2]!, POSITION)) return k; return -1; };
+      const match = (a: Quad, b: Quad) => { const map = [0, 1, 2, 3].map((i) => corner(a, i, b)); return map.includes(-1) ? null : map; };
+      const left: Quad[] = [];
+      for (const t of theirs) {
+        let best: { q: Quad; map: number[]; score: number } | null = null;
+        for (const q of own) {
+          if (q.used || q.fluid !== t.fluid) continue;
+          const map = match(t, q);
+          if (!map) continue;
+          // Opaque and see-through passes draw only the side a quad faces; the cutout pass draws both.
+          if (q.layer !== 2 && (map[1]! - map[0]! + 4) % 4 !== 1) continue;
+          let score = q.sprite === t.sprite ? 0 : 10;
+          for (let i = 0; i < 4; i++) score += Math.abs(t.uv[i * 2]! - q.uv[map[i]! * 2]!) + Math.abs(t.uv[i * 2 + 1]! - q.uv[map[i]! * 2 + 1]!);
+          if (!best || score < best.score) best = { q, map, score };
+        }
+        if (!best) { left.push(t); continue; }
+        const { q, map } = best;
+        q.used = true;
+        if (q.sprite !== t.sprite) wrong("texture", "texture differs", `${t.sprite}, ours ${q.sprite}`, t.fluid);
+        else for (let i = 0; i < 4; i++) if (!near(t.uv[i * 2]!, q.uv[map[i]! * 2]!, UV) || !near(t.uv[i * 2 + 1]!, q.uv[map[i]! * 2 + 1]!, UV)) {
+          wrong("texture", "texture coordinates differ", `${t.sprite} corners ${show(t.uv)}, ours ${show(map.flatMap((k) => [q.uv[k * 2]!, q.uv[k * 2 + 1]!]))}`, t.fluid);
+          break;
+        }
+        const clear = t.layer > 2;
+        if (clear !== (q.layer === 3) || (t.holes && !clear && t.layer > 0 && q.layer === 1)) wrong("layer", "drawn in the wrong pass", `${LAYERS[t.layer]}, ours pass ${q.layer}`);
+        if (t.fluid) {
+          // Vanilla multiplies a fluid's shade into its colour, so the product is what can be compared.
+          for (let i = 0; i < 4; i++) if (t.tint.some((c, j) => !near(c, (q.tint[j]! * q.shade[map[i]!]!) / 255, SHADE))) { wrong("tint", "fluid colour differs", `${t.tint}, ours ${q.tint.map((c) => Math.round((c * q.shade[map[i]!]!) / 255))}`, true); break; }
+        } else {
+          if (t.tint.some((c, j) => !near(c, q.tint[j]!, TINT))) wrong("tint", "tint differs", `${t.tint}, ours ${q.tint}`);
+          for (let i = 0; i < 4; i++) if (!near(t.shade[i]!, q.shade[map[i]!]!, SHADE)) { wrong("shade", "shade differs", `${t.shade}, ours ${map.map((k) => q.shade[k])}`); break; }
+          // A quad is two triangles, and which corners they share shows wherever its corners differ.
+          const even = map[0]! % 2 === 0 ? q.split === 0 : q.split === 1;
+          const bent = (v: number[]) => Math.abs(v[0]! + v[2]! - v[1]! - v[3]!) > 12;
+          if (!even && (bent(t.shade) || bent(t.sky) || bent(t.blk))) wrong("shade", "triangles split along the other diagonal", `shade ${t.shade}`);
+        }
+        for (let i = 0; i < 4; i++) if (!near(t.sky[i]!, q.sky[map[i]!]!, LIGHT) || !near(t.blk[i]!, q.blk[map[i]!]!, LIGHT)) {
+          wrong("light", "light differs", `sky ${t.sky} block ${t.blk}, ours sky ${map.map((k) => Math.round(q.sky[k]!))} block ${map.map((k) => Math.round(q.blk[k]!))}`, t.fluid);
+          break;
+        }
+      }
+      // What found no partner: the nearest of ours facing the same way is the same quad in the wrong place.
+      const spare = own.filter((q) => !q.used);
+      for (const t of left) {
+        const same = spare.filter((q) => !q.used && q.sprite === t.sprite).map((q) => ({ q, d: apart(t, q) })).sort((a, b) => a.d - b.d)[0];
+        if (same && same.d < 0.5) { same.q.used = true; wrong("shape", "quad in the wrong place", `${t.sprite} ${show(t.pos)}, ours ${show(same.q.pos)}`, t.fluid); }
+        else wrong("shape", "quad missing", `${t.sprite} ${show(t.pos)}`, t.fluid);
+      }
+      if (!byRenderer) for (const q of spare) if (!q.used) wrong("shape", "quad vanilla does not draw", `${q.sprite} ${show(q.pos)}`, q.fluid);
+    }
+  }
+}
+
+const show = (v: number[]) => v.map((n) => +n.toFixed(3)).join(" ");
+/** Mean distance between two quads' corners, each to its nearest. */
+function apart(a: Quad, b: Quad) {
+  let sum = 0;
+  for (let i = 0; i < 4; i++) {
+    let best = Infinity;
+    for (let k = 0; k < 4; k++) best = Math.min(best, Math.hypot(a.pos[i * 3]! - b.pos[k * 3]!, a.pos[i * 3 + 1]! - b.pos[k * 3 + 1]!, a.pos[i * 3 + 2]! - b.pos[k * 3 + 2]!));
+    sum += best / 4;
+  }
+  return sum;
+}
