@@ -31,6 +31,9 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { spawn, spawnSync } from "node:child_process";
 
+import { addAnswerer, answererHash, NUMBER_FAMILIES, numbersHash, scoreNumbers } from "./numbers";
+import type { Report } from "./numbers/report";
+
 interface FeatureResult {
   id: string;
   family: string;
@@ -1326,7 +1329,7 @@ function pruneOldCachedBins(binsRoot: string, keep = 16) {
 function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string; cached: boolean; cleanup: () => void } {
   const cacheRoot = path.join(os.homedir(), ".cache", "truth-pack-build");
   const binsRoot = path.join(cacheRoot, "bins");
-  const srcHash = hashPackageSources(pkgDir);
+  const srcHash = crypto.createHash("sha256").update(hashPackageSources(pkgDir)).update(answererHash()).digest("hex").slice(0, 16);
   const binDir = path.join(binsRoot, srcHash);
   const ext = process.platform === "win32" ? ".exe" : "";
   const finalExe = path.join(binDir, `mc-client${ext}`);
@@ -1365,6 +1368,7 @@ function buildClientBinary(pkgDir: string, slot: "cur" | "base"): { exe: string;
   const tmpOut = path.join(binDir, `mc-client.${process.pid}.${Math.random().toString(36).slice(2, 7)}${ext}`).replace(/\\/g, "/");
   try {
     syncTree(pkgDir, buildDir);
+    addAnswerer(buildDir);
     const runBlood = (sub: string[]) => {
       const cmd = process.platform === "win32" ? ["compute", "--here", "--", "blood", ...sub] : ["blood", ...sub];
       return spawnSync(cmd[0], cmd.slice(1), {
@@ -1445,6 +1449,7 @@ const VALID_FAMILIES = new Set<string>([
   "framebuffer_color",
   "depth_geometry",
   "multiplayer_wire_actions",
+  ...NUMBER_FAMILIES,
 ]);
 
 interface StockGrid80x45 {
@@ -1933,6 +1938,14 @@ async function scoreAgainstTruth(
       }
     : null;
 
+  // Vanilla's own numbers: what the client's code returns for the same questions.
+  const numbers: Report[] = [];
+  for (const family of hasSceneFilter ? [] : NUMBER_FAMILIES.filter(wantFamily)) {
+    const report = scoreNumbers(exe, jarPath, family);
+    numbers.push(report);
+    for (const [check, wrong] of report.checks) add(family, check, wrong === 0, report.why.get(check) ?? "");
+  }
+
   const matched = features.filter((f) => f.pass).length;
   const total = features.length;
   const families: Record<string, { matched: number; total: number }> = {};
@@ -1956,6 +1969,7 @@ async function scoreAgainstTruth(
     },
     families,
     features,
+    numbers,
   };
 }
 
@@ -2421,7 +2435,7 @@ async function main() {
       });
       const cacheKey = crypto
         .createHash("sha256")
-        .update(JSON.stringify({ v: 1, baseTree, toolchainSig, packSha, scorerSha, flagsSig }))
+        .update(JSON.stringify({ v: 1, baseTree, toolchainSig, packSha, scorerSha, numbers: numbersHash(), flagsSig }))
         .digest("hex")
         .slice(0, 24);
       const trunkCacheDir = path.join(os.homedir(), ".cache", "truth-pack-build", "trunk-scores");
@@ -2567,8 +2581,9 @@ async function main() {
   }
   if (verbose) {
     for (const f of curRes.features) {
-      if (!f.pass) console.log(`  [FAIL] ${f.id} — ${f.detail}`);
+      if (!f.pass && !NUMBER_FAMILIES.includes(f.family)) console.log(`  [FAIL] ${f.id} — ${f.detail}`);
     }
+    for (const n of curRes.numbers) n.print();
   }
 }
 
