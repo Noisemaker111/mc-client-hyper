@@ -1,0 +1,27 @@
+/// The client starts: every shader it holds compiles and one frame of one small scene is drawn (`WgpuHost`, on the
+/// software Vulkan driver here). A shader the driver refuses ends the test's process, as it ends the client.
+/// Needs the driver and `wgpu-native`: `bash .github/gpu-setup.sh` puts both in place, on a chat's box too.
+namespace voxel_client
+
+test "the client starts and draws one frame" {
+    provide { WgpuHost } {
+        let assets = make_test_assets()
+        assert init_wgpu_renderer(320u32, 180u32) == 0
+        assert WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h) == 0
+        let block = build_destroy_crack_mesh(0, 64, 4, 3)
+        let verts = pack_vertices_bytes(block.vertices.view_of())
+        let inds = pack_indices_bytes(block.indices.view_of())
+        assert WgpuHost.upload_mesh_slot(0u32, verts.view_of(), inds.view_of(), block.indices.len().to_u32(), 0u32) == 0
+        let slot_zero: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        for pass in 0u32..5u32 { assert WgpuHost.set_pass_draw_list(pass, slot_zero, 1u32) == 0 }
+        let cam = Camera.from_angles(math.Vec3.new(0.5f32, 64.5f32, 0.0f32), 0.0f32, 0.0f32, 320u32, 180u32)
+        let noon = SkyMoment.clear_noon()
+        let uni = frame_uniforms(cam, noon, frame_sky(cam, noon), 0.0f32)
+        let bgra: Vec<u8> = Vec.filled<u8>(1_280u64 * 180u64, 0u8)
+        assert WgpuHost.render_frame(uni.view_of(), 1u32, mut bgra.items.slice_mut(0u64, bgra.len()), 1_280u32) == 0
+        let drawn = false
+        for b in bgra { if b != 0u8 && b != 255u8 { drawn = true } }
+        assert drawn
+        assert WgpuHost.shutdown() == 0
+    }
+}
