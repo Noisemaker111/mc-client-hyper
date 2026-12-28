@@ -341,85 +341,140 @@ pub fn is_animal_model(et: i32) -> bool {
         || et == ENTITY_TYPE_SKELETON_HORSE || et == ENTITY_TYPE_ZOMBIE_HORSE || et == ENTITY_TYPE_AXOLOTL
 }
 
-/// `AxolotlModel.setupAnim`, each pose as it settles: playing dead, hovering or swimming in water, crawling or lying
-/// still on land. Vanilla eases there a twentieth of the way each frame.
-/// One not yet on the ground keeps the angles it starts from.
+/// The parts `AxolotlModel` carries from frame to frame, in the order `RemoteEntity.eased` holds them.
+priv const AXOLOTL_EASED: [str; 10] = ["body", "head", "right_hind_leg", "left_hind_leg", "right_front_leg", "left_front_leg", "tail", "top_gills", "left_gills", "right_gills"]
+
+/// `lerpPart`: a part turns `rate` of the way to where its pose wants it.
+/// @derived net/minecraft/client/model/AxolotlModel.lerpPart
+priv fn ease_part(mut poses: Vec<ModelPose>, at: u64, x: f32, y: f32, z: f32) {
+    let p = poses[at]
+    p.xr += 0.05f32 * (x - p.xr); p.yr += 0.05f32 * (y - p.yr); p.zr += 0.05f32 * (z - p.zr)
+    poses[at] = p
+}
+
+/// `AxolotlModel.setupAnim`: from the angles it was last drawn with, one twentieth of the way to playing dead,
+/// hovering or swimming in water, or crawling or lying still on land. One not yet on the ground keeps them.
 /// @derived net/minecraft/client/model/AxolotlModel.setupAnim
 priv fn pose_axolotl(ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32, wet: bool) {
     let l = MODEL_AXOLOTL
     let g = gait(ent)
-    let moving = g.amount > 0.00001f32
-    let body = poses[model_part(l, "body")]
-    body.y = 20.0f32
-    body.xr = if wet || (ent.stance & 0x20u8) == 0u8 { g.head_x } else { 0.0f32 }
-    body.yr = g.head_y
-    poses[model_part(l, "body")] = body
+    let moving = g.amount > 0.00001f32 || ent.turned
+    let body = model_part(l, "body"); let head = model_part(l, "head"); let tail = model_part(l, "tail")
+    let top = model_part(l, "top_gills"); let left = model_part(l, "left_gills"); let right = model_part(l, "right_gills")
+    let lh = model_part(l, "left_hind_leg"); let rh = model_part(l, "right_hind_leg")
+    let lf = model_part(l, "left_front_leg"); let rf = model_part(l, "right_front_leg")
+    for i in 0u64..10u64 {
+        let at = model_part(l, AXOLOTL_EASED[i])
+        let p = poses[at]
+        p.xr = ent.eased[i * 3u64]; p.yr = ent.eased[i * 3u64 + 1u64]; p.zr = ent.eased[i * 3u64 + 2u64]
+        poses[at] = p
+    }
+    let b = poses[body]
+    b.y = 20.0f32
+    if !ent.eased_any { b.xr = g.head_x; b.yr = g.head_y; b.zr = 0.0f32 }
+    poses[body] = b
     let pi: f32 = 3.1415927f32
+    let grounded = (ent.stance & 0x20u8) != 0u8
     let lhx: f32 = 0.0f32; let lhy: f32 = 0.0f32; let lhz: f32 = 0.0f32
     let lfx: f32 = 0.0f32; let lfy: f32 = 0.0f32; let lfz: f32 = 0.0f32
     let mirrored = true
+    let ashore = false
     if (ent.villager_prof & 0x08u8) != 0u8 {
-        turn_part(l, mut poses, "body", -0.15f32, g.head_y, 0.35f32)
+        ease_part(mut poses, body, -0.15f32, g.head_y, 0.35f32)
+        ease_part(mut poses, head, 0.0f32, 0.0f32, 0.0f32)
+        ease_part(mut poses, tail, poses[tail].xr, 0.0f32, poses[tail].zr)
+        ease_part(mut poses, top, 0.0f32, 0.0f32, 0.0f32)
+        ease_part(mut poses, left, 0.0f32, 0.0f32, 0.0f32)
+        ease_part(mut poses, right, 0.0f32, 0.0f32, 0.0f32)
         lhx = 1.4137167f32; lhy = 1.0995574f32; lhz = pi * 0.25f32
         lfx = pi * 0.25f32; lfy = 2.042035f32
     } else if wet && !moving {
         let c = std.f32.cos(age * 0.075f32)
-        pitch_part(l, mut poses, "body", -0.15f32 + 0.075f32 * c)
+        ease_part(mut poses, body, -0.15f32 + 0.075f32 * c, poses[body].yr, poses[body].zr)
         move_part(l, mut poses, "body", 0.0f32, -std.f32.sin(age * 0.075f32) * 0.15f32, 0.0f32)
-        pitch_part(l, mut poses, "head", 0.15f32 - 0.075f32 * c)
-        pitch_part(l, mut poses, "top_gills", 0.2f32 * c)
-        turn_part(l, mut poses, "left_gills", 0.0f32, -0.3f32 * c - 0.19f32, 0.0f32)
-        turn_part(l, mut poses, "right_gills", 0.0f32, 0.3f32 * c + 0.19f32, 0.0f32)
-        turn_part(l, mut poses, "tail", 0.0f32, 0.5f32 * c, 0.0f32)
+        ease_part(mut poses, head, -poses[body].xr, 0.0f32, 0.0f32)
+        ease_part(mut poses, top, 0.2f32 * c, poses[top].yr, poses[top].zr)
+        ease_part(mut poses, left, poses[left].xr, -0.3f32 * c - 0.19f32, poses[left].zr)
+        ease_part(mut poses, right, poses[right].xr, -poses[left].yr, poses[right].zr)
+        ease_part(mut poses, tail, poses[tail].xr, 0.5f32 * c, poses[tail].zr)
         lhx = pi * 0.75f32 - c * 0.11f32; lhy = 0.47123894f32; lhz = 1.7278761f32
         lfx = pi * 0.25f32 - c * 0.2f32; lfy = 2.042035f32
     } else if wet {
         let s = std.f32.sin(age * 0.33f32); let c = std.f32.cos(age * 0.33f32)
         let dip = 0.13f32 * s
-        pitch_part(l, mut poses, "body", g.head_x + dip)
-        pitch_part(l, mut poses, "head", -dip * 1.8f32)
+        let b = poses[body]
+        b.xr += 0.1f32 * (g.head_x + dip - b.xr)
+        poses[body] = b
         move_part(l, mut poses, "body", 0.0f32, -0.45f32 * c, 0.0f32)
-        pitch_part(l, mut poses, "top_gills", -0.5f32 * s - 0.8f32)
-        turn_part(l, mut poses, "left_gills", 0.0f32, 0.3f32 * s + 0.9f32, 0.0f32)
-        turn_part(l, mut poses, "right_gills", 0.0f32, -0.3f32 * s - 0.9f32, 0.0f32)
-        turn_part(l, mut poses, "tail", 0.0f32, 0.3f32 * std.f32.cos(age * 0.33f32 * 0.9f32), 0.0f32)
+        ease_part(mut poses, head, poses[head].xr, 0.0f32, 0.0f32)
+        pitch_part(l, mut poses, "head", -dip * 1.8f32)
+        ease_part(mut poses, top, -0.5f32 * s - 0.8f32, poses[top].yr, poses[top].zr)
+        ease_part(mut poses, left, poses[left].xr, 0.3f32 * s + 0.9f32, poses[left].zr)
+        ease_part(mut poses, right, poses[right].xr, -poses[left].yr, poses[right].zr)
+        ease_part(mut poses, tail, poses[tail].xr, 0.3f32 * std.f32.cos(age * 0.33f32 * 0.9f32), poses[tail].zr)
         lhx = 1.8849558f32; lhy = -0.4f32 * s; lhz = pi * 0.5f32
-        lfx = 1.8849558f32; lfy = -0.4f32 * s; lfz = pi * 0.5f32
-    } else if (ent.stance & 0x20u8) != 0u8 && moving {
+        lfx = 1.8849558f32; lfy = -0.2f32 * c - 0.1f32; lfz = pi * 0.5f32
+    } else if grounded && moving {
         let c = std.f32.cos(age * 0.11f32)
         let sweep = (c * c - 2.0f32 * c) / 5.0f32
         let reach = 0.7f32 * c
-        turn_part(l, mut poses, "head", 0.0f32, 0.09f32 * c, 0.0f32)
-        turn_part(l, mut poses, "tail", 0.0f32, 0.09f32 * c, 0.0f32)
-        let gills = 0.6f32 - 0.08f32 * (c * c + 2.0f32 * std.f32.sin(age * 0.11f32))
-        pitch_part(l, mut poses, "top_gills", gills)
-        turn_part(l, mut poses, "left_gills", 0.0f32, -gills, 0.0f32)
-        turn_part(l, mut poses, "right_gills", 0.0f32, gills, 0.0f32)
-        turn_part(l, mut poses, "left_hind_leg", 0.9424779f32, 1.5f32 - sweep, -0.1f32)
-        turn_part(l, mut poses, "left_front_leg", 1.0995574f32, pi * 0.5f32 - reach, 0.0f32)
-        turn_part(l, mut poses, "right_hind_leg", 0.9424779f32, -1.0f32 - sweep, 0.0f32)
-        turn_part(l, mut poses, "right_front_leg", 1.0995574f32, -pi * 0.5f32 - reach, 0.0f32)
+        ease_part(mut poses, head, 0.0f32, 0.09f32 * c, 0.0f32)
+        ease_part(mut poses, tail, poses[tail].xr, poses[head].yr, poses[tail].zr)
+        ease_part(mut poses, top, 0.6f32 - 0.08f32 * (c * c + 2.0f32 * std.f32.sin(age * 0.11f32)), poses[top].yr, poses[top].zr)
+        ease_part(mut poses, left, poses[left].xr, -poses[top].xr, poses[left].zr)
+        ease_part(mut poses, right, poses[right].xr, -poses[left].yr, poses[right].zr)
+        ease_part(mut poses, lh, 0.9424779f32, 1.5f32 - sweep, -0.1f32)
+        ease_part(mut poses, lf, 1.0995574f32, pi * 0.5f32 - reach, 0.0f32)
+        ease_part(mut poses, rh, poses[lh].xr, -1.0f32 - sweep, 0.0f32)
+        ease_part(mut poses, rf, poses[lf].xr, -pi * 0.5f32 - reach, 0.0f32)
         mirrored = false
-    } else if (ent.stance & 0x20u8) != 0u8 {
+        ashore = true
+    } else if grounded {
         let s = std.f32.sin(age * 0.09f32); let c = std.f32.cos(age * 0.09f32)
         let slow = s * s - 2.0f32 * s
-        let other = c * c - 3.0f32 * s
-        turn_part(l, mut poses, "head", -0.09f32 * slow, 0.0f32, -0.2f32)
-        turn_part(l, mut poses, "tail", 0.0f32, -0.1f32 + 0.1f32 * slow, 0.0f32)
-        let gills = 0.6f32 + 0.05f32 * other
-        pitch_part(l, mut poses, "top_gills", gills)
-        turn_part(l, mut poses, "left_gills", 0.0f32, -gills, 0.0f32)
-        turn_part(l, mut poses, "right_gills", 0.0f32, gills, 0.0f32)
+        ease_part(mut poses, head, -0.09f32 * slow, 0.0f32, -0.2f32)
+        ease_part(mut poses, tail, poses[tail].xr, -0.1f32 + 0.1f32 * slow, poses[tail].zr)
+        ease_part(mut poses, top, 0.6f32 + 0.05f32 * (c * c - 3.0f32 * s), poses[top].yr, poses[top].zr)
+        ease_part(mut poses, left, poses[left].xr, -poses[top].xr, poses[left].zr)
+        ease_part(mut poses, right, poses[right].xr, -poses[left].yr, poses[right].zr)
         lhx = 1.1f32; lhy = 1.0f32
         lfx = 0.8f32; lfy = 2.3f32; lfz = -0.5f32
+        ashore = true
     } else {
         return
     }
     if mirrored {
-        turn_part(l, mut poses, "left_hind_leg", lhx, lhy, lhz)
-        turn_part(l, mut poses, "right_hind_leg", lhx, -lhy, -lhz)
-        turn_part(l, mut poses, "left_front_leg", lfx, lfy, lfz)
-        turn_part(l, mut poses, "right_front_leg", lfx, -lfy, -lfz)
+        ease_part(mut poses, lh, lhx, lhy, lhz)
+        ease_part(mut poses, lf, lfx, lfy, lfz)
+        ease_part(mut poses, rh, poses[lh].xr, -poses[lh].yr, -poses[lh].zr)
+        ease_part(mut poses, rf, poses[lf].xr, -poses[lf].yr, -poses[lf].zr)
+    }
+    if ashore {
+        let b = poses[body]
+        b.xr -= 0.2f32 * b.xr
+        b.yr += 0.05f32 * (g.head_y - b.yr)
+        b.zr -= 0.05f32 * b.zr
+        poses[body] = b
+    }
+}
+
+/// `saveAnimationValues`: once a frame, each axolotl keeps the angles it was drawn with, to ease on from.
+/// @derived net/minecraft/client/model/AxolotlModel.saveAnimationValues
+pub fn ease_axolotls(mut world: VoxelWorld, age: f32) {
+    let ids: Vec<i32> = Vec.with_capacity(world.entities.len())
+    let kview = world.entities.keys_view()
+    for i in 0u64..kview.len() { ids.push(kview[i]) }
+    for k in 0u64..ids.len() {
+        let .Some(ent) = world.entities.lookup(ids[k]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_AXOLOTL { continue }
+        let poses = model_poses(MODEL_AXOLOTL)
+        pose_axolotl(ent, mut poses, age, stands_in_water(world, ent))
+        for i in 0u64..10u64 {
+            let p = poses[model_part(MODEL_AXOLOTL, AXOLOTL_EASED[i])]
+            ent.eased[i * 3u64] = p.xr; ent.eased[i * 3u64 + 1u64] = p.yr; ent.eased[i * 3u64 + 2u64] = p.zr
+        }
+        ent.eased_any = true
+        world.entities.insert(ids[k], ent)
     }
 }
 

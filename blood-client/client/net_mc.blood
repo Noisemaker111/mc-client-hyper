@@ -2681,6 +2681,16 @@ pub fn apply_player_info_update_packet(
     processed
 }
 
+/// `Entity.setOnGround` as a movement packet says it, which decides how an axolotl lies.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleMoveEntity
+priv fn ground_entity(mut world: VoxelWorld, eid: i32, grounded: bool) {
+    if world.entities.lookup(eid) is .Some(e0) {
+        let e = e0
+        e.stance = (e.stance & 0xdfu8) | (if grounded { 0x20u8 } else { 0u8 })
+        world.entities.insert(eid, e)
+    }
+}
+
 /// Decodes Play S2C `PlayerInfoRemove` (`0x3D`, protocol 767) and removes departed players.
 pub fn apply_player_info_remove_packet(
     payload: [u8],
@@ -2784,8 +2794,10 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (eid, p1) = mc_read_varint(payload, 0u64)?
         let (dx, p2) = mc_read_i16_be(payload, p1)?
         let (dy, p3) = mc_read_i16_be(payload, p2)?
-        let (dz, _p4) = mc_read_i16_be(payload, p3)?
+        let (dz, p4) = mc_read_i16_be(payload, p3)?
+        let (grounded, _p5) = mc_read_u8(payload, p4)?
         if eid != self_entity_id {
+            ground_entity(mut world, eid, grounded != 0u8)
             world.move_entity_delta(
                 eid,
                 dx.to_f64() / 4096.0,
@@ -2804,8 +2816,10 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (dy, p3) = mc_read_i16_be(payload, p2)?
         let (dz, p4) = mc_read_i16_be(payload, p3)?
         let (qyaw, p5) = mc_read_u8(payload, p4)?
-        let (qpitch, _p6) = mc_read_u8(payload, p5)?
+        let (qpitch, p6) = mc_read_u8(payload, p5)?
+        let (grounded, _p7) = mc_read_u8(payload, p6)?
         if eid != self_entity_id {
+            ground_entity(mut world, eid, grounded != 0u8)
             world.move_entity_delta(
                 eid,
                 dx.to_f64() / 4096.0,
@@ -2821,8 +2835,10 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
     if packet_id == S2C_MOVE_ENTITY_ROT {
         let (eid, p1) = mc_read_varint(payload, 0u64)?
         let (qyaw, p2) = mc_read_u8(payload, p1)?
-        let (qpitch, _p3) = mc_read_u8(payload, p2)?
+        let (qpitch, p3) = mc_read_u8(payload, p2)?
+        let (grounded, _p4) = mc_read_u8(payload, p3)?
         if eid != self_entity_id {
+            ground_entity(mut world, eid, grounded != 0u8)
             world.rotate_entity(eid, mc_unquantize_angle(qyaw), mc_unquantize_angle(qpitch))
         }
         return true
@@ -2833,8 +2849,10 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
         let (ey, p3) = mc_read_f64_be(payload, p2)?
         let (ez, p4) = mc_read_f64_be(payload, p3)?
         let (qyaw, p5) = mc_read_u8(payload, p4)?
-        let (qpitch, _p6) = mc_read_u8(payload, p5)?
+        let (qpitch, p6) = mc_read_u8(payload, p5)?
+        let (grounded, _p7) = mc_read_u8(payload, p6)?
         if eid != self_entity_id {
+            ground_entity(mut world, eid, grounded != 0u8)
             world.teleport_entity(eid, ex, ey, ez, mc_unquantize_angle(qyaw), mc_unquantize_angle(qpitch))
         }
         return true
