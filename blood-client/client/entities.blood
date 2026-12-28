@@ -2321,15 +2321,25 @@ pub fn emit_worn_skull(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     q
 }
 
-pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, anim_time_sec: f32) -> u64 {
-    // `ArmorStandRenderer.setupRotations`: struck, it shakes for five ticks.
-    let struck = ent
-    if struck.entity_type == ENTITY_TYPE_ARMOR_STAND {
-        // The client draws what the last tick left, a whole tick after the one before.
-        let f = (world.game_time - struck.last_hit).to_f32() + 1.0f32
-        if f < 5.0f32 { struck.wiggle = std.f32.sin(f / 1.5f32 * 3.1415927f32) * 3.0f32 }
+/// The entity with the degrees `setupRotations` turns it by to shake, which its armour and what it holds share.
+/// @derived net/minecraft/client/renderer/entity/ArmorStandRenderer.setupRotations & LivingEntityRenderer.isShaking
+pub fn shaken(world: VoxelWorld, found: RemoteEntity) -> RemoteEntity {
+    let ent = found
+    let et = ent.entity_type
+    if et == ENTITY_TYPE_ARMOR_STAND {
+        // Struck, for five ticks. The client draws what the last tick left, a whole tick after the one before.
+        let f = (world.game_time - ent.last_hit).to_f32() + 1.0f32
+        if f < 5.0f32 { ent.wiggle = std.f32.sin(f / 1.5f32 * 3.1415927f32) * 3.0f32 }
     }
-    let ent = struck
+    // Out of the Nether a piglin or a hoglin is turning into its zombified kind.
+    if world.dimension != DIM_NETHER && (et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE || et == ENTITY_TYPE_HOGLIN && (ent.villager_prof & 0x03u8) == 0u8) {
+        ent.wiggle = -std.f32.cos(ent.age.to_f32() * 3.25f32) * 3.1415927f32 * 0.4f32
+    }
+    ent
+}
+
+pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, anim_time_sec: f32) -> u64 {
+    let ent = shaken(world, ent)
     let first = vertices.len()
     let quads: u64 = 0u64
     let bx = floor_f32_to_i32(ent.x.to_f32())
