@@ -1,0 +1,196 @@
+// The shade and light vanilla gives each corner of a block's faces, from the cells around it.
+
+namespace voxel_client
+
+/// What a state does to the light around it, as `STATE_SHADING_RUNS` lists it.
+const SHADING_HIDES_DIAGONAL: u16 = 1u16
+const SHADING_SOLID: u16 = 2u16
+const SHADING_WHOLE_COLLISION: u16 = 4u16
+const SHADING_DARKENS: u16 = 8u16
+
+/// How far a face may stop short of its cell's side and still count as reaching it.
+const SIDE_REACH: f32 = 0.0001f32
+
+pub fn BakedRegistry.state_shades(reg: BakedRegistry, state: u16, how: u16) -> bool {
+    state.to_u64() < reg.state_shading.len() && (reg.state_shading[state.to_u64()] & how) != 0u16
+}
+
+/// `BlockState.isCollisionShapeFullBlock`.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.isCollisionShapeFullBlock
+pub fn BakedRegistry.is_whole_collision(reg: BakedRegistry, state: u16) -> bool { reg.state_shades(state, SHADING_WHOLE_COLLISION) }
+
+/// The light a face takes from a cell in vanilla's sixteenths of a level: a block that glows counts as at least its own glow.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getLightColor
+pub fn cell_light(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64) -> (u32, u32) {
+    let st = section_job_get_state(job, x, y, z)
+    if reg.state_full_bright(st) { return (240u32, 240u32) }
+    let (sky, blk) = section_job_get_light(job, x, y, z)
+    let glow = reg.state_light(st)
+    (sky.to_u32() * 16u32, (if glow > blk { glow } else { blk }).to_u32() * 16u32)
+}
+
+/// A cell's part in a corner: how much it darkens it (0 or 1) and the light it sends.
+@derive(Copy)
+struct CellShade { dark: u32, sky: u32, blk: u32 }
+
+fn cell_shade(job: SectionMeshJob, reg: BakedRegistry, at: (i64, i64, i64)) -> CellShade {
+    let (sky, blk) = cell_light(job, reg, at.0, at.1, at.2)
+    CellShade { dark: if reg.state_shades(section_job_get_state(job, at.0, at.1, at.2), SHADING_DARKENS) { 1u32 } else { 0u32 }, sky, blk }
+}
+
+fn cell_past(at: (i64, i64, i64), dir: u32) -> (i64, i64, i64) {
+    let (x, y, z) = neighbor_offset_for_dir(dir)
+    (at.0 + x, at.1 + y, at.2 + z)
+}
+
+/// The four sides around a face, in vanilla's order: the first is the one a hidden diagonal repeats.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer$AdjacencyInfo.corners
+fn sides_around(dir: u32) -> [u32; 4] {
+    if dir == 0u32 { return [2u32, 3u32, 5u32, 4u32] }
+    if dir == 1u32 { return [3u32, 2u32, 5u32, 4u32] }
+    if dir == 2u32 { return [1u32, 0u32, 5u32, 4u32] }
+    if dir == 3u32 { return [0u32, 1u32, 5u32, 4u32] }
+    if dir == 4u32 { return [3u32, 2u32, 1u32, 0u32] }
+    [0u32, 1u32, 2u32, 3u32]
+}
+
+/// The two of `sides_around` that meet at each corner, in the order vanilla works them out.
+const CORNER_SIDES: [(u64, u64); 4] = [(0u64, 3u64), (0u64, 2u64), (1u64, 2u64), (1u64, 3u64)]
+
+/// A corner of a face: how many of its four cells darken it, and its light in sixteenths of a level.
+@derive(Copy)
+pub struct CornerShade { pub dark: u32, pub sky: u32, pub blk: u32 }
+
+/// The corners of the whole side `dir` of the block at `at`, in `CORNER_SIDES` order. `outward` says the face lies on that
+/// side, so it is shaded by the cells of the next layer rather than its own.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer$AmbientOcclusionFace.calculate
+pub fn face_corner_shades(job: SectionMeshJob, reg: BakedRegistry, at: (i64, i64, i64), dir: u32, outward: bool) -> [CornerShade; 4] {
+    let next = cell_past(at, dir)
+    let base = if outward { next } else { at }
+    let middle = cell_shade(job, reg, base)
+    if !outward && !reg.state_shades(section_job_get_state(job, next.0, next.1, next.2), SHADING_SOLID) {
+        let (sky, blk) = cell_light(job, reg, next.0, next.1, next.2)
+        middle.sky = sky
+        middle.blk = blk
+    }
+    let sides = sides_around(dir)
+    let near: [CellShade; 4] = [middle; 4]
+    let hides: [bool; 4] = [false; 4]
+    for i in 0u64..4u64 {
+        let side = cell_past(base, sides[i])
+        near[i] = cell_shade(job, reg, side)
+        let over = cell_past(side, dir)
+        hides[i] = reg.state_shades(section_job_get_state(job, over.0, over.1, over.2), SHADING_HIDES_DIAGONAL)
+    }
+    let out: [CornerShade; 4] = [CornerShade { dark: 0u32, sky: 0u32, blk: 0u32 }; 4]
+    for k in 0u64..4u64 {
+        let (i, j) = CORNER_SIDES[k]
+        let across = if hides[i] && hides[j] { near[0u64] } else { cell_shade(job, reg, cell_past(cell_past(base, sides[i]), sides[j])) }
+        let around: [CellShade; 3] = [near[i], near[j], across]
+        let sum = middle
+        for s in 0u64..3u64 {
+            // `blend`: a cell with no light at all counts as the middle one.
+            let unlit = around[s].sky == 0u32 && around[s].blk == 0u32
+            sum.dark += around[s].dark
+            sum.sky += if unlit { middle.sky } else { around[s].sky }
+            sum.blk += if unlit { middle.blk } else { around[s].blk }
+        }
+        out[k] = CornerShade { dark: sum.dark, sky: sum.sky / 4u32, blk: sum.blk / 4u32 }
+    }
+    out
+}
+
+/// A corner's brightness before the side's own shade: a cell that darkens it counts a fifth.
+pub fn CornerShade.brightness(c: CornerShade) -> f32 { 1.0f32 - 0.2f32 * c.dark.to_f32() }
+
+/// Which corner of `face_corner_shades` each of a quad's four vertices takes.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer$AmbientVertexRemap
+fn vertex_corners(dir: u32) -> [u64; 4] {
+    if dir == 0u32 { return [2u64, 3u64, 0u64, 1u64] }
+    if dir == 1u32 || dir == 4u32 { return [0u64, 1u64, 2u64, 3u64] }
+    if dir == 2u32 { return [3u64, 0u64, 1u64, 2u64] }
+    [1u64, 2u64, 3u64, 0u64]
+}
+
+/// The box around a quad, in its block's own coordinates.
+@derive(Copy)
+pub struct QuadBox { pub lo: [f32; 3], pub hi: [f32; 3] }
+
+pub fn quad_box(q: [(f32, f32, f32); 4]) -> QuadBox {
+    let b = QuadBox { lo: [q[0u64].0, q[0u64].1, q[0u64].2], hi: [q[0u64].0, q[0u64].1, q[0u64].2] }
+    for i in 1u64..4u64 {
+        let p: [f32; 3] = [q[i].0, q[i].1, q[i].2]
+        for a in 0u64..3u64 {
+            if p[a] < b.lo[a] { b.lo[a] = p[a] }
+            if p[a] > b.hi[a] { b.hi[a] = p[a] }
+        }
+    }
+    b
+}
+
+/// The axis (x, y, z) a face direction looks along.
+fn axis_of(dir: u32) -> u64 { if dir < 2u32 { 1u64 } else if dir < 4u32 { 0u64 } else { 2u64 } }
+
+/// Up, east and south look towards the far end of their axis.
+fn looks_far(dir: u32) -> bool { (dir & 1u32) == 0u32 }
+
+/// Whether a face looks out of its cell: it is flat, and either lies on the side it faces or belongs to a block that
+/// collides as a whole cube.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer.calculateShape
+pub fn QuadBox.is_outward(b: QuadBox, dir: u32, whole: bool) -> bool {
+    let a = axis_of(dir)
+    if b.lo[a] != b.hi[a] { return false }
+    whole || (if looks_far(dir) { b.hi[a] > 1.0f32 - SIDE_REACH } else { b.lo[a] < SIDE_REACH })
+}
+
+/// Whether a face covers less than its whole side of the cell.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer.calculateShape
+fn QuadBox.is_partial(b: QuadBox, dir: u32) -> bool {
+    for a in 0u64..3u64 {
+        if a != axis_of(dir) && (b.lo[a] >= SIDE_REACH || b.hi[a] <= 1.0f32 - SIDE_REACH) { return true }
+    }
+    false
+}
+
+/// How near the box's edge towards `at` lies to the cell's side `to`: 1 on it, 0 on the opposite side.
+fn QuadBox.nearness(b: QuadBox, at: u32, to: u32) -> f32 {
+    let edge = if looks_far(at) { b.hi[axis_of(at)] } else { b.lo[axis_of(at)] }
+    if looks_far(to) { edge } else { 1.0f32 - edge }
+}
+
+/// A vertex's brightness before the side's own shade, and its light in sixteenths of a level.
+@derive(Copy)
+pub struct VertexShade { pub brightness: f32, pub sky: u32, pub blk: u32 }
+
+/// Smooth light for the four vertices of one quad of the block at `at`. A quad that covers part of its side mixes the
+/// side's four corners by how near each it lies.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer$AmbientOcclusionFace.calculate
+pub fn quad_vertex_shades(job: SectionMeshJob, reg: BakedRegistry, at: (i64, i64, i64), dir: u32, b: QuadBox) -> [VertexShade; 4] {
+    let outward = b.is_outward(dir, reg.is_whole_collision(section_job_get_state(job, at.0, at.1, at.2)))
+    let corners = face_corner_shades(job, reg, at, dir, outward)
+    let sides = sides_around(dir)
+    let partial = b.is_partial(dir)
+    let to = vertex_corners(dir)
+    let out: [VertexShade; 4] = [VertexShade { brightness: 1.0f32, sky: 0u32, blk: 0u32 }; 4]
+    for v in 0u64..4u64 {
+        let own = corners[to[v]]
+        if !partial {
+            out[v] = VertexShade { brightness: own.brightness(), sky: own.sky, blk: own.blk }
+            continue
+        }
+        let (here_i, here_j) = CORNER_SIDES[to[v]]
+        let brightness: f32 = 0.0f32
+        let sky: f32 = 0.0f32
+        let blk: f32 = 0.0f32
+        for k in 0u64..4u64 {
+            let (i, j) = CORNER_SIDES[k]
+            let w = b.nearness(sides[here_i], sides[i]) * b.nearness(sides[here_j], sides[j])
+            brightness += corners[k].brightness() * w
+            sky += corners[k].sky.to_f32() * w
+            blk += corners[k].blk.to_f32() * w
+        }
+        // Vanilla keeps the low byte, so a quad reaching past its cell wraps round as it does there.
+        out[v] = VertexShade { brightness, sky: (sky.to_i32() & 255i32).to_u32(), blk: (blk.to_i32() & 255i32).to_u32() }
+    }
+    out
+}

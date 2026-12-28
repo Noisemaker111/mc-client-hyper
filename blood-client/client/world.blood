@@ -168,7 +168,31 @@ pub fn floor_mod_16(v: i32) -> i64 {
 }
 
 /// Multi-chunk streaming world state with 3-pass GPU slot caching and real lighting.
+/// `ClientboundBlockEventPacket` as it last arrived: its parameter (how many look into a chest or shulker box,
+/// which way a bell was struck), when, and how far a lid was raised then.
+pub struct BlockEventState {
+    pub param: u8
+    pub at: f32
+    pub from: f32
+}
+
+/// What a block entity renderer moves by: how far a lid is raised, the ticks since the block's last event and that
+/// event's parameter, and the level's ticks.
+pub struct BlockMotion {
+    pub open: f32
+    pub since: f32
+    pub param: u8
+    pub time: f32
+}
+
+pub fn BlockMotion.still() -> BlockMotion {
+    BlockMotion { open: 0.0f32, since: 1_000.0f32, param: 0u8, time: 0.0f32 }
+}
+
 pub struct VoxelWorld {
+    /// The last block event at each position, keyed by the packed position, and the ticks it is timed in.
+    pub block_events: Map<u64, BlockEventState>
+    pub anim_ticks: f32 = 0.0f32
     pub sections: Map<SectionKey, Chunk>
     pub column_ys: Map<ChunkColKey, Vec<i32>>
     pub loaded_chunks: Set<ChunkColKey>
@@ -190,13 +214,19 @@ pub struct VoxelWorld {
     /// Vehicles with a passenger.
     pub ridden: Set<i32>
     pub entity_lerps: Map<i32, EntityLerpTarget>
-    /// Flying arrows, tridents and thrown items: blocks per tick, until they strike a block.
+    /// Flying arrows, tridents and thrown snowballs, eggs and pearls: blocks per tick, until they strike a block.
     pub projectile_motion: Map<i32, ProjectileMotion>
+    /// Dropped items on the move: they fall, slide and float until they are taken.
+    pub item_motion: Map<i32, ItemMotion>
+    /// Set while a game is played: items then bob each from its own start. A drawn scene starts them all level.
+    pub items_bob_apart: bool = false
     pub entities_dirty: bool
     /// Time not yet made into a whole client tick for the entities.
     pub entity_tick_accum: f32 = 0.0f32
     /// `Level.getSkyDarken`: sky-light levels lost to night and weather (0..11).
     pub sky_darken_levels: u8 = 0u8
+    /// The hashed seed the server names at login, which shapes the borders between biomes.
+    pub biome_zoom_seed: i64 = 0i64
     /// Camera yaw in Minecraft degrees, for meshes that face the viewer (entity flames).
     pub view_yaw_deg: f32 = 0.0f32
     pub view_pitch_deg: f32 = 0.0f32
@@ -242,6 +272,7 @@ pub struct VoxelWorld {
 }
 pub fn VoxelWorld.new() -> VoxelWorld {
     VoxelWorld {
+        block_events: Map.new(),
         sections: Map.new(),
         column_ys: Map.new(),
         loaded_chunks: Set.new(),
@@ -263,6 +294,7 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         painting_registry: Vec.new(),
         entity_lerps: Map.new(),
         projectile_motion: Map.new(),
+        item_motion: Map.new(),
         entities_dirty: false,
         avatar_quads: 0u64,
         beams_active: false,
@@ -295,9 +327,29 @@ pub fn VoxelWorld.new() -> VoxelWorld {
         shulker_box_open: false,
     }
 }
+/// `ChestLidController`: a tenth of the way each tick, towards open while anyone looks in.
+pub fn VoxelWorld.lid_openness(world: VoxelWorld, pos: u64) -> f32 {
+    let .Some(e) = world.block_events.lookup(pos) else { return 0.0f32 }
+    let moved = (world.anim_ticks - e.at) * 0.1f32
+    let now = if e.param > 0u8 { e.from + moved } else { e.from - moved }
+    if now < 0.0f32 { 0.0f32 } else if now > 1.0f32 { 1.0f32 } else { now }
+}
+
+pub fn VoxelWorld.block_motion(world: VoxelWorld, pos: u64) -> BlockMotion {
+    let still = BlockMotion.still()
+    still.time = world.anim_ticks
+    if world.block_events.lookup(pos) is .Some(e) {
+        still.open = world.lid_openness(pos)
+        still.since = world.anim_ticks - e.at
+        still.param = e.param
+    }
+    still
+}
+
 /// Clears all loaded chunks, meshes, entities, and lighting caches on `Respawn (0x47)`.
 pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.sections = Map.new()
+    world.block_events = Map.new()
     world.column_ys = Map.new()
     world.loaded_chunks = Set.new()
     world.dirty_chunks = Set.new()
@@ -313,6 +365,7 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.entity_texts = Map.new()
     world.entity_lerps = Map.new()
     world.projectile_motion = Map.new()
+    world.item_motion = Map.new()
     world.entities_dirty = true
     world.avatar_quads = 0u64
     world.beams_active = false
@@ -367,6 +420,25 @@ priv fn mark_loaded_neighbor_dirty(mut world: VoxelWorld, cx: i32, cz: i32) {
     }
 }
 
+/// The eight columns around one that changed: their faces, corner shade and biome colours reach into it.
+priv fn mark_columns_around_dirty(mut world: VoxelWorld, cx: i32, cz: i32) {
+    for dz in -1i32..2i32 {
+        for dx in -1i32..2i32 {
+            if dx != 0 || dz != 0 { mark_loaded_neighbor_dirty(mut world, cx + dx, cz + dz) }
+        }
+    }
+}
+
+/// The columns a block on this one's edge touches, the one across its corner included.
+/// @derived net/minecraft/client/renderer/LevelRenderer.setBlocksDirty
+priv fn mark_columns_touching_dirty(mut world: VoxelWorld, cx: i32, cz: i32, lx: i64, lz: i64) {
+    let dx: i32 = if lx == 0 { -1 } else if lx == 15 { 1 } else { 0 }
+    let dz: i32 = if lz == 0 { -1 } else if lz == 15 { 1 } else { 0 }
+    if dx != 0 { mark_loaded_neighbor_dirty(mut world, cx + dx, cz) }
+    if dz != 0 { mark_loaded_neighbor_dirty(mut world, cx, cz + dz) }
+    if dx != 0 && dz != 0 { mark_loaded_neighbor_dirty(mut world, cx + dx, cz + dz) }
+}
+
 /// Inserts or replaces a full decoded 24-section `ChunkData` column `(cx, cz)` and marks
 /// the column plus any loaded adjacent neighbors dirty so cross-chunk seams cull cleanly.
 pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk) {
@@ -396,15 +468,19 @@ pub fn VoxelWorld.apply_chunk_data(mut world: VoxelWorld, move dc: DecodedChunk)
     if !dc.has_varied_wire_light {
         let _ = world.light_dirty_chunks.insert(col)
     }
-    mark_loaded_neighbor_dirty(mut world, cx - 1, cz)
-    mark_loaded_neighbor_dirty(mut world, cx + 1, cz)
-    mark_loaded_neighbor_dirty(mut world, cx, cz - 1)
-    mark_loaded_neighbor_dirty(mut world, cx, cz + 1)
+    mark_columns_around_dirty(mut world, cx, cz)
 
     world.total_chunks_applied += 1u64
     world.total_sections_decoded += dc.sections_decoded
     world.total_wire_sky_sections += dc.sky_light_sections
     world.total_wire_block_sections += dc.block_light_sections
+}
+
+/// The light an entity is drawn in, taken at the cell its eyes are in: whatever burns is lit by its own fire.
+/// @derived net/minecraft/client/renderer/entity/EntityRenderer.getPackedLightCoords & getBlockLightLevel
+pub fn VoxelWorld.entity_light(world: VoxelWorld, ent: RemoteEntity, x: i32, y: i32, z: i32) -> (u8, u8) {
+    let (sky, block) = world.get_light(x, y, z)
+    (sky, if (ent.villager_prof & 0x40u8) != 0u8 { 15u8 } else { block })
 }
 
 /// Reads `(sky_light, block_light)` nibbles (`0..15`) at signed world coordinates `(wx, wy, wz)`.
@@ -445,10 +521,7 @@ priv fn world_set_sky_light_if_brighter(mut world: VoxelWorld, wx: i32, wy: i32,
     world.sections.insert(skey, move sec)
     if updated {
         let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz })
-        if lx == 0 { mark_loaded_neighbor_dirty(mut world, cx - 1, cz) }
-        if lx == 15 { mark_loaded_neighbor_dirty(mut world, cx + 1, cz) }
-        if lz == 0 { mark_loaded_neighbor_dirty(mut world, cx, cz - 1) }
-        if lz == 15 { mark_loaded_neighbor_dirty(mut world, cx, cz + 1) }
+        mark_columns_touching_dirty(mut world, cx, cz, lx, lz)
     }
     updated
 }
@@ -475,10 +548,7 @@ priv fn world_set_blk_light_if_brighter(mut world: VoxelWorld, wx: i32, wy: i32,
     world.sections.insert(skey, move sec)
     if updated {
         let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz })
-        if lx == 0 { mark_loaded_neighbor_dirty(mut world, cx - 1, cz) }
-        if lx == 15 { mark_loaded_neighbor_dirty(mut world, cx + 1, cz) }
-        if lz == 0 { mark_loaded_neighbor_dirty(mut world, cx, cz - 1) }
-        if lz == 15 { mark_loaded_neighbor_dirty(mut world, cx, cz + 1) }
+        mark_columns_touching_dirty(mut world, cx, cz, lx, lz)
     }
     updated
 }
@@ -695,10 +765,7 @@ pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, st
     let _ = world.loaded_chunks.insert(col)
     let _ = world.dirty_chunks.insert(col)
     let _ = world.light_dirty_chunks.insert(col)
-    if lx == 0 { mark_loaded_neighbor_dirty(mut world, cx - 1, cz) }
-    if lx == 15 { mark_loaded_neighbor_dirty(mut world, cx + 1, cz) }
-    if lz == 0 { mark_loaded_neighbor_dirty(mut world, cx, cz - 1) }
-    if lz == 15 { mark_loaded_neighbor_dirty(mut world, cx, cz + 1) }
+    mark_columns_touching_dirty(mut world, cx, cz, lx, lz)
     true
 }
 
@@ -1071,6 +1138,7 @@ pub fn VoxelWorld.remove_entity(mut world: VoxelWorld, entity_id: i32) {
     let _ = world.entity_names.remove(entity_id)
     let _ = world.entity_texts.remove(entity_id)
     let _ = world.projectile_motion.remove(entity_id)
+    let _ = world.item_motion.remove(entity_id)
     if world.entities.remove(entity_id).is_some() {
         world.entities_dirty = true
     }
@@ -1123,10 +1191,7 @@ pub fn VoxelWorld.unload_chunk(mut world: VoxelWorld, cx: i32, cz: i32) -> bool 
         world.cleared_gpu_slots.push(slots.translucent_slot)
         world.free_gpu_slots.push(slots)
     }
-    mark_loaded_neighbor_dirty(mut world, cx - 1, cz)
-    mark_loaded_neighbor_dirty(mut world, cx + 1, cz)
-    mark_loaded_neighbor_dirty(mut world, cx, cz - 1)
-    mark_loaded_neighbor_dirty(mut world, cx, cz + 1)
+    mark_columns_around_dirty(mut world, cx, cz)
     true
 }
 
@@ -1189,7 +1254,7 @@ priv fn mesh_chunk_columns_batch(
     if cols.len() == 0u64 {
         return ([], 0u64)
     }
-    let jobs: Vec<SectionMeshJob> = Vec.with_capacity(cols.len() * 6u64)
+    let jobs: Vec<(SectionKey, bool)> = Vec.with_capacity(cols.len() * 6u64)
     let col_ranges: Vec<(u64, u64)> = Vec.with_capacity(cols.len())
     for ci in 0u64..cols.len() {
         let start = jobs.len()
@@ -1208,15 +1273,20 @@ priv fn mesh_chunk_columns_batch(
                 if world.sections.get_view(skey) is .Some(sec) {
                     if sec.solid_count() == 0u64 { continue }
                 }
-                let .Some(job) = build_section_mesh_job(world.sections, skey, cull_dark && sy <= 3) else { continue }
-                jobs.push(job)
+                if world.sections.get_view(skey) is .None { continue }
+                jobs.push((skey, cull_dark && sy <= 3))
             }
         }
         col_ranges.push((start, jobs.len()))
     }
 
     let sections_meshed = jobs.len()
-    let section_meshes = std.tasks.par_map(jobs.view_of(), { job => mesh_section_job(job, reg) })
+    let section_meshes = std.tasks.par_map(jobs.view_of(), { job =>
+        match build_section_mesh_job(world.sections, job.0, job.1, world.biome_zoom_seed) {
+            .Some(j) => mesh_section_job(j, reg),
+            .None => merge_section_meshes([]),
+        }
+    })
     let mesh_view = section_meshes.view_of()
 
     let out: Vec<(ChunkColKey, SectionMeshes)> = Vec.with_capacity(cols.len())
@@ -1722,9 +1792,11 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
     if world.entities_dirty {
         let EntityMeshes { solid: avatar_mesh, see_through: beam_mesh } = build_entity_meshes(world, reg, anim_time_sec)
         world.avatar_quads = avatar_mesh.greedy_quads
+        light_as_entities(mut avatar_mesh)
         upload_or_clear_slot(AVATAR_GPU_SLOT, avatar_mesh)
         world.beams_tris = beam_mesh.indices.len() / 3u64
         world.beams_active = world.beams_tris > 0u64
+        light_as_entities(mut beam_mesh)
         upload_or_clear_slot(BEAM_GPU_SLOT, beam_mesh)
         world.entities_dirty = false
     }

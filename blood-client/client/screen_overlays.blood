@@ -349,29 +349,67 @@ pub fn append_fullscreen_atlas_overlay(mut hud: HudMesh, ox: u32, oy: u32, alpha
     hud.indices.push(base); hud.indices.push(base + 2u32); hud.indices.push(base + 3u32)
 }
 
-/// Appends Mojang's `ScreenEffectRenderer.renderWater` 4x4 tiled `textures/misc/underwater.png`
-/// fullscreen caustic veil (`alpha = 0.1f`) when the camera eye is submerged in water (`80..95`).
+/// What the underwater veil takes from the view: `LightTexture.getBrightness` at the eye and the
+/// player's `yRot` and `xRot` in degrees.
+pub struct WaterView {
+    pub brightness: f32,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+}
+
+/// `LightTexture.getBrightness` of `Level.getMaxLocalRawBrightness`, the larger of block light and
+/// what the hour and weather leave of sky light.
+/// @derived net/minecraft/client/renderer/LightTexture.getBrightness
+pub fn water_view(sky_light: u8, block_light: u8, sky_darken_levels: u8, ambient: f32, yaw_deg: f32, pitch_deg: f32) -> WaterView {
+    let sky = sky_light.to_i32() - sky_darken_levels.to_i32()
+    let level = if sky > block_light.to_i32() { sky } else { block_light.to_i32() }
+    let f = level.to_f32() / 15.0f32
+    let g = f / (4.0f32 - 3.0f32 * f)
+    WaterView { brightness: g + (1.0f32 - g) * ambient, yaw_deg, pitch_deg }
+}
+
+/// `ScreenEffectRenderer.renderWater`: `textures/misc/underwater.png` at `alpha = 0.1`, tinted by the
+/// brightness at the eye, on a `-1..1` quad half a block ahead with 4 repeats each way, scrolled by
+/// `-yRot/64` and `xRot/64`. The hand's `70°` projection becomes `60°` in water, so the screen shows
+/// only the middle of the quad. The atlas sprite cannot wrap, so each repeat is its own rectangle.
 /// @derived net/minecraft/client/renderer/ScreenEffectRenderer.renderWater & assets/minecraft/textures/misc/underwater.png
-pub fn append_underwater_overlay(mut hud: HudMesh, in_water: bool) {
-    if !in_water { return }
+pub fn append_underwater_overlay(mut hud: HudMesh, in_water: bool, view: WaterView, sw: u32, sh: u32) {
+    if !in_water || sw == 0u32 || sh == 0u32 { return }
     let aw = ATLAS_WIDTH.to_f32()
     let ah = ATLAS_HEIGHT.to_f32()
-    let u0 = OVERLAY_UNDERWATER_X.to_f32() / aw
-    let v0 = OVERLAY_UNDERWATER_Y.to_f32() / ah
-    let u1 = (OVERLAY_UNDERWATER_X + OVERLAY_UNDERWATER_SIZE).to_f32() / aw
-    let v1 = (OVERLAY_UNDERWATER_Y + OVERLAY_UNDERWATER_SIZE).to_f32() / ah
+    let size = OVERLAY_UNDERWATER_SIZE.to_f32()
+    let x0 = OVERLAY_UNDERWATER_X.to_f32()
+    let y0 = OVERLAY_UNDERWATER_Y.to_f32()
+    let m = -view.yaw_deg / 64.0f32
+    let n = view.pitch_deg / 64.0f32
+    // How far the screen's edge reaches on the quad: its half height or width at distance 0.5.
+    let reach_y: f32 = 0.5f32 * 0.57735027f32
+    let reach_x = reach_y * sw.to_f32() / sh.to_f32()
+    // `u = m + 2 * (1 - qx)` and `v = n + 2 * (1 - qy)` over the quad's `-1..1`.
+    let u_lo = m + 2.0f32 * (1.0f32 - reach_x); let u_hi = m + 2.0f32 * (1.0f32 + reach_x)
+    let v_lo = n + 2.0f32 * (1.0f32 - reach_y); let v_hi = n + 2.0f32 * (1.0f32 + reach_y)
+    let c = view.brightness
     let alpha: f32 = 0.1f32
-    for gy in 0i32..4i32 {
-        let y0 = -1.0f32 + gy.to_f32() * 0.5f32
-        let y1 = y0 + 0.5f32
-        for gx in 0i32..4i32 {
-            let x0 = -1.0f32 + gx.to_f32() * 0.5f32
-            let x1 = x0 + 0.5f32
+    for tv in floor_f32_to_i32(v_lo)..(floor_f32_to_i32(v_hi) + 1) {
+        let va = if tv.to_f32() > v_lo { tv.to_f32() } else { v_lo }
+        let vb = if tv.to_f32() + 1.0f32 < v_hi { tv.to_f32() + 1.0f32 } else { v_hi }
+        let top = (1.0f32 - (va - n) / 2.0f32) / reach_y
+        let bottom = (1.0f32 - (vb - n) / 2.0f32) / reach_y
+        let v0 = (y0 + (va - tv.to_f32()) * size) / ah
+        let v1 = (y0 + (vb - tv.to_f32()) * size) / ah
+        for tu in floor_f32_to_i32(u_lo)..(floor_f32_to_i32(u_hi) + 1) {
+            let ua = if tu.to_f32() > u_lo { tu.to_f32() } else { u_lo }
+            let ub = if tu.to_f32() + 1.0f32 < u_hi { tu.to_f32() + 1.0f32 } else { u_hi }
+            // `u` falls from left to right.
+            let left = (1.0f32 - (ub - m) / 2.0f32) / reach_x
+            let right = (1.0f32 - (ua - m) / 2.0f32) / reach_x
+            let u_left = (x0 + (ub - tu.to_f32()) * size) / aw
+            let u_right = (x0 + (ua - tu.to_f32()) * size) / aw
             let b = hud.vertices.len().to_u32()
-            hud.vertices.push(HudVertex { x: x0, y: y1, u: u0, v: v0, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
-            hud.vertices.push(HudVertex { x: x1, y: y1, u: u1, v: v0, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
-            hud.vertices.push(HudVertex { x: x1, y: y0, u: u1, v: v1, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
-            hud.vertices.push(HudVertex { x: x0, y: y0, u: u0, v: v1, r: 1.0f32, g: 1.0f32, b: 1.0f32, a: alpha })
+            hud.vertices.push(HudVertex { x: left, y: top, u: u_left, v: v0, r: c, g: c, b: c, a: alpha })
+            hud.vertices.push(HudVertex { x: right, y: top, u: u_right, v: v0, r: c, g: c, b: c, a: alpha })
+            hud.vertices.push(HudVertex { x: right, y: bottom, u: u_right, v: v1, r: c, g: c, b: c, a: alpha })
+            hud.vertices.push(HudVertex { x: left, y: bottom, u: u_left, v: v1, r: c, g: c, b: c, a: alpha })
             hud.indices.push(b); hud.indices.push(b + 1u32); hud.indices.push(b + 2u32)
             hud.indices.push(b); hud.indices.push(b + 2u32); hud.indices.push(b + 3u32)
         }
@@ -893,6 +931,7 @@ pub fn upload_hud_with_world_overlays(
     vignette_strength: f32,
     reg: BakedRegistry,
     glow: HudMesh,
+    water: WaterView,
 ) needs { WgpuHost } {
     let st = state
     for ci in 0u64..st.chat_lines.len() {
@@ -911,7 +950,7 @@ pub fn upload_hud_with_world_overlays(
     let main_hud = build_hud_mesh(st, reg)
     let hud = HudMesh { vertices: Vec.with_capacity(main_hud.vertices.len() + 80u64), indices: Vec.with_capacity(main_hud.indices.len() + 120u64) }
     // Mojang `ScreenEffectRenderer.renderScreenEffect` + `Gui.renderCameraOverlays` draw BEFORE HUD (hotbar/crosshair/hearts/effects).
-    append_underwater_overlay(mut hud, eye_blk >= 80u16 && eye_blk <= 95u16)
+    append_underwater_overlay(mut hud, eye_blk >= 80u16 && eye_blk <= 95u16, water, st.width, st.height)
     let has_fire_res = (mob_effects_mask & (1u64 << MOB_EFFECT_FIRE_RESISTANCE.to_u64())) != 0u64
     let eye_in_lava = eye_blk >= 96u16 && eye_blk <= 111u16
     append_lava_fire_overlay(mut hud, on_fire || (!has_fire_res && eye_in_lava), eye_in_lava, st.width, st.height, reg.tile_fire_1)

@@ -71,9 +71,19 @@ priv fn claim_painting_cells(mut used: Vec<bool>, w: u64, h: u64) -> Option<(u64
     .None
 }
 
-/// Every painting as a 1/16 thick slab facing its hanging direction: the variant's art in front,
-/// `painting/back.png` behind and along the edges, one block per tile.
-/// @derived net/minecraft/client/renderer/entity/PaintingRenderer.renderPainting
+/// One face of a painting's cell; corners and `(ua, va)..(ub, vb)` run in `push_extra_quad`'s order.
+priv fn painting_face(
+    mut mesh: ChunkMesh, p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32), p3: (f32, f32, f32),
+    sx: u32, sy: u32, ua: u32, va: u32, ub: u32, vb: u32, sky8: u8, blk8: u8,
+) -> u64 {
+    push_extra_quad(mut mesh.vertices, mut mesh.indices, p0, p1, p2, p3, sx, sy, ua.to_i32(), va.to_i32(), ub.to_i32(), vb.to_i32(),
+        vanilla_entity_mix_light_f32(p0, p1, p2), sky8, blk8, true)
+}
+
+/// Every painting, a block at a time: its piece of the art in front, `painting/back.png` behind and on all four edges,
+/// lit by the block it covers. The server names the block the painting hangs from; the canvas is centred as
+/// `Painting.calculateBoundingBox` centres it, against the wall and shifted where its size is even.
+/// @derived net/minecraft/client/renderer/entity/PaintingRenderer.renderPainting & net/minecraft/world/entity/decoration/Painting.calculateBoundingBox
 pub fn append_paintings_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
@@ -87,47 +97,47 @@ pub fn append_paintings_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedR
             if world.painting_registry[variant] == "minecraft:${reg.paintings[a].name}" { found = a }
         }
         if found == reg.paintings.len() { continue }
-        let art_x = reg.paintings[found].x
-        let art_y = reg.paintings[found].y
-        let w = reg.paintings[found].w
-        let h = reg.paintings[found].h
-        let (sky8, blk8) = sample_entity_eye_light(world, ent)
-        let p = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
-            .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
-        let rx = w.to_f32() * 0.5f32
-        let ry = h.to_f32() * 0.5f32
+        let art = reg.paintings[found].clone()
+        let w = art.w; let h = art.h
+        // South, west, north or east; the canvas runs counter-clockwise of the way it faces.
+        let quarter = (floor_f32_to_i32(ent.yaw_deg / 90.0f32 + 0.5f32) % 4 + 4) % 4
+        let (fx, fz): (f32, f32) = if quarter == 0 { (0.0f32, 1.0f32) } else if quarter == 1 { (-1.0f32, 0.0f32) } else if quarter == 2 { (0.0f32, -1.0f32) } else { (1.0f32, 0.0f32) }
+        let across: f32 = if w % 2u32 == 0u32 { 0.5f32 } else { 0.0f32 }
+        let up: f32 = if h % 2u32 == 0u32 { 0.5f32 } else { 0.0f32 }
+        let cx = floor_f32_to_i32(ent.x.to_f32()).to_f32() + 0.5f32 - fx * 0.46875f32 + fz * across
+        let cy = floor_f32_to_i32(ent.y.to_f32()).to_f32() + 0.5f32 + up
+        let cz = floor_f32_to_i32(ent.z.to_f32()).to_f32() + 0.5f32 - fz * 0.46875f32 - fx * across
+        let p = Pose4.translation(cx, cy, cz).mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
         let t: f32 = 0.03125f32
-        let q = push_extra_quad(mut mesh.vertices, mut mesh.indices,
-            p.transform_pt(-rx, ry, -t), p.transform_pt(rx, ry, -t), p.transform_pt(rx, -ry, -t), p.transform_pt(-rx, -ry, -t),
-            art_x, art_y, 0, 0, (w * 16u32).to_i32(), (h * 16u32).to_i32(), 0.8f32, sky8, blk8, true)
         let bx = SPRITE_PAINTING_BACK_X
         let by = SPRITE_PAINTING_BACK_Y
+        let q = 0u64
         for col in 0u32..w {
-            let x0 = col.to_f32() - rx
-            let x1 = x0 + 1.0f32
             for row in 0u32..h {
-                let y0 = row.to_f32() - ry
+                let x0 = col.to_f32() - w.to_f32() * 0.5f32
+                let x1 = x0 + 1.0f32
+                let y0 = row.to_f32() - h.to_f32() * 0.5f32
                 let y1 = y0 + 1.0f32
-                q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
-                    p.transform_pt(x1, y1, t), p.transform_pt(x0, y1, t), p.transform_pt(x0, y0, t), p.transform_pt(x1, y0, t),
-                    bx, by, 0, 0, 16, 16, 0.8f32, sky8, blk8, true)
+                let mid = p.transform_pt(x0 + 0.5f32, y0 + 0.5f32, 0.0f32)
+                let (sl, bl) = world.get_light(floor_f32_to_i32(mid.0), floor_f32_to_i32(mid.1), floor_f32_to_i32(mid.2))
+                let sky8 = vanilla_light_to_u8(sl.to_f32())
+                let blk8 = vanilla_light_to_u8(bl.to_f32())
+                // The art reads from +x of the canvas to -x.
+                let u0 = (w - col - 1u32) * 16u32
+                let v0 = (h - row - 1u32) * 16u32
+                q += painting_face(mut mesh, p.transform_pt(x1, y0, -t), p.transform_pt(x0, y0, -t), p.transform_pt(x0, y1, -t), p.transform_pt(x1, y1, -t),
+                    art.x, art.y, u0 + 16u32, v0 + 16u32, u0, v0, sky8, blk8)
+                q += painting_face(mut mesh, p.transform_pt(x1, y1, t), p.transform_pt(x0, y1, t), p.transform_pt(x0, y0, t), p.transform_pt(x1, y0, t),
+                    bx, by, 0u32, 0u32, 16u32, 16u32, sky8, blk8)
+                q += painting_face(mut mesh, p.transform_pt(x1, y1, -t), p.transform_pt(x0, y1, -t), p.transform_pt(x0, y1, t), p.transform_pt(x1, y1, t),
+                    bx, by, 16u32, 0u32, 0u32, 1u32, sky8, blk8)
+                q += painting_face(mut mesh, p.transform_pt(x1, y0, t), p.transform_pt(x0, y0, t), p.transform_pt(x0, y0, -t), p.transform_pt(x1, y0, -t),
+                    bx, by, 16u32, 0u32, 0u32, 1u32, sky8, blk8)
+                q += painting_face(mut mesh, p.transform_pt(x1, y1, t), p.transform_pt(x1, y1, -t), p.transform_pt(x1, y0, -t), p.transform_pt(x1, y0, t),
+                    bx, by, 0u32, 0u32, 1u32, 16u32, sky8, blk8)
+                q += painting_face(mut mesh, p.transform_pt(x0, y1, -t), p.transform_pt(x0, y1, t), p.transform_pt(x0, y0, t), p.transform_pt(x0, y0, -t),
+                    bx, by, 0u32, 0u32, 1u32, 16u32, sky8, blk8)
             }
-            q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
-                p.transform_pt(x0, ry, t), p.transform_pt(x1, ry, t), p.transform_pt(x1, ry, -t), p.transform_pt(x0, ry, -t),
-                bx, by, 0, 0, 16, 1, 1.0f32, sky8, blk8, true)
-            q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
-                p.transform_pt(x0, -ry, -t), p.transform_pt(x1, -ry, -t), p.transform_pt(x1, -ry, t), p.transform_pt(x0, -ry, t),
-                bx, by, 0, 0, 16, 1, 0.5f32, sky8, blk8, true)
-        }
-        for row in 0u32..h {
-            let y0 = row.to_f32() - ry
-            let y1 = y0 + 1.0f32
-            q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
-                p.transform_pt(-rx, y1, t), p.transform_pt(-rx, y1, -t), p.transform_pt(-rx, y0, -t), p.transform_pt(-rx, y0, t),
-                bx, by, 0, 0, 1, 16, 0.6f32, sky8, blk8, true)
-            q += push_extra_quad(mut mesh.vertices, mut mesh.indices,
-                p.transform_pt(rx, y1, -t), p.transform_pt(rx, y1, t), p.transform_pt(rx, y0, t), p.transform_pt(rx, y0, -t),
-                bx, by, 0, 0, 1, 16, 0.6f32, sky8, blk8, true)
         }
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
