@@ -1076,6 +1076,10 @@ pub fn apply_set_entity_data_packet(
             if world.entities.lookup(eid) is .Some(e0) {
                 let e1 = e0
                 e1.stance = (e1.stance & (0xffu8 ^ bit)) | (if on { bit } else { 0u8 })
+                if idx == 6u8 && e1.pose.to_u32().to_i32() != value {
+                    e1.pose = value.to_u8()
+                    e1.pose_since = e1.age
+                }
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -1151,6 +1155,19 @@ pub fn apply_set_entity_data_packet(
                 let e1 = e0
                 let n: u8 = if count < 0 { 0u8 } else if count > 255 { 255u8 } else { count.to_u8() }
                 if idx == 12u8 { e1.arrows = n } else { e1.stingers = n }
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
+        // `Frog.DATA_VARIANT_ID` (17, temperate, warm, cold) and `Sniffer.DATA_STATE` (17), whose animation starts now.
+        if !is_self && idx == 17u8 && ((etype == ENTITY_TYPE_FROG && ser == 24) || (etype == ENTITY_TYPE_SNIFFER && ser == 27)) {
+            let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                if etype == ENTITY_TYPE_SNIFFER && e1.variant != value { e1.pose_since = e1.age }
+                e1.variant = value
                 world.upsert_entity(e1)
                 applied = true
             }
@@ -1937,9 +1954,13 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
     }
     let has_ench = false
     let potion: i32 = 0
+    let dye: i32 = -1
     for _ in 0u64..add_c.to_u64() {
         let (comp_id, c1) = mc_read_varint(buf, cur)?
         if comp_id == 9 { has_ench = true }
+        if comp_id == 24 && c1 + 4u64 <= buf.len() {
+            dye = (buf[c1 + 1u64].to_u32().to_i32() << 16) | (buf[c1 + 2u64].to_u32().to_i32() << 8) | buf[c1 + 3u64].to_u32().to_i32()
+        }
         if comp_id == 31 && c1 < buf.len() && buf[c1] != 0u8 {
             let (pid, _end) = mc_read_varint(buf, c1 + 1u64)?
             potion = pid + 1
@@ -1953,7 +1974,7 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
         let (_rem_id, c1) = mc_read_varint(buf, cur)?
         cur = c1
     }
-    (ContainerSlotItem { item_id, count, enchanted: has_ench, potion }, cur)
+    (ContainerSlotItem { item_id, count, enchanted: has_ench, potion, dye }, cur)
 }
 
 /// Decodes one Vanilla 1.21.1 `Slot` wire entry (`count: VarInt`; if `> 0`: `item_id`, `add_c`, `rem_c`, patches).

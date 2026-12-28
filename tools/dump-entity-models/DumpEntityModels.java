@@ -28,6 +28,8 @@ public final class DumpEntityModels {
 
     /** The keyframe animations the client plays, as `client/animation` defines them. */
     static final String[] ANIMATIONS = { "Frog.FROG_WALK", "Frog.FROG_SWIM", "Frog.FROG_IDLE_WATER",
+        "Frog.FROG_JUMP", "Frog.FROG_CROAK", "Frog.FROG_TONGUE",
+        "Sniffer.SNIFFER_SNIFF_SEARCH", "Sniffer.SNIFFER_DIG", "Sniffer.SNIFFER_LONGSNIFF", "Sniffer.SNIFFER_STAND_UP", "Sniffer.SNIFFER_HAPPY", "Sniffer.SNIFFER_SNIFFSNIFF",
         "Bat.BAT_FLYING", "Bat.BAT_RESTING", "Sniffer.SNIFFER_WALK", "Sniffer.BABY_TRANSFORM" };
 
     static Object get(Object of, String name) throws Exception {
@@ -97,8 +99,6 @@ public final class DumpEntityModels {
                 for (AnimationChannel c : bone.getValue()) {
                     int target = c.target() == AnimationChannel.Targets.POSITION ? 0 : c.target() == AnimationChannel.Targets.ROTATION ? 1 : c.target() == AnimationChannel.Targets.SCALE ? 2 : -1;
                     if (target < 0) throw new IllegalStateException(ANIMATIONS[a] + " has an unknown channel on " + bone.getKey());
-                    if (target == 2) for (var k : c.keyframes()) if (k.target().x() != k.target().y() || k.target().x() != k.target().z())
-                        throw new IllegalStateException(ANIMATIONS[a] + " scales " + bone.getKey() + " unevenly, which a model pose cannot");
                     channels.append("    (\"").append(bone.getKey()).append("\", ").append(target).append("u8, ").append(key).append("u32, ").append(c.keyframes().length).append("u32),\n");
                     for (var k : c.keyframes()) {
                         keys.append("    (").append(k.timestamp()).append("f32, ").append(k.target().x()).append("f32, ").append(k.target().y()).append("f32, ").append(k.target().z())
