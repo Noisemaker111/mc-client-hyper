@@ -80,6 +80,31 @@ priv fn painting_face(
         vanilla_entity_mix_light_f32(p0, p1, p2), sky8, blk8, true)
 }
 
+/// A painting's art and the middle of its canvas: against the wall behind the block it hangs from, and half a block
+/// along and up where its size is even. `.None` until its variant is known.
+/// @derived net/minecraft/world/entity/decoration/Painting.calculateBoundingBox
+pub fn painting_hung(world: VoxelWorld, reg: BakedRegistry, ent: RemoteEntity) -> Option<(PaintingArt, (f32, f32, f32))> {
+    // Below the burning and glowing bits the shared flags put there.
+    let variant = (ent.villager_prof & 0x3fu8).to_u64()
+    if variant >= world.painting_registry.len() { return .None }
+    let found: u64 = reg.paintings.len()
+    for a in 0u64..reg.paintings.len() {
+        if world.painting_registry[variant] == "minecraft:${reg.paintings[a].name}" { found = a }
+    }
+    if found == reg.paintings.len() { return .None }
+    let art = reg.paintings[found].clone()
+    let w = art.w; let h = art.h
+    // South, west, north or east; the canvas runs counter-clockwise of the way it faces.
+    let quarter = (floor_f32_to_i32(ent.yaw_deg / 90.0f32 + 0.5f32) % 4 + 4) % 4
+    let (fx, fz): (f32, f32) = if quarter == 0 { (0.0f32, 1.0f32) } else if quarter == 1 { (-1.0f32, 0.0f32) } else if quarter == 2 { (0.0f32, -1.0f32) } else { (1.0f32, 0.0f32) }
+    let across: f32 = if w % 2u32 == 0u32 { 0.5f32 } else { 0.0f32 }
+    let up: f32 = if h % 2u32 == 0u32 { 0.5f32 } else { 0.0f32 }
+    let cx = floor_f32_to_i32(ent.x.to_f32()).to_f32() + 0.5f32 - fx * 0.46875f32 + fz * across
+    let cy = floor_f32_to_i32(ent.y.to_f32()).to_f32() + 0.5f32 + up
+    let cz = floor_f32_to_i32(ent.z.to_f32()).to_f32() + 0.5f32 - fz * 0.46875f32 - fx * across
+    .Some((art, (cx, cy, cz)))
+}
+
 /// Every painting, a block at a time: its piece of the art in front, `painting/back.png` behind and on all four edges,
 /// lit by the block it covers. The server names the block the painting hangs from; the canvas is centred as
 /// `Painting.calculateBoundingBox` centres it, against the wall and shifted where its size is even.
@@ -90,23 +115,8 @@ pub fn append_paintings_mesh(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedR
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         if ent.entity_type != ENTITY_TYPE_PAINTING { continue }
         // `villager_prof` carries the variant's id in the server's `painting_variant` registry.
-        let variant = ent.villager_prof.to_u64()
-        if variant >= world.painting_registry.len() { continue }
-        let found: u64 = reg.paintings.len()
-        for a in 0u64..reg.paintings.len() {
-            if world.painting_registry[variant] == "minecraft:${reg.paintings[a].name}" { found = a }
-        }
-        if found == reg.paintings.len() { continue }
-        let art = reg.paintings[found].clone()
+        let .Some((art, (cx, cy, cz))) = painting_hung(world, reg, ent) else { continue }
         let w = art.w; let h = art.h
-        // South, west, north or east; the canvas runs counter-clockwise of the way it faces.
-        let quarter = (floor_f32_to_i32(ent.yaw_deg / 90.0f32 + 0.5f32) % 4 + 4) % 4
-        let (fx, fz): (f32, f32) = if quarter == 0 { (0.0f32, 1.0f32) } else if quarter == 1 { (-1.0f32, 0.0f32) } else if quarter == 2 { (0.0f32, -1.0f32) } else { (1.0f32, 0.0f32) }
-        let across: f32 = if w % 2u32 == 0u32 { 0.5f32 } else { 0.0f32 }
-        let up: f32 = if h % 2u32 == 0u32 { 0.5f32 } else { 0.0f32 }
-        let cx = floor_f32_to_i32(ent.x.to_f32()).to_f32() + 0.5f32 - fx * 0.46875f32 + fz * across
-        let cy = floor_f32_to_i32(ent.y.to_f32()).to_f32() + 0.5f32 + up
-        let cz = floor_f32_to_i32(ent.z.to_f32()).to_f32() + 0.5f32 - fz * 0.46875f32 - fx * across
         let p = Pose4.translation(cx, cy, cz).mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * 0.0174532925f32))
         let t: f32 = 0.03125f32
         let bx = SPRITE_PAINTING_BACK_X
