@@ -1646,6 +1646,8 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     for slot in 0u32..4u32 {
         let material = ((ent.gear >> (slot.to_u16() * 4u16)) & 0x000fu16).to_u32()
         if material == ARMOR_NONE || trader && material != ARMOR_PUMPKIN { continue }
+        let shimmers = ent.foils & (1u8 << (FOIL_BOOTS + slot.to_u8())) != 0u8
+        let first = verts.len()
         if material == ARMOR_PUMPKIN {
             // `CustomHeadLayer.translateToHead`, a villager's a little lower.
             let pose = root.apply_model_part(0.0f32, if stand { 1.0f32 } else { 0.0f32 }, 0.0f32, anim.head_x, anim.head_y, 0.0f32)
@@ -1655,6 +1657,8 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
                 .mul(Pose4.translation(0.0f32, if et == ENTITY_TYPE_VILLAGER { 0.1875f32 } else { 0.0f32 }, 0.0f32))
                 .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
             q += append_posed_block_model(mut verts, mut inds, reg, 5_866u16, pose, sky8, blk8)
+            if shimmers { glint_over(mut verts, first, TILE_GLINT) }
+            continue
         } else if material == ARMOR_ELYTRA {
             q += render_layer_definition(mut verts, mut inds, elytra_layer_definition(), root, anim, ELYTRA_SHEET_X, ARMOR_SHEETS_Y, sky8, blk8, false)
         } else {
@@ -1669,6 +1673,7 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
                 q += emit_armor_piece(mut verts, mut inds, ent, slot, root, anim, LEATHER_OVERLAY_SHEET_X, sheet_y, sky8, blk8)
             }
         }
+        if shimmers { glint_over(mut verts, first, TILE_GLINT_ARMOR) }
     }
     q
 }
@@ -1823,8 +1828,13 @@ priv fn emit_item_shown(
 /// Both hands of one biped. A skeleton's bow is emitted with its body.
 pub fn emit_held_items(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
     let main: u16 = if ent.entity_type == ENTITY_TYPE_SKELETON && ent.main_item == 801u16 { 0u16 } else { ent.main_item }
-    emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
-        + emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+    let first = verts.len()
+    let q = emit_hand_item(mut verts, mut inds, ent, main, false, reg, sky8, blk8)
+    if reg.entity_foil(ent.foils, FOIL_MAIN, main.to_i32()) { glint_over(mut verts, first, item_glint_tile(main.to_i32())) }
+    let other = verts.len()
+    q += emit_hand_item(mut verts, mut inds, ent, ent.off_item, true, reg, sky8, blk8)
+    if reg.entity_foil(ent.foils, FOIL_OFF, ent.off_item.to_i32()) { glint_over(mut verts, other, item_glint_tile(ent.off_item.to_i32())) }
+    q
 }
 
 pub const ITEM_ID_SHIELD: i32 = 1_162
@@ -1873,12 +1883,17 @@ priv fn emit_item_frame(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteE
         .mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32))
     let sky = if glow { 255u8 } else { sky8 }
     let lit = if glow { 255u8 } else { blk8 }
+    let first = verts.len()
+    let shimmers = reg.entity_foil(ent.foils, FOIL_OWN, ent.item_state.to_i32())
     if tile > 0u32 {
         let pose = held.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-        return q + emit_item_model_generator_mesh(pose, tile, sky, lit, reg, mut verts, mut inds)
+        q += emit_item_model_generator_mesh(pose, tile, sky, lit, reg, mut verts, mut inds)
+    } else {
+        let pose = held.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        q += append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
     }
-    let pose = held.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
-    q + append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
+    if shimmers { glint_over(mut verts, first, TILE_GLINT) }
+    q
 }
 
 // -----------------------------------------------------------------------------

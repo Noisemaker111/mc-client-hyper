@@ -1769,6 +1769,13 @@ pub fn apply_set_entity_data_packet(
             }
             break
         }
+        // `ThrownTrident.ID_FOIL`.
+        if etype == ENTITY_TYPE_TRIDENT && idx == 11u8 && ser == 8 && p1 < payload.len() {
+            let .Ok((on, p2)) = try mc_read_varint(payload, p1) else { break }
+            world.set_entity_foil(eid, if on != 0 { 1u8 << FOIL_OWN } else { 0u8 })
+            cur = p2
+            continue
+        }
         // `FireworkRocketEntity`: what it is attached to (9, an optional id) and whether it was shot at an angle (10).
         if etype == ENTITY_TYPE_FIREWORK_ROCKET && ((idx == 9u8 && ser == 20) || (idx == 10u8 && ser == 8)) && p1 < payload.len() {
             let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
@@ -1785,6 +1792,7 @@ pub fn apply_set_entity_data_packet(
             let .Ok((cnt, p2)) = try mc_read_varint(payload, p1) else { break }
             if cnt > 0 {
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
+                world.set_entity_foil(eid, stack_foils(payload, p1))
                 let st: u16 = if item_id > 0 && item_id < 25_536 { (40_000 + item_id).to_u16() } else { STATE_AIR }
                 world.set_entity_variant(eid, shown_item_count(cnt))
                 world.set_entity_item_state(eid, st)
@@ -1799,6 +1807,7 @@ pub fn apply_set_entity_data_packet(
             if cnt > 0 {
                 let .Ok((item_id, _p3)) = try mc_read_varint(payload, p2) else { break }
                 if item_id > 0 && item_id <= 65_535 {
+                    world.set_entity_foil(eid, stack_foils(payload, p1))
                     world.set_entity_item_state(eid, item_id.to_u16())
                     return true
                 }
@@ -4084,4 +4093,18 @@ pub fn join_mc_world_live(
         fail e
     }
     (world, summary)
+}
+
+/// The shimmer of the stack starting at `at`, as `RemoteEntity.foils` keeps it.
+priv fn stack_foils(payload: [u8], at: u64) -> u8 {
+    if (try mc_read_wire_slot_1211(payload, at)) is .Ok((item, _)) { stack_foil_bit(item, FOIL_OWN) } else { 0u8 }
+}
+
+priv fn VoxelWorld.set_entity_foil(mut world: VoxelWorld, entity_id: i32, foils: u8) {
+    if world.entities.lookup(entity_id) is .Some(ent) {
+        if ent.foils == foils { return }
+        let next = ent
+        next.foils = foils
+        world.upsert_entity(next)
+    }
 }

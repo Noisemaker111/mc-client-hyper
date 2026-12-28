@@ -219,7 +219,10 @@ priv fn draw_item_in_hand(
     if left { disp.tx = -disp.tx; disp.rot_y = -disp.rot_y; disp.rot_z = -disp.rot_z }
     let placed = pose.apply_item_transform(disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
     vm.greedy_quads += if item.item_id == ITEM_ID_TRIDENT {
-        emit_trident_model(mut vm.vertices, mut vm.indices, placed.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32)), sky8, blk8)
+        let first = vm.vertices.len()
+        let q = emit_trident_model(mut vm.vertices, mut vm.indices, placed.mul(Pose4.scaling(1.0f32, -1.0f32, -1.0f32)), sky8, blk8)
+        if reg.has_foil(item) { glint_over(mut vm.vertices, first, TILE_GLINT_TRIDENT) }
+        q
     } else {
         emit_item_shape(mut vm.vertices, mut vm.indices, placed, item, look, sky8, blk8, reg)
     }
@@ -227,11 +230,42 @@ priv fn draw_item_in_hand(
 
 /// The tile of a flat item's quads that shimmer.
 pub const TILE_GLINT: u32 = 4_092u32
+/// The tiles of entity models' quads that shimmer: worn armour and elytra (a 64x32 sheet), a trident (32x32), a
+/// shield (64x64).
+pub const TILE_GLINT_ARMOR: u32 = 4_091u32
+pub const TILE_GLINT_TRIDENT: u32 = 4_090u32
+pub const TILE_GLINT_SHIELD: u32 = 4_089u32
+
+/// Marks every quad from `from` on as shimmering the way `tile` does. A quad on atlas coordinates has no use for its
+/// tile, so it is put on them and its tile says it glints.
+pub fn glint_over(mut verts: Vec<Vertex>, from: u64, tile: u32) {
+    for i in from..verts.len() {
+        let (u, w) = atlas_uv(verts[i])
+        verts[i].u = u
+        verts[i].v = w
+        verts[i].packed_meta = (verts[i].packed_meta & 0xffff_ff9fu32) | UV_MODE_RAW_ATLAS
+        verts[i].tile_id = tile
+    }
+}
+
+/// How an item's own shape shimmers: a trident and a shield are entity models.
+pub fn item_glint_tile(item_id: i32) -> u32 {
+    if item_id == ITEM_ID_SHIELD { TILE_GLINT_SHIELD } else if item_id == ITEM_ID_TRIDENT { TILE_GLINT_TRIDENT } else { TILE_GLINT }
+}
 
 /// The item's own shape at `placed` as the look `look` has it: its flat pictures given thickness, its block model, or what
 /// its block entity renderer draws.
 /// @derived net/minecraft/client/renderer/entity/ItemRenderer.render
 pub fn emit_item_shape(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, placed: Pose4, item: ContainerSlotItem, look: u64, sky8: u8, blk8: u8, reg: BakedRegistry,
+) -> u64 {
+    let first = verts.len()
+    let quads = emit_item_shape_plain(mut verts, mut inds, placed, item, look, sky8, blk8, reg)
+    if reg.has_foil(item) { glint_over(mut verts, first, item_glint_tile(item.item_id)) }
+    quads
+}
+
+priv fn emit_item_shape_plain(
     mut verts: Vec<Vertex>, mut inds: Vec<u32>, placed: Pose4, item: ContainerSlotItem, look: u64, sky8: u8, blk8: u8, reg: BakedRegistry,
 ) -> u64 {
     if item.item_id == ITEM_ID_SHIELD { return emit_shield(mut verts, mut inds, placed, sky8, blk8) }
@@ -248,16 +282,6 @@ pub fn emit_item_shape(
         quads += emit_item_layer(placed, reg.looks[look].layers[i], vertex_tint(tint), blended, sky8, blk8, reg, mut verts, mut inds)
     }
     if quads != 0u64 {
-        if reg.has_foil(item) {
-            // A quad on atlas coordinates has no use for its tile, so it is put on them and its tile says it glints.
-            for i in first..verts.len() {
-                let (u, w) = atlas_uv(verts[i])
-                verts[i].u = u
-                verts[i].v = w
-                verts[i].packed_meta = (verts[i].packed_meta & 0xffff_ff9fu32) | UV_MODE_RAW_ATLAS
-                verts[i].tile_id = TILE_GLINT
-            }
-        }
         return quads
     }
     let state = reg.looks[look].state
