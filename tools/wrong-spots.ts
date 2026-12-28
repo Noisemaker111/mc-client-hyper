@@ -16,8 +16,10 @@ import zlib from "node:zlib";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const PACK = path.join(ROOT, "truth-pack/recordings/stock_1_21_1_fine.pack.gz.b64");
-// The scorer's own: how close a pixel must be, and how many of a spot's.
+// The scorer's own (`wgpu_spy` in truth-pack/score.ts): each GUI pixel is the mean of its 2x2 frame pixels, and a point
+// is hit when that is within NEAR of the recording with an edge of at least EDGE beside it, ENOUGH of a spot's.
 const NEAR = 0.14;
+const EDGE = 16;
 const ENOUGH = 0.45;
 
 type Rgb = [number, number, number];
@@ -87,22 +89,47 @@ function png(file: string) {
   return { out, stride, channels };
 }
 
-function wrong(file: string, cells: Cell[]): Spot[] {
+function guiPixels(file: string) {
   const { out, stride, channels } = png(file);
+  const rgb = new Uint8Array(640 * 360 * 3);
+  const lum = new Uint8Array(640 * 360);
+  for (let y = 0; y < 360; y++)
+    for (let x = 0; x < 640; x++) {
+      const at = y * 2 * stride + x * 2 * channels;
+      const o = (y * 640 + x) * 3;
+      for (let c = 0; c < 3; c++)
+        rgb[o + c] = (out[at + c]! + out[at + channels + c]! + out[at + stride + c]! + out[at + stride + channels + c]!) >> 2;
+      lum[y * 640 + x] = (rgb[o]! * 77 + rgb[o + 1]! * 150 + rgb[o + 2]! * 29) >> 8;
+    }
+  return { rgb, lum };
+}
+
+function edgeBeside(lum: Uint8Array, x: number, y: number): boolean {
+  for (let ny = Math.max(0, y - 1); ny <= Math.min(358, y + 1); ny++)
+    for (let nx = Math.max(0, x - 1); nx <= Math.min(638, x + 1); nx++) {
+      const i = ny * 640 + nx;
+      if (Math.abs(lum[i]! - lum[i + 1]!) >= EDGE || Math.abs(lum[i]! - lum[i + 640]!) >= EDGE) return true;
+    }
+  return false;
+}
+
+function wrong(file: string, cells: Cell[]): Spot[] {
+  const { rgb, lum } = guiPixels(file);
   const bad: Spot[] = [];
   for (const { x, y, points } of cells) {
     const n = points.length / 4;
     const truth: Rgb = [0, 0, 0], ours: Rgb = [0, 0, 0];
     let hit = 0;
     for (let k = 0; k < points.length; k += 4) {
-      const at = (y * 8 + (points[k]! >> 4)) * 2 * stride + (x * 8 + (points[k]! & 15)) * 2 * channels;
+      const gx = x * 8 + (points[k]! & 7), gy = y * 8 + ((points[k]! >> 4) & 7);
+      const o = (gy * 640 + gx) * 3;
       let off = 0;
       for (let c = 0; c < 3; c++) {
         truth[c]! += points[k + 1 + c]! / n;
-        ours[c]! += out[at + c]! / n;
-        off += Math.abs(points[k + 1 + c]! - out[at + c]!);
+        ours[c]! += rgb[o + c]! / n;
+        off += Math.abs(points[k + 1 + c]! - rgb[o + c]!);
       }
-      if (off / 765 <= NEAR) hit++;
+      if (off / 765 <= NEAR && edgeBeside(lum, gx, gy)) hit++;
     }
     if (n > 0 && hit / n < ENOUGH) bad.push({ x, y, truth, ours });
   }
