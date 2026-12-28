@@ -241,6 +241,7 @@ pub struct BakedRegistry {
     /// By item: the colour of its tinted faces, its model's `gui` transform, and its slot icon when it has a shape.
     pub item_tints: Vec<u32> = []
     pub item_gui: Vec<ItemDisplayTransform> = []
+    pub item_front_lit: Vec<bool> = []
     pub item_icons: Vec<Vec<HudVertex>> = []
     /// A bow drawn (three), a crossbow drawn (three), and loaded with an arrow or a rocket.
     pub pull_tiles: Vec<u32> = []
@@ -401,6 +402,7 @@ priv struct RawModel {
     has_elements: bool
     has_ao_set: bool
     ambient_occlusion: bool
+    gui_light: str
 }
 
 pub struct BlockstatePick {
@@ -578,6 +580,7 @@ pub fn parse_raw_model_json(raw: [u8]) -> RawModel {
         has_elements: false,
         has_ao_set: false,
         ambient_occlusion: true,
+        gui_light: "",
     }
     let cur = std.json.Cursor.new(raw)
     loop {
@@ -593,6 +596,8 @@ pub fn parse_raw_model_json(raw: [u8]) -> RawModel {
                 m.has_ao_set = true
                 m.ambient_occlusion = ao
             }
+        } else if fld.key_eq("gui_light") {
+            if (try fld.value.as_str()) is .Ok(light) { m.gui_light = light }
         } else if fld.key_eq("textures") {
             let tcur = fld.value
             loop {
@@ -4682,6 +4687,22 @@ priv fn inherited_display(
     found
 }
 
+/// Whether a model's chain says `gui_light: front`, so a slot lights it like a flat picture.
+/// @derived net/minecraft/client/renderer/block/model/BlockModel.getGuiLight
+priv fn item_front_lit(
+    archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut raw_buf: Vec<u8>,
+    mut cache: Map<str, RawModel>, model: str,
+) -> bool {
+    let cur = model.clone()
+    for _ in 0u64..12u64 {
+        let .Some(rm) = raw_model_load_cached(archive, opts, mut scratch, mut raw_buf, mut cache, cur) else { break }
+        if !rm.gui_light.is_empty() { return rm.gui_light == "front" }
+        if rm.parent.is_empty() || rm.parent.starts_with("builtin/") { break }
+        cur = rm.parent.clone()
+    }
+    false
+}
+
 /// Fills `reg.item_tiles` / `reg.item_blocks` for every item from its `client.jar` model: a chain ending in
 /// `builtin/generated` is its `layerN` textures, anything else is drawn as the same-named block.
 /// @derived net/minecraft/client/resources/model/ModelBakery.loadItemModelAndDependencies
@@ -4721,7 +4742,8 @@ pub fn bake_item_visuals(
             let textures: Map<str, str> = Map.new()
             let generated = false
             let shaped = false
-            let cur = "item/${name}"
+            // A light block with no level of its own is at fifteen, and `light.json` overrides it to that model.
+            let cur = if name == "light" { "item/light_15" } else { "item/${name}" }
             for _ in 0u64..12u64 {
                 let .Some(rm) = raw_model_load_cached(archive, opts, mut scratch, mut raw_buf, mut cache, cur) else { break }
                 for li in 0u64..5u64 {
@@ -4781,6 +4803,7 @@ pub fn bake_item_visuals(
             cur = rm.parent.clone()
         }
         reg.item_grounds.push(ground)
+        reg.item_front_lit.push(item_front_lit(archive, opts, mut scratch, mut raw_buf, mut cache, "item/${names[id]}"))
         reg.item_uses.push(item_use_of(names[id]))
         reg.item_tints.push(item_tint_of(names[id]))
         reg.item_gui.push(inherited_display(archive, opts, mut scratch, mut raw_buf, mut cache, "item/${names[id]}", "gui", "gui"))
