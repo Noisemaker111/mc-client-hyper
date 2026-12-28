@@ -1,0 +1,153 @@
+/// Asks the client's own functions the questions vanilla was asked (truth-pack/numbers) and writes down what they return.
+/// The scorer compiles this file into a copy of the client; it draws nothing and decides nothing.
+namespace voxel_client
+
+priv struct Question {
+    raw: Vec<u8>
+    at: u64
+}
+
+priv fn Question.byte(mut q: Question) -> u8 {
+    let v = q.raw[q.at]
+    q.at += 1u64
+    v
+}
+
+priv fn Question.short(mut q: Question) -> u32 {
+    let v = (q.raw[q.at].to_u32() << 8u32) | q.raw[q.at + 1u64].to_u32()
+    q.at += 2u64
+    v
+}
+
+priv fn Question.int(mut q: Question) -> i32 {
+    let hi = q.short()
+    let lo = q.short()
+    ((hi << 16u32) | lo).to_i32()
+}
+
+/// One quad: four vertices as the mesher made them, then which diagonal splits it.
+priv fn write_quads(mut out: std.bytes.Bytes, mesh: ChunkMesh) {
+    let quads = mesh.vertices.len() / 4u64
+    out.push_u32_le(quads.to_u32())
+    for q in 0u64..quads {
+        for k in 0u64..4u64 {
+            let v = mesh.vertices[q * 4u64 + k]
+            out.push_u32_le(v.x.to_bits())
+            out.push_u32_le(v.y.to_bits())
+            out.push_u32_le(v.z.to_bits())
+            out.push_u32_le(v.u.to_bits())
+            out.push_u32_le(v.v.to_bits())
+            out.push_u32_le(v.tile_id)
+            out.push_u32_le(v.packed_color)
+            out.push_u32_le(v.packed_meta)
+        }
+        let first = mesh.indices[q * 6u64]
+        out.push_u32_le(first & 3u32)
+    }
+}
+
+/// Every quad of every section of every asked world, from `build_section_mesh_job` and `mesh_section_job`.
+priv fn answer_blocks(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let worlds = q.int()
+    for _ in 0..worlds {
+        let name_len = q.byte().to_u64()
+        q.at += name_len
+        let cx = q.int(); let sy = q.int(); let cz = q.int()
+        let nx = q.byte().to_u64(); let ny = q.byte().to_u64(); let nz = q.byte().to_u64()
+        let cells = nx * ny * nz * 4_096u64
+        let states = q.at
+        let light = states + cells * 2u64
+        let biome = light + cells
+        q.at = biome + nx * ny * nz * 64u64
+
+        let sections: Map<SectionKey, Chunk> = Map.new()
+        for iy in 0u64..ny {
+            for iz in 0u64..nz {
+                for ix in 0u64..nx {
+                    let c = Chunk.new_empty()
+                    for y in 0u64..16u64 {
+                        for z in 0u64..16u64 {
+                            for x in 0u64..16u64 {
+                                let i = ((iy * 16u64 + y) * nz * 16u64 + iz * 16u64 + z) * nx * 16u64 + ix * 16u64 + x
+                                let st = (q.raw[states + i * 2u64].to_u32() << 8u32) | q.raw[states + i * 2u64 + 1u64].to_u32()
+                                if st != 0u32 { c.set(x.to_i64(), y.to_i64(), z.to_i64(), st.to_u16()) }
+                                let l = q.raw[light + i]
+                                if l != 0xf0u8 {
+                                    c.set_sky_light(x.to_i64(), y.to_i64(), z.to_i64(), l >> 4u8)
+                                    c.set_block_light(x.to_i64(), y.to_i64(), z.to_i64(), l & 15u8)
+                                }
+                            }
+                        }
+                    }
+                    for y in 0u64..4u64 {
+                        for z in 0u64..4u64 {
+                            for x in 0u64..4u64 {
+                                let i = ((iy * 4u64 + y) * nz * 4u64 + iz * 4u64 + z) * nx * 4u64 + ix * 4u64 + x
+                                c.set_biome_quart(x, y, z, vanilla_biome_kind_for_wire_id(q.raw[biome + i].to_i32()))
+                            }
+                        }
+                    }
+                    sections.insert(SectionKey { cx: cx + ix.to_i32(), sy: sy + iy.to_i32(), cz: cz + iz.to_i32() }, c)
+                }
+            }
+        }
+        out.push_u32_le((nx * ny * nz).to_u32())
+        for iy in 0u64..ny {
+            for iz in 0u64..nz {
+                for ix in 0u64..nx {
+                    let key = SectionKey { cx: cx + ix.to_i32(), sy: sy + iy.to_i32(), cz: cz + iz.to_i32() }
+                    let .Some(job) = build_section_mesh_job(sections, key, false) else { continue }
+                    let m = mesh_section_job(job, reg)
+                    write_quads(mut out, m.opaque)
+                    write_quads(mut out, m.cutout)
+                    write_quads(mut out, m.translucent)
+                }
+            }
+        }
+    }
+}
+
+/// The name of every packed texture, so a tile number can be compared with vanilla's sprite.
+priv fn write_tiles(mut out: std.bytes.Bytes, packer: DynamicAtlasPacker) {
+    out.push_u32_le(packer.tile_cache.len().to_u32())
+    for key in packer.tile_cache.keys_view() {
+        let tile = if packer.tile_cache.lookup(key) is .Some(t) { t.0 } else { 0u32 }
+        out.push_u32_le(tile)
+        out.push_u32_le(key.len().to_u32())
+        out.push_str(key)
+    }
+}
+
+/// How each state was baked: shape, pass, and the flags the mesher decides by.
+priv fn write_models(mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let n = VANILLA_BLOCK_STATE_COUNT
+    out.push_u32_le(n.to_u32())
+    for i in 0u64..n {
+        let m = reg.model_for_state(i.to_u16())
+        out.push_byte(m.shape_kind)
+        out.push_byte(m.render_pass)
+        out.push_byte((if m.is_opaque_occluder { 1u8 } else { 0u8 }) | (if m.is_solid_collider { 2u8 } else { 0u8 }))
+        out.push_byte(m.light_emission)
+    }
+}
+
+/// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
+pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
+    let questions = try { std.sys.Fs.read(args[3u64])? } catch { std.sys.IoError { .. } => return 4u8 }
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { _e => return 5u8 }
+    let scratch = zip.DecodeScratch.new()
+    let raw_buf: Vec<u8> = Vec.with_capacity(8_192u64)
+    let png_buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
+    let reg = build_vanilla_registry_with_packer(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
+    load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
+    let q = Question { raw: questions, at: 0u64 }
+    let out = std.bytes.Bytes.with_capacity(67_108_864u64)
+    write_tiles(mut out, packer)
+    write_models(mut out, reg)
+    if args[2u64] == "blocks" { answer_blocks(mut q, mut out, reg) }
+    try { std.sys.Fs.write(args[4u64], std.bytes.Bytes.into_vec(move out))? } catch { std.sys.IoError { .. } => return 6u8 }
+    0u8
+}
