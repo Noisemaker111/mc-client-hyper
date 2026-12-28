@@ -211,7 +211,7 @@ function sent(run: Run, table: Record<string, string>, name: string): string[] {
       const again = called === "move_player_pos" && place === stood;
       stood = place;
       // Said again: where the player was put counts as said, though it was said before the step began.
-      if (again) { reminded ||= !early; continue; }
+      if (again) { reminded = true; continue; }
     }
     if (early) continue;
     out.push(`sent ${p.state} ${called} ${body}`);
