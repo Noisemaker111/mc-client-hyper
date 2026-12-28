@@ -74,14 +74,14 @@ final class Stage extends ClientLevel {
     /** What the ground is made of, when what falls on it is asked about, and everything that is then thrown up or heard. */
     BlockState floor;
     List<Object[]> fallen;
-    @Override public BlockState getBlockState(BlockPos p) { return floor != null ? p.getY() < ground ? floor : everywhere : p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
+    @Override public BlockState getBlockState(BlockPos p) { return floor != null ? p.getY() < ground - 1 ? Blocks.STONE.defaultBlockState() : p.getY() < ground ? floor : everywhere : p.equals(AT) ? block : particles && p.equals(UNDER) ? under : everywhere; }
     @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { return p.equals(AT) ? held : null; }
     /** What fills all of it, when an eye is asked to look through something. */
     BlockState everywhere = Blocks.AIR.defaultBlockState();
     @Override public FluidState getFluidState(BlockPos p) { return (particles || floor != null ? getBlockState(p) : everywhere).getFluidState(); }
     /** The first free height of every column, when rain is asked about; under it all is ground, over it open sky. */
     Integer ground;
-    @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types t, int x, int z) { return ground == null ? super.getHeight(t, x, z) : ground; }
+    @Override public int getHeight(net.minecraft.world.level.levelgen.Heightmap.Types t, int x, int z) { return ground == null ? super.getHeight(t, x, z) : floor == null || t.isOpaque().test(floor) ? ground : ground - 1; }
     @Override public int getBrightness(LightLayer l, BlockPos p) { return ground != null ? l == LightLayer.SKY ? 15 : 0 : l == LightLayer.SKY ? SKY : BLOCK; }
     @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(BLOCK, SKY - darken); }
     /** Only when particles are what is asked about. */
