@@ -12,7 +12,7 @@ const UNLIT = /^(eyes|energy_swirl|entity_translucent_emissive|beacon_beam|light
 export const SHADED = /^(entity_(?!alpha|shadow|glint)|item_entity|armor_cutout|breeze_wind)/; // the shaders that mix two lights by the normal
 const BLENDED = /translucent|entity_no_outline|^text|breeze_wind|energy_swirl|eyes|beacon_beam|shadow|lightning/;
 
-interface Quad { pos: number[]; look: Float32Array /* 16 points of r g b a, before light */; sky: number; blk: number; seen: boolean; blended: boolean; from: string; texture: string; known: boolean; shade?: number /* how much light its normal takes */; used?: boolean }
+interface Quad { pos: number[]; look: Float32Array /* 16 points of r g b a, before light */; sky: number; blk: number; seen: boolean; blended: boolean; from: string; texture: string; known: boolean; shade?: number /* how much light its normal takes */; used?: boolean; pieces?: Quad[] }
 
 const L0 = unit([0.2, 1, -0.7]), L1 = unit([-0.2, 1, 0.7]);
 function unit(v: number[]) { const n = Math.hypot(v[0]!, v[1]!, v[2]!); return v.map((x) => x / n); }
@@ -59,7 +59,13 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
       if (PLAIN.test(kind)) known.add(what);
       report.wrong(`${name}/${check}`, PLAIN.test(kind) || known.has(what) ? what : `${kind}: ${what}`, thing, `${kind}: ${detail}`);
     };
-    const visible = piled(theirs.filter((q) => q.seen && shimmers(q, theirs))), drawn = piled(own.filter((q) => q.seen));
+    const drawn = piled(own.filter((q) => q.seen)), whole = new Map<Quad, Quad>();
+    // A texture that repeats along one quad is right too as several quads, cut where it starts over: an atlas cannot repeat.
+    const visible = piled(theirs.filter((q) => q.seen && shimmers(q, theirs)).flatMap((q) => {
+      if (!q.pieces || drawn.some((o) => corners(q.pos, o.pos))) return [q];
+      for (const p of q.pieces) whole.set(p, q);
+      return q.pieces.filter((p) => p.seen);
+    }));
     if (visible.length > 0 && drawn.length === 0) {
       for (const check of ["shape", "colour", "light"]) wrong(check, `not drawn at all (${renderer})`, `${visible.length} quads, ours none`);
       continue;
@@ -85,14 +91,14 @@ export function compareDrawn(said: Buffer, ours: Buffer, report: Report, openJar
       if (!again && (Math.abs(t.sky - q.sky) > LIGHT || Math.abs(t.blk - q.blk) > LIGHT)) wrong("light", `light differs (${t.from})`, `sky ${t.sky} block ${t.blk}, ours sky ${Math.round(q.sky)} block ${Math.round(q.blk)}`);
     }
     const at = steps && left.length > 0 ? firstWrong(steps[nthCase]!, theirs, own,
-      (i) => own.some((q) => q.seen && corners(theirs[i]!.pos, q.pos)), (i) => own[i]!.used === true,
+      (i) => (theirs[i]!.pieces ?? [theirs[i]!]).every((t) => own.some((q) => q.seen && corners(t.pos, q.pos))) || own.some((q) => q.seen && corners(theirs[i]!.pos, q.pos)), (i) => own[i]!.used === true,
       (i, pos, k) => { const map = corners(pos, own[k]!.pos, 0.012); return map && difference(theirs[i]!, own[k]!, map); }) : null;
     const spare = drawn.filter((q) => !q.used);
     // A quad that is not where vanilla's is has no colour and no light to praise: those wait for the same cause.
     const untold = new Set(["colour", "light"]);
     const lost = (t: Quad, what: string, detail: string) => { wrong("shape", what, detail); for (const check of untold) if (check === "light" || t.known) { untold.delete(check); wrong(check, what, `cannot be told: ${detail}`); } };
     for (const t of left) {
-      const first = at?.get(theirs.indexOf(t));
+      const first = at?.get(theirs.indexOf(whole.get(t) ?? t));
       if (first) { for (const k of first.ours) own[k]!.used = true; lost(t, first.cause, first.detail); continue; }
       let near: Quad | null = null, by = 1.2;
       for (const q of spare) { if (q.used) continue; const d = apart(t, q); if (d < by) { by = d; near = q; } }
@@ -117,28 +123,57 @@ function vanillaQuads(s: Reader, words: string[], jar: Jar, renderer: string): Q
     const path = texture.startsWith("sprite:") ? `textures/${texture.slice(7)}.png` : texture;
     const picture = (path && (jar.picture(path) ?? jar.picture(path.replace("textures/", "textures/painting/")))) || null;
     const l = looks[0]!, unlit = UNLIT.test(type);
-    const quad: Quad = { pos, look: new Float32Array(64), sky: unlit ? 240 : l.sky, blk: unlit ? 240 : l.blk, seen: false, blended: BLENDED.test(type), from: /glint/.test(type) ? `enchantment glint, ${from}` : from, texture: `${path || "no texture"} (${type})`, known: !/glint/.test(type) && (picture !== null || /^(leash|lightning|dragon_rays)/.test(type)) /* a glint moves with the clock, from wherever its sprite sits in vanilla's atlas */ };
-    const shade = SHADED.test(type) ? Math.min(1, (Math.max(0, dot(L0, normal)) + Math.max(0, dot(L1, normal))) * 0.6 + 0.4) : 1;
-    // OverlayTexture: rows under 8 are the red of being hurt, the others whiten by their column.
-    if (SHADED.test(type)) quad.shade = shade;
-    const red = l.ov < 8, keep = red ? 0.698 : 1 - (l.ou / 15) * 0.75, over = red ? [255, 0, 0] : [255, 255, 255];
-    for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
-      const a = ACROSS[i]!, b = ACROSS[j]!, w = [(1 - a) * (1 - b), a * (1 - b), a * b, (1 - a) * b];
-      let u = 0, v = 0;
-      const c = [0, 0, 0, 0];
-      for (let k = 0; k < 4; k++) {
-        u += uv[k * 2]! * w[k]!; v += uv[k * 2 + 1]! * w[k]!;
-        const col = (looks[k] ?? l).rgba;
-        for (let m = 0; m < 4; m++) c[m]! += ((col >>> (24 - m * 8)) & 255) * w[k]!;
+    const make = (pos: number[], uv: number[]) => {
+      const quad: Quad = { pos, look: new Float32Array(64), sky: unlit ? 240 : l.sky, blk: unlit ? 240 : l.blk, seen: false, blended: BLENDED.test(type), from: /glint/.test(type) ? `enchantment glint, ${from}` : from, texture: `${path || "no texture"} (${type})`, known: !/glint/.test(type) && (picture !== null || /^(leash|lightning|dragon_rays)/.test(type)) /* a glint moves with the clock, from wherever its sprite sits in vanilla's atlas */ };
+      const shade = SHADED.test(type) ? Math.min(1, (Math.max(0, dot(L0, normal)) + Math.max(0, dot(L1, normal))) * 0.6 + 0.4) : 1;
+      // OverlayTexture: rows under 8 are the red of being hurt, the others whiten by their column.
+      if (SHADED.test(type)) quad.shade = shade;
+      const red = l.ov < 8, keep = red ? 0.698 : 1 - (l.ou / 15) * 0.75, over = red ? [255, 0, 0] : [255, 255, 255];
+      for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) {
+        const a = ACROSS[i]!, b = ACROSS[j]!, w = [(1 - a) * (1 - b), a * (1 - b), a * b, (1 - a) * b];
+        let u = 0, v = 0;
+        const c = [0, 0, 0, 0];
+        for (let k = 0; k < 4; k++) {
+          u += uv[k * 2]! * w[k]!; v += uv[k * 2 + 1]! * w[k]!;
+          const col = (looks[k] ?? l).rgba;
+          for (let m = 0; m < 4; m++) c[m]! += ((col >>> (24 - m * 8)) & 255) * w[k]!;
+        }
+        const t = texel(picture, u, v), at = (j * 4 + i) * 4;
+        for (let m = 0; m < 3; m++) quad.look[at + m] = ((t[m]! * c[m]! * shade) / 255) * keep + over[m]! * (1 - keep);
+        quad.look[at + 3] = (t[3]! * c[3]!) / 255;
       }
-      const t = texel(picture, u, v), at = (j * 4 + i) * 4;
-      for (let m = 0; m < 3; m++) quad.look[at + m] = ((t[m]! * c[m]! * shade) / 255) * keep + over[m]! * (1 - keep);
-      quad.look[at + 3] = (t[3]! * c[3]!) / 255;
-    }
-    finish(quad, 0.1);
+      finish(quad, 0.1);
+      return quad;
+    };
+    const quad = make(pos, uv), cut = picture ? repeats(pos, uv) : null;
+    if (cut) quad.pieces = cut.map(([p, t]) => make(p, t));
     out.push(quad);
   }
   return out;
+}
+
+/** The parts of a quad along which its texture starts over, each within one run of it. */
+function repeats(pos: number[], uv: number[]): [number[], number[]][] | null {
+  for (const axis of [0, 1]) for (const [a, b, c, d] of [[0, 1, 2, 3], [1, 2, 3, 0]] as const) { // it runs from side a-d to side b-c
+    const at = (k: number) => uv[k * 2 + axis]!, from = at(a), to = at(b), low = Math.min(from, to), high = Math.max(from, to);
+    if (Math.abs(at(d) - from) > 1e-3 || Math.abs(at(c) - to) > 1e-3) continue;
+    const marks = [low];
+    for (let m = Math.floor(low + 1e-3) + 1; m < high - 1e-3; m++) marks.push(m);
+    marks.push(high);
+    if (marks.length === 2) continue;
+    if (marks.length > 4000) return null;
+    return marks.slice(1).map((end, i) => {
+      const p = [...pos], t = [...uv];
+      for (const [k, near, far, v] of [[a, a, b, marks[i]!], [d, d, c, marks[i]!], [b, a, b, end], [c, d, c, end]] as const) {
+        const share = (v - low) / (high - low), f = to > from ? share : 1 - share;
+        for (let n = 0; n < 3; n++) p[k * 3 + n] = pos[near * 3 + n]! + (pos[far * 3 + n]! - pos[near * 3 + n]!) * f;
+        t[k * 2 + axis] = v - marks[i]! + (marks[i]! - Math.floor(marks[i]! + 1e-3)); // within the one run
+        const other = 1 - axis; t[k * 2 + other] = uv[near * 2 + other]! + (uv[far * 2 + other]! - uv[near * 2 + other]!) * f;
+      }
+      return [p, t];
+    });
+  }
+  return null;
 }
 
 function texel(p: Picture | null, u: number, v: number): ArrayLike<number> {
