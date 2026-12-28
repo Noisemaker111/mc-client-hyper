@@ -753,6 +753,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         }
         run_input_trace_on_conn(mut conn, world, assets.registry, trace_cam, width, height, selected_slot, input_trace_path)
     }
+    let live_teams = team_colours(world, conn.scoreboard)
     conn.close()
 
     // If `--world-dir` was provided and the wire server sent uniform biomes or no `.mca` entities,
@@ -939,7 +940,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         target_hit,
         blocks_broken: local_broken,
         blocks_placed: local_placed,
-    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.icon_mask, false, false, 1.0f32, vig_strength, assets.registry, build_glow_outline(world, assets.registry, cam, width, height, 0.0f32), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), HudMesh { vertices: [], indices: [] })
+    }, got_hp && live_health <= 0.0f32, eye_blk, feet_in_fire, is_scoping, live_mob_effects.icon_mask, false, false, 1.0f32, vig_strength, assets.registry, water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), HudMesh { vertices: [], indices: [] })
 
     // Measure honest multi-frame GPU render time (same 3-pass + sky + clouds + HUD workload).
     let bench_avg_ms: f64 = 0.0
@@ -979,6 +980,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let bgra_buf: Vec<u8> = Vec.filled<u8>(total_readback, 0u8)
 
     let t_render0 = std.sys.Clock.now()
+    let effects = ScreenEffects {}
+    effects.show(assets.effects, 0u32, 0.0f32, upload_glowing(glowing_bodies(world, assets.registry, live_teams, 0.0f32)), width, height)
     let rc = WgpuHost.render_frame(uniforms.view_of(), 0u32, mut bgra_buf.items.slice_mut(0u64, total_readback), aligned_bpr.to_u32())
     let t_render1 = std.sys.Clock.now()
     if rc != 0 {
@@ -1746,7 +1749,7 @@ priv fn run_interactive_window_client(
         hud.sleep_ticks = eye_clock.sleep_ticks
         hud.portal_intensity = if queasy { 0.0f32 } else { swirl }
         hud.nausea = if queasy { swirl * (1.0f32 - distortion) } else { 0.0f32 }
-        let under = upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, scoping, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
+        let under = upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, scoping, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
 
         eye_clock.advance(now, is_water_state(eye_blk))
         let bolts: Vec<i32> = []
@@ -1772,7 +1775,8 @@ priv fn run_interactive_window_client(
         frame.cloud_shift = cloud_shift
         frame.atmo.shadow_strength = 0.0f32
         let uni = frame_uniforms(cam, moment, frame, anim_time_sec)
-        screen_effects.show(assets.effects, through, blur, cur_w, cur_h)
+        let glowing = upload_glowing(glowing_bodies(world, assets.registry, team_colours(world, conn.scoreboard), anim_time_sec))
+        screen_effects.show(assets.effects, through, blur, glowing, cur_w, cur_h)
         let prc = if puppet.on { 0 } else { WgpuHost.present_window(uni.view_of(), under) }
         if prc != 0 { write_line("error: present_window failed ($prc)"); conn.close(); return 22u8 }
         if puppet.on {

@@ -69,4 +69,24 @@ export const STEPS: Record<string, Step> = {
     ticks: 40,
     during: [[5, "damage {u} 1000"]],
   },
+  smelt: {
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "setblock 0 -59 2 minecraft:furnace[facing=north]{Items:[{Slot:0b,id:\"minecraft:raw_iron\",count:2},{Slot:1b,id:\"minecraft:coal\",count:1}]}"],
+    press: [[2, "click:key.use"], [230, "click:key.escape"]], ticks: 240,
+  },
+  farm: {
+    setup: ["tp {u} 0.5 -60 0.5 0 60", "setblock 0 -61 1 minecraft:farmland", "item replace entity {u} hotbar.0 with minecraft:wheat_seeds 4", "item replace entity {u} hotbar.1 with minecraft:bone_meal 4"],
+    press: [[1, "click:key.hotbar.1"], [4, "click:key.use"], [14, "click:key.hotbar.2"], [18, "click:key.use"]], ticks: 35,
+  },
+  enchant: {
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "setblock 0 -59 2 minecraft:enchanting_table"],
+    press: [[2, "click:key.use"], [20, "click:key.escape"]], ticks: 35,
+  },
+  brew: {
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "setblock 0 -59 2 minecraft:brewing_stand"],
+    press: [[2, "click:key.use"], [20, "click:key.escape"]], ticks: 35,
+  },
+  anvil: {
+    setup: ["tp {u} 0.5 -60 0.5 0 0", "setblock 0 -59 2 minecraft:anvil"],
+    press: [[2, "click:key.use"], [20, "click:key.escape"]], ticks: 35,
+  },
 };

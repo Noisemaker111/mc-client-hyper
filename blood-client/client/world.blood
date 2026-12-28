@@ -13,6 +13,8 @@ pub const VIEWMODEL_GPU_SLOT: u32 = 4_088u32
 pub const BEAM_GPU_SLOT: u32 = 4_089u32
 pub const WORLD_BORDER_GPU_SLOT: u32 = 4_090u32
 /// The depth-only patches in boats, drawn before the water.
+/// The glowing entities, drawn only into `entity_outline`'s own picture.
+pub const GLOWING_GPU_SLOT: u32 = 4_082u32
 pub const WATER_MASK_GPU_SLOT: u32 = 4_083u32
 
 /// 2D chunk column coordinate `(chunk_x, chunk_z)`.
@@ -355,6 +357,8 @@ pub struct VoxelWorld {
     pub next_gpu_slot: u32
     pub entities: Map<i32, RemoteEntity>
     pub entity_names: Map<i32, str>
+    /// Each entity's own id as commands write it, which is its name on a team.
+    pub entity_ids: Map<i32, str> = Map.new()
     /// `LivingEntity` health (metadata 9) and max health (attribute 16) of other entities, and which
     /// mounts wear a saddle: what the HUD shows while riding one.
     pub entity_health: Map<i32, f32>
@@ -604,6 +608,7 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.next_gpu_slot = 1u32
     world.entities = Map.new()
     world.entity_names = Map.new()
+    world.entity_ids = Map.new()
     world.entity_texts = Map.new()
     world.displays = Map.new()
     world.hooks = Map.new()
@@ -1390,6 +1395,7 @@ pub fn VoxelWorld.set_entity_name(mut world: VoxelWorld, entity_id: i32, name: s
 
 pub fn VoxelWorld.remove_entity(mut world: VoxelWorld, entity_id: i32) {
     let _ = world.entity_names.remove(entity_id)
+    let _ = world.entity_ids.remove(entity_id)
     let _ = world.entity_texts.remove(entity_id)
     let _ = world.displays.remove(entity_id)
     let _ = world.hooks.remove(entity_id)
@@ -1726,7 +1732,7 @@ pub fn VoxelWorld.cull_visible_slots_3pass(
     (visible_chunks, op_cnt, cut_cnt, tr_cnt)
 }
 
-priv fn upload_or_clear_slot(slot: u32, mesh: ChunkMesh) needs { WgpuHost } {
+pub fn upload_or_clear_slot(slot: u32, mesh: ChunkMesh) needs { WgpuHost } {
     if mesh.indices.len() == 0u64 {
         let _ = WgpuHost.clear_mesh_slot(slot)
     } else {

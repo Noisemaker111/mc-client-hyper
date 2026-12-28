@@ -1,0 +1,40 @@
+namespace voxel_client
+
+test "a glowing mob is outlined in its team's colour, over whatever stands before it" {
+    let world = VoxelWorld.new()
+    let conn_board = Scoreboard {}
+    let id = "00000000-0000-0001-0000-000000000009"
+    world.upsert_entity(RemoteEntity { entity_id: 9, entity_type: ENTITY_TYPE_ZOMBIE, x: 0.0, y: 64.0, z: 5.0, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: 0x80u8 })
+    world.entity_ids.insert(9, id.clone())
+    let said: Vec<u8> = [1u8, 97u8, 0u8, 8u8, 0u8, 1u8, 97u8, 0u8, 1u8, 97u8, 1u8, 97u8, 12u8, 8u8, 0u8, 0u8, 8u8, 0u8, 0u8, 1u8, 36u8]
+    for b in std.bytes.of_str(id) { said.push(b) }
+    conn_board.apply(S2C_SET_PLAYER_TEAM, said.view_of())
+    let colours = team_colours(world, conn_board)
+    assert colours.lookup(9) == chat_formatting_rgb(99u8)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, WgpuHost } {
+        let .Some(jar_path) = discover_mc_1211_jar("") else { return }
+        let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+        let (w, h) = (256u32, 144u32)
+        assert init_wgpu_renderer(w, h) == 0
+        assert WgpuHost.upload_atlas(assets.atlas_img.pixels.view_of(), assets.atlas_img.w, assets.atlas_img.h) == 0
+        let cam = Camera.from_angles(math.Vec3.new(0.0f32, 65.0f32, 0.0f32), 0.0f32, 0.0f32, w, h)
+        let noon = SkyMoment.clear_noon()
+        let uni = frame_uniforms(cam, noon, frame_sky(cam, noon), 0.0f32)
+        let effects = ScreenEffects {}
+        for glows in [false, true] {
+            let mesh = glowing_bodies(world, assets.registry, colours, 0.0f32)
+            assert mesh.indices.len() > 0u64
+            effects.show(assets.effects, 0u32, 0.0f32, upload_glowing(mesh) && glows, w, h)
+            let bgra: Vec<u8> = Vec.filled<u8>(1_024u64 * h.to_u64(), 0u8)
+            assert WgpuHost.render_frame(uni.view_of(), 0u32, mut bgra.items.slice_mut(0u64, bgra.len()), 1_024u32) == 0
+            // Its edges are of the team's red, its middle only itself, here the sky it is not drawn over.
+            let red = 0u32
+            for i in 0u64..bgra.len() / 4u64 { if bgra[i * 4u64 + 2u64] > 180u8 && bgra[i * 4u64] < 130u8 && bgra[i * 4u64 + 1u64] < 130u8 { red += 1u32 } }
+            assert (red > 100u32) == glows
+            let middle = (h.to_u64() / 2u64 * w.to_u64() + w.to_u64() / 2u64) * 4u64
+            assert bgra[middle] > bgra[middle + 2u64]
+        }
+        assert WgpuHost.shutdown() == 0
+    }
+}
