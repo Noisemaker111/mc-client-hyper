@@ -1,0 +1,47 @@
+namespace voxel_client
+
+test "every breaker's crack is kept, the furthest one is drawn, and a silent one goes after 400 ticks" {
+    let assets = make_test_assets()
+    let world = VoxelWorld.new()
+    for x in [0i32, 5] { let _ = world.set_block(x, 64, 0, STATE_STONE) }
+    world.set_crack(1, 0, 64, 0, 2)
+    world.set_crack(2, 5, 64, 0, 4)
+    world.set_crack(3, 0, 64, 0, 7)
+    world.set_crack(4, 100, 64, 0, 7)
+    let shown = world.shown_cracks([0.0, 64.0, 0.0])
+    assert shown.len() == 2u64 && shown[0u64].stage == 7 && shown[1u64].stage == 4
+    assert build_cracks_mesh(world, assets.registry, shown).indices.len() == 72u64
+    world.set_crack(2, 6, 64, 0, 1)
+    world.set_crack(3, 0, 64, 0, -1)
+    assert world.shown_cracks([0.0, 64.0, 0.0]).len() == 2u64 && world.cracks.len() == 3u64
+    for _ in 0..420 { world.tick_cracks() }
+    assert world.cracks.is_empty()
+}
+
+test "a stair is outlined by its own edges, a torch cracks on its own sides, and a border closes in" {
+    let assets = make_test_assets()
+    let world = VoxelWorld.new()
+    let edges: Vec<f32> = []
+    let _ = world.set_block(8, 65, 8, STATE_STONE)
+    outline_edges(world, assets.registry, 8, 65, 8, mut edges)
+    assert edges.len() == 72u64
+    // A stair has eighteen: nine corners seen from either side, joined by nine more.
+    edges.clear()
+    let _ = world.set_block(8, 65, 8, 2874u16)
+    outline_edges(world, assets.registry, 8, 65, 8, mut edges)
+    assert edges.len() == 108u64
+    let _ = world.set_block(8, 65, 8, STATE_STONE)
+    let whole: Vec<f32> = []
+    crack_corners(world, assets.registry, 8, 65, 8, mut whole)
+    assert whole.len() == 120u64
+    let _ = world.set_block(9, 65, 8, STATE_STONE)
+    let beside: Vec<f32> = []
+    crack_corners(world, assets.registry, 8, 65, 8, mut beside)
+    assert beside.len() == 100u64
+    let told = CombatSyncState.new()
+    told.border_goes_to(100.0, 50.0, 1000.0)
+    told.step_border(500.0)
+    assert told.border_half_size == 37.5 && told.border_now().goes == -1 && told.border_sides()[0u64] == -37.5
+    told.step_border(500.0)
+    assert told.border_half_size == 25.0 && told.border_now().goes == 0
+}

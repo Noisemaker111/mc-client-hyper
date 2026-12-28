@@ -533,6 +533,8 @@ pub struct SectionMeshJob {
     pub biomes: Vec<u8>
     /// Hand out a model's faces side by side, as vanilla does.
     pub by_side: bool = false
+    /// The models of blocks and nothing else: not the water they stand in, nor the book on a lectern.
+    pub model_only: bool = false
     /// Fast graphics: leaves let nothing be seen through them.
     pub solid_leaves: bool = false
     /// Smooth lighting off: every face takes one light and no shade from what stands around it.
@@ -1141,7 +1143,7 @@ priv fn append_single_block(
 /// and the darkening of corners are those of the blocks around `at`, and which of its models it has is picked at `start`. What is see-through goes on `layers`.
 /// @derived net/minecraft/client/renderer/block/ModelBlockRenderer.tesselateBlock
 pub fn append_world_block_model(
-    mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry, state: u16, at: (i32, i32, i32), to: (i32, i32, i32), off: (f32, f32, f32), start: (i32, i32, i32),
+    mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry, state: u16, at: (i32, i32, i32), to: (i32, i32, i32), off: (f32, f32, f32), start: (i32, i32, i32), model_only: bool = false,
 ) {
     let cell = (floor_mod_16(at.0), floor_mod_16(at.1), floor_mod_16(at.2))
     let key = SectionKey { cx: floor_div_16(at.0), sy: floor_div_16(at.1), cz: floor_div_16(at.2) }
@@ -1149,6 +1151,7 @@ pub fn append_world_block_model(
     let chunk = Chunk.new_empty()
     chunk.set(first.0, first.1, first.2, state)
     let job = SectionMeshJob.alone(chunk)
+    job.model_only = model_only
     job.key = SectionKey { cx: floor_div_16(start.0), sy: floor_div_16(start.1), cz: floor_div_16(start.2) }
     job.blend = world.video.blend.to_i64()
     // A block falls down one column, so its tint is the same where it let go.
@@ -1769,7 +1772,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
         }
     }
 
-    let (fluid_op_raw, fluid_op_quads, fluid_tr_raw, fluid_tr_quads) = mesh_section_fluids(job, reg, mut op_verts, mut op_inds, mut tr_verts, mut tr_inds)
+    let (fluid_op_raw, fluid_op_quads, fluid_tr_raw, fluid_tr_quads) = if job.model_only { (0u64, 0u64, 0u64, 0u64) } else { mesh_section_fluids(job, reg, mut op_verts, mut op_inds, mut tr_verts, mut tr_inds) }
     op_raw += fluid_op_raw; op_quads += fluid_op_quads
     tr_raw += fluid_tr_raw; tr_quads += fluid_tr_quads
 
@@ -1798,7 +1801,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 let wz_o = wz + off_z
 
                 if m.shape_kind == SHAPE_ELEMENTS {
-                    if reg.lectern_base > 0u16 && raw_st >= reg.lectern_base && raw_st < reg.lectern_base + 16u16 && (raw_st - reg.lectern_base) % 4u16 < 2u16 {
+                    if !job.model_only && reg.lectern_base > 0u16 && raw_st >= reg.lectern_base && raw_st < reg.lectern_base + 16u16 && (raw_st - reg.lectern_base) % 4u16 < 2u16 {
                         let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
                         // `facing` order north, south, west, east; `yRot` of `facing.getClockWise()`.
                         let yaws: [f32; 4] = [270.0f32, 90.0f32, 180.0f32, 0.0f32]
