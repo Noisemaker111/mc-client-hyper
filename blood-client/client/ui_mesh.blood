@@ -116,7 +116,7 @@ priv fn ui_is_container_screen(name: str) -> bool {
 
 /// Runs the clicks and wheel turns of `acts` on the menus, from `screen`. `.None` once one does
 /// something this function cannot show yet (a setting changing, a key, typing, leaving the menus).
-priv fn ui_menu_after(screen: str, words: [str], acts: [UiAct], in_world: bool, reg: BakedRegistry, mut turned: Vec<str>) -> Option<(str, i32)> {
+priv fn ui_menu_after(screen: str, words: [str], acts: [UiAct], in_world: bool, reg: BakedRegistry, mut turned: Vec<str>, mut focus: UiFocus) -> Option<(str, i32)> {
     let (gui_w, gui_h) = ((UI_WIDTH / 2u32).to_i32(), (UI_HEIGHT / 2u32).to_i32())
     let name = screen.clone()
     let scroll: i32 = 0
@@ -127,6 +127,9 @@ priv fn ui_menu_after(screen: str, words: [str], acts: [UiAct], in_world: bool, 
             scroll = menu_scrolled(name, scroll, act.by, gui_h)
         } else if act.kind == 0u8 {
             let (action, opens) = menu_click(widgets.view_of(), act.x, act.y)
+            focus_press(widgets.view_of(), mut focus, act.x, act.y)
+            // A screen newly shown has nothing focused.
+            if action == ACTION_OPEN || action == ACTION_DONE { focus = UiFocus {} }
             if action == ACTION_OPEN { name = opens; scroll = 0 }
             else if action == ACTION_DONE { name = menu_parent(name, in_world); scroll = 0 }
             else if action == ACTION_TURN && (is_world_setup_screen(name) || is_block_editor(name) || is_book_screen(name) || !options_title_key(name).is_empty()) { turned.push(opens) }
@@ -156,10 +159,12 @@ pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
     let (gui_w, gui_h) = ((UI_WIDTH / 2u32).to_i32(), (UI_HEIGHT / 2u32).to_i32())
     if q.packets.len() == 0u64 {
         let turned: Vec<str> = []
+        let focus = UiFocus {}
         if ui_refused(q) { turned.push(ANSWERED_NO.clone()) }
-        let .Some((name, scroll)) = ui_menu_after(q.screen, q.words.view_of(), q.acts.view_of(), false, reg, mut turned) else { return .None }
+        let .Some((name, scroll)) = ui_menu_after(q.screen, q.words.view_of(), q.acts.view_of(), false, reg, mut turned, mut focus) else { return .None }
         let .Some(widgets) = menu_widgets(name, q.words.view_of(), gui_w, gui_h, scroll, reg, VideoOptions {}, turned.clone()) else { return .None }
         let mesh = HudMesh { vertices: [], indices: [] }
+        focus_show(mut widgets, focus)
         draw_menu(mut mesh, name, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, false, reg)
         return .Some(mesh)
     }
@@ -167,12 +172,13 @@ pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
     let menu: str = ""
     let scroll: i32 = 0
     let turned: Vec<str> = []
+    let focus = UiFocus {}
     if ui_refused(q) { turned.push(ANSWERED_NO.clone()) }
     if is_world_menu(q.screen) {
-        let .Some((name, at)) = ui_menu_after(q.screen, q.words.view_of(), q.acts.view_of(), true, reg, mut turned) else { return .None }
+        let .Some((name, at)) = ui_menu_after(q.screen, q.words.view_of(), q.acts.view_of(), true, reg, mut turned, mut focus) else { return .None }
         menu = name
         scroll = at
-    } else if q.acts.len() > 0u64 && !(ui_is_container_screen(q.screen) || q.screen == "InventoryScreen") {
+    } else if q.acts.len() > 0u64 && !(q.screen.is_empty() || ui_is_container_screen(q.screen) || q.screen == "InventoryScreen") {
         return .None
     }
 
@@ -199,6 +205,7 @@ pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
     }
     if !menu.is_empty() {
         if menu_widgets(menu, q.words.view_of(), gui_w, gui_h, scroll, reg, VideoOptions {}, turned.clone()) is .Some(widgets) {
+            focus_show(mut widgets, focus)
             draw_menu(mut mesh, menu, widgets.view_of(), UI_WIDTH, UI_HEIGHT, q.mouse_x, q.mouse_y, true, reg)
         }
     }
