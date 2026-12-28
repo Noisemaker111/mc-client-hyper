@@ -10,6 +10,27 @@ pub const POSE_CROUCHING: u8 = 5u8
 
 priv const TURN: f32 = 0.017453292f32
 
+pub const HEARD_AMBIENT: u8 = 8u8
+pub const HEARD_PLAYERS: u8 = 7u8
+
+priv const C2S_MOVED: u8 = 26u8
+priv const C2S_MOVED_AND_TURNED: u8 = 27u8
+priv const C2S_TURNED: u8 = 28u8
+priv const C2S_LANDED: u8 = 29u8
+priv const C2S_FLIES: u8 = 35u8
+priv const C2S_COMMAND: u8 = 37u8
+
+/// What moving gives off, for the rest of the game to play, draw, change and send.
+pub enum MoverGave {
+    Sound { name: str, source: u8, at: [f64; 3], volume: f32, pitch: f32 }
+    /// One that goes on by itself, heard wherever the player is.
+    Starts { name: str, volume: f32, pitch: f32 }
+    Particle { name: str, state: u16, at: [f64; 3], v: [f64; 3] }
+    Block { at: [i32; 3], state: u16 }
+    /// A packet's number and body.
+    Packet { bytes: Vec<u8> }
+}
+
 /// The keys held this tick.
 /// @derived net/minecraft/client/player/Input
 @derive(Copy)
@@ -56,11 +77,21 @@ pub struct MoveTraits {
     pub auto_jump: bool = false
     /// The Nether's lava pulls three times as hard.
     pub ultrawarm: bool = false
+    /// The server says this player burns.
+    pub burning: bool = false
+    pub rained_on: bool = false
+    pub queasy: bool = false
+    pub breathes_water: bool = false
+    pub invulnerable: bool = false
+    pub oxygen_bonus: f64 = 0.0
+    pub safe_fall: f64 = 3.0
+    pub fall_damage: f64 = 1.0
+    pub burning_time: f64 = 1.0
 }
 
 /// @derived net/minecraft/client/player/LocalPlayer & net/minecraft/world/entity/player/Player & net/minecraft/world/entity/LivingEntity & net/minecraft/world/entity/Entity
-@derive(Copy)
 pub struct Mover {
+    pub id: i32
     pub at: [f64; 3]
     pub v: [f64; 3]
     pub yaw: f32
@@ -108,10 +139,53 @@ pub struct Mover {
     /// What pistons have pushed this player along each axis this tick.
     pub pushed: [f64; 3]
     pub traits: MoveTraits
+    pub gave: Vec<MoverGave>
+    pub dice: JavaRandom
+    /// The world's own dice, that some blocks roll.
+    pub world_dice: JavaRandom
+    /// Ticks lived.
+    pub age: i32
+    pub from: [f64; 3]
+    pub burned: i32
+    pub was_burning: bool
+    pub was_gliding: bool
+    pub air: i32
+    /// How far walked: `walked` swings the view, `paced` counts to the next step's sound.
+    pub walked: f32
+    pub paced: f32
+    pub next_pace: f32
+    pub bob: f32
+    /// Where the arms lag to, up and down and across.
+    pub arm_pitch: f32
+    pub arm_yaw: f32
+    pub swim_was: f32
+    pub swim: f32
+    pub water_sight: i32
+    /// 0 none, 1 the Nether's, 2 the End's.
+    pub portal: u8
+    pub in_portal: bool
+    pub spin: f32
+    pub chimed: i32
+    pub chime: f32
+    pub sent: MoverSent
+}
+
+/// What the server was last told.
+/// @derived net/minecraft/client/player/LocalPlayer.sendPosition
+@derive(Copy)
+pub struct MoverSent {
+    pub at: [f64; 3]
+    pub yaw: f32
+    pub pitch: f32
+    pub on_ground: bool
+    pub sneaks: bool
+    pub sprints: bool
+    pub quiet: i32
 }
 
 pub fn Mover.new(at: [f64; 3]) -> Mover {
     Mover {
+        id: 0,
         at,
         v: [0.0; 3],
         yaw: 0.0f32,
@@ -151,6 +225,30 @@ pub fn Mover.new(at: [f64; 3]) -> Mover {
         hop_wait: 0,
         pushed: [0.0; 3],
         traits: MoveTraits {},
+        gave: [],
+        dice: JavaRandom.seeded(0u64),
+        world_dice: JavaRandom.seeded(1u64),
+        age: 0,
+        from: at,
+        burned: -20,
+        was_burning: false,
+        was_gliding: false,
+        air: 300,
+        walked: 0.0f32,
+        paced: 0.0f32,
+        next_pace: 1.0f32,
+        bob: 0.0f32,
+        arm_pitch: 0.0f32,
+        arm_yaw: 0.0f32,
+        swim_was: 0.0f32,
+        swim: 0.0f32,
+        water_sight: 0,
+        portal: 0u8,
+        in_portal: false,
+        spin: 0.0f32,
+        chimed: 0,
+        chime: 0.0f32,
+        sent: MoverSent { at: [0.0; 3], yaw: 0.0f32, pitch: 0.0f32, on_ground: false, sneaks: false, sprints: false, quiet: 0 },
     }
 }
 
@@ -185,10 +283,35 @@ priv fn box_in_pose(at: [f64; 3], pose: u8, scale: f32) -> MoveBox {
     MoveBox { lo: [at[0u64] - half, at[1u64], at[2u64] - half], hi: [at[0u64] + half, at[1u64] + (pose_height(pose) * scale).to_f64(), at[2u64] + half] }
 }
 
+/// Any flag that changes before a glide is known of starts its wind.
+/// @derived net/minecraft/client/player/LocalPlayer.onSyncedDataUpdated
+priv fn Mover.flags_changed(mut m: Mover) {
+    if m.gliding && !m.was_gliding { m.gave.push(.Starts { name: "item.elytra.flying", volume: 0.1f32, pitch: 1.0f32 }) }
+}
+
+priv fn Mover.set_swimming(mut m: Mover, on: bool) {
+    let changed = m.swimming != on
+    m.swimming = on
+    if changed { m.flags_changed() }
+}
+
+/// @derived net/minecraft/client/player/LocalPlayer.playSound
+priv fn Mover.sound(mut m: Mover, name: str, volume: f32, pitch: f32) {
+    let at = m.at
+    m.gave.push(.Sound { name: name.clone(), source: HEARD_PLAYERS, at, volume, pitch })
+}
+
+/// @derived net/minecraft/client/multiplayer/ClientLevel.addParticle
+priv fn Mover.particle(mut m: Mover, name: str, state: u16, at: [f64; 3], v: [f64; 3]) {
+    m.gave.push(.Particle { name: name.clone(), state, at, v })
+}
+
 /// Starts or ends a sprint.
 /// @derived net/minecraft/world/entity/LivingEntity.setSprinting
 pub fn Mover.sprint(mut m: Mover, on: bool) {
+    let changed = m.sprinting != on
     m.sprinting = on
+    if changed { m.flags_changed() }
     m.sped = on
 }
 
@@ -248,6 +371,7 @@ priv fn Mover.speed(m: Mover) -> f32 {
     std.f64.max(0.0, std.f64.min(1_024.0, v)).to_f32()
 }
 
+/// @derived net/minecraft/world/entity/LivingEntity.maxUpStep
 priv fn Mover.step_height(m: Mover) -> f32 { m.traits.step_height.to_f32() }
 
 /// @derived net/minecraft/world/entity/Entity.calculateViewVector
@@ -302,8 +426,124 @@ priv fn feel_fluid<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, fluid: 
 
 /// @derived net/minecraft/world/entity/Entity.updateInWaterStateAndDoWaterCurrentPushing
 priv fn feel_water<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
-    m.in_water = feel_fluid(mut m, place, room, 1u8, 0.014)
-    if m.in_water { m.fall = 0.0f32 }
+    let wet = feel_fluid(mut m, place, room, 1u8, 0.014)
+    if wet {
+        if !m.in_water && m.started && !m.traits.ghost { splash(mut m) }
+        m.fall = 0.0f32
+        m.burned = 0
+    }
+    m.in_water = wet
+}
+
+/// How hard a body goes through water, for how loud it is.
+priv fn Mover.stir(m: Mover, by: f32) -> f32 {
+    let fifth = (0.2f32).to_f64()
+    let v = std.f64.sqrt(m.v[0u64] * m.v[0u64] * fifth + m.v[1u64] * m.v[1u64] + m.v[2u64] * m.v[2u64] * fifth).to_f32() * by
+    if v < 1.0f32 { v } else { 1.0f32 }
+}
+
+priv fn Mover.wobble(mut m: Mover) -> f32 {
+    let a = m.dice.next_f32()
+    1.0f32 + (a - m.dice.next_f32()) * 0.4f32
+}
+
+/// @derived net/minecraft/world/entity/Entity.doWaterSplashEffect
+/// @derived net/minecraft/world/entity/player/Player.doWaterSplashEffect
+priv fn splash(mut m: Mover) {
+    let loud = m.stir(0.2f32)
+    let pitch = m.wobble()
+    m.sound(if loud < 0.25f32 { "entity.player.splash" } else { "entity.player.splash.high_speed" }, loud, pitch)
+    let y = (floor_int(m.at[1u64]).to_f32() + 1.0f32).to_f64()
+    let wide = m.width()
+    let v = m.v
+    for kind in 0u8..2u8 {
+        let i: i32 = 0
+        while i.to_f32() < 1.0f32 + wide * 20.0f32 {
+            let dx = (m.dice.next_f64() * 2.0 - 1.0) * wide.to_f64()
+            let dz = (m.dice.next_f64() * 2.0 - 1.0) * wide.to_f64()
+            let at: [f64; 3] = [m.at[0u64] + dx, y, m.at[2u64] + dz]
+            if kind == 0u8 {
+                let down = m.dice.next_f64() * (0.2f32).to_f64()
+                m.particle("bubble", 0u16, at, [v[0u64], v[1u64] - down, v[2u64]])
+            } else {
+                m.particle("splash", 0u16, at, v)
+            }
+            i += 1
+        }
+    }
+}
+
+/// Chips of the block run over.
+/// @derived net/minecraft/world/entity/Entity.spawnSprintParticle
+priv fn kick_up<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
+    let under = block_under(m, place, room, 0.2f32)
+    let state = place.state_at(under[0u64], under[1u64], under[2u64])
+    if room.kind(state).flags & MOVES_UNSEEN != 0u32 { return }
+    let here = m.block_at()
+    let wide = m.width().to_f64()
+    let x = m.at[0u64] + (m.dice.next_f64() - 0.5) * wide
+    let z = m.at[2u64] + (m.dice.next_f64() - 0.5) * wide
+    if here[0u64] != under[0u64] { x = std.f64.max(under[0u64].to_f64(), std.f64.min(under[0u64].to_f64() + 1.0, x)) }
+    if here[2u64] != under[2u64] { z = std.f64.max(under[2u64].to_f64(), std.f64.min(under[2u64].to_f64() + 1.0, z)) }
+    let v = m.v
+    let y = m.at[1u64] + 0.1
+    m.particle("block", state, [x, y, z], [v[0u64] * -4.0, 1.5, v[2u64] * -4.0])
+}
+
+/// @derived net/minecraft/world/entity/LivingEntity.decreaseAirSupply
+/// @derived net/minecraft/world/entity/LivingEntity.baseTick
+priv fn breathe<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
+    let eyes = m.at[1u64] + m.eye_height().to_f64()
+    let does = kind_at(place, room, [floor_int(m.at[0u64]), floor_int(eyes), floor_int(m.at[2u64])]).does
+    if !m.eyes_in_water || does == DOES_BUBBLES_UP || does == DOES_BUBBLES_DOWN {
+        if m.air < 300 { m.air = std.num.min(m.air + 4, 300) }
+        return
+    }
+    if m.traits.breathes_water || m.traits.invulnerable { return }
+    let spared = m.traits.oxygen_bonus > 0.0 && m.dice.next_f64() >= 1.0 / (m.traits.oxygen_bonus + 1.0)
+    if !spared { m.air -= 1 }
+    if m.air != -20 { return }
+    m.air = 0
+    let v = m.v
+    for _ in 0..8 {
+        let by: [f64; 3] = [0.0; 3]
+        for a in 0u64..3u64 {
+            let first = m.dice.next_f64()
+            by[a] = first - m.dice.next_f64()
+        }
+        let at: [f64; 3] = [m.at[0u64] + by[0u64], m.at[1u64] + by[1u64], m.at[2u64] + by[2u64]]
+        m.particle("bubble", 0u16, at, v)
+    }
+}
+
+/// How far the view swims in a portal, or from nausea.
+/// @derived net/minecraft/client/player/LocalPlayer.handleConfusionTransitionEffect
+priv fn swim_view(mut m: Mover) {
+    let by = 0.0f32
+    if m.portal == 1u8 && m.in_portal {
+        if m.spin == 0.0f32 {
+            let pitch = m.dice.next_f32() * 0.4f32 + 0.8f32
+            m.gave.push(.Starts { name: "block.portal.trigger", volume: 0.25f32, pitch })
+        }
+        by = 0.0125f32
+        m.in_portal = false
+    } else if m.traits.queasy {
+        by = 0.006666667f32
+    } else if m.spin > 0.0f32 {
+        by = -0.05f32
+    }
+    m.spin = std.f32.max(0.0f32, std.f32.min(1.0f32, m.spin + by))
+}
+
+/// How clear it is under water, by how long the eyes have been there.
+/// @derived net/minecraft/client/player/LocalPlayer.getWaterVision
+pub fn Mover.water_vision(m: Mover) -> f32 {
+    if !m.eyes_in_water { return 0.0f32 }
+    let t = m.water_sight.to_f32()
+    if t >= 600.0f32 { return 1.0f32 }
+    let soon = std.f32.min(t / 100.0f32, 1.0f32)
+    let late = if t < 100.0f32 { 0.0f32 } else { std.f32.min((t - 100.0f32) / 500.0f32, 1.0f32) }
+    soon * 0.6f32 + late * 0.39999998f32
 }
 
 priv fn Mover.in_lava(m: Mover) -> bool { m.started && m.lava_depth > 0.0 }
@@ -317,7 +557,11 @@ priv fn Mover.goes_slowly(m: Mover) -> bool { m.crouching || (m.pose == POSE_SWI
 
 /// What fluids are about, and whether this player swims.
 /// @derived net/minecraft/world/entity/Entity.baseTick
+/// @derived net/minecraft/world/entity/player/Player.updateSwimming
+/// @derived net/minecraft/world/entity/Entity.updateSwimming
+/// @derived net/minecraft/world/entity/Entity.lavaHurt
 priv fn base_tick<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
+    if m.sprinting && !m.flying && !m.in_water && !m.traits.ghost && !m.crouching && !m.in_lava() { kick_up(mut m, place, room) }
     m.in_powder_snow = false
     m.water_depth = 0.0
     m.lava_depth = 0.0
@@ -328,14 +572,19 @@ priv fn base_tick<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     let k = kind_at(place, room, at)
     m.eyes_in_water = k.fluid == 1u8 && (at[1u64].to_f32() + fluid_top(place, room, k, at[0u64], at[1u64], at[2u64])).to_f64() > eyes
     if m.flying {
-        m.swimming = false
+        m.set_swimming(false)
     } else if m.swims() {
-        m.swimming = m.sprinting && m.in_water
+        let on = m.sprinting && m.in_water
+        m.set_swimming(on)
     } else {
-        m.swimming = m.sprinting && m.under_water && kind_at(place, room, m.block_at()).fluid == 1u8
+        let on = m.sprinting && m.under_water && kind_at(place, room, m.block_at()).fluid == 1u8
+        m.set_swimming(on)
     }
+    // Lava's own fire is put out again in the same tick: only the server burns anyone.
+    m.burned = 0
     if m.in_lava() { m.fall = m.fall * 0.5f32 }
     m.started = true
+    breathe(mut m, place, room)
 }
 
 /// Out of a block the body stands in, toward the nearest side that is open.
@@ -374,17 +623,87 @@ priv fn buried_at<P: MovePlace>(m: Mover, place: P, room: MoveRoom, x: i32, z: i
 
 /// One tick of a player's own moving with these keys held.
 /// @derived net/minecraft/client/player/LocalPlayer.tick & net/minecraft/world/entity/player/Player.tick
+/// @derived net/minecraft/world/entity/player/Player.tick
+/// @derived net/minecraft/world/entity/Entity.tick
 pub fn tick_mover<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: MoveKeys) {
+    m.from = m.at
+    m.age += 1
     if !place.loaded(floor_int(m.at[0u64]), floor_int(m.at[2u64])) { return }
     if m.traits.ghost { m.on_ground = false; m.held_by = .None; m.held_by_none = false }
+    let was_under = m.under_water
     m.under_water = m.eyes_in_water
+    if was_under != m.under_water && !m.traits.ghost {
+        let at = m.at
+        m.gave.push(.Sound { name: if was_under { "ambient.underwater.exit" } else { "ambient.underwater.enter" }, source: HEARD_AMBIENT, at, volume: 1.0f32, pitch: 1.0f32 })
+        if !was_under { m.gave.push(.Starts { name: "ambient.underwater.loop", volume: 1.0f32, pitch: 1.0f32 }) }
+    }
     base_tick(mut m, place, room)
+    m.swim_was = m.swim
+    m.swim = if m.pose == POSE_SWIMMING { std.f32.min(1.0f32, m.swim + 0.09f32) } else { std.f32.max(0.0f32, m.swim - 0.09f32) }
     think(mut m, place, room, keys)
     m.scale = m.traits.size()
     m.at[0u64] = std.f64.max(-29_999_999.0, std.f64.min(29_999_999.0, m.at[0u64]))
     m.at[2u64] = std.f64.max(-29_999_999.0, std.f64.min(29_999_999.0, m.at[2u64]))
     take_pose(mut m, place, room)
+    tell_server(mut m)
     m.hops = m.traits.auto_jump
+}
+
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerCommandPacket
+priv fn Mover.command(mut m: Mover, what: u8) {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_byte(C2S_COMMAND)
+    mc_write_varint(mut b, m.id)
+    b.push_byte(what)
+    b.push_byte(0u8)
+    m.gave.push(.Packet { bytes: std.bytes.Bytes.into_vec(move b) })
+}
+
+/// @derived net/minecraft/client/player/LocalPlayer.onUpdateAbilities
+priv fn Mover.tell_flying(mut m: Mover) {
+    let on = m.flying
+    m.gave.push(.Packet { bytes: [C2S_FLIES, if on { 2u8 } else { 0u8 }] })
+}
+
+/// Where this player is now, in as few packets as say what changed.
+/// @derived net/minecraft/client/player/LocalPlayer.sendPosition
+/// @derived net/minecraft/client/player/LocalPlayer.sendIsSprintingIfNeeded
+/// @derived net/minecraft/network/protocol/game/ServerboundMovePlayerPacket
+priv fn tell_server(mut m: Mover) {
+    if m.sprinting != m.sent.sprints {
+        m.command(if m.sprinting { 3u8 } else { 4u8 })
+        m.sent.sprints = m.sprinting
+    }
+    if m.keys.sneak != m.sent.sneaks {
+        m.command(if m.keys.sneak { 0u8 } else { 1u8 })
+        m.sent.sneaks = m.keys.sneak
+    }
+    let dx = m.at[0u64] - m.sent.at[0u64]
+    let dy = m.at[1u64] - m.sent.at[1u64]
+    let dz = m.at[2u64] - m.sent.at[2u64]
+    m.sent.quiet += 1
+    let moved = dx * dx + dy * dy + dz * dz > 0.0002 * 0.0002 || m.sent.quiet >= 20
+    let turned = (m.yaw - m.sent.yaw).to_f64() != 0.0 || (m.pitch - m.sent.pitch).to_f64() != 0.0
+    if moved || turned || m.sent.on_ground != m.on_ground {
+        let b = std.bytes.Bytes.with_capacity(34u64)
+        b.push_byte(if moved && turned { C2S_MOVED_AND_TURNED } else if moved { C2S_MOVED } else if turned { C2S_TURNED } else { C2S_LANDED })
+        if moved { for a in 0u64..3u64 { mc_write_f64_be(mut b, m.at[a]) } }
+        if turned {
+            mc_write_f32_be(mut b, m.yaw)
+            mc_write_f32_be(mut b, m.pitch)
+        }
+        b.push_byte(if m.on_ground { 1u8 } else { 0u8 })
+        m.gave.push(.Packet { bytes: std.bytes.Bytes.into_vec(move b) })
+    }
+    if moved {
+        m.sent.at = m.at
+        m.sent.quiet = 0
+    }
+    if turned {
+        m.sent.yaw = m.yaw
+        m.sent.pitch = m.pitch
+    }
+    m.sent.on_ground = m.on_ground
 }
 
 /// @derived net/minecraft/world/entity/player/Player.updatePlayerPose
@@ -396,8 +715,12 @@ priv fn take_pose<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
 
 /// What the keys ask for this tick.
 /// @derived net/minecraft/client/player/LocalPlayer.aiStep
+/// @derived net/minecraft/world/entity/player/Player.aiStep
+/// @derived net/minecraft/client/player/KeyboardInput.tick
+/// @derived net/minecraft/client/player/KeyboardInput.calculateImpulse
 priv fn think<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: MoveKeys) {
     if m.sprint_window > 0 { m.sprint_window -= 1 }
+    swim_view(mut m)
     let jumped = m.keys.jump
     let sneaked = m.keys.sneak
     let went = m.impulse_starts_sprint()
@@ -449,6 +772,7 @@ priv fn think<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: MoveKe
             if !m.flying {
                 m.flying = true
                 toggled = true
+                m.tell_flying()
             }
         } else if !jumped && m.keys.jump && !hopping {
             if m.fly_window == 0 {
@@ -457,33 +781,55 @@ priv fn think<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, keys: MoveKe
                 m.flying = !m.flying
                 if m.flying && m.on_ground { leap(mut m, place, room) }
                 toggled = true
+                m.tell_flying()
                 m.fly_window = 0
             }
         }
     }
     if m.keys.jump && !toggled && !jumped && !m.flying && !on_climbable(m, place, room) {
-        if m.traits.elytra && !m.on_ground && !m.gliding && !m.in_water && m.traits.levitation < 0 { m.gliding = true }
+        if m.traits.elytra && !m.on_ground && !m.gliding && !m.in_water && m.traits.levitation < 0 {
+            m.gliding = true
+            m.flags_changed()
+            m.command(8u8)
+        }
     }
+    m.was_gliding = m.gliding
     if m.in_water && keys.sneak && !m.flying { m.v[1u64] += (-0.04f32).to_f64() }
+    m.water_sight = if m.eyes_in_water { std.num.min(m.water_sight + (if m.traits.ghost { 10 } else { 1 }), 600) } else { std.num.max(m.water_sight - 10, 0) }
     if m.flying {
         let way: i32 = (if keys.sneak { -1i32 } else { 0i32 }) + (if m.keys.jump { 1i32 } else { 0i32 })
         if way != 0 { m.v[1u64] += (way.to_f32() * m.traits.wing_speed * 3.0f32).to_f64() }
     }
     if m.fly_window > 0 { m.fly_window -= 1 }
     live(mut m, place, room)
-    if m.on_ground && m.flying && !m.traits.always_flies { m.flying = false }
+    let pace = if m.on_ground && !m.swims() { std.f32.min(0.1f32, std.f64.sqrt(m.v[0u64] * m.v[0u64] + m.v[2u64] * m.v[2u64]).to_f32()) } else { 0.0f32 }
+    m.bob = m.bob + (pace - m.bob) * 0.4f32
+    // Each shoulder rolls for its parrot to speak, with or without one there; the world's dice are the same after.
+    for _ in 0..2 { let _ = m.world_dice.below(200u64) }
+    if m.on_ground && m.flying && !m.traits.always_flies {
+        m.flying = false
+        m.tell_flying()
+    }
 }
 
 /// @derived net/minecraft/client/player/LocalPlayer.hasEnoughImpulseToStartSprinting
 priv fn Mover.impulse_starts_sprint(m: Mover) -> bool { if m.under_water { m.key_ahead > 0.00001f32 } else { m.key_ahead.to_f64() >= 0.8 } }
 
 /// @derived net/minecraft/world/entity/LivingEntity.aiStep
+/// @derived net/minecraft/client/player/LocalPlayer.serverAiStep
+/// @derived net/minecraft/world/entity/player/Player.serverAiStep
+/// @derived net/minecraft/world/entity/LivingEntity.serverAiStep
+/// @derived net/minecraft/world/entity/LivingEntity.updateFallFlying
+/// @derived net/minecraft/world/entity/LivingEntity.jumpInLiquid
+/// @derived net/minecraft/world/entity/LivingEntity.goDownInWater
 priv fn live<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     if m.jump_wait > 0 { m.jump_wait -= 1 }
     for a in 0u64..3u64 { if std.f64.abs(m.v[a]) < 0.003 { m.v[a] = 0.0 } }
     m.sideways = m.key_left
     m.ahead = m.key_ahead
     m.jumping = m.keys.jump
+    m.arm_pitch = m.arm_pitch + (m.pitch - m.arm_pitch) * 0.5f32
+    m.arm_yaw = m.arm_yaw + (m.yaw - m.arm_yaw) * 0.5f32
     if m.jumping && !m.flying {
         let lava = m.in_lava()
         let deep = if lava { m.lava_depth } else { m.water_depth }
@@ -506,6 +852,8 @@ priv fn live<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.jumpFromGround
+/// @derived net/minecraft/world/entity/player/Player.jumpFromGround
+/// @derived net/minecraft/world/entity/LivingEntity.getJumpPower
 priv fn leap<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     let factor = jump_factor(m, place, room)
     let boost = if m.traits.jump_boost >= 0 { 0.1f32 * (m.traits.jump_boost.to_f32() + 1.0f32) } else { 0.0f32 }
@@ -535,11 +883,15 @@ priv fn travel<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     travel_through(mut m, place, room)
     m.v[1u64] = up * 0.6
     m.fall = 0.0f32
-    m.gliding = false
+    if m.gliding {
+        m.gliding = false
+        m.flags_changed()
+    }
 }
 
 /// The way the keys push, turned to where the player faces.
 /// @derived net/minecraft/world/entity/Entity.moveRelative
+/// @derived net/minecraft/world/entity/Entity.getInputVector
 priv fn Mover.push_ahead(mut m: Mover, by: f32) {
     let x = m.sideways.to_f64()
     let z = m.ahead.to_f64()
@@ -573,6 +925,11 @@ priv fn climb_bank<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, from_y:
 }
 
 /// @derived net/minecraft/world/entity/LivingEntity.travel
+/// @derived net/minecraft/world/entity/player/Player.getFlyingSpeed
+/// @derived net/minecraft/world/entity/LivingEntity.getFrictionInfluencedSpeed
+/// @derived net/minecraft/world/entity/LivingEntity.handleRelativeFrictionAndCalculateMovement
+/// @derived net/minecraft/world/entity/LivingEntity.handleOnClimbable
+/// @derived net/minecraft/world/entity/Entity.getGravity
 priv fn travel_through<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     let gravity = m.traits.gravity
     let falling = m.v[1u64] <= 0.0
@@ -772,6 +1129,7 @@ priv fn find_support<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, got: 
 
 /// One move, and all that touching things on the way does. `own` is a move of this player's own, that sneaking holds back.
 /// @derived net/minecraft/world/entity/Entity.move
+/// @derived net/minecraft/client/player/LocalPlayer.move
 pub fn go<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, by: [f64; 3], own: bool) {
     let x = m.at[0u64]
     let z = m.at[2u64]
@@ -877,11 +1235,19 @@ priv fn boxes_cross(a: MoveBox, b: MoveBox) -> bool {
 }
 
 /// @derived net/minecraft/world/entity/Entity.move
+/// @derived net/minecraft/world/level/block/BedBlock.updateEntityAfterFallOn
+/// @derived net/minecraft/world/level/block/SlimeBlock.updateEntityAfterFallOn
+/// @derived net/minecraft/world/level/block/SlimeBlock.stepOn
+/// @derived net/minecraft/world/level/block/MagmaBlock.stepOn
+/// @derived net/minecraft/world/level/block/SculkSensorBlock.stepOn
+/// @derived net/minecraft/world/level/block/SculkShriekerBlock.stepOn
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.stepOn
 priv fn shift<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, by: [f64; 3], own: bool) {
     if m.traits.ghost {
         for a in 0u64..3u64 { m.at[a] += by[a] }
         return
     }
+    m.was_burning = m.on_fire()
     let want = by
     if m.stuck[0u64] * m.stuck[0u64] + m.stuck[1u64] * m.stuck[1u64] + m.stuck[2u64] * m.stuck[2u64] > 0.0000001 {
         for a in 0u64..3u64 { want[a] = want[a] * m.stuck[a] }
@@ -905,7 +1271,12 @@ priv fn shift<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, by: [f64; 3]
     let under = block_under(m, place, room, 0.2f32)
     let k = kind_at(place, room, under)
     if !m.in_water { feel_water(mut m, place, room) }
-    if m.on_ground { m.fall = 0.0f32 } else if got[1u64] < 0.0 { m.fall -= got[1u64].to_f32() }
+    if m.on_ground {
+        if m.fall > 0.0f32 { land_on(mut m, place, room, k, under) }
+        m.fall = 0.0f32
+    } else if got[1u64] < 0.0 {
+        m.fall -= got[1u64].to_f32()
+    }
     if hit_x { m.v[0u64] = 0.0 }
     if hit_z { m.v[2u64] = 0.0 }
     if want[1u64] != got[1u64] {
@@ -923,13 +1294,174 @@ priv fn shift<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, by: [f64; 3]
             m.v[2u64] = m.v[2u64] * slow
         }
     }
+    if m.on_ground && !m.keys.sneak && (k.does == DOES_REDSTONE_ORE || k.does == DOES_LIT_REDSTONE_ORE) { light_ore(mut m, place, room, k, under) }
+    if !m.flying && !(m.on_ground && m.keys.sneak) { pace_on(mut m, place, room, want, got, under, k) }
     touch_blocks(mut m, place, room)
     let slow = speed_factor(m, place, room).to_f64()
     m.v[0u64] = m.v[0u64] * slow
     m.v[2u64] = m.v[2u64] * slow
+    put_out(mut m, place, room)
+}
+
+/// Whether the blocks a box is in can be asked for: within the world's height, its chunks here.
+/// @derived net/minecraft/world/level/LevelReader.hasChunksAt
+priv fn known_around<P: MovePlace>(place: P, room: MoveRoom, b: MoveBox) -> bool {
+    if floor_int(b.hi[1u64]) < room.floor || floor_int(b.lo[1u64]) >= room.ceiling { return false }
+    for x in [floor_int(b.lo[0u64]), floor_int(b.hi[0u64])] { for z in [floor_int(b.lo[2u64]), floor_int(b.hi[2u64])] { if !place.loaded(x, z) { return false } } }
+    true
+}
+
+/// @derived net/minecraft/world/entity/player/Player.setRemainingFireTicks
+priv fn Mover.burn_for(mut m: Mover, ticks: i32) { m.burned = if m.traits.invulnerable { std.num.min(ticks, 1) } else { ticks } }
+
+/// @derived net/minecraft/world/entity/LivingEntity.igniteForTicks
+priv fn Mover.ignite(mut m: Mover, ticks: i32) {
+    let lasts = ceil_int(ticks.to_f64() * m.traits.burning_time)
+    if m.burned < lasts { m.burn_for(lasts) }
+}
+
+/// @derived net/minecraft/world/entity/Entity.isOnFire
+priv fn Mover.on_fire(m: Mover) -> bool { m.burned > 0 || m.traits.burning }
+
+/// Fire goes out with a hiss in water, rain, bubbles or powder snow.
+/// @derived net/minecraft/world/entity/Entity.playEntityOnFireExtinguishedSound
+priv fn put_out<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
+    let does = kind_at(place, room, m.block_at()).does
+    let wet = m.in_powder_snow || m.in_water || m.traits.rained_on || does == DOES_BUBBLES_UP || does == DOES_BUBBLES_DOWN
+    let b = m.box_now().grown(-0.000001)
+    let near = false
+    if known_around(place, room, b) { for x in floor_int(b.lo[0u64])..=floor_int(b.hi[0u64]) { for y in floor_int(b.lo[1u64])..=floor_int(b.hi[1u64]) { for z in floor_int(b.lo[2u64])..=floor_int(b.hi[2u64]) {
+        if room.kind(place.state_at(x, y, z)).flags & MOVES_BURNS != 0u32 { near = true }
+    } } } }
+    if !near {
+        if m.burned <= 0 { m.burn_for(-20) }
+        if m.was_burning && wet {
+            let a = m.dice.next_f32()
+            let pitch = 1.6f32 + (a - m.dice.next_f32()) * 0.4f32
+            m.sound("entity.generic.extinguish_fire", 0.7f32, pitch)
+        }
+    }
+    if m.on_fire() && wet { m.burn_for(-20) }
+}
+
+/// What a fall of this far sounds like, by how much it hurts; whether it does.
+/// @derived net/minecraft/world/entity/LivingEntity.causeFallDamage
+/// @derived net/minecraft/world/entity/LivingEntity.calculateFallDamage
+priv fn hurt_by_fall<P: MovePlace>(mut m: Mover, place: P, fell: f32, share: f32) -> bool {
+    if m.traits.may_fly { return false }
+    let hurts = ceil_int(((fell - m.traits.safe_fall.to_f32()) * share).to_f64() * m.traits.fall_damage)
+    if hurts <= 0 { return false }
+    m.sound(if hurts > 4 { "entity.player.big_fall" } else { "entity.player.small_fall" }, 1.0f32, 1.0f32)
+    let state = place.state_at(floor_int(m.at[0u64]), floor_int(m.at[1u64] - (0.2f32).to_f64()), floor_int(m.at[2u64]))
+    if !is_air_state(state) {
+        let s = block_sounds(state)
+        m.sound(SOUND_EVENT_NAMES[s.fall.to_u64()], s.volume * 0.5f32, s.pitch * 0.75f32)
+    }
+    true
+}
+
+/// A block fallen on.
+/// @derived net/minecraft/world/level/block/Block.fallOn
+/// @derived net/minecraft/world/level/block/BedBlock.fallOn
+/// @derived net/minecraft/world/level/block/HayBlock.fallOn
+/// @derived net/minecraft/world/level/block/HoneyBlock.fallOn
+/// @derived net/minecraft/world/level/block/PointedDripstoneBlock.fallOn
+/// @derived net/minecraft/world/level/block/PowderSnowBlock.fallOn
+/// @derived net/minecraft/world/level/block/SlimeBlock.fallOn
+/// Farmland and turtle eggs only mind where the server runs.
+/// @derived net/minecraft/world/level/block/FarmBlock.fallOn
+/// @derived net/minecraft/world/level/block/TurtleEggBlock.fallOn
+priv fn land_on<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, k: MoveKind, under: [i32; 3]) {
+    let fell = m.fall
+    if k.does == DOES_POWDER_SNOW {
+        if fell.to_f64() >= 4.0 { m.sound(if fell.to_f64() < 7.0 { "entity.player.small_fall" } else { "entity.player.big_fall" }, 1.0f32, 1.0f32) }
+    } else if k.does == DOES_HONEY {
+        m.sound("block.honey_block.slide", 1.0f32, 1.0f32)
+        if hurt_by_fall(mut m, place, fell, 0.2f32) {
+            let s = block_sounds(place.state_at(under[0u64], under[1u64], under[2u64]))
+            m.sound(SOUND_EVENT_NAMES[s.fall.to_u64()], s.volume * 0.5f32, s.pitch * 0.75f32)
+        }
+    } else if k.does == DOES_SPIKE {
+        let _ = hurt_by_fall(mut m, place, fell + 2.0f32, 2.0f32)
+    } else {
+        let share = if k.does == DOES_HAY { 0.2f32 } else if k.does == DOES_SLIME && !m.keys.sneak { 0.0f32 } else { 1.0f32 }
+        let _ = hurt_by_fall(mut m, place, if k.does == DOES_BED { fell * 0.5f32 } else { fell }, share)
+    }
+}
+
+/// Redstone ore walked on sparks, and lights up before the server says so.
+/// @derived net/minecraft/world/level/block/RedStoneOreBlock.stepOn
+priv fn light_ore<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, k: MoveKind, at: [i32; 3]) {
+    let ways: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]]
+    for w in 0u64..6u64 {
+        let way = ways[w]
+        if kind_at(place, room, [at[0u64] + way[0u64], at[1u64] + way[1u64], at[2u64] + way[2u64]]).flags & MOVES_HIDES_ALL != 0u32 { continue }
+        let from: [f64; 3] = [0.0; 3]
+        for a in 0u64..3u64 { from[a] = at[a].to_f64() + (if way[a] != 0 { 0.5 + 0.5625 * way[a].to_f64() } else { m.world_dice.next_f32().to_f64() }) }
+        m.particle("dust", 0u16, from, [0.0; 3])
+    }
+    if k.does == DOES_REDSTONE_ORE { m.gave.push(.Block { at, state: place.state_at(at[0u64], at[1u64], at[2u64]) - 1u16 }) }
+}
+
+/// @derived net/minecraft/world/entity/Entity.waterSwimSound
+priv fn swim_sound(mut m: Mover) {
+    let loud = m.stir(0.35f32)
+    let pitch = m.wobble()
+    m.sound("entity.player.swim", loud, pitch)
+}
+
+/// Counts what was walked, and sounds each step of it.
+/// @derived net/minecraft/world/entity/Entity.move
+/// @derived net/minecraft/world/entity/Entity.vibrationAndSoundEffectsFromBlock
+priv fn pace_on<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, want: [f64; 3], got: [f64; 3], under: [i32; 3], k: MoveKind) {
+    let on = block_under(m, place, room, 0.00001f32)
+    let feet = kind_at(place, room, on)
+    let up = if feet.flags & MOVES_CLIMBABLE != 0u32 || feet.does == DOES_POWDER_SNOW { got[1u64] } else { 0.0 }
+    m.walked = m.walked + std.f64.sqrt(got[0u64] * got[0u64] + got[2u64] * got[2u64]).to_f32() * 0.6f32
+    m.paced = m.paced + std.f64.sqrt(got[0u64] * got[0u64] + up * up + got[2u64] * got[2u64]).to_f32() * 0.6f32
+    if !(m.paced > m.next_pace) || feet.flags & MOVES_AIR != 0u32 { return }
+    let stepped = steps_on(m, k, want)
+    if stepped { step_sound(mut m, place, room, under, k) }
+    if on != under && steps_on(m, feet, want) { stepped = true }
+    if stepped || m.in_water { m.next_pace = (m.paced.to_i32() + 1).to_f32() }
+    if !stepped && m.in_water { swim_sound(mut m) }
+}
+
+priv fn steps_on(m: Mover, k: MoveKind, want: [f64; 3]) -> bool {
+    if k.flags & MOVES_AIR != 0u32 { return false }
+    (m.on_ground || k.flags & MOVES_CLIMBABLE != 0u32 || k.does == DOES_POWDER_SNOW || (m.crouching && want[1u64] == 0.0)) && !m.swims()
+}
+
+/// @derived net/minecraft/world/entity/player/Player.playStepSound
+/// @derived net/minecraft/world/entity/Entity.playStepSound
+/// @derived net/minecraft/world/entity/Entity.playAmethystStepSound
+priv fn step_sound<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, under: [i32; 3], k: MoveKind) {
+    let own = block_sounds(place.state_at(under[0u64], under[1u64], under[2u64]))
+    let above = place.state_at(under[0u64], under[1u64] + 1, under[2u64])
+    let flags = room.kind(above).flags
+    if m.in_water {
+        swim_sound(mut m)
+        m.sound(SOUND_EVENT_NAMES[own.step.to_u64()], own.volume * 0.05f32, own.pitch * 0.8f32)
+    } else if flags & (MOVES_STEP_INSIDE | MOVES_STEP_BOTH) != 0u32 {
+        let s = block_sounds(above)
+        m.sound(SOUND_EVENT_NAMES[s.step.to_u64()], s.volume * 0.15f32, s.pitch)
+        if flags & MOVES_STEP_BOTH != 0u32 { m.sound(SOUND_EVENT_NAMES[own.step.to_u64()], own.volume * 0.05f32, own.pitch * 0.8f32) }
+    } else {
+        m.sound(SOUND_EVENT_NAMES[own.step.to_u64()], own.volume * 0.15f32, own.pitch)
+    }
+    if k.flags & MOVES_CHIMES != 0u32 && m.age >= m.chimed + 20 {
+        m.chime = m.chime * std.f64.pow(0.997, (m.age - m.chimed).to_f64()).to_f32()
+        m.chime = std.f32.min(1.0f32, m.chime + 0.07f32)
+        let pitch = 0.5f32 + m.chime * m.dice.next_f32() * 1.2f32
+        let loud = 0.1f32 + m.chime * 1.2f32
+        m.sound("block.amethyst_block.chime", loud, pitch)
+        m.chimed = m.age
+    }
 }
 
 /// @derived net/minecraft/world/entity/player/Player.getBlockSpeedFactor
+/// @derived net/minecraft/world/entity/LivingEntity.getBlockSpeedFactor
+/// @derived net/minecraft/world/entity/Entity.getBlockSpeedFactor
 priv fn speed_factor<P: MovePlace>(m: Mover, place: P, room: MoveRoom) -> f32 {
     if m.flying || m.gliding { return 1.0f32 }
     let here = kind_at(place, room, m.block_at())
@@ -939,6 +1471,7 @@ priv fn speed_factor<P: MovePlace>(m: Mover, place: P, room: MoveRoom) -> f32 {
 }
 
 /// @derived net/minecraft/world/entity/Entity.makeStuckInBlock
+/// @derived net/minecraft/world/entity/player/Player.makeStuckInBlock
 priv fn Mover.catch(mut m: Mover, by: [f64; 3]) {
     if m.flying { return }
     m.fall = 0.0f32
@@ -947,22 +1480,63 @@ priv fn Mover.catch(mut m: Mover, by: [f64; 3]) {
 
 /// What each block the body is in does to it.
 /// @derived net/minecraft/world/entity/Entity.checkInsideBlocks
+/// @derived net/minecraft/world/entity/Entity.onAboveBubbleCol
+/// @derived net/minecraft/world/entity/Entity.onInsideBubbleColumn
+/// @derived net/minecraft/world/level/block/BaseFireBlock.entityInside
+/// @derived net/minecraft/world/level/block/HoneyBlock.entityInside
+/// @derived net/minecraft/world/level/block/PowderSnowBlock.entityInside
+/// @derived net/minecraft/world/level/block/SweetBerryBushBlock.entityInside
+/// @derived net/minecraft/world/level/block/WebBlock.entityInside
+/// @derived net/minecraft/world/level/block/LavaCauldronBlock.entityInside
+/// The rest only do something where the server runs; asked on a client, they do nothing.
+/// @derived net/minecraft/world/level/block/BasePressurePlateBlock.entityInside
+/// @derived net/minecraft/world/level/block/BigDripleafBlock.entityInside
+/// @derived net/minecraft/world/level/block/ButtonBlock.entityInside
+/// @derived net/minecraft/world/level/block/CactusBlock.entityInside
+/// @derived net/minecraft/world/level/block/CampfireBlock.entityInside
+/// @derived net/minecraft/world/level/block/CropBlock.entityInside
+/// @derived net/minecraft/world/level/block/DetectorRailBlock.entityInside
+/// @derived net/minecraft/world/level/block/EndGatewayBlock.entityInside
+/// @derived net/minecraft/world/level/block/EndPortalBlock.entityInside
+/// @derived net/minecraft/world/level/block/FrogspawnBlock.entityInside
+/// @derived net/minecraft/world/level/block/HopperBlock.entityInside
+/// @derived net/minecraft/world/level/block/LayeredCauldronBlock.entityInside
+/// @derived net/minecraft/world/level/block/PitcherCropBlock.entityInside
+/// @derived net/minecraft/world/level/block/TripWireBlock.entityInside
+/// @derived net/minecraft/world/level/block/WaterlilyBlock.entityInside
+/// @derived net/minecraft/world/level/block/WitherRoseBlock.entityInside
 priv fn touch_blocks<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom) {
     let b = m.box_now().grown(-0.0000001)
-    if floor_int(b.hi[1u64]) < room.floor || floor_int(b.lo[1u64]) >= room.ceiling { return }
-    for x in [floor_int(b.lo[0u64]), floor_int(b.hi[0u64])] { for z in [floor_int(b.lo[2u64]), floor_int(b.hi[2u64])] { if !place.loaded(x, z) { return } } }
+    if !known_around(place, room, b) { return }
     let at_state = kind_at(place, room, m.block_at())
     for x in floor_int(b.lo[0u64])..=floor_int(b.hi[0u64]) {
         for y in floor_int(b.lo[1u64])..=floor_int(b.hi[1u64]) {
             for z in floor_int(b.lo[2u64])..=floor_int(b.hi[2u64]) {
-                let does = room.kind(place.state_at(x, y, z)).does
+                let k = room.kind(place.state_at(x, y, z))
+                let does = k.does
                 if does == DOES_WEB {
                     m.catch(if m.traits.weaving { [0.5, 0.25, 0.5] } else { [0.25, (0.05f32).to_f64(), 0.25] })
                 } else if does == DOES_BERRIES {
                     m.catch([(0.8f32).to_f64(), 0.75, (0.8f32).to_f64()])
                 } else if does == DOES_POWDER_SNOW {
-                    if at_state.does == DOES_POWDER_SNOW { m.catch([(0.9f32).to_f64(), 1.5, (0.9f32).to_f64()]) }
+                    if at_state.does == DOES_POWDER_SNOW { 
+                        m.catch([(0.9f32).to_f64(), 1.5, (0.9f32).to_f64()])
+                        if (m.from[0u64] != m.at[0u64] || m.from[2u64] != m.at[2u64]) && m.world_dice.bits(1u64) != 0u64 {
+                            let dx = ((m.world_dice.next_f32() * 2.0f32 + -1.0f32) * 0.083333336f32).to_f64()
+                            let dz = ((m.world_dice.next_f32() * 2.0f32 + -1.0f32) * 0.083333336f32).to_f64()
+                            let at: [f64; 3] = [m.at[0u64], (y + 1).to_f64(), m.at[2u64]]
+                            m.particle("snowflake", 0u16, at, [dx, (0.05f32).to_f64(), dz])
+                        }
+                    }
                     m.in_powder_snow = true
+                } else if does == DOES_NETHER_PORTAL {
+                    m.portal = 1u8
+                    m.in_portal = true
+                } else if k.flags & MOVES_BURNS != 0u32 && k.fluid == 0u8 {
+                    m.burn_for(m.burned + 1)
+                    if m.burned == 0 { m.ignite(160) }
+                } else if does == DOES_LAVA_CAULDRON {
+                    if m.at[1u64] < y.to_f64() + 0.9375 && m.box_now().hi[1u64] > y.to_f64() + 0.25 { m.ignite(300) }
                 } else if does == DOES_HONEY {
                     slide_down_honey(mut m, x, y, z)
                 } else if does == DOES_BUBBLES_UP || does == DOES_BUBBLES_DOWN {
@@ -988,4 +1562,5 @@ priv fn slide_down_honey(mut m: Mover, x: i32, y: i32, z: i32) {
     let slow = if m.v[1u64] < -0.13 { -0.05 / m.v[1u64] } else { 1.0 }
     m.v = [m.v[0u64] * slow, -0.05, m.v[2u64] * slow]
     m.fall = 0.0f32
+    if m.world_dice.below(5u64) == 0u64 { m.sound("block.honey_block.slide", 1.0f32, 1.0f32) }
 }
