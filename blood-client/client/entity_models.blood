@@ -341,7 +341,7 @@ priv fn carry_shoulders(layer: u64, mut poses: Vec<ModelPose>, turn: f32) {
 
 /// `AllayModel.setupAnim` for a hovering allay: the body bobs, the arms sway and the wings beat.
 /// @derived net/minecraft/client/model/AllayModel.setupAnim
-priv fn pose_allay(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, head_x: f32, head_y: f32) {
+priv fn pose_allay(layer: u64, mut poses: Vec<ModelPose>, ent: RemoteEntity, age: f32, g: Gait, head_x: f32, head_y: f32) {
     let beat = age * 9.0f32 * 0.0174532925f32
     // The faster it flies the more it leans, and the less it bobs and waves its arms.
     let lean = std.f32.min(g.amount / 0.3f32, 1.0f32)
@@ -351,7 +351,18 @@ priv fn pose_allay(layer: u64, mut poses: Vec<ModelPose>, age: f32, g: Gait, hea
     let hover = poses[1u64]
     hover.y += model_cos(beat) * 0.25f32 * (1.0f32 - lean)
     poses[1u64] = hover
-    turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
+    if ent.dancing {
+        let sway = model_cos(age * 8.0f32 * 0.0174532925f32 + g.amount)
+        let spun = ent.spin_ticks.to_u32().to_f32() / 15.0f32
+        let calm = 1.0f32 - spun
+        let top = poses[1u64]
+        top.yr = if ent.dance_ticks % 55u32 < 15u32 { 12.566371f32 * spun } else { top.yr }
+        top.zr = sway * 16.0f32 * 0.0174532925f32 * calm
+        poses[1u64] = top
+        turn_part(layer, mut poses, "head", 0.0f32, sway * 30.0f32 * 0.0174532925f32 * calm, sway * 14.0f32 * 0.0174532925f32 * calm)
+    } else {
+        turn_part(layer, mut poses, "head", head_x, head_y, 0.0f32)
+    }
     turn_part(layer, mut poses, "right_arm", 0.0f32, 0.0f32, arm_out)
     turn_part(layer, mut poses, "left_arm", 0.0f32, 0.0f32, -arm_out)
     turn_part(layer, mut poses, "right_wing", 0.43633232f32 * (1.0f32 - lean), -0.7853982f32 + flap, 0.0f32)
@@ -745,7 +756,7 @@ pub fn emit_vanilla_model_mob(
         // An allay lights itself.
         let l = MODEL_ALLAY
         let poses = model_poses(l)
-        pose_allay(l, mut poses, age, gait(ent), head_x, head_y)
+        pose_allay(l, mut poses, ent, age, gait(ent), head_x, head_y)
         return .Some(render_model(mut verts, mut inds, l, model_root(ent, yaw, 0.0f32, one, none), poses, model_sheet(ENTITY_SHEET_ALLAY_X, ENTITY_SHEET_ALLAY_Y, 32u32, 32u32), sky8, 255u8))
     }
     if et == ENTITY_TYPE_ENDERMAN {

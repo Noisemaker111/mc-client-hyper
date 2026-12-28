@@ -1647,6 +1647,26 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `AbstractMinecart`: its own block (11), that block's offset (12) and whether to use them (13);
+        // `MinecartFurnace` burning (14) and `Allay` dancing (16).
+        let cart = etype == ENTITY_TYPE_MINECART || etype == ENTITY_TYPE_CHEST_MINECART || etype == ENTITY_TYPE_HOPPER_MINECART
+            || etype == ENTITY_TYPE_TNT_MINECART || etype == ENTITY_TYPE_COMMAND_BLOCK_MINECART
+            || etype == ENTITY_TYPE_FURNACE_MINECART || etype == ENTITY_TYPE_SPAWNER_MINECART
+        if cart && ((idx == 11u8 || idx == 12u8) && ser == 1 || idx == 13u8 && ser == 8)
+            || etype == ENTITY_TYPE_FURNACE_MINECART && idx == 14u8 && ser == 8
+            || etype == ENTITY_TYPE_ALLAY && idx == 16u8 && ser == 8 {
+            let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
+            let .Some(ent) = world.entities.lookup(eid) else { break }
+            if etype == ENTITY_TYPE_ALLAY { ent.dancing = value != 0 }
+            else if idx == 11u8 { ent.cart_block = if value > 0 && value < 30_000 { value.to_u16() } else { STATE_AIR } }
+            else if idx == 12u8 { ent.cart_offset = if value < -100 { -100i8 } else if value > 100 { 100i8 } else { value.to_i8() } }
+            else if idx == 13u8 { ent.cart_custom = value != 0 }
+            else { ent.item_state = if value != 0 { 1u16 } else { STATE_AIR } }
+            world.upsert_entity(ent)
+            applied = true
+            cur = p2
+            continue
+        }
         // `VehicleEntity.DATA_ID_HURT`, `HURTDIR` and `DAMAGE`.
         if rocks(etype) && ((idx == 8u8 || idx == 9u8) && ser == 1 || idx == 10u8 && ser == 3) {
             let .Some(cart) = world.entities.lookup(eid) else { break }
