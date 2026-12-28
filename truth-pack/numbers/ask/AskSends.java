@@ -141,6 +141,7 @@ public class AskSends {
         Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.CLIENTBOUND) {
             @Override public void send(Packet<?> packet) { sent.add(packet); }
         });
+        Vanilla.set(Stage.connection, listener, "localGameProfile", new com.mojang.authlib.GameProfile(new UUID(0, 0), "Steve"));
         var me = new net.minecraft.client.player.LocalPlayer(mc, level, Stage.connection, new net.minecraft.stats.StatsCounter(), new net.minecraft.client.ClientRecipeBook(), false, false);
         me.input = new net.minecraft.client.player.Input();
         var type = net.minecraft.client.multiplayer.MultiPlayerGameMode.class;
@@ -170,7 +171,7 @@ public class AskSends {
             me.input.shiftKeyDown = sneaks;
             did("attack", ServerboundInteractPacket.class, () -> mode.attack(me, entity), id, sneaks);
             did("interact", ServerboundInteractPacket.class, () -> mode.interact(me, entity, InteractionHand.MAIN_HAND), id, sneaks);
-            for (float[] at : new float[][] { { 0f, 0f, 0f }, { 0.25f, 1.5f, -0.5f }, { -0.75f, 0.125f, 0.375f } })
+            for (float[] at : new float[][] { { 0f, 0f, 0f }, { 0.25f, 1.5f, -0.5f }, { -0.75f, 0.25f, 1.75f } })
                 did("interactAt", ServerboundInteractPacket.class, () -> mode.interactAt(me, entity, new net.minecraft.world.phys.EntityHitResult(entity, new Vec3(8.5 + at[0], 65 + at[1], 8.5 + at[2])), InteractionHand.MAIN_HAND), id, at[0], at[1], at[2], sneaks);
         }
         Vanilla.set(mode, type, "localPlayerMode", net.minecraft.world.level.GameType.CREATIVE);
