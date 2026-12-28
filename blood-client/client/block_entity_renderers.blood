@@ -11,6 +11,8 @@ priv const SHULKER_SHEET: u32 = 16u32
 priv const CHEST_SHEET: u32 = 33u32
 priv const HANGING_SIGN_SHEET: u32 = 11u32
 
+priv const BELL_AT: (u32, u32) = (832u32, 2_912u32)
+priv const TABLE_BOOK_AT: (u32, u32) = (448u32, 2_880u32)
 priv const POT_BASE_AT: (u32, u32) = (768u32, 2_912u32)
 priv const POT_SIDE_AT: (u32, u32) = (800u32, 2_912u32)
 
@@ -57,6 +59,8 @@ pub fn blit_block_entity_sheets(
         loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "bed/${DYE_NAMES[i]}", tall_sheet(BED_SHEET + d), 64u32, 64u32)
         loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "shulker/shulker_${DYE_NAMES[i]}", tall_sheet(SHULKER_SHEET + 1u32 + d), 64u32, 64u32)
     }
+    loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "bell/bell_body", BELL_AT, 32u32, 32u32)
+    loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "enchanting_table_book", TABLE_BOOK_AT, 64u32, 32u32)
     loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "decorated_pot/decorated_pot_base", POT_BASE_AT, 32u32, 32u32)
     loaded += blit_block_entity_sheet(archive, opts, mut scratch, mut png_buf, mut pixels, "decorated_pot/decorated_pot_side", POT_SIDE_AT, 16u32, 16u32)
     for i in 0u64..7u64 {
@@ -104,11 +108,17 @@ priv fn drawn_by_renderer(bname: str) -> bool {
         || bname == "chest" || bname == "trapped_chest" || bname == "ender_chest" || bname == "decorated_pot"
 }
 
+/// Whether a renderer draws anything for this state, in place of its block model or beside it.
+pub fn BakedRegistry.has_block_entity(reg: BakedRegistry, state: u16) -> bool {
+    reg.model_for_state(state).shape_kind == SHAPE_BLOCK_ENTITY || reg.beside_states.contains(state)
+}
+
 /// Turns the models of those blocks' states into block entity ones, keeping their elements for outlines and icons.
 pub fn BakedRegistry.mark_renderer_blocks(mut reg: BakedRegistry) {
     let moved: Map<u16, u16> = Map.new()
     for s in 0u64..reg.state_to_model.len() {
         let (bname, _) = vanilla_state_to_name_and_variant(s.to_u16())
+        if bname == "bell" || bname == "enchanting_table" { reg.beside_states.insert(s.to_u16()); continue }
         if !drawn_by_renderer(bname) { continue }
         let old = reg.state_to_model[s]
         if moved.lookup(old) is .Some(new) { reg.state_to_model[s] = new; continue }
@@ -258,8 +268,48 @@ priv fn emit_chest(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: 
     emit_still_model(mut verts, mut inds, layer, pose, sx, sy, sky8, blk8)
 }
 
+/// `BellRenderer`: the body and its rim, swinging for fifty ticks after a strike.
+/// @derived net/minecraft/client/renderer/blockentity/BellRenderer.render & createBodyLayer
+priv fn emit_bell(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root: Pose4, motion: BlockMotion, sky8: u8, blk8: u8) -> u64 {
+    let xr = 0.0f32
+    let zr = 0.0f32
+    if motion.since < 50.0f32 {
+        let swing = std.f32.sin(motion.since / 3.1415927f32) / (4.0f32 + motion.since / 3.0f32)
+        // The struck side as `Direction.get3DDataValue`: north, south, west, east.
+        if motion.param == 2u8 { xr = -swing } else if motion.param == 3u8 { xr = swing } else if motion.param == 4u8 { zr = swing } else if motion.param == 5u8 { zr = -swing }
+    }
+    let parts: Vec<PartDefinition> = [box_part(8.0f32, 12.0f32, 8.0f32, xr, 0.0f32, zr, cube(0.0f32, 0.0f32, -3.0f32, -6.0f32, -3.0f32, 6.0f32, 7.0f32, 6.0f32, 0.0f32))]
+    parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset(-8.0f32, -12.0f32, -8.0f32), cubes: [cube(0.0f32, 13.0f32, 4.0f32, 4.0f32, 4.0f32, 8.0f32, 2.0f32, 8.0f32, 0.0f32)] })
+    emit_still_model(mut verts, mut inds, still(move parts), root, BELL_AT.0, BELL_AT.1, sky8, blk8)
+}
+
+/// `EnchantTableRenderer`: the closed book hovering over the table. No player near is tracked, so it turns slowly
+/// and stays shut.
+/// @derived net/minecraft/client/renderer/blockentity/EnchantTableRenderer.render & BookModel
+priv fn emit_table_book(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root: Pose4, motion: BlockMotion, sky8: u8, blk8: u8) -> u64 {
+    // `bookAnimationTick` with no player: the target turns 0.02 a tick and the book closes four tenths of the gap.
+    let lag = 1.0f32 - std.f32.exp(motion.time * -0.5108256f32)
+    let turned = 0.02f32 * motion.time - 0.03f32 * lag
+    let lift = 0.1f32 + std.f32.sin(motion.time * 0.1f32) * 0.01f32
+    let pose = root.mul(Pose4.translation(0.5f32, 0.75f32 + lift, 0.5f32)).mul(Pose4.rot_y(-turned)).mul(Pose4.rot_z(80.0f32 * DEG))
+    let half = 3.1415927f32
+    let layer = still([
+        box_part(0.0f32, 0.0f32, -1.0f32, 0.0f32, half, 0.0f32, cube(0.0f32, 0.0f32, -6.0f32, -5.0f32, -0.005f32, 6.0f32, 10.0f32, 0.005f32, 0.0f32)),
+        box_part(0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, cube(16.0f32, 0.0f32, 0.0f32, -5.0f32, -0.005f32, 6.0f32, 10.0f32, 0.005f32, 0.0f32)),
+        box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32 * half, 0.0f32, cube(12.0f32, 0.0f32, -1.0f32, -5.0f32, 0.0f32, 2.0f32, 10.0f32, 0.005f32, 0.0f32)),
+        box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(0.0f32, 10.0f32, 0.0f32, -4.0f32, -0.99f32, 5.0f32, 8.0f32, 1.0f32, 0.0f32)),
+        box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(12.0f32, 10.0f32, 0.0f32, -4.0f32, -0.01f32, 5.0f32, 8.0f32, 1.0f32, 0.0f32)),
+        box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(24.0f32, 10.0f32, 0.0f32, -4.0f32, 0.0f32, 5.0f32, 8.0f32, 0.005f32, 0.0f32)),
+        box_part(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, cube(24.0f32, 10.0f32, 0.0f32, -4.0f32, 0.0f32, 5.0f32, 8.0f32, 0.005f32, 0.0f32)),
+    ])
+    emit_still_model(mut verts, mut inds, layer, pose, TABLE_BOOK_AT.0, TABLE_BOOK_AT.1, sky8, blk8)
+}
+
 /// Draws the block if one of these renderers owns it; `off` is its state counted from the block's first.
-pub fn emit_renderer_block(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, open: f32, sky8: u8, blk8: u8) -> Option<u64> {
+pub fn emit_renderer_block(mut verts: Vec<Vertex>, mut inds: Vec<u32>, bname: str, off: u16, root: Pose4, motion: BlockMotion, sky8: u8, blk8: u8) -> Option<u64> {
+    let open = motion.open
+    if bname == "bell" { return .Some(emit_bell(mut verts, mut inds, root, motion, sky8, blk8)) }
+    if bname == "enchanting_table" { return .Some(emit_table_book(mut verts, mut inds, root, motion, sky8, blk8)) }
     if bname.ends_with("_hanging_sign") { return .Some(emit_hanging_sign(mut verts, mut inds, bname, off, root, sky8, blk8)) }
     if bname.ends_with("_sign") { return .Some(emit_sign(mut verts, mut inds, bname, off, root, sky8, blk8)) }
     if bname == "decorated_pot" { return .Some(emit_decorated_pot(mut verts, mut inds, off, root, sky8, blk8)) }

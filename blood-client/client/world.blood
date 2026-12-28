@@ -129,12 +129,25 @@ pub fn floor_mod_16(v: i32) -> i64 {
 }
 
 /// Multi-chunk streaming world state with 3-pass GPU slot caching and real lighting.
-/// `ClientboundBlockEventPacket` as it last arrived: how many look into a chest or shulker box, when, and how far
-/// its lid was raised then.
+/// `ClientboundBlockEventPacket` as it last arrived: its parameter (how many look into a chest or shulker box,
+/// which way a bell was struck), when, and how far a lid was raised then.
 pub struct BlockEventState {
-    pub viewers: u8
+    pub param: u8
     pub at: f32
     pub from: f32
+}
+
+/// What a block entity renderer moves by: how far a lid is raised, the ticks since the block's last event and that
+/// event's parameter, and the level's ticks.
+pub struct BlockMotion {
+    pub open: f32
+    pub since: f32
+    pub param: u8
+    pub time: f32
+}
+
+pub fn BlockMotion.still() -> BlockMotion {
+    BlockMotion { open: 0.0f32, since: 1_000.0f32, param: 0u8, time: 0.0f32 }
 }
 
 pub struct VoxelWorld {
@@ -267,8 +280,19 @@ pub fn VoxelWorld.new() -> VoxelWorld {
 pub fn VoxelWorld.lid_openness(world: VoxelWorld, pos: u64) -> f32 {
     let .Some(e) = world.block_events.lookup(pos) else { return 0.0f32 }
     let moved = (world.anim_ticks - e.at) * 0.1f32
-    let now = if e.viewers > 0u8 { e.from + moved } else { e.from - moved }
+    let now = if e.param > 0u8 { e.from + moved } else { e.from - moved }
     if now < 0.0f32 { 0.0f32 } else if now > 1.0f32 { 1.0f32 } else { now }
+}
+
+pub fn VoxelWorld.block_motion(world: VoxelWorld, pos: u64) -> BlockMotion {
+    let still = BlockMotion.still()
+    still.time = world.anim_ticks
+    if world.block_events.lookup(pos) is .Some(e) {
+        still.open = world.lid_openness(pos)
+        still.since = world.anim_ticks - e.at
+        still.param = e.param
+    }
+    still
 }
 
 /// Clears all loaded chunks, meshes, entities, and lighting caches on `Respawn (0x47)`.
