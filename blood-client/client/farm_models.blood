@@ -1,0 +1,268 @@
+/// Farm animals, bears, spiders and golems, from vanilla's own model layers.
+namespace voxel_client
+
+pub fn is_farm_model(et: i32) -> bool {
+    et == ENTITY_TYPE_COW || et == ENTITY_TYPE_MOOSHROOM || et == ENTITY_TYPE_PIG || et == ENTITY_TYPE_SHEEP
+        || et == ENTITY_TYPE_CHICKEN || et == ENTITY_TYPE_POLAR_BEAR || et == ENTITY_TYPE_PANDA || et == ENTITY_TYPE_SPIDER
+        || et == ENTITY_TYPE_CAVE_SPIDER || et == ENTITY_TYPE_IRON_GOLEM || et == ENTITY_TYPE_SNOW_GOLEM
+}
+
+/// `QuadrupedModel.setupAnim`: the head looks, diagonal legs step together.
+/// @derived net/minecraft/client/model/QuadrupedModel.setupAnim
+priv fn pose_quadruped(layer: u64, mut poses: Vec<ModelPose>, g: Gait) {
+    let step = std.f32.cos(g.swing * 0.6662f32) * 1.4f32 * g.amount
+    let head = poses[model_part(layer, "head")]
+    turn_part(layer, mut poses, "head", g.head_x, g.head_y, head.zr)
+    pitch_part(layer, mut poses, "right_hind_leg", step)
+    pitch_part(layer, mut poses, "left_hind_leg", -step)
+    pitch_part(layer, mut poses, "right_front_leg", -step)
+    pitch_part(layer, mut poses, "left_front_leg", step)
+}
+
+/// `Mth.triangleWave`.
+priv fn triangle(x: f32, period: f32) -> f32 {
+    let r = x % period - period * 0.5f32
+    ((if r < 0.0f32 { -r } else { r }) - period * 0.25f32) / (period * 0.25f32)
+}
+
+/// `SpiderModel.setupAnim`: eight legs fanned and arched, each pair a quarter turn behind the last.
+/// @derived net/minecraft/client/model/SpiderModel.setupAnim
+priv fn pose_spider(layer: u64, mut poses: Vec<ModelPose>, g: Gait) {
+    let pi: f32 = 3.1415927f32
+    turn_part(layer, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    for (right, left, yaw, roll, phase) in [
+        ("right_hind_leg", "left_hind_leg", pi / 4.0f32, -pi / 4.0f32, 0.0f32),
+        ("right_middle_hind_leg", "left_middle_hind_leg", pi / 8.0f32, -0.58119464f32, pi),
+        ("right_middle_front_leg", "left_middle_front_leg", -pi / 8.0f32, -0.58119464f32, pi / 2.0f32),
+        ("right_front_leg", "left_front_leg", -pi / 4.0f32, -pi / 4.0f32, pi * 1.5f32),
+    ] {
+        let swept = -(std.f32.cos(g.swing * 0.6662f32 * 2.0f32 + phase) * 0.4f32) * g.amount
+        let raw = std.f32.sin(g.swing * 0.6662f32 + phase) * 0.4f32
+        let lifted = (if raw < 0.0f32 { -raw } else { raw }) * g.amount
+        turn_part(layer, mut poses, right, 0.0f32, yaw + swept, roll + lifted)
+        turn_part(layer, mut poses, left, 0.0f32, -yaw - swept, -roll - lifted)
+    }
+}
+
+/// A model that grows up: `AgeableListModel` with its head left at its own size.
+priv fn grown(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, baby: bool, layer: u64, root: Pose4, head_scale: f32, y: f32, z: f32,
+    body_scale: f32, drop: f32, poses: Vec<ModelPose>, sheet: ModelSheet, sky8: u8, blk8: u8,
+) -> u64 {
+    if !baby { return render_model(mut verts, mut inds, layer, root, poses, sheet, sky8, blk8) }
+    young_model(mut verts, mut inds, layer, root, "head", head_scale, y, z, body_scale, drop, poses, sheet, sky8, blk8)
+}
+
+/// `Sheep.createSheepColor`: white wool is 0xE6E6E6, every dye three quarters of its own colour.
+priv fn wool_colour(dye: u8) -> (u8, u8, u8) {
+    if dye == 0u8 { return (230u8, 230u8, 230u8) }
+    let (r, g, b) = DYE_DIFFUSE[dye.to_u64()]
+    ((r.to_u32() * 3u32 / 4u32).to_u8(), (g.to_u32() * 3u32 / 4u32).to_u8(), (b.to_u32() * 3u32 / 4u32).to_u8())
+}
+
+/// `MushroomCowMushroomLayer`: two mushrooms on the back and one on the head.
+/// @derived net/minecraft/client/renderer/entity/layers/MushroomCowMushroomLayer.render
+priv fn mooshroom_caps(mut verts: Vec<Vertex>, mut inds: Vec<u32>, root_pose: Pose4, head_x: f32, head_y: f32, is_brown: bool, sky8: u8, blk8: u8) -> u64 {
+    let q = 0u64
+            // Exact Vanilla `MushroomCowMushroomLayer.render` (`javap -c` bc 82..312): 2 back mushrooms + 1 head mushroom.
+        // @derived net/minecraft/client/renderer/entity/layers/MushroomCowMushroomLayer.render
+        let d2r: f32 = 0.0174532925f32
+        let (msx, msy) = if is_brown { (SPRITE_BROWN_MUSHROOM_X, SPRITE_BROWN_MUSHROOM_Y) } else { (SPRITE_RED_MUSHROOM_X, SPRITE_RED_MUSHROOM_Y) }
+        let flip_unit = Pose4.scaling(-1.0f32, -1.0f32, 1.0f32).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        let mp1 = root_pose
+            .mul(Pose4.translation(0.2f32, -0.35f32, 0.5f32))
+            .mul(Pose4.rot_y(-48.0f32 * d2r))
+            .mul(flip_unit)
+        let mp2 = root_pose
+            .mul(Pose4.translation(0.2f32, -0.35f32, 0.5f32))
+            .mul(Pose4.rot_y(42.0f32 * d2r))
+            .mul(Pose4.translation(0.1f32, 0.0f32, -0.6f32))
+            .mul(Pose4.rot_y(-48.0f32 * d2r))
+            .mul(flip_unit)
+        let mp3 = root_pose
+            .apply_model_part(0.0f32, 4.0f32, -8.0f32, head_x, head_y, 0.0f32)
+            .mul(Pose4.translation(0.0f32, -0.7f32, -0.2f32))
+            .mul(Pose4.rot_y(-78.0f32 * d2r))
+            .mul(flip_unit)
+        let mposes: [Pose4; 3] = [mp1, mp2, mp3]
+        let lo: f32 = 0.05f32
+        let hi: f32 = 0.95f32
+        for mi in 0u64..3u64 {
+            let mp = mposes[mi]
+            let corners: [(f32, f32, f32); 8] = [
+                mp.transform_pt(lo, 1.0f32, lo), mp.transform_pt(hi, 1.0f32, hi), mp.transform_pt(hi, 0.0f32, hi), mp.transform_pt(lo, 0.0f32, lo),
+                mp.transform_pt(lo, 1.0f32, hi), mp.transform_pt(hi, 1.0f32, lo), mp.transform_pt(hi, 0.0f32, lo), mp.transform_pt(lo, 0.0f32, hi),
+            ]
+            // Each plane has a face on both sides, lit by the direction `FaceBakery.calculateFacing` gives it: the
+            // diagonal from the near corner faces north and south, the other west and east.
+            let o = mp.transform_pt(0.0f32, 1.0f32, 0.0f32); let x = mp.transform_pt(1.0f32, 1.0f32, 0.0f32); let z = mp.transform_pt(0.0f32, 1.0f32, 1.0f32)
+            let down_x = mp.transform_pt(1.0f32, 0.0f32, 0.0f32); let down_z = mp.transform_pt(0.0f32, 0.0f32, 1.0f32); let down = mp.transform_pt(0.0f32, 0.0f32, 0.0f32)
+            let facing: [f32; 4] = [
+                vanilla_entity_mix_light_f32(o, x, down_x), vanilla_entity_mix_light_f32(x, o, down),
+                vanilla_entity_mix_light_f32(z, o, down), vanilla_entity_mix_light_f32(o, z, down_z),
+            ]
+            for plane in 0u64..2u64 {
+                let a = corners[plane * 4u64]; let b = corners[plane * 4u64 + 1u64]; let c = corners[plane * 4u64 + 2u64]; let d = corners[plane * 4u64 + 3u64]
+                q += push_model_part_polygon(mut verts, mut inds, a, b, c, d, msx, msy, 0.0f32, 0.0f32, 16.0f32, 16.0f32, false, false, facing[plane * 2u64], sky8, blk8, false)
+                q += push_model_part_polygon(mut verts, mut inds, b, a, d, c, msx, msy, 0.0f32, 0.0f32, 16.0f32, 16.0f32, false, false, facing[plane * 2u64 + 1u64], sky8, blk8, false)
+            }
+        }
+    q
+}
+
+/// `Panda.getVariant`: the main gene shows, brown and weak only when the hidden gene matches.
+/// @derived net/minecraft/world/entity/animal/Panda.getVariantFromGenes
+priv fn panda_sheet(ent: RemoteEntity) -> ModelSheet {
+    let genes: u32 = if ent.variant >= 0 { ent.variant.to_u32() } else { 0u32 }
+    let main = genes & 7u32
+    let shown = if (main == 4u32 || main == 5u32) && main != ((genes >> 3u32) & 7u32) { 0u32 } else { main }
+    if shown == 1u32 { variant_sheet(60u32, 64u32, 64u32) }
+    else if shown == 2u32 { variant_sheet(61u32, 64u32, 64u32) }
+    else if shown == 3u32 { variant_sheet(62u32, 64u32, 64u32) }
+    else if shown == 6u32 { variant_sheet(63u32, 64u32, 64u32) }
+    else if shown == 4u32 { model_sheet(PANDA_BROWN_X, PANDA_RECESSIVE_Y, 64u32, 64u32) }
+    else if shown == 5u32 { model_sheet(PANDA_WEAK_X, PANDA_RECESSIVE_Y, 64u32, 64u32) }
+    else { model_sheet(ENTITY_SHEET_PANDA_X, ENTITY_SHEET_PANDA_Y, 64u32, 64u32) }
+}
+
+pub const PANDA_BROWN_X: u32 = 768u32
+pub const PANDA_WEAK_X: u32 = 832u32
+pub const PANDA_RECESSIVE_Y: u32 = 2_688u32
+
+/// The chicken's beak and wattle turn with its head; off the ground it flaps as `Chicken.aiStep` turns its wings.
+/// @derived net/minecraft/client/model/ChickenModel.setupAnim & ChickenRenderer.getBob
+priv fn chicken(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, root: Pose4, age: f32, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_CHICKEN
+    let g = gait(ent)
+    let poses = model_poses(l)
+    for name in ["head", "beak", "red_thing"] { turn_part(l, mut poses, name, g.head_x, g.head_y, 0.0f32) }
+    let step = std.f32.cos(g.swing * 0.6662f32) * 1.4f32 * g.amount
+    pitch_part(l, mut poses, "right_leg", step)
+    pitch_part(l, mut poses, "left_leg", -step)
+    let ticks = age - 1.0f32
+    let bob: f32 = if g.amount == 0.0f32 && ticks >= 1.0f32 { std.f32.sin(1.8f32 * ticks) + 1.0f32 } else { 0.0f32 }
+    turn_part(l, mut poses, "right_wing", 0.0f32, 0.0f32, bob)
+    turn_part(l, mut poses, "left_wing", 0.0f32, 0.0f32, -bob)
+    let sheet = model_sheet(ENTITY_SHEET_CHICKEN_X, ENTITY_SHEET_CHICKEN_Y, 64u32, 32u32)
+    if !ent.baby { return render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8) }
+    let head = root.mul(Pose4.translation(0.0f32, 5.0f32 / 16.0f32, 2.0f32 / 16.0f32))
+    let body = root.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(0.0f32, 1.5f32, 0.0f32))
+    let apart: Vec<(str, Pose4)> = [("head", head), ("beak", head), ("red_thing", head)]
+    render_model_apart(mut verts, mut inds, l, body, apart, poses, sheet, sky8, blk8)
+}
+
+pub fn emit_farm_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8) -> u64 {
+    let et = ent.entity_type
+    let g = gait(ent)
+    let size: f32 = if et == ENTITY_TYPE_POLAR_BEAR { 1.2f32 } else if et == ENTITY_TYPE_CAVE_SPIDER { 0.7f32 } else { 1.0f32 }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (size, size, size), (0.0f32, 0.0f32, 0.0f32))
+    if et == ENTITY_TYPE_CHICKEN { return chicken(mut verts, mut inds, ent, root, age, sky8, blk8) }
+    if et == ENTITY_TYPE_COW || et == ENTITY_TYPE_MOOSHROOM {
+        let brown = et == ENTITY_TYPE_MOOSHROOM && (ent.villager_prof & 0x0fu8) == 1u8
+        let (l, sheet) = if et == ENTITY_TYPE_COW { (MODEL_COW, model_sheet(ENTITY_SHEET_COW_X, ENTITY_SHEET_COW_Y, 64u32, 32u32)) }
+            else if brown { (MODEL_MOOSHROOM, model_sheet(ENTITY_SHEET_MOOSHROOM_BROWN_X, ENTITY_SHEET_MOOSHROOM_BROWN_Y, 64u32, 32u32)) }
+            else { (MODEL_MOOSHROOM, model_sheet(ENTITY_SHEET_MOOSHROOM_X, ENTITY_SHEET_MOOSHROOM_Y, 64u32, 32u32)) }
+        let poses = model_poses(l)
+        pose_quadruped(l, mut poses, g)
+        let q = grown(mut verts, mut inds, ent.baby, l, root, 0.0f32, 10.0f32, 4.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8)
+        if et == ENTITY_TYPE_MOOSHROOM && !ent.baby { q += mooshroom_caps(mut verts, mut inds, root, g.head_x, g.head_y, brown, sky8, blk8) }
+        return q
+    }
+    if et == ENTITY_TYPE_PIG {
+        let poses = model_poses(MODEL_PIG)
+        pose_quadruped(MODEL_PIG, mut poses, g)
+        return grown(mut verts, mut inds, ent.baby, MODEL_PIG, root, 0.0f32, 4.0f32, 4.0f32, 2.0f32, 24.0f32, poses, model_sheet(ENTITY_SHEET_PIG_X, ENTITY_SHEET_PIG_Y, 64u32, 32u32), sky8, blk8)
+    }
+    if et == ENTITY_TYPE_SHEEP {
+        let poses = model_poses(MODEL_SHEEP)
+        pose_quadruped(MODEL_SHEEP, mut poses, g)
+        let q = grown(mut verts, mut inds, ent.baby, MODEL_SHEEP, root, 0.0f32, 8.0f32, 4.0f32, 2.0f32, 24.0f32, poses, model_sheet(ENTITY_SHEET_SHEEP_X, ENTITY_SHEET_SHEEP_Y, 64u32, 32u32), sky8, blk8)
+        // `SheepFurLayer`: nothing over a shorn sheep.
+        if (ent.villager_prof & 0x10u8) != 0u8 { return q }
+        let fur = model_poses(MODEL_SHEEP_FUR)
+        pose_quadruped(MODEL_SHEEP_FUR, mut fur, g)
+        let wool = model_sheet(ENTITY_SHEET_SHEEP_FUR_X, ENTITY_SHEET_SHEEP_FUR_Y, 64u32, 32u32)
+        wool.tint = wool_colour(ent.villager_prof & 0x0fu8)
+        return q + grown(mut verts, mut inds, ent.baby, MODEL_SHEEP_FUR, root, 0.0f32, 8.0f32, 4.0f32, 2.0f32, 24.0f32, fur, wool, sky8, blk8)
+    }
+    if et == ENTITY_TYPE_POLAR_BEAR {
+        let poses = model_poses(MODEL_POLAR_BEAR)
+        pose_quadruped(MODEL_POLAR_BEAR, mut poses, g)
+        return grown(mut verts, mut inds, ent.baby, MODEL_POLAR_BEAR, root, 2.25f32, 16.0f32, 4.0f32, 2.0f32, 24.0f32, poses, model_sheet(ENTITY_SHEET_POLAR_BEAR_X, ENTITY_SHEET_POLAR_BEAR_Y, 128u32, 64u32), sky8, blk8)
+    }
+    if et == ENTITY_TYPE_PANDA {
+        let poses = model_poses(MODEL_PANDA)
+        pose_quadruped(MODEL_PANDA, mut poses, g)
+        // `PandaModel.setupAnim`: an unhappy one shakes its head and paws, a sneezing one throws its head back.
+        let asks: i32 = if ent.variant < 0 { 0 } else { ent.variant }
+        if (asks & 512) != 0 {
+            let shake = 0.35f32 * std.f32.sin(0.6f32 * age)
+            turn_part(MODEL_PANDA, mut poses, "head", g.head_x, shake, shake)
+            let paw = 0.75f32 * std.f32.sin(0.3f32 * age)
+            pitch_part(MODEL_PANDA, mut poses, "right_front_leg", -paw)
+            pitch_part(MODEL_PANDA, mut poses, "left_front_leg", paw)
+        }
+        if (asks & 256) != 0 {
+            let count = (asks >> 16) & 255
+            if count < 20 {
+                let back = if count < 15 { -0.7853982f32 * count.to_f32() / 14.0f32 } else { -0.7853982f32 }
+                pitch_part(MODEL_PANDA, mut poses, "head", back)
+            }
+        }
+        return grown(mut verts, mut inds, ent.baby, MODEL_PANDA, root, 2.7f32, 23.0f32, 4.8f32, 3.0f32, 49.0f32, poses, panda_sheet(ent), sky8, blk8)
+    }
+    if et == ENTITY_TYPE_SPIDER || et == ENTITY_TYPE_CAVE_SPIDER {
+        let cave = et == ENTITY_TYPE_CAVE_SPIDER
+        let l = if cave { MODEL_CAVE_SPIDER } else { MODEL_SPIDER }
+        let poses = model_poses(l)
+        pose_spider(l, mut poses, g)
+        let sheet = if cave { model_sheet(ENTITY_SHEET_CAVE_SPIDER_X, ENTITY_SHEET_CAVE_SPIDER_Y, 64u32, 32u32) }
+            else { model_sheet(ENTITY_SHEET_SPIDER_X, ENTITY_SHEET_SPIDER_Y, 64u32, 32u32) }
+        let q = render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)
+        // `SpiderEyesLayer`: the same model from the eyes' sheet, lit full.
+        let eyes = model_poses(l)
+        pose_spider(l, mut eyes, g)
+        let first = verts.len()
+        q += render_model(mut verts, mut inds, l, root, eyes, variant_sheet(59u32, 64u32, 32u32), 255u8, 255u8)
+        inflate_quads(mut verts, first, 0.001f32)
+        // `RenderType.eyes` takes no diffuse shade and no lightmap.
+        for i in first..verts.len() {
+            verts[i].packed_color = verts[i].packed_color | 0xff000000u32
+            verts[i].packed_meta = verts[i].packed_meta | 128u32
+        }
+        never_redden(mut verts, first)
+        return q
+    }
+    if et == ENTITY_TYPE_IRON_GOLEM {
+        let l = MODEL_IRON_GOLEM
+        let poses = model_poses(l)
+        turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+        let wave = triangle(g.swing, 13.0f32)
+        pitch_part(l, mut poses, "right_leg", -1.5f32 * wave * g.amount)
+        pitch_part(l, mut poses, "left_leg", 1.5f32 * wave * g.amount)
+        pitch_part(l, mut poses, "right_arm", (-0.2f32 + 1.5f32 * wave) * g.amount)
+        pitch_part(l, mut poses, "left_arm", (-0.2f32 - 1.5f32 * wave) * g.amount)
+        // `IronGolemRenderer.setupRotations`: it rolls from foot to foot as it walks.
+        let stood = root
+        if g.amount >= 0.01f32 {
+            let r = (g.swing + 6.0f32) % 13.0f32 - 6.5f32
+            let sway = ((if r < 0.0f32 { -r } else { r }) - 3.25f32) / 3.25f32
+            stood = living_turn(ent, ent.yaw_deg).mul(Pose4.rot_z(6.5f32 * sway * 0.0174532925f32))
+                .mul(Pose4.scaling(-1.0f32, -1.0f32, 1.0f32)).mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
+        }
+        return render_model(mut verts, mut inds, l, stood, poses, model_sheet(ENTITY_SHEET_IRON_GOLEM_X, ENTITY_SHEET_IRON_GOLEM_Y, 128u32, 128u32), sky8, blk8)
+    }
+    let l = MODEL_SNOW_GOLEM
+    let poses = model_poses(l)
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    let turn = g.head_y * 0.25f32
+    let s = std.f32.sin(turn); let c = std.f32.cos(turn)
+    turn_part(l, mut poses, "upper_body", 0.0f32, turn, 0.0f32)
+    let left = poses[model_part(l, "left_arm")]
+    place_part(l, mut poses, "left_arm", c * 5.0f32, left.y, -s * 5.0f32)
+    turn_part(l, mut poses, "left_arm", left.xr, turn, left.zr)
+    let right = poses[model_part(l, "right_arm")]
+    place_part(l, mut poses, "right_arm", -c * 5.0f32, right.y, s * 5.0f32)
+    turn_part(l, mut poses, "right_arm", right.xr, turn + 3.1415927f32, right.zr)
+    render_model(mut verts, mut inds, l, root, poses, model_sheet(ENTITY_SHEET_SNOW_GOLEM_X, ENTITY_SHEET_SNOW_GOLEM_Y, 64u32, 64u32), sky8, blk8)
+}
