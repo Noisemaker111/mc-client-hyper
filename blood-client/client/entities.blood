@@ -672,6 +672,8 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let first_mesh = mesh.vertices.len()
+        let first_translucent = translucent.vertices.len()
         if ent.entity_type != ENTITY_TYPE_BREEZE { continue }
         let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
         let sky8 = vanilla_light_to_u8(sl.to_f32())
@@ -690,6 +692,8 @@ pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world
         let added = scroll_wrapped_quads(mut translucent.vertices, mut translucent.indices, first, ENTITY_SHEET_BREEZE_WIND_X, 128u32, shift)
         translucent.raw_exposed_faces += w + added
         translucent.greedy_quads += w + added
+        redden_hurt(mut mesh.vertices, first_mesh, ent)
+        redden_hurt(mut translucent.vertices, first_translucent, ent)
     }
 }
 
@@ -706,6 +710,7 @@ pub fn append_vex_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let first_translucent = translucent.vertices.len()
         if ent.entity_type != ENTITY_TYPE_VEX { continue }
         let (sl, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
         let first = translucent.vertices.len()
@@ -714,6 +719,7 @@ pub fn append_vex_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_time_
             translucent.greedy_quads += q
         }
         mark_see_through(mut translucent.vertices, first)
+        redden_hurt(mut translucent.vertices, first_translucent, ent)
     }
 }
 
@@ -721,12 +727,14 @@ pub fn append_warden_glow_mesh(mut translucent: ChunkMesh, world: VoxelWorld, an
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let first_translucent = translucent.vertices.len()
         if ent.entity_type != ENTITY_TYPE_WARDEN { continue }
         let first = translucent.vertices.len()
         let q = emit_warden_glow(mut translucent.vertices, mut translucent.indices, ent, anim_time_sec * 20.0f32)
         translucent.raw_exposed_faces += q
         translucent.greedy_quads += q
         mark_see_through(mut translucent.vertices, first)
+        redden_hurt(mut translucent.vertices, first_translucent, ent)
     }
 }
 
@@ -736,6 +744,7 @@ pub fn append_allay_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_tim
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let first_translucent = translucent.vertices.len()
         if ent.entity_type != ENTITY_TYPE_ALLAY { continue }
         let (sl, _) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.3f32), floor_f32_to_i32(ent.z.to_f32()))
         let first = translucent.vertices.len()
@@ -744,6 +753,7 @@ pub fn append_allay_mesh(mut translucent: ChunkMesh, world: VoxelWorld, anim_tim
             translucent.greedy_quads += q
         }
         mark_see_through(mut translucent.vertices, first)
+        redden_hurt(mut translucent.vertices, first_translucent, ent)
     }
 }
 
@@ -1080,6 +1090,7 @@ pub fn append_horse_saddles_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     for i in 0u64..keys.len() {
         if !world.saddled.contains(keys[i]) { continue }
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        let first_mesh = mesh.vertices.len()
         let et = ent.entity_type
         let colour = (ent.villager_prof & 7u8).to_u32()
         let (sx, sy, scale) = if et == ENTITY_TYPE_HORSE { (64u32 * (if colour < 7u32 { colour } else { 0u32 }), HORSE_LAYERS_Y, 1.1f32) }
@@ -1099,6 +1110,7 @@ pub fn append_horse_saddles_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
         let q = render_layer_definition(mut mesh.vertices, mut mesh.indices, horse_saddle_layer_definition(world.ridden.contains(keys[i])), pose, anim, sx, sy, vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()), false)
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
+        redden_hurt(mut mesh.vertices, first_mesh, ent)
     }
 }
 
@@ -2672,6 +2684,16 @@ priv fn unit3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
 }
 
 /// One tracked entity's model, lit where it stands: what the mob mesh and the glow outline draw.
+/// `LivingEntityRenderer.getOverlayCoords`: red while `hurtTime` or `deathTime` runs, on the mob's own sheets from
+/// vertex `first` on. What it holds is an item and keeps its colour.
+pub fn redden_hurt(mut verts: Vec<Vertex>, first: u64, ent: RemoteEntity) {
+    if (ent.beam_flags & ENTITY_HURT_FLASH_BIT) == 0u8 && ent.hurt_ticks == 0u8 && ent.death_ticks == 0u8 { return }
+    for i in first..verts.len() {
+        let v = verts[i]
+        if (v.packed_meta & 64u32) != 0u32 { v.packed_meta = v.packed_meta | ENTITY_HURT_META; verts[i] = v }
+    }
+}
+
 pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, anim_time_sec: f32) -> u64 {
     let first = vertices.len()
     let quads: u64 = 0u64
@@ -2705,13 +2727,7 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
             quads += emit_vanilla_entity(mut vertices, mut indices, ent, reg, sky8, blk8)
         }
     }
-    // `LivingEntityRenderer.getOverlayCoords`: red while `hurtTime` or `deathTime` runs. Only the mob's own sheets.
-    if (ent.beam_flags & ENTITY_HURT_FLASH_BIT) != 0u8 || ent.hurt_ticks > 0u8 || ent.death_ticks > 0u8 {
-        for vi in first..vertices.len() {
-            let v = vertices[vi]
-            if (v.packed_meta & 64u32) != 0u32 { v.packed_meta = v.packed_meta | ENTITY_HURT_META; vertices[vi] = v }
-        }
-    }
+    redden_hurt(mut vertices, first, ent)
     quads
 }
 
