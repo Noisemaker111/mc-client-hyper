@@ -1,0 +1,274 @@
+// Which models each block state shows: the state's properties (`block_state_facts.blood`) against the conditions of the
+// block's `blockstates/*.json`.
+
+namespace voxel_client
+
+/// A state's property must be one of these values (`a|b` in the file).
+struct PropertyTest { name: str, wanted: str }
+
+/// One `variants` key or `multipart` entry: it applies when every test of any one clause holds.
+struct VariantRule { clauses: Vec<Vec<PropertyTest>>, picks: Vec<WeightedPick> }
+
+/// One of the models a rule weighs against each other.
+struct WeightedPick { pick: BlockstatePick, weight: u8 }
+
+struct BlockstateRules { multipart: bool, rules: Vec<VariantRule> }
+
+struct StateProperty { name: str, values: Vec<str> }
+
+priv fn property_tests_of_key(key: str) -> Vec<PropertyTest> {
+    let tests: Vec<PropertyTest> = []
+    if key.is_empty() { return tests }
+    let parts = key.split(",")
+    for i in 0u64..parts.len() {
+        let pair = parts[i].split("=")
+        if pair.len() == 2u64 { tests.push(PropertyTest { name: pair[0u64].clone(), wanted: pair[1u64].clone() }) }
+    }
+    tests
+}
+
+priv fn condition_value(c: std.json.Cursor) -> str {
+    if (try c.as_str()) is .Ok(s) { return s }
+    if (try c.as_bool()) is .Ok(b) { return if b { "true" } else { "false" } }
+    if (try c.as_i64()) is .Ok(n) { return "$n" }
+    ""
+}
+
+/// A `when` object as alternative clauses: `OR` adds its members, `AND` and plain properties narrow.
+priv fn condition_clauses(c: std.json.Cursor) -> Vec<Vec<PropertyTest>> {
+    let all: Vec<PropertyTest> = []
+    let any: Vec<Vec<PropertyTest>> = []
+    let cur = c
+    loop {
+        let .Ok(.Some(fld)) = try cur.next_field() else { break }
+        let either = fld.key_eq("OR")
+        if either || fld.key_eq("AND") {
+            let members = fld.value
+            loop {
+                let .Ok(.Some(member)) = try members.next_elem() else { break }
+                let clauses = condition_clauses(member)
+                for i in 0u64..clauses.len() {
+                    if either {
+                        any.push(clauses[i].clone())
+                    } else {
+                        for j in 0u64..clauses[i].len() { all.push(clauses[i][j].clone()) }
+                    }
+                }
+            }
+        } else {
+            let .Ok(name) = try fld.key_str() else { continue }
+            all.push(PropertyTest { name, wanted: condition_value(fld.value) })
+        }
+    }
+    if any.len() == 0u64 {
+        any.push(all)
+    } else {
+        for i in 0u64..any.len() {
+            for j in 0u64..all.len() { any[i].push(all[j].clone()) }
+        }
+    }
+    any
+}
+
+priv fn weighted_pick_of(c: std.json.Cursor) -> Option<WeightedPick> {
+    let weight: u8 = 1u8
+    let fields = c
+    loop {
+        let .Ok(.Some(fld)) = try fields.next_field() else { break }
+        if fld.key_eq("weight") {
+            weight = try { fld.value.as_i64()?.to_u8() } catch { std.json.Bad { .. } => 1u8 }
+        }
+    }
+    if parse_variant_model_fields(c) is .Some(pick) { return .Some(WeightedPick { pick, weight }) }
+    .None
+}
+
+/// An `apply` or variant value: one model, or a list to choose from by weight.
+priv fn weighted_picks(c: std.json.Cursor) -> Vec<WeightedPick> {
+    let out: Vec<WeightedPick> = []
+    let .Ok(kind) = try c.kind() else { return out }
+    if kind == std.json.Kind.Array {
+        let list = c
+        loop {
+            let .Ok(.Some(member)) = try list.next_elem() else { break }
+            if weighted_pick_of(member) is .Some(p) { out.push(p) }
+        }
+    } else if weighted_pick_of(c) is .Some(p) {
+        out.push(p)
+    }
+    out
+}
+
+priv fn blockstate_rules(raw: [u8]) -> BlockstateRules {
+    let rules: Vec<VariantRule> = []
+    let cur = std.json.Cursor.new(raw)
+    loop {
+        let .Ok(.Some(fld)) = try cur.next_field() else { break }
+        if fld.key_eq("variants") {
+            let variants = fld.value
+            loop {
+                let .Ok(.Some(variant)) = try variants.next_field() else { break }
+                let .Ok(key) = try variant.key_str() else { continue }
+                let picks = weighted_picks(variant.value)
+                let clauses: Vec<Vec<PropertyTest>> = []
+                clauses.push(property_tests_of_key(key))
+                if picks.len() > 0u64 { rules.push(VariantRule { clauses, picks }) }
+            }
+            return BlockstateRules { multipart: false, rules }
+        }
+        if fld.key_eq("multipart") {
+            let parts = fld.value
+            loop {
+                let .Ok(.Some(part)) = try parts.next_elem() else { break }
+                let clauses: Vec<Vec<PropertyTest>> = []
+                let picks: Vec<WeightedPick> = []
+                let fields = part
+                loop {
+                    let .Ok(.Some(pf)) = try fields.next_field() else { break }
+                    if pf.key_eq("when") {
+                        clauses = condition_clauses(pf.value)
+                    } else if pf.key_eq("apply") {
+                        picks = weighted_picks(pf.value)
+                    }
+                }
+                if clauses.len() == 0u64 { clauses.push([]) }
+                if picks.len() > 0u64 { rules.push(VariantRule { clauses, picks }) }
+            }
+            return BlockstateRules { multipart: true, rules }
+        }
+    }
+    BlockstateRules { multipart: false, rules }
+}
+
+priv fn holds(clause: Vec<PropertyTest>, properties: Vec<StateProperty>, offset: u64) -> bool {
+    for i in 0u64..clause.len() {
+        // The ids count through the values with the last property fastest.
+        let step: u64 = 1u64
+        let value: str = ""
+        let pi = properties.len()
+        while pi > 0u64 {
+            pi -= 1u64
+            let count = properties[pi].values.len()
+            if properties[pi].name == clause[i].name {
+                value = properties[pi].values[(offset / step) % count].clone()
+                break
+            }
+            step = step * count
+        }
+        let wanted = clause[i].wanted.split("|")
+        let found = false
+        for w in 0u64..wanted.len() {
+            if wanted[w] == value { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// The rules the state at `offset` from its block's first takes: every matching part, or the first matching variant.
+priv fn rules_for_state(file: BlockstateRules, properties: Vec<StateProperty>, offset: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ri in 0u64..file.rules.len() {
+        let clauses = file.rules[ri].clauses
+        for ci in 0u64..clauses.len() {
+            if holds(clauses[ci], properties, offset) {
+                out.push(ri)
+                break
+            }
+        }
+        if !file.multipart && out.len() > 0u64 { break }
+    }
+    out
+}
+
+/// Re-bakes every element-modelled state from its blockstate file, keeping what its block's model already says about
+/// drawing and collision. States that pick the same models share one. Blocks whose files hold no elements (drawn by
+/// their block entity, or built in code) keep what they had.
+/// @derived net/minecraft/client/resources/model/ModelBakery & net/minecraft/client/renderer/block/model/multipart/MultiPart
+pub fn bake_states_from_blockstates(
+    archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch,
+    mut raw_buf: Vec<u8>, mut png_buf: Vec<u8>, mut model_cache: Map<str, RawModel>,
+    mut packer: DynamicAtlasPacker, mut elements: Vec<BakedElement>,
+    mut models: Vec<BakedBlockModel>, mut state_to_model: Vec<u16>,
+) {
+    let blocks = BLOCK_STATE_PROPERTIES.split("|")
+    for bi in 0u64..blocks.len() {
+        let words = blocks[bi].split(" ")
+        let name = words[0u64].clone()
+        let first = decimal(words[1u64].clone()).to_u64()
+        let properties: Vec<StateProperty> = []
+        let count: u64 = 1u64
+        for wi in 2u64..words.len() {
+            let pair = words[wi].split("=")
+            let values: Vec<str> = []
+            let listed = pair[1u64].split(",")
+            for v in 0u64..listed.len() { values.push(listed[v].clone()) }
+            count = count * values.len()
+            properties.push(StateProperty { name: pair[0u64].clone(), values })
+        }
+        let elemental = false
+        for offset in 0u64..count {
+            if models[state_to_model[first + offset].to_u64()].shape_kind == SHAPE_ELEMENTS { elemental = true }
+        }
+        if !elemental { continue }
+        raw_buf.clear()
+        let .Ok(_) = try archive.bytes_into("assets/minecraft/blockstates/${name}.json", opts, mut scratch, mut raw_buf) else { continue }
+        let file = blockstate_rules(raw_buf.view_of())
+        let tint = vanilla_block_tint_mode(name)
+        let baked: Map<str, u16> = Map.new()
+        for offset in 0u64..count {
+            let old = state_to_model[first + offset]
+            if models[old.to_u64()].shape_kind != SHAPE_ELEMENTS { continue }
+            let chosen = rules_for_state(file, properties, offset)
+            let key: str = "${old}"
+            for i in 0u64..chosen.len() { key = "${key},${chosen[i]}" }
+            if baked.lookup(key) is .Some(mid) {
+                state_to_model[first + offset] = mid
+                continue
+            }
+            let start = elements.len().to_u32()
+            for i in 0u64..chosen.len() {
+                let picks = file.rules[chosen[i]].picks
+                let total: u8 = 0u8
+                for k in 0u64..picks.len() { total += picks[k].weight }
+                let from: u8 = 0u8
+                for k in 0u64..picks.len() {
+                    let p = picks[k].pick
+                    let to = from + picks[k].weight
+                    let .Some((tex_map, raw_elems, use_ao)) = resolve_model_chain(
+                        archive, opts, mut scratch, mut raw_buf, mut model_cache, p.model_ref,
+                    ) else { continue }
+                    let ordered = core_before_shell(name, raw_elems)
+                    let before = elements.len()
+                    let _ = append_baked_elements(
+                        archive, opts, mut scratch, mut png_buf, mut packer, mut elements,
+                        tex_map, ordered.view_of(), tint, p.rot_x, p.rot_y, p.uvlock, use_ao,
+                    )
+                    if picks.len() > 1u64 {
+                        for e in before..elements.len() {
+                            let el = elements[e].clone()
+                            el.pick_total = total
+                            el.pick_from = from
+                            el.pick_to = to
+                            el.pick_nested = file.multipart
+                            elements[e] = el
+                        }
+                    }
+                    from = to
+                }
+            }
+            let added = elements.len().to_u32() - start
+            let mid = if added == 0u32 {
+                old
+            } else {
+                let model = models[old.to_u64()].clone()
+                model.elem_start = start
+                model.elem_count = added
+                models.push(model)
+                (models.len() - 1u64).to_u16()
+            }
+            state_to_model[first + offset] = mid
+            baked.insert(move key, mid)
+        }
+    }
+}

@@ -223,12 +223,12 @@ struct ShCutOut {
 @vertex fn vs_shadow_cutout(v: VIn) -> ShCutOut {
   var o: ShCutOut;
   o.clip = u.light_vp * vec4<f32>(v.pos, 1.0);
-  let direct = (v.packed_tm >> 15u) & 1u;
-  let is_raw = (v.packed_tm >> 16u) & 1u;
-  let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, is_raw != 0u);
+  let d15 = (v.packed_tm >> 15u) & 1u;
+  let r16 = (v.packed_tm >> 16u) & 1u;
+  let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, r16 != 0u);
   o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
   o.tile_id = v.packed_tm & 4095u;
-  o.flags = (direct << 5u) | (is_raw << 6u);
+  o.flags = ((d15 | r16) << 5u) | ((r16 & d15) << 6u);
   return o;
 }
 @fragment fn fs_shadow_cutout(f: ShCutOut) {
@@ -273,8 +273,9 @@ struct VOut {
 @vertex fn vs_main(v: VIn) -> VOut {
   var o: VOut;
   o.clip = u.vp * vec4<f32>(v.pos, 1.0);
-  let is_raw = (v.packed_tm >> 16u) & 1u;
-  let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, is_raw != 0u);
+  // Raw without direct marks a tile-local quad the cutout pass culls from behind (`META_CULL_BACK`).
+  let r16 = (v.packed_tm >> 16u) & 1u;
+  let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, r16 != 0u);
   o.uv = vec2<f32>(f32(v.uv_packed & 65535u), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
   let t12 = v.packed_tm & 4095u;
   o.tile_id = select(t12, 0xfffffffeu, t12 == 4095u);
@@ -282,12 +283,15 @@ struct VOut {
   o.shade_ao = f32((v.packed_color >> 24u) & 255u) / 255.0;
   o.world_pos = v.pos;
   let ndir = (v.packed_tm >> 12u) & 7u;
-  let direct = (v.packed_tm >> 15u) & 1u;
+  let d15 = (v.packed_tm >> 15u) & 1u;
+  let culled = r16 & (1u - d15);
+  let direct = d15 | culled;
+  let is_raw = r16 & d15;
   let no_sh = (v.packed_tm >> 17u) & 1u;
   let sky_l = f32((v.packed_tm >> 18u) & 127u) / 127.0;
   let blk_l = f32((v.packed_tm >> 25u) & 127u) / 127.0;
   o.sky_blk = vec2<f32>(sky_l, blk_l);
-  o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u);
+  o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u) | (culled << 8u);
   return o;
 }
 fn decode_face_normal(ndir: u32) -> vec3<f32> {
@@ -474,7 +478,8 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
   // Vanilla `RenderType.cutoutMipped()` enables backface culling on full-cube cutout blocks
   // (all Fancy leaves & glass, encoded with `ndir < 6 && uv_mode == TILED (0)`), preventing
   // reversed back-facing neighbor leaf faces from sealing canopy transparency holes.
-  if (!is_front && (f.flags & 7u) < 6u && (f.flags & 96u) == 0u) {
+  // Block model quads are culled the same way and say so in bit 8.
+  if (!is_front && (((f.flags & 7u) < 6u && (f.flags & 96u) == 0u) || (f.flags & 256u) != 0u)) {
     discard;
   }
   let tex = sample_voxel_tile(f);

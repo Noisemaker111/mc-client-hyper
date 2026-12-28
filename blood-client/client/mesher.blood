@@ -25,6 +25,7 @@ pub const TILE_CLOUD_SENTINEL: u32 = 0xffff_fffeu32
 ///   - bit  6:      raw_atlas_uv (1 = sample full 1024x1024 atlas directly at `(u, v)`, for mob sheets)
 ///   - bits 8..15:  sky_light (0..255 smooth Vanilla light curve)
 ///   - bits 16..23: block_light (0..255 smooth Vanilla light curve)
+///   - bit  24:     cull_back (1 = a cutout tile quad seen from the front only)
 @derive(Copy, Eq)
 pub struct Vertex {
     pub x: f32
@@ -71,6 +72,9 @@ pub fn pack_vertex_color(r: u8, g: u8, b: u8, shade_ao: f32) -> u32 {
 pub fn pack_rgb_u32(r: u8, g: u8, b: u8) -> u32 {
     r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32)
 }
+
+/// `packed_meta` bit 24: the cutout pass discards this quad seen from behind.
+pub const META_CULL_BACK: u32 = 0x01000000u32
 
 pub const UV_MODE_TILED: u32 = 0u32
 pub const UV_MODE_DIRECT: u32 = 32u32
@@ -157,6 +161,12 @@ priv fn empty_mask() -> CellMask {
 /// `WeightedBakedModel.getQuads` (`Math.abs((int)random.nextLong()) % total_weight`).
 /// @derived net/minecraft/util/Mth.getSeed & net/minecraft/world/level/levelgen/SingleThreadedRandomSource & net/minecraft/client/resources/model/WeightedBakedModel.getQuads
 priv fn vanilla_weighted_variant_index(wx: i32, wy: i32, wz: i32, total_weight: i32) -> u8 {
+    weighted_pick(wx, wy, wz, total_weight, false)
+}
+
+/// As above; a multipart first draws one long from the position and reseeds each part with it (`MultiPartBakedModel`).
+/// @derived net/minecraft/client/resources/model/MultiPartBakedModel.getQuads
+priv fn weighted_pick(wx: i32, wy: i32, wz: i32, total_weight: i32, nested: bool) -> u8 {
     let x_term: i64 = (wx.wrapping_mul(3_129_871)).to_i64()
     let z_term: i64 = wz.to_i64().wrapping_mul(116_129_781i64)
     let h0: i64 = x_term ^ z_term ^ wy.to_i64()
@@ -167,6 +177,13 @@ priv fn vanilla_weighted_variant_index(wx: i32, wy: i32, wz: i32, total_weight: 
     let s0: u64 = (seed_in ^ mult) & mask48
     let s1: u64 = (s0.wrapping_mul(mult).wrapping_add(11u64)) & mask48
     let s2: u64 = (s1.wrapping_mul(mult).wrapping_add(11u64)) & mask48
+    if nested {
+        let high: u64 = (s1 >> 16u64) << 32u64
+        let low: i32 = (s2 >> 16u64).to_u32().to_i32()
+        let again: u64 = (high.wrapping_add(low.to_i64().to_u64()) ^ mult) & mask48
+        s1 = (again.wrapping_mul(mult).wrapping_add(11u64)) & mask48
+        s2 = (s1.wrapping_mul(mult).wrapping_add(11u64)) & mask48
+    }
     let lo: i32 = (s2 >> 16u64).to_u32().to_i32()
     if lo == -2_147_483_648i32 { return 0u8 }
     let mag: i32 = if lo < 0 { -lo } else { lo }
@@ -174,35 +191,22 @@ priv fn vanilla_weighted_variant_index(wx: i32, wy: i32, wz: i32, total_weight: 
 }
 
 /// Exact Vanilla 1.21.1 `BlockBehaviour$BlockStateBase.getOffset` (`OffsetType.XZ` & `OffsetType.XYZ`)
-/// using `Mth.getSeed(x, 0, z)` (`maxHorizontalOffset = 0.25f` / `0.125f` for `pointed_dripstone`,
-/// `maxVerticalOffset = 0.2f` for `short_grass`, `fern`, `small_dripleaf`).
+/// using `Mth.getSeed(x, 0, z)`; `kind` is `BakedRegistry.state_offset_kind`.
 /// @derived net/minecraft/world/level/block/state/BlockBehaviour$Properties.offsetType & net/minecraft/world/level/block/PointedDripstoneBlock.getMaxHorizontalOffset
-priv fn vanilla_block_offset(st: u16, wx: i32, wz: i32) -> (f32, f32, f32) {
-    let is_xyz = st == 2_005u16 || st == 2_006u16 || (st >= 24_885u16 && st <= 24_900u16)
-    let is_drip = st >= 24_748u16 && st <= 24_767u16
-    let is_xz = is_drip
-        || (st >= 38u16 && st <= 77u16)
-        || (st >= 2_010u16 && st <= 2_011u16)
-        || (st >= 2_075u16 && st <= 2_088u16)
-        || (st >= 10_748u16 && st <= 10_759u16)
-        || (st >= 12_507u16 && st <= 12_508u16)
-        || (st >= 12_944u16 && st <= 12_956u16)
-        || st == 18_594u16
-        || st == 18_595u16
-        || st == 18_665u16
-        || st == 24_901u16
-    if !is_xyz && !is_xz { return (0.0f32, 0.0f32, 0.0f32) }
+priv fn vanilla_block_offset(kind: u16, wx: i32, wz: i32) -> (f32, f32, f32) {
+    if kind == 0u16 { return (0.0f32, 0.0f32, 0.0f32) }
     let x_term: i64 = (wx.wrapping_mul(3_129_871)).to_i64()
     let z_term: i64 = wz.to_i64().wrapping_mul(116_129_781i64)
     let h0: i64 = x_term ^ z_term
     let h1: i64 = h0.wrapping_mul(h0).wrapping_mul(42_317_861i64).wrapping_add(h0.wrapping_mul(11i64))
     let seed: i64 = h1 >> 16i64
-    let max_h: f32 = if is_drip { 0.125f32 } else { 0.25f32 }
+    let max_h: f32 = if kind == 3u16 { 0.125f32 } else { 0.25f32 }
     let rx_raw: f32 = (((seed & 15i64).to_f32() / 15.0f32) - 0.5f32) * 0.5f32
     let rz_raw: f32 = ((((seed >> 8i64) & 15i64).to_f32() / 15.0f32) - 0.5f32) * 0.5f32
     let dx: f32 = if rx_raw < -max_h { -max_h } else if rx_raw > max_h { max_h } else { rx_raw }
     let dz: f32 = if rz_raw < -max_h { -max_h } else if rz_raw > max_h { max_h } else { rz_raw }
-    let dy: f32 = if is_xyz { ((((seed >> 4i64) & 15i64).to_f32() / 15.0f32) - 1.0f32) * 0.2f32 } else { 0.0f32 }
+    let max_v: f32 = if kind == 2u16 { 0.2f32 } else if kind == 4u16 { 0.1f32 } else { 0.0f32 }
+    let dy: f32 = ((((seed >> 4i64) & 15i64).to_f32() / 15.0f32) - 1.0f32) * max_v
     (dx, dy, dz)
 }
 
@@ -528,8 +532,10 @@ pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
         let v = verts[i]
         let tile12: u32 = if v.tile_id == TILE_CLOUD_SENTINEL { 4_095u32 } else { v.tile_id & 4_095u32 }
         let ndir: u32 = v.packed_meta & 7u32
-        let direct_bit: u32 = (v.packed_meta >> 5u32) & 1u32
-        let raw_bit: u32 = (v.packed_meta >> 6u32) & 1u32
+        // The GPU word has no bit to spare: raw without direct, which no other quad says, stands for `META_CULL_BACK`.
+        let culled: bool = (v.packed_meta & META_CULL_BACK) != 0u32
+        let direct_bit: u32 = if culled { 0u32 } else { (v.packed_meta >> 5u32) & 1u32 }
+        let raw_bit: u32 = if culled { 1u32 } else { (v.packed_meta >> 6u32) & 1u32 }
         let uv_scale: f32 = if raw_bit != 0u32 { 4096.0f32 } else { 2048.0f32 }
         let uv_p = pack_uv_scaled(v.u, uv_scale) | (pack_uv_scaled(v.v, uv_scale) << 16u32)
         let nosh_bit: u32 = (v.packed_meta >> 7u32) & 1u32
@@ -878,16 +884,20 @@ priv fn rotate_local_point(el: BakedElement, px: f32, py: f32, pz: f32) -> (f32,
     if el.has_rot && el.rot_angle.abs() > 0.01f32 {
         let axis = el.rot_axis & 3u8
         let rescale = (el.rot_axis & 0x80u8) != 0u8
+        // JOML's `rotationAxis` quaternion turned into a matrix, rounded as `f32` rounds it: the rounding decides which
+        // way a face turned exactly 45 degrees counts as looking.
+        let half = el.rot_angle * 0.017453292f32 / 2.0f32
+        let qs = std.f32.sin(half)
+        let qw = std.f32.sqrt(1.0f32 - qs * qs)
+        let c = qw * qw - qs * qs
+        let s = qs * qw + qs * qw
         let sc = if !rescale {
             1.0f32
         } else if (el.rot_angle.abs() - 22.5f32).abs() < 1.0f32 {
-            1.0823922f32 // `1.0f / cos(22.5 deg)` (`FaceBakery.RESCALE_22_5 + 1`)
+            (1.0f32 / std.f32.cos(0.3926991f32) - 1.0f32) + 1.0f32
         } else {
-            1.41421356f32 // `1.0f / cos(45 deg)` (`FaceBakery.RESCALE_45 + 1`)
+            (1.0f32 / std.f32.cos(0.7853982f32) - 1.0f32) + 1.0f32
         }
-        let rad = el.rot_angle * 0.0174532925f32
-        let s = std.f32.sin(rad)
-        let c = std.f32.cos(rad)
         let dx = x - el.rot_ox
         let dy = y - el.rot_oy
         let dz = z - el.rot_oz
@@ -1034,6 +1044,61 @@ priv fn resolve_multipart_props_with_neighbors(
 /// Emits one Mojang JSON `BakedElement` cuboid with full element-level & blockstate `(x, y)`
 /// 3D rotations, rotated culling/lighting normals, and smooth 3x3 biome tinting!
 /// @derived net/minecraft/client/renderer/block/model/FaceBakery.bakeQuad & net/minecraft/world/level/block/IronBarsBlock.skipRendering
+/// Three corners of a face of the unit cube: one and its two neighbours.
+priv fn unit_face_corners(dir: u32) -> ((f32, f32, f32), (f32, f32, f32), (f32, f32, f32)) {
+    let side: f32 = if dir == 0u32 || dir == 2u32 || dir == 4u32 { 1.0f32 } else { 0.0f32 }
+    if dir < 2u32 {
+        ((0.0f32, side, 0.0f32), (1.0f32, side, 0.0f32), (0.0f32, side, 1.0f32))
+    } else if dir < 4u32 {
+        ((side, 0.0f32, 0.0f32), (side, 0.0f32, 1.0f32), (side, 1.0f32, 0.0f32))
+    } else {
+        ((0.0f32, 0.0f32, side), (1.0f32, 0.0f32, side), (0.0f32, 1.0f32, side))
+    }
+}
+
+/// `uv` carried from the frame whose corners read `from_*` into the one whose corners read `to_*`.
+priv fn turned_uv(
+    uv: (f32, f32), from_o: (f32, f32), from_a: (f32, f32), from_b: (f32, f32),
+    to_o: (f32, f32), to_a: (f32, f32), to_b: (f32, f32),
+) -> (f32, f32) {
+    let a = (uv.0 - from_o.0) * (from_a.0 - from_o.0) + (uv.1 - from_o.1) * (from_a.1 - from_o.1)
+    let b = (uv.0 - from_o.0) * (from_b.0 - from_o.0) + (uv.1 - from_o.1) * (from_b.1 - from_o.1)
+    (
+        to_o.0 + a * (to_a.0 - to_o.0) + b * (to_b.0 - to_o.0),
+        to_o.1 + a * (to_a.1 - to_o.1) + b * (to_b.1 - to_o.1),
+    )
+}
+
+/// The face direction (up, down, east, west, south, north) nearest a quad's normal; ties go to the first of vanilla's
+/// down, up, north, south, west, east, and a quad with no area looks up.
+/// @derived net/minecraft/client/renderer/block/model/FaceBakery.calculateFacing
+priv fn quad_facing(p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32)) -> u32 {
+    let ax = p2.0 - p1.0; let ay = p2.1 - p1.1; let az = p2.2 - p1.2
+    let bx = p0.0 - p1.0; let by = p0.1 - p1.1; let bz = p0.2 - p1.2
+    let nx = ay * bz - az * by
+    let ny = az * bx - ax * bz
+    let nz = ax * by - ay * bx
+    let length = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    if length < 0.000001f32 { return 0u32 }
+    let dots: [f32; 6] = [-ny, ny, -nz, nz, -nx, nx]
+    let dirs: [u32; 6] = [1u32, 0u32, 5u32, 4u32, 3u32, 2u32]
+    let best: f32 = 0.0f32
+    let facing: u32 = 0u32
+    for i in 0u64..6u64 {
+        let d = dots[i] / length
+        if d > best {
+            best = d
+            facing = dirs[i]
+        }
+    }
+    facing
+}
+
+/// How far into the cell a point lies along the axis of face direction `dir`.
+priv fn depth_along(p: (f32, f32, f32), wx: f32, wy: f32, wz: f32, dir: u32) -> f32 {
+    if dir < 2u32 { p.1 - wy } else if dir < 4u32 { p.0 - wx } else { p.2 - wz }
+}
+
 priv fn emit_baked_element(
     job: SectionMeshJob,
     reg: BakedRegistry,
@@ -1043,27 +1108,36 @@ priv fn emit_baked_element(
     render_pass: u8,
     emissive: u8,
     self_mp_kind: u8,
+    culled: bool,
     mut verts: Vec<Vertex>,
     mut inds: Vec<u32>,
     mut raw_faces: u64,
     mut quads: u64,
 ) {
-    let (loc_sky, loc_blk) = section_job_get_light(job, bx, by, bz)
-    let eff_blk = if emissive > loc_blk { emissive } else { loc_blk }
+    let self_state = section_job_get_state(job, bx, by, bz)
 
     let x0 = el.x0; let y0 = el.y0; let z0 = el.z0
     let x1 = el.x1; let y1 = el.y1; let z1 = el.z1
 
     let faces: [BakedFace; 6] = [el.f_up, el.f_down, el.f_east, el.f_west, el.f_south, el.f_north]
-    for fdir in 0u32..6u32 {
+    // `BakedModel.getQuads` answers down, up, north, south, west, east. Planes drawn back to back keep that order.
+    let order: [u32; 6] = [1u32, 0u32, 5u32, 4u32, 3u32, 2u32]
+    for oi in 0u64..6u64 {
+        let fdir = order[oi]
         let bf = faces[fdir.to_u64()]
-        if !bf.present { continue }
+        if !bf.present || (bf.cull_dir >= 0i8) != culled { continue }
 
         let rot_dir = rotate_face_dir(fdir, el.bs_rot_x, el.bs_rot_y)
         if bf.cull_dir >= 0i8 {
             let (cdx, cdy, cdz) = neighbor_offset_for_dir(bf.cull_dir.to_u32())
-            let cnb_m = reg.model_for_state(section_job_get_state(job, bx + cdx, by + cdy, bz + cdz))
-            if cnb_m.is_opaque_occluder || (self_mp_kind == MP_PANE_OR_BARS && cnb_m.multipart_kind == MP_PANE_OR_BARS) {
+            let cnb_st = section_job_get_state(job, bx + cdx, by + cdy, bz + cdz)
+            let cnb_m = reg.model_for_state(cnb_st)
+            let covered = if reg.state_profile.len() > 0u64 {
+                reg.face_hidden_by(self_state, cnb_st, bf.cull_dir.to_u32())
+            } else {
+                cnb_m.is_opaque_occluder
+            }
+            if covered || (self_mp_kind == MP_PANE_OR_BARS && cnb_m.multipart_kind == MP_PANE_OR_BARS) {
                 continue
             }
         }
@@ -1077,25 +1151,6 @@ priv fn emit_baked_element(
             }
         }
 
-        let (ndx, ndy, ndz) = neighbor_offset_for_dir(rot_dir)
-        let on_boundary = if fdir == 0u32 { y1 >= 0.99f32 }
-            else if fdir == 1u32 { y0 <= 0.01f32 }
-            else if fdir == 2u32 { x1 >= 0.99f32 }
-            else if fdir == 3u32 { x0 <= 0.01f32 }
-            else if fdir == 4u32 { z1 >= 0.99f32 }
-            else { z0 <= 0.01f32 }
-
-        let (ns, nb) = if on_boundary {
-            section_job_get_light(job, bx + ndx, by + ndy, bz + ndz)
-        } else {
-            let (nbs, nbb) = section_job_get_light(job, bx + ndx, by + ndy, bz + ndz)
-            let os = if nbs > loc_sky { nbs } else { loc_sky }
-            let ob = if nbb > eff_blk { nbb } else { eff_blk }
-            (os, ob)
-        }
-        let sb = if emissive > nb { emissive } else { nb }
-        let s8 = vanilla_light_to_u8(ns.to_f32())
-        let b8 = vanilla_light_to_u8(sb.to_f32())
         let uv_rot = (bf.tint_mode >> 6u8) & 3u8
         let tm_low = bf.tint_mode & 0x3fu8
         let (tr, tg, tb) = if tm_low == TINT_REDSTONE {
@@ -1124,79 +1179,75 @@ priv fn emit_baked_element(
             blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, tm_low)
         }
 
-        let (p0, p1, p2, p3) = if fdir == 0u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
-            )
+        let (v0, v1, v2, v3): ((f32, f32, f32), (f32, f32, f32), (f32, f32, f32), (f32, f32, f32)) = if fdir == 0u32 {
+            ((x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0))
         } else if fdir == 1u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
-            )
+            ((x0, y0, z1), (x0, y0, z0), (x1, y0, z0), (x1, y0, z1))
         } else if fdir == 2u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
-            )
+            ((x1, y1, z1), (x1, y0, z1), (x1, y0, z0), (x1, y1, z0))
         } else if fdir == 3u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
-            )
+            ((x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1))
         } else if fdir == 4u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
-            )
+            ((x0, y1, z1), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1))
         } else {
-            (
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
-            )
+            ((x1, y1, z0), (x1, y0, z0), (x0, y0, z0), (x0, y1, z0))
+        }
+        let p0 = transform_elem_pt(el, wx, wy, wz, v0.0, v0.1, v0.2)
+        let p1 = transform_elem_pt(el, wx, wy, wz, v1.0, v1.1, v1.2)
+        let p2 = transform_elem_pt(el, wx, wy, wz, v2.0, v2.1, v2.2)
+        let p3 = transform_elem_pt(el, wx, wy, wz, v3.0, v3.1, v3.2)
+
+        // Exact Vanilla `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` (`bc 18..41`).
+        let (q0, q1, q2, q3) = if uv_rot == 1u8 {
+            (p3, p0, p1, p2)
+        } else if uv_rot == 2u8 {
+            (p2, p3, p0, p1)
+        } else if uv_rot == 3u8 {
+            (p1, p2, p3, p0)
+        } else {
+            (p0, p1, p2, p3)
+        }
+        let uv0 = (bf.u0, bf.v0); let uv1 = (bf.u0, bf.v1); let uv2 = (bf.u1, bf.v1); let uv3 = (bf.u1, bf.v0)
+        if (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0) {
+            // `FaceBakery.recomputeUVs`: turn the declared coordinates as the face turned, so the texture stays put.
+            let turn = el.clone()
+            turn.has_rot = false
+            let (o, a, b) = unit_face_corners(fdir)
+            let from_o = uvlock_corner_uv(o, 0.0f32, 0.0f32, 0.0f32, fdir)
+            let from_a = uvlock_corner_uv(a, 0.0f32, 0.0f32, 0.0f32, fdir)
+            let from_b = uvlock_corner_uv(b, 0.0f32, 0.0f32, 0.0f32, fdir)
+            let to_o = uvlock_corner_uv(rotate_local_point(turn, o.0, o.1, o.2), 0.0f32, 0.0f32, 0.0f32, rot_dir)
+            let to_a = uvlock_corner_uv(rotate_local_point(turn, a.0, a.1, a.2), 0.0f32, 0.0f32, 0.0f32, rot_dir)
+            let to_b = uvlock_corner_uv(rotate_local_point(turn, b.0, b.1, b.2), 0.0f32, 0.0f32, 0.0f32, rot_dir)
+            uv0 = turned_uv(uv0, from_o, from_a, from_b, to_o, to_a, to_b)
+            uv1 = turned_uv(uv1, from_o, from_a, from_b, to_o, to_a, to_b)
+            uv2 = turned_uv(uv2, from_o, from_a, from_b, to_o, to_a, to_b)
+            uv3 = turned_uv(uv3, from_o, from_a, from_b, to_o, to_a, to_b)
         }
 
-        let (q0, q1, q2, q3, uv0, uv1, uv2, uv3) = if (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0) && uv_rot == 0u8 {
-            (
-                p0, p1, p2, p3,
-                uvlock_corner_uv(p0, wx, wy, wz, rot_dir),
-                uvlock_corner_uv(p1, wx, wy, wz, rot_dir),
-                uvlock_corner_uv(p2, wx, wy, wz, rot_dir),
-                uvlock_corner_uv(p3, wx, wy, wz, rot_dir),
-            )
-        } else {
-            // Exact Vanilla `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` (`bc 18..41`).
-            let (r0, r1, r2, r3) = if uv_rot == 1u8 {
-                (p3, p0, p1, p2)
-            } else if uv_rot == 2u8 {
-                (p2, p3, p0, p1)
-            } else if uv_rot == 3u8 {
-                (p1, p2, p3, p0)
-            } else {
-                (p0, p1, p2, p3)
-            }
-            (r0, r1, r2, r3, (bf.u0, bf.v0), (bf.u0, bf.v1), (bf.u1, bf.v1), (bf.u1, bf.v0))
-        }
+        // `FaceBakery.calculateFacing`: the side the turned quad looks to, which shades and lights it.
+        let facing = quad_facing(
+            rotate_local_point(el, v0.0, v0.1, v0.2), rotate_local_point(el, v1.0, v1.1, v1.2), rotate_local_point(el, v2.0, v2.1, v2.2),
+        )
 
-        // Exact Vanilla `ModelBlockRenderer.tesselateBlock` (`bc 0..27`): use smooth AO only when
-        // `emissive == 0`, `el.shade`, AND `BakedModel.useAmbientOcclusion()` (`(rot_axis & 0x20) == 0`).
+        // `ModelBlockRenderer.calculateShape`: whether the turned face lies on the side of the cell it looks out of.
+        let (ndx, ndy, ndz) = neighbor_offset_for_dir(facing)
+        let d0 = depth_along(q0, wx, wy, wz, facing)
+        let d1 = depth_along(q1, wx, wy, wz, facing)
+        let d2 = depth_along(q2, wx, wy, wz, facing)
+        let d3 = depth_along(q3, wx, wy, wz, facing)
+        let flat = (d0 - d1).abs() < 0.0001f32 && (d0 - d2).abs() < 0.0001f32 && (d0 - d3).abs() < 0.0001f32
+        let outward = facing == 0u32 || facing == 2u32 || facing == 4u32
+        let at_side = if outward { d0 > 0.9999f32 } else { d0 < 0.0001f32 }
+        let on_boundary = flat && (at_side || reg.is_opaque_occluder(self_state))
+
+        // `ModelBlockRenderer.tesselateBlock`: smooth AO unless the state glows or the model turns it off
+        // (`rot_axis & 0x20`). A face with `shade: false` keeps its AO and loses only the side's fixed shade.
         let use_ao = (el.rot_axis & 0x20u8) == 0u8
-        if (on_boundary || render_pass != PASS_TRANSLUCENT) && emissive == 0u8 && el.shade && use_ao {
-            let (ux, uy, uz, vx, vy, vz): (i64, i64, i64, i64, i64, i64) = if rot_dir == 0u32 || rot_dir == 1u32 {
+        if emissive == 0u8 && use_ao {
+            let (ux, uy, uz, vx, vy, vz): (i64, i64, i64, i64, i64, i64) = if facing == 0u32 || facing == 1u32 {
                 (1, 0, 0, 0, 0, 1)
-            } else if rot_dir == 2u32 || rot_dir == 3u32 {
+            } else if facing == 2u32 || facing == 3u32 {
                 (0, 0, 1, 0, 1, 0)
             } else {
                 (1, 0, 0, 0, 1, 0)
@@ -1209,33 +1260,48 @@ priv fn emit_baked_element(
             let (ac10, sc10, bc10) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz, -vx, -vy, -vz)
             let (ac11, sc11, bc11) = compute_smooth_corner(job, reg, nx, ny, nz,  ux,  uy,  uz,  vx,  vy,  vz)
             let a00 = ao_factor(ac00); let a01 = ao_factor(ac01); let a10 = ao_factor(ac10); let a11 = ao_factor(ac11)
-            let s00 = if sc00 > s8 || on_boundary { sc00.to_f32() } else { s8.to_f32() }
-            let s01 = if sc01 > s8 || on_boundary { sc01.to_f32() } else { s8.to_f32() }
-            let s10 = if sc10 > s8 || on_boundary { sc10.to_f32() } else { s8.to_f32() }
-            let s11 = if sc11 > s8 || on_boundary { sc11.to_f32() } else { s8.to_f32() }
-            let b00 = if bc00 > b8 || on_boundary { bc00.to_f32() } else { b8.to_f32() }
-            let b01 = if bc01 > b8 || on_boundary { bc01.to_f32() } else { b8.to_f32() }
-            let b10 = if bc10 > b8 || on_boundary { bc10.to_f32() } else { b8.to_f32() }
-            let b11 = if bc11 > b8 || on_boundary { bc11.to_f32() } else { b8.to_f32() }
-            let (su0, sv0) = elem_corner_uv_st(q0, wx, wy, wz, rot_dir)
-            let (su1, sv1) = elem_corner_uv_st(q1, wx, wy, wz, rot_dir)
-            let (su2, sv2) = elem_corner_uv_st(q2, wx, wy, wz, rot_dir)
-            let (su3, sv3) = elem_corner_uv_st(q3, wx, wy, wz, rot_dir)
+            let s00 = sc00.to_f32(); let s01 = sc01.to_f32(); let s10 = sc10.to_f32(); let s11 = sc11.to_f32()
+            let b00 = bc00.to_f32(); let b01 = bc01.to_f32(); let b10 = bc10.to_f32(); let b11 = bc11.to_f32()
+            let (su0, sv0) = elem_corner_uv_st(q0, wx, wy, wz, facing)
+            let (su1, sv1) = elem_corner_uv_st(q1, wx, wy, wz, facing)
+            let (su2, sv2) = elem_corner_uv_st(q2, wx, wy, wz, facing)
+            let (su3, sv3) = elem_corner_uv_st(q3, wx, wy, wz, facing)
             let (fa0, fs0, fb0) = bilerp_ao_light(su0, sv0, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
             let (fa1, fs1, fb1) = bilerp_ao_light(su1, sv1, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
             let (fa2, fs2, fb2) = bilerp_ao_light(su2, sv2, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
             let (fa3, fs3, fb3) = bilerp_ao_light(su3, sv3, a00, a01, a10, a11, s00, s01, s10, s11, b00, b01, b10, b11)
             push_lit_quad_uv4_ao(
                 mut verts, mut inds, q0, q1, q2, q3, uv0, uv1, uv2, uv3,
-                bf.tile_id, rot_dir, render_pass, el.shade,
+                bf.tile_id, facing, render_pass, el.shade,
                 tr, tg, tb, fa0, fa1, fa2, fa3, fs0, fs1, fs2, fs3, fb0, fb1, fb2, fb3,
             )
         } else {
+            // `tesselateWithoutAO`: a culled face takes the light of the cell it culls against, any other the light of
+            // the cell it looks into when it lies on that side, else of its own. The state's own glow counts in both.
+            let (lx, ly, lz) = if bf.cull_dir >= 0i8 {
+                neighbor_offset_for_dir(bf.cull_dir.to_u32())
+            } else if on_boundary {
+                (ndx, ndy, ndz)
+            } else {
+                (0i64, 0i64, 0i64)
+            }
+            let (ls, lb) = section_job_get_light(job, bx + lx, by + ly, bz + lz)
+            let lit = reg.state_full_bright(self_state)
+            let s8 = vanilla_light_to_u8((if lit { 15u8 } else { ls }).to_f32())
+            let b8 = vanilla_light_to_u8((if lit { 15u8 } else if emissive > lb { emissive } else { lb }).to_f32())
             push_lit_quad_uv4_ao(
                 mut verts, mut inds, q0, q1, q2, q3, uv0, uv1, uv2, uv3,
-                bf.tile_id, rot_dir, render_pass, el.shade,
+                bf.tile_id, facing, render_pass, el.shade,
                 tr, tg, tb, 1.0f32, 1.0f32, 1.0f32, 1.0f32, s8, s8, s8, s8, b8, b8, b8, b8,
             )
+        }
+        // Vanilla's cutout layers cull back faces, which the client's pipeline leaves to the shader.
+        if render_pass == PASS_CUTOUT {
+            for k in verts.len() - 4u64..verts.len() {
+                let v = verts[k]
+                v.packed_meta = v.packed_meta | META_CULL_BACK
+                verts[k] = v
+            }
         }
         raw_faces += 1u64
         quads += 1u64
@@ -1257,15 +1323,26 @@ priv fn emit_element_slice_to_pass(
     mut tr_verts: Vec<Vertex>, mut tr_inds: Vec<u32>, mut tr_raw: u64, mut tr_quads: u64,
 ) {
     let end = start + count
-    for ei in start..end {
+    // `SimpleBakedModel` hands out the faces a neighbour can hide ahead of those nothing hides.
+    for turn in 0u64..count * 2u64 {
+        let culled = turn < count
+        let ei = start + turn % count
         if ei >= reg.elements.len() { break }
         let el = reg.elements[ei]
+        if el.pick_total > 1u8 {
+            let below: i32 = if reg.state_seeded_below(section_job_get_state(job, bx, by, bz)) { 1i32 } else { 0i32 }
+            let pick = weighted_pick(
+                job.key.cx * 16 + bx.to_i32(), job.key.sy * 16 + by.to_i32() - below, job.key.cz * 16 + bz.to_i32(),
+                el.pick_total.to_i32(), el.pick_nested,
+            )
+            if pick < el.pick_from || pick >= el.pick_to { continue }
+        }
         if render_pass == PASS_OPAQUE {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_OPAQUE, emissive, self_mp_kind, mut op_verts, mut op_inds, mut op_raw, mut op_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_OPAQUE, emissive, self_mp_kind, culled, mut op_verts, mut op_inds, mut op_raw, mut op_quads)
         } else if render_pass == PASS_TRANSLUCENT {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_TRANSLUCENT, emissive, self_mp_kind, mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_TRANSLUCENT, emissive, self_mp_kind, culled, mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads)
         } else {
-            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, emissive, self_mp_kind, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
+            emit_baked_element(job, reg, el, bx, by, bz, wx, wy, wz, PASS_CUTOUT, emissive, self_mp_kind, culled, mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads)
         }
     }
 }
@@ -1376,7 +1453,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let nb_st = section_job_get_state(job, nx, ny, nz)
                     let nb_m = reg.model_for_state(nb_st)
-                    if should_cull_against_neighbor(eff_st, m, nb_st, nb_m) {
+                    if should_cull_against_neighbor(eff_st, m, nb_st, nb_m) || reg.face_hidden_by(eff_st, nb_st, face_dir) {
                         mask[idx] = empty_mask()
                         continue
                     }
@@ -1708,7 +1785,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let nb_st = section_job_get_state(job, nx, ny, nz)
                     let nb_m = reg.model_for_state(nb_st)
                     let unloaded_fluid = m.shape_kind == SHAPE_FLUID && ((nx >= 16 && job.pos_x.len() == 0u64) || (nx < 0 && job.neg_x.len() == 0u64) || (nz >= 16 && job.pos_z.len() == 0u64) || (nz < 0 && job.neg_z.len() == 0u64))
-                    if unloaded_fluid || should_cull_against_neighbor(raw_st, m, nb_st, nb_m) { smask[idx] = empty_simple_mask(); continue }
+                    if unloaded_fluid || should_cull_against_neighbor(raw_st, m, nb_st, nb_m) || reg.face_hidden_by(raw_st, nb_st, face_dir) { smask[idx] = empty_simple_mask(); continue }
 
                     let is_fluid = m.shape_kind == SHAPE_FLUID
                     let lowered = if is_fluid {
@@ -1960,7 +2037,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     continue
                 }
                 let (off_x, off_y, off_z) = vanilla_block_offset(
-                    raw_st,
+                    reg.state_offset_kind(raw_st),
                     job.key.cx * 16 + bx.to_i32(),
                     job.key.cz * 16 + bz.to_i32(),
                 )
@@ -2009,7 +2086,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     emit_element_slice_to_pass(
                         job, reg, m.elem_start.to_u64(), m.elem_count.to_u64(),
-                        bx, by, bz, wx, wy_o, wz_o, m.render_pass, m.light_emission, MP_NONE,
+                        bx, by, bz, wx, wy_o, wz_o, m.render_pass, reg.state_light(raw_st), MP_NONE,
                         mut op_verts, mut op_inds, mut op_raw, mut op_quads,
                         mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads,
                         mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads,
@@ -2024,7 +2101,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                             if multipart_part_matches(part, props) {
                                 emit_element_slice_to_pass(
                                     job, reg, part.elem_start.to_u64(), part.elem_count.to_u64(),
-                                    bx, by, bz, wx, wy, wz, m.render_pass, m.light_emission, m.multipart_kind,
+                                    bx, by, bz, wx, wy, wz, m.render_pass, reg.state_light(raw_st), m.multipart_kind,
                                     mut op_verts, mut op_inds, mut op_raw, mut op_quads,
                                     mut cut_verts, mut cut_inds, mut cut_raw, mut cut_quads,
                                     mut tr_verts, mut tr_inds, mut tr_raw, mut tr_quads,

@@ -98,6 +98,12 @@ pub struct BakedElement {
     pub f_west: BakedFace
     pub f_south: BakedFace
     pub f_north: BakedFace
+    /// Where the blockstate file weighs several models against each other: the total weight, and the part of it this
+    /// element's model holds. `pick_nested` marks a multipart's part, which reseeds before it picks.
+    pub pick_total: u8 = 1u8
+    pub pick_from: u8 = 0u8
+    pub pick_to: u8 = 1u8
+    pub pick_nested: bool = false
 }
 
 /// One Mojang `multipart` `"when"` condition clause (all non-empty fields must match).
@@ -214,6 +220,12 @@ pub struct BakedRegistry {
     pub multiparts: Vec<MultipartModel>
     pub biomes: BiomeColorTable
     /// First `lectern` state id (0 when unbaked), and the posed `BookModel` its books draw.
+    /// Per state: light emission, and its row of `FACE_PROFILES`; then those profiles and the shapes they name.
+    pub state_emission: Vec<u16> = []
+    pub state_placement: Vec<u16> = []
+    pub state_profile: Vec<u16> = []
+    pub face_profiles: Vec<u16> = []
+    pub face_shapes: Vec<u16> = []
     pub lectern_base: u16 = 0u16
     pub lectern_book: Vec<BookFace> = []
     pub lectern_book_tiles: Vec<u32> = []
@@ -1530,6 +1542,22 @@ priv fn append_baked_elements(
     (elem_start, elem_count, icon_tile, any_cut, any_trans)
 }
 
+/// Translucent nested cubes (`honey_block.json` lists the outer shell first): the inner core is drawn before the shell,
+/// so the translucent pass, which writes depth, never hides it.
+priv fn core_before_shell(block_name: str, raw_elems: Vec<RawElement>) -> Vec<RawElement> {
+    if raw_elems.len() == 2u64
+        && vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, false, false) == PASS_TRANSLUCENT
+        && is_full_unit_element(raw_elems[0u64])
+        && !is_full_unit_element(raw_elems[1u64])
+    {
+        let sw: Vec<RawElement> = Vec.with_capacity(2u64)
+        sw.push(raw_elems[1u64].clone())
+        sw.push(raw_elems[0u64].clone())
+        return sw
+    }
+    raw_elems.clone()
+}
+
 /// Bakes one resolved `BlockstatePick` (`model_ref`, `rot_x`, `rot_y`) directly from `client.jar`.
 priv fn bake_from_pick(
     archive: zip.Archive,
@@ -1721,20 +1749,7 @@ priv fn bake_from_pick(
 
     // 5. General Mojang multi-element / partial-box models (stairs, slabs, doors, wall torches, snow layers, rails, fire, portal).
     if raw_elems.len() > 0u64 {
-        // Translucent 2-element nested cubes (`honey_block.json`: outer `[0..16]` listed before inner `[1..15]`):
-        // emit inner core before outer shell so `translucent_pipeline` (`depth_write=true`) never depth-culls the core.
-        let ordered_elems = if raw_elems.len() == 2u64
-            && vanilla_block_render_pass(block_name, SHAPE_ELEMENTS, false, false) == PASS_TRANSLUCENT
-            && is_full_unit_element(raw_elems[0u64])
-            && !is_full_unit_element(raw_elems[1u64])
-        {
-            let sw: Vec<RawElement> = Vec.with_capacity(2u64)
-            sw.push(raw_elems[1u64].clone())
-            sw.push(raw_elems[0u64].clone())
-            sw
-        } else {
-            raw_elems
-        }
+        let ordered_elems = core_before_shell(block_name, raw_elems)
         let (elem_start, elem_count, icon_tile, any_cut, any_trans) = append_baked_elements(
             archive, opts, mut scratch, mut png_buf, mut packer, mut all_elements,
             tex_map, ordered_elems.view_of(), block_tint, pick.rot_x, pick.rot_y, pick.uvlock, use_ao,
@@ -4850,6 +4865,12 @@ pub fn build_vanilla_registry_with_packer(
         }
     }
 
+    // Every block modelled by elements takes each state's models from its blockstate file.
+    bake_states_from_blockstates(
+        archive, opts, mut scratch, mut raw_buf, mut png_buf, mut model_cache, mut packer, mut elements,
+        mut models, mut state_to_model,
+    )
+
     // Parse official Mojang `display.firstperson_righthand` & `thirdperson_righthand` transforms straight from `1.21.1/client.jar`
     // (`block/block.json`, `item/generated.json`, `item/handheld.json`, `item/bow.json` — zero hardcoded guesses!).
     let fp_block_transform = parse_jar_display_transform(
@@ -4890,6 +4911,11 @@ pub fn build_vanilla_registry_with_packer(
     }
 
     BakedRegistry {
+        state_emission: expand_runs(STATE_EMISSION_RUNS),
+        state_placement: expand_runs(STATE_PLACEMENT_RUNS),
+        state_profile: expand_runs(STATE_PROFILE_RUNS),
+        face_profiles: decimal_list(FACE_PROFILES),
+        face_shapes: hex_rows(FACE_SHAPES),
         lectern_base,
         lectern_book,
         lectern_book_tiles,
