@@ -105,8 +105,13 @@ final class Stage extends ClientLevel {
     @Override public void addParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addParticle(o, z, a, b, c, d, e, f); }
     @Override public void addAlwaysVisibleParticle(ParticleOptions o, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, a, b, c, d, e, f); }
     @Override public void addAlwaysVisibleParticle(ParticleOptions o, boolean z, double a, double b, double c, double d, double e, double f) { if (particles) super.addAlwaysVisibleParticle(o, z, a, b, c, d, e, f); }
-    @Override public void playSeededSound(Player p, double x, double y, double z, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
-    @Override public void playSeededSound(Player p, Entity e, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) {}
+    /** Told of a sound the server asks for, when those are what is asked about. */
+    static java.util.function.Consumer<String> heard;
+    static String cue(Holder<SoundEvent> s, SoundSource o, double x, double y, double z, float v, float w) {
+        return "cue " + s.value().getLocation().getPath() + " " + o.ordinal() + " at " + Math.round(x * 100) + " " + Math.round(y * 100) + " " + Math.round(z * 100) + " " + Math.round(v * 100) + " " + Math.round(w * 100);
+    }
+    @Override public void playSeededSound(Player p, double x, double y, double z, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) { if (heard != null) heard.accept(cue(s, o, x, y, z, v, w)); }
+    @Override public void playSeededSound(Player p, Entity e, Holder<SoundEvent> s, SoundSource o, float v, float w, long r) { if (heard != null) heard.accept(cue(s, o, e.getX(), e.getY(), e.getZ(), v, w)); }
     @Override public void playLocalSound(Entity e, SoundEvent s, SoundSource o, float v, float w) {}
     @Override public void playLocalSound(double x, double y, double z, SoundEvent s, SoundSource o, float v, float w, boolean d) { if (fallen != null) fallen.add(new Object[] { s, x, y, z, v, w, o }); }
 

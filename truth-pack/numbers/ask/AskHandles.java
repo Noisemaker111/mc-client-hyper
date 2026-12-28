@@ -406,6 +406,64 @@ public class AskHandles {
         for (int n : new int[] { 0, 7, -1, 2000000000 })
             say("ping", new net.minecraft.network.protocol.common.ClientboundPingPacket(n), () -> List.of());
 
+        // The sounds the server asks for, at a place, on an entity, and called off.
+        var sounds = new ArrayList<String>();
+        Stage.heard = sounds::add;
+        Supplier<List<String>> heard = () -> { var all = List.copyOf(sounds); sounds.clear(); return all; };
+        var events = List.of(net.minecraft.sounds.SoundEvents.NOTE_BLOCK_HARP, net.minecraft.core.Holder.direct(net.minecraft.sounds.SoundEvents.GENERIC_EXPLODE.value()),
+            net.minecraft.core.Holder.direct(net.minecraft.sounds.SoundEvent.createVariableRangeEvent(net.minecraft.resources.ResourceLocation.withDefaultNamespace("block.stone.place"))));
+        int n2 = 0;
+        for (var event : events) for (var source : new net.minecraft.sounds.SoundSource[] { net.minecraft.sounds.SoundSource.RECORDS, net.minecraft.sounds.SoundSource.HOSTILE }) {
+            n2++;
+            say("sound", new ClientboundSoundPacket(event, source, 1.5 * n2, 70.125, -2.25 * n2, 0.25f * n2, 0.5f + 0.125f * n2, 77L * n2), heard);
+        }
+        ABOUT.add(820);
+        say("add_entity", new ClientboundAddEntityPacket(820, new UUID(6, 1), 12.5, 66, -4.5, 0, 0, net.minecraft.world.entity.EntityType.PIG, 0, net.minecraft.world.phys.Vec3.ZERO, 0), () -> List.of());
+        for (var event : events) {
+            ABOUT.add(820);
+            say("sound_entity", new ClientboundSoundEntityPacket(event, net.minecraft.sounds.SoundSource.NEUTRAL, stage.getEntity(820), 1.5f, 0.75f, 5L), heard);
+        }
+        Stage.heard = null;
+        var ears = Vanilla.blank(Ears.class);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "soundManager", ears);
+        var named = net.minecraft.resources.ResourceLocation.withDefaultNamespace("block.note_block.harp");
+        var sources = new net.minecraft.sounds.SoundSource[] { null, net.minecraft.sounds.SoundSource.MUSIC };
+        for (var name : new net.minecraft.resources.ResourceLocation[] { null, named }) for (var source : sources)
+            say("stop_sound", new ClientboundStopSoundPacket(name, source), () -> List.of(ears.stopped));
+
+        // Where the head is turned to when the server points it somewhere.
+        Supplier<List<String>> turned = () -> List.of("yaw " + part(me.getYRot()), "pitch " + part(me.getXRot()));
+        ABOUT.add(800);
+        say("add_entity", new ClientboundAddEntityPacket(800, new UUID(6, 2), 30.5, 80, 12.5, 0, 0, net.minecraft.world.entity.EntityType.ZOMBIE, 0, net.minecraft.world.phys.Vec3.ZERO, 0), () -> List.of());
+        var anchors = net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.values();
+        for (var from : anchors) {
+            for (double[] to : new double[][] { { 100, 0, 0 }, { -3, 250, -90.5 }, { 0.5, -40, 7 } })
+                say("player_look_at", new ClientboundPlayerLookAtPacket(from, to[0], to[1], to[2]), turned);
+            for (var at : anchors) say("player_look_at", new ClientboundPlayerLookAtPacket(from, stage.getEntity(800), at), turned);
+        }
+
+        // The border as it begins to move, which is where it was.
+        var moving = new WorldBorder();
+        for (double[] w : new double[][] { { 100, 5000 }, { 4000, 10 } }) {
+            moving.lerpSizeBetween(w[0], w[1], 3_600_000_000L);
+            say("set_border_lerp_size", new ClientboundSetBorderLerpSizePacket(moving), () -> List.of("size " + Math.round(stage.getWorldBorder().getSize())));
+        }
+
+        // The configuration before play: the same answers over its own protocol, and which packs the client says it holds.
+        for (long n : new long[] { 0, -1, 987654321L })
+            configuring("keep_alive", new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(n), p -> p.handle(Stage.connection));
+        for (int n : new int[] { 0, -1, 424242 })
+            configuring("ping", new net.minecraft.network.protocol.common.ClientboundPingPacket(n), p -> p.handle(Stage.connection));
+        var configuration = Vanilla.blank(net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl.class);
+        Vanilla.set(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection",
+            Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection"));
+        Vanilla.set(configuration, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "minecraft", mc);
+        Vanilla.set(configuration, configuration.getClass(), "knownPacks", new net.minecraft.client.multiplayer.KnownPacksManager());
+        var core = net.minecraft.server.packs.repository.KnownPack.vanilla("core");
+        for (var offered : List.of(List.<net.minecraft.server.packs.repository.KnownPack>of(), List.of(core), List.of(new net.minecraft.server.packs.repository.KnownPack("mod", "extra", "1")),
+                List.of(new net.minecraft.server.packs.repository.KnownPack("minecraft", "core", "1.20"))))
+            configuring("select_known_packs", new net.minecraft.network.protocol.configuration.ClientboundSelectKnownPacks(offered), p -> p.handle(configuration));
+
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
         write(out + "/handles.said.gz", saidBytes);
@@ -443,6 +501,15 @@ public class AskHandles {
 
     @SuppressWarnings("unchecked")
     static <T> int statId(net.minecraft.stats.Stat<T> stat) { return stat.getType().getRegistry().getId(stat.getValue()); }
+
+    /** Which sounds the client is told to stop. */
+    static final class Ears extends net.minecraft.client.sounds.SoundManager {
+        String stopped = "";
+        Ears() { super(null); }
+        @Override public void stop(net.minecraft.resources.ResourceLocation name, net.minecraft.sounds.SoundSource source) {
+            stopped = "stop " + (name == null ? "" : name.getPath()) + " " + (source == null ? -1 : source.ordinal());
+        }
+    }
 
     static Object centre(Object of, String name) throws Exception { var f = of.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(of); }
     /** What the next packet is about, for the client's values to be read by. */
@@ -488,6 +555,34 @@ public class AskHandles {
         for (int n : ABOUT) asked.writeInt(n);
         ABOUT.clear();
         said.writeUTF("handles play/" + name);
+        said.writeByte(lines.size());
+        for (String line : lines) said.writeUTF(line);
+        cases++;
+    }
+
+    static <L extends net.minecraft.network.PacketListener, P extends Packet<? super L>> void configuring(String name, P packet, java.util.function.Consumer<P> handle) throws IOException {
+        @SuppressWarnings("unchecked") var in = (ProtocolInfo<net.minecraft.network.protocol.configuration.ClientConfigurationPacketListener>) (ProtocolInfo<?>) net.minecraft.network.protocol.configuration.ConfigurationProtocols.CLIENTBOUND;
+        var buf = Unpooled.buffer();
+        @SuppressWarnings("unchecked") var told = (Packet<? super net.minecraft.network.protocol.configuration.ClientConfigurationPacketListener>) (Packet<?>) packet;
+        in.codec().encode(buf, told);
+        var bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        replied.clear();
+        handle.accept(packet);
+        var lines = new ArrayList<String>();
+        for (var reply : replied) {
+            var back = Unpooled.buffer();
+            @SuppressWarnings("unchecked") var one = (Packet<? super net.minecraft.network.protocol.configuration.ServerConfigurationPacketListener>) reply;
+            net.minecraft.network.protocol.configuration.ConfigurationProtocols.SERVERBOUND.codec().encode(back, one);
+            var answer = new byte[back.readableBytes()];
+            back.readBytes(answer);
+            lines.add("reply " + HexFormat.of().formatHex(answer));
+        }
+        asked.writeUTF("configuration/" + name);
+        asked.writeShort(bytes.length);
+        asked.write(bytes);
+        asked.writeByte(0);
+        said.writeUTF("handles configuration/" + name);
         said.writeByte(lines.size());
         for (String line : lines) said.writeUTF(line);
         cases++;
