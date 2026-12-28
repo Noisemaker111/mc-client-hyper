@@ -16,6 +16,7 @@ import { compareClouds } from "./compare-clouds";
 import { compareRainfall } from "./compare-rainfall";
 import { compareBlockEntities, compareDrawn, compareHands } from "./compare-drawn";
 import { compareLight } from "./compare-light";
+import { compareTextures } from "./compare-textures";
 import { compareParticles } from "./compare-particles";
 import { compareSky } from "./compare-sky";
 import { compareSlots } from "./compare-slots";
@@ -27,7 +28,7 @@ import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, ui: compareUi };
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, textures: compareTextures, ui: compareUi };
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
