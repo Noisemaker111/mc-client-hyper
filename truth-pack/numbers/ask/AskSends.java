@@ -40,6 +40,27 @@ public class AskSends {
         access = (RegistryAccess) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "registryAccess");
         play = GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(access));
 
+        // Moving: which of the four packets, and what stands in it.
+        double[][] places = { { 0, 0, 0 }, { 12.5, 64.25, -7.25 }, { -3000.5, -60, 2999.75 } };
+        for (double[] at : places) for (boolean ground : new boolean[] { false, true }) {
+            say("play/move_player_pos", new ServerboundMovePlayerPacket.Pos(at[0], at[1], at[2], ground), (float) at[0], (float) at[1], (float) at[2], 0f, 0f, ground);
+            for (float[] look : LOOKS) {
+                say("play/move_player_rot", new ServerboundMovePlayerPacket.Rot(look[0], look[1], ground), 0f, 0f, 0f, look[0], look[1], ground);
+                var vehicle = new net.minecraft.world.entity.vehicle.Boat((net.minecraft.world.level.Level) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "level"), at[0], at[1], at[2]);
+                vehicle.setYRot(look[0]);
+                vehicle.setXRot(look[1]);
+                say("play/move_vehicle", new ServerboundMoveVehiclePacket(vehicle), (float) at[0], (float) at[1], (float) at[2], look[0], look[1]);
+            }
+            say("play/move_player_status_only", new ServerboundMovePlayerPacket.StatusOnly(ground), 0f, 0f, 0f, 0f, 0f, ground);
+        }
+        for (boolean flying : new boolean[] { false, true }) {
+            var can = new net.minecraft.world.entity.player.Abilities();
+            can.flying = flying;
+            say("play/player_abilities", new ServerboundPlayerAbilitiesPacket(can), flying);
+        }
+        for (float[] push : new float[][] { { 0, 0 }, { 1, -1 }, { -0.3f, 0.98f } }) for (boolean jumps : new boolean[] { false, true }) for (boolean sneaks : new boolean[] { false, true })
+            say("play/player_input", new ServerboundPlayerInputPacket(push[0], push[1], jumps, sneaks), push[0], push[1], jumps, sneaks);
+
         for (String w : WORDS) if (!w.isEmpty()) say("play/chat_command", new ServerboundChatCommandPacket(w), w);
         say("play/client_command", new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.PERFORM_RESPAWN), "respawn");
         say("play/client_command", new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.REQUEST_STATS), "stats");
