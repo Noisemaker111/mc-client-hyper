@@ -300,7 +300,7 @@ test "3-pass mesher splits opaque greedy cubes, cutout leaves/cross plants, tran
     assert m_mix.opaque.greedy_quads > 6u64       // stone + snow layer
     assert m_mix.cutout.greedy_quads == 8u64      // 6 leaf faces + 2 cross-quads
     assert m_mix.translucent.raw_exposed_faces == 10u64 // 2 adjacent water blocks -> 12 - 2 culled seam = 10 raw faces!
-    assert m_mix.translucent.greedy_quads == 6u64       // greedy merges top/bot/north/south pairs -> 6 compact quads!
+    assert m_mix.translucent.greedy_quads == 9u64       // open water slopes at its rim: only the bottom pair merges
 }
 
 test "ambient occlusion and skylight curve darken concave corners and underground overhangs" {
@@ -993,7 +993,11 @@ test "greedy meshing collapses flat water lakes and cutout leaf canopies by >80%
     let assets = make_test_assets()
     let reg = assets.registry
     let c = Chunk.new_empty()
-    // 8x8 flat water lake at y=4 + 8x8 flat spruce leaf canopy at y=10
+    // 8x8 water lake at y=4 held by a stone rim (so it lies flat) + 8x8 flat spruce leaf canopy at y=10
+    for i in 1i64..11i64 {
+        c.set(i, 4, 1, STATE_STONE); c.set(i, 4, 10, STATE_STONE)
+        c.set(1, 4, i, STATE_STONE); c.set(10, 4, i, STATE_STONE)
+    }
     for z in 2i64..10i64 {
         for x in 2i64..10i64 {
             c.set(x, 4, z, STATE_WATER)
@@ -1001,9 +1005,9 @@ test "greedy meshing collapses flat water lakes and cutout leaf canopies by >80%
         }
     }
     let m = test_mesh_single_chunk(move c, reg)
-    // 8x8x1 water slab: 64 top + 64 bottom + 32 side = 160 raw faces -> greedy merges into 6 quads!
-    assert m.translucent.raw_exposed_faces == 160u64
-    assert m.translucent.greedy_quads == 6u64
+    // 8x8x1 water slab: 64 top + 64 bottom raw faces (the rim hides the sides) -> greedy merges into 2 quads!
+    assert m.translucent.raw_exposed_faces == 128u64
+    assert m.translucent.greedy_quads == 2u64
     // 8x8x1 Fancy leaf slab (keeps interior leaf depth + Vanilla 4-corner smooth AO): 384 raw faces -> 90 greedy quads (-76.6%)!
     assert m.cutout.raw_exposed_faces == 384u64
     assert m.cutout.greedy_quads == 90u64

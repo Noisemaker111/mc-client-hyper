@@ -761,6 +761,75 @@ priv fn is_water_filled_state(st: u16) -> bool {
 
 priv const WATER_SOURCE_STATE: u16 = 80u16
 
+/// `FlowingFluid.getOwnHeight`: sources and falling fluid are eight ninths, flowing level `L` is `(8 - L)` ninths.
+/// @derived net/minecraft/world/level/material/FlowingFluid.getOwnHeight
+priv fn fluid_own_height(st: u16) -> f32 {
+    let level: u16 = if st >= 80u16 && st <= 95u16 { st - 80u16 }
+        else if st >= 96u16 && st <= 111u16 { st - 96u16 }
+        else { 0u16 }
+    if level == 0u16 || level >= 8u16 { return 0.8888889f32 }
+    (8u16 - level).to_f32() / 9.0f32
+}
+
+priv fn is_same_fluid(self_st: u16, other: u16) -> bool {
+    if self_st >= 96u16 && self_st <= 111u16 { return other >= 96u16 && other <= 111u16 }
+    is_water_filled_state(other)
+}
+
+/// `LiquidBlockRenderer.getHeight`: full under the same fluid, else the fluid's own height; an open
+/// neighbour counts as empty and a solid or unloaded one (-1) does not count.
+/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.getHeight
+priv fn fluid_height_at(job: SectionMeshJob, reg: BakedRegistry, self_st: u16, x: i64, y: i64, z: i64) -> f32 {
+    if (x < 0 || x > 15) && (z < 0 || z > 15) { return -1.0f32 }
+    if x > 15 && job.pos_x.len() == 0u64 { return -1.0f32 }
+    if x < 0 && job.neg_x.len() == 0u64 { return -1.0f32 }
+    if z > 15 && job.pos_z.len() == 0u64 { return -1.0f32 }
+    if z < 0 && job.neg_z.len() == 0u64 { return -1.0f32 }
+    let st = section_job_get_state(job, x, y, z)
+    if is_same_fluid(self_st, st) {
+        if is_same_fluid(self_st, section_job_get_state(job, x, y + 1, z)) { return 1.0f32 }
+        return fluid_own_height(st)
+    }
+    if reg.model_for_state(st).is_solid_collider { -1.0f32 } else { 0.0f32 }
+}
+
+priv fn fluid_weight(h: f32) -> (f32, f32) {
+    if h >= 0.8f32 { (h * 10.0f32, 10.0f32) } else if h >= 0.0f32 { (h, 1.0f32) } else { (0.0f32, 0.0f32) }
+}
+
+/// `LiquidBlockRenderer.calculateAverageHeight`: one corner from this cell, its two sides and the diagonal.
+/// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.calculateAverageHeight
+priv fn fluid_corner_height(own: f32, a: f32, b: f32, diagonal: f32) -> f32 {
+    if a >= 1.0f32 || b >= 1.0f32 { return 1.0f32 }
+    let sum = 0.0f32
+    let weight = 0.0f32
+    if a > 0.0f32 || b > 0.0f32 {
+        if diagonal >= 1.0f32 { return 1.0f32 }
+        let (s, w) = fluid_weight(diagonal)
+        sum += s; weight += w
+    }
+    let (s0, w0) = fluid_weight(own)
+    let (s1, w1) = fluid_weight(a)
+    let (s2, w2) = fluid_weight(b)
+    (sum + s0 + s1 + s2) / (weight + w0 + w1 + w2)
+}
+
+/// Corner heights (north-west, north-east, south-west, south-east) of the fluid surface in one cell.
+priv fn fluid_corners(job: SectionMeshJob, reg: BakedRegistry, st: u16, x: i64, y: i64, z: i64) -> (f32, f32, f32, f32) {
+    if is_same_fluid(st, section_job_get_state(job, x, y + 1, z)) { return (1.0f32, 1.0f32, 1.0f32, 1.0f32) }
+    let own = fluid_own_height(st)
+    let n = fluid_height_at(job, reg, st, x, y, z - 1)
+    let s = fluid_height_at(job, reg, st, x, y, z + 1)
+    let w = fluid_height_at(job, reg, st, x - 1, y, z)
+    let e = fluid_height_at(job, reg, st, x + 1, y, z)
+    (
+        fluid_corner_height(own, n, w, fluid_height_at(job, reg, st, x - 1, y, z - 1)),
+        fluid_corner_height(own, n, e, fluid_height_at(job, reg, st, x + 1, y, z - 1)),
+        fluid_corner_height(own, s, w, fluid_height_at(job, reg, st, x - 1, y, z + 1)),
+        fluid_corner_height(own, s, e, fluid_height_at(job, reg, st, x + 1, y, z + 1)),
+    )
+}
+
 priv fn should_cull_against_neighbor(self_state: u16, self_m: BakedBlockModel, nb_state: u16, nb_m: BakedBlockModel) -> bool {
     if nb_m.is_opaque_occluder { return true }
     if self_m.render_pass == PASS_TRANSLUCENT {
@@ -1658,6 +1727,47 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     let b8 = vanilla_light_to_u8(eff_blk.to_f32())
                     let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, m.tint_mode)
                     let tile = m.face_tile(face_dir)
+
+                    // A sloped surface cannot merge: such a face is its own quad with its own corner heights.
+                    if lowered && face_dir != 1u32 {
+                        let (nw, ne, sw, se) = fluid_corners(job, reg, raw_st, bx, by, bz)
+                        let level_h: f32 = 0.8888889f32
+                        if (nw - level_h).abs() > 0.001f32 || (ne - level_h).abs() > 0.001f32 || (sw - level_h).abs() > 0.001f32 || (se - level_h).abs() > 0.001f32 {
+                            let x0 = ox + bx.to_f32(); let x1 = x0 + 1.0f32
+                            let y0 = oy + by.to_f32()
+                            let z0 = oz + bz.to_f32(); let z1 = z0 + 1.0f32
+                            // `v0` crops the side texture to the surface height (`LiquidBlockRenderer` v = 1 - h).
+                            let (p0, p1, p2, p3, v0) = if face_dir == 0u32 {
+                                ((x0, y0 + nw, z0), (x0, y0 + sw, z1), (x1, y0 + se, z1), (x1, y0 + ne, z0), 0.0f32)
+                            } else if face_dir == 2u32 {
+                                ((x1, y0 + se, z1), (x1, y0, z1), (x1, y0, z0), (x1, y0 + ne, z0), 1.0f32 - (se + ne) * 0.5f32)
+                            } else if face_dir == 3u32 {
+                                ((x0, y0 + nw, z0), (x0, y0, z0), (x0, y0, z1), (x0, y0 + sw, z1), 1.0f32 - (nw + sw) * 0.5f32)
+                            } else if face_dir == 4u32 {
+                                ((x0, y0 + sw, z1), (x0, y0, z1), (x1, y0, z1), (x1, y0 + se, z1), 1.0f32 - (sw + se) * 0.5f32)
+                            } else {
+                                ((x1, y0 + ne, z0), (x1, y0, z0), (x0, y0, z0), (x0, y0 + nw, z0), 1.0f32 - (ne + nw) * 0.5f32)
+                            }
+                            let cr = tr; let cg = tg; let cb = tb
+                            if m.render_pass == PASS_TRANSLUCENT {
+                                push_lit_quad(
+                                    mut tr_verts, mut tr_inds, p0, p1, p2, p3, 0.0f32, v0, 1.0f32, 1.0f32,
+                                    tile, face_dir, PASS_TRANSLUCENT, true, true, cr, cg, cb,
+                                    3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+                                )
+                                tr_raw += 1u64; tr_quads += 1u64
+                            } else {
+                                push_lit_quad(
+                                    mut op_verts, mut op_inds, p0, p1, p2, p3, 0.0f32, v0, 1.0f32, 1.0f32,
+                                    tile, face_dir, PASS_OPAQUE, true, true, cr, cg, cb,
+                                    3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8,
+                                )
+                                op_raw += 1u64; op_quads += 1u64
+                            }
+                            smask[idx] = empty_simple_mask()
+                            continue
+                        }
+                    }
 
                     any_s = true
                     if m.render_pass == PASS_TRANSLUCENT {
