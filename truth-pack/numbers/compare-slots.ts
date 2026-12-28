@@ -55,6 +55,8 @@ export function compareSlots(said: Buffer, answered: Buffer, report: Report, ope
       const path = texture.startsWith("sprite:") ? `textures/${texture.slice(7)}.png` : texture, picture = path ? jar.picture(path) : null;
       const [e, f] = [1, 3].map((k) => at[k]!.map((x, i) => x - at[0]![i]!)) as [number[], number[]];
       if (Math.hypot(e[1]! * f[2]! - e[2]! * f[1]!, e[2]! * f[0]! - e[0]! * f[2]!, e[0]! * f[1]! - e[1]! * f[0]!) < 1e-4) continue; // a box with no height still has four sides
+      // Which of a flat item's two faces comes first changes from game to game; the one facing away is never drawn.
+      if (!/no_cull|entity_translucent$/.test(type) && e[0]! * f[1]! - e[1]! * f[0]! > 0) continue;
       if (!picture) { unknown = `${texture} (${type})`; continue; }
       const lit = SHADED.test(type) ? Math.min(1, lights.reduce((sum, l) => sum + Math.max(0, l[0]! * normal[0]! + l[1]! * normal[1]! + l[2]! * normal[2]!), 0) * 0.6 + 0.4) : 1;
       const out = [0, 0, 0, 0], tint = [24, 16, 8, 0].map((b) => (looks[0]! >>> b) & 255);

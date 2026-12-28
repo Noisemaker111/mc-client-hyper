@@ -33,6 +33,8 @@ final class AskItems {
     }
 
     record Held(String thing, String kind, ItemStack main, ItemStack off, int using, int ticks, float swing, float raised) {}
+    /** A case that is asked, to be drawn once more to see how. */
+    record Kept(Held held, byte[] drawn) implements Steps.Drawn { public byte[] draw() throws Exception { return hands(held); } @Override public String toString() { return held.thing + " " + held.kind; } }
     static Stage stage;
     static LocalPlayer me;
     static ItemInHandRenderer hands;
@@ -103,10 +105,10 @@ final class AskItems {
         for (String f : new String[] { "mainHandHeight", "oMainHandHeight" }) Vanilla.set(hands, c, f, h.raised);
         for (String f : new String[] { "offHandHeight", "oOffHandHeight" }) Vanilla.set(hands, c, f, 1f);
         Drawing d = new Drawing();
-        PoseStack pose = new PoseStack();
+        PoseStack pose = Steps.stack();
         pose.mulPose(Drawing.camera.rotation()); // `renderItemInHand` undoes the view's turn, so corners and normals are the world's
         hands.renderHandsWithItems(1f, pose, new Passing(d), me, LightTexture.pack(0, 15));
-        return d.quads();
+        return Steps.quads(d);
     }
 
     static Vector3f[] lights() { return (Vector3f[]) Vanilla.UNSAFE.getObject(Vanilla.UNSAFE.staticFieldBase(Vanilla.field(RenderSystem.class, "shaderLightDirections")), Vanilla.UNSAFE.staticFieldOffset(Vanilla.field(RenderSystem.class, "shaderLightDirections"))); }
@@ -154,6 +156,7 @@ final class AskItems {
         var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
         var body = new ByteArrayOutputStream(); var b = new DataOutputStream(body);
         int n = 0;
+        List<Kept> kept = new ArrayList<>();
         for (Held h : held) {
             byte[] drawn;
             try { drawn = hands(h); if (!Arrays.equals(drawn, hands(h)) || !Arrays.equals(drawn, hands(h))) { left.computeIfAbsent("random in the hand", k -> new TreeSet<>()).add(h.thing); continue; } }
@@ -161,6 +164,7 @@ final class AskItems {
             for (ItemStack s : new ItemStack[] { h.main, h.off }) { byte[] w = wire(s); q.writeShort(w.length); q.write(w); }
             q.writeByte(h.using); q.writeShort(h.ticks); q.writeInt(Float.floatToIntBits(h.swing)); q.writeInt(Float.floatToIntBits(h.raised));
             b.writeUTF(h.thing); b.writeUTF(h.kind); b.writeUTF("ItemInHandRenderer.renderArmWithItem"); b.write(drawn);
+            kept.add(new Kept(h, drawn));
             n++;
         }
         write(to, "hands", n, asked, said, body);
@@ -179,6 +183,8 @@ final class AskItems {
         }
         write(to, "slots", n, asked, said, body);
         System.out.println("slots " + n + ", raw " + said.size());
+        me.stopUsingItem();
+        Steps.write(to.resolve("hands.how.gz"), kept);
         left.forEach((why, what) -> System.out.println("not asked, " + why + ": " + what));
     }
 

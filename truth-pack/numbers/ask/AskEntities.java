@@ -167,7 +167,7 @@ final class Drawing implements MultiBufferSource {
         Vanilla.set(paintingTextures, net.minecraft.client.resources.TextureAtlasHolder.class, "textureAtlas", paintings);
         Vanilla.set(mc, c, "paintingTextures", paintingTextures);
 
-        var models = new net.minecraft.client.model.geom.EntityModelSet();
+        var models = new Steps.Models();
         models.onResourceManagerReload(Vanilla.resources);
         Vanilla.set(mc, c, "entityModels", models);
         var font = new net.minecraft.client.gui.Font(id -> null, false);
@@ -205,8 +205,9 @@ final class Drawing implements MultiBufferSource {
         VertexFormat.Mode mode;
         final List<float[]> at = new ArrayList<>(); // x y z u v nx ny nz
         final List<int[]> look = new ArrayList<>(); // rgba, overlay u v, light block sky
+        final List<Integer> under = new ArrayList<>(); // the step of Steps it was drawn under
         float[] p; int[] l;
-        @Override public VertexConsumer addVertex(float x, float y, float z) { p = new float[] { x, y, z, 0, 0, 0, 0, 0 }; l = new int[] { -1, 0, 10, 240, 240 }; at.add(p); look.add(l); return this; }
+        @Override public VertexConsumer addVertex(float x, float y, float z) { p = new float[] { x, y, z, 0, 0, 0, 0, 0 }; l = new int[] { -1, 0, 10, 240, 240 }; at.add(p); look.add(l); under.add(Steps.now == null ? -1 : Steps.now.at); return this; }
         @Override public VertexConsumer setColor(int r, int g, int b, int a) { l[0] = r << 24 | g << 16 | b << 8 | a; return this; }
         @Override public VertexConsumer setUv(float u, float v) { p[3] = u; p[4] = v; return this; }
         @Override public VertexConsumer setUv1(int u, int v) { l[1] = u; l[2] = v; return this; }
@@ -234,6 +235,9 @@ final class Drawing implements MultiBufferSource {
 
     static final Map<String, Integer> words = new LinkedHashMap<>();
     static int word(String s) { return words.computeIfAbsent(s, k -> words.size()); }
+
+    /** The step each quad of quads() was drawn under. */
+    final List<Integer> under = new ArrayList<>();
 
     /** Every quad drawn, relative to the stage's middle; triangles are quads with their last corner twice. */
     byte[] quads() throws IOException {
@@ -276,6 +280,7 @@ final class Drawing implements MultiBufferSource {
                     if (sprite != null) { u = (u - sprite.getU0()) / (sprite.getU1() - sprite.getU0()); v = (v - sprite.getV0()) / (sprite.getV1() - sprite.getV0()); }
                     o.writeShort(Math.clamp(Math.round(u * 8192), -32768, 32767)); o.writeShort(Math.clamp(Math.round(v * 8192), -32768, 32767));
                 }
+                under.add(b.under.get(f[0]));
                 n++;
             }
         }
@@ -292,12 +297,14 @@ final class AskEntities {
     static Stage stage;
     static net.minecraft.network.codec.StreamCodec<ByteBuf, Packet<? super ClientGamePacketListener>> codec;
 
-    static final class Case {
+    static final class Case implements Steps.Drawn {
         final EntityType<?> type; final String kind;
         final List<Object> steps = new ArrayList<>(); // a packet's bytes, or how many ticks pass
         final List<Packet<?>> packets = new ArrayList<>();
         int ticks;
         byte[] drawn;
+        public byte[] drawn() { return drawn; }
+        @Override public String toString() { return type.toShortString() + " " + kind; }
         Case(EntityType<?> type, String kind) { this.type = type; this.kind = kind; }
 
         void send(Packet<?> p) {
@@ -310,14 +317,14 @@ final class AskEntities {
         void tick(int n) { steps.add(n); ticks += n; }
 
         /** The client's own handlers take the packets, its own ticks run, its own dispatcher draws. */
-        byte[] draw() throws Exception {
+        public byte[] draw() throws Exception {
             stage.clear();
             for (Object s : steps) {
                 if (s instanceof byte[] raw) {
                     Packet<ClientGamePacketListener> p = (Packet<ClientGamePacketListener>) codec.decode(Unpooled.wrappedBuffer(raw));
                     if (p instanceof ClientboundPlayerInfoUpdatePacket) { listed(); continue; }
                     try { p.handle(Stage.connection); } catch (NullPointerException e) { if (!sound(e)) throw e; }
-                    if (p instanceof ClientboundAddEntityPacket) for (var start : RANDOM_STARTS.entrySet()) if (start.getKey().isInstance(stage.getEntity(ID))) Vanilla.set(stage.getEntity(ID), start.getKey(), start.getValue(), start.getKey() == net.minecraft.world.entity.boss.enderdragon.EndCrystal.class ? (Object) 0 : (Object) 0f);
+                    if (p instanceof ClientboundAddEntityPacket) for (var start : RANDOM_STARTS.entrySet()) if (start.getKey().isInstance(stage.getEntity(ID))) Vanilla.set(stage.getEntity(ID), start.getKey(), start.getValue(), start.getKey() == net.minecraft.world.entity.boss.enderdragon.EndCrystal.class ? (Object) 0 : start.getKey() == net.minecraft.world.entity.animal.Squid.class ? (Object) SQUID_SPEED : (Object) 0f);
                 } else for (int i = 0; i < (Integer) s; i++) {
                     Entity e = stage.getEntity(ID);
                     if (e != null) stage.tickNonPassenger(e);
@@ -326,15 +333,17 @@ final class AskEntities {
             Entity e = stage.getEntity(ID);
             if (e == null) return null;
             Drawing d = new Drawing();
-            Drawing.entities.render(e, e.getX() - Stage.X, e.getY() - Stage.Y, e.getZ() - Stage.Z, e.getYRot(), 1f, new PoseStack(), d, Drawing.entities.getPackedLightCoords(e, 1f));
-            return d.quads();
+            Drawing.entities.render(e, e.getX() - Stage.X, e.getY() - Stage.Y, e.getZ() - Stage.Z, e.getYRot(), 1f, Steps.stack(), d, Drawing.entities.getPackedLightCoords(e, 1f));
+            return Steps.quads(d);
         }
         /** A bee or a minecart hums once it is in the level: there is nothing to hum with here, and it is in the level by then. */
         private static boolean sound(NullPointerException e) { for (var f : e.getStackTrace()) if (f.getMethodName().equals("postAddEntitySoundInstance")) return true; return false; }
     }
 
+    /** A squid waves its arms at 0.1 to 0.2 a tick, by how many entities the game made before it: the middle draw of that. */
+    static final float SQUID_SPEED = 1f / 1.5f * 0.2f;
     /** Animations that begin at a random point, begun at none: no two games agree on them. */
-    static final Map<Class<?>, String> RANDOM_STARTS = Map.of(net.minecraft.world.entity.boss.enderdragon.EndCrystal.class, "time", ItemEntity.class, "bobOffs", net.minecraft.world.entity.monster.Guardian.class, "clientSideTailAnimation");
+    static final Map<Class<?>, String> RANDOM_STARTS = Map.of(net.minecraft.world.entity.animal.Squid.class, "tentacleSpeed", net.minecraft.world.entity.boss.enderdragon.EndCrystal.class, "time", ItemEntity.class, "bobOffs", net.minecraft.world.entity.monster.Guardian.class, "clientSideTailAnimation");
 
     /** A player in the player list, wearing the skin a player with no skin of their own is given. */
     static void listed() {
@@ -451,7 +460,7 @@ final class AskEntities {
             byte[] once = c.draw();
             if (once == null || once.length <= 4 && !c.kind.equals("standing")) return false;
             if (!seen.add(Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-1").digest(once)))) return false;
-            for (int i = 0; i < 2; i++) if (!Arrays.equals(once, c.draw())) { drop("differs each time it is asked", c.type.toShortString() + " " + c.kind); return false; }
+            for (int i = 0; i < (c.ticks > 0 ? 7 : 2); i++) if (!Arrays.equals(once, c.draw())) { drop("differs each time it is asked", c.type.toShortString() + " " + c.kind); return false; }
             c.drawn = once;
             kept.add(c);
             return true;
@@ -496,7 +505,7 @@ final class AskEntities {
             }
             if (plain instanceof LivingEntity) for (var o : outfits.entrySet()) keep(told(type, o.getKey(), e -> {}, o.getValue()), seen);
 
-            for (int n : new int[] { 9, 30 }) { Case c = told(type, "after " + n + " ticks", e -> {}, List.of()); c.tick(n); keep(c, seen); }
+            for (int n : new int[] { 9, 30, 60 }) { Case c = told(type, "after " + n + " ticks", e -> {}, List.of()); c.tick(n); keep(c, seen); }
             if (plain instanceof LivingEntity) {
                 for (int n : new int[] { 5, 12 }) {
                     Case c = told(type, "walking", e -> {}, List.of());
@@ -538,6 +547,7 @@ final class AskEntities {
         for (String w : Drawing.words.keySet()) o.writeUTF(w);
         Path to = Path.of(args[0]);
         write(to.resolve("entities.asked.gz"), asked); write(to.resolve("entities.said.gz"), said);
+        Steps.write(to.resolve("entities.how.gz"), kept);
         BlockEntities.ask(to);
         for (var d : dropped.entrySet()) System.out.println("  not asked, " + d.getValue() + ": " + d.getKey() + ": " + String.join(", ", droppedFor.get(d.getKey())));
         System.out.println("entity cases " + kept.size() + " of " + kept.stream().map(c -> c.type).distinct().count() + " kinds, quads " + drawn + ", raw " + said.size());
@@ -550,7 +560,7 @@ final class AskEntities {
 
 /** Every block a block entity renderer draws, in every state that looks different, with the data and events that change it. */
 final class BlockEntities {
-    record Case(BlockState state, String kind, List<Object> steps, byte[] drawn) {}
+    record Case(BlockState state, String kind, List<Object> steps, byte[] drawn) implements Steps.Drawn { public byte[] draw() throws Exception { return BlockEntities.draw(state, steps); } }
     static final List<Case> kept = new ArrayList<>();
     static final Map<String, Set<String>> dropped = new TreeMap<>();
 
@@ -573,10 +583,10 @@ final class BlockEntities {
             for (int i = 0; i < (Integer) s; i++) { stage.getLevelData().setGameTime(stage.getGameTime() + 1); if (ticker != null) ticker.tick(stage, Stage.AT, state, be); }
         }
         Drawing d = new Drawing();
-        PoseStack pose = new PoseStack();
+        PoseStack pose = Steps.stack();
         pose.translate(-0.5f, 0, -0.5f);
         renderer(be).render(be, 1f, pose, d, LevelRenderer.getLightColor(stage, Stage.AT), net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY);
-        return d.quads();
+        return Steps.quads(d);
     }
     /** Water around a block is asked with the blocks. */
     static boolean wet(BlockState s) { return s.getOptionalValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED).orElse(false); }
@@ -662,6 +672,7 @@ final class BlockEntities {
         o.writeShort(Drawing.words.size());
         for (String w : Drawing.words.keySet()) o.writeUTF(w);
         AskEntities.write(to.resolve("block-entities.asked.gz"), asked); AskEntities.write(to.resolve("block-entities.said.gz"), said);
+        Steps.write(to.resolve("block-entities.how.gz"), kept);
         for (var d : dropped.entrySet()) System.out.println("  not asked, " + d.getValue().size() + ": " + d.getKey() + ": " + String.join(", ", d.getValue()));
         System.out.println("block entity cases " + kept.size() + " of " + kept.stream().map(c -> c.state.getBlock()).distinct().count() + " blocks, raw " + said.size());
     }

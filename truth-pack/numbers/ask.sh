@@ -12,5 +12,5 @@ javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$game/cl
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
 for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//')}; do
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
-  (cd "$classes" && java -Xmx3g -cp "$classes:$game/client-named.jar:$game/libs/*" "Ask$ask" "$out" 2>&1) | grep -v '^WARNING\|^$'
+  (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "Ask$ask" "$out" 2>&1) | grep -v '^WARNING\|^$'
 done
