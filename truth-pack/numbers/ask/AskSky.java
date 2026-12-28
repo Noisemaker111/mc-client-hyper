@@ -49,6 +49,7 @@ final class AskSky {
         int[] home = { PLAINS, World.biomeId("nether_wastes"), World.biomeId("the_end") };
         float[][] weathers = { { 0, 0 }, { 0.5f, 0 }, { 1, 0 }, { 1, 1 } };
         for (int d = 0; d < 3; d++) for (int t : times) for (float[] w : weathers) {
+            if (d > 0 && w[0] > 0) continue; // no rain where there is no sky
             String weather = w[1] > 0 ? "thunder" : w[0] == 1 ? "rain" : w[0] > 0 ? "rain starting" : "clear";
             for (float yaw : d == 0 && w[1] == 0 && w[0] != 0.5f ? new float[] { WEST, EAST } : new float[] { WEST }) ask(weather, d, home[d], t, w[0], w[1], 100, yaw, 0, 12, AIR, -1, false, false);
         }
@@ -73,6 +74,16 @@ final class AskSky {
 
     static float fog(String channel) { return Vanilla.UNSAFE.getFloat(Vanilla.UNSAFE.staticFieldBase(Vanilla.field(FogRenderer.class, channel)), Vanilla.UNSAFE.staticFieldOffset(Vanilla.field(FogRenderer.class, channel))); }
     static void colour(DataOutputStream o, double r, double g, double b) throws IOException { o.writeFloat((float) r); o.writeFloat((float) g); o.writeFloat((float) b); }
+
+    /** The corners of a mesh vanilla builds once and draws every frame: where they are is all it holds. */
+    static void corners(DataOutputStream o, com.mojang.blaze3d.vertex.MeshData mesh) throws IOException {
+        var at = mesh.vertexBuffer().order(java.nio.ByteOrder.nativeOrder());
+        int n = mesh.drawState().vertexCount();
+        if (at.remaining() != n * 12) throw new IllegalStateException("a sky mesh holds more than positions");
+        o.writeInt(n);
+        for (int i = 0; i < n * 3; i++) o.writeFloat(at.getFloat());
+        mesh.close();
+    }
 
     public static void main(String[] args) throws Exception {
         Vanilla.start();
@@ -106,6 +117,10 @@ final class AskSky {
 
         var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
         var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
+        var tesselator = new com.mojang.blaze3d.vertex.Tesselator();
+        for (float y : new float[] { 16, -16 }) corners(o, (com.mojang.blaze3d.vertex.MeshData) Vanilla.call(LevelRenderer.class, null, "buildSkyDisc", tesselator, y));
+        corners(o, (com.mojang.blaze3d.vertex.MeshData) Vanilla.call(LevelRenderer.class, Vanilla.blank(LevelRenderer.class), "drawStars", tesselator));
+        for (Stage level : stages) for (Direction side : Direction.values()) o.writeFloat(level.getShade(side, true));
         q.writeInt(moments.size()); o.writeInt(moments.size());
         for (Moment m : moments) {
             Stage level = stages[m.dimension];
@@ -150,6 +165,7 @@ final class AskSky {
             catch (IllegalStateException e) { if (e.getStackTrace()[0].getClassName().equals("AskSky")) throw e; }
             Vanilla.set(null, RenderSystem.class, "renderThread", Thread.currentThread());
             colour(o, fog("fogRed"), fog("fogGreen"), fog("fogBlue"));
+            o.writeBoolean(level.effects().isFoggyAt(8, 8) || m.bossFog);
             float far = m.chunks * 16;
             boolean foggy = level.effects().isFoggyAt(8, 8) || m.bossFog;
             for (var mode : FogRenderer.FogMode.values()) {
