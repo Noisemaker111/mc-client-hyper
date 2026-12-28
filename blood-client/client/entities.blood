@@ -661,10 +661,10 @@ priv fn breeze_poses(l: u64, ent: RemoteEntity, age: f32) -> Vec<ModelPose> {
     place_part(l, mut poses, "head", head.x, 4.0f32 + c / 4.0f32, head.z)
     turn_part(l, mut poses, "rods", 0.0f32, age * 0.31415927f32, 0.0f32)
     let since = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
-    // Sliding (15), long jumping (6) and shooting (16); one that stops sliding slides back.
+    // Sliding (15), inhaling (17), which plays the long jump, and shooting (16); one that stops sliding slides back.
     if ent.pose == 16u8 { animate_model(l, mut poses, ANIM_SHOOT, since, 1.0f32) }
     else if ent.pose == 15u8 { animate_model(l, mut poses, ANIM_SLIDE, since, 1.0f32) }
-    else if ent.pose == 6u8 { animate_model(l, mut poses, ANIM_JUMP, since, 1.0f32) }
+    else if ent.pose == 17u8 { animate_model(l, mut poses, ANIM_JUMP, since, 1.0f32) }
     if ent.left_pose == 15u8 && ent.pose != 15u8 {
         animate_model(l, mut poses, ANIM_SLIDE_BACK, (ent.age + 1u32 - ent.left_at).to_f32() * 0.05f32, 1.0f32)
     }
@@ -789,6 +789,27 @@ pub fn append_warden_glow_mesh(mut translucent: ChunkMesh, world: VoxelWorld, an
         translucent.greedy_quads += q
         mark_see_through(mut translucent.vertices, first)
         redden_hurt(mut translucent.vertices, first_translucent, ent)
+    }
+}
+
+/// Every horse's markings, a hair off the coat so that they lie over it.
+pub fn append_horse_markings_mesh(mut translucent: ChunkMesh, world: VoxelWorld) {
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_HORSE { continue }
+        let posed = ent
+        if world.saddled.contains(ent.entity_id) {
+            posed.stance = posed.stance | (if world.ridden.contains(ent.entity_id) { 0x18u8 } else { 0x08u8 })
+        }
+        let (sl, bl) = world.entity_light(ent, floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 1.5f32), floor_f32_to_i32(ent.z.to_f32()))
+        let first = translucent.vertices.len()
+        let q = emit_horse_markings(mut translucent.vertices, mut translucent.indices, posed, stands_in_water(world, posed), vanilla_light_to_u8(sl.to_f32()), vanilla_light_to_u8(bl.to_f32()))
+        inflate_quads(mut translucent.vertices, first, 0.001f32)
+        translucent.raw_exposed_faces += q
+        translucent.greedy_quads += q
+        mark_see_through(mut translucent.vertices, first)
+        redden_hurt(mut translucent.vertices, first, ent)
     }
 }
 

@@ -25,6 +25,10 @@ pub const WIDGET_INK: u8 = 12u8
 pub const WIDGET_BOOK: u8 = 13u8
 pub const WIDGET_PAGE_FORWARD: u8 = 14u8
 pub const WIDGET_PAGE_BACKWARD: u8 = 15u8
+/// A sign's board (its wood in `colour`) and one line written on it (`y` which of four, `h` 1 on a hanging sign).
+pub const WIDGET_SIGN_BOARD: u8 = 16u8
+pub const WIDGET_HANGING_BOARD: u8 = 17u8
+pub const WIDGET_SIGN_LINE: u8 = 18u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -51,6 +55,7 @@ pub struct UiWidget {
     pub opens: str = ""
     /// Inside the scrolling list, which cuts it off at the header and footer.
     pub listed: bool = false
+    pub colour: u32 = 0u32
 }
 
 /// The English string for `key`, or nothing.
@@ -149,6 +154,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if world_setup_widgets(name, words, turned.view_of(), gui_w, gui_h, scroll, reg) is .Some(setup) { return .Some(setup) }
     if block_editor_widgets(name, turned.view_of(), gui_w, gui_h, reg) is .Some(editor) { return .Some(editor) }
     if book_widgets(name, words, turned.view_of(), gui_w, reg) is .Some(book) { return .Some(book) }
+    if sign_widgets(name, words, gui_w, gui_h, reg) is .Some(sign) { return .Some(sign) }
     if notice_widgets(name, words, gui_w, gui_h, reg) is .Some(notice) { return .Some(notice) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
@@ -176,7 +182,7 @@ priv fn is_row_list(name: str) -> bool { name == "KeyBindsScreen" || name == "Ed
 /// Whether `name` is a menu drawn over a world.
 pub fn is_world_menu(name: str) -> bool {
     name == "PauseScreen" || name == "OptionsScreen" || is_row_list(name) || !options_title_key(name).is_empty()
-        || is_world_setup_screen(name) || is_block_editor(name) || is_notice_screen(name) || name == "BookViewScreen" || name == "BookEditScreen" || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
+        || is_world_setup_screen(name) || is_sign_screen(name) || is_block_editor(name) || is_notice_screen(name) || name == "BookViewScreen" || name == "BookEditScreen" || name == "TitleScreen" || name == "JoinMultiplayerScreen" || name == "SelectWorldScreen"
         || name == "DirectJoinServerScreen" || name == "EditServerScreen" || name == "ConfirmScreen" || name == "AlertScreen" || name == "DisconnectedScreen"
 }
 
@@ -336,7 +342,7 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         // `LogoRenderer.renderLogo`: `minecraft.png` then `edition.png`.
         c.blit(mut mesh, gui_w / 2 - 128, 30, 256, 44, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32)
         c.blit(mut mesh, gui_w / 2 - 64, 67, 128, 14, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32)
-    } else if is_block_editor(name) || is_book_screen(name) {
+    } else if is_sign_screen(name) || is_block_editor(name) || is_book_screen(name) {
         push_transparent_background(mut mesh.vertices, mut mesh.indices)
     } else if create_world_tab(name) >= 0 {
         c.tabbed_backdrop(mut mesh, gui_w, gui_h, widgets, in_world)
@@ -391,6 +397,21 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
     }
 }
 
+/// Gives the sprite quad just added the whole of its texels.
+priv fn exact_uvs(mut mesh: HudMesh, ax: u32, ay: u32, aw: u32, ah: u32) {
+    let first = mesh.vertices.len() - 4u64
+    let (wide, tall) = (ATLAS_WIDTH.to_f32(), ATLAS_HEIGHT.to_f32())
+    // Upper left, lower left, lower right, upper right.
+    let across: [u32; 4] = [0u32, 0u32, aw, aw]
+    let down: [u32; 4] = [0u32, ah, ah, 0u32]
+    for k in 0u64..4u64 {
+        let v = mesh.vertices[first + k]
+        v.u = (ax + across[k]).to_f32() / wide
+        v.v = (ay + down[k]).to_f32() / tall
+        mesh.vertices[first + k] = v
+    }
+}
+
 /// Cuts the upright quads added since vertex `from` to the window rows `top..bottom`, moving their
 /// texture coordinates with their edges.
 priv fn clip_quads(mut mesh: HudMesh, from: u64, sh: f32, top: f32, bottom: f32) {
@@ -422,7 +443,40 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         // A label may carry its own grey.
         let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT
         let shade = if label && w.value > 0.0f32 { w.value } else if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
-        if w.kind == WIDGET_INK {
+        if w.kind == WIDGET_SIGN_BOARD {
+            // The board and its post, the sign's model seen from the front at 93.75 pixels to the block.
+            let (at, top) = wide_sheet(w.colour)
+            let x = w.x.to_f32()
+            push_sprite_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (x - 46.875f32) * c.scale, 66.25f32 * c.scale, 93.75f32 * c.scale, 46.875f32 * c.scale, at + 2u32, top + 2u32, 24u32, 12u32, 1.0f32)
+            push_sprite_rect(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, (x - 3.90625f32) * c.scale, 113.125f32 * c.scale, 7.8125f32 * c.scale, 54.6875f32 * c.scale, at + 2u32, top + 16u32, 2u32, 14u32, 1.0f32)
+        } else if w.kind == WIDGET_HANGING_BOARD {
+            c.blit(mut mesh, w.x - 36, 76, 72, 72, SPRITE_HANGING_X + w.colour * 16u32, SPRITE_HANGING_Y, 16u32, 16u32)
+            // Blown up this much, the inset that keeps sprites apart would move where a texel ends.
+            exact_uvs(mut mesh, SPRITE_HANGING_X + w.colour * 16u32, SPRITE_HANGING_Y, 16u32, 16u32)
+        } else if w.kind == WIDGET_SIGN_LINE {
+            // A sign's text is 0.9765625 of the screen's and 10 to a line; a hanging sign's is the screen's own.
+            let size = if w.h == 1 { 1.0f32 } else { 0.9765625f32 }
+            // A hanging sign's lines are as far apart as its block entity says.
+            let y = if w.h == 1 { (125 + (w.y - 2) * w.w).to_f32() } else { 90.0f32 + (w.y * 10 - 20).to_f32() * size }
+            let wide = ui_text_width(w.text.clone(), reg)
+            let x = w.x.to_f32() - (wide / 2).to_f32() * size
+            let (r, g, b) = (((w.colour >> 16u32) & 255u32).to_f32() / 255.0f32, ((w.colour >> 8u32) & 255u32).to_f32() / 255.0f32, (w.colour & 255u32).to_f32() / 255.0f32)
+            let from = mesh.vertices.len()
+            push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, 0.0f32, 0.0f32, c.scale, w.text.clone(), r, g, b, 1.0f32, false, reg)
+            // The cursor after the line being written.
+            if w.value > 0.0f32 {
+                push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, wide.to_f32() * c.scale, 0.0f32, c.scale, "_", r, g, b, 1.0f32, false, reg)
+            }
+            // Text starts on a whole pixel, so it is laid out at the corner and then shrunk to its place.
+            let tx = x * c.scale / c.sw * 2.0f32 - 1.0f32
+            let ty = 1.0f32 - y * c.scale / c.sh * 2.0f32
+            for i in from..mesh.vertices.len() {
+                let v = mesh.vertices[i]
+                v.x = tx + (v.x + 1.0f32) * size
+                v.y = ty + (v.y - 1.0f32) * size
+                mesh.vertices[i] = v
+            }
+        } else if w.kind == WIDGET_INK {
             push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, w.x.to_f32() * c.scale, w.y.to_f32() * c.scale, c.scale, w.text.clone(), 0.0f32, 0.0f32, 0.0f32, 1.0f32, false, reg)
         } else if w.kind == WIDGET_BOOK {
             c.blit(mut mesh, w.x, w.y, 192, 192, OVERLAY_BOOK_X, OVERLAY_BOOK_Y, OVERLAY_BOOK_W, OVERLAY_BOOK_H)
