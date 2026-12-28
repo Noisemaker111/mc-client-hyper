@@ -396,37 +396,36 @@ priv fn emit_more_variants(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Remo
     if et == ENTITY_TYPE_BOGGED || et == ENTITY_TYPE_STRAY {
         let sx = if et == ENTITY_TYPE_BOGGED { ENTITY_SHEET_BOGGED_X } else { ENTITY_SHEET_STRAY_X }
         let sy = if et == ENTITY_TYPE_BOGGED { ENTITY_SHEET_BOGGED_Y } else { ENTITY_SHEET_STRAY_Y }
-        let p = more_root_pose(ex, ey, ez, ent.yaw_deg, 1.0f32)
-        let boxes: [[i32; 8]; 6] = [
-            [0, 0, -4, -8, -4, 8, 8, 8], [16, 16, -4, 0, -2, 8, 12, 4],
-            [40, 16, -6, 0, -1, 2, 12, 2], [40, 16, 4, 0, -1, 2, 12, 2],
-            [0, 16, -3, 12, -1, 2, 12, 2], [0, 16, 1, 12, -1, 2, 12, 2],
-        ]
-        let q = emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
+        let p = living_root(ent, 1.0f32)
+        let anim = humanoid_anim(ent)
+        let q = render_layer_definition(mut verts, mut inds, skeleton_layer_definition(), p, anim, sx, sy, sky8, blk8, false)
         // `SkeletonClothingLayer`, drawn for both.
         let (ox, oy, grow) = if et == ENTITY_TYPE_BOGGED { (ENTITY_SHEET_BOGGED_OVERLAY_X, ENTITY_SHEET_BOGGED_OVERLAY_Y, 0.2f32) }
             else { (ENTITY_SHEET_STRAY_OVERLAY_X, ENTITY_SHEET_STRAY_OVERLAY_Y, 0.25f32) }
-        q += emit_still_model(mut verts, mut inds, skeleton_clothing_layer_definition(grow), p, ox, oy, sky8, blk8)
+        q += render_layer_definition(mut verts, mut inds, skeleton_clothing_layer_definition(grow), p, anim, ox, oy, sky8, blk8, false)
         return q
     }
     if et == ENTITY_TYPE_ZOMBIE_VILLAGER {
-        let p = more_root_pose(ex, ey, ez, ent.yaw_deg, 1.0f32)
-        let q = emit_still_model(mut verts, mut inds, zombie_villager_layer_definition(), p, ENTITY_SHEET_ZOMBIE_VILLAGER_X, ENTITY_SHEET_ZOMBIE_VILLAGER_Y, sky8, blk8)
+        let p = living_root(ent, 1.0f32)
+        let anim = humanoid_anim(ent)
+        let q = render_layer_definition(mut verts, mut inds, zombie_villager_layer_definition(), p, anim, ENTITY_SHEET_ZOMBIE_VILLAGER_X, ENTITY_SHEET_ZOMBIE_VILLAGER_Y, sky8, blk8, false)
         // `VillagerProfessionLayer`: the biome's clothes over the same model, grown enough to win the depth test.
         let start = verts.len()
-        q += emit_still_model(mut verts, mut inds, zombie_villager_layer_definition(), p, ZOMBIE_VILLAGER_PLAINS_X, ZOMBIE_VILLAGER_PLAINS_Y, sky8, blk8)
+        q += render_layer_definition(mut verts, mut inds, zombie_villager_layer_definition(), p, anim, ZOMBIE_VILLAGER_PLAINS_X, ZOMBIE_VILLAGER_PLAINS_Y, sky8, blk8, false)
         inflate_quads(mut verts, start, 0.02f32 / 16.0f32)
         return q
     }
-    if et == ENTITY_TYPE_DROWNED || et == ENTITY_TYPE_HUSK {
+    if et == ENTITY_TYPE_DROWNED || et == ENTITY_TYPE_HUSK || et == ENTITY_TYPE_GIANT {
         let (sx, sy, sc) = if et == ENTITY_TYPE_DROWNED { (ENTITY_SHEET_DROWNED_X, ENTITY_SHEET_DROWNED_Y, 1.0f32) }
+            else if et == ENTITY_TYPE_GIANT { (ENTITY_SHEET_ZOMBIE_X, ENTITY_SHEET_ZOMBIE_Y, 6.0f32) }
             else { (ENTITY_SHEET_HUSK_X, ENTITY_SHEET_HUSK_Y, 1.0625f32) }
-        let p = more_root_pose(ex, ey, ez, ent.yaw_deg, sc)
-        let q = emit_zombie_body(mut verts, mut inds, p, sx, sy, sky8, blk8)
+        let p = living_root(ent, sc)
+        let anim = humanoid_anim(ent)
+        let q = render_layer_definition(mut verts, mut inds, zombie_layer_definition(), p, anim, sx, sy, sky8, blk8, false)
         if et == ENTITY_TYPE_DROWNED {
             // `DrownedOuterLayer`: the same model again from its own sheet, inflated 0.25px.
             let start = verts.len()
-            q += emit_zombie_body(mut verts, mut inds, p, 0u32, DROWNED_OUTER_Y, sky8, blk8)
+            q += render_layer_definition(mut verts, mut inds, zombie_layer_definition(), p, anim, 0u32, DROWNED_OUTER_Y, sky8, blk8, false)
             inflate_quads(mut verts, start, 0.25f32 / 16.0f32)
         }
         return q
@@ -579,22 +578,6 @@ priv fn emit_crossed_sprite_entity(
     let q = push_more_quad(mut verts, mut inds, (ex - half_w, y1, ez), (ex + half_w, y1, ez), (ex + half_w, y0, ez), (ex - half_w, y0, ez), sx, sy, 0, 0, sw, sh, 1.0f32, sky8, blk8)
     q += push_more_quad(mut verts, mut inds, (ex, y1, ez - half_w), (ex, y1, ez + half_w), (ex, y0, ez + half_w), (ex, y0, ez - half_w), sx, sy, 0, 0, sw, sh, 1.0f32, sky8, blk8)
     q
-}
-
-/// `HumanoidModel` with a zombie's arms: an idle `AnimationUtils.animateZombieArms` holds them
-/// forward at -80 degrees from the shoulders, turned 0.1 radians apart.
-/// @derived net/minecraft/client/model/AnimationUtils.animateZombieArms
-priv fn emit_zombie_body(mut verts: Vec<Vertex>, mut inds: Vec<u32>, p: Pose4, sx: u32, sy: u32, sky8: u8, blk8: u8) -> u64 {
-    let boxes: [[i32; 8]; 4] = [
-        [0, 0, -4, -8, -4, 8, 8, 8], [16, 16, -4, 0, -2, 8, 12, 4],
-        [0, 16, -4, 12, -2, 4, 12, 4], [0, 16, 0, 12, -2, 4, 12, 4],
-    ]
-    let q = emit_more_box_list(mut verts, mut inds, p, boxes, sx, sy, sky8, blk8)
-    let px: f32 = 1.0f32 / 16.0f32
-    let right = p.mul(Pose4.translation(-5.0f32 * px, 2.0f32 * px, 0.0f32)).mul(Pose4.rot_y(-0.1f32)).mul(Pose4.rot_x(-1.396263f32))
-    q += emit_more_uv_box(mut verts, mut inds, right, [40, 16, -3, -2, -2, 4, 12, 4], sx, sy, sky8, blk8)
-    let left = p.mul(Pose4.translation(5.0f32 * px, 2.0f32 * px, 0.0f32)).mul(Pose4.rot_y(0.1f32)).mul(Pose4.rot_x(-1.396263f32))
-    q + emit_more_uv_box(mut verts, mut inds, left, [40, 16, -1, -2, -2, 4, 12, 4], sx, sy, sky8, blk8)
 }
 
 /// Emits Blaze, Turtle, TraderLlama, minecart variants, and all Vanilla 1.21.1 projectiles / orbs / lightning.
