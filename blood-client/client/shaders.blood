@@ -260,7 +260,7 @@ struct ShCutOut {
   let r16 = (v.packed_tm >> 16u) & 1u;
   let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, r16 != 0u);
   // A raw coordinate is at most 4096, so its top bit says the entity is hurt or dying.
-  o.uv = vec2<f32>(f32(v.uv_packed & select(65535u, 32767u, r16 != 0u)), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
+  o.uv = vec2<f32>(f32(v.uv_packed & select(65535u, 32767u, r16 != 0u)), f32((v.uv_packed >> 16u) & select(65535u, 8191u, r16 != 0u))) * uv_inv;
   o.tile_id = v.packed_tm & 4095u;
   o.flags = ((d15 | r16) << 5u) | ((r16 & d15) << 6u);
   return o;
@@ -409,7 +409,7 @@ fn world_light(sky: f32, blk: f32, whole: bool) -> vec3<f32> {
   let r16 = (v.packed_tm >> 16u) & 1u;
   let uv_inv = select(1.0 / 2048.0, 1.0 / 4096.0, r16 != 0u);
   // A raw coordinate is at most 4096, so its top bit says the entity is hurt or dying.
-  o.uv = vec2<f32>(f32(v.uv_packed & select(65535u, 32767u, r16 != 0u)), f32((v.uv_packed >> 16u) & 65535u)) * uv_inv;
+  o.uv = vec2<f32>(f32(v.uv_packed & select(65535u, 32767u, r16 != 0u)), f32((v.uv_packed >> 16u) & select(65535u, 8191u, r16 != 0u))) * uv_inv;
   let t12 = v.packed_tm & 4095u;
   o.tile_id = select(t12, 0xfffffffeu, t12 == 4095u);
   o.tint_rgb = vec3<f32>(f32(v.packed_color & 255u), f32((v.packed_color >> 8u) & 255u), f32((v.packed_color >> 16u) & 255u)) / 255.0;
@@ -424,7 +424,7 @@ fn world_light(sky: f32, blk: f32, whole: bool) -> vec3<f32> {
   let sky_l = f32((v.packed_tm >> 18u) & 127u) / 8.0;
   let blk_l = f32((v.packed_tm >> 25u) & 127u) / 8.0;
   o.sky_level = sky_l / 15.0;
-  o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u) | (culled << 8u) | ((is_raw & (v.uv_packed >> 15u)) << 9u);
+  o.flags = ndir | (direct << 5u) | (is_raw << 6u) | (no_sh << 7u) | (culled << 8u) | ((is_raw & (v.uv_packed >> 15u)) << 9u) | ((is_raw * (v.uv_packed >> 29u)) << 10u);
   // `ClientLevel.getShade`: the Nether lights the undersides of things as much as their tops.
   var shade = o.shade_ao;
   if (u.fog_color.w > 0.5 && u.fog_color.w < 1.5) {
@@ -533,6 +533,9 @@ fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   // `OverlayTexture`'s red row, laid over the colour before the light.
   var albedo = rgb;
   if ((f.flags & 512u) != 0u) { albedo = albedo * (178.0 / 255.0) + vec3<f32>(77.0 / 255.0, 0.0, 0.0); }
+  // Its white row: seven steps from 0.35 of white to 0.75.
+  let white = (f.flags >> 10u) & 7u;
+  if (white != 0u && (f.flags & 512u) == 0u) { albedo = mix(albedo, vec3<f32>(1.0), 0.35 + f32(white - 1u) / 15.0); }
   let lit = clamp(albedo * light, vec3<f32>(0.0), vec3<f32>(1.0));
   let delta = f.world_pos - u.cam_pos.xyz;
   if ((f.flags & 128u) != 0u && length(delta) < 1.8) { return lit; }
