@@ -1,0 +1,77 @@
+/// Where rain lands around the eye each tick: the drops it throws up, the smoke where it lands on something hot,
+/// and its patter.
+namespace voxel_client
+
+pub const PARTICLES_ALL: u8 = 0u8
+pub const PARTICLES_DECREASED: u8 = 1u8
+pub const PARTICLES_MINIMAL: u8 = 2u8
+
+/// One drop thrown up where rain lands, or a puff of smoke.
+@derive(Copy)
+pub struct RainDrop {
+    pub smoke: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// `weather.rain`, or `weather.rain.above` when it is heard through a roof, at the block it lands on.
+@derive(Copy)
+pub struct RainSound {
+    pub above: bool
+    pub volume: f32
+    pub pitch: f32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Lava, magma and lit campfires turn rain to smoke.
+priv fn boils_rain(facts: BlockFacts, st: u16) -> bool {
+    if (facts.state(st).fluid & 3u32) == FLUID_LAVA { return true }
+    let name = facts.name(st)
+    name == "magma_block" || ((name == "campfire" || name == "soul_campfire") && facts.prop(st, "lit") == "true")
+}
+
+/// One client tick of rain at full strength `rain` (0..1). Adds what it throws up to `thrown`; `sound_time` is
+/// carried from tick to tick, and makes the patter surer the longer it has been quiet.
+/// @derived net/minecraft/client/renderer/LevelRenderer.tickRain
+pub fn rain_tick(
+    world: VoxelWorld, reg: BakedRegistry, eye: math.Vec3, ticks: i32, rain: f32, fancy: bool, particles: u8,
+    mut sound_time: i32, mut thrown: Vec<RainDrop>,
+) -> Option<RainSound> {
+    let level = rain / (if fancy { 1.0f32 } else { 2.0f32 })
+    if level <= 0.0f32 { return .None }
+    let dice = JavaRandom.seeded((ticks.to_i64() * 312_987_231i64).to_u64())
+    let (ex, ey, ez) = (floor_f32_to_i32(eye.x), floor_f32_to_i32(eye.y), floor_f32_to_i32(eye.z))
+    let art = reg.particle_art
+    let drops = (100.0f32 * level * level).to_i32() / (if particles == PARTICLES_DECREASED { 2i32 } else { 1i32 })
+    let landed: Option<(i32, i32, i32)> = .None
+    for _ in 0i32..drops {
+        let x = ex + dice.below(21u64).to_i32() - 10i32
+        let z = ez + dice.below(21u64).to_i32() - 10i32
+        let y = rain_height(world, x, z)
+        if y <= dim_min_section_y(world.dimension) * 16i32 || y > ey + 10i32 || y < ey - 10i32 { continue }
+        if precipitation_at(reg.biomes, world.dimension, world.get_biome_at(x, y, z), x, y, z) != WEATHER_PRECIP_RAIN { continue }
+        let floor = y - 1i32
+        landed = .Some((x, floor, z))
+        if particles == PARTICLES_MINIMAL { break }
+        let a = dice.next_f64()
+        let b = dice.next_f64()
+        let top = std.f64.max(top_at(world, art, x, floor, z, a, b), fluid_height(world, art, x, floor, z, FLUID_NONE))
+        thrown.push(RainDrop {
+            smoke: boils_rain(art.facts, world.get_block(x, floor, z)),
+            x: x.to_f64() + a, y: floor.to_f64() + top, z: z.to_f64() + b,
+        })
+    }
+    let .Some((x, y, z)) = landed else { return .None }
+    let waited = sound_time
+    sound_time = waited + 1i32
+    if dice.below(3u64).to_i32() >= waited { return .None }
+    sound_time = 0i32
+    let above = y > ey + 1i32 && rain_height(world, ex, ez) > ey
+    .Some(RainSound {
+        above, volume: if above { 0.1f32 } else { 0.2f32 }, pitch: if above { 0.5f32 } else { 1.0f32 },
+        x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5,
+    })
+}
