@@ -89,12 +89,34 @@ public class AskList {
         "sends play/swing",
         "sends play/use_item",
         "sends play/use_item_on");
+    /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
+    static final Set<String> HANDLED = Set.of("handles play/change_difficulty",
+        "handles play/container_set_content",
+        "handles play/container_set_slot",
+        "handles play/game_event",
+        "handles play/initialize_border",
+        "handles play/player_abilities",
+        "handles play/set_action_bar_text",
+        "handles play/set_border_center",
+        "handles play/set_border_size",
+        "handles play/set_carried_item",
+        "handles play/set_chunk_cache_center",
+        "handles play/set_default_spawn_position",
+        "handles play/set_experience",
+        "handles play/set_health",
+        "handles play/set_simulation_distance",
+        "handles play/set_subtitle_text",
+        "handles play/set_time",
+        "handles play/set_title_text",
+        "handles play/set_titles_animation",
+        "handles play/tab_list");
     static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
         p.listPackets((type, n) -> {
             boolean in = type.flow() == PacketFlow.CLIENTBOUND;
             String proof = !in && phase.equals("play") ? "^multiplayer_wire_actions\\..*_" + Integer.toHexString(n) + "$" : "";
             String told = (in ? "handles " : "sends ") + phase + "/" + type.id().getPath();
             if (SAID.contains(told)) proof = "^sends\\." + told + ", ";
+            if (HANDLED.contains(told)) proof = "^handles\\." + told + ", ";
             if (SIGNING_IN.contains(told)) proof = "^sign_in\\." + told + ", ";
             add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
         });
