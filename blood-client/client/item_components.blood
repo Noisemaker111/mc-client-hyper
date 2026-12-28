@@ -22,6 +22,10 @@ priv const POTION_EFFECTS: [(i32, i32, i32, i32); 46] = [
     (27, 0, -1, 0), (27, 0, -1, 0), (35, 0, -1, 0), (36, 0, -1, 0), (37, 0, -1, 0), (38, 0, -1, 0),
 ]
 
+/// `minecraft:potion` in registry order.
+/// @derived net/minecraft/world/item/alchemy/Potions
+priv const POTION_NAMES: str = "water mundane thick awkward night_vision long_night_vision invisibility long_invisibility leaping long_leaping strong_leaping fire_resistance long_fire_resistance swiftness long_swiftness strong_swiftness slowness long_slowness strong_slowness turtle_master long_turtle_master strong_turtle_master water_breathing long_water_breathing healing strong_healing harming strong_harming poison long_poison strong_poison regeneration long_regeneration strong_regeneration strength long_strength strong_strength weakness long_weakness luck slow_falling long_slow_falling wind_charged weaving oozing infested"
+
 /// Colours mixed by weight.
 priv struct Mixed {
     r: u32
@@ -164,17 +168,20 @@ priv fn Wire.block_state(mut w: Wire, mut stack: ContainerSlotItem) {
     }
 }
 
+priv fn Mixed.add_potion(mut m: Mixed, potion: i32) {
+    if potion < 0 || potion.to_u64() >= POTION_EFFECTS.len() { return }
+    let e = POTION_EFFECTS[potion.to_u64()]
+    m.add_effect(e.0, e.1)
+    m.add_effect(e.2, e.3)
+}
+
 /// @derived net/minecraft/world/item/alchemy/PotionContents.getColor
 priv fn Wire.potion_contents(mut w: Wire, mut stack: ContainerSlotItem) {
     let mixed = Mixed { r: 0u32, g: 0u32, b: 0u32, parts: 0u32 }
     if w.flag() {
         let id = w.varint()
         stack.potion = id + 1
-        if id >= 0 && id.to_u64() < POTION_EFFECTS.len() {
-            let e = POTION_EFFECTS[id.to_u64()]
-            mixed.add_effect(e.0, e.1)
-            mixed.add_effect(e.2, e.3)
-        }
+        mixed.add_potion(id)
     }
     let own = -1
     if w.flag() { own = (w.int() & 0xff_ffffu32).to_i32() }
@@ -378,6 +385,30 @@ priv fn Wire.stack(mut w: Wire, depth: u32) -> ContainerSlotItem {
     for _ in 0u64..removed {
         let _ = w.varint()
         if w.bad { return ContainerSlotItem.empty() }
+    }
+    stack
+}
+
+/// An item stack as a save writes it, with what of its components shows.
+/// @derived net/minecraft/world/item/ItemStack.CODEC
+pub fn item_from_nbt(tag: NbtTag) -> ContainerSlotItem {
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    let named = tag.child_text("id")
+    let stack = ContainerSlotItem { item_id: 0, count: tag.child_number("count", 1.0).to_i32() }
+    for i in 0u64..names.len() { if names[i] == named { stack.item_id = i.to_i32(); break } }
+    let .Some(parts) = tag.child("components") else { return stack }
+    if parts.child("minecraft:enchantments") is .Some(e) {
+        stack.enchanted = (if e.child("levels") is .Some(levels) { levels.names.len() } else { e.names.len() }) > 0u64
+    }
+    if parts.child("minecraft:enchantment_glint_override") is .Some(g) { stack.glint = if g.number != 0.0 { 1i8 } else { 0i8 } }
+    if parts.child("minecraft:dyed_color") is .Some(dye) { stack.dye = (if dye.child("rgb") is .Some(rgb) { rgb.number } else { dye.number }).to_i64().to_i32() & 0xff_ffff }
+    stack.damage = parts.child_number("minecraft:damage", 0.0).to_i32()
+    if parts.child("minecraft:potion_contents") is .Some(contents) {
+        let brews = POTION_NAMES.split(" ")
+        let brew = if contents.text.is_empty() { contents.child_text("potion") } else { strip_mc_namespace(contents.text) }
+        let mixed = Mixed { r: 0u32, g: 0u32, b: 0u32, parts: 0u32 }
+        for i in 0u64..brews.len() { if brews[i] == brew { stack.potion = i.to_i32() + 1; mixed.add_potion(i.to_i32()) } }
+        stack.tint = if contents.child("custom_color") is .Some(own) { own.number.to_i64().to_i32() & 0xff_ffff } else { mixed.colour() }
     }
     stack
 }

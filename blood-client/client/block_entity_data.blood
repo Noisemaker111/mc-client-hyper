@@ -90,8 +90,38 @@ pub fn read_network_nbt(buf: [u8], pos: u64) -> (NbtTag, u64) fails { NetError }
     read_nbt_payload(buf, p1, kind, 0u32)?
 }
 
+/// `minecraft:block_entity_type` ids of those that hold a thing or move by themselves.
+/// @derived net/minecraft/world/level/block/entity/BlockEntityType
+pub const KIND_MOB_SPAWNER: i32 = 9
+pub const KIND_END_GATEWAY: i32 = 21
+pub const KIND_TRIAL_SPAWNER: i32 = 42
+pub const KIND_VAULT: i32 = 43
+
+/// The mob a spawner shows: its type, or -1 for none, whether it is young, and a slime's or phantom's size.
+@derive(Copy)
+pub struct CagedMob {
+    pub entity_type: i32
+    pub baby: bool
+    pub size: u8
+}
+
 /// What one block entity holds that shows.
 pub struct BlockEntityData {
+    pub kind: i32 = -1
+    /// Items by slot: on a campfire, in a vault, under suspicious sand.
+    pub items: Vec<(u8, ContainerSlotItem)> = []
+    /// The side a brush last struck, as `Direction.get3DDataValue`; 6 for none.
+    pub side: u8 = 6u8
+    pub mob: CagedMob = CagedMob { entity_type: -1, baby: false, size: 0u8 }
+    /// A spawner's ticks to its next spawn, or the game time a trial spawner has it at.
+    pub delay: i64 = 0i64
+    /// How near a player must be for a spawner to turn, and its shortest delay.
+    pub range: f32 = 16.0f32
+    pub shortest: i64 = 200i64
+    /// How far what is inside has turned.
+    pub spin: f32 = 0.0f32
+    /// An end gateway's age in ticks.
+    pub age: i64 = 0i64
     /// A banner's layers over its own colour: the pattern's place in `BANNER_PATTERNS`, or -1 for the plain one, and its dye.
     pub patterns: Vec<(i32, u8)> = []
     /// The back, left, right and front of a pot: a place in `POTTERY_SHERDS`, or -1 for a plain brick.
@@ -103,9 +133,35 @@ priv fn index_of(names: [str], name: str) -> i32 {
     -1
 }
 
-/// @derived net/minecraft/world/level/block/entity/BannerPatternLayers.CODEC & PotDecorations.CODEC
-pub fn read_block_entity_data(tag: NbtTag) -> BlockEntityData {
-    let data = BlockEntityData {}
+/// The mob of a `SpawnData`.
+/// @derived net/minecraft/world/level/SpawnData & net/minecraft/world/entity/EntityType.loadEntityRecursive
+priv fn caged_mob(spawn: NbtTag) -> CagedMob {
+    let mob = CagedMob { entity_type: -1, baby: false, size: 0u8 }
+    let .Some(entity) = spawn.child("entity") else { return mob }
+    mob.entity_type = index_of(ENTITY_TYPE_NAMES.split(" "), entity.child_text("id"))
+    mob.baby = entity.child_number("IsBaby", 0.0) != 0.0 || entity.child_number("Age", 0.0) < 0.0
+    // `Slime.addAdditionalSaveData` writes one less than its size.
+    if entity.child("Size") is .Some(size) && size.number >= 0.0 && size.number < 127.0 {
+        mob.size = size.number.to_i32().to_u8() + (if mob.entity_type == ENTITY_TYPE_SLIME || mob.entity_type == ENTITY_TYPE_MAGMA_CUBE { 1u8 } else { 0u8 })
+    }
+    mob
+}
+
+/// @derived net/minecraft/world/level/block/entity/BannerPatternLayers.CODEC, PotDecorations.CODEC, CampfireBlockEntity.loadAdditional, BrushableBlockEntity.loadAdditional, vault/VaultSharedData & net/minecraft/world/level/BaseSpawner.load
+pub fn read_block_entity_data(kind: i32, tag: NbtTag) -> BlockEntityData {
+    let data = BlockEntityData { kind }
+    if tag.child("Items") is .Some(all) {
+        for i in 0u64..all.items.len() { data.items.push((all.items[i].child_number("Slot", 0.0).to_i32().to_u8(), item_from_nbt(all.items[i]))) }
+    }
+    if tag.child("item") is .Some(item) { data.items.push((0u8, item_from_nbt(item))) }
+    if tag.child("shared_data") is .Some(shared) && shared.child("display_item") is .Some(item) { data.items.push((0u8, item_from_nbt(item))) }
+    data.side = tag.child_number("hit_direction", 6.0).to_i32().to_u8()
+    if tag.child("SpawnData") is .Some(spawn) { data.mob = caged_mob(spawn) }
+    if tag.child("spawn_data") is .Some(spawn) { data.mob = caged_mob(spawn) }
+    data.delay = tag.child_number("next_mob_spawns_at", tag.child_number("Delay", 20.0)).to_i64()
+    data.range = tag.child_number("RequiredPlayerRange", 16.0).to_f32()
+    data.shortest = tag.child_number("MinSpawnDelay", 200.0).to_i64()
+    data.age = tag.child_number("Age", 0.0).to_i64()
     if tag.child("patterns") is .Some(layers) {
         for i in 0u64..layers.items.len() {
             let layer = layers.items[i]
@@ -129,9 +185,12 @@ pub fn read_block_entity_data(tag: NbtTag) -> BlockEntityData {
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleBlockEntityData
 pub fn apply_block_entity_data_packet(raw: [u8], mut world: VoxelWorld) -> bool {
     let .Ok((packed, p1)) = try mc_read_i64_be(raw, 0u64) else { return false }
-    let .Ok((_kind, p2)) = try mc_read_varint(raw, p1) else { return false }
+    let .Ok((kind, p2)) = try mc_read_varint(raw, p1) else { return false }
     let .Ok((tag, _)) = try read_network_nbt(raw, p2) else { return false }
-    world.block_entities.insert(packed.to_u64(), read_block_entity_data(tag))
+    let data = read_block_entity_data(kind, tag)
+    // The same block entity goes on turning.
+    if world.block_entities.lookup(packed.to_u64()) is .Some(old) && old.kind == kind { data.spin = old.spin }
+    world.block_entities.insert(packed.to_u64(), data)
     world.entities_dirty = true
     true
 }

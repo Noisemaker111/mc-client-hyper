@@ -1,0 +1,201 @@
+/// What stands in or on a block entity: food over a fire, the find under a brush, a vault's prize, the mob in a spawner.
+namespace voxel_client
+
+/// Moves on every block entity that turns or ages by itself, by one tick.
+/// @derived net/minecraft/world/level/BaseSpawner.clientTick, block/entity/trialspawner/TrialSpawner.tickClient, block/entity/vault/VaultClientData.updateDisplayItemSpin & block/entity/TheEndGatewayBlockEntity.beamAnimationTick
+pub fn tick_block_entities(mut world: VoxelWorld) {
+    let all: Vec<u64> = []
+    let keys = world.block_entities.keys_view()
+    for i in 0u64..keys.len() { all.push(keys[i]) }
+    for i in 0u64..all.len() {
+        let .Some(data) = world.block_entities.lookup(all[i]) else { continue }
+        if data.kind != KIND_MOB_SPAWNER && data.kind != KIND_TRIAL_SPAWNER && data.kind != KIND_VAULT && data.kind != KIND_END_GATEWAY { continue }
+        let next = data.clone()
+        if next.kind == KIND_END_GATEWAY { next.age += 1i64 }
+        next.spin += data.spin_step(world, all[i])
+        if next.spin >= 360.0f32 { next.spin -= 360.0f32 }
+        if next.kind == KIND_MOB_SPAWNER && next.delay > 0i64 && player_near(world, all[i], next.range) { next.delay -= 1i64 }
+        world.block_entities.insert(all[i], next)
+        world.entities_dirty = true
+    }
+}
+
+/// @derived net/minecraft/world/level/BaseSpawner.isNearPlayer
+priv fn player_near(world: VoxelWorld, at: u64, range: f32) -> bool {
+    let (x, y, z) = mc_unpack_block_pos_1211(at)
+    let dx = x.to_f32() + 0.5f32 - world.cam_x
+    let dy = y.to_f32() + 0.5f32 - (world.cam_y - 1.62f32)
+    let dz = z.to_f32() + 0.5f32 - world.cam_z
+    dx * dx + dy * dy + dz * dz < range * range
+}
+
+/// How far what is inside turns in its next tick: a spawner's in tenths of a degree the faster the sooner it spawns.
+priv fn BlockEntityData.spin_step(data: BlockEntityData, world: VoxelWorld, at: u64) -> f32 {
+    if data.kind == KIND_VAULT { return 10.0f32 }
+    if data.kind == KIND_MOB_SPAWNER {
+        if data.mob.entity_type < 0 || !player_near(world, at, data.range) { return 0.0f32 }
+        let left = if data.delay > 0i64 { data.delay - 1i64 } else { 0i64 }
+        return 1_000.0f32 / (left.to_f32() + 200.0f32)
+    }
+    if data.kind == KIND_TRIAL_SPAWNER {
+        let speed = trial_spawner_speed(world, at)
+        let left = if data.delay > world.game_time { data.delay - world.game_time } else { 0i64 }
+        return speed / (left.to_f32() + 200.0f32)
+    }
+    0.0f32
+}
+
+/// `TrialSpawnerState.spinningMobSpeed`: a trial spawner shows its mob while it waits for players and while it is active.
+priv fn trial_spawner_speed(world: VoxelWorld, at: u64) -> f32 {
+    let (x, y, z) = mc_unpack_block_pos_1211(at)
+    let state = world.get_block(x, y, z)
+    let (bname, _) = vanilla_state_to_name_and_variant(state)
+    if bname != "trial_spawner" { return 0.0f32 }
+    let now = block_state_offset(state, bname) % 6u16
+    if now == 1u16 { 200.0f32 } else if now == 2u16 { 1_000.0f32 } else { 0.0f32 }
+}
+
+/// Puts an item's quads where they are drawn: blended ones after everything solid.
+priv fn append_item_quads(mut mesh: ChunkMesh, mut layers: ChunkMesh, verts: [Vertex]) {
+    for q in 0u64..verts.len() / 4u64 {
+        let b = q * 4u64
+        if ((verts[b].packed_meta >> 3u32) & 3u32) == PASS_TRANSLUCENT.to_u32() { push_quad_of(mut layers, verts, b) } else { push_quad_of(mut mesh, verts, b) }
+    }
+}
+
+priv fn push_quad_of(mut mesh: ChunkMesh, verts: [Vertex], b: u64) {
+    let first = mesh.vertices.len().to_u32()
+    for k in 0u64..4u64 { mesh.vertices.push(verts[b + k]) }
+    for k in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { mesh.indices.push(first + k) }
+    mesh.raw_exposed_faces += 1u64
+    mesh.greedy_quads += 1u64
+}
+
+/// One item under `pose` as things on display show it, or as things on the ground do.
+/// @derived net/minecraft/client/renderer/entity/ItemRenderer.renderStatic
+priv fn append_shown_item(mut mesh: ChunkMesh, mut layers: ChunkMesh, reg: BakedRegistry, item: ContainerSlotItem, pose: Pose4, on_ground: bool, sky8: u8, blk8: u8) {
+    let look = reg.look_of(item, ItemUse.none())
+    if item.item_id <= 0 || look >= reg.looks.len() { return }
+    let placed = pose.apply_item_transform(if on_ground { reg.item_grounds[item.item_id.to_u64()] } else { reg.looks[look].fixed })
+        .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    let verts: Vec<Vertex> = []
+    let inds: Vec<u32> = []
+    let _ = emit_item_shape(mut verts, mut inds, placed, item, look, sky8, blk8, reg)
+    append_item_quads(mut mesh, mut layers, verts.view_of())
+}
+
+/// `SpawnerRenderer.renderEntityInSpawner`: the mob small enough to fit, leaning forward and turning.
+/// @derived net/minecraft/client/renderer/blockentity/SpawnerRenderer.renderEntityInSpawner
+priv fn append_caged_mob(mut mesh: ChunkMesh, mut layers: ChunkMesh, reg: BakedRegistry, mob: CagedMob, block: Pose4, turn: f32, dimension: u8, sky: u8, blk: u8) {
+    // The mob is drawn as any other, alone in a level lit as the cage is, and what comes of it is put in the cage.
+    let alone = VoxelWorld.new()
+    alone.dimension = dimension
+    let lit = Chunk.new_empty()
+    lit.fill_sky = sky
+    lit.fill_blk = blk
+    for sy in 0i32..3i32 { alone.sections.insert(SectionKey { cx: 0, sy, cz: 0 }, lit.clone()) }
+    alone.upsert_entity(RemoteEntity {
+        entity_id: 1, entity_type: mob.entity_type, x: 8.5, y: 8.0, z: 8.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32,
+        walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE, baby: mob.baby, size: mob.size,
+    })
+    let EntityMeshes { solid, see_through } = build_entity_meshes(alone, reg, 0.05f32)
+    let (half, tall) = vanilla_entity_hitbox_size(mob.entity_type)
+    let grown = (if mob.baby { 0.5f32 } else { 1.0f32 }) * (if mob.size > 0u8 { mob.size.to_f32() } else { 1.0f32 })
+    let widest = std.f32.max(half * 2.0f32, tall) * grown
+    let scale = 0.53125f32 / (if widest > 1.0f32 { widest } else { 1.0f32 })
+    let pose = block.mul(Pose4.translation(0.5f32, 0.4f32, 0.5f32)).mul(Pose4.rot_y(turn * 10.0f32 * DEG))
+        .mul(Pose4.translation(0.0f32, -0.2f32, 0.0f32)).mul(Pose4.rot_x(-30.0f32 * DEG)).mul(Pose4.scaling(scale, scale, scale))
+        .mul(Pose4.translation(-8.5f32, -8.0f32, -8.5f32))
+    append_posed_mesh(mut mesh, solid, pose)
+    append_posed_mesh(mut layers, see_through, pose)
+}
+
+/// A mesh made upright, moved under `pose`: what was shaded by its face is shaded again by where the face now looks.
+priv fn append_posed_mesh(mut out: ChunkMesh, from: ChunkMesh, pose: Pose4) {
+    let first = out.vertices.len().to_u32()
+    for q in 0u64..from.vertices.len() / 4u64 {
+        let b = q * 4u64
+        let old: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
+        let new: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
+        for k in 0u64..4u64 {
+            let v = from.vertices[b + k]
+            old[k] = (v.x, v.y, v.z)
+            new[k] = pose.transform_pt(v.x, v.y, v.z)
+        }
+        let stored = (from.vertices[b].packed_color >> 24u32).to_i32()
+        let front = (vanilla_entity_mix_light_f32(old[0u64], old[1u64], old[2u64]) * 255.0f32 + 0.5f32).to_i32()
+        let back = (vanilla_entity_mix_light_f32(old[2u64], old[1u64], old[0u64]) * 255.0f32 + 0.5f32).to_i32()
+        let shade = if (stored - front).abs() <= 1 {
+            (vanilla_entity_mix_light_f32(new[0u64], new[1u64], new[2u64]) * 255.0f32 + 0.5f32).to_u32()
+        } else if (stored - back).abs() <= 1 {
+            (vanilla_entity_mix_light_f32(new[2u64], new[1u64], new[0u64]) * 255.0f32 + 0.5f32).to_u32()
+        } else {
+            stored.to_u32()
+        }
+        for k in 0u64..4u64 {
+            let v = from.vertices[b + k]
+            v.x = new[k].0; v.y = new[k].1; v.z = new[k].2
+            v.packed_color = (v.packed_color & 0x00ff_ffffu32) | (shade << 24u32)
+            out.vertices.push(v)
+        }
+    }
+    for i in 0u64..from.indices.len() { out.indices.push(first + from.indices[i]) }
+    out.raw_exposed_faces += from.raw_exposed_faces
+    out.greedy_quads += from.greedy_quads
+}
+
+/// `BrushableBlockRenderer.translations`: the find pushes out of the side the brush is on, further the more is brushed away.
+/// @derived net/minecraft/client/renderer/blockentity/BrushableBlockRenderer.render
+priv fn brushed_item_pose(block: Pose4, side: u8, dusted: u16) -> Pose4 {
+    let out = dusted.to_f32() / 10.0f32 * 0.75f32
+    let (x, y, z) = match side {
+        0u8 => (0.5f32, -0.23f32 - out, 0.5f32),
+        1u8 => (0.5f32, 0.25f32 + out, 0.5f32),
+        2u8 => (0.5f32, 0.0f32, 0.25f32 - out),
+        3u8 => (0.5f32, 0.0f32, 0.73f32 + out),
+        4u8 => (0.25f32 - out, 0.0f32, 0.5f32),
+        _ => (0.73f32 + out, 0.0f32, 0.5f32),
+    }
+    block.mul(Pose4.translation(x, 0.5f32 + y, z)).mul(Pose4.rot_y((75.0f32 + 11.0f32 + (if side >= 4u8 { 90.0f32 } else { 0.0f32 })) * DEG))
+        .mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32))
+}
+
+/// Everything the level's block entities hold that is an item or a mob.
+/// @derived net/minecraft/client/renderer/blockentity/CampfireRenderer.render, VaultRenderer.render, BrushableBlockRenderer.render, SpawnerRenderer.render & TrialSpawnerRenderer.render
+pub fn append_block_contents(mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let keys = world.block_entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(data) = world.block_entities.lookup(keys[i]) else { continue }
+        if data.items.len() == 0u64 && data.mob.entity_type < 0 { continue }
+        let (x, y, z) = mc_unpack_block_pos_1211(keys[i])
+        let state = world.get_block(x, y, z)
+        let (bname, _) = vanilla_state_to_name_and_variant(state)
+        let block = Pose4.translation(x.to_f32(), y.to_f32(), z.to_f32())
+        let (sky, lit) = world.get_light(x, y, z)
+        let glows = reg.model_for_state(state).light_emission
+        let blk = if glows > lit { glows } else { lit }
+        let sky8 = vanilla_light_to_u8(sky.to_f32())
+        let blk8 = vanilla_light_to_u8(blk.to_f32())
+        let turn = data.spin + data.spin_step(world, keys[i]) * world.tick_part()
+        if bname == "campfire" || bname == "soul_campfire" {
+            let yaw = facing_yaw(block_state_offset(state, bname) / 8u16)
+            for k in 0u64..data.items.len() {
+                let pose = block.mul(Pose4.translation(0.5f32, 0.44921875f32, 0.5f32))
+                    .mul(Pose4.rot_y(-(yaw + data.items[k].0.to_f32() * 90.0f32) * DEG)).mul(Pose4.rot_x(90.0f32 * DEG))
+                    .mul(Pose4.translation(-0.3125f32, -0.3125f32, 0.0f32)).mul(Pose4.scaling(0.375f32, 0.375f32, 0.375f32))
+                append_shown_item(mut mesh, mut layers, reg, data.items[k].1, pose, false, sky8, blk8)
+            }
+        } else if bname == "vault" && data.items.len() > 0u64 {
+            let pose = block.mul(Pose4.translation(0.5f32, 0.4f32, 0.5f32)).mul(Pose4.rot_y(turn * DEG))
+            append_shown_item(mut mesh, mut layers, reg, data.items[0u64].1, pose, true, sky8, blk8)
+        } else if bname == "suspicious_sand" || bname == "suspicious_gravel" {
+            let dusted = block_state_offset(state, bname)
+            if dusted == 0u16 || data.side > 5u8 || data.items.len() == 0u64 { continue }
+            let (ax, ay, az) = block_at(x, y, z, data.side.to_u32())
+            let (s, l) = world.get_light(ax, ay, az)
+            append_shown_item(mut mesh, mut layers, reg, data.items[0u64].1, brushed_item_pose(block, data.side, dusted), false, vanilla_light_to_u8(s.to_f32()), vanilla_light_to_u8(l.to_f32()))
+        } else if bname == "spawner" || (bname == "trial_spawner" && trial_spawner_speed(world, keys[i]) > 0.0f32) {
+            append_caged_mob(mut mesh, mut layers, reg, data.mob, block, turn, world.dimension, sky, blk)
+        }
+    }
+}
