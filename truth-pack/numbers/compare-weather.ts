@@ -36,7 +36,7 @@ export function compareWeather(said: Buffer, answered: Buffer, report: Report, o
     for (const check of ["where it falls", "place", "look"]) report.asked(`${name}/${check}`);
     const wrong = (check: string, what: string, detail: string) => report.wrong(`${name}/${check}`, what, `${biome} ${about}`, detail);
     const count = s.i32(), met = new Set<string>();
-    let missing = 0, placed = "", worst = PLACE, points = 0, off = 0, look = "";
+    let missing = 0, placed = "", worst = PLACE, points = 0, off = 0, look = "", whole = "";
     const sum = [[0, 0, 0, 0], [0, 0, 0, 0]];
     for (let n = 0; n < count; n++) {
       const snow = s.u8() === 2, at: V[] = [], uv: V[] = [];
@@ -51,6 +51,7 @@ export function compareWeather(said: Buffer, answered: Buffer, report: Report, o
       const by = Math.max(Math.abs(top - ownTop), Math.abs(bottom - ownBottom), apart);
       if (by > worst) { worst = by; placed = `column ${key}: from ${bottom.toFixed(2)} to ${top.toFixed(2)}, ours ${ownBottom.toFixed(2)} to ${ownTop.toFixed(2)}, its edges ${apart.toFixed(2)} apart`; }
       const lit = [0, 1, 2].map((i) => light[((sky >> 4) * 16 + (blk >> 4)) * 3 + i]! / 255), p = pictures[snow ? 1 : 0]!;
+      const before = [points, off];
       for (const a of ACROSS) for (const b of UP) {
         // Vanilla's corners: top left, top right, bottom right, bottom left.
         const on = [0, 1, 2].map((i) => (at[3]![i]! * (1 - a) + at[2]![i]! * a) * (1 - b) + (at[0]![i]! * (1 - a) + at[1]![i]! * a) * b);
@@ -72,6 +73,8 @@ export function compareWeather(said: Buffer, answered: Buffer, report: Report, o
         for (let i = 0; i < 4; i++) { sum[0]![i]! += t[i]!; sum[1]![i]! += m[i]!; }
         if (t.some((v, i) => Math.abs(v - m[i]!) > LOOK)) { off++; look ||= `column ${key} at height ${on[1]!.toFixed(2)}: true ${show(t)} ours ${show(m)}`; }
       }
+      // One curtain all wrong is seen, however many others there are.
+      if (points - before[0]! > 4 && (off - before[1]!) * 2 > points - before[0]!) whole ||= `column ${key}: ${off - before[1]!} of its ${points - before[0]!} points, ${look}`;
     }
     const extra = [...ours.keys()].filter((k) => !met.has(k)).length;
     if (count === 0) { if (extra) for (const check of ["where it falls", "place", "look"]) wrong(check, "falls where vanilla has none", `${extra} columns`); continue; }
@@ -79,6 +82,7 @@ export function compareWeather(said: Buffer, answered: Buffer, report: Report, o
     // A curtain that is not there has no place and no look to praise.
     if (missing || extra) for (const check of missing ? ["where it falls", "place", "look"] : ["where it falls"]) wrong(check, "falls in other columns", `${missing} columns missing, ${extra} that vanilla leaves dry`);
     if (placed && !missing) wrong("place", "hangs elsewhere", placed);
+    if (whole && off <= points * 0.02 && !missing) wrong("look", "single curtains look otherwise (LevelRenderer.renderSnowAndRain)", whole);
     if (off > points * 0.02 && !missing) {
       const all = sum.map((v) => v.map((x) => x / points)), near = all[0]!.every((v, i) => Math.abs(v - all[1]![i]!) < 0.12 * Math.max(0.05, v));
       wrong("look", near ? "falls in another place of its picture: the seed of each column, or how fast it falls" : "another colour or strength over all: its light, its alpha", `${Math.round((100 * off) / points)}% of its points; over all true ${show(all[0]!)} ours ${show(all[1]!)}; ${look}`);

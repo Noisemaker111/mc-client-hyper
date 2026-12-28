@@ -24,7 +24,10 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
  */
 public class AskList {
     static final TreeMap<String, String> lines = new TreeMap<>();
-    static void add(String kind, String thing, String where, String proof) { lines.merge(kind + "\t" + thing + "\t" + where, proof, (a, b) -> a.isEmpty() ? b : b.isEmpty() || a.equals(b) ? a : a + "|" + b); }
+    static void add(String kind, String thing, String where, String proof) {
+        if (kind.equals("movement rule")) proof = "^movement\\." + quote(thing) + "/"; // vanilla's own player says which of them it came by; the others stay unasked
+        lines.merge(kind + "\t" + thing + "\t" + where, proof, (a, b) -> a.isEmpty() ? b : b.isEmpty() || a.equals(b) ? a : a + "|" + b);
+    }
     static void add(String kind, String thing, String where) { add(kind, thing, where, ""); }
     static String path(Class<?> c) { return c.getName().replace('.', '/'); }
     static String simple(Class<?> c) { return c.getName().replaceAll(".*\\.", ""); }
@@ -100,7 +103,7 @@ public class AskList {
             var type = (net.minecraft.world.level.block.entity.BlockEntityType<?>) e.getKey();
             var names = new TreeSet<String>();
             for (Object b : (Set<?>) Vanilla.get(type, net.minecraft.world.level.block.entity.BlockEntityType.class, "validBlocks")) names.add(quote(id(BuiltInRegistries.BLOCK.getKey((Block) b))));
-            rendered(id(BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type)), "block entity renderer", e.getValue(), "^block-entities\\.(" + String.join("|", names) + ") ");
+            rendered(id(BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type)), "block entity renderer", e.getValue(), (e.getKey() == net.minecraft.world.level.block.entity.BlockEntityType.END_PORTAL || e.getKey() == net.minecraft.world.level.block.entity.BlockEntityType.END_GATEWAY ? "^(block-entities|portals)" : "^block-entities") + "\\.(" + String.join("|", names) + ") ");
         }
         ModelLayers.getKnownLocations().forEach(l -> {
             String name = l.getModel().getPath() + (l.getLayer().equals("main") ? "" : "#" + l.getLayer());
@@ -118,6 +121,12 @@ public class AskList {
             String name = id(BuiltInRegistries.ITEM.getKey(item));
             add("item model", name, "assets/minecraft/models/item/" + name + ".json", "^(slots|hands)\\." + quote(name) + "[ /]");
         }
+        // What a filled map shows, whoever holds it: every colour it may be told, and every mark.
+        for (int n = 0; n < 256; n += 4) {
+            var colour = net.minecraft.world.level.material.MapColor.byId(n >> 2);
+            add("map colour", (n >> 2) + (colour == net.minecraft.world.level.material.MapColor.NONE ? " nothing" : ""), "net/minecraft/world/level/material/MapColor.getColorFromPackedId", "^maps\\.a map of every colour ");
+        }
+        for (var mark : BuiltInRegistries.MAP_DECORATION_TYPE) add("map mark", id(BuiltInRegistries.MAP_DECORATION_TYPE.getKey(mark)), "net/minecraft/client/gui/MapRenderer.draw", "^maps\\.a map with every mark ");
     }
 
     // ---- what each block does besides being drawn ----
@@ -218,8 +227,9 @@ public class AskList {
         Class<?> access = Class.forName("net.minecraft.client.Options$FieldAccess");
         Object visitor = Proxy.newProxyInstance(access.getClassLoader(), new Class<?>[] { access }, (proxy, method, args) -> {
             String name = (String) args[0];
-            if (name.startsWith("key_")) add("key", name.substring(4), "net/minecraft/client/Options.keyMappings");
-            else add("option", name, "net/minecraft/client/Options." + name);
+            String proof = "^options\\." + quote(name) + ",";
+            if (name.startsWith("key_")) add("key", name.substring(4), "net/minecraft/client/Options.keyMappings", proof);
+            else add("option", name, "net/minecraft/client/Options." + name, proof);
             return method.getReturnType() == void.class ? null : args[1];
         });
         Method process = Options.class.getDeclaredMethod("processOptions", access);

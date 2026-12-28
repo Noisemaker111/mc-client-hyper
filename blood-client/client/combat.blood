@@ -33,6 +33,7 @@ pub const C2S_PLAYER_ABILITIES: i32 = 0x23
 pub const C2S_PLAYER_COMMAND: i32 = 0x25
 pub const C2S_PLAYER_INPUT: i32 = 0x26
 pub const C2S_USE_ITEM: i32 = 0x39
+pub const PLAYER_CMD_STOP_SLEEPING: i32 = 2
 pub const S2C_COOLDOWN: i32 = 0x17
 pub const S2C_DAMAGE_EVENT: i32 = 0x1a
 pub const S2C_EXPLODE: i32 = 0x20
@@ -279,6 +280,23 @@ pub fn CombatSyncState.new() -> CombatSyncState {
     }
 }
 
+/// Builds Play C2S `PlayerCommand` (`0x25`, protocol 767) payload for sprint/sneak transitions.
+/// @derived net/minecraft/network/protocol/game/ServerboundPlayerCommandPacket
+pub fn build_player_command_payload(entity_id: i32, action_id: i32, data: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    mc_write_varint(mut b, entity_id); mc_write_varint(mut b, action_id); mc_write_varint(mut b, data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sends Play C2S `PlayerCommand (0x25)` for Start/Stop Sprinting and Press/Release Shift.
+/// @derived net/minecraft/client/player/LocalPlayer.sendIsSprintingIfNeeded
+pub fn McClientConn.send_player_command(mut conn: McClientConn, action_id: i32) -> bool needs { std.sys.Net } {
+    if conn.phase != ClientPhase.Play { return false }
+    let p = build_player_command_payload(conn.entity_id, action_id, 0)
+    queue_packet(mut conn.tx, C2S_PLAYER_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
+    flush_tx_nonblocking(conn.fd, mut conn.tx)
+}
+
 /// Horses, donkeys, mules, their undead and camels: the mounts with a jump bar.
 pub fn is_horse_like(et: i32) -> bool {
     et == ENTITY_TYPE_HORSE || et == ENTITY_TYPE_DONKEY || et == ENTITY_TYPE_MULE || et == ENTITY_TYPE_CAMEL
@@ -315,6 +333,7 @@ pub fn riding_jump_scale(ticks: i32) -> f32 {
 /// Play C2S `PlayerCommand(START_RIDING_JUMP)` with the bar's charge in percent.
 pub fn McClientConn.send_riding_jump(mut conn: McClientConn, scale: f32) -> bool needs { std.sys.Net } {
     if conn.phase != ClientPhase.Play { return false }
+    let p = build_player_command_payload(conn.entity_id, 5, (scale * 100.0f32).to_i64().to_i32())
     queue_packet(mut conn.tx, C2S_PLAYER_COMMAND, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
