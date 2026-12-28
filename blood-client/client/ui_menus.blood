@@ -33,6 +33,8 @@ pub const WIDGET_SIGN_LINE: u8 = 18u8
 pub const WIDGET_DEMO_PANEL: u8 = 22u8
 /// A 15-pixel icon on a button: `colour` 0 language, 1 accessibility.
 pub const WIDGET_ICON: u8 = 23u8
+/// Text in the colour `colour`, with its shadow.
+pub const WIDGET_INK_SHADOWED: u8 = 26u8
 /// A scrolling box's black ground and lit border (`AbstractScrollWidget.renderBorder`), its thumb, and a line under text.
 pub const WIDGET_SCROLL_BOX: u8 = 19u8
 pub const WIDGET_THUMB: u8 = 20u8
@@ -154,10 +156,20 @@ priv fn pause_widgets(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> Vec<UiWidge
     out
 }
 
+/// Whether the question a screen is asked with was answered no: the pause without its menu, a link or a pack not trusted.
+pub fn answered_no(turned: [str]) -> bool {
+    for i in 0u64..turned.len() { if turned[i] == ANSWERED_NO { return true } }
+    false
+}
+
+pub const ANSWERED_NO: str = "answered:no"
+
 /// The widgets of screen `name` (vanilla's class name), or `.None` for one not built yet.
 pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry, video: VideoOptions = VideoOptions {}, turned: Vec<str> = []) -> Option<Vec<UiWidget>> {
     if name == "TitleScreen" { return .Some(title_widgets(gui_w, gui_h, reg)) }
     if name == "OptionsScreen" { return .Some(options_widgets(gui_w, gui_h, reg)) }
+    // A pause that hides its menu says only that the game is paused.
+    if name == "PauseScreen" && answered_no(turned.view_of()) { return .Some([layout_title(10, gui_w, ui_lang(reg, "menu.paused"), reg)]) }
     if name == "PauseScreen" { return .Some(pause_widgets(gui_w, gui_h, reg)) }
     if name == "KeyBindsScreen" { return .Some(key_binds_widgets(gui_w, gui_h, scroll, reg)) }
     if name == "EditGameRulesScreen" { return .Some(game_rules_widgets(gui_w, gui_h, scroll, reg)) }
@@ -167,7 +179,7 @@ pub fn menu_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, scroll: i32
     if book_widgets(name, words, turned.view_of(), gui_w, reg) is .Some(book) { return .Some(book) }
     if sign_widgets(name, words, gui_w, gui_h, reg) is .Some(sign) { return .Some(sign) }
     if prompt_widgets(name, words, gui_w, gui_h, reg) is .Some(prompt) { return .Some(prompt) }
-    if notice_widgets(name, words, gui_w, gui_h, reg) is .Some(notice) { return .Some(notice) }
+    if notice_widgets(name, words, gui_w, gui_h, reg, answered_no(turned.view_of())) is .Some(notice) { return .Some(notice) }
     if telemetry_widgets(name, gui_w, gui_h, scroll, reg) is .Some(telemetry) { return .Some(telemetry) }
     dialog_widgets(name, words, gui_w, gui_h, reg)
 }
@@ -359,6 +371,10 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         // `LogoRenderer.renderLogo`: `minecraft.png` then `edition.png`.
         c.blit(mut mesh, gui_w / 2 - 128, 30, 256, 44, SPRITE_MC_LOGO_X, SPRITE_MC_LOGO_Y, 256u32, 44u32)
         c.blit(mut mesh, gui_w / 2 - 64, 67, 128, 14, SPRITE_MC_EDITION_X, SPRITE_MC_EDITION_Y, 128u32, 14u32)
+    } else if name == "PauseScreen" && widgets.len() == 1u64 {
+    } else if name == "ReceivingLevelScreen" {
+        let tile = reg.model_for_state(5_864u16).face_tile(2u32)
+        append_nether_portal_overlay(mut mesh, 1.0f32, tile)
     } else if name == "ErrorScreen" {
         push_gradient(mut mesh.vertices, mut mesh.indices, 0xFF402020u32, 0xFF501010u32)
     } else if name == "DeathScreen$$TitleConfirmScreen" {
@@ -466,7 +482,9 @@ priv fn MenuCanvas.widget(c: MenuCanvas, mut mesh: HudMesh, w: UiWidget, mouse_x
         // A label may carry its own grey.
         let label = w.kind == WIDGET_TEXT || w.kind == WIDGET_PLAIN_TEXT || w.kind == WIDGET_UNDERLINE
         let shade = if label && w.value > 0.0f32 { w.value } else if w.active { 1.0f32 } else { 160.0f32 / 255.0f32 }
-        if w.kind == WIDGET_ICON {
+        if w.kind == WIDGET_INK_SHADOWED {
+            push_mc_text(mut mesh.vertices, mut mesh.indices, c.sw, c.sh, w.x.to_f32() * c.scale, w.y.to_f32() * c.scale, c.scale, w.text.clone(), ((w.colour >> 16u32) & 255u32).to_f32() / 255.0f32, ((w.colour >> 8u32) & 255u32).to_f32() / 255.0f32, (w.colour & 255u32).to_f32() / 255.0f32, 1.0f32, true, reg)
+        } else if w.kind == WIDGET_ICON {
             let (ix, iy) = if w.colour == 0u32 { (OVERLAY_ICON_LANG_X, OVERLAY_ICON_LANG_Y) } else { (OVERLAY_ICON_ACCESS_X, OVERLAY_ICON_ACCESS_Y) }
             c.blit(mut mesh, w.x, w.y, 15, 15, ix, iy, OVERLAY_ICON_SIZE, OVERLAY_ICON_SIZE)
         } else if w.kind == WIDGET_DEMO_PANEL {
