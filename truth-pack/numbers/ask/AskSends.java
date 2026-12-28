@@ -1,0 +1,140 @@
+import io.netty.buffer.Unpooled;
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.GZIPOutputStream;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.ProtocolInfo;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.*;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.RecipeBookType;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+
+/** The bytes the client says each thing to the server with: every packet built by vanilla's own class from values put
+ *  to it, and written by the protocol's own codec. The values go along as words, for the client to say the same. */
+public class AskSends {
+    static ProtocolInfo<ServerGamePacketListener> play;
+    static RegistryAccess access;
+    static int cases;
+    static final ByteArrayOutputStream askedBytes = new ByteArrayOutputStream(), saidBytes = new ByteArrayOutputStream();
+    static final DataOutputStream asked = new DataOutputStream(askedBytes), said = new DataOutputStream(saidBytes);
+
+    static final int[][] CELLS = { { 0, 0, 0 }, { 12, 64, -7 }, { -30000, -60, 29999 }, { 1, 319, -1 } };
+    static final int[] NUMBERS = { 0, 1, 127, 128, 40000, 2000000 };
+    static final float[][] LOOKS = { { 0f, 0f }, { 90f, 45f }, { -137.5f, -89.9f } };
+    static final String[] WORDS = { "", "a", "say hello world", "Stone §a of the North", "日本語 ✓" };
+
+    public static void main(String[] args) throws Exception {
+        Vanilla.start();
+        Stage.start();
+        access = (RegistryAccess) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "registryAccess");
+        play = GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(access));
+
+        for (String w : WORDS) if (!w.isEmpty()) say("play/chat_command", new ServerboundChatCommandPacket(w), w);
+        say("play/client_command", new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.PERFORM_RESPAWN), "respawn");
+        say("play/client_command", new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.REQUEST_STATS), "stats");
+        for (int n : NUMBERS) for (String w : new String[] { "/g", "/give @p st" }) say("play/command_suggestion", new ServerboundCommandSuggestionPacket(n, w), n, w);
+        for (int w : new int[] { 1, 7, 100 }) for (int b : new int[] { 0, 2, 19 }) say("play/container_button_click", new ServerboundContainerButtonClickPacket(w, b), w, b);
+        for (int w : new int[] { 0, 1, 100 }) say("play/container_close", new ServerboundContainerClosePacket(w), w);
+        for (int slot : new int[] { 0, 8 }) for (String title : new String[] { null, "My Book" }) {
+            List<String> pages = slot == 0 ? List.of("one") : List.of("one", "", WORDS[3]);
+            var say = new ArrayList<Object>(List.of(slot, title == null ? 0 : 1, title == null ? "" : title));
+            say.addAll(pages);
+            say("play/edit_book", new ServerboundEditBookPacket(slot, pages, Optional.ofNullable(title)), say.toArray());
+        }
+        for (boolean l : new boolean[] { false, true }) for (boolean r : new boolean[] { false, true }) say("play/paddle_boat", new ServerboundPaddleBoatPacket(l, r), l, r);
+        for (int slot : new int[] { 0, 9, 35 }) say("play/pick_item", new ServerboundPickItemPacket(slot), slot);
+        for (RecipeBookType type : RecipeBookType.values()) for (boolean open : new boolean[] { false, true }) for (boolean only : new boolean[] { false, true })
+            say("play/recipe_book_change_settings", new ServerboundRecipeBookChangeSettingsPacket(type, open, only), type.ordinal(), open, only);
+        for (String w : WORDS) say("play/rename_item", new ServerboundRenameItemPacket(w), w);
+        for (int n : new int[] { 0, 1, 6, 130 }) say("play/select_trade", new ServerboundSelectTradePacket(n), n);
+        var effects = BuiltInRegistries.MOB_EFFECT;
+        for (String[] pair : new String[][] { { "speed", "" }, { "haste", "regeneration" }, { "", "" }, { "strength", "strength" } })
+            say("play/set_beacon", new ServerboundSetBeaconPacket(effect(pair[0]), effect(pair[1])), effect(pair[0]).map(e -> effects.getId(e.value())).orElse(-1), effect(pair[1]).map(e -> effects.getId(e.value())).orElse(-1));
+        for (int slot = 0; slot < 9; slot += 4) say("play/set_carried_item", new ServerboundSetCarriedItemPacket(slot), slot);
+        for (int slot : new int[] { -1, 5, 36, 45 }) for (String[] stack : new String[][] { { "stone", "1" }, { "diamond_sword", "1" }, { "egg", "16" }, { "air", "0" } }) {
+            var item = BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(stack[0]));
+            int count = Integer.parseInt(stack[1]);
+            say("play/set_creative_mode_slot", new ServerboundSetCreativeModeSlotPacket(slot, new ItemStack(item, count)), slot, BuiltInRegistries.ITEM.getId(item), count);
+        }
+        for (int[] c : CELLS) for (boolean front : new boolean[] { false, true })
+            say("play/sign_update", new ServerboundSignUpdatePacket(new BlockPos(c[0], c[1], c[2]), front, "one", "", WORDS[3], WORDS[4]), c[0], c[1], c[2], front, "one", "", WORDS[3], WORDS[4]);
+        for (int hand = 0; hand < 2; hand++) for (int seq : new int[] { 1, 300 }) for (float[] look : LOOKS)
+            say("play/use_item", new ServerboundUseItemPacket(InteractionHand.values()[hand], seq, look[0], look[1]), hand, seq, look[0], look[1]);
+        for (int hand = 0; hand < 2; hand++) for (Direction face : Direction.values()) {
+            int[] c = CELLS[face.ordinal() % CELLS.length];
+            int seq = 1 + face.ordinal() * 100;
+            var hit = new BlockHitResult(new Vec3(c[0] + 0.25, c[1] + 0.5, c[2] + 0.75), face, new BlockPos(c[0], c[1], c[2]), false);
+            say("play/use_item_on", new ServerboundUseItemOnPacket(InteractionHand.values()[hand], hit, seq), hand, c[0], c[1], c[2], face.get3DDataValue(), 0.25f, 0.5f, 0.75f, seq);
+        }
+        for (int[] c : CELLS) for (Direction face : new Direction[] { Direction.DOWN, Direction.UP, Direction.EAST }) {
+            var at = new BlockPos(c[0], c[1], c[2]);
+            var actions = ServerboundPlayerActionPacket.Action.values();
+            for (var action : new ServerboundPlayerActionPacket.Action[] { actions[0], actions[1], actions[2] })
+                say("play/player_action", new ServerboundPlayerActionPacket(action, at, face, 5), action.ordinal(), c[0], c[1], c[2], face.get3DDataValue(), 5);
+        }
+        // Dropping, swapping hands and letting go of a use name no block.
+        for (var action : ServerboundPlayerActionPacket.Action.values()) if (action.ordinal() > 2)
+            say("play/player_action", new ServerboundPlayerActionPacket(action, BlockPos.ZERO, Direction.DOWN), action.ordinal(), 0, 0, 0, 0, 0);
+        var entity = new net.minecraft.world.entity.item.ItemEntity(net.minecraft.world.entity.EntityType.ITEM, (net.minecraft.world.level.Level) Vanilla.get(Stage.connection, net.minecraft.client.multiplayer.ClientPacketListener.class, "level"));
+        for (int id : NUMBERS) {
+            entity.setId(id);
+            for (var action : ServerboundPlayerCommandPacket.Action.values())
+                if (action != ServerboundPlayerCommandPacket.Action.START_RIDING_JUMP) say("play/player_command", new ServerboundPlayerCommandPacket(entity, action), id, action.ordinal());
+            for (boolean sneaks : new boolean[] { false, true }) {
+                say("play/interact", ServerboundInteractPacket.createAttackPacket(entity, sneaks), id, "attack", sneaks);
+                say("play/interact", ServerboundInteractPacket.createInteractionPacket(entity, sneaks, InteractionHand.MAIN_HAND), id, "use", sneaks);
+            }
+        }
+        for (int hand = 0; hand < 2; hand++) say("play/swing", new ServerboundSwingPacket(InteractionHand.values()[hand]), hand);
+
+        for (String id : new String[] { "stone", "oak_planks", "diamond_pickaxe" }) for (boolean all : new boolean[] { false, true }) for (int w : new int[] { 1, 7 })
+            say("play/place_recipe", new ServerboundPlaceRecipePacket(w, new net.minecraft.world.item.crafting.RecipeHolder<net.minecraft.world.item.crafting.Recipe<?>>(ResourceLocation.withDefaultNamespace(id), null), all), w, "minecraft:" + id, all);
+
+        String out = args[0];
+        write(out + "/sends.asked.gz", askedBytes);
+        write(out + "/sends.said.gz", saidBytes);
+        System.out.println(cases + " packets");
+        Runtime.getRuntime().halt(0);
+    }
+
+    static Optional<net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect>> effect(String name) {
+        return name.isEmpty() ? Optional.empty() : Optional.of(BuiltInRegistries.MOB_EFFECT.getHolder(ResourceLocation.withDefaultNamespace(name)).orElseThrow());
+    }
+
+    static void say(String name, Packet<? super ServerGamePacketListener> packet, Object... values) throws IOException {
+        var buf = Unpooled.buffer();
+        play.codec().encode(buf, packet);
+        var bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        asked.writeUTF(name);
+        asked.writeByte(values.length);
+        var told = new StringBuilder();
+        for (Object v : values) {
+            String text = v instanceof Boolean b ? (b ? "1" : "0") : v instanceof Float f ? Integer.toString(Math.round(f * 100)) : v.toString();
+            var utf = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            asked.writeShort(utf.length);
+            asked.write(utf);
+            told.append(told.isEmpty() ? "" : " ").append(text);
+        }
+        said.writeUTF("sends " + name);
+        said.writeUTF(told.toString());
+        said.writeShort(bytes.length);
+        said.write(bytes);
+        cases++;
+    }
+
+    static void write(String to, ByteArrayOutputStream body) throws IOException {
+        try (var file = new DataOutputStream(new GZIPOutputStream(Files.newOutputStream(Path.of(to))))) { file.writeInt(cases); body.writeTo(file); }
+    }
+}
