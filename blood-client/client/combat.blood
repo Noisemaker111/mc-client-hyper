@@ -512,6 +512,10 @@ priv fn tick_entities(mut world: VoxelWorld) {
         let eid = eids[i]
         let .Some(ent) = world.entities.lookup(eid) else { continue }
         ent.age += 1u32
+        // `LivingEntity.updateSwimAmount` & `fallFlyTicks`. `Pose.SWIMMING` is 3.
+        ent.fly_ticks = if !ent.flying { 0u16 } else if ent.fly_ticks < 1_000u16 { ent.fly_ticks + 1u16 } else { ent.fly_ticks }
+        ent.swim_amount = if ent.pose == 3u8 { std.f32.min(ent.swim_amount + 0.09f32, 1.0f32) } else { std.f32.max(ent.swim_amount - 0.09f32, 0.0f32) }
+        if ent.swim_amount > 0.0f32 { ent.swims_wet = stands_in_water(world, ent) }
         // `Slime.tick`, and `decreaseSquish` of it and of `MagmaCube`.
         let magma = ent.entity_type == ENTITY_TYPE_MAGMA_CUBE
         if magma || ent.entity_type == ENTITY_TYPE_SLIME {
@@ -941,7 +945,10 @@ pub fn apply_light_update_packet(raw: [u8], mut world: VoxelWorld) -> u64 fails 
         }
     }
 
-    if updated > 0u64 { let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz }) }
+    if updated > 0u64 {
+        let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz })
+        mark_columns_around_dirty(mut world, cx, cz)
+    }
     updated
 }
 

@@ -1,0 +1,90 @@
+namespace voxel_client
+
+priv const ROOM: i32 = 48
+priv const ROOM_HEIGHT: i32 = 64
+priv const ROOM_GROUND: i64 = 8i64
+
+/// The world `tools/dump-light` lights with vanilla's engine: 3 by 3 columns of air over 8 blocks of stone.
+priv fn light_room() -> VoxelWorld {
+    let world = VoxelWorld.new()
+    for cx in 0i32..3i32 {
+        for cz in 0i32..3i32 {
+            for sy in 0i32..4i32 {
+                let c = Chunk.new_empty()
+                if sy == 0 {
+                    for y in 0i64..ROOM_GROUND { for z in 0i64..16i64 { for x in 0i64..16i64 { c.set(x, y, z, STATE_STONE); c.set_sky_light(x, y, z, 0u8) } } }
+                }
+                world.sections.insert(SectionKey { cx, sy, cz }, move c)
+            }
+            world.column_ys.insert(ChunkColKey { cx, cz }, [0i32, 1i32, 2i32, 3i32])
+        }
+    }
+    world
+}
+
+priv fn light_registry() -> BakedRegistry {
+    let reg = make_minimal_physics_registry()
+    reg.state_lighting = expand_runs(STATE_LIGHT_RUNS)
+    reg.state_emission = expand_runs(STATE_EMISSION_RUNS)
+    reg
+}
+
+priv fn next_below(mut seed: u64, below: u64) -> u64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1_442_695_040_888_963_407u64)
+    (seed >> 33u64) % below
+}
+
+priv fn pick_state(mut seed: u64, states: u64) -> u16 {
+    let kind = next_below(mut seed, 8u64)
+    if kind < 3u64 { return STATE_AIR }
+    if kind < 5u64 { return STATE_STONE }
+    if kind == 5u64 { return 5_863u16 }
+    next_below(mut seed, states).to_u16()
+}
+
+test "light after a block changes is what vanilla's engine makes it" {
+    let world = light_room()
+    let reg = light_registry()
+    let states = reg.state_lighting.len()
+    assert states == 26_684u64
+    let seed = 1u64
+    for n in 0u64..LIGHT_ANSWERS.len() {
+        if n % 3u64 == 0u64 {
+            let s = pick_state(mut seed, states)
+            let y = 10i32 + next_below(mut seed, 30u64).to_i32()
+            let x0 = 14i32 + next_below(mut seed, 6u64).to_i32()
+            let z0 = 14i32 + next_below(mut seed, 6u64).to_i32()
+            for z in 0i32..14i32 { for x in 0i32..14i32 { let _ = world.set_block(x0 + x, y, z0 + z, s) } }
+        }
+        for _ in 0i32..40i32 {
+            let x = 14i32 + next_below(mut seed, 20u64).to_i32()
+            let y = 5i32 + next_below(mut seed, 36u64).to_i32()
+            let z = 14i32 + next_below(mut seed, 20u64).to_i32()
+            let _ = world.set_block(x, y, z, pick_state(mut seed, states))
+        }
+        world.run_light_checks(reg)
+        let lamps = 0u64
+        let sky = 0u64
+        for y in 0i32..ROOM_HEIGHT {
+            for z in 0i32..ROOM {
+                for x in 0i32..ROOM {
+                    let (s, b) = world.get_light(x, y, z)
+                    lamps = lamps.wrapping_mul(1_099_511_628_211u64).wrapping_add(b.to_u64() + 1u64)
+                    sky = sky.wrapping_mul(1_099_511_628_211u64).wrapping_add(s.to_u64() + 1u64)
+                }
+            }
+        }
+        assert (n, lamps) == (n, LIGHT_ANSWERS[n].0)
+        assert (n, sky) == (n, LIGHT_ANSWERS[n].1)
+    }
+}
+
+test "a changed block redraws only the columns its light reaches" {
+    let world = light_room()
+    let reg = light_registry()
+    world.dirty_chunks = Set.new()
+    let _ = world.set_block(24, 20, 24, STATE_STONE)
+    world.run_light_checks(reg)
+    assert world.dirty_chunks.contains(ChunkColKey { cx: 1, cz: 1 })
+    assert !world.dirty_chunks.contains(ChunkColKey { cx: 0, cz: 0 })
+}
