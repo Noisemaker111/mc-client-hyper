@@ -1306,7 +1306,7 @@ priv fn run_interactive_window_client(
     sounds.ready("weather.rain")
     let draft = BookDraft.closed()
     let author: str = username.clone()
-    let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
+    let settings = settings_kept_in(own_folder()); let paused = false; let menu_name = ""; let menu_scroll: i32 = 0; let menu_turned: Vec<str> = []; let menu_words: Vec<str> = []; let window_mode: i32 = 0; let sliding = ""; let leave = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
     let eye_clock = EyeClock {}
     let jar_bytes: Vec<u8> = []
     if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
@@ -1372,7 +1372,7 @@ priv fn run_interactive_window_client(
             }
         }
         if paused && st.lmb_clicked {
-            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone())
+            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of()))
             if shown is .Some(widgets) {
                 let (action, opens) = menu_click(widgets.view_of(), st.cursor_x / 2, st.cursor_y / 2)
                 if action == ACTION_BACK_TO_GAME { paused = false }
@@ -1382,6 +1382,9 @@ priv fn run_interactive_window_client(
                     video.press(opens)
                     if video != world.video && !video.keep() { write_line("the video settings could not be kept for next time") }
                     world.set_video(video)
+                    settings_take_video(mut settings, video.lines())
+                    let line = setting_next(settings.view_of(), opens)
+                    if setting_taken(mut settings, video.lines(), line) && !settings_keep_in(own_folder(), [line.clone()]) { write_line("the settings could not be kept for next time") }
                 }
                 if action == ACTION_SLIDE { sliding = opens.clone() }
                 // Done saves the book; signing it saves it too.
@@ -1401,14 +1404,17 @@ priv fn run_interactive_window_client(
             }
         }
         if !paused || !(st.lmb_held || st.lmb_clicked) { sliding = "" }
-        if !sliding.is_empty() && menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video) is .Some(widgets) {
+        if !sliding.is_empty() && menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of())) is .Some(widgets) {
             if slider_at(widgets.view_of(), sliding, st.cursor_x / 2) is .Some(at) {
                 let video = world.video
                 video.slide(sliding, at)
                 if video != world.video {
                     if !video.keep() { write_line("the video settings could not be kept for next time") }
                     world.set_video(video)
+                    settings_take_video(mut settings, video.lines())
                 }
+                let line = setting_slid(sliding, at)
+                if setting_taken(mut settings, video.lines(), line) && !settings_keep_in(own_folder(), [line.clone()]) { write_line("the settings could not be kept for next time") }
             }
         }
         let (next_slot, slot_changed) = step_hotbar_selection(selected_slot, st.hotbar_key, st.scroll_delta)
@@ -1740,7 +1746,7 @@ priv fn run_interactive_window_client(
         if wanted != window_mode { window_mode = wanted; set_win32_mode(wanted) }
         let menu_mesh = HudMesh { vertices: [], indices: [] }
         if paused {
-            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, menu_turned.clone())
+            let shown = screen_widgets(draft, author.clone(), menu_name.clone(), menu_words.view_of(), (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video, shown_turned(menu_name, menu_turned.view_of(), settings.view_of()))
             if shown is .Some(widgets) {
                 draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry)
             }
@@ -1792,6 +1798,14 @@ priv fn run_interactive_window_client(
 
     conn.close()
     0u8
+}
+
+/// The lines a screen is drawn with: what was turned on it for the screens that hold that, the kept settings for the rest.
+priv fn shown_turned(name: str, turned: [str], settings: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let held = if is_world_setup_screen(name) || is_block_editor(name) || is_book_screen(name) { turned } else { settings }
+    for i in 0u64..held.len() { out.push(held[i].clone()) }
+    out
 }
 
 pub fn main() -> u8 {
