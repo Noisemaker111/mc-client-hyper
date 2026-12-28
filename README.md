@@ -1,13 +1,13 @@
-# Hyper MC client: 36714 of 38394 recorded features match
+# Hyper MC client: 50928 of 52560 recorded features match
 
-Written by the merge queue from the locked scorer's own output at [`ab026f088`](https://github.com/Noisemaker111/mc-client-hyper/commit/ab026f088ab9989f7b68d5461b6558613e7846b5), 2026-12-28 12:57 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
+Written by the merge queue from the locked scorer's own output at [`215c6accc`](https://github.com/Noisemaker111/mc-client-hyper/commit/215c6accc0eacecad826aaa3e5e3ef5590aa8028), 2026-12-28 13:05 UTC. Run on a GitHub machine; not independently audited. Do not edit: the queue overwrites it.
 
 | Part | Matched |
 |---|---|
 | framebuffer_color | 180 of 181 |
 | multiplayer_wire_actions | 15 of 15 |
-| blocks | 6342 of 6342 |
-| entities | 6925 of 6963 |
+| blocks | 12018 of 12018 |
+| entities | 6960 of 6963 |
 | block-entities | 4749 of 4749 |
 | sky | 3542 of 3542 |
 | hands | 4404 of 4404 |
@@ -17,4 +17,5 @@ Written by the merge queue from the locked scorer's own output at [`ab026f088`](
 | clouds | 180 of 180 |
 | rainfall | 144 of 144 |
 | sounds | 457 of 461 |
-| ui | 5234 of 6871 |
+| light | 8490 of 8490 |
+| ui | 5247 of 6871 |
