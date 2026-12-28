@@ -92,9 +92,11 @@ fn star_vertex(vid: u32) -> SOut {
   let ct = sdir.y;
   let sn = -sdir.x;
   let w = vec3<f32>(-(p.y * sn + p.z * ct), p.y * ct - p.z * sn, p.x);
-  let z = dot(w, u.cam_fwd.xyz);
-  let x = dot(w, u.cam_right.xyz) / (u.cam_right.w * u.cam_fwd.w);
-  let y = dot(w, u.cam_up.xyz) / u.cam_fwd.w;
+  // How much of each of the view's axes makes `w`; a view that swims has them askew.
+  let whole = dot(u.cam_fwd.xyz, cross(u.cam_right.xyz, u.cam_up.xyz));
+  let z = dot(w, cross(u.cam_right.xyz, u.cam_up.xyz)) / whole;
+  let x = dot(w, cross(u.cam_up.xyz, u.cam_fwd.xyz)) / whole / (u.cam_right.w * u.cam_fwd.w);
+  let y = dot(w, cross(u.cam_fwd.xyz, u.cam_right.xyz)) / whole / u.cam_fwd.w;
   o.clip = vec4<f32>(x, y, 0.999999 * z, z);
   o.ndc = vec2<f32>(x, y) / z;
   o.star = 1u;
@@ -780,6 +782,10 @@ struct HOut {
   o.color = v.color;
   return o;
 }
+// Colours leave already multiplied by their alpha: one with none is added to what is there.
+fn laid_over(c: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(c.rgb * c.a, c.a);
+}
 @fragment fn fs_hud(f: HOut) -> @location(0) vec4<f32> {
   let sample_uv = clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
   let tex = textureSample(atlas_tex, atlas_samp, sample_uv);
@@ -787,10 +793,10 @@ struct HOut {
     // A glinting icon's second layer: its own texel again with the glint added.
     let at = f.uv + vec2<f32>(4.0, 0.0);
     let own = textureSampleLevel(atlas_tex, atlas_samp, at, 0.0);
-    return vec4<f32>(own.rgb * f.color.rgb + glint_added(at), own.a);
+    return laid_over(vec4<f32>(own.rgb * f.color.rgb + glint_added(at), own.a));
   }
   if (f.uv.x < 0.0) {
-    return f.color;
+    return laid_over(f.color);
   }
   let ah = max(u.atlas_info.y * 16.0, 1024.0);
   let px = sample_uv.x * 1024.0;
@@ -814,14 +820,17 @@ struct HOut {
     let c01 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix0, i32(by) + iy1), 0);
     let c11 = textureLoad(atlas_tex, vec2<i32>(i32(bx) + ix1, i32(by) + iy1), 0);
     let btex = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
-    return vec4<f32>(btex.rgb * f.color.rgb, btex.a * f.color.a);
+    return laid_over(vec4<f32>(btex.rgb * f.color.rgb, btex.a * f.color.a));
   }
   // Crosshair (`crosshair.png` at `(224, 512, 15x15)`) is drawn in `fs_hud_invert` with exact
   // Vanilla `Gui.renderCrosshair` (`bc 218..230`) `ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR` blend.
   if (px >= 223.0 && px <= 241.0 && py >= 510.0 && py <= 530.0) {
     discard;
   }
-  return vec4<f32>(tex.rgb * f.color.rgb, tex.a * f.color.a);
+  if (f.color.a < 0.0) {
+    return vec4<f32>(tex.rgb * f.color.rgb, 0.0);
+  }
+  return laid_over(vec4<f32>(tex.rgb * f.color.rgb, tex.a * f.color.a));
 }
 @fragment fn fs_hud_invert(f: HOut) -> @location(0) vec4<f32> {
   let sample_uv = clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));

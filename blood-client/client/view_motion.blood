@@ -1,0 +1,179 @@
+/// What is done to the view besides looking about: it tilts when hit, leans over when dead, widens with speed, narrows
+/// behind a bow or a spyglass, and swims in a portal or from nausea.
+namespace voxel_client
+
+priv const VIEW_DEGREE: f32 = 0.017453292f32
+
+/// The tilt of a blow, and of being dead. `left` of its `lasts` ticks are to go, less than none once it is over; it came
+/// from `side` in degrees; `strength` is the options'; dead for `dead` ticks, or -1.
+/// @derived net/minecraft/client/renderer/GameRenderer.bobHurt
+pub fn blow_matrix(left: f32, lasts: f32, side: f32, strength: f32, dead: f32) -> math.Mat4 {
+    let fallen = if dead >= 0.0f32 {
+        math.Mat4.from_rotation_z((40.0f32 - 8000.0f32 / (std.f32.min(dead, 20.0f32) + 200.0f32)) * VIEW_DEGREE)
+    } else { math.Mat4.IDENTITY }
+    if left < 0.0f32 || lasts <= 0.0f32 { return fallen }
+    let f = left / lasts
+    let swing = std.f32.sin(f * f * f * f * 3.1415927f32)
+    fallen.mul(math.Mat4.from_rotation_y(-side * VIEW_DEGREE))
+        .mul(math.Mat4.from_rotation_z(-swing * 14.0f32 * strength * VIEW_DEGREE))
+        .mul(math.Mat4.from_rotation_y(side * VIEW_DEGREE))
+}
+
+/// `blow_matrix` as sixteen numbers, a column after another.
+pub fn blow_tilt(left: f32, lasts: f32, side: f32, strength: f32, dead: f32, mut view: Vec<f32>) {
+    let m = blow_matrix(left, lasts, side, strength, dead)
+    for axis in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { view.push(axis.x); view.push(axis.y); view.push(axis.z); view.push(axis.w) }
+}
+
+/// How the world stretches and turns while the view swims `strength` strong, `ticks` into it. Nausea turns it slower than a portal.
+/// @derived net/minecraft/client/renderer/GameRenderer.renderLevel
+pub fn swim_matrix(strength: f32, ticks: f32, queasy: bool) -> math.Mat4 {
+    let share = 5.0f32 / (strength * strength + 5.0f32) - strength * 0.04f32
+    let axis = math.Vec3.new(0.0f32, 0.70710677f32, 0.70710677f32)
+    let turn = ticks * (if queasy { 7.0f32 } else { 20.0f32 }) * VIEW_DEGREE
+    math.Mat4.from_axis_angle(axis, turn)
+        .mul(math.Mat4.from_scale(math.Vec3.new(1.0f32 / (share * share), 1.0f32, 1.0f32)))
+        .mul(math.Mat4.from_axis_angle(axis, -turn))
+}
+
+/// What a player does that widens or narrows its view.
+@derive(Copy)
+pub struct ViewPace {
+    /// The speed attribute, sprinting included, and the abilities' own walking speed.
+    pub speed: f32 = 0.1f32
+    pub walking: f32 = 0.1f32
+    pub flying: bool = false
+    /// Ticks a bow has been drawn.
+    pub drawn: Option<i32> = .None
+    pub scoping: bool = false
+}
+
+/// How many times as wide the view wants to be, of which the options let `effects` through.
+/// @derived net/minecraft/client/player/AbstractClientPlayer.getFieldOfViewModifier
+pub fn ViewPace.width(p: ViewPace, effects: f32) -> f32 {
+    let wide: f32 = if p.flying { 1.1f32 } else { 1.0f32 }
+    wide *= (p.speed / p.walking + 1.0f32) / 2.0f32
+    if p.walking == 0.0f32 || !std.f32.is_finite(wide) { wide = 1.0f32 }
+    if p.drawn is .Some(ticks) {
+        let pull = ticks.to_f32() / 20.0f32
+        pull = if pull > 1.0f32 { 1.0f32 } else { pull * pull }
+        wide *= 1.0f32 - pull * 0.15f32
+    } else if p.scoping { return 0.1f32 }
+    1.0f32 + (wide - 1.0f32) * effects
+}
+
+/// How wide the view is, following what the player does by half each tick, and how long it has swum.
+@derive(Copy)
+pub struct ViewClock {
+    pub was: f32 = 1.0f32
+    pub now: f32 = 1.0f32
+    pub ticks: i32 = 0i32
+}
+
+/// @derived net/minecraft/client/renderer/GameRenderer.tickFov
+pub fn ViewClock.tick(mut c: ViewClock, wants: f32) {
+    c.was = c.now
+    c.now = std.f32.max(0.1f32, std.f32.min(1.5f32, c.now + (wants - c.now) * 0.5f32))
+    c.ticks += 1i32
+}
+
+/// The view once it has come to rest at what the player does.
+pub fn ViewClock.at_rest(wants: f32) -> ViewClock {
+    let held = std.f32.max(0.1f32, std.f32.min(1.5f32, wants))
+    ViewClock { was: held, now: held }
+}
+
+/// The view's height in degrees, `part` of the way to the next tick, when the options say `option`.
+/// @derived net/minecraft/client/renderer/GameRenderer.getFov
+pub fn ViewClock.degrees(c: ViewClock, option: f32, effects: f32, in_fluid: bool, dead: f32, part: f32) -> f32 {
+    view_height(option * (c.was + (c.now - c.was) * part), effects, in_fluid, dead)
+}
+
+/// What being dead and having the eyes in water or lava make of a view. The hand is seen so too, always from 70 degrees.
+/// @derived net/minecraft/client/renderer/GameRenderer.getFov
+pub fn view_height(degrees: f32, effects: f32, in_fluid: bool, dead: f32) -> f32 {
+    let high = degrees
+    if dead >= 0.0f32 { high /= (1.0f32 - 500.0f32 / (std.f32.min(dead, 20.0f32) + 500.0f32)) * 2.0f32 + 1.0f32 }
+    if in_fluid { high *= 1.0f32 + (0.85714287f32 - 1.0f32) * effects }
+    high
+}
+
+/// The view's height after each of a run of ticks. `fluid` is 1 with the eye in water and 2 in lava.
+pub fn view_widths(speed: Vec<f32>, walking: Vec<f32>, flying: Vec<bool>, drawn: Vec<i32>, scoping: Vec<bool>, option: f32, effects: f32, fluid: u8, dead: f32, part: f32, mut degrees: Vec<f32>) {
+    let clock = ViewClock {}
+    for i in 0u64..speed.len() {
+        let pace = ViewPace { speed: speed[i], walking: walking[i], flying: flying[i], drawn: if drawn[i] >= 0i32 { .Some(drawn[i]) } else { .None }, scoping: scoping[i] }
+        clock.tick(pace.width(effects))
+        degrees.push(clock.degrees(option, effects, fluid != 0u8, dead, part))
+    }
+}
+
+/// The green that swims over the view from nausea, on a screen `width` by `height`: red, green, blue and alpha of its picture,
+/// added to what is there, then its left, top, right and bottom. The weaker it is the further it reaches past the edges.
+/// @derived net/minecraft/client/renderer/GameRenderer.renderConfusionOverlay
+pub fn nausea_overlay(strength: f32, width: f32, height: f32, mut said: Vec<f32>) {
+    let size = 2.0f32 - strength
+    let (w, h) = (width * size, height * size)
+    let (left, top) = ((width - w) / 2.0f32, (height - h) / 2.0f32)
+    for n in [0.2f32 * strength, 0.4f32 * strength, 0.2f32 * strength, 1.0f32, left, top, left + w, top + h] { said.push(n) }
+}
+
+/// Lays `nausea_overlay` over the screen, for the shader to add: that is what an alpha below nothing asks of it.
+pub fn append_nausea_overlay(mut hud: HudMesh, strength: f32) {
+    if strength <= 0.0f32 { return }
+    let said: Vec<f32> = []
+    nausea_overlay(strength, 2.0f32, 2.0f32, mut said)
+    let (r, g, b) = (said[0u64], said[1u64], said[2u64])
+    let (x0, y0, x1, y1) = (said[4u64] - 1.0f32, 1.0f32 - said[5u64], said[6u64] - 1.0f32, 1.0f32 - said[7u64])
+    let (wide, tall) = (ATLAS_WIDTH.to_f32(), ATLAS_HEIGHT.to_f32())
+    let (u0, v0) = (OVERLAY_NAUSEA_X.to_f32() / wide, OVERLAY_NAUSEA_Y.to_f32() / tall)
+    let (u1, v1) = ((OVERLAY_NAUSEA_X + OVERLAY_TEX_SIZE).to_f32() / wide, (OVERLAY_NAUSEA_Y + OVERLAY_TEX_SIZE).to_f32() / tall)
+    let first = hud.vertices.len().to_u32()
+    let a = -1.0f32
+    hud.vertices.push(HudVertex { x: x0, y: y0, u: u0, v: v0, r, g, b, a })
+    hud.vertices.push(HudVertex { x: x1, y: y0, u: u1, v: v0, r, g, b, a })
+    hud.vertices.push(HudVertex { x: x1, y: y1, u: u1, v: v1, r, g, b, a })
+    hud.vertices.push(HudVertex { x: x0, y: y1, u: u0, v: v1, r, g, b, a })
+    for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { hud.indices.push(first + i) }
+}
+
+/// Where on the screen a point of the hand's own space lands.
+priv fn on_screen(cam: Camera, p: Pose4) -> (f32, f32) {
+    let at = cam.view_proj_matrix().mul_vec4(math.Vec4.new(p.m03, p.m13, p.m23, 1.0f32))
+    (at.x / at.w, at.y / at.w)
+}
+
+test "running widens the view by half the way a tick, and a blow or a portal moves the world without losing the hand" {
+    // Sprinting: a third faster, so 15 hundredths wider once settled.
+    let clock = ViewClock {}
+    let run = ViewPace { speed: 0.13f32 }
+    clock.tick(run.width(1.0f32))
+    assert (clock.degrees(70.0f32, 1.0f32, false, -1.0f32, 1.0f32) - 75.25f32).abs() < 0.001f32
+    assert run.width(0.0f32) == 1.0f32
+
+    let cam = Camera.from_angles(math.Vec3.new(8.0f32, 70.0f32, -3.0f32), 0.7f32, 0.3f32, 1280u32, 720u32)
+    let held = Pose4.translation(0.3f32, -0.2f32, -0.7f32)
+    let (x, y) = on_screen(cam, Pose4.from_camera(cam).mul(held))
+    // Wider and swimming, the hand stays; the world does not.
+    cam.fov_y_rad = 1.6f32
+    let far = Pose4.translation(20.0f32, 72.0f32, 6.0f32)
+    let (wx, _) = on_screen(cam, far)
+    cam.swim = .Some(swim_matrix(0.8f32, 33.0f32, false))
+    let (sx, sy) = on_screen(cam, Pose4.from_camera(cam).mul(held))
+    assert (sx - x).abs() < 0.0005f32 && (sy - y).abs() < 0.0005f32
+    let (mx, my) = on_screen(cam, far)
+    assert (mx - wx).abs() > 0.01f32
+    // The sky is drawn by axes that put that same far thing where the world does.
+    let (right, up, fwd) = cam.screen_axes()
+    let tall = std.f32.tan(cam.fov_y_rad * 0.5f32)
+    let ray = fwd.add(right.scale(mx * cam.aspect * tall)).add(up.scale(my * tall)).normalize_or_zero()
+    let to = math.Vec3.new(12.0f32, 2.0f32, 9.0f32).normalize_or_zero()
+    assert ray.sub(to).length() < 0.001f32
+    // A blow takes the hand along, but not what lies on the screen itself.
+    let (tx, ty) = on_screen(cam, Pose4.from_screen(cam).mul(held))
+    cam.blow = .Some(blow_matrix(6.0f32, 10.0f32, 40.0f32, 1.0f32, -1.0f32))
+    let (bx, by) = on_screen(cam, Pose4.from_camera(cam).mul(held))
+    assert (bx - x).abs() + (by - y).abs() > 0.01f32
+    let (nx, ny) = on_screen(cam, Pose4.from_screen(cam).mul(held))
+    assert (nx - tx).abs() < 0.0005f32 && (ny - ty).abs() < 0.0005f32
+}
