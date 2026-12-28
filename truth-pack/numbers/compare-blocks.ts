@@ -63,7 +63,8 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
               const p = nu * nv === 1 ? f(k, c) : f(0, c) + (f(3, c) - f(0, c)) * a + (f(1, c) - f(0, c)) * b;
               quad.pos.push(p); mid[c]! += p / 4;
             }
-            quad.uv.push(tiled && nu * nv > 1 ? (k > 1 ? 1 : 0) : f(k, 3), tiled && nu * nv > 1 ? (k === 1 || k === 2 ? 1 : 0) : f(k, 4));
+            // One face of a run shows the whole sprite, from whichever corner the run starts at.
+            quad.uv.push(nu * nv > 1 ? (f(k, 3) !== 0 ? 1 : 0) : f(k, 3), nu * nv > 1 ? (f(k, 4) !== 0 ? 1 : 0) : f(k, 4));
             quad.shade.push(u(k, 6) >>> 24); quad.sky.push(levelOf((u(k, 7) >> 8) & 255)); quad.blk.push(levelOf((u(k, 7) >> 16) & 255));
           }
           const inward = [[0, -1, 0], [0, 1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1], [0, 0, 0], [0, 0, 0]][dir]!;
@@ -72,6 +73,7 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
             const v = mid[c]! + inward[c]! * 0.00002 - [cx, sy, cz][c]!;
             return world === "alone" ? Math.round((v - 1.5) / 3) * 3 + 1 : Math.floor(v);
           });
+          if (flat(quad.pos)) continue;
           quad.fluid = FLUID.test(quad.sprite);
           for (let k = 0; k < 12; k++) quad.pos[k]! -= b[k % 3]! + [cx, sy, cz][k % 3]!;
           const id = cell(b[0]!, b[1]!, b[2]!);
@@ -81,7 +83,8 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
       }
     }
 
-    // A torch on a wall or a lever reaches out of its own cell: a quad of ours belongs where vanilla has just that quad.
+    // A torch on a wall or a lever reaches out of its own cell, and a quad on the cell's side may be either cell's: one of ours
+    // belongs where vanilla has just that quad, facing the same way.
     const asked = s.at, placed = new Map<number, { sprite: string; pos: number[] }[]>();
     if (world !== "alone") {
       for (let n = s.i32(); n > 0; n--) {
@@ -91,12 +94,14 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
         placed.set(cell(x, y, z), list);
       }
       s.at = asked;
-      const lies = (t: { sprite: string; pos: number[] }, q: Quad, dx = 0, dy = 0, dz = 0) => t.sprite === q.sprite && [0, 1, 2, 3].every((i) => [0, 1, 2, 3].some((k) => near(t.pos[i * 3]!, q.pos[k * 3]! + dx, POSITION) && near(t.pos[i * 3 + 1]!, q.pos[k * 3 + 1]! + dy, POSITION) && near(t.pos[i * 3 + 2]!, q.pos[k * 3 + 2]! + dz, POSITION)));
+      const lies = (t: { sprite: string; pos: number[] }, q: Quad, dx = 0, dy = 0, dz = 0) => t.sprite === q.sprite && [0, 1, 2, 3].some((turn) => [0, 1, 2, 3].every((i) => { const k = (i + turn) % 4; return near(t.pos[i * 3]!, q.pos[k * 3]! + dx, POSITION) && near(t.pos[i * 3 + 1]!, q.pos[k * 3 + 1]! + dy, POSITION) && near(t.pos[i * 3 + 2]!, q.pos[k * 3 + 2]! + dz, POSITION); }));
+      // Two plants shifted towards each other have the same quad on the side between them: a cell gives only what it has too many of.
+      const spare = (from: number, list: Quad[], q: Quad) => list.filter((o) => lies(o, q)).length > (placed.get(from)?.filter((o) => lies(o, q)).length ?? 0);
       for (const [id, theirs] of placed) for (const t of theirs) {
-        if (!t.pos.some((v) => v < 0 || v > 1) || mine.get(id)?.some((q) => lies(t, q))) continue;
+        if (!t.pos.some((v) => v <= 0 || v >= 1) || mine.get(id)?.some((q) => lies(t, q))) continue;
         find: for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
           const from = id + cell(dx, dy, dz), list = mine.get(from);
-          const at = list ? list.findIndex((q) => lies(t, q, dx, dy, dz) && !placed.get(from)?.some((o) => lies(o, q))) : -1;
+          const at = list ? list.findIndex((q) => lies(t, q, dx, dy, dz) && spare(from, list, q)) : -1;
           if (at < 0) continue;
           const [q] = list!.splice(at, 1);
           for (let k = 0; k < 12; k++) q!.pos[k]! += [dx, dy, dz][k % 3]!;
@@ -116,11 +121,13 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
         for (let k = 0; k < 8; k++) quad.uv.push(s.i16() / 4096);
         for (let k = 0; k < 4; k++) quad.shade.push(s.u8());
         for (let k = 0; k < 4; k++) { quad.sky.push(s.u8()); quad.blk.push(s.u8()); }
-        theirs.push(quad);
+        if (!flat(quad.pos)) theirs.push(quad);
       }
       const block = blocks[blockOf[state]!]!;
       const m = models[state]!;
       const own = mine.get(cell(x, y, z)) ?? [];
+      // The water in a cauldron is its model's, with a fluid's sprite.
+      if (!theirs.some((t) => t.fluid)) for (const q of own) q.fluid = false;
       const by = m.shape === 1 ? "cube faces" : m.shape === 2 ? "fluid faces" : m.shape === 3 ? "crossed plants" : m.shape === 4 ? "model elements" : m.shape === 5 ? "multipart elements" : "nothing drawn";
       const where = `${world} state ${state} at ${cx + x},${sy + y},${cz + z}`;
       const wrong = (check: string, cause: string, detail: string, fluid = false) => report.wrong(`${block}/${check}`, `${cause} (${fluid ? (m.shape === 2 ? by : "water around a waterlogged block") : by})`, block, `${where}: ${detail}`);
@@ -136,8 +143,9 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
           const map = match(t, q);
           if (!map) continue;
           // Opaque and see-through passes draw only the side a quad faces; the cutout pass draws both.
-          if (q.layer !== 2 && (map[1]! - map[0]! + 4) % 4 !== 1) continue;
-          let score = q.sprite === t.sprite ? 0 : 10;
+          const turned = (map[1]! - map[0]! + 4) % 4 !== 1;
+          if (q.layer !== 2 && turned) continue;
+          let score = (q.sprite === t.sprite ? 0 : 10) + (turned ? 5 : 0); // of two back to back, the one that faces as vanilla's
           for (let i = 0; i < 4; i++) score += Math.abs(t.uv[i * 2]! - q.uv[map[i]! * 2]!) + Math.abs(t.uv[i * 2 + 1]! - q.uv[map[i]! * 2 + 1]!);
           if (!best || score < best.score) best = { q, map, score };
         }
@@ -176,11 +184,24 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
         if (same && same.d < 0.5) { same.q.used = true; lost(t, "quad in the wrong place", `${t.sprite} ${show(t.pos)}, ours ${show(same.q.pos)}`); }
         else lost(t, "quad missing", `${t.sprite} ${show(t.pos)}`);
       }
-      if (!byRenderer) for (const q of spare) if (!q.used) wrong("shape", "quad vanilla does not draw", `${q.sprite} ${show(q.pos)}`, q.fluid);
+      // A plant vanilla was not asked about, at the edge of the world asked, can leave a quad on the side between it and this one.
+      // It stands shifted, so the quad also reaches past the cell; a face that should have been hidden does not, and stays wrong.
+      const across = (q: Quad) => q.pos.some((v) => v < -POSITION || v > 1 + POSITION) && [0, 1, 2].some((c) => [0, 1].some((side) => {
+        if (![0, 1, 2, 3].every((k) => near(q.pos[k * 3 + c]!, side, POSITION))) return false;
+        const to = [x, y, z]; to[c]! += side ? 1 : -1;
+        const id = cell(to[0]!, to[1]!, to[2]!);
+        return !placed.has(id) && !!mine.get(id)?.some((o) => o.sprite === q.sprite);
+      }));
+      if (!byRenderer) for (const q of spare) if (!q.used && !(world !== "alone" && across(q))) wrong("shape", "quad vanilla does not draw", `${q.sprite} ${show(q.pos)}`, q.fluid);
     }
   }
 }
 
+/** A quad with no area, which nobody can see: some models have them. */
+function flat(p: number[]) {
+  const d = [0, 1, 2].map((c) => p[6 + c]! - p[c]!), e = [0, 1, 2].map((c) => p[9 + c]! - p[3 + c]!);
+  return Math.hypot(d[1]! * e[2]! - d[2]! * e[1]!, d[2]! * e[0]! - d[0]! * e[2]!, d[0]! * e[1]! - d[1]! * e[0]!) / 2 < 1e-6;
+}
 const show = (v: number[]) => v.map((n) => +n.toFixed(3)).join(" ");
 /** Mean distance between two quads' corners, each to its nearest. */
 function apart(a: Quad, b: Quad) {
