@@ -57,6 +57,8 @@ priv struct Wire {
     buf: [u8]
     at: u64
     bad: bool
+    /// The pages of the outermost stack, when it is a book.
+    pages: Vec<str> = []
 }
 
 priv fn Wire.varint(mut w: Wire) -> i32 {
@@ -93,6 +95,21 @@ priv fn Wire.int(mut w: Wire) -> u32 {
 priv fn Wire.text(mut w: Wire) {
     let n = w.count()
     w.pass(n)
+}
+
+priv fn Wire.string(mut w: Wire) -> str {
+    if w.bad { return "" }
+    let .Ok((s, next)) = try mc_read_string(w.buf, w.at) else { w.bad = true; return "" }
+    w.at = next
+    s
+}
+
+/// A text component sent as network NBT, as the words it says.
+priv fn Wire.component_text(mut w: Wire) -> str {
+    if w.bad { return "" }
+    let .Ok((s, next)) = try extract_network_nbt_text(w.buf, w.at) else { w.bad = true; return "" }
+    w.at = next
+    s
 }
 
 priv fn Wire.nbt(mut w: Wire) {
@@ -277,14 +294,27 @@ priv fn Wire.component(mut w: Wire, id: i32, mut stack: ContainerSlotItem, depth
         }
         31 => w.potion_contents(mut stack),
         32 => { let n = w.count(); for _ in 0u64..n { let _ = w.varint(); let _ = w.varint(); if w.bad { return } } } // suspicious_stew_effects
-        33 => { let n = w.count(); for _ in 0u64..n { w.text(); if w.flag() { w.text() }; if w.bad { return } } } // writable_book_content
+        33 => { // writable_book_content
+            let n = w.count()
+            for _ in 0u64..n {
+                let page = w.string()
+                if depth == 0u32 { w.pages.push(page) }
+                if w.flag() { w.text() }
+                if w.bad { return }
+            }
+        }
         34 => { // written_book_content
             w.text()
             if w.flag() { w.text() }
             w.text()
             let _ = w.varint()
             let n = w.count()
-            for _ in 0u64..n { w.nbt(); if w.flag() { w.nbt() }; if w.bad { return } }
+            for _ in 0u64..n {
+                let page = w.component_text()
+                if depth == 0u32 { w.pages.push(page) }
+                if w.flag() { w.nbt() }
+                if w.bad { return }
+            }
             w.pass(1u64)
         }
         35 => { // trim: its material, its pattern
@@ -435,4 +465,12 @@ pub fn mc_read_wire_slot_1211(buf: [u8], pos: u64) -> (ContainerSlotItem, u64) f
     let stack = w.stack(0u32)
     if w.bad { fail .InvalidData }
     (stack, w.at)
+}
+
+/// The pages of the book at `pos` (none for any other stack), and where the next thing starts.
+pub fn mc_read_wire_book_1211(buf: [u8], pos: u64) -> (Vec<str>, u64) fails { NetError } {
+    let w = Wire { buf, at: pos, bad: false }
+    let _ = w.stack(0u32)
+    if w.bad { fail .InvalidData }
+    (w.pages.clone(), w.at)
 }
