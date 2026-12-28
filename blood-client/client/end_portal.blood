@@ -1,0 +1,101 @@
+/// The end portal's surface and the gateway's block: windows on a sky that stays put on the screen.
+namespace voxel_client
+
+pub const STATE_END_PORTAL: u16 = 7_406u16
+pub const STATE_END_GATEWAY: u16 = 12_514u16
+
+/// The tile of a raw quad `end_portal_colour` paints.
+priv const TILE_END_PORTAL: u32 = 4_090u32
+
+/// `entity/end_portal.png` is 256 wide and nowhere in the atlas is that much free in one piece, so it lies in rows of
+/// 16-pixel tiles: four of its own to each of these.
+priv const PORTAL_ROWS: [u32; 4] = [1_440u32, 1_456u32, 3_888u32, 4_016u32]
+
+pub fn blit_end_portal(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, mut pixels: [u8], mut loaded: u64) {
+    let .Some(img) = decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/end_portal.png") else { return }
+    if img.w != 256u32 || img.h != 256u32 { return }
+    for y in 0u32..256u32 {
+        for x in 0u32..256u32 {
+            let tile = y / 16u32 * 16u32 + x / 16u32
+            let from = (y.to_u64() * 256u64 + x.to_u64()) * 4u64
+            set_rgba_at(mut pixels, ATLAS_WIDTH, tile % 64u32 * 16u32 + x % 16u32, PORTAL_ROWS[(tile / 64u32).to_u64()] + y % 16u32,
+                img.pixels[from], img.pixels[from + 1u64], img.pixels[from + 2u64], 255u8)
+        }
+    }
+    loaded += 1u64
+}
+
+/// `rendertype_end_portal.fsh`: the end's sky and then layer upon layer of lights over it, each turned, scaled and
+/// drifting its own way, all laid out over the screen and not over the quad. No light or fog reaches them.
+/// The colour carries the game time at the client's first second, in ticks, and how many layers there are.
+/// @derived assets/minecraft/shaders/core/rendertype_end_portal.fsh & assets/minecraft/shaders/core/rendertype_end_portal.vsh
+pub fn wgsl_end_portal_function() -> str {
+    """
+fn portal_texel(p: vec2<f32>) -> vec3<f32> {
+  var rows = array<f32, 4>(1440.0, 1456.0, 3888.0, 4016.0);
+  let at = floor(fract(p) * 256.0);
+  let cell = floor(at / 16.0);
+  let tile = cell.y * 16.0 + cell.x;
+  let row = floor(tile / 64.0);
+  let px = vec2<f32>((tile - row * 64.0) * 16.0, rows[i32(row)]) + at - cell * 16.0 + vec2<f32>(0.5, 0.5);
+  return textureSampleLevel(atlas_tex, atlas_samp, px / vec2<f32>(1024.0, max(u.atlas_info.y * 16.0, 1024.0)), 0.0).rgb;
+}
+fn end_portal_colour(world_pos: vec3<f32>, carried: vec3<f32>) -> vec3<f32> {
+  var colours = array<vec3<f32>, 16>(
+    vec3<f32>(0.022087, 0.098399, 0.110818), vec3<f32>(0.011892, 0.095924, 0.089485), vec3<f32>(0.027636, 0.101689, 0.100326), vec3<f32>(0.046564, 0.109883, 0.114838),
+    vec3<f32>(0.064901, 0.117696, 0.097189), vec3<f32>(0.063761, 0.086895, 0.123646), vec3<f32>(0.084817, 0.111994, 0.166380), vec3<f32>(0.097489, 0.154120, 0.091064),
+    vec3<f32>(0.106152, 0.131144, 0.195191), vec3<f32>(0.097721, 0.110188, 0.187229), vec3<f32>(0.133516, 0.138278, 0.148582), vec3<f32>(0.070006, 0.243332, 0.235792),
+    vec3<f32>(0.196766, 0.142899, 0.214696), vec3<f32>(0.047281, 0.315338, 0.321970), vec3<f32>(0.204675, 0.390010, 0.302066), vec3<f32>(0.080955, 0.314821, 0.661491)
+  );
+  let lead = floor(carried.x * 255.0 + 0.5) + floor(carried.y * 255.0 + 0.5) * 256.0;
+  let layers = i32(carried.z * 255.0 + 0.5);
+  let time = fract((lead + u.weather_params.y * 20.0) / 24000.0);
+  let clip = u.vp * vec4<f32>(world_pos, 1.0);
+  let p = clip.xy / clip.w * 0.5 + vec2<f32>(0.5, 0.5);
+  let sky_px = vec2<f32>(768.0, 512.0) + floor(fract(p) * 128.0) + vec2<f32>(0.5, 0.5);
+  var c = textureSampleLevel(atlas_tex, atlas_samp, sky_px / vec2<f32>(1024.0, max(u.atlas_info.y * 16.0, 1024.0)), 0.0).rgb * colours[0];
+  for (var i = 0; i < layers; i++) {
+    let layer = f32(i) + 1.0;
+    let turn = (layer * layer * 4321.0 + layer * 9.0) * 2.0 * 0.017453292519943295;
+    let size = (4.5 - layer / 4.0) * 2.0;
+    let turned = vec2<f32>(p.x * cos(turn) - p.y * sin(turn), p.x * sin(turn) + p.y * cos(turn)) * size;
+    let moved = turned + vec2<f32>(17.0 / layer, (2.0 + layer / 1.5) * time * 1.5);
+    c += portal_texel(moved * 0.5 + vec2<f32>(0.25, 0.25)) * colours[i];
+  }
+  return min(c, vec3<f32>(1.0));
+}
+"""
+}
+
+/// A portal's two surfaces, or those sides of a gateway nothing solid stands against.
+/// @derived net/minecraft/client/renderer/blockentity/TheEndPortalRenderer.renderCube & net/minecraft/client/renderer/blockentity/TheEndGatewayRenderer
+pub fn append_end_portal(mut mesh: ChunkMesh, world: VoxelWorld, reg: BakedRegistry, state: u16, x: i32, y: i32, z: i32) {
+    let gateway = state == STATE_END_GATEWAY
+    let (down, up, layers) = if gateway { (0.0f32, 1.0f32, 16u8) } else { (0.375f32, 0.75f32, 15u8) }
+    // South, north, east, west, down and up: `x0, x1, y0, y1`, then each corner's z.
+    let sides: [((i32, i32, i32), (f32, f32, f32, f32), [f32; 4]); 6] = [
+        ((0, 0, 1), (0.0f32, 1.0f32, 0.0f32, 1.0f32), [1.0f32, 1.0f32, 1.0f32, 1.0f32]),
+        ((0, 0, -1), (0.0f32, 1.0f32, 1.0f32, 0.0f32), [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        ((1, 0, 0), (1.0f32, 1.0f32, 1.0f32, 0.0f32), [0.0f32, 1.0f32, 1.0f32, 0.0f32]),
+        ((-1, 0, 0), (0.0f32, 0.0f32, 0.0f32, 1.0f32), [0.0f32, 1.0f32, 1.0f32, 0.0f32]),
+        ((0, -1, 0), (0.0f32, 1.0f32, down, down), [0.0f32, 0.0f32, 1.0f32, 1.0f32]),
+        ((0, 1, 0), (0.0f32, 1.0f32, up, up), [1.0f32, 1.0f32, 0.0f32, 0.0f32]),
+    ]
+    let colour = pack_vertex_color((world.clock_lead & 255u32).to_u8(), (world.clock_lead >> 8u32).to_u8(), layers, 1.0f32)
+    let meta = pack_vertex_meta_uv(FACE_ONE_SIDED, PASS_CUTOUT, UV_MODE_RAW_ATLAS, 255u8, 255u8)
+    for i in 0u64..6u64 {
+        let (to, (x0, x1, y0, y1), zs) = sides[i]
+        if gateway { if reg.is_opaque_occluder(world.get_block(x + to.0, y + to.1, z + to.2)) { continue } } else if i < 4u64 { continue }
+        let first = mesh.vertices.len().to_u32()
+        let corners: [(f32, f32); 4] = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        for k in 0u64..4u64 {
+            mesh.vertices.push(Vertex {
+                x: x.to_f32() + corners[k].0, y: y.to_f32() + corners[k].1, z: z.to_f32() + zs[k], u: 0.0f32, v: 0.0f32,
+                tile_id: TILE_END_PORTAL, packed_color: colour, packed_meta: meta,
+            })
+        }
+        for k in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { mesh.indices.push(first + k) }
+        mesh.raw_exposed_faces += 1u64
+        mesh.greedy_quads += 1u64
+    }
+}
