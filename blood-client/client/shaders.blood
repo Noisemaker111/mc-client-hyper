@@ -310,17 +310,25 @@ fn sample_mip(tx: f32, ty: f32, local: vec2<f32>, level: i32) -> vec4<f32> {
 }
 fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   let is_raw = (f.flags & 64u) != 0u;
-  let tx = f32(f.tile_id & 63u);
+  var tx = f32(f.tile_id & 63u);
   let ty = f32((f.tile_id >> 6u) & 31u);
   let is_direct = (f.flags & 32u) != 0u;
-  let raw_uv = select(fract(f.uv), f.uv, is_direct);
+  var raw_uv = select(fract(f.uv), f.uv, is_direct);
+  // A 32-pixel sprite (the flowing fluids) lies in four tiles, one per quarter.
+  var texels = 16.0;
+  if ((f.tile_id & 2048u) != 0u && f.tile_id < 4000u) {
+    let quarter = min(floor(raw_uv * 2.0), vec2<f32>(1.0, 1.0));
+    raw_uv = raw_uv * 2.0 - quarter;
+    tx += quarter.y * 2.0 + quarter.x;
+    texels = 32.0;
+  }
   let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
   let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
   let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
   let base = textureSample(atlas_tex, atlas_samp, final_uv);
   // `NEAREST_MIPMAP_LINEAR` over 4 levels. Crosses, torches and other loose shapes are vanilla's unmipped `cutout`.
-  let dx = dpdx(f.uv) * 16.0;
-  let dy = dpdy(f.uv) * 16.0;
+  let dx = dpdx(f.uv) * texels;
+  let dy = dpdy(f.uv) * texels;
   let lod = clamp(0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1.0)), 0.0, 4.0);
   if (is_raw || (f.flags & 7u) >= 6u || lod <= 0.0 || sample_mip(tx, ty, local, 1).a * 255.0 > 0.5 && sample_mip(tx, ty, local, 1).a * 255.0 < 1.5) {
     return base;
@@ -332,7 +340,7 @@ fn sample_sun_shadow(f: VOut) -> f32 {
   let ndir = f.flags & 7u;
   let sdir = normalize(u.sun_dir.xyz);
   let n = decode_face_normal(ndir);
-  let is_cross = (ndir == 6u) || ((f.flags & 64u) != 0u);
+  let is_cross = (ndir >= 6u) || ((f.flags & 64u) != 0u);
   let ndotl = select(dot(n, sdir), 0.72, is_cross);
   let n_off = select(0.052, 0.018, is_cross);
   let biased_pos = f.world_pos + n * n_off + sdir * 0.032;
@@ -474,7 +482,7 @@ fn darken_cloud_weather(base_c: vec3<f32>, rain_w: f32, thund_w: f32) -> vec3<f3
   // Vanilla `RenderType.cutoutMipped()` enables backface culling on full-cube cutout blocks
   // (all Fancy leaves & glass, encoded with `ndir < 6 && uv_mode == TILED (0)`), preventing
   // reversed back-facing neighbor leaf faces from sealing canopy transparency holes.
-  if (!is_front && (f.flags & 7u) < 6u && (f.flags & 96u) == 0u) {
+  if (!is_front && ((f.flags & 7u) == 7u || (f.flags & 7u) < 6u && (f.flags & 96u) == 0u)) {
     discard;
   }
   let tex = sample_voxel_tile(f);
