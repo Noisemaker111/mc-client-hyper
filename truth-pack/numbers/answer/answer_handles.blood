@@ -113,7 +113,12 @@ priv fn held_after(name: str, conn: McClientConn, world: VoxelWorld) -> Vec<str>
 /// The game event's two kinds asked here: how hard it rains, and the game mode.
 priv fn held_after_event(raw: [u8], conn: McClientConn) -> Vec<str> {
     if raw.len() > 1u64 && raw[1u64] == 7u8 { return ["rain ${part_of(conn.rain_level.to_f64())}"] }
-    ["mode ${conn.game_mode}"]
+    let mode = conn.game_mode
+    let flags = conn.combat.abilities_flags
+    let before: i64 = match conn.previous_game_mode { .Some(b) => b.to_i64(), .None => -1i64 }
+    ["mode ${mode}", "before ${before}", "hurt ${flag_of(mode_can_hurt(mode))}", "experience ${flag_of(mode_can_hurt(mode))}",
+        "infinite ${flag_of(mode_has_infinite_items(mode))}", "misses ${flag_of(mode_has_miss_time(mode))}", "flies ${flag_of(mode_always_flies(mode))}",
+        "invulnerable ${flag_of(flags & 1u8 != 0u8)}", "flying ${flag_of(flags & 2u8 != 0u8)}", "mayfly ${flag_of(flags & 4u8 != 0u8)}", "instabuild ${flag_of(flags & 8u8 != 0u8)}"]
 }
 
 /// The cells a block packet names, and what stands in them now.
@@ -281,7 +286,7 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         let lines: Vec<str> = if name == "game_event" { held_after_event(raw.view_of(), conn) }
             else if name == "status/status_response" { held_status(conn) }
             else if name == "status/pong_response" { ["pinged ${flag_of(conn.ping_answered)}"] }
-            else if name == "set_passengers" { ["riding ${conn.combat.riding_vehicle_eid}", "ridden ${flag_of(world.ridden.contains(about[0u64]))}"] }
+            else if name == "set_passengers" { ["riding ${conn.combat.riding_vehicle_eid}", "ridden ${flag_of(world.ridden.contains(about[0u64]))}", "opens ${flag_of(rides_with_inventory(world, conn.combat.riding_vehicle_eid))}"] }
             else if name == "set_camera" { ["watches ${if conn.combat.watches == conn.entity_id { 0 } else { conn.combat.watches }}"] }
             else if name == "disconnect" || name == "configuration/disconnect" { ["reason ${conn.disconnect_reason}"] }
             else if name == "block_destruction" { held_crack(world, about[0u64]) }

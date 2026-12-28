@@ -107,8 +107,12 @@ public class AskHandles {
         for (float level : new float[] { 0, 0.25f, 1 }) {
             say("game_event", new ClientboundGameEventPacket(ClientboundGameEventPacket.RAIN_LEVEL_CHANGE, level), () -> List.of("rain " + part(stage.getRainLevel(1))));
         }
-        for (int mode2 : new int[] { 1, 2, 3, 0 })
-            say("game_event", new ClientboundGameEventPacket(ClientboundGameEventPacket.CHANGE_GAME_MODE, mode2), () -> List.of("mode " + mode.getPlayerMode().getId()));
+        // A change of mode, and everything the game mode then answers about the player.
+        for (int mode2 : new int[] { 1, 2, 3, 0, 0, 1, 0, 3, 1 })
+            say("game_event", new ClientboundGameEventPacket(ClientboundGameEventPacket.CHANGE_GAME_MODE, mode2), () -> List.of("mode " + mode.getPlayerMode().getId(),
+                "before " + (mode.getPreviousPlayerMode() == null ? -1 : mode.getPreviousPlayerMode().getId()), "hurt " + flag(mode.canHurtPlayer()), "experience " + flag(mode.hasExperience()),
+                "infinite " + flag(mode.hasInfiniteItems()), "misses " + flag(mode.hasMissTime()), "flies " + flag(mode.isAlwaysFlying()),
+                "invulnerable " + flag(me.getAbilities().invulnerable), "flying " + flag(me.getAbilities().flying), "mayfly " + flag(me.getAbilities().mayfly), "instabuild " + flag(me.getAbilities().instabuild)));
         for (int[] c : new int[][] { { 0, 0 }, { 7, -3 }, { -1875000, 1875000 } })
             say("set_chunk_cache_center", new ClientboundSetChunkCacheCenterPacket(c[0], c[1]), () -> { try { var store = Vanilla.get(stage.getChunkSource(), net.minecraft.client.multiplayer.ClientChunkCache.class, "storage"); return List.of("center " + centre(store, "viewCenterX") + " " + centre(store, "viewCenterZ")); } catch (Exception e) { throw new RuntimeException(e); } });
         var border = new WorldBorder();
@@ -518,19 +522,20 @@ public class AskHandles {
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameRenderer", Vanilla.blank(net.minecraft.client.renderer.GameRenderer.class));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "narrator", Vanilla.blank(Quiet.class));
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "cameraEntity", me);
-        for (int id : new int[] { 900, 901 }) {
+        for (int id : new int[] { 900, 901, 902, 903 }) {
+            var kind = id == 902 ? net.minecraft.world.entity.EntityType.HORSE : id == 903 ? net.minecraft.world.entity.EntityType.CHEST_BOAT : net.minecraft.world.entity.EntityType.PIG;
             ABOUT.add(id);
-            say("add_entity", new ClientboundAddEntityPacket(id, new UUID(1, id), id - 898.5, 70, 4.5, 0, 0, net.minecraft.world.entity.EntityType.PIG, 0, net.minecraft.world.phys.Vec3.ZERO, 0),
+            say("add_entity", new ClientboundAddEntityPacket(id, new UUID(1, id), id - 898.5, 70, 4.5, 0, 0, kind, 0, net.minecraft.world.phys.Vec3.ZERO, 0),
                 () -> { var e = stage.getEntity(id); return List.of("present 1", "type " + BuiltInRegistries.ENTITY_TYPE.getId(e.getType()), "at " + part(e.getX()) + " " + part(e.getY()) + " " + part(e.getZ()), "yaw 0", "pitch 0"); });
         }
-        for (int[] c : new int[][] { { 900, 99 }, { 900 }, { 901, 900, 99 }, { 901, 99 }, { 900, 99 }, { 900, 901 }, { 4040, 99 }, { 900 } }) {
+        for (int[] c : new int[][] { { 900, 99 }, { 900 }, { 901, 900, 99 }, { 901, 99 }, { 900, 99 }, { 900, 901 }, { 4040, 99 }, { 900 }, { 902, 99 }, { 902 }, { 903, 99 }, { 903 } }) {
             var buf = new net.minecraft.network.FriendlyByteBuf(Unpooled.buffer());
             buf.writeVarInt(c[0]);
             buf.writeVarIntArray(Arrays.copyOfRange(c, 1, c.length));
             ABOUT.add(c[0]);
             say("set_passengers", ClientboundSetPassengersPacket.STREAM_CODEC.decode(buf), () -> {
                 var vehicle = stage.getEntity(c[0]);
-                return List.of("riding " + (me.getVehicle() == null ? 0 : me.getVehicle().getId()), "ridden " + flag(vehicle != null && !vehicle.getPassengers().isEmpty()));
+                return List.of("riding " + (me.getVehicle() == null ? 0 : me.getVehicle().getId()), "ridden " + flag(vehicle != null && !vehicle.getPassengers().isEmpty()), "opens " + flag(mode.isServerControlledInventory()));
             });
         }
         for (int id : new int[] { 900, 901, 99, 4040 }) {
