@@ -1,0 +1,171 @@
+namespace voxel_client
+
+/// A few blocks in the air: the place `tools/dump-movement` moves vanilla's player about in.
+priv struct Yard {
+    at: [i32; 3]
+    size: [i32; 3]
+    blocks: Vec<u16>
+    /// A chunk that has not come.
+    lacks: Option<[i32; 2]>
+}
+
+impl MovePlace for Yard {
+    fn state_at(p: Yard, x: i32, y: i32, z: i32) -> u16 {
+        if !p.loaded(x, z) { return STATE_AIR }
+        let i = x - p.at[0u64]
+        let j = y - p.at[1u64]
+        let k = z - p.at[2u64]
+        if i < 0 || j < 0 || k < 0 || i >= p.size[0u64] || j >= p.size[1u64] || k >= p.size[2u64] { return STATE_AIR }
+        p.blocks[((j * p.size[2u64] + k) * p.size[0u64] + i).to_u64()]
+    }
+    fn loaded(p: Yard, x: i32, z: i32) -> bool {
+        if p.lacks is .Some(c) { return (x >> 4i32) != c[0u64] || (z >> 4i32) != c[1u64] }
+        true
+    }
+}
+
+/// What the recorder wrote, read from its start.
+priv struct Said {
+    bytes: Vec<u8>
+    at: u64
+}
+
+priv fn Said.next(mut s: Said, n: u64) -> u64 {
+    let v = 0u64
+    for _ in 0u64..n {
+        v = (v << 8u64) | s.bytes[s.at].to_u64()
+        s.at += 1u64
+    }
+    v
+}
+
+priv fn Said.byte(mut s: Said) -> i32 { let v = s.next(1u64).to_i32(); if v > 127 { v - 256 } else { v } }
+priv fn Said.int(mut s: Said) -> i32 { let v = s.next(4u64).to_i64(); (if v > 2_147_483_647i64 { v - 4_294_967_296i64 } else { v }).to_i32() }
+priv fn Said.double(mut s: Said) -> f64 { std.f64.from_bits(s.next(8u64)) }
+priv fn Said.float(mut s: Said) -> f32 { f32.from_bits(s.next(4u64).to_u32()) }
+
+priv fn yard_below(mut seed: u64, below: u64) -> u64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1_442_695_040_888_963_407u64)
+    (seed >> 33u64) % below
+}
+
+priv fn flags_of<P: MovePlace>(m: Mover, place: P, room: MoveRoom) -> u64 {
+    let on: [bool; 10] = [m.on_ground, m.hit_side, m.sprinting, m.swims(), m.crouching, m.flying, m.gliding, m.in_water, m.under_water, on_climbable(m, place, room)]
+    let v = m.pose.to_u64() << 10u64
+    for i in 0u64..10u64 { if on[i] { v = v | (1u64 << i) } }
+    v
+}
+
+/// Goes through every place and tick vanilla was asked of, and tells what is not as it was there.
+priv fn replay(mut s: Said, most: u64, mut told: str) -> (u64, u64, u64) {
+    let room = MoveRoom.load()
+    let places = s.next(4u64)
+    let whole = s.next(1u64) == 1u64
+    let wrong = 0u64
+    let ticks_run = 0u64
+    for n in 0u64..places {
+        let seed = s.next(8u64)
+        let size: [i32; 3] = [s.byte(), s.byte(), s.byte()]
+        let full: Vec<u64> = []
+        for _ in 0..size[1u64] { full.push(s.next(1u64)) }
+        let palette: Vec<u16> = []
+        for _ in 0u64..s.next(1u64) { palette.push(s.next(2u64).to_u16()) }
+        let at: [i32; 3] = [s.int(), s.int(), s.int()]
+        let blocks: Vec<u16> = []
+        for y in 0u64..full.len() {
+            for _ in 0..size[0u64] * size[2u64] {
+                blocks.push(if yard_below(mut seed, 100u64) < full[y] { palette[yard_below(mut seed, palette.len())] } else { STATE_AIR })
+            }
+        }
+        let yard = Yard { at, size, blocks, lacks: .None }
+        let f = s.int()
+        let jump = s.byte()
+        let lift = s.byte()
+        let a: [f64; 7] = [0.0; 7]
+        for i in 0u64..7u64 { a[i] = s.double() }
+        let wing = s.float()
+        let m = Mover.new([s.double(), s.double(), s.double()])
+        m.v = [s.double(), s.double(), s.double()]
+        m.traits = MoveTraits {
+            speed: a[0u64], sneaking_speed: a[1u64], step_height: a[2u64], gravity: a[3u64], jump_strength: a[4u64], movement_efficiency: a[5u64], water_efficiency: a[6u64],
+            wing_speed: wing, may_fly: f & 1 != 0, always_flies: f & 8192 != 0, elytra: f & 4 != 0, leather_boots: f & 16 != 0, fed: f & 2048 == 0, using_item: f & 1024 != 0,
+            jump_boost: jump, levitation: lift, slow_falling: f & 64 != 0, dolphins_grace: f & 128 != 0, weaving: f & 256 != 0, blind: f & 32 != 0, ultrawarm: f & 512 != 0, auto_jump: f & 16384 != 0,
+        }
+        room.floor = if m.traits.ultrawarm { 0 } else { -64 }
+        room.ceiling = if m.traits.ultrawarm { 256 } else { 320 }
+        m.flying = f & 2 != 0
+        m.gliding = f & 8 != 0
+        m.sprinting = f & 4096 != 0
+        room.set_border(if f & 32768 != 0 { [s.double(), s.double(), s.double(), s.double()] } else { [-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0] })
+        if f & 65536 != 0 { yard.lacks = .Some([s.int(), s.int()]) }
+        let ticks = s.next(2u64)
+        // The keys stand before the answers: walk them once to find where those begin.
+        let keys_at = s.at
+        for _ in 0u64..ticks { if s.next(1u64) & 128u64 != 0u64 { s.at += 8u64 } }
+        let answer = s.next(8u64)
+        let said_at = s.at
+        if whole { s.at += ticks * 64u64 }
+        let end = s.at
+        s.at = keys_at
+        let hash = 0xcbf29ce484222325u64
+        let bad = false
+        for t in 0u64..ticks {
+            let k = s.next(1u64)
+            if k & 128u64 != 0u64 {
+                m.yaw = s.float()
+                m.pitch = s.float()
+            }
+            tick_mover(mut m, yard, room, MoveKeys { up: k & 1u64 != 0u64, down: k & 2u64 != 0u64, left: k & 4u64 != 0u64, right: k & 8u64 != 0u64, jump: k & 16u64 != 0u64, sneak: k & 32u64 != 0u64, sprint: k & 64u64 != 0u64 })
+            ticks_run += 1u64
+            let words: [u64; 8] = [(m.at[0u64] + 0.0).to_bits(), (m.at[1u64] + 0.0).to_bits(), (m.at[2u64] + 0.0).to_bits(), (m.v[0u64] + 0.0).to_bits(), (m.v[1u64] + 0.0).to_bits(), (m.v[2u64] + 0.0).to_bits(), flags_of(m, yard, room), m.fall.to_bits().to_u64()]
+            for w in 0u64..8u64 { hash = (hash ^ words[w]).wrapping_mul(0x100000001b3u64) }
+            if whole && !bad {
+                let next = s.at
+                s.at = said_at + t * 64u64
+                let theirs: [u64; 8] = [0u64; 8]
+                for w in 0u64..8u64 { theirs[w] = s.next(8u64) }
+                s.at = next
+                for w in 0u64..8u64 { if theirs[w] != words[w] { bad = true } }
+                if bad {
+                    if wrong < most {
+                        told.push("place $n tick $t keys $k flags $f stands")
+                        for i in 0u64..palette.len() { told.push(" ${palette[i]}") }
+                        told.push("\n")
+                        for w in 0u64..6u64 { told.push("  ${std.f64.from_bits(theirs[w])} ours ${std.f64.from_bits(words[w])}\n") }
+                        told.push("  is ${theirs[6u64]} ours ${words[6u64]}, fell ${f32.from_bits(theirs[7u64].to_u32())} ours ${m.fall}, stuck ${m.stuck[0u64]} water ${m.water_depth}\n")
+                    }
+                }
+            }
+        }
+        if !bad && hash != answer { bad = true }
+        if bad { wrong += 1u64 }
+        s.at = end
+    }
+    (places, ticks_run, wrong)
+}
+
+/// The bytes a text of 64 letters stands for.
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let held = 0u64
+    let bits = 0u64
+    for i in 0u64..text.len() {
+        let c = text.byte(i).to_u64()
+        let v = if c >= 97u64 { c - 71u64 } else if c >= 65u64 { c - 65u64 } else if c >= 48u64 && c < 58u64 { c + 4u64 } else if c == 43u64 { 62u64 } else if c == 47u64 { 63u64 } else { continue }
+        held = ((held << 6u64) | v) & 16_777_215u64
+        bits += 6u64
+        if bits >= 8u64 {
+            bits -= 8u64
+            out.push(((held >> bits) & 255u64).to_u8())
+        }
+    }
+    out
+}
+
+test "a player moves among blocks as vanilla's own player does" {
+    let s = Said { bytes: bytes_of(MOVEMENT_ANSWERS), at: 0u64 }
+    let told = ""
+    let (places, ticks, wrong) = replay(mut s, 0u64, mut told)
+    assert places == 334u64 && ticks == 13_360u64
+    assert wrong == 0u64
+}
