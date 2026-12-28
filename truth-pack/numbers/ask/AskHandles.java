@@ -35,6 +35,7 @@ public class AskHandles {
     static Gui gui;
     static int cases;
     static String disconnected;
+    static Supplier<List<String>> keeps = List::of;
     /** Nothing is read aloud: what a narrator would say is not what a packet leaves behind. */
     static final class Quiet extends net.minecraft.client.GameNarrator {
         Quiet() { super(null); }
@@ -521,6 +522,13 @@ public class AskHandles {
         for (String why : new String[] { "", "Kicked", "Server closed", "日本語 ✓" })
             say("disconnect", new net.minecraft.network.protocol.common.ClientboundDisconnectPacket(Component.literal(why)), () -> List.of("reason " + disconnected));
 
+        // Being sent away before play.
+        for (String why : new String[] { "Kicked", "You are not whitelisted", "日本語 ✓" }) {
+            keeps = () -> List.of("reason " + disconnected);
+            configuring("disconnect", new net.minecraft.network.protocol.common.ClientboundDisconnectPacket(Component.literal(why)), p -> p.handle(configuration));
+        }
+        keeps = List::of;
+
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
         write(out + "/handles.said.gz", saidBytes);
@@ -626,7 +634,7 @@ public class AskHandles {
         buf.readBytes(bytes);
         replied.clear();
         handle.accept(packet);
-        var lines = new ArrayList<String>();
+        var lines = new ArrayList<String>(keeps.get());
         for (var reply : replied) {
             var back = Unpooled.buffer();
             @SuppressWarnings("unchecked") var one = (Packet<? super net.minecraft.network.protocol.configuration.ServerConfigurationPacketListener>) reply;
