@@ -112,8 +112,8 @@ JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
 javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
-for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds Light Textures Pistons BlockSounds SoundEvents Maps Portals Movement}; do
-  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard; [ "$ask" = Light ] && main=Lit; [ "$ask" = Movement ] && main=Moved; [ "$ask" = Portals ] && main=Portals; [ "$ask" = Maps ] && main=Maps; [ "$ask" = SoundEvents ] && main=Played; [ "$ask" = BlockSounds ] && main=Noises; [ "$ask" = Pistons ] && main=Pushed; [ "$ask" = Textures ] && main=Moving
+for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds Light Textures Pistons BlockSounds SoundEvents Maps Portals Movement FollowedSounds Camera}; do
+  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard; [ "$ask" = Light ] && main=Lit; [ "$ask" = Movement ] && main=Moved; [ "$ask" = FollowedSounds ] && main=Followed; [ "$ask" = Camera ] && main=Shaken; [ "$ask" = Portals ] && main=Portals; [ "$ask" = Maps ] && main=Maps; [ "$ask" = SoundEvents ] && main=Played; [ "$ask" = BlockSounds ] && main=Noises; [ "$ask" = Pistons ] && main=Pushed; [ "$ask" = Textures ] && main=Moving
   # How a player moves is asked by the program that also writes the client's table of it: every state of every block, and as many places again of anything beside anything.
   [ "$ask" = Movement ] && bash "$here/../../tools/dump-movement/run.sh" answers "$classes/moved.bin" 1 30000 60 3 hashes
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
