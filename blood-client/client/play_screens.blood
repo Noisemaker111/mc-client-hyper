@@ -459,46 +459,15 @@ pub fn apply_screen_sync_packet(pid: i32, raw: [u8], mut combat: CombatSyncState
         if raw.len() >= 8u64 { combat.block_events += 1u64 }
         return true
     }
-    if pid == S2C_SET_OBJECTIVE {
-        combat.block_events += 1u64
-        if (try mc_read_string(raw, 0u64)) is .Ok((obj_name, p1)) {
-            if p1 < raw.len() && (raw[p1] == 0u8 || raw[p1] == 2u8) {
-                let title = if (try extract_network_nbt_text(raw, p1 + 1u64)) is .Ok((t, _np)) && !t.is_empty() { t } else { obj_name }
-                chat_messages.push("[Scoreboard] ${title}")
-                if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
-            }
-        }
-        return true
-    }
-    if pid == S2C_SET_SCORE {
-        combat.block_events += 1u64
-        if (try mc_read_string(raw, 0u64)) is .Ok((owner, p1)) {
-            if (try mc_read_string(raw, p1)) is .Ok((_obj, p2)) {
-                if (try mc_read_varint(raw, p2)) is .Ok((val, _p3)) && !owner.is_empty() {
-                    chat_messages.push("[Score] ${owner}: ${val}")
-                    if chat_messages.len() > 24u64 { let _ = try chat_messages.remove(0u64) }
-                }
-            }
-        }
-        return true
-    }
-    if pid == S2C_SET_DISPLAY_OBJECTIVE || pid == S2C_UPDATE_ADVANCEMENTS || pid == S2C_UPDATE_RECIPES {
+    if pid == S2C_UPDATE_ADVANCEMENTS || pid == S2C_UPDATE_RECIPES {
         combat.block_events += 1u64
         return true
     }
     false
 }
 
-/// One row in the Vanilla 1.21.1 right-side scoreboard sidebar (`Gui.renderScoreboardSidebar`).
-pub struct ScoreboardEntry {
-    pub owner: str
-    pub score: str
-}
-
 /// Aggregated live HUD overlay state derived from server packets + local pause/attack state.
 pub struct LiveOverlayState {
-    pub scoreboard_title: str
-    pub scoreboard_entries: Vec<ScoreboardEntry>
     pub death_msg: str
     pub player_dead: bool
     pub paused: bool
@@ -518,63 +487,13 @@ pub fn parse_server_address(addr: str) -> (str, u16) {
     (addr.clone(), 25565u16)
 }
 
-/// The fifteen rows a sidebar shows: highest score first, then by name with no regard to case.
-/// @derived net/minecraft/client/gui/Gui.displayScoreboardSidebar
-priv fn sidebar_rows(entries: [ScoreboardEntry]) -> Vec<ScoreboardEntry> {
-    let rows: Vec<ScoreboardEntry> = []
-    let taken: Vec<bool> = []
-    for _ in 0u64..entries.len() { taken.push(false) }
-    while rows.len() < entries.len() && rows.len() < 15u64 {
-        let best = entries.len()
-        for i in 0u64..entries.len() {
-            if !taken[i] && (best == entries.len() || ranks_above(entries[i].owner, entries[i].score, entries[best].owner, entries[best].score)) { best = i }
-        }
-        taken[best] = true
-        rows.push(ScoreboardEntry { owner: entries[best].owner.clone(), score: entries[best].score.clone() })
-    }
-    rows
-}
-
-priv fn ranks_above(a: str, a_score: str, b: str, b_score: str) -> bool {
-    let x = try { std.num.parse_i64(a_score)? } catch { _ => 0i64 }
-    let y = try { std.num.parse_i64(b_score)? } catch { _ => 0i64 }
-    if x != y { return x > y }
-    let an = std.bytes.of_str(a)
-    let bn = std.bytes.of_str(b)
-    let av = an.view_of()
-    let bv = bn.view_of()
-    for i in 0u64..av.len() {
-        if i >= bv.len() { return false }
-        let c = if av[i] >= 65u8 && av[i] <= 90u8 { av[i] + 32u8 } else { av[i] }
-        let d = if bv[i] >= 65u8 && bv[i] <= 90u8 { bv[i] + 32u8 } else { bv[i] }
-        if c != d { return c < d }
-    }
-    av.len() < bv.len()
-}
-
-/// Extracts live scoreboard sidebar, online player list, title/subtitle, action bar, and death text.
+/// The death message among the chat records, and the pause, Tab and attack state beside it.
 /// @derived net/minecraft/client/gui/Gui
 pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: bool, tab_held: bool, attack_strength: f32) -> LiveOverlayState {
-    let sb_title = ""
-    let sb_entries: Vec<ScoreboardEntry> = []
     let death_msg = ""
     for i in 0u64..chat_lines.len() {
         let line = chat_lines[i]
-        if line.starts_with("[Scoreboard] ") {
-            sb_title = line[13u64..line.len()].clone()
-        } else if line.starts_with("[Score] ") {
-            let body = line[8u64..line.len()].clone()
-            let parts = body.split(": ")
-            if parts.len() >= 2u64 {
-                let owner = parts[0u64].clone()
-                let score = parts[1u64].clone()
-                let updated = false
-                for j in 0u64..sb_entries.len() {
-                    if sb_entries[j].owner == owner { sb_entries[j].score = score.clone(); updated = true; break }
-                }
-                if !updated { sb_entries.push(ScoreboardEntry { owner, score }) }
-            }
-        } else if line.starts_with("[Death] ") {
+        if line.starts_with("[Death] ") {
             let raw_dm = line[8u64..line.len()].clone()
             let suf = " (Click or Space to Respawn)"
             death_msg = if raw_dm.ends_with(suf) && raw_dm.len() > suf.len() {
@@ -584,7 +503,7 @@ pub fn extract_live_overlay_state(chat_lines: [str], player_dead: bool, paused: 
             }
         }
     }
-    LiveOverlayState { scoreboard_title: sb_title, scoreboard_entries: sidebar_rows(sb_entries.view_of()), death_msg, player_dead, paused, tab_held, attack_strength }
+    LiveOverlayState { death_msg, player_dead, paused, tab_held, attack_strength }
 }
 
 /// Projects live `LiveOverlayState` (death, pause, Tab player list, title/subtitle, action bar)
@@ -1011,7 +930,18 @@ pub fn append_entity_equipped_items(mut mesh: ChunkMesh, world: VoxelWorld, reg:
                 .apply_model_part(neck.x, neck.y, neck.z, ent.pitch_deg * d2r, wrap_degrees(ent.head_yaw_deg - ent.yaw_deg) * d2r, 0.0f32)
                 .mul(Pose4.translation(0.0f32, -0.34375f32, 0.0f32)).mul(Pose4.rot_y(3.1415927f32))
                 .mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+            if (ent.mob_flags & 0x01u8) != 0u8 { continue }
+            let first = mesh.vertices.len()
             let q = append_posed_block_model(mut mesh.vertices, mut mesh.indices, reg, 5_866u16, head, sg_sky, sg_blk)
+            // `getOverlayCoords`: the pumpkin reddens and burns with the golem, unlike what a mob holds.
+            redden_hurt(mut mesh.vertices, first, ent)
+            if (ent.beam_flags & ENTITY_HURT_FLASH_BIT) != 0u8 || ent.hurt_ticks > 0u8 || ent.death_ticks > 0u8 {
+                for i in first..mesh.vertices.len() {
+                    let v = mesh.vertices[i]
+                    v.packed_meta = v.packed_meta | ENTITY_HURT_META
+                    mesh.vertices[i] = v
+                }
+            }
             mesh.raw_exposed_faces += q
             mesh.greedy_quads += q
             continue

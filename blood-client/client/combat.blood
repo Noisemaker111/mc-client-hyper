@@ -497,12 +497,13 @@ pub fn step_projectiles(mut world: VoxelWorld) {
 /// @derived net/minecraft/client/multiplayer/ClientLevel.tickNonPassenger
 pub fn step_entity_lerps(mut world: VoxelWorld, dt_sec: f32) {
     world.anim_ticks += dt_sec * 20.0f32
-    if world.block_events.len() > 0u64 { world.entities_dirty = true }
+    if world.block_events.len() > 0u64 || world.moving_blocks.len() > 0u64 { world.entities_dirty = true }
     world.block_tick_accum += dt_sec
     while world.block_tick_accum >= 0.0499f32 {
         world.block_tick_accum -= 0.05f32
         tick_block_entities(mut world)
         world.tick_conduits()
+        world.tick_moving_blocks()
     }
     if world.entities.len() == 0u64 { return }
     world.entity_tick_accum += dt_sec
@@ -541,7 +542,8 @@ priv fn tick_entities(mut world: VoxelWorld) {
         // `PrimedTnt.tick` burns its own fuse down; the word holds one more than it.
         if ent.entity_type == ENTITY_TYPE_TNT && ent.item_state > 1u16 { ent.item_state -= 1u16 }
         // `Camel.isInPoseTransition`: one that last stood up under 52 ticks ago is still rising.
-        if ent.entity_type == ENTITY_TYPE_CAMEL && ent.age == 2u32 && ent.pose_tick >= 0i64 && world.game_time - ent.pose_tick < 52i64 {
+        ent.rising = ent.entity_type == ENTITY_TYPE_CAMEL && ent.pose_tick >= 0i64 && world.game_time - ent.pose_tick < 52i64
+        if ent.rising && ent.age == 2u32 {
             ent.left_pose = POSE_SITTING
             ent.left_at = 1u32
         }
@@ -622,6 +624,10 @@ priv fn tick_entities(mut world: VoxelWorld) {
         let (quick, ease) = if ent.entity_type == ENTITY_TYPE_FROG { (25.0f32, 0.4f32) }
             else if ent.entity_type == ENTITY_TYPE_CAMEL { (6.0f32, 0.2f32) }
             else { (4.0f32, 0.4f32) }
+        // `ElytraModel.setupAnim`: the steeper a glide falls, the less the wings spread.
+        let (mx, my, mz) = ((ent.x - ox).to_f32(), (ent.y - oy).to_f32(), (ent.z - oz).to_f32())
+        let far = std.f32.sqrt(mx * mx + my * my + mz * mz)
+        ent.elytra_spread = if my < 0.0f32 && far > 0.0001f32 { let dive = -my / far; 1.0f32 - dive * std.f32.sqrt(dive) } else { 1.0f32 }
         let moved = std.f32.sqrt(((ent.x - ox) * (ent.x - ox) + (ent.z - oz) * (ent.z - oz)).to_f32()) * quick
         let target: f32 = if moved > 1.0f32 { 1.0f32 } else { moved }
         ent.walk_speed += (target - ent.walk_speed) * ease
@@ -1174,6 +1180,7 @@ pub fn apply_combat_play_packet(
         if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, p1)) {
             if (try mc_read_u8(raw, p1)) is .Ok((action, p2)) {
                 if (try mc_read_u8(raw, p2)) is .Ok((param, _p3)) {
+                    if world.piston_fires(mc_unpack_block_pos_1211(packed.to_u64()), action, param) { return true }
                     // Action 1 is how many look into a chest or shulker box, or which way a bell was struck.
                     if action == 1u8 {
                         let pos = packed.to_u64()

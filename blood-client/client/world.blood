@@ -126,6 +126,14 @@ pub struct RemoteEntity {
     /// The pose it last left, and the `age` it left it at.
     pub left_pose: u8 = 0u8
     pub left_at: u32 = 0u32
+    /// `Camel.isInPoseTransition` by the level's own time: it stood up under 52 ticks ago, or so its pose tick says.
+    pub rising: bool = false
+    /// `AbstractClientPlayer.elytraRot*`, where a player's wings have eased to; and how far a glide spreads them,
+    /// which is all the way unless it falls (`ElytraModel.setupAnim`).
+    pub elytra_x: f32 = 0.0f32
+    pub elytra_y: f32 = 0.0f32
+    pub elytra_z: f32 = 0.0f32
+    pub elytra_spread: f32 = 1.0f32
     /// The last entity event that starts a motion, and the `age` it arrived at.
     pub event_kind: u8 = 0u8
     pub event_at: u32 = 0u32
@@ -303,6 +311,10 @@ pub struct VoxelWorld {
     pub light_checks: Vec<LightCheck> = []
     pub conduits: Map<u64, Conduit> = Map.new()
     pub conduit_clock: i64 = 0i64
+    /// Blocks pistons are moving, by the cell each is going to.
+    pub moving_blocks: Map<u64, MovingBlock> = Map.new()
+    /// `STATE_PUSH_RUNS` spread out, once a piston has fired.
+    pub push_facts: Vec<u16> = []
     pub chunk_gpu_slots: Map<ChunkColKey, ChunkGpuSlots>
     pub chunk_stats: Map<ChunkColKey, ChunkRenderStats>
     pub slot_bounds: Vec<ChunkSlotBounds>
@@ -485,6 +497,7 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.light_dirty_chunks = Set.new()
     world.light_checks.clear()
     world.conduits = Map.new()
+    world.moving_blocks = Map.new()
     world.chunk_gpu_slots = Map.new()
     world.chunk_stats = Map.new()
     world.slot_bounds.clear()
@@ -900,6 +913,7 @@ pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, st
 
     let _ = world.loaded_chunks.insert(col)
     let _ = world.dirty_chunks.insert(col)
+    if world.moving_blocks.len() > 0u64 && !is_moving_piston(state_id) { let _ = world.moving_blocks.remove(mc_pack_block_pos_1211(wx, wy, wz)) }
     world.light_checks.push(LightCheck { x: wx, y: wy, z: wz, was: prev, now: state_id })
     mark_columns_touching_dirty(mut world, cx, cz, lx, lz)
     true
@@ -1317,6 +1331,13 @@ priv fn VoxelWorld.forget_block_entities(mut world: VoxelWorld, cx: i32, cz: i32
         if floor_div_16(x) == cx && floor_div_16(z) == cz { gone.push(held[i]) }
     }
     for i in 0u64..gone.len() { let _ = world.block_entities.remove(gone[i]) }
+    let moving: Vec<u64> = []
+    let cells = world.moving_blocks.keys_view()
+    for i in 0u64..cells.len() {
+        let (x, _y, z) = mc_unpack_block_pos_1211(cells[i])
+        if floor_div_16(x) == cx && floor_div_16(z) == cz { moving.push(cells[i]) }
+    }
+    for i in 0u64..moving.len() { let _ = world.moving_blocks.remove(moving[i]) }
 }
 
 /// Unloads a chunk column `(cx, cz)` on `S2C_FORGET_LEVEL_CHUNK (0x21)`, reclaiming its
@@ -1884,6 +1905,7 @@ pub fn build_entity_meshes(world: VoxelWorld, reg: BakedRegistry, anim_time_sec:
     append_block_contents(mut avatar_mesh, mut block_layers, world, reg)
     if world.dimension == DIM_NETHER { relight_quads_for_nether(mut avatar_mesh); relight_quads_for_nether(mut block_layers) }
     apply_entity_eye_light_and_equipment(mut avatar_mesh, world, reg)
+    append_moving_blocks(mut avatar_mesh, mut block_layers, world, reg)
     let beam_mesh = build_crystal_beams_mesh(world, anim_time_sec); append_entity_ground_shadows(mut beam_mesh, world, reg); append_slime_outer_layer_mesh(mut beam_mesh, world); append_breeze_mesh(mut avatar_mesh, mut beam_mesh, world, anim_time_sec); append_beacon_beams_mesh(mut avatar_mesh, mut beam_mesh, world); append_allay_mesh(mut beam_mesh, world, anim_time_sec); append_experience_orbs_mesh(mut beam_mesh, world); append_vex_mesh(mut beam_mesh, world, anim_time_sec); append_warden_glow_mesh(mut beam_mesh, world, anim_time_sec)
     append_boat_masks_mesh(mut beam_mesh, world)
     append_creeper_power_mesh(mut beam_mesh, world)
@@ -1954,6 +1976,7 @@ pub fn VoxelWorld.flush_dirty_to_gpu(mut world: VoxelWorld, reg: BakedRegistry, 
 
     if world.entities_dirty {
         let EntityMeshes { solid: avatar_mesh, see_through: beam_mesh } = build_entity_meshes(world, reg, anim_time_sec)
+        world.ease_elytra()
         world.avatar_quads = avatar_mesh.greedy_quads
         light_as_entities(mut avatar_mesh)
         upload_or_clear_slot(AVATAR_GPU_SLOT, avatar_mesh)
