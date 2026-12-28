@@ -8,24 +8,39 @@ on:
   pull_request: # one opened, or taken out of draft, after its checks had ended; GitHub blocks pull_request_target here
     types: [opened, reopened, ready_for_review]
   workflow_dispatch:
+  # A start can be missed: a run that died, a conflicting pull request leaving draft (GitHub starts nothing for it),
+  # one the judge broke on coming up for another try. Nothing waiting is left longer than this.
+  schedule:
+    - cron: "7,37 * * * *"
 permissions:
   contents: write
   pull-requests: write
   statuses: write
   actions: write # starts warm.yml after a merge
   checks: read
-concurrency:
-  group: queue
-  cancel-in-progress: false
 jobs:
+  # A pull request only starts the queue: judged here, a run replaced by a newer one would show on it as a failed check.
+  start:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: gh workflow run queue.yml --repo "$GITHUB_REPOSITORY" --ref "$BASE"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.ref }}
   queue:
     if: >-
-      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository)
+    # On the job, not the workflow: a run whose job is skipped (a fork's) must not cancel the one that is waiting.
+    concurrency:
+      group: queue
+      cancel-in-progress: false
     # Not ubuntu-latest: its newer Mesa draws one recorded picture differently, so the score would not be the same score.
     runs-on: ubuntu-24.04
-    # Many judgements, each held to 5 minutes by the tool.
-    timeout-minutes: 30
+    # Each judgement holds itself to minutes, and a run may need many: a job limit that cuts one off only starts them over.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
         with:
@@ -75,3 +90,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LP_NUM_THREADS: "1" # the scorer draws ten scenes at once on four cores
+          # Each scene is a new client filling 260 MB: huge pages and a heap it keeps take a tenth off the score (77 s to
+          # 69 s), and every feature came out as without.
+          GLIBC_TUNABLES: glibc.malloc.hugetlb=1:glibc.malloc.top_pad=67108864:glibc.malloc.trim_threshold=134217728
