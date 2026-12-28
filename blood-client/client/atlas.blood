@@ -834,7 +834,6 @@ priv fn blit_chest_face_to_tile(mut dst: [u8], tile_id: u32, src: image.Image, s
 priv fn extract_block_frame_16x16(
     src: image.Image,
     frame_idx: u32,
-    override_alpha: u8,
 ) -> (Vec<u8>, bool, bool) {
     let out: Vec<u8> = Vec.with_capacity(1_024u64)
     let src_w = src.w
@@ -852,8 +851,7 @@ priv fn extract_block_frame_16x16(
             let r = src.pixels[si]
             let g = src.pixels[si + 1u64]
             let b = src.pixels[si + 2u64]
-            let raw_a = src.pixels[si + 3u64]
-            let a = if override_alpha > 0u8 { mul_u8(raw_a, override_alpha) } else { raw_a }
+            let a = src.pixels[si + 3u64]
             if a < 16u8 {
                 has_cut = true
             } else if a < 245u8 {
@@ -1121,7 +1119,7 @@ pub fn DynamicAtlasPacker.new_from_jar(
     for st in 0u32..10u32 {
         let dpath = "assets/minecraft/textures/block/destroy_stage_${st}.png"
         if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, dpath) is .Some(dimg) {
-            let (raw_tile, _hc, _ht) = extract_block_frame_16x16(dimg, 0u32, 0u8)
+            let (raw_tile, _hc, _ht) = extract_block_frame_16x16(dimg, 0u32)
             let conv: Vec<u8> = Vec.with_capacity(1_024u64)
             for pi in 0u64..256u64 {
                 let off = pi * 4u64
@@ -1204,7 +1202,7 @@ pub fn DynamicAtlasPacker.new_from_jar(
     for ti in 0u64..tool_specs.len() {
         let (tpath, ttile) = tool_specs[ti]
         if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, tpath) is .Some(timg) {
-            let (fr, _hc, _ht) = extract_block_frame_16x16(timg, 0u32, 0u8)
+            let (fr, _hc, _ht) = extract_block_frame_16x16(timg, 0u32)
             blit_16x16_to_atlas_tile(mut pixels.items.slice_mut(0u64, total), ttile, fr.view_of())
             loaded += 1u64
         }
@@ -1554,13 +1552,11 @@ pub fn DynamicAtlasPacker.get_or_load_tile(
     mut scratch: zip.DecodeScratch,
     mut png_buf: Vec<u8>,
     tex_rel_path: str,
-    tint_mode: u8,
 ) -> (u32, bool, bool) {
     if tex_rel_path.is_empty() {
         return (TILE_MISSING, false, false)
     }
-    let override_alpha: u8 = if tint_mode == TINT_WATER || tex_rel_path == "block/water_still" || tex_rel_path == "block/water_flow" { 188u8 } else { 0u8 }
-    let key = "${tex_rel_path}@a${override_alpha}"
+    let key = tex_rel_path.clone()
     if packer.tile_cache.lookup(key) is .Some(cached) {
         return cached
     }
@@ -1576,7 +1572,7 @@ pub fn DynamicAtlasPacker.get_or_load_tile(
     packer.next_tile += 1u32
     let total = packer.pixels.len()
 
-    let (frame0, has_cut, has_trans) = extract_block_frame_16x16(img, 0u32, override_alpha)
+    let (frame0, has_cut, has_trans) = extract_block_frame_16x16(img, 0u32)
     blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), tile_id, frame0.view_of())
     packer.jar_tiles_loaded += 1u64
 
@@ -1590,7 +1586,7 @@ pub fn DynamicAtlasPacker.get_or_load_tile(
                 let frames_rgba: Vec<Vec<u8>> = Vec.with_capacity(frame_count.to_u64())
                 frames_rgba.push(move frame0)
                 for fi in 1u32..frame_count {
-                    let (fr, _hc, _ht) = extract_block_frame_16x16(img, fi, override_alpha)
+                    let (fr, _hc, _ht) = extract_block_frame_16x16(img, fi)
                     frames_rgba.push(move fr)
                 }
                 let total_ticks: u32 = 0u32
