@@ -1,0 +1,139 @@
+/// The telemetry screen: what the game would tell Mojang, event by event, in a box that scrolls.
+/// @derived net/minecraft/client/gui/screens/telemetry/TelemetryInfoScreen & TelemetryEventWidget & net/minecraft/client/telemetry/TelemetryEventType
+namespace voxel_client
+
+/// GRAY, the colour of what an event says of itself and of one that is switched off.
+const TELEMETRY_GREY: f32 = 0.6666667f32
+
+/// The header holds the title, two lines about it and two buttons; the footer is the usual 33.
+const TELEMETRY_TOP: i32 = 81
+const TELEMETRY_FOOT: i32 = 33
+
+/// `TelemetryProperty`: what every event carries, then what a world's events add.
+priv fn telemetry_shared(mut out: Vec<str>) {
+    for id in ["user_id", "client_id", "minecraft_session_id", "game_version", "operating_system", "platform", "client_modded", "launcher_name", "event_timestamp_utc", "opt_in"] { out.push(id.clone()) }
+}
+
+priv fn telemetry_world(mut out: Vec<str>) {
+    telemetry_shared(mut out)
+    for id in ["world_session_id", "server_modded", "server_type"] { out.push(id.clone()) }
+}
+
+/// The events as the screen lists them: the required first, then the optional, each in the order it was registered.
+const TELEMETRY_EVENTS: [str; 6] = ["world_loaded", "world_unloaded", "performance_metrics", "world_load_times", "advancement_made", "game_load_times"]
+
+priv fn telemetry_properties(event: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if event == "game_load_times" {
+        telemetry_shared(mut out)
+        for id in ["load_time_total_time_ms", "load_time_pre_window_ms", "load_time_bootstrap_ms", "load_time_loading_overlay_ms"] { out.push(id.clone()) }
+        return out
+    }
+    telemetry_world(mut out)
+    if event == "world_loaded" { out.push("game_mode"); out.push("realms_map_content") }
+    else if event == "world_unloaded" { out.push("seconds_since_load"); out.push("ticks_since_load") }
+    else if event == "performance_metrics" {
+        for id in ["frame_rate_samples", "render_time_samples", "used_memory_samples", "number_of_samples", "render_distance", "dedicated_memory_kb"] { out.push(id.clone()) }
+    } else if event == "world_load_times" { out.push("world_load_time_ms"); out.push("new_world") }
+    else { out.push("advancement_id"); out.push("advancement_game_time") }
+    out
+}
+
+/// One thing in the box: its top within the box's contents, and how it is drawn.
+priv struct TelemetryLine {
+    kind: u8
+    x: i32
+    y: i32
+    w: i32
+    text: str
+    grey: f32
+}
+
+/// The box's contents and their height. Optional events are off: the player has not asked to send them.
+/// @derived net/minecraft/client/gui/screens/telemetry/TelemetryEventWidget.buildContent & addEventType
+priv fn telemetry_content(box_w: i32, reg: BakedRegistry) -> (Vec<TelemetryLine>, i32) {
+    let out: Vec<TelemetryLine> = []
+    let inner = box_w - 8
+    let y = 0
+    for i in 0u64..6u64 {
+        let event = TELEMETRY_EVENTS[i]
+        let required = i < 2u64
+        let plain = ui_lang(reg, "telemetry.event.${event}.title")
+        let form = ui_lang(reg, if required { "telemetry.event.required" } else { "telemetry.event.optional.disabled" })
+        let parts = form.split("%s")
+        let title = if parts.len() == 2u64 { "${parts[0u64]}${plain}${parts[1u64]}" } else { plain }
+        let white = if required { 1.0f32 } else { TELEMETRY_GREY }
+        for (text, grey) in [(title, white), (ui_lang(reg, "telemetry.event.${event}.description"), TELEMETRY_GREY)] {
+            let lines = wrap_lines(text, inner - 64, reg)
+            for k in 0u64..lines.len() {
+                out.push(TelemetryLine { kind: WIDGET_TEXT, x: 0, y, w: inner, text: lines[k].clone(), grey })
+                y += 9
+            }
+        }
+        y += 4
+        // "Included Data", underlined, with two pixels under it.
+        let heading = ui_lang(reg, "telemetry_info.property_title")
+        out.push(TelemetryLine { kind: WIDGET_PLAIN_TEXT, x: 0, y, w: 0, text: heading.clone(), grey: white })
+        out.push(TelemetryLine { kind: WIDGET_UNDERLINE, x: -1, y: y + 8, w: ui_text_width(heading, reg) + 1, text: "", grey: white })
+        y += 11
+        let properties = telemetry_properties(event)
+        for p in 0u64..properties.len() {
+            let lines = wrap_lines(ui_lang(reg, "telemetry.property.${properties[p]}.title"), inner, reg)
+            for k in 0u64..lines.len() {
+                out.push(TelemetryLine { kind: WIDGET_PLAIN_TEXT, x: 0, y, w: 0, text: lines[k].clone(), grey: white })
+                y += 9
+            }
+        }
+        if i < 5u64 { y += 9 }
+    }
+    (out, y)
+}
+
+/// `AbstractScrollWidget.getMaxScrollAmount`.
+priv fn telemetry_max(content: i32, box_h: i32) -> i32 {
+    let max = content + 8 - box_h
+    if max > 0 { max } else { 0 }
+}
+
+/// How far the box rolls on a window of this size.
+pub fn telemetry_scroll_max(gui_w: i32, gui_h: i32, reg: BakedRegistry) -> i32 {
+    let (_, content) = telemetry_content(gui_w - 40, reg)
+    telemetry_max(content, gui_h - TELEMETRY_TOP - TELEMETRY_FOOT)
+}
+
+/// The screen's widgets; `.None` for any other screen.
+pub fn telemetry_widgets(name: str, gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry) -> Option<Vec<UiWidget>> {
+    if name != "TelemetryInfoScreen" { return .None }
+    let out: Vec<UiWidget> = []
+    let cx = gui_w / 2
+    out.push(layout_title(13, gui_w, ui_lang(reg, "telemetry_info.screen.title"), reg))
+    let about = wrap_lines(ui_lang(reg, "telemetry_info.screen.description"), gui_w - 16, reg)
+    for i in 0u64..about.len() {
+        out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 26 + i.to_u32().to_i32() * 9, w: gui_w, h: 9, text: about[i].clone(), value: 186.0f32 / 255.0f32 })
+    }
+    for (x, key) in [(cx - 154, "privacy_statement"), (cx + 4, "give_feedback")] {
+        out.push(UiWidget { kind: WIDGET_BUTTON, x, y: 48, w: 150, h: 20, text: ui_lang(reg, "telemetry_info.button.${key}") })
+    }
+    let (box_w, box_h) = (gui_w - 40, gui_h - TELEMETRY_TOP - TELEMETRY_FOOT)
+    // Listed, so that it goes down before what it holds.
+    out.push(UiWidget { kind: WIDGET_SCROLL_BOX, x: 20, y: TELEMETRY_TOP, w: box_w, h: box_h, text: "", listed: true, clip_top: TELEMETRY_TOP, clip_bottom: TELEMETRY_TOP + box_h })
+    let (lines, content) = telemetry_content(box_w, reg)
+    let max = telemetry_max(content, box_h)
+    let at = if scroll > max { max } else { scroll }
+    let (top, bottom) = (TELEMETRY_TOP + 1, TELEMETRY_TOP + box_h - 1)
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let y = TELEMETRY_TOP + 4 + line.y - at
+        if y + 9 <= top || y >= bottom { continue }
+        out.push(UiWidget { kind: line.kind, x: 24 + line.x, y, w: line.w, h: 9, text: line.text.clone(), value: line.grey, listed: true, clip_top: top, clip_bottom: bottom })
+    }
+    if max > 0 {
+        let raw = box_h * box_h / (content + 4)
+        let thumb = if raw < 32 { 32 } else if raw > box_h { box_h } else { raw }
+        let y = TELEMETRY_TOP + at * (box_h - thumb) / max
+        out.push(UiWidget { kind: WIDGET_THUMB, x: 20 + box_w, y, w: 8, h: thumb, text: "" })
+    }
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: cx - 154, y: gui_h - 26, w: 150, h: 20, text: ui_lang(reg, "telemetry_info.button.show_data") })
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: cx + 4, y: gui_h - 26, w: 150, h: 20, text: ui_lang(reg, "gui.done"), action: ACTION_DONE })
+    .Some(out)
+}
