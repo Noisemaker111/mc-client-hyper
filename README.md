@@ -14,7 +14,7 @@ And for it, as for all of MC Hyper:
 
 ## Score
 
-- **Hyper MC client:** [![recorded features matched](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Noisemaker111/mc-client-hyper/score/badge.json)](https://github.com/Noisemaker111/mc-client-hyper/blob/score/README.md) (`bun truth-pack/score.ts --json`, locked; a builder's check of what a change touches: `bun truth-pack/score.ts`)
+- **Hyper MC client:** [![recorded features matched](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Noisemaker111/mc-client-hyper/score/badge.json)](https://github.com/Noisemaker111/mc-client-hyper/blob/score/README.md) (`bun truth-pack/score.ts`, locked; fast builder checks: `bun truth-pack/score.ts --scene <name>` or `--family <name>`)
 
 **This number overstates the client.** An independent audit on 2026-12-26 deleted whole features from the client and re-scored it: with all item icons removed the score did not change, and with text, entities, the first-person hand or the gameplay layer removed it moved by under 2%. About half the checks compare real output with the recording; the rest read what the client reports about itself or values typed into the scorer. The recorder is correcting the scorer, and removes this paragraph when a pack lands whose checks fail those broken clients.
 
