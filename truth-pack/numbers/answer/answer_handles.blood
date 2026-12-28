@@ -213,6 +213,22 @@ priv fn held_left(world: VoxelWorld, id: i32) -> Vec<str> {
     ["left ${flag_of(world.entities.lookup(id) is .Some(_))}"]
 }
 
+/// Each sound queued since the last packet, where it is or where the entity it rides is.
+priv fn held_cues(world: VoxelWorld) -> Vec<str> {
+    let said: Vec<str> = []
+    for i in 0u64..world.sounds.len() {
+        let c = world.sounds[i]
+        if c.stop {
+            said.push("stop ${c.name} ${if c.source == 255u8 { -1i32 } else { c.source.to_i32() }}")
+            continue
+        }
+        let x = c.x; let y = c.y; let z = c.z
+        if c.entity != 0 && world.entities.lookup(c.entity) is .Some(e) { x = e.x; y = e.y; z = e.z }
+        said.push("cue ${c.name} ${c.source} at ${part_of(x)} ${part_of(y)} ${part_of(z)} ${part_of(c.volume.to_f64())} ${part_of(c.pitch.to_f64())}")
+    }
+    said
+}
+
 priv fn held_cooldown(conn: McClientConn, item: i32) -> Vec<str> {
     for i in 0u64..conn.combat.cooldowns.len() {
         let c = conn.combat.cooldowns[i]
@@ -241,6 +257,7 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
         let mine = about.len() == 1u64 && about[0u64] == 99i32
         if mine { conn.entity_id = 99 }
         conn.combat.pushes.clear()
+        world.sounds.clear()
         let configuring = name.starts_with("configuration/")
         if configuring { conn.apply_config_packet(mut world, raw[0u64].to_i32(), body.view_of()) }
         else { conn.apply_play_packet(mut world, raw[0u64].to_i32(), body.view_of()) }
@@ -262,6 +279,13 @@ priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sy
                     found.push("at ${part_of(e.x)} ${part_of(e.y)} ${part_of(e.z)}")
                 }
                 found
+            }
+            else if name == "sound" || name == "sound_entity" || name == "stop_sound" { held_cues(world) }
+            else if name == "player_look_at" { ["yaw ${part_of(conn.player_yaw.to_f64())}", "pitch ${part_of(conn.player_pitch.to_f64())}"] }
+            else if name == "set_border_lerp_size" { ["size ${std.f64.floor(conn.combat.border_half_size * 2.0f64 + 0.5f64).to_i64()}"] }
+            else if name == "add_entity" && (about[0u64] == 800i32 || about[0u64] == 820i32) {
+                let none: Vec<str> = []
+                none
             }
             else if name == "player_info_update" || name == "player_info_remove" { held_listed(conn) }
             else if name == "award_stats" { held_figures(conn) }
