@@ -61,6 +61,10 @@ pub enum MiningAction {
     StartDig { bx: i32, by: i32, bz: i32, face_id: i32 }
     AbortDig { bx: i32, by: i32, bz: i32, face_id: i32 }
     FinishDig { bx: i32, by: i32, bz: i32, face_id: i32 }
+    /// The block came apart the moment it was struck: nothing is said when it is done.
+    Broke { bx: i32, by: i32, bz: i32 }
+    /// The arm swings again.
+    Swing
 }
 
 /// Timed survival block-breaking progress + first-person arm swing state.
@@ -73,7 +77,10 @@ pub struct MiningState {
     pub face_id: i32
     pub progress: f32
     pub stage: i32
-    pub break_time_sec: f32
+    /// Ticks before the next block is begun, after one is dug out.
+    pub delay: u32
+    /// A click that no tick has taken yet.
+    pub pressed: bool
     pub swing_progress: f32
     pub swing_active: bool
 }
@@ -89,60 +96,32 @@ pub fn MiningState.new() -> MiningState {
         face_id: 1,
         progress: 0.0f32,
         stage: -1,
-        break_time_sec: 1.0f32,
+        delay: 0u32,
+        pressed: false,
         swing_progress: 0.0f32,
         swing_active: false,
     }
 }
 
-/// Returns authentic Vanilla survival hand-mining break duration (in seconds) for `state_id`.
-/// Returns `-1.0` for unbreakable blocks (`bedrock`).
-/// Returns Vanilla survival block break duration in seconds for `state_id`.
-/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.continueDestroyBlock
-pub fn block_break_time_sec(state_id: u16) -> f32 {
-    if state_id == STATE_BEDROCK { return -1.0f32 }
-    if is_air_state(state_id) { return 0.0f32 }
-    if state_id == STATE_SHORT_GRASS
-        || state_id == STATE_FERN
-        || state_id == STATE_POPPY
-        || state_id == STATE_TORCH
-        || (state_id >= 2_356u16 && state_id <= 2_359u16)
-        || (state_id >= 5_772u16 && state_id <= 5_779u16)
-        || state_id == STATE_OAK_LEAVES
-        || state_id == STATE_SPRUCE_LEAVES
-    {
-        return 0.25f32
-    }
-    if state_id == STATE_DIRT
-        || state_id == STATE_GRASS_BLOCK
-        || state_id == STATE_GRASS_BLOCK_SNOWY
-        || state_id == STATE_SAND
-        || state_id == STATE_GRAVEL
-        || state_id == STATE_CLAY
-        || state_id == STATE_SNOW_BLOCK
-    {
-        return 0.65f32
-    }
-    if state_id == STATE_OAK_PLANKS
-        || state_id == STATE_OAK_LOG
-        || state_id == STATE_SPRUCE_LOG
-        || state_id == STATE_OAK_SLAB
-        || state_id == STATE_OAK_STAIRS
-    {
-        return 1.20f32
-    }
-    if state_id == STATE_STONE
-        || state_id == STATE_COBBLESTONE
-        || state_id == STATE_DEEPSLATE
-        || state_id == STATE_BRICKS
-        || state_id == STATE_IRON_ORE
-        || state_id == STATE_GOLD_ORE
-        || state_id == STATE_DIAMOND_ORE
-    {
-        return 1.80f32
-    }
-    1.00f32
+/// How much of `state` one tick digs away, 1 being all of it, by what is held, the player's own attributes (not a
+/// number where the server has said none) and `effects`, haste's and fatigue's share.
+/// @derived net/minecraft/world/entity/player/Player.getDestroySpeed & net/minecraft/world/level/block/state/BlockBehaviour.getDestroyProgress
+pub fn dig_per_tick(state: u16, item: i32, attributes: [f64; 32], effects: f32, underwater: bool, on_ground: bool) -> f32 {
+    let hard = mc_rules.hardness_1211(state)
+    if hard < 0.0f32 { return 0.0f32 }
+    if hard == 0.0f32 { return 1.0f32 }
+    let (tool, able) = mc_rules.digs_1211(state, item)
+    let speed = tool
+    // `Attributes.MINING_EFFICIENCY` 19, `BLOCK_BREAK_SPEED` 5, `SUBMERGED_MINING_SPEED` 28.
+    if speed > 1.0f32 { speed += attribute_or(attributes[19u64], 0.0) }
+    speed *= effects
+    speed *= attribute_or(attributes[5u64], 1.0)
+    if underwater { speed *= attribute_or(attributes[28u64], 0.2) }
+    if !on_ground { speed /= 5.0f32 }
+    speed / hard / (if able { 30.0f32 } else { 100.0f32 })
 }
+
+priv fn attribute_or(told: f64, unsaid: f64) -> f32 { (if told > 0.0 { told } else { unsaid }).to_f32() }
 
 /// Triggers a single right-hand swing animation (e.g. when placing a block or attacking).
 /// Triggers a first-person right-hand swing animation.
@@ -152,92 +131,73 @@ pub fn MiningState.trigger_swing(mut m: MiningState) {
     m.swing_progress = 0.0f32
 }
 
-/// Advances timed survival breaking (`StartDig -> FinishDig`) and swing animation by `dt`.
-/// Advances timed survival block-breaking state (`StartDig -> stage 0..9 -> FinishDig`).
-/// @derived net/minecraft/client/multiplayer/MultiPlayerGameMode.continueDestroyBlock
-pub fn MiningState.step_dig(
-    mut m: MiningState,
-    lmb_held: bool,
-    hit_opt: Option<RaycastHit>,
-    dt: f32,
-) -> MiningAction {
-    // Advance hand swing animation (0 -> 1 over 0.26s, loops continuously while actively mining)
-    if m.active {
-        m.swing_active = true
-        m.swing_progress += dt * 3.85f32
-        if m.swing_progress >= 1.0f32 {
-            m.swing_progress -= 1.0f32
-        }
-    } else if m.swing_active {
-        m.swing_progress += dt * 3.85f32
-        if m.swing_progress >= 1.0f32 {
-            m.swing_progress = 0.0f32
-            m.swing_active = false
-        }
+/// The arm's swing goes on between ticks.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer
+pub fn MiningState.animate(mut m: MiningState, dt: f32) {
+    if !m.swing_active { return }
+    m.swing_progress += dt * 3.85f32
+    if m.swing_progress >= 1.0f32 {
+        m.swing_progress = if m.active { m.swing_progress - 1.0f32 } else { 0.0f32 }
+        m.swing_active = m.active
     }
+}
 
-    if !lmb_held {
-        if m.active {
-            let act = MiningAction.AbortDig { bx: m.bx, by: m.by, bz: m.bz, face_id: m.face_id }
-            m.active = false
-            m.progress = 0.0f32
-            m.stage = -1
-            return act
-        }
-        return MiningAction.Idle
-    }
-
-    let .Some(hit) = hit_opt else {
-        if m.active {
-            let act = MiningAction.AbortDig { bx: m.bx, by: m.by, bz: m.bz, face_id: m.face_id }
-            m.active = false
-            m.progress = 0.0f32
-            m.stage = -1
-            return act
-        }
-        return MiningAction.Idle
-    }
-
-    let btime = block_break_time_sec(hit.state_id)
-    if btime < 0.0f32 {
-        // Unbreakable block (bedrock)
-        if m.active {
-            let act = MiningAction.AbortDig { bx: m.bx, by: m.by, bz: m.bz, face_id: m.face_id }
-            m.active = false
-            m.progress = 0.0f32
-            m.stage = -1
-            return act
-        }
-        return MiningAction.Idle
-    }
-
-    if !m.active || hit.bx != m.bx || hit.by != m.by || hit.bz != m.bz {
-        m.active = true
-        m.bx = hit.bx
-        m.by = hit.by
-        m.bz = hit.bz
-        m.face_id = hit.face_id
-        m.break_time_sec = if btime < 0.05f32 { 0.05f32 } else { btime }
-        m.progress = 0.0f32
-        m.stage = 0
-        m.swing_active = true
-        m.swing_progress = 0.0f32
-        return MiningAction.StartDig { bx: hit.bx, by: hit.by, bz: hit.bz, face_id: hit.face_id }
-    }
-
-    m.face_id = hit.face_id
-    m.progress += dt / m.break_time_sec
-    if m.progress >= 1.0f32 {
-        let act = MiningAction.FinishDig { bx: m.bx, by: m.by, bz: m.bz, face_id: m.face_id }
+/// One game tick of the attack key against the block picked, `per_tick` of which this tick digs. What is to be said
+/// and done goes onto `out`, in order.
+/// @derived net/minecraft/client/Minecraft.startAttack, net/minecraft/client/Minecraft.continueAttack & net/minecraft/client/multiplayer/MultiPlayerGameMode.continueDestroyBlock
+pub fn MiningState.step_dig(mut m: MiningState, held: bool, hit_opt: Option<RaycastHit>, per_tick: f32, mut out: Vec<MiningAction>) {
+    let clicked = m.pressed
+    m.pressed = false
+    let on: Option<RaycastHit> = if held || clicked { hit_opt } else { .None }
+    let .Some(hit) = on else {
+        if m.active { out.push(MiningAction.AbortDig { bx: m.bx, by: m.by, bz: m.bz, face_id: 0 }) }
         m.active = false
         m.progress = 0.0f32
         m.stage = -1
-        return act
+        return
     }
+    if clicked {
+        if m.begin(hit, per_tick, mut out) { return }
+        if !held { return }
+    }
+    if m.delay > 0u32 {
+        m.delay -= 1u32
+        out.push(MiningAction.Swing)
+    } else if m.active && hit.bx == m.bx && hit.by == m.by && hit.bz == m.bz {
+        m.face_id = hit.face_id
+        m.progress += per_tick
+        if m.progress >= 1.0f32 {
+            out.push(MiningAction.FinishDig { bx: m.bx, by: m.by, bz: m.bz, face_id: hit.face_id })
+            m.active = false
+            m.progress = 0.0f32
+            m.stage = -1
+            m.delay = 5u32
+        } else {
+            m.stage = (m.progress * 10.0f32).to_i64().to_i32()
+            out.push(MiningAction.Swing)
+        }
+    } else {
+        let _ = m.begin(hit, per_tick, mut out)
+    }
+    m.swing_active = true
+}
 
-    let st = (m.progress * 10.0f32).to_i64().to_i32()
-    m.stage = if st < 0 { 0 } else if st > 9 { 9 } else { st }
-    MiningAction.Idle
+/// `MultiPlayerGameMode.startDestroyBlock`; true if the block is already gone.
+priv fn MiningState.begin(mut m: MiningState, hit: RaycastHit, per_tick: f32, mut out: Vec<MiningAction>) -> bool {
+    m.swing_active = true
+    if m.active && hit.bx == m.bx && hit.by == m.by && hit.bz == m.bz { return false }
+    if m.active { out.push(MiningAction.AbortDig { bx: m.bx, by: m.by, bz: m.bz, face_id: hit.face_id }) }
+    out.push(MiningAction.StartDig { bx: hit.bx, by: hit.by, bz: hit.bz, face_id: hit.face_id })
+    m.bx = hit.bx
+    m.by = hit.by
+    m.bz = hit.bz
+    m.face_id = hit.face_id
+    m.progress = 0.0f32
+    m.stage = -1
+    m.swing_progress = 0.0f32
+    m.active = per_tick < 1.0f32
+    if !m.active { out.push(MiningAction.Broke { bx: hit.bx, by: hit.by, bz: hit.bz }) }
+    !m.active
 }
 
 /// Right-handed 4x3 affine pose matrix matching Mojang's `com.mojang.blaze3d.vertex.PoseStack`
