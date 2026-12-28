@@ -40,6 +40,8 @@ pub const PLAYER_INV_MENU_SLOTS: u64 = 46u64
 /// One live item stack inside a container slot (official Vanilla 1.21.1 `minecraft:item` protocol ID + count).
 @derive(Copy, Eq, Show)
 pub struct ContainerSlotItem {
+    /// Explicit stack size overrides the item registry's default.
+    pub max_stack: i32 = 0
     pub item_id: i32
     pub count: i32
     pub enchanted: bool = false
@@ -175,6 +177,8 @@ pub fn decode_merchant_offers_1211(raw: [u8]) -> (Vec<MerchantOfferEntry>, i32, 
 /// Live client container & inventory state synced with server `ContainerSetContent`,
 /// `ContainerSetSlot`, and `ContainerSetData` (`0x14`) packets.
 pub struct ContainerScreenState {
+    pub menu_type: i32 = mc_rules.PLAYER_MENU
+    pub drag_slots: Vec<u64> = []
     pub kind: u8
     pub window_id: u8
     pub state_id: i32
@@ -287,6 +291,8 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
         kind: st.kind,
         player_slim: st.player_slim,
         window_id: st.window_id,
+        menu_type: st.menu_type,
+        drag_slots: st.drag_slots.clone(),
         state_id: st.state_id,
         title: st.title.clone(),
         player_slots: ps,
@@ -376,6 +382,8 @@ pub fn ContainerScreenState.is_open(st: ContainerScreenState) -> bool {
 
 pub fn ContainerScreenState.open_player_inventory(mut st: ContainerScreenState) {
     st.kind = CONTAINER_PLAYER_INV
+    st.menu_type = mc_rules.PLAYER_MENU
+    st.drag_slots.clear()
     st.window_id = 0u8
     st.title = "Crafting"
     st.hovered_slot = -1
@@ -389,6 +397,8 @@ pub fn ContainerScreenState.open_server_window(
 ) {
     st.lectern_pages = []
     st.lectern_page = 0
+    st.menu_type = window_type
+    st.drag_slots.clear()
     st.window_id = window_id
     st.hovered_slot = -1
     st.hovered_enchant_row = -1
@@ -596,6 +606,8 @@ fn dynamic_panel_w(window_type: i32) -> f32 {
 
 pub fn ContainerScreenState.close(mut st: ContainerScreenState) {
     st.kind = CONTAINER_NONE
+    st.menu_type = mc_rules.PLAYER_MENU
+    st.drag_slots.clear()
     st.window_id = 0u8
     st.hovered_slot = -1
     st.hovered_enchant_row = -1
@@ -713,17 +725,18 @@ pub fn ContainerScreenState.apply_set_content(
             }
             st.window_id = window_id
         }
-        // Mirror the trailing 36 player-inventory slots (27 main + 9 hotbar) back into `player_slots[9..45]`
-        // so the bottom HUD hotbar stays in exact 1:1 lockstep with the open server container!
-        if slots.len() >= 36u64 && st.player_slots.len() >= PLAYER_INV_MENU_SLOTS {
-            // A crafter's result comes after the player's slots rather than before them.
-            let crafter = st.kind == CONTAINER_DYNAMIC && st.dynamic_wtype == WINDOW_TYPE_CRAFTER_3X3
-            let p_base = if crafter { 9u64 } else { slots.len() - 36u64 }
-            for i in 0u64..36u64 {
-                st.player_slots[9u64 + i] = slots[p_base + i]
-            }
-        }
+        st.mirror_inventory()
     }
+}
+
+/// A window's main inventory and hotbar are views of the same player slots. The crafter
+/// puts its preview after them, the lectern has neither.
+fn ContainerScreenState.mirror_inventory(mut st: ContainerScreenState) {
+    let n = st.open_slots.len()
+    if n < 36u64 || st.player_slots.len() < PLAYER_INV_MENU_SLOTS { return }
+    let first = if st.menu_type == mc_rules.CRAFTER_MENU { 9u64 } else { n - 36u64 }
+    if first + 36u64 > n { return }
+    for i in 0u64..36u64 { st.player_slots[9u64 + i] = st.open_slots[first + i] }
 }
 
 pub fn ContainerScreenState.apply_set_slot(
@@ -766,6 +779,7 @@ pub fn ContainerScreenState.apply_set_slot(
         }
         if idx < st.open_slots.len() {
             st.open_slots[idx] = item
+            st.mirror_inventory()
         }
     }
 }
