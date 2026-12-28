@@ -1,0 +1,86 @@
+namespace voxel_client
+
+priv fn packet_name(mut q: Question) -> str {
+    let bytes: Vec<u8> = []
+    for _ in 0u32..q.short() { bytes.push(q.byte()) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn part_of(v: f64) -> i64 { if v >= 0.0f64 { (v * 100.0f64 + 0.5f64).to_i64() } else { -((-v * 100.0f64 + 0.5f64).to_i64()) } }
+
+priv fn flag_of(v: bool) -> str { if v { "1" } else { "0" } }
+
+priv fn held_slots(st: ContainerScreenState) -> str {
+    let said = ""
+    for i in 0u64..st.player_slots.len() {
+        let s = st.player_slots[i]
+        if s.is_empty() { continue }
+        said = if said.is_empty() { "${i}:${s.item_id}x${s.count}" } else { "${said} ${i}:${s.item_id}x${s.count}" }
+    }
+    said
+}
+
+/// The values the client holds that the packet `name` says, as words.
+priv fn held_after(name: str, conn: McClientConn, world: VoxelWorld) -> Vec<str> {
+    let c = conn.combat
+    if name == "set_health" { return ["health ${part_of(conn.health.to_f64())}", "food ${conn.food}", "saturation ${part_of(conn.saturation.to_f64())}"] }
+    if name == "set_experience" { return ["progress ${part_of(conn.xp_progress.to_f64())}", "level ${conn.xp_level}", "total ${conn.xp_total}"] }
+    if name == "set_carried_item" { return ["slot ${if c.has_forced_hotbar { c.forced_hotbar_slot.to_i64() } else { -1i64 }}"] }
+    if name == "change_difficulty" { return ["difficulty ${c.difficulty}", "locked ${flag_of(c.difficulty_locked)}"] }
+    if name == "player_abilities" {
+        let bits = c.abilities_flags
+        return ["invulnerable ${flag_of(bits & 1u8 != 0u8)}", "flying ${flag_of(bits & 2u8 != 0u8)}", "mayfly ${flag_of(bits & 4u8 != 0u8)}", "instabuild ${flag_of(bits & 8u8 != 0u8)}",
+            "fly ${part_of(c.fly_speed.to_f64())}", "walk ${part_of(c.walk_speed.to_f64())}"]
+    }
+    if name == "set_default_spawn_position" { return ["spawn ${c.spawn_x} ${c.spawn_y} ${c.spawn_z}"] }
+    if name == "set_simulation_distance" { return ["simulation ${c.simulation_distance}"] }
+    if name == "set_time" { return ["age ${conn.world_age}", "day ${if conn.time_of_day < 0i64 { -conn.time_of_day } else { conn.time_of_day }}"] }
+    if name == "set_title_text" { return ["title ${c.title}"] }
+    if name == "set_subtitle_text" { return ["subtitle ${c.subtitle}"] }
+    if name == "set_action_bar_text" { return ["action ${c.action_bar}"] }
+    if name == "tab_list" { return ["header ${conn.tab_header}", "footer ${conn.tab_footer}"] }
+    if name == "set_titles_animation" { return ["in ${c.title_fade_in}", "stay ${c.title_stay}", "out ${c.title_fade_out}"] }
+    if name == "set_chunk_cache_center" { return ["center ${c.center_cx} ${c.center_cz}"] }
+    if name == "set_border_center" || name == "set_border_size" || name == "initialize_border" {
+        return ["x ${part_of(c.border_cx)}", "z ${part_of(c.border_cz)}", "size ${part_of(c.border_half_size * 2.0f64)}"]
+    }
+    if name == "container_set_slot" || name == "container_set_content" { return ["slots ${held_slots(conn.container)}"] }
+    []
+}
+
+/// The game event's two kinds asked here: how hard it rains, and the game mode.
+priv fn held_after_event(raw: [u8], conn: McClientConn) -> Vec<str> {
+    if raw.len() > 1u64 && raw[1u64] == 7u8 { return ["rain ${part_of(conn.rain_level.to_f64())}"] }
+    ["mode ${conn.game_mode}"]
+}
+
+/// Each asked packet handled by the client's own `apply_play_packet`, and what it then holds.
+priv fn answer_handles(mut q: Question, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    let conn = McClientConn.offline()
+    let world = VoxelWorld.new()
+    while conn.container.player_slots.len() < 46u64 { conn.container.player_slots.push(ContainerSlotItem.empty()) }
+    for _ in 0..q.int() {
+        let name = packet_name(mut q)
+        let raw: Vec<u8> = []
+        for _ in 0u32..q.short() { raw.push(q.byte()) }
+        // The id is the first byte: every one here is under 128.
+        let body: Vec<u8> = []
+        for i in 1u64..raw.len() { body.push(raw[i]) }
+        conn.apply_play_packet(mut world, raw[0u64].to_i32(), body.view_of())
+        let lines = if name == "game_event" { held_after_event(raw.view_of(), conn) } else { held_after(name.clone(), conn, world) }
+        out.push_byte(lines.len().to_u32().to_u8())
+        for i in 0u64..lines.len() {
+            let bytes: [u8] = lines[i]
+            out.push_byte((bytes.len() % 256u64).to_u32().to_u8())
+            out.push_byte((bytes.len() / 256u64).to_u32().to_u8())
+            for k in 0u64..bytes.len() { out.push_byte(bytes[k]) }
+        }
+        conn.tx.clear()
+    }
+    conn.close()
+}
+
+fn route_handles(args: [str], raw: [u8], mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    answer_handles(mut q, mut out)
+    0u8
+}
