@@ -832,6 +832,94 @@ fn laid_over(c: vec4<f32>) -> vec4<f32> {
   }
   return laid_over(vec4<f32>(tex.rgb * f.color.rgb, tex.a * f.color.a));
 }
+// Another's eyes: the frame drawn so far, which stands where the atlas does, as a creeper (1), a spider (2) or an enderman (3)
+// sees it. `shaders/post/creeper.json`, `spider.json` and `invert.json`, their passes run one inside the other.
+struct SeenOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) @interpolate(flat) kind: u32,
+};
+@vertex fn vs_seen(@builtin(vertex_index) vid: u32, @builtin(instance_index) kind: u32) -> SeenOut {
+  var o: SeenOut;
+  o.clip = vec4<f32>(f32(vid & 1u) * 4.0 - 1.0, f32(vid >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+  o.kind = kind;
+  return o;
+}
+fn seen_at(uv: vec2<f32>) -> vec3<f32> {
+  let size = vec2<f32>(textureDimensions(atlas_tex));
+  let p = clamp(vec2<i32>(floor(vec2<f32>(uv.x, 1.0 - uv.y) * size)), vec2<i32>(0, 0), vec2<i32>(size) - 1);
+  return textureLoad(atlas_tex, p, 0).rgb;
+}
+// `box_blur.fsh` across and then down: two texels to a sample, and the last at half.
+fn seen_blurred(uv: vec2<f32>, radius: i32) -> vec3<f32> {
+  let step = 1.0 / vec2<f32>(textureDimensions(atlas_tex));
+  let middle = (floor(vec2<f32>(uv.x, 1.0 - uv.y) / step) + 0.5) * step;
+  let r = f32(radius);
+  var sum = vec3<f32>(0.0);
+  for (var i = 0; i <= radius; i++) {
+    let last_i = i == radius;
+    let y = select(-r + 0.5 + 2.0 * f32(i), r, last_i);
+    for (var j = 0; j <= radius; j++) {
+      let last_j = j == radius;
+      let x = select(-r + 0.5 + 2.0 * f32(j), r, last_j);
+      let weight = select(1.0, 0.5, last_i) * select(1.0, 0.5, last_j);
+      sum += textureSampleLevel(atlas_tex, atlas_samp, middle + vec2<f32>(x, y) * step, 0.0).rgb * weight;
+    }
+  }
+  return sum / ((r + 0.5) * (r + 0.5));
+}
+// `rotscale.vsh`: where in the frame an eye looks.
+fn seen_turned(uv: vec2<f32>, scale: vec2<f32>, offset: vec2<f32>, degrees: f32) -> vec2<f32> {
+  let c = cos(degrees * 0.0174532925);
+  let s = sin(degrees * 0.0174532925);
+  return vec2<f32>(uv.x * c - uv.y * s, uv.y * c + uv.x * s) * scale + offset;
+}
+fn seen_outside(at: vec2<f32>, edge: vec4<f32>) -> bool {
+  return at.x < edge.x || at.y < edge.y || at.x > edge.z || at.y > edge.w;
+}
+// `spiderclip.fsh`: one eye over what is under it, running into it towards the edge.
+fn seen_clip(under: vec3<f32>, own: vec3<f32>, at: vec2<f32>, edge: vec4<f32>, soft: vec4<f32>) -> vec3<f32> {
+  var c = own;
+  if (seen_outside(at, edge)) { c = under; }
+  if (at.x < soft.x) { c = mix(under, c, (edge.x - at.x) / (edge.x - soft.x)); }
+  if (at.y < soft.y) { c = mix(under, c, (edge.y - at.y) / (edge.y - soft.y)); }
+  if (at.x > soft.z) { c = mix(under, c, (edge.z - at.x) / (edge.z - soft.z)); }
+  if (at.y > soft.w) { c = mix(under, c, (edge.w - at.y) / (edge.w - soft.w)); }
+  return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn seen_eye(under: vec3<f32>, uv: vec2<f32>, scale: vec2<f32>, offset: vec2<f32>, degrees: f32, edge: vec4<f32>) -> vec3<f32> {
+  let at = seen_turned(uv, scale, offset, degrees);
+  if (seen_outside(at, edge)) { return under; }
+  return seen_clip(under, seen_blurred(at, 7), at, edge, vec4<f32>(0.31, 0.1, 0.69, 0.9));
+}
+@fragment fn fs_seen(f: SeenOut) -> @location(0) vec4<f32> {
+  let size = vec2<f32>(textureDimensions(atlas_tex));
+  let uv = vec2<f32>(f.clip.x, size.y - f.clip.y) / size;
+  if (f.kind == 1u) {
+    let cells = size / 4.0;
+    let c = seen_at((floor(uv * cells) + 0.125) / cells);
+    let grey = vec3<f32>(0.3, 0.59, 0.11);
+    let green = vec3<f32>(0.0, dot(c, grey), 0.0);
+    let luma = dot(green, grey);
+    let strong = clamp((green - luma) * 1.8 + luma, vec3<f32>(0.0), vec3<f32>(1.0));
+    let few = strong - fract(strong * 16.0) / 16.0;
+    let flat_luma = dot(few, grey);
+    return vec4<f32>(flat_luma + (few - flat_luma) * 1.5, 1.0);
+  }
+  if (f.kind == 2u) {
+    let whole = vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    let narrow = vec4<f32>(0.21, 0.0, 0.79, 1.0);
+    let soft = vec4<f32>(0.1, 0.1, 0.9, 0.9);
+    let at = seen_turned(uv, vec2<f32>(1.25, 2.0), vec2<f32>(-0.125, -0.1), 0.0);
+    var c = seen_at(at);
+    if (seen_outside(at, soft)) { c = seen_clip(seen_blurred(uv, 15), c, at, whole, soft); }
+    c = seen_eye(c, uv, vec2<f32>(2.35, 4.2), vec2<f32>(-1.1, -1.5), -45.0, narrow);
+    c = seen_eye(c, uv, vec2<f32>(2.35, 4.2), vec2<f32>(0.45, -4.45), 45.0, narrow);
+    c = seen_eye(c, uv, vec2<f32>(2.35, 2.35), vec2<f32>(-0.385, -1.29), 0.0, whole);
+    c = seen_eye(c, uv, vec2<f32>(2.35, 2.35), vec2<f32>(-0.965, -1.29), 0.0, whole);
+    return vec4<f32>(c * vec3<f32>(1.0, 0.8, 0.8), 1.0);
+  }
+  return vec4<f32>(mix(seen_at(uv), 1.0 - seen_at(uv), 0.8), 1.0);
+}
 @fragment fn fs_hud_invert(f: HOut) -> @location(0) vec4<f32> {
   let sample_uv = clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
   let tex = textureSample(atlas_tex, atlas_samp, sample_uv);
