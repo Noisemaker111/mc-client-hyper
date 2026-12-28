@@ -360,8 +360,8 @@ priv fn touches_solid(world: VoxelWorld, x: f64, y: f64, z: f64) -> bool {
 }
 
 /// One client tick of every flying projectile: move, drag, gravity, and stay
-/// where it first strikes a solid block. Projectiles face along their velocity.
-/// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick
+/// where it first strikes a solid block. Projectiles turn to face along their velocity.
+/// @derived net/minecraft/world/entity/projectile/AbstractArrow.tick & Projectile.lerpRotation
 pub fn step_projectiles(mut world: VoxelWorld) {
     if world.projectile_motion.len() == 0u64 { return }
     let eids: Vec<i32> = []
@@ -378,8 +378,18 @@ pub fn step_projectiles(mut world: VoxelWorld) {
             continue
         }
         let flat = std.f32.sqrt((m.vx * m.vx + m.vz * m.vz).to_f32())
-        ent.yaw_deg = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
-        ent.pitch_deg = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
+        let heading = std.f32.atan2(m.vx.to_f32(), m.vz.to_f32()) * 57.29578f32
+        let climb = std.f32.atan2(m.vy.to_f32(), flat) * 57.29578f32
+        // An arrow or spit comes round to its heading a fifth a tick from the way it was thrown; one that was
+        // given no facing takes its heading at once.
+        let eases = arrow || ent.entity_type == ENTITY_TYPE_TRIDENT || ent.entity_type == ENTITY_TYPE_LLAMA_SPIT
+        if eases && (ent.yaw_deg != 0.0f32 || ent.pitch_deg != 0.0f32) {
+            ent.yaw_deg = heading - wrap_degrees(heading - ent.yaw_deg) * 0.8f32
+            ent.pitch_deg = climb - wrap_degrees(climb - ent.pitch_deg) * 0.8f32
+        } else {
+            ent.yaw_deg = heading
+            ent.pitch_deg = climb
+        }
         let struck = false
         for s in 1i32..17i32 {
             let f = s.to_f64() / 16.0

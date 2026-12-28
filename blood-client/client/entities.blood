@@ -1968,45 +1968,36 @@ pub fn build_crystal_beams_mesh(world: VoxelWorld, anim_time_sec: f32) -> ChunkM
     }
 }
 
-/// Renders a primed TNT entity (`minecraft:tnt`, type 106) as a 1x1x1 TNT block cube.
-/// @derived net/minecraft/client/renderer/entity/TntRenderer.render
-priv fn emit_primed_tnt_entity(
-    mut verts: Vec<Vertex>,
-    mut inds: Vec<u32>,
-    ent: RemoteEntity,
-    reg: BakedRegistry,
-    sky8: u8,
-    blk8: u8,
-) -> u64 {
-    let m = reg.model_for_state(2_095u16)
-    // `TntRenderer.render`: in its last ten ticks it swells about its middle.
+/// `TntRenderer.render`: the block itself about the entity's middle, swelling in its last ten ticks and washed white
+/// every other five of its fuse.
+/// @derived net/minecraft/client/renderer/entity/TntRenderer.render & TntMinecartRenderer.renderWhiteSolidBlock
+priv fn emit_primed_tnt_entity(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
     let near = if ent.item_state > 0u16 && ent.item_state <= 10u16 { 1.0f32 - (ent.item_state - 1u16).to_u32().to_f32() / 10.0f32 } else { 0.0f32 }
-    let half = 0.5f32 * (1.0f32 + near * near * near * near * 0.3f32)
-    let x0 = ent.x.to_f32() - half
-    let y0 = ent.y.to_f32() + 0.5f32 - half
-    let z0 = ent.z.to_f32() - half
-    let x1 = ent.x.to_f32() + half
-    let y1 = ent.y.to_f32() + 0.5f32 + half
-    let z1 = ent.z.to_f32() + half
-    // Exact `TntRenderer.render` -> `TntMinecartRenderer.renderWhiteSolidBlock`: flashes bright white when `fuse / 5 % 2 == 0`.
+    let size = 1.0f32 + near * near * near * near * 0.3f32
+    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.5f32, ent.z.to_f32())
+        .mul(Pose4.scaling(size, size, size))
+        .mul(Pose4.rot_y(-1.5707964f32))
+        .mul(Pose4.translation(-0.5f32, -0.5f32, 0.5f32))
+        .mul(Pose4.rot_y(1.5707964f32))
+    let first = verts.len()
+    let quads = append_posed_block_model(mut verts, mut inds, reg, 2_095u16, pose, sky8, blk8)
     let fuse = if ent.item_state > 0u16 { ent.item_state - 1u16 } else { 80u16 }
-    let flash_white = ((fuse / 5u16) % 2u16) == 0u16
-    let white_tile = reg.model_for_state(5_781u16).face_tile(0u32)
-    let s8 = if flash_white { 255u8 } else { sky8 }
-    let b8 = if flash_white { 255u8 } else { blk8 }
-    let t0 = if flash_white { white_tile } else { m.face_tile(0u32) }
-    let t1 = if flash_white { white_tile } else { m.face_tile(1u32) }
-    let t2 = if flash_white { white_tile } else { m.face_tile(2u32) }
-    let t3 = if flash_white { white_tile } else { m.face_tile(3u32) }
-    let t4 = if flash_white { white_tile } else { m.face_tile(4u32) }
-    let t5 = if flash_white { white_tile } else { m.face_tile(5u32) }
-    push_lit_quad(mut verts, mut inds, (x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0), 0.0f32, 0.0f32, 1.0f32, 1.0f32, t0, 0u32, PASS_OPAQUE, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8)
-    push_lit_quad(mut verts, mut inds, (x0, y0, z1), (x0, y0, z0), (x1, y0, z0), (x1, y0, z1), 0.0f32, 0.0f32, 1.0f32, 1.0f32, t1, 1u32, PASS_OPAQUE, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8)
-    push_lit_quad(mut verts, mut inds, (x1, y1, z1), (x1, y0, z1), (x1, y0, z0), (x1, y1, z0), 0.0f32, 0.0f32, 1.0f32, 1.0f32, t2, 2u32, PASS_OPAQUE, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8)
-    push_lit_quad(mut verts, mut inds, (x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1), 0.0f32, 0.0f32, 1.0f32, 1.0f32, t3, 3u32, PASS_OPAQUE, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8)
-    push_lit_quad(mut verts, mut inds, (x0, y1, z1), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), 0.0f32, 0.0f32, 1.0f32, 1.0f32, t4, 4u32, PASS_OPAQUE, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8)
-    push_lit_quad(mut verts, mut inds, (x1, y1, z0), (x1, y0, z0), (x0, y0, z0), (x0, y1, z0), 0.0f32, 0.0f32, 1.0f32, 1.0f32, t5, 5u32, PASS_OPAQUE, true, true, 255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, s8, s8, s8, s8, b8, b8, b8, b8)
-    6u64
+    if ((fuse / 5u16) % 2u16) == 0u16 { wash_block_white(mut verts, first) }
+    quads
+}
+
+/// The white end of `OverlayTexture`'s white row on block quads: only a quad read straight from the atlas carries it,
+/// so each is told its own texels.
+priv fn wash_block_white(mut verts: Vec<Vertex>, first: u64) {
+    for i in first..verts.len() {
+        let v = verts[i]
+        let across = (v.tile_id % 64u32).to_f32()
+        let down = (v.tile_id / 64u32).to_f32()
+        v.u = (across + v.u) * 16.0f32 / ATLAS_WIDTH.to_f32()
+        v.v = (down + v.v) * 16.0f32 / ATLAS_HEIGHT.to_f32()
+        v.packed_meta = v.packed_meta | UV_MODE_RAW_ATLAS | (7u32 << ENTITY_WHITE_SHIFT)
+        verts[i] = v
+    }
 }
 
 /// `EntityRenderDispatcher.renderFlame`: flame cards lit as block light 15 under no sky, facing the camera's yaw, `bbWidth * 1.4`
