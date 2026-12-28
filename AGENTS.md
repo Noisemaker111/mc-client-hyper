@@ -1,6 +1,6 @@
 # MC Client Hyper
 
-**The goal:** a Blood client that looks exactly like real Minecraft and beats Java on real FPS. Before fixing anything, score every scene once and run `bun tools/wrong-spots.ts`: it lists every wrong spot of every scene in seconds and groups those that share a cause. Fix a cause everywhere it shows, several to a pull request, never one scene at a time, and carry on until the score reaches its goal. Fix what a player would see, never only what the scorer reads.
+**The goal:** a Blood client that looks exactly like real Minecraft and beats Java on real FPS. Before fixing anything, run `bun tools/wrong-spots.ts`: it draws every scene in about 70 s, lists every wrong spot of each and groups those that share a cause. Fix a cause everywhere it shows, several to a pull request, never one scene at a time, and carry on until the score reaches its goal. Fix what a player would see, never only what the scorer reads.
 
 Pure-Blood 3D Minecraft 1.21.1 client in `blood-client/` with real Mojang `1.21.1/client.jar` assets, Protocol 767 multiplayer (both `blood-server` and real stock 1.21.1 `server.jar`), and only a thin dumb `wgpu-native` + Win32 C FFI boundary (`blood-client/client/c/`). Never add net C lines; all game, shader, meshing, protocol, and UI logic lives in `.blood`. `blood-client-runtime/` and legacy Rust `crates/` are inactive reference.
 

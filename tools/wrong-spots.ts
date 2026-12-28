@@ -2,9 +2,11 @@
 /**
  * Every wrong 8x8 spot of every scene at once, grouped by what they share.
  *
- *   bun truth-pack/score.ts --json > /var/tmp/score.json; bun tools/wrong-spots.ts
- *   bun tools/wrong-spots.ts --scene nether      # each wrong spot of the scenes so named
- *   bun tools/wrong-spots.ts --frames DIR        # other frames, one <scene>.png each
+ *   bun tools/wrong-spots.ts                     # draws every scene as the scorer does (about 70 s), then lists
+ *   bun tools/wrong-spots.ts --scene nether      # only the scenes so named, with each of their wrong spots
+ *   bun tools/wrong-spots.ts --again             # lists the last drawn frames without drawing
+ *
+ * The frames stay in .scratch/frames, one <scene>.png each, and the score itself in .scratch/score.json.
  *
  * One wrong spot fails a scene (`fine_1x1_cell_min`), so the scenes with one or two are the nearest
  * points, and a spot wrong in twenty scenes is one cause worth twenty. Spots are in GUI pixels / 8:
@@ -115,6 +117,38 @@ const flag = (name: string) => {
 };
 const frames = flag("--frames") ?? path.join(ROOT, ".scratch/frames");
 const only = flag("--scene");
+
+/** The scorer throws its frames away, so it runs here from a copy in memory that keeps each one. */
+const KEEP = `
+import fs from "node:fs";
+Bun.plugin({ name: "keep-frames", setup(build) {
+  build.onLoad({ filter: /truth-pack.score\\.ts$/ }, ({ path }) => {
+    let kept = 0;
+    const contents = fs.readFileSync(path, "utf8").replace(/const res = await runHeadless(?:Scene|Screen|Menu)?\\([^\\n]*wDir\\);/g, (call) => {
+      kept++;
+      return call + 'for (const f of ["frame.png", "menu.png"]) { const at = path.join(wDir, f); if (fs.existsSync(at)) fs.renameSync(at, path.join(process.env.KEEP_FRAMES, job.name + ".png")); }';
+    });
+    if (kept === 0) throw new Error("score.ts draws its scenes another way now: fix KEEP in tools/wrong-spots.ts");
+    return { contents, loader: "ts" };
+  });
+} });`;
+if (!flag("--frames") && !process.argv.includes("--again")) {
+  fs.mkdirSync(frames, { recursive: true });
+  const preload = path.join(ROOT, ".scratch/keep-frames.ts");
+  fs.writeFileSync(preload, KEEP);
+  const known: string[] = [...recorded().keys()].filter((name) => only && name.includes(only));
+  for (const name of only ? known : [...recorded().keys()]) fs.rmSync(path.join(frames, `${name}.png`), { force: true });
+  const run = Bun.spawnSync(["bun", "--preload", preload, "truth-pack/score.ts", "--json", ...known.flatMap((name) => ["--scene", name])], {
+    cwd: ROOT,
+    env: { WGPU_BACKEND: "vulkan", HORIZON_NO_AUDIO: "1", LP_NUM_THREADS: "1", ...process.env, KEEP_FRAMES: frames },
+    stdout: Bun.file(path.join(ROOT, ".scratch/score.json")),
+    stderr: "inherit",
+  });
+  // It ends with 1 when anything is missed, so what it wrote says whether it ran.
+  const score = JSON.parse(fs.readFileSync(path.join(ROOT, ".scratch/score.json"), "utf8") || "null");
+  if (!score) process.exit(run.exitCode || 1);
+  console.log(`${score.matched} features match`);
+}
 const rgb = (v: Rgb) => v.map(Math.round).join("/");
 const show = (s: Spot) => `${s.x},${s.y} true ${rgb(s.truth)} ours ${rgb(s.ours)}`;
 
@@ -128,7 +162,7 @@ for (const [name, cells] of recorded()) {
   if (bad.length > 0) found.push({ name, total: cells.length, bad });
 }
 if (seen === 0) {
-  console.error(`no such frames in ${frames}: run bun truth-pack/score.ts first`);
+  console.error(`no such frames in ${frames}: run it without --again first`);
   process.exit(1);
 }
 console.log(`${found.length} of ${seen} scenes have a wrong spot`);
