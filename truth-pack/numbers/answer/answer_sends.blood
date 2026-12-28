@@ -33,6 +33,40 @@ priv fn say_one(mut conn: McClientConn, name: str, words: [str]) needs { std.sys
     else if name == "play/rename_item" { let _ = conn.send_rename_item(words[0u64].clone()) }
     else if name == "play/select_trade" { let _ = conn.send_select_trade(said_number(words, 0u64)) }
     else if name == "play/set_beacon" { let _ = conn.send_set_beacon(said_number(words, 0u64), said_number(words, 1u64)) }
+    else if name == "play/move_player_pos" || name == "play/move_player_rot" || name == "play/move_player_status_only" {
+        // A mover that was last told what it now is, but for what this packet says.
+        let m = Mover.new([0.0; 3])
+        for a in 0u64..3u64 { m.at[a] = said_number(words, a).to_f64() / 100.0f64 }
+        m.yaw = said_part(words, 3u64)
+        m.pitch = said_part(words, 4u64)
+        m.on_ground = said_number(words, 5u64) != 0
+        if name == "play/move_player_pos" { m.sent.yaw = m.yaw; m.sent.pitch = m.pitch; m.sent.quiet = 20 }
+        if name == "play/move_player_rot" { m.sent.at = m.at; m.sent.yaw = m.yaw + 1.0f32 }
+        if name == "play/move_player_status_only" { m.sent.at = m.at; m.sent.yaw = m.yaw; m.sent.pitch = m.pitch; m.sent.on_ground = !m.on_ground }
+        if name != "play/move_player_status_only" { m.sent.on_ground = m.on_ground }
+        tell_server(mut m)
+        say_all(mut conn, mut m)
+    }
+    else if name == "play/move_vehicle" {
+        let at: [f64; 3] = [said_number(words, 0u64).to_f64() / 100.0f64, said_number(words, 1u64).to_f64() / 100.0f64, said_number(words, 2u64).to_f64() / 100.0f64]
+        let there = vehicle_packet(at, said_part(words, 3u64), said_part(words, 4u64))
+        let _ = conn.send_own(there.view_of())
+    }
+    else if name == "play/player_abilities" {
+        let m = Mover.new([0.0; 3])
+        m.flying = said_number(words, 0u64) != 0
+        m.tell_flying()
+        say_all(mut conn, mut m)
+    }
+    else if name == "play/player_input" {
+        let m = Mover.new([0.0; 3])
+        m.sideways = said_part(words, 0u64)
+        m.ahead = said_part(words, 1u64)
+        m.keys.jump = said_number(words, 2u64) != 0
+        m.keys.sneak = said_number(words, 3u64) != 0
+        tell_of_mount(mut m, Mounted {})
+        say_all(mut conn, mut m)
+    }
     else if name == "play/set_carried_item" { let _ = conn.send_set_held_item(said_number(words, 0u64).to_u32()) }
     else if name == "play/set_creative_mode_slot" { let _ = conn.send_set_creative_slot(said_number(words, 0u64).to_i16(), said_number(words, 1u64), said_number(words, 2u64)) }
     else if name == "play/sign_update" {
@@ -68,6 +102,13 @@ priv fn say_one(mut conn: McClientConn, name: str, words: [str]) needs { std.sys
     else if name == "play/interact" {
         if words[1u64] == "attack" { let _ = conn.send_attack_entity(said_number(words, 0u64), said_number(words, 2u64) != 0) }
         else { let _ = conn.send_interact_entity(said_number(words, 0u64), said_number(words, 2u64) != 0) }
+    }
+}
+
+/// Everything a mover gave to be sent, sent.
+priv fn say_all(mut conn: McClientConn, mut m: Mover) needs { std.sys.Net } {
+    for i in 0u64..m.gave.len() {
+        if m.gave[i] is .Packet { bytes } { let _ = conn.send_own(bytes.view_of()) }
     }
 }
 
