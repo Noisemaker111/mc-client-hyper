@@ -632,6 +632,136 @@ pub fn emit_still_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, layer: Layer
     render_layer_definition(mut verts, mut inds, layer, root, default_mob_anim(0.0f32, 0.0f32), sx, sy, sky8, blk8, false)
 }
 
+/// `BreezeModel.createBodyLayer` without the wind: head (the eyes layer draws it again) and three rods,
+/// posed by `setupAnim` at `age` ticks.
+/// @derived net/minecraft/client/model/BreezeModel.createBodyLayer & setupAnim
+priv fn breeze_body_layer(age: f32, rods: bool) -> LayerDefinition {
+    let sway = age * -0.31415927f32
+    let spin = age * 0.31415927f32
+    let parts: Vec<PartDefinition> = Vec.new()
+    parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(0.0f32, 4.0f32 + std.f32.cos(sway) * 0.25f32, 0.0f32), cubes: [
+        vbox(4.0f32, 24.0f32, -5.0f32, -5.0f32, -4.2f32, 10.0f32, 3.0f32, 4.0f32, 0.0f32),
+        vbox(0.0f32, 0.0f32, -4.0f32, -8.0f32, -4.0f32, 8.0f32, 8.0f32, 8.0f32, 0.0f32),
+    ] })
+    if !rods { return LayerDefinition { uv_scale: 1.0f32, parts } }
+    parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset_rot(0.0f32, 8.0f32, 0.0f32, 0.0f32, spin, 0.0f32), cubes: [] })
+    let poses: [PartPose; 3] = [
+        PartPose.offset_rot(2.5981f32, -3.0f32, 1.5f32, -2.7489f32, -1.0472f32, 3.1416f32),
+        PartPose.offset_rot(-2.5981f32, -3.0f32, 1.5f32, -2.7489f32, 1.0472f32, 3.1416f32),
+        PartPose.offset_rot(0.0f32, -3.0f32, -3.0f32, 0.3927f32, 0.0f32, 0.0f32),
+    ]
+    for i in 0u64..3u64 {
+        parts.push(PartDefinition { role: PART_ROLE_STATIC, parent: 1, pose: poses[i], cubes: [
+            vbox(0.0f32, 17.0f32, -1.0f32, 0.0f32, -3.0f32, 2.0f32, 8.0f32, 2.0f32, 0.0f32),
+        ] })
+    }
+    LayerDefinition { uv_scale: 1.0f32, parts }
+}
+
+/// The three nested funnels of `wind_body`, each swaying on its own phase.
+/// @derived net/minecraft/client/model/BreezeModel.createBodyLayer & setupAnim
+priv fn breeze_wind_layer(age: f32) -> LayerDefinition {
+    let a = age * -0.31415927f32
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    LayerDefinition {
+        uv_scale: 1.0f32,
+        parts: [
+            PartDefinition { role: PART_ROLE_STATIC, parent: -1, pose: PartPose.offset(c * -0.25f32, 24.0f32, s * -0.25f32), cubes: [
+                vbox(1.0f32, 83.0f32, -2.5f32, -7.0f32, -2.5f32, 5.0f32, 7.0f32, 5.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: 0, pose: PartPose.offset(s * 0.4f32, -7.0f32, c * 0.8f32), cubes: [
+                vbox(74.0f32, 28.0f32, -6.0f32, -6.0f32, -6.0f32, 12.0f32, 6.0f32, 12.0f32, 0.0f32),
+                vbox(78.0f32, 32.0f32, -4.0f32, -6.0f32, -4.0f32, 8.0f32, 6.0f32, 8.0f32, 0.0f32),
+                vbox(49.0f32, 71.0f32, -2.5f32, -6.0f32, -2.5f32, 5.0f32, 6.0f32, 5.0f32, 0.0f32),
+            ] },
+            PartDefinition { role: PART_ROLE_STATIC, parent: 1, pose: PartPose.offset(c * 0.6f32, -6.0f32, s * 0.6f32), cubes: [
+                vbox(0.0f32, 0.0f32, -9.0f32, -8.0f32, -9.0f32, 18.0f32, 8.0f32, 18.0f32, 0.0f32),
+                vbox(6.0f32, 6.0f32, -6.0f32, -8.0f32, -6.0f32, 12.0f32, 8.0f32, 12.0f32, 0.0f32),
+                vbox(105.0f32, 57.0f32, -2.5f32, -8.0f32, -2.5f32, 5.0f32, 8.0f32, 5.0f32, 0.0f32),
+            ] },
+        ],
+    }
+}
+
+/// Breezes: head and rods with their fullbright eyes go on the entity mesh, the wind on the translucent one.
+/// The wind is unlit by faces, drawn from both sides and scrolls 0.02 of its texture a tick.
+/// @derived net/minecraft/client/renderer/entity/BreezeRenderer & layers/BreezeWindLayer & layers/BreezeEyesLayer
+pub fn append_breeze_mesh(mut mesh: ChunkMesh, mut translucent: ChunkMesh, world: VoxelWorld, anim_time_sec: f32) {
+    let age = anim_time_sec * 20.0f32
+    let keys = world.entities.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_BREEZE { continue }
+        let (sl, bl) = world.get_light(floor_f32_to_i32(ent.x.to_f32()), floor_f32_to_i32(ent.y.to_f32() + 0.8f32), floor_f32_to_i32(ent.z.to_f32()))
+        let sky8 = vanilla_light_to_u8(sl.to_f32())
+        let blk8 = vanilla_light_to_u8(bl.to_f32())
+        let root = living_entity_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg)
+        let anim = default_mob_anim(0.0f32, 0.0f32)
+        let q = render_layer_definition(mut mesh.vertices, mut mesh.indices, breeze_body_layer(age, true), root, anim, ENTITY_SHEET_BREEZE_X, ENTITY_SHEET_BREEZE_Y, sky8, blk8, false)
+        q += render_layer_definition(mut mesh.vertices, mut mesh.indices, breeze_body_layer(age, false), root, anim, ENTITY_SHEET_BREEZE_EYES_X, ENTITY_SHEET_BREEZE_EYES_Y, sky8, blk8, true)
+        mesh.raw_exposed_faces += q
+        mesh.greedy_quads += q
+
+        let first = translucent.vertices.len()
+        let w = render_layer_definition(mut translucent.vertices, mut translucent.indices, breeze_wind_layer(age), root, anim, ENTITY_SHEET_BREEZE_WIND_X, ENTITY_SHEET_BREEZE_WIND_Y, sky8, blk8, false)
+        let turns = age * 0.02f32
+        let shift = (turns - turns.to_u32().to_f32()) * 128.0f32
+        let added = scroll_wrapped_quads(mut translucent.vertices, mut translucent.indices, first, ENTITY_SHEET_BREEZE_WIND_X, 128u32, shift)
+        translucent.raw_exposed_faces += w + added
+        translucent.greedy_quads += w + added
+    }
+}
+
+/// Slides the u of the unshaded quads from `first` on by `shift` pixels, splitting any that run off the
+/// right edge of their `width`-pixel texture (an atlas tile cannot repeat). Returns the quads added.
+priv fn scroll_wrapped_quads(mut verts: Vec<Vertex>, mut inds: Vec<u32>, first: u64, sheet_x: u32, width: u32, shift: f32) -> u64 {
+    let aw = ATLAS_WIDTH.to_f32()
+    let left = sheet_x.to_f32() / aw
+    let span = width.to_f32() / aw
+    let right = left + span
+    let by = shift / aw
+    let end = verts.len()
+    let added = 0u64
+    let at = first
+    while at + 3u64 < end {
+        let col = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+        for k in 0u64..4u64 {
+            let v = verts[at + k]
+            verts[at + k] = Vertex { x: v.x, y: v.y, z: v.z, u: v.u + by, v: v.v, tile_id: v.tile_id, packed_color: col, packed_meta: v.packed_meta }
+        }
+        // Corner order is (right, left, left, right) in u.
+        let p0 = verts[at]; let p1 = verts[at + 1u64]; let p2 = verts[at + 2u64]; let p3 = verts[at + 3u64]
+        if p1.u >= right {
+            for k in 0u64..4u64 {
+                let v = verts[at + k]
+                verts[at + k] = Vertex { x: v.x, y: v.y, z: v.z, u: v.u - span, v: v.v, tile_id: v.tile_id, packed_color: v.packed_color, packed_meta: v.packed_meta }
+            }
+        } else if p0.u > right {
+            let f = (right - p1.u) / (p0.u - p1.u)
+            let top = vertex_between(p1, p0, f, right)
+            let bottom = vertex_between(p2, p3, f, right)
+            verts[at] = top
+            verts[at + 3u64] = bottom
+            let base = verts.len().to_u32()
+            verts.push(Vertex { x: p0.x, y: p0.y, z: p0.z, u: p0.u - span, v: p0.v, tile_id: p0.tile_id, packed_color: p0.packed_color, packed_meta: p0.packed_meta })
+            verts.push(Vertex { x: top.x, y: top.y, z: top.z, u: left, v: top.v, tile_id: top.tile_id, packed_color: top.packed_color, packed_meta: top.packed_meta })
+            verts.push(Vertex { x: bottom.x, y: bottom.y, z: bottom.z, u: left, v: bottom.v, tile_id: bottom.tile_id, packed_color: bottom.packed_color, packed_meta: bottom.packed_meta })
+            verts.push(Vertex { x: p3.x, y: p3.y, z: p3.z, u: p3.u - span, v: p3.v, tile_id: p3.tile_id, packed_color: p3.packed_color, packed_meta: p3.packed_meta })
+            for n in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32, 0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { inds.push(base + n) }
+            added += 1u64
+        }
+        let base = at.to_u32()
+        for n in [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] { inds.push(base + n) }
+        at += 4u64
+    }
+    added
+}
+
+priv fn vertex_between(a: Vertex, b: Vertex, f: f32, u: f32) -> Vertex {
+    Vertex { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f, u, v: a.v, tile_id: a.tile_id, packed_color: a.packed_color, packed_meta: a.packed_meta }
+}
+
 /// Adult without eggs: head, shell and belly on their back, two hind and two front flippers.
 /// @derived net/minecraft/client/model/TurtleModel.createBodyLayer
 pub fn turtle_layer_definition() -> LayerDefinition {
