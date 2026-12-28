@@ -191,6 +191,10 @@ pub linear struct McClientConn {
     /// The server says the game is won, and waits for a respawn request.
     pub won: bool = false
     pub health: f32
+    /// The hand a use is being held in: 1 main, 2 off, 0 neither.
+    pub using_hand: u8 = 0u8
+    /// The hotbar slot the main hand was on when it began.
+    pub using_hotbar: u32 = 0u32
     pub food: i32
     pub saturation: f32
     pub armor: i32
@@ -4310,6 +4314,12 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let (fcx, fcz) = decode_forget_chunk_packet(raw)
         let _ = world.unload_chunk(fcx, fcz)
     } else if apply_combat_play_packet(packet_id, raw, conn.entity_id, mut conn.view_distance, mut conn.combat, mut conn.chat_messages, mut world) {
+        // `EntityEvent.USE_ITEM_COMPLETE` for this player: what was held in use is used up now.
+        if packet_id == S2C_ENTITY_EVENT && raw.len() >= 5u64 && raw[4u64] == 9u8 && conn.using_hand != 0u8 && (try mc_read_i32_be(raw, 0u64)) is .Ok((eid, _)) && eid == conn.entity_id {
+            let slot: u64 = if conn.using_hand == 1u8 { 36u64 + (conn.using_hotbar % 9u32).to_u64() } else { 45u64 }
+            predict_finish_use(mut conn.container, slot, conn.game_mode == 1u8)
+            conn.using_hand = 0u8
+        }
     } else if packet_id == S2C_PLAYER_INFO_UPDATE {
         let _ = try apply_player_listing_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world, mut conn.player_status_by_uuid)
     } else if packet_id == S2C_PLAYER_INFO_REMOVE {
