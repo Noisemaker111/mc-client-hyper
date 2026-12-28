@@ -11,6 +11,7 @@ pub const OVERWORLD_MIN_SECTION_Y: i32 = -4
 
 // Play S2C packet IDs (1.21.1 / protocol 767)
 pub const S2C_ADD_ENTITY: i32 = 0x01
+pub const S2C_ADD_EXPERIENCE_ORB: i32 = 0x02
 pub const S2C_ACK_BLOCK_CHANGE: i32 = 0x05
 pub const S2C_BLOCK_DESTRUCTION: i32 = 0x06
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
@@ -2914,6 +2915,29 @@ pub fn apply_entity_packet_with_names(
 
 /// Applies entity spawn/move/teleport/rotate/remove Play S2C packets to `world`.
 pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, mut world: VoxelWorld) -> bool fails { NetError } {
+    // `ClientboundAddExperienceOrbPacket`: an orb is not spawned as other entities are.
+    if packet_id == S2C_ADD_EXPERIENCE_ORB {
+        let (eid, p1) = mc_read_varint(payload, 0u64)?
+        let (ex, p2) = mc_read_f64_be(payload, p1)?
+        let (ey, p3) = mc_read_f64_be(payload, p2)?
+        let (ez, p4) = mc_read_f64_be(payload, p3)?
+        let (value, _) = mc_read_i16_be(payload, p4)?
+        world.upsert_entity(RemoteEntity {
+            entity_id: eid,
+            entity_type: ENTITY_TYPE_EXPERIENCE_ORB,
+            x: ex,
+            y: ey,
+            z: ez,
+            yaw_deg: 0.0f32,
+            pitch_deg: 0.0f32,
+            head_yaw_deg: 0.0f32,
+            walk_phase: 0.0f32,
+            item_state: STATE_AIR,
+            villager_prof: VILLAGER_PROF_NONE,
+            mob_flags: experience_orb_icon(value.to_i32()),
+        })
+        return true
+    }
     if packet_id == S2C_ADD_ENTITY {
         let (eid, p1) = mc_read_varint(payload, 0u64)?
         let p2 = p1 + 16u64
@@ -3864,7 +3888,7 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         let _ = try apply_player_listing_packet(raw, mut conn.player_names_by_uuid, conn.player_entity_by_uuid, mut world, mut conn.player_status_by_uuid)
     } else if packet_id == S2C_PLAYER_INFO_REMOVE {
         let _ = try apply_player_info_remove_packet(raw, mut conn.player_names_by_uuid, mut conn.player_entity_by_uuid)
-    } else if packet_id == S2C_ADD_ENTITY || packet_id == S2C_MOVE_ENTITY_POS || packet_id == S2C_MOVE_ENTITY_POS_ROT || packet_id == S2C_MOVE_ENTITY_ROT || packet_id == S2C_TELEPORT_ENTITY || packet_id == S2C_ROTATE_HEAD || packet_id == S2C_REMOVE_ENTITIES {
+    } else if packet_id == S2C_ADD_ENTITY || packet_id == S2C_ADD_EXPERIENCE_ORB || packet_id == S2C_MOVE_ENTITY_POS || packet_id == S2C_MOVE_ENTITY_POS_ROT || packet_id == S2C_MOVE_ENTITY_ROT || packet_id == S2C_TELEPORT_ENTITY || packet_id == S2C_ROTATE_HEAD || packet_id == S2C_REMOVE_ENTITIES {
         if (try apply_entity_packet_with_names(packet_id, raw, conn.entity_id, conn.player_names_by_uuid, mut conn.player_entity_by_uuid, mut world)) is .Err(e) {
             conn.last_error = .Some(e)
             return
