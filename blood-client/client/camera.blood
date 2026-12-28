@@ -31,13 +31,13 @@ pub fn CameraInput.idle(dt_sec: f32) -> CameraInput {
 }
 
 /// First-person / free-fly 3D voxel camera.
-/// `yaw_rad = 0` looks along `-Z`; increasing yaw turns right toward `+X`.
-/// `pitch_rad` is clamped to `[-1.54, +1.54]` (~+/- 88.2 deg) to avoid gimbal flip.
+/// The angles are held in degrees, as the game holds them, so what is sent is what the game would send, bit for bit.
+/// Yaw 0 looks along `+Z`, and pitch is held within a quarter turn of level.
 @derive(Copy, Eq)
 pub struct Camera {
     pub position: math.Vec3
-    pub yaw_rad: f32
-    pub pitch_rad: f32
+    pub yaw_deg: f32
+    pub pitch_deg: f32
     pub fov_y_rad: f32
     pub aspect: f32
     pub z_near: f32
@@ -60,14 +60,14 @@ pub fn Camera.from_angles(
     let aspect = width.to_f32() / height.to_f32()
     Camera {
         position,
-        yaw_rad,
-        pitch_rad: clamp_pitch(pitch_rad),
+        yaw_deg: yaw_rad * 57.2957795f32,
+        pitch_deg: clamp_pitch(pitch_rad * 57.2957795f32),
         fov_y_rad: 1.2217305f32, // Exact Vanilla Minecraft default FOV = 70 degrees!
         aspect,
         z_near: 0.05f32, // Exact Mojang GameRenderer.PROJECTION_Z_NEAR = 0.05F
         z_far: 256.0f32,
         move_speed: 8.5f32,
-        mouse_sensitivity: 0.0025f32,
+        mouse_sensitivity: 0.5f32,
     }
 }
 
@@ -88,20 +88,20 @@ priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 priv fn clamp_pitch(p: f32) -> f32 {
-    clamp_f32(p, -1.54, 1.54)
+    clamp_f32(p, -90.0, 90.0)
 }
 
 pub fn Camera.forward(cam: Camera) -> math.Vec3 {
-    let cp = std.f32.cos(cam.pitch_rad)
-    let sp = std.f32.sin(cam.pitch_rad)
-    let sy = std.f32.sin(cam.yaw_rad)
-    let cy = std.f32.cos(cam.yaw_rad)
+    let cp = std.f32.cos(cam.pitch_rad())
+    let sp = std.f32.sin(cam.pitch_rad())
+    let sy = std.f32.sin(cam.yaw_rad())
+    let cy = std.f32.cos(cam.yaw_rad())
     math.Vec3.new(-sy * cp, -sp, cy * cp).normalize_or_zero()
 }
 
 pub fn Camera.flat_forward(cam: Camera) -> math.Vec3 {
-    let sy = std.f32.sin(cam.yaw_rad)
-    let cy = std.f32.cos(cam.yaw_rad)
+    let sy = std.f32.sin(cam.yaw_rad())
+    let cy = std.f32.cos(cam.yaw_rad())
     math.Vec3.new(-sy, 0.0, cy).normalize_or_zero()
 }
 
@@ -127,10 +127,22 @@ pub fn compute_vanilla_proj_mat_diag(fov_deg: f32, aspect: f32, z_near: f32, z_f
     (m00, m11, m22, 0.0f32)
 }
 
+/// The view turned by what the mouse moved, `mouse_sensitivity` being the option of that name.
+/// @derived net/minecraft/client/MouseHandler.turnPlayer & net/minecraft/world/entity/Entity.turn
+pub fn Camera.turn(mut cam: Camera, dx: f32, dy: f32) {
+    let s = cam.mouse_sensitivity.to_f64() * 0.6 + 0.2
+    let by = s * s * s * 8.0
+    cam.yaw_deg = cam.yaw_deg + (dx.to_f64() * by).to_f32() * 0.15f32
+    cam.pitch_deg = clamp_pitch(cam.pitch_deg + (dy.to_f64() * by).to_f32() * 0.15f32)
+}
+
+pub fn Camera.yaw_rad(cam: Camera) -> f32 { cam.yaw_deg * 0.017453292f32 }
+
+pub fn Camera.pitch_rad(cam: Camera) -> f32 { cam.pitch_deg * 0.017453292f32 }
+
 /// Applies mouse-look deltas and WASD + vertical movement over `input.dt_sec`.
 pub fn Camera.step(mut cam: Camera, input: CameraInput) {
-    cam.yaw_rad = cam.yaw_rad + input.mouse_dx * cam.mouse_sensitivity
-    cam.pitch_rad = clamp_pitch(cam.pitch_rad + input.mouse_dy * cam.mouse_sensitivity)
+    cam.turn(input.mouse_dx, input.mouse_dy)
 
     let fwd = cam.flat_forward()
     let right = cam.right()
@@ -164,12 +176,12 @@ pub fn Camera.step_sprint_fov(mut cam: Camera, sprinting: bool, dt_sec: f32) {
 
 /// Converts Mojang-native camera yaw (`0 = +Z`, `+ = clockwise`) to Minecraft protocol yaw degrees.
 pub fn Camera.to_mc_yaw_deg(cam: Camera) -> f32 {
-    cam.yaw_rad * 57.2957795f32
+    cam.yaw_deg
 }
 
 /// Converts Mojang-native camera pitch (`- = up`, `+ = down`) to Minecraft protocol pitch degrees.
 pub fn Camera.to_mc_pitch_deg(cam: Camera) -> f32 {
-    cam.pitch_rad * 57.2957795f32
+    cam.pitch_deg
 }
 
 /// The world as seen by eyes that sway with each step; the hand sways along with it.
