@@ -16,6 +16,7 @@ import { compareClouds } from "./compare-clouds";
 import { compareRainfall } from "./compare-rainfall";
 import { compareBlockEntities, compareDrawn, compareHands } from "./compare-drawn";
 import { compareLight } from "./compare-light";
+import { compareSoundEvents } from "./compare-soundevents";
 import { compareBlockSounds } from "./compare-block-sounds";
 import { comparePistons } from "./compare-pistons";
 import { compareTextures } from "./compare-textures";
@@ -30,7 +31,7 @@ import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, "block-sounds": compareBlockSounds, pistons: comparePistons, textures: compareTextures, ui: compareUi };
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, soundevents: compareSoundEvents, "block-sounds": compareBlockSounds, pistons: comparePistons, textures: compareTextures, ui: compareUi };
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
@@ -88,6 +89,18 @@ if (!Bun.isMainThread) {
   self.onmessage = async (e: MessageEvent<[string, string, string]>) => { postMessage({ ...(await scoreNumbers(...e.data)) }); };
 }
 
+/** Which sounds there are: a file of the game's that is not in its jar, fetched once from Mojang and kept beside the others. */
+async function soundsJson(): Promise<Buffer> {
+  const sha1 = "09eab141cce7550f9a74c65db0e9abbb342cf50f", at = path.join(process.env.MC_GAME ?? path.join(os.homedir(), ".mmt/game/1.21.1"), "sounds.json");
+  const right = (b: Buffer) => crypto.createHash("sha1").update(b).digest("hex") === sha1;
+  if (fs.existsSync(at)) { const kept = fs.readFileSync(at); if (right(kept)) return kept; }
+  const got = Buffer.from(await (await fetch(`https://resources.download.minecraft.net/${sha1.slice(0, 2)}/${sha1}`)).arrayBuffer());
+  if (!right(got)) throw new Error("Mojang's list of sounds did not arrive whole");
+  fs.mkdirSync(path.dirname(at), { recursive: true });
+  fs.writeFileSync(`${at}.${process.pid}`, got); fs.renameSync(`${at}.${process.pid}`, at);
+  return got;
+}
+
 /** Asks the built client one family and compares. A client that gives no answer gets every check wrong. */
 export async function scoreNumbers(exe: string, jar: string, family: string): Promise<Report> {
   const report = new Report(family);
@@ -96,6 +109,7 @@ export async function scoreNumbers(exe: string, jar: string, family: string): Pr
   try {
     const asked = path.join(dir, "asked"), answered = path.join(dir, "answered");
     fs.writeFileSync(asked, read("asked"));
+    if (family === "soundevents") fs.writeFileSync(`${asked}.sounds.json`, await soundsJson());
     const ran = await new Promise<{ failed: string | null; stderr: string }>((done) => {
       execFile(exe, ["answer", jar, family, asked, answered], { encoding: "utf8", timeout: 120_000, maxBuffer: 1 << 26, windowsHide: true }, (e, _out, stderr) => done({ failed: e ? String(e.code ?? e.signal) : null, stderr }));
     });
