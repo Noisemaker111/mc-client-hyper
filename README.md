@@ -22,4 +22,4 @@ Trunk is missing, and still expected to have:
 
 - entities.breeze event 3/light, since #325
 - framebuffer_color.hud_scoreboard_sidebar.fine_1x1_cell_min, since a merge that is being looked for
-- particles.lava level=3/amount, particles.nether_portal axis=z/place, since a merge that is being looked for
+- particles.lava level=3/amount, particles.nether_portal axis=z/place, since #402
