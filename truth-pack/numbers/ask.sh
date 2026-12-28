@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Asks vanilla 1.21.1's own code everything the scorer compares, and records its answers. Recorder only; needs no game.
 #   bash truth-pack/numbers/ask.sh            # every family
-#   bash truth-pack/numbers/ask.sh Blocks     # one: the name of its Ask*.java
+#   bash truth-pack/numbers/ask.sh Blocks     # one: the name of its Ask*.java, or Screens
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bash "$here/setup.sh"
@@ -17,16 +17,24 @@ public class GL11 {
     /** The part of the window drawn in, from its lower left, while drawing is held to one. */
     public static int[] only;
     public static void glScissor(int x, int y, int wide, int high) { only = new int[] { x, y, wide, high }; }
-    public static void glEnable(int what) {}
-    public static void glDisable(int what) { if (what == 3089) only = null; }
+    /** Whether what is drawn is mixed with what is there, and by which two rules. */
+    public static boolean mixed;
+    public static int from = 770, to = 771;
+    public static void glEnable(int what) { if (what == 3042) mixed = true; }
+    public static void glDisable(int what) { if (what == 3089) only = null; if (what == 3042) mixed = false; }
     public static void glDepthMask(boolean on) {}
     public static void glDepthFunc(int what) {}
-    public static void glBlendFunc(int from, int to) {}
+    public static void glBlendFunc(int f, int t) { from = f; to = t; }
     public static void glPolygonOffset(float a, float b) {}
     public static void glColorMask(boolean r, boolean g, boolean b, boolean a) {}
     public static void glClear(int what) {}
     public static void glBindTexture(int kind, int which) {}
     public static void glTexParameteri(int kind, int what, int to) {}
+    public static void glTexParameterf(int kind, int what, float to) {}
+    public static int glGenTextures() { return 0; }
+    public static void glPixelStorei(int what, int to) {}
+    public static void glTexImage2D(int kind, int level, int in, int wide, int high, int edge, int out, int type, java.nio.IntBuffer from) {}
+    public static void glTexSubImage2D(int kind, int level, int x, int y, int wide, int high, int out, int type, long from) {}
 }
 JAVA
 cat > "$classes/src/GL13.java" <<'JAVA'
@@ -36,13 +44,23 @@ JAVA
 cat > "$classes/src/GL14.java" <<'JAVA'
 package org.lwjgl.opengl;
 public class GL14 extends GL11 {
-    public static void glBlendFuncSeparate(int a, int b, int c, int d) {}
+    public static void glBlendFuncSeparate(int a, int b, int c, int d) { from = a; to = b; }
     public static void glBlendEquation(int how) {}
 }
 JAVA
 cat > "$classes/src/GLFW.java" <<'JAVA'
 package org.lwjgl.glfw;
-public class GLFW { /** No key is down. */ public static int glfwGetKey(long window, int key) { return 0; } }
+public class GLFW {
+    /** The keys held down. */
+    public static final java.util.Set<Integer> DOWN = new java.util.HashSet<>();
+    public static int glfwGetKey(long window, int key) { return DOWN.contains(key) ? 1 : 0; }
+    public static boolean glfwWindowShouldClose(long window) { return false; }
+    public static long glfwGetWindowMonitor(long window) { return 0; }
+    public static long glfwGetPrimaryMonitor() { return 0; }
+    /** A key's own letter, as a keyboard with American letters gives it. */
+    public static String glfwGetKeyName(int key, int code) { return key > 32 && key < 97 ? String.valueOf((char) key).toLowerCase() : null; }
+    public static void glfwSetWindowTitle(long window, CharSequence title) {}
+}
 JAVA
 cat > "$classes/src/VertexBuffer.java" <<'JAVA'
 package com.mojang.blaze3d.vertex;
@@ -62,16 +80,19 @@ JAVA
 cat > "$classes/src/BufferUploader.java" <<'JAVA'
 package com.mojang.blaze3d.vertex;
 public class BufferUploader {
-    /** Each mesh, the number of the texture it would be drawn with, the colour over the whole of it, and the part of the window it is held to. */
+    /** Each mesh, the number of the texture it would be drawn with, the colour over the whole of it, the part of the window it is held to, and the two rules it is mixed with what is there by. */
     public static final java.util.List<Object[]> KEPT = new java.util.ArrayList<>();
-    public static void drawWithShader(MeshData mesh) { KEPT.add(new Object[] { mesh, com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(0), com.mojang.blaze3d.systems.RenderSystem.getShaderColor().clone(), org.lwjgl.opengl.GL11.only }); }
+    /** Who draws it, for whoever wants to know. */
+    public static java.util.function.Supplier<Object[]> WHO = () -> new Object[2];
+    public static void drawWithShader(MeshData mesh) { Object[] who = WHO.get(); KEPT.add(new Object[] { mesh, com.mojang.blaze3d.systems.RenderSystem.getShaderTexture(0), com.mojang.blaze3d.systems.RenderSystem.getShaderColor().clone(), org.lwjgl.opengl.GL11.only, org.lwjgl.opengl.GL11.mixed ? org.lwjgl.opengl.GL11.from * 1000 + org.lwjgl.opengl.GL11.to : 0, who[0], who[1] }); }
     public static void reset() {}
 }
 JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
 javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
-for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//')}; do
+for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens}; do
+  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
-  (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "Ask$ask" "$out" 2>&1) | grep -v '^WARNING\|^$'
+  (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$out" 2>&1) | grep -v '^WARNING\|^$'
 done

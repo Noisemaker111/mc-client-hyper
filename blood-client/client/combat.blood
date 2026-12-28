@@ -90,6 +90,8 @@ pub struct CombatSyncState {
     pub title_left: i32 = 0
     pub action_bar: str = ""
     pub action_bar_left: i32 = 0
+    /// Ticks since the death screen came up.
+    pub dead_ticks: u32 = 0u32
     pub title_fade_in: i32
     pub title_stay: i32
     pub title_fade_out: i32
@@ -168,6 +170,7 @@ pub fn chat_line_alpha(age: i32) -> f32 {
 
 /// `Gui.tick` for the title and action bar timers.
 pub fn CombatSyncState.tick_titles(mut combat: CombatSyncState) {
+    if combat.player_dead { combat.dead_ticks += 1u32 } else { combat.dead_ticks = 0u32 }
     if combat.action_bar_left > 0 { combat.action_bar_left -= 1 }
     if combat.title_left > 0 {
         combat.title_left -= 1
@@ -509,6 +512,10 @@ priv fn tick_entities(mut world: VoxelWorld) {
         let eid = eids[i]
         let .Some(ent) = world.entities.lookup(eid) else { continue }
         ent.age += 1u32
+        // `LivingEntity.updateSwimAmount` & `fallFlyTicks`. `Pose.SWIMMING` is 3.
+        ent.fly_ticks = if !ent.flying { 0u16 } else if ent.fly_ticks < 1_000u16 { ent.fly_ticks + 1u16 } else { ent.fly_ticks }
+        ent.swim_amount = if ent.pose == 3u8 { std.f32.min(ent.swim_amount + 0.09f32, 1.0f32) } else { std.f32.max(ent.swim_amount - 0.09f32, 0.0f32) }
+        if ent.swim_amount > 0.0f32 { ent.swims_wet = stands_in_water(world, ent) }
         // `Slime.tick`, and `decreaseSquish` of it and of `MagmaCube`.
         let magma = ent.entity_type == ENTITY_TYPE_MAGMA_CUBE
         if magma || ent.entity_type == ENTITY_TYPE_SLIME {
@@ -938,7 +945,10 @@ pub fn apply_light_update_packet(raw: [u8], mut world: VoxelWorld) -> u64 fails 
         }
     }
 
-    if updated > 0u64 { let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz }) }
+    if updated > 0u64 {
+        let _ = world.dirty_chunks.insert(ChunkColKey { cx, cz })
+        mark_columns_around_dirty(mut world, cx, cz)
+    }
     updated
 }
 

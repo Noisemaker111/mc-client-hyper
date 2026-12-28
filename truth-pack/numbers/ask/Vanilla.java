@@ -69,6 +69,12 @@ final class Vanilla {
         }
     }
 
+    /** The game itself, that only ever does what it is asked: opening a screen runs no frame. */
+    static final class Game extends Minecraft {
+        Game() { super(null); }
+        @Override public void forceSetScreen(net.minecraft.client.gui.screens.Screen s) { setScreen(s); }
+    }
+
     static final Unsafe UNSAFE;
     static ResourceManager resources;
     static HolderLookup.Provider registries;
@@ -163,7 +169,7 @@ final class Vanilla {
         PackResources pack = (PackResources) call(ClientPackSource.class, null, "createVanillaPackSource", Path.of("/nonexistent"));
         resources = new MultiPackResourceManager(PackType.CLIENT_RESOURCES, List.of(pack));
 
-        minecraft = blank(Minecraft.class);
+        minecraft = blank(Game.class);
         set(null, Minecraft.class, "instance", minecraft);
         set(minecraft, Minecraft.class, "gameDirectory", new java.io.File("/nonexistent"));
         set(minecraft, Minecraft.class, "resourceManager", resources);

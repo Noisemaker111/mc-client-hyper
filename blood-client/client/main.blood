@@ -746,6 +746,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let (live_action, live_action_alpha) = (conn.combat.action_bar.clone(), conn.combat.action_bar_alpha())
     let live_players = tab_entries(conn.player_names_by_uuid, conn.player_status_by_uuid)
     let live_chat = std.mem.take(mut conn.chat_messages)
+    let live_dead_ticks = conn.combat.dead_ticks
     let (live_max_health, live_absorption) = (conn.combat.max_health, conn.absorption)
     let rem_crack_active = conn.remote_crack_active
     let rem_crack_bx = conn.remote_crack_bx
@@ -1031,6 +1032,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         xp_level: live_xp_lvl,
         vehicle_hearts: live_hearts, vehicle_health: live_mount_hp, jump_bar: live_jump_bar,
         chat_lines: live_chat,
+        dead_ticks: live_dead_ticks,
         title: live_title, subtitle: live_subtitle, title_alpha: live_title_alpha,
         action_bar: live_action, action_bar_alpha: live_action_alpha,
         players: live_players,
@@ -1272,6 +1274,8 @@ priv fn run_interactive_window_client(
     let anim_time_sec: f32 = 0.0f32
     let tick_accum_sec: f32 = 0.0f32
     let needle_ticks: u32 = 0u32
+    // `Gui.vignetteBrightness`: starts full, then follows the light a hundredth a tick.
+    let vignette = 1.0f32
     let jump_held_sec: f32 = 0.0f32
     let use_ticks: f32 = 0.0f32
     let cur_w = width
@@ -1323,8 +1327,7 @@ priv fn run_interactive_window_client(
             menu_scroll = 0
         } }
         if paused && st.scroll_delta != 0 {
-            menu_scroll -= st.scroll_delta * 25 / 2
-            if menu_scroll < 0 { menu_scroll = 0 }
+            menu_scroll = menu_scrolled(menu_name, menu_scroll, st.scroll_delta, (cur_h / 2u32).to_i32())
         }
         if paused && st.lmb_clicked {
             if menu_widgets(menu_name, [], (cur_w / 2u32).to_i32(), (cur_h / 2u32).to_i32(), menu_scroll, assets.registry, world.video) is .Some(widgets) {
@@ -1379,7 +1382,7 @@ priv fn run_interactive_window_client(
         cam.roll_rad = conn.combat.step_hurt_tilt(dt); cam.step_sprint_fov(phys.sprinting, dt); world.items_bob_apart = true; step_entity_lerps(mut world, dt)
         ease_axolotls(mut world, anim_time_sec * 20.0f32)
         tick_accum_sec += dt
-        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; needle_ticks += 1u32
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); conn.combat.tick_chat(conn.chat_messages.view_of()); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; needle_ticks += 1u32; vignette += (vignette_strength_at(world, cam.position) - vignette) * 0.01f32
             let ears = Ears { x: cam.position.x.to_f64(), y: cam.position.y.to_f64(), z: cam.position.z.to_f64(), right: cam.right(), up: cam.up(), ahead: cam.forward() }
             soundscape.tick(mut sounds, world, assets.registry.particle_art.facts, ears, Hearer { feet: phys.feet_pos, eye: phys.eye_pos(), game_mode: conn.game_mode, boss_music: conn.boss_bar.active && (conn.boss_bar.flags & 2u8) != 0u8 })
         }
@@ -1602,7 +1605,7 @@ priv fn run_interactive_window_client(
                 draw_menu(mut menu_mesh, menu_name, widgets.view_of(), cur_w, cur_h, st.cursor_x / 2, st.cursor_y / 2, true, assets.registry)
             }
         }
-        upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette_strength_at(world, cam.position) } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
+        upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, if world.video.fancy() { vignette } else { 0.0f32 }, assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()), menu_mesh)
 
         let live_held_id = conn.container.hotbar_item(selected_slot).item_id
         if conn.self_using_item && live_held_id == 933 {

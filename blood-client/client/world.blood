@@ -131,6 +131,12 @@ pub struct RemoteEntity {
     pub event_at: u32 = 0u32
     /// The invisible bit of `Entity`'s shared flags (0x20).
     pub invisible: bool = false
+    /// Flying an elytra (shared flag 0x80) and for how many ticks; `LivingEntity.swimAmount`, and whether it is in
+    /// water while it swims.
+    pub flying: bool = false
+    pub fly_ticks: u16 = 0u16
+    pub swim_amount: f32 = 0.0f32
+    pub swims_wet: bool = false
     /// `Slime.squish`, what it eases towards, and `wasOnGround`: a slime stretches leaving the ground and
     /// flattens landing.
     pub squish: f32 = 0.0f32
@@ -293,6 +299,8 @@ pub struct VoxelWorld {
     pub loaded_chunks: Set<ChunkColKey>
     pub dirty_chunks: Set<ChunkColKey>
     pub light_dirty_chunks: Set<ChunkColKey>
+    /// Blocks that changed since light was last worked out.
+    pub light_checks: Vec<LightCheck> = []
     pub chunk_gpu_slots: Map<ChunkColKey, ChunkGpuSlots>
     pub chunk_stats: Map<ChunkColKey, ChunkRenderStats>
     pub slot_bounds: Vec<ChunkSlotBounds>
@@ -473,6 +481,7 @@ pub fn VoxelWorld.reset_for_dimension(mut world: VoxelWorld, new_dim: u8) {
     world.loaded_chunks = Set.new()
     world.dirty_chunks = Set.new()
     world.light_dirty_chunks = Set.new()
+    world.light_checks.clear()
     world.chunk_gpu_slots = Map.new()
     world.chunk_stats = Map.new()
     world.slot_bounds.clear()
@@ -862,7 +871,9 @@ pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, st
             if is_air_state(state_id) {
                 return false
             }
-            Chunk.new_empty()
+            let fresh = Chunk.new_empty()
+            if !dim_has_skylight(world.dimension) { fresh.fill_sky = 0u8 }
+            fresh
         },
     }
 
@@ -886,7 +897,7 @@ pub fn VoxelWorld.set_block(mut world: VoxelWorld, wx: i32, wy: i32, wz: i32, st
 
     let _ = world.loaded_chunks.insert(col)
     let _ = world.dirty_chunks.insert(col)
-    let _ = world.light_dirty_chunks.insert(col)
+    world.light_checks.push(LightCheck { x: wx, y: wy, z: wz, was: prev, now: state_id })
     mark_columns_touching_dirty(mut world, cx, cz, lx, lz)
     true
 }
@@ -924,11 +935,11 @@ pub fn compute_column_lighting(mut world: VoxelWorld, col: ChunkColKey, reg: Bak
         for idx in 0u64..CHUNK_VOLUME {
             let st = sec.get_idx(idx)
             if is_air_state(st) { continue }
-            let m = reg.model_for_state(st)
-            opac_grid[base_off + idx] = m.light_opacity
-            if m.light_emission > 0u8 {
+            opac_grid[base_off + idx] = reg.light_taken(st)
+            let glow = reg.state_light(st)
+            if glow > 0u8 {
                 let ci = base_off + idx
-                blk_grid[ci] = m.light_emission
+                blk_grid[ci] = glow
                 blk_queue.push(ci.to_u32())
             }
         }
@@ -1379,6 +1390,20 @@ priv fn flush_light_dirty_columns(mut world: VoxelWorld, reg: BakedRegistry) {
     if light_cols.len() > 0u64 {
         propagate_cross_chunk_lighting(mut world, light_cols.view_of(), reg)
     }
+    world.run_light_checks(reg)
+}
+
+/// The lowest and highest section of a loaded column.
+pub fn VoxelWorld.column_span(world: VoxelWorld, cx: i32, cz: i32) -> Option<(i32, i32)> {
+    let .Some(ys) = world.column_ys.get_view(ChunkColKey { cx, cz }) else { return .None }
+    if ys.is_empty() { return .None }
+    let low = ys[0u64]
+    let high = ys[0u64]
+    for i in 1u64..ys.len() {
+        if ys[i] < low { low = ys[i] }
+        if ys[i] > high { high = ys[i] }
+    }
+    .Some((low, high))
 }
 
 /// Meshes a specific slice of chunk columns in parallel via `std.tasks.PoolTasks`,

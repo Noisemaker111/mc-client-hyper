@@ -44,6 +44,7 @@ pub fn hud_state_from_play(conn: McClientConn, world: VoxelWorld, width: u32, he
         ticks: world.anim_ticks.to_u64(),
         is_creative,
         health: conn.health,
+        dead_ticks: conn.combat.dead_ticks,
         max_health: conn.combat.max_health,
         absorption_hearts: (conn.absorption + 0.999f32).to_i64().to_i32(),
         food: conn.food,
@@ -100,9 +101,7 @@ priv fn ui_menu_after(screen: str, words: [str], acts: [UiAct], in_world: bool, 
         let act = acts[i]
         let .Some(widgets) = menu_widgets(name, words, gui_w, gui_h, scroll, reg) else { return .None }
         if act.kind == 1u8 {
-            // Half a 25-pixel row a notch.
-            scroll -= act.by * 25 / 2
-            if scroll < 0 { scroll = 0 }
+            scroll = menu_scrolled(name, scroll, act.by, gui_h)
         } else if act.kind == 0u8 {
             let (action, opens) = menu_click(widgets.view_of(), act.x, act.y)
             if action == ACTION_OPEN { name = opens; scroll = 0 }
@@ -129,7 +128,7 @@ pub fn ui_mesh(q: UiQuestion, reg: BakedRegistry) -> Option<HudMesh> {
     // In a world only the menus take clicks yet.
     let menu: str = ""
     let scroll: i32 = 0
-    if q.screen == "PauseScreen" || q.screen == "OptionsScreen" || !options_title_key(q.screen).is_empty() {
+    if q.screen == "PauseScreen" || q.screen == "OptionsScreen" || q.screen == "KeyBindsScreen" || !options_title_key(q.screen).is_empty() {
         let .Some((name, at)) = ui_menu_after(q.screen, q.words.view_of(), q.acts.view_of(), true, reg) else { return .None }
         menu = name
         scroll = at
@@ -167,7 +166,7 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
         if !conn.container.is_open() { return .None }
     } else if q.screen == "DeathScreen" {
         if !dead { return .None }
-    } else if !q.screen.is_empty() && !chat_open && q.screen != "PauseScreen" && q.screen != "OptionsScreen" && options_title_key(q.screen).is_empty() {
+    } else if !q.screen.is_empty() && !chat_open && q.screen != "PauseScreen" && q.screen != "OptionsScreen" && q.screen != "KeyBindsScreen" && options_title_key(q.screen).is_empty() {
         return .None
     }
 
@@ -199,7 +198,12 @@ priv fn ui_mesh_of_play(q: UiQuestion, mut conn: McClientConn, world: VoxelWorld
     state.cursor_x = cursor_x
     state.cursor_y = cursor_y
 
+    // `Gui.vignetteBrightness` starts full and closes a hundredth of the way to the light's each tick.
+    let target = vignette_strength_at(world, eye)
+    let gap = 1.0f32 - target
+    for _ in 0i32..q.ticks { gap *= 0.99f32 }
+    let vignette = target + gap
     let scoping = conn.self_using_item && conn.container.hotbar_item(selected).item_id == 933
     let glow = HudMesh { vertices: [], indices: [] }
-    .Some(build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette_strength_at(world, eye), reg, glow, water))
+    .Some(build_hud_with_world_overlays(move state, dead, eye_block, is_lava_state(feet_block), scoping, conn.mob_effects.icon_mask, false, q.held_key == KEY_TAB, 1.0f32, vignette, reg, glow, water))
 }

@@ -1,0 +1,131 @@
+/// The Key Binds screen: every key mapping of a new player's settings, sorted as the game sorts them.
+/// @derived net/minecraft/client/gui/screens/options/controls/KeyBindsScreen & KeyBindsList
+namespace voxel_client
+
+/// One `KeyMapping`: its action's translation key, its category's, and its default key's.
+priv struct KeyRow {
+    action: str
+    category: str
+    key: str
+}
+
+priv fn key_row(action: str, category: str, key: str) -> KeyRow {
+    KeyRow { action: action.clone(), category: category.clone(), key: key.clone() }
+}
+
+/// @derived net/minecraft/client/Options.<init>
+priv fn key_rows() -> Vec<KeyRow> {
+    let rows: Vec<KeyRow> = []
+    let movement = "key.categories.movement"
+    rows.push(key_row("key.forward", movement, "key.keyboard.w"))
+    rows.push(key_row("key.left", movement, "key.keyboard.a"))
+    rows.push(key_row("key.back", movement, "key.keyboard.s"))
+    rows.push(key_row("key.right", movement, "key.keyboard.d"))
+    rows.push(key_row("key.jump", movement, "key.keyboard.space"))
+    rows.push(key_row("key.sneak", movement, "key.keyboard.left.shift"))
+    rows.push(key_row("key.sprint", movement, "key.keyboard.left.control"))
+    let gameplay = "key.categories.gameplay"
+    rows.push(key_row("key.use", gameplay, "key.mouse.right"))
+    rows.push(key_row("key.attack", gameplay, "key.mouse.left"))
+    rows.push(key_row("key.pickItem", gameplay, "key.mouse.middle"))
+    let inventory = "key.categories.inventory"
+    rows.push(key_row("key.inventory", inventory, "key.keyboard.e"))
+    rows.push(key_row("key.swapOffhand", inventory, "key.keyboard.f"))
+    rows.push(key_row("key.drop", inventory, "key.keyboard.q"))
+    for n in 1..10 { rows.push(key_row("key.hotbar.${n}", inventory, "key.keyboard.${n}")) }
+    let creative = "key.categories.creative"
+    rows.push(key_row("key.saveToolbarActivator", creative, "key.keyboard.c"))
+    rows.push(key_row("key.loadToolbarActivator", creative, "key.keyboard.x"))
+    let multiplayer = "key.categories.multiplayer"
+    rows.push(key_row("key.chat", multiplayer, "key.keyboard.t"))
+    rows.push(key_row("key.playerlist", multiplayer, "key.keyboard.tab"))
+    rows.push(key_row("key.command", multiplayer, "key.keyboard.slash"))
+    rows.push(key_row("key.socialInteractions", multiplayer, "key.keyboard.p"))
+    let misc = "key.categories.misc"
+    rows.push(key_row("key.screenshot", misc, "key.keyboard.f2"))
+    rows.push(key_row("key.togglePerspective", misc, "key.keyboard.f5"))
+    rows.push(key_row("key.smoothCamera", misc, "key.keyboard.unknown"))
+    rows.push(key_row("key.fullscreen", misc, "key.keyboard.f11"))
+    rows.push(key_row("key.spectatorOutlines", misc, "key.keyboard.unknown"))
+    rows.push(key_row("key.advancements", misc, "key.keyboard.l"))
+    rows
+}
+
+/// The name a key's button shows. Letters and digits are named by the key itself.
+/// @derived com/mojang/blaze3d/platform/InputConstants$Key.getDisplayName
+priv fn key_label(key: str, reg: BakedRegistry) -> str {
+    let named = ui_lang(reg, key)
+    if !named.is_empty() { return named }
+    // The keys a new player's mappings use that the language file leaves unnamed.
+    let unnamed = ["w", "a", "s", "d", "e", "f", "q", "c", "x", "t", "p", "l", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    let shown = ["W", "A", "S", "D", "E", "F", "Q", "C", "X", "T", "P", "L", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    for i in 0u64..unnamed.len() { if key == "key.keyboard.${unnamed[i]}" { return shown[i].clone() } }
+    key.clone()
+}
+
+/// How far the list scrolls: 40 entries of 20 pixels in a list `gui_h - 66` tall.
+pub fn key_binds_scroll_max(gui_h: i32) -> i32 {
+    let most = 40 * 20 - (gui_h - 66 - 4)
+    if most > 0 { most } else { 0 }
+}
+
+/// The list, scrolled down by `scroll` GUI pixels, the title and the two footer buttons.
+pub fn key_binds_widgets(gui_w: i32, gui_h: i32, scroll: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    let rows = key_rows()
+    let names: Vec<str> = []
+    for i in 0u64..rows.len() { names.push(ui_lang(reg, rows[i].action)) }
+    let most = key_binds_scroll_max(gui_h)
+    let at = if scroll <= 0 { 0 } else if scroll > most { most } else { scroll }
+    let out: Vec<UiWidget> = []
+    let y = 37 - at
+    let categories = ["movement", "gameplay", "inventory", "creative", "multiplayer", "misc"]
+    for c in 0u64..categories.len() {
+        let category = "key.categories.${categories[c]}"
+        if y + 20 > 33 && y < gui_h - 33 {
+            out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: y + 6, w: gui_w, h: 9, text: ui_lang(reg, category), listed: true })
+        }
+        y += 20
+        // The category's mappings in the order of their translated names.
+        let order: Vec<u64> = []
+        for i in 0u64..rows.len() {
+            if rows[i].category != category { continue }
+            order.push(i)
+            let k = order.len() - 1u64
+            while k > 0u64 && name_before(names[i], names[order[k - 1u64]]) {
+                order[k] = order[k - 1u64]
+                k -= 1u64
+            }
+            order[k] = i
+        }
+        for n in 0u64..order.len() {
+            let i = order[n]
+            if y + 20 > 33 && y < gui_h - 33 {
+                out.push(UiWidget { kind: WIDGET_BUTTON, x: gui_w / 2 + 120, y: y - 2, w: 50, h: 20, text: ui_lang(reg, "controls.reset"), active: false, listed: true })
+                out.push(UiWidget { kind: WIDGET_BUTTON, x: gui_w / 2 + 40, y: y - 2, w: 75, h: 20, text: key_label(rows[i].key, reg), listed: true })
+                out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x: gui_w / 2 - 168, y: y + 4, w: 0, h: 9, text: names[i].clone(), listed: true })
+            }
+            y += 20
+        }
+    }
+    if most > 0 {
+        let view = gui_h - 66
+        let thumb = view * view / (40 * 20)
+        let thumb = if thumb < 32 { 32 } else if thumb > view - 8 { view - 8 } else { thumb }
+        out.push(UiWidget { kind: WIDGET_SCROLLBAR, x: gui_w / 2 + 180, y: 33 + at * (view - thumb) / most, w: 6, h: thumb, text: "" })
+    }
+    out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 12, w: gui_w, h: 9, text: ui_lang(reg, "controls.keybinds.title") })
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: gui_w / 2 - 154, y: gui_h - 26, w: 150, h: 20, text: ui_lang(reg, "controls.resetAll"), active: false })
+    out.push(UiWidget { kind: WIDGET_BUTTON, x: gui_w / 2 + 4, y: gui_h - 26, w: 150, h: 20, text: ui_lang(reg, "gui.done"), action: ACTION_DONE })
+    out
+}
+
+/// `String.compareTo` below zero.
+priv fn name_before(a: str, b: str) -> bool {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0u64..n {
+        if x[i] != y[i] { return x[i] < y[i] }
+    }
+    x.len() < y.len()
+}
