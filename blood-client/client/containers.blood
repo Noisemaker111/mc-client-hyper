@@ -168,6 +168,8 @@ pub struct ContainerScreenState {
     pub content_packets_received: u64
     pub slot_packets_received: u64
     pub data_packets_received: u64 = 0u64
+    /// `AnvilMenu.getCost`: levels the work on the anvil takes, zero for none.
+    pub anvil_cost: i16 = 0i16
     pub furnace_burn_time: i16 = 0i16
     /// The beacon's pyramid, and the powers picked: an effect's id plus one, zero for none.
     pub beacon_levels: i16 = 0i16
@@ -225,6 +227,7 @@ pub fn ContainerScreenState.new() -> ContainerScreenState {
         slot_packets_received: 0u64,
         data_packets_received: 0u64,
         furnace_burn_time: 0i16,
+        anvil_cost: 0i16,
         beacon_levels: 0i16, beacon_primary: 0i16, beacon_secondary: 0i16,
         furnace_burn_duration: 0i16,
         furnace_cook_time: 0i16,
@@ -265,6 +268,7 @@ pub fn ContainerScreenState.clone_snapshot(st: ContainerScreenState) -> Containe
         slot_packets_received: st.slot_packets_received,
         data_packets_received: st.data_packets_received,
         furnace_burn_time: st.furnace_burn_time,
+        anvil_cost: st.anvil_cost,
         beacon_levels: st.beacon_levels, beacon_primary: st.beacon_primary, beacon_secondary: st.beacon_secondary,
         furnace_burn_duration: st.furnace_burn_duration,
         furnace_cook_time: st.furnace_cook_time,
@@ -353,6 +357,7 @@ pub fn ContainerScreenState.open_server_window(
     st.hovered_slot = -1
     st.hovered_enchant_row = -1
     st.furnace_burn_time = 0i16
+    st.anvil_cost = 0i16
     st.beacon_levels = 0i16
     st.beacon_primary = 0i16
     st.beacon_secondary = 0i16
@@ -522,6 +527,10 @@ pub fn ContainerScreenState.apply_set_data(
     st.data_packets_received += 1u64
     if st.title == "__lectern__" {
         if prop == 0i16 { st.lectern_page = val.to_i32() }
+        return
+    }
+    if st.kind == CONTAINER_DYNAMIC && st.dynamic_wtype == WINDOW_TYPE_ANVIL {
+        if prop == 0i16 { st.anvil_cost = val }
         return
     }
     if st.title == "__beacon__" {
@@ -1759,7 +1768,11 @@ pub fn append_container_overlay_mesh(
         } else if st.dynamic_wtype == WINDOW_TYPE_ANVIL {
             if st.open_slots.len() == 0u64 || st.open_slots[0u64].is_empty() {
                 push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 59.0f32 * gui_scale, panel_y + 20.0f32 * gui_scale, 110.0f32 * gui_scale, 16.0f32 * gui_scale, SPRITE_ANVIL_TEXT_DIS_X, SPRITE_ANVIL_TEXT_DIS_Y, 110u32, 16u32, 1.0f32)
+            } else {
+                let (_, fx, fy, _, _) = realms_art(ART_ANVIL_FIELD)
+                push_sprite_rect(mut verts, mut inds, sw, sh, panel_x + 59.0f32 * gui_scale, panel_y + 20.0f32 * gui_scale, 110.0f32 * gui_scale, 16.0f32 * gui_scale, fx, fy, 110u32, 16u32, 1.0f32)
             }
+            append_anvil_words(mut verts, mut inds, sw, sh, gui_scale, panel_x, panel_y, st, player_xp_level, is_creative, reg)
         } else if st.dynamic_wtype == WINDOW_TYPE_BREWING_STAND {
             if st.brewing_fuel > 0i16 {
                 let raw_w = (18 * st.brewing_fuel.to_i32() + 19) / 20
@@ -1832,4 +1845,34 @@ pub fn push_window_slots(
         }
     }
     push_recipe_book(mut verts, mut inds, sw, sh, gui_scale, st, panel_x, panel_y, reg)
+}
+
+/// The name in the anvil's field, the item's own until it is typed over, with its cursor, and what the work costs.
+/// @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.slotChanged & renderLabels & net/minecraft/client/gui/components/EditBox.renderWidget
+priv fn append_anvil_words(mut verts: Vec<HudVertex>, mut inds: Vec<u32>, sw: f32, sh: f32, scale: f32, left: f32, top: f32, st: ContainerScreenState, level: i32, creative: bool, reg: BakedRegistry) {
+    let named = st.open_slots.len() > 0u64 && !st.open_slots[0u64].is_empty()
+    let name = if named { stack_hover_name(st.open_slots[0u64], reg.lang_en_us) } else { "" }
+    // The field holds 50 characters and is 103 wide.
+    let held = if name.len() > 50u64 { name[0u64..50u64].clone() } else { name }
+    let from = 0u64
+    while from < held.len() && mc_text_width(held[from..held.len()].clone(), 1.0f32, reg) > 103.0f32 {
+        from += 1u64
+        while !held.is_char_boundary(from) { from += 1u64 }
+    }
+    let shown = held[from..held.len()].clone()
+    let y = top + 24.0f32 * scale
+    push_mc_text(mut verts, mut inds, sw, sh, left + 62.0f32 * scale, y, scale, shown.clone(), 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+    push_mc_text(mut verts, mut inds, sw, sh, left + 62.0f32 * scale + mc_text_width(shown, scale, reg), y, scale, "_", 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
+    let cost = st.anvil_cost.to_i32()
+    if cost <= 0 { return }
+    let dear = cost >= 40 && !creative
+    let made = st.open_slots.len() > 2u64 && !st.open_slots[2u64].is_empty()
+    if !dear && !made { return }
+    let said = if dear { ui_lang(reg, "container.repair.expensive") } else { ui_lang(reg, "container.repair.cost").replace("%1$$s", "$cost") }
+    let red = dear || (!creative && level < cost)
+    let x = 176 - 8 - ui_text_width(said.clone(), reg) - 2
+    let back = x - 2
+    push_solid_rect(mut verts, mut inds, sw, sh, left + back.to_f32() * scale, top + 67.0f32 * scale, (168 - back).to_f32() * scale, 12.0f32 * scale, 0.0f32, 0.0f32, 0.0f32, 79.0f32 / 255.0f32)
+    let (r, g, b) = if red { (1.0f32, 96.0f32 / 255.0f32, 96.0f32 / 255.0f32) } else { (128.0f32 / 255.0f32, 1.0f32, 32.0f32 / 255.0f32) }
+    push_mc_text(mut verts, mut inds, sw, sh, left + x.to_f32() * scale, top + 69.0f32 * scale, scale, said, r, g, b, 1.0f32, true, reg)
 }
