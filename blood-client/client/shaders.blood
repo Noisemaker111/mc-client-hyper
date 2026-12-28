@@ -4,11 +4,10 @@
 namespace voxel_client
 
 pub const SHADER_SKY: u32 = 0u32
-pub const SHADER_SHADOW: u32 = 1u32
-pub const SHADER_VOXEL: u32 = 2u32
-pub const SHADER_WEATHER: u32 = 3u32
-pub const SHADER_PARTICLE: u32 = 4u32
-pub const SHADER_HUD: u32 = 5u32
+pub const SHADER_VOXEL: u32 = 1u32
+pub const SHADER_WEATHER: u32 = 2u32
+pub const SHADER_PARTICLE: u32 = 3u32
+pub const SHADER_HUD: u32 = 4u32
 
 pub const UNIT_MESH_WEATHER: u32 = 0u32
 pub const UNIT_MESH_PARTICLE: u32 = 1u32
@@ -16,10 +15,8 @@ pub const UNIT_MESH_PARTICLE: u32 = 1u32
 pub const DRAW_PASS_OPAQUE: u32 = 0u32
 pub const DRAW_PASS_CUTOUT: u32 = 1u32
 pub const DRAW_PASS_TRANSLUCENT: u32 = 2u32
-pub const DRAW_PASS_SHADOW_OPAQUE: u32 = 3u32
-pub const DRAW_PASS_SHADOW_CUTOUT: u32 = 4u32
 
-/// Shared WGSL Uniforms header used across sky, shadow, voxel, weather, and particle passes.
+/// Shared WGSL Uniforms header used across sky, voxel, weather, and particle passes.
 /// @derived net/minecraft/client/renderer/LevelRenderer & assets/minecraft/shaders/core/rendertype_solid.vsh
 priv fn wgsl_uniforms_header() -> str {
     """
@@ -237,55 +234,6 @@ fn sunrise_share(ray: vec3<f32>, towards: f32) -> f32 {
     s
 }
 
-/// Optional 2048x2048 directional sun shadow map shader (opt-in `--shadows` only).
-/// @derived net/minecraft/client/renderer/LevelRenderer & assets/minecraft/shaders/core/rendertype_cutout.fsh
-pub fn wgsl_shadow_shader() -> str {
-    let s = wgsl_uniforms_header()
-    s.push("""
-struct VIn {
-  @location(0) pos: vec3<f32>, @location(1) uv_packed: u32,
-  @location(2) packed_color: u32, @location(3) packed_tm: u32,
-};
-@vertex fn vs_shadow_opaque(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
-  return u.light_vp * vec4<f32>(pos, 1.0);
-}
-struct ShCutOut {
-  @builtin(position) clip: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) @interpolate(flat) tile_id: u32,
-  @location(2) @interpolate(flat) flags: u32,
-};
-@vertex fn vs_shadow_cutout(v: VIn) -> ShCutOut {
-  var o: ShCutOut;
-  o.clip = u.light_vp * vec4<f32>(v.pos, 1.0);
-  let d15 = (v.packed_tm >> 15u) & 1u;
-  let r16 = (v.packed_tm >> 16u) & 1u;
-  // A raw `u` steps in 4096ths of the atlas, a raw `v` in its pixels.
-  let uv_inv = select(vec2<f32>(1.0 / 2048.0), vec2<f32>(1.0 / 4096.0, 1.0 / (u.atlas_info.y * 16.0)), r16 != 0u);
-  // A raw coordinate is at most 4096, so its top bit says the entity is hurt or dying.
-  o.uv = vec2<f32>(f32(v.uv_packed & select(65535u, 32767u, r16 != 0u)), f32((v.uv_packed >> 16u) & select(65535u, 8191u, r16 != 0u))) * uv_inv;
-  o.tile_id = v.packed_tm & 4095u;
-  o.flags = ((d15 | r16) << 5u) | ((r16 & d15) << 6u);
-  return o;
-}
-@fragment fn fs_shadow_cutout(f: ShCutOut) {
-  let is_raw = (f.flags & 64u) != 0u;
-  let tx = f32(f.tile_id & 63u);
-  let ty = f32((f.tile_id >> 6u) & 31u);
-  let is_direct = (f.flags & 32u) != 0u;
-  let raw_uv = select(mix(fract(f.uv), vec2<f32>(0.5), 1.0 / 256.0), f.uv, is_direct);
-  let local = clamp(raw_uv, vec2<f32>(0.002, 0.002), vec2<f32>(0.998, 0.998));
-  let tile_uv = vec2<f32>((tx + local.x) * u.atlas_info.z, (ty + local.y) * u.atlas_info.w);
-  let final_uv = select(tile_uv, clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), is_raw);
-  let tex = textureSample(atlas_tex, atlas_samp, final_uv);
-  if (tex.a < 0.5) {
-    discard;
-  }
-}
-""")
-    s
-}
-
 /// The light map, worked out texel by texel, for every shader that lights something.
 /// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture
 priv fn wgsl_light_map() -> str {
@@ -378,8 +326,6 @@ pub fn wgsl_voxel_shader() -> str {
     s.push(wgsl_glint_function())
     s.push(wgsl_end_portal_function())
     s.push("""
-@group(0) @binding(3) var shadow_tex: texture_depth_2d;
-@group(0) @binding(4) var shadow_samp: sampler_comparison;
 struct VIn {
   @location(0) pos: vec3<f32>, @location(1) uv_packed: u32,
   @location(2) packed_color: u32, @location(3) packed_tm: u32,
@@ -500,54 +446,14 @@ fn sample_voxel_tile(f: VOut) -> vec4<f32> {
   let lo = i32(floor(lod));
   return mix(sample_mip(tx, ty, local, lo), sample_mip(tx, ty, local, min(lo + 1, 4)), fract(lod));
 }
-fn sample_sun_shadow(f: VOut) -> f32 {
-  let ndir = f.flags & 7u;
-  let sdir = normalize(u.sun_dir.xyz);
-  let n = decode_face_normal(ndir);
-  let is_cross = (ndir >= 6u) || ((f.flags & 64u) != 0u);
-  let ndotl = select(dot(n, sdir), 0.72, is_cross);
-  let n_off = select(0.052, 0.018, is_cross);
-  let biased_pos = f.world_pos + n * n_off + sdir * 0.032;
-  let lclip = u.light_vp * vec4<f32>(biased_pos, 1.0);
-  let lndc = lclip.xyz / max(lclip.w, 0.0001);
-  let suv = vec2<f32>(lndc.x * 0.5 + 0.5, 0.5 - lndc.y * 0.5);
-  let cuv = clamp(suv, vec2<f32>(0.001, 0.001), vec2<f32>(0.999, 0.999));
-  let bias = clamp(0.00055 + (1.0 - max(ndotl, 0.0)) * 0.0012, 0.0003, 0.003);
-  let ref_z = clamp(lndc.z - bias, 0.0, 1.0);
-  let texel = 1.0 / 2048.0;
-  var acc: f32 = 0.0;
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>(-texel, -texel), ref_z);
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( 0.0,   -texel), ref_z);
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( texel, -texel), ref_z);
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>(-texel,  0.0),   ref_z);
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv,                             ref_z);
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( texel,  0.0),   ref_z);
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>(-texel,  texel), ref_z);
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( 0.0,    texel), ref_z);
-  acc += textureSampleCompare(shadow_tex, shadow_samp, cuv + vec2<f32>( texel,  texel), ref_z);
-  let pcf = acc * (1.0 / 9.0);
-  let edge = max(abs(lndc.x), abs(lndc.y));
-  let in_z = step(0.0, lndc.z) * step(lndc.z, 1.0);
-  let fade = (1.0 - smoothstep(0.84, 0.98, edge)) * in_z;
-  let facing = select(smoothstep(-0.08, 0.14, ndotl), 1.0, is_cross);
-  let vis = mix(facing, pcf * facing, fade);
-  let no_sh = (f.flags & 128u) != 0u;
-  let strength = clamp(u.shadow_params.z, 0.0, 1.0);
-  return select(mix(1.0, vis, strength), 1.0, no_sh);
-}
-fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
-  var light = f.light;
-  let shadows = clamp(u.shadow_params.z, 0.0, 1.0);
-  if (shadows > 0.001 && u.fog_color.w < 0.5) {
-    light = light * mix(1.0, 0.62 + 0.38 * sun_vis, shadows * f.sky_level);
-  }
+fn shade_and_fog(rgb: vec3<f32>, f: VOut) -> vec3<f32> {
   // `OverlayTexture`'s red row, laid over the colour before the light.
   var albedo = rgb;
   if ((f.flags & 512u) != 0u) { albedo = rgb * f.tint_rgb * (178.0 / 255.0) + vec3<f32>(77.0 / 255.0, 0.0, 0.0); }
   // Its white row: seven steps from 0.35 of white to 0.75.
   let white = (f.flags >> 10u) & 7u;
   if (white != 0u && (f.flags & 512u) == 0u) { albedo = mix(albedo, vec3<f32>(1.0), 0.35 + f32(white - 1u) / 15.0); }
-  let lit = clamp(albedo * light, vec3<f32>(0.0), vec3<f32>(1.0));
+  let lit = clamp(albedo * f.light, vec3<f32>(0.0), vec3<f32>(1.0));
   let delta = f.world_pos - u.cam_pos.xyz;
   if ((f.flags & 128u) != 0u && length(delta) < 1.8) { return lit; }
   return mix(lit, u.fog_color.rgb, fog_share(fog_distance(delta), u.sun_dir.w, u.cam_pos.w));
@@ -567,11 +473,10 @@ fn cloud_colour(f: VOut) -> vec3<f32> {
     return vec4<f32>(cloud_colour(f), 1.0);
   }
   let tex = sample_voxel_tile(f);
-  let sun_vis = sample_sun_shadow(f);
   if (f.tile_id == 1u) {
     return vec4<f32>(vec3<f32>(0.05), 1.0);
   }
-  return vec4<f32>(shade_and_fog(tex.rgb, f, sun_vis), 1.0);
+  return vec4<f32>(shade_and_fog(tex.rgb, f), 1.0);
 }
 @fragment fn fs_cutout(f: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
   // Vanilla `RenderType.cutoutMipped()` enables backface culling on full-cube cutout blocks
@@ -582,12 +487,11 @@ fn cloud_colour(f: VOut) -> vec3<f32> {
     discard;
   }
   let tex = sample_voxel_tile(f);
-  let sun_vis = sample_sun_shadow(f);
   if (f.tile_id == 4088u) { return vec4<f32>(end_portal_colour(f.world_pos, f.tint_rgb), 1.0); }
   if (tex.a < 0.5) {
     discard;
   }
-  var lit = shade_and_fog(tex.rgb, f, sun_vis);
+  var lit = shade_and_fog(tex.rgb, f);
   if ((f.flags & 64u) != 0u) {
     if (f.tile_id == 4092u) { lit += glint_added(f.uv); }
     if (f.tile_id == 4091u) { lit += entity_glint_added(f.uv, vec2<f32>(64.0, 32.0), 864.0); }
@@ -601,7 +505,7 @@ fn cloud_colour(f: VOut) -> vec3<f32> {
     // `BeaconRenderer`'s glow: the beam texture at alpha 32/255, front faces only (`RenderType.beaconBeam` culls).
     if (!is_front) { discard; }
     let glow = textureSampleLevel(atlas_tex, atlas_samp, f.uv, 0.0);
-    return vec4<f32>(shade_and_fog(glow.rgb, f, 1.0), glow.a * 32.0 / 255.0);
+    return vec4<f32>(shade_and_fog(glow.rgb, f), glow.a * 32.0 / 255.0);
   }
   // `RenderType.waterMask`: a boat's patch writes depth and no colour, so water behind it is not drawn.
   if (f.tile_id == 4091u) { return vec4<f32>(0.0); }
@@ -630,11 +534,10 @@ fn cloud_colour(f: VOut) -> vec3<f32> {
     return vec4<f32>(wb_col, clamp(wb_tex.a * f.shade_ao, 0.0, 1.0));
   }
   let tex = sample_voxel_tile(f);
-  let sun_vis = sample_sun_shadow(f);
   if (f.tile_id == 0xfffffffeu) {
     return vec4<f32>(cloud_colour(f), 0.8);
   }
-  let col = shade_and_fog(tex.rgb, f, sun_vis);
+  let col = shade_and_fog(tex.rgb, f);
   // `OPACITY_TILE`: a raw quad's own opacity, which its colour has no room for.
   var alpha = tex.a;
   if ((f.flags & 64u) != 0u && f.tile_id >= 2816u && f.tile_id < 3072u) { alpha *= f32(f.tile_id - 2816u) / 255.0; }
@@ -834,92 +737,6 @@ fn laid_over(c: vec4<f32>) -> vec4<f32> {
 }
 // Another's eyes: the frame drawn so far, which stands where the atlas does, as a creeper (1), a spider (2) or an enderman (3)
 // sees it. `shaders/post/creeper.json`, `spider.json` and `invert.json`, their passes run one inside the other.
-struct SeenOut {
-  @builtin(position) clip: vec4<f32>,
-  @location(0) @interpolate(flat) kind: u32,
-};
-@vertex fn vs_seen(@builtin(vertex_index) vid: u32, @builtin(instance_index) kind: u32) -> SeenOut {
-  var o: SeenOut;
-  o.clip = vec4<f32>(f32(vid & 1u) * 4.0 - 1.0, f32(vid >> 1u) * 4.0 - 1.0, 0.0, 1.0);
-  o.kind = kind;
-  return o;
-}
-fn seen_at(uv: vec2<f32>) -> vec3<f32> {
-  let size = vec2<f32>(textureDimensions(atlas_tex));
-  let p = clamp(vec2<i32>(floor(vec2<f32>(uv.x, 1.0 - uv.y) * size)), vec2<i32>(0, 0), vec2<i32>(size) - 1);
-  return textureLoad(atlas_tex, p, 0).rgb;
-}
-// `box_blur.fsh` across and then down: two texels to a sample, and the last at half.
-fn seen_blurred(uv: vec2<f32>, radius: i32) -> vec3<f32> {
-  let step = 1.0 / vec2<f32>(textureDimensions(atlas_tex));
-  let middle = (floor(vec2<f32>(uv.x, 1.0 - uv.y) / step) + 0.5) * step;
-  let r = f32(radius);
-  var sum = vec3<f32>(0.0);
-  for (var i = 0; i <= radius; i++) {
-    let last_i = i == radius;
-    let y = select(-r + 0.5 + 2.0 * f32(i), r, last_i);
-    for (var j = 0; j <= radius; j++) {
-      let last_j = j == radius;
-      let x = select(-r + 0.5 + 2.0 * f32(j), r, last_j);
-      let weight = select(1.0, 0.5, last_i) * select(1.0, 0.5, last_j);
-      sum += textureSampleLevel(atlas_tex, atlas_samp, middle + vec2<f32>(x, y) * step, 0.0).rgb * weight;
-    }
-  }
-  return sum / ((r + 0.5) * (r + 0.5));
-}
-// `rotscale.vsh`: where in the frame an eye looks.
-fn seen_turned(uv: vec2<f32>, scale: vec2<f32>, offset: vec2<f32>, degrees: f32) -> vec2<f32> {
-  let c = cos(degrees * 0.0174532925);
-  let s = sin(degrees * 0.0174532925);
-  return vec2<f32>(uv.x * c - uv.y * s, uv.y * c + uv.x * s) * scale + offset;
-}
-fn seen_outside(at: vec2<f32>, edge: vec4<f32>) -> bool {
-  return at.x < edge.x || at.y < edge.y || at.x > edge.z || at.y > edge.w;
-}
-// `spiderclip.fsh`: one eye over what is under it, running into it towards the edge.
-fn seen_clip(under: vec3<f32>, own: vec3<f32>, at: vec2<f32>, edge: vec4<f32>, soft: vec4<f32>) -> vec3<f32> {
-  var c = own;
-  if (seen_outside(at, edge)) { c = under; }
-  if (at.x < soft.x) { c = mix(under, c, (edge.x - at.x) / (edge.x - soft.x)); }
-  if (at.y < soft.y) { c = mix(under, c, (edge.y - at.y) / (edge.y - soft.y)); }
-  if (at.x > soft.z) { c = mix(under, c, (edge.z - at.x) / (edge.z - soft.z)); }
-  if (at.y > soft.w) { c = mix(under, c, (edge.w - at.y) / (edge.w - soft.w)); }
-  return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-fn seen_eye(under: vec3<f32>, uv: vec2<f32>, scale: vec2<f32>, offset: vec2<f32>, degrees: f32, edge: vec4<f32>) -> vec3<f32> {
-  let at = seen_turned(uv, scale, offset, degrees);
-  if (seen_outside(at, edge)) { return under; }
-  return seen_clip(under, seen_blurred(at, 7), at, edge, vec4<f32>(0.31, 0.1, 0.69, 0.9));
-}
-@fragment fn fs_seen(f: SeenOut) -> @location(0) vec4<f32> {
-  let size = vec2<f32>(textureDimensions(atlas_tex));
-  let uv = vec2<f32>(f.clip.x, size.y - f.clip.y) / size;
-  if (f.kind == 1u) {
-    let cells = size / 4.0;
-    let c = seen_at((floor(uv * cells) + 0.125) / cells);
-    let grey = vec3<f32>(0.3, 0.59, 0.11);
-    let green = vec3<f32>(0.0, dot(c, grey), 0.0);
-    let luma = dot(green, grey);
-    let strong = clamp((green - luma) * 1.8 + luma, vec3<f32>(0.0), vec3<f32>(1.0));
-    let few = strong - fract(strong * 16.0) / 16.0;
-    let flat_luma = dot(few, grey);
-    return vec4<f32>(flat_luma + (few - flat_luma) * 1.5, 1.0);
-  }
-  if (f.kind == 2u) {
-    let whole = vec4<f32>(0.0, 0.0, 1.0, 1.0);
-    let narrow = vec4<f32>(0.21, 0.0, 0.79, 1.0);
-    let soft = vec4<f32>(0.1, 0.1, 0.9, 0.9);
-    let at = seen_turned(uv, vec2<f32>(1.25, 2.0), vec2<f32>(-0.125, -0.1), 0.0);
-    var c = seen_at(at);
-    if (seen_outside(at, soft)) { c = seen_clip(seen_blurred(uv, 15), c, at, whole, soft); }
-    c = seen_eye(c, uv, vec2<f32>(2.35, 4.2), vec2<f32>(-1.1, -1.5), -45.0, narrow);
-    c = seen_eye(c, uv, vec2<f32>(2.35, 4.2), vec2<f32>(0.45, -4.45), 45.0, narrow);
-    c = seen_eye(c, uv, vec2<f32>(2.35, 2.35), vec2<f32>(-0.385, -1.29), 0.0, whole);
-    c = seen_eye(c, uv, vec2<f32>(2.35, 2.35), vec2<f32>(-0.965, -1.29), 0.0, whole);
-    return vec4<f32>(c * vec3<f32>(1.0, 0.8, 0.8), 1.0);
-  }
-  return vec4<f32>(mix(seen_at(uv), 1.0 - seen_at(uv), 0.8), 1.0);
-}
 @fragment fn fs_hud_invert(f: HOut) -> @location(0) vec4<f32> {
   let sample_uv = clamp(f.uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
   let tex = textureSample(atlas_tex, atlas_samp, sample_uv);
@@ -989,7 +806,7 @@ pub fn build_particle_unit_mesh() -> (Vec<u8>, Vec<u8>) {
     (std.bytes.Bytes.into_vec(move v), std.bytes.Bytes.into_vec(move ind))
 }
 
-/// Initializes the thin `wgpu-native` host, uploads all 6 Blood-owned WGSL shaders and unit
+/// Initializes the thin `wgpu-native` host, uploads the Blood-owned WGSL shaders and unit
 /// meshes, and compiles the render pipelines.
 /// @derived net/minecraft/client/renderer/LevelRenderer
 pub fn init_wgpu_renderer(width: u32, height: u32) -> i32 needs { WgpuHost } {
@@ -999,10 +816,6 @@ pub fn init_wgpu_renderer(width: u32, height: u32) -> i32 needs { WgpuHost } {
     let s_sky = std.bytes.of_str(wgsl_sky_shader())
     let rc1 = WgpuHost.create_shader(SHADER_SKY, s_sky.view_of())
     if rc1 != 0 { return rc1 }
-
-    let s_sh = std.bytes.of_str(wgsl_shadow_shader())
-    let rc2 = WgpuHost.create_shader(SHADER_SHADOW, s_sh.view_of())
-    if rc2 != 0 { return rc2 }
 
     let s_vox = std.bytes.of_str(wgsl_voxel_shader())
     let rc3 = WgpuHost.create_shader(SHADER_VOXEL, s_vox.view_of())

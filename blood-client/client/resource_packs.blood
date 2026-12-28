@@ -309,6 +309,7 @@ priv fn is_read(kind: str) -> bool {
         "atlases" | "blockstates" | "font" | "font/include" | "lang" | "models/block" | "models/item" | "particles" | "regional_compliancies.json" | "sounds" | "sounds.json" | "texts" => true,
         "textures/block" | "textures/colormap" | "textures/entity" | "textures/environment" | "textures/font" | "textures/gui" => true,
         "textures/item" | "textures/map" | "textures/misc" | "textures/mob_effect" | "textures/models" | "textures/painting" | "textures/particle" | "textures/trims" => true,
+        "shaders/post" | "shaders/program" | "textures/effect" => true,
         _ => false,
     }
 }
@@ -324,13 +325,14 @@ pub fn pack_loads(packs: Vec<Vec<u8>>, kind: str) -> Vec<(str, str)> {
     let opts = jar_zip_options()
     let .Ok(archive) = try zip.Archive.from_bytes_with(whole.view_of(), opts) else { return out }
     let count = archive.entries().len()
+    let left_out: Set<str> = if kind.starts_with("shaders/") { effects_left_out(archive, opts) } else { Set.new() }
     for i in 0u64..count {
         let path = archive.entries()[i].path.clone()
         let parts = path.split("/")
         if parts.len() < 3u64 || parts[0u64] != "assets" || path.ends_with("/") || (kind == "lang" && path != "assets/minecraft/lang/en_us.json") { continue }
         let space = parts[1u64].clone()
         let file = path["assets/".len() + space.len() + 1u64..path.len()].clone()
-        if file != kind && !file.starts_with("${kind}/") { continue }
+        if (file != kind && !file.starts_with("${kind}/")) || (space == "minecraft" && left_out.contains(file)) { continue }
         let .Ok(plain) = try archive.bytes_at(i, opts) else { continue }
         if kind == "lang" {
             let words = words_of(plain.view_of())

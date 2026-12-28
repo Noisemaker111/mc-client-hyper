@@ -1,0 +1,90 @@
+namespace voxel_client
+
+priv fn pack_file(mut book: EffectBook, path: str, text: str) { book.files.insert(path.clone(), text.clone()) }
+
+/// The frame of a grey sky at its middle, `at` pixels from the left and top, as blue, green and red.
+priv fn seen_at(book: EffectBook, eyes: u32, mut effects: ScreenEffects, x: u64, y: u64) -> (u8, u8, u8) needs { WgpuHost } {
+    let noon = SkyMoment.clear_noon()
+    let sky = Camera.from_angles(math.Vec3.new(0.0f32, 90.0f32, 0.0f32), 0.0f32, -1.2f32, 64u32, 36u32)
+    let uni = frame_uniforms(sky, noon, frame_sky(sky, noon), 0.0f32)
+    effects.show(book, eyes, 64u32, 36u32)
+    let bgra: Vec<u8> = Vec.filled<u8>(256u64 * 36u64, 0u8)
+    if WgpuHost.render_frame(uni.view_of(), 0u32, mut bgra.items.slice_mut(0u64, bgra.len()), 256u32) != 0 { return (1u8, 2u8, 3u8) }
+    let at = 256u64 * y + x * 4u64
+    (bgra[at], bgra[at + 1u64], bgra[at + 2u64])
+}
+
+test "a pack's own effect runs as it is written, and one that cannot run leaves the picture alone" {
+    let book = EffectBook {}
+    pack_file(mut book, "shaders/post/creeper.json", r#"{"targets":["swap",{"name":"small","width":2,"height":2}],"passes":[
+        {"name":"halves","intarget":"minecraft:main","outtarget":"swap","auxtargets":[{"name":"Far","id":"minecraft:main:depth"},{"name":"Dots","id":"dots"}],"uniforms":[{"name":"Share","values":[0.5]}]},
+        {"name":"halves","intarget":"swap","outtarget":"minecraft:main","auxtargets":[{"name":"Far","id":"swap:depth"},{"name":"Dots","id":"dots"}]}]}"#)
+    pack_file(mut book, "shaders/program/halves.json", r#"{"blend":{"func":"add","srcrgb":"one","dstrgb":"zero"},"vertex":"own","fragment":"halves","samplers":[{"name":"DiffuseSampler"},{"name":"Far"},{"name":"Dots"}],
+        "uniforms":[{"name":"ProjMat","type":"matrix4x4","count":16,"values":[1.0]},{"name":"OutSize","type":"float","count":2,"values":[1.0,1.0]},{"name":"Share","type":"float","count":1,"values":[1.0]},{"name":"AuxSize1","type":"float","count":2,"values":[1.0]}]}"#)
+    pack_file(mut book, "shaders/program/own.vsh", """
+#version 150
+in vec4 Position; uniform mat4 ProjMat; uniform vec2 OutSize;
+out vec2 texCoord;
+void main() { vec4 p = ProjMat * vec4(Position.xy, 0.0, 1.0); gl_Position = vec4(p.xy, 0.2, 1.0); texCoord = Position.xy / OutSize; }
+""")
+    pack_file(mut book, "shaders/program/halves.fsh", """
+#version 150
+/* The lower half at a share of its light, the upper as it is but for red. */
+#define HALF 0.5
+uniform sampler2D DiffuseSampler, Far, Dots;
+uniform float Share;
+in vec2 texCoord;
+out vec4 fragColor;
+int count = 0;
+vec4 look(sampler2D from, vec2 at) { count++; return texture(from, at); }
+void main() {
+    vec4 c = look(DiffuseSampler, texCoord);
+    if (texCoord.y < HALF) c.rgb *= Share;
+    else c.r = 0.0;
+    c.b *= texelFetch(Dots, ivec2(1, 0), 0).g * look(Far, texCoord).r;
+    fragColor = vec4(c.rgb, count);
+}
+""")
+    book.pictures.insert("dots", (0u32, 0u32, 2u32, 2u32))
+    provide { WgpuHost } {
+        assert init_wgpu_renderer(64u32, 36u32) == 0
+        let white: Vec<u8> = Vec.filled<u8>(1_024u64, 255u8)
+        assert WgpuHost.upload_atlas(white.view_of(), 16u32, 16u32) == 0
+        let effects = ScreenEffects {}
+        let plain = seen_at(book, 0u32, mut effects, 32u64, 8u64)
+        let low = seen_at(book, 0u32, mut effects, 32u64, 28u64)
+        let upper = seen_at(book, 1u32, mut effects, 32u64, 8u64)
+        let lower = seen_at(book, 1u32, mut effects, 32u64, 28u64)
+        assert upper == (plain.0, plain.1, 0u8)
+        assert (lower.1.to_i32() * 2 - low.1.to_i32()).abs() <= 1 && (lower.2.to_i32() * 2 - low.2.to_i32()).abs() <= 1
+        // One shader that is not GLSL, and one chain that asks for a program nobody has.
+        pack_file(mut book, "shaders/post/spider.json", r#"{"targets":["swap"],"passes":[{"name":"nobody","intarget":"minecraft:main","outtarget":"swap"}]}"#)
+        assert seen_at(book, 2u32, mut effects, 32u64, 8u64) == plain
+        pack_file(mut book, "shaders/program/own.vsh", "#version 150\nin vec4 Position;\nout vec2 texCoord;\nvoid main() { gl_Position = nothing; }\n")
+        pack_file(mut book, "shaders/post/invert.json", r#"{"targets":["swap"],"passes":[{"name":"halves","intarget":"minecraft:main","outtarget":"swap"}]}"#)
+        assert seen_at(book, 3u32, mut effects, 32u64, 8u64) == plain
+        assert WgpuHost.shutdown() == 0
+    }
+}
+
+test "the game's own creeper, spider and enderman eyes run from its files" {
+    provide { std.sys.Host, WgpuHost } {
+        let .Some(jar_path) = discover_mc_1211_jar("") else { return }
+        let .Ok(raw) = try std.sys.Fs.read(jar_path) else { assert false; return }
+        let .Ok(jar) = try zip.Archive.from_bytes_with(raw.view_of(), jar_zip_options()) else { assert false; return }
+        let sheet: Vec<u8> = Vec.filled<u8>(1_024u64 * 8_192u64 * 4u64, 0u8)
+        let book = load_effects(jar, jar_zip_options(), mut zip.DecodeScratch.new(), mut Vec.new<u8>(), mut sheet.items.slice_mut(0u64, sheet.len()), mut LetterRoom {})
+        assert init_wgpu_renderer(64u32, 36u32) == 0
+        let grey: Vec<u8> = Vec.filled<u8>(1_024u64, 128u8)
+        assert WgpuHost.upload_atlas(grey.view_of(), 16u32, 16u32) == 0
+        let effects = ScreenEffects {}
+        let plain = seen_at(book, 0u32, mut effects, 32u64, 18u64)
+        // Green alone through a creeper's; reddened through a spider's; four fifths of the way to its opposite through an enderman's.
+        let creeper = seen_at(book, 1u32, mut effects, 32u64, 18u64)
+        assert creeper.0 == 0u8 && creeper.1 > 0u8 && creeper.2 == 0u8
+        assert seen_at(book, 2u32, mut effects, 32u64, 18u64).0 < plain.0
+        let turned = 204.0f32 - plain.0.to_f32() * 0.6f32
+        assert (seen_at(book, 3u32, mut effects, 32u64, 18u64).0.to_f32() - turned).abs() < 1.5f32
+        assert WgpuHost.shutdown() == 0
+    }
+}
