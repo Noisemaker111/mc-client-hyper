@@ -3,7 +3,7 @@
  * Every wrong 8x8 spot of every scene at once, what stands there, and which spots share a cause.
  *
  *   bun tools/wrong-spots.ts                     # draw what changed, score it, group every wrong spot
- *   bun tools/wrong-spots.ts --scene nether      # each wrong spot of the scenes so named
+ *   bun tools/wrong-spots.ts --scene nether,end_ # each wrong spot of the scenes so named
  *
  * One wrong spot fails a scene (`fine_1x1_cell_min`), so the scenes with one or two are the nearest
  * points, and a block wrong in twenty scenes is one cause worth twenty. Spots are in GUI pixels / 8:
@@ -359,20 +359,18 @@ exit $rc
   const every = missing.length > 100;
   const r = score(["--probe-exe", keeper, ...(every ? [] : missing.flatMap((n) => ["--scene", n]))]);
   console.log(`${r.matched} of ${r.total} checks pass${every ? "" : " in the scenes drawn now"}`);
+  const undrawn = names.filter((n) => !fs.existsSync(path.join(FRAMES, `${n}.png`)));
+  if (undrawn.length > 0) { console.error(`the client left no picture of ${undrawn.join(", ")}: run this again`); process.exit(1); }
 }
 
-const flag = (name: string) => {
-  const at = process.argv.indexOf(name);
-  return at < 0 ? undefined : process.argv[at + 1];
-};
-const only = flag("--scene");
+const only = process.argv.flatMap((a, i) => (process.argv[i - 1] === "--scene" ? a.split(",") : []));
 const rgb = (v: Rgb) => v.map(Math.round).join("/");
 const show = (s: Spot) => `${s.x},${s.y} ${s.there}${s.blank ? ", ours blank" : ""}  true ${rgb(s.truth)} ours ${rgb(s.ours)}`;
 
 const truth = JSON.parse(fs.readFileSync(path.join(REC, "stock_1_21_1_truth.json"), "utf8")).scenes;
 // The client saves no picture of the title and options menus, so the score alone speaks for those two.
-const wanted = [...recorded()].filter(([name]) => truth[name].is_world && (!only || name.includes(only)));
-if (wanted.length === 0) { console.error(`no world scene is named like ${only}`); process.exit(1); }
+const wanted = [...recorded()].filter(([name]) => truth[name].is_world && (only.length === 0 || only.some((o) => name.includes(o))));
+if (wanted.length === 0) { console.error(`no world scene is named like ${only.join(" or ")}`); process.exit(1); }
 draw(wanted.map(([name]) => name));
 const found: { name: string; total: number; bad: Spot[] }[] = [];
 for (const [name, cells] of wanted) {
@@ -395,8 +393,8 @@ const group = (title: string, key: (s: Spot) => string, least: number, most: num
   for (const [k, { n, blank, scenes }] of [...shared].filter(([, s]) => s.scenes.size >= least).sort((a, b) => b[1].scenes.size - a[1].scenes.size || b[1].n - a[1].n).slice(0, most))
     console.log(`  ${String(scenes.size).padStart(3)} scenes ${String(n).padStart(4)} spots ${String(blank).padStart(4)} blank  ${k}  ${[...scenes].slice(0, 4).join(", ")}`);
 };
-group("What stands there", (s) => s.first, 1, only ? 12 : 40);
-if (only) {
+group("What stands there", (s) => s.first, 1, only.length ? 12 : 40);
+if (only.length) {
   for (const { name, total, bad } of found) console.log(`\n${name}: ${bad.length} of ${total}\n  ${bad.map(show).join("\n  ")}`);
 } else {
   group("One spot, many scenes", (s) => `${s.x},${s.y} ${s.there.replace(/ x\d+/g, "")}`, 3, 25);
