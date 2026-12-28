@@ -16,10 +16,12 @@ if [ "$1" = compare ]; then
   set -- answers "$compare" "${3:-1}" "${4:-12000}" "${5:-60}" "${2:-$RANDOM}" whole
 fi
 [ "$1" = facts ] && set -- facts "$root/blood-client/client/movement_facts.blood"
-[ "$1" = answers ] && [ $# = 1 ] && set -- answers "$root/blood-client/client/movement_answers.blood" 200 200 40 3 hashes
-javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$root/tools/dump-movement/DumpMovement.java"
+[ "$1" = answers ] && [ $# = 1 ] && set -- answers "$root/blood-client/client/movement_answers.blood" 400 300 40 3 hashes
+javac -nowarn -Xlint:none -XDignore.symbol.file -XDenableSunApiLintControl -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$root/tools/dump-movement/DumpMovement.java"
+printf 'Premain-Class: DumpMovement$Ran\n' > "$classes/agent.txt"
+jar cfm "$classes/agent.jar" "$classes/agent.txt" -C "$classes" 'DumpMovement$Ran.class'
 # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
-(cd "$classes" && java -Xmx3g -cp "$classes:$game/client-named.jar:$game/libs/*" DumpMovement "$@" 2>&1) | grep -v '^WARNING\|^$'
+(cd "$classes" && java -Xmx3g -javaagent:"$classes/agent.jar=$root/tools/client-list/list.tsv.gz" -cp "$classes:$game/client-named.jar:$game/libs/*" DumpMovement "$@" 2>&1) | grep -v '^WARNING\|^$'
 [ -n "$compare" ] || exit 0
 # The client's own test, in a copy of it that reads all of what was asked.
 cp -r "$root/blood-client" "$classes/"
@@ -30,10 +32,18 @@ test "every place asked for" {
         let bytes = std.sys.Fs.read("$compare") catch { std.sys.IoError { .. } => [] }
         let s = Said { bytes: move bytes, at: 0u64 }
         let told = ""
-        let (places, ticks, wrong) = replay(mut s, 6u64, mut told)
-        std.sys.Stdio.eprintln("\$told\$wrong of \$places places differ, \$ticks ticks")
+        let rules: Vec<Rule> = []
+        let (places, ticks, wrong) = replay(mut s, 6u64, mut told, mut rules)
+        let proven = 0u64
+        for i in 0u64..rules.len() {
+            if rules[i].asked > 0u64 && rules[i].wrong == 0u64 { proven += 1u64 } else { told.push("\${rules[i].name}: \${rules[i].wrong} of \${rules[i].asked} places differ\n") }
+        }
+        let report = "\$told\$wrong of \$places places differ, \$ticks ticks; \$proven of \${rules.len()} rules ran and nothing differed\n"
+        std.sys.Fs.write("$classes/report.txt", std.bytes.of_str(report)) catch { std.sys.IoError { .. } => {} }
         assert wrong == 0u64
     }
 }
 BLOOD
-(cd "$classes/blood-client" && blood test --release -k "every place asked for")
+said=0; (cd "$classes/blood-client" && blood test --release -k "every place asked for") > "$classes/test.txt" 2>&1 || said=$?
+cat "$classes/report.txt" 2>/dev/null || cat "$classes/test.txt"
+exit $said
