@@ -167,6 +167,8 @@ pub fn entity_id_str_to_type(raw_id: str) -> Option<i32> {
 pub fn is_supported_mob_type(entity_type: i32) -> bool {
     entity_type == ENTITY_TYPE_CHICKEN
         || thrown_item_default(entity_type) > 0
+        || entity_type == ENTITY_TYPE_ITEM_FRAME
+        || entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME
         || entity_type == ENTITY_TYPE_COW
         || entity_type == ENTITY_TYPE_MOOSHROOM
         || entity_type == ENTITY_TYPE_END_CRYSTAL
@@ -2668,6 +2670,40 @@ pub const ITEM_ID_CROSSBOW: i32 = 1_192
 pub const TRIDENT_SHEET_X: u32 = 256u32
 pub const TRIDENT_SHEET_Y: u32 = 3_136u32
 
+/// An item frame hung in the block the server names, turned to its side of it, with what it holds under its model's
+/// `fixed` transform. A glow frame lights itself to 5 and what it holds in full.
+/// @derived net/minecraft/client/renderer/entity/ItemFrameRenderer.render
+priv fn emit_item_frame(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    if reg.frame_models.len() < 4u64 { return 0u64 }
+    let glow = ent.entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME
+    let d2r: f32 = 0.0174532925f32
+    let at = Pose4.translation(
+        floor_f32_to_i32(ent.x.to_f32()).to_f32() + 0.5f32,
+        floor_f32_to_i32(ent.y.to_f32()).to_f32() + 0.5f32,
+        floor_f32_to_i32(ent.z.to_f32()).to_f32() + 0.5f32,
+    )
+        .mul(Pose4.rot_x(ent.pitch_deg * d2r))
+        .mul(Pose4.rot_y((180.0f32 - ent.yaw_deg) * d2r))
+    let model: u64 = if glow { 2u64 } else { 0u64 }
+    let five = vanilla_light_to_u8(5.0f32)
+    let q = emit_posed_elements(mut verts, mut inds, reg, reg.frame_models[model], reg.frame_models[model + 1u64],
+        at.mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32)), sky8, if glow && five > blk8 { five } else { blk8 })
+    if ent.item_state == 0u16 { return q }
+    let (tile, block) = reg.item_visual(ent.item_state.to_i32())
+    if tile == 0u32 && block == 0u16 { return q }
+    let held = at.mul(Pose4.translation(0.0f32, 0.0f32, 0.4375f32))
+        .mul(Pose4.rot_z((ent.villager_prof & 7u8).to_f32() * 45.0f32 * d2r))
+        .mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32))
+    let sky = if glow { 255u8 } else { sky8 }
+    let lit = if glow { 255u8 } else { blk8 }
+    if tile > 0u32 {
+        let pose = held.mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+        return q + emit_item_model_generator_mesh(pose, tile, sky, lit, reg, mut verts, mut inds)
+    }
+    let pose = held.mul(Pose4.scaling(0.5f32, 0.5f32, 0.5f32)).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    q + append_posed_block_model(mut verts, mut inds, reg, block, pose, sky, lit)
+}
+
 /// The item a thrown or shot item entity shows until its metadata names another; 0 for every other type.
 /// @derived net/minecraft/world/entity/projectile/ItemSupplier.getItem
 pub fn thrown_item_default(entity_type: i32) -> i32 {
@@ -3169,6 +3205,8 @@ pub fn emit_entity_body(mut vertices: Vec<Vertex>, mut indices: Vec<u32>, world:
     let blk8 = vanilla_light_to_u8(bl.to_f32())
     if ent.entity_type == ENTITY_TYPE_ITEM {
         quads += emit_dropped_item_entity(mut vertices, mut indices, ent, reg, anim_time_sec, sky8, blk8)
+    } else if ent.entity_type == ENTITY_TYPE_ITEM_FRAME || ent.entity_type == ENTITY_TYPE_GLOW_ITEM_FRAME {
+        quads += emit_item_frame(mut vertices, mut indices, ent, reg, sky8, blk8)
     } else if thrown_item_default(ent.entity_type) > 0 {
         quads += emit_thrown_item_entity(mut vertices, mut indices, world, ent, reg, sky8, blk8)
     } else if ent.entity_type == ENTITY_TYPE_ENDER_DRAGON {

@@ -1031,6 +1031,58 @@ priv fn resolve_multipart_props_with_neighbors(
     props
 }
 
+/// The four corners of an element's face, in `FaceBakery`'s order.
+priv fn element_face_corners(el: BakedElement, fdir: u32) -> ((f32, f32, f32), (f32, f32, f32), (f32, f32, f32), (f32, f32, f32)) {
+    let x0 = el.x0; let y0 = el.y0; let z0 = el.z0
+    let x1 = el.x1; let y1 = el.y1; let z1 = el.z1
+    if fdir == 0u32 {
+        ((x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0))
+    } else if fdir == 1u32 {
+        ((x0, y0, z1), (x0, y0, z0), (x1, y0, z0), (x1, y0, z1))
+    } else if fdir == 2u32 {
+        ((x1, y1, z1), (x1, y0, z1), (x1, y0, z0), (x1, y1, z0))
+    } else if fdir == 3u32 {
+        ((x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1))
+    } else if fdir == 4u32 {
+        ((x0, y1, z1), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1))
+    } else {
+        ((x1, y1, z0), (x1, y0, z0), (x0, y0, z0), (x0, y1, z0))
+    }
+}
+
+/// A model's elements drawn by an entity renderer: carried through `pose` and lit by the entity's two lights.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer.renderModel
+pub fn emit_posed_elements(
+    mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, start: u32, count: u32, pose: Pose4, sky8: u8, blk8: u8,
+) -> u64 {
+    let quads: u64 = 0u64
+    for ei in start..start + count {
+        let el = reg.elements[ei.to_u64()]
+        let faces: [BakedFace; 6] = [el.f_up, el.f_down, el.f_east, el.f_west, el.f_south, el.f_north]
+        for fdir in 0u32..6u32 {
+            let bf = faces[fdir.to_u64()]
+            if !bf.present { continue }
+            let (v0, v1, v2, v3) = element_face_corners(el, fdir)
+            let a = rotate_local_point(el, v0.0, v0.1, v0.2); let b = rotate_local_point(el, v1.0, v1.1, v1.2)
+            let c = rotate_local_point(el, v2.0, v2.1, v2.2); let d = rotate_local_point(el, v3.0, v3.1, v3.2)
+            let p0 = pose.transform_pt(a.0, a.1, a.2); let p1 = pose.transform_pt(b.0, b.1, b.2)
+            let p2 = pose.transform_pt(c.0, c.1, c.2); let p3 = pose.transform_pt(d.0, d.1, d.2)
+            let turn = (bf.tint_mode >> 6u8) & 3u8
+            let (q0, q1, q2, q3) = if turn == 1u8 { (p3, p0, p1, p2) } else if turn == 2u8 { (p2, p3, p0, p1) } else if turn == 3u8 { (p1, p2, p3, p0) } else { (p0, p1, p2, p3) }
+            let light = vanilla_entity_mix_light_f32(p0, p1, p2)
+            push_lit_quad(mut verts, mut inds, q0, q1, q2, q3, bf.u0, bf.v0, bf.u1, bf.v1, bf.tile_id, 6u32, PASS_CUTOUT, true, false,
+                255u8, 255u8, 255u8, 3u8, 3u8, 3u8, 3u8, sky8, sky8, sky8, sky8, blk8, blk8, blk8, blk8)
+            for k in verts.len() - 4u64..verts.len() {
+                let v = verts[k]
+                v.packed_color = pack_vertex_color(255u8, 255u8, 255u8, light)
+                verts[k] = v
+            }
+            quads += 1u64
+        }
+    }
+    quads
+}
+
 /// Emits one Mojang JSON `BakedElement` cuboid with full element-level & blockstate `(x, y)`
 /// 3D rotations, rotated culling/lighting normals, and smooth 3x3 biome tinting!
 /// @derived net/minecraft/client/renderer/block/model/FaceBakery.bakeQuad & net/minecraft/world/level/block/IronBarsBlock.skipRendering
@@ -1124,49 +1176,11 @@ priv fn emit_baked_element(
             blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, tm_low)
         }
 
-        let (p0, p1, p2, p3) = if fdir == 0u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
-            )
-        } else if fdir == 1u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
-            )
-        } else if fdir == 2u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
-            )
-        } else if fdir == 3u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
-            )
-        } else if fdir == 4u32 {
-            (
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z1),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z1),
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z1),
-            )
-        } else {
-            (
-                transform_elem_pt(el, wx, wy, wz, x1, y1, z0),
-                transform_elem_pt(el, wx, wy, wz, x1, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y0, z0),
-                transform_elem_pt(el, wx, wy, wz, x0, y1, z0),
-            )
-        }
+        let (v0, v1, v2, v3) = element_face_corners(el, fdir)
+        let p0 = transform_elem_pt(el, wx, wy, wz, v0.0, v0.1, v0.2)
+        let p1 = transform_elem_pt(el, wx, wy, wz, v1.0, v1.1, v1.2)
+        let p2 = transform_elem_pt(el, wx, wy, wz, v2.0, v2.1, v2.2)
+        let p3 = transform_elem_pt(el, wx, wy, wz, v3.0, v3.1, v3.2)
 
         let (q0, q1, q2, q3, uv0, uv1, uv2, uv3) = if (el.rot_axis & 0x40u8) != 0u8 && (el.bs_rot_x != 0 || el.bs_rot_y != 0) && uv_rot == 0u8 {
             (
