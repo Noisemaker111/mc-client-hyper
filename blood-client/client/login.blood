@@ -146,23 +146,59 @@ pub fn login_hello(username: str, account: Account) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// How the player has the client set, as a server is told it.
+/// @derived net/minecraft/server/level/ClientInformation & net/minecraft/client/Options.buildPlayerInformation
+pub struct ClientSettings {
+    pub language: str = "en_us"
+    pub view_distance: u8 = 12u8
+    /// 0 shows chat in full, 1 commands only, 2 none.
+    pub chat_visibility: i32 = 0
+    pub chat_colors: bool = true
+    /// One bit for each part of the skin's outer layer.
+    pub skin_parts: u8 = 0x7fu8
+    pub right_handed: bool = true
+    pub listed: bool = true
+}
+
+/// The settings `options.txt` holds, each as a new player has it where no line says.
+pub fn ClientSettings.from_lines(lines: [str]) -> ClientSettings {
+    let set = ClientSettings {}
+    if setting_value(lines, "lang") is .Some(v) { set.language = v.clone() }
+    set.view_distance = setting_number(lines, "renderDistance", 12.0f32).to_u32().to_u8()
+    set.chat_visibility = setting_number(lines, "chatVisibility", 0.0f32).to_i32()
+    if setting_value(lines, "chatColors") is .Some(v) { set.chat_colors = v != "false" }
+    let parts: [str; 7] = ["cape", "jacket", "left_sleeve", "right_sleeve", "left_pants_leg", "right_pants_leg", "hat"]
+    for i in 0u64..7u64 {
+        if setting_value(lines, "modelPart_${parts[i]}") is .Some(v) && v == "false" { set.skin_parts = set.skin_parts & (0x7fu8 ^ (1u8 << i.to_u32().to_u8())) }
+    }
+    if setting_value(lines, "mainHand") is .Some(v) { set.right_handed = v != "\"left\"" }
+    if setting_value(lines, "allowServerListing") is .Some(v) { set.listed = v != "false" }
+    set
+}
+
+/// The body of the client information packet, the same in configuration and in play.
+/// @derived net/minecraft/server/level/ClientInformation.write
+pub fn client_information_body(said: ClientSettings) -> Vec<u8> {
+    let set = std.bytes.Bytes.with_capacity(32u64)
+    mc_write_string(mut set, said.language.clone())
+    set.push_byte(said.view_distance)
+    mc_write_varint(mut set, said.chat_visibility)
+    mc_write_bool(mut set, said.chat_colors)
+    set.push_byte(said.skin_parts)
+    mc_write_varint(mut set, if said.right_handed { 1 } else { 0 })
+    mc_write_bool(mut set, false) // no text filtering
+    mc_write_bool(mut set, said.listed)
+    std.bytes.Bytes.into_vec(move set)
+}
+
 /// What is sent once the server says the login took: the acknowledgement, the client's brand and how it is set.
-/// @derived net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl.handleGameProfile & net/minecraft/server/level/ClientInformation.write
+/// @derived net/minecraft/client/multiplayer/ClientHandshakePacketListenerImpl.handleGameProfile
 pub fn login_joined(view_distance: u8) -> Vec<LoginPacket> {
     let brand = std.bytes.Bytes.with_capacity(32u64)
     mc_write_string(mut brand, "minecraft:brand")
     mc_write_string(mut brand, "vanilla")
-    let set = std.bytes.Bytes.with_capacity(32u64)
-    mc_write_string(mut set, "en_us")
-    set.push_byte(view_distance)
-    mc_write_varint(mut set, 0) // chat shown in full
-    mc_write_bool(mut set, true) // chat colours
-    set.push_byte(0x7fu8) // every skin part
-    mc_write_varint(mut set, 1) // right handed
-    mc_write_bool(mut set, false) // no text filtering
-    mc_write_bool(mut set, true) // listed to others
     let none: Vec<u8> = []
-    [LoginPacket { id: 0x03, body: none }, LoginPacket { id: 0x02, body: std.bytes.Bytes.into_vec(move brand) }, LoginPacket { id: 0x00, body: std.bytes.Bytes.into_vec(move set) }]
+    [LoginPacket { id: 0x03, body: none }, LoginPacket { id: 0x02, body: std.bytes.Bytes.into_vec(move brand) }, LoginPacket { id: 0x00, body: client_information_body(ClientSettings { view_distance }) }]
 }
 
 /// What the client does about a cookie or transfer packet.
