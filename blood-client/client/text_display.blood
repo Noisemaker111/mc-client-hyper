@@ -36,7 +36,7 @@ priv fn push_text_line(mut mesh: ChunkMesh, plane: Pose4, text: str, left: f32, 
     let line: [u8] = text
     let x = left
     let ink = 0xffffffu32
-    let bold = false; let italic = false; let under = false; let struck = false
+    let bold = false; let italic = false; let under = false; let struck = false; let font = DEFAULT_FONT
     let k: u64 = 0u64
     while k < line.len() {
         let (letter, next) = letter_at(line, k)
@@ -50,35 +50,26 @@ priv fn push_text_line(mut mesh: ChunkMesh, plane: Pose4, text: str, left: f32, 
             }
             let code = line[next]
             if code == 108u8 { bold = true } else if code == 109u8 { struck = true } else if code == 110u8 { under = true }
-            else if code == 111u8 { italic = true } else if code == 114u8 { ink = 0xffffffu32; bold = false; italic = false; under = false; struck = false }
-            let (_, past) = letter_at(line, next)
+            else if code == 111u8 { italic = true } else if code == 114u8 { ink = 0xffffffu32; bold = false; italic = false; under = false; struck = false; font = DEFAULT_FONT }
+            let (named, past) = letter_at(line, next)
+            if font_named(named) is .Some(mark) { font = mark }
             k = past
             continue
         }
         let shade = if dim { (ink & 0xfcfcfcu32) >> 2u32 } else { ink }
-        let adv = reg.letter_advance(letter)
-        let (u, v, w, h, up) = if letter > 32u32 && letter < 128u32 {
-            let wide = if adv > 1u32 { adv - 1u32 } else { 1u32 }
-            (SPRITE_FONT_ASCII_X + (letter & 15u32) * 8u32, SPRITE_FONT_ASCII_Y + (letter >> 4u32) * 8u32, if wide > 8u32 { 8u32 } else { wide }, 8u32, 7i32)
-        } else if letter >= 128u32 && find_glyph(reg.font_glyphs.view_of(), letter) is .Some(glyph) {
-            // Vanilla's quad ends where the letter's ink does.
-            let inked = if glyph.advance > 1u32 && glyph.advance - 1u32 < glyph.w { glyph.advance - 1u32 } else { glyph.w }
-            (glyph.x, glyph.y, inked, glyph.h, glyph.ascent)
-        } else {
-            (0u32, 0u32, 0u32, 0u32, 7i32)
-        }
-        if w > 0u32 {
-            let rise = (7 - up).to_f32()
+        let glyph = reg.letter(font, letter)
+        if glyph.w > 0u32 {
+            let rise = (7 - glyph.ascent).to_f32()
             let lean_top = if italic { 1.0f32 - 0.25f32 * rise } else { 0.0f32 }
-            let lean_foot = if italic { lean_top - 0.25f32 * h.to_f32() } else { 0.0f32 }
+            let lean_foot = if italic { lean_top - 0.25f32 * glyph.tall } else { 0.0f32 }
             // Bold is each letter drawn again a pixel along.
             for p in 0u64..(if bold { 2u64 } else { 1u64 }) {
                 let from = x + p.to_u32().to_f32()
-                push_text_quad(mut mesh, plane, from, top + rise, from + w.to_f32(), top + rise + h.to_f32(), lean_top, lean_foot, z,
-                    u.to_f32(), v.to_f32(), w.to_f32(), h.to_f32(), shade, alpha, sky8, blk8)
+                push_text_quad(mut mesh, plane, from, top + rise, from + glyph.w.to_f32() * glyph.scale(), top + rise + glyph.tall, lean_top, lean_foot, z,
+                    glyph.x.to_f32(), glyph.y.to_f32(), glyph.w.to_f32(), glyph.h.to_f32(), shade, alpha, sky8, blk8)
             }
         }
-        let wide = (if bold { adv + 1u32 } else { adv }).to_f32()
+        let wide = if bold { glyph.advance + 1.0f32 } else { glyph.advance }
         if struck { push_text_rule(mut mesh, plane, x - 1.0f32, top + 3.5f32, x + wide, z + 0.01f32, shade, alpha, sky8, blk8) }
         if under { push_text_rule(mut mesh, plane, x - 1.0f32, top + 8.0f32, x + wide, z + 0.01f32, shade, alpha, sky8, blk8) }
         x += wide

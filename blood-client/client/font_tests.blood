@@ -1,0 +1,98 @@
+/// Fonts of the game and of packs, and the styles of a component's words.
+namespace voxel_client
+
+priv const GAME_LIST: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"},{\"type\":\"bitmap\",\"file\":\"minecraft:font/plain.png\",\"ascent\":7,\"chars\":[\"\\u0000\\u00e9\"]}]}"
+priv const SPACES: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}}]}"
+priv const PACK_LIST: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uf801\":-8.5}},{\"type\":\"bitmap\",\"file\":\"a_pack:gui/icons.png\",\"height\":32,\"ascent\":20,\"chars\":[\"\\ue001\\ud83d\\ude00\"]},{\"type\":\"bitmap\",\"file\":\"a_pack:gui/icons.png\",\"ascent\":7,\"chars\":[\"\\u00e9\\u0041\"],\"filter\":{\"uniform\":true}}]}"
+priv const NAMED_LIST: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:default\"},{\"type\":\"bitmap\",\"file\":\"a_pack:gui/icons.png\",\"height\":16,\"ascent\":7,\"chars\":[\"AB\"]}]}"
+priv const TOO_HIGH: str = "{\"providers\":[{\"type\":\"bitmap\",\"file\":\"a_pack:gui/icons.png\",\"height\":8,\"ascent\":9,\"chars\":[\"\\u00e9\"]}]}"
+
+priv fn font_pack(files: [(str, str)], picture: str) -> Vec<u8> {
+    let pack = zip.Archive.new()
+    let _ = try pack.put("pack.mcmeta", std.bytes.of_str("{\"pack\":{\"pack_format\":34,\"description\":\"a\"}}"), .Stored)
+    for i in 0u64..files.len() { let _ = try pack.put(files[i].0, std.bytes.of_str(files[i].1), .Stored) }
+    let _ = try pack.put(picture, make_test_png(32u32, 16u32, 200u8, 40u8, 10u8, 255u8).view_of(), .Stored)
+    pack.to_bytes()
+}
+
+test "a pack's letters, spaces and fonts of its own are added to the game's, whatever their size" {
+    let base = zip.Archive.new()
+    let _ = try base.put("assets/minecraft/font/default.json", std.bytes.of_str(GAME_LIST), .Stored)
+    let _ = try base.put("assets/minecraft/font/include/space.json", std.bytes.of_str(SPACES), .Stored)
+    let _ = try base.put("assets/minecraft/textures/font/plain.png", make_test_png(16u32, 8u32, 255u8, 255u8, 255u8, 255u8).view_of(), .Stored)
+    let packs: Vec<Vec<u8>> = [
+        font_pack([("assets/minecraft/font/default.json", PACK_LIST), ("assets/a_pack/font/big.json", NAMED_LIST)], "assets/a_pack/textures/gui/icons.png"),
+        font_pack([("assets/minecraft/font/default.json", TOO_HIGH)], "assets/b_pack/textures/other.png"),
+    ]
+    let whole = stacked_packs(base.to_bytes().view_of(), packs.view_of()) ?? []
+    let .Ok(jar) = try zip.Archive.from_bytes_with(whole.view_of(), jar_zip_options()) else { assert false; return }
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let sheet: Vec<u8> = Vec.filled<u8>(ATLAS_WIDTH.to_u64() * ATLAS_HEIGHT.to_u64() * 4u64, 0u8)
+    let reg = make_minimal_physics_registry()
+    reg.fonts = load_fonts(jar, jar_zip_options(), mut scratch, mut buf, mut sheet.items.slice_mut(0u64, sheet.len()))
+    // Sixteen pixels drawn as thirty-two, twenty of them over the baseline.
+    let icon = reg.letter(DEFAULT_FONT, 0xe001u32)
+    assert icon.w == 16u32 && icon.h == 16u32 && icon.tall == 32.0f32 && icon.ascent == 20 && icon.advance == 33.0f32 && icon.scale() == 2.0f32
+    let at = (icon.y.to_u64() * ATLAS_WIDTH.to_u64() + icon.x.to_u64()) * 4u64
+    assert icon.y >= LETTERS_Y && sheet[at] == 200u8 && sheet[at + 3u64] == 255u8
+    assert reg.letter(DEFAULT_FONT, 0x1_f600u32).x > icon.x
+    // The game's own letter stands: the pack's is for another setting, the upper pack's list is not a valid one.
+    assert reg.letter(DEFAULT_FONT, 0xe9u32).advance == 9.0f32 && reg.letter(DEFAULT_FONT, 0xe9u32).tall == 8.0f32
+    assert mc_text_width("é\u{f801}é", 1.0f32, reg) == 10.0f32
+    // A font by its name, with the default one's letters in it, and the box for what it has not.
+    let big = font_code(font_mark("a_pack:big"))
+    assert reg.letter(font_mark("a_pack:big"), 65u32).tall == 16.0f32 && reg.letter(font_mark("a_pack:big"), 0xe001u32).tall == 32.0f32
+    assert reg.letter(font_mark("a_pack:big"), 67u32).y == LETTERS_Y && reg.letter(font_mark("a_pack:none"), 65u32).advance == 6.0f32
+    assert mc_text_width("${big}A§cA§rA", 1.0f32, reg) == 34.0f32 + reg.letter(DEFAULT_FONT, 65u32).advance
+    let verts: Vec<HudVertex> = []
+    let inds: Vec<u32> = []
+    push_mc_text(mut verts, mut inds, 200.0f32, 200.0f32, 10.0f32, 50.0f32, 1.0f32, "\u{e001}", 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
+    assert verts.len() == 4u64 && ((verts[0u64].y - verts[1u64].y).abs() - 0.32f32).abs() < 0.0001f32 && ((1.0f32 - verts[0u64].y) * 100.0f32 - 37.0f32).abs() < 0.001f32
+    // A line broken in a font goes on in it, whatever colour came between.
+    let lines = wrap_text("${big}AA AA §cAA AA", 40, false, reg)
+    assert lines.len() == 4u64 && lines[1u64] == "${big}AA" && lines[3u64] == "${big}§cAA"
+}
+
+priv fn nbt_word(mut out: Vec<u8>, kind: u8, name: str) {
+    out.push(kind); out.push(0u8); out.push(name.len().to_u8())
+    let raw: [u8] = name
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+}
+
+priv fn nbt_said(mut out: Vec<u8>, name: str, said: str) {
+    nbt_word(mut out, 8u8, name)
+    out.push(0u8); out.push(said.len().to_u8())
+    let raw: [u8] = said
+    for i in 0u64..raw.len() { out.push(raw[i]) }
+}
+
+test "each piece of a component is in its own style over its parent's, and the next is not in it" {
+    // {color: gold, bold, text: "a", extra: [{color: red, font: a_pack:big, text: "b"}, {bold: false, text: "c"}, {"": "d"}]}
+    let raw: Vec<u8> = [10u8]
+    nbt_said(mut raw, "color", "gold")
+    nbt_word(mut raw, 1u8, "bold"); raw.push(1u8)
+    nbt_said(mut raw, "text", "a")
+    nbt_word(mut raw, 9u8, "extra")
+    for b in [10u8, 0u8, 0u8, 0u8, 3u8] { raw.push(b) }
+    nbt_said(mut raw, "color", "red"); nbt_said(mut raw, "font", "a_pack:big"); nbt_said(mut raw, "text", "b"); raw.push(0u8)
+    nbt_word(mut raw, 1u8, "bold"); raw.push(0u8); nbt_said(mut raw, "text", "c"); raw.push(0u8)
+    nbt_said(mut raw, "", "d"); raw.push(0u8)
+    raw.push(0u8)
+    let .Ok((said, end)) = try extract_network_nbt_text(raw.view_of(), 0u64) else { assert false; return }
+    assert end == raw.len()
+    assert said == "§6§la§c§l${font_code(font_mark("a_pack:big"))}b§r§6c§ld"
+}
+
+test "the game's own fonts are read whole" {
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let reg = assets.registry
+            // `é` from the accented sheet, `Ж` from the European one, the enchanting table's alphabet, and the plain letters where they were.
+            assert reg.letter(DEFAULT_FONT, 0xe9u32).tall == 12.0f32 && reg.letter(DEFAULT_FONT, 0x416u32).advance == 8.0f32
+            assert reg.fonts.plain.len() > 1_500u64 && reg.fonts.plain[0u64].code >= 128u32
+            assert reg.letter(font_mark("alt"), 97u32).y >= LETTERS_Y
+        }
+    }
+}
