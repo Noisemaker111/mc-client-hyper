@@ -2,9 +2,6 @@
 /// @derived net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen & SignEditScreen & HangingSignEditScreen
 namespace voxel_client
 
-/// The woods signs are made of, in the atlas' order.
-pub const SIGN_WOODS: str = "oak spruce birch acacia cherry jungle dark_oak crimson warped mangrove bamboo"
-
 /// The sign the server has asked the player to write on.
 pub struct SignEdit {
     pub x: i32
@@ -26,10 +23,9 @@ pub fn SignEdit.screen(sign: SignEdit) -> str { if sign.hanging { "HangingSignEd
 /// `SignText`'s colour in the editor: the dye's, at two fifths unless it glows.
 /// @derived net/minecraft/world/item/DyeColor.getTextColor & net/minecraft/client/renderer/blockentity/SignRenderer.getDarkColor
 priv fn text_colour(dye: str, glows: bool) -> u32 {
-    let names = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
     let colours: [u32; 16] = [0xffffffu32, 0xff681fu32, 0xff00ffu32, 0x9ac0cdu32, 0xffff00u32, 0xbfff00u32, 0xff69b4u32, 0x808080u32, 0xd3d3d3u32, 0x00ffffu32, 0xa020f0u32, 0x0000ffu32, 0x8b4513u32, 0x00ff00u32, 0xff0000u32, 0x000000u32]
     for i in 0u64..16u64 {
-        if names[i] != dye { continue }
+        if DYE_NAMES[i] != dye { continue }
         let c = colours[i]
         if glows { return c }
         return ((((c >> 16u32) * 2u32) / 5u32) << 16u32) | (((((c >> 8u32) & 255u32) * 2u32) / 5u32) << 8u32) | (((c & 255u32) * 2u32) / 5u32)
@@ -63,11 +59,10 @@ priv fn line_words(saved: str) -> str {
 pub fn SignEdit.of(world: VoxelWorld, x: i32, y: i32, z: i32, front: bool) -> SignEdit {
     let (block, _) = vanilla_state_to_name_and_variant(world.get_block(x, y, z))
     let wood = "oak"
-    let woods = SIGN_WOODS.split(" ")
     // The longest that fits, so dark oak is not taken for oak.
-    for i in 0u64..woods.len() { if block.starts_with("${woods[i]}_") { wood = woods[i].clone() } }
+    for i in 0u64..11u64 { if block.starts_with("${SIGN_WOODS[i]}_") { wood = SIGN_WOODS[i].clone() } }
     let sign = SignEdit { x, y, z, front, hanging: block.ends_with("_hanging_sign"), wood, lines: ["", "", "", ""], line: 0u64, colour: 0u32 }
-    let key = mc_pack_block_pos_1211(x, y, z).to_u64()
+    let key = mc_pack_block_pos_1211(x, y, z)
     if world.block_entities.lookup(key) is .Some(held) {
         let said = if front { held.sign_front.clone() } else { held.sign_back.clone() }
         for i in 0u64..said.len() { if i < 4u64 { sign.lines[i] = line_words(said[i]) } }
@@ -110,9 +105,8 @@ pub fn sign_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedR
     if !is_sign_screen(name) { return .None }
     let hanging = name == "HangingSignEditScreen"
     let told = words.len() == 7u64
-    let woods = SIGN_WOODS.split(" ")
     let wood: i32 = 0
-    if told { for i in 0u64..woods.len() { if woods[i] == words[0u64] { wood = i.to_u32().to_i32() } } }
+    if told { for i in 0u64..11u64 { if SIGN_WOODS[i] == words[0u64] { wood = i.to_u32().to_i32() } } }
     let line: u64 = 0u64
     let colour: u32 = 0u32
     if told {
@@ -127,9 +121,40 @@ pub fn sign_widgets(name: str, words: [str], gui_w: i32, gui_h: i32, reg: BakedR
     for i in 0u64..4u64 {
         let text = if told { words[i + 1u64].clone() } else { "" }
         let row = i.to_u32().to_i32()
-        out.push(UiWidget { kind: WIDGET_SIGN_LINE, x: cx, y: row, w: 0, h: if hanging { 1 } else { 0 }, text: text.clone(), active: false, colour, value: if i == line { 1.0f32 } else { 0.0f32 } })
+        out.push(UiWidget { kind: WIDGET_SIGN_LINE, x: cx, y: row, w: if hanging && told { 9 } else { 10 }, h: if hanging { 1 } else { 0 }, text: text.clone(), active: false, colour, value: if i == line { 1.0f32 } else { 0.0f32 } })
     }
     .Some(out)
+}
+
+priv fn SignEdit.duplicate(sign: SignEdit) -> SignEdit {
+    let lines: Vec<str> = []
+    for i in 0u64..sign.lines.len() { lines.push(sign.lines[i].clone()) }
+    SignEdit { x: sign.x, y: sign.y, z: sign.z, front: sign.front, hanging: sign.hanging, wood: sign.wood.clone(), lines, line: sign.line, colour: sign.colour }
+}
+
+/// Types the window's key bytes into the sign being edited. `true` once Escape closes it.
+pub fn McClientConn.type_on_sign(mut conn: McClientConn, bytes: [u8], reg: BakedRegistry) -> bool {
+    let closed = false
+    let next: Option<SignEdit> = .None
+    if conn.sign_edit is .Some(sign) {
+        let typed = sign.duplicate()
+        closed = typed.type_bytes(bytes, reg)
+        next = .Some(typed)
+    }
+    conn.sign_edit = next
+    closed
+}
+
+/// The screen of the sign being edited, or "".
+pub fn McClientConn.sign_screen(conn: McClientConn) -> str {
+    if conn.sign_edit is .Some(sign) { return sign.screen() }
+    ""
+}
+
+/// The words `sign_widgets` draws the sign being edited from, or none.
+pub fn McClientConn.sign_words(conn: McClientConn) -> Vec<str> {
+    if conn.sign_edit is .Some(sign) { return sign.words() }
+    []
 }
 
 /// The words `sign_widgets` draws this sign from.

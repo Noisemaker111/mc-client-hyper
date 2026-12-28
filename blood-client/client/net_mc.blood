@@ -208,6 +208,8 @@ pub linear struct McClientConn {
     pub boss_bar: BossBarState
     pub scoreboard: Scoreboard
     pub mob_effects: MobEffectsState
+    /// The hand whose book the server has just asked to be shown, or -1.
+    pub open_book_hand: i32 = -1
     /// The sign the server has asked the player to write on.
     pub sign_edit: Option<SignEdit> = .None
     pub rain_level: f32
@@ -3587,10 +3589,11 @@ pub fn build_container_button_click_payload(window_id: u8, button_id: u8) -> Vec
 /// Sends what has been written on the sign being edited, and stops editing it.
 /// @derived net/minecraft/client/gui/screens/inventory/AbstractSignEditScreen.removed
 pub fn McClientConn.send_sign_edit(mut conn: McClientConn) -> bool needs { std.sys.Net } {
-    let .Some(sign) = conn.sign_edit else { return true }
+    let p: Vec<u8> = []
+    if conn.sign_edit is .Some(sign) { p = build_sign_update_payload(sign.x, sign.y, sign.z, sign.front, sign.lines[0u64].clone(), sign.lines[1u64].clone(), sign.lines[2u64].clone(), sign.lines[3u64].clone()) }
+    if p.is_empty() { return true }
     conn.sign_edit = .None
     if conn.phase != ClientPhase.Play { return false }
-    let p = build_sign_update_payload(sign.x, sign.y, sign.z, sign.front, sign.lines[0u64].clone(), sign.lines[1u64].clone(), sign.lines[2u64].clone(), sign.lines[3u64].clone())
     queue_packet(mut conn.tx, C2S_SIGN_UPDATE, p.view_of(), conn.threshold, mut conn.packets_out)
     flush_tx_nonblocking(conn.fd, mut conn.tx)
 }
@@ -3789,6 +3792,9 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.container.merchant_xp = vxp
         conn.container.merchant_offers = offers_vec
         let _ = apply_screen_sync_packet(packet_id, raw, mut conn.combat, mut conn.chat_messages)
+    } else if packet_id == S2C_OPEN_BOOK {
+        // The hand holding the book to read: 0 main, 1 off.
+        if (try mc_read_varint(raw, 0u64)) is .Ok((hand, _end)) { conn.open_book_hand = hand }
     } else if packet_id == S2C_OPEN_SIGN_EDITOR {
         if (try mc_read_i64_be(raw, 0u64)) is .Ok((packed, at)) {
             let (x, y, z) = mc_unpack_block_pos_1211(packed.to_u64())
@@ -3808,15 +3814,12 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         if (try decode_container_set_content_packet(raw)) is .Ok((wid, st_id, slots, carried)) {
             conn.container.apply_set_content(wid, st_id, slots.view_of(), carried)
             if wid == 0u8 { conn.container.has_server_inventory = true }
-            if conn.container.title == "__lectern__" {
-                let p0 = extract_written_book_page0(raw)
-                if !p0.is_empty() { conn.container.lectern_book_page = p0 }
-            }
+            conn.container.apply_content_books(wid, raw)
         }
     } else if packet_id == S2C_CONTAINER_SET_DATA {
         if (try decode_container_set_data_packet(raw)) is .Ok((wid, prop, val)) { conn.container.apply_set_data(wid, prop, val) }
     } else if packet_id == S2C_CONTAINER_SET_SLOT {
-        if (try decode_container_set_slot_packet(raw)) is .Ok((wid, st_id, sidx, item)) { conn.container.apply_set_slot(wid, st_id, sidx, item) }
+        if (try decode_container_set_slot_packet(raw)) is .Ok((wid, st_id, sidx, item)) { conn.container.apply_set_slot(wid, st_id, sidx, item); conn.container.apply_slot_book(wid, sidx, raw) }
     } else if packet_id == S2C_SET_TIME {
         if (try decode_set_time_packet(raw)) is .Ok((wage, tod)) {
             conn.world_age = wage
