@@ -18,13 +18,6 @@ priv fn note(mut out: Vec<UiWidget>, x: i32, y: i32, text: str) {
     out.push(UiWidget { kind: WIDGET_PLAIN_TEXT, x, y, w: 0, h: 9, text: text.clone(), value: 160.0f32 / 255.0f32 })
 }
 
-/// A text field holding `value`: the last thing pressed has the cursor, the screen's first field
-/// before anything is.
-priv fn field(mut out: Vec<UiWidget>, turned: [str], id: str, first: bool, x: i32, y: i32, w: i32, value: str) {
-    let focused = if turned.len() == 0u64 { first } else { turned[turned.len() - 1u64] == id }
-    out.push(UiWidget { kind: WIDGET_EDIT_BOX, x, y, w, h: 20, text: value.clone(), value: if focused { 1.0f32 } else { 0.0f32 }, action: ACTION_TURN, opens: id.clone() })
-}
-
 priv fn key(mut out: Vec<UiWidget>, x: i32, y: i32, w: i32, text: str, active: bool, turns: str) {
     out.push(UiWidget { kind: WIDGET_BUTTON, x, y, w, h: 20, text: text.clone(), active, action: if turns.is_empty() { ACTION_NONE } else { ACTION_TURN }, opens: turns.clone() })
 }
@@ -64,66 +57,124 @@ fn command_widgets(edit: CommandEdit, gui_w: i32, gui_h: i32, reg: BakedRegistry
     out
 }
 
-priv fn structure_widgets(turned: [str], gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+/// The structure block's screen in whichever of its four modes it is.
+/// @derived net/minecraft/client/gui/screens/inventory/StructureBlockEditScreen.init, updateMode & render
+priv fn structure_widgets(edit: AreaEdit, gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
     let out: Vec<UiWidget> = []
     let cx = gui_w / 2
+    let (save, load, data) = (edit.mode == 0, edit.mode == 1, edit.mode == 3)
+    let modes = ["save", "load", "corner", "data"]
+    let mode = modes[edit.mode.to_u32().to_u64() % 4u64]
     footer(mut out, cx, 210, true, reg)
-    key(mut out, cx + 104, 185, 50, "LOAD", true, "")
-    key(mut out, cx - 154, 185, 50, ui_lang(reg, "structure_block.mode.load"), true, "")
-    key(mut out, cx + 104, 160, 50, on_off(reg, times(turned, "entities") % 2 == 1), true, "entities")
-    let mirrors = ["mirror.none", "mirror.left_right", "mirror.front_back"]
-    key(mut out, cx - 20, 185, 40, ui_lang(reg, mirrors[(times(turned, "mirror") % 3).to_u32().to_u64()]), true, "mirror")
-    key(mut out, cx + 104, 80, 50, on_off(reg, times(turned, "bounds") % 2 == 0), true, "bounds")
-    // The rotation in force is the one that cannot be pressed.
-    let turns = ["rotate0", "rotate90", "rotate180", "rotate270"]
-    let shown = ["0", "90", "180", "270"]
-    let at: [i32; 4] = [-102, -61, 21, 62]
-    let chosen = "rotate0"
-    for i in 0u64..turned.len() { if turned[i].starts_with("rotate") { chosen = turned[i].clone() } }
-    for i in 0u64..turns.len() { key(mut out, cx + at[i], 185, 40, shown[i], turns[i] != chosen, turns[i]) }
+    if save {
+        key(mut out, cx + 104, 185, 50, ui_lang(reg, "structure_block.button.save"), true, "save")
+        key(mut out, cx + 104, 120, 50, ui_lang(reg, "structure_block.button.detect_size"), true, "detect")
+    }
+    if load { key(mut out, cx + 104, 185, 50, ui_lang(reg, "structure_block.button.load"), true, "load") }
+    key(mut out, cx - 154, 185, 50, ui_lang(reg, "structure_block.mode.$mode"), true, "mode")
+    if save || load { key(mut out, cx + 104, 160, 50, on_off(reg, !edit.ignore_entities), true, "entities") }
+    if load {
+        let mirrors = ["mirror.none", "mirror.left_right", "mirror.front_back"]
+        key(mut out, cx - 20, 185, 40, ui_lang(reg, mirrors[edit.mirror.to_u32().to_u64() % 3u64]), true, "mirror")
+        key(mut out, cx + 104, 80, 50, on_off(reg, edit.bounds), true, "bounds")
+        // The rotation in force is the one that cannot be pressed.
+        let turns = ["rotate0", "rotate90", "rotate180", "rotate270"]
+        let shown = ["0", "90", "180", "270"]
+        let at: [i32; 4] = [-102, -61, 21, 62]
+        for i in 0u64..turns.len() { key(mut out, cx + at[i], 185, 40, shown[i], i.to_u32().to_i32() != edit.rotation, turns[i]) }
+    }
+    if save { key(mut out, cx + 104, 80, 50, on_off(reg, edit.air), true, "air") }
     out.push(UiWidget { kind: WIDGET_TEXT, x: 0, y: 10, w: gui_w, h: 9, text: ui_lang(reg, "block.minecraft.structure_block") })
-    note(mut out, cx - 153, 30, ui_lang(reg, "structure_block.structure_name"))
-    field(mut out, turned, "name", true, cx - 152, 40, 300, "")
-    note(mut out, cx - 153, 70, ui_lang(reg, "structure_block.position"))
-    let position = ["0", "1", "0"]
-    let ids = ["x", "y", "z"]
-    for i in 0u64..3u64 { field(mut out, turned, ids[i], false, cx - 152 + i.to_u32().to_i32() * 80, 80, 80, position[i]) }
-    let entities = ui_lang(reg, "structure_block.include_entities")
-    note(mut out, cx + 154 - ui_text_width(entities.clone(), reg), 150, entities)
-    note(mut out, cx - 153, 110, ui_lang(reg, "structure_block.integrity"))
-    field(mut out, turned, "integrity", false, cx - 152, 120, 80, "1.0")
-    field(mut out, turned, "seed", false, cx - 72, 120, 80, "0")
-    let bounds = ui_lang(reg, "structure_block.show_boundingbox")
-    note(mut out, cx + 154 - ui_text_width(bounds.clone(), reg), 70, bounds)
-    note(mut out, cx - 153, 174, ui_lang(reg, "structure_block.mode_info.load"))
+    if !data {
+        note(mut out, cx - 153, 30, ui_lang(reg, "structure_block.structure_name"))
+        area_field(mut out, edit, "name", cx - 152, 40, 300)
+    }
+    if save || load {
+        note(mut out, cx - 153, 70, ui_lang(reg, "structure_block.position"))
+        let ids = ["x", "y", "z"]
+        for i in 0u64..3u64 { area_field(mut out, edit, ids[i], cx - 152 + i.to_u32().to_i32() * 80, 80, 80) }
+        let entities = ui_lang(reg, "structure_block.include_entities")
+        note(mut out, cx + 154 - ui_text_width(entities.clone(), reg), 150, entities)
+    }
+    if save {
+        note(mut out, cx - 153, 110, ui_lang(reg, "structure_block.size"))
+        let ids = ["sx", "sy", "sz"]
+        for i in 0u64..3u64 { area_field(mut out, edit, ids[i], cx - 152 + i.to_u32().to_i32() * 80, 120, 80) }
+        let detect = ui_lang(reg, "structure_block.detect_size")
+        note(mut out, cx + 154 - ui_text_width(detect.clone(), reg), 110, detect)
+        let air = ui_lang(reg, "structure_block.show_air")
+        note(mut out, cx + 154 - ui_text_width(air.clone(), reg), 70, air)
+    }
+    if load {
+        note(mut out, cx - 153, 110, ui_lang(reg, "structure_block.integrity"))
+        area_field(mut out, edit, "integrity", cx - 152, 120, 80)
+        area_field(mut out, edit, "seed", cx - 72, 120, 80)
+        let bounds = ui_lang(reg, "structure_block.show_boundingbox")
+        note(mut out, cx + 154 - ui_text_width(bounds.clone(), reg), 70, bounds)
+    }
+    if data {
+        note(mut out, cx - 153, 110, ui_lang(reg, "structure_block.custom_data"))
+        area_field(mut out, edit, "data", cx - 152, 120, 240)
+    }
+    note(mut out, cx - 153, 174, ui_lang(reg, "structure_block.mode_info.$mode"))
     out
 }
 
-priv fn jigsaw_widgets(turned: [str], gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+priv fn area_field(mut out: Vec<UiWidget>, edit: AreaEdit, id: str, x: i32, y: i32, w: i32) {
+    out.push(UiWidget { kind: WIDGET_EDIT_BOX, x, y, w, h: 20, text: edit.value(id), value: if edit.focus == id { 1.0f32 } else { 0.0f32 }, action: ACTION_TURN, opens: id.clone() })
+}
+
+/// @derived net/minecraft/client/gui/screens/inventory/JigsawBlockEditScreen.init & render
+priv fn jigsaw_widgets(edit: AreaEdit, share: f32, gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
     let out: Vec<UiWidget> = []
     let cx = gui_w / 2
-    // `JigsawBlockEditScreen`'s slider: 0 to 20 levels, its knob where it was last left.
+    out.push(UiWidget { kind: WIDGET_SLIDER, x: cx - 154, y: 185, w: 100, h: 20, text: ui_lang(reg, "jigsaw_block.levels").replace("%s", "${edit.levels}"), value: share, action: ACTION_SLIDE, opens: "levels" })
+    key(mut out, cx - 50, 185, 100, "${ui_lang(reg, "jigsaw_block.keep_jigsaws")}: ${on_off(reg, edit.keep)}", true, "keep")
+    key(mut out, cx + 54, 185, 100, ui_lang(reg, "jigsaw_block.generate"), true, "generate")
+    footer(mut out, cx, 210, edit.ready(), reg)
+    let labels = ["pool", "name", "target", "final_state"]
+    for i in 0u64..labels.len() {
+        let y = 10 + i.to_u32().to_i32() * 35
+        note(mut out, cx - 153, y, ui_lang(reg, "jigsaw_block.${labels[i]}"))
+        area_field(mut out, edit, labels[i], cx - 153, y + 10, 300)
+    }
+    note(mut out, cx - 153, 150, ui_lang(reg, "jigsaw_block.selection_priority"))
+    note(mut out, cx - 50, 150, ui_lang(reg, "jigsaw_block.placement_priority"))
+    area_field(mut out, edit, "selection", cx - 153, 160, 98)
+    area_field(mut out, edit, "placement", cx - 50, 160, 98)
+    if edit.upright {
+        note(mut out, cx + 53, 150, ui_lang(reg, "jigsaw_block.joint_label"))
+        key(mut out, cx + 54, 160, 100, ui_lang(reg, if edit.aligned { "jigsaw_block.joint.aligned" } else { "jigsaw_block.joint.rollable" }), true, "joint")
+    }
+    out
+}
+
+/// A live jigsaw or structure screen.
+pub fn area_widgets(edit: AreaEdit, gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    if edit.jigsaw { jigsaw_widgets(edit, edit.levels.to_f32() / 20.0f32, gui_w, reg) } else { structure_widgets(edit, gui_w, reg) }
+}
+
+/// The jigsaw slider's knob as it was last left, from what was done to the screen.
+pub fn jigsaw_share(turned: [str]) -> f32 {
     let share = 0.0f32
     for i in 0u64..turned.len() {
         if (try turned[i].strip_prefix("levels=")) is .Ok(at) { share = (try { std.num.parse_u64(at)? } catch { _ => 0u64 }).to_u32().to_i32().to_f32() / 1000.0f32 }
     }
-    let levels = std.f32.floor(share * 20.0f32).to_i32()
-    out.push(UiWidget { kind: WIDGET_SLIDER, x: cx - 154, y: 185, w: 100, h: 20, text: ui_lang(reg, "jigsaw_block.levels").replace("%s", "$levels"), value: share, action: ACTION_SLIDE, opens: "levels" })
-    key(mut out, cx - 50, 185, 100, "${ui_lang(reg, "jigsaw_block.keep_jigsaws")}: ${on_off(reg, times(turned, "keep") % 2 == 0)}", true, "keep")
-    key(mut out, cx + 54, 185, 100, ui_lang(reg, "jigsaw_block.generate"), true, "")
-    footer(mut out, cx, 210, true, reg)
-    let labels = ["pool", "name", "target", "final_state"]
-    let values = ["minecraft:empty", "minecraft:empty", "minecraft:empty", "minecraft:air"]
-    for i in 0u64..labels.len() {
-        let y = 10 + i.to_u32().to_i32() * 35
-        note(mut out, cx - 153, y, ui_lang(reg, "jigsaw_block.${labels[i]}"))
-        field(mut out, turned, labels[i], i == 0u64, cx - 153, y + 10, 300, values[i])
-    }
-    note(mut out, cx - 153, 150, ui_lang(reg, "jigsaw_block.selection_priority"))
-    note(mut out, cx - 50, 150, ui_lang(reg, "jigsaw_block.placement_priority"))
-    field(mut out, turned, "selection", false, cx - 153, 160, 98, "0")
-    field(mut out, turned, "placement", false, cx - 50, 160, 98, "0")
-    out
+    share
+}
+
+/// The screen before the server has said anything, its buttons pressed as `turned` says.
+priv fn blank_area(jigsaw: bool, turned: [str]) -> AreaEdit {
+    let edit = AreaEdit.new(jigsaw, 0, 0, 0)
+    if turned.len() > 0u64 { edit.focus = turned[turned.len() - 1u64].clone() }
+    edit.ignore_entities = times(turned, "entities") % 2 == 0
+    edit.mirror = times(turned, "mirror") % 3
+    edit.bounds = times(turned, "bounds") % 2 == 0
+    edit.keep = times(turned, "keep") % 2 == 0
+    let turns = ["rotate0", "rotate90", "rotate180", "rotate270"]
+    for i in 0u64..turned.len() { for t in 0u64..4u64 { if turned[i] == turns[t] { edit.rotation = t.to_u32().to_i32() } } }
+    edit.levels = std.f32.floor(jigsaw_share(turned) * 20.0f32).to_i32()
+    edit
 }
 
 /// The widgets of a block editor, its buttons pressed as `turned` says; `.None` for any other screen.
@@ -131,7 +182,7 @@ pub fn block_editor_widgets(name: str, turned: [str], gui_w: i32, gui_h: i32, re
     if name == "CommandBlockEditScreen" || name == "MinecartCommandBlockEditScreen" {
         return .Some(command_widgets(CommandEdit { cart: name != "CommandBlockEditScreen", track: times(turned, "output") % 2 == 0 }, gui_w, gui_h, reg))
     }
-    if name == "StructureBlockEditScreen" { return .Some(structure_widgets(turned, gui_w, reg)) }
-    if name == "JigsawBlockEditScreen" { return .Some(jigsaw_widgets(turned, gui_w, reg)) }
+    if name == "StructureBlockEditScreen" { return .Some(structure_widgets(blank_area(false, turned), gui_w, reg)) }
+    if name == "JigsawBlockEditScreen" { return .Some(jigsaw_widgets(blank_area(true, turned), jigsaw_share(turned), gui_w, reg)) }
     .None
 }
