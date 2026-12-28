@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Every wrong 8x8 spot of every scene at once, what stands there, and which spots share a cause.
+ * Only screens and the HUD are scored by pictures; the world is scored by numbers (`truth-pack/score.ts --family blocks`),
+ * and its scenes are here to look at.
  *
  *   bun tools/wrong-spots.ts                     # draw what changed, score it, group every wrong spot
  *   bun tools/wrong-spots.ts --scene nether,end_ # each wrong spot of the scenes so named
@@ -356,9 +358,9 @@ while [ $# -gt 1 ]; do [ "$1" = --out ] && cp "$2" "${FRAMES}/$n.png"; shift; do
 cp "$WGPU_SPY_DEPTH_BIN" "${FRAMES}/$n.depth" 2>/dev/null
 exit $rc
 `, { mode: 0o755 });
-  const every = missing.length > 100;
-  const r = score(["--probe-exe", keeper, ...(every ? [] : missing.flatMap((n) => ["--scene", n]))]);
-  console.log(`${r.matched} of ${r.total} checks pass${every ? "" : " in the scenes drawn now"}`);
+  // By name, because the scorer on its own draws only the screens and the HUD.
+  const r = score(["--probe-exe", keeper, ...missing.flatMap((n) => ["--scene", n])]);
+  console.log(`${r.matched} of ${r.total} checks pass in the scenes drawn now`);
   const undrawn = names.filter((n) => !fs.existsSync(path.join(FRAMES, `${n}.png`)));
   if (undrawn.length > 0) { console.error(`the client left no picture of ${undrawn.join(", ")}: run this again`); process.exit(1); }
 }
