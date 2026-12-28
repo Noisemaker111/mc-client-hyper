@@ -396,6 +396,7 @@ priv fn answer_weather(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegi
         let ticks = q.int()
         let y = f32.from_bits(q.int().to_u32())
         let ground = q.int()
+        let fancy = q.byte() == 1u8
         let bk = vanilla_biome_kind_for_wire_id(biome.to_i32())
         let world = VoxelWorld.new()
         let low = (y.to_i32() - 32i32) / 16i32
@@ -413,7 +414,7 @@ priv fn answer_weather(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegi
             for sy in low..=high { ys.push(sy) }
             world.column_ys.insert(ChunkColKey { cx, cz }, ys)
         }
-        let (bytes, count, _) = build_weather_instances(world, reg, 8.3f32, y, 8.6f32, rain, false)
+        let (bytes, count, _) = build_weather_instances(world, reg, 8.3f32, y, 8.6f32, rain, false, fancy)
         let cam = Camera.from_angles(math.Vec3.new(8.3f32, y, 8.6f32), 0.0f32, 0.0f32, 1280u32, 720u32)
         let m = SkyMoment { dim: DIM_OVERWORLD, biome_kind: bk, time_of_day: time.to_i64(), rain_level: rain, thunder_level: 0.0f32, chunks: 12u32, eye_block: 0u16, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false }
         out.push_bytes(frame_uniforms(cam, m, frame_sky(cam, m), ticks.to_f32() / 20.0f32).view_of())
@@ -525,6 +526,43 @@ priv fn answer_hands(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegist
         let me = asked_holder()
         let hand = HandMoment { main: needles.shown(main, me, me.id + SEED_RIGHT_HAND), off: needles.shown(off, me, me.id + SEED_LEFT_HAND), using, use_ticks: ticks.to_f32(), main_raised: raised, off_raised: 1.0f32, swing, walk_bob_phase: 0.0f32, walk_bob_amp: 0.0f32, slim_arms: false }
         write_drawn(mut out, build_hand_mesh(cam, hand, vanilla_light_to_u8(15.0f32), 0u8, reg), packer.pixels)
+    }
+}
+
+/// Maps in the hand, once every packet about them has been read, each shown as the client does before it draws a frame.
+priv fn answer_maps(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let turn = 0.017453292f32
+    let store = MapStore.new()
+    let packets = q.int()
+    for _ in 0..packets {
+        let n = q.int().to_u64()
+        let _ = try store.read(q.raw.slice(q.at, q.at + n))
+        q.at += n
+    }
+    let pixels = packer.pixels.clone()
+    let cases = q.int()
+    for _ in 0..cases {
+        let main = q.stack()
+        let off = q.stack()
+        let swing = f32.from_bits(q.int().to_u32())
+        let raised = f32.from_bits(q.int().to_u32())
+        let pitch = f32.from_bits(q.int().to_u32())
+        let hand = HandMoment { main, off, using: 0u8, use_ticks: 0.0f32, main_raised: raised, off_raised: 1.0f32, swing, walk_bob_phase: 0.0f32, walk_bob_amp: 0.0f32, slim_arms: false }
+        if hand.main.item_id == ITEM_ID_FILLED_MAP { hand.main_map = store.show(hand.main.map) }
+        if hand.off.item_id == ITEM_ID_FILLED_MAP { hand.off_map = store.show(hand.off.map) }
+        for t in store.changed_tiles() {
+            let (tile, sent) = t
+            for y in 0u64..16u64 { for x in 0u64..64u64 { pixels[(((tile / 64u32).to_u64() * 16u64 + y) * ATLAS_WIDTH.to_u64() + (tile % 64u32).to_u64() * 16u64) * 4u64 + x] = sent[y * 64u64 + x] } }
+        }
+        let cam = Camera.from_angles(math.Vec3.new(8.5f32, 65.0f32, 8.5f32), 20.0f32 * turn, pitch * turn, 1280u32, 720u32)
+        let mesh = build_hand_mesh(cam, hand, vanilla_light_to_u8(15.0f32), 0u8, reg)
+        // Eight times as large around the eye, as vanilla's are written down: letters are a hundredth of a block.
+        for i in 0u64..mesh.vertices.len() {
+            mesh.vertices[i].x = 8.5f32 + (mesh.vertices[i].x - 8.5f32) * 8.0f32
+            mesh.vertices[i].y = 65.0f32 + (mesh.vertices[i].y - 65.0f32) * 8.0f32
+            mesh.vertices[i].z = 8.5f32 + (mesh.vertices[i].z - 8.5f32) * 8.0f32
+        }
+        write_drawn(mut out, mesh, pixels)
     }
 }
 
@@ -1033,10 +1071,14 @@ priv fn answer_pistons(mut q: Question, mut out: std.bytes.Bytes) {
 /// What the client is heard to do itself, each case so many times over: a level event (`level_event_cues` and `ParticleEngine.level_event`), a block
 /// standing there (`animate_block` and `tick_block_entity`), placed, dug, walked on or through and fallen on. Every sound is told as it was made.
 priv fn answer_block_sounds(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry) {
+    let songs: Vec<str> = []
+    let known = q.short()
+    for _ in 0u32..known { songs.push(q.text()) }
     let cases = q.int()
     for n in 0..cases {
         let kind = q.byte(); let number = q.int(); let data = q.int(); let state = q.short().to_u16(); let under = q.short().to_u16(); let tries = q.int()
         let world = VoxelWorld.new()
+        world.jukebox_songs = songs.clone()
         let _ = world.set_block(8, 65, 8, state)
         let _ = world.set_block(8, 64, 8, under)
         let dice = JavaRandom.seeded(n.to_u64() + 1u64)
@@ -1059,8 +1101,11 @@ priv fn answer_block_sounds(mut q: Question, mut out: std.bytes.Bytes, reg: Bake
             if i % 16 == 15 { engine.clear() }
         }
         while (try engine.sounds.pop()) is .Ok(cue) { cues.push(move cue) }
-        out.push_u32_le(cues.len().to_u32())
+        let heard: u32 = 0u32
+        for c in cues { if !c.stop { heard += 1u32 } }
+        out.push_u32_le(heard)
         for c in cues {
+            if c.stop { continue } // the end of a sound is not one
             write_text(mut out, c.name)
             out.push_byte(c.source); out.push_byte(if c.relative { 1u8 } else { 0u8 })
             for v in [c.volume, c.pitch, c.wobble] { out.push_u32_le(v.to_bits()) }
@@ -1086,6 +1131,42 @@ priv fn answer_soundevents(mut q: Question, mut out: std.bytes.Bytes, sounds_jso
             out.push_byte(if choice.stream { 1u8 } else { 0u8 })
             for f in [v.gain, v.speed, v.range] { out.push_u32_le(f.to_bits()) }
         }
+    }
+}
+
+/// An End portal or a gateway with the same block on every side of it: its surfaces, and the frame they are looked at in.
+priv fn answer_portals(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let shader = std.bytes.of_str(wgsl_voxel_shader())
+    out.push_u32_le(shader.len().to_u32())
+    out.push_bytes(shader)
+    out.push_u32_le((packer.pixels.len() / 4_096u64).to_u32())
+    out.push_bytes(packer.pixels.view_of())
+    let turn = 0.017453292f32
+    let cases = q.int()
+    for _ in 0..cases {
+        let state = if q.byte() == 1u8 { STATE_END_GATEWAY } else { STATE_END_PORTAL }
+        let high = q.int().to_i64() * 4_294_967_296i64
+        let time = high + q.int().to_u32().to_i64()
+        let partial = f32.from_bits(q.int().to_u32())
+        let x = f32.from_bits(q.int().to_u32())
+        let y = f32.from_bits(q.int().to_u32())
+        let z = f32.from_bits(q.int().to_u32())
+        let yaw = f32.from_bits(q.int().to_u32()) * turn
+        let pitch = f32.from_bits(q.int().to_u32()) * turn
+        let beside = q.short().to_u16()
+        let world = VoxelWorld.new()
+        let _ = world.set_block(8, 65, 8, state)
+        let around: [(i32, i32, i32); 6] = [(8, 64, 8), (8, 66, 8), (8, 65, 7), (8, 65, 9), (7, 65, 8), (9, 65, 8)]
+        for at in around { let _ = world.set_block(at.0, at.1, at.2, beside) }
+        // The client has been running for 37 ticks and this much of the next.
+        world.clock_lead = ((time - 37i64 + 24_000i64) % 24_000i64).to_u32()
+        let cam = Camera.from_angles(math.Vec3.new(x, y, z), yaw, pitch, 1280u32, 720u32)
+        let m = SkyMoment { dim: DIM_OVERWORLD, biome_kind: vanilla_biome_kind_for_wire_id(0i32), time_of_day: 6000i64, rain_level: 0.0f32, thunder_level: 0.0f32, chunks: 12u32, eye_block: 0u16, effects: MobEffectsState.empty(), boss_fog: false, boss_darkens: false }
+        out.push_bytes(frame_uniforms(cam, m, frame_sky(cam, m), (37.0f32 + partial) / 20.0f32).view_of())
+        let mesh = ChunkMesh.empty()
+        append_end_portal(mut mesh, world, reg, state, 8, 65, 8)
+        out.push_u32_le((mesh.vertices.len() / 4u64).to_u32())
+        out.push_bytes(pack_vertices_bytes(mesh.vertices.view_of()).view_of())
     }
 }
 
@@ -1130,6 +1211,8 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
         // Beside the questions the scorer puts what is not in the jar.
         let sounds_json = try { std.sys.Fs.read("${args[3u64]}.sounds.json")? } catch { std.sys.IoError { .. } => return 4u8 }
         answer_soundevents(mut q, mut out, sounds_json.view_of())
+    } else if args[2u64] == "portals" {
+        answer_portals(mut q, mut out, reg, packer)
     } else if args[2u64] == "clouds" {
         answer_clouds(mut q, mut out, packer)
     } else {
@@ -1138,6 +1221,7 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     }
     if args[2u64] == "blocks" { answer_blocks(mut q, mut out, reg) }
     if args[2u64] == "entities" { answer_entities(mut q, mut out, reg, packer) }
+    if args[2u64] == "maps" { answer_maps(mut q, mut out, reg, packer) }
     if args[2u64] == "hands" { answer_hands(mut q, mut out, reg, packer) }
     if args[2u64] == "block-entities" { answer_block_entities(mut q, mut out, reg, packer) }
     try { std.sys.Fs.write(args[4u64], std.bytes.Bytes.into_vec(move out))? } catch { std.sys.IoError { .. } => return 6u8 }

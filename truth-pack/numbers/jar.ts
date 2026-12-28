@@ -31,6 +31,9 @@ export class Jar {
     return this.b.readUInt16LE(p + 10) === 0 ? raw : zlib.inflateRawSync(raw);
   }
 
+  /** A picture the game makes itself, for whoever asks for it by the name it has there. */
+  keep(path: string, picture: Picture) { this.pictures.set(path, picture); }
+
   /** A texture by its path under assets/minecraft; an animated one is its first frame, as tall as it is wide. */
   picture(path: string): Picture | null {
     let p = this.pictures.get(path);
