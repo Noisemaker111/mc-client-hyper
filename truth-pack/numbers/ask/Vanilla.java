@@ -1,3 +1,4 @@
+import java.nio.file.*;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.io.*;
@@ -42,6 +43,32 @@ import sun.misc.Unsafe;
 
 /** Vanilla 1.21.1 in a plain Java process: its registries, resources, sprites and baked models, with no window and no GL. */
 final class Vanilla {
+    /** A registry's tags as a server sends them, from the same files a server reads. */
+    static <T> void bindTags(net.minecraft.core.Registry<T> r) throws IOException {
+        Path jar = Path.of(System.getProperty("user.home"), ".mmt/game/1.21.1/client.jar");
+        if (System.getenv("MC_GAME") != null) jar = Path.of(System.getenv("MC_GAME"), "client.jar");
+        var bound = new HashMap<net.minecraft.tags.TagKey<T>, List<net.minecraft.core.Holder<T>>>();
+        try (var files = FileSystems.newFileSystem(jar)) {
+            Path dir = files.getPath("/data/minecraft/" + net.minecraft.core.registries.Registries.tagsDirPath(r.key()));
+            try (var all = Files.walk(dir)) {
+                for (Path p : (Iterable<Path>) all.filter(f -> f.toString().endsWith(".json"))::iterator) {
+                    String name = dir.relativize(p).toString().replace(".json", "");
+                    var holders = new LinkedHashSet<net.minecraft.core.Holder<T>>();
+                    tagged(r, dir, name, holders);
+                    bound.put(net.minecraft.tags.TagKey.create(r.key(), net.minecraft.resources.ResourceLocation.withDefaultNamespace(name)), List.copyOf(holders));
+                }
+            }
+        }
+        r.bindTags(bound);
+    }
+    private static <T> void tagged(net.minecraft.core.Registry<T> r, Path dir, String name, Set<net.minecraft.core.Holder<T>> into) throws IOException {
+        for (var v : com.google.gson.JsonParser.parseString(Files.readString(dir.resolve(name + ".json"))).getAsJsonObject().getAsJsonArray("values")) {
+            String id = v.getAsString();
+            if (id.startsWith("#")) tagged(r, dir, id.replaceFirst("#(minecraft:)?", ""), into);
+            else into.add(r.getHolder(net.minecraft.resources.ResourceLocation.parse(id)).orElseThrow());
+        }
+    }
+
     static final Unsafe UNSAFE;
     static ResourceManager resources;
     static HolderLookup.Provider registries;
