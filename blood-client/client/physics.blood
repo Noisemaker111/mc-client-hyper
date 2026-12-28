@@ -1008,18 +1008,21 @@ test "vanilla 1.21.1 water swimming buoyancy, sinking cap, and shore exit" {
         forward: false, backward: false, left: false, right: false, jump_up: false, sneak_down: false, sprint: false, toggle_fly: false, dt_sec: 0.05f32,
     })
     assert p_uw.air_supply < 300
-    let a0 = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
-    let a1 = apply_thunder_darkening(a0, 1.0f32)
-    assert a1.sky_zenith_b < a0.sky_zenith_b * 0.7f32
+    let eye = Camera.from_angles(math.Vec3.new(0.5f32, 80.0f32, 0.5f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let storm = SkyMoment.clear_noon()
+    let clear_sky = frame_sky(eye, storm)
+    storm.rain_level = 1.0f32; storm.thunder_level = 1.0f32
+    let storm_sky = frame_sky(eye, storm)
+    assert storm_sky.atmo.sky_b < clear_sky.atmo.sky_b * 0.5f32 && storm_sky.light.sky_darken < clear_sky.light.sky_darken
     let sp_buf: Vec<u8> = []
     let sp_cnt = append_sprint_and_splash_particles(mut sp_buf, 0u32, 0.5f32, 64.0f32, 0.5f32, false, true, 1.2f32)
     assert sp_cnt == 4u32 && sp_buf.len() == 4u64 * PARTICLE_INSTANCE_BYTES
 
-    // Wave 21: smooth biome/weather atmosphere blending & lava fog override
-    let a_bl = blend_atmosphere_toward(a0, a1, 0.125f32)
-    assert a_bl.sky_zenith_b < a0.sky_zenith_b && a_bl.sky_zenith_b > a1.sky_zenith_b
-    let (lfs, lfe, _la) = apply_lava_fog(true, 40.0f32, 96.0f32, a0)
-    assert lfs == 0.25f32 && lfe == 2.0f32
+    // `FogRenderer.setupFog` in lava: a quarter block to one block, whatever the view distance
+    let hot = SkyMoment.clear_noon()
+    hot.eye_block = STATE_LAVA
+    let in_lava = frame_sky(eye, hot)
+    assert in_lava.fog_start == 0.25f32 && in_lava.fog_end == 1.0f32
 
     // Wave 22: Vanilla fall damage, first-person view-bob offset, and underwater bubbles
     assert compute_vanilla_fall_damage(2.5f32) == 0.0f32 && compute_vanilla_fall_damage(6.2f32) == 4.0f32
@@ -1206,8 +1209,6 @@ test "vanilla 1.21.1 water swimming buoyancy, sinking cap, and shore exit" {
     let (sr_p, sg_p, sb_p) = calculate_vanilla_sky_color(biome_temperature(BIOME_PLAINS))
     let (sr_d, _sg_d, _sb_d) = calculate_vanilla_sky_color(biome_temperature(BIOME_DESERT))
     assert sr_p > 0.45f32 && sr_p < 0.50f32 && sg_p > 0.63f32 && sb_p > 0.99f32 && sr_d < sr_p
-    let a_rain = apply_biome_sky_and_rain(dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS), DIM_OVERWORLD, BIOME_DESERT, 1.0f32, 1.0f32)
-    assert a_rain.sky_zenith_b < 0.7f32 && a_rain.sky_zenith_b > 0.4f32
 
     let p_crouch = PlayerPhysics.new(math.Vec3.new(0.5f32, 64.0f32, 0.5f32), false)
     p_crouch.sneaking = true

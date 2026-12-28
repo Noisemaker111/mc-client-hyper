@@ -5,7 +5,7 @@ Fails pre-land in `door` if knockoff shortcuts are reintroduced:
   - Homemade 5x7 ALL-CAPS bitmap font helpers (`push_text_5x7`, `glyph_5x7`, `glyph_row`)
   - Missing official Mojang `font/ascii.png`, `player/slim/alex.png`, or `dragon_eyes.png`
   - Fake orange/sepia lightmap wash or bright neon purple End skybox
-  - Missing Vanilla `LightTexture` (`vanilla_lightmap`), `40.0 / 255.0` End sky scaling,
+  - Missing Vanilla `LightTexture` (`light_texel`), `40.0 / 255.0` End sky scaling,
     or exact `ClientLevel.getShade` directional face multipliers (1.0 / 0.8 / 0.6 / 0.5)
   - Custom directional shadows turned on by default (opt-in `--shadows` only)
   - Hotbar / first-person held-item sync (`resolve_held_item_synced`) removed
@@ -76,7 +76,7 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
     ),
     (
         "blood-client/client/shaders.blood",
-        r"\bfn\s+vanilla_lightmap\b",
+        r"\bfn\s+light_texel\b",
         "must compute Vanilla 1.21.1 LightTexture in pure-Blood WGSL shader",
     ),
     (
@@ -116,7 +116,7 @@ REQUIRED_FILE_PATTERNS: list[tuple[str, str, str]] = [
     ),
     (
         "blood-client/client/entities.blood",
-        r"\bENTITY_SHEET_ALEX_X\b",
+        r"\bDEFAULT_SKINS_Y\b",
         "must render slim-arm player entities (Alex) with official slim/alex.png layout",
     ),
 ]

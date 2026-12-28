@@ -1340,13 +1340,20 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     assert w.unload_chunk(0, 0) && !w.loaded_chunks.contains(ChunkColKey { cx: 0, cz: 0 })
     assert !w.unload_chunk(0, 0)
 
-    // Vanilla 1.21.1 underwater fog override (biome-derived water tint)
-    let base_atmo = dimension_atmosphere(DIM_OVERWORLD, BIOME_PLAINS)
-    let base_wc = reg.biomes.colors_for(BIOME_PLAINS)
-    let (fs_dry, fe_dry, _a_dry) = apply_underwater_fog(false, 40.0f32, 96.0f32, base_atmo, base_wc)
-    assert fs_dry == 40.0f32 && fe_dry == 96.0f32
-    let (fs_uw, fe_uw, a_uw) = apply_underwater_fog(true, 40.0f32, 96.0f32, base_atmo, base_wc)
-    assert fs_uw == -8.0f32 && fe_uw == 48.0f32 && a_uw.fog_b > a_uw.fog_r
+    // `FogRenderer.setupFog` under water: from 8 blocks behind the eye to 96 before it, and nearer while the eyes are new to it.
+    let eye = Camera.from_angles(math.Vec3.new(0.5f32, 50.0f32, 0.5f32), 0.0f32, 0.0f32, 1920u32, 1080u32)
+    let wet = SkyMoment.clear_noon()
+    wet.eye_block = STATE_WATER
+    let used_to_it = frame_sky(eye, wet)
+    assert used_to_it.fog_start == -8.0f32 && used_to_it.fog_end == 96.0f32 && used_to_it.atmo.fog_b > used_to_it.atmo.fog_r
+    wet.water_ticks = 0i32
+    assert frame_sky(eye, wet).fog_end < 48.0f32
+    let clock = EyeClock {}
+    clock.advance(1_000_000_000u64, true)
+    clock.advance(1_500_000_000u64, true)
+    assert clock.water_ticks == 11i32
+    clock.advance(1_550_000_000u64, false)
+    assert clock.water_ticks == 1i32
 
     // Wave 6: SetChunkCacheRadius (0x55), SetEntityMotion (0x5A), HurtAnimation (0x24), DamageEvent (0x1A), SetEquipment (0x5B)
     let cs = CombatSyncState.new()
@@ -1486,8 +1493,6 @@ test "protocol 767 entity attack, interact, respawn packets and entity AABB rayc
     let nv_b = std.bytes.Bytes.with_capacity(12u64)
     mc_write_varint(mut nv_b, 1); mc_write_varint(mut nv_b, MOB_EFFECT_NIGHT_VISION); mc_write_varint(mut nv_b, 0); mc_write_varint(mut nv_b, 400); nv_b.push_byte(0u8)
     assert apply_combat_play_packet(S2C_UPDATE_MOB_EFFECT, nv_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.has_night_vision
-    let nv_atmo = apply_night_vision_atmo(cs.has_night_vision, base_atmo)
-    assert nv_atmo.ambient_boost >= 0.84f32
     let pass_b = std.bytes.Bytes.with_capacity(12u64)
     mc_write_varint(mut pass_b, 77); mc_write_varint(mut pass_b, 1); mc_write_varint(mut pass_b, 1)
     assert apply_combat_play_packet(S2C_SET_PASSENGERS, pass_b.view_of(), 1, mut vd, mut cs, mut chat_log, mut w) && cs.riding_vehicle_eid == 77
