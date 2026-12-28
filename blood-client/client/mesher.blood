@@ -1402,11 +1402,21 @@ priv fn emit_baked_element(
             let (fs, fb) = section_job_get_light(job, bx + ox, by + oy, bz + oz)
             let s8 = vanilla_light_to_u8(fs.to_f32())
             let b8 = vanilla_light_to_u8((if emissive > fb { emissive } else { fb }).to_f32())
+            // A block entity's model takes the two diffuse lights, not the block faces' fixed shades.
+            let by_normal = (el.rot_axis & 0x10u8) != 0u8
             push_lit_quad_uv4_ao(
                 mut verts, mut inds, o0, o1, o2, o3, t0, t1, t2, t3,
-                bf.tile_id, rot_dir, render_pass, el.shade,
+                bf.tile_id, rot_dir, render_pass, el.shade && !by_normal,
                 tr, tg, tb, 1.0f32, 1.0f32, 1.0f32, 1.0f32, s8, s8, s8, s8, b8, b8, b8, b8, true,
             )
+            if by_normal {
+                let shade = vanilla_entity_mix_light_f32(o0, o1, o2)
+                for vi in (verts.len() - 4u64)..verts.len() {
+                    let pc = verts[vi].packed_color
+                    let lit = ((pc >> 24u32).to_f32() * shade).to_u32()
+                    verts[vi].packed_color = (pc & 0x00ff_ffffu32) | (lit << 24u32)
+                }
+            }
         }
         raw_faces += 1u64
         quads += 1u64
