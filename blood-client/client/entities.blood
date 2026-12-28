@@ -2339,20 +2339,31 @@ pub fn append_creeper_power_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     let keys = world.entities.keys_view()
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
-        if ent.entity_type != ENTITY_TYPE_CREEPER || (ent.villager_prof & 1u8) == 0u8 { continue }
+        let creeper = ent.entity_type == ENTITY_TYPE_CREEPER && (ent.villager_prof & 1u8) != 0u8
+        // `WitherBoss.isPowered`: half of its 300 health or less.
+        let wither = ent.entity_type == ENTITY_TYPE_WITHER && (ent.dead || world.entity_health.lookup(keys[i]) is .Some(hp) && hp <= 150.0f32)
+        if !creeper && !wither { continue }
         let first = mesh.vertices.len()
-        let q = emit_creeper_armor(mut mesh.vertices, mut mesh.indices, ent)
+        let age = ent.age.to_f32() + 1.0f32 + std.f32.min(std.f32.max(world.entity_tick_accum * 20.0f32, 0.0f32), 1.0f32)
+        let q = if creeper { emit_creeper_armor(mut mesh.vertices, mut mesh.indices, ent) }
+            else { emit_wither_armor(mut mesh.vertices, mut mesh.indices, ent, age) }
         for vi in first..mesh.vertices.len() {
             let pc = mesh.vertices[vi].packed_color
             let r0 = (pc & 255u32) / 2u32
             let g0 = ((pc >> 8u32) & 255u32) / 2u32
             let b0 = ((pc >> 16u32) & 255u32) / 2u32
-            mesh.vertices[vi].packed_color = (pc & 0xff00_0000u32) | (b0 << 16u32) | (g0 << 8u32) | r0
+            // `energySwirl` takes no diffuse shade and no lightmap.
+            mesh.vertices[vi].packed_color = 0xff00_0000u32 | (b0 << 16u32) | (g0 << 8u32) | r0
+            mesh.vertices[vi].packed_meta = mesh.vertices[vi].packed_meta | 128u32
+            mesh.vertices[vi].tile_id = ADDITIVE_TILE
         }
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
     }
 }
+
+/// Marks the quads among an entity mesh's see-through ones that are drawn in the additive slot instead.
+pub const ADDITIVE_TILE: u32 = 4_090u32
 
 /// `entity/creeper/creeper_armor.png`
 pub const SPRITE_CREEPER_ARMOR_X: u32 = 352u32
