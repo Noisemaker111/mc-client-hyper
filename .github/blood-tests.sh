@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every Blood test, for checks.yml and warm.yml alike.
+# Every Blood test, for checks.yml and warm.yml alike. The client is checked whole first: no test reaches its window loop.
 set -uo pipefail
 : "${RUNNER_TEMP:=/var/tmp}"
 bash "$(dirname "$0")/gpu-setup.sh" & gpu=$! # one test starts the client and draws a frame
@@ -9,5 +9,5 @@ if [ ! -x ~/.blood/bin/blood ]; then
   sh "$RUNNER_TEMP/blood.sh" --version 0.0.19
 fi
 export PATH="$HOME/.blood/bin:$PATH"
-wait $gpu && (cd blood-client/client && blood pkg fetch && BLOOD_TEST_TIMEOUT_MS=120000 blood test) &&
+wait $gpu && (cd blood-client/client && blood pkg fetch && blood check && BLOOD_TEST_TIMEOUT_MS=120000 blood test) &&
   (cd blood-client-runtime && blood pkg fetch && BLOOD_TEST_TIMEOUT_MS=120000 blood test)
