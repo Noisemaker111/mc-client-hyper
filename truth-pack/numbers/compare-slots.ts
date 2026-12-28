@@ -9,6 +9,8 @@ import type { Report } from "./report";
 
 const SIDE = 128, COLOUR = 8, WRONG = 0.01; // points across 32 GUI pixels, 0..255, share of the item's points
 
+const SORTED = /translucent/;
+
 type Paint = (a: number, b: number, c: number) => ArrayLike<number>; // corner shares -> r g b a, 0..255
 class Canvas {
   rgb = new Float32Array(SIDE * SIDE * 3); // over nothing, so already times its alpha
@@ -44,6 +46,7 @@ export function compareSlots(said: Buffer, answered: Buffer, report: Report, ope
   for (let items = s.i32(); items > 0; items--) {
     const item = s.utf(), lights = [0, 1].map(() => [s.f32(), s.f32(), s.f32()]), theirs = new Canvas(), ours = new Canvas();
     let special = "", unknown = "";
+    const later: { type: string; z: number; draw: () => void }[] = [];
     for (let n = s.i32(); n > 0; n--) {
       const texture = words[s.u16()]!, type = words[s.u16()]!, source = words[s.u16()]!, normal = [s.i8() / 127, s.i8() / 127, s.i8() / 127];
       const looks: number[] = [];
@@ -59,13 +62,24 @@ export function compareSlots(said: Buffer, answered: Buffer, report: Report, ope
       if (!/no_cull|entity_translucent$/.test(type) && e[0]! * f[1]! - e[1]! * f[0]! > 0) continue;
       if (!picture) { unknown = `${texture} (${type})`; continue; }
       const lit = SHADED.test(type) ? Math.min(1, lights.reduce((sum, l) => sum + Math.max(0, l[0]! * normal[0]! + l[1]! * normal[1]! + l[2]! * normal[2]!), 0) * 0.6 + 0.4) : 1;
-      const out = [0, 0, 0, 0], tint = [24, 16, 8, 0].map((b) => (looks[0]! >>> b) & 255);
-      for (const [i, j, k] of [[0, 1, 2], [0, 2, 3]] as const) theirs.triangle([at[i]!, at[j]!, at[k]!], (a, b, c) => {
-        const u = a * uv[i]![0]! + b * uv[j]![0]! + c * uv[k]![0]!, v = a * uv[i]![1]! + b * uv[j]![1]! + c * uv[k]![1]!;
-        const x = Math.min(picture.w - 1, Math.max(0, Math.floor(u * picture.w))), y = Math.min(picture.h - 1, Math.max(0, Math.floor(v * picture.h))), p = (y * picture.w + x) * 4;
-        for (let m = 0; m < 4; m++) out[m] = (picture.rgba[p + m]! * tint[m]!) / 255 * (m < 3 ? lit : 1);
-        return out;
-      });
+      later.push({ type, z: (at[0]![2]! + at[2]![2]!) / 2, draw: () => {
+        const out = [0, 0, 0, 0], tint = [24, 16, 8, 0].map((b) => (looks[0]! >>> b) & 255);
+        for (const [i, j, k] of [[0, 1, 2], [0, 2, 3]] as const) theirs.triangle([at[i]!, at[j]!, at[k]!], (a, b, c) => {
+          const u = a * uv[i]![0]! + b * uv[j]![0]! + c * uv[k]![0]!, v = a * uv[i]![1]! + b * uv[j]![1]! + c * uv[k]![1]!;
+          const x = Math.min(picture.w - 1, Math.max(0, Math.floor(u * picture.w))), y = Math.min(picture.h - 1, Math.max(0, Math.floor(v * picture.h))), p = (y * picture.w + x) * 4;
+          for (let m = 0; m < 4; m++) out[m] = (picture.rgba[p + m]! * tint[m]!) / 255 * (m < 3 ? lit : 1);
+          return out;
+        });
+      } });
+    }
+    // Each layer that lets light through is drawn farthest first (`sortOnUpload`, by VertexSorting.ORTHOGRAPHIC_Z).
+    for (let i = 0; i < later.length; ) {
+      let end = i + 1;
+      while (end < later.length && later[end]!.type === later[i]!.type) end++;
+      const layer = later.slice(i, end);
+      if (SORTED.test(layer[0]!.type)) layer.sort((a, b) => a.z - b.z);
+      for (const q of layer) q.draw();
+      i = end;
     }
     for (let n = o.u32() / 3; n > 0; n--) {
       const c = [0, 1, 2].map(() => Array.from({ length: 8 }, () => o.f32())), out = [0, 0, 0, 0];
