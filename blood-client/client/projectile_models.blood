@@ -40,7 +40,7 @@ pub fn is_drawn_projectile(et: i32) -> bool {
 }
 
 /// @derived net/minecraft/client/renderer/entity/ArrowRenderer.render & TippableArrowRenderer & SpectralArrowRenderer
-/// & LlamaSpitRenderer.render & ShulkerBulletRenderer.render & FallingBlockRenderer.render
+/// & LlamaSpitRenderer.render & ShulkerBulletRenderer.render
 pub fn emit_projectile(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
     let et = ent.entity_type
     let d2r: f32 = 0.0174532925f32
@@ -49,11 +49,6 @@ pub fn emit_projectile(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
         let sheet_x = if et == ENTITY_TYPE_SPECTRAL_ARROW { SPECTRAL_ARROW_SHEET_X } else if ent.tipped { TIPPED_ARROW_SHEET_X } else { ENTITY_SHEET_ARROW_X }
         let sheet_y = if et == ENTITY_TYPE_SPECTRAL_ARROW || ent.tipped { PROJECTILE_SHEETS_Y } else { ENTITY_SHEET_ARROW_Y }
         return flying_arrow(mut verts, mut inds, at, ent.yaw_deg, ent.pitch_deg, sheet_x, sheet_y, sky8, blk8)
-    }
-    // `FallingBlockRenderer`: the block's own model, about the entity's middle.
-    if et == ENTITY_TYPE_FALLING_BLOCK {
-        if ent.item_state == STATE_AIR { return 0u64 }
-        return append_falling_block_model(mut verts, mut inds, reg, ent.item_state, at.mul(Pose4.translation(-0.5f32, 0.0f32, -0.5f32)), sky8, blk8)
     }
     let raised = at.mul(Pose4.translation(0.0f32, 0.15f32, 0.0f32))
     if et == ENTITY_TYPE_LLAMA_SPIT {
@@ -89,4 +84,29 @@ priv fn spark_pose(ent: RemoteEntity) -> Pose4 {
 pub fn emit_spark_shell(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8) -> u64 {
     render_model(mut verts, mut inds, MODEL_SHULKER_BULLET, spark_pose(ent).mul(Pose4.scaling(1.5f32, 1.5f32, 1.5f32)), spark_poses(ent),
         model_sheet(SPARK_SHELL_SHEET_X, PROJECTILE_SHEETS_Y, 64u32, 32u32), sky8, 255u8)
+}
+
+/// A falling block is drawn as one standing where its top is: shaded by the blocks around there, in the model picked where it
+/// let go. Nothing is drawn while the same block still stands where it is.
+/// @derived net/minecraft/client/renderer/entity/FallingBlockRenderer.render
+pub fn emit_falling_block(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry) -> u64 {
+    let (bx, bz) = (std.f64.floor(ent.x).to_i32(), std.f64.floor(ent.z).to_i32())
+    let feet = std.f64.floor(ent.y).to_i32()
+    if ent.item_state == STATE_AIR || world.get_block(bx, feet, bz) == ent.item_state { return 0u64 }
+    // `EntityType.FALLING_BLOCK` is 0.98 tall.
+    let at = (bx, std.f64.floor(ent.y + 0.98).to_i32(), bz)
+    let start = if world.fall_starts.lookup(ent.entity_id) is .Some(from) { from } else { at }
+    let solid = ChunkMesh.empty()
+    let layers = ChunkMesh.empty()
+    append_world_block_model(
+        mut solid, mut layers, world, reg, ent.item_state, at, (bx, feet, bz),
+        ((ent.x - 0.5 - bx.to_f64()).to_f32(), (ent.y - feet.to_f64()).to_f32(), (ent.z - 0.5 - bz.to_f64()).to_f32()), start,
+    )
+    let drawn = solid.greedy_quads + layers.greedy_quads
+    for part in [solid, layers] {
+        let base = verts.len().to_u32()
+        for i in 0u64..part.vertices.len() { verts.push(part.vertices[i]) }
+        for i in 0u64..part.indices.len() { inds.push(part.indices[i] + base) }
+    }
+    drawn
 }
