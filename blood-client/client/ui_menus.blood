@@ -12,6 +12,8 @@ pub const WIDGET_ICON_ACCESSIBILITY: u8 = 5u8
 pub const WIDGET_SCROLLBAR: u8 = 6u8
 /// A text field; `value` 1 is focused.
 pub const WIDGET_EDIT_BOX: u8 = 7u8
+/// Draws nothing: its box shows `text` as a tooltip, one line each, under the mouse.
+pub const WIDGET_TOOLTIP: u8 = 8u8
 
 pub const ACTION_NONE: u8 = 0u8
 pub const ACTION_BACK_TO_GAME: u8 = 1u8
@@ -43,7 +45,7 @@ pub fn ui_lang(reg: BakedRegistry, key: str) -> str {
     try { reg.lang_en_us.get(key)? } catch { std.NotFound { .. } => "" }
 }
 
-priv fn ui_text_width(text: str, reg: BakedRegistry) -> i32 {
+pub fn ui_text_width(text: str, reg: BakedRegistry) -> i32 {
     (mc_text_width(text, 1.0f32, reg) + 0.5f32).to_i32()
 }
 
@@ -238,13 +240,27 @@ pub fn draw_menu(mut mesh: HudMesh, name: str, widgets: [UiWidget], width: u32, 
         c.rule(mut mesh, bottom, gui_w, OVERLAY_FTR_SEP_X, OVERLAY_FTR_SEP_Y)
     }
     for i in 0u64..widgets.len() {
-        if !widgets[i].listed { continue }
+        if !widgets[i].listed || widgets[i].kind == WIDGET_TOOLTIP { continue }
         let before = mesh.vertices.len()
         c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg)
         clip_quads(mut mesh, before, c.sh, 33.0f32 * c.scale, (gui_h - 33).to_f32() * c.scale)
     }
     for i in 0u64..widgets.len() {
-        if !widgets[i].listed { c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg) }
+        if !widgets[i].listed && widgets[i].kind != WIDGET_TOOLTIP { c.widget(mut mesh, widgets[i], mouse_x, mouse_y, reg) }
+    }
+    for i in 0u64..widgets.len() {
+        let w = widgets[i]
+        if w.kind != WIDGET_TOOLTIP || !widget_under(w, mouse_x, mouse_y) || mouse_y < 33 || mouse_y >= gui_h - 33 { continue }
+        let parts = w.text.split("\n")
+        let lines: Vec<TooltipLine> = []
+        for k in 0u64..parts.len() {
+            // The id in yellow, what it says in white, its default in grey.
+            let (r, g, b) = if k == 0u64 { (1.0f32, 1.0f32, 85.0f32 / 255.0f32) }
+                else if k == parts.len() - 1u64 { (170.0f32 / 255.0f32, 170.0f32 / 255.0f32, 170.0f32 / 255.0f32) }
+                else { (1.0f32, 1.0f32, 1.0f32) }
+            lines.push(TooltipLine { text: parts[k].clone(), r, g, b })
+        }
+        append_tooltip(mut mesh, lines.view_of(), mouse_x, mouse_y, width, height, reg)
     }
 }
 
