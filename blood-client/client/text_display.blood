@@ -1,0 +1,135 @@
+/// `text_display` entities: font glyphs and their backdrop as quads in the world.
+namespace voxel_client
+
+/// `Display.TextDisplay.DATA_LINE_WIDTH_ID` default, in font pixels.
+priv const TEXT_DISPLAY_LINE_WIDTH: f32 = 200.0f32
+/// Blocks per font pixel (`TextDisplayRenderer.renderInner` scales by 0.025).
+priv const TEXT_DISPLAY_PIXEL: f32 = 0.025f32
+
+/// The text's frame in the world: `origin` at font pixel (0, 0), unit vectors to the right, down and
+/// toward the viewer.
+@derive(Copy)
+priv struct TextPlane {
+    origin: math.Vec3
+    right: math.Vec3
+    down: math.Vec3
+    front: math.Vec3
+    sky8: u8
+    blk8: u8
+}
+
+/// Greedy word wrap at `TEXT_DISPLAY_LINE_WIDTH`, as `Font.split`.
+priv fn wrap_display_text(text: str, reg: BakedRegistry) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let raw: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let last_space: u64 = 0u64
+    let width = 0.0f32
+    while i < raw.len() {
+        let ch = raw[i]
+        if ch == 10u8 {
+            lines.push(text_bytes_range(raw, start, i))
+            start = i + 1u64
+            width = 0.0f32
+        } else {
+            if ch == 32u8 { last_space = i }
+            width += reg.char_advance(ch).to_f32()
+            if width > TEXT_DISPLAY_LINE_WIDTH {
+                let cut = if last_space > start { last_space } else { i }
+                lines.push(text_bytes_range(raw, start, cut))
+                start = if raw[cut] == 32u8 { cut + 1u64 } else { cut }
+                i = start
+                width = 0.0f32
+                continue
+            }
+        }
+        i += 1u64
+    }
+    lines.push(text_bytes_range(raw, start, raw.len()))
+    lines
+}
+
+priv fn text_bytes_range(raw: [u8], from: u64, to: u64) -> str {
+    let out: str = ""
+    for i in from..to { out.push_byte(raw[i]) }
+    out
+}
+
+/// One quad from font pixel `(x0, y0)` to `(x1, y1)`, `lift` blocks toward the viewer, sampling the
+/// atlas rectangle at `(u, v)` sized `(uw, vh)`.
+priv fn push_text_quad(
+    mut mesh: ChunkMesh, plane: TextPlane, x0: f32, y0: f32, x1: f32, y1: f32, lift: f32,
+    u: f32, v: f32, uw: f32, vh: f32, color: u32, pass: u8,
+) {
+    let meta = pack_vertex_meta_uv(6u32, pass, UV_MODE_RAW_ATLAS, plane.sky8, plane.blk8)
+    let aw = ATLAS_WIDTH.to_f32(); let ah = ATLAS_HEIGHT.to_f32()
+    let base = mesh.vertices.len().to_u32()
+    let corners: [(f32, f32, f32, f32); 4] = [
+        (x0, y0, u, v), (x0, y1, u, v + vh), (x1, y1, u + uw, v + vh), (x1, y0, u + uw, v),
+    ]
+    for c in 0u64..4u64 {
+        let (px, py, tu, tv) = corners[c]
+        let at = plane.origin
+            .add(plane.right.scale(px * TEXT_DISPLAY_PIXEL))
+            .add(plane.down.scale(py * TEXT_DISPLAY_PIXEL))
+            .add(plane.front.scale(lift))
+        mesh.vertices.push(Vertex { x: at.x, y: at.y, z: at.z, u: tu / aw, v: tv / ah, tile_id: 0u32, packed_color: color, packed_meta: meta })
+    }
+    mesh.indices.push(base); mesh.indices.push(base + 1u32); mesh.indices.push(base + 2u32)
+    mesh.indices.push(base); mesh.indices.push(base + 2u32); mesh.indices.push(base + 3u32)
+    mesh.greedy_quads += 1u64
+}
+
+/// Glyphs go into the cutout entity mesh, backdrops into the translucent one.
+/// @derived net/minecraft/client/renderer/entity/DisplayRenderer$TextDisplayRenderer.renderInner
+pub fn append_text_displays(mut glyphs: ChunkMesh, mut backdrops: ChunkMesh, world: VoxelWorld, reg: BakedRegistry) {
+    let ids = world.entity_texts.keys_view()
+    for i in 0u64..ids.len() {
+        let .Some(ent) = world.entities.lookup(ids[i]) else { continue }
+        let .Some(text) = world.entity_texts.lookup(ids[i]) else { continue }
+        // `BillboardConstraints`: the camera supplies yaw (vertical, center) and pitch (horizontal, center).
+        let billboard = ent.villager_prof & 3u8
+        let d2r = 0.0174532925f32
+        let yaw = if billboard == 1u8 || billboard == 3u8 { world.view_yaw_deg * d2r } else { (ent.yaw_deg + 180.0f32) * d2r }
+        let pitch = if billboard >= 2u8 { world.view_pitch_deg * d2r } else { -ent.pitch_deg * d2r }
+        let sy = std.f32.sin(yaw); let cy = std.f32.cos(yaw)
+        let sp = std.f32.sin(pitch); let cp = std.f32.cos(pitch)
+        let forward = math.Vec3.new(-sy * cp, -sp, cy * cp)
+        let right = math.Vec3.new(-cy, 0.0f32, -sy)
+        let down = math.Vec3.new(sy * sp, -cp, -cy * sp)
+        let lines = wrap_display_text(text.clone(), reg)
+        let width = 0.0f32
+        for li in 0u64..lines.len() {
+            let w = mc_text_width(lines[li].clone(), 1.0f32, reg)
+            if w > width { width = w }
+        }
+        let height = lines.len().to_f32() * 10.0f32
+        let (sky8, blk8) = sample_entity_eye_light(world, ent)
+        let feet = math.Vec3.new(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        let origin = feet
+            .add(right.scale((1.0f32 - width * 0.5f32) * TEXT_DISPLAY_PIXEL))
+            .add(down.scale(-height * TEXT_DISPLAY_PIXEL))
+        let plane = TextPlane { origin, right, down, front: forward.scale(-1.0f32), sky8, blk8 }
+        let white = pack_vertex_color(255u8, 255u8, 255u8, 1.0f32)
+        push_text_quad(mut backdrops, plane, -1.0f32, -1.0f32, width, height, 0.0f32,
+            SPRITE_TEXT_BACKDROP_X.to_f32() + 1.0f32, SPRITE_TEXT_BACKDROP_Y.to_f32() + 1.0f32, 2.0f32, 2.0f32, white, PASS_TRANSLUCENT)
+        for li in 0u64..lines.len() {
+            let line: [u8] = lines[li].clone()
+            let x = (width - mc_text_width(lines[li].clone(), 1.0f32, reg)) * 0.5f32
+            let y = li.to_f32() * 10.0f32
+            for k in 0u64..line.len() {
+                let ch = line[k]
+                let adv = reg.char_advance(ch)
+                if ch > 32u8 && ch < 128u8 {
+                    let ink = if adv > 1u32 { adv - 1u32 } else { 1u32 }
+                    let w = if ink > 8u32 { 8u32 } else { ink }.to_f32()
+                    let u = (SPRITE_FONT_ASCII_X + (ch.to_u32() & 15u32) * 8u32).to_f32()
+                    let v = (SPRITE_FONT_ASCII_Y + (ch.to_u32() >> 4u32) * 8u32).to_f32()
+                    push_text_quad(mut glyphs, plane, x, y, x + w, y + 8.0f32, 0.002f32, u, v, w, 8.0f32, white, PASS_CUTOUT)
+                }
+                x += adv.to_f32()
+            }
+        }
+    }
+}
