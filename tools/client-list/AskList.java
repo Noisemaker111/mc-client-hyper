@@ -66,11 +66,35 @@ public class AskList {
         "sends configuration/cookie_response",
         "sends play/cookie_response",
         "sends handshake/intention");
+    /** What the sends family has the client's own senders say, to compare with vanilla's bytes. */
+    static final Set<String> SAID = Set.of("sends play/chat_command",
+        "sends play/client_command",
+        "sends play/command_suggestion",
+        "sends play/container_button_click",
+        "sends play/container_close",
+        "sends play/edit_book",
+        "sends play/interact",
+        "sends play/paddle_boat",
+        "sends play/pick_item",
+        "sends play/place_recipe",
+        "sends play/player_action",
+        "sends play/player_command",
+        "sends play/recipe_book_change_settings",
+        "sends play/rename_item",
+        "sends play/select_trade",
+        "sends play/set_beacon",
+        "sends play/set_carried_item",
+        "sends play/set_creative_mode_slot",
+        "sends play/sign_update",
+        "sends play/swing",
+        "sends play/use_item",
+        "sends play/use_item_on");
     static void packets(String phase, ProtocolInfo.Unbound<?, ?> p) {
         p.listPackets((type, n) -> {
             boolean in = type.flow() == PacketFlow.CLIENTBOUND;
             String proof = !in && phase.equals("play") ? "^multiplayer_wire_actions\\..*_" + Integer.toHexString(n) + "$" : "";
             String told = (in ? "handles " : "sends ") + phase + "/" + type.id().getPath();
+            if (SAID.contains(told)) proof = "^sends\\." + told + ", ";
             if (SIGNING_IN.contains(told)) proof = "^sign_in\\." + told + ", ";
             add(in ? "packet handled" : "packet sent", phase + "/" + type.id().getPath() + " " + n, "net/minecraft/network/protocol/" + phase, proof);
         });
