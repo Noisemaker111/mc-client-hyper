@@ -32,9 +32,18 @@ public class GL11 {
     public static void glTexParameteri(int kind, int what, int to) {}
     public static void glTexParameterf(int kind, int what, float to) {}
     public static int glGenTextures() { return 0; }
-    public static void glPixelStorei(int what, int to) {}
+    /** Where in the picture handed over the next piece is read from: how wide it is, and the rows and pixels before the piece. */
+    private static int wideFrom, rowsBefore, pixelsBefore;
+    public static void glPixelStorei(int what, int to) { if (what == 3314) wideFrom = to; if (what == 3315) rowsBefore = to; if (what == 3316) pixelsBefore = to; }
+    /** The texture on the card, level by level, for whoever wants to know: null when nobody does. */
+    public static byte[][] card;
+    public static int cardWide;
     public static void glTexImage2D(int kind, int level, int in, int wide, int high, int edge, int out, int type, java.nio.IntBuffer from) {}
-    public static void glTexSubImage2D(int kind, int level, int x, int y, int wide, int high, int out, int type, long from) {}
+    public static void glTexSubImage2D(int kind, int level, int x, int y, int wide, int high, int out, int type, long from) {
+        if (card == null) return;
+        for (int j = 0; j < high; j++) for (int i = 0; i < wide * 4; i++)
+            card[level][((y + j) * (cardWide >> level) + x) * 4 + i] = org.lwjgl.system.MemoryUtil.memGetByte(from + ((long) (rowsBefore + j) * (wideFrom == 0 ? wide : wideFrom) + pixelsBefore) * 4 + i);
+    }
 }
 JAVA
 cat > "$classes/src/GL13.java" <<'JAVA'
@@ -91,8 +100,8 @@ JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
 javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
-for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds Light}; do
-  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard; [ "$ask" = Light ] && main=Lit
+for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds Light Textures}; do
+  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard; [ "$ask" = Light ] && main=Lit; [ "$ask" = Textures ] && main=Moving
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
   (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$out" 2>&1) | grep -v '^WARNING\|^$'
 done
