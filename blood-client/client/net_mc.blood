@@ -1273,6 +1273,18 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `Arrow.ID_EFFECT_COLOR` (11, an int): -1 without a potion.
+        if etype == ENTITY_TYPE_ARROW && idx == 11u8 && ser == 1 {
+            let .Ok((value, p2)) = try mc_read_varint(payload, p1) else { break }
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.tipped = value != -1
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p2
+            continue
+        }
         // `Mob.DATA_MOB_FLAGS_ID`: no AI, left handed, aggressive.
         if !is_self && (etype == ENTITY_TYPE_SKELETON || etype == ENTITY_TYPE_STRAY || etype == ENTITY_TYPE_BOGGED || etype == ENTITY_TYPE_WITHER_SKELETON) && idx == 15u8 && ser == 0 && p1 < payload.len() {
             if world.entities.lookup(eid) is .Some(e0) {
@@ -2849,6 +2861,11 @@ pub fn apply_entity_packet(packet_id: i32, payload: [u8], self_entity_id: i32, m
                 0.03
             } else {
                 0.0
+            }
+            // `FallingBlockEntity.recreateFromPacket`: the data is the block state.
+            if etype == ENTITY_TYPE_FALLING_BLOCK {
+                let (data, _) = mc_read_varint(payload, _p9)?
+                if data > 0 && data < 30_000 { world.set_entity_item_state(eid, data.to_u16()) }
             }
             if gravity > 0.0f64 || etype == ENTITY_TYPE_ITEM {
                 let (_data, v0) = mc_read_varint(payload, _p9)?

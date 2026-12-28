@@ -1,0 +1,92 @@
+/// Things in flight and falling, each as its own vanilla renderer draws it.
+namespace voxel_client
+
+/// `entity/llama/spit.png`, `entity/shulker/spark.png`, its copy at the shell's alpha, and the two other arrows.
+pub const PROJECTILE_SHEETS_Y: u32 = 2_432u32
+pub const LLAMA_SPIT_SHEET_X: u32 = 768u32
+pub const SPARK_SHEET_X: u32 = 832u32
+pub const SPARK_SHELL_SHEET_X: u32 = 896u32
+pub const SPECTRAL_ARROW_SHEET_X: u32 = 960u32
+pub const TIPPED_ARROW_SHEET_X: u32 = 992u32
+
+pub fn blit_projectile_sheets(archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut png_buf: Vec<u8>, mut dst: [u8], mut loaded: u64) {
+    let sheets: [(str, u32, u32, u32); 5] = [
+        ("llama/spit", LLAMA_SPIT_SHEET_X, 64u32, 32u32),
+        ("shulker/spark", SPARK_SHEET_X, 64u32, 32u32),
+        ("shulker/spark", SPARK_SHELL_SHEET_X, 64u32, 32u32),
+        ("projectiles/spectral_arrow", SPECTRAL_ARROW_SHEET_X, 32u32, 32u32),
+        ("projectiles/tipped_arrow", TIPPED_ARROW_SHEET_X, 32u32, 32u32),
+    ]
+    for i in 0u64..5u64 {
+        let (name, x, w, h) = sheets[i]
+        if decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/entity/${name}.png") is .Some(img) {
+            blit_sprite_exact(mut dst, x, PROJECTILE_SHEETS_Y, w, h, img)
+            loaded += 1u64
+        }
+    }
+    // `ShulkerBulletRenderer` draws its outer shell at alpha 38 of 255: kept in the shell's own copy of the sheet.
+    for y in PROJECTILE_SHEETS_Y..(PROJECTILE_SHEETS_Y + 32u32) {
+        for x in SPARK_SHELL_SHEET_X..(SPARK_SHELL_SHEET_X + 64u32) {
+            let at = (y.to_u64() * ATLAS_WIDTH.to_u64() + x.to_u64()) * 4u64 + 3u64
+            dst[at] = (dst[at].to_u32() * 38u32 / 255u32).to_u8()
+        }
+    }
+}
+
+/// Whether this file draws the entity.
+pub fn is_drawn_projectile(et: i32) -> bool {
+    et == ENTITY_TYPE_ARROW || et == ENTITY_TYPE_SPECTRAL_ARROW || et == ENTITY_TYPE_LLAMA_SPIT
+        || et == ENTITY_TYPE_SHULKER_BULLET || et == ENTITY_TYPE_FALLING_BLOCK
+}
+
+/// @derived net/minecraft/client/renderer/entity/ArrowRenderer.render & TippableArrowRenderer & SpectralArrowRenderer
+/// & LlamaSpitRenderer.render & ShulkerBulletRenderer.render & FallingBlockRenderer.render
+pub fn emit_projectile(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, reg: BakedRegistry, sky8: u8, blk8: u8) -> u64 {
+    let et = ent.entity_type
+    let d2r: f32 = 0.0174532925f32
+    let at = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+    if et == ENTITY_TYPE_ARROW || et == ENTITY_TYPE_SPECTRAL_ARROW {
+        let sheet_x = if et == ENTITY_TYPE_SPECTRAL_ARROW { SPECTRAL_ARROW_SHEET_X } else if ent.tipped { TIPPED_ARROW_SHEET_X } else { ENTITY_SHEET_ARROW_X }
+        let sheet_y = if et == ENTITY_TYPE_SPECTRAL_ARROW || ent.tipped { PROJECTILE_SHEETS_Y } else { ENTITY_SHEET_ARROW_Y }
+        return flying_arrow(mut verts, mut inds, at, ent.yaw_deg, ent.pitch_deg, sheet_x, sheet_y, sky8, blk8)
+    }
+    // `FallingBlockRenderer`: the block's own model, about the entity's middle.
+    if et == ENTITY_TYPE_FALLING_BLOCK {
+        if ent.item_state == STATE_AIR { return 0u64 }
+        return append_posed_block_model(mut verts, mut inds, reg, ent.item_state, at.mul(Pose4.translation(-0.5f32, 0.0f32, -0.5f32)), sky8, blk8)
+    }
+    let raised = at.mul(Pose4.translation(0.0f32, 0.15f32, 0.0f32))
+    if et == ENTITY_TYPE_LLAMA_SPIT {
+        let pose = raised.mul(Pose4.rot_y((ent.yaw_deg - 90.0f32) * d2r)).mul(Pose4.rot_z(ent.pitch_deg * d2r))
+        return render_model(mut verts, mut inds, MODEL_LLAMA_SPIT, pose, model_poses(MODEL_LLAMA_SPIT), model_sheet(LLAMA_SPIT_SHEET_X, PROJECTILE_SHEETS_Y, 64u32, 32u32), sky8, blk8)
+    }
+    if et == ENTITY_TYPE_SHULKER_BULLET {
+        // It tumbles; `getBlockLightLevel` lights it fully.
+        return render_model(mut verts, mut inds, MODEL_SHULKER_BULLET, spark_pose(ent), spark_poses(ent), model_sheet(SPARK_SHEET_X, PROJECTILE_SHEETS_Y, 64u32, 32u32), sky8, 255u8)
+    }
+    0u64
+}
+
+/// `ShulkerBulletModel.setupAnim`: the box itself takes the bullet's own yaw and pitch.
+priv fn spark_poses(ent: RemoteEntity) -> Vec<ModelPose> {
+    let poses = model_poses(MODEL_SHULKER_BULLET)
+    turn_part(MODEL_SHULKER_BULLET, mut poses, "main", ent.pitch_deg * 0.0174532925f32, ent.yaw_deg * 0.0174532925f32, 0.0f32)
+    poses
+}
+
+priv fn spark_pose(ent: RemoteEntity) -> Pose4 {
+    let age = ent.age.to_f32() + 1.0f32
+    let d2r: f32 = 0.0174532925f32
+    Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + 0.15f32, ent.z.to_f32())
+        .mul(Pose4.rot_y(std.f32.sin(age * 0.1f32) * 180.0f32 * d2r))
+        .mul(Pose4.rot_x(std.f32.cos(age * 0.1f32) * 180.0f32 * d2r))
+        .mul(Pose4.rot_z(std.f32.sin(age * 0.15f32) * 360.0f32 * d2r))
+        .mul(Pose4.scaling(-0.5f32, -0.5f32, 0.5f32))
+}
+
+/// The faint shell around a shulker's bullet, half again its size, for the see-through pass.
+/// @derived net/minecraft/client/renderer/entity/ShulkerBulletRenderer.render
+pub fn emit_spark_shell(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8) -> u64 {
+    render_model(mut verts, mut inds, MODEL_SHULKER_BULLET, spark_pose(ent).mul(Pose4.scaling(1.5f32, 1.5f32, 1.5f32)), spark_poses(ent),
+        model_sheet(SPARK_SHELL_SHEET_X, PROJECTILE_SHEETS_Y, 64u32, 32u32), sky8, 255u8)
+}
