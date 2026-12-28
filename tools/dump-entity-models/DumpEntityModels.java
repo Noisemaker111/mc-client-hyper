@@ -19,7 +19,7 @@ public final class DumpEntityModels {
         "tropical_fish_small#pattern", "tropical_fish_large#pattern",
         "allay", "enderman", "warden",
         "horse", "donkey", "skeleton_horse", "zombie_horse", "horse_armor",
-        "slime", "slime#outer", "parrot", "armor_stand", "axolotl", "bogged",
+        "slime", "slime#outer", "parrot", "armor_stand", "axolotl", "bogged", "pufferfish_small", "pufferfish_medium", "pufferfish_big",
         "cow", "mooshroom", "pig", "sheep", "sheep#fur", "chicken", "polar_bear", "panda", "spider", "cave_spider", "iron_golem", "snow_golem",
     };
 
