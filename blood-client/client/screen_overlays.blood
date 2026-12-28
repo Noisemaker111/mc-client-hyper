@@ -584,6 +584,7 @@ pub fn append_merchant_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRe
             }
         }
     }
+    push_window_slots(mut hud.vertices, mut hud.indices, w, h, ui_scale, st.container, reg)
 }
 
 /// Appends Mojang's `230x219` `BeaconScreen` (`beacon.png`) background panel + `BeaconScreen.renderLabels`
@@ -662,6 +663,7 @@ pub fn append_beacon_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedRegi
     let xx = x0 + 190.0f32 * ui_scale
     push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, xx, cy, 22.0f32 * ui_scale, 22.0f32 * ui_scale, OVERLAY_BEACON_BTN_X, OVERLAY_BEACON_BTN_Y, OVERLAY_BEACON_BTN_SIZE, OVERLAY_BEACON_BTN_SIZE, 1.0f32)
     push_sprite_rect(mut hud.vertices, mut hud.indices, w, h, xx + 2.0f32 * ui_scale, cy + 2.0f32 * ui_scale, 18.0f32 * ui_scale, 18.0f32 * ui_scale, OVERLAY_BEACON_CANCEL_X, OVERLAY_BEACON_CANCEL_Y, OVERLAY_BEACON_ICON_SIZE, OVERLAY_BEACON_ICON_SIZE, 1.0f32)
+    push_window_slots(mut hud.vertices, mut hud.indices, w, h, ui_scale, st.container, reg)
 }
 
 /// Appends Mojang's `Gui.renderPortalOverlay` fullscreen `nether_portal.png` tint when standing inside a Nether Portal.
@@ -728,6 +730,22 @@ priv fn push_widget_btn_3slice(
     push_mc_text(mut hud.vertices, mut hud.indices, sw, sh, bx + ((bw / sc + 0.5f32).to_i32() / 2 - (tw / sc + 0.5f32).to_i32() / 2).to_f32() * sc, by + 6.0f32 * sc, sc, label, 1.0f32, 1.0f32, 1.0f32, 1.0f32, true, reg)
 }
 
+/// `Screen.renderTransparentBackground`: the whole window under 0xC0101010 fading down to 0xD0101010.
+/// @derived net/minecraft/client/gui/screens/Screen.renderTransparentBackground
+pub fn push_transparent_background(mut verts: Vec<HudVertex>, mut inds: Vec<u32>) {
+    let (tr, tg, tb, ta) = unpack_argb32_overlay(0xC0101010u32)
+    let (br, bg, bb, ba) = unpack_argb32_overlay(0xD0101010u32)
+    let sb = verts.len().to_u32()
+    let neg = -1.0f32
+    let pos = 1.0f32
+    verts.push(HudVertex { x: neg, y: pos, u: neg, v: neg, r: tr, g: tg, b: tb, a: ta })
+    verts.push(HudVertex { x: pos, y: pos, u: neg, v: neg, r: tr, g: tg, b: tb, a: ta })
+    verts.push(HudVertex { x: pos, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
+    verts.push(HudVertex { x: neg, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
+    inds.push(sb); inds.push(sb + 1u32); inds.push(sb + 2u32)
+    inds.push(sb); inds.push(sb + 2u32); inds.push(sb + 3u32)
+}
+
 /// Appends Mojang's `192x192` `LecternScreen` / `BookViewScreen` (`gui/book.png`) + `"Done"` & `"Take Book"` buttons
 /// (`LecternScreen.createMenuControls` bc 13..91: `width/2 - 100, 196, 98, 20` and `width/2 + 2, 196, 98, 20`).
 /// @derived net/minecraft/client/gui/screens/inventory/BookViewScreen.renderBackground & net/minecraft/client/gui/screens/inventory/LecternScreen.createMenuControls & assets/minecraft/textures/gui/book.png
@@ -736,18 +754,7 @@ pub fn append_lectern_screen_panel(mut hud: HudMesh, st: HudState, reg: BakedReg
     let w = st.width.to_f32()
     let h = st.height.to_f32()
     if w < 1.0f32 || h < 1.0f32 { return }
-    // Mojang Screen.renderTransparentBackground dark vertical gradient (0xC0101010 -> 0xD0101010)
-    let (tr, tg, tb, ta) = unpack_argb32_overlay(0xC0101010u32)
-    let (br, bg, bb, ba) = unpack_argb32_overlay(0xD0101010u32)
-    let sb = hud.vertices.len().to_u32()
-    let neg = -1.0f32
-    let pos = 1.0f32
-    hud.vertices.push(HudVertex { x: neg, y: pos, u: neg, v: neg, r: tr, g: tg, b: tb, a: ta })
-    hud.vertices.push(HudVertex { x: pos, y: pos, u: neg, v: neg, r: tr, g: tg, b: tb, a: ta })
-    hud.vertices.push(HudVertex { x: pos, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
-    hud.vertices.push(HudVertex { x: neg, y: neg, u: neg, v: neg, r: br, g: bg, b: bb, a: ba })
-    hud.indices.push(sb); hud.indices.push(sb + 1u32); hud.indices.push(sb + 2u32)
-    hud.indices.push(sb); hud.indices.push(sb + 2u32); hud.indices.push(sb + 3u32)
+    push_transparent_background(mut hud.vertices, mut hud.indices)
     let ui_scale: f32 = if st.height >= 960u32 { 3.0f32 } else { 2.0f32 }
     // Exact Vanilla 1.21.1 `BookViewScreen.renderBackground` (bc 5..28):
     // `blit(BOOK_LOCATION, (width - 192) / 2, 2, 0, 0, 192, 192)`
