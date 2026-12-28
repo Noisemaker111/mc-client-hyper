@@ -17,6 +17,7 @@ import { compareRainfall } from "./compare-rainfall";
 import { compareBlockEntities, compareDrawn, compareHands } from "./compare-drawn";
 import { compareLight } from "./compare-light";
 import { compareSoundEvents } from "./compare-soundevents";
+import { compareBlockSounds } from "./compare-block-sounds";
 import { comparePistons } from "./compare-pistons";
 import { compareTextures } from "./compare-textures";
 import { compareParticles } from "./compare-particles";
@@ -30,7 +31,7 @@ import { Report } from "./report";
 
 const ANSWER_DIR = path.join(import.meta.dir, "answer");
 const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
-const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, soundevents: compareSoundEvents, pistons: comparePistons, textures: compareTextures, ui: compareUi };
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report, jar: () => Jar, how?: Buffer) => void> = { blocks: compareBlocks, entities: compareDrawn, "block-entities": compareBlockEntities, sky: compareSky, hands: compareHands, slots: compareSlots, particles: compareParticles, weather: compareWeather, clouds: compareClouds, rainfall: compareRainfall, sounds: compareSounds, light: compareLight, soundevents: compareSoundEvents, "block-sounds": compareBlockSounds, pistons: comparePistons, textures: compareTextures, ui: compareUi };
 export const NUMBER_FAMILIES = Object.keys(COMPARE);
 
 const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
@@ -40,9 +41,19 @@ const hashOf = (files: string[]) => { const h = crypto.createHash("sha256"); for
 export const numbersHash = () => hashOf([...filesUnder(import.meta.dir), ...filesUnder(RECORDED)]);
 export const answererHash = () => hashOf(filesUnder(ANSWER_DIR));
 
+/** What vanilla does and the client may not have written yet. Without it the client does nothing there, and that is its answer; once it has a function of this name and shape, that one answers. */
+const NOT_YET: Record<string, string> = {
+  // The player's own footsteps, over and through blocks (`Player.playStepSound`): the block stood on, and where the feet are.
+  block_step_cues: "(world: VoxelWorld, x: i32, y: i32, z: i32, feet: (f64, f64, f64), mut cues: Vec<SoundCue>)",
+  // Landing (`LivingEntity.playBlockFallSound`).
+  block_fall_cues: "(world: VoxelWorld, feet: (f64, f64, f64), mut cues: Vec<SoundCue>)",
+};
+
 /** Puts the answering program into a copy of the client: its files, and one line at the top of `main` that calls it. */
 export function addAnswerer(clientCopy: string) {
   for (const f of filesUnder(ANSWER_DIR)) fs.copyFileSync(f, path.join(clientCopy, "client", path.basename(f)));
+  const sources = filesUnder(path.join(clientCopy, "client")).filter((f) => f.endsWith(".blood") && path.basename(f) !== "answer_not_yet.blood").map((f) => fs.readFileSync(f, "utf8")).join("\n");
+  fs.writeFileSync(path.join(clientCopy, "client", "answer_not_yet.blood"), `namespace voxel_client\n${Object.entries(NOT_YET).filter(([name]) => !sources.includes(`fn ${name}(`)).map(([name, takes]) => `\npub fn ${name}${takes} {}\n`).join("")}`);
   const file = path.join(clientCopy, "client", "main.blood");
   const main = fs.readFileSync(file, "utf8");
   const hook = '        if args.len() == 5u64 && args[0u64] == "answer" { return answer_main(args.view_of()) }\n';
