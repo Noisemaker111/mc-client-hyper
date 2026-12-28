@@ -9,7 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
-static uint8_t *g_wav_buf; static size_t g_wav_cap;
+static HWAVEOUT g_out; static WAVEHDR g_head[8]; static uint8_t g_block[8][4096];
 typedef struct {
     HINSTANCE hinst; HWND hwnd;
     uint32_t width, height, keys, hotbar_key, buttons_held, chat_len;
@@ -99,14 +99,14 @@ int32_t win32_window_set_title(const uint8_t *title, size_t title_len) { if (!g_
 uint64_t win32_window_hinstance(void) { return (uint64_t)(uintptr_t)g_win.hinst; }
 uint64_t win32_window_hwnd(void) { return (uint64_t)(uintptr_t)g_win.hwnd; }
 /* @derived net/minecraft/client/sounds/SoundEngine */
-int32_t win32_play_wav_async(const uint8_t *wav, size_t len) {
-    if (!wav || len < 44u || len > 4u * 1024u * 1024u) return -1;
-    if (len > g_wav_cap) { uint8_t *nb = (uint8_t *)realloc(g_wav_buf, len); if (!nb) return -2; g_wav_buf = nb; g_wav_cap = len; }
-    PlaySoundA(NULL, NULL, 0); memcpy(g_wav_buf, wav, len); return PlaySoundA((LPCSTR)g_wav_buf, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) ? 0 : -3;
+int32_t win32_queue_sound(const uint8_t *pcm, size_t len) {
+    WAVEFORMATEX f = { WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0 }; if (!g_out && waveOutOpen(&g_out, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL)) { g_out = NULL; return 0; }
+    int32_t left = 0; WAVEHDR *h = NULL; for (int i = 0; i < 8; i++) if (!(g_head[i].dwFlags & WHDR_INQUEUE)) { left++; h = &g_head[i]; h->lpData = (LPSTR)g_block[i]; }
+    if (h && len && len <= sizeof(g_block[0])) { if (h->dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(g_out, h, sizeof(*h)); memcpy(h->lpData, pcm, len); h->dwBufferLength = (DWORD)len; h->dwFlags = 0; waveOutPrepareHeader(g_out, h, sizeof(*h)); waveOutWrite(g_out, h, sizeof(*h)); left--; } return left;
 }
-int32_t win32_window_close(void) { PlaySoundA(NULL, NULL, 0); set_capture_mode(0); if (g_win.hwnd) { DestroyWindow(g_win.hwnd); g_win.hwnd = NULL; } g_win.closed = 1; return 0; }
+int32_t win32_window_close(void) { if (g_out) { waveOutReset(g_out); waveOutClose(g_out); g_out = NULL; memset(g_head, 0, sizeof(g_head)); } set_capture_mode(0); if (g_win.hwnd) { DestroyWindow(g_win.hwnd); g_win.hwnd = NULL; } g_win.closed = 1; return 0; }
 #else
 int32_t win32_window_open(const uint8_t *t, size_t l, uint32_t w, uint32_t h) { (void)t; (void)l; (void)w; (void)h; return -1; } int32_t win32_window_poll(uint8_t *o, size_t l) { (void)o; (void)l; return 0; } int32_t win32_window_poll_chat(uint8_t *o, size_t l) { (void)o; (void)l; return 0; }
-int32_t win32_window_set_title(const uint8_t *t, size_t l) { (void)t; (void)l; return -1; } int32_t win32_play_wav_async(const uint8_t *w, size_t l) { (void)w; (void)l; return 0; }
+int32_t win32_window_set_title(const uint8_t *t, size_t l) { (void)t; (void)l; return -1; } int32_t win32_queue_sound(const uint8_t *w, size_t l) { (void)w; (void)l; return 0; }
 uint64_t win32_window_hinstance(void) { return 0; } uint64_t win32_window_hwnd(void) { return 0; } int32_t win32_window_close(void) { return 0; }
 #endif

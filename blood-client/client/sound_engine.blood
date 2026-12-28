@@ -1,0 +1,486 @@
+/// What is heard: any number of sounds at once, picked from Mojang's `sounds.json`, each from its own place, mixed into
+/// the stereo the speakers get. `Win32Host.queue_sound` takes it a block at a time.
+namespace voxel_client
+
+/// `SoundSource`, as the protocol counts them.
+pub const SOUND_WEATHER: u8 = 3u8
+pub const SOUND_BLOCKS: u8 = 4u8
+
+/// `Library.DEFAULT_CHANNEL_COUNT` less the eight kept for music: a sound past these is not played.
+pub const MAX_VOICES: u64 = 247u64
+pub const MIX_RATE: u32 = 44_100u32
+/// Frames to a block handed to the speakers, 23 ms, and how many wait there at most.
+pub const MIX_FRAMES: u64 = 1_024u64
+priv const MIX_WAITING: i32 = 4i32
+priv const MIX_BLOCKS: i32 = 8i32
+
+/// A sound asked for, or with `stop`, sounds to end: of one source or any (255), of one name or any (`""`).
+pub struct SoundCue {
+    pub name: str
+    pub source: u8
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub volume: f32 = 1.0f32
+    pub pitch: f32 = 1.0f32
+    /// How far chance carries the pitch either way, as a part of it.
+    pub wobble: f32 = 0.0f32
+    /// Which of the event's files plays, where the server says.
+    pub seed: Option<u64> = .None
+    /// The entity it moves with, or 0.
+    pub entity: i32 = 0
+    pub stop: bool = false
+}
+
+/// `SoundType.getBreakSound` as a block breaks, `getPlaceSound` as it is placed, `getHitSound` as it is dug.
+/// @derived net/minecraft/client/renderer/LevelRenderer.levelEvent & net/minecraft/world/item/BlockItem.place & net/minecraft/client/multiplayer/MultiPlayerGameMode.continueDestroyBlock
+pub fn block_break_cue(st: u16, x: i32, y: i32, z: i32) -> SoundCue {
+    let s = block_sounds(st)
+    block_cue(s.broken, x, y, z, (s.volume + 1.0f32) / 2.0f32, s.pitch * 0.8f32)
+}
+
+pub fn block_place_cue(st: u16, x: i32, y: i32, z: i32) -> SoundCue {
+    let s = block_sounds(st)
+    block_cue(s.place, x, y, z, (s.volume + 1.0f32) / 2.0f32, s.pitch * 0.8f32)
+}
+
+pub fn block_dig_cue(st: u16, x: i32, y: i32, z: i32) -> SoundCue {
+    let s = block_sounds(st)
+    block_cue(s.hit, x, y, z, (s.volume + 1.0f32) / 8.0f32, s.pitch * 0.5f32)
+}
+
+priv fn block_cue(sound: u16, x: i32, y: i32, z: i32, volume: f32, pitch: f32) -> SoundCue {
+    SoundCue {
+        name: SOUND_EVENT_NAMES[sound.to_u64()].clone(), source: SOUND_BLOCKS,
+        x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5, volume, pitch,
+    }
+}
+
+/// @derived net/minecraft/client/renderer/LevelRenderer.tickRain
+pub fn rain_cue(r: RainSound) -> SoundCue {
+    SoundCue {
+        name: if r.above { "weather.rain.above" } else { "weather.rain" }, source: SOUND_WEATHER,
+        x: r.x, y: r.y, z: r.z, volume: r.volume, pitch: r.pitch,
+    }
+}
+
+/// `Holder<SoundEvent>`: a number, or a name with perhaps a range. Returns the name and where reading stopped.
+/// @derived net/minecraft/sounds/SoundEvent.STREAM_CODEC
+pub fn read_sound_event(raw: [u8], at: u64) -> (str, u64) fails { NetError } {
+    let (id, next) = mc_read_varint(raw, at)?
+    if id > 0 {
+        let i = (id - 1).to_u64()
+        return (if i < SOUND_EVENT_NAMES.len() { SOUND_EVENT_NAMES[i].clone() } else { "" }, next)
+    }
+    let (name, p1) = mc_read_string(raw, next)?
+    let (ranged, p2) = mc_read_u8(raw, p1)?
+    (strip_mc_namespace(name), if ranged != 0u8 { p2 + 4u64 } else { p2 })
+}
+
+/// `Sound (0x68)` and `SoundEntity (0x67)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundSoundPacket & net/minecraft/network/protocol/game/ClientboundSoundEntityPacket
+pub fn read_sound_packet(raw: [u8], on_entity: bool) -> SoundCue fails { NetError } {
+    let (name, p1) = read_sound_event(raw, 0u64)?
+    let (source, p2) = mc_read_varint(raw, p1)?
+    let cue = SoundCue { name, source: source.to_u8() }
+    let at = p2
+    if on_entity {
+        let (id, p3) = mc_read_varint(raw, p2)?
+        cue.entity = id
+        at = p3
+    } else {
+        let (x, p3) = mc_read_i32_be(raw, p2)?
+        let (y, p4) = mc_read_i32_be(raw, p3)?
+        let (z, p5) = mc_read_i32_be(raw, p4)?
+        cue.x = x.to_f64() / 8.0
+        cue.y = y.to_f64() / 8.0
+        cue.z = z.to_f64() / 8.0
+        at = p5
+    }
+    let (volume, p6) = mc_read_f32_be(raw, at)?
+    let (pitch, p7) = mc_read_f32_be(raw, p6)?
+    let (seed, _p8) = mc_read_i64_be(raw, p7)?
+    cue.volume = volume
+    cue.pitch = pitch
+    cue.seed = .Some(seed.to_u64())
+    cue
+}
+
+/// `StopSound (0x6C)`.
+/// @derived net/minecraft/network/protocol/game/ClientboundStopSoundPacket
+pub fn read_stop_sound_packet(raw: [u8]) -> SoundCue fails { NetError } {
+    let (flags, p1) = mc_read_u8(raw, 0u64)?
+    let cue = SoundCue { name: "", source: 255u8, stop: true }
+    let at = p1
+    if (flags & 1u8) != 0u8 {
+        let (source, p2) = mc_read_varint(raw, at)?
+        cue.source = source.to_u8()
+        at = p2
+    }
+    if (flags & 2u8) != 0u8 {
+        let (name, _p3) = mc_read_string(raw, at)?
+        cue.name = strip_mc_namespace(name)
+    }
+    cue
+}
+
+/// One line of an event in `sounds.json`: a file, or another event to pick from in its place.
+pub struct SoundChoice {
+    pub name: str
+    pub is_event: bool = false
+    pub volume: f32 = 1.0f32
+    pub pitch: f32 = 1.0f32
+    pub weight: i32 = 1
+    pub stream: bool = false
+    pub range: f32 = 16.0f32
+}
+
+/// `sounds.json`, and where each file it names lies among the player's own Minecraft assets.
+pub struct SoundBook {
+    pub root: str
+    pub events: Map<str, Vec<SoundChoice>>
+    pub hashes: Map<str, str>
+}
+
+priv fn json_f32(c: std.json.Cursor, otherwise: f32) -> f32 {
+    try { c.as_f64()?.to_f32() } catch { std.json.Bad { .. } => otherwise }
+}
+
+/// @derived net/minecraft/client/resources/sounds/SoundEventRegistrationSerializer.getSounds
+pub fn read_sounds_json(raw: [u8]) -> Map<str, Vec<SoundChoice>> {
+    let events: Map<str, Vec<SoundChoice>> = Map.new()
+    let cur = std.json.Cursor.new(raw)
+    loop {
+        let .Ok(.Some(event)) = try cur.next_field() else { break }
+        let .Ok(name) = try event.key_str() else { continue }
+        let choices: Vec<SoundChoice> = []
+        let body = event.value
+        loop {
+            let .Ok(.Some(part)) = try body.next_field() else { break }
+            if !part.key_eq("sounds") { continue }
+            let list = part.value
+            loop {
+                let .Ok(.Some(entry)) = try list.next_elem() else { break }
+                if (try entry.as_str()) is .Ok(file) {
+                    choices.push(SoundChoice { name: strip_mc_namespace(file) })
+                    continue
+                }
+                let choice = SoundChoice { name: "" }
+                loop {
+                    let .Ok(.Some(f)) = try entry.next_field() else { break }
+                    if f.key_eq("name") {
+                        if (try f.value.as_str()) is .Ok(file) { choice.name = strip_mc_namespace(file) }
+                    } else if f.key_eq("type") {
+                        if (try f.value.as_str()) is .Ok(kind) { choice.is_event = kind == "event" }
+                    } else if f.key_eq("volume") { choice.volume = json_f32(f.value, 1.0f32) }
+                    else if f.key_eq("pitch") { choice.pitch = json_f32(f.value, 1.0f32) }
+                    else if f.key_eq("weight") { choice.weight = json_f32(f.value, 1.0f32).to_i32() }
+                    else if f.key_eq("attenuation_distance") { choice.range = json_f32(f.value, 16.0f32) }
+                    else if f.key_eq("stream") { choice.stream = try { f.value.as_bool()? } catch { std.json.Bad { .. } => false } }
+                }
+                choices.push(move choice)
+            }
+        }
+        events.insert(move name, move choices)
+    }
+    events
+}
+
+/// Every sound file of the asset index, by key.
+priv fn read_sound_hashes(index: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let cur = std.json.Cursor.new(index)
+    loop {
+        let .Ok(.Some(part)) = try cur.next_field() else { break }
+        if !part.key_eq("objects") { continue }
+        let objects = part.value
+        loop {
+            let .Ok(.Some(object)) = try objects.next_field() else { break }
+            let .Ok(key) = try object.key_str() else { continue }
+            if !key.starts_with("minecraft/sounds") { continue }
+            let body = object.value
+            loop {
+                let .Ok(.Some(f)) = try body.next_field() else { break }
+                if f.key_eq("hash") && (try f.value.as_str()) is .Ok(hash) { out.insert(key.clone(), hash) }
+            }
+        }
+    }
+    out
+}
+
+priv fn read_asset(root: str, hashes: Map<str, str>, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(h) = hashes.lookup(key) else { return .None }
+    if h.len() < 4u64 { return .None }
+    let .Ok(raw) = try std.sys.Fs.read("${root}/objects/${h[0u64..2u64]}/${h}") else { return .None }
+    .Some(raw)
+}
+
+/// `.None` where the player has no Minecraft assets: the game is then silent, and says so.
+/// @derived net/minecraft/client/sounds/SoundManager.prepare
+pub fn SoundBook.open(assets_dir: str) -> Option<SoundBook> needs { std.sys.Env, std.sys.Fs } {
+    let .Some((root, index_file)) = discover_mc_assets_index(assets_dir) else { return .None }
+    let .Ok(index) = try std.sys.Fs.read(index_file) else { return .None }
+    let hashes = read_sound_hashes(index.view_of())
+    let .Some(json) = read_asset(root.clone(), hashes, "minecraft/sounds.json") else { return .None }
+    .Some(SoundBook { root, events: read_sounds_json(json.view_of()), hashes })
+}
+
+/// @derived net/minecraft/client/sounds/WeighedSoundEvents.getWeight
+priv fn SoundBook.weight(b: SoundBook, name: str) -> i32 {
+    let total = 0i32
+    if b.events.get_view(name) is .Some(list) {
+        for i in 0u64..list.len() { total += if list[i].is_event { b.weight(list[i].name.clone()) } else { list[i].weight } }
+    }
+    total
+}
+
+/// The file an event plays, by the dice: heavier ones more often.
+/// @derived net/minecraft/client/sounds/WeighedSoundEvents.getSound
+pub fn SoundBook.pick(b: SoundBook, name: str, mut dice: JavaRandom) -> Option<SoundChoice> {
+    let total = b.weight(name.clone())
+    if total <= 0i32 { return .None }
+    let left = dice.below(total.to_u64()).to_i32()
+    let .Some(list) = b.events.get_view(name) else { return .None }
+    for i in 0u64..list.len() {
+        let c = list[i]
+        left -= if c.is_event { b.weight(c.name.clone()) } else { c.weight }
+        if left >= 0i32 { continue }
+        if !c.is_event {
+            return .Some(SoundChoice { name: c.name.clone(), volume: c.volume, pitch: c.pitch, weight: c.weight, stream: c.stream, range: c.range })
+        }
+        let .Some(inner) = b.pick(c.name.clone(), mut dice) else { return .None }
+        inner.volume = inner.volume * c.volume
+        inner.pitch = inner.pitch * c.pitch
+        inner.stream = inner.stream || c.stream
+        return .Some(inner)
+    }
+    .None
+}
+
+/// A decoded file: 16-bit samples, a pair to a frame where it is stereo.
+pub struct SoundWave {
+    pub pcm: Vec<u8>
+    pub channels: u64
+    pub rate: u32
+}
+
+pub struct SoundVoice {
+    pub name: str
+    pub file: str
+    pub source: u8
+    pub entity: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub gain: f32
+    pub range: f32
+    /// Frames of the file to a frame heard, over 65,536.
+    pub step: u64
+    /// Where in the file it is, in the same.
+    pub cursor: u64
+    /// What each speaker had at the end of the last block; below zero before the first.
+    pub left: f32
+    pub right: f32
+}
+
+pub struct SoundPlayer {
+    pub book: Option<SoundBook>
+    pub waves: Map<str, SoundWave>
+    pub voices: Vec<SoundVoice>
+    pub dice: JavaRandom
+    pub self_id: i32 = 0
+}
+
+/// Where the ears are, and which way is right, up and ahead of them.
+@derive(Copy)
+pub struct Ears {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub ahead: math.Vec3
+}
+
+pub fn SoundPlayer.new(move book: Option<SoundBook>, seed: u64) -> SoundPlayer {
+    SoundPlayer { book: move book, waves: Map.new(), voices: [], dice: JavaRandom.seeded(seed) }
+}
+
+/// How many frames a file says it has: the last page's position.
+priv fn ogg_frames(ogg: [u8]) -> u64 {
+    if ogg.len() < 27u64 { return 0u64 }
+    let at = ogg.len() - 14u64
+    while at > 0u64 {
+        at -= 1u64
+        if ogg[at] == 79u8 && ogg[at + 1u64] == 103u8 && ogg[at + 2u64] == 103u8 && ogg[at + 3u64] == 83u8 {
+            let frames = 0u64
+            for i in 0u64..8u64 { frames = (frames << 8u64) | ogg[at + 13u64 - i].to_u64() }
+            return frames
+        }
+    }
+    0u64
+}
+
+pub fn read_wave(ogg: [u8]) -> Option<SoundWave> {
+    let .Ok((pcm, rate, channels, written, _total)) = try decode_ogg_vorbis_pcm16(ogg, ogg_frames(ogg)) else { return .None }
+    if written == 0u32 || rate == 0u32 || channels == 0u32 { return .None }
+    .Some(SoundWave { pcm, channels: channels.to_u64(), rate })
+}
+
+/// Reads an event's files before they are first heard.
+pub fn SoundPlayer.ready(mut p: SoundPlayer, name: str) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    if p.book is .Some(book) && book.events.get_view(name) is .Some(list) {
+        for i in 0u64..list.len() { if !list[i].is_event && !list[i].stream { files.push(list[i].name.clone()) } }
+    }
+    for i in 0u64..files.len() { let _ = p.load(files[i].clone()) }
+}
+
+priv fn SoundPlayer.load(mut p: SoundPlayer, file: str) -> bool needs { std.sys.Fs } {
+    if p.waves.get_view(file) is .Some(_) { return true }
+    let .Some(book) = p.book else { return false }
+    let .Some(ogg) = read_asset(book.root.clone(), book.hashes, "minecraft/sounds/${file}.ogg") else { return false }
+    let .Some(wave) = read_wave(ogg.view_of()) else { return false }
+    p.waves.insert(file.clone(), move wave)
+    true
+}
+
+/// Where an entity is; the player's own is at the ears.
+priv fn SoundPlayer.place_of(p: SoundPlayer, world: VoxelWorld, ears: Ears, id: i32) -> Option<(f64, f64, f64)> {
+    if id == p.self_id { return .Some((ears.x, ears.y, ears.z)) }
+    let .Some(e) = world.entities.get_view(id) else { return .None }
+    .Some((e.x, e.y, e.z))
+}
+
+/// Starts or stops what a cue asks. Music and the nether's loops, which vanilla streams, are asked for by neither
+/// the server nor the world, and are left out.
+/// @derived net/minecraft/client/sounds/SoundEngine.play & net/minecraft/client/sounds/SoundEngine.stop
+pub fn SoundPlayer.cue(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, c: SoundCue) needs { std.sys.Fs } {
+    if c.stop {
+        let kept: Vec<SoundVoice> = []
+        while (try p.voices.pop()) is .Ok(v) {
+            if (c.source != 255u8 && c.source != v.source) || (!c.name.is_empty() && c.name != v.name) { kept.push(move v) }
+        }
+        p.voices = move kept
+        return
+    }
+    if p.voices.len() >= MAX_VOICES { return }
+    let dice = JavaRandom.seeded(if c.seed is .Some(s) { s } else { (p.dice.bits(32u64) << 32u64) | p.dice.bits(32u64) })
+    let picked: Option<SoundChoice> = if p.book is .Some(book) { book.pick(c.name.clone(), mut dice) } else { .None }
+    let .Some(choice) = picked else { return }
+    let volume = c.volume * choice.volume
+    if volume <= 0.0f32 || choice.stream { return }
+    let (x, y, z) = (c.x, c.y, c.z)
+    if c.entity != 0 {
+        let .Some(at) = p.place_of(world, ears, c.entity) else { return }
+        x = at.0
+        y = at.1
+        z = at.2
+    }
+    if !p.load(choice.name.clone()) { return }
+    let .Some(wave) = p.waves.get_view(choice.name) else { return }
+    let chance = if c.wobble > 0.0f32 { (p.dice.next_f32() - p.dice.next_f32()) * c.wobble } else { 0.0f32 }
+    let pitch = c.pitch * (1.0f32 + chance) * choice.pitch
+    let speed = if pitch < 0.5f32 { 0.5f32 } else if pitch > 2.0f32 { 2.0f32 } else { pitch }
+    p.voices.push(SoundVoice {
+        name: c.name.clone(), file: choice.name.clone(), source: c.source, entity: c.entity, x, y, z,
+        gain: if volume > 1.0f32 { 1.0f32 } else { volume }, range: (if volume > 1.0f32 { volume } else { 1.0f32 }) * choice.range,
+        step: (speed.to_f64() * wave.rate.to_f64() / MIX_RATE.to_f64() * 65_536.0 + 0.5).to_u64(), cursor: 0u64, left: -1.0f32, right: -1.0f32,
+    })
+}
+
+/// What the left and right speaker get of a sound this far right, up and ahead, out of `range` blocks: full at the
+/// ears, fading evenly to nothing, and swung half again as wide in front. The numbers are OpenAL Soft 1.23.1's own,
+/// read off the library Minecraft ships with its stereo output.
+/// @derived com/mojang/blaze3d/audio/Channel.linearAttenuation
+pub fn speaker_gains(right: f32, up: f32, ahead: f32, range: f32) -> (f32, f32) {
+    let far = std.f32.sqrt(right * right + up * up + ahead * ahead)
+    if far >= range { return (0.0f32, 0.0f32) }
+    let near = 1.0f32 - far / range
+    let (side, front) = (0.0f32, 1.0f32)
+    if far > 0.0001f32 {
+        side = right / far
+        front = ahead / far
+        if front > 0.0f32 {
+            let flat = std.f32.sqrt(side * side + front * front)
+            let turn = std.f32.atan2(side, front) * 1.5f32
+            let quarter = 1.57079633f32
+            let held = if turn > quarter { quarter } else if turn < -quarter { -quarter } else { turn }
+            side = flat * std.f32.sin(held)
+            front = flat * std.f32.cos(held)
+        }
+    }
+    let middle = 0.5f32 + 0.0957f32 * front
+    ((middle - 0.5f32 * side) * near, (middle + 0.5f32 * side) * near)
+}
+
+priv fn sample_at(pcm: [u8], i: u64) -> f32 {
+    let at = i * 2u64
+    if at + 1u64 >= pcm.len() { return 0.0f32 }
+    (pcm[at].to_u16() | (pcm[at + 1u64].to_u16() << 8u16)).to_i16().to_f32()
+}
+
+/// The next `frames` of everything playing, as 16-bit stereo. A stereo file has no place: it is heard as it is.
+/// @derived net/minecraft/client/sounds/SoundEngine.tickNonPaused & com/mojang/blaze3d/audio/Channel
+pub fn SoundPlayer.mix(mut p: SoundPlayer, world: VoxelWorld, ears: Ears, frames: u64) -> Vec<u8> {
+    let sum = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    let kept: Vec<SoundVoice> = []
+    let voices = std.mem.take(mut p.voices)
+    while (try voices.pop()) is .Ok(v) {
+        if v.entity != 0 {
+            let .Some(at) = p.place_of(world, ears, v.entity) else { continue }
+            v.x = at.0
+            v.y = at.1
+            v.z = at.2
+        }
+        let .Some(wave) = p.waves.get_view(v.file) else { continue }
+        let d = math.Vec3.new((v.x - ears.x).to_f32(), (v.y - ears.y).to_f32(), (v.z - ears.z).to_f32())
+        let placed = wave.channels == 1u64
+        let (l, r) = if placed { speaker_gains(d.dot(ears.right), d.dot(ears.up), d.dot(ears.ahead), v.range) } else { (1.0f32, 1.0f32) }
+        let (to_l, to_r) = (l * v.gain, r * v.gain)
+        if v.left < 0.0f32 {
+            v.left = to_l
+            v.right = to_r
+        }
+        let length = wave.pcm.len() / 2u64 / wave.channels
+        let pcm = wave.pcm.view_of()
+        for i in 0u64..frames {
+            let whole = v.cursor >> 16u64
+            if whole >= length { break }
+            let part = (v.cursor & 65_535u64).to_f32() / 65_536.0f32
+            let t = i.to_f32() / frames.to_f32()
+            let a = sample_at(pcm, whole * wave.channels)
+            let left = a + (sample_at(pcm, (whole + 1u64) * wave.channels) - a) * part
+            let right = left
+            if !placed {
+                let b = sample_at(pcm, whole * wave.channels + 1u64)
+                right = b + (sample_at(pcm, (whole + 1u64) * wave.channels + 1u64) - b) * part
+            }
+            sum[i * 2u64] += left * (v.left + (to_l - v.left) * t)
+            sum[i * 2u64 + 1u64] += right * (v.right + (to_r - v.right) * t)
+            v.cursor += v.step
+        }
+        v.left = to_l
+        v.right = to_r
+        if (v.cursor >> 16u64) < length { kept.push(move v) }
+    }
+    p.voices = move kept
+    let out = std.bytes.Bytes.with_capacity(frames * 4u64)
+    for i in 0u64..sum.len() {
+        let s = sum[i]
+        out.push_u16_le((if s > 32_767.0f32 { 32_767.0f32 } else if s < -32_768.0f32 { -32_768.0f32 } else { s }).to_i32().to_i16().to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Once a frame: starts what the world asked for since the last, and keeps the speakers fed.
+pub fn SoundPlayer.frame(mut p: SoundPlayer, mut world: VoxelWorld, ears: Ears) needs { std.sys.Fs, Win32Host } {
+    for i in 0u64..world.sounds.len() { p.cue(world, ears, world.sounds[i]) }
+    world.sounds.clear()
+    let empty: Vec<u8> = []
+    let free = Win32Host.queue_sound(empty.view_of())
+    while MIX_BLOCKS - free < MIX_WAITING && free > 0i32 {
+        let block = p.mix(world, ears, MIX_FRAMES)
+        free = Win32Host.queue_sound(block.view_of())
+    }
+}
