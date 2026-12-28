@@ -1615,17 +1615,20 @@ pub fn emit_worn_armor(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     if ent.gear == 0u16 { return 0u64 }
     let et = ent.entity_type
     let stand = et == ENTITY_TYPE_ARMOR_STAND
-    let root = biped_root_pose(ent)
+    let trader = et == ENTITY_TYPE_VILLAGER || et == ENTITY_TYPE_WANDERING_TRADER
+    let root = if trader { living_root(ent, 0.9375f32) } else { biped_root_pose(ent) }
     let anim = humanoid_anim(ent)
     let q: u64 = 0u64
     for slot in 0u32..4u32 {
         let material = ((ent.gear >> (slot.to_u16() * 4u16)) & 0x000fu16).to_u32()
-        if material == ARMOR_NONE { continue }
+        if material == ARMOR_NONE || trader && material != ARMOR_PUMPKIN { continue }
         if material == ARMOR_PUMPKIN {
+            // `CustomHeadLayer.translateToHead`, a villager's a little lower.
             let pose = root.apply_model_part(0.0f32, if stand { 1.0f32 } else { 0.0f32 }, 0.0f32, anim.head_x, anim.head_y, 0.0f32)
                 .mul(Pose4.translation(0.0f32, -0.25f32, 0.0f32))
                 .mul(Pose4.rot_y(3.1415927f32))
                 .mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32))
+                .mul(Pose4.translation(0.0f32, if et == ENTITY_TYPE_VILLAGER { 0.1875f32 } else { 0.0f32 }, 0.0f32))
                 .mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
             q += append_posed_block_model(mut verts, mut inds, reg, 5_866u16, pose, sky8, blk8)
         } else if material == ARMOR_ELYTRA {
@@ -1688,7 +1691,7 @@ pub fn emit_gui_player_model(
 priv fn biped_root_pose(ent: RemoteEntity) -> Pose4 {
     // `PlayerRenderer.scale`, `IllagerRenderer.scale`, `WitchRenderer.scale`
     let t = ent.entity_type
-    let small = t == ENTITY_TYPE_PLAYER || t == ENTITY_TYPE_PILLAGER || t == ENTITY_TYPE_VINDICATOR || t == ENTITY_TYPE_EVOKER || t == ENTITY_TYPE_WITCH
+    let small = t == ENTITY_TYPE_PLAYER || t == ENTITY_TYPE_ILLUSIONER || t == ENTITY_TYPE_PILLAGER || t == ENTITY_TYPE_VINDICATOR || t == ENTITY_TYPE_EVOKER || t == ENTITY_TYPE_WITCH
     living_root(ent, if small { 0.9375f32 } else if t == ENTITY_TYPE_HUSK { 1.0625f32 } else if t == ENTITY_TYPE_WITHER_SKELETON { 1.2f32 } else if t == ENTITY_TYPE_GIANT { 6.0f32 } else { 1.0f32 })
 }
 
@@ -2297,7 +2300,7 @@ pub fn emit_worn_skull(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEn
     if ent.baby && et != ENTITY_TYPE_VILLAGER && et != ENTITY_TYPE_ZOMBIE_VILLAGER {
         pose = pose.mul(Pose4.translation(0.0f32, 0.03125f32, 0.0f32)).mul(Pose4.scaling(0.7f32, 0.7f32, 0.7f32)).mul(Pose4.translation(0.0f32, 1.0f32, 0.0f32))
     }
-    pose = pose.apply_model_part(neck.x, 0.0f32, neck.z, nod, turn, 0.0f32)
+    pose = pose.apply_model_part(neck.x, if stand { 1.0f32 } else { 0.0f32 }, neck.z, nod, turn, 0.0f32)
     if banner {
         // `CustomHeadLayer.translateToHead`, the item model's `display.head` and `ItemRenderer`'s half block back.
         let hung = pose.mul(Pose4.translation(0.0f32, -0.25f32, 0.0f32)).mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.scaling(0.625f32, -0.625f32, -0.625f32))

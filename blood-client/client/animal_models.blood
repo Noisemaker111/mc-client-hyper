@@ -215,7 +215,25 @@ priv fn pose_cat(layer: u64, ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Ga
     pitch_part(layer, mut poses, "body", 3.1415927f32 / 2.0f32)
     // `OcelotModel` steps with the other diagonal first.
     trot(layer, mut poses, g, -1.0f32)
-    pitch_part(layer, mut poses, "tail2", 1.7278761f32 + 3.1415927f32 / 4.0f32 * std.f32.cos(g.swing) * g.amount)
+    let crouching = (ent.stance & 0x40u8) != 0u8
+    let sprinting = !crouching && (ent.stance & 0x80u8) != 0u8
+    let sway: f32 = if crouching { 0.47123894f32 } else if sprinting { 3.1415927f32 / 10.0f32 } else { 3.1415927f32 / 4.0f32 }
+    pitch_part(layer, mut poses, "tail2", 1.7278761f32 + sway * std.f32.cos(g.swing) * g.amount)
+    if crouching {
+        for (name, y, z) in [("body", 1.0f32, 0.0f32), ("head", 2.0f32, 0.0f32), ("tail1", 1.0f32, 0.0f32), ("tail2", -4.0f32, 2.0f32)] {
+            move_part(layer, mut poses, name, 0.0f32, y, z)
+        }
+        pitch_part(layer, mut poses, "tail1", 1.5707964f32)
+    } else if sprinting {
+        // The tail streams out behind, and the legs gallop: each pair a little out of step.
+        let tail = poses[model_part(layer, "tail1")]
+        let tip = poses[model_part(layer, "tail2")]
+        move_part(layer, mut poses, "tail2", 0.0f32, tail.y - tip.y, 2.0f32)
+        pitch_part(layer, mut poses, "tail1", 1.5707964f32)
+        for (name, lag) in [("left_hind_leg", 0.0f32), ("right_hind_leg", 0.3f32), ("left_front_leg", 3.4415927f32), ("right_front_leg", 3.1415927f32)] {
+            pitch_part(layer, mut poses, name, std.f32.cos(g.swing * 0.6662f32 + lag) * g.amount)
+        }
+    }
     if (ent.mob_flags & 0x01u8) != 0u8 {
         pitch_part(layer, mut poses, "body", 3.1415927f32 / 4.0f32)
         move_part(layer, mut poses, "body", 0.0f32, -4.0f32, 5.0f32)
