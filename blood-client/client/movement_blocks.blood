@@ -1,0 +1,734 @@
+/// The world as something that moves meets it: block shapes as vanilla holds them, what touches a box, and what fluids do.
+namespace voxel_client
+
+/// The shape is vanilla's one whole block, that it compares by strict overlap.
+pub const MOVES_WHOLE: u32 = 1u32
+/// The shape reaches out of its own block.
+pub const MOVES_LARGE: u32 = 2u32
+pub const MOVES_SUFFOCATES: u32 = 4u32
+pub const MOVES_CLIMBABLE: u32 = 8u32
+/// An open trapdoor: climbable over a ladder that faces as it does.
+pub const MOVES_OPEN_TRAPDOOR: u32 = 16u32
+/// Two bits from here: which way an open trapdoor or a ladder faces.
+pub const MOVES_FACING: u32 = 32u32
+pub const MOVES_LADDER: u32 = 128u32
+pub const MOVES_FENCE: u32 = 256u32
+pub const MOVES_WALL_OR_GATE: u32 = 512u32
+pub const MOVES_BLOCKS_MOTION: u32 = 1_024u32
+pub const MOVES_ICE: u32 = 2_048u32
+pub const MOVES_AIR: u32 = 4_096u32
+/// Four bits from here, south, west, north and east: the side is sturdy.
+pub const MOVES_STURDY: u32 = 8_192u32
+pub const MOVES_BREAKS_FALL: u32 = 131_072u32
+
+pub const DOES_WEB: u8 = 1u8
+pub const DOES_BERRIES: u8 = 2u8
+pub const DOES_POWDER_SNOW: u8 = 3u8
+pub const DOES_HONEY: u8 = 4u8
+pub const DOES_BUBBLES_UP: u8 = 5u8
+pub const DOES_BUBBLES_DOWN: u8 = 6u8
+pub const DOES_SLIME: u8 = 7u8
+pub const DOES_BED: u8 = 8u8
+pub const DOES_SCAFFOLDING: u8 = 9u8
+pub const DOES_SCAFFOLDING_FLOOR: u8 = 10u8
+pub const DOES_MOVING_PISTON: u8 = 11u8
+pub const DOES_WATER: u8 = 12u8
+
+pub const SHAPE_NONE: u32 = 0u32
+pub const SHAPE_WHOLE: u32 = 1u32
+priv const SHAPE_SCAFFOLDING: u32 = 2u32
+priv const SHAPE_SCAFFOLDING_FLOOR: u32 = 3u32
+priv const SHAPE_POWDER_SNOW: u32 = 4u32
+
+pub const AXIS_X: u8 = 0u8
+pub const AXIS_Y: u8 = 1u8
+pub const AXIS_Z: u8 = 2u8
+
+/// How near is touching, everywhere vanilla compares shapes.
+priv const NEAR: f64 = 0.0000001
+
+@derive(Copy)
+pub struct MoveKind {
+    pub shape: u32
+    pub flags: u32
+    pub does: u8
+    /// 0 none, 1 water, 2 lava.
+    pub fluid: u8
+    pub falling: bool
+    pub amount: u8
+    /// The furthest its place in the world shifts it.
+    pub sway: f64
+    pub friction: f32
+    pub speed: f32
+    pub jump: f32
+}
+
+/// Where a shape's cutting lines and cells stand in `MoveShapes`; `n` counts cells, so there is one line more.
+@derive(Copy)
+pub struct ShapeAt {
+    pub line: [u32; 3]
+    pub n: [u32; 3]
+    pub cell: u32
+}
+
+/// @derived net/minecraft/world/phys/shapes/VoxelShape
+pub struct MoveShapes {
+    pub at: Vec<ShapeAt>
+    pub lines: Vec<f64>
+    pub cells: Vec<bool>
+}
+
+/// A box in the world.
+/// @derived net/minecraft/world/phys/AABB
+@derive(Copy)
+pub struct MoveBox {
+    pub lo: [f64; 3]
+    pub hi: [f64; 3]
+}
+
+/// A shape somewhere in the world.
+@derive(Copy)
+pub struct Collider {
+    pub shape: u32
+    /// What its block's place shifts it by, before the place itself.
+    pub sway: [f64; 3]
+    pub at: [i32; 3]
+}
+
+/// What is asked of a world to move in it.
+pub trait MovePlace {
+    fn state_at(p: Self, x: i32, y: i32, z: i32) -> u16
+    /// Whether the column that block is in has come.
+    fn loaded(p: Self, x: i32, z: i32) -> bool
+}
+
+/// Everything a mover meets but the blocks' own states: their table, and what stands about this tick.
+pub struct MoveRoom {
+    pub kinds: Vec<MoveKind>
+    pub states: Vec<u16>
+    pub shapes: MoveShapes
+    /// How many of the shapes are the table's own; the rest are this tick's.
+    pub own_shapes: u64
+    /// Boats, shulkers and whatever else stands as a wall does.
+    pub walls: Vec<Collider>
+    /// The world border's sides: least x, least z, most x, most z.
+    pub border: [f64; 4]
+    pub border_shape: u32
+    /// The lowest block a world has, and the first over its highest.
+    pub floor: i32
+    pub ceiling: i32
+}
+
+/// What collisions hang on besides the box: who asks.
+/// @derived net/minecraft/world/phys/shapes/EntityCollisionContext
+@derive(Copy)
+pub struct WhoCollides {
+    pub bottom: f64
+    pub sneaks: bool
+    pub fall: f32
+    pub walks_on_snow: bool
+}
+
+priv fn move_int(s: str) -> i64 {
+    std.num.parse_i64(s) catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+}
+
+priv fn move_edge(s: str) -> f64 {
+    if s.contains(".") { return std.num.parse_f64(s) catch { std.Malformed { .. } => 0.0 } }
+    move_int(s).to_f64() / 4_096.0
+}
+
+/// @derived net/minecraft/world/phys/shapes/VoxelShape
+pub fn MoveShapes.push_box(mut s: MoveShapes, lo: [f64; 3], hi: [f64; 3]) -> u32 {
+    let line: [u32; 3] = [0u32; 3]
+    for a in 0u64..3u64 {
+        line[a] = s.lines.len().to_u32()
+        s.lines.push(lo[a])
+        s.lines.push(hi[a])
+    }
+    s.at.push(ShapeAt { line, n: [1u32; 3], cell: s.cells.len().to_u32() })
+    s.cells.push(true)
+    (s.at.len() - 1u64).to_u32()
+}
+
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour
+pub fn MoveRoom.load() -> MoveRoom {
+    let kinds: Vec<MoveKind> = []
+    for text in MOVEMENT_KINDS.lines() {
+        let p = text.split(",")
+        if p.len() != 8u64 { continue }
+        let fluid = move_int(p[3u64]).to_u32()
+        kinds.push(MoveKind {
+            shape: move_int(p[0u64]).to_u32(),
+            flags: move_int(p[1u64]).to_u32(),
+            does: move_int(p[2u64]).to_u8(),
+            fluid: (fluid & 3u32).to_u8(),
+            falling: fluid & 4u32 != 0u32,
+            amount: (fluid >> 3u32).to_u8(),
+            sway: move_edge(p[4u64]),
+            friction: f32.from_bits(move_int(p[5u64]).to_u32()),
+            speed: f32.from_bits(move_int(p[6u64]).to_u32()),
+            jump: f32.from_bits(move_int(p[7u64]).to_u32()),
+        })
+    }
+    let states: Vec<u16> = Vec.with_capacity(VANILLA_BLOCK_STATE_COUNT)
+    for text in MOVEMENT_STATES.lines() {
+        for run in text.split(" ") {
+            let p = run.split("*")
+            if p.len() != 2u64 { continue }
+            let kind = move_int(p[1u64]).to_u16()
+            for _ in 0i64..move_int(p[0u64]) { states.push(kind) }
+        }
+    }
+    let shapes = MoveShapes { at: [], lines: [], cells: [] }
+    let first = true
+    for text in MOVEMENT_SHAPES.lines() {
+        let line: [u32; 3] = [0u32; 3]
+        let n: [u32; 3] = [0u32; 3]
+        let cell = shapes.cells.len().to_u32()
+        let p = text.split("|")
+        if p.len() == 4u64 {
+            for a in 0u64..3u64 {
+                line[a] = shapes.lines.len().to_u32()
+                let edges = p[a].split(",")
+                n[a] = edges.len().to_u32() - 1u32
+                for e in edges { shapes.lines.push(move_edge(e)) }
+            }
+            for i in 0u64..p[3u64].len() { shapes.cells.push(p[3u64].byte(i) == 49u8) }
+        } else if !first {
+            continue
+        }
+        first = false
+        shapes.at.push(ShapeAt { line, n, cell })
+    }
+    let border_shape = shapes.at.len().to_u32()
+    let line: [u32; 3] = [shapes.lines.len().to_u32(), shapes.lines.len().to_u32() + 8u32, shapes.lines.len().to_u32() + 4u32]
+    for _ in 0..2 { for e in [std.f64.NEG_INFINITY, 0.0, 0.0, std.f64.INFINITY] { shapes.lines.push(e) } }
+    shapes.lines.push(std.f64.NEG_INFINITY)
+    shapes.lines.push(std.f64.INFINITY)
+    shapes.at.push(ShapeAt { line, n: [3u32, 1u32, 3u32], cell: shapes.cells.len().to_u32() })
+    for i in 0..9 { shapes.cells.push(i != 4) }
+    let own_shapes = shapes.at.len()
+    let room = MoveRoom { kinds, states, shapes, own_shapes, walls: [], border: [0.0; 4], border_shape, floor: -64, ceiling: 320 }
+    room.set_border([-29_999_984.0, -29_999_984.0, 29_999_984.0, 29_999_984.0])
+    room
+}
+
+/// The border is a wall of everything outside the blocks it runs through.
+/// @derived net/minecraft/world/level/border/WorldBorder$StaticBorderExtent.updateBox
+pub fn MoveRoom.set_border(mut room: MoveRoom, sides: [f64; 4]) {
+    room.border = sides
+    let s = room.shapes.at[room.border_shape.to_u64()]
+    for a in 0u64..2u64 {
+        let line = s.line[a * 2u64].to_u64()
+        room.shapes.lines[line + 1u64] = std.f64.floor(sides[a])
+        room.shapes.lines[line + 2u64] = std.f64.ceil(sides[a + 2u64])
+    }
+}
+
+pub fn MoveRoom.border_wall(room: MoveRoom) -> Collider { Collider { shape: room.border_shape, sway: [0.0; 3], at: [0; 3] } }
+
+/// Forgets what stood about last tick.
+pub fn MoveRoom.clear_walls(mut room: MoveRoom) {
+    room.walls.clear()
+    while room.shapes.at.len() > room.own_shapes {
+        let last = room.shapes.at[room.shapes.at.len() - 1u64]
+        while room.shapes.lines.len() > last.line[0u64].to_u64() { let _ = room.shapes.lines.pop() ?? 0.0 }
+        while room.shapes.cells.len() > last.cell.to_u64() { let _ = room.shapes.cells.pop() ?? false }
+        let _ = try room.shapes.at.pop()
+    }
+}
+
+pub fn MoveRoom.kind(room: MoveRoom, state: u16) -> MoveKind {
+    let s = state.to_u64()
+    room.kinds[if s < room.states.len() { room.states[s].to_u64() } else { 0u64 }]
+}
+
+/// @derived net/minecraft/util/Mth.floor
+pub fn floor_int(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f64() { i - 1 } else { i }
+}
+
+/// @derived net/minecraft/util/Mth.ceil
+pub fn ceil_int(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v > i.to_f64() { i + 1 } else { i }
+}
+
+/// @derived net/minecraft/world/phys/AABB.expandTowards
+pub fn MoveBox.reach(b: MoveBox, v: [f64; 3]) -> MoveBox {
+    let out = b
+    for a in 0u64..3u64 {
+        if v[a] < 0.0 { out.lo[a] += v[a] } else if v[a] > 0.0 { out.hi[a] += v[a] }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/phys/AABB.move
+pub fn MoveBox.moved(b: MoveBox, v: [f64; 3]) -> MoveBox {
+    MoveBox { lo: [b.lo[0u64] + v[0u64], b.lo[1u64] + v[1u64], b.lo[2u64] + v[2u64]], hi: [b.hi[0u64] + v[0u64], b.hi[1u64] + v[1u64], b.hi[2u64] + v[2u64]] }
+}
+
+/// @derived net/minecraft/world/phys/AABB.inflate
+pub fn MoveBox.grown(b: MoveBox, by: f64) -> MoveBox {
+    MoveBox { lo: [b.lo[0u64] - by, b.lo[1u64] - by, b.lo[2u64] - by], hi: [b.hi[0u64] + by, b.hi[1u64] + by, b.hi[2u64] + by] }
+}
+
+/// Where one of a placed shape's lines stands.
+priv fn MoveRoom.line(room: MoveRoom, c: Collider, s: ShapeAt, axis: u64, i: u32) -> f64 {
+    room.shapes.lines[(s.line[axis] + i).to_u64()] + c.sway[axis] + c.at[axis].to_f64()
+}
+
+priv fn MoveRoom.filled(room: MoveRoom, s: ShapeAt, x: u32, y: u32, z: u32) -> bool {
+    room.shapes.cells[(s.cell + (x * s.n[1u64] + y) * s.n[2u64] + z).to_u64()]
+}
+
+/// Which cells along an axis share more than a touch with a stretch of it, a bit each.
+/// @derived net/minecraft/world/phys/shapes/IndirectMerger
+priv fn MoveRoom.cells_met(room: MoveRoom, c: Collider, s: ShapeAt, axis: u64, lo: f64, hi: f64) -> u64 {
+    let lines = s.n[axis] + 1u32
+    let ends: [f64; 2] = [lo, hi]
+    let i = 0u32
+    let k = 0u32
+    let met = 0u64
+    let last = 0.0
+    let any = false
+    let cell = 0i64
+    let inside = false
+    while i < lines || k < 2u32 {
+        let first = i < lines && (k >= 2u32 || room.line(c, s, axis, i) < ends[k.to_u64()] + NEAR)
+        if first {
+            i += 1u32
+            if k == 0u32 || k >= 2u32 { continue }
+        } else {
+            k += 1u32
+            if i == 0u32 || i >= lines { continue }
+        }
+        let v = if first { room.line(c, s, axis, i - 1u32) } else { ends[(k - 1u32).to_u64()] }
+        if !any || last < v - NEAR {
+            // The step before this one is over: it was more than a touch.
+            if any && inside && cell >= 0i64 { met = met | (1u64 << cell.to_u64()) }
+            any = true
+            last = v
+        }
+        cell = i.to_i64() - 1i64
+        inside = k == 1u32
+    }
+    met
+}
+
+/// Whether a placed shape and a box share more than a touch.
+/// @derived net/minecraft/world/phys/shapes/Shapes.joinIsNotEmpty
+pub fn MoveRoom.meets(room: MoveRoom, c: Collider, b: MoveBox) -> bool {
+    let s = room.shapes.at[c.shape.to_u64()]
+    if s.n[0u64] == 0u32 { return false }
+    for a in 0u64..3u64 { if b.hi[a] - b.lo[a] < NEAR { return false } }
+    let mx = room.cells_met(c, s, 0u64, b.lo[0u64], b.hi[0u64])
+    if mx == 0u64 { return false }
+    let my = room.cells_met(c, s, 1u64, b.lo[1u64], b.hi[1u64])
+    if my == 0u64 { return false }
+    let mz = room.cells_met(c, s, 2u64, b.lo[2u64], b.hi[2u64])
+    if mz == 0u64 { return false }
+    for x in 0u32..s.n[0u64] {
+        if (mx >> x.to_u64()) & 1u64 == 0u64 { continue }
+        for y in 0u32..s.n[1u64] {
+            if (my >> y.to_u64()) & 1u64 == 0u64 { continue }
+            for z in 0u32..s.n[2u64] {
+                if (mz >> z.to_u64()) & 1u64 != 0u64 && room.filled(s, x, y, z) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The last line at or before a place, or -1 before them all.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.findIndex
+priv fn MoveRoom.cell_of(room: MoveRoom, c: Collider, s: ShapeAt, axis: u64, v: f64) -> i32 {
+    let i = 0u32
+    while i <= s.n[axis] && !(v < room.line(c, s, axis, i)) { i += 1u32 }
+    i.to_i32() - 1
+}
+
+/// How far of `by` a box may go along an axis before this shape stops it.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.collideX
+priv fn MoveRoom.stopped(room: MoveRoom, c: Collider, axis: u64, b: MoveBox, by: f64) -> f64 {
+    let s = room.shapes.at[c.shape.to_u64()]
+    if s.n[0u64] == 0u32 { return by }
+    if std.f64.abs(by) < NEAR { return 0.0 }
+    let p = (axis + 1u64) % 3u64
+    let q = (axis + 2u64) % 3u64
+    let p0 = std.num.max(0, room.cell_of(c, s, p, b.lo[p] + NEAR))
+    let p1 = std.num.min(s.n[p].to_i32(), room.cell_of(c, s, p, b.hi[p] - NEAR) + 1)
+    let q0 = std.num.max(0, room.cell_of(c, s, q, b.lo[q] + NEAR))
+    let q1 = std.num.min(s.n[q].to_i32(), room.cell_of(c, s, q, b.hi[q] - NEAR) + 1)
+    if p0 >= p1 || q0 >= q1 { return by }
+    let n = s.n[axis].to_i32()
+    let i = if by > 0.0 { room.cell_of(c, s, axis, b.hi[axis] - NEAR) + 1 } else { room.cell_of(c, s, axis, b.lo[axis] + NEAR) - 1 }
+    let step = if by > 0.0 { 1 } else { -1 }
+    while i >= 0 && i < n {
+        for j in p0..p1 {
+            for k in q0..q1 {
+                let at: [u32; 3] = [0u32; 3]
+                at[axis] = i.to_u32()
+                at[p] = j.to_u32()
+                at[q] = k.to_u32()
+                if !room.filled(s, at[0u64], at[1u64], at[2u64]) { continue }
+                if by > 0.0 {
+                    let left = room.line(c, s, axis, i.to_u32()) - b.hi[axis]
+                    return if left >= -NEAR { std.f64.min(by, left) } else { by }
+                }
+                let left = room.line(c, s, axis, i.to_u32() + 1u32) - b.lo[axis]
+                return if left <= NEAR { std.f64.max(by, left) } else { by }
+            }
+        }
+        i += step
+    }
+    by
+}
+
+/// @derived net/minecraft/world/phys/shapes/Shapes.collide
+priv fn MoveRoom.stopped_by_all(room: MoveRoom, all: [Collider], axis: u64, b: MoveBox, by: f64) -> f64 {
+    let left = by
+    for i in 0u64..all.len() {
+        if std.f64.abs(left) < NEAR { return 0.0 }
+        left = room.stopped(all[i], axis, b, left)
+    }
+    left
+}
+
+/// Up and down first, then along the longer of the two ways across.
+/// @derived net/minecraft/world/entity/Entity.collideWithShapes
+pub fn MoveRoom.slide(room: MoveRoom, all: [Collider], from: MoveBox, by: [f64; 3]) -> [f64; 3] {
+    if all.len() == 0u64 { return by }
+    let b = from
+    let out = by
+    if out[1u64] != 0.0 {
+        out[1u64] = room.stopped_by_all(all, 1u64, b, out[1u64])
+        if out[1u64] != 0.0 { b = b.moved([0.0, out[1u64], 0.0]) }
+    }
+    let z_first = std.f64.abs(by[0u64]) < std.f64.abs(by[2u64])
+    if z_first && out[2u64] != 0.0 {
+        out[2u64] = room.stopped_by_all(all, 2u64, b, out[2u64])
+        if out[2u64] != 0.0 { b = b.moved([0.0, 0.0, out[2u64]]) }
+    }
+    if out[0u64] != 0.0 {
+        out[0u64] = room.stopped_by_all(all, 0u64, b, out[0u64])
+        if !z_first && out[0u64] != 0.0 { b = b.moved([out[0u64], 0.0, 0.0]) }
+    }
+    if !z_first && out[2u64] != 0.0 { out[2u64] = room.stopped_by_all(all, 2u64, b, out[2u64]) }
+    out
+}
+
+/// How far a block's place shifts it, along x and z.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$Properties.offsetType
+priv fn sway_at(most: f64, x: i32, z: i32) -> [f64; 3] {
+    let seed = x.wrapping_mul(3_129_871).to_i64() ^ z.to_i64().wrapping_mul(116_129_781i64)
+    seed = seed.wrapping_mul(seed).wrapping_mul(42_317_861i64).wrapping_add(seed.wrapping_mul(11i64)) >> 16i64
+    let dx = (((seed & 15i64).to_f32() / 15.0f32).to_f64() - 0.5) * 0.5
+    let dz = ((((seed >> 8i64) & 15i64).to_f32() / 15.0f32).to_f64() - 0.5) * 0.5
+    [std.f64.max(-most, std.f64.min(most, dx)), 0.0, std.f64.max(-most, std.f64.min(most, dz))]
+}
+
+/// @derived net/minecraft/world/level/block/ScaffoldingBlock.getCollisionShape & net/minecraft/world/level/block/PowderSnowBlock.getCollisionShape
+priv fn shape_for(k: MoveKind, who: WhoCollides, y: i32) -> (u32, bool) {
+    let over = (0.00001f32).to_f64()
+    if k.does == DOES_POWDER_SNOW {
+        if who.fall > 2.5f32 { return (SHAPE_POWDER_SNOW, false) }
+        if who.walks_on_snow && who.bottom > y.to_f64() + 1.0 - over && !who.sneaks { return (SHAPE_WHOLE, true) }
+        return (SHAPE_NONE, false)
+    }
+    if k.does == DOES_SCAFFOLDING || k.does == DOES_SCAFFOLDING_FLOOR {
+        if who.bottom > y.to_f64() + 1.0 - over && !who.sneaks { return (SHAPE_SCAFFOLDING, false) }
+        if k.does == DOES_SCAFFOLDING_FLOOR && who.bottom > y.to_f64() - over { return (SHAPE_SCAFFOLDING_FLOOR, false) }
+        return (SHAPE_NONE, false)
+    }
+    (k.shape, k.flags & MOVES_WHOLE != 0u32)
+}
+
+/// Every block's shape a box shares more than a touch with, in vanilla's order; the first is enough when only asking whether there is one.
+/// @derived net/minecraft/world/level/BlockCollisions.computeNext
+pub fn blocks_met<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, b: MoveBox, suffocating: bool, one: bool, mut out: Vec<Collider>) {
+    let lo: [i32; 3] = [0; 3]
+    let hi: [i32; 3] = [0; 3]
+    for a in 0u64..3u64 {
+        lo[a] = floor_int(b.lo[a] - NEAR) - 1
+        hi[a] = floor_int(b.hi[a] + NEAR) + 1
+    }
+    for z in lo[2u64]..=hi[2u64] {
+        for y in lo[1u64]..=hi[1u64] {
+            for x in lo[0u64]..=hi[0u64] {
+                let edges: i32 = (if x == lo[0u64] || x == hi[0u64] { 1i32 } else { 0i32 }) + (if y == lo[1u64] || y == hi[1u64] { 1i32 } else { 0i32 }) + (if z == lo[2u64] || z == hi[2u64] { 1i32 } else { 0i32 })
+                if edges == 3 { continue }
+                let k = room.kind(place.state_at(x, y, z))
+                if suffocating && k.flags & MOVES_SUFFOCATES == 0u32 { continue }
+                if edges == 1 && k.flags & MOVES_LARGE == 0u32 { continue }
+                if edges == 2 && k.does != DOES_MOVING_PISTON { continue }
+                let (shape, whole) = shape_for(k, who, y)
+                if shape == SHAPE_NONE || !place.loaded(x, z) { continue }
+                let c = Collider { shape, sway: if k.sway > 0.0 { sway_at(k.sway, x, z) } else { [0.0; 3] }, at: [x, y, z] }
+                if whole {
+                    let fx = x.to_f64()
+                    let fy = y.to_f64()
+                    let fz = z.to_f64()
+                    if !(b.lo[0u64] < fx + 1.0 && b.hi[0u64] > fx && b.lo[1u64] < fy + 1.0 && b.hi[1u64] > fy && b.lo[2u64] < fz + 1.0 && b.hi[2u64] > fz) { continue }
+                } else if !room.meets(c, b) {
+                    continue
+                }
+                out.push(c)
+                if one { return }
+            }
+        }
+    }
+}
+
+/// Whether nothing solid is in a box.
+/// @derived net/minecraft/world/level/CollisionGetter.noCollision
+pub fn box_is_clear<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, b: MoveBox) -> bool {
+    let met: Vec<Collider> = []
+    blocks_met(place, room, who, b, false, true, mut met)
+    if met.len() > 0u64 { return false }
+    for i in 0u64..room.walls.len() { if room.meets(room.walls[i], b) { return false } }
+    true
+}
+
+/// The block that holds a box up: the nearest by its middle to who stands there.
+/// @derived net/minecraft/world/level/CollisionGetter.findSupportingBlock
+pub fn supporting_block<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, b: MoveBox, at: [f64; 3]) -> Option<[i32; 3]> {
+    let met: Vec<Collider> = []
+    blocks_met(place, room, who, b, false, false, mut met)
+    let best: Option<[i32; 3]> = .None
+    let near = std.f64.MAX
+    for i in 0u64..met.len() {
+        let c = met[i].at
+        let dx = c[0u64].to_f64() + 0.5 - at[0u64]
+        let dy = c[1u64].to_f64() + 0.5 - at[1u64]
+        let dz = c[2u64].to_f64() + 0.5 - at[2u64]
+        let far = dx * dx + dy * dy + dz * dz
+        let tie = far == near && match best {
+            .None => true,
+            .Some(o) => if o[1u64] != c[1u64] { o[1u64] < c[1u64] } else if o[2u64] != c[2u64] { o[2u64] < c[2u64] } else { o[0u64] < c[0u64] },
+        }
+        if far < near || tie {
+            best = .Some(c)
+            near = far
+        }
+    }
+    best
+}
+
+/// The heights a box could step up to, least first: every line a shape about it is cut along.
+/// @derived net/minecraft/world/entity/Entity.collectCandidateStepUpHeights
+pub fn MoveRoom.step_heights(room: MoveRoom, all: [Collider], floor: f64, most: f32, now: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0u64..all.len() {
+        let s = room.shapes.at[all[i].shape.to_u64()]
+        for l in 0u32..=s.n[1u64] {
+            let up = (room.line(all[i], s, 1u64, l) - floor).to_f32()
+            if up < 0.0f32 || up == now { continue }
+            if up > most { break }
+            let k = 0u64
+            while k < out.len() && out[k] < up { k += 1u64 }
+            if k < out.len() && out[k] == up { continue }
+            out.push(up)
+            let j = out.len() - 1u64
+            while j > k {
+                out[j] = out[j - 1u64]
+                j -= 1u64
+            }
+            out[k] = up
+        }
+    }
+    out
+}
+
+/// @derived net/minecraft/world/level/material/FlowingFluid.getOwnHeight
+priv fn own_height(k: MoveKind) -> f32 { if k.fluid == 0u8 { 0.0f32 } else { k.amount.to_f32() / 9.0f32 } }
+
+/// @derived net/minecraft/world/level/material/FlowingFluid.getHeight
+pub fn fluid_top<P: MovePlace>(place: P, room: MoveRoom, k: MoveKind, x: i32, y: i32, z: i32) -> f32 {
+    if k.fluid == 0u8 { return 0.0f32 }
+    if room.kind(place.state_at(x, y + 1, z)).fluid == k.fluid { 1.0f32 } else { own_height(k) }
+}
+
+/// @derived net/minecraft/world/phys/Vec3.normalize
+pub fn unit_of(v: [f64; 3]) -> [f64; 3] {
+    let far = std.f64.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64])
+    if far < 0.0001 { return [0.0; 3] }
+    [v[0u64] / far, v[1u64] / far, v[2u64] / far]
+}
+
+/// Which way a fluid pulls where it stands.
+/// @derived net/minecraft/world/level/material/FlowingFluid.getFlow
+pub fn fluid_pull<P: MovePlace>(place: P, room: MoveRoom, k: MoveKind, x: i32, y: i32, z: i32) -> [f64; 3] {
+    // North, east, south, west: x, z, and the side's own number.
+    let ways: [[i32; 3]; 4] = [[0, -1, 2], [1, 0, 3], [0, 1, 0], [-1, 0, 1]]
+    let pull: [f64; 3] = [0.0; 3]
+    for w in 0u64..4u64 {
+        let nx = x + ways[w][0u64]
+        let nz = z + ways[w][1u64]
+        let by = room.kind(place.state_at(nx, y, nz))
+        if by.fluid != 0u8 && by.fluid != k.fluid { continue }
+        let high = own_height(by)
+        let drop = 0.0f32
+        if high == 0.0f32 {
+            if by.flags & MOVES_BLOCKS_MOTION == 0u32 {
+                let under = room.kind(place.state_at(nx, y - 1, nz))
+                if under.fluid == k.fluid {
+                    let low = own_height(under)
+                    if low > 0.0f32 { drop = own_height(k) - (low - 0.8888889f32) }
+                }
+            }
+        } else {
+            drop = own_height(k) - high
+        }
+        if drop != 0.0f32 {
+            pull[0u64] += (ways[w][0u64].to_f32() * drop).to_f64()
+            pull[2u64] += (ways[w][1u64].to_f32() * drop).to_f64()
+        }
+    }
+    if k.falling {
+        for w in 0u64..4u64 {
+            let walled = false
+            for up in 0i32..2i32 {
+                let by = room.kind(place.state_at(x + ways[w][0u64], y + up, z + ways[w][1u64]))
+                if by.fluid != k.fluid && by.flags & MOVES_ICE == 0u32 && by.flags & (MOVES_STURDY << ways[w][2u64].to_u32()) != 0u32 { walled = true }
+            }
+            if walled {
+                pull = unit_of(pull)
+                pull[1u64] += -6.0
+                break
+            }
+        }
+    }
+    unit_of(pull)
+}
+
+/// @derived net/minecraft/world/level/LevelReader.containsAnyLiquid
+pub fn any_fluid_in<P: MovePlace>(place: P, room: MoveRoom, b: MoveBox) -> bool {
+    for x in floor_int(b.lo[0u64])..ceil_int(b.hi[0u64]) {
+        for y in floor_int(b.lo[1u64])..ceil_int(b.hi[1u64]) {
+            for z in floor_int(b.lo[2u64])..ceil_int(b.hi[2u64]) {
+                if room.kind(place.state_at(x, y, z)).fluid != 0u8 { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a line enters a box as tall as `high` on a block's floor.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.clip
+priv fn line_enters(from: [f64; 3], by: [f64; 3], at: [i32; 3], high: f64) -> bool {
+    let tall: [f64; 3] = [1.0, high, 1.0]
+    let inside = true
+    for a in 0u64..3u64 {
+        let v = from[a] + by[a] * 0.001 - at[a].to_f64()
+        if v < 0.0 || !(v < tall[a]) { inside = false }
+    }
+    if inside { return true }
+    for a in 0u64..3u64 {
+        if std.f64.abs(by[a]) <= NEAR { continue }
+        let side = if by[a] > 0.0 { at[a].to_f64() } else { at[a].to_f64() + tall[a] }
+        let part = (side - from[a]) / by[a]
+        if !(0.0 < part && part < 1.0) { continue }
+        let hit = true
+        for o in 1u64..3u64 {
+            let c = (a + o) % 3u64
+            let v = from[c] + part * by[c]
+            if !(at[c].to_f64() - NEAR < v && v < at[c].to_f64() + tall[c] + NEAR) { hit = false }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Whether what falls this far in one go passes water, or a block that breaks a fall.
+/// @derived net/minecraft/world/level/BlockGetter.traverseBlocks
+pub fn fall_is_broken<P: MovePlace>(place: P, room: MoveRoom, from: [f64; 3], by: [f64; 3]) -> bool {
+    let to: [f64; 3] = [from[0u64] + by[0u64], from[1u64] + by[1u64], from[2u64] + by[2u64]]
+    let at: [i32; 3] = [0; 3]
+    let step: [i32; 3] = [0; 3]
+    let each: [f64; 3] = [std.f64.MAX; 3]
+    let next: [f64; 3] = [0.0; 3]
+    for a in 0u64..3u64 {
+        let end = to[a] + -0.0000001 * (from[a] - to[a])
+        let start = from[a] + -0.0000001 * (to[a] - from[a])
+        at[a] = floor_int(start)
+        let far = end - start
+        step[a] = if far == 0.0 { 0 } else if far > 0.0 { 1 } else { -1 }
+        if step[a] != 0 { each[a] = step[a].to_f64() / far }
+        let part = start - std.f64.floor(start)
+        next[a] = each[a] * (if step[a] > 0 { 1.0 - part } else { part })
+    }
+    loop {
+        let k = room.kind(place.state_at(at[0u64], at[1u64], at[2u64]))
+        if k.flags & MOVES_BREAKS_FALL != 0u32 && line_enters(from, by, at, 1.0) { return true }
+        if k.fluid == 1u8 && line_enters(from, by, at, fluid_top(place, room, k, at[0u64], at[1u64], at[2u64]).to_f64()) { return true }
+        if !(next[0u64] <= 1.0 || next[1u64] <= 1.0 || next[2u64] <= 1.0) { return false }
+        let a = if next[0u64] < next[1u64] { if next[0u64] < next[2u64] { 0u64 } else { 2u64 } } else if next[1u64] < next[2u64] { 1u64 } else { 2u64 }
+        at[a] += step[a]
+        next[a] += each[a]
+    }
+}
+
+/// The highest line that bounds a filled cell of a shape, within its block.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.max
+priv fn MoveRoom.top_of(room: MoveRoom, shape: u32) -> f64 {
+    let s = room.shapes.at[shape.to_u64()]
+    let y = s.n[1u64]
+    while y > 0u32 {
+        for x in 0u32..s.n[0u64] { for z in 0u32..s.n[2u64] { if room.filled(s, x, y - 1u32, z) { return room.shapes.lines[(s.line[1u64] + y).to_u64()] } } }
+        y -= 1u32
+    }
+    std.f64.NEG_INFINITY
+}
+
+/// How high a block's shape stands where it is for who asks, or `.None` where nothing does.
+pub fn stands_at<P: MovePlace>(place: P, room: MoveRoom, who: WhoCollides, x: i32, y: i32, z: i32) -> Option<f64> {
+    let (shape, _) = shape_for(room.kind(place.state_at(x, y, z)), who, y)
+    if shape == SHAPE_NONE { return .None }
+    .Some(room.top_of(shape))
+}
+
+/// A placed shape as the fewest boxes, in the order vanilla finds them.
+/// @derived net/minecraft/world/phys/shapes/BitSetDiscreteVoxelShape.forAllBoxes
+pub fn MoveRoom.boxes_of(room: MoveRoom, c: Collider) -> Vec<MoveBox> {
+    let s = room.shapes.at[c.shape.to_u64()]
+    let nx = s.n[0u64]
+    let ny = s.n[1u64]
+    let nz = s.n[2u64]
+    let out: Vec<MoveBox> = []
+    let left: Vec<bool> = []
+    for x in 0u32..nx { for y in 0u32..ny { for z in 0u32..nz { left.push(room.filled(s, x, y, z)) } } }
+    for y in 0u32..ny {
+        for x in 0u32..nx {
+            let z0 = 0u32
+            while z0 < nz {
+                if !left[((x * ny + y) * nz + z0).to_u64()] { z0 += 1u32; continue }
+                let z1 = z0
+                while z1 < nz && left[((x * ny + y) * nz + z1).to_u64()] { z1 += 1u32 }
+                let x1 = x + 1u32
+                while x1 < nx && strip_full(left, ny, nz, x1, y, z0, z1) { x1 += 1u32 }
+                let y1 = y + 1u32
+                while y1 < ny {
+                    let all = true
+                    for i in x..x1 { if !strip_full(left, ny, nz, i, y1, z0, z1) { all = false } }
+                    if !all { break }
+                    y1 += 1u32
+                }
+                for i in x..x1 { for j in y..y1 { for k in z0..z1 { left[((i * ny + j) * nz + k).to_u64()] = false } } }
+                out.push(MoveBox {
+                    lo: [room.line(c, s, 0u64, x), room.line(c, s, 1u64, y), room.line(c, s, 2u64, z0)],
+                    hi: [room.line(c, s, 0u64, x1), room.line(c, s, 1u64, y1), room.line(c, s, 2u64, z1)],
+                })
+                z0 = z1
+            }
+        }
+    }
+    out
+}
+
+priv fn strip_full(left: [bool], ny: u32, nz: u32, x: u32, y: u32, z0: u32, z1: u32) -> bool {
+    for z in z0..z1 { if !left[((x * ny + y) * nz + z).to_u64()] { return false } }
+    true
+}
