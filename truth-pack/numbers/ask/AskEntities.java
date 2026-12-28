@@ -57,6 +57,7 @@ final class Stage extends ClientLevel {
     static final int SKY = 11, BLOCK = 4;
     static final double X = 8.5, Y = 65, Z = 8.5;
     static RegistryAccess.Frozen access;
+    static net.minecraft.core.LayeredRegistryAccess<net.minecraft.server.RegistryLayer> joined;
     static ClientPacketListener connection;
 
     Stage(ClientPacketListener c, ClientLevel.ClientLevelData data, Holder<DimensionType> dimension) {
@@ -97,6 +98,8 @@ final class Stage extends ClientLevel {
 
     @Override public void sendBlockUpdated(BlockPos p, BlockState a, BlockState b, int flags) {}
     @Override public void setBlocksDirty(BlockPos p, BlockState a, BlockState b) {}
+    /** Whoever looks is in it, to whatever asks how far away they stand. */
+    @Override public Player getPlayerByUUID(UUID id) { var me = net.minecraft.client.Minecraft.getInstance().player; return me != null && id.equals(me.getUUID()) ? me : super.getPlayerByUUID(id); }
     @Override public boolean shouldTickDeath(Entity e) { return true; }
 
     /** The level, the connection its packets arrive on and every renderer, as the client has them once it has joined. */
@@ -104,7 +107,8 @@ final class Stage extends ClientLevel {
         var data = new MultiPackResourceManager(PackType.SERVER_DATA, List.of(ServerPacksSource.createVanillaPackSource()));
         var layers = net.minecraft.server.RegistryLayer.createRegistryAccess();
         var worldgen = RegistryDataLoader.load(data, layers.getAccessForLoading(net.minecraft.server.RegistryLayer.WORLDGEN), RegistryDataLoader.WORLDGEN_REGISTRIES);
-        access = layers.replaceFrom(net.minecraft.server.RegistryLayer.WORLDGEN, worldgen).compositeAccess();
+        joined = layers.replaceFrom(net.minecraft.server.RegistryLayer.WORLDGEN, worldgen);
+        access = joined.compositeAccess();
 
         var mc = Vanilla.minecraft;
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameThread", Thread.currentThread());
