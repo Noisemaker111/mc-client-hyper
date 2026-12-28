@@ -26,11 +26,22 @@ pub const TILE_CLOUD_SENTINEL: u32 = 0xffff_fffeu32
 ///   - bits 8..15:  sky_light (0..255 smooth Vanilla light curve)
 ///   - bits 16..23: block_light (0..255 smooth Vanilla light curve)
 ///   - bit  24:     cull_back (1 = a cutout tile quad seen from the front only)
+///   - bits 25..27: a block's sky light past full, in eighths of a level (an entity's quad has marks of its own there)
+///   - bits 28..30: the same for block light
 /// Back from `vanilla_light_to_u8` to eighths of a level, as the graphics card gets it.
 @inline
 priv fn light_eighths(curve: u32) -> u32 {
     let whole = 255u32 + 3u32 * curve
     (480u32 * curve + whole / 2u32) / whole
+}
+
+/// How far light, in sixteenths of a level, lies past level 15, in eighths. A corner reaching out of its cell can be
+/// blended up to 255, and vanilla reads its light map that much nearer to the last texel.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer$AmbientOcclusionFace.blend
+priv fn light_past_full(units: u32) -> u32 {
+    if units <= 240u32 { return 0u32 }
+    let eighths = (units - 239u32) / 2u32
+    if eighths > 7u32 { 7u32 } else { eighths }
 }
 
 /// `vanilla_light_to_u8` for light in sixteenths of a level.
@@ -467,8 +478,9 @@ pub fn pack_vertices_bytes(verts: [Vertex]) -> Vec<u8> {
         let white_bits: u32 = if raw_bit != 0u32 { ((v.packed_meta >> ENTITY_WHITE_SHIFT) & 7u32) << 29u32 } else { 0u32 }
         let uv_p = pack_uv_scaled(v.u, uv_scale) | hurt_bit | (pack_uv_scaled(v.v, uv_scale) << 16u32) | white_bits
         let nosh_bit: u32 = (v.packed_meta >> 7u32) & 1u32
-        let sky7 = light_eighths((v.packed_meta >> 8u32) & 255u32)
-        let blk7 = light_eighths((v.packed_meta >> 16u32) & 255u32)
+        let is_block: bool = (v.packed_meta & UV_MODE_RAW_ATLAS) != UV_MODE_RAW_ATLAS
+        let sky7 = light_eighths((v.packed_meta >> 8u32) & 255u32) + (if is_block { (v.packed_meta >> 25u32) & 7u32 } else { 0u32 })
+        let blk7 = light_eighths((v.packed_meta >> 16u32) & 255u32) + (if is_block { (v.packed_meta >> 28u32) & 7u32 } else { 0u32 })
         let tm: u32 = tile12
             | (ndir << 12u32)
             | (direct_bit << 15u32)
@@ -927,6 +939,13 @@ priv fn emit_baked_element(
                 light_units_to_u8(c[0u64].sky), light_units_to_u8(c[1u64].sky), light_units_to_u8(c[2u64].sky), light_units_to_u8(c[3u64].sky),
                 light_units_to_u8(c[0u64].blk), light_units_to_u8(c[1u64].blk), light_units_to_u8(c[2u64].blk), light_units_to_u8(c[3u64].blk),
             )
+            for k in 0u64..4u64 {
+                let past = (light_past_full(c[k].sky) << 25u32) | (light_past_full(c[k].blk) << 28u32)
+                if past != 0u32 {
+                    let at = verts.len() - 4u64 + k
+                    verts[at].packed_meta = verts[at].packed_meta | past
+                }
+            }
         } else {
             // `tesselateWithoutAO`: a culled face takes the light of the cell it culls against, any other the light of
             // the cell it looks into when it lies on that side, else of its own.
