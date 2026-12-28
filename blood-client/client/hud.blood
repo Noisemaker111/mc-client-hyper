@@ -189,10 +189,13 @@ pub fn project_player_nameplates(world: VoxelWorld, cam: Camera, sw: f32, sh: f3
     tags
 }
 
-/// `Gui$HeartType`, as `HudState.heart_style`.
+/// A GUI pixel in window pixels.
+priv fn gui_px(v: i32, scale: f32) -> f32 { v.to_f32() * scale }
+
 /// `Entity.getTicksRequiredToFreeze`.
 pub const TICKS_TO_FREEZE: i32 = 140
 
+/// `Gui$HeartType`, as `HudState.heart_style`.
 pub const HEART_NORMAL: u8 = 0u8
 pub const HEART_POISONED: u8 = 1u8
 pub const HEART_WITHERED: u8 = 2u8
@@ -260,6 +263,7 @@ pub struct HudState {
     pub container: ContainerScreenState
     pub boss_bar: BossBarState = BossBarState.none()
     pub cooldowns: Vec<ItemCooldown> = []
+    pub sidebar: Sidebar = Sidebar {}
     pub heart_style: u8 = 0u8
     /// A hardcore world's hearts have eyes.
     pub hardcore: bool = false
@@ -1016,8 +1020,6 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
     for ci in 0u64..state.chat_lines.len() {
         let raw_txt = state.chat_lines[ci]
         if raw_txt.is_empty()
-            || raw_txt.starts_with("[Scoreboard] ")
-            || raw_txt.starts_with("[Score] ")
             || raw_txt.starts_with("[Death] ")
             || raw_txt.starts_with("[XP] ")
             || raw_txt.starts_with("[Sign] ")
@@ -1057,39 +1059,32 @@ pub fn build_hud_mesh(state: HudState, reg: BakedRegistry) -> HudMesh {
         }
     }
 
-    // 6.2 Authentic Vanilla right-edge Scoreboard Sidebar (`Gui.displayScoreboardSidebar` bc 14..51).
-    let sb_ov = extract_live_overlay_state(state.chat_lines.view_of(), false, false, false, 1.0f32)
-    if sb_ov.scoreboard_entries.len() > 0u64 {
-        let line_h = 9.0f32 * gui_scale
-        let title_str = if sb_ov.scoreboard_title.is_empty() { "Scoreboard" } else { sb_ov.scoreboard_title.clone() }
-        let max_w = mc_text_width(title_str, gui_scale, reg)
-        let colon_w = mc_text_width(": ", gui_scale, reg)
-        for ei in 0u64..sb_ov.scoreboard_entries.len() {
-            let e = sb_ov.scoreboard_entries[ei]
-            let row_w = mc_text_width(e.owner, gui_scale, reg) + colon_w + mc_text_width(e.score, gui_scale, reg)
-            if row_w > max_w { max_w = row_w }
+    // `Gui.displayScoreboardSidebar`: the title over at most fifteen rows against the right edge, a third of
+    // their height below the middle.
+    // @derived net/minecraft/client/gui/Gui.displayScoreboardSidebar
+    if state.sidebar.rows.len() > 0u64 || !state.sidebar.title.is_empty() {
+        let title_w = ui_text_width(state.sidebar.title, reg)
+        let colon_w = ui_text_width(": ", reg)
+        let widest = title_w
+        for i in 0u64..state.sidebar.rows.len() {
+            let score_w = ui_text_width(state.sidebar.rows[i].score, reg)
+            let row_w = ui_text_width(state.sidebar.rows[i].name, reg) + (if score_w > 0 { colon_w + score_w } else { 0 })
+            if row_w > widest { widest = row_w }
         }
-        let n_rows = sb_ov.scoreboard_entries.len().to_i32()
-        let entries_h_gui = n_rows * 9
-        let gui_h = (sh / gui_scale).to_i32()
-        let gui_w = (sw / gui_scale).to_i32()
-        let bottom_y_gui = gui_h / 2 + entries_h_gui / 3
-        // Rows start at `bottom - n*9`, the title one line above; both fills start a pixel higher.
-        let header_y = (bottom_y_gui - entries_h_gui - 9).to_f32() * gui_scale
-        let left_x = gui_w.to_f32() * gui_scale - max_w - 3.0f32 * gui_scale
-        let bg_x = left_x - 2.0f32 * gui_scale
-        let bg_r = (gui_w - 1).to_f32() * gui_scale
-        let bg_w = bg_r - bg_x
-        push_solid_rect(mut vertices, mut indices, sw, sh, bg_x, header_y - gui_scale, bg_w, line_h, 0.0f32, 0.0f32, 0.0f32, 0.40f32)
-        let title_w = mc_text_width(title_str, gui_scale, reg)
-        push_mc_text(mut vertices, mut indices, sw, sh, left_x + ((max_w / gui_scale + 0.5f32).to_i32() / 2 - (title_w / gui_scale + 0.5f32).to_i32() / 2).to_f32() * gui_scale, header_y, gui_scale, title_str, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
-        for ei in 0u64..sb_ov.scoreboard_entries.len() {
-            let e = sb_ov.scoreboard_entries[ei]
-            let ry = header_y + (ei + 1u64).to_f32() * line_h
-            push_solid_rect(mut vertices, mut indices, sw, sh, bg_x, ry - gui_scale, bg_w, line_h, 0.0f32, 0.0f32, 0.0f32, 0.30f32)
-            push_mc_text(mut vertices, mut indices, sw, sh, left_x, ry, gui_scale, e.owner, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
-            let sw_score = mc_text_width(e.score, gui_scale, reg)
-            push_mc_text(mut vertices, mut indices, sw, sh, bg_r - sw_score, ry, gui_scale, e.score, 1.0f32, 0.333f32, 0.333f32, 1.0f32, false, reg)
+        let (gui_w, gui_h) = ((sw / gui_scale).to_i32(), (sh / gui_scale).to_i32())
+        let count = state.sidebar.rows.len().to_u32().to_i32()
+        let bottom = gui_h / 2 + count * 9 / 3
+        let left = gui_w - widest - 3
+        let right = gui_w - 1
+        let top = bottom - count * 9
+        // The option's text backdrop: 0.4 behind the title, 0.3 behind the rows.
+        push_solid_rect(mut vertices, mut indices, sw, sh, gui_px(left - 2, gui_scale), gui_px(top - 10, gui_scale), gui_px(right - left + 2, gui_scale), gui_px(9, gui_scale), 0.0f32, 0.0f32, 0.0f32, 102.0f32 / 255.0f32)
+        push_solid_rect(mut vertices, mut indices, sw, sh, gui_px(left - 2, gui_scale), gui_px(top - 1, gui_scale), gui_px(right - left + 2, gui_scale), gui_px(bottom - top + 1, gui_scale), 0.0f32, 0.0f32, 0.0f32, 76.0f32 / 255.0f32)
+        push_mc_text(mut vertices, mut indices, sw, sh, gui_px(left + widest / 2 - title_w / 2, gui_scale), gui_px(top - 9, gui_scale), gui_scale, state.sidebar.title, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
+        for i in 0u64..state.sidebar.rows.len() {
+            let y = gui_px(top + i.to_u32().to_i32() * 9, gui_scale)
+            push_mc_text(mut vertices, mut indices, sw, sh, gui_px(left, gui_scale), y, gui_scale, state.sidebar.rows[i].name, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
+            push_mc_text(mut vertices, mut indices, sw, sh, gui_px(right - ui_text_width(state.sidebar.rows[i].score, reg), gui_scale), y, gui_scale, state.sidebar.rows[i].score, 1.0f32, 1.0f32, 1.0f32, 1.0f32, false, reg)
         }
     }
 

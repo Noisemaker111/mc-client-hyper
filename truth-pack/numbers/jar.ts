@@ -37,7 +37,7 @@ export class Jar {
     if (p === undefined) {
       const raw = this.read(`assets/minecraft/${path}`);
       p = raw ? decodePng(raw) : null;
-      if (p && p.h > p.w && this.has(`assets/minecraft/${path}.mcmeta`)) p = { w: p.w, h: p.w, rgba: p.rgba.subarray(0, p.w * p.w * 4) };
+      if (p && p.h > p.w && this.read(`assets/minecraft/${path}.mcmeta`)?.includes('"animation"')) p = { w: p.w, h: p.w, rgba: p.rgba.subarray(0, p.w * p.w * 4) };
       this.pictures.set(path, p);
     }
     return p;

@@ -1133,6 +1133,74 @@ priv fn append_single_block(
     quads
 }
 
+/// The model of `state` as the world draws it standing at `at`, every face of it, put down at `to` moved by `off`: the light
+/// and the darkening of corners are those of the blocks around `at`. What is see-through goes on `layers`.
+/// @derived net/minecraft/client/renderer/block/ModelBlockRenderer.tesselateBlock
+pub fn append_world_block_model(
+    mut mesh: ChunkMesh, mut layers: ChunkMesh, world: VoxelWorld, reg: BakedRegistry, state: u16, at: (i32, i32, i32), to: (i32, i32, i32), off: (f32, f32, f32),
+) {
+    let cell = (floor_mod_16(at.0), floor_mod_16(at.1), floor_mod_16(at.2))
+    let key = SectionKey { cx: floor_div_16(at.0), sy: floor_div_16(at.1), cz: floor_div_16(at.2) }
+    let chunk = Chunk.new_empty()
+    chunk.set(cell.0, cell.1, cell.2, state)
+    let job = SectionMeshJob.alone(chunk)
+    job.key = key
+    job.biomes = [world.get_biome_at(at.0, at.1, at.2)]
+    let meshes = mesh_section_job(job, reg)
+    // The block itself keeps its place among its neighbours, which only its shade is asked of.
+    job.loaded = 511u32
+    for y in -2i32..3i32 {
+        for z in -2i32..3i32 {
+            for x in -2i32..3i32 {
+                let i = job_index(cell.0 + x.to_i64(), cell.1 + y.to_i64(), cell.2 + z.to_i64())
+                if x != 0 || y != 0 || z != 0 { job.states[i] = world.get_block(at.0 + x, at.1 + y, at.2 + z) }
+                let (sky, blk) = world.get_light(at.0 + x, at.1 + y, at.2 + z)
+                job.light[i] = sky | (blk << 4u8)
+            }
+        }
+    }
+    let glow = reg.state_light(state)
+    let corner = (key.cx.to_f32() * 16.0f32 + cell.0.to_f32(), key.sy.to_f32() * 16.0f32 + cell.1.to_f32(), key.cz.to_f32() * 16.0f32 + cell.2.to_f32())
+    let place = (to.0.to_f32() + off.0, to.1.to_f32() + off.1, to.2.to_f32() + off.2)
+    for part in [meshes.opaque, meshes.cutout, meshes.translucent] {
+        for q in 0u64..part.vertices.len() / 4u64 {
+            let quad: [(f32, f32, f32); 4] = [(0.0f32, 0.0f32, 0.0f32); 4]
+            for k in 0u64..4u64 {
+                let v = part.vertices[q * 4u64 + k]
+                quad[k] = (v.x - corner.0, v.y - corner.1, v.z - corner.2)
+            }
+            let box = quad_box(quad)
+            let marked = part.vertices[q * 4u64].packed_meta & 7u32
+            let facing = if marked < 6u32 { marked } else { quad_facing(quad[0u64], quad[1u64], quad[2u64]) }
+            let shades = quad_vertex_shades(job, reg, cell, facing, box)
+            let ends = side_corners(facing, (box.lo[0u64], box.lo[1u64], box.lo[2u64]), (box.hi[0u64], box.hi[1u64], box.hi[2u64]))
+            let (nx, ny, nz) = neighbor_offset_for_dir(facing)
+            let (sky, blk) = section_job_get_light(job, cell.0 + nx, cell.1 + ny, cell.2 + nz)
+            let see_through = ((part.vertices[q * 4u64].packed_meta >> 3u32) & 3u32) == PASS_TRANSLUCENT.to_u32()
+            let first = if see_through { layers.vertices.len().to_u32() } else { mesh.vertices.len().to_u32() }
+            for k in 0u64..4u64 {
+                let v = part.vertices[q * 4u64 + k]
+                let c = k
+                for e in 0u64..4u64 { if near_equal(ends[e].0, quad[k].0) && near_equal(ends[e].1, quad[k].1) && near_equal(ends[e].2, quad[k].2) { c = e } }
+                let s = shades[c]
+                let (sky8, blk8) = if glow == 0u8 {
+                    v.packed_color = (v.packed_color & 0x00ff_ffffu32) | (((v.packed_color >> 24u32).to_f32() * s.brightness + 0.5f32).to_u32() << 24u32)
+                    (light_units_to_u8(s.sky), light_units_to_u8(s.blk))
+                } else {
+                    (vanilla_light_to_u8(sky.to_f32()), vanilla_light_to_u8((if glow > blk { glow } else { blk }).to_f32()))
+                }
+                v.packed_meta = (v.packed_meta & 0x0100_00ffu32) | (sky8.to_u32() << 8u32) | (blk8.to_u32() << 16u32)
+                v.x = quad[k].0 + place.0
+                v.y = quad[k].1 + place.1
+                v.z = quad[k].2 + place.2
+                if see_through { layers.vertices.push(v) } else { mesh.vertices.push(v) }
+            }
+            for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { if see_through { layers.indices.push(first + i) } else { mesh.indices.push(first + i) } }
+            if see_through { layers.greedy_quads += 1u64; layers.raw_exposed_faces += 1u64 } else { mesh.greedy_quads += 1u64; mesh.raw_exposed_faces += 1u64 }
+        }
+    }
+}
+
 /// Meshes one `SectionMeshJob` into 3 separate GPU passes (`opaque`, `cutout`, `translucent`)
 /// in world-space coordinates `(cx*16, sy*16, cz*16)` with smooth 5x5 biome blending,
 /// smooth SkyLight/BlockLight + AO, rotated variants, and multipart models!

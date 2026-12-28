@@ -206,6 +206,7 @@ pub linear struct McClientConn {
     pub respawn_count: u64
     pub container: ContainerScreenState
     pub boss_bar: BossBarState
+    pub scoreboard: Scoreboard
     pub mob_effects: MobEffectsState
     pub rain_level: f32
     pub thunder_level: f32
@@ -1778,6 +1779,15 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `SnowGolem.DATA_PUMPKIN_ID` (16): bit 0x10 is the pumpkin it wears until it is shorn.
+        if etype == ENTITY_TYPE_SNOW_GOLEM && idx == 16u8 && ser == 0 && p1 < payload.len() {
+            let .Some(golem) = world.entities.lookup(eid) else { break }
+            golem.mob_flags = if (payload[p1] & 0x10u8) == 0u8 { 0x01u8 } else { 0u8 }
+            world.upsert_entity(golem)
+            applied = true
+            cur = p1 + 1u64
+            continue
+        }
         // `Vex.DATA_FLAGS_ID` (16): bit 1 is charging. `WitherSkull.DATA_DANGEROUS` (8): a blue one.
         if (etype == ENTITY_TYPE_VEX && idx == 16u8 && ser == 0 || etype == ENTITY_TYPE_WITHER_SKULL && idx == 8u8 && ser == 8) && p1 < payload.len() {
             let .Some(mob) = world.entities.lookup(eid) else { break }
@@ -3243,7 +3253,7 @@ pub fn McClientConn.offline() -> McClientConn {
         dimension: DIM_OVERWORLD,
         respawn_count: 0u64,
         container: ContainerScreenState.new(),
-        boss_bar: BossBarState.none(),
+        boss_bar: BossBarState.none(), scoreboard: Scoreboard {},
         mob_effects: MobEffectsState.empty(),
         rain_level: 0.0f32,
         thunder_level: 0.0f32,
@@ -3397,7 +3407,7 @@ pub fn McClientConn.connect(host: str, port: u16, username: str) -> McClientConn
         dimension: DIM_OVERWORLD,
         respawn_count: 0u64,
         container: ContainerScreenState.new(),
-        boss_bar: BossBarState.none(),
+        boss_bar: BossBarState.none(), scoreboard: Scoreboard {},
         mob_effects: MobEffectsState.empty(),
         rain_level: 0.0f32,
         thunder_level: 0.0f32,
@@ -3702,6 +3712,7 @@ pub fn McClientConn.send_player_pos_rot(
 /// One play packet, `[id][payload]` as the server sent it, applied to the client's state. Replies are
 /// queued on `tx`; a packet that cannot be read sets `last_error`.
 pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWorld, packet_id: i32, raw: [u8]) {
+    conn.scoreboard.apply(packet_id, raw)
     if packet_id == S2C_PLAY_LOGIN {
         if raw.len() >= 4u64 {
             let (eid, gm, dim, vd, seed) = parse_play_login_fields(raw)
