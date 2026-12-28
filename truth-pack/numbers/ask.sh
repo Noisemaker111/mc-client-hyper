@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Asks vanilla 1.21.1's own code everything the scorer compares, and records its answers. Recorder only; needs no game.
 #   bash truth-pack/numbers/ask.sh            # every family
-#   bash truth-pack/numbers/ask.sh Blocks     # one: the name of its Ask*.java, or Screens
+#   bash truth-pack/numbers/ask.sh Blocks     # one: the name of its Ask*.java, Screens or Sounds
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bash "$here/setup.sh"
@@ -91,8 +91,8 @@ JAVA
 javac -d "$classes" -cp "$game/client-named.jar:$game/libs/*" "$classes"/src/*.java
 javac -nowarn -Xlint:none -XDenableSunApiLintControl -d "$classes" -cp "$classes:$game/client-named.jar:$game/libs/*" "$here"/ask/*.java
 out=$here/../recordings/numbers; mkdir -p "$out"; out=$(cd "$out" && pwd)
-for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens}; do
-  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen
+for ask in ${*:-$(cd "$here/ask" && ls Ask*.java | sed 's/^Ask//; s/\.java$//') Screens Sounds}; do
+  main=Ask$ask; [ "$ask" = Screens ] && main=EveryScreen; [ "$ask" = Sounds ] && main=Heard
   # From the scratch folder: Minecraft's logger writes a logs/ folder wherever it is started.
   (cd "$classes" && java -Xmx3g --add-opens java.base/java.lang=ALL-UNNAMED -cp "$classes:$game/client-named.jar:$game/libs/*" "$main" "$out" 2>&1) | grep -v '^WARNING\|^$'
 done
