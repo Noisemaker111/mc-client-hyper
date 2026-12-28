@@ -547,8 +547,9 @@ pub fn format_code(raw: [u8], at: u64) -> (Option<u32>, u64) {
 
 pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
     let raw: [u8] = text
-    let total_px: u32 = 0u32
+    let total_px: f32 = 0.0f32
     let bold = false
+    let font = DEFAULT_FONT
     let i: u64 = 0u64
     while i < raw.len() {
         if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
@@ -563,18 +564,20 @@ pub fn mc_text_width(text: str, scale: f32, reg: BakedRegistry) -> f32 {
                 bold = true
             } else if code == 114u8 {
                 bold = false
+                font = DEFAULT_FONT
             }
             // The whole letter after the sign is the code, however many bytes it is.
-            let (_, past) = letter_at(raw, i + 2u64)
+            let (named, past) = letter_at(raw, i + 2u64)
+            if font_named(named) is .Some(mark) { font = mark }
             i = past
             continue
         }
         let (letter, next) = letter_at(raw, i)
-        let adv = reg.letter_advance(letter)
-        total_px += if bold { adv + 1u32 } else { adv }
+        let adv = reg.letter(font, letter).advance
+        total_px += if bold { adv + 1.0f32 } else { adv }
         i = next
     }
-    total_px.to_f32() * scale
+    std.f32.ceil(total_px) * scale
 }
 
 /// Left edge of a centred line as `GuiGraphics.drawCenteredString` places it: `guiWidth / 2 - fontWidth / 2`
@@ -616,6 +619,7 @@ pub fn push_mc_text(
     let italic = false
     let underlined = false
     let struck = false
+    let font = DEFAULT_FONT
     let i: u64 = 0u64
     while i < raw.len() {
         if raw[i] == 0xc2u8 && i + 2u64 < raw.len() && raw[i + 1u64] == 0xa7u8 {
@@ -636,52 +640,46 @@ pub fn push_mc_text(
             } else if code == 111u8 { // 'o' italic
                 italic = true
             } else if code == 114u8 { // 'r' reset
-                cr = r; cg = g; cb = b; bold = false; italic = false; underlined = false; struck = false
+                cr = r; cg = g; cb = b; bold = false; italic = false; underlined = false; struck = false; font = DEFAULT_FONT
             }
             // The whole letter after the sign is the code, however many bytes it is.
-            let (_, past) = letter_at(raw, i + 2u64)
+            let (named, past) = letter_at(raw, i + 2u64)
+            if font_named(named) is .Some(mark) { font = mark }
             i = past
             continue
         }
         let (letter, next) = letter_at(raw, i)
         i = next
-        let adv = reg.letter_advance(letter)
-        let wide = if bold { adv + 1u32 } else { adv }
-        // Where the letter's cell is, how big it is drawn, and how far above the baseline it starts.
-        let (cell_x, cell_y, cell_w, cell_h, up) = if letter > 32u32 && letter < 128u32 {
-            let raw_w = if adv > 1u32 { adv - 1u32 } else { 1u32 }
-            (SPRITE_FONT_ASCII_X + (letter & 15u32) * 8u32, SPRITE_FONT_ASCII_Y + (letter >> 4u32) * 8u32, if raw_w > 8u32 { 8u32 } else { raw_w }, 8u32, 7i32)
-        } else if letter >= 128u32 && find_glyph(reg.font_glyphs.view_of(), letter) is .Some(glyph) {
-            (glyph.x, glyph.y, glyph.w, glyph.h, glyph.ascent)
-        } else {
-            (0u32, 0u32, 0u32, 0u32, 7i32)
-        }
+        // Where the letter is, how big it is drawn, and how far above the baseline it starts.
+        let glyph = reg.letter(font, letter)
+        let wide = if bold { glyph.advance + 1.0f32 } else { glyph.advance }
+        let up = glyph.ascent
         // Where the letter's top stands, and for an italic one how far its ends lean: a quarter of a pixel
         // for each it is above the line's fourth.
         let top = cy + (7 - up).to_f32() * scale
         let lean_top = if italic { (1.0f32 - 0.25f32 * (7 - up).to_f32()) * scale } else { 0.0f32 }
-        let lean_foot = if italic { lean_top - 0.25f32 * cell_h.to_f32() * scale } else { 0.0f32 }
+        let lean_foot = if italic { lean_top - 0.25f32 * glyph.tall * scale } else { 0.0f32 }
         // Everything of the shadow is behind everything of the letter, the lines through and under it too.
         for layer in (if shadow { 0u64 } else { 1u64 })..2u64 {
             let (off, shade) = if layer == 0u64 { (scale, 0.25f32) } else { (0.0f32, 1.0f32) }
             // Bold is each letter drawn again a pixel along.
-            let passes: u64 = if cell_w == 0u32 { 0u64 } else if bold { 2u64 } else { 1u64 }
+            let passes: u64 = if glyph.w == 0u32 { 0u64 } else if bold { 2u64 } else { 1u64 }
             for p in 0u64..passes {
                 let from = verts.len()
                 push_sprite_rect_tinted(
                     mut verts, mut inds, sw, sh,
-                    cx + off + p.to_u32().to_f32() * scale, top + off, cell_w.to_f32() * scale, cell_h.to_f32() * scale,
-                    cell_x, cell_y, cell_w, cell_h,
+                    cx + off + p.to_u32().to_f32() * scale, top + off, glyph.w.to_f32() * glyph.scale() * scale, glyph.tall * scale,
+                    glyph.x, glyph.y, glyph.w, glyph.h,
                     cr * shade, cg * shade, cb * shade, a,
                 )
                 if italic { lean_quad(mut verts, from, lean_top * 2.0f32 / sw, lean_foot * 2.0f32 / sw) }
             }
             let left = cx + off - scale
-            let across = wide.to_f32() * scale + scale
+            let across = wide * scale + scale
             if struck { push_solid_rect(mut verts, mut inds, sw, sh, left, cy + off + 3.5f32 * scale, across, scale, cr * shade, cg * shade, cb * shade, a) }
             if underlined { push_solid_rect(mut verts, mut inds, sw, sh, left, cy + off + 8.0f32 * scale, across, scale, cr * shade, cg * shade, cb * shade, a) }
         }
-        cx += wide.to_f32() * scale
+        cx += wide * scale
     }
 }
 

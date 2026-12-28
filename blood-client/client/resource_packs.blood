@@ -1,6 +1,7 @@
 /// Resource packs: the zips the player picked laid over the game's own jar, so that everything read from the jar
 /// (textures, models, block states, fonts, words, pictures of screens) reads the pack's file where it has one.
-/// Language files and `sounds.json` join key by key; any other file replaces the one under it.
+/// Language files and `sounds.json` join key by key, and every pack's list of a font's letters counts; any other file replaces
+/// the one under it.
 /// @derived net/minecraft/server/packs/resources/MultiPackResourceManager & net/minecraft/client/resources/language/ClientLanguage.loadFrom & net/minecraft/client/Options.loadSelectedResourcePacks
 namespace voxel_client
 
@@ -17,6 +18,11 @@ pub fn asset_file(folder: str, name: str, end: str) -> str {
 
 /// Where the stack keeps every pack's version of an atlas file, for all their sources count.
 pub fn joined_file(path: str) -> str { "joined/${path}" }
+
+/// Where the stack keeps each version of a font's list, the game's own first, for all of them count.
+pub fn pack_version(path: str, at: u64) -> str { "joined/${path}/${at}" }
+
+priv fn is_font_list(path: str) -> bool { path.split("/").len() > 3u64 && path.split("/")[2u64] == "font" && path.ends_with(".json") }
 
 priv fn is_atlas(path: str) -> bool { path.starts_with("assets/minecraft/atlases/") }
 
@@ -187,7 +193,12 @@ priv fn take_away(mut whole: zip.Archive, blocks: [(str, str)]) {
             if pattern_found(blocks[b].0, parts[1u64].clone()) && pattern_found(blocks[b].1, rest) { gone.push(path.clone()); break }
         }
     }
-    for i in 0u64..gone.len() { let _ = whole.remove(gone[i]) }
+    for i in 0u64..gone.len() {
+        let _ = whole.remove(gone[i])
+        let _ = whole.remove(joined_file(gone[i]))
+        let v = 0u64
+        while whole.remove(pack_version(gone[i], v)) { v += 1u64 }
+    }
 }
 
 /// `base` with `packs` over it, lowest first, as one zip. A pack vanilla would not list is left out.
@@ -225,6 +236,12 @@ pub fn stacked_packs(base: [u8], packs: [Vec<u8>]) -> Option<Vec<u8>> {
             // How a picture moves or stretches counts only from its own pack or one above.
             let card_of = "$path.mcmeta"
             if path.ends_with(".png") && files.lookup(card_of).is_none() { let _ = whole.remove(card_of) }
+            if is_font_list(path) {
+                let n = 0u64
+                while (try whole.bytes(pack_version(path, n), opts)) is .Ok(_) { n += 1u64 }
+                if n == 0u64 && (try whole.bytes(path, opts)) is .Ok(own) { let _ = try whole.put(pack_version(path, 0u64), own.view_of(), .Stored); n = 1u64 }
+                let _ = try whole.put(pack_version(path, n), text.view_of(), .Stored)
+            }
             if is_atlas(path) {
                 let below: Vec<u8> = []
                 if (try whole.bytes(joined_file(path), opts)) is .Ok(all) { below = all }
@@ -296,9 +313,6 @@ priv fn is_read(kind: str) -> bool {
     }
 }
 
-/// Whether a file of this kind also counts in a pack's own name space. Letters are only ever drawn from the game's own font.
-priv fn is_read_anywhere(kind: str) -> bool { is_read(kind) && kind != "font" && kind != "font/include" && kind != "textures/font" }
-
 /// Everything of one kind the client holds with `packs` picked, lowest first (the game's jar is the lowest): the
 /// English words as key and words, any other file as its path, size and SHA-1. Another name space goes before its paths.
 pub fn pack_loads(packs: Vec<Vec<u8>>, kind: str) -> Vec<(str, str)> {
@@ -317,7 +331,6 @@ pub fn pack_loads(packs: Vec<Vec<u8>>, kind: str) -> Vec<(str, str)> {
         let space = parts[1u64].clone()
         let file = path["assets/".len() + space.len() + 1u64..path.len()].clone()
         if file != kind && !file.starts_with("${kind}/") { continue }
-        if space != "minecraft" && !is_read_anywhere(kind) { continue }
         let .Ok(plain) = try archive.bytes_at(i, opts) else { continue }
         if kind == "lang" {
             let words = words_of(plain.view_of())
