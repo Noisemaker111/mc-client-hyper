@@ -4,6 +4,7 @@ namespace voxel_client
 /// What a thrown thing looks like until the server names its item, its size, and whether it glows.
 /// @derived net/minecraft/client/renderer/entity/EntityRenderers & net/minecraft/world/entity/projectile/ThrowableItemProjectile.getDefaultItem
 pub fn thrown_item(entity_type: i32) -> Option<(i32, f32, bool)> {
+    if entity_type == ENTITY_TYPE_FIREWORK_ROCKET { return .Some((1_112, 1.0f32, false)) }
     if entity_type == ENTITY_TYPE_SNOWBALL { return .Some((912, 1.0f32, false)) }
     if entity_type == ENTITY_TYPE_EGG { return .Some((927, 1.0f32, false)) }
     if entity_type == ENTITY_TYPE_ENDER_PEARL { return .Some((993, 1.0f32, false)) }
@@ -65,12 +66,20 @@ priv fn has_item_model(reg: BakedRegistry, item: u16) -> bool {
 pub fn emit_dropped_item(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry, seconds: f32) -> u64 {
     if !has_item_model(reg, ent.item_state) { return 0u64 }
     let (sky8, blk8) = item_light(world, ent)
-    let flat = reg.resolve_item_state(ent.item_state) >= 30_000u16
     let size = ground_transform(reg, ent.item_state).sy
     let start = if world.item_motion.lookup(ent.entity_id) is .Some(m) { m.bob_offs } else { 0.0f32 }
     let bob = std.f32.sin(seconds * 2.0f32 + start) * 0.1f32 + 0.1f32
     let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32() + bob + 0.25f32 * size, ent.z.to_f32())
         .mul(Pose4.rot_y(seconds + start))
+    emit_item_heap(mut verts, mut inds, reg, ent, pose, sky8, blk8)
+}
+
+/// The stack's copies, each a little off the first.
+/// @derived net/minecraft/client/renderer/entity/ItemEntityRenderer.renderMultipleFromCount
+priv fn emit_item_heap(mut verts: Vec<Vertex>, mut inds: Vec<u32>, reg: BakedRegistry, ent: RemoteEntity, at_first: Pose4, sky8: u8, blk8: u8) -> u64 {
+    let flat = reg.resolve_item_state(ent.item_state) >= 30_000u16
+    let size = ground_transform(reg, ent.item_state).sy
+    let pose = at_first
     let copies = (ent.villager_prof & 7u8).to_u32()
     if copies == 0u32 { copies = 1u32 }
     // `RandomSource.setSeed(item id)`, as `java.util.Random`.
@@ -93,6 +102,18 @@ pub fn emit_dropped_item(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: Voxe
     quads
 }
 
+/// `OminousItemSpawnerRenderer`: the item about to drop, growing over its first fifty ticks and whirling, fully lit.
+/// @derived net/minecraft/client/renderer/entity/OminousItemSpawnerRenderer.render
+pub fn emit_ominous_item(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry) -> u64 {
+    if ent.item_state == STATE_AIR || !has_item_model(reg, ent.item_state) { return 0u64 }
+    let old = ent.age + 1u32
+    let grown: f32 = if old <= 50u32 { old.to_f32() / 50.0f32 } else { 1.0f32 }
+    let turn = (world.game_time % 9i64).to_i32().to_f32() * 40.0f32 * 0.0174532925f32
+    let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
+        .mul(Pose4.scaling(grown, grown, grown)).mul(Pose4.rot_y(turn))
+    emit_item_heap(mut verts, mut inds, reg, ent, pose, 255u8, 255u8)
+}
+
 /// A thrown item, turned fully to the camera.
 /// @derived net/minecraft/client/renderer/entity/ThrownItemRenderer.render
 pub fn emit_thrown_item(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: VoxelWorld, ent: RemoteEntity, reg: BakedRegistry) -> u64 {
@@ -101,9 +122,13 @@ pub fn emit_thrown_item(mut verts: Vec<Vertex>, mut inds: Vec<u32>, world: Voxel
     if !has_item_model(reg, shown) { return 0u64 }
     let (sky8, blk8) = item_light(world, ent)
     let d2r: f32 = 0.0174532925f32
+    // A rocket under a gliding player is not drawn.
+    if ent.attached { return 0u64 }
     let pose = Pose4.translation(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32())
         .mul(Pose4.scaling(size, size, size))
         .mul(Pose4.rot_y(3.1415927f32 - world.view_yaw_deg * d2r))
         .mul(Pose4.rot_x(-world.view_pitch_deg * d2r))
+    // `FireworkEntityRenderer`: one shot at an angle lies along its flight.
+    if ent.shot_at_angle { pose = pose.mul(Pose4.rot_z(3.1415927f32)).mul(Pose4.rot_y(3.1415927f32)).mul(Pose4.rot_x(1.5707964f32)) }
     emit_ground_item(mut verts, mut inds, reg, shown, pose, sky8, if glows { 255u8 } else { blk8 })
 }
