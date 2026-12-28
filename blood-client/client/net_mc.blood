@@ -1069,6 +1069,17 @@ pub fn apply_set_entity_data_packet(
             cur = p1 + 1u64
             continue
         }
+        // `Creeper.DATA_IS_POWERED`.
+        if !is_self && etype == ENTITY_TYPE_CREEPER && idx == 17u8 && ser == 8 && p1 < payload.len() {
+            if world.entities.lookup(eid) is .Some(e0) {
+                let e1 = e0
+                e1.villager_prof = (e1.villager_prof & 0xfeu8) | (payload[p1] & 0x01u8)
+                world.upsert_entity(e1)
+                applied = true
+            }
+            cur = p1 + 1u64
+            continue
+        }
         if !is_self && etype == ENTITY_TYPE_SHEEP && idx == 17u8 && ser == 0 && p1 < payload.len() {
             let wool_byte = payload[p1]
             if world.entities.lookup(eid) is .Some(e0) {
@@ -1674,9 +1685,14 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
         fail .InvalidData
     }
     let has_ench = false
+    let potion: i32 = 0
     for _ in 0u64..add_c.to_u64() {
         let (comp_id, c1) = mc_read_varint(buf, cur)?
         if comp_id == 9 { has_ench = true }
+        if comp_id == 31 && c1 < buf.len() && buf[c1] != 0u8 {
+            let (pid, _end) = mc_read_varint(buf, c1 + 1u64)?
+            potion = pid + 1
+        }
         let .Some(c2) = skip_slot_data_component_1211(buf, c1, comp_id, depth) else {
             fail .InvalidData
         }
@@ -1686,7 +1702,7 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
         let (_rem_id, c1) = mc_read_varint(buf, cur)?
         cur = c1
     }
-    (ContainerSlotItem { item_id, count, enchanted: has_ench }, cur)
+    (ContainerSlotItem { item_id, count, enchanted: has_ench, potion }, cur)
 }
 
 /// Decodes one Vanilla 1.21.1 `Slot` wire entry (`count: VarInt`; if `> 0`: `item_id`, `add_c`, `rem_c`, patches).
