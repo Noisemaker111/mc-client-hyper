@@ -1,0 +1,132 @@
+/// The ravager, camel and armadillo from vanilla's own model layers: each one's `setupAnim` and renderer.
+namespace voxel_client
+
+pub fn is_big_model(et: i32) -> bool {
+    et == ENTITY_TYPE_RAVAGER || et == ENTITY_TYPE_CAMEL || et == ENTITY_TYPE_ARMADILLO
+}
+
+/// `Entity.DATA_POSE` `SITTING`.
+priv const POSE_SITTING: u8 = 10u8
+
+/// `animateWalk`: the walk's clock runs with the distance walked, and its weight with the speed.
+/// @derived net/minecraft/client/model/HierarchicalModel.animateWalk
+priv fn animate_walk(layer: u64, mut poses: Vec<ModelPose>, anim: u64, g: Gait, pace: f32, gain: f32) {
+    let millis = (g.swing * 50.0f32 * pace).to_i64()
+    animate_model(layer, mut poses, anim, millis.to_f32() / 1000.0f32, std.f32.min(g.amount * gain, 1.0f32))
+}
+
+/// `AgeableHierarchicalModel` draws a young one small, dropped so its feet stay on the ground.
+/// @derived net/minecraft/client/model/AgeableHierarchicalModel.renderToBuffer & CamelModel.renderToBuffer
+priv fn grown_root(ent: RemoteEntity, young: f32, drop: f32) -> Pose4 {
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    if !ent.baby { return root }
+    root.mul(Pose4.scaling(young, young, young)).mul(Pose4.translation(0.0f32, drop, 0.0f32))
+}
+
+priv fn clamped(v: f32, low: f32, high: f32) -> f32 { std.f32.min(std.f32.max(v, low), high) }
+
+/// `Mth.triangleWave`.
+priv fn triangle_wave(x: f32, period: f32) -> f32 {
+    let m = x - (x / period).to_i64().to_f32() * period
+    let d = m - period * 0.5f32
+    ((if d < 0.0f32 { -d } else { d }) - period * 0.25f32) / (period * 0.25f32)
+}
+
+/// `RavagerModel`: walking, and the bite (10 ticks), stun (40) and roar (20) its entity events start.
+/// @derived net/minecraft/client/model/RavagerModel.setupAnim & prepareMobModel
+priv fn pose_ravager(ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait) {
+    let l = MODEL_RAVAGER
+    let pi: f32 = 3.1415927f32
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    let step = std.f32.cos(g.swing * 0.6662f32) * 0.4f32 * g.amount
+    pitch_part(l, mut poses, "right_hind_leg", step)
+    pitch_part(l, mut poses, "left_hind_leg", -step)
+    pitch_part(l, mut poses, "right_front_leg", -step)
+    pitch_part(l, mut poses, "left_front_leg", step)
+    let since: u32 = if ent.event_kind == 0u8 { 1_000u32 } else { ent.age - ent.event_at }
+    let biting = ent.event_kind == ENTITY_EVENT_ATTACK && since < 10u32
+    let stunned = ent.event_kind == ENTITY_EVENT_STUNNED && since < 40u32
+    let roaring = ent.event_kind == ENTITY_EVENT_STUNNED && since >= 40u32 && since < 60u32
+    let neck = poses[model_part(l, "neck")]
+    if biting {
+        let left = (10u32 - since).to_f32() - 1.0f32
+        let f = (1.0f32 + triangle_wave(left, 10.0f32)) * 0.5f32
+        let lunge = f * f * f * 12.0f32
+        place_part(l, mut poses, "neck", neck.x, -7.0f32 - lunge * std.f32.sin(neck.xr), -6.5f32 + lunge)
+        let gape: f32 = if since < 5u32 { std.f32.sin((left - 4.0f32) / 4.0f32) * pi * 0.4f32 } else { pi * 0.05f32 * std.f32.sin(pi * left / 10.0f32) }
+        pitch_part(l, mut poses, "mouth", gape)
+        return
+    }
+    place_part(l, mut poses, "neck", 0.0f32, -7.0f32 + std.f32.sin(neck.xr), 5.5f32)
+    pitch_part(l, mut poses, "neck", if stunned { 0.21991149f32 } else { 0.0f32 })
+    pitch_part(l, mut poses, "mouth", pi * (if stunned { 0.05f32 } else { 0.01f32 }))
+    if stunned {
+        let shaken = poses[model_part(l, "neck")]
+        place_part(l, mut poses, "neck", std.f32.sin((40u32 - since).to_f32() / 40.0f32 * 10.0f32) * 3.0f32, shaken.y, shaken.z)
+    } else if roaring {
+        let through = (since - 40u32).to_f32() - 1.0f32
+        pitch_part(l, mut poses, "mouth", pi * 0.5f32 * std.f32.sin(std.f32.max(through, 0.0f32) / 20.0f32 * pi * 0.25f32))
+    }
+}
+
+/// `CamelModel`: the look, the walk, sitting down, sitting, standing up and dashing. The random idle is not played.
+/// @derived net/minecraft/client/model/CamelModel.setupAnim, applyHeadRotation & toggleInvisibleParts
+priv fn pose_camel(ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait) {
+    let l = MODEL_CAMEL
+    let d2r: f32 = 0.0174532925f32
+    turn_part(l, mut poses, "head", clamped(g.head_x, -25.0f32 * d2r, 45.0f32 * d2r), clamped(g.head_y, -30.0f32 * d2r, 30.0f32 * d2r), 0.0f32)
+    let saddled = (ent.stance & 0x08u8) != 0u8
+    if !saddled { hide_part(l, mut poses, "saddle"); hide_part(l, mut poses, "bridle") }
+    if !saddled || (ent.stance & 0x10u8) == 0u8 { hide_part(l, mut poses, "reins") }
+    animate_walk(l, mut poses, ANIM_CAMEL_WALK, g, 2.0f32, 2.5f32)
+    let since = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
+    if ent.pose == POSE_SITTING {
+        if since < 2.0f32 { animate_model(l, mut poses, ANIM_CAMEL_SIT, since, 1.0f32) }
+        else { animate_model(l, mut poses, ANIM_CAMEL_SIT_POSE, since - 2.0f32, 1.0f32) }
+    } else if ent.left_pose == POSE_SITTING && ent.age - ent.left_at < 52u32 {
+        animate_model(l, mut poses, ANIM_CAMEL_STANDUP, (ent.age + 1u32 - ent.left_at).to_f32() * 0.05f32, 1.0f32)
+    }
+    if ent.dashing { animate_model(l, mut poses, ANIM_CAMEL_DASH, (ent.age + 1u32 - ent.dashed_at).to_f32() * 0.05f32, 1.0f32) }
+}
+
+/// `ArmadilloModel`: rolled into its shell or walking, and the roll up and out. The random peek is not played.
+/// @derived net/minecraft/client/model/ArmadilloModel.setupAnim & Armadillo.ArmadilloState.shouldHideInShell
+priv fn pose_armadillo(ent: RemoteEntity, mut poses: Vec<ModelPose>, g: Gait) {
+    let l = MODEL_ARMADILLO
+    let d2r: f32 = 0.0174532925f32
+    // `ArmadilloState`: idle, rolling, scared, unrolling.
+    let state = ent.variant
+    let ticks = ent.age - ent.pose_since
+    let hidden = (state == 1 && ticks > 5u32) || state == 2 || (state == 3 && ticks < 26u32)
+    if hidden {
+        let body = model_part(l, "body")
+        let p = poses[body]
+        p.skipped = true
+        poses[body] = p
+        for name in ["left_hind_leg", "right_hind_leg", "tail"] { hide_part(l, mut poses, name) }
+    } else {
+        hide_part(l, mut poses, "cube")
+        turn_part(l, mut poses, "head", clamped(g.head_x, -22.5f32 * d2r, 25.0f32 * d2r), clamped(g.head_y, -32.5f32 * d2r, 32.5f32 * d2r), 0.0f32)
+    }
+    animate_walk(l, mut poses, ANIM_ARMADILLO_WALK, g, 16.5f32, 2.5f32)
+    let since = (ent.age + 1u32 - ent.pose_since).to_f32() * 0.05f32
+    if state == 3 { animate_model(l, mut poses, ANIM_ARMADILLO_ROLL_OUT, since, 1.0f32) }
+    else if state == 1 { animate_model(l, mut poses, ANIM_ARMADILLO_ROLL_UP, since, 1.0f32) }
+}
+
+pub fn emit_big_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let g = gait(ent)
+    if ent.entity_type == ENTITY_TYPE_RAVAGER {
+        let poses = model_poses(MODEL_RAVAGER)
+        pose_ravager(ent, mut poses, g)
+        return render_model(mut verts, mut inds, MODEL_RAVAGER, grown_root(ent, 1.0f32, 0.0f32), poses, model_sheet(ENTITY_SHEET_RAVAGER_X, ENTITY_SHEET_RAVAGER_Y, 128u32, 128u32), sky8, blk8)
+    }
+    if ent.entity_type == ENTITY_TYPE_CAMEL {
+        let poses = model_poses(MODEL_CAMEL)
+        pose_camel(ent, mut poses, g)
+        return render_model(mut verts, mut inds, MODEL_CAMEL, grown_root(ent, 0.45f32, 1.834375f32), poses, model_sheet(ENTITY_SHEET_CAMEL_X, ENTITY_SHEET_CAMEL_Y, 128u32, 128u32), sky8, blk8)
+    }
+    let poses = model_poses(MODEL_ARMADILLO)
+    pose_armadillo(ent, mut poses, g)
+    render_model(mut verts, mut inds, MODEL_ARMADILLO, grown_root(ent, 0.6f32, 1.00125f32), poses, model_sheet(ENTITY_SHEET_ARMADILLO_X, ENTITY_SHEET_ARMADILLO_Y, 64u32, 64u32), sky8, blk8)
+}

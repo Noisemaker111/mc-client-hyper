@@ -30,19 +30,13 @@ priv fn fluid_own_height(st: u16) -> f32 {
 /// neighbour counts as empty and a solid or unloaded one (-1) does not count.
 /// @derived net/minecraft/client/renderer/block/LiquidBlockRenderer.getHeight
 priv fn fluid_height_at(job: SectionMeshJob, lava: bool, x: i64, y: i64, z: i64) -> f32 {
-    if (x < 0 || x > 15) && (z < 0 || z > 15) { return -1.0f32 }
-    if fluid_side_unloaded(job, x, z) { return -1.0f32 }
+    if !section_job_loaded(job, x, z) { return -1.0f32 }
     let st = section_job_get_state(job, x, y, z)
     if is_same_fluid(lava, st) {
         if is_same_fluid(lava, section_job_get_state(job, x, y + 1, z)) { return 1.0f32 }
         return fluid_own_height(st)
     }
     if is_solid_to_fluid(st) { -1.0f32 } else { 0.0f32 }
-}
-
-priv fn fluid_side_unloaded(job: SectionMeshJob, x: i64, z: i64) -> bool {
-    (x > 15 && job.pos_x.len() == 0u64) || (x < 0 && job.neg_x.len() == 0u64)
-        || (z > 15 && job.pos_z.len() == 0u64) || (z < 0 && job.neg_z.len() == 0u64)
 }
 
 priv fn fluid_weight(h: f32) -> (f32, f32) {
@@ -204,7 +198,7 @@ priv fn emit_fluid_cell(
     for dir in 2u32..6u32 {
         let (dx, _, dz) = neighbor_offset_for_dir(dir)
         let nb = section_job_get_state(job, bx + dx, by, bz + dz)
-        if is_same_fluid(lava, nb) || fluid_side_unloaded(job, bx + dx, bz + dz) { continue }
+        if is_same_fluid(lava, nb) || !section_job_loaded(job, bx + dx, bz + dz) { continue }
         // Sides in `fluid_facts` order: east, west, south, north.
         let side = dir - 2u32
         if covered_height(st, side ^ 1u32) >= 1.0f32 { continue }
@@ -218,7 +212,7 @@ priv fn emit_fluid_cell(
     if job.cull_buried_dark_caves && (job.key.sy * 16 + by.to_i32()) < 54 && sky == 0u8 && blk == 0u8 { return (no_flat(), 0u64) }
     let s8 = vanilla_light_to_u8(sky.to_f32())
     let b8 = vanilla_light_to_u8(blk.to_f32())
-    let (tr, tg, tb) = blend_biome_tint_3x3(job.biome_grid.view_of(), reg.biomes, bx, by, bz, still.tint_mode)
+    let (tr, tg, tb) = section_job_tint(job, reg, bx, by, bz, still.tint_mode)
     let tint = pack_rgb_u32(tr, tg, tb)
 
     let x0 = (job.key.cx * 16 + bx.to_i32()).to_f32(); let x1 = x0 + 1.0f32
@@ -294,7 +288,7 @@ priv fn mesh_section_fluids(
     for by in 0i64..16i64 {
         for bz in 0i64..16i64 {
             for bx in 0i64..16i64 {
-                let st = job.chunk.get(bx, by, bz)
+                let st = section_job_get_state(job, bx, by, bz)
                 if is_air_state(st) || !(is_lava_fluid(st) || holds_water(st)) { continue }
                 let (top, faces) = if is_lava_fluid(st) {
                     emit_fluid_cell(job, reg, st, bx, by, bz, mut op_verts, mut op_inds)

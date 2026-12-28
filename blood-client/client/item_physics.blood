@@ -1,0 +1,275 @@
+/// How a dropped item moves on the client: it falls, slides, floats and drifts with the stream.
+/// The server sends an item once and trusts every client to work out the same path.
+namespace voxel_client
+
+/// `ItemEntity`'s box: a quarter of a block each way.
+const ITEM_HALF: f64 = 0.125
+const ITEM_SIZE: f64 = 0.25
+
+@derive(Copy, Eq)
+pub struct ItemMotion {
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub on_ground: bool
+    /// How deep the item stands in water and in lava.
+    pub water: f64
+    pub lava: f64
+    pub age: i32
+    /// `ItemEntity.bobOffs`: where in its bob and spin this item began.
+    pub bob_offs: f32
+}
+
+pub fn ItemMotion.thrown(vx: f64, vy: f64, vz: f64, bob_offs: f32) -> ItemMotion {
+    ItemMotion { vx, vy, vz, on_ground: false, water: 0.0, lava: 0.0, age: 0i32, bob_offs }
+}
+
+@derive(Copy, Eq)
+priv struct SolidBox {
+    x0: f64
+    y0: f64
+    z0: f64
+    x1: f64
+    y1: f64
+    z1: f64
+}
+
+@inline
+priv fn floor_block(v: f64) -> i32 {
+    std.f64.floor(v).to_i64().to_i32()
+}
+
+/// The solid boxes of the block at a place, in world coordinates.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getCollisionShape
+priv fn push_solid_boxes(mut out: Vec<SolidBox>, world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: i32) {
+    let st = world.get_block(bx, by, bz)
+    if is_air_state(st) || !reg.is_solid_collider(st) { return }
+    let m = reg.model_for_state(st)
+    let (x, y, z) = (bx.to_f64(), by.to_f64(), bz.to_f64())
+    if m.shape_kind != SHAPE_ELEMENTS || m.elem_count == 0u32 {
+        out.push(SolidBox { x0: x, y0: y, z0: z, x1: x + 1.0, y1: y + 1.0, z1: z + 1.0 })
+        return
+    }
+    for i in m.elem_start.to_u64()..(m.elem_start + m.elem_count).to_u64() {
+        let el = reg.elements[i]
+        let a = transform_elem_pt(el, 0.0f32, 0.0f32, 0.0f32, el.x0, el.y0, el.z0)
+        let b = transform_elem_pt(el, 0.0f32, 0.0f32, 0.0f32, el.x1, el.y1, el.z1)
+        out.push(SolidBox {
+            x0: x + (if a.0 < b.0 { a.0 } else { b.0 }).to_f64(), x1: x + (if a.0 < b.0 { b.0 } else { a.0 }).to_f64(),
+            y0: y + (if a.1 < b.1 { a.1 } else { b.1 }).to_f64(), y1: y + (if a.1 < b.1 { b.1 } else { a.1 }).to_f64(),
+            z0: z + (if a.2 < b.2 { a.2 } else { b.2 }).to_f64(), z1: z + (if a.2 < b.2 { b.2 } else { a.2 }).to_f64(),
+        })
+    }
+}
+
+/// How far a span may go along one axis before the solid span stops it. One it already lies within does not.
+/// @derived net/minecraft/world/phys/shapes/VoxelShape.collideX
+priv fn stop_at(lo: f64, hi: f64, solid_lo: f64, solid_hi: f64, by: f64) -> f64 {
+    if by > 0.0 {
+        let room = solid_lo - hi
+        return if room >= -0.0000001 && room < by { room } else { by }
+    }
+    let room = solid_hi - lo
+    if room <= 0.0000001 && room > by { room } else { by }
+}
+
+@inline
+priv fn spans_cross(lo: f64, hi: f64, solid_lo: f64, solid_hi: f64) -> bool {
+    hi - 0.0000001 > solid_lo && lo + 0.0000001 < solid_hi
+}
+
+/// Moves the item's box down or up first, then along its slower and its faster side.
+/// @derived net/minecraft/world/entity/Entity.collideWithShapes
+priv fn collide_item(world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    let solids: Vec<SolidBox> = []
+    let x_lo = floor_block(x - ITEM_HALF + (if dx < 0.0 { dx } else { 0.0 }) - 0.0000001)
+    let x_hi = floor_block(x + ITEM_HALF + (if dx > 0.0 { dx } else { 0.0 }) + 0.0000001)
+    // A fence or wall reaches up out of the block below.
+    let y_lo = floor_block(y + (if dy < 0.0 { dy } else { 0.0 }) - 0.0000001) - 1i32
+    let y_hi = floor_block(y + ITEM_SIZE + (if dy > 0.0 { dy } else { 0.0 }) + 0.0000001)
+    let z_lo = floor_block(z - ITEM_HALF + (if dz < 0.0 { dz } else { 0.0 }) - 0.0000001)
+    let z_hi = floor_block(z + ITEM_HALF + (if dz > 0.0 { dz } else { 0.0 }) + 0.0000001)
+    for by in y_lo..=y_hi {
+        for bz in z_lo..=z_hi {
+            for bx in x_lo..=x_hi { push_solid_boxes(mut solids, world, reg, bx, by, bz) }
+        }
+    }
+    let my = dy
+    for i in 0u64..solids.len() {
+        let s = solids[i]
+        if spans_cross(x - ITEM_HALF, x + ITEM_HALF, s.x0, s.x1) && spans_cross(z - ITEM_HALF, z + ITEM_HALF, s.z0, s.z1) {
+            my = stop_at(y, y + ITEM_SIZE, s.y0, s.y1, my)
+        }
+    }
+    let ny = y + my
+    let mx = dx
+    let mz = dz
+    let z_first = dx.abs() < dz.abs()
+    for turn in 0u32..2u32 {
+        let along_z = if turn == 0u32 { z_first } else { !z_first }
+        for i in 0u64..solids.len() {
+            let s = solids[i]
+            if !spans_cross(ny, ny + ITEM_SIZE, s.y0, s.y1) { continue }
+            if along_z {
+                let nx = if z_first { x } else { x + mx }
+                if spans_cross(nx - ITEM_HALF, nx + ITEM_HALF, s.x0, s.x1) { mz = stop_at(z - ITEM_HALF, z + ITEM_HALF, s.z0, s.z1, mz) }
+            } else {
+                let nz = if z_first { z + mz } else { z }
+                if spans_cross(nz - ITEM_HALF, nz + ITEM_HALF, s.z0, s.z1) { mx = stop_at(x - ITEM_HALF, x + ITEM_HALF, s.x0, s.x1, mx) }
+            }
+        }
+    }
+    (mx, my, mz)
+}
+
+/// Which way the fluid in a block runs, as a unit vector: toward lower neighbours, and down a fall.
+/// @derived net/minecraft/world/level/material/FlowingFluid.getFlow
+priv fn stream_at(world: VoxelWorld, reg: BakedRegistry, bx: i32, by: i32, bz: i32, lava: bool) -> (f64, f64, f64) {
+    let own_st = world.get_block(bx, by, bz)
+    let own = fluid_own_height(own_st).to_f64()
+    let fx: f64 = 0.0
+    let fz: f64 = 0.0
+    let around: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+    for i in 0u64..4u64 {
+        let (dx, dz) = around[i]
+        let st = world.get_block(bx + dx, by, bz + dz)
+        let drop: f64 = 0.0
+        if is_same_fluid(lava, st) {
+            drop = own - fluid_own_height(st).to_f64()
+        } else if !is_same_fluid(!lava, st) && !reg.is_solid_collider(st) {
+            let under = world.get_block(bx + dx, by - 1, bz + dz)
+            if is_same_fluid(lava, under) { drop = own - (fluid_own_height(under).to_f64() - 0.8888889) }
+        }
+        fx += dx.to_f64() * drop
+        fz += dz.to_f64() * drop
+    }
+    let fy: f64 = 0.0
+    let level = if own_st >= 80u16 && own_st <= 111u16 { (own_st - 80u16) & 15u16 } else { 0u16 }
+    if level >= 8u16 {
+        for i in 0u64..4u64 {
+            let (dx, dz) = around[i]
+            let st = world.get_block(bx + dx, by, bz + dz)
+            let over = world.get_block(bx + dx, by + 1, bz + dz)
+            if reg.is_opaque_occluder(st) || reg.is_opaque_occluder(over) {
+                let flat = std.f64.sqrt(fx * fx + fz * fz)
+                if flat > 0.0001 { fx /= flat; fz /= flat } else { fx = 0.0; fz = 0.0 }
+                fy = -6.0
+                break
+            }
+        }
+    }
+    let len = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+    if len < 0.0001 { return (0.0, 0.0, 0.0) }
+    (fx / len, fy / len, fz / len)
+}
+
+/// Measures how deep the item stands in a fluid and lets the stream push it.
+/// @derived net/minecraft/world/entity/Entity.updateFluidHeightAndDoFluidPushing
+priv fn push_by_fluid(world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: f64, mut m: ItemMotion, lava: bool, strength: f64) -> f64 {
+    let bottom = y + 0.001
+    let deep: f64 = 0.0
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let pz: f64 = 0.0
+    let wet: f64 = 0.0
+    for bx in floor_block(x - ITEM_HALF + 0.001)..=floor_block(x + ITEM_HALF - 0.001) {
+        for by in floor_block(bottom)..=floor_block(y + ITEM_SIZE - 0.001) {
+            for bz in floor_block(z - ITEM_HALF + 0.001)..=floor_block(z + ITEM_HALF - 0.001) {
+                let st = world.get_block(bx, by, bz)
+                if !is_same_fluid(lava, st) { continue }
+                let full = is_same_fluid(lava, world.get_block(bx, by + 1, bz))
+                let top = by.to_f64() + (if full { 1.0 } else { fluid_own_height(st).to_f64() })
+                if top < bottom { continue }
+                if top - bottom > deep { deep = top - bottom }
+                let f = stream_at(world, reg, bx, by, bz, lava)
+                let share = if deep < 0.4 { deep } else { 1.0 }
+                px += f.0 * share; py += f.1 * share; pz += f.2 * share
+                wet += 1.0
+            }
+        }
+    }
+    let len = std.f64.sqrt(px * px + py * py + pz * pz)
+    if len > 0.0 {
+        // `Vec3.normalize` of a push too small to have a direction is no push.
+        let unit = if len / wet < 0.0001 { 0.0 } else { 1.0 / len }
+        let by = if m.vx.abs() < 0.003 && m.vz.abs() < 0.003 && strength * unit * len < 0.0045000000000000005 { 0.0045000000000000005 } else { strength }
+        m.vx += px * unit * by; m.vy += py * unit * by; m.vz += pz * unit * by
+    }
+    deep
+}
+
+/// `Block.getFriction` where it is not 0.6.
+/// @derived net/minecraft/world/level/block/Blocks
+priv fn block_friction(st: u16) -> f64 {
+    if st == 5_780u16 || st == STATE_PACKED_ICE || (st >= 12_539u16 && st <= 12_542u16) { return 0.98 }
+    if st == STATE_BLUE_ICE { return 0.989 }
+    if st == STATE_SLIME_BLOCK { return 0.8 }
+    0.6
+}
+
+/// One client tick of a dropped item at `(x, y, z)`: where it goes and how it moves on.
+/// @derived net/minecraft/world/entity/item/ItemEntity.tick
+pub fn step_item(world: VoxelWorld, reg: BakedRegistry, eid: i32, x: f64, y: f64, z: f64, mut m: ItemMotion) -> (f64, f64, f64) {
+    m.age += 1i32
+    let lava_push: f64 = if world.dimension == DIM_NETHER { 0.007 } else { 0.0023333333333333335 }
+    m.water = push_by_fluid(world, reg, x, y, z, mut m, false, 0.014)
+    m.lava = push_by_fluid(world, reg, x, y, z, mut m, true, lava_push)
+    if m.water > 0.1 || m.lava > 0.1 {
+        let slow: f64 = if m.water > 0.1 { 0.99 } else { 0.95 }
+        m.vx *= slow; m.vz *= slow
+        if m.vy < 0.06 { m.vy += 0.0005 }
+    } else {
+        m.vy -= 0.04
+    }
+    let (nx, ny, nz) = (x, y, z)
+    if !m.on_ground || m.vx * m.vx + m.vz * m.vz > 0.00001 || (m.age + eid) % 4i32 == 0i32 {
+        let (dx, dy, dz) = collide_item(world, reg, x, y, z, m.vx, m.vy, m.vz)
+        if dx * dx + dy * dy + dz * dz > 0.0000001 { nx += dx; ny += dy; nz += dz }
+        m.on_ground = dy != m.vy && m.vy < 0.0
+        if (dx - m.vx).abs() >= 0.00001 { m.vx = 0.0 }
+        if (dz - m.vz).abs() >= 0.00001 { m.vz = 0.0 }
+        if dy != m.vy { m.vy = 0.0 }
+        let drag: f64 = 0.98
+        if m.on_ground { drag *= block_friction(world.get_block(floor_block(nx), floor_block(ny - 0.999999), floor_block(nz))) }
+        m.vx *= drag; m.vy *= 0.98; m.vz *= drag
+    }
+    m.water = push_by_fluid(world, reg, nx, ny, nz, mut m, false, 0.014)
+    m.lava = push_by_fluid(world, reg, nx, ny, nz, mut m, true, lava_push)
+    (nx, ny, nz)
+}
+
+/// One client tick of every dropped item.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.tickEntities
+pub fn step_dropped_items(mut world: VoxelWorld, reg: BakedRegistry) {
+    let eids: Vec<i32> = []
+    let kview = world.item_motion.keys_view()
+    for i in 0u64..kview.len() { eids.push(kview[i]) }
+    for i in 0u64..eids.len() {
+        let .Some(m) = world.item_motion.lookup(eids[i]) else { continue }
+        let .Some(ent) = world.entities.lookup(eids[i]) else { let _ = world.item_motion.remove(eids[i]); continue }
+        let (x, y, z) = step_item(world, reg, eids[i], ent.x, ent.y, ent.z, mut m)
+        if x != ent.x || y != ent.y || z != ent.z {
+            ent.x = x; ent.y = y; ent.z = z
+            world.entities.insert(eids[i], ent)
+            world.entities_dirty = true
+        }
+        world.item_motion.insert(eids[i], m)
+    }
+}
+
+test "a dropped item falls out of the block it starts in, rests on the next, and drifts with running water" {
+    let reg = make_minimal_physics_registry()
+    let world = VoxelWorld.new()
+    for x in 0i32..16i32 { for z in 0i32..16i32 { world.set_block(x, 60, z, STATE_STONE) } }
+    world.set_block(5, 61, 5, STATE_STONE)
+    let m = ItemMotion.thrown(0.0, 0.0, 0.0, 0.0f32)
+    let at: (f64, f64, f64) = (5.5, 61.4, 5.5)
+    for _ in 0u32..40u32 { at = step_item(world, reg, 1i32, at.0, at.1, at.2, mut m) }
+    assert (at.1 - 61.0).abs() < 0.001 && m.on_ground
+    // A source at x=1 with flowing water beyond it carries an item along x.
+    for x in 1i32..7i32 { world.set_block(x, 61, 9, 80u16 + (x - 1i32).to_u16()) }
+    let w = ItemMotion.thrown(0.0, 0.0, 0.0, 0.0f32)
+    let float_at: (f64, f64, f64) = (2.5, 61.3, 9.5)
+    for _ in 0u32..40u32 { float_at = step_item(world, reg, 2i32, float_at.0, float_at.1, float_at.2, mut w) }
+    assert float_at.0 > 3.0
+}
