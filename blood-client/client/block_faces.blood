@@ -1,0 +1,91 @@
+// What each block state hides and how brightly it glows, read from `block_state_facts.blood`.
+
+namespace voxel_client
+
+/// Expands `count value` runs into one value per block state.
+pub fn expand_runs(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(VANILLA_BLOCK_STATE_COUNT)
+    let parts = text.split(" ")
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        let count = decimal(parts[i].clone())
+        let value = decimal(parts[i + 1u64].clone())
+        for _ in 0u32..count.to_u32() { out.push(value) }
+        i += 2u64
+    }
+    out
+}
+
+pub fn decimal_list(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let parts = text.split(" ")
+    for i in 0u64..parts.len() { out.push(decimal(parts[i].clone())) }
+    out
+}
+
+pub fn decimal(text: str) -> u16 {
+    let raw: [u8] = text
+    let n: u16 = 0u16
+    for i in 0u64..raw.len() { n = n * 10u16 + (raw[i] - 48u8).to_u16() }
+    n
+}
+
+/// Rows of sixteen bits, four hex digits each.
+pub fn hex_rows(text: str) -> Vec<u16> {
+    let raw: [u8] = text
+    let out: Vec<u16> = Vec.with_capacity(raw.len() / 4u64)
+    let row: u16 = 0u16
+    for i in 0u64..raw.len() {
+        let digit = if raw[i] >= 97u8 { raw[i] - 87u8 } else { raw[i] - 48u8 }
+        row = (row << 4u16) | digit.to_u16()
+        if (i & 3u64) == 3u64 {
+            out.push(row)
+            row = 0u16
+        }
+    }
+    out
+}
+
+/// `BlockState.getLightEmission`.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getLightEmission
+pub fn BakedRegistry.state_light(reg: BakedRegistry, state: u16) -> u8 {
+    if state.to_u64() >= reg.state_emission.len() { return 0u8 }
+    (reg.state_emission[state.to_u64()] & 15u16).to_u8()
+}
+
+/// `BlockState.emissiveRendering`: the block draws itself at full light, whatever reaches its cell.
+/// @derived net/minecraft/client/renderer/LevelRenderer.getLightColor
+pub fn BakedRegistry.state_full_bright(reg: BakedRegistry, state: u16) -> bool {
+    state.to_u64() < reg.state_emission.len() && reg.state_emission[state.to_u64()] >= 16u16
+}
+
+/// `BlockState.getOffset`'s kind: 0 none, 1 sideways, 2 sideways and down, 3 sideways by half, 4 sideways and half down.
+/// @derived net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase.getOffset
+pub fn BakedRegistry.state_offset_kind(reg: BakedRegistry, state: u16) -> u16 {
+    if state.to_u64() >= reg.state_placement.len() { return 0u16 }
+    reg.state_placement[state.to_u64()] & 7u16
+}
+
+/// Whether `BlockState.getSeed` seeds this state from the block below it.
+/// @derived net/minecraft/world/level/block/DoublePlantBlock.getSeed & net/minecraft/world/level/block/DoorBlock.getSeed
+pub fn BakedRegistry.state_seeded_below(reg: BakedRegistry, state: u16) -> bool {
+    state.to_u64() < reg.state_placement.len() && reg.state_placement[state.to_u64()] >= 8u16
+}
+
+/// Whether the neighbour at `dir` (up, down, east, west, south, north) hides `state`'s face on that side: the neighbour
+/// occludes, this side has a shape, and the neighbour's facing shape covers all of it.
+/// @derived net/minecraft/world/level/block/Block.shouldRenderFace
+pub fn BakedRegistry.face_hidden_by(reg: BakedRegistry, state: u16, neighbor: u16, dir: u32) -> bool {
+    if state.to_u64() >= reg.state_profile.len() || neighbor.to_u64() >= reg.state_profile.len() { return false }
+    let there = reg.state_profile[neighbor.to_u64()].to_u64() * 7u64
+    if reg.face_profiles[there] == 0u16 { return false }
+    let here = reg.state_profile[state.to_u64()].to_u64() * 7u64
+    let own = reg.face_profiles[here + 1u64 + dir.to_u64()].to_u64()
+    if own == 0u64 { return false }
+    // The neighbour's side facing back: up/down, east/west and south/north are pairs.
+    let cover = reg.face_profiles[there + 1u64 + (dir ^ 1u32).to_u64()].to_u64()
+    for row in 0u64..16u64 {
+        if (reg.face_shapes[own * 16u64 + row] & (reg.face_shapes[cover * 16u64 + row] ^ 0xffffu16)) != 0u16 { return false }
+    }
+    true
+}
