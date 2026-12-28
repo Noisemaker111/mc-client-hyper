@@ -837,6 +837,10 @@ priv fn apply_world_sync_play_packet(
                                 }
                             }
                             combat.has_break_burst = true; combat.break_bx = cx; combat.break_by = cy; combat.break_bz = cz
+                            // `Explosion.finalizeExplosion`: large from power 2 up, unless it keeps blocks.
+                            let keeps = if (try mc_read_f32_be(raw, cur)) is .Ok((_kx, a)) && (try mc_read_f32_be(raw, a)) is .Ok((_ky, b)) && (try mc_read_f32_be(raw, b)) is .Ok((_kz, c)) && (try mc_read_varint(raw, c)) is .Ok((mode, _d)) { mode == 0 } else { false }
+                            let large = if _pow >= 2.0f32 && !keeps { 1 } else { 0 }
+                            if world.level_events.len() < 4_096u64 { world.level_events.push(LevelEvent { kind: EXPLOSION_EVENT, x: cx, y: cy, z: cz, data: large }) }
                         }
                     }
                 }
@@ -1051,6 +1055,12 @@ pub fn apply_combat_play_packet(
         if (try mc_read_i32_be(raw, 0u64)) is .Ok((ev_id, p1)) {
             combat.level_events += 1u64
             combat.last_level_event = ev_id
+            if (try mc_read_i64_be(raw, p1)) is .Ok((at, p2)) {
+                if (try mc_read_i32_be(raw, p2)) is .Ok((data, _p3)) {
+                    let (ex, ey, ez) = mc_unpack_block_pos_1211(at.to_u64())
+                    if world.level_events.len() < 4_096u64 { world.level_events.push(LevelEvent { kind: ev_id, x: ex, y: ey, z: ez, data }) }
+                }
+            }
             if ev_id == 2001 {
                 if (try mc_read_i64_be(raw, p1)) is .Ok((packed, _p2)) {
                     let (bx, by, bz) = mc_unpack_block_pos_1211(packed.to_u64())

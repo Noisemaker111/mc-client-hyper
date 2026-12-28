@@ -252,8 +252,8 @@ int32_t wgpu_host_build_pipelines(void) {
     w_vbls[1].stepMode = WGPUVertexStepMode_Instance; w_vbls[1].arrayStride = 32; w_vbls[1].attributeCount = 2; w_vbls[1].attributes = iattrs;
     g_host.weather_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[3], "vs_weather", "fs_weather", w_vbls, 2, WGPUCullMode_None, 0, WGPUCompareFunction_Less, &blend);
     WGPUVertexAttribute p_vattrs[2] = { { NULL, WGPUVertexFormat_Float32x2, 0, 0 }, { NULL, WGPUVertexFormat_Float32x2, 8, 1 } };
-    WGPUVertexBufferLayout p_vbls[2] = { w_vbls[0], w_vbls[1] }; p_vbls[0].arrayStride = 16; p_vbls[0].attributes = p_vattrs;
-    g_host.particle_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[4], "vs_particle", "fs_particle", p_vbls, 2, WGPUCullMode_None, 0, WGPUCompareFunction_Less, &blend);
+    WGPUVertexBufferLayout p_vbls[2] = { w_vbls[0], w_vbls[1] }; p_vbls[0].arrayStride = 16; p_vbls[0].attributes = p_vattrs; WGPUVertexAttribute q_iattrs[5] = { { NULL, WGPUVertexFormat_Float32x4, 0, 2 }, { NULL, WGPUVertexFormat_Float32x4, 16, 3 }, { NULL, WGPUVertexFormat_Float32x4, 32, 4 }, { NULL, WGPUVertexFormat_Float32x4, 48, 5 }, { NULL, WGPUVertexFormat_Float32x4, 64, 6 } }; p_vbls[1].arrayStride = 80; p_vbls[1].attributeCount = 5; p_vbls[1].attributes = q_iattrs;
+    g_host.particle_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[4], "vs_particle", "fs_particle", p_vbls, 2, WGPUCullMode_None, 1, WGPUCompareFunction_Less, &blend);
     WGPUVertexAttribute hattrs[3] = { { NULL, WGPUVertexFormat_Float32x2, 0, 0 }, { NULL, WGPUVertexFormat_Float32x2, 8, 1 }, { NULL, WGPUVertexFormat_Float32x4, 16, 2 } };
     WGPUVertexBufferLayout hvbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT; hvbl.stepMode = WGPUVertexStepMode_Vertex; hvbl.arrayStride = 32; hvbl.attributeCount = 3; hvbl.attributes = hattrs; WGPUBlendState inv_blend = WGPU_BLEND_STATE_INIT; inv_blend.color = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_OneMinusDst, WGPUBlendFactor_OneMinusSrc }; inv_blend.alpha = (WGPUBlendComponent){ WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_Zero };
     g_host.hud_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[5], "vs_hud", "fs_hud", &hvbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_Always, &blend); g_host.hud_invert_pipeline = make_color_pipe(g_host.pipe_layout, g_host.shaders[5], "vs_hud", "fs_hud_invert", &hvbl, 1, WGPUCullMode_None, 0, WGPUCompareFunction_Always, &inv_blend);
@@ -317,8 +317,8 @@ int32_t wgpu_host_upload_hud(const uint8_t *verts, size_t vlen, const uint8_t *i
 }
 int32_t wgpu_host_upload_instances(uint32_t kind, const uint8_t *instances, size_t ilen, uint32_t count) {
     if (!g_host.device || kind >= 2u) return -1;
-    if (!count || !instances || ilen < (size_t)count * 32u) { g_host.inst_count[kind] = 0; return 0; }
-    if (!upload_dynamic_buf(&g_host.inst_buf[kind], &g_host.inst_cap[kind], 32768u, WGPUBufferUsage_Vertex, instances, (size_t)count * 32u)) { g_host.inst_count[kind] = 0; return -2; }
+    size_t stride = kind ? 80u : 32u; if (!count || !instances || ilen < (size_t)count * stride) { g_host.inst_count[kind] = 0; return 0; }
+    if (!upload_dynamic_buf(&g_host.inst_buf[kind], &g_host.inst_cap[kind], 32768u, WGPUBufferUsage_Vertex, instances, (size_t)count * stride)) { g_host.inst_count[kind] = 0; return -2; }
     g_host.inst_count[kind] = count; return 0;
 }
 static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uint32_t count) {
@@ -334,7 +334,7 @@ static void draw_slot_list(WGPURenderPassEncoder pass, const uint32_t *list, uin
 static void draw_instanced_unit(WGPURenderPassEncoder pass, WGPURenderPipeline pipe, WGPUBuffer uvbo, WGPUBuffer uibo, WGPUBuffer ibuf, uint32_t icnt, uint32_t ninst) {
     if (!pipe || !ninst || !ibuf || !uvbo || !uibo) return;
     g_api.wgpuRenderPassEncoderSetBindGroup(pass, 0, g_host.bind_group, 0, NULL); g_api.wgpuRenderPassEncoderSetPipeline(pass, pipe);
-    g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, uvbo, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, ibuf, 0, (uint64_t)ninst * 32u);
+    g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, uvbo, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, ibuf, 0, (uint64_t)ninst * (pipe == g_host.particle_pipeline ? 80u : 32u));
     g_api.wgpuRenderPassEncoderSetIndexBuffer(pass, uibo, WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE); g_api.wgpuRenderPassEncoderDrawIndexed(pass, icnt, ninst, 0, 0, 0);
 }
 static int32_t encode_and_submit(WGPUTextureView view, const uint8_t *uni, size_t ulen, uint32_t pass_flags, int do_readback, uint32_t bpr) {

@@ -1,0 +1,82 @@
+/// The engine in the running game: twenty ticks a second of everything that gives particles off, and the
+/// quads for the frame.
+namespace voxel_client
+
+/// What the engine needs to know about the player each frame.
+@derive(Copy)
+pub struct ParticlePlayer {
+    pub eye: (f64, f64, f64)
+    pub feet: (f64, f64, f64)
+    /// Blocks a tick.
+    pub motion: (f64, f64, f64)
+    pub sprinting: bool
+    pub rain_level: f32
+    pub thunder_level: f32
+}
+
+pub struct ParticleGame {
+    pub engine: ParticleEngine
+    pub accum_sec: f32
+    pub was_in_water: bool
+}
+
+pub fn ParticleGame.new(seed: u64) -> ParticleGame {
+    ParticleGame { engine: ParticleEngine.new(seed), accum_sec: 0.0f32, was_in_water: false }
+}
+
+/// One client tick.
+/// @derived net/minecraft/client/Minecraft.tick
+pub fn ParticleGame.tick(mut game: ParticleGame, world: VoxelWorld, reg: BakedRegistry, who: ParticlePlayer) {
+    game.engine.set_eye(who.eye.0, who.eye.1, who.eye.2)
+    game.engine.raining = who.rain_level > 0.2f32
+    game.engine.thundering = who.thunder_level > 0.9f32
+    let (fx, fy, fz) = who.feet
+    game.engine.animate_tick(world, reg, block_of(fx), block_of(fy), block_of(fz))
+    game.engine.tick_block_entities(world, reg)
+    let ids = world.entities.keys_view()
+    for i in 0u64..ids.len() {
+        let .Some(ent) = world.entities.lookup(ids[i]) else { continue }
+        if ent.entity_type != ENTITY_TYPE_ENDERMAN { continue }
+        game.engine.enderman(world, reg, ent.x, ent.y, ent.z)
+    }
+    let in_water = (reg.particle_art.facts.state(world.get_block(block_of(fx), block_of(fy), block_of(fz))).fluid & 3u32) == FLUID_WATER
+    if in_water && !game.was_in_water { game.engine.water_entry(world, reg, who.feet, who.motion, 0.6) }
+    if who.sprinting && !in_water { game.engine.sprint(world, reg, who.feet, (who.motion.0, who.motion.2), 0.6) }
+    game.was_in_water = in_water
+    game.engine.tick(world, reg)
+}
+
+/// Takes what the server sent since the last frame, ticks as often as `dt` asks, and writes the quads.
+/// Returns how many.
+pub fn ParticleGame.frame(
+    mut game: ParticleGame,
+    mut world: VoxelWorld,
+    reg: BakedRegistry,
+    who: ParticlePlayer,
+    dt: f32,
+    right: (f32, f32, f32),
+    up: (f32, f32, f32),
+    mut out: std.bytes.Bytes,
+) -> u32 {
+    game.engine.set_eye(who.eye.0, who.eye.1, who.eye.2)
+    for i in 0u64..world.level_events.len() {
+        let ev = world.level_events[i]
+        game.engine.level_event(world, reg, ev)
+    }
+    world.level_events.clear()
+    for i in 0u64..world.particle_packets.len() {
+        game.engine.add_packet(world.particle_packets[i].view_of(), world, reg)
+    }
+    world.particle_packets.clear()
+    game.accum_sec += dt
+    // A stall catches up at most ten ticks, as `Minecraft.runTick` does.
+    let ticks: u32 = 0u32
+    while game.accum_sec >= 0.05f32 && ticks < 10u32 {
+        game.accum_sec -= 0.05f32
+        game.tick(world, reg, who)
+        ticks += 1u32
+    }
+    if game.accum_sec >= 0.05f32 { game.accum_sec = 0.0f32 }
+    out.clear()
+    game.engine.render(world, reg.particle_art, right, up, game.accum_sec / 0.05f32, mut out)
+}

@@ -1,0 +1,497 @@
+/// The server's particles, level events and explosions, and what entities throw off as they move.
+namespace voxel_client
+
+/// `LevelRenderer.levelEvent`, or an explosion as `EXPLOSION_EVENT`, waiting for the engine.
+@derive(Copy)
+pub struct LevelEvent {
+    pub kind: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub data: i32
+}
+
+/// Not a level event: `data` is 1 for the large explosion.
+pub const EXPLOSION_EVENT: i32 = -1
+
+/// `ClientboundLevelParticlesPacket`: where, how many, and the particle's options.
+/// @derived net/minecraft/client/multiplayer/ClientPacketListener.handleParticleEvent
+pub fn ParticleEngine.add_packet(mut e: ParticleEngine, body: [u8], world: VoxelWorld, reg: BakedRegistry) {
+    let art = reg.particle_art
+    let r = try {
+        let (far, p0) = mc_read_u8(body, 0u64)?
+        let (x, p1) = mc_read_f64_be(body, p0)?
+        let (y, p2) = mc_read_f64_be(body, p1)?
+        let (z, p3) = mc_read_f64_be(body, p2)?
+        let (dx, p4) = mc_read_f32_be(body, p3)?
+        let (dy, p5) = mc_read_f32_be(body, p4)?
+        let (dz, p6) = mc_read_f32_be(body, p5)?
+        let (speed, p7) = mc_read_f32_be(body, p6)?
+        let (count, p8) = mc_read_i32_be(body, p7)?
+        let (kind_i, p) = mc_read_varint(body, p8)?
+        let kind = kind_i.to_u32()
+        let o = ParticleOptions.none()
+        let name = if kind.to_u64() < art.facts.types.len() { art.facts.types[kind.to_u64()].clone() } else { "" }
+        if name == "block" || name == "block_marker" || name == "falling_dust" || name == "dust_pillar" {
+            let (st, _n) = mc_read_varint(body, p)?
+            o.state = st.to_u16()
+        } else if name == "dust" || name == "dust_color_transition" {
+            let (r, q1) = mc_read_f32_be(body, p)?
+            let (g, q2) = mc_read_f32_be(body, q1)?
+            let (b, q3) = mc_read_f32_be(body, q2)?
+            o.r = r
+            o.g = g
+            o.b = b
+            let q = q3
+            if name == "dust_color_transition" {
+                let (r2, q4) = mc_read_f32_be(body, q)?
+                let (g2, q5) = mc_read_f32_be(body, q4)?
+                let (b2, q6) = mc_read_f32_be(body, q5)?
+                o.r2 = r2
+                o.g2 = g2
+                o.b2 = b2
+                q = q6
+            }
+            let (scale, _n) = mc_read_f32_be(body, q)?
+            o.scale = std.f32.min(std.f32.max(scale, 0.01f32), 4.0f32)
+        } else if name == "entity_effect" {
+            let (argb_i, _n) = mc_read_i32_be(body, p)?
+            let argb = argb_i.to_u32()
+            o.a = (argb >> 24u32).to_f32() / 255.0f32
+            o.r = ((argb >> 16u32) & 255u32).to_f32() / 255.0f32
+            o.g = ((argb >> 8u32) & 255u32).to_f32() / 255.0f32
+            o.b = (argb & 255u32).to_f32() / 255.0f32
+        } else if name == "item" {
+            let (amount, q1) = mc_read_varint(body, p)?
+            if amount > 0 {
+                let (id, _n) = mc_read_varint(body, q1)?
+                o.item = id
+            }
+        } else if name == "sculk_charge" {
+            let (roll, _n) = mc_read_f32_be(body, p)?
+            o.roll = roll
+        } else if name == "shriek" {
+            let (delay, _n) = mc_read_varint(body, p)?
+            o.delay = delay
+        } else if name == "vibration" {
+            let (source, q1) = mc_read_varint(body, p)?
+            let q = q1
+            if source == 0 {
+                let (packed, q2) = mc_read_u64_be(body, q)?
+                let (bx, by, bz) = mc_unpack_block_pos_1211(packed)
+                o.dest_x = bx.to_f64() + 0.5
+                o.dest_y = by.to_f64() + 0.5
+                o.dest_z = bz.to_f64() + 0.5
+                q = q2
+            } else {
+                let (id, q2) = mc_read_varint(body, q)?
+                let (up, q3) = mc_read_f32_be(body, q2)?
+                if world.entities.lookup(id) is .Some(ent) {
+                    o.dest_x = ent.x
+                    o.dest_y = ent.y + up.to_f64()
+                    o.dest_z = ent.z
+                }
+                q = q3
+            }
+            let (ticks, _n) = mc_read_varint(body, q)?
+            o.delay = ticks
+        }
+        let always = far != 0u8
+        if count == 0 {
+            e.spawn(world, reg, kind, o, x, y, z, (speed * dx).to_f64(), (speed * dy).to_f64(), (speed * dz).to_f64(), always)
+        } else {
+            // One packet cannot ask for more than the engine holds.
+            let n = if count > MAX_PARTICLES.to_i32() { MAX_PARTICLES.to_i32() } else { count }
+            for _ in 0..n {
+                let ox = e.random.gaussian() * dx.to_f64()
+                let oy = e.random.gaussian() * dy.to_f64()
+                let oz = e.random.gaussian() * dz.to_f64()
+                let vx = e.random.gaussian() * speed.to_f64()
+                let vy = e.random.gaussian() * speed.to_f64()
+                let vz = e.random.gaussian() * speed.to_f64()
+                e.spawn(world, reg, kind, o, x + ox, y + oy, z + oz, vx, vy, vz, always)
+            }
+        }
+    }
+    // A short packet makes nothing.
+    if r is .Err(_) { return }
+}
+
+priv fn ParticleEngine.unit(mut e: ParticleEngine) -> f64 {
+    e.random.double()
+}
+
+priv fn ParticleEngine.spread(mut e: ParticleEngine, most: f64) -> f64 {
+    (e.random.double() * 2.0 - 1.0) * most
+}
+
+/// Sparks and wax on each face of a block (`ParticleUtils.spawnParticlesOnBlockFaces`).
+priv fn ParticleEngine.on_faces(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, name: str, x: i32, y: i32, z: i32,
+) {
+    for d in 0u32..6u32 {
+        let count = 3 + e.random.below(3u32)
+        for _ in 0..count {
+            let axis = d / 2u32
+            let way: f64 = if (d & 1u32) == 1u32 { 1.0 } else { -1.0 }
+            let px = x.to_f64() + 0.5 + (if axis == 2u32 { way * 0.55 } else { e.spread(0.5) })
+            let py = y.to_f64() + 0.5 + (if axis == 0u32 { way * 0.55 } else { e.spread(0.5) })
+            let pz = z.to_f64() + 0.5 + (if axis == 1u32 { way * 0.55 } else { e.spread(0.5) })
+            let vx = if axis == 2u32 { 0.0 } else { e.spread(0.5) }
+            let vy = if axis == 0u32 { 0.0 } else { e.spread(0.5) }
+            let vz = if axis == 1u32 { 0.0 } else { e.spread(0.5) }
+            e.emit(world, reg, name, px, py, pz, vx, vy, vz)
+        }
+    }
+}
+
+/// `ParticleUtils.spawnParticles`: a cloud of happy villagers over a block.
+priv fn ParticleEngine.growth(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32,
+    count: i32, wide: f64, tall: f64, anywhere: bool,
+) {
+    for _ in 0..count {
+        let vx = e.random.gaussian() * 0.02
+        let vy = e.random.gaussian() * 0.02
+        let vz = e.random.gaussian() * 0.02
+        let px = x.to_f64() + 0.5 - wide + e.unit() * wide * 2.0
+        let py = y.to_f64() + e.unit() * tall
+        let pz = z.to_f64() + 0.5 - wide + e.unit() * wide * 2.0
+        let under = reg.particle_art.facts.state(world.get_block(block_of(px), block_of(py) - 1, block_of(pz)))
+        if anywhere || (under.flags & FACT_AIR) == 0u32 { e.emit(world, reg, "happy_villager", px, py, pz, vx, vy, vz) }
+    }
+}
+
+/// The height of a block's outline, `1` in air.
+priv fn outline_top(world: VoxelWorld, art: ParticleArt, x: i32, y: i32, z: i32) -> f64 {
+    let s = art.facts.state(world.get_block(x, y, z))
+    if (s.flags & FACT_AIR) != 0u32 { return 1.0 }
+    let top = 0.0
+    for i in art.facts.shape_start[s.outline.to_u64()]..art.facts.shape_start[s.outline.to_u64() + 1u64] {
+        top = std.f64.max(top, art.facts.boxes[i.to_u64()].y1)
+    }
+    top
+}
+
+/// `ComposterBlock.handleFill`.
+priv fn ParticleEngine.composted(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    let level = try {
+        std.num.parse_i64(reg.particle_art.facts.prop(world.get_block(x, y, z), "level"))?.to_i32()
+    } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    // The top of the compost in the middle of the bin.
+    let fill = if level <= 0 { 0.125 } else { std.f64.min((1 + level * 2).to_f64(), 16.0) / 16.0 }
+    let top = fill + 0.03125
+    for _ in 0u32..10u32 {
+        let vx = e.random.gaussian() * 0.02
+        let vy = e.random.gaussian() * 0.02
+        let vz = e.random.gaussian() * 0.02
+        let px = x.to_f64() + 0.13125 + 0.7375 * e.unit()
+        let py = y.to_f64() + top + e.unit() * (1.0 - top)
+        let pz = z.to_f64() + 0.13125 + 0.7375 * e.unit()
+        e.emit(world, reg, "composter", px, py, pz, vx, vy, vz)
+    }
+}
+
+/// `LevelRenderer.shootParticles`: a dispenser's or dropper's puff.
+priv fn ParticleEngine.puff(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, name: str, x: i32, y: i32, z: i32, d: u32,
+) {
+    let sx = if d == DIR_EAST { 1.0 } else if d == DIR_WEST { -1.0 } else { 0.0 }
+    let sy = if d == DIR_UP { 1.0 } else if d == DIR_DOWN { -1.0 } else { 0.0 }
+    let sz = if d == DIR_SOUTH { 1.0 } else if d == DIR_NORTH { -1.0 } else { 0.0 }
+    let (cx, cy, cz) = (x.to_f64() + sx * 0.6 + 0.5, y.to_f64() + sy * 0.6 + 0.5, z.to_f64() + sz * 0.6 + 0.5)
+    for _ in 0u32..10u32 {
+        let speed = e.unit() * 0.2 + 0.01
+        let px = cx + sx * 0.01 + (e.unit() - 0.5) * sz * 0.5
+        let py = cy + sy * 0.01 + (e.unit() - 0.5) * sy * 0.5
+        let pz = cz + sz * 0.01 + (e.unit() - 0.5) * sx * 0.5
+        let vx = sx * speed + e.random.gaussian() * 0.01
+        let vy = sy * speed + e.random.gaussian() * 0.01
+        let vz = sz * speed + e.random.gaussian() * 0.01
+        e.emit(world, reg, name, px, py, pz, vx, vy, vz)
+    }
+}
+
+/// `Particle.setPower` on the particle just added.
+priv fn ParticleEngine.power(mut e: ParticleEngine, power: f64) {
+    if e.pending.len() == 0u64 { return }
+    let i = e.pending.len() - 1u64
+    let p = e.pending[i]
+    p.xd *= power
+    p.yd = (p.yd - 0.1) * power + 0.1
+    p.zd *= power
+    e.pending[i] = p
+}
+
+priv fn item_named(name: str) -> i32 {
+    let names = ITEM_REGISTRY_NAMES_1211.split(" ")
+    for i in 0u64..names.len() {
+        if names[i] == name { return i.to_i32() }
+    }
+    0
+}
+
+/// A level event's particles.
+/// @derived net/minecraft/client/renderer/LevelRenderer.levelEvent
+pub fn ParticleEngine.level_event(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, ev: LevelEvent) {
+    let art = reg.particle_art
+    let (x, y, z, data) = (ev.x, ev.y, ev.z, ev.data)
+    let (fx, fy, fz) = (x.to_f64(), y.to_f64(), z.to_f64())
+    let kind = ev.kind
+    if kind == EXPLOSION_EVENT {
+        let name = if data == 1 { "explosion_emitter" } else { "explosion" }
+        e.spawn(world, reg, art.facts.type_id(name), ParticleOptions.none(), fx + 0.5, fy + 0.5, fz + 0.5, 1.0, 0.0, 0.0, true)
+    } else if kind == 1500 {
+        e.composted(world, reg, x, y, z)
+    } else if kind == 1501 {
+        for _ in 0u32..8u32 { e.emit(world, reg, "large_smoke", fx + e.unit(), fy + 1.2, fz + e.unit(), 0.0, 0.0, 0.0) }
+    } else if kind == 1502 {
+        for _ in 0u32..5u32 {
+            e.emit(world, reg, "smoke", fx + e.unit() * 0.6 + 0.2, fy + e.unit() * 0.6 + 0.2, fz + e.unit() * 0.6 + 0.2, 0.0, 0.0, 0.0)
+        }
+    } else if kind == 1503 {
+        for _ in 0u32..16u32 {
+            e.emit(world, reg, "smoke", fx + (5.0 + e.unit() * 6.0) / 16.0, fy + 0.8125, fz + (5.0 + e.unit() * 6.0) / 16.0, 0.0, 0.0, 0.0)
+        }
+    } else if kind == 1504 {
+        e.drip_from_stalactite(world, reg, x, y, z)
+    } else if kind == 1505 {
+        let st = world.get_block(x, y, z)
+        let name = art.facts.name(st)
+        let count = if data == 0 { 15 } else { data }
+        if name == "water" || name == "grass_block" || name == "moss_block" || name == "netherrack" || name.ends_with("_nylium") {
+            e.growth(world, reg, x, if name == "water" { y } else { y + 1 }, z, count * 3, 3.0, 1.0, false)
+        } else {
+            e.growth(world, reg, x, y, z, count, 0.5, outline_top(world, art, x, y, z), true)
+        }
+    } else if kind == 2000 || kind == 2010 {
+        e.puff(world, reg, if kind == 2000 { "smoke" } else { "white_smoke" }, x, y, z, data.to_u32())
+    } else if kind == 2001 || kind == 3008 {
+        e.destroy_block(world, reg, x, y, z, data.to_u16())
+    } else if kind == 2002 || kind == 2007 || kind == 2003 {
+        let (cx, cz) = (fx + 0.5, fz + 0.5)
+        let item = ParticleOptions.none()
+        item.item = item_named(if kind == 2003 { "ender_eye" } else { "splash_potion" })
+        let item_kind = art.facts.type_id("item")
+        for _ in 0u32..8u32 {
+            let vx = e.random.gaussian() * 0.15
+            let vy = e.unit() * 0.2
+            let vz = e.random.gaussian() * 0.15
+            e.spawn(world, reg, item_kind, item, cx, fy, cz, vx, vy, vz, false)
+        }
+        if kind == 2003 {
+            for i in 0u32..40u32 {
+                let a = i.to_f64() * std.f64.PI / 20.0
+                let (c, s) = (std.f64.cos(a), std.f64.sin(a))
+                e.emit(world, reg, "portal", cx + c * 5.0, fy - 0.4, cz + s * 5.0, c * -5.0, 0.0, s * -5.0)
+                e.emit(world, reg, "portal", cx + c * 5.0, fy - 0.4, cz + s * 5.0, c * -7.0, 0.0, s * -7.0)
+            }
+        } else {
+            let effect = art.facts.type_id(if kind == 2007 { "instant_effect" } else { "effect" })
+            let r = ((data >> 16) & 255).to_f32() / 255.0f32
+            let g = ((data >> 8) & 255).to_f32() / 255.0f32
+            let b = (data & 255).to_f32() / 255.0f32
+            for _ in 0u32..100u32 {
+                let out = e.unit() * 4.0
+                let a = e.unit() * std.f64.TAU
+                let vx = std.f64.cos(a) * out
+                let vy = 0.01 + e.unit() * 0.5
+                let vz = std.f64.sin(a) * out
+                let before = e.pending.len()
+                e.spawn(world, reg, effect, ParticleOptions.none(), cx + vx * 0.1, fy + 0.3, cz + vz * 0.1, vx, vy, vz, art.facts.far[effect.to_u64()])
+                if e.pending.len() > before {
+                    let shade = 0.75f32 + e.random.float() * 0.25f32
+                    let i = e.pending.len() - 1u64
+                    let p = e.pending[i]
+                    p.r = r * shade
+                    p.g = g * shade
+                    p.b = b * shade
+                    e.pending[i] = p
+                    e.power(out)
+                }
+            }
+        }
+    } else if kind == 2004 {
+        for _ in 0u32..20u32 {
+            let px = fx + 0.5 + (e.unit() - 0.5) * 2.0
+            let py = fy + 0.5 + (e.unit() - 0.5) * 2.0
+            let pz = fz + 0.5 + (e.unit() - 0.5) * 2.0
+            e.emit(world, reg, "smoke", px, py, pz, 0.0, 0.0, 0.0)
+            e.emit(world, reg, "flame", px, py, pz, 0.0, 0.0, 0.0)
+        }
+    } else if kind == 2006 {
+        for _ in 0u32..200u32 {
+            let out = e.unit() * 4.0
+            let a = e.unit() * std.f64.TAU
+            let vx = std.f64.cos(a) * out
+            let vy = 0.01 + e.unit() * 0.5
+            let vz = std.f64.sin(a) * out
+            let before = e.pending.len()
+            e.emit(world, reg, "dragon_breath", fx + vx * 0.1, fy + 0.3, fz + vz * 0.1, vx, vy, vz)
+            if e.pending.len() > before { e.power(out) }
+        }
+    } else if kind == 2008 {
+        e.emit(world, reg, "explosion", fx + 0.5, fy + 0.5, fz + 0.5, 0.0, 0.0, 0.0)
+    } else if kind == 2009 {
+        for _ in 0u32..8u32 { e.emit(world, reg, "cloud", fx + e.unit(), fy + 1.2, fz + e.unit(), 0.0, 0.0, 0.0) }
+    } else if kind == 2011 || kind == 2012 {
+        e.growth(world, reg, x, y, z, data, 0.5, outline_top(world, art, x, y, z), true)
+    } else if kind == 2013 {
+        let o = ParticleOptions.of_state(world.get_block(x, y, z))
+        let pillar = art.facts.type_id("dust_pillar")
+        let (cx, cy, cz) = (fx + 0.5, fy + 1.0, fz + 0.5)
+        for i in 0..data {
+            if i * 3 < data {
+                e.spawn(world, reg, pillar, o, cx + e.random.gaussian() / 2.0, cy, cz + e.random.gaussian() / 2.0,
+                    e.random.gaussian() * 0.2, e.random.gaussian() * 0.2, e.random.gaussian() * 0.2, false)
+            }
+        }
+        for i in 0..data {
+            if i * 3 < data * 2 {
+                e.spawn(world, reg, pillar, o,
+                    cx + 3.5 * std.f64.cos(i.to_f64()) + e.random.gaussian() / 2.0, cy,
+                    cz + 3.5 * std.f64.sin(i.to_f64()) + e.random.gaussian() / 2.0,
+                    e.random.gaussian() * 0.05, e.random.gaussian() * 0.05, e.random.gaussian() * 0.05, false)
+            }
+        }
+    } else if kind == 3000 {
+        e.spawn(world, reg, art.facts.type_id("explosion_emitter"), ParticleOptions.none(), fx + 0.5, fy + 0.5, fz + 0.5, 0.0, 0.0, 0.0, true)
+    } else if kind == 3002 {
+        if data >= 0 && data < 3 {
+            let count = 10 + e.random.below(10u32)
+            for _ in 0..count {
+                let px = fx + 0.5 + e.spread(1.0) * (if data == 0 { 0.5 } else { 0.125 })
+                let py = fy + 0.5 + e.spread(1.0) * (if data == 1 { 0.5 } else { 0.125 })
+                let pz = fz + 0.5 + e.spread(1.0) * (if data == 2 { 0.5 } else { 0.125 })
+                let vx = if data == 0 { e.spread(1.0) } else { 0.0 }
+                let vy = if data == 1 { e.spread(1.0) } else { 0.0 }
+                let vz = if data == 2 { e.spread(1.0) } else { 0.0 }
+                e.emit(world, reg, "electric_spark", px, py, pz, vx, vy, vz)
+            }
+        } else {
+            e.on_faces(world, reg, "electric_spark", x, y, z)
+        }
+    } else if kind == 3003 {
+        e.on_faces(world, reg, "wax_on", x, y, z)
+    } else if kind == 3004 {
+        e.on_faces(world, reg, "wax_off", x, y, z)
+    } else if kind == 3005 {
+        e.on_faces(world, reg, "scrape", x, y, z)
+    } else if kind == 3006 {
+        e.sculk_charge(world, reg, x, y, z, data)
+    } else if kind == 3007 {
+        let o = ParticleOptions.none()
+        let shriek = art.facts.type_id("shriek")
+        for i in 0u32..10u32 {
+            o.delay = i.to_i32() * 5
+            e.spawn(world, reg, shriek, o, fx + 0.5, fy + 0.5, fz + 0.5, 0.0, 0.0, 0.0, false)
+        }
+    } else if kind == 3009 {
+        e.on_faces(world, reg, "egg_crack", x, y, z)
+    }
+}
+
+/// `PointedDripstoneBlock.spawnDripParticle`: one drop, whatever the roll.
+priv fn ParticleEngine.drip_from_stalactite(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32) {
+    let art = reg.particle_art
+    let first: i32 = 1
+    for up in first..=11 {
+        let above = world.get_block(x, y + up, z)
+        if art.facts.name(above) == "pointed_dripstone" { continue }
+        let over = world.get_block(x, y + up + 1, z)
+        let lava = (art.facts.state(over).fluid & 3u32) == FLUID_LAVA
+        let name = if lava { "dripping_dripstone_lava" } else { "dripping_dripstone_water" }
+        e.emit(world, reg, name, x.to_f64() + 0.5, y.to_f64() + 1.0 - 0.6875 - 0.0625, z.to_f64() + 0.5, 0.0, 0.0, 0.0)
+        return
+    }
+}
+
+/// Level event 3006: a sculk charge on the faces it covers, or popping.
+priv fn ParticleEngine.sculk_charge(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: i32, y: i32, z: i32, data: i32) {
+    let art = reg.particle_art
+    let (fx, fy, fz) = (x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5)
+    let charge = data >> 6
+    if charge <= 0 {
+        let s = art.facts.state(world.get_block(x, y, z))
+        let full = (s.flags & FACT_FULL_BLOCK) != 0u32
+        let count: u32 = if full { 40u32 } else { 20u32 }
+        let out = if full { 0.45f32 } else { 0.25f32 }
+        for _ in 0u32..count {
+            let a = 2.0f32 * e.random.float() - 1.0f32
+            let b = 2.0f32 * e.random.float() - 1.0f32
+            let c = 2.0f32 * e.random.float() - 1.0f32
+            e.emit(world, reg, "sculk_charge_pop",
+                fx + (a * out).to_f64(), fy + (b * out).to_f64(), fz + (c * out).to_f64(),
+                (a * 0.07f32).to_f64(), (b * 0.07f32).to_f64(), (c * 0.07f32).to_f64())
+        }
+        return
+    }
+    // Bit order of `MultifaceBlock.pack` is `Direction.values()`.
+    let faces = data & 63
+    let kind = art.facts.type_id("sculk_charge")
+    for d in 0u32..6u32 {
+        if faces != 0 && (faces & (1 << d.to_i32())) == 0 { continue }
+        let o = ParticleOptions.none()
+        let turned = if faces == 0 { d == DIR_DOWN } else { d == DIR_UP }
+        o.roll = if turned { 3.14159265f32 } else { 0.0f32 }
+        let step: f64 = if faces != 0 { 0.35 } else if d == DIR_DOWN || d == DIR_UP { 0.65 } else { 0.57 }
+        let count = e.random.below((charge + 1).to_u32())
+        for _ in 0..count {
+            let axis = d / 2u32
+            let way: f64 = if (d & 1u32) == 1u32 { 1.0 } else { -1.0 }
+            let px = fx + (if axis == 2u32 { way * step } else { e.spread(0.5) })
+            let py = fy + (if axis == 0u32 { way * step } else { e.spread(0.5) })
+            let pz = fz + (if axis == 1u32 { way * step } else { e.spread(0.5) })
+            let vx = if axis == 2u32 { 0.0 } else { e.spread(0.005) }
+            let vy = if axis == 0u32 { 0.0 } else { e.spread(0.005) }
+            let vz = if axis == 1u32 { 0.0 } else { e.spread(0.005) }
+            e.spawn(world, reg, kind, o, px, py, pz, vx, vy, vz, false)
+        }
+    }
+}
+
+/// `Entity.spawnSprintParticle`: chips of the block run over.
+/// @derived net/minecraft/world/entity/Entity.spawnSprintParticle
+pub fn ParticleEngine.sprint(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, feet: (f64, f64, f64), motion: (f64, f64), width: f64,
+) {
+    let st = world.get_block(block_of(feet.0), block_of(feet.1 - 0.2), block_of(feet.2))
+    let px = feet.0 + (e.unit() - 0.5) * width
+    let pz = feet.2 + (e.unit() - 0.5) * width
+    let kind = reg.particle_art.facts.type_id("block")
+    e.spawn(world, reg, kind, ParticleOptions.of_state(st), px, feet.1 + 0.1, pz, motion.0 * -4.0, 1.5, motion.1 * -4.0, false)
+}
+
+/// `Entity.doWaterSplashEffect`.
+/// @derived net/minecraft/world/entity/Entity.doWaterSplashEffect
+pub fn ParticleEngine.water_entry(
+    mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, feet: (f64, f64, f64), motion: (f64, f64, f64), width: f64,
+) {
+    let y = std.f64.floor(feet.1) + 1.0
+    let count = std.f64.ceil(1.0 + width * 20.0).to_i32()
+    for _ in 0..count {
+        let px = feet.0 + e.spread(width)
+        let pz = feet.2 + e.spread(width)
+        let vy = motion.1 - e.unit() * 0.2
+        e.emit(world, reg, "bubble", px, y, pz, motion.0, vy, motion.2)
+    }
+    for _ in 0..count {
+        let px = feet.0 + e.spread(width)
+        let pz = feet.2 + e.spread(width)
+        e.emit(world, reg, "splash", px, y, pz, motion.0, motion.1, motion.2)
+    }
+}
+
+/// `EnderMan.aiStep`: two portal motes a tick around each enderman.
+/// @derived net/minecraft/world/entity/monster/EnderMan.aiStep
+pub fn ParticleEngine.enderman(mut e: ParticleEngine, world: VoxelWorld, reg: BakedRegistry, x: f64, y: f64, z: f64) {
+    for _ in 0u32..2u32 {
+        let px = x + (e.unit() - 0.5) * 0.6
+        let py = y + e.unit() * 2.9 - 0.25
+        let pz = z + (e.unit() - 0.5) * 0.6
+        let vx = (e.unit() - 0.5) * 2.0
+        let vy = -e.unit()
+        let vz = (e.unit() - 0.5) * 2.0
+        e.emit(world, reg, "portal", px, py, pz, vx, vy, vz)
+    }
+}

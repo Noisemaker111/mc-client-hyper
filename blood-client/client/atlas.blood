@@ -1736,6 +1736,55 @@ pub fn DynamicAtlasPacker.get_or_load_subrect_tile(
     tile_id
 }
 
+/// Packs particle textures whole into free tile rows, the tallest first, and says where each went.
+/// @derived net/minecraft/client/renderer/texture/TextureAtlas
+pub fn DynamicAtlasPacker.pack_sprites(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    names: [str],
+) -> Vec<SpriteRect> {
+    let images: Vec<Option<image.Image>> = []
+    let placed: Vec<SpriteRect> = []
+    for i in 0u64..names.len() {
+        images.push(decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/particle/${names[i]}.png"))
+        placed.push(SpriteRect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 })
+    }
+    let cols = ATLAS_TILES_PER_ROW
+    packer.next_tile += (cols - packer.next_tile % cols) % cols
+    let shelf_y = packer.next_tile / cols
+    let x: u32 = 0u32
+    let y = shelf_y
+    let tall: u32 = 0u32
+    let total = packer.pixels.len()
+    for round in 0u32..4u32 {
+        let tiles = 4u32 - round
+        for i in 0u64..names.len() {
+            let .Some(img) = images.get_cloned(i).unwrap_or(.None) else { continue }
+            let tw = (img.w + 15u32) / 16u32
+            let th = (img.h + 15u32) / 16u32
+            if (if th > 4u32 { 4u32 } else { th }) != tiles || tw > cols { continue }
+            if x + tw > cols {
+                x = 0u32
+                y += tall
+                tall = 0u32
+            }
+            if (y + th) * cols > ATLAS_MAX_TILES { continue }
+            let px = x * 16u32
+            let py = y * 16u32
+            blit_sprite_exact(mut packer.pixels.items.slice_mut(0u64, total), px, py, img.w, img.h, img)
+            placed[i] = SpriteRect { x: px.to_f32(), y: py.to_f32(), w: img.w.to_f32(), h: img.h.to_f32() }
+            packer.jar_tiles_loaded += 1u64
+            x += tw
+            if th > tall { tall = th }
+        }
+    }
+    packer.next_tile = (y + tall) * cols
+    placed
+}
+
 pub fn DynamicAtlasPacker.into_image(move packer: DynamicAtlasPacker) -> image.Image {
     image.Image {
         w: ATLAS_WIDTH,

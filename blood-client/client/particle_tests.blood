@@ -1,0 +1,77 @@
+namespace voxel_client
+
+/// The first state of a block, by name.
+priv fn first_state(facts: BlockFacts, name: str) -> u16 {
+    for i in 0u64..facts.blocks.len() {
+        if facts.blocks[i].name == name { return facts.blocks[i].base.to_u16() }
+    }
+    0u16
+}
+
+priv fn count_of(e: ParticleEngine, facts: BlockFacts, name: str) -> u64 {
+    let kind = facts.type_id(name)
+    let n: u64 = 0u64
+    for i in 0u64..e.particles.len() {
+        if e.particles[i].set == kind { n += 1u64 }
+    }
+    n
+}
+
+test "particles from the real jar: a torch burns, stone breaks into 64 pieces, smoke rises and dies" {
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            assert assets.registry.particle_art.facts.types.len() > 100u64
+            assert assets.registry.particle_art.sprites.len() > 100u64
+            assert assets.registry.particle_art.ambient.len() == 4u64
+            let world = VoxelWorld.new()
+            let torch = first_state(assets.registry.particle_art.facts, "torch")
+            let _ = world.set_block(2, 65, 2, torch)
+            let e = ParticleEngine.new(7u64)
+            e.set_eye(2.5, 66.0, 4.0)
+            for _ in 0u32..5u32 { e.animate_block(world, assets.registry, 2, 65, 2) }
+            e.tick(world, assets.registry)
+            assert count_of(e, assets.registry.particle_art.facts, "flame") == 5u64
+            assert count_of(e, assets.registry.particle_art.facts, "smoke") == 5u64
+            for _ in 0u32..200u32 { e.tick(world, assets.registry) }
+            assert e.len() == 0u64
+
+            let stone = first_state(assets.registry.particle_art.facts, "stone")
+            e.destroy_block(world, assets.registry, 8, 65, 8, stone)
+            e.tick(world, assets.registry)
+            assert e.len() == 64u64
+            // Gravity 1: none is still rising after a second.
+            for _ in 0u32..20u32 { e.tick(world, assets.registry) }
+            for i in 0u64..e.particles.len() { assert e.particles[i].yd < 0.0 }
+            let quads = std.bytes.Bytes.with_capacity(8_192u64)
+            let n = e.render(world, assets.registry.particle_art, (1.0f32, 0.0f32, 0.0f32), (0.0f32, 1.0f32, 0.0f32), 0.5f32, mut quads)
+            assert n.to_u64() == e.particles.len()
+            assert quads.len() == n.to_u64() * PARTICLE_QUAD_BYTES
+        }
+    }
+}
+
+test "a server particle packet makes the count it asks for and drops them when short" {
+    provide { std.sys.Host } {
+        if discover_mc_1211_jar("") is .Some(jar_path) {
+            let .Ok(assets) = try load_vanilla_assets_from_jar(jar_path) else { assert false; return }
+            let world = VoxelWorld.new()
+            let body = std.bytes.Bytes.with_capacity(64u64)
+            mc_write_bool(mut body, false)
+            mc_write_f64_be(mut body, 1.0); mc_write_f64_be(mut body, 70.0); mc_write_f64_be(mut body, 1.0)
+            mc_write_f32_be(mut body, 0.5f32); mc_write_f32_be(mut body, 0.5f32); mc_write_f32_be(mut body, 0.5f32)
+            mc_write_f32_be(mut body, 0.1f32)
+            body.push_u32_be(12u32)
+            mc_write_varint(mut body, assets.registry.particle_art.facts.type_id("flame").to_i32())
+            let e = ParticleEngine.new(3u64)
+            e.set_eye(1.0, 70.0, 3.0)
+            e.add_packet(body.view_of(), world, assets.registry)
+            e.tick(world, assets.registry)
+            assert e.len() == 12u64
+            e.clear()
+            let short: [u8; 4] = [0u8; 4]
+            e.add_packet(short, world, assets.registry)
+            assert e.len() == 0u64
+        }
+    }
+}
