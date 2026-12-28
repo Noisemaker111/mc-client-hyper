@@ -29,6 +29,8 @@ import net.minecraft.world.level.border.WorldBorder;
 public class AskHandles {
     static ProtocolInfo<ClientGamePacketListener> play;
     static Stage stage;
+    static ProtocolInfo<net.minecraft.network.protocol.game.ServerGamePacketListener> answers;
+    static final List<Packet<?>> replied = new ArrayList<>();
     static LocalPlayer me;
     static Gui gui;
     static int cases;
@@ -51,6 +53,11 @@ public class AskHandles {
         var telemetry = Vanilla.blank(net.minecraft.client.telemetry.WorldSessionTelemetryManager.class);
         Vanilla.set(telemetry, telemetry.getClass(), "worldUnloadEvent", Vanilla.blank(net.minecraft.client.telemetry.events.WorldUnloadEvent.class));
         Vanilla.set(Stage.connection, ClientPacketListener.class, "telemetryManager", telemetry);
+        // What the listener sends back, kept in place of a socket.
+        answers = net.minecraft.network.protocol.game.GameProtocols.SERVERBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(access));
+        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.CLIENTBOUND) {
+            @Override public void send(Packet<?> packet) { replied.add(packet); }
+        });
         gui = Vanilla.blank(Gui.class);
         var tab = Vanilla.blank(net.minecraft.client.gui.components.PlayerTabOverlay.class);
         Vanilla.set(gui, Gui.class, "tabList", tab);
@@ -257,7 +264,6 @@ public class AskHandles {
         for (var gone : List.of(given.get(1), given.get(0), given.get(3)))
             say("remove_mob_effect", new ClientboundRemoveMobEffectPacket(99, gone), effects);
 
-        Vanilla.set(Stage.connection, net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl.class, "connection", new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.CLIENTBOUND));
         double[][] moves = { { 100.5, 64, -20.25, 90, 10, 0 }, { 1, 2, 3, 15, -5, 31 }, { -8, 0, 8, 0, 0, 5 }, { 0.125, 300, -0.5, -170, 80, 8 }, { 0, -1, 0, 30, 1, 18 } };
         for (int i = 0; i < moves.length; i++) {
             double[] m = moves[i];
@@ -265,6 +271,38 @@ public class AskHandles {
             for (var r : net.minecraft.world.entity.RelativeMovement.values()) if (((int) m[5] >> r.ordinal() & 1) != 0) relative.add(r);
             say("player_position", new ClientboundPlayerPositionPacket(m[0], m[1], m[2], (float) m[3], (float) m[4], relative, 7 + i), () -> List.of("at " + part(me.getX()) + " " + part(me.getY()) + " " + part(me.getZ()), "yaw " + part(me.getYRot()), "pitch " + part(me.getXRot())));
         }
+
+        // Where the client is taking each entity the server moves.
+        var moved = List.of(net.minecraft.world.entity.EntityType.PIG, net.minecraft.world.entity.EntityType.ZOMBIE, net.minecraft.world.entity.EntityType.COW);
+        for (int i = 0; i < moved.size(); i++) {
+            int id = 500 + i;
+            Supplier<List<String>> read = () -> {
+                var e = stage.getEntity(id);
+                var head = e instanceof net.minecraft.world.entity.LivingEntity l ? headTo(l) : e.getYHeadRot();
+                return List.of("to " + part(e.lerpTargetX()) + " " + part(e.lerpTargetY()) + " " + part(e.lerpTargetZ()), "turn " + Math.floorMod(Math.round(e.lerpTargetYRot()), 360), "tip " + Math.round(e.lerpTargetXRot()), "head " + Math.floorMod(Math.round(head), 360));
+            };
+            java.util.function.BiConsumer<String, Packet<? super ClientGamePacketListener>> ask = (name, packet) -> {
+                try { ABOUT.add(id); say(name, packet, read); } catch (IOException x) { throw new UncheckedIOException(x); }
+            };
+            ask.accept("add_entity", new ClientboundAddEntityPacket(id, new UUID(2, id), 2.5, 70, 2.5, 0, 0, moved.get(i), 0, net.minecraft.world.phys.Vec3.ZERO, 0));
+            ABOUT.clear();
+            var at = stage.getEntity(id);
+            ask.accept("move_entity_pos", new ClientboundMoveEntityPacket.Pos(id, (short) 4096, (short) 0, (short) -2048, true));
+            ask.accept("move_entity_pos", new ClientboundMoveEntityPacket.Pos(id, (short) 1024, (short) 512, (short) 0, false));
+            ask.accept("move_entity_pos_rot", new ClientboundMoveEntityPacket.PosRot(id, (short) -4096, (short) 0, (short) 4096, (byte) 64, (byte) 16, true));
+            ask.accept("move_entity_rot", new ClientboundMoveEntityPacket.Rot(id, (byte) -64, (byte) -16, true));
+            ask.accept("rotate_head", new ClientboundRotateHeadPacket(at, (byte) 32));
+            for (double[] to : new double[][] { { 3, 70, 3 }, { 40.5, 80, -12 } }) {
+                at.setPos(to[0], to[1], to[2]);
+                var packet = new ClientboundTeleportEntityPacket(at);
+                ask.accept("teleport_entity", packet);
+            }
+        }
+
+        for (long n : new long[] { 0, 7, -1, 123456789012L })
+            say("keep_alive", new net.minecraft.network.protocol.common.ClientboundKeepAlivePacket(n), () -> List.of());
+        for (int n : new int[] { 0, 7, -1, 2000000000 })
+            say("ping", new net.minecraft.network.protocol.common.ClientboundPingPacket(n), () -> List.of());
 
         String out = args[0];
         write(out + "/handles.asked.gz", askedBytes);
@@ -284,6 +322,15 @@ public class AskHandles {
             .limit(15)
             .forEach(e -> lines.add("row " + net.minecraft.world.scores.PlayerTeam.formatNameForTeam(board.getPlayersTeam(e.owner()), e.ownerName()).getString() + "=" + e.formatValue(format).getString()));
         return lines;
+    }
+
+    static float headTo(net.minecraft.world.entity.LivingEntity e) {
+        try {
+            var steps = net.minecraft.world.entity.LivingEntity.class.getDeclaredField("lerpHeadSteps"); steps.setAccessible(true);
+            if (steps.getInt(e) == 0) return e.getYHeadRot();
+            var to = net.minecraft.world.entity.LivingEntity.class.getDeclaredField("lerpYHeadRot"); to.setAccessible(true);
+            return (float) to.getDouble(e);
+        } catch (Exception x) { throw new RuntimeException(x); }
     }
 
     static Object centre(Object of, String name) throws Exception { var f = of.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(of); }
@@ -312,8 +359,17 @@ public class AskHandles {
         play.codec().encode(buf, packet);
         var bytes = new byte[buf.readableBytes()];
         buf.readBytes(bytes);
+        replied.clear();
         packet.handle(Stage.connection);
-        var lines = read.get();
+        var lines = new ArrayList<>(read.get());
+        for (var reply : replied) {
+            var out = Unpooled.buffer();
+            @SuppressWarnings("unchecked") var one = (Packet<? super net.minecraft.network.protocol.game.ServerGamePacketListener>) reply;
+            answers.codec().encode(out, one);
+            var said2 = new byte[out.readableBytes()];
+            out.readBytes(said2);
+            lines.add("reply " + HexFormat.of().formatHex(said2));
+        }
         asked.writeUTF(name);
         asked.writeShort(bytes.length);
         asked.write(bytes);

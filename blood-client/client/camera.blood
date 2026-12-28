@@ -31,23 +31,27 @@ pub fn CameraInput.idle(dt_sec: f32) -> CameraInput {
 }
 
 /// First-person / free-fly 3D voxel camera.
-/// `yaw_rad = 0` looks along `-Z`; increasing yaw turns right toward `+X`.
-/// `pitch_rad` is clamped to `[-1.54, +1.54]` (~+/- 88.2 deg) to avoid gimbal flip.
+/// The angles are held in degrees, as the game holds them, so what is sent is what the game would send, bit for bit.
+/// Yaw 0 looks along `+Z`, and pitch is held within a quarter turn of level.
 @derive(Copy, Eq)
 pub struct Camera {
     pub position: math.Vec3
-    pub yaw_rad: f32
-    pub pitch_rad: f32
+    pub yaw_deg: f32
+    pub pitch_deg: f32
     pub fov_y_rad: f32
     pub aspect: f32
     pub z_near: f32
     pub z_far: f32
     pub move_speed: f32
     pub mouse_sensitivity: f32
-    pub roll_rad: f32 = 0.0f32
+    /// The hand's own view, which neither the options nor speed widen.
+    pub hand_fov_rad: f32 = 1.2217305f32
     /// How far through its stride the view is, and how strongly it swings.
     pub stride: f32 = 0.0f32
     pub swing: f32 = 0.0f32
+    /// The tilt of a blow or of death (`blow_matrix`), and a swimming view (`swim_matrix`), which leaves the hand alone.
+    pub blow: Option<math.Mat4> = .None
+    pub swim: Option<math.Mat4> = .None
 }
 
 pub fn Camera.from_angles(
@@ -60,14 +64,14 @@ pub fn Camera.from_angles(
     let aspect = width.to_f32() / height.to_f32()
     Camera {
         position,
-        yaw_rad,
-        pitch_rad: clamp_pitch(pitch_rad),
+        yaw_deg: yaw_rad * 57.2957795f32,
+        pitch_deg: clamp_pitch(pitch_rad * 57.2957795f32),
         fov_y_rad: 1.2217305f32, // Exact Vanilla Minecraft default FOV = 70 degrees!
         aspect,
         z_near: 0.05f32, // Exact Mojang GameRenderer.PROJECTION_Z_NEAR = 0.05F
         z_far: 256.0f32,
         move_speed: 8.5f32,
-        mouse_sensitivity: 0.0025f32,
+        mouse_sensitivity: 0.5f32,
     }
 }
 
@@ -88,20 +92,20 @@ priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 priv fn clamp_pitch(p: f32) -> f32 {
-    clamp_f32(p, -1.54, 1.54)
+    clamp_f32(p, -90.0, 90.0)
 }
 
 pub fn Camera.forward(cam: Camera) -> math.Vec3 {
-    let cp = std.f32.cos(cam.pitch_rad)
-    let sp = std.f32.sin(cam.pitch_rad)
-    let sy = std.f32.sin(cam.yaw_rad)
-    let cy = std.f32.cos(cam.yaw_rad)
+    let cp = std.f32.cos(cam.pitch_rad())
+    let sp = std.f32.sin(cam.pitch_rad())
+    let sy = std.f32.sin(cam.yaw_rad())
+    let cy = std.f32.cos(cam.yaw_rad())
     math.Vec3.new(-sy * cp, -sp, cy * cp).normalize_or_zero()
 }
 
 pub fn Camera.flat_forward(cam: Camera) -> math.Vec3 {
-    let sy = std.f32.sin(cam.yaw_rad)
-    let cy = std.f32.cos(cam.yaw_rad)
+    let sy = std.f32.sin(cam.yaw_rad())
+    let cy = std.f32.cos(cam.yaw_rad())
     math.Vec3.new(-sy, 0.0, cy).normalize_or_zero()
 }
 
@@ -127,10 +131,22 @@ pub fn compute_vanilla_proj_mat_diag(fov_deg: f32, aspect: f32, z_near: f32, z_f
     (m00, m11, m22, 0.0f32)
 }
 
+/// The view turned by what the mouse moved, `mouse_sensitivity` being the option of that name.
+/// @derived net/minecraft/client/MouseHandler.turnPlayer & net/minecraft/world/entity/Entity.turn
+pub fn Camera.turn(mut cam: Camera, dx: f32, dy: f32) {
+    let s = cam.mouse_sensitivity.to_f64() * 0.6 + 0.2
+    let by = s * s * s * 8.0
+    cam.yaw_deg = cam.yaw_deg + (dx.to_f64() * by).to_f32() * 0.15f32
+    cam.pitch_deg = clamp_pitch(cam.pitch_deg + (dy.to_f64() * by).to_f32() * 0.15f32)
+}
+
+pub fn Camera.yaw_rad(cam: Camera) -> f32 { cam.yaw_deg * 0.017453292f32 }
+
+pub fn Camera.pitch_rad(cam: Camera) -> f32 { cam.pitch_deg * 0.017453292f32 }
+
 /// Applies mouse-look deltas and WASD + vertical movement over `input.dt_sec`.
 pub fn Camera.step(mut cam: Camera, input: CameraInput) {
-    cam.yaw_rad = cam.yaw_rad + input.mouse_dx * cam.mouse_sensitivity
-    cam.pitch_rad = clamp_pitch(cam.pitch_rad + input.mouse_dy * cam.mouse_sensitivity)
+    cam.turn(input.mouse_dx, input.mouse_dy)
 
     let fwd = cam.flat_forward()
     let right = cam.right()
@@ -154,48 +170,50 @@ pub fn Camera.set_viewport(mut cam: Camera, width: u32, height: u32) {
     }
 }
 
-/// Smoothly interpolates `fov_y_rad` between Vanilla 70 deg (`1.2217305`) and +10% sprint FOV kick (`1.3439035`).
-/// @derived net/minecraft/client/renderer/GameRenderer.getFov
-pub fn Camera.step_sprint_fov(mut cam: Camera, sprinting: bool, dt_sec: f32) {
-    let target = if sprinting { 1.3439035f32 } else { 1.2217305f32 }
-    let alpha = clamp_f32(dt_sec * 12.0f32, 0.0f32, 1.0f32)
-    cam.fov_y_rad = cam.fov_y_rad + (target - cam.fov_y_rad) * alpha
-}
-
 /// Converts Mojang-native camera yaw (`0 = +Z`, `+ = clockwise`) to Minecraft protocol yaw degrees.
 pub fn Camera.to_mc_yaw_deg(cam: Camera) -> f32 {
-    cam.yaw_rad * 57.2957795f32
+    cam.yaw_deg
 }
 
 /// Converts Mojang-native camera pitch (`- = up`, `+ = down`) to Minecraft protocol pitch degrees.
 pub fn Camera.to_mc_pitch_deg(cam: Camera) -> f32 {
-    cam.pitch_rad * 57.2957795f32
+    cam.pitch_deg
 }
 
-/// The world as seen by eyes that sway with each step; the hand sways along with it.
+/// How the eyes sway with each step and tilt from a blow, the hand along with them.
 /// @derived net/minecraft/client/renderer/GameRenderer.bobView
-pub fn Camera.view_matrix(cam: Camera) -> math.Mat4 {
-    if cam.swing == 0.0f32 { return cam.steady_view() }
+pub fn Camera.sway(cam: Camera) -> math.Mat4 {
+    let tilt = cam.blow ?? math.Mat4.IDENTITY
+    if cam.swing == 0.0f32 { return tilt }
     let pi: f32 = 3.1415927f32
     let degrees: f32 = 0.017453292f32
     let side = std.f32.sin(cam.stride * pi) * cam.swing
-    math.Mat4.from_translation(math.Vec3.new(side * 0.5f32, -(std.f32.cos(cam.stride * pi) * cam.swing).abs(), 0.0f32))
+    tilt.mul(math.Mat4.from_translation(math.Vec3.new(side * 0.5f32, -(std.f32.cos(cam.stride * pi) * cam.swing).abs(), 0.0f32)))
         .mul(math.Mat4.from_rotation_z(side * 3.0f32 * degrees))
         .mul(math.Mat4.from_rotation_x((std.f32.cos(cam.stride * pi - 0.2f32) * cam.swing).abs() * 5.0f32 * degrees))
-        .mul(cam.steady_view())
 }
 
-priv fn Camera.steady_view(cam: Camera) -> math.Mat4 {
-    let fwd = cam.forward()
-    if cam.roll_rad.abs() > 0.0001f32 {
-        let right = cam.right()
-        let up0 = right.cross(fwd).normalize_or_zero()
-        let cr = std.f32.cos(cam.roll_rad)
-        let sr = std.f32.sin(cam.roll_rad)
-        let up_tilted = up0.scale(cr).add(right.scale(sr)).normalize_or_zero()
-        return math.Mat4.look_to_rh(cam.position, fwd, up_tilted)
-    }
-    math.Mat4.look_to_rh(cam.position, fwd, math.Vec3.Y)
+/// All that is done to the world before the eyes, or `.None` when they are still.
+pub fn Camera.unsteady(cam: Camera) -> Option<math.Mat4> {
+    if cam.swim is .Some(swims) { return .Some(cam.sway().mul(swims)) }
+    if cam.swing == 0.0f32 && cam.blow is .None { return .None }
+    .Some(cam.sway())
+}
+
+/// The world as those eyes see it.
+/// @derived net/minecraft/client/renderer/GameRenderer.renderLevel
+pub fn Camera.view_matrix(cam: Camera) -> math.Mat4 {
+    let steady = math.Mat4.look_to_rh(cam.position, cam.forward(), math.Vec3.Y)
+    match cam.unsteady() { .Some(m) => m.mul(steady), .None => steady }
+}
+
+/// Which way in the world the screen's right, its top and its depth lie: what the sky is drawn by.
+pub fn Camera.screen_axes(cam: Camera) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let (right, up, fwd) = (cam.right(), cam.up(), cam.forward())
+    let .Some(m) = cam.unsteady() else { return (right, up, fwd) }
+    let .Some(back) = math.Mat3.from_mat4(m).try_inverse() else { return (right, up, fwd) }
+    let still = math.Mat3.from_cols(right, up, fwd.scale(-1.0f32))
+    (still.mul_vec3(back.x_axis), still.mul_vec3(back.y_axis), still.mul_vec3(back.z_axis).scale(-1.0f32))
 }
 
 pub fn Camera.proj_matrix(cam: Camera) -> math.Mat4 {
