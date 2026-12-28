@@ -1282,6 +1282,20 @@ priv fn run_interactive_window_client(
                 break
             }
         } else if chat_bytes.len() > 0u64 {
+            // Tab asks the server to finish a command, then goes through what it offered.
+            if chat_input.open && chat_input.text.starts_with("/") && connected && conn.phase == ClientPhase.Play {
+                let tab = false
+                for k in 0u64..chat_bytes.len() { if chat_bytes[k] == 0x09u8 { tab = true } }
+                // Typing since the last Tab makes it a new line to ask about.
+                if chat_input.text != chat_input.shown { chat_input.offered = -1; chat_input.asked = ""; chat_input.shown = "" }
+                if tab && chat_input.asked.is_empty() {
+                    chat_input.asked = chat_input.text.clone()
+                    chat_input.shown = chat_input.text.clone()
+                    connected = conn.ask_completions(chat_input.text.clone())
+                } else if (tab || chat_input.offered < 0) && !chat_input.asked.is_empty() {
+                    chat_input.complete(conn.completions.view_of(), conn.completion_at, conn.completion_over)
+                }
+            }
             if chat_input.apply_bytes(chat_bytes.view_of()) is .Some(submitted_chat) && connected && conn.phase == ClientPhase.Play {
                 connected = conn.send_chat_or_command(submitted_chat)
             }

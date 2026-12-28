@@ -231,6 +231,11 @@ pub linear struct McClientConn {
     pub view_distance: u8
     /// The client information the server was last sent.
     pub told_settings: Vec<u8> = []
+    /// The completions asked for last: their number, the part of the line they replace, and what they offer.
+    pub completing: i32 = 0
+    pub completion_at: i32 = 0
+    pub completion_over: i32 = 0
+    pub completions: Vec<str> = []
     /// What a server asked from the list said of itself, when it was pinged, and how long the answer took.
     pub server_says: Option<ServerSays> = .None
     pub ping_sent: u64 = 0u64
@@ -4039,6 +4044,39 @@ pub fn McClientConn.send_slot_state(mut conn: McClientConn, slot: i32, window_id
     conn.flush()
 }
 
+/// Asks the server to complete `line`, a command being typed. Answers to an older asking are dropped.
+/// @derived net/minecraft/client/multiplayer/ClientSuggestionProvider.customSuggestion
+pub fn McClientConn.ask_completions(mut conn: McClientConn, line: str) -> bool needs { std.sys.Net } {
+    conn.completing += 1
+    conn.completions = []
+    conn.send_command_suggestion(conn.completing, line)
+}
+
+/// The server's completions, when they answer what was asked last.
+/// @derived net/minecraft/client/multiplayer/ClientSuggestionProvider.completeCustomSuggestions
+priv fn McClientConn.take_completions(mut conn: McClientConn, raw: [u8]) {
+    let .Ok((asked, p1)) = try mc_read_varint(raw, 0u64) else { return }
+    if asked != conn.completing { return }
+    let .Ok((start, p2)) = try mc_read_varint(raw, p1) else { return }
+    let .Ok((length, p3)) = try mc_read_varint(raw, p2) else { return }
+    let .Ok((count, p4)) = try mc_read_varint(raw, p3) else { return }
+    conn.completion_at = start
+    conn.completion_over = length
+    conn.completions = []
+    let at = p4
+    for _ in 0..count {
+        let .Ok((word, next)) = try mc_read_string(raw, at) else { return }
+        conn.completions.push(word)
+        let .Ok((told, past)) = try mc_read_u8(raw, next) else { return }
+        at = past
+        // A note beside it is not shown; step over it.
+        if told != 0u8 {
+            let .Ok((_, end)) = try read_network_nbt(raw, at) else { return }
+            at = end
+        }
+    }
+}
+
 /// What a click on a crafter's grid does before it is a click: an empty slot under an empty cursor is switched off,
 /// and one that is off is switched back on by a click, or by a number key with something to put there.
 /// @derived net/minecraft/client/gui/screens/inventory/CrafterScreen.slotClicked
@@ -4244,6 +4282,8 @@ pub fn McClientConn.apply_play_packet(mut conn: McClientConn, mut world: VoxelWo
         conn.boss_bar.active = false
         conn.boss_bar.extra_bars.clear()
         world.reset_for_dimension(conn.dimension)
+    } else if packet_id == S2C_COMMAND_SUGGESTIONS {
+        conn.take_completions(raw)
     } else if packet_id == S2C_RESPAWN {
         if (try decode_respawn_packet(raw)) is .Ok((new_dim, new_gm, _dk, seed)) {
             conn.dimension = new_dim
