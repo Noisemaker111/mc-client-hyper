@@ -21,6 +21,10 @@ pub const ENTITY_SHEET_ZOMBIFIED_PIGLIN_X: u32 = 192u32
 pub const ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y: u32 = 1_480u32
 pub const ENTITY_SHEET_STRIDER_X: u32 = 256u32
 pub const ENTITY_SHEET_STRIDER_Y: u32 = 1_480u32
+pub const ENTITY_SHEET_STRIDER_COLD_X: u32 = 640u32
+pub const ENTITY_SHEET_STRIDER_COLD_Y: u32 = 2_688u32
+pub const ENTITY_SHEET_STRIDER_SADDLE_X: u32 = 704u32
+pub const ENTITY_SHEET_STRIDER_SADDLE_Y: u32 = 2_688u32
 
 /// Blits real Mojang 1.21.1 Nether mob entity texture sheets straight from `1.21.1/client.jar`.
 /// @derived net/minecraft/client/renderer/entity/GhastRenderer & MagmaCubeRenderer & WitherSkeletonRenderer & PiglinRenderer & StriderRenderer
@@ -39,6 +43,8 @@ pub fn blit_nether_entity_sheets(
         ("assets/minecraft/textures/entity/skeleton/wither_skeleton.png", ENTITY_SHEET_WITHER_SKELETON_X, ENTITY_SHEET_WITHER_SKELETON_Y, 64u32, 32u32),
         ("assets/minecraft/textures/entity/piglin/zombified_piglin.png", ENTITY_SHEET_ZOMBIFIED_PIGLIN_X, ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y, 64u32, 64u32),
         ("assets/minecraft/textures/entity/strider/strider.png", ENTITY_SHEET_STRIDER_X, ENTITY_SHEET_STRIDER_Y, 64u32, 128u32),
+        ("assets/minecraft/textures/entity/strider/strider_cold.png", ENTITY_SHEET_STRIDER_COLD_X, ENTITY_SHEET_STRIDER_COLD_Y, 64u32, 128u32),
+        ("assets/minecraft/textures/entity/strider/strider_saddle.png", ENTITY_SHEET_STRIDER_SADDLE_X, ENTITY_SHEET_STRIDER_SADDLE_Y, 64u32, 128u32),
     ]
     for si in 0u64..sheets.len() {
         let (path, dx, dy, mw, mh) = sheets[si]
@@ -135,80 +141,19 @@ priv fn nether_scaled_root_pose(ex: f32, ey: f32, ez: f32, body_yaw_deg: f32, s:
         .mul(Pose4.translation(0.0f32, -1.501f32, 0.0f32))
 }
 
-/// Emits Ghast (`GhastModel`, `GhastRenderer.scale(4.5)`): 16x16x16 body (`y=17.6-8=9.6`) + 9 hanging tentacles (`y=24.6`).
-/// @derived net/minecraft/client/model/GhastModel.createBodyLayer
-priv fn emit_ghast(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
-    let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, 4.5f32)
-    let p_body = p.mul(Pose4.translation(0.0f32, 17.6f32 / 16.0f32, 0.0f32))
-    let q = emit_nether_uv_box(mut verts, mut inds, p_body, [0, 0, -8, -8, -8, 16, 16, 16], ENTITY_SHEET_GHAST_X, ENTITY_SHEET_GHAST_Y, sky8, blk8, false)
-    // Exact `RandomSource.create(1660L).nextInt(7) + 8` lengths from `GhastModel.createBodyLayer` (bc 50..118).
-    let lens: [i32; 9] = [8, 13, 9, 11, 11, 10, 12, 9, 12]
-    for ti in 0i32..9i32 {
-        let fx = (((ti % 3).to_f32() - ((ti / 3) % 2).to_f32() * 0.5f32 + 0.25f32) / 2.0f32 * 2.0f32 - 1.0f32) * 5.0f32
-        let fz = ((ti / 3).to_f32() / 2.0f32 * 2.0f32 - 1.0f32) * 5.0f32
-        let pt = p.mul(Pose4.translation(fx / 16.0f32, 24.6f32 / 16.0f32, fz / 16.0f32))
-            .mul(Pose4.rot_x(0.4f32 + 0.2f32 * std.f32.sin(ti.to_f32())))
-        q += emit_nether_uv_box(mut verts, mut inds, pt, [0, 0, -1, 0, -1, 2, lens[ti.to_u64()], 2], ENTITY_SHEET_GHAST_X, ENTITY_SHEET_GHAST_Y, sky8, blk8, false)
-    }
-    q
-}
-
-/// Emits Magma Cube (`LavaSlimeModel`, `MagmaCubeRenderer.getBlockLightLevel=15`): 8 slices + core.
-/// @derived net/minecraft/client/model/LavaSlimeModel.createBodyLayer
-priv fn emit_magma_cube(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity) -> u64 {
-    let sz = ent.villager_prof & 0x3fu8
-    let sc = if sz > 0u8 { sz.to_f32() } else { 1.0f32 }
-    let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, sc)
+/// Emits a Wither Skeleton (`1.2x` scale) from integer-pixel Mojang layouts.
+/// @derived net/minecraft/client/renderer/entity/WitherSkeletonRenderer
+priv fn emit_wither_skeleton(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, 1.2f32)
+    let sx = ENTITY_SHEET_WITHER_SKELETON_X
+    let sy = ENTITY_SHEET_WITHER_SKELETON_Y
     let q: u64 = 0u64
-    for si in 0i32..8i32 {
-        let tu = if si == 2 || si == 3 { 24 } else { 0 }
-        // `LavaSlimeModel.createBodyLayer` (bc 23..51): `tv = si` (10 for si==2, 19 for si==3).
-        let tv = if si == 2 { 10 } else if si == 3 { 19 } else { si }
-        // Exact Vanilla `MagmaCubeRenderer.getBlockLightLevel` = 15 (`255u8`).
-        q += emit_nether_uv_box(mut verts, mut inds, p, [tu, tv, -4, 16 + si, -4, 8, 1, 8], ENTITY_SHEET_MAGMA_CUBE_X, ENTITY_SHEET_MAGMA_CUBE_Y, 0u8, 255u8, false)
-    }
-    q += emit_nether_uv_box(mut verts, mut inds, p, [0, 16, -2, 18, -2, 4, 4, 4], ENTITY_SHEET_MAGMA_CUBE_X, ENTITY_SHEET_MAGMA_CUBE_Y, 0u8, 255u8, false)
-    q
-}
-
-/// Emits Wither Skeleton (`1.2x` scale), Zombified Piglin, or Strider from integer-pixel Mojang layouts.
-/// @derived net/minecraft/client/renderer/entity/WitherSkeletonRenderer & PiglinRenderer & StriderRenderer
-priv fn emit_nether_biped_or_strider(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
-    let et = ent.entity_type
-    if et == ENTITY_TYPE_STRIDER {
-        let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, 1.0f32)
-        return emit_still_model(mut verts, mut inds, strider_layer_definition(), p, ENTITY_SHEET_STRIDER_X, ENTITY_SHEET_STRIDER_Y, sky8, blk8)
-    }
-    let is_wither = et == ENTITY_TYPE_WITHER_SKELETON
-    let scale = if is_wither { 1.2f32 } else { 1.0f32 }
-    let sx = if is_wither { ENTITY_SHEET_WITHER_SKELETON_X } else { ENTITY_SHEET_ZOMBIFIED_PIGLIN_X }
-    let sy = if is_wither { ENTITY_SHEET_WITHER_SKELETON_Y } else { ENTITY_SHEET_ZOMBIFIED_PIGLIN_Y }
-    let limb_w = if is_wither { 2 } else { 4 }
-    let limb_ox = if is_wither { 5 } else { 4 }
-    let p = nether_scaled_root_pose(ent.x.to_f32(), ent.y.to_f32(), ent.z.to_f32(), ent.yaw_deg, scale)
-    let q = if is_wither {
-        emit_nether_uv_box(mut verts, mut inds, p, [0, 0, -4, -8, -4, 8, 8, 8], sx, sy, sky8, blk8, false)
-    } else {
-        // `ZombifiedPiglin` uses `PiglinModel`: 10x8x8 head + snout + tusks + floppy ears (`zRot = ±0.5236`).
-        let hq = emit_nether_uv_box(mut verts, mut inds, p, [0, 0, -5, -8, -4, 10, 8, 8], sx, sy, sky8, blk8, false)
-        hq += emit_nether_uv_box(mut verts, mut inds, p, [31, 1, -2, -4, -5, 4, 4, 1], sx, sy, sky8, blk8, false)
-        hq += emit_nether_uv_box(mut verts, mut inds, p, [2, 4, 2, -2, -5, 1, 2, 1], sx, sy, sky8, blk8, false)
-        hq += emit_nether_uv_box(mut verts, mut inds, p, [2, 0, -3, -2, -5, 1, 2, 1], sx, sy, sky8, blk8, false)
-        let el = p.mul(Pose4.translation(4.5f32 / 16.0f32, -6.0f32 / 16.0f32, 0.0f32)).mul(Pose4.rot_z(-0.5235988f32))
-        let er = p.mul(Pose4.translation(-4.5f32 / 16.0f32, -6.0f32 / 16.0f32, 0.0f32)).mul(Pose4.rot_z(0.5235988f32))
-        hq += emit_nether_uv_box(mut verts, mut inds, el, [51, 6, 0, 0, -2, 1, 5, 4], sx, sy, sky8, blk8, false)
-        hq + emit_nether_uv_box(mut verts, mut inds, er, [39, 6, -1, 0, -2, 1, 5, 4], sx, sy, sky8, blk8, false)
-    }
-    q += emit_nether_uv_box(mut verts, mut inds, p, [16, 16, -4, 0, -2, 8, 12, 4], sx, sy, sky8, blk8, false)
-    if is_wither {
-        q += emit_nether_uv_box(mut verts, mut inds, p, [40, 16, -limb_ox - limb_w, 0, -limb_w / 2, limb_w, 12, limb_w], sx, sy, sky8, blk8, false)
-        q += emit_nether_uv_box(mut verts, mut inds, p, [40, 16, limb_ox, 0, -limb_w / 2, limb_w, 12, limb_w], sx, sy, sky8, blk8, false)
-        q += emit_nether_uv_box(mut verts, mut inds, p, [0, 16, -2 - limb_w / 2, 12, -limb_w / 2, limb_w, 12, limb_w], sx, sy, sky8, blk8, false)
-        q += emit_nether_uv_box(mut verts, mut inds, p, [0, 16, 2 - limb_w / 2, 12, -limb_w / 2, limb_w, 12, limb_w], sx, sy, sky8, blk8, false)
-    } else {
-        // `animateZombieArms` while not aggressive: both arms held out at -PI/2.25.
-        q += emit_still_model(mut verts, mut inds, piglin_clothes_layer_definition(-1.3962634f32, 0.1f32), p, sx, sy, sky8, blk8)
-    }
+    let boxes: [[i32; 8]; 6] = [
+        [0, 0, -4, -8, -4, 8, 8, 8], [16, 16, -4, 0, -2, 8, 12, 4],
+        [40, 16, -7, 0, -1, 2, 12, 2], [40, 16, 5, 0, -1, 2, 12, 2],
+        [0, 16, -3, 12, -1, 2, 12, 2], [0, 16, 1, 12, -1, 2, 12, 2],
+    ]
+    for i in 0u64..6u64 { q += emit_nether_uv_box(mut verts, mut inds, p, boxes[i], sx, sy, sky8, blk8, false) }
     q
 }
 
@@ -220,25 +165,14 @@ pub fn append_nether_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
     for i in 0u64..keys.len() {
         let .Some(ent) = world.entities.lookup(keys[i]) else { continue }
         let et = ent.entity_type
-        if et != ENTITY_TYPE_GHAST && et != ENTITY_TYPE_MAGMA_CUBE && et != ENTITY_TYPE_STRIDER
-            && et != ENTITY_TYPE_WITHER_SKELETON && et != ENTITY_TYPE_ZOMBIFIED_PIGLIN
-        {
-            continue
-        }
+        if et != ENTITY_TYPE_WITHER_SKELETON { continue }
         let bx = floor_f32_to_i32(ent.x.to_f32())
-        let eye_h: f32 = if et == ENTITY_TYPE_GHAST { 2.6f32 } else { 0.8f32 }
-        let by = floor_f32_to_i32(ent.y.to_f32() + eye_h)
+        let by = floor_f32_to_i32(ent.y.to_f32() + 0.8f32)
         let bz = floor_f32_to_i32(ent.z.to_f32())
         let (sl, bl) = world.get_light(bx, by, bz)
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
-        let q = if et == ENTITY_TYPE_GHAST {
-            emit_ghast(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
-        } else if et == ENTITY_TYPE_MAGMA_CUBE {
-            emit_magma_cube(mut mesh.vertices, mut mesh.indices, ent)
-        } else {
-            emit_nether_biped_or_strider(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
-        }
+        let q = emit_wither_skeleton(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
     }
