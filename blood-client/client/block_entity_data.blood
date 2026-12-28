@@ -44,6 +44,19 @@ pub fn NbtTag.child_number(tag: NbtTag, name: str, otherwise: f64) -> f64 {
 priv fn read_nbt_payload(buf: [u8], pos: u64, kind: u8, depth: u32) -> (NbtTag, u64) fails { NetError } {
     if depth > 64u32 { fail .InvalidNbt }
     let tag = NbtTag {}
+    if kind == 7u8 {
+        let (count, p1) = mc_read_i32_be(buf, pos)?
+        if count < 0 { fail .InvalidNbt }
+        let at = p1
+        for _ in 0i32..count {
+            let (v, next) = mc_read_u8(buf, at)?
+            let item = NbtTag {}
+            item.number = (if v > 127u8 { v.to_i32() - 256 } else { v.to_i32() }).to_f64()
+            tag.items.push(item)
+            at = next
+        }
+        return (tag, at)
+    }
     if kind == 8u8 {
         let (text, end) = read_nbt_u16_str(buf, pos)?
         tag.text = text
@@ -72,6 +85,33 @@ priv fn read_nbt_payload(buf: [u8], pos: u64, kind: u8, depth: u32) -> (NbtTag, 
             tag.items.push(item)
             at = next
         }
+    }
+    if kind == 11u8 {
+        let (count, p1) = mc_read_i32_be(buf, pos)?
+        if count < 0 { fail .InvalidNbt }
+        let at = p1
+        for _ in 0i32..count {
+            let (v, next) = mc_read_i32_be(buf, at)?
+            let item = NbtTag {}
+            item.number = v.to_f64()
+            tag.items.push(item)
+            at = next
+        }
+        return (tag, at)
+    }
+    if kind == 12u8 {
+        let (count, p1) = mc_read_i32_be(buf, pos)?
+        if count < 0 { fail .InvalidNbt }
+        let at = p1
+        for _ in 0i32..count {
+            let (v, next) = mc_read_i64_be(buf, at)?
+            let item = NbtTag {}
+            item.number = v.to_f64()
+            item.long = v
+            tag.items.push(item)
+            at = next
+        }
+        return (tag, at)
     }
     let end = skip_nbt_value(buf, pos, kind)?
     if kind == 1u8 { let (v, _) = mc_read_u8(buf, pos)?; tag.number = (if v > 127u8 { v.to_i32() - 256 } else { v.to_i32() }).to_f64() }

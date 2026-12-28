@@ -67,20 +67,6 @@ fn steer(p: Playing, volume: f32, pitch: f32, mut cues: Vec<SoundCue>) {
 /// @derived net/minecraft/client/multiplayer/ClientPacketListener.postAddEntitySoundInstance
 /// @derived net/minecraft/client/player/LocalPlayer.startRiding
 pub fn EntitySounds.tick(mut s: EntitySounds, mut world: VoxelWorld, me: Rider, mut cues: Vec<SoundCue>) {
-    let next: Vec<Playing> = []
-    let playing = std.mem.take(mut s.playing)
-    while (try playing.pop()) is .Ok(p) {
-        match p.what {
-            .Glide => tick_glide(move p, me, mut next, mut cues),
-            .Under => tick_under(move p, me, mut next, mut cues),
-            .Minecart => tick_minecart(move p, world, mut next, mut cues),
-            .Riding => tick_riding(move p, world, me, mut next, mut cues),
-            .Bee => tick_bee(move p, world, mut next, mut cues),
-            .Guardian => tick_guardian(move p, world, mut next, mut cues),
-            .Sniffer => tick_sniffer(move p, world, mut next, mut cues),
-        }
-    }
-
     let gone: Vec<i32> = []
     for i in 0u64..s.heard.len() { if world.entities.get_view(s.heard[i]).is_none() { gone.push(s.heard[i]) } }
     if gone.len() > 0u64 {
@@ -98,17 +84,17 @@ pub fn EntitySounds.tick(mut s: EntitySounds, mut world: VoxelWorld, me: Rider, 
         s.heard.push(e.entity_id)
         if e.entity_type == ENTITY_TYPE_BEE {
             let angry = (e.mob_flags & 0x80u8) != 0u8
-            begin(mut next, mut cues, move bee(e.entity_id, angry), 0.0f32, false, true)
+            begin(mut s.playing, mut cues, move bee(e.entity_id, angry), 0.0f32, false, true)
         } else {
-            begin(mut next, mut cues, move Playing { what: .Minecart, entity: e.entity_id, name: "entity.minecart.riding", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 0.0f32, false, true)
+            begin(mut s.playing, mut cues, move Playing { what: .Minecart, entity: e.entity_id, name: "entity.minecart.riding", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 0.0f32, false, true)
         }
     }
 
     if me.vehicle != s.riding {
         s.riding = me.vehicle
         if world.entities.get_view(me.vehicle) is .Some(v) && is_minecart(v.entity_type) {
-            begin(mut next, mut cues, move Playing { what: .Riding, entity: me.vehicle, name: "entity.minecart.inside.underwater", source: SOUND_NEUTRAL, age: 0.0f32, other: true }, 0.0f32, true, true)
-            begin(mut next, mut cues, move Playing { what: .Riding, entity: me.vehicle, name: "entity.minecart.inside", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 0.0f32, true, true)
+            begin(mut s.playing, mut cues, move Playing { what: .Riding, entity: me.vehicle, name: "entity.minecart.inside.underwater", source: SOUND_NEUTRAL, age: 0.0f32, other: true }, 0.0f32, true, true)
+            begin(mut s.playing, mut cues, move Playing { what: .Riding, entity: me.vehicle, name: "entity.minecart.inside", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 0.0f32, true, true)
         }
     }
     while (try world.sound_events.pop()) is .Ok(event) {
@@ -116,9 +102,27 @@ pub fn EntitySounds.tick(mut s: EntitySounds, mut world: VoxelWorld, me: Rider, 
         let .Some(e) = world.entities.get_view(id) else { continue }
         if world.silent.contains(id) { continue }
         if status == EVENT_GUARDIAN_ATTACK && (e.entity_type == ENTITY_TYPE_GUARDIAN || e.entity_type == ENTITY_TYPE_ELDER_GUARDIAN) {
-            begin(mut next, mut cues, move Playing { what: .Guardian, entity: id, name: "entity.guardian.attack", source: SOUND_HOSTILE, age: 0.0f32, other: false }, 0.0f32, true, true)
+            if world.aiming.contains(id) {
+                begin(mut s.playing, mut cues, move Playing { what: .Guardian, entity: id, name: "entity.guardian.attack", source: SOUND_HOSTILE, age: 0.0f32, other: false }, 0.0f32, false, true)
+            }
         } else if status == EVENT_SNIFFER_DIG && e.entity_type == ENTITY_TYPE_SNIFFER {
-            begin(mut next, mut cues, move Playing { what: .Sniffer, entity: id, name: "entity.sniffer.digging", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 1.0f32, false, false)
+            if e.variant == 4 || e.variant == 5 {
+                begin(mut s.playing, mut cues, move Playing { what: .Sniffer, entity: id, name: "entity.sniffer.digging", source: SOUND_NEUTRAL, age: 0.0f32, other: false }, 1.0f32, false, false)
+            }
+        }
+    }
+
+    let next: Vec<Playing> = []
+    let playing = std.mem.take(mut s.playing)
+    while (try playing.pop()) is .Ok(p) {
+        match p.what {
+            .Glide => tick_glide(move p, me, mut next, mut cues),
+            .Under => tick_under(move p, me, mut next, mut cues),
+            .Minecart => tick_minecart(move p, world, mut next, mut cues),
+            .Riding => tick_riding(move p, world, me, mut next, mut cues),
+            .Bee => tick_bee(move p, world, mut next, mut cues),
+            .Guardian => tick_guardian(move p, world, mut next, mut cues),
+            .Sniffer => tick_sniffer(move p, world, mut next, mut cues),
         }
     }
     s.playing = move next
@@ -178,7 +182,8 @@ fn tick_minecart(move p: Playing, world: VoxelWorld, mut next: Vec<Playing>, mut
     } else {
         p.age = 0.0f32
     }
-    steer(p, volume, p.age, mut cues)
+    // `MinecartSoundInstance` declares its own `private float pitch`, shadowing `AbstractSoundInstance.pitch = 1.0F`.
+    steer(p, volume, 1.0f32, mut cues)
     next.push(move p)
 }
 
