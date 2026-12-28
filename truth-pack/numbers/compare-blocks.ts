@@ -81,6 +81,31 @@ export function compareBlocks(said: Buffer, ours: Buffer, report: Report) {
       }
     }
 
+    // A torch on a wall or a lever reaches out of its own cell: a quad of ours belongs where vanilla has just that quad.
+    const asked = s.at, placed = new Map<number, { sprite: string; pos: number[] }[]>();
+    if (world !== "alone") {
+      for (let n = s.i32(); n > 0; n--) {
+        const x = s.u16(), y = s.u16(), z = s.u16(), list: { sprite: string; pos: number[] }[] = [];
+        s.at += 3;
+        for (let q = s.u16(); q > 0; q--) { const sprite = sprites[s.u16()]!.name; s.at += 5; const pos: number[] = []; for (let k = 0; k < 12; k++) pos.push(s.i16() / 2048); s.at += 28; list.push({ sprite, pos }); }
+        placed.set(cell(x, y, z), list);
+      }
+      s.at = asked;
+      const lies = (t: { sprite: string; pos: number[] }, q: Quad, dx = 0, dy = 0, dz = 0) => t.sprite === q.sprite && [0, 1, 2, 3].every((i) => [0, 1, 2, 3].some((k) => near(t.pos[i * 3]!, q.pos[k * 3]! + dx, POSITION) && near(t.pos[i * 3 + 1]!, q.pos[k * 3 + 1]! + dy, POSITION) && near(t.pos[i * 3 + 2]!, q.pos[k * 3 + 2]! + dz, POSITION)));
+      for (const [id, theirs] of placed) for (const t of theirs) {
+        if (!t.pos.some((v) => v < 0 || v > 1) || mine.get(id)?.some((q) => lies(t, q))) continue;
+        find: for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+          const from = id + cell(dx, dy, dz), list = mine.get(from);
+          const at = list ? list.findIndex((q) => lies(t, q, dx, dy, dz) && !placed.get(from)?.some((o) => lies(o, q))) : -1;
+          if (at < 0) continue;
+          const [q] = list!.splice(at, 1);
+          for (let k = 0; k < 12; k++) q!.pos[k]! += [dx, dy, dz][k % 3]!;
+          const own = mine.get(id); if (own) own.push(q!); else mine.set(id, [q!]);
+          break find;
+        }
+      }
+    }
+
     for (let n = s.i32(); n > 0; n--) {
       const x = s.u16(), y = s.u16(), z = s.u16(), state = s.u16(), byRenderer = s.u8() === 1, count = s.u16();
       const theirs: Quad[] = [];
