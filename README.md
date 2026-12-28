@@ -30,4 +30,4 @@ Written by the merge queue from the locked scorer's own output at [`6132d11f1`](
 
 Trunk is missing, and still expected to have:
 
-- a build that plays, since a merge that is being looked for
+- a build that plays, since #501
