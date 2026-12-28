@@ -37,6 +37,7 @@ ORIGINAL_JDK_TOOLS = {
     "truth-pack/numbers/ask/AskPistons.java",
     "truth-pack/numbers/ask/AskPortals.java",
     "truth-pack/numbers/ask/AskScreens.java",
+    "truth-pack/numbers/ask/AskSignIn.java",
     "truth-pack/numbers/ask/AskSky.java",
     "truth-pack/numbers/ask/AskSoundEvents.java",
     "truth-pack/numbers/ask/AskSounds.java",
