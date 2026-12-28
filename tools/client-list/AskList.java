@@ -44,6 +44,24 @@ public class AskList {
         for (Method m : c.getDeclaredMethods()) if (!m.isSynthetic() && !m.getName().startsWith("lambda$")) add(kind, simple(c) + "." + m.getName(), path(c) + "." + m.getName(), proof);
     }
 
+    /** The game mode's own methods: what each sends or predicts, as the families that run it find. */
+    static final Map<String, String> GAME_MODE = Map.ofEntries(
+        Map.entry("handleInventoryButtonClick", "^sends\\.sends mode/handleInventoryButtonClick, "),
+        Map.entry("handlePickItem", "^sends\\.sends mode/handlePickItem, "),
+        Map.entry("handlePlaceRecipe", "^sends\\.sends mode/handlePlaceRecipe, "),
+        Map.entry("releaseUsingItem", "^sends\\.sends mode/releaseUsingItem, "),
+        Map.entry("ensureHasSentCarriedItem", "^sends\\.sends mode/ensureHasSentCarriedItem, "),
+        Map.entry("attack", "^sends\\.sends mode/attack, "),
+        Map.entry("interact", "^sends\\.sends mode/interact, "),
+        Map.entry("interactAt", "^sends\\.sends mode/interactAt, "),
+        Map.entry("handleCreativeModeItemAdd", "^sends\\.sends mode/handleCreativeModeItemAdd, "),
+        Map.entry("handleCreativeModeItemDrop", "^sends\\.sends mode/handleCreativeModeItemDrop, "),
+        Map.entry("useItemOn", "^uses\\.block "),
+        Map.entry("performUseItemOn", "^uses\\.block "),
+        Map.entry("useItem", "^uses\\.item .* use, "),
+        Map.entry("getPlayerMode", "^handles\\.handles play/game_event, "),
+        Map.entry("setLocalMode", "^handles\\.handles play/game_event, "));
+
     // ---- packets ----
     /** What the sign_in family asks vanilla's login and cookie handlers. */
     static final Set<String> SIGNING_IN = Set.of("handles login/hello",
@@ -395,7 +413,8 @@ public class AskList {
     static final String[] TOUCH = { "entityInside", "stepOn", "fallOn", "updateEntityAfterFallOn" };
     static final String[] MOVE = { "travel", "aiStep", "tick", "move", "jumpFromGround", "getJumpPower", "getJumpBoostPower", "getBlockSpeedFactor", "getBlockJumpFactor", "maybeBackOffFromEdge", "handleOnClimbable", "onClimbable", "jumpInLiquid", "goDownInWater", "travelRidden", "getFlyingSpeed", "updateSwimming", "updateInWaterStateAndDoFluidPushing", "updateFluidOnEyes", "checkInsideBlocks", "collide", "isHorizontalCollisionMinor", "push", "knockback", "serverAiStep", "updateFallFlying", "maxUpStep", "getGravity", "handleRelativeFrictionAndCalculateMovement", "getFrictionInfluencedSpeed", "updatePlayerPose", "moveRelative", "getInputVector", "spawnSprintParticle", "makeStuckInBlock", "bubbleColumn", "onInsideBubbleColumn", "onAboveBubbleCol", "lavaHurt", "playStepSound" };
     static void predicted() {
-        methods("predicted action", net.minecraft.client.multiplayer.MultiPlayerGameMode.class, "");
+        for (Method m : net.minecraft.client.multiplayer.MultiPlayerGameMode.class.getDeclaredMethods()) if (!m.isSynthetic() && !m.getName().startsWith("lambda$"))
+            add("predicted action", "MultiPlayerGameMode." + m.getName(), path(net.minecraft.client.multiplayer.MultiPlayerGameMode.class) + "." + m.getName(), GAME_MODE.getOrDefault(m.getName(), ""));
         for (Block b : BuiltInRegistries.BLOCK) {
             String name = id(BuiltInRegistries.BLOCK.getKey(b));
             for (String m : BLOCK_USE) { Class<?> own = owner(b.getClass(), Block.class, m); if (own != null && own != BlockBehaviour.class) add("predicted action", "block " + name + " " + m, path(own) + "." + m, "^uses\\." + quote("block " + name + " " + m) + ","); }
