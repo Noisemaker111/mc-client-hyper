@@ -90,7 +90,21 @@ public class AskList {
         "sends play/use_item",
         "sends play/use_item_on");
     /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
-    static final Set<String> HANDLED = Set.of("handles play/change_difficulty",
+    static final Set<String> HANDLED = Set.of("handles play/block_update",
+        "handles play/section_blocks_update",
+        "handles play/add_entity",
+        "handles play/remove_entities",
+        "handles play/cooldown",
+        "handles play/clear_titles",
+        "handles play/set_chunk_cache_radius",
+        "handles play/set_objective",
+        "handles play/set_score",
+        "handles play/reset_score",
+        "handles play/forget_level_chunk",
+        "handles play/update_mob_effect",
+        "handles play/remove_mob_effect",
+        "handles play/player_position",
+        "handles play/change_difficulty",
         "handles play/container_set_content",
         "handles play/container_set_slot",
         "handles play/game_event",
@@ -176,7 +190,7 @@ public class AskList {
         }
         ModelLayers.getKnownLocations().forEach(l -> {
             String name = l.getModel().getPath() + (l.getLayer().equals("main") ? "" : "#" + l.getLayer());
-            add("model layer", name, "net/minecraft/client/model/geom/ModelLayers", layerProof.getOrDefault(name, ""));
+            add("model layer", name, "net/minecraft/client/model/geom/ModelLayers", String.join("|", new TreeSet<>(List.of(layerProof.getOrDefault(name, "").split("\\|(?=\\^)")))));
         });
     }
 
@@ -297,7 +311,8 @@ public class AskList {
         // `PistonHeadRenderer` is asked among the pistons, not the block entities.
         add("block entity renderer", "piston", "net/minecraft/client/renderer/blockentity/PistonHeadRenderer", "^pistons\\..*how it is drawn$");
         methods("camera effect", net.minecraft.client.renderer.GameRenderer.class, "");
-        String[][] view = { { "bobView", "stride" }, { "bobHurt", "blow" }, { "tickFov", "width of the view" }, { "getFov", "width of the view" }, { "getNightVisionScale", "night vision" }, { "getDarkenWorldAmount", "a boss's darkness" } };
+        String[][] view = { { "bobView", "stride" }, { "bobHurt", "blow" }, { "tickFov", "width of the view" }, { "getFov", "width of the view" }, { "getNightVisionScale", "night vision" }, { "getDarkenWorldAmount", "a boss's darkness" },
+            { "displayItemActivation", "a used totem" }, { "renderItemActivationAnimation", "a used totem" }, { "renderConfusionOverlay", "nausea" }, { "checkEntityPostEffect", "through another's eyes" } };
         for (String[] v : view) add("camera effect", "GameRenderer." + v[0], path(net.minecraft.client.renderer.GameRenderer.class) + "." + v[0], "^camera\\." + v[1] + ": ");
         lines.keySet().removeIf(k -> k.startsWith("camera effect\t") && !k.matches("(?i)camera effect\tGameRenderer\\.(getFov|tickFov|bobHurt|bobView|getNightVisionScale|getDarkenWorldAmount|displayItemActivation|renderItemActivationAnimation|renderConfusionOverlay|renderItemInHand|pick|checkEntityPostEffect)\t.*"));
     }

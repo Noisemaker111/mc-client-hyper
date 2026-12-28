@@ -134,7 +134,9 @@ pub struct CombatSyncState {
     pub title_fade_out: i32
     pub border_cx: f64
     pub border_cz: f64
+    /// As it is now, on its way or not.
     pub border_half_size: f64
+    pub border_change: BorderChange
     pub abilities_flags: u8
     pub abilities_synced: bool
     pub abilities_updates: u64
@@ -276,7 +278,7 @@ pub fn CombatSyncState.new() -> CombatSyncState {
         title_events: 0u64,
         border_updates: 0u64,
         title_fade_in: 10, title_stay: 70, title_fade_out: 20,
-        border_cx: 0.0, border_cz: 0.0, border_half_size: 29_999_984.0,
+        border_cx: 0.0, border_cz: 0.0, border_half_size: 29_999_984.0, border_change: BorderChange {},
         abilities_flags: 0u8, abilities_synced: false, abilities_updates: 0u64,
         fly_speed: 0.05f32, walk_speed: 0.1f32,
         cooldown_events: 0u64, cooldowns: [],
@@ -367,8 +369,7 @@ pub fn McClientConn.send_use_item(mut conn: McClientConn, hand: i32, yaw_deg: f3
 /// The world border's four sides: least x and z, then most.
 /// @derived net/minecraft/world/level/border/WorldBorder.getMinX
 pub fn CombatSyncState.border_sides(combat: CombatSyncState) -> [f64; 4] {
-    let far = combat.border_half_size
-    [combat.border_cx - far, combat.border_cz - far, combat.border_cx + far, combat.border_cz + far]
+    combat.border_now().sides
 }
 
 /// Computes Vanilla 1.21.1 survival block-mining speed multiplier from Haste (`2`) and Mining Fatigue (`3`).
@@ -1148,11 +1149,11 @@ priv fn apply_world_sync_play_packet(
     if pid == S2C_INITIALIZE_BORDER {
         if (try mc_read_f64_be(raw, 0u64)) is .Ok((bx, p1)) {
             if (try mc_read_f64_be(raw, p1)) is .Ok((bz, p2)) {
-                if (try mc_read_f64_be(raw, p2)) is .Ok((_old_d, p3)) {
-                    if (try mc_read_f64_be(raw, p3)) is .Ok((new_d, _p4)) {
+                if (try mc_read_f64_be(raw, p2)) is .Ok((old_d, p3)) {
+                    if (try mc_read_f64_be(raw, p3)) is .Ok((new_d, p4)) {
                         combat.border_updates += 1u64
                         combat.border_cx = bx; combat.border_cz = bz
-                        if new_d >= 0.0 { combat.border_half_size = new_d * 0.5 }
+                        combat.border_goes_to(old_d, new_d, if (try mc_read_varlong(raw, p4)) is .Ok((lasts, _p5)) { lasts.to_f64() } else { 0.0 })
                     }
                 }
             }
@@ -1170,15 +1171,15 @@ priv fn apply_world_sync_play_packet(
     if pid == S2C_SET_BORDER_SIZE {
         if (try mc_read_f64_be(raw, 0u64)) is .Ok((diam, _p1)) {
             combat.border_updates += 1u64
-            if diam >= 0.0 { combat.border_half_size = diam * 0.5 }
+            combat.border_goes_to(diam, diam, 0.0)
         }
         return true
     }
     if pid == S2C_SET_BORDER_LERP_SIZE {
-        if (try mc_read_f64_be(raw, 0u64)) is .Ok((_old_d, p1)) {
-            if (try mc_read_f64_be(raw, p1)) is .Ok((new_d, _p2)) {
+        if (try mc_read_f64_be(raw, 0u64)) is .Ok((old_d, p1)) {
+            if (try mc_read_f64_be(raw, p1)) is .Ok((new_d, p2)) {
                 combat.border_updates += 1u64
-                if new_d >= 0.0 { combat.border_half_size = new_d * 0.5 }
+                combat.border_goes_to(old_d, new_d, if (try mc_read_varlong(raw, p2)) is .Ok((lasts, _p3)) { lasts.to_f64() } else { 0.0 })
             }
         }
         return true

@@ -4,13 +4,13 @@ on:
   workflow_dispatch: # queue.yml starts it when a merge touched what the list is made from, at most every ten minutes
 permissions:
   contents: read
-concurrency:
-  group: lists
-  cancel-in-progress: false
 jobs:
   # The totals of the whole list of what vanilla's client does (tools/client-list), on a branch of their own where HQ
   # reads them, beside the recorded score (`score` branch) and never mixed with it.
   list:
+    concurrency: # on the job: an evening takes longer than a list, and neither waits for the other
+      group: lists
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -53,8 +53,11 @@ jobs:
 
   # Which steps of an evening of survival pass (tools/playable), on a branch of their own.
   playable:
+    concurrency:
+      group: playable
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 90
     permissions:
       contents: write
     steps:
@@ -64,6 +67,25 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ hashFiles('blood-client/**', 'blood-client-runtime/**', '.github/blood-tests.sh') }}
+          restore-keys: blood-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/playable
+            ~/.mmt/game/1.21.1
+          key: playable-${{ hashFiles('blood-client/**', 'tools/playable/**', 'truth-pack/numbers/ask/**') }}
+          restore-keys: playable-
+      - run: bash .github/score-setup.sh
       - run: bun tools/playable/playable.ts --json "$RUNNER_TEMP/totals.json" --marks "$RUNNER_TEMP/marks.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
       - run: |
           commit=$(git rev-parse HEAD)
