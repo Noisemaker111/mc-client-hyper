@@ -740,6 +740,11 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let got_hp = conn.got_health
     let got_xp = conn.got_experience
     let got_armor = conn.got_armor
+    // A still frame shows a title as it stands once faded in.
+    for _ in 0i32..conn.combat.title_fade_in { conn.combat.tick_titles() }
+    let (live_title, live_subtitle, live_title_alpha) = (conn.combat.title.clone(), conn.combat.subtitle.clone(), conn.combat.title_alpha())
+    let (live_action, live_action_alpha) = (conn.combat.action_bar.clone(), conn.combat.action_bar_alpha())
+    let live_players = tab_entries(conn.player_names_by_uuid, conn.player_status_by_uuid)
     let live_chat = std.mem.take(mut conn.chat_messages)
     let rem_crack_active = conn.remote_crack_active
     let rem_crack_bx = conn.remote_crack_bx
@@ -920,6 +925,9 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let player_is_slim = upload_player_skin_from_jar(assets_path.clone(), live_uuid_hi, live_uuid_lo)
     live_container.player_slim = player_is_slim
     // The death screen keeps the hand (`GameRenderer.renderItemInHand` has no death check).
+    let holder = Holder { id: 1, x: cam.position.x.to_f64(), y: cam.position.y.to_f64() - 1.62, z: cam.position.z.to_f64(), yaw_deg: cam.to_mc_yaw_deg(), dimension: world.dimension, fishing: world.entities.get_view(world.own_bobber) is .Some(_) }
+    for _ in 0u32..100u32 { world.needles.tick(holder, if time_of_day_override >= 0i64 { time_of_day_override } else { live_time_of_day }, (0.0, 0.0, 0.0)) }
+    world.needles.show_all(mut live_container, holder, selected_slot.to_u64())
     let hand = HandMoment {
         main: live_container.hotbar_item(selected_slot), off: live_container.off_hand_item(), using: if live_using_item { 1u8 } else { 0u8 }, use_ticks: 20.0f32,
         main_raised: 1.0f32, off_raised: 1.0f32, swing: vm_swing, walk_bob_phase: 0.0f32, walk_bob_amp: 0.0f32, slim_arms: player_is_slim,
@@ -1022,6 +1030,9 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
         xp_level: live_xp_lvl,
         vehicle_hearts: live_hearts, vehicle_health: live_mount_hp, jump_bar: live_jump_bar,
         chat_lines: live_chat,
+        title: live_title, subtitle: live_subtitle, title_alpha: live_title_alpha,
+        action_bar: live_action, action_bar_alpha: live_action_alpha,
+        players: live_players,
         nameplates: live_nameplates,
         slot_tool_tiles: [],
         container: live_container,
@@ -1258,6 +1269,7 @@ priv fn run_interactive_window_client(
     let crack_has = false; let crack_bx = 0; let crack_by = 0; let crack_bz = 0; let crack_st = -1
     let anim_time_sec: f32 = 0.0f32
     let tick_accum_sec: f32 = 0.0f32
+    let needle_ticks: u32 = 0u32
     let jump_held_sec: f32 = 0.0f32
     let use_ticks: f32 = 0.0f32
     let cur_w = width
@@ -1360,7 +1372,7 @@ priv fn run_interactive_window_client(
         cam.roll_rad = conn.combat.step_hurt_tilt(dt); cam.step_sprint_fov(phys.sprinting, dt); world.items_bob_apart = true; step_entity_lerps(mut world, dt)
         ease_axolotls(mut world, anim_time_sec * 20.0f32)
         tick_accum_sec += dt
-        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true }
+        while tick_accum_sec >= 0.05f32 { tick_accum_sec -= 0.05f32; conn.combat.tick_titles(); step_dropped_items(mut world, assets.registry); world.game_time += 1i64; world.entities_dirty = true; needle_ticks += 1u32 }
         let (eff_sm, eff_jb) = conn.combat.movement_effect_mods(); phys.speed_mult = eff_sm; phys.jump_boost = eff_jb
 
         let ui_open = conn.container.is_open() || chat_input.open || paused
@@ -1496,8 +1508,14 @@ priv fn run_interactive_window_client(
 
         let active_using_item = conn.self_using_item || local_using_item
         use_ticks = if active_using_item { use_ticks + dt * 20.0f32 } else { 0.0f32 }
+        let holder = Holder { id: conn.entity_id, x: phys.feet_pos.x.to_f64(), y: phys.feet_pos.y.to_f64(), z: phys.feet_pos.z.to_f64(), yaw_deg: cam.to_mc_yaw_deg(), dimension: world.dimension, fishing: world.entities.get_view(world.own_bobber) is .Some(_) }
+        for _ in 0u32..needle_ticks {
+            let luck = (particles.engine.random.double(), particles.engine.random.double(), particles.engine.random.double())
+            world.needles.tick(holder, conn.time_of_day, luck)
+        }
+        needle_ticks = 0u32
         let hand = HandMoment {
-            main: conn.container.hotbar_item(selected_slot), off: conn.container.off_hand_item(), using: if active_using_item { 1u8 } else { 0u8 }, use_ticks,
+            main: world.needles.shown(conn.container.hotbar_item(selected_slot), holder, holder.id + SEED_RIGHT_HAND), off: world.needles.shown(conn.container.off_hand_item(), holder, holder.id + SEED_LEFT_HAND), using: if active_using_item { 1u8 } else { 0u8 }, use_ticks,
             main_raised: 1.0f32, off_raised: 1.0f32, swing: mining.swing_progress, walk_bob_phase: mining.walk_bob_phase, walk_bob_amp: mining.walk_bob_amp, slim_arms: conn.container.player_slim,
         }
         let _ = upload_hand(cam, mut world, assets.registry, mut hand)
@@ -1546,6 +1564,7 @@ priv fn run_interactive_window_client(
         let (vig_sl, vig_bl) = world.get_light(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y), floor_f32_to_i32(cam.position.z))
         let vig_amb = if world.dimension == DIM_NETHER { 0.1f32 } else { 0.0f32 }
         let hud = hud_state_from_play(conn, world, cur_w, cur_h, selected_slot)
+        world.needles.show_all(mut hud.container, holder, selected_slot.to_u64())
         hud.fps = display_fps
         hud.held_name_alpha = held_name_alpha
         hud.pos_x = phys.feet_pos.x; hud.pos_y = phys.feet_pos.y; hud.pos_z = phys.feet_pos.z

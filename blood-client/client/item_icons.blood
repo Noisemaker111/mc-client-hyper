@@ -177,8 +177,10 @@ priv fn lambert(n: math.Vec3, x: f32, y: f32, z: f32) -> f32 {
     if d > 0.0f32 { d } else { 0.0f32 }
 }
 
-/// Into how many strips each way a face is cut before the faces of an icon are sorted.
+/// Into how many strips each way a face is cut before the faces of an icon are sorted: a block entity's long thin
+/// boxes, a banner's pole and cloth, need them finer.
 priv const ICON_PARTS: u64 = 4u64
+priv const ICON_PARTS_ENTITY: u64 = 8u64
 
 /// The normal the quad at `b` is lit by: the side a block's face counts as, or how an entity's lies.
 priv fn icon_normal(model: Vec<Vertex>, b: u64, pose: Pose4) -> math.Vec3 {
@@ -255,8 +257,7 @@ priv fn between(q: [Vertex; 4], s: f32, t: f32) -> Vertex {
 
 /// A slot has no depth buffer, so faces are painted farthest first; cut small, two that cross or reach past each other
 /// sort part by part. Each piece samples its own share of the texture, so tile coordinates are made atlas ones first.
-priv fn cut_small(model: Vec<Vertex>) -> Vec<Vertex> {
-    let parts = ICON_PARTS
+priv fn cut_small(model: Vec<Vertex>, parts: u64) -> Vec<Vertex> {
     let step = 1.0f32 / parts.to_f32()
     let out: Vec<Vertex> = Vec.with_capacity(model.len() * parts * parts)
     for q in 0u64..(model.len() / 4u64) {
@@ -298,12 +299,13 @@ pub fn BakedRegistry.bake_item_icons(mut reg: BakedRegistry) {
             let _ = emit_item_shape(mut verts, mut inds, item_icon_pose(reg.looks[id].gui), item, id, 255u8, 0u8, reg)
             let pose = item_icon_pose(reg.looks[id].gui)
             let cut = verts.len() > 24u64
+            let parts = if reg.model_for_state(reg.looks[id].state).shape_kind == SHAPE_BLOCK_ENTITY { ICON_PARTS_ENTITY } else { ICON_PARTS }
             let normals: Vec<math.Vec3> = Vec.new()
             for q in 0u64..(verts.len() / 4u64) {
                 let n = icon_normal(verts, q * 4u64, pose)
-                for _ in 0u64..(if cut { ICON_PARTS * ICON_PARTS } else { 1u64 }) { normals.push(n) }
+                for _ in 0u64..(if cut { parts * parts } else { 1u64 }) { normals.push(n) }
             }
-            icon = flatten(if cut { cut_small(verts) } else { verts }, normals, reg.item_front_lit[id])
+            icon = flatten(if cut { cut_small(verts, parts) } else { verts }, normals, reg.item_front_lit[id])
         }
         reg.item_icons.push(move icon)
     }
