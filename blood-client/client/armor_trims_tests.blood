@@ -1,0 +1,40 @@
+namespace voxel_client
+
+priv const TRIM_ATLAS: str = "{\"sources\":[{\"type\":\"paletted_permutations\",\"textures\":[\"trims/models/armor/coast\"],\"palette_key\":\"trims/color_palettes/key\",\"permutations\":{\"gold\":\"trims/color_palettes/gold\"}}]}"
+priv const PACK_ATLAS: str = "{\"sources\":[{\"type\":\"minecraft:paletted_permutations\",\"textures\":[\"a_pack:trims/models/armor/wave\"],\"palette_key\":\"trims/color_palettes/key\",\"permutations\":{\"gold_darker\":\"a_pack:trims/color_palettes/dark\"}}]}"
+
+test "a trim is its pattern in its material's colours, darker on armour of the same, and a pack's atlas adds to the game's" {
+    let base = zip.Archive.new()
+    let _ = try base.put("assets/minecraft/atlases/armor_trims.json", std.bytes.of_str(TRIM_ATLAS), .Stored)
+    let _ = try base.put("assets/minecraft/textures/trims/models/armor/coast.png", make_test_png(64u32, 32u32, 10u8, 10u8, 10u8, 255u8).view_of(), .Stored)
+    let _ = try base.put("assets/minecraft/textures/trims/color_palettes/key.png", make_test_png(8u32, 1u32, 10u8, 10u8, 10u8, 255u8).view_of(), .Stored)
+    let _ = try base.put("assets/minecraft/textures/trims/color_palettes/gold.png", make_test_png(8u32, 1u32, 222u8, 177u8, 45u8, 255u8).view_of(), .Stored)
+    let pack = zip.Archive.new()
+    let _ = try pack.put("pack.mcmeta", std.bytes.of_str("{\"pack\":{\"pack_format\":34,\"description\":\"a\"}}"), .Stored)
+    let _ = try pack.put("assets/minecraft/atlases/armor_trims.json", std.bytes.of_str(PACK_ATLAS), .Stored)
+    let _ = try pack.put("assets/a_pack/textures/trims/models/armor/wave.png", make_test_png(64u32, 32u32, 10u8, 10u8, 10u8, 255u8).view_of(), .Stored)
+    let _ = try pack.put("assets/a_pack/textures/trims/color_palettes/dark.png", make_test_png(8u32, 1u32, 90u8, 60u8, 5u8, 255u8).view_of(), .Stored)
+    let whole = stacked_packs(base.to_bytes().view_of(), [pack.to_bytes()]) ?? []
+    let .Ok(jar) = try zip.Archive.from_bytes_with(whole.view_of(), jar_zip_options()) else { assert false; return }
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let reg = make_minimal_physics_registry()
+    reg.worn_trims = load_recoloured(jar, jar_zip_options(), mut scratch, mut buf, "armor_trims")
+    assert reg.worn_trims.len() == 2u64
+    let gold = NbtTag { names: ["asset_name", "item_model_index", "override_armor_materials"], items: [NbtTag { text: "gold" }, NbtTag { number: 0.6 }, NbtTag { names: ["minecraft:gold"], items: [NbtTag { text: "gold_darker" }] }] }
+    let held: Map<str, Vec<RegistryEntry>> = Map.new()
+    held.insert("minecraft:trim_material", [RegistryEntry { name: "minecraft:gold", data: gold }])
+    held.insert("minecraft:trim_pattern", [
+        RegistryEntry { name: "minecraft:coast", data: NbtTag { names: ["asset_id"], items: [NbtTag { text: "minecraft:coast" }] } },
+        RegistryEntry { name: "a_pack:wave", data: NbtTag { names: ["asset_id"], items: [NbtTag { text: "a_pack:wave" }] } },
+    ])
+    reg.learn_trims(held)
+    let (coast, wave) = (0x0101u16, 0x0201u16)
+    assert reg.trim_picture(coast, 3u32, true) == "trims/models/armor/coast_leggings_gold"
+    assert reg.trim_picture(wave, 5u32, false) == "a_pack:trims/models/armor/wave_gold_darker"
+    let .Some(plain) = recoloured_picture(reg.worn_trims.view_of(), reg.trim_picture(coast, 3u32, false)) else { assert false; return }
+    assert plain.pixels[0u64] == 222u8 && plain.pixels[2u64] == 45u8 && plain.pixels[3u64] == 255u8
+    let .Some(dark) = recoloured_picture(reg.worn_trims.view_of(), reg.trim_picture(wave, 5u32, false)) else { assert false; return }
+    assert dark.pixels[0u64] == 90u8
+    assert recoloured_picture(reg.worn_trims.view_of(), "trims/models/armor/coast_lapis") is .None
+}
