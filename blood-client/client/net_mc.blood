@@ -1728,6 +1728,8 @@ priv fn skip_slot_data_component_1211(buf: [u8], pos: u64, comp_id: i32, depth: 
     .None
 }
 
+priv const ITEM_ID_FIREWORK_ROCKET: i32 = 1_112
+
 priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (ContainerSlotItem, u64) fails { NetError } {
     let (count, p1) = mc_read_varint(buf, pos)?
     if count <= 0 {
@@ -1741,9 +1743,17 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
     }
     let has_ench = false
     let potion: i32 = 0
+    let charged: u8 = 0u8
     for _ in 0u64..add_c.to_u64() {
         let (comp_id, c1) = mc_read_varint(buf, cur)?
         if comp_id == 9 { has_ench = true }
+        if comp_id == 29 {
+            let (loaded, q1) = mc_read_varint(buf, c1)?
+            if loaded > 0 && depth < 4u32 {
+                let (first, _q2) = mc_read_wire_slot_1211_depth(buf, q1, depth + 1u32)?
+                charged = if first.item_id == ITEM_ID_FIREWORK_ROCKET { 2u8 } else { 1u8 }
+            }
+        }
         if comp_id == 31 && c1 < buf.len() && buf[c1] != 0u8 {
             let (pid, _end) = mc_read_varint(buf, c1 + 1u64)?
             potion = pid + 1
@@ -1757,7 +1767,7 @@ priv fn mc_read_wire_slot_1211_depth(buf: [u8], pos: u64, depth: u32) -> (Contai
         let (_rem_id, c1) = mc_read_varint(buf, cur)?
         cur = c1
     }
-    (ContainerSlotItem { item_id, count, enchanted: has_ench, potion }, cur)
+    (ContainerSlotItem { item_id, count, enchanted: has_ench, potion, charged }, cur)
 }
 
 /// Decodes one Vanilla 1.21.1 `Slot` wire entry (`count: VarInt`; if `> 0`: `item_id`, `add_c`, `rem_c`, patches).

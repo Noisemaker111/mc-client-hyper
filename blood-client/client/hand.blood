@@ -27,6 +27,235 @@ pub fn held_item_kind(item: ContainerSlotItem, reg: BakedRegistry) -> Option<Hel
     .None
 }
 
+/// `UseAnim`, what using an item looks like.
+pub const USE_NONE: u8 = 0u8
+pub const USE_EAT: u8 = 1u8
+pub const USE_DRINK: u8 = 2u8
+pub const USE_BLOCK: u8 = 3u8
+pub const USE_BOW: u8 = 4u8
+pub const USE_SPEAR: u8 = 5u8
+pub const USE_CROSSBOW: u8 = 6u8
+pub const USE_SPYGLASS: u8 = 7u8
+pub const USE_HORN: u8 = 8u8
+pub const USE_BRUSH: u8 = 9u8
+
+priv const FOODS: str = " apple baked_potato beef beetroot beetroot_soup bread carrot chicken chorus_fruit cod cooked_beef cooked_chicken cooked_cod cooked_mutton cooked_porkchop cooked_rabbit cooked_salmon cookie enchanted_golden_apple golden_apple golden_carrot melon_slice mushroom_stew mutton poisonous_potato porkchop potato pufferfish pumpkin_pie rabbit rabbit_stew rotten_flesh salmon spider_eye suspicious_stew sweet_berries glow_berries tropical_fish "
+
+/// An item's use animation and how many ticks a use lasts.
+/// @derived net/minecraft/world/item/Item.getUseAnimation & getUseDuration
+pub fn item_use_of(name: str) -> (u8, u32) {
+    if name == "bow" { return (USE_BOW, 72_000u32) }
+    if name == "crossbow" { return (USE_CROSSBOW, 28u32) }
+    if name == "trident" { return (USE_SPEAR, 72_000u32) }
+    if name == "shield" { return (USE_BLOCK, 72_000u32) }
+    if name == "spyglass" { return (USE_SPYGLASS, 1_200u32) }
+    if name == "goat_horn" { return (USE_HORN, 140u32) }
+    if name == "brush" { return (USE_BRUSH, 200u32) }
+    if name == "potion" || name == "milk_bucket" || name == "ominous_bottle" { return (USE_DRINK, 32u32) }
+    if name == "honey_bottle" { return (USE_DRINK, 40u32) }
+    if name == "dried_kelp" { return (USE_EAT, 16u32) }
+    if FOODS.contains(" ${name} ") { return (USE_EAT, 32u32) }
+    (USE_NONE, 0u32)
+}
+
+priv fn use_of(reg: BakedRegistry, item: ContainerSlotItem) -> (u8, u32) {
+    if item.is_empty() || item.item_id.to_u64() >= reg.item_uses.len() { return (USE_NONE, 0u32) }
+    reg.item_uses[item.item_id.to_u64()]
+}
+
+priv fn radians_of(d: f32) -> f32 { d * 0.0174532925f32 }
+
+/// Both hands and what is in them, in world space around the camera.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderHandsWithItems & net/minecraft/client/renderer/ItemInHandRenderer.evaluateWhichHandsToRender
+pub fn build_hand_mesh(cam: Camera, hand: HandMoment, sky8: u8, blk8: u8, reg: BakedRegistry) -> ChunkMesh {
+    let vm = ChunkMesh.empty()
+    let (main_use, _) = use_of(reg, hand.main)
+    let (off_use, _) = use_of(reg, hand.off)
+    let used_use = if hand.using == 1u8 { main_use } else if hand.using == 2u8 { off_use } else { USE_NONE }
+    // Nothing is drawn of hands that look through a spyglass.
+    if used_use == USE_SPYGLASS { return vm }
+    let draws_main = true
+    let draws_off = true
+    // A bow being drawn and a crossbow take both hands.
+    if main_use == USE_BOW || main_use == USE_CROSSBOW || off_use == USE_BOW || off_use == USE_CROSSBOW {
+        if used_use == USE_BOW || used_use == USE_CROSSBOW {
+            draws_main = hand.using == 1u8
+            draws_off = hand.using == 2u8
+        } else if hand.using != 2u8 && (if hand.using == 1u8 { is_loaded_crossbow(off_use, hand.off) } else { is_loaded_crossbow(main_use, hand.main) }) {
+            draws_off = false
+        }
+    }
+    if draws_main { draw_hand(mut vm, cam, hand, false, sky8, blk8, reg) }
+    if draws_off { draw_hand(mut vm, cam, hand, true, sky8, blk8, reg) }
+    vm
+}
+
+priv fn is_loaded_crossbow(anim: u8, item: ContainerSlotItem) -> bool {
+    anim == USE_CROSSBOW && item.charged != 0u8
+}
+
+/// One hand: its arm when the main hand is empty, else its item where the arm would hold it.
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderArmWithItem
+priv fn draw_hand(mut vm: ChunkMesh, cam: Camera, hand: HandMoment, left: bool, sky8: u8, blk8: u8, reg: BakedRegistry) {
+    let item = if left { hand.off } else { hand.main }
+    let raised = if left { hand.off_raised } else { hand.main_raised }
+    let swing = if left { 0.0f32 } else if hand.swing < 0.0f32 { 0.0f32 } else if hand.swing > 1.0f32 { 1.0f32 } else { hand.swing }
+    if item.is_empty() {
+        if left { return }
+        let first = vm.vertices.len()
+        let arm = build_first_person_right_arm_mesh_ex(cam, hand.walk_bob_phase, hand.walk_bob_amp, swing, sky8, blk8, hand.slim_arms)
+        append_mesh(mut vm, arm)
+        sink(mut vm, first, cam, raised)
+        return
+    }
+    let (anim, duration) = use_of(reg, item)
+    let using = hand.using == (if left { 2u8 } else { 1u8 }) && hand.use_ticks < duration.to_f32()
+    let ticks = hand.use_ticks
+    let i: f32 = if left { -1.0f32 } else { 1.0f32 }
+    let pose = apply_walk_bob_offset(Pose4.from_camera(cam), hand.walk_bob_phase, hand.walk_bob_amp)
+    let arm = Pose4.translation(i * 0.56f32, -0.52f32 - 0.6f32 * (1.0f32 - raised), -0.72f32)
+    let pi: f32 = 3.14159265f32
+    let root = std.f32.sqrt(swing)
+    if using && anim == USE_CROSSBOW {
+        let f = ticks / 25.0f32
+        let full = if f > 1.0f32 { 1.0f32 } else { f }
+        pose = pose.mul(arm).mul(Pose4.translation(i * -0.4785682f32, -0.094387f32, 0.05731531f32))
+            .mul(Pose4.rot_x(radians_of(-11.935f32))).mul(Pose4.rot_y(radians_of(i * 65.3f32))).mul(Pose4.rot_z(radians_of(i * -9.785f32)))
+        pose = drawn_back(pose, ticks, full, 0.04f32).mul(Pose4.rot_y(radians_of(i * -45.0f32)))
+    } else if using {
+        if anim == USE_EAT || anim == USE_DRINK {
+            pose = eating(pose, i, ticks, duration.to_f32()).mul(arm)
+        } else if anim == USE_BOW {
+            let f = ticks / 20.0f32
+            let pulled = (f * f + f * 2.0f32) / 3.0f32
+            pose = pose.mul(arm).mul(Pose4.translation(i * -0.2785682f32, 0.18344387f32, 0.15731531f32))
+                .mul(Pose4.rot_x(radians_of(-13.935f32))).mul(Pose4.rot_y(radians_of(i * 35.3f32))).mul(Pose4.rot_z(radians_of(i * -9.785f32)))
+            pose = drawn_back(pose, ticks, if pulled > 1.0f32 { 1.0f32 } else { pulled }, 0.04f32).mul(Pose4.rot_y(radians_of(i * -45.0f32)))
+        } else if anim == USE_SPEAR {
+            let f = ticks / 10.0f32
+            pose = pose.mul(arm).mul(Pose4.translation(i * -0.5f32, 0.7f32, 0.1f32))
+                .mul(Pose4.rot_x(radians_of(-55.0f32))).mul(Pose4.rot_y(radians_of(i * 35.3f32))).mul(Pose4.rot_z(radians_of(i * -9.785f32)))
+            pose = drawn_back(pose, ticks, if f > 1.0f32 { 1.0f32 } else { f }, 0.2f32).mul(Pose4.rot_y(radians_of(i * -45.0f32)))
+        } else if anim == USE_BRUSH {
+            pose = brushing(pose.mul(arm), left, ticks, duration.to_f32())
+        } else {
+            pose = pose.mul(arm)
+        }
+    } else {
+        pose = pose.mul(Pose4.translation(i * -0.4f32 * std.f32.sin(root * pi), 0.2f32 * std.f32.sin(root * pi * 2.0f32), -0.2f32 * std.f32.sin(swing * pi)))
+            .mul(arm)
+        let lean = std.f32.sin(swing * swing * pi)
+        let turn = std.f32.sin(root * pi)
+        pose = pose.mul(Pose4.rot_y(radians_of(i * (45.0f32 - lean * 20.0f32)))).mul(Pose4.rot_z(radians_of(i * turn * -20.0f32)))
+            .mul(Pose4.rot_x(radians_of(turn * -80.0f32))).mul(Pose4.rot_y(radians_of(i * -45.0f32)))
+        if anim == USE_CROSSBOW && item.charged != 0u8 && swing < 0.001f32 && !left {
+            pose = pose.mul(Pose4.translation(i * -0.641864f32, 0.0f32, 0.0f32)).mul(Pose4.rot_y(radians_of(i * 10.0f32)))
+        }
+    }
+    let first = vm.vertices.len()
+    draw_item_in_hand(mut vm, pose, item, anim, using, ticks, left, sky8, blk8, reg)
+    for v in first..vm.vertices.len() { vm.vertices[v].packed_meta = vm.vertices[v].packed_meta | 128u32 }
+}
+
+/// The tremble and stretch of a bow, trident or crossbow drawn `full` of the way.
+priv fn drawn_back(pose: Pose4, ticks: f32, full: f32, back: f32) -> Pose4 {
+    let p = pose
+    if full > 0.1f32 {
+        p = p.mul(Pose4.translation(0.0f32, std.f32.sin((ticks - 0.1f32) * 1.3f32) * (full - 0.1f32) * 0.004f32, 0.0f32))
+    }
+    p.mul(Pose4.translation(0.0f32, 0.0f32, full * back)).mul(Pose4.scaling(1.0f32, 1.0f32, 1.0f32 + full * 0.2f32))
+}
+
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.applyEatTransform
+priv fn eating(pose: Pose4, i: f32, ticks: f32, duration: f32) -> Pose4 {
+    let left_ticks = duration - ticks
+    let share = left_ticks / duration
+    let p = pose
+    if share < 0.8f32 {
+        let bob = std.f32.cos(left_ticks / 4.0f32 * 3.14159265f32) * 0.1f32
+        p = p.mul(Pose4.translation(0.0f32, if bob < 0.0f32 { -bob } else { bob }, 0.0f32))
+    }
+    let power = 1.0f32
+    for _ in 0u32..27u32 { power = power * share }
+    let h = 1.0f32 - power
+    p.mul(Pose4.translation(h * 0.6f32 * i, h * -0.5f32, 0.0f32))
+        .mul(Pose4.rot_y(radians_of(i * h * 90.0f32))).mul(Pose4.rot_x(radians_of(h * 10.0f32))).mul(Pose4.rot_z(radians_of(i * h * 30.0f32)))
+}
+
+/// @derived net/minecraft/client/renderer/ItemInHandRenderer.applyBrushTransform
+priv fn brushing(pose: Pose4, left: bool, ticks: f32, duration: f32) -> Pose4 {
+    let left_ticks = (duration - ticks).to_u32()
+    let phase = 1.0f32 - (left_ticks % 10u32).to_f32() / 10.0f32
+    let sweep = -15.0f32 + 75.0f32 * std.f32.cos(phase * 2.0f32 * 3.14159265f32)
+    if !left {
+        return pose.mul(Pose4.translation(-0.25f32, 0.22f32, 0.35f32)).mul(Pose4.rot_x(radians_of(-80.0f32)))
+            .mul(Pose4.rot_y(radians_of(90.0f32))).mul(Pose4.rot_x(radians_of(sweep)))
+    }
+    pose.mul(Pose4.translation(0.1f32, 0.83f32, 0.35f32)).mul(Pose4.rot_x(radians_of(-80.0f32))).mul(Pose4.rot_y(radians_of(-90.0f32)))
+        .mul(Pose4.rot_x(radians_of(sweep))).mul(Pose4.translation(-0.3f32, 0.22f32, 0.35f32))
+}
+
+/// The picture a bow or crossbow shows while drawn or loaded; 0 for its plain one.
+/// @derived net/minecraft/client/renderer/item/ItemProperties
+priv fn override_tile(reg: BakedRegistry, item: ContainerSlotItem, anim: u8, using: bool, ticks: f32) -> u32 {
+    if reg.pull_tiles.len() < 8u64 { return 0u32 }
+    if anim == USE_BOW && using {
+        let pull = ticks / 20.0f32
+        return reg.pull_tiles[if pull >= 0.9f32 { 2u64 } else if pull >= 0.65f32 { 1u64 } else { 0u64 }]
+    }
+    if anim != USE_CROSSBOW { return 0u32 }
+    if using {
+        let pull = ticks / 25.0f32
+        return reg.pull_tiles[if pull >= 1.0f32 { 5u64 } else if pull >= 0.58f32 { 4u64 } else { 3u64 }]
+    }
+    if item.charged == 2u8 { reg.pull_tiles[7u64] } else if item.charged == 1u8 { reg.pull_tiles[6u64] } else { reg.tile_crossbow_empty }
+}
+
+/// The item under its model's first-person display transform for this hand.
+/// @derived net/minecraft/client/renderer/entity/ItemRenderer.render & net/minecraft/client/renderer/block/model/ItemTransform.apply
+priv fn draw_item_in_hand(
+    mut vm: ChunkMesh, pose: Pose4, item: ContainerSlotItem, anim: u8, using: bool, ticks: f32, left: bool,
+    sky8: u8, blk8: u8, reg: BakedRegistry,
+) {
+    let side: u64 = if left { 1u64 } else { 0u64 }
+    let at = item.item_id.to_u64() * 2u64 + side
+    let disp = if anim == USE_BLOCK && using && reg.blocking_hands.len() > side {
+        reg.blocking_hands[side]
+    } else if at < reg.item_hands.len() {
+        reg.item_hands[at]
+    } else {
+        ItemDisplayTransform.identity()
+    }
+    if left { disp.tx = -disp.tx; disp.rot_y = -disp.rot_y; disp.rot_z = -disp.rot_z }
+    let placed = pose.apply_item_transform(disp).mul(Pose4.translation(-0.5f32, -0.5f32, -0.5f32))
+    if item.item_id == ITEM_ID_SHIELD {
+        vm.greedy_quads += emit_shield(mut vm.vertices, mut vm.indices, placed, sky8, blk8)
+        return
+    }
+    let (tile, block) = reg.stack_visual(item)
+    let shown = override_tile(reg, item, anim, using, ticks)
+    let flat = if shown != 0u32 { shown } else { tile }
+    if flat != 0u32 {
+        vm.greedy_quads += emit_item_model_generator_mesh(placed, flat, sky8, blk8, reg, mut vm.vertices, mut vm.indices)
+        return
+    }
+    let state = reg.resolve_item_state((40_000 + item.item_id).to_u16())
+    if state == STATE_AIR || (block == 0u16 && state == 0u16) { return }
+    if reg.model_for_state(state).shape_kind == SHAPE_BLOCK_ENTITY {
+        vm.greedy_quads += emit_item_block_entity(mut vm.vertices, mut vm.indices, state, placed, sky8, blk8)
+        return
+    }
+    vm.greedy_quads += append_posed_block_model(mut vm.vertices, mut vm.indices, reg, state, placed, sky8, blk8)
+}
+
+priv fn append_mesh(mut vm: ChunkMesh, part: ChunkMesh) {
+    let base = vm.vertices.len().to_u32()
+    for i in 0u64..part.vertices.len() { vm.vertices.push(part.vertices[i]) }
+    for i in 0u64..part.indices.len() { vm.indices.push(part.indices[i] + base) }
+    vm.greedy_quads += part.greedy_quads
+    vm.raw_exposed_faces += part.raw_exposed_faces
+}
+
 /// @derived net/minecraft/client/renderer/ItemInHandRenderer.applyItemArmTransform
 priv fn sink(mut vm: ChunkMesh, from: u64, cam: Camera, raised: f32) {
     if raised >= 1.0f32 { return }
@@ -36,32 +265,4 @@ priv fn sink(mut vm: ChunkMesh, from: u64, cam: Camera, raised: f32) {
         vm.vertices[i].y += down.y
         vm.vertices[i].z += down.z
     }
-}
-
-/// Both hands and what is in them, in world space around the camera.
-/// @derived net/minecraft/client/renderer/ItemInHandRenderer.renderHandsWithItems & net/minecraft/client/renderer/ItemInHandRenderer.evaluateWhichHandsToRender
-pub fn build_hand_mesh(cam: Camera, hand: HandMoment, sky8: u8, blk8: u8, reg: BakedRegistry) -> ChunkMesh {
-    let main = hand.main.item_id
-    // Nothing is drawn of a hand that looks through a spyglass.
-    if hand.using != 0u8 && main == ITEM_ID_SPYGLASS { return ChunkMesh.empty() }
-    let vm = if main == ITEM_ID_SHIELD {
-        ChunkMesh.empty()
-    } else if held_item_kind(hand.main, reg) is .Some(item) {
-        build_held_viewmodel_mesh_ex(cam, item, hand.walk_bob_phase, hand.walk_bob_amp, hand.swing, sky8, blk8, reg, hand.using != 0u8)
-    } else {
-        build_first_person_right_arm_mesh_ex(cam, hand.walk_bob_phase, hand.walk_bob_amp, hand.swing, sky8, blk8, hand.slim_arms)
-    }
-    if main == ITEM_ID_SHIELD { append_first_person_mainhand_shield(mut vm, cam, hand.using != 0u8, sky8, blk8) }
-    sink(mut vm, 0u64, cam, hand.main_raised)
-    let main_corners = vm.vertices.len()
-    // A bow being drawn and a crossbow take both hands.
-    if main == ITEM_ID_CROSSBOW || (hand.using != 0u8 && main == ITEM_ID_BOW.to_i32()) { return vm }
-    if hand.off.item_id == ITEM_ID_SHIELD {
-        append_first_person_offhand_shield(mut vm, cam, sky8, blk8)
-    } else if !hand.off.is_empty() {
-        let (tile, _) = reg.item_visual(hand.off.item_id)
-        if tile > 0u32 { append_first_person_offhand_tool(mut vm, cam, tile, sky8, blk8, reg) }
-    }
-    sink(mut vm, main_corners, cam, hand.off_raised)
-    vm
 }

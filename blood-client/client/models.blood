@@ -253,6 +253,13 @@ pub struct BakedRegistry {
     pub item_blocks: Vec<u16> = []
     /// The single textures, each with its tint, of a tile stacked from several: in the world every layer is its own shape.
     pub tile_layers: Map<u32, Vec<(u32, u32)>> = Map.new()
+    /// By item: its right and left hand's first-person display transforms, and the shield's while it blocks.
+    pub item_hands: Vec<ItemDisplayTransform> = []
+    pub blocking_hands: Vec<ItemDisplayTransform> = []
+    /// By item: `UseAnim` and the ticks a use lasts.
+    pub item_uses: Vec<(u8, u32)> = []
+    /// A bow drawn (three), a crossbow drawn (three), and loaded with an arrow or a rocket.
+    pub pull_tiles: Vec<u32> = []
     /// By item: its model's `ground` display transform.
     pub item_grounds: Vec<ItemDisplayTransform> = []
     /// Filled bottles by brew: `BREW_COUNT` tiles for the potion, then the splash, then the lingering one.
@@ -5012,6 +5019,26 @@ priv fn stack_item_layers(mut packer: DynamicAtlasPacker, layers: [u32], tint: (
     tile
 }
 
+/// A model chain's first-person transform for one hand; a file that names only the right hand gives it to both.
+/// @derived net/minecraft/client/renderer/block/model/ItemTransforms$Deserializer
+priv fn inherited_hand_transform(
+    archive: zip.Archive, opts: zip.Options, mut scratch: zip.DecodeScratch, mut raw_buf: Vec<u8>,
+    mut cache: Map<str, RawModel>, model: str, left: bool,
+) -> ItemDisplayTransform {
+    let found = ItemDisplayTransform.identity()
+    let cur = model.clone()
+    for _ in 0u64..12u64 {
+        let path = "assets/minecraft/models/${cur}.json"
+        if left { found = parse_jar_display_transform(archive, opts, mut scratch, mut raw_buf, path.clone(), "firstperson_lefthand") }
+        if !found.loaded { found = parse_jar_display_transform(archive, opts, mut scratch, mut raw_buf, path, "firstperson_righthand") }
+        if found.loaded { break }
+        let .Some(rm) = raw_model_load_cached(archive, opts, mut scratch, mut raw_buf, mut cache, cur) else { break }
+        if rm.parent.is_empty() || rm.parent.starts_with("builtin/") { break }
+        cur = rm.parent.clone()
+    }
+    found
+}
+
 /// Fills `reg.item_tiles` / `reg.item_blocks` for every item from its `client.jar` model: a chain ending in
 /// `builtin/generated` is its `layerN` textures, anything else is drawn as the same-named block.
 /// @derived net/minecraft/client/resources/model/ModelBakery.loadItemModelAndDependencies
@@ -5112,6 +5139,18 @@ pub fn bake_item_visuals(
             cur = rm.parent.clone()
         }
         reg.item_grounds.push(ground)
+        reg.item_uses.push(item_use_of(names[id]))
+        for side in 0u32..2u32 {
+            reg.item_hands.push(inherited_hand_transform(archive, opts, mut scratch, mut raw_buf, mut cache, "item/${names[id]}", side == 1u32))
+        }
+    }
+    for side in 0u32..2u32 {
+        reg.blocking_hands.push(inherited_hand_transform(archive, opts, mut scratch, mut raw_buf, mut cache, "item/shield_blocking", side == 1u32))
+    }
+    let pulls: [str; 8] = ["item/bow_pulling_0", "item/bow_pulling_1", "item/bow_pulling_2", "item/crossbow_pulling_0", "item/crossbow_pulling_1", "item/crossbow_pulling_2", "item/crossbow_arrow", "item/crossbow_firework"]
+    for i in 0u64..8u64 {
+        let (tile, _pc, _pt) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, pulls[i])
+        reg.pull_tiles.push(if tile == TILE_MISSING { 0u32 } else { tile })
     }
     let (overlay, _oc, _ot) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "item/potion_overlay")
     let (standby, _sc, _st) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "item/crossbow_standby")
