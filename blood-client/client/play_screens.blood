@@ -769,6 +769,8 @@ pub struct MultiplayerPickerState {
     pub servers: Vec<SavedServerEntry>
     pub selected_idx: u64
     pub direct_addr: str
+    /// What each server has said of itself, in the list's order.
+    pub says: Vec<str> = []
 }
 
 /// Loads saved server entries from `.minecraft/servers.dat` (`ServerList::load`).
@@ -803,7 +805,8 @@ pub fn MultiplayerPickerState.format_hud_lines(p: MultiplayerPickerState) -> Vec
     let lines: Vec<str> = []
     for i in 0u64..p.servers.len() {
         let mark = if i == p.selected_idx { "> " } else { "  " }
-        lines.push("${mark}${i + 1u64}. ${p.servers[i].name} (${p.servers[i].addr})")
+        let said = if i < p.says.len() { "  ${p.says[i]}" } else { "" }
+        lines.push("${mark}${i + 1u64}. ${p.servers[i].name} (${p.servers[i].addr})${said}")
     }
     lines
 }
@@ -934,9 +937,21 @@ priv fn emit_beast_items(
 /// (`JoinMultiplayerScreen`), backed by `.minecraft/servers.dat` and direct-connect typing.
 /// @derived net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen
 pub fn run_multiplayer_picker_screen(assets: LoadedVanillaAssets, width: u32, height: u32) -> Option<(str, u16)>
-    needs { std.sys.Env, std.sys.Fs, WgpuHost, Win32Host }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, WgpuHost, Win32Host }
+{
+    let asked: Vec<McClientConn> = []
+    let picked = pick_server(assets, width, height, mut asked)
+    for conn in move asked { conn.close() }
+    picked
+}
+
+priv fn pick_server(assets: LoadedVanillaAssets, width: u32, height: u32, mut asked: Vec<McClientConn>) -> Option<(str, u16)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, WgpuHost, Win32Host }
 {
     let picker = MultiplayerPickerState { servers: discover_saved_servers(), selected_idx: 0u64, direct_addr: "" }
+    // Every saved server is asked about itself as the list opens, one a frame.
+    let asked_at: Vec<u64> = []
+    let nowhere = VoxelWorld.new()
     let chat_in = ChatInputState.new()
     let cam = Camera.from_angles(math.Vec3.new(0.0f32, 80.0f32, 0.0f32), 0.0f32, -0.15f32, width, height)
     let noon = SkyMoment.clear_noon()
@@ -958,6 +973,18 @@ pub fn run_multiplayer_picker_screen(assets: LoadedVanillaAssets, width: u32, he
             picker.selected_idx = (st.hotbar_key - 1u32).to_u64()
         }
         if !chat_in.open && (st.up || st.lmb_clicked) { return .Some(picker.selected_target()) }
+        if picker.says.len() < picker.servers.len() {
+            let at = picker.says.len()
+            let (host, port) = parse_server_address(picker.servers[at].addr)
+            picker.says.push(status_line(.None, -1i64, false))
+            if (try McClientConn.look(host, port)) is .Ok(conn) { asked.push(move conn); asked_at.push(at) }
+            else { picker.says[at] = status_line(.None, -1i64, true) }
+        }
+        for i in 0u64..asked.len() {
+            if asked[i].ping_answered || asked[i].phase == ClientPhase.Disconnected { continue }
+            let alive = asked[i].poll_step(mut nowhere, 0u64)
+            picker.says[asked_at[i]] = status_line(asked[i].server_says, asked[i].ping_ms, !alive)
+        }
         let hs = HudState {
             width: cur_w, height: cur_h, selected_slot: 0u32, fps: 60i64,
             pos_x: 0.0f32, pos_y: 80.0f32, pos_z: 0.0f32, visible_chunks: 0u64, loaded_chunks: 0u64,

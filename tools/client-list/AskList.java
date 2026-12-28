@@ -86,7 +86,8 @@ public class AskList {
         "sends play/cookie_response",
         "sends handshake/intention");
     /** What the sends family has the client's own senders say, to compare with vanilla's bytes. */
-    static final Set<String> SAID = Set.of("sends play/container_slot_state_changed",
+    static final Set<String> SAID = Set.of("sends status/status_request", "sends status/ping_request",
+        "sends play/container_slot_state_changed",
         "sends play/configuration_acknowledged",
         "sends play/client_information",
         "sends play/move_player_pos",
@@ -118,7 +119,8 @@ public class AskList {
         "sends play/use_item",
         "sends play/use_item_on");
     /** What the handles family has the client's own handler take in, to compare with what vanilla's listener leaves. */
-    static final Set<String> HANDLED = Set.of("handles play/sound",
+    static final Set<String> HANDLED = Set.of("handles status/status_response", "handles status/pong_response",
+        "handles play/sound",
         "handles play/sound_entity",
         "handles play/stop_sound",
         "handles play/player_look_at",
