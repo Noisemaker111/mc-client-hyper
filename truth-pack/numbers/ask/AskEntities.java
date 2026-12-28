@@ -63,7 +63,13 @@ final class Stage extends ClientLevel {
         super(c, data, Level.OVERWORLD, dimension, 8, 8, () -> InactiveProfiler.INSTANCE, Vanilla.blank(LevelRenderer.class), false, 0L);
     }
 
-    @Override public BlockState getBlockState(BlockPos p) { return Blocks.AIR.defaultBlockState(); }
+    /** The one block that stands in it, when a block entity is asked about. */
+    static final BlockPos AT = new BlockPos(8, 65, 8);
+    BlockState block = Blocks.AIR.defaultBlockState();
+    net.minecraft.world.level.block.entity.BlockEntity held;
+
+    @Override public BlockState getBlockState(BlockPos p) { return p.equals(AT) ? block : Blocks.AIR.defaultBlockState(); }
+    @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos p) { return p.equals(AT) ? held : null; }
     @Override public FluidState getFluidState(BlockPos p) { return Fluids.EMPTY.defaultFluidState(); }
     @Override public int getBrightness(LightLayer l, BlockPos p) { return l == LightLayer.SKY ? SKY : BLOCK; }
     @Override public int getRawBrightness(BlockPos p, int darken) { return Math.max(BLOCK, SKY - darken); }
@@ -76,6 +82,8 @@ final class Stage extends ClientLevel {
     @Override public void playLocalSound(Entity e, SoundEvent s, SoundSource o, float v, float w) {}
     @Override public void playLocalSound(double x, double y, double z, SoundEvent s, SoundSource o, float v, float w, boolean d) {}
 
+    @Override public void sendBlockUpdated(BlockPos p, BlockState a, BlockState b, int flags) {}
+    @Override public void setBlocksDirty(BlockPos p, BlockState a, BlockState b) {}
     @Override public boolean shouldTickDeath(Entity e) { return true; }
 
     /** The level, the connection its packets arrive on and every renderer, as the client has them once it has joined. */
@@ -88,6 +96,7 @@ final class Stage extends ClientLevel {
         var mc = Vanilla.minecraft;
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "gameThread", Thread.currentThread());
         Vanilla.set(mc, net.minecraft.client.Minecraft.class, "profiler", InactiveProfiler.INSTANCE);
+        Vanilla.set(mc, net.minecraft.client.Minecraft.class, "userPropertiesFuture", java.util.concurrent.CompletableFuture.completedFuture(com.mojang.authlib.minecraft.UserApiService.OFFLINE_PROPERTIES));
         connection = Vanilla.blank(ClientPacketListener.class);
         Vanilla.set(connection, ClientPacketListener.class, "registryAccess", access);
         Vanilla.set(connection, ClientPacketListener.class, "playerInfoMap", new HashMap<>());
@@ -522,11 +531,131 @@ final class AskEntities {
         for (String w : Drawing.words.keySet()) o.writeUTF(w);
         Path to = Path.of(args[0]);
         write(to.resolve("entities.asked.gz"), asked); write(to.resolve("entities.said.gz"), said);
+        BlockEntities.ask(to);
         for (var d : dropped.entrySet()) System.out.println("  not asked, " + d.getValue() + ": " + d.getKey() + ": " + String.join(", ", droppedFor.get(d.getKey())));
         System.out.println("entity cases " + kept.size() + " of " + kept.stream().map(c -> c.type).distinct().count() + " kinds, quads " + drawn + ", raw " + said.size());
     }
 
     static void write(Path p, ByteArrayOutputStream b) throws IOException {
         try (var g = new GZIPOutputStream(Files.newOutputStream(p)) {{ def.setLevel(9); }}) { b.writeTo(g); }
+    }
+}
+
+/** Every block a block entity renderer draws, in every state that looks different, with the data and events that change it. */
+final class BlockEntities {
+    record Case(BlockState state, String kind, List<Object> steps, byte[] drawn) {}
+    static final List<Case> kept = new ArrayList<>();
+    static final Map<String, Set<String>> dropped = new TreeMap<>();
+
+    static byte[] encode(Packet<?> p) {
+        ByteBuf b = Unpooled.buffer();
+        AskEntities.codec.encode(b, (Packet<? super ClientGamePacketListener>) p);
+        byte[] raw = new byte[b.readableBytes()]; b.getBytes(0, raw); return raw;
+    }
+
+    static byte[] draw(BlockState state, List<Object> steps) throws Exception {
+        Stage stage = AskEntities.stage;
+        stage.block = state;
+        var be = ((net.minecraft.world.level.block.EntityBlock) state.getBlock()).newBlockEntity(Stage.AT, state);
+        stage.held = be;
+        be.setLevel(stage);
+        stage.getLevelData().setGameTime(0);
+        for (Object s : steps) {
+            if (s instanceof byte[] raw) { ((Packet<ClientGamePacketListener>) codecPacket(raw)).handle(Stage.connection); continue; }
+            net.minecraft.world.level.block.entity.BlockEntityTicker ticker = ((net.minecraft.world.level.block.EntityBlock) state.getBlock()).getTicker(stage, state, be.getType());
+            for (int i = 0; i < (Integer) s; i++) { stage.getLevelData().setGameTime(stage.getGameTime() + 1); if (ticker != null) ticker.tick(stage, Stage.AT, state, be); }
+        }
+        Drawing d = new Drawing();
+        PoseStack pose = new PoseStack();
+        pose.translate(-0.5f, 0, -0.5f);
+        renderer(be).render(be, 1f, pose, d, LevelRenderer.getLightColor(stage, Stage.AT), net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY);
+        return d.quads();
+    }
+    /** Water around a block is asked with the blocks. */
+    static boolean wet(BlockState s) { return s.getOptionalValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED).orElse(false); }
+    static Packet<?> codecPacket(byte[] raw) { return AskEntities.codec.decode(Unpooled.wrappedBuffer(raw)); }
+    static net.minecraft.client.renderer.blockentity.BlockEntityRenderer renderer(net.minecraft.world.level.block.entity.BlockEntity be) {
+        return (net.minecraft.client.renderer.blockentity.BlockEntityRenderer) ((Map<?, ?>) Vanilla.get(Drawing.blockEntities, BlockEntityRenderDispatcher.class, "renderers")).get(be.getType());
+    }
+
+    static void keep(BlockState state, String kind, List<Object> steps, Set<String> seen) {
+        try {
+            byte[] once = draw(state, steps);
+            if (once.length <= 4 || !seen.add(Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-1").digest(once)))) return;
+            for (int i = 0; i < 2; i++) if (!Arrays.equals(once, draw(state, steps))) { dropped.computeIfAbsent("differs each time it is asked", k -> new TreeSet<>()).add(state.getBlock() + " " + kind); return; }
+            kept.add(new Case(state, kind, steps, once));
+        } catch (Throwable t) {
+            Throwable r = t; while (r.getCause() != null) r = r.getCause();
+            StackTraceElement[] s = r.getStackTrace();
+            dropped.computeIfAbsent(r + " at " + (s.length > 0 ? s[0] : "?"), k -> new TreeSet<>()).add(state.getBlock() + " " + kind);
+        }
+    }
+
+    /** What a server holds in it: written as a command would write it. */
+    static List<Object> told(BlockState state, String data) throws Exception {
+        var be = ((net.minecraft.world.level.block.EntityBlock) state.getBlock()).newBlockEntity(Stage.AT, state);
+        AskEntities.stage.block = state; AskEntities.stage.held = be;
+        be.setLevel(AskEntities.stage);
+        be.loadWithComponents(net.minecraft.nbt.TagParser.parseTag(data), Stage.access);
+        Packet<?> p = be.getUpdatePacket();
+        if (p == null) throw new IllegalStateException("tells the client nothing");
+        return List.of(encode(p));
+    }
+
+    static void ask(Path to) throws Exception {
+        AskEntities.stage.clear();
+        var data = new LinkedHashMap<net.minecraft.world.level.block.entity.BlockEntityType<?>, List<String>>();
+        List<String> banners = new ArrayList<>();
+        Stage.access.registryOrThrow(Registries.BANNER_PATTERN).holders().forEach(h -> banners.add("{patterns:[{pattern:'" + h.key().location() + "',color:'red'}]}"));
+        banners.add("{patterns:[{pattern:'minecraft:stripe_top',color:'blue'},{pattern:'minecraft:creeper',color:'lime'}]}");
+        data.put(net.minecraft.world.level.block.entity.BlockEntityType.BANNER, banners);
+        List<String> pots = new ArrayList<>();
+        for (Item i : BuiltInRegistries.ITEM) if (AskEntities.name(i).endsWith("_pottery_sherd")) pots.add("{sherds:['" + "minecraft:" + AskEntities.name(i) + "','minecraft:brick','minecraft:brick','minecraft:brick']}");
+        pots.add("{sherds:['minecraft:angler_pottery_sherd','minecraft:prize_pottery_sherd','minecraft:skull_pottery_sherd','minecraft:heart_pottery_sherd']}");
+        data.put(net.minecraft.world.level.block.entity.BlockEntityType.DECORATED_POT, pots);
+        data.put(net.minecraft.world.level.block.entity.BlockEntityType.CAMPFIRE, List.of("{Items:[{Slot:0b,id:'minecraft:beef',count:1},{Slot:1b,id:'minecraft:cod',count:1},{Slot:2b,id:'minecraft:potato',count:1},{Slot:3b,id:'minecraft:chicken',count:1}]}"));
+        data.put(net.minecraft.world.level.block.entity.BlockEntityType.MOB_SPAWNER, List.of("{SpawnData:{entity:{id:'minecraft:pig'}}}", "{SpawnData:{entity:{id:'minecraft:zombie'}}}", "{SpawnData:{entity:{id:'minecraft:spider'}}}"));
+        data.put(net.minecraft.world.level.block.entity.BlockEntityType.BRUSHABLE_BLOCK, List.of("{item:{id:'minecraft:diamond',count:1},hit_direction:1}", "{item:{id:'minecraft:emerald',count:1},hit_direction:3}"));
+        data.put(net.minecraft.world.level.block.entity.BlockEntityType.VAULT, List.of("{shared_data:{display_item:{id:'minecraft:diamond',count:1}}}"));
+        data.put(net.minecraft.world.level.block.entity.BlockEntityType.PISTON, List.of("{blockState:{Name:'minecraft:stone'},facing:2,progress:0.5f,extending:1b,source:0b}", "{blockState:{Name:'minecraft:oak_stairs'},facing:1,progress:0.5f,extending:0b,source:0b}"));
+
+        for (var block : BuiltInRegistries.BLOCK) {
+            if (!(block instanceof net.minecraft.world.level.block.EntityBlock e)) continue;
+            var be = e.newBlockEntity(Stage.AT, block.defaultBlockState());
+            if (be == null || renderer(be) == null || block == Blocks.STRUCTURE_BLOCK) continue; // its box is drawn for operators only
+            Set<String> seen = new HashSet<>();
+            for (BlockState s : block.getStateDefinition().getPossibleStates()) if (!wet(s)) keep(s, "standing", List.of(), seen);
+            BlockState plain = block.defaultBlockState();
+            if (wet(plain)) plain = plain.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, false);
+            boolean colour = block instanceof net.minecraft.world.level.block.AbstractBannerBlock b && b.getColor() != DyeColor.WHITE;
+            for (String d : colour ? List.<String>of() : data.getOrDefault(be.getType(), List.of())) {
+                try { keep(plain, "holding " + d.replaceAll("[{}'\\[\\]]|minecraft:", ""), told(plain, d), seen); }
+                catch (Throwable t) { dropped.computeIfAbsent("data refused: " + t, k -> new TreeSet<>()).add(block + " " + d); }
+            }
+            for (int n : new int[] { 6, 25 }) keep(plain, "after " + n + " ticks", List.of(n), seen);
+            for (int n : new int[] { 4, 12 }) try { seen.add(Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-1").digest(draw(plain, List.of(n))))); } catch (Throwable t) { /* told of above */ }
+            // One player looks in, a bell is struck from each side, a pot shakes or refuses.
+            for (int type = 0; type < 3; type++) for (int value = 0; value < 6; value++)
+                for (int n : new int[] { 4, 12 }) keep(plain, "block event " + type + " " + value, List.of(encode(new ClientboundBlockEventPacket(Stage.AT, block, type, value)), n), seen);
+        }
+
+        var asked = new ByteArrayOutputStream(); var q = new DataOutputStream(asked);
+        var said = new ByteArrayOutputStream(); var o = new DataOutputStream(said);
+        q.writeByte(Stage.SKY); q.writeByte(Stage.BLOCK); q.writeInt(Float.floatToIntBits(Drawing.VIEW_YAW)); q.writeInt(Float.floatToIntBits(Drawing.VIEW_PITCH));
+        q.writeInt(kept.size()); o.writeInt(kept.size());
+        for (Case c : kept) {
+            q.writeShort(net.minecraft.world.level.block.Block.getId(c.state)); q.writeShort(c.steps.size());
+            for (Object s : c.steps) if (s instanceof byte[] raw) { q.writeByte(0); q.writeInt(raw.length); q.write(raw); } else { q.writeByte(1); q.writeInt((Integer) s); }
+            var be = ((net.minecraft.world.level.block.EntityBlock) c.state.getBlock()).newBlockEntity(Stage.AT, c.state);
+            String state = c.state.toString().replaceAll(".*\\}", "");
+            o.writeUTF(BuiltInRegistries.BLOCK.getKey(c.state.getBlock()).getPath()); o.writeUTF(c.kind + (c.kind.equals("standing") ? " " + state : ""));
+            o.writeUTF(renderer(be).getClass().getSimpleName() + (c.state.getRenderShape() == net.minecraft.world.level.block.RenderShape.MODEL ? ", beside its model" : ""));
+            o.write(c.drawn);
+        }
+        o.writeShort(Drawing.words.size());
+        for (String w : Drawing.words.keySet()) o.writeUTF(w);
+        AskEntities.write(to.resolve("block-entities.asked.gz"), asked); AskEntities.write(to.resolve("block-entities.said.gz"), said);
+        for (var d : dropped.entrySet()) System.out.println("  not asked, " + d.getValue().size() + ": " + d.getKey() + ": " + String.join(", ", d.getValue()));
+        System.out.println("block entity cases " + kept.size() + " of " + kept.stream().map(c -> c.state.getBlock()).distinct().count() + " blocks, raw " + said.size());
     }
 }

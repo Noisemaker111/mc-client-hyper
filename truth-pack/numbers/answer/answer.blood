@@ -214,6 +214,52 @@ priv fn answer_entities(mut q: Question, mut out: std.bytes.Bytes, reg: BakedReg
     }
 }
 
+/// Every asked block with a block entity, alone in the same level: the section's own quads and what `build_entity_meshes` adds.
+priv fn answer_block_entities(mut q: Question, mut out: std.bytes.Bytes, reg: BakedRegistry, packer: DynamicAtlasPacker) {
+    let sky = q.byte(); let blk = q.byte()
+    let view_yaw = f32.from_bits(q.int().to_u32()); let view_pitch = f32.from_bits(q.int().to_u32())
+    let air = Chunk.new_empty()
+    for y in 0i64..16i64 { for z in 0i64..16i64 { for x in 0i64..16i64 { air.set_sky_light(x, y, z, sky); air.set_block_light(x, y, z, blk) } } }
+    let key = SectionKey { cx: 0i32, sy: 4i32, cz: 0i32 }
+    let cases = q.int()
+    for _ in 0..cases {
+        let state = q.short().to_u16()
+        let world = VoxelWorld.new()
+        world.view_yaw_deg = view_yaw; world.view_pitch_deg = view_pitch
+        for cx in 0i32..3i32 { for cz in 0i32..3i32 { for sy in 3i32..6i32 { world.sections.insert(SectionKey { cx: cx - 1i32, sy, cz: cz - 1i32 }, air.clone()) } } }
+        let held = air.clone()
+        held.set(8i64, 1i64, 8i64, state)
+        world.sections.insert(key, held)
+        let view: u8 = 8u8; let combat = CombatSyncState.new(); let chat: Vec<str> = []
+        let ticks = 0
+        let steps = q.short()
+        for _ in 0u32..steps {
+            if q.byte() == 1u8 {
+                let k = q.int()
+                for _ in 0..k { step_entity_lerps(mut world, 0.05f32); world.game_time += 1i64 }
+                ticks += k
+                continue
+            }
+            let len = q.int().to_u64()
+            let packet = q.raw.slice(q.at, q.at + len)
+            q.at += len
+            let .Ok((pid, body)) = try mc_read_varint(packet, 0u64) else { continue }
+            let _ = apply_combat_play_packet(pid, q.raw.slice(q.at - len + body, q.at), 1, mut view, mut combat, mut chat, mut world)
+        }
+        let m = build_entity_meshes(world, reg, (ticks + 1).to_f32() / 20.0f32)
+        write_drawn(mut out, m.solid, packer.pixels)
+        write_drawn(mut out, m.see_through, packer.pixels)
+        if build_section_mesh_job(world.sections, key, false) is .Some(job) {
+            let own = mesh_section_job(job, reg)
+            write_drawn(mut out, own.opaque, packer.pixels)
+            write_drawn(mut out, own.cutout, packer.pixels)
+            write_drawn(mut out, own.translucent, packer.pixels)
+        } else {
+            for _ in 0..3 { out.push_u32_le(0u32) }
+        }
+    }
+}
+
 /// `answer <client.jar> <family> <questions> <answers>`, called by the line the scorer puts at the top of the client's `main`.
 pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(args[1u64])? } catch { std.sys.IoError { .. } => return 3u8 }
@@ -232,6 +278,7 @@ pub fn answer_main(args: [str]) -> u8 needs { std.sys.Fs } {
     write_models(mut out, reg)
     if args[2u64] == "blocks" { answer_blocks(mut q, mut out, reg) }
     if args[2u64] == "entities" { answer_entities(mut q, mut out, reg, packer) }
+    if args[2u64] == "block-entities" { answer_block_entities(mut q, mut out, reg, packer) }
     try { std.sys.Fs.write(args[4u64], std.bytes.Bytes.into_vec(move out))? } catch { std.sys.IoError { .. } => return 6u8 }
     0u8
 }
