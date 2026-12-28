@@ -1788,6 +1788,56 @@ pub fn DynamicAtlasPacker.get_or_load_subrect_tile(
     tile_id
 }
 
+/// Where particle sprites sit: a part of the atlas no tile, sheet or overlay uses.
+pub const PARTICLE_SPRITES_X: u32 = 512u32
+pub const PARTICLE_SPRITES_Y: u32 = 2_080u32
+pub const PARTICLE_SPRITES_W: u32 = 512u32
+pub const PARTICLE_SPRITES_H: u32 = 224u32
+
+/// Packs `textures/particle/<name>.png` in shelves, tallest first. An animation strip gives its first frame;
+/// a sprite that does not fit keeps an empty rectangle.
+pub fn DynamicAtlasPacker.pack_sprites(
+    mut packer: DynamicAtlasPacker,
+    archive: zip.Archive,
+    opts: zip.Options,
+    mut scratch: zip.DecodeScratch,
+    mut png_buf: Vec<u8>,
+    names: [str],
+) -> Vec<SpriteRect> {
+    let images: Vec<Option<image.Image>> = []
+    let placed: Vec<SpriteRect> = []
+    for i in 0u64..names.len() {
+        images.push(decode_jar_png_into(archive, opts, mut scratch, mut png_buf, "assets/minecraft/textures/particle/${names[i]}.png"))
+        placed.push(SpriteRect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 })
+    }
+    let x: u32 = 0u32
+    let y: u32 = 0u32
+    let shelf: u32 = 0u32
+    let total = packer.pixels.len()
+    let tall: u32 = 32u32
+    while tall > 0u32 {
+        for i in 0u64..names.len() {
+            let .Some(img) = images.get_cloned(i).unwrap_or(.None) else { continue }
+            let h = if img.h > img.w { img.w } else { img.h }
+            if h != tall || img.w > PARTICLE_SPRITES_W { continue }
+            if x + img.w > PARTICLE_SPRITES_W {
+                x = 0u32
+                y += shelf
+                shelf = 0u32
+            }
+            if y + h > PARTICLE_SPRITES_H { continue }
+            let (px, py) = (PARTICLE_SPRITES_X + x, PARTICLE_SPRITES_Y + y)
+            blit_sprite_exact(mut packer.pixels.items.slice_mut(0u64, total), px, py, img.w, h, img)
+            placed[i] = SpriteRect { x: px.to_f32(), y: py.to_f32(), w: img.w.to_f32(), h: h.to_f32() }
+            packer.jar_tiles_loaded += 1u64
+            x += img.w
+            if h > shelf { shelf = h }
+        }
+        tall -= 1u32
+    }
+    placed
+}
+
 pub fn DynamicAtlasPacker.into_image(move packer: DynamicAtlasPacker) -> image.Image {
     image.Image {
         w: ATLAS_WIDTH,

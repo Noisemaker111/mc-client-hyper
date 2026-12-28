@@ -251,6 +251,51 @@ struct ShCutOut {
     s
 }
 
+/// `LightTexture.updateLightTexture` as two WGSL functions, for terrain and particles.
+priv fn wgsl_lightmap_functions() -> str {
+    """
+fn not_gamma_ch(x: f32) -> f32 {
+  let inv = 1.0 - clamp(x, 0.0, 1.0);
+  let inv2 = inv * inv;
+  return 1.0 - inv2 * inv2;
+}
+fn vanilla_lightmap(sky_b: f32, blk_b: f32, dim_mode: f32) -> vec3<f32> {
+  // Exact Vanilla `LightTexture.updateLightTexture` (`bc 223..286`): `blockFactor = blockLightRedFlicker + 1.5f`.
+  let eff_blk = select(blk_b, mix(0.10, 1.0, blk_b), dim_mode >= 0.5 && dim_mode < 1.5);
+  let br = eff_blk * 1.5;
+  let bg = br * ((br * 0.6 + 0.4) * 0.6 + 0.4);
+  let bb = br * (br * br * 0.6 + 0.4);
+  var col = vec3<f32>(br, bg, bb);
+  if (dim_mode >= 1.5) {
+    col = mix(col, vec3<f32>(0.99, 1.12, 1.0), 0.25);
+    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+  } else {
+    if (dim_mode < 0.5) {
+      let s_scale = clamp(u.sky_cycle.x, 0.0, 1.0) * (1.0 - 0.22 * clamp(u.weather_params.x, 0.0, 1.0));
+      let sky_darken = clamp((s_scale - 0.05) / 0.95, 0.0, 1.0);
+      let sky_col = mix(vec3<f32>(sky_darken, sky_darken, 1.0), vec3<f32>(1.0), 0.35);
+      col = col + sky_col * (sky_b * s_scale);
+    }
+    col = mix(col, vec3<f32>(0.75), 0.04);
+    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+  let nv = clamp(u.weather_params.w, 0.0, 1.0);
+  if (nv > 0.001) {
+    let m = max(col.x, max(col.y, col.z));
+    if (m < 1.0 && m > 0.001) {
+      col = mix(col, col * (1.0 / m), nv);
+    }
+  }
+  let ng = vec3<f32>(not_gamma_ch(col.x), not_gamma_ch(col.y), not_gamma_ch(col.z));
+  // Exact Vanilla `Options.gamma()` default `0.50` (`net/minecraft/client/Options.<init>` bc 3089,
+  // `LightTexture.updateLightTexture` bc 642..658 — applies uniformly to Overworld, Nether, and End).
+  col = mix(col, ng, 0.50);
+  col = mix(col, vec3<f32>(0.75), 0.04);
+  return clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+"""
+}
+
 /// 3-pass voxel terrain + cutout + translucent + 3D clouds shader with Vanilla 1.21.1 LightTexture + smooth AO + fog.
 /// @derived net/minecraft/client/renderer/LightTexture.updateLightTexture & assets/minecraft/shaders/core/rendertype_solid.fsh & assets/minecraft/shaders/core/rendertype_cutout.fsh & assets/minecraft/shaders/core/rendertype_translucent.fsh
 pub fn wgsl_voxel_shader() -> str {
@@ -374,45 +419,9 @@ fn sample_sun_shadow(f: VOut) -> f32 {
   let strength = clamp(u.shadow_params.z, 0.0, 1.0);
   return select(mix(1.0, vis, strength), 1.0, no_sh);
 }
-fn not_gamma_ch(x: f32) -> f32 {
-  let inv = 1.0 - clamp(x, 0.0, 1.0);
-  let inv2 = inv * inv;
-  return 1.0 - inv2 * inv2;
-}
-fn vanilla_lightmap(sky_b: f32, blk_b: f32, dim_mode: f32) -> vec3<f32> {
-  // Exact Vanilla `LightTexture.updateLightTexture` (`bc 223..286`): `blockFactor = blockLightRedFlicker + 1.5f`.
-  let eff_blk = select(blk_b, mix(0.10, 1.0, blk_b), dim_mode >= 0.5 && dim_mode < 1.5);
-  let br = eff_blk * 1.5;
-  let bg = br * ((br * 0.6 + 0.4) * 0.6 + 0.4);
-  let bb = br * (br * br * 0.6 + 0.4);
-  var col = vec3<f32>(br, bg, bb);
-  if (dim_mode >= 1.5) {
-    col = mix(col, vec3<f32>(0.99, 1.12, 1.0), 0.25);
-    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
-  } else {
-    if (dim_mode < 0.5) {
-      let s_scale = clamp(u.sky_cycle.x, 0.0, 1.0) * (1.0 - 0.22 * clamp(u.weather_params.x, 0.0, 1.0));
-      let sky_darken = clamp((s_scale - 0.05) / 0.95, 0.0, 1.0);
-      let sky_col = mix(vec3<f32>(sky_darken, sky_darken, 1.0), vec3<f32>(1.0), 0.35);
-      col = col + sky_col * (sky_b * s_scale);
-    }
-    col = mix(col, vec3<f32>(0.75), 0.04);
-    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
-  }
-  let nv = clamp(u.weather_params.w, 0.0, 1.0);
-  if (nv > 0.001) {
-    let m = max(col.x, max(col.y, col.z));
-    if (m < 1.0 && m > 0.001) {
-      col = mix(col, col * (1.0 / m), nv);
-    }
-  }
-  let ng = vec3<f32>(not_gamma_ch(col.x), not_gamma_ch(col.y), not_gamma_ch(col.z));
-  // Exact Vanilla `Options.gamma()` default `0.50` (`net/minecraft/client/Options.<init>` bc 3089,
-  // `LightTexture.updateLightTexture` bc 642..658 — applies uniformly to Overworld, Nether, and End).
-  col = mix(col, ng, 0.50);
-  col = mix(col, vec3<f32>(0.75), 0.04);
-  return clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
-}
+""")
+    s.push(wgsl_lightmap_functions())
+    s.push("""
 fn shade_and_fog(rgb: vec3<f32>, f: VOut, sun_vis: f32) -> vec3<f32> {
   let dim_mode = u.fog_color.w;
   let is_emissive = ((f.flags & 192u) == 192u) && (f.sky_blk.x > 0.98) && (f.sky_blk.y > 0.98);
@@ -672,6 +681,56 @@ struct POut {
     s
 }
 
+/// The particle engine's quads: each instance carries its own facing, size, sprite, colour and light.
+/// @derived assets/minecraft/shaders/core/particle.vsh & assets/minecraft/shaders/core/particle.fsh
+pub fn wgsl_engine_particle_shader() -> str {
+    let s = wgsl_uniforms_header()
+    s.push(wgsl_lightmap_functions())
+    s.push("""
+struct PIn {
+  @location(0) corner: vec2<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) pos_uw: vec4<f32>,
+  @location(3) right_u0: vec4<f32>,
+  @location(4) up_v0: vec4<f32>,
+  @location(5) tint: vec4<f32>,
+  @location(6) vh_light: vec4<f32>,
+};
+struct POut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) tint: vec4<f32>,
+  @location(2) @interpolate(flat) light: vec3<f32>,
+  @location(3) world_pos: vec3<f32>,
+};
+@vertex fn vs_particle(v: PIn) -> POut {
+  var o: POut;
+  let wp = v.pos_uw.xyz + v.right_u0.xyz * (v.corner.x * 2.0) + v.up_v0.xyz * (v.corner.y * 2.0);
+  o.clip = u.vp * vec4<f32>(wp, 1.0);
+  let ah = max(u.atlas_info.y * 16.0, 1024.0);
+  o.uv = vec2<f32>((v.right_u0.w + v.uv.x * v.pos_uw.w) / 1024.0, (v.up_v0.w + v.uv.y * v.vh_light.x) / ah);
+  o.tint = v.tint;
+  o.light = v.vh_light.yzw;
+  o.world_pos = wp;
+  return o;
+}
+@fragment fn fs_particle(f: POut) -> @location(0) vec4<f32> {
+  let color = textureSampleLevel(atlas_tex, atlas_samp, f.uv, 0.0) * f.tint;
+  if (color.a < 0.1) { discard; }
+  let dim_mode = u.fog_color.w;
+  let lit = clamp(color.rgb * vanilla_lightmap(f.light.y, f.light.x, dim_mode), vec3<f32>(0.0), vec3<f32>(1.0));
+  let delta = f.world_pos - u.cam_pos.xyz;
+  let fog_start = u.sun_dir.w;
+  let fog_end = max(fog_start + 0.5, u.cam_pos.w);
+  let dist = select(max(length(delta.xz), abs(delta.y)), length(delta), dim_mode >= 0.5 || fog_start < 0.0 || fog_end <= 16.0);
+  let t = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+  let out_alpha = select(color.a, 1.0, f.light.z > 0.5);
+  return vec4<f32>(mix(lit, u.fog_color.rgb, t * t * (3.0 - 2.0 * t)), out_alpha);
+}
+""")
+    s
+}
+
 /// 2D HUD pass for real Mojang Gui sprites and `ascii.png` bitmap font quads.
 /// @derived net/minecraft/client/gui/GuiGraphics & assets/minecraft/shaders/core/position_tex_color.fsh & assets/minecraft/shaders/core/position_color.fsh
 pub fn wgsl_hud_shader() -> str {
@@ -828,7 +887,7 @@ pub fn init_wgpu_renderer(width: u32, height: u32) -> i32 needs { WgpuHost } {
     let rc4 = WgpuHost.create_shader(SHADER_WEATHER, s_w.view_of())
     if rc4 != 0 { return rc4 }
 
-    let s_p = std.bytes.of_str(wgsl_particle_shader())
+    let s_p = std.bytes.of_str(wgsl_engine_particle_shader())
     let rc5 = WgpuHost.create_shader(SHADER_PARTICLE, s_p.view_of())
     if rc5 != 0 { return rc5 }
 
