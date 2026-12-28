@@ -156,7 +156,7 @@ priv fn OwnMount.heed(mut r: OwnMount, world: VoxelWorld, e: RemoteEntity, me: i
 priv fn facing_of(e: RemoteEntity) -> f32 { if turns_body(e.entity_type) { e.y_rot } else { e.yaw_deg } }
 
 /// Where it got to under this player, for everything that draws it, hits it or hears it.
-priv fn OwnMount.tell(r: OwnMount, mut world: VoxelWorld) {
+pub fn OwnMount.tell(r: OwnMount, mut world: VoxelWorld) {
     let .Some(e) = world.entities.lookup(r.id) else { return }
     let s = r.steed
     e.x = s.mover.at[0u64]
@@ -189,6 +189,16 @@ priv fn OwnMount.tell(r: OwnMount, mut world: VoxelWorld) {
     world.entities.insert(r.id, e)
     let _ = world.entity_lerps.remove(r.id)
     world.entities_dirty = true
+}
+
+/// What the mount gives off is this player's to pass on, but for the sounds the server sends.
+/// @derived net/minecraft/client/multiplayer/ClientLevel.playSeededSound
+pub fn OwnPlayer.hear_mount(mut p: OwnPlayer) {
+    let gave = std.mem.take(mut p.mount.steed.mover.gave)
+    for i in 0u64..gave.len() {
+        if gave[i] is .Sound { source, local, .. } && source != HEARD_PLAYERS && !local { continue }
+        p.mover.gave.push(gave[i].clone())
+    }
 }
 
 /// A tick of what this player rides and then of this player on it; both leave what they give off with the player.
@@ -224,12 +234,7 @@ pub fn OwnPlayer.ride(mut p: OwnPlayer, mut world: VoxelWorld, keys: MoveKeys, h
     }
     world.mount_put = .None
     world.mount_thrown = .None
-    let gave = std.mem.take(mut p.mount.steed.mover.gave)
-    for i in 0u64..gave.len() {
-        // `ClientLevel.playSeededSound`: a client hears an entity's own sounds from the server alone.
-        if gave[i] is .Sound { source, local, .. } && source != HEARD_PLAYERS && !local { continue }
-        p.mover.gave.push(gave[i].clone())
-    }
+    p.hear_mount()
     if p.mount.steed.gone {
         world.remove_entity(p.mount.id)
     } else if led { p.mount.tell(mut world) }

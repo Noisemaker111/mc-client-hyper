@@ -72,6 +72,48 @@ pub fn OwnPlayer.begin(mut p: OwnPlayer, world: VoxelWorld) {
     p.was = p.mover.at
     p.room.floor = dim_min_section_y(world.dimension) * 16
     p.room.ceiling = p.room.floor + (if world.dimension == DIM_OVERWORLD { 384 } else { 256 })
+    p.room.set_moving(blocks_moving_by(world, p.mover.at))
+}
+
+/// The blocks on their way that somebody at `at` could meet in a tick.
+priv fn blocks_moving_by(world: VoxelWorld, at: [f64; 3]) -> Vec<MovingAt> {
+    let out: Vec<MovingAt> = []
+    let keys = world.moving_blocks.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(block) = world.moving_blocks.lookup(keys[i]) else { continue }
+        let (x, y, z) = mc_unpack_block_pos_1211(keys[i])
+        if std.f64.abs(x.to_f64() - at[0u64]) > 16.0 || std.f64.abs(y.to_f64() - at[1u64]) > 16.0 || std.f64.abs(z.to_f64() - at[2u64]) > 16.0 { continue }
+        out.push(MovingAt { cell: [x, y, z], block })
+    }
+    out
+}
+
+/// Every block a piston moves goes on by a tick, and pushes, throws or carries this player and what it steers.
+/// @derived net/minecraft/world/level/block/piston/PistonMovingBlockEntity.tick
+priv fn OwnPlayer.meet_pistons(mut p: OwnPlayer, mut world: VoxelWorld) {
+    let cells = world.moving_cells()
+    if cells.len() == 0u64 { return }
+    p.mover.pushed = [0.0; 3]
+    p.mount.steed.mover.pushed = [0.0; 3]
+    let steers = p.mount.id != 0 && world.steers && !p.mount.steed.gone
+    for i in 0u64..cells.len() {
+        let .Some(block) = world.moving_blocks.lookup(cells[i]) else { continue }
+        let (x, y, z) = mc_unpack_block_pos_1211(cells[i])
+        let at = MovingAt { cell: [x, y, z], block }
+        if block.progress < 1.0f32 {
+            for carries in [false, true] {
+                set_walls(mut p.room, world, stand_about(world, p.mover.id, p.mover.at), false)
+                if carries { block_carries(at, mut p.mover, world, mut p.room) } else { block_shoves(at, mut p.mover, world, mut p.room) }
+                if !steers { continue }
+                p.mount.steed.seat_now(p.mover)
+                set_walls(mut p.room, world, stand_about(world, p.mover.id, p.mount.steed.mover.at), p.mount.steed.mover.body <= STEED_CART)
+                if carries { block_carries(at, mut p.mount.steed.mover, world, mut p.room) } else { block_shoves(at, mut p.mount.steed.mover, world, mut p.room) }
+            }
+        }
+        world.move_on(cells[i])
+        p.room.set_moving(blocks_moving_by(world, p.mover.at))
+    }
+    if steers { p.hear_mount(); p.mount.tell(mut world) }
 }
 
 /// A tick of moving on foot, for a world this player is in: past boats, and shoved by whoever is too near.
@@ -206,6 +248,7 @@ pub fn tick_own(
     if world.mounted != 0 {
         p.ride(mut world, keys, [conn.container.hotbar_item(hand).item_id, conn.container.off_hand_item().item_id], p.mover.traits.rained_on)
     } else { p.tick(world, keys) }
+    p.meet_pistons(mut world)
     p.owed = p.turned
     let there = p.give_off(mut world, reg, mut particles, mut conn, mut loops, mut cues)
     conn.player_x = p.mover.at[0u64]
@@ -316,5 +359,53 @@ test "what the server says of this player is what it moves by" {
         own.obey(mut conn)
         assert own.mover.sped && conn.combat.own_attributes[21u64] == 0.1
         conn.close()
+    }
+}
+
+test "a piston pushes the player who stands before it, slime throws, and a boat goes along" {
+    provide { std.sys.Host } {
+        for afloat in [false, true] {
+            let conn = McClientConn.offline()
+            let world = VoxelWorld.new()
+            let reg = make_minimal_physics_registry()
+            // Slime takes stone along, but not bedrock.
+            for x in -4i32..24 { for z in -4i32..8 { let _ = world.set_block(x, 63, z, 79u16) } }
+            conn.phase = ClientPhase.Play
+            conn.entity_id = 1
+            let own = OwnPlayer.new([1.5, 64.0, 1.5])
+            if afloat {
+                world.upsert_entity(RemoteEntity { entity_id: 5, entity_type: ENTITY_TYPE_BOAT, x: 1.7, y: 64.0, z: 1.5, yaw_deg: 0.0f32, pitch_deg: 0.0f32, head_yaw_deg: 0.0f32, walk_phase: 0.0f32, item_state: STATE_AIR, villager_prof: VILLAGER_PROF_NONE })
+                let on = std.bytes.Bytes.with_capacity(3u64)
+                for v in [5i32, 1, 1] { mc_write_varint(mut on, v) }
+                conn.apply_play_packet(mut world, S2C_SET_PASSENGERS, on.view_of())
+            }
+            let particles = ParticleEngine.new(1u64)
+            let loops = EntitySounds {}
+            let cues: Vec<SoundCue> = []
+            let cam = Camera.from_angles(own.eye_at(1.0f32), 0.0f32, 0.0f32, 16u32, 9u32)
+            own.obey(mut conn)
+            for _ in 0..3 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState {}, mut cam, 0u32, false, false) }
+            let began = own.mover.at[0u64]
+            let _ = world.set_block(0, 64, 1, piston_state(false, 5u64, false))
+            assert world.piston_fires((0, 64, 1), 0u8, 5u8)
+            for _ in 0..2 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState {}, mut cam, 0u32, false, false) }
+            // The head's face has come to x = 2.
+            let half = if afloat { (1.375f32 / 2.0f32).to_f64() } else { (0.3f32).to_f64() }
+            assert own.mover.at[0u64] > began
+            let pushed = if afloat { own.mount.steed.mover.at[0u64] } else { own.mover.at[0u64] }
+            assert pushed - half >= 2.0 && pushed - half < 2.2
+            if !afloat {
+                let _ = world.set_block(0, 64, 1, STATE_AIR)
+                for _ in 0..8 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState {}, mut cam, 0u32, false, false) }
+                assert world.moving_blocks.len() == 0u64
+                let _ = world.set_block(1, 64, 1, piston_state(false, 5u64, false))
+                let _ = world.set_block(2, 64, 1, STATE_SLIME_BLOCK)
+                own.put(3.4, 64.0, 1.5, 0u8)
+                assert world.piston_fires((1, 64, 1), 0u8, 5u8)
+                for _ in 0..12 { let _ = tick_own(mut own, mut world, reg, mut particles, mut conn, mut loops, mut cues, WindowPollState {}, mut cam, 0u32, false, false) }
+                assert own.mover.at[0u64] > 5.5
+            }
+            conn.close()
+        }
     }
 }
