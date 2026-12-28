@@ -1,0 +1,58 @@
+/**
+ * The client against numbers from vanilla's own code.
+ *
+ * `ask.sh` puts questions to vanilla 1.21.1's classes in a plain Java process and records what they return. Here the same
+ * questions go to the client's own functions (answer/answer.blood, compiled into the scorer's copy of the client) and every
+ * number is compared. A miss names the block or mob, what is wrong with it, both numbers, and the part of the client at fault.
+ */
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { compareBlocks } from "./compare-blocks";
+import { Report } from "./report";
+
+const ANSWER_DIR = path.join(import.meta.dir, "answer");
+const RECORDED = path.join(import.meta.dir, "..", "recordings", "numbers");
+const COMPARE: Record<string, (said: Buffer, ours: Buffer, report: Report) => void> = { blocks: compareBlocks };
+export const NUMBER_FAMILIES = Object.keys(COMPARE);
+
+const filesUnder = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+  .flatMap((e) => (e.isDirectory() ? filesUnder(path.join(dir, e.name)) : [path.join(dir, e.name)]));
+const hashOf = (files: string[]) => { const h = crypto.createHash("sha256"); for (const f of files) h.update(path.basename(f)).update("\0").update(fs.readFileSync(f)).update("\0"); return h.digest("hex"); };
+/** Changes when a question, an answer or a comparison does. */
+export const numbersHash = () => hashOf([...filesUnder(import.meta.dir), ...filesUnder(RECORDED)]);
+export const answererHash = () => hashOf(filesUnder(ANSWER_DIR));
+
+/** Puts the answering program into a copy of the client: its files, and one line at the top of `main` that calls it. */
+export function addAnswerer(clientCopy: string) {
+  for (const f of filesUnder(ANSWER_DIR)) fs.copyFileSync(f, path.join(clientCopy, "client", path.basename(f)));
+  const file = path.join(clientCopy, "client", "main.blood");
+  const main = fs.readFileSync(file, "utf8");
+  const hook = '        if args.len() == 5u64 && args[0u64] == "answer" { return answer_main(args.view_of()) }\n';
+  if (main.includes(hook)) return;
+  const line = "        let args = std.os.args()\n";
+  const at = main.indexOf(line, main.indexOf("pub fn main() -> u8 {"));
+  if (at < 0) throw new Error("the client's main no longer reads its arguments where truth-pack/numbers/index.ts expects");
+  fs.writeFileSync(file, main.slice(0, at + line.length) + hook + main.slice(at + line.length));
+}
+
+/** Asks the built client one family and compares. A client that gives no answer gets every check wrong. */
+export function scoreNumbers(exe: string, jar: string, family: string): Report {
+  const report = new Report(family);
+  const read = (kind: string) => zlib.gunzipSync(fs.readFileSync(path.join(RECORDED, `${family}.${kind}.gz`)));
+  const dir = fs.mkdtempSync(path.join(fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir(), "numbers-"));
+  try {
+    const asked = path.join(dir, "asked"), answered = path.join(dir, "answered");
+    fs.writeFileSync(asked, read("asked"));
+    const ran = spawnSync(exe, ["answer", jar, family, asked, answered], { encoding: "utf8", timeout: 120_000, windowsHide: true });
+    const ours = ran.status === 0 && fs.existsSync(answered) ? fs.readFileSync(answered) : null;
+    if (ours) COMPARE[family]!(read("said"), ours, report);
+    else report.wrong("no answer", `the client gave no answer (exit ${ran.status ?? ran.signal})`, family, (ran.stderr || "").trim().split("\n").slice(0, 3).join(" | "));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return report;
+}
