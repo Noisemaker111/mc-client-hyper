@@ -34,5 +34,10 @@ if [ "${SCORE_KEPT:-}" != true ]; then
   # No trunk score made is a failed setup: warm.yml would cache that as made, and the queue would look no further.
   grep "recorded features match.*(trunk: " "$RUNNER_TEMP/score.log" || { tail -30 "$RUNNER_TEMP/score.log"; exit 1; }
   git checkout -q -- blood-client/client/main.blood
+  # Made with no time limit, a trunk that hangs on this machine's CPU still gets a score (16 of 1,264 once), and beside 16
+  # every change passes. Below the truth pack's own baseline it is no measure: fail here, keeping nothing.
+  made=$(grep -om1 '(trunk: [0-9]*' "$RUNNER_TEMP/score.log" | grep -o '[0-9]*$')
+  floor=$(python3 -c 'import json; print(json.load(open("truth-pack/baseline.json"))["matched"])')
+  [ "$made" -ge "$floor" ] || { echo "::error::trunk's client scored $made on this machine, below the baseline's $floor"; lscpu | grep 'Model name'; exit 1; }
 fi
 bun truth-pack/score.ts --family multiplayer_wire_actions | head -1
