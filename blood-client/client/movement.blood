@@ -1478,12 +1478,7 @@ priv fn shift<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, by: [f64; 3]
     if hit_x { m.v[0u64] = 0.0 }
     if hit_z { m.v[2u64] = 0.0 }
     if want[1u64] != got[1u64] {
-        if (k.does == DOES_SLIME || k.does == DOES_BED) && !m.keys.sneak {
-            let back = if m.lives() { 1.0 } else { 0.8 }
-            if m.v[1u64] < 0.0 { m.v[1u64] = if k.does == DOES_BED { -m.v[1u64] * (0.66f32).to_f64() * back } else { -m.v[1u64] * back } }
-        } else {
-            m.v[1u64] = m.v[1u64] * 0.0
-        }
+        m.v[1u64] = mc_rules.landing_speed(landing_on(k), m.v[1u64], m.keys.sneak, m.lives())
     }
     if m.on_ground && k.does == DOES_SLIME && !m.keys.sneak {
         let up = std.f64.abs(m.v[1u64])
@@ -1612,17 +1607,23 @@ priv fn land_on<P: MovePlace>(mut m: Mover, place: P, room: MoveRoom, k: MoveKin
     let fell = m.fall
     if k.does == DOES_POWDER_SNOW {
         if fell.to_f64() >= 4.0 { m.sound(m.fall_name(fell.to_f64() >= 7.0), 1.0f32, 1.0f32) }
-    } else if k.does == DOES_HONEY {
-        m.sound("block.honey_block.slide", 1.0f32, 1.0f32)
-        if hurt_by_fall(mut m, place, fell, 0.2f32) {
-            if fall_sound(place.state_at(under[0u64], under[1u64], under[2u64])) is .Some(s) { m.sound(s.0, s.1, s.2) }
-        }
-    } else if k.does == DOES_SPIKE {
-        let _ = hurt_by_fall(mut m, place, fell + 2.0f32, 2.0f32)
-    } else {
-        let share = if k.does == DOES_HAY { 0.2f32 } else if k.does == DOES_SLIME && !m.keys.sneak { 0.0f32 } else { 1.0f32 }
-        let _ = hurt_by_fall(mut m, place, if k.does == DOES_BED { fell * 0.5f32 } else { fell }, share)
+        return
     }
+    let honey = k.does == DOES_HONEY
+    if honey { m.sound("block.honey_block.slide", 1.0f32, 1.0f32) }
+    let (distance, share) = mc_rules.landing_impact(landing_on(k), fell, m.keys.sneak)
+    if hurt_by_fall(mut m, place, distance, share) && honey {
+        if fall_sound(place.state_at(under[0u64], under[1u64], under[2u64])) is .Some(s) { m.sound(s.0, s.1, s.2) }
+    }
+}
+
+/// @derived net/minecraft/world/level/block/Block.fallOn
+priv fn landing_on(k: MoveKind) -> mc_rules.Landing {
+    if k.does == DOES_SLIME { return .Slime }
+    if k.does == DOES_BED { return .Bed }
+    if k.does == DOES_HAY || k.does == DOES_HONEY { return .Soft }
+    if k.does == DOES_SPIKE { return .Spike }
+    .Hard
 }
 
 /// Redstone ore walked on sparks, and lights up before the server says so.
