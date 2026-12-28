@@ -1,0 +1,58 @@
+/// The container backgrounds that share one atlas slot, put there when their window opens.
+namespace voxel_client
+
+/// The atlas tiles (index and 16x16 RGBA) that make `tex_path` appear in the shared background slot.
+/// @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.renderBg
+pub fn gui_background_tiles(jar_bytes: [u8], tex_path: str, panel_h: u32) -> Vec<(u32, Vec<u8>)> {
+    let tiles: Vec<(u32, Vec<u8>)> = []
+    let jopts = jar_zip_options()
+    let .Ok(jar_arc) = try zip.Archive.from_bytes_with(jar_bytes, jopts) else { return tiles }
+    let jsc = zip.DecodeScratch.new()
+    let jrb: Vec<u8> = Vec.with_capacity(65_536u64)
+    let .Some(gui_png) = decode_jar_png_into(jar_arc, jopts, mut jsc, mut jrb, tex_path) else { return tiles }
+    // The anvil's empty name field is drawn into its background.
+    if tex_path == "assets/minecraft/textures/gui/container/anvil.png" {
+        if decode_jar_png_into(jar_arc, jopts, mut jsc, mut jrb, "assets/minecraft/textures/gui/sprites/container/anvil/text_field_disabled.png") is .Some(field) {
+            for py in 0u32..16u32 {
+                for px in 0u32..110u32 {
+                    if px < field.w && py < field.h && (59u32 + px) < gui_png.w && (20u32 + py) < gui_png.h {
+                        let si = (py.to_u64() * field.w.to_u64() + px.to_u64()) * 4u64
+                        if field.pixels[si + 3u64] >= 128u8 {
+                            let di = ((20u32 + py).to_u64() * gui_png.w.to_u64() + (59u32 + px).to_u64()) * 4u64
+                            for c in 0u64..4u64 { gui_png.pixels[di + c] = field.pixels[si + c] }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let base_tx = SPRITE_GUI_DYNAMIC_X / 16u32
+    let base_ty = SPRITE_GUI_DYNAMIC_Y / 16u32
+    for ty in 0u32..(panel_h + 15u32) / 16u32 {
+        for tx in 0u32..11u32 {
+            let tile = Vec.filled<u8>(1_024u64, 0u8)
+            for py in 0u32..16u32 {
+                let sy = ty * 16u32 + py
+                for px in 0u32..16u32 {
+                    let sx = tx * 16u32 + px
+                    if sx < gui_png.w && sy < gui_png.h {
+                        let si = (sy.to_u64() * gui_png.w.to_u64() + sx.to_u64()) * 4u64
+                        let di = (py.to_u64() * 16u64 + px.to_u64()) * 4u64
+                        for c in 0u64..4u64 { tile[di + c] = gui_png.pixels[si + c] }
+                    }
+                }
+            }
+            tiles.push(((base_ty + ty) * ATLAS_TILES_PER_ROW + (base_tx + tx), tile))
+        }
+    }
+    tiles
+}
+
+/// Puts the open window's background on the card, if it is one that shares the slot.
+pub fn upload_gui_background(jar_bytes: [u8], st: ContainerScreenState) needs { WgpuHost } {
+    if st.kind != CONTAINER_DYNAMIC || st.dynamic_tex_path.is_empty() { return }
+    let tiles = gui_background_tiles(jar_bytes, st.dynamic_tex_path, st.dynamic_panel_h)
+    for i in 0u64..tiles.len() {
+        let _ = WgpuHost.update_atlas_tile(tiles[i].0, tiles[i].1.view_of())
+    }
+}

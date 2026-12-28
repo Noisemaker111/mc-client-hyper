@@ -979,61 +979,8 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let boss_hp_log = live_boss_bar.health_frac
     let feet_blk = world.get_block(floor_f32_to_i32(cam.position.x), floor_f32_to_i32(cam.position.y) - 1, floor_f32_to_i32(cam.position.z))
     let feet_in_fire = (feet_blk >= 2_360u16 && feet_blk <= 2_872u16) || (eye_blk >= 2_360u16 && eye_blk <= 2_872u16)
-    if live_container.kind == CONTAINER_DYNAMIC && !live_container.dynamic_tex_path.is_empty() && !assets_path.is_empty() {
-        if (try std.sys.Fs.read(assets_path)) is .Ok(jar_b) {
-            let jopts = jar_zip_options()
-            if (try zip.Archive.from_bytes_with(jar_b.view_of(), jopts)) is .Ok(jar_arc) {
-                let jsc = zip.DecodeScratch.new()
-                let jrb: Vec<u8> = Vec.with_capacity(65_536u64)
-                if decode_jar_png_into(jar_arc, jopts, mut jsc, mut jrb, live_container.dynamic_tex_path) is .Some(gui_png) {
-                    if live_container.dynamic_tex_path == "assets/minecraft/textures/gui/container/anvil.png" {
-                        // Exact Vanilla `AnvilScreen.renderBg`: blit `sprites/container/anvil/text_field_disabled.png` (110x16) at `(59, 20)`
-                        // @derived net/minecraft/client/gui/screens/inventory/AnvilScreen.renderBg
-                        if decode_jar_png_into(jar_arc, jopts, mut jsc, mut jrb, "assets/minecraft/textures/gui/sprites/container/anvil/text_field_disabled.png") is .Some(tf_png) {
-                            for py in 0u32..16u32 {
-                                for px in 0u32..110u32 {
-                                    if px < tf_png.w && py < tf_png.h && (59u32 + px) < gui_png.w && (20u32 + py) < gui_png.h {
-                                        let si = (py.to_u64() * tf_png.w.to_u64() + px.to_u64()) * 4u64
-                                        if tf_png.pixels[si + 3u64] >= 128u8 {
-                                            let di = ((20u32 + py).to_u64() * gui_png.w.to_u64() + (59u32 + px).to_u64()) * 4u64
-                                            gui_png.pixels[di] = tf_png.pixels[si]
-                                            gui_png.pixels[di + 1u64] = tf_png.pixels[si + 1u64]
-                                            gui_png.pixels[di + 2u64] = tf_png.pixels[si + 2u64]
-                                            gui_png.pixels[di + 3u64] = tf_png.pixels[si + 3u64]
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let base_tx = SPRITE_GUI_DYNAMIC_X / 16u32
-                    let base_ty = SPRITE_GUI_DYNAMIC_Y / 16u32
-                    let tile_buf = Vec.filled<u8>(1_024u64, 0u8)
-                    let ty_n = (live_container.dynamic_panel_h + 15u32) / 16u32
-                    for ty in 0u32..ty_n {
-                        for tx in 0u32..11u32 {
-                            for py in 0u32..16u32 {
-                                let sy = ty * 16u32 + py
-                                for px in 0u32..16u32 {
-                                    let sx = tx * 16u32 + px
-                                    let di = (py.to_u64() * 16u64 + px.to_u64()) * 4u64
-                                    if sx < gui_png.w && sy < gui_png.h {
-                                        let si = (sy.to_u64() * gui_png.w.to_u64() + sx.to_u64()) * 4u64
-                                        tile_buf[di] = gui_png.pixels[si]
-                                        tile_buf[di + 1u64] = gui_png.pixels[si + 1u64]
-                                        tile_buf[di + 2u64] = gui_png.pixels[si + 2u64]
-                                        tile_buf[di + 3u64] = gui_png.pixels[si + 3u64]
-                                    } else {
-                                        tile_buf[di] = 0u8; tile_buf[di + 1u64] = 0u8; tile_buf[di + 2u64] = 0u8; tile_buf[di + 3u64] = 0u8
-                                    }
-                                }
-                            }
-                            let _ = WgpuHost.update_atlas_tile((base_ty + ty) * 64u32 + (base_tx + tx), tile_buf.view_of())
-                        }
-                    }
-                }
-            }
-        }
+    if !assets_path.is_empty() {
+        if (try std.sys.Fs.read(assets_path)) is .Ok(jar_b) { upload_gui_background(jar_b.view_of(), live_container) }
     }
     // Exact Vanilla 1.21.1 `Gui.updateVignetteBrightness` + `LightTexture.getBrightness` from eye-block `(sky_light, block_light)`.
     // @derived net/minecraft/client/gui/Gui.updateVignetteBrightness & net/minecraft/client/renderer/LightTexture.getBrightness
@@ -1328,6 +1275,9 @@ priv fn run_interactive_window_client(
     sounds.ready("weather.rain")
     let paused = false; let chat_scroll: u64 = 0u64; let last_fx_ns: u64 = 0u64; let local_using_item = false
     let eye_clock = EyeClock {}
+    let jar_bytes: Vec<u8> = []
+    if (try std.sys.Fs.read(assets_path)) is .Ok(read) { jar_bytes = read }
+    let shown_background = ""
 
     loop {
         let st = poll_win32_window()
@@ -1588,6 +1538,10 @@ priv fn run_interactive_window_client(
         hud.cursor_y = st.cursor_y.to_f32()
         hud.target_hit = target_after
         hud.blocks_broken = blocks_broken; hud.blocks_placed = blocks_placed
+        if conn.container.kind == CONTAINER_DYNAMIC && conn.container.dynamic_tex_path != shown_background {
+            shown_background = conn.container.dynamic_tex_path.clone()
+            upload_gui_background(jar_bytes.view_of(), conn.container)
+        }
         upload_hud_with_world_overlays(move hud, conn.combat.player_dead, eye_blk, feet_in_fire, active_using_item && conn.container.hotbar_item(selected_slot).item_id == 933, conn.mob_effects.icon_mask, paused, st.tab_held, if mining.swing_progress > 0.0f32 { 1.0f32 - mining.swing_progress } else { 1.0f32 }, vignette_strength_at(world, cam.position), assets.registry, build_glow_outline(world, assets.registry, cam, cur_w, cur_h, anim_time_sec), water_view(vig_sl, vig_bl, world.sky_darken_levels, vig_amb, cam.to_mc_yaw_deg(), cam.to_mc_pitch_deg()))
 
         let live_held_id = conn.container.hotbar_item(selected_slot).item_id
