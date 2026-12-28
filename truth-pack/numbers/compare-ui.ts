@@ -135,8 +135,6 @@ export function compareUi(said: Buffer, answered: Buffer, report: Report, openJa
     if (has) {
       const verts: Corner[] = Array.from({ length: o.u32() }, () => {
         const x = ((o.f32() + 1) / 2) * W, y = ((1 - o.f32()) / 2) * H, u = o.f32(), v = o.f32(), c = [o.f32() * 255, o.f32() * 255, o.f32() * 255, o.f32() * 255];
-        // `fs_hud` turns this one colour into the shade behind a menu.
-        if (u < 0 && u >= -2 && c[3]! > 127.5 && c[3]! < 153 && c[0]! < 20.4 && c[1]! < 20.4 && c[2]! < 20.4) { c[0] = c[1] = c[2] = 16; c[3] = 192 + (16 * y) / H; }
         return { x: Math.round(x * 512) / 512, y: Math.round(y * 512) / 512, u, v, c };
       });
       const order = Array.from({ length: o.u32() }, () => o.u32());
