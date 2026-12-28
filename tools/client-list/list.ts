@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
 const ROOT = join(import.meta.dir, "../..");
-const FAMILIES = "blocks,entities,block-entities,sky,hands,slots,particles,weather,clouds,rainfall,multiplayer_wire_actions";
+const FAMILIES = "blocks,entities,block-entities,sky,hands,slots,particles,weather,clouds,rainfall,multiplayer_wire_actions,sounds";
 /** Tables copied whole from vanilla's registries: a name in one says the name is known, not that anything is done with it. */
 const TABLES = ["sound_tables.blood", "item_names.blood", "vanilla_blocks.blood", "entity_model_data.blood"];
 export const NETHER_END_CAVES = /nether|(^|[ _./])end($|[ _.])|end_|_end|TheEnd|EndCrystal|Ender|dragon|crystal|gateway|portal|lava|basalt|soul|crimson|warped|cave|dripstone|deep_dark|sculk/i;
