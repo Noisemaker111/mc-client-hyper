@@ -87,6 +87,8 @@ pub enum NetError {
 
 @derive(Copy, Eq, Show)
 pub enum ClientPhase {
+    /// Asking a server about itself, not joining it.
+    Status
     Login
     Config
     Play
@@ -229,6 +231,11 @@ pub linear struct McClientConn {
     pub view_distance: u8
     /// The client information the server was last sent.
     pub told_settings: Vec<u8> = []
+    /// What a server asked from the list said of itself, when it was pinged, and how long the answer took.
+    pub server_says: Option<ServerSays> = .None
+    pub ping_sent: u64 = 0u64
+    pub ping_answered: bool = false
+    pub ping_ms: i64 = -1i64
     pub xp_progress: f32
     pub xp_level: i32
     pub xp_total: i32
@@ -3668,6 +3675,17 @@ pub fn McClientConn.join(host: str, port: u16, username: str, account: Account) 
     conn
 }
 
+/// Opens a connection that only asks a server about itself; `poll_step` brings its answers.
+/// @derived net/minecraft/client/multiplayer/ServerStatusPinger.pingServer
+pub fn McClientConn.look(host: str, port: u16) -> McClientConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { NetError }
+{
+    let conn = McClientConn.open(host, dial_address(host), port, "", Account.offline(), 1)?
+    conn.send_status_request()
+    conn
+}
+
 /// Follows a server's transfer to where it sends the client, keeping the cookies it was given.
 /// @derived net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl.handleTransfer
 pub fn McClientConn.follow(host: str, port: u16, username: str, account: Account, move cookies: Cookies) -> McClientConn
@@ -3723,7 +3741,8 @@ priv fn McClientConn.open(host: str, dial: str, port: u16, username: str, accoun
         std.Malformed { .. } => fail .ConnectFailed,
     }
     let addr = std.sys.SocketAddr.V4 { ip, port }
-    let connect_timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    // A list being looked at does not stand still long for a server that is not there.
+    let connect_timeout = std.os.Timespec { sec: if intent == 1 { 1i64 } else { 5i64 }, nsec: 0i64 }
     let fd = try {
         std.sys.Net.connect(addr, .Some(connect_timeout))?
     } catch {
@@ -3772,8 +3791,10 @@ priv fn McClientConn.open(host: str, dial: str, port: u16, username: str, accoun
     // 1. Handshake, then 2. the hello.
     let hs = login_intention(host, port, intent)
     queue_packet(mut tx, 0x00, hs.view_of(), -1, mut packets_out)
-    let ls = login_hello(username, account)
-    queue_packet(mut tx, 0x00, ls.view_of(), -1, mut packets_out)
+    if intent != 1 {
+        let ls = login_hello(username, account)
+        queue_packet(mut tx, 0x00, ls.view_of(), -1, mut packets_out)
+    }
 
     McClientConn {
         fd,
@@ -3781,7 +3802,7 @@ priv fn McClientConn.open(host: str, dial: str, port: u16, username: str, accoun
         host: host.clone(),
         port,
         username: username.clone(),
-        phase: ClientPhase.Login,
+        phase: if intent == 1 { ClientPhase.Status } else { ClientPhase.Login },
         threshold: -1,
         want_write: true,
         rx,
@@ -4587,7 +4608,12 @@ pub fn McClientConn.poll_step(mut conn: McClientConn, mut world: VoxelWorld, wai
             conn.packets_in += 1u64
             let raw = frame.payload.view_of()
 
-            if conn.phase == ClientPhase.Login {
+            if conn.phase == ClientPhase.Status {
+                conn.apply_status_packet(frame.packet_id, raw)
+                let now = std.sys.Clock.now() / 1_000_000u64
+                if frame.packet_id == 0x00 { conn.ping_sent = now; conn.send_status_ping(now.to_i64()) }
+                if frame.packet_id == 0x01 { conn.ping_ms = (now - conn.ping_sent).to_i64() }
+            } else if conn.phase == ClientPhase.Login {
                 // `sign_in` answers these; this is for a server that lets an unsigned client straight in.
                 match login_step(frame.packet_id, raw, [], conn.cookies) {
                     .Send { id, body } => { queue_packet(mut conn.tx, id, body.view_of(), conn.threshold, mut conn.packets_out) },
