@@ -1,0 +1,99 @@
+/// Slimes, parrots and armour stands, from vanilla's own model layers.
+namespace voxel_client
+
+pub fn is_small_model(et: i32) -> bool {
+    et == ENTITY_TYPE_SLIME || et == ENTITY_TYPE_PARROT || et == ENTITY_TYPE_ARMOR_STAND
+}
+
+/// `SlimeRenderer.scale`: a hair under its size, and lifted by the same hair.
+/// @derived net/minecraft/client/renderer/entity/SlimeRenderer.scale
+priv fn slime_root(ent: RemoteEntity) -> Pose4 {
+    let sent = ent.villager_prof & 0x3fu8
+    let size = if sent > 0u8 { sent.to_f32() } else { 1.0f32 }
+    let s = 0.999f32 * size
+    model_root(ent, ent.yaw_deg, 0.0f32, (s, s, s), (0.0f32, 0.001f32 / size, 0.0f32))
+}
+
+/// `SlimeOuterLayer`: the gel round the slime, seen through.
+/// @derived net/minecraft/client/renderer/entity/layers/SlimeOuterLayer.render
+pub fn emit_slime_gel(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    render_model(mut verts, mut inds, MODEL_SLIME_OUTER, slime_root(ent), model_poses(MODEL_SLIME_OUTER), model_sheet(ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, 64u32, 32u32), sky8, blk8)
+}
+
+/// `ParrotModel.prepare` & `setupAnim`. A parrot off the ground flaps: `Parrot.calculateFlapping` turns the wings 1.8 a tick.
+/// @derived net/minecraft/client/model/ParrotModel.setupAnim & net/minecraft/world/entity/animal/Parrot.calculateFlapping
+priv fn pose_parrot(ent: RemoteEntity, mut poses: Vec<ModelPose>, age: f32) {
+    let l = MODEL_PARROT
+    let g = gait(ent)
+    let sitting = (ent.mob_flags & 0x01u8) != 0u8
+    let flying = !sitting && g.amount == 0.0f32
+    // `age` counts from 1; no tick has flapped before the first.
+    let ticks = age - 1.0f32
+    let bob: f32 = if flying && ticks >= 1.0f32 { std.f32.sin(1.8f32 * ticks) + 1.0f32 } else { 0.0f32 }
+    let lift = bob * 0.3f32
+    let pi: f32 = 3.1415927f32
+    turn_part(l, mut poses, "head", g.head_x, g.head_y, 0.0f32)
+    pitch_part(l, mut poses, "body", 0.4937f32)
+    let leg: f32 = -0.0299f32 + (if flying { 0.6981317f32 } else if sitting { 1.0f32 } else { 0.0f32 })
+    if sitting {
+        move_part(l, mut poses, "head", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "tail", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "body", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "left_wing", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "right_wing", 0.0f32, 1.9f32, 0.0f32)
+        move_part(l, mut poses, "left_leg", 0.0f32, 1.0f32, 0.0f32)
+        move_part(l, mut poses, "right_leg", 0.0f32, 1.0f32, 0.0f32)
+        pitch_part(l, mut poses, "tail", 1.5388988f32)
+        turn_part(l, mut poses, "left_wing", -0.6981f32, -pi, -0.0873f32)
+        turn_part(l, mut poses, "right_wing", -0.6981f32, -pi, 0.0873f32)
+        pitch_part(l, mut poses, "left_leg", leg)
+        pitch_part(l, mut poses, "right_leg", leg)
+        return
+    }
+    for name in ["head", "tail", "body", "left_wing", "right_wing", "left_leg", "right_leg"] { move_part(l, mut poses, name, 0.0f32, lift, 0.0f32) }
+    pitch_part(l, mut poses, "tail", 1.015f32 + std.f32.cos(g.swing * 0.6662f32) * 0.3f32 * g.amount)
+    turn_part(l, mut poses, "left_wing", -0.6981f32, -pi, -0.0873f32 - bob)
+    turn_part(l, mut poses, "right_wing", -0.6981f32, -pi, 0.0873f32 + bob)
+    let step = std.f32.cos(g.swing * 0.6662f32) * 1.4f32 * g.amount
+    pitch_part(l, mut poses, "left_leg", leg + step)
+    pitch_part(l, mut poses, "right_leg", leg - step)
+}
+
+/// `ArmorStandModel`: sticks posed as the stand holds them, which is vanilla's default pose.
+/// @derived net/minecraft/client/model/ArmorStandModel.setupAnim & ArmorStandArmorModel.setupAnim
+priv fn armor_stand(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
+    let l = MODEL_ARMOR_STAND
+    let d2r: f32 = 0.0174532925f32
+    let poses = model_poses(l)
+    turn_part(l, mut poses, "left_arm", -10.0f32 * d2r, 0.0f32, -10.0f32 * d2r)
+    turn_part(l, mut poses, "right_arm", -15.0f32 * d2r, 0.0f32, 10.0f32 * d2r)
+    turn_part(l, mut poses, "left_leg", -d2r, 0.0f32, -d2r)
+    turn_part(l, mut poses, "right_leg", d2r, 0.0f32, d2r)
+    turn_part(l, mut poses, "base_plate", 0.0f32, -ent.yaw_deg * d2r, 0.0f32)
+    hide_part(l, mut poses, "hat")
+    if (ent.villager_prof & 0x04u8) == 0u8 {
+        hide_part(l, mut poses, "left_arm")
+        hide_part(l, mut poses, "right_arm")
+    }
+    if (ent.villager_prof & 0x08u8) != 0u8 { hide_part(l, mut poses, "base_plate") }
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    let sheet = model_sheet(ENTITY_SHEET_ARMOR_STAND_X, ENTITY_SHEET_ARMOR_STAND_Y, 64u32, 64u32)
+    // A small stand is drawn as a young humanoid.
+    if (ent.villager_prof & 0x01u8) != 0u8 {
+        return young_model(mut verts, mut inds, l, root, "head", 2.0f32, 16.0f32, 0.0f32, 2.0f32, 24.0f32, poses, sheet, sky8, blk8)
+    }
+    render_model(mut verts, mut inds, l, root, poses, sheet, sky8, blk8)
+}
+
+pub fn emit_small_model(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, age: f32, sky8: u8, blk8: u8) -> u64 {
+    if ent.entity_type == ENTITY_TYPE_ARMOR_STAND { return armor_stand(mut verts, mut inds, ent, sky8, blk8) }
+    if ent.entity_type == ENTITY_TYPE_SLIME {
+        return render_model(mut verts, mut inds, MODEL_SLIME, slime_root(ent), model_poses(MODEL_SLIME), model_sheet(ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, 64u32, 32u32), sky8, blk8)
+    }
+    let poses = model_poses(MODEL_PARROT)
+    pose_parrot(ent, mut poses, age)
+    let root = model_root(ent, ent.yaw_deg, 0.0f32, (1.0f32, 1.0f32, 1.0f32), (0.0f32, 0.0f32, 0.0f32))
+    let sheet = if ent.variant >= 1 && ent.variant <= 4 { variant_sheet(54u32 + ent.variant.to_u32(), 32u32, 32u32) }
+        else { model_sheet(ENTITY_SHEET_PARROT_X, ENTITY_SHEET_PARROT_Y, 32u32, 32u32) }
+    render_model(mut verts, mut inds, MODEL_PARROT, root, poses, sheet, sky8, blk8)
+}

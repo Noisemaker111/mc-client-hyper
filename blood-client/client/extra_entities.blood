@@ -629,29 +629,6 @@ priv fn emit_ravager(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEnti
     q4 + emit_extra_uv_box(mut verts, mut inds, p_lh, [74, 55, 0, -14, -2, 2, 14, 4], ENTITY_SHEET_RAVAGER_X, ENTITY_SHEET_RAVAGER_Y, sky8, blk8, false)
 }
 
-/// Emits the Slime inner core, eyes and mouth (`SlimeModel.createInnerBodyLayer`).
-/// @derived net/minecraft/client/model/SlimeModel
-priv fn emit_slime(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
-    let sz = ent.villager_prof & 0x3fu8
-    // Exact `SlimeRenderer.scale` (`0.999f * size`) & `SlimeModel.createInnerBodyLayer` (bc 16..135).
-    // Translucent outer gelatin shell (`SlimeOuterLayer`) is emitted in `append_slime_outer_layer_mesh` (`BEAM_GPU_SLOT`).
-    let sc = (if sz > 0u8 { sz.to_f32() } else { 1.0f32 }) * 0.999f32
-    let p = extra_root_pose(ent, sc)
-    let boxes: [[i32; 8]; 4] = [
-        [0, 16, -3, 17, -3, 6, 6, 6],
-        [32, 0, -3, 18, -3, 2, 2, 2],
-        [32, 4, 1, 18, -3, 2, 2, 2],
-        [32, 8, 0, 21, -3, 1, 1, 1],
-    ]
-    emit_box_list(mut verts, mut inds, p, boxes, ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, sky8, blk8)
-}
-
-/// Emits the `ArmorStand`, the one humanoid left here.
-priv fn emit_humanoid_extra(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
-    if ent.entity_type == ENTITY_TYPE_ARMOR_STAND { return emit_armor_stand(mut verts, mut inds, ent, sky8, blk8) }
-    0u64
-}
-
 /// Emits Hoglin, Guardian/ElderGuardian, Shulker, Armadillo, Panda, Llama, Goat, SnowGolem, Wolf, Fox, Bee, Cat.
 /// @derived net/minecraft/client/model/HoglinModel & GuardianModel & ShulkerModel & QuadrupedModel
 priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: RemoteEntity, sky8: u8, blk8: u8) -> u64 {
@@ -760,9 +737,6 @@ priv fn emit_other_extra_mob(mut verts: Vec<Vertex>, mut inds: Vec<u32>, ent: Re
             q += push_extra_quad(mut verts, mut inds, (ex - ri, ey + ri, ez + 0.08f32), (ex + ri, ey + ri, ez + 0.08f32), (ex + ri, ey - ri, ez + 0.08f32), (ex - ri, ey - ri, ez + 0.08f32), SPRITE_ELYTRA_X, SPRITE_ELYTRA_Y, 0, 0, 16, 16, 1.0f32, sky8, b8, true)
         }
         return q
-    }
-    if et == ENTITY_TYPE_PARROT {
-        return emit_still_model(mut verts, mut inds, parrot_layer_definition(), p, ENTITY_SHEET_PARROT_X, ENTITY_SHEET_PARROT_Y, sky8, blk8)
     }
     if et == ENTITY_TYPE_BAT {
         // Exact 1.21.1 `BatModel.createBodyLayer`: respect `Bat.DATA_ID_FLAGS` (`villager_prof == 2` = flying).
@@ -880,12 +854,6 @@ pub fn append_extra_mobs_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
             emit_camel(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
         } else if et == ENTITY_TYPE_RAVAGER {
             emit_ravager(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
-        } else if et == ENTITY_TYPE_SLIME {
-            emit_slime(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
-        } else if et == ENTITY_TYPE_ARMOR_STAND || et == ENTITY_TYPE_PIGLIN || et == ENTITY_TYPE_PIGLIN_BRUTE
-            || et == ENTITY_TYPE_PILLAGER || et == ENTITY_TYPE_VINDICATOR || et == ENTITY_TYPE_EVOKER || et == ENTITY_TYPE_WITCH
-        {
-            emit_humanoid_extra(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
         } else {
             emit_other_extra_mob(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
         }
@@ -1085,10 +1053,8 @@ pub fn append_slime_outer_layer_mesh(mut mesh: ChunkMesh, world: VoxelWorld) {
         let (sl, bl) = world.get_light(bx, by, bz)
         let sky8 = vanilla_light_to_u8(sl.to_f32())
         let blk8 = vanilla_light_to_u8(bl.to_f32())
-        let sz = ent.villager_prof & 0x3fu8
-        let sc = (if sz > 0u8 { sz.to_f32() } else { 1.0f32 }) * 0.999f32
-        let p = extra_root_pose(ent, sc)
-        let q = emit_extra_uv_box(mut mesh.vertices, mut mesh.indices, p, [0, 0, -4, 16, -4, 8, 8, 8], ENTITY_SHEET_SLIME_X, ENTITY_SHEET_SLIME_Y, sky8, blk8, false)
+        let q = emit_slime_gel(mut mesh.vertices, mut mesh.indices, ent, sky8, blk8)
+        mark_see_through(mut mesh.vertices, first_mesh)
         mesh.raw_exposed_faces += q
         mesh.greedy_quads += q
         redden_hurt(mut mesh.vertices, first_mesh, ent)
