@@ -71,6 +71,15 @@ priv fn particle_pos_hash(wx: i32, wy: i32, wz: i32, salt: u32) -> u32 {
     ((u ^ (u >> 15u32)) * 2_246_822_519u32) >> 12u32
 }
 
+/// One seeded sample of a standard normal: twelve uniforms summed, less their mean.
+priv fn particle_gaussian(wx: i32, wy: i32, wz: i32, salt: u32) -> f32 {
+    let sum: f32 = 0.0f32
+    for k in 0u32..12u32 {
+        sum += (particle_pos_hash(wx, wy, wz, 1_000u32 + salt * 12u32 + k) & 1023u32).to_f32() / 1023.0f32
+    }
+    sum - 6.0f32
+}
+
 /// Packs one 32-byte GPU-instanced particle billboard descriptor.
 /// @derived net/minecraft/client/particle/ParticleEngine.render
 priv fn push_particle_instance(
@@ -414,9 +423,10 @@ pub fn build_world_particles(
         for pi in 0u32..b.count {
             if count >= PARTICLE_MAX_INSTANCES { break }
             let h = particle_pos_hash(bx, by, bz, 900u32 + pi + bi.to_u32() * 73u32)
-            let ox = ((((h & 255u32).to_f32() / 255.0f32) * 2.0f32) - 1.0f32) * b.dx
-            let oy = (((((h >> 8u32) & 255u32).to_f32() / 255.0f32) * 2.0f32) - 1.0f32) * b.dy
-            let oz = (((((h >> 16u32) & 255u32).to_f32() / 255.0f32) * 2.0f32) - 1.0f32) * b.dz
+            // `handleParticleEvent`: each axis is `nextGaussian()` times the packet's spread.
+            let ox = particle_gaussian(bx, by, bz, 3u32 * (pi + bi.to_u32() * 73u32)) * b.dx
+            let oy = particle_gaussian(bx, by, bz, 3u32 * (pi + bi.to_u32() * 73u32) + 1u32) * b.dy
+            let oz = particle_gaussian(bx, by, bz, 3u32 * (pi + bi.to_u32() * 73u32) + 2u32) * b.dz
             let age = fract_f32(anim_time * 0.7f32 + ((h & 63u32).to_f32() / 64.0f32))
             let is_lsmoke = b.kind > 1.1f32 && b.kind < 1.5f32
             let sz = if b.kind >= 2.5f32 { 0.85f32 } else if is_lsmoke { 0.55f32 } else if b.kind < 0.5f32 { 0.26f32 } else { 0.24f32 }

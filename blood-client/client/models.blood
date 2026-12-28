@@ -241,6 +241,30 @@ pub struct BakedRegistry {
     /// Per item protocol id: the flat icon tile (0 = drawn as its block) and the same-named block's default state.
     pub item_tiles: Vec<u32> = []
     pub item_blocks: Vec<u16> = []
+    /// Filled bottles by brew: `BREW_COUNT` tiles for the potion, then the splash, then the lingering one.
+    pub brew_tiles: Vec<u32> = []
+}
+
+/// `PotionContents.getColor` of every potion in registry order.
+/// @derived net/minecraft/world/item/alchemy/PotionContents.getColorOptional
+priv const BREW_COLOURS: [u32; 46] = [
+    3694022u32, 3694022u32, 3694022u32, 3694022u32, 12779366u32, 12779366u32, 16185078u32, 16185078u32, 16646020u32, 16646020u32, 16646020u32, 16750848u32, 16750848u32, 3402751u32, 3402751u32, 3402751u32, 9154528u32, 9154528u32, 9154528u32, 9274086u32, 9274086u32, 9274854u32, 10017472u32, 10017472u32, 16262179u32, 16262179u32, 11101546u32, 11101546u32, 8889187u32, 8889187u32, 8889187u32, 13458603u32, 13458603u32, 13458603u32, 16762624u32, 16762624u32, 16762624u32, 4738376u32, 4738376u32, 5882118u32, 15978425u32, 15978425u32, 12438015u32, 7891290u32, 10092451u32, 9214860u32,
+]
+
+/// `item_visual` of a whole stack: a filled bottle shows its liquid.
+/// @derived net/minecraft/client/color/item/ItemColors.createDefault
+pub fn BakedRegistry.stack_visual(reg: BakedRegistry, stack: ContainerSlotItem) -> (u32, u16) {
+    let bottle: u64 = match stack.item_id {
+        998 => 0u64,
+        1158 => 1u64,
+        1161 => 2u64,
+        _ => 3u64,
+    }
+    if stack.potion > 0 && stack.potion <= 46 && bottle < 3u64 {
+        let at = bottle * 46u64 + stack.potion.to_u64() - 1u64
+        if at < reg.brew_tiles.len() && reg.brew_tiles[at] != TILE_MISSING { return (reg.brew_tiles[at], 0u16) }
+    }
+    reg.item_visual(stack.item_id)
 }
 
 /// `(item_tile_id, block_state_id)` for one item id, as its `models/item/<name>.json` says to draw it.
@@ -5049,7 +5073,8 @@ pub fn bake_item_visuals(
                 cur = rm.parent.clone()
             }
             if pass == 0u32 {
-                if textures.lookup("layer0") is .Some(tex) {
+                // The bottle's `layer0` is its liquid overlay, which the named potion tile does not hold.
+                if name != "potion" && textures.lookup("layer0") is .Some(tex) {
                     let key = "${tex}@a0"
                     if packer.tile_cache.lookup(key).is_none() { packer.tile_cache.insert(move key, (named, true, false)) }
                 }
@@ -5072,6 +5097,23 @@ pub fn bake_item_visuals(
                 stack_item_layers(mut packer, layers.view_of(), tint)
             }
             reg.item_tiles.push(flat)
+        }
+    }
+    let (overlay, _oc, _ot) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, "item/potion_overlay")
+    let bottles: [str; 3] = ["item/potion", "item/splash_potion", "item/lingering_potion"]
+    for bi in 0u64..3u64 {
+        let (glass, _gc, _gt) = packer.get_or_load_tile(archive, opts, mut scratch, mut png_buf, bottles[bi])
+        if overlay == TILE_MISSING || glass == TILE_MISSING { return }
+        for brew in 0u64..46u64 {
+            let c = BREW_COLOURS[brew]
+            // Long and strong brews sit beside their base and share its colour and tile.
+            if brew > 0u64 && BREW_COLOURS[brew - 1u64] == c {
+                let same = reg.brew_tiles[reg.brew_tiles.len() - 1u64]
+                reg.brew_tiles.push(same)
+                continue
+            }
+            let layers: Vec<u32> = [overlay, glass]
+            reg.brew_tiles.push(stack_item_layers(mut packer, layers.view_of(), (c >> 16u32, (c >> 8u32) & 255u32, c & 255u32)))
         }
     }
 }
