@@ -529,6 +529,8 @@ pub struct SectionMeshJob {
     pub biomes: Vec<u8>
     /// Hand out a model's faces side by side, as vanilla does.
     pub by_side: bool = false
+    /// Fast graphics: leaves let nothing be seen through them.
+    pub solid_leaves: bool = false
 }
 
 /// The faces some neighbour can hide, whichever.
@@ -548,6 +550,13 @@ priv fn section_job_get_state(job: SectionMeshJob, x: i64, y: i64, z: i64) -> u1
 priv fn section_job_get_light(job: SectionMeshJob, x: i64, y: i64, z: i64) -> (u8, u8) {
     let l = job.light[job_index(x, y, z)]
     (l & 15u8, l >> 4u8)
+}
+
+/// Whether a state is leaves that this job draws solid.
+/// @derived net/minecraft/client/renderer/ItemBlockRenderTypes.getChunkRenderType
+@inline
+priv fn solid_leaf(job: SectionMeshJob, reg: BakedRegistry, state: u16) -> bool {
+    job.solid_leaves && state.to_u64() < reg.leaves.len() && reg.leaves[state.to_u64()]
 }
 
 priv fn section_job_tint(job: SectionMeshJob, reg: BakedRegistry, x: i64, y: i64, z: i64, tint_mode: u8) -> (u8, u8, u8) {
@@ -1172,6 +1181,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                     }
                     let eff_st = effective_visual_state(job, bx, by, bz, raw_st)
                     let m = reg.model_for_state(eff_st)
+                    if solid_leaf(job, reg, eff_st) { m.render_pass = PASS_OPAQUE }
                     let is_ao_full_cube = m.shape_kind == SHAPE_FULL_CUBE
                         && (m.render_pass == PASS_OPAQUE
                             || (m.render_pass == PASS_CUTOUT && m.light_emission == 0u8)
@@ -1480,6 +1490,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                         continue
                     }
                     let m = reg.model_for_state(raw_st)
+                    if solid_leaf(job, reg, raw_st) { m.render_pass = PASS_OPAQUE }
                     let is_ao_full_cube = m.shape_kind == SHAPE_FULL_CUBE
                         && (m.render_pass == PASS_OPAQUE
                             || (m.render_pass == PASS_CUTOUT && m.light_emission == 0u8)
@@ -1686,6 +1697,7 @@ pub fn mesh_section_job(job: SectionMeshJob, reg: BakedRegistry) -> SectionMeshe
                 let raw_st = section_job_get_state(job, bx, by, bz)
                 if is_air_state(raw_st) { continue }
                 let m = reg.model_for_state(raw_st)
+                if solid_leaf(job, reg, raw_st) { m.render_pass = PASS_OPAQUE }
                 if m.render_pass == PASS_AIR || m.shape_kind == SHAPE_FULL_CUBE || m.shape_kind == SHAPE_FLUID {
                     continue
                 }
@@ -1759,7 +1771,7 @@ priv fn build_job_biomes(sections: Map<SectionKey, Chunk>, key: SectionKey, zoom
 /// Gathers what `key` is meshed from out of the 27 sections around it. `biome_zoom_seed` is the hashed
 /// seed the server names at login, which shapes the borders between biomes.
 /// @derived net/minecraft/client/renderer/chunk/RenderRegionCache.createRegion
-pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey, cull_buried_dark_caves: bool, biome_zoom_seed: i64 = 0i64) -> Option<SectionMeshJob> {
+pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey, cull_buried_dark_caves: bool, biome_zoom_seed: i64 = 0i64, solid_leaves: bool = false) -> Option<SectionMeshJob> {
     if sections.get_view(key) is .None { return .None }
     let states: Vec<u16> = Vec.filled<u16>(JOB_CELLS, STATE_AIR)
     let light: Vec<u8> = Vec.filled<u8>(JOB_CELLS, 15u8)
@@ -1783,7 +1795,7 @@ pub fn build_section_mesh_job(sections: Map<SectionKey, Chunk>, key: SectionKey,
             }
         }
     }
-    .Some(SectionMeshJob { key, cull_buried_dark_caves, states, light, loaded, biomes: build_job_biomes(sections, key, biome_zoom_seed) })
+    .Some(SectionMeshJob { key, cull_buried_dark_caves, states, light, loaded, biomes: build_job_biomes(sections, key, biome_zoom_seed), solid_leaves })
 }
 
 /// Merges a slice of `ChunkMesh`es into one combined GPU mesh with rebased vertex indices.
