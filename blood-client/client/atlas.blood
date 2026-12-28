@@ -545,7 +545,18 @@ pub struct AnimatedTile {
     pub seq_times: Vec<u32>
     pub total_ticks: u32
     pub interpolate: bool
-    pub last_tick_uploaded: i64
+    /// Each frame's mip slot, made when the textures load.
+    pub smaller: Vec<Vec<u8>> = []
+    pub shown: Option<TileMoment> = .None
+}
+
+/// Where an animated texture is between two of its frames.
+@derive(Copy, Eq)
+pub struct TileMoment {
+    pub frame: u32
+    pub next: u32
+    pub passed: u32
+    pub time: u32
 }
 
 /// Complete real-Mojang-assets bundle loaded from `1.21.1/client.jar`.
@@ -1698,7 +1709,6 @@ pub fn DynamicAtlasPacker.get_or_load_tile(
                         seq_times: anim.seq_times,
                         total_ticks,
                         interpolate: anim.interpolate,
-                        last_tick_uploaded: -1i64,
                     })
                 }
             }
@@ -1708,6 +1718,28 @@ pub fn DynamicAtlasPacker.get_or_load_tile(
     let res = (tile_id, has_cut, has_trans)
     packer.tile_cache.insert(move key, res)
     res
+}
+
+/// A second tile with the same picture, moving as it does; the tile itself when the atlas is full.
+pub fn DynamicAtlasPacker.copy_tile(mut packer: DynamicAtlasPacker, tile: u32) -> u32 {
+    if packer.next_tile >= ATLAS_MAX_TILES { return tile }
+    let copy = packer.next_tile
+    packer.next_tile += 1u32
+    let total = packer.pixels.len()
+    let pixels: Vec<u8> = Vec.with_capacity(1_024u64)
+    for y in 0u32..16u32 {
+        let row = ((tile / ATLAS_TILES_PER_ROW * ATLAS_TILE_PX + y) * ATLAS_WIDTH + tile % ATLAS_TILES_PER_ROW * ATLAS_TILE_PX).to_u64() * 4u64
+        for b in 0u64..64u64 { pixels.push(packer.pixels[row + b]) }
+    }
+    blit_16x16_to_atlas_tile(mut packer.pixels.items.slice_mut(0u64, total), copy, pixels.view_of())
+    for i in 0u64..packer.animated_tiles.len() {
+        if packer.animated_tiles[i].tile_id != tile { continue }
+        let moving = packer.animated_tiles[i].clone()
+        moving.tile_id = copy
+        packer.animated_tiles.push(move moving)
+        break
+    }
+    copy
 }
 
 /// Added to the tile id of a 32-pixel sprite, held as four 16-pixel quarters in a row (`shaders.blood`).
@@ -1762,7 +1794,6 @@ pub fn DynamicAtlasPacker.get_or_load_quartered_tile(
                 seq_times: anim.seq_times.clone(),
                 total_ticks,
                 interpolate: anim.interpolate,
-                last_tick_uploaded: -1i64,
             })
         }
     }
@@ -1876,71 +1907,61 @@ pub fn DynamicAtlasPacker.into_image(move packer: DynamicAtlasPacker) -> image.I
     }
 }
 
-/// Evaluates an `AnimatedTile` at integer Minecraft tick `mc_tick` (20 ticks/sec) and returns
-/// `(current_frame_idx, next_frame_idx, blend_alpha_0_to_255)` for GPU tile upload.
-pub fn AnimatedTile.sample_at_tick(at: AnimatedTile, mc_tick: u64) -> (u32, u32, u8) {
-    if at.total_ticks == 0u32 || at.seq_frames.len() == 0u64 {
-        return (0u32, 0u32, 0u8)
-    }
-    let wrapped = (mc_tick % at.total_ticks.to_u64()).to_u32()
-    let acc: u32 = 0u32
+/// Where an animation is at tick `mc_tick`: its frame, the one after it, and how many of the frame's ticks have passed
+/// out of how many. A texture that does not blend shows the frame alone.
+/// @derived net/minecraft/client/renderer/texture/SpriteContents$Ticker.tickAndUpload
+pub fn AnimatedTile.sample_at_tick(at: AnimatedTile, mc_tick: u64) -> TileMoment {
+    let still = TileMoment { frame: 0u32, next: 0u32, passed: 0u32, time: 1u32 }
+    if at.total_ticks == 0u32 || at.seq_frames.len() == 0u64 { return still }
+    let left = (mc_tick % at.total_ticks.to_u64()).to_u32()
     let n = at.seq_frames.len()
     for i in 0u64..n {
-        let dur = at.seq_times[i]
-        if wrapped < acc + dur {
-            let cur_f = at.seq_frames[i]
-            let next_i = if i + 1u64 < n { i + 1u64 } else { 0u64 }
-            let next_f = at.seq_frames[next_i]
-            let blend: u8 = if at.interpolate && dur > 1u32 {
-                (((wrapped - acc) * 255u32) / dur).to_u8()
-            } else {
-                0u8
-            }
-            return (cur_f, next_f, blend)
+        let time = at.seq_times[i]
+        if left < time {
+            let frame = at.seq_frames[i]
+            let next = at.seq_frames[(i + 1u64) % n]
+            if !at.interpolate || frame == next { return TileMoment { frame, next: frame, passed: 0u32, time: 1u32 } }
+            return TileMoment { frame, next, passed: left, time }
         }
-        acc += dur
+        left -= time
     }
-    (at.seq_frames[0u64], at.seq_frames[0u64], 0u8)
+    still
 }
 
-/// Advances all `.png.mcmeta` animated block textures (`water_still`, `water_flow`, `lava_still`,
-/// `lava_flow`, `fire_0`, `nether_portal`, etc.) at Minecraft tick `mc_tick` and uploads changed
-/// `16x16` tiles cleanly to the GPU atlas via `WgpuHost.update_atlas_tile`.
-/// Returns the number of GPU tile uploads performed on this tick.
+/// Two frames of a texture mixed: `passed` of `time` ticks into the first. The first frame's alpha stays.
+/// @derived net/minecraft/client/renderer/texture/SpriteContents$InterpolationData.uploadInterpolatedFrame
+pub fn mix_frames(from: [u8], to: [u8], passed: u32, time: u32, mut out: Vec<u8>) {
+    let kept = 1.0 - passed.to_f64() / time.to_f64()
+    out.clear()
+    for i in 0u64..from.len() {
+        if i % 4u64 == 3u64 { out.push(from[i]) } else { out.push((kept * from[i].to_f64() + (1.0 - kept) * to[i].to_f64()).to_u32().to_u8()) }
+    }
+}
+
+/// Moves every animated texture on to tick `mc_tick` and sends those that changed, with their smaller copies, to the GPU.
+/// Returns how many were sent.
+/// @derived net/minecraft/client/renderer/texture/TextureAtlas.cycleAnimationFrames
 pub fn LoadedVanillaAssets.tick_animations_gpu(mut assets: LoadedVanillaAssets, mc_tick: u64) -> u64
     needs { WgpuHost }
 {
     let uploaded: u64 = 0u64
-    let blend_buf: Vec<u8> = Vec.with_capacity(1_024u64)
-    let tick_i64 = mc_tick.to_i64()
-
+    let mixed: Vec<u8> = Vec.with_capacity(1_024u64)
     for i in 0u64..assets.animated_tiles.len() {
-        if assets.animated_tiles[i].last_tick_uploaded == tick_i64 {
-            continue
-        }
-        let (f0, f1, blend) = assets.animated_tiles[i].sample_at_tick(mc_tick)
-        let n_frames = assets.animated_tiles[i].frames_rgba.len()
-        if f0.to_u64() >= n_frames { continue }
-
-        let tid = assets.animated_tiles[i].tile_id
-        if blend > 0u8 && f1.to_u64() < n_frames && f0 != f1 {
-            blend_buf.clear()
-            let a = blend.to_u32()
-            let inv = 255u32 - a
-            let src0 = assets.animated_tiles[i].frames_rgba[f0.to_u64()].view_of()
-            let src1 = assets.animated_tiles[i].frames_rgba[f1.to_u64()].view_of()
-            for bi in 0u64..1_024u64 {
-                let v = (src0[bi].to_u32() * inv + src1[bi].to_u32() * a + 127u32) / 255u32
-                blend_buf.push(v.to_u8())
-            }
-            let _ = WgpuHost.update_atlas_tile(tid, blend_buf.view_of())
-            let _ = WgpuHost.update_atlas_tile(tid + MIP_SLOT_OFFSET, mip_slot(blend_buf.view_of(), false).view_of())
+        let now = assets.animated_tiles[i].sample_at_tick(mc_tick)
+        if assets.animated_tiles[i].shown is .Some(before) && before == now { continue }
+        assets.animated_tiles[i].shown = .Some(now)
+        let tile = assets.animated_tiles[i].tile_id
+        let from = now.frame.to_u64()
+        let to = now.next.to_u64()
+        if now.passed == 0u32 {
+            let _ = WgpuHost.update_atlas_tile(tile, assets.animated_tiles[i].frames_rgba[from].view_of())
+            let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, assets.animated_tiles[i].smaller[from].view_of())
         } else {
-            let src0 = assets.animated_tiles[i].frames_rgba[f0.to_u64()].view_of()
-            let _ = WgpuHost.update_atlas_tile(tid, src0)
-            let _ = WgpuHost.update_atlas_tile(tid + MIP_SLOT_OFFSET, mip_slot(src0, false).view_of())
+            mix_frames(assets.animated_tiles[i].frames_rgba[from].view_of(), assets.animated_tiles[i].frames_rgba[to].view_of(), now.passed, now.time, mut mixed)
+            let _ = WgpuHost.update_atlas_tile(tile, mixed.view_of())
+            mix_frames(assets.animated_tiles[i].smaller[from].view_of(), assets.animated_tiles[i].smaller[to].view_of(), now.passed, now.time, mut mixed)
+            let _ = WgpuHost.update_atlas_tile(tile + MIP_SLOT_OFFSET, mixed.view_of())
         }
-        assets.animated_tiles[i].last_tick_uploaded = tick_i64
         uploaded += 1u64
     }
     uploaded
@@ -2023,6 +2044,7 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     let png_buf: Vec<u8> = Vec.with_capacity(16_384u64)
     let packer = DynamicAtlasPacker.new_from_jar(archive, opts, mut scratch, mut png_buf)
     let reg = build_vanilla_registry_with_packer(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer)
+    let unmipped = reg.sharp_tiles(mut packer)
     load_remaining_jar_models_and_anims(archive, opts, mut scratch, mut raw_buf, mut png_buf, mut packer, mut reg)
     let has_hud = packer.has_real_hud_sprites
     let has_surv = packer.has_real_survival_hud
@@ -2045,11 +2067,10 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
     let clouds_bitmap = std.mem.take(mut packer.clouds_bitmap)
     let anims = std.mem.take(mut packer.animated_tiles)
     let tile_count = packer.next_tile.to_u64()
-    let unmipped: Vec<bool> = Vec.filled<bool>(tile_count, false)
+    // No picture but a block's has smaller copies.
     for key in packer.tile_cache.keys_view() {
-        if key.starts_with("block/glass") || key.starts_with("block/spawner") || key.starts_with("block/trial_spawner") || key.starts_with("block/vault") || key.contains("copper_grate") {
-            if packer.tile_cache.lookup(key) is .Some(cached) { unmipped[cached.0.to_u64()] = true }
-        }
+        if key.starts_with("block/") { continue }
+        if packer.tile_cache.lookup(key) is .Some(cached) && cached.0.to_u64() < unmipped.len() { unmipped[cached.0.to_u64()] = true }
     }
     for tid in 0u64..tile_count {
         let tx = (tid % ATLAS_TILES_PER_ROW.to_u64()) * ATLAS_TILE_PX.to_u64()
@@ -2067,6 +2088,15 @@ pub fn load_vanilla_assets_from_bytes(jar_bytes: [u8], source_label: str) -> Loa
             let off = ((sy + py) * ATLAS_WIDTH.to_u64() + sx) * 4u64
             for b in 0u64..64u64 { packer.pixels[off + b] = slot[py * 64u64 + b] }
         }
+    }
+    for i in 0u64..anims.len() {
+        let clear = false
+        for f in 0u64..anims[i].frames_rgba.len() { if has_clear_texel(anims[i].frames_rgba[f].view_of()) { clear = true } }
+        let smaller: Vec<Vec<u8>> = Vec.with_capacity(anims[i].frames_rgba.len())
+        for f in 0u64..anims[i].frames_rgba.len() {
+            smaller.push(mip_slot_of(anims[i].frames_rgba[f].view_of(), unmipped[anims[i].tile_id.to_u64()], clear))
+        }
+        anims[i].smaller = move smaller
     }
     let atlas_img = packer.into_image()
     let alpha_len = atlas_img.pixels.len() / 4u64
