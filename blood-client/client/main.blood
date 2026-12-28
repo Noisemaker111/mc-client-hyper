@@ -877,7 +877,7 @@ priv fn run_live_headless_client(cfg: HeadlessConfig) -> u8
     let _ = WgpuHost.upload_instances(UNIT_MESH_PARTICLE, part_bytes.view_of(), part_total)
 
     let is_underwater = is_water_state(eye_blk) || live_air < 300
-    let show_surv_hud = live_game_mode == 0u8 || live_game_mode == 2u8 || got_hp || live_armor > 0
+    let show_surv_hud = mode_can_hurt(live_game_mode) || got_hp || live_armor > 0
     let chat_count = live_chat.len()
     let live_nameplates = project_all_entity_nameplates(world, cam, width.to_f32(), height.to_f32())
     let nameplate_count = live_nameplates.len()
@@ -1596,12 +1596,18 @@ priv fn run_interactive_window_client(
                     if connected && conn.phase == ClientPhase.Play { connected = conn.send_break_block(hit.bx, hit.by, hit.bz, hit.face_id) }
                 }
             } else {
-                if st.lmb_clicked && st.captured { mining.pressed = true }
+                // A swing at nothing holds digging off for half a second, until the button is let go.
+                if !st.lmb_held { mining.missed = 0u32 }
+                if st.lmb_clicked && st.captured && mining.missed == 0u32 {
+                    mining.pressed = true
+                    if hit_opt.is_none() && mode_has_miss_time(conn.game_mode) { mining.missed = 10u32 }
+                }
                 for _ in 0u32..ticked {
                     let held_id = conn.container.hotbar_item(selected_slot)
                     let per_tick = match hit_opt { .Some(h) => dig_per_tick(world.get_block(h.bx, h.by, h.bz), if held_id.is_empty() { 0 } else { held_id.item_id }, conn.combat.own_attributes, conn.combat.mining_speed_mult(), is_water_state(world.get_block(eye[0u64].to_i64().to_i32(), eye[1u64].to_i64().to_i32(), eye[2u64].to_i64().to_i32())), own.mover.on_ground), .None => 0.0f32 }
                     let acts: Vec<MiningAction> = []
-                    mining.step_dig(st.lmb_held && st.captured, hit_opt, per_tick, mut acts)
+                    mining.step_dig(st.lmb_held && st.captured && mining.missed == 0u32, hit_opt, per_tick, mut acts)
+                    if mining.missed > 0u32 { mining.missed -= 1u32 }
                     for i in 0u64..acts.len() {
                         let live = connected && conn.phase == ClientPhase.Play
                         match acts[i] {
