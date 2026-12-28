@@ -46,13 +46,26 @@ pub fn item_use_takes(name: str, food: i32, creative: bool, has_arrow: bool, gli
         || name.ends_with("_boat") || name.ends_with("_raft") || name.ends_with("_bucket")
 }
 
-/// Whether using the item on a block may do something of its own, after which vanilla asks nothing more of the press.
+/// Whether using the item on a block may do something only the server shows, after which vanilla asks nothing more of
+/// the press. What shows at once is `predict_item_on`'s.
 /// @derived net/minecraft/world/item/Item.useOn
 priv fn acts_on_blocks(name: str, block: u16) -> bool {
     // An end portal frame with no eye in it yet.
     if name == "ender_eye" { return block >= 7411u16 && block <= 7414u16 }
-    listed(" flint_and_steel fire_charge bone_meal shears honeycomb ink_sac glow_ink_sac firework_rocket armor_stand item_frame glow_item_frame painting end_crystal lead minecart ", name)
-        || name.ends_with("_hoe") || name.ends_with("_shovel") || name.ends_with("_axe") || name.ends_with("_spawn_egg") || name.ends_with("_dye") || name.ends_with("_minecart")
+    let on = mc_rules.state_name(block.to_u32())
+    // Shears only cut the growing end of a vine or kelp.
+    if name == "shears" { return listed(" minecraft:weeping_vines minecraft:twisting_vines minecraft:cave_vines minecraft:kelp ", on) }
+    if name.ends_with("_hoe") || name.ends_with("_shovel") {
+        return listed(" minecraft:grass_block minecraft:dirt minecraft:dirt_path minecraft:coarse_dirt minecraft:rooted_dirt minecraft:podzol minecraft:mycelium ", on)
+            || (name.ends_with("_shovel") && on.ends_with("campfire"))
+    }
+    if name == "bone_meal" {
+        let plant = on.ends_with("_sapling") || on.ends_with("_mushroom") || on.ends_with("_fungus") || on.ends_with("_nylium") || on.ends_with("_stem") || on.contains("vines")
+        return plant || listed(" minecraft:grass_block minecraft:moss_block minecraft:netherrack minecraft:rooted_dirt minecraft:mangrove_propagule minecraft:mangrove_leaves minecraft:wheat minecraft:carrots minecraft:potatoes minecraft:beetroots minecraft:torchflower_crop minecraft:pitcher_crop minecraft:cocoa minecraft:sweet_berry_bush minecraft:short_grass minecraft:fern minecraft:sunflower minecraft:lilac minecraft:rose_bush minecraft:peony minecraft:kelp minecraft:seagrass minecraft:bamboo minecraft:big_dripleaf minecraft:small_dripleaf minecraft:azalea minecraft:flowering_azalea minecraft:glow_lichen minecraft:pink_petals ", on)
+    }
+    if name == "lead" { return on.ends_with("_fence") }
+    listed(" firework_rocket armor_stand item_frame glow_item_frame painting end_crystal minecart ", name)
+        || name.ends_with("_spawn_egg") || name.ends_with("_minecart")
 }
 
 /// The inventory menu slot a hand holds: the hotbar's for the main hand, then the off hand's.
@@ -127,11 +140,17 @@ pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hot
             out.swing = true
             // A bare click can change a block even with an empty hand. It takes the press without placing an item.
             let bypass = aim.sneaking && (!held[0u64].is_empty() || !held[1u64].is_empty())
-            if !bypass && mc_rules.hand_change(hit.state_id.to_u32(), aim.yaw) is .Some(_) {
-                let _ = predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, false, aim.feet, true)
-                return out
+            let slot = hand_slot(hotbar, h)
+            if !bypass {
+                if h == 0u64 && mc_rules.hand_change(hit.state_id.to_u32(), aim.yaw) is .Some(_) {
+                    let _ = predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, false, aim.feet, true)
+                    return out
+                }
+                if predict_block_click(mut world, mut conn.container, slot, name, hit, h == 0u64, creative) { return out }
             }
-            if !item.is_empty() {
+            if !item.is_empty() && predict_item_on(mut world, mut conn.container, slot, name, hit, creative) { return out }
+            // A bucket pours where its player looks, not where the click landed.
+            if !item.is_empty() && (name == "powder_snow_bucket" || !name.ends_with("bucket")) {
                 if predict_place(mut world, item.item_id, hit, aim.yaw, aim.pitch, aim.sneaking, aim.feet) is .Some(put) {
                     out.placed = .Some(put)
                     if !creative { conn.container.spend_placed(hotbar, h) }
@@ -144,7 +163,8 @@ pub fn McClientConn.start_use(mut conn: McClientConn, mut world: VoxelWorld, hot
         }
         if item.is_empty() { continue }
         let _ = conn.send_use_item(h.to_i32(), aim.yaw, aim.pitch)
-        conn.container.wear_used(hotbar, h)
+        // A bucket or bottle that looks at nothing it can use leaves the press to the other hand.
+        if !predict_use(mut world, mut conn.container, hand_slot(hotbar, h), hotbar, h, aim.yaw, aim.pitch, aim.feet, creative) { continue }
         if item_use_takes(name, conn.food, creative, has_arrow, aim.gliding) {
             // A loaded crossbow goes off at once.
             let holds = is_held_use(name) && !(name == "crossbow" && item.charged != 0u8)
