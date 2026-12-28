@@ -80,8 +80,7 @@ pub fn book_page_widgets(name: str, pages: [str], page: i32, count: i32, gui_w: 
     if name == "BookViewScreen" {
         out.push(book_button(cx - 100, 200, ui_lang(reg, "gui.done"), ACTION_DONE, ""))
     } else if name == "BookEditScreen" {
-        // Signing has no screen yet.
-        out.push(book_button(cx - 100, 98, ui_lang(reg, "book.signButton"), ACTION_NONE, ""))
+        out.push(book_button(cx - 100, 98, ui_lang(reg, "book.signButton"), ACTION_TURN, "sign"))
         out.push(book_button(cx + 2, 98, ui_lang(reg, "gui.done"), ACTION_DONE, ""))
     } else {
         out.push(book_button(cx - 100, 98, ui_lang(reg, "gui.done"), ACTION_DONE, ""))
@@ -145,3 +144,120 @@ pub fn read_set_slot_pages(payload: [u8]) -> Vec<str> {
     pages
 }
 
+
+/// The book and quill being written in.
+pub struct BookDraft {
+    pub open: bool
+    /// The hotbar slot it is held in.
+    pub slot: i32
+    pub pages: Vec<str>
+    pub page: u64
+    /// Whether it is being given a title, and the title so far.
+    pub signing: bool
+    pub title: str
+}
+
+pub fn BookDraft.closed() -> BookDraft { BookDraft { open: false, slot: 0, pages: [], page: 0u64, signing: false, title: "" } }
+
+/// The editor on the book in hotbar slot `slot` that says `written` so far.
+pub fn BookDraft.of(slot: i32, written: [str]) -> BookDraft {
+    let pages: Vec<str> = []
+    for i in 0u64..written.len() { pages.push(written[i].clone()) }
+    if pages.is_empty() { pages.push("") }
+    BookDraft { open: true, slot, pages, page: 0u64, signing: false, title: "" }
+}
+
+/// `text` with the key byte `b` typed at its end: a printable character, a new line or Backspace.
+priv fn typed(text: str, b: u8) -> str {
+    let raw: [u8] = text
+    let keep = raw.len()
+    if b == 0x08u8 {
+        // Back over one character, however many bytes it is.
+        while keep > 0u64 { keep -= 1u64; if (raw[keep] & 0xc0u8) != 0x80u8 { break } }
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..keep { out.push(raw[i]) }
+    if b >= 32u8 && b <= 126u8 { out.push(b) }
+    if b == 0x0du8 { out.push(10u8) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Types the window's key bytes into the page or the title. `true` once Escape closes the editor, which
+/// throws away what was written.
+/// @derived net/minecraft/client/gui/screens/inventory/BookEditScreen.keyPressed & charTyped
+pub fn BookDraft.type_bytes(mut draft: BookDraft, bytes: [u8], reg: BakedRegistry) -> bool {
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 0x1bu8 { return true }
+        if draft.signing {
+            let next = typed(draft.title.clone(), b)
+            if b != 0x0du8 && next.len() < 16u64 { draft.title = next }
+            continue
+        }
+        let next = typed(draft.pages[draft.page].clone(), b)
+        // A page holds what fits its fourteen lines.
+        if b == 0x08u8 || (next.len() < 1_024u64 && page_lines(next.clone(), reg).len() <= 14u64) { draft.pages[draft.page] = next }
+    }
+    false
+}
+
+/// Does what the button `opens` names. `true` once the book is signed.
+pub fn BookDraft.press(mut draft: BookDraft, opens: str) -> bool {
+    if opens == "next" {
+        if draft.page + 1u64 == draft.pages.len() && draft.pages.len() < 100u64 { draft.pages.push("") }
+        if draft.page + 1u64 < draft.pages.len() { draft.page += 1u64 }
+    } else if opens == "prev" && draft.page > 0u64 {
+        draft.page -= 1u64
+    } else if opens == "sign" {
+        draft.signing = true
+    } else if opens == "cancel" {
+        draft.signing = false
+    }
+    opens == "finalize" && !draft.title.trim().is_empty()
+}
+
+/// The editor's widgets: the page being written, or the title being given in `author`'s name.
+/// @derived net/minecraft/client/gui/screens/inventory/BookEditScreen.render
+pub fn BookDraft.widgets(draft: BookDraft, author: str, gui_w: i32, reg: BakedRegistry) -> Vec<UiWidget> {
+    if !draft.signing {
+        return book_page_widgets("BookEditScreen", draft.pages.view_of(), draft.page.to_u32().to_i32(), draft.pages.len().to_u32().to_i32(), gui_w, reg)
+    }
+    let left = (gui_w - 192) / 2
+    let cx = gui_w / 2
+    let out: Vec<UiWidget> = []
+    out.push(UiWidget { kind: WIDGET_BOOK, x: left, y: 2, w: 192, h: 192, text: "", active: false })
+    let finish = book_button(cx - 100, 98, ui_lang(reg, "book.finalizeButton"), ACTION_TURN, "finalize")
+    finish.active = !draft.title.trim().is_empty()
+    out.push(finish)
+    out.push(book_button(cx + 2, 98, ui_lang(reg, "gui.cancel"), ACTION_TURN, "cancel"))
+    // Each line in the middle of the page's 114 pixels.
+    let heading = ui_lang(reg, "book.editTitle")
+    ink(mut out, left + 36 + (114 - ui_text_width(heading.clone(), reg)) / 2, 34, heading)
+    let title = "${draft.title}_"
+    ink(mut out, left + 36 + (114 - ui_text_width(title.clone(), reg)) / 2, 50, title)
+    let by = ui_lang(reg, "book.byAuthor").replace("%1$$s", author)
+    ink(mut out, left + 36 + (114 - ui_text_width(by.clone(), reg)) / 2, 60, by)
+    let warning = page_lines(ui_lang(reg, "book.finalizeWarning"), reg)
+    for i in 0u64..warning.len() { ink(mut out, left + 36, 82 + i.to_u32().to_i32() * 9, warning[i].clone()) }
+    // The author is in dark grey.
+    for i in 0u64..out.len() { if out[i].y == 60 { out[i].colour = 0x555555u32 } }
+    out
+}
+
+/// What the server is sent: the hotbar slot, the pages without the empty ones at the end, and the title
+/// when the book is signed.
+/// @derived net/minecraft/network/protocol/game/ServerboundEditBookPacket & BookEditScreen.saveChanges
+pub fn BookDraft.payload(draft: BookDraft) -> Vec<u8> {
+    let count = draft.pages.len()
+    while count > 0u64 && draft.pages[count - 1u64].is_empty() { count -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    mc_write_varint(mut out, draft.slot)
+    mc_write_varint(mut out, count.to_u32().to_i32())
+    for i in 0u64..count { mc_write_string(mut out, draft.pages[i].clone()) }
+    out.push_byte(if draft.signing { 1u8 } else { 0u8 })
+    if draft.signing { mc_write_string(mut out, draft.title.trim()) }
+    let bytes: Vec<u8> = []
+    let view = out.view_of()
+    for i in 0u64..view.len() { bytes.push(view[i]) }
+    bytes
+}
